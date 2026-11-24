@@ -52,9 +52,13 @@ static_assert(offsetof(xrt_plugin_iface, get_setting_status) ==
 static_assert(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) ==
                   offsetof(xrt_plugin_iface, get_setting_status) + sizeof(xrt_component_get_setting_status_fn_t),
               "get_rendering_modes_for_monitor must directly follow get_setting_status");
-static_assert(sizeof(xrt_plugin_iface) == offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) +
-                                              sizeof(((xrt_plugin_iface *)nullptr)->get_rendering_modes_for_monitor),
-              "a slot was appended after get_rendering_modes_for_monitor: pin it here and in xrt_plugin_iface.md");
+// XR_DXR_stereo_camera v8 appended its eight slots right after get_rendering_modes_for_monitor (pinned in tests_stereo_camera).
+static_assert(offsetof(xrt_plugin_iface, stereo_camera_enumerate_modes) ==
+                  offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) +
+                      sizeof(((xrt_plugin_iface *)nullptr)->get_rendering_modes_for_monitor),
+              "the stereo camera v8 slots must directly follow get_rendering_modes_for_monitor");
+static_assert(sizeof(xrt_plugin_iface) == offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *),
+              "a slot was appended after stereo_camera_release_still: pin it here and in xrt_plugin_iface.md");
 
 enum class Mode
 {
