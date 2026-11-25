@@ -42,10 +42,12 @@
  *    usage with a provider).
  *  - INPUT and PROVIDER_OUT images: a provider imports them. They are GPU
  *    images only when the bound capability's import_memory_kinds names a kind
- *    in vk_conv_gpu_set_provider_kinds()'s mask; that mask is 0 by default,
- *    because no POSIX conversion-host lane exists yet (conv_host_proxy refuses
- *    a GPU image for a satellite without one), so every provider is served on
- *    the CPU lane. A composed binding reports its depth stage's import
+ *    in vk_conv_gpu_set_provider_kinds()'s mask; that mask is 0 by default
+ *    (every provider on the CPU lane). The service raises it to OPAQUE_FD
+ *    when it installs the POSIX conversion-host GPU lane
+ *    (vk_conv_gpu_host_lane_create): a provider's OPAQUE_FD image is then
+ *    LINEAR, non-dedicated, published with its row pitch -- the layout another
+ *    API (CUDA) can read -- and 1 layer only. A composed binding reports its depth stage's import
  *    kinds (conv_stream's bound_import_kinds), so the same rule applies.
  *
  * ## Sync
@@ -137,6 +139,25 @@ vk_conv_gpu_get_caps(const struct vk_conv_gpu *g, struct vk_conv_gpu_caps *out);
  */
 void
 vk_conv_gpu_set_provider_kinds(struct vk_conv_gpu *g, uint32_t memory_kinds);
+
+struct conv_host_proxy_gpu_ops;
+
+/*!
+ * The POSIX conversion-host GPU lane on this glue's device (conv_host_proxy.h):
+ * host outputs arrive as OPAQUE_FD VkBuffers (conv_host_wire.h's POSIX lane
+ * memory), are imported once and copied into the runtime's glue targets; no
+ * fences (the host hands outputs over complete). False where the device has
+ * no OPAQUE_FD export (macOS) or off Linux. The proxy owns the ops (destroy).
+ */
+bool
+vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_ops *out);
+
+/*!
+ * The device's satellite adapter id (conv_host_wire_adapter_id_from_uuid of
+ * its deviceUUID): what --adapter-luid carries on the POSIX GPU lane. 0 = none.
+ */
+uint64_t
+vk_conv_gpu_adapter_id(const struct vk_conv_gpu *g);
 
 //! Runtime image allocation (conv_image_alloc_ops: alloc / free / upload).
 void
