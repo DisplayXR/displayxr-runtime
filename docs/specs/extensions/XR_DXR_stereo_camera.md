@@ -254,6 +254,14 @@ typedef struct XrStereoCameraIntrinsicsDXR {
     float        coefficients[8];
 } XrStereoCameraIntrinsicsDXR;
 
+// v8: where a calibration's numbers come from.
+typedef enum XrStereoCameraCalibrationSourceDXR {
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN_DXR  = 0, // not known / not reported
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY_DXR  = 1, // written once at manufacture
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED_DXR = 2, // measured later on this unit
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrStereoCameraCalibrationSourceDXR;
+
 typedef struct XrStereoCameraCalibrationDXR {
     XrStructureType            type;
     void* XR_MAY_ALIAS         next;
@@ -261,6 +269,7 @@ typedef struct XrStereoCameraCalibrationDXR {
     XrStereoCameraIntrinsicsDXR eye[2];         // RAW: native + distortion. RECTIFIED: post-rectification, model NONE, equal fy/cy
     XrPosef                    rightFromLeft;   // the RIGHT camera's pose in the LEFT camera's frame (below)
     float                      baselineMm;
+    XrStereoCameraCalibrationSourceDXR source;  // v8, OUT: where the calibration comes from (below)
 } XrStereoCameraCalibrationDXR;
 
 XrResult xrGetStereoCameraCalibrationDXR(XrInstance instance, uint64_t cameraId,
@@ -286,6 +295,23 @@ the left one): `C = (+baseline, ≈0, ≈0)` — `rightFromLeft.position.x > 0`*
 `T.x = −baseline`. RECTIFIED: identity orientation, `C = (+baselineMm/1000, 0, 0)` exactly. Pinned by
 `tests_stereo_camera_manager` ("rightFromLeft is the right camera's pose in the left frame": a 5°
 extrinsic yaw, both equations checked against OpenCV's on an arbitrary point).
+
+**Calibration source (`source`, spec v8).** Where the calibration these numbers derive from comes
+from — the same value for `RAW` and `RECTIFIED` (the rectified numbers are computed from it), and on
+the calibration chained to a still:
+
+| value | meaning | example (the Leia tablet) |
+|---|---|---|
+| `FACTORY` | written once at manufacture, stored on the device | the camera module's factory EEPROM block |
+| `MEASURED` | measured later on this particular unit | the served per-unit display-config record; a calibration app's saved record |
+| `UNKNOWN` | not known or not reported | a plug-in that predates the field, a nominal UVC model (§9a), sim_display |
+
+A change of source is a change of calibration: it moves `calibrationGeneration` and is re-read with
+the numbers (§9b). The field occupies what was the struct's tail padding — `sizeof` is unchanged on
+64-bit targets, so a v7 app's struct is written in bounds; a runtime older than v8 leaves it as the
+app set it, so an app that reads it zero-initialises the struct (UNKNOWN) before the call. A
+consumer may weigh a `MEASURED` calibration above a `FACTORY` one (e.g. trust it for metric depth
+without its own refinement); the runtime treats them alike.
 
 **Pixel convention (everywhere in this extension, plug-in and service alike).** Pixel centres at
 integer coordinates (OpenCV): the first pixel's centre is (0, 0) and an image `W` wide has its
@@ -1264,6 +1290,13 @@ Rules a plug-in must keep:
   registration-time calibration is used until the service restarts, as before. A consumer that read
   the numbers at open sees the old generation on its first frame and the change as a generation move
   (it re-reads); a closed camera's numbers are refreshed after its next open.
+- **Calibration source.** `xrt_plugin_stereo_camera_calibration::source` (appended, gated by the
+  struct's `struct_size`, announced by `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE`; no ABI
+  bump, no new slot): `FACTORY` / `MEASURED` / `UNKNOWN` (§4). The runtime presets `struct_size` and
+  zero-fills, so a plug-in that predates the field (which copies only what its own `sizeof` covers)
+  reads `UNKNOWN`, as does a value the runtime does not know. It is read with the numbers — at
+  registration and on every generation change — so a plug-in whose source changes moves its
+  calibration generation too. The service's `calibration changed by its source` WARN names both.
 
 | Runtime owns (v8) | Plug-in owns (v8) |
 |---|---|
@@ -1608,7 +1641,7 @@ camera state change and per stream start/stop with the peer executable; INFO sta
 
 | Version | Change |
 |---|---|
-| 8 | A camera app, not only a call (appended; no public struct changes size; nothing renumbered). **Modes** (§5.5): `xrEnumerateStereoCameraModesDXR` → `XrStereoCameraModeDXR` (`XR_TYPE_STEREO_CAMERA_MODE_DXR` = 1004999319; flags `DEFAULT` / `STREAM` / `STILL`), every camera lists at least its default; `XrStereoCameraStreamModeInfoDXR` (1004999460) chained on the stream create info (absent = the default mode, v7 unchanged) or on the calibration query (numbers for that size); every mode has the default's horizontal field of view about the same axis with a possibly different vertical extent (a 4:3 mode beside a 16:9 default), its calibration derived from the default's (scale by width, principal point kept about the centre); the source runs the smallest mode serving every started stream, the others get their centred rows downscaled by the service (never letterboxed or stretched), a start no single mode can serve with the started streams is `BUSY`, a switch is a reconfigure gap (≤ 500 ms) and never ends a stream unless the source refuses it (then `SOURCE_BUSY` for the streams it cannot serve). **Controls** (§5.6): `XrStereoCameraControlCapabilitiesDXR` (1004999461) chained on the properties; `xrSetStereoCameraControlsDXR` (`XrStereoCameraControlsDXR`, 1004999462: focus mode, focus distance in dioptres, metering point in the stream's left eye, EV) / `xrReleaseStereoCameraControlsDXR`; one holder per camera (`XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR` = −1004999468), started streams only, frames-withheld streams refused, and the hold is lost the moment the holder's frames are withheld (the client is told `SUSPENDED`, re-applies on `AVAILABLE`); `XrStereoCameraCaptureResultDXR` (1004999463) chained on a frame or a still. **Stills** (§5.7): `xrRequestStereoCameraStillDXR` (`XrStereoCameraStillRequestDXR`, 1004999464) → `XrEventDataStereoCameraStillReadyDXR` (1004999466) / `…StillFailedDXR` (1004999467) → `xrAcquireStereoCameraStillDXR` (`XrStereoCameraStillDXR`, 1004999465: a read-only section + layout, chained capture result + calibration) / `xrReleaseStereoCameraStillDXR`; one still per stream at a time; the stream may pause (≤ 1 s) and resumes by itself; a tracking-shared camera may refuse or downsize. Shared memory only; the `AHardwareBuffer` still transport is the next step (1004999469 held back). Hardened against the first real source (Leia Android): `XrStereoCameraStillDXR::sourceFlags` with `XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR` (a per-lens JPEG still), `XrStereoCameraControlCapabilitiesDXR::defaultFocusDistanceDiopters` (a pair's fixed default focus; −1 = not fixed / unknown) — both in what was tail padding, no size change; a mode's `maxFrameRate` 0 = not known yet, measured once it runs; per-eye capture times only when each lens is stamped on its own; a pair may advertise only `MANUAL` + `LOCKED`. Plug-in contract §9b: eight appended slots (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL`), no ABI bump **Refinement for RAW consumers** (§5.9): `XrStereoCameraVerticalRefinementDXR` (`XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR` = 1004999470) chained on the calibration query; the refinement now also runs with only RAW streams started. The `rightFromLeft` convention is stated with its equations (§4) — no number changed. **Plug-in calibration changes** (§9b): appended slot `stereo_camera_get_calibration_generation` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`): the service re-reads a camera's calibration when its plug-in's generation moves, rebuilds the rectifier and moves `calibrationGeneration`; no struct changes size. |
+| 8 | A camera app, not only a call (appended; no public struct changes size; nothing renumbered). **Modes** (§5.5): `xrEnumerateStereoCameraModesDXR` → `XrStereoCameraModeDXR` (`XR_TYPE_STEREO_CAMERA_MODE_DXR` = 1004999319; flags `DEFAULT` / `STREAM` / `STILL`), every camera lists at least its default; `XrStereoCameraStreamModeInfoDXR` (1004999460) chained on the stream create info (absent = the default mode, v7 unchanged) or on the calibration query (numbers for that size); every mode has the default's horizontal field of view about the same axis with a possibly different vertical extent (a 4:3 mode beside a 16:9 default), its calibration derived from the default's (scale by width, principal point kept about the centre); the source runs the smallest mode serving every started stream, the others get their centred rows downscaled by the service (never letterboxed or stretched), a start no single mode can serve with the started streams is `BUSY`, a switch is a reconfigure gap (≤ 500 ms) and never ends a stream unless the source refuses it (then `SOURCE_BUSY` for the streams it cannot serve). **Controls** (§5.6): `XrStereoCameraControlCapabilitiesDXR` (1004999461) chained on the properties; `xrSetStereoCameraControlsDXR` (`XrStereoCameraControlsDXR`, 1004999462: focus mode, focus distance in dioptres, metering point in the stream's left eye, EV) / `xrReleaseStereoCameraControlsDXR`; one holder per camera (`XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR` = −1004999468), started streams only, frames-withheld streams refused, and the hold is lost the moment the holder's frames are withheld (the client is told `SUSPENDED`, re-applies on `AVAILABLE`); `XrStereoCameraCaptureResultDXR` (1004999463) chained on a frame or a still. **Stills** (§5.7): `xrRequestStereoCameraStillDXR` (`XrStereoCameraStillRequestDXR`, 1004999464) → `XrEventDataStereoCameraStillReadyDXR` (1004999466) / `…StillFailedDXR` (1004999467) → `xrAcquireStereoCameraStillDXR` (`XrStereoCameraStillDXR`, 1004999465: a read-only section + layout, chained capture result + calibration) / `xrReleaseStereoCameraStillDXR`; one still per stream at a time; the stream may pause (≤ 1 s) and resumes by itself; a tracking-shared camera may refuse or downsize. Shared memory only; the `AHardwareBuffer` still transport is the next step (1004999469 held back). Hardened against the first real source (Leia Android): `XrStereoCameraStillDXR::sourceFlags` with `XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR` (a per-lens JPEG still), `XrStereoCameraControlCapabilitiesDXR::defaultFocusDistanceDiopters` (a pair's fixed default focus; −1 = not fixed / unknown) — both in what was tail padding, no size change; a mode's `maxFrameRate` 0 = not known yet, measured once it runs; per-eye capture times only when each lens is stamped on its own; a pair may advertise only `MANUAL` + `LOCKED`. Plug-in contract §9b: eight appended slots (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL`), no ABI bump **Refinement for RAW consumers** (§5.9): `XrStereoCameraVerticalRefinementDXR` (`XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR` = 1004999470) chained on the calibration query; the refinement now also runs with only RAW streams started. The `rightFromLeft` convention is stated with its equations (§4) — no number changed. **Plug-in calibration changes** (§9b): appended slot `stereo_camera_get_calibration_generation` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`): the service re-reads a camera's calibration when its plug-in's generation moves, rebuilds the rectifier and moves `calibrationGeneration`; no struct changes size. **Calibration source** (§4, §9b): `XrStereoCameraCalibrationDXR::source` (`XrStereoCameraCalibrationSourceDXR`: `UNKNOWN` / `FACTORY` / `MEASURED`) for `RAW` and `RECTIFIED` alike, in what was tail padding (no 64-bit size change); plug-in side `xrt_plugin_stereo_camera_calibration::source`, appended and `struct_size`-gated (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE`), re-read with the calibration on a generation change; a plug-in without it reads `UNKNOWN`. |
 | 7, as built | No API change. NV12/BGRA conversions are BT.601 full range (§5.3). |
 | 7 | `XR_STEREO_CAMERA_RECTIFIABLE_BIT_DXR` = `0x20` (appended): set by the runtime exactly when a RECTIFIED stream of the camera delivers rectified frames (natively rectified, or the service's rectifier accepted the calibration at registration). It is the pre-start signal a rectified-only consumer needs: `CALIBRATED` stays set on a pair whose geometry the rectifier rejected, and the RECTIFIED calibration query is a consent point, so neither can be used to filter a camera list. A plug-in's own value of the bit is ignored. Also `XrStereoCameraOrientationDXR` (`XR_TYPE_STEREO_CAMERA_ORIENTATION_DXR` = 1004999318), chained on `XrStereoCameraPropertiesDXR::next`: the clockwise rotation (0/90/180/270) that makes the published frame upright in the device's natural orientation, Camera2 `SENSOR_ORIENTATION` semantics, or `XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR` (`0xFFFFFFFF`); the consumer pre-sets UNKNOWN (§3). Plug-in contract (§9): appended `xrt_plugin_stereo_camera_info::frame_orientation` (0 = unknown, `XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION`); the UVC source reports UNKNOWN (§9a). `displayxr-cli camera list` prints it. No public struct changes size, nothing renumbered |
 | 6 (A2, Android) | No API change. The Android rows of §7: the consent identity is the peer uid's package + signing-certificate digest, the trusted list is built into the runtime, and the consent dialog, the in-use notification with Stop, the lock watch, and "the OS took the camera" = `SUSPENDED` are runtime-owned. A front camera needs a live weave from the same app (`BUSY` otherwise), with or without the developer override |

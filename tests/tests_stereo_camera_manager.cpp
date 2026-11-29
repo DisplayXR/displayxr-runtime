@@ -2532,6 +2532,7 @@ TEST_CASE("spec v8: a still is delivered once, in its own section, with its cali
 	CHECK((info.flags & XRT_PLUGIN_STEREO_CAMERA_STILL_LOSSY_SOURCE) != 0); // lossy source, passed through
 	CHECK(info.calibration.eye[0].width == 640);
 	CHECK(info.calibration.eye[0].fx == Catch::Approx(400.0f));
+	CHECK(info.calibration.source == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY); // the fake's default
 	const uint8_t *row = px.data() + info.plane_offset[0] + (size_t)240 * info.row_pitch[0];
 	CHECK(row[0] == 60);
 	CHECK(row[639] == 60);
@@ -2950,5 +2951,106 @@ TEST_CASE("calibration generation: without the slot the registered calibration s
 	CHECK(c.position[0] == Catch::Approx(0.050).margin(1e-6));
 	CHECK(scm_v8_calib_gen_reads() == 0);
 	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	scm_destroy(f);
+}
+
+/*
+ * Where a calibration comes from (XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE).
+ */
+
+//! RAW and RECTIFIED calibration sources of @p camera_id (UINT32_MAX = the query failed).
+static void
+calib_sources(scm_fixture *f, uint64_t camera_id, uint32_t *raw, uint32_t *rect)
+{
+	xrt_stereo_camera_calibration c;
+	*raw = scm_calibration(f, camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, &c) == XRT_SUCCESS ? c.source : UINT32_MAX;
+	*rect = scm_calibration(f, camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED, &c) == XRT_SUCCESS ? c.source
+	                                                                                             : UINT32_MAX;
+}
+
+TEST_CASE("calibration source: reported for RAW and RECTIFIED, re-read with the numbers on a generation change",
+          "[stereo_camera_manager][v8][calib_generation][calib_source]")
+{
+	scm_v8_set_calib_options(true, true); // service-rectified, generation slot filled
+	scm_v8_set_calib_source(XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY, false);
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	uint32_t raw = 0, rect = 0;
+	calib_sources(f, p.camera_id, &raw, &rect);
+	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY);
+	CHECK(rect == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY); // the rectified numbers derive from it
+	// A mode-sized query carries it too.
+	xrt_stereo_camera_calibration cm;
+	REQUIRE(scm_calibration_mode(f, p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, 160, 120, &cm) == XRT_SUCCESS);
+	CHECK(cm.source == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY);
+
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                        XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+	uint32_t gen0 = 0;
+	REQUIRE(calib_gen_pump(f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) {
+		gen0 = fi.calibration_generation;
+		return true;
+	}));
+
+	// A source change WITHOUT a generation move is not seen (the generation is the signal).
+	scm_v8_set_calib_source(XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED, false);
+	calib_gen_pump(f, id, 400, [](const xrt_stereo_camera_frame_info &) { return false; });
+	calib_sources(f, p.camera_id, &raw, &rect);
+	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY);
+
+	// The served record replaces the factory block: new numbers, new source, generation moved.
+	scm_v8_set_calibration(60.0, true);
+	REQUIRE(calib_gen_pump(
+	    f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) { return fi.calibration_generation != gen0; }));
+	calib_sources(f, p.camera_id, &raw, &rect);
+	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED);
+	CHECK(rect == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED);
+	xrt_stereo_camera_calibration c;
+	REQUIRE(scm_calibration(f, p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, &c) == XRT_SUCCESS);
+	CHECK(c.position[0] == Catch::Approx(0.060).margin(1e-6)); // fetched together with the numbers
+
+	// A source the runtime does not know reads UNKNOWN (also after a change).
+	scm_v8_set_calib_source(7, false);
+	uint32_t gen1 = 0;
+	REQUIRE(calib_gen_pump(f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) {
+		gen1 = fi.calibration_generation;
+		return true;
+	}));
+	scm_v8_set_calibration(60.0, true);
+	REQUIRE(calib_gen_pump(
+	    f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) { return fi.calibration_generation != gen1; }));
+	calib_sources(f, p.camera_id, &raw, &rect);
+	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
+	CHECK(rect == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
+
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	scm_destroy(f);
+	scm_v8_set_calib_source(XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY, false);
+}
+
+TEST_CASE("calibration source: a plug-in built before the field reads UNKNOWN",
+          "[stereo_camera_manager][v8][calib_source]")
+{
+	scm_v8_set_calib_options(true, false);
+	scm_v8_set_calib_source(XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED, true); // never written
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	scm_v8_set_calib_source(XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY, false);
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	uint32_t raw = 0, rect = 0;
+	calib_sources(f, p.camera_id, &raw, &rect);
+	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
+	CHECK(rect == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
 	scm_destroy(f);
 }

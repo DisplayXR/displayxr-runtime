@@ -3397,6 +3397,36 @@ raw_k_for_size(const struct xrt_plugin_stereo_camera_calibration *c,
 }
 
 /*!
+ * The calibration source of a plug-in calibration (xrt_plugin_stereo_camera_calibration::source):
+ * UNKNOWN when there is none, it is a nominal model, its struct_size does not cover the field, or
+ * the value is not one this runtime knows.
+ */
+static uint32_t
+calib_source_of(bool have_calib, bool nominal, const struct xrt_plugin_stereo_camera_calibration *c)
+{
+	if (!have_calib || nominal ||
+	    c->struct_size < offsetof(struct xrt_plugin_stereo_camera_calibration, source) + sizeof(c->source)) {
+		return XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN;
+	}
+	switch (c->source) {
+	case XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY:
+	case XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED: return c->source;
+	default: return XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN;
+	}
+}
+
+//! Short name of a calibration source, for logs.
+static const char *
+calib_source_name(uint32_t source)
+{
+	switch (source) {
+	case XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY: return "FACTORY";
+	case XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED: return "MEASURED";
+	default: return "UNKNOWN";
+	}
+}
+
+/*!
  * The RAW calibration @p c for frames of @p w x @p h per eye (via the default
  * mode @p dw x @p dh, see raw_k_for_size; 0 x 0 = v7, its own image size); @p output RECTIFIED = a natively rectified
  * source (model NONE). Pose: the right camera in the left camera's frame.
@@ -3476,6 +3506,7 @@ struct scam_still_job
 	uint32_t generation;
 	bool have_calib;
 	struct xrt_plugin_stereo_camera_calibration calib;
+	uint32_t calib_source; //!< xrt_plugin_stereo_camera_calibration_source of the still's calibration
 };
 
 //! A produced still, not yet attached to its stream.
@@ -3582,6 +3613,7 @@ still_produce(struct scam_camera *cam,
 			calib.output = output;
 		}
 	}
+	calib.source = job->calib_source; // RAW and RECTIFIED alike
 
 	struct u_stereo_camera_planes lay;
 	if (!u_stereo_camera_layout(job->format, st->width, st->height, &lay)) {
@@ -3882,6 +3914,7 @@ camera_v8_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera 
 	job.def_h = cam->info.eye_height;
 	job.have_calib = cam->have_calib && !cam->calib_nominal;
 	job.calib = cam->calib;
+	job.calib_source = calib_source_of(cam->have_calib, cam->calib_nominal, &cam->calib);
 	const uint64_t sid = s->id;
 	os_mutex_unlock(&m->lock);
 	struct scam_still_out out;
@@ -3979,6 +4012,8 @@ camera_calib_refresh_locked(struct ipc_server_stereo_camera *m, struct scam_came
 	}
 	const double old_b = calib_baseline_mm(&cam->calib), new_b = calib_baseline_mm(&c);
 	const double old_fx = cam->calib.k[0][0], new_fx = c.k[0][0];
+	const char *old_src = calib_source_name(calib_source_of(cam->have_calib, cam->calib_nominal, &cam->calib));
+	const char *new_src = calib_source_name(calib_source_of(true, cam->calib_nominal, &c));
 	struct scam_rectifier *old = NULL;
 	cam->calib = c;
 	if (nr != NULL) {
@@ -3987,13 +4022,13 @@ camera_calib_refresh_locked(struct ipc_server_stereo_camera *m, struct scam_came
 	}
 	const uint32_t prev = cam->calibration_generation++;
 	U_LOG_W(
-	    "stereo camera %llu \"%s\": calibration changed by its source (plug-in generation %u -> %u): baseline "
-	    "%.3f -> %.3f mm, left fx %.2f -> %.2f px at %ux%u, T (%.3f, %.3f, %.3f) mm%s; calibrationGeneration %u -> "
-	    "%u",
-	    (unsigned long long)cam->camera_id, cam->info.display_name, old_gen, gen, old_b, new_b, old_fx, new_fx,
-	    c.image_width, c.image_height, c.translation_right_from_left_mm[0], c.translation_right_from_left_mm[1],
-	    c.translation_right_from_left_mm[2], nr != NULL ? "; rectifier rebuilt" : "", prev,
-	    cam->calibration_generation);
+	    "stereo camera %llu \"%s\": calibration changed by its source (plug-in generation %u -> %u): source "
+	    "%s -> %s, baseline %.3f -> %.3f mm, left fx %.2f -> %.2f px at %ux%u, T (%.3f, %.3f, %.3f) mm%s; "
+	    "calibrationGeneration %u -> %u",
+	    (unsigned long long)cam->camera_id, cam->info.display_name, old_gen, gen, old_src, new_src, old_b, new_b,
+	    old_fx, new_fx, c.image_width, c.image_height, c.translation_right_from_left_mm[0],
+	    c.translation_right_from_left_mm[1], c.translation_right_from_left_mm[2],
+	    nr != NULL ? "; rectifier rebuilt" : "", prev, cam->calibration_generation);
 	if (old != NULL) {
 		// The old maps were only ever used by this thread; its worker is joined unlocked.
 		os_mutex_unlock(&m->lock);
@@ -7010,6 +7045,7 @@ fill_calibration_locked(const struct scam_camera *cam,
 			h = cam->info.eye_height;
 		}
 		if (calibration_from_geo(&cam->rect->geo, f, cx, cy, w, h, out_calib)) {
+			out_calib->source = calib_source_of(cam->have_calib, cam->calib_nominal, &cam->calib);
 			return;
 		}
 		// The source's current mode cannot serve this size (e.g. it runs 16:9
@@ -7025,9 +7061,11 @@ fill_calibration_locked(const struct scam_camera *cam,
 		if (u_stereo_rectify_compute(&in, &g)) {
 			(void)calibration_from_geo(&g, g.f, g.cx, g.cy, w, h, out_calib);
 		}
+		out_calib->source = calib_source_of(cam->have_calib, cam->calib_nominal, &cam->calib);
 		return;
 	}
 	calibration_raw_scaled(&cam->calib, output, cam->info.eye_width, cam->info.eye_height, w, h, out_calib);
+	out_calib->source = calib_source_of(cam->have_calib, cam->calib_nominal, &cam->calib);
 }
 
 /*!

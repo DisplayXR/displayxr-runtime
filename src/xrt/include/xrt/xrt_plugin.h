@@ -1054,10 +1054,22 @@ struct xrt_plugin_stereo_camera_info
 	uint32_t frame_orientation;
 };
 
+//! Where a calibration's numbers come from. Values equal XrStereoCameraCalibrationSourceDXR.
+enum xrt_plugin_stereo_camera_calibration_source
+{
+	//! Not known, or not reported (also every plug-in built before the field).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN = 0,
+	//! Written once at manufacture (a factory block stored on the device).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY = 1,
+	//! Measured later on this unit (a calibration tool, a served per-unit record).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED = 2,
+};
+
 /*!
  * RAW calibration of ONE camera — the device behind that camera index (its
  * device_identity), never "the first calibration on the machine" and never
- * another device's.
+ * another device's. The runtime sets @ref struct_size and zero-fills the rest;
+ * the plug-in must not write past it (copy min(struct_size, its own sizeof)).
  */
 struct xrt_plugin_stereo_camera_calibration
 {
@@ -1072,6 +1084,22 @@ struct xrt_plugin_stereo_camera_calibration
 	double distortion[2][8];
 	double rotation_right_from_left[3][3];
 	double translation_right_from_left_mm[3];
+
+	/*
+	 * Appended (XR_DXR_stereo_camera v8), gated by @ref struct_size. A plug-in
+	 * built before it copies only the fields above, so the runtime's zero
+	 * fill reads UNKNOWN. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE.
+	 */
+
+	/*!
+	 * @ref xrt_plugin_stereo_camera_calibration_source of these numbers. A
+	 * change of it is a change of calibration: the plug-in moves
+	 * xrt_plugin_iface::stereo_camera_get_calibration_generation, and the
+	 * runtime re-reads it with the numbers. Apps see it as
+	 * XrStereoCameraCalibrationDXR::source.
+	 */
+	uint32_t source;
 };
 
 /*!
@@ -2412,6 +2440,14 @@ struct xrt_plugin_iface
  * header can #ifdef-guard filling it.
  */
 #define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION 1
+
+/*!
+ * Defined when @ref xrt_plugin_stereo_camera_calibration carries
+ * xrt_plugin_stereo_camera_calibration::source (appended, gated by its
+ * struct_size; XR_DXR_stereo_camera v8), so a plug-in built against an older
+ * runtime header can #ifdef-guard filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE 1
 
 //! True when @p iface's struct_size covers slot @p field and the slot is set.
 #define XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, field)                                                                    \

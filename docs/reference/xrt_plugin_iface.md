@@ -1290,6 +1290,11 @@ metering point in the raw left eye, at most one still in flight, frames paused �
 `sim_display`'s fake implements all eight. `tests_stereo_camera` pins the order;
 `sizeof(struct xrt_plugin_iface)` grew by 64 bytes on 64-bit.
 
+One more after them, now the last member: `uint32_t (*stereo_camera_get_calibration_generation)(inst,
+index)` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`) — the plug-in moves it whenever
+`stereo_camera_get_calibration` would return different numbers or a different source; the service
+re-reads the calibration and moves the frames' `calibrationGeneration` (spec §9b).
+
 ## Aux surface — separate from the iface
 
 Logging, debug-variable tracking, frame metrics, Perfetto tracing, and unique-ID generation are **not** plumbed through this iface. Plug-ins reach them by linking the runtime DLL's import library (`DisplayXRClient.lib`) and getting `__declspec(dllimport)`'d symbols. See [ADR-019](../adr/ADR-019-vendor-plugin-aux-boundary.md) for the rationale.

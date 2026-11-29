@@ -252,7 +252,9 @@ struct xrt_stereo_camera_intrinsics
 struct xrt_stereo_camera_calibration
 {
 	uint32_t output; //!< enum xrt_stereo_camera_output these numbers describe
-	uint32_t reserved;
+	//! enum xrt_plugin_stereo_camera_calibration_source (= XrStereoCameraCalibrationSourceDXR) of the
+	//! calibration these numbers derive from, RAW and RECTIFIED alike (was reserved; same wire size).
+	uint32_t source;
 	struct xrt_stereo_camera_intrinsics eye[2];
 	//! The RIGHT camera's pose in the LEFT camera's frame (x_L = R(q) x_R + p):
 	//! quaternion x y z w = R^T of the plug-in's OpenCV x_R = R x_L + T.

@@ -1220,7 +1220,10 @@ static struct
 	double baseline_mm; //!< 0 = 50
 	uint32_t calib_gen;
 	uint32_t gen_reads;
-} g_v8 = {.lock = PTHREAD_MUTEX_INITIALIZER};
+	// Calibration source (scm_v8_set_calib_source): NOT reset by create.
+	uint32_t calib_source;
+	bool calib_source_legacy; //!< a plug-in built before the field: never writes it
+} g_v8 = {.lock = PTHREAD_MUTEX_INITIALIZER, .calib_source = XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY};
 
 #define V8_MODES 6
 static const struct xrt_plugin_stereo_camera_mode k_v8_modes[V8_MODES] = {
@@ -1278,7 +1281,12 @@ v8_get_calibration(struct xrt_plugin_instance *inst, uint32_t index, struct xrt_
 	pthread_mutex_lock(&g_v8.lock);
 	const double a = g_v8.yaw_deg * 3.14159265358979323846 / 180.0;
 	const double b = g_v8.baseline_mm > 0.0 ? g_v8.baseline_mm : 50.0;
+	const uint32_t source = g_v8.calib_source;
+	const bool legacy = g_v8.calib_source_legacy;
 	pthread_mutex_unlock(&g_v8.lock);
+	if (!legacy) {
+		out->source = source;
+	}
 	out->rotation_right_from_left[0][0] = cos(a);
 	out->rotation_right_from_left[0][2] = sin(a);
 	out->rotation_right_from_left[1][1] = 1.0;
@@ -1532,6 +1540,15 @@ scm_v8_set_calibration(double baseline_mm, bool bump_generation)
 	if (bump_generation) {
 		g_v8.calib_gen++;
 	}
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+void
+scm_v8_set_calib_source(uint32_t source, bool legacy)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.calib_source = source;
+	g_v8.calib_source_legacy = legacy;
 	pthread_mutex_unlock(&g_v8.lock);
 }
 
