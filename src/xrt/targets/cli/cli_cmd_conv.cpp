@@ -68,6 +68,7 @@
 #include "conversion/conv_model_store.h"
 #include "conversion/conv_model_build.h"
 #include "cli_conv_models_build.h"
+#include "cli_conv_models_pick.h"
 
 #ifdef CLI_HAVE_IPC
 #include "xrt/xrt_results.h"
@@ -1363,7 +1364,7 @@ fetch_one(const char *src_arg, int argc, const char **argv, conv_model_store *s,
 	// §5.6.3: --events streams NDJSON on stdout (the Dashboard's Build); human text goes to stderr.
 	const bool events = cli_has_flag(argc, argv, "--events");
 	json = json || events;
-	const std::vector<std::string> only = cli_flag_values(argc, argv, "--model");
+	std::vector<std::string> only = cli_flag_values(argc, argv, "--model");
 	std::string src;
 	if (!cli_conv_resolve_pack(src_arg, src)) {
 		return 2;
@@ -1373,6 +1374,36 @@ fetch_one(const char *src_arg, int argc, const char **argv, conv_model_store *s,
 	if (!conv_pack_load_url(src.c_str(), pack.get(), err, sizeof(err))) {
 		fprintf(json ? stderr : stdout, "conv models fetch: %s\n", err);
 		return 2;
+	}
+	std::vector<cli_conv_auto_pick> picks;
+	const auto auto_at = std::find(only.begin(), only.end(), std::string(CLI_CONV_MODEL_AUTO));
+	if (auto_at != only.end() && conv_pack_find_model(pack.get(), CLI_CONV_MODEL_AUTO) == nullptr) {
+		// `--model auto`: the model this machine's provider picks (its capability row), then as if named.
+		only.erase(std::remove(only.begin(), only.end(), std::string(CLI_CONV_MODEL_AUTO)), only.end());
+		auto snap = std::make_unique<xrt_status_snapshot>();
+		auto policy = std::make_unique<target_conv_policy>();
+		std::string why;
+		fetch_rows(snap.get(), policy.get(), why);
+		picks = cli_conv_models_auto(pack.get(), snap->conv_tasks, snap->conv_task_count, snap->conv_providers,
+		                             snap->conv_provider_count);
+		FILE *human = json ? stderr : stdout;
+		if (picks.empty()) {
+			fprintf(human,
+			        "conv models fetch: --model auto: no capability of provider '%s' names a model of pack "
+			        "'%s' on this machine (is the provider installed and does it list this pack? see "
+			        "`displayxr-cli conv status`); name the model with --model <name>\n",
+			        pack->provider, pack->pack);
+			return 2;
+		}
+		const char *from = snap->source == XRT_STATUS_SOURCE_HEADLESS ? "headless describe" : "running service";
+		for (const cli_conv_auto_pick &k : picks) {
+			fprintf(human, "--model auto: %s (what %s picks for %s on this machine, from the %s%s)\n",
+			        k.model.c_str(), k.provider.c_str(), k.task.c_str(), from,
+			        k.selected ? "" : "; not the task's selection right now");
+			if (std::find(only.begin(), only.end(), k.model) == only.end()) {
+				only.push_back(k.model);
+			}
+		}
 	}
 	cJSON *o = json ? cJSON_CreateObject() : nullptr;
 	if (o != nullptr && events) {
@@ -1384,6 +1415,17 @@ fetch_one(const char *src_arg, int argc, const char **argv, conv_model_store *s,
 	if (o != nullptr) {
 		cJSON_AddStringToObject(o, "pack", pack->pack);
 		cJSON_AddStringToObject(o, "store_root", conv_model_store_root(s));
+		if (!picks.empty()) {
+			cJSON *ap = cJSON_AddArrayToObject(o, "model_auto");
+			for (const cli_conv_auto_pick &k : picks) {
+				cJSON *e = cJSON_CreateObject();
+				cJSON_AddStringToObject(e, "task", k.task.c_str());
+				cJSON_AddStringToObject(e, "model", k.model.c_str());
+				cJSON_AddStringToObject(e, "provider", k.provider.c_str());
+				cJSON_AddBoolToObject(e, "selected", k.selected);
+				cJSON_AddItemToArray(ap, e);
+			}
+		}
 	} else {
 		P("Pack '%s' (%u models) -> %s\n", pack->pack, pack->model_count, conv_model_store_root(s));
 	}
@@ -1704,8 +1746,9 @@ usage(void)
 	P("  models list|verify|prune|init [--json] [--root <dir>]   the runtime-owned model store\n");
 	P("  models fetch <pack-url|path> [--prefetch] [--model <name>] [--installer] [--allow-research-only]\n"
 	  "                                      the write protocol, here (research-only models need the opt-in)\n");
-	P("  models fetch <pack> --model <name> [--accept-license <id>] [--events] [--json]\n"
-	  "                                      a locally built model: runs the signed builder (§5.6)\n");
+	P("  models fetch <pack> --model <name|auto> [--accept-license <id>] [--events] [--json]\n"
+	  "                                      a locally built model: runs the signed builder (§5.6);\n"
+	  "                                      auto = the model this machine's provider picks (`conv status`)\n");
 	P("  models cancel|remove <pack> --model <name>   stop a running build / delete a model's files\n");
 	P("  models license accept|withdraw|status <licence-id>   this user's licence acceptance record\n");
 	P("  research on|off|status [--machine]  AllowResearchOnly: research-only / unknown-licence models may be\n"

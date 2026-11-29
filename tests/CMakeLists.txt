@@ -63,6 +63,7 @@ set(tests
     tests_cli_metres_check
     tests_cli_conv_run_math
     tests_cli_conv_warm_plan
+    tests_cli_conv_models_pick
     tests_cli_lever_catalog
     tests_cli_input_predict
     tests_ipc_macos_keys
@@ -1535,6 +1536,12 @@ target_include_directories(tests_cli_conv_run_math PRIVATE ${PROJECT_SOURCE_DIR}
 # `conv warm <id>`: one verdict per task, never one per row. Header-only.
 target_include_directories(tests_cli_conv_warm_plan PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
 target_link_libraries(tests_cli_conv_warm_plan PRIVATE xrt-interfaces)
+
+# `conv models fetch`: a shared licence announced once per run; `--model auto` =
+# the model the provider's capability row names. Header-only.
+target_include_directories(tests_cli_conv_models_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
+target_link_libraries(tests_cli_conv_models_pick PRIVATE xrt-interfaces displayxr::conversion_store)
+set_target_properties(tests_cli_conv_models_pick PROPERTIES CXX_STANDARD 17)
 
 # perf-settings Phase 2A: the generated Tier 1/2 lever catalog behind
 # `perf list --all` (scripts/gen_lever_catalog.py). Header-only data; aux_util
