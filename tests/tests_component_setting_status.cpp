@@ -52,7 +52,8 @@ static_assert(offsetof(xrt_plugin_iface, get_setting_status) ==
 static_assert(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) ==
                   offsetof(xrt_plugin_iface, get_setting_status) + sizeof(xrt_component_get_setting_status_fn_t),
               "get_rendering_modes_for_monitor must directly follow get_setting_status");
-// XR_DXR_stereo_camera v8 appended its eight slots right after get_rendering_modes_for_monitor (pinned in tests_stereo_camera).
+// XR_DXR_stereo_camera v8 appended its eight slots right after get_rendering_modes_for_monitor (pinned in
+// tests_stereo_camera).
 static_assert(offsetof(xrt_plugin_iface, stereo_camera_enumerate_modes) ==
                   offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) +
                       sizeof(((xrt_plugin_iface *)nullptr)->get_rendering_modes_for_monitor),

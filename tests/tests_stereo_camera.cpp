@@ -488,7 +488,8 @@ TEST_CASE("plug-in iface: camera slots are appended after lift and platform-stat
 		older.stereo_camera_set_mode = [](xrt_plugin_stereo_camera *, uint32_t) -> xrt_result_t {
 			return XRT_SUCCESS;
 		};
-		older.struct_size = (uint32_t)(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) + sizeof(void *));
+		older.struct_size =
+		    (uint32_t)(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) + sizeof(void *));
 		CHECK_FALSE(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_set_mode));
 		older.struct_size = (uint32_t)sizeof(xrt_plugin_iface);
 		CHECK(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_set_mode));
