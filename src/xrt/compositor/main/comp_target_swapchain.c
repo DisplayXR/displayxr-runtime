@@ -423,14 +423,17 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	for (uint32_t i = 0; i < count; i++) {
 		// #206 (per-session route): the weave->scanout residual of this past
 		// present, when its weave start was stamped. The last measured sample,
-		// unsmoothed; a stalled frame (>= 200 ms) is not a latency.
+		// unsmoothed; a stalled frame (>= 100 ms) is not a latency.
 		cts->weave_scanout.margin_ns = (int64_t)timings[i].presentMargin;
 		const uint32_t slot = timings[i].presentID % ARRAY_SIZE(cts->weave_scanout.ring);
 		if (cts->weave_scanout.ring[slot].present_id == timings[i].presentID &&
 		    cts->weave_scanout.ring[slot].start_ns != 0 &&
 		    timings[i].actualPresentTime > cts->weave_scanout.ring[slot].start_ns) {
 			const uint64_t r = timings[i].actualPresentTime - cts->weave_scanout.ring[slot].start_ns;
-			if (r < 200ULL * 1000 * 1000) {
+			// Under 100 ms: the first frame of a session takes ~170 ms to
+			// reach the glass (pipelines, first weave) and would otherwise be
+			// the horizon of the second.
+			if (r < 100ULL * 1000 * 1000) {
 				cts->weave_scanout.residual_ns = r;
 				cts->weave_scanout.residual_at_ns = (uint64_t)now_ns;
 				cts->weave_scanout.samples++;
