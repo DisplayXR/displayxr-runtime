@@ -229,7 +229,7 @@ static struct
 	int64_t shift_sum_ns;     //!< how far they were moved from the pacer's (trace)
 	// Draining the present queue (android_oop_drain_tick).
 	uint32_t drain_holdoff;  //!< ticks until the next drain may happen
-	uint64_t drain_floor_ns; //!< the floor when the last drain was tried
+	uint64_t drain_floor_ns; //!< the measured weave->scanout floor when the last drain was tried
 	int drain_tried;         //!< a drain waits for its check: 1 = backlog rule, 2 = floor rule
 	bool drain_floor_off;    //!< a drain changed nothing: no more drains on the floor rule
 	uint64_t drains;         //!< ticks skipped (trace)
@@ -257,24 +257,27 @@ android_oop_drain_tick(struct comp_target *ct)
 	if (!g_oop_grid.locked) {
 		return false;
 	}
-	uint64_t floor_ns = 0, period_ns = 0;
-	const uint32_t run = comp_target_swapchain_get_present_backlog(ct, &floor_ns, &period_ns);
+	uint64_t floor_ns = 0, raw_ns = 0, period_ns = 0;
+	const uint32_t run = comp_target_swapchain_get_present_backlog(ct, &floor_ns, &raw_ns, &period_ns);
 	if (g_oop_grid.drain_holdoff > 0) {
 		if (--g_oop_grid.drain_holdoff == 0 && g_oop_grid.drain_tried != 0) {
-			const bool by_run = g_oop_grid.drain_tried == 1;
-			const bool no_help = by_run ? run >= 3 : floor_ns + period_ns / 2 > g_oop_grid.drain_floor_ns;
+			// Did that tick take a frame out of the queue? The measured time
+			// is then half a period or more shorter than before it. A queue
+			// two deep is drained twice: only a drain that changed nothing
+			// says the time is the weave's own.
+			const bool no_help = raw_ns + period_ns / 2 > g_oop_grid.drain_floor_ns;
 			g_oop_grid.drain_tried = 0;
 			if (no_help) {
 				comp_target_swapchain_accept_floor(ct);
 				g_oop_grid.drain_floor_off = true;
-				U_LOG_W("#206: phase lock: a skipped tick did not shorten weave->scanout (floor %.1f ms): that "
-				        "is the weave's own cost, not a queued frame; taken as the new floor",
-				        (double)g_oop_grid.drain_floor_ns / 1e6);
+				U_LOG_W("#206: phase lock: a skipped tick did not shorten weave->scanout (%.1f ms before, %.1f ms "
+				        "after): that is the weave's own cost, not a queued frame; taken as the new floor",
+				        (double)g_oop_grid.drain_floor_ns / 1e6, (double)raw_ns / 1e6);
 			}
 		}
 		return false;
 	}
-	if (period_ns == 0) {
+	if (period_ns == 0 || raw_ns == 0) {
 		return false;
 	}
 	const bool by_run = run >= 3;
@@ -284,7 +287,7 @@ android_oop_drain_tick(struct comp_target *ct)
 	}
 	g_oop_grid.drain_holdoff = 20;
 	g_oop_grid.drain_tried = by_run ? 1 : 2;
-	g_oop_grid.drain_floor_ns = floor_ns;
+	g_oop_grid.drain_floor_ns = raw_ns;
 	g_oop_grid.drains++;
 	return true;
 }
