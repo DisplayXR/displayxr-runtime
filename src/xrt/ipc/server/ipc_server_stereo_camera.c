@@ -3499,7 +3499,7 @@ struct scam_still_job
 	uint32_t format;
 	bool raw_allowed; //!< may a RAW-flagged still reach this client
 	bool natively_rectified;
-	bool service_rect; //!< the service rectifies this camera (cam->rect)
+	bool service_rect;                     //!< the service rectifies this camera (cam->rect)
 	struct u_stereo_rectify_input base_in; //!< the rectifier's default-mode input
 	double v_offset, v_slope;              //!< the online correction in force (normalised)
 	uint32_t def_w, def_h;                 //!< the camera's default mode
