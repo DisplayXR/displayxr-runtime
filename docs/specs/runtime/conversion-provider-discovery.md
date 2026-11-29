@@ -1239,9 +1239,10 @@ variant's files), `local_build` {`recipe`, `variant`, `tool` {`id`, `catalog_id`
   the generator has no registry of packs: they are passed to it, `gen_catalog.py generate|verify
   --pack <manifest|dir>` (repeatable), and the check covers every item asset and every external
   prerequisite's asset.
-- The runtime bundle and `versions.json`: the builder is **not** in the default bundle; whether it
-  gets a `versions.json` field follows the membership rule there (an installable released asset),
-  added by its first release, opt-in like `--with browser`.
+- The runtime bundle and `versions.json`: the builder is **not** in the default bundle. Its
+  `versions.json` field is `model_builder`, pinning its own tag line `model-builder-vX.Y.Z` in
+  `displayxr-conversion-open` (versions-json-autobump.md, "The `model_builder` field"); it is
+  offered from the catalog, not by `setup-displayxr`.
 
 #### 5.6.7 Platforms
 
