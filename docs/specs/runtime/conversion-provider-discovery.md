@@ -1008,6 +1008,15 @@ runs a build.** `model_request` in the service or a satellite never does: a miss
 still reads `ABSENT` with `XRT_CONV_FAIL_MODEL` and logs `build-locally` (§5.3), and an installer
 never builds (`--installer` refuses a buildable model, as it refuses every non-commercial one).
 
+`--model auto` (unless the pack has a model named `auto`) names the model this machine's provider
+would load: per task, the `model_id` of the pack's provider's capability row in the conversion
+status (`conv status`: the service's rows, else the headless describe), the selected row first, then
+selection order. The provider makes that choice (the open provider's `MODEL=auto`), never the CLI.
+The pick is printed (stderr under `--json` / `--events`, and as `model_auto` in the JSON) and the
+fetch proceeds as if it had been named; with no such row it exits 2 and says why. The "Accepting
+licence" notice for `--accept-license` is printed once per licence id per run, however many builds
+share the licence.
+
 In order, failing closed (the first failure is the result; nothing is written to the store):
 
 1. **Policy.** The model is non-commercial, so the `AllowResearchOnly` gate (§3.1, POSIX §3.5) or
