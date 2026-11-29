@@ -91,6 +91,30 @@ COMPONENT_INSTALL_MARKER_MACOS_conversion_open=""
 COMPONENT_INSTALL_MARKER_WINDOWS_conversion_open="HKLM\Software\DisplayXR\ConversionProviders\open-conversion"
 COMPONENT_INSTALL_MARKER_LINUX_conversion_open=""
 
+# --- model_builder ---
+# The model builder (conversion-provider-discovery.md §5.6): a signed tool that
+# builds a research-only conversion model on the user's machine from its
+# official checkpoint, run by `displayxr-cli conv models fetch` and the
+# Dashboard. Registers HKLM\Software\DisplayXR\ModelBuilders\open-model-builder
+# (its `Version` value is written last, so it is the installed marker). It ships
+# from displayxr-conversion-open on its OWN version line: tags are
+# `model-builder-vX.Y.Z`, separate from the provider's vX.Y.Z (versions-bump.yml
+# validates that shape for this field).
+#
+# Not part of the default install, not in the bundle, and not installed by
+# setup-displayxr: it is offered from the signed catalog only, as a research
+# item (catalog id open-conversion-model-builder, never pre-ticked). The table
+# entry exists so the catalog generator and this table name one repo.
+# Linux: displayxr-model-builder_<ver>_amd64.deb is planned, not released yet,
+# so the .deb glob stays empty (declare it only once a pinned release carries it).
+COMPONENT_REPO_model_builder="DisplayXR/displayxr-conversion-open"
+COMPONENT_PKG_MACOS_model_builder=""
+COMPONENT_EXE_WINDOWS_model_builder="DisplayXRModelBuilderSetup-*.exe"
+COMPONENT_DEB_LINUX_model_builder=""
+COMPONENT_INSTALL_MARKER_MACOS_model_builder=""
+COMPONENT_INSTALL_MARKER_WINDOWS_model_builder="HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder"
+COMPONENT_INSTALL_MARKER_LINUX_model_builder=""
+
 # --- leia_conversion ---
 # Leia 2D-to-3D conversion provider (ADR-053), split out of the Leia SR plug-in
 # into its own repo. Registers ConversionProviders\leia-conversion (ProbeOrder 50).

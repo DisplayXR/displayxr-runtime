@@ -466,6 +466,27 @@ for `displayxr-runtime`), gated on the repository variable `DXR_VERSIONS_BUMP ==
 'true'` as the Ultraleap provider's is, so a release made before the hub knows the
 field dispatches nothing.
 
+## The `model_builder` field
+
+The model builder (`conversion-provider-discovery.md` §5.6): the signed tool that
+builds a research-only conversion model on the user's machine from its official
+checkpoint. It ships from `DisplayXR/displayxr-conversion-open`, the open
+conversion provider's repository, on **its own version line**: its tags are
+`model-builder-vX.Y.Z`, next to the provider's `vX.Y.Z`. The pin is the tag
+verbatim (`"model_builder": "model-builder-v1.0.0"`), so it is the second field
+whose tag shape is not plain `vX.Y.Z`, and `versions-bump.yml` validates it with
+its own case arm (`^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$`).
+
+| | |
+|---|---|
+| Orchestrator / bundle | neither: not in the default install, not in `DisplayXRBundle-*` (listed in `displayxr-installer`'s `$IntentionallyUnbundled`), and `setup-displayxr` does not install it |
+| Catalog | schema 2 only: item `open-conversion-model-builder`, class `model_builder`, `research: true` (never pre-ticked, never detected); Windows asset `DisplayXRModelBuilderSetup-<v>.exe`, installed marker `HKLM\Software\DisplayXR\ModelBuilders\open-model-builder\Version`. `gen_catalog.py` reads the release at `<tag_prefix>v<version>` |
+| Bump gate | none: it is a process the runtime runs, not a plug-in, so it negotiates no ABI |
+| First release | `model-builder-v1.0.0` dispatched no bump; the field was added by hand, so it is not in `FIRST_RELEASE_FIELDS` |
+
+`scripts/tests/test_component_tables.py` checks that every pin passes its own
+field's shape in `versions-bump.yml`.
+
 ### A component with no release yet
 
 A pin must name a tag that exists. Three consumers break on one that does not:

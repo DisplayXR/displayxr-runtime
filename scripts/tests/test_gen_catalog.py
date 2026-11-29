@@ -649,6 +649,54 @@ class ModelBuilderItem(unittest.TestCase):
         self.assertEqual(gen_catalog.validate_v2(v2), [])
         self.assertEqual(gen_catalog.RESEARCH_BADGE, "Research preview (non-commercial)")
 
+    def test_release_row_reads_its_own_tag_line(self):
+        comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "model_builder")
+        self.assertEqual(comp["repo"], "displayxr-conversion-open")
+        self.assertEqual(comp["registry_version"],
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")
+        self.assertEqual(gen_catalog.pin_version(comp, "model-builder-v1.0.0"), "1.0.0")
+        # The provider's own tags, and near misses, are not this component's tags.
+        for bad in ("v1.0.0", "1.0.0", "model-builder-1.0.0", "model-builder-v1.0", "", None):
+            with self.subTest(pin=bad):
+                self.assertIsNone(gen_catalog.pin_version(comp, bad))
+        self.assertEqual(gen_catalog.release_tag(comp, "1.0.0"), "model-builder-v1.0.0")
+        # Every other component keeps the plain vX.Y.Z shape.
+        shell = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "shell")
+        self.assertEqual(gen_catalog.pin_version(shell, "v2.4.2"), "2.4.2")
+        self.assertIsNone(gen_catalog.pin_version(shell, "model-builder-v2.4.2"))
+        self.assertEqual(gen_catalog.release_tag(shell, "2.4.2"), "v2.4.2")
+
+    def test_generate_asks_for_the_prefixed_release_and_lists_a_research_item(self):
+        saved = {n: getattr(gen_catalog, n) for n in ("api_json", "download", "hash_file", "warn", "info")}
+        asked = []
+        asset = {"name": "DisplayXRModelBuilderSetup-1.0.0.exe", "size": 4, "id": 7,
+                 "browser_download_url": "https://example.invalid/DisplayXRModelBuilderSetup-1.0.0.exe"}
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.api_json = lambda path: asked.append(path) or {"assets": [asset]}
+            gen_catalog.download = lambda url, dest: (4, SHA_C)
+            with tempfile.TemporaryDirectory() as d:
+                out = gen_catalog.build_extra_components({"model_builder": "model-builder-v1.0.0"},
+                                                         lambda p: "Leia, Inc.", d)
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
+        self.assertEqual(asked, ["/repos/DisplayXR/displayxr-conversion-open/releases/tags/model-builder-v1.0.0"])
+        self.assertEqual(out["model_builder"]["recommended"], "1.0.0")
+        self.assertEqual(out["model_builder"]["windows"]["file"], "DisplayXRModelBuilderSetup-1.0.0.exe")
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=out)
+        item = [i for i in v2["items"] if i["id"] == "open-conversion-model-builder"][0]
+        self.assertIs(item["research"], True)
+        self.assertNotIn("recommended", item)
+        self.assertEqual(item["aliases"], ["model_builder"])
+        self.assertEqual(list(item["assets"]), ["windows-x64"])  # no Linux asset is listed yet
+        a = item["assets"]["windows-x64"]
+        self.assertEqual(a["installed"], {"kind": "registry_sz", "path":
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version"})
+        self.assertEqual(a["uninstall"]["path"],
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\UninstallString")
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+
 
 # --------------------------------------------------------------------------- #2737
 

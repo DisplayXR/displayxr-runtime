@@ -115,6 +115,10 @@ COMPONENTS = [
 #   source_repo    where `floor` is read, when the releases live in another repo
 #   runtime_exact  where the provider pins the ONE runtime it was built at, read
 #                  at the released tag: the item then carries runtime.min == max
+#   tag_prefix     the release tag is <tag_prefix>vX.Y.Z, not vX.Y.Z: a component
+#                  with its own version line in a repo that also tags something
+#                  else (the model builder in displayxr-conversion-open); the
+#                  versions.json pin carries the same prefix
 # Nothing here is a version: every number is read from the release.
 V2_ONLY_COMPONENTS = [
     {
@@ -180,6 +184,22 @@ V2_ONLY_COMPONENTS = [
         "registry_version": "HKLM\\Software\\DisplayXR\\WorkspaceControllers\\shell\\Version",
         "floor": {"consumer_floor": "displayxr-shell-pvt"},
         "floor_required": True,
+    },
+    {
+        # The model builder (conversion-provider-discovery.md §5.6): a research
+        # item (V2_ITEMS), never recommended. Its own version line in the open
+        # conversion provider's repo: tags are model-builder-vX.Y.Z. Windows
+        # only: schema 2 lists no Linux asset yet, and the planned
+        # displayxr-model-builder_<v>_amd64.deb is not released.
+        "name": "model_builder",
+        "pin": "model_builder",
+        "repo": "displayxr-conversion-open",
+        "tag_prefix": "model-builder-",
+        "asset": "DisplayXRModelBuilderSetup-{v}.exe",
+        "args": ["/S"],
+        # Its installer writes the ModelBuilders row's Version value last, so
+        # the value's presence is the installed marker (§5.6.3).
+        "registry_version": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version",
     },
 ]
 
@@ -608,7 +628,7 @@ def fetch_detect_manifest(comp, tag):
 def windows_block(comp, version, verifier, download_dir, registry_version=None):
     repo = comp["repo"]
     asset_name = comp["asset"].format(v=version) if "asset" in comp else None
-    tag = "v" + version
+    tag = release_tag(comp, version)
     try:
         rel = api_json(f"/repos/{ORG}/{repo}/releases/tags/{tag}")
     except urllib.error.HTTPError as e:
@@ -685,6 +705,23 @@ def cmake_set_value(repo, spec, tag):
     return SEMVER_RE.match(m.group(1)).group(1)
 
 
+def pin_version(comp, pin):
+    """X.Y.Z of a versions.json pin, or None when the pin is not the component's
+    tag shape (<tag_prefix>vX.Y.Z; the prefix is empty for every other component)."""
+    prefix = comp.get("tag_prefix", "")
+    if not pin or not pin.startswith(prefix):
+        return None
+    m = SEMVER_RE.match(pin[len(prefix):])
+    if not m or (prefix and not pin[len(prefix):].startswith("v")):
+        return None
+    return m.group(1)
+
+
+def release_tag(comp, version):
+    """The release tag of a component's version X.Y.Z."""
+    return comp.get("tag_prefix", "") + "v" + version
+
+
 def build_extra_components(versions, verifier, download_dir):
     """Schema-2-only components, in the schema-1 component shape plus
     `runtime_exact`. A component with no pin has no release yet: not listed."""
@@ -694,12 +731,12 @@ def build_extra_components(versions, verifier, download_dir):
         if pin is None:
             info(f"{comp['name']}: no versions.json pin (no release yet); not listed")
             continue
-        m = SEMVER_RE.match(pin)
-        if not m:
-            warn(f"versions.json[{comp['pin']}] = {pin!r} is not vX.Y.Z; component skipped")
+        version = pin_version(comp, pin)
+        if version is None:
+            warn(f"versions.json[{comp['pin']}] = {pin!r} is not {comp.get('tag_prefix', '')}vX.Y.Z; "
+                 "component skipped")
             continue
-        version = m.group(1)
-        tag = "v" + version
+        tag = release_tag(comp, version)
         entry = {"recommended": version}
         if "runtime_exact" in comp:
             exact = cmake_set_value(comp["repo"], comp["runtime_exact"], tag)
@@ -863,10 +900,11 @@ V2_PLATFORM_WINDOWS = "windows-x64"
 # Keyed by the schema-1 component name (the versions.json field).
 V2_ITEMS = {
     # §5.6.6: the signed tool that builds a research-only model on the user's
-    # machine from its official checkpoint. Its versions.json field (and its
-    # V2_ONLY_COMPONENTS row: release repo, asset name, registry_version) is
-    # added by its first release; until then it is not listed. `research`
-    # keeps it out of every default set: never recommended, never detected.
+    # machine from its official checkpoint. Its release facts (repo, tag shape,
+    # asset name, registry_version) are its V2_ONLY_COMPONENTS row, its pin the
+    # versions.json field `model_builder` (first release model-builder-v1.0.0).
+    # `research` keeps it out of every default set: never recommended, never
+    # detected.
     "model_builder": {
         "id": "open-conversion-model-builder",
         "class": "model_builder",

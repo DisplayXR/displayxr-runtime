@@ -170,6 +170,40 @@ class ProviderAbiGates(unittest.TestCase):
         self.assertEqual(self.run_gate("tracking_open", files)[0], 2)
 
 
+class TagShapes(unittest.TestCase):
+    """versions-bump.yml validates each dispatched tag against a per-field shape;
+    every pin in versions.json must pass the shape of its own field."""
+
+    YML = (REPO_ROOT / ".github/workflows/versions-bump.yml").read_text(encoding="utf-8")
+
+    def shape(self, field: str) -> re.Pattern:
+        # `<field>) TAG_RE='<regex>'` arms of the case, then the `*)` default.
+        arms = dict(re.findall(r"(?m)^\s*([\w*]+)\)\s*TAG_RE='([^']+)'", self.YML))
+        self.assertIn("*", arms)
+        return re.compile(arms.get(field, arms["*"]))
+
+    def test_every_pin_passes_its_fields_shape(self):
+        for field, tag in VERSIONS.items():
+            if field.startswith("$"):
+                continue
+            with self.subTest(field=field):
+                self.assertRegex(tag, self.shape(field))
+
+    def test_model_builder_has_its_own_tag_line(self):
+        # Its tags share a repo with the provider's vX.Y.Z, so they carry the tool's name.
+        mb = self.shape("model_builder")
+        self.assertRegex("model-builder-v1.0.0", mb)
+        for bad in ("v1.0.0", "model-builder-1.0.0", "model-builder-v1.0", "x-model-builder-v1.0.0"):
+            self.assertNotRegex(bad, mb)
+        self.assertNotRegex("model-builder-v1.0.0", self.shape("*"))
+        comp = AwaitingFirstRelease.catalog("model_builder")
+        self.assertEqual(comp["tag_prefix"], "model-builder-")
+        self.assertEqual(gen_catalog.release_tag(comp, "1.0.0"), "model-builder-v1.0.0")
+        # A pinned field, so not a first-release field; and no ABI gate (it is not a plug-in).
+        self.assertNotIn("model_builder", avb.FIRST_RELEASE_FIELDS)
+        self.assertNotIn("model_builder", abi.COMPONENT_GATES)
+
+
 class CatalogTable(unittest.TestCase):
     def test_every_catalog_component_is_a_known_component(self):
         for comp in list(gen_catalog.COMPONENTS) + list(gen_catalog.V2_ONLY_COMPONENTS):

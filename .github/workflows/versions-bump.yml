@@ -6,9 +6,11 @@ name: Bump versions.json
 #
 #   {
 #     "field":       "shell" | "leia_plugin" | "conversion_open" | "leia_conversion" |
-#                    "ultraleap" | "tracking_open" | "mcp_tools" | "browser" | "<name>_demo",
+#                    "ultraleap" | "tracking_open" | "model_builder" | "mcp_tools" |
+#                    "browser" | "<name>_demo",
 #     "tag":         "v1.2.3"   (the browser field also still accepts the
-#                                retiring "preview-0.1.16" shape)
+#                                retiring "preview-0.1.16" shape; the
+#                                model_builder field takes "model-builder-v1.0.0")
 #     "source_repo": "DisplayXR/displayxr-<repo>"
 #   }
 #
@@ -101,6 +103,11 @@ jobs:
             # (preview-150.0.7871.129). vX.Y.Z is exactly 3, as everywhere else.
             browser) TAG_RE='^(preview-[0-9]+(\.[0-9]+){2,3}|v[0-9]+\.[0-9]+\.[0-9]+)$'
                      TAG_SHAPE='vX.Y.Z (preview-X.Y.Z accepted during the channel transition)' ;;
+            # The model builder (conversion-provider-discovery.md §5.6) has its
+            # own version line in displayxr-conversion-open, next to that repo's
+            # provider tags (vX.Y.Z), so its tags carry the tool's name.
+            model_builder) TAG_RE='^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$'
+                     TAG_SHAPE='model-builder-vX.Y.Z' ;;
             *)       TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'        ; TAG_SHAPE='vX.Y.Z' ;;
           esac
           if [[ ! "$TAG" =~ $TAG_RE ]]; then
