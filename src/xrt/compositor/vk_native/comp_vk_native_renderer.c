@@ -56,6 +56,7 @@
 #include "math/m_api.h"
 
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 // SPIR-V shader headers (generated at build time by spirv_shaders())
@@ -159,7 +160,8 @@ struct vk_compose_push
 {
 	float mvp[16];         //!< Quad only; the fullscreen path ignores it.
 	float src_rect[4];     //!< xy = src origin (norm), zw = src size (norm).
-	float params[4];       //!< x = array slice, y = quad flag; zw reserved.
+	float params[4];       //!< x = array slice, y = 0 fullscreen / 1 quad / 2 cylinder;
+	                       //!< zw = cylinder centralAngle, aspectRatio (else reserved).
 	float color_scale[4];  //!< XR_KHR_composition_layer_color_scale_bias.
 	float color_bias[4];   //!< ditto.
 };
@@ -522,6 +524,12 @@ struct comp_vk_native_renderer
 		//! The pipeline could not be built; never retried.
 		bool failed;
 	} pq;
+
+	/*!
+	 * #2493: bit (1 << xrt_layer_type) set once that accepted-but-undrawn
+	 * layer type has been named in the log (compose_warn_undrawn_layers()).
+	 */
+	uint32_t warned_undrawn_types;
 };
 
 static void
@@ -558,8 +566,10 @@ layers_contain_zone_3d(const struct comp_layer_accum *layers)
  * Projection-class, 3D zones, QUADS (#1581 — the Vulkan backend accepted
  * `comp_layer_accum_quad` and never drew it, so every Khronos CTS interactive
  * composition prompt, label and reference image was invisible here) and
- * EQUIRECT2 (#1602 — same defect, six blank CTS Equirect2 subtests).
- * Cylinder / equirect1 / cube remain accumulated and undrawn.
+ * EQUIRECT2 (#1602 — same defect, six blank CTS Equirect2 subtests) and
+ * CYLINDER (#2493 — same defect again: PPSSPP's OpenXR build puts its whole UI
+ * on one cylinder, so the screen stayed black). Equirect1 / cube remain
+ * accumulated and undrawn; compose_warn_undrawn_layers() says so once.
  *
  * Also the fast-path census: every type listed here counts as a contributing
  * layer, so a lone equirect2 frame is a compose case (it covers a sub-rect
@@ -570,14 +580,26 @@ compose_pass_draws_layer(const struct comp_layer *layer)
 {
 	const enum xrt_layer_type t = layer->data.type;
 	return t == XRT_LAYER_PROJECTION || t == XRT_LAYER_PROJECTION_DEPTH || t == XRT_LAYER_ZONE_3D ||
-	       t == XRT_LAYER_QUAD || t == XRT_LAYER_EQUIRECT2;
+	       t == XRT_LAYER_QUAD || t == XRT_LAYER_EQUIRECT2 || t == XRT_LAYER_CYLINDER;
+}
+
+/*!
+ * A world-placed Khronos layer with ONE swapchain and one sub-image, shown in
+ * every view it is visible in (quad, cylinder, equirect2) — as opposed to the
+ * per-view projection-class and zone layers.
+ */
+static bool
+compose_layer_is_single_source(const struct comp_layer *layer)
+{
+	const enum xrt_layer_type t = layer->data.type;
+	return t == XRT_LAYER_QUAD || t == XRT_LAYER_CYLINDER || t == XRT_LAYER_EQUIRECT2;
 }
 
 /*!
  * Resolve the source a (layer, view) pair samples.
  *
  * Projection-class and zone layers carry a per-view swapchain and a per-view
- * sub-image; a QUAD or an EQUIRECT2 carries ONE swapchain and one sub-image
+ * sub-image; a QUAD, CYLINDER or EQUIRECT2 carries ONE swapchain and one sub-image
  * shown in every view it is visible in. Both shapes resolve here so the transition loop and
  * the draw loop cannot disagree about which image a draw touches — they must
  * agree, or an image is sampled in the wrong layout.
@@ -591,6 +613,9 @@ compose_layer_source(const struct comp_layer *layer,
 	if (layer->data.type == XRT_LAYER_QUAD) {
 		*out_xsc = layer->sc_array[0];
 		*out_sub = &layer->data.quad.sub;
+	} else if (layer->data.type == XRT_LAYER_CYLINDER) {
+		*out_xsc = layer->sc_array[0];
+		*out_sub = &layer->data.cylinder.sub;
 	} else if (layer->data.type == XRT_LAYER_EQUIRECT2) {
 		*out_xsc = layer->sc_array[0];
 		*out_sub = &layer->data.equirect2.sub;
@@ -604,7 +629,7 @@ compose_layer_source(const struct comp_layer *layer,
 /*!
  * Multi-screen M3: does this layer's view set go through the per-segment
  * routing (see comp_vk_native_eff_layout::route)? Projection-class layers
- * carry one view set per segment; quads and equirect2 layers are drawn once per
+ * carry one view set per segment; quads, cylinders and equirect2 layers are drawn once per
  * segment too, each with THAT segment's view camera, confined to its rect —
  * one camera across the whole mosaic tile would mis-place them on every
  * segment but the first. Zones are never routed.
@@ -614,7 +639,7 @@ layer_is_routed(const struct comp_layer *layer, const struct comp_vk_native_eff_
 {
 	const enum xrt_layer_type t = layer->data.type;
 	return layout->route_count > 0 && (t == XRT_LAYER_PROJECTION || t == XRT_LAYER_PROJECTION_DEPTH ||
-	                                   t == XRT_LAYER_QUAD || t == XRT_LAYER_EQUIRECT2);
+	                                   compose_layer_is_single_source(layer));
 }
 
 //! Views a routed layer contributes: the end of the last segment's range.
@@ -628,8 +653,8 @@ routed_view_count(const struct comp_layer *layer, const struct comp_vk_native_ef
 			n = end;
 		}
 	}
-	// A projection layer is bounded by what it submitted; a quad / equirect2
-	// has one sub-image shown in every routed view.
+	// A projection layer is bounded by what it submitted; a quad / cylinder /
+	// equirect2 has one sub-image shown in every routed view.
 	const bool per_view =
 	    layer->data.type == XRT_LAYER_PROJECTION || layer->data.type == XRT_LAYER_PROJECTION_DEPTH;
 	if (per_view && n > layer->data.view_count) {
@@ -676,7 +701,7 @@ route_eye(const struct comp_vk_native_eff_layout *layout,
 /*!
  * How many views does this layer contribute to?
  *
- * A quad or an equirect2 is a single world-placed surface: it is a candidate
+ * A quad, cylinder or equirect2 is a single world-placed surface: it is a candidate
  * in EVERY tile and `is_layer_view_visible_n` decides which ones. Everything
  * else is per-view content bounded by its own view_count.
  */
@@ -687,7 +712,7 @@ compose_layer_view_count(const struct comp_layer *layer, const struct comp_vk_na
 	if (layer_is_routed(layer, layout)) {
 		// Multi-screen M3: one draw per routed view (per segment).
 		n = routed_view_count(layer, layout);
-	} else if (layer->data.type == XRT_LAYER_QUAD || layer->data.type == XRT_LAYER_EQUIRECT2) {
+	} else if (compose_layer_is_single_source(layer)) {
 		n = layout->views;
 	} else {
 		n = layer->data.view_count;
@@ -770,6 +795,116 @@ compose_equirect2_view(const struct comp_layer *layer,
 	const enum comp_layer_blend_mode mode = comp_layer_subrect_blend_mode(tile, data->flags);
 	*out_mode = mode;
 	return true;
+}
+
+/*!
+ * Strips the cylinder mesh is tessellated into. MUST equal CYLINDER_SEGMENTS
+ * in shaders/zone_blit.vert: the draw issues 6 vertices per strip.
+ */
+#define VK_CYLINDER_SEGMENTS 128u
+
+/*!
+ * One view of one `XR_KHR_composition_layer_cylinder` layer (#2493): decide
+ * whether it draws, resolve its blend mode, and build its MVP.
+ *
+ * The quad's draw with a curved surface: the same two-triangle table in
+ * shaders/zone_blit.vert, tessellated into VK_CYLINDER_SEGMENTS strips of a
+ * unit-radius arc (the geometry of shaders/layer_cylinder.vert, which the
+ * Monado gfx path draws), and the same policy through comp_layer_view_camera.h:
+ *
+ *  - per-eye visibility from is_layer_view_visible_n(), view-count aware
+ *    (#1580). NO back-face cull: the spec's cylinder is seen from inside, and
+ *    #1590 is normative for quads only. An invisible view marks nothing;
+ *  - the blend mode through comp_layer_subrect_blend_mode(): an arc paints
+ *    part of the tile, so it never takes the tile's base (#1598) but marks
+ *    it, exactly like a quad;
+ *  - the camera is this view's comp_layer_view_camera (#1580), and the
+ *    projection is the quad's: Vulkan infinite-reverse at near 0.1, NO clip-Y
+ *    flip in the shader (see zone_blit.vert).
+ *
+ * The radius rides in the model matrix as a uniform scale. An INFINITE radius
+ * (or 0, as the Monado gfx path reads it) is a cylinder at infinity: drawn at
+ * radius 1 around THIS view's camera position, so it has no parallax — the
+ * spec's "the cylinder is infinitely far away" — and each view sees it from
+ * its own eye.
+ *
+ * @param out_mvp  16 floats for vk_compose_push::mvp.
+ * @param out_mode The shared blend mode for this draw.
+ * @return false when this view does not draw the layer.
+ */
+static bool
+compose_cylinder_view(const struct comp_layer *layer,
+                      uint32_t view,
+                      uint32_t view_count,
+                      const struct comp_layer_view_camera *cam,
+                      struct comp_layer_tile_state *tile,
+                      float out_mvp[16],
+                      enum comp_layer_blend_mode *out_mode)
+{
+	const struct xrt_layer_data *data = &layer->data;
+	const struct xrt_layer_cylinder_data *cyl = &data->cylinder;
+
+	if (!is_layer_view_visible_n(data, view, view_count)) {
+		return false;
+	}
+	// A degenerate section draws nothing (the shader would divide by the
+	// aspect ratio); valid apps never submit one.
+	if (!(cyl->central_angle > 0.0f) || !(cyl->aspect_ratio > 0.0f)) {
+		return false;
+	}
+
+	struct xrt_pose pose = cyl->pose;
+	float radius = cyl->radius;
+	if (!(radius > 0.0f) || radius > FLT_MAX) {
+		pose.position = cam->pose.position;
+		radius = 1.0f;
+	}
+
+	struct xrt_matrix_4x4 view_mat, proj_mat, model, mv, mvp;
+	const struct xrt_vec3 scale = {radius, radius, radius};
+	math_matrix_4x4_view_from_pose(&cam->pose, &view_mat);
+	math_matrix_4x4_projection_vulkan_infinite_reverse(&cam->fov, 0.1f, &proj_mat);
+	math_matrix_4x4_model(&pose, &scale, &model);
+	math_matrix_4x4_multiply(&view_mat, &model, &mv);
+	math_matrix_4x4_multiply(&proj_mat, &mv, &mvp);
+	memcpy(out_mvp, mvp.v, sizeof(mvp.v));
+
+	// An arc is SUB-RECT: it marks the tile, never takes the base.
+	*out_mode = comp_layer_subrect_blend_mode(tile, data->flags);
+	return true;
+}
+
+/*!
+ * Name, once per renderer (= per session), every layer type this frame carries
+ * that the compositor ACCEPTED and the compose pass does not draw.
+ *
+ * vk_compositor_layer_cube / _equirect1 accumulate their layer like any other,
+ * so an app that relies on one gets a black (or missing) surface with
+ * `xrEndFrame` returning XR_SUCCESS — the silent failure #2493 was. One WARN
+ * per type makes it a log line instead of a hunt.
+ */
+static void
+compose_warn_undrawn_layers(struct comp_vk_native_renderer *r, const struct comp_layer_accum *layers)
+{
+	if (layers == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < layers->layer_count; i++) {
+		const enum xrt_layer_type t = layers->layers[i].data.type;
+		const char *name = NULL;
+		switch (t) {
+		case XRT_LAYER_CUBE: name = "XR_KHR_composition_layer_cube"; break;
+		case XRT_LAYER_EQUIRECT1: name = "XR_KHR_composition_layer_equirect"; break;
+		default: break;
+		}
+		if (name == NULL || (r->warned_undrawn_types & (1u << (uint32_t)t)) != 0) {
+			continue;
+		}
+		r->warned_undrawn_types |= 1u << (uint32_t)t;
+		U_LOG_W("vk_native: the app submitted a %s layer; it is accepted but NOT drawn by this "
+		        "compositor (#2493) — it will be missing from the output",
+		        name);
+	}
 }
 
 /*!
@@ -3244,6 +3379,7 @@ draw_zones_pass(struct comp_vk_native_renderer *r,
 		const bool is_zone = layer->data.type == XRT_LAYER_ZONE_3D;
 		const bool is_quad = layer->data.type == XRT_LAYER_QUAD;
 		const bool is_eq2 = layer->data.type == XRT_LAYER_EQUIRECT2;
+		const bool is_cyl = layer->data.type == XRT_LAYER_CYLINDER;
 		const bool routed = layer_is_routed(layer, layout);
 		// Multi-screen M3: a routed layer draws one view per SEGMENT into
 		// each tile. The segments are disjoint, so every one of them is the
@@ -3329,7 +3465,15 @@ draw_zones_pass(struct comp_vk_native_renderer *r,
 			 */
 			enum comp_layer_blend_mode mode;
 			float eq2_constants[16];
-			if (is_eq2) {
+			float cyl_mvp[16];
+			if (is_cyl) {
+				// Visibility, sub-rect blend mode and the MVP, all per
+				// view (#2493). No back-face cull: seen from inside.
+				if (!compose_cylinder_view(layer, routed ? route_tile : eye, tile_count, &cams[eye],
+				                           &tiles[routed ? route_tile : eye], cyl_mvp, &mode)) {
+					continue;
+				}
+			} else if (is_eq2) {
 				// Visibility, sub-rect blend mode and the packed
 				// ray constants, all per view (#1602).
 				if (!compose_equirect2_view(layer, routed ? route_tile : eye, tile_count, &cams[eye],
@@ -3505,7 +3649,9 @@ draw_zones_pass(struct comp_vk_native_renderer *r,
 			            (float)sr->extent.w / (float)sc_w,
 			            (float)sr->extent.h / (float)sc_h,
 			        },
-			    .params = {(float)sub->array_index, is_quad ? 1.0f : 0.0f, 0.0f, 0.0f},
+			    .params = {(float)sub->array_index, is_quad ? 1.0f : (is_cyl ? 2.0f : 0.0f),
+			               is_cyl ? layer->data.cylinder.central_angle : 0.0f,
+			               is_cyl ? layer->data.cylinder.aspect_ratio : 0.0f},
 			    .color_scale = {1.0f, 1.0f, 1.0f, 1.0f},
 			    .color_bias = {0.0f, 0.0f, 0.0f, 0.0f},
 			};
@@ -3551,6 +3697,8 @@ draw_zones_pass(struct comp_vk_native_renderer *r,
 				memcpy(push.mvp, mvp.v, sizeof(push.mvp));
 			} else if (is_eq2) {
 				memcpy(push.mvp, eq2_constants, sizeof(push.mvp));
+			} else if (is_cyl) {
+				memcpy(push.mvp, cyl_mvp, sizeof(push.mvp));
 			}
 
 			// The view the swapchain handed us is a 2D_ARRAY view iff
@@ -3576,9 +3724,20 @@ draw_zones_pass(struct comp_vk_native_renderer *r,
 			                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
 			                        sizeof(push), &push);
 			// 3 = fullscreen triangle (projection, zone, and the
-			// equirect2 ray-cast strip); 6 = the quad's two triangles.
-			vk->vkCmdDraw(cmd, is_quad ? 6 : 3, 1, 0, 0);
+			// equirect2 ray-cast strip); 6 = the quad's two triangles;
+			// 6 per strip for the tessellated cylinder.
+			vk->vkCmdDraw(cmd, is_quad ? 6 : (is_cyl ? 6 * VK_CYLINDER_SEGMENTS : 3), 1, 0, 0);
 			draw_count++;
+
+			if (is_cyl) {
+				// One line per process at the first cylinder draw, as
+				// for equirect2. NEVER per frame.
+				static bool first_cyl_logged = false;
+				if (!first_cyl_logged) {
+					first_cyl_logged = true;
+					U_LOG_W("#2493: vk_native drew its first cylinder layer");
+				}
+			}
 
 			if (is_eq2) {
 				// One line per process at the first equirect2 draw —
@@ -4114,6 +4273,9 @@ comp_vk_native_renderer_draw(struct comp_vk_native_renderer *r,
 	 */
 	comp_vk_native_renderer_finish_deferred(r);
 	r->defer.frame_layers = layers;
+
+	// #2493: an accepted layer type this backend does not draw is named once.
+	compose_warn_undrawn_layers(r, layers);
 
 	/*
 	 * VK-0 (#1178) — take the next deposit slot for this APP frame.
