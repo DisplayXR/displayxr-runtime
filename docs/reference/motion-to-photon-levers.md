@@ -728,39 +728,49 @@ governor's depth flapping (each leg sampled a different `applied` mix) or the ap
 vs repaint, the #868 split — was also landed in #1433; measured, it was hygiene rather than the
 lever: the bistability reproduces only under CPU load, on app weaves alone.)
 
-### Android per-session (IPC client) route — scan-out target, repaint (**default on**), phase lock (**default off**)
+### Android per-session (IPC client) route — scan-out target, repaint, phase lock — **default on**
 
 An Android app that reaches the runtime over IPC is woven by the runtime's own process, one
 compositor target per session (`comp_multi_system.c`). Until these levers that route wove only
 when the client delivered a frame, published no scan-out target to the display processor (the
 DP used its fixed default horizon), and ran its loop at the nominal refresh rate, unlocked from
-the panel. Four switches, each a `debug.xrt.<NAME>` system property read once per runtime
-process (set it, then restart the runtime process and the app). The first three are on by
-default (`0` turns one off); the phase lock is **off by default** (`1` turns it on):
+the panel. Four switches, all default on, each a `debug.xrt.<NAME>` system property read once
+per runtime process (set it, then restart the runtime process and the app):
 
-| Lever | On | Off |
+| Lever | On (default) | `0` |
 |---|---|---|
 | `DXR_ANDROID_OOP_PREDICTED_SCANOUT` | `set_predicted_scanout` before every weave, as the in-process compositor does (#206). A session's first frame is not taken as a measurement | nothing published; the DP keeps its own fixed default horizon (and a vendor SDK that corrects for the panel's raster may turn that correction off by itself) |
 | `DXR_ANDROID_OOP_SCANOUT_GRID` | the target is the vsync this present will get, on the panel's vsync grid: consecutive targets are a whole number of refresh periods apart | "now + the residual last measured": the residual belongs to a present two or three frames back, so targets come out at uneven spacing |
 | `DXR_ANDROID_OOP_REPAINT` | the delivered frame is kept and woven again on every tick without a new one, with fresh eyes and a fresh target (frames whose swapchains all have two or more images) | one weave per delivered frame |
-| `DXR_ANDROID_OOP_PHASE_LOCK` (default **off**) | the loop wakes on the panel's grid, at a phase steered so the present margin sits at `DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS` (4.0) | the loop free-runs at the nominal rate; against a 59.84 Hz panel its phase slides through a whole period every ~6 s and the weave-to-scan-out time breathes 16 to 33 ms |
+| `DXR_ANDROID_OOP_PHASE_LOCK` | the loop wakes on the panel's grid, at a phase steered so the present margin sits at `DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS` (4.0) | the loop free-runs at the nominal rate; against a 59.84 Hz panel its phase slides through a whole period every ~6 s and the weave-to-scan-out time breathes 16 to 33 ms |
 
 `DXR_ANDROID_OOP_TIMING_TRACE=1` adds one WARN every 5 s with the route's timing.
 
-Measured on one tablet at 60 Hz (camera app, front pair), with the lock on: scan-out targets on
-the grid 895 of 1667 before, 2003 of 2013 after; weave to scan-out 17-46 ms before, 22.6-24.8 ms
-after.
+Measured on one tablet at 60 Hz (camera app, front pair): scan-out targets on the grid 895 of
+1667 before, 2003 of 2013 after; weave to scan-out 17-46 ms before, 22.6-24.8 ms after.
 
-**Why the phase lock ships off.** A locked session settles in one of two states, exactly one
-refresh period apart, and keeps it for its whole life: 23.8 ms weave to scan-out, or 40.5 ms.
-The targets are right in both (every present lands on the vsync it was predicted for), and the
-lock's own drain (one tick without a present) does not shorten the long one. The cause is not
-found yet. With the lock off the mean is 22.5-26.9 ms (range 14.5-34.4 ms) and the targets are
-still on the vsync grid, which is the better default until a locked session is reliably short.
+**A display pipeline one frame behind, and the drain.** With the loop locked, a session could sit
+at 40.5 ms weave to scan-out where 23.8 ms is expected, exactly one refresh period more, for as
+long as it lived. The frame does not wait in this route's swapchain: the system compositor latches
+each buffer at the usual time and finishes its composition on time, and the display shows that
+composition one refresh late (Android's frame timeline reads "late present, on-time finish", late
+by one period, for every frame). It starts with a single late composition, typically while the
+app's own window and the system UI are still drawing, and it lasts for as long as the system
+compositor has something to compose on **every** vsync. A loop locked to the panel gives it
+exactly that. The free-running loop lost one vsync every ~6 s and so recovered by itself.
 
-**The phase lock (when on) and the repaint change the pacing of every IPC client on Android**, not
-only the app they were measured with: with the lock, the predicted display time handed to clients
-moves with the wake. That is why each has its own switch. The lock takes its grid from the last per-session target
+It ends on the first vsync with nothing to compose, so the locked loop skips one tick on purpose
+when the measured time sits a period above the shortest this swapchain showed. A skipped tick
+only helps when no other layer updates on that vsync, which the runtime cannot know: each skip
+is checked 12 ticks later, and one that changed nothing is repeated (three times at once, then
+after 40, 80, ... 600 ticks). Measured over 10 cold starts of 20 s: every one ends at 23.6-23.8 ms;
+the first 2-3 s of a session (the app's window and the system UI animating) can stay a period
+long, and each later relapse is drained in about 130 ms. With the lock off the same take reads a
+mean of 22.5-26.9 ms, range 14.5-34.4 ms, moving with the loop's phase.
+
+**The phase lock and the repaint change the pacing of every IPC client on Android**, not only the
+app they were measured with: the predicted display time handed to clients moves with the wake.
+That is why each has its own switch. The lock takes its grid from the last per-session target
 that rendered in the tick.
 
 ### Prediction horizon — computed by the DP, no runtime env var
