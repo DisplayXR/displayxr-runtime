@@ -424,6 +424,7 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 		// #206 (per-session route): the weave->scanout residual of this past
 		// present, when its weave start was stamped. The last measured sample,
 		// unsmoothed; a stalled frame (>= 200 ms) is not a latency.
+		cts->weave_scanout.margin_ns = (int64_t)timings[i].presentMargin;
 		const uint32_t slot = timings[i].presentID % ARRAY_SIZE(cts->weave_scanout.ring);
 		if (cts->weave_scanout.ring[slot].present_id == timings[i].presentID &&
 		    cts->weave_scanout.ring[slot].start_ns != 0 &&
@@ -469,6 +470,15 @@ comp_target_swapchain_get_weave_to_scanout_ns(struct comp_target *ct, uint64_t n
 		return 0;
 	}
 	return cts->weave_scanout.residual_ns;
+}
+
+int64_t
+comp_target_swapchain_get_last_present_margin_ns(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	const int64_t m = cts->weave_scanout.margin_ns;
+	cts->weave_scanout.margin_ns = -1;
+	return m;
 }
 
 uint64_t

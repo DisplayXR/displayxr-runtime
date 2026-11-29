@@ -129,6 +129,7 @@ struct comp_target_swapchain
 		uint64_t residual_ns;    //!< last measured, 0 = none
 		uint64_t residual_at_ns; //!< when it was measured (os_monotonic)
 		uint64_t samples;        //!< measurements so far
+		int64_t margin_ns;       //!< presentMargin of the last past present, -1 = none
 	} weave_scanout;
 
 	struct
@@ -267,6 +268,16 @@ comp_target_swapchain_get_weave_to_scanout_ns(struct comp_target *ct, uint64_t n
  */
 uint64_t
 comp_target_swapchain_get_weave_to_scanout_samples(struct comp_target *ct);
+
+/*!
+ * The presentMargin display timing reported for the newest past present (how
+ * much later that present could have been queued and still made its vblank),
+ * or -1 when none arrived since the last call.
+ *
+ * @ingroup comp_main
+ */
+int64_t
+comp_target_swapchain_get_last_present_margin_ns(struct comp_target *ct);
 
 
 #ifdef __cplusplus
