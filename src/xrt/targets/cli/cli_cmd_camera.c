@@ -496,9 +496,12 @@ cmd_calib(struct ipc_connection *ipc_c, uint64_t id, uint32_t output, bool json)
 	struct xrt_stereo_camera_refinement r;
 	xrt_result_t rxret = ipc_client_stereo_camera_get_refinement(ipc_c, id, &r);
 	const bool have_ref = rxret == XRT_SUCCESS;
+	const char *src = c.source == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY    ? "FACTORY"
+	                  : c.source == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED ? "MEASURED"
+	                                                                                     : "UNKNOWN";
 	if (json) {
-		printf("{\"output\": \"%s\", \"baselineMm\": %.3f, \"eyes\": [",
-		       output == XRT_STEREO_CAMERA_OUTPUT_RAW ? "RAW" : "RECTIFIED", c.baseline_mm);
+		printf("{\"output\": \"%s\", \"source\": \"%s\", \"baselineMm\": %.3f, \"eyes\": [",
+		       output == XRT_STEREO_CAMERA_OUTPUT_RAW ? "RAW" : "RECTIFIED", src, c.baseline_mm);
 		for (int e = 0; e < 2; e++) {
 			printf(
 			    "%s{\"w\": %u, \"h\": %u, \"fx\": %.3f, \"fy\": %.3f, \"cx\": %.3f, \"cy\": %.3f, "
@@ -526,8 +529,8 @@ cmd_calib(struct ipc_connection *ipc_c, uint64_t id, uint32_t output, bool json)
 		printf("}\n");
 		return 0;
 	}
-	printf("calibration (%s), baseline %.3f mm\n", output == XRT_STEREO_CAMERA_OUTPUT_RAW ? "RAW" : "RECTIFIED",
-	       c.baseline_mm);
+	printf("calibration (%s), source %s, baseline %.3f mm\n",
+	       output == XRT_STEREO_CAMERA_OUTPUT_RAW ? "RAW" : "RECTIFIED", src, c.baseline_mm);
 	for (int e = 0; e < 2; e++) {
 		printf("  %s eye: %ux%u fx %.3f fy %.3f cx %.3f cy %.3f model %u\n", e ? "right" : "left ",
 		       c.eye[e].width, c.eye[e].height, c.eye[e].fx, c.eye[e].fy, c.eye[e].cx, c.eye[e].cy,

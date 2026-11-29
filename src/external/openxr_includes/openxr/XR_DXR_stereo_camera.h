@@ -110,7 +110,9 @@ extern "C" {
 //     the still-ready / still-failed events, xrAcquireStereoCameraStillDXR /
 //     xrReleaseStereoCameraStillDXR over a read-only shared-memory section), and
 //     XrStereoCameraVerticalRefinementDXR (the online row-alignment correction, for a
-//     consumer that rectifies RAW frames itself).
+//     consumer that rectifies RAW frames itself), and XrStereoCameraCalibrationDXR::source
+//     (XrStereoCameraCalibrationSourceDXR: FACTORY / MEASURED / UNKNOWN, in the struct's
+//     former tail padding, so its 64-bit size is unchanged).
 #define XR_DXR_stereo_camera_SPEC_VERSION 8
 #define XR_DXR_STEREO_CAMERA_EXTENSION_NAME "XR_DXR_stereo_camera"
 
@@ -260,6 +262,17 @@ typedef enum XrStereoCameraDistortionModelDXR {
     XR_STEREO_CAMERA_DISTORTION_MAX_ENUM_DXR = 0x7FFFFFFF
 } XrStereoCameraDistortionModelDXR;
 
+//! Spec v8: where the numbers of an XrStereoCameraCalibrationDXR come from.
+typedef enum XrStereoCameraCalibrationSourceDXR {
+    //! Not known or not reported (also every runtime or plug-in that predates the field).
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN_DXR = 0,
+    //! Written once at manufacture (a factory block stored on the device).
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY_DXR = 1,
+    //! Measured later on this unit (a calibration tool, a served per-unit record).
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED_DXR = 2,
+    XR_STEREO_CAMERA_CALIBRATION_SOURCE_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrStereoCameraCalibrationSourceDXR;
+
 //! One bit per XrStereoCameraFormatDXR value: bit (1 << value).
 typedef XrFlags64 XrStereoCameraFormatFlagsDXR;
 static const XrStereoCameraFormatFlagsDXR XR_STEREO_CAMERA_FORMAT_GRAY8_BIT_DXR = 0x00000002;
@@ -379,6 +392,14 @@ typedef struct XrStereoCameraCalibrationDXR {
      */
     XrPosef rightFromLeft;
     float baselineMm;
+    /*!
+     * Spec v8, OUT: where the calibration these numbers derive from comes from,
+     * RAW and RECTIFIED alike. A change of it moves calibrationGeneration. It
+     * occupies what was the struct's tail padding: sizeof is unchanged on 64-bit
+     * targets, and a runtime older than v8 leaves it as the app set it (set it to
+     * UNKNOWN before the call).
+     */
+    XrStereoCameraCalibrationSourceDXR source;
 } XrStereoCameraCalibrationDXR;
 
 typedef XrFlags64 XrStereoCameraVerticalRefinementFlagsDXR;

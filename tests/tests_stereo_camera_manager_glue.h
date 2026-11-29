@@ -324,6 +324,13 @@ scm_v8_set_calib_options(bool service_rectified, bool gen_slot);
 void
 scm_v8_set_calibration(double baseline_mm, bool bump_generation);
 
+//! The fake's calibration source from now on (xrt_plugin_stereo_camera_calibration::source;
+//! FACTORY by default). @p legacy = a plug-in built before the field: it never writes it (the
+//! runtime's zero fill stays). Not reset by create: set it back to (FACTORY, false). A change
+//! reaches a running service only with a generation move (scm_v8_set_calibration(..., true)).
+void
+scm_v8_set_calib_source(uint32_t source, bool legacy);
+
 //! How often the service read the fake's calibration generation.
 uint32_t
 scm_v8_calib_gen_reads(void);

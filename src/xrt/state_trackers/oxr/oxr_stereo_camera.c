@@ -253,6 +253,7 @@ fill_xr_calibration(const struct xrt_stereo_camera_calibration *k, XrStereoCamer
 	calibration->rightFromLeft.position.y = k->position[1];
 	calibration->rightFromLeft.position.z = k->position[2];
 	calibration->baselineMm = k->baseline_mm;
+	calibration->source = (XrStereoCameraCalibrationSourceDXR)k->source;
 }
 
 /*!
