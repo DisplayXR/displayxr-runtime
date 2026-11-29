@@ -3653,6 +3653,61 @@ camera_v8_source_closed_locked(struct ipc_server_stereo_camera *m, struct scam_c
 }
 
 /*!
+ * Camera thread, lock held: attach a produced still (@p xret, @p out) to the
+ * stream @p sid that asked for it and queue STILL_READY, or fail it; a still
+ * nobody can take any more is freed.
+ */
+static void
+still_attach_locked(struct ipc_server_stereo_camera *m,
+                    struct scam_camera *cam,
+                    uint64_t sid,
+                    const struct scam_still_job *job,
+                    xrt_result_t xret,
+                    struct scam_still_out *out,
+                    double ms)
+{
+	struct scam_stream *s = stream_by_sid_locked(m, sid);
+	if (s == NULL || s->still.request_id != job->request_id || s->still.state != SCAM_STILL_IN_FLIGHT) {
+		// Released / destroyed while we worked: nobody to give it to.
+		if (xret == XRT_SUCCESS) {
+			ipc_shmem_destroy(&out->section, &out->map, (size_t)out->size);
+			ipc_shmem_close_handle(&out->section_ro);
+		}
+		return;
+	}
+	if (xret == XRT_SUCCESS && (!s->started || s->ended || frames_withheld_locked(m, s))) {
+		// Spec §7.2 / v8 §5.7: a still is a frame — never delivered to a client
+		// whose frames are withheld, and never late.
+		ipc_shmem_destroy(&out->section, &out->map, (size_t)out->size);
+		ipc_shmem_close_handle(&out->section_ro);
+		xret = s->ended || !s->started ? XRT_ERROR_STEREO_CAMERA_STREAM_ENDED : XRT_ERROR_NOT_AUTHORIZED;
+	}
+	if (xret != XRT_SUCCESS) {
+		still_fail_locked(m, s, xret);
+		return;
+	}
+	s->still.section = out->section;
+	s->still.section_ro = out->section_ro;
+	s->still.map = out->map;
+	s->still.size = out->size;
+	s->still.info = out->info;
+	s->still.state = SCAM_STILL_READY;
+	struct xrt_stereo_camera_event ev = {
+	    .kind = XRT_STEREO_CAMERA_EVENT_STILL_READY,
+	    .camera_id = cam->camera_id,
+	    .stream_id = s->id,
+	    .request_id = s->still.request_id,
+	};
+	if (s->internal == NULL) {
+		evq_push_locked(m, s->owner, &ev);
+	}
+	U_LOG_W("stereo camera %llu: still %llu ready for %s — %ux%u %s format %u, produced in %.1f ms",
+	        (unsigned long long)cam->camera_id, (unsigned long long)job->request_id, s->consumer, out->info.width,
+	        out->info.height, out->info.output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED ? "RECTIFIED" : "RAW",
+	        out->info.format, ms);
+}
+
+/*!
  * Spec v8, camera thread, lock held, source open: switch the source's mode,
  * apply the controls, hand a queued still to the source / poll the one in
  * flight. Plug-in calls run with the lock RELEASED (only this thread touches
@@ -3833,50 +3888,15 @@ camera_v8_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera 
 	int64_t t0 = os_monotonic_get_ns();
 	xrt_result_t xret = still_produce(cam, &job, &st, &pr, &out);
 	const double ms = (double)(os_monotonic_get_ns() - t0) * 1e-6;
-	ifc->stereo_camera_release_still(pc);
 	os_mutex_lock(&m->lock);
-
 	cam->still_stream = 0;
 	cam->still_request = 0;
-	s = stream_by_sid_locked(m, sid);
-	if (s == NULL || s->still.request_id != job.request_id || s->still.state != SCAM_STILL_IN_FLIGHT) {
-		// Released / destroyed while we worked: nobody to give it to.
-		if (xret == XRT_SUCCESS) {
-			ipc_shmem_destroy(&out.section, &out.map, (size_t)out.size);
-			ipc_shmem_close_handle(&out.section_ro);
-		}
-		return;
-	}
-	if (xret == XRT_SUCCESS && (!s->started || s->ended || frames_withheld_locked(m, s))) {
-		// Spec §7.2 / v8 §5.7: a still is a frame — never delivered to a client
-		// whose frames are withheld, and never late.
-		ipc_shmem_destroy(&out.section, &out.map, (size_t)out.size);
-		ipc_shmem_close_handle(&out.section_ro);
-		xret = s->ended || !s->started ? XRT_ERROR_STEREO_CAMERA_STREAM_ENDED : XRT_ERROR_NOT_AUTHORIZED;
-	}
-	if (xret != XRT_SUCCESS) {
-		still_fail_locked(m, s, xret);
-		return;
-	}
-	s->still.section = out.section;
-	s->still.section_ro = out.section_ro;
-	s->still.map = out.map;
-	s->still.size = out.size;
-	s->still.info = out.info;
-	s->still.state = SCAM_STILL_READY;
-	struct xrt_stereo_camera_event ev = {
-	    .kind = XRT_STEREO_CAMERA_EVENT_STILL_READY,
-	    .camera_id = cam->camera_id,
-	    .stream_id = s->id,
-	    .request_id = s->still.request_id,
-	};
-	if (s->internal == NULL) {
-		evq_push_locked(m, s->owner, &ev);
-	}
-	U_LOG_W("stereo camera %llu: still %llu ready for %s — %ux%u %s format %u, produced in %.1f ms",
-	        (unsigned long long)cam->camera_id, (unsigned long long)job.request_id, s->consumer, out.info.width,
-	        out.info.height, out.info.output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED ? "RECTIFIED" : "RAW",
-	        out.info.format, ms);
+	still_attach_locked(m, cam, sid, &job, xret, &out, ms);
+	// The plug-in's copy goes back AFTER the client's event is queued: its
+	// cleanup (freeing a 38 MB pair) never delays the client.
+	os_mutex_unlock(&m->lock);
+	ifc->stereo_camera_release_still(pc);
+	os_mutex_lock(&m->lock);
 }
 
 //! Distance between the two lens centres of @p c, mm.
