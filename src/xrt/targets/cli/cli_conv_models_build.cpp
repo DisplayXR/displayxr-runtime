@@ -11,6 +11,7 @@
  */
 
 #include "cli_conv_models_build.h"
+#include "cli_conv_models_pick.h"
 
 #include "conversion/conv_model_build.h"
 #include "target_conv_build.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -256,21 +258,14 @@ cli_conv_build_models(conv_model_store *s,
 	opt.no_wait = events; // §5.6.3 step 6: the Dashboard is told `busy`, a terminal waits
 	opt.interrupt = &g_interrupt;
 
-	// The CLI prints the licence it records (§5.6.3 step 2), on stderr when stdout is JSON.
+	// The CLI prints the licence it records (§5.6.3 step 2), on stderr when stdout is JSON:
+	// once per licence id per run, however many of the pack's builds share it.
 	FILE *human = json || events ? stderr : stdout;
-	for (const std::string &a : accept) {
-		for (uint32_t b = 0; b < pack->build_count; b++) {
-			for (uint32_t k = 0; k < pack->builds[b].source_count; k++) {
-				const conv_pack_source_license &l = pack->builds[b].sources[k].license;
-				if (a != l.id) {
-					continue;
-				}
-				char text[CONV_STORE_PATH_MAX];
-				(void)conv_pack_license_text_path(pack, &l, text, sizeof(text));
-				fprintf(human, "Accepting licence '%s': %s\n  %s\n  full text: %s\n", l.id, l.name,
-				        l.link, text);
-			}
-		}
+	static std::set<std::string> announced;
+	for (const conv_pack_source_license *l : cli_conv_licences_to_announce(pack, accept, announced)) {
+		char text[CONV_STORE_PATH_MAX];
+		(void)conv_pack_license_text_path(pack, l, text, sizeof(text));
+		fprintf(human, "Accepting licence '%s': %s\n  %s\n  full text: %s\n", l->id, l->name, l->link, text);
 	}
 	std::vector<const char *> names_c;
 	for (const std::string &n : names) {
