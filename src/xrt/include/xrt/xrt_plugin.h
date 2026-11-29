@@ -2353,6 +2353,32 @@ struct xrt_plugin_iface
 	void (*stereo_camera_release_still)(struct xrt_plugin_stereo_camera *cam);
 
 	/*! @} */
+
+	/*!
+	 * The calibration generation of camera @p index: a value the plug-in
+	 * changes whenever @ref stereo_camera_get_calibration for that index would
+	 * now return different numbers — a new calibration SOURCE (a factory block
+	 * replaced by a user / served record, a record saved or reset by a
+	 * calibration tool) or new values from the same source. Any change of the
+	 * value means "re-read"; it need not count up by one.
+	 *
+	 * The runtime reads it once when it registers the camera (before its
+	 * stereo_camera_get_calibration), then on the camera's thread while the
+	 * source is open and has delivered (at most every 250 ms). On a change it
+	 * re-reads the calibration, rebuilds its rectifier and moves the frames'
+	 * calibrationGeneration (XR_DXR_stereo_camera §4): the camera keeps its
+	 * id, persistentId, flags, modes and streams. A calibration the rectifier
+	 * rejects is ignored (the previous one is kept, one WARN).
+	 *
+	 * Must be cheap (a counter read) and safe on any thread, the camera open
+	 * or closed. Optional: NULL (or a plug-in whose struct_size predates it) =
+	 * the calibration read at registration is used until the service restarts,
+	 * as before. Appended per ADR-020 (append-only within a major; gated by
+	 * @ref struct_size; no XRT_PLUGIN_API_VERSION_CURRENT bump) after
+	 * @ref stereo_camera_release_still. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION.
+	 */
+	uint32_t (*stereo_camera_get_calibration_generation)(struct xrt_plugin_instance *inst, uint32_t index);
 };
 
 /*!
@@ -2377,6 +2403,15 @@ struct xrt_plugin_iface
  * xrt_plugin_iface::stereo_camera_release_still (XR_DXR_stereo_camera v8).
  */
 #define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_get_calibration_generation (a calibration
+ * that changes while the service runs: re-read, rectifier rebuilt, frames'
+ * calibrationGeneration moved), so a plug-in built against an older runtime
+ * header can #ifdef-guard filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION 1
 
 //! True when @p iface's struct_size covers slot @p field and the slot is set.
 #define XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, field)                                                                    \

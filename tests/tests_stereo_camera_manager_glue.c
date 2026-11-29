@@ -1214,6 +1214,12 @@ static struct
 	uint8_t *still;
 	struct xrt_plugin_stereo_camera_controls ctl;
 	double yaw_deg; //!< extrinsic rotation about +y (scm_v8_set_yaw); not reset by create
+	// Calibration generation (scm_v8_set_calibration): reset by create.
+	bool service_rect;  //!< not NATIVELY_RECTIFIED: the service rectifies it
+	bool gen_slot;      //!< the plug-in fills stereo_camera_get_calibration_generation
+	double baseline_mm; //!< 0 = 50
+	uint32_t calib_gen;
+	uint32_t gen_reads;
 } g_v8 = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 #define V8_MODES 6
@@ -1241,6 +1247,11 @@ v8_enumerate(struct xrt_plugin_instance *inst, uint32_t capacity, struct xrt_plu
 		snprintf(out->device_identity, sizeof(out->device_identity), "v8-0001");
 		out->flags = XRT_PLUGIN_STEREO_CAMERA_NATIVELY_RECTIFIED | XRT_PLUGIN_STEREO_CAMERA_CALIBRATED |
 		             XRT_PLUGIN_STEREO_CAMERA_MONOCHROME;
+		pthread_mutex_lock(&g_v8.lock);
+		if (g_v8.service_rect) {
+			out->flags &= ~XRT_PLUGIN_STEREO_CAMERA_NATIVELY_RECTIFIED;
+		}
+		pthread_mutex_unlock(&g_v8.lock);
 		out->eye_width = 320;
 		out->eye_height = 240;
 		out->max_frame_rate = 30.0f;
@@ -1266,14 +1277,27 @@ v8_get_calibration(struct xrt_plugin_instance *inst, uint32_t index, struct xrt_
 	// OpenCV x_R = R x_L + T: R about +y by yaw (0 by default), T = (-50, 0, 0) mm.
 	pthread_mutex_lock(&g_v8.lock);
 	const double a = g_v8.yaw_deg * 3.14159265358979323846 / 180.0;
+	const double b = g_v8.baseline_mm > 0.0 ? g_v8.baseline_mm : 50.0;
 	pthread_mutex_unlock(&g_v8.lock);
 	out->rotation_right_from_left[0][0] = cos(a);
 	out->rotation_right_from_left[0][2] = sin(a);
 	out->rotation_right_from_left[1][1] = 1.0;
 	out->rotation_right_from_left[2][0] = -sin(a);
 	out->rotation_right_from_left[2][2] = cos(a);
-	out->translation_right_from_left_mm[0] = -50.0;
+	out->translation_right_from_left_mm[0] = -b;
 	return XRT_SUCCESS;
+}
+
+static uint32_t
+v8_get_calibration_generation(struct xrt_plugin_instance *inst, uint32_t index)
+{
+	(void)inst;
+	(void)index;
+	pthread_mutex_lock(&g_v8.lock);
+	const uint32_t g = g_v8.calib_gen;
+	g_v8.gen_reads++;
+	pthread_mutex_unlock(&g_v8.lock);
+	return g;
 }
 
 static xrt_result_t
@@ -1464,6 +1488,10 @@ scm_create_v8_plugin(void)
 	memset(&g_v8.ctl, 0, sizeof(g_v8.ctl));
 	g_v8.refuse_modes = false;
 	g_v8.still_pending = false;
+	g_v8.baseline_mm = 0.0;
+	g_v8.calib_gen = 0;
+	g_v8.gen_reads = 0;
+	const bool gen_slot = g_v8.gen_slot;
 	pthread_mutex_unlock(&g_v8.lock);
 	memset(&g_fake_iface, 0, sizeof(g_fake_iface));
 	g_fake_iface.struct_size = (uint32_t)sizeof(g_fake_iface);
@@ -1481,9 +1509,39 @@ scm_create_v8_plugin(void)
 	g_fake_iface.stereo_camera_request_still = v8_request_still;
 	g_fake_iface.stereo_camera_poll_still = v8_poll_still;
 	g_fake_iface.stereo_camera_release_still = v8_release_still;
+	g_fake_iface.stereo_camera_get_calibration_generation = gen_slot ? v8_get_calibration_generation : NULL;
 	memset(&g_fake_xinst, 0, sizeof(g_fake_xinst));
 	g_fake_xinst.get_active_plugin = fake_get_active_plugin;
 	return create_with(NULL, &g_fake_xinst, -1, 0);
+}
+
+void
+scm_v8_set_calib_options(bool service_rectified, bool gen_slot)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.service_rect = service_rectified;
+	g_v8.gen_slot = gen_slot;
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+void
+scm_v8_set_calibration(double baseline_mm, bool bump_generation)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.baseline_mm = baseline_mm;
+	if (bump_generation) {
+		g_v8.calib_gen++;
+	}
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+uint32_t
+scm_v8_calib_gen_reads(void)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	const uint32_t n = g_v8.gen_reads;
+	pthread_mutex_unlock(&g_v8.lock);
+	return n;
 }
 
 void

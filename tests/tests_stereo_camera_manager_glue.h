@@ -313,6 +313,21 @@ scm_create_v8_plugin(void);
 void
 scm_v8_set_yaw(double deg);
 
+//! The fake's calibration options, read at camera enumeration, so set them BEFORE
+//! scm_create_v8_plugin(); not reset by create (set them back to false, false):
+//! @p service_rectified drops NATIVELY_RECTIFIED (the service builds a rectifier),
+//! @p gen_slot fills stereo_camera_get_calibration_generation.
+void
+scm_v8_set_calib_options(bool service_rectified, bool gen_slot);
+
+//! The fake's baseline from now on (mm, |T|), and whether its calibration generation moves.
+void
+scm_v8_set_calibration(double baseline_mm, bool bump_generation);
+
+//! How often the service read the fake's calibration generation.
+uint32_t
+scm_v8_calib_gen_reads(void);
+
 //! Spec v8 §5.9: ipc_handle_stereo_camera_get_refinement.
 xrt_result_t
 scm_refinement(struct scm_fixture *f, uint64_t camera_id, struct xrt_stereo_camera_refinement *out);
