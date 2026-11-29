@@ -205,16 +205,15 @@ DEBUG_GET_ONCE_BOOL_OPTION(android_oop_scanout_grid, "DXR_ANDROID_OOP_SCANOUT_GR
  * frame waited for its composition) sits at DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS:
  * a constant, short weave->scanout time. The predicted display time handed to
  * the clients moves with the wake, so their frames keep the same lead on it.
- * It changes the pacing of EVERY IPC client on Android.
+ * It changes the pacing of EVERY IPC client on Android, hence the switch:
+ * debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 restores the free-running loop.
  *
- * Default OFF: set debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=1 to turn it on. A
- * locked session can settle one whole refresh period late (40.5 ms weave->scanout
- * where 23.8 ms is expected on the NP02J) and stay there for its whole life; the
- * cause is not found yet, and the drain below does not recover it. Free-running,
- * the mean is 22.5-26.9 ms (range 14.5-34.4) and the targets are still on the
- * vsync grid (DXR_ANDROID_OOP_SCANOUT_GRID does not need the lock).
+ * A locked loop gives the system compositor a frame on every vsync, so a
+ * display pipeline that fell one frame behind stays behind (40.5 ms
+ * weave->scanout where 23.8 ms is expected on the NP02J): the loop drains it
+ * on purpose, see android_oop_drain_tick.
  */
-DEBUG_GET_ONCE_BOOL_OPTION(android_oop_phase_lock, "DXR_ANDROID_OOP_PHASE_LOCK", false)
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_phase_lock, "DXR_ANDROID_OOP_PHASE_LOCK", true)
 DEBUG_GET_ONCE_FLOAT_OPTION(android_oop_phase_lock_margin_ms, "DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS", 4.0f)
 
 /*
@@ -233,29 +232,47 @@ static struct
 	uint64_t margin_seq_seen; //!< the margin sample the phase last moved for
 	uint64_t wakes;           //!< wakes placed on the grid (trace)
 	int64_t shift_sum_ns;     //!< how far they were moved from the pacer's (trace)
-	// Draining the present queue (android_oop_drain_tick).
+	// Draining the display's present queue (android_oop_drain_tick).
 	uint32_t drain_holdoff;  //!< ticks until the next drain may happen
 	uint64_t drain_floor_ns; //!< the measured weave->scanout floor when the last drain was tried
-	int drain_tried;         //!< a drain waits for its check: 1 = backlog rule, 2 = floor rule
-	bool drain_floor_off;    //!< a drain changed nothing: no more drains on the floor rule
+	int drain_tried;         //!< a drain waits for its check: 1 = backlog rule, 2 = late rule
+	uint64_t drain_ref_ns;   //!< the shortest floor this swapchain showed, 0 = none yet
+	uint32_t drain_late_run; //!< consecutive ticks measured a period late
+	uint32_t drain_fails;    //!< drains in a row that changed nothing
 	uint64_t drains;         //!< ticks skipped (trace)
 } g_oop_grid;
 
 /*!
- * With the loop locked to the panel's rate, a present queue that is one frame
- * deep stays one frame deep: every later weave reaches the glass a whole
- * period later than it could (40 ms instead of 23 on the NP02J, seen for
- * seconds). The free-running loop lost that frame by itself every ~6 s. Here
- * it is drained on purpose: true = do not weave or present on this tick (the
- * panel repeats one frame, the delivered frame stays for the next tick).
+ * With the loop locked to the panel's rate, a display pipeline that is one
+ * frame deep stays one frame deep: every later weave reaches the glass a whole
+ * period later than it could (40 ms instead of 23 on the NP02J).
  *
- * Two signs: three weaves in a row behind a queue that display timing showed
- * to be deep (comp_target_swapchain_get_present_backlog), or, for a queue that
- * was deep before the first measurement, a floor of 1.75 periods or more.
- * Both are inferences (a weave that itself came to cost that much looks the
- * same), so each drain is checked 20 ticks later: one that changed nothing
- * makes the measured time the new floor, and turns the second rule off until
- * the lock is taken again.
+ * Where the frame waits (measured on the NP02J, Android 13): not in this
+ * swapchain. The system compositor latches each buffer at the usual time and
+ * finishes its composition on time, and the display shows that composition
+ * one refresh late ("late present, on-time finish", late by exactly one
+ * period, for every frame). It starts with one late composition, typically
+ * while the app's own window is still drawing, and it lasts for as long as the
+ * system compositor has something to compose on EVERY vsync, which is what a
+ * loop locked to the panel gives it. The free-running loop lost one vsync
+ * every ~6 s (59.84 Hz against 60.00) and so recovered by itself.
+ *
+ * It ends on the first vsync with nothing to compose, so it is drained on
+ * purpose: true = do not weave or present on this tick (the panel repeats one
+ * frame, the delivered frame stays for the next tick). A drained tick only
+ * helps when no OTHER layer updates on that vsync, which this process cannot
+ * know: each drain is checked 12 ticks later by the weave -> scanout time
+ * before and after it, and one that changed nothing is tried again: three
+ * times at once, then after twice as many ticks each time (40, 80, ... 600).
+ *
+ * Signs of a pipeline a frame deep: three weaves in a row predicted behind a
+ * queue that display timing showed to be deep
+ * (comp_target_swapchain_get_present_backlog), or three ticks in a row measured
+ * 5/8 of a period or more above the shortest floor this swapchain showed, or,
+ * for a swapchain that never showed a shorter one, 1.75 periods or more. The
+ * last one is an inference (a weave that really costs that much looks the
+ * same), so it stops after six drains in a row that changed nothing; the
+ * others compare against a time this swapchain did reach, and keep trying.
  */
 static bool
 android_oop_drain_tick(struct comp_target *ct)
@@ -265,20 +282,50 @@ android_oop_drain_tick(struct comp_target *ct)
 	}
 	uint64_t floor_ns = 0, raw_ns = 0, period_ns = 0;
 	const uint32_t run = comp_target_swapchain_get_present_backlog(ct, &floor_ns, &raw_ns, &period_ns);
+
+	// The shortest floor of this swapchain. It follows a floor that rises a
+	// little (a heavier weave) and never one that rose by most of a period.
+	if (floor_ns == 0) {
+		g_oop_grid.drain_ref_ns = 0; // a new swapchain
+	} else if (g_oop_grid.drain_ref_ns == 0 || floor_ns < g_oop_grid.drain_ref_ns) {
+		g_oop_grid.drain_ref_ns = floor_ns;
+	} else if (floor_ns < g_oop_grid.drain_ref_ns + period_ns / 2) {
+		g_oop_grid.drain_ref_ns += (floor_ns - g_oop_grid.drain_ref_ns) / 64;
+	}
+
 	if (g_oop_grid.drain_holdoff > 0) {
 		if (--g_oop_grid.drain_holdoff == 0 && g_oop_grid.drain_tried != 0) {
-			// Did that tick take a frame out of the queue? The measured time
-			// is then half a period or more shorter than before it. A queue
-			// two deep is drained twice: only a drain that changed nothing
-			// says the time is the weave's own.
+			// Did that tick take a frame out of the pipeline? The measured
+			// time is then half a period or more shorter than before it.
 			const bool no_help = raw_ns + period_ns / 2 > g_oop_grid.drain_floor_ns;
 			g_oop_grid.drain_tried = 0;
 			if (no_help) {
+				// Keep the scan-out predictions right while it lasts.
 				comp_target_swapchain_accept_floor(ct);
-				g_oop_grid.drain_floor_off = true;
-				U_LOG_W("#206: phase lock: a skipped tick did not shorten weave->scanout (%.1f ms before, %.1f ms "
-				        "after): that is the weave's own cost, not a queued frame; taken as the new floor",
-				        (double)g_oop_grid.drain_floor_ns / 1e6, (double)raw_ns / 1e6);
+				g_oop_grid.drain_fails++;
+				// The first three again at once (a window that is still
+				// drawing, an animation), then after 40, 80, ... 600 ticks.
+				const uint32_t n = g_oop_grid.drain_fails;
+				const uint32_t wait = n <= 3 ? 1 : 20u << (n - 3 < 5 ? n - 3 : 5);
+				g_oop_grid.drain_holdoff = wait < 600 ? wait : 600;
+				if (g_oop_grid.drain_fails == 1) {
+					U_LOG_W(
+					    "#206: phase lock: a skipped tick did not shorten weave->scanout "
+					    "(%.1f ms before, %.1f ms after; shortest seen %.1f ms): another "
+					    "layer was composed on that vsync, or it is the weave's own cost. "
+					    "Trying again, less often each time",
+					    (double)g_oop_grid.drain_floor_ns / 1e6, (double)raw_ns / 1e6,
+					    (double)g_oop_grid.drain_ref_ns / 1e6);
+				}
+			} else {
+				if (g_oop_grid.drain_fails > 0) {
+					U_LOG_W(
+					    "#206: phase lock: weave->scanout is back to %.1f ms (%.1f ms "
+					    "before) after %u skipped tick(s) that changed nothing",
+					    (double)raw_ns / 1e6, (double)g_oop_grid.drain_floor_ns / 1e6,
+					    g_oop_grid.drain_fails);
+				}
+				g_oop_grid.drain_fails = 0;
 			}
 		}
 		return false;
@@ -286,14 +333,18 @@ android_oop_drain_tick(struct comp_target *ct)
 	if (period_ns == 0 || raw_ns == 0) {
 		return false;
 	}
+	const bool late_seen = g_oop_grid.drain_ref_ns != 0 && raw_ns >= g_oop_grid.drain_ref_ns + period_ns * 5 / 8;
+	const bool late_guess = g_oop_grid.drain_fails < 6 && raw_ns >= period_ns + period_ns * 3 / 4;
+	g_oop_grid.drain_late_run = (late_seen || late_guess) ? g_oop_grid.drain_late_run + 1 : 0;
 	const bool by_run = run >= 3;
-	const bool by_floor = !g_oop_grid.drain_floor_off && floor_ns >= period_ns + period_ns * 3 / 4;
-	if (!by_run && !by_floor) {
+	const bool by_late = g_oop_grid.drain_late_run >= 3;
+	if (!by_run && !by_late) {
 		return false;
 	}
-	g_oop_grid.drain_holdoff = 20;
+	g_oop_grid.drain_holdoff = 12;
 	g_oop_grid.drain_tried = by_run ? 1 : 2;
 	g_oop_grid.drain_floor_ns = raw_ns;
+	g_oop_grid.drain_late_run = 0;
 	g_oop_grid.drains++;
 	return true;
 }
@@ -325,11 +376,16 @@ android_oop_phase_lock(int64_t now_ns, int64_t *inout_wake_up_time_ns, int64_t *
 		g_oop_grid.locked = true;
 		g_oop_grid.drain_holdoff = 20;
 		g_oop_grid.drain_tried = 0;
-		g_oop_grid.drain_floor_off = false;
-		U_LOG_W("#206: service loop phase-locked to the panel: refresh period %.3f ms (%.2f Hz), wake phase %.2f ms "
-		        "after a vsync, present margin target %.1f ms (debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=1, default off)",
-		        (double)period / 1e6, 1e9 / (double)period, (double)g_oop_grid.phase_ns / 1e6,
-		        (double)debug_get_float_option_android_oop_phase_lock_margin_ms());
+		g_oop_grid.drain_ref_ns = 0;
+		g_oop_grid.drain_late_run = 0;
+		g_oop_grid.drain_fails = 0;
+		U_LOG_W(
+		    "#206: service loop phase-locked to the panel: refresh period %.3f ms (%.2f Hz), wake phase %.2f "
+		    "ms "
+		    "after a vsync, present margin target %.1f ms (debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 turns it "
+		    "off)",
+		    (double)period / 1e6, 1e9 / (double)period, (double)g_oop_grid.phase_ns / 1e6,
+		    (double)debug_get_float_option_android_oop_phase_lock_margin_ms());
 	} else if (g_oop_grid.margin_seq != g_oop_grid.margin_seq_seen) {
 		// A woven frame that waited longer for its composition than wanted
 		// could have started that much later, and the other way round. A
