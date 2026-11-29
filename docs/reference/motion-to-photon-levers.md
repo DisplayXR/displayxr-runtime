@@ -728,6 +728,32 @@ governor's depth flapping (each leg sampled a different `applied` mix) or the ap
 vs repaint, the #868 split — was also landed in #1433; measured, it was hygiene rather than the
 lever: the bistability reproduces only under CPU load, on app weaves alone.)
 
+### Android per-session (IPC client) route — scan-out target, repaint, phase lock — **default on**
+
+An Android app that reaches the runtime over IPC is woven by the runtime's own process, one
+compositor target per session (`comp_multi_system.c`). Until these levers that route wove only
+when the client delivered a frame, published no scan-out target to the display processor (the
+DP used its fixed default horizon), and ran its loop at the nominal refresh rate, unlocked from
+the panel. Four switches, all default on, each a `debug.xrt.<NAME>` system property read once
+per runtime process (set it, then restart the runtime process and the app):
+
+| Lever | On (default) | `0` |
+|---|---|---|
+| `DXR_ANDROID_OOP_PREDICTED_SCANOUT` | `set_predicted_scanout` before every weave, as the in-process compositor does (#206). A session's first frame is not taken as a measurement | nothing published; the DP keeps its own fixed default horizon (and a vendor SDK that corrects for the panel's raster may turn that correction off by itself) |
+| `DXR_ANDROID_OOP_SCANOUT_GRID` | the target is the vsync this present will get, on the panel's vsync grid: consecutive targets are a whole number of refresh periods apart | "now + the residual last measured": the residual belongs to a present two or three frames back, so targets come out at uneven spacing |
+| `DXR_ANDROID_OOP_REPAINT` | the delivered frame is kept and woven again on every tick without a new one, with fresh eyes and a fresh target (frames whose swapchains all have two or more images) | one weave per delivered frame |
+| `DXR_ANDROID_OOP_PHASE_LOCK` | the loop wakes on the panel's grid, at a phase steered so the present margin sits at `DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS` (4.0) | the loop free-runs at the nominal rate; against a 59.84 Hz panel its phase slides through a whole period every ~6 s and the weave-to-scan-out time breathes 16 to 33 ms |
+
+`DXR_ANDROID_OOP_TIMING_TRACE=1` adds one WARN every 5 s with the route's timing.
+
+Measured on one tablet at 60 Hz (camera app, front pair): scan-out targets on the grid 895 of
+1667 before, 2003 of 2013 after; weave to scan-out 17-46 ms before, 22.6-24.8 ms after.
+
+**The phase lock and the repaint change the pacing of every IPC client on Android**, not only the
+app they were measured with: the predicted display time handed to clients moves with the wake.
+That is why each has its own switch. The lock takes its grid from the last per-session target
+that rendered in the tick.
+
 ### Prediction horizon — computed by the DP, no runtime env var
 
 The runtime feeds the DP a **measured weave→scanout residual** through its frame-timing loop. A DP
