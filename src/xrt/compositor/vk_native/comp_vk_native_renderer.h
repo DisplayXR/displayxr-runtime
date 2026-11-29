@@ -498,7 +498,7 @@ struct comp_vk_native_cursor_draw
  *
  * The draw forces the compose render pass for that frame (the blit fast path
  * cannot blend) and draws one alpha-blended quad per view tile AFTER every
- * layer the pass composes (projection, quad, equirect2) and before the atlas
+ * layer the pass composes (projection, quad, cylinder, equirect2) and before the atlas
  * is published - blending in linear light through the pass's private `_SRGB`
  * target, sampling the sprite as its declared format, so the atlas stays
  * ENCODED and is never double-encoded. Nothing is built unless this is called.
