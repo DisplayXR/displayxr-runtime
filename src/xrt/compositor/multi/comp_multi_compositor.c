@@ -1398,6 +1398,7 @@ multi_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 	struct multi_compositor *mc = multi_compositor(xc);
 	struct xrt_compositor_fence *xcf = NULL;
 	int64_t frame_id = mc->progress.data.frame_id;
+	mc->progress.commit_ns = os_monotonic_get_ns();
 
 	do {
 		if (!xrt_graphics_sync_handle_is_valid(sync_handle)) {
@@ -1445,6 +1446,7 @@ multi_compositor_layer_commit_with_semaphore(struct xrt_compositor *xc,
 
 	struct multi_compositor *mc = multi_compositor(xc);
 	int64_t frame_id = mc->progress.data.frame_id;
+	mc->progress.commit_ns = os_monotonic_get_ns();
 
 	push_semaphore_to_wait_thread(mc, frame_id, xcsem, value);
 

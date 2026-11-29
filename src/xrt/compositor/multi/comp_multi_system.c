@@ -156,6 +156,30 @@ DEBUG_GET_ONCE_BOOL_OPTION(android_pipeline_weave, "DXR_ANDROID_PIPELINE_WEAVE",
  * restore the previous behaviour (nothing published).
  */
 DEBUG_GET_ONCE_BOOL_OPTION(android_oop_predicted_scanout, "DXR_ANDROID_OOP_PREDICTED_SCANOUT", true)
+/*
+ * DXR_ANDROID_OOP_REPAINT — re-weave an IPC client's last frame on every display
+ * tick it does not deliver a new one (the per-session route's #868).
+ *
+ * This route wove only when the client delivered a frame: the delivered slot was
+ * retired right after its one render, so a client slower than the panel (the
+ * camera app renders 50-57 fps at 60 Hz; 44 fps with its rear pair open) left
+ * every missed vblank showing a weave made for eyes one or two periods old.
+ * When on (default) the delivered frame stays until the next one replaces it
+ * (the shared-surface path's and the native compositors' model) and is woven
+ * again with a fresh eye pose and a fresh horizon. Only for a frame whose
+ * swapchains all have at least two images: the client then renders its next
+ * frame into another image than the one being read. An invisible or ended
+ * session still drops its frame (transfer_layers_locked).
+ * Set debug.xrt.DXR_ANDROID_OOP_REPAINT=0 for the previous behaviour.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_repaint, "DXR_ANDROID_OOP_REPAINT", true)
+/*
+ * DXR_ANDROID_OOP_TIMING_TRACE — one WARN every 5 s with the per-session route's
+ * timing: weaves, new frames and repaints, the weave->scanout residual, the time
+ * from a client's layer_commit to the weave of that frame, and the present
+ * margin display timing reports. Default off (a measurement aid).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_timing_trace, "DXR_ANDROID_OOP_TIMING_TRACE", false)
 #endif
 
 
@@ -3769,11 +3793,35 @@ black_canvas:; // force_black (minimized) jumps here, skipping all content/view 
 				xrt_display_processor_vk_set_predicted_scanout(
 				    (struct xrt_display_processor_vk *)mc->session_render.display_processor, horizon_ns);
 
-				// One WARN when the first horizon goes out, then a 5 s INFO
-				// summary (never per frame).
+				// One WARN when the first horizon goes out, then a 5 s summary
+				// (never per frame): INFO, or WARN with the timing trace on.
 				static bool first_logged = false;
 				static uint64_t last_log_ns = 0, win_n = 0, win_sum = 0, win_min = UINT64_MAX, win_max = 0;
 				static uint64_t win_unknown = 0;
+				static uint64_t win_new = 0, win_repaint = 0;
+				static int64_t win_c2w_sum = 0, win_c2w_min = INT64_MAX, win_c2w_max = 0;
+				static int64_t win_margin_sum = 0, win_margin_min = INT64_MAX, win_margin_max = 0;
+				static uint64_t win_margin_n = 0;
+				if (mc->delivered.render_count == 0) {
+					win_new++;
+					if (mc->delivered.commit_ns != 0) {
+						const int64_t c2w = (int64_t)weave_start_ns - mc->delivered.commit_ns;
+						win_c2w_sum += c2w;
+						win_c2w_min = c2w < win_c2w_min ? c2w : win_c2w_min;
+						win_c2w_max = c2w > win_c2w_max ? c2w : win_c2w_max;
+					}
+				} else {
+					win_repaint++;
+				}
+				{
+					const int64_t m = comp_target_swapchain_get_last_present_margin_ns(ct);
+					if (m >= 0) {
+						win_margin_n++;
+						win_margin_sum += m;
+						win_margin_min = m < win_margin_min ? m : win_margin_min;
+						win_margin_max = m > win_margin_max ? m : win_margin_max;
+					}
+				}
 				if (horizon_ns != 0) {
 					win_n++;
 					win_sum += horizon_ns;
@@ -3792,16 +3840,33 @@ black_canvas:; // force_black (minimized) jumps here, skipping all content/view 
 				}
 				if (weave_start_ns - last_log_ns > 5ULL * U_TIME_1S_IN_NS) {
 					if (last_log_ns != 0) {
-						U_LOG_I("#206: per-session weave->scanout residual over 5 s — n=%" PRIu64
-						        " mean %.1f min %.1f max %.1f ms, %" PRIu64
-						        " weave(s) with none (%" PRIu64 " measured in all)",
-						        win_n, win_n ? (double)win_sum / (double)win_n / 1e6 : 0.0,
-						        win_n ? (double)win_min / 1e6 : 0.0, (double)win_max / 1e6, win_unknown,
-						        comp_target_swapchain_get_weave_to_scanout_samples(ct));
+						char line[512];
+						snprintf(line, sizeof(line),
+						         "#206: per-session route over 5 s — %" PRIu64 " weaves (%" PRIu64
+						         " new frames, %" PRIu64 " repaints); weave->scanout residual mean %.1f "
+						         "min %.1f max %.1f ms (%" PRIu64 " weave(s) with none); layer_commit -> "
+						         "weave of that frame mean %.1f min %.1f max %.1f ms; present margin "
+						         "mean %.1f min %.1f max %.1f ms (n %" PRIu64 ")",
+						         win_new + win_repaint, win_new, win_repaint,
+						         win_n ? (double)win_sum / (double)win_n / 1e6 : 0.0,
+						         win_n ? (double)win_min / 1e6 : 0.0, (double)win_max / 1e6, win_unknown,
+						         win_new ? (double)win_c2w_sum / (double)win_new / 1e6 : 0.0,
+						         win_new ? (double)win_c2w_min / 1e6 : 0.0, (double)win_c2w_max / 1e6,
+						         win_margin_n ? (double)win_margin_sum / (double)win_margin_n / 1e6 : 0.0,
+						         win_margin_n ? (double)win_margin_min / 1e6 : 0.0,
+						         (double)win_margin_max / 1e6, win_margin_n);
+						if (debug_get_bool_option_android_oop_timing_trace()) {
+							U_LOG_W("%s", line);
+						} else {
+							U_LOG_I("%s", line);
+						}
 					}
 					last_log_ns = weave_start_ns;
 					win_n = win_sum = win_max = win_unknown = 0;
 					win_min = UINT64_MAX;
+					win_new = win_repaint = win_margin_n = 0;
+					win_c2w_sum = win_c2w_max = win_margin_sum = win_margin_max = 0;
+					win_c2w_min = win_margin_min = INT64_MAX;
 				}
 			}
 #endif
@@ -6467,10 +6532,32 @@ render_per_session_clients_locked(struct multi_system_compositor *msc, int64_t d
 
 		// Render this session to its own target (black canvas + overlays if hidden)
 		render_session_to_own_target(mc, vk, display_time_ns, hidden);
+		mc->delivered.render_count++;
 
 		// Retire the delivered frame for this session (applied by the main
 		// loop under list_and_timing_lock, #1005).
 		msc->render_retire[k] = true;
+#ifdef XRT_OS_ANDROID
+		// Repaint (DXR_ANDROID_OOP_REPAINT): keep the frame for the next tick
+		// unless a new one replaces it, so every vblank gets a weave for the
+		// eyes of that vblank. Not for a hidden client, and only when every
+		// swapchain of the frame has another image for the client to render.
+		if (!hidden && debug_get_bool_option_android_oop_repaint() && mc->delivered.active) {
+			bool rereadable = mc->delivered.layer_count > 0;
+			for (uint32_t li = 0; li < mc->delivered.layer_count && rereadable; li++) {
+				for (size_t si = 0; si < ARRAY_SIZE(mc->delivered.layers[li].xscs); si++) {
+					const struct xrt_swapchain *xsc = mc->delivered.layers[li].xscs[si];
+					if (xsc != NULL && xsc->image_count < 2) {
+						rereadable = false;
+						break;
+					}
+				}
+			}
+			if (rereadable) {
+				msc->render_retire[k] = false;
+			}
+		}
+#endif
 	}
 }
 #endif // COMP_MULTI_PER_SESSION_TARGET

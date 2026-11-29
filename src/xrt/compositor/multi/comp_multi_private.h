@@ -141,6 +141,10 @@ struct multi_layer_slot
 	uint32_t layer_count;
 	struct multi_layer_entry layers[MULTI_MAX_LAYERS];
 	bool active;
+	//! When the client's layer_commit for this frame arrived (os_monotonic).
+	int64_t commit_ns;
+	//! Times this frame was rendered to a per-session target (0 = not yet).
+	uint32_t render_count;
 };
 
 /*!
