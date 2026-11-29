@@ -408,8 +408,8 @@ field".
 ## The `leia_conversion` and `ultraleap` fields
 
 Two providers that ship from their own repositories. `leia_conversion` had its
-first release on 2026-11-23 (v0.1.0) and is an ordinary pinned field since;
-`ultraleap` has **no release yet**:
+first release on 2026-11-23 (v0.1.0) and `ultraleap` on 2026-11-29 (v0.1.0, a
+signed preview); both are ordinary pinned fields since:
 
 | Field | Repository | What it is | Bump gate |
 |---|---|---|---|

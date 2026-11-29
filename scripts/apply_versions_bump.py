@@ -35,12 +35,10 @@ import sys
 # field -> the existing field it is inserted after (keeps related pins together).
 # Remove an entry once its field is in versions.json: from then on it is an
 # ordinary field and this table has nothing to say about it. `leia_conversion`
-# left this table that way (first release v0.1.0); it stays `ultraleap`'s
-# preferred neighbour, so the two providers sit together in the file.
-# `tracking_open` (the open camera tracking provider) sits next to the other
+# (first release v0.1.0) and `ultraleap` (v0.1.0, inserted after
+# `leia_conversion`) left this table that way. `tracking_open` (the open camera tracking provider) sits next to the other
 # open provider, `conversion_open`.
 FIRST_RELEASE_FIELDS = {
-    "ultraleap": "leia_conversion",
     "tracking_open": "conversion_open",
 }
 
