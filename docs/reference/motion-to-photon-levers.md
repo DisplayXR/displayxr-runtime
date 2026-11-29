@@ -763,7 +763,9 @@ It ends on the first vsync with nothing to compose, so the locked loop skips one
 when the measured time sits a period above the shortest this swapchain showed. A skipped tick
 only helps when no other layer updates on that vsync, which the runtime cannot know: each skip
 is checked 12 ticks later, and one that changed nothing is repeated (three times at once, then
-after 40, 80, ... 600 ticks). Measured over 10 cold starts of 20 s: every one ends at 23.6-23.8 ms;
+after 40, 80, ... 600 ticks, and every 600 ticks from there on). A session that starts behind a
+pipeline already a frame deep (an app coming back to the front) has no shorter time to compare
+against; there the sign is a weave to scan-out floor of 1.75 periods or more. Measured over 10 cold starts of 20 s: every one ends at 23.6-23.8 ms;
 the first 2-3 s of a session (the app's window and the system UI animating) can stay a period
 long, and each later relapse is drained in about 130 ms. With the lock off the same take reads a
 mean of 22.5-26.9 ms, range 14.5-34.4 ms, moving with the loop's phase.
