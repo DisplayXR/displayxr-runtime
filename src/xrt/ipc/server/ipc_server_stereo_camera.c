@@ -219,6 +219,8 @@ DEBUG_GET_ONCE_OPTION(app_share_fake, "DXR_APP_SHARE_FAKE", NULL)
 #define STATS_LOG_NS (5000ll * 1000 * 1000)
 //! Spec v8 §5.7: a still the source has not delivered by then fails BUSY.
 #define STILL_TIMEOUT_NS (10000ll * 1000 * 1000)
+//! How often an open camera's thread asks its plug-in for the calibration generation.
+#define CALIB_GEN_POLL_NS (250ll * 1000 * 1000)
 #define REFINE_SAMPLES 512 //!< matches one measurement may return
 #define VISIBILITY_TTL_NS (250ll * 1000 * 1000) //!< foreground-rule cache per stream
 //! A2 front-camera gate: a weave submit this recent means "presents woven 3D".
@@ -646,6 +648,17 @@ struct scam_camera
 	struct u_stereo_rectify_result still_geo;
 	struct u_stereo_rectify_lut still_lut[2];
 	uint32_t still_rect_generation; //!< calibration_generation it was built at
+
+	/*
+	 * A plug-in calibration that changes while the service runs
+	 * (XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION). Camera thread,
+	 * lock held, except calib_gen_tracked (fixed at registration).
+	 */
+	//! The plug-in has the generation slot and the camera registered CALIBRATED.
+	bool calib_gen_tracked;
+	//! The plug-in's generation that @ref calib was read at.
+	uint32_t calib_src_gen;
+	int64_t calib_next_check_ns;
 };
 
 //! Per-connection event queue (R3), keyed by the connection's owner token.
@@ -3866,6 +3879,110 @@ camera_v8_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera 
 	        out.info.format, ms);
 }
 
+//! Distance between the two lens centres of @p c, mm.
+static double
+calib_baseline_mm(const struct xrt_plugin_stereo_camera_calibration *c)
+{
+	const double *t = c->translation_right_from_left_mm;
+	return sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+}
+
+/*!
+ * Camera thread, lock held, between two frames: has the plug-in's calibration
+ * of this camera changed (stereo_camera_get_calibration_generation)? Asked at
+ * most every CALIB_GEN_POLL_NS while the source is open and has delivered (so
+ * a client that read the numbers at open sees the old generation on its first
+ * frame and the change as a generation move). On a change: re-read the
+ * calibration, rebuild the rectifier (at the default size; the next frame
+ * resizes it to the running mode) and move calibration_generation. The camera
+ * keeps its id, persistentId, flags, modes and streams. A calibration that
+ * cannot be read or that the rectifier rejects is ignored: the previous one
+ * stays. One WARN per change. Releases the lock while it calls the plug-in and
+ * builds.
+ */
+static void
+camera_calib_refresh_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now)
+{
+	if (!cam->calib_gen_tracked || cam->src == NULL || cam->last_frame_ns == 0 || now < cam->calib_next_check_ns) {
+		return;
+	}
+	cam->calib_next_check_ns = now + CALIB_GEN_POLL_NS;
+	const uint32_t index = cam->source_index; // stable while the source is open
+	os_mutex_unlock(&m->lock);
+	const uint32_t gen = m->iface->stereo_camera_get_calibration_generation(m->inst, index);
+	os_mutex_lock(&m->lock);
+	if (gen == cam->calib_src_gen) {
+		return;
+	}
+	const uint32_t old_gen = cam->calib_src_gen;
+	cam->calib_src_gen = gen; // a change is handled (or refused) once
+	const bool native = (cam->info.flags & XRT_PLUGIN_STEREO_CAMERA_NATIVELY_RECTIFIED) != 0;
+	const bool service_rect = cam->rect != NULL;
+
+	// A scratch camera for rectifier_create: the fields it reads, the new calibration.
+	struct scam_camera *tmp = U_TYPED_CALLOC(struct scam_camera);
+	if (tmp == NULL) {
+		return;
+	}
+	tmp->source = cam->source;
+	tmp->camera_id = cam->camera_id;
+	tmp->info = cam->info;
+	tmp->have_calib = true;
+	tmp->calib_nominal = false;
+	tmp->mgr = m;
+	os_mutex_unlock(&m->lock);
+	struct xrt_plugin_stereo_camera_calibration c;
+	memset(&c, 0, sizeof(c));
+	c.struct_size = (uint32_t)sizeof(c);
+	const xrt_result_t xret = m->iface->stereo_camera_get_calibration(m->inst, index, &c);
+	struct scam_rectifier *nr = NULL;
+	if (xret == XRT_SUCCESS && service_rect && !native) {
+		tmp->calib = c;
+		nr = rectifier_create(tmp);
+	}
+	free(tmp);
+	os_mutex_lock(&m->lock);
+
+	if (xret != XRT_SUCCESS) {
+		U_LOG_W(
+		    "stereo camera %llu \"%s\": its source changed its calibration (generation %u -> %u) but returned "
+		    "none (%d) — the previous calibration is kept",
+		    (unsigned long long)cam->camera_id, cam->info.display_name, old_gen, gen, (int)xret);
+		return;
+	}
+	if (service_rect && !native && nr == NULL) {
+		U_LOG_W(
+		    "stereo camera %llu \"%s\": its source changed its calibration (generation %u -> %u) but the "
+		    "rectifier rejects it — the previous calibration is kept",
+		    (unsigned long long)cam->camera_id, cam->info.display_name, old_gen, gen);
+		return;
+	}
+	const double old_b = calib_baseline_mm(&cam->calib), new_b = calib_baseline_mm(&c);
+	const double old_fx = cam->calib.k[0][0], new_fx = c.k[0][0];
+	struct scam_rectifier *old = NULL;
+	cam->calib = c;
+	if (nr != NULL) {
+		old = cam->rect;
+		cam->rect = nr;
+	}
+	const uint32_t prev = cam->calibration_generation++;
+	U_LOG_W(
+	    "stereo camera %llu \"%s\": calibration changed by its source (plug-in generation %u -> %u): baseline "
+	    "%.3f -> %.3f mm, left fx %.2f -> %.2f px at %ux%u, T (%.3f, %.3f, %.3f) mm%s; calibrationGeneration %u -> "
+	    "%u",
+	    (unsigned long long)cam->camera_id, cam->info.display_name, old_gen, gen, old_b, new_b, old_fx, new_fx,
+	    c.image_width, c.image_height, c.translation_right_from_left_mm[0], c.translation_right_from_left_mm[1],
+	    c.translation_right_from_left_mm[2], nr != NULL ? "; rectifier rebuilt" : "", prev,
+	    cam->calibration_generation);
+	if (old != NULL) {
+		// The old maps were only ever used by this thread; its worker is joined unlocked.
+		os_mutex_unlock(&m->lock);
+		rectifier_stop_worker(m, old);
+		rectifier_destroy(&old);
+		os_mutex_lock(&m->lock);
+	}
+}
+
 static void *
 camera_thread(void *ptr)
 {
@@ -3975,6 +4092,11 @@ camera_thread(void *ptr)
 
 		// Spec v8: mode switch, controls, stills — between two waits, on this thread.
 		camera_v8_service_locked(m, cam, cam->src);
+		if (cam->src == NULL || m->shutting_down) {
+			continue;
+		}
+		// A calibration the plug-in changed since (re-read, rectifier rebuilt, generation moved).
+		camera_calib_refresh_locked(m, cam, os_monotonic_get_ns());
 		if (cam->src == NULL || m->shutting_down) {
 			continue;
 		}
@@ -4216,6 +4338,9 @@ struct scam_candidate
 	uint32_t mode_plugin_index[XRT_STEREO_CAMERA_MAX_MODES];
 	bool has_still, have_caps;
 	struct xrt_stereo_camera_control_caps caps;
+	//! The plug-in's calibration generation, read before its calibration (gen slot present).
+	bool calib_gen_tracked;
+	uint32_t calib_src_gen;
 };
 
 /*!
@@ -4849,6 +4974,9 @@ insert_camera_locked(struct ipc_server_stereo_camera *m, struct scam_candidate *
 	cam->baseline_known = c->baseline_known;
 	cam->hfov_known = c->hfov_known;
 	cam->calib = c->calib;
+	cam->calib_gen_tracked = c->calib_gen_tracked;
+	cam->calib_src_gen = c->calib_src_gen;
+	cam->calib_next_check_ns = 0;
 	cam->rect = c->rect;
 	c->rect = NULL;
 	cam->mode_count = c->mode_count;
@@ -4965,9 +5093,16 @@ rescan(struct ipc_server_stereo_camera *m, bool force, bool initial)
 				c->calib_nominal = nominal;
 			}
 		} else if (c->info.flags & XRT_PLUGIN_STEREO_CAMERA_CALIBRATED) {
+			// Read the generation FIRST: a change racing the read below is seen later.
+			const bool gen_slot =
+			    XRT_PLUGIN_IFACE_SLOT_PRESENT(m->iface, stereo_camera_get_calibration_generation);
+			const uint32_t gen =
+			    gen_slot ? m->iface->stereo_camera_get_calibration_generation(m->inst, c->source_index) : 0;
 			if (m->iface->stereo_camera_get_calibration(m->inst, c->source_index, &c->calib) ==
 			    XRT_SUCCESS) {
 				c->have_calib = true;
+				c->calib_gen_tracked = gen_slot;
+				c->calib_src_gen = gen;
 			} else {
 				U_LOG_W(
 				    "stereo camera: \"%s\" claims CALIBRATED but returned no calibration — RAW only",

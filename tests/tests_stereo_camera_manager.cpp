@@ -2828,3 +2828,127 @@ TEST_CASE("spec v8: the vertical refinement runs for a RAW-only consumer and is 
 	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
 	scm_destroy(f);
 }
+
+/*
+ * A plug-in calibration that changes while the service runs
+ * (XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION).
+ */
+
+//! Acquire frames on @p id until @p done returns true or @p ms pass; false = timed out.
+template <typename F>
+static bool
+calib_gen_pump(scm_fixture *f, uint64_t id, int64_t ms, F done)
+{
+	const int64_t t_end = os_monotonic_get_ns() + ms * 1000 * 1000;
+	while (os_monotonic_get_ns() < t_end) {
+		bool ready = false;
+		xrt_stereo_camera_frame_info fi;
+		const uint8_t *slot = nullptr;
+		if (scm_acquire(f, id, &ready, &fi, &slot) != XRT_SUCCESS) {
+			return false;
+		}
+		if (!ready) {
+			os_nanosleep(5 * 1000 * 1000);
+			continue;
+		}
+		if (done(fi)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+TEST_CASE("calibration generation: a plug-in calibration change is re-read, rectified and signalled",
+          "[stereo_camera_manager][v8][calib_generation]")
+{
+	scm_v8_set_calib_options(true, true); // service-rectified, generation slot filled
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	REQUIRE(f != nullptr);
+	REQUIRE(scm_count(f) == 1);
+	xrt_stereo_camera_properties p0;
+	REQUIRE(scm_properties(f, 0, &p0) == XRT_SUCCESS);
+	xrt_stereo_camera_calibration c;
+	REQUIRE(scm_calibration(f, p0.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, &c) == XRT_SUCCESS);
+	CHECK(c.position[0] == Catch::Approx(0.050).margin(1e-6));
+	REQUIRE(scm_calibration(f, p0.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED, &c) == XRT_SUCCESS);
+	CHECK(c.position[0] == Catch::Approx(0.050).margin(1e-4));
+
+	xrt_stereo_camera_stream_request req = {p0.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                        XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+
+	uint32_t gen0 = 0;
+	REQUIRE(calib_gen_pump(f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) {
+		gen0 = fi.calibration_generation;
+		return fi.output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED;
+	}));
+	// No change: the generation is asked (cheaply) but nothing is re-read.
+	const uint32_t reads0 = scm_v8_calib_gen_reads();
+	CHECK_FALSE(calib_gen_pump(
+	    f, id, 600, [&](const xrt_stereo_camera_frame_info &fi) { return fi.calibration_generation != gen0; }));
+	CHECK(scm_v8_calib_gen_reads() > reads0);
+	CHECK(scm_v8_calib_gen_reads() - reads0 <= 4); // at most every 250 ms, never per frame (5 ms)
+
+	// The source switches to a 60 mm calibration and moves its generation.
+	scm_v8_set_calibration(60.0, true);
+	bool seen = false;
+	REQUIRE(calib_gen_pump(f, id, 3000, [&](const xrt_stereo_camera_frame_info &fi) {
+		if (fi.calibration_generation == gen0) {
+			return false;
+		}
+		xrt_stereo_camera_calibration raw;
+		if (scm_calibration(f, p0.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, &raw) != XRT_SUCCESS) {
+			return false;
+		}
+		seen = std::fabs(raw.position[0] - 0.060) < 1e-6;
+		CHECK(fi.output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+		return seen;
+	}));
+	CHECK(seen);
+	REQUIRE(scm_calibration(f, p0.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED, &c) == XRT_SUCCESS);
+	CHECK(c.position[0] == Catch::Approx(0.060).margin(1e-4)); // the rebuilt rectifier
+	// Same camera: id, persistentId and the stream are untouched.
+	xrt_stereo_camera_properties p1;
+	REQUIRE(scm_properties(f, 0, &p1) == XRT_SUCCESS);
+	CHECK(p1.camera_id == p0.camera_id);
+	CHECK(std::string(p1.persistent_id) == std::string(p0.persistent_id));
+	CHECK(scm_count(f) == 1);
+	CHECK(calib_gen_pump(f, id, 1000, [](const xrt_stereo_camera_frame_info &) { return true; }));
+
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	scm_destroy(f);
+}
+
+TEST_CASE("calibration generation: without the slot the registered calibration stays",
+          "[stereo_camera_manager][v8][calib_generation]")
+{
+	scm_v8_set_calib_options(true, false); // service-rectified, NO generation slot
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW,
+	                                        XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+	REQUIRE(calib_gen_pump(f, id, 3000, [](const xrt_stereo_camera_frame_info &) { return true; }));
+	scm_v8_set_calibration(60.0, true);
+	calib_gen_pump(f, id, 800, [](const xrt_stereo_camera_frame_info &) { return false; });
+	xrt_stereo_camera_calibration c;
+	REQUIRE(scm_calibration(f, p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW, &c) == XRT_SUCCESS);
+	CHECK(c.position[0] == Catch::Approx(0.050).margin(1e-6));
+	CHECK(scm_v8_calib_gen_reads() == 0);
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	scm_destroy(f);
+}

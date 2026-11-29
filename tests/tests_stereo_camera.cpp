@@ -448,7 +448,7 @@ TEST_CASE("plug-in iface: camera slots are appended after lift and platform-stat
 	CHECK(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) ==
 	      offsetof(xrt_plugin_iface, get_setting_status) + sizeof(void *));
 	// XR_DXR_stereo_camera v8 (§9b) appended its eight slots after get_rendering_modes_for_monitor, in this order;
-	// stereo_camera_release_still is the new last slot.
+	// stereo_camera_release_still is the last of them.
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_enumerate_modes) ==
 	      offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) + sizeof(void *));
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_set_mode) ==
@@ -465,7 +465,23 @@ TEST_CASE("plug-in iface: camera slots are appended after lift and platform-stat
 	      offsetof(xrt_plugin_iface, stereo_camera_request_still) + sizeof(void *));
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_still) ==
 	      offsetof(xrt_plugin_iface, stereo_camera_poll_still) + sizeof(void *));
-	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *) == sizeof(xrt_plugin_iface));
+	// The calibration generation slot follows the v8 set; it is the new last slot.
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *) ==
+	      sizeof(xrt_plugin_iface));
+	{
+		// A plug-in built against the v8 set alone (struct_size ends at release_still) has no generation slot.
+		xrt_plugin_iface older{};
+		older.stereo_camera_get_calibration_generation = [](xrt_plugin_instance *, uint32_t) -> uint32_t {
+			return 1;
+		};
+		older.struct_size =
+		    (uint32_t)(offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *));
+		CHECK_FALSE(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_get_calibration_generation));
+		older.struct_size = (uint32_t)sizeof(xrt_plugin_iface);
+		CHECK(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_get_calibration_generation));
+	}
 	{
 		// A plug-in built before v8 (struct_size ends at get_rendering_modes_for_monitor) has none of them.
 		xrt_plugin_iface older{};
