@@ -49,6 +49,9 @@
 #include "multi/comp_multi_workspace.h"
 #include "util/comp_bg2d.h"
 #include "main/comp_target.h"
+#ifdef XRT_OS_ANDROID
+#include "main/comp_target_swapchain.h" // #206: per-session weave->scanout residual
+#endif
 #include "xrt/xrt_display_processor_vk.h" // #1033: per-window weave phase (set_window_screen_rect)
 
 // Per-session rendering support (Phase 4)
@@ -95,6 +98,7 @@
 #include <stdio.h>
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +142,20 @@ DEBUG_GET_ONCE_BOOL_OPTION(android_adpf, "DXR_ANDROID_ADPF", true)
  * restore the synchronous wait.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(android_pipeline_weave, "DXR_ANDROID_PIPELINE_WEAVE", true)
+/*
+ * DXR_ANDROID_OOP_PREDICTED_SCANOUT — #206 on the per-session (IPC client) route.
+ * The in-process Vulkan compositor hands the display processor the MEASURED
+ * weave->scanout residual before every weave (set_predicted_scanout), so the
+ * vendor eye predictor aims at the frame's real scan-out. This route never did:
+ * an IPC client's weave was predicted across the vendor's fixed default (40 ms on
+ * a Leia device) whatever the queue really took. When on (default), the residual
+ * is measured here the same way (VK_GOOGLE_display_timing's actualPresentTime of a
+ * past present minus the weave start stamped for it) and published per weave;
+ * 0 = unknown (no display timing, or nothing measured in the last second) keeps
+ * the DP's own default. Set debug.xrt.DXR_ANDROID_OOP_PREDICTED_SCANOUT=0 to
+ * restore the previous behaviour (nothing published).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_predicted_scanout, "DXR_ANDROID_OOP_PREDICTED_SCANOUT", true)
 #endif
 
 
@@ -3736,6 +3754,57 @@ black_canvas:; // force_black (minimized) jumps here, skipping all content/view 
 			// it — which is why in-process Leia 3D works but OOP was black. (#510 M2)
 			xrt_display_processor_set_target_color_view(mc->session_render.display_processor,
 			                                            ct->images[buffer_index].view);
+
+#ifdef XRT_OS_ANDROID
+			// #206 (per-session route): the measured weave->scanout residual,
+			// per weave, exactly as the in-process route publishes it. The
+			// weave start is stamped for this frame's presentID; the residual
+			// comes back with a later frame's display timing. Unsmoothed; 0
+			// (nothing measured within the last second) = the DP's default.
+			if (debug_get_bool_option_android_oop_predicted_scanout()) {
+				const uint64_t weave_start_ns = (uint64_t)os_monotonic_get_ns();
+				comp_target_swapchain_mark_weave_start(ct, weave_start_ns);
+				const uint64_t horizon_ns = comp_target_swapchain_get_weave_to_scanout_ns(
+				    ct, weave_start_ns, 1000ULL * U_TIME_1MS_IN_NS);
+				xrt_display_processor_vk_set_predicted_scanout(
+				    (struct xrt_display_processor_vk *)mc->session_render.display_processor, horizon_ns);
+
+				// One WARN when the first horizon goes out, then a 5 s INFO
+				// summary (never per frame).
+				static bool first_logged = false;
+				static uint64_t last_log_ns = 0, win_n = 0, win_sum = 0, win_min = UINT64_MAX, win_max = 0;
+				static uint64_t win_unknown = 0;
+				if (horizon_ns != 0) {
+					win_n++;
+					win_sum += horizon_ns;
+					win_min = horizon_ns < win_min ? horizon_ns : win_min;
+					win_max = horizon_ns > win_max ? horizon_ns : win_max;
+					if (!first_logged) {
+						first_logged = true;
+						U_LOG_W("#206: per-session (IPC client) route — first measured "
+						        "weave->scanout residual %.1f ms published to the display "
+						        "processor (debug.xrt.DXR_ANDROID_OOP_PREDICTED_SCANOUT=0 turns "
+						        "it off)",
+						        (double)horizon_ns / 1e6);
+					}
+				} else {
+					win_unknown++;
+				}
+				if (weave_start_ns - last_log_ns > 5ULL * U_TIME_1S_IN_NS) {
+					if (last_log_ns != 0) {
+						U_LOG_I("#206: per-session weave->scanout residual over 5 s — n=%" PRIu64
+						        " mean %.1f min %.1f max %.1f ms, %" PRIu64
+						        " weave(s) with none (%" PRIu64 " measured in all)",
+						        win_n, win_n ? (double)win_sum / (double)win_n / 1e6 : 0.0,
+						        win_n ? (double)win_min / 1e6 : 0.0, (double)win_max / 1e6, win_unknown,
+						        comp_target_swapchain_get_weave_to_scanout_samples(ct));
+					}
+					last_log_ns = weave_start_ns;
+					win_n = win_sum = win_max = win_unknown = 0;
+					win_min = UINT64_MAX;
+				}
+			}
+#endif
 
 			// Call display processor with atlas input
 			xrt_display_processor_process_atlas(

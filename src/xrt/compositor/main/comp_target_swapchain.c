@@ -421,6 +421,21 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	    timings);                          //
 	int64_t now_ns = os_monotonic_get_ns();
 	for (uint32_t i = 0; i < count; i++) {
+		// #206 (per-session route): the weave->scanout residual of this past
+		// present, when its weave start was stamped. The last measured sample,
+		// unsmoothed; a stalled frame (>= 200 ms) is not a latency.
+		const uint32_t slot = timings[i].presentID % ARRAY_SIZE(cts->weave_scanout.ring);
+		if (cts->weave_scanout.ring[slot].present_id == timings[i].presentID &&
+		    cts->weave_scanout.ring[slot].start_ns != 0 &&
+		    timings[i].actualPresentTime > cts->weave_scanout.ring[slot].start_ns) {
+			const uint64_t r = timings[i].actualPresentTime - cts->weave_scanout.ring[slot].start_ns;
+			if (r < 200ULL * 1000 * 1000) {
+				cts->weave_scanout.residual_ns = r;
+				cts->weave_scanout.residual_at_ns = (uint64_t)now_ns;
+				cts->weave_scanout.samples++;
+			}
+			cts->weave_scanout.ring[slot].start_ns = 0;
+		}
 		u_pc_info(cts->upc,                       //
 		          timings[i].presentID,           //
 		          timings[i].desiredPresentTime,  //
@@ -431,6 +446,36 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	}
 
 	free(timings);
+}
+
+void
+comp_target_swapchain_mark_weave_start(struct comp_target *ct, uint64_t weave_start_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->current_frame_id <= 0) {
+		return;
+	}
+	const uint32_t id = (uint32_t)cts->current_frame_id;
+	const uint32_t slot = id % ARRAY_SIZE(cts->weave_scanout.ring);
+	cts->weave_scanout.ring[slot].present_id = id;
+	cts->weave_scanout.ring[slot].start_ns = weave_start_ns;
+}
+
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_ns(struct comp_target *ct, uint64_t now_ns, uint64_t max_age_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->weave_scanout.residual_ns == 0 || now_ns - cts->weave_scanout.residual_at_ns > max_age_ns) {
+		return 0;
+	}
+	return cts->weave_scanout.residual_ns;
+}
+
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_samples(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	return cts->weave_scanout.samples;
 }
 
 static void
