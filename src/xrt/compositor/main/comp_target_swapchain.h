@@ -113,6 +113,24 @@ struct comp_target_swapchain
 	} android_surface;
 #endif
 
+	/*!
+	 * #206 on the out-of-process per-session route: the weave start stamped for
+	 * each presentID, and the last weave->scanout residual measured from it
+	 * (VK_GOOGLE_display_timing's actualPresentTime - that stamp). See
+	 * comp_target_swapchain_mark_weave_start().
+	 */
+	struct
+	{
+		struct
+		{
+			uint32_t present_id;
+			uint64_t start_ns;
+		} ring[16];
+		uint64_t residual_ns;    //!< last measured, 0 = none
+		uint64_t residual_at_ns; //!< when it was measured (os_monotonic)
+		uint64_t samples;        //!< measurements so far
+	} weave_scanout;
+
 	struct
 	{
 		VkSwapchainKHR handle;
@@ -218,6 +236,37 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
  */
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
+
+
+/*!
+ * #206 (per-session route): stamp the start of the weave of the frame that
+ * will be presented next (the current frame id is the presentID). Call right
+ * before the display processor weaves, after the image was acquired.
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_mark_weave_start(struct comp_target *ct, uint64_t weave_start_ns);
+
+/*!
+ * #206 (per-session route): the last MEASURED weave->scanout residual in ns
+ * (actualPresentTime of a past present minus the weave start stamped for it),
+ * or 0 when there is none younger than @p max_age_ns: no display timing on this
+ * device, nothing presented yet, or presents stopped. Unsmoothed, like the
+ * in-process route's (comp_vk_native_target_weave_to_scanout_ns).
+ *
+ * @ingroup comp_main
+ */
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_ns(struct comp_target *ct, uint64_t now_ns, uint64_t max_age_ns);
+
+/*!
+ * #206 (per-session route): number of residuals measured so far.
+ *
+ * @ingroup comp_main
+ */
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_samples(struct comp_target *ct);
 
 
 #ifdef __cplusplus
