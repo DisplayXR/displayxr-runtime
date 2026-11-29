@@ -269,10 +269,11 @@ static struct
  * queue that display timing showed to be deep
  * (comp_target_swapchain_get_present_backlog), or three ticks in a row measured
  * 5/8 of a period or more above the shortest floor this swapchain showed, or,
- * for a swapchain that never showed a shorter one, 1.75 periods or more. The
- * last one is an inference (a weave that really costs that much looks the
- * same), so it stops after six drains in a row that changed nothing; the
- * others compare against a time this swapchain did reach, and keep trying.
+ * for a swapchain that never showed a shorter one (a session that starts
+ * behind a pipeline already a frame deep: an app coming back to the front),
+ * 1.75 periods or more. The last one is an inference: a weave that really
+ * costs that much looks the same, and then costs one repeated frame every
+ * 600 ticks, for as long as it lasts.
  */
 static bool
 android_oop_drain_tick(struct comp_target *ct)
@@ -290,7 +291,7 @@ android_oop_drain_tick(struct comp_target *ct)
 	} else if (g_oop_grid.drain_ref_ns == 0 || floor_ns < g_oop_grid.drain_ref_ns) {
 		g_oop_grid.drain_ref_ns = floor_ns;
 	} else if (floor_ns < g_oop_grid.drain_ref_ns + period_ns / 2) {
-		g_oop_grid.drain_ref_ns += (floor_ns - g_oop_grid.drain_ref_ns) / 64;
+		g_oop_grid.drain_ref_ns += (floor_ns - g_oop_grid.drain_ref_ns) / 16;
 	}
 
 	if (g_oop_grid.drain_holdoff > 0) {
@@ -334,7 +335,7 @@ android_oop_drain_tick(struct comp_target *ct)
 		return false;
 	}
 	const bool late_seen = g_oop_grid.drain_ref_ns != 0 && raw_ns >= g_oop_grid.drain_ref_ns + period_ns * 5 / 8;
-	const bool late_guess = g_oop_grid.drain_fails < 6 && raw_ns >= period_ns + period_ns * 3 / 4;
+	const bool late_guess = raw_ns >= period_ns + period_ns * 3 / 4;
 	g_oop_grid.drain_late_run = (late_seen || late_guess) ? g_oop_grid.drain_late_run + 1 : 0;
 	const bool by_run = run >= 3;
 	const bool by_late = g_oop_grid.drain_late_run >= 3;
