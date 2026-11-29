@@ -362,7 +362,10 @@ comp_target_swapchain_get_vsync_grid(struct comp_target *ct,
  * @ingroup comp_main
  */
 uint32_t
-comp_target_swapchain_get_present_backlog(struct comp_target *ct, uint64_t *out_floor_ns, uint64_t *out_period_ns);
+comp_target_swapchain_get_present_backlog(struct comp_target *ct,
+                                          uint64_t *out_floor_ns,
+                                          uint64_t *out_raw_floor_ns,
+                                          uint64_t *out_period_ns);
 
 /*!
  * A drained tick did not shorten the weave -> scan-out time: what looked like

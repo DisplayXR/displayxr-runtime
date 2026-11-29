@@ -579,10 +579,14 @@ comp_target_swapchain_get_vsync_grid(struct comp_target *ct,
 }
 
 uint32_t
-comp_target_swapchain_get_present_backlog(struct comp_target *ct, uint64_t *out_floor_ns, uint64_t *out_period_ns)
+comp_target_swapchain_get_present_backlog(struct comp_target *ct,
+                                          uint64_t *out_floor_ns,
+                                          uint64_t *out_raw_floor_ns,
+                                          uint64_t *out_period_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 	*out_floor_ns = cts->weave_scanout.floor_ns;
+	*out_raw_floor_ns = cts->weave_scanout.raw_floor_ns;
 	*out_period_ns = cts->weave_scanout.period_ns;
 	return cts->weave_scanout.backlog_run;
 }
