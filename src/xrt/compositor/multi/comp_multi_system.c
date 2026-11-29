@@ -205,10 +205,16 @@ DEBUG_GET_ONCE_BOOL_OPTION(android_oop_scanout_grid, "DXR_ANDROID_OOP_SCANOUT_GR
  * frame waited for its composition) sits at DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS:
  * a constant, short weave->scanout time. The predicted display time handed to
  * the clients moves with the wake, so their frames keep the same lead on it.
- * It changes the pacing of EVERY IPC client on Android, hence the switch:
- * debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 restores the free-running loop.
+ * It changes the pacing of EVERY IPC client on Android.
+ *
+ * Default OFF: set debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=1 to turn it on. A
+ * locked session can settle one whole refresh period late (40.5 ms weave->scanout
+ * where 23.8 ms is expected on the NP02J) and stay there for its whole life; the
+ * cause is not found yet, and the drain below does not recover it. Free-running,
+ * the mean is 22.5-26.9 ms (range 14.5-34.4) and the targets are still on the
+ * vsync grid (DXR_ANDROID_OOP_SCANOUT_GRID does not need the lock).
  */
-DEBUG_GET_ONCE_BOOL_OPTION(android_oop_phase_lock, "DXR_ANDROID_OOP_PHASE_LOCK", true)
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_phase_lock, "DXR_ANDROID_OOP_PHASE_LOCK", false)
 DEBUG_GET_ONCE_FLOAT_OPTION(android_oop_phase_lock_margin_ms, "DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS", 4.0f)
 
 /*
@@ -321,7 +327,7 @@ android_oop_phase_lock(int64_t now_ns, int64_t *inout_wake_up_time_ns, int64_t *
 		g_oop_grid.drain_tried = 0;
 		g_oop_grid.drain_floor_off = false;
 		U_LOG_W("#206: service loop phase-locked to the panel: refresh period %.3f ms (%.2f Hz), wake phase %.2f ms "
-		        "after a vsync, present margin target %.1f ms (debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 turns it off)",
+		        "after a vsync, present margin target %.1f ms (debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=1, default off)",
 		        (double)period / 1e6, 1e9 / (double)period, (double)g_oop_grid.phase_ns / 1e6,
 		        (double)debug_get_float_option_android_oop_phase_lock_margin_ms());
 	} else if (g_oop_grid.margin_seq != g_oop_grid.margin_seq_seen) {
