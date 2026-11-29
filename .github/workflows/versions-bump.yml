@@ -24,7 +24,7 @@ name: Bump versions.json
 #      Other fields skip the ABI gate.
 #   3. Writes the new tag into versions.json (scripts/apply_versions_bump.py).
 #      A field that is not in the file is refused, except a component that
-#      has no release yet (FIRST_RELEASE_FIELDS in that script; ultraleap and
+#      has no release yet (FIRST_RELEASE_FIELDS in that script;
 #      tracking_open today): its first release's dispatch ADDS the field. See versions-json-autobump.md,
 #      "A component with no release yet".
 #   4. Direct-commits to main via the displayxr-publish-bot GitHub App.

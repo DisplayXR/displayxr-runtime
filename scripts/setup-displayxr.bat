@@ -64,9 +64,8 @@ set "COMPONENT_MARKER_leia_conversion=HKLM\Software\DisplayXR\Plugins\LeiaConver
 
 REM Ultraleap hands input provider (ADR-034), moved out of the runtime trunk.
 REM Opt-in only (--with ultraleap). It needs the Ultraleap tracking software and a
-REM camera. NOT RELEASED YET: versions.json has no ultraleap field until the first
-REM release adds it, and until then the flag warns and skips
-REM (COMPONENTS_AWAITING_FIRST_RELEASE below). A build only installs on the runtime
+REM camera. First released as v0.1.0 (a preview, signed); versions.json pins it as
+REM ultraleap. A build only installs on the runtime
 REM release it was built at (ADR-063): its installer exits 3 on any other runtime.
 set "COMPONENT_REPO_ultraleap=DisplayXR/displayxr-ultraleap"
 set "COMPONENT_EXE_ultraleap=DisplayXRUltraleapSetup-*.exe"
@@ -84,7 +83,7 @@ set "COMPONENT_MARKER_tracking_open=HKLM\Software\DisplayXR\Plugins\OpenTracking
 
 REM Components that may have NO pin in versions.json yet (no release). Mirrors
 REM COMPONENTS_AWAITING_FIRST_RELEASE in scripts\lib\components.sh; keep in sync.
-set "COMPONENTS_AWAITING_FIRST_RELEASE=ultraleap tracking_open"
+set "COMPONENTS_AWAITING_FIRST_RELEASE=tracking_open"
 
 set "COMPONENT_REPO_mcp_tools=DisplayXR/displayxr-mcp"
 set "COMPONENT_EXE_mcp_tools=DisplayXRMCPSetup-*.exe"
@@ -219,9 +218,9 @@ call :read_pin conversion_open CONVOPEN_TAG
 call :read_pin mcp_tools MCP_TAG
 call :read_pin browser BROWSER_TAG
 call :read_pin leia_conversion LEIACONV_TAG
+call :read_pin ultraleap ULTRALEAP_TAG
 REM Not released yet: an absent pin is expected, so these are read only when
 REM asked for, and :read_pin_optional never raises the exit code.
-if "%WITH_ULTRALEAP%"=="1" call :read_pin_optional ultraleap ULTRALEAP_TAG
 if "%WITH_OPEN_TRACKING%"=="1" call :read_pin_optional tracking_open OPENTRACKING_TAG
 
 REM --- Staging dir ---

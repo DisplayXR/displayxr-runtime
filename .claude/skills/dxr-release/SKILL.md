@@ -72,12 +72,12 @@ from cwd — that's the old cwd-detecting behavior this skill replaced.
 | `unity` | `DisplayXR/displayxr-unity` | *(none — not pinned)* | `build-native.yml` | same repo |
 
 **`leia-conversion` has been released** (v0.1.0, 2026-11-23): `leia_conversion` is an
-ordinary pinned field and Phase 4 reports `BUMPED` for it. **`ultraleap` has no release
-yet, and neither has `open-tracking` as far as `versions.json` is concerned** (its v0.1.x
-releases carry only the macOS `.pkg` and dispatched no bump). The first two points below
-apply to each of them until its first dispatching release; the third holds for every
-provider on every release:
-- **`versions.json` has no `ultraleap` / `tracking_open` field.** That is deliberate: a pin naming a tag that
+ordinary pinned field and Phase 4 reports `BUMPED` for it. **So has `ultraleap`** (v0.1.0,
+2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **`open-tracking`
+has no release as far as `versions.json` is concerned** (its v0.1.x releases carry only the
+macOS `.pkg` and dispatched no bump). The first two points below apply to it until its first
+dispatching release; the third holds for every provider on every release:
+- **`versions.json` has no `tracking_open` field.** That is deliberate: a pin naming a tag that
   does not exist breaks `setup-displayxr` and `displayxr-installer`'s coverage check. The
   first release's `versions-bump` dispatch **adds** the field
   (`scripts/apply_versions_bump.py`, `FIRST_RELEASE_FIELDS`), so Phase 4 reports `ADDED`,
