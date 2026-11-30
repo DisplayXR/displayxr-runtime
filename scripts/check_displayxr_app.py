@@ -1093,11 +1093,15 @@ def _enum_call_regex(pfn_names: set):
 
 
 def _enumerating_functions(text: str, call_re) -> set:
-    """Names of the functions in `text` whose body calls the table enumerate or
-    fills its output (EnumerateRenderingModes(app) in the #2875 apps)."""
+    """Names of the functions in `text` whose body calls the table enumerate,
+    fills its output, or refreshes a dxr::ModeTable (EnumerateRenderingModes(app)
+    in the #2875 apps, RefreshRenderingModes(xr) in the modelviewer demo)."""
     names = set()
     hits = [m.start() for m in _real_calls(call_re, TABLE_ENUM_DECL_RE, text)]
     hits += [m.start() for m in TABLE_ENUM_BODY_RE.finditer(text)]
+    # A wrapper around displayxr-common's dxr::ModeTable::refresh() re-reads too
+    # (RefreshRenderingModes(xr) in the modelviewer demo's Linux and macOS legs).
+    hits += [m.start() for m in TABLE_REFRESH_RE.finditer(text)]
     if not hits:
         return names
     pairs = _brace_pairs(text)
