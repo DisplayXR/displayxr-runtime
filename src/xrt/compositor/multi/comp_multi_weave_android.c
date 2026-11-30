@@ -1068,6 +1068,8 @@ weave_present_feedback_enabled(void)
 static bool
 weave_pf_grid_enabled(void)
 {
+	// Process-wide and unsynchronised: it only decides when to log, so two
+	// sessions racing on it at worst log the change twice.
 	static int last = -1;
 	char value[PROP_VALUE_MAX] = {0};
 	const bool off = __system_property_get("debug.dxr.weave_pf_grid", value) > 0 && value[0] == '0';
@@ -1110,8 +1112,10 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 	const bool grid_on = weave_pf_grid_enabled();
 	if (grid_on) {
 		horizon_ns = comp_weave_pf_predict_grid(&mc->weave.pf, weave_start_ns, weave_start_ns);
-		if (horizon_ns != 0) {
+		if (horizon_ns != 0 && horizon_ns <= WEAVE_PF_HORIZON_MAX_NS) {
 			source = COMP_WEAVE_PF_SOURCE_GRID;
+		} else {
+			horizon_ns = 0; // out of bounds: try the median before giving up
 		}
 	}
 	if (horizon_ns == 0) {
@@ -1126,9 +1130,10 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 		if (!mc->weave.pf_bad) {
 			mc->weave.pf_bad = true;
 			mc->weave.pf_last_bad_ns = horizon_ns;
-			U_LOG_W("#206: weave present feedback — measured weave->scanout residual %" PRIu64
-			        " ms is outside [0, 200] — NOT published; the DP keeps its own heuristic. A "
-			        "value this large means the fenceValue/actualPresentTime correlation is wrong.",
+			U_LOG_W("#206: weave present feedback — predicted weave->scanout horizon %" PRIu64
+			        " ms (median of the measured residuals; the grid's was out of bounds too or off) "
+			        "is outside [0, 200] — NOT published; the DP keeps its own heuristic. A value this "
+			        "large means the fenceValue/actualPresentTime correlation is wrong.",
 			        horizon_ns / U_TIME_1MS_IN_NS);
 		}
 		horizon_ns = 0;
@@ -3696,8 +3701,10 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// this is the instant its eye prediction is anchored to (the in-process
 		// route stamps its weave start at the same place relative to the weave:
 		// after any wait, before the DP call). Recorded against this submit's
-		// fence value below; the horizon published now is the median of what
-		// the caller reported for earlier frames (0 = unknown, DP default).
+		// fence value below; the horizon published now is the vsync this weave
+		// is predicted to hit (or, until the grid is established or with
+		// debug.dxr.weave_pf_grid=0, the median of what the caller reported for
+		// earlier frames; 0 = unknown, DP default). See weave_pf_publish.
 		weave_start_ns = os_monotonic_get_ns();
 		weave_stated_ns = weave_pf_publish(mc, weave_start_ns);
 

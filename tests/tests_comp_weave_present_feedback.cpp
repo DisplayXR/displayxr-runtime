@@ -10,6 +10,9 @@
 
 #include "util/comp_weave_present_feedback.h"
 
+#include <cmath>
+#include <cstring>
+
 static constexpr uint64_t MS = 1000ULL * 1000ULL;
 static constexpr uint64_t P90 = 11111111ULL;
 static constexpr uint64_t P60 = 16666666ULL;
@@ -410,17 +413,135 @@ TEST_CASE("weave present feedback grid: the period from present spacings")
 	CHECK(comp_weave_pf_estimate_period(junk, 8) == 0);
 }
 
-TEST_CASE("weave present feedback grid: the deadline offset is the best constant")
+TEST_CASE("weave present feedback grid: the deadline offset is the middle of the shared range")
 {
-	// Residuals of a 22 ms deadline at every phase of a 16.67 ms period are in
-	// [22, 38.67): the smallest one is the deadline that predicts them all.
+	// Residuals of a 22 ms deadline at many phases of a 16.67 ms period: every
+	// interval (r - P, r] holds the deadline, and their common range is
+	// (38 - P, 22.1]. The estimate is its middle.
 	uint64_t r[8] = {22 * MS + 100000, 30 * MS, 38 * MS, 25 * MS, 35 * MS, 23 * MS, 33 * MS, 28 * MS};
-	CHECK(comp_weave_pf_learn_deadline(r, 8, P60) == 22 * MS + 100000);
-	// One frame a whole period late (r + P) does not move it.
+	const uint64_t lo = 38 * MS - P60, hi = 22 * MS + 100000;
+	CHECK(comp_weave_pf_learn_deadline(r, 8, P60) == lo + (hi - lo) / 2);
+	// One frame a whole period late is outvoted; the range is then (35 - P, 22.1].
 	r[2] = 22 * MS + P60 + 3 * MS;
-	CHECK(comp_weave_pf_learn_deadline(r, 8, P60) == 22 * MS + 100000);
+	const uint64_t lo2 = 35 * MS - P60;
+	CHECK(comp_weave_pf_learn_deadline(r, 8, P60) == lo2 + (hi - lo2) / 2);
+	// Phase-locked: every residual the same, so the range is a whole period and
+	// the estimate sits half a period under it (margin for jitter both ways).
+	uint64_t same[6] = {30 * MS, 30 * MS, 30 * MS, 30 * MS, 30 * MS, 30 * MS};
+	CHECK(comp_weave_pf_learn_deadline(same, 6, P60) == 30 * MS - P60 / 2);
+	// Never below 0: a present never precedes its weave.
+	uint64_t small[3] = {3 * MS, 4 * MS, 5 * MS};
+	CHECK(comp_weave_pf_learn_deadline(small, 3, P60) == 3 * MS / 2);
 	CHECK(comp_weave_pf_learn_deadline(r, 8, 0) == 0);
 	CHECK(comp_weave_pf_learn_deadline(r, 0, P60) == 0);
+}
+
+namespace {
+
+//! The review's scenario harness: weave phase (fixed, drifting or straddling a
+//! deadline), Gaussian start jitter, reports arriving @ref lag frames late, and
+//! a random fraction of presents a whole period late.
+struct Scenario
+{
+	double phase_ms, sigma_ms, deadline_ms, miss, drift_ms; // drift per frame, signed
+	int lag;
+};
+
+uint64_t g_rng = 88172645463325252ULL;
+double
+urand()
+{
+	g_rng ^= g_rng << 13;
+	g_rng ^= g_rng >> 7;
+	g_rng ^= g_rng << 17;
+	return (double)(g_rng >> 11) / 9007199254740992.0;
+}
+double
+gauss()
+{
+	const double u = urand() + 1e-12, v = urand();
+	return std::sqrt(-2 * std::log(u)) * std::cos(6.283185307 * v);
+}
+
+//! Wrong-vsync percentage of stated weaves after a 200-frame warm-up.
+double
+wrong_pct(const Scenario &c, bool grid)
+{
+	g_rng = 88172645463325252ULL; // both arms see the same draws
+	static comp_weave_pf pf;
+	memset(&pf, 0, sizeof(pf));
+	const uint64_t P = 16711229ULL, v0 = 1000000ULL * MS;
+	constexpr int N = 4000;
+	static uint64_t act[N];
+	uint64_t ok = 0, bad = 0;
+	const double pms = P / 1e6;
+	for (int i = 0; i < N; i++) {
+		if (i - c.lag >= 0) {
+			const int f = i - c.lag;
+			comp_weave_pf_report(&pf, (uint64_t)f + 1, (int64_t)act[f], v0 + (uint64_t)i * P);
+		}
+		double ph = c.phase_ms + std::fmod(i * c.drift_ms, pms);
+		if (ph < 0) {
+			ph += pms;
+		}
+		const int64_t s = (int64_t)(v0 + (uint64_t)i * P) + (int64_t)((ph + c.sigma_ms * gauss()) * 1e6);
+		uint64_t h = grid ? comp_weave_pf_predict_grid(&pf, (uint64_t)s, (uint64_t)s) : 0;
+		if (h == 0) {
+			h = comp_weave_pf_predict(&pf, (uint64_t)s);
+		}
+		const uint64_t t = (uint64_t)s + (uint64_t)(c.deadline_ms * 1e6);
+		uint64_t a = v0 + ((t - v0 + P - 1) / P) * P;
+		if (urand() < c.miss) {
+			a += P;
+		}
+		act[i] = a;
+		comp_weave_pf_record_stated(&pf, (uint64_t)i + 1, (uint64_t)s, h != 0 ? (uint64_t)s + h : 0);
+		if (i < 200 || h == 0) {
+			continue;
+		}
+		const int64_t e = (int64_t)((uint64_t)s + h) - (int64_t)a;
+		if (e < (int64_t)P / 2 && e > -(int64_t)P / 2) {
+			ok++;
+		} else {
+			bad++;
+		}
+	}
+	return 100.0 * (double)bad / (double)(ok + bad);
+}
+
+} // namespace
+
+TEST_CASE("weave present feedback grid: never worse than the median, in every scenario")
+{
+	// The bar is the median arm on the same draws. Random whole-period misses
+	// are unpredictable by either, so they get half a point of slack.
+	struct Named
+	{
+		const char *name;
+		Scenario c;
+		double grid_max; // absolute ceiling for the grid arm, %
+	};
+	const Named cases[] = {
+	    {"phase-locked, 0.3 ms jitter", {2, 0.3, 6, 0, 0, 3}, 0.5},
+	    {"phase-locked, 2 ms jitter", {2, 2.0, 6, 0, 0, 3}, 0.5},
+	    {"phase-locked, 22 ms deadline, 1 ms jitter", {2, 1.0, 22, 0, 0, 3}, 0.5},
+	    {"phase-locked, 5% missed frames", {2, 1.0, 22, 0.05, 0, 3}, 7},
+	    {"straddling a vsync", {4.5, 1.0, 12.2, 0, 0, 3}, 4},
+	    {"straddling, 5% missed frames", {4.5, 1.0, 12.2, 0.05, 0, 3}, 10},
+	    {"drift later +0.045 ms/frame, lag 4", {0, 0.2, 22, 0, 0.045, 4}, 2},
+	    {"drift later +0.15 ms/frame, lag 4", {0, 0.2, 22, 0, 0.15, 4}, 5},
+	    {"drift later +0.25 ms/frame, lag 2", {0, 0.2, 22, 0, 0.25, 2}, 5},
+	    {"drift later +0.25 ms/frame, lag 4", {0, 0.2, 22, 0, 0.25, 4}, 8},
+	    {"drift earlier -0.15 ms/frame, lag 4", {0, 0.2, 22, 0, -0.15, 4}, 5},
+	    {"drift +0.37 ms/frame, 5% missed, lag 3", {0, 0.3, 22, 0.05, 0.37, 3}, 15},
+	};
+	for (const Named &n : cases) {
+		const double m = wrong_pct(n.c, false);
+		const double g = wrong_pct(n.c, true);
+		INFO(n.name << ": wrong vsync, median " << m << "% grid " << g << "%");
+		CHECK(g <= m + 0.5);
+		CHECK(g <= n.grid_max);
+	}
 }
 
 TEST_CASE("weave present feedback grid: per-weave targets hit the vsync the median misses")

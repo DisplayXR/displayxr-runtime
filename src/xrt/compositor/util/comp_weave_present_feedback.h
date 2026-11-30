@@ -22,10 +22,13 @@
  *    the ring) or the residual is implausible (<= 0, or above
  *    @ref COMP_WEAVE_PF_MAX_RESIDUAL_NS);
  *  - the prediction is the MEDIAN of the last @ref COMP_WEAVE_PF_MEDIAN
- *    accepted residuals. This route's weave start is phase-locked to vsync, so
- *    the residual is near-constant between refresh-rate changes; the median
- *    drops the odd late frame and still follows a step (90 <-> 60 Hz) once a
- *    majority of the window is on the new value, i.e. within the window;
+ *    accepted residuals. The median drops the odd late frame and follows a
+ *    step (90 <-> 60 Hz) once a majority of the window is on the new value.
+ *    It is one number for every weave, which is only right while the weave
+ *    start keeps one phase against the panel's vsync. On the NP02J it does
+ *    not: residuals spread over more than a refresh period inside every 5 s
+ *    window (V1, 60 Hz: 22.5-45 ms, median 37.8-42.5 ms). That spread is what
+ *    the grid half below is for;
  *  - with no accepted report for @ref COMP_WEAVE_PF_STALE_NS the prediction is
  *    0, the slot's "unknown" (the DP then keeps its own default horizon), and
  *    the window restarts with the next report rather than mixing eras.
@@ -48,10 +51,11 @@
  *    period) give the period (@ref comp_weave_pf_estimate_period);
  *  - the deadline offset D: a weave starting at s makes the first vsync at or
  *    after s + D. A frame that landed r after its weave start made the vsync at
- *    r and missed the one a period earlier, so D is in (r - period, r]. D is the
- *    value inside the most of those intervals over the last
- *    @ref COMP_WEAVE_PF_DEADLINE_WINDOW frames (ties: the smallest), i.e. the
- *    constant that would have predicted the most of them;
+ *    r and missed the one a period earlier, so D is in (r - period, r]. Over
+ *    the last @ref COMP_WEAVE_PF_DEADLINE_WINDOW frames D is the MIDDLE of
+ *    the range shared by the most of those intervals
+ *    (@ref comp_weave_pf_learn_deadline), so a drifting weave phase has
+ *    margin on both sides;
  *  - the target is @ref comp_vblank_grid_first_at_or_after (s + D), the same
  *    helper the per-session route uses, and the horizon handed to the DP is
  *    target - s. Consecutive targets are whole periods apart.
@@ -98,8 +102,11 @@ extern "C" {
 #define COMP_WEAVE_PF_PERIOD_MIN_DELTAS 6
 //! Frames the deadline offset is learned from.
 #define COMP_WEAVE_PF_DEADLINE_WINDOW 32
-//! Slack when placing a deadline on the grid (as the per-session route, #2891).
-#define COMP_WEAVE_PF_GRID_TOL_NS (500ULL * 1000ULL)
+//! Slack when placing the deadline on the grid. 0: the per-session route
+//! (#2891) needs half a millisecond because its floor is a smoothed estimate of
+//! an edge; here the deadline offset is already the middle of its feasible
+//! range, so any slack only moves it toward one edge.
+#define COMP_WEAVE_PF_GRID_TOL_NS 0ULL
 //! Stated-minus-actual errors kept per summary window (5 s at 60 Hz = 300).
 #define COMP_WEAVE_PF_ERR_MAX 512
 
@@ -312,8 +319,20 @@ comp_weave_pf_estimate_period(const uint64_t *deltas_ns, uint32_t n)
 
 /*!
  * The deadline offset (see the file comment) from @p n residuals and the
- * refresh period: the value inside the most intervals (r - period, r], ties
- * resolved to the smallest. 0 when @p n or @p period_ns is 0.
+ * refresh period @p period_ns. 0 when @p n or @p period_ns is 0.
+ *
+ * Each residual r says the deadline lies in (r - P, r]. Take the largest set of
+ * residuals whose intervals overlap: a frame that landed a period late, or one
+ * from another refresh rate, is outvoted. Their common range is
+ * (max r - P, min r], clamped below at 0, since a present never precedes its
+ * weave. Return the MIDDLE of that range, not an end. Either end is wrong by up
+ * to the whole range as soon as the weave phase drifts. For example, the
+ * smallest residual is the top end: a weave whose deadline falls just under it
+ * is stated one period late. The middle has half the range of margin on both
+ * sides.
+ *
+ * Ties in overlap count go to the wider range (more margin), then to the
+ * smaller residual.
  */
 static inline uint64_t
 comp_weave_pf_learn_deadline(const uint64_t *residuals_ns, uint32_t n, uint64_t period_ns)
@@ -321,25 +340,37 @@ comp_weave_pf_learn_deadline(const uint64_t *residuals_ns, uint32_t n, uint64_t 
 	if (residuals_ns == NULL || n == 0 || period_ns == 0) {
 		return 0;
 	}
-	uint64_t best = 0;
 	uint32_t best_cover = 0;
-	// The best value can be taken at a right endpoint: moving it up to the
-	// nearest r keeps every interval it was in.
+	uint64_t best_lo = 0, best_hi = 0;
+	// The largest overlap always contains some residual's own top end: for a
+	// candidate top end d = r_i, the intervals containing d are exactly the
+	// residuals in [d, d + P), and their common range is (max of them - P, d].
 	for (uint32_t i = 0; i < n; i++) {
 		const uint64_t d = residuals_ns[i];
 		uint32_t cover = 0;
+		uint64_t max_r = d;
 		for (uint32_t j = 0; j < n; j++) {
 			const uint64_t r = residuals_ns[j];
-			if (d <= r && d + period_ns > r) {
+			if (r >= d && r < d + period_ns) {
 				cover++;
+				if (r > max_r) {
+					max_r = r;
+				}
 			}
 		}
-		if (cover > best_cover || (cover == best_cover && d < best)) {
+		const uint64_t lo = max_r > period_ns ? max_r - period_ns : 0;
+		const uint64_t hi = d;
+		const bool better = cover > best_cover ||
+		                    (cover == best_cover &&
+		                     (hi - lo > best_hi - best_lo || (hi - lo == best_hi - best_lo && hi < best_hi)));
+		if (better) {
 			best_cover = cover;
-			best = d;
+			best_lo = lo;
+			best_hi = hi;
 		}
 	}
-	return best;
+	const uint64_t mid = best_lo + (best_hi - best_lo) / 2;
+	return mid != 0 ? mid : 1;
 }
 
 //! The grid half of one accepted report (called by @ref comp_weave_pf_report).
