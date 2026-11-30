@@ -147,7 +147,10 @@ def segment_crosstalk(pattern, lens, lev, clip, curves):
         L = {}
         for key, r in (("own", own_r), ("wrong", wrong_r), ("ref", 3), ("black", 1)):
             L[key] = np.array([to_light(lev[r, s, c], curves[c]) for c in chans])
-        if np.nanmax(lev[own_r, s, chans] - lev[1, s, chans]) < MIN_SIGNAL or np.isnan(L["own"]).any():
+        # Gate on the reference row (lit in both views, so always bright when the segment is
+        # readable), not on the lens's own row: when the weave misses the lens, its own row is
+        # faint because the views are mixed, and that is exactly the crosstalk to report.
+        if np.nanmax(lev[3, s, chans] - lev[1, s, chans]) < MIN_SIGNAL or np.isnan(L["own"]).any():
             out[name] = {"xt": np.nan, "check": np.nan}
             continue
         w = LUMA[chans] / LUMA[chans].sum()

@@ -19,16 +19,17 @@ def find_ffmpeg(explicit=None):
     raise FileNotFoundError("ffmpeg not found: pass --ffmpeg or set WEAVE_QA_FFMPEG")
 
 
-def capture(out_dir, seconds, camera="SpatialLabs Eyes", fps=4, ffmpeg=None, size="3840x2160"):
-    """Writes cam_0001.png ... into out_dir (old ones removed); returns how many."""
+def capture(out_dir, seconds, camera="SpatialLabs Eyes", fps=4, ffmpeg=None, size="3840x2160", ext="png"):
+    """Writes cam_0001.<ext> ... into out_dir (old ones removed); returns how many.
+    ext="jpg" (high quality) keeps a long sweep to a few hundred MB instead of gigabytes."""
     os.makedirs(out_dir, exist_ok=True)
-    for f in glob.glob(os.path.join(out_dir, "cam_*.png")):
+    for f in glob.glob(os.path.join(out_dir, "cam_*.*")):
         os.remove(f)
     cmd = [find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-f", "dshow", "-rtbufsize", "512M",
            "-video_size", size, "-framerate", "30", "-i", f"video={camera}",
-           "-t", str(seconds), "-vf", f"fps={fps}", os.path.join(out_dir, "cam_%04d.png")]
+           "-t", str(seconds), "-vf", f"fps={fps}"] + (["-q:v", "2"] if ext == "jpg" else []) + [os.path.join(out_dir, f"cam_%04d.{ext}")]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
-    frames = len(glob.glob(os.path.join(out_dir, "cam_*.png")))
+    frames = len(glob.glob(os.path.join(out_dir, f"cam_*.{ext}")))
     if r.returncode != 0 or frames == 0:
         raise RuntimeError(f"camera capture failed ({camera!r}): {r.stderr.strip()[-400:]}")
     return frames

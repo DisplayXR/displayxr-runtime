@@ -14,6 +14,14 @@ A stereo camera (Acer SpatialLabs Eyes) stands in for the viewer. The run:
      and eye order per lens (analyse.py);
   5. writes report.json and exits 0 (pass), 1 (fail) or 2 (could not run).
 
+Sweep mode (--sweep [SECONDS], 4 by default: one pass right, one back) replaces step 4: it records while someone
+moves the camera by hand, following beeps (high = move right, low = move left, every 2 s);
+two beeps = stop. The patterns swap 4 times a second; sweep.py reads crosstalk per 0.5 s
+window and where the camera was from the markers; report.json + sweep.png show crosstalk
+by position.
+
+    python weave_qa.py --sweep          (4 s)
+
     python weave_qa.py --app <cube_handle_d3d11_win.exe> --ffmpeg <ffmpeg.exe>
     python weave_qa.py --positioner grbl:COM5 --grbl-axes x=X --grbl-origin x=0 \
                        --positions "x=-150;x=0;x=150"
@@ -31,6 +39,7 @@ sys.path.insert(0, HERE)
 import analyse  # noqa: E402
 import capture  # noqa: E402
 import pattern  # noqa: E402
+import sweep  # noqa: E402
 from leiasr_target import StereoCameraTarget, TargetError  # noqa: E402
 from positioner import open_positioner  # noqa: E402
 
@@ -83,6 +92,64 @@ def launch_app(app, patterns, runtime_json, period_ms, log):
     return subprocess.Popen([app], env=env, cwd=os.path.dirname(app))
 
 
+def beep(times=1):
+    try:
+        import winsound
+        for _ in range(times):
+            winsound.Beep(1200, 250)
+            time.sleep(0.1)
+    except Exception:  # noqa: BLE001  no sound is fine
+        print("", end="", flush=True)
+
+
+def pace(seconds, pass_s, stop):
+    """Direction cues during a sweep: a high beep = move right, a low beep = move left,
+    alternating every pass_s seconds."""
+    try:
+        import winsound
+    except ImportError:
+        return
+    t0, i = time.time(), 0
+    while not stop.is_set() and time.time() - t0 < seconds - 0.3:
+        winsound.Beep(1500 if i % 2 == 0 else 600, 180)
+        i += 1
+        end = t0 + seconds - 0.3
+        stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+
+
+def run_sweep(a, out, report, log, release):
+    """Record while the camera is moved by hand, then analyse by time window.
+    release() gives the panel and the tracker back as soon as the recording ends."""
+    d = os.path.join(out, "sweep")
+    log(f"SWEEP: start at the left, about 50-60 cm from the screen. High beep = move right, low beep = "
+        f"move left ({a.pass_s:.0f} s a pass, {a.sweep:.0f} s). Two beeps = stop.")
+    time.sleep(a.settle_s)
+    log("RECORDING")
+    import threading
+    stop = threading.Event()
+    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop), daemon=True)
+    cues.start()
+    try:
+        n = capture.capture(d, a.sweep, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
+    finally:
+        stop.set()
+        cues.join(2)
+    time.sleep(0.2)
+    beep(2)
+    release()
+    log(f"recorded {n} frames; analysing (about {max(10, n // 3)} s)")
+    rep = sweep.analyse_sweep(d, fps=a.sweep_fps, window_s=a.window_s, panel_mm=a.panel_mm, log=log)
+    ok, why = sweep.judge(rep, a.max_crosstalk)
+    rep["passed"], rep["summary"] = ok, why
+    with open(os.path.join(d, "sweep_report.json"), "w") as f:
+        json.dump(rep, f, indent=2)
+    chart = sweep.plot(rep, os.path.join(d, "sweep.png"), a.max_crosstalk)
+    log(f"{'PASS' if ok else 'FAIL'} sweep: {why}")
+    report["sweep"] = {"passed": ok, "summary": why, "report": os.path.join(d, "sweep_report.json"),
+                       "chart": chart, "frames": n}
+    return ok
+
+
 def run(a, log=print):
     out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(out, exist_ok=True)
@@ -106,11 +173,24 @@ def run(a, log=print):
         if not a.no_switch:
             target = StereoCameraTarget(minutes=a.minutes, log=log)
             target.__enter__()
-        app = launch_app(a.app, patterns, a.runtime_json, a.period_ms, log)
-        time.sleep(a.app_start_s)
+        period = a.period_ms or (250 if a.sweep else 3000)
+        app = launch_app(a.app, patterns, a.runtime_json, period, log)
+        time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if a.sweep else 8.0))
         if app.poll() is not None:
             raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
                                "%LOCALAPPDATA%\\DisplayXR")
+        if a.sweep:
+            def release():
+                nonlocal app, target
+                if app.poll() is not None:
+                    raise RuntimeError(f"the test app exited during the recording (code {app.returncode})")
+                app.terminate()
+                app = None
+                if target is not None:
+                    target.__exit__(None, None, None)
+                    target = None
+            run_sweep(a, out, report, log, release)
+            positions = []
         for i, where in enumerate(positions):
             name = f"pos{i + 1}_" + ("_".join(f"{k}{v:+.0f}" for k, v in where.items()) or "here")
             log(f"--- {name}")
@@ -141,7 +221,8 @@ def run(a, log=print):
         if target is not None:
             target.__exit__(None, None, None)
         pos.close()
-    report["passed"] = bool(report["positions"]) and all(p["passed"] for p in report["positions"])
+    report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
+                        bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
     log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
@@ -162,13 +243,22 @@ def main():
     ap.add_argument("--grbl-origin", default="", help="display position (mm) of machine zero, e.g. x=0,z=600")
     ap.add_argument("--home", action="store_true", help="home the positioner first ($H on GRBL)")
     ap.add_argument("--seconds", type=float, default=8.0, help="capture per position")
-    ap.add_argument("--period-ms", type=int, default=3000, help="how long A and B are each shown")
-    ap.add_argument("--settle-s", type=float, default=4.0, help="wait after each move before capturing")
-    ap.add_argument("--app-start-s", type=float, default=8.0)
+    ap.add_argument("--period-ms", type=int, help="how long A and B are each shown (3000; 250 with --sweep)")
+    ap.add_argument("--sweep", type=float, nargs="?", const=4.0, default=0, metavar="SECONDS",
+                    help="record while the camera is moved by hand (default 4 s: one pass right, one back)")
+    ap.add_argument("--sweep-fps", type=float, default=15.0, help="frames per second kept in a sweep")
+    ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
+    ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
+    ap.add_argument("--panel-mm", default="344.2x193.6", help="panel width x height (mm), for camera positions")
+    ap.add_argument("--settle-s", type=float, help="wait after each move before capturing (4; 2 with --sweep)")
+    ap.add_argument("--app-start-s", type=float)
     ap.add_argument("--minutes", type=float, default=10.0, help="tracking_target_until: fall back to faces after")
     ap.add_argument("--max-crosstalk", type=float, default=15.0, help="fail above this, per lens (%%)")
     ap.add_argument("--no-switch", action="store_true", help="leave the tracker's target alone")
     a = ap.parse_args()
+    a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
+    if a.settle_s is None:
+        a.settle_s = 2.0 if a.sweep else 4.0
     try:
         report = run(a)
     except (TargetError, RuntimeError, FileNotFoundError, ValueError) as e:

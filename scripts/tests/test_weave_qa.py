@@ -202,5 +202,45 @@ class Kinds(unittest.TestCase):
         self.assertIn("x = -150 mm, z = +600 mm", asked[0])
 
 
+class SweepGeometry(unittest.TestCase):
+    """sweep.py: camera position from the screen's corner markers, no camera needed."""
+
+    def _project(self, C, f=3000.0, size=(3840, 2160)):
+        import numpy as np
+        import sweep
+        R = sweep._look_at(np.asarray(C, float))
+        t = -R @ np.asarray(C, float)
+        K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+        obj = sweep.object_points_mm([0, 1, 2, 3], sweep.PANEL_MM)
+        corners = {}
+        for i, P in obj.items():
+            p = (K @ (R @ P.T + t[:, None])).T
+            corners[i] = p[:, :2] / p[:, 2:]
+        return corners, size
+
+    def test_position_and_focal_read_back(self):
+        import numpy as np
+        import sweep
+        fs = []
+        for C in ((-200.0, 50.0, 550.0), (150.0, -40.0, 700.0)):
+            corners, size = self._project(C)
+            src = np.vstack([sweep.an.marker_corners_display([0, 1, 2, 3])[i] for i in range(4)])
+            dst = np.vstack([corners[i] for i in range(4)])
+            Hm, _ = __import__("cv2").findHomography(src, dst)
+            fs += sweep.focal_from_homography(Hm, size)
+            pos = sweep.lens_position("A", [0, 1, 2, 3], corners, 3000.0, size, sweep.PANEL_MM)
+            np.testing.assert_allclose(pos, C, atol=2.0)
+        self.assertAlmostEqual(float(np.median(fs)), 3000.0, delta=60)
+
+    def test_a_frame_caught_mid_swap_is_dropped(self):
+        import cv2
+        import numpy as np
+        import sweep
+        img = np.full((800, 1600), 255, np.uint8)
+        for k, mid in enumerate((0, 1, 4, 5)):          # two A markers, two B markers
+            img[100:300, 100 + 350 * k:300 + 350 * k] = cv2.aruco.generateImageMarker(sweep.gp.DICT, mid, 200)
+        self.assertIsNone(sweep.detect(img))
+
+
 if __name__ == "__main__":
     unittest.main()

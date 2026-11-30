@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+# Copyright 2026, The DisplayXR Project
+# SPDX-License-Identifier: BSL-1.0
+"""Weave QA, sweep mode: move the camera slowly by hand while it records.
+
+Instead of fixed positions, the camera records continuously while someone moves it slowly
+in front of the panel (left to right and back, closer and further). The A/B patterns swap
+fast (4 times a second), so every half-second window holds both A and B frames and gets
+its own crosstalk per lens. Where the camera was in each window comes from the pictures
+themselves: the corner markers give the pose of each lens relative to the screen
+(solvePnP), so nobody has to place the camera anywhere exact.
+
+    python sweep.py DIR [--fps 15] [--window-s 0.5] [--panel-mm 344.2x193.6]
+    python sweep.py --selftest          a simulated camera on a known path must read back
+
+Output: DIR/sweep_report.json and DIR/sweep.png (crosstalk against camera position and
+against time). A moving camera also shows tracker lag: if the weave cannot keep up, the
+crosstalk rises while the camera moves and drops when it stops.
+
+Notes:
+  - Frames whose markers belong to both patterns (the camera caught the swap) are dropped.
+  - A segment whose self-check is far from 1 (glare, a speck, a reflection) is not used.
+  - The camera's focal length is estimated from the screen's perspective over the whole
+    recording (the far ends of a sweep fix it well); --hfov-deg is the fallback.
+  - Side-by-side cameras store each lens's 16:9 picture in a half-width (1920x2160) frame, so
+    the geometry first stretches x by --squeeze (2 for the SpatialLabs Eyes) to get square
+    pixels. The crosstalk reading does not care (it maps the screen by homography either way).
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import analyse as an  # noqa: E402
+import pattern as gp  # noqa: E402
+
+CHECK_LO, CHECK_HI = 0.75, 1.33      # self-check range for a segment to count
+PANEL_MM = (344.2, 193.6)            # the 15.6" Leia SR panel; --panel-mm for another
+SQUEEZE = 2.0                        # each lens's 16:9 picture is stored in a half-width frame
+
+
+# ------------------------------------------------------------------ geometry
+def object_points_mm(pattern_ids, panel_mm):
+    """Marker corners in the display frame (mm, origin at the screen centre, x right, y up, z out)."""
+    sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
+    out = {}
+    for mid, c in an.marker_corners_display(pattern_ids).items():
+        out[mid] = np.column_stack([(c[:, 0] - gp.W / 2) * sx, (gp.H / 2 - c[:, 1]) * sy,
+                                    np.zeros(4)]).astype(np.float64)
+    return out
+
+
+def detect(gray):
+    """-> (pattern, ids, corners) or None; None also when the frame holds markers of both patterns."""
+    corners, ids, _ = an.DETECTOR.detectMarkers(gray)
+    if ids is None:
+        return None
+    ids = ids.flatten().tolist()
+    a = [i for i in ids if i in (0, 1, 2, 3)]
+    b = [i for i in ids if i in (4, 5, 6, 7)]
+    if a and b:
+        return None                      # caught mid-swap
+    seen, pattern = (a, "A") if len(a) >= 2 else (b, "B") if len(b) >= 2 else (None, None)
+    if not seen:
+        return None
+    # Two markers on the same edge (motion blur or glare hid the others) fit the screen badly
+    # away from that edge, and the rows are then read in the wrong place: need 3, or 2 in
+    # opposite corners (TL+BR or TR+BL).
+    if len(seen) == 2 and {i % 4 for i in seen} not in ({0, 2}, {1, 3}):
+        return None
+    return pattern, seen, {i: corners[ids.index(i)].reshape(4, 2).astype(np.float64) for i in seen}
+
+
+def homography(pattern, seen, corners):
+    want = [0, 1, 2, 3] if pattern == "A" else [4, 5, 6, 7]
+    disp = an.marker_corners_display(want)
+    src = np.vstack([disp[i] for i in seen])
+    dst = np.vstack([corners[i] for i in seen])
+    Hm, _ = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+    return Hm
+
+
+def focal_from_homography(Hm, size):
+    """Focal length (px) from one plane homography, square pixels, principal point at the centre.
+    -> list of 0..2 estimates (ill-conditioned when the camera faces the screen square on)."""
+    w, h = size
+    T = np.array([[1, 0, -w / 2], [0, 1, -h / 2], [0, 0, 1.0]])
+    # display px -> isotropic units (same scale both axes, so it does not change the constraints)
+    G = T @ Hm
+    a1, b1, c1 = G[:, 0]
+    a2, b2, c2 = G[:, 1]
+    out = []
+    if abs(c1 * c2) > 1e-12:
+        f2 = -(a1 * a2 + b1 * b2) / (c1 * c2)
+        if f2 > 0:
+            out.append(np.sqrt(f2))
+    if abs(c1 * c1 - c2 * c2) > 1e-12:
+        f2 = -(a1 * a1 + b1 * b1 - a2 * a2 - b2 * b2) / (c1 * c1 - c2 * c2)
+        if f2 > 0:
+            out.append(np.sqrt(f2))
+    return [f for f in out if 0.3 * w < f < 4 * w]
+
+
+def lens_position(pattern, seen, corners, f, size, panel_mm):
+    """Lens centre in the display frame (mm), or None."""
+    want = [0, 1, 2, 3] if pattern == "A" else [4, 5, 6, 7]
+    obj = object_points_mm(want, panel_mm)
+    op = np.vstack([obj[i] for i in seen])
+    ip = np.vstack([corners[i] for i in seen])
+    K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+    ok, rvec, tvec = cv2.solvePnP(op, ip, K, None, flags=cv2.SOLVEPNP_IPPE)
+    if not ok:
+        return None
+    R, _ = cv2.Rodrigues(rvec)
+    C = (-R.T @ tvec).ravel()
+    return C if C[2] > 0 else None
+
+
+# ------------------------------------------------------------------ per frame
+def frame_records(path, panel_mm, squeeze=SQUEEZE):
+    """Both lenses of one camera frame -> list of per-lens dicts (geometry + crosstalk)."""
+    img = cv2.imread(path)
+    if img is None:
+        return []
+    half = img.shape[1] // 2
+    out = []
+    for lens, part in (("L", img[:, :half]), ("R", img[:, half:])):
+        gray = cv2.cvtColor(part, cv2.COLOR_BGR2GRAY)
+        d = detect(gray)
+        if d is None:
+            continue
+        pattern, seen, corners = d
+        Hm = homography(pattern, seen, corners)
+        if Hm is None:
+            continue
+        lev, clip, _ = an.read_rows(part, Hm)
+        curves = an.response(lev, clip)
+        seg = an.segment_crosstalk(pattern, lens, lev, clip, curves)
+        good = [v["xt"] for k, v in seg.items() if k.startswith("grey") and not np.isnan(v["xt"])
+                and CHECK_LO <= v["check"] <= CHECK_HI]
+        geo = {i: c * [squeeze, 1.0] for i, c in corners.items()}      # square pixels
+        out.append({"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
+                    "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
+                    "size": (int(part.shape[1] * squeeze), part.shape[0]),
+                    # Above 1000 % the lens sees almost nothing of either view (blur, a dark band
+                    # between views): not a reading, and it would pass for swapped eyes.
+                    "xt": float(np.median(good)) if good and np.median(good) <= 1000 else None})
+    return out
+
+
+# ------------------------------------------------------------------ the sweep
+def analyse_sweep(dirpath, fps=15.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0, squeeze=SQUEEZE, log=print):
+    frames = sorted(glob.glob(os.path.join(dirpath, "cam_*.png")) + glob.glob(os.path.join(dirpath, "cam_*.jpg")))
+    if not frames:
+        return {"error": f"no cam_* frames in {dirpath}"}
+    recs = []
+    for i, fp in enumerate(frames):
+        for r in frame_records(fp, panel_mm, squeeze):
+            r["t"] = i / fps
+            recs.append(r)
+    if not recs:
+        return {"frames": len(frames), "error": "the screen's markers were not found in any frame"}
+
+    # one focal length for the whole recording (same camera, fixed zoom)
+    size = recs[0]["size"]
+    fs = [f for r in recs for f in focal_from_homography(r["H"], r["size"])]
+    f_est = float(np.median(fs)) if len(fs) >= 5 else None
+    f = f_est or (size[0] / 2) / np.tan(np.radians(hfov_deg / 2))
+    for r in recs:
+        r["pos"] = lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm)
+
+    # lens separation: a free check on the geometry (the camera's real baseline is fixed)
+    by_t = {}
+    for r in recs:
+        by_t.setdefault(r["t"], {})[r["lens"]] = r
+    seps = [float(np.linalg.norm(v["L"]["pos"] - v["R"]["pos"])) for v in by_t.values()
+            if "L" in v and "R" in v and v["L"]["pos"] is not None and v["R"]["pos"] is not None]
+
+    # time windows, half overlapping; each needs A and B for each lens
+    t_end = (len(frames) - 1) / fps
+    windows = []
+    starts = list(np.arange(0.0, max(t_end - window_s, 0.0) + 1e-6, window_s / 2))
+    last = max(t_end + 1.0 / fps - window_s, 0.0)                 # one window ends with the recording
+    if not starts or starts[-1] < last - 1e-6:
+        starts.append(last)
+    for t0 in starts:
+        sel = [r for r in recs if t0 <= r["t"] < t0 + window_s]
+        w = {"t0": round(t0, 2), "t1": round(t0 + window_s, 2)}
+        cams = []
+        for t in sorted({r["t"] for r in sel}):
+            ps = [by_t[t][l]["pos"] for l in "LR" if l in by_t[t] and by_t[t][l]["pos"] is not None]
+            if ps:
+                cams.append(np.mean(ps, axis=0))
+        w["camera_mm"] = [round(float(v), 1) for v in np.median(cams, axis=0)] if cams else None
+        w["camera_moved_mm"] = round(float(np.linalg.norm(cams[-1] - cams[0])), 1) if len(cams) > 1 else None
+        for lens in "LR":
+            ab = []
+            for p in "AB":
+                v = [r["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r["xt"] is not None]
+                ab.append(float(np.median(v)) if v else None)
+            w[lens] = round(float(np.mean(ab)), 1) if None not in ab else None
+        windows.append(w)
+
+    used = [w for w in windows if w["L"] is not None and w["R"] is not None]
+    rep = {"frames": len(frames), "fps": fps, "window_s": window_s, "panel_mm": list(panel_mm),
+           "focal_px": round(f, 1), "focal_from": "the recording" if f_est else f"assumed hfov {hfov_deg} deg",
+           "lens_separation_mm": round(float(np.median(seps)), 1) if seps else None,
+           "windows": windows, "windows_used": len(used)}
+    if not used:
+        rep["error"] = "no time window had both patterns readable in both lenses"
+        return rep
+    xs = [w["camera_mm"][0] for w in used if w["camera_mm"]]
+    rep["covered_x_mm"] = [round(min(xs), 1), round(max(xs), 1)] if xs else None
+    worst = max(used, key=lambda w: max(w["L"], w["R"]))
+    rep["worst"] = {"t0": worst["t0"], "camera_mm": worst["camera_mm"], "L": worst["L"], "R": worst["R"]}
+    rep["median"] = {l: round(float(np.median([w[l] for w in used])), 1) for l in "LR"}
+    swapped = [w for w in used if (w["L"] + w["R"]) / 2 > 200]
+    rep["swapped_windows"] = len(swapped)
+    return rep
+
+
+def judge(rep, max_crosstalk):
+    if "error" in rep:
+        return False, rep["error"]
+    if rep["swapped_windows"]:
+        return False, f"eyes swapped in {rep['swapped_windows']} of {rep['windows_used']} windows"
+    w = rep["worst"]
+    worst = max(w["L"], w["R"])
+    where = f" at x {w['camera_mm'][0]:+.0f} mm" if w["camera_mm"] else ""
+    cov = (f", camera covered x {rep['covered_x_mm'][0]:+.0f}..{rep['covered_x_mm'][1]:+.0f} mm"
+           if rep.get("covered_x_mm") else "")
+    text = (f"worst crosstalk {worst:.1f} %{where} (median L {rep['median']['L']} % R {rep['median']['R']} %, "
+            f"{rep['windows_used']} windows{cov})")
+    return worst <= max_crosstalk, text
+
+
+def plot(rep, path, max_crosstalk=15.0):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    used = [w for w in rep.get("windows", []) if w["L"] is not None and w["R"] is not None]
+    if not used:
+        return None
+    fig, ax = plt.subplots(1, 2, figsize=(12, 4.2))
+    t = [(w["t0"] + w["t1"]) / 2 for w in used]
+    for lens, c in (("L", "#2a6fdb"), ("R", "#d9480f")):
+        ax[0].plot(t, [w[lens] for w in used], "-o", ms=3, color=c, label=f"{lens} lens")
+        pts = [(w["camera_mm"][0], w[lens]) for w in used if w["camera_mm"]]
+        if pts:
+            ax[1].plot(*zip(*pts), "o", ms=4, color=c, alpha=0.7, label=f"{lens} lens")
+    for a in ax:
+        a.axhline(max_crosstalk, color="#888", ls="--", lw=1)
+        a.set_ylabel("crosstalk %")
+        a.grid(alpha=0.3)
+        a.legend()
+    ax[0].set_xlabel("time (s)")
+    ax[1].set_xlabel("camera x (mm, + = right of screen centre)")
+    ax[0].set_title("crosstalk over the recording")
+    ax[1].set_title("crosstalk by camera position")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
+# ------------------------------------------------------------------ self-test: a camera on a known path
+def _look_at(C):
+    z = -C / np.linalg.norm(C)
+    x = np.cross(z, [0.0, 1.0, 0.0])
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    return np.vstack([x, y, z])
+
+
+def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0, baseline_mm=64.0,
+                    size=(1920, 2160), squeeze=SQUEEZE, panel_mm=PANEL_MM, gain=12.0, ambient=0.02,
+                    noise=1.5, seed=3):
+    """Render frames of a stereo camera moving along path_mm [(x, y, z) per frame], both lenses
+    aimed at the screen centre; the weave leaks leak_of_x(x) of the other view."""
+    rng = np.random.default_rng(seed)
+    os.makedirs(out_dir, exist_ok=True)
+    for fp in glob.glob(os.path.join(out_dir, "cam_*")):
+        os.remove(fp)
+    # square-pixel camera of width size[0]*squeeze, stored squeezed to size[0]
+    K = np.array([[f / squeeze, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+    sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
+    M = np.array([[sx, 0, -gp.W / 2 * sx], [0, -sy, gp.H / 2 * sy], [0, 0, 1.0]])   # display px -> mm (y up)
+    views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
+    for i, C in enumerate(path_mm):
+        C = np.asarray(C, np.float64)
+        p = "AB"[int((i / fps) // period_s) % 2]
+        leak = leak_of_x(C[0])
+        halves = []
+        for lens, dx in (("L", -baseline_mm / 2), ("R", baseline_mm / 2)):
+            Cl = C + [dx, 0, 0]
+            R = _look_at(Cl)
+            t = -R @ Cl
+            Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ M
+            own, other = views[(p, lens)], views[(p, "R" if lens == "L" else "L")]
+            light = own + leak * other + ambient
+            cam = cv2.warpPerspective(light, Hm, size, flags=cv2.INTER_AREA, borderValue=(ambient,) * 3)
+            v = np.clip(cam * gain, 0, None)
+            code = 255 * (v / (1 + 0.35 * v)) ** (1 / 2.6) / (1 / 1.35) ** (1 / 2.6)
+            code = code + rng.normal(0, noise, code.shape)
+            halves.append(np.clip(code, 0, 255).astype(np.uint8))
+        cv2.imwrite(os.path.join(out_dir, f"cam_{i + 1:04d}.jpg"), np.hstack(halves), [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
+def selftest():
+    import tempfile
+    gp.set_levels("dim")
+    d = os.path.join(tempfile.gettempdir(), "weave_qa_sweep_selftest")
+    fps = 15.0                                         # 2 s left to right, 2 s back, 2 s right again
+    xs = np.concatenate([np.linspace(-160, 160, 30), np.linspace(160, -160, 30), np.linspace(-160, 160, 30)])
+    path = [(x, 60.0, 600.0) for x in xs]
+    leak = lambda x: 0.20 if x > 60 else 0.03          # noqa: E731  a bad zone on the right
+    simulated_sweep(d, path, leak, fps=fps, period_s=0.25)
+    rep = analyse_sweep(d, fps=fps, window_s=0.5)
+    ok = True
+
+    def check(name, cond, got):
+        nonlocal ok
+        print(f"{'PASS' if cond else 'FAIL'} {name:22s} {got}")
+        ok = ok and cond
+
+    check("no error", "error" not in rep, rep.get("error", ""))
+    if "error" in rep:
+        return False
+    check("focal estimated", abs(rep["focal_px"] - 3000) < 300, f"{rep['focal_px']} px (true 3000)")
+    check("lens separation", rep["lens_separation_mm"] is not None and abs(rep["lens_separation_mm"] - 64) < 8,
+          f"{rep['lens_separation_mm']} mm (true 64)")
+    cov = rep["covered_x_mm"]
+    check("coverage", cov and cov[0] < -100 and cov[1] > 100, f"{cov} (true about -140..140)")
+    zs = [w["camera_mm"][2] for w in rep["windows"] if w["camera_mm"]]
+    check("distance", abs(np.median(zs) - 600) < 60, f"{np.median(zs):.0f} mm (true 600)")
+    w = rep["worst"]
+    check("worst is on the right", w["camera_mm"][0] > 60 and max(w["L"], w["R"]) > 12,
+          f"x {w['camera_mm'][0]:+.0f} mm, L {w['L']} R {w['R']}")
+    left = [max(x["L"], x["R"]) for x in rep["windows"] if x["L"] is not None and x["camera_mm"]
+            and x["camera_mm"][0] < 0]
+    check("left side clean", left and max(left) < 6, f"max {max(left) if left else None} %")
+    passed, why = judge(rep, 15.0)
+    check("judged a fail", not passed, why)
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Weave QA sweep analysis")
+    ap.add_argument("dir", nargs="?")
+    ap.add_argument("--fps", type=float, default=15.0)
+    ap.add_argument("--window-s", type=float, default=0.5)
+    ap.add_argument("--panel-mm", default="344.2x193.6")
+    ap.add_argument("--squeeze", type=float, default=SQUEEZE, help="x stretch to square pixels (2: SBS halves)")
+    ap.add_argument("--levels", choices=sorted(gp.LEVELS), default="dim")
+    ap.add_argument("--max-crosstalk", type=float, default=15.0)
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest:
+        sys.exit(0 if selftest() else 1)
+    if not a.dir:
+        ap.error("DIR is required (or --selftest)")
+    gp.set_levels(a.levels)
+    pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
+    rep = analyse_sweep(a.dir, a.fps, a.window_s, (pw, ph), squeeze=a.squeeze)
+    passed, why = judge(rep, a.max_crosstalk)
+    rep["passed"], rep["summary"] = passed, why
+    with open(os.path.join(a.dir, "sweep_report.json"), "w") as f:
+        json.dump(rep, f, indent=2)
+    plot(rep, os.path.join(a.dir, "sweep.png"), a.max_crosstalk)
+    print(("PASS " if passed else "FAIL ") + why)
+
+
+if __name__ == "__main__":
+    main()

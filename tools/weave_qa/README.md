@@ -64,6 +64,33 @@ screen, with the origin at the screen centre. `positioner.py` is the Python API:
 
 A robot arm is one more `Positioner` subclass with the same three methods.
 
+## Sweep: move the camera by hand while it records
+
+```
+python tools/weave_qa/weave_qa.py --sweep --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+No positions to hit. After a beep the tool records (4 s by default: one pass right, one back, `--sweep SECONDS` for
+another length) while someone moves the camera in front of the panel, about 50-60 cm away (a
+left-to-right pass in about 2 s, then back); two beeps mean stop, and the panel and the
+tracker are given back at once. The A/B patterns swap 4 times a second, so every 0.5 s window
+has both, and `sweep.py` gives each window its crosstalk per lens. Where the camera was comes
+from the pictures: the corner markers give each lens's pose relative to the screen
+(`solvePnP`; the focal length is estimated from the recording itself), using the panel size
+(`--panel-mm`, default 344.2x193.6) and the side-by-side squeeze (`--squeeze`, 2 for the
+SpatialLabs Eyes). The measured lens separation (about 61 mm on the Eyes) is a free check
+on that geometry.
+
+Output in `<out>\sweep\`: `sweep_report.json` (every window: time, camera x/y/z in mm,
+crosstalk L and R; the worst window; the x range covered) and `sweep.png` (crosstalk over
+time and by camera position). Pass = the worst window is under `--max-crosstalk` and no
+window has the eyes swapped. Moving too fast blurs frames and shows up as crosstalk; so
+does a tracker that cannot keep up, which is the point of testing while moving.
+
+`python tools/weave_qa/sweep.py --selftest` renders a simulated camera on a known path (with a
+bad zone on the right) and checks that the path, the lens separation, the distance and the
+bad zone read back.
+
 ## Tests
 
 - `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake

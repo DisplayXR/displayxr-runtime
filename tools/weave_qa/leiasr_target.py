@@ -88,7 +88,16 @@ class StereoCameraTarget:
         tmp = self.ini + ".weave_qa.tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        os.replace(tmp, self.ini)
+        # The tracker re-reads sr_config.ini on every change and can hold it open for a moment;
+        # Windows then refuses the replace. Retry briefly instead of failing the run.
+        for attempt in range(20):
+            try:
+                os.replace(tmp, self.ini)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.25)
 
     def _wait_for(self, target, since):
         deadline = time.time() + self.timeout_s
