@@ -4534,6 +4534,21 @@ camera_thread(void *ptr)
 			}
 			const bool raw_refine = !want_rect && camera_refines_raw_locked(m, cam);
 			int32_t direct_slot = -1;
+			// RAW streams only: the frame goes out FIRST. Nothing a RAW consumer
+			// gets depends on the rectifier, and the refinement's work on this
+			// frame is not small: its sample rectifies the whole pair on this
+			// thread (~160 ms for 2x1920x1440 on a tablet, Debug build), and the
+			// first frame after a mode change also waits for the maps to be
+			// rebuilt (0.3 - 0.9 s there). Both used to sit between the source's
+			// frame and its consumers: on the first frame of every stream (the
+			// estimator is due at once), and on every sampled frame after. The
+			// source's frame stays valid until src_release_frame() below.
+			bool published = false;
+			if (raw_refine) {
+				// raw_refine implies !want_rect: no rectified frame, no direct slot (#2919).
+				publish_locked(m, cam, &f, NULL, &res, now, -1, -1);
+				published = true;
+			}
 			if ((want_rect || raw_refine) &&
 			    rectifier_resize_locked(m, cam, f.width / 2, f.height)) { // v8: follows the source's mode
 				struct scam_rectifier *rect = cam->rect;
@@ -4566,7 +4581,9 @@ camera_thread(void *ptr)
 			if (direct_slot < 0 || rfp == NULL) {
 				direct_stream = -1;
 			}
-			publish_locked(m, cam, &f, rfp, &res, now, direct_stream, direct_slot);
+			if (!published) {
+				publish_locked(m, cam, &f, rfp, &res, now, direct_stream, direct_slot);
+			}
 			if (cam_is_app(cam)) {
 				// ADR-061: platform share-tap hooks never run under the manager lock.
 				os_mutex_unlock(&m->lock);
