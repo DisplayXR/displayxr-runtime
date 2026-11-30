@@ -147,9 +147,9 @@ def frame_records(path, panel_mm, squeeze=SQUEEZE):
         out.append({"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
                     "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
                     "size": (int(part.shape[1] * squeeze), part.shape[0]),
-                    # Above 1000 % the lens sees almost nothing of either view (blur, a dark band
-                    # between views): not a reading, and it would pass for swapped eyes.
-                    "xt": float(np.median(good)) if good and np.median(good) <= 1000 else None})
+                    # Very large values are real when the self-check holds: the lens sees the
+                    # OTHER eye's view and almost none of its own (eyes swapped for this lens).
+                    "xt": float(np.median(good)) if good else None})
     return out
 
 
@@ -219,7 +219,12 @@ def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=7
     worst = max(used, key=lambda w: max(w["L"], w["R"]))
     rep["worst"] = {"t0": worst["t0"], "camera_mm": worst["camera_mm"], "L": worst["L"], "R": worst["R"]}
     rep["median"] = {l: round(float(np.median([w[l] for w in used])), 1) for l in "LR"}
-    swapped = [w for w in used if (w["L"] + w["R"]) / 2 > 200]
+    # One lens clean and the other seeing mostly the other eye's view = both lenses see the SAME
+    # view: SR's 2D fallback, usually because the tracker lost the camera. Both lenses seeing the
+    # other eye's view = eyes swapped.
+    flat = [w for w in used if min(w["L"], w["R"]) < 30 and max(w["L"], w["R"]) > 200]
+    swapped = [w for w in used if min(w["L"], w["R"]) > 200]
+    rep["same_view_windows"] = len(flat)
     rep["swapped_windows"] = len(swapped)
     return rep
 
@@ -227,6 +232,11 @@ def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=7
 def judge(rep, max_crosstalk):
     if "error" in rep:
         return False, rep["error"]
+    if rep["same_view_windows"]:
+        cams = [w["camera_mm"] for w in rep["windows"] if w["camera_mm"]]
+        ys = f" (camera height {min(c[1] for c in cams):+.0f}..{max(c[1] for c in cams):+.0f} mm from screen centre)" if cams else ""
+        return False, (f"2D: both lenses saw the same view in {rep['same_view_windows']} of {rep['windows_used']} "
+                       f"windows; the tracker probably lost the camera{ys}")
     if rep["swapped_windows"]:
         return False, f"eyes swapped in {rep['swapped_windows']} of {rep['windows_used']} windows"
     w = rep["worst"]
