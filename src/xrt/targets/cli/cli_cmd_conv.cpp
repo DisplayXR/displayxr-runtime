@@ -739,6 +739,24 @@ note_service_pickup(void)
 	P("No DisplayXR service reachable -- applies when it next starts.\n");
 }
 
+/*!
+ * The model store changed under the running service (a model fetched or built, removed,
+ * pruned, a build cancelled, a licence accepted or withdrawn): poke the conversion class
+ * re-select, whose rescan runs conv_core_provider_changed for every provider (#2005). That
+ * retries the rows that went terminal ABSENT because their model was not in the store, so
+ * a model built with `conv models fetch` serves without a service restart (#2898). Silent:
+ * `--json` / `--events` output stays one document, and an unreachable service is fine (it
+ * reads the store when it starts).
+ */
+void
+note_store_changed(void)
+{
+#ifdef CLI_HAVE_IPC
+	xrt_result_t xret = XRT_SUCCESS;
+	(void)cli_ipc_poke_component_reselect(TARGET_COMPONENT_CLASS_CONVERSION, &xret);
+#endif
+}
+
 //! Is @p id a registered provider (or the built-in adapter)? Enumeration only.
 bool
 provider_known(const char *id)
@@ -1599,18 +1617,30 @@ cmd_models(int argc, const char **argv)
 		P("%s %s\n", ok ? "Model store ready:" : "Could not create the model store at", root);
 		return ok ? 0 : 1;
 	}
+	// fetch / cancel / remove / license change what the store can hand out: the running
+	// service re-reads it after each (note_store_changed, #2898).
 	if (strcmp(verb, "fetch") == 0) {
-		return models_fetch(argc, argv, g.s, json);
+		const int rc = models_fetch(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
 	}
 	// §5.6.3: locally built models (cli_conv_models_build.cpp).
 	if (strcmp(verb, "cancel") == 0) {
-		return cli_conv_models_cancel(argc, argv, g.s, json);
+		const int rc = cli_conv_models_cancel(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
 	}
 	if (strcmp(verb, "remove") == 0) {
-		return cli_conv_models_remove(argc, argv, g.s, json);
+		const int rc = cli_conv_models_remove(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
 	}
 	if (strcmp(verb, "license") == 0) {
-		return cli_conv_models_license(argc, argv, g.s, json);
+		const int rc = cli_conv_models_license(argc, argv, g.s, json);
+		if (argc >= 5 && strcmp(argv[4], "status") != 0) {
+			note_store_changed();
+		}
+		return rc;
 	}
 
 	// list / verify / prune: the registered providers' packs.
@@ -1638,6 +1668,9 @@ cmd_models(int argc, const char **argv)
 		} else {
 			P("Pruned %u blob(s), %s, from %s%s\n", deleted, mb(bytes).c_str(), root,
 			  staged > 0 ? " (and stale build staging)" : "");
+		}
+		if (deleted > 0) {
+			note_store_changed();
 		}
 		return 0;
 	}
