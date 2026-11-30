@@ -95,20 +95,9 @@ for lib in "$MACOS_DIR"/*.dylib; do
     codesign --force --sign - "$lib" >/dev/null 2>&1
 done
 
-# Icon: the Dashboard's own artwork (the Linux menu icon is the same 256 px
-# image as the Windows exe icon, assets/displayxr_app.ico).
-ICON_SRC="$ROOT/scripts/linux/dashboard/displayxr-dashboard.png"
-ICONSET="$(mktemp -d)/displayxr-dashboard.iconset"
-mkdir -p "$ICONSET"
-for s in 16 32 128 256; do
-    sips -z "$s" "$s" "$ICON_SRC" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-done
-for s in 16 32 128; do
-    d=$((s * 2))
-    sips -z "$d" "$d" "$ICON_SRC" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET" -o "$RES_DIR/displayxr-dashboard.icns"
-rm -rf "$(dirname "$ICONSET")"
+# Icon: the Dashboard's own artwork, a prebuilt .icns drawn natively at every
+# size from 16 to 1024 px (brand v3), so nothing is resampled here.
+cp "$SCRIPT_DIR/DisplayXRDashboard.icns" "$RES_DIR/displayxr-dashboard.icns"
 
 cat >"$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

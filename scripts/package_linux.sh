@@ -17,7 +17,7 @@
 #       with it before copying over the binaries it runs from)
 #   bin/displayxr-dashboard  (the DisplayXR Dashboard: self-contained .NET single
 #       file, beside the displayxr-cli it runs; from resolve_dashboard_bin.sh)
-#   share/applications/displayxr-dashboard.desktop.in + share/icons/displayxr-dashboard.png
+#   share/applications/displayxr-dashboard.desktop.in + share/icons/displayxr-dashboard.png + share/icons/hicolor/<N>x<N>/apps/
 #       (install.sh writes the menu entry with the installed path)
 #   lib/openxr_displayxr.so
 #   lib/libVkLayer_DXR_queue_lock.so + share/vulkan/VkLayer_DXR_queue_lock.json.in
@@ -187,6 +187,7 @@ if [ -n "$DASHBOARD_BIN" ]; then
     mkdir -p "$STAGE/share/applications" "$STAGE/share/icons"
     cp "$ROOT/scripts/linux/dashboard/displayxr-dashboard.desktop.in" "$STAGE/share/applications/"
     cp "$ROOT/scripts/linux/dashboard/displayxr-dashboard.png" "$STAGE/share/icons/"
+    cp -R "$ROOT/scripts/linux/dashboard/hicolor" "$STAGE/share/icons/"
 fi
 cp "$SERVICE_BIN" "$STAGE/bin/"
 cp "$HOST_BIN" "$STAGE/bin/"
