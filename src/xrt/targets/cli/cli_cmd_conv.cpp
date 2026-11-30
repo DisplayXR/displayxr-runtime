@@ -1271,18 +1271,35 @@ cmd_warm(int argc, const char **argv)
 		}
 	}
 
-	std::vector<uint32_t> pending;
+	// The row each warm went to: --wait follows THAT row, not whatever is
+	// selected later (a row that fails hands selection to another provider,
+	// whose row is cold until something warms it; leia-conversion#11).
+	struct followed
+	{
+		uint32_t task;
+		uint32_t provider;
+		uint32_t cap_id;
+		uint32_t retargets;
+	};
+	auto follow = [&](uint32_t t, uint32_t retargets) {
+		const struct xrt_status_conv_task *row = selected_row(snap.get(), t);
+		return followed{t, row != nullptr ? row->provider : XRT_STATUS_CONV_NO_PROVIDER,
+		                row != nullptr ? row->cap_id : 0u, retargets};
+	};
+	std::vector<followed> pending;
 	for (uint32_t t : tasks) {
 		uint32_t now = 0;
 		const int r = warm_one(&ipc_c, t, snap.get(), &now);
 		rc = r > rc ? r : rc;
 		if (r == 0 && now != XRT_CONV_STATE_READY && !conv_state_is_terminal(now)) {
-			pending.push_back(t);
+			pending.push_back(follow(t, 0));
 		}
 	}
 
-	// --wait: follow the selected rows through the status reads until each is
-	// READY or terminal (never re-sending the warm: that would be a retry).
+	// --wait: follow each warmed row through the status reads until it is
+	// READY or terminal. A terminal row is never warmed again (that would be a
+	// retry); when selection has moved to ANOTHER provider's row, that row is
+	// warmed once and followed instead, at most once per provider.
 	if (wait && !pending.empty()) {
 		const uint64_t end = os_monotonic_get_ns() + (uint64_t)timeout_s * U_TIME_1S_IN_NS;
 		while (!pending.empty() && os_monotonic_get_ns() < end) {
@@ -1291,11 +1308,51 @@ cmd_warm(int argc, const char **argv)
 				break;
 			}
 			for (auto it = pending.begin(); it != pending.end();) {
-				const struct xrt_status_conv_task *row = selected_row(snap.get(), *it);
+				const struct xrt_status_conv_task *row = nullptr;
+				for (uint32_t i = 0; i < snap->conv_task_count && i < XRT_STATUS_MAX_CONV_TASKS; i++) {
+					const struct xrt_status_conv_task &c = snap->conv_tasks[i];
+					if (c.task == it->task && c.provider == it->provider && c.cap_id == it->cap_id) {
+						row = &c;
+						break;
+					}
+				}
+				if (row == nullptr) {
+					row = selected_row(snap.get(), it->task); // the warmed row is gone: follow selection
+				}
 				const uint32_t st = row != nullptr ? row->state : XRT_CONV_STATE_ABSENT;
+				const struct xrt_status_conv_task *sel = selected_row(snap.get(), it->task);
+				const bool moved = conv_state_is_terminal(st) && sel != nullptr && sel != row &&
+				                   it->retargets < snap->conv_provider_count;
+				if (moved) {
+					char a[16];
+					P("%s: %s cap %u %s%s%s; selection moved to %s cap %u\n", conv_task_name(it->task),
+					  row != nullptr ? provider_id_of(snap.get(), *row) : "?",
+					  row != nullptr ? row->cap_id : 0u, state_upper(st, a, sizeof(a)),
+					  row != nullptr && row->reason_name[0] != '\0' ? " reason=" : "",
+					  row != nullptr ? row->reason_name : "", provider_id_of(snap.get(), *sel), sel->cap_id);
+					const uint32_t retargets = it->retargets + 1;
+					const uint32_t t = it->task;
+					uint32_t now = sel->state;
+					if (sel->state != XRT_CONV_STATE_READY && !conv_state_is_terminal(sel->state)) {
+						const int r = warm_one(&ipc_c, t, snap.get(), &now);
+						if (r != 0) {
+							rc = r > rc ? r : rc;
+							it = pending.erase(it);
+							continue;
+						}
+					}
+					*it = follow(t, retargets);
+					if (now == XRT_CONV_STATE_READY) {
+						P("%s: READY\n", conv_task_name(t));
+						it = pending.erase(it);
+					} else {
+						++it;
+					}
+					continue;
+				}
 				if (st == XRT_CONV_STATE_READY || conv_state_is_terminal(st)) {
 					char a[16];
-					P("%s: %s%s%s\n", conv_task_name(*it), state_upper(st, a, sizeof(a)),
+					P("%s: %s%s%s\n", conv_task_name(it->task), state_upper(st, a, sizeof(a)),
 					  row != nullptr && row->reason_name[0] != '\0' && st != XRT_CONV_STATE_READY
 					      ? " reason="
 					      : "",
@@ -1307,8 +1364,8 @@ cmd_warm(int argc, const char **argv)
 				}
 			}
 		}
-		for (uint32_t t : pending) {
-			P("%s: still warming after %u s (`conv status --watch` follows it).\n", conv_task_name(t),
+		for (const followed &f : pending) {
+			P("%s: still warming after %u s (`conv status --watch` follows it).\n", conv_task_name(f.task),
 			  timeout_s);
 			rc = rc > 1 ? rc : 1;
 		}
