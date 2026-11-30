@@ -58,7 +58,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li><b>Prompt.</b> {@link #prompt} shows {@link CameraConsentActivity} ("Allow &lt;app&gt; to use the
  *       3D camera?") and blocks for the answer.
  *   <li><b>In use.</b> {@link #inUseChanged} keeps a notification "3D camera in use by &lt;app&gt;" with a
- *       Stop action up while any stream is started.
+ *       Stop action up while any stream is started. It is a quiet, ongoing status entry (its own
+ *       low-importance channel): it never slides over the app that just started the camera.
  *   <li><b>Lock.</b> {@link #startWatching} reports screen off / keyguard to native (streams SUSPEND,
  *       resume on unlock).
  * </ul>
@@ -94,6 +95,22 @@ public final class StereoCameraConsent {
     static final String MODE_RUNTIME_PERMISSION = "runtime_permission";
 
     private static final String CHANNEL_ID = "dxr_stereo_camera";
+
+    /*
+     * The in-use entry has its own channel, at IMPORTANCE_LOW. On the prompt's channel
+     * (IMPORTANCE_HIGH, needed there: it is how the user answers when the dialog could not come
+     * up) every camera start slid a banner over the top of the app that had just asked for the
+     * camera, and a camera app's front / rear switch (stop, then start) did it again each time.
+     * A status that says "this is happening, here is Stop" does not need to interrupt: it sits in
+     * the status bar and the shade for as long as a stream is started, exactly as before.
+     */
+    private static final String CHANNEL_IN_USE_ID = "dxr_stereo_camera_in_use";
+
+    /** How long the in-use entry outlives the last stream: a stop followed by a start keeps it. */
+    private static final long IN_USE_LINGER_MS = 1500;
+
+    private static final Object inUseLock = new Object();
+    private static Runnable inUseCancel = null;
     private static final int NOTIF_IN_USE_BASE = 0x5ca0;
     private static final int NOTIF_PROMPT_BASE = 0x5cb0;
     private static final long PROMPT_FALLBACK_MS = 2000;
@@ -611,7 +628,23 @@ public final class StereoCameraConsent {
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel ch =
                     new NotificationChannel(CHANNEL_ID, "3D camera", NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription("Shown while an app uses the 3D camera, and to ask for permission");
+            ch.setDescription("Asks for permission to use the 3D camera when the dialog could not be shown");
+            ch.setShowBadge(false);
+            ch.enableVibration(false);
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private static void ensureInUseChannel(NotificationManager nm) {
+        if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        if (nm.getNotificationChannel(CHANNEL_IN_USE_ID) == null) {
+            NotificationChannel ch =
+                    new NotificationChannel(
+                            CHANNEL_IN_USE_ID, "3D camera in use", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Shown, with a Stop button, while an app uses the 3D camera");
             ch.setShowBadge(false);
             ch.enableVibration(false);
             ch.setSound(null, null);
@@ -661,13 +694,42 @@ public final class StereoCameraConsent {
         if (nm == null) {
             return;
         }
-        int id = NOTIF_IN_USE_BASE + (Process.myPid() & 0xf);
+        final int id = NOTIF_IN_USE_BASE + (Process.myPid() & 0xf);
         setPolling(streams > 0);
-        if (streams <= 0) {
-            nm.cancel(id);
-            return;
+        final NotificationManager fnm = nm;
+        synchronized (inUseLock) {
+            Handler h = watchHandler;
+            if (inUseCancel != null && h != null) {
+                h.removeCallbacks(inUseCancel);
+            }
+            inUseCancel = null;
+            if (streams <= 0) {
+                // No stream: the entry goes, a moment later. A consumer that stops one stream to
+                // start another (a camera app switching cameras) keeps one steady entry instead
+                // of a removal and a new one. The entry never outlives the camera by more than
+                // IN_USE_LINGER_MS, and the OS's own camera indicator is not ours to hold.
+                if (h == null) {
+                    nm.cancel(id);
+                    return;
+                }
+                inUseCancel =
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                synchronized (inUseLock) {
+                                    if (inUseCancel != this) {
+                                        return; // a stream started meanwhile
+                                    }
+                                    inUseCancel = null;
+                                    fnm.cancel(id);
+                                }
+                            }
+                        };
+                h.postDelayed(inUseCancel, IN_USE_LINGER_MS);
+                return;
+            }
         }
-        ensureChannel(context, nm);
+        ensureInUseChannel(nm);
         StringBuilder who = new StringBuilder();
         if (consumers != null) {
             for (String p : consumers.split(",")) {
@@ -686,7 +748,7 @@ public final class StereoCameraConsent {
         }
         String action = stopAction;
         Notification.Builder b =
-                new Notification.Builder(context, CHANNEL_ID)
+                new Notification.Builder(context, CHANNEL_IN_USE_ID)
                         .setSmallIcon(android.R.drawable.ic_menu_camera)
                         .setContentTitle("3D camera in use")
                         .setContentText("Used by " + who)
