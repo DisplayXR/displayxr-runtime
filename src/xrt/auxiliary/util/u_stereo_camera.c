@@ -140,6 +140,9 @@ u_stereo_camera_decimator_init(struct u_stereo_camera_decimator *d, float max_ra
 		return;
 	}
 	d->period_ns = (int64_t)(1e9 / (double)max_rate);
+	if (source_rate > 0.0f) {
+		d->src_period_ns = (int64_t)(1e9 / (double)source_rate);
+	}
 }
 
 bool
@@ -148,10 +151,52 @@ u_stereo_camera_decimator_accept(struct u_stereo_camera_decimator *d, int64_t t_
 	if (d->period_ns <= 0) {
 		return true;
 	}
+	// The source's period, from its own stamps: the median of the last nine
+	// steps. One odd step (a skipped frame, a restart of the capture, a still
+	// taken in another sensor mode) cannot move it; a source that really runs
+	// at another rate than announced does, within five frames.
+	if (d->last_t_ns != 0 && t_ns > d->last_t_ns) {
+		d->steps_ns[d->n_steps % 9] = t_ns - d->last_t_ns;
+		d->n_steps++;
+		const uint32_t n = d->n_steps < 9 ? d->n_steps : 9;
+		if (n >= 3) {
+			int64_t v[9];
+			for (uint32_t i = 0; i < n; i++) {
+				v[i] = d->steps_ns[i];
+			}
+			for (uint32_t i = 1; i < n; i++) { // insertion sort
+				const int64_t x = v[i];
+				uint32_t k = i;
+				for (; k > 0 && v[k - 1] > x; k--) {
+					v[k] = v[k - 1];
+				}
+				v[k] = x;
+			}
+			d->src_period_ns = v[n / 2];
+		} else if (d->src_period_ns <= 0) {
+			d->src_period_ns = t_ns - d->last_t_ns;
+		}
+	}
+	d->last_t_ns = t_ns;
 	if (!d->started) {
 		d->started = true;
 		d->next_due_ns = t_ns + d->period_ns;
+		d->last_accept_ns = t_ns;
 		return true;
+	}
+	// A whole multiple of the asked rate (within 5 %): every n-th source frame.
+	const int64_t src = d->src_period_ns;
+	if (src > 0) {
+		const int64_t n = (d->period_ns + src / 2) / src;
+		const int64_t off = d->period_ns - n * src;
+		if (n >= 2 && (off < 0 ? -off : off) <= n * src / 20) {
+			if (t_ns - d->last_accept_ns < n * src - src / 2) {
+				return false;
+			}
+			d->last_accept_ns = t_ns;
+			d->next_due_ns = t_ns + d->period_ns; // the grid starts here if the ratio stops being whole
+			return true;
+		}
 	}
 	// A tenth of a period of slack absorbs source jitter without letting two
 	// frames through for one due time.
@@ -163,6 +208,7 @@ u_stereo_camera_decimator_accept(struct u_stereo_camera_decimator *d, int64_t t_
 		// Fell behind (source paused / suspended): re-anchor, never burst.
 		d->next_due_ns = t_ns + d->period_ns;
 	}
+	d->last_accept_ns = t_ns;
 	return true;
 }
 
