@@ -22,10 +22,13 @@
  *    the ring) or the residual is implausible (<= 0, or above
  *    @ref COMP_WEAVE_PF_MAX_RESIDUAL_NS);
  *  - the prediction is the MEDIAN of the last @ref COMP_WEAVE_PF_MEDIAN
- *    accepted residuals. This route's weave start is phase-locked to vsync, so
- *    the residual is near-constant between refresh-rate changes; the median
- *    drops the odd late frame and still follows a step (90 <-> 60 Hz) once a
- *    majority of the window is on the new value, i.e. within the window;
+ *    accepted residuals. The median drops the odd late frame and follows a
+ *    step (90 <-> 60 Hz) once a majority of the window is on the new value.
+ *    It is one number for every weave, which is only right while the weave
+ *    start keeps one phase against the panel's vsync. On the NP02J it does
+ *    not: residuals spread over more than a refresh period inside every 5 s
+ *    window (V1, 60 Hz: 22.5-45 ms, median 37.8-42.5 ms). That spread is what
+ *    the grid half below is for;
  *  - with no accepted report for @ref COMP_WEAVE_PF_STALE_NS the prediction is
  *    0, the slot's "unknown" (the DP then keeps its own default horizon), and
  *    the window restarts with the next report rather than mixing eras.
@@ -33,6 +36,33 @@
  * Reports may arrive late, several at once, and out of order: each is resolved
  * against its own submit, and the window is in ARRIVAL order (the newest
  * information the runtime has, whichever frame it describes).
+ *
+ * ## The vsync grid (per-weave target)
+ *
+ * The median is one number for every weave, but a present lands ON a vsync, so
+ * the true weave->scanout time of a given weave depends on where in the refresh
+ * period it started: measured on an NP02J at 60 Hz the residual was bimodal one
+ * period apart (min ~23 ms, median ~40 ms), and the published median flipped
+ * between the two modes. The grid half predicts the vsync THIS weave will hit
+ * instead, the way the per-session route does since #2891:
+ *
+ *  - the reported present times ARE vsyncs, so they anchor a
+ *    @ref comp_vblank_grid, and their spacings (whole multiples of the refresh
+ *    period) give the period (@ref comp_weave_pf_estimate_period);
+ *  - the deadline offset D: a weave starting at s makes the first vsync at or
+ *    after s + D. A frame that landed r after its weave start made the vsync at
+ *    r and missed the one a period earlier, so D is in (r - period, r]. Over
+ *    the last @ref COMP_WEAVE_PF_DEADLINE_WINDOW frames D is the MIDDLE of
+ *    the range shared by the most of those intervals
+ *    (@ref comp_weave_pf_learn_deadline), so a drifting weave phase has
+ *    margin on both sides;
+ *  - the target is @ref comp_vblank_grid_first_at_or_after (s + D), the same
+ *    helper the per-session route uses, and the horizon handed to the DP is
+ *    target - s. Consecutive targets are whole periods apart.
+ *
+ * Every published target is checked against the present time that comes back
+ * (exact = within half a period), in either mode, so the median and the grid
+ * can be compared on the same numbers (@ref comp_weave_pf_take_grid_stats).
  *
  * Pure logic, no clock and no platform calls — the caller passes "now". Unit
  * tests: tests/tests_comp_weave_present_feedback.cpp.
@@ -44,6 +74,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "util/comp_vblank_grid.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,6 +96,27 @@ extern "C" {
 #define COMP_WEAVE_PF_MAX_RESIDUAL_NS (500ULL * 1000ULL * 1000ULL)
 //! No accepted report for this long => the prediction is unknown (0).
 #define COMP_WEAVE_PF_STALE_NS (1000ULL * 1000ULL * 1000ULL)
+//! Present-time spacings the refresh period is estimated from.
+#define COMP_WEAVE_PF_DELTAS 16
+//! Spacings needed before a period is estimated.
+#define COMP_WEAVE_PF_PERIOD_MIN_DELTAS 6
+//! Frames the deadline offset is learned from.
+#define COMP_WEAVE_PF_DEADLINE_WINDOW 32
+//! Slack when placing the deadline on the grid. 0: the per-session route
+//! (#2891) needs half a millisecond because its floor is a smoothed estimate of
+//! an edge; here the deadline offset is already the middle of its feasible
+//! range, so any slack only moves it toward one edge.
+#define COMP_WEAVE_PF_GRID_TOL_NS 0ULL
+//! Stated-minus-actual errors kept per summary window (5 s at 60 Hz = 300).
+#define COMP_WEAVE_PF_ERR_MAX 512
+
+//! Where a published horizon came from (@ref comp_weave_pf_note_publish).
+enum comp_weave_pf_source
+{
+	COMP_WEAVE_PF_SOURCE_NONE = 0, //!< nothing published (0 = the DP's own default)
+	COMP_WEAVE_PF_SOURCE_MEDIAN,   //!< the median residual
+	COMP_WEAVE_PF_SOURCE_GRID,     //!< the vsync this weave is predicted to hit
+};
 
 //! What @ref comp_weave_pf_report did with one report.
 enum comp_weave_pf_verdict
@@ -82,6 +135,7 @@ struct comp_weave_pf
 	{
 		uint64_t fence_value;
 		uint64_t weave_start_ns;
+		uint64_t stated_ns; //!< the scan-out published for this weave (absolute), 0 = none
 	} ring[COMP_WEAVE_PF_RING];
 
 	//! Last accepted residuals, arrival order, circular.
@@ -100,6 +154,49 @@ struct comp_weave_pf
 	uint64_t win_rejected;
 	uint64_t win_min_ns;
 	uint64_t win_max_ns;
+
+	/*!
+	 * @name The vsync grid (see the file comment)
+	 * @{
+	 */
+	struct comp_vblank_grid grid; //!< anchored on reported present times
+	uint64_t deltas_ns[COMP_WEAVE_PF_DELTAS];
+	uint32_t delta_count;
+	uint32_t delta_next;
+	uint64_t recent_r_ns[COMP_WEAVE_PF_DEADLINE_WINDOW]; //!< residuals for the deadline offset
+	uint32_t recent_r_count;
+	uint32_t recent_r_next;
+	uint64_t deadline_ns; //!< learned deadline offset D, 0 = none yet
+	//! @}
+
+	/*!
+	 * @name Grid summary window, cleared by @ref comp_weave_pf_take_grid_stats
+	 * @{
+	 */
+	uint64_t gwin_landed[4]; //!< landed on the 1st / 2nd / 3rd / 4th-or-later vsync after weave start
+	uint64_t gwin_exact, gwin_late, gwin_early, gwin_unstated;
+	uint64_t gwin_published[3]; //!< by enum comp_weave_pf_source
+	int32_t gwin_err_us[COMP_WEAVE_PF_ERR_MAX];
+	uint32_t gwin_err_n;
+	//! @}
+};
+
+//! One grid summary window (see @ref comp_weave_pf_take_grid_stats).
+struct comp_weave_pf_grid_stats
+{
+	uint64_t landed[4];    //!< reports per vsync-after-weave-start bucket (1, 2, 3, 4+)
+	uint64_t exact;        //!< stated scan-out within half a period of the actual one
+	uint64_t late;         //!< actual more than half a period after the stated one
+	uint64_t early;        //!< actual more than half a period before the stated one
+	uint64_t unstated;     //!< reports for weaves that had nothing published
+	uint64_t published[3]; //!< weaves by the source of their horizon (enum comp_weave_pf_source)
+	double err_median_ms;  //!< stated minus actual, signed median (negative = stated too early)
+	double abs_err_p50_ms; //!< |stated - actual|, median
+	double abs_err_p95_ms; //!< |stated - actual|, 95th percentile
+	double abs_err_max_ms;
+	uint64_t period_ns;   //!< the grid's period, 0 = unknown
+	uint64_t deadline_ns; //!< the learned deadline offset, 0 = none
+	uint32_t period_changes;
 };
 
 //! One summary window (see @ref comp_weave_pf_take_stats).
@@ -134,6 +231,209 @@ comp_weave_pf_record(struct comp_weave_pf *pf, uint64_t fence_value, uint64_t we
 	const uint32_t slot = (uint32_t)(fence_value % COMP_WEAVE_PF_RING);
 	pf->ring[slot].fence_value = fence_value;
 	pf->ring[slot].weave_start_ns = weave_start_ns;
+	pf->ring[slot].stated_ns = 0;
+}
+
+/*!
+ * @ref comp_weave_pf_record, plus the scan-out time that was published for this
+ * weave (absolute, same clock; 0 = nothing was published), so the report can
+ * check it.
+ */
+static inline void
+comp_weave_pf_record_stated(struct comp_weave_pf *pf, uint64_t fence_value, uint64_t weave_start_ns, uint64_t stated_ns)
+{
+	comp_weave_pf_record(pf, fence_value, weave_start_ns);
+	if (pf == NULL || fence_value == 0 || weave_start_ns == 0) {
+		return;
+	}
+	pf->ring[(uint32_t)(fence_value % COMP_WEAVE_PF_RING)].stated_ns = stated_ns;
+}
+
+//! Count one weave by where its horizon came from (summary only).
+static inline void
+comp_weave_pf_note_publish(struct comp_weave_pf *pf, enum comp_weave_pf_source source)
+{
+	if (pf != NULL && (unsigned)source < 3) {
+		pf->gwin_published[source]++;
+	}
+}
+
+static inline void
+comp_weave_pf_sort_u64(uint64_t *v, uint32_t n)
+{
+	for (uint32_t i = 1; i < n; i++) { // insertion sort, n <= 32
+		const uint64_t x = v[i];
+		uint32_t j = i;
+		while (j > 0 && v[j - 1] > x) {
+			v[j] = v[j - 1];
+			j--;
+		}
+		v[j] = x;
+	}
+}
+
+/*!
+ * The refresh period from @p n spacings between reported present times. Each
+ * spacing is a whole number of periods (frames are skipped, never half-shown):
+ * the lower quartile is taken as one period, every spacing within 1/8 of a
+ * multiple (1..4) of it is divided down, and the median of those is the period.
+ * 0 while fewer than @ref COMP_WEAVE_PF_PERIOD_MIN_DELTAS spacings exist or
+ * fewer than half of them agree.
+ *
+ * Limit: a caller that presents only every other vsync for the whole window
+ * reads as half the refresh rate. That still predicts its own presents
+ * (they land on that coarser grid); the check counts it if it does not.
+ */
+static inline uint64_t
+comp_weave_pf_estimate_period(const uint64_t *deltas_ns, uint32_t n)
+{
+	if (deltas_ns == NULL || n < COMP_WEAVE_PF_PERIOD_MIN_DELTAS || n > COMP_WEAVE_PF_DELTAS) {
+		return 0;
+	}
+	uint64_t s[COMP_WEAVE_PF_DELTAS];
+	memcpy(s, deltas_ns, n * sizeof(uint64_t));
+	comp_weave_pf_sort_u64(s, n);
+	const uint64_t p0 = s[n / 4];
+	if (p0 == 0) {
+		return 0;
+	}
+	uint64_t per[COMP_WEAVE_PF_DELTAS];
+	uint32_t m = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const uint64_t k = (s[i] + p0 / 2) / p0;
+		if (k < 1 || k > 4) {
+			continue;
+		}
+		const uint64_t want = k * p0;
+		const uint64_t err = s[i] > want ? s[i] - want : want - s[i];
+		if (err * 8 <= p0) {
+			per[m++] = s[i] / k;
+		}
+	}
+	if (m * 2 < n) {
+		return 0;
+	}
+	comp_weave_pf_sort_u64(per, m);
+	return per[m / 2];
+}
+
+/*!
+ * The deadline offset (see the file comment) from @p n residuals and the
+ * refresh period @p period_ns. 0 when @p n or @p period_ns is 0.
+ *
+ * Each residual r says the deadline lies in (r - P, r]. Take the largest set of
+ * residuals whose intervals overlap: a frame that landed a period late, or one
+ * from another refresh rate, is outvoted. Their common range is
+ * (max r - P, min r], clamped below at 0, since a present never precedes its
+ * weave. Return the MIDDLE of that range, not an end. Either end is wrong by up
+ * to the whole range as soon as the weave phase drifts. For example, the
+ * smallest residual is the top end: a weave whose deadline falls just under it
+ * is stated one period late. The middle has half the range of margin on both
+ * sides.
+ *
+ * Ties in overlap count go to the wider range (more margin), then to the
+ * smaller residual.
+ */
+static inline uint64_t
+comp_weave_pf_learn_deadline(const uint64_t *residuals_ns, uint32_t n, uint64_t period_ns)
+{
+	if (residuals_ns == NULL || n == 0 || period_ns == 0) {
+		return 0;
+	}
+	uint32_t best_cover = 0;
+	uint64_t best_lo = 0, best_hi = 0;
+	// The largest overlap always contains some residual's own top end: for a
+	// candidate top end d = r_i, the intervals containing d are exactly the
+	// residuals in [d, d + P), and their common range is (max of them - P, d].
+	for (uint32_t i = 0; i < n; i++) {
+		const uint64_t d = residuals_ns[i];
+		uint32_t cover = 0;
+		uint64_t max_r = d;
+		for (uint32_t j = 0; j < n; j++) {
+			const uint64_t r = residuals_ns[j];
+			if (r >= d && r < d + period_ns) {
+				cover++;
+				if (r > max_r) {
+					max_r = r;
+				}
+			}
+		}
+		const uint64_t lo = max_r > period_ns ? max_r - period_ns : 0;
+		const uint64_t hi = d;
+		const bool better = cover > best_cover ||
+		                    (cover == best_cover &&
+		                     (hi - lo > best_hi - best_lo || (hi - lo == best_hi - best_lo && hi < best_hi)));
+		if (better) {
+			best_cover = cover;
+			best_lo = lo;
+			best_hi = hi;
+		}
+	}
+	const uint64_t mid = best_lo + (best_hi - best_lo) / 2;
+	return mid != 0 ? mid : 1;
+}
+
+//! The grid half of one accepted report (called by @ref comp_weave_pf_report).
+static inline void
+comp_weave_pf_grid_report(struct comp_weave_pf *pf, uint64_t started_ns, uint64_t present_ns, uint64_t stated_ns)
+{
+	// The refresh period from the spacing to the newest present before this one.
+	if (pf->grid.have_anchor && present_ns > pf->grid.anchor_ns) {
+		const uint64_t d = present_ns - pf->grid.anchor_ns;
+		if (d >= COMP_VBLANK_GRID_MIN_PERIOD_NS && d <= 4 * COMP_VBLANK_GRID_MAX_PERIOD_NS) {
+			pf->deltas_ns[pf->delta_next] = d;
+			pf->delta_next = (pf->delta_next + 1) % COMP_WEAVE_PF_DELTAS;
+			if (pf->delta_count < COMP_WEAVE_PF_DELTAS) {
+				pf->delta_count++;
+			}
+			const uint64_t p = comp_weave_pf_estimate_period(pf->deltas_ns, pf->delta_count);
+			if (p != 0) {
+				comp_vblank_grid_set_period(&pf->grid, p);
+			}
+		}
+	}
+	comp_vblank_grid_observe(&pf->grid, present_ns);
+
+	const uint64_t r = present_ns - started_ns;
+	pf->recent_r_ns[pf->recent_r_next] = r;
+	pf->recent_r_next = (pf->recent_r_next + 1) % COMP_WEAVE_PF_DEADLINE_WINDOW;
+	if (pf->recent_r_count < COMP_WEAVE_PF_DEADLINE_WINDOW) {
+		pf->recent_r_count++;
+	}
+	const uint64_t period = pf->grid.period_ns;
+	pf->deadline_ns = comp_weave_pf_learn_deadline(pf->recent_r_ns, pf->recent_r_count, period);
+
+	// Summary: which vsync after the weave start it landed on...
+	const uint64_t p = period != 0 ? period : 16666667ULL;
+	uint64_t nth = r > COMP_WEAVE_PF_GRID_TOL_NS ? (r - COMP_WEAVE_PF_GRID_TOL_NS + p - 1) / p : 1;
+	if (nth < 1) {
+		nth = 1;
+	}
+	pf->gwin_landed[nth >= 4 ? 3 : nth - 1]++;
+
+	// ...and how far the stated scan-out was from it.
+	if (stated_ns == 0) {
+		pf->gwin_unstated++;
+		return;
+	}
+	const int64_t err = (int64_t)stated_ns - (int64_t)present_ns;
+	const int64_t half = (int64_t)(p / 2);
+	if (err < -half) {
+		pf->gwin_late++; // landed after the stated vsync
+	} else if (err > half) {
+		pf->gwin_early++;
+	} else {
+		pf->gwin_exact++;
+	}
+	if (pf->gwin_err_n < COMP_WEAVE_PF_ERR_MAX) {
+		int64_t us = err / 1000;
+		if (us > INT32_MAX) {
+			us = INT32_MAX;
+		} else if (us < INT32_MIN) {
+			us = INT32_MIN;
+		}
+		pf->gwin_err_us[pf->gwin_err_n++] = (int32_t)us;
+	}
 }
 
 static inline void
@@ -160,8 +460,10 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 		return COMP_WEAVE_PF_REJECTED_UNKNOWN;
 	}
 	const uint64_t started = pf->ring[slot].weave_start_ns;
+	const uint64_t stated = pf->ring[slot].stated_ns;
 	// One report per frame, whatever it says: a repeat is then "unknown".
 	pf->ring[slot].weave_start_ns = 0;
+	pf->ring[slot].stated_ns = 0;
 
 	if (actual_present_ns <= 0 || (uint64_t)actual_present_ns <= started ||
 	    (uint64_t)actual_present_ns - started > COMP_WEAVE_PF_MAX_RESIDUAL_NS) {
@@ -176,6 +478,13 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 	    now_ns - pf->last_accept_ns > COMP_WEAVE_PF_STALE_NS) {
 		pf->recent_count = 0;
 		pf->recent_next = 0;
+		// The grid's own inputs too: the deadline offset and the spacings
+		// belong to the era before the silence.
+		pf->recent_r_count = 0;
+		pf->recent_r_next = 0;
+		pf->delta_count = 0;
+		pf->delta_next = 0;
+		pf->deadline_ns = 0;
 	}
 	pf->recent_ns[pf->recent_next] = residual;
 	pf->recent_next = (pf->recent_next + 1) % COMP_WEAVE_PF_MEDIAN;
@@ -192,6 +501,7 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 		pf->win_max_ns = residual;
 	}
 	pf->win_accepted++;
+	comp_weave_pf_grid_report(pf, started, (uint64_t)actual_present_ns, stated);
 	return COMP_WEAVE_PF_ACCEPTED;
 }
 
@@ -242,6 +552,83 @@ comp_weave_pf_take_stats(struct comp_weave_pf *pf, uint64_t now_ns)
 	pf->win_rejected = 0;
 	pf->win_min_ns = 0;
 	pf->win_max_ns = 0;
+	return st;
+}
+
+/*!
+ * The predicted weave->scanout interval for a weave starting at @p weave_start_ns
+ * ON THE VSYNC GRID: the first vsync at or after weave start + the learned
+ * deadline offset, minus the weave start. 0 = unknown (the same conditions as
+ * @ref comp_weave_pf_predict, or no trusted grid at @p now_ns, or no deadline
+ * offset yet): the caller then falls back to the median.
+ */
+static inline uint64_t
+comp_weave_pf_predict_grid(const struct comp_weave_pf *pf, uint64_t weave_start_ns, uint64_t now_ns)
+{
+	if (comp_weave_pf_predict(pf, now_ns) == 0 || pf->deadline_ns == 0) {
+		return 0;
+	}
+	const uint64_t target = comp_vblank_grid_first_at_or_after(&pf->grid, now_ns, weave_start_ns + pf->deadline_ns,
+	                                                           COMP_WEAVE_PF_GRID_TOL_NS);
+	if (target <= weave_start_ns) {
+		return 0;
+	}
+	return target - weave_start_ns;
+}
+
+static inline void
+comp_weave_pf_sort_i32(int32_t *v, uint32_t n)
+{
+	// Shell sort: n <= COMP_WEAVE_PF_ERR_MAX, once per summary window.
+	for (uint32_t gap = n / 2; gap > 0; gap /= 2) {
+		for (uint32_t i = gap; i < n; i++) {
+			const int32_t x = v[i];
+			uint32_t j = i;
+			while (j >= gap && v[j - gap] > x) {
+				v[j] = v[j - gap];
+				j -= gap;
+			}
+			v[j] = x;
+		}
+	}
+}
+
+//! Take and clear the grid summary window.
+static inline struct comp_weave_pf_grid_stats
+comp_weave_pf_take_grid_stats(struct comp_weave_pf *pf)
+{
+	struct comp_weave_pf_grid_stats st;
+	memset(&st, 0, sizeof(st));
+	if (pf == NULL) {
+		return st;
+	}
+	memcpy(st.landed, pf->gwin_landed, sizeof(st.landed));
+	memcpy(st.published, pf->gwin_published, sizeof(st.published));
+	st.exact = pf->gwin_exact;
+	st.late = pf->gwin_late;
+	st.early = pf->gwin_early;
+	st.unstated = pf->gwin_unstated;
+	st.period_ns = pf->grid.period_ns;
+	st.deadline_ns = pf->deadline_ns;
+	st.period_changes = pf->grid.period_changes;
+	const uint32_t n = pf->gwin_err_n;
+	if (n > 0) {
+		comp_weave_pf_sort_i32(pf->gwin_err_us, n);
+		st.err_median_ms = pf->gwin_err_us[n / 2] / 1e3;
+		for (uint32_t i = 0; i < n; i++) {
+			if (pf->gwin_err_us[i] < 0) {
+				pf->gwin_err_us[i] = pf->gwin_err_us[i] == INT32_MIN ? INT32_MAX : -pf->gwin_err_us[i];
+			}
+		}
+		comp_weave_pf_sort_i32(pf->gwin_err_us, n);
+		st.abs_err_p50_ms = pf->gwin_err_us[n / 2] / 1e3;
+		st.abs_err_p95_ms = pf->gwin_err_us[(n * 95) / 100 < n ? (n * 95) / 100 : n - 1] / 1e3;
+		st.abs_err_max_ms = pf->gwin_err_us[n - 1] / 1e3;
+	}
+	memset(pf->gwin_landed, 0, sizeof(pf->gwin_landed));
+	memset(pf->gwin_published, 0, sizeof(pf->gwin_published));
+	pf->gwin_exact = pf->gwin_late = pf->gwin_early = pf->gwin_unstated = 0;
+	pf->gwin_err_n = 0;
 	return st;
 }
 

@@ -20,6 +20,7 @@
 
 #include "main/comp_compositor.h"
 #include "main/comp_target_swapchain.h"
+#include "util/comp_vblank_grid.h"
 
 #ifdef XRT_OS_ANDROID
 #include "android/android_globals.h"
@@ -536,10 +537,7 @@ comp_target_swapchain_predict_scanout_ns(struct comp_target *ct, uint64_t weave_
 	// tolerance: a present that is a hair late for the floor still makes it
 	// as often as not, and the check below says which way it went.
 	const uint64_t earliest = weave_start_ns + floor;
-	uint64_t k = 0;
-	if (earliest > anchor + U_TIME_HALF_MS_IN_NS) {
-		k = (earliest - anchor - U_TIME_HALF_MS_IN_NS + period - 1) / period;
-	}
+	uint64_t k = comp_vblank_grid_steps_to(anchor, period, earliest, U_TIME_HALF_MS_IN_NS);
 	// Behind a backed-up queue: one vsync per present queued since the
 	// anchor's. Not otherwise: a present that is merely late becomes due
 	// together with the next one, and the compositor then drops it.

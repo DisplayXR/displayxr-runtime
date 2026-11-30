@@ -190,6 +190,44 @@ comp_vblank_grid_forward_horizon(const struct comp_vblank_grid *g, uint64_t now_
 }
 
 /*!
+ * How many whole periods after @p anchor_ns the first vblank at or after
+ * @p t_ns lies, granting @p tol_ns of slack (a time a hair past a vblank still
+ * counts as that vblank). 0 when @p t_ns is at or before the anchor, or the
+ * period is 0. Pure arithmetic with no trust check: the caller has already
+ * decided the anchor and period are good.
+ *
+ * Shared by the two Android routes that predict "the vsync this weave's present
+ * gets" — the per-session target (comp_target_swapchain_predict_scanout_ns,
+ * #2891), where the deadline is weave start + the measured floor, and the
+ * present-owner weave route (comp_weave_pf_predict_grid), where it is weave
+ * start + the learned deadline offset — so both put their targets on the same
+ * grid the same way.
+ */
+static inline uint64_t
+comp_vblank_grid_steps_to(uint64_t anchor_ns, uint64_t period_ns, uint64_t t_ns, uint64_t tol_ns)
+{
+	if (period_ns == 0 || t_ns <= anchor_ns + tol_ns) {
+		return 0;
+	}
+	return (t_ns - anchor_ns - tol_ns + period_ns - 1) / period_ns;
+}
+
+/*!
+ * The first vblank at or after @p t_ns (within @p tol_ns), projected from the
+ * anchor: @ref comp_vblank_grid_steps_to on this grid.
+ *
+ * @return 0 when the grid is not trusted at @p now_ns — never a guess.
+ */
+static inline uint64_t
+comp_vblank_grid_first_at_or_after(const struct comp_vblank_grid *g, uint64_t now_ns, uint64_t t_ns, uint64_t tol_ns)
+{
+	if (!comp_vblank_grid_trusted(g, now_ns)) {
+		return 0;
+	}
+	return g->anchor_ns + comp_vblank_grid_steps_to(g->anchor_ns, g->period_ns, t_ns, tol_ns) * g->period_ns;
+}
+
+/*!
  * Drop the anchor but KEEP the period. Used on a swapchain recreate: the phase
  * is meaningless across a new chain, the panel's period usually is not.
  */

@@ -1033,6 +1033,7 @@ struct multi_compositor
 		uint64_t pf_last_log_ns; //!< throttle of the periodic summary
 		uint64_t pf_last_bad_ns; //!< last out-of-bounds horizon logged (not published)
 		bool pf_bad;             //!< the residual is out of bounds now (WARN on the good->bad edge only)
+		bool pf_grid_logged;     //!< the one-time WARN for the first grid-snapped horizon
 		bool sync_import_warned; //!< the acquire sync_file import failure WARN was logged
 		//! @}
 
