@@ -1008,6 +1008,15 @@ runs a build.** `model_request` in the service or a satellite never does: a miss
 still reads `ABSENT` with `XRT_CONV_FAIL_MODEL` and logs `build-locally` (§5.3), and an installer
 never builds (`--installer` refuses a buildable model, as it refuses every non-commercial one).
 
+**The running service hears about it.** `conv models fetch`, `cancel`, `remove`, `prune` (when it
+deleted a blob) and `license accept|withdraw` change what the store can hand out from the CLI's own
+process, so each ends with the conversion class re-select poke (DIAG
+`system_request_component_reselect`, the one a policy write sends, §3.4): the service rescans and
+retries every provider's `ABSENT` and `FAILED` rows (`conv_core_provider_changed`). A row that went
+terminal `ABSENT(model)` because its model had to be built therefore re-warms once the build lands,
+with no service restart (#2898). The poke is silent (`--json` / `--events` stay one document) and an
+unreachable service is not an error.
+
 `--model auto` (unless the pack has a model named `auto`) names the model this machine's provider
 would load: per task, the `model_id` of the pack's provider's capability row in the conversion
 status (`conv status`: the service's rows, else the headless describe), the selected row first, then
