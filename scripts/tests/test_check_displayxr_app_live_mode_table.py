@@ -68,6 +68,28 @@ void poll(App &app) {
 }
 """
 
+# The re-read goes through a wrapper around displayxr-common's
+# dxr::ModeTable::refresh() (the modelviewer demo's RefreshRenderingModes).
+REREADS_VIA_MODETABLE_WRAPPER = """
+static bool RefreshRenderingModes(AppXrSession &xr) {
+    return xr.modeTable.refresh(xr.pfnEnumerateDisplayRenderingModesEXT, xr.session);
+}
+void start(AppXrSession &xr) {
+    uint32_t n = 0;
+    xrEnumerateDisplayRenderingModesDXR(xr.session, 0, &n, nullptr);
+}
+void poll(AppXrSession &xr, XrEventDataBuffer &event) {
+    if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+    } else if (event.type == (XrStructureType)XR_TYPE_EVENT_DATA_RENDERING_MODE_TABLE_CHANGED_DXR) {
+        dxr::RenderingModeTableChange change;
+        if (dxr::DecodeRenderingModeTableChanged((const XrEventDataBaseHeader *)&event, &change)) {
+            RefreshRenderingModes(xr);
+            xr.currentRenderingMode = change.activeModeIndex;
+        }
+    }
+}
+"""
+
 # Same, but the enumerate is called through an opaque function pointer
 # (the Android test apps' g_pfnEnumModes) inside an if/else-if chain.
 REREADS_VIA_PFN = """
@@ -196,6 +218,10 @@ class TableChangedEventTest(unittest.TestCase):
 
     def test_reread_through_own_function_is_clean(self):
         self.assertEqual(by_rule(lint_tree({"main.mm": REREADS_VIA_FUNCTION}), "INV-2.10"), [])
+
+    def test_reread_through_modetable_refresh_wrapper_is_clean(self):
+        self.assertEqual(
+            by_rule(lint_tree({"main.cpp": REREADS_VIA_MODETABLE_WRAPPER}), "INV-2.10"), [])
 
     def test_reread_through_opaque_pfn_is_clean(self):
         self.assertEqual(by_rule(lint_tree({"main.cpp": REREADS_VIA_PFN}), "INV-2.10"), [])
