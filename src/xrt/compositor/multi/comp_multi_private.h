@@ -236,6 +236,39 @@ struct comp_multi_weave_eye_stage
 	VkFormat format; //!< The input's format, so the copy is a same-format box copy.
 };
 
+#ifdef XRT_OS_ANDROID
+//! Most frames the Android weave engine records ahead of the GPU (see comp_multi_weave_android_frame).
+#define COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES 3
+
+/*!
+ * One in-flight frame of the Android weave engine (XR_DXR_weave on the service
+ * path). Everything here is reused by the NEXT submit that lands on this slot,
+ * so it is waited (@ref fence) before that submit records anything. Resources
+ * shared by every slot (input / overlay / output / scratch images) are
+ * serialised on the GPU by the v20 contract itself: the caller's acquire fence
+ * for frame N+1 covers its read of frame N's woven output, which it can only
+ * start once frame N's release fence has signalled.
+ */
+struct comp_multi_weave_android_frame
+{
+	VkCommandBuffer cmd;
+	//! Post-weave half of the split submission (self-submitting DP
+	//! ordering fix): lets the pre-weave batch be flushed BEFORE process_atlas.
+	VkCommandBuffer cmd_post;
+	VkFence fence;
+	bool fence_pending; //!< submitted with @ref fence and not yet waited on the CPU
+
+	//! @name XR_DXR_weave v20 sync_file chain (created on first use per slot)
+	//! @{
+	VkSemaphore sync_acquire_sem; //!< temporary SYNC_FD import target
+	VkSemaphore sync_pre_sem;     //!< runtime pre-weave batch -> self-submitting DP
+	VkSemaphore sync_dp_sem;      //!< self-submitting DP -> runtime post-weave batch
+	VkSemaphore sync_release_sem; //!< exportable SYNC_FD, signalled by the final batch
+
+	//! @}
+};
+#endif
+
 struct multi_compositor
 {
 	struct xrt_compositor_native base;
@@ -849,11 +882,16 @@ struct multi_compositor
 		bool display_mode_requested;
 		bool engine_failed; //!< One-shot: don't retry a hopeless bring-up every frame.
 		VkCommandPool cmd_pool;
-		VkCommandBuffer cmd;
-		//! Post-weave half of the split submission (self-submitting DP
-		//! ordering fix): lets the pre-weave batch be flushed BEFORE process_atlas.
-		VkCommandBuffer cmd_post;
-		VkFence fence;
+		/*!
+		 * Per-frame recording state, used round-robin (@ref frame_next). A
+		 * v20 submit returns before its weave completes, so the next submit
+		 * records into the NEXT slot and only waits the fence of the submit
+		 * @ref frame_count back — not the one just made. One slot (or any
+		 * caller that completes synchronously) is the pre-ring behaviour.
+		 */
+		struct comp_multi_weave_android_frame frames[COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES];
+		uint32_t frame_count;     //!< Slots in use (1..MAX_FRAMES), set at engine bring-up.
+		uint32_t frame_next;      //!< Slot the next submit records into.
 		VkRenderPass render_pass; //!< Output fb's pass (DP-compatible, RGBA8).
 		struct xrt_display_processor *dp;
 
@@ -1056,15 +1094,10 @@ struct multi_compositor
 		bool sync_want_release;
 		bool sync_have_release; //!< sync_release_fd was produced by the last submit
 		int sync_release_fd;
-		bool fence_pending; //!< the last submit returned without a CPU wait on @c fence
 		bool sync_sems_tried;
 		bool sync_sems_ok;
-		bool sync_dirty;              //!< a semaphore may hold a stale signal/payload: recreate before reuse
-		uint8_t sync_last_mode;       //!< last logged decision (WARN on change only)
-		VkSemaphore sync_acquire_sem; //!< temporary SYNC_FD import target
-		VkSemaphore sync_pre_sem;     //!< runtime pre-weave batch -> self-submitting DP
-		VkSemaphore sync_dp_sem;      //!< self-submitting DP -> runtime post-weave batch
-		VkSemaphore sync_release_sem; //!< exportable SYNC_FD, signalled by the final batch
+		bool sync_dirty;        //!< a semaphore may hold a stale signal/payload: recreate before reuse
+		uint8_t sync_last_mode; //!< last logged decision (WARN on change only)
 		//! @}
 
 		//! @name Arch-C weave satellite (#1277 P0) — service-presented weave
