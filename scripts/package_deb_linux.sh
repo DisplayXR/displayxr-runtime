@@ -61,7 +61,7 @@
 #       it runs the displayxr-cli beside it)
 #   /usr/bin/displayxr-dashboard -> ../lib/displayxr/bin/displayxr-dashboard
 #   /usr/share/applications/displayxr-dashboard.desktop
-#   /usr/share/icons/hicolor/256x256/apps/displayxr-dashboard.png
+#   /usr/share/icons/hicolor/<N>x<N>/apps/displayxr-dashboard.png (16..512)
 #       (scripts/linux/dashboard/; the binary comes from
 #       resolve_dashboard_bin.sh — CI's DashboardLinux artifact)
 #
@@ -317,12 +317,16 @@ install -m 0644 "$VKLAYER_SO"  "$STAGE/usr/lib/displayxr/lib/libVkLayer_DXR_queu
 if [ -n "$DASHBOARD_BIN" ]; then
     install -m 0755 "$DASHBOARD_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-dashboard"
     ln -s ../lib/displayxr/bin/displayxr-dashboard "$STAGE/usr/bin/displayxr-dashboard"
-    mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
+    mkdir -p "$STAGE/usr/share/applications"
     sed 's|@DASHBOARD_BIN@|/usr/lib/displayxr/bin/displayxr-dashboard|g' \
         "$DASH_SRC/displayxr-dashboard.desktop.in" >"$STAGE/usr/share/applications/displayxr-dashboard.desktop"
     chmod 0644 "$STAGE/usr/share/applications/displayxr-dashboard.desktop"
-    install -m 0644 "$DASH_SRC/displayxr-dashboard.png" \
-        "$STAGE/usr/share/icons/hicolor/256x256/apps/displayxr-dashboard.png"
+    # Every hicolor size the icon is drawn at (16..512), so menus and docks
+    # never upscale or downscale one bitmap.
+    for icon in "$DASH_SRC"/hicolor/*/apps/displayxr-dashboard.png; do
+        size_dir="$(basename "$(dirname "$(dirname "$icon")")")"
+        install -D -m 0644 "$icon" "$STAGE/usr/share/icons/hicolor/$size_dir/apps/displayxr-dashboard.png"
+    done
 fi
 # PATH entry — relative symlink so it stays valid regardless of install root.
 ln -s ../lib/displayxr/bin/displayxr-cli "$STAGE/usr/bin/displayxr-cli"

@@ -221,9 +221,15 @@ FunctionEnd
 ; Interface Settings
 
 !define MUI_ABORTWARNING
-; White icon so the installer .exe is visible in dark mode Explorer/taskbar
+; Brand v3 artwork: the app icon for the installer .exe, its desaturated twin
+; for the uninstaller, a 150x57 header and a 164x314 welcome/finish panel.
 !define MUI_ICON "${SOURCE_DIR}\assets\displayxr_app.ico"
-!define MUI_UNICON "${SOURCE_DIR}\assets\displayxr_app.ico"
+!define MUI_UNICON "${SOURCE_DIR}\assets\displayxr_app_uninstall.ico"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "${SOURCE_DIR}\assets\nsis_header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${SOURCE_DIR}\assets\nsis_welcome.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${SOURCE_DIR}\assets\nsis_welcome.bmp"
 
 ;--------------------------------
 ; Pages

@@ -21,9 +21,9 @@ import org.freedesktop.monado.auxiliary.UiProvider
 class MonadoOpenXrUiProvider @Inject constructor(@ApplicationContext val context: Context) :
     UiProvider {
 
-    /** Gets a drawable for use in a notification, for the runtime/Monado-incorporating target. */
+    /** The white status-bar glyph for the runtime notification (DisplayXR brand v3). */
     override fun getNotificationIcon(): Icon? =
-        Icon.createWithResource(context, R.drawable.ic_displayxr_fg)
+        Icon.createWithResource(context, R.drawable.ic_stat_displayxr)
 
     /** Make a {@code PendingIntent} to launch the diagnostics dashboard (#558). */
     override fun makeAboutActivityPendingIntent(): PendingIntent {

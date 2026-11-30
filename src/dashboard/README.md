@@ -551,7 +551,7 @@ dotnet publish src/dashboard/DisplayXR.Dashboard/DisplayXR.Dashboard.csproj -c R
   (`installer/macos/entitlements/dotnet-app.entitlements`); without it the app dies at start
   ("Failed to create CoreCLR, HRESULT: 0x80070008").
 - `Info.plist`: `com.displayxr.dashboard`, `LSMinimumSystemVersion` 13.0 (the `.pkg`'s floor), the
-  icon from `scripts/linux/dashboard/displayxr-dashboard.png`. Launched from Finder / Launchpad as the
+  icon from `installer/macos/DisplayXRDashboard.icns`. Launched from Finder / Launchpad as the
   user, so it is never elevated.
 - **The CLI**: the bundle carries none. The Dashboard runs
   `/Library/Application Support/DisplayXR/bin/displayxr-cli`, the copy beside the service (the only

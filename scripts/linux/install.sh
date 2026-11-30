@@ -14,7 +14,7 @@
 #     GNOME Shell extension -> $XDG_DATA_HOME/gnome-shell/extensions/window-geometry@displayxr.org
 #                              and enabled for this user (unless they disabled it)
 #     Dashboard menu entry  -> $XDG_DATA_HOME/applications/displayxr-dashboard.desktop
-#                              + icons/hicolor/256x256/apps/displayxr-dashboard.png
+#                              + icons/hicolor/<N>x<N>/apps/displayxr-dashboard.png
 #
 #   sudo ./install.sh --system
 #     runtime + plug-in     -> /usr/local/{bin,lib}
@@ -27,7 +27,7 @@
 #     GNOME Shell extension -> /usr/local/share/gnome-shell/extensions/window-geometry@displayxr.org
 #                              + /etc/xdg/autostart entry enabling it once per user at login
 #     Dashboard menu entry  -> /usr/local/share/applications/displayxr-dashboard.desktop
-#                              + /usr/local/share/icons/hicolor/256x256/apps/displayxr-dashboard.png
+#                              + /usr/local/share/icons/hicolor/<N>x<N>/apps/displayxr-dashboard.png
 #
 # The DisplayProcessors directory is a SHARED discovery root: a vendor plug-in
 # installer (e.g. Leia SR) drops its own .so + <probe-order>-<id>.json next to
@@ -283,10 +283,21 @@ fi
 # --- DisplayXR Dashboard: applications-menu entry ----------------------------
 # The binary went in with bin/ above, beside the displayxr-cli it runs.
 if [ -x "$PREFIX/bin/displayxr-dashboard" ] && [ -f "$HERE/share/applications/displayxr-dashboard.desktop.in" ]; then
-    mkdir -p "$SHARE_ROOT/applications" "$SHARE_ROOT/icons/hicolor/256x256/apps"
+    mkdir -p "$SHARE_ROOT/applications"
     sed "s|@DASHBOARD_BIN@|$PREFIX/bin/displayxr-dashboard|g" \
         "$HERE/share/applications/displayxr-dashboard.desktop.in" >"$SHARE_ROOT/applications/displayxr-dashboard.desktop"
-    cp "$HERE/share/icons/displayxr-dashboard.png" "$SHARE_ROOT/icons/hicolor/256x256/apps/displayxr-dashboard.png"
+    # Every hicolor size shipped (16..512); the single 256 px file is the
+    # fallback for a tarball that carries no hicolor tree.
+    if [ -d "$HERE/share/icons/hicolor" ]; then
+        for icon in "$HERE"/share/icons/hicolor/*/apps/displayxr-dashboard.png; do
+            size_dir="$(basename "$(dirname "$(dirname "$icon")")")"
+            mkdir -p "$SHARE_ROOT/icons/hicolor/$size_dir/apps"
+            cp "$icon" "$SHARE_ROOT/icons/hicolor/$size_dir/apps/displayxr-dashboard.png"
+        done
+    else
+        mkdir -p "$SHARE_ROOT/icons/hicolor/256x256/apps"
+        cp "$HERE/share/icons/displayxr-dashboard.png" "$SHARE_ROOT/icons/hicolor/256x256/apps/displayxr-dashboard.png"
+    fi
     echo "==> DisplayXR Dashboard: $SHARE_ROOT/applications/displayxr-dashboard.desktop"
 fi
 
