@@ -246,7 +246,7 @@ def main():
     ap.add_argument("--period-ms", type=int, help="how long A and B are each shown (3000; 250 with --sweep)")
     ap.add_argument("--sweep", type=float, nargs="?", const=4.0, default=0, metavar="SECONDS",
                     help="record while the camera is moved by hand (default 4 s: one pass right, one back)")
-    ap.add_argument("--sweep-fps", type=float, default=15.0, help="frames per second kept in a sweep")
+    ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
     ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
     ap.add_argument("--panel-mm", default="344.2x193.6", help="panel width x height (mm), for camera positions")

@@ -10,7 +10,7 @@ its own crosstalk per lens. Where the camera was in each window comes from the p
 themselves: the corner markers give the pose of each lens relative to the screen
 (solvePnP), so nobody has to place the camera anywhere exact.
 
-    python sweep.py DIR [--fps 15] [--window-s 0.5] [--panel-mm 344.2x193.6]
+    python sweep.py DIR [--fps 30] [--window-s 0.5] [--panel-mm 344.2x193.6]
     python sweep.py --selftest          a simulated camera on a known path must read back
 
 Output: DIR/sweep_report.json and DIR/sweep.png (crosstalk against camera position and
@@ -154,7 +154,7 @@ def frame_records(path, panel_mm, squeeze=SQUEEZE):
 
 
 # ------------------------------------------------------------------ the sweep
-def analyse_sweep(dirpath, fps=15.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0, squeeze=SQUEEZE, log=print):
+def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0, squeeze=SQUEEZE, log=print):
     frames = sorted(glob.glob(os.path.join(dirpath, "cam_*.png")) + glob.glob(os.path.join(dirpath, "cam_*.jpg")))
     if not frames:
         return {"error": f"no cam_* frames in {dirpath}"}
@@ -352,7 +352,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description="Weave QA sweep analysis")
     ap.add_argument("dir", nargs="?")
-    ap.add_argument("--fps", type=float, default=15.0)
+    ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--window-s", type=float, default=0.5)
     ap.add_argument("--panel-mm", default="344.2x193.6")
     ap.add_argument("--squeeze", type=float, default=SQUEEZE, help="x stretch to square pixels (2: SBS halves)")
