@@ -118,8 +118,10 @@
 !include "FileFunc.nsh"
 
 ; Slots in the component list. More listed items than slots: the ticked ones
-; are kept and the page says how many are not shown.
-!define DXR_CAT_SLOTS 8
+; are kept and the page says how many are not shown. 16 since the five demo
+; apps joined the catalog (12 items besides the runtime); each slot is one
+; empty hidden section, a Var and a description line below, kept in step.
+!define DXR_CAT_SLOTS 16
 
 ; #2841: the longest time a dxr-get call may print NOTHING before it is
 ; stopped (nsExec /TIMEOUT counts time since the last output line). dxr-get
@@ -195,6 +197,14 @@ Var DxrCatDesc5
 Var DxrCatDesc6
 Var DxrCatDesc7
 Var DxrCatDesc8
+Var DxrCatDesc9
+Var DxrCatDesc10
+Var DxrCatDesc11
+Var DxrCatDesc12
+Var DxrCatDesc13
+Var DxrCatDesc14
+Var DxrCatDesc15
+Var DxrCatDesc16
 !endif
 
 ;--------------------------------
@@ -232,6 +242,22 @@ Var DxrCatDesc8
 	SectionEnd
 	Section /o "" DxrCatSlot8
 	SectionEnd
+	Section /o "" DxrCatSlot9
+	SectionEnd
+	Section /o "" DxrCatSlot10
+	SectionEnd
+	Section /o "" DxrCatSlot11
+	SectionEnd
+	Section /o "" DxrCatSlot12
+	SectionEnd
+	Section /o "" DxrCatSlot13
+	SectionEnd
+	Section /o "" DxrCatSlot14
+	SectionEnd
+	Section /o "" DxrCatSlot15
+	SectionEnd
+	Section /o "" DxrCatSlot16
+	SectionEnd
 
 	; Runs after the runtime section (dxr-get, the registry Version value and
 	; the service are in place) and before the conversion-models section, which
@@ -252,6 +278,14 @@ Var DxrCatDesc8
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot6} "$DxrCatDesc6"
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot7} "$DxrCatDesc7"
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot8} "$DxrCatDesc8"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot9} "$DxrCatDesc9"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot10} "$DxrCatDesc10"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot11} "$DxrCatDesc11"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot12} "$DxrCatDesc12"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot13} "$DxrCatDesc13"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot14} "$DxrCatDesc14"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot15} "$DxrCatDesc15"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot16} "$DxrCatDesc16"
 !endif
 !macroend
 
@@ -408,6 +442,14 @@ Function DxrCatPopulate
 	ReadINIStr $DxrCatDesc6 "$DxrCatIni" "item6" "desc"
 	ReadINIStr $DxrCatDesc7 "$DxrCatIni" "item7" "desc"
 	ReadINIStr $DxrCatDesc8 "$DxrCatIni" "item8" "desc"
+	ReadINIStr $DxrCatDesc9 "$DxrCatIni" "item9" "desc"
+	ReadINIStr $DxrCatDesc10 "$DxrCatIni" "item10" "desc"
+	ReadINIStr $DxrCatDesc11 "$DxrCatIni" "item11" "desc"
+	ReadINIStr $DxrCatDesc12 "$DxrCatIni" "item12" "desc"
+	ReadINIStr $DxrCatDesc13 "$DxrCatIni" "item13" "desc"
+	ReadINIStr $DxrCatDesc14 "$DxrCatIni" "item14" "desc"
+	ReadINIStr $DxrCatDesc15 "$DxrCatIni" "item15" "desc"
+	ReadINIStr $DxrCatDesc16 "$DxrCatIni" "item16" "desc"
 	ClearErrors
 FunctionEnd
 

@@ -273,8 +273,15 @@ installer:
 ## 2. The bundle (`displayxr-installer`)
 
 Today `DisplayXRBundle-*.exe` embeds every child installer and runs them in order: runtime,
-shell, MCP tools, Leia SR plug-in, open conversion provider, five demos
-(`installer/windows/DisplayXRBundleInstaller.nsi`, `scripts/build-bundle.bat`).
+shell, MCP tools, Leia SR plug-in, open conversion provider, three demos
+(`installer/windows/DisplayXRBundleInstaller.nsi`, `scripts/build-bundle.bat`). The other two
+demos, DXR Avatar and DXR EarthView, are offered unticked and are **not embedded**: ticking one
+makes the bundle run the installed runtime's `dxr-get install <id> --yes --no-runtime
+--no-start-service` after the runtime child, so the download, its hash and Authenticode checks
+and the silent install are `dxr-get`'s, as for every other catalog item (one engine, no second
+downloader in the bundle). Without a connection the bundle says so, records the demo as not
+installed, and finishes. An Avatar or EarthView that is already installed shows ticked and is
+brought to the catalog's version the same way; unticking it removes it, as before.
 
 ### Already needed, independent of the rest
 
@@ -292,9 +299,14 @@ Prepared on the branch `feat/catalog-driven-bundle` of that repository.
 | `DisplayXRBundle-<v>.exe` (default) | the runtime installer, the shell, MCP tools, the demos | needed for the catalog components; without it they are skipped and reported |
 | `DisplayXRBundle-<v>-offline.exe` | everything the bundle embeds today, plus the providers a deployment asks for | none |
 
-The demos stay embedded in both for now: they are first-party, not vendor providers, and
-they are not in the catalog. The shell is described in schema 2 (section 4); whether the
-online bundle keeps embedding it is one of the open decisions listed there.
+All five demos are catalog items (schema 2, class `app`: `splat-viewer`, `model-viewer`,
+`media-player`, `avatar`, `earthview`; each is also reachable by its `versions.json` field
+name). That is what lets the Dashboard's Apps group, `displayxr-cli catalog install` and the
+runtime installer's component page offer them, and what the bundle's download-on-tick uses
+for Avatar and EarthView. Splat Viewer, Model Viewer and Media Player stay embedded in both
+outputs and ticked; the offline output keeps embedding Avatar and EarthView, unticked. The
+shell is described in schema 2 (section 4); whether the online bundle keeps embedding it is
+one of the open decisions listed there.
 
 ### Change list
 

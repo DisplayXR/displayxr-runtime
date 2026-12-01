@@ -11,7 +11,7 @@
 # compatibility, detection or sizes: those are dxr-get's answers, copied.
 #
 #   catalog_plan.ps1 -DxrGet <dxr-get.exe> -Out <file.ini> -RuntimeVersion X.Y.Z
-#                    [-AssumeAbi class=N,class=N] [-Slots 8] [-Select <list>]
+#                    [-AssumeAbi class=N,class=N] [-Slots 16] [-Select <list>]
 #                    [-Catalog <url|file>]
 #
 # The one call (docs/specs/runtime/dxr-get.md, "list" and "The runtime installer"):
@@ -56,7 +56,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$RuntimeVersion = "",
     [string]$AssumeAbi = "",
-    [int]$Slots = 8,
+    [int]$Slots = 16,
     [string]$Select = "",
     [string]$Catalog = ""
 )
