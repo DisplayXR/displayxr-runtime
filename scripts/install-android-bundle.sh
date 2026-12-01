@@ -11,8 +11,11 @@
 #   install-android-bundle.sh fetches them first, then calls the above
 #
 # Usage:
-#   ./scripts/install-android-bundle.sh                 # runtime + all demos
+#   ./scripts/install-android-bundle.sh                 # runtime + the default demos
 #   ./scripts/install-android-bundle.sh --with-browser  # + DisplayXR Browser
+#   ./scripts/install-android-bundle.sh --with-avatar --with-earthview
+#                                                       # + the optional demos
+#   ./scripts/install-android-bundle.sh --with-all      # all of the above
 #   ./scripts/install-android-bundle.sh --neutral       # vendor-neutral runtime
 #   ./scripts/install-android-bundle.sh --force-reinstall
 #   ./scripts/install-android-bundle.sh --list          # show what WOULD install
@@ -25,6 +28,13 @@
 # browser drift apart, and a mismatched pair blacks out all 3D in the browser
 # while every other app keeps working (runtime#1302). Generate the list; never
 # retype it.
+#
+# Opt-in components (not installed unless named): the browser, DXR Avatar and
+# DXR EarthView (David, 2026-11-30: the two demos stay available but are not
+# installed by default). Same set, same rule as the Android installer app's
+# Catalog.kt `optIn` (displayxr-installer android-installer/), which mirrors
+# this table: change both together. --links lists every component, opt-in or
+# not, because it is a list someone picks from.
 #
 # --force-reinstall UNINSTALLS first, which WIPES APP DATA — including
 # EarthView's saved Google Maps API key. Without it, installs are `adb
@@ -39,15 +49,19 @@ set -euo pipefail
 
 REPO_RUNTIME=DisplayXR/displayxr-runtime
 REF="${DXR_REF:-main}"
-WITH_BROWSER=0; VARIANT=Leia; FORCE=(); LIST_ONLY=0; LINKS_ONLY=0
+WITH_BROWSER=0; WITH_AVATAR=0; WITH_EARTHVIEW=0
+VARIANT=Leia; FORCE=(); LIST_ONLY=0; LINKS_ONLY=0
 for a in "$@"; do
   case "$a" in
     --with-browser)    WITH_BROWSER=1 ;;
+    --with-avatar)     WITH_AVATAR=1 ;;
+    --with-earthview)  WITH_EARTHVIEW=1 ;;
+    --with-all)        WITH_BROWSER=1; WITH_AVATAR=1; WITH_EARTHVIEW=1 ;;
     --neutral)         VARIANT=neutral ;;
     --force-reinstall) FORCE=(--force-reinstall) ;;
     --list)            LIST_ONLY=1 ;;
-    --links)           LINKS_ONLY=1; WITH_BROWSER=1 ;;
-    -h|--help)         sed -n '2,30p' "$0"; exit 0 ;;
+    --links)           LINKS_ONLY=1; WITH_BROWSER=1; WITH_AVATAR=1; WITH_EARTHVIEW=1 ;;
+    -h|--help)         sed -n '2,46p' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -84,10 +98,11 @@ COMPONENTS=(
   "modelviewer|DisplayXR/displayxr-demo-modelviewer|modelviewer_demo"
   "mediaplayer|DisplayXR/displayxr-demo-mediaplayer|mediaplayer_demo"
   "gaussiansplat|DisplayXR/displayxr-demo-gaussiansplat|gauss_demo"
-  "earthview|DisplayXR/displayxr-demo-earthview|earthview_demo"
-  "avatar|DisplayXR/displayxr-demo-avatar|avatar_demo"
 )
-[ "$WITH_BROWSER" = 1 ] && COMPONENTS+=("browser|DisplayXR/displayxr-browser|browser")
+# Opt-in (see the header).
+[ "$WITH_EARTHVIEW" = 1 ] && COMPONENTS+=("earthview|DisplayXR/displayxr-demo-earthview|earthview_demo")
+[ "$WITH_AVATAR" = 1 ]    && COMPONENTS+=("avatar|DisplayXR/displayxr-demo-avatar|avatar_demo")
+[ "$WITH_BROWSER" = 1 ]   && COMPONENTS+=("browser|DisplayXR/displayxr-browser|browser")
 
 for c in "${COMPONENTS[@]}"; do
   IFS='|' read -r NAME REPO FIELD <<< "$c"
