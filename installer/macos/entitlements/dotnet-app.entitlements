@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<!--
-	DisplayXR Dashboard.app (src/dashboard, Avalonia / .NET 10), signed with
+	DXR Dashboard.app (src/dashboard, Avalonia / .NET 10), signed with
 	the hardened runtime on Developer ID builds.
 
 	allow-jit: CoreCLR compiles managed code at run time into MAP_JIT memory.

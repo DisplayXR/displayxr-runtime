@@ -87,7 +87,7 @@ public class CliResolutionTests
     {
         // The .app in /Applications has no CLI beside it: the .pkg's runtime bin comes next, the
         // service's own directory (the one it admits a status reader from), then the /usr/local/bin link.
-        const string beside = "/Applications/DisplayXR Dashboard.app/Contents/MacOS/";
+        const string beside = "/Applications/DXR Dashboard.app/Contents/MacOS/";
         const string pkg = "/Library/Application Support/DisplayXR/bin/displayxr-cli";
         Assert.Equal(pkg, CliProcessSource.Resolve(false, null, beside, "/Users/u",
             Only(pkg, "/usr/local/bin/displayxr-cli"), macos: true));

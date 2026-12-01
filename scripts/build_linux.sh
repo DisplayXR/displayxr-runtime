@@ -222,7 +222,7 @@ cat > "$PLUGIN_DIR/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimDisplay.so",
@@ -248,7 +248,7 @@ if [ -n "$SIMINPUT_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimInput.so",
@@ -271,7 +271,7 @@ if [ -n "$SIMSTYLUS_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-stylus",
-        "display_name": "DisplayXR Sim Stylus",
+        "display_name": "DXR Sim Stylus",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimStylus.so",
@@ -291,7 +291,7 @@ if [ -n "$SIMTRACK_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-tracking",
-        "display_name": "DisplayXR Sim Tracking",
+        "display_name": "DXR Sim Tracking",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimTracking.so",
@@ -312,7 +312,7 @@ if [ -n "$GAMEPAD_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "gamepad",
-        "display_name": "DisplayXR Gamepad",
+        "display_name": "DXR Gamepad",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-Gamepad.so",
@@ -343,7 +343,7 @@ if [ -n "$SIMCONV_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimConversion.so",

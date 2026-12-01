@@ -297,7 +297,7 @@ class Schema2OnlyComponents(unittest.TestCase):
         # thing it requires (Dashboard rows, the installer's component page, `dxr-get`).
         # Ids, aliases, registry keys and a detect rule's `note` are not shown and stay.
         item = self.items["leia-conversion"]
-        self.assertEqual(item["name"], "Leia conversion")
+        self.assertEqual(item["name"], "DXR Leia Conversion")
         self.assertEqual(item["summary"], "2D-to-3D conversion from the display maker.")
         self.assertEqual(item["requires"][1]["name"], "Leia conversion runtime")
         self.assertEqual((item["id"], item["registered_id"], item["aliases"]),
@@ -566,7 +566,7 @@ def builder_item(**over) -> dict:
         "id": "open-conversion-model-builder",
         "class": "model_builder",
         "registered_id": "open-model-builder",
-        "name": "Model builder",
+        "name": "DXR Model Builder (research preview)",
         "publisher": "displayxr",
         "version": "1.0.0",
         "research": True,

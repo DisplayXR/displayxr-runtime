@@ -171,7 +171,7 @@ if [ -n "$SIMDISPLAY_PLUGIN" ] && [ -f "$SIMDISPLAY_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-SimDisplay.dylib",
@@ -203,7 +203,7 @@ if [ -n "$SIMINPUT_PLUGIN" ] && [ -f "$SIMINPUT_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-SimInput.dylib",
@@ -226,7 +226,7 @@ if [ -n "$SIMSTYLUS_PLUGIN" ] && [ -f "$SIMSTYLUS_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-stylus",
-        "display_name": "DisplayXR Sim Stylus",
+        "display_name": "DXR Sim Stylus",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-SimStylus.dylib",
@@ -249,7 +249,7 @@ if [ -n "$SIMTRACK_PLUGIN" ] && [ -f "$SIMTRACK_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-tracking",
-        "display_name": "DisplayXR Sim Tracking",
+        "display_name": "DXR Sim Tracking",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-SimTracking.dylib",
@@ -273,7 +273,7 @@ if [ -n "$GAMEPAD_PLUGIN" ] && [ -f "$GAMEPAD_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "gamepad",
-        "display_name": "DisplayXR Gamepad",
+        "display_name": "DXR Gamepad",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-Gamepad.dylib",
@@ -304,7 +304,7 @@ if [ -n "$SIMCONV_PLUGIN" ] && [ -f "$SIMCONV_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PKG_DIR/lib/displayxr/plugins/DisplayXR-SimConversion.dylib",
@@ -500,8 +500,8 @@ if [ "$SERVICE_MODE" = "ON" ] && [ -n "$TRACKHOST_BIN" ]; then
 fi
 
 # displayxr-cli ships in the .pkg too: on macOS it is the only installed way to
-# run selftest / status and to calibrate a camera, and the DisplayXR Dashboard
-# (/Applications/DisplayXR Dashboard.app, added by installer/macos/build_installer.sh)
+# run selftest / status and to calibrate a camera, and the DXR Dashboard
+# (/Applications/DXR Dashboard.app, added by installer/macos/build_installer.sh)
 # runs this installed copy, the one beside the service.
 # It links the same bundled Vulkan loader + cJSON as the service, and runs the
 # runtime headless in-process, so it needs the same rpath. Service or not.

@@ -265,7 +265,7 @@ resolve_sibling_exe(const wchar_t *name, wchar_t *out, size_t cap)
 	return true;
 }
 
-//! Resolve the DisplayXR Dashboard (Avalonia, src/dashboard/) beside the
+//! Resolve the DXR Dashboard (Avalonia, src/dashboard/) beside the
 //! service. False when it is not installed — a package built without dotnet
 //! has no dashboard.
 static bool
@@ -377,13 +377,13 @@ show_context_menu(HWND hwnd)
 	// Main menu
 	HMENU menu = CreatePopupMenu();
 
-	// DisplayXR Dashboard — top-level entry, shown only when it is installed
+	// DXR Dashboard — top-level entry, shown only when it is installed
 	// alongside the service. It's a runtime-level diagnostic, not a
 	// workspace-app action, so it lives on the always-on service tray rather
 	// than a workspace controller's submenu.
 	wchar_t dashboard_path[MAX_PATH];
 	if (resolve_dashboard_exe(dashboard_path, ARRAYSIZE(dashboard_path))) {
-		AppendMenuW(menu, MF_STRING, IDM_DASHBOARD, L"DisplayXR Dashboard");
+		AppendMenuW(menu, MF_STRING, IDM_DASHBOARD, L"DXR Dashboard");
 		AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 	}
 
@@ -1279,7 +1279,7 @@ tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		case IDM_WORKSPACE_AUTO: set_workspace_mode(SERVICE_CHILD_AUTO); break;
 		case IDM_WORKSPACE_DISABLE: set_workspace_mode(SERVICE_CHILD_DISABLE); break;
 
-		// Open the DisplayXR Dashboard
+		// Open the DXR Dashboard
 		case IDM_DASHBOARD: launch_dashboard(); break;
 		case IDM_PLATFORM_REMEDY: open_platform_remedy(); break;
 

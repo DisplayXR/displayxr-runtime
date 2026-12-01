@@ -455,7 +455,7 @@ static struct xrt_plugin_iface g_sim_display_iface = {
     .reserved_0 = 0,
 
     .id = "sim-display",
-    .display_name = "DisplayXR Sim Display",
+    .display_name = "DXR Sim Display",
     .vendor = "DisplayXR",
     .version = NULL, /* matches the runtime's release tag at install time */
 

@@ -39,7 +39,7 @@ name: Build Linux
 # supported-release list changes); the LinuxPackaging aggregator below carries
 # the stable required context "Linux Packaging" on their behalf.
 #
-# DashboardLinux job: tests + publishes the DisplayXR Dashboard (src/dashboard,
+# DashboardLinux job: tests + publishes the DXR Dashboard (src/dashboard,
 # Avalonia / .NET 10) as a self-contained linux-x64 single file, ONCE; Deb and
 # Package download that artifact so the .deb and the tarball ship the same bits.
 
@@ -137,7 +137,7 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./scripts/build_linux.sh --apps
 
-  # The DisplayXR Dashboard for Linux (src/dashboard/README.md): xunit tests on
+  # The DXR Dashboard for Linux (src/dashboard/README.md): xunit tests on
   # Linux, then `dotnet publish` linux-x64, self-contained single file (no .NET
   # runtime on the target, InvariantGlobalization = no ICU, the Skia / HarfBuzz
   # natives inside the bundle). Built on the host runner, not in the 22.04

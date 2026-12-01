@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build "DisplayXR Dashboard.app" (src/dashboard, Avalonia / .NET 10, ADR-051)
+# Build "DXR Dashboard.app" (src/dashboard, Avalonia / .NET 10, ADR-051)
 # for the macOS runtime .pkg, which installs it into /Applications.
 #
 # Usage: create_dashboard_app.sh <out-dir> <version>
-#   Writes <out-dir>/DisplayXR Dashboard.app and prints its path on stdout.
+#   Writes <out-dir>/DXR Dashboard.app and prints its path on stdout.
 #
 #   DXR_DASHBOARD_APP=<path.app>  a prebuilt bundle (copied as is)
 #   otherwise                     `dotnet publish` it when the .NET 10 SDK is on PATH
@@ -33,7 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="${1:?usage: $0 <out-dir> <version>}"
 VERSION="${2:?usage: $0 <out-dir> <version>}"
-APP_NAME="DisplayXR Dashboard"
+APP_NAME="DXR Dashboard"
 APP="$OUT_DIR/$APP_NAME.app"
 # The .pkg's own floor (Distribution.xml <os-version min="13.0"/>).
 MIN_MACOS="13.0"
@@ -43,7 +43,7 @@ missing() {
         echo "error: $1 (DXR_REQUIRE_DASHBOARD=1)" >&2
         exit 1
     fi
-    echo "WARN: $1 — the .pkg ships WITHOUT the DisplayXR Dashboard." >&2
+    echo "WARN: $1 — the .pkg ships WITHOUT the DXR Dashboard." >&2
     exit 0
 }
 

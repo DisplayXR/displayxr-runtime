@@ -32,7 +32,7 @@
 #   * VK_LAYER_DXR_queue_lock (#2036) is not installed: its manifest must sit
 #     in /usr/share/vulkan/explicit_layer.d with an absolute library_path to the
 #     installed .so, and `displayxr-cli info` must report it reachable;
-#   * the DisplayXR Dashboard is missing (binary, PATH symlink, menu entry,
+#   * the DXR Dashboard is missing (binary, PATH symlink, menu entry,
 #     icon) or `displayxr-dashboard --version` fails: the self-contained .NET
 #     host must start on the release with no .NET runtime, no ICU and no display
 #     server (`--version` exits before any window is created).
@@ -252,7 +252,7 @@ EOF
     rm -rf "$UPG"
 fi
 
-# --- DisplayXR Dashboard ------------------------------------------------------
+# --- DXR Dashboard ------------------------------------------------------
 echo "=== displayxr-dashboard: payload + --version (no display server)"
 DASH=/usr/lib/displayxr/bin/displayxr-dashboard
 [ -x "$DASH" ] || { echo "error: $DASH not installed" >&2; fail=1; }

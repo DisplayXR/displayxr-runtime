@@ -59,7 +59,7 @@ public sealed class MainWindow : Window
 
     public MainWindow(string startPage)
     {
-        Title = "DisplayXR Dashboard";
+        Title = "DXR Dashboard";
         Width = 1280;
         Height = 820;
         MinWidth = 800;
