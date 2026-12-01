@@ -15,6 +15,13 @@
 #                                             meta-bundle (displayxr-installer #781 Phase 3).
 #   COMPONENT_INSTALL_MARKER_MACOS_<name>     Absolute file path that must exist after a
 #                                             successful install on macOS. Empty = skip check.
+#   COMPONENT_INSTALL_MARKER_MACOS_LEGACY_<name>
+#                                             Optional: the SAME component's marker under a
+#                                             name it had before a rename (e.g. a demo .app
+#                                             renamed to "DXR <App>.app"). Either path proves
+#                                             the install, so a pin on a release from before
+#                                             the rename still passes. Test it through
+#                                             component_install_marker, never directly.
 #   COMPONENT_INSTALL_MARKER_WINDOWS_<name>   Registry key whose existence proves a
 #                                             successful install on Windows. Empty = skip check.
 #   COMPONENT_INSTALL_MARKER_LINUX_<name>     Absolute file path that must exist after a
@@ -255,7 +262,8 @@ COMPONENT_REPO_gauss_demo="DisplayXR/displayxr-demo-gaussiansplat"
 COMPONENT_PKG_MACOS_gauss_demo="DisplayXRGaussianSplat-*.pkg"
 COMPONENT_EXE_WINDOWS_gauss_demo="DisplayXRGaussianSplatSetup-*.exe"
 COMPONENT_DEB_LINUX_gauss_demo="displayxr-gaussiansplat_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_gauss_demo="/Applications/Gaussian Splat Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_gauss_demo="/Applications/DXR Splat Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_gauss_demo="/Applications/Gaussian Splat Viewer.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_gauss_demo="HKLM\\Software\\DisplayXR\\Demos\\GaussianSplat"
 COMPONENT_INSTALL_MARKER_LINUX_gauss_demo="/usr/bin/displayxr-gaussiansplat"
 # Pin key defaults to the component name (top-level "gauss_demo" in
@@ -270,12 +278,14 @@ DEMO_COMPONENTS="gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthv
 # --- modelviewer_demo ---
 # glTF 2.0 PBR model viewer demo (displayxr-demo-modelviewer). Dual-platform:
 # its build-macos.yml + Windows CI both attach installers on every v* tag
-# (macOS .pkg since v0.3.0; the macOS app installs to "3D Model Viewer.app").
+# (macOS .pkg since v0.3.0; the macOS app installs to "DXR Model Viewer.app",
+# "3D Model Viewer.app" in releases before the DXR app-name rename).
 COMPONENT_REPO_modelviewer_demo="DisplayXR/displayxr-demo-modelviewer"
 COMPONENT_PKG_MACOS_modelviewer_demo="DisplayXRModelViewer-*.pkg"
 COMPONENT_EXE_WINDOWS_modelviewer_demo="DisplayXRModelViewerSetup-*.exe"
 COMPONENT_DEB_LINUX_modelviewer_demo="displayxr-modelviewer_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_modelviewer_demo="/Applications/3D Model Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_modelviewer_demo="/Applications/DXR Model Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_modelviewer_demo="/Applications/3D Model Viewer.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_modelviewer_demo="HKLM\\Software\\DisplayXR\\Demos\\ModelViewer"
 COMPONENT_INSTALL_MARKER_LINUX_modelviewer_demo="/usr/bin/displayxr-modelviewer"
 
@@ -289,7 +299,8 @@ COMPONENT_REPO_mediaplayer_demo="DisplayXR/displayxr-demo-mediaplayer"
 COMPONENT_PKG_MACOS_mediaplayer_demo="DisplayXRMediaPlayer-*.pkg"
 COMPONENT_EXE_WINDOWS_mediaplayer_demo="DisplayXRMediaPlayerSetup-*.exe"
 COMPONENT_DEB_LINUX_mediaplayer_demo="displayxr-mediaplayer_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_mediaplayer_demo="/Applications/Stereo Media Player.app"
+COMPONENT_INSTALL_MARKER_MACOS_mediaplayer_demo="/Applications/DXR Media Player.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_mediaplayer_demo="/Applications/Stereo Media Player.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_mediaplayer_demo="HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer"
 COMPONENT_INSTALL_MARKER_LINUX_mediaplayer_demo="/usr/bin/displayxr-mediaplayer"
 
@@ -297,13 +308,15 @@ COMPONENT_INSTALL_MARKER_LINUX_mediaplayer_demo="/usr/bin/displayxr-mediaplayer"
 # 3D Avatar demo (displayxr-demo-avatar). See-through avatar over the live
 # screen via the OpenXR extension wire protocol — no vendor SR SDK. Both
 # installers (macOS .pkg + Windows .exe) are built + attached by CI on a v*
-# tag. The macOS app installs to "3D Avatar.app" (note the leading digit and
-# the space — consumers must quote when testing existence).
+# tag. The macOS app installs to "DXR Avatar.app" ("3D Avatar.app" in releases
+# before the DXR app-name rename; note the space — consumers must quote when
+# testing existence).
 COMPONENT_REPO_avatar_demo="DisplayXR/displayxr-demo-avatar"
 COMPONENT_PKG_MACOS_avatar_demo="DisplayXRAvatar-*.pkg"
 COMPONENT_EXE_WINDOWS_avatar_demo="DisplayXRAvatarSetup-*.exe"
 COMPONENT_DEB_LINUX_avatar_demo="displayxr-avatar_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_avatar_demo="/Applications/3D Avatar.app"
+COMPONENT_INSTALL_MARKER_MACOS_avatar_demo="/Applications/DXR Avatar.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_avatar_demo="/Applications/3D Avatar.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_avatar_demo="HKLM\\Software\\DisplayXR\\Demos\\Avatar"
 COMPONENT_INSTALL_MARKER_LINUX_avatar_demo="/usr/bin/displayxr-avatar"
 
@@ -312,12 +325,13 @@ COMPONENT_INSTALL_MARKER_LINUX_avatar_demo="/usr/bin/displayxr-avatar"
 # earthview). Fly the full-scale world camera-style, or double-click a landmark
 # to inspect + orbit it. Both installers (macOS .pkg + Windows .exe) are built +
 # attached by CI on a v* tag. First release v0.1.0. The macOS app installs to
-# "EarthView.app". Needs a user-supplied Google Map Tiles API key at first run.
+# "DXR EarthView.app" ("EarthView.app" before the DXR app-name rename). Needs a user-supplied Google Map Tiles API key at first run.
 COMPONENT_REPO_earthview_demo="DisplayXR/displayxr-demo-earthview"
 COMPONENT_PKG_MACOS_earthview_demo="DisplayXREarthView-*.pkg"
 COMPONENT_EXE_WINDOWS_earthview_demo="DisplayXREarthViewSetup-*.exe"
 COMPONENT_DEB_LINUX_earthview_demo="displayxr-earthview_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_earthview_demo="/Applications/EarthView.app"
+COMPONENT_INSTALL_MARKER_MACOS_earthview_demo="/Applications/DXR EarthView.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_earthview_demo="/Applications/EarthView.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_earthview_demo="HKLM\\Software\\DisplayXR\\Demos\\EarthView"
 COMPONENT_INSTALL_MARKER_LINUX_earthview_demo="/usr/bin/displayxr-earthview"
 
@@ -328,6 +342,24 @@ COMPONENT_INSTALL_MARKER_LINUX_earthview_demo="/usr/bin/displayxr-earthview"
 component_field() {
     local var="COMPONENT_${2}_${1}"
     printf '%s' "${!var-}"
+}
+
+# Helper: the install marker that proves <name> is installed on <platform>.
+#   $1 = component name, $2 = platform (MACOS, WINDOWS, LINUX)
+# Prints the first marker path that exists on disk (the current name, then the
+# pre-rename COMPONENT_INSTALL_MARKER_<platform>_LEGACY_<name>), and returns 0.
+# Returns 1, printing the current marker, when none exists. Returns 0 and
+# prints nothing when the component declares no marker (= skip the check).
+# Filesystem markers only: the Windows registry markers are tested by the .bat.
+component_install_marker() {
+    local primary legacy
+    primary="$(component_field "$1" "INSTALL_MARKER_${2}")"
+    legacy="$(component_field "$1" "INSTALL_MARKER_${2}_LEGACY")"
+    [ -z "$primary" ] && [ -z "$legacy" ] && return 0
+    if [ -n "$primary" ] && [ -e "$primary" ]; then printf '%s' "$primary"; return 0; fi
+    if [ -n "$legacy" ] && [ -e "$legacy" ]; then printf '%s' "$legacy"; return 0; fi
+    printf '%s' "${primary:-$legacy}"
+    return 1
 }
 
 # Helper: choose the ONE Windows installer to run when more than one asset
