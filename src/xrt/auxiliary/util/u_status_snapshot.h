@@ -26,6 +26,8 @@
  * | `DP_DEGRADED`      | warn     | screen |
  * | `DP_STALE`         | critical | screen |
  * | `CLAIM_FORCED`     | info     | screen |
+ * | `DESKTOP_ORIGIN_UNKNOWN` | critical | screen (claimed) |
+ * | `DESKTOP_FROM_COMPOSITOR` | warn | screen (claimed) |
  * | `CONV_CRASH_LOOP`  | critical | system |
  * | `CONV_RESEARCH_MODEL_ENABLED` | warn | system |
  * | `CONV_TASK_UNSERVED` | warn   | system |
@@ -61,6 +63,10 @@ extern "C" {
 #define U_STATUS_W_DP_DEGRADED "DP_DEGRADED"
 #define U_STATUS_W_DP_STALE "DP_STALE"
 #define U_STATUS_W_CLAIM_FORCED "CLAIM_FORCED"
+//! A claimed screen whose desktop position is unknown (no placement source answered).
+#define U_STATUS_W_DESKTOP_ORIGIN_UNKNOWN "DESKTOP_ORIGIN_UNKNOWN"
+//! The desktop rect came from the compositor's layout: the process has no X11 display.
+#define U_STATUS_W_DESKTOP_FROM_COMPOSITOR "DESKTOP_FROM_COMPOSITOR"
 //! ADR-053: a conversion capability is FAILED(crash_loop) — 5 abnormal host exits in 10 min.
 #define U_STATUS_W_CONV_CRASH_LOOP "CONV_CRASH_LOOP"
 //! ADR-053: a task is served by a RESEARCH_ONLY / UNKNOWN-licence model (AllowResearchOnly is on).
@@ -356,6 +362,9 @@ const char *
 u_status_vendor_lens_str(enum xrt_status_vendor_lens l);
 const char *
 u_status_mm_source_str(enum xrt_status_mm_source s);
+//! `enum xrt_status_desktop_source` as serialised: "window_system", "compositor", "unknown".
+const char *
+u_status_desktop_source_str(uint32_t source);
 const char *
 u_status_layout_source_str(uint32_t xrt_screen_info_source);
 const char *

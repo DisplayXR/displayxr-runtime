@@ -69,7 +69,7 @@ add_screen(xrt_status_snapshot &s, uint64_t id, const char *plugin, uint32_t con
 	SET(sc.key, sc.index == 0 ? "AUO-B194-00000000@DISPLAY1" : "AUO-B194-00000000@DISPLAY5");
 	SET(sc.edid.manufacturer, "AUO");
 	SET(sc.edid.product, "B194");
-	sc.desktop = {sc.index == 0 ? 0 : 3840, 0, 3840, 2160, 2.5f};
+	sc.desktop = {sc.index == 0 ? 0 : 3840, 0, 3840, 2160, 2.5f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	sc.native = {3840, 2160, 60000, true, XRT_STATUS_NATIVE_BASIS_DESKTOP, 0, 0};
 	sc.physical = {344, 194, XRT_STATUS_MM_SOURCE_PLUGIN};
 	sc.roles.os_main = sc.index == 0;
@@ -218,7 +218,7 @@ TEST_CASE("status: compositor native rule — scaled GNOME Wayland, current == p
 	// ds1-linux: eDP-1 at 167 %. Mutter: current 2880x1800 == preferred; the
 	// desktop rect is XWayland's logical 3456x2160.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 3456, 2160, 1.6667f};
+	s->screens[0].desktop = {0, 0, 3456, 2160, 1.6667f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2880, 1800, 2880, 1800, 3456, 2160);
 	CHECK(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.basis == XRT_STATUS_NATIVE_BASIS_COMPOSITOR);
@@ -231,7 +231,7 @@ TEST_CASE("status: compositor native rule — scaled GNOME Wayland, current == p
 TEST_CASE("status: compositor native rule — current mode is not the preferred one", "[status][warnings][native]")
 {
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 2304, 1440, 1.0f};
+	s->screens[0].desktop = {0, 0, 2304, 1440, 1.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2304, 1440, 2880, 1800, 2304, 1440);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.width == 2880); // native = the preferred mode
@@ -261,7 +261,7 @@ TEST_CASE("status: no compositor info keeps the desktop-rect rule", "[status][wa
 	CHECK(screen_codes(*s, 0).empty());
 
 	// The same scaled rect with no compositor facts: the old rule fires.
-	s->screens[0].desktop = {0, 0, 3456, 2160, 0.0f};
+	s->screens[0].desktop = {0, 0, 3456, 2160, 0.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2880, 1800, 0, 0, 3456, 2160);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -275,7 +275,7 @@ TEST_CASE("status: macOS backing rule — Retina default mode is native", "[stat
 	// 14" MacBook Pro default: looks like 1512x982 points @2x = 3024x1964
 	// backing on a 3024x1964 panel. The desktop rect is in points.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f};
+	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3024, 1964, 3024, 1964);
 	CHECK(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.basis == XRT_STATUS_NATIVE_BASIS_BACKING);
@@ -290,7 +290,7 @@ TEST_CASE("status: macOS backing rule — More Space scaled mode warns", "[statu
 {
 	// looks like 1800x1169 @2x = 3600x2338 backing, downsampled to the panel.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1800, 1169, 2.0f};
+	s->screens[0].desktop = {0, 0, 1800, 1169, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3600, 2338, 3024, 1964);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -307,7 +307,7 @@ TEST_CASE("status: macOS backing rule — Larger Text scaled mode warns", "[stat
 {
 	// looks like 1280x831 @2x = 2560x1662 backing, upsampled to the panel.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1280, 831, 2.0f};
+	s->screens[0].desktop = {0, 0, 1280, 831, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 2560, 1662, 3024, 1964);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -319,7 +319,7 @@ TEST_CASE("status: macOS backing rule — Larger Text scaled mode warns", "[stat
 TEST_CASE("status: macOS backing rule — unknown panel grid never warns", "[status][warnings][native]")
 {
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f};
+	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3024, 1964, 0, 0);
 	CHECK(s->screens[0].native.width == 0);
 	CHECK(s->screens[0].native.current_width == 3024);
@@ -399,6 +399,49 @@ TEST_CASE("status: CLAIM_FORCED is info on a screen a per-screen preference forc
 		s->screens[0].claim.preferred_source = XRT_STATUS_PREF_SOURCE_ENV;
 		u_status_warnings_derive(s.get());
 		CHECK(screen_codes(*s, 0).empty());
+	}
+}
+
+TEST_CASE("status: a desktop position that is unknown or compositor-read warns, with the fix", "[status][warnings]")
+{
+	// ds1-linux 2026-11-30: the service lost DISPLAY / WAYLAND_DISPLAY and
+	// weaved a panel at x = 3456 as if at (0, 0), with nothing anywhere saying
+	// so. An unknown origin is critical; one read from the compositor is right
+	// but the environment wants fixing. Both name the command.
+	auto s = healthy();
+	s->screens[0].desktop.source = XRT_STATUS_DESKTOP_SOURCE_UNKNOWN;
+	s->screens[1].desktop.source = XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR;
+	u_status_warnings_derive(s.get());
+	REQUIRE(screen_codes(*s, 0) == V{"DESKTOP_ORIGIN_UNKNOWN"});
+	CHECK(s->screens[0].warnings[0].level == XRT_STATUS_LEVEL_CRITICAL);
+	CHECK(std::string(s->screens[0].warnings[0].text)
+	          .find("systemctl --user import-environment DISPLAY "
+	                "WAYLAND_DISPLAY") != std::string::npos);
+	REQUIRE(screen_codes(*s, 1) == V{"DESKTOP_FROM_COMPOSITOR"});
+	CHECK(s->screens[1].warnings[0].level == XRT_STATUS_LEVEL_WARN);
+	CHECK(std::string(s->screens[1].warnings[0].text).find("import-environment DISPLAY WAYLAND_DISPLAY") !=
+	      std::string::npos);
+
+	json_doc_light d(*s);
+	const cJSON *scr = cJSON_GetObjectItem(d.root, "screens");
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetArrayItem(scr, 0), "desktop"), "source")
+	                      ->valuestring) == "unknown");
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetArrayItem(scr, 1), "desktop"), "source")
+	                      ->valuestring) == "compositor");
+
+	SECTION("an unclaimed screen is not the panel: no warning")
+	{
+		s->screens[0].claim.plugin_id[0] = '\0';
+		u_status_warnings_derive(s.get());
+		CHECK(screen_codes(*s, 0).empty());
+	}
+	SECTION("the window system is the normal case")
+	{
+		s->screens[0].desktop.source = XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM;
+		s->screens[1].desktop.source = XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM;
+		u_status_warnings_derive(s.get());
+		CHECK(screen_codes(*s, 0).empty());
+		CHECK(screen_codes(*s, 1).empty());
 	}
 }
 
@@ -798,7 +841,7 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 	                    "mode_3d", "dps", "vendor", "warnings"});
 	CHECK(str(sc, "id") == "0x8c413a2f61152ce7");
 	CHECK(keys(cJSON_GetObjectItem(sc, "edid")) == V{"manufacturer", "product", "serial"});
-	CHECK(keys(cJSON_GetObjectItem(sc, "desktop")) == V{"left", "top", "width", "height", "scale"});
+	CHECK(keys(cJSON_GetObjectItem(sc, "desktop")) == V{"left", "top", "width", "height", "scale", "source"});
 	CHECK(keys(cJSON_GetObjectItem(sc, "native")) == V{"width", "height", "refresh_mhz", "is_native"});
 	CHECK(keys(cJSON_GetObjectItem(sc, "physical_mm")) == V{"width", "height", "source"});
 	CHECK(str(cJSON_GetObjectItem(sc, "physical_mm"), "source") == "plugin");
@@ -1101,7 +1144,8 @@ worst_case()
 		fill_long(sc.device_name, sizeof(sc.device_name));
 		fill_long(sc.friendly_name, sizeof(sc.friendly_name));
 		fill_long(sc.claim.plugin_id, sizeof(sc.claim.plugin_id));
-		sc.desktop = {-2147483647, -2147483647, 4294967295u, 4294967295u, 123.456f};
+		sc.desktop = {-2147483647, -2147483647, 4294967295u,
+		              4294967295u, 123.456f,    XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 		sc.roles = {true, true, true};
 		sc.vendor.present = true;
 		fill_long(sc.vendor.model, sizeof(sc.vendor.model));

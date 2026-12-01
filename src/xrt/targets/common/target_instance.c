@@ -1225,6 +1225,59 @@ resolve_render_adapter_luid(const struct xrt_plugin_display_info *pdi)
  * used to get the primary monitor on Windows, which has no enumeration for
  * the size rules. Callers must build the registry first.
  */
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * The 2026-11-30 incident made loud: the socket-activated `displayxr.service`
+ * user unit inherits the systemd user manager's environment, which had lost
+ * DISPLAY and WAYLAND_DISPLAY. The X11 resolver then had nothing to ask, the
+ * panel origin stayed at the plug-in's (0, 0) for a panel at x = 3456, and the
+ * weave engine painted parallax without depth — with no line anywhere saying
+ * why. The resolver now falls back to the compositor's layout (Mutter
+ * DisplayConfig, aux_os); this says, once, that it had to and how to fix the
+ * environment, and whether the fallback found the panel.
+ */
+static void
+warn_session_display_env_once(bool resolved, const struct os_display_desktop_info *desktop)
+{
+	static bool warned = false;
+	if (warned) {
+		return;
+	}
+	struct os_display_session_env env;
+	os_display_session_env_read(&env);
+	const bool from_compositor = resolved && desktop->rect_source == OS_DISPLAY_RECT_SOURCE_COMPOSITOR;
+	if (env.have_x11 && !from_compositor) {
+		return; // the X11 resolver ran (or failed for a reason the env cannot fix)
+	}
+	warned = true;
+
+	char cause[160];
+	if (!env.have_x11) {
+		(void)snprintf(cause, sizeof(cause), "This process's environment has no %s", env.missing);
+	} else {
+		(void)snprintf(cause, sizeof(cause), "The X11 display '%s' did not answer", getenv("DISPLAY"));
+	}
+	char outcome[256];
+	if (from_compositor) {
+		(void)snprintf(outcome, sizeof(outcome),
+		               "the panel rect came from the compositor's layout instead (Mutter DisplayConfig): "
+		               "'%s' %ux%u at (%d, %d)",
+		               desktop->device_name[0] != '\0' ? desktop->device_name : "?", desktop->width,
+		               desktop->height, (int)desktop->left, (int)desktop->top);
+	} else {
+		(void)snprintf(outcome, sizeof(outcome),
+		               "the compositor fallback (Mutter DisplayConfig on the session bus) found no monitors "
+		               "either, so the panel origin is UNRESOLVED and window placement, the weave phase and "
+		               "every window's Kooima offset on the panel will be wrong");
+	}
+	U_LOG_W(
+	    "%s, so there is no X11 desktop to read the 3D panel's position from; %s. If this is the "
+	    "displayxr.service user unit, fix its environment: `systemctl --user import-environment DISPLAY "
+	    "WAYLAND_DISPLAY` then `systemctl --user restart displayxr.service`.",
+	    cause, outcome);
+}
+#endif
+
 static void
 fill_display_desktop_info(struct xrt_system_compositor_info *info)
 {
@@ -1330,11 +1383,44 @@ fill_display_desktop_info(struct xrt_system_compositor_info *info)
 		break;
 	}
 
+#ifdef XRT_OS_LINUX_DESKTOP
+	warn_session_display_env_once(resolved, &desktop);
+#endif
+
 	if (!resolved) {
 		// No implementation on this platform, or the query failed. Leave the
 		// zeroed defaults, which XR_DXR_display_info defines as "unknown".
-		U_LOG_I("Panel desktop rect unavailable for origin (%d, %d); apps get 'unknown'.",
-		        (int)info->display_screen_left, (int)info->display_screen_top);
+		//
+		// The origin, though, is whatever the plug-in reported — and a
+		// plug-in that could not place its panel reports (0, 0). Never let
+		// that pass silently: the weave engine and window placement take it
+		// as the panel's position (the 2026-11-30 incident: a panel at
+		// x = 3456 weaved as if at 0). One WARN per distinct origin, when
+		// the plug-in did not vouch for it. Android has no desktop and no
+		// resolver at all; its stub answer is not news.
+#ifndef XRT_OS_ANDROID
+		static bool warned_unresolved = false;
+		static int32_t warned_left = 0, warned_top = 0;
+		const bool warn_now = !plugin_origin_valid &&
+		                      (!warned_unresolved || warned_left != plugin_left || warned_top != plugin_top);
+#else
+		const bool warn_now = false;
+#endif
+		if (warn_now) {
+#ifndef XRT_OS_ANDROID
+			warned_unresolved = true;
+			warned_left = plugin_left;
+			warned_top = plugin_top;
+#endif
+			U_LOG_W(
+			    "Panel desktop rect UNRESOLVED: no placement source answered, so the plug-in's UNVERIFIED "
+			    "origin (%d, %d) stands. Window placement, the weave present origin and per-window Kooima "
+			    "offsets all assume it; apps get an 'unknown' desktop rect.",
+			    (int)plugin_left, (int)plugin_top);
+		} else {
+			U_LOG_I("Panel desktop rect unavailable for origin (%d, %d); apps get 'unknown'.",
+			        (int)info->display_screen_left, (int)info->display_screen_top);
+		}
 		return;
 	}
 

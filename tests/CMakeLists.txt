@@ -409,6 +409,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 	# parser, DRM sysfs reader (against a temp-dir fixture) and the
 	# RandR <-> DRM join. Hardware-free.
 	list(APPEND tests tests_aux_display_edid_linux)
+	# The no-X11-display placement fallback (ds1-linux 2026-11-30): Mutter
+	# DisplayConfig state -> X11 placement space -> DRM join -> claim rule,
+	# plus the session-environment report. Hardware- and desktop-free; the
+	# D-Bus reply parse runs when libdbus-1-dev is present.
+	list(APPEND tests tests_aux_display_mutter_fallback)
 	# sim_display adopts a real monitor's device mode + EDID size on desktop
 	# Linux (the #369 fix's twin): the pick, pinned on the DS1 box's records
 	# and end to end from a temp-dir DRM sysfs fixture.
@@ -539,6 +544,14 @@ target_include_directories(tests_share_link PRIVATE ${PROJECT_SOURCE_DIR}/src/xr
 
 if(TARGET tests_aux_xlib_lock)
 	target_link_libraries(tests_aux_xlib_lock PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if(TARGET tests_aux_display_mutter_fallback AND XRT_HAVE_DBUS)
+	# Builds GetCurrentState replies with the real libdbus; the code under
+	# test dlopens the same libdbus-1.so.3.
+	target_compile_definitions(tests_aux_display_mutter_fallback PRIVATE DXR_TEST_HAVE_DBUS)
+	target_include_directories(tests_aux_display_mutter_fallback SYSTEM PRIVATE ${DBUS_INCLUDE_DIRS})
+	target_link_libraries(tests_aux_display_mutter_fallback PRIVATE ${DBUS_LIBRARIES})
 endif()
 
 target_include_directories(tests_oxr_session_window_binding PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr)

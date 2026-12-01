@@ -34,6 +34,16 @@ u_status_source_str(enum xrt_status_source s)
 }
 
 const char *
+u_status_desktop_source_str(uint32_t source)
+{
+	switch (source) {
+	case XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM: return "window_system";
+	case XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR: return "compositor";
+	default: return "unknown";
+	}
+}
+
+const char *
 u_status_tracking_str(enum xrt_status_tracking t)
 {
 	switch (t) {
@@ -710,6 +720,22 @@ u_status_warnings_derive(struct xrt_status_snapshot *snap)
 			screen_warn(s, U_STATUS_W_CLAIM_FORCED, XRT_STATUS_LEVEL_INFO, text);
 		}
 
+		// DESKTOP_ORIGIN_UNKNOWN / DESKTOP_FROM_COMPOSITOR — the 2026-11-30
+		// trap: a service whose environment lost DISPLAY / WAYLAND_DISPLAY has
+		// no X11 desktop to place the panel on. Unresolved, the origin is a
+		// plug-in's (0, 0) and every window weaves at the wrong offset; read
+		// from the compositor it is right, but the environment wants fixing.
+		// Kept under XRT_STATUS_TEXT_MAX (128).
+		if (claimed && s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_UNKNOWN) {
+			screen_warn(s, U_STATUS_W_DESKTOP_ORIGIN_UNKNOWN, XRT_STATUS_LEVEL_CRITICAL,
+			            "Desktop position unknown (no DISPLAY?): systemctl --user import-environment "
+			            "DISPLAY WAYLAND_DISPLAY, then restart the service.");
+		} else if (claimed && s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR) {
+			screen_warn(s, U_STATUS_W_DESKTOP_FROM_COMPOSITOR, XRT_STATUS_LEVEL_WARN,
+			            "Position from Mutter (no X11 display in the env): systemctl --user "
+			            "import-environment DISPLAY WAYLAND_DISPLAY, then restart.");
+		}
+
 		// NO_PHYSICAL_SIZE — the 0 m trap, for a screen a DP can be made for.
 		if (claimed && s->physical.source == XRT_STATUS_MM_SOURCE_NONE &&
 		    !(s->layout.width_m > 0.0f && s->layout.height_m > 0.0f)) {
@@ -1116,6 +1142,7 @@ screen_to_cjson(const struct xrt_status_screen *s)
 	cJSON_AddNumberToObject(desk, "width", (double)s->desktop.width);
 	cJSON_AddNumberToObject(desk, "height", (double)s->desktop.height);
 	cJSON_AddNumberToObject(desk, "scale", (double)s->desktop.scale);
+	cJSON_AddStringToObject(desk, "source", u_status_desktop_source_str(s->desktop.source));
 
 	cJSON *nat = cJSON_AddObjectToObject(o, "native");
 	cJSON_AddNumberToObject(nat, "width", (double)s->native.width);
@@ -1757,6 +1784,9 @@ format_screen(struct text_buf *t, const struct xrt_status_screen *s)
 	} else {
 		(void)snprintf(desk, sizeof(desk), "%ux%u @%d,%d", s->desktop.width, s->desktop.height, s->desktop.left,
 		               s->desktop.top);
+	}
+	if (s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_UNKNOWN) {
+		(void)snprintf(desk, sizeof(desk), "%ux%u @unknown", s->desktop.width, s->desktop.height);
 	}
 	char mode[32];
 	if (s->native.refresh_mhz > 0) {
