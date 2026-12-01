@@ -145,9 +145,9 @@ jobs:
           BREW_PREFIX=$(brew --prefix)
           echo "VULKAN_SDK=$BREW_PREFIX" >> $GITHUB_ENV
 
-      # The DisplayXR Dashboard (src/dashboard, .NET 10): the .pkg ships it as
-      # /Applications/DisplayXR Dashboard.app (installer/macos/create_dashboard_app.sh).
-      - name: Set up .NET 10 (DisplayXR Dashboard)
+      # The DXR Dashboard (src/dashboard, .NET 10): the .pkg ships it as
+      # /Applications/DXR Dashboard.app (installer/macos/create_dashboard_app.sh).
+      - name: Set up .NET 10 (DXR Dashboard)
         if: needs.DetectChanges.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v4
         with:
@@ -325,15 +325,27 @@ jobs:
               MISSING=1
             fi
           fi
-          # The DisplayXR Dashboard app bundle, in the runtime component, to
+          # The DXR Dashboard app bundle, in the runtime component, to
           # /Applications: its executable and natives, Info.plist and icon.
-          for f in 'Applications/DisplayXR Dashboard.app/Contents/Info.plist' \
-                   'Applications/DisplayXR Dashboard.app/Contents/MacOS/displayxr-dashboard$' \
-                   'Applications/DisplayXR Dashboard.app/Contents/MacOS/libSkiaSharp.dylib' \
-                   'Applications/DisplayXR Dashboard.app/Contents/MacOS/libAvaloniaNative.dylib' \
-                   'Applications/DisplayXR Dashboard.app/Contents/Resources/displayxr-dashboard.icns'; do
+          # Its pre-rename name must not be shipped, and the runtime component's
+          # preinstall must remove that old bundle on upgrade (a .pkg installs
+          # by path, so nothing else would).
+          if grep -q 'Applications/DisplayXR Dashboard.app' "$EXPAND_DIR/files"; then
+            echo "::error::the .pkg still ships the pre-rename 'DisplayXR Dashboard.app'."
+            MISSING=1
+          fi
+          PRE="$EXPAND_DIR/expand/runtime.pkg/Scripts/preinstall"
+          if [ ! -x "$PRE" ] || ! grep -q '^OLD_APP="/Applications/DisplayXR Dashboard.app"$' "$PRE"; then
+            echo "::error::runtime.pkg has no preinstall removing the pre-rename /Applications/DisplayXR Dashboard.app — an upgrade would leave two Dashboards."
+            MISSING=1
+          fi
+          for f in 'Applications/DXR Dashboard.app/Contents/Info.plist' \
+                   'Applications/DXR Dashboard.app/Contents/MacOS/displayxr-dashboard$' \
+                   'Applications/DXR Dashboard.app/Contents/MacOS/libSkiaSharp.dylib' \
+                   'Applications/DXR Dashboard.app/Contents/MacOS/libAvaloniaNative.dylib' \
+                   'Applications/DXR Dashboard.app/Contents/Resources/displayxr-dashboard.icns'; do
             if ! grep -q "$f" "$EXPAND_DIR/files"; then
-              echo "::error::'$f' missing from .pkg payload — the DisplayXR Dashboard would not be installed."
+              echo "::error::'$f' missing from .pkg payload — the DXR Dashboard would not be installed."
               MISSING=1
             fi
           done
@@ -341,23 +353,23 @@ jobs:
           # --version exits before any window, and proves the JIT starts under
           # whatever signature the build gave it (hardened + allow-jit on a
           # Developer ID build).
-          (cd "$EXPAND_DIR" && gunzip -c "$PAYLOAD" | cpio -i -d --quiet '*Applications/DisplayXR Dashboard.app*' 2>/dev/null) || true
-          DASH="$EXPAND_DIR/Applications/DisplayXR Dashboard.app"
+          (cd "$EXPAND_DIR" && gunzip -c "$PAYLOAD" | cpio -i -d --quiet '*Applications/DXR Dashboard.app*' 2>/dev/null) || true
+          DASH="$EXPAND_DIR/Applications/DXR Dashboard.app"
           if [ -d "$DASH" ]; then
             plutil -extract CFBundleIdentifier raw "$DASH/Contents/Info.plist" | grep -qx com.displayxr.dashboard \
-              || { echo "::error::DisplayXR Dashboard.app: wrong CFBundleIdentifier"; MISSING=1; }
+              || { echo "::error::DXR Dashboard.app: wrong CFBundleIdentifier"; MISSING=1; }
             plutil -extract LSMinimumSystemVersion raw "$DASH/Contents/Info.plist" | grep -qx 13.0 \
-              || { echo "::error::DisplayXR Dashboard.app: LSMinimumSystemVersion is not the .pkg's 13.0"; MISSING=1; }
-            codesign --verify --deep --strict "$DASH" || { echo "::error::DisplayXR Dashboard.app signature does not verify"; MISSING=1; }
+              || { echo "::error::DXR Dashboard.app: LSMinimumSystemVersion is not the .pkg's 13.0"; MISSING=1; }
+            codesign --verify --deep --strict "$DASH" || { echo "::error::DXR Dashboard.app signature does not verify"; MISSING=1; }
             if [ "$SIGNED" = "true" ] && ! codesign -d --entitlements - --xml "$DASH" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'; then
-              echo "::error::DisplayXR Dashboard.app lacks com.apple.security.cs.allow-jit — .NET cannot start under the hardened runtime."
+              echo "::error::DXR Dashboard.app lacks com.apple.security.cs.allow-jit — .NET cannot start under the hardened runtime."
               MISSING=1
             fi
             DASH_VER="$("$DASH/Contents/MacOS/displayxr-dashboard" --version 2>&1 || true)"
             echo "$DASH_VER"
             [[ "$DASH_VER" == "displayxr-dashboard "* ]] || { echo "::error::displayxr-dashboard --version failed"; MISSING=1; }
           else
-            echo "::error::could not extract DisplayXR Dashboard.app from the payload."
+            echo "::error::could not extract DXR Dashboard.app from the payload."
             MISSING=1
           fi
           if [ "$MISSING" -ne 0 ]; then

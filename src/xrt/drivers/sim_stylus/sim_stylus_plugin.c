@@ -271,7 +271,7 @@ static struct xrt_input_plugin_iface g_sim_stylus_iface = {
     .reserved_0 = 0,
 
     .id = SIM_STYLUS_ID,
-    .display_name = "DisplayXR Sim Stylus",
+    .display_name = "DXR Sim Stylus",
     .vendor = "DisplayXR",
     .version = NULL,
 

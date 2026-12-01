@@ -1065,7 +1065,7 @@ if(TARGET tests_oxr_view_space)
 		set(_rig_hands_dir "${CMAKE_CURRENT_BINARY_DIR}/rig_hands_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_rig_hands_dir}/200-sim-input-input-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-input\",\n    \"display_name\": \"DisplayXR Sim Input\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_input_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-input\",\n    \"display_name\": \"DXR Sim Input\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_input_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_input_plugin)
 		# POSIX discovery reads XRT_PLUGIN_SEARCH_PATH; Windows discovery is
@@ -1092,7 +1092,7 @@ if(TARGET tests_oxr_view_space)
 		set(_stylus_dir "${CMAKE_CURRENT_BINARY_DIR}/stylus_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_stylus_dir}/190-sim-stylus-input-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-stylus\",\n    \"display_name\": \"DisplayXR Sim Stylus\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_stylus_plugin>\",\n    \"probe_order\": 190\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-stylus\",\n    \"display_name\": \"DXR Sim Stylus\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_stylus_plugin>\",\n    \"probe_order\": 190\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_stylus_plugin)
 		add_test(NAME tests_oxr_view_space_stylus
@@ -1119,11 +1119,11 @@ if(TARGET tests_oxr_view_space)
 		set(_viewer_dir "${CMAKE_CURRENT_BINARY_DIR}/viewer_tracking_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_viewer_dir}/200-sim-tracking-tracking-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-tracking\",\n    \"display_name\": \"DisplayXR Sim Tracking\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_tracking_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-tracking\",\n    \"display_name\": \"DXR Sim Tracking\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_tracking_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		file(GENERATE
 		     OUTPUT "${_viewer_dir}/200-sim-display.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DisplayXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_tracking_plugin drv_sim_display_plugin)
 		add_test(NAME tests_oxr_view_space_viewer_tracking
@@ -2609,7 +2609,7 @@ if(NOT WIN32
 	set(_hermetic_plugins "${_hermetic_root}/plugins/$<CONFIG>")
 	file(GENERATE
 	     OUTPUT "${_hermetic_plugins}/200-sim-display.json"
-	     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DisplayXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+	     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 	     )
 	file(MAKE_DIRECTORY "${_hermetic_root}/config" "${_hermetic_root}/data" "${_hermetic_root}/state"
 	     "${_hermetic_root}/cache"

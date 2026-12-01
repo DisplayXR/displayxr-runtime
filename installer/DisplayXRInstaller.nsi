@@ -1212,7 +1212,7 @@ client_dll_ok:
 	; nothing wrong. `displayxr-cli runtime` replaces it.
 	Delete "$INSTDIR\DisplayXRSwitcher.exe"
 
-	; Sweep the retired ImGui Control Panel. The DisplayXR Dashboard below
+	; Sweep the retired ImGui Control Panel. The DXR Dashboard below
 	; replaced it, and an in-place upgrade would otherwise leave the old exe
 	; (and its Start Menu shortcut) behind — still launchable, still looking
 	; current. The SDL2.dll it used stays: displayxr-service.exe and
@@ -1220,8 +1220,11 @@ client_dll_ok:
 	; sweep below.
 	Delete "$INSTDIR\displayxr-control-panel.exe"
 	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Control Panel.lnk"
+	; The Dashboard's shortcut before the "DXR <App>" rename; the shortcut is
+	; now "DXR Dashboard.lnk" (created in the shortcuts section).
+	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Dashboard.lnk"
 
-	; Diagnostics CLI + DisplayXR Dashboard GUI (the Dashboard shells out to
+	; Diagnostics CLI + DXR Dashboard GUI (the Dashboard shells out to
 	; the CLI; together they replace the retired DisplayXRSwitcher — #378).
 	; The Dashboard (src/dashboard, Avalonia/.NET, ADR-051 D4) is a
 	; self-contained single-file exe. /nonfatal: a build without the .NET SDK
@@ -1289,7 +1292,7 @@ client_dll_ok:
 	WriteRegStr HKLM "Software\DisplayXR\DisplayProcessors\sim-display" \
 		"Binary" "$INSTDIR\plugins\DisplayXR-SimDisplay.dll"
 	WriteRegStr HKLM "Software\DisplayXR\DisplayProcessors\sim-display" \
-		"DisplayName" "DisplayXR Sim Display"
+		"DisplayName" "DXR Sim Display"
 	WriteRegStr HKLM "Software\DisplayXR\DisplayProcessors\sim-display" \
 		"Vendor" "DisplayXR"
 	WriteRegStr HKLM "Software\DisplayXR\DisplayProcessors\sim-display" \
@@ -1345,7 +1348,7 @@ client_dll_ok:
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-input" \
 		"Binary" "$INSTDIR\plugins\DisplayXR-SimInput.dll"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-input" \
-		"DisplayName" "DisplayXR Sim Input"
+		"DisplayName" "DXR Sim Input"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-input" \
 		"Vendor" "DisplayXR"
 	WriteRegDWORD HKLM "Software\DisplayXR\InputProviders\sim-input" \
@@ -1357,7 +1360,7 @@ client_dll_ok:
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-stylus" \
 		"Binary" "$INSTDIR\plugins\DisplayXR-SimStylus.dll"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-stylus" \
-		"DisplayName" "DisplayXR Sim Stylus"
+		"DisplayName" "DXR Sim Stylus"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\sim-stylus" \
 		"Vendor" "DisplayXR"
 	; 190: ahead of sim-input (200), so with both enabled the pen takes the
@@ -1370,7 +1373,7 @@ client_dll_ok:
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\gamepad" \
 		"Binary" "$INSTDIR\plugins\DisplayXR-Gamepad.dll"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\gamepad" \
-		"DisplayName" "DisplayXR Gamepad"
+		"DisplayName" "DXR Gamepad"
 	WriteRegStr HKLM "Software\DisplayXR\InputProviders\gamepad" \
 		"Vendor" "DisplayXR"
 	WriteRegDWORD HKLM "Software\DisplayXR\InputProviders\gamepad" \
@@ -1381,7 +1384,7 @@ client_dll_ok:
 	WriteRegStr HKLM "Software\DisplayXR\ConversionProviders\sim-conversion" \
 		"Binary" "$INSTDIR\plugins\DisplayXR-SimConversion.dll"
 	WriteRegStr HKLM "Software\DisplayXR\ConversionProviders\sim-conversion" \
-		"DisplayName" "DisplayXR Sim Conversion"
+		"DisplayName" "DXR Sim Conversion"
 	WriteRegStr HKLM "Software\DisplayXR\ConversionProviders\sim-conversion" \
 		"Vendor" "DisplayXR"
 	WriteRegDWORD HKLM "Software\DisplayXR\ConversionProviders\sim-conversion" \
@@ -1839,7 +1842,7 @@ Section "Start Menu Shortcuts" SecShortcuts
 	; the retired Control Panel, whose stale shortcut the install section
 	; sweeps)
 	IfFileExists "$INSTDIR\displayxr-dashboard.exe" 0 +2
-		CreateShortCut "$SMPROGRAMS\DisplayXR\DisplayXR Dashboard.lnk" "$INSTDIR\displayxr-dashboard.exe"
+		CreateShortCut "$SMPROGRAMS\DisplayXR\DXR Dashboard.lnk" "$INSTDIR\displayxr-dashboard.exe"
 
 	CreateShortCut "$SMPROGRAMS\DisplayXR\Uninstall DisplayXR.lnk" "$INSTDIR\Uninstall.exe"
 SectionEnd
@@ -2080,7 +2083,8 @@ Section "Uninstall"
 	; Remove Start Menu shortcuts (workspace-controller shortcuts are
 	; removed by their own cascade-uninstaller; nothing left to clean here)
 	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Control Panel.lnk"
-	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Dashboard.lnk"
+	Delete "$SMPROGRAMS\DisplayXR\DXR Dashboard.lnk"
+	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Dashboard.lnk" ; pre-rename name
 	Delete "$SMPROGRAMS\DisplayXR\DisplayXR Runtime Switcher.lnk"
 	Delete "$SMPROGRAMS\DisplayXR\Uninstall DisplayXR.lnk"
 	RMDir "$SMPROGRAMS\DisplayXR"

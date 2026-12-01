@@ -15,7 +15,7 @@
 #   bin/displayxr-gnome-extension-enable
 #   bin/displayxr-restart-service  (install.sh stops a running displayxr.service
 #       with it before copying over the binaries it runs from)
-#   bin/displayxr-dashboard  (the DisplayXR Dashboard: self-contained .NET single
+#   bin/displayxr-dashboard  (the DXR Dashboard: self-contained .NET single
 #       file, beside the displayxr-cli it runs; from resolve_dashboard_bin.sh)
 #   share/applications/displayxr-dashboard.desktop.in + share/icons/displayxr-dashboard.png + share/icons/hicolor/<N>x<N>/apps/
 #       (install.sh writes the menu entry with the installed path)
@@ -136,7 +136,7 @@ fi
 # why this is a strings check rather than a NEEDED one).
 "$ROOT/scripts/check_linux_runtime_wayland.sh" "$RUNTIME_SO" || exit 1
 
-# The DisplayXR Dashboard — same source as the .deb's (see package_deb_linux.sh).
+# The DXR Dashboard — same source as the .deb's (see package_deb_linux.sh).
 DASH_TMP="$(mktemp -d)"
 trap 'rm -rf "$DASH_TMP"' EXIT
 DASHBOARD_BIN="$("$ROOT/scripts/linux/dashboard/resolve_dashboard_bin.sh" "$DASH_TMP")"
@@ -270,7 +270,7 @@ Check it is running:
 
 ## Dashboard
 
-\`install.sh\` adds "DisplayXR Dashboard" to your applications menu
+\`install.sh\` adds "DXR Dashboard" to your applications menu
 (\`bin/displayxr-dashboard\`, beside the displayxr-cli it runs). It needs a
 desktop session's fontconfig and X11 client libraries (present on every
 desktop); \`displayxr-dashboard --version\` runs without a display.

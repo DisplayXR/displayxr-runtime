@@ -74,7 +74,7 @@ internal static class Program
             return 0;
         }
 
-        DashboardLog.Info($"DisplayXR Dashboard {typeof(Program).Assembly.GetName().Version} starting (elevated={Ui.Elevation.IsElevated})");
+        DashboardLog.Info($"DXR Dashboard {typeof(Program).Assembly.GetName().Version} starting (elevated={Ui.Elevation.IsElevated})");
         try
         {
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
@@ -86,7 +86,7 @@ internal static class Program
         }
         finally
         {
-            DashboardLog.Info("DisplayXR Dashboard exiting");
+            DashboardLog.Info("DXR Dashboard exiting");
         }
     }
 

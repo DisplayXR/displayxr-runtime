@@ -63,7 +63,7 @@ if(WIN32)
 
 	# (The standalone DisplayXRSwitcher was retired in #378 — its
 	# ActiveRuntime-switching function moved into `displayxr-cli runtime
-	# activate` and the DisplayXR Dashboard, src/dashboard/.)
+	# activate` and the DXR Dashboard, src/dashboard/.)
 
 	# DisplayXR Shell (workspace controller) source has moved to
 	# DisplayXR/displayxr-shell-pvt and ships from there. The runtime

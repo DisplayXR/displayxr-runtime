@@ -71,7 +71,7 @@ set "COMPONENT_REPO_ultraleap=DisplayXR/displayxr-ultraleap"
 set "COMPONENT_EXE_ultraleap=DisplayXRUltraleapSetup-*.exe"
 set "COMPONENT_MARKER_ultraleap=HKLM\Software\DisplayXR\Plugins\Ultraleap"
 
-REM Open camera tracking provider: one DLL registered as the viewer-tracking provider
+REM DXR Open Tracking provider: one DLL registered as the viewer-tracking provider
 REM TrackingProviders\open-tracking and the hands input provider
 REM InputProviders\open-tracking-hands. Opt-in only (--with open-tracking): it opens a
 REM camera. NOT RELEASED YET for versions.json: the tracking_open field is added by the
@@ -311,7 +311,7 @@ echo                     build them^). Independent of --with-demos.
 echo   --dry-run         Print everything that would be downloaded and
 echo                     installed; perform no privileged operations.
 echo   --uninstall       Silent-uninstall every DisplayXR-published component
-echo                     ^(scans HKLM\...\Uninstall\* for Publisher=DisplayXR^).
+echo                     ^(scans HKLM\...\Uninstall\DisplayXR* ARP keys^).
 echo   -h, --help        Show this message.
 echo.
 echo Pins live in versions.json. Bump that file to upgrade the dev box.
@@ -519,18 +519,27 @@ for /f "usebackq delims=" %%i in (`gh repo list DisplayXR --limit 50 --json name
 exit /b 0
 
 REM Uninstall every DisplayXR-published component via the Apps & Features
-REM registry. Uses Publisher=DisplayXR as the discovery key (set by each
-REM component's NSIS installer); QuietUninstallString runs silently with /S.
+REM registry; QuietUninstallString runs silently with /S.
+REM
+REM Components are identified by their ARP **key name**, never by DisplayName.
+REM The key name is identity (it never changes across versions), while
+REM DisplayName is a display string: the "DXR <App>" rebrand renamed every
+REM component's DisplayName, and the Leia SR / Leia Conversion plug-ins
+REM (Publisher "Leia Inc.") and Ultraleap (Publisher "The DisplayXR Project")
+REM used to be found ONLY by a 'DisplayXR *' DisplayName match. Every
+REM DisplayXR-shipped installer writes its ARP entry under a key whose name
+REM starts with "DisplayXR" (DisplayXR, DisplayXRShell, DisplayXRLeiaSR,
+REM DisplayXRLeiaConversion, DisplayXRUltraleap, DisplayXROpenTracking,
+REM "DisplayXR Browser", DisplayXRUnity<Sample>, ...), in old and new versions
+REM alike, so the key-name match covers installs from before the rename too.
+REM Publisher=DisplayXR is kept as a second, equally stable key.
 :do_uninstall
 echo ==^> Discovering installed DisplayXR components...
-REM Match by DisplayName prefix as well — the Leia SR plug-in's installer
-REM sets Publisher='Leia Inc.', not 'DisplayXR', but every DisplayXR-shipped
-REM installer uses 'DisplayXR <component>' as the DisplayName.
 if "%DRY_RUN%"=="1" (
-    powershell -NoProfile -Command "Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.Publisher -eq 'DisplayXR' -or $_.DisplayName -like 'DisplayXR *' } | ForEach-Object { Write-Host ('  (dry-run) would uninstall: ' + $_.DisplayName + ' (' + $_.DisplayVersion + ')') }"
+    powershell -NoProfile -Command "Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'DisplayXR*' -or $_.Publisher -eq 'DisplayXR' } | ForEach-Object { Write-Host ('  (dry-run) would uninstall: ' + $_.DisplayName + ' (' + $_.DisplayVersion + ')') }"
     exit /b 0
 )
-powershell -NoProfile -Command "$comps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.Publisher -eq 'DisplayXR' -or $_.DisplayName -like 'DisplayXR *' }; if (-not $comps) { Write-Host 'WARN: No DisplayXR-published components are installed.'; exit 0 }; foreach ($c in $comps) { Write-Host ('==> Uninstalling ' + $c.DisplayName + ' (' + $c.DisplayVersion + ')'); $u = if ($c.QuietUninstallString) { $c.QuietUninstallString } else { $c.UninstallString + ' /S' }; cmd /c $u; if ($LASTEXITCODE -ne 0) { Write-Host ('WARN: uninstaller for ' + $c.DisplayName + ' exited ' + $LASTEXITCODE) } else { Write-Host (' OK  ' + $c.DisplayName + ' uninstalled.') } }"
+powershell -NoProfile -Command "$comps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'DisplayXR*' -or $_.Publisher -eq 'DisplayXR' }; if (-not $comps) { Write-Host 'WARN: No DisplayXR-published components are installed.'; exit 0 }; foreach ($c in $comps) { Write-Host ('==> Uninstalling ' + $c.DisplayName + ' (' + $c.DisplayVersion + ')'); $u = if ($c.QuietUninstallString) { $c.QuietUninstallString } else { $c.UninstallString + ' /S' }; cmd /c $u; if ($LASTEXITCODE -ne 0) { Write-Host ('WARN: uninstaller for ' + $c.DisplayName + ' exited ' + $LASTEXITCODE) } else { Write-Host (' OK  ' + $c.DisplayName + ' uninstalled.') } }"
 if exist "%REPO_ROOT%\demos" (
     echo WARN: %REPO_ROOT%\demos\ is present. Leaving it in place — remove 1>&2
     echo       manually if intended ^(it may contain local changes^). 1>&2

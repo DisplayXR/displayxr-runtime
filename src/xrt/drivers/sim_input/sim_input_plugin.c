@@ -281,7 +281,7 @@ static struct xrt_input_plugin_iface g_sim_input_iface = {
     .reserved_0 = 0,
 
     .id = "sim-input",
-    .display_name = "DisplayXR Sim Input",
+    .display_name = "DXR Sim Input",
     .vendor = "DisplayXR",
     .version = NULL, /* matches the runtime's release tag at install time */
 

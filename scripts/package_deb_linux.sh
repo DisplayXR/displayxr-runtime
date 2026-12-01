@@ -56,7 +56,7 @@
 #       explicit opt-out (the script's header has the rules, and why a dconf
 #       default alone would not reach most users)
 #
-#   /usr/lib/displayxr/bin/displayxr-dashboard          (the DisplayXR Dashboard:
+#   /usr/lib/displayxr/bin/displayxr-dashboard          (the DXR Dashboard:
 #       Avalonia / .NET 10, self-contained single file — no .NET runtime Depends;
 #       it runs the displayxr-cli beside it)
 #   /usr/bin/displayxr-dashboard -> ../lib/displayxr/bin/displayxr-dashboard
@@ -196,7 +196,7 @@ SIMCONV_PACK="$(dirname "$SIMCONV_SO")/sim-conversion.models.json"
     exit 1
 }
 
-# The DisplayXR Dashboard (src/dashboard): prebuilt (DXR_DASHBOARD_BIN), else
+# The DXR Dashboard (src/dashboard): prebuilt (DXR_DASHBOARD_BIN), else
 # published here when the .NET SDK is present; CI sets DXR_REQUIRE_DASHBOARD=1.
 DASH_TMP="$(mktemp -d)"
 trap 'rm -rf "$DASH_TMP"' EXIT
@@ -375,7 +375,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimDisplay.so",
@@ -395,7 +395,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/200-sim-input-input-provider.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimInput.so",
@@ -408,7 +408,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/250-sim-conversion-conversion-provider.j
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimConversion.so",
@@ -593,7 +593,7 @@ Homepage: https://github.com/DisplayXR/displayxr-runtime
 Description: DisplayXR OpenXR runtime for 3D displays (sim-display)
  Lightweight standalone OpenXR runtime purpose-built for 3D displays. This
  package ships the runtime, the displayxr-service out-of-process compositor,
- the displayxr-cli diagnostic tool, the DisplayXR Dashboard (displays,
+ the displayxr-cli diagnostic tool, the DXR Dashboard (displays,
  windows, components and performance settings, over displayxr-cli), and the
  vendor-neutral sim-display display processor as the built-in fallback.
  .

@@ -160,7 +160,7 @@ cat > "$MANIFEST_PAYLOAD_DIR/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "$INSTALL_PREFIX/lib/displayxr/plugins/DisplayXR-SimDisplay.dylib",
@@ -337,7 +337,9 @@ else
     echo "Warning: DisplayXRDesktopCapture.app not in artifact; transparent sessions on a weaving DP will have no desktop backdrop."
 fi
 
-# --- DisplayXR Dashboard.app (ADR-051) into /Applications ---
+# --- DXR Dashboard.app (ADR-051) into /Applications ---
+# (Named "DisplayXR Dashboard.app" before the DXR app-name rename; the runtime
+# component's preinstall, scripts/runtime/preinstall, removes that old path.)
 # The runtime's dashboard, as on Windows (Start menu) and Linux (.deb menu
 # entry). Part of the RUNTIME component, not a choice of its own: the macOS
 # meta-installer bundle (displayxr-installer build-bundle.sh) re-wraps only

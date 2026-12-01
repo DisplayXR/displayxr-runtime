@@ -133,7 +133,7 @@ cat > "$DP_ROOT/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)",
         "binary_path":  "$PREFIX/lib/displayxr/plugins/DisplayXR-SimDisplay.so",
@@ -155,7 +155,7 @@ cat > "$DP_ROOT/200-sim-input-input-provider.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)",
         "binary_path":  "$PREFIX/lib/displayxr/plugins/DisplayXR-SimInput.so",
@@ -168,7 +168,7 @@ cat > "$DP_ROOT/250-sim-conversion-conversion-provider.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)",
         "binary_path":  "$PREFIX/lib/displayxr/plugins/DisplayXR-SimConversion.so",
@@ -280,7 +280,7 @@ EOF
     echo "    LOG OUT AND BACK IN for it to load: a Wayland session cannot reload GNOME Shell."
 fi
 
-# --- DisplayXR Dashboard: applications-menu entry ----------------------------
+# --- DXR Dashboard: applications-menu entry ----------------------------
 # The binary went in with bin/ above, beside the displayxr-cli it runs.
 if [ -x "$PREFIX/bin/displayxr-dashboard" ] && [ -f "$HERE/share/applications/displayxr-dashboard.desktop.in" ]; then
     mkdir -p "$SHARE_ROOT/applications"
@@ -298,7 +298,7 @@ if [ -x "$PREFIX/bin/displayxr-dashboard" ] && [ -f "$HERE/share/applications/di
         mkdir -p "$SHARE_ROOT/icons/hicolor/256x256/apps"
         cp "$HERE/share/icons/displayxr-dashboard.png" "$SHARE_ROOT/icons/hicolor/256x256/apps/displayxr-dashboard.png"
     fi
-    echo "==> DisplayXR Dashboard: $SHARE_ROOT/applications/displayxr-dashboard.desktop"
+    echo "==> DXR Dashboard: $SHARE_ROOT/applications/displayxr-dashboard.desktop"
 fi
 
 echo ""

@@ -89,7 +89,7 @@ rm -f "$SHARE_ROOT/vulkan/explicit_layer.d/VkLayer_DXR_queue_lock.json"
 rm -f "$SHARE_ROOT/vulkan/implicit_layer.d/VkLayer_DXR_queue_lock.json"  # #886
 rmdir "$SHARE_ROOT/vulkan/explicit_layer.d" "$SHARE_ROOT/vulkan/implicit_layer.d" "$SHARE_ROOT/vulkan" 2>/dev/null || true
 
-# DisplayXR Dashboard menu entry + icon.
+# DXR Dashboard menu entry + icon.
 rm -f "$SHARE_ROOT/applications/displayxr-dashboard.desktop"
 for size_dir in 16x16 22x22 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
     rm -f "$SHARE_ROOT/icons/hicolor/$size_dir/apps/displayxr-dashboard.png"

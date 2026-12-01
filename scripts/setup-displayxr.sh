@@ -240,7 +240,6 @@ install_component() {
     local repo tag glob marker pin_key
     repo="$(component_field "$name" REPO)"
     glob="$(component_field "$name" PKG_MACOS)"
-    marker="$(component_field "$name" INSTALL_MARKER_MACOS)"
     # Most components' versions.json pin key is the component name; demos and
     # any future nested entries override it via COMPONENT_PIN_KEY_<name>.
     pin_key="$(component_field "$name" PIN_KEY)"
@@ -314,7 +313,10 @@ install_component() {
     else
         info "Installing $(basename "$pkg")"
         sudo installer -pkg "$pkg" -target /
-        if [ -n "$marker" ] && [ ! -e "$marker" ]; then
+        # Current or pre-rename marker (COMPONENT_INSTALL_MARKER_MACOS_LEGACY_*):
+        # a pin on a demo release from before the "DXR <App>" rename installs
+        # the old .app name.
+        if ! marker="$(component_install_marker "$name" MACOS)"; then
             err "$name: post-install marker missing: $marker"
             err "       The .pkg ran but didn't lay down the expected file. Check the"
             err "       installer log: /var/log/install.log"

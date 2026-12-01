@@ -894,6 +894,9 @@ V2_PUBLISHER = "displayxr"
 V2_PLATFORM_WINDOWS = "windows-x64"
 
 # Facts about the first-party components that schema 1 carries only implicitly.
+# Item `name`s follow the platform naming rule: "DisplayXR" is the platform (the
+# runtime keeps "DisplayXR Runtime"); every component that runs on it is
+# "DXR <App>", the same string as its Add/Remove Programs DisplayName.
 # `uninstall` is deliberately absent for the runtime: dxr-get never removes the
 # trunk. The three schema-2-only providers get theirs once their installers'
 # key names have been read from a release.
@@ -909,7 +912,10 @@ V2_ITEMS = {
         "id": "open-conversion-model-builder",
         "class": "model_builder",
         "registered_id": "open-model-builder",
-        "name": "Model builder",
+        # No "(research preview)" in the name: every front end shows the item's
+        # RESEARCH_BADGE beside it. The installer's Add/Remove Programs name has no
+        # badge, so it keeps the suffix there.
+        "name": "DXR Model Builder",
         "summary": "Builds research-only 2D-to-3D models on this PC from their official files. "
                    "Builds nothing by itself.",
         "research": True,
@@ -928,7 +934,7 @@ V2_ITEMS = {
         "id": "leia-sr",
         "class": "display_processor",
         "registered_id": "leia-sr",
-        "name": "Leia SR display processor",
+        "name": "DXR Leia SR Plug-in",
         # Where the plug-in's own installer leaves its uninstall command (its
         # Add/Remove Programs key, installer/DisplayXRLeiaSRInstaller.nsi).
         "uninstall": {
@@ -939,7 +945,7 @@ V2_ITEMS = {
     "browser": {
         "id": "browser",
         "class": "app",
-        "name": "DisplayXR Browser",
+        "name": "DXR Browser",
         # The browser installer's Add/Remove Programs key (browser-pvt
         # installer/DisplayXRBrowserInstaller.nsi, `!define ARP`).
         "uninstall": {
@@ -952,7 +958,7 @@ V2_ITEMS = {
         "id": "open-conversion",
         "class": "conversion_provider",
         "registered_id": "open-conversion",
-        "name": "Open conversion provider",
+        "name": "DXR Open Conversion",
         "summary": "2D-to-3D conversion with open models. Needs no vendor software.",
         # ADR-064 §7: a setup UI pre-ticks it, so "Convert to 3D" exists on a
         # machine whose display vendor ships no converter.
@@ -964,7 +970,7 @@ V2_ITEMS = {
         "registered_id": "leia-conversion",
         # User-facing strings name neither the vendor's converter technology nor
         # how it works: the item, its summary and its prerequisite are plain.
-        "name": "Leia conversion",
+        "name": "DXR Leia Conversion",
         "summary": "2D-to-3D conversion from the display maker.",
         # Declared and detected only (spec § Requires): NeurD has its own
         # installer, licence and update channel; DisplayXR never fetches it.
@@ -1008,7 +1014,7 @@ V2_ITEMS = {
         "id": "ultraleap",
         "class": "input_provider",
         "registered_id": "ultraleap",
-        "name": "Ultraleap hands",
+        "name": "DXR Ultraleap Hands",
         "summary": "Hand tracking from an Ultraleap camera, as controllers and hand joints.",
         "external": [
             {
@@ -1029,7 +1035,7 @@ V2_ITEMS = {
         # The same binary is also the hands input provider (ADR-034): one item,
         # because one installer lays down and removes both registrations.
         "also_provides": [{"class": "input_provider", "registered_id": "open-tracking-hands"}],
-        "name": "Open camera tracking",
+        "name": "DXR Open Tracking",
         "summary": "Head, eye and hand tracking from a webcam, with open models.",
         # Not `recommended`: it opens a camera, so a user picks it by name.
     },
@@ -1039,7 +1045,7 @@ V2_ITEMS = {
         "id": "displayxr-shell",
         "class": "workspace_controller",
         "registered_id": "shell",
-        "name": "DisplayXR Shell",
+        "name": "DXR Shell",
         "summary": "Spatial desktop: several 3D apps side by side in one workspace, opened with a keyboard shortcut.",
         # The registration row's own UninstallString, which the workspace-controller
         # contract requires of every controller and requires to honour /S.
