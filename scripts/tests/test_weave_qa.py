@@ -202,6 +202,15 @@ class Kinds(unittest.TestCase):
         self.assertIn("x = -150 mm, z = +600 mm", asked[0])
 
 
+try:
+    import cv2  # noqa: F401
+    import numpy  # noqa: F401
+    HAVE_CV = True
+except ImportError:
+    HAVE_CV = False
+
+
+@unittest.skipUnless(HAVE_CV, "sweep geometry needs numpy and opencv-python")
 class SweepGeometry(unittest.TestCase):
     """sweep.py: camera position from the screen's corner markers, no camera needed."""
 
