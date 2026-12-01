@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/displayxr-versions.json",
-  "runtime":     "v2.70.14",
+  "runtime":     "v2.71.0",
   "shell":       "v2.4.2",
   "leia_plugin": "v2.25.0",
   "conversion_open": "v0.2.5",
