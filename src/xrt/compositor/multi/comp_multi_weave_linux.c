@@ -2319,6 +2319,97 @@ weave_paint_offpanel(struct vk_bundle *vk,
  */
 
 //! This submit's lifted rects (taken at the top of the submit: valid for exactly one).
+/*!
+ * How far a weave tile's edge pixels reach into the SBS atlas around the tile when a 2D layer
+ * is composited in the weave (displayxr-runtime #2546, the D3D11 batch weave's
+ * WEAVE_TILE_EDGE_UNDERLAY_PX). The DP's 2D lens filter reaches about half a lens period plus
+ * half the slant over a colour cycle plus ~2 px past a hole edge, one more period and cycle while
+ * the layer changes (LeiaSR sr_dx11.h): a few pixels on current panels. Anything wider only costs
+ * fill, because the opaque page covers it.
+ */
+#define WEAVE_TILE_EDGE_UNDERLAY_PX 16
+
+/*!
+ * One edge strip: a one-texel-wide column or row of an eye's source, replicated (NEAREST) over a
+ * margin of its atlas tile.
+ */
+struct weave_edge_blit
+{
+	VkImage src;
+	VkImageLayout src_layout;
+	VkImageBlit blit;
+};
+
+/*!
+ * Append the four edge strips of one eye's tile (ADR-027 hole-edge contract; the Linux port of
+ * #2546's weave_extend_tile_edges).
+ *
+ * The page layer has an alpha-0 hole where the tile is, and a DP that band-limits that layer for
+ * its lens softens the hole's edge, so coverage falls below 1 just OUTSIDE the tile. The DP blends
+ * layer + (1 - coverage) * woven there; without this the woven side is the scratch's cleared
+ * (0,0,0,0) and every windowed tile gets a dark line around it, at any page colour, scaling with
+ * the filter strength. With the tile's own edge colour underneath the blend stays continuous;
+ * everywhere the page is opaque the margin is covered and never seen.
+ *
+ * Recorded before ANY tile is stretched, so a neighbouring tile overwrites the margin. Corners
+ * come from the left and right strips, stretched over the extra rows. Each strip is clamped to the
+ * eye's own tile [tile_x, tile_x + tile_w) x [0, tile_h): the scratch holds both eyes side by side.
+ *
+ * @param sx,sy,sw,sh The eye's pixels in @p src (its staged copy: 0,0,w,h; or the input half-rect).
+ * @param tile_x      Where this eye's tile starts in the scratch (0, or out_w).
+ * @param rx,ry,rw,rh The rect in window pixels, as the tile itself is stretched.
+ */
+static uint32_t
+weave_edge_blits_append(struct weave_edge_blit *out,
+                        VkImage src,
+                        VkImageLayout src_layout,
+                        int32_t sx,
+                        int32_t sy,
+                        int32_t sw,
+                        int32_t sh,
+                        int32_t tile_x,
+                        int32_t tile_w,
+                        int32_t tile_h,
+                        int32_t rx,
+                        int32_t ry,
+                        int32_t rw,
+                        int32_t rh)
+{
+	const VkImageSubresourceLayers color_layer = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
+	const int32_t m = WEAVE_TILE_EDGE_UNDERLAY_PX;
+	const int32_t left = rx - m > 0 ? rx - m : 0;
+	const int32_t right = rx + rw + m < tile_w ? rx + rw + m : tile_w;
+	const int32_t top = ry - m > 0 ? ry - m : 0;
+	const int32_t bottom = ry + rh + m < tile_h ? ry + rh + m : tile_h;
+	uint32_t n = 0;
+
+	// {source x0, y0, x1, y1}, {dest x0, y0, x1, y1} (dest in window pixels, before + tile_x).
+	const int32_t strips[4][8] = {
+	    {sx, sy, sx + 1, sy + sh, left, top, rx, bottom},                          // left column
+	    {sx + sw - 1, sy, sx + sw, sy + sh, rx + rw, top, right, bottom},          // right column
+	    {sx, sy, sx + sw, sy + 1, rx, top, rx + rw, ry},                           // top row
+	    {sx, sy + sh - 1, sx + sw, sy + sh, rx, ry + rh, rx + rw, bottom},         // bottom row
+	};
+	for (uint32_t k = 0; k < 4; k++) {
+		const int32_t *q = strips[k];
+		if (q[6] <= q[4] || q[7] <= q[5]) {
+			continue; // The rect touches the tile's edge on this side: no margin.
+		}
+		out[n++] = (struct weave_edge_blit){
+		    .src = src,
+		    .src_layout = src_layout,
+		    .blit =
+		        {
+		            .srcSubresource = color_layer,
+		            .srcOffsets = {{q[0], q[1], 0}, {q[2], q[3], 1}},
+		            .dstSubresource = color_layer,
+		            .dstOffsets = {{tile_x + q[4], q[5], 0}, {tile_x + q[6], q[7], 1}},
+		        },
+		};
+	}
+	return n;
+}
+
 struct weave_lift_set
 {
 	uint32_t count;
@@ -3065,6 +3156,14 @@ weave_run_frame(struct vk_bundle *vk,
 		uint32_t staged_count = 0;
 		const VkImageSubresourceLayers color_layer = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
 
+		// Under a 2D layer the DP softens each tile's hole edge: give that edge the tile's own colour
+		// to blend with, not the cleared scratch (ADR-027 hole-edge contract). Batch submits only:
+		// the legacy layout's one rect is the whole window, so it has no margin.
+		const bool extend_edges = ov != NULL && rect_count > 0;
+		struct weave_edge_blit edge_blits[COMP_MULTI_WEAVE_EYE_STAGE_SLOTS * 2 * 4];
+		int32_t eye_geom[COMP_MULTI_WEAVE_EYE_STAGE_SLOTS * 2][7]; // src_x, src_w, rx, ry, rw, rh, tile_x
+		uint32_t edge_count = 0;
+
 		for (uint32_t i = 0; i < blit_count; i++) {
 			// xrt_offset names its fields w/h; they hold x/y here.
 			int32_t rx = blit_rects[i].offset.w;
@@ -3133,6 +3232,13 @@ weave_run_frame(struct vk_bundle *vk,
 					staged_count++;
 				}
 				eye_src[eye_count] = stage;
+				eye_geom[eye_count][0] = src_x[e];
+				eye_geom[eye_count][1] = src_w[e];
+				eye_geom[eye_count][2] = rx;
+				eye_geom[eye_count][3] = ry;
+				eye_geom[eye_count][4] = rw;
+				eye_geom[eye_count][5] = rh;
+				eye_geom[eye_count][6] = tile_x[e];
 				eye_count++;
 			}
 		}
@@ -3153,6 +3259,32 @@ weave_run_frame(struct vk_bundle *vk,
 			}
 			vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 			                         0, NULL, 0, NULL, staged_count, stage_barriers);
+		}
+
+		// Edge margins first, so every tile (and a neighbouring tile) overwrites them. NEAREST: a
+		// one-texel source span replicates that texel exactly, with no bleed from beyond the rect.
+		if (extend_edges) {
+			for (uint32_t k = 0; k < eye_count; k++) {
+				const int32_t *g = eye_geom[k];
+				const bool staged = eye_src[k] != VK_NULL_HANDLE;
+				edge_count += weave_edge_blits_append(
+				    &edge_blits[edge_count], staged ? eye_src[k] : in->image,
+				    staged ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+				    staged ? 0 : g[0], staged ? 0 : g[3], g[1], g[5], g[6], (int32_t)mc->weave.out_w,
+				    (int32_t)mc->weave.out_h, g[2], g[3], g[4], g[5]);
+			}
+			for (uint32_t k = 0; k < edge_count; k++) {
+				vk->vkCmdBlitImage(cmd, edge_blits[k].src, edge_blits[k].src_layout, mc->weave.sbs_image,
+				                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &edge_blits[k].blit,
+				                   VK_FILTER_NEAREST);
+			}
+			if (edge_count > 0) {
+				// Margin writes before the stretches that overwrite part of them (WAW).
+				weave_layout_barrier(vk, cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+				                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+			}
 		}
 
 		// Stretches, in rect order (a later rect still overwrites an overlapping
