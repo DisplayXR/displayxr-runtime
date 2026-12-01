@@ -912,7 +912,10 @@ V2_ITEMS = {
         "id": "open-conversion-model-builder",
         "class": "model_builder",
         "registered_id": "open-model-builder",
-        "name": "DXR Model Builder (research preview)",
+        # No "(research preview)" in the name: every front end shows the item's
+        # RESEARCH_BADGE beside it. The installer's Add/Remove Programs name has no
+        # badge, so it keeps the suffix there.
+        "name": "DXR Model Builder",
         "summary": "Builds research-only 2D-to-3D models on this PC from their official files. "
                    "Builds nothing by itself.",
         "research": True,
