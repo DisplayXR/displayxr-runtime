@@ -724,6 +724,96 @@ static const uint16_t leia_edid_table[][2] = {
 """
 
 
+class DemoAppItems(unittest.TestCase):
+    """The five first-party demos are catalog `app` items (schema 2 only), so a front
+    end can fetch one on demand instead of embedding it (the meta-installer's
+    unticked Avatar and EarthView)."""
+
+    DEMOS = {
+        # versions.json field: (item id, name, ARP key, Demos\<X>, installer floor file)
+        "gauss_demo": ("splat-viewer", "DXR Splat Viewer", "DisplayXRGaussianSplat", "GaussianSplat",
+                       "installer/DisplayXRGaussianSplatInstaller.nsi"),
+        "modelviewer_demo": ("model-viewer", "DXR Model Viewer", "DisplayXRModelViewer", "ModelViewer",
+                             "installer/DisplayXRModelViewerInstaller.nsi"),
+        "mediaplayer_demo": ("media-player", "DXR Media Player", "DisplayXRMediaPlayer", "MediaPlayer", None),
+        "avatar_demo": ("avatar", "DXR Avatar", "DisplayXRAvatar", "Avatar",
+                        "installer/DisplayXRAvatarInstaller.nsi"),
+        "earthview_demo": ("earthview", "DXR EarthView", "DisplayXREarthView", "EarthView",
+                           "installer/windows/DisplayXREarthViewInstaller.nsi"),
+    }
+
+    def extra(self):
+        out = {}
+        for i, (name, (_, _, _, folder, _)) in enumerate(self.DEMOS.items()):
+            comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == name)
+            out[name] = {"recommended": "1.0.0", "requires": {"runtime": ">=1.3.0"},
+                         "windows": win(comp["asset"].format(v="1.0.0"), "1.0.0", str(i + 1) * 64, ["/S"],
+                                        comp["registry_version"])}
+        return out
+
+    def setUp(self):
+        self.v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=self.extra())
+        self.items = {i["id"]: i for i in self.v2["items"]}
+
+    def test_every_demo_is_an_unrecommended_app_item_that_validates(self):
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        for name, (item_id, label, arp, folder, _) in self.DEMOS.items():
+            with self.subTest(demo=name):
+                item = self.items[item_id]
+                self.assertEqual(item["class"], "app")
+                self.assertNotIn("registered_id", item)  # an app registers nothing the runtime loads
+                self.assertEqual(item["name"], label)    # = its Add/Remove Programs DisplayName
+                self.assertEqual(item["aliases"], [name])  # the versions.json field keeps resolving
+                self.assertNotIn("recommended", item)    # never pre-ticked, never in `install --default`
+                self.assertNotIn("detect", item)
+                self.assertNotIn("research", item)
+                self.assertTrue(item["summary"].startswith("Demo app: "))
+                asset = item["assets"]["windows-x64"]
+                self.assertEqual(asset["installer"]["args"], ["/S"])
+                self.assertEqual(asset["installed"], {
+                    "kind": "registry_sz", "path": f"HKLM\\Software\\DisplayXR\\Demos\\{folder}\\Version"})
+                self.assertEqual(asset["uninstall"], {
+                    "kind": "registry_command",
+                    "path": f"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{arp}\\UninstallString",
+                    "args": ["/S"]})
+
+    def test_demo_table_rows(self):
+        for name, (_, _, _, _, floor_file) in self.DEMOS.items():
+            with self.subTest(demo=name):
+                comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == name)
+                self.assertEqual(comp["pin"], name)
+                self.assertTrue(comp["repo"].startswith("displayxr-demo-"))
+                self.assertNotIn(name, {c["name"] for c in gen_catalog.COMPONENTS})  # schema 1 stays frozen
+                if floor_file is None:
+                    self.assertNotIn("floor", comp)
+                else:
+                    self.assertEqual(comp["floor"], {"file": floor_file, "nsis_define": "MIN_RUNTIME_VERSION"})
+                self.assertFalse(comp.get("floor_required"))
+
+    def test_floor_is_read_from_the_installers_define(self):
+        saved = {n: getattr(gen_catalog, n) for n in ("repo_file", "windows_block", "warn", "info")}
+        asked = []
+        nsi = ('; makensis /DMIN_RUNTIME_VERSION would not override this\n'
+               ';!define MIN_RUNTIME_VERSION "9.9.9"\n'
+               '!define MIN_RUNTIME_VERSION "1.9.1"\n')
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+            gen_catalog.repo_file = lambda repo, path, ref: asked.append((repo, path, ref)) or nsi
+            out = gen_catalog.build_extra_components({"avatar_demo": "v0.14.7", "mediaplayer_demo": "v1.24.0"},
+                                                     lambda p: None, ".")
+            self.assertEqual(out, {"avatar_demo": {"recommended": "0.14.7", "requires": {"runtime": ">=1.9.1"}},
+                                   "mediaplayer_demo": {"recommended": "1.24.0"}})
+            self.assertEqual(asked, [("displayxr-demo-avatar", "installer/DisplayXRAvatarInstaller.nsi", "v0.14.7")])
+            # No such define: listed with no floor (its installer is what enforces it), never guessed.
+            gen_catalog.repo_file = lambda repo, path, ref: '!define VERSION "0.14.7"\n'
+            self.assertEqual(gen_catalog.build_extra_components({"avatar_demo": "v0.14.7"}, lambda p: None, "."),
+                             {"avatar_demo": {"recommended": "0.14.7"}})
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
+
+
 class DetectRuleValidation(unittest.TestCase):
     def test_exact_and_range(self):
         r, p = gen_catalog.validate_rule({"kind": "edid", "man": 1, "prod": 2, "confidence": "high"})

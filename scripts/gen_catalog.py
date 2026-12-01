@@ -107,7 +107,9 @@ COMPONENTS = [
 #   asset_re       regex over the release's asset names, for an asset whose name
 #                  carries more than the version ({v} is the escaped version)
 #   floor          where the component declares its minimum runtime, read at the
-#                  released tag: {"file", "cmake_set": <variable>}, or
+#                  released tag: {"file", "cmake_set": <variable>},
+#                  {"file", "nsis_define": <name>} = its installer's own
+#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION), or
 #                  {"consumer_floor": <repo>} = that repo's `declared_floor` in
 #                  downstream-pins.json (the literal the drift audit checks)
 #   floor_required the component's own installer refuses an older runtime, so
@@ -200,6 +202,61 @@ V2_ONLY_COMPONENTS = [
         # Its installer writes the ModelBuilders row's Version value last, so
         # the value's presence is the installed marker (§5.6.3).
         "registry_version": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version",
+    },
+    # The five first-party demo apps (class `app`, like the browser). Each
+    # installer writes HKLM\Software\DisplayXR\Demos\<X> "Version" (the
+    # installed marker; the bundle and setup-displayxr read the same key) and
+    # an Add/Remove Programs key DisplayXR<X> whose UninstallString honours /S
+    # (V2_ITEMS `uninstall`). Listed so the Dashboard, `displayxr-cli catalog`
+    # and the meta-installer can fetch a demo on demand instead of embedding it
+    # (Avatar and EarthView are unticked in the bundle and downloaded when
+    # ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
+    # enforces; the media player's installer declares none, so none is listed.
+    {
+        "name": "gauss_demo",
+        "pin": "gauss_demo",
+        "repo": "displayxr-demo-gaussiansplat",
+        "asset": "DisplayXRGaussianSplatSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\GaussianSplat\\Version",
+        "floor": {"file": "installer/DisplayXRGaussianSplatInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "modelviewer_demo",
+        "pin": "modelviewer_demo",
+        "repo": "displayxr-demo-modelviewer",
+        "asset": "DisplayXRModelViewerSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\ModelViewer\\Version",
+        "floor": {"file": "installer/DisplayXRModelViewerInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "mediaplayer_demo",
+        "pin": "mediaplayer_demo",
+        "repo": "displayxr-demo-mediaplayer",
+        # The free player only: the repo also tags pro-vX.Y.Z (Media Player Pro),
+        # a separate product with its own installer and registry row.
+        "asset": "DisplayXRMediaPlayerSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer\\Version",
+    },
+    {
+        "name": "avatar_demo",
+        "pin": "avatar_demo",
+        "repo": "displayxr-demo-avatar",
+        "asset": "DisplayXRAvatarSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\Avatar\\Version",
+        "floor": {"file": "installer/DisplayXRAvatarInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "earthview_demo",
+        "pin": "earthview_demo",
+        "repo": "displayxr-demo-earthview",
+        "asset": "DisplayXREarthViewSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
+        "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
     },
 ]
 
@@ -705,6 +762,19 @@ def cmake_set_value(repo, spec, tag):
     return SEMVER_RE.match(m.group(1)).group(1)
 
 
+def nsis_define_value(repo, spec, tag):
+    """The X.Y.Z an installer script `!define`s a name to at a tag, or None."""
+    text = repo_file(repo, spec["file"], tag)
+    if text is None:
+        return None
+    # Line-anchored, like cmake_set_value: a comment quoting the define is not it.
+    m = re.search(r'(?m)^[ \t]*!define\s+' + re.escape(spec["nsis_define"]) + r'\s+"([^"]+)"', text)
+    if not m or not SEMVER_RE.match(m.group(1)):
+        warn(f"{repo}@{tag}: no usable !define {spec['nsis_define']} in {spec['file']}; omitted, not guessed")
+        return None
+    return SEMVER_RE.match(m.group(1)).group(1)
+
+
 def pin_version(comp, pin):
     """X.Y.Z of a versions.json pin, or None when the pin is not the component's
     tag shape (<tag_prefix>vX.Y.Z; the prefix is empty for every other component)."""
@@ -749,6 +819,8 @@ def build_extra_components(versions, verifier, download_dir):
         elif "floor" in comp:
             if "consumer_floor" in comp["floor"]:
                 floor = declared_floor(comp["floor"]["consumer_floor"], tag)
+            elif "nsis_define" in comp["floor"]:
+                floor = nsis_define_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
             else:
                 floor = cmake_set_value(comp["repo"], comp["floor"], tag)
             if floor:
@@ -1055,6 +1127,37 @@ V2_ITEMS = {
         },
     },
 }
+
+# The demo apps (V2_ONLY_COMPONENTS): class `app`, the same as the browser. Names are
+# their Add/Remove Programs DisplayName; `uninstall` is that ARP key's
+# UninstallString, which every demo installer writes and which honours /S.
+# None is `recommended`: a setup UI lists them unticked and the user picks.
+def _demo_item(item_id, name, summary, arp_key):
+    return {
+        "id": item_id,
+        "class": "app",
+        "name": name,
+        "summary": summary,
+        "uninstall": {
+            "path": f"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{arp_key}\\UninstallString",
+            "args": ["/S"],
+        },
+    }
+
+
+V2_ITEMS.update({
+    "gauss_demo": _demo_item("splat-viewer", "DXR Splat Viewer",
+                             "Demo app: views 3D Gaussian splat scenes.", "DisplayXRGaussianSplat"),
+    "modelviewer_demo": _demo_item("model-viewer", "DXR Model Viewer",
+                                   "Demo app: views glTF 3D models.", "DisplayXRModelViewer"),
+    "mediaplayer_demo": _demo_item("media-player", "DXR Media Player",
+                                   "Demo app: plays stereo photos and videos.", "DisplayXRMediaPlayer"),
+    "avatar_demo": _demo_item("avatar", "DXR Avatar",
+                              "Demo app: a see-through 3D avatar over the live screen.", "DisplayXRAvatar"),
+    "earthview_demo": _demo_item("earthview", "DXR EarthView",
+                                 "Demo app: streams 3D city views. Needs a Google Map Tiles API key.",
+                                 "DisplayXREarthView"),
+})
 
 V2_CLASSES = ("runtime", "display_processor", "input_provider", "conversion_provider",
               "tracking_provider", "workspace_controller", "companion", "model_builder", "app", "sdk")
