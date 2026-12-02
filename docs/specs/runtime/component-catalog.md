@@ -353,7 +353,8 @@ An `external` entry has two supported forms:
   "replace": { "when": [
     [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition", "equals": "internal" } ],
     [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition" },
-      { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "", "file": "Licensing.dll" } ]
+      { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "", "file": "Licensing.dll" },
+      { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Version", "substring": "-public" } ]
   ] }
   ```
 
@@ -367,6 +368,7 @@ An `external` entry has two supported forms:
   | condition `kind` | fields | holds when |
   |---|---|---|
   | `registry_sz_equals` | `key` (`HKLM\...`), `value`, `equals` | the REG_SZ reads and equals `equals` (ASCII case ignored) |
+  | `registry_sz_lacks` | `key`, `value`, `substring` (non-empty) | the REG_SZ reads and does **not** contain `substring` (ASCII case ignored). A value that cannot be read does not "lack" it |
   | `registry_value_absent` | `key`, `value` | the key exists and has no string value of that name |
   | `file_absent_in_registry_dir` | `key`, `value` (`""` = the key's default value), `file` | the REG_SZ is an absolute Windows path (no `%`) and `<dir>\<file>` does not exist. `file` is a plain file name |
 
@@ -818,8 +820,13 @@ Rules that follow from "never guessed":
   `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an
   older one without `Edition` is internal or public when its install directory (the key's
   default value) holds no `LexActivator.dll`, which only OEM-licensed editions ship. The
-  entry's `replace` therefore holds for `Edition` = `internal`, or for no `Edition` and no
-  `LexActivator.dll`. `Edition` `leia` or any other value is never replaced, nor is a copy
+  entry's `replace` therefore holds for `Edition` = `internal`, or for no `Edition`, no
+  `LexActivator.dll` and no `-leia` in `Version` (`registry_sz_lacks`). That last condition
+  keeps out a public build from before `Edition` existed: its `Version` carries `-leia`
+  (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not (`0.5.0+207.36565b7`,
+  `0.5.1-v0.5.1-rc3-QA+18.abcdef0`), and since equal versions are replaced, without it every
+  install or update of leia-conversion would reinstall the same ~279 MB public build under
+  UAC. `Edition` `leia` or any other value is never replaced, nor is a copy
   newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
   generator writes `replace` only next to a resolved asset.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's

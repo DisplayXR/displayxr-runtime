@@ -335,13 +335,16 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(a["installer"]["args"], ["/S"])
         self.assertEqual(a["installed"]["path"], "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version")
         # ADR-064 §6 Amendment 1: an internal or research copy already present is replaced
-        # with this build. Replaceable = Edition "internal", or no Edition and no OEM
-        # licensing library in the install directory (the key's default value).
+        # with this build. Replaceable = Edition "internal", or no Edition, no OEM
+        # licensing library in the install directory (the key's default value) and no
+        # `-leia` in Version (a public build from before Edition, e.g. leia1, is not
+        # reinstalled on every install/update).
         key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD"
         self.assertEqual(ext["replace"], {"when": [
             [{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
             [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
-             {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "LexActivator.dll"}],
+             {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "LexActivator.dll"},
+             {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
         ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
 
@@ -587,7 +590,8 @@ class Schema2Validation(unittest.TestCase):
         asset = {"windows-x64": {"installed": {"kind": "registry_sz", "path": key + "\\Version"}}}
         good = {"when": [[{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
                          [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
-                          {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "x.dll"}]]}
+                          {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "x.dll"},
+                          {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-x"}]]}
 
         def problems(replace, a=asset):
             req = {"kind": "external", "name": "v", "replace": replace}
@@ -610,6 +614,12 @@ class Schema2Validation(unittest.TestCase):
                  "non-empty string"),
                 ({"when": [[{"kind": "registry_sz_equals", "key": key, "value": "E", "equals": ""}]]},
                  "equals must be"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": ""}]]},
+                 "substring must be"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "Version"}]]},
+                 "takes exactly"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "", "substring": "-x"}]]},
+                 "non-empty string"),
                 ({"when": [[{"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "..\\x"}]]},
                  "plain file name")):
             with self.subTest(bad=bad):

@@ -521,6 +521,7 @@ HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min")
 # inside `replace`. `value` "" names a key's default value.
 REPLACE_KEYS = {
     "registry_sz_equals": ("key", "value", "equals"),
+    "registry_sz_lacks": ("key", "value", "substring"),
     "registry_value_absent": ("key", "value"),
     "file_absent_in_registry_dir": ("key", "value", "file"),
 }
@@ -1103,8 +1104,13 @@ V2_ITEMS = {
                 # (ADR-064 §6, Amendment 1). The installer writes `Edition` (internal |
                 # leia | an OEM licence name) from the build after 0.5.1 on; a build
                 # without it is told apart by the licensing library an OEM-licensed
-                # edition ships in its install directory (the key's default value).
-                # Never `leia`, never an OEM edition, never a newer copy (dxr-get's
+                # edition ships in its install directory (the key's default value), and
+                # from a public build of the same era by its Version string: public builds
+                # carry `-leia` (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not
+                # (`0.5.0+207.36565b7`, `0.5.1-v0.5.1-rc3-QA+18.abcdef0`). Without that
+                # third condition an installed leia1 would match, and with equal-version ->
+                # replace every install/update of leia-conversion would reinstall the same
+                # public build under UAC. Never `leia`, never an OEM edition, never a newer copy (dxr-get's
                 # version guard), never on a machine with KeepExistingPrerequisites.
                 # Emitted only with the resolved asset: there is nothing to replace with
                 # otherwise.
@@ -1115,7 +1121,9 @@ V2_ITEMS = {
                         [{"kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                           "value": "Edition"},
                          {"kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
-                          "value": "", "file": "LexActivator.dll"}],
+                          "value": "", "file": "LexActivator.dll"},
+                         {"kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Version", "substring": "-leia"}],
                     ],
                 },
             },
@@ -1445,6 +1453,8 @@ def _replace_problems(where, req):
                            "file_absent_in_registry_dir only)")
             if kind == "registry_sz_equals" and not _str(cond["equals"]):
                 out.append(f"{at}: equals must be a non-empty string")
+            if kind == "registry_sz_lacks" and not _str(cond["substring"]):
+                out.append(f"{at}: substring must be a non-empty string")
             if kind == "file_absent_in_registry_dir" and not (
                     _str(cond["file"]) and not re.search(r"[\\/:%]", cond["file"]) and cond["file"] not in (".", "..")):
                 out.append(f"{at}: file must be a plain file name")

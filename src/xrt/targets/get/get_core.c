@@ -761,6 +761,32 @@ eq_nocase(const char *a, const char *b)
 	return *a == *b;
 }
 
+//! ASCII case-insensitive substring test.
+static bool
+contains_nocase(const char *hay, const char *needle)
+{
+	const size_t n = strlen(needle);
+	for (; *hay != '\0'; hay++) {
+		size_t i = 0;
+		for (; i < n && hay[i] != '\0'; i++) {
+			char x = hay[i], y = needle[i];
+			if (x >= 'A' && x <= 'Z') {
+				x = (char)(x - 'A' + 'a');
+			}
+			if (y >= 'A' && y <= 'Z') {
+				y = (char)(y - 'A' + 'a');
+			}
+			if (x != y) {
+				break;
+			}
+		}
+		if (i == n) {
+			return true;
+		}
+	}
+	return n == 0;
+}
+
 //! A plain file name: no directory part, nothing that walks out of the directory.
 static bool
 plain_file_name(const char *f)
@@ -788,6 +814,17 @@ replace_condition(const cJSON *r, const struct dxr_env *env, char *why, size_t w
 		const char *want = jstr(r, "equals");
 		if (want != NULL && env->reg_sz(env->user, path, v, sizeof(v)) && eq_nocase(v, want)) {
 			(void)snprintf(why, why_size, "%s = %s", path, v);
+			return true;
+		}
+		return false;
+	}
+	if (strcmp(kind, "registry_sz_lacks") == 0) {
+		// The string value reads, and does not contain `substring` (ASCII case
+		// ignored). Unreadable is not "lacks": nothing is established.
+		const char *sub = jstr(r, "substring");
+		if (sub != NULL && sub[0] != '\0' && env->reg_sz(env->user, path, v, sizeof(v)) &&
+		    !contains_nocase(v, sub)) {
+			(void)snprintf(why, why_size, "%s = %s (no \"%s\")", path, v, sub);
 			return true;
 		}
 		return false;

@@ -462,8 +462,11 @@ whatever else is research-only.
 
 The one catalog entry that uses it today is the leia-conversion item's prerequisite
 (component-catalog.md § Generating it): an `Edition` value of `internal`, or no
-`Edition` and no licensing library in the install directory, is replaced; `Edition` `leia`
-(the public build) or any other value (a vendor-licensed edition) is not.
+`Edition`, no licensing library in the install directory and no `-leia` in `Version`, is
+replaced; `Edition` `leia` (the public build) or any other value (a vendor-licensed edition)
+is not, nor is a public build from before `Edition` existed (its `Version` reads like
+`0.5.1-v0.5.1-leia1-DEV+214.4278742`). Without that last condition such a copy, at the
+catalog's own number, would be reinstalled on every install or update of the item.
 
 ## Downloads
 

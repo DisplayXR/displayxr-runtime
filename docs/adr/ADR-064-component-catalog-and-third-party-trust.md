@@ -264,7 +264,12 @@ installer over such a copy, before the item, when the item is installed or updat
 - **What is replaced.** Only a copy the rule positively identifies (an internal or research
   build); a condition that cannot be read never identifies one. A vendor-licensed (OEM)
   edition, the public edition itself, and a copy **newer** than the catalog's are never
-  replaced; equal versions are, because two editions can share a number.
+  replaced; equal versions are, because two editions can share a number. "The public
+  edition itself" includes a public build from before the edition was recorded: for the
+  leia-conversion runtime the legacy rule (no `Edition`, no OEM licensing library) also
+  requires that `Version` carry no `-leia`, which every public build's does
+  (`…-leia1-DEV…`). Without it an installed public leia1, at the catalog's own number,
+  would be reinstalled on every install or update of the item.
 - **When.** Only while the item that requires it is being installed or updated. Listing a
   current item reports the copy as replaceable and does nothing.
 - **Opt-out.** A machine setting (`KeepExistingPrerequisites`, dxr-get.md) keeps every

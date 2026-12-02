@@ -1422,7 +1422,8 @@ lc_with_replace()
 	cJSON *replace = cJSON_Parse(R"json({ "when": [
 	  [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition", "equals": "internal" } ],
 	  [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition" },
-	    { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "", "file": "LexActivator.dll" } ]
+	    { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "", "file": "LexActivator.dll" },
+	    { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "substring": "-leia" } ]
 	] })json");
 	REQUIRE(replace != nullptr);
 	cJSON_AddItemToObject(ext, "replace", replace);
@@ -1518,10 +1519,28 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", "Internal");
 		check({"update", true, true});
 	}
-	SECTION("no Edition and no licensing library: an older public or internal build, updated")
+	SECTION("no Edition, no licensing library, internal Version: an older internal build, updated")
 	{
-		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
+		present("0.5.0+207.36565b7", nullptr);
 		check({"update", true, true});
+	}
+	SECTION("no Edition, no licensing library, internal QA build at the catalog's number: updated")
+	{
+		present("0.5.1-v0.5.1-rc3-QA+18.abcdef0", nullptr);
+		dxr_plan p = check({"update", true, true});
+		CHECK(std::string(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->installed) ==
+		      "0.5.1-v0.5.1-rc3-QA+18.abcdef0");
+	}
+	SECTION("no Edition, no licensing library, public leia1 build: untouched (no reinstall loop)")
+	{
+		// The public build from before `Edition` existed. Equal numeric version, and the
+		// legacy group's first two conditions hold; only `-leia` in Version keeps it from
+		// being reinstalled on every install/update of leia-conversion.
+		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
+		dxr_plan p = check({"none", false, false});
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		CHECK(p.total_size == LC_SIZE);
+		CHECK(p.total_download == LC_SIZE);
 	}
 	SECTION("no Edition, licensing library present: a licensed edition, untouched")
 	{
@@ -1629,6 +1648,21 @@ TEST_CASE("replace conditions: malformed or unreadable never makes a copy replac
 	// `registry_value_absent` on a key that is not there is not "absent": nothing is established.
 	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
 	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\Other", "value": "Edition" } ] ] } })json"));
+	// `registry_sz_lacks`: holds only when the value reads and lacks the substring (case ignored).
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "C:\\V";
+	CHECK(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "-leia" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0-v1.0.0-LEIA2-DEV+1.abc";
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "-leia" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0";
+	// An unreadable value, an empty or missing substring: never holds.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Missing", "substring": "-leia" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version" } ] ] } })json"));
 	// No `replace`, or an installed version that cannot be read.
 	CHECK_FALSE(replaceable(R"json({ })json"));
 	m.sz.erase("HKLM\\SOFTWARE\\V\\R\\Version");
