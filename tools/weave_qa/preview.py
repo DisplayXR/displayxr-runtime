@@ -4,8 +4,8 @@
 """Live position check for weave QA: shows what the SR tracker and the stereo camera see,
 and says whether the camera is in a good position.
 
-It points the tracker at the stereo camera, shows pattern A on the panel (held, not
-alternating), and opens a window on another monitor with:
+It points the tracker at the stereo camera, shows patterns A and B on the panel (alternating
+every 250 ms, as a sweep does), and opens a window on another monitor with:
   - a status bar: GOOD POSITION, or what to change;
   - the tracker's own view (what it has to find the camera in);
   - the stereo camera's two lenses.
@@ -19,6 +19,7 @@ import ctypes
 import ctypes.wintypes as w
 import glob
 import os
+import queue
 import struct
 import subprocess
 import sys
@@ -31,6 +32,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyse as an  # noqa: E402
 import capture  # noqa: E402
+import gpu_flow  # noqa: E402
+import gpu_frames  # noqa: E402
 import sweep  # noqa: E402
 import live  # noqa: E402
 import pattern  # noqa: E402
@@ -188,6 +191,63 @@ def rough_crosstalk(img, eye):
     return max(0.0, 100.0 * (other - black) / (own - black))
 
 
+WINDOW_FRAMES = 15                                # half a second at 30 fps, the sweep's window
+
+
+def window_value(hist):
+    """(crosstalk %, marker slots seen) of one lens over its last half second of records, by
+    the sweep's rule: median per pattern, then the mean of A and B (one pattern alone carries
+    an offset the pair cancels). Markers: slots 0-3 seen by either pattern, whichever saw more."""
+    per = {"A": [], "B": []}
+    seen = {"A": set(), "B": set()}
+    for h in hist:
+        if h is None:
+            continue
+        pat, v, ids = h
+        if pat in per:
+            seen[pat] |= {i % 4 for i in ids}
+            if v is not None:
+                per[pat].append(v)
+    ab = [float(np.median(per[p])) if len(per[p]) >= sweep.MIN_PER_PATTERN else None for p in "AB"]
+    return (None if None in ab else float(np.mean(ab))), max(seen.values(), key=len)
+
+
+def gpu_analysis(frames, eyes, xt, stop):
+    """Camera JPEGs from `frames` -> GPU crosstalk per lens into `xt` (median of the last half
+    second) and a 1/4-size BGR picture into `eyes`, until `stop` is set."""
+    gpu_frames.warm()
+    stream = gpu_flow.Stream(sweep.SQUEEZE)
+    from concurrent.futures import ThreadPoolExecutor
+    ex = ThreadPoolExecutor(2)
+    rgb = not bool(int(gpu_frames._bgr()))
+    while not stop.is_set():
+        try:
+            batch = [frames.get(timeout=0.2)]
+        except queue.Empty:
+            continue
+        while len(batch) < 4 and not frames.empty():
+            batch.append(frames.get_nowait())
+        try:
+            ims = gpu_frames._decode(batch, ex)
+            slots = [None if im is None else stream.frame(im) for im in ims]
+            got = stream.flush()
+        except Exception as e:  # noqa: BLE001  a bad frame must not stop the preview
+            print("analysis:", e)
+            continue
+        last = next((im for im in reversed(ims) if im is not None), None)
+        if last is not None:
+            small = last[::4, ::4, ::-1] if rgb else last[::4, ::4]
+            eyes.put(np.ascontiguousarray(small.get()))
+        for j in slots:
+            recs = [] if j is None else got[j]
+            for lens in "LR":
+                r = next((r for r in recs if r["lens"] == lens), None)
+                hist = xt[lens + "_h"]
+                hist.append(None if r is None else (r["pattern"], r["xt"], [int(i) for i in r["seen"]]))
+                del hist[:-WINDOW_FRAMES]
+                xt[lens], xt["seen_" + lens] = window_value(hist)
+
+
 def xt_colour(v):
     return (130, 130, 130) if v is None else GREEN if v < 10 else AMBER if v < 15 else RED
 
@@ -198,7 +258,7 @@ def xt_panel(h, w, xl, xr):
     cv2.putText(panel, "crosstalk", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 1, cv2.LINE_AA)
     line_h = (h - 34) // 2
     for i, (name, v) in enumerate((("L", xl), ("R", xr))):
-        txt = f"{name} {v:.1f}%" if v is not None else f"{name}  --"
+        txt = f"{name}  --" if v is None else f"{name} >999%" if v > 999 else f"{name} {v:.1f}%"
         scale = 1.0
         while True:                                  # grow until the line is full
             (tw, th), _ = cv2.getTextSize(txt if v is not None else "R 88.8%", cv2.FONT_HERSHEY_DUPLEX,
@@ -256,70 +316,25 @@ def main():
     eyes, trk = Latest(), Latest()
     tv = TrackerView(serial)
 
-    def eyes_loop():
-        # Preview: ffmpeg decodes the 4K side-by-side stream and shrinks it to 1920x1080 GREY
-        # (each lens 960x1080, still 2x squeezed like the original) with a small input buffer, so
-        # the picture cannot fall behind. Grey keeps 30 fps (colour at this size manages ~8) and
-        # is what the crosstalk analysis reads (its grey steps). Sweeps keep capture.py's path.
-        W, H = 1920, 1080
-        cmd = [capture.find_ffmpeg(a.ffmpeg), "-hide_banner", "-loglevel", "error",
-               "-fflags", "nobuffer", "-flags", "low_delay",
-               "-f", "dshow", "-rtbufsize", "16M", "-vcodec", "mjpeg", "-video_size", "3840x2160",
-               "-framerate", "30", "-i", f"video={a.camera}",
-               "-vf", f"scale={W}:{H}:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        n = W * H
-        try:
-            while not stop.is_set():
-                buf = bytearray()
-                while len(buf) < n:
-                    chunk = p.stdout.read(n - len(buf))
-                    if not chunk:
-                        err = p.stderr.read().decode(errors="replace").strip()
-                        print("stereo camera:", err[-300:] or "stream ended")
-                        return
-                    buf += chunk
-                eyes.put(np.frombuffer(bytes(buf), np.uint8).reshape(H, W))
-        finally:
-            p.kill()
+    # Stereo camera -> NVIDIA GPU, the same path as live.py: ffmpeg passes the camera's own
+    # JPEGs through (no decode), nvJPEG decodes them on the GPU, gpu_flow.Stream measures the
+    # crosstalk at FULL resolution (the same measurement as a sweep), and a 1/4-size copy is
+    # brought back only for the lens pictures. No CPU pixel work.
+    frames = queue.Queue(maxsize=4)
+    xt = {"L": None, "R": None, "L_h": [], "R_h": [], "seen_L": set(), "seen_R": set(), "dropped": 0}
 
-    xt = {"L": None, "R": None, "L_h": [], "R_h": [], "seen_L": set(), "seen_R": set()}
+    def eyes_loop():
+        for data in live.camera_frames(a.camera, a.ffmpeg, 0):
+            if stop.is_set():
+                return
+            try:
+                frames.put_nowait(data)
+            except queue.Full:                       # the GPU is behind: drop, never stall the camera
+                xt["dropped"] += 1
+        print("stereo camera: stream ended")
 
     def analysis_loop():
-        # The sweep's own per-lens analysis (sweep.detect / homography / analyse.read_rows /
-        # lens_record) on the newest frame, ~5 times a second, so the live number is the same
-        # measurement as a sweep's.
-        done = 0.0
-        while not stop.is_set():
-            img, t = eyes.get()
-            if img is None or t == done:
-                time.sleep(0.02)
-                continue
-            done = t
-            half = img.shape[1] // 2
-            for lens, part in (("L", img[:, :half]), ("R", img[:, half:])):
-                v, seen = None, set()
-                try:
-                    d = sweep.detect(part)
-                    if d is not None:
-                        pat, seen_ids, corners = d
-                        seen = set(int(i) for i in seen_ids) if seen_ids is not None else set()
-                        hm = sweep.homography(pat, seen_ids, corners)
-                        if hm is not None:
-                            bgr = cv2.cvtColor(part, cv2.COLOR_GRAY2BGR)
-                            lev, clip, _ = an.read_rows(bgr, hm)
-                            rec = sweep.lens_record(lens, pat, seen_ids, corners, hm, lev, clip,
-                                                    (part.shape[1], part.shape[0]))
-                            v = rec["xt"]
-                except Exception as e:  # noqa: BLE001  a bad frame must not stop the preview
-                    print("analysis:", e)
-                hist = xt[lens + "_h"]
-                hist.append(v)
-                del hist[:-5]
-                vals = [x for x in hist if x is not None]
-                xt[lens] = float(np.median(vals)) if len(vals) >= 2 else None
-                xt["seen_" + lens] = seen
-            time.sleep(0.15)
+        gpu_analysis(frames, eyes, xt, stop)
 
     def tracker_loop():
         last = None
@@ -339,8 +354,8 @@ def main():
     t0 = time.time()
     with StereoCameraTarget(minutes=a.minutes + 1, log=print):
         try:
-            env = dict(os.environ, DISPLAYXR_WEAVE_PATTERN=patterns[0] + ";" + patterns[0],
-                       DISPLAYXR_WEAVE_PATTERN_PERIOD_MS="3600000")
+            env = dict(os.environ, DISPLAYXR_WEAVE_PATTERN=";".join(patterns),
+                       DISPLAYXR_WEAVE_PATTERN_PERIOD_MS="250")   # as --sweep / --live
             app = subprocess.Popen([a.app], env=env, cwd=os.path.dirname(a.app),
                                    startupinfo=winplace.primary_startupinfo())
             tracking = AppTracking(a.app, t0)
@@ -385,8 +400,8 @@ def main():
                 lens_l = lens_r = None
                 if e_img is not None:
                     hw = e_img.shape[1] // 2
-                    lens_l = cv2.cvtColor(cv2.resize(e_img[:, :hw], (640, 360)), cv2.COLOR_GRAY2BGR)
-                    lens_r = cv2.cvtColor(cv2.resize(e_img[:, hw:], (640, 360)), cv2.COLOR_GRAY2BGR)
+                    lens_l = cv2.resize(e_img[:, :hw], (640, 360), interpolation=cv2.INTER_AREA)
+                    lens_r = cv2.resize(e_img[:, hw:], (640, 360), interpolation=cv2.INTER_AREA)
                 seen_l, seen_r = xt["seen_L"], xt["seen_R"]
                 st["xl"], st["xr"] = xt["L"], xt["R"]
                 state = tracking.poll()
