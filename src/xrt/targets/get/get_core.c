@@ -1671,7 +1671,11 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 		// `install <id>` is the question: what would it fetch for this item, is
 		// the item compatible with the runtime, what does it need from outside.
 		// The runtime item is the yardstick, not a thing to judge against itself.
-		double download = 0;
+		// `download` deducts the download cache; `install_size` does not: the bytes of
+		// every installer `install <id>` would run for this item. A front end needs both,
+		// because `download` 0 means "nothing to fetch", not "nothing to install" -- with
+		// everything cached it is 0 while a prerequisite's installer still runs.
+		double download = 0, install_size = 0;
 		bool compatible = true;
 		cJSON *pre = cJSON_CreateArray();
 		const char *cls = dxr_item_class(it);
@@ -1679,6 +1683,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 			if (asset != NULL && (strcmp(state, "not_installed") == 0 || strcmp(state, "outdated") == 0 ||
 			                      strcmp(state, "rebuilt") == 0)) {
 				download = cJSON_IsNumber(sz) ? sz->valuedouble : 0;
+				install_size = download;
 				if (env->cached_bytes != NULL && sha != NULL && jstr(asset, "file") != NULL) {
 					double got = (double)env->cached_bytes(env->user, sha, jstr(asset, "file"),
 					                                       (uint64_t)download);
@@ -1693,6 +1698,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				// not the runtime or other items, which have rows of their own.
 				if (plan.steps[i].item == it && dxr_step_needs_work(&plan.steps[i])) {
 					download += plan.steps[i].download;
+					install_size += plan.steps[i].size;
 				}
 			}
 			for (int i = 0; i < plan.n_prereqs; i++) {
@@ -1711,6 +1717,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 			}
 		}
 		cJSON_AddNumberToObject(x, "download", compatible ? download : 0);
+		cJSON_AddNumberToObject(x, "install_size", compatible ? install_size : 0);
 		cJSON_AddBoolToObject(x, "compatible", compatible);
 		if (!compatible) {
 			cJSON_AddStringToObject(x, "incompatible_reason", plan.gate_reason);

@@ -282,7 +282,8 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `research`, `badge` | `research` is the catalog's flag (`false` when absent); a research item also carries `badge`: `"Research preview (non-commercial)"`, and its `detected` is always `none` |
 | `detected` | `high`, `low` or `none`: the best confidence among the item's detect rules that match this machine. `evidence` says what matched |
 | `size` | bytes of the item's own asset |
-| `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its unmet external prerequisites, minus what the download cache holds. `0` when nothing would be installed. The runtime and other required items are not included; they have rows of their own |
+| `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its unmet external prerequisites, minus what the download cache holds. `0` when nothing would be installed, **and** when everything is already in the cache. The runtime and other required items are not included; they have rows of their own |
+| `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus its unmet external prerequisites' assets). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
 | `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `info_url` |
 

@@ -36,6 +36,31 @@ public class CatalogTests
 
     // ── list --json ─────────────────────────────────────────────────────────
 
+    // An item with an external prerequisite whose installer is in the download cache, as is
+    // the item's: `download` 0, `install_size` both installers. Seen as "Download 638 KB".
+    private static string PrereqRow(string? installSize) => $$"""
+    {"schema":2,"items":[
+      {"id":"leia-conversion","name":"DXR Leia Conversion","class":"conversion_provider","registered_id":"leia-conversion",
+       "publisher":"displayxr","tier":"listed","installed":null,"available":"0.2.0","state":"not_installed","installable":true,
+       "receipt":false,"aliases":["leia_conversion"],"recommended":false,"research":false,"detected":"none",
+       "size":653328,"download":0,{{(installSize is null ? "" : $"\"install_size\":{installSize},")}}"compatible":true,
+       "prerequisites":[{"name":"Leia conversion runtime","met":false,"installable":true}]}
+    ]}
+    """;
+
+    [Fact]
+    public void SizeText_CountsAPrerequisitesInstallerWhenEverythingIsCached()
+    {
+        Assert.True(CatalogList.TryParse(PrereqRow("280042960"), out var list));
+        var i = Assert.Single(list!.Items);
+        Assert.Equal(280042960, i.InstallSize);
+        Assert.Equal("267 MB", i.SizeText); // not the item's own 638 KB
+
+        // An engine that predates `install_size`: the old fallback, unchanged.
+        Assert.True(CatalogList.TryParse(PrereqRow(null), out list));
+        Assert.Equal("638 KB", Assert.Single(list!.Items).SizeText);
+    }
+
     [Fact]
     public void Schema2_ReadsEveryFieldThePageShows()
     {

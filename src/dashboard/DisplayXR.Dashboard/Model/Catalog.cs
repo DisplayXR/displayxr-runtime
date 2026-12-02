@@ -37,7 +37,7 @@ public sealed record CatalogItem(
     string? Installed, string? Available, string State, bool Installable, bool Receipt, string? Listing,
     string Summary, IReadOnlyList<string> Aliases, bool Recommended, string Detected, string? Evidence,
     long Size, long Download, bool Compatible, string? IncompatibleReason, IReadOnlyList<CatalogPrereq> Prerequisites,
-    bool HasUninstallCommand = false, bool Research = false)
+    bool HasUninstallCommand = false, bool Research = false, long InstallSize = 0)
 {
     public bool IsRuntime => Class == "runtime";
 
@@ -85,12 +85,20 @@ public sealed record CatalogItem(
     /// </summary>
     public bool CanUninstall => IsInstalled && Receipt && HasUninstallCommand && !IsRuntime;
 
-    /// <summary>"48 MB": what Install would still fetch, else the item's own size; null when unknown.</summary>
+    /// <summary>
+    /// "48 MB": what Install would still fetch, else every installer it would run (the engine's
+    /// <c>install_size</c>: the item's own and its unmet prerequisites', cached or not), else the
+    /// item's own size; null when unknown. <c>download</c> 0 means "already downloaded", so it
+    /// must not fall back to <c>size</c> alone: that drops a prerequisite's installer (a 279 MB
+    /// one read "638 KB"). An engine that predates <c>install_size</c> falls back as before.
+    /// </summary>
     public string? SizeText
     {
         get
         {
-            long bytes = !IsInstalled || HasUpdate ? (Download > 0 ? Download : Size) : Size;
+            long bytes = !IsInstalled || HasUpdate
+                ? (Download > 0 ? Download : InstallSize > 0 ? InstallSize : Size)
+                : Size;
             return bytes > 0 ? CatalogText.Bytes(bytes) : null;
         }
     }
@@ -219,7 +227,7 @@ public sealed record CatalogList(int Schema, IReadOnlyList<CatalogItem> Items)
                     e.Arr("prerequisites").Where(p => p.ValueKind == JsonValueKind.Object && p.Str("name").Length > 0)
                         .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url")))
                         .ToArray(),
-                    e.Bool("can_uninstall"), e.Bool("research")))
+                    e.Bool("can_uninstall"), e.Bool("research"), e.Long("install_size")))
                 .ToArray();
             list = new CatalogList(root.Int("schema"), items);
             return true;
