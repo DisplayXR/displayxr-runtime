@@ -59,6 +59,19 @@ struct VkRenderer {
     // Per-eye per-swapchain-image framebuffers and image views
     std::vector<VkImageView> swapchainImageViews[2];
     std::vector<VkFramebuffer> framebuffers[2];
+    // The projection swapchain's images (eye-0 slot), for UploadViews().
+    std::vector<VkImage> swapchainImages;
+
+    // UploadViews() staging: host-visible buffers, each holding one view's bytes. An
+    // entry is never rewritten (a frame in flight may still read it); a new
+    // (contentId, size) gets a new entry, and a full cache is dropped after waitAll().
+    struct UploadStaging {
+        int contentId = -1;
+        uint32_t w = 0, h = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    std::vector<UploadStaging> uploadStaging;
 
     // Command pool + buffer for the init-time texture upload only.
     VkCommandPool commandPool = VK_NULL_HANDLE;
@@ -123,6 +136,19 @@ void RenderScene(
     const EyeRenderParams* eyes, int eyeCount,
     float zoomScale = 1.0f
 );
+
+// One view's pixels, copied as-is into the swapchain image (no shader, no colour conversion).
+struct ViewUpload {
+    uint32_t x, y, w, h;   // the view's rect in the swapchain image
+    uint32_t layer;        // array layer (0 for a tiled swapchain)
+    const uint8_t* px;     // w * h * 4 bytes, tightly packed, in the swapchain's byte order
+    int contentId;         // same id + same size = same bytes, so its staging buffer is reused
+};
+
+// Copies whole views into swapchain image `imageIndex` in place of RenderScene: one ring
+// frame (one submit, no wait), the image COLOR_ATTACHMENT_OPTIMAL before and after, as
+// RenderScene leaves it. Returns false (nothing recorded) if a staging buffer cannot be made.
+bool UploadViews(VkRenderer& renderer, uint32_t imageIndex, const ViewUpload* views, int count);
 
 // Cleanup
 void CleanupVkRenderer(VkRenderer& renderer);

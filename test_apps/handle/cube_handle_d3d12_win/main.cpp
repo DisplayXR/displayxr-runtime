@@ -20,6 +20,7 @@
 #include "logging.h"
 #include "projection_depth.h"
 #include "stereo_photo_test.h" // XR_DXR_cursor_depth v7 test content (ADR-046 Amendment 3)
+#include "weave_pattern_test.h" // tools/weave_qa: side-by-side test patterns, one half per view
 #include "text_overlay.h"
 #include "tracking_loss_director.h" // MANUAL eye-tracking demo (T + L)
 #include "xr_session.h"
@@ -115,6 +116,36 @@ static constexpr UINT kCursorVisMsg = WM_APP + 0x2C5;
 
 // Fullscreen state
 static bool g_fullscreen = false;
+// weave QA pattern mode: fullscreen always goes to the 3D panel (its desktop position from
+// xrGetSystemProperties), not to whichever monitor the window happened to open on.
+static bool g_fullscreenOnPanel = false;
+static uint32_t g_panelPxW = 0, g_panelPxH = 0;   // the 3D panel's native mode (display info)
+
+// The monitor whose current mode is the 3D panel's resolution; the primary monitor if none or
+// several match. Used instead of the runtime's desktop position, which can name the wrong
+// monitor when a second screen is on (seen with runtime v2.59.1: the laptop's origin).
+static HMONITOR FindPanelMonitor()
+{
+    struct Ctx { HMONITOR hit; int n; } ctx = {nullptr, 0};
+    if (g_panelPxW && g_panelPxH) {
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
+            Ctx* c = (Ctx*)lp;
+            MONITORINFOEXW mi = {};
+            mi.cbSize = sizeof(mi);
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (GetMonitorInfoW(m, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth == g_panelPxW && dm.dmPelsHeight == g_panelPxH) {
+                c->hit = m;
+                c->n++;
+            }
+            return TRUE;
+        }, (LPARAM)&ctx);
+    }
+    if (ctx.n == 1) return ctx.hit;
+    POINT origin = {0, 0};
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
 static RECT g_savedWindowRect = {};
 static DWORD g_savedWindowStyle = 0;
 
@@ -301,6 +332,7 @@ static void ToggleFullscreen(HWND hwnd) {
         GetWindowRect(hwnd, &g_savedWindowRect);
 
         HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (g_fullscreenOnPanel) hMonitor = FindPanelMonitor();
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfo(hMonitor, &mi);
 
@@ -378,7 +410,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (wParam == VK_F11) {
-            ToggleFullscreen(hwnd);
+            if (!g_fullscreenOnPanel) ToggleFullscreen(hwnd);   // weave QA stays fullscreen
             return 0;
         }
         // #542: 'H' toggles the HARDWARE display state alone for the current
@@ -832,6 +864,136 @@ static bool StereoPhotoWriteView(D3D12Renderer& r, ID3D12Resource* target, int e
     src.pResource = up.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint = g_photoCache.footprint;
+    r.commandList->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    r.commandList->ResourceBarrier(1, &barrier);
+    if (FAILED(r.commandList->Close())) return false;
+    ID3D12CommandList* lists[] = {r.commandList.Get()};
+    r.commandQueue->ExecuteCommandLists(1, lists);
+    r.fenceValue++;
+    r.commandQueue->Signal(r.fence.Get(), r.fenceValue);
+    if (r.fence->GetCompletedValue() < r.fenceValue) {
+        r.fence->SetEventOnCompletion(r.fenceValue, r.fenceEvent);
+        WaitForSingleObject(r.fenceEvent, INFINITE);
+    }
+    return true;
+}
+
+// tools/weave_qa (DISPLAYXR_WEAVE_PATTERN): side-by-side test images, the left half in
+// view 0 and the right half in view 1, full screen, with no cube or HUD, so a stereo camera
+// in front of the panel can measure the weave (test_apps/common/weave_pattern_test.h).
+// Same upload path as the stereo photo: one upload buffer per pattern half, refilled only
+// when the shown image (or the view size) changes, copied into the view's rect. The image
+// is COMMON between passes (RenderScene's state contract).
+static dxr_test::WeavePattern g_weavePattern;
+static struct {
+    uint32_t w = 0, h = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    ComPtr<ID3D12Resource> upload[2];
+    int image[2] = {-1, -1};
+} g_patternCache;
+
+static bool WeavePatternWriteView(D3D12Renderer& r, ID3D12Resource* target, int eye, uint32_t x, uint32_t y,
+                                  uint32_t w, uint32_t h)
+{
+    const D3D12_RESOURCE_DESC desc = target->GetDesc();
+    bool bgra;
+    switch (desc.Format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: bgra = true; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: bgra = false; break;
+    default: {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LOG_ERROR("weave pattern: swapchain format %d is not 8-bit RGBA/BGRA - cannot show the pattern",
+                      (int)desc.Format);
+        }
+        return false;
+    }
+    }
+    if (eye < 0 || w == 0 || h == 0 || x + w > desc.Width || y + h > desc.Height) return false;
+    const int e = eye == 0 ? 0 : 1; // two halves; any further view gets the right one (as view() does)
+    static int logged = -1;
+    const int shown = g_weavePattern.current();
+    if (shown != logged && eye == 0) {
+        logged = shown;
+        LOG_INFO("weave pattern: showing %s in %ux%u per view (format %d)",
+                 g_weavePattern.images[shown].path.c_str(), w, h, (int)desc.Format);
+    }
+    if (g_patternCache.w != w || g_patternCache.h != h || g_patternCache.format != desc.Format) {
+        g_patternCache.w = w;
+        g_patternCache.h = h;
+        g_patternCache.format = desc.Format;
+        // Every copy below is waited for before returning, so the old buffers are idle.
+        g_patternCache.upload[0].Reset();
+        g_patternCache.upload[1].Reset();
+        D3D12_RESOURCE_DESC view = desc;
+        view.Width = w;
+        view.Height = h;
+        view.DepthOrArraySize = 1;
+        view.MipLevels = 1;
+        UINT rows = 0;
+        UINT64 rowSize = 0, total = 0;
+        r.device->GetCopyableFootprints(&view, 0, 1, 0, &g_patternCache.footprint, &rows, &rowSize, &total);
+    }
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = g_patternCache.footprint;
+    ComPtr<ID3D12Resource>& up = g_patternCache.upload[e];
+    if (!up) {
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC buf = {};
+        buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buf.Width = (UINT64)fp.Footprint.RowPitch * h;
+        buf.Height = 1;
+        buf.DepthOrArraySize = 1;
+        buf.MipLevels = 1;
+        buf.SampleDesc.Count = 1;
+        buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(&up)))) {
+            LOG_ERROR("weave pattern: upload buffer creation failed (view %d)", e);
+            return false;
+        }
+        g_patternCache.image[e] = -1;
+    }
+    if (g_patternCache.image[e] != shown) {
+        const std::vector<uint8_t>& px = g_weavePattern.view(e, w, h, bgra);
+        uint8_t* mapped = nullptr;
+        const D3D12_RANGE none = {0, 0};
+        if (FAILED(up->Map(0, &none, reinterpret_cast<void**>(&mapped)))) return false;
+        for (uint32_t row = 0; row < h; row++) {
+            memcpy(mapped + (size_t)row * fp.Footprint.RowPitch, px.data() + (size_t)row * w * 4, (size_t)w * 4);
+        }
+        up->Unmap(0, nullptr);
+        // The image view() resampled (it reads the clock itself, so it can be one past `shown`).
+        g_patternCache.image[e] = g_weavePattern.cache[e].image;
+    }
+
+    if (FAILED(r.commandAllocator->Reset()) || FAILED(r.commandList->Reset(r.commandAllocator.Get(), nullptr))) {
+        return false;
+    }
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = target;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    r.commandList->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = target;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0; // this app's swapchain is tiled (one array layer)
+    D3D12_TEXTURE_COPY_LOCATION src = {};
+    src.pResource = up.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = fp;
     r.commandList->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -1644,9 +1806,13 @@ static void RenderThreadFunc(
 
                                 // Amendment 3 test content: the stereo photo in
                                 // place of the cube (3D only; 2D keeps the cube).
-                                const bool photoDrawn =
-                                    g_stereoPhoto && !monoMode &&
-                                    StereoPhotoWriteView(*renderer, swapchainTexture, eye, eyeCount, vpX, vpY, vpW, vpH);
+                                const bool patternDrawn =
+                                    // In 2D (mono) too: the pattern always fills the window.
+                                    g_weavePattern.active() &&
+                                    WeavePatternWriteView(*renderer, swapchainTexture, eye, vpX, vpY, vpW, vpH);
+                                const bool photoDrawn = patternDrawn ||
+                                    (g_stereoPhoto && !monoMode &&
+                                    StereoPhotoWriteView(*renderer, swapchainTexture, eye, eyeCount, vpX, vpY, vpW, vpH));
                                 if (!photoDrawn) {
                                     RenderScene(*renderer, swapchainTexture, rtvIdx,
                                         vpX, vpY,
@@ -1696,7 +1862,8 @@ static void RenderThreadFunc(
                         }
 
                         // Render HUD to window-space layer swapchain
-                        if (rendered && inputSnapshot.hudVisible && hud && xr->hasHudSwapchain && hudSwapchainImages) {
+                        if (rendered && inputSnapshot.hudVisible && !g_weavePattern.active() && hud && xr->hasHudSwapchain &&
+                            hudSwapchainImages) {
                             uint32_t hudImageIndex;
                             if (AcquireHudSwapchainImage(*xr, hudImageIndex)) {
                                 std::wstring sessionText(xr->systemName, xr->systemName + strlen(xr->systemName));
@@ -2116,6 +2283,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         g_stereoPhoto = g_cursorMeasured || (sp != nullptr && sp[0] == '1');
     }
 
+    {
+        std::string bad;
+        if (g_weavePattern.loadFromEnvironment(bad)) {
+            if (!bad.empty()) {
+                LOG_ERROR("weave pattern: cannot load %s", bad.c_str());
+                CleanupOpenXR(xr);
+                ShutdownLogging();
+                return 3;
+            }
+            LOG_INFO("weave pattern: %d image(s), %d ms each, full screen", (int)g_weavePattern.images.size(),
+                     g_weavePattern.periodMs);
+        }
+    }
+
     // INV-1.3: open on the 3D panel (#715) — one-shot move to the panel's
     // desktop position reported by xrGetSystemProperties (virtual-screen
     // coords, top-down; (0,0) = primary/unknown is safe), BEFORE
@@ -2123,6 +2304,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // panel from the start.
     SetWindowPos(hwnd, nullptr, g_displayScreenLeft, g_displayScreenTop, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // Weave QA: fill the panel BEFORE the session starts, so the display processor sees the
+    // window on the panel from the first frame (one 3D request, no 2D->3D flip).
+    if (g_weavePattern.active() && !g_fullscreen) {
+        g_fullscreenOnPanel = true;
+        g_panelPxW = xr.displayPixelWidth;
+        g_panelPxH = xr.displayPixelHeight;
+        ToggleFullscreen(hwnd);
+    }
 
     // Get D3D12 graphics requirements
     LUID adapterLuid;
@@ -2315,6 +2504,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     ShowWindow(hwnd, nCmdShow);
+    if (g_weavePattern.active() && !g_fullscreen) ToggleFullscreen(hwnd); // the pattern fills the panel
     UpdateWindow(hwnd);
 
     LOG_INFO("");

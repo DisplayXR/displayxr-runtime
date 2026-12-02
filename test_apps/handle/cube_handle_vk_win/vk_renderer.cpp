@@ -1244,6 +1244,7 @@ bool CreateSwapchainFramebuffers(VkRenderer& renderer, int eye,
     uint32_t width, uint32_t height, VkFormat colorFormat)
 {
     VkDevice device = renderer.device;
+    if (eye == 0) renderer.swapchainImages.assign(images, images + count);
 
     // Create depth image for this eye
     {
@@ -1540,6 +1541,114 @@ void RenderScene(
     }
 }
 
+static void DestroyUploadStaging(VkRenderer& renderer) {
+    for (VkRenderer::UploadStaging& s : renderer.uploadStaging) {
+        if (s.buffer) vkDestroyBuffer(renderer.device, s.buffer, nullptr);
+        if (s.memory) vkFreeMemory(renderer.device, s.memory, nullptr);
+    }
+    renderer.uploadStaging.clear();
+}
+
+bool UploadViews(VkRenderer& renderer, uint32_t imageIndex, const ViewUpload* views, int count) {
+    if (imageIndex >= renderer.swapchainImages.size() || count <= 0) return false;
+
+    // Staging first, so a failure leaves no ring frame open.
+    std::vector<VkBuffer> src((size_t)count, VK_NULL_HANDLE);
+    for (int i = 0; i < count; i++) {
+        const ViewUpload& v = views[i];
+        if (v.w == 0 || v.h == 0 || v.px == nullptr) return false;
+        for (const VkRenderer::UploadStaging& s : renderer.uploadStaging) {
+            if (s.contentId == v.contentId && s.w == v.w && s.h == v.h) {
+                src[i] = s.buffer;
+                break;
+            }
+        }
+        if (src[i] != VK_NULL_HANDLE) continue;
+        if (renderer.uploadStaging.size() >= 8) {
+            // Rare (a view-size change): drop them all once nothing in flight reads them.
+            renderer.ring.waitAll();
+            DestroyUploadStaging(renderer);
+            for (int j = 0; j < i; j++) src[j] = VK_NULL_HANDLE;
+            i = -1; // look the earlier views up again (they are recreated below)
+            continue;
+        }
+        VkRenderer::UploadStaging s;
+        s.contentId = v.contentId;
+        s.w = v.w;
+        s.h = v.h;
+        const VkDeviceSize size = (VkDeviceSize)v.w * v.h * 4;
+        if (!CreateBuffer(renderer.device, renderer.physicalDevice, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          s.buffer, s.memory)) {
+            LOG_ERROR("UploadViews: staging buffer creation failed (%ux%u)", v.w, v.h);
+            return false;
+        }
+        void* mapped = nullptr;
+        if (vkMapMemory(renderer.device, s.memory, 0, size, 0, &mapped) != VK_SUCCESS) {
+            vkDestroyBuffer(renderer.device, s.buffer, nullptr);
+            vkFreeMemory(renderer.device, s.memory, nullptr);
+            return false;
+        }
+        memcpy(mapped, v.px, (size_t)size);
+        vkUnmapMemory(renderer.device, s.memory);
+        renderer.uploadStaging.push_back(s);
+        src[i] = s.buffer;
+    }
+
+    VkCommandBuffer cmd = renderer.ring.beginFrame();
+    if (cmd == VK_NULL_HANDLE) {
+        LOG_ERROR("UploadViews: ring.beginFrame failed");
+        return false;
+    }
+    const VkImage image = renderer.swapchainImages[imageIndex];
+
+    // COLOR_ATTACHMENT_OPTIMAL (the acquired image's layout, and RenderScene's
+    // finalLayout) -> TRANSFER_DST, after every earlier use of the image on this queue
+    // (our previous writes, the runtime's reads).
+    VkImageMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &barrier);
+
+    for (int i = 0; i < count; i++) {
+        const ViewUpload& v = views[i];
+        VkBufferImageCopy region = {};
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0; // tightly packed
+        region.bufferImageHeight = 0;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, v.layer, 1};
+        region.imageOffset = {(int32_t)v.x, (int32_t)v.y, 0};
+        region.imageExtent = {v.w, v.h, 1};
+        vkCmdCopyBufferToImage(cmd, src[i], image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+
+    // Back to COLOR_ATTACHMENT_OPTIMAL, the layout the image is released in, before the
+    // runtime (same queue) samples or copies it and before the next render pass.
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &barrier);
+
+    // ONE submit, no wait (as RenderScene).
+    VkResult submitResult = renderer.ring.endFrame();
+    if (submitResult != VK_SUCCESS) {
+        LOG_ERROR("UploadViews: ring.endFrame (vkQueueSubmit) failed: %d", (int)submitResult);
+        return false;
+    }
+    return true;
+}
+
 void CleanupVkRenderer(VkRenderer& renderer) {
     if (!renderer.device) return;
 
@@ -1601,6 +1710,7 @@ void CleanupVkRenderer(VkRenderer& renderer) {
         }
     }
 
+    DestroyUploadStaging(renderer);
     renderer.ring.destroy();
     if (renderer.commandPool) {
         vkDestroyCommandPool(renderer.device, renderer.commandPool, nullptr);
