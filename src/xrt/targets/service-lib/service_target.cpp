@@ -171,6 +171,8 @@ struct CameraConsentJni
 	jmethodID in_use = nullptr;         //!< void inUseChanged(Context, int, String)
 	jmethodID has_cert = nullptr;       //!< boolean hasSigningCertificate(Context, String, String)
 	jmethodID foreground = nullptr;     //!< static boolean consumerInForeground()
+	jmethodID op_modes = nullptr;       //!< static int cameraOpModes(Context)
+	jmethodID op_await = nullptr;       //!< static void awaitCameraOpChange(Context, int)
 } g_cam;
 
 JNIEnv *
@@ -332,6 +334,50 @@ cam_consumer_foreground(void * /*ctx*/)
 	return ok == JNI_TRUE;
 }
 
+/*!
+ * xrt_plugin_host_iface::android_camera_access for this service process: the
+ * camera app-op of the runtime's own uid, classified. Blocks for up to
+ * @p wait_ms while the answer is WAITING; the Java half sleeps on the app-op
+ * watcher, so it returns as soon as the app-op service commits a uid state
+ * that changes the answer. No call here reaches the camera service.
+ */
+int32_t
+cam_camera_access(uint32_t wait_ms)
+{
+	bool attached = false;
+	JNIEnv *env = cam_env(&attached);
+	if (env == nullptr || g_cam.op_modes == nullptr || g_cam.context == nullptr) {
+		if (env != nullptr) {
+			cam_env_done(env, attached);
+		}
+		return U_CAMERA_ACCESS_ANDROID_UNKNOWN;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	enum u_camera_access_android st = U_CAMERA_ACCESS_ANDROID_UNKNOWN;
+	for (;;) {
+		const jint modes = env->CallStaticIntMethod(g_cam.cls, g_cam.op_modes, g_cam.context);
+		if (env->ExceptionCheck() || modes < 0) {
+			env->ExceptionClear();
+			st = U_CAMERA_ACCESS_ANDROID_UNKNOWN;
+			break;
+		}
+		st = u_camera_access_android_classify((modes & (1 << 16)) != 0, modes & 0xff, (modes >> 8) & 0xff);
+		const uint32_t waited_ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+		                               std::chrono::steady_clock::now() - t0)
+		                               .count();
+		if (u_camera_access_android_wait_done(st, waited_ms, wait_ms) || g_cam.op_await == nullptr) {
+			break;
+		}
+		env->CallStaticVoidMethod(g_cam.cls, g_cam.op_await, g_cam.context, (jint)(wait_ms - waited_ms));
+		if (env->ExceptionCheck()) {
+			env->ExceptionClear();
+			break;
+		}
+	}
+	cam_env_done(env, attached);
+	return (int32_t)st;
+}
+
 enum u_camera_consent_prompt_answer
 cam_prompt(void * /*ctx*/, const char *subject, const char *app_name, long /*pid*/, uint32_t timeout_ms)
 {
@@ -416,6 +462,20 @@ cam_consent_init(JNIEnv *env, JavaVM *vm, jobject context)
 		return;
 	}
 	g_cam.context = env->NewGlobalRef(context);
+
+	// Optional pair (the plug-in host slot android_camera_access): without it
+	// the slot answers UNKNOWN and a plug-in opens as it always did.
+	g_cam.op_modes = env->GetStaticMethodID(g_cam.cls, "cameraOpModes", "(Landroid/content/Context;)I");
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		g_cam.op_modes = nullptr;
+	}
+	g_cam.op_await = env->GetStaticMethodID(g_cam.cls, "awaitCameraOpChange", "(Landroid/content/Context;I)V");
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		g_cam.op_await = nullptr;
+	}
+	u_camera_access_android_set_provider(g_cam.op_modes != nullptr ? cam_camera_access : nullptr);
 
 	// The JSON store lives in the runtime's private files dir (no $HOME here).
 	jstring jd = (jstring)env->CallStaticObjectMethod(g_cam.cls, store_dir, g_cam.context);

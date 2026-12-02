@@ -1015,6 +1015,7 @@ dp_platform_prepare_discovery(void)
 #elif defined(XRT_OS_ANDROID)
 
 #include "android/android_globals.h"
+#include "util/u_camera_consent_android.h"
 
 #include <jni.h>
 
@@ -1602,6 +1603,9 @@ dp_fill_host_iface(struct xrt_plugin_host_iface *host)
 	// not ship. Class loading only — see xrt_plugin.h.
 	host->get_android_class_host_context = plugin_host_get_android_class_host_context;
 	host->android_package_is_visible = plugin_host_android_package_is_visible;
+	// May this process open a camera now (the camera app-op for the uid's
+	// committed state)? Answered by the service target; UNKNOWN elsewhere.
+	host->android_camera_access = u_camera_access_android_query;
 #endif
 }
 
