@@ -876,11 +876,73 @@ struct xrt_plugin_host_iface
 	xrt_component_get_setting_fn_t get_setting;
 
 	/*!
+	 * Android: may THIS process open a camera right now, as far as the
+	 * platform's camera app-op is concerned? Returns one of
+	 * `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_*`.
+	 *
+	 * A plug-in that sources a camera from inside the runtime's service
+	 * process (ADR-043) opens it as the runtime's uid, whose camera access is
+	 * "only while in use": the app-op is allowed only while the uid's state,
+	 * as the app-op service has COMMITTED it, is a foreground one that carries
+	 * the camera capability. The runtime gets that from the app that binds it
+	 * (`BIND_INCLUDE_CAPABILITIES`), and the app-op service may apply the new
+	 * state late: up to Android 13 it holds a change from "foreground service"
+	 * to "bound to the top app" for its settle time (5 s by default), and
+	 * every `openCamera` in that window is refused with
+	 * `ERROR_CAMERA_DISABLED`. A refused open is not free (it is logged by the
+	 * camera service, and a plug-in that hands a tracking camera over around
+	 * the open churns that hand-over), so ask first:
+	 *
+	 * - `ALLOWED`: open now.
+	 * - `WAITING`: the mode is "only while in use" and the uid's committed
+	 *   state does not allow it now. An open would be refused. It may lift by
+	 *   itself (the settle time) or not (the consumer's app is not in the
+	 *   foreground, a device policy or the privacy toggle restricts the
+	 *   camera): bound the wait and fall back to opening.
+	 * - `DENIED`: the permission or the app-op itself says no; waiting does
+	 *   not help.
+	 * - `UNKNOWN`: the host cannot answer (not the runtime's service process,
+	 *   an OS before Android 10, any JNI trouble). Behave as if this slot did
+	 *   not exist.
+	 *
+	 * @param wait_ms 0 = answer at once. Otherwise block for up to this long
+	 *                while the answer is `WAITING` and return as soon as it is
+	 *                anything else (the host watches the app-op, so the return
+	 *                is prompt). Keep it short (<= a few hundred ms) and call
+	 *                again: the call cannot be interrupted.
+	 *
+	 * Callable from any thread; it has no side effect on the camera service.
+	 * Carved out of the former `reserved[]` block like the slots above:
+	 * `struct_size` is unchanged and an older runtime leaves it zero, so
+	 * plug-ins MUST NULL-check it, and no @ref XRT_PLUGIN_API_VERSION_CURRENT
+	 * bump is needed. Announced by
+	 * @ref XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS.
+	 */
+	int32_t (*android_camera_access)(uint32_t wait_ms);
+
+	/*!
 	 * Reserved space for forward-compatible host-supplied callbacks.
 	 * Plug-ins MUST NOT dereference any reserved slot.
 	 */
-	void *reserved[8];
+	void *reserved[7];
 };
+
+/*!
+ * Defined when this header carries the
+ * @ref xrt_plugin_host_iface::android_camera_access slot and its
+ * `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_*` answers, so a plug-in that must also
+ * compile against an older runtime header can `#ifdef`-guard its use.
+ */
+#define XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS 1
+
+//! @ref xrt_plugin_host_iface::android_camera_access: the host cannot answer.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_UNKNOWN 0
+//! The camera app-op is allowed for this process now.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_ALLOWED 1
+//! "Only while in use", and the uid's committed state does not allow it now.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_WAITING 2
+//! The permission or the app-op itself denies the camera.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_DENIED 3
 
 /*!
  * Defined when this header carries the

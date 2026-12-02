@@ -15,6 +15,7 @@
 #include "util/u_client_class.h"
 #include "util/u_sha256.h"
 #include "xrt/xrt_instance.h"
+#include "xrt/xrt_plugin.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -1774,4 +1775,83 @@ TEST_CASE("app share settings: parse / print / extents", "[camera_consent][app_s
 	CHECK((w == 1920 && h == 1080 && fps == 60.0f));
 	CHECK(!u_app_share_settings_set("prompt", "sometimes"));
 	CHECK(!u_app_share_settings_set("colour", "720p"));
+}
+
+/*
+ *
+ * "May this process open a camera now?" (xrt_plugin_host_iface::android_camera_access).
+ *
+ */
+
+static int32_t g_access_calls = 0;
+static uint32_t g_access_last_wait = 0;
+
+static int32_t
+fake_access_provider(uint32_t wait_ms)
+{
+	g_access_calls++;
+	g_access_last_wait = wait_ms;
+	return U_CAMERA_ACCESS_ANDROID_WAITING;
+}
+
+TEST_CASE("camera access (android): the app-op modes map to one answer", "[camera_consent][android][access]")
+{
+	const int allowed = U_CAMERA_ACCESS_ANDROID_MODE_ALLOWED;
+	const int ignored = 1, errored = 2, deflt = 3;
+	const int foreground = U_CAMERA_ACCESS_ANDROID_MODE_FOREGROUND;
+
+	// No permission: nothing else matters.
+	CHECK(u_camera_access_android_classify(false, allowed, allowed) == U_CAMERA_ACCESS_ANDROID_DENIED);
+	CHECK(u_camera_access_android_classify(false, allowed, foreground) == U_CAMERA_ACCESS_ANDROID_DENIED);
+
+	// "Only while in use", committed uid state allows it: open now.
+	CHECK(u_camera_access_android_classify(true, allowed, foreground) == U_CAMERA_ACCESS_ANDROID_ALLOWED);
+	// "Allow all the time" (not offered for the camera, but a valid mode).
+	CHECK(u_camera_access_android_classify(true, allowed, allowed) == U_CAMERA_ACCESS_ANDROID_ALLOWED);
+
+	// "Only while in use", committed uid state does not allow it (the settle
+	// time after the consumer's app came forward): an open would be refused.
+	CHECK(u_camera_access_android_classify(true, ignored, foreground) == U_CAMERA_ACCESS_ANDROID_WAITING);
+
+	// The mode AS SET says no: waiting cannot help.
+	CHECK(u_camera_access_android_classify(true, ignored, ignored) == U_CAMERA_ACCESS_ANDROID_DENIED);
+	CHECK(u_camera_access_android_classify(true, errored, errored) == U_CAMERA_ACCESS_ANDROID_DENIED);
+	CHECK(u_camera_access_android_classify(true, deflt, deflt) == U_CAMERA_ACCESS_ANDROID_DENIED);
+}
+
+TEST_CASE("camera access (android): a wait ends on any answer but WAITING, or on its bound",
+          "[camera_consent][android][access]")
+{
+	CHECK(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_ALLOWED, 0, 100));
+	CHECK(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_DENIED, 0, 100));
+	CHECK(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_UNKNOWN, 0, 100));
+	CHECK_FALSE(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_WAITING, 0, 100));
+	CHECK_FALSE(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_WAITING, 99, 100));
+	CHECK(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_WAITING, 100, 100));
+	// wait_ms 0 = answer at once.
+	CHECK(u_camera_access_android_wait_done(U_CAMERA_ACCESS_ANDROID_WAITING, 0, 0));
+}
+
+TEST_CASE("camera access (android): without a provider the host cannot answer", "[camera_consent][android][access]")
+{
+	u_camera_access_android_set_provider(nullptr);
+	CHECK(u_camera_access_android_query(0) == U_CAMERA_ACCESS_ANDROID_UNKNOWN);
+	CHECK(u_camera_access_android_query(250) == U_CAMERA_ACCESS_ANDROID_UNKNOWN);
+
+	g_access_calls = 0;
+	u_camera_access_android_set_provider(fake_access_provider);
+	CHECK(u_camera_access_android_query(75) == U_CAMERA_ACCESS_ANDROID_WAITING);
+	CHECK(g_access_calls == 1);
+	CHECK(g_access_last_wait == 75);
+
+	u_camera_access_android_set_provider(nullptr);
+	CHECK(u_camera_access_android_query(0) == U_CAMERA_ACCESS_ANDROID_UNKNOWN);
+}
+
+TEST_CASE("camera access (android): the plug-in header carries the same numbers", "[camera_consent][android][access]")
+{
+	CHECK((int)U_CAMERA_ACCESS_ANDROID_UNKNOWN == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_UNKNOWN);
+	CHECK((int)U_CAMERA_ACCESS_ANDROID_ALLOWED == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_ALLOWED);
+	CHECK((int)U_CAMERA_ACCESS_ANDROID_WAITING == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_WAITING);
+	CHECK((int)U_CAMERA_ACCESS_ANDROID_DENIED == XRT_PLUGIN_ANDROID_CAMERA_ACCESS_DENIED);
 }

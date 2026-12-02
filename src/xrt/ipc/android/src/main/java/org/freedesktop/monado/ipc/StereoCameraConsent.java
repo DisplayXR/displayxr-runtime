@@ -371,6 +371,119 @@ public final class StereoCameraConsent {
         }
     }
 
+    /*
+     * "May this process open a camera now?" (the plug-in host slot android_camera_access).
+     *
+     * The runtime holds the camera "only while in use": its app-op mode is MODE_FOREGROUND, and
+     * what the camera service gets when it starts the op is that mode EVALUATED for the uid's
+     * state as the app-op service has committed it. The runtime's foreground state and its
+     * camera capability come from the app that binds it (BIND_INCLUDE_CAPABILITIES), and the
+     * app-op service may apply them late: up to Android 13 a move from "foreground service" to
+     * "bound to the top app" counts as a move to a less important state and is held back for
+     * the settle time (5 s by default). Every openCamera in that window is refused. These two
+     * methods let native ask first: one reads the modes, the other waits for the next change.
+     * Neither touches the camera service.
+     */
+
+    /** Returned by {@link #cameraOpModes} when the modes cannot be read. */
+    public static final int CAMERA_OP_MODES_UNKNOWN = -1;
+
+    private static final Object cameraOpLock = new Object();
+    private static long cameraOpGeneration = 0;
+    private static boolean cameraOpWatching = false;
+
+    /** Longest sleep between two reads while waiting: the fallback if the watcher never fires. */
+    private static final long CAMERA_OP_POLL_MS = 50;
+
+    /**
+     * The camera app-op of this process's own uid, packed for native
+     * (u_camera_access_android_classify): bit 16 = this process holds CAMERA, bits 8-15 = the
+     * mode as set ({@code unsafeCheckOpRawNoThrow}), bits 0-7 = the mode evaluated for the uid's
+     * committed state ({@code unsafeCheckOpNoThrow}). {@link #CAMERA_OP_MODES_UNKNOWN} before
+     * Android 10 (no raw read) or when the app-op service cannot be asked.
+     */
+    @Keep
+    public static int cameraOpModes(@NonNull Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return CAMERA_OP_MODES_UNKNOWN;
+        }
+        try {
+            AppOpsManager ops = (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+            if (ops == null) {
+                return CAMERA_OP_MODES_UNKNOWN;
+            }
+            boolean granted =
+                    context.checkSelfPermission(Manifest.permission.CAMERA)
+                            == PackageManager.PERMISSION_GRANTED;
+            int uid = Process.myUid();
+            String pkg = context.getPackageName();
+            int evaluated = ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_CAMERA, uid, pkg);
+            int raw = ops.unsafeCheckOpRawNoThrow(AppOpsManager.OPSTR_CAMERA, uid, pkg);
+            return (granted ? 1 << 16 : 0) | ((raw & 0xff) << 8) | (evaluated & 0xff);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "camera access: cannot read the camera app-op: " + e);
+            return CAMERA_OP_MODES_UNKNOWN;
+        }
+    }
+
+    /**
+     * Block for up to {@code waitMs} (and never longer than {@link #CAMERA_OP_POLL_MS}) or until
+     * the app-op service reports a change of the camera op for this package, whichever is first.
+     * The watcher asks for foreground changes too: that is the notification the app-op service
+     * sends when it commits a uid state that changes what "only while in use" evaluates to. The
+     * caller reads the modes again after every return, so a watcher that never fires only costs
+     * the poll period.
+     */
+    @Keep
+    public static void awaitCameraOpChange(@NonNull Context context, int waitMs) {
+        if (waitMs <= 0) {
+            return;
+        }
+        long wait = Math.min((long) waitMs, CAMERA_OP_POLL_MS);
+        synchronized (cameraOpLock) {
+            if (!cameraOpWatching && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cameraOpWatching = true; // one attempt: a failure leaves the poll
+                try {
+                    AppOpsManager ops =
+                            (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+                    if (ops != null) {
+                        ops.startWatchingMode(
+                                AppOpsManager.OPSTR_CAMERA,
+                                context.getPackageName(),
+                                AppOpsManager.WATCH_FOREGROUND_CHANGES,
+                                new AppOpsManager.OnOpChangedListener() {
+                                    @Override
+                                    public void onOpChanged(String op, String packageName) {
+                                        synchronized (cameraOpLock) {
+                                            cameraOpGeneration++;
+                                            cameraOpLock.notifyAll();
+                                        }
+                                    }
+                                });
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(
+                            TAG,
+                            "camera access: cannot watch the camera app-op (polling instead): "
+                                    + e);
+                }
+            }
+            long seen = cameraOpGeneration;
+            long deadline = android.os.SystemClock.uptimeMillis() + wait;
+            try {
+                while (cameraOpGeneration == seen) {
+                    long left = deadline - android.os.SystemClock.uptimeMillis();
+                    if (left <= 0) {
+                        break;
+                    }
+                    cameraOpLock.wait(left);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     /**
      * The runtime package's own CAMERA permission (the runtime opens the camera). If missing, ask the
      * user through {@link CameraConsentActivity} and wait up to {@code timeoutMs}.

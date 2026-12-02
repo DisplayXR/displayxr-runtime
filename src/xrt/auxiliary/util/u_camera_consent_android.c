@@ -340,3 +340,41 @@ u_camera_consent_subject_label(const char *subject, char *out, size_t cap)
 	}
 	snprintf(out, cap, "%s", base);
 }
+
+
+/*
+ *
+ * "May this process open a camera now?"
+ *
+ */
+
+enum u_camera_access_android
+u_camera_access_android_classify(bool permission_granted, int evaluated_mode, int raw_mode)
+{
+	if (!permission_granted) {
+		return U_CAMERA_ACCESS_ANDROID_DENIED;
+	}
+	if (evaluated_mode == U_CAMERA_ACCESS_ANDROID_MODE_ALLOWED) {
+		return U_CAMERA_ACCESS_ANDROID_ALLOWED;
+	}
+	// Not allowed now. Only "while in use" follows the uid's state; ignored,
+	// errored or default AS SET is the user's or a policy's no.
+	return raw_mode == U_CAMERA_ACCESS_ANDROID_MODE_FOREGROUND ? U_CAMERA_ACCESS_ANDROID_WAITING
+	                                                           : U_CAMERA_ACCESS_ANDROID_DENIED;
+}
+
+// Written once at service start-up, read by camera threads later.
+static u_camera_access_android_fn g_camera_access_provider = NULL;
+
+void
+u_camera_access_android_set_provider(u_camera_access_android_fn fn)
+{
+	g_camera_access_provider = fn;
+}
+
+int32_t
+u_camera_access_android_query(uint32_t wait_ms)
+{
+	u_camera_access_android_fn fn = g_camera_access_provider;
+	return fn != NULL ? fn(wait_ms) : (int32_t)U_CAMERA_ACCESS_ANDROID_UNKNOWN;
+}
