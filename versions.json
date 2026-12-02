@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/displayxr-versions.json",
   "runtime":     "v2.71.1",
   "shell":       "v2.5.0",
-  "leia_plugin": "v2.26.0",
+  "leia_plugin": "v2.27.0",
   "conversion_open": "v0.3.0",
   "model_builder": "model-builder-v1.1.0",
   "leia_conversion": "v0.2.0",
