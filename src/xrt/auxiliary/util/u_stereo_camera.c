@@ -166,6 +166,54 @@ u_stereo_camera_decimator_accept(struct u_stereo_camera_decimator *d, int64_t t_
 	return true;
 }
 
+bool
+u_stereo_camera_decimator_would_accept(const struct u_stereo_camera_decimator *d, int64_t t_ns)
+{
+	// Accept on a copy: the same answer by construction, whatever state the
+	// decimator keeps, and the real one is left untouched.
+	struct u_stereo_camera_decimator tmp = *d;
+	return u_stereo_camera_decimator_accept(&tmp, t_ns);
+}
+
+
+/*
+ *
+ * Rectify plan.
+ *
+ */
+
+void
+u_stereo_camera_rectify_plan_make(const struct u_stereo_camera_rectify_want *wants,
+                                  uint32_t count,
+                                  uint32_t src_format,
+                                  uint32_t src_width,
+                                  uint32_t src_height,
+                                  bool gate,
+                                  bool direct,
+                                  struct u_stereo_camera_rectify_plan *out)
+{
+	out->rectify = false;
+	out->due_count = 0;
+	out->direct = -1;
+	int32_t first_due = -1;
+	for (uint32_t i = 0; i < count; i++) {
+		if (wants[i].due) {
+			if (first_due < 0) {
+				first_due = (int32_t)i;
+			}
+			out->due_count++;
+		}
+	}
+	out->rectify = gate ? out->due_count > 0 : count > 0;
+	if (!direct || !out->rectify || out->due_count != 1) {
+		return;
+	}
+	const struct u_stereo_camera_rectify_want *w = &wants[first_due];
+	if (w->format == src_format && w->width == src_width && w->height == src_height) {
+		out->direct = first_due;
+	}
+}
+
 
 /*
  *
