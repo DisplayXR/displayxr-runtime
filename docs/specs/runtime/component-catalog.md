@@ -340,10 +340,41 @@ An `external` entry has two supported forms:
       "installer": { "kind": "exe", "args": ["/quiet"], "scope": "machine", "elevation": "required" } } } }
   ```
 
-  The client installs it **only when `detect` says it is absent**, never to upgrade one that
-  is present, and **in order: before the item**. Its `size` is added to the item's, and the
+  The client installs it **when `detect` says it is absent**, and **in order: before the
+  item**. A present copy is left alone unless the entry also carries `replace` (below). Its `size` is added to the item's, and the
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
+
+- **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
+  Amendment 1). Optional, and only next to an `asset`. It says which copies already on the
+  machine the client replaces with the asset, while the item is being installed or updated:
+
+  ```json
+  "replace": { "when": [
+    [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition", "equals": "internal" } ],
+    [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition" },
+      { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "", "file": "Licensing.dll" } ]
+  ] }
+  ```
+
+  `when` is a list of groups; a copy is replaceable when **every** condition of **one** group
+  holds. A condition holds only when it is established: a value that cannot be read never
+  holds. The version guard needs no field: the installed version is read from the asset's
+  `installed.path` and must be readable and not newer than the asset's `version` (equal is
+  replaced; two editions may share a number). A machine can opt out
+  (`KeepExistingPrerequisites`, dxr-get.md § Replacing an existing prerequisite).
+
+  | condition `kind` | fields | holds when |
+  |---|---|---|
+  | `registry_sz_equals` | `key` (`HKLM\...`), `value`, `equals` | the REG_SZ reads and equals `equals` (ASCII case ignored) |
+  | `registry_value_absent` | `key`, `value` | the key exists and has no string value of that name |
+  | `file_absent_in_registry_dir` | `key`, `value` (`""` = the key's default value), `file` | the REG_SZ is an absolute Windows path (no `%`) and `<dir>\<file>` does not exist. `file` is a plain file name |
+
+  These are **not** `detect` kinds: each tests an absence or an exact value, which as evidence
+  of a product would match ordinary machines. A `detect` array (and a schema-1 vendor detect
+  manifest) cannot carry them; `validate_v2` checks `replace` on its own: only `when`, no
+  empty group, only these kinds with exactly their fields, and an `installed.path` on every
+  platform's asset. A client that predates `replace` ignores it and keeps the copy.
 
 **Every asset is resumed and verified** (the schema-1 tool's rule, applied to every asset of
 a plan since ADR-064 step 2). One item can now mean several downloads: its own asset and the assets of
@@ -781,8 +812,16 @@ Rules that follow from "never guessed":
   downloads, hashes and signer-checks it at each run, like an item asset. If that release
   cannot be read or verified, the entry is published declared and detected only, never with an
   unverified asset. It carries no `info_url`: no page that names the technology is shown to the
-  user. As with every external asset, it is installed only when the detect rule is unmet,
-  never to upgrade a NeurD already present.
+  user. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
+  already present is also replaced with it, when leia-conversion is installed or updated, if
+  it is an internal or research build: NeurD's installer registers `Edition` (`internal`,
+  `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an
+  older one without `Edition` is internal or public when its install directory (the key's
+  default value) holds no `LexActivator.dll`, which only OEM-licensed editions ship. The
+  entry's `replace` therefore holds for `Edition` = `internal`, or for no `Edition` and no
+  `LexActivator.dll`. `Edition` `leia` or any other value is never replaced, nor is a copy
+  newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
+  generator writes `replace` only next to a resolved asset.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's
   `MinVersion`) and the `Version` value under `HKLM\SOFTWARE\LeiaInc\NeurD`, which NeurD's own
   installer writes. The rule's `note` says what it does not see. The Linux facts (below) are

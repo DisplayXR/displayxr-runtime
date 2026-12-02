@@ -513,6 +513,17 @@ RULE_KINDS = tuple(RULE_KEYS)
 # reports. Anything that is true on ordinary machines (a file, a service, a
 # registry key) could install a plug-in everywhere, so it is downgraded to `low`.
 HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min")
+# The conditions of an external prerequisite's `replace` rule (component-catalog.md §
+# Requires): when a copy that is ALREADY present is one the catalog replaces with its own
+# asset. They are not detect rules: each tests for an absence or an exact value, which as
+# evidence of a product would match ordinary machines, so validate_rule() does not know
+# them, a vendor detect manifest (schema 1) cannot carry them, and dxr-get reads them only
+# inside `replace`. `value` "" names a key's default value.
+REPLACE_KEYS = {
+    "registry_sz_equals": ("key", "value", "equals"),
+    "registry_value_absent": ("key", "value"),
+    "file_absent_in_registry_dir": ("key", "value", "file"),
+}
 FLOOR_RE = re.compile(r"^>=\s*(\d+\.\d+\.\d+)$")
 HKLM_RE = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)\\.+", re.I)
 
@@ -1087,6 +1098,26 @@ V2_ITEMS = {
                      "note": "registered by its own installer; a copy found only on PATH "
                              "or through an environment variable is not seen by this rule"},
                 ],
+                # An internal or research build already on the machine is replaced by
+                # the public build above when leia-conversion is installed or updated
+                # (ADR-064 §6, Amendment 1). The installer writes `Edition` (internal |
+                # leia | an OEM licence name) from the build after 0.5.1 on; a build
+                # without it is told apart by the licensing library an OEM-licensed
+                # edition ships in its install directory (the key's default value).
+                # Never `leia`, never an OEM edition, never a newer copy (dxr-get's
+                # version guard), never on a machine with KeepExistingPrerequisites.
+                # Emitted only with the resolved asset: there is nothing to replace with
+                # otherwise.
+                "replace": {
+                    "when": [
+                        [{"kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Edition", "equals": "internal"}],
+                        [{"kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Edition"},
+                         {"kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "", "file": "LexActivator.dll"}],
+                    ],
+                },
             },
         ],
     },
@@ -1318,6 +1349,8 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             win = (external_assets or {}).get(ext["name"])
             if win:
                 ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
+            else:
+                ext.pop("replace", None)  # nothing to replace with: declared and detected only
             requires.append(ext)
         if requires:
             item["requires"] = requires
@@ -1367,6 +1400,54 @@ def _detect_problems(where, rules):
         clean, probs = validate_rule(r)
         if clean is None or clean != r:
             out.append(f"{where}[{i}]: {'; '.join(probs) or 'not a clean rule'}")
+    return out
+
+
+def _replace_problems(where, req):
+    """An external requirement's `replace` rule (component-catalog.md § Requires): only
+    `when`, a non-empty list of non-empty groups of known, clean conditions, and an
+    `asset` whose every platform says where the installed version is read (the version
+    guard). Anything else would let a copy be replaced on evidence nobody reviewed."""
+    rep = req.get("replace")
+    if rep is None:
+        return []
+    where = f"{where} replace"
+    if not isinstance(rep, dict) or sorted(rep) != ["when"]:
+        return [f"{where}: must be an object with exactly `when`"]
+    out = []
+    assets = req.get("asset") or {}
+    if not assets:
+        out.append(f"{where}: needs an `asset` to replace the copy with")
+    for platform, a in assets.items():
+        if not str(((a or {}).get("installed") or {}).get("path", "")):
+            out.append(f"{where}: {platform} asset has no `installed.path` (the version guard reads it)")
+    when = rep["when"]
+    if not isinstance(when, list) or not when:
+        return out + [f"{where}: when must be a non-empty array of groups"]
+    for g, group in enumerate(when):
+        if not isinstance(group, list) or not group:
+            out.append(f"{where}.when[{g}]: a group is a non-empty array (an empty one would hold everywhere)")
+            continue
+        for c, cond in enumerate(group):
+            at = f"{where}.when[{g}][{c}]"
+            kind = cond.get("kind") if isinstance(cond, dict) else None
+            if kind not in REPLACE_KEYS:
+                out.append(f"{at}: unknown condition kind {kind!r}")
+                continue
+            allowed = ("kind",) + REPLACE_KEYS[kind]
+            if sorted(cond) != sorted(allowed):
+                out.append(f"{at}: {kind} takes exactly {', '.join(allowed)}")
+                continue
+            if not (_str(cond["key"]) and HKLM_RE.match(cond["key"])):
+                out.append(f"{at}: key must be an HKLM\\ path")
+            if not isinstance(cond["value"], str) or (cond["value"] == "" and kind != "file_absent_in_registry_dir"):
+                out.append(f"{at}: value must be a non-empty string (\"\" = the default value, "
+                           "file_absent_in_registry_dir only)")
+            if kind == "registry_sz_equals" and not _str(cond["equals"]):
+                out.append(f"{at}: equals must be a non-empty string")
+            if kind == "file_absent_in_registry_dir" and not (
+                    _str(cond["file"]) and not re.search(r"[\\/:%]", cond["file"]) and cond["file"] not in (".", "..")):
+                out.append(f"{at}: file must be a plain file name")
     return out
 
 
@@ -1493,6 +1574,7 @@ def validate_v2(cat, forbidden_sha256=None):
                 problems.append(f"{where}: requires version {req.get('version')!r} is not >=X.Y.Z")
             elif kind == "external":
                 problems += _detect_problems(f"{where} requires {req.get('name')!r} detect", req.get("detect"))
+                problems += _replace_problems(f"{where} requires {req.get('name')!r}", req)
                 for platform, ext in (req.get("asset") or {}).items():
                     sha = str((ext or {}).get("sha256", "")).lower()
                     if sha in forbidden:

@@ -1407,6 +1407,236 @@ TEST_CASE("list: an external prerequisite's installer counts in download and ins
 	}
 }
 
+// The published leia-conversion item with the `replace` rule the generator emits on its
+// prerequisite: an internal or research edition of the prerequisite that is already on the
+// machine is replaced by the catalog's public build when the item is installed or updated.
+// Never a downgrade, never a vendor-licensed edition, never on a machine that opted out.
+std::string
+lc_with_replace()
+{
+	cJSON *doc = cJSON_Parse(LC);
+	REQUIRE(doc != nullptr);
+	cJSON *items = cJSON_GetObjectItem(doc, "items");
+	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetArrayItem(items, 1), "requires"), 1);
+	REQUIRE(std::string(cJSON_GetObjectItem(ext, "kind")->valuestring) == "external");
+	cJSON *replace = cJSON_Parse(R"json({ "when": [
+	  [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition", "equals": "internal" } ],
+	  [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition" },
+	    { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "", "file": "LexActivator.dll" } ]
+	] })json");
+	REQUIRE(replace != nullptr);
+	cJSON_AddItemToObject(ext, "replace", replace);
+	char *s = cJSON_PrintUnformatted(doc);
+	std::string out = s;
+	cJSON_free(s);
+	cJSON_Delete(doc);
+	return out;
+}
+
+TEST_CASE("external prerequisite: an edition the catalog replaces is updated with the item, and only then")
+{
+	const std::string body = lc_with_replace();
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	const std::string dir = "C:\\Program Files\\LeiaInc\\NeurD";
+	const std::string lex = dir + "\\LexActivator.dll";
+	const char *item_ver = "HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version";
+	// A copy of the prerequisite on the machine, as its installer registers it.
+	auto present = [&](const char *version, const char *edition) {
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = version;
+		m.sz[key + "\\"] = dir; // the key's default value: the install directory
+		if (edition != nullptr) {
+			m.sz[key + "\\Edition"] = edition;
+		}
+	};
+
+	struct Want
+	{
+		const char *action;
+		bool replaceable;
+		bool step; // an external step that needs work
+	};
+	auto check = [&](Want w) {
+		dxr_env e = m.env();
+		for (bool fixed : {false, true}) {
+			INFO("fixed_runtime=" << fixed);
+			cJSON *all = dxr_list_catalog(&cat.c, &e, false, fixed);
+			const cJSON *lc = row(all, "leia-conversion");
+			REQUIRE(lc != nullptr);
+			const cJSON *pre = cJSON_GetObjectItem(lc, "prerequisites");
+			REQUIRE(cJSON_GetArraySize(pre) == 1);
+			const cJSON *q = cJSON_GetArrayItem(pre, 0);
+			CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == w.action);
+			CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "replaceable")) == w.replaceable);
+			// The prerequisite's installer is in the item's sizes exactly when it runs.
+			const bool item_todo = m.sz.count(item_ver) == 0;
+			const double own = item_todo ? LC_SIZE : 0;
+			CHECK(cJSON_GetObjectItem(lc, "download")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
+			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
+			cJSON_Delete(all);
+		}
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		INFO(text(p));
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		CHECK((x != nullptr && dxr_step_needs_work(x)) == w.step);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK(p.prereqs[0].replaceable == w.replaceable);
+		CHECK(json(p).find(std::string("\"action\":\"") + w.action + "\"") != std::string::npos);
+		return p;
+	};
+
+	SECTION("absent: installed before the item")
+	{
+		dxr_plan p = check({"install", false, true});
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->state == DXR_ST_MISSING);
+		CHECK_FALSE(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->replace);
+	}
+	SECTION("Edition internal: updated before the item, and counted")
+	{
+		present("0.5.0+207.36565b7", "internal");
+		dxr_plan p = check({"update", true, true});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		CHECK(x->state == DXR_ST_TOO_OLD);
+		CHECK(x->replace);
+		CHECK(std::string(x->installed) == "0.5.0+207.36565b7");
+		CHECK(std::string(x->target) == "0.5.1");
+		CHECK(index_of(p, "Leia conversion runtime") >= 0);
+		CHECK(index_of(p, "Leia conversion runtime") <
+		      index_of(p, "leia_conversion")); // the item, by its schema-1 name
+		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
+		CHECK(p.total_download == LC_RT_SIZE + LC_SIZE);
+		CHECK(p.todo == 2);
+		CHECK(text(p).find("is an edition the catalog replaces -> update to 0.5.1") != std::string::npos);
+		CHECK(json(p).find("\"state\":\"too_old\"") != std::string::npos);
+	}
+	SECTION("Edition internal at the catalog's own number: updated (two editions share it)")
+	{
+		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", "Internal");
+		check({"update", true, true});
+	}
+	SECTION("no Edition and no licensing library: an older public or internal build, updated")
+	{
+		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
+		check({"update", true, true});
+	}
+	SECTION("no Edition, licensing library present: a licensed edition, untouched")
+	{
+		present("0.5.0", nullptr);
+		m.files.insert(lex);
+		check({"none", false, false});
+	}
+	SECTION("no Edition and the install directory cannot be read: untouched")
+	{
+		present("0.5.0", nullptr);
+		m.sz.erase(key + "\\");
+		check({"none", false, false});
+	}
+	SECTION("Edition leia (the public build): untouched")
+	{
+		present("0.5.0", "leia");
+		check({"none", false, false});
+	}
+	SECTION("Edition of a vendor's own licence: untouched")
+	{
+		present("0.5.0", "L20270908");
+		check({"none", false, false});
+	}
+	SECTION("a copy newer than the catalog's: untouched, whatever its edition")
+	{
+		present("0.6.0", "internal");
+		check({"none", false, false});
+	}
+	SECTION("the machine opted out: kept, and the plan says so")
+	{
+		present("0.5.0", "internal");
+		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 1;
+		dxr_plan p = check({"keep", true, false});
+		CHECK(text(p).find("kept as it is by this machine's setting") != std::string::npos);
+		// A zero is not an opt-out.
+		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 0;
+		check({"update", true, true});
+	}
+	SECTION("the item is current: reported replaceable, and nothing is planned")
+	{
+		present("0.5.0", "internal");
+		m.sz[item_ver] = "0.2.0";
+		dxr_plan p = check({"none", true, false});
+		CHECK(p.todo == 0);
+		// `ensure-for` (the caller installs the item itself) does replace it.
+		p = plan(cat, m, "leia-conversion", DXR_PLAN_ENSURE, nullptr, true);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+	}
+	SECTION("an outdated item: its update carries the prerequisite's")
+	{
+		present("0.5.0", "internal");
+		m.sz[item_ver] = "0.1.0";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		CHECK(step(p, "leia-conversion")->state == DXR_ST_TOO_OLD);
+		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
+	}
+}
+
+TEST_CASE("external prerequisite: without a `replace` rule a present copy is never replaced")
+{
+	Cat cat(LC); // the same item, no `replace`
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	m.keys.insert("HKLM\\SOFTWARE\\LeiaInc\\NeurD");
+	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"] = "0.5.0";
+	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Edition"] = "internal";
+	dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+	CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+	REQUIRE(p.n_prereqs == 1);
+	CHECK_FALSE(p.prereqs[0].replaceable);
+	CHECK(p.prereqs[0].action == DXR_PRE_NONE);
+}
+
+TEST_CASE("replace conditions: malformed or unreadable never makes a copy replaceable")
+{
+	Machine m;
+	m.keys.insert("HKLM\\SOFTWARE\\V\\R");
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0";
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "C:\\V";
+	cJSON *asset = cJSON_Parse(
+	    R"json({ "version": "1.0.0", "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\V\\R\\Version" } })json");
+	auto replaceable = [&](const char *replace) {
+		cJSON *ext = cJSON_Parse(replace);
+		REQUIRE(ext != nullptr);
+		dxr_env e = m.env();
+		char inst[64], why[256];
+		bool r = dxr_external_replaceable(ext, asset, &e, inst, sizeof(inst), why, sizeof(why));
+		cJSON_Delete(ext);
+		return r;
+	};
+	// The positive control: no Edition, no file in the directory.
+	CHECK(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Edition" },
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "x.dll" } ] ] } })json"));
+	// An empty group, an unknown kind, a file name with a path, a directory that is not absolute.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "always" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "..\\x.dll" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "%ProgramFiles%\\V";
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "x.dll" } ] ] } })json"));
+	// `registry_value_absent` on a key that is not there is not "absent": nothing is established.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\Other", "value": "Edition" } ] ] } })json"));
+	// No `replace`, or an installed version that cannot be read.
+	CHECK_FALSE(replaceable(R"json({ })json"));
+	m.sz.erase("HKLM\\SOFTWARE\\V\\R\\Version");
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Edition" } ] ] } })json"));
+	cJSON_Delete(asset);
+}
+
 TEST_CASE("--assume-runtime: compatibility with a runtime that is about to be installed")
 {
 	Cat cat(V2);

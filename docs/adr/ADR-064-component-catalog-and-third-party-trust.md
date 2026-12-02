@@ -253,6 +253,36 @@ software on the box that depends on it (#2702 already has this rule for the SR p
 fetched only when missing, never upgraded on its own). Either way the front ends show an
 unmet prerequisite before install, instead of after.
 
+#### Amendment 1 (2026-12-02): replacing a present prerequisite of a known edition
+
+The rule above ("never to upgrade one that is present") stays the default. One exception,
+decided by the product owner for the leia-conversion item's model runtime: a prerequisite
+entry may carry a `replace` rule naming the **editions** of a copy already on the machine
+that the catalog replaces with its own asset, and the engine then runs that asset's
+installer over such a copy, before the item, when the item is installed or updated.
+
+- **What is replaced.** Only a copy the rule positively identifies (an internal or research
+  build); a condition that cannot be read never identifies one. A vendor-licensed (OEM)
+  edition, the public edition itself, and a copy **newer** than the catalog's are never
+  replaced; equal versions are, because two editions can share a number.
+- **When.** Only while the item that requires it is being installed or updated. Listing a
+  current item reports the copy as replaceable and does nothing.
+- **Opt-out.** A machine setting (`KeepExistingPrerequisites`, dxr-get.md) keeps every
+  present prerequisite as it is: for QA machines that run the internal build with the
+  research opt-in on purpose.
+- **Shown before the user commits**, like an absent one: its size is in the item's
+  download and install size, and the front ends say "Will be updated to the commercial
+  build."
+- **The research opt-in** is not changed. The rows the public build serves are commercial,
+  so the opt-in no longer matters for them.
+
+Why not the general "never upgrade" reason: that reason protects other software from an
+upgrade it did not ask for. An internal build is not something other software depends on
+being internal, and the replacement is the same family, at the same or a newer version, of
+the build the catalog already installs on a machine that has none. Spec:
+component-catalog.md § Requires (`replace`), dxr-get.md § Replacing an existing
+prerequisite.
+
 ### 7. Default converter
 
 The runtime installer and the bundle pull the **open conversion provider** by default. "Convert

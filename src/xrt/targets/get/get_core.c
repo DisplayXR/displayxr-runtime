@@ -731,6 +731,156 @@ dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, 
 }
 
 /*
+ * Replacing an external prerequisite that is present (`replace`).
+ */
+
+bool
+dxr_keep_existing_prereqs(const struct dxr_env *env)
+{
+	uint32_t v = 0;
+	return env->reg_dword != NULL && env->reg_dword(env->user, DXR_KEEP_PREREQS_KEY, DXR_KEEP_PREREQS_VALUE, &v) &&
+	       v != 0;
+}
+
+//! ASCII case-insensitive equality: registry data written by hand may differ in case.
+static bool
+eq_nocase(const char *a, const char *b)
+{
+	for (; *a != '\0' && *b != '\0'; a++, b++) {
+		char x = *a, y = *b;
+		if (x >= 'A' && x <= 'Z') {
+			x = (char)(x - 'A' + 'a');
+		}
+		if (y >= 'A' && y <= 'Z') {
+			y = (char)(y - 'A' + 'a');
+		}
+		if (x != y) {
+			return false;
+		}
+	}
+	return *a == *b;
+}
+
+//! A plain file name: no directory part, nothing that walks out of the directory.
+static bool
+plain_file_name(const char *f)
+{
+	return f != NULL && f[0] != '\0' && strpbrk(f, "\\/:%") == NULL && strcmp(f, ".") != 0 && strcmp(f, "..") != 0;
+}
+
+/*!
+ * One condition of a `replace.when` group. true only when it is established;
+ * a value that cannot be read never makes a copy replaceable. `value` "" names
+ * the key's default value.
+ */
+static bool
+replace_condition(const cJSON *r, const struct dxr_env *env, char *why, size_t why_size)
+{
+	const char *kind = jstr(r, "kind"), *key = jstr(r, "key"), *val = jstr(r, "value");
+	char path[768], v[512];
+	why[0] = '\0';
+	if (kind == NULL || key == NULL || val == NULL || env->reg_sz == NULL) {
+		return false;
+	}
+	(void)snprintf(path, sizeof(path), "%s\\%s", key, val);
+	if (strcmp(kind, "registry_sz_equals") == 0) {
+		// The string value reads, and is `equals`.
+		const char *want = jstr(r, "equals");
+		if (want != NULL && env->reg_sz(env->user, path, v, sizeof(v)) && eq_nocase(v, want)) {
+			(void)snprintf(why, why_size, "%s = %s", path, v);
+			return true;
+		}
+		return false;
+	}
+	if (strcmp(kind, "registry_value_absent") == 0) {
+		// The key is there and has no string value of that name.
+		if (val[0] != '\0' && env->reg_key_exists != NULL && env->reg_key_exists(env->user, key) &&
+		    !env->reg_sz(env->user, path, v, sizeof(v))) {
+			(void)snprintf(why, why_size, "%s is not set", path);
+			return true;
+		}
+		return false;
+	}
+	if (strcmp(kind, "file_absent_in_registry_dir") == 0) {
+		// The directory the value names is an absolute path, and `file` is not in it.
+		const char *file = jstr(r, "file");
+		if (!plain_file_name(file) || env->file_exists == NULL || !env->reg_sz(env->user, path, v, sizeof(v)) ||
+		    !absolute_windows_path(v)) {
+			return false;
+		}
+		size_t l = strlen(v);
+		while (l > 3 && (v[l - 1] == '\\' || v[l - 1] == '/')) {
+			v[--l] = '\0';
+		}
+		const bool sep = v[l - 1] == '\\' || v[l - 1] == '/';
+		char full[800];
+		(void)snprintf(full, sizeof(full), "%s%s%s", v, sep ? "" : "\\", file);
+		if (!env->file_exists(env->user, full)) {
+			(void)snprintf(why, why_size, "no %s in %s", file, v);
+			return true;
+		}
+		return false;
+	}
+	return false; // a condition of an unknown kind never holds
+}
+
+bool
+dxr_external_replaceable(const cJSON *ext,
+                         const cJSON *asset,
+                         const struct dxr_env *env,
+                         char *installed,
+                         size_t installed_size,
+                         char *why,
+                         size_t why_size)
+{
+	char inst[64] = {0};
+	why[0] = '\0';
+	if (installed != NULL && installed_size > 0) {
+		installed[0] = '\0';
+	}
+	const cJSON *when = jarr(jobj(ext, "replace"), "when");
+	const char *target = jstr(asset, "version");
+	const char *vpath = jstr(jobj(asset, "installed"), "path");
+	if (when == NULL || target == NULL || vpath == NULL || env->reg_sz == NULL ||
+	    !env->reg_sz(env->user, vpath, inst, sizeof(inst)) || inst[0] == '\0') {
+		return false;
+	}
+	if (installed != NULL) {
+		copy(installed, installed_size, inst);
+	}
+	// Never a downgrade: a copy newer than the catalog's stays. Equal is
+	// replaced, because two editions can carry the same number.
+	if (dxr_vercmp(inst, target) > 0) {
+		return false;
+	}
+	const cJSON *group;
+	cJSON_ArrayForEach(group, when)
+	{
+		if (!cJSON_IsArray(group) || cJSON_GetArraySize(group) == 0) {
+			continue; // an empty group would hold for every copy: never
+		}
+		bool all = true;
+		char ev[256] = {0};
+		const cJSON *cond;
+		cJSON_ArrayForEach(cond, group)
+		{
+			char one[256];
+			if (!replace_condition(cond, env, one, sizeof(one))) {
+				all = false;
+				break;
+			}
+			size_t l = strlen(ev);
+			(void)snprintf(ev + l, sizeof(ev) - l, "%s%s", l ? ", " : "", one);
+		}
+		if (all) {
+			(void)snprintf(why, why_size, "version %s; %s", inst, ev);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Plan.
  */
 
@@ -1140,20 +1290,37 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		}
 		const char *name = jstr(r, "name") ? jstr(r, "name") : "(unnamed prerequisite)";
 		const cJSON *asset = jobj(jobj(r, "asset"), DXR_PLATFORM);
-		char why[256];
+		char why[256], rwhy[256], inst[64] = {0};
 		const bool met = dxr_detect_rules(jarr(r, "detect"), b->env, false, why, sizeof(why));
+		// A copy that is present may be one the catalog replaces (`replace`):
+		// an internal or research edition, never one newer than the catalog's.
+		const bool replaceable =
+		    met && asset != NULL &&
+		    dxr_external_replaceable(r, asset, b->env, inst, sizeof(inst), rwhy, sizeof(rwhy));
+		const bool keep = replaceable && dxr_keep_existing_prereqs(b->env);
+		struct dxr_prereq *q = NULL;
 		if (b->p->n_prereqs < DXR_MAX_PREREQS) {
-			struct dxr_prereq *q = &b->p->prereqs[b->p->n_prereqs++];
+			q = &b->p->prereqs[b->p->n_prereqs++];
 			memset(q, 0, sizeof(*q));
 			copy(q->name, sizeof(q->name), name);
 			copy(q->for_id, sizeof(q->for_id), dxr_item_id(item));
 			copy(q->info_url, sizeof(q->info_url), jstr(r, "info_url"));
-			copy(q->evidence, sizeof(q->evidence), why);
+			copy(q->evidence, sizeof(q->evidence), replaceable ? rwhy : why);
 			q->met = met;
 			q->installable = asset != NULL;
+			q->replaceable = replaceable;
+			q->action = DXR_PRE_NONE;
 		}
-		// Installed only when absent, never to upgrade one that is present.
-		if (met || asset == NULL || !install_assets) {
+		// Installed when absent. A present one only when the catalog replaces
+		// its edition, and only while the item itself is being installed: the
+		// catalog never reaches for a prerequisite on its own.
+		if (asset == NULL || !install_assets || (met && !replaceable)) {
+			continue;
+		}
+		if (keep) {
+			if (q != NULL) {
+				q->action = DXR_PRE_KEEP; // this machine's setting: nothing present is replaced
+			}
 			continue;
 		}
 		struct dxr_step s;
@@ -1169,12 +1336,26 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		s.target = jstr(asset, "version");
 		const cJSON *sz = cJSON_GetObjectItemCaseSensitive(asset, "size");
 		s.size = cJSON_IsNumber(sz) ? sz->valuedouble : 0;
-		s.state = DXR_ST_MISSING;
+		s.state = met ? DXR_ST_TOO_OLD : DXR_ST_MISSING;
+		s.replace = met;
+		if (met) {
+			copy(s.installed, sizeof(s.installed), inst);
+		}
 		(void)snprintf(s.reason, sizeof(s.reason), "prerequisite of %s", dxr_item_label(item));
+		if (met) {
+			append_reason(&s,
+			              "the copy on this machine is an edition the catalog replaces with its own build");
+		}
 		// Signed by a signer delegated to the same publisher, like any asset.
 		if (dxr_asset_check(b->c, item, asset, NULL, why, sizeof(why)) != DXR_GET_OK) {
+			if (met) {
+				continue; // the copy that is there works: it stays, and nothing is reported missing
+			}
 			append_reason(&s, why);
 			s.state = DXR_ST_NOT_FETCHABLE;
+		}
+		if (q != NULL && dxr_step_needs_work(&s)) {
+			q->action = met ? DXR_PRE_UPDATE : DXR_PRE_INSTALL;
 		}
 		push_step(b, &s);
 	}
@@ -1437,6 +1618,8 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 	cache_and_totals(env, p);
 }
 
+static const char *const k_prereq_actions[] = {"none", "install", "update", "keep"};
+
 static const char *
 action_of(const struct dxr_step *s)
 {
@@ -1507,6 +1690,8 @@ dxr_plan_json(const struct dxr_plan *p)
 		cJSON_AddStringToObject(x, "for", q->for_id);
 		cJSON_AddBoolToObject(x, "met", q->met);
 		cJSON_AddBoolToObject(x, "installable", q->installable);
+		cJSON_AddBoolToObject(x, "replaceable", q->replaceable);
+		cJSON_AddStringToObject(x, "action", k_prereq_actions[q->action]);
 		if (q->info_url[0]) {
 			cJSON_AddStringToObject(x, "info_url", q->info_url);
 		}
@@ -1526,6 +1711,9 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 		if (s->state == DXR_ST_MISSING) {
 			(void)fprintf(out, "%s: not installed -> install %s (%.1f MB)\n", s->label, s->target,
 			              s->size / 1048576.0);
+		} else if (s->state == DXR_ST_TOO_OLD && s->replace) {
+			(void)fprintf(out, "%s: %s is an edition the catalog replaces -> update to %s (%.1f MB)\n",
+			              s->label, s->installed, s->target, s->size / 1048576.0);
 		} else if (s->state == DXR_ST_TOO_OLD && s->rebuild) {
 			(void)fprintf(out, "%s: %s is a different build -> reinstall %s (%.1f MB)\n", s->label,
 			              s->installed, s->target, s->size / 1048576.0);
@@ -1547,7 +1735,13 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 	}
 	for (int i = 0; i < p->n_prereqs; i++) {
 		const struct dxr_prereq *q = &p->prereqs[i];
-		if (q->met) {
+		if (q->action == DXR_PRE_KEEP) {
+			(void)fprintf(
+			    out,
+			    "Prerequisite present: %s (an edition the catalog would replace; kept as it is by "
+			    "this machine's setting)\n",
+			    q->name);
+		} else if (q->met) {
 			(void)fprintf(out, "Prerequisite present: %s\n", q->name);
 		} else if (!q->installable) {
 			(void)fprintf(out,
@@ -1710,6 +1904,8 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				cJSON_AddStringToObject(e, "name", q->name);
 				cJSON_AddBoolToObject(e, "met", q->met);
 				cJSON_AddBoolToObject(e, "installable", q->installable);
+				cJSON_AddBoolToObject(e, "replaceable", q->replaceable);
+				cJSON_AddStringToObject(e, "action", k_prereq_actions[q->action]);
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
 				}

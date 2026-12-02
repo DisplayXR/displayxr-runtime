@@ -334,6 +334,15 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(a["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
         self.assertEqual(a["installer"]["args"], ["/S"])
         self.assertEqual(a["installed"]["path"], "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version")
+        # ADR-064 §6 Amendment 1: an internal or research copy already present is replaced
+        # with this build. Replaceable = Edition "internal", or no Edition and no OEM
+        # licensing library in the install directory (the key's default value).
+        key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD"
+        self.assertEqual(ext["replace"], {"when": [
+            [{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
+            [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
+             {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "LexActivator.dll"}],
+        ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
 
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
@@ -571,6 +580,51 @@ class Schema2Validation(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.v2["items"][1]["also_provides"] = bad
                 self.assertIn(want, self.problems())
+
+    def test_replace_rule(self):
+        # An external requirement's `replace` (component-catalog.md § Requires).
+        key = "HKLM\\SOFTWARE\\V\\R"
+        asset = {"windows-x64": {"installed": {"kind": "registry_sz", "path": key + "\\Version"}}}
+        good = {"when": [[{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
+                         [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
+                          {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "x.dll"}]]}
+
+        def problems(replace, a=asset):
+            req = {"kind": "external", "name": "v", "replace": replace}
+            if a is not None:
+                req["asset"] = a
+            return "\n".join(gen_catalog._replace_problems("item", req))
+
+        self.assertEqual(problems(good), "")
+        for bad, want in (
+                (good, "needs an `asset`"),
+                ({"when": [], "extra": 1}, "exactly `when`"),
+                ({"when": []}, "non-empty array of groups"),
+                ({"when": [[]]}, "an empty one would hold everywhere"),
+                ({"when": [[{"kind": "registry_sz_min", "key": key, "value": "V", "min": "1"}]]},
+                 "unknown condition kind"),
+                ({"when": [[{"kind": "registry_value_absent", "key": key, "value": "E", "note": "x"}]]},
+                 "takes exactly"),
+                ({"when": [[{"kind": "registry_value_absent", "key": "HKCU\\X", "value": "E"}]]}, "HKLM"),
+                ({"when": [[{"kind": "registry_sz_equals", "key": key, "value": "", "equals": "x"}]]},
+                 "non-empty string"),
+                ({"when": [[{"kind": "registry_sz_equals", "key": key, "value": "E", "equals": ""}]]},
+                 "equals must be"),
+                ({"when": [[{"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "..\\x"}]]},
+                 "plain file name")):
+            with self.subTest(bad=bad):
+                self.assertIn(want, problems(bad, None if want == "needs an `asset`" else asset))
+        no_path = {"windows-x64": {"installed": {}}}
+        self.assertIn("installed.path", problems(good, no_path))
+        # Wired into validate_v2.
+        self.v2["items"][1]["requires"].append({"kind": "external", "name": "v", "replace": {"when": [[]]}})
+        self.assertIn("an empty one would hold everywhere", self.problems())
+
+    def test_replace_conditions_are_not_detect_rules(self):
+        # Schema 1 and detect arrays are untouched: a vendor manifest cannot carry them.
+        for kind in gen_catalog.REPLACE_KEYS:
+            self.assertNotIn(kind, gen_catalog.RULE_KINDS)
+            self.assertIsNone(gen_catalog.validate_rule({"kind": kind, "key": "HKLM\\X", "value": "v"})[0])
 
     def test_external_requirement_is_allowed(self):
         self.v2["items"][1]["requires"].append({"kind": "external", "name": "vendor-service"})

@@ -203,6 +203,40 @@ dxr_asset_check(const struct dxr_catalog *c,
 bool
 dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, char *why, size_t why_size);
 
+/*!
+ * The machine setting that keeps every external prerequisite already on the
+ * machine as it is: a DWORD, non-zero = keep (dxr-get.md § Replacing an
+ * existing prerequisite). For a test machine that runs another edition of a
+ * prerequisite on purpose. Windows only: on POSIX there is no engine yet.
+ */
+#define DXR_KEEP_PREREQS_KEY "HKLM\\SOFTWARE\\DisplayXR\\Catalog"
+#define DXR_KEEP_PREREQS_VALUE "KeepExistingPrerequisites"
+
+//! true when the machine opted out of replacing existing prerequisites (@ref DXR_KEEP_PREREQS_KEY).
+bool
+dxr_keep_existing_prereqs(const struct dxr_env *env);
+
+/*!
+ * Is the copy of external prerequisite @p ext that is on this machine one the
+ * catalog replaces with @p asset (component-catalog.md § Requires, `replace`)?
+ * true only when everything is established: the entry carries a `replace`
+ * rule, the installed version is readable at the asset's `installed.path` and
+ * is not newer than the asset's `version` (equal is replaced: two editions
+ * can share a number), and one `replace.when` group holds in full. Anything
+ * that cannot be read counts against replacing. @p installed (optional)
+ * receives the installed version, @p why the evidence.
+ *
+ * The machine setting (@ref dxr_keep_existing_prereqs) is not looked at here.
+ */
+bool
+dxr_external_replaceable(const cJSON *ext,
+                         const cJSON *asset,
+                         const struct dxr_env *env,
+                         char *installed,
+                         size_t installed_size,
+                         char *why,
+                         size_t why_size);
+
 /*
  * Plan.
  */
@@ -239,8 +273,18 @@ struct dxr_step
 	bool is_target;  //!< the item `install` was asked for
 	bool current;    //!< installed at exactly the catalog's version
 	bool rebuild;    //!< same version, different asset hash than the one installed
+	bool replace;    //!< an external step that replaces the copy on the machine (`replace` rule)
 	int hash_match;  //!< -1 unknown (no receipt), 0 differs, 1 equal
 	char reason[320];
+};
+
+//! What a plan does with an external prerequisite (`action` in `list` / `plan --json`).
+enum dxr_prereq_action
+{
+	DXR_PRE_NONE,    //!< nothing: present and kept, or the item is not being installed
+	DXR_PRE_INSTALL, //!< absent: its installer runs before the item's
+	DXR_PRE_UPDATE,  //!< present, and an edition the catalog replaces: its installer runs before the item's
+	DXR_PRE_KEEP,    //!< present and replaceable, but the machine setting keeps it as it is
 };
 
 struct dxr_prereq
@@ -249,6 +293,8 @@ struct dxr_prereq
 	char for_id[128];
 	bool met;
 	bool installable; //!< carries an asset for this platform
+	bool replaceable; //!< present, and the catalog would replace it (whether or not this plan does)
+	enum dxr_prereq_action action;
 	char info_url[512];
 	char evidence[256];
 };

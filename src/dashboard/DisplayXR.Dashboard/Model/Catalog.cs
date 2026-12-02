@@ -15,11 +15,25 @@ namespace DisplayXR.Dashboard.Model;
 // words the page shows, what each exit code means to a person, the licence block
 // and the URL rule. The page only lays these out; the tests pin them.
 
-/// <summary>An external prerequisite of an item (<c>prerequisites[]</c>): something DisplayXR does not ship.</summary>
-public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl)
+/// <summary>
+/// An external prerequisite of an item (<c>prerequisites[]</c>): something DisplayXR does not ship.
+/// <paramref name="Action"/> is the engine's <c>action</c>: <c>update</c> when the copy on this
+/// machine is an edition the catalog replaces with its own build as the item installs
+/// (ADR-064 §6 Amendment 1), <c>keep</c> when this machine's setting keeps it. An engine that
+/// predates the field sends none: read as <c>none</c>.
+/// </summary>
+public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none")
 {
+    /// <summary>Installing (or updating) the item also updates the copy on this machine.</summary>
+    public bool WillUpdate => Action == "update";
+
+    /// <summary>The chip of its row in "Works together with".</summary>
+    public (string Text, Level Level) Chip => WillUpdate ? ("Update", Level.Info)
+        : Met ? ("Ready", Level.Ok) : Installable ? ("Included", Level.Info) : ("Get it first", Level.Info);
+
     /// <summary>What to do about it, in one line. A met one needs nothing.</summary>
-    public string NextStep => Met ? "Ready on this machine."
+    public string NextStep => WillUpdate ? "Will be updated to the commercial build."
+        : Met ? "Ready on this machine."
         : Installable ? "Installed for you together with this item."
         : SafeUrl.TryHttps(InfoUrl, out var u) ? $"Get it from {u!.Host}, then come back."
         : "Get it from its maker, then come back.";
@@ -225,7 +239,7 @@ public sealed record CatalogList(int Schema, IReadOnlyList<CatalogItem> Items)
                     // An engine that predates the field judges nothing: the install itself will say.
                     e.Has("compatible") ? e.Bool("compatible") : true, e.StrOrNull("incompatible_reason"),
                     e.Arr("prerequisites").Where(p => p.ValueKind == JsonValueKind.Object && p.Str("name").Length > 0)
-                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url")))
+                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none")))
                         .ToArray(),
                     e.Bool("can_uninstall"), e.Bool("research"), e.Long("install_size")))
                 .ToArray();

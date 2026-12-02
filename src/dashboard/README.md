@@ -180,7 +180,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   below it in the same box. Every section card takes the full width, one per row. Under them, a row the catalog knows has
   **Install** / **Update**, **Details** (what it does, version, size, publisher, category, each
   external prerequisite with *Ready* / *Included* / *Get it first* and a link to its maker for an
-  unmet one, the licence block, **Uninstall**). *Works with your display* (`detected: high`) is a
+  unmet one, or *Update* ("Will be updated to the commercial build.") when the engine says `action: update`, the licence block, **Uninstall**). *Works with your display* (`detected: high`) is a
   chip on the row; Details says the same in one fixed sentence; the engine's `evidence` string (internal panel codes) is parsed and never shown. An item the engine would refuse
   (`compatible: false`) has no button and one calm line; the engine's own reason is in its detail.
 - **What a row shows, and what is in Details** (`ComponentRow.Face`). On the row: the name, the status
