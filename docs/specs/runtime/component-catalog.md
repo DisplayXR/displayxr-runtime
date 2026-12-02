@@ -775,8 +775,14 @@ Rules that follow from "never guessed":
   Until a release sets `DXR_TRACKING_MIN_RUNTIME_VERSION` the item is listed with **no** floor
   (warned; its v0.1.x releases do not set it). It is one item, not two, because one installer
   lays down and removes both registrations: two items would each claim the other's files.
-- The NeurD prerequisite carries no `info_url` and no installer `asset`: no public download
-  of NeurD exists yet. When a public signed build exists the entry gains an asset.
+- The NeurD prerequisite's Windows `asset` is the public build that is free on Leia displays:
+  the `-leia-win64.exe` installer of the latest published release of `LeiaInc/NeurD-Runtime`,
+  signed by Leia, Inc. The generator (`asset_source` on the entry, `resolve_external_assets`)
+  downloads, hashes and signer-checks it at each run, like an item asset. If that release
+  cannot be read or verified, the entry is published declared and detected only, never with an
+  unverified asset. It carries no `info_url`: no page that names the technology is shown to the
+  user. As with every external asset, it is installed only when the detect rule is unmet,
+  never to upgrade a NeurD already present.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's
   `MinVersion`) and the `Version` value under `HKLM\SOFTWARE\LeiaInc\NeurD`, which NeurD's own
   installer writes. The rule's `note` says what it does not see. The Linux facts (below) are

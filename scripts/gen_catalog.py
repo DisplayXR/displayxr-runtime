@@ -1050,9 +1050,13 @@ V2_ITEMS = {
         # (displayxr-leia-conversion: `MinVersion` default in leia_conv_plugin.cpp,
         # the search order in leia_lift_neurd.cpp / leia_conv_neurd_posix.cpp):
         #
-        #   - There is NO public download of NeurD yet, so the entry has no
-        #     `info_url` and no installer `asset`. When a public signed build
-        #     exists it gains an asset (url, sha256, size, signer).
+        #   - The public download is the build that is free on Leia displays,
+        #     `NeurD-Runtime-<version>-leia-win64.exe` on the latest release of
+        #     LeiaInc/NeurD-Runtime (signed by Leia, Inc.). `asset_source` says
+        #     where; resolve_external_assets() turns it into the entry's Windows
+        #     `asset` (url, sha256, size, signer) at generation time. When that
+        #     release cannot be read or verified, the entry stays declared and
+        #     detected only, as before.
         #   - Floor: 0.4.6 on Windows (the provider's `MinVersion`). On Linux
         #     0.4.6 converts with a fixed pair of views and look-around needs
         #     0.5.0 (the first NeurD that exports NeurD_get_table_size).
@@ -1073,6 +1077,10 @@ V2_ITEMS = {
                 "kind": "external",
                 "name": "Leia conversion runtime",
                 "min_version": "0.4.6",
+                "asset_source": {"org": "LeiaInc", "repo": "NeurD-Runtime",
+                                 "asset_re": r"NeurD-Runtime-[0-9][^/]*-leia-win64\.exe",
+                                 "args": ["/S"],
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                      "value": "Version", "min": "0.4.6",
@@ -1175,6 +1183,69 @@ V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
+def resolve_external_assets(verifier, download_dir):
+    """External prerequisites that name an `asset_source` (V2_ITEMS[...]["external"]):
+    the Windows asset of the latest published release of that repository, downloaded,
+    hashed and signer-checked like any item asset. Returns {external name: schema-1
+    style windows block}. A source that cannot be read or verified is left out, so its
+    entry stays declared and detected only: never listed unsigned or unverified."""
+    out = {}
+    if verifier is VERIFIERS["none"]:
+        return out  # lists no Windows assets, so fetches nothing
+    for meta in V2_ITEMS.values():
+        for ext in meta.get("external", []):
+            src = ext.get("asset_source")
+            if not src or ext["name"] in out:
+                continue
+            name, where = ext["name"], f"{src['org']}/{src['repo']}"
+            try:
+                rel = api_json(f"/repos/{where}/releases/latest")
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                warn(f"{name}: no published release readable in {where} ({e}); declared only")
+                continue
+            rx = re.compile(src["asset_re"])
+            asset = next((a for a in rel.get("assets", []) if rx.fullmatch(a.get("name", ""))), None)
+            if asset is None:
+                warn(f"{name}: {where}@{rel.get('tag_name')} has no asset matching {src['asset_re']}; declared only")
+                continue
+            # vX.Y.Z, or vX.Y.Z-<pre-release> (a QA build published for testing): X.Y.Z
+            m = re.match(r"^v?(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$", rel.get("tag_name", ""))
+            if not m:
+                warn(f"{name}: {where} tag {rel.get('tag_name')!r} is not vX.Y.Z[-pre]; declared only")
+                continue
+            version = m.group(1)
+            dest = os.path.join(download_dir, asset["name"])
+            try:
+                if os.path.exists(dest) and os.path.getsize(dest) == asset["size"]:
+                    size, sha = hash_file(dest)
+                else:
+                    info(f"{name}: downloading {asset['browser_download_url']}")
+                    size, sha = download(asset["browser_download_url"], dest)
+            except (urllib.error.URLError, OSError) as e:
+                warn(f"{name}: download of {asset['name']} failed ({e}); declared only")
+                continue
+            if size != asset["size"] or (asset.get("digest") and asset["digest"] != "sha256:" + sha):
+                warn(f"{name}: {asset['name']} does not match its release's size/digest; declared only")
+                continue
+            signer = verifier(dest)
+            if signer not in SIGNERS_WINDOWS:
+                warn(f"{name}: {asset['name']} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
+                continue
+            info(f"{name}: {asset['name']} {size} bytes sha256={sha} signer={signer!r}")
+            out[name] = {
+                "version": version,
+                "file": asset["name"],
+                "size": size,
+                "sha256": sha,
+                "signer": signer,
+                "urls": [asset["browser_download_url"],
+                         f"{API}/repos/{where}/releases/assets/{asset['id']}"],
+                "args": list(src["args"]),
+                "registry_version": src["registry_version"],
+            }
+    return out
+
+
 def v2_asset(win, uninstall=None):
     """Schema-1 `windows` block -> schema-2 asset. Same bytes, same signer, regrouped.
 
@@ -1202,7 +1273,7 @@ def v2_asset(win, uninstall=None):
     return asset
 
 
-def build_catalog_v2(v1, *, manifests=None, extra=None):
+def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
     """Schema-2 catalog for the components of a schema-1 catalog, then `extra`
     (build_extra_components: the schema-2-only ones). Modifies neither.
 
@@ -1242,7 +1313,12 @@ def build_catalog_v2(v1, *, manifests=None, extra=None):
         floor = comp.get("requires", {}).get("runtime")
         if floor:
             requires.append({"kind": "runtime", "version": floor})
-        requires.extend(json.loads(json.dumps(meta.get("external", []))))  # deep copy
+        for ext in json.loads(json.dumps(meta.get("external", []))):  # deep copy
+            ext.pop("asset_source", None)  # generator-only
+            win = (external_assets or {}).get(ext["name"])
+            if win:
+                ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
+            requires.append(ext)
         if requires:
             item["requires"] = requires
         if "windows" in comp:
@@ -1517,7 +1593,9 @@ def cmd_generate(args):
         if os.path.abspath(args.out_v2) == os.path.abspath(args.out):
             sys.exit("error: --out-v2 must be a different directory from --out")
         extra = build_extra_components(versions, VERIFIERS[args.verifier], download_dir)
-        catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra)
+        external_assets = resolve_external_assets(VERIFIERS[args.verifier], download_dir)
+        catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
+                                    external_assets=external_assets)
         problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))
