@@ -114,6 +114,295 @@ weave_split_enabled(void)
 #include <poll.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/resource.h>
+
+#include "android/android_perf_hint.h"
+#include "os/os_time.h"
+
+/*
+ *
+ * The weave handler thread: priority, performance hint, stage timing.
+ *
+ * The whole weave runs on the client's IPC thread (ipc_server_client_thread,
+ * one per connection), inside the synchronous submit the caller blocks on: the
+ * handler waits the previous weave's GPU work, imports, records, runs the
+ * display processor's weave, submits and returns. Nothing else in the runtime
+ * sets a thread priority, so that thread ran at nice 0 while the caller's own
+ * render threads run at nice -8 (THREAD_PRIORITY_URGENT_DISPLAY): under a load
+ * that keeps every core busy (a video call) the handler lost the CPU contest,
+ * and the caller's synchronous submit grew from ~3-4 ms to ~11-12 ms while the
+ * runtime's own work stayed under 1 ms. Three measures, each with its own
+ * switch, all on the weave path only (the first weave a connection submits
+ * applies them to that connection's thread; no other runtime thread changes):
+ *
+ *  1. DXR_ANDROID_WEAVE_THREAD_PRIORITY: the handler thread takes nice -8 (or
+ *     the best value the kernel permits, see weave_thread_raise_priority).
+ *  2. DXR_ANDROID_WEAVE_PERF_HINT: an ADPF hint session (API 33+, dlsym'd, so
+ *     a minSdk-29 build still runs on older devices) on that thread, target =
+ *     the panel's refresh period, actual = each weave's handler time. The
+ *     platform may then raise the CPU clock and / or place the thread on a
+ *     bigger core when a weave overruns; it does not change the nice value.
+ *  3. DXR_ANDROID_WEAVE_STAGE_TRACE: a WARN every 5 s, "weave stages (5 s)",
+ *     with p50 / p95 / max of each stage, the IPC calls per weave and the
+ *     thread's nice value.
+ *
+ */
+
+/*
+ * debug.xrt.DXR_ANDROID_WEAVE_THREAD_PRIORITY (default on): raise the weave
+ * handler thread to nice -8 at its first weave. 0 leaves it at the inherited
+ * value (logged once per thread).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_weave_thread_priority, "DXR_ANDROID_WEAVE_THREAD_PRIORITY", true)
+/*
+ * debug.xrt.DXR_ANDROID_WEAVE_PERF_HINT (default on): an ADPF performance-hint
+ * session on the weave handler thread. 0 creates none.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_weave_perf_hint, "DXR_ANDROID_WEAVE_PERF_HINT", true)
+/*
+ * debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE (default ON while the weave-route
+ * CPU-contention investigation runs; the sibling DXR_ANDROID_OOP_TIMING_TRACE
+ * defaults off): the "weave stages (5 s)" WARN. WARN, not INFO, because the
+ * global level drops INFO and the line must reach logcat without a level
+ * change; it is one line per 5 s and only while a client weaves.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_weave_stage_trace, "DXR_ANDROID_WEAVE_STAGE_TRACE", true)
+
+//! Period of the "weave stages" line.
+#define WEAVE_STAGE_LOG_PERIOD_NS (5ULL * U_TIME_1S_IN_NS)
+//! Refresh period assumed until the caller's present feedback establishes one.
+#define WEAVE_DEFAULT_PERIOD_NS (16666667LL)
+
+/*!
+ * Per-thread state of a weave handler thread (one IPC connection). Lives in
+ * thread-specific storage so it follows the THREAD (whose priority it raised
+ * and whose tid the hint session names), not a session: a connection that ends
+ * one session and starts another keeps both.
+ */
+struct weave_thread_state
+{
+	bool prio_done;
+	int nice;                               //!< the thread's nice value after the attempt
+	bool hint_tried;                        //!< session creation was attempted (once per thread)
+	struct android_perf_hint_session *hint; //!< NULL = none / unavailable
+	int64_t hint_target_ns;                 //!< target last handed to the session
+};
+
+static pthread_key_t weave_thread_key;
+static pthread_once_t weave_thread_key_once = PTHREAD_ONCE_INIT;
+
+static void
+weave_thread_state_destroy(void *ptr)
+{
+	struct weave_thread_state *ts = (struct weave_thread_state *)ptr;
+	if (ts == NULL) {
+		return;
+	}
+	android_perf_hint_session_destroy(ts->hint);
+	free(ts);
+}
+
+static void
+weave_thread_key_create(void)
+{
+	(void)pthread_key_create(&weave_thread_key, weave_thread_state_destroy);
+}
+
+static int
+weave_thread_get_nice(void)
+{
+	errno = 0;
+	const int v = getpriority(PRIO_PROCESS, (id_t)gettid());
+	return (v == -1 && errno != 0) ? 0 : v;
+}
+
+static bool
+weave_thread_try_nice(int value, void *user)
+{
+	int *last_errno = (int *)user;
+	// On Linux PRIO_PROCESS with a tid addresses that one thread.
+	if (setpriority(PRIO_PROCESS, (id_t)gettid(), value) != 0) {
+		*last_errno = errno;
+		return false;
+	}
+	return weave_thread_get_nice() == value;
+}
+
+/*!
+ * Raise the calling thread to nice -8 (Android THREAD_PRIORITY_URGENT_DISPLAY).
+ *
+ * What an app may set: lowering nice needs CAP_SYS_NICE or RLIMIT_NICE. Android's
+ * init sets RLIMIT_NICE to 40 for every process (init.rc `setrlimit nice 40 40`),
+ * which permits nice down to -20, so an unprivileged app may set -8 on its own
+ * threads; Process.setThreadPriority(THREAD_PRIORITY_URGENT_DISPLAY) is the same
+ * setpriority(PRIO_PROCESS, tid, -8) underneath (it additionally changes the
+ * thread's cgroup only for background priorities, which -8 is not). Real-time
+ * classes (SCHED_FIFO / SCHED_RR) are refused to apps and are not tried. A device
+ * that limits RLIMIT_NICE further refuses -8 with EACCES / EPERM: the ladder then
+ * takes the best value it does accept (comp_weave_apply_nice_ladder).
+ */
+static void
+weave_thread_raise_priority(struct weave_thread_state *ts)
+{
+	const int before = weave_thread_get_nice();
+	const pid_t tid = gettid();
+	if (!debug_get_bool_option_android_weave_thread_priority()) {
+		ts->nice = before;
+		U_LOG_W("weave thread priority: tid %d left at nice %d (debug.xrt.DXR_ANDROID_WEAVE_THREAD_PRIORITY=0)",
+		        (int)tid, before);
+		return;
+	}
+	int last_errno = 0;
+	ts->nice = comp_weave_apply_nice_ladder(before, weave_thread_try_nice, &last_errno);
+	struct rlimit rl = {0};
+	const bool have_rl = getrlimit(RLIMIT_NICE, &rl) == 0;
+	if (ts->nice == -8 || ts->nice < before) {
+		U_LOG_W(
+		    "weave thread priority: tid %d nice %d -> %d%s (wanted -8, THREAD_PRIORITY_URGENT_DISPLAY; "
+		    "RLIMIT_NICE cur %lld)",
+		    (int)tid, before, ts->nice, ts->nice == -8 ? "" : " — FALLBACK, -8 refused", //
+		    have_rl ? (long long)rl.rlim_cur : -1LL);
+	} else {
+		U_LOG_W("weave thread priority: tid %d stays at nice %d — %s (last error %s, RLIMIT_NICE cur %lld)",
+		        (int)tid, ts->nice, before <= -8 ? "already at least -8" : "every value up to -1 refused",
+		        last_errno != 0 ? strerror(last_errno) : "none", have_rl ? (long long)rl.rlim_cur : -1LL);
+	}
+}
+
+/*!
+ * The calling thread's weave state, applying the priority once per thread.
+ * NULL only on an allocation failure (then nothing is applied).
+ */
+static struct weave_thread_state *
+weave_thread_enter(void)
+{
+	pthread_once(&weave_thread_key_once, weave_thread_key_create);
+	struct weave_thread_state *ts = (struct weave_thread_state *)pthread_getspecific(weave_thread_key);
+	if (ts == NULL) {
+		ts = U_TYPED_CALLOC(struct weave_thread_state);
+		if (ts == NULL) {
+			return NULL;
+		}
+		(void)pthread_setspecific(weave_thread_key, ts);
+	}
+	if (!ts->prio_done) {
+		ts->prio_done = true;
+		weave_thread_raise_priority(ts);
+	}
+	return ts;
+}
+
+/*!
+ * Report one weave's handler time to the thread's hint session, creating it at
+ * the first weave and following the refresh period @p period_ns (0 = not known
+ * yet: the 60 Hz default).
+ */
+static void
+weave_thread_hint(struct weave_thread_state *ts, int64_t period_ns, int64_t actual_ns)
+{
+	if (ts == NULL) {
+		return;
+	}
+	const int64_t target = period_ns > 0 ? period_ns : WEAVE_DEFAULT_PERIOD_NS;
+	if (!ts->hint_tried) {
+		ts->hint_tried = true;
+		if (!debug_get_bool_option_android_weave_perf_hint()) {
+			U_LOG_W("weave perf hint: off on tid %d (debug.xrt.DXR_ANDROID_WEAVE_PERF_HINT=0)",
+			        (int)gettid());
+			return;
+		}
+		// Logs its own one-line outcome (created / unavailable / refused).
+		ts->hint = android_perf_hint_session_create((int32_t)gettid(), target);
+		ts->hint_target_ns = target;
+		if (ts->hint != NULL) {
+			U_LOG_W("weave perf hint: session on the weave handler thread (tid %d), target %.2f ms",
+			        (int)gettid(), target / 1e6);
+		}
+	}
+	if (ts->hint == NULL) {
+		return;
+	}
+	// Only a real change (a 60 <-> 90 Hz switch, or the grid replacing the
+	// default) is worth the binder call: the measured period jitters by ns.
+	const int64_t diff = target - ts->hint_target_ns;
+	if (diff > 100000 || diff < -100000) {
+		ts->hint_target_ns = target;
+		android_perf_hint_session_update_target(ts->hint, target);
+	}
+	android_perf_hint_session_report_actual(ts->hint, actual_ns);
+}
+
+static inline int64_t
+weave_stage_ns(uint64_t from, uint64_t to)
+{
+	return (from != 0 && to >= from) ? (int64_t)(to - from) : 0;
+}
+
+/*!
+ * Record one submit's stages (weave mutex held) and emit the 5 s line when due.
+ * A stamp of 0 means the submit never reached that point: the stage is not
+ * sampled. @p ok = the submit wove.
+ */
+static void
+weave_stage_record(struct multi_compositor *mc,
+                   const struct weave_thread_state *ts,
+                   bool ok,
+                   uint64_t t_entry,
+                   uint64_t t_wait0,
+                   uint64_t t_wait1,
+                   uint64_t t_rec0,
+                   uint64_t t_dp0,
+                   uint64_t t_dp1,
+                   uint64_t t_sub0,
+                   uint64_t t_sub1,
+                   uint64_t t_return)
+{
+	struct comp_weave_stage_stats *st = &mc->weave.stages;
+	comp_weave_stage_open(st, t_entry);
+	comp_weave_stage_note_ipc(st, COMP_WEAVE_IPC_SUBMIT);
+	if (!ok) {
+		st->refused++;
+	} else {
+		st->weaves++;
+		if (mc->weave.stage_last_return_ns != 0) {
+			comp_weave_stage_add(st, COMP_WEAVE_STAGE_GAP,
+			                     weave_stage_ns(mc->weave.stage_last_return_ns, t_entry));
+		}
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_GPU_WAIT, weave_stage_ns(t_wait0, t_wait1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_IMPORT, weave_stage_ns(t_wait1, t_rec0));
+		// Recording is split around the DP call: before it, and after it up to the submit.
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_RECORD,
+		                     weave_stage_ns(t_rec0, t_dp0) + weave_stage_ns(t_dp1, t_sub0));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_DP, weave_stage_ns(t_dp0, t_dp1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_SUBMIT, weave_stage_ns(t_sub0, t_sub1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_TOTAL, weave_stage_ns(t_entry, t_return));
+	}
+	mc->weave.stage_last_return_ns = t_return;
+
+	if (!comp_weave_stage_due(st, t_return, WEAVE_STAGE_LOG_PERIOD_NS)) {
+		return;
+	}
+	struct comp_weave_stage_summary s;
+	comp_weave_stage_take(st, t_return, &s);
+	if (s.weaves == 0 && s.refused == 0) {
+		return;
+	}
+#define WSF "%.2f/%.2f/%.2f"
+#define WSA(i) s.stage[i].p50_ns / 1e6, s.stage[i].p95_ns / 1e6, s.stage[i].max_ns / 1e6
+	U_LOG_W("weave stages (5 s): weaves %u (%.1f/s) refused %u | p50/p95/max ms: gap " WSF " gpu_wait " WSF
+	        " import " WSF " record " WSF " dp " WSF " submit " WSF " total " WSF
+	        " | ipc/weave %.2f (pf %u fence %u submit %u) | tid %d nice %d%s",
+	        s.weaves, s.window_ns != 0 ? s.weaves * 1e9 / (double)s.window_ns : 0.0, s.refused,
+	        WSA(COMP_WEAVE_STAGE_GAP), WSA(COMP_WEAVE_STAGE_GPU_WAIT), WSA(COMP_WEAVE_STAGE_IMPORT),
+	        WSA(COMP_WEAVE_STAGE_RECORD), WSA(COMP_WEAVE_STAGE_DP), WSA(COMP_WEAVE_STAGE_SUBMIT),
+	        WSA(COMP_WEAVE_STAGE_TOTAL), s.ipc_per_weave, s.ipc[COMP_WEAVE_IPC_PRESENT_FEEDBACK],
+	        s.ipc[COMP_WEAVE_IPC_ACQUIRE_FENCE], s.ipc[COMP_WEAVE_IPC_SUBMIT], (int)gettid(),
+	        ts != NULL ? ts->nice : weave_thread_get_nice(),
+	        s.dropped != 0 ? " (window full: samples dropped)" : "");
+#undef WSA
+#undef WSF
+}
+
 
 /*
  *
@@ -2381,6 +2670,19 @@ comp_multi_weave_android_set_sync(struct xrt_compositor *xc, int acquire_fence_f
 	os_mutex_unlock(&mc->weave.mutex);
 }
 
+void
+comp_multi_weave_android_note_ipc(struct xrt_compositor *xc, enum comp_weave_ipc kind)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || !debug_get_bool_option_android_weave_stage_trace()) {
+		return;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&mc->weave.mutex);
+	comp_weave_stage_note_ipc(&mc->weave.stages, kind);
+	os_mutex_unlock(&mc->weave.mutex);
+}
+
 int
 comp_multi_weave_android_take_sync_result(struct xrt_compositor *xc)
 {
@@ -2753,6 +3055,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	(void)flat_rect_count;
 	(void)flat_rects;
 
+	// Stage timing: entry of the handler's weave (see weave_stage_record).
+	const uint64_t t_entry = os_monotonic_get_ns();
+	// The first weave on this IPC thread raises its priority (once per thread).
+	struct weave_thread_state *ts = weave_thread_enter();
+
 	struct multi_compositor *mc = multi_compositor(xc);
 	if (mc == NULL || mc->msc == NULL || in_handle == XRT_GRAPHICS_BUFFER_HANDLE_INVALID) {
 		return false;
@@ -2786,6 +3093,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	uint64_t weave_stated_ns = 0;  // v21: the scan-out published for this weave (0 = none)
 	struct comp_multi_weave_android_frame *fr = NULL; // this submit's ring slot
 	uint32_t fr_index = 0;
+	// Stage stamps (0 = not reached): previous-slot GPU wait, record start,
+	// process_atlas start / end, final submit start / completion.
+	uint64_t t_wait0 = 0, t_wait1 = 0, t_rec0 = 0, t_dp0 = 0, t_dp1 = 0, t_sub0 = 0, t_sub1 = 0;
 
 	bool ok = false;
 	do {
@@ -2801,9 +3111,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// for a release fence (fence_pending is only ever set by one).
 		fr_index = mc->weave.frame_next;
 		fr = &mc->weave.frames[fr_index];
+		t_wait0 = os_monotonic_get_ns();
 		if (!weave_frame_wait(vk, fr)) {
 			break;
 		}
+		t_wait1 = os_monotonic_get_ns();
 		mc->weave.frame_next = (fr_index + 1) % mc->weave.frame_count;
 		if (mc->weave.sync_dirty) {
 			weave_sync_recreate_sems(vk, mc);
@@ -3057,6 +3369,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		capturing = comp_multi_weave_capture_begin(&mc->weave.capture, vk);
 
 		// ---- Record ----
+		t_rec0 = os_monotonic_get_ns();
 		VkCommandBuffer cmd = fr->cmd;
 		vk->vkResetCommandBuffer(cmd, 0);
 		VkCommandBufferBeginInfo begin = {
@@ -3800,6 +4113,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// debug.dxr.weave_pf_grid=0, the median of what the caller reported for
 		// earlier frames; 0 = unknown, DP default). See weave_pf_publish.
 		weave_start_ns = os_monotonic_get_ns();
+		t_dp0 = weave_start_ns;
 		weave_stated_ns = weave_pf_publish(mc, weave_start_ns);
 
 		// ONE process_atlas per submit. Legacy/batch: 2x1 SBS, per-eye dims = the
@@ -3816,6 +4130,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		                                    (VkFormat_XDP)WEAVE_VK_FORMAT,          //
 		                                    0, 0, 0, 0);
 		atlas_done = true;
+		t_dp1 = os_monotonic_get_ns();
 		// v20: a dropped frame may not have signalled dp_sem (the slot contract
 		// asks the DP to signal anyway, but the runtime does not bet a GPU hang
 		// on it): no GPU wait on it, CPU completion, fresh semaphores next time.
@@ -3943,6 +4258,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		}
 
 		// ---- Submit + completion ----
+		t_sub0 = os_monotonic_get_ns();
 		// v9 (no sync chained): synchronous — the bounded CPU wait below, so the
 		// IPC reply IS the completion signal (the Android/macOS contract).
 		// v20 GPU chain: this batch waits the acquire (no split) and/or the DP's
@@ -4017,6 +4333,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 				break;
 			}
 		}
+		t_sub1 = os_monotonic_get_ns();
 		if (dp_dropped) {
 			// The DP cannot know whether its vendor weaver consumed pre_sem on a
 			// drop (and must not wait it twice), and it signals dp_sem itself
@@ -4105,7 +4422,17 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		mc->weave.sync_release_fd = -1;
 	}
 
+	const uint64_t t_return = os_monotonic_get_ns();
+	if (debug_get_bool_option_android_weave_stage_trace()) {
+		weave_stage_record(mc, ts, ok, t_entry, t_wait0, t_wait1, t_rec0, t_dp0, t_dp1, t_sub0, t_sub1,
+		                   t_return);
+	}
+	const int64_t period_ns = (int64_t)mc->weave.pf.grid.period_ns; // 0 until the caller's feedback sets it
+
 	os_mutex_unlock(&mc->weave.mutex);
+
+	// ADPF: the handler's time for this submit (a refused one too: it was work).
+	weave_thread_hint(ts, period_ns, (int64_t)(t_return - t_entry));
 
 	// Release the per-call references that weren't adopted into a cache.
 	if (input != XRT_GRAPHICS_BUFFER_HANDLE_INVALID) {

@@ -20,6 +20,7 @@
 #include "util/u_logging.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -42,7 +43,6 @@ typedef int64_t (*pfn_get_preferred_rate)(APerformanceHintManager *);
 
 static struct
 {
-	bool resolved;
 	bool ok;
 	pfn_get_manager get_manager;
 	pfn_create_session create_session;
@@ -52,14 +52,11 @@ static struct
 	pfn_get_preferred_rate get_preferred_rate; // diagnostics only; may be NULL
 } adpf;
 
-static void
-resolve_adpf(void)
-{
-	if (adpf.resolved) {
-		return;
-	}
-	adpf.resolved = true;
+static pthread_once_t adpf_once = PTHREAD_ONCE_INIT;
 
+static void
+resolve_adpf_once(void)
+{
 	// libandroid is already linked into the process; dlopen just hands back its
 	// handle (kept open for process lifetime — intentionally not dlclose'd).
 	void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
@@ -77,6 +74,17 @@ resolve_adpf(void)
 
 	adpf.ok = adpf.get_manager != NULL && adpf.create_session != NULL && adpf.update_target != NULL &&
 	          adpf.report_actual != NULL && adpf.close_session != NULL;
+}
+
+/*!
+ * Resolve the symbols once per process. Sessions are created from more than one
+ * thread (the multi-client render thread, #663, and each weave handler thread):
+ * a plain "resolved" flag let a second thread see it set before the symbols were.
+ */
+static void
+resolve_adpf(void)
+{
+	pthread_once(&adpf_once, resolve_adpf_once);
 }
 
 struct android_perf_hint_session
