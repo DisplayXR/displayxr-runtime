@@ -109,8 +109,14 @@
           ]
         },
         "android": {
-          "bump_when": "abi",
-          "reason": "The runtime's Android APK BUNDLES this plug-in (ADR-038), so the two ship as one artifact and must stay ABI- and build-config-matched. Unlike the windows track, no installer derives a MIN_RUNTIME_VERSION floor from this pin, so repinning costs nothing; the ABI gate still skips releases that change no plug-in ABI.",
+          "bump_when": "features",
+          "reason": "The runtime's Android APK BUNDLES this plug-in (ADR-038), so the two ship as one artifact and must stay ABI- and build-config-matched. No installer derives a MIN_RUNTIME_VERSION floor from this pin, so a repin costs nothing a user sees. Gated on features, not abi, because the Android plug-in guards new code on feature macros that ADR-020 appends WITHOUT an ABI bump, and the abi gate never fired for them: the track sat at v2.41.0 while the stereo camera's frame orientation (XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION, v2.58.1) compiled out of every release build, so the shipped plug-in reported UNKNOWN and a consumer mis-rotated the pair on a portrait-natural phone, while dev builds against runtime main were right. The leia-plugin repin that fixed it also compiled in the stereo camera v8 slots (v2.70.13) and the Android camera-access host slot (v2.71.1). Feature headers are the set the Android build compiles: xrt_plugin.h (the stereo camera and host-slot macros live there) plus the Vulkan display processor, the only DP the Android arm builds -- the same set as the linux track.",
+          "feature_headers": [
+            "src/xrt/include/xrt/xrt_plugin.h",
+            "src/xrt/include/xrt/xrt_component_settings.h",
+            "src/xrt/include/xrt/xrt_display_processor.h",
+            "src/xrt/include/xrt/xrt_display_processor_vk.h"
+          ],
           "locations": [
             { "file": "CMakeLists.txt", "kind": "cmake_set", "key": "DXR_RUNTIME_GIT_TAG_ANDROID" },
             { "file": ".github/workflows/build-android.yml", "kind": "yaml_env", "key": "RUNTIME_REF_ANDROID" }

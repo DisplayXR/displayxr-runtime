@@ -85,8 +85,8 @@ rather than workflow logic:
 
 | `bump_when` | Repins when, between the pinned tag and the new tag… | Tracks |
 |---|---|---|
-| `abi` | `XRT_PLUGIN_API_VERSION_CURRENT` changed | leia `android`, vendor-template `windows` |
-| `features` | the **feature surface** of the track's headers changed (below) | leia `linux`, leia `windows` (since v2.25.2: an appended D3D11 slot compiled out at the old pin, leia-plugin#295), leia-conversion `all` (over the conversion-provider headers) |
+| `abi` | `XRT_PLUGIN_API_VERSION_CURRENT` changed | vendor-template `windows` |
+| `features` | the **feature surface** of the track's headers changed (below) | leia `linux`, leia `windows` (since v2.25.2: an appended D3D11 slot compiled out at the old pin, leia-plugin#295), leia `android` (since the stereo camera's frame orientation, v2.58.1, compiled out of every release build at the v2.41.0 pin), leia-conversion `all` (over the conversion-provider headers) |
 | `layout` | **any byte** changed in the include closure of the track's `layout_headers` (below) | ultraleap `all`, tracking-open `all` |
 | `manual` | never — human-owned; `reason` required | — |
 
