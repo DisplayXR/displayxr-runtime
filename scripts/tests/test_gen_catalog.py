@@ -23,6 +23,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -308,14 +309,42 @@ class Schema2OnlyComponents(unittest.TestCase):
             for text in shown:
                 self.assertNotIn("neurd", text.lower(), "%s: %r" % (i["id"], text))
 
+    def test_leia_conversion_neurd_asset_when_resolved(self):
+        # resolve_external_assets() found the public build: the external entry carries it
+        # as an ordinary signed Windows asset, installed only when the detect rule is unmet.
+        win = {"version": "0.5.1", "file": "NeurD-Runtime-0.5.1+300.abcdef0-leia-win64.exe",
+               "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/x.exe",
+                        "https://api.github.com/repos/LeiaInc/NeurD-Runtime/releases/assets/1"],
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"}
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        self.assertEqual((src["org"], src["repo"]), ("LeiaInc", "NeurD-Runtime"))
+        self.assertTrue(re.fullmatch(src["asset_re"], win["file"]))
+        self.assertFalse(re.fullmatch(src["asset_re"], "NeurD-Runtime-0.5.1+300.abcdef0-internal-win64.exe"))
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertNotIn("asset_source", ext)
+        a = ext["asset"]["windows-x64"]
+        self.assertEqual((a["version"], a["file"], a["sha256"]), ("0.5.1", win["file"], win["sha256"]))
+        self.assertEqual(a["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertEqual(a["installer"]["args"], ["/S"])
+        self.assertEqual(a["installed"]["path"], "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version")
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
         item = self.items["leia-conversion"]
         self.assertEqual(item["aliases"], ["leia_conversion"])
         self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.41.0"})
         ext = item["requires"][1]
         self.assertEqual((ext["kind"], ext["min_version"]), ("external", "0.4.6"))
-        self.assertNotIn("asset", ext)       # declared and detected only: no public NeurD build exists
-        self.assertNotIn("info_url", ext)    # and no public page to point at
+        self.assertNotIn("asset", ext)       # no resolved public build in this run: declared and detected only
+        self.assertNotIn("asset_source", ext)  # generator-only: never in the published document
+        self.assertNotIn("info_url", ext)    # no page named for the user: the asset installs it
         # The Windows floor and the Windows registry leg: all schema 2 can say today.
         self.assertEqual(sorted(ext), ["detect", "kind", "min_version", "name"])
         self.assertEqual(len(ext["detect"]), 1)
