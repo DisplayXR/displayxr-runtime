@@ -612,9 +612,9 @@ TEST_CASE("lift camera block: SOG v3 extras.displayxr.camera is read before the 
 	cJSON_Delete(b);
 
 	// An auto block in extras lends its focus, as a top-level one does.
-	const std::vector<uint8_t> sog3 =
-	    tiny_zip("{\"version\":3,\"count\":1,\"extras\":{\"displayxr\":{\"camera\":{\"source\":\"auto\","
-	             "\"focus\":{\"point\":[0,0,1.5],\"subject_m\":1.5,\"source\":\"auto\"}}}}}");
+	const std::vector<uint8_t> sog3 = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"extras\":{\"displayxr\":{\"camera\":{\"source\":\"auto\","
+	    "\"focus\":{\"point\":[0,0,1.5],\"subject_m\":1.5,\"source\":\"auto\"}}}}}");
 	b = conv_lift_camera_block(facts, 1.0, 1.0, sog3.data(), sog3.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
 	REQUIRE(b != nullptr);
 	CHECK(num(cJSON_GetObjectItemCaseSensitive(b, "intrinsics"), "fx") == Catch::Approx(1000.0));

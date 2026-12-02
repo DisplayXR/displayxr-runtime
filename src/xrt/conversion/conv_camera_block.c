@@ -405,8 +405,8 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 	if (!sog_version_known(meta, &ver)) {
 		cJSON_Delete(meta);
 		if (err != NULL && err_size > 0) {
-			(void)snprintf(err, err_size, "unsupported SOG version %d (this runtime reads versions 1-%u)", ver,
-			               CONV_SOG_VERSION_MAX);
+			(void)snprintf(err, err_size, "unsupported SOG version %d (this runtime reads versions 1-%u)",
+			               ver, CONV_SOG_VERSION_MAX);
 		}
 		return CONV_CAMERA_BLOCK_ERROR;
 	}
@@ -420,8 +420,8 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 		cJSON_Delete(meta);
 		if (err != NULL && err_size > 0) {
 			(void)snprintf(err, err_size,
-			               "unsupported extras.displayxr version %d (this runtime reads versions 1-%u)", ver,
-			               CONV_SOG_DXR_EXTRAS_VERSION_MAX);
+			               "unsupported extras.displayxr version %d (this runtime reads versions 1-%u)",
+			               ver, CONV_SOG_DXR_EXTRAS_VERSION_MAX);
 		}
 		return CONV_CAMERA_BLOCK_ERROR;
 	}

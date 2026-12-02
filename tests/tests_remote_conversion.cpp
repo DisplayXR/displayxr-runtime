@@ -905,16 +905,18 @@ TEST_CASE("camera block: SOG v3 extras.displayxr.camera counts; unknown versions
 	char err[128];
 
 	// An authored block in extras is the author's, even with an auto block at the top level.
-	const char *ex_authored = "{\"version\": 3, \"count\": 5, \"camera\": {\"source\": \"auto\"},"
-	                          " \"extras\": {\"displayxr\": {\"camera\": {\"rig\": \"display\"}}}}";
+	const char *ex_authored =
+	    "{\"version\": 3, \"count\": 5, \"camera\": {\"source\": \"auto\"},"
+	    " \"extras\": {\"displayxr\": {\"camera\": {\"rig\": \"display\"}}}}";
 	CHECK(conv_camera_block_apply_meta(ex_authored, block, &out, err, sizeof(err)) ==
 	      CONV_CAMERA_BLOCK_KEPT_AUTHORED);
 	CHECK(out == nullptr);
 
 	// An earlier auto block in extras is replaced THERE; the shadowed top-level auto block goes.
-	const char *ex_auto = "{\"version\": 3, \"count\": 5, \"camera\": {\"source\": \"auto\"},"
-	                      " \"extras\": {\"other\": 1, \"displayxr\": {\"camera\": {\"source\": \"auto\"},"
-	                      " \"keep\": true}}}";
+	const char *ex_auto =
+	    "{\"version\": 3, \"count\": 5, \"camera\": {\"source\": \"auto\"},"
+	    " \"extras\": {\"other\": 1, \"displayxr\": {\"camera\": {\"source\": \"auto\"},"
+	    " \"keep\": true}}}";
 	CHECK(conv_camera_block_apply_meta(ex_auto, block, &out, err, sizeof(err)) == CONV_CAMERA_BLOCK_REPLACED_AUTO);
 	REQUIRE(out != nullptr);
 	cJSON *m = cJSON_Parse(out);
@@ -950,8 +952,9 @@ TEST_CASE("camera block: SOG v3 extras.displayxr.camera counts; unknown versions
 	}
 	// A newer extras.displayxr namespace is not rewritten either.
 	err[0] = 0;
-	CHECK(conv_camera_block_apply_meta("{\"version\": 3, \"count\": 5, \"extras\": {\"displayxr\": {\"version\": 2}}}",
-	                                   block, &out, err, sizeof(err)) == CONV_CAMERA_BLOCK_ERROR);
+	CHECK(conv_camera_block_apply_meta(
+	          "{\"version\": 3, \"count\": 5, \"extras\": {\"displayxr\": {\"version\": 2}}}", block, &out, err,
+	          sizeof(err)) == CONV_CAMERA_BLOCK_ERROR);
 	CHECK(out == nullptr);
 	CHECK(std::string(err).find("extras.displayxr version") != std::string::npos);
 	// Versions 1-3 and an absent version are read.
