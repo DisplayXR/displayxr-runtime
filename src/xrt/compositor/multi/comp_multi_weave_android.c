@@ -114,6 +114,116 @@ weave_split_enabled(void)
 #include <poll.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/resource.h>
+
+#include "os/os_time.h"
+
+/*
+ *
+ * Stage timing of the weave handler (DXR_ANDROID_WEAVE_STAGE_TRACE).
+ *
+ * The whole weave runs on the client's IPC thread (ipc_server_client_thread,
+ * one per connection), inside the synchronous submit the caller blocks on: the
+ * handler waits the previous weave's GPU work, imports, records, runs the
+ * display processor's weave, submits and returns. When a heavy app loads every
+ * core (a video call on an Android 13 tablet) the caller's synchronous submit
+ * grew from ~3-4 ms to ~11-12 ms while the runtime's own work stayed under
+ * 1 ms; this line says where the handler's time goes, and how much of the
+ * caller's time is spent before the handler even runs (its submit time minus
+ * "total").
+ *
+ */
+
+/*
+ * debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE — one WARN every 5 s while a client
+ * weaves, "weave stages (5 s)": p50 / p95 / max of each stage of the submit,
+ * the client's IPC calls per weave and the handler thread's nice value. Default
+ * off (a measurement aid, like DXR_ANDROID_OOP_TIMING_TRACE); set it to 1
+ * before the service starts.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_weave_stage_trace, "DXR_ANDROID_WEAVE_STAGE_TRACE", false)
+
+//! Period of the "weave stages" line.
+#define WEAVE_STAGE_LOG_PERIOD_NS (5ULL * U_TIME_1S_IN_NS)
+
+//! The calling thread's nice value (0 if it cannot be read).
+static int
+weave_thread_get_nice(void)
+{
+	errno = 0;
+	const int v = getpriority(PRIO_PROCESS, (id_t)gettid());
+	return (v == -1 && errno != 0) ? 0 : v;
+}
+
+static inline int64_t
+weave_stage_ns(uint64_t from, uint64_t to)
+{
+	return (from != 0 && to >= from) ? (int64_t)(to - from) : 0;
+}
+
+/*!
+ * Record one submit's stages (weave mutex held) and emit the 5 s line when due.
+ * A stamp of 0 means the submit never reached that point: the stage is not
+ * sampled. @p ok = the submit wove.
+ */
+static void
+weave_stage_record(struct multi_compositor *mc,
+                   bool ok,
+                   uint64_t t_entry,
+                   uint64_t t_wait0,
+                   uint64_t t_wait1,
+                   uint64_t t_rec0,
+                   uint64_t t_dp0,
+                   uint64_t t_dp1,
+                   uint64_t t_sub0,
+                   uint64_t t_sub1,
+                   uint64_t t_return)
+{
+	struct comp_weave_stage_stats *st = &mc->weave.stages;
+	comp_weave_stage_open(st, t_entry);
+	comp_weave_stage_note_ipc(st, COMP_WEAVE_IPC_SUBMIT);
+	if (!ok) {
+		st->refused++;
+	} else {
+		st->weaves++;
+		if (mc->weave.stage_last_return_ns != 0) {
+			comp_weave_stage_add(st, COMP_WEAVE_STAGE_GAP,
+			                     weave_stage_ns(mc->weave.stage_last_return_ns, t_entry));
+		}
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_GPU_WAIT, weave_stage_ns(t_wait0, t_wait1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_IMPORT, weave_stage_ns(t_wait1, t_rec0));
+		// Recording is split around the DP call: before it, and after it up to the submit.
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_RECORD,
+		                     weave_stage_ns(t_rec0, t_dp0) + weave_stage_ns(t_dp1, t_sub0));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_DP, weave_stage_ns(t_dp0, t_dp1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_SUBMIT, weave_stage_ns(t_sub0, t_sub1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_TOTAL, weave_stage_ns(t_entry, t_return));
+	}
+	mc->weave.stage_last_return_ns = t_return;
+
+	if (!comp_weave_stage_due(st, t_return, WEAVE_STAGE_LOG_PERIOD_NS)) {
+		return;
+	}
+	struct comp_weave_stage_summary s;
+	comp_weave_stage_take(st, t_return, &s);
+	if (s.weaves == 0 && s.refused == 0) {
+		return;
+	}
+#define WSF "%.2f/%.2f/%.2f"
+#define WSA(i) s.stage[i].p50_ns / 1e6, s.stage[i].p95_ns / 1e6, s.stage[i].max_ns / 1e6
+	U_LOG_W("weave stages (5 s): weaves %u (%.1f/s) refused %u | p50/p95/max ms: gap " WSF " gpu_wait " WSF
+	        " import " WSF " record " WSF " dp " WSF " submit " WSF " total " WSF
+	        " | ipc/weave %.2f (pf %u fence %u submit %u) | tid %d nice %d%s",
+	        s.weaves, s.window_ns != 0 ? s.weaves * 1e9 / (double)s.window_ns : 0.0, s.refused,
+	        WSA(COMP_WEAVE_STAGE_GAP), WSA(COMP_WEAVE_STAGE_GPU_WAIT), WSA(COMP_WEAVE_STAGE_IMPORT),
+	        WSA(COMP_WEAVE_STAGE_RECORD), WSA(COMP_WEAVE_STAGE_DP), WSA(COMP_WEAVE_STAGE_SUBMIT),
+	        WSA(COMP_WEAVE_STAGE_TOTAL), s.ipc_per_weave, s.ipc[COMP_WEAVE_IPC_PRESENT_FEEDBACK],
+	        s.ipc[COMP_WEAVE_IPC_ACQUIRE_FENCE], s.ipc[COMP_WEAVE_IPC_SUBMIT], (int)gettid(),
+	        weave_thread_get_nice(), s.dropped != 0 ? " (window full: samples dropped)" : "");
+#undef WSA
+#undef WSF
+}
+
 
 /*
  *
@@ -2381,6 +2491,19 @@ comp_multi_weave_android_set_sync(struct xrt_compositor *xc, int acquire_fence_f
 	os_mutex_unlock(&mc->weave.mutex);
 }
 
+void
+comp_multi_weave_android_note_ipc(struct xrt_compositor *xc, enum comp_weave_ipc kind)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || !debug_get_bool_option_android_weave_stage_trace()) {
+		return;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&mc->weave.mutex);
+	comp_weave_stage_note_ipc(&mc->weave.stages, kind);
+	os_mutex_unlock(&mc->weave.mutex);
+}
+
 int
 comp_multi_weave_android_take_sync_result(struct xrt_compositor *xc)
 {
@@ -2753,6 +2876,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	(void)flat_rect_count;
 	(void)flat_rects;
 
+	// Stage timing: entry of the handler's weave (see weave_stage_record).
+	const uint64_t t_entry = os_monotonic_get_ns();
+
 	struct multi_compositor *mc = multi_compositor(xc);
 	if (mc == NULL || mc->msc == NULL || in_handle == XRT_GRAPHICS_BUFFER_HANDLE_INVALID) {
 		return false;
@@ -2786,6 +2912,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	uint64_t weave_stated_ns = 0;  // v21: the scan-out published for this weave (0 = none)
 	struct comp_multi_weave_android_frame *fr = NULL; // this submit's ring slot
 	uint32_t fr_index = 0;
+	// Stage stamps (0 = not reached): previous-slot GPU wait, record start,
+	// process_atlas start / end, final submit start / completion.
+	uint64_t t_wait0 = 0, t_wait1 = 0, t_rec0 = 0, t_dp0 = 0, t_dp1 = 0, t_sub0 = 0, t_sub1 = 0;
 
 	bool ok = false;
 	do {
@@ -2801,9 +2930,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// for a release fence (fence_pending is only ever set by one).
 		fr_index = mc->weave.frame_next;
 		fr = &mc->weave.frames[fr_index];
+		t_wait0 = os_monotonic_get_ns();
 		if (!weave_frame_wait(vk, fr)) {
 			break;
 		}
+		t_wait1 = os_monotonic_get_ns();
 		mc->weave.frame_next = (fr_index + 1) % mc->weave.frame_count;
 		if (mc->weave.sync_dirty) {
 			weave_sync_recreate_sems(vk, mc);
@@ -3057,6 +3188,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		capturing = comp_multi_weave_capture_begin(&mc->weave.capture, vk);
 
 		// ---- Record ----
+		t_rec0 = os_monotonic_get_ns();
 		VkCommandBuffer cmd = fr->cmd;
 		vk->vkResetCommandBuffer(cmd, 0);
 		VkCommandBufferBeginInfo begin = {
@@ -3800,6 +3932,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// debug.dxr.weave_pf_grid=0, the median of what the caller reported for
 		// earlier frames; 0 = unknown, DP default). See weave_pf_publish.
 		weave_start_ns = os_monotonic_get_ns();
+		t_dp0 = weave_start_ns;
 		weave_stated_ns = weave_pf_publish(mc, weave_start_ns);
 
 		// ONE process_atlas per submit. Legacy/batch: 2x1 SBS, per-eye dims = the
@@ -3816,6 +3949,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		                                    (VkFormat_XDP)WEAVE_VK_FORMAT,          //
 		                                    0, 0, 0, 0);
 		atlas_done = true;
+		t_dp1 = os_monotonic_get_ns();
 		// v20: a dropped frame may not have signalled dp_sem (the slot contract
 		// asks the DP to signal anyway, but the runtime does not bet a GPU hang
 		// on it): no GPU wait on it, CPU completion, fresh semaphores next time.
@@ -3943,6 +4077,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		}
 
 		// ---- Submit + completion ----
+		t_sub0 = os_monotonic_get_ns();
 		// v9 (no sync chained): synchronous — the bounded CPU wait below, so the
 		// IPC reply IS the completion signal (the Android/macOS contract).
 		// v20 GPU chain: this batch waits the acquire (no split) and/or the DP's
@@ -4017,6 +4152,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 				break;
 			}
 		}
+		t_sub1 = os_monotonic_get_ns();
 		if (dp_dropped) {
 			// The DP cannot know whether its vendor weaver consumed pre_sem on a
 			// drop (and must not wait it twice), and it signals dp_sem itself
@@ -4103,6 +4239,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		}
 		mc->weave.sync_have_release = false;
 		mc->weave.sync_release_fd = -1;
+	}
+
+	const uint64_t t_return = os_monotonic_get_ns();
+	if (debug_get_bool_option_android_weave_stage_trace()) {
+		weave_stage_record(mc, ok, t_entry, t_wait0, t_wait1, t_rec0, t_dp0, t_dp1, t_sub0, t_sub1, t_return);
 	}
 
 	os_mutex_unlock(&mc->weave.mutex);
