@@ -48,8 +48,11 @@ extern "C" {
 //! Input slots per stream. Two is the minimum for a never-blocking producer.
 #define U_LIFT_INPUT_SLOTS 2
 //! Output ring slots per stream (the module's output is only valid until its
-//! next call, so every result is copied into one of these).
-#define U_LIFT_RING_SIZE 2
+//! next call, so every result is copied into one of these). Three: the latest
+//! result, the one a consumer still has pinned (the weave holds it for a whole
+//! panel frame), and one to write. With two the converter waited ~13 ms a frame
+//! for the weave's pin to go.
+#define U_LIFT_RING_SIZE 3
 
 enum u_lift_in_state
 {
