@@ -106,6 +106,10 @@ struct os_display_edid_monitor
 	char display_name[64];          //!< Human-readable model name (EDID 0xFC descriptor, else the
 	                                //!< OS's); macOS only today; "" = unknown.
 	bool origin_unknown;            //!< screen_left/top are NOT a desktop position (DRM-only record).
+	//! Desktop Linux: screen_left/top/pixel size were synthesised from the
+	//! compositor's layout because the process had no X11 display to ask
+	//! (os_display_desktop_info::rect_source COMPOSITOR).
+	bool origin_from_compositor;
 	enum os_display_edid_join join; //!< How the EDID was tied to the placement record.
 	//! The OS's own handle for the output this boot (macOS: the CGDirectDisplayID,
 	//! renumbered on replug); 0 = none. Not part of the monitor id.

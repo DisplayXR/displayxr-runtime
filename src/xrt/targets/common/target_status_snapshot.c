@@ -521,6 +521,14 @@ fill_screen(const struct xrt_screen *in,
 		s->edid.serial = mon.serial_number;
 		s->native.refresh_mhz = mon.refresh_hz * 1000u;
 	}
+	// Where the desktop rect came from: a DRM-only record has no position at
+	// all, and on desktop Linux a process with no X11 display gets the
+	// compositor's layout. Both are warnings (§4), never a silent (0, 0).
+	if (have_mon && mon.origin_unknown) {
+		s->desktop.source = XRT_STATUS_DESKTOP_SOURCE_UNKNOWN;
+	} else if (have_mon && mon.origin_from_compositor) {
+		s->desktop.source = XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR;
+	}
 	if (have_mon && mon.display_name[0] != '\0') {
 		(void)snprintf(s->friendly_name, sizeof(s->friendly_name), "%s", mon.display_name);
 	} else if (have_mon) {

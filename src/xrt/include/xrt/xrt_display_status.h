@@ -301,6 +301,20 @@ struct xrt_status_edid
 	uint32_t serial;      //!< EDID serial number; 0 = none.
 };
 
+//! Where a screen's desktop rect came from (JSON lower-case: "window_system", ...).
+enum xrt_status_desktop_source
+{
+	//! The OS window system (GDI, CoreGraphics, X11/RandR): the normal case.
+	XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM = 0,
+	//! Desktop Linux with no X11 display in the reporting process's
+	//! environment: synthesised from the compositor's layout (Mutter
+	//! DisplayConfig). Correct, but the environment wants fixing.
+	XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR = 1,
+	//! No placement source answered: @ref xrt_status_desktop::left / top are
+	//! NOT a desktop position.
+	XRT_STATUS_DESKTOP_SOURCE_UNKNOWN = 2,
+};
+
 //! A screen's place on the desktop.
 struct xrt_status_desktop
 {
@@ -309,6 +323,8 @@ struct xrt_status_desktop
 	uint32_t width; //!< Current mode width, pixels.
 	uint32_t height;
 	float scale; //!< Desktop compositor scale (e.g. 2.5); 0 = unknown.
+	//! Where the rect came from (`enum xrt_status_desktop_source`).
+	uint32_t source;
 };
 
 //! How @ref xrt_status_native::is_native was decided.

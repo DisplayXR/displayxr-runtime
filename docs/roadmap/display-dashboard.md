@@ -72,7 +72,7 @@ service RPCs in §5 expose. The last row is what the plug-in slot in §6 carries
     { "id": "0x8c413a2f61152ce7", "index": 0,
       "device_name": "\\\\.\\DISPLAY1", "friendly_name": "AUO B194",
       "edid": { "manufacturer": "AUO", "product": "B194", "serial": 0 },
-      "desktop": { "left": 0, "top": 0, "width": 3840, "height": 2160, "scale": 2.5 },
+      "desktop": { "left": 0, "top": 0, "width": 3840, "height": 2160, "scale": 2.5, "source": "window_system" },
       "native": { "width": 3840, "height": 2160, "refresh_mhz": 60000, "is_native": true },
       "physical_mm": { "width": 344, "height": 194, "source": "plugin" },   // plugin | edid | none
       "roles": { "os_main": true, "runtime_default": true, "vendor_primary": true },
@@ -282,6 +282,8 @@ and `critical` light the panel's tab badge; `info` shows in place. Runtime-deriv
 | `CLAIM_FALLBACK` | warn | a 3D-capable monitor is claimed only at FALLBACK confidence (sim_display took it) |
 | `CLAIM_EDID_ONLY` | info | claimed by EDID identity, not verified by the vendor |
 | `NO_PHYSICAL_SIZE` | warn | no millimetres from plug-in or EDID: a segment on this screen gets one view set for the whole window (the 0 m trap) |
+| `DESKTOP_ORIGIN_UNKNOWN` | critical | a claimed screen has no desktop position (`desktop.source` = `unknown`: no X11 display and no compositor layout reached, e.g. a `displayxr.service` whose environment lost DISPLAY / WAYLAND_DISPLAY); text names `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` |
+| `DESKTOP_FROM_COMPOSITOR` | warn | desktop Linux: a claimed screen's position came from Mutter DisplayConfig because the reporting process has no X11 display (`desktop.source` = `compositor`); correct, but the environment wants the same fix |
 | `SEGMENT_FLAT_2D` | warn | a live window spans this screen but its segment has no DP |
 | `TRACKER_DOWN` | warn | the screen's claim says tracking is supported and a DP is bound, but no DP on it is tracking for more than 5 s while a viewer is tracked elsewhere |
 | `PLUGIN_NOT_READY` | critical | the claiming plug-in's platform state is not READY (text = the plug-in's hint, verbatim) |
