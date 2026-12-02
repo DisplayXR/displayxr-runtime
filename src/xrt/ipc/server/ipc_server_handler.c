@@ -8281,6 +8281,7 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 		return XRT_ERROR_IPC_FAILURE; // untrusted wire
 	}
 #if defined(XRT_OS_ANDROID) && defined(COMP_MULTI_HAVE_WEAVE)
+	comp_multi_weave_android_note_ipc(ics->xc, COMP_WEAVE_IPC_PRESENT_FEEDBACK); // stage trace
 	comp_multi_weave_android_present_feedback(ics->xc, feedback);
 #endif
 	return XRT_SUCCESS;
@@ -8810,6 +8811,9 @@ ipc_handle_weave_set_acquire_fence(volatile struct ipc_client_state *ics,
 	}
 	ics->weave_pending_acquire_fd = fd;
 	ics->weave_have_pending_acquire = true;
+	if (ics->xc != NULL) {
+		comp_multi_weave_android_note_ipc(ics->xc, COMP_WEAVE_IPC_ACQUIRE_FENCE); // stage trace
+	}
 	return XRT_SUCCESS;
 #else
 	// Android only. On an fd platform the received descriptors are live in this

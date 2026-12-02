@@ -49,6 +49,7 @@
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_stage_stats.h"
 #include "xrt/xrt_display_metrics.h"
 #endif
 
@@ -1076,6 +1077,17 @@ struct multi_compositor
 		//! @}
 
 		/*!
+		 * @name Stage timing (`debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE`)
+		 * Per-weave time of each stage of the submit (comp_weave_stage_stats.h)
+		 * plus this client's IPC calls per weave, summarised as one WARN every
+		 * 5 s ("weave stages (5 s)"). Default off. Guarded by the weave mutex.
+		 * @{
+		 */
+		struct comp_weave_stage_stats stages;
+		uint64_t stage_last_return_ns; //!< when the previous weave returned (0 = none yet)
+		//! @}
+
+		/*!
 		 * @name sync_file weave (XR_DXR_weave v20)
 		 * A caller that chains XrWeaveSubmitSyncDXR / XrWeaveOutputSyncDXR has
 		 * its acquire sync_file waited on the GPU and gets a release sync_file
@@ -2079,6 +2091,16 @@ comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struc
  */
 int
 comp_multi_weave_android_take_sync_result(struct xrt_compositor *xc);
+
+/*!
+ * Count one IPC call of @p kind from this session's client for the weave
+ * route's stage-timing line (calls per weave). The submit itself is counted by
+ * the engine; the handlers call this for the acquire fence (the present
+ * feedback is counted where the engine receives it). No-op unless
+ * `debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE=1`.
+ */
+void
+comp_multi_weave_android_note_ipc(struct xrt_compositor *xc, enum comp_weave_ipc kind);
 #endif
 
 bool
