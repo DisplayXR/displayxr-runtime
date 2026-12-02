@@ -72,6 +72,13 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
     /** This service currently holds the foreground-service state. Main thread only. */
     private var inForeground = false
 
+    /**
+     * The main service has left the foreground-service state at least once since it was created
+     * ([leaveForeground]). Every start (the original one and onCreate's own) answers with
+     * startForeground() and leaves again; only the first is logged. Main thread only.
+     */
+    private var detachLogged = false
+
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "onCreate: slot=$slotIndex pid=${Process.myPid()}")
@@ -98,16 +105,17 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
                     systemProperty(IdleForegroundPolicy.PROPERTY, ""),
                 )
             idleMode = d.mode
-            // One line per main-service start: which rule is in force on this OS, and why.
+            // One line per main-service start: which rule is in force on this OS, and why. The
+            // kill-switch hint only where the switch would change something.
             Log.w(
                 TAG,
                 "main service: Android API ${Build.VERSION.SDK_INT}, " +
                     (if (d.mode == IdleForegroundPolicy.Mode.DETACH_AFTER_START)
                         "leaves the foreground-service state after each start (stays started, " +
-                            "notification kept) so a client's bind gives the camera at once"
-                    else "stays a foreground service") +
-                    " (${d.reason}; ${IdleForegroundPolicy.PROPERTY}=0 keeps the foreground " +
-                    "service)",
+                            "notification kept) so a client's bind gives the camera at once " +
+                            "(${d.reason}; ${IdleForegroundPolicy.PROPERTY}=0 keeps the " +
+                            "foreground service)"
+                    else "stays a foreground service (${d.reason})"),
             )
         }
 
@@ -223,7 +231,10 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
         } catch (e: RuntimeException) {
             Log.w(TAG, "main service: could not post the service notification: $e")
         }
-        Log.i(TAG, "main service: left the foreground-service state, still started")
+        if (!detachLogged) {
+            detachLogged = true
+            Log.i(TAG, "main service: left the foreground-service state, still started")
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
