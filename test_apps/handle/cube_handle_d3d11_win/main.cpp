@@ -753,6 +753,36 @@ static const float HUD_WIDTH_FRACTION = 0.30f;
 
 // Fullscreen state
 static bool g_fullscreen = false;
+// weave QA pattern mode: fullscreen always goes to the 3D panel (its desktop position from
+// xrGetSystemProperties), not to whichever monitor the window happened to open on.
+static bool g_fullscreenOnPanel = false;
+static uint32_t g_panelPxW = 0, g_panelPxH = 0;   // the 3D panel's native mode (display info)
+
+// The monitor whose current mode is the 3D panel's resolution; the primary monitor if none or
+// several match. Used instead of the runtime's desktop position, which can name the wrong
+// monitor when a second screen is on (seen with runtime v2.59.1: the laptop's origin).
+static HMONITOR FindPanelMonitor()
+{
+    struct Ctx { HMONITOR hit; int n; } ctx = {nullptr, 0};
+    if (g_panelPxW && g_panelPxH) {
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
+            Ctx* c = (Ctx*)lp;
+            MONITORINFOEXW mi = {};
+            mi.cbSize = sizeof(mi);
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (GetMonitorInfoW(m, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth == g_panelPxW && dm.dmPelsHeight == g_panelPxH) {
+                c->hit = m;
+                c->n++;
+            }
+            return TRUE;
+        }, (LPARAM)&ctx);
+    }
+    if (ctx.n == 1) return ctx.hit;
+    POINT origin = {0, 0};
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
 static RECT g_savedWindowRect = {};
 static DWORD g_savedWindowStyle = 0;
 
@@ -893,6 +923,7 @@ static void ToggleFullscreen(HWND hwnd) {
         GetWindowRect(hwnd, &g_savedWindowRect);
 
         HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (g_fullscreenOnPanel) hMonitor = FindPanelMonitor();
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfo(hMonitor, &mi);
 
@@ -1667,7 +1698,7 @@ static void RenderOneFrame(RenderState& rs) {
 
     // Handle fullscreen toggle (F11)
     if (g_inputState.fullscreenToggleRequested) {
-        ToggleFullscreen(rs.hwnd);
+        if (!g_fullscreenOnPanel) ToggleFullscreen(rs.hwnd);   // weave QA stays fullscreen
         g_inputState.fullscreenToggleRequested = false;
     }
 
@@ -2544,7 +2575,9 @@ static void RenderOneFrame(RenderState& rs) {
                             // Amendment 3 test content: the stereo photo in place
                             // of the cube (3D only; 2D keeps the cube).
                             const bool patternDrawn =
-                                g_weavePattern.active() && !monoMode &&
+                                // In 2D (mono) too: the pattern always fills the window, so 2D is
+                                // recognisable on the panel instead of looking like a small cube.
+                                g_weavePattern.active() &&
                                 WeavePatternWriteView(renderer.context.Get(), swapchainTexture,
                                                       static_cast<DXGI_FORMAT>(xr.swapchain.format),
                                                       arrayLayout ? D3D11CalcSubresource(0, (UINT)eye, 1) : 0, eye,
@@ -3184,6 +3217,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // panel from the start.
     SetWindowPos(hwnd, nullptr, g_displayScreenLeft, g_displayScreenTop, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // Weave QA: fill the panel BEFORE the session starts, so the display processor sees the
+    // window on the panel from the first frame (one 3D request, no 2D->3D flip).
+    if (g_weavePattern.active() && !g_fullscreen) {
+        g_fullscreenOnPanel = true;
+        g_panelPxW = xr.displayPixelWidth;
+        g_panelPxH = xr.displayPixelHeight;
+        ToggleFullscreen(hwnd);
+    }
 
     // Check for session target extension
     if (!xr.hasWin32WindowBindingExt) {

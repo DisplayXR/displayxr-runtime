@@ -41,6 +41,9 @@ import pattern as gp  # noqa: E402
 
 CHECK_LO, CHECK_HI = 0.75, 1.33      # self-check range for a segment to count
 PANEL_MM = (344.2, 193.6)            # the 15.6" Leia SR panel; --panel-mm for another
+# A window gives a lens a number only with this many usable frames of EACH pattern: one frame
+# alone (a fast move leaves few) decides too much, and makes the report jump between runs.
+MIN_PER_PATTERN = int(os.environ.get("WEAVE_QA_MIN_PER_PATTERN", "1"))
 SQUEEZE = 2.0                        # each lens's 16:9 picture is stored in a half-width frame
 
 
@@ -58,22 +61,7 @@ def object_points_mm(pattern_ids, panel_mm):
 def detect(gray):
     """-> (pattern, ids, corners) or None; None also when the frame holds markers of both patterns."""
     corners, ids, _ = an.DETECTOR.detectMarkers(gray)
-    if ids is None:
-        return None
-    ids = ids.flatten().tolist()
-    a = [i for i in ids if i in (0, 1, 2, 3)]
-    b = [i for i in ids if i in (4, 5, 6, 7)]
-    if a and b:
-        return None                      # caught mid-swap
-    seen, pattern = (a, "A") if len(a) >= 2 else (b, "B") if len(b) >= 2 else (None, None)
-    if not seen:
-        return None
-    # Two markers on the same edge (motion blur or glare hid the others) fit the screen badly
-    # away from that edge, and the rows are then read in the wrong place: need 3, or 2 in
-    # opposite corners (TL+BR or TR+BL).
-    if len(seen) == 2 and {i % 4 for i in seen} not in ({0, 2}, {1, 3}):
-        return None
-    return pattern, seen, {i: corners[ids.index(i)].reshape(4, 2).astype(np.float64) for i in seen}
+    return pick_markers(None if ids is None else ids.flatten().tolist(), corners)
 
 
 def homography(pattern, seen, corners):
@@ -122,6 +110,41 @@ def lens_position(pattern, seen, corners, f, size, panel_mm):
 
 
 # ------------------------------------------------------------------ per frame
+def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQUEEZE):
+    """One lens's geometry + crosstalk from its markers and the pattern rows read through Hm."""
+    curves = an.response(lev, clip)
+    seg = an.segment_crosstalk(pattern, lens, lev, clip, curves)
+    good = [v["xt"] for k, v in seg.items() if k.startswith("grey") and not np.isnan(v["xt"])
+            and CHECK_LO <= v["check"] <= CHECK_HI]
+    geo = {i: c * [squeeze, 1.0] for i, c in corners.items()}      # square pixels
+    return {"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
+            "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
+            "size": (int(part_wh[0] * squeeze), part_wh[1]),
+            # Very large values are real when the self-check holds: the lens sees the
+            # OTHER eye's view and almost none of its own (eyes swapped for this lens).
+            "xt": float(np.median(good)) if good else None}
+
+
+def pick_markers(ids, corners):
+    """Detected ArUco ids/corners -> (pattern, seen, {id: 4x2 corners}) or None (see detect)."""
+    if ids is None:
+        return None
+    ids = list(ids)
+    a = [i for i in ids if i in (0, 1, 2, 3)]
+    b = [i for i in ids if i in (4, 5, 6, 7)]
+    if a and b:
+        return None                      # caught mid-swap
+    seen, pattern = (sorted(a), "A") if len(a) >= 2 else (sorted(b), "B") if len(b) >= 2 else (None, None)
+    if not seen:                         # (sorted: the homography fit must not depend on search order)
+        return None
+    # Two markers on the same edge (motion blur or glare hid the others) fit the screen badly
+    # away from that edge, and the rows are then read in the wrong place: need 3, or 2 in
+    # opposite corners (TL+BR or TR+BL).
+    if len(seen) == 2 and {i % 4 for i in seen} not in ({0, 2}, {1, 3}):
+        return None
+    return pattern, seen, {i: np.asarray(corners[ids.index(i)]).reshape(4, 2).astype(np.float64) for i in seen}
+
+
 def frame_records(path, panel_mm, squeeze=SQUEEZE):
     """Both lenses of one camera frame -> list of per-lens dicts (geometry + crosstalk)."""
     img = cv2.imread(path)
@@ -139,18 +162,27 @@ def frame_records(path, panel_mm, squeeze=SQUEEZE):
         if Hm is None:
             continue
         lev, clip, _ = an.read_rows(part, Hm)
-        curves = an.response(lev, clip)
-        seg = an.segment_crosstalk(pattern, lens, lev, clip, curves)
-        good = [v["xt"] for k, v in seg.items() if k.startswith("grey") and not np.isnan(v["xt"])
-                and CHECK_LO <= v["check"] <= CHECK_HI]
-        geo = {i: c * [squeeze, 1.0] for i, c in corners.items()}      # square pixels
-        out.append({"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
-                    "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
-                    "size": (int(part.shape[1] * squeeze), part.shape[0]),
-                    # Very large values are real when the self-check holds: the lens sees the
-                    # OTHER eye's view and almost none of its own (eyes swapped for this lens).
-                    "xt": float(np.median(good)) if good else None})
+        out.append(lens_record(lens, pattern, seen, corners, Hm, lev, clip, (part.shape[1], part.shape[0]), squeeze))
     return out
+
+
+def all_frame_records(frames, panel_mm, squeeze=SQUEEZE, log=print):
+    """Per-frame records for every frame: on the NVIDIA GPU when it is there (gpu_flow.py),
+    else on the CPU with one thread per core (OpenCV lets go of Python's lock while it works).
+    WEAVE_QA_GPU=0 forces the CPU path."""
+    if os.environ.get("WEAVE_QA_GPU", "1") != "0":
+        try:
+            import gpu_frames
+            if gpu_frames.available():
+                if os.environ.get("WEAVE_QA_TRACK", "flow") == "flow":
+                    import gpu_flow                # optical-flow tracking, all on the GPU
+                    return gpu_flow.records(frames, squeeze)
+                return gpu_frames.records(frames, squeeze)
+        except Exception as e:  # noqa: BLE001 - any GPU trouble falls back to the CPU
+            log(f"GPU analysis not used ({e}); using the CPU")
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+        return list(ex.map(lambda fp: frame_records(fp, panel_mm, squeeze), frames))
 
 
 # ------------------------------------------------------------------ the sweep
@@ -158,9 +190,16 @@ def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=7
     frames = sorted(glob.glob(os.path.join(dirpath, "cam_*.png")) + glob.glob(os.path.join(dirpath, "cam_*.jpg")))
     if not frames:
         return {"error": f"no cam_* frames in {dirpath}"}
+    return analyse_records(all_frame_records(frames, panel_mm, squeeze, log), fps, window_s, panel_mm, hfov_deg)
+
+
+def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0):
+    """Per-frame lens records (frame i at i / fps) -> the sweep report. Shared by the offline
+    analysis and live mode."""
+    frames = per_frame
     recs = []
-    for i, fp in enumerate(frames):
-        for r in frame_records(fp, panel_mm, squeeze):
+    for i, frs in enumerate(per_frame):
+        for r in frs:
             r["t"] = i / fps
             recs.append(r)
     if not recs:
@@ -202,7 +241,7 @@ def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=7
             ab = []
             for p in "AB":
                 v = [r["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r["xt"] is not None]
-                ab.append(float(np.median(v)) if v else None)
+                ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)
             w[lens] = round(float(np.mean(ab)), 1) if None not in ab else None
         windows.append(w)
 

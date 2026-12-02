@@ -80,6 +80,12 @@ def read_rows(bgr, Hm, scale=0.25):
     # The lens may not see the whole screen (foam, frame edge): mark what it does see.
     seen = cv2.warpPerspective(np.full(bgr.shape[:2], 255, np.uint8), Hm @ S,
                                (int(gp.W * scale), int(gp.H * scale)), flags=cv2.WARP_INVERSE_MAP) > 0
+    lev, clip = rows_from_warp(warped, seen, scale)
+    return lev, clip, warped
+
+
+def rows_from_warp(warped, seen, scale=0.25):
+    """Segment means of a pattern already warped to display space (BGR) + the mask of what the lens saw."""
     rr, _ = gp.rows()
     lev = np.full((gp.ROWS, len(gp.SEGMENTS), 3), np.nan)
     clip = np.ones((gp.ROWS, len(gp.SEGMENTS)))
@@ -94,7 +100,7 @@ def read_rows(bgr, Hm, scale=0.25):
             px = warped[ys0:ys1, xs0:xs1].reshape(-1, 3).astype(np.float64)
             lev[r, s] = px.mean(0)
             clip[r, s] = float((px >= CLIP).any(1).mean())
-    return lev, clip, warped
+    return lev, clip
 
 
 def response(lev, clip):

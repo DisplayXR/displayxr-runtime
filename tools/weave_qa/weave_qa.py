@@ -89,7 +89,12 @@ def launch_app(app, patterns, runtime_json, period_ms, log):
     if runtime_json:
         env["XR_RUNTIME_JSON"] = runtime_json
     log(f"starting {os.path.basename(app)}")
-    return subprocess.Popen([app], env=env, cwd=os.path.dirname(app))
+    si = None
+    if os.name == "nt":
+        import winplace
+        si = winplace.primary_startupinfo()
+    proc = subprocess.Popen([app], env=env, cwd=os.path.dirname(app), startupinfo=si)
+    return proc
 
 
 def beep(times=1):
@@ -173,13 +178,23 @@ def run(a, log=print):
         if not a.no_switch:
             target = StereoCameraTarget(minutes=a.minutes, log=log)
             target.__enter__()
-        period = a.period_ms or (250 if a.sweep else 3000)
+        period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
         app = launch_app(a.app, patterns, a.runtime_json, period, log)
-        time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if a.sweep else 8.0))
+        time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
         if app.poll() is not None:
             raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
                                "%LOCALAPPDATA%\\DisplayXR")
-        if a.sweep:
+        if a.live:
+            import live
+            log(f"LIVE for {a.live:.0f} s: move the camera slowly in front of the screen; "
+                "every line is the last half second (analysis on the NVIDIA GPU)")
+            rep = live.run(live.camera_frames(a.camera, a.ffmpeg, a.live), a.sweep_fps, a.window_s,
+                           os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, 2500.0)
+            report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
+                               "report": os.path.join(out, "live", "sweep_report.json"),
+                               "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live")}
+            positions = []
+        if a.sweep and not a.live:
             def release():
                 nonlocal app, target
                 if app.poll() is not None:
@@ -246,6 +261,8 @@ def main():
     ap.add_argument("--period-ms", type=int, help="how long A and B are each shown (3000; 250 with --sweep)")
     ap.add_argument("--sweep", type=float, nargs="?", const=4.0, default=0, metavar="SECONDS",
                     help="record while the camera is moved by hand (default 4 s: one pass right, one back)")
+    ap.add_argument("--live", type=float, default=0, metavar="SECONDS",
+                    help="analyse live from the camera for this long (needs an NVIDIA GPU; see live.py)")
     ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
     ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
