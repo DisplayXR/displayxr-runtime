@@ -18,6 +18,14 @@
  * remote endpoint's header, `conv run --facts` and this writer share one
  * vocabulary.
  *
+ * Where the block lives: SOG v3 files may carry it in their application-defined
+ * `extras`, as `extras.displayxr.camera`; v2 files carry it as the top-level
+ * `camera`. Readers take `extras.displayxr.camera` first (when it is an object)
+ * and fall back to the top level, the order of the web reader. Both places count
+ * when deciding whether a block is the author's. The writer still adds a NEW
+ * block at the top level (every shipped reader finds it there) and replaces an
+ * earlier auto block wherever it is.
+ *
  * SOG archives are rewritten entry by entry: every other entry keeps its
  * compressed bytes; `meta.json` is written stored. A `meta.json` that is
  * itself deflated is refused (writers of the contract store it).
@@ -41,6 +49,20 @@ typedef struct cJSON cJSON;
 
 //! Spark refuses a larger meta.json; the writer never produces one.
 #define CONV_SOG_META_MAX_BYTES 65536u
+
+/*!
+ * The newest SOG `meta.json` `version` this runtime reads (splat-transform's v3).
+ * A meta.json with a larger (or non-integer) version is refused: the reader
+ * ignores its camera block, and the writer leaves the file alone.
+ */
+#define CONV_SOG_VERSION_MAX 3u
+
+/*!
+ * The newest `extras.displayxr.version` this runtime reads (the namespace the
+ * gallery writes as `{version: 1, camera, collision}`). A newer namespace is not
+ * read (the reader falls back to the top-level `camera`) and not rewritten.
+ */
+#define CONV_SOG_DXR_EXTRAS_VERSION_MAX 1u
 
 /*!
  * The facts of a splat job as X-DXR-Result-shaped JSON (caller frees with
@@ -74,7 +96,10 @@ conv_camera_block_result_str(enum conv_camera_block_result r);
 /*!
  * @p meta_json with @p block as its `camera` key (inserted right after `count`,
  * other keys in order), into a malloc'd *@p out (NULL when KEPT_AUTHORED or
- * ERROR).
+ * ERROR). An earlier auto block in `extras.displayxr.camera` is replaced there
+ * instead (and any top-level auto block it shadowed is dropped). An authored
+ * block in either place is KEPT_AUTHORED; a meta.json whose `version` is above
+ * CONV_SOG_VERSION_MAX (or not an integer) is ERROR, untouched.
  */
 enum conv_camera_block_result
 conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **out, char *err, size_t err_size);
