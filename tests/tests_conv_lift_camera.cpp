@@ -576,3 +576,96 @@ TEST_CASE("conv_intrinsics_uncrop: a cropped photo's intrinsics are put back in 
 	                      ->valuestring) == "x");
 	cJSON_Delete(bad);
 }
+
+/*
+ * SOG v3: the camera block may live in extras.displayxr.camera, read before the
+ * top level (the web reader's order); an unknown meta.json version is not trusted.
+ */
+
+TEST_CASE("lift camera block: SOG v3 extras.displayxr.camera is read before the top level", "[conv_lift_camera]")
+{
+	xrt_conv_splat_info si{};
+	si.fx = 1000.0f;
+	si.cx = 500.0f;
+	si.cy = 400.0f;
+	si.grid_width = 1000;
+	si.grid_height = 800;
+	cJSON *facts = conv_splat_facts_to_json(&si, nullptr);
+
+	// Authored in extras wins over an authored top-level block.
+	const std::vector<uint8_t> sog = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"camera\":{\"source\":\"author\",\"rig\":\"camera\"},"
+	    "\"extras\":{\"displayxr\":{\"camera\":{\"source\":\"manual\",\"rig\":\"display\"}}}}");
+	cJSON *b = conv_lift_camera_block(facts, 1.0, 1.0, sog.data(), sog.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(str(b, "source") == "manual");
+	CHECK(str(b, "rig") == "display");
+	cJSON_Delete(b);
+
+	// A non-object at extras.displayxr.camera falls through to the top level, never hides it.
+	const std::vector<uint8_t> sog2 = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"camera\":{\"source\":\"author\",\"rig\":\"display\"},"
+	    "\"extras\":{\"displayxr\":{\"camera\":null}}}");
+	b = conv_lift_camera_block(facts, 1.0, 1.0, sog2.data(), sog2.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(str(b, "source") == "author");
+	cJSON_Delete(b);
+
+	// An auto block in extras lends its focus, as a top-level one does.
+	const std::vector<uint8_t> sog3 = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"extras\":{\"displayxr\":{\"camera\":{\"source\":\"auto\","
+	    "\"focus\":{\"point\":[0,0,1.5],\"subject_m\":1.5,\"source\":\"auto\"}}}}}");
+	b = conv_lift_camera_block(facts, 1.0, 1.0, sog3.data(), sog3.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(num(cJSON_GetObjectItemCaseSensitive(b, "intrinsics"), "fx") == Catch::Approx(1000.0));
+	CHECK(num(cJSON_GetObjectItemCaseSensitive(b, "focus"), "subject_m") == Catch::Approx(1.5));
+	cJSON_Delete(b);
+	cJSON_Delete(facts);
+}
+
+TEST_CASE("lift camera block: a SOG of an unknown version is not trusted; the facts' block is used",
+          "[conv_lift_camera]")
+{
+	xrt_conv_splat_info si{};
+	si.fx = 1000.0f;
+	si.cx = 500.0f;
+	si.cy = 400.0f;
+	si.grid_width = 1000;
+	si.grid_height = 800;
+	cJSON *facts = conv_splat_facts_to_json(&si, nullptr);
+	const std::vector<uint8_t> sog =
+	    tiny_zip("{\"version\":4,\"count\":1,\"camera\":{\"source\":\"author\",\"rig\":\"display\"}}");
+	cJSON *b = conv_lift_camera_block(facts, 1.0, 1.0, sog.data(), sog.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(str(b, "source") == "auto");
+	CHECK(str(b, "rig") == "camera");
+	CHECK(num(cJSON_GetObjectItemCaseSensitive(b, "intrinsics"), "fx") == Catch::Approx(1000.0));
+	cJSON_Delete(b);
+	cJSON_Delete(facts);
+}
+
+TEST_CASE("lift camera block: the gallery's v3 shape is read; a newer extras.displayxr namespace is not",
+          "[conv_lift_camera]")
+{
+	cJSON *facts = cJSON_CreateObject();
+	// What displayxr-gallery-pvt#150 writes: extras.displayxr = {version: 1, camera, collision}.
+	const std::vector<uint8_t> sog = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"extras\":{\"displayxr\":{\"version\":1,"
+	    "\"camera\":{\"convention\":\"opencv\",\"rig\":\"camera\",\"source\":\"convergence\"},"
+	    "\"collision\":{\"file\":\"collision.glb\"}}}}");
+	cJSON *b = conv_lift_camera_block(facts, 1.0, 1.0, sog.data(), sog.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(str(b, "source") == "convergence");
+	CHECK(str(b, "convention") == "opencv");
+	cJSON_Delete(b);
+
+	// extras.displayxr version 2: not read; the top-level block is.
+	const std::vector<uint8_t> sog2 = tiny_zip(
+	    "{\"version\":3,\"count\":1,\"camera\":{\"source\":\"author\",\"rig\":\"display\"},"
+	    "\"extras\":{\"displayxr\":{\"version\":2,\"camera\":{\"source\":\"manual\"}}}}");
+	b = conv_lift_camera_block(facts, 1.0, 1.0, sog2.data(), sog2.size(), XRT_CONV_BLOB_SOG, nullptr, 0);
+	REQUIRE(b != nullptr);
+	CHECK(str(b, "source") == "author");
+	cJSON_Delete(b);
+	cJSON_Delete(facts);
+}
