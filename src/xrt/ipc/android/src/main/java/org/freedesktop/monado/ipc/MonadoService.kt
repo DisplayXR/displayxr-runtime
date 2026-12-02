@@ -8,8 +8,11 @@
  */
 package org.freedesktop.monado.ipc
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -60,6 +63,15 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
     /** Off-main-thread timer for the satellite exit backstop; see [scheduleSatelliteExit]. */
     private var exitThread: HandlerThread? = null
 
+    /**
+     * Main-process service only: whether it keeps the foreground-service state after a start
+     * ([IdleForegroundPolicy]). Decided once in [onCreate]; null for a satellite.
+     */
+    private var idleMode: IdleForegroundPolicy.Mode? = null
+
+    /** This service currently holds the foreground-service state. Main thread only. */
+    private var inForeground = false
+
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "onCreate: slot=$slotIndex pid=${Process.myPid()}")
@@ -77,6 +89,27 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
                 this,
             )
         watchdog.startMonitor()
+
+        if (!isSatellite) {
+            val d =
+                IdleForegroundPolicy.decide(
+                    Build.VERSION.SDK_INT,
+                    false,
+                    systemProperty(IdleForegroundPolicy.PROPERTY, ""),
+                )
+            idleMode = d.mode
+            // One line per main-service start: which rule is in force on this OS, and why.
+            Log.w(
+                TAG,
+                "main service: Android API ${Build.VERSION.SDK_INT}, " +
+                    (if (d.mode == IdleForegroundPolicy.Mode.DETACH_AFTER_START)
+                        "leaves the foreground-service state after each start (stays started, " +
+                            "notification kept) so a client's bind gives the camera at once"
+                    else "stays a foreground service") +
+                    " (${d.reason}; ${IdleForegroundPolicy.PROPERTY}=0 keeps the foreground " +
+                    "service)",
+            )
+        }
 
         // start the service so it could be foregrounded
         val intent = Intent(this, javaClass)
@@ -103,7 +136,7 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
         if (intent != null) {
             when (intent.action) {
                 BuildConfig.SERVICE_ACTION -> handleStart()
-                BuildConfig.SHUTDOWN_ACTION -> handleShutdown()
+                BuildConfig.SHUTDOWN_ACTION -> handleShutdown(answerForegroundStart = true)
             }
         }
         return START_STICKY
@@ -115,7 +148,7 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
         return binder
     }
 
-    private fun handleStart() {
+    private fun buildServiceNotification(): Notification {
         var flags = 0
         // From targeting S+, the PendingIntent needs one of FLAG_IMMUTABLE and FLAG_MUTABLE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -134,8 +167,11 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
                 flags,
             )
 
-        val notification = serviceNotification.buildNotification(this, pendingShutdownIntent)
+        return serviceNotification.buildNotification(this, pendingShutdownIntent)
+    }
 
+    private fun enterForeground() {
+        val notification = buildServiceNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 notificationId,
@@ -145,6 +181,49 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
         } else {
             startForeground(notificationId, notification)
         }
+        inForeground = true
+    }
+
+    private fun handleStart() {
+        if (idleMode != IdleForegroundPolicy.Mode.DETACH_AFTER_START) {
+            // Satellites, Android 14+, and the kill switch: exactly as before.
+            enterForeground()
+            return
+        }
+        // Up to Android 13 (IdleForegroundPolicy): answer the start with startForeground() (a
+        // start through startForegroundService(), as the boot receiver's, requires it), then
+        // leave the foreground state at once. The service stays started (START_STICKY, resident
+        // for #1245) and its notification stays up with the shutdown action; what goes is the
+        // uid's "foreground service" state, which up to Android 13 holds a client's camera
+        // access back for the app-op settle time.
+        try {
+            enterForeground()
+        } catch (e: RuntimeException) {
+            // A plain startService() from the background (a sticky restart) may not enter the
+            // foreground on Android 12+. Nothing is lost here: we would leave it anyway.
+            Log.w(TAG, "main service: could not enter the foreground-service state: $e")
+        }
+        leaveForeground()
+    }
+
+    /** Leave the foreground-service state; the service stays started and the notification stays. */
+    private fun leaveForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION") stopForeground(false)
+        }
+        inForeground = false
+        try {
+            // Android 12+ may defer showing a foreground notification by up to 10 s, and one
+            // that leaves the foreground before it was shown is not shown at all: post it again
+            // as an ordinary notification so the shutdown action is always there.
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.notify(notificationId, buildServiceNotification())
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "main service: could not post the service notification: $e")
+        }
+        Log.i(TAG, "main service: left the foreground-service state, still started")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -234,18 +313,39 @@ open class MonadoService : Service(), Watchdog.ShutdownListener {
     }
 
     /** #1245 kill switch — `debug.dxr.service_resident=0` opts out. */
-    private fun residentModeEnabled(): Boolean =
+    private fun residentModeEnabled(): Boolean {
+        val v = systemProperty("debug.dxr.service_resident", "1")
+        return v != "0" && !v.equals("false", ignoreCase = true)
+    }
+
+    private fun systemProperty(name: String, fallback: String): String =
         try {
-            val v = Class.forName("android.os.SystemProperties")
+            Class.forName("android.os.SystemProperties")
                 .getMethod("get", String::class.java, String::class.java)
-                .invoke(null, "debug.dxr.service_resident", "1") as String
-            v != "0" && !v.equals("false", ignoreCase = true)
+                .invoke(null, name, fallback) as String
         } catch (_: Throwable) {
-            true
+            fallback
         }
 
-    private fun handleShutdown() {
+    private fun handleShutdown(answerForegroundStart: Boolean = false) {
+        if (answerForegroundStart && !inForeground) {
+            // The notification's shutdown action arrives through startForegroundService(): answer
+            // it with startForeground() before stopping, or the platform faults the process.
+            try {
+                enterForeground()
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "main service: could not enter the foreground-service state: $e")
+            }
+        }
         stopForeground(true)
+        inForeground = false
+        if (idleMode == IdleForegroundPolicy.Mode.DETACH_AFTER_START) {
+            try {
+                // A detached (or re-posted) notification is not removed by stopForeground().
+                (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                    ?.cancel(notificationId)
+            } catch (_: RuntimeException) {}
+        }
         stopSelf()
     }
 
