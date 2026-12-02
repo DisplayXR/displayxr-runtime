@@ -1,7 +1,7 @@
 # Runtime performance settings in the Control Panel — census + design
 
 > **Note:** the ImGui Control Panel described here has been removed; its successor is the
-> DisplayXR Dashboard (`src/dashboard/`, Performance page), which drives the same
+> DXR Dashboard (`src/dashboard/`, Performance page), which drives the same
 > `displayxr-cli perf` verbs. References to "the Control Panel" / "the panel" below are
 > historical; the design and the census stand.
 

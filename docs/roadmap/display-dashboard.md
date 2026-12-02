@@ -411,7 +411,7 @@ WINDOWS  1 client
     views 2/2 (reported 4)   paint 1811 present 1809 skip 2   weave: scanout
 ```
 
-## 8. The Control Panel — now the DisplayXR Dashboard
+## 8. The Control Panel — now the DXR Dashboard
 
 **The panel is the Avalonia app `displayxr-dashboard.exe`** (`src/dashboard/`, .NET 10 /
 Avalonia 11, the vendor dashboard's toolset and visual language: a left navigation rail
@@ -524,7 +524,7 @@ enable is a shared vote that `destroy` does not withdraw); config resolve at mos
 | **1** ✅ landed | `xrt_display_status.h`; headless builder `target_status_snapshot_build_headless` (targets/common) + pure `u_status_warnings_derive` / `u_status_snapshot_to_cjson` / `u_status_snapshot_format_text` (aux_util); `displayxr-cli status [--json]` (`status_fetch_service` stub for phase 2); warnings §4; `struct ipc_service_health` + `ipc_server_get_health` behind `[HEALTH]`, `struct comp_d3d11_render_diag` + `comp_d3d11_service_get_render_diag` behind `[RENDER]` (log lines byte-identical); `tests_status_snapshot` | — |
 | **2** ✅ landed | the three DIAG-only RPCs (`system_get_status_generation`; `system_get_status_snapshot(screen_index)` = `xrt_status_head` + one screen row; `system_get_client_segments(client_id)` = one client row + its raw `xrt_segment_metrics`) — fixed-size by-value replies, each stamped with its generation; the service snapshot (`ipc_server_status.c` + `target_status_snapshot_build_service`, registered by the service target as `ipc_server_status_provider`) with `topology` / `status` counters bumped on connect / disconnect / re-probe and on whatever a status read finds moved (screen list, plug-in state, client flags, presenter, lease, window, segment generation, owner, DP backend, `is_tracking` edge, mode), 2 s floor, lazy rebuild; Windows `native` from DisplayConfig's preferred mode (`NOT_NATIVE` can fire); `status` over DIAG with labelled headless fallback, `status --watch [--interval ms]` (NDJSON with `--json`); `clients` gains presenter / lease / window / owner_screen; `tests_status_ipc` | 1 |
 | **3** ✅ | plug-in slot `get_screen_status` + `sim_display` implementation + iface doc — **landed** (slot first; its consumer arrives with 1/2) | 1 |
-| **4** | The DisplayXR Dashboard (`src/dashboard/`, Avalonia): pages, long-lived `--watch` child, Displays + Windows pages, desktop map, Home summary line | 2 |
+| **4** | The DXR Dashboard (`src/dashboard/`, Avalonia): pages, long-lived `--watch` child, Displays + Windows pages, desktop map, Home summary line | 2 |
 | **5** ✅ landed | MCP `get_status_snapshot` (session-free, returns `displayxr-cli status --json` verbatim) | 2 |
 | **6** | the vendor plug-in fills the cell from the SDK query; "Open in vendor" | 3 + §9.1–9.2 |
 | **8** ✅ landed | components by role + user-customizable launch settings (§13): `workspace list [--json]` (`active_id`, registration values, live `connected` / `pid`, `launch` {mode, hotkey, source}), `workspace set / reset / launch / hotkey-suspend`; `info --json` `workspace_controllers[]`; `service.json` `controllers` map; the combo grammar; the hook matches the configured combo exactly; DIAG `system_reload_service_config`, `system_workspace_launch`, `system_workspace_hotkey_suspend`; tray shows the configured combo; `tests_service_workspace_config`, `tests_ipc_proto` | 2 |
