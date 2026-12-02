@@ -134,7 +134,8 @@ def window_now(per_frame, fps, window_s, panel_mm, focal):
         out[lens] = None if None in ab else float(np.mean(ab))
     pos = []
     for frs in part:
-        ps = [sweep.lens_position(r["pattern"], r["seen"], r["corners"], focal, r["size"], panel_mm) for r in frs]
+        ps = [sweep.lens_position(r["pattern"], r["seen"], r["corners"], focal, r["size"], panel_mm) for r in frs
+              if len(r["corners"]) >= sweep.MIN_POSE_MARKERS]
         ps = [p for p in ps if p is not None]
         if ps:
             pos.append(np.mean(ps, axis=0))

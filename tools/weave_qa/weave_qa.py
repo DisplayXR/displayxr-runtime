@@ -27,6 +27,7 @@ by position.
                        --positions "x=-150;x=0;x=150"
 """
 import argparse
+import glob
 import json
 import os
 import subprocess
@@ -44,7 +45,29 @@ from leiasr_target import StereoCameraTarget, TargetError  # noqa: E402
 from positioner import open_positioner  # noqa: E402
 
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-DEFAULT_APP = os.path.join(REPO, "test_apps", "build", "bin", "cube_handle_d3d11_win.exe")
+DEFAULT_APP_DIR = os.path.join(REPO, "test_apps", "build", "bin")
+# Test targets: the same patterns through each app path. A problem on one path only is in that
+# path's code, not in the weave or the tracker. -> (label, exe, extra environment)
+TARGETS = {
+    "d3d11": ("D3D11 in-process", "cube_handle_d3d11_win.exe", {}),
+    "d3d12": ("D3D12 in-process", "cube_handle_d3d12_win.exe", {}),
+    "vk": ("Vulkan in-process", "cube_handle_vk_win.exe", {}),
+    # the D3D11 app as a service client: needs displayxr-service running, same version as the runtime
+    "d3d11-ipc": ("D3D11 via service (IPC)", "cube_handle_d3d11_win.exe", {"XRT_FORCE_MODE": "ipc"}),
+}
+
+
+def resolve_app(a):
+    """-> (exe path, target label, extra env) for --target / --app / --app-dir."""
+    label, exe, env = TARGETS[a.target]
+    if a.app:
+        return a.app, label, env
+    d = a.app_dir or os.environ.get("WEAVE_QA_APP_DIR") or DEFAULT_APP_DIR
+    path = os.path.join(d, exe)
+    if not os.path.isfile(path):                  # one build folder per app (e.g. _bld\cube_vk)
+        found = sorted(glob.glob(os.path.join(d, "*", exe)))
+        path = found[0] if found else path
+    return path, label, env
 
 
 def parse_axes(text):
@@ -82,8 +105,9 @@ def judge(rep, max_crosstalk):
     return True, f"crosstalk L {rep['lenses']['L']['crosstalk_pct']} % R {rep['lenses']['R']['crosstalk_pct']} %"
 
 
-def launch_app(app, patterns, runtime_json, period_ms, log):
+def launch_app(app, patterns, runtime_json, period_ms, log, extra_env=None):
     env = dict(os.environ)
+    env.update(extra_env or {})
     env["DISPLAYXR_WEAVE_PATTERN"] = ";".join(patterns)
     env["DISPLAYXR_WEAVE_PATTERN_PERIOD_MS"] = str(period_ms)
     if runtime_json:
@@ -161,10 +185,13 @@ def run(a, log=print):
     pattern.set_levels(a.levels)
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
     positions = parse_positions(a.positions)
+    app_path, target, target_env = resolve_app(a)
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels,
-              "max_crosstalk_pct": a.max_crosstalk, "positions": []}
-    if not os.path.isfile(a.app):
-        raise FileNotFoundError(f"test app not found: {a.app} (build it: scripts\\build_windows.bat test-apps)")
+              "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target, "app": app_path,
+              "target_env": target_env}
+    if not os.path.isfile(app_path):
+        raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
+                                "or point --app-dir at the folder holding the cube apps)")
     capture.find_ffmpeg(a.ffmpeg)
 
     pos = open_positioner(a.positioner, log=log, **({"axes": parse_axes(a.grbl_axes) or None,
@@ -179,7 +206,8 @@ def run(a, log=print):
             target = StereoCameraTarget(minutes=a.minutes, log=log)
             target.__enter__()
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
-        app = launch_app(a.app, patterns, a.runtime_json, period, log)
+        log(f"target: {target} ({os.path.basename(app_path)})")
+        app = launch_app(app_path, patterns, a.runtime_json, period, log, target_env)
         time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
         if app.poll() is not None:
             raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
@@ -241,12 +269,29 @@ def run(a, log=print):
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
     log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
+    if (a.sweep or a.live) and not a.no_report:
+        # The HTML report of this run, and the index of every run next to it. A report that
+        # cannot be built is logged and does not change the verdict.
+        try:
+            import report as rpt
+            s = rpt.build_run(out, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, log=log)
+            root = os.path.dirname(os.path.normpath(out))
+            idx = rpt.build_index(rpt.load_summaries(root), root, a.max_crosstalk)
+            report["html"] = s["report"] if s else None
+            log(f"report: {report['html']}")
+            log(f"all runs: {idx}")
+        except Exception as e:  # noqa: BLE001
+            log(f"report not built: {e}")
     return report
 
 
 def main():
     ap = argparse.ArgumentParser(description="Weave QA: crosstalk and eye order through a stereo camera.")
-    ap.add_argument("--app", default=DEFAULT_APP, help="cube_handle_d3d11_win.exe (pattern mode)")
+    ap.add_argument("--target", choices=sorted(TARGETS), default="d3d11",
+                    help="app path under test: " + ", ".join(f"{k} = {v[0]}" for k, v in TARGETS.items()))
+    ap.add_argument("--app-dir", help="folder with the cube apps (default: WEAVE_QA_APP_DIR or test_apps/build/bin)")
+    ap.add_argument("--app", help="a specific pattern-mode app instead of --target's cube")
+    ap.add_argument("--no-report", action="store_true", help="skip the HTML report")
     ap.add_argument("--runtime-json", help="XR_RUNTIME_JSON for the app (default: the active runtime)")
     ap.add_argument("--ffmpeg", help="ffmpeg.exe (default: WEAVE_QA_FFMPEG or PATH)")
     ap.add_argument("--camera", default="SpatialLabs Eyes", help="DirectShow name of the stereo camera")

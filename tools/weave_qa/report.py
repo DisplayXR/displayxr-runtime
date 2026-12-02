@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+# Copyright 2026, The DisplayXR Project
+# SPDX-License-Identifier: BSL-1.0
+"""Weave QA run report: an HTML page per recorded run, and an index across runs.
+
+Per run (written to <run>/report/report.html, with its pictures and video next to it):
+  - the verdict, in words, and what the camera covered;
+  - frames with problems (high crosstalk, eyes swapped, 2D fallback, unreadable), each with
+    the tracking overlay drawn on: the screen outline and corner markers the analysis found,
+    and the pattern rows it measured (own view, the other eye's view, the black reference);
+    plus the cleanest frame for comparison;
+  - the whole recording as an overlay video, with a timeline you can click to jump to;
+  - crosstalk over time and by camera position;
+  - camera speed against crosstalk: up to what speed does the weave stay clean (tracker lag);
+  - where the camera was in every frame and what the weave did there (the 2D-fallback map).
+The index (report.py --index ROOT) puts every run in one table, compares runs by test
+target (app path: D3D11, D3D12, Vulkan, service), and merges all runs into one position
+map and one speed chart.
+
+    python report.py RUN_DIR [RUN_DIR ...] [--ffmpeg PATH]
+    python report.py --index ROOT [--out DIR] [--ffmpeg PATH]     reports for every run + index
+
+A run folder holds cam_*.jpg (in sweep/, live/ or the folder itself) and, when the run came
+from weave_qa.py, report.json (its "target" names the app path). The analysis is the
+sweep's own (on the NVIDIA GPU when there is one), so the numbers match sweep_report.json.
+"""
+import argparse
+import glob
+import html
+import json
+import os
+import subprocess
+import sys
+import time
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture  # noqa: E402
+import pattern  # noqa: E402
+import sweep  # noqa: E402
+
+LIMIT = 15.0
+LENS_W, LENS_H = 960, 540                 # one lens in the pictures (square pixels)
+
+# Frame / window states. Colours are the report palette's status steps (BGR for OpenCV,
+# hex for the page); each also has a shape and a word, so colour is never the only cue.
+STATES = {
+    "ok":       ("3D OK",                       "#0aac23", "circle",   "the weave is right: each lens sees its own view, crosstalk under the limit"),
+    "high":     ("High crosstalk",              "#fbb315", "triangle", "3D, but a lens sees too much of the other eye's view"),
+    "flat":     ("2D fallback",                 "#f18a59", "square",   "both lenses see the same view: the tracker lost the camera and SR fell back to 2D"),
+    "swapped":  ("Eyes swapped",                "#dc3c3d", "diamond",  "each lens sees the other eye's view: the weave is phased for the wrong eye positions"),
+    "unread":   ("Not readable",                "#9c9c9c", "cross",    "the screen was found but the rows could not be read (blur, reflection, mid-swap)"),
+    "noscreen": ("Screen not found",            "#666666", "cross",    "the corner markers were not in view or not found"),
+}
+SEVERITY = ["swapped", "flat", "high", "unread", "noscreen"]
+
+
+def _bgr(hexcol):
+    h = hexcol.lstrip("#")
+    return (int(h[4:6], 16), int(h[2:4], 16), int(h[0:2], 16))
+
+
+def _ink(state):                          # label ink on a status fill
+    return (11, 11, 11) if state == "high" else (255, 255, 255)
+
+
+# ------------------------------------------------------------------ run discovery
+def frames_dir(run):
+    for sub in ("sweep", "live", ""):
+        d = os.path.join(run, sub)
+        if glob.glob(os.path.join(d, "cam_*.jpg")):
+            return d
+    return None
+
+
+def run_meta(run):
+    meta = {"name": os.path.basename(os.path.normpath(run)), "target": "D3D11 in-process", "started": None}
+    p = os.path.join(run, "report.json")
+    if os.path.isfile(p):
+        try:
+            with open(p) as f:
+                r = json.load(f)
+            meta["target"] = r.get("target") or meta["target"]
+            meta["started"] = r.get("started")
+            meta["app"] = r.get("app")
+        except (OSError, ValueError):
+            pass
+    if not meta["started"]:
+        n = meta["name"]
+        if len(n) == 15 and n[8] == "_":
+            meta["started"] = f"{n[0:4]}-{n[4:6]}-{n[6:8]} {n[9:11]}:{n[11:13]}:{n[13:15]}"
+    return meta
+
+
+# ------------------------------------------------------------------ analysis
+def frame_state(recs, win_state):
+    xs = {r["lens"]: r["xt"] for r in recs}
+    L, R = xs.get("L"), xs.get("R")
+    if not recs:
+        return "noscreen"
+    vals = [v for v in (L, R) if v is not None]
+    if not vals:
+        return "unread"
+    if len(vals) == 2:
+        if min(vals) > 200:
+            return "swapped"
+        if min(vals) < 30 and max(vals) > 200:
+            return "flat"
+    elif vals[0] > 200:
+        return "flat"
+    # 3D: one pattern alone carries an offset; the half-second window (A and B) decides high vs ok
+    if win_state in ("ok", "high"):
+        return win_state
+    return "high" if max(vals) > LIMIT else "ok"
+
+
+def window_state(w, limit):
+    L, R = w["L"], w["R"]
+    if w.get("camera_mm") is None and L is None and R is None:
+        return "noscreen"
+    vals = [v for v in (L, R) if v is not None]
+    if L is None or R is None:
+        return "flat" if vals and vals[0] > 200 else "unread"
+    if min(L, R) > 200:
+        return "swapped"
+    if min(L, R) < 30 and max(L, R) > 200:
+        return "flat"
+    return "high" if max(L, R) > limit else "ok"
+
+
+def speeds(pos, fps, k=3):
+    """Per-frame camera speed (mm/s) from positions (None where unknown): central difference
+    over +-k frames of a 5-frame median, so one bad pose does not make a spike."""
+    n = len(pos)
+    sm = [None] * n
+    for i in range(n):
+        near = [pos[j] for j in range(max(0, i - 2), min(n, i + 3)) if pos[j] is not None]
+        if pos[i] is not None and len(near) >= 3:
+            sm[i] = np.median(np.array(near), axis=0)
+    out = [None] * n
+    for i in range(n):
+        a = next((j for j in range(max(0, i - k), i) if sm[j] is not None), None)
+        b = next((j for j in range(min(n - 1, i + k), i, -1) if sm[j] is not None), None)
+        if a is not None and b is not None and sm[i] is not None:
+            out[i] = float(np.linalg.norm(sm[b] - sm[a]) / ((b - a) / fps))
+    return out
+
+
+def analyse_run(run, limit, log=print):
+    d = frames_dir(run)
+    if d is None:
+        return None
+    frames = sorted(glob.glob(os.path.join(d, "cam_*.jpg")))
+    old = os.path.join(d, "sweep_report.json")
+    fps = 30.0
+    if os.path.isfile(old):
+        try:
+            with open(old) as f:
+                fps = float(json.load(f).get("fps", fps))
+        except (OSError, ValueError):
+            pass
+    t0 = time.perf_counter()
+    per_frame = sweep.all_frame_records(frames, sweep.PANEL_MM, log=lambda *_: None)
+    rep = sweep.analyse_records(per_frame, fps, 0.5, sweep.PANEL_MM)
+    took = time.perf_counter() - t0
+    if "error" not in rep:
+        ok, why = sweep.judge(rep, limit)
+    else:
+        ok, why = False, rep["error"]
+    wins = rep.get("windows", [])
+    for w in wins:
+        w["state"] = window_state(w, limit)
+
+    def win_at(t):
+        return min(wins, key=lambda w: abs((w["t0"] + w["t1"]) / 2 - t)) if wins else None
+
+    pos = []
+    for recs in per_frame:
+        ps = [r["pos"] for r in recs if r.get("pos") is not None]
+        pos.append(np.mean(ps, axis=0) if ps else None)
+    spd = speeds(pos, fps)
+    fr = []
+    for i, recs in enumerate(per_frame):
+        t = i / fps
+        w = win_at(t)
+        st = frame_state(recs, w["state"] if w else None)
+        x = {r["lens"]: r for r in recs}
+        fr.append({"i": i, "t": round(t, 3), "state": st,
+                   "L": None if "L" not in x or x["L"]["xt"] is None else round(x["L"]["xt"], 1),
+                   "R": None if "R" not in x or x["R"]["xt"] is None else round(x["R"]["xt"], 1),
+                   "pat": {k: v["pattern"] for k, v in x.items()},
+                   "pos": None if pos[i] is None else [round(float(v), 1) for v in pos[i]],
+                   "speed": None if spd[i] is None else round(spd[i], 1),
+                   # the measured number: the half-second window (patterns A and B together)
+                   "wL": w["L"] if w else None, "wR": w["R"] if w else None})
+    for w in wins:
+        sv = [f["speed"] for f in fr if w["t0"] <= f["t"] < w["t1"] and f["speed"] is not None]
+        w["speed"] = round(float(np.median(sv)), 1) if sv else None
+    return {"run": run, "frames_dir": d, "frames": frames, "fps": fps, "per_frame": per_frame,
+            "rep": rep, "passed": ok, "summary": why, "windows": wins, "fr": fr,
+            "analysis_s": round(took, 1)}
+
+
+def lag_finding(wins, limit):
+    """Up to what camera speed is every window clean, and where the first problem starts."""
+    pts = sorted(((w["speed"], w) for w in wins if w.get("speed") is not None and w["state"] != "noscreen"),
+                 key=lambda p: p[0])
+    if not pts:
+        return None
+    clean_to, first_bad = None, None
+    for s, w in pts:
+        if w["state"] == "ok":
+            clean_to = s
+        else:
+            first_bad = (s, w)
+            break
+    fast_ok = max((s for s, w in pts if w["state"] == "ok"), default=None)
+    return {"clean_to": clean_to, "first_bad": first_bad, "fastest_ok": fast_ok,
+            "max_speed": pts[-1][0], "n": len(pts)}
+
+
+# ------------------------------------------------------------------ pictures
+class Decoder:
+    """Camera JPEG -> both lenses at LENS_W x LENS_H in BGR. The NVIDIA GPU decodes and scales
+    (nvJPEG + block mean) when it is there; else OpenCV."""
+
+    def __init__(self):
+        self.gpu = False
+        try:
+            import gpu_frames as gf
+            gf._init()
+            if gf._codec is not None:
+                self.gf, self.cp, self.gpu = gf, gf._cp, True
+                from concurrent.futures import ThreadPoolExecutor
+                self.ex = ThreadPoolExecutor(2)
+        except Exception:  # noqa: BLE001  no GPU: OpenCV below
+            self.gpu = False
+
+    def lenses(self, path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if self.gpu:
+            im = self.gf._decode([data], self.ex)[0]
+            if im is not None:
+                h, w2 = im.shape[:2]
+                half = w2 // 2
+                fy, fx = h // LENS_H, max(1, (half * sweep.SQUEEZE) // LENS_W)
+                out = []
+                for k in range(2):
+                    part = im[:LENS_H * fy, k * half:(k + 1) * half].astype(self.cp.float32)
+                    # undo the 2x horizontal squeeze while shrinking: rows /fy, columns /(fx/squeeze)
+                    cx = int(fx / sweep.SQUEEZE)
+                    part = part[:, :(part.shape[1] // cx) * cx]
+                    small = part.reshape(LENS_H, fy, part.shape[1] // cx, cx, 3).mean(axis=(1, 3))
+                    small = small[:, :LENS_W] if small.shape[1] >= LENS_W else small
+                    out.append(small)
+                both = [self.cp.asnumpy(o).astype(np.uint8) for o in out]
+                if not int(self.gf._bgr()):
+                    both = [b[..., ::-1].copy() for b in both]
+                return [cv2.resize(b, (LENS_W, LENS_H), interpolation=cv2.INTER_AREA) if b.shape[:2] != (LENS_H, LENS_W)
+                        else b for b in both]
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        half = img.shape[1] // 2
+        return [cv2.resize(img[:, k * half:(k + 1) * half], (LENS_W, LENS_H), interpolation=cv2.INTER_AREA)
+                for k in range(2)]
+
+
+def _put(img, txt, org, scale=0.6, col=(240, 240, 240), th=1, plate=True):
+    if plate:
+        (tw, tht), bl = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, scale, th)
+        x, y = org
+        sub = img[max(0, y - tht - 6):y + bl + 4, max(0, x - 6):x + tw + 6]
+        sub[:] = (sub * 0.3).astype(np.uint8)
+    cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, scale, col, th, cv2.LINE_AA)
+
+
+def _fmt(v):
+    return "--" if v is None else (">999 %" if v > 999 else f"{v:.1f} %")
+
+
+def _proj(H, pts, s):
+    p = cv2.perspectiveTransform(np.float32([pts]), H)[0] * s
+    return p.astype(np.int32)
+
+
+def overlay_lens(img, rec, lens, wval=None):
+    """Draw what the analysis tracked and measured onto one lens picture (square pixels)."""
+    side = "LEFT" if lens == "L" else "RIGHT"
+    if rec is None:
+        _put(img, f"{side} lens: screen markers not found", (10, 28), col=(130, 130, 255))
+        return img
+    s = LENS_W / rec["size"][0]                      # record coordinates are square pixels
+    H = rec["H"]
+    outline = _proj(H, [(0, 0), (pattern.W, 0), (pattern.W, pattern.H), (0, pattern.H)], s)
+    cv2.polylines(img, [outline], True, (255, 200, 60), 2, cv2.LINE_AA)
+    for mid, c in rec["corners"].items():
+        pts = (np.array(c) * s).astype(np.int32)
+        cv2.polylines(img, [pts], True, (60, 220, 60), 2, cv2.LINE_AA)
+    rr, (x0, x1) = pattern.rows()
+    own = pattern.lit_rows(rec["pattern"], lens)
+    other = pattern.lit_rows(rec["pattern"], "R" if lens == "L" else "L")[0]
+    for ri, (y0, y1) in enumerate(rr):
+        q = _proj(H, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], s)
+        if ri in own:
+            col, name = (60, 220, 60), "own view"
+        elif ri == other:
+            col, name = (60, 60, 240), "other eye (leak measured)"
+        else:
+            col, name = (200, 200, 200), "black reference"
+        cv2.polylines(img, [q], True, col, 2 if ri != other else 3, cv2.LINE_AA)
+        _put(img, name, (int(q[0][0]) + 6, int(q[0][1]) + 18), 0.42, col)
+    _put(img, f"{side} lens  pattern {rec['pattern']}  crosstalk {_fmt(wval)} (this half second)", (10, 28), 0.65)
+    return img
+
+
+def compose(lenses, recs, f, run_name, n_frames):
+    """Both lenses with their overlays + a state banner."""
+    by = {r["lens"]: r for r in recs}
+    pics = [overlay_lens(lenses[k].copy(), by.get(l), l, f["w" + l]) for k, l in enumerate("LR")]
+    top = np.hstack(pics)
+    cv2.line(top, (LENS_W, 0), (LENS_W, LENS_H), (20, 20, 20), 3)
+    label, hexcol, _, _ = STATES[f["state"]]
+    bar = np.zeros((56, top.shape[1], 3), np.uint8)
+    bar[:] = _bgr(hexcol)
+    ink = _ink(f["state"])
+    cv2.putText(bar, label, (14, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.95, ink, 2, cv2.LINE_AA)
+    info = f"t {f['t']:.2f} s  frame {f['i'] + 1}/{n_frames}"
+    if f["pos"]:
+        x, y, z = f["pos"]
+        info += f"   camera x {x:+.0f}  y {y:+.0f}  dist {z:.0f} mm"
+    if f["speed"] is not None:
+        info += f"   speed {f['speed']:.0f} mm/s"
+    cv2.putText(bar, info, (330, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.6, ink, 1, cv2.LINE_AA)
+    return np.vstack([top, bar])
+
+
+def pick_issue_frames(fr, per_frame, max_n=8):
+    """One representative frame per stretch of trouble, worst kinds first; plus the cleanest frame."""
+    eps, cur = [], None
+    for f in fr:
+        bad = f["state"] != "ok"
+        if bad and cur and cur["state"] == f["state"] and f["i"] - cur["frames"][-1] <= 3:
+            cur["frames"].append(f["i"])
+        elif bad:
+            cur = {"state": f["state"], "frames": [f["i"]]}
+            eps.append(cur)
+        else:
+            cur = None if not bad else cur
+    picks = []
+    for e in eps:
+        idx = e["frames"]
+        if e["state"] == "high":
+            rep = max(idx, key=lambda i: max(v for v in (fr[i]["wL"], fr[i]["wR"], fr[i]["L"], fr[i]["R"], -1e9)
+                                             if v is not None))
+        else:
+            rep = idx[len(idx) // 2]
+        picks.append({"i": rep, "state": e["state"], "t0": fr[idx[0]]["t"], "t1": fr[idx[-1]]["t"],
+                      "n": len(idx)})
+    picks.sort(key=lambda p: (SEVERITY.index(p["state"]), -p["n"]))
+    # keep the kinds varied: at most 3 of a kind, then fill
+    out, per = [], {}
+    for p in picks:
+        if per.get(p["state"], 0) < (1 if p["state"] in ("unread", "noscreen") else 3):
+            out.append(p)
+            per[p["state"]] = per.get(p["state"], 0) + 1
+    out = out[:max_n]
+    ok = [f for f in fr if f["state"] == "ok" and f["wL"] is not None and f["wR"] is not None
+          and f["L"] is not None and f["R"] is not None]
+    best = min(ok, key=lambda f: (max(f["wL"], f["wR"]), abs(f["L"] - f["wL"]) + abs(f["R"] - f["wR"]))) if ok else None
+    return out, best
+
+
+def render(res, out_dir, ffmpeg, log=print):
+    """Stills for the picked frames + the whole run as an overlay video."""
+    dec = Decoder()
+    fr, frames, per_frame = res["fr"], res["frames"], res["per_frame"]
+    picks, best = pick_issue_frames(fr, per_frame)
+    want = {p["i"] for p in picks} | ({best["i"]} if best else set())
+    w, h = 2 * LENS_W, LENS_H + 56
+    vid = os.path.join(out_dir, "run.mp4")
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+           "-framerate", str(res["fps"]), "-i", "pipe:0", "-vf", "scale=1440:-2", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", "-crf", "24", "-preset", "medium", "-movflags", "+faststart", vid]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    stills = {}
+    try:
+        for f in fr:
+            img = compose(dec.lenses(frames[f["i"]]), per_frame[f["i"]], f, res["name"], len(frames))
+            p.stdin.write(img.tobytes())
+            if f["i"] in want:
+                name = f"frame_{f['i'] + 1:04d}.jpg"
+                cv2.imwrite(os.path.join(out_dir, name), img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                stills[f["i"]] = name
+    finally:
+        p.stdin.close()
+        p.wait()
+    return picks, best, stills, ("run.mp4" if p.returncode == 0 else None)
+
+
+# ------------------------------------------------------------------ SVG charts
+def _esc(s):
+    return html.escape(str(s), quote=True)
+
+
+def _shape(kind, x, y, r, fill, extra=""):
+    if kind == "circle":
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{fill}" {extra}/>'
+    if kind == "square":
+        return f'<rect x="{x - r:.1f}" y="{y - r:.1f}" width="{2 * r}" height="{2 * r}" rx="1" fill="{fill}" {extra}/>'
+    if kind == "triangle":
+        return f'<path d="M{x:.1f},{y - r * 1.2:.1f} L{x + r * 1.1:.1f},{y + r * 0.8:.1f} L{x - r * 1.1:.1f},{y + r * 0.8:.1f} Z" fill="{fill}" {extra}/>'
+    if kind == "diamond":
+        return f'<path d="M{x:.1f},{y - r * 1.3:.1f} L{x + r * 1.3:.1f},{y:.1f} L{x:.1f},{y + r * 1.3:.1f} L{x - r * 1.3:.1f},{y:.1f} Z" fill="{fill}" {extra}/>'
+    return (f'<path d="M{x - r:.1f},{y - r:.1f} L{x + r:.1f},{y + r:.1f} M{x + r:.1f},{y - r:.1f} L{x - r:.1f},{y + r:.1f}" '
+            f'stroke="{fill}" stroke-width="2.5" {extra}/>')
+
+
+class Axes:
+    def __init__(self, w, h, xr, yr, pad=(52, 16, 18, 40)):
+        self.w, self.h, self.xr, self.yr = w, h, xr, yr
+        self.l, self.r, self.t, self.b = pad
+        self.parts = []
+
+    def X(self, v):
+        return self.l + (v - self.xr[0]) / (self.xr[1] - self.xr[0]) * (self.w - self.l - self.r)
+
+    def Y(self, v):
+        return self.h - self.b - (v - self.yr[0]) / (self.yr[1] - self.yr[0]) * (self.h - self.t - self.b)
+
+    def grid(self, xticks, yticks, xlabel, ylabel, yfmt="{:g}", xfmt="{:g}"):
+        g = []
+        for v in yticks:
+            y = self.Y(v)
+            g.append(f'<line class="grid" x1="{self.l}" x2="{self.w - self.r}" y1="{y:.1f}" y2="{y:.1f}"/>')
+            g.append(f'<text class="tick" x="{self.l - 6}" y="{y + 4:.1f}" text-anchor="end">{yfmt.format(v)}</text>')
+        for v in xticks:
+            x = self.X(v)
+            g.append(f'<text class="tick" x="{x:.1f}" y="{self.h - self.b + 16}" text-anchor="middle">{xfmt.format(v)}</text>')
+        g.append(f'<line class="axis" x1="{self.l}" x2="{self.w - self.r}" y1="{self.h - self.b}" y2="{self.h - self.b}"/>')
+        g.append(f'<text class="atitle" x="{(self.l + self.w - self.r) / 2:.1f}" y="{self.h - 6}" text-anchor="middle">{_esc(xlabel)}</text>')
+        g.append(f'<text class="atitle" transform="translate(13,{(self.t + self.h - self.b) / 2:.1f}) rotate(-90)" text-anchor="middle">{_esc(ylabel)}</text>')
+        self.parts = g + self.parts
+
+    def svg(self, cls="", attrs=""):
+        return (f'<svg class="chart {cls}" viewBox="0 0 {self.w} {self.h}" role="img" {attrs}>'
+                + "".join(self.parts) + "</svg>")
+
+
+def _ticks(lo, hi, n=5):
+    span = hi - lo
+    step = 10 ** np.floor(np.log10(span / n)) if span > 0 else 1
+    for m in (1, 2, 5, 10):
+        if span / (step * m) <= n:
+            step *= m
+            break
+    a = np.ceil(lo / step) * step
+    return [round(v, 6) for v in np.arange(a, hi + 1e-9, step)]
+
+
+def _ylo(vals):
+    vs = [v for v in vals if v is not None]
+    return float(np.floor(min([0.0] + vs) / 5) * 5) if vs and min(vs) > -50 else 0.0
+
+
+def _ycap(vals, limit):
+    vs = [v for v in vals if v is not None]
+    top = max([limit * 1.6] + [v for v in vs if v <= 60])
+    return float(np.ceil(top / 5) * 5)
+
+
+def chart_time(res, limit):
+    wins = [w for w in res["windows"]]
+    T = max(len(res["frames"]) / res["fps"], 0.5)
+    vals = [w[l] for w in wins for l in "LR"]
+    cap, lo = _ycap(vals, limit), _ylo(vals)
+    ax = Axes(720, 280, (0, T), (lo, cap), pad=(52, 16, 14, 58))
+    p = ax.parts
+    # state strip under the plot
+    for w in wins:
+        x0, x1 = ax.X((w["t0"] + w["t1"]) / 2 - 0.125), ax.X((w["t0"] + w["t1"]) / 2 + 0.125)
+        p.append(f'<rect x="{x0:.1f}" y="{ax.h - 34}" width="{max(1, x1 - x0 - 2):.1f}" height="8" rx="2" '
+                 f'fill="{STATES[w["state"]][1]}"><title>{w["t0"]:.2f}-{w["t1"]:.2f} s: {STATES[w["state"]][0]}</title></rect>')
+    y = ax.Y(limit)
+    p.append(f'<line class="limit" x1="{ax.l}" x2="{ax.w - ax.r}" y1="{y:.1f}" y2="{y:.1f}"/>'
+             f'<text class="tick" x="{ax.w - ax.r}" y="{y - 5:.1f}" text-anchor="end">limit {limit:g} %</text>')
+    for lens, var in (("L", "--s1"), ("R", "--s2")):
+        pts = [((w["t0"] + w["t1"]) / 2, w[lens]) for w in wins if w[lens] is not None]
+        segs, cur = [], []
+        for t, v in pts:
+            cur.append(f"{ax.X(t):.1f},{ax.Y(min(v, cap)):.1f}")
+        if len(cur) > 1:
+            p.append(f'<polyline points="{" ".join(cur)}" fill="none" stroke="var({var})" stroke-width="2"/>')
+        for t, v in pts:
+            off = v > cap
+            yy = ax.Y(min(v, cap))
+            shape = _shape("triangle" if off else "circle", ax.X(t), yy, 4.5, f"var({var})",
+                           'stroke="var(--surface)" stroke-width="2"')
+            p.append(f'<g class="pt" data-t="{t:.2f}">{shape}<title>{"Left" if lens == "L" else "Right"} lens, '
+                     f'{t:.2f} s: {_fmt(v)}</title></g>')
+            if off:
+                p.append(f'<text class="tick" x="{ax.X(t) + 6:.1f}" y="{yy + 4:.1f}">{_fmt(v)}</text>')
+    p.append(f'<line id="cursor" class="cursor" x1="{ax.l}" x2="{ax.l}" y1="{ax.t}" y2="{ax.h - ax.b}"/>')
+    ax.grid(_ticks(0, T, 8), _ticks(lo, cap), "time (s) - click to jump the video there", "crosstalk %")
+    return ax.svg("timechart", f'data-l="{ax.l}" data-r="{ax.w - ax.r}" data-t="{T}"')
+
+
+def chart_by_x(res, limit):
+    wins = [w for w in res["windows"] if w.get("camera_mm")]
+    if not wins:
+        return None
+    xs = [w["camera_mm"][0] for w in wins]
+    lo, hi = min(xs + [-50]) - 20, max(xs + [50]) + 20
+    vals = [w[l] for w in wins for l in "LR"]
+    cap, ylo = _ycap(vals, limit), _ylo(vals)
+    ax = Axes(720, 260, (lo, hi), (ylo, cap))
+    p = ax.parts
+    y = ax.Y(limit)
+    p.append(f'<line class="limit" x1="{ax.l}" x2="{ax.w - ax.r}" y1="{y:.1f}" y2="{y:.1f}"/>')
+    for lens, var in (("L", "--s1"), ("R", "--s2")):
+        for w in wins:
+            v = w[lens]
+            if v is None:
+                continue
+            x = w["camera_mm"][0]
+            off = v > cap
+            p.append(f'<g class="pt" data-t="{(w["t0"] + w["t1"]) / 2:.2f}">' +
+                     _shape("triangle" if off else "circle", ax.X(x), ax.Y(min(v, cap)), 4.5, f"var({var})",
+                            'stroke="var(--surface)" stroke-width="2"') +
+                     f'<title>{"Left" if lens == "L" else "Right"} lens at x {x:+.0f} mm: {_fmt(v)}</title></g>')
+    ax.grid(_ticks(lo, hi, 7), _ticks(ylo, cap), "camera x (mm, + = right of screen centre)", "crosstalk %",
+            xfmt="{:+g}")
+    return ax.svg()
+
+
+def chart_speed(points, limit, title_note=""):
+    """points: (speed mm/s, worse-lens crosstalk %, state, tooltip)."""
+    allp = [p for p in points if p[0] is not None]
+    pts = [p for p in allp if p[1] is not None and p[2] in ("ok", "high")]
+    if not pts:
+        return None
+    left_out = len(allp) - len(pts)
+    hi = max(p[0] for p in pts) * 1.08 + 10
+    cap, lo = _ycap([p[1] for p in pts], limit), _ylo([p[1] for p in pts])
+    ax = Axes(720, 280, (0, hi), (lo, cap))
+    p = ax.parts
+    y = ax.Y(limit)
+    p.append(f'<line class="limit" x1="{ax.l}" x2="{ax.w - ax.r}" y1="{y:.1f}" y2="{y:.1f}"/>'
+             f'<text class="tick" x="{ax.w - ax.r}" y="{y - 5:.1f}" text-anchor="end">limit {limit:g} %</text>')
+    for s, v, st, tip, t in pts:
+        off = v > cap
+        p.append(f'<g class="pt" data-t="{t}">' +
+                 _shape(STATES[st][2], ax.X(s), ax.Y(min(v, cap)), 5, STATES[st][1],
+                        'stroke="var(--surface)" stroke-width="1.5"') + f'<title>{_esc(tip)}</title></g>')
+    ax.grid(_ticks(0, hi, 7), _ticks(lo, cap), "camera speed (mm/s)", "worse lens crosstalk %")
+    note = (f'<p class="note">Only 3D readings are plotted; {left_out} readings in 2D, eyes swapped or unreadable are left out '
+            "(their crosstalk number does not mean anything) and are on the position map.</p>") if left_out else ""
+    return ax.svg() + note
+
+
+def chart_map(fr_all, view):
+    """Camera positions coloured by what the weave did there. view: 'top' (x, distance) or 'front' (x, y)."""
+    pts = [f for f in fr_all if f.get("pos")]
+    if not pts:
+        return None
+    if view == "top":
+        xr = (-300, 300)
+        zs = [f["pos"][2] for f in pts]
+        yr = (0, max(800, max(zs) + 30))
+        ax = Axes(440, 340, xr, yr, pad=(52, 16, 10, 40))
+        p = ax.parts
+        # distance grows downward from the screen (at the top): flip the y mapping
+        ax.Y = lambda v, _a=ax: _a.t + (v - _a.yr[0]) / (_a.yr[1] - _a.yr[0]) * (_a.h - _a.t - _a.b)
+        a, b = ax.X(-sweep.PANEL_MM[0] / 2), ax.X(sweep.PANEL_MM[0] / 2)
+        p.append(f'<line class="panel" x1="{a:.1f}" x2="{b:.1f}" y1="{ax.t:.1f}" y2="{ax.t:.1f}"/>'
+                 f'<text class="tick" x="{(a + b) / 2:.1f}" y="{ax.t + 16:.1f}" text-anchor="middle">screen</text>')
+        get = lambda f: (f["pos"][0], f["pos"][2])  # noqa: E731
+        ylabel = "distance from screen (mm)"
+    else:
+        xr, yr = (-300, 300), (-250, 250)
+        ax = Axes(440, 340, xr, yr)
+        p = ax.parts
+        w2, h2 = sweep.PANEL_MM[0] / 2, sweep.PANEL_MM[1] / 2
+        p.append(f'<rect class="panelr" x="{ax.X(-w2):.1f}" y="{ax.Y(h2):.1f}" width="{ax.X(w2) - ax.X(-w2):.1f}" '
+                 f'height="{ax.Y(-h2) - ax.Y(h2):.1f}"/>')
+        get = lambda f: (f["pos"][0], f["pos"][1])  # noqa: E731
+        ylabel = "height (mm, + = above screen centre)"
+    order = {s: i for i, s in enumerate(["ok", "unread", "high", "flat", "swapped"])}
+    for f in sorted(pts, key=lambda f: order.get(f["state"], 0)):    # problems drawn on top
+        x, y = get(f)
+        st = f["state"]
+        tip = f'{f.get("run", "")} {f["t"]:.2f} s: {STATES[st][0]} at x {f["pos"][0]:+.0f}, y {f["pos"][1]:+.0f}, dist {f["pos"][2]:.0f} mm'
+        p.append(f'<g class="pt" data-t="{f["t"]}">' + _shape(STATES[st][2], ax.X(x), ax.Y(y), 4, STATES[st][1],
+                                                           'stroke="var(--surface)" stroke-width="1"') +
+                 f'<title>{_esc(tip)}</title></g>')
+    if view == "top":
+        g = []
+        for v in _ticks(*yr):
+            yy = ax.Y(v)
+            g.append(f'<line class="grid" x1="{ax.l}" x2="{ax.w - ax.r}" y1="{yy:.1f}" y2="{yy:.1f}"/>'
+                     f'<text class="tick" x="{ax.l - 6}" y="{yy + 4:.1f}" text-anchor="end">{v:g}</text>')
+        for v in _ticks(*xr, 6):
+            g.append(f'<text class="tick" x="{ax.X(v):.1f}" y="{ax.h - ax.b + 16}" text-anchor="middle">{v:+g}</text>')
+        g.append(f'<text class="atitle" x="{(ax.l + ax.w - ax.r) / 2:.1f}" y="{ax.h - 6}" text-anchor="middle">camera x (mm)</text>'
+                 f'<text class="atitle" transform="translate(13,{(ax.t + ax.h - ax.b) / 2:.1f}) rotate(-90)" text-anchor="middle">{ylabel}</text>')
+        ax.parts = g + ax.parts
+    else:
+        ax.grid(_ticks(*xr, 6), _ticks(*yr), "camera x (mm)", ylabel, xfmt="{:+g}", yfmt="{:+g}")
+    return ax.svg()
+
+
+def legend(states=("ok", "high", "flat", "swapped", "unread", "noscreen")):
+    items = []
+    for s in states:
+        label, col, shape, what = STATES[s]
+        items.append(f'<span class="lg" title="{_esc(what)}"><svg width="16" height="16" viewBox="0 0 16 16">'
+                     f'{_shape(shape, 8, 8, 5, col)}</svg>{_esc(label)}</span>')
+    return '<div class="legend">' + "".join(items) + "</div>"
+
+
+# ------------------------------------------------------------------ HTML
+CSS = """
+:root{--surface:#ffffff;--plane:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+--s1:#257de0;--s2:#f47230;--good:#0aac23;--warn:#fbb315;--serious:#f18a59;--crit:#dc3c3d;--card:#ffffff;--line:#e3e3e3}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--surface:#191919;--plane:#0b0b0b;--ink:#efefef;
+--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030}}
+:root[data-theme="dark"]{--surface:#191919;--plane:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+--s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030}
+*{box-sizing:border-box}body{margin:0;background:var(--plane);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 8px}
+.sub{color:var(--ink2);margin:0 0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:12px 0}
+.verdict{display:flex;gap:16px;align-items:center;flex-wrap:wrap}.chip{display:inline-flex;gap:6px;align-items:center;font-weight:600;
+padding:4px 12px;border-radius:999px;color:#fff}.chip.pass{background:var(--good)}.chip.fail{background:var(--crit)}
+.stats{display:flex;gap:28px;flex-wrap:wrap}.stat b{display:block;font-size:22px}.stat span{color:var(--ink2);font-size:13px}
+.chart{width:100%;height:auto;display:block}.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:var(--axis);stroke-width:1}
+.tick{fill:var(--ink2);font-size:11px}.atitle{fill:var(--ink2);font-size:12px}.limit{stroke:var(--ink2);stroke-dasharray:5 4;stroke-width:1.2}
+.cursor{stroke:var(--ink);stroke-width:1.5;opacity:.6}.panel{stroke:var(--ink);stroke-width:5;stroke-linecap:round}
+.panelr{fill:none;stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:4 3}
+.pt{cursor:pointer}.pt:hover>*{filter:brightness(1.15);stroke:var(--ink)}
+.legend{display:flex;gap:16px;flex-wrap:wrap;margin:6px 0 2px;color:var(--ink2);font-size:13px}.lg{display:inline-flex;gap:6px;align-items:center}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media (max-width:760px){.two{grid-template-columns:1fr}}
+.frames{display:grid;grid-template-columns:1fr;gap:16px}.frame img{width:100%;border-radius:6px;display:block;cursor:pointer}
+.frame p{margin:8px 0 0}.tag{display:inline-block;font-weight:600;font-size:12px;padding:2px 8px;border-radius:4px;margin-right:6px}
+video{width:100%;border-radius:8px;background:#000}table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--ink2);font-weight:600}
+td.num{font-variant-numeric:tabular-nums}a{color:var(--s1)}.note{color:var(--ink2);font-size:13px}
+.howto{columns:2;column-gap:28px}@media (max-width:760px){.howto{columns:1}}
+.tbl{overflow-x:auto}
+"""
+
+JS = """
+const v=document.querySelector('video');
+if(v){v.playbackRate=0.5;const tc=document.querySelector('.timechart');
+ const cur=document.getElementById('cursor');
+ if(tc&&cur){const L=+tc.dataset.l,R=+tc.dataset.r,T=+tc.dataset.t;
+  v.addEventListener('timeupdate',()=>{const x=L+(R-L)*Math.min(1,v.currentTime/T);cur.setAttribute('x1',x);cur.setAttribute('x2',x)});
+  tc.addEventListener('click',e=>{const p=tc.createSVGPoint();p.x=e.clientX;p.y=e.clientY;
+   const q=p.matrixTransform(tc.getScreenCTM().inverse());v.currentTime=Math.max(0,(q.x-L)/(R-L)*T);v.pause();});}
+ document.querySelectorAll('[data-seek]').forEach(el=>el.addEventListener('click',()=>{v.currentTime=+el.dataset.seek;v.pause();
+  v.scrollIntoView({behavior:'smooth',block:'center'})}));
+ document.querySelectorAll('.pt').forEach(el=>el.addEventListener('click',()=>{if(el.closest('.timechart'))return;
+  v.currentTime=+el.dataset.t;v.pause();v.scrollIntoView({behavior:'smooth',block:'center'})}));}
+"""
+
+
+def page(title, body, desc=""):
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{_esc(title)}</title><meta name="description" content="{_esc(desc)}"><style>{CSS}</style></head>'
+            f'<body><main>{body}</main><script>{JS}</script></body></html>')
+
+
+def explain_state(st):
+    return STATES[st][3]
+
+
+def run_page(res, meta, picks, best, stills, video, limit):
+    rep, fr = res["rep"], res["fr"]
+    lag = lag_finding(res["windows"], limit)
+    counts = {s: sum(1 for f in fr if f["state"] == s) for s in STATES}
+    n = len(fr)
+    title = f"Weave QA {meta['name']}"
+    b = [f'<h1>Weave QA run {_esc(meta["name"])}</h1>'
+         f'<p class="sub">{_esc(meta.get("started") or "")} · target: <b>{_esc(meta["target"])}</b> · {n} camera frames at '
+         f'{res["fps"]:g} fps · limit {limit:g} % per lens · analysed in {res["analysis_s"]} s</p>']
+    chip = "pass" if res["passed"] else "fail"
+    b.append(f'<div class="card verdict"><span class="chip {chip}">{"✓ PASS" if res["passed"] else "✕ FAIL"}</span>'
+             f'<span>{_esc(res["summary"])}</span></div>')
+    med = rep.get("median", {})
+    stats = [("median crosstalk L", _fmt(med.get("L"))), ("median crosstalk R", _fmt(med.get("R"))),
+             ("half-second readings", f'{rep.get("windows_used", 0)}'),
+             ("camera covered x", f'{rep["covered_x_mm"][0]:+.0f}..{rep["covered_x_mm"][1]:+.0f} mm' if rep.get("covered_x_mm") else "--")]
+    if lag and lag["clean_to"] is not None:
+        stats.append(("clean up to", f'{lag["clean_to"]:.0f} mm/s'))
+    b.append('<div class="card stats">' + "".join(f'<div class="stat"><b>{_esc(v)}</b><span>{_esc(k)}</span></div>'
+                                                  for k, v in stats) + "</div>")
+    b.append('<div class="card"><b>What the frames show</b>' + legend() +
+             '<p class="note">' + " · ".join(f'{STATES[s][0]}: {counts[s]} of {n} frames' for s in STATES if counts[s]) +
+             "</p></div>")
+
+    # problem frames
+    b.append("<h2>Frames with problems</h2>"
+             '<p class="sub">One frame per stretch of trouble, worst kinds first (eyes swapped, 2D, high crosstalk; at most one unreadable and one screen-not-found). Drawn on each lens: '
+             '<b>blue outline</b> = the screen as tracked, <b>green squares</b> = corner markers found, '
+             '<b>green rows</b> = this lens\'s own view, <b>red row</b> = the other eye\'s view, where the leak is '
+             'measured, <b>grey row</b> = black reference. Click a picture to see that moment in the video.</p>')
+    if not picks:
+        b.append('<p class="card">No problem frames in this run.</p>')
+    b.append('<div class="frames">')
+    for pk in picks:
+        f = fr[pk["i"]]
+        st = pk["state"]
+        label, col, _, what = STATES[st]
+        ink = "#0b0b0b" if st == "high" else "#ffffff"
+        span = f'{pk["t0"]:.2f}-{pk["t1"]:.2f} s ({pk["n"]} frames)' if pk["n"] > 1 else f'{pk["t0"]:.2f} s'
+        where = (f' · camera x {f["pos"][0]:+.0f}, y {f["pos"][1]:+.0f}, dist {f["pos"][2]:.0f} mm' if f["pos"] else "")
+        spd = f' · moving {f["speed"]:.0f} mm/s' if f["speed"] is not None else ""
+        b.append(f'<div class="card frame"><img src="{stills.get(pk["i"], "")}" alt="frame {pk["i"] + 1}: {_esc(label)}" '
+                 f'data-seek="{f["t"]}" loading="lazy"><p><span class="tag" style="background:{col};color:{ink}">{_esc(label)}</span>'
+                 f'<b>{span}</b> · crosstalk L {_fmt(f["wL"])}, R {_fmt(f["wR"])} (that half second){where}{spd}</p>'
+                 f'<p class="note">{_esc(what)}.</p></div>')
+    if best is not None:
+        b.append(f'<div class="card frame"><img src="{stills.get(best["i"], "")}" alt="cleanest frame" data-seek="{best["t"]}" '
+                 f'loading="lazy"><p><span class="tag" style="background:{STATES["ok"][1]};color:#fff">For comparison</span>'
+                 f'<b>cleanest moment, {best["t"]:.2f} s</b> · crosstalk L {_fmt(best["wL"])}, R {_fmt(best["wR"])}</p></div>')
+    b.append("</div>")
+
+    if video:
+        b.append('<h2>The whole run</h2><p class="sub">Half speed. The bar under the picture is the state of that frame; '
+                 'click the chart below to jump.</p>'
+                 f'<div class="card"><video src="{video}" controls preload="metadata" playsinline></video></div>')
+    b.append('<h2>Crosstalk over the run</h2><div class="card">'
+             '<div class="legend"><span class="lg"><svg width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" stroke="var(--s1)" stroke-width="2"/></svg>Left lens</span>'
+             '<span class="lg"><svg width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" stroke="var(--s2)" stroke-width="2"/></svg>Right lens</span>'
+             '<span class="lg">▲ = off the scale (value printed)</span><span class="lg">strip = state of each half second</span></div>'
+             + chart_time(res, limit) + "</div>")
+    bx = chart_by_x(res, limit)
+    if bx:
+        b.append('<h2>Crosstalk by camera position</h2><div class="card">' + bx + "</div>")
+
+    # speed
+    sp = [(w["speed"], max(v for v in (w["L"], w["R"]) if v is not None) if (w["L"] is not None or w["R"] is not None) else None,
+           w["state"], f'{w["t0"]:.2f}-{w["t1"]:.2f} s: {w["speed"]} mm/s, {STATES[w["state"]][0]}, L {_fmt(w["L"])} R {_fmt(w["R"])}',
+           (w["t0"] + w["t1"]) / 2)
+          for w in res["windows"] if w.get("speed") is not None]
+    sc = chart_speed(sp, limit)
+    b.append("<h2>Does the weave keep up? Crosstalk by camera speed</h2>")
+    if lag:
+        if lag["first_bad"] is None:
+            txt = (f'Every half second was clean, up to the fastest movement in this run ({lag["max_speed"]:.0f} mm/s). '
+                   "Move faster in a later run to find the limit.")
+        else:
+            s, w = lag["first_bad"]
+            txt = (f'Clean up to <b>{lag["clean_to"]:.0f} mm/s</b> when there was a clean reading at all; the slowest problem '
+                   f'reading was <b>{STATES[w["state"]][0].lower()}</b> at {s:.0f} mm/s ({w["t0"]:.2f} s). '
+                   if lag["clean_to"] is not None else
+                   f'The slowest reading already had a problem: {STATES[w["state"]][0].lower()} at {s:.0f} mm/s. ')
+            if lag["fastest_ok"] is not None and lag["fastest_ok"] > s:
+                txt += (f'But there were clean readings up to {lag["fastest_ok"]:.0f} mm/s, so speed alone does not explain '
+                        "the problem; check the position map (the camera may have left the viewing zone).")
+        b.append(f'<p class="sub">{txt}</p>')
+    if sc:
+        b.append('<div class="card">' + legend(("ok", "high")) + sc +
+                 '<p class="note">Each point is one half second: its median camera speed and the worse lens. '
+                 "If the weave lags the tracker, crosstalk climbs with speed. Speed and position change together in "
+                 "a hand sweep, so read this with the map below.</p></div>")
+
+    b.append("<h2>Where the camera was, and what the weave did there</h2>"
+             '<p class="sub">Every frame with a known camera position. 2D fallback (tracker lost the camera) and eyes '
+             "swapped are drawn on top so they are easy to find. Click a point to see it in the video.</p>")
+    top, front = chart_map(fr, "top"), chart_map(fr, "front")
+    if top:
+        b.append('<div class="card">' + legend(("ok", "high", "flat", "swapped", "unread")) +
+                 f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div></div>')
+
+    # table view of the half-second readings
+    rows = "".join(f'<tr><td class="num">{w["t0"]:.2f}-{w["t1"]:.2f}</td><td>{STATES[w["state"]][0]}</td>'
+                   f'<td class="num">{_fmt(w["L"])}</td><td class="num">{_fmt(w["R"])}</td>'
+                   f'<td class="num">{"--" if not w.get("camera_mm") else "%+.0f, %+.0f, %.0f" % tuple(w["camera_mm"])}</td>'
+                   f'<td class="num">{"--" if w.get("speed") is None else w["speed"]}</td></tr>' for w in res["windows"])
+    b.append('<h2>All half-second readings</h2><div class="card tbl"><table><tr><th>time (s)</th><th>state</th><th>L</th>'
+             f'<th>R</th><th>camera x, y, dist (mm)</th><th>speed (mm/s)</th></tr>{rows}</table></div>')
+    b.append(f'<p class="note">Frames: {_esc(res["frames_dir"])}. Built {time.strftime("%Y-%m-%d %H:%M")} by tools/weave_qa/report.py. '
+             f'Camera-space note: the lens separation reads {rep.get("lens_separation_mm", "--")} mm (the real one is 63 mm), '
+             "so positions are approximate until the camera is calibrated.</p>")
+    return page(title, "".join(b), f"Weave QA run {meta['name']}: {res['summary']}")
+
+
+def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print):
+    """Analyse one run and write its report. -> summary dict (also report_summary.json)."""
+    meta = run_meta(run)
+    res = analyse_run(run, limit, log)
+    if res is None:
+        log(f"{meta['name']}: no camera frames, skipped")
+        return None
+    res["name"] = meta["name"]
+    out = out or os.path.join(run, "report")
+    os.makedirs(out, exist_ok=True)
+    for old in glob.glob(os.path.join(out, "frame_*.jpg")):
+        os.remove(old)
+    picks, best, stills, video = render(res, out, capture.find_ffmpeg(ffmpeg), log)
+    with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as f:
+        f.write(run_page(res, meta, picks, best, stills, video, limit))
+    lag = lag_finding(res["windows"], limit)
+    rp = res["rep"]
+    kind = ("error" if "error" in rp else "2d" if rp.get("same_view_windows") else
+            "swapped" if rp.get("swapped_windows") else "crosstalk")
+    summ = {"name": meta["name"], "target": meta["target"], "verdict_kind": kind, "started": meta.get("started"), "passed": res["passed"],
+            "summary": res["summary"], "median": res["rep"].get("median"), "worst": res["rep"].get("worst"),
+            "windows_used": res["rep"].get("windows_used", 0), "frames": len(res["fr"]),
+            "states": {s: sum(1 for f in res["fr"] if f["state"] == s) for s in STATES},
+            "clean_to_mm_s": lag["clean_to"] if lag else None,
+            "max_speed_mm_s": lag["max_speed"] if lag else None,
+            "report": os.path.join(out, "report.html"),
+            "points": [{"t": f["t"], "state": f["state"], "pos": f["pos"]} for f in res["fr"] if f["pos"]],
+            "speed_points": [[w["speed"], max([v for v in (w["L"], w["R"]) if v is not None], default=None), w["state"],
+                              round((w["t0"] + w["t1"]) / 2, 2)] for w in res["windows"] if w.get("speed") is not None]}
+    with open(os.path.join(out, "report_summary.json"), "w") as f:
+        json.dump(summ, f, indent=1, default=float)
+    log(f"{meta['name']}: {'PASS' if res['passed'] else 'FAIL'} {res['summary']} -> {summ['report']}")
+    return summ
+
+
+def load_summaries(root):
+    """report_summary.json of every run under root that already has a report."""
+    out = []
+    for p in sorted(glob.glob(os.path.join(root, "*", "report", "report_summary.json"))):
+        try:
+            with open(p) as f:
+                out.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def build_index(summaries, out, limit=LIMIT):
+    os.makedirs(out, exist_ok=True)
+    S = [s for s in summaries if s]
+    S.sort(key=lambda s: s.get("started") or s["name"])
+    rel = lambda p: os.path.relpath(p, out).replace("\\", "/")  # noqa: E731
+    b = ["<h1>Weave QA runs</h1>",
+         f'<p class="sub">{len(S)} runs · limit {limit:g} % per lens · built {time.strftime("%Y-%m-%d %H:%M")}</p>']
+    npass = sum(1 for s in S if s["passed"])
+    b.append(f'<div class="card stats"><div class="stat"><b>{npass} of {len(S)}</b><span>runs passed</span></div>'
+             f'<div class="stat"><b>{sum(s["frames"] for s in S)}</b><span>camera frames</span></div>'
+             f'<div class="stat"><b>{len({s["target"] for s in S})}</b><span>test targets</span></div></div>')
+    # by target
+    tg = {}
+    for s in S:
+        tg.setdefault(s["target"], []).append(s)
+    rows = []
+    for t, ss in sorted(tg.items()):
+        in3d = [s for s in ss if s.get("median") and s.get("verdict_kind") == "crosstalk"]
+        meds = [max(s["median"]["L"], s["median"]["R"]) for s in in3d]
+        worst = [max(s["worst"]["L"], s["worst"]["R"]) for s in in3d]
+        fl = sum(s["states"].get("flat", 0) for s in ss)
+        sw_ = sum(s["states"].get("swapped", 0) for s in ss)
+        tot = sum(s["frames"] for s in ss)
+        rows.append(f'<tr><td>{_esc(t)}</td><td class="num">{sum(1 for s in ss if s["passed"])} / {len(ss)}</td>'
+                    f'<td class="num">{_fmt(float(np.median(meds))) if meds else "--"}</td>'
+                    f'<td class="num">{_fmt(float(np.median(worst))) if worst else "--"}</td>'
+                    f'<td class="num">{100 * fl / max(1, tot):.0f} %</td><td class="num">{100 * sw_ / max(1, tot):.0f} %</td></tr>')
+    b.append("<h2>By test target</h2>"
+             '<p class="sub">The same patterns through each app path. A problem that shows on one path only is in that '
+             "path's code, not in the weave or the tracker.</p>"
+             '<div class="card tbl"><table><tr><th>target</th><th>passed</th><th>typical median (worse lens, 3D runs)</th>'
+             f'<th>typical worst (3D runs)</th><th>frames in 2D</th><th>frames swapped</th></tr>{"".join(rows)}</table></div>')
+    # runs
+    rows = []
+    for s in S:
+        chip = (f'<span class="tag" style="background:{"var(--good)" if s["passed"] else "var(--crit)"};color:#fff">'
+                f'{"PASS" if s["passed"] else "FAIL"}</span>')
+        med = s.get("median") or {}
+        rows.append(f'<tr><td><a href="{rel(s["report"])}">{_esc(s["name"])}</a></td><td>{_esc(s.get("started") or "")}</td>'
+                    f'<td>{_esc(s["target"])}</td><td>{chip}{_esc(s["summary"])}</td>'
+                    f'<td class="num">{_fmt(med.get("L"))} / {_fmt(med.get("R"))}</td>'
+                    f'<td class="num">{"--" if s.get("clean_to_mm_s") is None else "%.0f" % s["clean_to_mm_s"]}</td></tr>')
+    b.append('<h2>Runs</h2><div class="card tbl"><table><tr><th>run</th><th>when</th><th>target</th><th>result</th>'
+             f'<th>median L / R</th><th>clean up to (mm/s)</th></tr>{"".join(rows)}</table></div>')
+    # merged map + speed
+    allp = [dict(p, run=s["name"]) for s in S for p in s["points"]]
+    top, front = chart_map(allp, "top"), chart_map(allp, "front")
+    if top:
+        b.append("<h2>All runs: where the camera was, and what the weave did there</h2>"
+                 '<p class="sub">Every frame of every run. Where 2D fallback clusters is where the tracker loses the camera; '
+                 "that is the map to improve the tracker against.</p>"
+                 '<div class="card">' + legend(("ok", "high", "flat", "swapped", "unread")) +
+                 f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div></div>')
+    sp = [(p[0], p[1], p[2], f'{s["name"]} {p[3]} s: {p[0]} mm/s, {STATES[p[2]][0]}, worse lens {_fmt(p[1])}', p[3])
+          for s in S for p in s["speed_points"]]
+    sc = chart_speed(sp, limit)
+    if sc:
+        b.append("<h2>All runs: crosstalk by camera speed</h2>"
+                 '<div class="card">' + legend(("ok", "high")) + sc + "</div>")
+    html_ = page("Weave QA runs", "".join(b), f"{npass} of {len(S)} weave QA runs passed")
+    p = os.path.join(out, "index.html")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(html_)
+    return p
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Weave QA HTML reports")
+    ap.add_argument("runs", nargs="*", help="run folders")
+    ap.add_argument("--index", metavar="ROOT", help="report every run under ROOT and write ROOT/index.html")
+    ap.add_argument("--out", help="index folder (default: ROOT)")
+    ap.add_argument("--ffmpeg")
+    ap.add_argument("--max-crosstalk", type=float, default=LIMIT)
+    ap.add_argument("--index-only", action="store_true", help="with --index: rebuild the index from existing run reports")
+    a = ap.parse_args()
+    if a.index and a.index_only:
+        print("index:", build_index(load_summaries(a.index), a.out or a.index, a.max_crosstalk))
+        return
+    runs = list(a.runs)
+    if a.index:
+        runs += sorted(d for d in glob.glob(os.path.join(a.index, "*")) if os.path.isdir(d) and frames_dir(d))
+    if not runs:
+        ap.error("no runs given")
+    summ = [build_run(r, ffmpeg=a.ffmpeg, limit=a.max_crosstalk) for r in runs]
+    if a.index:
+        print("index:", build_index(summ, a.out or a.index, a.max_crosstalk))
+
+
+if __name__ == "__main__":
+    main()

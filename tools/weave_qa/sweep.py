@@ -44,6 +44,7 @@ PANEL_MM = (344.2, 193.6)            # the 15.6" Leia SR panel; --panel-mm for a
 # A window gives a lens a number only with this many usable frames of EACH pattern: one frame
 # alone (a fast move leaves few) decides too much, and makes the report jump between runs.
 MIN_PER_PATTERN = int(os.environ.get("WEAVE_QA_MIN_PER_PATTERN", "1"))
+MIN_POSE_MARKERS = 3                 # markers a lens must see for its position (2 = mirror-ambiguous)
 SQUEEZE = 2.0                        # each lens's 16:9 picture is stored in a half-width frame
 
 
@@ -211,7 +212,11 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
     f_est = float(np.median(fs)) if len(fs) >= 5 else None
     f = f_est or (size[0] / 2) / np.tan(np.radians(hfov_deg / 2))
     for r in recs:
-        r["pos"] = lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm)
+        # Two markers (a diagonal pair is what usually survives blur) leave the pose solve a
+        # mirror ambiguity: the lens position flips across the screen centre from frame to
+        # frame. Positions come from lenses that see at least MIN_POSE_MARKERS markers.
+        r["pos"] = (lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm)
+                    if len(r["corners"]) >= MIN_POSE_MARKERS else None)
 
     # lens separation: a free check on the geometry (the camera's real baseline is fixed)
     by_t = {}
