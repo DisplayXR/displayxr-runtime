@@ -277,7 +277,7 @@ On a `v*` tag, `runtime-pin-bump.yml` opens repin **PRs** (never direct commits 
 pin changes what compiles, so downstream CI must gate it). Bumps are **gated, not
 tag-chasing**, and each track's gate is data (`bump_when` in the manifest): `abi` repins only
 when `XRT_PLUGIN_API_VERSION_CURRENT` changed; `features` repins when a DP feature macro
-(`XRT_*_HAS_*`), a vtable slot, or the ABI changed in the track's headers (leia's Linux track,
+(`XRT_*_HAS_*`), a vtable slot, or the ABI changed in the track's headers (leia's Linux and Android tracks,
 Vulkan headers only); `layout` repins when any byte changed in the include closure of the
 track's `layout_headers` (the Ultraleap provider, which shares raw `struct xrt_device` with
 the runtime, ADR-063: a new field moves no macro, slot or ABI major); `manual` is never touched. A release that trips neither is skipped,
