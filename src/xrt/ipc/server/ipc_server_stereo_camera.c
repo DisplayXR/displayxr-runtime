@@ -176,18 +176,22 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_dev_allow, "DXR_STEREO_CAMERA_DEV_ALLOW
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_prompt, "DXR_STEREO_CAMERA_PROMPT", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_refine, "DXR_STEREO_CAMERA_REFINE", true)
 /*
- * Rectify cost (Android: `setprop debug.xrt.<NAME> 0`, then restart the
- * service). Each is a kill switch back to the previous behaviour:
- *  - GATE: rectify a source frame only when a started RECTIFIED stream will
- *    take it (visible, servable, its decimator due). 0 = every frame while any
- *    RECTIFIED stream is started.
- *  - DIRECT: when exactly one stream takes the frame at the rectifier's own
- *    format and size, rectify straight into its ring slot (no full-frame copy).
- *    0 = always the scratch buffer + a per-stream copy.
- *  - STATS: one WARN per camera every 10 s with the rectify / copy cost.
+ * Rectify cost (Android: `setprop debug.xrt.<NAME> <0|1>`, then restart the
+ * service):
+ *  - GATE (default on, 0 = kill switch): rectify a source frame only when a
+ *    started RECTIFIED stream will take it (visible, servable, its decimator
+ *    due). 0 = every frame while any RECTIFIED stream is started.
+ *  - DIRECT (default OFF, 1 = opt in, for experiments): when exactly one
+ *    stream takes the frame at the rectifier's own format and size, rectify
+ *    straight into its ring slot (no full-frame copy). Off by default: on the
+ *    Android 13 tablet during a browser call the remap itself ran ~26 ms per
+ *    frame either way and the copy it removes was 0.48 ms, so no gain was
+ *    measurable and the path is not proven under that load.
+ *  - STATS (default on, 0 = off): one WARN per camera every 10 s with the
+ *    rectify / copy cost.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_gate, "DXR_STEREO_CAMERA_RECTIFY_GATE", true)
-DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECTIFY_DIRECT", true)
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECTIFY_DIRECT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
 // DEV ONLY (#1842 hardware repro): shorten / lengthen the consent prompt's
 // timeout. Read once at service start; 0 / unset = PROMPT_TIMEOUT_MS.
@@ -4505,7 +4509,7 @@ camera_thread(void *ptr)
 			// rectified for the streams only when one of them will take it (see
 			// camera_rectify_plan_locked); the refinement's own samples are
 			// unaffected (they rectify when due, as for RAW-only cameras). With
-			// DXR_STEREO_CAMERA_RECTIFY_DIRECT the one taker of the rectifier's
+			// DXR_STEREO_CAMERA_RECTIFY_DIRECT=1 (opt-in) the one taker of the rectifier's
 			// own format and size gets the remap written straight into its next
 			// ring slot (direct_reserve_locked: why that slot is safe to write
 			// with the lock released).
