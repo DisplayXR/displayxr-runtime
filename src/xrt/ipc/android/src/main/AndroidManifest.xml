@@ -59,6 +59,20 @@
             android:exported="true" />
 
         <!--
+            Per-session status registry (Android DXR Dashboard, P2b). MAIN
+            process, no native code, no runtime server. Every OpenXR session
+            reports its own 2D/3D and tracking state here through the oneway
+            ISessionRegistry (SessionStatusReporter, bound by explicit
+            ComponentName with BIND_WAIVE_PRIORITY), and RuntimeStatusProvider
+            reads it. Exported because apps bind it; the registry takes the
+            package from the calling uid, so an app can only describe itself.
+        -->
+        <service
+            android:name="org.freedesktop.monado.ipc.SessionRegistryService"
+            android:enabled="true"
+            android:exported="true" />
+
+        <!--
             Satellite compositor slots (ADR-036 D3, #1031). One android:process
             each, so every bound client gets its own runtime process running the
             ordinary out-of-process compositor for exactly one client (own
