@@ -36,6 +36,7 @@
 
 #include "multi/comp_multi_private.h"
 #include "multi/comp_multi_workspace.h"
+#include "multi/comp_multi_mode_wish.h"
 #include "util/comp_bg2d.h"
 #include "main/comp_target.h"
 
@@ -155,6 +156,13 @@ multi_dp_factory_create(xrt_dp_factory_vk_fn_t factory,
 
 DEBUG_GET_ONCE_LOG_OPTION(app_frame_lag_level, "XRT_APP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_DEBUG)
 #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_app_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
+
+// Kill switch for the standing hardware wish across a session end -> begin
+// bounce (comp_multi_mode_wish.h). 0 restores the old rule: a request that
+// arrives before the render path is rebuilt is dropped, and a reused DP is only
+// ever told a 2D wish. On Android: setprop debug.xrt.DXR_MULTI_MODE_WISH_KEEP 0
+// before the service starts.
+DEBUG_GET_ONCE_BOOL_OPTION(multi_mode_wish_keep, "DXR_MULTI_MODE_WISH_KEEP", true)
 
 // Global bridge-relay flag: true when a headless+display_info session is
 // connected. Read by d3d11_service compositor to switch legacy sessions
@@ -2087,6 +2095,10 @@ multi_compositor_init_session_render(struct multi_compositor *mc)
 	// DISPLAY PROCESSOR: create via factory (set by driver at init time)
 	//
 
+	// The DP below may be reused from an earlier session (#528): it then still
+	// holds whatever mode it was told last (comp_multi_mode_wish.h).
+	const bool dp_reused = mc->session_render.display_processor != NULL;
+	(void)dp_reused; // read on Android only
 	if (mc->session_render.display_processor != NULL) {
 		// Cached from a previous end_session (Android, #528): vendor DP
 		// creation is expensive and CNSDK teardown can hang
@@ -2160,14 +2172,22 @@ multi_compositor_init_session_render(struct multi_compositor *mc)
 	// both the freshly-created and the cached (#528) DP. On Android the platform
 	// (SurfaceFlinger) always presents, so client_presents = true.
 	mc->session_render.dp_transparent = android_transparent_requested(mc);
-	// A hardware 2D request recorded before the display processor existed
+	// A hardware request recorded before the display processor existed
 	// (media-player idle splash, #64: xrRequestDisplayRenderingModeDXR is legal
 	// from session begin, session_render is initialised by the render worker
-	// later). Apply it now; the default is 3D, so only a 2D wish needs acting on.
-	if (mc->session_render.display_processor != NULL && !mc->hardware_display_3d) {
-		const bool ok =
-		    xrt_display_processor_request_display_mode(mc->session_render.display_processor, false);
-		U_LOG_W("HW3D_DBG applied deferred 2D request after session_render DP create -> %d", (int)ok);
+	// later). Apply it now. A fresh DP starts in 3D, so only a 2D wish needs
+	// acting on; a REUSED DP may still hold the 2D an xrEndSession asked for,
+	// so it is told a 3D wish too (comp_multi_mode_wish.h).
+	{
+		bool want_3d = true;
+		if (mc->session_render.display_processor != NULL &&
+		    comp_multi_mode_wish_apply_at_init(dp_reused, mc->hardware_display_3d,
+		                                       debug_get_bool_option_multi_mode_wish_keep(), &want_3d)) {
+			const bool ok =
+			    xrt_display_processor_request_display_mode(mc->session_render.display_processor, want_3d);
+			U_LOG_W("HW3D_DBG applied the standing %s wish after session_render init (%s DP) -> %d",
+			        want_3d ? "3D" : "2D", dp_reused ? "reused" : "new", (int)ok);
+		}
 	}
 	if (mc->session_render.display_processor != NULL && mc->session_render.dp_transparent) {
 		xrt_display_processor_vk_set_transparent_background(
@@ -2718,7 +2738,21 @@ multi_compositor_request_display_mode(struct multi_compositor *mc, bool enable_3
 		return true;
 	}
 #endif
-	if (mc == NULL || !mc->session_render.initialized) {
+	if (mc == NULL) {
+		return false;
+	}
+	if (!mc->session_render.initialized) {
+		// The render path is down (between xrEndSession and the render
+		// worker's rebuild after xrBeginSession): record the wish so the
+		// rebuild applies it (comp_multi_mode_wish.h). Dropping it left the
+		// 2D that xrEndSession asked for in place for good.
+		if (comp_multi_mode_wish_record_while_down(debug_get_bool_option_multi_mode_wish_keep())) {
+			if (mc->hardware_display_3d != enable_3d) {
+				U_LOG_W("HW3D_DBG multi request enable_3d=%d recorded while the render path is down",
+				        (int)enable_3d);
+			}
+			mc->hardware_display_3d = enable_3d;
+		}
 		return false;
 	}
 
