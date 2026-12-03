@@ -574,6 +574,17 @@ jobs:
           vname=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
           echo "APK stamps: versionCode='${vcode}' versionName='${vname}'"
 
+          # ---- not debuggable (RuntimeStatusProvider) ------------------------
+          # BuildConfig.DEBUG follows the build type's debuggable flag. A
+          # debug runtime's status provider accepts ANY signer of the DXR
+          # Dashboard package; that relaxation must never reach a released
+          # APK. Proven from the artifact, like the stamps above.
+          if printf '%s\n' "$badging" | grep -q "^application-debuggable"; then
+            echo "::error::the release runtime APK is debuggable, so BuildConfig.DEBUG would be true and RuntimeStatusProvider would trust a debug-signed DXR Dashboard. Do not ship it."
+            exit 1
+          fi
+          echo "  ok: release APK is not debuggable (status provider pins the dashboard's release key)"
+
           if [ -z "$vcode" ]; then
             echo "::error::APK has an EMPTY versionCode. Android cannot compare versions, so no installed unit can upgrade in place. This is #1226 -- do not ship it."
             exit 1
