@@ -406,6 +406,16 @@ struct ipc_server_stereo_camera_status
 	//! ADR-061: of started_streams, app shares; the tray reads "Sharing <shares>".
 	uint32_t share_streams;
 	char shares[256]; //!< the shared apps' display names, de-duplicated
+	/*
+	 * Rectify work since the cameras' rectifiers were built, summed over the
+	 * cameras (diagnostics and tests): frames the CAMERA THREADS rectified
+	 * (for RECTIFIED streams, or a refinement sample taken the old way),
+	 * samples the refinement workers measured, and of those the ones a worker
+	 * rectified itself (DXR_STEREO_CAMERA_REFINE_OFFTHREAD).
+	 */
+	uint64_t frame_rectifies;
+	uint64_t refine_measures;
+	uint64_t refine_worker_remaps;
 };
 
 //! false = no manager (service still starting).

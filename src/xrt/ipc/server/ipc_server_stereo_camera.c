@@ -170,6 +170,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef XRT_OS_LINUX
+#include <sys/resource.h> // setpriority: the refinement worker runs niced
+#endif
 
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_enabled, "DXR_STEREO_CAMERA", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_dev_allow, "DXR_STEREO_CAMERA_DEV_ALLOW", false)
@@ -193,6 +196,18 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_refine, "DXR_STEREO_CAMERA_REFINE", tru
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_gate, "DXR_STEREO_CAMERA_RECTIFY_GATE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECTIFY_DIRECT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
+/*
+ * Refinement samples of a frame nobody takes RECTIFIED (a RAW-only camera, or
+ * a frame the rectify gate skipped) — default on, 0 = kill switch (Android:
+ * `setprop debug.xrt.DXR_STEREO_CAMERA_REFINE_OFFTHREAD 0`, restart the
+ * service). On: the camera thread only copies the frame's luma and the
+ * refinement WORKER remaps it (luma plane only) before measuring. Off: the
+ * camera thread rectifies the whole frame for the sample, as before — on an
+ * Android 13 tablet that is 30 - 60 ms per sample at 2x1920x1440 NV12, four
+ * times a second while the estimator settles, during which the thread takes
+ * no frame from the source (measured: 59 -> 46 frames/s to a RAW consumer).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_refine_offthread, "DXR_STEREO_CAMERA_REFINE_OFFTHREAD", true)
 // DEV ONLY (#1842 hardware repro): shorten / lengthen the consent prompt's
 // timeout. Read once at service start; 0 / unset = PROMPT_TIMEOUT_MS.
 DEBUG_GET_ONCE_NUM_OPTION(stereo_camera_prompt_timeout_ms, "DXR_STEREO_CAMERA_PROMPT_TIMEOUT_MS", 0)
@@ -485,7 +500,11 @@ struct scam_rectifier
 
 	/*
 	 * Online vertical-alignment refinement. Everything below is guarded by the
-	 * manager lock except where noted; the worker never touches geo / lut.
+	 * manager lock except where noted. The worker never touches geo, and reads
+	 * lut[0] only while a RAW job is pending (job_pending && job_is_raw): the
+	 * camera thread replaces the maps only between jobs (rectifier_resize_locked
+	 * and rectifier_swap_pending_locked both wait out job_pending), and a
+	 * rectifier is destroyed only after its worker is joined.
 	 */
 	bool refine;                      //!< enabled (DXR_STEREO_CAMERA_REFINE)
 	struct u_stereo_rectify_input in; //!< the RAW calibration, rebuilt with a correction
@@ -500,6 +519,16 @@ struct scam_rectifier
 	uint8_t *job_gray;
 	bool job_pending;
 	int64_t job_ns;
+	/*!
+	 * DXR_STEREO_CAMERA_REFINE_OFFTHREAD: luma of one SOURCE (unrectified) SBS
+	 * frame, same ownership rule as job_gray. The worker remaps it into
+	 * job_gray with lut[0] before measuring. Allocated on first use, dropped
+	 * when the rectifier changes size.
+	 */
+	uint8_t *job_raw;
+	bool job_is_raw;                         //!< the pending job's luma is in job_raw, not yet rectified
+	uint64_t raw_jobs;                       //!< samples the worker rectified itself
+	uint64_t raw_remap_ns;                   //!< time the worker spent remapping them
 	struct u_stereo_vrefine_sample *samples; //!< worker-only
 	//! A rebuilt geometry + LUTs the camera thread swaps in before its next frame.
 	bool pending_ready;
@@ -646,6 +675,8 @@ struct scam_camera
 		uint64_t frames;  //!< source frames that reached the fan-out
 	} rstat, rstat_last;
 	uint64_t rect_count_last, rect_ns_last;
+	uint64_t raw_jobs_last, raw_remap_ns_last, measure_ns_last;
+	uint32_t measure_count_last;
 	int64_t rect_stats_log_ns;
 
 	/*
@@ -2492,6 +2523,7 @@ rectifier_destroy(struct scam_rectifier **rp)
 		os_cond_destroy(&r->worker_cond);
 	}
 	free(r->job_gray);
+	free(r->job_raw);
 	free(r->samples);
 	free(r->buf);
 	free(r);
@@ -2637,6 +2669,14 @@ refine_worker(void *ptr)
 	struct scam_rectifier *r = (struct scam_rectifier *)ptr;
 	struct ipc_server_stereo_camera *m = r->mgr;
 
+#if defined(XRT_OS_LINUX)
+	if (debug_get_bool_option_stereo_camera_refine_offthread()) {
+		// Background work: never compete with the frame path for a core. On
+		// Linux / Android the nice value is per thread (who = 0: the caller).
+		(void)setpriority(PRIO_PROCESS, 0, 10);
+	}
+#endif
+
 	os_mutex_lock(&m->lock);
 	while (!r->quit && !m->shutting_down) {
 		if (!r->job_pending) {
@@ -2648,13 +2688,27 @@ refine_worker(void *ptr)
 		const uint32_t w = r->in.width, h = r->in.height;
 		const int64_t t_job = r->job_ns;
 		const struct u_stereo_vrefine_measure_params mp = r->mp;
+		// A RAW job: the maps cannot change while job_pending (see scam_rectifier).
+		const bool raw = r->job_is_raw && r->job_raw != NULL && r->lut[0].taps != NULL &&
+		                 r->lut[0].width == 2 * w && r->lut[0].height == h;
+		const bool skip = r->job_is_raw && !raw; // never measure an unrectified frame as if it were
 		os_mutex_unlock(&m->lock);
 
+		int64_t tr = os_monotonic_get_ns();
+		if (raw) {
+			u_stereo_rectify_lut_apply(&r->lut[0], 1, r->job_raw, 2 * w, r->job_gray, 2 * w);
+		}
 		int64_t t0 = os_monotonic_get_ns();
-		uint32_t n = u_stereo_vrefine_measure(r->job_gray, 2 * w, w, h, &mp, r->samples, REFINE_SAMPLES);
+		uint32_t n =
+		    skip ? 0 : u_stereo_vrefine_measure(r->job_gray, 2 * w, w, h, &mp, r->samples, REFINE_SAMPLES);
 		int64_t t1 = os_monotonic_get_ns();
 
 		os_mutex_lock(&m->lock);
+		if (raw) {
+			r->raw_jobs++;
+			r->raw_remap_ns += (uint64_t)(t0 - tr);
+		}
+		r->job_is_raw = false;
 		r->measure_ns_sum += (uint64_t)(t1 - t0);
 		r->measure_count++;
 		enum u_stereo_vrefine_result res = u_stereo_vrefine_push(&r->ref, t_job, r->samples, n);
@@ -2736,7 +2790,9 @@ static void
 rectifier_swap_pending_locked(struct scam_camera *cam)
 {
 	struct scam_rectifier *r = cam->rect;
-	if (r == NULL || !r->pending_ready) {
+	if (r == NULL || !r->pending_ready || r->job_pending) {
+		// job_pending: the worker may be reading lut[0] (a RAW job). It parks new
+		// maps only as a job ends, so this is belt and braces.
 		return;
 	}
 	u_stereo_rectify_lut_fini(&r->lut[0]);
@@ -2774,6 +2830,7 @@ rectifier_want_sample_locked(struct scam_rectifier *r, int64_t now)
 			return false;
 		}
 		r->worker_started = true;
+		os_thread_name(&r->worker, "dxr-scam-refine");
 	}
 	return true;
 }
@@ -2799,6 +2856,49 @@ rectifier_copy_luma(struct scam_rectifier *r, const struct xrt_plugin_stereo_cam
 		}
 	}
 	return true;
+}
+
+/*!
+ * Camera thread, lock held: can the refinement sample of source frame @p f be
+ * rectified by the worker (DXR_STEREO_CAMERA_REFINE_OFFTHREAD)? Only for the
+ * CPU maps (a nominal pass-through pair's sample is the frame itself, a plain
+ * copy already) and the formats whose first plane is the luma. Allocates the
+ * RAW luma buffer on first use; no buffer = the old path.
+ */
+static bool
+rectifier_raw_job_ok_locked(struct scam_rectifier *r, const struct xrt_plugin_stereo_camera_frame *f)
+{
+	if (!debug_get_bool_option_stereo_camera_refine_offthread() || r->passthrough ||
+	    r->apply != rectify_apply_cpu || r->lut[0].taps == NULL) {
+		return false;
+	}
+	if (f->format != XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12 && f->format != XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8) {
+		return false;
+	}
+	const uint32_t W = 2 * r->in.width, H = r->in.height;
+	if (f->width != W || f->height != H || f->planes[0] == NULL || f->pitches[0] < W || r->lut[0].width != W ||
+	    r->lut[0].height != H) {
+		return false;
+	}
+	if (r->job_raw == NULL) {
+		// One spare row + byte: a tap reads its right and lower neighbours.
+		r->job_raw = calloc((size_t)W * (H + 1) + 1, 1);
+	}
+	return r->job_raw != NULL;
+}
+
+//! Camera thread, lock NOT held: copy the luma of SOURCE frame @p f (checked by rectifier_raw_job_ok_locked).
+static void
+rectifier_copy_raw_luma(struct scam_rectifier *r, const struct xrt_plugin_stereo_camera_frame *f)
+{
+	const uint32_t W = 2 * r->in.width, H = r->in.height;
+	if (f->pitches[0] == W) {
+		memcpy(r->job_raw, f->planes[0], (size_t)W * H);
+		return;
+	}
+	for (uint32_t y = 0; y < H; y++) {
+		memcpy(r->job_raw + (size_t)y * W, f->planes[0] + (size_t)y * f->pitches[0], W);
+	}
 }
 
 /*!
@@ -2935,6 +3035,8 @@ rectifier_resize_locked(struct ipc_server_stereo_camera *m, struct scam_camera *
 	if (r->refine) {
 		free(r->job_gray);
 		r->job_gray = gray;
+		free(r->job_raw); // another size: re-allocated on the next RAW job
+		r->job_raw = NULL;
 		const double s = old_f > 0.0 ? g.f / old_f : 1.0;
 		r->ref.a *= s; // the correction, in pixels of the new frames
 		r->ref.prev_a *= s;
@@ -3398,6 +3500,10 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		cam->rstat_last = cam->rstat;
 		cam->rect_count_last = cam->rect != NULL ? cam->rect->count : 0;
 		cam->rect_ns_last = cam->rect != NULL ? cam->rect->ns_sum : 0;
+		cam->raw_jobs_last = cam->rect != NULL ? cam->rect->raw_jobs : 0;
+		cam->raw_remap_ns_last = cam->rect != NULL ? cam->rect->raw_remap_ns : 0;
+		cam->measure_count_last = cam->rect != NULL ? cam->rect->measure_count : 0;
+		cam->measure_ns_last = cam->rect != NULL ? cam->rect->measure_ns_sum : 0;
 		return;
 	}
 	if (now - cam->rect_stats_log_ns < RECT_STATS_LOG_NS) {
@@ -3412,7 +3518,17 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const uint64_t d_direct = cam->rstat.direct - cam->rstat_last.direct;
 	const uint64_t d_copies = cam->rstat.copies - cam->rstat_last.copies;
 	const uint64_t d_copy_ns = cam->rstat.copy_ns - cam->rstat_last.copy_ns;
-	if (d_frames > 0 && (d_rc > 0 || d_gated > 0 || d_copies > 0)) {
+	// The refinement worker's share (off this thread): samples it measured, and
+	// of those the ones it rectified itself (DXR_STEREO_CAMERA_REFINE_OFFTHREAD).
+	// A rectifier replaced since the last line restarts its counters: no delta then.
+	const uint64_t rj = cam->rect != NULL ? cam->rect->raw_jobs : 0;
+	const uint64_t rjn = cam->rect != NULL ? cam->rect->raw_remap_ns : 0;
+	const uint32_t mc = cam->rect != NULL ? cam->rect->measure_count : 0;
+	const uint64_t mn = cam->rect != NULL ? cam->rect->measure_ns_sum : 0;
+	const bool same = rj >= cam->raw_jobs_last && mc >= cam->measure_count_last;
+	const uint64_t d_rj = same ? rj - cam->raw_jobs_last : 0, d_rjn = same ? rjn - cam->raw_remap_ns_last : 0;
+	const uint64_t d_mc = same ? mc - cam->measure_count_last : 0, d_mn = same ? mn - cam->measure_ns_last : 0;
+	if (d_frames > 0 && (d_rc > 0 || d_gated > 0 || d_copies > 0 || d_mc > 0)) {
 		// The remap path (lut/gridN, scalar/neon) per plane, so a device take
 		// can tell which kernel the ms figure belongs to.
 		const char *path_y = "none", *path_uv = "none";
@@ -3423,16 +3539,22 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		}
 		U_LOG_W(
 		    "stereo camera %llu: rectify %.2f ms x %.1f/s [%s, uv %s], gated %.1f/s, direct %.1f/s; "
-		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started",
+		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started; refinement worker: measure %.2f ms x %.1f/s, "
+		    "of which its own luma remap %.2f ms x %.1f/s",
 		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
 		    (double)d_rc / secs, path_y, path_uv, (double)d_gated / secs, (double)d_direct / secs,
 		    d_copies > 0 ? (double)d_copy_ns / (double)d_copies * 1e-6 : 0.0, (double)d_copies / secs,
-		    (double)d_frames / secs, cam->started_count);
+		    (double)d_frames / secs, cam->started_count, d_mc > 0 ? (double)d_mn / (double)d_mc * 1e-6 : 0.0,
+		    (double)d_mc / secs, d_rj > 0 ? (double)d_rjn / (double)d_rj * 1e-6 : 0.0, (double)d_rj / secs);
 	}
 	cam->rect_stats_log_ns = now;
 	cam->rstat_last = cam->rstat;
 	cam->rect_count_last = rc;
 	cam->rect_ns_last = rns;
+	cam->raw_jobs_last = rj;
+	cam->raw_remap_ns_last = rjn;
+	cam->measure_count_last = mc;
+	cam->measure_ns_last = mn;
 }
 
 /*!
@@ -4565,7 +4687,19 @@ camera_thread(void *ptr)
 				struct scam_rectifier *rect = cam->rect;
 				rectifier_swap_pending_locked(cam);
 				bool sample = rectifier_want_sample_locked(rect, now);
-				if (want_rect || sample) {
+				if (sample && !want_rect && rectifier_raw_job_ok_locked(rect, &f)) {
+					// Nobody takes this frame RECTIFIED: the sample is the worker's
+					// to rectify (luma only). This thread pays one luma copy, then
+					// goes back to the source instead of remapping the whole pair.
+					os_mutex_unlock(&m->lock);
+					rectifier_copy_raw_luma(rect, &f);
+					os_mutex_lock(&m->lock);
+					rect->job_ns = f.time_ns > 0 ? f.time_ns : now;
+					rect->job_is_raw = true;
+					rect->job_pending = true;
+					os_cond_signal(&rect->worker_cond);
+					now = os_monotonic_get_ns();
+				} else if (want_rect || sample) {
 					struct scam_direct d;
 					if (!(want_rect && direct_stream >= 0 &&
 					      direct_reserve_locked(rect, &f, &m->streams[direct_stream], &d))) {
@@ -4582,6 +4716,7 @@ camera_thread(void *ptr)
 					}
 					if (copied) {
 						rect->job_ns = f.time_ns > 0 ? f.time_ns : now;
+						rect->job_is_raw = false;
 						rect->job_pending = true;
 						os_cond_signal(&rect->worker_cond);
 					}
@@ -8584,6 +8719,14 @@ ipc_server_stereo_camera_get_status(struct ipc_server_stereo_camera_status *out)
 	out->camera_count = m->camera_count;
 	out->sharing_enabled = m->sharing_enabled;
 	out->locked = m->locked;
+	for (uint32_t i = 0; i < m->camera_count; i++) {
+		const struct scam_rectifier *r = m->cams[i].rect;
+		if (r != NULL) {
+			out->frame_rectifies += r->count;
+			out->refine_measures += r->measure_count;
+			out->refine_worker_remaps += r->raw_jobs;
+		}
+	}
 	size_t n = 0;
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		const struct scam_stream *s = &m->streams[i];

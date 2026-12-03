@@ -21,6 +21,7 @@
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_plugin.h"
 #include "os/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_camera_consent.h"
 #include "util/u_app_share_fake.h"
 
@@ -1191,6 +1192,25 @@ scm_status(uint32_t *out_share_streams, char *out_shares, size_t cap)
 	}
 	*out_share_streams = st.share_streams;
 	snprintf(out_shares, cap, "%s", st.shares);
+	return true;
+}
+
+bool
+scm_refine_offthread(void)
+{
+	return debug_get_bool_option("DXR_STEREO_CAMERA_REFINE_OFFTHREAD", true);
+}
+
+bool
+scm_rectify_counts(uint64_t *out_frame_rectifies, uint64_t *out_refine_measures, uint64_t *out_worker_remaps)
+{
+	struct ipc_server_stereo_camera_status st;
+	if (!ipc_server_stereo_camera_get_status(&st)) {
+		return false;
+	}
+	*out_frame_rectifies = st.frame_rectifies;
+	*out_refine_measures = st.refine_measures;
+	*out_worker_remaps = st.refine_worker_remaps;
 	return true;
 }
 
