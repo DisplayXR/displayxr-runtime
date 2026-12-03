@@ -843,10 +843,13 @@ Rules that follow from "never guessed":
   `published_at`. Its `asset_source` also carries `enabled: false` until DisplayXR decides the
   LeiaSR runtime goes online: while it is off, the entry is declared and detected only even
   after Leia publishes a release, and the generator does not even ask GitHub. It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
-  the first installer that writes it) **or by any SR platform at all**
-  (`HKLM\SOFTWARE\Dimenco\Simulated Reality`), so it installs only on a machine with no LeiaSR
+  the first installer that writes it), by its Add/Remove Programs entry
+  (`...\Uninstall\Simulated Reality Platform`, `DisplayVersion`), **or by any SR platform at
+  all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs only on a machine with no LeiaSR
   runtime, and a display maker's preinstalled 1.34.x is never replaced from here: the entry
-  has no `replace`. `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
+  has no `replace` (Leia advises against upgrading OEM images in place). Installs it
+  triggers pass `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source.
+  `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
   build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: the
   `.deb` is not installed by any engine yet (§9), there is no macOS package in that
   repository yet, and the catalog has no Windows-on-Arm platform key.

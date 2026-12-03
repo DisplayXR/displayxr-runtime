@@ -363,8 +363,12 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertNotIn("asset_source", ext)
         self.assertNotIn("replace", ext)
         kinds = [(r["kind"], r["key"]) for r in ext["detect"]]
-        self.assertEqual(kinds, [("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install"),
-                                 ("registry_key_exists", "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality")])
+        self.assertEqual(kinds, [
+            ("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install"),
+            ("registry_sz_min", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform"),
+            ("registry_key_exists", "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality")])
+        self.assertEqual(src_args := gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["args"],
+                         ["/S", "/SOURCE=displayxr"])
         self.assertEqual(ext["detect"][0]["min"], ext["min_version"])
         src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
         self.assertTrue(src["prerelease_ok"])
@@ -564,7 +568,7 @@ class Schema2OnlyComponents(unittest.TestCase):
                     self.assertEqual((clean, problems), (rule, []), rule)
                     self.assertNotIn("confidence", rule)
                     n += 1
-        self.assertEqual(n, 4)  # NeurD 1, Ultraleap 1, LeiaSR 2
+        self.assertEqual(n, 5)  # NeurD 1, Ultraleap 1, LeiaSR 3
 
     def test_asset_with_a_build_number_picks_the_highest_build(self):
         comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "ultraleap")

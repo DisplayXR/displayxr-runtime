@@ -1049,12 +1049,19 @@ V2_ITEMS = {
                                  # (2026-12-03). While False the entry is declared and
                                  # detected only, even after Leia publishes a release.
                                  "enabled": False,
-                                 "args": ["/S"],
+                                 # /SOURCE=displayxr tags installs DisplayXR triggers
+                                 # (InstallSource under ...\LeiaSR\Install). A silent
+                                 # install keeps a newer runtime: it never downgrades.
+                                 "args": ["/S", "/SOURCE=displayxr"],
                                  "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install",
                      "value": "InstalledVersion", "min": "1.34.8",
                      "note": "LeiaSR runtime 1.39 or later, registered by its own installer"},
+                    {"kind": "registry_sz_min",
+                     "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                     "value": "DisplayVersion", "min": "1.34.8",
+                     "note": "LeiaSR runtime, by its Add/Remove Programs entry"},
                     {"kind": "registry_key_exists", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality",
                      "note": "an earlier LeiaSR runtime, for example one the display maker installed; "
                              "left as it is"},
