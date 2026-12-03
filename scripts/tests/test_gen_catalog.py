@@ -27,6 +27,8 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -225,7 +227,11 @@ class Schema2Content(unittest.TestCase):
         self.assertEqual(self.items["leia-sr"]["assets"]["windows-x64"]["version"], "2.22.0")
 
     def test_requires_and_detect(self):
-        self.assertEqual(self.items["leia-sr"]["requires"], [{"kind": "runtime", "version": ">=2.66.8"}])
+        req = self.items["leia-sr"]["requires"]
+        self.assertEqual(req[0], {"kind": "runtime", "version": ">=2.66.8"})
+        self.assertEqual((req[1]["kind"], req[1]["name"], req[1]["min_version"]),
+                         ("external", "LeiaSR Runtime", "1.34.8"))
+        self.assertEqual(len(req), 2)
         self.assertNotIn("requires", self.items["runtime"])
         self.assertEqual(self.items["leia-sr"]["detect"], self.v1["components"]["leia_plugin"]["detect"])
 
@@ -347,6 +353,87 @@ class Schema2OnlyComponents(unittest.TestCase):
              {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
         ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+
+    def test_leia_sr_runtime_prerequisite(self):
+        # Declared on the plug-in. With no resolved release it installs nothing; it is met by
+        # a 1.39+ runtime (InstalledVersion) or by ANY SR platform, so a display maker's
+        # 1.34.x is never replaced: no `replace`, ever.
+        ext = self.items["leia-sr"]["requires"][1]
+        self.assertNotIn("asset", ext)
+        self.assertNotIn("asset_source", ext)
+        self.assertNotIn("replace", ext)
+        kinds = [(r["kind"], r["key"]) for r in ext["detect"]]
+        self.assertEqual(kinds, [
+            ("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install"),
+            ("registry_sz_min", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform"),
+            ("registry_key_exists", "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality")])
+        self.assertEqual(src_args := gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["args"],
+                         ["/S", "/SOURCE=displayxr"])
+        self.assertEqual(ext["detect"][0]["min"], ext["min_version"])
+        src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
+        self.assertTrue(src["prerelease_ok"])
+        self.assertTrue(re.fullmatch(src["asset_re"], "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
+        self.assertFalse(re.fullmatch(src["asset_re"], "LeiaSR-SDK-1.39.0-rc2-QA-win64.zip"))
+        self.assertFalse(re.fullmatch(src["asset_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
+
+    def test_leia_sr_runtime_asset_when_resolved(self):
+        win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe",
+               "size": 345302656, "sha256": "cd" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.0-rc2-QA/x.exe",
+                        "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/1"],
+               "args": ["/S"],
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+        v1 = v1_fixture()
+        cat = gen_catalog.build_catalog_v2(v1, external_assets={"LeiaSR Runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-sr")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        a = ext["asset"]["windows-x64"]
+        self.assertEqual((a["version"], a["file"], a["size"]), ("1.39.0", win["file"], win["size"]))
+        self.assertEqual(a["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertEqual(a["installed"]["path"], win["registry_version"])
+        self.assertNotIn("replace", ext)
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+
+    def test_prerelease_source_takes_newest_published_never_a_draft(self):
+        def rel(tag, published, draft=False, prerelease=True):
+            return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "published_at": published,
+                    "assets": [{"id": 7, "name": f"LeiaSR-Runtime-{tag[1:]}-win64.exe", "size": 3,
+                                "browser_download_url": f"https://github.com/x/{tag}.exe"}]}
+        listing = [rel("v1.40.0-rc1-QA", None, draft=True), rel("v1.39.0-rc1-QA", "2026-11-22T00:00:00Z"),
+                   rel("v1.39.0-rc2-QA", "2026-12-02T00:00:00Z")]
+        calls = []
+
+        def fake_api(path):
+            calls.append(path)
+            if path.endswith("/releases/latest"):
+                raise urllib.error.URLError("404")  # only pre-releases exist
+            return listing
+        # Switched off (the shipped state until the LeiaSR runtime goes online): nothing
+        # is fetched or listed even with a published release.
+        self.assertIs(gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["enabled"], False)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+            self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))
+        self.assertFalse([c for c in calls if "LeiaSR" in c])  # LeiaSR not even asked
+        on = copy.deepcopy(gen_catalog.V2_ITEMS)
+        on["leia_plugin"]["external"][0]["asset_source"]["enabled"] = True
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+            out = gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
+        got = out["LeiaSR Runtime"]
+        self.assertEqual((got["version"], got["file"]), ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
+        self.assertIn("/repos/LeiaInc/LeiaSR-Runtime/releases?per_page=30", calls)
+        # Drafts only (what a token with access to the repository sees before QA passes):
+        # nothing is listed, the entry stays declared and detected only.
+        listing[:] = [rel("v1.39.0-rc2-QA", None, draft=True)]
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+            self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))
 
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
         item = self.items["leia-conversion"]
@@ -481,7 +568,7 @@ class Schema2OnlyComponents(unittest.TestCase):
                     self.assertEqual((clean, problems), (rule, []), rule)
                     self.assertNotIn("confidence", rule)
                     n += 1
-        self.assertEqual(n, 2)
+        self.assertEqual(n, 5)  # NeurD 1, Ultraleap 1, LeiaSR 3
 
     def test_asset_with_a_build_number_picks_the_highest_build(self):
         comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "ultraleap")

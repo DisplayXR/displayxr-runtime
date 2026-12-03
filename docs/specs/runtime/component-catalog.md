@@ -834,6 +834,26 @@ Rules that follow from "never guessed":
   installer writes. The rule's `note` says what it does not see. The Linux facts (below) are
   recorded here and in the generator, not in the document.
 
+- The Leia SR display plug-in (`leia-sr`) declares the **LeiaSR runtime** as an external
+  prerequisite, floor 1.34.8. Its Windows `asset` is the `LeiaSR-Runtime-<version>-win64.exe`
+  of the newest **published** release of `LeiaInc/LeiaSR-Runtime`, signed by Leia, Inc.
+  That repository marks every release a pre-release (a developer preview, published only
+  after Leia's QA) and `/releases/latest` skips pre-releases, so its `asset_source` carries
+  `prerelease_ok`: the generator lists the releases, drops drafts, and takes the newest by
+  `published_at`. Its `asset_source` also carries `enabled: false` until DisplayXR decides the
+  LeiaSR runtime goes online: while it is off, the entry is declared and detected only even
+  after Leia publishes a release, and the generator does not even ask GitHub. It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
+  the first installer that writes it), by its Add/Remove Programs entry
+  (`...\Uninstall\Simulated Reality Platform`, `DisplayVersion`), **or by any SR platform at
+  all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs only on a machine with no LeiaSR
+  runtime, and a display maker's preinstalled 1.34.x is never replaced from here: the entry
+  has no `replace` (Leia advises against upgrading OEM images in place). Installs it
+  triggers pass `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source.
+  `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
+  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: the
+  `.deb` is not installed by any engine yet (§9), there is no macOS package in that
+  repository yet, and the catalog has no Windows-on-Arm platform key.
+
 **What an external prerequisite cannot say.** Found while encoding NeurD; none of it is
 worked around with an invented key or detector kind.
 
