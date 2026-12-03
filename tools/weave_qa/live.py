@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -171,10 +172,17 @@ def _lens_views(im, recs, squeeze, sub=4, out_w=900):
     small = np.ascontiguousarray(small)
     half = small.shape[1] // 2
     out = {}
-    for r in recs:
-        part = small[:, :half] if r["lens"] == "L" else small[:, half:]
+    by = {r["lens"]: r for r in recs}
+    for lens in "LR":
+        part = np.ascontiguousarray(small[:, :half] if lens == "L" else small[:, half:])
+        raw = cv2.resize(part, (int(part.shape[1] * squeeze), part.shape[0]), interpolation=cv2.INTER_AREA)
+        r = by.get(lens)
+        if r is None:                            # screen not found in this lens: soft enough that no marker reads
+            out[lens] = (None, None, False, guide.blurred(raw))
+            continue
         H_raw = np.diag([1.0 / squeeze, 1.0, 1.0]) @ r["H"]
-        out[r["lens"]] = (guide.lens_rows_view(part, H_raw, sub, out_w), r["pattern"], _reflected(r))
+        out[lens] = (guide.lens_rows_view(part, H_raw, sub, out_w), r["pattern"], _reflected(r),
+                     guide.blank_markers(raw, H_raw, sub, squeeze))
     return out
 
 
@@ -271,8 +279,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 views = {}
                 if last_im is not None and seen:
                     try:
-                        for lens, (img, pat, rf) in _lens_views(last_im, last_recs, squeeze).items():
-                            views[lens] = (img, w[lens], pat, rf)
+                        for lens, (img, pat, rf, cam_img) in _lens_views(last_im, last_recs, squeeze).items():
+                            views[lens] = (img, w[lens], pat, rf, cam_img)
                     except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
                         print("lens view:", e, file=sys.stderr)
                 behind = q.qsize() >= 4 or stats["dropped"] > dropped_at_tick

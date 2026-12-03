@@ -9,9 +9,11 @@ Live mode (live.py --guide, or weave_qa.py --live N --guide) shows, while the ca
       side on top, the target distance boxed) with the camera's dot; the weave state; the left and
       right crosstalk in big numbers, each with a bar against the limit; distance and height; the
       worst so far; how much of the target band is read; the last spoken cue.
-  - LENS VIEWS, in the free band between the two bottom markers: each lens's view of the four rows,
-      straightened with the screen position the analysis found, i.e. exactly the pixels it reads.
-      Only the rows are shown, so the camera can never see a second set of markers there.
+  - LENS VIEWS, in the free band between the two bottom markers: per lens, the camera picture with
+      every marker position painted over (projected through the screen position the analysis found;
+      blurred beyond reading when the screen is not found, so the camera never sees a second set of
+      markers), and beside it the four rows straightened: exactly the pixels the analysis reads.
+      Nothing is drawn over either picture, and nothing covers the pattern's rows.
   - SPOKEN CUES (Windows speech): closer / back a bit, tracking lost, reflection, go left / go
       right (the target band still has unread cells there), target done, can't see the screen.
 Both windows are click-through, never take focus and stay on top. They cover only the two free
@@ -282,39 +284,69 @@ def lens_rows_view(half_img, H_raw, sub, out_w):
                                borderValue=(30, 30, 34))
 
 
+def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
+    """raw: one lens's camera picture, subsampled by `sub` and stretched back to square pixels.
+    Paints over every marker position (all four corners, quiet zone + pad), projected through the
+    screen position, so the camera can never find a second set of markers in the lens views."""
+    out = raw.copy()
+    S = np.diag([squeeze / sub, 1.0 / sub, 1.0]) @ H_raw
+    s = gp.MARK + 2 * gp.QUIET
+    for x, y in gp.marker_origins():
+        e = s * pad
+        sq = np.float32([[[x - e, y - e], [x + s + e, y - e], [x + s + e, y + s + e], [x - e, y + s + e]]])
+        q = cv2.perspectiveTransform(sq, S)[0]
+        cv2.fillPoly(out, [np.round(q).astype(np.int32)], (34, 34, 38))
+    return out
+
+
+def blurred(raw):
+    """A lens picture whose screen was not found: too soft for any marker to be read."""
+    k = max(3, (min(raw.shape[:2]) // 6) | 1)
+    return cv2.GaussianBlur(raw, (k, k), 0)
+
+
 def render_lens_views(views, width_px, limit=15.0, dim=0.8):
-    """views: {lens: (rows_image or None, crosstalk or None, pattern or None, reflection bool)} ->
-    one BGR image width_px wide: the two lenses side by side, each labelled, rows boxed."""
+    """views: {lens: (rows image or None, crosstalk or None, pattern or None, reflection bool,
+    camera picture or None)} -> one BGR image width_px wide. Per lens: the camera picture (markers
+    painted over) and the straightened rows beside it, row names in a margin. Nothing is drawn over
+    either picture."""
     gap = int(width_px * 0.02)
     w1 = (width_px - gap) // 2
-    h1 = int(round(w1 * (ROWS_Y1 - ROWS_Y0) / float(ROWS_X1 - ROWS_X0)))
-    head = max(14, int(w1 * 0.035))
-    out = np.full((h1 + head, width_px, 3), (22, 22, 24), np.uint8)
     u = w1 / 600.0
+    head = max(14, int(22 * u))
+    cam_w = int(w1 * 0.48)
+    cam_h = int(cam_w * 9 / 16)
+    gut = int(40 * u)                                       # row-name margin
+    rows_w = w1 - cam_w - gut - int(6 * u)
+    rows_h = min(cam_h, int(round(rows_w * (ROWS_Y1 - ROWS_Y0) / float(ROWS_X1 - ROWS_X0))))
+    out = np.full((cam_h + head, width_px, 3), (22, 22, 24), np.uint8)
     for i, lens in enumerate("LR"):
         x0 = i * (w1 + gap)
-        img, v, pat, refl = views.get(lens, (None, None, None, False))
-        tile = np.full((h1, w1, 3), (30, 30, 34), np.uint8)
-        if img is not None:
-            im = cv2.resize(img, (w1, h1), interpolation=cv2.INTER_AREA).astype(np.float32)
-            lo, hi = np.percentile(im, 1), np.percentile(im, 99.5)         # stretch: the dim levels read on screen
-            tile = np.clip((im - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
-            rh = h1 / 4.0
-            for r, nm in enumerate(row_names(lens, pat or "A")):
-                y0, y1 = int(r * rh + 0.2 * rh), int((r + 1) * rh - 0.2 * rh)
-                cv2.rectangle(tile, (2, y0), (w1 - 3, y1), (200, 170, 90), 1)
-                cv2.putText(tile, nm, (6, y0 + int(14 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * u, (200, 170, 90), 1,
-                            cv2.LINE_AA)
+        img, v, pat, refl, cam = (tuple(views.get(lens, ())) + (None, None, None, False, None))[:5]
+        if cam is not None:
+            out[head:head + cam_h, x0:x0 + cam_w] = (cv2.resize(cam, (cam_w, cam_h), interpolation=cv2.INTER_AREA)
+                                                     * dim).astype(np.uint8)
         else:
-            cv2.putText(tile, "screen not found", (int(w1 * 0.3), h1 // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * u, DIM,
-                        1, cv2.LINE_AA)
-        out[head:, x0:x0 + w1] = tile
+            cv2.putText(out, "no picture", (x0 + int(cam_w * 0.3), head + cam_h // 2), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5 * u, DIM, 1, cv2.LINE_AA)
+        rx, ry = x0 + cam_w + int(6 * u) + gut, head + (cam_h - rows_h) // 2
+        if img is not None:
+            im = cv2.resize(img, (rows_w, rows_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+            lo, hi = np.percentile(im, 1), np.percentile(im, 99.5)         # stretch: the dim levels read on screen
+            out[ry:ry + rows_h, rx:rx + rows_w] = np.clip((im - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
+            rh = rows_h / 4.0
+            for r, nm in enumerate(row_names(lens, pat or "A")):
+                cv2.putText(out, nm, (rx - gut, int(ry + (r + 0.5) * rh + 5 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * u,
+                            (200, 170, 90), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(out, "screen not found", (rx, head + cam_h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * u, DIM, 1,
+                        cv2.LINE_AA)
         c = DIM if v is None else COL["ok"] if v <= limit else COL["high"] if v < 200 else COL["flat"]
         txt = f"{lens} lens" + (f"  pattern {pat}" if pat else "") + f"  crosstalk {_xt(v)}"
-        cv2.putText(out, txt, (x0 + 6, head - int(4 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * u, c,
-                    max(1, int(u)), cv2.LINE_AA)
+        cv2.putText(out, txt, (x0 + 4, head - int(6 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * u, c, max(1, int(u)),
+                    cv2.LINE_AA)
         if refl:
-            cv2.putText(out, "reflection on black row", (x0 + int(w1 * 0.62), head - int(4 * u)),
+            cv2.putText(out, "reflection on black row", (x0 + int(w1 * 0.6), head - int(6 * u)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45 * u, CUE, 1, cv2.LINE_AA)
     return out
 
@@ -338,7 +370,7 @@ def layout(screen_rect):
     (tx0, ty0, tx1, ty1), (bx0, by0, bx1, by1) = bands()
     sw = min((tx1 - tx0) * 0.86, (ty1 - ty0) * 0.62 * STRIP_W / STRIP_H)            # at most ~62 % of the band's height
     sh = sw * STRIP_H / STRIP_W
-    per_w = 0.49 * ((ROWS_Y1 - ROWS_Y0) / float(ROWS_X1 - ROWS_X0) + 0.035)   # lens-views height per px of width
+    per_w = 0.49 * (0.48 * 9 / 16 + 22 / 600.0)                               # lens-views height per px of width
     lw = min((bx1 - bx0) * 0.9, (by1 - by0) * 0.9 / per_w)
     lh = lw * per_w
     return {"strip": (int(X + ((tx0 + tx1) / 2 - sw / 2) * sx), int(Y + ((ty0 + ty1) / 2 - sh / 2) * sy), int(sw * sx)),
