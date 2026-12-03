@@ -38,7 +38,7 @@
  *    stays NULL and fenceValue is a plain monotonic counter. From spec v20 a
  *    caller that chains XrWeaveOutputSyncDXR gets a per-frame release sync_file
  *    instead, and the reply no longer waits for the weave; the engine then
- *    keeps up to `debug.dxr.weave_frames` (default 2) such frames in flight,
+ *    keeps up to `debug.dxr.weave_frames` (default 1) such frames in flight,
  *    one command-buffer / fence / semaphore slot each (see "sync_file weave").
  *  - Window geometry: Android has no HWND, and a SurfaceView's on-screen
  *    position is known only to the app (a pure MOVE raises no resize, so nothing
@@ -909,15 +909,18 @@ weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const
  * DP instance from the plug-in's Vulkan factory.
  */
 /*!
- * `debug.dxr.weave_frames` (1..COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES, default 2):
+ * `debug.dxr.weave_frames` (1..COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES, default 1):
  * how many v20 submits the engine may have on the GPU at once, i.e. how far
- * ahead of the GPU the caller's submit thread may run. 1 is the pre-ring
- * behaviour: every v20 submit CPU-waits the previous weave before recording,
- * which holds the caller's thread for about one GPU frame whenever the GPU is
- * the bottleneck. 2 matches the depth the per-session Android render path
- * already runs the display processor at (#663 deferred fence wait). Read once
- * per process at engine bring-up; only callers that chain the v20 release
- * fence ever have more than one frame pending.
+ * ahead of the GPU the caller's submit thread may run. 1 (the default): every
+ * v20 submit CPU-waits the previous weave before recording, which holds the
+ * caller's thread for about one GPU frame whenever the GPU is the bottleneck.
+ * 2 (opt-in) removes that wait but puts a frame of content latency between the
+ * caller's render and scan-out, and gains no frame rate when the GPU is the
+ * bottleneck, so it only pays off for a caller limited by the submit wait
+ * itself. Pair it with v21 present feedback so the weave's scan-out target
+ * follows the extra frame. Read once per process at engine bring-up; only
+ * callers that chain the v20 release fence ever have more than one frame
+ * pending.
  */
 static uint32_t
 weave_frames_wanted(void)
@@ -925,7 +928,7 @@ weave_frames_wanted(void)
 	static int cached = -1; // benign race: every reader computes the same value
 	if (cached < 0) {
 		char value[PROP_VALUE_MAX] = {0};
-		int n = 2;
+		int n = 1;
 		if (__system_property_get("debug.dxr.weave_frames", value) > 0) {
 			const long v = strtol(value, NULL, 10);
 			if (v >= 1 && v <= COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES) {
