@@ -2617,9 +2617,12 @@ rectifier_create(const struct scam_camera *cam)
 	}
 	U_LOG_W(
 	    "stereo camera %llu: rectifier ready (CPU) — f %.2f px, principal point (%.2f, %.2f), baseline %.2f mm, "
-	    "valid-region zoom x%.4f, %u/%u valid taps, built in %.1f ms",
+	    "valid-region zoom x%.4f, %u/%u valid taps, remap %s (grid max err %.3f px) + UV %s (%.3f px), built in "
+	    "%.1f ms",
 	    (unsigned long long)cam->camera_id, r->geo.f, r->geo.cx, r->geo.cy, r->geo.baseline, r->geo.crop_scale,
-	    r->lut[0].valid, r->lut[0].width * r->lut[0].height, (double)(os_monotonic_get_ns() - t0) * 1e-6);
+	    r->lut[0].valid, r->lut[0].width * r->lut[0].height, u_stereo_rectify_lut_path(&r->lut[0]),
+	    r->lut[0].grid_max_err, u_stereo_rectify_lut_path(&r->lut[1]), r->lut[1].grid_max_err,
+	    (double)(os_monotonic_get_ns() - t0) * 1e-6);
 	return r;
 }
 
@@ -3410,11 +3413,19 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const uint64_t d_copies = cam->rstat.copies - cam->rstat_last.copies;
 	const uint64_t d_copy_ns = cam->rstat.copy_ns - cam->rstat_last.copy_ns;
 	if (d_frames > 0 && (d_rc > 0 || d_gated > 0 || d_copies > 0)) {
+		// The remap path (lut/gridN, scalar/neon) per plane, so a device take
+		// can tell which kernel the ms figure belongs to.
+		const char *path_y = "none", *path_uv = "none";
+		if (cam->rect != NULL) {
+			path_y = cam->rect->passthrough ? "passthrough" : u_stereo_rectify_lut_path(&cam->rect->lut[0]);
+			path_uv =
+			    cam->rect->passthrough ? "passthrough" : u_stereo_rectify_lut_path(&cam->rect->lut[1]);
+		}
 		U_LOG_W(
-		    "stereo camera %llu: rectify %.2f ms x %.1f/s, gated %.1f/s, direct %.1f/s; copy %.2f ms x %.1f/s; "
-		    "source %.1f/s, %u started",
+		    "stereo camera %llu: rectify %.2f ms x %.1f/s [%s, uv %s], gated %.1f/s, direct %.1f/s; "
+		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started",
 		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
-		    (double)d_rc / secs, (double)d_gated / secs, (double)d_direct / secs,
+		    (double)d_rc / secs, path_y, path_uv, (double)d_gated / secs, (double)d_direct / secs,
 		    d_copies > 0 ? (double)d_copy_ns / (double)d_copies * 1e-6 : 0.0, (double)d_copies / secs,
 		    (double)d_frames / secs, cam->started_count);
 	}
