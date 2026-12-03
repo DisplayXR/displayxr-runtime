@@ -2172,6 +2172,11 @@ link_share_wait_frame(struct ipc_server_stereo_camera *m,
 	}
 	uint32_t w = g_platform.share_link_convert(g_platform.ctx, src->import, &frame, out, &cam->app.frame);
 	cam->app.frame.valid = w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK ? 1u : 0u;
+	if (w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK) {
+		// Each ring import counts its frames from 1, and the streams drop a
+		// sequence at or below the last one taken: number them per link instead.
+		out->sequence = src->last_seq;
+	}
 	return w;
 }
 
