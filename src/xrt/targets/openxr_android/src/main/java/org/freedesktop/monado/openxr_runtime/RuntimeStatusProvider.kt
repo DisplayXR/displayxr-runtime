@@ -213,7 +213,7 @@ class RuntimeStatusProvider : ContentProvider() {
                             put("display_3d", e.display3d)
                             put("tracking", when (e.tracking) { 1 -> true; 0 -> false; else -> JSONObject.NULL })
                             put("visible", e.visible)
-                            put("age_ms", nowElapsed - e.updatedElapsedMs)
+                            put("age_ms", nowElapsed - e.updatedMs)
                         })
                     }
                 },

@@ -16,16 +16,22 @@ import android.os.SystemClock
 import android.util.Log
 
 /**
- * Holds what every running OpenXR session last reported (ISessionRegistry). Read by the
- * runtime's status provider through [current] in the same (main) process.
+ * The registry's bookkeeping, free of Android so it can be unit-tested.
  *
- * Nothing here is trusted beyond "the calling uid says so": the package is resolved from
- * the calling uid, so an app can only describe its own sessions.
+ * The service is exported (every app binds it), so the table is BOUNDED: at most
+ * [perUidCap] sessions per calling uid and [globalCap] in total. A report beyond either cap
+ * evicts the oldest entry (by update time) of that uid, or globally. A misbehaving app can
+ * churn its own entries but cannot grow the runtime's main process or bloat the status JSON.
+ *
+ * @param T the per-process token type (an IBinder in production).
  */
-class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
+class SessionTable<T : Any>(val perUidCap: Int = PER_UID_CAP, val globalCap: Int = GLOBAL_CAP) {
 
-    data class Entry(
+    data class Entry<T>(
+        val token: T,
+        val uid: Int,
         val pkg: String,
+        /** Reported by the caller (a oneway call carries no calling pid): display only. */
         val pid: Int,
         val sessionKey: Int,
         val deployment: Int,
@@ -33,14 +39,75 @@ class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
         val display3d: Boolean,
         val tracking: Int,
         val visible: Boolean,
-        /** SystemClock.elapsedRealtime() of the last report. */
-        val updatedElapsedMs: Long,
+        /** Monotonic ms of the last report. */
+        val updatedMs: Long,
     )
 
-    private val lock = Any()
+    private val entries = LinkedHashMap<Pair<T, Int>, Entry<T>>()
 
-    /** Keyed by (process token, session key). */
-    private val entries = HashMap<Pair<IBinder, Int>, Entry>()
+    /**
+     * Upsert [e]. Returns the tokens that no longer own any entry because of evictions, so the
+     * caller can drop its death links for them.
+     */
+    fun put(e: Entry<T>): Set<T> {
+        val key = e.token to e.sessionKey
+        entries[key] = e
+        val evicted = ArrayList<Entry<T>>()
+        while (entries.values.count { it.uid == e.uid } > perUidCap) {
+            val oldest = entries.values.filter { it.uid == e.uid && (it.token to it.sessionKey) != key }
+                .minByOrNull { it.updatedMs } ?: break
+            entries.remove(oldest.token to oldest.sessionKey)
+            evicted += oldest
+        }
+        while (entries.size > globalCap) {
+            val oldest = entries.values.filter { (it.token to it.sessionKey) != key }
+                .minByOrNull { it.updatedMs } ?: break
+            entries.remove(oldest.token to oldest.sessionKey)
+            evicted += oldest
+        }
+        return orphaned(evicted.map { it.token })
+    }
+
+    /** Remove one session. Returns the token if it now owns nothing. */
+    fun remove(token: T, sessionKey: Int): Set<T> {
+        entries.remove(token to sessionKey) ?: return emptySet()
+        return orphaned(listOf(token))
+    }
+
+    /** Remove every session of [token] (its process died). Returns how many went. */
+    fun removeToken(token: T): Int {
+        val before = entries.size
+        entries.keys.removeAll { it.first == token }
+        return before - entries.size
+    }
+
+    fun snapshot(): List<Entry<T>> = entries.values.sortedBy { it.updatedMs }
+
+    val size: Int
+        get() = entries.size
+
+    private fun orphaned(tokens: List<T>): Set<T> =
+        tokens.toSet().filterTo(HashSet()) { t -> entries.keys.none { it.first == t } }
+
+    companion object {
+        /** More than any app needs: one OpenXR session per process, a few processes per app. */
+        const val PER_UID_CAP = 8
+        const val GLOBAL_CAP = 64
+    }
+}
+
+/**
+ * Holds what every running OpenXR session last reported (ISessionRegistry). Read by the
+ * runtime's status provider through [current] in the same (main) process.
+ *
+ * Nothing here is trusted beyond "the calling uid says so": the package is resolved from
+ * the calling uid, so an app can describe only its own sessions, and only up to
+ * [SessionTable.PER_UID_CAP] of them.
+ */
+class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
+
+    private val lock = Any()
+    private val table = SessionTable<IBinder>()
 
     /** Process tokens we are linked to, so each gets one death recipient. */
     private val linked = HashMap<IBinder, IBinder.DeathRecipient>()
@@ -57,50 +124,51 @@ class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
         visible: Boolean,
     ) {
         if (processToken == null) return
-        val pkg = resolveCallerPackage(claimedPackage)
+        val uid = Binder.getCallingUid()
+        val pkg = resolveCallerPackage(uid, claimedPackage)
         synchronized(lock) {
             if (!linked.containsKey(processToken)) {
                 val dr = IBinder.DeathRecipient { dropProcess(processToken) }
                 try {
                     processToken.linkToDeath(dr, 0)
                 } catch (e: Exception) {
-                    // Already dead: nothing to record.
-                    return
+                    return // already dead: nothing to record
                 }
                 linked[processToken] = dr
             }
-            entries[processToken to sessionKey] =
-                Entry(
-                    pkg,
-                    pid,
-                    sessionKey,
-                    deployment,
-                    modeIndex,
-                    display3d,
-                    tracking.coerceIn(-1, 1),
-                    visible,
-                    SystemClock.elapsedRealtime(),
+            val orphans =
+                table.put(
+                    SessionTable.Entry(
+                        processToken,
+                        uid,
+                        pkg,
+                        pid,
+                        sessionKey,
+                        deployment,
+                        modeIndex,
+                        display3d,
+                        tracking.coerceIn(-1, 1),
+                        visible,
+                        SystemClock.elapsedRealtime(),
+                    )
                 )
+            orphans.forEach { unlinkLocked(it) }
         }
     }
 
     override fun end(processToken: IBinder?, sessionKey: Int) {
         if (processToken == null) return
-        synchronized(lock) {
-            entries.remove(processToken to sessionKey)
-            if (entries.keys.none { it.first == processToken }) unlinkLocked(processToken)
-        }
+        synchronized(lock) { table.remove(processToken, sessionKey).forEach { unlinkLocked(it) } }
     }
 
     /** Snapshot for the status provider, oldest session first. */
-    fun snapshot(): List<Entry> = synchronized(lock) { entries.values.sortedBy { it.updatedElapsedMs } }
+    fun snapshot(): List<SessionTable.Entry<IBinder>> = synchronized(lock) { table.snapshot() }
 
     private fun dropProcess(token: IBinder) {
         synchronized(lock) {
-            val before = entries.size
-            entries.keys.removeAll { it.first == token }
+            val n = table.removeToken(token)
             linked.remove(token)
-            Log.i(TAG, "reporter process died: dropped ${before - entries.size} session(s)")
+            Log.i(TAG, "reporter process died: dropped $n session(s)")
         }
     }
 
@@ -111,8 +179,7 @@ class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
         } catch (_: Exception) {}
     }
 
-    private fun resolveCallerPackage(claimed: String?): String {
-        val uid = Binder.getCallingUid()
+    private fun resolveCallerPackage(uid: Int, claimed: String?): String {
         val owned = context.packageManager.getPackagesForUid(uid)
         if (owned != null && owned.isNotEmpty()) {
             return if (claimed != null && owned.contains(claimed)) claimed else owned[0]

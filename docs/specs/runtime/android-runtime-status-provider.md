@@ -79,7 +79,8 @@ on Refresh.
 
 ### Home's facts from `sessions`
 
-- **3D on** = a session with `visible` and `display_3d`.
+- **3D on** = a session with `visible` and `display_3d`, preferring the foreground app's
+  session (see *Trust* below).
 - **Sees you** = that session's `tracking` is `true`. `null` means "not known yet".
 - With no visible session, both are "not known yet", and the headline never says 3D is on.
 
@@ -147,3 +148,13 @@ main process, through the oneway `ISessionRegistry`:
 - **Trust:** the registry takes the package from the calling uid, so an app can describe
   only its own sessions. The data leaves the runtime only through this provider, to the
   DXR Dashboard.
+  - The values come from the runtime's own OpenXR code running in the app's process, not
+    from app code. But an app could call the exported service directly and claim
+    `visible`/`display_3d`/`tracking` for itself, so Home's facts are only as honest as the
+    app. Home therefore prefers the session whose package is the current foreground app,
+    so a background app cannot hold "3D on".
+  - `pid` is reported by the caller (oneway calls carry no calling pid). It is for display
+    only; the dashboard never acts on it (no kill by pid).
+- **Bounded:** the service is exported, so the table is capped at 8 sessions per calling
+  uid and 64 in total, evicting the oldest (`SessionTable`, unit-tested). A misbehaving app
+  can churn its own entries but cannot grow the runtime's main process or bloat this JSON.
