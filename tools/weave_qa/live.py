@@ -177,8 +177,12 @@ def _reflected(r):
 
 
 def _small_frame(im, sub=4):
-    """Newest camera frame, subsampled on the GPU, as host BGR (for the guide's lens views)."""
-    small = im[::sub, ::sub].get()
+    """Newest camera frame shrunk on the GPU (each output pixel the mean of a sub x sub block, so
+    the preview is as sharp as the camera; keeping every sub-th pixel aliased and looked blurry),
+    as host BGR (for the guide's lens views)."""
+    h, w = (im.shape[0] // sub) * sub, (im.shape[1] // sub) * sub
+    blk = im[:h, :w].reshape(h // sub, sub, w // sub, sub, -1).astype(gpu_frames._cp.float32)
+    small = (blk.mean(axis=(1, 3)) + 0.5).astype(gpu_frames._cp.uint8).get()
     if gpu_frames._bgr() == 0:                  # nvJPEG gives RGB
         small = small[:, :, ::-1]
     return np.ascontiguousarray(small)

@@ -654,7 +654,8 @@ def add_guide_args(ap):
     """The live guide's options (shared with weave_qa.py). All off unless --guide."""
     ap.add_argument("--guide", action="store_true",
                     help="show the guide over the QA app (coverage grid, crosstalk, lens views) and speak cues")
-    ap.add_argument("--target-cm", type=float, default=50.0, help="guide: distance to sweep at (camera to screen)")
+    ap.add_argument("--target-cm", type=float, default=45.0,
+                    help="guide: distance to sweep at (camera to screen; the SpatialLabs Eyes focus best at ~40-50 cm)")
     ap.add_argument("--tolerance-cm", type=float, default=5.0, help="guide: how far off the target distance may be")
     ap.add_argument("--guide-rows", choices=["target", "all"], default="target",
                     help="guide: fill only the target distance rows, or every row (closer and further too)")
