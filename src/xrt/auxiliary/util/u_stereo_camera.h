@@ -108,6 +108,60 @@ u_stereo_camera_decimator_init(struct u_stereo_camera_decimator *d, float max_ra
 bool
 u_stereo_camera_decimator_accept(struct u_stereo_camera_decimator *d, int64_t t_ns);
 
+/*!
+ * Would @ref u_stereo_camera_decimator_accept return true for @p t_ns right
+ * now? Changes nothing (it runs accept on a copy, so the answer is accept's
+ * by construction): the camera thread asks it BEFORE rectifying a frame (is
+ * any RECTIFIED stream due?), and the accept that follows, on the same state
+ * and timestamp, returns the same answer.
+ */
+bool
+u_stereo_camera_decimator_would_accept(const struct u_stereo_camera_decimator *d, int64_t t_ns);
+
+
+/*
+ *
+ * Rectify plan: should a source frame be rectified at all, and may it be
+ * rectified straight into one stream's ring slot? Pure decision, so the
+ * camera thread's gate is unit-tested (tests_stereo_camera).
+ *
+ */
+
+//! One started RECTIFIED stream of the camera, as the plan sees it.
+struct u_stereo_camera_rectify_want
+{
+	bool due;        //!< it will take THIS frame (visible, servable, its decimator would accept)
+	uint32_t format; //!< the stream's format (xrt_stereo_camera_format values)
+	uint32_t width;  //!< the stream's SBS width
+	uint32_t height; //!< the stream's height
+};
+
+struct u_stereo_camera_rectify_plan
+{
+	bool rectify;       //!< run the rectifier on this frame for the streams
+	uint32_t due_count; //!< wants with @ref u_stereo_camera_rectify_want::due
+	int32_t direct;     //!< the want to rectify straight into, -1 = none (rectify into the scratch buffer)
+};
+
+/*!
+ * @p gate false = today's rule: rectify whenever any RECTIFIED stream is
+ * started. @p gate true: only when at least one is due on this frame.
+ * @p direct: when exactly one want is due and its format and size equal the
+ * rectifier's output (@p src_format, @p src_width x @p src_height: the
+ * rectifier keeps the source's format and size), the plan names it, so its
+ * ring slot can be the rectifier's destination and the per-stream copy goes.
+ * Several due wants, a scaled stream or another format keep the copy.
+ */
+void
+u_stereo_camera_rectify_plan_make(const struct u_stereo_camera_rectify_want *wants,
+                                  uint32_t count,
+                                  uint32_t src_format,
+                                  uint32_t src_width,
+                                  uint32_t src_height,
+                                  bool gate,
+                                  bool direct,
+                                  struct u_stereo_camera_rectify_plan *out);
+
 
 /*
  *
