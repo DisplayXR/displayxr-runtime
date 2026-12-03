@@ -642,7 +642,7 @@ displayxr-cli workspace reset <id>                        # back to the default 
 displayxr-cli workspace set <id> --no-hotkey              # no hotkey; launch from the tray or 'workspace launch'
 ```
 
-or use the DisplayXR Dashboard (*Components* → workspace controller → *Launch*). A running
+or use the DXR Dashboard (*Components* → workspace controller → *Launch*). A running
 service applies the change immediately. The workspace controller itself (e.g. the
 DisplayXR Shell) claims its own toggle chord only while it is running. Spec:
 `docs/specs/runtime/workspace-controller-registration.md` §*Launch settings*.
