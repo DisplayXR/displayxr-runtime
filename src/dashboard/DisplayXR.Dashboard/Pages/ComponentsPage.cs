@@ -1339,8 +1339,7 @@ public sealed class ComponentsPage : Page
         var col = U.VStack(8, U.Text("Works together with", "group"));
         foreach (var p in i.Prerequisites)
         {
-            var row = U.Flow(10, 4, U.Text(p.Name, "value"),
-                             U.Chip(p.Met ? "Ready" : p.Installable ? "Included" : "Get it first", p.Met ? Level.Ok : Level.Info));
+            var row = U.Flow(10, 4, U.Text(p.Name, "value"), U.Chip(p.Chip.Text, p.Chip.Level));
             var block = U.VStack(4, row, U.Wrapped(p.NextStep, "soft"));
             if (!p.Met && !p.Installable && SafeUrl.TryHttps(p.InfoUrl, out var u))
             {

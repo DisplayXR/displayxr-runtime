@@ -81,7 +81,9 @@ stops. It does not install `X` itself (the caller is doing that), and it is not 
   when they already satisfy the floor.
 - **External prerequisites of `X`** (`requires` kind `external`). Detected with the catalog's
   rules and reported as present or missing. One that carries its own installer asset is
-  installed when it is absent, and never to upgrade one that is present.
+  installed when it is absent. A present one is left alone, unless the entry's `replace`
+  rule says the copy is an edition the catalog replaces (§ Replacing an existing
+  prerequisite): then its installer runs too, before `X`.
 - **Hardware items.** Any other item whose `detect` rules match this machine with **high**
   confidence (§ Detection) is installed if missing. It is also brought to the catalog's
   version when the runtime is being installed or upgraded in the same pass, because the
@@ -230,8 +232,8 @@ Already downloaded: 12.0 MB, still to fetch: 35.7 MB
 | `actions[].current` | installed at exactly the catalog's version |
 | `actions[].hash_match` | present when a receipt exists for the installed version: whether the installed asset's SHA-256 equals the catalog's |
 | `actions[].download` | bytes still to fetch for this action; `0` when nothing is downloaded |
-| `actions[].kind` | `item`, or `external` for a prerequisite's own installer |
-| `prerequisites[]` | every external prerequisite, met or not, and whether it carries an installer |
+| `actions[].kind` | `item`, or `external` for a prerequisite's own installer. An external action that replaces a present copy has `state` `too_old`, `action` `upgrade`, `installed` = the copy's version, and its `reason` says so |
+| `prerequisites[]` | every external prerequisite, met or not, whether it carries an installer, `replaceable` and `action` (as in `list`, below) |
 
 **The action objects are flat, and `component` is their first key.** Deployed installers scan
 this output with a string search, from `"component":"` to the first `}`, and read `state`,
@@ -282,10 +284,12 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `research`, `badge` | `research` is the catalog's flag (`false` when absent); a research item also carries `badge`: `"Research preview (non-commercial)"`, and its `detected` is always `none` |
 | `detected` | `high`, `low` or `none`: the best confidence among the item's detect rules that match this machine. `evidence` says what matched |
 | `size` | bytes of the item's own asset |
-| `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its unmet external prerequisites, minus what the download cache holds. `0` when nothing would be installed, **and** when everything is already in the cache. The runtime and other required items are not included; they have rows of their own |
-| `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus its unmet external prerequisites' assets). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
+| `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its external prerequisites that are absent or replaced (`action` `install` / `update`), minus what the download cache holds. `0` when nothing would be installed, **and** when everything is already in the cache. The runtime and other required items are not included; they have rows of their own |
+| `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus the assets of its external prerequisites that are absent or replaced). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
-| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `info_url` |
+| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url` |
+| `prerequisites[].replaceable` | the copy on this machine is an edition the catalog replaces (§ Replacing an existing prerequisite), whether or not this install would do it |
+| `prerequisites[].action` | what `install <id>` does with it: `install` (absent; its installer runs before the item's), `update` (present and replaceable; its installer runs before the item's), `keep` (present and replaceable, kept by `KeepExistingPrerequisites`), `none` (present and kept, no installer of its own, or the item is current so nothing is installed). An engine from before this field sends none; read it as `none` |
 
 `compatible` is judged the way `install` judges it, so by default a runtime that is too old
 for the item is not a reason: `install` would upgrade it. With `--no-runtime` or
@@ -419,6 +423,50 @@ schema-1 result, exit 40.
 
 Detect rules for an external prerequisite are the catalog's `detect` kinds (§ Detection); the
 prerequisite is met when any rule matches.
+
+### Replacing an existing prerequisite
+
+ADR-064 §6 Amendment 1. A met prerequisite is left as it is, with one exception: the entry
+carries a `replace` rule (component-catalog.md § Requires) and **all** of these hold:
+
+1. it carries an asset for `windows-x64` that passes the trust rules (a replace whose asset
+   is refused is dropped: the copy that is there stays, and nothing is reported missing);
+2. the item that requires it is being installed or updated in this plan (`install`,
+   `install --default`, `ensure-for`). A `list` of an item that is current reports the copy
+   `replaceable` with `action` `none` and plans nothing; the catalog never reaches for a
+   prerequisite on its own;
+3. the installed version, read from the asset's `installed.path`, is readable and **not
+   newer** than the asset's `version` (numeric `X.Y.Z` compare, anything after `-` or `+`
+   ignored). Equal is replaced: an internal and a public build can share a number;
+4. one `replace.when` group holds in full. A condition that cannot be read (a key, a value,
+   a directory) never holds, so a copy nobody can identify is never replaced;
+5. the machine has not opted out (below).
+
+The step then runs the asset's installer over the copy, before the item's, and is counted
+in `download`, `install_size` and the plan's totals like an absent one. The text plan prints
+`<name>: <installed> is an edition the catalog replaces -> update to <version>`.
+
+**Opt-out: `HKLM\SOFTWARE\DisplayXR\Catalog\KeepExistingPrerequisites`** (DWORD, non-zero).
+For a test machine that runs another edition on purpose (for example the internal build with
+the research opt-in, below). With it set nothing present is replaced: `list` and `plan`
+report the prerequisite with `action` `keep`, and the text plan says
+`(an edition the catalog would replace; kept as it is by this machine's setting)`. It lives
+on the key that holds the install receipts (one subkey per item), as a value, so it is never
+read as a receipt. Windows only: there is no POSIX engine yet (ADR-064 step 5).
+
+**The research opt-in is not touched.** `displayxr-cli conv research on` (the
+`AllowResearchOnly` value, conversion-provider-discovery.md §3.1) is not read or changed by
+the replacement. After the public build replaces an internal one, the conversion rows it
+offers are commercial, so the opt-in simply no longer matters for them; it keeps applying to
+whatever else is research-only.
+
+The one catalog entry that uses it today is the leia-conversion item's prerequisite
+(component-catalog.md § Generating it): an `Edition` value of `internal`, or no
+`Edition`, no licensing library in the install directory and no `-leia` in `Version`, is
+replaced; `Edition` `leia` (the public build) or any other value (a vendor-licensed edition)
+is not, nor is a public build from before `Edition` existed (its `Version` reads like
+`0.5.1-v0.5.1-leia1-DEV+214.4278742`). Without that last condition such a copy, at the
+catalog's own number, would be reinstalled on every install or update of the item.
 
 ## Downloads
 

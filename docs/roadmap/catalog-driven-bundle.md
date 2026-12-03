@@ -63,7 +63,9 @@ so neither the marker nor half a word lands on a third line that the box does no
 - The description box says why an item is ticked, and names an external prerequisite that was
   not found and that DisplayXR does not install (for example the NeurD runtime for the Leia
   conversion provider). A prerequisite that carries its own installer in the catalog is
-  installed by `dxr-get` before the item, and its size is in the row's download size.
+  installed by `dxr-get` before the item, and its size is in the row's download size. One
+  that is present in an edition the catalog replaces (`action: "update"`, ADR-064 §6
+  Amendment 1) is named too: "<name> will be updated to the commercial build."
 
 ### No connection
 
@@ -144,6 +146,7 @@ What the page takes from each `list` row, unchanged:
 | `installed` (a version) | already installed ⇒ ticked: with `state` `outdated` / `rebuilt` the row is pre-ticked; at the catalog version it is shown ticked and greyed |
 | `download` | the size on the row and in the total: what `install <id>` would still fetch, prerequisite installers included, the download cache deducted. `0` reads "already downloaded" |
 | `prerequisites[]` with `met: false` and no installer of its own | named in the description box as needed and not found |
+| `prerequisites[]` with `action: "update"` | named in the description box: "<name> will be updated to the commercial build." |
 | `summary`, `aliases` | the description, and the names `/COMPONENTS=` accepts |
 
 `--assume-runtime` is what makes the answers right before anything is installed: `dxr-get`

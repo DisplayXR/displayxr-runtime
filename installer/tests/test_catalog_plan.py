@@ -271,6 +271,21 @@ class ShimTests(unittest.TestCase):
                                             {"name": "B", "met": False, "installable": True}]
         self.assertNotIn("Also needs", self.items(self.run_shim(lst))["leia-conversion"]["desc"])
 
+    def test_a_prerequisite_the_catalog_replaces_is_named(self):
+        # ADR-064 section 6 Amendment 1: dxr-get says `action: update` for a present copy
+        # that is an edition the catalog replaces with its own build as the item installs.
+        lst = copy.deepcopy(LIST)
+        lst["items"][3]["prerequisites"] = [{"name": "Leia conversion runtime", "met": True, "installable": True,
+                                             "replaceable": True, "action": "update"}]
+        desc = self.items(self.run_shim(lst))["leia-conversion"]["desc"]
+        self.assertIn("Leia conversion runtime will be updated to the commercial build.", desc)
+        self.assertNotIn("Also needs", desc)
+        # Kept by the machine's setting, or an engine without `action`: not named.
+        for q in ({"name": "Leia conversion runtime", "met": True, "installable": True, "action": "keep"},
+                  {"name": "Leia conversion runtime", "met": True, "installable": True}):
+            lst["items"][3]["prerequisites"] = [q]
+            self.assertNotIn("will be updated", self.items(self.run_shim(lst))["leia-conversion"]["desc"])
+
     # ---- /COMPONENTS= -----------------------------------------------------------
     def test_explicit_selection_by_alias_replaces_the_default(self):
         ini = self.run_shim(Select="leia_conversion")

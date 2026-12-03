@@ -62,6 +62,29 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Prerequisite_ThatTheCatalogReplaces_ReadsUpdate()
+    {
+        // ADR-064 §6 Amendment 1: an internal edition on this machine is updated with the item.
+        var json = PrereqRow("280042960").Replace("\"met\":false,\"installable\":true}",
+                                                  "\"met\":true,\"installable\":true,\"replaceable\":true,\"action\":\"update\"}");
+        Assert.True(CatalogList.TryParse(json, out var list));
+        var p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+        Assert.True(p.WillUpdate);
+        Assert.Equal(("Update", Level.Info), p.Chip);
+        Assert.Equal("Will be updated to the commercial build.", p.NextStep);
+
+        // Kept by this machine's setting, or no `action` at all (an older engine): present and ready.
+        foreach (var other in new[] { ",\"action\":\"keep\"}", "}" })
+        {
+            Assert.True(CatalogList.TryParse(json.Replace(",\"action\":\"update\"}", other), out list));
+            p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+            Assert.False(p.WillUpdate);
+            Assert.Equal(("Ready", Level.Ok), p.Chip);
+            Assert.Equal("Ready on this machine.", p.NextStep);
+        }
+    }
+
+    [Fact]
     public void Schema2_ReadsEveryFieldThePageShows()
     {
         var list = Parse("catalog-list-v2.json");

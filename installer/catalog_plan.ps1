@@ -253,10 +253,16 @@ foreach ($r in @($rows)) {
     }
 
     # External prerequisites DisplayXR does not install, and that are not there.
+    # And those present in an edition the catalog replaces with its own build as
+    # this item installs (`action` update, ADR-064 section 6 Amendment 1).
     $unmet = @()
+    $updates = @()
     foreach ($q in @(Get-Prop $r 'prerequisites')) {
         if ($null -ne $q -and (Get-Prop $q 'met') -eq $false -and (Get-Prop $q 'installable') -ne $true) {
             $unmet += [string](Get-Prop $q 'name')
+        }
+        if ($null -ne $q -and ([string](Get-Prop $q 'action')) -eq 'update') {
+            $updates += (Clean ([string](Get-Prop $q 'name')) 60)
         }
     }
 
@@ -315,6 +321,7 @@ foreach ($r in @($rows)) {
     elseif ($status -eq 'current') { $desc = "Already installed; nothing is downloaded. $desc" }
     else {
         if ($unmet.Count -gt 0) { $desc = "Also needs, and does not install: $($unmet -join ', ') (not found). $desc" }
+        if ($updates.Count -gt 0) { $desc = "$($updates -join ', ') will be updated to the commercial build. $desc" }
         if ($detected) { $desc = "Matching hardware was detected. $desc" }
         elseif ($recommended) { $desc = "Recommended. $desc" }
         # The badge first. Installing the builder builds nothing and downloads no model.
