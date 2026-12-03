@@ -297,6 +297,7 @@ struct dxr_prereq
 	enum dxr_prereq_action action;
 	char info_url[512];
 	char evidence[256];
+	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
 };
 
 enum dxr_plan_mode

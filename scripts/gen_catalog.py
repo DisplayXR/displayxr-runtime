@@ -529,7 +529,9 @@ REPLACE_KEYS = {
     "registry_sz_lacks": ("key", "value", "substring"),
     "registry_value_absent": ("key", "value"),
     "file_absent_in_registry_dir": ("key", "value", "file"),
+    "registry_sz_below": ("key", "value", "below"),
 }
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 FLOOR_RE = re.compile(r"^>=\s*(\d+\.\d+\.\d+)$")
 HKLM_RE = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)\\.+", re.I)
 
@@ -1036,9 +1038,13 @@ V2_ITEMS = {
         # It is installed only on a machine with NO LeiaSR runtime at all: a 1.39+ runtime
         # (InstalledVersion), the runtime's Add/Remove Programs entry, or any SR platform
         # (the Dimenco key every install writes) counts as present, and this entry carries
-        # no `replace`. Upgrading an older runtime in place (David, 2026-12-03: allowed,
-        # after a warning and a backup of the display maker's settings) needs dxr-get
-        # support that does not exist yet; until it does, present copies are left alone.
+        # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
+        # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
+        # install-time settings across its uninstall-before-install (Leia ST-6025: the
+        # SpatialLabs variant, skin, notifications, server address). Until the manifest
+        # offers that build, present copies are left alone. To switch it on, set
+        # `replace_from_asset` to the first such version: the rule is then emitted only
+        # while the listed asset is that build or newer.
         # `dxr-get` compares A.B.C only (it stops at '+'), so the floor has no build number.
         "external": [
             {
@@ -1071,6 +1077,22 @@ V2_ITEMS = {
                      "note": "an earlier LeiaSR runtime, for example one the display maker installed; "
                              "left as it is"},
                 ],
+                "replace_from_asset": None,  # None = off; "1.39.X" = the ST-6025 build
+                # Older than what the catalog lists (the version as Add/Remove Programs
+                # records it on every release, 1.34.x included). Never a downgrade:
+                # dxr-get's guard reads `version_from` and keeps anything not older.
+                "replace": {
+                    "notice": ("This updates the LeiaSR runtime on this computer to the version "
+                               "DisplayXR uses. Your display's settings are kept. To go back to "
+                               "your display maker's version, reinstall it from the display maker."),
+                    "version_from": [
+                        "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+                        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform\\DisplayVersion",
+                    ],
+                    "when": [[{"kind": "registry_sz_below",
+                               "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                               "value": "DisplayVersion", "below": "@asset"}]],
+                },
                 "info_url": "https://github.com/LeiaInc/LeiaSR-Runtime",
             },
         ],
@@ -1477,9 +1499,16 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             requires.append({"kind": "runtime", "version": floor})
         for ext in json.loads(json.dumps(meta.get("external", []))):  # deep copy
             ext.pop("asset_source", None)  # generator-only
+            gate = ext.pop("replace_from_asset", "always")  # generator-only, see LeiaSR below
             win = (external_assets or {}).get(ext["name"])
             if win:
                 ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
+                if "replace" in ext and not replace_enabled(gate, win["version"]):
+                    ext.pop("replace")  # switched off, or the asset predates the build it waits for
+                for group in (ext.get("replace") or {}).get("when", []):
+                    for cond in group:
+                        if cond.get("below") == "@asset":
+                            cond["below"] = win["version"]  # "older than what the catalog ships"
             else:
                 ext.pop("replace", None)  # nothing to replace with: declared and detected only
             requires.append(ext)
@@ -1534,6 +1563,22 @@ def _detect_problems(where, rules):
     return out
 
 
+def replace_enabled(gate, asset_version):
+    """An external prerequisite's generator-only `replace_from_asset`: "always" (the
+    default) emits its `replace` rule; None keeps it switched off; an A.B.C version emits it
+    only once the resolved asset is at least that version (the first build that is safe to
+    upgrade with)."""
+    if gate == "always":
+        return True
+    if gate is None or not VERSION_RE.match(str(gate)):
+        return False
+    norm = lambda v: tuple(int(x) for x in re.match(r"^(\d+)\.(\d+)\.(\d+)", v).groups())
+    try:
+        return norm(asset_version) >= norm(gate)
+    except (AttributeError, ValueError):
+        return False
+
+
 def _replace_problems(where, req):
     """An external requirement's `replace` rule (component-catalog.md § Requires): only
     `when`, a non-empty list of non-empty groups of known, clean conditions, and an
@@ -1543,14 +1588,20 @@ def _replace_problems(where, req):
     if rep is None:
         return []
     where = f"{where} replace"
-    if not isinstance(rep, dict) or sorted(rep) != ["when"]:
-        return [f"{where}: must be an object with exactly `when`"]
+    if not isinstance(rep, dict) or "when" not in rep or set(rep) - {"when", "notice", "version_from"}:
+        return [f"{where}: must be an object with `when` and optionally `notice`, `version_from`"]
     out = []
+    if "notice" in rep and not _str(rep["notice"]):
+        out.append(f"{where}: notice must be a non-empty string")
+    vfrom = rep.get("version_from")
+    if vfrom is not None and not (isinstance(vfrom, list) and vfrom
+                                  and all(_str(v) and HKLM_RE.match(v) for v in vfrom)):
+        out.append(f"{where}: version_from must be a non-empty array of HKLM\\ value paths")
     assets = req.get("asset") or {}
     if not assets:
         out.append(f"{where}: needs an `asset` to replace the copy with")
     for platform, a in assets.items():
-        if not str(((a or {}).get("installed") or {}).get("path", "")):
+        if vfrom is None and not str(((a or {}).get("installed") or {}).get("path", "")):
             out.append(f"{where}: {platform} asset has no `installed.path` (the version guard reads it)")
     when = rep["when"]
     if not isinstance(when, list) or not when:
@@ -1578,6 +1629,8 @@ def _replace_problems(where, req):
                 out.append(f"{at}: equals must be a non-empty string")
             if kind == "registry_sz_lacks" and not _str(cond["substring"]):
                 out.append(f"{at}: substring must be a non-empty string")
+            if kind == "registry_sz_below" and not (_str(cond["below"]) and VERSION_RE.match(cond["below"])):
+                out.append(f"{at}: below must be an A.B.C version")
             if kind == "file_absent_in_registry_dir" and not (
                     _str(cond["file"]) and not re.search(r"[\\/:%]", cond["file"]) and cond["file"] not in (".", "..")):
                 out.append(f"{at}: file must be a plain file name")
