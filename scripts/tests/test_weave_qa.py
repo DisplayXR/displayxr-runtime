@@ -297,6 +297,30 @@ class OptionalFilters(unittest.TestCase):
         self.assertAlmostEqual(out[0][0]["xt"], 5.0)
         self.assertEqual(st["segments_masked"], 1)
 
+    def test_reflection_corrected_from_raw_rows(self):
+        """A reflection on one segment's black row also moves the camera's zero point for every
+        segment; correcting that black row gives back the true crosstalk, all segments kept."""
+        import numpy as np
+        import analyse as an
+        import pattern as gp
+        import sweep
+        x = 0.05                                            # the lens sees 5 % of the other view
+        lev = np.zeros((gp.ROWS, len(gp.SEGMENTS), 3))
+        for s_, (_, col) in enumerate(gp.SEGMENTS):
+            S = np.array([an.display_linear(c) for c in col]) * 3000.0
+            lev[0, s_], lev[2, s_], lev[3, s_], lev[1, s_] = (1 - x) * S + 20, x * S + 20, S + 20, 20
+        clip = np.zeros((gp.ROWS, len(gp.SEGMENTS)))
+        true = 100 * x / (1 - x)
+        clean = sweep.lens_record("L", "A", [0, 1, 2], {}, np.eye(3), lev, clip, (100, 100))
+        self.assertAlmostEqual(clean["xt"], true, delta=0.3)
+        lev[1, [n for n, _ in gp.SEGMENTS].index("grey20")] += 60      # room light on one black segment
+        hit = sweep.lens_record("L", "A", [0, 1, 2], {}, np.eye(3), lev, clip, (100, 100))
+        self.assertGreater(abs(hit["xt"] - true), 1.0)                  # the raw reading is off
+        out, st = sweep.apply_filters([[hit]], mask_reflections=True)
+        self.assertEqual(out[0][0]["masked_segments"], ["grey20"])
+        self.assertAlmostEqual(out[0][0]["xt"], true, delta=0.3)        # corrected
+        self.assertIn("corrected", sweep.filters_text(st))
+
 
 if __name__ == "__main__":
     unittest.main()

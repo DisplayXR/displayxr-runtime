@@ -124,6 +124,7 @@ def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQ
             # Very large values are real when the self-check holds: the lens sees the
             # OTHER eye's view and almost none of its own (eyes swapped for this lens).
             "xt": float(np.median(good)) if good else None,
+            "lev": np.asarray(lev, np.float32), "clip": np.asarray(clip, np.float32),   # raw row levels
             # per segment, for the optional filters (--mask-reflections): crosstalk, self-check
             # and the black row's camera level (room light reflected off the glass)
             "seg": {k: {"xt": None if np.isnan(v["xt"]) else float(v["xt"]),
@@ -210,14 +211,9 @@ def _seg_xt(r, skip=None):
     return float(np.median(good)) if good else None
 
 
-def reflection_segments(seg):
-    """Names of the segments under a reflection, or None when it cannot be told.
-
-    The black row also picks up light scattered from the lit rows above and below it (lens flare
-    and the panel's own diffusion), and that grows with how bright the segment's rows are. So the
-    black level is modelled as  floor + k * lit  over the lens's segments (a robust straight-line
-    fit), and a segment whose black row sits more than REFLECT_MARGIN above that line has extra
-    light the pattern cannot explain: a reflection."""
+def _black_fit(seg):
+    """(segment names, residuals, (floor, k)) of the robust line  black = floor + k * lit  over the
+    grey segments, or None when there are too few. See reflection_segments."""
     pts = [(k, v["lit"], v["black"]) for k, v in seg.items()            # grey steps only: the colour
            if k.startswith("grey") and v.get("lit") is not None and v["black"] is not None]  # ones scatter differently
     if len(pts) < 5:
@@ -235,7 +231,60 @@ def reflection_segments(seg):
         if nk.sum() < 4 or (nk == keep).all():
             break
         keep = nk
-    return {pts[i][0] for i in range(len(pts)) if res[i] > REFLECT_MARGIN}
+    return [p[0] for p in pts], res, (float(a), float(b))
+
+
+def reflection_segments(seg):
+    """Names of the segments under a reflection, or None when it cannot be told.
+
+    The black row also picks up light scattered from the lit rows above and below it (lens flare
+    and the panel's own diffusion), and that grows with how bright the segment's rows are. So the
+    black level is modelled as  floor + k * lit  over the lens's segments (a robust straight-line
+    fit), and a segment whose black row sits more than REFLECT_MARGIN above that line has extra
+    light the pattern cannot explain: a reflection."""
+    f = _black_fit(seg)
+    if f is None:
+        return None
+    names, res, _ = f
+    return {names[i] for i in range(len(names)) if res[i] > REFLECT_MARGIN}
+
+
+def correct_reflections(r):
+    """A lens record with the reflection taken off its black row -> (new seg, new xt, corrected names),
+    or None when it cannot be done (too few segments, or no raw row levels: then mask instead).
+
+    Leaving the reflected segments out is not enough: the black row is also the camera's zero
+    point (the response curve is anchored on it, for EVERY segment), so a reflection on part of it
+    biases the segments that are kept too. Measured on the Dec 1 runs: the grey steps of one frame
+    then spread +-19 % in a typical frame (they should agree), against +-4 % once the black row is
+    corrected. So each reflected segment's black row is put back on the fitted  floor + k * lit
+    line (all three channels shifted by the excess) and the frame is read again, all segments kept."""
+    if r.get("lev") is None or r.get("clip") is None:
+        return None
+    f = _black_fit(r["seg"])
+    if f is None:
+        return None
+    names, res, (a, b) = f
+    hit = [names[i] for i in range(len(names)) if res[i] > REFLECT_MARGIN]
+    if not hit:
+        return r["seg"], r["xt"], []
+    lev = np.array(r["lev"], np.float64)
+    clip = np.array(r["clip"], np.float64)
+    order = [n for n, _ in gp.SEGMENTS]
+    for k in hit:
+        v = r["seg"][k]
+        lev[1, order.index(k)] -= v["black"] - (a + b * v["lit"])
+    seg = an.segment_crosstalk(r["pattern"], r["lens"], lev, clip, an.response(lev, clip))
+    new = {}
+    for s_, (k, v) in enumerate(seg.items()):
+        o = dict(r["seg"].get(k, {}))
+        o["xt"] = None if np.isnan(v["xt"]) else float(v["xt"])
+        o["check"] = None if np.isnan(v["check"]) else float(v["check"])
+        o["black"] = float(np.nanmean(lev[1, s_])) if not np.isnan(lev[1, s_]).all() else None
+        new[k] = o
+    good = [v["xt"] for k, v in new.items() if k.startswith("grey") and v["xt"] is not None
+            and v["check"] is not None and CHECK_LO <= v["check"] <= CHECK_HI]
+    return new, (float(np.median(good)) if good else None), hit
 
 
 def apply_filters(per_frame, reject_blur=None, mask_reflections=False, max_motion=BLUR_MAX_MOTION, fps=30.0):
@@ -245,9 +294,10 @@ def apply_filters(per_frame, reject_blur=None, mask_reflections=False, max_motio
       or whose screen moved more than max_motion px per 1/30 s (fps: the recording's), gives no crosstalk
       that frame (its position is still used). Needs the GPU analysis (it measures the edges).
     mask_reflections: the black row is black on the panel in both views, so any light the camera
-      sees there is room light reflected off the glass. A segment whose black row is lit well
-      above the lens's darkest segments is under a reflection: its rows are left out of the
-      crosstalk. A reflection that covers the whole screen evenly is already cancelled (black is
+      sees there beyond the lit rows' flare is room light reflected off the glass. A segment whose
+      black row sits well above the flare line is under a reflection: its black row is put back on
+      the line and the frame is read again (correct_reflections; records without raw row levels
+      leave the segment out instead). A reflection that covers the whole screen evenly is already cancelled (black is
       subtracted per segment); this catches a streak or a patch."""
     st = {"reject_blur": reject_blur, "mask_reflections": mask_reflections, "lens_frames": 0,
           "blur_rejected": 0, "blur_unmeasured": 0, "segments": 0, "segments_masked": 0,
@@ -273,18 +323,31 @@ def apply_filters(per_frame, reject_blur=None, mask_reflections=False, max_motio
                     r["xt"], r["filtered"] = None, "blur"
                     st["blur_rejected"] += 1
             if mask_reflections and r.get("xt") is not None and r.get("seg"):
-                skip = reflection_segments(r["seg"])
-                if skip is not None:
+                fix = correct_reflections(r)
+                if fix is not None:
                     st["segments"] += len(r["seg"])
-                    st["segments_masked"] += len(skip)
-                    if skip:
+                    st["segments_masked"] += len(fix[2])
+                    if fix[2]:
                         st["lens_frames_masked"] += 1
-                        r["masked_segments"] = sorted(skip)
+                        r["masked_segments"] = sorted(fix[2])
                         r["xt_unmasked"] = r["xt"]
-                        r["xt"] = _seg_xt(r, skip)
+                        r["seg"], r["xt"] = fix[0], fix[1]
                         if r["xt"] is None:
                             r["filtered"] = "reflection"
                             st["lens_frames_emptied"] += 1
+                else:                                       # no raw row levels: leave the segments out
+                    skip = reflection_segments(r["seg"])
+                    if skip is not None:
+                        st["segments"] += len(r["seg"])
+                        st["segments_masked"] += len(skip)
+                        if skip:
+                            st["lens_frames_masked"] += 1
+                            r["masked_segments"] = sorted(skip)
+                            r["xt_unmasked"] = r["xt"]
+                            r["xt"] = _seg_xt(r, skip)
+                            if r["xt"] is None:
+                                r["filtered"] = "reflection"
+                                st["lens_frames_emptied"] += 1
             new.append(r)
         out.append(new)
     return out, st
@@ -318,7 +381,7 @@ def filters_text(st):
             t += f", {st['blur_unmeasured']} not measurable (CPU analysis)"
         out.append(t)
     if st.get("mask_reflections"):
-        out.append(f"reflection mask: {st['segments_masked']} of {st['segments']} grey segments left out, in "
+        out.append(f"reflection correction: {st['segments_masked']} of {st['segments']} segments corrected, in "
                    f"{st['lens_frames_masked']} lens frames")
     return "; ".join(out)
 
@@ -544,7 +607,7 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--reject-blur", type=float, nargs="?", const=BLUR_MIN_SHARP, default=None, metavar="MIN_SHARP",
                     help=f"optional: drop blurred lens frames (default sharpness {BLUR_MIN_SHARP})")
-    ap.add_argument("--mask-reflections", action="store_true", help="optional: leave out segments under a reflection")
+    ap.add_argument("--mask-reflections", action="store_true", help="optional: correct segments under a reflection")
     a = ap.parse_args()
     if a.selftest:
         sys.exit(0 if selftest() else 1)

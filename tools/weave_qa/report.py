@@ -613,6 +613,173 @@ def chart_map(fr_all, view):
     return ax.svg()
 
 
+# ------------------------------------------------------------------ the zone schematic
+ZONE_ORDER = ["ok", "high", "flat", "swapped"]          # states a camera position can be judged by
+ZONE_WORDS = {"ok": "3D worked", "high": "3D, crosstalk too high", "flat": "2D fallback (tracker lost the camera)",
+              "swapped": "eyes swapped"}
+
+
+def _cells(pts, get, step):
+    """Bin positions into cells -> {(i, j): Counter of states} (unread / no-screen frames are not a verdict)."""
+    import collections
+    cells = {}
+    for f in pts:
+        if f["state"] not in ZONE_ORDER:
+            continue
+        a, b = get(f)
+        k = (int(np.floor(a / step[0])), int(np.floor(b / step[1])))
+        cells.setdefault(k, collections.Counter())[f["state"]] += 1
+    return cells
+
+
+def _cell_rects(cells, step, X, Y, flip=False):
+    out = []
+    for (i, j), c in sorted(cells.items()):
+        n = sum(c.values())
+        st = max(ZONE_ORDER, key=lambda s: (c[s], -ZONE_ORDER.index(s)))
+        share = c[st] / n
+        op = 0.35 + 0.55 * min(1.0, n / 6.0)
+        x0, x1 = X(i * step[0]), X((i + 1) * step[0])
+        y0, y1 = Y(j * step[1]), Y((j + 1) * step[1])
+        tip = f"{n} frames here: " + ", ".join(f"{c[s]} {ZONE_WORDS[s]}" for s in ZONE_ORDER if c[s])
+        mixed = share < 0.75
+        dash = ' stroke="var(--ink)" stroke-width="1" stroke-dasharray="2 2"' if mixed else ''
+        out.append(f'<rect x="{min(x0, x1) + 0.6:.1f}" y="{min(y0, y1) + 0.6:.1f}" width="{abs(x1 - x0) - 1.2:.1f}" '
+                   f'height="{abs(y1 - y0) - 1.2:.1f}" rx="3" fill="{STATES[st][1]}" fill-opacity="{op:.2f}"'
+                   f'{dash}>'
+                   f"<title>{_esc(tip)}</title></rect>")
+    return out
+
+
+def _pct(n, d):
+    v = 100.0 * n / d
+    return "<1 %" if 0 < v < 0.5 else f"{v:.0f} %"
+
+
+def schematic(fr_all, panel_mm=None, note="", dots=False):
+    """A drawn schematic of where the weave worked: the panel from above and from the front, the space in front of
+    it in cells, each cell coloured by what the weave did there most of the time. -> HTML or None."""
+    pts = [f for f in fr_all if f.get("pos")]
+    if not pts:
+        return None
+    pw, ph = panel_mm or sweep.PANEL_MM
+    counts = {s: sum(1 for f in pts if f["state"] == s) for s in ZONE_ORDER}
+    order = {s: i for i, s in enumerate(["unread", "ok", "high", "flat", "swapped"])}
+
+    def marks(get, step, X, Y):
+        if not dots:
+            return _cell_rects(_cells(pts, get, step), step, X, Y)
+        out = []
+        for f in sorted(pts, key=lambda f: order.get(f["state"], -1)):    # problems drawn on top
+            if f["state"] not in order:
+                continue
+            a, b = get(f)
+            st = f["state"]
+            tip = (f'{f.get("run", "")} {f["t"]:.2f} s: {STATES[st][0]} at x {f["pos"][0]:+.0f}, '
+                   f'y {f["pos"][1]:+.0f}, dist {f["pos"][2]:.0f} mm')
+            out.append(f'<g class="pt" data-t="{f["t"]}">' + _shape(STATES[st][2], X(a), Y(b), 4.5, STATES[st][1],
+                       'stroke="var(--surface)" stroke-width="1"') + f'<title>{_esc(tip)}</title></g>')
+        return out
+    judged = sum(counts.values())
+    if not judged:
+        return None
+
+    # ---- from above: the screen across the top, distance growing downward
+    W, H = 520, 430
+    xr = (-320.0, 320.0)
+    zmax = max(700.0, float(np.ceil((max(f["pos"][2] for f in pts) + 60) / 100.0) * 100))
+    L, R, T, B = 54, 16, 78, 44
+    X = lambda v: L + (v - xr[0]) / (xr[1] - xr[0]) * (W - L - R)  # noqa: E731
+    Y = lambda z: T + z / zmax * (H - T - B)  # noqa: E731
+    g = []
+    for z in range(100, int(zmax) + 1, 100):                    # distance rings
+        g.append(f'<line x1="{L}" x2="{W - R}" y1="{Y(z):.1f}" y2="{Y(z):.1f}" stroke="var(--grid)"/>'
+                 f'<text class="tick" x="{L - 6}" y="{Y(z) + 4:.1f}" text-anchor="end">{z}</text>')
+    for x in (-300, -200, -100, 0, 100, 200, 300):
+        g.append(f'<line x1="{X(x):.1f}" x2="{X(x):.1f}" y1="{T}" y2="{H - B}" stroke="var(--grid)" stroke-dasharray="2 4"/>'
+                 f'<text class="tick" x="{X(x):.1f}" y="{H - B + 16}" text-anchor="middle">{x:+d}</text>')
+    g.append(f'<line x1="{X(0):.1f}" x2="{X(0):.1f}" y1="{T}" y2="{H - B}" stroke="var(--axis)"/>')
+    # where the screen's light goes: lines from the panel edges, a guide only
+    g.append(f'<path d="M{X(-pw / 2):.1f},{T} L{X(-320):.1f},{Y(zmax * 0.9):.1f} M{X(pw / 2):.1f},{T} '
+             f'L{X(320):.1f},{Y(zmax * 0.9):.1f}" stroke="var(--axis)" stroke-dasharray="6 5" fill="none"/>')
+    g += marks(lambda f: (f["pos"][0], f["pos"][2]), (40.0, 50.0), X, Y)
+    # the camera's path, run by run, faint
+    byrun = {}
+    for f in pts:
+        byrun.setdefault(f.get("run", ""), []).append(f)
+    for fs in (() if dots else byrun.values()):
+        fs = sorted(fs, key=lambda f: f["t"])
+        d = " ".join(f'{"M" if k == 0 else "L"}{X(f["pos"][0]):.1f},{Y(f["pos"][2]):.1f}' for k, f in enumerate(fs))
+        g.append(f'<path d="{d}" fill="none" stroke="var(--ink)" stroke-opacity=".28" stroke-width="1"/>')
+    # the monitor, from above: panel, back and stand
+    a, b = X(-pw / 2), X(pw / 2)
+    g.append(f'<rect x="{a - 6:.1f}" y="{T - 30}" width="{b - a + 12:.1f}" height="16" rx="5" fill="var(--ink2)" opacity=".35"/>'
+             f'<rect x="{(a + b) / 2 - 40:.1f}" y="{T - 56}" width="80" height="26" rx="6" fill="var(--ink2)" opacity=".25"/>'
+             f'<rect x="{a - 6:.1f}" y="{T - 14}" width="{b - a + 12:.1f}" height="14" rx="3" fill="var(--ink)"/>'
+             f'<rect x="{a:.1f}" y="{T - 4}" width="{b - a:.1f}" height="4" fill="#5aa9ff"/>'
+             f'<circle cx="{(a + b) / 2:.1f}" cy="{T - 9}" r="3.5" fill="#fbb315"/>'
+             f'<text class="tick" x="{b + 12:.1f}" y="{T - 4}">3D panel</text>'
+             f'<text class="tick" x="{(a + b) / 2 + 8:.1f}" y="{T - 18}">tracker camera</text>')
+    g.append(f'<text class="atitle" x="{(L + W - R) / 2:.1f}" y="{H - 6}" text-anchor="middle">left / right of screen centre (mm)</text>'
+             f'<text class="atitle" transform="translate(14,{(T + H - B) / 2:.1f}) rotate(-90)" text-anchor="middle">distance from screen (mm)</text>')
+    top = (f'<svg class="chart schem" viewBox="0 0 {W} {H}" role="img" aria-label="Weave result by camera position, seen from above">'
+           + "".join(g) + "</svg>")
+
+    # ---- from the front: the monitor, and the cells over the plane the camera moved in
+    W2, H2 = 520, 430
+    xr2, yr2 = (-320.0, 320.0), (-260.0, 260.0)
+    L2, R2, T2, B2 = 54, 16, 16, 44
+    X2 = lambda v: L2 + (v - xr2[0]) / (xr2[1] - xr2[0]) * (W2 - L2 - R2)  # noqa: E731
+    Y2 = lambda v: H2 - B2 - (v - yr2[0]) / (yr2[1] - yr2[0]) * (H2 - T2 - B2)  # noqa: E731
+    g = []
+    for v in (-200, -100, 0, 100, 200):
+        g.append(f'<line x1="{L2}" x2="{W2 - R2}" y1="{Y2(v):.1f}" y2="{Y2(v):.1f}" stroke="var(--grid)" stroke-dasharray="2 4"/>'
+                 f'<text class="tick" x="{L2 - 6}" y="{Y2(v) + 4:.1f}" text-anchor="end">{v:+d}</text>')
+    for x in (-300, -200, -100, 0, 100, 200, 300):
+        g.append(f'<text class="tick" x="{X2(x):.1f}" y="{H2 - B2 + 16}" text-anchor="middle">{x:+d}</text>')
+    bz = 14.0
+    bx0, bx1 = X2(-pw / 2 - bz), X2(pw / 2 + bz)
+    by0, by1 = Y2(ph / 2 + bz + 8), Y2(-ph / 2 - bz)
+    g.append(  # stand and the dark screen, under the cells
+        f'<rect x="{X2(-18):.1f}" y="{by1:.1f}" width="{X2(18) - X2(-18):.1f}" height="{Y2(-ph / 2 - 90) - by1:.1f}" fill="var(--ink2)" opacity=".35"/>'
+        f'<rect x="{X2(-110):.1f}" y="{Y2(-ph / 2 - 90):.1f}" width="{X2(110) - X2(-110):.1f}" height="10" rx="4" fill="var(--ink2)" opacity=".45"/>'
+        f'<rect x="{X2(-pw / 2):.1f}" y="{Y2(ph / 2):.1f}" width="{X2(pw / 2) - X2(-pw / 2):.1f}" height="{Y2(-ph / 2) - Y2(ph / 2):.1f}" '
+        f'rx="2" fill="#16324f" opacity=".6"/>')
+    g += marks(lambda f: (f["pos"][0], f["pos"][1]), (40.0, 40.0), X2, Y2)
+    g.append(  # bezel and screen edge as outlines on top, so the cells stay readable
+        f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" rx="8" fill="none" stroke="var(--ink)" stroke-width="3"/>'
+        f'<rect x="{X2(-pw / 2):.1f}" y="{Y2(ph / 2):.1f}" width="{X2(pw / 2) - X2(-pw / 2):.1f}" height="{Y2(-ph / 2) - Y2(ph / 2):.1f}" '
+        f'rx="2" fill="none" stroke="#5aa9ff" stroke-width="1.5"/>'
+        f'<circle cx="{X2(0):.1f}" cy="{Y2(ph / 2 + bz / 2 + 4):.1f}" r="5" fill="#fbb315" stroke="var(--surface)" stroke-width="1.5"/>'
+        f'<text class="tick" x="{X2(0):.1f}" y="{by0 - 8:.1f}" text-anchor="middle">tracker camera &#9662;</text>')
+    g.append(f'<text class="atitle" x="{(L2 + W2 - R2) / 2:.1f}" y="{H2 - 6}" text-anchor="middle">left / right of screen centre (mm)</text>'
+             f'<text class="atitle" transform="translate(14,{(T2 + H2 - B2) / 2:.1f}) rotate(-90)" text-anchor="middle">height (mm, + = above screen centre)</text>')
+    front = (f'<svg class="chart schem" viewBox="0 0 {W2} {H2}" role="img" aria-label="Weave result by camera position, seen from the front">'
+             + "".join(g) + "</svg>")
+
+    ok_pct = 100.0 * counts["ok"] / judged
+    key = "".join(f'<span class="zk"><i style="background:{STATES[s][1]}"></i>{_esc(ZONE_WORDS[s])} '
+                  f'<b>{_pct(counts[s], judged)}</b></span>' for s in ZONE_ORDER if counts[s] or s == "ok")
+    if dots:
+        nun = sum(1 for f in pts if f["state"] == "unread")
+        key = "".join(f'<span class="zk">' + f'<svg width="14" height="14">{_shape(STATES[s][2], 7, 7, 5, STATES[s][1], "")}</svg>'
+                      f'{_esc(ZONE_WORDS.get(s, "rows not readable"))} <b>{counts[s] if s in counts else nun}</b></span>'
+                      for s in ZONE_ORDER + ["unread"] if (counts.get(s) or (s == "unread" and nun) or s == "ok"))
+        return ('<div class="card schemcard">'
+                '<p class="schemhead">Every frame where the camera position is known, drawn where the camera was. '
+                'Problems are drawn on top. Hover a mark for its time; on a run page, click it to jump the video there.</p>'
+                f'<div class="zkey">{key}</div>'
+                f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div>'
+                + (f'<p class="note">{_esc(note)}</p>' if note else "") + "</div>")
+    return ('<div class="card schemcard">'
+            f'<p class="schemhead"><b>{_pct(counts["ok"], judged)}</b> of the {judged} judged frames were in working 3D. Each square is a '
+            '4 x 5 cm patch (from above) or 4 x 4 cm (from the front), coloured by what the weave did there most of the '
+            'time; paler = fewer frames, dashed edge = mixed. The grey line is the camera\'s path.</p>'
+            f'<div class="zkey">{key}</div>'
+            f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div>'
+            + (f'<p class="note">{_esc(note)}</p>' if note else "") + "</div>")
+
+
 def legend(states=("ok", "high", "flat", "swapped", "unread", "noscreen")):
     items = []
     for s in states:
@@ -641,6 +808,7 @@ padding:4px 12px;border-radius:999px;color:#fff}.chip.pass{background:var(--good
 .tick{fill:var(--ink2);font-size:11px}.atitle{fill:var(--ink2);font-size:12px}.limit{stroke:var(--ink2);stroke-dasharray:5 4;stroke-width:1.2}
 .cursor{stroke:var(--ink);stroke-width:1.5;opacity:.6}.panel{stroke:var(--ink);stroke-width:5;stroke-linecap:round}
 .panelr{fill:none;stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:4 3}
+.zkey{display:flex;flex-wrap:wrap;gap:6px 18px;margin:6px 0 10px}.zk{display:inline-flex;align-items:center;gap:6px;font-size:14px}.zk i{width:14px;height:14px;border-radius:3px;display:inline-block}.schemhead{margin:0 0 4px}.schemhead b{font-size:22px}
 .pt{cursor:pointer}.pt:hover>*{filter:brightness(1.15);stroke:var(--ink)}
 .legend{display:flex;gap:16px;flex-wrap:wrap;margin:6px 0 2px;color:var(--ink2);font-size:13px}.lg{display:inline-flex;gap:6px;align-items:center}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media (max-width:760px){.two{grid-template-columns:1fr}}
@@ -772,13 +940,12 @@ def run_page(res, meta, picks, best, stills, video, limit):
                  "If the weave lags the tracker, crosstalk climbs with speed. Speed and position change together in "
                  "a hand sweep, so read this with the map below.</p></div>")
 
-    b.append("<h2>Where the camera was, and what the weave did there</h2>"
-             '<p class="sub">Every frame with a known camera position. 2D fallback (tracker lost the camera) and eyes '
-             "swapped are drawn on top so they are easy to find. Click a point to see it in the video.</p>")
-    top, front = chart_map(fr, "top"), chart_map(fr, "front")
-    if top:
-        b.append('<div class="card">' + legend(("ok", "high", "flat", "swapped", "unread")) +
-                 f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div></div>')
+    sch = schematic(fr)
+    if sch:
+        b.append("<h2>Where the weave worked</h2>" + sch)
+    dm = schematic(fr, dots=True)
+    if dm:
+        b.append("<h2>Where the camera was, and what the weave did there</h2>" + dm)
 
     # table view of the half-second readings
     rows = "".join(f'<tr><td class="num">{w["t0"]:.2f}-{w["t1"]:.2f}</td><td>{STATES[w["state"]][0]}</td>'
@@ -907,13 +1074,14 @@ def build_index(summaries, out, limit=LIMIT):
              f'<th>median L / R</th><th>clean up to (mm/s)</th></tr>{"".join(rows)}</table></div>')
     # merged map + speed
     allp = [dict(p, run=s["name"]) for s in S for p in s["points"]]
-    top, front = chart_map(allp, "top"), chart_map(allp, "front")
-    if top:
+    sch = schematic(allp)
+    if sch:
+        b.append("<h2>All runs: where the weave worked</h2>" + sch)
+    dm = schematic(allp, dots=True)
+    if dm:
         b.append("<h2>All runs: where the camera was, and what the weave did there</h2>"
-                 '<p class="sub">Every frame of every run. Where 2D fallback clusters is where the tracker loses the camera; '
-                 "that is the map to improve the tracker against.</p>"
-                 '<div class="card">' + legend(("ok", "high", "flat", "swapped", "unread")) +
-                 f'<div class="two"><div><b>From above</b>{top}</div><div><b>From the front</b>{front}</div></div></div>')
+                 '<p class="sub">Where 2D fallback clusters is where the tracker loses the camera; '
+                 "that is the map to improve the tracker against.</p>" + dm)
     sp = [(p[0], p[1], p[2], f'{s["name"]} {p[3]} s: {p[0]} mm/s, {STATES[p[2]][0]}, worse lens {_fmt(p[1])}', p[3])
           for s in S for p in s["speed_points"]]
     sc = chart_speed(sp, limit)
@@ -983,11 +1151,14 @@ def build_compare(pairs, out, limit=LIMIT, title="Weave QA: with and without the
               f'<li><b>Blur rejection</b> (<code>--reject-blur</code>): a lens frame whose marker edges are smeared '
               f'(sharpness below {blur_thr:g}) or whose screen moved more than {sweep.BLUR_MAX_MOTION:g} px per 1/30 s '
               '(one camera frame) gives no crosstalk reading. Its position still counts.</li>'
-              "<li><b>Reflection mask</b> (<code>--mask-reflections</code>): the pattern's black row is black in both "
-              "views, so light there is room light reflected off the glass. Part of it is flare from the lit rows next "
-              "to it, which grows with their brightness; light above that is a reflection, and that segment is left "
-              "out. A reflection on the black row makes crosstalk read <i>lower</i> than it is, because the black row "
-              "is subtracted from the other eye's row.</li></ul>"
+              "<li><b>Reflection correction</b> (<code>--mask-reflections</code>): the pattern's black row is black "
+              "in both views, so light there is room light reflected off the glass. Part of it is flare from the lit "
+              "rows next to it, which grows with their brightness; light above that is a reflection. The black row is "
+              "also the camera's zero point for <i>every</i> segment, so a reflection on part of it skews them all: "
+              "leaving the hit segment out is not enough (the first version of this filter did that). Instead the hit "
+              "segment's black row is put back on the flare line and the frame is read again, all segments kept. "
+              "The check: the grey steps of one frame should all give the same crosstalk, and with the correction "
+              "they do (on the worst run a typical frame spread &plusmn;19 % across them with the old mask, &plusmn;4 % now).</li></ul>"
               '<p class="sub">Both are off by default, so ordinary runs stay comparable with every earlier run.</p></div>')
     npa = sum(1 for a, _ in pairs if a and a["passed"])
     npb = sum(1 for _, b in pairs if b and b["passed"])
@@ -998,6 +1169,19 @@ def build_compare(pairs, out, limit=LIMIT, title="Weave QA: with and without the
     notes = compare_notes(pairs)
     b_.append("<h2>What changed</h2>" + ('<div class="card"><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in notes) +
                                          "</ul></div>" if notes else '<div class="card">Nothing material.</div>'))
+    pa = [dict(p, run=a["name"]) for a, _ in pairs if a for p in a.get("points", [])]
+    pb = [dict(p, run=b["name"]) for _, b in pairs if b for p in b.get("points", [])]
+    sa_, sb_ = schematic(pa), schematic(pb)
+    if sa_:
+        b_.append("<h2>Where the weave worked: all runs, without the filters</h2>" + sa_)
+    if sb_:
+        b_.append("<h2>The same, with the filters</h2>" + sb_)
+    da, db = schematic(pa, dots=True), schematic(pb, dots=True)
+    if da:
+        b_.append("<h2>Where the camera was: every frame, without the filters</h2>"
+                  '<p class="sub">Each mark is one camera frame: 3D worked, crosstalk too high, or tracking lost (2D fallback).</p>' + da)
+    if db:
+        b_.append("<h2>The same, with the filters</h2>" + db)
     rows = []
     for a, b in pairs:
         r0 = a or b

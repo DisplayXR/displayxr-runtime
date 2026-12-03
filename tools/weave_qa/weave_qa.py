@@ -337,7 +337,7 @@ def main():
                     f"(marker edge sharpness below MIN_SHARP, default {sweep.BLUR_MIN_SHARP}, or the screen moved more "
                     f"than {sweep.BLUR_MAX_MOTION:g} px since the last frame). The report is built with and without.")
     ap.add_argument("--mask-reflections", action="store_true",
-                    help="optional, off by default: leave out pattern segments under a reflection (light on the "
+                    help="optional, off by default: correct pattern segments under a reflection (light on the "
                          "black row the pattern cannot explain). The report is built with and without.")
     a = ap.parse_args()
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
