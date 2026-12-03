@@ -22,6 +22,11 @@
 
 #include "os/os_time.h"
 #include "android/android_session_status.h"
+#include "multi/comp_multi_private.h"
+
+#ifdef XRT_HAVE_VK_NATIVE_COMPOSITOR
+#include "vk_native/comp_vk_native_compositor.h"
+#endif
 
 #include <stdlib.h>
 #include <sys/system_properties.h>
@@ -55,6 +60,35 @@ status_enabled(void)
 	return cached == 1;
 }
 
+/*!
+ * Whether the panel is in 3D for this session right now, not what the session asked for.
+ *
+ * @ref oxr_session::hardware_display_3d is the session's choice, recorded when a
+ * compositor ACCEPTS the request, and a compositor with no weaver yet accepts it as a
+ * promise. If the weaver never comes (the vendor plug-in's VK DP factory refused on an
+ * ABI mismatch, #1243) the frames reach the panel unwoven while that flag still says 3D.
+ * So also require: a weaver exists, auto-2D is not holding the panel, and the window is
+ * not hidden.
+ */
+static bool
+panel_3d(struct oxr_session *sess)
+{
+	if (!sess->hardware_display_3d || sess->mono_auto_2d.active || oxr_session_window_hidden(sess)) {
+		return false;
+	}
+#ifdef XRT_HAVE_VK_NATIVE_COMPOSITOR
+	if (sess->is_vk_native_compositor && sess->xcn != NULL &&
+	    !comp_vk_native_compositor_has_weaver(&sess->xcn->base)) {
+		// Android in-process (#1031): the weave may hang off the system compositor.
+		return sess->sys->xsysc != NULL && sess->sys->xsysc->xmcc != NULL &&
+		       multi_system_any_display_processor(sess->sys->xsysc);
+	}
+#endif
+	// IPC: the service answers with a hardware-state event once the panel moved
+	// (#961), so the flag is already the panel's truth.
+	return true;
+}
+
 static void
 status_send(struct oxr_session *sess, bool force)
 {
@@ -62,7 +96,7 @@ status_send(struct oxr_session *sess, bool force)
 		return;
 	}
 	const uint32_t mode = sess->last_rendering_mode_index;
-	const bool d3 = sess->hardware_display_3d;
+	const bool d3 = panel_3d(sess);
 	const int32_t tracking = sess->last_is_tracking < 0 ? -1 : (sess->last_is_tracking != 0 ? 1 : 0);
 	const bool visible = sess->state == XR_SESSION_STATE_VISIBLE || sess->state == XR_SESSION_STATE_FOCUSED;
 

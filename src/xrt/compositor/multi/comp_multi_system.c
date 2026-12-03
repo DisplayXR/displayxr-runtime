@@ -8166,6 +8166,23 @@ multi_system_weave_screens_snapshot(struct multi_system_compositor *msc,
 #endif // XRT_OS_LINUX_DESKTOP || XRT_OS_MACOS
 
 bool
+multi_system_any_display_processor(struct xrt_system_compositor *xsysc)
+{
+	if (xsysc == NULL) {
+		return false;
+	}
+	struct multi_system_compositor *msc = multi_system_compositor(xsysc);
+	bool any = false;
+	os_mutex_lock(&msc->list_and_timing_lock);
+	for (size_t k = 0; k < ARRAY_SIZE(msc->clients) && !any; k++) {
+		struct multi_compositor *mc = msc->clients[k];
+		any = mc != NULL && mc->session_render.initialized && mc->session_render.display_processor != NULL;
+	}
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return any;
+}
+
+bool
 multi_system_request_display_mode_any(struct xrt_system_compositor *xsysc, bool enable_3d)
 {
 	if (xsysc == NULL) {
