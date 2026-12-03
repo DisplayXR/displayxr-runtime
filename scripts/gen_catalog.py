@@ -1025,6 +1025,39 @@ V2_ITEMS = {
             "path": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DisplayXRLeiaSR\\UninstallString",
             "args": ["/S"],
         },
+        # The plug-in needs a LeiaSR runtime on the machine (1.34.8 or later). Leia
+        # publishes it, signed by Leia, Inc., on LeiaInc/LeiaSR-Runtime: one release per
+        # version, each marked pre-release (a developer preview), and only after Leia's
+        # QA has passed it, so the newest published pre-release is the one to list
+        # (`prerelease_ok`). Its installer upgrades an earlier runtime in place.
+        #
+        # It is installed only on a machine with NO LeiaSR runtime at all. Rule 1 sees a
+        # 1.39+ runtime (the first installer that writes InstalledVersion); rule 2 sees
+        # any SR platform, including a display maker's preinstalled 1.34.x, which is
+        # therefore never replaced from here: a present copy is left alone, and this
+        # entry carries no `replace`. `dxr-get` compares A.B.C only (it stops at '+'), so
+        # the floor is the version without its build number.
+        "external": [
+            {
+                "kind": "external",
+                "name": "LeiaSR Runtime",
+                "min_version": "1.34.8",
+                "asset_source": {"org": "LeiaInc", "repo": "LeiaSR-Runtime",
+                                 "asset_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
+                                 "prerelease_ok": True,
+                                 "args": ["/S"],
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
+                "detect": [
+                    {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install",
+                     "value": "InstalledVersion", "min": "1.34.8",
+                     "note": "LeiaSR runtime 1.39 or later, registered by its own installer"},
+                    {"kind": "registry_key_exists", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality",
+                     "note": "an earlier LeiaSR runtime, for example one the display maker installed; "
+                             "left as it is"},
+                ],
+                "info_url": "https://github.com/LeiaInc/LeiaSR-Runtime",
+            },
+        ],
     },
     "browser": {
         "id": "browser",
@@ -1238,7 +1271,18 @@ def resolve_external_assets(verifier, download_dir):
                 continue
             name, where = ext["name"], f"{src['org']}/{src['repo']}"
             try:
-                rel = api_json(f"/repos/{where}/releases/latest")
+                if src.get("prerelease_ok"):
+                    # `/releases/latest` skips pre-releases. A source that publishes only
+                    # pre-releases takes its newest published one; a draft never (a token
+                    # with access to the repository would see drafts too).
+                    rels = [r for r in api_json(f"/repos/{where}/releases?per_page=30")
+                            if not r.get("draft")]
+                    rels.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+                    if not rels:
+                        raise ValueError("no published release")
+                    rel = rels[0]
+                else:
+                    rel = api_json(f"/repos/{where}/releases/latest")
             except (urllib.error.URLError, OSError, ValueError) as e:
                 warn(f"{name}: no published release readable in {where} ({e}); declared only")
                 continue
