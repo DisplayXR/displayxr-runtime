@@ -224,7 +224,9 @@ def _black_fit(seg):
     for _ in range(3):                                   # fit, drop the worst high points, refit
         A = np.stack([np.ones(keep.sum()), x[keep]], 1)
         (a, b), *_ = np.linalg.lstsq(A, y[keep], rcond=None)
-        b = max(b, 0.0)
+        if b < 0:                     # flare cannot darken the black row: flat line, its level refitted
+            b = 0.0                   # (keeping the sloped fit's intercept put the line far above every
+            a = float(np.median(y[keep]))   # point when a reflection sat on the dim steps: nothing flagged)
         res = y - (a + b * x)
         mad = float(np.median(np.abs(res[keep] - np.median(res[keep])))) + 1e-6
         nk = res < max(REFLECT_MARGIN, 3 * 1.4826 * mad)
@@ -525,9 +527,12 @@ def _look_at(C):
 
 def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0, baseline_mm=64.0,
                     size=(1920, 2160), squeeze=SQUEEZE, panel_mm=PANEL_MM, gain=12.0, ambient=0.02,
-                    noise=1.5, seed=3):
+                    noise=1.5, seed=3, flat_of_i=None, reflection_of_i=None):
     """Render frames of a stereo camera moving along path_mm [(x, y, z) per frame], both lenses
-    aimed at the screen centre; the weave leaks leak_of_x(x) of the other view."""
+    aimed at the screen centre; the weave leaks leak_of_x(x) of the other view.
+    flat_of_i(i) -> True: frame i is SR's 2D fallback (both lenses see the left view).
+    reflection_of_i(i) -> light (display linear, e.g. 0.02) of a room-light streak over the black
+    row in frame i (a fifth of its width, left of centre: two grey steps), or 0."""
     rng = np.random.default_rng(seed)
     os.makedirs(out_dir, exist_ok=True)
     for fp in glob.glob(os.path.join(out_dir, "cam_*")):
@@ -541,6 +546,8 @@ def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0
         C = np.asarray(C, np.float64)
         p = "AB"[int((i / fps) // period_s) % 2]
         leak = leak_of_x(C[0])
+        flat = bool(flat_of_i and flat_of_i(i))
+        refl = float(reflection_of_i(i)) if reflection_of_i else 0.0
         halves = []
         for lens, dx in (("L", -baseline_mm / 2), ("R", baseline_mm / 2)):
             Cl = C + [dx, 0, 0]
@@ -548,7 +555,13 @@ def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0
             t = -R @ Cl
             Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ M
             own, other = views[(p, lens)], views[(p, "R" if lens == "L" else "L")]
-            light = own + leak * other + ambient
+            if flat:
+                own, other = views[(p, "L")], views[(p, "R")]
+            light = own + (0.0 if flat else leak) * other + ambient
+            if refl:
+                (y0, y1) = gp.rows()[0][1]
+                light = light.copy()
+                light[y0:y1, int(gp.W * 0.12): int(gp.W * 0.32)] += refl
             cam = cv2.warpPerspective(light, Hm, size, flags=cv2.INTER_AREA, borderValue=(ambient,) * 3)
             v = np.clip(cam * gain, 0, None)
             code = 255 * (v / (1 + 0.35 * v)) ** (1 / 2.6) / (1 / 1.35) ** (1 / 2.6)

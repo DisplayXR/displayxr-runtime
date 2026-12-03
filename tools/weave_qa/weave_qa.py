@@ -226,10 +226,12 @@ def run(a, log=print):
             log(f"LIVE for {a.live:.0f} s: move the camera slowly in front of the screen; "
                 "every line is the last half second (analysis on the NVIDIA GPU)")
             rep = live.run(live.camera_frames(a.camera, a.ffmpeg, a.live), a.sweep_fps, a.window_s,
-                           os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, 2500.0)
+                           os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, 2500.0,
+                           live.guide.make_guide(a, a.max_crosstalk))
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
                                "report": os.path.join(out, "live", "sweep_report.json"),
-                               "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live")}
+                               "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
+                               "guide": rep.get("guide")}
             positions = []
         if a.sweep and not a.live:
             def release():
@@ -339,6 +341,8 @@ def main():
     ap.add_argument("--mask-reflections", action="store_true",
                     help="optional, off by default: correct pattern segments under a reflection (light on the "
                          "black row the pattern cannot explain). The report is built with and without.")
+    import guide
+    guide.add_guide_args(ap)
     a = ap.parse_args()
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:

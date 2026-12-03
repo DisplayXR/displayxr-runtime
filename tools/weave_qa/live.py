@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import capture  # noqa: E402
 import gpu_flow  # noqa: E402
 import gpu_frames  # noqa: E402
+import guide  # noqa: E402
 import sweep  # noqa: E402
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
@@ -154,7 +155,31 @@ def state_of(L, R, limit):
     return "3D ok" if max(L, R) <= limit else "3D, HIGH crosstalk"
 
 
-def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess):
+def _reflected(r):
+    """True when a lens record has a reflection on its black row (sweep.reflection_segments)."""
+    if r.get("xt") is None or not r.get("seg"):
+        return False
+    hit = sweep.reflection_segments(r["seg"])
+    return bool(hit)
+
+
+def _lens_views(im, recs, squeeze, sub=4, out_w=900):
+    """{lens: (straightened rows image, pattern, reflection)} from one decoded frame on the GPU."""
+    small = im[::sub, ::sub].get()
+    if gpu_frames._bgr() == 0:                  # nvJPEG gives RGB
+        small = small[:, :, ::-1]
+    small = np.ascontiguousarray(small)
+    half = small.shape[1] // 2
+    out = {}
+    for r in recs:
+        part = small[:, :half] if r["lens"] == "L" else small[:, half:]
+        H_raw = np.diag([1.0 / squeeze, 1.0, 1.0]) @ r["H"]
+        out[r["lens"]] = (guide.lens_rows_view(part, H_raw, sub, out_w), r["pattern"], _reflected(r))
+    return out
+
+
+def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None):
+    """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None."""
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze)
     q = queue.Queue(maxsize=8)                 # frames waiting for the GPU; full = we are behind
@@ -193,6 +218,11 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess):
     rt.start()
 
     per_frame = {}                              # camera frame index -> records
+    refl = {}                                   # camera frame index -> (lens records with a reflection, lens records)
+    last_im, last_recs = None, []
+    focals = []                                 # focal length from the screen's shape (as the report does)
+    focal = focal_guess
+    dropped_at_tick = 0
     t_start, last_print, n_done, busy = time.perf_counter(), 0.0, 0, 0.0
     from concurrent.futures import ThreadPoolExecutor
     ex = ThreadPoolExecutor(2)
@@ -209,20 +239,48 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess):
         slots = [None if im is None else st.frame(im) for im in ims]
         got = st.flush()
         busy += time.perf_counter() - t0
-        for (i, _), j in zip(batch, slots):
+        for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
+            if len(focals) < 300:
+                for r in per_frame[i]:
+                    focals += sweep.focal_from_homography(r["H"], r["size"])
+                if len(focals) >= 10:
+                    focal = float(np.median(focals))
+            if live_guide is not None:
+                rs = [r for r in per_frame[i] if r.get("xt") is not None]
+                refl[i] = (sum(_reflected(r) for r in rs), len(rs))
+                if per_frame[i]:
+                    last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
         if now - last_print >= 0.25:
             last_print = now
             seq = [per_frame.get(i, []) for i in range(max(per_frame) + 1)]
-            w = window_now(seq, fps, window_s, panel_mm, focal_guess)
+            w = window_now(seq, fps, window_s, panel_mm, focal)
             fmt = lambda v: "   --" if v is None else (">999" if v > 999 else f"{v:6.1f}")  # noqa: E731
             cam = w["camera"]
             cams = "" if cam is None else f"{cam[0]:+5.0f} {cam[1]:+5.0f} {cam[2]:5.0f}"
             print(f"{max(per_frame) / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
                   f"{state_of(w['L'], w['R'], limit):<30} {q.qsize():>6} {stats['dropped']:>7} "
                   f"{1000 * busy / max(1, n_done):12.1f}", flush=True)
+            if live_guide is not None:
+                top = max(per_frame)
+                recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
+                n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
+                seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
+                views = {}
+                if last_im is not None and seen:
+                    try:
+                        for lens, (img, pat, rf) in _lens_views(last_im, last_recs, squeeze).items():
+                            views[lens] = (img, w[lens], pat, rf)
+                    except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
+                        print("lens view:", e, file=sys.stderr)
+                behind = q.qsize() >= 4 or stats["dropped"] > dropped_at_tick
+                dropped_at_tick = stats["dropped"]
+                cue = live_guide.tick(top / fps, w["L"], w["R"], cam, n_ref / n_all if n_all else 0.0, seen, views,
+                                      behind)
+                if cue:
+                    print(f"       cue: {cue}", flush=True)
     wall = time.perf_counter() - t_start
     if wt:
         wq.put(None)
@@ -230,6 +288,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess):
     n = max(per_frame) + 1 if per_frame else 0
     seq = [per_frame.get(i, []) for i in range(n)]
     rep = sweep.analyse_records(seq, fps, window_s, panel_mm)
+    if live_guide is not None:
+        rep["guide"] = live_guide.close()
     rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"],
                    "gpu_ms_per_frame": round(1000 * busy / max(1, n_done), 2), "wall_s": round(wall, 2),
                    "screen_searches": st.acquisitions}
@@ -246,6 +306,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess):
     return rep
 
 
+
 def main():
     ap = argparse.ArgumentParser(description="Weave QA live crosstalk (NVIDIA GPU)")
     ap.add_argument("--camera", default="SpatialLabs Eyes")
@@ -258,12 +319,14 @@ def main():
     ap.add_argument("--panel-mm", default="344.2x193.6")
     ap.add_argument("--max-crosstalk", type=float, default=15.0)
     ap.add_argument("--squeeze", type=float, default=sweep.SQUEEZE)
-    ap.add_argument("--focal-px", type=float, default=2500.0, help="for the live camera position (the report re-estimates it)")
+    ap.add_argument("--focal-px", type=float, default=2500.0, help="camera focal length until it is measured from the screen (first ~10 lens frames)")
+    guide.add_guide_args(ap)
     a = ap.parse_args()
     pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
     src = replay_frames(a.replay, a.fps) if a.replay else camera_frames(a.camera, a.ffmpeg, a.seconds)
     try:
-        run(src, a.fps, a.window_s, a.save, (pw, ph), a.max_crosstalk, a.squeeze, a.focal_px)
+        run(src, a.fps, a.window_s, a.save, (pw, ph), a.max_crosstalk, a.squeeze, a.focal_px,
+            guide.make_guide(a, a.max_crosstalk))
     except KeyboardInterrupt:
         print("stopped")
 

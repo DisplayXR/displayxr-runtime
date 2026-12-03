@@ -322,5 +322,128 @@ class OptionalFilters(unittest.TestCase):
         self.assertIn("corrected", sweep.filters_text(st))
 
 
+class ReflectionFit(unittest.TestCase):
+    def test_reflection_on_the_dim_steps_is_flagged(self):
+        """A streak on the dim grey steps tilts the black-vs-lit fit downward. The slope is clamped at 0,
+        and the level must be refitted with it: keeping the sloped fit's intercept put the line far
+        above every point, and nothing was flagged (found in the guide's dry run, Dec 3)."""
+        import sweep
+        names = [f"grey{v}" for v in (8, 12, 16, 20, 26, 32, 40, 48)]
+        black = [160, 200, 203, 179, 160, 160, 160, 160]
+        lit = [161, 162, 164, 167, 172, 178, 187, 197]
+        seg = {n: {"black": b, "lit": li, "xt": 5.0, "check": 1.0} for n, b, li in zip(names, black, lit)}
+        self.assertEqual(sorted(sweep.reflection_segments(seg)), ["grey12", "grey16", "grey20"])
+
+
+class LiveGuide(unittest.TestCase):
+    """guide.Guide: the coverage grid, the worst reading and the spoken cues (no windows, no voice)."""
+
+    def setUp(self):
+        import guide
+        self.guide = guide
+        self.g = guide.Guide(target_mm=500, tol_mm=50, limit=15.0)
+
+    def run_ticks(self, seq, dt=0.25):
+        """seq: [(L, R, (x, y, z) or None, reflection, screen_seen)] -> [(t, cue)] of cues said."""
+        said = []
+        for i, (L, R, cam, refl, seen) in enumerate(seq):
+            c = self.g.tick(i * dt, L, R, cam, refl, seen)
+            if c:
+                said.append((i * dt, c))
+        return said
+
+    def test_grid_has_target_rows_in_the_middle(self):
+        self.assertEqual(self.g.target_rows, [2, 3])           # 45-50 and 50-55 cm of 35..65
+        self.assertEqual(self.g.cell(-200, 350), (0, 0))
+        self.assertEqual(self.g.cell(199, 649), (19, 5))
+        self.assertIsNone(self.g.cell(201, 500))
+
+    def test_cells_keep_their_worst_state(self):
+        self.run_ticks([(5, 6, (10, 0, 500), 0, True), (5, 20, (12, 0, 505), 0, True), (5, 6, (14, 0, 505), 0, True)])
+        self.assertEqual(self.g.grid[self.g.cell(10, 500)], "high")
+        self.assertEqual(self.g.worst[0], 20)
+        self.assertEqual(self.g.worst[1], "R")
+
+    def test_closer_only_after_a_second_off_target(self):
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 3)    # 0.5 s out
+        self.assertEqual(said, [])
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 6)
+        self.assertIn("closer", [c for _, c in said])
+        g = self.guide.Guide()
+        self.g = g
+        said = self.run_ticks([(5, 6, (0, 0, 400), 0, True)] * 6)
+        self.assertIn("back a bit", [c for _, c in said])
+
+    def test_tracking_lost_and_reflection(self):
+        said = self.run_ticks([(3, 480, (100, 0, 500), 0, True)] * 4)
+        self.assertEqual([c for _, c in said], ["tracking lost"])
+        self.assertEqual(self.g.state, "flat")
+        g = self.guide.Guide()
+        self.g = g
+        said = self.run_ticks([(5, 6, (0, 0, 500), 0.8, True)] * 2)
+        self.assertEqual([c for _, c in said], ["reflection"])
+
+    def test_no_screen_is_said_and_never_marks_the_grid(self):
+        said = self.run_ticks([(None, None, None, 0, False)] * 6)
+        self.assertEqual([c for _, c in said], ["can't see the screen"])
+        self.assertEqual(self.g.grid, {})
+
+    def test_cues_are_spaced_and_not_repeated_too_soon(self):
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 40)    # 10 s off target
+        times = [t for t, c in said if c == "closer"]
+        self.assertGreaterEqual(len(times), 2)
+        self.assertTrue(all(b - a >= self.g.REPEAT_S["closer"] for a, b in zip(times, times[1:])))
+
+    def test_coverage_points_to_the_unread_side_then_says_done(self):
+        xs = list(range(-199, 0, 10))                          # the whole left half, in the target rows
+        seq = [(5, 6, (x, 0, z), 0, True) for x in xs for z in (470, 520)]
+        said = self.run_ticks(seq)
+        self.assertIn("go right", [c for _, c in said])
+        seq = [(5, 6, (x, 0, z), 0, True) for x in range(1, 200, 10) for z in (470, 520)]
+        said = self.run_ticks(seq + [(5, 6, (190, 0, 500), 0, True)] * 16)
+        self.assertEqual(self.g.target_done(), (20, 20))
+        self.assertIn("target done", [c for _, c in said])
+
+    def test_one_pass_at_the_target_distance_finishes_the_target(self):
+        seq = [(5, 6, (x, 0, 500), 0, True) for x in range(-199, 200, 8)]     # exactly 50 cm: one row
+        said = self.run_ticks(seq + [(5, 6, (195, 0, 500), 0, True)] * 16)
+        self.assertEqual(self.g.target_done(), (20, 20))
+        self.assertIn("target done", [c for _, c in said])
+
+    def test_strip_and_lens_views_draw_at_any_width(self):
+        import numpy as np
+        self.run_ticks([(5, 20, (10, 30, 520), 0, True)] * 3)
+        for w in (760, 2339):
+            img = self.guide.render_strip(self.g, w, behind=(w == 760))
+            self.assertEqual(img.shape[1], w)
+            self.assertLess(img.shape[0], img.shape[1] / 8)   # a short strip
+        views = {"L": (np.full((100, 300, 3), 40, np.uint8), 5.0, "A", False), "R": (None, None, None, False)}
+        lv = self.guide.render_lens_views(views, 2118)
+        self.assertEqual(lv.shape[1], 2118)
+
+    def test_row_names_follow_lens_and_pattern(self):
+        self.assertEqual(self.guide.row_names("L", "A"), ["own", "black", "wrong", "ref"])
+        self.assertEqual(self.guide.row_names("R", "A"), ["wrong", "black", "own", "ref"])
+        self.assertEqual(self.guide.row_names("L", "B"), ["wrong", "black", "own", "ref"])
+        self.assertEqual(self.guide.row_names("R", "B"), ["own", "black", "wrong", "ref"])
+
+    def test_layout_stays_inside_the_free_bands(self):
+        top, bottom = self.guide.bands()
+        for rect in ((0, 0, 3840, 2160), (0, 0, 1920, 1080)):
+            p = self.guide.layout(rect)
+            sx = rect[2] / 3840.0
+            x, y, w = p["strip"]
+            self.assertGreaterEqual(x, top[0] * sx - 1)
+            self.assertLessEqual(x + w, top[2] * sx + 1)
+            self.assertGreaterEqual(y, top[1] * sx - 1)
+            h = w * self.guide.STRIP_H / self.guide.STRIP_W
+            self.assertLessEqual(y + h, top[3] * sx + 1)
+            x, y, w = p["lens"]
+            self.assertGreaterEqual(x, bottom[0] * sx - 1)
+            self.assertLessEqual(x + w, bottom[2] * sx + 1)
+            lv = self.guide.render_lens_views({}, w)
+            self.assertLessEqual(y + lv.shape[0], bottom[3] * sx + 2)
+
+
 if __name__ == "__main__":
     unittest.main()
