@@ -3,13 +3,14 @@
 | Field | Value |
 |---|---|
 | **Extension Name** | `XR_DXR_stereo_camera` |
-| **Spec Version** | 8 |
+| **Spec Version** | 9 |
 | **Extension Type** | Instance extension, service path only (an in-process instance enumerates zero cameras) |
 | **Header** | [`src/external/openxr_includes/openxr/XR_DXR_stereo_camera.h`](../../../src/external/openxr_includes/openxr/XR_DXR_stereo_camera.h) (+ its `index.json` catalog note) |
 | **Status** | **R1 implemented** (runtime, hardware-free): header, plug-in slots, service camera manager, IPC, OpenXR entry points, sim_display fake, `displayxr-cli camera`, selftest check. **R2 implemented**: the service-side rectifier (`u_stereo_rectify`, CPU) — RECTIFIED frames + rectified calibration from any CALIBRATED source, golden-tested against OpenCV, and a distorted sim fake with ground truth. **Not yet:** consent / indicator / foreground rule (R3 — deny-by-default hooks in place), GPU transports (the rectifier has the seam), state-change events, the Leia provider (L1), the browser (B1). **Amendment 4 implemented** (2026-10-07): a vendor-neutral, service-owned source for plain UVC side-by-side stereo webcams (§9a) — Windows Media Foundation; desktop Linux V4L2 since 2026-10-18 (§9a; no SBS webcam has run on it yet). Provisional type values `1004999300–310` (relocated from `290–300` when `XR_DXR_weave` v14 took `290`; `XR_DXR_lift` holds `270–289`), pending Khronos registry |
 | **R1 decisions** | stereo-only (names/structs kept open: `viewCount`, next chains) · camera provider = `xrt_plugin_iface` slots · service clients only (in-process enumerates zero) · raw frames never reach web pages (`RAW` refused to `PRESENT_OWNER` clients) — see [roadmap §G](../../roadmap/stereo-camera-source.md#g-open-questions--maintainer-decisions) |
 | **Decision record** | [ADR-043](../../adr/ADR-043-stereo-camera-source.md) |
 | **Spec v8** (2026-11) | **Implemented** (runtime, hardware-free): capture modes with service-side downscaling (§5.5), focus / metering / exposure controls with one holder per camera and the per-frame capture state (§5.6), stills over a read-only shared-memory section (§5.7), plug-in slots (§9b), sim_display fake, `displayxr-cli camera modes / set / still`. **Not yet:** the `AHardwareBuffer` still transport; the Leia provider's implementation of the §9b slots. Known limits: §5.8 |
+| **Spec v9** (2026-12) | **DESIGN — not implemented.** GPU-buffer frame delivery (§5.10): a stream asks for `AHARDWAREBUFFER` and gets one AHardwareBuffer per eye per frame, held until `xrReleaseStereoCameraFrameDXR`; per-camera discovery, fallback to shared memory at start, explicit lifetime and drop rules, privacy binding of exported buffers, proposed plug-in slots (§9c). The header carries the v9 structs; no runtime sets the `AHARDWAREBUFFER` transport bit until the implementation lands, so nothing changes for any client |
 | **Plug-in contract** | appended `xrt_plugin_iface` camera slots, `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA` (§9); v8 slots `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL` (§9b) |
 | **Second source** | the service's own UVC side-by-side webcam source, opt-in per device (§9a, ADR-043 Amendment 4) |
 | **Browser / Android integration + plan** | [roadmap/stereo-camera-source.md](../../roadmap/stereo-camera-source.md) |
@@ -465,8 +466,10 @@ label; a GPU share cannot be imported by every sandbox).
 **GPU transports (optional, per camera).** `D3D11_TEXTURE` follows the `XR_DXR_weave` output
 contract (NT shared handle or legacy DXGI handle for Low-IL callers, a shared fence, handles
 handed out on first acquire and on reallocation, NULL otherwise) over the same 3-slot pinning
-rule. `AHARDWAREBUFFER` hands out the ring's AHBs once over the IPC socket. Worth it only for
-large colour sources (a 2×1280×720 tablet pair); v1 implementations may omit both.
+rule. `AHARDWAREBUFFER` is specified by v9 (§5.10): not a ring of runtime buffers but the
+source's own per-eye buffers, held per frame. Worth it only for large colour sources (a tablet's
+rear pair); implementations may omit both, and the shared-memory path stays the default and the
+fallback.
 
 ### 5.4 Timestamps
 
@@ -810,7 +813,261 @@ apply the correction with the RECTIFIED calibration's `f` / `cy`.
   and scaling outside the lock are follow-ups.
 - Centred rows are rounded to an even count (NV12): when `H·W_source/W` is not an integer the served
   stream's numbers carry `fx ≠ fy` by at most one row in `H`; they always describe the frames exactly.
-- Shared memory only; the `AHardwareBuffer` still (and stream) transport is the next step.
+- Shared memory only; the `AHardwareBuffer` still transport is the next step, and the stream's
+  GPU-buffer delivery is designed in §5.10 (spec v9, not implemented yet).
+
+### 5.10 GPU-buffer frame delivery (spec v9 — DESIGN, not implemented)
+
+> **Status: design.** The structs are in the header so the design can be reviewed against real
+> types; no runtime offers the transport yet (no camera sets
+> `XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR`), so an app that follows the discovery
+> rule below sees exactly v8 behaviour. Android only: the buffers are AHardwareBuffers.
+
+**Why.** A large colour pair (a tablet's rear cameras, two ~2.8 MP eyes) costs the shared-memory
+path a chain of full-frame CPU copies per frame: the plug-in packs both eyes into one
+side-by-side image, the service copies it into each stream's ring, the consumer copies the slot
+into its own staging memory and uploads it to its GPU. On a tablet with three sensors sharing one
+ISP budget, a camera app streaming the rear pair at its full rate next to the eye tracker's lens
+lost frames in bursts with that chain, and the tracker's rate dropped with it. A prototype that
+passed the sensors' own buffers through to the app by reference, no CPU copy at any stage, had far
+fewer dropped-frame bursts over the same runs and roughly halved the service's and the app's CPU.
+The sensor-side buffer format by itself changed nothing measurable; the copies were the cost.
+
+**What it is.** A stream that asks for `AHARDWAREBUFFER` receives each frame as **one
+AHardwareBuffer per eye**: the source's own buffers, passed by reference, never packed, copied or
+converted by the runtime. The app samples them on its GPU. The app **holds** each frame it
+acquired until it **releases** it; while held, nothing writes those buffers.
+
+#### 5.10.1 Asking, and learning whether you got it
+
+1. **Discovery is per camera, never by version.** `XrStereoCameraPropertiesDXR::supportedTransports`
+   has `XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR` exactly when this runtime can deliver
+   this camera's frames as hardware buffers now: the platform has them, the source's plug-in
+   offers them (§9c), and the kill switch (§5.10.8) is not set. Chain
+   `XrStereoCameraHardwareBufferCapabilitiesDXR` (zero-initialised) on the properties for
+   `supportedOutputs` (v9 runtimes: `RAW` only; `RECTIFIED` arrives with stage 4) and
+   `maxHeldFrames`. `extensionVersion >= 9` only means the runtime knows the structs.
+2. **Ask at create.** `XrStereoCameraStreamCreateInfoDXR::transport =
+   XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR`, `format = NV12`, `output` one of
+   `supportedOutputs`. Creating with a transport the camera does not list is
+   `XR_ERROR_VALIDATION_FAILURE`, as for every transport since v1; GRAY8 / BGRA8 with this
+   transport is `XR_ERROR_VALIDATION_FAILURE` in v9 (a `MONOCHROME` camera does not offer it).
+3. **Start decides, and never fails because of the transport.** If the runtime can serve the
+   stream with hardware buffers at `xrStartStereoCameraStreamDXR`, it does; otherwise the stream
+   **starts on shared memory**, exactly as a v8 stream. `xrGetStereoCameraStreamInfoDXR` says which:
+   `XrStereoCameraStreamInfoDXR::transport` is the transport the stream really has, and a chained
+   `XrStereoCameraStreamHardwareBufferInfoDXR` gives `fallbackReason` (`DISABLED`, `SOURCE`,
+   `OUTPUT`, `BUDGET`, `OTHER_CLIENT`, `CPU_CONSUMER`; `NONE` when granted) and the granted
+   `maxHeldFrames`. An app that asks for GPU buffers therefore keeps its shared-memory path: it is
+   the fallback, and the only path on every older runtime and every other device.
+4. **Granted streams.** `XrStereoCameraStreamTransportDXR` still returns the per-stream **wake
+   handle** (one signal per published frame, as before); it returns no section
+   (`sectionHandle` = −1, `sectionSize` = `slotCount` = `slotStride` = 0).
+5. **Losing it mid-run ends the stream.** If a granted stream can no longer be served with
+   hardware buffers (§5.10.5 rule on CPU consumers, a source error that invalidates its buffers),
+   the service ends it with `XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR` (event +
+   `XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR` on the next acquire). The app creates a new stream;
+   its start falls back to shared memory if the GPU path is still unavailable. A stream never
+   switches transport silently: one stream, one transport, one code path per stream.
+
+#### 5.10.2 The frame
+
+`xrAcquireStereoCameraFrameDXR` on a granted stream **requires** a chained
+`XrStereoCameraFrameHardwareBuffersDXR` (`XR_ERROR_VALIDATION_FAILURE` without it, and nothing is
+held). Latest-wins is unchanged: the newest frame newer than the last one acquired, or
+`XR_STEREO_CAMERA_FRAME_NOT_READY_DXR`. The base struct means what it means for a ring frame,
+except:
+
+| `XrStereoCameraFrameDXR` field | On a hardware-buffer frame |
+|---|---|
+| `slot` | `XR_STEREO_CAMERA_SLOT_NONE_DXR` (0xFFFFFFFF) |
+| `rowPitch[]`, `planeOffset[]` | 0 (there are no planes in memory the app maps) |
+| `extent` | `2·w × h`, where `w × h` is one eye after crop and turn (below). It may be **larger** than the stream's mode, never of another aspect (below) |
+| `format` | `NV12`: Y'CbCr 4:2:0 *samples*. It says nothing about the memory layout |
+| everything else | unchanged (`frameIndex`, `captureTime`, `output`, `calibrationGeneration`, the chained capture result) |
+
+| `XrStereoCameraFrameHardwareBuffersDXR` | |
+|---|---|
+| `buffer[2]` | `AHardwareBuffer*` per eye, borrowed (lifetime below) |
+| `bufferSetId`, `bufferIndex[2]` | the stream's current buffer set and each buffer's stable index in it: an import-cache key. A new `bufferSetId` means new buffers (a mode switch, a set retired for privacy, a source restart) |
+| `eyeRect[2]` | eye `e`'s picture inside `buffer[e]`, buffer pixels, before the turn |
+| `eyeRotation` | clockwise turn (0 / 90 / 180 / 270) applied to each cropped eye |
+| `acquireFenceFd[2]` | sync_file per eye that signals when that buffer's contents are complete, or −1 = complete now. The caller owns and closes every fd ≠ −1 |
+| `ycbcrModel`, `ycbcrRange` | the samples' encoding as the source states it, or `UNKNOWN` |
+
+**Geometry and calibration identity.** Eye `e` = `eyeRect[e]` of `buffer[e]`, turned clockwise by
+`eyeRotation`, is pixel for pixel the eye a shared-memory frame of the same stream would carry at
+that size: same crop, same orientation (`XrStereoCameraOrientationDXR` still describes the
+*published* eye, after this turn), same calibration, same `calibrationGeneration` rules. The
+runtime never scales hardware buffers. When the source runs a larger mode than the stream asked
+for (another stream needs it, §5.5 rule 1), the eye is the **centred rows of the stream's aspect at
+the source's resolution**, so the frame is larger than the stream's mode by a factor
+`s = w / streamEyeWidth` with the same aspect. Its calibration is the stream mode's carried by the
+§5.5 rule with that `s` (`f' = f·s`, `c' = (c + ½)·s − ½` on both axes, distortion unchanged);
+v9 also accepts that frame's eye extent in `XrStereoCameraStreamModeInfoDXR` on the calibration
+query, so an app can ask for the numbers directly. The source never runs a smaller mode than a
+started stream's (§5.5), so a frame is never smaller than its stream's mode.
+
+**Format and colour: what the app may assume, what it must query.**
+
+- *May assume:* each buffer is one eye's Y'CbCr 4:2:0 picture, read-only, usable as a sampled
+  image; within one `bufferSetId` an eye's buffers share one description and one external format;
+  per-eye times are those of `XrStereoCameraCaptureResultDXR` (`EYE_CAPTURE_TIMES`, same rule as
+  for ring frames: set only when each lens is stamped on its own).
+- *Must query, per eye, once per buffer set:* the buffer's description and its graphics-API
+  properties (Vulkan `vkGetAndroidHardwareBufferPropertiesANDROID` +
+  `VkAndroidHardwareBufferFormatPropertiesANDROID`: `format`, `externalFormat`, format features,
+  suggested chroma siting). A non-zero `externalFormat` must be sampled through
+  `VkExternalFormatANDROID` + a `VkSamplerYcbcrConversion` made for it (GLES:
+  `GL_TEXTURE_EXTERNAL_OES` over an EGLImage). Linear chroma filtering only if the features
+  allow it. The two eyes may differ (two sensors): query each.
+- *Must not assume:* an NV12 byte layout, a stride, a `AHardwareBuffer_Desc::format` from the
+  public list (it may be implementation-defined), CPU access (`AHardwareBuffer_lock` may fail),
+  or that writing is allowed (it is not: §5.10.7).
+- *Colour:* use `ycbcrModel` / `ycbcrRange` for the conversion when they are not `UNKNOWN`, over
+  the driver's suggested model and range: camera buffers' suggestions have been seen to disagree
+  with what the camera wrote. Sources that state nothing fall back to the suggestion. (Ring frames
+  keep their v7 contract: BT.601 full range.)
+
+#### 5.10.3 Lifetime
+
+**A frame is held from the `xrAcquireStereoCameraFrameDXR` that returned it until the
+`xrReleaseStereoCameraFrameDXR` that names its `frameIndex`, or until the runtime reclaims it.**
+While held, nothing writes either eye's buffer. After release or reclaim the buffers return to the
+source, which will write later frames into them.
+
+| Rule | |
+|---|---|
+| **How many** | A stream holds at most `maxHeldFrames` (`XrStereoCameraStreamHardwareBufferInfoDXR`; the runtime picks it, default 2: one on screen + one in flight). An acquire while the stream holds that many returns `XR_ERROR_LIMIT_REACHED` and changes nothing: release first. Frames the app never acquired are not held by it: latest-wins drops them in the service, never in the camera |
+| **Release** | `xrReleaseStereoCameraFrameDXR(stream, {frameIndex, releaseFenceFd})`, from any thread, in any order. `releaseFenceFd` = sync_file signalled when the app's GPU has finished reading both buffers, or −1 = finished already; on `XR_SUCCESS` the runtime owns the fd, otherwise the caller still does (the weave v10 rule). Releasing a frame the runtime already reclaimed, or twice, is a no-op `XR_SUCCESS`; a `frameIndex` this stream was never given is `XR_ERROR_VALIDATION_FAILURE` |
+| **Buffer pointers** | `buffer[]` are borrowed from the runtime's client library, which receives each buffer **once per stream per buffer set** over the IPC socket and keeps it. They stay valid while the stream exists, through any number of acquire / release cycles, and for frames of an old set until those frames are released or reclaimed. `xrDestroyStereoCameraStreamDXR` and `xrDestroyInstance` end them. An app that needs a pointer longer takes its own reference (`AHardwareBuffer_acquire`) and must expect the contents to change (§5.10.7) |
+| **The camera is never blocked** | The source has a fixed number of buffers. The runtime sizes every grant against the source's frame budget (§9c `max_frames_out`): Σ over granted streams of (`maxHeldFrames` + 1 newest-not-yet-acquired) + 1 on the camera thread ≤ budget. A start that does not fit falls back (`BUDGET`). Because each stream's holding is capped and the latest-wins queue is one frame deep, no client behaviour (not releasing, releasing late, a paused debugger, a dead process) can take the source's last free buffer. The runtime itself never waits on a client: release fences are waited on a runtime reclaim thread (§5.10.4), never on the camera thread |
+| **Reclaim** | The runtime reclaims every frame a stream holds, at once, on: `xrStopStereoCameraStreamDXR`, `xrDestroyStereoCameraStreamDXR`, the stream ending (any reason), the stream's frames being **withheld** (§7.2: background, screen lock, sharing off; consent revoked by the in-use notification's Stop), the connection closing (app death included), and a buffer-set change that retires the old set. Reclaim returns the buffers to the source **after** any release fence already given has signalled; a held frame without one is returned immediately. The app is not told per frame: the event that caused the reclaim (stream ended, `SUSPENDED`) is the signal, and its later releases of those frames are no-ops |
+| **Camera switch** | A different camera is a different stream: its own buffer set, its own budget. Destroying the old stream reclaims its frames |
+| **Mode switch** | A source reconfigure (§5.5 rule 2) may bring a new buffer set (`bufferSetId` moves). Frames of the old set stay valid while held; the old buffers are freed when the last of them is released or reclaimed |
+| **Service restart** | If the service (or the runtime process serving the camera) dies, its plug-in and capture session die with it: nothing writes the buffers any more. The client's next call returns `XR_ERROR_INSTANCE_LOST`; every `buffer[]` pointer is then invalid (the client library drops its references at `xrDestroyInstance`); references the app took itself are its to release. A recovered instance starts from enumeration |
+
+#### 5.10.4 Fences
+
+- **Acquire.** The plug-in may hand the runtime a per-eye acquire fence from the producer; the
+  runtime forwards it as `acquireFenceFd[e]` (a sync_file, SCM_RIGHTS over the socket). The app
+  waits on it on its GPU (Vulkan: import into a semaphore with
+  `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`, temporary) or on its CPU before sampling.
+  A source that completes its buffers before handing them over sends −1. Every app must handle
+  both.
+- **Release.** The runtime **never forwards a client's fence to the producer**: a fence that
+  never signals would then stall the camera itself. It waits release fences on its own reclaim
+  thread and returns the buffers to the plug-in only once they signalled. A release fence
+  unsignalled after 1 s counts as a stalled client: the stream is ended (`TRANSPORT_LOST`) and its
+  buffer set retired (§5.10.7); the buffers behind that fence stay out of circulation until it
+  signals, which the budget absorbs (they are that stream's held slots).
+
+#### 5.10.5 Several consumers at once
+
+| Situation | What each gets |
+|---|---|
+| Two GPU streams of one client (same consent subject, §7.1.2) | One buffer set, shared by reference. Each stream holds its own frames against its own `maxHeldFrames`; a buffer returns to the source when every stream that holds it has released it (or been reclaimed) |
+| GPU streams of **two different clients** | Never one shared set (§5.10.7). The first client keeps it; the second client's GPU request falls back (`OTHER_CLIENT`) and runs on shared memory |
+| A GPU (RAW) stream + a shared-memory stream (a browser's RECTIFIED stream; any v8 client) | If the source's buffers are **CPU-mappable** (§9c), the shared-memory stream is served from them by the existing CPU path (lock, crop, rectify / convert, ring copy), and pays what it pays today; the GPU stream is unaffected. If they are not, the source cannot serve both: **the GPU path never takes a function away from another stream**, so the GPU streams are ended with `TRANSPORT_LOST` and the source goes back to CPU delivery (a reconfigure gap); their re-creation falls back with `CPU_CONSUMER` while the CPU consumer runs. From stage 4 the service serves such a stream itself from the GPU buffers (GPU rectify / convert into its ring), and nothing is ended |
+| The runtime's own vertical refinement (§5.9) | Reads luma at the estimator's cadence only (≤ 4 frames/s while settling, 3 frames per 30 s after). CPU-mappable buffers: it locks a held pair briefly, as today. Otherwise, in stages 1–3, it **pauses** on that camera while it runs GPU delivery: the last fit stays in force, `VALID` and `calibrationGeneration` do not move, and it resumes when CPU delivery does. Stage 2 adds a one-shot CPU sample from the plug-in for it |
+| Stills (§5.7) | Unchanged API. The still path must not depend on the stream's frames (§9c rule), so a still works while the stream runs GPU delivery |
+
+#### 5.10.6 CPU-side consumers in this mode
+
+The buffers may be GPU-only. Each consumer that needs pixels on a CPU picks one of three options:
+(a) a GPU downsample in the app plus a small readback, (b) a small CPU stream from the source
+alongside the GPU one, (c) a one-shot CPU frame on request.
+
+| Consumer | Recommendation | Why not the others |
+|---|---|---|
+| App auto-convergence, focus sharpness (luma of both eyes, low resolution) | (a) in the app: render each eye's luma at e.g. 320 px wide from the frame it already holds, read it back asynchronously | (b) costs another sensor output on an ISP budget shared with the tracker, for data the app's GPU already has; (c) adds an IPC round trip per sample |
+| App recording | (a): render the frame into the video encoder's input surface on the app's GPU | a CPU copy of every frame is the cost this mode removes |
+| App stills | the still API (§5.7), unchanged | stream frames are not stills (size, lossless path, capture state) |
+| Runtime refinement | CPU-mappable lock where available; else pause, then (c) from stage 2 | (a) needs a GPU pipeline in the service, which only stage 4 brings |
+| Tracking feed of a front, tracking-shared pair (inside the plug-in) | (b): a small CPU stream on the main lens alongside the GPU eyes, plug-in internal (stage 3) | the tracker cannot wait for a GPU readback; (c) is not a feed |
+| A shared-memory consumer of the same camera | §5.10.5 | |
+
+#### 5.10.7 Privacy and robustness
+
+A client that has imported a buffer keeps a kernel reference to it; nobody can take it back. The
+guarantees are therefore stated on **what is written into buffers a client can reach**:
+
+1. **One set, one client.** A buffer set exported to a client is used only for streams of that
+   client's consent subject (§7.1, §7.1.2). Another client never receives buffers of that set.
+2. **No frame after entitlement ends.** When the client's last GPU stream on the camera stops,
+   ends, is destroyed, its connection closes, or its frames are withheld (§7.2), the source stops
+   writing that set before any later frame is produced into it: the service closes the source if
+   nobody else uses it (**no linger** for a source whose set was exported), otherwise it retires the
+   set (§9c `NEW_BUFFER_SET`) and serves everybody else from fresh buffers after a reconfigure gap
+   (≤ 500 ms). Captures already in flight at that instant (exposure begun before it) may still
+   land; nothing exposed later does. While withheld, the client's set is not written at all.
+3. **Bounded holding.** `maxHeldFrames` per stream, enforced by the service; the budget rule of
+   §5.10.3; latest-wins in the service; release fences waited by the runtime with a timeout. A
+   client cannot stall the camera, the eye tracker or another client, and cannot drain the
+   source's buffers.
+4. **Read-only by contract, not by hardware.** The buffers are allocated for GPU sampling only,
+   but not every driver enforces usage on import: a client could write into a buffer it imported.
+   Rule 1 confines the damage to that client's own frames. The runtime's own consumers that read
+   an exported set (the refinement) bound their effect as today (the refinement's clamp,
+   |a| ≤ 6 px, |b| ≤ 2 px / 100 px), and a refinement fitted from a set is discarded with it when the
+   set is retired for a client that broke a rule (fence timeout).
+5. **RAW stays native-only.** The §7.5 rule is unchanged: no RAW to a present-owner or delegating
+   client, in either transport.
+
+#### 5.10.8 Kill switch, capability, diagnostics
+
+- **Kill switch:** `DXR_STEREO_CAMERA_GPU_BUFFERS=0` in the service's environment, or on Android the
+  short property **`debug.dxr.scam_gpu_buffers=0`** (the generic `debug.xrt.DXR_…` spelling would
+  exceed Android's 31-character property name and silently never be read; the environment wins
+  when both are set). Off: no camera lists the `AHARDWAREBUFFER` bit, every request falls back with
+  `DISABLED`. Read once at camera-manager create. It is a runtime lever, so it gets a census row in
+  `docs/roadmap/control-panel-performance-settings.md` (Appendix A, *Lifecycle*, beside
+  `DXR_STEREO_CAMERA`, Tier 1, process Svc) **in the implementation PR** that reads it:
+  `gen_lever_catalog.py --check` rejects a Tier 1 name no code under `src/xrt` reads.
+- **Logs:** one WARN per grant and per fallback (stream, camera, reason, `maxHeldFrames`), one per
+  `TRANSPORT_LOST`, one per set retired (why); the 5-s INFO stats gain held / limit-refused /
+  reclaimed / fence-timeout counts.
+- **Probe:** the Android camera probe test app gains a GPU-buffer mode (import, a per-frame
+  checksum of a test pattern, held-frame accounting).
+
+#### 5.10.9 Conformance
+
+An implementation passes these before it sets the transport bit on any camera. **H** = host test
+(hardware-free, every CI platform, a fake GPU-frame source whose "buffers" are opaque handles, in
+`tests_stereo_camera_manager`); **D** = device test.
+
+| # | Check | |
+|---|---|---|
+| 1 | A v8 client and a `SHARED_MEMORY` stream on a GPU-capable camera get byte-identical ring frames and never see a v9 struct written | H |
+| 2 | Discovery: no bit with the kill switch, with a plug-in without the §9c slots (`struct_size` short) or without the platform; the capability struct untouched (zero) then | H |
+| 3 | Every fallback reason, at start, with the stream then delivering ring frames | H |
+| 4 | Acquire without the chained struct: `VALIDATION_FAILURE`, nothing held | H |
+| 5 | Holding: `maxHeldFrames` held → `LIMIT_REACHED`; out-of-order, double and reclaimed-frame releases succeed as no-ops; an unknown index fails | H |
+| 6 | **Budget invariant** under an adversarial client (never releases, releases randomly, dies): the fake source's outstanding count never exceeds `max_frames_out`, and its frame rate never drops | H |
+| 7 | Reclaim on stop, destroy, end, withhold (foreground, lock, sharing off, consent Stop), connection drop: all held frames back to the source, after their fences | H |
+| 8 | Privacy rule 2: after each of those, the fake source records no write into the exported set of a frame exposed after the instant; a single-client source closes with no linger; a shared one retires the set | H |
+| 9 | Release fences: each fd owned exactly once (no leak, no double close, including error paths); never passed to the source; an unsignalled fence ends the stream after 1 s and the camera keeps its rate | H |
+| 10 | Two streams of one subject share a set with per-stream holding and refcounted return; a second subject falls back with `OTHER_CLIENT` | H |
+| 11 | A CPU consumer next to GPU-only delivery: `TRANSPORT_LOST` + CPU delivery (stage 1); served alongside when CPU-mappable | H |
+| 12 | Geometry: for each turn and crop, and for a source mode larger than the stream's, cropping + turning the fake's buffers reproduces the ring frame of the same stream pixel for pixel; `extent` and the calibration query agree | H |
+| 13 | Each buffer crosses the socket once per stream per set; a new set moves `bufferSetId`; old-set frames stay releasable | H |
+| 14 | Plug-in slot order and descriptor layout pinned (`tests_stereo_camera`) | H |
+| 15 | Import through Vulkan's external-format path on the target device; colours within tolerance of the same stream's ring frames (model / range honoured) | D |
+| 16 | Acquire fences honoured: no torn frames on a moving test pattern | D |
+| 17 | Withheld client: checksums of its cached buffers stop changing within one frame period of the withhold | D |
+| 18 | A client that holds its maximum and stops calling: source rate and eye-tracker rate unchanged; killing it returns every buffer | D |
+| 19 | Front, tracking-shared pair (stage 3): tracker rate unchanged with GPU delivery on | D |
+
+#### 5.10.10 Stages
+
+Stage 1 stands alone; each later stage adds without changing what an earlier one promised.
+
+| Stage | Scope | What changes where |
+|---|---|---|
+| 1 | RAW consumers (a camera app's viewfinder), any pair whose plug-in offers GPU frames | runtime: plug-in iface slots (header PR), then the service (grant / fallback, holding, reclaim, fences, budget, privacy binding, kill switch), IPC, client library, OpenXR entry points, sim fake + host tests; plug-in: GPU frames per §9c; camera app: import + release |
+| 2 | Recording and stills while in GPU delivery | camera app: encoder input surface, GPU luma for convergence / focus; plug-in: stills independent of stream frames, one-shot CPU sample slot; runtime: refinement uses it |
+| 3 | A front, tracking-shared pair, with the tracking feed kept alive | plug-in: a small CPU stream on the main lens beside the GPU eyes (its sensor-output combination checked on that pair first), advertises GPU frames on that camera only then; runtime: none beyond tests |
+| 4 | RECTIFIED consumers, the browser | runtime: a service GPU pass (import the eyes, sample the rectifier's map) into runtime-owned buffers, `RECTIFIED` in `supportedOutputs`, and shared-memory consumers served from GPU delivery by the same pass; browser: imports the buffers in its capture device. Runtime-owned output buffers make §5.10.7 rules 1–2 trivial for this path |
 
 ## 6. Coexistence with eye tracking
 
@@ -1003,6 +1260,8 @@ frame with a 250 ms cache:
   told `SUSPENDED`, while that stops being true. While the front pair is open it is also what keeps
   the display tracking the viewer, so an app in the background can never take it. The rule holds
   under the developer override too (§7.1.2 row 2). Rear cameras have no such rule.
+- **GPU-buffer streams (spec v9, §5.10):** withholding a stream's frames also reclaims the frames it
+  holds, and the source stops writing the buffer set exported to that client (§5.10.7 rule 2).
 - **Session lock:** every stream is suspended while the OS session is locked or switched away
   (Windows `WM_WTSSESSION_CHANGE` lock / console or remote disconnect, plus `SM_REMOTESESSION` at
   start; macOS `com.apple.screenIsLocked` and `NSWorkspaceSessionDidResignActive`; Android
@@ -1072,14 +1331,14 @@ The service queues, per connection (16 deep, oldest dropped), and the client dra
 | Result | When |
 |---|---|
 | `XR_STEREO_CAMERA_FRAME_NOT_READY_DXR` (success) | no frame newer than the last acquired |
-| `XR_ERROR_VALIDATION_FAILURE` | struct out of contract (unknown camera, format/transport not in the supported bits, RECTIFIED on a camera the service cannot rectify); (v8) a mode or still size the camera does not list, a control value out of range, an unknown still id |
+| `XR_ERROR_VALIDATION_FAILURE` | struct out of contract (unknown camera, format/transport not in the supported bits, RECTIFIED on a camera the service cannot rectify); (v8) a mode or still size the camera does not list, a control value out of range, an unknown still id; (v9) an `AHARDWAREBUFFER` stream with a format other than NV12 or an output not in `supportedOutputs`, an acquire on a GPU-buffer stream without `XrStereoCameraFrameHardwareBuffersDXR` chained, a release naming a frame the stream was never given |
 | `XR_ERROR_PERMISSION_INSUFFICIENT` | the OS camera privacy switch denies the app (§7.1 row 4, delegating clients included); RAW asked by a browser / delegating client; a client class that may not use cameras (or `xrCreateSession` from a `CAMERA_CONSUMER`); (v8) controls or a still on a stream whose frames are withheld right now (§7.2), a RAW still to a browser / delegating client |
 | `XR_ERROR_STEREO_CAMERA_CONSENT_REFUSED_DXR` | §7.1: the user / the stored decision refused, the prompt was unanswered or unavailable; retryable after consent. A browser maps it to `NotAllowedError`. A registered delegating client gets it too when its delegation was skipped — it declined (`DECLINE_DELEGATION_BIT`, §2a) or its entry is untrusted (§7.1.1) — and no stored Allow / prompt answer allowed it |
 | `XR_ERROR_STEREO_CAMERA_DISABLED_DXR` | §7.4: sharing is off (user toggle or `DXR_STEREO_CAMERA=0`) |
 | `XR_ERROR_STEREO_CAMERA_BUSY_DXR` | the plug-in could not open the source and its retry is pending; retry later. A browser maps it to `NotReadableError`. (v8) a start no single listed mode can serve together with the camera's started streams (§5.5) |
 | `XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR` | start / acquire on a stream the service ended (§7.4); destroy it and create a new one |
-| `XR_ERROR_FEATURE_UNSUPPORTED` | GPU transport requested on a platform without it; (v8) a control the camera does not have, a still on a camera without still sizes |
-| `XR_ERROR_LIMIT_REACHED` | more than 8 streams per camera service-wide; (v8) a still requested while the stream's previous still is pending or unreleased |
+| `XR_ERROR_FEATURE_UNSUPPORTED` | GPU transport requested on a platform without it (v9: a camera that lists the transport never returns this; a start it cannot serve falls back, §5.10.1); `xrReleaseStereoCameraFrameDXR` on a shared-memory stream; (v8) a control the camera does not have, a still on a camera without still sizes |
+| `XR_ERROR_LIMIT_REACHED` | more than 8 streams per camera service-wide; (v8) a still requested while the stream's previous still is pending or unreleased; (v9) an acquire while a GPU-buffer stream holds `maxHeldFrames` frames (§5.10.3) |
 | `XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR` (v8) | another stream holds this camera's controls (§5.6) |
 | `XR_ERROR_CALL_ORDER_INVALID` (v8) | controls or a still on a stream that is not started; a still acquired before its ready event |
 | `XR_ERROR_RUNTIME_FAILURE` | transient service refusal on a healthy pipe; retry |
@@ -1307,6 +1566,92 @@ Rules a plug-in must keep:
 | which mode the source runs (largest started), downscaling smaller streams, the rectifier per source size | listing modes it can run, switching on `set_mode` |
 | control ownership, consent / foreground gating, range checks, rectified → raw point mapping | applying the whole control state, AF triggers |
 | per-frame result transport, still sections, still rectification + conversion, events, timeouts | capture state per frame, capturing the still pair (or refusing / downsizing it) |
+
+## 9c. Plug-in contract, spec v9 (GPU frames) — PROPOSED
+
+**Proposed, not in `xrt_plugin.h` yet.** The slots below land in a separate header-only runtime PR
+once this design is accepted (§5.10.10 stage 1), so a revision of the design does not churn the
+plug-in ABI. ADR-020 applies unchanged: appended after `stereo_camera_get_calibration_generation`,
+gated by `struct_size`, announced by **`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`**, no
+`XRT_PLUGIN_API_VERSION_CURRENT` bump. A new feature macro is what the downstream-pin `features`
+gate keys on, so it opens the plug-in's repin PR by itself. No existing field changes meaning: a GPU
+frame has its own descriptor and its own release; `planes[]` never carry a pointer to it.
+
+```c
+// Capabilities: camera closed or open, any thread, cheap.
+struct xrt_plugin_stereo_camera_gpu_caps {
+	uint32_t struct_size;
+	uint32_t flags;          // XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS        can deliver GPU frames for this camera
+	                         // XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE  its buffers can be locked for CPU reads
+	                         // XRT_PLUGIN_STEREO_CAMERA_GPU_KEEPS_TRACKING  (tracking-shared camera) GPU delivery keeps the tracking feed at its rate
+	uint32_t max_frames_out; // frames the runtime may hold at once without the source running out of buffers
+	uint32_t reserved;
+};
+xrt_result_t (*stereo_camera_get_gpu_caps)(struct xrt_plugin_instance *inst, uint32_t index,
+                                           struct xrt_plugin_stereo_camera_gpu_caps *out);
+
+// Delivery: on the camera thread, like set_mode; a reconfigure (frames pause <= 500 ms, sequence keeps counting).
+#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU 0   // what every camera opens in; v8 frames
+#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU 1
+#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET 0x1   // flag: retire every buffer handed out so far
+xrt_result_t (*stereo_camera_set_delivery)(struct xrt_plugin_stereo_camera *cam, uint32_t delivery, uint32_t flags);
+
+// In GPU delivery, wait_frame returns frames of format XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR
+// (a new enum value; planes NULL, width/height = the SBS extent after crop + turn). The runtime then
+// takes the frame's descriptor (camera thread, after WAIT_OK, before release_frame):
+struct xrt_plugin_stereo_camera_gpu_frame {
+	uint32_t struct_size;
+	uint32_t flags;                           // XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE for this frame
+	xrt_graphics_buffer_handle_t buffer[2];   // per eye; the plug-in's reference, valid until release_gpu_frame
+	uint64_t buffer_id[2];                    // unique and stable per buffer for its set's life (never 0)
+	uint64_t buffer_set;                      // changes whenever the buffers change (mode switch, NEW_BUFFER_SET, reopen)
+	uint32_t eye_rect[2][4];                  // x, y, w, h in buffer pixels, before the turn
+	uint32_t eye_rotation;                    // clockwise degrees the plug-in would have applied when packing
+	int32_t acquire_fence[2];                 // sync_file per eye, ownership to the runtime; -1 = complete
+	uint32_t ycbcr_model, ycbcr_range;        // XrStereoCameraYcbcr*DXR values; 0 = unknown
+	uint64_t token;                           // names the frame in release_gpu_frame
+};
+xrt_result_t (*stereo_camera_take_gpu_frame)(struct xrt_plugin_stereo_camera *cam,
+                                             struct xrt_plugin_stereo_camera_gpu_frame *out);
+// Any thread, never blocks, exactly once per taken frame, always before stereo_camera_close.
+void (*stereo_camera_release_gpu_frame)(struct xrt_plugin_stereo_camera *cam, uint64_t token);
+```
+
+Rules a plug-in must keep:
+
+- **The runtime asks; the plug-in never switches by itself.** A camera opens in CPU delivery. Only
+  `set_delivery(GPU)` makes it deliver GPU frames, and only for a camera whose caps advertise
+  `GPU_PAIRS`. A plug-in setting may *withhold* the capability (a per-device opt-out); it never forces
+  GPU delivery on a runtime that did not ask.
+- **Taken frames are the runtime's.** After `take_gpu_frame`, `release_frame` ends only the wait
+  cycle. The plug-in must not let the producer write either buffer until `release_gpu_frame(token)`,
+  which may come from any thread, in any order, long after later frames. The runtime never holds more
+  than `max_frames_out` taken frames; when it holds that many the plug-in **drops** (latest-wins,
+  counted), it never blocks its capture callbacks or the producer.
+- **Retiring a set.** `set_delivery(GPU, NEW_BUFFER_SET)` stops issuing captures into every buffer
+  handed out so far before it returns, and delivers later frames in fresh buffers (`buffer_set`
+  moves). Old-set frames the runtime holds stay valid until released; the plug-in frees the old
+  buffers when the last is released. The same holds for `set_delivery(CPU)` and for `set_mode`.
+  The runtime uses this for the privacy rule (§5.10.7 rule 2) and closes the camera instead when no
+  other stream needs it.
+- **Release fences are not the plug-in's problem.** The runtime returns a frame only after every
+  client fence on it signalled, and passes none down.
+- **Geometry.** `eye_rect` + `eye_rotation` must produce exactly the eye CPU delivery would pack for
+  the same mode: the calibration does not change with the delivery. The runtime chooses the crop for
+  a stream of another aspect (centred rows) on top of the plug-in's `eye_rect`.
+- **CPU consumers.** With `GPU_CPU_MAPPABLE`, the runtime may `AHardwareBuffer_lock` a taken buffer
+  for reading (shared-memory streams, the refinement). Prefer buffers that are both GPU-sampled and
+  CPU-readable where the device configures them at the same rate; GPU-only buffers make every CPU
+  consumer end the GPU streams (§5.10.5).
+- **Stills** must not depend on stream frames while in GPU delivery (use the still outputs).
+- **Tracking-shared cameras** (§6) advertise `GPU_PAIRS` only with `GPU_KEEPS_TRACKING`: the tracking
+  feed keeps its rate in GPU delivery (e.g. its own small CPU output). Tracking still has priority.
+- **Capture state** (`get_capture_result`) works in both deliveries; per-eye times as before.
+
+| Runtime owns (v9) | Plug-in owns (v9) |
+|---|---|
+| whether a camera runs GPU delivery, grants, budget, holding, reclaim, client fences, privacy binding, the kill switch | advertising what the device can do, GPU buffers with stable ids, crop + turn metadata, acquire fences, dropping (never blocking) at its budget |
+| the frame descriptor to clients, buffer transfer once per stream per set | retiring a set on request, freeing buffers after the last release |
 
 ## 9a. Service-owned UVC side-by-side source (ADR-043 Amendment 4)
 
@@ -1639,12 +1984,14 @@ camera state change and per stream start/stop with the peer executable; INFO sta
 |---|---|---|
 | DisplayXR Browser (Windows, Android) | capture component → service, consent-delegating | exposes each camera to pages as an ordinary `getUserMedia` video device + one capability hint — [roadmap §B](../../roadmap/stereo-camera-source.md) |
 | Native call / capture apps | app → service | enumerate, calibration, RECTIFIED NV12 over shared memory |
+| Native camera apps (v9, design) | app → service | RAW frames as one hardware buffer per eye, rectified on the app's GPU with the RAW calibration + §5.9 refinement (§5.10) |
 | `displayxr-cli camera` | DIAG IPC | §11 |
 
 ## 13. Version history
 
 | Version | Change |
 |---|---|
+| 9 (design, not implemented) | **GPU-buffer frame delivery** (§5.10), appended, nothing renumbered, no struct changes size: `XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR` now means one AHardwareBuffer per eye per frame (the source's own buffers, by reference), not a ring. `XrStereoCameraHardwareBufferCapabilitiesDXR` (1004999471, on the properties: `supportedOutputs`, `maxHeldFrames`; offered exactly when `supportedTransports` has the bit), `XrStereoCameraStreamHardwareBufferInfoDXR` (1004999472, on the stream info: `fallbackReason`, granted `maxHeldFrames`), `XrStereoCameraFrameHardwareBuffersDXR` (1004999473, required on a GPU-buffer acquire: buffers, `bufferSetId` / `bufferIndex`, `eyeRect`, `eyeRotation`, acquire fences, Y'CbCr model / range), `XrStereoCameraFrameReleaseInfoDXR` (1004999474) + `xrReleaseStereoCameraFrameDXR`, `XR_STEREO_CAMERA_SLOT_NONE_DXR`, `XrStereoCameraOutputFlagsDXR`, `XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR` = 5. Start falls back to shared memory instead of failing; a held frame is never written; per-stream holding cap + source budget so no client can block the camera; reclaim on stop / end / withhold / disconnect; client release fences waited by the runtime, never forwarded to the source; an exported buffer set serves one client and stops being written when that client's entitlement ends. Kill switch `DXR_STEREO_CAMERA_GPU_BUFFERS` / `debug.dxr.scam_gpu_buffers`. Proposed plug-in slots (§9c, `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`) land in a separate header PR. No runtime offers the transport until the implementation lands |
 | 8 | A camera app, not only a call (appended; no public struct changes size; nothing renumbered). **Modes** (§5.5): `xrEnumerateStereoCameraModesDXR` → `XrStereoCameraModeDXR` (`XR_TYPE_STEREO_CAMERA_MODE_DXR` = 1004999319; flags `DEFAULT` / `STREAM` / `STILL`), every camera lists at least its default; `XrStereoCameraStreamModeInfoDXR` (1004999460) chained on the stream create info (absent = the default mode, v7 unchanged) or on the calibration query (numbers for that size); every mode has the default's horizontal field of view about the same axis with a possibly different vertical extent (a 4:3 mode beside a 16:9 default), its calibration derived from the default's (scale by width, principal point kept about the centre); the source runs the smallest mode serving every started stream, the others get their centred rows downscaled by the service (never letterboxed or stretched), a start no single mode can serve with the started streams is `BUSY`, a switch is a reconfigure gap (≤ 500 ms) and never ends a stream unless the source refuses it (then `SOURCE_BUSY` for the streams it cannot serve). **Controls** (§5.6): `XrStereoCameraControlCapabilitiesDXR` (1004999461) chained on the properties; `xrSetStereoCameraControlsDXR` (`XrStereoCameraControlsDXR`, 1004999462: focus mode, focus distance in dioptres, metering point in the stream's left eye, EV) / `xrReleaseStereoCameraControlsDXR`; one holder per camera (`XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR` = −1004999468), started streams only, frames-withheld streams refused, and the hold is lost the moment the holder's frames are withheld (the client is told `SUSPENDED`, re-applies on `AVAILABLE`); `XrStereoCameraCaptureResultDXR` (1004999463) chained on a frame or a still. **Stills** (§5.7): `xrRequestStereoCameraStillDXR` (`XrStereoCameraStillRequestDXR`, 1004999464) → `XrEventDataStereoCameraStillReadyDXR` (1004999466) / `…StillFailedDXR` (1004999467) → `xrAcquireStereoCameraStillDXR` (`XrStereoCameraStillDXR`, 1004999465: a read-only section + layout, chained capture result + calibration) / `xrReleaseStereoCameraStillDXR`; one still per stream at a time; the stream may pause (≤ 1 s) and resumes by itself; a tracking-shared camera may refuse or downsize. Shared memory only; the `AHardwareBuffer` still transport is the next step (1004999469 held back). Hardened against the first real source (Leia Android): `XrStereoCameraStillDXR::sourceFlags` with `XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR` (a per-lens JPEG still), `XrStereoCameraControlCapabilitiesDXR::defaultFocusDistanceDiopters` (a pair's fixed default focus; −1 = not fixed / unknown) — both in what was tail padding, no size change; a mode's `maxFrameRate` 0 = not known yet, measured once it runs; per-eye capture times only when each lens is stamped on its own; a pair may advertise only `MANUAL` + `LOCKED`. Plug-in contract §9b: eight appended slots (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL`), no ABI bump **Refinement for RAW consumers** (§5.9): `XrStereoCameraVerticalRefinementDXR` (`XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR` = 1004999470) chained on the calibration query; the refinement now also runs with only RAW streams started. The `rightFromLeft` convention is stated with its equations (§4) — no number changed. **Plug-in calibration changes** (§9b): appended slot `stereo_camera_get_calibration_generation` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`): the service re-reads a camera's calibration when its plug-in's generation moves, rebuilds the rectifier and moves `calibrationGeneration`; no struct changes size. **Calibration source** (§4, §9b): `XrStereoCameraCalibrationDXR::source` (`XrStereoCameraCalibrationSourceDXR`: `UNKNOWN` / `FACTORY` / `MEASURED`) for `RAW` and `RECTIFIED` alike, in what was tail padding (no 64-bit size change); plug-in side `xrt_plugin_stereo_camera_calibration::source`, appended and `struct_size`-gated (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE`), re-read with the calibration on a generation change; a plug-in without it reads `UNKNOWN`. |
 | 7, as built | No API change. NV12/BGRA conversions are BT.601 full range (§5.3). |
 | 7 | `XR_STEREO_CAMERA_RECTIFIABLE_BIT_DXR` = `0x20` (appended): set by the runtime exactly when a RECTIFIED stream of the camera delivers rectified frames (natively rectified, or the service's rectifier accepted the calibration at registration). It is the pre-start signal a rectified-only consumer needs: `CALIBRATED` stays set on a pair whose geometry the rectifier rejected, and the RECTIFIED calibration query is a consent point, so neither can be used to filter a camera list. A plug-in's own value of the bit is ignored. Also `XrStereoCameraOrientationDXR` (`XR_TYPE_STEREO_CAMERA_ORIENTATION_DXR` = 1004999318), chained on `XrStereoCameraPropertiesDXR::next`: the clockwise rotation (0/90/180/270) that makes the published frame upright in the device's natural orientation, Camera2 `SENSOR_ORIENTATION` semantics, or `XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR` (`0xFFFFFFFF`); the consumer pre-sets UNKNOWN (§3). Plug-in contract (§9): appended `xrt_plugin_stereo_camera_info::frame_orientation` (0 = unknown, `XRT_PLUGIN_STEREO_CAMERA_INFO_HAS_FRAME_ORIENTATION`); the UVC source reports UNKNOWN (§9a). `displayxr-cli camera list` prints it. No public struct changes size, nothing renumbered |
