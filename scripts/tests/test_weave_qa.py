@@ -323,16 +323,26 @@ class OptionalFilters(unittest.TestCase):
 
 
 class ReflectionFit(unittest.TestCase):
-    def test_reflection_on_the_dim_steps_is_flagged(self):
-        """A streak on the dim grey steps tilts the black-vs-lit fit downward. The slope is clamped at 0,
-        and the level must be refitted with it: keeping the sloped fit's intercept put the line far
-        above every point, and nothing was flagged (found in the guide's dry run, Dec 3)."""
+    """sweep.reflection_segments on the black row's levels (camera units) against the lit rows'."""
+    NAMES = [f"grey{v}" for v in (8, 12, 16, 20, 26, 32, 40, 48)]
+    LIT = [161, 162, 164, 167, 172, 178, 187, 197]
+
+    def seg(self, black):
+        return {n: {"black": b, "lit": li, "xt": 5.0, "check": 1.0} for n, b, li in zip(self.NAMES, black, self.LIT)}
+
+    def test_streak_on_the_middle_steps_is_flagged(self):
         import sweep
-        names = [f"grey{v}" for v in (8, 12, 16, 20, 26, 32, 40, 48)]
-        black = [160, 200, 203, 179, 160, 160, 160, 160]
-        lit = [161, 162, 164, 167, 172, 178, 187, 197]
-        seg = {n: {"black": b, "lit": li, "xt": 5.0, "check": 1.0} for n, b, li in zip(names, black, lit)}
-        self.assertEqual(sorted(sweep.reflection_segments(seg)), ["grey12", "grey16", "grey20"])
+        self.assertEqual(sorted(sweep.reflection_segments(self.seg([160, 160, 160, 160, 200, 203, 160, 160]))),
+                         ["grey26", "grey32"])
+
+    def test_black_row_brighter_on_one_side_is_not_a_reflection(self):
+        import sweep   # the panel's black is not even across the screen: no flags for a smooth change
+        self.assertEqual(sweep.reflection_segments(self.seg([190, 186, 182, 178, 174, 170, 166, 162])), set())
+
+    def test_known_limit_streak_on_the_dimmest_steps_is_missed(self):
+        """Documents the limit in sweep._black_fit: if this starts flagging, check the clean runs too."""
+        import sweep
+        self.assertEqual(sweep.reflection_segments(self.seg([160, 200, 203, 179, 160, 160, 160, 160])), set())
 
 
 class LiveGuide(unittest.TestCase):
