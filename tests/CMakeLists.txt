@@ -155,6 +155,7 @@ set(tests
     tests_oxr_legacy_mode_rule
     tests_oxr_mode_fillable_rule
     tests_oxr_mode_observed_rule
+    tests_comp_multi_mode_wish
     tests_oxr_tracking_properties_rule
     tests_oxr_hosted_raw_views_rule
     tests_oxr_input_providers_rule
@@ -1498,6 +1499,13 @@ target_include_directories(
 	tests_oxr_mode_observed_rule PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr
 	)
 target_link_libraries(tests_oxr_mode_observed_rule PRIVATE xrt-interfaces)
+
+# The per-session hardware 2D/3D wish across a session end -> begin bounce
+# (comp_multi_mode_wish.h): recorded while the render path is down, re-told to
+# a reused (cached) display processor. Pure header, no device.
+target_include_directories(
+	tests_comp_multi_mode_wish PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/multi
+	)
 
 # #1631 — what XrSystemTrackingProperties advertises on a 3D display: the head's
 # own flags OR the display processor's eye-tracking capability OR any tracked
