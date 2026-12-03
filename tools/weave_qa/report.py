@@ -148,7 +148,7 @@ def speeds(pos, fps, k=3):
     return out
 
 
-def analyse_run(run, limit, log=print):
+def analyse_run(run, limit, log=print, filters=None):
     d = frames_dir(run)
     if d is None:
         return None
@@ -163,6 +163,9 @@ def analyse_run(run, limit, log=print):
             pass
     t0 = time.perf_counter()
     per_frame = sweep.all_frame_records(frames, sweep.PANEL_MM, log=lambda *_: None)
+    fst = None
+    if filters:
+        per_frame, fst = sweep.apply_filters(per_frame, fps=fps, **filters)
     rep = sweep.analyse_records(per_frame, fps, 0.5, sweep.PANEL_MM)
     took = time.perf_counter() - t0
     if "error" not in rep:
@@ -200,7 +203,7 @@ def analyse_run(run, limit, log=print):
         w["speed"] = round(float(np.median(sv)), 1) if sv else None
     return {"run": run, "frames_dir": d, "frames": frames, "fps": fps, "per_frame": per_frame,
             "rep": rep, "passed": ok, "summary": why, "windows": wins, "fr": fr,
-            "analysis_s": round(took, 1)}
+            "analysis_s": round(took, 1), "filters": fst}
 
 
 def lag_finding(wins, limit):
@@ -683,9 +686,10 @@ def run_page(res, meta, picks, best, stills, video, limit):
     n = len(fr)
     title = f"Weave QA {meta['name']}"
     b = ['<a class="back" href="../../index.html">&larr; All runs</a>'
-         f'<h1>Weave QA run {_esc(meta["name"])}</h1>'
+         f'<h1>Weave QA run {_esc(meta["name"])}{" (with filters)" if res.get("filters") else ""}</h1>'
          f'<p class="sub">{_esc(meta.get("started") or "")} · target: <b>{_esc(meta["target"])}</b> · {n} camera frames at '
-         f'{res["fps"]:g} fps · limit {limit:g} % per lens · analysed in {res["analysis_s"]} s</p>']
+         f'{res["fps"]:g} fps · limit {limit:g} % per lens · analysed in {res["analysis_s"]} s</p>'
+         f'<p class="sub">{_esc(sweep.filters_text(res.get("filters")))}</p>']
     chip = "pass" if res["passed"] else "fail"
     b.append(f'<div class="card verdict"><span class="chip {chip}">{"✓ PASS" if res["passed"] else "✕ FAIL"}</span>'
              f'<span>{_esc(res["summary"])}</span></div>')
@@ -789,15 +793,16 @@ def run_page(res, meta, picks, best, stills, video, limit):
     return page(title, "".join(b), f"Weave QA run {meta['name']}: {res['summary']}")
 
 
-def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print):
-    """Analyse one run and write its report. -> summary dict (also report_summary.json)."""
+def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
+    """Analyse one run and write its report. -> summary dict (also report_summary.json).
+    With filters (sweep.apply_filters arguments) the report goes to <run>/report_filtered."""
     meta = run_meta(run)
-    res = analyse_run(run, limit, log)
+    res = analyse_run(run, limit, log, filters)
     if res is None:
         log(f"{meta['name']}: no camera frames, skipped")
         return None
     res["name"] = meta["name"]
-    out = out or os.path.join(run, "report")
+    out = out or os.path.join(run, "report_filtered" if filters else "report")
     os.makedirs(out, exist_ok=True)
     for old in glob.glob(os.path.join(out, "frame_*.jpg")):
         os.remove(old)
@@ -815,6 +820,8 @@ def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print):
             "clean_to_mm_s": lag["clean_to"] if lag else None,
             "max_speed_mm_s": lag["max_speed"] if lag else None,
             "report": os.path.join(out, "report.html"),
+            "filters": res.get("filters"), "filters_text": sweep.filters_text(res.get("filters")),
+            "lens_separation_mm": res["rep"].get("lens_separation_mm"),
             "points": [{"t": f["t"], "state": f["state"], "pos": f["pos"]} for f in res["fr"] if f["pos"]],
             "speed_points": [[w["speed"], max([v for v in (w["L"], w["R"]) if v is not None], default=None), w["state"],
                               round((w["t0"] + w["t1"]) / 2, 2)] for w in res["windows"] if w.get("speed") is not None]}
@@ -836,6 +843,22 @@ def load_summaries(root):
     return out
 
 
+def load_pairs(root):
+    """(without, with filters) report summaries of every run under root that has both."""
+    out = []
+    for d in sorted(glob.glob(os.path.join(root, "*"))):
+        got = []
+        for sub in ("report", "report_filtered"):
+            try:
+                with open(os.path.join(d, sub, "report_summary.json")) as f:
+                    got.append(json.load(f))
+            except (OSError, ValueError):
+                got.append(None)
+        if got[0] and got[1]:
+            out.append(tuple(got))
+    return out
+
+
 def build_index(summaries, out, limit=LIMIT):
     os.makedirs(out, exist_ok=True)
     S = [s for s in summaries if s]
@@ -843,6 +866,8 @@ def build_index(summaries, out, limit=LIMIT):
     rel = lambda p: os.path.relpath(p, out).replace("\\", "/")  # noqa: E731
     b = ["<h1>Weave QA runs</h1>",
          f'<p class="sub">{len(S)} runs · limit {limit:g} % per lens · built {time.strftime("%Y-%m-%d %H:%M")}</p>']
+    if os.path.isfile(os.path.join(out, "compare.html")):
+        b.append('<p><a href="compare.html">The same runs with and without the optional filters &rarr;</a></p>')
     npass = sum(1 for s in S if s["passed"])
     b.append(f'<div class="card stats"><div class="stat"><b>{npass} of {len(S)}</b><span>runs passed</span></div>'
              f'<div class="stat"><b>{sum(s["frames"] for s in S)}</b><span>camera frames</span></div>'
@@ -902,6 +927,103 @@ def build_index(summaries, out, limit=LIMIT):
     return p
 
 
+def _side(sm):
+    """Compact result of one summary for the comparison table."""
+    if not sm:
+        return "--", "--", "--", "--"
+    kind = sm.get("verdict_kind")
+    chip = (f'<span class="tag" style="background:{"var(--good)" if sm["passed"] else "var(--crit)"};color:#fff">'
+            f'{"PASS" if sm["passed"] else "FAIL"}</span>')
+    if kind in ("2d", "swapped", "error"):
+        what = {"2d": "2D fallback", "swapped": "eyes swapped", "error": "not readable"}[kind]
+        return chip + _esc(what), "--", "--", str(sm.get("windows_used", 0))
+    med, w = sm.get("median") or {}, sm.get("worst") or {}
+    return (chip, f'{_fmt(med.get("L"))} / {_fmt(med.get("R"))}',
+            _fmt(max(w["L"], w["R"])) if w else "--", str(sm.get("windows_used", 0)))
+
+
+def compare_notes(pairs):
+    """Plain-language lines on what the filters changed, run by run."""
+    notes = []
+    for a, b in pairs:
+        if not a or not b:
+            continue
+        n = a["name"]
+        if a["passed"] != b["passed"]:
+            notes.append(f'{n}: verdict changes from {"PASS" if a["passed"] else "FAIL"} to '
+                         f'{"PASS" if b["passed"] else "FAIL"}.')
+        if a.get("verdict_kind") == "crosstalk" and b.get("verdict_kind") == "crosstalk":
+            for l in "LR":
+                x, y = (a.get("median") or {}).get(l), (b.get("median") or {}).get(l)
+                if x is not None and y is not None and abs(y - x) >= 3:
+                    notes.append(f"{n}: median crosstalk of the {'left' if l == 'L' else 'right'} lens "
+                                 f"{x:g} % -> {y:g} %.")
+        wa, wb = a.get("windows_used", 0), b.get("windows_used", 0)
+        if wa and wb < 0.6 * wa:
+            notes.append(f"{n}: only {wb} of {wa} half-second readings are left, so the filtered result rests on "
+                         "much less data. Treat it as a hint, not a measurement.")
+    return notes
+
+
+def build_compare(pairs, out, limit=LIMIT, title="Weave QA: with and without the optional filters", intro=""):
+    """One page: every run without and with the optional filters, side by side.
+    pairs = [(summary without, summary with)]. -> path of compare.html in out."""
+    os.makedirs(out, exist_ok=True)
+    pairs = [(a, b) for a, b in pairs if a or b]
+    pairs.sort(key=lambda p: (p[0] or p[1]).get("started") or (p[0] or p[1])["name"])
+    rel = lambda p: os.path.relpath(p, out).replace("\\", "/")  # noqa: E731
+    on = next((b.get("filters") for _, b in pairs if b and b.get("filters")), None) or {}
+    blur_thr = on.get("reject_blur") if on.get("reject_blur") is not None else sweep.BLUR_MIN_SHARP
+    b_ = ['<a class="back" href="index.html">&larr; All runs</a>' if os.path.isfile(os.path.join(out, "index.html")) else "",
+          f"<h1>{_esc(title)}</h1>",
+          f'<p class="sub">{len(pairs)} runs · limit {limit:g} % per lens · built {time.strftime("%Y-%m-%d %H:%M")}</p>']
+    if intro:
+        b_.append(f'<div class="card">{intro}</div>')
+    b_.append('<div class="card"><b>The two optional filters</b><ul>'
+              f'<li><b>Blur rejection</b> (<code>--reject-blur</code>): a lens frame whose marker edges are smeared '
+              f'(sharpness below {blur_thr:g}) or whose screen moved more than {sweep.BLUR_MAX_MOTION:g} px per 1/30 s '
+              '(one camera frame) gives no crosstalk reading. Its position still counts.</li>'
+              "<li><b>Reflection mask</b> (<code>--mask-reflections</code>): the pattern's black row is black in both "
+              "views, so light there is room light reflected off the glass. Part of it is flare from the lit rows next "
+              "to it, which grows with their brightness; light above that is a reflection, and that segment is left "
+              "out. A reflection on the black row makes crosstalk read <i>lower</i> than it is, because the black row "
+              "is subtracted from the other eye's row.</li></ul>"
+              '<p class="sub">Both are off by default, so ordinary runs stay comparable with every earlier run.</p></div>')
+    npa = sum(1 for a, _ in pairs if a and a["passed"])
+    npb = sum(1 for _, b in pairs if b and b["passed"])
+    nch = sum(1 for a, b in pairs if a and b and a["passed"] != b["passed"])
+    b_.append(f'<div class="card stats"><div class="stat"><b>{npa} of {len(pairs)}</b><span>passed without</span></div>'
+              f'<div class="stat"><b>{npb} of {len(pairs)}</b><span>passed with filters</span></div>'
+              f'<div class="stat"><b>{nch}</b><span>verdicts changed</span></div></div>')
+    notes = compare_notes(pairs)
+    b_.append("<h2>What changed</h2>" + ('<div class="card"><ul>' + "".join(f"<li>{_esc(x)}</li>" for x in notes) +
+                                         "</ul></div>" if notes else '<div class="card">Nothing material.</div>'))
+    rows = []
+    for a, b in pairs:
+        r0 = a or b
+        sa, sb = _side(a), _side(b)
+        links = " · ".join(f'<a href="{rel(x["report"])}">{t}</a>' for x, t in ((a, "without"), (b, "with")) if x)
+        removed = (b or {}).get("filters_text", "").replace("optional filters: ", "")
+        rows.append(f'<tr><td>{_esc(r0["name"])}<br><span class="sub">{_esc(r0.get("target") or "")}</span></td>'
+                    f'<td>{sa[0]}</td><td class="num">{sa[1]}</td><td class="num">{sa[2]}</td><td class="num">{sa[3]}</td>'
+                    f'<td>{sb[0]}</td><td class="num">{sb[1]}</td><td class="num">{sb[2]}</td><td class="num">{sb[3]}</td>'
+                    f'<td class="sub">{_esc(removed)}</td><td>{links}</td></tr>')
+    b_.append("<h2>Run by run</h2>"
+              '<div class="card tbl"><table><tr><th rowspan="2">run</th><th colspan="4">without filters (default)</th>'
+              '<th colspan="4">with filters</th><th rowspan="2">what the filters removed</th>'
+              '<th rowspan="2">reports</th></tr>'
+              "<tr><th>result</th><th>median L / R %</th><th>worst %</th><th>readings</th>"
+              "<th>result</th><th>median L / R %</th><th>worst %</th><th>readings</th></tr>"
+              f'{"".join(rows)}</table></div>'
+              '<p class="sub">Readings = half-second windows in which both lenses read both patterns. A run marked 2D '
+              "fallback is one where the tracker lost the camera; the filters cannot change that.</p>")
+    html_ = page(title, "".join(b_), f"{npa} vs {npb} of {len(pairs)} runs passed without / with the filters")
+    p = os.path.join(out, "compare.html")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(html_)
+    return p
+
+
 def main():
     ap = argparse.ArgumentParser(description="Weave QA HTML reports")
     ap.add_argument("runs", nargs="*", help="run folders")
@@ -910,9 +1032,20 @@ def main():
     ap.add_argument("--ffmpeg")
     ap.add_argument("--max-crosstalk", type=float, default=LIMIT)
     ap.add_argument("--index-only", action="store_true", help="with --index: rebuild the index from existing run reports")
+    ap.add_argument("--reject-blur", type=float, nargs="?", const=sweep.BLUR_MIN_SHARP, default=None, metavar="MIN_SHARP",
+                    help="optional filter (see weave_qa.py); with it, each run is reported with and without")
+    ap.add_argument("--mask-reflections", action="store_true", help="optional filter (see weave_qa.py)")
+    ap.add_argument("--intro", metavar="HTML_FILE", help="a findings snippet to put at the top of compare.html")
     a = ap.parse_args()
+    intro = open(a.intro, encoding="utf-8").read() if a.intro else ""
+    flt = ({"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
+           if a.reject_blur is not None or a.mask_reflections else None)
     if a.index and a.index_only:
-        print("index:", build_index(load_summaries(a.index), a.out or a.index, a.max_crosstalk))
+        out = a.out or a.index
+        pairs = load_pairs(a.index)
+        if any(b for _, b in pairs):
+            print("with vs without:", build_compare(pairs, out, a.max_crosstalk, intro=intro))
+        print("index:", build_index(load_summaries(a.index), out, a.max_crosstalk))
         return
     runs = list(a.runs)
     if a.index:
@@ -920,6 +1053,10 @@ def main():
     if not runs:
         ap.error("no runs given")
     summ = [build_run(r, ffmpeg=a.ffmpeg, limit=a.max_crosstalk) for r in runs]
+    if flt:
+        filt = [build_run(r, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, filters=flt) for r in runs]
+        out = a.out or a.index or runs[0]
+        print("with vs without:", build_compare(list(zip(summ, filt)), out, a.max_crosstalk, intro=intro))
     if a.index:
         print("index:", build_index(summ, a.out or a.index, a.max_crosstalk))
 

@@ -251,5 +251,52 @@ class SweepGeometry(unittest.TestCase):
         self.assertIsNone(sweep.detect(img))
 
 
+@unittest.skipUnless(HAVE_CV, "the sweep filters need numpy and opencv-python")
+class OptionalFilters(unittest.TestCase):
+    """sweep.apply_filters: off by default, and each filter does only its own job."""
+
+    @staticmethod
+    def _rec(lens="L", sharp_min=0.35, corner_x=100.0, reflect=None):
+        import numpy as np
+        seg = {}
+        for k, lit in zip(("grey8", "grey12", "grey16", "grey20", "grey26", "grey32"), (50, 60, 70, 90, 110, 130)):
+            black = 40.0 + 0.1 * lit                       # flare from the lit rows: grows with them
+            xt = 5.0
+            if k == reflect:                                # room light on this segment's black row
+                black, xt = black + 40.0, -20.0             # (hides crosstalk: wrong - black goes negative)
+            seg[k] = {"xt": xt, "check": 1.0, "black": black, "lit": float(lit)}
+        corners = {0: np.array([[corner_x, 50.0]] * 4)}
+        r = {"lens": lens, "pattern": "A", "corners": corners, "seg": seg,
+             "q": {"sharp_min": sharp_min, "sharp": sharp_min, "margin": 1.0}}
+        r["xt"] = __import__("sweep")._seg_xt(r)
+        return r
+
+    def test_off_changes_nothing(self):
+        import sweep
+        pf = [[self._rec(reflect="grey20")], [self._rec(sharp_min=0.1)]]
+        out, st = sweep.apply_filters(pf)
+        self.assertEqual([r["xt"] for f in out for r in f], [r["xt"] for f in pf for r in f])
+        self.assertEqual(sweep.filters_text(st), "optional filters: off")
+
+    def test_blur_drops_smeared_and_fast_frames_only(self):
+        import sweep
+        pf = [[self._rec(corner_x=100)], [self._rec(sharp_min=0.1, corner_x=105)], [self._rec(corner_x=300)]]
+        out, st = sweep.apply_filters(pf, reject_blur=sweep.BLUR_MIN_SHARP)
+        self.assertIsNotNone(out[0][0]["xt"])
+        self.assertIsNone(out[1][0]["xt"])                 # smeared edges
+        self.assertIsNone(out[2][0]["xt"])                 # moved 195 px in a frame
+        self.assertEqual(st["blur_rejected"], 2)
+        self.assertIsNotNone(pf[1][0]["xt"])               # the input is not changed
+
+    def test_reflection_found_and_left_out(self):
+        import sweep
+        r = self._rec(reflect="grey20")
+        self.assertEqual(sweep.reflection_segments(r["seg"]), {"grey20"})
+        self.assertEqual(sweep.reflection_segments(self._rec()["seg"]), set())   # flare alone is not a reflection
+        out, st = sweep.apply_filters([[r]], mask_reflections=True)
+        self.assertAlmostEqual(out[0][0]["xt"], 5.0)
+        self.assertEqual(st["segments_masked"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

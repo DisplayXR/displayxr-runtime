@@ -146,6 +146,13 @@ def pace(seconds, pass_s, stop):
         stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
 
 
+def filters_of(a):
+    """The optional analysis filters asked for (None = off, the default)."""
+    if a.reject_blur is None and not a.mask_reflections:
+        return None
+    return {"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
+
+
 def run_sweep(a, out, report, log, release):
     """Record while the camera is moved by hand, then analyse by time window.
     release() gives the panel and the tracker back as soon as the recording ends."""
@@ -167,7 +174,9 @@ def run_sweep(a, out, report, log, release):
     beep(2)
     release()
     log(f"recorded {n} frames; analysing (about {max(10, n // 3)} s)")
-    rep = sweep.analyse_sweep(d, fps=a.sweep_fps, window_s=a.window_s, panel_mm=a.panel_mm, log=log)
+    rep = sweep.analyse_sweep(d, fps=a.sweep_fps, window_s=a.window_s, panel_mm=a.panel_mm, log=log,
+                              filters=filters_of(a))
+    log(sweep.filters_text(rep.get("filters")))
     ok, why = sweep.judge(rep, a.max_crosstalk)
     rep["passed"], rep["summary"] = ok, why
     with open(os.path.join(d, "sweep_report.json"), "w") as f:
@@ -275,10 +284,16 @@ def run(a, log=print):
         try:
             import report as rpt
             s = rpt.build_run(out, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, log=log)
-            root = os.path.dirname(os.path.normpath(out))
-            idx = rpt.build_index(rpt.load_summaries(root), root, a.max_crosstalk)
             report["html"] = s["report"] if s else None
             log(f"report: {report['html']}")
+            if filters_of(a):            # the same run with the optional filters, and the two side by side
+                sf = rpt.build_run(out, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, log=log, filters=filters_of(a))
+                cmp_ = rpt.build_compare([(s, sf)], out, a.max_crosstalk)
+                report["html_filtered"], report["html_compare"] = (sf["report"] if sf else None), cmp_
+                log(f"with filters: {report['html_filtered']}")
+                log(f"with vs without: {cmp_}")
+            root = os.path.dirname(os.path.normpath(out))
+            idx = rpt.build_index(rpt.load_summaries(root), root, a.max_crosstalk)
             log(f"all runs: {idx}")
         except Exception as e:  # noqa: BLE001
             log(f"report not built: {e}")
@@ -317,6 +332,13 @@ def main():
     ap.add_argument("--minutes", type=float, default=10.0, help="tracking_target_until: fall back to faces after")
     ap.add_argument("--max-crosstalk", type=float, default=15.0, help="fail above this, per lens (%%)")
     ap.add_argument("--no-switch", action="store_true", help="leave the tracker's target alone")
+    ap.add_argument("--reject-blur", type=float, nargs="?", const=sweep.BLUR_MIN_SHARP, default=None,
+                    metavar="MIN_SHARP", help="optional, off by default: leave out blurred lens frames "
+                    f"(marker edge sharpness below MIN_SHARP, default {sweep.BLUR_MIN_SHARP}, or the screen moved more "
+                    f"than {sweep.BLUR_MAX_MOTION:g} px since the last frame). The report is built with and without.")
+    ap.add_argument("--mask-reflections", action="store_true",
+                    help="optional, off by default: leave out pattern segments under a reflection (light on the "
+                         "black row the pattern cannot explain). The report is built with and without.")
     a = ap.parse_args()
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:

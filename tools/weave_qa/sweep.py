@@ -123,7 +123,14 @@ def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQ
             "size": (int(part_wh[0] * squeeze), part_wh[1]),
             # Very large values are real when the self-check holds: the lens sees the
             # OTHER eye's view and almost none of its own (eyes swapped for this lens).
-            "xt": float(np.median(good)) if good else None}
+            "xt": float(np.median(good)) if good else None,
+            # per segment, for the optional filters (--mask-reflections): crosstalk, self-check
+            # and the black row's camera level (room light reflected off the glass)
+            "seg": {k: {"xt": None if np.isnan(v["xt"]) else float(v["xt"]),
+                        "check": None if np.isnan(v["check"]) else float(v["check"]),
+                        "black": float(np.nanmean(lev[1, s_])) if not np.isnan(lev[1, s_]).all() else None,
+                        "lit": (float(np.nanmean(lev[[0, 2, 3], s_])) if not np.isnan(lev[[0, 2, 3], s_]).all() else None)}
+                    for s_, (k, v) in enumerate(seg.items())}}
 
 
 def pick_markers(ids, corners):
@@ -186,12 +193,134 @@ def all_frame_records(frames, panel_mm, squeeze=SQUEEZE, log=print):
         return list(ex.map(lambda fp: frame_records(fp, panel_mm, squeeze), frames))
 
 
+# ------------------------------------------------------------------ optional filters
+# Both are OFF by default, so a run's numbers stay comparable with every earlier run. A report
+# says which were on. They change only which measurements count, never the geometry.
+BLUR_MIN_SHARP = 0.25     # --reject-blur: edge sharpness of the blurriest marker side (share of
+                          # the edge contrast per px; a crisp edge reads ~0.3-0.45)
+BLUR_MAX_MOTION = 30.0    # --reject-blur: px the screen moved in the camera image per 1/30 s
+REFLECT_MARGIN = 15.0     # --mask-reflections: black-row camera level above the lens's darkest
+                          # segments that marks a segment as under a reflection
+
+
+def _seg_xt(r, skip=None):
+    """A lens record's crosstalk from its segments, leaving out the names in skip."""
+    good = [v["xt"] for k, v in r["seg"].items() if k.startswith("grey") and v["xt"] is not None
+            and v["check"] is not None and CHECK_LO <= v["check"] <= CHECK_HI and k not in (skip or ())]
+    return float(np.median(good)) if good else None
+
+
+def reflection_segments(seg):
+    """Names of the segments under a reflection, or None when it cannot be told.
+
+    The black row also picks up light scattered from the lit rows above and below it (lens flare
+    and the panel's own diffusion), and that grows with how bright the segment's rows are. So the
+    black level is modelled as  floor + k * lit  over the lens's segments (a robust straight-line
+    fit), and a segment whose black row sits more than REFLECT_MARGIN above that line has extra
+    light the pattern cannot explain: a reflection."""
+    pts = [(k, v["lit"], v["black"]) for k, v in seg.items()            # grey steps only: the colour
+           if k.startswith("grey") and v.get("lit") is not None and v["black"] is not None]  # ones scatter differently
+    if len(pts) < 5:
+        return None
+    x = np.array([p[1] for p in pts])
+    y = np.array([p[2] for p in pts])
+    keep = np.ones(len(x), bool)
+    for _ in range(3):                                   # fit, drop the worst high points, refit
+        A = np.stack([np.ones(keep.sum()), x[keep]], 1)
+        (a, b), *_ = np.linalg.lstsq(A, y[keep], rcond=None)
+        b = max(b, 0.0)
+        res = y - (a + b * x)
+        mad = float(np.median(np.abs(res[keep] - np.median(res[keep])))) + 1e-6
+        nk = res < max(REFLECT_MARGIN, 3 * 1.4826 * mad)
+        if nk.sum() < 4 or (nk == keep).all():
+            break
+        keep = nk
+    return {pts[i][0] for i in range(len(pts)) if res[i] > REFLECT_MARGIN}
+
+
+def apply_filters(per_frame, reject_blur=None, mask_reflections=False, max_motion=BLUR_MAX_MOTION, fps=30.0):
+    """Optional filters on per-frame lens records -> (filtered copy, stats).
+
+    reject_blur (minimum side sharpness, e.g. BLUR_MIN_SHARP): a lens whose markers are smeared,
+      or whose screen moved more than max_motion px per 1/30 s (fps: the recording's), gives no crosstalk
+      that frame (its position is still used). Needs the GPU analysis (it measures the edges).
+    mask_reflections: the black row is black on the panel in both views, so any light the camera
+      sees there is room light reflected off the glass. A segment whose black row is lit well
+      above the lens's darkest segments is under a reflection: its rows are left out of the
+      crosstalk. A reflection that covers the whole screen evenly is already cancelled (black is
+      subtracted per segment); this catches a streak or a patch."""
+    st = {"reject_blur": reject_blur, "mask_reflections": mask_reflections, "lens_frames": 0,
+          "blur_rejected": 0, "blur_unmeasured": 0, "segments": 0, "segments_masked": 0,
+          "lens_frames_masked": 0, "lens_frames_emptied": 0}
+    out, prev = [], {}
+    for i, recs in enumerate(per_frame):
+        new = []
+        for r in recs:
+            r = dict(r)
+            st["lens_frames"] += 1
+            c = np.mean([v for v in r["corners"].values()], axis=(0, 1)) if r.get("corners") else None
+            motion = None
+            if c is not None and r["lens"] in prev and i - prev[r["lens"]][0] <= 2:
+                motion = float(np.linalg.norm(c - prev[r["lens"]][1])) / (i - prev[r["lens"]][0]) * fps / 30.0
+            if c is not None:
+                prev[r["lens"]] = (i, c)
+            r["motion_px"] = motion
+            if reject_blur is not None and r.get("xt") is not None:
+                q = r.get("q")
+                if q is None or "sharp_min" not in q:
+                    st["blur_unmeasured"] += 1
+                elif q["sharp_min"] < reject_blur or (motion is not None and motion > max_motion):
+                    r["xt"], r["filtered"] = None, "blur"
+                    st["blur_rejected"] += 1
+            if mask_reflections and r.get("xt") is not None and r.get("seg"):
+                skip = reflection_segments(r["seg"])
+                if skip is not None:
+                    st["segments"] += len(r["seg"])
+                    st["segments_masked"] += len(skip)
+                    if skip:
+                        st["lens_frames_masked"] += 1
+                        r["masked_segments"] = sorted(skip)
+                        r["xt_unmasked"] = r["xt"]
+                        r["xt"] = _seg_xt(r, skip)
+                        if r["xt"] is None:
+                            r["filtered"] = "reflection"
+                            st["lens_frames_emptied"] += 1
+            new.append(r)
+        out.append(new)
+    return out, st
+
+
 # ------------------------------------------------------------------ the sweep
-def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0, squeeze=SQUEEZE, log=print):
+def analyse_sweep(dirpath, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0, squeeze=SQUEEZE, log=print,
+                  filters=None):
+    """filters: None, or apply_filters keyword arguments (reject_blur, mask_reflections)."""
     frames = sorted(glob.glob(os.path.join(dirpath, "cam_*.png")) + glob.glob(os.path.join(dirpath, "cam_*.jpg")))
     if not frames:
         return {"error": f"no cam_* frames in {dirpath}"}
-    return analyse_records(all_frame_records(frames, panel_mm, squeeze, log), fps, window_s, panel_mm, hfov_deg)
+    per_frame = all_frame_records(frames, panel_mm, squeeze, log)
+    st = None
+    if filters:
+        per_frame, st = apply_filters(per_frame, fps=fps, **filters)
+    rep = analyse_records(per_frame, fps, window_s, panel_mm, hfov_deg)
+    rep["filters"] = st
+    return rep
+
+
+def filters_text(st):
+    """One line saying which optional filters were on and what they did."""
+    if not st or (st.get("reject_blur") is None and not st.get("mask_reflections")):
+        return "optional filters: off"
+    out = []
+    if st.get("reject_blur") is not None:
+        t = (f"blur rejection (sharpness < {st['reject_blur']:g} or screen moved > {BLUR_MAX_MOTION:g} px per 1/30 s): "
+             f"{st['blur_rejected']} of {st['lens_frames']} lens frames dropped")
+        if st.get("blur_unmeasured"):
+            t += f", {st['blur_unmeasured']} not measurable (CPU analysis)"
+        out.append(t)
+    if st.get("mask_reflections"):
+        out.append(f"reflection mask: {st['segments_masked']} of {st['segments']} grey segments left out, in "
+                   f"{st['lens_frames_masked']} lens frames")
+    return "; ".join(out)
 
 
 def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0):
@@ -413,6 +542,9 @@ def main():
     ap.add_argument("--levels", choices=sorted(gp.LEVELS), default="dim")
     ap.add_argument("--max-crosstalk", type=float, default=15.0)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--reject-blur", type=float, nargs="?", const=BLUR_MIN_SHARP, default=None, metavar="MIN_SHARP",
+                    help=f"optional: drop blurred lens frames (default sharpness {BLUR_MIN_SHARP})")
+    ap.add_argument("--mask-reflections", action="store_true", help="optional: leave out segments under a reflection")
     a = ap.parse_args()
     if a.selftest:
         sys.exit(0 if selftest() else 1)
@@ -420,8 +552,11 @@ def main():
         ap.error("DIR is required (or --selftest)")
     gp.set_levels(a.levels)
     pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
-    rep = analyse_sweep(a.dir, a.fps, a.window_s, (pw, ph), squeeze=a.squeeze)
+    flt = ({"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
+           if a.reject_blur is not None or a.mask_reflections else None)
+    rep = analyse_sweep(a.dir, a.fps, a.window_s, (pw, ph), squeeze=a.squeeze, filters=flt)
     passed, why = judge(rep, a.max_crosstalk)
+    print(filters_text(rep.get("filters")))
     rep["passed"], rep["summary"] = passed, why
     with open(os.path.join(a.dir, "sweep_report.json"), "w") as f:
         json.dump(rep, f, indent=2)

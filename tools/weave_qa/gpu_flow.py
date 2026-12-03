@@ -321,7 +321,11 @@ def _refine(greys, items, ptrs=None, s0=None, ns=None, metrics=False):
     out = [corners[m] if good[m] else None for m in range(len(items))]
     if metrics:
         sh = shp.get().reshape(off.shape)
-        return out, [float(np.nanmedian(sh[m])) if np.isfinite(sh[m]).any() else 0.0 for m in range(len(items))]
+        def side_min(m):                 # the blurriest side: motion blur smears the edges across the motion only
+            v = [np.nanmedian(sh[m, k]) for k in range(4) if np.isfinite(sh[m, k]).any()]
+            return float(min(v)) if len(v) == 4 else 0.0
+        return out, [(float(np.nanmedian(sh[m])) if np.isfinite(sh[m]).any() else 0.0, side_min(m))
+                     for m in range(len(items))]
     return out
 
 
@@ -607,7 +611,7 @@ class Stream:
         for k, lens in enumerate("LR"):
             d = sw.pick_markers(list(found[k]), [found[k][i] for i in found[k]]) if found[k] else None
             Hm = sw.homography(*d) if d else None
-            if Hm is not None and min(qual[k].get(i, (0.0, 0.0))[0] for i in d[1]) < MIN_MARGIN:
+            if Hm is not None and min(qual[k].get(i, (0.0, (0.0, 0.0)))[0] for i in d[1]) < MIN_MARGIN:
                 Hm = None                                # a frame caught mid-swap (blended bits)
             if Hm is not None:
                 pattern, seen_ids, cs = d
@@ -615,8 +619,9 @@ class Stream:
                 src = np.vstack([disp[i] for i in seen_ids]).astype(np.float64)
                 dst = np.vstack([cs[i] for i in seen_ids])
                 resid = float(np.linalg.norm(cv2.perspectiveTransform(src.reshape(-1, 1, 2), Hm).reshape(-1, 2) - dst, axis=1).mean())
-                qm = [qual[k].get(i, (0.0, 0.0)) for i in seen_ids]
-                q = {"margin": min(m for m, _ in qm), "sharp": float(np.median([x for _, x in qm])), "resid": resid,
+                qm = [qual[k].get(i, (0.0, (0.0, 0.0))) for i in seen_ids]
+                q = {"margin": min(m for m, _ in qm), "sharp": float(np.median([x[0] for _, x in qm])),
+                     "sharp_min": float(np.median([x[1] for _, x in qm])), "resid": resid,
                      "markers": len(seen_ids)}
                 todo.append((lens, d, Hm, k * half, q))
         self.pending.append((todo, im, (half, h)))      # im is kept alive until flush()
