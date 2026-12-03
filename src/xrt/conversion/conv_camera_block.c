@@ -425,6 +425,12 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 		}
 		return CONV_CAMERA_BLOCK_ERROR;
 	}
+	if (ex_cam != NULL && !cJSON_IsObject(ex_cam)) {
+		// Not a camera block: every reader (this runtime's and the web SDK's) skips it
+		// and reads the top level, so the writer does too. Left in place, untouched.
+		U_LOG_W("[conv] SOG extras.displayxr.camera is not an object: ignored, the top-level block is written");
+		ex_cam = NULL;
+	}
 	if (ex_cam != NULL && !is_auto_block(ex_cam)) {
 		cJSON_Delete(meta);
 		return CONV_CAMERA_BLOCK_KEPT_AUTHORED;
@@ -457,7 +463,10 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 		}
 		if (strlen(t) > CONV_SOG_META_MAX_BYTES) {
 			free(t);
-			seterr(err, err_size, "meta.json would exceed 65536 bytes (viewers refuse it)");
+			if (err != NULL && err_size > 0) {
+				(void)snprintf(err, err_size, "meta.json would exceed %u bytes (viewers refuse it)",
+				               CONV_SOG_META_MAX_BYTES);
+			}
 			return CONV_CAMERA_BLOCK_ERROR;
 		}
 		*out = t;
@@ -490,7 +499,10 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 	}
 	if (strlen(text) > CONV_SOG_META_MAX_BYTES) {
 		free(text);
-		seterr(err, err_size, "meta.json would exceed 65536 bytes (viewers refuse it)");
+		if (err != NULL && err_size > 0) {
+			(void)snprintf(err, err_size, "meta.json would exceed %u bytes (viewers refuse it)",
+			               CONV_SOG_META_MAX_BYTES);
+		}
 		return CONV_CAMERA_BLOCK_ERROR;
 	}
 	*out = text;

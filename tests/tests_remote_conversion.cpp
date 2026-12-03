@@ -942,6 +942,30 @@ TEST_CASE("camera block: SOG v3 extras.displayxr.camera counts; unknown versions
 	free(out);
 	out = nullptr;
 
+	// A non-object at extras.displayxr.camera is not a block (readers skip it): it does not
+	// freeze the file as authored; the new block goes to the top level, the value stays put.
+	for (const char *junk : {"{\"version\": 3, \"count\": 5, \"extras\": {\"displayxr\": {\"camera\": null}}}",
+	                         "{\"version\": 3, \"count\": 5, \"extras\": {\"displayxr\": {\"camera\": \"x\"}}}",
+	                         "{\"version\": 3, \"count\": 5, \"camera\": {\"source\": \"auto\"},"
+	                         " \"extras\": {\"displayxr\": {\"camera\": [1]}}}"}) {
+		CHECK(conv_camera_block_apply_meta(junk, block, &out, err, sizeof(err)) !=
+		      CONV_CAMERA_BLOCK_KEPT_AUTHORED);
+		REQUIRE(out != nullptr);
+		m = cJSON_Parse(out);
+		CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(m, "camera"), "intrinsics") != nullptr);
+		const cJSON *jns = cJSON_GetObjectItem(cJSON_GetObjectItem(m, "extras"), "displayxr");
+		CHECK(cJSON_GetObjectItem(jns, "camera") != nullptr);
+		CHECK(!cJSON_IsObject(cJSON_GetObjectItem(jns, "camera")));
+		cJSON_Delete(m);
+		free(out);
+		out = nullptr;
+	}
+	// An authored top-level block is still the author's, whatever sits in extras.
+	CHECK(conv_camera_block_apply_meta("{\"version\": 3, \"count\": 5, \"camera\": {\"rig\": \"display\"},"
+	                                   " \"extras\": {\"displayxr\": {\"camera\": null}}}",
+	                                   block, &out, err, sizeof(err)) == CONV_CAMERA_BLOCK_KEPT_AUTHORED);
+	CHECK(out == nullptr);
+
 	// A version this runtime does not know is refused, untouched; so is a non-integer one.
 	for (const char *bad : {"{\"version\": 4, \"count\": 5}", "{\"version\": 2.5, \"count\": 5}",
 	                        "{\"version\": \"3\", \"count\": 5}", "{\"version\": 0, \"count\": 5}"}) {
