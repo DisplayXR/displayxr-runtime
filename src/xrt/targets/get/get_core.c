@@ -829,6 +829,18 @@ replace_condition(const cJSON *r, const struct dxr_env *env, char *why, size_t w
 		}
 		return false;
 	}
+	if (strcmp(kind, "registry_sz_below") == 0) {
+		// The string value reads as a version (starts with a digit) and is older
+		// than `below` (dxr_vercmp: A.B.C, stops at '+' or '-'). An unreadable or
+		// non-numeric value is not "below": nothing is established.
+		const char *below = jstr(r, "below");
+		if (below != NULL && below[0] >= '0' && below[0] <= '9' && env->reg_sz(env->user, path, v, sizeof(v)) &&
+		    v[0] >= '0' && v[0] <= '9' && dxr_vercmp(v, below) < 0) {
+			(void)snprintf(why, why_size, "%s = %s (older than %s)", path, v, below);
+			return true;
+		}
+		return false;
+	}
 	if (strcmp(kind, "registry_value_absent") == 0) {
 		// The key is there and has no string value of that name.
 		if (val[0] != '\0' && env->reg_key_exists != NULL && env->reg_key_exists(env->user, key) &&
@@ -875,11 +887,33 @@ dxr_external_replaceable(const cJSON *ext,
 	if (installed != NULL && installed_size > 0) {
 		installed[0] = '\0';
 	}
-	const cJSON *when = jarr(jobj(ext, "replace"), "when");
+	const cJSON *rep = jobj(ext, "replace");
+	const cJSON *when = jarr(rep, "when");
 	const char *target = jstr(asset, "version");
-	const char *vpath = jstr(jobj(asset, "installed"), "path");
-	if (when == NULL || target == NULL || vpath == NULL || env->reg_sz == NULL ||
-	    !env->reg_sz(env->user, vpath, inst, sizeof(inst)) || inst[0] == '\0') {
+	if (when == NULL || target == NULL || env->reg_sz == NULL) {
+		return false;
+	}
+	// The installed version, for the guard below: the asset's `installed.path`,
+	// or, when the rule names them, the first of `version_from` that reads (a
+	// product whose older releases record their version elsewhere).
+	const cJSON *from = jarr(rep, "version_from");
+	if (from != NULL) {
+		const cJSON *f;
+		cJSON_ArrayForEach(f, from)
+		{
+			if (cJSON_IsString(f) && env->reg_sz(env->user, f->valuestring, inst, sizeof(inst)) &&
+			    inst[0] != '\0') {
+				break;
+			}
+			inst[0] = '\0';
+		}
+	} else {
+		const char *vpath = jstr(jobj(asset, "installed"), "path");
+		if (vpath == NULL || !env->reg_sz(env->user, vpath, inst, sizeof(inst))) {
+			inst[0] = '\0';
+		}
+	}
+	if (inst[0] == '\0') {
 		return false;
 	}
 	if (installed != NULL) {
@@ -1346,6 +1380,9 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 			q->met = met;
 			q->installable = asset != NULL;
 			q->replaceable = replaceable;
+			if (replaceable) {
+				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
+			}
 			q->action = DXR_PRE_NONE;
 		}
 		// Installed when absent. A present one only when the catalog replaces
@@ -1729,6 +1766,9 @@ dxr_plan_json(const struct dxr_plan *p)
 		cJSON_AddBoolToObject(x, "installable", q->installable);
 		cJSON_AddBoolToObject(x, "replaceable", q->replaceable);
 		cJSON_AddStringToObject(x, "action", k_prereq_actions[q->action]);
+		if (q->notice[0]) {
+			cJSON_AddStringToObject(x, "notice", q->notice);
+		}
 		if (q->info_url[0]) {
 			cJSON_AddStringToObject(x, "info_url", q->info_url);
 		}
@@ -1772,6 +1812,9 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 	}
 	for (int i = 0; i < p->n_prereqs; i++) {
 		const struct dxr_prereq *q = &p->prereqs[i];
+		if (q->action == DXR_PRE_UPDATE && q->notice[0]) {
+			(void)fprintf(out, "Before %s is updated: %s\n", q->name, q->notice);
+		}
 		if (q->action == DXR_PRE_KEEP) {
 			(void)fprintf(
 			    out,
@@ -1943,6 +1986,9 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				cJSON_AddBoolToObject(e, "installable", q->installable);
 				cJSON_AddBoolToObject(e, "replaceable", q->replaceable);
 				cJSON_AddStringToObject(e, "action", k_prereq_actions[q->action]);
+				if (q->notice[0]) {
+					cJSON_AddStringToObject(e, "notice", q->notice);
+				}
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
 				}

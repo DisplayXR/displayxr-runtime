@@ -507,6 +507,31 @@ class Schema2OnlyComponents(unittest.TestCase):
             gen_catalog.fetch_json_url("https://leiainc.sharepoint.com/x")
         self.assertNotIn("Authorization", captured["headers"])
 
+    def test_leiasr_upgrade_rule_is_switched_off(self):
+        ext = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]
+        self.assertIsNone(ext["replace_from_asset"])  # off until Leia's ST-6025 build is listed
+        win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-win64.exe", "size": 5, "sha256": "ab" * 32,
+               "signer": "Leia, Inc.", "urls": ["https://x/y"], "args": ["/S"],
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+
+        def emitted(gate, version="1.39.0"):
+            items = copy.deepcopy(gen_catalog.V2_ITEMS)
+            items["leia_plugin"]["external"][0]["replace_from_asset"] = gate
+            with mock.patch.object(gen_catalog, "V2_ITEMS", items):
+                doc = gen_catalog.build_catalog_v2(v1_fixture(),
+                                                   external_assets={"LeiaSR Runtime": dict(win, version=version)})
+            self.assertEqual(gen_catalog.validate_v2(doc, set()), [])
+            sr = next(i for i in doc["items"] if i["id"] == "leia-sr")
+            ext = next(r for r in sr["requires"] if r.get("kind") == "external")
+            self.assertNotIn("replace_from_asset", ext)  # generator-only
+            return ext.get("replace")
+        self.assertIsNone(emitted(None))
+        self.assertIsNone(emitted("1.39.1"))           # the listed asset predates the gate
+        rep = emitted("1.39.1", version="1.39.1")      # the fixed build is listed: on
+        self.assertEqual(rep["when"][0][0]["below"], "1.39.1")  # "@asset" filled in
+        self.assertTrue(rep["notice"])
+        self.assertEqual(len(rep["version_from"]), 2)
+
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
         item = self.items["leia-conversion"]
         self.assertEqual(item["aliases"], ["leia_conversion"])
@@ -761,7 +786,7 @@ class Schema2Validation(unittest.TestCase):
         self.assertEqual(problems(good), "")
         for bad, want in (
                 (good, "needs an `asset`"),
-                ({"when": [], "extra": 1}, "exactly `when`"),
+                ({"when": [], "extra": 1}, "optionally `notice`"),
                 ({"when": []}, "non-empty array of groups"),
                 ({"when": [[]]}, "an empty one would hold everywhere"),
                 ({"when": [[{"kind": "registry_sz_min", "key": key, "value": "V", "min": "1"}]]},
@@ -780,11 +805,23 @@ class Schema2Validation(unittest.TestCase):
                 ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "", "substring": "-x"}]]},
                  "non-empty string"),
                 ({"when": [[{"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "..\\x"}]]},
-                 "plain file name")):
+                 "plain file name"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2"}]]},
+                 "A.B.C version"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "@asset"}]]},
+                 "A.B.C version"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                  "notice": ""}, "notice must be"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                  "version_from": ["HKCU\\X"]}, "version_from must be")):
             with self.subTest(bad=bad):
                 self.assertIn(want, problems(bad, None if want == "needs an `asset`" else asset))
         no_path = {"windows-x64": {"installed": {}}}
         self.assertIn("installed.path", problems(good, no_path))
+        # version_from replaces installed.path as the guard's source.
+        below = {"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                 "notice": "n", "version_from": [key + "\\V"]}
+        self.assertEqual(problems(below, no_path), "")
         # Wired into validate_v2.
         self.v2["items"][1]["requires"].append({"kind": "external", "name": "v", "replace": {"when": [[]]}})
         self.assertIn("an empty one would hold everywhere", self.problems())

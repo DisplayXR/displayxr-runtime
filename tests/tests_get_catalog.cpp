@@ -1600,6 +1600,51 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	}
 }
 
+TEST_CASE("external prerequisite: replace.notice is shown only when a present copy is replaced")
+{
+	std::string body = lc_with_replace();
+	const std::string from = "\"replace\":{\"when\":[";
+	const size_t at = body.find(from);
+	REQUIRE(at != std::string::npos);
+	body.replace(at, from.size(), "\"replace\":{\"notice\":\"NOTICE-1\",\"when\":[");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	SECTION("absent: installed, no notice")
+	{
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("NOTICE-1") == std::string::npos);
+		CHECK(text(p).find("NOTICE-1") == std::string::npos);
+	}
+	SECTION("a replaceable copy: the notice is in the plan, its text and the list row")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "internal";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("\"notice\":\"NOTICE-1\"") != std::string::npos);
+		CHECK(text(p).find("Before ") != std::string::npos);
+		CHECK(text(p).find("NOTICE-1") != std::string::npos);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *q =
+		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
+		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "notice")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "notice")->valuestring) == "NOTICE-1");
+		cJSON_Delete(all);
+	}
+	SECTION("a copy that is kept (a licensed edition): no notice")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "leia";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("NOTICE-1") == std::string::npos);
+	}
+}
+
 TEST_CASE("external prerequisite: without a `replace` rule a present copy is never replaced")
 {
 	Cat cat(LC); // the same item, no `replace`
@@ -1668,6 +1713,68 @@ TEST_CASE("replace conditions: malformed or unreadable never makes a copy replac
 	m.sz.erase("HKLM\\SOFTWARE\\V\\R\\Version");
 	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
 	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Edition" } ] ] } })json"));
+	cJSON_Delete(asset);
+}
+
+TEST_CASE("replace: registry_sz_below, version_from and notice (an older runtime is upgraded)")
+{
+	Machine m;
+	const char *ARP = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime";
+	m.keys.insert(ARP);
+	cJSON *asset = cJSON_Parse(
+	    R"json({ "version": "1.39.1", "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion" } })json");
+	const char *RULE = R"json({ "replace": {
+	  "version_from": [ "HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion",
+	                    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime\\DisplayVersion" ],
+	  "notice": "This updates the Acme runtime.",
+	  "when": [ [ { "kind": "registry_sz_below",
+	                "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	                "value": "DisplayVersion", "below": "1.39.1" } ] ] } })json";
+	auto replaceable = [&](const char *rule, std::string *inst_out = nullptr) {
+		cJSON *ext = cJSON_Parse(rule);
+		REQUIRE(ext != nullptr);
+		dxr_env e = m.env();
+		char inst[64], why[256];
+		bool r = dxr_external_replaceable(ext, asset, &e, inst, sizeof(inst), why, sizeof(why));
+		if (inst_out != nullptr) {
+			*inst_out = inst;
+		}
+		cJSON_Delete(ext);
+		return r;
+	};
+	const std::string dv = std::string(ARP) + "\\DisplayVersion";
+	std::string inst;
+	// An older runtime that predates InstalledVersion: its version comes from the ARP entry.
+	m.sz[dv] = "1.34.8";
+	CHECK(replaceable(RULE, &inst));
+	CHECK(inst == "1.34.8");
+	// A build suffix is ignored by the comparison.
+	m.sz[dv] = "1.39.0+3847.abcdef";
+	CHECK(replaceable(RULE));
+	// The same version or newer: never below, never replaced.
+	m.sz[dv] = "1.39.1+4000.abc";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz[dv] = "1.40.0";
+	CHECK_FALSE(replaceable(RULE));
+	// Unreadable or not a version: nothing is established.
+	m.sz[dv] = "unknown";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz.erase(dv);
+	CHECK_FALSE(replaceable(RULE));
+	// version_from's first readable entry wins: a newer InstalledVersion vetoes it
+	// (the version guard) even if the ARP entry still says older.
+	m.sz[dv] = "1.34.8";
+	m.sz["HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion"] = "1.40.0";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz.erase("HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion");
+	// `below` must itself be a version.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "registry_sz_below",
+	  "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	  "value": "DisplayVersion", "below": "" } ] ] } })json"));
+	// Without version_from, the asset's installed.path is the only source (absent here).
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "registry_sz_below",
+	  "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	  "value": "DisplayVersion", "below": "1.39.1" } ] ] } })json"));
 	cJSON_Delete(asset);
 }
 

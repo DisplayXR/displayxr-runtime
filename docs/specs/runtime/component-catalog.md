@@ -360,9 +360,15 @@ An `external` entry has two supported forms:
 
   `when` is a list of groups; a copy is replaceable when **every** condition of **one** group
   holds. A condition holds only when it is established: a value that cannot be read never
-  holds. The version guard needs no field: the installed version is read from the asset's
-  `installed.path` and must be readable and not newer than the asset's `version` (equal is
-  replaced; two editions may share a number). A machine can opt out
+  holds. The version guard: the installed version is read from the asset's `installed.path`,
+  or, when the rule carries `version_from` (a non-empty list of `HKLM\...` value paths), from
+  the first of those that reads, for a product whose older releases record their version
+  somewhere else. It must be readable and not newer than the asset's `version` (equal is
+  replaced; two editions may share a number). An optional **`notice`** is text from the
+  catalog that a client shows before it replaces a present copy (`dxr-get` prints it as
+  `Before <name> is updated: …` and returns it as `notice` on the prerequisite in its plan and
+  list JSON), so the user is told before anything on the machine changes. The runtime never
+  writes that text: it is catalog data, like the rule itself. A machine can opt out
   (`KeepExistingPrerequisites`, dxr-get.md § Replacing an existing prerequisite).
 
   | condition `kind` | fields | holds when |
@@ -371,6 +377,7 @@ An `external` entry has two supported forms:
   | `registry_sz_lacks` | `key`, `value`, `substring` (non-empty) | the REG_SZ reads and does **not** contain `substring` (ASCII case ignored). A value that cannot be read does not "lack" it |
   | `registry_value_absent` | `key`, `value` | the key exists and has no string value of that name |
   | `file_absent_in_registry_dir` | `key`, `value` (`""` = the key's default value), `file` | the REG_SZ is an absolute Windows path (no `%`) and `<dir>\<file>` does not exist. `file` is a plain file name |
+  | `registry_sz_below` | `key`, `value`, `below` (`A.B.C`) | the REG_SZ reads, starts with a digit, and is older than `below` (`dxr_vercmp`: A.B.C, a `+build` or `-tag` suffix is ignored). This is how an *outdated* copy is upgraded |
 
   These are **not** `detect` kinds: each tests an absence or an exact value, which as evidence
   of a product would match ordinary machines. A `detect` array (and a schema-1 vendor detect
@@ -850,9 +857,12 @@ Rules that follow from "never guessed":
   the first installer that writes it), by its Add/Remove Programs entry
   (`...\Uninstall\Simulated Reality Platform`, `DisplayVersion`), **or by any SR platform at
   all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs
-  only on a machine with no LeiaSR runtime, and the entry has no `replace` yet. Upgrading an
-  older runtime in place is allowed (David, 2026-12-03) after a warning and a backup of the
-  display maker's settings, which needs `dxr-get` support first. Installs it triggers pass
+  only on a machine with no LeiaSR runtime. Its `replace` rule (a copy whose Add/Remove
+  Programs `DisplayVersion` is older than the listed asset, with a `notice`, the version read
+  from `InstalledVersion` and then `DisplayVersion`) is **switched off**: the generator emits it
+  only once `replace_from_asset` names a version and the listed asset is at least that
+  version. It waits for the first LeiaSR build whose installer keeps a display maker's
+  install-time settings across an upgrade (David, 2026-12-03). Installs it triggers pass
   `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source; a silent install
   never downgrades. `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
   build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: no
