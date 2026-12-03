@@ -504,7 +504,10 @@ def gpu_acquire(ring, k, squeeze):
 class Stream:
     """Feed decoded frames in order; get per-lens records back. Also the core of live mode."""
 
-    def __init__(self, squeeze=sw.SQUEEZE):
+    def __init__(self, squeeze=sw.SQUEEZE, retry_wait=2):
+        # retry_wait: frames skipped after a failed full search (CPU ArUco, the costly part when the
+        # screen is lost); live uses 5 so a lost screen cannot make it fall behind the camera
+        self.retry_wait = retry_wait
         _init()
         self.squeeze = squeeze
         self.cur = [None, None]          # per lens {slot: 4x2 corners} being followed
@@ -616,7 +619,7 @@ class Stream:
                 got = {i: c.astype(np.float64) for i, c in gpu_acquire(cur_r, k, self.squeeze).items() if i < 8}
                 found[k] = got
                 self.cur[k] = {i % 4: c for i, c in got.items()} if _usable(got) else None
-                self.wait[k] = 0 if self.cur[k] is not None else 2
+                self.wait[k] = 0 if self.cur[k] is not None else self.retry_wait
 
         # 5. warp the rows + sums on the GPU, crosstalk on the CPU
         todo = []

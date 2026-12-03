@@ -193,7 +193,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     every: analyse every Nth camera frame live (2 = half the GPU work, for headroom next to the QA
     app and the tracker); with save, every frame is still kept for the report."""
     gpu_frames.warm()
-    st = gpu_flow.Stream(squeeze)
+    st = gpu_flow.Stream(squeeze, retry_wait=5)          # lost screen: search 5x a second per lens
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
     stats = {"in": 0, "dropped": 0, "done": False}
     if save:
