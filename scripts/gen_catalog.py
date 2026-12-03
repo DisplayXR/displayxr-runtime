@@ -1045,6 +1045,10 @@ V2_ITEMS = {
                 "asset_source": {"org": "LeiaInc", "repo": "LeiaSR-Runtime",
                                  "asset_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
                                  "prerelease_ok": True,
+                                 # OFF until David says the LeiaSR runtime goes online
+                                 # (2026-12-03). While False the entry is declared and
+                                 # detected only, even after Leia publishes a release.
+                                 "enabled": False,
                                  "args": ["/S"],
                                  "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
                 "detect": [
@@ -1268,6 +1272,9 @@ def resolve_external_assets(verifier, download_dir):
         for ext in meta.get("external", []):
             src = ext.get("asset_source")
             if not src or ext["name"] in out:
+                continue
+            if src.get("enabled") is False:
+                info(f"{ext['name']}: download source switched off; declared and detected only")
                 continue
             name, where = ext["name"], f"{src['org']}/{src['repo']}"
             try:

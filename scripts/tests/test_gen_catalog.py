@@ -404,7 +404,18 @@ class Schema2OnlyComponents(unittest.TestCase):
             if path.endswith("/releases/latest"):
                 raise urllib.error.URLError("404")  # only pre-releases exist
             return listing
+        # Switched off (the shipped state until the LeiaSR runtime goes online): nothing
+        # is fetched or listed even with a published release.
+        self.assertIs(gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["enabled"], False)
         with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+            self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))
+        self.assertFalse([c for c in calls if "LeiaSR" in c])  # LeiaSR not even asked
+        on = copy.deepcopy(gen_catalog.V2_ITEMS)
+        on["leia_plugin"]["external"][0]["asset_source"]["enabled"] = True
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
                 mock.patch.object(gen_catalog, "api_json", fake_api), \
                 mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
             out = gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
@@ -415,6 +426,7 @@ class Schema2OnlyComponents(unittest.TestCase):
         # nothing is listed, the entry stays declared and detected only.
         listing[:] = [rel("v1.39.0-rc2-QA", None, draft=True)]
         with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
                 mock.patch.object(gen_catalog, "api_json", fake_api), \
                 mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
             self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))

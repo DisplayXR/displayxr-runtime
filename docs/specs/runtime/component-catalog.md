@@ -840,8 +840,9 @@ Rules that follow from "never guessed":
   That repository marks every release a pre-release (a developer preview, published only
   after Leia's QA) and `/releases/latest` skips pre-releases, so its `asset_source` carries
   `prerelease_ok`: the generator lists the releases, drops drafts, and takes the newest by
-  `published_at`. Before the first release is published the entry is declared and detected
-  only. It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
+  `published_at`. Its `asset_source` also carries `enabled: false` until DisplayXR decides the
+  LeiaSR runtime goes online: while it is off, the entry is declared and detected only even
+  after Leia publishes a release, and the generator does not even ask GitHub. It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
   the first installer that writes it) **or by any SR platform at all**
   (`HKLM\SOFTWARE\Dimenco\Simulated Reality`), so it installs only on a machine with no LeiaSR
   runtime, and a display maker's preinstalled 1.34.x is never replaced from here: the entry
