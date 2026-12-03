@@ -191,6 +191,8 @@ def run_sweep(a, out, report, log, release):
 
 def run(a, log=print):
     out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S"))
+    if getattr(a, "guide_video", False) and not a.guide_dump:
+        a.guide_dump = os.path.join(out, "guide_dump")         # the strips, for <run>/guide.mp4
     os.makedirs(out, exist_ok=True)
     pattern.set_levels(a.levels)
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
@@ -283,6 +285,13 @@ def run(a, log=print):
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
     log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
+    if a.live and a.guide and a.guide_video and a.guide_dump:
+        try:                             # the live strips as a video, before the report embeds it
+            import make_video
+            make_video.make(a.guide_dump, os.path.join(out, "guide.mp4"), a.ffmpeg)
+            log(f"guide video: {os.path.join(out, 'guide.mp4')}")
+        except (Exception, SystemExit) as e:  # noqa: BLE001  a video that cannot be made is not a test failure
+            log(f"guide video not made: {e}")
     if (a.sweep or a.live) and not a.no_report:
         # The HTML report of this run, and the index of every run next to it. A report that
         # cannot be built is logged and does not change the verdict.

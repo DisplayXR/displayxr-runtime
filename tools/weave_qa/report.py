@@ -28,6 +28,7 @@ import argparse
 import glob
 import html
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -847,7 +848,7 @@ def explain_state(st):
     return STATES[st][3]
 
 
-def run_page(res, meta, picks, best, stills, video, limit):
+def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     rep, fr = res["rep"], res["fr"]
     lag = lag_finding(res["windows"], limit)
     counts = {s: sum(1 for f in fr if f["state"] == s) for s in STATES}
@@ -872,6 +873,13 @@ def run_page(res, meta, picks, best, stills, video, limit):
     b.append('<div class="card"><b>What the frames show</b>' + legend() +
              '<p class="note">' + " · ".join(f'{STATES[s][0]}: {counts[s]} of {n} frames' for s in STATES if counts[s]) +
              "</p></div>")
+
+    if guide_video:                      # --guide-video: the live strips as the operator saw them
+        b.append('<h2>What the live guide showed</h2><p class="sub">Recorded during the run, in real time: the top '
+                 'strip (left/right crosstalk of the last half second, the near/far grid of camera positions '
+                 'covered, distance and the spoken cue) over the two lens pictures with the pattern rows the '
+                 'analysis reads. "A only" / "B only" / "no clean read" mean no full reading, not a bad weave.</p>'
+                 f'<div class="card"><video src="{guide_video}" controls preload="metadata" playsinline></video></div>')
 
     # problem frames
     b.append("<h2>Frames with problems</h2>"
@@ -974,8 +982,12 @@ def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
     for old in glob.glob(os.path.join(out, "frame_*.jpg")):
         os.remove(old)
     picks, best, stills, video = render(res, out, capture.find_ffmpeg(ffmpeg), log)
+    guide_video = None
+    if os.path.exists(os.path.join(run, "guide.mp4")):
+        shutil.copyfile(os.path.join(run, "guide.mp4"), os.path.join(out, "guide.mp4"))
+        guide_video = "guide.mp4"
     with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as f:
-        f.write(run_page(res, meta, picks, best, stills, video, limit))
+        f.write(run_page(res, meta, picks, best, stills, video, limit, guide_video))
     lag = lag_finding(res["windows"], limit)
     rp = res["rep"]
     kind = ("error" if "error" in rp else "2d" if rp.get("same_view_windows") else

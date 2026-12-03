@@ -82,6 +82,7 @@ class Guide:
         self.log = []                                   # [(t, cue)]
         self._off_since = self._flat_since = self._lost_since = None
         self._t_last_cov = -1e9
+        self.t_start = None                             # first tick: no coverage cues for 3 s
 
     # grid helpers
     def cell(self, x, z):
@@ -110,6 +111,7 @@ class Guide:
         (reason, value) when L/R is None (live.window_now). -> the cue to say, or None."""
         self.t, self.L, self.R = t, L, R
         self.why = why or {}
+        self.t_start = t if self.t_start is None else self.t_start
         self.cam = None if cam_mm is None else [float(v) for v in cam_mm]
         st = state_key(L, R, self.limit)
         if not screen_seen:
@@ -140,7 +142,7 @@ class Guide:
             self._off_since = (self._off_since if self._off_since is not None else t) if far else None
             if self._off_since is not None and t - self._off_since >= 0.6:
                 return self._say(t, "closer" if off > 0 else "back a bit")
-        if self.cam is not None and t - self.cue_t >= 3.0:
+        if self.cam is not None and t - self.cue_t >= 3.0 and t - self.t_start >= 3.0:
             return self._coverage_cue(t)
         return None
 
@@ -174,7 +176,13 @@ class Guide:
             return self._say(t, "go left")
         if right and not left:
             return self._say(t, "go right")
-        return None
+        # gaps on both sides (e.g. after a pass that missed some columns): head for the nearest one.
+        # Before 12-03 this said nothing, and a 60 s run read only 10 of the 20 target columns.
+        read = self._target_cols() if self.rows_mode == "target" else self.grid
+        if not read:                         # nothing read yet: let the operator start where they like
+            return None
+        near_l, near_r = c_here - max(left), min(right) - c_here
+        return self._say(t, "go left" if near_l < near_r else "go right")
 
     def summary(self):
         done, total = self.target_done()
@@ -633,10 +641,13 @@ class LiveGuide:
                 self.overlay.show("strip", strip, *self.place["strip"][:2])
                 if lv is not None:
                     self.overlay.show("lens", lv, *self.place["lens"][:2])
-            if self.dump:
-                cv2.imwrite(os.path.join(self.dump, f"strip_{self.n:04d}.png"), strip)
+            if self.dump:                        # JPEG (fast) + the update's run time, for make_video.py
+                q = [cv2.IMWRITE_JPEG_QUALITY, 92]
+                cv2.imwrite(os.path.join(self.dump, f"strip_{self.n:04d}.jpg"), strip, q)
                 if lv is not None:
-                    cv2.imwrite(os.path.join(self.dump, f"lens_{self.n:04d}.png"), lv)
+                    cv2.imwrite(os.path.join(self.dump, f"lens_{self.n:04d}.jpg"), lv, q)
+                with open(os.path.join(self.dump, "times.txt"), "a") as f:
+                    f.write(f"{self.n} {g.t:.3f}\n")
             self.n += 1
 
     def close(self):
@@ -666,6 +677,8 @@ def add_guide_args(ap):
     ap.add_argument("--no-lens-views", action="store_true", help="guide: no lens views under the bars")
     ap.add_argument("--guide-dump", help="guide: write each update's strip and lens views as PNGs here "
                     "(debug; the lens views hold camera pixels: keep the folder on this machine)")
+    ap.add_argument("--guide-video", action="store_true",
+                    help="guide: record the live strips (incl. lens pictures) as <run>/guide.mp4; the report shows it")
     ap.add_argument("--guide-no-windows", action="store_true", help="guide: no windows (with --guide-dump: a dry run)")
 
 

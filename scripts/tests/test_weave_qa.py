@@ -511,6 +511,12 @@ class LiveGuide(unittest.TestCase):
         lv = self.guide.render_lens_views(views, 2118)
         self.assertEqual(lv.shape[1], 2118)
 
+    def test_gaps_on_both_sides_still_get_a_cue(self):
+        # read x -10..+50 mm only (columns 9..12); camera at x 0 -> gaps both sides, nearest is left
+        seq = [(5, 5, (x, 0, 500), 0, True) for x in (-10, 10, 30, 50, 30, 10)] + [(5, 5, (0, 0, 500), 0, True)] * 16
+        said = [c for _, c in self.run_ticks(seq)]
+        self.assertIn("go left", said)
+
     def test_missing_number_says_why_and_negative_shows_as_zero(self):
         import live
         rec = lambda lens, pat, xt: {"lens": lens, "pattern": pat, "xt": xt, "seen": [], "corners": {}}  # noqa: E731
