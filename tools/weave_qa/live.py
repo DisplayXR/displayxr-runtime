@@ -164,26 +164,12 @@ def _reflected(r):
     return bool(hit)
 
 
-def _lens_views(im, recs, squeeze, sub=4, out_w=900):
-    """{lens: (straightened rows image, pattern, reflection)} from one decoded frame on the GPU."""
+def _small_frame(im, sub=4):
+    """Newest camera frame, subsampled on the GPU, as host BGR (for the guide's lens views)."""
     small = im[::sub, ::sub].get()
     if gpu_frames._bgr() == 0:                  # nvJPEG gives RGB
         small = small[:, :, ::-1]
-    small = np.ascontiguousarray(small)
-    half = small.shape[1] // 2
-    out = {}
-    by = {r["lens"]: r for r in recs}
-    for lens in "LR":
-        part = np.ascontiguousarray(small[:, :half] if lens == "L" else small[:, half:])
-        raw = cv2.resize(part, (int(part.shape[1] * squeeze), part.shape[0]), interpolation=cv2.INTER_AREA)
-        r = by.get(lens)
-        if r is None:                            # screen not found in this lens: soft enough that no marker reads
-            out[lens] = (None, None, False, guide.blurred(raw))
-            continue
-        H_raw = np.diag([1.0 / squeeze, 1.0, 1.0]) @ r["H"]
-        out[lens] = (guide.lens_rows_view(part, H_raw, sub, out_w), r["pattern"], _reflected(r),
-                     guide.blank_markers(raw, H_raw, sub, squeeze))
-    return out
+    return np.ascontiguousarray(small)
 
 
 def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None):
@@ -231,6 +217,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     focals = []                                 # focal length from the screen's shape (as the report does)
     focal = focal_guess
     dropped_at_tick = 0
+    last_guide = 0.0
     t_start, last_print, n_done, busy = time.perf_counter(), 0.0, 0, 0.0
     from concurrent.futures import ThreadPoolExecutor
     ex = ThreadPoolExecutor(2)
@@ -261,6 +248,27 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                     last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
+        if live_guide is not None and now - last_guide >= live_guide.period and per_frame:
+            last_guide = now
+            top = max(per_frame)
+            seq = [per_frame.get(i, []) for i in range(top + 1)]
+            gw = window_now(seq, fps, window_s, panel_mm, focal)
+            recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
+            n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
+            seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
+            frame = None
+            if last_im is not None and seen:
+                try:
+                    frame = (_small_frame(last_im), [{k: r[k] for k in ("lens", "pattern", "H")} | {"refl": _reflected(r)}
+                                                     for r in last_recs], squeeze)
+                except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
+                    print("lens view:", e, file=sys.stderr)
+            behind = q.qsize() >= 4 or stats["dropped"] > dropped_at_tick
+            dropped_at_tick = stats["dropped"]
+            cue = live_guide.tick(top / fps, gw["L"], gw["R"], gw["camera"], n_ref / n_all if n_all else 0.0, seen,
+                                  frame, behind)
+            if cue:
+                print(f"       cue: {cue}", flush=True)
         if now - last_print >= 0.25:
             last_print = now
             seq = [per_frame.get(i, []) for i in range(max(per_frame) + 1)]
@@ -271,24 +279,6 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             print(f"{max(per_frame) / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
                   f"{state_of(w['L'], w['R'], limit):<30} {q.qsize():>6} {stats['dropped']:>7} "
                   f"{1000 * busy / max(1, n_done):12.1f}", flush=True)
-            if live_guide is not None:
-                top = max(per_frame)
-                recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
-                n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
-                seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
-                views = {}
-                if last_im is not None and seen:
-                    try:
-                        for lens, (img, pat, rf, cam_img) in _lens_views(last_im, last_recs, squeeze).items():
-                            views[lens] = (img, w[lens], pat, rf, cam_img)
-                    except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
-                        print("lens view:", e, file=sys.stderr)
-                behind = q.qsize() >= 4 or stats["dropped"] > dropped_at_tick
-                dropped_at_tick = stats["dropped"]
-                cue = live_guide.tick(top / fps, w["L"], w["R"], cam, n_ref / n_all if n_all else 0.0, seen, views,
-                                      behind)
-                if cue:
-                    print(f"       cue: {cue}", flush=True)
     wall = time.perf_counter() - t_start
     if wt:
         wq.put(None)

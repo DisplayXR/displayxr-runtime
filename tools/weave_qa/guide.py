@@ -124,10 +124,10 @@ class Guide:
 
         # cues, most urgent first
         self._lost_since = (self._lost_since if self._lost_since is not None else t) if st == "noscreen" else None
-        if self._lost_since is not None and t - self._lost_since >= 1.0:
+        if self._lost_since is not None and t - self._lost_since >= 0.6:
             return self._say(t, "can't see the screen")
         self._flat_since = (self._flat_since if self._flat_since is not None else t) if st == "flat" else None
-        if self._flat_since is not None and t - self._flat_since >= 0.5:
+        if self._flat_since is not None and t - self._flat_since >= 0.3:
             return self._say(t, "tracking lost")
         if reflection >= 0.5 and st != "noscreen":
             return self._say(t, "reflection")
@@ -135,7 +135,7 @@ class Guide:
             off = self.cam[2] - self.target
             far = abs(off) > self.tol
             self._off_since = (self._off_since if self._off_since is not None else t) if far else None
-            if self._off_since is not None and t - self._off_since >= 1.0:
+            if self._off_since is not None and t - self._off_since >= 0.6:
                 return self._say(t, "closer" if off > 0 else "back a bit")
         if self.cam is not None and t - self.cue_t >= 3.0:
             return self._coverage_cue(t)
@@ -385,6 +385,7 @@ class Overlay:
         self.q = queue.Queue()
         self.ok = threading.Event()
         self.err = None
+        self.last_result = {}                            # name -> (UpdateLayeredWindow ok, GetLastError, bitmap ok)
         self.t = threading.Thread(target=self._run, daemon=True)
         self.t.start()
         self.ok.wait(5)
@@ -491,8 +492,10 @@ class Overlay:
             hbm = g32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
             ctypes.memmove(bits, bgra.ctypes.data, bgra.nbytes)
             old = g32.SelectObject(mem, hbm)
-            u32.UpdateLayeredWindow(wins[name], screen, ctypes.byref(w.POINT(x, y)), ctypes.byref(w.SIZE(w_, h_)),
-                                    mem, ctypes.byref(w.POINT(0, 0)), 0, ctypes.byref(BLENDFUNCTION(0, 0, 255, 1)), 2)
+            k32.SetLastError(0)
+            ok = u32.UpdateLayeredWindow(wins[name], screen, ctypes.byref(w.POINT(x, y)), ctypes.byref(w.SIZE(w_, h_)),
+                                         mem, ctypes.byref(w.POINT(0, 0)), 0, ctypes.byref(BLENDFUNCTION(0, 0, 255, 1)), 2)
+            self.last_result[name] = (bool(ok), k32.GetLastError(), bool(hbm))
             g32.SelectObject(mem, old)
             g32.DeleteObject(hbm)
             g32.DeleteDC(mem)
@@ -543,6 +546,28 @@ class Speaker:
                 self.p.kill()
 
 
+def build_lens_views(frame, wvals, sub=4, out_w=900):
+    """frame: (small host BGR camera frame, [{lens, pattern, H, refl}], squeeze) or None ->
+    render_lens_views' {lens: (rows, crosstalk, pattern, reflection, camera picture)}."""
+    if frame is None:
+        return {}
+    small, recs, squeeze = frame
+    half = small.shape[1] // 2
+    by = {r["lens"]: r for r in recs}
+    out = {}
+    for lens in "LR":
+        part = np.ascontiguousarray(small[:, :half] if lens == "L" else small[:, half:])
+        raw = cv2.resize(part, (int(part.shape[1] * squeeze), part.shape[0]), interpolation=cv2.INTER_AREA)
+        r = by.get(lens)
+        if r is None:                            # screen not found in this lens: soft enough that no marker reads
+            out[lens] = (None, wvals.get(lens), None, False, blurred(raw))
+            continue
+        H_raw = np.diag([1.0 / squeeze, 1.0, 1.0]) @ r["H"]
+        out[lens] = (lens_rows_view(part, H_raw, sub, out_w), wvals.get(lens), r["pattern"], r["refl"],
+                     blank_markers(raw, H_raw, sub, squeeze))
+    return out
+
+
 class LiveGuide:
     """What live.py drives: the Guide, its two windows, the voice, and optional PNG dumps per tick.
 
@@ -563,13 +588,16 @@ class LiveGuide:
         self.dt = threading.Thread(target=self._draw_loop, daemon=True)
         self.dt.start()
 
-    def tick(self, t, L, R, cam_mm, reflection, screen_seen, views, behind):
+    period = 0.1                                         # s between updates (10 a second)
+
+    def tick(self, t, L, R, cam_mm, reflection, screen_seen, frame, behind):
+        """frame: see build_lens_views (the lens views are built on the drawing thread)."""
         cue = self.g.tick(t, L, R, cam_mm, reflection, screen_seen)
         if cue and self.speaker:
             self.speaker.say(cue)
         snap = copy.deepcopy(self.g)
         try:
-            self.dq.put_nowait((snap, views, behind))
+            self.dq.put_nowait((snap, frame, behind))
         except queue.Full:                               # drawing behind: skip this update, keep the newest
             pass
         return cue
@@ -579,9 +607,15 @@ class LiveGuide:
             item = self.dq.get()
             if item is None:
                 return
-            g, views, behind = item
+            g, frame, behind = item
             strip = render_strip(g, self.place["strip"][2], behind)
-            lv = render_lens_views(views, self.place["lens"][2], self.limit) if self.lens_views else None
+            lv = None
+            if self.lens_views:
+                try:
+                    lv = render_lens_views(build_lens_views(frame, {"L": g.L, "R": g.R}), self.place["lens"][2],
+                                           self.limit)
+                except Exception as e:  # noqa: BLE001
+                    print("lens view:", e)
             if self.overlay:
                 self.overlay.show("strip", strip, *self.place["strip"][:2])
                 if lv is not None:

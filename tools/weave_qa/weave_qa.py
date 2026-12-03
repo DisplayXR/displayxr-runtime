@@ -225,7 +225,9 @@ def run(a, log=print):
             import live
             log(f"LIVE for {a.live:.0f} s: move the camera slowly in front of the screen; "
                 "every line is the last half second (analysis on the NVIDIA GPU)")
-            rep = live.run(live.camera_frames(a.camera, a.ffmpeg, a.live), a.sweep_fps, a.window_s,
+            src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
+                   live.camera_frames(a.camera, a.ffmpeg, a.live))
+            rep = live.run(src, a.sweep_fps, a.window_s,
                            os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, 2500.0,
                            live.guide.make_guide(a, a.max_crosstalk))
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
@@ -325,6 +327,8 @@ def main():
                     help="record while the camera is moved by hand (default 4 s: one pass right, one back)")
     ap.add_argument("--live", type=float, default=0, metavar="SECONDS",
                     help="analyse live from the camera for this long (needs an NVIDIA GPU; see live.py)")
+    ap.add_argument("--replay", metavar="DIR", help="--live: feed recorded or simulated frames (cam_*.jpg) at "
+                    "camera speed instead of the camera; the real app and the guide run as usual (a dry run)")
     ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
     ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
