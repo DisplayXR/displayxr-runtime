@@ -1239,5 +1239,43 @@ class PendingAfterALateSignedAsset(unittest.TestCase):
         self.assertEqual(buf.getvalue(), "leia_plugin\nbrowser\n")
 
 
+
+class PendingSchema2Items(unittest.TestCase):
+    """The schema-2-only items (apps, providers) have no schema-1 entry, so
+    `pending` must read the schema-2 document too, or an app whose signed asset
+    lands after the run is listed with no Windows asset and never re-checked
+    (Media Player 1.26.0, 2026-12-02)."""
+
+    @staticmethod
+    def doc(*items):
+        return {"schema": 2, "items": [dict(i) for i in items]}
+
+    @staticmethod
+    def item(item_id, version, asset_version=None):
+        it = {"id": item_id, "version": version}
+        if asset_version is not None:
+            it["assets"] = {gen_catalog.V2_PLATFORM_WINDOWS: {"version": asset_version}}
+        return it
+
+    def test_missing_and_lagging_assets_are_pending(self):
+        d = self.doc(self.item("media-player", "1.26.0"),          # unsigned: no asset
+                     self.item("avatar", "0.15.1", "0.15.0"),       # behind its pin
+                     self.item("splat-viewer", "1.31.0", "1.31.0"))  # listed
+        self.assertEqual(gen_catalog.pending_items_v2(d), ["media-player", "avatar"])
+
+    def test_cli_appends_v2_items_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = Path(tmp) / "stable.json"
+            v1.write_bytes(gen_catalog.canonical_bytes(v1_fixture()))
+            v2 = Path(tmp) / "v2.json"
+            v2.write_text(json.dumps(self.doc(self.item("leia_plugin", "9.9.9"),
+                                              self.item("media-player", "1.26.0"),
+                                              self.item("model-viewer", "0.40.1", "0.40.1"))))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = gen_catalog.cmd_pending(argparse.Namespace(catalog=str(v1), v2=str(v2)))
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "leia_plugin\nbrowser\nmedia-player\n")
+
 if __name__ == "__main__":
     unittest.main()
