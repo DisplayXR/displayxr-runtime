@@ -365,7 +365,7 @@ class Schema2OnlyComponents(unittest.TestCase):
         kinds = [(r["kind"], r["key"]) for r in ext["detect"]]
         self.assertEqual(kinds, [
             ("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install"),
-            ("registry_sz_min", "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform"),
+            ("registry_sz_min", "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform"),
             ("registry_key_exists", "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality")])
         self.assertEqual(src_args := gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["args"],
                          ["/S", "/SOURCE=displayxr"])

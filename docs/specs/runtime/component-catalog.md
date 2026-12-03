@@ -855,7 +855,7 @@ Rules that follow from "never guessed":
   false` switch for either kind.
   It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
   the first installer that writes it), by its Add/Remove Programs entry
-  (`...\Uninstall\Simulated Reality Platform`, `DisplayVersion`), **or by any SR platform at
+  (`HKLM\SOFTWARE\WOW6432Node\...\Uninstall\Simulated Reality Platform`, `DisplayVersion`: LeiaSR's installer is 32-bit, so its entry is in the 32-bit view, which dxr-get only reaches by naming WOW6432Node), **or by any SR platform at
   all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs
   only on a machine with no LeiaSR runtime. Its `replace` rule (a copy whose Add/Remove
   Programs `DisplayVersion` is older than the listed asset, with a `notice`, the version read
