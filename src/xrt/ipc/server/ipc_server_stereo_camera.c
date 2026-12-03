@@ -175,6 +175,24 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_enabled, "DXR_STEREO_CAMERA", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_dev_allow, "DXR_STEREO_CAMERA_DEV_ALLOW", false)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_prompt, "DXR_STEREO_CAMERA_PROMPT", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_refine, "DXR_STEREO_CAMERA_REFINE", true)
+/*
+ * Rectify cost (Android: `setprop debug.xrt.<NAME> <0|1>`, then restart the
+ * service):
+ *  - GATE (default on, 0 = kill switch): rectify a source frame only when a
+ *    started RECTIFIED stream will take it (visible, servable, its decimator
+ *    due). 0 = every frame while any RECTIFIED stream is started.
+ *  - DIRECT (default OFF, 1 = opt in, for experiments): when exactly one
+ *    stream takes the frame at the rectifier's own format and size, rectify
+ *    straight into its ring slot (no full-frame copy). Off by default: on the
+ *    Android 13 tablet during a browser call the remap itself ran ~26 ms per
+ *    frame either way and the copy it removes was 0.48 ms, so no gain was
+ *    measurable and the path is not proven under that load.
+ *  - STATS (default on, 0 = off): one WARN per camera every 10 s with the
+ *    rectify / copy cost.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_gate, "DXR_STEREO_CAMERA_RECTIFY_GATE", true)
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECTIFY_DIRECT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
 // DEV ONLY (#1842 hardware repro): shorten / lengthen the consent prompt's
 // timeout. Read once at service start; 0 / unset = PROMPT_TIMEOUT_MS.
 DEBUG_GET_ONCE_NUM_OPTION(stereo_camera_prompt_timeout_ms, "DXR_STEREO_CAMERA_PROMPT_TIMEOUT_MS", 0)
@@ -217,6 +235,8 @@ DEBUG_GET_ONCE_OPTION(app_share_fake, "DXR_APP_SHARE_FAKE", NULL)
  */
 #define FIRST_FRAME_DEADLINE_NS (5000ll * 1000 * 1000)
 #define STATS_LOG_NS (5000ll * 1000 * 1000)
+//! The rectify-cost WARN (DXR_STEREO_CAMERA_RECTIFY_STATS): once per camera per window.
+#define RECT_STATS_LOG_NS (10000ll * 1000 * 1000)
 //! Spec v8 §5.7: a still the source has not delivered by then fails BUSY.
 #define STILL_TIMEOUT_NS (10000ll * 1000 * 1000)
 //! How often an open camera's thread asks its plug-in for the calibration generation.
@@ -393,6 +413,10 @@ struct scam_stream
 	uint8_t *map;
 	struct scam_wake wake;
 	struct u_stereo_camera_ring ring;
+	//! The camera thread is rectifying straight into a slot of this ring with
+	//! the manager lock released (DXR_STEREO_CAMERA_RECTIFY_DIRECT): a destroy
+	//! meanwhile hands the mapping to the camera instead of unmapping it.
+	bool direct_writing;
 	struct u_stereo_camera_decimator dec;
 	struct xrt_stereo_camera_frame_info slot_info[U_STEREO_CAMERA_RING_SLOTS];
 	//! ADR-061: the app metadata of each slot's frame (valid = 0 on a camera stream).
@@ -608,6 +632,30 @@ struct scam_camera
 	struct u_stereo_camera_rate_meter rate_meter;
 	bool rate_logged;
 	int64_t last_stats_log_ns;
+
+	/*
+	 * Rectify cost (camera thread, lock held). Running totals; the 10 s WARN
+	 * reports the difference to the snapshot taken at the previous one.
+	 */
+	struct
+	{
+		uint64_t gated;   //!< frames NOT rectified: RECTIFIED streams started, none due
+		uint64_t direct;  //!< frames rectified straight into a stream's slot
+		uint64_t copies;  //!< per-stream copies (convert, with any downscale) of a RECTIFIED frame
+		uint64_t copy_ns; //!< time spent in those copies
+		uint64_t frames;  //!< source frames that reached the fan-out
+	} rstat, rstat_last;
+	uint64_t rect_count_last, rect_ns_last;
+	int64_t rect_stats_log_ns;
+
+	/*
+	 * A stream destroyed while this camera's thread was rectifying into its
+	 * slot: its mapping, unmapped by the camera thread once the remap is done.
+	 */
+	bool direct_orphan;
+	xrt_shmem_handle_t direct_orphan_section;
+	void *direct_orphan_map;
+	uint64_t direct_orphan_size;
 
 	bool thread_started;
 	struct os_thread thread;
@@ -2124,6 +2172,11 @@ link_share_wait_frame(struct ipc_server_stereo_camera *m,
 	}
 	uint32_t w = g_platform.share_link_convert(g_platform.ctx, src->import, &frame, out, &cam->app.frame);
 	cam->app.frame.valid = w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK ? 1u : 0u;
+	if (w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK) {
+		// Each ring import counts its frames from 1, and the streams drop a
+		// sequence at or below the last one taken: number them per link instead.
+		out->sequence = src->last_seq;
+	}
 	return w;
 }
 
@@ -2285,6 +2338,52 @@ src_close(struct ipc_server_stereo_camera *m, const struct scam_camera *cam, voi
  *
  */
 
+/*!
+ * CPU backend: LUT remap per plane into @p dst laid out as @p lay (the tight
+ * layout of the source's format and size: the rectifier's buffer, or a
+ * stream's ring slot of that same layout). @p out describes the result.
+ */
+static bool
+rectify_cpu_into(struct scam_rectifier *r,
+                 const struct xrt_plugin_stereo_camera_frame *in,
+                 uint8_t *dst,
+                 const struct u_stereo_camera_planes *lay,
+                 struct xrt_plugin_stereo_camera_frame *out)
+{
+	if (in->width != 2 * r->geo.width || in->height != r->geo.height || in->planes[0] == NULL || dst == NULL) {
+		return false;
+	}
+	int64_t t0 = os_monotonic_get_ns();
+	switch (in->format) {
+	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8:
+		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		                           lay->pitch[0]);
+		break;
+	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12:
+		if (in->planes[1] == NULL) {
+			return false;
+		}
+		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		                           lay->pitch[0]);
+		u_stereo_rectify_lut_apply(&r->lut[1], 2, in->planes[1], in->pitches[1], dst + lay->offset[1],
+		                           lay->pitch[1]);
+		break;
+	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_BGRA8:
+		u_stereo_rectify_lut_apply(&r->lut[0], 4, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		                           lay->pitch[0]);
+		break;
+	default: return false;
+	}
+	r->ns_sum += (uint64_t)(os_monotonic_get_ns() - t0);
+	r->count++;
+	*out = *in;
+	out->planes[0] = dst + lay->offset[0];
+	out->pitches[0] = lay->pitch[0];
+	out->planes[1] = lay->plane_count > 1 ? dst + lay->offset[1] : NULL;
+	out->pitches[1] = lay->plane_count > 1 ? lay->pitch[1] : 0;
+	return true;
+}
+
 //! CPU backend: LUT remap per plane into the rectifier's buffer.
 static bool
 rectify_apply_cpu(struct scam_rectifier *r,
@@ -2310,36 +2409,7 @@ rectify_apply_cpu(struct scam_rectifier *r,
 		r->buf_layout = lay;
 		r->buf_format = in->format;
 	}
-	int64_t t0 = os_monotonic_get_ns();
-	const struct u_stereo_camera_planes *lay = &r->buf_layout;
-	switch (in->format) {
-	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8:
-		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], r->buf + lay->offset[0],
-		                           lay->pitch[0]);
-		break;
-	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12:
-		if (in->planes[1] == NULL) {
-			return false;
-		}
-		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], r->buf + lay->offset[0],
-		                           lay->pitch[0]);
-		u_stereo_rectify_lut_apply(&r->lut[1], 2, in->planes[1], in->pitches[1], r->buf + lay->offset[1],
-		                           lay->pitch[1]);
-		break;
-	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_BGRA8:
-		u_stereo_rectify_lut_apply(&r->lut[0], 4, in->planes[0], in->pitches[0], r->buf + lay->offset[0],
-		                           lay->pitch[0]);
-		break;
-	default: return false;
-	}
-	r->ns_sum += (uint64_t)(os_monotonic_get_ns() - t0);
-	r->count++;
-	*out = *in;
-	out->planes[0] = r->buf + lay->offset[0];
-	out->pitches[0] = lay->pitch[0];
-	out->planes[1] = lay->plane_count > 1 ? r->buf + lay->offset[1] : NULL;
-	out->pitches[1] = lay->plane_count > 1 ? lay->pitch[1] : 0;
-	return true;
+	return rectify_cpu_into(r, in, r->buf, &r->buf_layout, out);
 }
 
 //! Pass-through backend (Amendment 4): the nominal parallel pair needs no remap.
@@ -3162,8 +3232,206 @@ static void
 controls_lose_locked(struct scam_camera *cam, const struct scam_stream *s, const char *why);
 
 /*!
+ * Camera thread, lock held, BEFORE rectifying source frame @p f: which started
+ * RECTIFIED streams of @p cam will take it? Exactly the tests publish_locked
+ * applies, in its order, with the decimator asked without advancing it:
+ * listed frame size, OS session unlocked + sharing on + client visible,
+ * servable mode (u_stereo_camera_fit_rows), decimator due. A stream that
+ * fails any of them would skip the frame in publish_locked, so rectifying it
+ * for that stream is wasted work. @p out_direct_stream is the m->streams
+ * index of the plan's direct stream, -1 = none.
+ */
+static void
+camera_rectify_plan_locked(struct ipc_server_stereo_camera *m,
+                           struct scam_camera *cam,
+                           const struct xrt_plugin_stereo_camera_frame *f,
+                           int64_t now,
+                           bool gate,
+                           bool direct,
+                           struct u_stereo_camera_rectify_plan *out,
+                           int32_t *out_direct_stream)
+{
+	struct u_stereo_camera_rectify_want wants[MAX_STREAMS];
+	int32_t idx[MAX_STREAMS];
+	uint32_t n = 0;
+	const uint32_t few = f->width / 2, feh = f->height;
+	const bool frame_ok = (f->width & 1u) == 0 && cam_size_listed(cam, few, feh);
+	for (uint32_t i = 0; i < MAX_STREAMS && cam->rect != NULL; i++) {
+		struct scam_stream *s = &m->streams[i];
+		// The same set camera_wants_rectified_locked counts (gate off = that rule).
+		if (!s->used || !s->started || s->camera != cam->index ||
+		    s->output != XRT_STEREO_CAMERA_OUTPUT_RECTIFIED) {
+			continue;
+		}
+		struct u_stereo_camera_rectify_want *w = &wants[n];
+		w->format = s->req.format;
+		w->width = s->width;
+		w->height = s->height;
+		uint32_t y0 = 0, rows = 0;
+		const bool takes = frame_ok && s->allocated && !m->locked && m->sharing_enabled &&
+		                   client_visible_locked(m, s, now) &&
+		                   u_stereo_camera_fit_rows(few, feh, s->eye_w, s->eye_h, &y0, &rows);
+		w->due = takes && u_stereo_camera_decimator_would_accept(&s->dec, f->time_ns);
+		if (takes && !w->due) {
+			// Not due: show the decimator the frame anyway (it answers false,
+			// as it would have in publish_locked), so one that learns from the
+			// stamps it is shown still sees every frame it saw before the gate.
+			// publish_locked asking again on the same stamp answers the same.
+			(void)u_stereo_camera_decimator_accept(&s->dec, f->time_ns);
+		}
+		idx[n++] = (int32_t)i;
+	}
+	u_stereo_camera_rectify_plan_make(wants, n, f->format, f->width, f->height, gate, direct, out);
+	*out_direct_stream = out->direct >= 0 ? idx[out->direct] : -1;
+}
+
+/*!
+ * A RECTIFIED frame remapped straight into one stream's ring slot
+ * (DXR_STEREO_CAMERA_RECTIFY_DIRECT), reserved by @ref direct_reserve_locked.
+ */
+struct scam_direct
+{
+	struct scam_stream *s; //!< NULL = not reserved: the scratch path
+	uint64_t id;           //!< s->id at reservation (the slot may be destroyed + reused)
+	int32_t slot;
+	uint8_t *dst;
+	struct u_stereo_camera_planes lay;
+};
+
+/*!
+ * Camera thread, lock held, before the remap: reserve @p s's next ring slot
+ * as the rectifier's destination. Only when the CPU backend runs (not the
+ * pass-through), at the size its maps are built for, and the slot's layout is
+ * byte-for-byte the rectifier's own output layout (same format, same size,
+ * same pitches), so the slot ends up exactly what the copy would have made.
+ *
+ * Why nobody else touches the slot while the lock is released for the remap
+ * (u_stereo_camera.h, the ring):
+ *  - begin_write returns a slot that is neither latest nor pinned;
+ *  - only THIS camera thread publishes to (or begin_writes on) the ring of a
+ *    stream of this camera, so latest cannot become this slot before
+ *    publish_locked; ring_clear (stop / suspension) only sets it to -1;
+ *  - a reader pins only latest (ring_acquire), so pinned stays in {previous
+ *    pinned, previous latest, -1}: never this slot;
+ *  - a destroy of the stream meanwhile hands the mapping to this thread
+ *    (direct_writing -> direct_orphan, stream_destroy_locked) instead of
+ *    unmapping it, so the memory stays valid until the remap is done.
+ */
+static bool
+planes_equal(const struct u_stereo_camera_planes *a, const struct u_stereo_camera_planes *b)
+{
+	return a->plane_count == b->plane_count && a->pitch[0] == b->pitch[0] && a->pitch[1] == b->pitch[1] &&
+	       a->offset[0] == b->offset[0] && a->offset[1] == b->offset[1] && a->size == b->size;
+}
+
+static bool
+direct_reserve_locked(struct scam_rectifier *rect,
+                      const struct xrt_plugin_stereo_camera_frame *f,
+                      struct scam_stream *s,
+                      struct scam_direct *out)
+{
+	struct u_stereo_camera_planes rect_lay;
+	if (rect->apply != rectify_apply_cpu || f->width != 2 * rect->geo.width || f->height != rect->geo.height ||
+	    !u_stereo_camera_layout(f->format, f->width, f->height, &rect_lay)) {
+		return false;
+	}
+	if (!s->allocated || s->map == NULL || s->direct_writing || !planes_equal(&rect_lay, &s->layout)) {
+		return false;
+	}
+	const int32_t slot = u_stereo_camera_ring_begin_write(&s->ring);
+	if (slot < 0) {
+		return false;
+	}
+	out->s = s;
+	out->id = s->id;
+	out->slot = slot;
+	out->lay = s->layout;
+	out->dst = s->map + (uint64_t)slot * s->slot_stride;
+	s->direct_writing = true;
+	return true;
+}
+
+/*!
+ * Camera thread, lock re-taken after the remap into @p d (@p ok = it
+ * succeeded). @return true when the slot is still the stream's and filled:
+ * publish_locked publishes it (or aborts it, if the stream no longer takes
+ * the frame). false: the remap failed (slot aborted) or the stream was
+ * destroyed meanwhile (its mapping is unmapped here and @p ok is cleared:
+ * the rectified image lived in it).
+ */
+static bool
+direct_finish_locked(struct scam_camera *cam, struct scam_direct *d, bool *ok)
+{
+	struct scam_stream *s = d->s;
+	bool kept = false;
+	if (s->used && s->id == d->id && s->allocated) {
+		s->direct_writing = false;
+		if (*ok) {
+			cam->rstat.direct++;
+			kept = true;
+		} else {
+			u_stereo_camera_ring_abort_write(&s->ring);
+		}
+	} else {
+		*ok = false;
+	}
+	if (cam->direct_orphan) {
+		void *map = cam->direct_orphan_map;
+		xrt_shmem_handle_t h = cam->direct_orphan_section;
+		cam->direct_orphan = false;
+		cam->direct_orphan_map = NULL;
+		cam->direct_orphan_section = XRT_SHMEM_HANDLE_INVALID;
+		ipc_shmem_destroy(&h, &map, (size_t)cam->direct_orphan_size);
+	}
+	return kept;
+}
+
+//! The rectify-cost WARN (DXR_STEREO_CAMERA_RECTIFY_STATS), once per camera per RECT_STATS_LOG_NS.
+static void
+rect_stats_log_locked(struct scam_camera *cam, int64_t now)
+{
+	if (cam->rect_stats_log_ns == 0) {
+		cam->rect_stats_log_ns = now; // the first window starts at the first frame
+		cam->rstat_last = cam->rstat;
+		cam->rect_count_last = cam->rect != NULL ? cam->rect->count : 0;
+		cam->rect_ns_last = cam->rect != NULL ? cam->rect->ns_sum : 0;
+		return;
+	}
+	if (now - cam->rect_stats_log_ns < RECT_STATS_LOG_NS) {
+		return;
+	}
+	const double secs = (double)(now - cam->rect_stats_log_ns) * 1e-9;
+	const uint64_t rc = cam->rect != NULL ? cam->rect->count : 0;
+	const uint64_t rns = cam->rect != NULL ? cam->rect->ns_sum : 0;
+	const uint64_t d_rc = rc - cam->rect_count_last, d_rns = rns - cam->rect_ns_last;
+	const uint64_t d_frames = cam->rstat.frames - cam->rstat_last.frames;
+	const uint64_t d_gated = cam->rstat.gated - cam->rstat_last.gated;
+	const uint64_t d_direct = cam->rstat.direct - cam->rstat_last.direct;
+	const uint64_t d_copies = cam->rstat.copies - cam->rstat_last.copies;
+	const uint64_t d_copy_ns = cam->rstat.copy_ns - cam->rstat_last.copy_ns;
+	if (d_frames > 0 && (d_rc > 0 || d_gated > 0 || d_copies > 0)) {
+		U_LOG_W(
+		    "stereo camera %llu: rectify %.2f ms x %.1f/s, gated %.1f/s, direct %.1f/s; copy %.2f ms x %.1f/s; "
+		    "source %.1f/s, %u started",
+		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
+		    (double)d_rc / secs, (double)d_gated / secs, (double)d_direct / secs,
+		    d_copies > 0 ? (double)d_copy_ns / (double)d_copies * 1e-6 : 0.0, (double)d_copies / secs,
+		    (double)d_frames / secs, cam->started_count);
+	}
+	cam->rect_stats_log_ns = now;
+	cam->rstat_last = cam->rstat;
+	cam->rect_count_last = rc;
+	cam->rect_ns_last = rns;
+}
+
+/*!
  * Fan one source frame out. @p rf is the service-rectified image of @p f (NULL
  * when the camera has no rectifier or nobody wanted it this frame).
+ *
+ * @p direct_stream / @p direct_slot: the frame was rectified straight into
+ * that stream's slot (begin_write'd by the camera thread; @p rf points into
+ * it). That stream publishes the slot as is, with no copy; if it no longer
+ * takes the frame (stopped, hidden meanwhile) the write is aborted. -1 = none.
  */
 static void
 publish_locked(struct ipc_server_stereo_camera *m,
@@ -3171,8 +3439,11 @@ publish_locked(struct ipc_server_stereo_camera *m,
                const struct xrt_plugin_stereo_camera_frame *f,
                const struct xrt_plugin_stereo_camera_frame *rf,
                const struct xrt_stereo_camera_capture_result *res,
-               int64_t now)
+               int64_t now,
+               int32_t direct_stream,
+               int32_t direct_slot)
 {
+	bool direct_published = false;
 	if (cam->last_frame_ns > 0) {
 		double dt = (double)(now - cam->last_frame_ns) * 1e-9;
 		if (dt > 0.0) {
@@ -3218,8 +3489,12 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			    (unsigned long long)cam->camera_id, f->width, f->height, 2 * cam->info.eye_width,
 			    cam->info.eye_height);
 		}
+		if (direct_stream >= 0) {
+			u_stereo_camera_ring_abort_write(&m->streams[direct_stream].ring);
+		}
 		return;
 	}
+	cam->rstat.frames++;
 
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		struct scam_stream *s = &m->streams[i];
@@ -3288,15 +3563,31 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			cpitches[0] = sl.pitch[0];
 			cpitches[1] = sl.plane_count > 1 ? sl.pitch[1] : 0;
 		}
-		int32_t slot = u_stereo_camera_ring_begin_write(&s->ring);
-		if (slot < 0) {
-			continue;
-		}
-		uint8_t *dst = s->map + (uint64_t)slot * s->slot_stride;
-		if (!u_stereo_camera_convert(src->format, cplanes, cpitches, s->req.format, dst, &s->layout, s->width,
-		                             s->height)) {
-			u_stereo_camera_ring_abort_write(&s->ring);
-			continue;
+		int32_t slot;
+		if ((int32_t)i == direct_stream && !scale && src == rf) {
+			// Already rectified into this slot, which nobody can pin: it was
+			// neither latest nor pinned at begin_write and has not been
+			// published since (the proof: direct_reserve_locked).
+			slot = direct_slot;
+			direct_published = true;
+		} else {
+			slot = u_stereo_camera_ring_begin_write(&s->ring);
+			if (slot < 0) {
+				continue;
+			}
+			uint8_t *dst = s->map + (uint64_t)slot * s->slot_stride;
+			const bool rect_copy = src == rf;
+			const int64_t c0 = rect_copy ? os_monotonic_get_ns() : 0;
+			if (!u_stereo_camera_convert(src->format, cplanes, cpitches, s->req.format, dst, &s->layout,
+			                             s->width, s->height)) {
+				u_stereo_camera_ring_abort_write(&s->ring);
+				continue;
+			}
+			if (rect_copy) {
+				// The fan-out copy of a rectified frame (scale included): what direct removes.
+				cam->rstat.copies++;
+				cam->rstat.copy_ns += (uint64_t)(os_monotonic_get_ns() - c0);
+			}
 		}
 		struct xrt_stereo_camera_frame_info *fi = &s->slot_info[slot];
 		U_ZERO(fi);
@@ -3343,6 +3634,14 @@ publish_locked(struct ipc_server_stereo_camera *m,
 		U_LOG_I("stereo camera %llu: source %.1f Hz, %u started stream(s), rectify %.3f ms/frame (%llu frames)",
 		        (unsigned long long)cam->camera_id, cam->source_rate, cam->started_count, rect_ms,
 		        (unsigned long long)(cam->rect != NULL ? cam->rect->count : 0));
+	}
+	if (direct_stream >= 0 && !direct_published) {
+		// The stream no longer takes this frame (stopped / hidden / its mode
+		// moved while the lock was released): the reserved slot stays free.
+		u_stereo_camera_ring_abort_write(&m->streams[direct_stream].ring);
+	}
+	if (cam->rect != NULL && debug_get_bool_option_stereo_camera_rectify_stats()) {
+		rect_stats_log_locked(cam, now);
 	}
 }
 
@@ -4138,6 +4437,15 @@ camera_thread(void *ptr)
 				u_stereo_vrefine_restart(&cam->rect->ref, os_monotonic_get_ns());
 			}
 			U_LOG_W("stereo camera %llu: source opened", (unsigned long long)cam->camera_id);
+			if (cam->rect != NULL) {
+				U_LOG_W(
+				    "stereo camera %llu: rectify gate %s, direct-into-slot %s, cost log %s "
+				    "(DXR_STEREO_CAMERA_RECTIFY_GATE / _DIRECT / _STATS)",
+				    (unsigned long long)cam->camera_id,
+				    debug_get_bool_option_stereo_camera_rectify_gate() ? "ON" : "OFF",
+				    debug_get_bool_option_stereo_camera_rectify_direct() ? "ON" : "OFF",
+				    debug_get_bool_option_stereo_camera_rectify_stats() ? "ON (every 10 s)" : "OFF");
+			}
 			// A2: a reopen while the OS still holds the camera back stays SUSPENDED
 			// (no WAITING <-> SUSPENDED flapping every retry); frames move it on.
 			set_state_locked(cam, g_platform.gave_up_is_suspended && cam->streamed
@@ -4201,20 +4509,51 @@ camera_thread(void *ptr)
 			// runs — a frame is rectified ONLY when the estimator is due (every
 			// 250 ms while settling, then 3 frames per 30 s), so a RAW consumer
 			// can read the correction and apply it to its own rectification.
+			//
+			// Rectify cost: with DXR_STEREO_CAMERA_RECTIFY_GATE a frame is
+			// rectified for the streams only when one of them will take it (see
+			// camera_rectify_plan_locked); the refinement's own samples are
+			// unaffected (they rectify when due, as for RAW-only cameras). With
+			// DXR_STEREO_CAMERA_RECTIFY_DIRECT=1 (opt-in) the one taker of the rectifier's
+			// own format and size gets the remap written straight into its next
+			// ring slot (direct_reserve_locked: why that slot is safe to write
+			// with the lock released).
 			struct xrt_plugin_stereo_camera_frame rf;
 			const struct xrt_plugin_stereo_camera_frame *rfp = NULL;
-			const bool want_rect = camera_wants_rectified_locked(m, cam);
+			const bool any_rect = camera_wants_rectified_locked(m, cam);
+			struct u_stereo_camera_rectify_plan plan = {.rectify = any_rect, .due_count = 0, .direct = -1};
+			int32_t direct_stream = -1;
+			const bool gate = debug_get_bool_option_stereo_camera_rectify_gate();
+			const bool direct = debug_get_bool_option_stereo_camera_rectify_direct();
+			if (any_rect && (gate || direct)) {
+				camera_rectify_plan_locked(m, cam, &f, now, gate, direct, &plan, &direct_stream);
+			}
+			const bool want_rect = plan.rectify;
+			if (any_rect && !want_rect) {
+				cam->rstat.gated++;
+			}
 			const bool raw_refine = !want_rect && camera_refines_raw_locked(m, cam);
+			int32_t direct_slot = -1;
 			if ((want_rect || raw_refine) &&
 			    rectifier_resize_locked(m, cam, f.width / 2, f.height)) { // v8: follows the source's mode
 				struct scam_rectifier *rect = cam->rect;
 				rectifier_swap_pending_locked(cam);
 				bool sample = rectifier_want_sample_locked(rect, now);
 				if (want_rect || sample) {
+					struct scam_direct d;
+					if (!(want_rect && direct_stream >= 0 &&
+					      direct_reserve_locked(rect, &f, &m->streams[direct_stream], &d))) {
+						d.s = NULL;
+					}
+					direct_slot = d.s != NULL ? d.slot : -1;
 					os_mutex_unlock(&m->lock);
-					bool ok = rect->apply(rect, &f, &rf);
+					bool ok = d.s != NULL ? rectify_cpu_into(rect, &f, d.dst, &d.lay, &rf)
+					                      : rect->apply(rect, &f, &rf);
 					bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
 					os_mutex_lock(&m->lock);
+					if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
+						direct_stream = -1;
+					}
 					if (copied) {
 						rect->job_ns = f.time_ns > 0 ? f.time_ns : now;
 						rect->job_pending = true;
@@ -4224,7 +4563,10 @@ camera_thread(void *ptr)
 					rfp = (ok && want_rect) ? &rf : NULL;
 				}
 			}
-			publish_locked(m, cam, &f, rfp, &res, now);
+			if (direct_slot < 0 || rfp == NULL) {
+				direct_stream = -1;
+			}
+			publish_locked(m, cam, &f, rfp, &res, now, direct_stream, direct_slot);
 			if (cam_is_app(cam)) {
 				// ADR-061: platform share-tap hooks never run under the manager lock.
 				os_mutex_unlock(&m->lock);
@@ -6364,7 +6706,18 @@ stream_end_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, uin
 static void
 stream_destroy_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s)
 {
-	stream_stop_locked(s, slot_cam(m, s->camera));
+	struct scam_camera *cam = slot_cam(m, s->camera);
+	stream_stop_locked(s, cam);
+	if (s->direct_writing && s->map != NULL && !cam->direct_orphan) {
+		// The camera thread is writing a slot of this ring with the lock
+		// released: it unmaps the section itself once the remap is done.
+		cam->direct_orphan = true;
+		cam->direct_orphan_section = s->section;
+		cam->direct_orphan_map = s->map;
+		cam->direct_orphan_size = s->section_size;
+		s->section = XRT_SHMEM_HANDLE_INVALID;
+		s->map = NULL;
+	}
 	stream_free_storage(s);
 	memset(s, 0, sizeof(*s));
 	s->section = XRT_SHMEM_HANDLE_INVALID;

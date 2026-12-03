@@ -9,6 +9,9 @@
  *    writer always finds a free slot, NOT READY until something newer lands,
  *    skipped frames are counted, suspension clears the pin;
  *  - the decimator: exact ratios (30 -> 15, 30 -> 20), no burst after a pause;
+ *    its non-advancing "would accept" agrees with accept frame for frame and
+ *    changes nothing;
+ *  - the rectify plan: the demand gate and the direct-into-slot eligibility;
  *  - plane layout + format conversion round trips;
  *  - the persistent id: stable, per consumer, never the raw identity;
  *  - the sim_display FAKE scene: the disparity probe measures exactly the
@@ -126,6 +129,134 @@ TEST_CASE("stereo camera decimator", "[stereo_camera]")
 	int with_pause = count(15.0f, 300, 150);
 	CHECK(with_pause >= 150);
 	CHECK(with_pause <= 151);
+}
+
+TEST_CASE("stereo camera decimator: would_accept is accept without the side effect", "[stereo_camera]")
+{
+	// Every rate the accept tests use, on 30 and 60 Hz sources, with +-3 ms
+	// jitter and a pause: the prediction made BEFORE rectifying must be the
+	// answer accept gives right after, and asking must change nothing.
+	const float sources[] = {30.0f, 60.0f};
+	const float rates[] = {0.0f, 10.0f, 15.0f, 20.0f, 24.0f, 30.0f, 45.0f, 60.0f, 90.0f};
+	for (float src : sources) {
+		const int64_t period = (int64_t)(1e9 / (double)src);
+		for (float rate : rates) {
+			u_stereo_camera_decimator d;
+			u_stereo_camera_decimator_init(&d, rate, src);
+			int64_t t = 1000000000;
+			int accepted = 0;
+			for (int i = 0; i < 600; i++) {
+				if (i == 300) {
+					t += 2000000000; // a 2 s gap (suspended source)
+				}
+				const int64_t jitter = (int64_t)((i * 7919) % 7 - 3) * 1000000;
+				const int64_t ts = t + jitter;
+				const u_stereo_camera_decimator before = d;
+				const bool would = u_stereo_camera_decimator_would_accept(&d, ts);
+				CHECK(u_stereo_camera_decimator_would_accept(&d, ts) == would); // asking twice
+				CHECK(std::memcmp(&before, &d, sizeof(d)) == 0);                // changed nothing
+				const bool acc = u_stereo_camera_decimator_accept(&d, ts);
+				REQUIRE(acc == would);
+				accepted += acc ? 1 : 0;
+				t += period;
+			}
+			if (rate <= 0.0f || rate >= src) {
+				CHECK(accepted == 600);
+			} else {
+				// About rate/src of the frames (the pause may re-anchor one).
+				const double expect = 600.0 * rate / src;
+				CHECK(std::fabs(accepted - expect) <= 3.0);
+			}
+		}
+	}
+}
+
+TEST_CASE("stereo camera rectify plan: demand gate + direct-into-slot", "[stereo_camera]")
+{
+	const uint32_t NV12 = 2, GRAY8 = 1;
+	const uint32_t W = 2560, H = 720;
+	u_stereo_camera_rectify_plan p;
+	auto want = [](bool due, uint32_t fmt, uint32_t w, uint32_t h) {
+		u_stereo_camera_rectify_want x = {};
+		x.due = due;
+		x.format = fmt;
+		x.width = w;
+		x.height = h;
+		return x;
+	};
+
+	SECTION("no RECTIFIED stream: never rectify")
+	{
+		u_stereo_camera_rectify_plan_make(nullptr, 0, NV12, W, H, true, true, &p);
+		CHECK_FALSE(p.rectify);
+		CHECK(p.direct == -1);
+		u_stereo_camera_rectify_plan_make(nullptr, 0, NV12, W, H, false, true, &p);
+		CHECK_FALSE(p.rectify);
+	}
+	SECTION("one stream, not due: the gate skips, the old rule still rectifies")
+	{
+		u_stereo_camera_rectify_want w[1] = {want(false, NV12, W, H)};
+		u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, true, true, &p);
+		CHECK_FALSE(p.rectify);
+		CHECK(p.due_count == 0);
+		CHECK(p.direct == -1);
+		u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, false, true, &p);
+		CHECK(p.rectify); // gate off = every frame, as before
+		CHECK(p.direct == -1);
+	}
+	SECTION("one due stream of the rectifier's format and size: direct")
+	{
+		u_stereo_camera_rectify_want w[1] = {want(true, NV12, W, H)};
+		u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, true, true, &p);
+		CHECK(p.rectify);
+		CHECK(p.direct == 0);
+		u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, false, true, &p);
+		CHECK(p.direct == 0); // direct does not need the gate
+		u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, true, false, &p);
+		CHECK(p.rectify);
+		CHECK(p.direct == -1); // direct switched off
+	}
+	SECTION("a scaled stream or another format keeps the copy")
+	{
+		u_stereo_camera_rectify_want a[1] = {want(true, NV12, 1280, 360)};
+		u_stereo_camera_rectify_plan_make(a, 1, NV12, W, H, true, true, &p);
+		CHECK(p.rectify);
+		CHECK(p.direct == -1);
+		u_stereo_camera_rectify_want b[1] = {want(true, GRAY8, W, H)};
+		u_stereo_camera_rectify_plan_make(b, 1, NV12, W, H, true, true, &p);
+		CHECK(p.rectify);
+		CHECK(p.direct == -1);
+	}
+	SECTION("two due streams keep the copy; one due among several is direct")
+	{
+		u_stereo_camera_rectify_want two[2] = {want(true, NV12, W, H), want(true, NV12, W, H)};
+		u_stereo_camera_rectify_plan_make(two, 2, NV12, W, H, true, true, &p);
+		CHECK(p.rectify);
+		CHECK(p.due_count == 2);
+		CHECK(p.direct == -1);
+		u_stereo_camera_rectify_want one[3] = {want(false, NV12, W, H), want(true, NV12, W, H),
+		                                       want(false, GRAY8, 1280, 360)};
+		u_stereo_camera_rectify_plan_make(one, 3, NV12, W, H, true, true, &p);
+		CHECK(p.rectify);
+		CHECK(p.due_count == 1);
+		CHECK(p.direct == 1);
+	}
+	SECTION("a 30 Hz consumer on a 60 Hz source rectifies half the frames")
+	{
+		u_stereo_camera_decimator d;
+		u_stereo_camera_decimator_init(&d, 30.0f, 60.0f);
+		int rectified = 0;
+		int64_t t = 1000000000;
+		for (int i = 0; i < 600; i++, t += 16666667) {
+			u_stereo_camera_rectify_want w[1] = {
+			    want(u_stereo_camera_decimator_would_accept(&d, t), NV12, W, H)};
+			u_stereo_camera_rectify_plan_make(w, 1, NV12, W, H, true, true, &p);
+			rectified += p.rectify ? 1 : 0;
+			const bool acc = u_stereo_camera_decimator_accept(&d, t);
+			CHECK(acc == p.rectify); // every rectified frame is taken, none is wasted
+		}
+		CHECK(rectified == 300);
+	}
 }
 
 TEST_CASE("stereo camera rate meter measures, never trusts the advert", "[stereo_camera]")

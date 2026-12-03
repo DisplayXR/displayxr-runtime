@@ -236,7 +236,18 @@ jobs:
       # GL late-latching null/size guard; #770: the service connection rebinds
       # after the head-tracking engine dies (lives in the service APK, so older
       # loaders get it too). (v0.10.92/.93 were intermediate releases.)
-      CNSDK_TAG: v0.10.98
+      # v0.10.98: matches leia-plugin v2.20.2 (CNSDK #775 shared-camera throttle,
+      # #771 Vulkan 2D filter, #774 per-panel 2D strength).
+      # v0.10.104: matches leia-plugin v2.28.0 (built against
+      # cnsdk-android-0.10.104+223.6cfab43). The motion sensors (gyroscope,
+      # accelerometer) keep running after an app returns from the background
+      # (before, one round trip could stop them for the rest of the session).
+      # Also carries 0.10.101-0.10.103: gyro-assisted weave predictor (default on
+      # Android), panel timing from the display config chosen by the display's own
+      # refresh rate, raster correction, debug.cnsdk.sim_viewer. No loader API or
+      # INTRODUCED_IN change for anything the plug-in calls. (v0.10.99/.100 = no
+      # release.) versions.json cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.104
 
     steps:
 
