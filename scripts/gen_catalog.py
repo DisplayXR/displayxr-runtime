@@ -1035,14 +1035,14 @@ V2_ITEMS = {
         # The plug-in needs a LeiaSR runtime on the machine (1.34.8 or later). Leia ships
         # it signed by Leia, Inc.; where it is fetched from is the asset_source below.
         #
-        # It is installed only on a machine with NO LeiaSR runtime at all: a 1.39+ runtime
-        # (InstalledVersion), the runtime's Add/Remove Programs entry, or any SR platform
-        # (the Dimenco key every install writes) counts as present, and this entry carries
-        # LeiaSR's installer is 32-bit NSIS: its Add/Remove Programs entry is in the 32-bit
-        # view (WOW6432Node), and dxr-get reads the 64-bit view, so the paths name
-        # WOW6432Node explicitly (verified on a clean Windows box, 2026-12-03). Its uninstaller
-        # leaves HKLM\SOFTWARE\Dimenco\Simulated Reality behind, so after an uninstall the
-        # third rule still reads "present" and nothing is reinstalled (reported to Leia).
+        # It is installed only on a machine with NO LeiaSR runtime at all. Present means: a 1.39+
+        # runtime (InstalledVersion), the runtime's Add/Remove Programs entry, or the
+        # `SR Service` Windows service, which every LeiaSR runtime installs (1.34.x included,
+        # e.g. a display maker's) and its uninstaller removes. Not the Dimenco key: 1.39's
+        # uninstaller leaves it behind (Leia ST-6026), so it read as a ghost install.
+        # LeiaSR's installer is 32-bit NSIS, so its Add/Remove Programs entry is in the 32-bit
+        # view; dxr-get reads the 64-bit view, so the paths name WOW6432Node explicitly
+        # (both verified on a clean Windows box, 2026-12-03). This entry carries a
         # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
         # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
         # install-time settings across its uninstall-before-install (Leia ST-6025: the
@@ -1078,7 +1078,7 @@ V2_ITEMS = {
                      "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
                      "value": "DisplayVersion", "min": "1.34.8",
                      "note": "LeiaSR runtime, by its Add/Remove Programs entry"},
-                    {"kind": "registry_key_exists", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality",
+                    {"kind": "service_exists", "name": "SR Service",
                      "note": "an earlier LeiaSR runtime, for example one the display maker installed; "
                              "left as it is"},
                 ],
