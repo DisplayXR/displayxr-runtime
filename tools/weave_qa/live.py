@@ -37,10 +37,11 @@ import guide  # noqa: E402
 import sweep  # noqa: E402
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
+FOCAL_PX = 2600.0                               # SpatialLabs Eyes focal length, px (median of the Nov 30 / Dec 1 runs)
 
 
 # ------------------------------------------------------------------ frame sources (bytes only)
-def _frame_end(buf, a):
+def _frame_end(buf, a, scan_from=0):
     """End (exclusive) of the JPEG starting at buf[a] (an SOI), or -1 if not all here yet.
     Header segments are skipped by their lengths: the camera's APP1/APP2 blocks hold small
     preview JPEGs with their own SOI/EOI, so a plain search for EOI cuts frames short. In the
@@ -62,19 +63,11 @@ def _frame_end(buf, a):
         if m != 0xDA:
             i += 2 + L
             continue
-        j = i + 2 + L                                # entropy-coded data
-        while True:
-            j = buf.find(EOI[:1], j)
-            if j < 0 or j + 1 >= n:
-                return -1
-            x = buf[j + 1]
-            if x == 0x00 or 0xD0 <= x <= 0xD7:
-                j += 2
-                continue
-            if x == 0xD9:
-                return j + 2
-            i = j                                    # another marker (e.g. a further scan)
-            break
+        # Entropy-coded data: there a 0xFF is always followed by 0x00 (stuffing) or a restart marker,
+        # so the first FF D9 is the end of the image. One search in C: stepping through every 0xFF
+        # in Python cost ~30 ms of CPU per 4K frame and starved the analysis of Python's lock.
+        j = buf.find(EOI, max(i + 2 + L, scan_from))
+        return -1 if j < 0 else j + 2
 
 
 def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
@@ -82,9 +75,10 @@ def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
     cmd = [capture.find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error"] + capture.camera_input(camera, size) +           (["-t", str(seconds)] if seconds else []) + ["-c:v", "copy", "-bsf:v", "mjpeg2jpeg", "-f", "image2pipe", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     buf = bytearray()
+    scan = 0                                         # bytes of the frame at buf[0] already searched for its end
     try:
         while True:
-            chunk = p.stdout.read(1 << 20)
+            chunk = p.stdout.read(1 << 20)           # the pipe gives ~32 KB at a time: ~37 reads per 4K frame
             if not chunk:
                 break
             buf += chunk
@@ -92,17 +86,22 @@ def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
                 a = buf.find(SOI)
                 if a < 0:
                     buf.clear()
+                    scan = 0
                     break
-                e = _frame_end(buf, a)
-                if e == -1:                          # wait for more bytes
-                    if a:
-                        del buf[:a]
+                if a:
+                    del buf[:a]
+                    scan = 0
+                e = _frame_end(buf, 0, max(scan - 1, 0))  # search only what arrived since (one byte back:
+                if e == -1:                          # an FF D9 split across two reads)
+                    scan = len(buf)
                     break
                 if e == -2:                          # garbage: skip this SOI
-                    del buf[:a + 2]
+                    del buf[:2]
+                    scan = 0
                     continue
-                yield bytes(buf[a:e])
+                yield bytes(buf[:e])
                 del buf[:e]
+                scan = 0
     finally:
         p.kill()
         err = p.stderr.read().decode(errors="replace").strip()
@@ -176,7 +175,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None."""
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze)
-    q = queue.Queue(maxsize=8)                 # frames waiting for the GPU; full = we are behind
+    q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
     stats = {"in": 0, "dropped": 0, "done": False}
     if save:
         os.makedirs(save, exist_ok=True)
@@ -199,10 +198,16 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             stats["in"] += 1
             if save:
                 wq.put((i, data))
-            try:
-                q.put_nowait((i, data))
-            except queue.Full:                  # never stall the camera: drop, and count it
-                stats["dropped"] += 1
+            while True:                         # never stall the camera, and always work on the NEWEST
+                try:                            # frames: when behind, the oldest waiting one is dropped
+                    q.put_nowait((i, data))     # (dropping the new one instead kept the analysis a
+                    break                       # quarter of a second behind the camera)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        stats["dropped"] += 1
+                    except queue.Empty:
+                        pass
         stats["done"] = True
 
     wt = threading.Thread(target=writer, daemon=True) if save else None
@@ -214,8 +219,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     per_frame = {}                              # camera frame index -> records
     refl = {}                                   # camera frame index -> (lens records with a reflection, lens records)
     last_im, last_recs = None, []
-    focals = []                                 # focal length from the screen's shape (as the report does)
-    focal = focal_guess
+    focal = focal_guess                         # fixed: estimates from a few frames scatter 1.7k..4.5k px
     dropped_at_tick = 0
     last_guide = 0.0
     t_start, last_print, n_done, busy = time.perf_counter(), 0.0, 0, 0.0
@@ -236,15 +240,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         busy += time.perf_counter() - t0
         for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
-            if len(focals) < 300:
-                for r in per_frame[i]:
-                    focals += sweep.focal_from_homography(r["H"], r["size"])
-                if len(focals) >= 10:
-                    focal = float(np.median(focals))
             if live_guide is not None:
                 rs = [r for r in per_frame[i] if r.get("xt") is not None]
                 refl[i] = (sum(_reflected(r) for r in rs), len(rs))
-                if per_frame[i]:
+                if im is not None:              # the lens pictures always show the newest frame
                     last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
@@ -257,13 +256,13 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
             seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
             frame = None
-            if last_im is not None and seen:
+            if last_im is not None:
                 try:
                     frame = (_small_frame(last_im), [{k: r[k] for k in ("lens", "pattern", "H")} | {"refl": _reflected(r)}
                                                      for r in last_recs], squeeze)
                 except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
                     print("lens view:", e, file=sys.stderr)
-            behind = q.qsize() >= 4 or stats["dropped"] > dropped_at_tick
+            behind = stats["dropped"] > dropped_at_tick
             dropped_at_tick = stats["dropped"]
             cue = live_guide.tick(top / fps, gw["L"], gw["R"], gw["camera"], n_ref / n_all if n_all else 0.0, seen,
                                   frame, behind)
@@ -317,7 +316,8 @@ def main():
     ap.add_argument("--panel-mm", default="344.2x193.6")
     ap.add_argument("--max-crosstalk", type=float, default=15.0)
     ap.add_argument("--squeeze", type=float, default=sweep.SQUEEZE)
-    ap.add_argument("--focal-px", type=float, default=2500.0, help="camera focal length until it is measured from the screen (first ~10 lens frames)")
+    ap.add_argument("--focal-px", type=float, default=FOCAL_PX, help="camera focal length for the live position "
+                    "(SpatialLabs Eyes: median of 14 recordings; the report re-estimates it from the whole run)")
     guide.add_guide_args(ap)
     a = ap.parse_args()
     pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
