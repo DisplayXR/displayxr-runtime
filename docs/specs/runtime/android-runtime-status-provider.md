@@ -17,9 +17,12 @@ Code: `src/xrt/targets/openxr_android/.../RuntimeStatusProvider.kt`.
   - `com.displayxr.installer` signed with the certificate in displayxr-installer
     `android-installer/release-signing-cert.sha256` (checked with
     `PackageManager.hasSigningCertificate(…, CERT_INPUT_SHA256)`);
-  - on a **debug** runtime build only, `com.displayxr.installer` with any signer. Installer
-    debug builds are signed with throwaway CI keys, so there is no debug certificate to pin.
-    A released runtime never trusts a debug-signed dashboard.
+  - on a **debug** runtime build only, `com.displayxr.installer` with any signer (installer
+    debug builds are signed with throwaway CI keys, so there is no debug certificate to pin),
+    and the adb shell (uid 2000, or 0 on a rooted adbd), for smoke tests:
+    `adb shell content call --uri content://com.displayxr.runtime.status --method status`.
+    CI fails a debuggable release runtime APK (`build-android.yml`), so neither relaxation can
+    ship. A released runtime trusts neither a debug-signed dashboard nor adb.
 
   A signature permission cannot express this, because the two APKs are signed with
   different keys. Refusal is a `SecurityException`.

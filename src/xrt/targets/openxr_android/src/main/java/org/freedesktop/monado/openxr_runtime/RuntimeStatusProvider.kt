@@ -19,6 +19,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -116,8 +117,13 @@ class RuntimeStatusProvider : ContentProvider() {
      * keys. minSdk is 29, so hasSigningCertificate (API 28) always exists.
      */
     private fun callerAllowed(ctx: Context, caller: String?): Boolean {
-        if (caller == null) return false
         if (caller == ctx.packageName) return true
+        // Debug runtime only: adb (`adb shell content call --uri content://com.displayxr.runtime.status
+        // --method status`) for dev smoke tests. Shell is uid 2000, a rooted adbd uid 0.
+        if (BuildConfig.DEBUG && Binder.getCallingUid().let { it == android.os.Process.SHELL_UID || it == android.os.Process.ROOT_UID }) {
+            return true
+        }
+        if (caller == null) return false
         if (caller != DASHBOARD_PACKAGE) return false
         val pm = ctx.packageManager
         if (pm.hasSigningCertificate(caller, hexToBytes(DASHBOARD_RELEASE_CERT_SHA256), PackageManager.CERT_INPUT_SHA256)) {
