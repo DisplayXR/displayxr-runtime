@@ -624,11 +624,12 @@ CSS = """
 :root{--surface:#ffffff;--plane:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
 --s1:#257de0;--s2:#f47230;--good:#0aac23;--warn:#fbb315;--serious:#f18a59;--crit:#dc3c3d;--card:#ffffff;--line:#e3e3e3}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--surface:#191919;--plane:#0b0b0b;--ink:#efefef;
---ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030}}
+--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030;color-scheme:dark}}
 :root[data-theme="dark"]{--surface:#191919;--plane:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
---s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030}
+--s1:#338ced;--s2:#e76624;--card:#191919;--line:#303030;color-scheme:dark}
+.back{display:inline-block;margin-bottom:10px;font-size:14px}
 *{box-sizing:border-box}body{margin:0;background:var(--plane);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 8px}
+main{max-width:1180px;margin:0 auto;padding-block:24px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 8px}
 .sub{color:var(--ink2);margin:0 0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:12px 0}
 .verdict{display:flex;gap:16px;align-items:center;flex-wrap:wrap}.chip{display:inline-flex;gap:6px;align-items:center;font-weight:600;
 padding:4px 12px;border-radius:999px;color:#fff}.chip.pass{background:var(--good)}.chip.fail{background:var(--crit)}
@@ -665,7 +666,8 @@ if(v){v.playbackRate=0.5;const tc=document.querySelector('.timechart');
 
 
 def page(title, body, desc=""):
-    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+            f'<meta name="claude:viewport-fit-sides" content="cover">'
             f'<title>{_esc(title)}</title><meta name="description" content="{_esc(desc)}"><style>{CSS}</style></head>'
             f'<body><main>{body}</main><script>{JS}</script></body></html>')
 
@@ -680,7 +682,8 @@ def run_page(res, meta, picks, best, stills, video, limit):
     counts = {s: sum(1 for f in fr if f["state"] == s) for s in STATES}
     n = len(fr)
     title = f"Weave QA {meta['name']}"
-    b = [f'<h1>Weave QA run {_esc(meta["name"])}</h1>'
+    b = ['<a class="back" href="../../index.html">&larr; All runs</a>'
+         f'<h1>Weave QA run {_esc(meta["name"])}</h1>'
          f'<p class="sub">{_esc(meta.get("started") or "")} · target: <b>{_esc(meta["target"])}</b> · {n} camera frames at '
          f'{res["fps"]:g} fps · limit {limit:g} % per lens · analysed in {res["analysis_s"]} s</p>']
     chip = "pass" if res["passed"] else "fail"
