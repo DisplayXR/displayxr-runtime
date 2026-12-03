@@ -1,4 +1,4 @@
-# DisplayXR Dashboard
+# DXR Dashboard
 
 `displayxr-dashboard.exe` — the runtime's desktop dashboard (Avalonia 11 / .NET 10), the
 successor of the ImGui Control Panel (`displayxr-control-panel.exe`, now removed; the
@@ -501,13 +501,13 @@ Needs the .NET 10 SDK. Output: `_package\bin\displayxr-dashboard.exe` (~47 MB,
 self-contained, compressed single file). CI: the `Dashboard` job in `build-windows.yml`
 (tests + artifact `DisplayXR-Dashboard`); the `Runtime` job publishes it into the package
 before the installer, which installs it beside `displayxr-cli.exe` with a Start-menu
-shortcut "DisplayXR Dashboard".
+shortcut "DXR Dashboard".
 
 ## Linux
 
 The `.deb` and the tarball ship it (`scripts/package_deb_linux.sh`,
 `scripts/package_linux.sh`): `/usr/lib/displayxr/bin/displayxr-dashboard` (tarball:
-`bin/displayxr-dashboard`) beside `displayxr-cli`, plus a "DisplayXR Dashboard" menu entry
+`bin/displayxr-dashboard`) beside `displayxr-cli`, plus a "DXR Dashboard" menu entry
 and icon from `scripts/linux/dashboard/`. Published as
 
 ```bash
@@ -528,7 +528,7 @@ parts (the job object, raising the first instance) are no-ops there.
 ## macOS
 
 The runtime `.pkg` (`installer/macos/build_installer.sh`) ships it as
-**`/Applications/DisplayXR Dashboard.app`**, inside the runtime component (so the meta-installer
+**`/Applications/DXR Dashboard.app`**, inside the runtime component (so the meta-installer
 bundle, which re-wraps only `runtime.pkg`, carries it too). Built by
 `installer/macos/create_dashboard_app.sh`:
 

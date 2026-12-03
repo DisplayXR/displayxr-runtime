@@ -267,7 +267,7 @@ a per-user `Enabled` for it would be an orphan row `dp list` can never show.
 
 This is the non-destructive replacement for the old "delete the vendor
 registry key to force sim-display" workaround. Manage it with
-`displayxr-cli dp use <id>` / `dp reset` (or the DisplayXR Dashboard); the
+`displayxr-cli dp use <id>` / `dp reset` (or the DXR Dashboard); the
 default writes HKCU (no admin), `--machine` writes the 64-bit HKLM view
 (administrator rights required). `FORCE_SIM_DISPLAY` is unrelated — it only
 nudges *builder* priority, not which *plug-in* loads.

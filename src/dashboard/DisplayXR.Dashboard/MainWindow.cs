@@ -188,7 +188,7 @@ public sealed class MainWindow : Window
         var mark = new Image { Width = 34, Height = 34, VerticalAlignment = VerticalAlignment.Center };
         try { mark.Source = new Bitmap(AssetLoader.Open(new Uri("avares://displayxr-dashboard/Assets/displayxr.ico"))); }
         catch (Exception ex) { DashboardLog.Warn($"rail mark: {ex.Message}"); }
-        var word = U.VStack(-2, U.Text("DisplayXR"), U.Text("Dashboard"));
+        var word = U.VStack(-2, U.Text("DXR"), U.Text("Dashboard"));
         var w1 = (TextBlock)word.Children[0];
         w1.FontSize = 18; w1.FontWeight = FontWeight.Bold;
         var w2 = (TextBlock)word.Children[1];
