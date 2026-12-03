@@ -371,10 +371,12 @@ class Schema2OnlyComponents(unittest.TestCase):
                          ["/S", "/SOURCE=displayxr"])
         self.assertEqual(ext["detect"][0]["min"], ext["min_version"])
         src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
-        self.assertTrue(src["prerelease_ok"])
-        self.assertTrue(re.fullmatch(src["asset_re"], "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
-        self.assertFalse(re.fullmatch(src["asset_re"], "LeiaSR-SDK-1.39.0-rc2-QA-win64.zip"))
-        self.assertFalse(re.fullmatch(src["asset_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
+        self.assertEqual((src["manifest_url"], src["manifest_platform"]),
+                         (gen_catalog.LEIASR_MANIFEST_URL, "windows-x64"))
+        self.assertNotIn("enabled", src)  # live (David, 2026-12-03)
+        self.assertTrue(re.fullmatch(src["file_re"], "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
+        self.assertFalse(re.fullmatch(src["file_re"], "LeiaSR-SRService-1.39.0+3844.d46e76c542-win-arm64.zip"))
+        self.assertFalse(re.fullmatch(src["file_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
 
     def test_leia_sr_runtime_asset_when_resolved(self):
         win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe",
@@ -394,13 +396,21 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertNotIn("replace", ext)
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
 
+    GH_SRC = {"kind": "external", "name": "Test Runtime", "min_version": "1.0.0", "detect": [],
+              "asset_source": {"org": "Acme", "repo": "Runtime", "prerelease_ok": True,
+                               "asset_re": r"Runtime-[0-9][^/]*-win64\.exe", "args": ["/S"],
+                               "registry_version": "HKLM\\SOFTWARE\\Acme\\Version"}}
+
+    def _only(self, ext):
+        return {"x": {"external": [ext]}}
+
     def test_prerelease_source_takes_newest_published_never_a_draft(self):
-        def rel(tag, published, draft=False, prerelease=True):
-            return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "published_at": published,
-                    "assets": [{"id": 7, "name": f"LeiaSR-Runtime-{tag[1:]}-win64.exe", "size": 3,
+        def rel(tag, published, draft=False):
+            return {"tag_name": tag, "draft": draft, "prerelease": True, "published_at": published,
+                    "assets": [{"id": 7, "name": f"Runtime-{tag[1:]}-win64.exe", "size": 3,
                                 "browser_download_url": f"https://github.com/x/{tag}.exe"}]}
-        listing = [rel("v1.40.0-rc1-QA", None, draft=True), rel("v1.39.0-rc1-QA", "2026-11-22T00:00:00Z"),
-                   rel("v1.39.0-rc2-QA", "2026-12-02T00:00:00Z")]
+        listing = [rel("v1.40.0-rc1", None, draft=True), rel("v1.39.0-rc1", "2026-11-22T00:00:00Z"),
+                   rel("v1.39.0-rc2", "2026-12-02T00:00:00Z")]
         calls = []
 
         def fake_api(path):
@@ -408,32 +418,94 @@ class Schema2OnlyComponents(unittest.TestCase):
             if path.endswith("/releases/latest"):
                 raise urllib.error.URLError("404")  # only pre-releases exist
             return listing
-        # Switched off (the shipped state until the LeiaSR runtime goes online): nothing
-        # is fetched or listed even with a published release.
-        self.assertIs(gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["enabled"], False)
+
+        def run(ext):
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(gen_catalog, "V2_ITEMS", self._only(ext)), \
+                    mock.patch.object(gen_catalog, "api_json", fake_api), \
+                    mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+                return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
+        got = run(self.GH_SRC)["Test Runtime"]
+        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
+        self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
+        # Drafts only: nothing is listed.
+        listing[:] = [rel("v1.39.0-rc2", None, draft=True)]
+        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        # Switched off: not even asked.
+        off = copy.deepcopy(self.GH_SRC)
+        off["asset_source"]["enabled"] = False
+        calls.clear()
+        self.assertNotIn("Test Runtime", run(off))
+        self.assertEqual(calls, [])
+
+    def _manifest(self, **over):
+        ent = {"source_name": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", "version": "1.39.0", "build": "3847",
+               "sha256": "ab" * 32, "size": 5,
+               "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=FILE"}
+        ent.update(over)
+        return {"schema": 1, "version": "1.39.0", "platforms": {"windows-x64": ent, "linux-x64": {}}}
+
+    def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc."):
+        seen = {"fetch": [], "download": []}
+
+        def fake_fetch(url):
+            seen["fetch"].append(url)
+            return manifest
+
+        def fake_download(url, dest):
+            seen["download"].append(url)
+            return downloads.pop(0)
+
+        def no_github(path):
+            raise AssertionError("the manifest source must not touch the GitHub API")
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(gen_catalog, "api_json", fake_api), \
-                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
-            self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))
-        self.assertFalse([c for c in calls if "LeiaSR" in c])  # LeiaSR not even asked
-        on = copy.deepcopy(gen_catalog.V2_ITEMS)
-        on["leia_plugin"]["external"][0]["asset_source"]["enabled"] = True
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
-                mock.patch.object(gen_catalog, "api_json", fake_api), \
-                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
-            out = gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
-        got = out["LeiaSR Runtime"]
-        self.assertEqual((got["version"], got["file"]), ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
-        self.assertIn("/repos/LeiaInc/LeiaSR-Runtime/releases?per_page=30", calls)
-        # Drafts only (what a token with access to the repository sees before QA passes):
-        # nothing is listed, the entry stays declared and detected only.
-        listing[:] = [rel("v1.39.0-rc2-QA", None, draft=True)]
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(gen_catalog, "V2_ITEMS", on), \
-                mock.patch.object(gen_catalog, "api_json", fake_api), \
-                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
-            self.assertNotIn("LeiaSR Runtime", gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d))
+                mock.patch.object(gen_catalog, "fetch_json_url", fake_fetch), \
+                mock.patch.object(gen_catalog, "api_json", lambda p: (_ for _ in ()).throw(urllib.error.URLError("x"))
+                                  if "NeurD" in p else no_github(p)), \
+                mock.patch.object(gen_catalog, "download", fake_download):
+            out = gen_catalog.resolve_external_assets(lambda path: signer, d)
+        return out.get("LeiaSR Runtime"), seen
+
+    def test_leiasr_from_manifest(self):
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
+        self.assertEqual(seen["fetch"], [gen_catalog.LEIASR_MANIFEST_URL])
+        self.assertEqual((got["version"], got["file"], got["size"], got["sha256"], got["signer"]),
+                         ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", 5, "ab" * 32, "Leia, Inc."))
+        self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
+        self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
+
+    def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])
+        self.assertIsNotNone(got)  # mid-publish mismatch, second read matches
+        self.assertEqual(len(seen["download"]), 2)
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "cd" * 32)])
+        self.assertIsNone(got)
+
+    def test_leiasr_manifest_refusals(self):
+        for bad in (self._manifest(source_name="LeiaSR-SRService-1.39.0-win-arm64.zip"),
+                    self._manifest(url="http://insecure.example/x.exe"),
+                    self._manifest(sha256="nothex"),
+                    {"schema": 2, "platforms": {}}):
+            got, seen = self._resolve_leiasr(bad, [(5, "ab" * 32)])
+            self.assertIsNone(got, bad)
+            self.assertEqual(seen["download"], [])
+        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)], signer="Someone Else")
+        self.assertIsNone(got)
+
+    def test_fetch_json_url_sends_no_token(self):
+        captured = {}
+
+        class R(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["headers"] = dict(req.header_items())
+            return R(b"{}")
+        with mock.patch.object(gen_catalog, "gh_token", lambda: "SECRET"), \
+                mock.patch.object(gen_catalog.urllib.request, "urlopen", fake_urlopen):
+            gen_catalog.fetch_json_url("https://leiainc.sharepoint.com/x")
+        self.assertNotIn("Authorization", captured["headers"])
 
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
         item = self.items["leia-conversion"]
