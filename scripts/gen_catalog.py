@@ -260,6 +260,11 @@ V2_ONLY_COMPONENTS = [
     },
 ]
 
+# Leia's official LeiaSR runtime downloads: a manifest (schema 1) naming one file per
+# platform. Anyone-with-the-link, no sign-in; no token is ever sent to it.
+LEIASR_MANIFEST_URL = ("https://leiainc.sharepoint.com/sites/Demo_Windows/_layouts/15/download.aspx"
+                       "?share=IQAGNOdyemUjR7Hf5NmaQFPcAeF1JGxRnG16YT7yojJdI5I")
+
 # Fixed P2 detector (contract §6): the SR platform reports a connected SR device.
 SR_REGISTRY_DETECT = {
     "kind": "registry_dword_min",
@@ -1025,30 +1030,30 @@ V2_ITEMS = {
             "path": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DisplayXRLeiaSR\\UninstallString",
             "args": ["/S"],
         },
-        # The plug-in needs a LeiaSR runtime on the machine (1.34.8 or later). Leia
-        # publishes it, signed by Leia, Inc., on LeiaInc/LeiaSR-Runtime: one release per
-        # version, each marked pre-release (a developer preview), and only after Leia's
-        # QA has passed it, so the newest published pre-release is the one to list
-        # (`prerelease_ok`). Its installer upgrades an earlier runtime in place.
+        # The plug-in needs a LeiaSR runtime on the machine (1.34.8 or later). Leia ships
+        # it signed by Leia, Inc.; where it is fetched from is the asset_source below.
         #
-        # It is installed only on a machine with NO LeiaSR runtime at all. Rule 1 sees a
-        # 1.39+ runtime (the first installer that writes InstalledVersion); rule 2 sees
-        # any SR platform, including a display maker's preinstalled 1.34.x, which is
-        # therefore never replaced from here: a present copy is left alone, and this
-        # entry carries no `replace`. `dxr-get` compares A.B.C only (it stops at '+'), so
-        # the floor is the version without its build number.
+        # It is installed only on a machine with NO LeiaSR runtime at all: a 1.39+ runtime
+        # (InstalledVersion), the runtime's Add/Remove Programs entry, or any SR platform
+        # (the Dimenco key every install writes) counts as present, and this entry carries
+        # no `replace`. Upgrading an older runtime in place (David, 2026-12-03: allowed,
+        # after a warning and a backup of the display maker's settings) needs dxr-get
+        # support that does not exist yet; until it does, present copies are left alone.
+        # `dxr-get` compares A.B.C only (it stops at '+'), so the floor has no build number.
         "external": [
             {
                 "kind": "external",
                 "name": "LeiaSR Runtime",
                 "min_version": "1.34.8",
-                "asset_source": {"org": "LeiaInc", "repo": "LeiaSR-Runtime",
-                                 "asset_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
-                                 "prerelease_ok": True,
-                                 # OFF until David says the LeiaSR runtime goes online
-                                 # (2026-12-03). While False the entry is declared and
-                                 # detected only, even after Leia publishes a release.
-                                 "enabled": False,
+                # Source (David, 2026-12-03): Leia's official download folder, whose
+                # manifest names one fixed-name file per platform, overwritten in place on
+                # every official release (`manifest_url`). It stands in for the GitHub
+                # releases of LeiaInc/LeiaSR-Runtime until those are public. The file is
+                # still downloaded, size- and sha256-checked against the manifest and
+                # Authenticode-checked here; dxr-get re-checks all of it on the machine.
+                "asset_source": {"manifest_url": LEIASR_MANIFEST_URL,
+                                 "manifest_platform": "windows-x64",
+                                 "file_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
                                  # /SOURCE=displayxr tags installs DisplayXR triggers
                                  # (InstallSource under ...\LeiaSR\Install). A silent
                                  # install keeps a newer runtime: it never downgrades.
@@ -1266,6 +1271,61 @@ V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
+def fetch_json_url(url):
+    """A JSON document from a non-GitHub URL: no GitHub token, no API headers."""
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())
+
+
+def resolve_manifest_asset(name, src, verifier, download_dir):
+    """An external prerequisite published through a vendor download manifest
+    ({schema: 1, platforms: {<key>: {source_name, version, build, sha256, size, url}}}):
+    the windows block, or None (declared and detected only) when anything does not check
+    out. The manifest's file is overwritten in place on each release, so a size/sha
+    mismatch during a publish is retried once."""
+    try:
+        man = fetch_json_url(src["manifest_url"])
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        warn(f"{name}: download manifest unreadable ({e}); declared only")
+        return None
+    ent = (man.get("platforms") or {}).get(src["manifest_platform"]) if man.get("schema") == 1 else None
+    if not isinstance(ent, dict):
+        warn(f"{name}: manifest has no schema-1 {src['manifest_platform']} entry; declared only")
+        return None
+    fname, url, ver = ent.get("source_name", ""), ent.get("url", ""), ent.get("version", "")
+    want_size, want_sha = ent.get("size"), str(ent.get("sha256", "")).lower()
+    if not (re.fullmatch(src["file_re"], fname) and str(url).startswith("https://")
+            and V2_VERSION_RE.match(ver) and isinstance(want_size, int)
+            and re.fullmatch(r"[0-9a-f]{64}", want_sha)):
+        warn(f"{name}: manifest entry {fname!r} is incomplete or not the expected file; declared only")
+        return None
+    dest = os.path.join(download_dir, fname)
+    size = sha = None
+    for attempt in (1, 2):
+        try:
+            if attempt == 1 and os.path.exists(dest) and os.path.getsize(dest) == want_size:
+                size, sha = hash_file(dest)
+            else:
+                info(f"{name}: downloading {fname}")
+                size, sha = download(url, dest)
+        except (urllib.error.URLError, OSError) as e:
+            warn(f"{name}: download of {fname} failed ({e})")
+            size = sha = None
+        if size == want_size and sha == want_sha:
+            break
+    if size != want_size or sha != want_sha:
+        warn(f"{name}: {fname} does not match the manifest's size/sha256; declared only")
+        return None
+    signer = verifier(dest)
+    if signer not in SIGNERS_WINDOWS:
+        warn(f"{name}: {fname} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
+        return None
+    info(f"{name}: {fname} {size} bytes sha256={sha} signer={signer!r}")
+    return {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
+            "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
+
+
 def resolve_external_assets(verifier, download_dir):
     """External prerequisites that name an `asset_source` (V2_ITEMS[...]["external"]):
     the Windows asset of the latest published release of that repository, downloaded,
@@ -1282,6 +1342,11 @@ def resolve_external_assets(verifier, download_dir):
                 continue
             if src.get("enabled") is False:
                 info(f"{ext['name']}: download source switched off; declared and detected only")
+                continue
+            if src.get("manifest_url"):
+                win = resolve_manifest_asset(ext["name"], src, verifier, download_dir)
+                if win:
+                    out[ext["name"]] = win
                 continue
             name, where = ext["name"], f"{src['org']}/{src['repo']}"
             try:

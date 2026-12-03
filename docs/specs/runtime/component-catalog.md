@@ -835,24 +835,29 @@ Rules that follow from "never guessed":
   recorded here and in the generator, not in the document.
 
 - The Leia SR display plug-in (`leia-sr`) declares the **LeiaSR runtime** as an external
-  prerequisite, floor 1.34.8. Its Windows `asset` is the `LeiaSR-Runtime-<version>-win64.exe`
-  of the newest **published** release of `LeiaInc/LeiaSR-Runtime`, signed by Leia, Inc.
-  That repository marks every release a pre-release (a developer preview, published only
-  after Leia's QA) and `/releases/latest` skips pre-releases, so its `asset_source` carries
-  `prerelease_ok`: the generator lists the releases, drops drafts, and takes the newest by
-  `published_at`. Its `asset_source` also carries `enabled: false` until DisplayXR decides the
-  LeiaSR runtime goes online: while it is off, the entry is declared and detected only even
-  after Leia publishes a release, and the generator does not even ask GitHub. It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
+  prerequisite, floor 1.34.8. Its Windows `asset` comes from **Leia's official download
+  manifest** (`asset_source.manifest_url`, `LEIASR_MANIFEST_URL` in the generator; schema 1:
+  `platforms.<key>` = `{source_name, version, build, sha256, size, url}`, one fixed-name file
+  per platform overwritten in place on each official release). The generator reads the
+  `windows-x64` entry with no GitHub token, downloads the file, requires the manifest's size
+  and sha256 (retrying once, since a publish can briefly leave the manifest and the file out
+  of step) and an Authenticode signature by Leia, Inc., and lists it. Anything that does not
+  check out leaves the entry declared and detected only. This stands in for GitHub releases
+  of `LeiaInc/LeiaSR-Runtime` until those are public; the generator still supports a GitHub
+  source with `prerelease_ok` (newest published release, never a draft) and an `enabled:
+  false` switch for either kind.
+  It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
   the first installer that writes it), by its Add/Remove Programs entry
   (`...\Uninstall\Simulated Reality Platform`, `DisplayVersion`), **or by any SR platform at
-  all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs only on a machine with no LeiaSR
-  runtime, and a display maker's preinstalled 1.34.x is never replaced from here: the entry
-  has no `replace` (Leia advises against upgrading OEM images in place). Installs it
-  triggers pass `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source.
-  `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
-  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: the
-  `.deb` is not installed by any engine yet (§9), there is no macOS package in that
-  repository yet, and the catalog has no Windows-on-Arm platform key.
+  all** (`HKLM\SOFTWARE\Dimenco\Simulated Reality`, present on every install), so it installs
+  only on a machine with no LeiaSR runtime, and the entry has no `replace` yet. Upgrading an
+  older runtime in place is allowed (David, 2026-12-03) after a warning and a backup of the
+  display maker's settings, which needs `dxr-get` support first. Installs it triggers pass
+  `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source; a silent install
+  never downgrades. `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
+  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: no
+  install engine runs on Linux or macOS yet (§9), and the catalog has no Windows-on-Arm key
+  (Leia's arm64 file is a zip, not an installer).
 
 **What an external prerequisite cannot say.** Found while encoding NeurD; none of it is
 worked around with an invented key or detector kind.
