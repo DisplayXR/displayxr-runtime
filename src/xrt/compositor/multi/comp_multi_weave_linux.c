@@ -3759,6 +3759,23 @@ weave_run_frame(struct vk_bundle *vk,
 	};
 	vk_queue_lock(vk->main_queue);
 	VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, mc->weave.fence);
+	// Tell the DP its weave went to the GPU, and on which queue — the same
+	// edge vk_native's in-process weave gives it. The DP recorded this weave
+	// (into `cmd`, or its own batch when self-submitting) but this submit is
+	// ours, so without this a vendor
+	// late-latching hook never learns a frame is in flight and would see a
+	// submit it was never told about. Same queue we submitted to, and still
+	// under the queue lock: the hook may submit its own fence-carrying batch
+	// on it. Only when the primary DP actually wove this frame (not mono /
+	// fully off-panel, where the DP recorded nothing); a missing slot or a
+	// NULL DP is a no-op in the helper.
+	//
+	// Behaviour-neutral today: weave_wait_prev_frame keeps at most one frame
+	// in flight (depth <= 1), so a vendor latch normally has nothing queued
+	// to correct. The call exists so the plumbing is right if that depth grows.
+	if (ret == VK_SUCCESS && (seg_split || !skip_weave)) {
+		(void)xrt_display_processor_vk_weave_submitted(dp_vk, vk->main_queue->queue);
+	}
 	vk_queue_unlock(vk->main_queue);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkQueueSubmit failed: %s", vk_result_string(ret));
