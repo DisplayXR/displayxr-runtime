@@ -1038,6 +1038,11 @@ V2_ITEMS = {
         # It is installed only on a machine with NO LeiaSR runtime at all: a 1.39+ runtime
         # (InstalledVersion), the runtime's Add/Remove Programs entry, or any SR platform
         # (the Dimenco key every install writes) counts as present, and this entry carries
+        # LeiaSR's installer is 32-bit NSIS: its Add/Remove Programs entry is in the 32-bit
+        # view (WOW6432Node), and dxr-get reads the 64-bit view, so the paths name
+        # WOW6432Node explicitly (verified on a clean Windows box, 2026-12-03). Its uninstaller
+        # leaves HKLM\SOFTWARE\Dimenco\Simulated Reality behind, so after an uninstall the
+        # third rule still reads "present" and nothing is reinstalled (reported to Leia).
         # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
         # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
         # install-time settings across its uninstall-before-install (Leia ST-6025: the
@@ -1070,7 +1075,7 @@ V2_ITEMS = {
                      "value": "InstalledVersion", "min": "1.34.8",
                      "note": "LeiaSR runtime 1.39 or later, registered by its own installer"},
                     {"kind": "registry_sz_min",
-                     "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                     "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
                      "value": "DisplayVersion", "min": "1.34.8",
                      "note": "LeiaSR runtime, by its Add/Remove Programs entry"},
                     {"kind": "registry_key_exists", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality",
@@ -1087,10 +1092,10 @@ V2_ITEMS = {
                                "your display maker's version, reinstall it from the display maker."),
                     "version_from": [
                         "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
-                        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform\\DisplayVersion",
+                        "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform\\DisplayVersion",
                     ],
                     "when": [[{"kind": "registry_sz_below",
-                               "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                               "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
                                "value": "DisplayVersion", "below": "@asset"}]],
                 },
                 "info_url": "https://github.com/LeiaInc/LeiaSR-Runtime",
