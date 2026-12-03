@@ -76,6 +76,7 @@ class Guide:
         self.worst = None                               # (value, lens, x_mm)
         self.cam = None
         self.state, self.L, self.R = "noscreen", None, None
+        self.why = {}
         self.cue, self.cue_t, self.t = None, -1e9, 0.0
         self.last = {}                                  # cue -> time last said
         self.log = []                                   # [(t, cue)]
@@ -103,10 +104,12 @@ class Guide:
         self.log.append((round(t, 2), cue))
         return cue
 
-    def tick(self, t, L, R, cam_mm, reflection=0.0, screen_seen=True):
+    def tick(self, t, L, R, cam_mm, reflection=0.0, screen_seen=True, why=None):
         """One live window. cam_mm: camera centre (x, y, z) in mm or None; reflection: share of the
-        last second's lens frames with a reflection on the black row. -> the cue to say, or None."""
+        last second's lens frames with a reflection on the black row; why: per lens, None or
+        (reason, value) when L/R is None (live.window_now). -> the cue to say, or None."""
         self.t, self.L, self.R = t, L, R
+        self.why = why or {}
         self.cam = None if cam_mm is None else [float(v) for v in cam_mm]
         st = state_key(L, R, self.limit)
         if not screen_seen:
@@ -207,7 +210,8 @@ def _rect(img, p0, p1, col, u, fill=True):
 
 
 def _xt(v):
-    return "--" if v is None else (f"{v:4.1f}%" if v < 100 else ">99%")
+    """Crosstalk as shown: below 0 is 0 (noise around a clean weave), never a minus sign."""
+    return "--" if v is None else (f"{max(0.0, v):4.1f}%" if v < 100 else ">99%")
 
 
 def render_strip(g, width_px, behind=False):
@@ -239,12 +243,17 @@ def render_strip(g, width_px, behind=False):
     _put(img, STATE_WORD[g.state], (rx + 5, 24), 0.45, (20, 20, 20), 1, u)
     bx = rx + 120
     for lens, v in (("L", g.L), ("R", g.R)):
+        why = getattr(g, "why", {}).get(lens)
+        one = why[1] if v is None and why else None           # one pattern only: shown, in grey, marked
+        shown = v if v is not None else one
         c = DIM if v is None else COL["ok"] if v <= g.limit else COL["high"] if v < 200 else COL["flat"]
-        _put(img, f"{lens} {_xt(v)}", (bx, 27), 0.62, c, 2, u)
+        _put(img, f"{lens} {_xt(shown)}", (bx, 27), 0.62, c, 2, u)
+        if v is None and why:
+            _put(img, why[0], (bx + 16, 40), 0.32, DIM, 1, u)
         b0, b1 = bx + 100, bx + 150
         _rect(img, (b0, 13), (b1, 23), (50, 50, 54), u)
-        if v is not None:
-            _rect(img, (b0, 13), (b0 + min(v, 2 * g.limit) / (2 * g.limit) * (b1 - b0), 23), c, u)
+        if shown is not None:
+            _rect(img, (b0, 13), (b0 + min(max(0.0, shown), 2 * g.limit) / (2 * g.limit) * (b1 - b0), 23), c, u)
         cv2.line(img, (int((b0 + b1) / 2 * u), int(9 * u)), (int((b0 + b1) / 2 * u), int(27 * u)), (230, 230, 230),
                  max(1, int(u / 2)))
         bx += 160
@@ -578,9 +587,10 @@ class LiveGuide:
     hold camera pixels, so a dump of a real run stays on this machine)."""
 
     def __init__(self, limit=15.0, target_mm=500.0, tol_mm=50.0, rows="target", speak=True, windows=True,
-                 lens_views=True, dump=None, screen_rect=None):
+                 lens_views=True, dump=None, screen_rect=None, reflections=False):
         self.g = Guide(target_mm=target_mm, tol_mm=tol_mm, limit=limit, rows=rows)
         self.limit, self.lens_views, self.dump = limit, lens_views, dump
+        self.reflections = reflections                   # the live reflection check + cue: off unless asked
         self.speaker = Speaker() if speak else None
         self.overlay = Overlay() if windows else None
         self.place = layout(screen_rect or (screen_rect_primary() if windows else (0, 0, 3840, 2160)))
@@ -593,9 +603,9 @@ class LiveGuide:
 
     period = 0.1                                         # s between updates (10 a second)
 
-    def tick(self, t, L, R, cam_mm, reflection, screen_seen, frame, behind):
+    def tick(self, t, L, R, cam_mm, reflection, screen_seen, frame, behind, why=None):
         """frame: see build_lens_views (the lens views are built on the drawing thread)."""
-        cue = self.g.tick(t, L, R, cam_mm, reflection, screen_seen)
+        cue = self.g.tick(t, L, R, cam_mm, reflection, screen_seen, why)
         if cue and self.speaker:
             self.speaker.say(cue)
         snap = copy.deepcopy(self.g)
@@ -649,6 +659,9 @@ def add_guide_args(ap):
     ap.add_argument("--guide-rows", choices=["target", "all"], default="target",
                     help="guide: fill only the target distance rows, or every row (closer and further too)")
     ap.add_argument("--no-speak", action="store_true", help="guide: no spoken cues")
+    ap.add_argument("--guide-reflections", action="store_true",
+                    help="guide: check each frame for a reflection on the black row and say 'reflection' (off: "
+                         "no filtering of any kind is done live)")
     ap.add_argument("--no-lens-views", action="store_true", help="guide: no lens views under the bars")
     ap.add_argument("--guide-dump", help="guide: write each update's strip and lens views as PNGs here "
                     "(debug; the lens views hold camera pixels: keep the folder on this machine)")
@@ -660,4 +673,4 @@ def make_guide(a, limit):
         return None
     return LiveGuide(limit=limit, target_mm=a.target_cm * 10, tol_mm=a.tolerance_cm * 10, rows=a.guide_rows,
                            speak=not a.no_speak, windows=not a.guide_no_windows, lens_views=not a.no_lens_views,
-                           dump=a.guide_dump)
+                           dump=a.guide_dump, reflections=a.guide_reflections)

@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 import gpu_frames as gf
+import native
 import pattern as gp
 import sweep as sw
 
@@ -294,6 +295,19 @@ def _refine(greys, items, ptrs=None, s0=None, ns=None, metrics=False):
     off = off.get().reshape(p.shape[:-1]).astype(np.float64)           # (M,4,12)
     e = p + np.nan_to_num(off)[..., None] * nr                          # edge points
     ok = ~np.isnan(off)
+    sh = shp.get().reshape(off.shape) if metrics else np.full(off.shape, np.nan, np.float32)
+    fit = native.refine_fit if native.lib() is not None else fit_numpy      # same answers (test_weave_qa)
+    corners, good, sharp = fit(e, ok, sh)
+    out = [corners[m] if good[m] else None for m in range(len(items))]
+    if metrics:
+        return out, [(float(sharp[m, 0]), float(sharp[m, 1])) for m in range(len(items))]
+    return out
+
+
+def fit_numpy(e, ok, sh):
+    """Marker sides from their edge points: e (M,4,U,2), ok (M,4,U) bool, sh (M,4,U) edge sharpness
+    -> corners (M,4,2), good (M,) bool, sharp (M,2) = (median sharpness, blurriest side's median).
+    native.refine_fit (C++) gives the same answers; this is the reference and the fallback."""
     for _ in range(2):                                                  # weighted line fit, one outlier pass
         w = ok.astype(np.float64)
         cen = (e * w[..., None]).sum(-2) / np.maximum(w.sum(-1), 1)[..., None]
@@ -318,15 +332,13 @@ def _refine(greys, items, ptrs=None, s0=None, ns=None, metrics=False):
     A = np.where(np.abs(det)[..., None, None] > 1e-6, A, np.eye(2))
     t = np.linalg.solve(A, (cen - p1)[..., None])[..., 0]
     corners = p1 + t[..., :1] * d1
-    out = [corners[m] if good[m] else None for m in range(len(items))]
-    if metrics:
-        sh = shp.get().reshape(off.shape)
-        def side_min(m):                 # the blurriest side: motion blur smears the edges across the motion only
-            v = [np.nanmedian(sh[m, k]) for k in range(4) if np.isfinite(sh[m, k]).any()]
-            return float(min(v)) if len(v) == 4 else 0.0
-        return out, [(float(np.nanmedian(sh[m])) if np.isfinite(sh[m]).any() else 0.0, side_min(m))
-                     for m in range(len(items))]
-    return out
+
+    def side_min(m):                     # the blurriest side: motion blur smears the edges across the motion only
+        v = [np.nanmedian(sh[m, k]) for k in range(4) if np.isfinite(sh[m, k]).any()]
+        return float(min(v)) if len(v) == 4 else 0.0
+    sharp = np.array([(float(np.nanmedian(sh[m])) if np.isfinite(sh[m]).any() else 0.0, side_min(m))
+                      for m in range(len(e))], np.float64).reshape(-1, 2)
+    return corners, good, sharp
 
 
 def _read_ids(greys, items, scores=False):

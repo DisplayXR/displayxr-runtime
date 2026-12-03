@@ -345,6 +345,86 @@ class ReflectionFit(unittest.TestCase):
         self.assertEqual(sweep.reflection_segments(self.seg([160, 200, 203, 179, 160, 160, 160, 160])), set())
 
 
+class NativeMath(unittest.TestCase):
+    """native/wqa_native.dll (C++) against the numpy code it replaces, value for value."""
+
+    def setUp(self):
+        import native
+        if native.lib() is None:
+            self.skipTest("wqa_native.dll not built (tools/weave_qa/native/build.bat)")
+
+    def test_marker_fit_matches_numpy(self):
+        import gpu_flow
+        import native
+        import numpy as np
+        rng = np.random.default_rng(7)
+        m, u = 60, 12
+        e = np.empty((m, 4, u, 2))
+        for j in range(m):                      # tilted squares, noisy edges, some outliers
+            c0, s, a = rng.uniform(100, 900, 2), rng.uniform(20, 80), rng.uniform(-0.5, 0.5)
+            r = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+            sq = c0 + (np.array([[0, 0], [1, 0], [1, 1], [0, 1]]) * s) @ r.T
+            for k in range(4):
+                t = np.linspace(0.08, 0.92, u)[:, None]
+                e[j, k] = sq[k] + t * (sq[(k + 1) % 4] - sq[k]) + rng.normal(0, 0.3, (u, 2))
+                e[j, k, rng.random(u) < 0.1] += rng.normal(0, 6, 2)
+        ok = rng.random((m, 4, u)) > 0.12
+        ok[3, 2, :8] = False                    # a side with too few edge points
+        sh = rng.uniform(2, 30, (m, 4, u)).astype(np.float32)
+        sh[~ok] = np.nan
+        sh[5, 1] = np.nan                       # a side with no sharpness at all
+        c1, g1, s1 = gpu_flow.fit_numpy(e, ok, sh)
+        c2, g2, s2 = native.refine_fit(e, ok, sh)
+        np.testing.assert_array_equal(g1, g2)
+        self.assertFalse(g2[3])
+        np.testing.assert_allclose(c1[g1], c2[g2], atol=1e-9)
+        np.testing.assert_allclose(s1, s2, rtol=1e-6)
+        self.assertEqual(s2[5, 1], 0.0)
+
+    def test_lens_statistics_match_numpy(self):
+        import native
+        import numpy as np
+        import sweep
+        rng = np.random.default_rng(3)
+        greys = np.array([8, 12, 16, 20, 26, 32, 40, 48, 32, 32, 32], float)
+        real_lib = native.lib
+        try:
+            for trial in range(200):
+                black = rng.uniform(25, 45)
+                gain = rng.uniform(1.5, 4.0)
+                lev = np.empty((4, 11, 3))
+                lev[1] = black + rng.normal(0, 1, (11, 3))
+                lev[3] = black + gain * greys[:, None] + rng.normal(0, 1, (11, 3))
+                xt = rng.uniform(0, 0.4)
+                lev[0] = black + gain * greys[:, None] * (1 - xt / 2) + rng.normal(0, 1, (11, 3))
+                lev[2] = black + gain * greys[:, None] * xt / 2 + rng.normal(0, 1, (11, 3))
+                clip = np.zeros((4, 11))
+                if trial % 5 == 1:
+                    lev[:, rng.integers(0, 11, 3)] = np.nan        # segments the lens did not see
+                if trial % 7 == 2:
+                    clip[3, rng.integers(0, 8)] = 0.5              # a clipped reference step
+                if trial % 11 == 3:
+                    lev[3, :8] = black                             # no rising curve: no reading
+                for pattern in "AB":
+                    for lens in "LR":
+                        args = (lens, pattern, [0, 1], {0: np.zeros((4, 2))}, np.eye(3), lev, clip, (1920, 2160))
+                        native.lib = real_lib
+                        fast = sweep.lens_record(*args)
+                        native.lib = lambda: None
+                        ref = sweep.lens_record(*args)
+                        self.assertEqual(fast["xt"] is None, ref["xt"] is None)
+                        if ref["xt"] is not None:
+                            self.assertAlmostEqual(fast["xt"], ref["xt"], places=9)
+                        for name in ref["seg"]:
+                            for f in ("xt", "check", "black", "lit"):
+                                a, b = ref["seg"][name][f], fast["seg"][name][f]
+                                self.assertEqual(a is None, b is None, (trial, name, f))
+                                if a is not None:
+                                    self.assertAlmostEqual(a, b, places=9)
+        finally:
+            native.lib = real_lib
+
+
 class LiveGuide(unittest.TestCase):
     """guide.Guide: the coverage grid, the worst reading and the spoken cues (no windows, no voice)."""
 
@@ -430,6 +510,22 @@ class LiveGuide(unittest.TestCase):
         views = {"L": (np.full((100, 300, 3), 40, np.uint8), 5.0, "A", False), "R": (None, None, None, False)}
         lv = self.guide.render_lens_views(views, 2118)
         self.assertEqual(lv.shape[1], 2118)
+
+    def test_missing_number_says_why_and_negative_shows_as_zero(self):
+        import live
+        rec = lambda lens, pat, xt: {"lens": lens, "pattern": pat, "xt": xt, "seen": [], "corners": {}}  # noqa: E731
+        frames = [[rec("L", "A", 4.0), rec("R", "A", None)], [rec("L", "B", -0.6)]] * 4
+        w = live.window_now(frames, 30, 0.5, (344.2, 193.6), 2600.0)
+        self.assertAlmostEqual(w["L"], 1.7)                   # both patterns: the mean
+        self.assertIsNone(w["L_why"])
+        self.assertEqual(w["R_why"], ("no clean read", None))  # screen found, nothing usable
+        w = live.window_now([[rec("L", "A", 3.0)]] * 8, 30, 0.5, (344.2, 193.6), 2600.0)
+        self.assertIsNone(w["L"])
+        self.assertEqual(w["L_why"], ("A only", 3.0))
+        self.assertEqual(w["R_why"], ("screen not seen", None))
+        self.assertEqual(self.guide._xt(-0.6), " 0.0%")
+        self.g.tick(1.0, None, -0.4, None, why={"L": ("B only", 2.5), "R": None})
+        self.assertEqual(self.guide.render_strip(self.g, 760).shape[1], 760)
 
     def test_row_names_follow_lens_and_pattern(self):
         self.assertEqual(self.guide.row_names("L", "A"), ["own", "black", "wrong", "ref"])

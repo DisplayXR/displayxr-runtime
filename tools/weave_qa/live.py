@@ -34,6 +34,7 @@ import capture  # noqa: E402
 import gpu_flow  # noqa: E402
 import gpu_frames  # noqa: E402
 import guide  # noqa: E402
+import proc  # noqa: E402
 import sweep  # noqa: E402
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
@@ -128,11 +129,23 @@ def window_now(per_frame, fps, window_s, panel_mm, focal):
     part = per_frame[-n:]
     out = {}
     for lens in "LR":
-        ab = []
+        ab, seen = [], 0
         for pat in "AB":
-            v = [r["xt"] for frs in part for r in frs if r["lens"] == lens and r["pattern"] == pat and r["xt"] is not None]
+            rs = [r for frs in part for r in frs if r["lens"] == lens and r["pattern"] == pat]
+            seen += len(rs)
+            v = [r["xt"] for r in rs if r["xt"] is not None]
             ab.append(float(np.median(v)) if v else None)
         out[lens] = None if None in ab else float(np.mean(ab))
+        # why there is no number: a missing value is "no reading", never "bad"
+        if out[lens] is not None:
+            out[lens + "_why"] = None
+        elif ab[0] is not None or ab[1] is not None:            # one pattern read: show it, marked
+            pat = "A" if ab[0] is not None else "B"
+            out[lens + "_why"] = (f"{pat} only", ab[0] if ab[0] is not None else ab[1])
+        elif seen:
+            out[lens + "_why"] = ("no clean read", None)        # screen found; segments clipped/dim/failed check
+        else:
+            out[lens + "_why"] = ("screen not seen", None)
     pos = []
     for frs in part:
         ps = [sweep.lens_position(r["pattern"], r["seen"], r["corners"], focal, r["size"], panel_mm) for r in frs
@@ -171,8 +184,10 @@ def _small_frame(im, sub=4):
     return np.ascontiguousarray(small)
 
 
-def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None):
-    """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None."""
+def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None, every=1):
+    """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None.
+    every: analyse every Nth camera frame live (2 = half the GPU work, for headroom next to the QA
+    app and the tracker); with save, every frame is still kept for the report."""
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze)
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
@@ -198,6 +213,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             stats["in"] += 1
             if save:
                 wq.put((i, data))
+            if i % every:
+                continue
             while True:                         # never stall the camera, and always work on the NEWEST
                 try:                            # frames: when behind, the oldest waiting one is dropped
                     q.put_nowait((i, data))     # (dropping the new one instead kept the analysis a
@@ -241,8 +258,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
             if live_guide is not None:
-                rs = [r for r in per_frame[i] if r.get("xt") is not None]
-                refl[i] = (sum(_reflected(r) for r in rs), len(rs))
+                if live_guide.reflections:              # off unless asked for: no filters live
+                    rs = [r for r in per_frame[i] if r.get("xt") is not None]
+                    refl[i] = (sum(_reflected(r) for r in rs), len(rs))
                 if im is not None:              # the lens pictures always show the newest frame
                     last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
@@ -258,14 +276,14 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             frame = None
             if last_im is not None:
                 try:
-                    frame = (_small_frame(last_im), [{k: r[k] for k in ("lens", "pattern", "H")} | {"refl": _reflected(r)}
+                    frame = (_small_frame(last_im), [{k: r[k] for k in ("lens", "pattern", "H")} | {"refl": live_guide.reflections and _reflected(r)}
                                                      for r in last_recs], squeeze)
                 except Exception as e:  # noqa: BLE001  a view that cannot be drawn must not stop the run
                     print("lens view:", e, file=sys.stderr)
             behind = stats["dropped"] > dropped_at_tick
             dropped_at_tick = stats["dropped"]
             cue = live_guide.tick(top / fps, gw["L"], gw["R"], gw["camera"], n_ref / n_all if n_all else 0.0, seen,
-                                  frame, behind)
+                                  frame, behind, why={k: gw.get(k + "_why") for k in "LR"})
             if cue:
                 print(f"       cue: {cue}", flush=True)
         if now - last_print >= 0.25:
@@ -311,6 +329,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=0, help="stop after this long (0 = until Ctrl+C)")
     ap.add_argument("--replay", help="feed a recorded sweep folder (cam_*.jpg) at --fps instead of the camera")
     ap.add_argument("--fps", type=float, default=30.0)
+    ap.add_argument("--every", type=int, default=1, help="analyse every Nth frame live (all are saved)")
     ap.add_argument("--window-s", type=float, default=0.5)
     ap.add_argument("--save", help="keep the frames + write the sweep report here")
     ap.add_argument("--panel-mm", default="344.2x193.6")
@@ -319,12 +338,17 @@ def main():
     ap.add_argument("--focal-px", type=float, default=FOCAL_PX, help="camera focal length for the live position "
                     "(SpatialLabs Eyes: median of 14 recordings; the report re-estimates it from the whole run)")
     guide.add_guide_args(ap)
+    ap.add_argument("--pin", action="store_true",
+                    help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
     a = ap.parse_args()
+    proc.keep_awake()                                  # no sleep / screen-off during a run
+    if a.pin:
+        print("process:", proc.pin_performance())
     pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
     src = replay_frames(a.replay, a.fps) if a.replay else camera_frames(a.camera, a.ffmpeg, a.seconds)
     try:
         run(src, a.fps, a.window_s, a.save, (pw, ph), a.max_crosstalk, a.squeeze, a.focal_px,
-            guide.make_guide(a, a.max_crosstalk))
+            guide.make_guide(a, a.max_crosstalk), a.every)
     except KeyboardInterrupt:
         print("stopped")
 

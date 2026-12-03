@@ -39,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import analyse  # noqa: E402
 import capture  # noqa: E402
+import proc  # noqa: E402
 import pattern  # noqa: E402
 import sweep  # noqa: E402
 from leiasr_target import StereoCameraTarget, TargetError  # noqa: E402
@@ -229,7 +230,7 @@ def run(a, log=print):
                    live.camera_frames(a.camera, a.ffmpeg, a.live))
             rep = live.run(src, a.sweep_fps, a.window_s,
                            os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
-                           live.guide.make_guide(a, a.max_crosstalk))
+                           live.guide.make_guide(a, a.max_crosstalk), a.live_every)
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
                                "report": os.path.join(out, "live", "sweep_report.json"),
                                "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
@@ -329,6 +330,9 @@ def main():
                     help="analyse live from the camera for this long (needs an NVIDIA GPU; see live.py)")
     ap.add_argument("--replay", metavar="DIR", help="--live: feed recorded or simulated frames (cam_*.jpg) at "
                     "camera speed instead of the camera; the real app and the guide run as usual (a dry run)")
+    ap.add_argument("--live-every", type=int, default=1, metavar="N",
+                    help="--live: analyse every Nth camera frame live (default 1, every frame; 2 measured worse: tracking across "
+                         "the gap fails more often); every frame is still saved")
     ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
     ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
@@ -347,7 +351,12 @@ def main():
                          "black row the pattern cannot explain). The report is built with and without.")
     import guide
     guide.add_guide_args(ap)
+    ap.add_argument("--pin", action="store_true",
+                    help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
     a = ap.parse_args()
+    proc.keep_awake()                                  # no sleep / screen-off during a run
+    if a.pin:
+        print("process:", proc.pin_performance())
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0

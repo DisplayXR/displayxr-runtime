@@ -37,6 +37,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyse as an  # noqa: E402
+import native  # noqa: E402
 import pattern as gp  # noqa: E402
 
 CHECK_LO, CHECK_HI = 0.75, 1.33      # self-check range for a segment to count
@@ -113,11 +114,22 @@ def lens_position(pattern, seen, corners, f, size, panel_mm):
 # ------------------------------------------------------------------ per frame
 def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQUEEZE):
     """One lens's geometry + crosstalk from its markers and the pattern rows read through Hm."""
+    geo = {i: c * [squeeze, 1.0] for i, c in corners.items()}      # square pixels
+    fast = native.lens_stats(pattern, lens, lev, clip) if native.lib() is not None else None
+    if fast is not None:                                            # same statistics in C++ (native/)
+        xt, chk, blk, lit, xt_lens = fast
+        nv = lambda v: None if np.isnan(v) else float(v)            # noqa: E731
+        return {"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
+                "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
+                "size": (int(part_wh[0] * squeeze), part_wh[1]),
+                "xt": nv(xt_lens),
+                "lev": np.asarray(lev, np.float32), "clip": np.asarray(clip, np.float32),
+                "seg": {k: {"xt": nv(xt[s_]), "check": nv(chk[s_]), "black": nv(blk[s_]), "lit": nv(lit[s_])}
+                        for s_, (k, _) in enumerate(an.gp.SEGMENTS)}}
     curves = an.response(lev, clip)
     seg = an.segment_crosstalk(pattern, lens, lev, clip, curves)
     good = [v["xt"] for k, v in seg.items() if k.startswith("grey") and not np.isnan(v["xt"])
             and CHECK_LO <= v["check"] <= CHECK_HI]
-    geo = {i: c * [squeeze, 1.0] for i, c in corners.items()}      # square pixels
     return {"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
             "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
             "size": (int(part_wh[0] * squeeze), part_wh[1]),

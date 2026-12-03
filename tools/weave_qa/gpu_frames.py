@@ -19,6 +19,7 @@ the two JPEG decoders differ by ~0.5 levels, enough to tip a blurred marker in o
 Needs:  pip install nvidia-nvimgcodec-cu12 cupy-cuda12x   (and an NVIDIA GPU + driver).
 """
 import os
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -33,6 +34,7 @@ CHUNK = 12          # frames tracked in a row by one thread (each chunk starts w
 SCALE = 0.25        # display -> warped pattern scale, as analyse.read_rows
 
 _cp = _codec = _kern = None
+_KEEP = deque(maxlen=16)              # decoded batches whose GPU memory views still point into
 
 _WARP = r'''
 extern "C" __global__ void warp(const unsigned char* img, int rowpix, int x0, int W, int H, int bgr,
@@ -80,6 +82,10 @@ def _init():
     if _cp is not None:
         return
     import cupy as cp
+    try:        # waits sleep instead of spinning a CPU core (the SR tracker needs the cores); must
+        cp.cuda.runtime.setDeviceFlags(0x04)        # precede the CUDA context: cudaDeviceScheduleBlockingSync
+    except Exception:  # noqa: BLE001  (context already made, e.g. by another module: keep the default)
+        pass
     if os.environ.get("WEAVE_QA_DECODE", "gpu") != "cpu":
         from nvidia import nvimgcodec
         _codec = nvimgcodec.Decoder()
@@ -120,10 +126,10 @@ def _decode(data, ex):
     if _codec is not None:
         imgs = _codec.decode(data)
         _cp.cuda.runtime.deviceSynchronize()        # nvJPEG works on its own stream
-        # copy out: a view would point into memory the decoder frees with its image object
-        out = [None if im is None else _cp.array(_cp.asarray(im), copy=True) for im in imgs]
-        _cp.cuda.runtime.deviceSynchronize()        # the copies must finish before imgs is freed
-        return out
+        # views, not copies: the decoder frees an image's memory with its image object, so the
+        # last few batches' objects are kept here (a frame is analysed long before it drops out)
+        _KEEP.append(imgs)
+        return [None if im is None else _cp.asarray(im) for im in imgs]
     bgr = ex.map(lambda b: cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_COLOR), data)
     return [None if im is None else _cp.asarray(im) for im in bgr]
 
