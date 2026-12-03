@@ -286,16 +286,17 @@ def lens_rows_view(half_img, H_raw, sub, out_w):
 
 def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
     """raw: one lens's camera picture, subsampled by `sub` and stretched back to square pixels.
-    Paints over every marker position (all four corners, quiet zone + pad), projected through the
+    Paints over every marker position, in the picture's median tone, (all four corners, quiet zone + pad), projected through the
     screen position, so the camera can never find a second set of markers in the lens views."""
     out = raw.copy()
-    S = np.diag([squeeze / sub, 1.0 / sub, 1.0]) @ H_raw
+    fill = tuple(int(v) for v in np.median(raw.reshape(-1, 3), 0))   # the picture's own background tone:
+    S = np.diag([squeeze / sub, 1.0 / sub, 1.0]) @ H_raw                # a dark fill reads as a marker to the eye
     s = gp.MARK + 2 * gp.QUIET
     for x, y in gp.marker_origins():
         e = s * pad
         sq = np.float32([[[x - e, y - e], [x + s + e, y - e], [x + s + e, y + s + e], [x - e, y + s + e]]])
         q = cv2.perspectiveTransform(sq, S)[0]
-        cv2.fillPoly(out, [np.round(q).astype(np.int32)], (34, 34, 38))
+        cv2.fillPoly(out, [np.round(q).astype(np.int32)], fill)
     return out
 
 
@@ -386,6 +387,7 @@ class Overlay:
         self.ok = threading.Event()
         self.err = None
         self.last_result = {}                            # name -> (UpdateLayeredWindow ok, GetLastError, bitmap ok)
+        self.count = {}                                  # name -> updates done
         self.t = threading.Thread(target=self._run, daemon=True)
         self.t.start()
         self.ok.wait(5)
@@ -496,6 +498,7 @@ class Overlay:
             ok = u32.UpdateLayeredWindow(wins[name], screen, ctypes.byref(w.POINT(x, y)), ctypes.byref(w.SIZE(w_, h_)),
                                          mem, ctypes.byref(w.POINT(0, 0)), 0, ctypes.byref(BLENDFUNCTION(0, 0, 255, 1)), 2)
             self.last_result[name] = (bool(ok), k32.GetLastError(), bool(hbm))
+            self.count[name] = self.count.get(name, 0) + 1
             g32.SelectObject(mem, old)
             g32.DeleteObject(hbm)
             g32.DeleteDC(mem)
