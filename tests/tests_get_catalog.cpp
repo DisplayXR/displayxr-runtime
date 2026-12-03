@@ -1297,6 +1297,116 @@ TEST_CASE("list: one call answers a setup page")
 	cJSON_Delete(all);
 }
 
+// The shape of the published `leia-conversion` item: a first-party item whose external
+// prerequisite (a 279 MB runtime) carries its own signed installer. The Dashboard showed
+// "Download 638 KB" for it (the item's own asset alone) on a machine without the prerequisite.
+#define SHA_LC "8888888888888888888888888888888888888888888888888888888888888888"
+#define SHA_LC_RT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const double LC_SIZE = 653328, LC_RT_SIZE = 279389632;
+const char *LC = R"json({
+ "schema": 2, "serial": 100, "generated": "2026-11-10T00:00:00Z", "expires": "2026-12-10T00:00:00Z",
+ "channel": "stable",
+ "publishers": {
+  "displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } }
+ },
+ "items": [
+  { "id": "runtime", "class": "runtime", "name": "DisplayXR Runtime", "publisher": "displayxr", "version": "2.71.1",
+    "assets": { "windows-x64": { "version": "2.71.1", "file": "DisplayXRSetup-2.71.1.exe", "size": 50000000,
+      "sha256": ")json" SHA_RT R"json(", "urls": ["https://example.invalid/rt.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S", "/NOSTART"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Runtime\\Version" } } } },
+  { "id": "leia-conversion", "aliases": ["leia_conversion"], "class": "conversion_provider",
+    "registered_id": "leia-conversion", "name": "DXR Leia Conversion", "publisher": "displayxr", "version": "0.2.0",
+    "requires": [
+     { "kind": "runtime", "version": ">=2.41.0" },
+     { "kind": "external", "name": "Leia conversion runtime", "min_version": "0.4.6",
+       "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "min": "0.4.6" } ],
+       "asset": { "windows-x64": { "version": "0.5.1", "file": "NeurD-Runtime-0.5.1+214.4278742-leia-win64.exe",
+         "size": 279389632, "sha256": ")json" SHA_LC_RT R"json(", "urls": ["https://example.invalid/neurd.exe"],
+         "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+         "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+         "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version" } } } } ],
+    "assets": { "windows-x64": { "version": "0.2.0", "file": "DisplayXRLeiaConversionSetup-0.2.0.exe", "size": 653328,
+      "sha256": ")json" SHA_LC R"json(", "urls": ["https://example.invalid/lc.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version" } } } }
+ ]
+})json";
+
+TEST_CASE("list: an external prerequisite's installer counts in download and install_size, cache-aware")
+{
+	Cat cat(LC);
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	// The registry_sz_min detector reads the value through reg_sz as "<key>\<value>".
+	const std::string neurd = "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version";
+
+	// As `install leia-conversion` plans it: the prerequisite's installer, then the item's.
+	auto check = [&](double want_download, double want_install_size) {
+		// With and without --no-runtime (the Dashboard passes it).
+		for (bool fixed : {false, true}) {
+			INFO("fixed_runtime=" << fixed);
+			dxr_env e = m.env();
+			cJSON *all = dxr_list_catalog(&cat.c, &e, false, fixed);
+			const cJSON *lc = row(all, "leia-conversion");
+			REQUIRE(lc != nullptr);
+			CHECK(cJSON_GetObjectItem(lc, "size")->valuedouble == LC_SIZE);
+			CHECK(cJSON_GetObjectItem(lc, "download")->valuedouble == want_download);
+			REQUIRE(cJSON_GetObjectItem(lc, "install_size") != nullptr);
+			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == want_install_size);
+			cJSON_Delete(all);
+		}
+		// `plan` agrees: the same bytes, the runtime (current here) contributing nothing.
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(p.total_download == want_download);
+		CHECK(p.total_size == want_install_size);
+	};
+
+	SECTION("nothing cached: both installers are fetched")
+	{
+		check(LC_RT_SIZE + LC_SIZE, LC_RT_SIZE + LC_SIZE);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *pre = cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites");
+		REQUIRE(cJSON_GetArraySize(pre) == 1);
+		CHECK_FALSE(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetArrayItem(pre, 0), "met")));
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetArrayItem(pre, 0), "installable")));
+		cJSON_Delete(all);
+	}
+	SECTION("part of the prerequisite is in the download cache")
+	{
+		m.cached[SHA_LC_RT] = 100000000;
+		check(LC_RT_SIZE - 100000000 + LC_SIZE, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("the prerequisite is cached whole, the item is not")
+	{
+		m.cached[SHA_LC_RT] = (uint64_t)LC_RT_SIZE;
+		check(LC_SIZE, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("both cached: nothing to fetch, but both installers still run")
+	{
+		// The case the Dashboard showed as "Download 638 KB": `download` 0 made it fall back
+		// to `size`, the item's own asset, which leaves the prerequisite out.
+		m.cached[SHA_LC_RT] = (uint64_t)LC_RT_SIZE;
+		m.cached[SHA_LC] = (uint64_t)LC_SIZE;
+		check(0, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("the prerequisite is present: the item's installer alone")
+	{
+		m.sz[neurd] = "0.5.1";
+		check(LC_SIZE, LC_SIZE);
+	}
+	SECTION("everything installed: nothing at all")
+	{
+		m.sz[neurd] = "0.5.1";
+		m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.2.0";
+		check(0, 0);
+	}
+}
+
 TEST_CASE("--assume-runtime: compatibility with a runtime that is about to be installed")
 {
 	Cat cat(V2);
