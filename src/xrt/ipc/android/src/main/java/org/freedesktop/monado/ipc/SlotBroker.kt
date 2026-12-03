@@ -186,7 +186,20 @@ class SlotBroker(private val context: Context, private val slotCount: Int) : ISl
     private fun occupancyLocked(): String =
         slots.mapIndexed { i, o -> "$i=${o?.pkg ?: "-"}" }.joinToString(" ")
 
+    /** Occupied slots as (slot, package), for the read-only runtime status provider. */
+    fun owners(): List<Pair<Int, String>> =
+        synchronized(lock) { slots.mapIndexedNotNull { i, o -> o?.let { i to it.pkg } } }
+
     companion object {
         private const val TAG = "dxr-slot-broker"
+
+        /**
+         * The broker of this (main) process while SlotBrokerService is up, else null.
+         * Read by the runtime status provider (same process); never written elsewhere.
+         */
+        @Volatile
+        @JvmStatic
+        var current: SlotBroker? = null
+            internal set
     }
 }
