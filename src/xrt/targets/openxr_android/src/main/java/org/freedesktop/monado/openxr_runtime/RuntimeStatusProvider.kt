@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.freedesktop.monado.ipc.MonadoService
+import org.freedesktop.monado.ipc.SessionRegistry
 import org.freedesktop.monado.ipc.SlotBroker
 import org.json.JSONArray
 import org.json.JSONObject
@@ -195,6 +196,28 @@ class RuntimeStatusProvider : ContentProvider() {
             })
         }
         root.put("satellites", sats)
+
+        // P2b: every running OpenXR session, wherever it runs (in-process, satellite or main
+        // service), as it last reported itself. The registry service exists only while some
+        // process reports, so "not up" and "no sessions" are both [].
+        root.put(
+            "sessions",
+                JSONArray().apply {
+                    val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                    for (e in SessionRegistry.current?.snapshot().orEmpty()) {
+                        put(JSONObject().apply {
+                            put("package", e.pkg)
+                            put("pid", e.pid)
+                            put("deployment", if (e.deployment == 0) "in_process" else "ipc")
+                            put("mode_index", e.modeIndex)
+                            put("display_3d", e.display3d)
+                            put("tracking", when (e.tracking) { 1 -> true; 0 -> false; else -> JSONObject.NULL })
+                            put("visible", e.visible)
+                            put("age_ms", nowElapsed - e.updatedMs)
+                        })
+                    }
+                },
+        )
 
         root.put(
             "last_selftest",

@@ -1597,6 +1597,10 @@ oxr_session_change_state(struct oxr_logger *log, struct oxr_session *sess, XrSes
 	// thread could see e.g. STOPPING and call xrEndSession before the write.
 	sess->state = state;
 	oxr_event_push_XrEventDataSessionStateChanged(log, sess, state, time);
+#ifdef XRT_OS_ANDROID
+	// P2b: tell the runtime at once; an app that stops rendering stops ticking.
+	oxr_session_status_state_changed(sess);
+#endif
 }
 
 XrResult
@@ -2056,6 +2060,11 @@ oxr_session_end(struct oxr_logger *log, struct oxr_session *sess)
 	if (!oxr_frame_sync_is_session_running(&sess->frame_sync)) {
 		return oxr_error(log, XR_ERROR_SESSION_NOT_RUNNING, "Session is not running");
 	}
+
+#ifdef XRT_OS_ANDROID
+	// P2b: the session leaves the runtime's session registry.
+	oxr_session_status_end(sess);
+#endif
 
 	/*
 	 * If the session is still running when the application calls xrEndSession, but the session is not yet in
@@ -7431,6 +7440,11 @@ static XrResult
 oxr_session_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 {
 	struct oxr_session *sess = (struct oxr_session *)hb;
+
+#ifdef XRT_OS_ANDROID
+	// P2b: idempotent; covers a session destroyed without xrEndSession.
+	oxr_session_status_end(sess);
+#endif
 
 	// Detach before we start tearing down the session so any in-flight
 	// MCP tool handler stops reading.

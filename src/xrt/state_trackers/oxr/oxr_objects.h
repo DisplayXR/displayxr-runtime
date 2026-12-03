@@ -971,6 +971,20 @@ oxr_session_begin(struct oxr_logger *log, struct oxr_session *sess, const XrSess
 XrResult
 oxr_session_end(struct oxr_logger *log, struct oxr_session *sess);
 
+#ifdef XRT_OS_ANDROID
+/*!
+ * P2b: report this session's 2D/3D and tracking state to the runtime's session
+ * registry, on change only (oxr_session_status.c). tick is rate-limited to 1 Hz and
+ * runs from xrEndFrame; state_changed sends at once; end removes the session.
+ */
+void
+oxr_session_status_tick(struct oxr_session *sess);
+void
+oxr_session_status_state_changed(struct oxr_session *sess);
+void
+oxr_session_status_end(struct oxr_session *sess);
+#endif
+
 XrResult
 oxr_session_request_exit(struct oxr_logger *log, struct oxr_session *sess);
 
@@ -3793,6 +3807,21 @@ struct oxr_session
 
 	//! Active eye tracking mode (0=MANAGED, 1=MANUAL). Default: 0 (MANAGED).
 	uint32_t eye_tracking_mode;
+
+#ifdef XRT_OS_ANDROID
+	//! What this session last told the runtime's session registry (P2b,
+	//! oxr_session_status.c). key 0 = never reported.
+	struct oxr_session_status_report
+	{
+		uint32_t key;
+		bool sent;
+		uint32_t mode;
+		bool display_3d;
+		int32_t tracking;
+		bool visible;
+		uint64_t last_sent_ns;
+	} status_report;
+#endif
 
 	//! Last derived isTracking value (#441): -1 = no sample yet, else 0/1.
 	//! Edge detection in the xrLocateViews path pushes
