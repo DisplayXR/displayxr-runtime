@@ -288,6 +288,26 @@ the build the catalog already installs on a machine that has none. Spec:
 component-catalog.md § Requires (`replace`), dxr-get.md § Replacing an existing
 prerequisite.
 
+#### Amendment 2 (2026-12-03): upgrading an outdated prerequisite, with a notice
+
+Decided by the product owner: installing DisplayXR should bring an **outdated** prerequisite
+up to date, not only a missing one, after telling the user. Amendment 1's mechanism carries it
+with three generic additions and no product name in any engine:
+
+- a `replace` condition `registry_sz_below` (the copy's recorded version is older than a given
+  `A.B.C`). The generator fills it with the listed asset's version, so "older than what the
+  catalog lists" is the rule;
+- `replace.version_from`: where the downgrade guard reads the installed version, for products
+  whose older releases record it somewhere else;
+- `replace.notice`: catalog text a client shows before a present copy is replaced.
+
+The guard is unchanged: a copy newer than the asset is never touched, and a version that
+cannot be read is never replaced. Upgrading a copy that a **display maker** installed is only
+switched on once that vendor's installer keeps the display maker's install-time settings across
+the upgrade. The vendor owns that preservation, and any backup and restore; the catalog only
+declares the rule. Until then the rule exists in the generator but is not published (a
+generator-only gate on the listed asset's version). First use: the LeiaSR runtime (#2936).
+
 ### 7. Default converter
 
 The runtime installer and the bundle pull the **open conversion provider** by default. "Convert
@@ -332,10 +352,30 @@ What `dxr-get` already covers for this, verified in `get_main.c`, `get_http.c`,
 
 ### 9. Platforms
 
-- **Android is listing-only** (ADR-038): the vendor plug-in ships inside the runtime APK and
-  nothing is installed separately, so an Android asset is a link, never an installer.
+- **Android: whole apps are installed and updated; plug-ins stay listing-only** (ADR-038;
+  Amendment 1 below). The vendor plug-in ships inside the runtime APK and nothing is installed
+  separately, so a plug-in's Android asset is a link, never an installer.
 - **The POSIX install engine is a later step.** Until then macOS and Linux items are listed
   with their assets and installed by the user from the publisher's `.pkg` / `.deb`.
+
+#### Amendment 1 (2026-12-03): Android installs and updates whole apps
+
+On Android the unit is an **APK**, and the platform already provides what `dxr-get` builds on
+the desktop: `PackageInstaller` checks the signature, refuses a downgrade, refuses a different
+signer, and asks the user to confirm each install. So:
+
+- **The DXR Dashboard (the Android installer app) installs and updates whole APK apps**: the
+  runtime, the display services, the browser, demos, the Dashboard itself. It reads the pins as
+  the newest **published** bundle release shipped them (its `versions.json` at that tag), never
+  `main`, so a tablet installs exactly a set that was released, the same one the desktop bundles
+  carry.
+- **Plug-ins stay listing-only**: the vendor plug-in is inside the runtime APK (ADR-038), and
+  there is nothing separate to install.
+- **There is no `dxr-get` port to Android**: no catalog download engine, no Authenticode
+  equivalent. The signed catalog may still be read for listing, but install trust on Android is
+  the platform's, plus each app's pinned release certificate.
+- The installer APK's own `versionCode` / `versionName` must rise with every change to what it
+  contains (a CI gate), because Android updates an installed app only to a higher code.
 
 ## What is deliberately not done
 
