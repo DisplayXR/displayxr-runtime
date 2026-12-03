@@ -1941,6 +1941,13 @@ multi_compositor_init_session_render(struct multi_compositor *mc);
 bool
 multi_system_request_display_mode_any(struct xrt_system_compositor *xsysc, bool enable_3d);
 
+/*!
+ * True if any client's session_render holds a display processor now, i.e. some
+ * session on this system compositor is actually woven. Status reporting only.
+ */
+bool
+multi_system_any_display_processor(struct xrt_system_compositor *xsysc);
+
 #ifdef COMP_MULTI_HAVE_WEAVE
 /*!
  * @name XR_DXR_weave on the comp_multi service path (macOS #759, Android #1036)

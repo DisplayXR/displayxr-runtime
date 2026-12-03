@@ -19194,6 +19194,14 @@ comp_vk_native_compositor_window_visibility(struct xrt_compositor *xc)
 }
 
 bool
+comp_vk_native_compositor_has_weaver(struct xrt_compositor *xc)
+{
+	if (xc == NULL) return false;
+	const struct comp_vk_native_compositor *c = vk_comp(xc);
+	return c->display_processor != NULL || c->dp_factory_available;
+}
+
+bool
 comp_vk_native_compositor_request_display_mode(struct xrt_compositor *xc, bool enable_3d)
 {
 	if (xc == NULL) return false;

@@ -70,7 +70,10 @@ on Refresh.
   itself (see *Session registry* below). `[]` when none is running.
   - `deployment`: `in_process` or `ipc` (a satellite or the main service).
   - `mode_index` is the session's rendering mode (0 = 2D). `display_3d` says whether the panel
-    is in its 3D state for it.
+    is in its 3D state for it: the session asked for 3D, a weaver exists for it, and neither
+    auto-2D nor a hidden window holds the panel in 2D. It is never just the request. A session
+    whose vendor weaver was refused (e.g. a plug-in/runtime build skew, #1243) shows black or
+    flat content and reports `false` even though it asked for 3D.
   - `tracking`: `true`/`false`, or `null` when not known (the app did not enable
     `XR_DXR_display_info`, or no sample yet).
   - `visible`: the session is VISIBLE or FOCUSED.
