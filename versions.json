@@ -4,7 +4,7 @@
   "shell":       "v2.5.0",
   "leia_plugin": "v2.28.0",
   "conversion_open": "v0.3.1",
-  "model_builder": "model-builder-v1.1.0",
+  "model_builder": "model-builder-v1.1.1",
   "leia_conversion": "v0.2.0",
   "ultraleap": "v0.2.0",
   "mcp_tools":   "v0.6.0",
