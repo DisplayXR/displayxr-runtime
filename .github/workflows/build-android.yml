@@ -440,6 +440,7 @@ jobs:
       # SessionTableTest). They compiled with every build but nothing RAN them,
       # so a broken policy or an unbounded session registry stayed green.
       - name: Android ipc unit tests
+        if: needs.DetectChanges.outputs.docs_only != 'true' && matrix.variant == 'neutral'
         run: ./gradlew :src:xrt:ipc:testDebugUnitTest --no-daemon --stacktrace
 
       # #1402 -- the XR_DXR_android_surface_binding REFERENCE app.
