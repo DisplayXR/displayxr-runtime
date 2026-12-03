@@ -35,6 +35,7 @@
 
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_display_processor.h"
+#include "xrt/xrt_display_processor_vk.h"
 #include "xrt/xrt_display_metrics.h"
 #include "xrt/xrt_handles.h"
 
@@ -1911,6 +1912,18 @@ vkb_record_and_wait(struct multi_compositor *mc, const struct comp_multi_weave_m
 		};
 		vk_queue_lock(vk->main_queue);
 		VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, mc->weave.fence);
+		// Tell the DP its weave went to the GPU, on this queue — the edge
+		// vk_native's in-process weave gives it, so a vendor late-latching
+		// hook never sees a submit it was never told about. Under the queue
+		// lock: the hook may submit its own fence-carrying batch on the same
+		// queue. Every submit here weaves (one process_atlas, or the per-screen
+		// segments led by this DP); a missing slot or NULL DP is a no-op.
+		// Behaviour-neutral: the synchronous wait below keeps at most one
+		// frame in flight, so a vendor latch normally has nothing to correct.
+		if (ret == VK_SUCCESS) {
+			(void)xrt_display_processor_vk_weave_submitted((struct xrt_display_processor_vk *)mc->weave.dp,
+			                                               vk->main_queue->queue);
+		}
 		vk_queue_unlock(vk->main_queue);
 		if (ret != VK_SUCCESS) {
 			U_LOG_E("weave(#759): vkQueueSubmit failed: %d", ret);
