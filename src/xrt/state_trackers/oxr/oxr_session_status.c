@@ -16,11 +16,15 @@
  */
 
 #include "oxr_objects.h"
+#include "util/u_logging.h"
 
 #ifdef XRT_OS_ANDROID
 
 #include "os/os_time.h"
 #include "android/android_session_status.h"
+
+#include <stdlib.h>
+#include <sys/system_properties.h>
 
 #define OXR_SESSION_STATUS_MIN_INTERVAL_NS (1000ULL * 1000ULL * 1000ULL)
 
@@ -31,9 +35,32 @@ next_session_key(void)
 	return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
 }
 
+/*!
+ * Kill switch: `adb shell setprop debug.dxr.session_status 0` turns reporting off for
+ * sessions created afterwards (read once per process). Used for the start-to-3D timing
+ * comparison, and as an escape hatch if the reporter ever misbehaves on a device.
+ */
+static bool
+status_enabled(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		char v[PROP_VALUE_MAX] = {0};
+		__system_property_get("debug.dxr.session_status", v);
+		cached = (v[0] == '0' && v[1] == '\0') ? 0 : 1;
+		if (cached == 0) {
+			U_LOG_W("session status reporting off (debug.dxr.session_status=0)");
+		}
+	}
+	return cached == 1;
+}
+
 static void
 status_send(struct oxr_session *sess, bool force)
 {
+	if (!status_enabled()) {
+		return;
+	}
 	const uint32_t mode = sess->last_rendering_mode_index;
 	const bool d3 = sess->hardware_display_3d;
 	const int32_t tracking = sess->last_is_tracking < 0 ? -1 : (sess->last_is_tracking != 0 ? 1 : 0);

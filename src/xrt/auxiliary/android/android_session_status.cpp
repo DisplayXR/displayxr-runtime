@@ -17,7 +17,10 @@
 #include "wrap/android.app.h"
 
 #include <jni.h>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <thread>
 
 using xrt::auxiliary::android::loadClassFromRuntimeApk;
 
@@ -126,43 +129,117 @@ resolve(JNIEnv *env, Bridge &b)
 
 } // namespace
 
+/*
+ * Every JNI call runs on ONE worker thread. The first call loads SessionStatusReporter
+ * from the runtime APK (createPackageContext + class loader), which measured ~40 ms on a
+ * Lume phone: done on the caller it delayed xrBeginSession by that much. Callers now only
+ * queue a command; nothing here can block an app thread.
+ */
+namespace {
+
+struct Cmd
+{
+	bool end;
+	uint32_t key;
+	int deployment;
+	uint32_t mode;
+	bool d3;
+	int tracking;
+	bool visible;
+};
+
+struct Worker
+{
+	std::mutex m;
+	std::condition_variable cv;
+	std::deque<Cmd> q;
+	bool started = false;
+};
+
+Worker &
+worker()
+{
+	static Worker w;
+	return w;
+}
+
+constexpr size_t MAX_QUEUED = 64; //!< a stuck JVM cannot grow the queue without limit
+
+void
+run_cmd(JNIEnv *env, const Cmd &c)
+{
+	Bridge &b = bridge();
+	std::lock_guard<std::mutex> lock(b.mutex);
+	if (c.end) {
+		if (b.clazz == nullptr) {
+			return; // never reported, nothing to end
+		}
+		env->CallStaticVoidMethod(b.clazz, b.end, (jint)c.key);
+	} else {
+		if (!resolve(env, b)) {
+			return;
+		}
+		env->CallStaticVoidMethod(b.clazz, b.report, (jobject)android_globals_get_context(), b.runtime_pkg,
+		                          (jint)c.key, (jint)c.deployment, (jint)c.mode, (jboolean)c.d3,
+		                          (jint)c.tracking, (jboolean)c.visible);
+	}
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+	}
+}
+
+void
+worker_main()
+{
+	JNIEnv *env = attached_env(); // attaches this thread once, for its lifetime
+	Worker &w = worker();
+	for (;;) {
+		Cmd c;
+		{
+			std::unique_lock<std::mutex> lock(w.m);
+			w.cv.wait(lock, [&] { return !w.q.empty(); });
+			c = w.q.front();
+			w.q.pop_front();
+		}
+		if (env != nullptr) {
+			run_cmd(env, c);
+		}
+	}
+}
+
+void
+enqueue(const Cmd &c)
+{
+	Worker &w = worker();
+	{
+		std::lock_guard<std::mutex> lock(w.m);
+		if (!w.started) {
+			w.started = true;
+			std::thread(worker_main).detach();
+		}
+		if (w.q.size() >= MAX_QUEUED) {
+			w.q.pop_front(); // drop the oldest; reports are states, the newest wins
+		}
+		w.q.push_back(c);
+	}
+	w.cv.notify_one();
+}
+
+} // namespace
+
 extern "C" bool
 android_session_status_report(
     uint32_t session_key, int deployment, uint32_t mode_index, bool display_3d, int tracking, bool visible)
 {
-	JNIEnv *env = attached_env();
-	if (env == nullptr) {
-		return false;
+	if (android_globals_get_vm() == nullptr || android_globals_get_context() == nullptr) {
+		return false; // nothing to report through yet; the caller retries on a later change
 	}
-	Bridge &b = bridge();
-	std::lock_guard<std::mutex> lock(b.mutex);
-	if (!resolve(env, b)) {
-		return false;
-	}
-	env->CallStaticVoidMethod(b.clazz, b.report, (jobject)android_globals_get_context(), b.runtime_pkg,
-	                          (jint)session_key, (jint)deployment, (jint)mode_index, (jboolean)display_3d,
-	                          (jint)tracking, (jboolean)visible);
-	if (env->ExceptionCheck()) {
-		env->ExceptionClear();
-		return false;
-	}
+	enqueue(Cmd{false, session_key, deployment, mode_index, display_3d, tracking, visible});
 	return true;
 }
 
 extern "C" void
 android_session_status_end(uint32_t session_key)
 {
-	JNIEnv *env = attached_env();
-	if (env == nullptr) {
-		return;
-	}
-	Bridge &b = bridge();
-	std::lock_guard<std::mutex> lock(b.mutex);
-	if (b.clazz == nullptr) {
-		return; // never reported, nothing to end
-	}
-	env->CallStaticVoidMethod(b.clazz, b.end, (jint)session_key);
-	if (env->ExceptionCheck()) {
-		env->ExceptionClear();
-	}
+	enqueue(Cmd{true, session_key, 0, 0, false, -1, false});
 }

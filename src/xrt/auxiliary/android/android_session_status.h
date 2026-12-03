@@ -6,7 +6,8 @@
  *
  * C face of org.freedesktop.monado.ipc.SessionStatusReporter, loaded from the runtime APK
  * into whatever process runs the session (an in-process app, or an IPC client). Calls
- * never block on the runtime: the Java side hands off to a background thread and the
+ * never block the caller: JNI runs on one native worker thread, the Java side hands off
+ * to a background thread, and the
  * binder interface is oneway.
  *
  * @ingroup aux_android
