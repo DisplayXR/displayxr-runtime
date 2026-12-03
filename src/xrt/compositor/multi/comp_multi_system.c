@@ -7402,8 +7402,22 @@ android_window_transition_locked(struct multi_system_compositor *msc)
 		// directly — an edge here, cleared by the next submit. The weave
 		// mutex guards mc->weave.dp against fini; the submit path never
 		// takes list_and_timing_lock inside it, so the order is safe.
-		if (weave_idle && !mc->weave.idle_released && mc->weave.mutex_initialized) {
-			os_mutex_lock(&mc->weave.mutex);
+		//
+		// TRYLOCK, never block: comp_multi_weave_fini() holds this mutex for
+		// the whole weave-DP destroy — seconds when the vendor's core release
+		// is slow — and that is exactly when a
+		// paused client crosses the idle threshold. Blocking here parked the
+		// IPC mainloop (holding render_lock + list_and_timing_lock) behind
+		// fini; fini then unlocked and DESTROYED the mutex under the waiter,
+		// which never woke, and the client's own destroy blocked on
+		// render_lock forever: xrDestroySession never returned and the app
+		// froze on resume (an emulator's pause -> resume, ~half the runs). A busy
+		// mutex means the client is mid-submit or mid-teardown; this pass is
+		// convergent, so the next tick (50 ms) retries. fini also clears
+		// mutex_initialized under list_and_timing_lock before destroying the
+		// mutex, so the check below can never see a destroyed one.
+		if (weave_idle && !mc->weave.idle_released && mc->weave.mutex_initialized &&
+		    os_mutex_trylock(&mc->weave.mutex) == 0) {
 			// #1387 defect 2: TWO independent things happen on this edge and
 			// they had been fused under one `dp != NULL` guard.
 			//

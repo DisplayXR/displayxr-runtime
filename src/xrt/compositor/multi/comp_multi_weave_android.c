@@ -4407,8 +4407,23 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 	mc->weave.sync_requested = false;
 	mc->weave.engine_initialized = false;
 	os_mutex_unlock(&mc->weave.mutex);
-	os_mutex_destroy(&mc->weave.mutex);
+
+	// Retire the mutex under list_and_timing_lock. The IPC mainloop's
+	// convergence pass (android_window_transition_locked, #1278 weave-idle
+	// edge) reads mutex_initialized and then takes this mutex, both with
+	// list_and_timing_lock held — so clearing the flag under that lock means
+	// the pass is either done with the mutex or will never touch it again.
+	// Destroying it with the flag still set let the pass lock a destroyed
+	// mutex and never wake (an emulator's pause -> resume freeze). Lock order is
+	// list_and_timing_lock -> weave.mutex everywhere; nothing is held here.
+	if (mc->msc != NULL) {
+		os_mutex_lock(&mc->msc->list_and_timing_lock);
+	}
 	mc->weave.mutex_initialized = false;
+	if (mc->msc != NULL) {
+		os_mutex_unlock(&mc->msc->list_and_timing_lock);
+	}
+	os_mutex_destroy(&mc->weave.mutex);
 }
 
 #endif // XRT_OS_ANDROID
