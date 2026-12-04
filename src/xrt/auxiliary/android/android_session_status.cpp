@@ -102,8 +102,7 @@ resolve(JNIEnv *env, Bridge &b)
 		return resolve_failed(b, "NewGlobalRef on SessionStatusReporter failed");
 	}
 
-	jmethodID report =
-	    env->GetStaticMethodID(global, "report", "(Ljava/lang/Object;Ljava/lang/String;IIIZIZ)V");
+	jmethodID report = env->GetStaticMethodID(global, "report", "(Ljava/lang/Object;Ljava/lang/String;IIIZIZZ)V");
 	if (report == nullptr) {
 		env->ExceptionClear();
 	}
@@ -146,6 +145,7 @@ struct Cmd
 	bool d3;
 	int tracking;
 	bool visible;
+	bool focused;
 };
 
 struct Worker
@@ -181,7 +181,7 @@ run_cmd(JNIEnv *env, const Cmd &c)
 		}
 		env->CallStaticVoidMethod(b.clazz, b.report, (jobject)android_globals_get_context(), b.runtime_pkg,
 		                          (jint)c.key, (jint)c.deployment, (jint)c.mode, (jboolean)c.d3,
-		                          (jint)c.tracking, (jboolean)c.visible);
+		                          (jint)c.tracking, (jboolean)c.visible, (jboolean)c.focused);
 	}
 	if (env->ExceptionCheck()) {
 		env->ExceptionClear();
@@ -228,13 +228,18 @@ enqueue(const Cmd &c)
 } // namespace
 
 extern "C" bool
-android_session_status_report(
-    uint32_t session_key, int deployment, uint32_t mode_index, bool display_3d, int tracking, bool visible)
+android_session_status_report(uint32_t session_key,
+                              int deployment,
+                              uint32_t mode_index,
+                              bool display_3d,
+                              int tracking,
+                              bool visible,
+                              bool focused)
 {
 	if (android_globals_get_vm() == nullptr || android_globals_get_context() == nullptr) {
 		return false; // nothing to report through yet; the caller retries on a later change
 	}
-	enqueue(Cmd{false, session_key, deployment, mode_index, display_3d, tracking, visible});
+	enqueue(Cmd{false, session_key, deployment, mode_index, display_3d, tracking, visible, focused});
 	return true;
 }
 

@@ -55,7 +55,7 @@ on Refresh.
   "satellites": [{"slot": 0, "package": "com.displayxr.model_viewer_vk_android"}],
   "sessions": [{"package": "com.displayxr.model_viewer_vk_android", "pid": 9043,
                 "deployment": "in_process", "mode_index": 1, "display_3d": true,
-                "tracking": true, "visible": true, "age_ms": 3244}],
+                "tracking": true, "visible": true, "focused": true, "age_ms": 3244}],
   "last_selftest": {"at_ms": 1796289000000, "verdict": "PASS"}
 }
 ```
@@ -77,13 +77,18 @@ on Refresh.
   - `tracking`: `true`/`false`, or `null` when not known (the app did not enable
     `XR_DXR_display_info`, or no sample yet).
   - `visible`: the session is VISIBLE or FOCUSED.
+  - `focused`: the session is FOCUSED, the OpenXR state for the app the user is looking at
+    and giving input to. On a phone or tablet that is the foreground app, so this is how
+    the dashboard finds it without a usage-stats permission. Missing on runtimes before
+    this field was added; treat a missing key as "not known" and fall back to the newest
+    visible session.
   - `age_ms` is the time since its last report. Reports are sent on change only, so a large
     age is normal for a steady session.
 
 ### Home's facts from `sessions`
 
-- **3D on** = a session with `visible` and `display_3d`, preferring the foreground app's
-  session (see *Trust* below).
+- **3D on** = the `focused` session has `display_3d`. Without a `focused` key (older
+  runtime), use the visible session with the smallest `age_ms` (see *Trust* below).
 - **Sees you** = that session's `tracking` is `true`. `null` means "not known yet".
 - With no visible session, both are "not known yet", and the headline never says 3D is on.
 
@@ -153,9 +158,11 @@ main process, through the oneway `ISessionRegistry`:
   DXR Dashboard.
   - The values come from the runtime's own OpenXR code running in the app's process, not
     from app code. But an app could call the exported service directly and claim
-    `visible`/`display_3d`/`tracking` for itself, so Home's facts are only as honest as the
-    app. Home therefore prefers the session whose package is the current foreground app,
-    so a background app cannot hold "3D on".
+    `visible`/`focused`/`display_3d`/`tracking` for itself, so Home's facts are only as
+    honest as the app. A forged `focused` from a background app is the case to bound: the
+    reported values come from the runtime's state machine, which Android drives to
+    VISIBLE/FOCUSED only for a resumed activity, so only an app that calls the service by
+    hand can lie, and it can describe only its own package.
   - `pid` is reported by the caller (oneway calls carry no calling pid). It is for display
     only; the dashboard never acts on it (no kill by pid).
 - **Bounded:** the service is exported, so the table is capped at 8 sessions per calling

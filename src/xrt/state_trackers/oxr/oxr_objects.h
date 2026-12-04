@@ -3819,6 +3819,7 @@ struct oxr_session
 		bool display_3d;
 		int32_t tracking;
 		bool visible;
+		bool focused;
 		uint64_t last_sent_ns;
 	} status_report;
 #endif

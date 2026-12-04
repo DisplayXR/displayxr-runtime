@@ -39,6 +39,8 @@ class SessionTable<T : Any>(val perUidCap: Int = PER_UID_CAP, val globalCap: Int
         val display3d: Boolean,
         val tracking: Int,
         val visible: Boolean,
+        /** XR_SESSION_STATE_FOCUSED: the session the user is looking at and giving input to. */
+        val focused: Boolean,
         /** Monotonic ms of the last report. */
         val updatedMs: Long,
     )
@@ -122,6 +124,7 @@ class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
         display3d: Boolean,
         tracking: Int,
         visible: Boolean,
+        focused: Boolean,
     ) {
         if (processToken == null) return
         val uid = Binder.getCallingUid()
@@ -149,6 +152,7 @@ class SessionRegistry(private val context: Context) : ISessionRegistry.Stub() {
                         display3d,
                         tracking.coerceIn(-1, 1),
                         visible,
+                        focused,
                         SystemClock.elapsedRealtime(),
                     )
                 )
