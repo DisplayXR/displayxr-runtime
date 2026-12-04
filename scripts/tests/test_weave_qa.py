@@ -322,6 +322,7 @@ class OptionalFilters(unittest.TestCase):
         self.assertIn("corrected", sweep.filters_text(st))
 
 
+@unittest.skipUnless(HAVE_CV, "the reflection fit needs numpy and opencv-python")
 class ReflectionFit(unittest.TestCase):
     """sweep.reflection_segments on the black row's levels (camera units) against the lit rows'."""
     NAMES = [f"grey{v}" for v in (8, 12, 16, 20, 26, 32, 40, 48)]
@@ -345,6 +346,7 @@ class ReflectionFit(unittest.TestCase):
         self.assertEqual(sweep.reflection_segments(self.seg([160, 200, 203, 179, 160, 160, 160, 160])), set())
 
 
+@unittest.skipUnless(HAVE_CV, "the native math checks needs numpy and opencv-python")
 class NativeMath(unittest.TestCase):
     """native/wqa_native.dll (C++) against the numpy code it replaces, value for value."""
 
@@ -425,6 +427,7 @@ class NativeMath(unittest.TestCase):
             native.lib = real_lib
 
 
+@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
 class LiveGuide(unittest.TestCase):
     """guide.Guide: the coverage grid, the worst reading and the spoken cues (no windows, no voice)."""
 
