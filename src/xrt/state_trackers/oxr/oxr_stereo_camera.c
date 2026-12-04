@@ -86,7 +86,18 @@ SCAM_PIN(XR_STEREO_CAMERA_FORMAT_GRAY8_DXR, XRT_STEREO_CAMERA_FORMAT_GRAY8, 1);
 SCAM_PIN(XR_STEREO_CAMERA_FORMAT_NV12_DXR, XRT_STEREO_CAMERA_FORMAT_NV12, 2);
 SCAM_PIN(XR_STEREO_CAMERA_FORMAT_BGRA8_DXR, XRT_STEREO_CAMERA_FORMAT_BGRA8, 3);
 SCAM_PIN(XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR, XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 1);
+// Spec v9 (§5.10).
+SCAM_PIN(XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR, XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER, 3);
+SCAM_PIN(XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR, XRT_STEREO_CAMERA_END_TRANSPORT_LOST, 5);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_NONE_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE, 0);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_DISABLED_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED, 1);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_SOURCE_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE, 2);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_OUTPUT_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT, 3);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_BUDGET_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET, 4);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_OTHER_CLIENT_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT, 5);
+SCAM_PIN(XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_CPU_CONSUMER_DXR, XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER, 6);
 #undef SCAM_PIN
+_Static_assert(XR_STEREO_CAMERA_SLOT_NONE_DXR == UINT32_MAX, "slot none");
 _Static_assert(XR_STEREO_CAMERA_RING_SLOTS_DXR == XRT_STEREO_CAMERA_RING_SLOTS, "ring slots");
 _Static_assert(XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR == XRT_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN,
                "frame orientation unknown");
@@ -162,6 +173,10 @@ verify_encodings(void)
 	       XR_STEREO_CAMERA_FORMAT_BGRA8_BIT_DXR == XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_FORMAT_BGRA8) &&
 	       XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_BIT_DXR ==
 	           XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY) &&
+	       // Spec v9.
+	       XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR ==
+	           XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER) &&
+	       XR_STEREO_CAMERA_OUTPUT_RAW_BIT_DXR == XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_OUTPUT_RAW) &&
 	       // Spec v8.
 	       XR_STEREO_CAMERA_MODE_DEFAULT_BIT_DXR == XRT_STEREO_CAMERA_MODE_DEFAULT &&
 	       XR_STEREO_CAMERA_MODE_STREAM_BIT_DXR == XRT_STEREO_CAMERA_MODE_STREAM &&
@@ -218,7 +233,9 @@ scam_xret(struct oxr_logger *log, xrt_result_t xret, const char *what)
 		return oxr_error(log, XR_ERROR_FEATURE_UNSUPPORTED, "%s: not supported by this runtime / camera", what);
 	case XRT_ERROR_CLIENT_LIMIT_REACHED:
 		return oxr_error(log, XR_ERROR_LIMIT_REACHED,
-		                 "%s: limit reached (8 streams per camera; one still per stream at a time)", what);
+		                 "%s: limit reached (8 streams per camera; one still per stream at a time; "
+		                 "maxHeldFrames hardware-buffer frames held: release one first)",
+		                 what);
 	case XRT_ERROR_STEREO_CAMERA_CONTROL_HELD:
 		return oxr_error(log, XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR,
 		                 "%s: another stream holds this camera's controls; retry after it releases them", what);
@@ -390,6 +407,16 @@ oxr_xrEnumerateStereoCamerasDXR(XrInstance instance,
 		o->horizontalFovDeg = p.horizontal_fov_deg;
 		o->supportedFormats = p.supported_formats;
 		o->supportedTransports = p.supported_transports;
+		// Spec v9 §5.10.1: written only for a camera that offers hardware buffers
+		// (otherwise left as the app zero-initialised it).
+		XrStereoCameraHardwareBufferCapabilitiesDXR *hb =
+		    OXR_GET_OUTPUT_FROM_CHAIN(o, XR_TYPE_STEREO_CAMERA_HARDWARE_BUFFER_CAPABILITIES_DXR,
+		                              XrStereoCameraHardwareBufferCapabilitiesDXR);
+		if (hb != NULL && (p.supported_transports &
+		                   XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER)) != 0) {
+			hb->supportedOutputs = XRT_STEREO_CAMERA_HWBUF_CAPS_OUTPUTS(p.hwbuf_caps);
+			hb->maxHeldFrames = XRT_STEREO_CAMERA_HWBUF_CAPS_MAX_HELD(p.hwbuf_caps);
+		}
 		// Spec v5: the camera's display, when the app chained the struct.
 		XrStereoCameraDisplayDXR *disp =
 		    OXR_GET_OUTPUT_FROM_CHAIN(o, XR_TYPE_STEREO_CAMERA_DISPLAY_DXR, XrStereoCameraDisplayDXR);
@@ -526,9 +553,18 @@ oxr_xrCreateStereoCameraStreamDXR(XrInstance instance,
 	    createInfo->output != XR_STEREO_CAMERA_OUTPUT_RAW_DXR) {
 		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "createInfo->output");
 	}
-	if (createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR) {
+	if (createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR &&
+	    createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR) {
 		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
-		                 "createInfo->transport: only SHARED_MEMORY is implemented (spec v1)");
+		                 "createInfo->transport: SHARED_MEMORY or (spec v9) AHARDWAREBUFFER");
+	}
+	// Spec v9 §5.10.1 point 2: hardware buffers are NV12. Whether the camera can
+	// serve them is decided at start, which falls back to shared memory instead
+	// of failing (XrStereoCameraStreamHardwareBufferInfoDXR says why).
+	if (createInfo->transport == XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR &&
+	    createInfo->format != XR_STEREO_CAMERA_FORMAT_NV12_DXR) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE,
+		                 "createInfo->format: an AHARDWAREBUFFER stream is NV12 (spec v9 §5.10.1)");
 	}
 	struct xrt_stereo_camera_client *c = client_of(inst);
 	if (c == NULL) {
@@ -569,6 +605,7 @@ oxr_xrCreateStereoCameraStreamDXR(XrInstance instance,
 	s->inst = inst;
 	s->id = id;
 	s->camera_id = createInfo->cameraId;
+	s->asked_hwbuf = createInfo->transport == XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR;
 	*stream = XRT_CAST_PTR_TO_OXR_HANDLE(XrStereoCameraStreamDXR, s);
 	return XR_SUCCESS;
 }
@@ -596,6 +633,7 @@ oxr_xrStartStereoCameraStreamDXR(XrStereoCameraStreamDXR stream)
 		return scam_xret(&log, xret, "xrStartStereoCameraStreamDXR");
 	}
 	s->started = true;
+	s->hwbuf_state = 0; // spec v9: granted or not is the start's to decide; asked again on acquire
 	return XR_SUCCESS;
 }
 
@@ -640,6 +678,14 @@ oxr_xrGetStereoCameraStreamInfoDXR(XrStereoCameraStreamDXR stream, XrStereoCamer
 	info->output = (XrStereoCameraOutputDXR)lay.output;
 	info->transport = (XrStereoCameraTransportDXR)lay.transport;
 	info->maxFrameRate = lay.max_frame_rate;
+	// Spec v9 §5.10.1 point 3: why a hardware-buffer request fell back, and the holding limit.
+	XrStereoCameraStreamHardwareBufferInfoDXR *hbi = OXR_GET_OUTPUT_FROM_CHAIN(
+	    info, XR_TYPE_STEREO_CAMERA_STREAM_HARDWARE_BUFFER_INFO_DXR, XrStereoCameraStreamHardwareBufferInfoDXR);
+	if (hbi != NULL) {
+		hbi->fallbackReason =
+		    (XrStereoCameraHardwareBufferFallbackDXR)XRT_STEREO_CAMERA_HWBUF_INFO_FALLBACK(lay.hwbuf_info);
+		hbi->maxHeldFrames = XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(lay.hwbuf_info);
+	}
 
 	XrStereoCameraStreamTransportDXR *t = OXR_GET_OUTPUT_FROM_CHAIN(
 	    info, XR_TYPE_STEREO_CAMERA_STREAM_TRANSPORT_DXR, XrStereoCameraStreamTransportDXR);
@@ -684,9 +730,52 @@ oxr_xrAcquireStereoCameraFrameDXR(XrStereoCameraStreamDXR stream, XrStereoCamera
 	struct xrt_stereo_camera_frame_info fi;
 	struct xrt_app_share_frame_info app;
 	struct xrt_stereo_camera_capture_result res;
-	xrt_result_t xret = c->acquire(c, s->id, &ready, &fi, &app, &res);
-	if (xret != XRT_SUCCESS) {
-		return scam_xret(&log, xret, "xrAcquireStereoCameraFrameDXR");
+	memset(&app, 0, sizeof(app));
+	xrt_result_t xret = XRT_SUCCESS;
+	// Spec v9 §5.10.2: the chained struct selects the hardware-buffer acquire; a
+	// stream that runs on shared memory (it fell back) uses the ring, the chained
+	// struct untouched. A granted stream without the struct: VALIDATION_FAILURE
+	// from the service, nothing held.
+	XrStereoCameraFrameHardwareBuffersDXR *hb = OXR_GET_OUTPUT_FROM_CHAIN(
+	    frame, XR_TYPE_STEREO_CAMERA_FRAME_HARDWARE_BUFFERS_DXR, XrStereoCameraFrameHardwareBuffersDXR);
+	bool gpu = false;
+	if (hb != NULL && s->asked_hwbuf && s->hwbuf_state != 2 && c->acquire_gpu != NULL) {
+		struct xrt_stereo_camera_gpu_frame_info g;
+		void *bufs[2] = {NULL, NULL};
+		int32_t fences[2] = {-1, -1};
+		xret = c->acquire_gpu(c, s->id, &ready, &fi, &g, &res, bufs, fences);
+		if (xret != XRT_SUCCESS) {
+			return scam_xret(&log, xret, "xrAcquireStereoCameraFrameDXR");
+		}
+		s->hwbuf_state = g.granted != 0 ? 1 : 2;
+		gpu = g.granted != 0;
+		if (gpu && ready) {
+			for (int e = 0; e < 2; e++) {
+				hb->buffer[e] = bufs[e];
+				hb->bufferIndex[e] = g.buffer_index[e];
+				hb->eyeRect[e].offset.x = g.eye_rect[e][0];
+				hb->eyeRect[e].offset.y = g.eye_rect[e][1];
+				hb->eyeRect[e].extent.width = g.eye_rect[e][2];
+				hb->eyeRect[e].extent.height = g.eye_rect[e][3];
+				hb->acquireFenceFd[e] = fences[e]; // the caller's now
+			}
+			hb->bufferSetId = g.buffer_set_id;
+			hb->eyeRotation = g.eye_rotation;
+			hb->ycbcrModel = (XrStereoCameraYcbcrModelDXR)g.ycbcr_model;
+			hb->ycbcrRange = (XrStereoCameraYcbcrRangeDXR)g.ycbcr_range;
+		}
+	}
+	if (!gpu) {
+		xret = c->acquire(c, s->id, &ready, &fi, &app, &res);
+		if (xret != XRT_SUCCESS) {
+			if (xret == XRT_ERROR_INPUT_UNSUPPORTED && s->asked_hwbuf && hb == NULL) {
+				return oxr_error(
+				    &log, XR_ERROR_VALIDATION_FAILURE,
+				    "xrAcquireStereoCameraFrameDXR: this stream delivers hardware buffers: "
+				    "chain XrStereoCameraFrameHardwareBuffersDXR (spec v9 §5.10.2)");
+			}
+			return scam_xret(&log, xret, "xrAcquireStereoCameraFrameDXR");
+		}
 	}
 	if (!ready) {
 		return XR_STEREO_CAMERA_FRAME_NOT_READY_DXR;
@@ -727,6 +816,34 @@ oxr_xrAcquireStereoCameraFrameDXR(XrStereoCameraStreamDXR stream, XrStereoCamera
 		                            : 0;
 	}
 #endif
+	return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrReleaseStereoCameraFrameDXR(XrStereoCameraStreamDXR stream, const XrStereoCameraFrameReleaseInfoDXR *releaseInfo)
+{
+	OXR_TRACE_MARKER();
+	struct oxr_stereo_camera_stream_dxr *s = NULL;
+	struct oxr_logger log;
+	OXR_VERIFY_STEREO_CAMERA_STREAM_AND_INIT_LOG(&log, stream, s, "xrReleaseStereoCameraFrameDXR");
+	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, releaseInfo, XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR);
+	if (releaseInfo->releaseFenceFd < -1) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "releaseInfo->releaseFenceFd");
+	}
+	if (!s->asked_hwbuf) {
+		return oxr_error(
+		    &log, XR_ERROR_FEATURE_UNSUPPORTED,
+		    "xrReleaseStereoCameraFrameDXR: a SHARED_MEMORY stream holds no frames (spec v9 §5.10.3)");
+	}
+	struct xrt_stereo_camera_client *c = client_of(s->inst);
+	if (c->release_gpu == NULL) {
+		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED, "xrReleaseStereoCameraFrameDXR");
+	}
+	// On XR_SUCCESS the fd is the runtime's (the client library closes the app's copy); else the caller's.
+	xrt_result_t xret = c->release_gpu(c, s->id, releaseInfo->frameIndex, releaseInfo->releaseFenceFd);
+	if (xret != XRT_SUCCESS) {
+		return scam_xret(&log, xret, "xrReleaseStereoCameraFrameDXR");
+	}
 	return XR_SUCCESS;
 }
 

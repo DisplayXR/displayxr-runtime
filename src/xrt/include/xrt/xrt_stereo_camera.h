@@ -234,8 +234,21 @@ struct xrt_stereo_camera_properties
 	//! upright in the device's natural orientation, or
 	//! XRT_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN.
 	uint32_t frame_orientation_deg;
-	uint32_t reserved1;
+	/*!
+	 * Spec v9 (§5.10.1), was reserved (0): bits 0-7 = XRT_STEREO_CAMERA_BIT(output)
+	 * of the outputs this camera serves as hardware buffers, bits 8-15 = the
+	 * maxHeldFrames a granted stream gets (XRT_STEREO_CAMERA_HWBUF_CAPS_*). 0 unless
+	 * @ref supported_transports has XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER.
+	 * Packed, not appended: this struct is embedded by value in a plug-in-facing
+	 * struct (xrt_input_host_camera_open), so its size must not change.
+	 */
+	uint32_t hwbuf_caps;
 };
+
+#define XRT_STEREO_CAMERA_HWBUF_CAPS(outputs, max_held)                                                                \
+	((uint32_t)((outputs)&0xFFu) | ((uint32_t)((max_held)&0xFFu) << 8))
+#define XRT_STEREO_CAMERA_HWBUF_CAPS_OUTPUTS(caps) ((uint32_t)(caps)&0xFFu)
+#define XRT_STEREO_CAMERA_HWBUF_CAPS_MAX_HELD(caps) (((uint32_t)(caps) >> 8) & 0xFFu)
 
 struct xrt_stereo_camera_intrinsics
 {
@@ -415,7 +428,56 @@ struct xrt_stereo_camera_stream_layout
 	uint64_t section_size;
 	uint64_t slot_stride;
 	uint32_t slot_count;
-	uint32_t reserved;
+	/*!
+	 * Spec v9 (§5.10.1), was reserved (0): for a stream that asked for
+	 * AHARDWAREBUFFER, bits 0-7 = why it was started on shared memory instead
+	 * (enum xrt_stereo_camera_hwbuf_fallback; NONE when @ref transport is
+	 * AHARDWAREBUFFER), bits 8-15 = the frames a granted stream may hold (0
+	 * otherwise): XRT_STEREO_CAMERA_HWBUF_INFO_*. Packed, not appended: this
+	 * struct is embedded by value in xrt_input_host_camera_open (a plug-in ABI).
+	 */
+	uint32_t hwbuf_info;
+};
+
+#define XRT_STEREO_CAMERA_HWBUF_INFO(fallback, max_held)                                                               \
+	((uint32_t)((fallback)&0xFFu) | ((uint32_t)((max_held)&0xFFu) << 8))
+#define XRT_STEREO_CAMERA_HWBUF_INFO_FALLBACK(info) ((uint32_t)(info)&0xFFu)
+#define XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(info) (((uint32_t)(info) >> 8) & 0xFFu)
+
+//! = XrStereoCameraHardwareBufferFallbackDXR.
+enum xrt_stereo_camera_hwbuf_fallback
+{
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE = 0,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED = 1,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE = 2,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT = 3,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET = 4,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT = 5,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER = 6,
+};
+
+/*!
+ * Spec v9 (§5.10.2): the hardware-buffer half of a frame acquired on a stream
+ * that asked for AHARDWAREBUFFER (stereo_camera_acquire_gpu). The buffers ride
+ * the reply as handles: only those this stream has not received for this set
+ * yet (@ref sent_mask, eye 0 first). The acquire fences are fetched by a second
+ * call when @ref fence_mask is non-zero (a call carries one handle type).
+ */
+struct xrt_stereo_camera_gpu_frame_info
+{
+	//! 0 = the stream runs on shared memory: nothing was acquired, use the ring acquire.
+	uint32_t granted;
+	//! Bit e: buffer[e] rides this reply (in eye order). A buffer both eyes share rides once (bit 0).
+	uint32_t sent_mask;
+	uint64_t buffer_set_id;
+	uint32_t buffer_index[2];
+	//! Per eye: x, y, width, height in buffer pixels, before the turn (the stream's crop applied).
+	int32_t eye_rect[2][4];
+	uint32_t eye_rotation;
+	//! Bit e: eye e has an acquire fence (stereo_camera_acquire_gpu_fences).
+	uint32_t fence_mask;
+	uint32_t ycbcr_model; //!< XrStereoCameraYcbcrModelDXR value, 0 = unknown
+	uint32_t ycbcr_range; //!< XrStereoCameraYcbcrRangeDXR value, 0 = unknown
 };
 
 /*!
@@ -489,6 +551,10 @@ enum xrt_stereo_camera_end_reason
 	//! The source could not start (held by another process / errored before its first
 	//! frame / never delivered): UNAVAILABLE until the retry succeeds (#2221).
 	XRT_STEREO_CAMERA_END_SOURCE_BUSY = 4,
+	//! Spec v9 (§5.10.1): a granted AHARDWAREBUFFER stream can no longer be served
+	//! with hardware buffers (a CPU consumer arrived, a stalled release fence, the
+	//! source's GPU delivery failed). A stream never switches transport silently.
+	XRT_STEREO_CAMERA_END_TRANSPORT_LOST = 5,
 };
 
 /*!
@@ -602,6 +668,33 @@ struct xrt_stereo_camera_client
 	xrt_result_t (*get_refinement)(struct xrt_stereo_camera_client *c,
 	                               uint64_t camera_id,
 	                               struct xrt_stereo_camera_refinement *out_refinement);
+
+	// Spec v9 (§5.10): hardware-buffer streams.
+	/*!
+	 * Acquire on a stream that asked for AHARDWAREBUFFER. @p out_gpu->granted 0 =
+	 * the stream runs on shared memory: nothing was acquired, use @ref acquire.
+	 * When @p out_ready, the frame is HELD by the stream until @ref release_gpu
+	 * (or the service reclaims it); @p out_buffers are BORROWED from the client
+	 * library's cache (valid while the stream exists and a frame of their set is
+	 * held), @p out_acquire_fences are NEW fds owned by the caller (-1 = none).
+	 */
+	xrt_result_t (*acquire_gpu)(struct xrt_stereo_camera_client *c,
+	                            uint64_t stream_id,
+	                            bool *out_ready,
+	                            struct xrt_stereo_camera_frame_info *out_frame,
+	                            struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+	                            struct xrt_stereo_camera_capture_result *out_result,
+	                            void *out_buffers[2],
+	                            int32_t out_acquire_fences[2]);
+	/*!
+	 * Give back held frame @p frame_index. @p release_fence: a sync_file, or -1.
+	 * On XRT_SUCCESS it is consumed (closed by the runtime); on any error it is
+	 * still the caller's.
+	 */
+	xrt_result_t (*release_gpu)(struct xrt_stereo_camera_client *c,
+	                            uint64_t stream_id,
+	                            uint64_t frame_index,
+	                            int32_t release_fence);
 };
 
 #ifdef __cplusplus

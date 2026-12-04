@@ -1242,6 +1242,10 @@ oxr_xrAcquireStereoCameraStillDXR(XrStereoCameraStreamDXR stream, uint64_t reque
 //! OpenXR API function @ep{xrReleaseStereoCameraStillDXR} (spec v8)
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrReleaseStereoCameraStillDXR(XrStereoCameraStreamDXR stream, uint64_t requestId);
+
+//! OpenXR API function @ep{xrReleaseStereoCameraFrameDXR} (spec v9)
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrReleaseStereoCameraFrameDXR(XrStereoCameraStreamDXR stream, const XrStereoCameraFrameReleaseInfoDXR *releaseInfo);
 #endif
 
 #ifdef OXR_HAVE_DXR_desktop_control
