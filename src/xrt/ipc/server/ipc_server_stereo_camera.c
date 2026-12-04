@@ -2689,8 +2689,10 @@ refine_worker(void *ptr)
 		const int64_t t_job = r->job_ns;
 		const struct u_stereo_vrefine_measure_params mp = r->mp;
 		// A RAW job: the maps cannot change while job_pending (see scam_rectifier).
-		const bool raw = r->job_is_raw && r->job_raw != NULL && r->lut[0].taps != NULL &&
-		                 r->lut[0].width == 2 * w && r->lut[0].height == h;
+		// A map = per-pixel taps or #2928's coarse grid (u_stereo_rectify_lut_apply takes either).
+		const bool raw = r->job_is_raw && r->job_raw != NULL &&
+		                 (r->lut[0].taps != NULL || r->lut[0].grid != 0) && r->lut[0].width == 2 * w &&
+		                 r->lut[0].height == h;
 		const bool skip = r->job_is_raw && !raw; // never measure an unrectified frame as if it were
 		os_mutex_unlock(&m->lock);
 
@@ -2869,7 +2871,7 @@ static bool
 rectifier_raw_job_ok_locked(struct scam_rectifier *r, const struct xrt_plugin_stereo_camera_frame *f)
 {
 	if (!debug_get_bool_option_stereo_camera_refine_offthread() || r->passthrough ||
-	    r->apply != rectify_apply_cpu || r->lut[0].taps == NULL) {
+	    r->apply != rectify_apply_cpu || (r->lut[0].taps == NULL && r->lut[0].grid == 0)) {
 		return false;
 	}
 	if (f->format != XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12 && f->format != XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8) {
