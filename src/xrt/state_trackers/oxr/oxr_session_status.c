@@ -98,10 +98,12 @@ status_send(struct oxr_session *sess, bool force)
 	const uint32_t mode = sess->last_rendering_mode_index;
 	const bool d3 = panel_3d(sess);
 	const int32_t tracking = sess->last_is_tracking < 0 ? -1 : (sess->last_is_tracking != 0 ? 1 : 0);
-	const bool visible = sess->state == XR_SESSION_STATE_VISIBLE || sess->state == XR_SESSION_STATE_FOCUSED;
+	const bool focused = sess->state == XR_SESSION_STATE_FOCUSED;
+	const bool visible = focused || sess->state == XR_SESSION_STATE_VISIBLE;
 
 	struct oxr_session_status_report *r = &sess->status_report;
-	if (r->sent && r->mode == mode && r->display_3d == d3 && r->tracking == tracking && r->visible == visible) {
+	if (r->sent && r->mode == mode && r->display_3d == d3 && r->tracking == tracking && r->visible == visible &&
+	    r->focused == focused) {
 		return;
 	}
 	const uint64_t now = os_monotonic_get_ns();
@@ -114,7 +116,7 @@ status_send(struct oxr_session *sess, bool force)
 	const bool in_process = sess->sys->xsysc == NULL || !sess->sys->xsysc->info.is_service_mode;
 	const bool ok = android_session_status_report(
 	    r->key, in_process ? ANDROID_SESSION_STATUS_IN_PROCESS : ANDROID_SESSION_STATUS_IPC, mode, d3, tracking,
-	    visible);
+	    visible, focused);
 	if (!ok) {
 		return; // the bridge retries on a later call
 	}
@@ -123,6 +125,7 @@ status_send(struct oxr_session *sess, bool force)
 	r->display_3d = d3;
 	r->tracking = tracking;
 	r->visible = visible;
+	r->focused = focused;
 	r->last_sent_ns = now;
 }
 

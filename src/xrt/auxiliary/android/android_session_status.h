@@ -33,11 +33,18 @@ extern "C" {
  * Upsert a session's state in the registry. Callers send on change only.
  *
  * @param tracking -1 not known, 0 no viewer tracked, 1 viewer tracked.
+ * @param visible the session is VISIBLE or FOCUSED.
+ * @param focused the session is FOCUSED (the foreground app the user is giving input to).
  * @return false when the bridge could not be reached (it retries on later calls).
  */
 bool
-android_session_status_report(
-    uint32_t session_key, int deployment, uint32_t mode_index, bool display_3d, int tracking, bool visible);
+android_session_status_report(uint32_t session_key,
+                              int deployment,
+                              uint32_t mode_index,
+                              bool display_3d,
+                              int tracking,
+                              bool visible,
+                              bool focused);
 
 /*!
  * The session ended or is being destroyed. Idempotent.

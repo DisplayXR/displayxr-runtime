@@ -34,9 +34,12 @@ oneway interface ISessionRegistry {
      * @param tracking -1 = not known (app did not enable XR_DXR_display_info, or no sample
      *        yet), 0 = no viewer tracked, 1 = viewer tracked.
      * @param visible whether the session is VISIBLE or FOCUSED.
+     * @param focused whether the session is FOCUSED: the app the user is looking at and
+     *        giving input to. Added after `visible`; a caller built before it sends nothing
+     *        and the registry reads false.
      */
     void report(IBinder processToken, String claimedPackage, int pid, int sessionKey, int deployment,
-                int modeIndex, boolean display3d, int tracking, boolean visible);
+                int modeIndex, boolean display3d, int tracking, boolean visible, boolean focused);
 
     /** The session ended or was destroyed. Idempotent. */
     void end(IBinder processToken, int sessionKey);

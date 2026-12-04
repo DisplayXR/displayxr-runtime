@@ -95,8 +95,11 @@ public final class SessionStatusReporter {
             int modeIndex,
             boolean display3d,
             int tracking,
-            boolean visible) {
-        final int[] state = {deployment, modeIndex, display3d ? 1 : 0, tracking, visible ? 1 : 0};
+            boolean visible,
+            boolean focused) {
+        final int[] state = {
+            deployment, modeIndex, display3d ? 1 : 0, tracking, visible ? 1 : 0, focused ? 1 : 0
+        };
         EXECUTOR.execute(
                 () -> {
                     LATEST.put(sessionKey, state);
@@ -133,7 +136,8 @@ public final class SessionStatusReporter {
                     s[1],
                     s[2] != 0,
                     s[3],
-                    s[4] != 0);
+                    s[4] != 0,
+                    s[5] != 0);
         } catch (RemoteException e) {
             registry = null;
         }

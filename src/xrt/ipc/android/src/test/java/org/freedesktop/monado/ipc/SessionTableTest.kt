@@ -11,7 +11,7 @@ import org.junit.Test
 class SessionTableTest {
 
     private fun entry(token: String, uid: Int, key: Int, t: Long) =
-        SessionTable.Entry(token, uid, "pkg$uid", 1000 + key, key, 0, 1, true, 1, true, t)
+        SessionTable.Entry(token, uid, "pkg$uid", 1000 + key, key, 0, 1, true, 1, true, true, t)
 
     @Test
     fun ninthReportFromOneUidEvictsItsOldest() {
