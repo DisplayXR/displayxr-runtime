@@ -259,6 +259,96 @@ TEST_CASE("stereo camera rectify plan: demand gate + direct-into-slot", "[stereo
 	}
 }
 
+TEST_CASE("stereo camera decimator takes every n-th frame of a whole-multiple source", "[stereo_camera]")
+{
+	// A 59.0 fps source (the tablet's rear pair in its binned mode) into a 30 fps
+	// stream: the steps between delivered frames, in source frames. On the
+	// consumer's own 33.3 ms grid this gave a 1-frame step every ~24 frames.
+	const int64_t p59 = 16949152;
+	auto steps = [&](float max_rate, float advertised, int frames, int skip_every, int64_t jitter_ns) {
+		u_stereo_camera_decimator d;
+		u_stereo_camera_decimator_init(&d, max_rate, advertised);
+		std::vector<int> out;
+		int last = -1;
+		for (int i = 0; i < frames; i++) {
+			if (skip_every > 0 && i % skip_every == skip_every - 1) {
+				continue; // the camera thread never saw this frame
+			}
+			const int64_t t = 1000000000 + (int64_t)i * p59 + ((i * 7919) % 3 - 1) * jitter_ns;
+			if (u_stereo_camera_decimator_accept(&d, t)) {
+				if (last >= 0) {
+					out.push_back(i - last);
+				}
+				last = i;
+			}
+		}
+		return out;
+	};
+	// Rate known, and unknown (learned from the first two stamps).
+	for (float adv : {59.0f, 0.0f}) {
+		const std::vector<int> s = steps(30.0f, adv, 600, 0, 0);
+		REQUIRE(s.size() >= 295);
+		for (size_t i = 2; i < s.size(); i++) {
+			CHECK(s[i] == 2);
+		}
+	}
+	// 1 ms of stamp jitter changes nothing.
+	for (int v : steps(30.0f, 59.0f, 600, 0, 1000000)) {
+		CHECK(v == 2);
+	}
+	// A wrong advert (45 claimed, 59 delivered): the stamps correct it within a few frames.
+	{
+		const std::vector<int> s = steps(30.0f, 45.0f, 600, 0, 0);
+		for (size_t i = 4; i < s.size(); i++) {
+			CHECK(s[i] == 2);
+		}
+	}
+	// A skipped source frame costs one longer step, never a 1-frame one after it.
+	{
+		const std::vector<int> s = steps(30.0f, 59.0f, 600, 25, 0);
+		int longer = 0;
+		for (int v : s) {
+			CHECK(v >= 2);
+			CHECK(v <= 3);
+			longer += v == 3 ? 1 : 0;
+		}
+		CHECK(longer >= 1);
+	}
+	// Odd steps at the start (a capture that restarts twice before it settles,
+	// as a lens-phase lock does) must not leave the gate on the wrong rule.
+	{
+		u_stereo_camera_decimator d;
+		u_stereo_camera_decimator_init(&d, 30.0f, 0.0f);
+		int64_t t = 1000000000;
+		for (int64_t odd :
+		     {9000000LL, 16949152LL, 400000000LL, 3000000LL, 16949152LL, 650000000LL, 11000000LL}) {
+			u_stereo_camera_decimator_accept(&d, t);
+			t += odd;
+		}
+		int last = -1, bad = 0;
+		for (int i = 0; i < 300; i++, t += p59) {
+			if (u_stereo_camera_decimator_accept(&d, t)) {
+				bad += (last >= 0 && i > 12 && i - last != 2) ? 1 : 0;
+				last = i;
+			}
+		}
+		CHECK(bad == 0);
+	}
+	// 60 into 20 (n = 3) and 59 into 15 (n = 4, 1.7 % off): still whole.
+	for (int v : steps(20.0f, 59.0f, 600, 0, 0)) {
+		CHECK(v == 3);
+	}
+	for (int v : steps(15.0f, 59.0f, 600, 0, 0)) {
+		CHECK(v == 4);
+	}
+	// 59 into 24 (2.46): not a whole multiple, the grid decides (2 and 3 mixed, 24 a second).
+	{
+		const std::vector<int> s = steps(24.0f, 59.0f, 590, 0, 0);
+		CHECK(s.size() >= 238);
+		CHECK(s.size() <= 241);
+	}
+}
+
 TEST_CASE("stereo camera rate meter measures, never trusts the advert", "[stereo_camera]")
 {
 	u_stereo_camera_rate_meter m = {};

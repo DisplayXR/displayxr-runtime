@@ -98,9 +98,31 @@ struct u_stereo_camera_decimator
 	int64_t period_ns; //!< 0 = pass everything
 	int64_t next_due_ns;
 	bool started;
+	int64_t last_t_ns;      //!< the previous source frame's stamp (0 = none yet)
+	int64_t last_accept_ns; //!< the last delivered frame's stamp
+	int64_t src_period_ns;  //!< the source's frame period: the median of the last steps (0 = not yet)
+	int64_t steps_ns[9];    //!< the last steps between source frames
+	uint32_t n_steps;       //!< steps seen (the ring holds the newest 9)
 };
 
-//! @p max_rate <= 0 or >= @p source_rate = pass everything.
+/*!
+ * @p max_rate <= 0 or >= @p source_rate = pass everything.
+ *
+ * Two rules, chosen per frame from the source period the stamps show (seeded
+ * by @p source_rate, 0 = unknown):
+ *
+ * - The source runs at (nearly, within 5 %) a whole multiple n >= 2 of the
+ *   asked rate (59 fps into 30, 60 into 30, 30 into 15): every n-th frame,
+ *   counted from the last delivered one. A due time on the consumer's own
+ *   grid would beat against the source instead: 59 fps into 30 gave 34 ms
+ *   steps with a 17 ms step every ~0.8 s and 51 ms ones around it, which a
+ *   moving picture shows as jerks. When the frame it wanted never arrived
+ *   (the camera thread skipped it), the next one is taken.
+ * - Otherwise (30 into 20): the due-time grid, with a tenth of a period of
+ *   slack for jitter.
+ *
+ * Neither interpolates, and neither bursts after a pause.
+ */
 void
 u_stereo_camera_decimator_init(struct u_stereo_camera_decimator *d, float max_rate, float source_rate);
 
