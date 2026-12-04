@@ -560,5 +560,116 @@ class LiveGuide(unittest.TestCase):
             self.assertLessEqual(y + lv.shape[0], bottom[3] * sx + 2)
 
 
+@unittest.skipUnless(HAVE_CV, "the measurements need numpy and opencv-python")
+class Measurements(unittest.TestCase):
+    """measure.py on synthetic runs whose answer is known (no camera, no GPU)."""
+
+    def setUp(self):
+        import numpy as np
+        import measure
+        import pattern
+        self.np, self.m, self.gp = np, measure, pattern
+
+    def _noisy(self, lag_ms, moves="steps", seed=4):
+        r = self.m.synthetic_run(lag_ms=lag_ms, noise=6, seed=seed, moves=moves)
+        rng = self.np.random.default_rng(seed)
+        for f in r["fr"]:
+            f["pos"][0] += rng.normal(0, 5)               # pose noise like the real camera's
+        return r
+
+    def test_lag_found_from_quick_moves_and_holds(self):
+        for lag_ms in (60, 120):
+            lg = self.m.lag(self._noisy(lag_ms))
+            self.assertIsNotNone(lg["lag_ms"], lg["text"])
+            self.assertLessEqual(abs(lg["lag_ms"] - lag_ms), 20, lg["text"])
+            self.assertEqual(lg["confidence"], "good")
+            self.assertLessEqual(lg["lag_range_ms"][0], lag_ms + 10)
+
+    def test_lag_not_claimed_from_a_smooth_sweep_or_without_lag(self):
+        self.assertIsNone(self.m.lag(self._noisy(80, moves="smooth"))["lag_ms"])
+        self.assertIsNone(self.m.lag(self._noisy(0))["lag_ms"])
+
+    def test_tolerance_needs_a_good_lag_and_says_unsigned(self):
+        r = self._noisy(120)
+        out = self.m.measure_all(r)
+        self.assertFalse(out["tolerance"]["signed"])
+        self.assertTrue(out["tolerance"].get("profile"))
+        r2 = self._noisy(80, moves="smooth")
+        self.assertNotIn("profile", self.m.measure_all(r2)["tolerance"])
+
+    def test_switches_time_each_2d_stretch(self):
+        r = self.m.synthetic_run(lag_ms=0, flat_s=[(10.0, 12.5), (25.0, 26.0)])
+        sw = self.m.switches(r)
+        self.assertEqual(sw["count"], 2)
+        self.assertAlmostEqual(sw["episodes_2d"][0]["lasted_s"], 2.5, delta=0.1)
+        self.assertTrue(all(e["back_to_3d"] for e in sw["episodes_2d"]))
+
+    def test_volume_flags_a_flat_slice(self):
+        v = self.m.volume(self.m.synthetic_run(lag_ms=0))
+        self.assertIn("only a slice", v["text"])
+        v = self.m.volume(self.m.synthetic_run(lag_ms=0, y_of_t=lambda t: -150 + 7.5 * t,
+                                               z_of_t=lambda t: 400 + 5 * t))
+        self.assertNotIn("only a slice", v["text"])
+        self.assertGreaterEqual(len(v["by_height"]), 5)
+
+    def _uniform_run(self, slope):
+        steps = self.m._grey_steps()
+        r = self.m.synthetic_run(lag_ms=0, seconds=6)
+        for f, recs in zip(r["fr"], r["per_frame"]):
+            for rec in recs:
+                rec["seg"] = {n: {"xt": 5.0 + slope * x, "check": 1.0} for n, x, _ in steps}
+        return self.m.uniformity(r)
+
+    def test_uniformity_left_right_needs_the_mixed_pattern(self):
+        try:
+            self.gp.set_levels("dim")
+            self.assertIn("not measured", self._uniform_run(10.0)["text"])
+            self.gp.set_levels("dim-mix")
+            u = self._uniform_run(10.0)          # +10 points from the screen's left edge to its right
+            fit = [f for f in u["fits"] if f["lens"] == "L" and f["row"] == "upper"][0]
+            self.assertAlmostEqual(fit["left_to_right_pct"], 10.0 * 0.9, delta=1.5)   # steps span ~0.9 of the width
+            self.assertAlmostEqual(fit["per_log_level"], 0.0, delta=0.5)
+        finally:
+            self.gp.set_levels("dim")
+
+    def test_leak_rows_are_the_wrong_rows(self):
+        self.assertEqual(self.m.LEAK_ROW[("L", "A")], "lower")
+        self.assertEqual(self.m.LEAK_ROW[("R", "A")], "upper")
+
+
+@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
+class GuidePasses(unittest.TestCase):
+    def setUp(self):
+        import guide
+        self.guide = guide
+
+    def test_lag_pass_counts_stops_and_finishes(self):
+        g = self.guide.Guide(pass_="lag")
+        x, t, cues = 0.0, 0.0, []
+        for k in range(400):
+            t += 0.1
+            if k % 20 < 3:
+                x += 15.0                              # 150 mm/s for 0.3 s, then hold
+            c = g.tick(t, 5.0, 6.0, [x, 0.0, 450.0])
+            if c:
+                cues.append(c)
+        self.assertGreaterEqual(g.stops, g.LAG_STOPS)
+        self.assertIn("quick move", cues)
+        self.assertEqual(cues[-1], "lag test done")
+
+    def test_height_pass_walks_the_rows(self):
+        g = self.guide.Guide(pass_="height", target_mm=450.0)
+        t, cues = 0.0, []
+        for y in [140 - 4.7 * k for k in range(60)]:
+            for xx in (-100.0, 0.0, 100.0, 0.0):
+                t += 0.25
+                c = g.tick(t, 5.0, 6.0, [xx, y, 450.0])
+                if c:
+                    cues.append(c)
+        self.assertEqual(len(g.rows_done()), g.n_rows)
+        self.assertIn("now lower", cues)
+        self.assertEqual(cues[-1], "height done")
+
+
 if __name__ == "__main__":
     unittest.main()

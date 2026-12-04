@@ -91,6 +91,20 @@ does a tracker that cannot keep up, which is the point of testing while moving.
 bad zone on the right) and checks that the path, the lens separation, the distance and the
 bad zone read back.
 
+## More measurements (measure.py)
+
+Every run's report ends with five more findings, worked out from the same frames
+(`measure.py`, no picture work). Each one says when the run cannot answer it, and which pass
+would:
+
+| # | Finding | What it needs |
+|---|---|---|
+| 1 | **Tracking lag**: how far the weave trails a moving camera (ms), with a resampled range, and the eye error that causes at the run's typical speed. | Quick sideways moves and holds: `--guide --guide-pass lag` (cues "quick move" / "hold", 12 stops). A smooth hand sweep cannot tell lags apart and is reported as not measurable. |
+| 2 | **Sweet spot**: extra crosstalk against eye error (mm), and the crosstalk with the camera still. Unsigned: a two-view weave leaks the same whichever way the eye drifts. | A well-measured lag (pass 1). Which side the weave sits on needs the tracked position nudged on purpose. |
+| 3 | **Where 3D works in space**: a side view (distance x height), and per distance and height band the x range that stayed 3D. | Height: `--guide-pass height` (grid across x height, cues "now higher" / "now lower"). Distance: `--guide-rows all`. |
+| 4 | **2D <-> 3D switches**: each stretch of 2D, how long it lasted, how fast the change was, and how long the camera had been still before 3D came back. | Any run with 2D in it. |
+| 5 | **Across the screen**: crosstalk per grey step (left to right) and per row (upper vs lower middle). | Left/right: `--levels dim-mix` (the same greys in an order unrelated to position; with `dim` they brighten left to right, so position and brightness cannot be told apart). |
+
 ## Tests
 
 - `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake

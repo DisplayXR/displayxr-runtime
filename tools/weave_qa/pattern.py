@@ -45,6 +45,12 @@ LEVELS = {
                [("red", (0, 0, 80)), ("green", (0, 80, 0)), ("blue", (80, 0, 0))]),
     "dim": ([(f"grey{v}", (v, v, v)) for v in (8, 12, 16, 20, 26, 32, 40, 48)] +
             [("red", (0, 0, 32)), ("green", (0, 32, 0)), ("blue", (32, 0, 0))]),
+    # The dim greys in an order unrelated to screen position (rank correlation of brightness with
+    # position, and with distance from the centre, both < 0.01). With "dim" the steps brighten left
+    # to right, so a left/right difference in crosstalk cannot be told from a brightness effect;
+    # with "dim-mix" it can (measure.uniformity). Same greys, so the response curve is the same.
+    "dim-mix": ([(f"grey{v}", (v, v, v)) for v in (16, 26, 48, 8, 40, 20, 12, 32)] +
+                [("red", (0, 0, 32)), ("green", (0, 32, 0)), ("blue", (32, 0, 0))]),
 }
 SEGMENTS = LEVELS["dim"]
 MARK = 300                 # marker side (display px)

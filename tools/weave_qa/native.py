@@ -60,6 +60,9 @@ def refine_fit(e, ok, sh):
 
 def lens_stats(pattern, lens, lev, clip):
     """-> (xt per segment, check, black, lit, lens xt), NaN = None; or None to use numpy."""
+    import pattern as gp
+    if gp.SEGMENTS is not gp.LEVELS["dim"]:     # the C++ table is the "dim" order; others use numpy
+        return None
     d = lib()
     xt, check, black, lit = (np.empty(lev.shape[1], np.float64) for _ in range(4))
     out = ctypes.c_double()

@@ -16,6 +16,11 @@ Live mode (live.py --guide, or weave_qa.py --live N --guide) shows, while the ca
       Nothing is drawn over either picture, and nothing covers the pattern's rows.
   - SPOKEN CUES (Windows speech): closer / back a bit, tracking lost, reflection, go left / go
       right (the target band still has unread cells there), target done, can't see the screen.
+  - PASSES (--guide-pass): "width" (the default above: across x distance); "height": the grid is
+      across x height (5 cm rows, top = higher), cues "now higher" / "now lower" until every height
+      row has readings ("height done"), and the distance is held at the target; "lag": no coverage
+      cues, the operator makes quick sideways moves and holds still, cued "quick move" / "hold",
+      until LAG_STOPS stops are recorded ("lag test done") -- what measure.lag needs.
 Both windows are click-through, never take focus and stay on top. They cover only the two free
 bands, so the analysis reads the same pixels with or without them.
 
@@ -61,17 +66,32 @@ class Guide:
     CUE_GAP_S = 1.6               # at least this between any two cues
     REPEAT_S = {"closer": 3.0, "back a bit": 3.0, "tracking lost": 4.0, "reflection": 6.0,
                 "go left": 6.0, "go right": 6.0, "now closer": 6.0, "now further": 6.0,
-                "can't see the screen": 5.0, "target done": 1e9, "all done": 1e9}
+                "now higher": 6.0, "now lower": 6.0, "sweep across": 6.0,
+                "quick move": 1.5, "hold": 2.5,
+                "can't see the screen": 5.0, "target done": 1e9, "all done": 1e9, "height done": 1e9,
+                "lag test done": 1e9}
+    LAG_STOPS = 12                # stops the lag pass asks for
+    HEIGHT_ROW_CELLS = 3          # cells a height row needs read to count as done
+    MOVE_MM_S, STILL_MM_S = 120.0, 30.0
 
     def __init__(self, target_mm=500.0, tol_mm=50.0, half_width_mm=200.0, col_mm=20.0, row_mm=50.0, n_rows=6,
-                 limit=15.0, rows="target"):
+                 limit=15.0, rows="target", pass_="width", height_mm=150.0):
         self.target, self.tol, self.limit, self.rows_mode = target_mm, tol_mm, limit, rows
+        self.pass_ = pass_
         self.x0, self.col_mm, self.n_cols = -half_width_mm, col_mm, int(round(2 * half_width_mm / col_mm))
         self.row_mm, self.n_rows = row_mm, n_rows
-        self.z0 = target_mm - row_mm * n_rows / 2
-        self.target_rows = [r for r in range(n_rows)
-                            if self.z0 + r * row_mm >= target_mm - tol_mm - 1e-6
-                            and self.z0 + (r + 1) * row_mm <= target_mm + tol_mm + 1e-6]
+        if pass_ == "height":                           # rows are heights, top row = highest
+            self.n_rows = int(round(2 * height_mm / row_mm))
+            self.y_top = height_mm
+            self.z0 = target_mm - row_mm * n_rows / 2   # (only for the dot's distance clamp)
+            self.target_rows = list(range(self.n_rows))
+        else:
+            self.z0 = target_mm - row_mm * n_rows / 2
+            self.target_rows = [r for r in range(n_rows)
+                                if self.z0 + r * row_mm >= target_mm - tol_mm - 1e-6
+                                and self.z0 + (r + 1) * row_mm <= target_mm + tol_mm + 1e-6]
+        self.stops = 0                                  # lag pass
+        self._moving, self._still_since, self._move_since, self._prev = False, None, None, None
         self.grid = {}                                  # (col, row) -> state key
         self.worst = None                               # (value, lens, x_mm)
         self.cam = None
@@ -85,10 +105,22 @@ class Guide:
         self.t_start = None                             # first tick: no coverage cues for 3 s
 
     # grid helpers
-    def cell(self, x, z):
+    def cell(self, x, z, y=None):
+        """Grid cell of a camera position: (column, row) or None. Rows are distance (width and lag
+        passes) or height (height pass: y, top row highest)."""
         c = int(np.floor((x - self.x0) / self.col_mm))
-        r = int(np.floor((z - self.z0) / self.row_mm))
+        if self.pass_ == "height":
+            if y is None:
+                return None
+            r = int(np.floor((self.y_top - y) / self.row_mm))
+        else:
+            r = int(np.floor((z - self.z0) / self.row_mm))
         return (c, r) if 0 <= c < self.n_cols and 0 <= r < self.n_rows else None
+
+    def rows_done(self):
+        """Height pass: rows with at least HEIGHT_ROW_CELLS cells read."""
+        return [r for r in range(self.n_rows)
+                if sum(1 for (c, rr) in self.grid if rr == r) >= self.HEIGHT_ROW_CELLS]
 
     def target_done(self):
         """(columns read at the target distance, columns): a column counts once ANY of its target rows
@@ -122,7 +154,7 @@ class Guide:
                 if self.worst is None or v > self.worst[0]:
                     self.worst = (v, lens, None if self.cam is None else self.cam[0])
         if self.cam is not None and st in SEV:
-            k = self.cell(self.cam[0], self.cam[2])
+            k = self.cell(self.cam[0], self.cam[2], self.cam[1])
             if k is not None:
                 prev = self.grid.get(k)
                 self.grid[k] = st if prev is None or SEV.index(st) > SEV.index(prev) else prev
@@ -136,7 +168,9 @@ class Guide:
             return self._say(t, "tracking lost")
         if reflection >= 0.5 and st != "noscreen":
             return self._say(t, "reflection")
-        if self.cam is not None and self.rows_mode == "target":
+        if self.pass_ == "lag":
+            return self._lag_cue(t)
+        if self.cam is not None and (self.rows_mode == "target" or self.pass_ == "height"):
             off = self.cam[2] - self.target
             far = abs(off) > self.tol
             self._off_since = (self._off_since if self._off_since is not None else t) if far else None
@@ -146,7 +180,49 @@ class Guide:
             return self._coverage_cue(t)
         return None
 
+    def _lag_cue(self, t):
+        """Quick moves and holds: a stop is a move faster than MOVE_MM_S followed by STILL_MM_S."""
+        if self.cam is None:
+            self._prev = None
+            return None
+        speed = None
+        if self._prev is not None and t > self._prev[0]:
+            speed = abs(self.cam[0] - self._prev[1]) / (t - self._prev[0])
+        self._prev = (t, self.cam[0])
+        if speed is None:
+            return None
+        if speed > self.MOVE_MM_S:
+            self._moving, self._still_since = True, None
+            self._move_since = self._move_since if self._move_since is not None else t
+        elif speed < self.STILL_MM_S:
+            if self._moving:                            # just stopped
+                self.stops += 1
+                self._moving = False
+            self._move_since = None
+            self._still_since = self._still_since if self._still_since is not None else t
+        if self.stops >= self.LAG_STOPS:
+            return self._say(t, "lag test done")
+        if self._still_since is not None and t - self._still_since >= 1.0:
+            return self._say(t, "quick move")
+        if self._move_since is not None and t - self._move_since >= 1.2:
+            return self._say(t, "hold")
+        return None
+
+    def _height_cue(self, t):
+        done = self.rows_done()
+        if len(done) >= self.n_rows:
+            return self._say(t, "height done")
+        here = self.cell(self.cam[0], self.cam[2], self.cam[1])
+        r_here = here[1] if here else int(np.clip((self.y_top - self.cam[1]) // self.row_mm, 0, self.n_rows - 1))
+        if r_here in done:
+            todo = [r for r in range(self.n_rows) if r not in done]
+            r = min(todo, key=lambda r: abs(r - r_here))
+            return self._say(t, "now higher" if r < r_here else "now lower")
+        return self._say(t, "sweep across")
+
     def _coverage_cue(self, t):
+        if self.pass_ == "height":
+            return self._height_cue(t)
         rows = self.target_rows
         done, total = self.target_done()
         if done >= total:
@@ -155,12 +231,12 @@ class Guide:
             rows = [r for r in range(self.n_rows) if any((c, r) not in self.grid for c in range(self.n_cols))]
             if not rows:
                 return self._say(t, "all done")
-            here = self.cell(self.cam[0], self.cam[2])
+            here = self.cell(self.cam[0], self.cam[2], self.cam[1])
             r_here = here[1] if here else int(np.clip((self.cam[2] - self.z0) // self.row_mm, 0, self.n_rows - 1))
             if r_here not in rows:
                 r = min(rows, key=lambda r: abs(r - r_here))
                 return self._say(t, "now closer" if r < r_here else "now further")
-        here = self.cell(self.cam[0], self.cam[2])
+        here = self.cell(self.cam[0], self.cam[2], self.cam[1])
         c_here = here[0] if here else int(np.clip((self.cam[0] - self.x0) // self.col_mm, 0, self.n_cols - 1))
         if self.rows_mode == "target":
             got = self._target_cols()
@@ -187,7 +263,8 @@ class Guide:
     def summary(self):
         done, total = self.target_done()
         counts = {k: sum(1 for v in self.grid.values() if v == k) for k in SEV}
-        return {"target_mm": self.target, "tol_mm": self.tol, "grid_cols": self.n_cols, "grid_rows": self.n_rows,
+        return {"pass": self.pass_, "stops": self.stops, "height_rows_done": len(self.rows_done()) if self.pass_ == "height" else None,
+                "target_mm": self.target, "tol_mm": self.tol, "grid_cols": self.n_cols, "grid_rows": self.n_rows,
                 "col_mm": self.col_mm, "row_mm": self.row_mm, "target_cells_read": done, "target_cells": total,
                 "cells_by_state": counts, "worst": None if self.worst is None else
                 {"pct": round(self.worst[0], 1), "lens": self.worst[1],
@@ -230,7 +307,8 @@ def render_strip(g, width_px, behind=False):
     # grid
     gx, gy = 30, 8
     cw, rh = 280 / g.n_cols, 48 / g.n_rows
-    cv2.line(img, (int(gx * u), int(4 * u)), (int((gx + 280) * u), int(4 * u)), (200, 200, 200), max(1, int(u)))
+    if getattr(g, "pass_", "width") != "height":        # the screen edge, above the nearest row
+        cv2.line(img, (int(gx * u), int(4 * u)), (int((gx + 280) * u), int(4 * u)), (200, 200, 200), max(1, int(u)))
     for c in range(g.n_cols):
         for r in range(g.n_rows):
             _rect(img, (gx + c * cw + 1, gy + r * rh + 1), (gx + (c + 1) * cw - 1, gy + (r + 1) * rh - 1),
@@ -238,11 +316,16 @@ def render_strip(g, width_px, behind=False):
     if g.target_rows:
         r0, r1 = min(g.target_rows), max(g.target_rows) + 1
         _rect(img, (gx - 2, gy + r0 * rh - 1), (gx + 281, gy + r1 * rh), (200, 150, 90), u, fill=False)
-    _put(img, "near", (3, gy + 9), 0.3, DIM, 1, u)
-    _put(img, "far", (6, gy + 48), 0.3, DIM, 1, u)
+    hp = getattr(g, "pass_", "width") == "height"
+    _put(img, "up" if hp else "near", (3, gy + 9), 0.3, DIM, 1, u)
+    _put(img, "down" if hp else "far", (3 if hp else 6, gy + 48), 0.3, DIM, 1, u)
     if g.cam is not None:
         px = gx + (np.clip(g.cam[0], g.x0, -g.x0) - g.x0) / (-2 * g.x0) * 280
-        py = gy + (np.clip(g.cam[2], g.z0, g.z0 + g.n_rows * g.row_mm) - g.z0) / (g.n_rows * g.row_mm) * 48
+        if hp:
+            span = g.n_rows * g.row_mm
+            py = gy + (g.y_top - np.clip(g.cam[1], g.y_top - span, g.y_top)) / span * 48
+        else:
+            py = gy + (np.clip(g.cam[2], g.z0, g.z0 + g.n_rows * g.row_mm) - g.z0) / (g.n_rows * g.row_mm) * 48
         cv2.circle(img, (int(px * u), int(py * u)), int(4 * u), (255, 255, 255), -1, cv2.LINE_AA)
         cv2.circle(img, (int(px * u), int(py * u)), int(4 * u), (0, 0, 0), max(1, int(u / 2)), cv2.LINE_AA)
     # state + crosstalk
@@ -271,8 +354,14 @@ def render_strip(g, width_px, behind=False):
         _put(img, f"{g.cam[2] / 10:3.0f} cm {g.cam[1] / 10:+.0f} up", (rx, 54), 0.45, dc, 1, u)
     w = g.worst
     _put(img, f"worst {w[0]:4.1f}% {w[1]}" if w else "worst --", (rx + 120, 54), 0.42, DIM, 1, u)
-    done, total = g.target_done()
-    _put(img, f"target {done}/{total}", (rx + 228, 54), 0.42, DIM, 1, u)
+    ps = getattr(g, "pass_", "width")
+    if ps == "lag":
+        _put(img, f"stops {g.stops}/{g.LAG_STOPS}", (rx + 228, 54), 0.42, DIM, 1, u)
+    elif ps == "height":
+        _put(img, f"heights {len(g.rows_done())}/{g.n_rows}", (rx + 228, 54), 0.42, DIM, 1, u)
+    else:
+        done, total = g.target_done()
+        _put(img, f"target {done}/{total}", (rx + 228, 54), 0.42, DIM, 1, u)
     if behind:
         _rect(img, (rx + 318, 40), (rx + 392, 58), COL["swapped"], u)
         _put(img, "BEHIND", (rx + 322, 54), 0.42, (255, 255, 255), 1, u)
@@ -595,8 +684,8 @@ class LiveGuide:
     hold camera pixels, so a dump of a real run stays on this machine)."""
 
     def __init__(self, limit=15.0, target_mm=500.0, tol_mm=50.0, rows="target", speak=True, windows=True,
-                 lens_views=True, dump=None, screen_rect=None, reflections=False):
-        self.g = Guide(target_mm=target_mm, tol_mm=tol_mm, limit=limit, rows=rows)
+                 lens_views=True, dump=None, screen_rect=None, reflections=False, pass_="width"):
+        self.g = Guide(target_mm=target_mm, tol_mm=tol_mm, limit=limit, rows=rows, pass_=pass_)
         self.limit, self.lens_views, self.dump = limit, lens_views, dump
         self.reflections = reflections                   # the live reflection check + cue: off unless asked
         self.speaker = Speaker() if speak else None
@@ -670,6 +759,9 @@ def add_guide_args(ap):
     ap.add_argument("--tolerance-cm", type=float, default=5.0, help="guide: how far off the target distance may be")
     ap.add_argument("--guide-rows", choices=["target", "all"], default="target",
                     help="guide: fill only the target distance rows, or every row (closer and further too)")
+    ap.add_argument("--guide-pass", choices=["width", "height", "lag"], default="width",
+                    help="guide: width = across x distance (default); height = across x height, cues "
+                         "higher/lower; lag = quick sideways moves and holds, for the lag measurement")
     ap.add_argument("--no-speak", action="store_true", help="guide: no spoken cues")
     ap.add_argument("--guide-reflections", action="store_true",
                     help="guide: check each frame for a reflection on the black row and say 'reflection' (off: "
@@ -687,4 +779,5 @@ def make_guide(a, limit):
         return None
     return LiveGuide(limit=limit, target_mm=a.target_cm * 10, tol_mm=a.tolerance_cm * 10, rows=a.guide_rows,
                            speak=not a.no_speak, windows=not a.guide_no_windows, lens_views=not a.no_lens_views,
-                           dump=a.guide_dump, reflections=a.guide_reflections)
+                           dump=a.guide_dump, reflections=a.guide_reflections,
+                           pass_=getattr(a, "guide_pass", "width"))

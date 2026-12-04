@@ -40,6 +40,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import capture  # noqa: E402
 import pattern  # noqa: E402
+import measure  # noqa: E402
 import sweep  # noqa: E402
 
 LIMIT = 15.0
@@ -86,6 +87,7 @@ def run_meta(run):
             meta["target"] = r.get("target") or meta["target"]
             meta["started"] = r.get("started")
             meta["app"] = r.get("app")
+            meta["levels"] = r.get("levels")
         except (OSError, ValueError):
             pass
     if not meta["started"]:
@@ -162,6 +164,8 @@ def analyse_run(run, limit, log=print, filters=None):
                 fps = float(json.load(f).get("fps", fps))
         except (OSError, ValueError):
             pass
+    levels = run_meta(run).get("levels") or "dim"
+    sweep.gp.set_levels(levels)                  # the analysis must read the run's own pattern
     t0 = time.perf_counter()
     per_frame = sweep.all_frame_records(frames, sweep.PANEL_MM, log=lambda *_: None)
     fst = None
@@ -202,9 +206,14 @@ def analyse_run(run, limit, log=print, filters=None):
     for w in wins:
         sv = [f["speed"] for f in fr if w["t0"] <= f["t"] < w["t1"] and f["speed"] is not None]
         w["speed"] = round(float(np.median(sv)), 1) if sv else None
-    return {"run": run, "frames_dir": d, "frames": frames, "fps": fps, "per_frame": per_frame,
-            "rep": rep, "passed": ok, "summary": why, "windows": wins, "fr": fr,
-            "analysis_s": round(took, 1), "filters": fst}
+    out = {"run": run, "frames_dir": d, "frames": frames, "fps": fps, "per_frame": per_frame,
+           "rep": rep, "passed": ok, "summary": why, "windows": wins, "fr": fr,
+           "analysis_s": round(took, 1), "filters": fst, "levels": levels}
+    try:
+        out["measure"] = measure.measure_all(out, limit)
+    except Exception as e:  # noqa: BLE001 - a measurement must never cost the report
+        out["measure"] = {"error": f"{type(e).__name__}: {e}"}
+    return out
 
 
 def lag_finding(wins, limit):
@@ -581,6 +590,16 @@ def chart_map(fr_all, view):
                  f'<text class="tick" x="{(a + b) / 2:.1f}" y="{ax.t + 16:.1f}" text-anchor="middle">screen</text>')
         get = lambda f: (f["pos"][0], f["pos"][2])  # noqa: E731
         ylabel = "distance from screen (mm)"
+    elif view == "side":
+        zs = [f["pos"][2] for f in pts]
+        xr, yr = (0, max(800, max(zs) + 30)), (-250, 250)
+        ax = Axes(440, 340, xr, yr)
+        p = ax.parts
+        h2 = sweep.PANEL_MM[1] / 2
+        p.append(f'<line class="panel" x1="{ax.X(0) + 2:.1f}" x2="{ax.X(0) + 2:.1f}" y1="{ax.Y(h2):.1f}" y2="{ax.Y(-h2):.1f}"/>'
+                 f'<text class="tick" x="{ax.X(0) + 8:.1f}" y="{ax.Y(h2) - 6:.1f}">screen</text>')
+        get = lambda f: (f["pos"][2], f["pos"][1])  # noqa: E731
+        ylabel = "height (mm, + = above screen centre)"
     else:
         xr, yr = (-300, 300), (-250, 250)
         ax = Axes(440, 340, xr, yr)
@@ -609,9 +628,125 @@ def chart_map(fr_all, view):
         g.append(f'<text class="atitle" x="{(ax.l + ax.w - ax.r) / 2:.1f}" y="{ax.h - 6}" text-anchor="middle">camera x (mm)</text>'
                  f'<text class="atitle" transform="translate(13,{(ax.t + ax.h - ax.b) / 2:.1f}) rotate(-90)" text-anchor="middle">{ylabel}</text>')
         ax.parts = g + ax.parts
+    elif view == "side":
+        ax.grid(_ticks(*xr, 6), _ticks(*yr), "distance from screen (mm)", ylabel, yfmt="{:+g}")
     else:
         ax.grid(_ticks(*xr, 6), _ticks(*yr), "camera x (mm)", ylabel, xfmt="{:+g}", yfmt="{:+g}")
     return ax.svg()
+
+
+# ------------------------------------------------------------------ more measurements (measure.py)
+def chart_line(xs, ys, xlabel, ylabel, mark_x=None, band=None, w=440, h=240):
+    """A small line chart; mark_x: a vertical line (e.g. the lag found); band: (x0, x1) shaded."""
+    if not xs:
+        return None
+    lo, hi = min(ys + [0.0]), max(ys + [0.0])
+    if hi - lo < 1e-6:
+        hi = lo + 1
+    pad = 0.08 * (hi - lo)
+    ax = Axes(w, h, (min(xs), max(xs)), (lo - pad, hi + pad))
+    p = ax.parts
+    if band:
+        p.append(f'<rect x="{ax.X(band[0]):.1f}" y="{ax.t}" width="{max(2, ax.X(band[1]) - ax.X(band[0])):.1f}" '
+                 f'height="{ax.h - ax.t - ax.b}" fill="var(--s1)" fill-opacity="0.12"/>')
+    if lo < 0 < hi:
+        p.append(f'<line class="grid" x1="{ax.l}" x2="{ax.w - ax.r}" y1="{ax.Y(0):.1f}" y2="{ax.Y(0):.1f}"/>')
+    p.append('<polyline points="' + " ".join(f"{ax.X(x):.1f},{ax.Y(y):.1f}" for x, y in zip(xs, ys)) +
+             '" fill="none" stroke="var(--s1)" stroke-width="2"/>')
+    if mark_x is not None:
+        p.append(f'<line class="limit" x1="{ax.X(mark_x):.1f}" x2="{ax.X(mark_x):.1f}" y1="{ax.t}" y2="{ax.h - ax.b}"/>')
+    ax.grid(_ticks(min(xs), max(xs), 6), _ticks(lo - pad, hi + pad, 4), xlabel, ylabel)
+    return '<div style="max-width:560px">' + ax.svg() + "</div>"
+
+
+def _tbl(head, rows):
+    return ('<div class="tbl"><table><tr>' + "".join(f"<th>{_esc(h)}</th>" for h in head) + "</tr>" +
+            "".join("<tr>" + "".join(f'<td class="num">{_esc(str(c))}</td>' for c in r) + "</tr>" for r in rows) +
+            "</table></div>")
+
+
+def measure_section(res):
+    """HTML for the five extra measurements (measure.measure_all), or ''."""
+    m = res.get("measure")
+    if not m:
+        return ""
+    if "error" in m:
+        return f'<h2>More measurements</h2><p class="card note">Not available: {_esc(m["error"])}</p>'
+    b = ['<h2>More measurements</h2><p class="sub">Worked out from the same frames. Each says when this run cannot '
+         "answer it, and which guide pass would (<code>--guide-pass width|height|lag</code>, "
+         "<code>--levels dim-mix</code>).</p>"]
+
+    lg, sr = m["lag"], m["stop_response"]
+    c = '<div class="card"><b>1. Tracking lag</b><p>' + _esc(lg["text"]) + "</p>"
+    if lg.get("curve"):
+        c += chart_line([t for t, _ in lg["curve"]], [r for _, r in lg["curve"]], "assumed lag (ms)",
+                        "fit (correlation)", lg.get("lag_ms") or lg.get("lag_ms_guess"),
+                        tuple(lg["lag_range_ms"]) if lg.get("lag_range_ms") else None)
+        c += ('<p class="note">For each assumed lag, how well "where the camera was that long ago" explains the extra '
+              "crosstalk now. A clear peak is the lag; a flat line means this run's movement cannot tell lags apart.</p>")
+    if lg.get("confidence") == "good" and sr.get("stops", 0) >= 3 and sr.get("t_ms"):
+        c += chart_line(sr["t_ms"], sr["excess"], "time from the camera stopping (ms)", "extra crosstalk (points)", 0)
+        c += (f'<p class="note">Averaged over {sr["stops"]} stops. With lag the extra crosstalk lasts about the lag after '
+              "the stop." + (f' Here it halved after {sr["settle_ms"]} ms.' if sr.get("settle_ms") else "") + "</p>")
+    b.append(c + "</div>")
+
+    tl = m["tolerance"]
+    c = '<div class="card"><b>2. Sweet spot</b><p>' + _esc(tl["text"]) + "</p>"
+    if tl.get("profile"):
+        c += _tbl(["eye error (mm)", "frames", "extra crosstalk (points)"],
+                  [[f"{a}-{bb}", n, v] for a, bb, n, v in tl["profile"]])
+    c += ('<p class="note">Unsigned: a two-view weave leaks the same whichever way the eye drifts, so these frames '
+          "cannot say which side the weave sits on.</p>")
+    b.append(c + "</div>")
+
+    vo = m["volume"]
+    c = '<div class="card"><b>3. Where 3D works in space</b><p>' + _esc(vo["text"]) + "</p>"
+    side = chart_map(res["fr"], "side")
+    if side:
+        c += '<div style="max-width:560px">' + side + "</div>" + '<p class="note">From the side: distance across, height up. Same colours as the maps above.</p>'
+    if vo.get("by_distance"):
+        c += _tbl(["distance (mm)", "frames", "3D share", "x in 3D (mm)", "x 3D ok (mm)", "2D frames", "swapped"],
+                  [[f'{r["dist_mm"][0]:.0f}-{r["dist_mm"][1]:.0f}', r["frames"], f'{100 * r["share_3d"]:.0f} %',
+                    "--" if not r["x_3d"] else f'{r["x_3d"][0]:+d}..{r["x_3d"][1]:+d}',
+                    "--" if not r["x_ok"] else f'{r["x_ok"][0]:+d}..{r["x_ok"][1]:+d}',
+                    r["frames_2d"], r["frames_swapped"]] for r in vo["by_distance"]])
+    if vo.get("by_height"):
+        c += _tbl(["height (mm)", "frames", "3D share", "x in 3D (mm)", "2D frames"],
+                  [[f'{r["y_mm"][0]:+.0f}..{r["y_mm"][1]:+.0f}', r["frames"], f'{100 * r["share_3d"]:.0f} %',
+                    "--" if not r["x_3d"] else f'{r["x_3d"][0]:+d}..{r["x_3d"][1]:+d}', r["frames_2d"]]
+                   for r in vo["by_height"]])
+    b.append(c + "</div>")
+
+    sw = m["switches"]
+    c = '<div class="card"><b>4. Switching between 3D and 2D</b><p>' + _esc(sw["text"]) + "</p>"
+    if sw.get("episodes_2d"):
+        def _p(v):
+            return "--" if not v else f"{v[0]:+.0f}, {v[1]:+.0f}, {v[2]:.0f}"
+        c += _tbl(["2D from (s)", "to (s)", "lasted (s)", "back to 3D", "still before 3D (s)", "camera at start", "camera at end"],
+                  [[e["from_s"], e["to_s"], e["lasted_s"], "yes" if e["back_to_3d"] else "no",
+                    "--" if e.get("still_before_3d_s") is None else e["still_before_3d_s"],
+                    _p(e["pos_at_start"]), _p(e["pos_at_end"])] for e in sw["episodes_2d"]])
+        c += ('<p class="note">The camera gives a frame every 33 ms, so a change is timed to the gap between the last '
+              "frame on one side and the first on the other.</p>")
+    b.append(c + "</div>")
+
+    un = m["uniformity"]
+    c = '<div class="card"><b>5. Across the screen</b><p>' + _esc(un["text"]) + "</p>"
+    if un.get("cells"):
+        steps = [st["name"] for st in un["steps"]]
+        rows = []
+        for lens in "LR":
+            for row in ("upper", "lower"):
+                d = {x["step"]: x["median"] for x in un["cells"] if x["lens"] == lens and x["row"] == row}
+                if d:
+                    rows.append([f"{lens} lens, {row} row"] + [d.get(n, "--") for n in steps])
+        c += _tbl(["crosstalk % by grey step, screen left to right"] + [n.replace("grey", "g") for n in steps], rows)
+        c += ('<p class="note">Each lens reads the leak in its wrong row: the upper row (row 0) or the lower middle row '
+              "(row 2). The dimmest steps (g8-g20) carry little light and read noisily; a negative number means the "
+              "black reference came out above the leak, not a negative leak. A reflection of the room light on the glass also raises a row's reading, so check the "
+              "reflection filter before reading a difference as the panel's.</p>")
+    b.append(c + "</div>")
+    return "".join(b)
 
 
 # ------------------------------------------------------------------ the zone schematic
@@ -955,6 +1090,8 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     if dm:
         b.append("<h2>Where the camera was, and what the weave did there</h2>" + dm)
 
+    b.append(measure_section(res))
+
     # table view of the half-second readings
     rows = "".join(f'<tr><td class="num">{w["t0"]:.2f}-{w["t1"]:.2f}</td><td>{STATES[w["state"]][0]}</td>'
                    f'<td class="num">{_fmt(w["L"])}</td><td class="num">{_fmt(w["R"])}</td>'
@@ -1001,6 +1138,10 @@ def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
             "report": os.path.join(out, "report.html"),
             "filters": res.get("filters"), "filters_text": sweep.filters_text(res.get("filters")),
             "lens_separation_mm": res["rep"].get("lens_separation_mm"),
+            "levels": res.get("levels"),
+            "measure": {k: v.get("text") for k, v in (res.get("measure") or {}).items() if isinstance(v, dict)},
+            "lag_ms": (res.get("measure") or {}).get("lag", {}).get("lag_ms"),
+            "lag_confidence": (res.get("measure") or {}).get("lag", {}).get("confidence"),
             "points": [{"t": f["t"], "state": f["state"], "pos": f["pos"]} for f in res["fr"] if f["pos"]],
             "speed_points": [[w["speed"], max([v for v in (w["L"], w["R"]) if v is not None], default=None), w["state"],
                               round((w["t0"] + w["t1"]) / 2, 2)] for w in res["windows"] if w.get("speed") is not None]}
