@@ -6,7 +6,7 @@
   "conversion_open": "v0.3.1",
   "model_builder": "model-builder-v1.2.0",
   "leia_conversion": "v0.2.0",
-  "ultraleap": "v0.2.0",
+  "ultraleap": "v0.2.1",
   "mcp_tools":   "v0.6.0",
   "browser":     "v1.13.1",
   "gauss_demo":  "v1.31.0",
