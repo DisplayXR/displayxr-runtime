@@ -561,6 +561,48 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(item["requires"][1]["kind"], "external")
         self.assertEqual(item["assets"]["windows-x64"]["file"], "DisplayXRUltraleapSetup-0.1.0.7.exe")
 
+    def test_ultraleap_lists_its_verified_runtime_range(self):
+        comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "ultraleap")
+        cmake = 'set(DXR_RUNTIME_GIT_TAG "v2.73.0")\n'
+        def cat(ver, lo="2.70.13", hi="2.73.1", build="2.73.0"):
+            return json.dumps({"recommended": ver, "windows": {"version": ver},
+                               "runtime_range": {"build": build, "min": lo, "verified_max": hi}})
+        saved = {n: getattr(gen_catalog, n) for n in ("repo_file", "windows_block", "warn", "info")}
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+            run = lambda: gen_catalog.build_extra_components({"ultraleap": "v0.2.1"}, lambda p: None, ".")["ultraleap"]
+            files = {"HEAD": cat("0.2.1"), "v0.2.1": cat("0.2.1", hi="2.73.0")}
+            gen_catalog.repo_file = lambda repo, path, ref: cmake if path == "CMakeLists.txt" else files.get(ref)
+            # Default branch wins: a raised verified_max lists with no new provider release.
+            e = run()
+            self.assertEqual(e["runtime_range"], {"min": "2.70.13", "max": "2.73.1"})
+            self.assertEqual(e["requires"], {"runtime": ">=2.70.13"})
+            # Main already describes the next release: the tag's file is used.
+            files["HEAD"] = cat("0.2.2", hi="2.74.0")
+            self.assertEqual(run()["runtime_range"], {"min": "2.70.13", "max": "2.73.0"})
+            # A range not built at the release's pin is ignored: exact pin, as before.
+            files.update({"HEAD": cat("0.2.1", build="2.72.0", lo="2.72.0"), "v0.2.1": None})
+            e = run()
+            self.assertNotIn("runtime_range", e)
+            self.assertEqual(e["requires"], {"runtime": ">=2.73.0"})
+            # No file anywhere: exact pin.
+            files.update({"HEAD": None})
+            self.assertNotIn("runtime_range", run())
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
+
+    def test_ultraleap_item_carries_the_verified_range(self):
+        extra = extra_fixture()
+        extra["ultraleap"]["runtime_range"] = {"min": "2.69.0", "max": "2.70.1"}
+        extra["ultraleap"]["requires"] = {"runtime": ">=2.69.0"}
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        item = next(i for i in v2["items"] if i["id"] == "ultraleap")
+        self.assertEqual(item["runtime"], {"min": "2.69.0", "max": "2.70.1"})
+        self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.69.0"})
+
     def test_open_tracking_is_one_item_with_two_roles_and_a_floor(self):
         item = self.items["open-tracking"]
         self.assertEqual((item["class"], item["registered_id"]), ("tracking_provider", "open-tracking"))

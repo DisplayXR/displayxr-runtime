@@ -117,6 +117,12 @@ COMPONENTS = [
 #   source_repo    where `floor` is read, when the releases live in another repo
 #   runtime_exact  where the provider pins the ONE runtime it was built at, read
 #                  at the released tag: the item then carries runtime.min == max
+#   runtime_range  where the provider publishes the range it VERIFIED its build on
+#                  (a JSON file with runtime_range {build, min, verified_max}),
+#                  read from the provider's default branch so a raised
+#                  verified_max lists without a new provider release; used only
+#                  when that file describes this release and was built at the
+#                  runtime_exact pin, else runtime.min == max as above
 #   tag_prefix     the release tag is <tag_prefix>vX.Y.Z, not vX.Y.Z: a component
 #                  with its own version line in a repo that also tags something
 #                  else (the model builder in displayxr-conversion-open); the
@@ -149,6 +155,7 @@ V2_ONLY_COMPONENTS = [
         "args": ["/S"],
         "registry_version": "HKLM\\Software\\DisplayXR\\Plugins\\Ultraleap\\Version",
         "runtime_exact": {"file": "CMakeLists.txt", "cmake_set": "DXR_RUNTIME_GIT_TAG"},
+        "runtime_range": {"file": "catalog/ultraleap-hands.json"},
     },
     {
         # The open camera tracking provider: one installer, one DLL, two
@@ -811,6 +818,40 @@ def release_tag(comp, version):
     return comp.get("tag_prefix", "") + "v" + version
 
 
+def verified_runtime_range(comp, version, tag, exact):
+    """(min, max) of the runtime range a provider verified for THIS release, or None.
+
+    Read from the provider's default branch first (raising verified_max there is how
+    a header-identical runtime release becomes listed, with no rebuild), then at the
+    release tag. A file is used only if it describes `version` and its `build` is the
+    runtime the release was built at; anything else falls back to the exact pin."""
+    spec = comp["runtime_range"]
+    for ref in ("HEAD", tag):
+        text = repo_file(comp["repo"], spec["file"], ref)
+        if text is None:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            warn(f"{comp['repo']}:{spec['file']}@{ref} is not JSON; ignored")
+            continue
+        rng = doc.get("runtime_range") or {}
+        described = doc.get("recommended") or (doc.get("windows") or {}).get("version")
+        if described != version:
+            continue  # main already describes a later release: try the tag
+        lo, hi, build = rng.get("min"), rng.get("verified_max"), rng.get("build")
+        if not all(isinstance(v, str) and SEMVER_RE.match(v) for v in (lo, hi, build)):
+            warn(f"{comp['name']}@{ref}: runtime_range incomplete; using the exact pin")
+            return None
+        lo, hi, build = (SEMVER_RE.match(v).group(1) for v in (lo, hi, build))
+        if build != exact or not (_ver(lo) <= _ver(exact) <= _ver(hi)):
+            warn(f"{comp['name']}@{ref}: runtime_range {lo}..{hi} (build {build}) does not "
+                 f"contain the release's pin {exact}; using the exact pin")
+            return None
+        return lo, hi
+    return None
+
+
 def build_extra_components(versions, verifier, download_dir):
     """Schema-2-only components, in the schema-1 component shape plus
     `runtime_exact`. A component with no pin has no release yet: not listed."""
@@ -835,6 +876,10 @@ def build_extra_components(versions, verifier, download_dir):
                 continue
             entry["runtime_exact"] = exact
             entry["requires"] = {"runtime": ">=" + exact}
+            rng = verified_runtime_range(comp, version, tag, exact) if "runtime_range" in comp else None
+            if rng:
+                entry["runtime_range"] = {"min": rng[0], "max": rng[1]}
+                entry["requires"] = {"runtime": ">=" + rng[0]}
         elif "floor" in comp:
             if "consumer_floor" in comp["floor"]:
                 floor = declared_floor(comp["floor"]["consumer_floor"], tag)
@@ -1495,7 +1540,11 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             item["summary"] = meta["summary"]
         item["publisher"] = V2_PUBLISHER
         item["version"] = comp["recommended"]
-        if "runtime_exact" in comp:
+        if "runtime_range" in comp:
+            # Built at one runtime release, verified header-identical on this run
+            # of releases (the provider's runtime_range.py, re-checked in its CI).
+            item["runtime"] = dict(comp["runtime_range"])
+        elif "runtime_exact" in comp:
             # Built at one runtime release and known-good only there (ADR-063).
             item["runtime"] = {"min": comp["runtime_exact"], "max": comp["runtime_exact"]}
         requires = []
