@@ -820,6 +820,9 @@ print_item(struct ctx *c, const cJSON *x, const char *lic_cell)
 		fprintf(f, "  prerequisite: %s: %s%s%s\n", or_dash(jstr(p, "name")), met ? "present" : "MISSING",
 		        !met && jstr(p, "info_url") != NULL ? "; " : "",
 		        !met && jstr(p, "info_url") != NULL ? jstr(p, "info_url") : "");
+		if (jstr(p, "terms_url") != NULL) {
+			fprintf(f, "                its licence: %s\n", jstr(p, "terms_url"));
+		}
 	}
 	if (strcmp(lic_cell, "-") != 0) {
 		fprintf(f, "  licence:      %s\n", lic_cell);
@@ -1008,6 +1011,12 @@ print_plan(struct ctx *c, const cJSON *plan)
 		    cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(a, "installable"))) {
 			fprintf(f, "  prerequisite MISSING: %s (needed by %s); DisplayXR does not install it: %s\n",
 			        or_dash(jstr(a, "name")), or_dash(jstr(a, "for")), or_dash(jstr(a, "info_url")));
+		}
+		const char *act = jstr(a, "action");
+		if (jstr(a, "terms_url") != NULL && act != NULL &&
+		    (strcmp(act, "install") == 0 || strcmp(act, "update") == 0)) {
+			fprintf(f, "  %s is installed under its own licence, which installing it accepts: %s\n",
+			        or_dash(jstr(a, "name")), jstr(a, "terms_url"));
 		}
 	}
 	(void)fflush(f);

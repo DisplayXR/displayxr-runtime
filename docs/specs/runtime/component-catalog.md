@@ -345,6 +345,17 @@ An `external` entry has two supported forms:
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
 
+  It may carry **`terms_url`** (`https`): the licence of the build the asset installs. A
+  prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own licence page,
+  so this is the only place the user meets those terms. Whenever the client will run that
+  installer (absent, or replaced below) it shows the link before or as it installs, saying
+  that installing accepts it: `dxr-get`'s plan text, `displayxr-cli catalog show` /
+  `install`, and the Dashboard's "Works together with" row. A client never shows it for a
+  copy it leaves alone, and drops a URL that is not `https`. A generator that resolves the
+  asset from a release takes the licence from **the same release** (`asset_source.terms_re`),
+  so the terms shown are always those of the build installed; a release with no such file is
+  listed without `terms_url`, never with a guessed link.
+
 - **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
   Amendment 1). Optional, and only next to an `asset`. It says which copies already on the
   machine the client replaces with the asset, while the item is being installed or updated:
@@ -821,7 +832,9 @@ Rules that follow from "never guessed":
   downloads, hashes and signer-checks it at each run, like an item asset. If that release
   cannot be read or verified, the entry is published declared and detected only, never with an
   unverified asset. It carries no `info_url`: no page that names the technology is shown to the
-  user. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
+  user. It does carry `terms_url`, the `EULA.txt` published on the same release
+  (`terms_re`), whenever that release has one: the licence is the one link that must be shown,
+  because the installer runs with `/S` and its own licence page never appears. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
   already present is also replaced with it, when leia-conversion is installed or updated, if
   it is an internal or research build: NeurD's installer registers `Edition` (`internal`,
   `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an

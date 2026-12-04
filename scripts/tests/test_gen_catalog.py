@@ -353,6 +353,32 @@ class Schema2OnlyComponents(unittest.TestCase):
              {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
         ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        # No licence on that release: no terms_url (never a guessed link).
+        self.assertNotIn("terms_url", ext)
+
+    def test_leia_conversion_neurd_terms_url(self):
+        # The licence published on the same release as the build travels with it: the
+        # installer runs with /S, which skips its own licence page, so a client shows this.
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        self.assertTrue(re.fullmatch(src["terms_re"], "EULA.txt"))
+        url = "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/EULA.txt"
+        win = {"version": "0.5.2", "file": "NeurD-Runtime-0.5.2+300.abcdef0-leia-win64.exe",
+               "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/x.exe"],
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+               "terms_url": url}
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertEqual(ext["terms_url"], url)
+        self.assertNotIn("terms_url", ext["asset"]["windows-x64"])
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext["terms_url"] = "http://example.com/EULA.txt"
+        self.assertTrue(any("terms_url must be an https URL" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_sr_runtime_prerequisite(self):
         # Declared on the plug-in. With no resolved release it installs nothing; it is met by
@@ -427,6 +453,14 @@ class Schema2OnlyComponents(unittest.TestCase):
                 return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
         got = run(self.GH_SRC)["Test Runtime"]
         self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
+        self.assertNotIn("terms_url", got)  # the source names no licence asset
+        # A source that names one: its URL on the same release, or none when it is missing.
+        with_terms = copy.deepcopy(self.GH_SRC)
+        with_terms["asset_source"]["terms_re"] = r"EULA\.txt"
+        self.assertNotIn("terms_url", run(with_terms)["Test Runtime"])
+        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 1,
+                                     "browser_download_url": "https://github.com/x/v1.39.0-rc2/EULA.txt"})
+        self.assertEqual(run(with_terms)["Test Runtime"]["terms_url"], "https://github.com/x/v1.39.0-rc2/EULA.txt")
         self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
         # Drafts only: nothing is listed.
         listing[:] = [rel("v1.39.0-rc2", None, draft=True)]

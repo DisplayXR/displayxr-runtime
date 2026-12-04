@@ -1645,6 +1645,59 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 	}
 }
 
+TEST_CASE("external prerequisite: terms_url is shown when its installer runs, and only https")
+{
+	std::string body = lc_with_replace();
+	const std::string from = "\"replace\":{\"when\":[";
+	const size_t at = body.find(from);
+	REQUIRE(at != std::string::npos);
+	const std::string url = "https://example.com/r/EULA.txt";
+	body.replace(at, from.size(), "\"terms_url\":\"" + url + "\",\"replace\":{\"when\":[");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	SECTION("absent: installed, the licence is in the plan, its text and the list row")
+	{
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("\"terms_url\":\"" + url + "\"") != std::string::npos);
+		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *q =
+		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
+		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "terms_url")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == url);
+		cJSON_Delete(all);
+	}
+	SECTION("a replaceable copy: updated, the licence is shown")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "internal";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+	}
+	SECTION("a copy that is kept: its installer does not run, no acceptance line")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "leia";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(text(p).find("installing it accepts") == std::string::npos);
+	}
+	SECTION("not https: dropped")
+	{
+		std::string bad = body;
+		bad.replace(bad.find(url), 5, "http");
+		Cat c2(bad.c_str());
+		REQUIRE(c2.rc == DXR_GET_OK);
+		dxr_plan p = plan(c2, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("terms_url") == std::string::npos);
+	}
+}
+
 TEST_CASE("external prerequisite: without a `replace` rule a present copy is never replaced")
 {
 	Cat cat(LC); // the same item, no `replace`
