@@ -72,8 +72,8 @@
  * the XrDisplayDXR::displayId of the screen a camera belongs to (0 = not
  * known). A change of it is reported like a displayName change. Nothing in
  * XrStereoCameraPropertiesDXR changes size.
- * 6 - 8: see the comment on XR_DXR_stereo_camera_SPEC_VERSION below (8 = capture
- * modes, controls + capture state, stills).
+ * 6 - 9: see the comment on XR_DXR_stereo_camera_SPEC_VERSION below (8 = capture
+ * modes, controls + capture state, stills; 9 = GPU-buffer frame delivery).
  */
 #ifndef XR_DXR_STEREO_CAMERA_H
 #define XR_DXR_STEREO_CAMERA_H 1
@@ -113,7 +113,17 @@ extern "C" {
 //     consumer that rectifies RAW frames itself), and XrStereoCameraCalibrationDXR::source
 //     (XrStereoCameraCalibrationSourceDXR: FACTORY / MEASURED / UNKNOWN, in the struct's
 //     former tail padding, so its 64-bit size is unchanged).
-#define XR_DXR_stereo_camera_SPEC_VERSION 8
+// 9 = GPU-buffer frame delivery (appended, nothing renumbered, no struct changes size;
+//     spec §5.10): a stream created with XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR
+//     gets each frame as one AHardwareBuffer per eye (XrStereoCameraFrameHardwareBuffersDXR
+//     chained on the frame), HELD until xrReleaseStereoCameraFrameDXR (optional release
+//     sync_file), at most maxHeldFrames at a time. Availability is PER CAMERA: the
+//     AHARDWAREBUFFER bit in XrStereoCameraPropertiesDXR::supportedTransports (+
+//     XrStereoCameraHardwareBufferCapabilitiesDXR); extensionVersion >= 9 alone promises
+//     nothing. A request the runtime cannot serve falls back to SHARED_MEMORY at start
+//     (XrStereoCameraStreamHardwareBufferInfoDXR says why); a stream that loses the GPU
+//     path mid-run ends with XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR.
+#define XR_DXR_stereo_camera_SPEC_VERSION 9
 #define XR_DXR_STEREO_CAMERA_EXTENSION_NAME "XR_DXR_stereo_camera"
 
 // Reserved 1004999300..319 (relocated from 290..309 on the post-lift rebase: 290 was taken by XR_DXR_weave v14). Allocation registry: README.md in this directory.
@@ -182,6 +192,15 @@ extern "C" {
 //! Chain on XrStereoCameraCalibrationDXR::next: the online vertical-alignment
 //! refinement in force, for a consumer that rectifies RAW frames itself (§5.9).
 #define XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR       ((XrStructureType)1004999470)
+// Spec v9 — appended (1004999471-479; 469 stays held back for the still's AHardwareBuffer transport).
+//! Chain on XrStereoCameraPropertiesDXR::next: what GPU-buffer delivery the camera offers.
+#define XR_TYPE_STEREO_CAMERA_HARDWARE_BUFFER_CAPABILITIES_DXR ((XrStructureType)1004999471)
+//! Chain on XrStereoCameraStreamInfoDXR::next: whether a started stream got GPU buffers, and its limits.
+#define XR_TYPE_STEREO_CAMERA_STREAM_HARDWARE_BUFFER_INFO_DXR  ((XrStructureType)1004999472)
+//! Chain on XrStereoCameraFrameDXR::next (REQUIRED on an AHARDWAREBUFFER stream): the frame's buffers.
+#define XR_TYPE_STEREO_CAMERA_FRAME_HARDWARE_BUFFERS_DXR       ((XrStructureType)1004999473)
+//! Input of xrReleaseStereoCameraFrameDXR.
+#define XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR           ((XrStructureType)1004999474)
 
 //! Size of XrStereoCameraPropertiesDXR::persistentId, NUL included.
 #define XR_STEREO_CAMERA_PERSISTENT_ID_MAX_SIZE_DXR 64
@@ -191,6 +210,8 @@ extern "C" {
 #define XR_STEREO_CAMERA_PLATFORM_HINT_MAX_SIZE_DXR 256
 //! Slots in a stream's shared-memory ring (latest + pinned + one to write).
 #define XR_STEREO_CAMERA_RING_SLOTS_DXR 3
+//! Spec v9: XrStereoCameraFrameDXR::slot of a frame delivered as hardware buffers (no ring slot).
+#define XR_STEREO_CAMERA_SLOT_NONE_DXR 0xFFFFFFFFu
 
 XR_DEFINE_HANDLE(XrStereoCameraStreamDXR)
 
@@ -246,7 +267,9 @@ typedef enum XrStereoCameraTransportDXR {
     XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR = 1,
     //! Optional (Windows); not implemented by spec v1 runtimes.
     XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR = 2,
-    //! Optional (Android); not implemented by spec v1 runtimes.
+    //! Optional (Android). Spec v9: one AHardwareBuffer per eye per frame, held until
+    //! xrReleaseStereoCameraFrameDXR (spec §5.10). Offered exactly where a camera's
+    //! supportedTransports has XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR.
     XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR = 3,
     XR_STEREO_CAMERA_TRANSPORT_MAX_ENUM_DXR = 0x7FFFFFFF
 } XrStereoCameraTransportDXR;
@@ -408,6 +431,10 @@ typedef XrFlags64 XrStereoCameraVerticalRefinementFlagsDXR;
 //! rectify (natively rectified / uncalibrated): every other field then reads 0
 //! except rectifyingRotation, which is identity.
 #define XR_STEREO_CAMERA_VERTICAL_REFINEMENT_VALID_BIT_DXR 0x00000001
+//! Spec v9 §5.10.5: the refinement cannot measure this camera right now (its frames
+//! are delivered in GPU-only buffers). Independent of VALID: with VALID the fields
+//! are the last fit, still in force; without it nothing was fitted before the pause.
+#define XR_STEREO_CAMERA_VERTICAL_REFINEMENT_PAUSED_BIT_DXR 0x00000002
 
 /*!
  * Spec v8 §5.9 — chain on XrStereoCameraCalibrationDXR::next (either output; also
@@ -579,6 +606,11 @@ typedef enum XrStereoCameraStreamEndReasonDXR {
     //! first read, or never delivered a frame); the camera is UNAVAILABLE until the
     //! service's retry succeeds, and a new start is XR_ERROR_STEREO_CAMERA_BUSY_DXR meanwhile.
     XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_BUSY_DXR = 4,
+    //! Spec v9: an AHARDWAREBUFFER stream whose camera can no longer deliver hardware
+    //! buffers to it (a consumer the source cannot serve alongside started, the source's
+    //! buffers became unusable). Create a new stream: its start falls back to SHARED_MEMORY
+    //! if the GPU path is still unavailable (spec §5.10).
+    XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR = 5,
     XR_STEREO_CAMERA_STREAM_END_REASON_MAX_ENUM_DXR = 0x7FFFFFFF
 } XrStereoCameraStreamEndReasonDXR;
 
@@ -826,6 +858,135 @@ typedef struct XrEventDataStereoCameraStillFailedDXR {
     XrResult result;
 } XrEventDataStereoCameraStillFailedDXR;
 
+/*
+ * Spec v9: GPU-buffer frame delivery (spec §5.10). Android only for now: the buffers
+ * are AHardwareBuffers, typed void* here like every other platform handle in these
+ * headers (cast to AHardwareBuffer*).
+ */
+
+//! One bit per XrStereoCameraOutputDXR value: bit (1 << value).
+typedef XrFlags64 XrStereoCameraOutputFlagsDXR;
+static const XrStereoCameraOutputFlagsDXR XR_STEREO_CAMERA_OUTPUT_RECTIFIED_BIT_DXR = 0x00000002;
+static const XrStereoCameraOutputFlagsDXR XR_STEREO_CAMERA_OUTPUT_RAW_BIT_DXR = 0x00000004;
+
+/*!
+ * Chain on XrStereoCameraPropertiesDXR::next. Zero-initialise it: a camera without
+ * GPU-buffer delivery (no XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR in
+ * supportedTransports) and a runtime older than v9 leave every field 0.
+ */
+typedef struct XrStereoCameraHardwareBufferCapabilitiesDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_HARDWARE_BUFFER_CAPABILITIES_DXR
+    void* XR_MAY_ALIAS next;
+    //! The outputs a stream of this camera can receive as hardware buffers (v9 runtimes: RAW).
+    XrStereoCameraOutputFlagsDXR supportedOutputs;
+    //! Frames one stream may hold at once (acquired and not yet released), >= 1. A frame
+    //! released with a release fence that has not signalled is no longer held (spec §5.10.3);
+    //! past the stream's pending-release allowance (2) an acquire returns
+    //! XR_STEREO_CAMERA_FRAME_NOT_READY_DXR and the wake handle is signalled when one signals.
+    uint32_t maxHeldFrames;
+} XrStereoCameraHardwareBufferCapabilitiesDXR;
+
+//! Why a stream that asked for AHARDWAREBUFFER was started on SHARED_MEMORY instead.
+typedef enum XrStereoCameraHardwareBufferFallbackDXR {
+    //! Not a fallback: the stream gets hardware buffers (or it never asked for them).
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_NONE_DXR = 0,
+    //! The runtime's GPU-buffer path is switched off (kill switch) or not built.
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_DISABLED_DXR = 1,
+    //! The camera's source cannot deliver hardware buffers now (its plug-in, device or mode).
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_SOURCE_DXR = 2,
+    //! The stream's output or format is not served as hardware buffers.
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_OUTPUT_DXR = 3,
+    //! The camera's frame budget is taken by other hardware-buffer streams.
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_BUDGET_DXR = 4,
+    //! Another client's streams use the camera's buffers (they are never shared across clients).
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_OTHER_CLIENT_DXR = 5,
+    //! A started stream (or the runtime itself) needs CPU frames the source cannot give alongside.
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_CPU_CONSUMER_DXR = 6,
+    XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrStereoCameraHardwareBufferFallbackDXR;
+
+/*!
+ * Chain on XrStereoCameraStreamInfoDXR::next (xrGetStereoCameraStreamInfoDXR, after
+ * start). XrStereoCameraStreamInfoDXR::transport is the transport the stream really
+ * got; this says why a GPU request fell back and how many frames it may hold.
+ */
+typedef struct XrStereoCameraStreamHardwareBufferInfoDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_STREAM_HARDWARE_BUFFER_INFO_DXR
+    void* XR_MAY_ALIAS next;
+    XrStereoCameraHardwareBufferFallbackDXR fallbackReason;
+    //! Frames this stream may hold at once; 0 when it was not granted hardware buffers.
+    uint32_t maxHeldFrames;
+} XrStereoCameraStreamHardwareBufferInfoDXR;
+
+//! Y'CbCr colour model of a hardware-buffer frame; UNKNOWN = use the graphics API's suggestion.
+typedef enum XrStereoCameraYcbcrModelDXR {
+    XR_STEREO_CAMERA_YCBCR_MODEL_UNKNOWN_DXR = 0,
+    XR_STEREO_CAMERA_YCBCR_MODEL_BT601_DXR = 1,
+    XR_STEREO_CAMERA_YCBCR_MODEL_BT709_DXR = 2,
+    XR_STEREO_CAMERA_YCBCR_MODEL_BT2020_DXR = 3,
+    XR_STEREO_CAMERA_YCBCR_MODEL_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrStereoCameraYcbcrModelDXR;
+
+//! Y'CbCr range of a hardware-buffer frame; UNKNOWN = use the graphics API's suggestion.
+typedef enum XrStereoCameraYcbcrRangeDXR {
+    XR_STEREO_CAMERA_YCBCR_RANGE_UNKNOWN_DXR = 0,
+    XR_STEREO_CAMERA_YCBCR_RANGE_FULL_DXR = 1,
+    XR_STEREO_CAMERA_YCBCR_RANGE_NARROW_DXR = 2,
+    XR_STEREO_CAMERA_YCBCR_RANGE_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrStereoCameraYcbcrRangeDXR;
+
+/*!
+ * Chain on XrStereoCameraFrameDXR::next; REQUIRED on an AHARDWAREBUFFER stream
+ * (xrAcquireStereoCameraFrameDXR is XR_ERROR_VALIDATION_FAILURE without it, and holds
+ * nothing). Filled only when the acquire returns XR_SUCCESS; the frame is then HELD by
+ * the stream until xrReleaseStereoCameraFrameDXR(frameIndex) (spec §5.10 lifetime).
+ *
+ * Eye e's picture is eyeRect[e] of buffer[e], turned clockwise by eyeRotation: the
+ * result is pixel-for-pixel the eye a SHARED_MEMORY frame of the same stream would
+ * carry (same orientation, same calibration). The buffers are read-only, GPU-sampled,
+ * and in an implementation-defined layout: sample them through the graphics API's
+ * external-format path (Vulkan VkExternalFormatANDROID + VkSamplerYcbcrConversion),
+ * never assume an NV12 byte layout or CPU access.
+ */
+typedef struct XrStereoCameraFrameHardwareBuffersDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_FRAME_HARDWARE_BUFFERS_DXR
+    void* XR_MAY_ALIAS next;
+    //! AHardwareBuffer* per eye, BORROWED from the runtime's client library: valid while
+    //! the stream exists and bufferSetId is current (and, past that, while a frame of the
+    //! old set is still held). AHardwareBuffer_acquire to keep one longer.
+    void* buffer[2];
+    //! Identifies the stream's current buffer set; a new value = new buffers (re-import,
+    //! re-query their external format). Never 0 on a filled struct.
+    uint64_t bufferSetId;
+    //! Each eye's buffer's index in the set (stable for the set's life): an import-cache key.
+    uint32_t bufferIndex[2];
+    //! Each eye's picture inside its buffer, buffer pixels, before the turn.
+    XrRect2Di eyeRect[2];
+    //! Clockwise turn (0, 90, 180, 270) applied to each cropped eye; both eyes alike.
+    uint32_t eyeRotation;
+    //! sync_file per eye that signals when the buffer's contents are complete, or -1 =
+    //! complete now. The caller owns (closes) every fd != -1.
+    int32_t acquireFenceFd[2];
+    //! Y'CbCr encoding of the samples, as the source states it. Prefer these over the
+    //! graphics API's suggested model / range; UNKNOWN = use the suggestion.
+    XrStereoCameraYcbcrModelDXR ycbcrModel;
+    XrStereoCameraYcbcrRangeDXR ycbcrRange;
+} XrStereoCameraFrameHardwareBuffersDXR;
+
+/*!
+ * xrReleaseStereoCameraFrameDXR: give a held frame back. releaseFenceFd is a sync_file
+ * that signals when the caller's GPU has finished READING both eyes' buffers, or -1 =
+ * finished already. On XR_SUCCESS the fd belongs to the runtime; otherwise it stays the
+ * caller's to close.
+ */
+typedef struct XrStereoCameraFrameReleaseInfoDXR {
+    XrStructureType type; //!< XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR
+    const void* XR_MAY_ALIAS next;
+    //! XrStereoCameraFrameDXR::frameIndex of a frame this stream holds.
+    uint64_t frameIndex;
+    int32_t releaseFenceFd;
+} XrStereoCameraFrameReleaseInfoDXR;
+
 typedef XrResult (XRAPI_PTR *PFN_xrEnumerateStereoCamerasDXR)(
     XrInstance instance, XrSystemId systemId, uint32_t capacityInput, uint32_t* countOutput,
     XrStereoCameraPropertiesDXR* cameras);
@@ -854,6 +1015,9 @@ typedef XrResult (XRAPI_PTR *PFN_xrRequestStereoCameraStillDXR)(
 typedef XrResult (XRAPI_PTR *PFN_xrAcquireStereoCameraStillDXR)(
     XrStereoCameraStreamDXR stream, uint64_t requestId, XrStereoCameraStillDXR* still);
 typedef XrResult (XRAPI_PTR *PFN_xrReleaseStereoCameraStillDXR)(XrStereoCameraStreamDXR stream, uint64_t requestId);
+// Spec v9.
+typedef XrResult (XRAPI_PTR *PFN_xrReleaseStereoCameraFrameDXR)(
+    XrStereoCameraStreamDXR stream, const XrStereoCameraFrameReleaseInfoDXR* releaseInfo);
 
 #ifndef XR_NO_PROTOTYPES
 #ifdef XR_EXTENSION_PROTOTYPES
@@ -920,6 +1084,13 @@ XRAPI_ATTR XrResult XRAPI_CALL xrAcquireStereoCameraStillDXR(
 
 //! Spec v8: forget still @p requestId (acquired or not); the runtime frees its copy.
 XRAPI_ATTR XrResult XRAPI_CALL xrReleaseStereoCameraStillDXR(XrStereoCameraStreamDXR stream, uint64_t requestId);
+
+//! Spec v9: give back a frame an AHARDWAREBUFFER stream holds (spec §5.10). A frame the
+//! runtime already reclaimed (stop, end, frames withheld) is a no-op XR_SUCCESS; a
+//! frameIndex this stream never held is XR_ERROR_VALIDATION_FAILURE; a SHARED_MEMORY
+//! stream is XR_ERROR_FEATURE_UNSUPPORTED (its frames are pinned until the next acquire).
+XRAPI_ATTR XrResult XRAPI_CALL xrReleaseStereoCameraFrameDXR(
+    XrStereoCameraStreamDXR stream, const XrStereoCameraFrameReleaseInfoDXR* releaseInfo);
 
 #endif /* XR_EXTENSION_PROTOTYPES */
 #endif /* !XR_NO_PROTOTYPES */
