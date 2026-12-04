@@ -1619,11 +1619,10 @@ Rules a plug-in must keep:
 | control ownership, consent / foreground gating, range checks, rectified → raw point mapping | applying the whole control state, AF triggers |
 | per-frame result transport, still sections, still rectification + conversion, events, timeouts | capture state per frame, capturing the still pair (or refusing / downsizing it) |
 
-## 9c. Plug-in contract, spec v9 (GPU frames) — ACCEPTED
+## 9c. Plug-in contract, spec v9 (GPU frames) — in `xrt_plugin.h`
 
-**Accepted, not in `xrt_plugin.h` yet.** The slots below land in a separate header-only runtime PR
-(decision 7, §5.10.11; stage 1 of §5.10.10), so a revision of the design does not churn the
-plug-in ABI. ADR-020 applies unchanged: appended after `stereo_camera_get_calibration_generation`,
+**In `xrt_plugin.h`** (a header-only runtime PR, decision 7, §5.10.11; stage 1 of §5.10.10). No
+runtime uses the slots until the implementation lands. ADR-020 applies unchanged: appended after `stereo_camera_get_calibration_generation`,
 gated by `struct_size`, announced by **`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`**, no
 `XRT_PLUGIN_API_VERSION_CURRENT` bump. A new feature macro is what the downstream-pin `features`
 gate keys on, so it opens the plug-in's repin PR by itself. No existing field changes meaning: a GPU
@@ -1644,24 +1643,26 @@ xrt_result_t (*stereo_camera_get_gpu_caps)(struct xrt_plugin_instance *inst, uin
                                            struct xrt_plugin_stereo_camera_gpu_caps *out);
 
 // Delivery: on the camera thread, like set_mode; a reconfigure (frames pause <= 500 ms, sequence keeps counting).
-#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU 0   // what every camera opens in; v8 frames
-#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU 1
+enum xrt_plugin_stereo_camera_delivery { XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU = 0,   // what every camera opens in; v8 frames
+                                          XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU = 1 };
 #define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET 0x1   // flag: retire every buffer handed out so far
 xrt_result_t (*stereo_camera_set_delivery)(struct xrt_plugin_stereo_camera *cam, uint32_t delivery, uint32_t flags);
 
 // In GPU delivery, wait_frame returns frames of format XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR
-// (a new enum value; planes NULL, width/height = the SBS extent after crop + turn). The runtime then
+// (= 0x100, a new enum value; planes NULL, width/height = the SBS extent after crop + turn). The runtime then
 // takes the frame's descriptor (camera thread, after WAIT_OK, before release_frame):
-struct xrt_plugin_stereo_camera_gpu_frame {
+struct xrt_plugin_stereo_camera_gpu_frame {   // 112 bytes on 64-bit, fixed-width members only
 	uint32_t struct_size;
 	uint32_t flags;                           // XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE for this frame
-	xrt_graphics_buffer_handle_t buffer[2];   // per eye; the plug-in's reference, valid until release_gpu_frame
+	void *buffer[2];                          // per eye, AHardwareBuffer* on Android; the plug-in's reference,
+	                                          // valid until release_gpu_frame
 	uint64_t buffer_id[2];                    // unique and stable per buffer for its set's life (never 0)
 	uint64_t buffer_set;                      // changes whenever the buffers change (mode switch, NEW_BUFFER_SET, reopen)
 	uint32_t eye_rect[2][4];                  // x, y, w, h in buffer pixels, before the turn
 	uint32_t eye_rotation;                    // clockwise degrees the plug-in would have applied when packing
 	int32_t acquire_fence[2];                 // sync_file per eye, ownership to the runtime; -1 = complete
 	uint32_t ycbcr_model, ycbcr_range;        // XrStereoCameraYcbcr*DXR values; 0 = unknown
+	uint32_t reserved;
 	uint64_t token;                           // names the frame in release_gpu_frame
 };
 xrt_result_t (*stereo_camera_take_gpu_frame)(struct xrt_plugin_stereo_camera *cam,
