@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+# Copyright 2026, The DisplayXR Project
+# SPDX-License-Identifier: BSL-1.0
+"""Weave QA: is the 3D weave correct, as a viewer's two eyes would see it?
+
+A stereo camera (Acer SpatialLabs Eyes) stands in for the viewer. The run:
+  1. makes the A/B test patterns (pattern.py);
+  2. points Leia SR's eye tracker at the camera's lenses instead of a face
+     (leiasr_target.py: an ini edit with a deadline, no admin; restored at the end);
+  3. shows the patterns full screen through DisplayXR (cube_handle_d3d11_win with
+     DISPLAYXR_WEAVE_PATTERN);
+  4. at each camera position (positioner.py: none, manual, sim or a GRBL rail/gantry):
+     moves the camera, waits for the tracker to settle, captures, and measures crosstalk
+     and eye order per lens (analyse.py);
+  5. writes report.json and exits 0 (pass), 1 (fail) or 2 (could not run).
+
+Sweep mode (--sweep [SECONDS], 4 by default: one pass right, one back) replaces step 4: it records while someone
+moves the camera by hand, following beeps (high = move right, low = move left, every 2 s);
+two beeps = stop. The patterns swap 4 times a second; sweep.py reads crosstalk per 0.5 s
+window and where the camera was from the markers; report.json + sweep.png show crosstalk
+by position.
+
+    python weave_qa.py --sweep          (4 s)
+
+    python weave_qa.py --app <cube_handle_d3d11_win.exe> --ffmpeg <ffmpeg.exe>
+    python weave_qa.py --positioner grbl:COM5 --grbl-axes x=X --grbl-origin x=0 \
+                       --positions "x=-150;x=0;x=150"
+"""
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import analyse  # noqa: E402
+import capture  # noqa: E402
+import proc  # noqa: E402
+import pattern  # noqa: E402
+import sweep  # noqa: E402
+from leiasr_target import StereoCameraTarget, TargetError  # noqa: E402
+from positioner import open_positioner  # noqa: E402
+
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+DEFAULT_APP_DIR = os.path.join(REPO, "test_apps", "build", "bin")
+# Test targets: the same patterns through each app path. A problem on one path only is in that
+# path's code, not in the weave or the tracker. -> (label, exe, extra environment)
+TARGETS = {
+    "d3d11": ("D3D11 in-process", "cube_handle_d3d11_win.exe", {}),
+    "d3d12": ("D3D12 in-process", "cube_handle_d3d12_win.exe", {}),
+    "vk": ("Vulkan in-process", "cube_handle_vk_win.exe", {}),
+    # the D3D11 app as a service client: needs displayxr-service running, same version as the runtime
+    "d3d11-ipc": ("D3D11 via service (IPC)", "cube_handle_d3d11_win.exe", {"XRT_FORCE_MODE": "ipc"}),
+}
+
+
+def resolve_app(a):
+    """-> (exe path, target label, extra env) for --target / --app / --app-dir."""
+    label, exe, env = TARGETS[a.target]
+    if a.app:
+        return a.app, label, env
+    d = a.app_dir or os.environ.get("WEAVE_QA_APP_DIR") or DEFAULT_APP_DIR
+    path = os.path.join(d, exe)
+    if not os.path.isfile(path):                  # one build folder per app (e.g. _bld\cube_vk)
+        found = sorted(glob.glob(os.path.join(d, "*", exe)))
+        path = found[0] if found else path
+    return path, label, env
+
+
+def parse_axes(text):
+    """'x=X,z=Y' -> {'x': 'X', 'z': 'Y'};  'x=0,z=600' -> {'x': 0.0, 'z': 600.0} (numbers)."""
+    out = {}
+    for part in filter(None, (text or "").split(",")):
+        k, _, v = part.partition("=")
+        try:
+            out[k.strip()] = float(v)
+        except ValueError:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def parse_positions(text):
+    """'x=-150;x=0,z=600' -> [{'x': -150.0}, {'x': 0.0, 'z': 600.0}]; a .json file of the same;
+    empty -> one position: wherever the camera is."""
+    if not text:
+        return [{}]
+    if text.endswith(".json") and os.path.isfile(text):
+        with open(text) as f:
+            return json.load(f)
+    return [{k: float(v) for k, v in parse_axes(p).items()} for p in text.split(";")]
+
+
+def judge(rep, max_crosstalk):
+    """-> (passed, reason) for one position's analysis report."""
+    if "error" in rep:
+        return False, rep["error"]
+    worst = max(rep["lenses"][l]["crosstalk_pct"] for l in "LR")
+    if rep["eye_order"] != "ok":
+        return False, f"{rep['verdict']} (crosstalk {worst:.0f} %)"
+    if worst > max_crosstalk:
+        return False, f"crosstalk {worst:.1f} % > {max_crosstalk:.1f} %"
+    return True, f"crosstalk L {rep['lenses']['L']['crosstalk_pct']} % R {rep['lenses']['R']['crosstalk_pct']} %"
+
+
+def launch_app(app, patterns, runtime_json, period_ms, log, extra_env=None):
+    env = dict(os.environ)
+    env.update(extra_env or {})
+    env["DISPLAYXR_WEAVE_PATTERN"] = ";".join(patterns)
+    env["DISPLAYXR_WEAVE_PATTERN_PERIOD_MS"] = str(period_ms)
+    if runtime_json:
+        env["XR_RUNTIME_JSON"] = runtime_json
+    log(f"starting {os.path.basename(app)}")
+    si = None
+    if os.name == "nt":
+        import winplace
+        si = winplace.primary_startupinfo()
+    proc = subprocess.Popen([app], env=env, cwd=os.path.dirname(app), startupinfo=si)
+    return proc
+
+
+def beep(times=1):
+    try:
+        import winsound
+        for _ in range(times):
+            winsound.Beep(1200, 250)
+            time.sleep(0.1)
+    except Exception:  # noqa: BLE001  no sound is fine
+        print("", end="", flush=True)
+
+
+def pace(seconds, pass_s, stop):
+    """Direction cues during a sweep: a high beep = move right, a low beep = move left,
+    alternating every pass_s seconds."""
+    try:
+        import winsound
+    except ImportError:
+        return
+    t0, i = time.time(), 0
+    while not stop.is_set() and time.time() - t0 < seconds - 0.3:
+        winsound.Beep(1500 if i % 2 == 0 else 600, 180)
+        i += 1
+        end = t0 + seconds - 0.3
+        stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+
+
+def filters_of(a):
+    """The optional analysis filters asked for (None = off, the default)."""
+    if a.reject_blur is None and not a.mask_reflections:
+        return None
+    return {"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
+
+
+def run_sweep(a, out, report, log, release):
+    """Record while the camera is moved by hand, then analyse by time window.
+    release() gives the panel and the tracker back as soon as the recording ends."""
+    d = os.path.join(out, "sweep")
+    log(f"SWEEP: start at the left, about 50-60 cm from the screen. High beep = move right, low beep = "
+        f"move left ({a.pass_s:.0f} s a pass, {a.sweep:.0f} s). Two beeps = stop.")
+    time.sleep(a.settle_s)
+    log("RECORDING")
+    import threading
+    stop = threading.Event()
+    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop), daemon=True)
+    cues.start()
+    try:
+        n = capture.capture(d, a.sweep, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
+    finally:
+        stop.set()
+        cues.join(2)
+    time.sleep(0.2)
+    beep(2)
+    release()
+    log(f"recorded {n} frames; analysing (about {max(10, n // 3)} s)")
+    rep = sweep.analyse_sweep(d, fps=a.sweep_fps, window_s=a.window_s, panel_mm=a.panel_mm, log=log,
+                              filters=filters_of(a))
+    log(sweep.filters_text(rep.get("filters")))
+    ok, why = sweep.judge(rep, a.max_crosstalk)
+    rep["passed"], rep["summary"] = ok, why
+    with open(os.path.join(d, "sweep_report.json"), "w") as f:
+        json.dump(rep, f, indent=2)
+    chart = sweep.plot(rep, os.path.join(d, "sweep.png"), a.max_crosstalk)
+    log(f"{'PASS' if ok else 'FAIL'} sweep: {why}")
+    report["sweep"] = {"passed": ok, "summary": why, "report": os.path.join(d, "sweep_report.json"),
+                       "chart": chart, "frames": n}
+    return ok
+
+
+def run(a, log=print):
+    out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S"))
+    if getattr(a, "guide_video", False) and not a.guide_dump:
+        a.guide_dump = os.path.join(out, "guide_dump")         # the strips, for <run>/guide.mp4
+    os.makedirs(out, exist_ok=True)
+    pattern.set_levels(a.levels)
+    patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
+    positions = parse_positions(a.positions)
+    app_path, target, target_env = resolve_app(a)
+    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels,
+              "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target, "app": app_path,
+              "target_env": target_env}
+    if not os.path.isfile(app_path):
+        raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
+                                "or point --app-dir at the folder holding the cube apps)")
+    capture.find_ffmpeg(a.ffmpeg)
+
+    pos = open_positioner(a.positioner, log=log, **({"axes": parse_axes(a.grbl_axes) or None,
+                                                       "origin": parse_axes(a.grbl_origin) or None}
+                                                      if a.positioner.startswith("grbl") else {}))
+    app = None
+    target = None
+    try:
+        if a.home:
+            pos.home()
+        if not a.no_switch:
+            target = StereoCameraTarget(minutes=a.minutes, log=log)
+            target.__enter__()
+        period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
+        log(f"target: {target} ({os.path.basename(app_path)})")
+        app = launch_app(app_path, patterns, a.runtime_json, period, log, target_env)
+        time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
+        if app.poll() is not None:
+            raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
+                               "%LOCALAPPDATA%\\DisplayXR")
+        if a.live:
+            import live
+            log(f"LIVE for {a.live:.0f} s: move the camera slowly in front of the screen; "
+                "every line is the last half second (analysis on the NVIDIA GPU)")
+            src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
+                   live.camera_frames(a.camera, a.ffmpeg, a.live))
+            rep = live.run(src, a.sweep_fps, a.window_s,
+                           os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
+                           live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+            report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
+                               "report": os.path.join(out, "live", "sweep_report.json"),
+                               "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
+                               "guide": rep.get("guide")}
+            positions = []
+        if a.sweep and not a.live:
+            def release():
+                nonlocal app, target
+                if app.poll() is not None:
+                    raise RuntimeError(f"the test app exited during the recording (code {app.returncode})")
+                app.terminate()
+                app = None
+                if target is not None:
+                    target.__exit__(None, None, None)
+                    target = None
+            run_sweep(a, out, report, log, release)
+            positions = []
+        for i, where in enumerate(positions):
+            name = f"pos{i + 1}_" + ("_".join(f"{k}{v:+.0f}" for k, v in where.items()) or "here")
+            log(f"--- {name}")
+            pos.move_to(**where)
+            time.sleep(a.settle_s)               # the tracker re-finds the lenses and the weave follows
+            d = os.path.join(out, name)
+            n = capture.capture(d, a.seconds, camera=a.camera, ffmpeg=a.ffmpeg)
+            rep = analyse.analyse(d)
+            analyse.write_report(d, rep)
+            ok, why = judge(rep, a.max_crosstalk)
+            log(f"{'PASS' if ok else 'FAIL'} {name}: {why} ({n} frames)")
+            report["positions"].append({"name": name, "where_mm": where, "passed": ok, "summary": why,
+                                        "eye_order": rep.get("eye_order"), "verdict": rep.get("verdict"),
+                                        "self_check_ok": rep.get("self_check_ok"),
+                                        "crosstalk_pct": {l: rep.get("lenses", {}).get(l, {}).get("crosstalk_pct")
+                                                          for l in "LR"},
+                                        "by_colour": {l: rep.get("lenses", {}).get(l, {}).get("by_colour")
+                                                      for l in "LR"}})
+            if app.poll() is not None:
+                raise RuntimeError(f"the test app exited during the run (code {app.returncode})")
+    finally:
+        if app is not None and app.poll() is None:
+            app.terminate()
+            try:
+                app.wait(10)
+            except subprocess.TimeoutExpired:
+                app.kill()
+        if target is not None:
+            target.__exit__(None, None, None)
+        pos.close()
+    report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
+                        bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
+    with open(os.path.join(out, "report.json"), "w") as f:
+        json.dump(report, f, indent=2)
+    log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
+    if a.live and a.guide and a.guide_video and a.guide_dump:
+        try:                             # the live strips as a video, before the report embeds it
+            import make_video
+            make_video.make(a.guide_dump, os.path.join(out, "guide.mp4"), a.ffmpeg)
+            log(f"guide video: {os.path.join(out, 'guide.mp4')}")
+        except (Exception, SystemExit) as e:  # noqa: BLE001  a video that cannot be made is not a test failure
+            log(f"guide video not made: {e}")
+    if (a.sweep or a.live) and not a.no_report:
+        # The HTML report of this run, and the index of every run next to it. A report that
+        # cannot be built is logged and does not change the verdict.
+        try:
+            import report as rpt
+            s = rpt.build_run(out, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, log=log)
+            report["html"] = s["report"] if s else None
+            log(f"report: {report['html']}")
+            if filters_of(a):            # the same run with the optional filters, and the two side by side
+                sf = rpt.build_run(out, ffmpeg=a.ffmpeg, limit=a.max_crosstalk, log=log, filters=filters_of(a))
+                cmp_ = rpt.build_compare([(s, sf)], out, a.max_crosstalk)
+                report["html_filtered"], report["html_compare"] = (sf["report"] if sf else None), cmp_
+                log(f"with filters: {report['html_filtered']}")
+                log(f"with vs without: {cmp_}")
+            root = os.path.dirname(os.path.normpath(out))
+            idx = rpt.build_index(rpt.load_summaries(root), root, a.max_crosstalk)
+            log(f"all runs: {idx}")
+        except Exception as e:  # noqa: BLE001
+            log(f"report not built: {e}")
+    return report
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Weave QA: crosstalk and eye order through a stereo camera.")
+    ap.add_argument("--target", choices=sorted(TARGETS), default="d3d11",
+                    help="app path under test: " + ", ".join(f"{k} = {v[0]}" for k, v in TARGETS.items()))
+    ap.add_argument("--app-dir", help="folder with the cube apps (default: WEAVE_QA_APP_DIR or test_apps/build/bin)")
+    ap.add_argument("--app", help="a specific pattern-mode app instead of --target's cube")
+    ap.add_argument("--no-report", action="store_true", help="skip the HTML report")
+    ap.add_argument("--runtime-json", help="XR_RUNTIME_JSON for the app (default: the active runtime)")
+    ap.add_argument("--ffmpeg", help="ffmpeg.exe (default: WEAVE_QA_FFMPEG or PATH)")
+    ap.add_argument("--camera", default="SpatialLabs Eyes", help="DirectShow name of the stereo camera")
+    ap.add_argument("--out", help="output folder (default: %%TEMP%%\\weave_qa\\<time>)")
+    ap.add_argument("--levels", choices=sorted(pattern.LEVELS), default="dim")
+    ap.add_argument("--positions", help="'x=-150;x=0;x=150' (display mm) or a .json list; default: one, as is")
+    ap.add_argument("--positioner", default="none", help="none | manual | sim | grbl:<port>")
+    ap.add_argument("--grbl-axes", default="x=X", help="display axis -> GRBL axis, e.g. x=X,z=Y")
+    ap.add_argument("--grbl-origin", default="", help="display position (mm) of machine zero, e.g. x=0,z=600")
+    ap.add_argument("--home", action="store_true", help="home the positioner first ($H on GRBL)")
+    ap.add_argument("--seconds", type=float, default=8.0, help="capture per position")
+    ap.add_argument("--period-ms", type=int, help="how long A and B are each shown (3000; 250 with --sweep)")
+    ap.add_argument("--sweep", type=float, nargs="?", const=4.0, default=0, metavar="SECONDS",
+                    help="record while the camera is moved by hand (default 4 s: one pass right, one back)")
+    ap.add_argument("--live", type=float, default=0, metavar="SECONDS",
+                    help="analyse live from the camera for this long (needs an NVIDIA GPU; see live.py)")
+    ap.add_argument("--replay", metavar="DIR", help="--live: feed recorded or simulated frames (cam_*.jpg) at "
+                    "camera speed instead of the camera; the real app and the guide run as usual (a dry run)")
+    ap.add_argument("--live-every", type=int, default=1, metavar="N",
+                    help="--live: analyse every Nth camera frame live (default 1, every frame; 2 measured worse: tracking across "
+                         "the gap fails more often); every frame is still saved")
+    ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
+    ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
+    ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
+    ap.add_argument("--panel-mm", default="344.2x193.6", help="panel width x height (mm), for camera positions")
+    ap.add_argument("--settle-s", type=float, help="wait after each move before capturing (4; 2 with --sweep)")
+    ap.add_argument("--app-start-s", type=float)
+    ap.add_argument("--minutes", type=float, default=10.0, help="tracking_target_until: fall back to faces after")
+    ap.add_argument("--max-crosstalk", type=float, default=15.0, help="fail above this, per lens (%%)")
+    ap.add_argument("--no-switch", action="store_true", help="leave the tracker's target alone")
+    ap.add_argument("--reject-blur", type=float, nargs="?", const=sweep.BLUR_MIN_SHARP, default=None,
+                    metavar="MIN_SHARP", help="optional, off by default: leave out blurred lens frames "
+                    f"(marker edge sharpness below MIN_SHARP, default {sweep.BLUR_MIN_SHARP}, or the screen moved more "
+                    f"than {sweep.BLUR_MAX_MOTION:g} px since the last frame). The report is built with and without.")
+    ap.add_argument("--mask-reflections", action="store_true",
+                    help="optional, off by default: correct pattern segments under a reflection (light on the "
+                         "black row the pattern cannot explain). The report is built with and without.")
+    import guide
+    guide.add_guide_args(ap)
+    ap.add_argument("--pin", action="store_true",
+                    help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
+    a = ap.parse_args()
+    proc.keep_awake()                                  # no sleep / screen-off during a run
+    if a.pin:
+        print("process:", proc.pin_performance())
+    a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
+    if a.settle_s is None:
+        a.settle_s = 2.0 if a.sweep else 4.0
+    try:
+        report = run(a)
+    except (TargetError, RuntimeError, FileNotFoundError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0 if report["passed"] else 1)
+
+
+if __name__ == "__main__":
+    main()

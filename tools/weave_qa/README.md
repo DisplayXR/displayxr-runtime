@@ -1,0 +1,99 @@
+# Weave QA
+
+Checks that the 3D weave is right, as a viewer's two eyes would see it, with no person in
+front of the panel. A stereo camera (Acer SpatialLabs Eyes) stands in for the viewer, Leia
+SR's eye tracker is pointed at the camera's lenses instead of a face, and the panel shows
+test patterns through DisplayXR. Each lens should see only its own view. The tool measures
+how much of the other view leaks in (crosstalk), per lens and per colour, and whether the
+eyes are swapped.
+
+```
+python tools/weave_qa/weave_qa.py --ffmpeg C:\path\to\ffmpeg.exe
+python tools/weave_qa/weave_qa.py --positioner grbl:COM5 --grbl-axes x=X --home \
+                                  --positions "x=-150;x=0;x=150"
+```
+
+Exit code 0 = pass, 1 = fail (crosstalk above `--max-crosstalk`, 15 % by default, eyes
+swapped, or no separation), 2 = could not run. Everything is written under
+`%TEMP%\weave_qa\<time>\`: the patterns, the camera frames per position, a `report.json`
+per position and an overall `report.json`.
+
+## What a run does
+
+1. `pattern.py` makes two side-by-side images, A and B. Each eye has ArUco markers in the
+   corners (so the camera can find the screen) and four rows: lit for the left eye, black,
+   lit for the right eye, lit for both (the reference). A swaps which rows are left and
+   right in B.
+2. `leiasr_target.py` sets `[Service] tracking_target = stereo_camera` with a
+   `tracking_target_until` deadline in the device's `config\sr_config.ini`, then waits
+   until `config\tracking_target.status` says the tracker has switched. At the end, even
+   after an error, it puts the file back as it was. If this process dies, the tracker goes
+   back to faces by itself at the deadline.
+3. `cube_handle_d3d11_win` shows A and B in turn, full screen, one half per view
+   (`DISPLAYXR_WEAVE_PATTERN`, `test_apps/common/weave_pattern_test.h`).
+4. For each camera position, `positioner.py` moves the camera, then the run waits for the
+   tracker and weave to settle, captures frames (`capture.py`) and analyses them
+   (`analyse.py`). The analysis calibrates the camera from each frame's own reference row,
+   so the camera's exposure and gamma do not matter.
+
+## What the machine needs
+
+- **Leia SR with live tracking-target switching**: LeiaInc/LeiaSR#948, and the system
+  environment variable `LEIASR_LIVE_TRACKING_TARGET=1`, set once, then one restart of the
+  SR Eye Tracker. Without it the tool stops with that message and changes nothing. Setting
+  it up is the only step that needs admin rights; the runs themselves need none.
+- **The stereo camera**, switched on and connected for data (DirectShow name
+  `SpatialLabs Eyes`; `--camera` for another), facing the panel at about viewing distance.
+- **ffmpeg** (`--ffmpeg`, `WEAVE_QA_FFMPEG` or PATH), Python 3 with `opencv-python` (4.7 or
+  newer, for `cv2.aruco`) and `numpy`, and `pyserial` for a GRBL positioner.
+- **The test app**: `scripts\build_windows.bat test-apps`. `--runtime-json` runs it against
+  a dev runtime instead of the installed one.
+
+## Moving the camera
+
+Positions are in millimetres in the display's frame: x to the right, y up, z out of the
+screen, with the origin at the screen centre. `positioner.py` is the Python API:
+`move_to(x=, y=, z=)`, `home()`, `close()`.
+
+| `--positioner` | moves the camera with |
+|---|---|
+| `none` | nothing: one position, wherever the camera is |
+| `manual` | you: it prints where to put the camera and waits for Enter |
+| `sim` | nothing: it logs the moves (dry runs) |
+| `grbl:COM5` | a GRBL 1.1 controller over USB serial (an Arduino with a CNC shield drives most stepper rails and XY gantries). `--grbl-axes x=X,z=Y` maps display axes to machine axes; `--grbl-origin` gives the display position of machine zero; `--home` runs `$H` first |
+
+A robot arm is one more `Positioner` subclass with the same three methods.
+
+## Sweep: move the camera by hand while it records
+
+```
+python tools/weave_qa/weave_qa.py --sweep --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+No positions to hit. After a beep the tool records (4 s by default: one pass right, one back, `--sweep SECONDS` for
+another length) while someone moves the camera in front of the panel, about 50-60 cm away (a
+left-to-right pass in about 2 s, then back); two beeps mean stop, and the panel and the
+tracker are given back at once. The A/B patterns swap 4 times a second, so every 0.5 s window
+has both, and `sweep.py` gives each window its crosstalk per lens. Where the camera was comes
+from the pictures: the corner markers give each lens's pose relative to the screen
+(`solvePnP`; the focal length is estimated from the recording itself), using the panel size
+(`--panel-mm`, default 344.2x193.6) and the side-by-side squeeze (`--squeeze`, 2 for the
+SpatialLabs Eyes). The measured lens separation (about 61 mm on the Eyes) is a free check
+on that geometry.
+
+Output in `<out>\sweep\`: `sweep_report.json` (every window: time, camera x/y/z in mm,
+crosstalk L and R; the worst window; the x range covered) and `sweep.png` (crosstalk over
+time and by camera position). Pass = the worst window is under `--max-crosstalk` and no
+window has the eyes swapped. Moving too fast blurs frames and shows up as crosstalk; so
+does a tracker that cannot keep up, which is the point of testing while moving.
+
+`python tools/weave_qa/sweep.py --selftest` renders a simulated camera on a known path (with a
+bad zone on the right) and checks that the path, the lens separation, the distance and the
+bad zone read back.
+
+## Tests
+
+- `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake
+  tracker, and GRBL G-code against a fake serial port.
+- `python tools/weave_qa/analyse.py --selftest [--levels dim|normal]`: a fake camera with
+  known leaks (none, 10 %, 2D, swapped) must be read back correctly.

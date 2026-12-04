@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/weave_qa's hardware-free parts.
+
+Hermetic, standard library only:
+  - leiasr_target: the [Service] ini edit, and the switch against a fake SR Eye Tracker
+    (a thread that answers ini changes with tracking_target.status, as LeiaSR#948 does);
+  - positioner: display-mm -> GRBL G-code against a fake serial port, and the kinds.
+The image analysis (OpenCV) has its own fake-camera self-test:
+    python tools/weave_qa/analyse.py --selftest
+
+    python3 scripts/tests/test_weave_qa.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools" / "weave_qa"))
+
+import leiasr_target  # noqa: E402
+import positioner  # noqa: E402
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+class ServiceKeys(unittest.TestCase):
+    def test_adds_a_service_section_to_an_empty_file(self):
+        out = leiasr_target._set_service_keys("", {"tracking_target": "stereo_camera"})
+        self.assertIn("[Service]\ntracking_target = stereo_camera\n", out)
+
+    def test_replaces_keys_in_place_and_keeps_everything_else(self):
+        text = ("; comment\n[Weaver]\npattern = 1\n[Service]\nallow_network_clients = off\n"
+                "tracking_target = face\n[AntiCrosstalk]\nxfactor_dc = 0.02\n")
+        out = leiasr_target._set_service_keys(text, {"tracking_target": "stereo_camera",
+                                                     "tracking_target_until": "123"})
+        self.assertIn("; comment\n[Weaver]\npattern = 1\n[Service]\nallow_network_clients = off\n", out)
+        self.assertIn("tracking_target = stereo_camera\ntracking_target_until = 123\n[AntiCrosstalk]", out)
+        self.assertEqual(out.count("tracking_target ="), 1)
+        self.assertIn("xfactor_dc = 0.02", out)
+
+    def test_appends_to_a_service_section_at_the_end(self):
+        out = leiasr_target._set_service_keys("[Service]\nallow_network_clients = off\n",
+                                              {"tracking_target": "stereo_camera"})
+        self.assertTrue(out.endswith("allow_network_clients = off\ntracking_target = stereo_camera\n"))
+
+
+class FakeTracker(threading.Thread):
+    """Answers ini edits the way SR Eye Tracker with LeiaSR#948 does."""
+
+    def __init__(self, config_dir, delay_s=0.2):
+        super().__init__(daemon=True)
+        self.dir, self.delay_s, self.stop = config_dir, delay_s, False
+        self.write("face")
+
+    def write(self, target):
+        with open(os.path.join(self.dir, "tracking_target.status"), "w") as f:
+            f.write(f"target={target}\nalgorithm={'STEREOCAM' if target == 'stereo_camera' else 'MPO'}\n"
+                    f"since={time.time():.3f}\n")
+
+    def run(self):
+        last = None
+        while not self.stop:
+            try:
+                text = read(os.path.join(self.dir, "sr_config.ini"))
+            except OSError:
+                text = ""
+            want = "stereo_camera" if "tracking_target = stereo_camera" in text else "face"
+            if want != last:
+                time.sleep(self.delay_s)
+                self.write(want)
+                last = want
+            time.sleep(0.02)
+
+
+class StereoCameraTarget(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = os.path.join(self.tmp.name, "config")
+        os.makedirs(self.dir)
+        self.original = "[Weaver]\npattern = 1\n"
+        with open(os.path.join(self.dir, "sr_config.ini"), "w") as f:
+            f.write(self.original)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_switches_and_restores_the_file_exactly(self):
+        tracker = FakeTracker(self.dir)
+        tracker.start()
+        try:
+            with leiasr_target.StereoCameraTarget(minutes=5, config_dir=self.dir, log=lambda *_: None):
+                text = read(os.path.join(self.dir, "sr_config.ini"))
+                self.assertIn("tracking_target = stereo_camera", text)
+                until = int(text.split("tracking_target_until = ")[1].split()[0])
+                self.assertAlmostEqual(until, time.time() + 300, delta=5)
+                self.assertEqual(leiasr_target.read_status(self.dir)["target"], "stereo_camera")
+            self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+            self.assertEqual(leiasr_target.read_status(self.dir)["target"], "face")
+        finally:
+            tracker.stop = True
+
+    def test_restores_after_an_exception(self):
+        tracker = FakeTracker(self.dir)
+        tracker.start()
+        try:
+            with self.assertRaises(KeyError):
+                with leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None):
+                    raise KeyError("capture failed")
+            self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+        finally:
+            tracker.stop = True
+
+    def test_a_tracker_that_does_not_follow_is_reported_not_waited_for(self):
+        with self.assertRaises(leiasr_target.TargetError) as e:
+            with leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None):
+                pass
+        self.assertIn("LEIASR_LIVE_TRACKING_TARGET", str(e.exception))
+        self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+
+    def test_a_switch_that_never_comes_times_out(self):
+        FakeTracker(self.dir)   # writes face once, never answers
+        t = leiasr_target.StereoCameraTarget(config_dir=self.dir, timeout_s=0.5, log=lambda *_: None)
+        with self.assertRaises(leiasr_target.TargetError):
+            t.__enter__()
+        t.__exit__(None, None, None)
+        self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+
+
+class FakeGrbl:
+    """A serial port that answers like GRBL 1.1 and records what it was sent."""
+
+    def __init__(self):
+        self.sent, self.replies = [], []
+
+    def write(self, data):
+        text = data.decode()
+        if text == "?":
+            self.replies.append("<Idle|MPos:0.000,0.000,0.000|FS:0,0>")
+            return
+        for line in filter(None, (l.strip() for l in text.splitlines())):
+            self.sent.append(line)
+            self.replies.append("ok")
+
+    def readline(self):
+        return (self.replies.pop(0) + "\r\n").encode() if self.replies else b""
+
+    def reset_input_buffer(self):
+        self.replies.clear()
+
+    def close(self):
+        pass
+
+
+class Grbl(unittest.TestCase):
+    def make(self, **kw):
+        self.port = FakeGrbl()
+        return positioner.GrblPositioner("FAKE", serial_factory=lambda: self.port, log=lambda *_: None, **kw)
+
+    def test_setup_clears_the_alarm_and_sets_mm_absolute(self):
+        self.make()
+        self.assertEqual(self.port.sent[:2], ["$X", "G21 G90"])
+
+    def test_display_mm_map_to_machine_axes_with_origin_and_sign(self):
+        g = self.make(axes={"x": "X", "z": "Y"}, origin={"x": -300, "z": 400}, sign={"z": -1}, feed_mm_min=1200)
+        g.move_to(x=-150, z=600)
+        self.assertEqual(self.port.sent[-1], "G1 X150.000 Y-200.000 F1200")
+
+    def test_an_axis_the_machine_lacks_is_not_sent(self):
+        g = self.make(axes={"x": "X"})
+        before = list(self.port.sent)
+        g.move_to(y=50)
+        self.assertEqual(self.port.sent, before)
+
+    def test_home(self):
+        g = self.make()
+        g.home()
+        self.assertEqual(self.port.sent[-1], "$H")
+
+
+class Kinds(unittest.TestCase):
+    def test_open(self):
+        self.assertIsInstance(positioner.open_positioner("none"), positioner.NoPositioner)
+        self.assertIsInstance(positioner.open_positioner("sim", log=lambda *_: None), positioner.SimPositioner)
+        self.assertIsInstance(positioner.open_positioner("manual"), positioner.ManualPositioner)
+        with self.assertRaises(ValueError):
+            positioner.open_positioner("grbl")
+        with self.assertRaises(ValueError):
+            positioner.open_positioner("teleport")
+
+    def test_manual_asks_with_the_display_position(self):
+        asked = []
+        positioner.ManualPositioner(ask=asked.append).move_to(x=-150, z=600)
+        self.assertIn("x = -150 mm, z = +600 mm", asked[0])
+
+
+try:
+    import cv2  # noqa: F401
+    import numpy  # noqa: F401
+    HAVE_CV = True
+except ImportError:
+    HAVE_CV = False
+
+
+@unittest.skipUnless(HAVE_CV, "sweep geometry needs numpy and opencv-python")
+class SweepGeometry(unittest.TestCase):
+    """sweep.py: camera position from the screen's corner markers, no camera needed."""
+
+    def _project(self, C, f=3000.0, size=(3840, 2160)):
+        import numpy as np
+        import sweep
+        R = sweep._look_at(np.asarray(C, float))
+        t = -R @ np.asarray(C, float)
+        K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+        obj = sweep.object_points_mm([0, 1, 2, 3], sweep.PANEL_MM)
+        corners = {}
+        for i, P in obj.items():
+            p = (K @ (R @ P.T + t[:, None])).T
+            corners[i] = p[:, :2] / p[:, 2:]
+        return corners, size
+
+    def test_position_and_focal_read_back(self):
+        import numpy as np
+        import sweep
+        fs = []
+        for C in ((-200.0, 50.0, 550.0), (150.0, -40.0, 700.0)):
+            corners, size = self._project(C)
+            src = np.vstack([sweep.an.marker_corners_display([0, 1, 2, 3])[i] for i in range(4)])
+            dst = np.vstack([corners[i] for i in range(4)])
+            Hm, _ = __import__("cv2").findHomography(src, dst)
+            fs += sweep.focal_from_homography(Hm, size)
+            pos = sweep.lens_position("A", [0, 1, 2, 3], corners, 3000.0, size, sweep.PANEL_MM)
+            np.testing.assert_allclose(pos, C, atol=2.0)
+        self.assertAlmostEqual(float(np.median(fs)), 3000.0, delta=60)
+
+    def test_a_frame_caught_mid_swap_is_dropped(self):
+        import cv2
+        import numpy as np
+        import sweep
+        img = np.full((800, 1600), 255, np.uint8)
+        for k, mid in enumerate((0, 1, 4, 5)):          # two A markers, two B markers
+            img[100:300, 100 + 350 * k:300 + 350 * k] = cv2.aruco.generateImageMarker(sweep.gp.DICT, mid, 200)
+        self.assertIsNone(sweep.detect(img))
+
+
+@unittest.skipUnless(HAVE_CV, "the sweep filters need numpy and opencv-python")
+class OptionalFilters(unittest.TestCase):
+    """sweep.apply_filters: off by default, and each filter does only its own job."""
+
+    @staticmethod
+    def _rec(lens="L", sharp_min=0.35, corner_x=100.0, reflect=None):
+        import numpy as np
+        seg = {}
+        for k, lit in zip(("grey8", "grey12", "grey16", "grey20", "grey26", "grey32"), (50, 60, 70, 90, 110, 130)):
+            black = 40.0 + 0.1 * lit                       # flare from the lit rows: grows with them
+            xt = 5.0
+            if k == reflect:                                # room light on this segment's black row
+                black, xt = black + 40.0, -20.0             # (hides crosstalk: wrong - black goes negative)
+            seg[k] = {"xt": xt, "check": 1.0, "black": black, "lit": float(lit)}
+        corners = {0: np.array([[corner_x, 50.0]] * 4)}
+        r = {"lens": lens, "pattern": "A", "corners": corners, "seg": seg,
+             "q": {"sharp_min": sharp_min, "sharp": sharp_min, "margin": 1.0}}
+        r["xt"] = __import__("sweep")._seg_xt(r)
+        return r
+
+    def test_off_changes_nothing(self):
+        import sweep
+        pf = [[self._rec(reflect="grey20")], [self._rec(sharp_min=0.1)]]
+        out, st = sweep.apply_filters(pf)
+        self.assertEqual([r["xt"] for f in out for r in f], [r["xt"] for f in pf for r in f])
+        self.assertEqual(sweep.filters_text(st), "optional filters: off")
+
+    def test_blur_drops_smeared_and_fast_frames_only(self):
+        import sweep
+        pf = [[self._rec(corner_x=100)], [self._rec(sharp_min=0.1, corner_x=105)], [self._rec(corner_x=300)]]
+        out, st = sweep.apply_filters(pf, reject_blur=sweep.BLUR_MIN_SHARP)
+        self.assertIsNotNone(out[0][0]["xt"])
+        self.assertIsNone(out[1][0]["xt"])                 # smeared edges
+        self.assertIsNone(out[2][0]["xt"])                 # moved 195 px in a frame
+        self.assertEqual(st["blur_rejected"], 2)
+        self.assertIsNotNone(pf[1][0]["xt"])               # the input is not changed
+
+    def test_reflection_found_and_left_out(self):
+        import sweep
+        r = self._rec(reflect="grey20")
+        self.assertEqual(sweep.reflection_segments(r["seg"]), {"grey20"})
+        self.assertEqual(sweep.reflection_segments(self._rec()["seg"]), set())   # flare alone is not a reflection
+        out, st = sweep.apply_filters([[r]], mask_reflections=True)
+        self.assertAlmostEqual(out[0][0]["xt"], 5.0)
+        self.assertEqual(st["segments_masked"], 1)
+
+    def test_reflection_corrected_from_raw_rows(self):
+        """A reflection on one segment's black row also moves the camera's zero point for every
+        segment; correcting that black row gives back the true crosstalk, all segments kept."""
+        import numpy as np
+        import analyse as an
+        import pattern as gp
+        import sweep
+        x = 0.05                                            # the lens sees 5 % of the other view
+        lev = np.zeros((gp.ROWS, len(gp.SEGMENTS), 3))
+        for s_, (_, col) in enumerate(gp.SEGMENTS):
+            S = np.array([an.display_linear(c) for c in col]) * 3000.0
+            lev[0, s_], lev[2, s_], lev[3, s_], lev[1, s_] = (1 - x) * S + 20, x * S + 20, S + 20, 20
+        clip = np.zeros((gp.ROWS, len(gp.SEGMENTS)))
+        true = 100 * x / (1 - x)
+        clean = sweep.lens_record("L", "A", [0, 1, 2], {}, np.eye(3), lev, clip, (100, 100))
+        self.assertAlmostEqual(clean["xt"], true, delta=0.3)
+        lev[1, [n for n, _ in gp.SEGMENTS].index("grey20")] += 60      # room light on one black segment
+        hit = sweep.lens_record("L", "A", [0, 1, 2], {}, np.eye(3), lev, clip, (100, 100))
+        self.assertGreater(abs(hit["xt"] - true), 1.0)                  # the raw reading is off
+        out, st = sweep.apply_filters([[hit]], mask_reflections=True)
+        self.assertEqual(out[0][0]["masked_segments"], ["grey20"])
+        self.assertAlmostEqual(out[0][0]["xt"], true, delta=0.3)        # corrected
+        self.assertIn("corrected", sweep.filters_text(st))
+
+
+@unittest.skipUnless(HAVE_CV, "the reflection fit needs numpy and opencv-python")
+class ReflectionFit(unittest.TestCase):
+    """sweep.reflection_segments on the black row's levels (camera units) against the lit rows'."""
+    NAMES = [f"grey{v}" for v in (8, 12, 16, 20, 26, 32, 40, 48)]
+    LIT = [161, 162, 164, 167, 172, 178, 187, 197]
+
+    def seg(self, black):
+        return {n: {"black": b, "lit": li, "xt": 5.0, "check": 1.0} for n, b, li in zip(self.NAMES, black, self.LIT)}
+
+    def test_streak_on_the_middle_steps_is_flagged(self):
+        import sweep
+        self.assertEqual(sorted(sweep.reflection_segments(self.seg([160, 160, 160, 160, 200, 203, 160, 160]))),
+                         ["grey26", "grey32"])
+
+    def test_black_row_brighter_on_one_side_is_not_a_reflection(self):
+        import sweep   # the panel's black is not even across the screen: no flags for a smooth change
+        self.assertEqual(sweep.reflection_segments(self.seg([190, 186, 182, 178, 174, 170, 166, 162])), set())
+
+    def test_known_limit_streak_on_the_dimmest_steps_is_missed(self):
+        """Documents the limit in sweep._black_fit: if this starts flagging, check the clean runs too."""
+        import sweep
+        self.assertEqual(sweep.reflection_segments(self.seg([160, 200, 203, 179, 160, 160, 160, 160])), set())
+
+
+@unittest.skipUnless(HAVE_CV, "the native math checks needs numpy and opencv-python")
+class NativeMath(unittest.TestCase):
+    """native/wqa_native.dll (C++) against the numpy code it replaces, value for value."""
+
+    def setUp(self):
+        import native
+        if native.lib() is None:
+            self.skipTest("wqa_native.dll not built (tools/weave_qa/native/build.bat)")
+
+    def test_marker_fit_matches_numpy(self):
+        import gpu_flow
+        import native
+        import numpy as np
+        rng = np.random.default_rng(7)
+        m, u = 60, 12
+        e = np.empty((m, 4, u, 2))
+        for j in range(m):                      # tilted squares, noisy edges, some outliers
+            c0, s, a = rng.uniform(100, 900, 2), rng.uniform(20, 80), rng.uniform(-0.5, 0.5)
+            r = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+            sq = c0 + (np.array([[0, 0], [1, 0], [1, 1], [0, 1]]) * s) @ r.T
+            for k in range(4):
+                t = np.linspace(0.08, 0.92, u)[:, None]
+                e[j, k] = sq[k] + t * (sq[(k + 1) % 4] - sq[k]) + rng.normal(0, 0.3, (u, 2))
+                e[j, k, rng.random(u) < 0.1] += rng.normal(0, 6, 2)
+        ok = rng.random((m, 4, u)) > 0.12
+        ok[3, 2, :8] = False                    # a side with too few edge points
+        sh = rng.uniform(2, 30, (m, 4, u)).astype(np.float32)
+        sh[~ok] = np.nan
+        sh[5, 1] = np.nan                       # a side with no sharpness at all
+        c1, g1, s1 = gpu_flow.fit_numpy(e, ok, sh)
+        c2, g2, s2 = native.refine_fit(e, ok, sh)
+        np.testing.assert_array_equal(g1, g2)
+        self.assertFalse(g2[3])
+        np.testing.assert_allclose(c1[g1], c2[g2], atol=1e-9)
+        np.testing.assert_allclose(s1, s2, rtol=1e-6)
+        self.assertEqual(s2[5, 1], 0.0)
+
+    def test_lens_statistics_match_numpy(self):
+        import native
+        import numpy as np
+        import sweep
+        rng = np.random.default_rng(3)
+        greys = np.array([8, 12, 16, 20, 26, 32, 40, 48, 32, 32, 32], float)
+        real_lib = native.lib
+        try:
+            for trial in range(200):
+                black = rng.uniform(25, 45)
+                gain = rng.uniform(1.5, 4.0)
+                lev = np.empty((4, 11, 3))
+                lev[1] = black + rng.normal(0, 1, (11, 3))
+                lev[3] = black + gain * greys[:, None] + rng.normal(0, 1, (11, 3))
+                xt = rng.uniform(0, 0.4)
+                lev[0] = black + gain * greys[:, None] * (1 - xt / 2) + rng.normal(0, 1, (11, 3))
+                lev[2] = black + gain * greys[:, None] * xt / 2 + rng.normal(0, 1, (11, 3))
+                clip = np.zeros((4, 11))
+                if trial % 5 == 1:
+                    lev[:, rng.integers(0, 11, 3)] = np.nan        # segments the lens did not see
+                if trial % 7 == 2:
+                    clip[3, rng.integers(0, 8)] = 0.5              # a clipped reference step
+                if trial % 11 == 3:
+                    lev[3, :8] = black                             # no rising curve: no reading
+                for pattern in "AB":
+                    for lens in "LR":
+                        args = (lens, pattern, [0, 1], {0: np.zeros((4, 2))}, np.eye(3), lev, clip, (1920, 2160))
+                        native.lib = real_lib
+                        fast = sweep.lens_record(*args)
+                        native.lib = lambda: None
+                        ref = sweep.lens_record(*args)
+                        self.assertEqual(fast["xt"] is None, ref["xt"] is None)
+                        if ref["xt"] is not None:
+                            self.assertAlmostEqual(fast["xt"], ref["xt"], places=9)
+                        for name in ref["seg"]:
+                            for f in ("xt", "check", "black", "lit"):
+                                a, b = ref["seg"][name][f], fast["seg"][name][f]
+                                self.assertEqual(a is None, b is None, (trial, name, f))
+                                if a is not None:
+                                    self.assertAlmostEqual(a, b, places=9)
+        finally:
+            native.lib = real_lib
+
+
+@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
+class LiveGuide(unittest.TestCase):
+    """guide.Guide: the coverage grid, the worst reading and the spoken cues (no windows, no voice)."""
+
+    def setUp(self):
+        import guide
+        self.guide = guide
+        self.g = guide.Guide(target_mm=500, tol_mm=50, limit=15.0)
+
+    def run_ticks(self, seq, dt=0.25):
+        """seq: [(L, R, (x, y, z) or None, reflection, screen_seen)] -> [(t, cue)] of cues said."""
+        said = []
+        for i, (L, R, cam, refl, seen) in enumerate(seq):
+            c = self.g.tick(i * dt, L, R, cam, refl, seen)
+            if c:
+                said.append((i * dt, c))
+        return said
+
+    def test_grid_has_target_rows_in_the_middle(self):
+        self.assertEqual(self.g.target_rows, [2, 3])           # 45-50 and 50-55 cm of 35..65
+        self.assertEqual(self.g.cell(-200, 350), (0, 0))
+        self.assertEqual(self.g.cell(199, 649), (19, 5))
+        self.assertIsNone(self.g.cell(201, 500))
+
+    def test_cells_keep_their_worst_state(self):
+        self.run_ticks([(5, 6, (10, 0, 500), 0, True), (5, 20, (12, 0, 505), 0, True), (5, 6, (14, 0, 505), 0, True)])
+        self.assertEqual(self.g.grid[self.g.cell(10, 500)], "high")
+        self.assertEqual(self.g.worst[0], 20)
+        self.assertEqual(self.g.worst[1], "R")
+
+    def test_closer_only_after_a_second_off_target(self):
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 3)    # 0.5 s out
+        self.assertEqual(said, [])
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 6)
+        self.assertIn("closer", [c for _, c in said])
+        g = self.guide.Guide()
+        self.g = g
+        said = self.run_ticks([(5, 6, (0, 0, 400), 0, True)] * 6)
+        self.assertIn("back a bit", [c for _, c in said])
+
+    def test_tracking_lost_and_reflection(self):
+        said = self.run_ticks([(3, 480, (100, 0, 500), 0, True)] * 4)
+        self.assertEqual([c for _, c in said], ["tracking lost"])
+        self.assertEqual(self.g.state, "flat")
+        g = self.guide.Guide()
+        self.g = g
+        said = self.run_ticks([(5, 6, (0, 0, 500), 0.8, True)] * 2)
+        self.assertEqual([c for _, c in said], ["reflection"])
+
+    def test_no_screen_is_said_and_never_marks_the_grid(self):
+        said = self.run_ticks([(None, None, None, 0, False)] * 6)
+        self.assertEqual([c for _, c in said], ["can't see the screen"])
+        self.assertEqual(self.g.grid, {})
+
+    def test_cues_are_spaced_and_not_repeated_too_soon(self):
+        said = self.run_ticks([(5, 6, (0, 0, 610), 0, True)] * 40)    # 10 s off target
+        times = [t for t, c in said if c == "closer"]
+        self.assertGreaterEqual(len(times), 2)
+        self.assertTrue(all(b - a >= self.g.REPEAT_S["closer"] for a, b in zip(times, times[1:])))
+
+    def test_coverage_points_to_the_unread_side_then_says_done(self):
+        xs = list(range(-199, 0, 10))                          # the whole left half, in the target rows
+        seq = [(5, 6, (x, 0, z), 0, True) for x in xs for z in (470, 520)]
+        said = self.run_ticks(seq)
+        self.assertIn("go right", [c for _, c in said])
+        seq = [(5, 6, (x, 0, z), 0, True) for x in range(1, 200, 10) for z in (470, 520)]
+        said = self.run_ticks(seq + [(5, 6, (190, 0, 500), 0, True)] * 16)
+        self.assertEqual(self.g.target_done(), (20, 20))
+        self.assertIn("target done", [c for _, c in said])
+
+    def test_one_pass_at_the_target_distance_finishes_the_target(self):
+        seq = [(5, 6, (x, 0, 500), 0, True) for x in range(-199, 200, 8)]     # exactly 50 cm: one row
+        said = self.run_ticks(seq + [(5, 6, (195, 0, 500), 0, True)] * 16)
+        self.assertEqual(self.g.target_done(), (20, 20))
+        self.assertIn("target done", [c for _, c in said])
+
+    def test_strip_and_lens_views_draw_at_any_width(self):
+        import numpy as np
+        self.run_ticks([(5, 20, (10, 30, 520), 0, True)] * 3)
+        for w in (760, 2339):
+            img = self.guide.render_strip(self.g, w, behind=(w == 760))
+            self.assertEqual(img.shape[1], w)
+            self.assertLess(img.shape[0], img.shape[1] / 8)   # a short strip
+        views = {"L": (np.full((100, 300, 3), 40, np.uint8), 5.0, "A", False), "R": (None, None, None, False)}
+        lv = self.guide.render_lens_views(views, 2118)
+        self.assertEqual(lv.shape[1], 2118)
+
+    def test_gaps_on_both_sides_still_get_a_cue(self):
+        # read x -10..+50 mm only (columns 9..12); camera at x 0 -> gaps both sides, nearest is left
+        seq = [(5, 5, (x, 0, 500), 0, True) for x in (-10, 10, 30, 50, 30, 10)] + [(5, 5, (0, 0, 500), 0, True)] * 16
+        said = [c for _, c in self.run_ticks(seq)]
+        self.assertIn("go left", said)
+
+    def test_missing_number_says_why_and_negative_shows_as_zero(self):
+        import live
+        rec = lambda lens, pat, xt: {"lens": lens, "pattern": pat, "xt": xt, "seen": [], "corners": {}}  # noqa: E731
+        frames = [[rec("L", "A", 4.0), rec("R", "A", None)], [rec("L", "B", -0.6)]] * 4
+        w = live.window_now(frames, 30, 0.5, (344.2, 193.6), 2600.0)
+        self.assertAlmostEqual(w["L"], 1.7)                   # both patterns: the mean
+        self.assertIsNone(w["L_why"])
+        self.assertEqual(w["R_why"], ("no clean read", None))  # screen found, nothing usable
+        w = live.window_now([[rec("L", "A", 3.0)]] * 8, 30, 0.5, (344.2, 193.6), 2600.0)
+        self.assertIsNone(w["L"])
+        self.assertEqual(w["L_why"], ("A only", 3.0))
+        self.assertEqual(w["R_why"], ("screen not seen", None))
+        self.assertEqual(self.guide._xt(-0.6), " 0.0%")
+        self.g.tick(1.0, None, -0.4, None, why={"L": ("B only", 2.5), "R": None})
+        self.assertEqual(self.guide.render_strip(self.g, 760).shape[1], 760)
+
+    def test_row_names_follow_lens_and_pattern(self):
+        self.assertEqual(self.guide.row_names("L", "A"), ["own", "black", "wrong", "ref"])
+        self.assertEqual(self.guide.row_names("R", "A"), ["wrong", "black", "own", "ref"])
+        self.assertEqual(self.guide.row_names("L", "B"), ["wrong", "black", "own", "ref"])
+        self.assertEqual(self.guide.row_names("R", "B"), ["own", "black", "wrong", "ref"])
+
+    def test_layout_stays_inside_the_free_bands(self):
+        top, bottom = self.guide.bands()
+        for rect in ((0, 0, 3840, 2160), (0, 0, 1920, 1080)):
+            p = self.guide.layout(rect)
+            sx = rect[2] / 3840.0
+            x, y, w = p["strip"]
+            self.assertGreaterEqual(x, top[0] * sx - 1)
+            self.assertLessEqual(x + w, top[2] * sx + 1)
+            self.assertGreaterEqual(y, top[1] * sx - 1)
+            h = w * self.guide.STRIP_H / self.guide.STRIP_W
+            self.assertLessEqual(y + h, top[3] * sx + 1)
+            x, y, w = p["lens"]
+            self.assertGreaterEqual(x, bottom[0] * sx - 1)
+            self.assertLessEqual(x + w, bottom[2] * sx + 1)
+            lv = self.guide.render_lens_views({}, w)
+            self.assertLessEqual(y + lv.shape[0], bottom[3] * sx + 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
