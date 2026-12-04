@@ -157,6 +157,9 @@ struct scm_fixture
 #endif
 };
 
+//! The GPU fixture alive now (scm_create_gpu .. scm_destroy), reaped if a failed case leaked it.
+static struct scm_fixture *g_gf_live;
+
 /*
  * A fake display plug-in whose camera list a test edits between rescans
  * (#1961): no calibration, GRAY8, frames never arrive (wait_frame times out).
@@ -225,12 +228,36 @@ fake_open(struct xrt_plugin_instance *inst, uint32_t index, struct xrt_plugin_st
 	return *out_cam != NULL ? XRT_SUCCESS : XRT_ERROR_ALLOCATION;
 }
 
+static struct
+{
+	pthread_mutex_t lock;
+	bool hold;
+	bool in_wait;
+	uint32_t waits_done, closes;
+} g_fake_gate = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
 static uint32_t
 fake_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct xrt_plugin_stereo_camera_frame *out)
 {
 	(void)cam;
 	(void)out;
-	os_nanosleep(timeout_ns < 10000000 ? timeout_ns : 10000000);
+	pthread_mutex_lock(&g_fake_gate.lock);
+	g_fake_gate.in_wait = true;
+	const int64_t give_up = (int64_t)os_monotonic_get_ns() + 5000ll * 1000 * 1000;
+	while (g_fake_gate.hold && (int64_t)os_monotonic_get_ns() < give_up) {
+		pthread_mutex_unlock(&g_fake_gate.lock);
+		os_nanosleep(500 * 1000);
+		pthread_mutex_lock(&g_fake_gate.lock);
+	}
+	const bool held = g_fake_gate.hold;
+	pthread_mutex_unlock(&g_fake_gate.lock);
+	if (!held) {
+		os_nanosleep(timeout_ns < 10000000 ? timeout_ns : 10000000);
+	}
+	pthread_mutex_lock(&g_fake_gate.lock);
+	g_fake_gate.in_wait = false;
+	g_fake_gate.waits_done++;
+	pthread_mutex_unlock(&g_fake_gate.lock);
 	return XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT;
 }
 
@@ -243,7 +270,45 @@ fake_release_frame(struct xrt_plugin_stereo_camera *cam)
 static void
 fake_close(struct xrt_plugin_stereo_camera *cam)
 {
+	pthread_mutex_lock(&g_fake_gate.lock);
+	g_fake_gate.closes++;
+	pthread_mutex_unlock(&g_fake_gate.lock);
 	free(cam);
+}
+
+void
+scm_fake_plugin_hold_wait(bool hold)
+{
+	pthread_mutex_lock(&g_fake_gate.lock);
+	g_fake_gate.hold = hold;
+	pthread_mutex_unlock(&g_fake_gate.lock);
+}
+
+bool
+scm_fake_plugin_in_wait(void)
+{
+	pthread_mutex_lock(&g_fake_gate.lock);
+	const bool r = g_fake_gate.in_wait;
+	pthread_mutex_unlock(&g_fake_gate.lock);
+	return r;
+}
+
+uint32_t
+scm_fake_plugin_waits_done(void)
+{
+	pthread_mutex_lock(&g_fake_gate.lock);
+	const uint32_t r = g_fake_gate.waits_done;
+	pthread_mutex_unlock(&g_fake_gate.lock);
+	return r;
+}
+
+uint32_t
+scm_fake_plugin_closes(void)
+{
+	pthread_mutex_lock(&g_fake_gate.lock);
+	const uint32_t r = g_fake_gate.closes;
+	pthread_mutex_unlock(&g_fake_gate.lock);
+	return r;
 }
 
 static struct xrt_plugin_iface g_fake_iface;
@@ -502,6 +567,9 @@ scm_destroy(struct scm_fixture *f)
 	ipc_server_stereo_camera_destroy(&f->mgr);
 	if (f->gpu_platform) {
 		ipc_server_stereo_camera_set_platform(NULL);
+	}
+	if (f == g_gf_live) {
+		g_gf_live = NULL;
 	}
 	free(f);
 }
@@ -1802,6 +1870,11 @@ static struct
 	int32_t buffer_refs;
 	pthread_t cam_thread; //!< the thread that last called wait_frame (the camera thread)
 	bool cam_thread_set;
+	// stepped: frames the test has released and the source has not emitted yet, and
+	// the frame count (seq) when the camera thread last came back to wait_frame.
+	uint64_t step_credits;
+	uint64_t entry_seq;
+	int64_t step_t0_ns; //!< stepped: frame k is stamped step_t0_ns + k x frame_ms
 } g_gf = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 //! The gpu fake's default budget (enough for two grants under §5.10.3's revised arithmetic).
@@ -2206,12 +2279,29 @@ static uint32_t
 gf_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct xrt_plugin_stereo_camera_frame *out)
 {
 	(void)cam;
-	(void)timeout_ns;
 	pthread_mutex_lock(&g_gf.lock);
 	const uint32_t ms = g_gf.o.frame_ms != 0 ? g_gf.o.frame_ms : 5u;
-	pthread_mutex_unlock(&g_gf.lock);
-	os_nanosleep((int64_t)ms * 1000 * 1000);
-	pthread_mutex_lock(&g_gf.lock);
+	if (g_gf.o.stepped) {
+		// The camera thread is back: everything it did with the last frame is done.
+		g_gf.entry_seq = g_gf.seq;
+		// A frame only when the test released one; otherwise a short timeout, so the
+		// thread keeps servicing (delivery changes, reclaims) between steps.
+		const int64_t give_up =
+		    (int64_t)os_monotonic_get_ns() + (timeout_ns < 10000000 ? timeout_ns : 10000000);
+		while (g_gf.step_credits == 0) {
+			pthread_mutex_unlock(&g_gf.lock);
+			if ((int64_t)os_monotonic_get_ns() >= give_up) {
+				return XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT;
+			}
+			os_nanosleep(500 * 1000);
+			pthread_mutex_lock(&g_gf.lock);
+		}
+		g_gf.step_credits--;
+	} else {
+		pthread_mutex_unlock(&g_gf.lock);
+		os_nanosleep((int64_t)ms * 1000 * 1000);
+		pthread_mutex_lock(&g_gf.lock);
+	}
 	g_gf.waits++;
 	g_gf.cam_thread = pthread_self();
 	g_gf.cam_thread_set = true;
@@ -2220,7 +2310,10 @@ gf_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct x
 	memset(out, 0, sizeof(*out));
 	g_gf.seq++;
 	out->sequence = g_gf.seq;
-	out->time_ns = (int64_t)os_monotonic_get_ns();
+	// stepped: stamps a whole frame period apart whatever the scheduling, so a
+	// stream's rate decimation depends on the frame count only.
+	out->time_ns =
+	    g_gf.o.stepped ? g_gf.step_t0_ns + (int64_t)g_gf.seq * ms * 1000 * 1000 : (int64_t)os_monotonic_get_ns();
 	out->time_is_exposure = true;
 	out->width = 2 * w;
 	out->height = h;
@@ -2480,6 +2573,28 @@ gf_release_gpu_frame(struct xrt_plugin_stereo_camera *cam, uint64_t token)
 	pthread_mutex_unlock(&g_gf.lock);
 }
 
+bool
+scm_gpu_step(uint32_t n, int32_t timeout_ms)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const uint64_t target = g_gf.seq + g_gf.step_credits + n;
+	g_gf.step_credits += n;
+	pthread_mutex_unlock(&g_gf.lock);
+	const int64_t end = (int64_t)os_monotonic_get_ns() + (int64_t)timeout_ms * 1000 * 1000;
+	for (;;) {
+		pthread_mutex_lock(&g_gf.lock);
+		const bool done = g_gf.entry_seq >= target;
+		pthread_mutex_unlock(&g_gf.lock);
+		if (done) {
+			return true;
+		}
+		if ((int64_t)os_monotonic_get_ns() >= end) {
+			return false;
+		}
+		os_nanosleep(500 * 1000);
+	}
+}
+
 void
 scm_gpu_get_stats(struct scm_gpu_stats *out)
 {
@@ -2542,6 +2657,13 @@ gf_peer_subject(void *ctx, long pid, long uid, char *out, size_t cap)
 struct scm_fixture *
 scm_create_gpu(const struct scm_gpu_options *o)
 {
+	if (g_gf_live != NULL) {
+		// A case that failed a REQUIRE never reached its scm_destroy: its manager's
+		// camera thread still drives this one fake. Tear it down before the reset,
+		// or it takes, holds and counts frames in every case that follows.
+		fprintf(stderr, "scm_create_gpu: reaping a GPU fixture a failed case leaked\n");
+		scm_destroy(g_gf_live);
+	}
 	pthread_mutex_lock(&g_gf.lock);
 	for (uint32_t i = 0; i < GF_OUT_MAX; i++) {
 		for (int e = 0; e < 2 && g_gf.out[i].used; e++) {
@@ -2566,6 +2688,7 @@ scm_create_gpu(const struct scm_gpu_options *o)
 		g_gf.lock = keep;
 	}
 	g_gf.o = *o;
+	g_gf.step_t0_ns = (int64_t)os_monotonic_get_ns();
 	pthread_mutex_unlock(&g_gf.lock);
 
 	memset(&g_fake_iface, 0, sizeof(g_fake_iface));
@@ -2607,6 +2730,7 @@ scm_create_gpu(const struct scm_gpu_options *o)
 	g_create_gpu_ops = NULL;
 	if (f != NULL) {
 		f->gpu_platform = true;
+		g_gf_live = f;
 	}
 	return f;
 }

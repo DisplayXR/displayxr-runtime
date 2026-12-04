@@ -1707,6 +1707,13 @@ set_state_locked(struct scam_camera *cam, uint32_t state)
 	if (cam->state == state) {
 		return;
 	}
+	if (cam->gone && state != XRT_STEREO_CAMERA_STATE_UNAVAILABLE) {
+		// #1961: a camera its source no longer lists stays UNAVAILABLE until a rescan
+		// lists it again (which clears gone first). The camera thread may be inside a
+		// source wait when the rescan lands; what that wait returns (a timeout, a last
+		// frame) says nothing about whether the camera is still there.
+		return;
+	}
 	U_LOG_W("stereo camera %llu \"%s\": %s -> %s", (unsigned long long)cam->camera_id, cam->info.display_name,
 	        state_str(cam->state), state_str(state));
 	cam->state = state;
