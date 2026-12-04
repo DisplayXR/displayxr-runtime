@@ -58,13 +58,18 @@ static_assert(offsetof(xrt_plugin_iface, stereo_camera_enumerate_modes) ==
                   offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) +
                       sizeof(((xrt_plugin_iface *)nullptr)->get_rendering_modes_for_monitor),
               "the stereo camera v8 slots must directly follow get_rendering_modes_for_monitor");
-// stereo_camera_get_calibration_generation follows them and is the last slot.
+// stereo_camera_get_calibration_generation follows them.
 static_assert(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) ==
                   offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *),
               "stereo_camera_get_calibration_generation must directly follow stereo_camera_release_still");
-static_assert(sizeof(xrt_plugin_iface) ==
+// XR_DXR_stereo_camera v9 appended its four GPU-frame slots after it (order pinned in tests_stereo_camera);
+// stereo_camera_release_gpu_frame is the last slot.
+static_assert(offsetof(xrt_plugin_iface, stereo_camera_get_gpu_caps) ==
                   offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *),
-              "a slot was appended after stereo_camera_get_calibration_generation: pin it here and in "
+              "the stereo camera v9 slots must directly follow stereo_camera_get_calibration_generation");
+static_assert(sizeof(xrt_plugin_iface) ==
+                  offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *),
+              "a slot was appended after stereo_camera_release_gpu_frame: pin it here and in "
               "xrt_plugin_iface.md");
 
 enum class Mode
