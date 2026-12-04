@@ -487,6 +487,14 @@ struct scam_cam_gpu
 	uint8_t *pack;      //!< camera thread only: the packed NV12 side-by-side frame
 	uint64_t pack_size; //!< bytes allocated at @ref pack
 	uint64_t cpu_served, cpu_read_failed, refine_reads;
+	/*
+	 * The summary covers one GPU-delivery period (gpu_period_totals_locked): a
+	 * stream destroyed meanwhile folds its counters into @ref folded, and
+	 * @ref base holds what the camera and its streams in use had counted when
+	 * the period started. Neither is reset at "off": the last period stays readable.
+	 */
+	struct ipc_server_stereo_camera_gpu_totals folded, base;
+	uint64_t periods;
 };
 
 //! A release fence the reclaim thread waits (§5.10.4). The fd is ours.
@@ -4872,6 +4880,9 @@ gpu_reclaim_stream_locked(struct ipc_server_stereo_camera *m, struct scam_camera
 static void
 gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now, bool final);
 
+static void
+gpu_period_start_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam);
+
 //! The camera leaves GPU delivery: one WARN summary of its GPU frame counters, then CPU.
 static void
 gpu_delivery_off_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
@@ -5069,6 +5080,7 @@ gpu_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, 
 		return;
 	}
 	U_LOG_W("stereo camera %llu: GPU delivery on (one client's buffer set)", (unsigned long long)cam->camera_id);
+	gpu_period_start_locked(m, cam);
 	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU;
 	cam->gpu.retire = false;
 	snprintf(cam->gpu.subject, sizeof(cam->gpu.subject), "%s", subj);
@@ -5108,6 +5120,73 @@ gpu_would_take_locked(struct ipc_server_stereo_camera *m,
 	       u_stereo_camera_decimator_would_accept(&s->dec, t_ns);
 }
 
+//! Add @p s's GPU counters to @p t.
+static void
+gpu_totals_add_stream(struct ipc_server_stereo_camera_gpu_totals *t, const struct scam_stream *s)
+{
+	t->acquired += s->gpu.acquired;
+	t->limit_refused += s->gpu.limit_refused;
+	t->fence_deferred += s->gpu.fence_deferred;
+	t->reclaimed += s->gpu.reclaimed;
+	t->fence_timeouts += s->gpu.fence_timeouts;
+}
+
+//! @p cam's GPU counters since registration, plus those of its streams in use now.
+static void
+gpu_totals_now_locked(struct ipc_server_stereo_camera *m,
+                      const struct scam_camera *cam,
+                      struct ipc_server_stereo_camera_gpu_totals *t)
+{
+	memset(t, 0, sizeof(*t));
+	t->taken = cam->gpu.taken;
+	t->given_back = cam->gpu.returned;
+	t->not_taken = cam->gpu.not_taken;
+	t->cpu_served = cam->gpu.cpu_served;
+	t->refine_reads = cam->gpu.refine_reads;
+	t->cpu_read_failed = cam->gpu.cpu_read_failed;
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		const struct scam_stream *s = &m->streams[i];
+		if (s->used && s->camera == cam->index) {
+			gpu_totals_add_stream(t, s);
+		}
+	}
+}
+
+//! "GPU delivery on": a new period — its counters start from what is counted now.
+static void
+gpu_period_start_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
+{
+	cam->gpu.periods++;
+	memset(&cam->gpu.folded, 0, sizeof(cam->gpu.folded));
+	gpu_totals_now_locked(m, cam, &cam->gpu.base);
+}
+
+/*!
+ * The current (or last) GPU-delivery period's counters: now + streams destroyed
+ * since the period started - what was counted at its start. Every term only
+ * grows, and a stream destroyed in the period is folded whole, so nothing wraps.
+ */
+static void
+gpu_period_totals_locked(struct ipc_server_stereo_camera *m,
+                         const struct scam_camera *cam,
+                         struct ipc_server_stereo_camera_gpu_totals *out)
+{
+	gpu_totals_now_locked(m, cam, out);
+	const struct ipc_server_stereo_camera_gpu_totals *f = &cam->gpu.folded, *b = &cam->gpu.base;
+	out->periods = cam->gpu.periods;
+	out->taken -= b->taken;
+	out->given_back -= b->given_back;
+	out->not_taken -= b->not_taken;
+	out->cpu_served -= b->cpu_served;
+	out->refine_reads -= b->refine_reads;
+	out->cpu_read_failed -= b->cpu_read_failed;
+	out->acquired += f->acquired - b->acquired;
+	out->limit_refused += f->limit_refused - b->limit_refused;
+	out->fence_deferred += f->fence_deferred - b->fence_deferred;
+	out->reclaimed += f->reclaimed - b->reclaimed;
+	out->fence_timeouts += f->fence_timeouts - b->fence_timeouts;
+}
+
 /*!
  * The GPU frame counters: every STATS_LOG_NS at INFO, and once at WARN (@p final)
  * when the camera leaves GPU delivery — a lifecycle event, so a build whose INFO
@@ -5120,30 +5199,30 @@ gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam
 		return;
 	}
 	cam->gpu.stats_ns = now;
-	uint64_t held = 0, fenced = 0, refused = 0, deferred = 0, reclaimed = 0, timeouts = 0, acquired = 0;
+	// Held / behind fences: right now, streams in use. The rest: this GPU-delivery
+	// period, streams already destroyed included (the summary at "off" usually
+	// comes after the last stream is gone).
+	uint64_t held = 0, fenced = 0;
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		const struct scam_stream *s = &m->streams[i];
 		if (s->used && s->camera == cam->index && s->gpu.ever_granted) {
 			held += s->gpu.held_count;
 			fenced += s->gpu.fence_count;
-			refused += s->gpu.limit_refused;
-			deferred += s->gpu.fence_deferred;
-			reclaimed += s->gpu.reclaimed;
-			timeouts += s->gpu.fence_timeouts;
-			acquired += s->gpu.acquired;
 		}
 	}
+	struct ipc_server_stereo_camera_gpu_totals t;
+	gpu_period_totals_locked(m, cam, &t);
 	char line[640];
 	snprintf(line, sizeof(line),
 	         "stereo camera %llu: GPU frames — %u out of %u, %llu taken, %llu given back, %llu not taken; streams: "
 	         "%llu held now, %llu behind release fences, %llu acquired, %llu limit-refused, %llu fence-deferred, "
 	         "%llu reclaimed, %llu fence-timeout; CPU reads: %llu served, %llu refinement, %llu failed",
-	         (unsigned long long)cam->camera_id, cam->gpu.out, cam->gpu.max_out, (unsigned long long)cam->gpu.taken,
-	         (unsigned long long)cam->gpu.returned, (unsigned long long)cam->gpu.not_taken,
-	         (unsigned long long)held, (unsigned long long)fenced, (unsigned long long)acquired,
-	         (unsigned long long)refused, (unsigned long long)deferred, (unsigned long long)reclaimed,
-	         (unsigned long long)timeouts, (unsigned long long)cam->gpu.cpu_served,
-	         (unsigned long long)cam->gpu.refine_reads, (unsigned long long)cam->gpu.cpu_read_failed);
+	         (unsigned long long)cam->camera_id, cam->gpu.out, cam->gpu.max_out, (unsigned long long)t.taken,
+	         (unsigned long long)t.given_back, (unsigned long long)t.not_taken, (unsigned long long)held,
+	         (unsigned long long)fenced, (unsigned long long)t.acquired, (unsigned long long)t.limit_refused,
+	         (unsigned long long)t.fence_deferred, (unsigned long long)t.reclaimed,
+	         (unsigned long long)t.fence_timeouts, (unsigned long long)t.cpu_served,
+	         (unsigned long long)t.refine_reads, (unsigned long long)t.cpu_read_failed);
 	if (final) {
 		U_LOG_W("%s (GPU delivery off)", line);
 	} else {
@@ -8728,6 +8807,8 @@ stream_destroy_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s)
 {
 	struct scam_camera *cam = slot_cam(m, s->camera);
 	stream_stop_locked(s, cam);
+	// Its GPU counters stay in the camera's period summary (gpu_period_totals_locked).
+	gpu_totals_add_stream(&cam->gpu.folded, s);
 	if (s->direct_writing && s->map != NULL && !cam->direct_orphan) {
 		// The camera thread is writing a slot of this ring with the lock
 		// released: it unmaps the section itself once the remap is done.
@@ -10719,6 +10800,20 @@ ipc_server_stereo_camera_get_status(struct ipc_server_stereo_camera_status *out)
 			out->refine_measures += r->measure_count;
 			out->refine_worker_remaps += r->raw_jobs;
 		}
+		struct ipc_server_stereo_camera_gpu_totals t;
+		gpu_period_totals_locked(m, &m->cams[i], &t);
+		out->gpu.periods += t.periods;
+		out->gpu.taken += t.taken;
+		out->gpu.given_back += t.given_back;
+		out->gpu.not_taken += t.not_taken;
+		out->gpu.acquired += t.acquired;
+		out->gpu.limit_refused += t.limit_refused;
+		out->gpu.fence_deferred += t.fence_deferred;
+		out->gpu.reclaimed += t.reclaimed;
+		out->gpu.fence_timeouts += t.fence_timeouts;
+		out->gpu.cpu_served += t.cpu_served;
+		out->gpu.refine_reads += t.refine_reads;
+		out->gpu.cpu_read_failed += t.cpu_read_failed;
 	}
 	size_t n = 0;
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
