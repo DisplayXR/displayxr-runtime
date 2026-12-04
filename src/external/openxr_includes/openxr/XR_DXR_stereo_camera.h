@@ -431,6 +431,10 @@ typedef XrFlags64 XrStereoCameraVerticalRefinementFlagsDXR;
 //! rectify (natively rectified / uncalibrated): every other field then reads 0
 //! except rectifyingRotation, which is identity.
 #define XR_STEREO_CAMERA_VERTICAL_REFINEMENT_VALID_BIT_DXR 0x00000001
+//! Spec v9 §5.10.5: the refinement cannot measure this camera right now (its frames
+//! are delivered in GPU-only buffers). Independent of VALID: with VALID the fields
+//! are the last fit, still in force; without it nothing was fitted before the pause.
+#define XR_STEREO_CAMERA_VERTICAL_REFINEMENT_PAUSED_BIT_DXR 0x00000002
 
 /*!
  * Spec v8 §5.9 — chain on XrStereoCameraCalibrationDXR::next (either output; also
@@ -875,7 +879,10 @@ typedef struct XrStereoCameraHardwareBufferCapabilitiesDXR {
     void* XR_MAY_ALIAS next;
     //! The outputs a stream of this camera can receive as hardware buffers (v9 runtimes: RAW).
     XrStereoCameraOutputFlagsDXR supportedOutputs;
-    //! Frames one stream may hold at once (acquired and not yet released), >= 1.
+    //! Frames one stream may hold at once (acquired and not yet released), >= 1. A frame
+    //! released with a release fence that has not signalled is no longer held (spec §5.10.3);
+    //! past the stream's pending-release allowance (2) an acquire returns
+    //! XR_STEREO_CAMERA_FRAME_NOT_READY_DXR and the wake handle is signalled when one signals.
     uint32_t maxHeldFrames;
 } XrStereoCameraHardwareBufferCapabilitiesDXR;
 
