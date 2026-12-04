@@ -2826,6 +2826,45 @@ TEST_CASE("spec v8: the vertical refinement runs for a RAW-only consumer and is 
 	}
 	// The RAW frames themselves are untouched: still the device's own misalignment.
 	CHECK(last_dy == Catch::Approx(2.4).margin(0.35));
+
+	// From the first correction on the pair has real maps, and (by default) the
+	// samples of a RAW-only camera are rectified by the refinement WORKER from a
+	// copy of the frame's luma. Its remap must be the corrected rectification:
+	// the next fitted windows measure a residual near zero, not the 2.4 px the
+	// frames still carry.
+	uint64_t rect0 = 0, meas0 = 0, remap0 = 0;
+	REQUIRE(scm_rectify_counts(&rect0, &meas0, &remap0));
+	const uint32_t windows0 = r.windows;
+	const int64_t t_end2 = os_monotonic_get_ns() + 10ll * 1000 * 1000 * 1000;
+	bool settled = false;
+	while (os_monotonic_get_ns() < t_end2 && !settled) {
+		bool ready = false;
+		xrt_stereo_camera_frame_info fi;
+		const uint8_t *slot = nullptr;
+		REQUIRE(scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS);
+		if (!ready) {
+			os_nanosleep(5 * 1000 * 1000);
+			continue;
+		}
+		REQUIRE(scm_refinement(f, p.camera_id, &r) == XRT_SUCCESS);
+		settled = r.windows >= windows0 + 2 && std::fabs(r.residual_px) < 0.3f;
+	}
+	uint64_t rect1 = 0, meas1 = 0, remap1 = 0;
+	REQUIRE(scm_rectify_counts(&rect1, &meas1, &remap1));
+	std::printf(
+	    "[manager v8 refinement] after the correction: residual %+.3f px over %u windows; camera-thread "
+	    "rectifies %llu -> %llu, worker measures %llu -> %llu, worker remaps %llu -> %llu\n",
+	    r.residual_px, r.windows, (unsigned long long)rect0, (unsigned long long)rect1, (unsigned long long)meas0,
+	    (unsigned long long)meas1, (unsigned long long)remap0, (unsigned long long)remap1);
+	CHECK(settled);
+	CHECK(r.offset * r.focal_px == Catch::Approx(2.4).margin(0.35)); // the correction held
+	if (scm_refine_offthread()) {
+		CHECK(remap1 > remap0); // the worker rectified its own samples
+		CHECK(rect1 == rect0);  // and the camera thread rectified nothing for them
+	} else {
+		CHECK(remap1 == remap0); // kill switch: the camera thread's remap, as before
+		CHECK(rect1 > rect0);
+	}
 	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
 	scm_destroy(f);
 }
@@ -3052,5 +3091,74 @@ TEST_CASE("calibration source: a plug-in built before the field reads UNKNOWN",
 	calib_sources(f, p.camera_id, &raw, &rect);
 	CHECK(raw == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
 	CHECK(rect == XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN);
+	scm_destroy(f);
+}
+
+TEST_CASE("refinement samples of a RAW-only camera never rectify on the camera thread",
+          "[stereo_camera_manager][v8][refine_offthread]")
+{
+	// A calibrated pair the SERVICE rectifies (real maps from the first frame), one RAW stream.
+	scm_v8_set_calib_options(true, false);
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	REQUIRE(f != nullptr);
+	REQUIRE(scm_count(f) == 1);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	uint64_t rect0 = 0, meas0 = 0, remap0 = 0;
+	REQUIRE(scm_rectify_counts(&rect0, &meas0, &remap0));
+
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW,
+	                                        XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+
+	// The estimator is due at once and every 250 ms while it settles: >= 3 samples in 1.2 s.
+	uint32_t frames = 0;
+	uint64_t rect1 = 0, meas1 = 0, remap1 = 0;
+	calib_gen_pump(f, id, 4000, [&](const xrt_stereo_camera_frame_info &fi) {
+		CHECK(fi.output == XRT_STEREO_CAMERA_OUTPUT_RAW);
+		frames++;
+		return scm_rectify_counts(&rect1, &meas1, &remap1) && meas1 >= meas0 + 3;
+	});
+	REQUIRE(scm_rectify_counts(&rect1, &meas1, &remap1));
+	std::printf(
+	    "[manager refine offthread] %u RAW frames; camera-thread rectifies %llu, worker measures %llu, "
+	    "worker remaps %llu (off-thread %d)\n",
+	    frames, (unsigned long long)(rect1 - rect0), (unsigned long long)(meas1 - meas0),
+	    (unsigned long long)(remap1 - remap0), (int)scm_refine_offthread());
+	CHECK(frames > 0);
+	CHECK(meas1 >= meas0 + 3);
+	if (scm_refine_offthread()) {
+		CHECK(rect1 == rect0);                   // not one frame rectified on the frame path
+		CHECK(remap1 - remap0 == meas1 - meas0); // every sample was the worker's
+	} else {
+		CHECK(rect1 - rect0 >= meas1 - meas0); // kill switch: one whole-frame remap per sample
+		CHECK(remap1 == remap0);
+	}
+
+	// A RECTIFIED stream on the same camera: its frames are rectified on the camera
+	// thread as ever, and a sample then reuses that image (no second remap).
+	xrt_stereo_camera_stream_request req2 = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                         XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                         XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id2 = 0;
+	REQUIRE(scm_stream_create(f, &req2, &id2) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id2) == XRT_SUCCESS);
+	uint64_t rect2 = 0, meas2 = 0, remap2 = 0;
+	calib_gen_pump(f, id, 3000, [&](const xrt_stereo_camera_frame_info &) {
+		return scm_rectify_counts(&rect2, &meas2, &remap2) && rect2 >= rect1 + 20 && meas2 >= meas1 + 2;
+	});
+	REQUIRE(scm_rectify_counts(&rect2, &meas2, &remap2));
+	CHECK(rect2 >= rect1 + 20);
+	CHECK(meas2 >= meas1 + 2);
+	CHECK(remap2 <= remap1 + 1); // at most the one sample that was in flight when the stream started
+
+	CHECK(scm_stream_destroy(f, id2) == XRT_SUCCESS);
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
 	scm_destroy(f);
 }

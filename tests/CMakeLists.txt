@@ -2524,6 +2524,17 @@ if(TARGET ipc_server)
 	add_test(NAME tests_stereo_camera_manager COMMAND tests_stereo_camera_manager --success
 							 --allow-running-no-tests
 		)
+	# The off-thread refinement on both map representations, whatever the host's
+	# default (the coarse grid on arm64, the per-pixel taps elsewhere): a grid map
+	# has no taps, and the worker must still take the RAW samples.
+	add_test(NAME tests_stereo_camera_manager_refine_grid COMMAND tests_stereo_camera_manager
+								  "[refine_offthread]" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_refine_grid PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16")
+	add_test(NAME tests_stereo_camera_manager_refine_taps COMMAND tests_stereo_camera_manager
+								  "[refine_offthread]" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_refine_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
 endif()
 
 # ADR-043 Amendment 4, Windows: the Media Foundation UVC backend's scaled output

@@ -283,6 +283,16 @@ scm_stop_all(void);
 bool
 scm_status(uint32_t *out_share_streams, char *out_shares, size_t cap);
 
+//! DXR_STEREO_CAMERA_REFINE_OFFTHREAD as the service reads it (default on; 0 = the kill switch).
+bool
+scm_refine_offthread(void);
+
+//! Rectify work so far, over every camera: frames the camera threads rectified, samples the
+//! refinement workers measured, and of those the ones a worker rectified itself
+//! (DXR_STEREO_CAMERA_REFINE_OFFTHREAD). false = no manager.
+bool
+scm_rectify_counts(uint64_t *out_frame_rectifies, uint64_t *out_refine_measures, uint64_t *out_worker_remaps);
+
 
 /*
  * Spec v8: a fake plug-in with modes, controls, a capture result and stills.
