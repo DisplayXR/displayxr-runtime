@@ -3064,8 +3064,9 @@ static void
 view_rig_sanitize_orientation(struct xrt_pose *pose, struct view_rig_clamp *c)
 {
 	if (!math_quat_validate_within_1_percent(&pose->orientation)) {
-		float len = sqrtf(pose->orientation.x * pose->orientation.x + pose->orientation.y * pose->orientation.y +
-		                  pose->orientation.z * pose->orientation.z + pose->orientation.w * pose->orientation.w);
+		float len =
+		    sqrtf(pose->orientation.x * pose->orientation.x + pose->orientation.y * pose->orientation.y +
+		          pose->orientation.z * pose->orientation.z + pose->orientation.w * pose->orientation.w);
 		pose->orientation = (struct xrt_quat)XRT_QUAT_IDENTITY;
 		view_rig_clamp_note(c, "pose.orientation (|q|)", len, 1.0f);
 	}
@@ -3208,8 +3209,10 @@ oxr_session_set_workspace_view_rig(struct oxr_logger *log, struct oxr_session *s
 		              ? view_rig_clampf(crig->metersToVirtual, 0.0001f, 100000.0f, &clamped)
 		              : 1.0f;
 		if (clamped.any) {
-			U_LOG_W("xrSetWorkspaceViewRigDXR: camera rig value(s) out of range — clamped (first: %s = %g, used %g)",
-			        clamped.field, clamped.in, clamped.out);
+			U_LOG_W(
+			    "xrSetWorkspaceViewRigDXR: camera rig value(s) out of range — clamped (first: %s = %g, "
+			    "used %g)",
+			    clamped.field, clamped.in, clamped.out);
 		}
 	} else if (base != NULL && base->type == XR_TYPE_DISPLAY_RIG_DXR) {
 		const XrDisplayRigDXR *drig = (const XrDisplayRigDXR *)rig;
@@ -3226,8 +3229,10 @@ oxr_session_set_workspace_view_rig(struct oxr_logger *log, struct oxr_session *s
 		out.parallax_factor = view_rig_clampf(drig->parallaxFactor, 0.0f, 1.0e4f, &clamped);
 		out.perspective_factor = view_rig_clampf(drig->perspectiveFactor, 0.1f, 10.0f, &clamped);
 		if (clamped.any) {
-			U_LOG_W("xrSetWorkspaceViewRigDXR: display rig value(s) out of range — clamped (first: %s = %g, used %g)",
-			        clamped.field, clamped.in, clamped.out);
+			U_LOG_W(
+			    "xrSetWorkspaceViewRigDXR: display rig value(s) out of range — clamped (first: %s = %g, "
+			    "used %g)",
+			    clamped.field, clamped.in, clamped.out);
 		}
 	} else if (base != NULL) {
 		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE,
