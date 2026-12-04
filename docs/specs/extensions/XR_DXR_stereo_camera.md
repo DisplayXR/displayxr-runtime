@@ -1018,7 +1018,11 @@ by the runtime because the camera LED, if any, is lit by tracking and says nothi
 receiving frames. Android: an ongoing notification *"3D camera in use — Used by <app label>"* with
 a **Stop** action (= §7.4 "Stop camera sharing"), posted by the runtime process that serves the
 stream. The status-bar privacy dot names the runtime, not the consumer, so the notification is
-the only place the user sees who receives the frames.
+the only place the user sees who receives the frames. It is a quiet status entry (its own
+low-importance channel): it stays in the status bar and the shade for as long as a stream is
+started, plus 1.5 s so a consumer that stops one stream to start another keeps one entry, and it
+never slides over the app that just started the camera. Only the prompt's fallback notification
+(row 9) is a heads-up one.
 
 ### 7.4 Kill switches
 
