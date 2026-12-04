@@ -22,8 +22,15 @@ namespace DisplayXR.Dashboard.Model;
 /// (ADR-064 §6 Amendment 1), <c>keep</c> when this machine's setting keeps it. An engine that
 /// predates the field sends none: read as <c>none</c>.
 /// </summary>
-public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none")
+public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none", string? TermsUrl = null)
 {
+    /// <summary>
+    /// The licence of the build installed with the item (<c>terms_url</c>), when its installer
+    /// will run: absent and included, or replaced. That installer runs silently, so its own
+    /// licence page is never shown; this is where the user reads it. Https only.
+    /// </summary>
+    public Uri? Terms => (WillUpdate || (!Met && Installable)) && SafeUrl.TryHttps(TermsUrl, out var u) ? u : null;
+
     /// <summary>Installing (or updating) the item also updates the copy on this machine.</summary>
     public bool WillUpdate => Action == "update";
 
@@ -239,7 +246,7 @@ public sealed record CatalogList(int Schema, IReadOnlyList<CatalogItem> Items)
                     // An engine that predates the field judges nothing: the install itself will say.
                     e.Has("compatible") ? e.Bool("compatible") : true, e.StrOrNull("incompatible_reason"),
                     e.Arr("prerequisites").Where(p => p.ValueKind == JsonValueKind.Object && p.Str("name").Length > 0)
-                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none")))
+                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none"), p.StrOrNull("terms_url")))
                         .ToArray(),
                     e.Bool("can_uninstall"), e.Bool("research"), e.Long("install_size")))
                 .ToArray();

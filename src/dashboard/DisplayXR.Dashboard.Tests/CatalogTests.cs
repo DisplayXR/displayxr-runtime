@@ -85,6 +85,33 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Prerequisite_Terms_OnlyWhenItsInstallerRuns_AndOnlyHttps()
+    {
+        // `terms_url`: the licence of the build installed with the item. Its installer runs
+        // silently, so the page links it whenever that installer will run.
+        const string url = "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/EULA.txt";
+        var json = PrereqRow("280042960").Replace("\"met\":false,\"installable\":true}",
+                                                  $"\"met\":false,\"installable\":true,\"terms_url\":\"{url}\"}}");
+        Assert.True(CatalogList.TryParse(json, out var list));
+        var p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+        Assert.Equal(url, p.Terms?.AbsoluteUri);
+
+        // Replaced with the item: shown too.
+        Assert.True(CatalogList.TryParse(json.Replace("\"met\":false,", "\"met\":true,\"action\":\"update\","), out list));
+        Assert.NotNull(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+
+        // Present and kept: its installer does not run, nothing to accept.
+        Assert.True(CatalogList.TryParse(json.Replace("\"met\":false,", "\"met\":true,"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+
+        // Not https, or absent (an older engine): no link.
+        Assert.True(CatalogList.TryParse(json.Replace("https://", "http://"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+        Assert.True(CatalogList.TryParse(PrereqRow("280042960"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+    }
+
+    [Fact]
     public void Schema2_ReadsEveryFieldThePageShows()
     {
         var list = Parse("catalog-list-v2.json");

@@ -296,6 +296,7 @@ struct dxr_prereq
 	bool replaceable; //!< present, and the catalog would replace it (whether or not this plan does)
 	enum dxr_prereq_action action;
 	char info_url[512];
+	char terms_url[512]; //!< the licence of the build `asset` installs (its installer runs silently)
 	char evidence[256];
 	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
 };

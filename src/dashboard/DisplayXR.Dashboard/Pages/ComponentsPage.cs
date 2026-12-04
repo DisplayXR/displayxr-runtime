@@ -1347,6 +1347,13 @@ public sealed class ComponentsPage : Page
                 ToolTip.SetTip(get, $"Opens {u!.Host} in your browser");
                 block.Children.Add(get);
             }
+            if (p.Terms is { } terms)
+            {
+                block.Children.Add(U.Wrapped($"Installed under its own licence, which installing {i.Name} accepts.", "soft"));
+                var read = U.Button("Read its licence", () => UrlLauncher.Open(terms.AbsoluteUri), "outline", "sm");
+                ToolTip.SetTip(read, $"Opens {terms.Host} in your browser");
+                block.Children.Add(read);
+            }
             var box = new Border { Child = block };
             box.Classes.Add("field");
             col.Children.Add(box);

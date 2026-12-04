@@ -1376,6 +1376,10 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 			copy(q->name, sizeof(q->name), name);
 			copy(q->for_id, sizeof(q->for_id), dxr_item_id(item));
 			copy(q->info_url, sizeof(q->info_url), jstr(r, "info_url"));
+			const char *terms = jstr(r, "terms_url");
+			if (asset != NULL && terms != NULL && strncmp(terms, "https://", 8) == 0) {
+				copy(q->terms_url, sizeof(q->terms_url), terms);
+			}
 			copy(q->evidence, sizeof(q->evidence), replaceable ? rwhy : why);
 			q->met = met;
 			q->installable = asset != NULL;
@@ -1772,6 +1776,9 @@ dxr_plan_json(const struct dxr_plan *p)
 		if (q->info_url[0]) {
 			cJSON_AddStringToObject(x, "info_url", q->info_url);
 		}
+		if (q->terms_url[0]) {
+			cJSON_AddStringToObject(x, "terms_url", q->terms_url);
+		}
 		cJSON_AddItemToArray(pre, x);
 	}
 	char *s = cJSON_PrintUnformatted(o);
@@ -1814,6 +1821,10 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 		const struct dxr_prereq *q = &p->prereqs[i];
 		if (q->action == DXR_PRE_UPDATE && q->notice[0]) {
 			(void)fprintf(out, "Before %s is updated: %s\n", q->name, q->notice);
+		}
+		if ((q->action == DXR_PRE_INSTALL || q->action == DXR_PRE_UPDATE) && q->terms_url[0]) {
+			(void)fprintf(out, "%s is installed under its own licence, which installing it accepts: %s\n",
+			              q->name, q->terms_url);
 		}
 		if (q->action == DXR_PRE_KEEP) {
 			(void)fprintf(
@@ -1991,6 +2002,9 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				}
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
+				}
+				if (q->terms_url[0]) {
+					cJSON_AddStringToObject(e, "terms_url", q->terms_url);
 				}
 				cJSON_AddItemToArray(pre, e);
 			}

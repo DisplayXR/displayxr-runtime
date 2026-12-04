@@ -1168,7 +1168,12 @@ V2_ITEMS = {
                 "asset_source": {"org": "LeiaInc", "repo": "NeurD-Runtime",
                                  "asset_re": r"NeurD-Runtime-[0-9][^/]*-leia-win64\.exe",
                                  "args": ["/S"],
-                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"},
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+                                 # Its licence, published on the same release: becomes the
+                                 # entry's `terms_url`, so the terms shown are those of the
+                                 # build that is installed. The installer is run with /S,
+                                 # which skips its own licence page.
+                                 "terms_re": r"EULA\.txt"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                      "value": "Version", "min": "0.4.6",
@@ -1421,6 +1426,15 @@ def resolve_external_assets(verifier, download_dir):
                 warn(f"{name}: {asset['name']} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
                 continue
             info(f"{name}: {asset['name']} {size} bytes sha256={sha} signer={signer!r}")
+            terms = None
+            if src.get("terms_re"):
+                trx = re.compile(src["terms_re"])
+                terms = next((a["browser_download_url"] for a in rel.get("assets", [])
+                              if trx.fullmatch(a.get("name", ""))
+                              and str(a.get("browser_download_url", "")).startswith("https://")), None)
+                if terms is None:
+                    warn(f"{name}: {where}@{rel.get('tag_name')} has no licence matching {src['terms_re']}; "
+                         "listed with no terms_url")
             out[name] = {
                 "version": version,
                 "file": asset["name"],
@@ -1432,6 +1446,8 @@ def resolve_external_assets(verifier, download_dir):
                 "args": list(src["args"]),
                 "registry_version": src["registry_version"],
             }
+            if terms:
+                out[name]["terms_url"] = terms
     return out
 
 
@@ -1508,6 +1524,8 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             win = (external_assets or {}).get(ext["name"])
             if win:
                 ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
+                if win.get("terms_url"):
+                    ext["terms_url"] = win["terms_url"]  # the licence of that build
                 if "replace" in ext and not replace_enabled(gate, win["version"]):
                     ext.pop("replace")  # switched off, or the asset predates the build it waits for
                 for group in (ext.get("replace") or {}).get("when", []):
@@ -1766,6 +1784,9 @@ def validate_v2(cat, forbidden_sha256=None):
             elif kind == "external":
                 problems += _detect_problems(f"{where} requires {req.get('name')!r} detect", req.get("detect"))
                 problems += _replace_problems(f"{where} requires {req.get('name')!r}", req)
+                for key in ("info_url", "terms_url"):
+                    if key in req and not str(req[key]).startswith("https://"):
+                        problems.append(f"{where} requires {req.get('name')!r}: {key} must be an https URL")
                 for platform, ext in (req.get("asset") or {}).items():
                     sha = str((ext or {}).get("sha256", "")).lower()
                     if sha in forbidden:
