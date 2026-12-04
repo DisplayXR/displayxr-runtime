@@ -543,6 +543,19 @@ typedef void (*ipc_server_stereo_camera_indicator_fn)(void *ctx);
 void
 ipc_server_stereo_camera_set_indicator_provider(ipc_server_stereo_camera_indicator_fn fn, void *ctx);
 
+/*!
+ * Spec v9 §5.10: one GPU-delivery period's frame counters (from "GPU delivery
+ * on" to "off") — what the camera's "GPU delivery off" WARN summary reports.
+ * The stream counters include streams released before the period ended.
+ */
+struct ipc_server_stereo_camera_gpu_totals
+{
+	uint64_t periods; //!< GPU-delivery periods started (the others count the latest)
+	uint64_t taken, given_back, not_taken;
+	uint64_t acquired, limit_refused, fence_deferred, reclaimed, fence_timeouts;
+	uint64_t cpu_served, refine_reads, cpu_read_failed; //!< CPU reads of CPU-mappable GPU frames
+};
+
 struct ipc_server_stereo_camera_status
 {
 	uint32_t camera_count;
@@ -565,6 +578,8 @@ struct ipc_server_stereo_camera_status
 	uint64_t frame_rectifies;
 	uint64_t refine_measures;
 	uint64_t refine_worker_remaps;
+	//! Spec v9 §5.10: each camera's current (or last) GPU-delivery period, summed over the cameras.
+	struct ipc_server_stereo_camera_gpu_totals gpu;
 };
 
 //! false = no manager (service still starting).

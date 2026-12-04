@@ -4714,3 +4714,67 @@ TEST_CASE("spec v9 #24: the refinement in GPU delivery — fitted from mapped fr
 		CHECK(scm_gpu_buffer_refs() == 0);
 	}
 }
+
+TEST_CASE("spec v9: the GPU-delivery-off summary counts the streams already destroyed, per period",
+          "[stereo_camera_manager][v9]")
+{
+	auto totals = [] {
+		ipc_server_stereo_camera_status st{};
+		REQUIRE(ipc_server_stereo_camera_get_status(&st));
+		return st.gpu;
+	};
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	CHECK(totals().periods == 0);
+
+	// Period 1: 5 frames acquired and released, one acquire refused at maxHeld (2),
+	// one frame still held when the stream is destroyed (reclaimed).
+	const uint64_t id = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(id != 0);
+	GpuFrame a, b, c;
+	for (int i = 0; i < 4; i++) {
+		REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
+		REQUIRE(scm_c_gpu_release(f, 0, id, a.fi.frame_index, -1) == XRT_SUCCESS);
+	}
+	REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
+	CHECK(gacquire(f, 0, id, &c, 100) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	REQUIRE(scm_c_gpu_release(f, 0, id, b.fi.frame_index, -1) == XRT_SUCCESS);
+	CHECK(gstats().delivery == 1);
+	const scm_gpu_stats s0 = gstats();
+	// The stream goes first; the source closes after it (no linger) and the camera
+	// leaves GPU delivery with no stream in use — the summary must still count it.
+	REQUIRE(scm_c_stream_destroy(f, 0, id) == XRT_SUCCESS);
+	REQUIRE(wait_until([&] { return gstats().closes > s0.closes; }));
+	CHECK(gstats().out == 0);
+	ipc_server_stereo_camera_gpu_totals t = totals();
+	CHECK(t.periods == 1);
+	CHECK(t.acquired == 6);
+	CHECK(t.limit_refused == 1);
+	CHECK(t.reclaimed == 1);
+	CHECK(t.fence_timeouts == 0);
+	CHECK(t.taken >= 6);
+	CHECK(t.given_back == t.taken);
+
+	// Period 2 starts from zero: only what this period's stream does.
+	const uint64_t id2 = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(id2 != 0);
+	REQUIRE(gacquire(f, 0, id2, &a) == XRT_SUCCESS);
+	REQUIRE(scm_c_gpu_release(f, 0, id2, a.fi.frame_index, -1) == XRT_SUCCESS);
+	t = totals();
+	CHECK(t.periods == 2);
+	CHECK(t.acquired == 1);
+	CHECK(t.limit_refused == 0);
+	CHECK(t.reclaimed == 0);
+	const scm_gpu_stats s1 = gstats();
+	REQUIRE(scm_c_stream_destroy(f, 0, id2) == XRT_SUCCESS);
+	REQUIRE(wait_until([&] { return gstats().closes > s1.closes; }));
+	t = totals();
+	CHECK(t.periods == 2);
+	CHECK(t.acquired == 1);
+	CHECK(t.given_back == t.taken);
+	scm_destroy(f);
+	CHECK(scm_gpu_buffer_refs() == 0);
+}
