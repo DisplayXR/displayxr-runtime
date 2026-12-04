@@ -290,6 +290,20 @@ struct ipc_client_state
 	uint64_t stereo_camera_owner;
 
 	/*!
+	 * XR_DXR_stereo_camera v9 (§5.10): what the last GPU-frame reply handed the
+	 * generated dispatch to send — the manager's own buffer references and
+	 * acquire-fence dups. The dispatch sends a handler's out handles after it
+	 * returns (manager lock released) and has no post-send hook, so they are
+	 * kept until that reply is on the wire: released by the next GPU-frame call
+	 * on this connection (strictly request/reply, so the reply went out), or at
+	 * teardown. Count-based, so a zeroed client state is empty.
+	 */
+	void *stereo_camera_sent_buffers[2];
+	uint32_t stereo_camera_sent_buffer_count;
+	int stereo_camera_sent_fences[2];
+	uint32_t stereo_camera_sent_fence_count;
+
+	/*!
 	 * ADR-061: the session opted out of app share (XrSessionShareabilityDXR
 	 * shareable = XR_FALSE, xrt_session_info::app_share_not_shareable). Set at
 	 * session create; the camera manager never lists such a session.

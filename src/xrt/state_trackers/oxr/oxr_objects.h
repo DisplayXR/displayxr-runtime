@@ -5304,6 +5304,10 @@ struct oxr_stereo_camera_stream_dxr
 	uint64_t id;        //!< service-side stream id
 	uint64_t camera_id; //!< service-side camera id
 	bool started;
+	//! Spec v9: created with transport AHARDWAREBUFFER.
+	bool asked_hwbuf;
+	//! Spec v9: what the last start got, learnt on the first acquire: 0 unknown, 1 granted, 2 shared memory.
+	uint8_t hwbuf_state;
 };
 
 //! R3: drain the service's queued camera events into the instance queue (xrPollEvent).

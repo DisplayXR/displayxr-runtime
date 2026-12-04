@@ -110,23 +110,20 @@
  * numbers) until the online refinement below folds a vertical correction in —
  * from then on the ordinary LUT path with the corrected geometry.
  *
- * Transports — R1 implements SHARED_MEMORY only. The GPU transports are
- * designed to reuse this ring's state machine unchanged, only the slot storage
- * differs:
+ * Transports — SHARED_MEMORY is the ring above. Spec v9 §5.10 (stage 1,
+ * Android, behind the DXR_STEREO_CAMERA_GPU_BUFFERS / debug.dxr.scam_gpu_buffers
+ * kill switch, default off) adds AHARDWAREBUFFER: the plug-in's own camera
+ * buffers (§9c take_gpu_frame) are passed through untouched — no copy, no
+ * ring. A granted stream has no section, only the wake handle; each buffer
+ * crosses the socket once per stream per buffer set, every frame carries the
+ * source's acquire fences, and the app gives the frame back explicitly with a
+ * release fence that the reclaim thread waits on before the buffer returns to
+ * the plug-in (release_gpu_frame). See the "GPU-buffer delivery" section below
+ * for the grant / fallback rules, the budget and reclaim.
  *  - D3D11_TEXTURE (Windows): TODO(L1/B1). Three D3D11 textures on the
- *    service's lift/weave device created SHARED_NTHANDLE|SHARED_KEYEDMUTEX-free
- *    with one ID3D11Fence; the publish step becomes an UpdateSubresource into
- *    the free slot + Signal(fence, seq); acquire returns (slot, fence value);
- *    the NT handles + fence are handed out on the first acquire and on
- *    reallocation, the XR_DXR_weave output-export pattern (legacy DXGI handles
- *    low-bit tagged for Low-IL callers). The browser's capture device imports
- *    them and waits on the fence instead of reading the section.
- *  - Vulkan / AHARDWAREBUFFER (Android, and desktop Linux via dma-buf): TODO(A1).
- *    Three AHardwareBuffers (or VkImages exported as dma-buf / opaque fd) per
- *    stream, sent once over the IPC socket like weave's dma-buf outputs
- *    (#1699), with a sync_file per publish instead of a fence value. NV12 per
- *    eye maps to AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420; the tablet's per-lens
- *    1280x720 NV12 pair makes this transport the default there.
+ *    service's lift/weave device with one ID3D11Fence; the publish step becomes
+ *    an UpdateSubresource into the free slot + Signal(fence, seq), handed out
+ *    like the XR_DXR_weave output export.
  *
  * @ingroup ipc_server
  */
@@ -168,10 +165,15 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 #ifdef XRT_OS_LINUX
 #include <sys/resource.h> // setpriority: the refinement worker runs niced
+#endif
+#ifdef XRT_OS_ANDROID
+#include <android/hardware_buffer.h>
+#include <sys/system_properties.h>
 #endif
 
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_enabled, "DXR_STEREO_CAMERA", true)
@@ -371,6 +373,117 @@ enum scam_still_state
 };
 
 //! Spec v8 §5.7: a stream's still (one at a time). Guarded by the manager lock.
+/*
+ * Spec v9 §5.10 (GPU-buffer frames, stage 1). See the "GPU frames" section
+ * below for the rules; these are the bounded tables it keeps.
+ */
+//! maxHeldFrames a granted stream gets (decision 4).
+#define GPU_MAX_HELD 2u
+//! Taken plug-in frames one camera can have out at once (max_frames_out is clamped to it).
+#define GPU_FRAME_RECORDS 16u
+//! Buffer sets retired for privacy whose late frames are never published, per camera.
+#define GPU_RETIRED_MAX 8u
+//! (set, buffer) pairs a stream remembers having sent (each buffer crosses the socket once).
+#define GPU_SENT_MAX 32u
+//! frameIndex values a stream was given, for "reclaimed or double release" vs "never given".
+#define GPU_GIVEN_MAX 64u
+//! Release fences waited at once (every stream's held slots are bounded; see gpu_release).
+#define GPU_FENCE_QUEUE_MAX 64u
+//! A release fence unsignalled this long = a stalled client (§5.10.4).
+#define GPU_FENCE_TIMEOUT_NS (1000ll * 1000 * 1000)
+//! The reclaim thread's poll period while fences are pending.
+#define GPU_RECLAIM_POLL_NS (2ll * 1000 * 1000)
+
+//! One frame taken from the plug-in (stereo_camera_take_gpu_frame), until its last reference goes.
+struct scam_gpu_frame
+{
+	bool used;
+	uint64_t uid; //!< manager-unique, never 0: what a stale reference is told apart by
+	void *src;    //!< the open plug-in camera it was taken from
+	struct xrt_plugin_stereo_camera_gpu_frame g; //!< as taken; its acquire fences are ours
+	uint64_t sequence;
+	int64_t time_ns;
+	bool time_is_exposure;
+	uint32_t width, height; //!< the side-by-side extent after crop + turn (the plug-in's frame)
+	uint32_t calibration_generation;
+	struct xrt_stereo_camera_capture_result res;
+	//! A stream's pending frame, a held frame, a release fence being waited: one each.
+	uint32_t refs;
+};
+
+//! A stream's reference to a taken frame (the record is reused: @ref uid tells a stale one).
+struct scam_gpu_ref
+{
+	uint32_t rec;
+	uint64_t uid;
+	uint64_t frame_index;
+};
+
+//! Per-stream GPU-buffer state (spec v9 §5.10).
+struct scam_stream_gpu
+{
+	bool asked;        //!< created with transport AHARDWAREBUFFER
+	bool granted;      //!< this start was granted (decided again at every start)
+	bool ever_granted; //!< any start was: its frames can be released (no-ops once reclaimed)
+	bool storage_gpu;  //!< its storage was allocated without a ring
+	uint32_t fallback; //!< enum xrt_stereo_camera_hwbuf_fallback of the last start
+	uint32_t max_held;
+	bool has_pending;
+	struct scam_gpu_ref pending; //!< latest-wins, one deep
+	struct scam_gpu_ref held[GPU_MAX_HELD];
+	uint32_t held_count;
+	//! Released frames whose release fence has not signalled: they count against holding.
+	uint32_t fence_count;
+	uint64_t given[GPU_GIVEN_MAX];
+	uint32_t given_next, given_count;
+	struct
+	{
+		uint64_t set, id;
+		uint32_t index;
+	} sent[GPU_SENT_MAX];
+	uint32_t sent_next, sent_count;
+	uint32_t next_index; //!< bufferIndex values: stable per buffer, never reused by this stream
+	// Counters (the 5-s INFO line).
+	uint64_t acquired, limit_refused, reclaimed, fence_timeouts;
+};
+
+//! Per-camera GPU-delivery state (spec v9 §5.10). Lock held unless noted.
+struct scam_cam_gpu
+{
+	//! Discovery (§5.10.1): fixed at registration — kill switch, platform, the
+	//! four §9c slots, caps, colour, tracking rule.
+	bool capable;
+	uint32_t caps_flags;
+	uint32_t max_out; //!< max_frames_out, clamped to GPU_FRAME_RECORDS
+	//! set_delivery(GPU) failed since the source opened: SOURCE until it reopens.
+	bool broken;
+	uint32_t delivery; //!< enum xrt_plugin_stereo_camera_delivery of the open source
+	//! The consent subject the current set serves (§5.10.7 rule 1); "" = none.
+	char subject[512];
+	//! Retire the current set before the next frame (a stalled fence, §5.10.4).
+	bool retire;
+	uint64_t cur_set; //!< the newest buffer_set seen
+	uint64_t retired[GPU_RETIRED_MAX];
+	uint32_t retired_next;
+	struct scam_gpu_frame frames[GPU_FRAME_RECORDS];
+	uint32_t out; //!< taken and not given back: never above max_out
+	uint64_t taken, returned, not_taken, sets_retired;
+	int64_t stats_ns;
+	bool size_logged;
+};
+
+//! A release fence the reclaim thread waits (§5.10.4). The fd is ours.
+struct scam_fence_wait
+{
+	bool used;
+	int fd;
+	uint64_t stream_id;
+	uint32_t cam; //!< index into mgr->cams
+	uint64_t uid; //!< the frame it holds back; 0 = given back already (closed source)
+	int64_t deadline_ns;
+	bool timed_out;
+};
+
 struct scam_still
 {
 	uint64_t request_id; //!< 0 = none
@@ -465,6 +578,7 @@ struct scam_stream
 	//! The capture state of each slot's frame (rides the acquire reply, never the ring).
 	struct xrt_stereo_camera_capture_result slot_result[U_STEREO_CAMERA_RING_SLOTS];
 	struct scam_still still;
+	struct scam_stream_gpu gpu; //!< spec v9 §5.10
 };
 
 /*!
@@ -738,6 +852,8 @@ struct scam_camera
 	//! The plug-in's generation that @ref calib was read at.
 	uint32_t calib_src_gen;
 	int64_t calib_next_check_ns;
+
+	struct scam_cam_gpu gpu; //!< spec v9 §5.10
 };
 
 //! Per-connection event queue (R3), keyed by the connection's owner token.
@@ -865,6 +981,23 @@ struct ipc_server_stereo_camera
 	struct os_cond link_cond;
 	struct scam_link *links; //!< [LINK_MAX]
 	struct scam_fake_link *fake_link;
+
+	/*
+	 * Spec v9 §5.10 GPU-buffer frames. @ref gpu_enabled = the kill switch
+	 * (DXR_STEREO_CAMERA_GPU_BUFFERS / debug.dxr.scam_gpu_buffers, read once
+	 * here) and the platform; @ref gpu the buffer / fence seams. The reclaim
+	 * thread waits release fences (never the camera thread); guarded by @ref lock.
+	 */
+	bool gpu_enabled;
+	bool gpu_switch;   //!< the kill switch alone (logged)
+	bool gpu_platform; //!< the platform has hardware buffers
+	struct ipc_server_stereo_camera_gpu_ops gpu;
+	uint64_t gpu_next_uid;
+	struct scam_fence_wait fences[GPU_FENCE_QUEUE_MAX];
+	uint32_t fence_count;
+	bool reclaim_started;
+	struct os_thread reclaim;
+	struct os_cond reclaim_cond;
 };
 
 /*!
@@ -2340,6 +2473,9 @@ src_release_frame(struct ipc_server_stereo_camera *m, const struct scam_camera *
 }
 
 static void
+gpu_return_all_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src);
+
+static void
 src_close(struct ipc_server_stereo_camera *m, const struct scam_camera *cam, void *src)
 {
 	if (cam->source == XRT_STEREO_CAMERA_SOURCE_UVC) {
@@ -2359,6 +2495,11 @@ src_close(struct ipc_server_stereo_camera *m, const struct scam_camera *cam, voi
 		link_share_close(m, (struct scam_link_src *)src); // queues SHARE_STOPPED
 		return;
 	}
+	// Spec v9 §9c: every taken GPU frame goes back BEFORE the camera closes,
+	// whatever the clients still hold (they see no-op releases).
+	os_mutex_lock(&m->lock);
+	gpu_return_all_locked(m, (struct scam_camera *)cam, src);
+	os_mutex_unlock(&m->lock);
 	m->iface->stereo_camera_close((struct xrt_plugin_stereo_camera *)src);
 }
 
@@ -3297,6 +3438,22 @@ stream_allocate_locked(struct scam_stream *s, const struct scam_camera *cam)
 	}
 	s->width = 2 * s->eye_w;
 	s->height = s->eye_h;
+	if (s->gpu.granted) {
+		// Spec v9 §5.10.1 point 4: a granted stream has a wake handle and no section.
+		memset(&s->layout, 0, sizeof(s->layout));
+		s->slot_stride = 0;
+		s->section_size = 0;
+		s->section = XRT_SHMEM_HANDLE_INVALID;
+		s->section_ro = XRT_SHMEM_HANDLE_INVALID;
+		if (!wake_create(&s->wake)) {
+			return XRT_ERROR_ALLOCATION;
+		}
+		u_stereo_camera_ring_init(&s->ring);
+		s->gpu.storage_gpu = true;
+		s->allocated = true;
+		return XRT_SUCCESS;
+	}
+	s->gpu.storage_gpu = false;
 	if (!u_stereo_camera_layout(s->req.format, s->width, s->height, &s->layout)) {
 		return XRT_ERROR_ALLOCATION;
 	}
@@ -3568,17 +3725,13 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
  * it). That stream publishes the slot as is, with no copy; if it no longer
  * takes the frame (stopped, hidden meanwhile) the write is aborted. -1 = none.
  */
-static void
-publish_locked(struct ipc_server_stereo_camera *m,
-               struct scam_camera *cam,
-               const struct xrt_plugin_stereo_camera_frame *f,
-               const struct xrt_plugin_stereo_camera_frame *rf,
-               const struct xrt_stereo_camera_capture_result *res,
-               int64_t now,
-               int32_t direct_stream,
-               int32_t direct_slot)
+static bool
+frame_arrived_locked(struct ipc_server_stereo_camera *m,
+                     struct scam_camera *cam,
+                     const struct xrt_plugin_stereo_camera_frame *f,
+                     int64_t now)
 {
-	bool direct_published = false;
+	(void)m;
 	if (cam->last_frame_ns > 0) {
 		double dt = (double)(now - cam->last_frame_ns) * 1e-9;
 		if (dt > 0.0) {
@@ -3624,17 +3777,39 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			    (unsigned long long)cam->camera_id, f->width, f->height, 2 * cam->info.eye_width,
 			    cam->info.eye_height);
 		}
+		return false;
+	}
+	return true;
+}
+
+/*!
+ * Fan a source frame out to every started ring stream of @p cam (a granted
+ * GPU-buffer stream takes GPU frames only, gpu_frame_locked).
+ */
+static void
+publish_locked(struct ipc_server_stereo_camera *m,
+               struct scam_camera *cam,
+               const struct xrt_plugin_stereo_camera_frame *f,
+               const struct xrt_plugin_stereo_camera_frame *rf,
+               const struct xrt_stereo_camera_capture_result *res,
+               int64_t now,
+               int32_t direct_stream,
+               int32_t direct_slot)
+{
+	bool direct_published = false;
+	if (!frame_arrived_locked(m, cam, f, now)) {
 		if (direct_stream >= 0) {
 			u_stereo_camera_ring_abort_write(&m->streams[direct_stream].ring);
 		}
 		return;
 	}
+	const uint32_t few = f->width / 2, feh = f->height;
 	cam->rstat.frames++;
 
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		struct scam_stream *s = &m->streams[i];
-		if (!s->used || !s->started || !s->allocated || s->camera != cam->index) {
-			continue;
+		if (!s->used || !s->started || !s->allocated || s->camera != cam->index || s->gpu.granted) {
+			continue; // a granted stream takes GPU frames only (gpu_frame_locked)
 		}
 		// Spec §7.2: nothing while the OS session is locked / switched away,
 		// and nothing to a window-bearing client with no visible window. The
@@ -4472,6 +4647,998 @@ camera_calib_refresh_locked(struct ipc_server_stereo_camera *m, struct scam_came
 	}
 }
 
+/*
+ *
+ * GPU frames (XR_DXR_stereo_camera spec v9 §5.10, stage 1).
+ *
+ * A stream created with transport AHARDWAREBUFFER is granted hardware buffers
+ * at its start, or falls back to the ring (gpu_decide_locked; the reasons are
+ * §5.10.1's). A granted stream gets the plug-in's own per-eye buffers by
+ * reference: the camera thread takes each GPU frame (§9c take_gpu_frame) only
+ * when some granted stream's rate admits it and the camera's budget has room,
+ * fans it out latest-wins one deep (scam_stream_gpu::pending), and an acquire
+ * moves it to the stream's held list. A frame goes back to the plug-in
+ * (release_gpu_frame) when its last reference does: released without a fence,
+ * a release fence that signalled (the reclaim thread, never the camera
+ * thread), a reclaim (stop / end / destroy / withhold / disconnect), or the
+ * source closing (every frame is given back before stereo_camera_close).
+ *
+ * Budget (§5.10.3): a grant fits when Σ over granted streams of
+ * (maxHeld + 1) + 1 + frames held back by a stalled fence of a stream that
+ * is gone <= max_frames_out; a stream acquires only while held + fence-pending
+ * < maxHeld; and the camera thread never takes a frame when max_frames_out are
+ * out. So no client can drain the source.
+ *
+ * Privacy (§5.10.7): GPU delivery runs only while every started stream of the
+ * camera is granted, of ONE consent subject, and not withheld. Otherwise the
+ * camera thread asks set_delivery(CPU, NEW_BUFFER_SET) (others still use the
+ * camera) or, with nobody left, the source closes at once (no linger). A
+ * change of subject or a stalled fence retires the set (NEW_BUFFER_SET); a
+ * frame of a retired set is never published.
+ *
+ * Stage 1 treats CPU-mappable buffers like GPU-only ones (no CPU stream is
+ * served from them): a shared-memory start on a camera in GPU delivery ends
+ * its granted streams with TRANSPORT_LOST and the source goes back to CPU
+ * delivery. A shared-memory stream is never ended by this path.
+ *
+ */
+
+bool
+ipc_server_stereo_camera_gpu_eligible(bool enabled,
+                                      bool platform,
+                                      bool has_slots,
+                                      uint32_t cam_flags,
+                                      uint32_t gpu_flags,
+                                      uint32_t max_frames_out,
+                                      uint32_t max_held)
+{
+	if (!enabled || !platform || !has_slots || (gpu_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS) == 0) {
+		return false;
+	}
+	// One grant must fit: maxHeld + 1 newest-not-acquired + 1 on the camera thread.
+	if (max_frames_out < max_held + 2u) {
+		return false;
+	}
+	// v9: NV12 only — a MONOCHROME camera does not offer it.
+	if ((cam_flags & XRT_PLUGIN_STEREO_CAMERA_MONOCHROME) != 0) {
+		return false;
+	}
+	// A tracking-shared camera only with its tracking feed kept (stage 4).
+	if ((cam_flags & XRT_PLUGIN_STEREO_CAMERA_SHARED_WITH_EYE_TRACKING) != 0 &&
+	    (gpu_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_KEEPS_TRACKING) == 0) {
+		return false;
+	}
+	return true;
+}
+
+static const char *
+gpu_fallback_str(uint32_t r)
+{
+	switch (r) {
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE: return "NONE";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED: return "DISABLED";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE: return "SOURCE";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT: return "OUTPUT";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET: return "BUDGET";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT: return "OTHER_CLIENT";
+	case XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER: return "CPU_CONSUMER";
+	default: return "?";
+	}
+}
+
+static void
+gpu_fence_close(struct ipc_server_stereo_camera *m, int fd)
+{
+	if (fd >= 0 && m->gpu.fence_close != NULL) {
+		m->gpu.fence_close(m->gpu.ctx, fd);
+	}
+}
+
+static struct scam_gpu_frame *
+gpu_rec_locked(struct scam_camera *cam, const struct scam_gpu_ref *r)
+{
+	if (r->rec >= GPU_FRAME_RECORDS) {
+		return NULL;
+	}
+	struct scam_gpu_frame *g = &cam->gpu.frames[r->rec];
+	return (g->used && g->uid == r->uid) ? g : NULL;
+}
+
+/*!
+ * Give frame @p g back to the plug-in (its last reference went, or the source
+ * is closing). The plug-in's release never blocks (§9c); its acquire fences
+ * are ours and closed here.
+ */
+static void
+gpu_return_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, struct scam_gpu_frame *g)
+{
+	m->iface->stereo_camera_release_gpu_frame((struct xrt_plugin_stereo_camera *)g->src, g->g.token);
+	for (int e = 0; e < 2; e++) {
+		gpu_fence_close(m, g->g.acquire_fence[e]);
+	}
+	memset(g, 0, sizeof(*g));
+	if (cam->gpu.out > 0) {
+		cam->gpu.out--;
+	}
+	cam->gpu.returned++;
+}
+
+static void
+gpu_unref_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, struct scam_gpu_frame *g)
+{
+	if (g == NULL) {
+		return;
+	}
+	if (g->refs > 0) {
+		g->refs--;
+	}
+	if (g->refs == 0) {
+		gpu_return_locked(m, cam, g);
+	}
+}
+
+static bool
+gpu_set_retired(const struct scam_camera *cam, uint64_t set)
+{
+	for (uint32_t i = 0; i < GPU_RETIRED_MAX; i++) {
+		if (cam->gpu.retired[i] != 0 && cam->gpu.retired[i] == set) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Record @p cam's current set as retired: none of its later frames is published.
+static void
+gpu_retire_current_locked(struct scam_camera *cam, const char *why)
+{
+	if (cam->gpu.cur_set != 0 && !gpu_set_retired(cam, cam->gpu.cur_set)) {
+		cam->gpu.retired[cam->gpu.retired_next] = cam->gpu.cur_set;
+		cam->gpu.retired_next = (cam->gpu.retired_next + 1u) % GPU_RETIRED_MAX;
+	}
+	cam->gpu.sets_retired++;
+	U_LOG_W("stereo camera %llu: GPU buffer set %llu retired (%s)", (unsigned long long)cam->camera_id,
+	        (unsigned long long)cam->gpu.cur_set, why);
+}
+
+/*!
+ * Reclaim (§5.10.3): every frame @p s holds or has pending goes back, at once
+ * (a frame held back by a release fence already given stays with its fence).
+ * Its later releases of them are no-op successes.
+ */
+static void
+gpu_reclaim_stream_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, struct scam_stream *s)
+{
+	uint32_t n = 0;
+	if (s->gpu.has_pending) {
+		gpu_unref_locked(m, cam, gpu_rec_locked(cam, &s->gpu.pending));
+		s->gpu.has_pending = false;
+	}
+	for (uint32_t i = 0; i < s->gpu.held_count; i++) {
+		struct scam_gpu_frame *g = gpu_rec_locked(cam, &s->gpu.held[i]);
+		if (g != NULL) {
+			gpu_unref_locked(m, cam, g);
+			n++;
+		}
+	}
+	s->gpu.held_count = 0;
+	s->gpu.reclaimed += n;
+}
+
+/*!
+ * The source is closing: give back every frame of @p src (§9c: before
+ * stereo_camera_close, whatever the clients do). Streams' references and
+ * pending fences lose their frame; a client's later release is a no-op.
+ */
+static void
+gpu_return_all_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src)
+{
+	if (cam->source != XRT_STEREO_CAMERA_SOURCE_PLUGIN || cam->gpu.out == 0) {
+		cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+		cam->gpu.subject[0] = '\0';
+		return;
+	}
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		struct scam_stream *s = &m->streams[i];
+		if (s->used && s->camera == cam->index) {
+			gpu_reclaim_stream_locked(m, cam, s);
+		}
+	}
+	for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
+		struct scam_fence_wait *w = &m->fences[i];
+		if (w->used && w->cam == cam->index) {
+			w->uid = 0; // its fd is still waited (and closed) by the reclaim thread
+		}
+	}
+	for (uint32_t i = 0; i < GPU_FRAME_RECORDS; i++) {
+		struct scam_gpu_frame *g = &cam->gpu.frames[i];
+		if (g->used && g->src == src) {
+			gpu_return_locked(m, cam, g);
+		}
+	}
+	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+	cam->gpu.subject[0] = '\0';
+}
+
+//! A granted, started stream whose frames are withheld (§7.2) right now.
+static bool
+gpu_stream_live_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, int64_t now)
+{
+	return s->used && s->started && !s->ended && s->gpu.granted &&
+	       !(m->locked || !m->sharing_enabled || !client_visible_locked(m, s, now));
+}
+
+/*!
+ * Withhold sweep: a granted stream whose frames are withheld loses what it
+ * holds at once (§5.10.3 reclaim on withhold) and, as for ring streams, the
+ * controls. Then: should the camera run GPU delivery, and for whom?
+ */
+static bool
+gpu_want_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now, const char **out_subject)
+{
+	uint32_t cpu = 0, live = 0;
+	const char *subject = NULL;
+	bool mixed = false;
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		struct scam_stream *s = &m->streams[i];
+		if (!s->used || !s->started || s->ended || s->camera != cam->index) {
+			continue;
+		}
+		if (!s->gpu.granted) {
+			cpu++;
+			continue;
+		}
+		if (!gpu_stream_live_locked(m, s, now)) {
+			if (s->gpu.held_count > 0 || s->gpu.has_pending) {
+				gpu_reclaim_stream_locked(m, cam, s);
+			}
+			controls_lose_locked(cam, s, "frames withheld");
+			continue;
+		}
+		if (subject != NULL && strcmp(subject, s->exe) != 0) {
+			mixed = true; // never: a second subject falls back OTHER_CLIENT
+		}
+		subject = s->exe;
+		live++;
+	}
+	*out_subject = subject;
+	return live > 0 && cpu == 0 && !mixed && !cam->gpu.broken;
+}
+
+//! set_delivery with the manager lock released (a reconfigure, like set_mode). Returns with it held.
+static xrt_result_t
+gpu_set_delivery_locked(struct ipc_server_stereo_camera *m, void *src, uint32_t delivery, uint32_t flags)
+{
+	os_mutex_unlock(&m->lock);
+	xrt_result_t xret =
+	    m->iface->stereo_camera_set_delivery((struct xrt_plugin_stereo_camera *)src, delivery, flags);
+	os_mutex_lock(&m->lock);
+	return xret;
+}
+
+static void
+gpu_end_granted_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, const char *why)
+{
+	uint32_t ended = 0;
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		struct scam_stream *s = &m->streams[i];
+		if (s->used && s->started && !s->ended && s->camera == cam->index && s->gpu.granted) {
+			stream_end_locked(m, s, XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
+			ended++;
+		}
+	}
+	if (ended > 0) {
+		U_LOG_W("stereo camera %llu: %s — %u GPU-buffer stream(s) ended TRANSPORT_LOST",
+		        (unsigned long long)cam->camera_id, why, ended);
+	}
+}
+
+/*!
+ * Camera thread, between two waits (the §9c rule for set_delivery): bring the
+ * source's delivery to what the started streams need. Lock held; it is
+ * released around the plug-in call.
+ */
+static void
+gpu_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src)
+{
+	if (!cam->gpu.capable || cam->source != XRT_STEREO_CAMERA_SOURCE_PLUGIN) {
+		return;
+	}
+	const char *subject = NULL;
+	const bool want = gpu_want_locked(m, cam, os_monotonic_get_ns(), &subject);
+	char subj[sizeof(cam->gpu.subject)];
+	snprintf(subj, sizeof(subj), "%s", subject != NULL ? subject : "");
+
+	if (cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+		if (!want) {
+			// Rule 2: the set's client lost access (or a CPU consumer arrived):
+			// stop writing its set before any later frame. A source nobody uses
+			// closes at once instead (stream_stop_locked: no linger).
+			if (cam->started_count == 0) {
+				return;
+			}
+			gpu_retire_current_locked(cam, "its client's GPU streams stopped, were withheld or ended");
+			const xrt_result_t xret =
+			    gpu_set_delivery_locked(m, src, XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU,
+			                            XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET);
+			if (xret != XRT_SUCCESS) {
+				// The set could not be retired: close the source (it is reopened
+				// in CPU delivery; the CPU streams see one reopen gap, never an end).
+				U_LOG_W("stereo camera %llu: set_delivery(CPU) failed (%d) — reopening the source",
+				        (unsigned long long)cam->camera_id, (int)xret);
+				cam->gpu.broken = true;
+				cam->retry_after_ns = 0;
+				camera_v8_source_closed_locked(m, cam);
+				cam->src = NULL;
+				os_mutex_unlock(&m->lock);
+				src_close(m, cam, src);
+				os_mutex_lock(&m->lock);
+				return;
+			}
+			cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+			cam->gpu.subject[0] = '\0';
+			return;
+		}
+		if (cam->gpu.retire || strcmp(cam->gpu.subject, subj) != 0) {
+			gpu_retire_current_locked(cam, cam->gpu.retire ? "a release fence stalled"
+			                                               : "the camera's GPU streams changed client");
+			const xrt_result_t xret =
+			    gpu_set_delivery_locked(m, src, XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU,
+			                            XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET);
+			if (xret != XRT_SUCCESS) {
+				cam->gpu.broken = true;
+				gpu_end_granted_locked(m, cam, "the source could not retire its buffer set");
+				return; // the next pass moves it to CPU delivery
+			}
+			cam->gpu.retire = false;
+			snprintf(cam->gpu.subject, sizeof(cam->gpu.subject), "%s", subj);
+		}
+		return;
+	}
+	if (!want) {
+		return;
+	}
+	const xrt_result_t xret = gpu_set_delivery_locked(m, src, XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU, 0);
+	if (xret != XRT_SUCCESS) {
+		cam->gpu.broken = true;
+		gpu_end_granted_locked(m, cam, "the source refused GPU delivery");
+		return;
+	}
+	U_LOG_W("stereo camera %llu: GPU delivery on (one client's buffer set)", (unsigned long long)cam->camera_id);
+	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU;
+	cam->gpu.retire = false;
+	snprintf(cam->gpu.subject, sizeof(cam->gpu.subject), "%s", subj);
+}
+
+/*!
+ * The per-stream crop of a GPU frame (§5.10.2): the stream's centred rows of
+ * the published eye (@p few x @p feh, after the turn), mapped back into
+ * @p r (the plug-in's eye rect, before the turn) for turn @p rot.
+ */
+static void
+gpu_crop_rect(const uint32_t r[4], uint32_t rot, uint32_t y0, uint32_t rows, int32_t out[4])
+{
+	const int32_t x = (int32_t)r[0], y = (int32_t)r[1], w = (int32_t)r[2], h = (int32_t)r[3];
+	const int32_t a = (int32_t)y0, n = (int32_t)rows;
+	switch (rot) {
+	case 90: out[0] = x + a, out[1] = y, out[2] = n, out[3] = h; break;
+	case 180: out[0] = x, out[1] = y + h - a - n, out[2] = w, out[3] = n; break;
+	case 270: out[0] = x + w - a - n, out[1] = y, out[2] = n, out[3] = h; break;
+	default: out[0] = x, out[1] = y + a, out[2] = w, out[3] = n; break;
+	}
+}
+
+//! Does @p s take a GPU frame of @p few x @p feh per eye stamped @p t_ns? Changes nothing.
+static bool
+gpu_would_take_locked(struct ipc_server_stereo_camera *m,
+                      struct scam_camera *cam,
+                      struct scam_stream *s,
+                      uint32_t few,
+                      uint32_t feh,
+                      int64_t t_ns,
+                      int64_t now)
+{
+	uint32_t y0 = 0, rows = 0;
+	return s->camera == cam->index && gpu_stream_live_locked(m, s, now) &&
+	       u_stereo_camera_fit_rows(few, feh, s->eye_w, s->eye_h, &y0, &rows) &&
+	       u_stereo_camera_decimator_would_accept(&s->dec, t_ns);
+}
+
+static void
+gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now)
+{
+	if (now - cam->gpu.stats_ns < STATS_LOG_NS) {
+		return;
+	}
+	cam->gpu.stats_ns = now;
+	uint64_t held = 0, refused = 0, reclaimed = 0, timeouts = 0, acquired = 0;
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		const struct scam_stream *s = &m->streams[i];
+		if (s->used && s->camera == cam->index && s->gpu.ever_granted) {
+			held += s->gpu.held_count + s->gpu.fence_count;
+			refused += s->gpu.limit_refused;
+			reclaimed += s->gpu.reclaimed;
+			timeouts += s->gpu.fence_timeouts;
+			acquired += s->gpu.acquired;
+		}
+	}
+	U_LOG_I(
+	    "stereo camera %llu: GPU frames — %u out of %u, %llu taken, %llu given back, %llu not taken; streams: "
+	    "%llu held now, %llu acquired, %llu limit-refused, %llu reclaimed, %llu fence-timeout",
+	    (unsigned long long)cam->camera_id, cam->gpu.out, cam->gpu.max_out, (unsigned long long)cam->gpu.taken,
+	    (unsigned long long)cam->gpu.returned, (unsigned long long)cam->gpu.not_taken, (unsigned long long)held,
+	    (unsigned long long)acquired, (unsigned long long)refused, (unsigned long long)reclaimed,
+	    (unsigned long long)timeouts);
+}
+
+static bool
+frame_arrived_locked(struct ipc_server_stereo_camera *m,
+                     struct scam_camera *cam,
+                     const struct xrt_plugin_stereo_camera_frame *f,
+                     int64_t now);
+
+/*!
+ * Camera thread: a WAIT_OK frame of format GPU_PAIR. Take it only if a
+ * granted stream's rate admits it, its set is not retired and the budget has
+ * room; fan it out; then end the wait cycle (release_frame). Lock held; it is
+ * released around take_gpu_frame.
+ */
+static void
+gpu_frame_locked(struct ipc_server_stereo_camera *m,
+                 struct scam_camera *cam,
+                 void *src,
+                 const struct xrt_plugin_stereo_camera_frame *f,
+                 const struct xrt_stereo_camera_capture_result *res,
+                 int64_t now)
+{
+	const bool listed = frame_arrived_locked(m, cam, f, now);
+	const uint32_t few = f->width / 2, feh = f->height;
+	bool takers = false;
+	if (listed && cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+		for (uint32_t i = 0; i < MAX_STREAMS && !takers; i++) {
+			takers = gpu_would_take_locked(m, cam, &m->streams[i], few, feh, f->time_ns, now);
+		}
+	}
+	int32_t slot = -1;
+	if (takers && cam->gpu.out < cam->gpu.max_out) {
+		for (uint32_t i = 0; i < GPU_FRAME_RECORDS && slot < 0; i++) {
+			if (!cam->gpu.frames[i].used) {
+				slot = (int32_t)i;
+			}
+		}
+	}
+	if (slot < 0) {
+		cam->gpu.not_taken++;
+		src_release_frame(m, cam, src); // not taken: it goes back to the source now
+		gpu_stats_log_locked(m, cam, now);
+		return;
+	}
+	struct xrt_plugin_stereo_camera_gpu_frame g;
+	memset(&g, 0, sizeof(g));
+	g.struct_size = (uint32_t)sizeof(g);
+	g.acquire_fence[0] = g.acquire_fence[1] = -1;
+	os_mutex_unlock(&m->lock);
+	const xrt_result_t xret = m->iface->stereo_camera_take_gpu_frame((struct xrt_plugin_stereo_camera *)src, &g);
+	os_mutex_lock(&m->lock);
+	if (xret != XRT_SUCCESS) {
+		cam->gpu.not_taken++;
+		src_release_frame(m, cam, src);
+		return;
+	}
+	struct scam_gpu_frame *rec = &cam->gpu.frames[slot];
+	memset(rec, 0, sizeof(*rec));
+	rec->used = true;
+	rec->uid = ++m->gpu_next_uid;
+	rec->src = src;
+	rec->g = g;
+	rec->sequence = f->sequence;
+	rec->time_ns = f->time_ns;
+	rec->time_is_exposure = f->time_is_exposure;
+	rec->width = f->width;
+	rec->height = f->height;
+	rec->calibration_generation = cam->calibration_generation;
+	rec->res = res != NULL ? *res : (struct xrt_stereo_camera_capture_result){0};
+	cam->gpu.out++;
+	cam->gpu.taken++;
+	src_release_frame(m, cam, src); // the wait cycle ends; the frame stays ours (§9c)
+
+	// The eyes as the plug-in describes them must be the published eye (after the turn).
+	const uint32_t rot = g.eye_rotation;
+	const bool turned = rot == 90 || rot == 270;
+	bool shape_ok = (rot == 0 || rot == 90 || rot == 180 || rot == 270);
+	for (int e = 0; e < 2 && shape_ok; e++) {
+		const uint32_t pw = turned ? g.eye_rect[e][3] : g.eye_rect[e][2];
+		const uint32_t ph = turned ? g.eye_rect[e][2] : g.eye_rect[e][3];
+		shape_ok = pw == few && ph == feh && g.buffer[e] != NULL && g.buffer_id[e] != 0;
+	}
+	shape_ok = shape_ok && g.buffer_set != 0;
+	if (!shape_ok && !cam->gpu.size_logged) {
+		cam->gpu.size_logged = true; // once per camera: never a per-frame WARN
+		U_LOG_W(
+		    "stereo camera %llu: a GPU frame's eye rects / turn / buffers do not describe its %ux%u extent — "
+		    "dropped (logged once)",
+		    (unsigned long long)cam->camera_id, f->width, f->height);
+	}
+	if (shape_ok && g.buffer_set != cam->gpu.cur_set) {
+		cam->gpu.cur_set = g.buffer_set;
+	}
+	// §5.10.7 rule 2: a capture of a retired set that landed late is never published.
+	const bool publish = shape_ok && cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU &&
+	                     !gpu_set_retired(cam, g.buffer_set);
+	for (uint32_t i = 0; i < MAX_STREAMS && publish; i++) {
+		struct scam_stream *s = &m->streams[i];
+		if (!gpu_would_take_locked(m, cam, s, few, feh, f->time_ns, now) ||
+		    strcmp(s->exe, cam->gpu.subject) != 0 || !u_stereo_camera_decimator_accept(&s->dec, f->time_ns)) {
+			continue;
+		}
+		if (s->gpu.has_pending) {
+			gpu_unref_locked(m, cam, gpu_rec_locked(cam, &s->gpu.pending)); // latest wins
+		}
+		s->gpu.pending.rec = (uint32_t)slot;
+		s->gpu.pending.uid = rec->uid;
+		s->gpu.pending.frame_index = rec->sequence;
+		s->gpu.has_pending = true;
+		rec->refs++;
+		const int64_t pub = os_monotonic_get_ns();
+		if (pub > f->time_ns) {
+			s->latency_sum_ns += (uint64_t)(pub - f->time_ns);
+			s->latency_count++;
+		}
+		if (s->last_publish_ns > 0 && pub > s->last_publish_ns) {
+			float inst = (float)(1e9 / (double)(pub - s->last_publish_ns));
+			s->delivered_rate = s->delivered_rate <= 0.0f ? inst : s->delivered_rate * 0.9f + inst * 0.1f;
+		}
+		s->last_publish_ns = pub;
+		wake_signal(&s->wake);
+	}
+	if (rec->refs == 0) {
+		gpu_return_locked(m, cam, rec); // nobody took it: back at once
+	}
+	gpu_stats_log_locked(m, cam, now);
+}
+
+/*!
+ * Spec v9 §5.10.1 point 3: grant @p s (asked for AHARDWAREBUFFER) or pick its
+ * fallback, at start, never failing it. Manager lock held, @p s not started.
+ */
+static void
+gpu_decide_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, struct scam_camera *cam)
+{
+	s->gpu.granted = false;
+	s->gpu.max_held = 0;
+	s->gpu.fallback = XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE;
+	if (!s->gpu.asked) {
+		return;
+	}
+	uint32_t why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE;
+	if (!m->gpu_enabled) {
+		why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED;
+	} else if (!cam->gpu.capable || cam->gpu.broken) {
+		why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE;
+	} else if (s->output != XRT_STEREO_CAMERA_OUTPUT_RAW || s->req.format != XRT_STEREO_CAMERA_FORMAT_NV12) {
+		why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT;
+	}
+	uint32_t need = GPU_MAX_HELD + 1u + 1u; // this stream + the one on the camera thread
+	for (uint32_t i = 0; i < MAX_STREAMS && why == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE; i++) {
+		const struct scam_stream *o = &m->streams[i];
+		if (o == s || !o->used || !o->started || o->ended || o->camera != cam->index) {
+			continue;
+		}
+		if (!o->gpu.granted) {
+			why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER; // never ended or suspended by us
+		} else if (strcmp(o->exe, s->exe) != 0) {
+			why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT; // §5.10.7 rule 1
+		} else {
+			need += o->gpu.max_held + 1u;
+		}
+	}
+	if (why == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE) {
+		// Frames held back by a stalled fence of a stream that is gone still count.
+		uint32_t orphans = 0;
+		for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
+			const struct scam_fence_wait *w = &m->fences[i];
+			if (!w->used || w->cam != cam->index || w->uid == 0) {
+				continue;
+			}
+			const struct scam_stream *o = stream_by_sid_locked(m, w->stream_id);
+			if (o != NULL && o->started && !o->ended && o->gpu.granted) {
+				continue; // within that stream's own (maxHeld + 1)
+			}
+			bool dup = false;
+			for (uint32_t k = 0; k < i && !dup; k++) {
+				dup = m->fences[k].used && m->fences[k].uid == w->uid;
+			}
+			orphans += dup ? 0u : 1u;
+		}
+		if (need + orphans > cam->gpu.max_out) {
+			why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET;
+		}
+	}
+	s->gpu.fallback = why;
+	if (why != XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE) {
+		U_LOG_W("stereo camera %llu: stream %llu asked for hardware buffers — falls back to shared memory (%s)",
+		        (unsigned long long)cam->camera_id, (unsigned long long)s->id, gpu_fallback_str(why));
+		return;
+	}
+	s->gpu.granted = true;
+	s->gpu.ever_granted = true;
+	s->gpu.max_held = GPU_MAX_HELD;
+	U_LOG_W("stereo camera %llu: stream %llu granted hardware buffers (maxHeldFrames %u, budget %u)",
+	        (unsigned long long)cam->camera_id, (unsigned long long)s->id, s->gpu.max_held, cam->gpu.max_out);
+}
+
+/*!
+ * §5.10.5 stage 1: a shared-memory stream (or an in-process consumer) is
+ * about to start on @p cam. If the camera runs GPU delivery for granted
+ * streams, those end TRANSPORT_LOST and the source goes back to CPU
+ * delivery; the newcomer is never refused because of the GPU path.
+ */
+static void
+gpu_cpu_consumer_starting_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
+{
+	gpu_end_granted_locked(m, cam, "a shared-memory consumer started (the buffers are GPU-only in stage 1)");
+}
+
+//! The parked handles of the last GPU reply on @p ics: the reply is on the wire, drop them.
+static void
+gpu_flush_sent(struct ipc_server_stereo_camera *m, volatile struct ipc_client_state *ics)
+{
+	for (uint32_t i = 0; i < ics->stereo_camera_sent_buffer_count && i < 2; i++) {
+		if (m != NULL && m->gpu.buffer_release != NULL) {
+			m->gpu.buffer_release(m->gpu.ctx, ics->stereo_camera_sent_buffers[i]);
+		}
+		ics->stereo_camera_sent_buffers[i] = NULL;
+	}
+	ics->stereo_camera_sent_buffer_count = 0;
+	for (uint32_t i = 0; i < ics->stereo_camera_sent_fence_count && i < 2; i++) {
+		if (m != NULL) {
+			gpu_fence_close(m, ics->stereo_camera_sent_fences[i]);
+		}
+		ics->stereo_camera_sent_fences[i] = -1;
+	}
+	ics->stereo_camera_sent_fence_count = 0;
+}
+
+//! @p s's bufferIndex for buffer @p id of set @p set; true = it was already sent to this stream.
+static bool
+gpu_sent_index(struct scam_stream *s, uint64_t set, uint64_t id, uint32_t *out_index)
+{
+	for (uint32_t i = 0; i < s->gpu.sent_count; i++) {
+		if (s->gpu.sent[i].set == set && s->gpu.sent[i].id == id) {
+			*out_index = s->gpu.sent[i].index;
+			return true;
+		}
+	}
+	const uint32_t k = s->gpu.sent_next;
+	s->gpu.sent[k].set = set;
+	s->gpu.sent[k].id = id;
+	s->gpu.sent[k].index = s->gpu.next_index++;
+	s->gpu.sent_next = (k + 1u) % GPU_SENT_MAX;
+	if (s->gpu.sent_count < GPU_SENT_MAX) {
+		s->gpu.sent_count++;
+	}
+	*out_index = s->gpu.sent[k].index;
+	return false;
+}
+
+static bool
+gpu_was_given(const struct scam_stream *s, uint64_t frame_index)
+{
+	for (uint32_t i = 0; i < s->gpu.given_count; i++) {
+		if (s->gpu.given[i] == frame_index) {
+			return true;
+		}
+	}
+	return false;
+}
+
+xrt_result_t
+ipc_server_stereo_camera_gpu_acquire(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     bool *out_ready,
+                                     struct xrt_stereo_camera_frame_info *out_frame,
+                                     struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+                                     struct xrt_stereo_camera_capture_result *out_capture,
+                                     void *out_buffers[2],
+                                     uint32_t *out_buffer_count)
+{
+	*out_ready = false;
+	U_ZERO(out_frame);
+	U_ZERO(out_gpu);
+	U_ZERO(out_capture);
+	out_buffers[0] = out_buffers[1] = NULL;
+	*out_buffer_count = 0;
+	struct ipc_server_stereo_camera *m = mgr_of(ics);
+	if (m == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	gpu_flush_sent(m, ics);
+	os_mutex_lock(&m->lock);
+	struct scam_stream *s = stream_by_id_locked(m, ics, stream_id);
+	if (s == NULL) {
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	if (s->ended) {
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_STEREO_CAMERA_STREAM_ENDED;
+	}
+	if (!s->started || !s->gpu.granted) {
+		os_mutex_unlock(&m->lock);
+		return XRT_SUCCESS; // granted 0: a shared-memory stream (or not started): the ring acquire
+	}
+	out_gpu->granted = 1;
+	struct scam_camera *cam = slot_cam(m, s->camera);
+	// §5.10.3: a frame behind an unsignalled release fence is still held.
+	if (s->gpu.held_count + s->gpu.fence_count >= s->gpu.max_held) {
+		s->gpu.limit_refused++;
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_CLIENT_LIMIT_REACHED;
+	}
+	struct scam_gpu_frame *rec = s->gpu.has_pending ? gpu_rec_locked(cam, &s->gpu.pending) : NULL;
+	uint32_t y0 = 0, rows = 0;
+	if (rec == NULL || !u_stereo_camera_fit_rows(rec->width / 2, rec->height, s->eye_w, s->eye_h, &y0, &rows)) {
+		if (rec != NULL) {
+			gpu_unref_locked(m, cam, rec);
+		}
+		s->gpu.has_pending = false;
+		os_mutex_unlock(&m->lock);
+		return XRT_SUCCESS; // not ready
+	}
+	// Pending -> held: the reference moves with it.
+	s->gpu.held[s->gpu.held_count++] = s->gpu.pending;
+	s->gpu.has_pending = false;
+	s->gpu.acquired++;
+	s->gpu.given[s->gpu.given_next] = rec->sequence;
+	s->gpu.given_next = (s->gpu.given_next + 1u) % GPU_GIVEN_MAX;
+	if (s->gpu.given_count < GPU_GIVEN_MAX) {
+		s->gpu.given_count++;
+	}
+
+	out_frame->frame_index = rec->sequence;
+	out_frame->slot = UINT32_MAX; // XR_STEREO_CAMERA_SLOT_NONE_DXR
+	out_frame->width = rec->width;
+	out_frame->height = rows;
+	out_frame->format = XRT_STEREO_CAMERA_FORMAT_NV12;
+	out_frame->capture_time_ns = rec->time_ns;
+	out_frame->time_is_exposure = rec->time_is_exposure ? 1u : 0u;
+	out_frame->output = s->output;
+	out_frame->calibration_generation = rec->calibration_generation;
+	*out_capture = rec->res;
+
+	out_gpu->buffer_set_id = rec->g.buffer_set;
+	out_gpu->eye_rotation = rec->g.eye_rotation;
+	out_gpu->ycbcr_model = rec->g.ycbcr_model;
+	out_gpu->ycbcr_range = rec->g.ycbcr_range;
+	uint32_t n = 0;
+	for (int e = 0; e < 2; e++) {
+		gpu_crop_rect(rec->g.eye_rect[e], rec->g.eye_rotation, y0, rows, out_gpu->eye_rect[e]);
+		if (rec->g.acquire_fence[e] >= 0) {
+			out_gpu->fence_mask |= 1u << e;
+		}
+		if (e == 1 && rec->g.buffer_id[1] == rec->g.buffer_id[0]) {
+			out_gpu->buffer_index[1] = out_gpu->buffer_index[0]; // one buffer, both eyes: sent once
+			continue;
+		}
+		if (!gpu_sent_index(s, rec->g.buffer_set, rec->g.buffer_id[e], &out_gpu->buffer_index[e])) {
+			// Our own reference rides the reply: the plug-in's could go before
+			// the dispatch sends it (lock released by then).
+			if (m->gpu.buffer_acquire != NULL) {
+				m->gpu.buffer_acquire(m->gpu.ctx, rec->g.buffer[e]);
+			}
+			ics->stereo_camera_sent_buffers[n] = rec->g.buffer[e];
+			out_buffers[n++] = rec->g.buffer[e];
+			out_gpu->sent_mask |= 1u << e;
+		}
+	}
+	ics->stereo_camera_sent_buffer_count = n;
+	*out_buffer_count = n;
+	*out_ready = true;
+	os_mutex_unlock(&m->lock);
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_stereo_camera_gpu_fences(volatile struct ipc_client_state *ics,
+                                    uint64_t stream_id,
+                                    uint64_t frame_index,
+                                    uint32_t *out_mask,
+                                    int out_fds[2],
+                                    uint32_t *out_count)
+{
+	*out_mask = 0;
+	*out_count = 0;
+	out_fds[0] = out_fds[1] = -1;
+	struct ipc_server_stereo_camera *m = mgr_of(ics);
+	if (m == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	gpu_flush_sent(m, ics);
+	os_mutex_lock(&m->lock);
+	struct scam_stream *s = stream_by_id_locked(m, ics, stream_id);
+	if (s == NULL) {
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	struct scam_camera *cam = slot_cam(m, s->camera);
+	struct scam_gpu_frame *rec = NULL;
+	for (uint32_t i = 0; i < s->gpu.held_count && rec == NULL; i++) {
+		if (s->gpu.held[i].frame_index == frame_index) {
+			rec = gpu_rec_locked(cam, &s->gpu.held[i]);
+		}
+	}
+	uint32_t n = 0;
+	for (int e = 0; e < 2 && rec != NULL && m->gpu.fence_dup != NULL; e++) {
+		if (rec->g.acquire_fence[e] < 0) {
+			continue;
+		}
+		const int fd = m->gpu.fence_dup(m->gpu.ctx, rec->g.acquire_fence[e]);
+		if (fd < 0) {
+			continue; // the app reads it without the fence: not torn, only maybe early
+		}
+		ics->stereo_camera_sent_fences[n] = fd;
+		out_fds[n++] = fd;
+		*out_mask |= 1u << e;
+	}
+	ics->stereo_camera_sent_fence_count = n;
+	*out_count = n;
+	os_mutex_unlock(&m->lock);
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_stereo_camera_gpu_release(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     uint64_t frame_index,
+                                     int release_fd)
+{
+	struct ipc_server_stereo_camera *m = mgr_of(ics);
+	if (m == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // no manager: nothing can close the fd either
+	}
+	gpu_flush_sent(m, ics);
+	os_mutex_lock(&m->lock);
+	struct scam_stream *s = stream_by_id_locked(m, ics, stream_id);
+	xrt_result_t xret = XRT_SUCCESS;
+	if (s == NULL) {
+		xret = XRT_ERROR_INPUT_UNSUPPORTED;
+	} else if (!s->gpu.ever_granted) {
+		xret = XRT_ERROR_FEATURE_NOT_SUPPORTED; // a shared-memory stream holds nothing
+	} else {
+		struct scam_camera *cam = slot_cam(m, s->camera);
+		int32_t at = -1;
+		for (uint32_t i = 0; i < s->gpu.held_count && at < 0; i++) {
+			if (s->gpu.held[i].frame_index == frame_index) {
+				at = (int32_t)i;
+			}
+		}
+		if (at < 0) {
+			// Reclaimed, or released already: a no-op; never given: an error.
+			xret = gpu_was_given(s, frame_index) ? XRT_SUCCESS : XRT_ERROR_INPUT_UNSUPPORTED;
+		} else {
+			const struct scam_gpu_ref ref = s->gpu.held[at];
+			s->gpu.held[at] = s->gpu.held[s->gpu.held_count - 1];
+			s->gpu.held_count--;
+			struct scam_gpu_frame *rec = gpu_rec_locked(cam, &ref);
+			struct scam_fence_wait *w = NULL;
+			for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX && release_fd >= 0 && rec != NULL && w == NULL;
+			     i++) {
+				if (!m->fences[i].used) {
+					w = &m->fences[i];
+				}
+			}
+			if (release_fd >= 0 && rec != NULL && w != NULL) {
+				// §5.10.4: the frame goes back once the fence signals — waited on
+				// the reclaim thread, never passed to the plug-in.
+				w->used = true;
+				w->fd = release_fd;
+				w->stream_id = s->id;
+				w->cam = cam->index;
+				w->uid = rec->uid;
+				w->deadline_ns = os_monotonic_get_ns() + GPU_FENCE_TIMEOUT_NS;
+				w->timed_out = false;
+				m->fence_count++;
+				s->gpu.fence_count++;
+				release_fd = -1; // the queue owns it
+				os_cond_signal(&m->reclaim_cond);
+			} else if (release_fd >= 0 && rec != NULL) {
+				// No room (cannot happen within the budget): put it back held, the client keeps trying.
+				s->gpu.held[s->gpu.held_count++] = ref;
+				xret = XRT_ERROR_ALLOCATION;
+			} else {
+				gpu_unref_locked(m, cam, rec); // no fence (or already given back at close)
+			}
+		}
+	}
+	os_mutex_unlock(&m->lock);
+	gpu_fence_close(m, release_fd); // the service's copy, on every path where the queue did not take it
+	return xret;
+}
+
+/*!
+ * The reclaim thread: polls every pending release fence (never blocks on
+ * one), gives the frame back when it signalled, and treats one still
+ * unsignalled after GPU_FENCE_TIMEOUT_NS as a stalled client (§5.10.4): its
+ * stream ends TRANSPORT_LOST and its set is retired; the frame stays out until
+ * the fence signals (or the source closes).
+ */
+static void *
+gpu_reclaim_thread(void *ptr)
+{
+	struct ipc_server_stereo_camera *m = (struct ipc_server_stereo_camera *)ptr;
+	os_mutex_lock(&m->lock);
+	while (!m->shutting_down) {
+		if (m->fence_count == 0) {
+			os_cond_wait(&m->reclaim_cond, &m->lock);
+			continue;
+		}
+		const int64_t now = os_monotonic_get_ns();
+		for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
+			struct scam_fence_wait *w = &m->fences[i];
+			if (!w->used) {
+				continue;
+			}
+			const int r = m->gpu.fence_wait != NULL ? m->gpu.fence_wait(m->gpu.ctx, w->fd, 0) : 1;
+			struct scam_stream *s = stream_by_sid_locked(m, w->stream_id);
+			struct scam_camera *cam = slot_cam(m, w->cam);
+			if (r != 0) {
+				gpu_fence_close(m, w->fd);
+				if (w->uid != 0) {
+					for (uint32_t k = 0; k < GPU_FRAME_RECORDS; k++) {
+						struct scam_gpu_frame *g = &cam->gpu.frames[k];
+						if (g->used && g->uid == w->uid) {
+							gpu_unref_locked(m, cam, g);
+							break;
+						}
+					}
+				}
+				if (s != NULL && s->gpu.fence_count > 0) {
+					s->gpu.fence_count--;
+				}
+				memset(w, 0, sizeof(*w));
+				m->fence_count--;
+				continue;
+			}
+			if (!w->timed_out && now >= w->deadline_ns) {
+				w->timed_out = true;
+				U_LOG_W(
+				    "stereo camera %llu: release fence of stream %llu unsignalled after %lld ms — "
+				    "a stalled client: the stream ends TRANSPORT_LOST, its buffer set is retired",
+				    (unsigned long long)cam->camera_id, (unsigned long long)w->stream_id,
+				    (long long)(GPU_FENCE_TIMEOUT_NS / 1000000));
+				if (s != NULL) {
+					s->gpu.fence_timeouts++;
+					stream_end_locked(m, s, XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
+				}
+				if (cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+					cam->gpu.retire = true;
+				}
+				os_cond_signal(&cam->cond);
+			}
+		}
+		if (m->fence_count > 0) {
+			os_cond_wait_timeout_ns(&m->reclaim_cond, &m->lock, (uint64_t)GPU_RECLAIM_POLL_NS);
+		}
+	}
+	os_mutex_unlock(&m->lock);
+	return NULL;
+}
+
+//! Withheld streams lose their frames at once (session lock, sharing off), not at the next frame.
+static void
+gpu_sweep_all_locked(struct ipc_server_stereo_camera *m)
+{
+	const int64_t now = os_monotonic_get_ns();
+	for (uint32_t c = 0; c < m->camera_count; c++) {
+		struct scam_camera *cam = &m->cams[c];
+		if (cam->gpu.capable) {
+			const char *subject = NULL;
+			(void)gpu_want_locked(m, cam, now, &subject);
+			os_cond_signal(&cam->cond);
+		}
+	}
+}
+
 static void *
 camera_thread(void *ptr)
 {
@@ -4564,6 +5731,11 @@ camera_thread(void *ptr)
 			cam->src = src;
 			cam->last_frame_ns = 0;
 			cam->opened_ns = os_monotonic_get_ns();
+			// Spec v9 §9c: every camera opens in CPU delivery.
+			cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+			cam->gpu.broken = false;
+			cam->gpu.retire = false;
+			cam->gpu.subject[0] = '\0';
 			// Spec v8: a source opens in its mode 0; controls in force are re-sent.
 			camera_v8_source_closed_locked(m, cam);
 			u_stereo_camera_rate_meter_restart(&cam->rate_meter);
@@ -4595,6 +5767,11 @@ camera_thread(void *ptr)
 		}
 		// A calibration the plug-in changed since (re-read, rectifier rebuilt, generation moved).
 		camera_calib_refresh_locked(m, cam, os_monotonic_get_ns());
+		if (cam->src == NULL || m->shutting_down) {
+			continue;
+		}
+		// Spec v9 §5.10: GPU / CPU delivery as the started streams need it, between two waits.
+		gpu_service_locked(m, cam, cam->src);
 		if (cam->src == NULL || m->shutting_down) {
 			continue;
 		}
@@ -4638,6 +5815,13 @@ camera_thread(void *ptr)
 				break;
 			}
 			cam->streamed = true;
+			if (f.format == XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR &&
+			    cam->source == XRT_STEREO_CAMERA_SOURCE_PLUGIN) {
+				// Spec v9 §5.10: no pixels — nothing to rectify, convert or refine
+				// (the refinement pauses in GPU delivery, §5.10.5).
+				gpu_frame_locked(m, cam, src, &f, &res, now);
+				break;
+			}
 			// R2: rectify once per source frame, outside the lock (only this
 			// thread touches cam->rect after create), only if someone wants it.
 			// Spec v8 §5.9: with only RAW streams started the refinement still
@@ -4903,6 +6087,9 @@ struct scam_candidate
 	//! The plug-in's calibration generation, read before its calibration (gen slot present).
 	bool calib_gen_tracked;
 	uint32_t calib_src_gen;
+	//! Spec v9 §9c: the plug-in's GPU caps (new plug-in cameras only).
+	bool gpu_caps_read;
+	struct xrt_plugin_stereo_camera_gpu_caps gpu_caps;
 };
 
 /*!
@@ -4928,6 +6115,14 @@ candidate_v8_build(struct ipc_server_stereo_camera *m, struct scam_candidate *c)
 	c->mode_plugin_index[0] = 0;
 	if (c->source != XRT_STEREO_CAMERA_SOURCE_PLUGIN || ifc == NULL) {
 		return;
+	}
+	// Spec v9 §9c: pure and cheap, any thread.
+	if (xrt_plugin_iface_has_stereo_camera_gpu_frames(ifc)) {
+		memset(&c->gpu_caps, 0, sizeof(c->gpu_caps));
+		c->gpu_caps.struct_size = (uint32_t)sizeof(c->gpu_caps);
+		if (ifc->stereo_camera_get_gpu_caps(m->inst, c->source_index, &c->gpu_caps) == XRT_SUCCESS) {
+			c->gpu_caps_read = true;
+		}
 	}
 	c->has_still = XRT_PLUGIN_IFACE_SLOT_PRESENT(ifc, stereo_camera_request_still) &&
 	               XRT_PLUGIN_IFACE_SLOT_PRESENT(ifc, stereo_camera_poll_still) &&
@@ -5547,6 +6742,24 @@ insert_camera_locked(struct ipc_server_stereo_camera *m, struct scam_candidate *
 	cam->has_still = c->has_still;
 	cam->have_caps = c->have_caps;
 	cam->caps = c->caps;
+	// Spec v9 §5.10.1 discovery: fixed for the service run, like the geometry.
+	cam->gpu.caps_flags = c->gpu_caps_read ? c->gpu_caps.flags : 0u;
+	cam->gpu.max_out = c->gpu_caps_read ? c->gpu_caps.max_frames_out : 0u;
+	cam->gpu.max_out = cam->gpu.max_out > GPU_FRAME_RECORDS ? GPU_FRAME_RECORDS : cam->gpu.max_out;
+	cam->gpu.capable =
+	    c->source == XRT_STEREO_CAMERA_SOURCE_PLUGIN &&
+	    ipc_server_stereo_camera_gpu_eligible(m->gpu_enabled, m->gpu_platform, c->gpu_caps_read, c->info.flags,
+	                                          cam->gpu.caps_flags, cam->gpu.max_out, GPU_MAX_HELD);
+	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+	if (c->gpu_caps_read && (cam->gpu.caps_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS) != 0) {
+		U_LOG_W("stereo camera %llu \"%s\": the plug-in offers GPU frames (budget %u%s) — hardware buffers %s",
+		        (unsigned long long)c->camera_id, c->info.display_name, c->gpu_caps.max_frames_out,
+		        (cam->gpu.caps_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE) ? ", CPU-mappable" : "",
+		        cam->gpu.capable   ? "OFFERED"
+		        : !m->gpu_switch   ? "off (DXR_STEREO_CAMERA_GPU_BUFFERS / debug.dxr.scam_gpu_buffers)"
+		        : !m->gpu_platform ? "off (no hardware buffers on this platform)"
+		                           : "not offered (monochrome, tracking-shared or budget too small)");
+	}
 	cam->ctl.struct_size = (uint32_t)sizeof(cam->ctl);
 	cam->mgr = m;
 	cam->state = XRT_STEREO_CAMERA_STATE_AVAILABLE;
@@ -6453,6 +7666,99 @@ watch_thread(void *ptr)
 	return NULL;
 }
 
+/*
+ * Spec v9 §5.10: the platform's buffer / fence operations. Hardware buffers
+ * exist on Android only; elsewhere every hardware-buffer request falls back
+ * DISABLED (the fence operations are still POSIX-correct, never used).
+ */
+#ifdef XRT_OS_ANDROID
+static void
+gpu_default_buffer_acquire(void *ctx, void *buffer)
+{
+	(void)ctx;
+	AHardwareBuffer_acquire((AHardwareBuffer *)buffer);
+}
+
+static void
+gpu_default_buffer_release(void *ctx, void *buffer)
+{
+	(void)ctx;
+	AHardwareBuffer_release((AHardwareBuffer *)buffer);
+}
+#endif
+
+#ifndef XRT_OS_WINDOWS
+static int
+gpu_default_fence_dup(void *ctx, int fd)
+{
+	(void)ctx;
+	return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
+
+static void
+gpu_default_fence_close(void *ctx, int fd)
+{
+	(void)ctx;
+	close(fd);
+}
+
+static int
+gpu_default_fence_wait(void *ctx, int fd, int32_t timeout_ms)
+{
+	(void)ctx;
+	struct pollfd p = {.fd = fd, .events = POLLIN, .revents = 0};
+	const int r = poll(&p, 1, timeout_ms);
+	if (r < 0) {
+		return errno == EINTR || errno == EAGAIN ? 0 : -1;
+	}
+	if (r == 0) {
+		return 0;
+	}
+	return (p.revents & (POLLERR | POLLNVAL)) != 0 ? -1 : 1;
+}
+#endif
+
+static struct ipc_server_stereo_camera_gpu_ops
+gpu_default_ops(void)
+{
+	struct ipc_server_stereo_camera_gpu_ops o;
+	memset(&o, 0, sizeof(o));
+#ifdef XRT_OS_ANDROID
+	o.platform_has_buffers = true;
+	o.buffer_acquire = gpu_default_buffer_acquire;
+	o.buffer_release = gpu_default_buffer_release;
+#endif
+#ifndef XRT_OS_WINDOWS
+	o.fence_dup = gpu_default_fence_dup;
+	o.fence_close = gpu_default_fence_close;
+	o.fence_wait = gpu_default_fence_wait;
+#endif
+	return o;
+}
+
+/*!
+ * The §5.10.8 kill switch, read once at create: DXR_STEREO_CAMERA_GPU_BUFFERS
+ * in the environment wins; on Android the short property
+ * debug.dxr.scam_gpu_buffers (the generic debug.xrt.DXR_... spelling exceeds
+ * the 31-character property-name limit and would silently never be read).
+ * Default OFF (decision 10).
+ */
+static bool
+gpu_kill_switch_on(void)
+{
+	const char *e = getenv("DXR_STEREO_CAMERA_GPU_BUFFERS");
+	if (e != NULL && e[0] != '\0') {
+		return debug_string_to_bool(e);
+	}
+#ifdef XRT_OS_ANDROID
+	char v[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.dxr.scam_gpu_buffers", v) > 0) {
+		return debug_string_to_bool(v);
+	}
+#endif
+	return false;
+}
+
 struct ipc_server_stereo_camera *
 ipc_server_stereo_camera_create(struct xrt_instance *xinst)
 {
@@ -6489,6 +7795,29 @@ ipc_server_stereo_camera_create_ex(struct xrt_instance *xinst, const struct ipc_
 	if (opts != NULL && opts->uvc_backend != NULL) {
 		m->have_uvc_backend = true;
 		m->uvc_backend = *opts->uvc_backend;
+	}
+	// Spec v9 §5.10.8: GPU-buffer frames (default off), read once here.
+	m->gpu = opts != NULL && opts->gpu_ops != NULL ? *opts->gpu_ops : gpu_default_ops();
+	m->gpu_switch = opts != NULL && opts->gpu_buffers != 0 ? opts->gpu_buffers > 0 : gpu_kill_switch_on();
+	m->gpu_platform = m->gpu.platform_has_buffers;
+	m->gpu_enabled = m->gpu_switch && m->gpu_platform;
+	for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
+		m->fences[i].fd = -1;
+	}
+	os_cond_init(&m->reclaim_cond);
+	if (m->gpu_enabled) {
+		os_thread_init(&m->reclaim);
+		if (os_thread_start(&m->reclaim, gpu_reclaim_thread, m) == 0) {
+			m->reclaim_started = true;
+		} else {
+			m->gpu_enabled = false; // no fence waiter: no hardware buffers
+		}
+	}
+	if (m->gpu_switch) {
+		U_LOG_W("stereo camera: hardware-buffer frames (spec v9) %s",
+		        m->gpu_enabled    ? "ON"
+		        : m->gpu_platform ? "OFF (the fence thread did not start)"
+		                          : "requested, but this platform has no hardware buffers");
 	}
 	int32_t period_ms =
 	    opts != NULL && opts->rescan_period_ms != 0 ? opts->rescan_period_ms : RESCAN_PERIOD_DEFAULT_MS;
@@ -6664,6 +7993,7 @@ ipc_server_stereo_camera_destroy(struct ipc_server_stereo_camera **mgr_ptr)
 		os_cond_broadcast(&m->apps[i].cond);
 	}
 	os_cond_broadcast(&m->app_closed_cond);
+	os_cond_broadcast(&m->reclaim_cond);
 	os_mutex_lock(&m->link_lock); // a leaf: allowed under the manager lock
 	os_cond_broadcast(&m->link_cond);
 	os_mutex_unlock(&m->link_lock);
@@ -6725,6 +8055,19 @@ ipc_server_stereo_camera_destroy(struct ipc_server_stereo_camera **mgr_ptr)
 			stream_free_storage(&m->streams[i]);
 		}
 	}
+	// Spec v9: every source is closed (its frames given back); the fence waiter goes.
+	if (m->reclaim_started) {
+		os_thread_join(&m->reclaim);
+		os_thread_destroy(&m->reclaim);
+		m->reclaim_started = false;
+	}
+	for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
+		if (m->fences[i].used) {
+			gpu_fence_close(m, m->fences[i].fd);
+			m->fences[i].used = false;
+		}
+	}
+	os_cond_destroy(&m->reclaim_cond);
 	// Every camera thread has closed its source above: the UVC resolutions can go.
 	for (uint32_t k = 0; k < UVC_OBJS_MAX; k++) {
 		u_stereo_uvc_destroy(&m->uvc_objs[k]);
@@ -6835,11 +8178,21 @@ stream_stop_locked(struct scam_stream *s, struct scam_camera *cam)
 	}
 	s->started = false;
 	u_stereo_camera_ring_clear(&s->ring);
+	// Spec v9 §5.10.3: a stopping (ending, destroyed, disconnected) stream's frames go back.
+	if (s->gpu.granted) {
+		gpu_reclaim_stream_locked(cam->mgr, cam, s);
+	}
 	if (cam->started_count > 0) {
 		cam->started_count--;
 	}
 	if (cam->started_count == 0) {
 		cam->linger_deadline_ns = os_monotonic_get_ns() + LINGER_NS;
+		if (cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+			// §5.10.7 rule 2: no linger for a source whose set was exported —
+			// it closes now, before another frame is produced into that set.
+			cam->linger_deadline_ns = 0;
+			os_cond_signal(&cam->cond);
+		}
 	}
 	U_LOG_W("stereo camera %llu: stream %llu stopped (%s); %u stream(s) still started",
 	        (unsigned long long)cam->camera_id, (unsigned long long)s->id, s->consumer, cam->started_count);
@@ -6908,6 +8261,7 @@ void
 ipc_server_client_stereo_camera_release(volatile struct ipc_client_state *ics)
 {
 	struct ipc_server_stereo_camera *m = mgr_of(ics);
+	gpu_flush_sent(m, ics); // spec v9: the last GPU reply's parked references
 	if (m == NULL || ics->stereo_camera_owner == 0) {
 		return;
 	}
@@ -7384,6 +8738,12 @@ fill_properties_locked(struct ipc_server_stereo_camera *m,
 	                               XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_FORMAT_NV12) |
 	                               XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_FORMAT_BGRA8);
 	out_props->supported_transports = XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY);
+	if (cam->gpu.capable) {
+		// Spec v9 §5.10.1 point 1 (stage 1: RAW only).
+		out_props->supported_transports |= XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER);
+		out_props->hwbuf_caps =
+		    XRT_STEREO_CAMERA_HWBUF_CAPS(XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_OUTPUT_RAW), GPU_MAX_HELD);
+	}
 }
 
 /*!
@@ -7633,6 +8993,9 @@ stream_claim_locked(struct ipc_server_stereo_camera *m, const struct scam_camera
 static xrt_result_t
 stream_start_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, struct scam_camera *cam)
 {
+	if (s->allocated && s->gpu.storage_gpu != s->gpu.granted) {
+		stream_free_storage(s); // the transport changed between two starts: ring <-> wake only
+	}
 	xrt_result_t xret = stream_allocate_locked(s, cam);
 	if (xret != XRT_SUCCESS) {
 		return xret;
@@ -7665,10 +9028,11 @@ stream_start_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, s
 		cam->thread_started = true;
 	}
 	os_cond_signal(&cam->cond);
-	U_LOG_W("stereo camera %llu: stream %llu started by %s — output %s, format %u, max %.1f Hz; %u started%s",
+	U_LOG_W("stereo camera %llu: stream %llu started by %s — output %s, format %u, max %.1f Hz, %s; %u started%s",
 	        (unsigned long long)cam->camera_id, (unsigned long long)s->id, s->consumer,
 	        s->output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED ? "RECTIFIED" : "RAW", s->req.format,
-	        s->req.max_frame_rate, cam->started_count, m->locked ? " (session locked: suspended)" : "");
+	        s->req.max_frame_rate, s->gpu.granted ? "hardware buffers" : "shared memory", cam->started_count,
+	        m->locked ? " (session locked: suspended)" : "");
 	return XRT_SUCCESS;
 }
 
@@ -7682,12 +9046,15 @@ stream_layout_locked(struct ipc_server_stereo_camera *m,
 	out_layout->height = s->height;
 	out_layout->format = s->req.format;
 	out_layout->output = s->output;
-	out_layout->transport = s->req.transport;
+	// Spec v9 §5.10.1 point 3: the transport the stream really has.
+	out_layout->transport =
+	    s->gpu.granted ? XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER : XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY;
+	out_layout->hwbuf_info = s->gpu.asked ? XRT_STEREO_CAMERA_HWBUF_INFO(s->gpu.fallback, s->gpu.max_held) : 0u;
 	out_layout->max_frame_rate =
 	    s->dec.period_ns > 0 ? (float)(1e9 / (double)s->dec.period_ns) : source_rate_hz(slot_cam(m, s->camera));
 	out_layout->section_size = s->section_size;
 	out_layout->slot_stride = s->slot_stride;
-	out_layout->slot_count = U_STEREO_CAMERA_RING_SLOTS;
+	out_layout->slot_count = s->gpu.granted ? 0u : U_STEREO_CAMERA_RING_SLOTS;
 }
 
 xrt_result_t
@@ -7704,11 +9071,17 @@ ipc_handle_stereo_camera_stream_create(volatile struct ipc_client_state *ics,
 	if (m == NULL) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
-	if (req->transport != XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY) {
-		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // GPU transports: see the file comment
+	const bool want_hwbuf = req->transport == XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER;
+	if (req->transport != XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY && !want_hwbuf) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // D3D11 textures: see the file comment
 	}
 	if (req->format < XRT_STEREO_CAMERA_FORMAT_GRAY8 || req->format > XRT_STEREO_CAMERA_FORMAT_BGRA8 ||
 	    (req->output != XRT_STEREO_CAMERA_OUTPUT_RAW && req->output != XRT_STEREO_CAMERA_OUTPUT_RECTIFIED)) {
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	// Spec v9 §5.10.1 point 2: hardware buffers are NV12 only. Whether this
+	// camera can serve them is decided at start (a fallback, never a failure).
+	if (want_hwbuf && req->format != XRT_STEREO_CAMERA_FORMAT_NV12) {
 		return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
 	char exe[512] = {0};
@@ -7799,6 +9172,7 @@ ipc_handle_stereo_camera_stream_create(volatile struct ipc_client_state *ics,
 	    g_platform.user_facing_requires_presenting && (cam->info.flags & XRT_PLUGIN_STEREO_CAMERA_USER_FACING) != 0;
 	slot->client_class = ics->client_state.client_class;
 	slot->delegating = delegating;
+	slot->gpu.asked = want_hwbuf && !cam_is_app(cam);
 	*out_stream_id = slot->id;
 	os_mutex_unlock(&m->lock);
 	return XRT_SUCCESS;
@@ -8039,6 +9413,11 @@ ipc_handle_stereo_camera_stream_start(volatile struct ipc_client_state *ics, uin
 	s->delegating = dec.delegating || s->delegating;
 	s->delegated = dec.delegated;
 	s->consent_why = (uint32_t)dec.why;
+	// Spec v9 §5.10.1: hardware buffers or the ring — decided here, never a failed start.
+	gpu_decide_locked(m, s, cam);
+	if (!s->gpu.granted) {
+		gpu_cpu_consumer_starting_locked(m, cam); // §5.10.5 stage 1: a ring stream arrives
+	}
 	xret = stream_start_locked(m, s, cam);
 	os_mutex_unlock(&m->lock);
 	if (xret != XRT_SUCCESS) {
@@ -8086,6 +9465,10 @@ ipc_handle_stereo_camera_stream_get_section(volatile struct ipc_client_state *ic
 		return XRT_ERROR_INPUT_UNSUPPORTED; // not started yet
 	}
 	stream_layout_locked(m, s, out_layout);
+	if (s->gpu.granted) {
+		os_mutex_unlock(&m->lock);
+		return XRT_SUCCESS; // spec v9 §5.10.1 point 4: no section (the wake handle only)
+	}
 	// The READ-ONLY handle (FILE_MAP_READ duplicate on Windows, an O_RDONLY
 	// shm fd / PROT_READ ashmem on POSIX): the consumer can map the ring but
 	// never write it. The dispatch duplicates it into the peer; ours stays open.
@@ -8161,6 +9544,12 @@ ipc_handle_stereo_camera_acquire(volatile struct ipc_client_state *ics,
 		os_mutex_unlock(&m->lock);
 		return XRT_ERROR_STEREO_CAMERA_STREAM_ENDED;
 	}
+	if (s->started && s->gpu.granted) {
+		// Spec v9 §5.10.2: a granted stream's frames are hardware buffers: the
+		// acquire needs the chained struct (stereo_camera_acquire_gpu). Nothing held.
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
 	int32_t slot = -1;
 	uint64_t seq = 0;
 	if (s->started && s->allocated && u_stereo_camera_ring_acquire(&s->ring, &slot, &seq)) {
@@ -8171,6 +9560,96 @@ ipc_handle_stereo_camera_acquire(volatile struct ipc_client_state *ics,
 	}
 	os_mutex_unlock(&m->lock);
 	return XRT_SUCCESS;
+}
+
+/*
+ * Spec v9 §5.10: the GPU-frame IPC calls. The buffers / fences are the
+ * platform's handle types only where hardware buffers exist (Android); a
+ * platform without them never grants a stream, so nothing rides the replies.
+ */
+
+xrt_result_t
+ipc_handle_stereo_camera_acquire_gpu(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     bool *out_ready,
+                                     struct xrt_stereo_camera_frame_info *out_frame,
+                                     struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+                                     struct xrt_stereo_camera_capture_result *out_capture,
+                                     uint32_t max_buffer_count,
+                                     xrt_graphics_buffer_handle_t *out_buffers,
+                                     uint32_t *out_buffer_count)
+{
+	*out_buffer_count = 0;
+	void *bufs[2] = {NULL, NULL};
+	uint32_t n = 0;
+	xrt_result_t xret =
+	    ipc_server_stereo_camera_gpu_acquire(ics, stream_id, out_ready, out_frame, out_gpu, out_capture, bufs, &n);
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
+	for (uint32_t i = 0; i < n && i < max_buffer_count; i++) {
+		out_buffers[i] = (xrt_graphics_buffer_handle_t)bufs[i];
+	}
+	*out_buffer_count = n < max_buffer_count ? n : max_buffer_count;
+	if (n > 0) {
+		ics->handles_sent = true;
+	}
+#else
+	(void)max_buffer_count;
+	(void)out_buffers;
+	(void)n; // no hardware buffers on this platform: never granted
+#endif
+	return xret;
+}
+
+xrt_result_t
+ipc_handle_stereo_camera_acquire_gpu_fences(volatile struct ipc_client_state *ics,
+                                            uint64_t stream_id,
+                                            uint64_t frame_index,
+                                            uint32_t *out_fence_mask,
+                                            uint32_t max_fence_count,
+                                            xrt_graphics_sync_handle_t *out_fences,
+                                            uint32_t *out_fence_count)
+{
+	*out_fence_count = 0;
+	int fds[2] = {-1, -1};
+	uint32_t n = 0;
+	xrt_result_t xret = ipc_server_stereo_camera_gpu_fences(ics, stream_id, frame_index, out_fence_mask, fds, &n);
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
+	for (uint32_t i = 0; i < n && i < max_fence_count; i++) {
+		out_fences[i] = fds[i];
+	}
+	*out_fence_count = n < max_fence_count ? n : max_fence_count;
+	if (n > 0) {
+		ics->handles_sent = true;
+	}
+#else
+	(void)max_fence_count;
+	(void)out_fences;
+	(void)n;
+	*out_fence_mask = 0;
+#endif
+	return xret;
+}
+
+xrt_result_t
+ipc_handle_stereo_camera_release_gpu(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     uint64_t frame_index,
+                                     const xrt_graphics_sync_handle_t *fences,
+                                     const uint32_t fence_count)
+{
+	// Every received handle is ours: the first is the release fence, any other is closed now.
+	int fd = -1;
+	for (uint32_t i = 0; i < fence_count; i++) {
+		xrt_graphics_sync_handle_t h = fences[i];
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
+		if (i == 0 && h >= 0) {
+			fd = h;
+			continue;
+		}
+#endif
+		u_graphics_sync_unref(&h);
+	}
+	return ipc_server_stereo_camera_gpu_release(ics, stream_id, frame_index, fd);
 }
 
 xrt_result_t
@@ -8842,6 +10321,7 @@ ipc_server_stereo_camera_set_session_locked(bool locked, const char *why)
 			}
 		}
 		notify_all_cameras_locked(m);
+		gpu_sweep_all_locked(m); // spec v9 §5.10.3: withheld = held frames reclaimed now
 	}
 	os_mutex_unlock(&m->lock);
 	if (changed) {
@@ -9094,6 +10574,7 @@ ipc_server_stereo_camera_internal_open(const struct ipc_server_stereo_camera_int
 		s->delegating = false;
 		s->consent_why = (uint32_t)dec.why;
 		s->internal = h;
+		gpu_cpu_consumer_starting_locked(m, cam); // spec v9 §5.10.5: a CPU consumer arrives
 		xret = stream_start_locked(m, s, cam);
 		if (xret != XRT_SUCCESS) {
 			stream_destroy_locked(m, s);

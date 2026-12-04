@@ -556,6 +556,7 @@ handle_non_null(struct oxr_instance *inst, struct oxr_logger *log, const char *n
 	ENTRY_IF_EXT(xrRequestStereoCameraStillDXR, DXR_stereo_camera);
 	ENTRY_IF_EXT(xrAcquireStereoCameraStillDXR, DXR_stereo_camera);
 	ENTRY_IF_EXT(xrReleaseStereoCameraStillDXR, DXR_stereo_camera);
+	ENTRY_IF_EXT(xrReleaseStereoCameraFrameDXR, DXR_stereo_camera);
 #endif
 
 #ifdef OXR_HAVE_DXR_desktop_control

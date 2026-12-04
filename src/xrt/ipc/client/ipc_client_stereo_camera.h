@@ -167,6 +167,10 @@ ipc_client_stereo_camera_release_still(struct ipc_connection *ipc_c, uint64_t st
 struct xrt_stereo_camera_client *
 ipc_client_stereo_camera_client_create(struct ipc_connection *ipc_c);
 
+//! Free the aspect and every hardware buffer its cache holds (spec v9 §5.10.3: xrDestroyInstance).
+void
+ipc_client_stereo_camera_client_destroy(struct xrt_stereo_camera_client **c);
+
 #ifdef __cplusplus
 }
 #endif

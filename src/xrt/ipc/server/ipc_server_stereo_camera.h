@@ -41,6 +41,46 @@ struct ipc_server_stereo_camera;
 struct ipc_client_state;
 
 /*!
+ * Spec v9 §5.10 GPU-buffer frames: the platform's buffer objects and fences,
+ * as the manager uses them. A buffer is opaque (`AHardwareBuffer *` on
+ * Android, the only platform with GPU frames); a fence is a sync_file fd. The
+ * service's default is the platform's (Android: AHardwareBuffer_acquire /
+ * _release, dup / close / poll); a test supplies fakes. None is called on a
+ * camera thread except buffer_* / fence_close, and none may block except
+ * @ref fence_wait with a non-zero timeout (never asked for).
+ */
+struct ipc_server_stereo_camera_gpu_ops
+{
+	//! false = this platform has no hardware buffers: every request falls back DISABLED.
+	bool platform_has_buffers;
+	//! Take / drop one reference to @p buffer.
+	void (*buffer_acquire)(void *ctx, void *buffer);
+	void (*buffer_release)(void *ctx, void *buffer);
+	//! A new fd for the same fence, -1 on failure.
+	int (*fence_dup)(void *ctx, int fd);
+	void (*fence_close)(void *ctx, int fd);
+	//! > 0 signalled, 0 not yet (after @p timeout_ms; the manager passes 0), < 0 error (= signalled).
+	int (*fence_wait)(void *ctx, int fd, int32_t timeout_ms);
+	void *ctx;
+};
+
+/*!
+ * Spec v9 §5.10.1 discovery, the pure rule: does a camera get the
+ * AHARDWAREBUFFER transport? @p enabled the kill switch, @p platform the
+ * platform has buffers, @p has_slots the plug-in fills all four §9c slots,
+ * @p cam_flags xrt_plugin_stereo_camera_info::flags, @p gpu_flags /
+ * @p max_frames_out the camera's §9c caps, @p max_held what a grant holds.
+ */
+bool
+ipc_server_stereo_camera_gpu_eligible(bool enabled,
+                                      bool platform,
+                                      bool has_slots,
+                                      uint32_t cam_flags,
+                                      uint32_t gpu_flags,
+                                      uint32_t max_frames_out,
+                                      uint32_t max_held);
+
+/*!
  * Create the manager over the active plug-in of @p xinst (the service's native
  * instance) plus the service's own UVC side-by-side source (ADR-043 Amendment
  * 4; opt-in by the per-user stereo-cameras.json, util/u_stereo_uvc.h). Always
@@ -104,6 +144,15 @@ struct ipc_server_stereo_camera_options
 	//! The share prompt (NULL = the one the host installed, if any).
 	u_app_share_prompt_fn share_prompt;
 	void *share_prompt_ctx;
+
+	/*
+	 * Spec v9 §5.10 GPU-buffer frames.
+	 */
+	//! The kill switch: 0 = DXR_STEREO_CAMERA_GPU_BUFFERS / debug.dxr.scam_gpu_buffers
+	//! (default off), > 0 on, < 0 off.
+	int32_t gpu_buffers;
+	//! Buffer / fence seams (NULL = the platform's).
+	const struct ipc_server_stereo_camera_gpu_ops *gpu_ops;
 };
 
 struct ipc_server_stereo_camera *
@@ -143,6 +192,58 @@ ipc_server_client_stereo_camera_link_release(volatile struct ipc_client_state *i
 //! Destroy every stream @p ics created. Called once at client teardown.
 void
 ipc_server_client_stereo_camera_release(volatile struct ipc_client_state *ics);
+
+/*
+ *
+ * Spec v9 §5.10: the GPU-buffer frame calls, platform-neutral (buffers as
+ * `void *`, fences as fds). The ipc_handle_stereo_camera_*_gpu* handlers wrap
+ * them; tests call them directly.
+ *
+ */
+
+/*!
+ * Acquire on a stream that asked for AHARDWAREBUFFER. @p out_gpu->granted 0 =
+ * the stream runs on shared memory (nothing acquired). On a ready frame, the
+ * buffers this stream has not been sent for the frame's set are returned in
+ * @p out_buffers (@p out_buffer_count, eye order, `out_gpu->sent_mask`), each
+ * with a reference of the manager's own that stays parked in @p ics until the
+ * next GPU call on it (the reply is on the wire by then) or its teardown.
+ * XRT_ERROR_CLIENT_LIMIT_REACHED = the stream holds maxHeldFrames (nothing changes).
+ */
+xrt_result_t
+ipc_server_stereo_camera_gpu_acquire(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     bool *out_ready,
+                                     struct xrt_stereo_camera_frame_info *out_frame,
+                                     struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+                                     struct xrt_stereo_camera_capture_result *out_capture,
+                                     void *out_buffers[2],
+                                     uint32_t *out_buffer_count);
+
+/*!
+ * The acquire fences of held frame @p frame_index: new fds (parked like the
+ * buffers) in eye order, bit e of @p out_mask set when eye e has one. A frame
+ * the stream no longer holds (reclaimed) has none.
+ */
+xrt_result_t
+ipc_server_stereo_camera_gpu_fences(volatile struct ipc_client_state *ics,
+                                    uint64_t stream_id,
+                                    uint64_t frame_index,
+                                    uint32_t *out_mask,
+                                    int out_fds[2],
+                                    uint32_t *out_count);
+
+/*!
+ * Release held frame @p frame_index. @p release_fd (-1 = none) is consumed on
+ * every path (it is the service's copy). Double / reclaimed = XRT_SUCCESS; never
+ * given = XRT_ERROR_INPUT_UNSUPPORTED; a stream never granted =
+ * XRT_ERROR_FEATURE_NOT_SUPPORTED.
+ */
+xrt_result_t
+ipc_server_stereo_camera_gpu_release(volatile struct ipc_client_state *ics,
+                                     uint64_t stream_id,
+                                     uint64_t frame_index,
+                                     int release_fd);
 
 /*!
  * ADR-061: the set of shareable apps may have changed (a client connected,

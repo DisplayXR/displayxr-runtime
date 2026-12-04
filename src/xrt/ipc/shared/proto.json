@@ -1489,6 +1489,38 @@
 		]
 	},
 
+	"stereo_camera_acquire_gpu": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "ready", "type": "bool"},
+			{"name": "frame", "type": "struct xrt_stereo_camera_frame_info"},
+			{"name": "gpu", "type": "struct xrt_stereo_camera_gpu_frame_info"},
+			{"name": "capture", "type": "struct xrt_stereo_camera_capture_result"}
+		],
+		"out_handles": {"type": "xrt_graphics_buffer_handle_t", "name": "buffers"}
+	},
+
+	"stereo_camera_acquire_gpu_fences": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "frame_index", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "fence_mask", "type": "uint32_t"}
+		],
+		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "fences"}
+	},
+
+	"stereo_camera_release_gpu": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "frame_index", "type": "uint64_t"}
+		],
+		"in_handles": {"type": "xrt_graphics_sync_handle_t", "name": "fences"}
+	},
+
 	"compositor_segments_enable": {
 		"in": [
 			{"name": "pinned_display_id", "type": "uint64_t"}
