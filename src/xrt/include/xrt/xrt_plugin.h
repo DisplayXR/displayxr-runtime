@@ -1232,8 +1232,10 @@ struct xrt_plugin_stereo_camera_gpu_caps
 	 * back with @ref xrt_plugin_iface::stereo_camera_release_gpu_frame)
 	 * without the source running out of buffers for new captures. The runtime
 	 * keeps its holding at or under it: every client grant is sized against
-	 * it (spec §5.10.3). 0 with XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS = treated as
-	 * no GPU delivery.
+	 * it (spec §5.10.3). One grant needs maxHeld (2) + 2 frames behind client
+	 * release fences + 1 pending + 1 on the camera thread = 6, and 7 with
+	 * XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE (the refinement's read). 0 with
+	 * XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS = treated as no GPU delivery.
 	 */
 	uint32_t max_frames_out;
 	uint32_t reserved;
