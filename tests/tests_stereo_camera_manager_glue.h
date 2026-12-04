@@ -81,6 +81,24 @@ scm_fake_plugin_set_orientations(const uint32_t *plugin_values, uint32_t count);
 uint32_t
 scm_fake_plugin_enumerate_calls(void);
 
+/*!
+ * Hold the fake plug-in's wait_frame: while held, a camera thread that calls it
+ * stays inside it (the manager lock released, as around any wait) until released
+ * (or 5 s). A test can then change the world under an in-flight wait.
+ */
+void
+scm_fake_plugin_hold_wait(bool hold);
+
+//! Is a camera thread inside the fake plug-in's wait_frame now?
+bool
+scm_fake_plugin_in_wait(void);
+
+//! wait_frame calls that returned, and sources closed, since the process started.
+uint32_t
+scm_fake_plugin_waits_done(void);
+uint32_t
+scm_fake_plugin_closes(void);
+
 struct scm_fixture *
 scm_create_fake_plugin(void);
 
@@ -449,6 +467,13 @@ struct scm_gpu_options
 	//! right eye lowered by textured_dy (fraction of the eye height) instead of the ramp.
 	bool textured;
 	double textured_dy;
+	/*!
+	 * The test drives the source: wait_frame emits a frame only for each one
+	 * scm_gpu_step releases (and otherwise times out within 10 ms), stamped a
+	 * whole frame_ms after the last whatever the scheduling. Case outcomes then
+	 * depend on frame counts, never on how fast this host runs the threads.
+	 */
+	bool stepped;
 };
 
 struct scm_gpu_stats
@@ -482,6 +507,14 @@ scm_create_gpu(const struct scm_gpu_options *o);
 
 void
 scm_gpu_get_stats(struct scm_gpu_stats *out);
+
+/*!
+ * stepped: release @p n frames and wait (up to @p timeout_ms) until the camera
+ * thread has emitted them and come back to wait_frame — every take, publish and
+ * return of those frames is done when this returns true.
+ */
+bool
+scm_gpu_step(uint32_t n, int32_t timeout_ms);
 
 //! Writes into buffer set @p set so far, and the time of the last.
 uint64_t

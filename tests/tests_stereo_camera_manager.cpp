@@ -45,6 +45,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -429,6 +430,62 @@ TEST_CASE("re-enumeration: a vanished camera ends its streams", "[stereo_camera_
 	CHECK(scm_stream_start(f, sid) == XRT_ERROR_STEREO_CAMERA_BUSY);
 	scm_fake_plugin_set(ids_a, names_a, 1);
 	CHECK(scm_rescan(f));
+	CHECK(scm_stream_start(f, sid) == XRT_SUCCESS);
+	CHECK(scm_stream_destroy(f, sid) == XRT_SUCCESS);
+	scm_destroy(f);
+}
+
+TEST_CASE("re-enumeration: a camera that vanishes during a source wait stays UNAVAILABLE",
+          "[stereo_camera_manager][rescan]")
+{
+	// The camera thread waits on the source with the manager lock released. A
+	// rescan that finds the camera gone in that window marks it UNAVAILABLE; what
+	// the wait then returns (a timeout here) must not move it back to WAITING, nor
+	// the linger close to AVAILABLE: its source no longer lists it.
+	auto poll_until = [](const std::function<bool()> &pred, int timeout_ms) {
+		const int64_t end = (int64_t)os_monotonic_get_ns() + (int64_t)timeout_ms * 1000 * 1000;
+		while (!pred()) {
+			if ((int64_t)os_monotonic_get_ns() >= end) {
+				return false;
+			}
+			os_nanosleep(1000 * 1000);
+		}
+		return true;
+	};
+	const char *ids_a[] = {"test:A"};
+	const char *names_a[] = {"Camera A"};
+	scm_fake_plugin_set(ids_a, names_a, 1);
+	scm_fake_plugin_hold_wait(true);
+	scm_fixture *f = scm_create_fake_plugin();
+	REQUIRE(f != nullptr);
+	REQUIRE(scm_count(f) == 1);
+	const props_t a = props_at(f, 0);
+	xrt_stereo_camera_stream_request req = {a.id, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t sid = 0;
+	REQUIRE(scm_stream_create(f, &req, &sid) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, sid) == XRT_SUCCESS);
+	// The source is open and the camera thread is inside its wait.
+	const uint32_t closes0 = scm_fake_plugin_closes();
+	REQUIRE(poll_until([] { return scm_fake_plugin_in_wait(); }, 5000));
+	scm_fake_plugin_set(nullptr, nullptr, 0);
+	CHECK(scm_rescan(f));
+	CHECK(props_at(f, 0).state == XRT_STEREO_CAMERA_STATE_UNAVAILABLE);
+	// The wait returns; the thread goes round and waits again (its source lingers).
+	const uint32_t w0 = scm_fake_plugin_waits_done();
+	scm_fake_plugin_hold_wait(false);
+	REQUIRE(poll_until([&] { return scm_fake_plugin_waits_done() >= w0 + 2; }, 5000));
+	CHECK(props_at(f, 0).state == XRT_STEREO_CAMERA_STATE_UNAVAILABLE);
+	// No started stream: the source closes after its linger, and the camera is still gone.
+	CHECK(scm_stream_destroy(f, sid) == XRT_SUCCESS);
+	REQUIRE(poll_until([&] { return scm_fake_plugin_closes() > closes0; }, 10000));
+	CHECK(props_at(f, 0).state == XRT_STEREO_CAMERA_STATE_UNAVAILABLE);
+	REQUIRE(scm_stream_create(f, &req, &sid) == XRT_SUCCESS);
+	CHECK(scm_stream_start(f, sid) == XRT_ERROR_STEREO_CAMERA_BUSY);
+	// Listed again: available, and it starts.
+	scm_fake_plugin_set(ids_a, names_a, 1);
+	CHECK(scm_rescan(f));
+	CHECK(props_at(f, 0).state == XRT_STEREO_CAMERA_STATE_AVAILABLE);
 	CHECK(scm_stream_start(f, sid) == XRT_SUCCESS);
 	CHECK(scm_stream_destroy(f, sid) == XRT_SUCCESS);
 	scm_destroy(f);
@@ -3296,17 +3353,6 @@ gstats()
 	return s;
 }
 
-//! The fake source's frames per second over @p ms, as it runs now (the host's own rate).
-double
-source_rate(int ms)
-{
-	const uint64_t e0 = gstats().emitted;
-	const auto t0 = Clock::now();
-	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-	const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-	return (double)(gstats().emitted - e0) / s;
-}
-
 //! The ended reasons queued for @p client's stream @p id.
 std::vector<uint32_t>
 ended_reasons(scm_fixture *f, int client, uint64_t id, std::vector<uint32_t> *out_states = nullptr)
@@ -3637,9 +3683,14 @@ TEST_CASE("spec v9 #3/#5/#4: a granted stream — wake only, LIMIT_REACHED, rele
 TEST_CASE("spec v9 #6: the budget holds against an adversarial client, at the source's rate",
           "[stereo_camera_manager][v9]")
 {
+	// The test steps the source. "At the source's rate" is then exact: the camera
+	// thread must come back to the source after every frame by itself; if it ever
+	// waited on this client (a release, a fence the client signals later in the
+	// loop), the step below would not complete.
 	scm_gpu_options o{};
 	o.max_frames_out = 11; // two grants exactly: (2 + 2 + 1) x 2 + 1 (§5.10.3)
 	o.fences = true;
+	o.stepped = true;
 	scm_fixture *f = scm_create_gpu(&o);
 	REQUIRE(f != nullptr);
 	const uint64_t cam = gcam(f);
@@ -3648,17 +3699,20 @@ TEST_CASE("spec v9 #6: the budget holds against an adversarial client, at the so
 	REQUIRE(hog != 0);
 	REQUIRE(chaos != 0);
 	CHECK(fallback_of(f, 0, chaos) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	REQUIRE(wait_until([] { return gstats().delivery == 1; }));
 	GpuFrame h;
-	REQUIRE(gacquire(f, 0, hog, &h) == XRT_SUCCESS);
-	const double base = source_rate(300); // this host's rate before the stress
-	REQUIRE(gacquire(f, 0, hog, &h) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(1, 5000));
+	REQUIRE(gacquire(f, 0, hog, &h, 0) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(1, 5000));
+	REQUIRE(gacquire(f, 0, hog, &h, 0) == XRT_SUCCESS);
 	uint32_t rng = 12345;
 	auto rnd = [&] { return rng = rng * 1103515245u + 12345u, (rng >> 16) & 0x7fff; };
 	std::vector<uint64_t> held;
 	std::vector<int> late;
 	const scm_gpu_stats before = gstats();
-	const auto t0 = Clock::now();
-	while (Clock::now() - t0 < std::chrono::milliseconds(600)) {
+	constexpr int kFrames = 120;
+	for (int i = 0; i < kFrames; i++) {
+		REQUIRE(scm_gpu_step(1, 5000)); // the camera is back at the source by itself
 		GpuFrame g;
 		bool ready = false;
 		const xrt_result_t x = scm_c_gpu_acquire(f, 0, chaos, &ready, &g.fi, &g.g, g.buf, &g.sent);
@@ -3685,15 +3739,13 @@ TEST_CASE("spec v9 #6: the budget holds against an adversarial client, at the so
 		}
 		const scm_gpu_stats s = gstats();
 		CHECK(s.out <= 11u);
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	const scm_gpu_stats after = gstats();
 	CHECK(after.max_out_seen <= 11u);
 	CHECK(after.out_over_budget == 0);
 	CHECK(after.starved == 0);
-	// The source keeps its rate: at least 80% of what it ran at before the stress.
-	const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
-	CHECK((double)(after.emitted - before.emitted) / secs >= 0.8 * base);
+	// The source kept its rate: every frame the test released was emitted.
+	CHECK(after.emitted - before.emitted == (uint64_t)kFrames);
 	for (int fd : late) {
 		scm_gpu_fence_signal(fd);
 	}
@@ -3863,26 +3915,36 @@ TEST_CASE("spec v9 #9: release fences — owned once, an unsignalled one ends th
 	REQUIRE(keep != 0);
 	REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
 	(void)ended_reasons(f, 0, id);
-	const double base = source_rate(200);
 	const int stall = scm_gpu_fence_new(false);
 	const scm_gpu_stats s0 = gstats();
-	const auto t0 = Clock::now();
+	// The service's 1 s starts inside the release call, so after t0.
+	const int64_t t0 = (int64_t)os_monotonic_get_ns();
 	REQUIRE(scm_c_gpu_release(f, 0, id, b.fi.frame_index, stall) == XRT_SUCCESS);
-	std::this_thread::sleep_for(std::chrono::milliseconds(700));
-	CHECK(ended_reasons(f, 0, id).empty()); // not before 1 s
+	// Poll until the stream ends. No wall-clock window is assumed: an end seen at a
+	// time t proves the end came before t, and frames counted before a poll that
+	// still saw the stream alive were emitted while the fence was stalling it.
 	std::vector<uint32_t> ended;
+	int64_t ended_seen_ns = 0;
+	uint64_t emitted_while_stalled = 0;
 	CHECK(wait_until(
 	    [&] {
+		    const uint64_t e = gstats().emitted;
 		    std::vector<uint32_t> r = ended_reasons(f, 0, id);
+		    if (r.empty()) {
+			    emitted_while_stalled = e - s0.emitted;
+			    return false;
+		    }
+		    ended_seen_ns = (int64_t)os_monotonic_get_ns();
 		    ended.insert(ended.end(), r.begin(), r.end());
-		    return !ended.empty();
+		    return true;
 	    },
-	    1500));
+	    5000));
 	REQUIRE(ended.size() == 1);
 	CHECK(ended[0] == XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
-	const scm_gpu_stats s1 = gstats();
-	const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
-	CHECK((double)(s1.emitted - s0.emitted) / secs >= 0.8 * base);                // the camera keeps its rate
+	CHECK(ended_seen_ns - t0 >= 1000ll * 1000 * 1000); // not before 1 s
+	// The camera keeps going while the fence stalls: the source is waited and its
+	// frames go on (the other stream takes them), never parked on a client's fence.
+	CHECK(emitted_while_stalled >= 3u);
 	CHECK(wait_until([&] { return gstats().new_set_calls > s0.new_set_calls; })); // the set is retired
 	CHECK(scm_gpu_frame_out(b.fi.frame_index)); // the stalled frame stays out until its fence signals
 	CHECK(scm_gpu_fence_is_open(stall));
@@ -3914,7 +3976,11 @@ TEST_CASE("spec v9 #9: release fences — owned once, an unsignalled one ends th
 TEST_CASE("spec v9 #10: one subject shares a set, refcounted; a second subject falls back OTHER_CLIENT",
           "[stereo_camera_manager][v9]")
 {
+	// The test steps the source: a frame it releases reaches both streams in one
+	// publish, and no other frame can land between the two acquires. (Free-running,
+	// a frame published between them left s1 one frame behind s2 for good.)
 	scm_gpu_options o{};
+	o.stepped = true;
 	scm_fixture *f = scm_create_gpu(&o);
 	REQUIRE(f != nullptr);
 	const uint64_t cam = gcam(f);
@@ -3923,27 +3989,26 @@ TEST_CASE("spec v9 #10: one subject shares a set, refcounted; a second subject f
 	REQUIRE(s1 != 0);
 	REQUIRE(s2 != 0);
 	CHECK(fallback_of(f, 0, s2) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	REQUIRE(wait_until([] { return gstats().delivery == 1; }));
 	// The same frame in both: one take, two holders.
+	const scm_gpu_stats t0 = gstats();
+	REQUIRE(scm_gpu_step(1, 5000));
 	GpuFrame a, b;
-	bool same = false;
-	for (int i = 0; i < 50 && !same; i++) {
-		REQUIRE(gacquire(f, 0, s1, &a) == XRT_SUCCESS);
-		REQUIRE(gacquire(f, 0, s2, &b) == XRT_SUCCESS);
-		same = a.fi.frame_index == b.fi.frame_index;
-		if (!same) {
-			scm_c_gpu_release(f, 0, s1, a.fi.frame_index, -1);
-			scm_c_gpu_release(f, 0, s2, b.fi.frame_index, -1);
-		}
-	}
-	REQUIRE(same);
+	REQUIRE(gacquire(f, 0, s1, &a, 0) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, s2, &b, 0) == XRT_SUCCESS);
+	CHECK(a.fi.frame_index == b.fi.frame_index);
 	CHECK(a.g.buffer_set_id == b.g.buffer_set_id);
+	CHECK(gstats().takes - t0.takes == 1u); // one take ...
+	CHECK(gstats().out == 1u);              // ... out once, for both holders
 	// Per-stream holding: each holds its own two.
+	REQUIRE(scm_gpu_step(1, 5000));
 	GpuFrame a2, b2;
-	REQUIRE(gacquire(f, 0, s1, &a2) == XRT_SUCCESS);
-	REQUIRE(gacquire(f, 0, s2, &b2) == XRT_SUCCESS);
-	CHECK(gacquire(f, 0, s1, &a2, 50) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	REQUIRE(gacquire(f, 0, s1, &a2, 0) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, s2, &b2, 0) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(1, 5000));
+	CHECK(gacquire(f, 0, s1, &a2, 0) == XRT_ERROR_CLIENT_LIMIT_REACHED);
 	REQUIRE(scm_c_gpu_release(f, 0, s1, a.fi.frame_index, -1) == XRT_SUCCESS);
-	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	REQUIRE(scm_gpu_step(1, 5000));             // a full camera-thread cycle after the release
 	CHECK(scm_gpu_frame_out(a.fi.frame_index)); // still held by s2
 	REQUIRE(scm_c_gpu_release(f, 0, s2, b.fi.frame_index, -1) == XRT_SUCCESS);
 	CHECK(wait_until([&] { return !scm_gpu_frame_out(a.fi.frame_index); })); // the last holder returns it
@@ -4182,25 +4247,30 @@ TEST_CASE("spec v9 #20: a CPU stream is never ended by the GPU path", "[stereo_c
 
 TEST_CASE("spec v9 #21/#22: joining a running GPU source, and each stream's own rate", "[stereo_camera_manager][v9]")
 {
+	// The test steps the source (5 ms stamps, 200 fps): every count below is of
+	// frames the test released, never of what a wall-clock window happened to hold.
 	scm_gpu_options o{};
+	o.stepped = true;
 	scm_fixture *f = scm_create_gpu(&o);
 	REQUIRE(f != nullptr);
 	const uint64_t cam = gcam(f);
 	const uint64_t fast = gstart(f, 0, greq(cam, kAhb));
 	REQUIRE(fast != 0);
+	REQUIRE(wait_until([] { return gstats().delivery == 1; }));
+	REQUIRE(scm_gpu_step(1, 5000));
 	GpuFrame a;
-	REQUIRE(gacquire(f, 0, fast, &a) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, fast, &a, 0) == XRT_SUCCESS);
 	REQUIRE(scm_c_gpu_release(f, 0, fast, a.fi.frame_index, -1) == XRT_SUCCESS);
-	const double base = source_rate(200); // this host's source rate
 	const scm_gpu_stats s0 = gstats();
 	// #21: a second GPU stream of the same client at 20 fps: no reconfigure, no new set.
 	const uint64_t slow = gstart(f, 0, greq(cam, kAhb, XRT_STEREO_CAMERA_OUTPUT_RAW, 20.0f));
 	REQUIRE(slow != 0);
 	CHECK(fallback_of(f, 0, slow) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	constexpr int kFrames = 100; // 0.5 s of the source's own time
 	int nfast = 0, nslow = 0;
 	uint32_t max_out = 0;
-	const auto t0 = Clock::now();
-	while (Clock::now() - t0 < std::chrono::milliseconds(500)) {
+	for (int i = 0; i < kFrames; i++) {
+		REQUIRE(scm_gpu_step(1, 5000));
 		GpuFrame g;
 		bool ready = false;
 		if (scm_c_gpu_acquire(f, 0, fast, &ready, &g.fi, &g.g, g.buf, &g.sent) == XRT_SUCCESS && ready) {
@@ -4214,31 +4284,35 @@ TEST_CASE("spec v9 #21/#22: joining a running GPU source, and each stream's own 
 			scm_c_gpu_release(f, 0, slow, g.fi.frame_index, -1);
 		}
 		max_out = std::max(max_out, gstats().out);
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	const scm_gpu_stats s1 = gstats();
 	CHECK(s1.set_mode_calls == s0.set_mode_calls);
 	CHECK(s1.new_set_calls == s0.new_set_calls);
 	CHECK(s1.set == s0.set);
-	// The unlimited stream follows the source (polled, so not every frame).
-	CHECK((double)nfast >= 0.3 * base * 0.5);
-	CHECK(nslow >= 5);
-	CHECK(nslow <= 13); // 20 fps for 0.5 s (+ the first)
+	CHECK(s1.gpu_emitted - s0.gpu_emitted == (uint64_t)kFrames);
+	// The unlimited stream follows the source: every frame.
+	CHECK(nfast == kFrames);
+	// 20 fps of a 200 fps source: one frame in ten (+ the first), wherever the phase falls.
+	CHECK(nslow >= kFrames / 10 - 1);
+	CHECK(nslow <= kFrames / 10 + 2);
 	CHECK(max_out <= 3u);
 	REQUIRE(scm_c_stream_stop(f, 0, fast) == XRT_SUCCESS);
 
 	// #22: alone at 20 fps, frames above the rate are never taken (they go straight back).
-	const scm_gpu_stats s2 = gstats();
 	GpuFrame h1, h2;
-	REQUIRE(gacquire(f, 0, slow, &h1) == XRT_SUCCESS);
-	REQUIRE(gacquire(f, 0, slow, &h2) == XRT_SUCCESS); // holding its maximum
-	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	REQUIRE(scm_gpu_step(12, 5000)); // past one 20 fps period: a frame is pending
+	REQUIRE(gacquire(f, 0, slow, &h1, 0) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(12, 5000));
+	REQUIRE(gacquire(f, 0, slow, &h2, 0) == XRT_SUCCESS); // holding its maximum
+	const scm_gpu_stats s2 = gstats();
+	REQUIRE(scm_gpu_step((uint32_t)kFrames, 10000)); // the source runs on: every frame waited
 	const scm_gpu_stats s3 = gstats();
 	const uint64_t emitted = s3.gpu_emitted - s2.gpu_emitted;
 	const uint64_t taken = s3.takes - s2.takes;
-	CHECK((double)emitted >= 0.5 * base * 0.5); // the source ran on at its rate
-	CHECK(taken <= 16u);                        // ~20 fps: the rest never offered
-	CHECK(s3.out <= 3u);                        // two held + one pending, never more
+	CHECK(emitted == (uint64_t)kFrames);
+	CHECK(taken >= (uint64_t)(kFrames / 10 - 1)); // the latest at the rate stays pending ...
+	CHECK(taken <= (uint64_t)(kFrames / 10 + 1)); // ... the rest never offered
+	CHECK(s3.out <= 3u);                          // two held + one pending, never more
 	scm_destroy(f);
 	CHECK(gstats().close_with_out == 0);
 }
@@ -4246,23 +4320,31 @@ TEST_CASE("spec v9 #21/#22: joining a running GPU source, and each stream's own 
 TEST_CASE("spec v9 #5 (revised): the pending-release allowance — NOT_READY past it, the wake when a fence signals",
           "[stereo_camera_manager][v9]")
 {
+	// The test steps the source: no frame arrives unless it releases one, so a wake
+	// below can only be the fence's (it used to be a 300 ms frame period, which a
+	// stalled runner thread could outlast).
 	scm_gpu_options o{};
-	o.frame_ms = 300; // slow: a wake inside the window below can only be the fence's
+	o.stepped = true;
 	scm_fixture *f = scm_create_gpu(&o);
 	REQUIRE(f != nullptr);
 	const uint64_t id = gstart(f, 0, greq(gcam(f), kAhb));
 	REQUIRE(id != 0);
+	REQUIRE(wait_until([] { return gstats().delivery == 1; }));
 	GpuFrame a, b, c, d;
-	REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
-	REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
-	CHECK(gacquire(f, 0, id, &c, 50) == XRT_ERROR_CLIENT_LIMIT_REACHED); // 2 held
+	REQUIRE(scm_gpu_step(1, 5000));
+	REQUIRE(gacquire(f, 0, id, &a, 0) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(1, 5000));
+	REQUIRE(gacquire(f, 0, id, &b, 0) == XRT_SUCCESS);
+	REQUIRE(scm_gpu_step(1, 5000));
+	CHECK(gacquire(f, 0, id, &c, 0) == XRT_ERROR_CLIENT_LIMIT_REACHED); // 2 held
 	// Two releases behind unsignalled fences: nothing held, the allowance used.
 	const int fa = scm_gpu_fence_new(false), fb = scm_gpu_fence_new(false);
 	REQUIRE(scm_c_gpu_release(f, 0, id, a.fi.frame_index, fa) == XRT_SUCCESS);
 	REQUIRE(scm_c_gpu_release(f, 0, id, b.fi.frame_index, fb) == XRT_SUCCESS);
-	// Line up just after a frame was published (its wake), so the next is ~300 ms away.
+	// A frame published (its wake), and none after it until the test steps again.
 	(void)scm_c_wake_drain(f, 0, id);
-	REQUIRE(wait_until([&] { return scm_c_wake_drain(f, 0, id) > 0; }, 2000));
+	REQUIRE(scm_gpu_step(1, 5000));
+	CHECK(scm_c_wake_drain(f, 0, id) > 0);
 	// NOT_READY (success, no frame), not LIMIT_REACHED, while a frame is pending.
 	bool ready = true;
 	CHECK(scm_c_gpu_acquire(f, 0, id, &ready, &c.fi, &c.g, c.buf, &c.sent) == XRT_SUCCESS);
@@ -4271,9 +4353,8 @@ TEST_CASE("spec v9 #5 (revised): the pending-release allowance — NOT_READY pas
 	CHECK(scm_c_wake_drain(f, 0, id) == 0);
 	// One fence signals: the reclaim thread wakes the stream (the frame is still pending).
 	scm_gpu_fence_signal(fa);
-	REQUIRE(wait_until([&] { return !scm_gpu_fence_is_open(fa); }, 100));
-	std::this_thread::sleep_for(std::chrono::milliseconds(10));
-	CHECK(scm_c_wake_drain(f, 0, id) > 0);
+	REQUIRE(wait_until([&] { return !scm_gpu_fence_is_open(fa); }));
+	CHECK(wait_until([&] { return scm_c_wake_drain(f, 0, id) > 0; }));
 	ready = false;
 	REQUIRE(scm_c_gpu_acquire(f, 0, id, &ready, &d.fi, &d.g, d.buf, &d.sent) == XRT_SUCCESS);
 	CHECK(ready); // the frame that waited, now acquired
