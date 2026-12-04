@@ -686,11 +686,19 @@ TEST_CASE("plug-in iface: camera slots are appended after lift and platform-stat
 	      offsetof(xrt_plugin_iface, stereo_camera_request_still) + sizeof(void *));
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_still) ==
 	      offsetof(xrt_plugin_iface, stereo_camera_poll_still) + sizeof(void *));
-	// The calibration generation slot follows the v8 set; it is the new last slot.
+	// The calibration generation slot follows the v8 set.
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) ==
 	      offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *));
-	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *) ==
-	      sizeof(xrt_plugin_iface));
+	// v9 GPU frames (spec §9c): four slots after it, in this order; release_gpu_frame is the new last slot.
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_gpu_caps) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_set_delivery) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_get_gpu_caps) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_take_gpu_frame) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_set_delivery) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_take_gpu_frame) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *) == sizeof(xrt_plugin_iface));
 	{
 		// A plug-in built against the v8 set alone (struct_size ends at release_still) has no generation slot.
 		xrt_plugin_iface older{};
@@ -744,6 +752,82 @@ static xrt_result_t
 fake_create_dp_gl_for_screen(xrt_plugin_instance *, void *, const xrt_screen_binding *, xrt_display_processor_gl **)
 {
 	return XRT_SUCCESS;
+}
+
+TEST_CASE("plug-in iface: v9 GPU-frame slots come as a set, struct_size-gated (spec §9c)", "[stereo_camera]")
+{
+#ifndef XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES
+#error "XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES must be defined with the v9 slots"
+#endif
+	// The frame descriptor and the caps are ABI: fixed-width members, one layout on every 64-bit target.
+	if (sizeof(void *) == 8) {
+		CHECK(sizeof(xrt_plugin_stereo_camera_gpu_caps) == 16);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_caps, max_frames_out) == 8);
+		CHECK(sizeof(xrt_plugin_stereo_camera_gpu_frame) == 112);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, flags) == 4);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, buffer) == 8);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, buffer_id) == 24);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, buffer_set) == 40);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, eye_rect) == 48);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, eye_rotation) == 80);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, acquire_fence) == 84);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, ycbcr_model) == 92);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, ycbcr_range) == 96);
+		CHECK(offsetof(xrt_plugin_stereo_camera_gpu_frame, token) == 104);
+	}
+	// The values the runtime forwards unchanged equal the public enums.
+	CHECK((uint32_t)XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU == 0u);
+	CHECK((uint32_t)XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU == 1u);
+	CHECK((uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR != (uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8);
+	CHECK((uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR != (uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12);
+	CHECK((uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR != (uint32_t)XRT_PLUGIN_STEREO_CAMERA_FORMAT_BGRA8);
+
+	xrt_plugin_iface iface{};
+	iface.stereo_camera_get_gpu_caps = [](xrt_plugin_instance *, uint32_t,
+	                                      xrt_plugin_stereo_camera_gpu_caps *) -> xrt_result_t {
+		return XRT_SUCCESS;
+	};
+	iface.stereo_camera_set_delivery = [](xrt_plugin_stereo_camera *, uint32_t, uint32_t) -> xrt_result_t {
+		return XRT_SUCCESS;
+	};
+	iface.stereo_camera_take_gpu_frame = [](xrt_plugin_stereo_camera *,
+	                                        xrt_plugin_stereo_camera_gpu_frame *) -> xrt_result_t {
+		return XRT_SUCCESS;
+	};
+	iface.stereo_camera_release_gpu_frame = [](xrt_plugin_stereo_camera *, uint64_t) {};
+	iface.struct_size = (uint32_t)sizeof(xrt_plugin_iface);
+	CHECK(xrt_plugin_iface_has_stereo_camera_gpu_frames(&iface));
+
+	// A plug-in built before v9 (struct_size ends at the calibration generation slot) has none of them.
+	iface.struct_size =
+	    (uint32_t)(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *));
+	CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&iface));
+	// A struct_size that stops one slot short of the set is not the set.
+	iface.struct_size = (uint32_t)offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame);
+	CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&iface));
+	// Each slot is required.
+	iface.struct_size = (uint32_t)sizeof(xrt_plugin_iface);
+	{
+		xrt_plugin_iface c = iface;
+		c.stereo_camera_get_gpu_caps = nullptr;
+		CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&c));
+	}
+	{
+		xrt_plugin_iface c = iface;
+		c.stereo_camera_set_delivery = nullptr;
+		CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&c));
+	}
+	{
+		xrt_plugin_iface c = iface;
+		c.stereo_camera_take_gpu_frame = nullptr;
+		CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&c));
+	}
+	{
+		xrt_plugin_iface c = iface;
+		c.stereo_camera_release_gpu_frame = nullptr;
+		CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(&c));
+	}
+	CHECK_FALSE(xrt_plugin_iface_has_stereo_camera_gpu_frames(nullptr));
 }
 
 TEST_CASE("plug-in iface: create_dp_gl_for_screen is struct_size-gated (multi-screen M6, GL)", "[stereo_camera]")

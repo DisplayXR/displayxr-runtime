@@ -1296,6 +1296,26 @@ index)` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`) — the plug-in 
 `stereo_camera_get_calibration` would return different numbers or a different source; the service
 re-reads the calibration and moves the frames' `calibrationGeneration` (spec §9b).
 
+Four more after it, now the last members (XR_DXR_stereo_camera v9 GPU frames; gated by `struct_size`,
+no API bump; `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`):
+
+```c
+xrt_result_t (*stereo_camera_get_gpu_caps)(inst, index, struct xrt_plugin_stereo_camera_gpu_caps *out);
+xrt_result_t (*stereo_camera_set_delivery)(cam, uint32_t delivery, uint32_t flags);   // CPU / GPU, NEW_BUFFER_SET
+xrt_result_t (*stereo_camera_take_gpu_frame)(cam, struct xrt_plugin_stereo_camera_gpu_frame *out);
+void         (*stereo_camera_release_gpu_frame)(cam, uint64_t token);                // any thread, before close
+```
+
+They come as a set (`xrt_plugin_iface_has_stereo_camera_gpu_frames()`): a camera whose caps advertise
+`XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS` can be switched by the runtime, and only by the runtime, to GPU
+delivery. Its frames are then `XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR` (no pixels); the runtime takes
+each frame's per-eye buffers (AHardwareBuffer on Android), crop, turn, acquire fences and Y'CbCr model
+and range, holds at most `max_frames_out` of them, and gives each back exactly once, from any thread,
+before it closes the camera. `NEW_BUFFER_SET` (implied by any change of delivery and by `set_mode`)
+stops all writes into buffers handed out so far before the call returns. Rules: [spec
+§9c](../specs/extensions/XR_DXR_stereo_camera.md#9c-plug-in-contract-spec-v9-gpu-frames--in-xrt_pluginh).
+`tests_stereo_camera` pins the order and the descriptor layout (112 bytes on 64-bit).
+
 ## Aux surface — separate from the iface
 
 Logging, debug-variable tracking, frame metrics, Perfetto tracing, and unique-ID generation are **not** plumbed through this iface. Plug-ins reach them by linking the runtime DLL's import library (`DisplayXRClient.lib`) and getting `__declspec(dllimport)`'d symbols. See [ADR-019](../adr/ADR-019-vendor-plugin-aux-boundary.md) for the rationale.
