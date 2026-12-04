@@ -4164,12 +4164,14 @@ TEST_CASE("spec v9 #20: a CPU stream is never ended by the GPU path", "[stereo_c
 		scm_gpu_fence_signal(late);
 		REQUIRE(scm_c_stream_stop(f, 0, g2) == XRT_SUCCESS);
 		scm_c_disconnect(f, 0);
-		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		// The CPU stream keeps delivering after all of that. Wait for frames rather than
+		// a fixed time: Windows' sleep granularity (~15 ms) makes the sampler slow.
+		const int before = frames.load();
+		CHECK(wait_until([&] { return frames.load() > before + 20; }, 5000));
 		stop = true;
 		sampler.join();
 		CHECK(monotonic);
 		CHECK(max_gap <= 500 * 1000 * 1000);
-		CHECK(frames > 20);
 		std::vector<uint32_t> states;
 		CHECK(ended_reasons(f, 1, c, &states).empty());
 		CHECK(std::find(states.begin(), states.end(), (uint32_t)XRT_STEREO_CAMERA_STATE_SUSPENDED) ==
