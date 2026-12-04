@@ -13,7 +13,7 @@ https://updates.displayxr.org/catalog/v1/stable.json (+ .sig) by
                             [--previous URL|FILE] [--out-v2 DIR2]
     gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig]
     gen_catalog.py validate-detect displayxr-detect.json
-    gen_catalog.py pending  DIR/stable.json
+    gen_catalog.py pending  DIR/stable.json [--v2 DIR2/stable.json]
 
 Display plug-ins (kind "display_plugin") describe themselves (#2737): each release
 may attach a `displayxr-detect.json` (schema 1: id, label, registry_version,
@@ -1948,10 +1948,30 @@ def pending_components(catalog):
             if comp.get("windows", {}).get("version") != comp.get("recommended")]
 
 
+def pending_items_v2(catalog2):
+    """Schema-2 items whose Windows asset is missing or older than the item's
+    version. The schema-2-only components (the demo apps, the conversion and
+    tracking providers, the shell) have no schema-1 entry and no carry-forward, so
+    a run that looks before their signed asset lands lists the item with NO Windows
+    asset ("Not available" on the installer's component page) -- and, before this,
+    reported nothing pending, so no re-check ever ran. Media Player 1.26.0,
+    2026-12-02: signed 9 min after the only catalog run, unlisted until a manual run."""
+    out = []
+    for item in catalog2.get("items", []):
+        asset = item.get("assets", {}).get(V2_PLATFORM_WINDOWS)
+        if asset is None or asset.get("version") != item.get("version"):
+            out.append(item["id"])
+    return out
+
+
 def cmd_pending(args):
     with open(args.catalog, encoding="utf-8") as f:
         cat = json.load(f)
-    for name in pending_components(cat):
+    names = pending_components(cat)
+    if getattr(args, "v2", None):
+        with open(args.v2, encoding="utf-8") as f:
+            names += [i for i in pending_items_v2(json.load(f)) if i not in names]
+    for name in names:
         print(name)
     return 0
 
@@ -2008,6 +2028,8 @@ def main():
 
     p = sub.add_parser("pending", help="print the components whose pin is not listed yet, one per line")
     p.add_argument("catalog", help="path to stable.json")
+    p.add_argument("--v2", metavar="FILE",
+                   help="also report the schema-2 items of FILE whose Windows asset is missing or behind")
     p.set_defaults(func=cmd_pending)
 
     args = ap.parse_args()

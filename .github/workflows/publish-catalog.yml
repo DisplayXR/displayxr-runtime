@@ -173,7 +173,10 @@ jobs:
         id: pending
         run: |
           set -euo pipefail
-          names=$(python scripts/gen_catalog.py pending out/stable.json | tr -d '\r' | paste -sd' ' -)
+          # Schema-2-only items (the apps, the providers) are not in out/stable.json;
+          # without --v2 an unsigned app was listed with no Windows asset and never re-checked.
+          v2=(); [ -f out-v2/stable.json ] && v2=(--v2 out-v2/stable.json)
+          names=$(python scripts/gen_catalog.py pending out/stable.json "${v2[@]}" | tr -d '\r' | paste -sd' ' -)
           echo "names=$names" >> "$GITHUB_OUTPUT"
           if [ -n "$names" ]; then
             echo "::notice::not listed at their pin yet (unsigned or missing asset): $names"
