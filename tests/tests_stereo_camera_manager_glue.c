@@ -137,6 +137,9 @@ struct scm_fixture
 {
 	struct ipc_server server;
 	struct ipc_client_state ics;
+	//! Spec v9 tests: a second connection (another consent subject).
+	struct ipc_client_state ics2;
+	bool gpu_platform; //!< scm_create_gpu installed the platform hooks
 	struct ipc_server_stereo_camera *mgr;
 	struct u_stereo_uvc_config cfg;
 	// Read-only view of the last stream's ring.
@@ -295,6 +298,10 @@ static enum u_camera_consent_prompt_answer
 scm_share_prompt(void *ctx, const char *consumer_exe, long consumer_pid, const char *app_name, const char *app_exe,
                  uint32_t timeout_ms);
 
+//! Spec v9: set by scm_create_gpu for the one create it makes (kill switch, fake ops).
+static int32_t g_create_gpu_buffers = 0;
+static const struct ipc_server_stereo_camera_gpu_ops *g_create_gpu_ops = NULL;
+
 static struct scm_fixture *
 create_with_apps(const struct u_stereo_uvc_config *cfg,
                  struct xrt_instance *xinst,
@@ -341,6 +348,9 @@ create_with_apps(const struct u_stereo_uvc_config *cfg,
 	o.share_prompt_mode = ao->prompt_mode;
 	o.share_resolution = 1; // 720p, whatever the user store says
 	o.share_prompt = scm_share_prompt;
+	// Spec v9: off for every fixture but scm_create_gpu's, whatever the environment says.
+	o.gpu_buffers = g_create_gpu_buffers != 0 ? g_create_gpu_buffers : -1;
+	o.gpu_ops = g_create_gpu_ops;
 	f->mgr = ipc_server_stereo_camera_create_ex(xinst, &o);
 	f->server.stereo_camera = f->mgr;
 	ipc_server_stereo_camera_attach_server(f->mgr, &f->server);
@@ -353,6 +363,10 @@ create_with_apps(const struct u_stereo_uvc_config *cfg,
 	}
 	f->ics.server = &f->server;
 	f->ics.client_state.client_class = XRT_CLIENT_CLASS_CAMERA_CONSUMER;
+	f->ics2.server = &f->server;
+	f->ics2.client_state.client_class = XRT_CLIENT_CLASS_CAMERA_CONSUMER;
+	f->ics.stereo_camera_sent_fences[0] = f->ics.stereo_camera_sent_fences[1] = -1;
+	f->ics2.stereo_camera_sent_fences[0] = f->ics2.stereo_camera_sent_fences[1] = -1;
 #ifdef XRT_OS_WINDOWS
 	f->ics.peer_pid = (long)GetCurrentProcessId();
 	f->section = NULL;
@@ -360,6 +374,7 @@ create_with_apps(const struct u_stereo_uvc_config *cfg,
 	f->ics.peer_pid = (long)getpid();
 	f->section = -1;
 #endif
+	f->ics2.peer_pid = f->ics.peer_pid + 1;
 	return f;
 }
 
@@ -483,7 +498,11 @@ scm_destroy(struct scm_fixture *f)
 	unmap(f);
 	ipc_server_client_stereo_camera_link_release(&f->ics);
 	ipc_server_client_stereo_camera_release(&f->ics);
+	ipc_server_client_stereo_camera_release(&f->ics2);
 	ipc_server_stereo_camera_destroy(&f->mgr);
+	if (f->gpu_platform) {
+		ipc_server_stereo_camera_set_platform(NULL);
+	}
 	free(f);
 }
 
@@ -1713,4 +1732,861 @@ xrt_result_t
 scm_release_still(struct scm_fixture *f, uint64_t stream_id, uint64_t request_id)
 {
 	return ipc_handle_stereo_camera_release_still(&f->ics, stream_id, request_id);
+}
+
+
+/*
+ *
+ * Spec v9 §5.10: the fake GPU-frame source and the fake manager ops.
+ *
+ */
+
+#define GF_MODES 3
+#define GF_POOL 24     //!< buffers per eye per set (more than any budget: never starved within it)
+#define GF_OUT_MAX 64  //!< outstanding-token table
+#define GF_SETS 256    //!< write log, by set id
+#define GF_MARGIN_X 8u //!< the eye sits inside its buffer at this offset
+#define GF_MARGIN_Y 4u
+#define GF_FENCE_BASE 7000
+#define GF_FENCE_MAX 8192
+
+static const uint32_t k_gf_modes[GF_MODES][2] = {{320, 240}, {320, 180}, {640, 480}};
+
+struct gf_buffer
+{
+	uint64_t id; //!< 0 = unused slot
+	uint32_t w, h;
+	uint8_t *y;
+	bool out;    //!< part of a frame the runtime holds
+	bool orphan; //!< its set was retired while it was out: freed at its release
+};
+
+static struct
+{
+	pthread_mutex_t lock;
+	struct scm_gpu_options o;
+	struct scm_gpu_stats st;
+	uint32_t mode;
+	bool last_wait_gpu; //!< the last wait_frame returned a GPU_PAIR not taken yet
+	uint64_t next_token;
+	uint64_t next_buffer_id; //!< per set: ids restart with each set (unique within one, §9c)
+	uint64_t late_set;       //!< late_frame: the retired set the next take reports
+	uint64_t late_token;     //!< the late capture out now (0 = none)
+	uint64_t late_wait;      //!< the wait count when it was taken
+	uint64_t waits;
+	struct
+	{
+		bool used;
+		uint64_t token;
+		uint64_t sequence; //!< the wait_frame sequence (= the client's frameIndex)
+		struct gf_buffer *buf[2];
+	} out[GF_OUT_MAX];
+	struct gf_buffer *pool[2][GF_POOL]; //!< the current set's buffers
+	uint8_t *cpu_frame;
+	uint64_t seq;
+	uint64_t writes[GF_SETS];
+	int64_t last_write_ns[GF_SETS];
+	// Fake fences: fd -> object; object -> signalled.
+	struct
+	{
+		bool open;
+		uint32_t obj;
+	} fd[GF_FENCE_MAX];
+	bool signalled[GF_FENCE_MAX];
+	uint32_t next_fd, next_obj;
+	struct scm_fence_stats fs;
+	int32_t buffer_refs;
+} g_gf = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+uint8_t
+scm_gpu_pattern(uint32_t eye, uint32_t x, uint32_t y)
+{
+	return (uint8_t)((7u * x + 13u * y + 90u * eye) & 255u);
+}
+
+/*!
+ * The scene both deliveries show, at mode (@p w x @p h): every mode is the
+ * same 4:3 field of view at 320 / w scale, a 16:9 mode its centred rows — so
+ * a 320x180 frame equals the centred rows of a 320x240 one, pixel for pixel.
+ */
+static uint8_t
+gf_pattern(uint32_t eye, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	const uint32_t full_h = w * 3u / 4u;
+	return scm_gpu_pattern(eye, x * 320u / w, (y + (full_h - h) / 2u) * 320u / w);
+}
+
+static void
+gf_published(uint32_t *out_w, uint32_t *out_h)
+{
+	*out_w = k_gf_modes[g_gf.mode][0];
+	*out_h = k_gf_modes[g_gf.mode][1];
+}
+
+// --- fences (lock held) ---
+
+static int
+gf_fd_new_locked(uint32_t obj)
+{
+	if (g_gf.next_fd >= GF_FENCE_MAX) {
+		return -1;
+	}
+	const uint32_t k = g_gf.next_fd++;
+	g_gf.fd[k].open = true;
+	g_gf.fd[k].obj = obj;
+	g_gf.fs.created++;
+	g_gf.fs.open++;
+	return GF_FENCE_BASE + (int)k;
+}
+
+static bool
+gf_fd_valid_locked(int fd)
+{
+	return fd >= GF_FENCE_BASE && fd < GF_FENCE_BASE + (int)g_gf.next_fd;
+}
+
+int
+scm_gpu_fence_new(bool signalled)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const uint32_t obj = g_gf.next_obj++;
+	g_gf.signalled[obj % GF_FENCE_MAX] = signalled;
+	const int fd = gf_fd_new_locked(obj % GF_FENCE_MAX);
+	pthread_mutex_unlock(&g_gf.lock);
+	return fd;
+}
+
+void
+scm_gpu_fence_signal(int fd)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	if (gf_fd_valid_locked(fd)) {
+		g_gf.signalled[g_gf.fd[fd - GF_FENCE_BASE].obj] = true;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+void
+scm_gpu_fence_stats(struct scm_fence_stats *out)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	*out = g_gf.fs;
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+bool
+scm_gpu_fence_is_open(int fd)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const bool open = gf_fd_valid_locked(fd) && g_gf.fd[fd - GF_FENCE_BASE].open;
+	pthread_mutex_unlock(&g_gf.lock);
+	return open;
+}
+
+static int
+gf_op_fence_dup(void *ctx, int fd)
+{
+	(void)ctx;
+	pthread_mutex_lock(&g_gf.lock);
+	int r = -1;
+	if (gf_fd_valid_locked(fd) && g_gf.fd[fd - GF_FENCE_BASE].open) {
+		r = gf_fd_new_locked(g_gf.fd[fd - GF_FENCE_BASE].obj);
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return r;
+}
+
+static void
+gf_op_fence_close(void *ctx, int fd)
+{
+	(void)ctx;
+	pthread_mutex_lock(&g_gf.lock);
+	if (!gf_fd_valid_locked(fd)) {
+		g_gf.fs.unknown_closed++;
+	} else if (!g_gf.fd[fd - GF_FENCE_BASE].open) {
+		g_gf.fs.double_closed++;
+	} else {
+		g_gf.fd[fd - GF_FENCE_BASE].open = false;
+		g_gf.fs.closed++;
+		g_gf.fs.open--;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+static int
+gf_op_fence_wait(void *ctx, int fd, int32_t timeout_ms)
+{
+	(void)ctx;
+	(void)timeout_ms;
+	pthread_mutex_lock(&g_gf.lock);
+	int r = -1;
+	if (gf_fd_valid_locked(fd) && g_gf.fd[fd - GF_FENCE_BASE].open) {
+		r = g_gf.signalled[g_gf.fd[fd - GF_FENCE_BASE].obj] ? 1 : 0;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return r;
+}
+
+static void
+gf_op_buffer_acquire(void *ctx, void *buffer)
+{
+	(void)ctx;
+	(void)buffer;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.buffer_refs++;
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+static void
+gf_op_buffer_release(void *ctx, void *buffer)
+{
+	(void)ctx;
+	(void)buffer;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.buffer_refs--;
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+int32_t
+scm_gpu_buffer_refs(void)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const int32_t n = g_gf.buffer_refs;
+	pthread_mutex_unlock(&g_gf.lock);
+	return n;
+}
+
+static struct ipc_server_stereo_camera_gpu_ops g_gf_ops = {
+    .platform_has_buffers = true,
+    .buffer_acquire = gf_op_buffer_acquire,
+    .buffer_release = gf_op_buffer_release,
+    .fence_dup = gf_op_fence_dup,
+    .fence_close = gf_op_fence_close,
+    .fence_wait = gf_op_fence_wait,
+};
+
+// --- the source (lock held) ---
+
+//! A new set: the old set's buffers that are not out are freed; out ones stay with their frame.
+static void
+gf_new_set_locked(void)
+{
+	g_gf.st.set++;
+	g_gf.next_buffer_id = 0;
+	for (int e = 0; e < 2; e++) {
+		for (uint32_t i = 0; i < GF_POOL; i++) {
+			struct gf_buffer *b = g_gf.pool[e][i];
+			if (b != NULL && !b->out) {
+				free(b->y);
+				free(b);
+			} else if (b != NULL) {
+				b->orphan = true; // its frame still holds it
+			}
+			g_gf.pool[e][i] = NULL;
+		}
+	}
+}
+
+static uint32_t
+gf_enumerate(struct xrt_plugin_instance *inst, uint32_t capacity, struct xrt_plugin_stereo_camera_info *out)
+{
+	(void)inst;
+	if (capacity >= 1 && out != NULL) {
+		snprintf(out->display_name, sizeof(out->display_name), "gpu fake");
+		snprintf(out->device_identity, sizeof(out->device_identity), "gpu-0001");
+		pthread_mutex_lock(&g_gf.lock);
+		out->flags = g_gf.o.cam_flags_set
+		                 ? g_gf.o.cam_flags
+		                 : (XRT_PLUGIN_STEREO_CAMERA_NATIVELY_RECTIFIED | XRT_PLUGIN_STEREO_CAMERA_CALIBRATED);
+		if (g_gf.o.front_rule) {
+			out->flags |= XRT_PLUGIN_STEREO_CAMERA_USER_FACING;
+		}
+		pthread_mutex_unlock(&g_gf.lock);
+		out->eye_width = 320;
+		out->eye_height = 240;
+		out->max_frame_rate = 200.0f;
+		out->native_format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
+	}
+	return 1;
+}
+
+static uint32_t
+gf_enumerate_modes(struct xrt_plugin_instance *inst,
+                   uint32_t index,
+                   uint32_t capacity,
+                   struct xrt_plugin_stereo_camera_mode *out)
+{
+	(void)inst;
+	(void)index;
+	for (uint32_t i = 0; i < GF_MODES && i < capacity && out != NULL; i++) {
+		out[i].struct_size = (uint32_t)sizeof(out[i]);
+		out[i].eye_width = k_gf_modes[i][0];
+		out[i].eye_height = k_gf_modes[i][1];
+		out[i].max_frame_rate = 200.0f;
+		out[i].flags = XRT_PLUGIN_STEREO_CAMERA_MODE_STREAM;
+	}
+	return GF_MODES;
+}
+
+static xrt_result_t
+gf_set_mode(struct xrt_plugin_stereo_camera *cam, uint32_t mode_index)
+{
+	(void)cam;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.st.set_mode_calls++;
+	xrt_result_t xret = XRT_ERROR_INPUT_UNSUPPORTED;
+	if (mode_index < GF_MODES) {
+		if (mode_index != g_gf.mode && g_gf.st.delivery == 1) {
+			gf_new_set_locked(); // §9c: new buffers at a mode switch
+		}
+		g_gf.mode = mode_index;
+		gf_published(&g_gf.st.run_w, &g_gf.st.run_h);
+		xret = XRT_SUCCESS;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return xret;
+}
+
+static xrt_result_t
+gf_open(struct xrt_plugin_instance *inst, uint32_t index, struct xrt_plugin_stereo_camera **out_cam)
+{
+	(void)inst;
+	(void)index;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.st.opens++;
+	g_gf.st.delivery = 0;
+	g_gf.mode = 0;
+	gf_published(&g_gf.st.run_w, &g_gf.st.run_h);
+	gf_new_set_locked(); // a reopen = new buffers
+	g_gf.last_wait_gpu = false;
+	pthread_mutex_unlock(&g_gf.lock);
+	*out_cam = (struct xrt_plugin_stereo_camera *)calloc(1, sizeof(struct xrt_plugin_stereo_camera));
+	return *out_cam != NULL ? XRT_SUCCESS : XRT_ERROR_ALLOCATION;
+}
+
+static void
+gf_close(struct xrt_plugin_stereo_camera *cam)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.st.closes++;
+	if (g_gf.st.out > 0) {
+		g_gf.st.close_with_out++; // §9c: every GPU frame is given back before close
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	free(cam);
+}
+
+static uint32_t
+gf_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct xrt_plugin_stereo_camera_frame *out)
+{
+	(void)cam;
+	(void)timeout_ns;
+	pthread_mutex_lock(&g_gf.lock);
+	const uint32_t ms = g_gf.o.frame_ms != 0 ? g_gf.o.frame_ms : 5u;
+	pthread_mutex_unlock(&g_gf.lock);
+	os_nanosleep((int64_t)ms * 1000 * 1000);
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.waits++;
+	uint32_t w = 0, h = 0;
+	gf_published(&w, &h);
+	memset(out, 0, sizeof(*out));
+	g_gf.seq++;
+	out->sequence = g_gf.seq;
+	out->time_ns = (int64_t)os_monotonic_get_ns();
+	out->time_is_exposure = true;
+	out->width = 2 * w;
+	out->height = h;
+	g_gf.st.emitted++;
+	if (g_gf.st.delivery == 1) {
+		out->format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR;
+		g_gf.last_wait_gpu = true;
+		g_gf.st.gpu_emitted++;
+		pthread_mutex_unlock(&g_gf.lock);
+		return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
+	}
+	g_gf.last_wait_gpu = false;
+	const size_t y_size = (size_t)2 * w * h;
+	uint8_t *buf = (uint8_t *)realloc(g_gf.cpu_frame, y_size + y_size / 2);
+	if (buf == NULL) {
+		pthread_mutex_unlock(&g_gf.lock);
+		return XRT_PLUGIN_STEREO_CAMERA_WAIT_ERROR;
+	}
+	g_gf.cpu_frame = buf;
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t x = 0; x < 2 * w; x++) {
+			buf[(size_t)y * 2 * w + x] = gf_pattern(x >= w ? 1u : 0u, x % w, y, w, h);
+		}
+	}
+	memset(buf + y_size, 128, y_size / 2);
+	out->format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
+	out->planes[0] = buf;
+	out->planes[1] = buf + y_size;
+	out->pitches[0] = 2 * w;
+	out->pitches[1] = 2 * w;
+	pthread_mutex_unlock(&g_gf.lock);
+	return XRT_PLUGIN_STEREO_CAMERA_WAIT_OK;
+}
+
+static void
+gf_release_frame(struct xrt_plugin_stereo_camera *cam)
+{
+	(void)cam;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.last_wait_gpu = false;
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+static xrt_result_t
+gf_get_gpu_caps(struct xrt_plugin_instance *inst, uint32_t index, struct xrt_plugin_stereo_camera_gpu_caps *out)
+{
+	(void)inst;
+	(void)index;
+	pthread_mutex_lock(&g_gf.lock);
+	out->flags = g_gf.o.gpu_flags_set ? g_gf.o.gpu_flags : XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS;
+	out->max_frames_out = g_gf.o.max_frames_out != 0 ? g_gf.o.max_frames_out : 8u;
+	pthread_mutex_unlock(&g_gf.lock);
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+gf_set_delivery(struct xrt_plugin_stereo_camera *cam, uint32_t delivery, uint32_t flags)
+{
+	(void)cam;
+	pthread_mutex_lock(&g_gf.lock);
+	g_gf.st.set_delivery_calls++;
+	if (delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU && g_gf.o.refuse_delivery) {
+		pthread_mutex_unlock(&g_gf.lock);
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	if ((flags & XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET) != 0) {
+		g_gf.st.new_set_calls++;
+	}
+	if (delivery != g_gf.st.delivery || (flags & XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET) != 0) {
+		if (g_gf.o.late_frame && g_gf.st.delivery == 1u && delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+			g_gf.late_set = g_gf.st.set;
+		}
+		gf_new_set_locked(); // any change of delivery retires the set (§9c)
+	}
+	g_gf.st.delivery = delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU ? 1u : 0u;
+	pthread_mutex_unlock(&g_gf.lock);
+	return XRT_SUCCESS;
+}
+
+//! A free buffer of the current set for an eye of @p w x @p h before the turn (lock held).
+static struct gf_buffer *
+gf_pick_locked(int eye, uint32_t w, uint32_t h)
+{
+	for (uint32_t i = 0; i < GF_POOL; i++) {
+		struct gf_buffer *b = g_gf.pool[eye][i];
+		if (b != NULL && !b->out && b->w == w + 2 * GF_MARGIN_X && b->h == h + 2 * GF_MARGIN_Y) {
+			return b;
+		}
+	}
+	for (uint32_t i = 0; i < GF_POOL; i++) {
+		if (g_gf.pool[eye][i] == NULL) {
+			struct gf_buffer *b = (struct gf_buffer *)calloc(1, sizeof(*b));
+			g_gf.pool[eye][i] = b;
+			b->id = ++g_gf.next_buffer_id;
+			b->w = w + 2 * GF_MARGIN_X;
+			b->h = h + 2 * GF_MARGIN_Y;
+			b->y = (uint8_t *)calloc((size_t)b->w * b->h, 1);
+			return b;
+		}
+	}
+	return NULL;
+}
+
+static xrt_result_t
+gf_take_gpu_frame(struct xrt_plugin_stereo_camera *cam, struct xrt_plugin_stereo_camera_gpu_frame *out)
+{
+	(void)cam;
+	pthread_mutex_lock(&g_gf.lock);
+	if (!g_gf.last_wait_gpu) {
+		g_gf.st.take_without_wait++;
+		pthread_mutex_unlock(&g_gf.lock);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	const uint32_t budget = g_gf.o.max_frames_out != 0 ? g_gf.o.max_frames_out : 8u;
+	if (g_gf.st.out >= budget) {
+		g_gf.st.out_over_budget++;
+	}
+	uint32_t few = 0, feh = 0;
+	gf_published(&few, &feh);
+	const uint32_t rot = g_gf.o.rotation;
+	const bool turned = rot == 90 || rot == 270;
+	const uint32_t w = turned ? feh : few, h = turned ? few : feh; // the eye before the turn
+	int32_t slot = -1;
+	for (int32_t i = 0; i < GF_OUT_MAX && slot < 0; i++) {
+		if (!g_gf.out[i].used) {
+			slot = i;
+		}
+	}
+	struct gf_buffer *b[2] = {gf_pick_locked(0, w, h), gf_pick_locked(1, w, h)};
+	if (slot < 0 || b[0] == NULL || b[1] == NULL) {
+		g_gf.st.starved++;
+		pthread_mutex_unlock(&g_gf.lock);
+		return XRT_ERROR_ALLOCATION;
+	}
+	for (int e = 0; e < 2; e++) {
+		if (b[e]->out) {
+			g_gf.st.held_written++;
+		}
+		// Write the eye before the turn: pre-turn (u, v) lands at (x, y) after a
+		// clockwise turn by rot, and takes the published pattern there.
+		for (uint32_t v = 0; v < h; v++) {
+			for (uint32_t u = 0; u < w; u++) {
+				uint32_t x = u, y = v;
+				switch (rot) {
+				case 90: x = h - 1 - v, y = u; break;
+				case 180: x = w - 1 - u, y = h - 1 - v; break;
+				case 270: x = v, y = w - 1 - u; break;
+				default: break;
+				}
+				b[e]->y[(size_t)(v + GF_MARGIN_Y) * b[e]->w + u + GF_MARGIN_X] =
+				    gf_pattern((uint32_t)e, x, y, few, feh);
+			}
+		}
+		b[e]->out = true;
+		out->buffer[e] = b[e];
+		out->buffer_id[e] = b[e]->id;
+		out->eye_rect[e][0] = GF_MARGIN_X;
+		out->eye_rect[e][1] = GF_MARGIN_Y;
+		out->eye_rect[e][2] = w;
+		out->eye_rect[e][3] = h;
+		out->acquire_fence[e] = -1;
+		if (g_gf.o.fences) {
+			const uint32_t obj = g_gf.next_obj++ % GF_FENCE_MAX;
+			g_gf.signalled[obj] = true;
+			out->acquire_fence[e] = gf_fd_new_locked(obj);
+		}
+	}
+	const uint64_t set = g_gf.st.set;
+	if (set < GF_SETS) {
+		g_gf.writes[set]++;
+		g_gf.last_write_ns[set] = (int64_t)os_monotonic_get_ns();
+	}
+	out->buffer_set = set;
+	if (g_gf.late_set != 0) {
+		out->buffer_set = g_gf.late_set; // a capture of the retired set, landing late
+		g_gf.late_set = 0;
+		g_gf.st.late_frames++;
+		g_gf.st.late_sequence = g_gf.seq;
+	}
+	out->eye_rotation = rot;
+	out->ycbcr_model = 1; // BT.601
+	out->ycbcr_range = 1; // full
+	out->token = ++g_gf.next_token;
+	g_gf.out[slot].used = true;
+	g_gf.out[slot].token = out->token;
+	g_gf.out[slot].sequence = g_gf.seq;
+	if (out->buffer_set != set) {
+		g_gf.late_token = out->token;
+		g_gf.late_wait = g_gf.waits;
+	}
+	g_gf.out[slot].buf[0] = b[0];
+	g_gf.out[slot].buf[1] = b[1];
+	g_gf.st.takes++;
+	g_gf.st.out++;
+	if (g_gf.st.out > g_gf.st.max_out_seen) {
+		g_gf.st.max_out_seen = g_gf.st.out;
+	}
+	g_gf.last_wait_gpu = false;
+	pthread_mutex_unlock(&g_gf.lock);
+	return XRT_SUCCESS;
+}
+
+static void
+gf_release_gpu_frame(struct xrt_plugin_stereo_camera *cam, uint64_t token)
+{
+	(void)cam;
+	pthread_mutex_lock(&g_gf.lock);
+	bool found = false;
+	for (uint32_t i = 0; i < GF_OUT_MAX && !found; i++) {
+		if (g_gf.out[i].used && g_gf.out[i].token == token) {
+			found = true;
+			if (token == g_gf.late_token) {
+				if (g_gf.waits != g_gf.late_wait) {
+					g_gf.st.late_held_past_wait++;
+				}
+				g_gf.late_token = 0;
+			}
+			for (int e = 0; e < 2; e++) {
+				struct gf_buffer *b = g_gf.out[i].buf[e];
+				b->out = false;
+				if (b->orphan) { // a buffer of a retired set goes with its last frame
+					free(b->y);
+					free(b);
+				}
+			}
+			memset(&g_gf.out[i], 0, sizeof(g_gf.out[i]));
+			g_gf.st.out--;
+			g_gf.st.releases++;
+		}
+	}
+	if (!found) {
+		if (token != 0 && token <= g_gf.next_token) {
+			g_gf.st.double_releases++;
+		} else {
+			g_gf.st.unknown_releases++;
+		}
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+void
+scm_gpu_get_stats(struct scm_gpu_stats *out)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	*out = g_gf.st;
+	pthread_mutex_unlock(&g_gf.lock);
+}
+
+uint64_t
+scm_gpu_set_writes(uint64_t set, int64_t *out_last_ns)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const uint64_t n = set < GF_SETS ? g_gf.writes[set] : 0;
+	if (out_last_ns != NULL) {
+		*out_last_ns = set < GF_SETS ? g_gf.last_write_ns[set] : 0;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return n;
+}
+
+bool
+scm_gpu_buffer_y(const void *buffer, uint32_t *out_w, uint32_t *out_h, uint8_t *out, size_t cap)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	const struct gf_buffer *b = (const struct gf_buffer *)buffer;
+	bool ok = false;
+	for (int e = 0; e < 2 && !ok; e++) {
+		for (uint32_t i = 0; i < GF_POOL && !ok; i++) {
+			ok = g_gf.pool[e][i] == b;
+		}
+		for (uint32_t i = 0; i < GF_OUT_MAX && !ok; i++) {
+			ok = g_gf.out[i].used && g_gf.out[i].buf[e] == b;
+		}
+	}
+	if (ok && (size_t)b->w * b->h <= cap) {
+		*out_w = b->w;
+		*out_h = b->h;
+		memcpy(out, b->y, (size_t)b->w * b->h);
+	} else {
+		ok = false;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return ok;
+}
+
+static bool
+gf_peer_subject(void *ctx, long pid, long uid, char *out, size_t cap)
+{
+	(void)ctx;
+	(void)uid;
+#ifdef XRT_OS_WINDOWS
+	const long me = (long)GetCurrentProcessId();
+#else
+	const long me = (long)getpid();
+#endif
+	snprintf(out, cap, "%s", pid == me ? "app-a" : "app-b");
+	return true;
+}
+
+struct scm_fixture *
+scm_create_gpu(const struct scm_gpu_options *o)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	for (uint32_t i = 0; i < GF_OUT_MAX; i++) {
+		for (int e = 0; e < 2 && g_gf.out[i].used; e++) {
+			if (g_gf.out[i].buf[e]->orphan) {
+				free(g_gf.out[i].buf[e]->y);
+				free(g_gf.out[i].buf[e]);
+			}
+		}
+	}
+	for (int e = 0; e < 2; e++) {
+		for (uint32_t i = 0; i < GF_POOL; i++) {
+			if (g_gf.pool[e][i] != NULL) {
+				free(g_gf.pool[e][i]->y);
+				free(g_gf.pool[e][i]);
+			}
+		}
+	}
+	free(g_gf.cpu_frame);
+	{
+		pthread_mutex_t keep = g_gf.lock;
+		memset(&g_gf, 0, sizeof(g_gf));
+		g_gf.lock = keep;
+	}
+	g_gf.o = *o;
+	pthread_mutex_unlock(&g_gf.lock);
+
+	memset(&g_fake_iface, 0, sizeof(g_fake_iface));
+	g_fake_iface.struct_size = (uint32_t)sizeof(g_fake_iface);
+	g_fake_iface.stereo_camera_enumerate = gf_enumerate;
+	g_fake_iface.stereo_camera_get_calibration = v8_get_calibration;
+	g_fake_iface.stereo_camera_open = gf_open;
+	g_fake_iface.stereo_camera_wait_frame = gf_wait_frame;
+	g_fake_iface.stereo_camera_release_frame = gf_release_frame;
+	g_fake_iface.stereo_camera_close = gf_close;
+	g_fake_iface.stereo_camera_enumerate_modes = gf_enumerate_modes;
+	g_fake_iface.stereo_camera_set_mode = gf_set_mode;
+	g_fake_iface.stereo_camera_get_gpu_caps = gf_get_gpu_caps;
+	g_fake_iface.stereo_camera_set_delivery = gf_set_delivery;
+	g_fake_iface.stereo_camera_take_gpu_frame = gf_take_gpu_frame;
+	g_fake_iface.stereo_camera_release_gpu_frame = gf_release_gpu_frame;
+	if (o->no_slots) {
+		// A plug-in built before the §9c slots: its struct ends before them.
+		g_fake_iface.struct_size = (uint32_t)offsetof(struct xrt_plugin_iface, stereo_camera_get_gpu_caps);
+	}
+	memset(&g_fake_xinst, 0, sizeof(g_fake_xinst));
+	g_fake_xinst.get_active_plugin = fake_get_active_plugin;
+
+	struct ipc_server_stereo_camera_platform p;
+	memset(&p, 0, sizeof(p));
+	p.peer_subject = gf_peer_subject;
+	if (o->front_rule) {
+		p.user_facing_requires_presenting = true;
+		p.consumer_foreground = scm_consumer_foreground;
+		g_scm_foreground = false;
+	}
+	ipc_server_stereo_camera_set_platform(&p);
+
+	g_gf_ops.platform_has_buffers = !o->no_platform;
+	g_create_gpu_buffers = o->kill_switch < 0 ? -1 : 1;
+	g_create_gpu_ops = &g_gf_ops;
+	struct scm_fixture *f = create_with(NULL, &g_fake_xinst, -1, 0);
+	g_create_gpu_buffers = 0;
+	g_create_gpu_ops = NULL;
+	if (f != NULL) {
+		f->gpu_platform = true;
+	}
+	return f;
+}
+
+static volatile struct ipc_client_state *
+gf_ics(struct scm_fixture *f, int client)
+{
+	return client == 0 ? &f->ics : &f->ics2;
+}
+
+xrt_result_t
+scm_c_stream_create(struct scm_fixture *f,
+                    int client,
+                    const struct xrt_stereo_camera_stream_request *req,
+                    uint64_t *out_id)
+{
+	return ipc_handle_stereo_camera_stream_create(gf_ics(f, client), req, out_id);
+}
+
+xrt_result_t
+scm_c_stream_start(struct scm_fixture *f, int client, uint64_t id)
+{
+	return ipc_handle_stereo_camera_stream_start(gf_ics(f, client), id);
+}
+
+xrt_result_t
+scm_c_stream_stop(struct scm_fixture *f, int client, uint64_t id)
+{
+	return ipc_handle_stereo_camera_stream_stop(gf_ics(f, client), id);
+}
+
+xrt_result_t
+scm_c_stream_destroy(struct scm_fixture *f, int client, uint64_t id)
+{
+	return ipc_handle_stereo_camera_stream_destroy(gf_ics(f, client), id);
+}
+
+void
+scm_c_disconnect(struct scm_fixture *f, int client)
+{
+	ipc_server_client_stereo_camera_release(gf_ics(f, client));
+}
+
+xrt_result_t
+scm_c_layout(struct scm_fixture *f,
+             int client,
+             uint64_t id,
+             struct xrt_stereo_camera_stream_layout *out,
+             uint32_t *out_section_count)
+{
+	xrt_shmem_handle_t h = XRT_SHMEM_HANDLE_INVALID;
+	*out_section_count = 0;
+	return ipc_handle_stereo_camera_stream_get_section(gf_ics(f, client), id, out, 1, &h, out_section_count);
+}
+
+xrt_result_t
+scm_c_wake(struct scm_fixture *f, int client, uint64_t id, uint32_t *out_count)
+{
+	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	*out_count = 0;
+	return ipc_handle_stereo_camera_stream_get_wake(gf_ics(f, client), id, 1, &h, out_count);
+}
+
+xrt_result_t
+scm_c_ring_acquire(
+    struct scm_fixture *f, int client, uint64_t id, bool *out_ready, struct xrt_stereo_camera_frame_info *out_frame)
+{
+	struct xrt_app_share_frame_info app;
+	struct xrt_stereo_camera_capture_result res;
+	return ipc_handle_stereo_camera_acquire(gf_ics(f, client), id, out_ready, out_frame, &app, &res);
+}
+
+xrt_result_t
+scm_c_gpu_acquire(struct scm_fixture *f,
+                  int client,
+                  uint64_t id,
+                  bool *out_ready,
+                  struct xrt_stereo_camera_frame_info *out_frame,
+                  struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+                  void *out_buffers[2],
+                  uint32_t *out_buffer_count)
+{
+	struct xrt_stereo_camera_capture_result res;
+	return ipc_server_stereo_camera_gpu_acquire(gf_ics(f, client), id, out_ready, out_frame, out_gpu, &res,
+	                                            out_buffers, out_buffer_count);
+}
+
+xrt_result_t
+scm_c_gpu_fences(struct scm_fixture *f,
+                 int client,
+                 uint64_t id,
+                 uint64_t frame_index,
+                 uint32_t *out_mask,
+                 int out_fds[2],
+                 uint32_t *out_count)
+{
+	return ipc_server_stereo_camera_gpu_fences(gf_ics(f, client), id, frame_index, out_mask, out_fds, out_count);
+}
+
+xrt_result_t
+scm_c_gpu_release(struct scm_fixture *f, int client, uint64_t id, uint64_t frame_index, int fd)
+{
+	return ipc_server_stereo_camera_gpu_release(gf_ics(f, client), id, frame_index, fd);
+}
+
+bool
+scm_c_poll_event(struct scm_fixture *f, int client, struct xrt_stereo_camera_event *out)
+{
+	bool has = false;
+	ipc_handle_stereo_camera_poll_event(gf_ics(f, client), &has, out);
+	return has;
+}
+
+xrt_result_t
+scm_c_properties(struct scm_fixture *f, int client, uint32_t index, struct xrt_stereo_camera_properties *out)
+{
+	return ipc_handle_stereo_camera_get_properties(gf_ics(f, client), index, out);
+}
+
+bool
+scm_gpu_frame_out(uint64_t frame_index)
+{
+	pthread_mutex_lock(&g_gf.lock);
+	bool out = false;
+	for (uint32_t i = 0; i < GF_OUT_MAX && !out; i++) {
+		out = g_gf.out[i].used && g_gf.out[i].sequence == frame_index;
+	}
+	pthread_mutex_unlock(&g_gf.lock);
+	return out;
 }
