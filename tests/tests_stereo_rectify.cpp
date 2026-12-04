@@ -1154,7 +1154,9 @@ TEST_CASE("stereo rectify: coarse grid output vs the per-pixel taps", "[stereo_r
 			std::vector<uint8_t> flat(src.size(), 200), fa(src.size()), fb(src.size());
 			u_stereo_rectify_lut_apply(&taps, ch, flat.data(), pitch, fa.data(), pitch);
 			u_stereo_rectify_lut_apply(&grid, ch, flat.data(), pitch, fb.data(), pitch);
-			CHECK(fa == fb);
+			// Parenthesised: Catch2 must not print two multi-MB planes under --success
+			// (ctest's mode), which crashed the test on arm64.
+			CHECK((fa == fb));
 
 			pix_diff d = compare_planes(a, b);
 			std::printf(
@@ -1176,7 +1178,7 @@ TEST_CASE("stereo rectify: coarse grid output vs the per-pixel taps", "[stereo_r
 			CHECK(gn.neon);
 			std::vector<uint8_t> c(src.size());
 			u_stereo_rectify_lut_apply(&gn, ch, src.data(), pitch, c.data(), pitch);
-			CHECK(b == c);
+			CHECK((b == c));
 			u_stereo_rectify_lut_fini(&gn);
 #endif
 			u_stereo_rectify_lut_fini(&taps);
