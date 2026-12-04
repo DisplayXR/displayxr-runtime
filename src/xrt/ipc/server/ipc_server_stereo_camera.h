@@ -45,10 +45,22 @@ struct ipc_client_state;
  * as the manager uses them. A buffer is opaque (`AHardwareBuffer *` on
  * Android, the only platform with GPU frames); a fence is a sync_file fd. The
  * service's default is the platform's (Android: AHardwareBuffer_acquire /
- * _release, dup / close / poll); a test supplies fakes. None is called on a
- * camera thread except buffer_* / fence_close, and none may block except
- * @ref fence_wait with a non-zero timeout (never asked for).
+ * _release / _lockPlanes / _unlock, dup / close / poll); a test supplies
+ * fakes. None may block except @ref fence_wait with a non-zero timeout (the
+ * manager passes one only where it reads a frame's pixels: the camera thread
+ * serving a shared-memory stream from CPU-mappable buffers, the refinement's
+ * worker) and @ref buffer_lock.
  */
+//! One locked eye buffer, Y'CbCr 4:2:0 (any chroma layout: NV12, NV21, I420).
+struct ipc_server_stereo_camera_gpu_planes
+{
+	const uint8_t *y, *u, *v;
+	uint32_t y_stride;        //!< bytes per luma row
+	uint32_t uv_stride;       //!< bytes per chroma row
+	uint32_t uv_pixel_stride; //!< bytes between two chroma samples of a row (1 planar, 2 interleaved)
+	uint32_t width, height;   //!< the buffer's pixels
+};
+
 struct ipc_server_stereo_camera_gpu_ops
 {
 	//! false = this platform has no hardware buffers: every request falls back DISABLED.
@@ -59,10 +71,43 @@ struct ipc_server_stereo_camera_gpu_ops
 	//! A new fd for the same fence, -1 on failure.
 	int (*fence_dup)(void *ctx, int fd);
 	void (*fence_close)(void *ctx, int fd);
-	//! > 0 signalled, 0 not yet (after @p timeout_ms; the manager passes 0), < 0 error (= signalled).
+	//! > 0 signalled, 0 not yet (after @p timeout_ms; 0 = poll), < 0 error (= signalled).
 	int (*fence_wait)(void *ctx, int fd, int32_t timeout_ms);
+	/*!
+	 * Lock @p buffer for CPU reads (spec §5.10.5: only buffers the plug-in
+	 * flags CPU-mappable, after their acquire fences signalled): 0 and
+	 * @p out filled, or < 0 (it cannot be read). NULL = no CPU reads on this
+	 * platform: the camera is treated as GPU-only.
+	 */
+	int (*buffer_lock)(void *ctx, void *buffer, struct ipc_server_stereo_camera_gpu_planes *out);
+	void (*buffer_unlock)(void *ctx, void *buffer);
 	void *ctx;
 };
+
+/*!
+ * Spec v9 §5.10.3: frames a granted stream may have released behind release
+ * fences that have not signalled (the pending-release allowance). They count
+ * against the camera's buffer budget, not the stream's maxHeldFrames.
+ */
+#define IPC_SERVER_STEREO_CAMERA_GPU_RELEASE_PENDING 2u
+
+/*!
+ * Spec v9 §5.10.2 geometry, for a CPU consumer of a CPU-mappable GPU frame:
+ * write rows [@p y0, @p y0 + @p rows) of the PUBLISHED eye (eye_rect @p rect
+ * of the locked buffer @p p, turned clockwise by @p rot) as NV12: luma into
+ * @p dst_y (stride @p dst_y_stride), interleaved chroma into @p dst_uv
+ * (stride @p dst_uv_stride; NULL = luma only). @p y0 and @p rows even. Pure.
+ */
+void
+ipc_server_stereo_camera_gpu_copy_eye(const struct ipc_server_stereo_camera_gpu_planes *p,
+                                      const uint32_t rect[4],
+                                      uint32_t rot,
+                                      uint32_t y0,
+                                      uint32_t rows,
+                                      uint8_t *dst_y,
+                                      uint32_t dst_y_stride,
+                                      uint8_t *dst_uv,
+                                      uint32_t dst_uv_stride);
 
 /*!
  * Spec v9 §5.10.1 discovery, the pure rule: does a camera get the
@@ -70,6 +115,9 @@ struct ipc_server_stereo_camera_gpu_ops
  * platform has buffers, @p has_slots the plug-in fills all four §9c slots,
  * @p cam_flags xrt_plugin_stereo_camera_info::flags, @p gpu_flags /
  * @p max_frames_out the camera's §9c caps, @p max_held what a grant holds.
+ * One grant must fit (§5.10.3): max_held + the pending-release allowance + 1
+ * pending + 1 on the camera thread, + 1 for the refinement's read when
+ * @p gpu_flags has XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE.
  */
 bool
 ipc_server_stereo_camera_gpu_eligible(bool enabled,

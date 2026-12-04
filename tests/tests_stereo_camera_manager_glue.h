@@ -421,7 +421,7 @@ scm_set_session_locked(bool locked);
  * a per-set pool of free buffers (never one still out), holding the eye
  * before the turn inside a margin (x 8, y 4). The fake checks the §9c rules
  * itself (see scm_gpu_stats). Fences and buffer references go through fake
- * manager ops (no fd is ever real).
+ * manager ops (no fd is ever real). Default budget (max_frames_out) 16.
  */
 struct scm_gpu_options
 {
@@ -434,13 +434,21 @@ struct scm_gpu_options
 	int32_t kill_switch;     //!< 0 / > 0 on, < 0 off
 	bool no_platform;        //!< the manager ops say "no hardware buffers"
 	uint32_t rotation;       //!< eye_rotation the fake reports
-	bool fences;             //!< acquire fences on every frame (signalled at once)
+	bool fences;             //!< acquire fences on every frame (signalled at once ...)
+	uint32_t acquire_fence_ms; //!< ... or this long after the take
 	bool refuse_delivery;    //!< set_delivery(GPU) fails
 	uint32_t frame_ms;       //!< 0 = 5
 	bool front_rule;         //!< USER_FACING + the presenting rule (scm_set_live_weave)
 	//! After a NEW_BUFFER_SET in GPU delivery, the next take is a late capture of the
 	//! set just retired (the one in-flight frame §5.10.7 rule 2 allows for).
 	bool late_frame;
+	//! §5.10.5: caps + every frame say CPU_MAPPABLE; the manager ops lock buffers.
+	bool mappable;
+	bool lock_fails; //!< every buffer_lock fails
+	//! Both deliveries show a smooth random texture (the refinement can match it), the
+	//! right eye lowered by textured_dy (fraction of the eye height) instead of the ramp.
+	bool textured;
+	double textured_dy;
 };
 
 struct scm_gpu_stats
@@ -459,6 +467,13 @@ struct scm_gpu_stats
 	//! Late captures still out at the source's next wait (= published to a stream).
 	uint32_t late_held_past_wait;
 	uint64_t late_sequence; //!< the late capture's frame sequence (= the client's frameIndex)
+	// §5.10.5 CPU reads through the manager's buffer_lock / buffer_unlock.
+	uint32_t locks, unlocks, lock_failures, locked_now, max_locked;
+	uint32_t locks_on_camera_thread; //!< locks taken on the thread that waits the source
+	uint32_t lock_not_out;           //!< locks of a buffer the source has back (must stay 0)
+	uint32_t locked_before_fence;    //!< locks before the frame's acquire fences signalled (must stay 0)
+	uint32_t unlock_not_locked;      //!< must stay 0
+	uint32_t released_while_locked;  //!< frames given back while a CPU read held them (must stay 0)
 };
 
 //! A manager over the GPU fake. Two connections (client 0 = subject "app-a", 1 = "app-b").
@@ -529,6 +544,9 @@ scm_c_layout(struct scm_fixture *f,
              uint32_t *out_section_count);
 xrt_result_t
 scm_c_wake(struct scm_fixture *f, int client, uint64_t id, uint32_t *out_count);
+//! Drain the stream's wake handle: how many signals were pending (0 = none since the last drain).
+uint32_t
+scm_c_wake_drain(struct scm_fixture *f, int client, uint64_t id);
 //! The ring acquire (ipc_handle_stereo_camera_acquire) with no mapping.
 xrt_result_t
 scm_c_ring_acquire(
