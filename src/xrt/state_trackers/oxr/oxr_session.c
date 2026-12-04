@@ -3014,32 +3014,60 @@ oxr_session_fill_rear_depth_budget(struct oxr_session *sess, XrRearDepthBudgetDX
  * values (one-shot WARN per session), never reject. Per-frame error handling
  * would be awkward for apps animating tunables.
  */
+/*
+ * What the clamp changed, so the one-shot WARN can name it: the FIRST field
+ * that was out of range, its value as given and the value used.
+ */
+struct view_rig_clamp
+{
+	bool any;
+	const char *field;
+	float in;
+	float out;
+};
+
+static void
+view_rig_clamp_note(struct view_rig_clamp *c, const char *field, float in, float out)
+{
+	if (!c->any) {
+		c->field = field;
+		c->in = in;
+		c->out = out;
+	}
+	c->any = true;
+}
+
 static float
-view_rig_clampf(float v, float lo, float hi, bool *clamped)
+view_rig_clampf_named(float v, float lo, float hi, struct view_rig_clamp *c, const char *field)
 {
 	// Written as !(v >= lo) so NaN, which compares false both ways, maps to
 	// the low bound instead of passing through (#2619).
 	if (!(v >= lo)) {
-		*clamped = true;
+		view_rig_clamp_note(c, field, v, lo);
 		return lo;
 	}
 	if (v > hi) {
-		*clamped = true;
+		view_rig_clamp_note(c, field, v, hi);
 		return hi;
 	}
 	return v;
 }
+
+//! Clamp @p v to [lo, hi], recording the field's source text for the WARN.
+#define view_rig_clampf(v, lo, hi, c) view_rig_clampf_named((v), (lo), (hi), (c), #v)
 
 /*
  * Same clamp-never-reject policy for the rig pose's orientation: a quaternion
  * that is not (within 1 %) a unit quaternion, NaN included, becomes identity.
  */
 static void
-view_rig_sanitize_orientation(struct xrt_pose *pose, bool *clamped)
+view_rig_sanitize_orientation(struct xrt_pose *pose, struct view_rig_clamp *c)
 {
 	if (!math_quat_validate_within_1_percent(&pose->orientation)) {
+		float len = sqrtf(pose->orientation.x * pose->orientation.x + pose->orientation.y * pose->orientation.y +
+		                  pose->orientation.z * pose->orientation.z + pose->orientation.w * pose->orientation.w);
 		pose->orientation = (struct xrt_quat)XRT_QUAT_IDENTITY;
-		*clamped = true;
+		view_rig_clamp_note(c, "pose.orientation (|q|)", len, 1.0f);
 	}
 }
 
@@ -3064,7 +3092,7 @@ view_rig_parse_chain(struct oxr_view_rig_state *rig, const void *chain_head)
 		return OXR_VIEW_RIG_NONE;
 	}
 
-	bool clamped = false;
+	struct view_rig_clamp clamped = {0};
 
 	// Workspace note: a non-controller workspace client's own rig is honored
 	// by default (app visual policy within its canvas). The workspace
@@ -3122,8 +3150,9 @@ view_rig_parse_chain(struct oxr_view_rig_state *rig, const void *chain_head)
 		rig->perspective_factor = view_rig_clampf(drig->perspectiveFactor, 0.1f, 10.0f, &clamped);
 	}
 
-	if (clamped && !rig->clamp_warned) {
-		U_LOG_W("XR_DXR_view_rig: descriptor value(s) out of range — clamped");
+	if (clamped.any && !rig->clamp_warned) {
+		U_LOG_W("XR_DXR_view_rig: descriptor value(s) out of range — clamped (first: %s = %g, used %g)",
+		        clamped.field, clamped.in, clamped.out);
 		rig->clamp_warned = true;
 	}
 
@@ -3160,7 +3189,7 @@ oxr_session_set_workspace_view_rig(struct oxr_logger *log, struct oxr_session *s
 	const XrBaseInStructure *base = (const XrBaseInStructure *)rig;
 	if (base != NULL && base->type == XR_TYPE_CAMERA_RIG_DXR) {
 		const XrCameraRigDXR *crig = (const XrCameraRigDXR *)rig;
-		bool clamped = false;
+		struct view_rig_clamp clamped = {0};
 		out.type = XRT_VIEW_RIG_CAMERA;
 		out.pose = (struct xrt_pose){
 		    {crig->pose.orientation.x, crig->pose.orientation.y, crig->pose.orientation.z,
@@ -3178,12 +3207,13 @@ oxr_session_set_workspace_view_rig(struct oxr_logger *log, struct oxr_session *s
 		out.m2v = crig->metersToVirtual > 0.0f
 		              ? view_rig_clampf(crig->metersToVirtual, 0.0001f, 100000.0f, &clamped)
 		              : 1.0f;
-		if (clamped) {
-			U_LOG_W("xrSetWorkspaceViewRigDXR: camera rig value(s) out of range — clamped");
+		if (clamped.any) {
+			U_LOG_W("xrSetWorkspaceViewRigDXR: camera rig value(s) out of range — clamped (first: %s = %g, used %g)",
+			        clamped.field, clamped.in, clamped.out);
 		}
 	} else if (base != NULL && base->type == XR_TYPE_DISPLAY_RIG_DXR) {
 		const XrDisplayRigDXR *drig = (const XrDisplayRigDXR *)rig;
-		bool clamped = false;
+		struct view_rig_clamp clamped = {0};
 		out.type = XRT_VIEW_RIG_DISPLAY;
 		out.pose = (struct xrt_pose){
 		    {drig->pose.orientation.x, drig->pose.orientation.y, drig->pose.orientation.z,
@@ -3195,8 +3225,9 @@ oxr_session_set_workspace_view_rig(struct oxr_logger *log, struct oxr_session *s
 		out.ipd_factor = view_rig_clampf(drig->ipdFactor, 0.0f, 1.0e4f, &clamped);
 		out.parallax_factor = view_rig_clampf(drig->parallaxFactor, 0.0f, 1.0e4f, &clamped);
 		out.perspective_factor = view_rig_clampf(drig->perspectiveFactor, 0.1f, 10.0f, &clamped);
-		if (clamped) {
-			U_LOG_W("xrSetWorkspaceViewRigDXR: display rig value(s) out of range — clamped");
+		if (clamped.any) {
+			U_LOG_W("xrSetWorkspaceViewRigDXR: display rig value(s) out of range — clamped (first: %s = %g, used %g)",
+			        clamped.field, clamped.in, clamped.out);
 		}
 	} else if (base != NULL) {
 		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE,
