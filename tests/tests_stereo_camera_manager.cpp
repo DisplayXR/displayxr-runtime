@@ -39,6 +39,7 @@
 #include "xrt/xrt_instance.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -3161,4 +3162,1069 @@ TEST_CASE("refinement samples of a RAW-only camera never rectify on the camera t
 	CHECK(scm_stream_destroy(f, id2) == XRT_SUCCESS);
 	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
 	scm_destroy(f);
+}
+
+
+/*
+ *
+ * Spec v9 §5.10: GPU-buffer frame delivery, against the fake GPU-frame source
+ * (scm_create_gpu: opaque buffers, fake fences, fake manager ops). Check
+ * numbers are §5.10.9's.
+ *
+ */
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr uint32_t kAhb = XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER;
+constexpr uint32_t kShm = XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY;
+
+xrt_stereo_camera_stream_request
+greq(uint64_t cam,
+     uint32_t transport,
+     uint32_t output = XRT_STEREO_CAMERA_OUTPUT_RAW,
+     float rate = 0.0f,
+     uint32_t w = 0,
+     uint32_t h = 0)
+{
+	xrt_stereo_camera_stream_request r{};
+	r.camera_id = cam;
+	r.output = output;
+	r.format = XRT_STEREO_CAMERA_FORMAT_NV12;
+	r.transport = transport;
+	r.max_frame_rate = rate;
+	r.eye_width = w;
+	r.eye_height = h;
+	return r;
+}
+
+uint64_t
+gcam(scm_fixture *f)
+{
+	xrt_stereo_camera_properties p{};
+	REQUIRE(scm_c_properties(f, 0, 0, &p) == XRT_SUCCESS);
+	return p.camera_id;
+}
+
+//! Create + start on @p client; returns the stream id (0 on failure).
+uint64_t
+gstart(scm_fixture *f, int client, const xrt_stereo_camera_stream_request &r)
+{
+	uint64_t id = 0;
+	if (scm_c_stream_create(f, client, &r, &id) != XRT_SUCCESS) {
+		return 0;
+	}
+	return scm_c_stream_start(f, client, id) == XRT_SUCCESS ? id : 0;
+}
+
+uint32_t
+fallback_of(
+    scm_fixture *f, int client, uint64_t id, uint32_t *out_transport = nullptr, uint32_t *out_sections = nullptr)
+{
+	xrt_stereo_camera_stream_layout lay{};
+	uint32_t n = 0;
+	REQUIRE(scm_c_layout(f, client, id, &lay, &n) == XRT_SUCCESS);
+	if (out_transport != nullptr) {
+		*out_transport = lay.transport;
+	}
+	if (out_sections != nullptr) {
+		*out_sections = n;
+	}
+	return XRT_STEREO_CAMERA_HWBUF_INFO_FALLBACK(lay.hwbuf_info);
+}
+
+struct GpuFrame
+{
+	xrt_stereo_camera_frame_info fi{};
+	xrt_stereo_camera_gpu_frame_info g{};
+	void *buf[2] = {nullptr, nullptr};
+	uint32_t sent = 0;
+};
+
+//! Acquire the next GPU frame of @p id (polls up to 2 s). Returns the last result.
+xrt_result_t
+gacquire(scm_fixture *f, int client, uint64_t id, GpuFrame *out, int timeout_ms = 2000)
+{
+	const auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
+	xrt_result_t xret = XRT_SUCCESS;
+	do {
+		bool ready = false;
+		*out = GpuFrame{};
+		xret = scm_c_gpu_acquire(f, client, id, &ready, &out->fi, &out->g, out->buf, &out->sent);
+		if (xret != XRT_SUCCESS || ready) {
+			return xret == XRT_SUCCESS && !ready ? XRT_TIMEOUT : xret;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	} while (Clock::now() < end);
+	return XRT_TIMEOUT;
+}
+
+bool
+ring_frame(scm_fixture *f, int client, uint64_t id, xrt_stereo_camera_frame_info *fi, int timeout_ms = 2000)
+{
+	const auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
+	do {
+		bool ready = false;
+		if (scm_c_ring_acquire(f, client, id, &ready, fi) == XRT_SUCCESS && ready) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	} while (Clock::now() < end);
+	return false;
+}
+
+template <typename P>
+bool
+wait_until(P pred, int timeout_ms = 2000)
+{
+	const auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (!pred()) {
+		if (Clock::now() >= end) {
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return true;
+}
+
+scm_gpu_stats
+gstats()
+{
+	scm_gpu_stats s{};
+	scm_gpu_get_stats(&s);
+	return s;
+}
+
+//! The fake source's frames per second over @p ms, as it runs now (the host's own rate).
+double
+source_rate(int ms)
+{
+	const uint64_t e0 = gstats().emitted;
+	const auto t0 = Clock::now();
+	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+	const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+	return (double)(gstats().emitted - e0) / s;
+}
+
+//! The ended reasons queued for @p client's stream @p id.
+std::vector<uint32_t>
+ended_reasons(scm_fixture *f, int client, uint64_t id, std::vector<uint32_t> *out_states = nullptr)
+{
+	std::vector<uint32_t> r;
+	xrt_stereo_camera_event ev{};
+	while (scm_c_poll_event(f, client, &ev)) {
+		if (ev.kind == XRT_STEREO_CAMERA_EVENT_STREAM_ENDED && ev.stream_id == id) {
+			r.push_back(ev.value);
+		}
+		if (ev.kind == XRT_STEREO_CAMERA_EVENT_CAMERA_STATE && out_states != nullptr) {
+			out_states->push_back(ev.value);
+		}
+	}
+	return r;
+}
+
+//! Eye @p e of a GPU frame: its eyeRect of the buffer, turned clockwise by eyeRotation.
+std::vector<uint8_t>
+gpu_eye(const GpuFrame &gf, int e, uint32_t *out_w, uint32_t *out_h)
+{
+	std::vector<uint8_t> buf(1024 * 1024);
+	uint32_t bw = 0, bh = 0;
+	REQUIRE(scm_gpu_buffer_y(gf.buf[e], &bw, &bh, buf.data(), buf.size()));
+	const int32_t *r = gf.g.eye_rect[e];
+	const uint32_t rw = (uint32_t)r[2], rh = (uint32_t)r[3];
+	REQUIRE((uint32_t)r[0] + rw <= bw);
+	REQUIRE((uint32_t)r[1] + rh <= bh);
+	const uint32_t rot = gf.g.eye_rotation;
+	const bool turned = rot == 90 || rot == 270;
+	const uint32_t ow = turned ? rh : rw, oh = turned ? rw : rh;
+	std::vector<uint8_t> out((size_t)ow * oh);
+	auto in = [&](uint32_t u, uint32_t v) { return buf[(size_t)(r[1] + v) * bw + r[0] + u]; };
+	for (uint32_t y = 0; y < oh; y++) {
+		for (uint32_t x = 0; x < ow; x++) {
+			uint8_t px = 0;
+			switch (rot) {
+			case 90: px = in(y, rh - 1 - x); break;
+			case 180: px = in(rw - 1 - x, rh - 1 - y); break;
+			case 270: px = in(rw - 1 - y, x); break;
+			default: px = in(x, y); break;
+			}
+			out[(size_t)y * ow + x] = px;
+		}
+	}
+	*out_w = ow;
+	*out_h = oh;
+	return out;
+}
+
+//! Eye @p e of the ring frame client 0 last acquired (scm_stream_map + scm_acquire).
+std::vector<uint8_t>
+ring_eye(const uint8_t *slot, const xrt_stereo_camera_frame_info &fi, int e)
+{
+	const uint32_t ew = fi.width / 2;
+	std::vector<uint8_t> out((size_t)ew * fi.height);
+	for (uint32_t y = 0; y < fi.height; y++) {
+		memcpy(&out[(size_t)y * ew], slot + fi.plane_offset[0] + (size_t)y * fi.row_pitch[0] + (size_t)e * ew,
+		       ew);
+	}
+	return out;
+}
+
+} // namespace
+
+TEST_CASE("spec v9 #2: discovery — the transport bit only with switch, slots, platform, caps",
+          "[stereo_camera_manager][v9]")
+{
+	struct Case
+	{
+		const char *what;
+		scm_gpu_options o;
+		bool offered;
+	};
+	std::vector<Case> cases;
+	cases.push_back({"all present", {}, true});
+	{
+		scm_gpu_options o{};
+		o.kill_switch = -1;
+		cases.push_back({"kill switch off", o, false});
+	}
+	{
+		scm_gpu_options o{};
+		o.no_slots = true;
+		cases.push_back({"plug-in without the §9c slots", o, false});
+	}
+	{
+		scm_gpu_options o{};
+		o.no_platform = true;
+		cases.push_back({"platform without hardware buffers", o, false});
+	}
+	{
+		scm_gpu_options o{};
+		o.cam_flags_set = true;
+		o.cam_flags = XRT_PLUGIN_STEREO_CAMERA_MONOCHROME | XRT_PLUGIN_STEREO_CAMERA_CALIBRATED;
+		cases.push_back({"monochrome camera", o, false});
+	}
+	{
+		scm_gpu_options o{};
+		o.max_frames_out = 3;
+		cases.push_back({"budget below one grant", o, false});
+	}
+	{
+		scm_gpu_options o{};
+		o.gpu_flags_set = true;
+		o.gpu_flags = 0;
+		cases.push_back({"caps without GPU_PAIRS", o, false});
+	}
+	for (const Case &c : cases) {
+		INFO(c.what);
+		scm_fixture *f = scm_create_gpu(&c.o);
+		REQUIRE(f != nullptr);
+		xrt_stereo_camera_properties p{};
+		REQUIRE(scm_c_properties(f, 0, 0, &p) == XRT_SUCCESS);
+		const bool bit = (p.supported_transports & XRT_STEREO_CAMERA_BIT(kAhb)) != 0;
+		CHECK(bit == c.offered);
+		if (c.offered) {
+			CHECK(XRT_STEREO_CAMERA_HWBUF_CAPS_OUTPUTS(p.hwbuf_caps) ==
+			      XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_OUTPUT_RAW));
+			CHECK(XRT_STEREO_CAMERA_HWBUF_CAPS_MAX_HELD(p.hwbuf_caps) == 2);
+		} else {
+			CHECK(p.hwbuf_caps == 0); // the capability struct stays untouched
+		}
+		scm_destroy(f);
+	}
+	// The pure rule (tracking-shared needs KEEPS_TRACKING).
+	const uint32_t trk = XRT_PLUGIN_STEREO_CAMERA_SHARED_WITH_EYE_TRACKING;
+	CHECK_FALSE(
+	    ipc_server_stereo_camera_gpu_eligible(true, true, true, trk, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 8, 2));
+	CHECK(ipc_server_stereo_camera_gpu_eligible(
+	    true, true, true, trk, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS | XRT_PLUGIN_STEREO_CAMERA_GPU_KEEPS_TRACKING, 8,
+	    2));
+	CHECK(ipc_server_stereo_camera_gpu_eligible(true, true, true, 0, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 4, 2));
+	CHECK_FALSE(
+	    ipc_server_stereo_camera_gpu_eligible(true, true, true, 0, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 3, 2));
+	CHECK_FALSE(
+	    ipc_server_stereo_camera_gpu_eligible(false, true, true, 0, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 8, 2));
+	CHECK_FALSE(
+	    ipc_server_stereo_camera_gpu_eligible(true, false, true, 0, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 8, 2));
+	CHECK_FALSE(
+	    ipc_server_stereo_camera_gpu_eligible(true, true, false, 0, XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS, 8, 2));
+}
+
+TEST_CASE("spec v9 #1: a shared-memory stream on a GPU-capable camera is v8, byte for byte",
+          "[stereo_camera_manager][v9]")
+{
+	std::vector<uint8_t> frames[2];
+	for (int run = 0; run < 2; run++) {
+		scm_gpu_options o{};
+		o.kill_switch = run == 0 ? 1 : -1; // GPU-capable, then not
+		scm_fixture *f = scm_create_gpu(&o);
+		REQUIRE(f != nullptr);
+		uint64_t id = 0;
+		const xrt_stereo_camera_stream_request r = greq(gcam(f), kShm);
+		REQUIRE(scm_stream_create(f, &r, &id) == XRT_SUCCESS);
+		REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+		xrt_stereo_camera_stream_layout lay{};
+		REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+		CHECK(lay.transport == kShm);
+		CHECK(lay.hwbuf_info == 0); // no v9 field written for a stream that did not ask
+		xrt_stereo_camera_frame_info fi{};
+		const uint8_t *slot = nullptr;
+		bool ready = false;
+		REQUIRE(wait_until([&] { return scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS && ready; }));
+		CHECK(fi.slot != UINT32_MAX);
+		const size_t n = (size_t)fi.row_pitch[0] * fi.height * 3 / 2;
+		frames[run].assign(slot, slot + n);
+		CHECK(gstats().delivery == 0); // never asked for GPU delivery
+		CHECK(gstats().set_delivery_calls == 0);
+		scm_destroy(f);
+	}
+	const bool identical = frames[0] == frames[1]; // (a bool: Catch2 would print 100 KB)
+	CHECK(identical);
+}
+
+TEST_CASE("spec v9 #3: every fallback reason at start, the stream then on the ring", "[stereo_camera_manager][v9]")
+{
+	struct Case
+	{
+		const char *what;
+		scm_gpu_options o;
+		uint32_t output;
+		uint32_t want;
+		int setup; //!< 0 none, 1 a SHM stream first, 2 a GPU stream of client 1 first, 3 a GPU stream of client
+		           //!< 0 first
+	};
+	scm_gpu_options off{};
+	off.kill_switch = -1;
+	scm_gpu_options noslots{};
+	noslots.no_slots = true;
+	scm_gpu_options tight{};
+	tight.max_frames_out = 4; // exactly one grant
+	const Case cases[] = {
+	    {"DISABLED", off, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED, 0},
+	    {"SOURCE", noslots, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE, 0},
+	    {"OUTPUT", {}, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED, XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT, 0},
+	    {"CPU_CONSUMER", {}, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER, 1},
+	    {"OTHER_CLIENT", {}, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT, 2},
+	    {"BUDGET", tight, XRT_STEREO_CAMERA_OUTPUT_RAW, XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET, 3},
+	};
+	for (const Case &c : cases) {
+		INFO(c.what);
+		scm_fixture *f = scm_create_gpu(&c.o);
+		REQUIRE(f != nullptr);
+		const uint64_t cam = gcam(f);
+		uint64_t first = 0;
+		if (c.setup == 1) {
+			first = gstart(f, 1, greq(cam, kShm));
+		} else if (c.setup == 2) {
+			first = gstart(f, 1, greq(cam, kAhb));
+		} else if (c.setup == 3) {
+			first = gstart(f, 0, greq(cam, kAhb));
+		}
+		if (c.setup != 0) {
+			REQUIRE(first != 0);
+		}
+		const uint64_t id = gstart(f, 0, greq(cam, kAhb, c.output)); // never fails because of the transport
+		REQUIRE(id != 0);
+		uint32_t transport = 0, sections = 0;
+		CHECK(fallback_of(f, 0, id, &transport, &sections) == c.want);
+		CHECK(transport == kShm);
+		CHECK(sections == 1);
+		xrt_stereo_camera_stream_layout lay{};
+		uint32_t n = 0;
+		REQUIRE(scm_c_layout(f, 0, id, &lay, &n) == XRT_SUCCESS);
+		CHECK(XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(lay.hwbuf_info) == 0);
+		xrt_stereo_camera_frame_info fi{};
+		CHECK(ring_frame(f, 0, id, &fi));
+		// The hardware-buffer acquire on it reports "not granted", holds nothing.
+		GpuFrame gf;
+		bool ready = true;
+		CHECK(scm_c_gpu_acquire(f, 0, id, &ready, &gf.fi, &gf.g, gf.buf, &gf.sent) == XRT_SUCCESS);
+		CHECK(gf.g.granted == 0);
+		CHECK_FALSE(ready);
+		scm_destroy(f);
+	}
+}
+
+TEST_CASE("spec v9 #3/#5/#4: a granted stream — wake only, LIMIT_REACHED, releases, no ring acquire",
+          "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t id = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(id != 0);
+	uint32_t transport = 0, sections = 9;
+	CHECK(fallback_of(f, 0, id, &transport, &sections) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	CHECK(transport == kAhb);
+	CHECK(sections == 0); // no section ...
+	uint32_t wakes = 0;
+	CHECK(scm_c_wake(f, 0, id, &wakes) == XRT_SUCCESS);
+	CHECK(wakes == 1); // ... the wake handle only
+	xrt_stereo_camera_stream_layout lay{};
+	uint32_t n = 0;
+	REQUIRE(scm_c_layout(f, 0, id, &lay, &n) == XRT_SUCCESS);
+	CHECK(XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(lay.hwbuf_info) == 2);
+	CHECK(lay.slot_count == 0);
+
+	GpuFrame a, b;
+	REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
+	CHECK(a.g.granted == 1);
+	CHECK(a.fi.slot == UINT32_MAX);
+	CHECK(a.fi.row_pitch[0] == 0);
+	CHECK(a.fi.format == XRT_STEREO_CAMERA_FORMAT_NV12);
+	CHECK(a.fi.width == 640);
+	CHECK(a.fi.height == 240);
+	CHECK(a.g.buffer_set_id != 0);
+	CHECK(a.g.ycbcr_model == 1);
+	CHECK(a.g.ycbcr_range == 1);
+
+	// #4: the ring acquire on a granted stream is refused and holds nothing.
+	bool ready = true;
+	xrt_stereo_camera_frame_info fi{};
+	CHECK(scm_c_ring_acquire(f, 0, id, &ready, &fi) == XRT_ERROR_INPUT_UNSUPPORTED);
+	CHECK_FALSE(ready);
+
+	REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
+	CHECK(b.fi.frame_index > a.fi.frame_index);
+	// #5: maxHeldFrames held -> LIMIT_REACHED.
+	GpuFrame c;
+	CHECK(gacquire(f, 0, id, &c, 100) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	// Out of order, then double: success no-ops.
+	CHECK(scm_c_gpu_release(f, 0, id, b.fi.frame_index, -1) == XRT_SUCCESS);
+	CHECK(scm_c_gpu_release(f, 0, id, b.fi.frame_index, -1) == XRT_SUCCESS);
+	// An index this stream never held: an error.
+	CHECK(scm_c_gpu_release(f, 0, id, 0x7fffffffull, -1) == XRT_ERROR_INPUT_UNSUPPORTED);
+	REQUIRE(gacquire(f, 0, id, &c) == XRT_SUCCESS); // room again
+	CHECK(gacquire(f, 0, id, &b, 100) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	// A frame released behind an unsignalled fence is still held (§5.10.3).
+	const int pend = scm_gpu_fence_new(false);
+	REQUIRE(scm_c_gpu_release(f, 0, id, c.fi.frame_index, pend) == XRT_SUCCESS);
+	CHECK(gacquire(f, 0, id, &b, 100) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	scm_gpu_fence_signal(pend);
+	REQUIRE(wait_until([&] { return !scm_gpu_fence_is_open(pend); })); // the reclaim thread took it back
+	REQUIRE(gacquire(f, 0, id, &c) == XRT_SUCCESS);                    // room again
+	// Stop reclaims; releases of the reclaimed frames succeed.
+	REQUIRE(scm_c_stream_stop(f, 0, id) == XRT_SUCCESS);
+	CHECK(scm_c_gpu_release(f, 0, id, a.fi.frame_index, -1) == XRT_SUCCESS);
+	CHECK(scm_c_gpu_release(f, 0, id, c.fi.frame_index, -1) == XRT_SUCCESS);
+	CHECK(wait_until([] { return gstats().out == 0; }));
+
+	// A shared-memory stream: FEATURE_NOT_SUPPORTED.
+	const uint64_t shm = gstart(f, 0, greq(cam, kShm));
+	REQUIRE(shm != 0);
+	CHECK(scm_c_gpu_release(f, 0, shm, 1, -1) == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+	scm_destroy(f);
+	const scm_gpu_stats st = gstats();
+	CHECK(st.double_releases == 0);
+	CHECK(st.unknown_releases == 0);
+	CHECK(st.close_with_out == 0);
+	CHECK(scm_gpu_buffer_refs() == 0);
+}
+
+TEST_CASE("spec v9 #6: the budget holds against an adversarial client, at the source's rate",
+          "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	o.max_frames_out = 8;
+	o.fences = true;
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t hog = gstart(f, 0, greq(cam, kAhb));   // holds its maximum, never releases
+	const uint64_t chaos = gstart(f, 0, greq(cam, kAhb)); // releases at random, some fences late
+	REQUIRE(hog != 0);
+	REQUIRE(chaos != 0);
+	CHECK(fallback_of(f, 0, chaos) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	GpuFrame h;
+	REQUIRE(gacquire(f, 0, hog, &h) == XRT_SUCCESS);
+	const double base = source_rate(300); // this host's rate before the stress
+	REQUIRE(gacquire(f, 0, hog, &h) == XRT_SUCCESS);
+	uint32_t rng = 12345;
+	auto rnd = [&] { return rng = rng * 1103515245u + 12345u, (rng >> 16) & 0x7fff; };
+	std::vector<uint64_t> held;
+	std::vector<int> late;
+	const scm_gpu_stats before = gstats();
+	const auto t0 = Clock::now();
+	while (Clock::now() - t0 < std::chrono::milliseconds(600)) {
+		GpuFrame g;
+		bool ready = false;
+		const xrt_result_t x = scm_c_gpu_acquire(f, 0, chaos, &ready, &g.fi, &g.g, g.buf, &g.sent);
+		if (x == XRT_SUCCESS && ready) {
+			held.push_back(g.fi.frame_index);
+			uint32_t mask = 0, cnt = 0;
+			int fds[2] = {-1, -1};
+			CHECK(scm_c_gpu_fences(f, 0, chaos, g.fi.frame_index, &mask, fds, &cnt) == XRT_SUCCESS);
+			CHECK(mask == 3u);
+		}
+		if (!held.empty() && rnd() % 3 == 0) {
+			const size_t k = rnd() % held.size();
+			int fd = -1;
+			if (rnd() % 2 == 0) {
+				fd = scm_gpu_fence_new(false);
+				late.push_back(fd);
+			}
+			CHECK(scm_c_gpu_release(f, 0, chaos, held[k], fd) == XRT_SUCCESS);
+			held.erase(held.begin() + (long)k);
+		}
+		while (late.size() > 1) { // fences signal a little later, never > 1 s
+			scm_gpu_fence_signal(late.front());
+			late.erase(late.begin());
+		}
+		const scm_gpu_stats s = gstats();
+		CHECK(s.out <= 8u);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	const scm_gpu_stats after = gstats();
+	CHECK(after.max_out_seen <= 8u);
+	CHECK(after.out_over_budget == 0);
+	CHECK(after.starved == 0);
+	// The source keeps its rate: at least 80% of what it ran at before the stress.
+	const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+	CHECK((double)(after.emitted - before.emitted) / secs >= 0.8 * base);
+	for (int fd : late) {
+		scm_gpu_fence_signal(fd);
+	}
+	// The client dies: every frame comes back.
+	scm_c_disconnect(f, 0);
+	CHECK(wait_until([] { return gstats().out == 0; }));
+	scm_destroy(f);
+	scm_fence_stats fs{};
+	scm_gpu_fence_stats(&fs);
+	CHECK(fs.open == 0);
+	CHECK(fs.double_closed == 0);
+	CHECK(fs.unknown_closed == 0);
+	CHECK(scm_gpu_buffer_refs() == 0);
+}
+
+TEST_CASE("spec v9 #7/#8: reclaim + rule 2 on stop, destroy, end, withhold and disconnect",
+          "[stereo_camera_manager][v9]")
+{
+	enum Ev
+	{
+		STOP,
+		DESTROY,
+		STOP_ALL,
+		LOCK,
+		SHARING_OFF,
+		FOREGROUND,
+		DISCONNECT
+	};
+	const char *names[] = {"stop",         "destroy",     "consent stop (stop all)",
+	                       "session lock", "sharing off", "foreground (front rule)",
+	                       "disconnect"};
+	for (int ev = STOP; ev <= DISCONNECT; ev++) {
+		INFO(names[ev]);
+		scm_gpu_options o{};
+		o.front_rule = ev == FOREGROUND;
+		scm_fixture *f = scm_create_gpu(&o);
+		REQUIRE(f != nullptr);
+		// The app keeps weaving until the event (a weave is "live" for 1 s only).
+		std::atomic<bool> weaving{ev == FOREGROUND};
+		std::thread weaver([&] {
+			while (weaving) {
+				scm_set_live_weave(f, true);
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+		});
+		const uint64_t cam = gcam(f);
+		const uint64_t id = gstart(f, 0, greq(cam, kAhb));
+		REQUIRE(id != 0);
+		GpuFrame a, b;
+		REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
+		REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
+		const uint64_t set = a.g.buffer_set_id;
+		// One held, one released behind a fence not signalled yet.
+		const int fence = scm_gpu_fence_new(false);
+		REQUIRE(scm_c_gpu_release(f, 0, id, b.fi.frame_index, fence) == XRT_SUCCESS);
+		const scm_gpu_stats s0 = gstats();
+		const int64_t instant = (int64_t)os_monotonic_get_ns();
+		switch (ev) {
+		case STOP: REQUIRE(scm_c_stream_stop(f, 0, id) == XRT_SUCCESS); break;
+		case DESTROY: REQUIRE(scm_c_stream_destroy(f, 0, id) == XRT_SUCCESS); break;
+		case STOP_ALL: CHECK(scm_stop_all() >= 1u); break;
+		case LOCK: scm_set_session_locked(true); break;
+		case SHARING_OFF: REQUIRE(scm_set_sharing(f, false) == XRT_SUCCESS); break;
+		case FOREGROUND:
+			weaving = false;
+			weaver.join();
+			scm_set_live_weave(f, false);
+			break;
+		case DISCONNECT: scm_c_disconnect(f, 0); break;
+		}
+		if (weaver.joinable()) {
+			weaving = false;
+			weaver.join();
+		}
+		const bool withhold = ev == LOCK || ev == FOREGROUND;
+		if (withhold) {
+			// #7: the held frame goes back at once; the fenced one only after its fence.
+			// "At once": well inside the 1 s release-fence timeout, which would also end the stream.
+			CHECK(wait_until([] { return gstats().out == 1; }, 600));
+			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			CHECK(gstats().out == 1);
+			CHECK(scm_gpu_frame_out(b.fi.frame_index));
+			CHECK_FALSE(scm_gpu_frame_out(a.fi.frame_index));
+		} else {
+			// The source closes (its only stream is gone): every frame goes back
+			// BEFORE the close (§9c), the fenced one included (FLAG: §5.10.4's
+			// "stays out until the fence signals" yields to "release before close").
+			CHECK(wait_until([&] { return gstats().closes > s0.closes; }, 200)); // no linger
+			CHECK(gstats().out == 0);
+		}
+		CHECK(scm_gpu_fence_is_open(fence)); // never closed before it signals, never given to the source
+		scm_gpu_fence_signal(fence);
+		CHECK(wait_until([] { return gstats().out == 0; }));
+		CHECK(wait_until([&] { return !scm_gpu_fence_is_open(fence); }));
+		// #8: no frame of the exposed set is written after the instant (one in flight
+		// at most; the foreground rule is evaluated through its 250 ms cache).
+		std::this_thread::sleep_for(std::chrono::milliseconds(60));
+		int64_t last = 0;
+		const uint64_t w1 = scm_gpu_set_writes(set, &last);
+		std::this_thread::sleep_for(std::chrono::milliseconds(60));
+		CHECK(scm_gpu_set_writes(set, nullptr) == w1);
+		const int64_t slack = (ev == FOREGROUND ? 270 : 20) * 1000ll * 1000ll;
+		CHECK(last <= instant + slack);
+		const scm_gpu_stats s1 = gstats();
+		if (withhold) {
+			// The source stays open for the withheld stream: the set is retired (CPU delivery).
+			CHECK(s1.delivery == 0);
+			CHECK(s1.set_delivery_calls > s0.set_delivery_calls);
+			CHECK(s1.closes == s0.closes);
+		}
+		// Releases after the reclaim: success no-ops (not on a destroyed stream / connection).
+		if (ev != DESTROY && ev != DISCONNECT) {
+			CHECK(scm_c_gpu_release(f, 0, id, a.fi.frame_index, -1) == XRT_SUCCESS);
+		}
+		if (ev == LOCK) {
+			scm_set_session_locked(false);
+		}
+		if (ev == SHARING_OFF) {
+			scm_set_sharing(f, true);
+		}
+		scm_destroy(f);
+		const scm_gpu_stats st = gstats();
+		CHECK(st.close_with_out == 0);
+		CHECK(st.double_releases == 0);
+		CHECK(st.held_written == 0);
+		CHECK(scm_gpu_buffer_refs() == 0);
+	}
+}
+
+TEST_CASE("spec v9 #9: release fences — owned once, an unsignalled one ends the stream after 1 s",
+          "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	o.fences = true;
+	o.late_frame = true; // the retire below sees one late capture of the old set
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t id = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(id != 0);
+	GpuFrame a, b;
+	REQUIRE(gacquire(f, 0, id, &a) == XRT_SUCCESS);
+	uint32_t mask = 0, cnt = 0;
+	int fds[2] = {-1, -1};
+	REQUIRE(scm_c_gpu_fences(f, 0, id, a.fi.frame_index, &mask, fds, &cnt) == XRT_SUCCESS);
+	CHECK(cnt == 2);
+	CHECK(mask == 3u);
+	// Error paths consume the fd too.
+	int e1 = scm_gpu_fence_new(true);
+	CHECK(scm_c_gpu_release(f, 0, id, 0x7fffffffull, e1) == XRT_ERROR_INPUT_UNSUPPORTED);
+	CHECK_FALSE(scm_gpu_fence_is_open(e1));
+	int e2 = scm_gpu_fence_new(true);
+	CHECK(scm_c_gpu_release(f, 0, 0xdeadull, a.fi.frame_index, e2) == XRT_ERROR_INPUT_UNSUPPORTED);
+	CHECK_FALSE(scm_gpu_fence_is_open(e2));
+	// A signalled fence: back at once (via the reclaim thread).
+	int ok = scm_gpu_fence_new(true);
+	CHECK(scm_c_gpu_release(f, 0, id, a.fi.frame_index, ok) == XRT_SUCCESS);
+	CHECK(wait_until([&] { return !scm_gpu_fence_is_open(ok); }));
+	// Double release with a fence: no-op, fd closed.
+	int d = scm_gpu_fence_new(false);
+	CHECK(scm_c_gpu_release(f, 0, id, a.fi.frame_index, d) == XRT_SUCCESS);
+	CHECK_FALSE(scm_gpu_fence_is_open(d));
+
+	// A fence that never signals: TRANSPORT_LOST after ~1 s, set retired, rate kept.
+	// A second stream of the client keeps the source open (and keeps getting frames).
+	const uint64_t keep = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(keep != 0);
+	REQUIRE(gacquire(f, 0, id, &b) == XRT_SUCCESS);
+	(void)ended_reasons(f, 0, id);
+	const double base = source_rate(200);
+	const int stall = scm_gpu_fence_new(false);
+	const scm_gpu_stats s0 = gstats();
+	const auto t0 = Clock::now();
+	REQUIRE(scm_c_gpu_release(f, 0, id, b.fi.frame_index, stall) == XRT_SUCCESS);
+	std::this_thread::sleep_for(std::chrono::milliseconds(700));
+	CHECK(ended_reasons(f, 0, id).empty()); // not before 1 s
+	std::vector<uint32_t> ended;
+	CHECK(wait_until(
+	    [&] {
+		    std::vector<uint32_t> r = ended_reasons(f, 0, id);
+		    ended.insert(ended.end(), r.begin(), r.end());
+		    return !ended.empty();
+	    },
+	    1500));
+	REQUIRE(ended.size() == 1);
+	CHECK(ended[0] == XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
+	const scm_gpu_stats s1 = gstats();
+	const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+	CHECK((double)(s1.emitted - s0.emitted) / secs >= 0.8 * base);                // the camera keeps its rate
+	CHECK(wait_until([&] { return gstats().new_set_calls > s0.new_set_calls; })); // the set is retired
+	CHECK(scm_gpu_frame_out(b.fi.frame_index)); // the stalled frame stays out until its fence signals
+	CHECK(scm_gpu_fence_is_open(stall));
+	bool moved = false; // the other stream goes on, in the new set
+	std::vector<uint64_t> kept;
+	for (int i = 0; i < 100 && !moved; i++) {
+		GpuFrame k;
+		REQUIRE(gacquire(f, 0, keep, &k) == XRT_SUCCESS);
+		kept.push_back(k.fi.frame_index);
+		moved = k.g.buffer_set_id != b.g.buffer_set_id;
+		REQUIRE(scm_c_gpu_release(f, 0, keep, k.fi.frame_index, -1) == XRT_SUCCESS);
+	}
+	CHECK(moved);
+	// §5.10.7 rule 2: the late capture of the retired set went straight back, unpublished.
+	CHECK(gstats().late_frames == 1u);
+	CHECK(gstats().late_held_past_wait == 0u); // not left pending for a stream ...
+	const uint64_t late_seq = gstats().late_sequence;
+	CHECK(std::find(kept.begin(), kept.end(), late_seq) == kept.end()); // ... nor acquired by one
+	scm_gpu_fence_signal(stall);
+	CHECK(wait_until([&] { return !scm_gpu_frame_out(b.fi.frame_index); }));
+	scm_destroy(f);
+	scm_fence_stats fs{};
+	scm_gpu_fence_stats(&fs);
+	CHECK(fs.open == 0); // every acquire fence and dup closed (the parked ones at disconnect)
+	CHECK(fs.double_closed == 0);
+	CHECK(fs.unknown_closed == 0);
+}
+
+TEST_CASE("spec v9 #10: one subject shares a set, refcounted; a second subject falls back OTHER_CLIENT",
+          "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t s1 = gstart(f, 0, greq(cam, kAhb));
+	const uint64_t s2 = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(s1 != 0);
+	REQUIRE(s2 != 0);
+	CHECK(fallback_of(f, 0, s2) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	// The same frame in both: one take, two holders.
+	GpuFrame a, b;
+	bool same = false;
+	for (int i = 0; i < 50 && !same; i++) {
+		REQUIRE(gacquire(f, 0, s1, &a) == XRT_SUCCESS);
+		REQUIRE(gacquire(f, 0, s2, &b) == XRT_SUCCESS);
+		same = a.fi.frame_index == b.fi.frame_index;
+		if (!same) {
+			scm_c_gpu_release(f, 0, s1, a.fi.frame_index, -1);
+			scm_c_gpu_release(f, 0, s2, b.fi.frame_index, -1);
+		}
+	}
+	REQUIRE(same);
+	CHECK(a.g.buffer_set_id == b.g.buffer_set_id);
+	// Per-stream holding: each holds its own two.
+	GpuFrame a2, b2;
+	REQUIRE(gacquire(f, 0, s1, &a2) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, s2, &b2) == XRT_SUCCESS);
+	CHECK(gacquire(f, 0, s1, &a2, 50) == XRT_ERROR_CLIENT_LIMIT_REACHED);
+	REQUIRE(scm_c_gpu_release(f, 0, s1, a.fi.frame_index, -1) == XRT_SUCCESS);
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	CHECK(scm_gpu_frame_out(a.fi.frame_index)); // still held by s2
+	REQUIRE(scm_c_gpu_release(f, 0, s2, b.fi.frame_index, -1) == XRT_SUCCESS);
+	CHECK(wait_until([&] { return !scm_gpu_frame_out(a.fi.frame_index); })); // the last holder returns it
+	// A second subject: OTHER_CLIENT (stage 1: it is then a CPU consumer, see FLAGS).
+	const uint64_t other = gstart(f, 1, greq(cam, kAhb));
+	REQUIRE(other != 0);
+	CHECK(fallback_of(f, 1, other) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT);
+	scm_destroy(f);
+	CHECK(gstats().close_with_out == 0);
+}
+
+TEST_CASE("spec v9 #11: CPU consumers and GPU-only buffers (stage 1)", "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t g = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(g != 0);
+	GpuFrame a;
+	REQUIRE(gacquire(f, 0, g, &a) == XRT_SUCCESS);
+	CHECK(gstats().delivery == 1);
+	(void)ended_reasons(f, 0, g);
+	// A shared-memory stream arrives: the GPU stream ends TRANSPORT_LOST, CPU delivery, ring frames.
+	const uint64_t c = gstart(f, 1, greq(cam, kShm));
+	REQUIRE(c != 0);
+	const std::vector<uint32_t> r = ended_reasons(f, 0, g);
+	REQUIRE(r.size() == 1);
+	CHECK(r[0] == XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
+	xrt_stereo_camera_frame_info fi{};
+	CHECK(ring_frame(f, 1, c, &fi));
+	CHECK(wait_until([] { return gstats().delivery == 0; }));
+	CHECK(wait_until([] { return gstats().out == 0; })); // the ended stream's frame reclaimed
+	// A GPU request next to the running CPU stream: CPU_CONSUMER.
+	const uint64_t g2 = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(g2 != 0);
+	CHECK(fallback_of(f, 0, g2) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER);
+	scm_destroy(f);
+}
+
+TEST_CASE("spec v9 #12: crop + turn of the buffers reproduces the ring frame, every turn and a 16:9 cut",
+          "[stereo_camera_manager][v9]")
+{
+	for (uint32_t rot : {0u, 90u, 180u, 270u}) {
+		for (int wide = 0; wide < 2; wide++) {
+			INFO("rotation " << rot << (wide ? ", a 320x180 stream from the 320x240 source" : ""));
+			scm_gpu_options o{};
+			o.rotation = rot;
+			scm_fixture *f = scm_create_gpu(&o);
+			REQUIRE(f != nullptr);
+			const uint64_t cam = gcam(f);
+			const uint32_t sw = 320, sh = wide ? 180 : 240;
+			// The ring frame (a 4:3 companion keeps the source at 320x240).
+			uint64_t comp = 0;
+			if (wide) {
+				comp = gstart(f, 0, greq(cam, kShm));
+				REQUIRE(comp != 0);
+			}
+			uint64_t shm = 0;
+			const xrt_stereo_camera_stream_request rs =
+			    greq(cam, kShm, XRT_STEREO_CAMERA_OUTPUT_RAW, 0, wide ? sw : 0, wide ? sh : 0);
+			REQUIRE(scm_stream_create(f, &rs, &shm) == XRT_SUCCESS);
+			REQUIRE(scm_stream_start(f, shm) == XRT_SUCCESS);
+			xrt_stereo_camera_stream_layout lay{};
+			REQUIRE(scm_stream_map(f, shm, &lay) == XRT_SUCCESS);
+			xrt_stereo_camera_frame_info fi{};
+			const uint8_t *slot = nullptr;
+			bool ready = false;
+			REQUIRE(wait_until(
+			    [&] { return scm_acquire(f, shm, &ready, &fi, &slot) == XRT_SUCCESS && ready; }));
+			REQUIRE(fi.width == 2 * sw);
+			REQUIRE(fi.height == sh);
+			std::vector<uint8_t> ring[2] = {ring_eye(slot, fi, 0), ring_eye(slot, fi, 1)};
+			REQUIRE(scm_stream_destroy(f, shm) == XRT_SUCCESS);
+			if (comp != 0) {
+				REQUIRE(scm_c_stream_destroy(f, 0, comp) == XRT_SUCCESS);
+			}
+			// The same stream on hardware buffers.
+			uint64_t g4 = 0;
+			if (wide) {
+				g4 = gstart(f, 0, greq(cam, kAhb));
+				REQUIRE(g4 != 0);
+			}
+			const uint64_t g = gstart(
+			    f, 0, greq(cam, kAhb, XRT_STEREO_CAMERA_OUTPUT_RAW, 0, wide ? sw : 0, wide ? sh : 0));
+			REQUIRE(g != 0);
+			REQUIRE(fallback_of(f, 0, g) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+			GpuFrame gf;
+			REQUIRE(gacquire(f, 0, g, &gf) == XRT_SUCCESS);
+			CHECK(gstats().run_h == 240);
+			CHECK(gf.fi.width == 2 * sw);
+			CHECK(gf.fi.height == sh);
+			CHECK(gf.g.eye_rotation == rot);
+			for (int e = 0; e < 2; e++) {
+				uint32_t ew = 0, eh = 0;
+				const std::vector<uint8_t> eye = gpu_eye(gf, e, &ew, &eh);
+				CHECK(ew == sw);
+				CHECK(eh == sh);
+				const bool same_pixels = eye == ring[e];
+				CHECK(same_pixels);
+			}
+			// The calibration query agrees with the extent.
+			xrt_stereo_camera_calibration c{};
+			REQUIRE(scm_calibration_mode(f, cam, XRT_STEREO_CAMERA_OUTPUT_RAW, sw, sh, &c) == XRT_SUCCESS);
+			CHECK(c.eye[0].width == sw);
+			CHECK(c.eye[0].height == sh);
+			scm_destroy(f);
+		}
+	}
+}
+
+TEST_CASE("spec v9 #13: each buffer crosses once per stream per set; a new set moves bufferSetId",
+          "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t id = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(id != 0);
+	std::vector<std::pair<uint64_t, uint32_t>> sent;
+	GpuFrame keep;
+	for (int i = 0; i < 40; i++) {
+		GpuFrame g;
+		REQUIRE(gacquire(f, 0, id, &g) == XRT_SUCCESS);
+		uint32_t n = 0;
+		for (int e = 0; e < 2; e++) {
+			const auto key = std::make_pair(g.g.buffer_set_id, g.g.buffer_index[e]);
+			const bool seen = std::find(sent.begin(), sent.end(), key) != sent.end();
+			if ((g.g.sent_mask & (1u << e)) != 0) {
+				CHECK_FALSE(seen); // never twice
+				sent.push_back(key);
+				n++;
+			} else {
+				CHECK(seen); // a buffer it already has
+			}
+		}
+		CHECK(g.sent == n);
+		if (i == 39) {
+			keep = g; // held across the set change
+		} else {
+			REQUIRE(scm_c_gpu_release(f, 0, id, g.fi.frame_index, -1) == XRT_SUCCESS);
+		}
+	}
+	CHECK(sent.size() < 40u); // buffers are reused, not resent
+	// A mode switch (a 640x480 stream joins): new buffers, a new bufferSetId.
+	const uint64_t big = gstart(f, 0, greq(cam, kAhb, XRT_STEREO_CAMERA_OUTPUT_RAW, 0, 640, 480));
+	REQUIRE(big != 0);
+	GpuFrame n;
+	bool moved = false;
+	for (int i = 0; i < 100 && !moved; i++) {
+		REQUIRE(gacquire(f, 0, id, &n) == XRT_SUCCESS);
+		moved = n.g.buffer_set_id != keep.g.buffer_set_id;
+		if (moved) {
+			CHECK(n.g.sent_mask == 3u); // the new set's buffers cross again
+		}
+		REQUIRE(scm_c_gpu_release(f, 0, id, n.fi.frame_index, -1) == XRT_SUCCESS);
+	}
+	CHECK(moved);
+	// The old-set frame is still releasable and goes back.
+	CHECK(scm_c_gpu_release(f, 0, id, keep.fi.frame_index, -1) == XRT_SUCCESS);
+	scm_destroy(f);
+	CHECK(gstats().close_with_out == 0);
+	CHECK(scm_gpu_buffer_refs() == 0);
+}
+
+TEST_CASE("spec v9 #20: a CPU stream is never ended by the GPU path", "[stereo_camera_manager][v9]")
+{
+	for (uint32_t output : {(uint32_t)XRT_STEREO_CAMERA_OUTPUT_RAW, (uint32_t)XRT_STEREO_CAMERA_OUTPUT_RECTIFIED}) {
+		INFO("output " << output);
+		scm_gpu_options o{};
+		o.fences = true;
+		scm_fixture *f = scm_create_gpu(&o);
+		REQUIRE(f != nullptr);
+		const uint64_t cam = gcam(f);
+		// The GPU client (0) is granted and running first.
+		const uint64_t g = gstart(f, 0, greq(cam, kAhb));
+		REQUIRE(g != 0);
+		GpuFrame a;
+		REQUIRE(gacquire(f, 0, g, &a) == XRT_SUCCESS);
+		// The CPU stream (client 1) and its sampler.
+		const uint64_t c = gstart(f, 1, greq(cam, kShm, output));
+		REQUIRE(c != 0);
+		std::atomic<bool> stop{false};
+		std::atomic<int64_t> max_gap{0};
+		std::atomic<bool> monotonic{true};
+		std::atomic<int> frames{0};
+		std::thread sampler([&] {
+			uint64_t last = 0;
+			int64_t last_ns = 0;
+			while (!stop) {
+				bool ready = false;
+				xrt_stereo_camera_frame_info fi{};
+				if (scm_c_ring_acquire(f, 1, c, &ready, &fi) == XRT_SUCCESS && ready) {
+					const int64_t now = (int64_t)os_monotonic_get_ns();
+					if (last != 0 && fi.frame_index <= last) {
+						monotonic = false;
+					}
+					if (last_ns != 0 && now - last_ns > max_gap) {
+						max_gap = now - last_ns;
+					}
+					last = fi.frame_index;
+					last_ns = now;
+					frames++;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		});
+		REQUIRE(wait_until([&] { return frames > 0; }));
+		// GPU-path events: TRANSPORT_LOST (already), a CPU_CONSUMER fallback start, an
+		// OTHER_CLIENT-free re-request, a fence released late, the GPU client's death.
+		const uint64_t g2 = gstart(f, 0, greq(cam, kAhb));
+		REQUIRE(g2 != 0);
+		CHECK(fallback_of(f, 0, g2) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER);
+		int late = scm_gpu_fence_new(false);
+		CHECK(scm_c_gpu_release(f, 0, g, a.fi.frame_index, late) == XRT_SUCCESS);
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		scm_gpu_fence_signal(late);
+		REQUIRE(scm_c_stream_stop(f, 0, g2) == XRT_SUCCESS);
+		scm_c_disconnect(f, 0);
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		stop = true;
+		sampler.join();
+		CHECK(monotonic);
+		CHECK(max_gap <= 500 * 1000 * 1000);
+		CHECK(frames > 20);
+		std::vector<uint32_t> states;
+		CHECK(ended_reasons(f, 1, c, &states).empty());
+		CHECK(std::find(states.begin(), states.end(), (uint32_t)XRT_STEREO_CAMERA_STATE_SUSPENDED) ==
+		      states.end());
+		scm_destroy(f);
+	}
+}
+
+TEST_CASE("spec v9 #21/#22: joining a running GPU source, and each stream's own rate", "[stereo_camera_manager][v9]")
+{
+	scm_gpu_options o{};
+	scm_fixture *f = scm_create_gpu(&o);
+	REQUIRE(f != nullptr);
+	const uint64_t cam = gcam(f);
+	const uint64_t fast = gstart(f, 0, greq(cam, kAhb));
+	REQUIRE(fast != 0);
+	GpuFrame a;
+	REQUIRE(gacquire(f, 0, fast, &a) == XRT_SUCCESS);
+	REQUIRE(scm_c_gpu_release(f, 0, fast, a.fi.frame_index, -1) == XRT_SUCCESS);
+	const double base = source_rate(200); // this host's source rate
+	const scm_gpu_stats s0 = gstats();
+	// #21: a second GPU stream of the same client at 20 fps: no reconfigure, no new set.
+	const uint64_t slow = gstart(f, 0, greq(cam, kAhb, XRT_STEREO_CAMERA_OUTPUT_RAW, 20.0f));
+	REQUIRE(slow != 0);
+	CHECK(fallback_of(f, 0, slow) == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE);
+	int nfast = 0, nslow = 0;
+	uint32_t max_out = 0;
+	const auto t0 = Clock::now();
+	while (Clock::now() - t0 < std::chrono::milliseconds(500)) {
+		GpuFrame g;
+		bool ready = false;
+		if (scm_c_gpu_acquire(f, 0, fast, &ready, &g.fi, &g.g, g.buf, &g.sent) == XRT_SUCCESS && ready) {
+			nfast++;
+			CHECK(g.g.buffer_set_id == a.g.buffer_set_id);
+			scm_c_gpu_release(f, 0, fast, g.fi.frame_index, -1);
+		}
+		ready = false;
+		if (scm_c_gpu_acquire(f, 0, slow, &ready, &g.fi, &g.g, g.buf, &g.sent) == XRT_SUCCESS && ready) {
+			nslow++;
+			scm_c_gpu_release(f, 0, slow, g.fi.frame_index, -1);
+		}
+		max_out = std::max(max_out, gstats().out);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	const scm_gpu_stats s1 = gstats();
+	CHECK(s1.set_mode_calls == s0.set_mode_calls);
+	CHECK(s1.new_set_calls == s0.new_set_calls);
+	CHECK(s1.set == s0.set);
+	// The unlimited stream follows the source (polled, so not every frame).
+	CHECK((double)nfast >= 0.3 * base * 0.5);
+	CHECK(nslow >= 5);
+	CHECK(nslow <= 13); // 20 fps for 0.5 s (+ the first)
+	CHECK(max_out <= 3u);
+	REQUIRE(scm_c_stream_stop(f, 0, fast) == XRT_SUCCESS);
+
+	// #22: alone at 20 fps, frames above the rate are never taken (they go straight back).
+	const scm_gpu_stats s2 = gstats();
+	GpuFrame h1, h2;
+	REQUIRE(gacquire(f, 0, slow, &h1) == XRT_SUCCESS);
+	REQUIRE(gacquire(f, 0, slow, &h2) == XRT_SUCCESS); // holding its maximum
+	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	const scm_gpu_stats s3 = gstats();
+	const uint64_t emitted = s3.gpu_emitted - s2.gpu_emitted;
+	const uint64_t taken = s3.takes - s2.takes;
+	CHECK((double)emitted >= 0.5 * base * 0.5); // the source ran on at its rate
+	CHECK(taken <= 16u);                        // ~20 fps: the rest never offered
+	CHECK(s3.out <= 3u);                        // two held + one pending, never more
+	scm_destroy(f);
+	CHECK(gstats().close_with_out == 0);
 }

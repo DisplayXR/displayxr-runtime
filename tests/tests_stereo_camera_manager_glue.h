@@ -409,6 +409,155 @@ scm_release_still(struct scm_fixture *f, uint64_t stream_id, uint64_t request_id
 void
 scm_set_session_locked(bool locked);
 
+
+/*
+ * Spec v9 §5.10: a fake GPU-frame source (hardware-free). One colour camera
+ * (NV12, CALIBRATED + NATIVELY_RECTIFIED with the v8 fake's 320x240 pinhole),
+ * modes 320x240 (default), 320x180 (a centred 16:9 cut) and 640x480. Frames
+ * every frame_ms. Each eye is a static pattern in the PUBLISHED orientation:
+ * Y = (7 x + 13 y + 90 eye) & 255 (UV 128). In CPU delivery it emits NV12
+ * SBS frames; in GPU delivery (after set_delivery(GPU)) frames of format
+ * GPU_PAIR whose buffers are opaque handles: one buffer per eye, picked from
+ * a per-set pool of free buffers (never one still out), holding the eye
+ * before the turn inside a margin (x 8, y 4). The fake checks the §9c rules
+ * itself (see scm_gpu_stats). Fences and buffer references go through fake
+ * manager ops (no fd is ever real).
+ */
+struct scm_gpu_options
+{
+	bool cam_flags_set;
+	uint32_t cam_flags; //!< default CALIBRATED | NATIVELY_RECTIFIED
+	bool gpu_flags_set;
+	uint32_t gpu_flags;      //!< default GPU_PAIRS
+	uint32_t max_frames_out; //!< 0 = 8
+	bool no_slots;           //!< the iface's struct_size ends before the §9c slots
+	int32_t kill_switch;     //!< 0 / > 0 on, < 0 off
+	bool no_platform;        //!< the manager ops say "no hardware buffers"
+	uint32_t rotation;       //!< eye_rotation the fake reports
+	bool fences;             //!< acquire fences on every frame (signalled at once)
+	bool refuse_delivery;    //!< set_delivery(GPU) fails
+	uint32_t frame_ms;       //!< 0 = 5
+	bool front_rule;         //!< USER_FACING + the presenting rule (scm_set_live_weave)
+	//! After a NEW_BUFFER_SET in GPU delivery, the next take is a late capture of the
+	//! set just retired (the one in-flight frame §5.10.7 rule 2 allows for).
+	bool late_frame;
+};
+
+struct scm_gpu_stats
+{
+	uint32_t opens, closes, set_delivery_calls, new_set_calls, set_mode_calls;
+	uint32_t delivery; //!< 0 CPU, 1 GPU
+	uint64_t set;      //!< the current buffer set
+	uint32_t run_w, run_h;
+	uint64_t emitted; //!< WAIT_OK frames (either delivery)
+	uint64_t gpu_emitted, takes, releases;
+	uint32_t out, max_out_seen;
+	// Violations of §9c the fake saw (each must stay 0).
+	uint32_t double_releases, unknown_releases, close_with_out, held_written, starved, take_without_wait;
+	uint32_t out_over_budget; //!< takes beyond max_frames_out
+	uint32_t late_frames;     //!< late captures of a retired set handed out (late_frame)
+	//! Late captures still out at the source's next wait (= published to a stream).
+	uint32_t late_held_past_wait;
+	uint64_t late_sequence; //!< the late capture's frame sequence (= the client's frameIndex)
+};
+
+//! A manager over the GPU fake. Two connections (client 0 = subject "app-a", 1 = "app-b").
+struct scm_fixture *
+scm_create_gpu(const struct scm_gpu_options *o);
+
+void
+scm_gpu_get_stats(struct scm_gpu_stats *out);
+
+//! Writes into buffer set @p set so far, and the time of the last.
+uint64_t
+scm_gpu_set_writes(uint64_t set, int64_t *out_last_ns);
+
+//! The Y samples of fake buffer @p buffer (its whole extent, row-major).
+bool
+scm_gpu_buffer_y(const void *buffer, uint32_t *out_w, uint32_t *out_h, uint8_t *out, size_t cap);
+
+//! The published pattern (what both deliveries encode).
+uint8_t
+scm_gpu_pattern(uint32_t eye, uint32_t x, uint32_t y);
+
+//! Fake fences: a new one (the caller's), signal one; the stats of every fake fd.
+int
+scm_gpu_fence_new(bool signalled);
+void
+scm_gpu_fence_signal(int fd);
+struct scm_fence_stats
+{
+	uint32_t created, closed, double_closed, unknown_closed, open;
+};
+void
+scm_gpu_fence_stats(struct scm_fence_stats *out);
+bool
+scm_gpu_fence_is_open(int fd);
+
+//! Is the GPU frame of @p frame_index (the fake's wait sequence) still out of the fake?
+bool
+scm_gpu_frame_out(uint64_t frame_index);
+
+//! The manager's buffer references taken through the ops and not dropped yet.
+int32_t
+scm_gpu_buffer_refs(void);
+
+/*
+ * Per-connection drivers (client 0 is the fixture's own connection, so
+ * scm_stream_map / scm_acquire read its rings).
+ */
+xrt_result_t
+scm_c_stream_create(struct scm_fixture *f,
+                    int client,
+                    const struct xrt_stereo_camera_stream_request *req,
+                    uint64_t *out_id);
+xrt_result_t
+scm_c_stream_start(struct scm_fixture *f, int client, uint64_t id);
+xrt_result_t
+scm_c_stream_stop(struct scm_fixture *f, int client, uint64_t id);
+xrt_result_t
+scm_c_stream_destroy(struct scm_fixture *f, int client, uint64_t id);
+//! The connection closes (what the service does at client teardown).
+void
+scm_c_disconnect(struct scm_fixture *f, int client);
+//! The stream's layout and how many section handles it got.
+xrt_result_t
+scm_c_layout(struct scm_fixture *f,
+             int client,
+             uint64_t id,
+             struct xrt_stereo_camera_stream_layout *out,
+             uint32_t *out_section_count);
+xrt_result_t
+scm_c_wake(struct scm_fixture *f, int client, uint64_t id, uint32_t *out_count);
+//! The ring acquire (ipc_handle_stereo_camera_acquire) with no mapping.
+xrt_result_t
+scm_c_ring_acquire(
+    struct scm_fixture *f, int client, uint64_t id, bool *out_ready, struct xrt_stereo_camera_frame_info *out_frame);
+xrt_result_t
+scm_c_gpu_acquire(struct scm_fixture *f,
+                  int client,
+                  uint64_t id,
+                  bool *out_ready,
+                  struct xrt_stereo_camera_frame_info *out_frame,
+                  struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+                  void *out_buffers[2],
+                  uint32_t *out_buffer_count);
+xrt_result_t
+scm_c_gpu_fences(struct scm_fixture *f,
+                 int client,
+                 uint64_t id,
+                 uint64_t frame_index,
+                 uint32_t *out_mask,
+                 int out_fds[2],
+                 uint32_t *out_count);
+//! Always consumes @p fd (the manager closes it or queues it).
+xrt_result_t
+scm_c_gpu_release(struct scm_fixture *f, int client, uint64_t id, uint64_t frame_index, int fd);
+bool
+scm_c_poll_event(struct scm_fixture *f, int client, struct xrt_stereo_camera_event *out);
+xrt_result_t
+scm_c_properties(struct scm_fixture *f, int client, uint32_t index, struct xrt_stereo_camera_properties *out);
+
 #ifdef __cplusplus
 }
 #endif
