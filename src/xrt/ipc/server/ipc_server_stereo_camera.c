@@ -393,6 +393,10 @@ enum scam_still_state
 #define GPU_FENCE_TIMEOUT_NS (1000ll * 1000 * 1000)
 //! The reclaim thread's poll period while fences are pending.
 #define GPU_RECLAIM_POLL_NS (2ll * 1000 * 1000)
+//! §5.10.3 pending-release allowance: a stream's released frames still behind their fences.
+#define GPU_RELEASE_PENDING IPC_SERVER_STEREO_CAMERA_GPU_RELEASE_PENDING
+//! How long a CPU read of a GPU frame (§5.10.5) waits for the frame's acquire fences.
+#define GPU_CPU_READ_FENCE_MS 100
 
 //! One frame taken from the plug-in (stereo_camera_take_gpu_frame), until its last reference goes.
 struct scam_gpu_frame
@@ -432,7 +436,9 @@ struct scam_stream_gpu
 	struct scam_gpu_ref pending; //!< latest-wins, one deep
 	struct scam_gpu_ref held[GPU_MAX_HELD];
 	uint32_t held_count;
-	//! Released frames whose release fence has not signalled: they count against holding.
+	//! Released frames whose release fence has not signalled (§5.10.3, revised
+	//! 2026-12-04): NOT held by the app — they count against the camera's budget,
+	//! capped per stream by GPU_RELEASE_PENDING (an acquire past it is NOT_READY).
 	uint32_t fence_count;
 	uint64_t given[GPU_GIVEN_MAX];
 	uint32_t given_next, given_count;
@@ -445,6 +451,8 @@ struct scam_stream_gpu
 	uint32_t next_index; //!< bufferIndex values: stable per buffer, never reused by this stream
 	// Counters (the 5-s INFO line).
 	uint64_t acquired, limit_refused, reclaimed, fence_timeouts;
+	//! Acquires answered "not ready" because the pending-release allowance was used.
+	uint64_t fence_deferred;
 };
 
 //! Per-camera GPU-delivery state (spec v9 §5.10). Lock held unless noted.
@@ -470,6 +478,15 @@ struct scam_cam_gpu
 	uint64_t taken, returned, not_taken, sets_retired;
 	int64_t stats_ns;
 	bool size_logged;
+	/*
+	 * §5.10.5 (revised 2026-12-04): CPU reads of CPU-mappable GPU frames — the
+	 * shared-memory streams and the refinement are served from them.
+	 */
+	//! A lock of these buffers failed (or the platform cannot lock): GPU-only from now on.
+	bool map_failed;
+	uint8_t *pack;      //!< camera thread only: the packed NV12 side-by-side frame
+	uint64_t pack_size; //!< bytes allocated at @ref pack
+	uint64_t cpu_served, cpu_read_failed, refine_reads;
 };
 
 //! A release fence the reclaim thread waits (§5.10.4). The fd is ours.
@@ -641,6 +658,15 @@ struct scam_rectifier
 	 */
 	uint8_t *job_raw;
 	bool job_is_raw;                         //!< the pending job's luma is in job_raw, not yet rectified
+	/*!
+	 * Spec v9 §5.10.5: the pending job is a CPU-mappable GPU frame not read yet
+	 * (job_raw is filled by the WORKER, never the camera thread). The job holds
+	 * one reference to frame @ref job_gpu_uid of @ref job_cam (the budget's
+	 * refinement read) until the worker has copied its luma.
+	 */
+	bool job_is_gpu;
+	uint64_t job_gpu_uid;
+	struct scam_camera *job_cam;
 	uint64_t raw_jobs;                       //!< samples the worker rectified itself
 	uint64_t raw_remap_ns;                   //!< time the worker spent remapping them
 	struct u_stereo_vrefine_sample *samples; //!< worker-only
@@ -2804,6 +2830,9 @@ rectifier_create(const struct scam_camera *cam)
  * the controller and, when the correction moved, rebuilds geometry + LUTs off
  * the frame path and parks them for the camera thread to swap in.
  */
+static bool
+refine_gpu_read_locked(struct ipc_server_stereo_camera *m, struct scam_rectifier *r);
+
 static void *
 refine_worker(void *ptr)
 {
@@ -2822,6 +2851,11 @@ refine_worker(void *ptr)
 	while (!r->quit && !m->shutting_down) {
 		if (!r->job_pending) {
 			os_cond_wait(&r->worker_cond, &m->lock);
+			continue;
+		}
+		// Spec v9 §5.10.5: a GPU frame's luma is read here, off the camera thread.
+		if (r->job_is_gpu && !refine_gpu_read_locked(m, r)) {
+			r->job_pending = false;
 			continue;
 		}
 		// Per job (spec v8): a mode switch resizes the rectifier, only ever
@@ -3794,10 +3828,12 @@ publish_locked(struct ipc_server_stereo_camera *m,
                const struct xrt_stereo_camera_capture_result *res,
                int64_t now,
                int32_t direct_stream,
-               int32_t direct_slot)
+               int32_t direct_slot,
+               bool arrived)
 {
 	bool direct_published = false;
-	if (!frame_arrived_locked(m, cam, f, now)) {
+	// @p arrived: a GPU frame read for the shared-memory streams (§5.10.5), counted already.
+	if (!arrived && !frame_arrived_locked(m, cam, f, now)) {
 		if (direct_stream >= 0) {
 			u_stereo_camera_ring_abort_write(&m->streams[direct_stream].ring);
 		}
@@ -4695,8 +4731,11 @@ ipc_server_stereo_camera_gpu_eligible(bool enabled,
 	if (!enabled || !platform || !has_slots || (gpu_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS) == 0) {
 		return false;
 	}
-	// One grant must fit: maxHeld + 1 newest-not-acquired + 1 on the camera thread.
-	if (max_frames_out < max_held + 2u) {
+	// One grant must fit (§5.10.3): maxHeld + the pending-release allowance + 1
+	// newest-not-acquired + 1 on the camera thread, + 1 for the refinement's read
+	// of a CPU-mappable frame (§5.10.5).
+	const uint32_t reserve = (gpu_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE) != 0 ? 1u : 0u;
+	if (max_frames_out < max_held + GPU_RELEASE_PENDING + 2u + reserve) {
 		return false;
 	}
 	// v9: NV12 only — a MONOCHROME camera does not offer it.
@@ -4831,11 +4870,24 @@ gpu_reclaim_stream_locked(struct ipc_server_stereo_camera *m, struct scam_camera
  * pending fences lose their frame; a client's later release is a no-op.
  */
 static void
+gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now, bool final);
+
+//! The camera leaves GPU delivery: one WARN summary of its GPU frame counters, then CPU.
+static void
+gpu_delivery_off_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
+{
+	if (cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
+		gpu_stats_log_locked(m, cam, os_monotonic_get_ns(), true);
+	}
+	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
+	cam->gpu.subject[0] = '\0';
+}
+
+static void
 gpu_return_all_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src)
 {
 	if (cam->source != XRT_STEREO_CAMERA_SOURCE_PLUGIN || cam->gpu.out == 0) {
-		cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
-		cam->gpu.subject[0] = '\0';
+		gpu_delivery_off_locked(m, cam);
 		return;
 	}
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
@@ -4856,8 +4908,7 @@ gpu_return_all_locked(struct ipc_server_stereo_camera *m, struct scam_camera *ca
 			gpu_return_locked(m, cam, g);
 		}
 	}
-	cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
-	cam->gpu.subject[0] = '\0';
+	gpu_delivery_off_locked(m, cam);
 }
 
 //! A granted, started stream whose frames are withheld (§7.2) right now.
@@ -4866,6 +4917,18 @@ gpu_stream_live_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s
 {
 	return s->used && s->started && !s->ended && s->gpu.granted &&
 	       !(m->locked || !m->sharing_enabled || !client_visible_locked(m, s, now));
+}
+
+/*!
+ * §5.10.5 (revised 2026-12-04): can the service read @p cam's GPU frames on the
+ * CPU — the plug-in says its buffers are CPU-mappable, the platform can lock
+ * them, and no lock has failed on this camera yet?
+ */
+static bool
+gpu_cpu_reads_ok(const struct ipc_server_stereo_camera *m, const struct scam_camera *cam)
+{
+	return (cam->gpu.caps_flags & XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE) != 0 && m->gpu.buffer_lock != NULL &&
+	       m->gpu.buffer_unlock != NULL && !cam->gpu.map_failed;
 }
 
 /*!
@@ -4902,7 +4965,9 @@ gpu_want_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int
 		live++;
 	}
 	*out_subject = subject;
-	return live > 0 && cpu == 0 && !mixed && !cam->gpu.broken;
+	// A CPU consumer is served from CPU-mappable frames (§5.10.5); with GPU-only
+	// buffers one source has one delivery, and the CPU consumer gets it.
+	return live > 0 && (cpu == 0 || gpu_cpu_reads_ok(m, cam)) && !mixed && !cam->gpu.broken;
 }
 
 //! set_delivery with the manager lock released (a reconfigure, like set_mode). Returns with it held.
@@ -4975,8 +5040,7 @@ gpu_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, 
 				os_mutex_lock(&m->lock);
 				return;
 			}
-			cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
-			cam->gpu.subject[0] = '\0';
+			gpu_delivery_off_locked(m, cam);
 			return;
 		}
 		if (cam->gpu.retire || strcmp(cam->gpu.subject, subj) != 0) {
@@ -5044,31 +5108,47 @@ gpu_would_take_locked(struct ipc_server_stereo_camera *m,
 	       u_stereo_camera_decimator_would_accept(&s->dec, t_ns);
 }
 
+/*!
+ * The GPU frame counters: every STATS_LOG_NS at INFO, and once at WARN (@p final)
+ * when the camera leaves GPU delivery — a lifecycle event, so a build whose INFO
+ * lines are dropped (Android) still gets one summary per GPU-delivery period.
+ */
 static void
-gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now)
+gpu_stats_log_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now, bool final)
 {
-	if (now - cam->gpu.stats_ns < STATS_LOG_NS) {
+	if (!final && now - cam->gpu.stats_ns < STATS_LOG_NS) {
 		return;
 	}
 	cam->gpu.stats_ns = now;
-	uint64_t held = 0, refused = 0, reclaimed = 0, timeouts = 0, acquired = 0;
+	uint64_t held = 0, fenced = 0, refused = 0, deferred = 0, reclaimed = 0, timeouts = 0, acquired = 0;
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		const struct scam_stream *s = &m->streams[i];
 		if (s->used && s->camera == cam->index && s->gpu.ever_granted) {
-			held += s->gpu.held_count + s->gpu.fence_count;
+			held += s->gpu.held_count;
+			fenced += s->gpu.fence_count;
 			refused += s->gpu.limit_refused;
+			deferred += s->gpu.fence_deferred;
 			reclaimed += s->gpu.reclaimed;
 			timeouts += s->gpu.fence_timeouts;
 			acquired += s->gpu.acquired;
 		}
 	}
-	U_LOG_I(
-	    "stereo camera %llu: GPU frames — %u out of %u, %llu taken, %llu given back, %llu not taken; streams: "
-	    "%llu held now, %llu acquired, %llu limit-refused, %llu reclaimed, %llu fence-timeout",
-	    (unsigned long long)cam->camera_id, cam->gpu.out, cam->gpu.max_out, (unsigned long long)cam->gpu.taken,
-	    (unsigned long long)cam->gpu.returned, (unsigned long long)cam->gpu.not_taken, (unsigned long long)held,
-	    (unsigned long long)acquired, (unsigned long long)refused, (unsigned long long)reclaimed,
-	    (unsigned long long)timeouts);
+	char line[640];
+	snprintf(line, sizeof(line),
+	         "stereo camera %llu: GPU frames — %u out of %u, %llu taken, %llu given back, %llu not taken; streams: "
+	         "%llu held now, %llu behind release fences, %llu acquired, %llu limit-refused, %llu fence-deferred, "
+	         "%llu reclaimed, %llu fence-timeout; CPU reads: %llu served, %llu refinement, %llu failed",
+	         (unsigned long long)cam->camera_id, cam->gpu.out, cam->gpu.max_out, (unsigned long long)cam->gpu.taken,
+	         (unsigned long long)cam->gpu.returned, (unsigned long long)cam->gpu.not_taken,
+	         (unsigned long long)held, (unsigned long long)fenced, (unsigned long long)acquired,
+	         (unsigned long long)refused, (unsigned long long)deferred, (unsigned long long)reclaimed,
+	         (unsigned long long)timeouts, (unsigned long long)cam->gpu.cpu_served,
+	         (unsigned long long)cam->gpu.refine_reads, (unsigned long long)cam->gpu.cpu_read_failed);
+	if (final) {
+		U_LOG_W("%s (GPU delivery off)", line);
+	} else {
+		U_LOG_I("%s", line);
+	}
 }
 
 static bool
@@ -5083,17 +5163,19 @@ frame_arrived_locked(struct ipc_server_stereo_camera *m,
  * room; fan it out; then end the wait cycle (release_frame). Lock held; it is
  * released around take_gpu_frame.
  */
-static void
+static int32_t
 gpu_frame_locked(struct ipc_server_stereo_camera *m,
                  struct scam_camera *cam,
                  void *src,
                  const struct xrt_plugin_stereo_camera_frame *f,
                  const struct xrt_stereo_camera_capture_result *res,
-                 int64_t now)
+                 int64_t now,
+                 bool cpu_read)
 {
 	const bool listed = frame_arrived_locked(m, cam, f, now);
 	const uint32_t few = f->width / 2, feh = f->height;
-	bool takers = false;
+	// §5.10.5: a CPU read of this frame (a shared-memory stream, the refinement) takes it too.
+	bool takers = listed && cpu_read;
 	if (listed && cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU) {
 		for (uint32_t i = 0; i < MAX_STREAMS && !takers; i++) {
 			takers = gpu_would_take_locked(m, cam, &m->streams[i], few, feh, f->time_ns, now);
@@ -5110,8 +5192,8 @@ gpu_frame_locked(struct ipc_server_stereo_camera *m,
 	if (slot < 0) {
 		cam->gpu.not_taken++;
 		src_release_frame(m, cam, src); // not taken: it goes back to the source now
-		gpu_stats_log_locked(m, cam, now);
-		return;
+		gpu_stats_log_locked(m, cam, now, false);
+		return -1;
 	}
 	struct xrt_plugin_stereo_camera_gpu_frame g;
 	memset(&g, 0, sizeof(g));
@@ -5123,7 +5205,7 @@ gpu_frame_locked(struct ipc_server_stereo_camera *m,
 	if (xret != XRT_SUCCESS) {
 		cam->gpu.not_taken++;
 		src_release_frame(m, cam, src);
-		return;
+		return -1;
 	}
 	struct scam_gpu_frame *rec = &cam->gpu.frames[slot];
 	memset(rec, 0, sizeof(*rec));
@@ -5191,11 +5273,174 @@ gpu_frame_locked(struct ipc_server_stereo_camera *m,
 		s->last_publish_ns = pub;
 		wake_signal(&s->wake);
 	}
+	int32_t hold = -1;
+	if (cpu_read && shape_ok) {
+		rec->refs++; // the CPU read's own reference (the caller drops it)
+		hold = slot;
+	}
 	if (rec->refs == 0) {
 		gpu_return_locked(m, cam, rec); // nobody took it: back at once
 	}
-	gpu_stats_log_locked(m, cam, now);
+	gpu_stats_log_locked(m, cam, now, false);
+	return hold;
 }
+
+/*
+ * Spec v9 §5.10.5 (revised 2026-12-04): CPU reads of CPU-mappable GPU frames.
+ */
+
+//! Published (@p x, @p y) of an eye turned clockwise by @p rot -> (sx, sy) in its @p rw x @p rh rect.
+static inline void
+gpu_src_xy(uint32_t rot, uint32_t rw, uint32_t rh, uint32_t x, uint32_t y, uint32_t *sx, uint32_t *sy)
+{
+	switch (rot) {
+	case 90: *sx = y, *sy = rh - 1u - x; break;
+	case 180: *sx = rw - 1u - x, *sy = rh - 1u - y; break;
+	case 270: *sx = rw - 1u - y, *sy = x; break;
+	default: *sx = x, *sy = y; break;
+	}
+}
+
+void
+ipc_server_stereo_camera_gpu_copy_eye(const struct ipc_server_stereo_camera_gpu_planes *p,
+                                      const uint32_t rect[4],
+                                      uint32_t rot,
+                                      uint32_t y0,
+                                      uint32_t rows,
+                                      uint8_t *dst_y,
+                                      uint32_t dst_y_stride,
+                                      uint8_t *dst_uv,
+                                      uint32_t dst_uv_stride)
+{
+	const uint32_t rx = rect[0], ry = rect[1], rw = rect[2], rh = rect[3];
+	const bool turned = rot == 90 || rot == 270;
+	const uint32_t pw = turned ? rh : rw; // the published eye's width
+	for (uint32_t r = 0; r < rows; r++) {
+		const uint32_t y = y0 + r;
+		uint8_t *d = dst_y + (size_t)r * dst_y_stride;
+		if (rot == 0) {
+			memcpy(d, p->y + (size_t)(ry + y) * p->y_stride + rx, pw);
+			continue;
+		}
+		for (uint32_t x = 0; x < pw; x++) {
+			uint32_t sx = 0, sy = 0;
+			gpu_src_xy(rot, rw, rh, x, y, &sx, &sy);
+			d[x] = p->y[(size_t)(ry + sy) * p->y_stride + rx + sx];
+		}
+	}
+	if (dst_uv == NULL) {
+		return;
+	}
+	// 4:2:0: one chroma pair per 2x2 published pixels, sampled at the pair's
+	// top-left published pixel (the eye rect is even-aligned, every turn maps
+	// a 2x2 block onto a 2x2 block).
+	for (uint32_t r = 0; r < rows / 2u; r++) {
+		const uint32_t y = y0 + 2u * r;
+		uint8_t *d = dst_uv + (size_t)r * dst_uv_stride;
+		for (uint32_t x = 0; x < pw; x += 2u) {
+			uint32_t sx = 0, sy = 0;
+			gpu_src_xy(rot, rw, rh, x, y, &sx, &sy);
+			const size_t o =
+			    (size_t)((ry + sy) / 2u) * p->uv_stride + (size_t)((rx + sx) / 2u) * p->uv_pixel_stride;
+			d[x] = p->u[o];
+			d[x + 1u] = p->v[o];
+		}
+	}
+}
+
+enum gpu_read_result
+{
+	GPU_READ_OK,
+	GPU_READ_SKIPPED,     //!< an acquire fence did not signal in time: this frame only
+	GPU_READ_LOCK_FAILED, //!< the buffers cannot be read on the CPU: GPU-only from now on
+};
+
+/*!
+ * Lock NOT held: wait @p g's acquire fences @p fences (the caller's), lock both
+ * eyes read-only and write the packed side-by-side frame (2 x @p few by
+ * @p feh): luma at @p dst_y (stride 2 x few), NV12 chroma at @p dst_uv
+ * (NULL = luma only).
+ */
+static enum gpu_read_result
+gpu_cpu_read(struct ipc_server_stereo_camera *m,
+             const struct xrt_plugin_stereo_camera_gpu_frame *g,
+             const int fences[2],
+             uint32_t few,
+             uint32_t feh,
+             uint8_t *dst_y,
+             uint8_t *dst_uv)
+{
+	for (int e = 0; e < 2; e++) {
+		if (fences[e] >= 0 && m->gpu.fence_wait != NULL &&
+		    m->gpu.fence_wait(m->gpu.ctx, fences[e], GPU_CPU_READ_FENCE_MS) == 0) {
+			return GPU_READ_SKIPPED;
+		}
+	}
+	struct ipc_server_stereo_camera_gpu_planes pl[2];
+	memset(pl, 0, sizeof(pl));
+	const bool shared = g->buffer[1] == g->buffer[0];
+	if (m->gpu.buffer_lock(m->gpu.ctx, g->buffer[0], &pl[0]) != 0) {
+		return GPU_READ_LOCK_FAILED;
+	}
+	if (shared) {
+		pl[1] = pl[0];
+	} else if (m->gpu.buffer_lock(m->gpu.ctx, g->buffer[1], &pl[1]) != 0) {
+		m->gpu.buffer_unlock(m->gpu.ctx, g->buffer[0]);
+		return GPU_READ_LOCK_FAILED;
+	}
+	enum gpu_read_result rr = GPU_READ_OK;
+	for (int e = 0; e < 2 && rr == GPU_READ_OK; e++) {
+		const uint32_t *rc = g->eye_rect[e];
+		if (pl[e].y == NULL || (dst_uv != NULL && (pl[e].u == NULL || pl[e].v == NULL)) ||
+		    rc[0] + rc[2] > pl[e].width || rc[1] + rc[3] > pl[e].height || ((rc[0] | rc[1]) & 1u) != 0) {
+			rr = GPU_READ_LOCK_FAILED; // the buffer does not hold what the frame says
+			break;
+		}
+		const uint32_t W = 2u * few;
+		ipc_server_stereo_camera_gpu_copy_eye(&pl[e], rc, g->eye_rotation, 0, feh, dst_y + (size_t)e * few, W,
+		                                      dst_uv != NULL ? dst_uv + (size_t)e * few : NULL, W);
+	}
+	m->gpu.buffer_unlock(m->gpu.ctx, g->buffer[0]);
+	if (!shared) {
+		m->gpu.buffer_unlock(m->gpu.ctx, g->buffer[1]);
+	}
+	return rr;
+}
+
+//! A CPU read could not lock @p cam's buffers: GPU-only from now on (its CPU consumers get CPU delivery).
+static void
+gpu_cpu_read_failed_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, enum gpu_read_result rr)
+{
+	cam->gpu.cpu_read_failed++;
+	if (rr != GPU_READ_LOCK_FAILED || cam->gpu.map_failed) {
+		return;
+	}
+	cam->gpu.map_failed = true;
+	U_LOG_W("stereo camera %llu: GPU frames could not be locked for CPU reads — treated as GPU-only from now on",
+	        (unsigned long long)cam->camera_id);
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		const struct scam_stream *s = &m->streams[i];
+		if (s->used && s->started && !s->ended && s->camera == cam->index && !s->gpu.granted) {
+			// One source, one delivery: the CPU consumer keeps it (§5.10.5 stage 1).
+			gpu_end_granted_locked(m, cam, "its GPU frames cannot be read for a shared-memory consumer");
+			break;
+		}
+	}
+}
+
+//! A started shared-memory stream on @p cam (served from the GPU frames, §5.10.5)?
+static bool
+gpu_cpu_streams_locked(struct ipc_server_stereo_camera *m, const struct scam_camera *cam)
+{
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		const struct scam_stream *s = &m->streams[i];
+		if (s->used && s->started && s->allocated && !s->ended && s->camera == cam->index && !s->gpu.granted) {
+			return true;
+		}
+	}
+	return false;
+}
+
 
 /*!
  * Spec v9 §5.10.1 point 3: grant @p s (asked for AHARDWAREBUFFER) or pick its
@@ -5218,18 +5463,25 @@ gpu_decide_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, str
 	} else if (s->output != XRT_STEREO_CAMERA_OUTPUT_RAW || s->req.format != XRT_STEREO_CAMERA_FORMAT_NV12) {
 		why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT;
 	}
-	uint32_t need = GPU_MAX_HELD + 1u + 1u; // this stream + the one on the camera thread
+	// §5.10.3: this stream (maxHeld + its pending-release allowance + 1 pending),
+	// the one on the camera thread, and the refinement's read of a mappable frame.
+	const bool cpu_reads = gpu_cpu_reads_ok(m, cam);
+	uint32_t need = GPU_MAX_HELD + GPU_RELEASE_PENDING + 1u + 1u + (cpu_reads ? 1u : 0u);
 	for (uint32_t i = 0; i < MAX_STREAMS && why == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE; i++) {
 		const struct scam_stream *o = &m->streams[i];
 		if (o == s || !o->used || !o->started || o->ended || o->camera != cam->index) {
 			continue;
 		}
 		if (!o->gpu.granted) {
-			why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER; // never ended or suspended by us
+			// Served from the mapped GPU frames when they can be read (§5.10.5);
+			// otherwise it keeps the source in CPU delivery: never ended or suspended by us.
+			if (!cpu_reads) {
+				why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER;
+			}
 		} else if (strcmp(o->exe, s->exe) != 0) {
 			why = XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT; // §5.10.7 rule 1
 		} else {
-			need += o->gpu.max_held + 1u;
+			need += o->gpu.max_held + GPU_RELEASE_PENDING + 1u;
 		}
 	}
 	if (why == XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE) {
@@ -5242,7 +5494,7 @@ gpu_decide_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, str
 			}
 			const struct scam_stream *o = stream_by_sid_locked(m, w->stream_id);
 			if (o != NULL && o->started && !o->ended && o->gpu.granted) {
-				continue; // within that stream's own (maxHeld + 1)
+				continue; // within that stream's own (maxHeld + allowance + 1)
 			}
 			bool dup = false;
 			for (uint32_t k = 0; k < i && !dup; k++) {
@@ -5268,14 +5520,18 @@ gpu_decide_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, str
 }
 
 /*!
- * §5.10.5 stage 1: a shared-memory stream (or an in-process consumer) is
- * about to start on @p cam. If the camera runs GPU delivery for granted
- * streams, those end TRANSPORT_LOST and the source goes back to CPU
- * delivery; the newcomer is never refused because of the GPU path.
+ * §5.10.5: a shared-memory stream (or an in-process consumer) is about to
+ * start on @p cam. CPU-mappable buffers: it is served from them, nothing ends.
+ * GPU-only buffers (stage 1): if the camera runs GPU delivery for granted
+ * streams, those end TRANSPORT_LOST and the source goes back to CPU delivery.
+ * The newcomer is never refused because of the GPU path.
  */
 static void
 gpu_cpu_consumer_starting_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
 {
+	if (gpu_cpu_reads_ok(m, cam)) {
+		return;
+	}
 	gpu_end_granted_locked(m, cam, "a shared-memory consumer started (the buffers are GPU-only in stage 1)");
 }
 
@@ -5369,11 +5625,19 @@ ipc_server_stereo_camera_gpu_acquire(volatile struct ipc_client_state *ics,
 	}
 	out_gpu->granted = 1;
 	struct scam_camera *cam = slot_cam(m, s->camera);
-	// §5.10.3: a frame behind an unsignalled release fence is still held.
-	if (s->gpu.held_count + s->gpu.fence_count >= s->gpu.max_held) {
+	// §5.10.3 (revised 2026-12-04): only acquired-and-not-released frames are
+	// held. A frame released behind an unsignalled fence is the budget's, capped
+	// per stream by the pending-release allowance: past it, "not ready" (the
+	// reclaim thread signals the wake handle when one of those fences signals).
+	if (s->gpu.held_count >= s->gpu.max_held) {
 		s->gpu.limit_refused++;
 		os_mutex_unlock(&m->lock);
 		return XRT_ERROR_CLIENT_LIMIT_REACHED;
+	}
+	if (s->gpu.fence_count >= GPU_RELEASE_PENDING) {
+		s->gpu.fence_deferred++;
+		os_mutex_unlock(&m->lock);
+		return XRT_SUCCESS; // not ready; the pending frame stays pending (latest-wins)
 	}
 	struct scam_gpu_frame *rec = s->gpu.has_pending ? gpu_rec_locked(cam, &s->gpu.pending) : NULL;
 	uint32_t y0 = 0, rows = 0;
@@ -5594,6 +5858,10 @@ gpu_reclaim_thread(void *ptr)
 				}
 				if (s != NULL && s->gpu.fence_count > 0) {
 					s->gpu.fence_count--;
+					if (s->gpu.has_pending && s->gpu.fence_count == GPU_RELEASE_PENDING - 1u) {
+						// §5.10.3: it may have been told "not ready" with a frame waiting.
+						wake_signal(&s->wake);
+					}
 				}
 				memset(w, 0, sizeof(*w));
 				m->fence_count--;
@@ -5637,6 +5905,281 @@ gpu_sweep_all_locked(struct ipc_server_stereo_camera *m)
 			os_cond_signal(&cam->cond);
 		}
 	}
+}
+
+/*!
+ * Camera thread, lock held: one source frame @p f with pixels (CPU delivery, or a
+ * CPU-mappable GPU frame packed by gpu_serve_cpu_locked) through rectify,
+ * refinement and publish to the shared-memory streams. @p arrived: the frame
+ * was already counted (frame_arrived_locked). The caller releases the source frame.
+ */
+static void
+cpu_frame_locked(struct ipc_server_stereo_camera *m,
+                 struct scam_camera *cam,
+                 const struct xrt_plugin_stereo_camera_frame *f,
+                 const struct xrt_stereo_camera_capture_result *res,
+                 int64_t now,
+                 bool arrived)
+{
+	// R2: rectify once per source frame, outside the lock (only this
+	// thread touches cam->rect after create), only if someone wants it.
+	// Spec v8 §5.9: with only RAW streams started the refinement still
+	// runs — a frame is rectified ONLY when the estimator is due (every
+	// 250 ms while settling, then 3 frames per 30 s), so a RAW consumer
+	// can read the correction and apply it to its own rectification.
+	//
+	// Rectify cost: with DXR_STEREO_CAMERA_RECTIFY_GATE a frame is
+	// rectified for the streams only when one of them will take it (see
+	// camera_rectify_plan_locked); the refinement's own samples are
+	// unaffected (they rectify when due, as for RAW-only cameras). With
+	// DXR_STEREO_CAMERA_RECTIFY_DIRECT=1 (opt-in) the one taker of the rectifier's
+	// own format and size gets the remap written straight into its next
+	// ring slot (direct_reserve_locked: why that slot is safe to write
+	// with the lock released).
+	struct xrt_plugin_stereo_camera_frame rf;
+	const struct xrt_plugin_stereo_camera_frame *rfp = NULL;
+	const bool any_rect = camera_wants_rectified_locked(m, cam);
+	struct u_stereo_camera_rectify_plan plan = {.rectify = any_rect, .due_count = 0, .direct = -1};
+	int32_t direct_stream = -1;
+	const bool gate = debug_get_bool_option_stereo_camera_rectify_gate();
+	const bool direct = debug_get_bool_option_stereo_camera_rectify_direct();
+	if (any_rect && (gate || direct)) {
+		camera_rectify_plan_locked(m, cam, f, now, gate, direct, &plan, &direct_stream);
+	}
+	const bool want_rect = plan.rectify;
+	if (any_rect && !want_rect) {
+		cam->rstat.gated++;
+	}
+	const bool raw_refine = !want_rect && camera_refines_raw_locked(m, cam);
+	int32_t direct_slot = -1;
+	// RAW streams only: the frame goes out FIRST. Nothing a RAW consumer
+	// gets depends on the rectifier, and the refinement's work on this
+	// frame is not small: its sample rectifies the whole pair on this
+	// thread (~160 ms for 2x1920x1440 on a tablet, Debug build), and the
+	// first frame after a mode change also waits for the maps to be
+	// rebuilt (0.3 - 0.9 s there). Both used to sit between the source's
+	// frame and its consumers: on the first frame of every stream (the
+	// estimator is due at once), and on every sampled frame after. The
+	// source's frame stays valid until src_release_frame() below.
+	bool published = false;
+	if (raw_refine) {
+		// raw_refine implies !want_rect: no rectified frame, no direct slot (#2919).
+		publish_locked(m, cam, f, NULL, res, now, -1, -1, arrived);
+		published = true;
+	}
+	if ((want_rect || raw_refine) &&
+	    rectifier_resize_locked(m, cam, f->width / 2, f->height)) { // v8: follows the source's mode
+		struct scam_rectifier *rect = cam->rect;
+		rectifier_swap_pending_locked(cam);
+		bool sample = rectifier_want_sample_locked(rect, now);
+		if (sample && !want_rect && rectifier_raw_job_ok_locked(rect, f)) {
+			// Nobody takes this frame RECTIFIED: the sample is the worker's
+			// to rectify (luma only). This thread pays one luma copy, then
+			// goes back to the source instead of remapping the whole pair.
+			os_mutex_unlock(&m->lock);
+			rectifier_copy_raw_luma(rect, f);
+			os_mutex_lock(&m->lock);
+			rect->job_ns = f->time_ns > 0 ? f->time_ns : now;
+			rect->job_is_raw = true;
+			rect->job_pending = true;
+			os_cond_signal(&rect->worker_cond);
+			now = os_monotonic_get_ns();
+		} else if (want_rect || sample) {
+			struct scam_direct d;
+			if (!(want_rect && direct_stream >= 0 &&
+			      direct_reserve_locked(rect, f, &m->streams[direct_stream], &d))) {
+				d.s = NULL;
+			}
+			direct_slot = d.s != NULL ? d.slot : -1;
+			os_mutex_unlock(&m->lock);
+			bool ok =
+			    d.s != NULL ? rectify_cpu_into(rect, f, d.dst, &d.lay, &rf) : rect->apply(rect, f, &rf);
+			bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
+			os_mutex_lock(&m->lock);
+			if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
+				direct_stream = -1;
+			}
+			if (copied) {
+				rect->job_ns = f->time_ns > 0 ? f->time_ns : now;
+				rect->job_is_raw = false;
+				rect->job_pending = true;
+				os_cond_signal(&rect->worker_cond);
+			}
+			now = os_monotonic_get_ns();
+			rfp = (ok && want_rect) ? &rf : NULL;
+		}
+	}
+	if (direct_slot < 0 || rfp == NULL) {
+		direct_stream = -1;
+	}
+	if (!published) {
+		publish_locked(m, cam, f, rfp, res, now, direct_stream, direct_slot, arrived);
+	}
+}
+
+/*!
+ * Camera thread, lock held: is the refinement due for a sample of GPU frame
+ * @p f (spec v9 §5.10.5)? Brings the rectifier to the frame's size first.
+ */
+static bool
+gpu_refine_due_locked(struct ipc_server_stereo_camera *m,
+                      struct scam_camera *cam,
+                      const struct xrt_plugin_stereo_camera_frame *f,
+                      int64_t now)
+{
+	struct scam_rectifier *r = cam->rect;
+	if (r == NULL || !r->refine || !camera_refines_raw_locked(m, cam) || (f->width & 1u) != 0 ||
+	    !rectifier_resize_locked(m, cam, f->width / 2, f->height)) {
+		return false;
+	}
+	r = cam->rect;
+	rectifier_swap_pending_locked(cam);
+	if (!debug_get_bool_option_stereo_camera_refine_offthread() || r->passthrough ||
+	    r->apply != rectify_apply_cpu || (r->lut[0].taps == NULL && r->lut[0].grid == 0)) {
+		return false; // the worker can only remap with the CPU maps
+	}
+	const uint32_t W = 2 * r->in.width, H = r->in.height;
+	if (f->width != W || f->height != H || r->lut[0].width != W || r->lut[0].height != H ||
+	    !rectifier_want_sample_locked(r, now)) {
+		return false;
+	}
+	if (r->job_raw == NULL) {
+		r->job_raw = calloc((size_t)W * (H + 1) + 1, 1); // as rectifier_raw_job_ok_locked
+	}
+	return r->job_raw != NULL;
+}
+
+//! Camera thread, lock held: hand GPU frame record @p slot (its CPU-read reference) to the refinement's worker.
+static void
+gpu_refine_job_locked(struct ipc_server_stereo_camera *m,
+                      struct scam_camera *cam,
+                      int32_t slot,
+                      const struct xrt_plugin_stereo_camera_frame *f,
+                      int64_t now)
+{
+	struct scam_rectifier *r = cam->rect;
+	struct scam_gpu_frame *rec = &cam->gpu.frames[slot];
+	if (r == NULL || r->job_pending) {
+		gpu_unref_locked(m, cam, rec);
+		return;
+	}
+	r->job_cam = cam;
+	r->job_gpu_uid = rec->uid;
+	r->job_is_gpu = true;
+	r->job_is_raw = true;
+	r->job_ns = f->time_ns > 0 ? f->time_ns : now;
+	r->job_pending = true;
+	os_cond_signal(&r->worker_cond);
+}
+
+static struct scam_gpu_frame *
+gpu_rec_by_uid_locked(struct scam_camera *cam, uint64_t uid)
+{
+	for (uint32_t k = 0; k < GPU_FRAME_RECORDS && uid != 0; k++) {
+		if (cam->gpu.frames[k].used && cam->gpu.frames[k].uid == uid) {
+			return &cam->gpu.frames[k];
+		}
+	}
+	return NULL;
+}
+
+/*!
+ * The refinement's worker, lock held (released inside): read the luma of the
+ * job's GPU frame into job_raw, then give the frame back. False = no sample
+ * (the frame went with its source, a fence was late, or a lock failed).
+ */
+static bool
+refine_gpu_read_locked(struct ipc_server_stereo_camera *m, struct scam_rectifier *r)
+{
+	struct scam_camera *cam = r->job_cam;
+	const uint64_t uid = r->job_gpu_uid;
+	r->job_is_gpu = false;
+	r->job_gpu_uid = 0;
+	struct scam_gpu_frame *rec = cam != NULL ? gpu_rec_by_uid_locked(cam, uid) : NULL;
+	if (rec == NULL || r->job_raw == NULL || rec->width != 2 * r->in.width || rec->height != r->in.height) {
+		if (rec != NULL) {
+			gpu_unref_locked(m, cam, rec);
+		}
+		return false;
+	}
+	// Our own buffer and fence references: the frame could be given back while
+	// we read (its source closing), never the memory under us.
+	const struct xrt_plugin_stereo_camera_gpu_frame g = rec->g;
+	int fences[2] = {-1, -1};
+	for (int e = 0; e < 2; e++) {
+		if (m->gpu.buffer_acquire != NULL && (e == 0 || g.buffer[1] != g.buffer[0])) {
+			m->gpu.buffer_acquire(m->gpu.ctx, g.buffer[e]);
+		}
+		if (g.acquire_fence[e] >= 0 && m->gpu.fence_dup != NULL) {
+			fences[e] = m->gpu.fence_dup(m->gpu.ctx, g.acquire_fence[e]);
+		}
+	}
+	const uint32_t few = rec->width / 2, feh = rec->height;
+	os_mutex_unlock(&m->lock);
+	const enum gpu_read_result rr = gpu_cpu_read(m, &g, fences, few, feh, r->job_raw, NULL);
+	for (int e = 0; e < 2; e++) {
+		if (m->gpu.buffer_release != NULL && (e == 0 || g.buffer[1] != g.buffer[0])) {
+			m->gpu.buffer_release(m->gpu.ctx, g.buffer[e]);
+		}
+	}
+	os_mutex_lock(&m->lock);
+	for (int e = 0; e < 2; e++) {
+		gpu_fence_close(m, fences[e]);
+	}
+	gpu_unref_locked(m, cam, gpu_rec_by_uid_locked(cam, uid)); // the budget's refinement read ends
+	if (rr != GPU_READ_OK) {
+		gpu_cpu_read_failed_locked(m, cam, rr);
+		return false;
+	}
+	cam->gpu.refine_reads++;
+	return true;
+}
+
+/*!
+ * Camera thread, lock held: serve the shared-memory streams from GPU frame
+ * record @p slot (its CPU-read reference, dropped here) — §5.10.5: lock it
+ * read-only, pack the eyes as CPU delivery would, then the CPU path.
+ */
+static void
+gpu_serve_cpu_locked(struct ipc_server_stereo_camera *m,
+                     struct scam_camera *cam,
+                     int32_t slot,
+                     const struct xrt_plugin_stereo_camera_frame *f,
+                     const struct xrt_stereo_camera_capture_result *res,
+                     int64_t now)
+{
+	struct scam_gpu_frame *rec = &cam->gpu.frames[slot];
+	const uint64_t uid = rec->uid;
+	const struct xrt_plugin_stereo_camera_gpu_frame g = rec->g;
+	const uint32_t W = f->width, H = f->height;
+	const uint64_t need = (uint64_t)W * H + (uint64_t)W * (H / 2u);
+	if (cam->gpu.pack_size < need) {
+		uint8_t *p = realloc(cam->gpu.pack, need);
+		if (p == NULL) {
+			gpu_unref_locked(m, cam, rec);
+			return;
+		}
+		cam->gpu.pack = p;
+		cam->gpu.pack_size = need;
+	}
+	uint8_t *pack = cam->gpu.pack;                                  // camera thread only
+	const int fences[2] = {g.acquire_fence[0], g.acquire_fence[1]}; // ours, kept open by our reference
+	os_mutex_unlock(&m->lock);
+	const enum gpu_read_result rr = gpu_cpu_read(m, &g, fences, W / 2u, H, pack, pack + (size_t)W * H);
+	os_mutex_lock(&m->lock);
+	gpu_unref_locked(m, cam, gpu_rec_by_uid_locked(cam, uid));
+	if (rr != GPU_READ_OK) {
+		gpu_cpu_read_failed_locked(m, cam, rr);
+		return;
+	}
+	cam->gpu.cpu_served++;
+	struct xrt_plugin_stereo_camera_frame pf = *f;
+	pf.format = XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12;
+	pf.planes[0] = pack;
+	pf.planes[1] = pack + (size_t)W * H;
+	pf.pitches[0] = W;
+	pf.pitches[1] = W;
+	cpu_frame_locked(m, cam, &pf, res, now, true);
 }
 
 static void *
@@ -5817,105 +6360,23 @@ camera_thread(void *ptr)
 			cam->streamed = true;
 			if (f.format == XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR &&
 			    cam->source == XRT_STEREO_CAMERA_SOURCE_PLUGIN) {
-				// Spec v9 §5.10: no pixels — nothing to rectify, convert or refine
-				// (the refinement pauses in GPU delivery, §5.10.5).
-				gpu_frame_locked(m, cam, src, &f, &res, now);
+				// Spec v9 §5.10: no pixels in the frame itself. CPU-mappable
+				// buffers (§5.10.5): the shared-memory streams are served from
+				// a packed copy read here, and the refinement reads its samples
+				// on its worker; GPU-only buffers: neither (the refinement pauses).
+				const bool cpu_streams = gpu_cpu_reads_ok(m, cam) && gpu_cpu_streams_locked(m, cam);
+				const bool refine_read =
+				    !cpu_streams && gpu_cpu_reads_ok(m, cam) && gpu_refine_due_locked(m, cam, &f, now);
+				const int32_t hold =
+				    gpu_frame_locked(m, cam, src, &f, &res, now, cpu_streams || refine_read);
+				if (hold >= 0 && cpu_streams) {
+					gpu_serve_cpu_locked(m, cam, hold, &f, &res, os_monotonic_get_ns());
+				} else if (hold >= 0) {
+					gpu_refine_job_locked(m, cam, hold, &f, os_monotonic_get_ns());
+				}
 				break;
 			}
-			// R2: rectify once per source frame, outside the lock (only this
-			// thread touches cam->rect after create), only if someone wants it.
-			// Spec v8 §5.9: with only RAW streams started the refinement still
-			// runs — a frame is rectified ONLY when the estimator is due (every
-			// 250 ms while settling, then 3 frames per 30 s), so a RAW consumer
-			// can read the correction and apply it to its own rectification.
-			//
-			// Rectify cost: with DXR_STEREO_CAMERA_RECTIFY_GATE a frame is
-			// rectified for the streams only when one of them will take it (see
-			// camera_rectify_plan_locked); the refinement's own samples are
-			// unaffected (they rectify when due, as for RAW-only cameras). With
-			// DXR_STEREO_CAMERA_RECTIFY_DIRECT=1 (opt-in) the one taker of the rectifier's
-			// own format and size gets the remap written straight into its next
-			// ring slot (direct_reserve_locked: why that slot is safe to write
-			// with the lock released).
-			struct xrt_plugin_stereo_camera_frame rf;
-			const struct xrt_plugin_stereo_camera_frame *rfp = NULL;
-			const bool any_rect = camera_wants_rectified_locked(m, cam);
-			struct u_stereo_camera_rectify_plan plan = {.rectify = any_rect, .due_count = 0, .direct = -1};
-			int32_t direct_stream = -1;
-			const bool gate = debug_get_bool_option_stereo_camera_rectify_gate();
-			const bool direct = debug_get_bool_option_stereo_camera_rectify_direct();
-			if (any_rect && (gate || direct)) {
-				camera_rectify_plan_locked(m, cam, &f, now, gate, direct, &plan, &direct_stream);
-			}
-			const bool want_rect = plan.rectify;
-			if (any_rect && !want_rect) {
-				cam->rstat.gated++;
-			}
-			const bool raw_refine = !want_rect && camera_refines_raw_locked(m, cam);
-			int32_t direct_slot = -1;
-			// RAW streams only: the frame goes out FIRST. Nothing a RAW consumer
-			// gets depends on the rectifier, and the refinement's work on this
-			// frame is not small: its sample rectifies the whole pair on this
-			// thread (~160 ms for 2x1920x1440 on a tablet, Debug build), and the
-			// first frame after a mode change also waits for the maps to be
-			// rebuilt (0.3 - 0.9 s there). Both used to sit between the source's
-			// frame and its consumers: on the first frame of every stream (the
-			// estimator is due at once), and on every sampled frame after. The
-			// source's frame stays valid until src_release_frame() below.
-			bool published = false;
-			if (raw_refine) {
-				// raw_refine implies !want_rect: no rectified frame, no direct slot (#2919).
-				publish_locked(m, cam, &f, NULL, &res, now, -1, -1);
-				published = true;
-			}
-			if ((want_rect || raw_refine) &&
-			    rectifier_resize_locked(m, cam, f.width / 2, f.height)) { // v8: follows the source's mode
-				struct scam_rectifier *rect = cam->rect;
-				rectifier_swap_pending_locked(cam);
-				bool sample = rectifier_want_sample_locked(rect, now);
-				if (sample && !want_rect && rectifier_raw_job_ok_locked(rect, &f)) {
-					// Nobody takes this frame RECTIFIED: the sample is the worker's
-					// to rectify (luma only). This thread pays one luma copy, then
-					// goes back to the source instead of remapping the whole pair.
-					os_mutex_unlock(&m->lock);
-					rectifier_copy_raw_luma(rect, &f);
-					os_mutex_lock(&m->lock);
-					rect->job_ns = f.time_ns > 0 ? f.time_ns : now;
-					rect->job_is_raw = true;
-					rect->job_pending = true;
-					os_cond_signal(&rect->worker_cond);
-					now = os_monotonic_get_ns();
-				} else if (want_rect || sample) {
-					struct scam_direct d;
-					if (!(want_rect && direct_stream >= 0 &&
-					      direct_reserve_locked(rect, &f, &m->streams[direct_stream], &d))) {
-						d.s = NULL;
-					}
-					direct_slot = d.s != NULL ? d.slot : -1;
-					os_mutex_unlock(&m->lock);
-					bool ok = d.s != NULL ? rectify_cpu_into(rect, &f, d.dst, &d.lay, &rf)
-					                      : rect->apply(rect, &f, &rf);
-					bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
-					os_mutex_lock(&m->lock);
-					if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
-						direct_stream = -1;
-					}
-					if (copied) {
-						rect->job_ns = f.time_ns > 0 ? f.time_ns : now;
-						rect->job_is_raw = false;
-						rect->job_pending = true;
-						os_cond_signal(&rect->worker_cond);
-					}
-					now = os_monotonic_get_ns();
-					rfp = (ok && want_rect) ? &rf : NULL;
-				}
-			}
-			if (direct_slot < 0 || rfp == NULL) {
-				direct_stream = -1;
-			}
-			if (!published) {
-				publish_locked(m, cam, &f, rfp, &res, now, direct_stream, direct_slot);
-			}
+			cpu_frame_locked(m, cam, &f, &res, now, false);
 			if (cam_is_app(cam)) {
 				// ADR-061: platform share-tap hooks never run under the manager lock.
 				os_mutex_unlock(&m->lock);
@@ -7685,6 +8146,43 @@ gpu_default_buffer_release(void *ctx, void *buffer)
 	(void)ctx;
 	AHardwareBuffer_release((AHardwareBuffer *)buffer);
 }
+
+//! §5.10.5: a CPU-mappable Y'CbCr 4:2:0 buffer, locked read-only (its acquire fences already waited).
+static int
+gpu_default_buffer_lock(void *ctx, void *buffer, struct ipc_server_stereo_camera_gpu_planes *out)
+{
+	(void)ctx;
+	AHardwareBuffer *b = (AHardwareBuffer *)buffer;
+	AHardwareBuffer_Desc d;
+	memset(&d, 0, sizeof(d));
+	AHardwareBuffer_describe(b, &d);
+	AHardwareBuffer_Planes p;
+	memset(&p, 0, sizeof(p));
+	if (AHardwareBuffer_lockPlanes(b, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &p) != 0) {
+		return -1;
+	}
+	if (p.planeCount != 3 || p.planes[0].pixelStride != 1 || p.planes[1].pixelStride != p.planes[2].pixelStride ||
+	    p.planes[1].rowStride != p.planes[2].rowStride) {
+		AHardwareBuffer_unlock(b, NULL);
+		return -1; // not Y'CbCr 4:2:0 as this reader packs it
+	}
+	out->y = (const uint8_t *)p.planes[0].data;
+	out->u = (const uint8_t *)p.planes[1].data;
+	out->v = (const uint8_t *)p.planes[2].data;
+	out->y_stride = p.planes[0].rowStride;
+	out->uv_stride = p.planes[1].rowStride;
+	out->uv_pixel_stride = p.planes[1].pixelStride;
+	out->width = d.width;
+	out->height = d.height;
+	return 0;
+}
+
+static void
+gpu_default_buffer_unlock(void *ctx, void *buffer)
+{
+	(void)ctx;
+	AHardwareBuffer_unlock((AHardwareBuffer *)buffer, NULL);
+}
 #endif
 
 #ifndef XRT_OS_WINDOWS
@@ -7727,6 +8225,8 @@ gpu_default_ops(void)
 	o.platform_has_buffers = true;
 	o.buffer_acquire = gpu_default_buffer_acquire;
 	o.buffer_release = gpu_default_buffer_release;
+	o.buffer_lock = gpu_default_buffer_lock;
+	o.buffer_unlock = gpu_default_buffer_unlock;
 #endif
 #ifndef XRT_OS_WINDOWS
 	o.fence_dup = gpu_default_fence_dup;
@@ -8047,6 +8547,8 @@ ipc_server_stereo_camera_destroy(struct ipc_server_stereo_camera **mgr_ptr)
 		os_cond_destroy(&m->cams[i].cond);
 		rectifier_stop_worker(m, m->cams[i].rect);
 		rectifier_destroy(&m->cams[i].rect);
+		free(m->cams[i].gpu.pack);
+		m->cams[i].gpu.pack = NULL;
 		u_stereo_rectify_lut_fini(&m->cams[i].still_lut[0]); // spec v8 still rectifier (no-op if never built)
 		u_stereo_rectify_lut_fini(&m->cams[i].still_lut[1]);
 	}
@@ -8861,10 +9363,20 @@ fill_refinement_locked(const struct scam_camera *cam, struct xrt_stereo_camera_r
 		out->rect_rotation[e][3] = 1.0f;
 	}
 	const struct scam_rectifier *r = cam->rect;
-	if (r == NULL || !r->refine || r->ref.windows == 0 || !(r->geo.f > 0.0)) {
+	if (r == NULL || !r->refine) {
 		return;
 	}
-	out->flags = XRT_STEREO_CAMERA_REFINEMENT_VALID;
+	// Spec v9 §5.10.5: GPU delivery of GPU-only buffers gives the refinement no
+	// pixels — it pauses; the last fit (if any) stays in force and says so.
+	const uint32_t paused =
+	    cam->gpu.delivery == XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU && !gpu_cpu_reads_ok(cam->mgr, cam)
+	        ? XRT_STEREO_CAMERA_REFINEMENT_PAUSED
+	        : 0u;
+	out->flags = paused;
+	if (r->ref.windows == 0 || !(r->geo.f > 0.0)) {
+		return;
+	}
+	out->flags = XRT_STEREO_CAMERA_REFINEMENT_VALID | paused;
 	// What the maps in force carry (geo), not a correction still parked by the worker.
 	out->offset = (float)r->geo.v_offset;
 	out->slope = (float)r->geo.v_slope;

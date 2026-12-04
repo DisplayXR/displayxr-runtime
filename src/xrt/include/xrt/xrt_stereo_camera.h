@@ -278,6 +278,9 @@ struct xrt_stereo_camera_calibration
 
 //! XRT_STEREO_CAMERA_REFINEMENT_* (= XrStereoCameraVerticalRefinementFlagsDXR).
 #define XRT_STEREO_CAMERA_REFINEMENT_VALID (1u << 0)
+//! Spec v9 §5.10.5: the refinement cannot measure this camera now (GPU-only buffers in
+//! GPU delivery); independent of VALID (with it, the fields are the last fit, still in force).
+#define XRT_STEREO_CAMERA_REFINEMENT_PAUSED (1u << 1)
 
 /*!
  * Spec v8 §5.9: the online vertical-alignment correction in force
