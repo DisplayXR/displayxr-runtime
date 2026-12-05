@@ -690,6 +690,33 @@ struct xrt_status_runtime
 	char active_openxr_runtime[260]; //!< The OS's ActiveRuntime manifest ("" = unset / n/a).
 };
 
+/*!
+ * The service process that served the snapshot (phase 2). Filled by the
+ * service at every read; empty headless, except @ref git_tag when the CLI was
+ * refused by the client/service version gate (it then names the running
+ * service's build).
+ */
+struct xrt_status_service
+{
+	int64_t pid;          //!< Service process id (0 = unknown).
+	int64_t start_unix_s; //!< When the service started (its IPC server came up), Unix seconds, UTC (0 = unknown).
+	char git_tag[128];    //!< The service's build git tag ("" = unknown).
+	char log_path[260];   //!< The service's log file ("" = none: POSIX logs to stdout / the journal).
+};
+
+/*!
+ * The process that RENDERED the snapshot (the CLI): its own build, next to the
+ * service's, so a client/service version mismatch shows. Never crosses IPC.
+ */
+struct xrt_status_reporter
+{
+	char git_tag[128]; //!< The renderer's build git tag ("" = not filled).
+	int64_t pid;       //!< The renderer's process id (0 = not filled).
+};
+
+//! Size of @ref xrt_status_snapshot::source_reason, incl. the NUL.
+#define XRT_STATUS_SOURCE_REASON_MAX 24
+
 //! Generation counters (phase 2; 0 headless).
 struct xrt_status_generation
 {
@@ -898,6 +925,19 @@ struct xrt_status_snapshot
 	struct xrt_input_client_holders input_holders[XRT_STATUS_MAX_CLIENTS];
 	//! The global display-driver preference (filled by the rendering process; not in @ref xrt_status_head).
 	struct xrt_status_dp_preference dp_preference;
+	//! The service process (from the head; empty headless).
+	struct xrt_status_service service;
+	//! The process that rendered the snapshot (filled by the CLI; not in @ref xrt_status_head).
+	struct xrt_status_reporter reporter;
+	/*!
+	 * Why the snapshot is HEADLESS when a service was asked for ("" = not
+	 * stated, and always "" from the service): `not_running`,
+	 * `pipe_not_found`, `access_denied`, `tag_mismatch`, `timeout`,
+	 * `refused`, `busy`, `no_ipc`, `ipc_error`. Filled by the CLI.
+	 */
+	char source_reason[XRT_STATUS_SOURCE_REASON_MAX];
+	//! One human line for @ref source_reason ("" = none). Filled by the CLI.
+	char source_detail[XRT_STATUS_TEXT_MAX];
 };
 
 /*!
@@ -925,6 +965,8 @@ struct xrt_status_head
 	//! `system_get_conv_task_row`), so the head reply does not grow by ~20 KB.
 	uint32_t conv_provider_count;
 	uint32_t conv_task_count;
+	//! The service process (pid, start time, build, log file).
+	struct xrt_status_service service;
 };
 
 //! Live DPs the service reports into one build (one primary per client + its segment DPs + its own).

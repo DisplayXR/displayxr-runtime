@@ -50,10 +50,13 @@
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_system.h"
 
+#include "os/os_process.h"
 #include "os/os_threading.h"
 #include "os/os_time.h"
 #include "util/u_rendering_modes.h"
 #include "util/u_screen_modes.h"
+#include "util/u_file_logging.h"
+#include "util/u_git_tag.h"
 #include "util/u_misc.h"
 #include "util/u_status_snapshot.h"
 #include "util/u_time.h"
@@ -75,6 +78,7 @@
 #include "multi/comp_multi_private.h"
 #endif
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -130,6 +134,9 @@ struct ipc_server_status
 	struct xrt_dp_factory_registry *reg;
 
 	struct status_nt_entry nt[XRT_STATUS_MAX_LIVE_DPS];
+
+	//! When the status state came up (= the service's IPC server), Unix seconds.
+	int64_t start_unix_s;
 };
 
 static struct ipc_server_status_provider g_provider;
@@ -183,6 +190,7 @@ ipc_server_status_init(struct ipc_server *s)
 		os_mutex_destroy(&st->lock);
 		goto fail;
 	}
+	st->start_unix_s = os_realtime_get_ns() / (int64_t)U_TIME_1S_IN_NS;
 	// Start at 1: a consumer may treat 0/0 as "no service counters" (headless).
 	st->topology = 1;
 	st->status = 1;
@@ -788,6 +796,18 @@ gather_live(struct ipc_server *s, struct ipc_server_status *st, uint64_t now_ns)
  *
  */
 
+//! The service process block: who answered, since when, and where it logs.
+static void
+fill_service(const struct ipc_server_status *st, struct xrt_status_service *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->pid = (int64_t)os_process_current_pid();
+	out->start_unix_s = st->start_unix_s;
+	(void)snprintf(out->git_tag, sizeof(out->git_tag), "%s", u_git_tag);
+	// Read each build: file logging may open its file after the status state came up.
+	(void)snprintf(out->log_path, sizeof(out->log_path), "%s", u_file_logging_get_path());
+}
+
 static void
 build_into(struct ipc_server *s, struct ipc_server_status *st, struct xrt_status_snapshot *out)
 {
@@ -800,6 +820,7 @@ build_into(struct ipc_server *s, struct ipc_server_status *st, struct xrt_status
 		out->source = XRT_STATUS_SOURCE_SERVICE;
 		out->generation = st->live->generation;
 	}
+	fill_service(st, &out->service);
 }
 
 //! @p a and @p b say the same thing (generation and the running not-tracking clocks aside).

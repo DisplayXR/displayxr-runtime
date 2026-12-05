@@ -503,20 +503,33 @@ conv_warnings_derive(struct xrt_status_snapshot *snap)
 	}
 
 	// CONV_RESEARCH_MODEL_ENABLED — a selected row whose model is not cleared for
-	// commercial use (only reachable with AllowResearchOnly on; the grandfathered
-	// dp-lift adapter is exempt and never warns).
+	// commercial use. A RESEARCH_ONLY model always warns. An UNKNOWN licence
+	// warns only when AllowResearchOnly is actually on: without it the gate
+	// treats UNKNOWN as research-only and drops it, so a "selected" UNKNOWN
+	// row with the setting off is a row nothing settled yet (a headless
+	// describe with no model loaded), not a research model in use. The text
+	// names the setting only when the row says it is on. The grandfathered
+	// dp-lift adapter (and a user-installed model) is exempt and never warns.
 	for (uint32_t i = 0; i < nt; i++) {
 		const struct xrt_status_conv_task *t = &snap->conv_tasks[i];
-		if (!t->selected ||
-		    (t->licence_class != XRT_CONV_LICENCE_RESEARCH_ONLY && t->licence_class != XRT_CONV_LICENCE_UNKNOWN)) {
+		if (!t->selected) {
 			continue;
 		}
-		if (t->provider < snap->conv_provider_count && t->provider < XRT_STATUS_MAX_CONV_PROVIDERS &&
-		    snap->conv_providers[t->provider].licence_exempt) {
+		const bool have_provider =
+		    t->provider < snap->conv_provider_count && t->provider < XRT_STATUS_MAX_CONV_PROVIDERS;
+		const struct xrt_status_conv_provider *p = have_provider ? &snap->conv_providers[t->provider] : NULL;
+		if (p != NULL && p->licence_exempt) {
 			continue;
 		}
-		(void)snprintf(text, sizeof(text), "%s is served by a research-only model (%s): AllowResearchOnly is on.",
-		               t->task_name, conv_task_provider_id(snap, t));
+		const bool opt_in = p != NULL && p->research_opt_in;
+		const bool research = t->licence_class == XRT_CONV_LICENCE_RESEARCH_ONLY;
+		const bool unknown = t->licence_class == XRT_CONV_LICENCE_UNKNOWN;
+		if (!research && !(unknown && opt_in)) {
+			continue;
+		}
+		(void)snprintf(text, sizeof(text), "%s is served by a %s model (%s)%s", t->task_name,
+		               research ? "research-only" : "licence-undeclared", conv_task_provider_id(snap, t),
+		               opt_in ? ": AllowResearchOnly is on." : ".");
 		(void)u_status_warning_push(snap->warnings, &snap->warning_count, XRT_STATUS_MAX_WARNINGS,
 		                            U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED, XRT_STATUS_LEVEL_WARN, text);
 		break;
@@ -805,10 +818,18 @@ u_status_warnings_derive(struct xrt_status_snapshot *snap)
 
 	// System level.
 	if (snap->source == XRT_STATUS_SOURCE_HEADLESS) {
+		char text[XRT_STATUS_TEXT_MAX];
+		if (snap->source_detail[0] != '\0') {
+			// Why, first: the rest of the sentence is the same every time.
+			(void)snprintf(text, sizeof(text), "No service reached (%s): live rows are absent.",
+			               snap->source_detail);
+		} else {
+			(void)snprintf(text, sizeof(text), "%s",
+			               "No service reached: this is what a process starting now would get; live rows "
+			               "are absent.");
+		}
 		(void)u_status_warning_push(snap->warnings, &snap->warning_count, XRT_STATUS_MAX_WARNINGS,
-		                            U_STATUS_W_SERVICE_HEADLESS, XRT_STATUS_LEVEL_INFO,
-		                            "No service reached: this is what a process starting now would get; live "
-		                            "rows are absent.");
+		                            U_STATUS_W_SERVICE_HEADLESS, XRT_STATUS_LEVEL_INFO, text);
 	}
 	// The active plug-in not READY and claiming no screen has nowhere else to show.
 	for (uint32_t i = 0; i < snap->plugin_count && i < XRT_STATUS_MAX_PLUGINS; i++) {
@@ -865,6 +886,7 @@ u_status_snapshot_get_head(const struct xrt_status_snapshot *snap, struct xrt_st
 	                               : XRT_STATUS_MAX_CONV_PROVIDERS;
 	out->conv_task_count =
 	    snap->conv_task_count < XRT_STATUS_MAX_CONV_TASKS ? snap->conv_task_count : XRT_STATUS_MAX_CONV_TASKS;
+	out->service = snap->service;
 }
 
 void
@@ -895,6 +917,9 @@ u_status_snapshot_set_head(struct xrt_status_snapshot *snap, const struct xrt_st
 	                                : XRT_STATUS_MAX_CONV_PROVIDERS;
 	snap->conv_task_count =
 	    head->conv_task_count < XRT_STATUS_MAX_CONV_TASKS ? head->conv_task_count : XRT_STATUS_MAX_CONV_TASKS;
+	snap->service = head->service;
+	snap->service.git_tag[sizeof(snap->service.git_tag) - 1] = '\0'; // the wire is untrusted
+	snap->service.log_path[sizeof(snap->service.log_path) - 1] = '\0';
 }
 
 bool
@@ -1569,6 +1594,53 @@ u_status_dp_preference_format(const struct xrt_status_dp_preference *pref, char 
 	return true;
 }
 
+void
+u_status_service_add_cjson(cJSON *root, const struct xrt_status_snapshot *snap)
+{
+	const struct xrt_status_service *sv = &snap->service;
+	const bool known = sv->pid != 0 || sv->start_unix_s != 0 || sv->git_tag[0] != '\0' || sv->log_path[0] != '\0';
+	if (!known) {
+		cJSON_AddNullToObject(root, "service");
+	} else {
+		cJSON *o = cJSON_AddObjectToObject(root, "service");
+		if (sv->pid != 0) {
+			cJSON_AddNumberToObject(o, "pid", (double)sv->pid);
+		} else {
+			cJSON_AddNullToObject(o, "pid");
+		}
+		if (sv->start_unix_s > 0) {
+			char iso[32];
+			u_status_unix_time_str(sv->start_unix_s, true, iso, sizeof(iso));
+			cJSON_AddNumberToObject(o, "start_unix", (double)sv->start_unix_s);
+			add_str_or_null(o, "start", iso);
+		} else {
+			cJSON_AddNullToObject(o, "start_unix");
+			cJSON_AddNullToObject(o, "start");
+		}
+		add_str_or_null(o, "git_tag", sv->git_tag);
+		add_str_or_null(o, "log_path", sv->log_path);
+	}
+
+	const struct xrt_status_reporter *rp = &snap->reporter;
+	cJSON *r = cJSON_AddObjectToObject(root, "reporter");
+	add_str_or_null(r, "git_tag", rp->git_tag);
+	if (rp->pid != 0) {
+		cJSON_AddNumberToObject(r, "pid", (double)rp->pid);
+	} else {
+		cJSON_AddNullToObject(r, "pid");
+	}
+	// The service's tag: its own block, else (from the service) the runtime block it filled.
+	const char *svc_tag = sv->git_tag;
+	if (svc_tag[0] == '\0' && snap->source == XRT_STATUS_SOURCE_SERVICE) {
+		svc_tag = snap->runtime.git_tag;
+	}
+	if (rp->git_tag[0] == '\0' || svc_tag[0] == '\0') {
+		cJSON_AddNullToObject(r, "matches_service");
+	} else {
+		cJSON_AddBoolToObject(r, "matches_service", strcmp(rp->git_tag, svc_tag) == 0);
+	}
+}
+
 cJSON *
 u_status_snapshot_to_cjson(const struct xrt_status_snapshot *snap)
 {
@@ -1654,6 +1726,11 @@ u_status_snapshot_to_cjson(const struct xrt_status_snapshot *snap)
 	                                                                                   : XRT_STATUS_MAX_CLIENTS);
 	// The global display-driver preference (keys only added; the schema stays 1).
 	u_status_dp_preference_add_cjson(root, &snap->dp_preference);
+	// Why headless (null from the service), the service process and the process
+	// that rendered this (keys only added; the schema stays 1).
+	add_str_or_null(root, "source_reason", snap->source_reason);
+	add_str_or_null(root, "source_detail", snap->source_detail);
+	u_status_service_add_cjson(root, snap);
 	return root;
 }
 
@@ -1931,6 +2008,9 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 	// Header.
 	tb_printf(&t, "DisplayXR %s (%s)  ·  source: %s", snap->runtime.version, snap->runtime.git_tag,
 	          u_status_source_str(snap->source));
+	if (snap->source == XRT_STATUS_SOURCE_HEADLESS && snap->source_reason[0] != '\0') {
+		tb_printf(&t, " (%s)", snap->source_reason);
+	}
 	if (snap->source == XRT_STATUS_SOURCE_SERVICE) {
 		tb_printf(&t, " (gen %llu/%llu/%llu)", (unsigned long long)snap->generation.topology,
 		          (unsigned long long)snap->generation.status, (unsigned long long)snap->generation.conversion);
@@ -1948,6 +2028,32 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 		tb_printf(&t, "%s%s %s", i > 0 ? ", " : "", p->id, state);
 	}
 	tb_printf(&t, "\n");
+	// The service process, when one answered (or the version gate named it).
+	if (snap->service.pid != 0 || snap->service.git_tag[0] != '\0') {
+		const char *sep = "SERVICE  ";
+		if (snap->service.pid != 0) {
+			tb_printf(&t, "%spid %lld", sep, (long long)snap->service.pid);
+			sep = "  ·  ";
+		}
+		if (snap->service.start_unix_s > 0) {
+			char iso[32];
+			u_status_unix_time_str(snap->service.start_unix_s, true, iso, sizeof(iso));
+			tb_printf(&t, "%ssince %s", sep, iso);
+			sep = "  ·  ";
+		}
+		if (snap->service.git_tag[0] != '\0') {
+			tb_printf(&t, "%s%s", sep, snap->service.git_tag);
+			sep = "  ·  ";
+			if (snap->reporter.git_tag[0] != '\0' &&
+			    strcmp(snap->reporter.git_tag, snap->service.git_tag) != 0) {
+				tb_printf(&t, " (this CLI: %s)", snap->reporter.git_tag);
+			}
+		}
+		if (snap->service.log_path[0] != '\0') {
+			tb_printf(&t, "%slog %s", sep, snap->service.log_path);
+		}
+		tb_printf(&t, "\n");
+	}
 	// ADR-045 Amendment 2026-11-22: one line per plug-in with an update notice.
 	for (uint32_t i = 0; i < snap->plugin_count && i < XRT_STATUS_MAX_PLUGINS; i++) {
 		char line[512];

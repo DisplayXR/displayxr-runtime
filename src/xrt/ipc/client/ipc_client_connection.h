@@ -207,6 +207,37 @@ const char *
 ipc_client_connection_skew_service_version(void);
 
 /*!
+ * Why the last ipc_client_connection_init() on this process failed, as a
+ * stable token; NULL when it succeeded (or none ran):
+ *  - `not_running`    no service listening (Windows: no pipe and no service
+ *                     process; POSIX: no socket, or nobody accepting on it)
+ *  - `pipe_not_found` Windows: a service process is alive but its pipe is not
+ *                     posted (starting, or stuck before it listens)
+ *  - `access_denied`  the pipe / socket refused this process (an elevated or
+ *                     sandboxed caller, a pipe ACL)
+ *  - `busy`           every pipe instance stayed busy past the retry window
+ *  - `timeout`        connected, but the handshake was not answered in time
+ *  - `tag_mismatch`   the client/service version gate refused the connection
+ *  - `refused`        the service refused this client (class quota, policy)
+ *  - `launch_failed`  Windows: the auto-launch of the service failed
+ *  - `ipc_error`      anything else (the log has the detail)
+ * Same threading note as @ref ipc_client_connection_skew_service_version.
+ *
+ * @ingroup ipc_client
+ */
+const char *
+ipc_client_connection_last_failure(void);
+
+/*!
+ * Windows: is a displayxr-service process alive in this session (its
+ * single-instance mutex can be opened)? Best effort; false elsewhere.
+ *
+ * @ingroup ipc_client
+ */
+bool
+ipc_client_connection_service_instance_alive(void);
+
+/*!
  * Set up the basics of the client connection: socket and shared mem
  * @param ipc_c     Empty IPC connection struct
  * @param log_level Log level for IPC messages

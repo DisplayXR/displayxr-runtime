@@ -69,7 +69,7 @@ extern "C" {
 #define U_STATUS_W_DESKTOP_FROM_COMPOSITOR "DESKTOP_FROM_COMPOSITOR"
 //! ADR-053: a conversion capability is FAILED(crash_loop) — 5 abnormal host exits in 10 min.
 #define U_STATUS_W_CONV_CRASH_LOOP "CONV_CRASH_LOOP"
-//! ADR-053: a task is served by a RESEARCH_ONLY / UNKNOWN-licence model (AllowResearchOnly is on).
+//! ADR-053: a task is served by a RESEARCH_ONLY model, or an UNKNOWN-licence one while AllowResearchOnly is on.
 #define U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED "CONV_RESEARCH_MODEL_ENABLED"
 //! ADR-053: a task has candidates, but every one is in a terminal state (nothing selected).
 #define U_STATUS_W_CONV_TASK_UNSERVED "CONV_TASK_UNSERVED"
@@ -173,6 +173,15 @@ u_status_dp_preference_add_cjson(cJSON *root, const struct xrt_status_dp_prefere
  */
 bool
 u_status_dp_preference_format(const struct xrt_status_dp_preference *pref, char *out, size_t cap);
+
+/*!
+ * Add `service` ({pid, start_unix, start, git_tag, log_path}, or null when
+ * nothing is known) and `reporter` ({git_tag, pid, matches_service}) to
+ * @p root. `matches_service` is null when either tag is unknown. Part of
+ * @ref u_status_snapshot_to_cjson.
+ */
+void
+u_status_service_add_cjson(cJSON *root, const struct xrt_status_snapshot *snap);
 
 /*!
  * The design §3 JSON of @p snap (`schema` first). Caller owns the tree.

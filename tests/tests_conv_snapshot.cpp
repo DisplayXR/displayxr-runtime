@@ -536,10 +536,29 @@ TEST_CASE("conv snapshot: CONV_RESEARCH_MODEL_ENABLED only for a non-exempt sele
 	REQUIRE(w != nullptr);
 	CHECK(w->level == XRT_STATUS_LEVEL_WARN);
 
-	// UNKNOWN counts as research-only ...
+	// AllowResearchOnly off: the text does not claim it is on.
+	CHECK(std::string(w->text).find("AllowResearchOnly") == std::string::npos);
+	CHECK(std::string(w->text).find("research-only") != std::string::npos);
+	// On: the text says so.
+	s->conv_providers[0].research_opt_in = true;
+	u_status_warnings_derive(s.get());
+	w = find_warning(*s, U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED);
+	REQUIRE(w != nullptr);
+	CHECK(std::string(w->text).find("AllowResearchOnly is on") != std::string::npos);
+
+	// UNKNOWN with AllowResearchOnly off is a row nothing settled yet (a clean
+	// install's headless `conv list`): no warning, and no false "is on" claim.
+	s->conv_providers[0].research_opt_in = false;
 	s->conv_tasks[0].licence_class = XRT_CONV_LICENCE_UNKNOWN;
 	u_status_warnings_derive(s.get());
-	CHECK(has_warning(*s, U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED));
+	CHECK_FALSE(has_warning(*s, U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED));
+	// UNKNOWN with it on: selection really let an undeclared licence through.
+	s->conv_providers[0].research_opt_in = true;
+	u_status_warnings_derive(s.get());
+	w = find_warning(*s, U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED);
+	REQUIRE(w != nullptr);
+	CHECK(std::string(w->text).find("licence-undeclared") != std::string::npos);
+	CHECK(std::string(w->text).find("AllowResearchOnly is on") != std::string::npos);
 	// ... except for the grandfathered dp-lift adapter.
 	s->conv_providers[0].licence_exempt = true;
 	u_status_warnings_derive(s.get());

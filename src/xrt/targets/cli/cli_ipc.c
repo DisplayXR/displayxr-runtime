@@ -35,6 +35,9 @@
 DEBUG_GET_ONCE_NUM_OPTION(cli_ipc_timeout_ms, "DXR_CLI_IPC_TIMEOUT_MS", 5000)
 #endif
 
+//! Why the last cli_ipc_connect failed BEFORE dialling ("" = it dialled; ask the client library).
+static char g_precheck_failure[24];
+
 bool
 cli_service_pipe_present(void)
 {
@@ -55,7 +58,11 @@ cli_ipc_connect(struct ipc_connection *ipc_c, enum u_logging_level log_level, co
 	// on every reconnect poll); the flag is what makes it race-free: the
 	// service can die between this check and the connect below.
 	ipc_client_connection_disable_service_launch();
+	g_precheck_failure[0] = '\0';
 	if (!cli_service_pipe_present()) {
+		// No pipe: a live service process without one is "starting / stuck", not "not running".
+		snprintf(g_precheck_failure, sizeof(g_precheck_failure), "%s",
+		         ipc_client_connection_service_instance_alive() ? "pipe_not_found" : "not_running");
 		return XRT_ERROR_IPC_FAILURE;
 	}
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -102,6 +109,15 @@ cli_ipc_connect(struct ipc_connection *ipc_c, enum u_logging_level log_level, co
 		}
 	}
 	return xret;
+}
+
+const char *
+cli_ipc_last_failure(void)
+{
+	if (g_precheck_failure[0] != '\0') {
+		return g_precheck_failure;
+	}
+	return ipc_client_connection_last_failure();
 }
 
 bool

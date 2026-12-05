@@ -270,6 +270,38 @@ installed with no panel attached, or one that never reported a platform state do
 2D-only PC never reads "chosen". The rule is per PC: the snapshot's claim names only the winner,
 so it cannot say which display the real driver would claim.
 
+### 3.5 Why headless, the service process, the reporter
+
+Three blocks a bug report needs on its first line. Keys only added; `schema` stays 1.
+
+```json
+"source": "headless",
+"source_reason": "tag_mismatch",          // null from the service
+"source_detail": "the running service is v2.74.0, this CLI is v2.74.1",
+"service": { "pid": 9120, "start_unix": 1796380800, "start": "2026-12-02T08:00:00Z",
+             "git_tag": "v2.74.1", "log_path": "C:\\Users\\u\\AppData\\Local\\DisplayXR\\DisplayXR_displayxr-service.exe.9120_2026-12-02_00-00-00.log" },
+"reporter": { "git_tag": "v2.74.1", "pid": 4411, "matches_service": true }
+```
+
+| Key | Values |
+|---|---|
+| `source_reason` | why a service was asked for and the snapshot is headless: `not_running` (no pipe / socket and no service process), `pipe_not_found` (Windows: a service process is alive, its pipe is not open: starting, or stuck), `access_denied` (the pipe / socket refused this process: elevated, sandboxed, ACL), `busy` (every pipe instance stayed busy), `timeout` (connected, handshake not answered), `tag_mismatch` (the client/service version gate), `refused` (the service refused the DIAG read: a CLI not beside the service), `no_ipc` (a CLI built without IPC), `ipc_error` (anything else). `null` from the service, and from a command that asked for headless on purpose |
+| `source_detail` | one human line for the reason, or `null`; `SERVICE_HEADLESS`'s text repeats it |
+| `service` | the service process: `pid`, `start_unix` + `start` (when its IPC server came up), `git_tag`, `log_path` (Windows: the service's file log; `null` on POSIX, which logs to stdout / the journal). `null` when nothing is known (headless). On `tag_mismatch` the block carries the running service's `git_tag` only, so both builds show |
+| `reporter` | the process that rendered the snapshot (the CLI): its `git_tag` and `pid`; `matches_service` compares its tag with the service's (`null` when either is unknown) |
+
+Before this the reason only reached stderr, so `--json`, the Dashboard and a pasted report lost
+it. The CLI derives it from the failed connect: the client library records a failure token at
+the point it knows (`ipc_client_connection_last_failure`), the CLI's no-pipe pre-check adds
+`not_running` / `pipe_not_found`. Text output: `source: headless (tag_mismatch)` on the header
+line, and a `SERVICE  pid 9120  ·  since …  ·  v2.74.1 (this CLI: …)  ·  log …` line when a
+service answered (or the version gate named it).
+
+**Plug-in `installed_version`** (the `plugins[]` row's flat remedy keys, ADR-045 Amendment
+2026-11-22) is now kept whenever the plug-in reports it, not only alongside an update notice: it
+is the vendor platform build a report needs. The other remedy strings still travel only with an
+`update_*` bit, and a row with `installed_version` but no bit is still no notice.
+
 ## 4. Warnings as data
 
 Each warning is `{code, level, text}` with `level ∈ info | warn | critical`. Only `warn`
@@ -287,10 +319,10 @@ and `critical` light the panel's tab badge; `info` shows in place. Runtime-deriv
 | `SEGMENT_FLAT_2D` | warn | a live window spans this screen but its segment has no DP |
 | `TRACKER_DOWN` | warn | the screen's claim says tracking is supported and a DP is bound, but no DP on it is tracking for more than 5 s while a viewer is tracked elsewhere |
 | `PLUGIN_NOT_READY` | critical | the claiming plug-in's platform state is not READY (text = the plug-in's hint, verbatim) |
-| `SERVICE_HEADLESS` | info | system-level: snapshot built without a service; live rows are absent |
+| `SERVICE_HEADLESS` | info | system-level: snapshot built without a service; live rows are absent (text names `source_detail` when the CLI knows why, §3.5) |
 | `DP_DEGRADED` / `DP_STALE` | warn / critical | a bound DP's backend state |
 | `CONV_CRASH_LOOP` | critical | system-level: a conversion capability is `FAILED(crash_loop)` (5 abnormal host exits in 10 min; retried after 30 min) |
-| `CONV_RESEARCH_MODEL_ENABLED` | warn | system-level: a task is served by a `RESEARCH_ONLY` / `UNKNOWN`-licence model (only reachable with `AllowResearchOnly`; the grandfathered `dp-lift` adapter never raises it) |
+| `CONV_RESEARCH_MODEL_ENABLED` | warn | system-level: a task is served by a `RESEARCH_ONLY` model, or by an `UNKNOWN`-licence one while `AllowResearchOnly` is on (the provider row's `research_opt_in`). An `UNKNOWN` row with the setting off is one nothing settled yet (a headless describe with no model loaded) and does not warn; the text says "AllowResearchOnly is on" only when it is. The grandfathered `dp-lift` adapter never raises it |
 | `CONV_TASK_UNSERVED` | warn | system-level: a task had ordered candidates but every one is terminal (nothing selected) |
 | `CONV_CPU_STAGING` | info | system-level: a live conversion stream copies through the CPU (no GPU-shared import) |
 
