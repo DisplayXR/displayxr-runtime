@@ -185,6 +185,10 @@ struct cli_gpu_adapter
 	//! @ref d3d_scanout_adapter_luid returns.
 	uint64_t luid;
 	uint64_t dedicated_vram_bytes;
+	uint32_t vendor_id; //!< PCI vendor id (DXGI_ADAPTER_DESC1::VendorId)
+	uint32_t device_id; //!< PCI device id
+	//! The user-mode driver version, "a.b.c.d" (IDXGIAdapter::CheckInterfaceSupport); "" when unknown.
+	char driver_version[32];
 };
 
 /*!

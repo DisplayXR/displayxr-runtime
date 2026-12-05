@@ -32,6 +32,10 @@ cli_print_help(int argc, const char **argv)
 	P("\n");
 	P("Commands:\n");
 	P("  info [--json]     - Print runtime, plug-in, and display info (for bug reporting).\n");
+	P("  report [--json] [--zip <path>] - One support report: versions, OS, status, info, the\n");
+	P("                      ActiveRuntime chain, installed components, providers and the newest\n");
+	P("                      logs (their last lines; --zip: the logs themselves, 5 MB in all).\n");
+	P("                      User, machine and profile names and keys/tokens are redacted.\n");
 	P("  selftest [--json] - Headless self-test: discover a display processor and validate\n");
 	P("                      its display info. Exits 0 on success, non-zero on failure.\n");
 	P("  perf <...>        - Performance settings the runtime reads inside each app.\n");
@@ -55,7 +59,7 @@ cli_print_help(int argc, const char **argv)
 	P("                      'tracking set --screen <key> off|3d|always', 'tracking reset --screen <key>|all'\n");
 	P("                      (per-screen viewer tracking, ADR-066 Part B).\n");
 	P("  runtime <...>     - Inspect / switch the active OpenXR runtime.\n");
-	P("                      'runtime status'   full loader precedence + conflicts,\n");
+	P("                      'runtime status [--json]'   full loader precedence + conflicts,\n");
 	P("                      'runtime list'     every runtime on the box (incl. unregistered),\n");
 	P("                      'runtime activate [<manifest>]', 'runtime restore'.\n");
 	P("  displays [--json] - Enumerate connected displays via EDID (vendor-neutral).\n");
@@ -175,6 +179,9 @@ main(int argc, const char **argv)
 	}
 	if (strcmp(argv[1], "catalog") == 0) {
 		return cli_cmd_catalog(argc, argv);
+	}
+	if (strcmp(argv[1], "report") == 0) {
+		return cli_cmd_report(argc, argv);
 	}
 	if (strcmp(argv[1], "camera") == 0) {
 		// The calibration store is local (no IPC): routed before the IPC-only camera verbs.

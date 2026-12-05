@@ -64,6 +64,30 @@ displayxr-cli.exe dp reset             &&  displayxr-cli.exe selftest   :: real 
   it isn't the cause.
 - **Both hang/fail** → runtime or install problem (see *Failed to initialize OpenXR*).
 
+**One-shot support report.** `displayxr-cli.exe report` gathers everything below into one
+JSON document — the CLI's version and git tag, the OS name and build, whether it ran
+elevated, the `status --json` snapshot (and, when the service was not reached, why:
+`status_fetch.reason`), the `info --json` dump (GPU adapters with their driver versions),
+the OpenXR `ActiveRuntime` chain (`runtime status --json`), the installed components (the
+installers' version markers — the Leia SR platform runtime and the DisplayXR Browser named
+out — and `catalog list --installed --json`), every provider class's `list --json`
+(versions, licence state), and the newest logs with their last ~200 lines. It needs no
+elevation and works with the service down.
+
+```
+displayxr-cli.exe report --json > dxr-report.json          :: one document, log tails embedded
+displayxr-cli.exe report --zip "%USERPROFILE%\Desktop\dxr-report.zip"   :: + the log files themselves
+```
+
+`--zip` writes `report.json` plus the newest service, browser and app logs, newest first,
+5 MB in all: the log that crosses the limit keeps its newest lines and older ones are left
+out (`report.json` lists every log with `included_bytes` / `truncated`). Everything is
+redacted before it leaves the process: the profile path becomes `%USERPROFILE%`, the
+user and machine names `<user>` / `<host>`, and anything that looks like a key or token
+(the value after `token=`, `password:`, `licence_key=`, `Bearer `, a long base64/hex run
+after `key=`, well-known token shapes) becomes `<redacted>`. Settings of type `secret` are
+never printed in the first place.
+
 `displayxr-cli.exe info` prints a fuller dump for bug reports: runtime version/git tag,
 plug-in ABI, the active plug-in's identity and display info, and the Windows
 `ActiveRuntime` value. Its `panel mode:` and `DPI aware:` lines are the evidence behind
@@ -170,7 +194,8 @@ reports `XRT_ERROR_DEVICE_CREATION_FAILED`.
   `HKLM\Software\WOW6432Node\Khronos\OpenXR\1\ActiveRuntime`, a *different* value. An
   installer that writes only one view leaves the box running two different runtimes
   depending on app bitness. `displayxr-cli runtime status` prints both and flags the
-  mismatch; `runtime activate` writes both.
+  mismatch (`--json` for the same as a document: `chain[]`, `effective`, `conflicts[]`);
+  `runtime activate` writes both.
 
 - **A per-user value is shadowing the machine one.** `HKCU\...\Khronos\OpenXR\1\ActiveRuntime`
   outranks `HKLM`, so a stale per-user value makes a machine-wide installer look like it had
@@ -673,11 +698,12 @@ relaunched too.
 
 ## Still stuck?
 
-Grab a bug-report dump and open an issue on the
+Make a support report and open an issue on the
 [runtime repo](https://github.com/DisplayXR/displayxr-runtime/issues):
 
 ```
-displayxr-cli.exe info > dxr-info.txt
+displayxr-cli.exe report --zip dxr-report.zip
 ```
 
-Attach `dxr-info.txt` and the newest `%LOCALAPPDATA%\DisplayXR\DisplayXR_*.log`.
+Attach `dxr-report.zip`: it holds the redacted `report.json` and the newest
+`%LOCALAPPDATA%\DisplayXR\DisplayXR_*.log` files (see *One-shot support report*, above).

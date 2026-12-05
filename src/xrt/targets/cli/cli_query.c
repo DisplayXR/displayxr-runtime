@@ -722,6 +722,16 @@ probe_gpu_topology(struct cli_query_result *r, const struct xrt_plugin_display_i
 				                    NULL);
 				e->luid = luid;
 				e->dedicated_vram_bytes = vram;
+				e->vendor_id = d.VendorId;
+				e->device_id = d.DeviceId;
+				// The user-mode driver version, as the vendor's control panel shows it.
+				LARGE_INTEGER umd;
+				if (SUCCEEDED(IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &umd))) {
+					const DWORD hi = (DWORD)umd.HighPart, lo = umd.LowPart;
+					snprintf(e->driver_version, sizeof(e->driver_version), "%lu.%lu.%lu.%lu",
+					         (unsigned long)HIWORD(hi), (unsigned long)LOWORD(hi), (unsigned long)HIWORD(lo),
+					         (unsigned long)LOWORD(lo));
+				}
 			}
 
 			// Default render suggestion: most dedicated VRAM wins.
@@ -2971,9 +2981,10 @@ cli_query_print_info_text(const struct cli_query_result *r)
 		PT("adapters:     %u\n", r->gpu_adapter_count);
 		for (uint32_t a = 0; a < r->gpu_adapter_count; a++) {
 			const struct cli_gpu_adapter *g = &r->gpu_adapters[a];
-			PT("  [%u] %-32s LUID=%s  dedicated VRAM %llu MB\n", a, g->name,
+			PT("  [%u] %-32s LUID=%s  dedicated VRAM %llu MB  driver %s\n", a, g->name,
 			   luid_label(g->luid, lb, sizeof(lb)),
-			   (unsigned long long)(g->dedicated_vram_bytes / (1024 * 1024)));
+			   (unsigned long long)(g->dedicated_vram_bytes / (1024 * 1024)),
+			   g->driver_version[0] != '\0' ? g->driver_version : "?");
 		}
 		if (r->gpu_scanout_resolved) {
 			PT("panel scanout: '%s' LUID=%s\n",
@@ -3583,6 +3594,16 @@ cli_query_info_to_cjson(const struct cli_query_result *r)
 				cJSON_AddStringToObject(o, "luid", luid_label(ga->luid, lb, sizeof(lb)));
 				cJSON_AddNumberToObject(o, "dedicated_vram_mb",
 				                        (double)(ga->dedicated_vram_bytes / (1024 * 1024)));
+				char ids[16];
+				snprintf(ids, sizeof(ids), "0x%04x", (unsigned)ga->vendor_id);
+				cJSON_AddStringToObject(o, "vendor_id", ids);
+				snprintf(ids, sizeof(ids), "0x%04x", (unsigned)ga->device_id);
+				cJSON_AddStringToObject(o, "device_id", ids);
+				if (ga->driver_version[0] != '\0') {
+					cJSON_AddStringToObject(o, "driver_version", ga->driver_version);
+				} else {
+					cJSON_AddNullToObject(o, "driver_version");
+				}
 				cJSON_AddItemToArray(arr, o);
 			}
 

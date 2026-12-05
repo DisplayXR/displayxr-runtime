@@ -9,6 +9,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 
@@ -71,6 +72,32 @@ cli_status_build_headless(struct xrt_status_snapshot *out);
  */
 int
 cli_status_fetch(struct xrt_status_snapshot *out);
+
+struct cJSON;
+
+/*!
+ * `report`: the document `status --json` prints (the service's snapshot over
+ * DIAG, else the headless build), or NULL when none was built (a wedged
+ * service). @p out_fetch always gets `{ service_reached, xrt_result, reason,
+ * source }`. The caller deletes both.
+ */
+struct cJSON *
+cli_status_report_json(struct cJSON **out_fetch);
+
+//! `runtime status --json`: the OpenXR loader's ActiveRuntime chain and its conflicts.
+struct cJSON *
+cli_runtime_status_json(void);
+
+/*!
+ * `catalog <argv[2..]>` with its results written to @p out instead of stdout
+ * (`report` reads `catalog list --installed --json` this way). Returns the exit code.
+ */
+int
+cli_catalog_run_to(FILE *out, int argc, const char **argv);
+
+//! `report [--json] [--zip <path>]`: one support report (status, info, runtime, components, providers, logs).
+int
+cli_cmd_report(int argc, const char **argv);
 
 /*!
  * Resolve a typed screen key against the connected screens (full claim

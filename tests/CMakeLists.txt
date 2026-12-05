@@ -530,6 +530,11 @@ if(TARGET cli_catalog)
 	list(APPEND tests tests_cli_catalog)
 endif()
 
+# `displayxr-cli report`: redaction, the 5 MB budget and the zip writer.
+if(TARGET cli_report)
+	list(APPEND tests tests_cli_report)
+endif()
+
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
 	target_link_libraries(${testname} PRIVATE xrt-external-catch2)
@@ -1599,6 +1604,10 @@ if(TARGET tests_cli_catalog)
 		target_compile_definitions(tests_cli_catalog PRIVATE "REAL_DXR_GET=\"$<TARGET_FILE:dxr-get>\"")
 		add_dependencies(tests_cli_catalog dxr-get)
 	endif()
+endif()
+
+if(TARGET tests_cli_report)
+	target_link_libraries(tests_cli_report PRIVATE cli_report xrt-external-cjson)
 endif()
 
 # N3a (ADR-054): the `input list` prediction rule — PreferredPlugin over

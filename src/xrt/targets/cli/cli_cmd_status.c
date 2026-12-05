@@ -605,6 +605,66 @@ status_watch(uint32_t interval_ms, bool json)
 	return 0;
 }
 
+/*!
+ * `report`: the `status --json` document plus how it was obtained (whether the
+ * service was reached, and why not). Never prints the headless note: the
+ * reason goes into @p out_fetch instead.
+ */
+cJSON *
+cli_status_report_json(cJSON **out_fetch)
+{
+	cJSON *fetch = cJSON_CreateObject();
+	*out_fetch = fetch;
+	struct xrt_status_snapshot *snap = calloc(1, sizeof(*snap));
+	if (snap == NULL) {
+		cJSON_AddStringToObject(fetch, "error", "out of memory");
+		return NULL;
+	}
+	xrt_result_t why = XRT_SUCCESS;
+	const bool reached = status_fetch_service(snap, &why);
+	cJSON_AddBoolToObject(fetch, "service_reached", reached);
+	cJSON_AddNumberToObject(fetch, "xrt_result", (double)why);
+	const char *reason = "reached";
+	bool wedged = false;
+	if (!reached) {
+#ifdef CLI_HAVE_IPC
+		wedged = cli_ipc_service_wedged();
+		const bool listening = cli_service_pipe_present();
+#else
+		const bool listening = false;
+#endif
+		if (wedged) {
+			reason = "service_wedged: it accepted the connection but never answered the handshake";
+		} else if (why == XRT_ERROR_NOT_AUTHORIZED) {
+			reason = "refused: the service admits status reads only from a displayxr-cli in its own directory";
+		} else if (why == XRT_ERROR_IPC_VERSION_SKEW) {
+			reason = "version_skew: the running service is a different build than this displayxr-cli";
+		} else if (why == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+			reason = "no_ipc: this displayxr-cli was built without service support";
+		} else if (!listening) {
+			reason = "not_running: no service is listening";
+		} else {
+			reason = "connect_failed: a service is listening but the connection failed";
+		}
+	}
+	cJSON_AddStringToObject(fetch, "reason", reason);
+	if (wedged) {
+		// No headless fallback: it would open the plug-in the wedged service holds.
+		cJSON_AddStringToObject(fetch, "source", "none");
+		free(snap);
+		return NULL;
+	}
+	if (!reached) {
+		memset(snap, 0, sizeof(*snap));
+		status_build_headless(snap);
+	}
+	cJSON_AddStringToObject(fetch, "source", reached ? "service" : "headless");
+	cJSON *root = u_status_snapshot_to_cjson(snap);
+	cli_camera_calibration_annotate_status(root);
+	free(snap);
+	return root;
+}
+
 int
 cli_cmd_status(int argc, const char **argv)
 {
