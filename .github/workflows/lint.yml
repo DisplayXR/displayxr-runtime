@@ -430,6 +430,14 @@ jobs:
         # every button disabled.
         run: python3 installer/tests/test_installer_waits.py
 
+      - name: Runtime uninstaller leaves a clean machine
+        # Static: the uninstall section removes Trust, Update (catalog serial),
+        # Catalog (receipts), dxr-get's download cache, orphan workspace-
+        # controller registrations and empty folders; an install/upgrade never
+        # runs any of it; recursive deletes stay inside runtime-owned folders
+        # (never the conversion model store); vendor keys are never touched.
+        run: python3 installer/tests/test_uninstall_cleanup.py
+
       - name: Component-catalog generator unit tests (ADR-064)
         # Hermetic (no network, no signing key). Pins the schema-1 catalog bytes
         # that deployed dxr-get builds verify a signature over, that asking for
