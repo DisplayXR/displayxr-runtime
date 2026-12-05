@@ -115,6 +115,8 @@ Roles are arbitrated by **presence** and **priority** (your `ProbeOrder`, a user
 
 **`name` (plus optional `binding_profiles`) decides the OpenXR interaction profile it serves.** The runtime ships a compiled-in table of profiles (`src/xrt/auxiliary/bindings/bindings.json`, 30+ of them: `khr/simple_controller`, the common VR controllers, gamepads, and the stylus profile below). You pick an existing profile by setting `xdev->name` to its device name and filling `inputs[]` / `outputs[]` with that profile's `XRT_INPUT_*` / `XRT_OUTPUT_NAME_*` names. The app suggests bindings for the same profile and the runtime connects the two. You may fill any subset of a profile's inputs; paths with no backing input simply never change.
 
+A device may also serve **more than one** profile: each `binding_profiles` entry names another profile's device name and maps that profile's input names onto inputs your device declares. The primary `name` wins when the app suggested bindings for it; an alternate is used only when it did not. The Ultraleap provider does this to offer `XR_EXT_hand_interaction`'s analog `pinch_ext/value` / `grasp_ext/value` (LeapC's own strengths) next to its `khr/simple_controller` clicks ([discovery spec §5](../specs/runtime/input-provider-discovery.md)).
+
 You cannot add a profile from a plug-in — profiles are part of the runtime's OpenXR surface. If no existing profile fits your hardware, open an issue on this repo; the answer is usually an existing public profile (as for the stylus) or a new `XR_DXR_*` one.
 
 ## 5. A stylus: the MX Ink profile
