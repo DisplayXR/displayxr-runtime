@@ -473,7 +473,13 @@ scale). Method: [tracking-provider-discovery.md §6](../../docs/specs/runtime/tr
   background" (headless), the technical source line in its tooltip. A headless snapshot also
   shows the banner "DisplayXR isn't running in the background" (`StatusText.NotRunningText`:
   what the pages show and what is missing; it does not promise that 3D apps work meanwhile).
-  **Copy report** copies the full status snapshot as JSON (unchanged).
+  **Copy report** runs `displayxr-cli report --json` (versions, OS, the status snapshot, `info`,
+  the ActiveRuntime chain, installed components, providers and the newest log tails, redacted
+  by the CLI) and copies that document. If the CLI is missing, too old, times out or fails, it
+  copies the status snapshot the feed holds instead (the old behaviour) and the toast says why.
+  **Save report…** opens a save dialog and runs `displayxr-cli report --json --zip <path>`
+  (report.json plus the newest logs, 5 MB in all); the toast gives the outcome from the CLI's
+  result object. One report at a time (`Model/SupportReport.cs`, `SupportReportTests`).
 - `info --json` (≈ 10 s: it loads every plug-in) is never polled.
 - Every child is in a kill-on-close job object: no `displayxr-cli` outlives the dashboard.
 - One dashboard per logon session (a second launch raises the first): each one holds a

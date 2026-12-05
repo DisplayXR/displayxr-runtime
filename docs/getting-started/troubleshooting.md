@@ -86,7 +86,8 @@ redacted before it leaves the process: the profile path becomes `%USERPROFILE%`,
 user and machine names `<user>` / `<host>`, and anything that looks like a key or token
 (the value after `token=`, `password:`, `licence_key=`, `Bearer `, a long base64/hex run
 after `key=`, well-known token shapes) becomes `<redacted>`. Settings of type `secret` are
-never printed in the first place.
+never printed in the first place. The DisplayXR Dashboard's **Copy report** (the JSON, to
+the clipboard) and **Save report…** (the zip) run the same verb.
 
 `displayxr-cli.exe info` prints a fuller dump for bug reports: runtime version/git tag,
 plug-in ABI, the active plug-in's identity and display info, and the Windows
@@ -707,3 +708,4 @@ displayxr-cli.exe report --zip dxr-report.zip
 
 Attach `dxr-report.zip`: it holds the redacted `report.json` and the newest
 `%LOCALAPPDATA%\DisplayXR\DisplayXR_*.log` files (see *One-shot support report*, above).
+In the DisplayXR Dashboard, **Save report…** does the same.
