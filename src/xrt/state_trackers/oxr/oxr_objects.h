@@ -2941,6 +2941,15 @@ struct oxr_instance
 
 #ifdef XRT_OS_ANDROID
 	enum xrt_android_lifecycle_event activity_state;
+
+	/*!
+	 * Input focus of the app's current Activity window: 0 not known yet (no
+	 * Activity, e.g. a service overlay), 1 focused, -1 not focused. Written on
+	 * the UI thread, read by the session poll. In split screen or freeform
+	 * every visible Activity is resumed, so this, not activity_state, says
+	 * which app the user is in.
+	 */
+	xrt_atomic_s32_t window_focus;
 #endif // XRT_OS_ANDROID
 };
 

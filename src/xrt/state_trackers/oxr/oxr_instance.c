@@ -122,6 +122,19 @@ on_activity_lifecycle_state_changed(struct xrt_instance_android *xinst_android,
 	// Return false to not be removed from the list of callbacks
 	return false;
 }
+
+static bool
+on_window_focus_changed(struct xrt_instance_android *xinst_android,
+                        enum xrt_android_lifecycle_event event,
+                        void *userdata)
+{
+	struct oxr_instance *inst = (struct oxr_instance *)userdata;
+	// Kept apart from activity_state: focus is not a lifecycle state and must
+	// not overwrite the pause/resume the session poll steers by.
+	inst->window_focus = event == XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED ? 1 : -1;
+	U_LOG_I("Activity window %s input focus", inst->window_focus > 0 ? "gained" : "lost");
+	return false;
+}
 #endif // #ifdef XRT_OS_ANDROID
 
 static XrResult
@@ -668,6 +681,15 @@ oxr_instance_create(struct oxr_logger *log,
 	// failed to register activity lifecycle callback.
 	if (xret != XRT_SUCCESS) {
 		oxr_warn(log, "Failed to register activity lifecycle callback '%i'", xret);
+	} else {
+		xret = xrt_instance_android_register_activity_lifecycle_callback(
+		    inst->xinst->android_instance, on_window_focus_changed,
+		    XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED |
+		        XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_LOST,
+		    inst);
+		if (xret != XRT_SUCCESS) {
+			oxr_warn(log, "Failed to register window focus callback '%i'", xret);
+		}
 	}
 #endif // XRT_OS_ANDROID
 
