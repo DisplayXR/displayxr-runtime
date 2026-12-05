@@ -233,7 +233,7 @@ every component class, on several platforms.
 | `url`, `support_url` | no | `https` |
 | `signers.<platform>` | no | the signing identities **delegated to this publisher** on that platform. An asset's signature is accepted only if it matches one of its own publisher's signers for the asset's platform. A publisher with no signers for a platform can list link-outs only on it: every fetchable asset is signed |
 | signer `kind: authenticode` | | `subject_cn` = the leaf certificate's subject (its simple display name), compared exactly, as schema 1 does. Pinning the subject organisation or the issuer as well is a possible later tightening, not part of schema 2: it resists a look-alike certificate better, and makes a publisher's renewal or change of authority break installs until the registry is updated |
-| signer `kind: ed25519` | | for platforms with no OS signer check: a detached signature `<asset>.sig` over the asset bytes, `key_id` = first 8 hex of sha256(raw public key) *(planned, step 5)* |
+| signer `kind: ed25519` | | for platforms with no OS signer check (Linux; macOS later): `{ "kind": "ed25519", "key_id", "public_key" }`, the **full** public key (base64 of its 32 raw bytes). `key_id` = the first 8 hex digits of sha256(raw public key) and is only a **label** for picking the entry: `dxr-get` and the generator recompute it from `public_key` and refuse an entry whose label is not its key's. The list may hold two keys at once (a rotation): an asset names the one that signed it. First-party Linux assets are signed with **one** key held by the signing provider ([release-signing.md, "Linux: detached signatures"](release-signing.md)), never a publishing repo's and never the catalog key; a third party has its own key through its own publisher entry. Landed with ADR-064 step 5 (Linux); the first-party list is **empty** until that key exists, so no Linux asset is listed yet |
 
 ### Item
 
@@ -294,13 +294,13 @@ not checked and the client says so.
 | `size` | yes | bytes, positive integer |
 | `sha256` | yes | 64 lowercase hex, of the file |
 | `urls` | yes | non-empty, `https` only, tried in order. Publisher-hosted. A URL under `api.github.com` is fetched with `Accept: application/octet-stream` |
-| `signature` | yes, unless `listing` | `{ "kind": "authenticode", "signer": "<CN>" }` or `{ "kind": "ed25519", "key_id": "…" }`. The named signer must be one of the publisher's `signers` for this platform; the registry and the generator's `verify` both check it. **Required on every asset that is not `listing`**: there is no unsigned, hash-pinned-only form |
-| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement. There is no "run this script" kind |
+| `signature` | yes, unless `listing` | `{ "kind": "authenticode", "signer": "<CN>" }` (Windows) or `{ "kind": "ed25519", "key_id": "…" }` (Linux). The named signer must be one of the publisher's `signers` for this platform; the registry and the generator's `verify` both check it. **Required on every asset that is not `listing`**: there is no unsigned, hash-pinned-only form. An `ed25519` asset has its signature published **next to it, on the same release**: `<asset>.sig`, one line of standard padded base64 of the 64-byte Ed25519 signature over the asset's exact bytes, then LF (the encoding of `stable.json.sig`). `dxr-get` fetches it from each of the asset's `urls` plus `.sig` (an `api.github.com` URL has none and is skipped). The asset's `sha256` still binds which bytes are installed: the hash **and** the signature are both checked, so one validly signed file cannot stand in for another. A sidecar such as `<asset>.sig.json` is not read |
+| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement: the Windows engine runs `exe`, the Linux engine `deb` (`apt-get install` of the verified local file, so dependencies resolve from the system's repositories; `args` is not used). There is no "run this script" kind |
 | `installer.args` | no | arguments for the silent install. Fixed strings: no placeholders, no shell |
 | `installer.scope` | yes | `machine` or `user` |
 | `installer.elevation` | yes | `required` or `none`. A client that is not elevated relaunches itself elevated for `required` |
-| `installed` | yes, unless `listing` | how to read the installed version. `{ "kind": "registry_sz", "path": "HKLM\\…\\Value" }` (64-bit view), or `{ "kind": "registration_row" }` = the `Version` value of the item's own class row *(planned, step 3)*, or `{ "kind": "manifest" }` on POSIX |
-| `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on POSIX. Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
+| `installed` | yes, unless `listing` | how to read the installed version. `{ "kind": "registry_sz", "path": "HKLM\\…\\Value" }` (64-bit view), or `{ "kind": "registration_row" }` = the `Version` value of the item's own class row *(planned, step 3)*, or, for a `.deb`, `{ "kind": "dpkg", "package": "<Debian package name>" }`: the version dpkg records for that package when its status is `install ok installed` (the epoch dropped). `{ "kind": "manifest" }` (a POSIX registration manifest's version) stays *planned*: for a package the package manager is the honest source |
+| `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on Linux: the receipt records `apt-get remove -y <name>`, and the engine runs exactly that as a fixed argv (it accepts no other recorded form). Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
 | `listing` | no | `{ "url": "https://…" }`: a **listing-only** asset. Nothing is downloaded or run; the client shows the link. All Android assets are listing-only (ADR-038), and so are `app` and `sdk` items from third parties |
 
 #### Requires
@@ -402,7 +402,7 @@ its external prerequisites. For each one a client resumes an interrupted downloa
 HTTP `Range` request, accepts only a complete file of exactly `size` bytes, compares its
 SHA-256 with `sha256`, and then checks the signature. All assets of a selection are fetched
 and verified before the first installer runs. What `dxr-get` does today, read from
-`get_http.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
+`get_http_win.c` / `get_http_curl.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
 starts over when the server ignores the range), retries transport errors with backoff, falls
 back to the next URL, names the finished file by its hash so a cached copy is reused only if
 it hashes to the catalog's digest, discards a file whose hash differs, and has no override
@@ -411,7 +411,7 @@ order, with the total size known up front.
 
 **EDID ids are little-endian words.** In an `edid` rule, `man` and `prod` are the 16-bit
 words at EDID bytes 8-9 and 10-11, **both read little-endian**, written in decimal. That is
-how `dxr-get` reads a monitor (`get_detect.c`: `edid[8] | edid[9] << 8`) and the convention
+how `dxr-get` reads a monitor (`get_detect_win.c`: `edid[8] | edid[9] << 8`) and the convention
 of the display plug-in's own table. Dell's bytes `0x10 0xAC` are therefore `man` = `44048`
 (`0xAC10`), and product `0x4147` is `prod` = `16711`. It is not the big-endian word the
 three-letter PNP id is packed in: a rule written from the PNP id would be `4268` (`0x10AC`)
@@ -788,6 +788,25 @@ first-party providers schema 1 has no words for. They are read from their own re
 the same run (`build_extra_components`), with the same rule as schema 1: an asset is listed
 only when its Authenticode signature is valid with a listed signer.
 
+**Linux assets (ADR-064 step 5).** A component row with a `linux` entry (today the model
+builder: `displayxr-model-builder_<v>_amd64.deb`, dpkg package `displayxr-model-builder`, from
+its `model-builder-v*` release in `displayxr-conversion-open`) gets a `linux-x86_64` asset
+(`linux_block`) only when **the same release carries `<asset>.sig`** (that exact name) **and it
+verifies** under one of `SIGNERS_LINUX`, the first-party publisher's Ed25519 keys. The asset is
+then `signature: {kind: ed25519, key_id}` (the key that verified), `installer: {kind: deb}`,
+`installed: {kind: dpkg, package}`, `uninstall: {kind: package, name}`, and the publisher lists
+its `linux-x86_64` signers. Otherwise the item keeps its Windows asset alone and the run prints
+why (no key delegated yet, no `.sig`, a `.sig` that does not verify); nothing fails.
+
+The consequence: **a Linux asset is listed only once the signing provider has signed it.** A
+release made while the provider is unreachable has no `.sig`, and stays out of the catalog's
+Linux assets until it is signed and the catalog is generated again. `SIGNERS_LINUX` is empty
+today (no production key exists yet), so no Linux asset is listed; `scripts/sign_asset.py` is
+the reference signer and verifier the provider step can call, and what the tests use with
+throwaway keys. `gen_catalog.py verify --assets DIR` checks every Linux asset found in `DIR`
+(with its `.sig`) as `dxr-get` does: size, sha256, and the signature under the key the asset
+names.
+
 | Pin (`versions.json`) | Item `id` | Class | What schema 1 could not say | Where the number comes from |
 |---|---|---|---|---|
 | `conversion_open` | `open-conversion` | `conversion_provider` | `recommended: true`, the converter a setup UI pre-ticks (ADR-064 §7) | no floor is declared by that repository, so none is written |
@@ -878,8 +897,9 @@ Rules that follow from "never guessed":
   install-time settings across an upgrade (David, 2026-12-03). Installs it triggers pass
   `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source; a silent install
   never downgrades. `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
-  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: no
-  install engine runs on Linux or macOS yet (§9), and the catalog has no Windows-on-Arm key
+  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: the
+  Linux engine (ADR-064 step 5) has no external prerequisite with a Linux asset to install yet,
+  none runs on macOS, and the catalog has no Windows-on-Arm key
   (Leia's arm64 file is a zip, not an installer).
 
 **What an external prerequisite cannot say.** Found while encoding NeurD; none of it is
@@ -892,17 +912,18 @@ worked around with an invented key or detector kind.
 | Windows: registered under `HKLM\SOFTWARE\LeiaInc\NeurD` | yes: `registry_sz_min` | |
 | Windows: found on `PATH` | **no** | no detector resolves a library name on `PATH` |
 | Windows and Linux: the `NEURD_PATH` environment variable | **no** | no detector reads an environment variable; `file_exists` takes an absolute path with no expansion, on purpose |
-| Linux: `/opt/immersity/neurd-runtime` | **no** | `detect` rules carry no platform, and `file_exists` accepts a Windows drive path only |
+| Linux: `/opt/immersity/neurd-runtime` | **partly** | since step 5 each engine reads `file_exists` paths of its own platform's shape (the Windows engine a drive path, the Linux engine an absolute POSIX path with no `$`, `%` or `..`), so a POSIX rule is now expressible; `detect` rules still carry no platform key |
 | Linux: the version in that directory's `VERSION.txt` | **no** | no detector reads a version from a file |
 | macOS: nothing to install | yes: the item lists no macOS asset | |
 
 Consequences today, all on the safe side: on Windows a NeurD present only through `PATH` or
 `NEURD_PATH` is reported as unmet (the item still installs, and the provider finds it); the
-authoritative answer on any box is `displayxr-cli conv status`. On Linux nothing is evaluated,
-because the POSIX engine does not exist yet (ADR-064 step 5). What that step needs, as a
-follow-up to this schema: a platform key on an external entry's `min_version` and `detect`,
-and POSIX detector kinds (a file at an absolute POSIX path, a version read from a file, a
-library that resolves).
+authoritative answer on any box is `displayxr-cli conv status`. The Linux engine (ADR-064
+step 5) evaluates `file_exists` at an absolute POSIX path; registry, service, EDID and USB rules
+never match there (it reads no registry, and gathers no monitor or USB evidence yet). Still
+open, as follow-ups to this schema: a platform key on an external entry's `min_version` and
+`detect`, a detector that reads a version from a file, one that resolves a library, and the
+EDID / USB evidence on Linux (sysfs).
 - The Ultraleap asset name carries a build number (`DisplayXRUltraleapSetup-<v>.<build>.exe`);
   the highest build of the pinned version is taken.
 - There is no carry-forward for these components yet: it needs a previously *published*

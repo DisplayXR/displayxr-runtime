@@ -30,8 +30,39 @@
 extern "C" {
 #endif
 
-//! The one platform this engine installs for. Other platforms' assets are ignored.
-#define DXR_PLATFORM "windows-x64"
+#define DXR_PLATFORM_WINDOWS "windows-x64"
+#define DXR_PLATFORM_LINUX "linux-x86_64"
+
+/*!
+ * The one platform this engine installs for; other platforms' assets are
+ * ignored. dxr-get's build sets DXR_GET_PLATFORM (get/CMakeLists.txt); a
+ * build that does not (the unit tests) is a Windows engine until
+ * @ref dxr_set_platform says otherwise.
+ */
+#ifndef DXR_GET_PLATFORM
+#define DXR_GET_PLATFORM DXR_PLATFORM_WINDOWS
+#endif
+#define DXR_PLATFORM DXR_GET_PLATFORM
+
+//! The platform key this engine reads assets and signers under (DXR_PLATFORM unless changed).
+const char *
+dxr_platform(void);
+
+//! For the unit tests: judge the catalog as the engine of another platform would. NULL restores the default.
+void
+dxr_set_platform(const char *platform);
+
+//! true when this engine installs Windows assets (Authenticode, the registry, `exe` installers).
+bool
+dxr_platform_is_windows(void);
+
+/*!
+ * TEST-ROOT-KEY builds of the POSIX engine only (get_main.c): accept
+ * `file:///<absolute path>` asset URLs besides `https://`, so a fixture can
+ * point at a local package and its `.sig`. Off in every build that ships.
+ */
+void
+dxr_core_allow_file_urls(bool allow);
 
 #define DXR_MAX_STEPS 32
 #define DXR_MAX_PREREQS 32
@@ -53,7 +84,8 @@ time_t
 dxr_parse_utc(const char *s);
 
 /*
- * Install receipt (HKLM\Software\DisplayXR\Catalog\<id> on Windows).
+ * Install receipt (HKLM\Software\DisplayXR\Catalog\<id> on Windows,
+ * /var/lib/displayxr/catalog/<id>.json on Linux).
  */
 struct dxr_receipt
 {
@@ -71,6 +103,36 @@ struct dxr_receipt
 	char requires_ids[512]; //!< comma-separated catalog ids this item required
 };
 
+/*!
+ * A receipt as the JSON document the POSIX engine stores: one object whose
+ * keys are the Windows receipt's value names (`Name`, `Class`, `Publisher`,
+ * `Version`, `SourceUrl`, `Sha256`, `File`, `InstallTime`, `UninstallCommand`,
+ * `VersionPath`, `Requires`). The id is the file's name, not a key. Caller
+ * frees with cJSON_free().
+ */
+char *
+dxr_receipt_to_json(const struct dxr_receipt *r);
+
+//! Parse what @ref dxr_receipt_to_json wrote. false unless it is an object with a non-empty `Version`.
+bool
+dxr_receipt_from_json(const char *text, size_t len, const char *id, struct dxr_receipt *r);
+
+/*!
+ * The POSIX `uninstall` rule `{ "kind": "package", "name" }`: the command the
+ * receipt records, `apt-get remove -y <name>`. false when the asset has no
+ * such rule or the name is not a Debian package name.
+ */
+bool
+dxr_package_uninstall_command(const cJSON *asset, char *out, size_t out_size);
+
+/*!
+ * The package a recorded uninstall command removes. Only the exact form
+ * @ref dxr_package_uninstall_command writes is accepted, so the engine runs a
+ * fixed argv and never a command line taken from a file.
+ */
+bool
+dxr_package_of_uninstall_command(const char *command, char *package, size_t package_size);
+
 /*
  * What the machine contributes. Any callback may be NULL: it then answers
  * "absent" / "no".
@@ -80,6 +142,12 @@ struct dxr_env
 	void *user;
 	//! REG_SZ named as `HKLM\Sub\Key\Value` (64-bit view).
 	bool (*reg_sz)(void *user, const char *full_path, char *out, size_t out_size);
+	/*!
+	 * The version of an installed package, as the platform's package manager
+	 * records it (Linux: dpkg, `Status: install ok installed`). false when the
+	 * package is not installed. The `dpkg` kind of an asset's `installed` rule.
+	 */
+	bool (*pkg_version)(void *user, const char *package, char *out, size_t out_size);
 	//! DWORD (or decimal REG_SZ) under an `HKLM\...` key.
 	bool (*reg_dword)(void *user, const char *key, const char *value, uint32_t *out);
 	bool (*reg_key_exists)(void *user, const char *key);
@@ -181,12 +249,57 @@ dxr_installed_path(const cJSON *item, char *out, size_t out_size);
 bool
 dxr_installed_version(const struct dxr_env *env, const cJSON *item, char *out, size_t out_size);
 
+//! Prefix of a version source that names a dpkg package (`dpkg:<package>`) instead of a registry value.
+#define DXR_DPKG_SOURCE "dpkg:"
+
+/*!
+ * Read the version a version source names: a registry value (`HKLM\...\Value`,
+ * through `reg_sz`) or, for `dpkg:<package>`, the installed package's version
+ * (through `pkg_version`). What @ref dxr_installed_path returns and a receipt's
+ * `VersionPath` records. false when it reads nothing.
+ */
+bool
+dxr_version_read(const struct dxr_env *env, const char *source, char *out, size_t out_size);
+
+//! A Debian package name (policy 5.6.1): `[a-z0-9][a-z0-9+.-]+`, at most 100 characters.
+bool
+dxr_deb_package_ok(const char *name);
+
+/*!
+ * The version of @p package in the text of a dpkg status database
+ * (`/var/lib/dpkg/status`), when a stanza for it says `Status: install ok
+ * installed`. The epoch (`1:`) is dropped, the Debian revision kept
+ * (dxr_vercmp stops at '-'). false when it is not installed.
+ */
+bool
+dxr_dpkg_status_version(const char *status, size_t len, const char *package, char *out, size_t out_size);
+
+/*!
+ * The Ed25519 key an asset of a platform with detached signatures must be
+ * signed with: the asset's `signature` is `{ "kind": "ed25519", "key_id" }`,
+ * and its item's publisher lists, for this platform, a signer
+ * `{ "kind": "ed25519", "key_id", "public_key" }` with that key id. The key
+ * id is recomputed from the public key (first 8 hex of its SHA-256) and must
+ * match: the catalog's field is not trusted on its own. Returns DXR_GET_OK
+ * with the raw key in @p pub and its id in @p key_id, or DXR_GET_VERIFY.
+ */
+int
+dxr_asset_ed25519_key(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      uint8_t pub[32],
+                      char key_id[9],
+                      char *reason,
+                      size_t reason_size);
+
 /*!
  * May this asset be installed? Checks, without touching the file: it is not
- * revoked, it carries an Authenticode signature, its installer kind is one
- * this engine runs, and its signer is delegated to the item's publisher.
- * With @p actual_cn (the certificate subject WinVerifyTrust reported) it also
- * checks that the file was signed by exactly that signer.
+ * revoked, it carries a signature of this platform's kind (Windows:
+ * Authenticode; Linux: a detached Ed25519 signature), its installer kind is
+ * one this engine runs (`exe`; `deb`), and its signer is delegated to the
+ * item's publisher. With @p actual_cn (Windows: the certificate subject
+ * WinVerifyTrust reported) it also checks that the file was signed by exactly
+ * that signer; the Linux file check is dxr_asset_verify_detached (get_sig.h).
  *
  * Returns DXR_GET_OK, DXR_GET_NOT_FETCHABLE (nothing installable here) or
  * DXR_GET_VERIFY (a trust rule refuses it); @p reason says why.
@@ -207,7 +320,7 @@ dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, 
  * The machine setting that keeps every external prerequisite already on the
  * machine as it is: a DWORD, non-zero = keep (dxr-get.md § Replacing an
  * existing prerequisite). For a test machine that runs another edition of a
- * prerequisite on purpose. Windows only: on POSIX there is no engine yet.
+ * prerequisite on purpose. Windows only: the POSIX engine has no such setting (it reads no registry).
  */
 #define DXR_KEEP_PREREQS_KEY "HKLM\\SOFTWARE\\DisplayXR\\Catalog"
 #define DXR_KEEP_PREREQS_VALUE "KeepExistingPrerequisites"

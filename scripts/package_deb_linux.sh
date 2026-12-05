@@ -35,6 +35,10 @@
 #   /usr/bin/displayxr-cli -> ../lib/displayxr/bin/displayxr-cli  (PATH symlink;
 #       exec'd via the symlink, ld.so still takes $ORIGIN from the real target)
 #   /usr/bin/displayxr-service -> ../lib/displayxr/bin/displayxr-service
+#   /usr/lib/displayxr/bin/dxr-get                       (the catalog's install engine,
+#       ADR-064 step 5: `displayxr-cli catalog` runs it, and starts it as root
+#       through pkexec only because it is this root-owned file)
+#   /usr/bin/dxr-get -> ../lib/displayxr/bin/dxr-get
 #   /usr/lib/systemd/user/displayxr.socket + displayxr.service
 #       systemd USER units (scripts/linux/systemd/): the socket is enabled for
 #       every user (postinst: systemctl --global enable) and socket-activates
@@ -159,6 +163,9 @@ VKLAYER_SO="$(find "$BUILD_DIR/src/xrt/targets/vk_layer" -maxdepth 1 -name libVk
 HOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-conversion-host -type f 2>/dev/null | head -1 || true)"
 # Tracking-provider-discovery §4a: the viewer-tracking host, same rule.
 TRACKHOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-tracking-host -type f 2>/dev/null | head -1 || true)"
+# ADR-064 step 5: the catalog's install engine. Optional at CMake time (it needs
+# libcurl's headers, libcurl4-openssl-dev), required here.
+DXRGET_BIN="$(find "$BUILD_DIR/src/xrt/targets/get" -maxdepth 1 -name dxr-get -type f 2>/dev/null | head -1 || true)"
 
 for f in "$RUNTIME_SO" "$CLI_BIN" "$PLUGIN_SO"; do
     [ -n "$f" ] || { echo "error: missing build artifact (runtime/cli/plugin)" >&2; exit 1; }
@@ -170,6 +177,19 @@ done
     echo "       (the .deb ships it, #2036)." >&2
     exit 1
 }
+[ -n "$DXRGET_BIN" ] || {
+    echo "error: dxr-get not built under $BUILD_DIR/src/xrt/targets/get — the .deb ships it (ADR-064" >&2
+    echo "       step 5). Install libcurl4-openssl-dev and rebuild (build_linux.sh --clean)." >&2
+    exit 1
+}
+# A test-root-key build trusts a throwaway catalog key instead of the real ones
+# (CMake DXR_GET_TEST_ROOT_KEY): it must never ship. Its banner text exists only
+# in such a build.
+if grep -aq "TEST ROOT KEY BUILD" "$DXRGET_BIN"; then
+    echo "error: $DXRGET_BIN is a TEST ROOT KEY build of dxr-get — it must not ship." >&2
+    echo "       Reconfigure with -UDXR_GET_TEST_ROOT_KEY and rebuild." >&2
+    exit 1
+fi
 [ -n "$SERVICE_BIN" ] || {
     echo "error: displayxr-service not built — the .deb ships it (#1744). Build with" >&2
     echo "       scripts/build_linux.sh --hybrid (--no-build reuses whatever is in $BUILD_DIR)." >&2
@@ -304,6 +324,7 @@ install -m 0755 "$CLI_BIN"     "$STAGE/usr/lib/displayxr/bin/displayxr-cli"
 install -m 0755 "$SERVICE_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-service"
 install -m 0755 "$HOST_BIN"    "$STAGE/usr/lib/displayxr/bin/displayxr-conversion-host"
 install -m 0755 "$TRACKHOST_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-tracking-host"
+install -m 0755 "$DXRGET_BIN"  "$STAGE/usr/lib/displayxr/bin/dxr-get"
 install -m 0644 "$RUNTIME_SO"  "$STAGE/usr/lib/displayxr/lib/openxr_displayxr.so"
 install -m 0644 "$PLUGIN_SO"   "$STAGE/usr/lib/displayxr/plugins/DisplayXR-SimDisplay.so"
 install -m 0644 "$SIMINPUT_SO" "$STAGE/usr/lib/displayxr/plugins/DisplayXR-SimInput.so"
@@ -331,6 +352,7 @@ fi
 # PATH entry — relative symlink so it stays valid regardless of install root.
 ln -s ../lib/displayxr/bin/displayxr-cli "$STAGE/usr/bin/displayxr-cli"
 ln -s ../lib/displayxr/bin/displayxr-service "$STAGE/usr/bin/displayxr-service"
+ln -s ../lib/displayxr/bin/dxr-get "$STAGE/usr/bin/dxr-get"
 
 # --- systemd user units: socket-activated service (#1744) -------------------
 # Why socket activation (vs. an always-on user service or an XDG autostart
@@ -479,12 +501,16 @@ STABLE_SONAMES=(
     libxcb-shape.so.0               # libxcb-shape0 (adopt-own-window input region, #2322)
     libXrandr.so.2                  # libxrandr2
     libwayland-client.so.0          # libwayland-client0 (move-sync frame tag, #1748)
+    libcurl.so.4                    # dxr-get (ADR-064 step 5): libcurl4 on 22.04; libcurl4t64 on
+                                    # 24.04 / 26.04 Provides `libcurl4 (= <version>)`, so the
+                                    # versioned `libcurl4 (>= x)` dpkg-shlibdeps derives on 22.04
+                                    # resolves on all three (DebInstall proves it)
 )
 # EVERY ELF the .deb installs (the staging block above) — one list, so a binary
 # added there must be added here. It used to be assigned twice: the second
 # assignment silently dropped the queue-lock layer from these checks, and the
 # sim-input / sim-conversion plug-ins were never in it.
-ELF_FILES=("$RUNTIME_SO" "$CLI_BIN" "$SERVICE_BIN" "$HOST_BIN" "$TRACKHOST_BIN" "$PLUGIN_SO"
+ELF_FILES=("$RUNTIME_SO" "$CLI_BIN" "$SERVICE_BIN" "$HOST_BIN" "$TRACKHOST_BIN" "$DXRGET_BIN" "$PLUGIN_SO"
     "$SIMINPUT_SO" "$SIMCONV_SO" "$VKLAYER_SO")
 # The dashboard's ELF host goes through the same checks (its DT_NEEDED are libc,
 # libm, libstdc++, libgcc_s ...; .NET's host needs glibc >= 2.23). The Skia /

@@ -11,7 +11,7 @@ https://updates.displayxr.org/catalog/v1/stable.json (+ .sig) by
     gen_catalog.py generate --out DIR [--no-sign] [--versions versions.json]
                             [--download-dir DIR] [--verifier powershell|none]
                             [--previous URL|FILE] [--out-v2 DIR2]
-    gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig]
+    gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig] [--assets DIR]
     gen_catalog.py validate-detect displayxr-detect.json
     gen_catalog.py pending  DIR/stable.json [--v2 DIR2/stable.json]
 
@@ -27,6 +27,12 @@ three schema-1 components are derived from the schema-1 catalog of the same run,
 which is written unchanged; the components in V2_ONLY_COMPONENTS (providers that
 schema 1 cannot describe: an external prerequisite, a maximum runtime) are added
 from their own releases. Nothing publishes it yet.
+
+Linux assets (ADR-064 step 5): a component with a `linux` row (the model builder's .deb)
+gets a `linux-x86_64` asset only when its release also carries `<asset>.sig` and that
+detached Ed25519 signature verifies under a key in SIGNERS_LINUX (linux_block). The
+signature is made by the signing provider (scripts/sign_asset.py is the reference
+signer); a release it has not signed yet stays Windows-only in the catalog.
 
 Signing key: env DXR_CATALOG_ED25519_KEY = base64 of the 32-byte Ed25519 seed.
 The matching public key is hardcoded below (PUBLIC_KEYS) and compiled into dxr-get.
@@ -57,6 +63,16 @@ API = "https://api.github.com"
 
 # Authenticode signer CNs a listed asset may carry. dxr-get compiles in the same set.
 SIGNERS_WINDOWS = ["Leia, Inc."]
+
+# ADR-064 step 5: the Ed25519 keys delegated to the first-party publisher for Linux
+# assets, as the catalog lists them (`publishers.displayxr.signers.linux-x86_64`):
+# {"kind": "ed25519", "key_id": <first 8 hex of sha256(raw key)>, "public_key": <base64
+# of the 32 raw bytes>}. ONE key signs every first-party Linux asset; it is held by the
+# signing provider (docs/specs/runtime/release-signing.md, "Linux: detached
+# signatures"), never by a publishing repo, and is never the catalog key. A list, so two
+# keys can be valid at once during a rotation. EMPTY until that key exists: with no key
+# no Linux asset can verify, so none is listed and every item keeps its Windows asset.
+SIGNERS_LINUX = []
 
 # Ed25519 public keys trusted for the catalog, base64 of the 32 raw bytes.
 # Key id = first 8 hex of sha256(raw pubkey). Rotation: ADD a key here and in
@@ -197,14 +213,18 @@ V2_ONLY_COMPONENTS = [
     {
         # The model builder (conversion-provider-discovery.md §5.6): a research
         # item (V2_ITEMS), never recommended. Its own version line in the open
-        # conversion provider's repo: tags are model-builder-vX.Y.Z. Windows
-        # only: schema 2 lists no Linux asset yet, and the planned
-        # displayxr-model-builder_<v>_amd64.deb is not released.
+        # conversion provider's repo: tags are model-builder-vX.Y.Z. Since
+        # model-builder-v1.2.0 the release also carries the Linux package
+        # (`linux` below). Its linux-x86_64 asset is listed only when the same
+        # release carries `<deb>.sig` and it verifies under a key in
+        # SIGNERS_LINUX (linux_block); until then the item keeps its Windows
+        # asset alone and the run says why.
         "name": "model_builder",
         "pin": "model_builder",
         "repo": "displayxr-conversion-open",
         "tag_prefix": "model-builder-",
         "asset": "DisplayXRModelBuilderSetup-{v}.exe",
+        "linux": {"asset": "displayxr-model-builder_{v}_amd64.deb", "package": "displayxr-model-builder"},
         "args": ["/S"],
         # Its installer writes the ModelBuilders row's Version value last, so
         # the value's presence is the installed marker (§5.6.3).
@@ -775,6 +795,122 @@ def pick_asset(comp, version, assets):
     return best[1] if best else None
 
 
+# --------------------------------------------------------------------------- Linux assets (ADR-064 step 5)
+
+
+def ed25519_signer_problems(entry, where="signer"):
+    """A Linux signer entry: {kind: ed25519, key_id, public_key}. The key id is a label
+    for picking the entry; it must be the id of the public key, recomputed here."""
+    if not isinstance(entry, dict) or entry.get("kind") != "ed25519":
+        return [f"{where}: kind must be ed25519"]
+    if set(entry) - {"kind", "key_id", "public_key"}:
+        return [f"{where}: unknown key(s) {sorted(set(entry) - {'kind', 'key_id', 'public_key'})}"]
+    kid, pub = entry.get("key_id"), entry.get("public_key")
+    if not (isinstance(kid, str) and re.fullmatch(r"[0-9a-f]{8}", kid)):
+        return [f"{where}: key_id must be 8 lowercase hex digits"]
+    try:
+        raw = base64.b64decode(str(pub), validate=True)
+    except ValueError:
+        raw = b""
+    if len(raw) != 32:
+        return [f"{where}: public_key must be base64 of a 32-byte Ed25519 key"]
+    if key_id(raw) != kid:
+        return [f"{where}: key_id {kid} is not the id of its public key ({key_id(raw)})"]
+    return []
+
+
+def decode_detached_sig(text):
+    """The 64 bytes of a `.sig` body (one line of padded base64), or None."""
+    try:
+        sig = base64.b64decode(text.strip(), validate=True)
+    except (ValueError, TypeError):
+        return None
+    return sig if len(sig) == 64 else None
+
+
+def verify_detached(path, sig_text, signers):
+    """The key_id of the first signer in `signers` under which the file's detached
+    signature verifies, or None. Ed25519 over the file's exact bytes."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    sig = decode_detached_sig(sig_text)
+    if sig is None:
+        return None
+    with open(path, "rb") as f:
+        data = f.read()
+    for s in signers:
+        if ed25519_signer_problems(s):
+            continue  # never trust an entry whose key_id is not its key's
+        try:
+            Ed25519PublicKey.from_public_bytes(base64.b64decode(s["public_key"])).verify(sig, data)
+            return s["key_id"]
+        except InvalidSignature:
+            continue
+    return None
+
+
+def linux_block(comp, version, download_dir, signers=None):
+    """A component's Linux package as the catalog lists it, or None (the item then keeps
+    its Windows asset alone; the reason is printed, the run does not fail).
+
+    Listed only when the same release carries `<asset>.sig` (the provider's one-line
+    detached signature) and it verifies under a key in `signers` (SIGNERS_LINUX)."""
+    spec = comp["linux"]
+    name = spec["asset"].format(v=version)
+    signers = SIGNERS_LINUX if signers is None else signers
+    if not signers:
+        info(f"{comp['name']}: no Linux signing key is delegated yet (SIGNERS_LINUX is empty); "
+             f"{name} is not listed, the item keeps its Windows asset")
+        return None
+    tag = release_tag(comp, version)
+    try:
+        rel = api_json(f"/repos/{ORG}/{comp['repo']}/releases/tags/{tag}")
+    except urllib.error.HTTPError as e:
+        warn(f"{comp['name']}: release {comp['repo']}@{tag} not found (HTTP {e.code}); no Linux asset")
+        return None
+    assets = {a.get("name"): a for a in rel.get("assets", [])}
+    asset, sig_asset = assets.get(name), assets.get(name + ".sig")
+    if asset is None:
+        info(f"{comp['name']}: {comp['repo']}@{tag} has no {name}; no Linux asset")
+        return None
+    if sig_asset is None:
+        warn(f"{comp['name']}: {comp['repo']}@{tag} has no {name}.sig (not signed yet); Linux asset not "
+             "listed until the signing provider has signed it")
+        return None
+    dest = os.path.join(download_dir, name)
+    try:
+        if os.path.exists(dest) and os.path.getsize(dest) == asset["size"]:
+            size, sha = hash_file(dest)
+        else:
+            info(f"{comp['name']}: downloading {asset['browser_download_url']}")
+            size, sha = download(asset["browser_download_url"], dest)
+        sig_dest = dest + ".sig"
+        download(sig_asset["browser_download_url"], sig_dest)
+        with open(sig_dest, "r", encoding="ascii", errors="replace") as f:
+            sig_text = f.read(4096)
+    except (urllib.error.URLError, OSError) as e:
+        warn(f"{comp['name']}: download of {name} or its .sig failed ({e}); no Linux asset")
+        return None
+    if size != asset["size"] or (asset.get("digest") and asset["digest"] != "sha256:" + sha):
+        warn(f"{comp['name']}: {name} does not match its release's size/digest; no Linux asset")
+        return None
+    kid = verify_detached(dest, sig_text, signers)
+    if kid is None:
+        warn(f"{comp['name']}: {name}.sig does not verify under any key in SIGNERS_LINUX; Linux asset not listed")
+        return None
+    info(f"{comp['name']}: {name} {size} bytes sha256={sha} ed25519 key {kid}")
+    return {
+        "version": version,
+        "file": name,
+        "size": size,
+        "sha256": sha,
+        "key_id": kid,
+        "urls": [asset["browser_download_url"], f"{API}/repos/{ORG}/{comp['repo']}/releases/assets/{asset['id']}"],
+        "package": spec["package"],
+    }
+
+
 def cmake_set_value(repo, spec, tag):
     """The literal a provider's CMake file sets a variable to at a tag, as X.Y.Z, or None."""
     text = repo_file(repo, spec["file"], tag)
@@ -897,6 +1033,10 @@ def build_extra_components(versions, verifier, download_dir):
         win = windows_block(comp, version, verifier, download_dir)
         if win:
             entry["windows"] = win
+        if "linux" in comp:
+            lin = linux_block(comp, version, download_dir)
+            if lin:
+                entry["linux"] = lin
         out[comp["name"]] = entry
     return out
 
@@ -1028,6 +1168,8 @@ def canonical_bytes(catalog):
 
 V2_PUBLISHER = "displayxr"
 V2_PLATFORM_WINDOWS = "windows-x64"
+V2_PLATFORM_LINUX = "linux-x86_64"
+DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
 
 # Facts about the first-party components that schema 1 carries only implicitly.
 # Item `name`s follow the platform naming rule: "DisplayXR" is the platform (the
@@ -1534,7 +1676,23 @@ def v2_asset(win, uninstall=None):
     return asset
 
 
-def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
+def v2_linux_asset(lin):
+    """A linux_block -> schema-2 asset: the .deb, its detached Ed25519 signature by the
+    key the block verified, installed with apt, its version read from dpkg."""
+    return {
+        "version": lin["version"],
+        "file": lin["file"],
+        "size": lin["size"],
+        "sha256": lin["sha256"],
+        "urls": list(lin["urls"]),
+        "signature": {"kind": "ed25519", "key_id": lin["key_id"]},
+        "installer": {"kind": "deb", "scope": "machine", "elevation": "required"},
+        "installed": {"kind": "dpkg", "package": lin["package"]},
+        "uninstall": {"kind": "package", "name": lin["package"]},
+    }
+
+
+def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, linux_signers=None):
     """Schema-2 catalog for the components of a schema-1 catalog, then `extra`
     (build_extra_components: the schema-2-only ones). Modifies neither.
 
@@ -1598,7 +1756,9 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
         if requires:
             item["requires"] = requires
         if "windows" in comp:
-            item["assets"] = {V2_PLATFORM_WINDOWS: v2_asset(comp["windows"], meta.get("uninstall"))}
+            item.setdefault("assets", {})[V2_PLATFORM_WINDOWS] = v2_asset(comp["windows"], meta.get("uninstall"))
+        if "linux" in comp:
+            item.setdefault("assets", {})[V2_PLATFORM_LINUX] = v2_linux_asset(comp["linux"])
         if "detect" in comp:
             item["detect"] = [dict(r) for r in comp["detect"]]
         if "license" in meta:
@@ -1609,6 +1769,15 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             item["recommended"] = True
         items.append(item)
 
+    signers = {
+        V2_PLATFORM_WINDOWS: [
+            {"kind": "authenticode", "subject_cn": cn}
+            for cn in v1.get("signers", {}).get("windows", [])
+        ],
+    }
+    linux_signers = SIGNERS_LINUX if linux_signers is None else linux_signers
+    if linux_signers:
+        signers[V2_PLATFORM_LINUX] = [dict(s) for s in linux_signers]
     return {
         "schema": 2,
         "serial": v1["serial"],
@@ -1620,12 +1789,7 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None):
             V2_PUBLISHER: {
                 "name": "DisplayXR",
                 "url": "https://displayxr.org",
-                "signers": {
-                    V2_PLATFORM_WINDOWS: [
-                        {"kind": "authenticode", "subject_cn": cn}
-                        for cn in v1.get("signers", {}).get("windows", [])
-                    ],
-                },
+                "signers": signers,
             },
         },
         "items": items,
@@ -1786,6 +1950,23 @@ def _also_provides_problems(where, item):
     return out
 
 
+def _linux_asset_problems(where, asset):
+    """A Linux asset is what the Linux engine runs: a .deb, signed with ed25519, its
+    version read from dpkg, removed as a package."""
+    out = []
+    if (asset.get("signature") or {}).get("kind") != "ed25519":
+        out.append(f"{where}: a Linux asset is signed with ed25519 (a detached .sig)")
+    if (asset.get("installer") or {}).get("kind") != "deb":
+        out.append(f"{where}: installer.kind must be deb")
+    inst = asset.get("installed") or {}
+    if inst.get("kind") != "dpkg" or not DEB_PACKAGE_RE.match(str(inst.get("package", ""))):
+        out.append(f"{where}: installed must be {{kind: dpkg, package: <Debian package name>}}")
+    un = asset.get("uninstall")
+    if un is not None and (un.get("kind") != "package" or not DEB_PACKAGE_RE.match(str(un.get("name", "")))):
+        out.append(f"{where}: uninstall must be {{kind: package, name: <Debian package name>}}")
+    return out
+
+
 def validate_v2(cat, forbidden_sha256=None):
     """Structural problems of a schema-2 catalog, as strings. Empty list = valid.
 
@@ -1800,6 +1981,11 @@ def validate_v2(cat, forbidden_sha256=None):
     items = cat.get("items")
     if not isinstance(items, list):
         return ["items is not an array"]
+    for pid, pub in publishers.items():
+        for platform, lst in ((pub or {}).get("signers") or {}).items():
+            for i, entry in enumerate(lst or []):
+                if isinstance(entry, dict) and entry.get("kind") == "ed25519":
+                    problems += ed25519_signer_problems(entry, f"publisher {pid!r} {platform} signer[{i}]")
     seen = set()
     for item in items:
         iid = item.get("id")
@@ -1879,6 +2065,16 @@ def validate_v2(cat, forbidden_sha256=None):
                     a.get("subject_cn") for a in allowed if a.get("kind") == "authenticode"]:
                 problems.append(f"{awhere}: signer {sig.get('signer')!r} is not one of the "
                                 f"publisher's {platform} signers")
+            elif sig.get("kind") == "ed25519":
+                # The key_id picks the entry; the entry's own check (above) proved it is its key's id.
+                match = [a for a in allowed if a.get("kind") == "ed25519" and a.get("key_id") == sig.get("key_id")]
+                if not match:
+                    problems.append(f"{awhere}: ed25519 key {sig.get('key_id')!r} is not one of the "
+                                    f"publisher's {platform} signers")
+            elif sig.get("kind") != "authenticode":
+                problems.append(f"{awhere}: unknown signature kind {sig.get('kind')!r}")
+            if platform == V2_PLATFORM_LINUX:
+                problems += _linux_asset_problems(awhere, asset)
     return problems
 
 
@@ -2000,6 +2196,7 @@ def cmd_verify(args):
         problems.append(f"schema {cat.get('schema')} is not 1 or 2")
     if cat.get("schema") == 2:
         problems.extend(validate_v2(cat, pack_hashes(getattr(args, "pack", None))))
+        problems.extend(verify_linux_assets(cat, getattr(args, "assets", None)))
     exp = datetime.datetime.strptime(cat.get("expires", ""), "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=datetime.timezone.utc)
     if exp <= datetime.datetime.now(datetime.timezone.utc):
@@ -2018,6 +2215,39 @@ def cmd_verify(args):
         return 1
     print(f"OK: signature valid (key id {kid}), serial {cat['serial']}, expires {cat['expires']}")
     return 0
+
+
+def verify_linux_assets(cat, assets_dir):
+    """`verify --assets DIR`: every Linux asset whose file and `<file>.sig` are in DIR is
+    checked as the engine checks it: size, sha256, and the detached signature under the
+    publisher key its `signature.key_id` names. Without DIR the structural rules of
+    validate_v2 are all there is (the files are not fetched here)."""
+    if not assets_dir:
+        return []
+    problems = []
+    for item in cat.get("items", []):
+        asset = item.get("assets", {}).get(V2_PLATFORM_LINUX)
+        if not asset or "listing" in asset:
+            continue
+        where = f"item {item.get('id')!r} {V2_PLATFORM_LINUX}"
+        path = os.path.join(assets_dir, asset.get("file", ""))
+        if not (os.path.isfile(path) and os.path.isfile(path + ".sig")):
+            info(f"{where}: {asset.get('file')} or its .sig not in {assets_dir}; signature not checked")
+            continue
+        size, sha = hash_file(path)
+        if size != asset.get("size") or sha != asset.get("sha256"):
+            problems.append(f"{where}: {asset.get('file')} is not the catalog's bytes (size/sha256)")
+            continue
+        pub = cat.get("publishers", {}).get(item.get("publisher"), {})
+        named = [s for s in pub.get("signers", {}).get(V2_PLATFORM_LINUX, [])
+                 if s.get("key_id") == (asset.get("signature") or {}).get("key_id")]
+        with open(path + ".sig", "r", encoding="ascii", errors="replace") as f:
+            sig_text = f.read(4096)
+        if not named or verify_detached(path, sig_text, named) is None:
+            problems.append(f"{where}: the detached signature does not verify under the key the asset names")
+        else:
+            info(f"{where}: detached signature verified (key {named[0]['key_id']})")
+    return problems
 
 
 def pending_components(catalog):
@@ -2098,6 +2328,9 @@ def main():
     v = sub.add_parser("verify", help="check a catalog's signature and basic invariants")
     v.add_argument("catalog", help="path to stable.json")
     v.add_argument("--sig", help="signature path (default <catalog>.sig)")
+    v.add_argument("--assets", metavar="DIR",
+                   help="a directory holding Linux assets and their .sig files: check each one found as "
+                        "dxr-get does (size, sha256, detached Ed25519 signature)")
     v.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",
                    help="a model pack manifest (or a directory of *.models.json): refuse an asset that "
                         "hashes to one of its files or build sources (§5.6.6); repeatable")

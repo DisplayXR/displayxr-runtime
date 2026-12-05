@@ -26,10 +26,14 @@
 #include "catch_amalgamated.hpp"
 
 #include "get_core.h"
+#include "get_sig.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -60,6 +64,7 @@ struct Machine
 	std::vector<dxr_usb_id> usb;
 	std::map<std::string, dxr_receipt> receipts;
 	std::map<std::string, uint64_t> cached; // sha256 -> bytes in the download cache
+	std::map<std::string, std::string> pkgs; // dpkg: installed package -> version
 
 	// --assume-runtime / --assume-abi, as dxr-get's command line sets them.
 	const char *assume_runtime = nullptr;
@@ -122,6 +127,15 @@ struct Machine
 				return false;
 			}
 			*out = it->second;
+			return true;
+		};
+		e.pkg_version = [](void *u, const char *pkg, char *out, size_t n) {
+			auto &m = static_cast<Machine *>(u)->pkgs;
+			auto it = m.find(pkg);
+			if (it == m.end()) {
+				return false;
+			}
+			snprintf(out, n, "%s", it->second.c_str());
 			return true;
 		};
 		e.cached_bytes = [](void *u, const char *sha, const char *, uint64_t) -> uint64_t {
@@ -2251,4 +2265,488 @@ TEST_CASE("dxr-get: the switches that weaken verification exist in a test-root-k
 	    dxr_dev_switches_resolve(true, true, false, false, &sw, why, sizeof(why), ignored, sizeof(ignored)));
 	CHECK(std::string(why) == "--no-verify-catalog needs DXR_GET_DEV=1");
 	CHECK_FALSE(sw.no_verify_catalog);
+}
+
+/*
+ * ADR-064 step 5: the Linux engine's decisions. The platform is switched for
+ * these cases only (dxr_set_platform); the Windows cases above run as the
+ * Windows engine.
+ */
+
+namespace {
+
+struct LinuxPlatform
+{
+	LinuxPlatform()
+	{
+		dxr_set_platform(DXR_PLATFORM_LINUX);
+	}
+	~LinuxPlatform()
+	{
+		dxr_set_platform(nullptr);
+		dxr_core_allow_file_urls(false);
+	}
+};
+
+std::string
+b64(const uint8_t *p, size_t n)
+{
+	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string o;
+	for (size_t i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)p[i] << 16;
+		if (i + 1 < n) {
+			v |= (uint32_t)p[i + 1] << 8;
+		}
+		if (i + 2 < n) {
+			v |= p[i + 2];
+		}
+		o += t[(v >> 18) & 63];
+		o += t[(v >> 12) & 63];
+		o += i + 1 < n ? t[(v >> 6) & 63] : '=';
+		o += i + 2 < n ? t[v & 63] : '=';
+	}
+	return o;
+}
+
+//! A throwaway Ed25519 key made from a fixed seed, for these cases only.
+struct TestKey
+{
+	uint8_t sk[64];
+	uint8_t pk[32];
+	std::string id;
+	explicit TestKey(uint8_t fill)
+	{
+		uint8_t seed[32];
+		memset(seed, fill, sizeof(seed));
+		crypto_ed25519_key_pair(sk, pk, seed);
+		char kid[9];
+		dxr_ed25519_key_id(pk, kid);
+		id = kid;
+	}
+	std::string
+	pub_b64() const
+	{
+		return b64(pk, 32);
+	}
+	std::string
+	sign(const std::string &data) const
+	{
+		uint8_t sig[64];
+		crypto_ed25519_sign(sig, sk, (const uint8_t *)data.data(), data.size());
+		return b64(sig, 64) + "\n";
+	}
+	std::string
+	signer(const char *key_id = nullptr) const
+	{
+		return std::string(R"({ "kind": "ed25519", "key_id": ")") + (key_id ? key_id : id.c_str()) +
+		       R"(", "public_key": ")" + pub_b64() + R"(" })";
+	}
+};
+
+//! A schema-2 catalog with one first-party Linux item whose asset names @p asset_key, and two publishers.
+std::string
+linux_catalog(const std::string &first_party_signers,
+              const std::string &other_signers,
+              const char *asset_key_id,
+              const char *sha = "8888888888888888888888888888888888888888888888888888888888888888",
+              const char *extra_asset = "")
+{
+	return std::string(R"({
+ "schema": 2, "serial": 200, "generated": "2026-11-10T00:00:00Z", "expires": "2026-12-10T00:00:00Z",
+ "channel": "stable",
+ "publishers": {
+  "displayxr": { "name": "DisplayXR", "signers": {
+    "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ],
+    "linux-x86_64": [ )") +
+	       first_party_signers + R"( ] } },
+  "acme": { "name": "Acme", "signers": { "linux-x86_64": [ )" +
+	       other_signers + R"( ] } }
+ },
+ "items": [
+  { "id": "open-conversion-model-builder", "class": "model_builder", "registered_id": "open-model-builder",
+    "name": "DXR Model Builder", "publisher": "displayxr", "version": "1.2.0", "research": true,
+    "assets": {
+     "windows-x64": { "version": "1.2.0", "file": "DisplayXRModelBuilderSetup-1.2.0.exe", "size": 100,
+      "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "urls": ["https://example.invalid/mb.exe"], "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version" } },
+     "linux-x86_64": { "version": "1.2.0", "file": "displayxr-model-builder_1.2.0_amd64.deb", "size": 100,
+      "sha256": ")" +
+	       sha + R"(",
+      "urls": ["https://example.invalid/displayxr-model-builder_1.2.0_amd64.deb"],
+      "signature": { "kind": "ed25519", "key_id": ")" +
+	       asset_key_id + R"(" },
+      "installer": { "kind": "deb", "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "dpkg", "package": "displayxr-model-builder" },
+      "uninstall": { "kind": "package", "name": "displayxr-model-builder" } )" +
+	       extra_asset + R"( } } }
+ ]
+})";
+}
+
+const char *
+jstr_of(const cJSON *o, const char *k)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+	return cJSON_IsString(v) ? v->valuestring : "";
+}
+
+//! The model builder's asset for the platform the engine is set to.
+const cJSON *
+linux_asset(Cat &cat)
+{
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	return dxr_item_asset(it);
+}
+
+//! A file in a fresh temporary directory, removed with it.
+struct TempFile
+{
+	std::filesystem::path dir, path;
+	explicit TempFile(const std::string &data, const char *name = "pkg.deb")
+	{
+		static int n = 0;
+		dir = std::filesystem::temp_directory_path() /
+		      ("dxr-get-test-" + std::to_string((long long)NOW) + "-" + std::to_string(n++));
+		std::filesystem::create_directories(dir);
+		path = dir / name;
+		std::ofstream(path, std::ios::binary) << data;
+	}
+	~TempFile()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+};
+
+int
+verify(Cat &cat, const TempFile &f, const char *sig, std::string *why = nullptr)
+{
+	char reason[256] = {0};
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	int r = dxr_asset_verify_detached(&cat.c, it, dxr_item_asset(it), f.path.string().c_str(), sig, reason,
+	                                  sizeof(reason));
+	if (why != nullptr) {
+		*why = reason;
+	}
+	return r;
+}
+
+} // namespace
+
+TEST_CASE("linux: the engine reads its own platform's asset, a deb, and a dpkg version", "[get][linux]")
+{
+	TestKey k(1);
+	{
+		// The Windows engine sees the same item through its Windows asset.
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		CHECK(std::string(jstr_of(linux_asset(cat), "file")) == "DisplayXRModelBuilderSetup-1.2.0.exe");
+	}
+	LinuxPlatform lp;
+	Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	const cJSON *a = linux_asset(cat);
+	REQUIRE(a != nullptr);
+	CHECK(std::string(jstr_of(a, "file")) == "displayxr-model-builder_1.2.0_amd64.deb");
+	char why[256], path[256];
+	CHECK(dxr_asset_check(&cat.c, it, a, nullptr, why, sizeof(why)) == DXR_GET_OK);
+	REQUIRE(dxr_installed_path(it, path, sizeof(path)));
+	CHECK(std::string(path) == "dpkg:displayxr-model-builder");
+
+	Machine m;
+	dxr_plan p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	REQUIRE(p.n == 1);
+	CHECK(p.steps[0].state == DXR_ST_MISSING);
+	CHECK(p.gate == DXR_GET_OK);
+	m.pkgs["displayxr-model-builder"] = "1.2.0";
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	CHECK(p.steps[0].state == DXR_ST_OK);
+	CHECK(std::string(p.steps[0].installed) == "1.2.0");
+	m.pkgs["displayxr-model-builder"] = "1.1.0";
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	CHECK(p.steps[0].state == DXR_ST_TOO_OLD);
+
+	// A registry rule never reads on Linux, and the runtime's version is its .deb's.
+	char v[64];
+	dxr_env e = m.env();
+	m.sz["HKLM\\Software\\DisplayXR\\Runtime\\Version"] = "2.70.0";
+	CHECK_FALSE(dxr_version_read(&e, "dpkg:displayxr-runtime", v, sizeof(v)));
+	m.pkgs["displayxr-runtime"] = "2.73.0";
+	REQUIRE(dxr_version_read(&e, "dpkg:displayxr-runtime", v, sizeof(v)));
+	CHECK(std::string(v) == "2.73.0");
+	CHECK_FALSE(dxr_version_read(&e, "dpkg:Bad Name", v, sizeof(v)));
+}
+
+TEST_CASE("linux: installer kind, signature kind and URL scheme", "[get][linux]")
+{
+	LinuxPlatform lp;
+	TestKey k(1);
+	char why[256];
+	{
+		// An exe is a Windows installer: not fetchable here.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		body.replace(body.find(R"("kind": "deb")"), 13, R"("kind": "exe")");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		CHECK(std::string(why).find("installer kind \"exe\"") != std::string::npos);
+	}
+	{
+		// Authenticode means nothing on Linux.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = R"("signature": { "kind": "ed25519", "key_id": ")" + k.id + R"(" })";
+		body.replace(body.find(from), from.size(),
+		             R"("signature": { "kind": "authenticode", "signer": "Leia, Inc." })");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) == DXR_GET_VERIFY);
+		CHECK(std::string(why).find("unknown signature kind \"authenticode\"") != std::string::npos);
+	}
+	{
+		// No signature at all: never installable (the plan's not_fetchable, as on Windows).
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = R"("signature": { "kind": "ed25519", "key_id": ")" + k.id + R"(" },)";
+		body.erase(body.find(from), from.size());
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		CHECK(std::string(why).find("not signed") != std::string::npos);
+	}
+	{
+		// file:/// only in a test-root-key build.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = "https://example.invalid/displayxr-model-builder_1.2.0_amd64.deb";
+		body.replace(body.find(from), from.size(), "file:///tmp/displayxr-model-builder_1.2.0_amd64.deb");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		dxr_core_allow_file_urls(true);
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) == DXR_GET_OK);
+	}
+}
+
+TEST_CASE("linux: the detached Ed25519 signature of an asset", "[get][linux][trust]")
+{
+	LinuxPlatform lp;
+	const std::string pkg = "!<arch>\ndebian-binary   a fake package body, any bytes will do\n";
+	TestKey k(1), other(2), acme(3);
+	TempFile f(pkg);
+	std::string why;
+
+	SECTION("good")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, k.sign(pkg).c_str(), &why) == DXR_GET_OK);
+		CHECK(why == "signed with key " + k.id);
+	}
+	SECTION("tampered asset")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		TempFile bad(pkg + "x");
+		CHECK(verify(cat, bad, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("does not verify") != std::string::npos);
+	}
+	SECTION("tampered signature")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		std::string sig = k.sign(pkg);
+		sig[10] = sig[10] == 'A' ? 'B' : 'A';
+		CHECK(verify(cat, f, sig.c_str(), &why) == DXR_GET_VERIFY);
+		// Not a signature at all, or one with something after it.
+		CHECK(verify(cat, f, "not base64 !!", &why) == DXR_GET_VERIFY);
+		CHECK(verify(cat, f, (k.sign(pkg) + "AAAA").c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("64-byte") != std::string::npos);
+	}
+	SECTION("wrong key: signed by a key the catalog does not name for it")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, other.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+	}
+	SECTION("missing signature")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, nullptr, &why) == DXR_GET_VERIFY);
+		CHECK(why.find("no detached signature was published") != std::string::npos);
+	}
+	SECTION("key_id is a label: one that is not its public key's id is refused")
+	{
+		// The publisher entry claims k's id for other's public key: picked by the
+		// label, refused because the recomputed id differs.
+		Cat cat(linux_catalog(other.signer(k.id.c_str()), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, other.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("public key whose id is " + other.id) != std::string::npos);
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		char r[256];
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, r, sizeof(r)) == DXR_GET_VERIFY);
+	}
+	SECTION("a key delegated to another publisher cannot vouch for this one")
+	{
+		Cat cat(linux_catalog(k.signer(), acme.signer(), acme.id.c_str()).c_str());
+		CHECK(verify(cat, f, acme.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("not delegated to publisher \"displayxr\"") != std::string::npos);
+		// No signer listed for the platform at all: the same refusal.
+		Cat none(linux_catalog("", "", k.id.c_str()).c_str());
+		CHECK(verify(none, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+	}
+	SECTION("rotation: two listed keys are valid at once, each for what it signed")
+	{
+		const std::string both = k.signer() + ", " + other.signer();
+		Cat old_key(linux_catalog(both, "", k.id.c_str()).c_str());
+		CHECK(verify(old_key, f, k.sign(pkg).c_str()) == DXR_GET_OK);
+		Cat new_key(linux_catalog(both, "", other.id.c_str()).c_str());
+		CHECK(verify(new_key, f, other.sign(pkg).c_str()) == DXR_GET_OK);
+		// The asset names the key that must have signed it, not "any listed key".
+		CHECK(verify(old_key, f, other.sign(pkg).c_str()) == DXR_GET_VERIFY);
+	}
+	SECTION("a malformed key id or public key")
+	{
+		Cat bad_id(linux_catalog(k.signer(), "", "XYZ").c_str());
+		CHECK(verify(bad_id, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		const std::string broken =
+		    R"({ "kind": "ed25519", "key_id": ")" + k.id + R"(", "public_key": "AAAA" })";
+		Cat bad_pub(linux_catalog(broken, "", k.id.c_str()).c_str());
+		CHECK(verify(bad_pub, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("no valid public_key") != std::string::npos);
+	}
+}
+
+TEST_CASE("linux: the streamed check equals the one-shot check", "[get][linux][trust]")
+{
+	TestKey k(7);
+	std::string msg(300000, '\0');
+	for (size_t i = 0; i < msg.size(); i++) {
+		msg[i] = (char)(i * 31 + 7);
+	}
+	uint8_t sig[64];
+	crypto_ed25519_sign(sig, k.sk, (const uint8_t *)msg.data(), msg.size());
+	REQUIRE(crypto_ed25519_check(sig, k.pk, (const uint8_t *)msg.data(), msg.size()) == 0);
+	dxr_ed25519_stream s;
+	dxr_ed25519_stream_init(&s, sig, k.pk);
+	for (size_t off = 0; off < msg.size(); off += 4097) {
+		dxr_ed25519_stream_update(&s, msg.data() + off, std::min<size_t>(4097, msg.size() - off));
+	}
+	CHECK(dxr_ed25519_stream_ok(&s));
+	dxr_ed25519_stream_init(&s, sig, k.pk);
+	dxr_ed25519_stream_update(&s, msg.data(), msg.size() - 1);
+	CHECK_FALSE(dxr_ed25519_stream_ok(&s));
+	// The key id is the first 8 hex digits of SHA-256(public key): an all-zero key's is known.
+	uint8_t zero[32] = {0};
+	char kid[9];
+	dxr_ed25519_key_id(zero, kid);
+	CHECK(std::string(kid) == "66687aad");
+}
+
+TEST_CASE("linux: dpkg status database", "[get][linux]")
+{
+	const char *status =
+	    "Package: libfoo\nStatus: install ok installed\nVersion: 1.0\n\n"
+	    "Package: displayxr-model-builder\nStatus: deinstall ok config-files\nVersion: 1.0.0\n\n"
+	    "Package: displayxr-runtime\nStatus: install ok installed\nPriority: optional\n"
+	    "Description: a runtime\n multi-line\n Version: 9.9.9\nVersion: 1:2.73.0-1ubuntu1\n\n"
+	    "Package: last-no-newline\nVersion: 3.4.5\nStatus: install ok installed";
+	char v[64];
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "displayxr-runtime", v, sizeof(v)));
+	CHECK(std::string(v) == "2.73.0-1ubuntu1"); // epoch dropped; continuation line ignored
+	CHECK(dxr_vercmp(v, "2.73.0") == 0);
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "libfoo", v, sizeof(v)));
+	CHECK(std::string(v) == "1.0");
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "displayxr-model-builder", v, sizeof(v)));
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "last-no-newline", v, sizeof(v)));
+	CHECK(std::string(v) == "3.4.5");
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "libfo", v, sizeof(v)));
+	const char *crlf = "Package: x1\r\nStatus: install ok installed\r\nVersion: 0.1\r\n\r\n";
+	REQUIRE(dxr_dpkg_status_version(crlf, strlen(crlf), "x1", v, sizeof(v)));
+	CHECK(std::string(v) == "0.1");
+
+	CHECK(dxr_deb_package_ok("displayxr-model-builder"));
+	CHECK(dxr_deb_package_ok("libstdc++6"));
+	CHECK_FALSE(dxr_deb_package_ok("Upper"));
+	CHECK_FALSE(dxr_deb_package_ok("-dash"));
+	CHECK_FALSE(dxr_deb_package_ok("a b"));
+	CHECK_FALSE(dxr_deb_package_ok("x;rm"));
+	CHECK_FALSE(dxr_deb_package_ok("a"));
+}
+
+TEST_CASE("linux: receipt document, uninstall rule and list --installed", "[get][linux]")
+{
+	LinuxPlatform lp;
+	dxr_receipt r = {};
+	snprintf(r.id, sizeof(r.id), "open-conversion-model-builder");
+	snprintf(r.name, sizeof(r.name), "DXR Model Builder");
+	snprintf(r.item_class, sizeof(r.item_class), "model_builder");
+	snprintf(r.publisher, sizeof(r.publisher), "displayxr");
+	snprintf(r.version, sizeof(r.version), "1.2.0");
+	snprintf(r.uninstall, sizeof(r.uninstall), "apt-get remove -y displayxr-model-builder");
+	snprintf(r.version_path, sizeof(r.version_path), "dpkg:displayxr-model-builder");
+	char *json = dxr_receipt_to_json(&r);
+	REQUIRE(json != nullptr);
+	CHECK(std::string(json).find("\"UninstallCommand\"") != std::string::npos);
+	dxr_receipt back;
+	REQUIRE(dxr_receipt_from_json(json, strlen(json), r.id, &back));
+	CHECK(std::string(back.version_path) == r.version_path);
+	CHECK(std::string(back.uninstall) == r.uninstall);
+	CHECK(std::string(back.id) == r.id);
+	cJSON_free(json);
+	CHECK_FALSE(dxr_receipt_from_json("{\"Name\":\"x\"}", 12, "x", &back)); // no Version
+	CHECK_FALSE(dxr_receipt_from_json("[1]", 3, "x", &back));
+
+	// The uninstall command is derived from the rule and taken back only in that exact form.
+	TestKey k(1);
+	Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+	char cmd[256], pkg[128];
+	REQUIRE(dxr_package_uninstall_command(linux_asset(cat), cmd, sizeof(cmd)));
+	CHECK(std::string(cmd) == "apt-get remove -y displayxr-model-builder");
+	REQUIRE(dxr_package_of_uninstall_command(cmd, pkg, sizeof(pkg)));
+	CHECK(std::string(pkg) == "displayxr-model-builder");
+	CHECK_FALSE(dxr_package_of_uninstall_command("apt-get remove -y foo; rm -rf /", pkg, sizeof(pkg)));
+	CHECK_FALSE(dxr_package_of_uninstall_command("apt-get purge -y foo", pkg, sizeof(pkg)));
+	CHECK_FALSE(dxr_package_of_uninstall_command("C:\\uninst.exe /S", pkg, sizeof(pkg)));
+
+	// list --installed reads the version where the receipt says: dpkg.
+	Machine m;
+	dxr_env e = m.env();
+	cJSON *arr = dxr_list_receipts(&e, &r, 1);
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 0), "installed")));
+	cJSON_Delete(arr);
+	m.pkgs["displayxr-model-builder"] = "1.2.0";
+	arr = dxr_list_receipts(&e, &r, 1);
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 0), "installed")->valuestring) == "1.2.0");
+	cJSON_Delete(arr);
+
+	// Without a receipt, the message names the package manager, not Windows Settings.
+	const char *result = nullptr;
+	char detail[700];
+	CHECK(dxr_uninstall_check(nullptr, nullptr, 0, true, &result, detail, sizeof(detail)) == DXR_GET_NOT_INSTALLED);
+	CHECK(std::string(detail).find("apt remove") != std::string::npos);
+}
+
+TEST_CASE("linux: file_exists takes the path shape of its own platform", "[get][linux]")
+{
+	Machine m;
+	m.files.insert("/opt/immersity/neurd-runtime");
+	m.files.insert("C:\\Windows\\System32\\kernel32.dll");
+	const char *rules_json = R"([{ "kind": "file_exists", "path": "/opt/immersity/neurd-runtime" }])";
+	const char *win_json = R"([{ "kind": "file_exists", "path": "C:\\Windows\\System32\\kernel32.dll" }])";
+	const char *dots_json = R"([{ "kind": "file_exists", "path": "/opt/../opt/immersity/neurd-runtime" }])";
+	cJSON *posix = cJSON_Parse(rules_json), *win = cJSON_Parse(win_json), *dots = cJSON_Parse(dots_json);
+	char why[256];
+	dxr_env e = m.env();
+	CHECK_FALSE(dxr_detect_rules(posix, &e, false, why, sizeof(why))); // the Windows engine
+	CHECK(dxr_detect_rules(win, &e, false, why, sizeof(why)));
+	{
+		LinuxPlatform lp;
+		CHECK(dxr_detect_rules(posix, &e, false, why, sizeof(why)));
+		CHECK_FALSE(dxr_detect_rules(win, &e, false, why, sizeof(why)));
+		CHECK_FALSE(dxr_detect_rules(dots, &e, false, why, sizeof(why)));
+	}
+	cJSON_Delete(posix);
+	cJSON_Delete(win);
+	cJSON_Delete(dots);
 }

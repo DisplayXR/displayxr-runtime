@@ -183,5 +183,51 @@ class CommandLine(unittest.TestCase):
                 Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(sig, data + b" ")
 
 
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class LinuxFixture(unittest.TestCase):
+    """build-linux: the cases of the Linux recipe in dxr-get.md, on a stand-in package."""
+
+    def test_build_linux(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keys = os.path.join(tmp, "keys")
+            for name in ("test-root", "asset"):
+                subprocess.run([sys.executable, SCRIPT, "keygen", "--out", keys, "--name", name], check=True,
+                               capture_output=True)
+            deb = os.path.join(tmp, "displayxr-model-builder_1.2.0_amd64.deb")
+            with open(deb, "wb") as f:
+                f.write(b"!<arch>\n" + bytes(range(256)) * 4)
+            out = os.path.join(tmp, "fx")
+            subprocess.run([sys.executable, SCRIPT, "build-linux", "--key", os.path.join(keys, "test-root.seed"),
+                            "--asset-key", os.path.join(keys, "asset.seed"), "--deb", deb, "--out", out],
+                           check=True, capture_output=True)
+            cat = json.loads(slurp(os.path.join(out, "stable.json")))
+            self.assertEqual(make_test_catalog.expected_linux_problems(cat), [])
+            items = {i["id"]: i for i in cat["items"]}
+            self.assertEqual(set(items), {"open-conversion-model-builder", "fixture.linux-tampered",
+                                          "fixture.linux-unsigned", "fixture.linux-other-key"})
+            signer = cat["publishers"]["displayxr"]["signers"]["linux-x86_64"][0]
+            self.assertEqual(gen_catalog.ed25519_signer_problems(signer), [])
+            name = os.path.basename(deb)
+            good = os.path.join(out, "good", name)
+            tampered = os.path.join(out, "tampered", name)
+            with open(good + ".sig") as f:
+                sig = f.read()
+            self.assertEqual(gen_catalog.verify_detached(good, sig, [signer]), signer["key_id"])
+            # The tampered copy: same size, other hash (the catalog's), the original's signature.
+            self.assertEqual(os.path.getsize(tampered), os.path.getsize(good))
+            self.assertEqual(items["fixture.linux-tampered"]["assets"]["linux-x86_64"]["sha256"],
+                             gen_catalog.hash_file(tampered)[1])
+            self.assertIsNone(gen_catalog.verify_detached(tampered, sig, [signer]))
+            self.assertFalse(os.path.exists(os.path.join(out, "unsigned", name + ".sig")))
+            # The other-key item names a key the first-party publisher does not list.
+            other = items["fixture.linux-other-key"]["assets"]["linux-x86_64"]["signature"]["key_id"]
+            self.assertNotEqual(other, signer["key_id"])
+            self.assertEqual(cat["publishers"]["fixture-other"]["signers"]["linux-x86_64"][0]["key_id"], other)
+            # Every URL is a local file under the output directory.
+            for i in items.values():
+                for u in i["assets"]["linux-x86_64"]["urls"]:
+                    self.assertTrue(u.startswith("file://" + out))
+
+
 if __name__ == "__main__":
     unittest.main()
