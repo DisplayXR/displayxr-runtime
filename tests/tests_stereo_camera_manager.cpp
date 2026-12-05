@@ -4859,3 +4859,214 @@ TEST_CASE("spec v9: the GPU-delivery-off summary counts the streams already dest
 	scm_destroy(f);
 	CHECK(scm_gpu_buffer_refs() == 0);
 }
+
+
+/*
+ *
+ * Frame motion (xrt_plugin_iface::stereo_camera_get_frame_motion): the v8 fake
+ * reports, for every frame, an inter-eye gap and the late eye's rotation over
+ * it; its frames are a horizontal ramp (value = 0.75 x, both eyes alike) on an
+ * ideal calibration (identity rotation, the service rectifies it to an identity
+ * map), so a horizontal shift of one eye's RECTIFIED picture by d pixels reads
+ * as a level step of 0.75 d between the eyes. Frame content decides every
+ * check; the pump's timeout is only an upper bound, never a rate.
+ *
+ */
+
+namespace {
+
+constexpr double k_motion_pi = 3.14159265358979323846;
+
+//! A frame-motion report: yaw (rotation about +y) by @p theta, @p late_eye late by @p gap_ns.
+xrt_plugin_stereo_camera_frame_motion
+motion_yaw(double theta, uint32_t late_eye, int64_t gap_ns)
+{
+	xrt_plugin_stereo_camera_frame_motion mo;
+	std::memset(&mo, 0, sizeof(mo));
+	mo.struct_size = (uint32_t)sizeof(mo);
+	mo.flags = XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED | XRT_PLUGIN_STEREO_CAMERA_MOTION_ROTATION_VALID;
+	mo.gap_ns = gap_ns;
+	mo.late_eye = late_eye;
+	mo.late_eye_rotation[1] = (float)std::sin(theta / 2.0);
+	mo.late_eye_rotation[3] = (float)std::cos(theta / 2.0);
+	return mo;
+}
+
+struct motion_read
+{
+	bool got = false;
+	double left_minus_right = 0.0;        //!< mean over the centre block, levels
+	double left_vs_ramp = 0.0;            //!< mean |left - 0.75 x| over the block, levels
+	uint64_t corrected = 0, rejected = 0; //!< the manager's frame-motion counters at that frame
+};
+
+/*!
+ * One RECTIFIED (or RAW) GRAY8 frame of the v8 fake's 320x240 default mode,
+ * through the manager, and its centre block measured.
+ */
+motion_read
+motion_frame(uint32_t output)
+{
+	motion_read out;
+	scm_v8_set_calib_options(true, false); // the service rectifies it
+	scm_v8_set_ramp(true);
+	scm_fixture *f = scm_create_v8_plugin();
+	scm_v8_set_calib_options(false, false);
+	REQUIRE(f != nullptr);
+	REQUIRE(scm_count(f) == 1);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_request req = {p.camera_id, output, XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+	REQUIRE(lay.width == 640);
+	REQUIRE(lay.height == 240);
+	u_stereo_camera_planes pl;
+	REQUIRE(u_stereo_camera_layout(XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8, lay.width, lay.height, &pl));
+
+	const int64_t t_end = os_monotonic_get_ns() + 3000ll * 1000 * 1000;
+	while (!out.got && os_monotonic_get_ns() < t_end) {
+		bool ready = false;
+		xrt_stereo_camera_frame_info fi;
+		const uint8_t *slot = nullptr;
+		REQUIRE(scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS);
+		if (!ready) {
+			os_nanosleep(5 * 1000 * 1000);
+			continue;
+		}
+		if (fi.output != output) {
+			continue;
+		}
+		// The centre block: rows 100..140, columns cx +- 10 of each eye.
+		const uint8_t *y = slot + pl.offset[0];
+		double diff = 0.0, ramp = 0.0;
+		size_t n = 0;
+		for (uint32_t r = 100; r <= 140; r++) {
+			for (uint32_t x = 150; x <= 170; x++) {
+				const double l = y[(size_t)r * pl.pitch[0] + x];
+				const double rr = y[(size_t)r * pl.pitch[0] + 320 + x];
+				diff += l - rr;
+				ramp += std::fabs(l - 0.75 * x);
+				n++;
+			}
+		}
+		out.left_minus_right = diff / (double)n;
+		out.left_vs_ramp = ramp / (double)n;
+		out.got = scm_frame_motion_counts(&out.corrected, &out.rejected);
+	}
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	scm_destroy(f);
+	scm_v8_set_ramp(false);
+	return out;
+}
+
+} // namespace
+
+TEST_CASE("frame motion: the late eye of a RECTIFIED frame is turned back by its reported rotation",
+          "[stereo_camera_manager][frame_motion]")
+{
+	// d = f tan(theta) = 8 px at the principal point (f = 200); over the centre
+	// block (+-10 px) the pinhole's tan makes it 8.01 px on average.
+	const double theta = std::atan(8.0 / 200.0);
+	const double d = 8.01;
+
+	SECTION("right eye late: the right picture moves +x, the left one is untouched")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		const motion_read m = motion_frame(XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+		REQUIRE(m.got);
+		CHECK(m.left_minus_right == Catch::Approx(0.75 * d).margin(0.3));
+		CHECK(m.left_vs_ramp < 0.5); // the early eye: the plain identity map
+		CHECK(m.corrected > 0);
+		CHECK(m.rejected == 0);
+		CHECK(scm_v8_motion_calls() > 0);
+	}
+	SECTION("left eye late (negative gap): the left picture moves +x")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 0, -8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		const motion_read m = motion_frame(XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+		REQUIRE(m.got);
+		CHECK(m.left_minus_right == Catch::Approx(-0.75 * d).margin(0.3));
+	}
+	SECTION("the opposite turn moves it the other way")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(-theta, 1, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		const motion_read m = motion_frame(XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+		REQUIRE(m.got);
+		CHECK(m.left_minus_right == Catch::Approx(-0.75 * d).margin(0.3));
+	}
+	SECTION("RAW frames are never corrected")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		const motion_read m = motion_frame(XRT_STEREO_CAMERA_OUTPUT_RAW);
+		REQUIRE(m.got);
+		CHECK(std::fabs(m.left_minus_right) < 0.3);
+		CHECK(m.corrected == 0);
+	}
+	scm_v8_set_motion(false, nullptr);
+}
+
+TEST_CASE("frame motion: no slot, nothing reported, refused input or the switch off = the plain rectification",
+          "[stereo_camera_manager][frame_motion]")
+{
+	const double theta = std::atan(8.0 / 200.0);
+	bool refused = false; // the manager counts it as rejected
+	SECTION("a plug-in without the slot")
+	{
+		scm_v8_set_motion(false, nullptr);
+	}
+	SECTION("the slot, no valid rotation")
+	{
+		xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 8 * 1000 * 1000);
+		mo.flags = XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED; // a gap, no rotation
+		scm_v8_set_motion(true, &mo);
+	}
+	SECTION("a rotation of 20 degrees over one gap is refused")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo =
+		    motion_yaw(20.0 * k_motion_pi / 180.0, 1, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		refused = true;
+	}
+	SECTION("a gap of 1 s is refused (never extrapolated)")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 1000ll * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		refused = true;
+	}
+	SECTION("a non-unit quaternion is refused")
+	{
+		xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 8 * 1000 * 1000);
+		mo.late_eye_rotation[3] *= 1.1f;
+		scm_v8_set_motion(true, &mo);
+		refused = true;
+	}
+	SECTION("late_eye against the gap's sign is refused")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 0, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		refused = true;
+	}
+	SECTION("the switch off")
+	{
+		const xrt_plugin_stereo_camera_frame_motion mo = motion_yaw(theta, 1, 8 * 1000 * 1000);
+		scm_v8_set_motion(true, &mo);
+		scm_set_frame_motion_switch(-1);
+	}
+	const motion_read m = motion_frame(XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+	scm_set_frame_motion_switch(0);
+	scm_v8_set_motion(false, nullptr);
+	REQUIRE(m.got);
+	CHECK(std::fabs(m.left_minus_right) < 0.3);
+	CHECK(m.left_vs_ramp < 0.5);
+	CHECK(m.corrected == 0);
+	CHECK((m.rejected > 0) == refused);
+}

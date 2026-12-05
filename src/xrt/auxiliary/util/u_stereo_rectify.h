@@ -138,6 +138,30 @@ u_stereo_rectify_map_point(
     const struct u_stereo_rectify_result *r, uint32_t eye, double u, double v, double *out_x, double *out_y);
 
 /*!
+ * @ref u_stereo_rectify_map_point for a RAW frame of eye @p eye captured at a
+ * different instant than the pair's reference ("frame motion"): the raw camera
+ * of that eye turned by @p early_from_late between the reference instant (the
+ * other eye's capture, "early") and its own capture ("late").
+ *
+ * @p early_from_late is a row-major 3x3 rotation in that eye's RAW camera
+ * frame (OpenCV axes: +x along the rows, +y down, +z forward) with
+ * d_early = M * d_late for the direction d of one static world point — the
+ * convention of xrt_plugin_stereo_camera_frame_motion::late_eye_rotation. The
+ * output pixel's raw ray (the camera at the early instant) is sampled where
+ * the late frame saw that direction, M^T * d_early. NULL = no motion: exactly
+ * u_stereo_rectify_map_point (bit-identical). A rotation about +y by theta
+ * moves the eye's picture by about +f tan(theta) pixels in x.
+ */
+bool
+u_stereo_rectify_map_point_motion(const struct u_stereo_rectify_result *r,
+                                  uint32_t eye,
+                                  double u,
+                                  double v,
+                                  const double early_from_late[9],
+                                  double *out_x,
+                                  double *out_y);
+
+/*!
  * The inverse of @ref u_stereo_rectify_map_point: the rectified (output) pixel
  * of eye @p eye where the RAW pixel (@p u, @p v) lands, correction included.
  * @return false when the ray points behind the rectified camera.
@@ -289,6 +313,43 @@ u_stereo_rectify_lut_grid_position(
 //! True when this build has the NEON kernels (arm64).
 bool
 u_stereo_rectify_have_neon(void);
+
+/*!
+ * Deep copy of a coarse-grid LUT (@p src->grid != 0). @p dst is overwritten
+ * (not finished first). @return false when @p src has no grid or on
+ * allocation failure (@p dst then holds nothing).
+ */
+bool
+u_stereo_rectify_lut_clone(struct u_stereo_rectify_lut *dst, const struct u_stereo_rectify_lut *src);
+
+/*!
+ * Frame motion, per frame: rebuild eye @p eye of the coarse-grid LUT @p lut
+ * (built for @p r) for a raw frame of that eye turned by @p early_from_late
+ * (see @ref u_stereo_rectify_map_point_motion; NULL = no motion). Only that
+ * eye's grid nodes (gw x gh map evaluations), its fast-run spans and its
+ * validity bits change; the other eye is untouched. Spans and validity are
+ * derived from the interpolated grid positions (the exact map is not
+ * evaluated per sample, so grid_max_err and valid are not updated): a sample
+ * is black when its grid position falls outside the raw image.
+ *
+ * @return false when @p lut has no grid, @p r does not match it, or a ray
+ *         leaves the representable range; the eye's contents are then
+ *         undefined — restore them with @ref u_stereo_rectify_lut_copy_eye.
+ */
+bool
+u_stereo_rectify_lut_set_eye_motion(struct u_stereo_rectify_lut *lut,
+                                    const struct u_stereo_rectify_result *r,
+                                    uint32_t eye,
+                                    const double early_from_late[9]);
+
+/*!
+ * Copy eye @p eye's grid nodes, spans and validity bits from @p src into
+ * @p dst (two grid LUTs of the same shape, e.g. a clone and its original):
+ * undoes @ref u_stereo_rectify_lut_set_eye_motion bit for bit.
+ * @return false when the shapes differ.
+ */
+bool
+u_stereo_rectify_lut_copy_eye(struct u_stereo_rectify_lut *dst, const struct u_stereo_rectify_lut *src, uint32_t eye);
 
 void
 u_stereo_rectify_lut_fini(struct u_stereo_rectify_lut *lut);

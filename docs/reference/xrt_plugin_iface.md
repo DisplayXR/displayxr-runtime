@@ -1316,6 +1316,37 @@ stops all writes into buffers handed out so far before the call returns. Rules: 
 §9c](../specs/extensions/XR_DXR_stereo_camera.md#9c-plug-in-contract-spec-v9-gpu-frames--in-xrt_pluginh).
 `tests_stereo_camera` pins the order and the descriptor layout (112 bytes on 64-bit).
 
+### Per-frame motion: `stereo_camera_get_frame_motion`
+
+One more after them, now the last member (appended per ADR-020, gated by `struct_size`, no API
+bump; `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION`):
+
+```c
+xrt_result_t (*stereo_camera_get_frame_motion)(cam, struct xrt_plugin_stereo_camera_frame_motion *out);
+```
+
+For a provider whose two lenses are not captured at the same instant. It reports, for the frame
+the last `wait_frame` returned (called on the camera thread after `WAIT_OK`, before
+`release_frame`, at most once per frame, in CPU and GPU delivery alike — the same identification
+as `stereo_camera_get_capture_result`), how far apart the eyes were captured and how the device
+turned in between. The runtime turns the late eye back in the frames it rectifies.
+
+| Field | Meaning |
+|---|---|
+| `flags` | `XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED` (per-lens capture stamps) or `_GAP_ESTIMATED`, plus `_ROTATION_VALID`. 0 = nothing known. |
+| `gap_ns` | Capture instant of the RIGHT eye minus the LEFT eye for this delivered pair, signed. |
+| `gap_sigma_ns` | One-sigma uncertainty of the gap; 0 = unknown. |
+| `late_eye` | 0 = left, 1 = right; agrees with the sign of `gap_ns`. |
+| `late_eye_rotation` | Unit quaternion x, y, z, w with `d_early = R · d_late`, in the late eye's raw camera frame (OpenCV: +x along the rows, +y down, +z forward; the frame its calibration describes). Identity when `ROTATION_VALID` is clear. |
+
+Rules: the call must not block (compute the values when the frame is paired, copy them out here);
+report no rotation rather than extrapolate past the sensor samples you have; the struct is 48
+bytes on every target (`tests_stereo_camera` pins it). The runtime applies its own limits on top
+(|gap| ≤ 1.5 frame periods, rotation ≤ 5°, unit quaternion) and corrects nothing for RAW streams
+or frames it hands out unrectified as hardware buffers. Kill switch:
+`DXR_STEREO_CAMERA_FRAME_MOTION=0` (Android `debug.dxr.scam_frame_motion`). Design and tests:
+[stereo camera roadmap, "Frame motion as built"](../roadmap/stereo-camera-source.md#frame-motion-as-built-per-frame-inter-eye-capture-gap).
+
 ## Aux surface — separate from the iface
 
 Logging, debug-variable tracking, frame metrics, Perfetto tracing, and unique-ID generation are **not** plumbed through this iface. Plug-ins reach them by linking the runtime DLL's import library (`DisplayXRClient.lib`) and getting `__declspec(dllimport)`'d symbols. See [ADR-019](../adr/ADR-019-vendor-plugin-aux-boundary.md) for the rationale.
