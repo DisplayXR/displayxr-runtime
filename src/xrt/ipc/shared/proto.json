@@ -336,6 +336,7 @@
 	},
 
 	"session_create": {
+		"record_failure": true,
 		"in": [
 			{"name": "xsi", "type": "struct xrt_session_info"},
 			{"name": "create_native_compositor", "type": "bool"}
@@ -632,6 +633,7 @@
 	},
 
 	"swapchain_create": {
+		"record_failure": true,
 		"in": [
 			{"name": "info", "type": "struct xrt_swapchain_create_info"}
 		],
@@ -660,6 +662,7 @@
 	"compositor_destroy_passthrough": {},
 
 	"swapchain_import": {
+		"record_failure": true,
 		"in": [
 			{"name": "info", "type": "struct xrt_swapchain_create_info"},
 			{"name": "args", "type": "struct ipc_arg_swapchain_from_native"}
@@ -739,6 +742,7 @@
 	},
 
 	"weave_bind_window": {
+		"record_failure": true,
 		"in": [
 			{"name": "hwnd", "type": "uint64_t"}
 		]
@@ -759,6 +763,7 @@
 	},
 
 	"weave_submit": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"}
 		],
@@ -809,6 +814,7 @@
 	},
 
 	"weave_get_output": {
+		"record_failure": true,
 		"out": [
 			{"name": "have_output", "type": "bool"},
 			{"name": "width", "type": "uint32_t"},
@@ -825,6 +831,7 @@
 	},
 
 	"weave_submit_dmabuf": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"},
 			{"name": "dmabuf", "type": "struct ipc_arg_weave_dmabuf"}
@@ -846,6 +853,7 @@
 	},
 
 	"weave_submit_sync": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"},
 			{"name": "want_release_fence", "type": "uint32_t"}
@@ -1867,6 +1875,15 @@
 			{"name": "snapped_x", "type": "int32_t"},
 			{"name": "snapped_y", "type": "int32_t"},
 			{"name": "never", "type": "bool"}
+		]
+	},
+
+	"system_get_recent_failure": {
+		"in": [
+			{"name": "index", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "row", "type": "struct xrt_status_failure"}
 		]
 	}
 }

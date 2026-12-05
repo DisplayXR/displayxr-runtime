@@ -302,6 +302,54 @@ service answered (or the version gate named it).
 is the vendor platform build a report needs. The other remedy strings still travel only with an
 `update_*` bit, and a row with `installed_version` but no bit is still no notice.
 
+### 3.6 Failures: a client's last error, the service's ring, the pre-connect log
+
+A client the service refused, or a weave call that failed, used to leave one WARN line in the
+service log and nothing in the snapshot, and a client that never reached the service (the version
+gate, an IPC connect failure) left nothing a user could see at all: a browser's GPU process has
+no window to show it in. Three additions, keys only (the schema stays 1):
+
+```jsonc
+"clients": [{ /* … */, "last_error": {          // null = none
+    "time_unix_ms": 1798761599000, "time": "2026-12-31T23:59:59Z",
+    "pid": 9120, "client_id": 3, "exe": "browser.exe",
+    "stage": "weave_bind_window", "code": "XRT_ERROR_NOT_AUTHORIZED", "result": -39,
+    "text": "denied: client class is APP, not PRESENT_OWNER", "repeat": 0 } }],
+"recent_failures": [ /* same row shape, newest first, ≤ 32, every client incl. gone ones */ ],
+"client_failures": {
+  "path": "C:\\Users\\u\\AppData\\Local\\DisplayXR\\client_failures.jsonl",
+  "entries": [ { "stage": "xrCreateInstance", "code": "tag_mismatch", "client_id": 0,
+                 "text": "client v2.74.1 refused by service v2.63.0 (versions must match)", … } ] }
+```
+
+- **Which calls record.** Those marked `"record_failure": true` in `proto.json`: `session_create`,
+  `swapchain_create`, `swapchain_import`, `weave_bind_window`, `weave_submit`,
+  `weave_submit_dmabuf`, `weave_submit_sync`, `weave_get_output`. The generated dispatch hands a
+  non-success result to `ipc_server_note_call_failure` (no handler changes needed to add a call);
+  a handler that knows *why* sets one line first with `ipc_server_set_failure_detail` (the
+  present-owner gate, the session-class refusals and the weave engine's refusal do). `code` is the
+  `xrt_result_t` name.
+- **Bounded.** The ring holds 32 rows; a failure identical to the newest row (same client, call,
+  result) only bumps its `repeat` and time, so a call that fails every frame costs one row and no
+  status-generation bump. No logging is added: the handlers already log.
+- **Over DIAG.** `system_get_recent_failure(index)`, one row per reply until "past the end", like
+  `system_get_input_holders`; an older service has no such call and the array is empty. The
+  per-client `last_error` rides the existing client row.
+- **The pre-connect log** (`util/u_client_failure_log.h`). When `xrCreateInstance` fails (quota
+  refusal, version skew, instance or system creation, no display device) the runtime appends ONE
+  JSON line (the row above, `client_id` 0) to a per-user file, with the IPC client's failure token
+  (`tag_mismatch`, `not_running`, `access_denied`, … — the §3.5 tokens) as `code` when it set one:
+  `%LOCALAPPDATA%\DisplayXR\client_failures.jsonl` on Windows, `~/Library/Logs/DisplayXR/` on
+  macOS, `$XDG_STATE_HOME/displayxr/` (`~/.local/state/displayxr/`) on Linux, none on Android.
+  Rotated to `client_failures.jsonl.1` past 256 KB. Never on a hot path: failures at instance
+  creation only. `displayxr-cli status` reads the newest 16 lines (across the rotation) into
+  `client_failures` on every path, service or headless, so a report that embeds `status --json`
+  carries them. Caveat: a sandboxed Windows process that cannot write to `%LOCALAPPDATA%\DisplayXR`
+  falls back to its own `%TEMP%`, which the CLI does not read.
+
+Text output: a `last error:` line under the client, then `FAILURES  N recent (service)` and
+`CLIENT FAILURES  N before reaching the service (<path>)` blocks of up to five lines each.
+
 ## 4. Warnings as data
 
 Each warning is `{code, level, text}` with `level ∈ info | warn | critical`. Only `warn`

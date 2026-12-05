@@ -184,6 +184,21 @@ void
 u_status_service_add_cjson(cJSON *root, const struct xrt_status_snapshot *snap);
 
 /*!
+ * One failure row (a client's `last_error`, a `recent_failures[]` element, a
+ * `client_failures.jsonl` line): `{time_unix_ms, time, pid, client_id, exe,
+ * stage, code, result, text, repeat}`. Caller owns it.
+ */
+cJSON *
+u_status_failure_to_cjson(const struct xrt_status_failure *f);
+
+/*!
+ * The inverse of @ref u_status_failure_to_cjson (missing keys read as empty).
+ * False when @p o is not a failure row (no time, or neither stage nor code).
+ */
+bool
+u_status_failure_from_cjson(const cJSON *o, struct xrt_status_failure *out);
+
+/*!
  * The design §3 JSON of @p snap (`schema` first). Caller owns the tree.
  */
 cJSON *

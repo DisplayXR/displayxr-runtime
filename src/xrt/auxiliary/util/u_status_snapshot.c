@@ -1326,6 +1326,78 @@ screen_to_cjson(const struct xrt_status_screen *s)
 	return o;
 }
 
+cJSON *
+u_status_failure_to_cjson(const struct xrt_status_failure *f)
+{
+	cJSON *o = cJSON_CreateObject();
+	if (o == NULL || f == NULL) {
+		return o;
+	}
+	char iso[32];
+	u_status_unix_time_str(f->time_unix_ms / 1000, true, iso, sizeof(iso));
+	cJSON_AddNumberToObject(o, "time_unix_ms", (double)f->time_unix_ms);
+	add_str_or_null(o, "time", iso);
+	cJSON_AddNumberToObject(o, "pid", (double)f->pid);
+	cJSON_AddNumberToObject(o, "client_id", (double)f->client_id);
+	add_str_or_null(o, "exe", f->exe);
+	add_str_or_null(o, "stage", f->stage);
+	add_str_or_null(o, "code", f->code);
+	cJSON_AddNumberToObject(o, "result", (double)f->result);
+	add_str_or_null(o, "text", f->text);
+	cJSON_AddNumberToObject(o, "repeat", (double)f->repeat);
+	return o;
+}
+
+//! Copy a JSON string member into a fixed buffer ("" when absent / not a string).
+static void
+failure_str(const cJSON *o, const char *key, char *dst, size_t cap)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+	(void)snprintf(dst, cap, "%s", cJSON_IsString(v) && v->valuestring != NULL ? v->valuestring : "");
+}
+
+static double
+failure_num(const cJSON *o, const char *key)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+	return cJSON_IsNumber(v) ? v->valuedouble : 0.0;
+}
+
+bool
+u_status_failure_from_cjson(const cJSON *o, struct xrt_status_failure *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (!cJSON_IsObject(o)) {
+		return false;
+	}
+	out->time_unix_ms = (int64_t)failure_num(o, "time_unix_ms");
+	out->pid = (int64_t)failure_num(o, "pid");
+	const double id = failure_num(o, "client_id");
+	out->client_id = id > 0 && id < 4294967296.0 ? (uint32_t)id : 0u;
+	const double rep = failure_num(o, "repeat");
+	out->repeat = rep > 0 && rep < 4294967296.0 ? (uint32_t)rep : 0u;
+	const double res = failure_num(o, "result");
+	out->result = res >= -2147483648.0 && res <= 2147483647.0 ? (int32_t)res : 0;
+	failure_str(o, "exe", out->exe, sizeof(out->exe));
+	failure_str(o, "stage", out->stage, sizeof(out->stage));
+	failure_str(o, "code", out->code, sizeof(out->code));
+	failure_str(o, "text", out->text, sizeof(out->text));
+	// A row needs a time and a stage or code; anything else is not one of ours.
+	return out->time_unix_ms > 0 && (out->stage[0] != '\0' || out->code[0] != '\0');
+}
+
+static void
+add_failures(cJSON *root, const char *key, const struct xrt_status_failure *rows, uint32_t count, uint32_t cap)
+{
+	cJSON *a = cJSON_AddArrayToObject(root, key);
+	for (uint32_t i = 0; i < count && i < cap; i++) {
+		cJSON_AddItemToArray(a, u_status_failure_to_cjson(&rows[i]));
+	}
+}
+
 static cJSON *
 client_to_cjson(const struct xrt_status_client *c)
 {
@@ -1395,6 +1467,12 @@ client_to_cjson(const struct xrt_status_client *c)
 		add_str_or_null(vi, "occluder", c->visibility.occluder);
 	} else {
 		cJSON_AddNullToObject(o, "visibility");
+	}
+	// The client's last refused / failed operation (keys only added; the schema stays 1).
+	if (c->last_error.time_unix_ms > 0) {
+		cJSON_AddItemToObject(o, "last_error", u_status_failure_to_cjson(&c->last_error));
+	} else {
+		cJSON_AddNullToObject(o, "last_error");
 	}
 	return o;
 }
@@ -1731,6 +1809,13 @@ u_status_snapshot_to_cjson(const struct xrt_status_snapshot *snap)
 	add_str_or_null(root, "source_reason", snap->source_reason);
 	add_str_or_null(root, "source_detail", snap->source_detail);
 	u_status_service_add_cjson(root, snap);
+	// The service's failure ring + the clients' pre-connect log tail, newest
+	// first (keys only added; the schema stays 1).
+	add_failures(root, "recent_failures", snap->recent_failures, snap->recent_failure_count,
+	             XRT_STATUS_MAX_RECENT_FAILURES);
+	cJSON *cf = cJSON_AddObjectToObject(root, "client_failures");
+	add_str_or_null(cf, "path", snap->client_failures_path);
+	add_failures(cf, "entries", snap->client_failures, snap->client_failure_count, XRT_STATUS_MAX_CLIENT_FAILURES);
 	return root;
 }
 
@@ -1951,6 +2036,22 @@ format_screen(struct text_buf *t, const struct xrt_status_screen *s)
 	}
 }
 
+//! One failure line: `<prefix><time> <stage> <code>: <text> (xN) [exe pid]`.
+static void
+format_failure(struct text_buf *t, const char *prefix, const struct xrt_status_failure *f, bool who)
+{
+	char iso[32];
+	u_status_unix_time_str(f->time_unix_ms / 1000, true, iso, sizeof(iso));
+	tb_printf(t, "%s%s %s %s%s%s", prefix, iso, f->stage, f->code, f->text[0] != '\0' ? ": " : "", f->text);
+	if (f->repeat > 0) {
+		tb_printf(t, " (x%u)", f->repeat + 1);
+	}
+	if (who) {
+		tb_printf(t, "  [%s pid %lld]", f->exe[0] != '\0' ? f->exe : "?", (long long)f->pid);
+	}
+	tb_printf(t, "\n");
+}
+
 static void
 format_client(struct text_buf *t, const struct xrt_status_snapshot *snap, const struct xrt_status_client *c)
 {
@@ -1991,6 +2092,9 @@ format_client(struct text_buf *t, const struct xrt_status_snapshot *snap, const 
 		          c->visibility.hidden_everywhere ? " - lens 2D, weave skipped"
 		          : c->visibility.hidden          ? " - lens 2D"
 		                                          : "");
+	}
+	if (c->last_error.time_unix_ms > 0) {
+		format_failure(t, "    last error: ", &c->last_error, false);
 	}
 }
 
@@ -2132,6 +2236,27 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 			tb_printf(&t, "  streams %u jobs %u", c->streams, c->jobs_queued);
 		}
 		tb_printf(&t, "\n");
+	}
+
+	// The service's failure ring and the clients' pre-connect log (newest first; a few lines each).
+	const uint32_t nrf = snap->recent_failure_count < XRT_STATUS_MAX_RECENT_FAILURES
+	                         ? snap->recent_failure_count
+	                         : XRT_STATUS_MAX_RECENT_FAILURES;
+	if (nrf > 0) {
+		tb_printf(&t, "FAILURES  %u recent (service)\n", nrf);
+		for (uint32_t i = 0; i < nrf && i < 5; i++) {
+			format_failure(&t, "  ", &snap->recent_failures[i], true);
+		}
+	}
+	const uint32_t ncf = snap->client_failure_count < XRT_STATUS_MAX_CLIENT_FAILURES
+	                         ? snap->client_failure_count
+	                         : XRT_STATUS_MAX_CLIENT_FAILURES;
+	if (ncf > 0) {
+		tb_printf(&t, "CLIENT FAILURES  %u before reaching the service (%s)\n", ncf,
+		          snap->client_failures_path);
+		for (uint32_t i = 0; i < ncf && i < 5; i++) {
+			format_failure(&t, "  ", &snap->client_failures[i], true);
+		}
 	}
 
 	// Workspace + system warnings.

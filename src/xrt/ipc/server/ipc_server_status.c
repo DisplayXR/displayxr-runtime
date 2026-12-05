@@ -58,6 +58,7 @@
 #include "util/u_file_logging.h"
 #include "util/u_git_tag.h"
 #include "util/u_misc.h"
+#include "util/u_pretty_print.h"
 #include "util/u_status_snapshot.h"
 #include "util/u_time.h"
 #include "util/u_window_visibility.h"
@@ -87,6 +88,7 @@
 #include "multi/comp_multi_private.h"
 #endif
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -146,6 +148,21 @@ struct ipc_server_status
 
 	//! When the status state came up (= the service's IPC server), Unix seconds.
 	int64_t start_unix_s;
+
+	/*
+	 * The failure ring (leaf lock: taken under @ref lock by the gather, alone
+	 * by the client threads that record).
+	 */
+	struct os_mutex fail_lock;
+	struct xrt_status_failure ring[XRT_STATUS_MAX_RECENT_FAILURES];
+	uint32_t ring_head;  //!< Next slot to write.
+	uint32_t ring_count; //!< Valid rows.
+	//! Each client's last failure, by client id (ids are never reused).
+	struct
+	{
+		uint32_t id;
+		struct xrt_status_failure f;
+	} last[XRT_STATUS_MAX_CLIENTS];
 };
 
 static struct ipc_server_status_provider g_provider;
@@ -199,6 +216,11 @@ ipc_server_status_init(struct ipc_server *s)
 		os_mutex_destroy(&st->lock);
 		goto fail;
 	}
+	if (os_mutex_init(&st->fail_lock) != 0) {
+		os_mutex_destroy(&st->counter_lock);
+		os_mutex_destroy(&st->lock);
+		goto fail;
+	}
 	st->start_unix_s = os_realtime_get_ns() / (int64_t)U_TIME_1S_IN_NS;
 	// Start at 1: a consumer may treat 0/0 as "no service counters" (headless).
 	st->topology = 1;
@@ -225,6 +247,7 @@ ipc_server_status_fini(struct ipc_server *s)
 		return;
 	}
 	s->status = NULL;
+	os_mutex_destroy(&st->fail_lock);
 	os_mutex_destroy(&st->counter_lock);
 	os_mutex_destroy(&st->lock);
 	free(st->snap);
@@ -517,6 +540,168 @@ screen_at(const struct xrt_screen_list *list, int64_t x, int64_t y)
  * Everything only the service knows, into `st->live` (+ the raw segment tables
  * into `st->live_metrics`). Caller holds `st->lock`.
  */
+/*
+ *
+ * Failure ring.
+ *
+ */
+
+//! A client's last failure (zeroed when it has none). Takes the leaf lock.
+static void
+failure_lookup_client(struct ipc_server_status *st, uint32_t id, struct xrt_status_failure *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (id == 0) {
+		return;
+	}
+	os_mutex_lock(&st->fail_lock);
+	for (uint32_t i = 0; i < XRT_STATUS_MAX_CLIENTS; i++) {
+		if (st->last[i].id == id) {
+			*out = st->last[i].f;
+			break;
+		}
+	}
+	os_mutex_unlock(&st->fail_lock);
+}
+
+struct result_name_sink
+{
+	char buf[40];
+	size_t used;
+};
+
+static void
+result_name_append(void *ptr, const char *str, size_t length)
+{
+	struct result_name_sink *k = (struct result_name_sink *)ptr;
+	const size_t room = sizeof(k->buf) - 1 - k->used;
+	const size_t n = length < room ? length : room;
+	memcpy(k->buf + k->used, str, n);
+	k->used += n;
+	k->buf[k->used] = '\0';
+}
+
+void
+ipc_server_set_failure_detail(volatile struct ipc_client_state *ics, const char *fmt, ...)
+{
+	if (ics == NULL || fmt == NULL) {
+		return;
+	}
+	char tmp[sizeof(ics->failure_detail)];
+	va_list args;
+	va_start(args, fmt);
+	(void)vsnprintf(tmp, sizeof(tmp), fmt, args);
+	va_end(args);
+	memcpy((char *)ics->failure_detail, tmp, sizeof(tmp));
+}
+
+void
+ipc_server_note_call_failure(volatile struct ipc_client_state *ics, const char *call, xrt_result_t xret)
+{
+	if (ics == NULL || xret == XRT_SUCCESS) {
+		return;
+	}
+	char detail[sizeof(ics->failure_detail)];
+	memcpy(detail, (const char *)ics->failure_detail, sizeof(detail));
+	detail[sizeof(detail) - 1] = '\0';
+	((char *)ics->failure_detail)[0] = '\0';
+
+	struct ipc_server_status *st = ics->server != NULL ? ics->server->status : NULL;
+	if (st == NULL) {
+		return;
+	}
+
+	struct xrt_status_failure f;
+	memset(&f, 0, sizeof(f));
+	f.time_unix_ms = os_realtime_get_ns() / (int64_t)U_TIME_1MS_IN_NS;
+	f.pid = (int64_t)ics->peer_pid;
+	f.client_id = ics->client_state.id;
+	f.result = (int32_t)xret;
+	const char *exe = (const char *)ics->input_exe_basename;
+	if (exe[0] == '\0') {
+		exe = (const char *)ics->client_state.info.application_name;
+	}
+	(void)snprintf(f.exe, sizeof(f.exe), "%.*s", (int)sizeof(f.exe) - 1, exe);
+	(void)snprintf(f.stage, sizeof(f.stage), "%s", call != NULL ? call : "?");
+	struct result_name_sink sink;
+	memset(&sink, 0, sizeof(sink));
+	struct u_pp_delegate dg = {&sink, result_name_append};
+	u_pp_xrt_result(dg, xret);
+	(void)snprintf(f.code, sizeof(f.code), "%s", sink.buf[0] != '\0' ? sink.buf : "XRT_ERROR");
+	if (detail[0] != '\0') {
+		(void)snprintf(f.text, sizeof(f.text), "%s", detail);
+	} else {
+		(void)snprintf(f.text, sizeof(f.text), "%s failed (%s)", f.stage, f.code);
+	}
+
+	bool pushed = false;
+	os_mutex_lock(&st->fail_lock);
+	struct xrt_status_failure *newest =
+	    st->ring_count > 0
+	        ? &st->ring[(st->ring_head + XRT_STATUS_MAX_RECENT_FAILURES - 1) % XRT_STATUS_MAX_RECENT_FAILURES]
+	        : NULL;
+	if (newest != NULL && newest->client_id == f.client_id && newest->result == f.result &&
+	    strcmp(newest->stage, f.stage) == 0) {
+		// The same failure again (a call that fails every frame): one row, counted.
+		newest->repeat++;
+		newest->time_unix_ms = f.time_unix_ms;
+		memcpy(newest->text, f.text, sizeof(newest->text));
+		f.repeat = newest->repeat;
+	} else {
+		st->ring[st->ring_head] = f;
+		st->ring_head = (st->ring_head + 1) % XRT_STATUS_MAX_RECENT_FAILURES;
+		if (st->ring_count < XRT_STATUS_MAX_RECENT_FAILURES) {
+			st->ring_count++;
+		}
+		pushed = true;
+	}
+	// The client's own last error: its slot, else a free one, else the oldest.
+	uint32_t slot = XRT_STATUS_MAX_CLIENTS;
+	uint32_t oldest = 0;
+	for (uint32_t i = 0; i < XRT_STATUS_MAX_CLIENTS; i++) {
+		if (st->last[i].id == f.client_id) {
+			slot = i;
+			break;
+		}
+		if (slot == XRT_STATUS_MAX_CLIENTS && st->last[i].id == 0) {
+			slot = i;
+		}
+		if (st->last[i].f.time_unix_ms < st->last[oldest].f.time_unix_ms) {
+			oldest = i;
+		}
+	}
+	if (slot == XRT_STATUS_MAX_CLIENTS) {
+		slot = oldest;
+	}
+	st->last[slot].id = f.client_id;
+	st->last[slot].f = f;
+	os_mutex_unlock(&st->fail_lock);
+
+	// A new row is a status change (`status --watch` reprints); a repeat is not.
+	if (pushed) {
+		ipc_server_status_bump(ics->server, false);
+	}
+}
+
+xrt_result_t
+ipc_server_status_get_recent_failure(struct ipc_server *s, uint32_t index, struct xrt_status_failure *out_row)
+{
+	memset(out_row, 0, sizeof(*out_row));
+	struct ipc_server_status *st = s != NULL ? s->status : NULL;
+	if (st == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	xrt_result_t xret = XRT_ERROR_FEATURE_NOT_SUPPORTED; // past the end
+	os_mutex_lock(&st->fail_lock);
+	if (index < st->ring_count) {
+		*out_row = st->ring[(st->ring_head + XRT_STATUS_MAX_RECENT_FAILURES - 1 - index) %
+		                    XRT_STATUS_MAX_RECENT_FAILURES];
+		xret = XRT_SUCCESS;
+	}
+	os_mutex_unlock(&st->fail_lock);
+	return xret;
+}
+
 static void
 gather_live(struct ipc_server *s, struct ipc_server_status *st, uint64_t now_ns)
 {
@@ -605,6 +790,7 @@ gather_live(struct ipc_server *s, struct ipc_server_status *st, uint64_t now_ns)
 		struct xrt_status_client *c = &live->clients[n];
 		memset(c, 0, sizeof(*c));
 		c->id = sl->id;
+		failure_lookup_client(st, sl->id, &c->last_error);
 		c->pid = sl->pid;
 		c->client_class = sl->client_class;
 		c->class_verified = sl->class_verified;

@@ -183,6 +183,9 @@ TEST_CASE("status ipc: the generated messages round-trip every piece")
 	// Every piece is a fraction of the whole snapshot.
 	STATIC_REQUIRE(sizeof(ipc_system_get_status_snapshot_reply) < sizeof(xrt_status_snapshot) / 2);
 	STATIC_REQUIRE(sizeof(ipc_system_get_client_segments_reply) < 4096);
+	// The failure ring: one row per reply, under the DIAG row bound.
+	STATIC_REQUIRE(sizeof(ipc_system_get_recent_failure_msg) <= IPC_BUF_SIZE);
+	STATIC_REQUIRE(sizeof(ipc_system_get_recent_failure_reply) <= XRT_STATUS_CONV_ROW_REPLY_MAX);
 
 	auto src = two_panel_snapshot();
 	std::unique_ptr<xrt_status_snapshot> dst(new xrt_status_snapshot);

@@ -23,6 +23,7 @@
 #include "util/u_misc.h"
 #include "util/u_file.h"
 #include "util/u_debug.h"
+#include "util/u_client_failure_log.h"
 #include "util/u_git_tag.h"
 #include "util/u_system_helpers.h"
 
@@ -36,6 +37,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if !defined(XRT_OS_WINDOWS)
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -78,6 +80,20 @@ static void
 ipc_client_note_failure(const char *token)
 {
 	snprintf(g_last_failure, sizeof(g_last_failure), "%s", token != NULL ? token : "");
+	if (token == NULL || token[0] == '\0') {
+		u_client_failure_clear_cause();
+		return;
+	}
+	// The same token is this thread's cause for the pre-connect failure log
+	// line xrCreateInstance writes if the instance then fails.
+	char text[160];
+	if (strcmp(token, "tag_mismatch") == 0 && g_skew_service_git_tag[0] != '\0') {
+		(void)snprintf(text, sizeof(text), "client %s refused by service %s (versions must match)", u_git_tag,
+		               g_skew_service_git_tag);
+	} else {
+		(void)snprintf(text, sizeof(text), "could not connect to displayxr-service (%s)", token);
+	}
+	u_client_failure_set_cause(token, text);
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(ipc_ignore_version, "IPC_IGNORE_VERSION", false)
@@ -1349,6 +1365,7 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 
 	g_skew_service_git_tag[0] = '\0';
 	g_last_failure[0] = '\0';
+	u_client_failure_clear_cause();
 
 	U_ZERO(ipc_c);
 	ipc_c->imc.ipc_handle = XRT_IPC_HANDLE_INVALID;
