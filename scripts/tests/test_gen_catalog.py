@@ -477,7 +477,9 @@ class Schema2OnlyComponents(unittest.TestCase):
                "sha256": "ab" * 32, "size": 5,
                "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=FILE"}
         ent.update(over)
-        return {"schema": 1, "version": "1.39.0", "platforms": {"windows-x64": ent, "linux-x64": {}}}
+        return {"schema": 1, "version": "1.39.0", "platforms": {"windows-x64": ent, "linux-x64": {}},
+                "eula": {"path": "LeiaSR-Runtime-EULA.txt", "size": 6575, "sha256": "ef" * 32,
+                         "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=EULA"}}
 
     def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc."):
         seen = {"fetch": [], "download": []}
@@ -507,6 +509,19 @@ class Schema2OnlyComponents(unittest.TestCase):
                          ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", 5, "ab" * 32, "Leia, Inc."))
         self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
         self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
+
+    def test_leiasr_terms_url_from_manifest_eula(self):
+        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
+        self.assertEqual(got["terms_url"], self._manifest()["eula"]["url"])
+        for eula in (None, {"url": "http://insecure.example/eula.txt"}, {"path": "x"}, "https://x"):
+            man = self._manifest()
+            if eula is None:
+                del man["eula"]
+            else:
+                man["eula"] = eula
+            got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
+            self.assertIsNotNone(got)  # the asset is still listed
+            self.assertNotIn("terms_url", got, eula)
 
     def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
         got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])
