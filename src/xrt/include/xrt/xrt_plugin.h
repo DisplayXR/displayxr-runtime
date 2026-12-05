@@ -1508,6 +1508,91 @@ struct xrt_plugin_stereo_camera_still
 //! Defined when xrt_plugin_stereo_camera_still carries @ref xrt_plugin_stereo_camera_still::flags.
 #define XRT_PLUGIN_STEREO_CAMERA_STILL_HAS_FLAGS 1
 
+/*
+ *
+ * Stereo camera per-frame motion (inter-eye capture gap + the rotation over it).
+ *
+ */
+
+//! @ref xrt_plugin_stereo_camera_frame_motion::flags: @ref
+//! xrt_plugin_stereo_camera_frame_motion::gap_ns comes from per-lens capture
+//! stamps of this pair.
+#define XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED (1u << 0)
+//! @ref xrt_plugin_stereo_camera_frame_motion::flags: @ref
+//! xrt_plugin_stereo_camera_frame_motion::gap_ns is estimated (e.g. from image
+//! motion), not stamped. At most one of GAP_MEASURED / GAP_ESTIMATED is set.
+#define XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_ESTIMATED (1u << 1)
+//! @ref xrt_plugin_stereo_camera_frame_motion::flags: @ref
+//! xrt_plugin_stereo_camera_frame_motion::late_eye_rotation is valid. Set only
+//! together with GAP_MEASURED or GAP_ESTIMATED.
+#define XRT_PLUGIN_STEREO_CAMERA_MOTION_ROTATION_VALID (1u << 2)
+
+/*!
+ * How the two lenses of ONE delivered pair were captured relative to each other
+ * in time, and how the device turned in between (@ref
+ * xrt_plugin_iface::stereo_camera_get_frame_motion). The runtime sets @ref
+ * struct_size and zero-fills the rest; the plug-in writes only what its own
+ * sizeof and @ref struct_size both cover, and sets the flags it means.
+ *
+ * Runtime-internal: it does NOT travel over IPC and is not part of
+ * XR_DXR_stereo_camera. The runtime uses it to undo the depth shift a
+ * free-running pair shows under rotation, in the frames it rectifies.
+ *
+ * **Axis convention.** Every vector here is in the LATE eye's RAW camera
+ * frame, the OpenCV pinhole frame of the eye image exactly as the plug-in
+ * delivers it (after any crop / turn the plug-in applies, i.e. the image
+ * that eye's xrt_plugin_stereo_camera_calibration::k and ::distortion
+ * describe, and the frame xrt_plugin_stereo_camera_calibration::
+ * rotation_right_from_left maps into / out of): +x along the image rows
+ * (towards increasing column), +y down the image columns (towards increasing
+ * row), +z forward along the optical axis, right-handed. A ray d = (x, y, 1)
+ * projects to pixel (fx x + cx, fy y + cy) before distortion.
+ *
+ * **Rotation.** Let t_early / t_late be the capture instants of the early /
+ * late eye of this pair and d_late the direction, in the late eye's camera
+ * frame at t_late, of a static world point. @ref late_eye_rotation is the
+ * unit quaternion q (x, y, z, w; w = cos(angle / 2)) whose rotation matrix R
+ * gives the direction of the SAME point in the SAME eye's camera frame at
+ * t_early:
+ *
+ *     d_early = R * d_late
+ *
+ * i.e. R = camera_at_t_early_from_camera_at_t_late — the late eye's own
+ * rotation from t_early to t_late (its body angular velocity, in this camera
+ * frame, integrated over the gap). Example: the device turns towards +x
+ * (rotation about +y by theta) between the two captures; a point at the late
+ * image centre was theta to the +x side at t_early, so R = Ry(+theta) and the
+ * runtime moves the late eye's picture by about +f tan(theta) pixels in x.
+ * Identity (0, 0, 0, 1) when ROTATION_VALID is clear. Translation over the gap
+ * is not carried (negligible for the gaps in question).
+ *
+ * Fixed-width members only, the same layout on every target (48 bytes;
+ * `tests_stereo_camera` pins it).
+ */
+struct xrt_plugin_stereo_camera_frame_motion
+{
+	uint32_t struct_size;
+	//! XRT_PLUGIN_STEREO_CAMERA_MOTION_* bits; 0 = nothing known for this frame.
+	uint32_t flags;
+	/*!
+	 * Capture instant of the RIGHT eye minus the LEFT eye, ns, signed, for THIS
+	 * delivered pair (after the plug-in's own pairing of the two lenses'
+	 * frames). Same instant per eye as the plug-in uses for
+	 * xrt_plugin_stereo_camera_capture_result::eye_time_ns (start of exposure,
+	 * or a consistent per-eye reference point). Valid with GAP_MEASURED or
+	 * GAP_ESTIMATED.
+	 */
+	int64_t gap_ns;
+	//! One-sigma uncertainty of @ref gap_ns, ns; 0 = not known.
+	int64_t gap_sigma_ns;
+	//! The eye captured later: 0 = left, 1 = right. Must agree with the sign
+	//! of @ref gap_ns (right later = gap_ns > 0); either eye when gap_ns == 0.
+	uint32_t late_eye;
+	//! Unit quaternion x, y, z, w; see the struct's rotation convention.
+	float late_eye_rotation[4];
+	uint32_t reserved;
+};
+
 //! Bytes per id of @ref xrt_plugin_iface::get_claimed_cameras (NUL included).
 #define XRT_PLUGIN_CLAIMED_CAMERA_ID_MAX 256
 //! Ids the runtime asks @ref xrt_plugin_iface::get_claimed_cameras for at most.
@@ -2648,6 +2733,34 @@ struct xrt_plugin_iface
 	void (*stereo_camera_release_gpu_frame)(struct xrt_plugin_stereo_camera *cam, uint64_t token);
 
 	/*! @} */
+
+	/*!
+	 * The inter-eye capture gap of the frame the last wait_frame returned and
+	 * the device rotation over that gap (@ref
+	 * xrt_plugin_stereo_camera_frame_motion), identified the same way as @ref
+	 * stereo_camera_get_capture_result: called on the camera's thread after a
+	 * WAIT_OK, before stereo_camera_release_frame, at most once per frame, in
+	 * CPU and GPU delivery alike. XRT_SUCCESS = @p out filled (struct_size
+	 * preset, zero-filled; set the flags you mean); anything else, or flags 0 =
+	 * nothing known for this frame (the runtime then rectifies it as before).
+	 *
+	 * Called from the frame path for every delivered frame: it must not block,
+	 * wait on a sensor or take a lock the capture callbacks hold for long — the
+	 * plug-in computes the values when it pairs the frame (or keeps the sensor
+	 * history to compute them from) and this call only copies them out. A
+	 * rotation the plug-in cannot cover with real samples spanning the whole
+	 * gap is reported without ROTATION_VALID, never extrapolated. The runtime
+	 * applies its own sanity limits on top and may ignore a frame's values.
+	 *
+	 * Optional: NULL (or a plug-in whose struct_size predates it) = no
+	 * per-frame motion; frames are rectified exactly as before. Appended per
+	 * ADR-020 (append-only within a major; gated by @ref struct_size; no
+	 * XRT_PLUGIN_API_VERSION_CURRENT bump) after @ref
+	 * stereo_camera_release_gpu_frame. Announced by @ref
+	 * XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION.
+	 */
+	xrt_result_t (*stereo_camera_get_frame_motion)(struct xrt_plugin_stereo_camera *cam,
+	                                               struct xrt_plugin_stereo_camera_frame_motion *out);
 };
 
 /*!
@@ -2699,6 +2812,15 @@ struct xrt_plugin_iface
  * so a plug-in built against an older runtime header can #ifdef-guard them.
  */
 #define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_get_frame_motion and this header defines
+ * @ref xrt_plugin_stereo_camera_frame_motion and the
+ * XRT_PLUGIN_STEREO_CAMERA_MOTION_* flags, so a plug-in built against an older
+ * runtime header can #ifdef-guard filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION 1
 
 //! True when @p iface's struct_size covers slot @p field and the slot is set.
 #define XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, field)                                                                    \

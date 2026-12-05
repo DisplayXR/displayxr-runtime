@@ -365,6 +365,8 @@ scm_share_prompt(void *ctx, const char *consumer_exe, long consumer_pid, const c
 
 //! Spec v9: set by scm_create_gpu for the one create it makes (kill switch, fake ops).
 static int32_t g_create_gpu_buffers = 0;
+//! Frame motion switch for the next create (scm_set_frame_motion_switch): 0 = on, whatever the environment says.
+static int32_t g_create_frame_motion = 0;
 static const struct ipc_server_stereo_camera_gpu_ops *g_create_gpu_ops = NULL;
 
 static struct scm_fixture *
@@ -416,6 +418,7 @@ create_with_apps(const struct u_stereo_uvc_config *cfg,
 	// Spec v9: off for every fixture but scm_create_gpu's, whatever the environment says.
 	o.gpu_buffers = g_create_gpu_buffers != 0 ? g_create_gpu_buffers : -1;
 	o.gpu_ops = g_create_gpu_ops;
+	o.frame_motion = g_create_frame_motion != 0 ? g_create_frame_motion : 1;
 	f->mgr = ipc_server_stereo_camera_create_ex(xinst, &o);
 	f->server.stereo_camera = f->mgr;
 	ipc_server_stereo_camera_attach_server(f->mgr, &f->server);
@@ -1330,6 +1333,11 @@ static struct
 	// Calibration source (scm_v8_set_calib_source): NOT reset by create.
 	uint32_t calib_source;
 	bool calib_source_legacy; //!< a plug-in built before the field: never writes it
+	// Frame motion (scm_v8_set_motion / scm_v8_set_ramp): NOT reset by create.
+	bool ramp;        //!< frames are a horizontal ramp per eye (value = 0.75 x), not the row code
+	bool motion_slot; //!< the plug-in fills stereo_camera_get_frame_motion
+	struct xrt_plugin_stereo_camera_frame_motion motion;
+	uint32_t motion_calls;
 } g_v8 = {.lock = PTHREAD_MUTEX_INITIALIZER, .calib_source = XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY};
 
 #define V8_MODES 6
@@ -1442,9 +1450,18 @@ v8_wait_frame(struct xrt_plugin_stereo_camera *cam, int64_t timeout_ns, struct x
 		return XRT_PLUGIN_STEREO_CAMERA_WAIT_ERROR;
 	}
 	g_v8.frame = buf;
+	// Frame motion: a horizontal ramp, the same in both eyes (value = 0.75 x per
+	// eye), so a horizontal shift of one eye's picture reads as a level step.
+	for (uint32_t y = 0; g_v8.ramp && y < h; y++) {
+		for (uint32_t x = 0; x < w; x++) {
+			const uint8_t v = (uint8_t)(0.75 * x + 0.5);
+			buf[(size_t)y * 2 * w + x] = v;
+			buf[(size_t)y * 2 * w + w + x] = v;
+		}
+	}
 	// Rows encode where they are in the source frame (crop checks): left half
 	// 20 + 100 y / (h - 1), right half 140 + 100 y / (h - 1).
-	for (uint32_t y = 0; y < h; y++) {
+	for (uint32_t y = 0; !g_v8.ramp && y < h; y++) {
 		const uint8_t v = (uint8_t)(20.0 + 100.0 * y / (double)(h - 1) + 0.5);
 		memset(buf + (size_t)y * 2 * w, v, w);
 		memset(buf + (size_t)y * 2 * w + w, (uint8_t)(v + 120), w);
@@ -1595,6 +1612,22 @@ v8_release_still(struct xrt_plugin_stereo_camera *cam)
 	(void)cam;
 }
 
+static xrt_result_t
+v8_get_frame_motion(struct xrt_plugin_stereo_camera *cam, struct xrt_plugin_stereo_camera_frame_motion *out)
+{
+	(void)cam;
+	if (out->struct_size < sizeof(*out)) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	pthread_mutex_lock(&g_v8.lock);
+	struct xrt_plugin_stereo_camera_frame_motion mo = g_v8.motion;
+	g_v8.motion_calls++;
+	pthread_mutex_unlock(&g_v8.lock);
+	mo.struct_size = out->struct_size;
+	*out = mo;
+	return XRT_SUCCESS;
+}
+
 struct scm_fixture *
 scm_create_v8_plugin(void)
 {
@@ -1625,9 +1658,60 @@ scm_create_v8_plugin(void)
 	g_fake_iface.stereo_camera_poll_still = v8_poll_still;
 	g_fake_iface.stereo_camera_release_still = v8_release_still;
 	g_fake_iface.stereo_camera_get_calibration_generation = gen_slot ? v8_get_calibration_generation : NULL;
+	pthread_mutex_lock(&g_v8.lock);
+	g_fake_iface.stereo_camera_get_frame_motion = g_v8.motion_slot ? v8_get_frame_motion : NULL;
+	g_v8.motion_calls = 0;
+	pthread_mutex_unlock(&g_v8.lock);
 	memset(&g_fake_xinst, 0, sizeof(g_fake_xinst));
 	g_fake_xinst.get_active_plugin = fake_get_active_plugin;
 	return create_with(NULL, &g_fake_xinst, -1, 0);
+}
+
+void
+scm_v8_set_ramp(bool ramp)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.ramp = ramp;
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+void
+scm_v8_set_motion(bool slot, const struct xrt_plugin_stereo_camera_frame_motion *motion)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	g_v8.motion_slot = slot;
+	memset(&g_v8.motion, 0, sizeof(g_v8.motion));
+	if (motion != NULL) {
+		g_v8.motion = *motion;
+	}
+	pthread_mutex_unlock(&g_v8.lock);
+}
+
+uint32_t
+scm_v8_motion_calls(void)
+{
+	pthread_mutex_lock(&g_v8.lock);
+	const uint32_t n = g_v8.motion_calls;
+	pthread_mutex_unlock(&g_v8.lock);
+	return n;
+}
+
+void
+scm_set_frame_motion_switch(int32_t value)
+{
+	g_create_frame_motion = value;
+}
+
+bool
+scm_frame_motion_counts(uint64_t *out_corrected, uint64_t *out_rejected)
+{
+	struct ipc_server_stereo_camera_status st;
+	if (!ipc_server_stereo_camera_get_status(&st)) {
+		return false;
+	}
+	*out_corrected = st.frame_motion_corrected;
+	*out_rejected = st.frame_motion_rejected;
+	return true;
 }
 
 void
