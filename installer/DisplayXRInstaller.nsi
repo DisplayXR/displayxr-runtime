@@ -1848,6 +1848,86 @@ Section "Start Menu Shortcuts" SecShortcuts
 SectionEnd
 
 ;--------------------------------
+; Uninstaller helpers (clean-box uninstall)
+
+Var DxrProgramData
+Var DxrPruneDepth
+
+; un.DxrPruneEmptyDirs — remove every EMPTY directory under the path on the
+; stack (at most four levels down), then the path itself if it is empty.
+; Plain RMDir, never /r: a directory that still holds a file anywhere below
+; it fails to go and stays, so another product's files, a kept model store
+; and anything we do not know about all survive. The depth cap keeps a
+; junction loop from recursing forever.
+Function un.DxrPruneEmptyDirs
+	Exch $0 ; directory
+	Push $1 ; find handle
+	Push $2 ; entry
+	IntOp $DxrPruneDepth $DxrPruneDepth + 1
+	${If} $DxrPruneDepth <= 4
+		ClearErrors
+		FindFirst $1 $2 "$0\*"
+		prune_loop:
+			StrCmp $2 "" prune_done
+			StrCmp $2 "." prune_next
+			StrCmp $2 ".." prune_next
+			${If} ${FileExists} "$0\$2\*.*"
+				Push "$0\$2"
+				Call un.DxrPruneEmptyDirs
+			${EndIf}
+		prune_next:
+			FindNext $1 $2
+			Goto prune_loop
+		prune_done:
+		FindClose $1
+	${EndIf}
+	RMDir "$0"
+	IntOp $DxrPruneDepth $DxrPruneDepth - 1
+	Pop $2
+	Pop $1
+	Pop $0
+FunctionEnd
+
+; un.DxrPruneOrphanControllers — after the file sweep, drop each
+; WorkspaceControllers\<id> registration whose Binary no longer exists (or
+; that names none), then the parent key if nothing is left. A controller
+; whose binary is still on disk is a live, separately installed product
+; (its own Add/Remove Programs entry): its registration stays (#1803).
+Function un.DxrPruneOrphanControllers
+	Push $0 ; index
+	Push $1 ; subkey
+	Push $2 ; Binary
+	Push $3 ; first char
+	StrCpy $0 0
+	orphan_loop:
+		ClearErrors
+		EnumRegKey $1 HKLM "Software\DisplayXR\WorkspaceControllers" $0
+		StrCmp $1 "" orphan_done
+		ReadRegStr $2 HKLM "Software\DisplayXR\WorkspaceControllers\$1" "Binary"
+		StrCpy $3 $2 1
+		${If} $3 == '$\"'
+			StrCpy $2 $2 "" 1
+			StrCpy $2 $2 -1
+		${EndIf}
+		${If} $2 != ""
+		${AndIf} ${FileExists} "$2"
+			DetailPrint "Workspace controller $1 is still installed ($2): its registration stays."
+			IntOp $0 $0 + 1
+		${Else}
+			DetailPrint "Removing the registration of workspace controller $1 (its binary is gone)."
+			DeleteRegKey HKLM "Software\DisplayXR\WorkspaceControllers\$1"
+			; the same index now names the next subkey
+		${EndIf}
+		Goto orphan_loop
+	orphan_done:
+	DeleteRegKey /ifempty HKLM "Software\DisplayXR\WorkspaceControllers"
+	Pop $3
+	Pop $2
+	Pop $1
+	Pop $0
+FunctionEnd
+
+;--------------------------------
 ; Uninstaller Section
 
 Section "Uninstall"
@@ -1950,6 +2030,25 @@ Section "Uninstall"
 			IntOp $R8 $R8 + 1
 			Goto cascade_run_loop
 		cascade_run_done:
+
+		; An NSIS uninstaller started without `_?=<dir>` copies itself to
+		; %TEMP%, relaunches and returns at once, so ExecWait above only
+		; waited for the launch: the controller deletes its subkey a moment
+		; later. `_?=` is NSIS-only and would be an unknown argument to any
+		; other controller's uninstaller, so instead wait, bounded (30 s),
+		; for the registrations to go. Before this wait the /ifempty below
+		; always ran too early and left an empty WorkspaceControllers key
+		; behind on every machine that had the Shell.
+		StrCpy $R8 0
+		cascade_wait_loop:
+			ClearErrors
+			EnumRegKey $1 HKLM "Software\DisplayXR\WorkspaceControllers" 0
+			StrCmp $1 "" cascade_wait_done
+			IntCmp $R8 60 cascade_wait_done 0 cascade_wait_done
+			Sleep 500
+			IntOp $R8 $R8 + 1
+			Goto cascade_wait_loop
+		cascade_wait_done:
 	${EndIf}
 
 	; Drop the parent key only if every controller removed its own
@@ -1958,7 +2057,8 @@ Section "Uninstall"
 	; registration must survive with them — deleting it would leave an
 	; installed-but-invisible controller that a later bundle run
 	; version-skips (install-order epic #1803). The runtime owns no
-	; subkey here.
+	; subkey here. A registration whose Binary is gone is pruned at the
+	; end of this section, after the file sweep (DxrPruneOrphanControllers).
 	DeleteRegKey /ifempty HKLM "Software\DisplayXR\WorkspaceControllers"
 	; -----------------------------------------------------------------
 
@@ -1993,6 +2093,38 @@ Section "Uninstall"
 	; The purge also catches rows an older runtime installer left behind.
 	Call un.DxrAllowlistPurgeOwnRows
 	!insertmacro DXR_ALLOWLIST_REMOVE
+
+	; -----------------------------------------------------------------
+	; Machine state that means nothing without the runtime (clean-box
+	; uninstall). This section runs only on a real uninstall: neither this
+	; installer, the bundle's install/upgrade path nor dxr-get ever runs the
+	; runtime's Uninstall.exe (an upgrade installs over the old files), so
+	; none of this is lost on an update.
+	;
+	; Trust (Allowlist + the Enforce opt-out): the provenance gate is the
+	; runtime's loader. With the runtime gone no row admits anything, and a
+	; row another installer wrote for its own unsigned DLL is only useful to
+	; a runtime that is no longer here. A component left installed keeps
+	; working when the runtime comes back if it is signed (every release
+	; is); an unsigned dev build is re-allowlisted by re-running
+	; register_dev_plugin.bat or its own installer. An admin's Enforce=0
+	; opt-out is a security relaxation and must not silently carry over to
+	; the next install.
+	DeleteRegKey HKLM "Software\DisplayXR\Trust"
+	; Update: dxr-get's catalog anti-rollback serials (CatalogSerialV2, and
+	; CatalogSerial for schema 1). dxr-get is part of this runtime, so the
+	; serial has no reader once it is gone; the next dxr-get accepts the
+	; live catalog's serial again on first use.
+	DeleteRegKey HKLM "Software\DisplayXR\Update"
+	; Catalog: dxr-get's install receipts (one subkey per item) and the
+	; KeepExistingPrerequisites test-machine opt-out stored beside them.
+	; Only dxr-get reads them. A component dxr-get installed and that is
+	; still installed loses only its receipt: it reads as installed by its
+	; own installer (list / outdated still see it through its own version
+	; value), and is removed from Add/Remove Programs as before.
+	DeleteRegKey HKLM "Software\DisplayXR\Catalog"
+	; -----------------------------------------------------------------
+
 	ReadRegStr $0 HKLM "Software\DisplayXR\DisplayProcessors" "PreferredPlugin"
 	${If} $0 == "sim-display"
 		DeleteRegValue HKLM "Software\DisplayXR\DisplayProcessors" "PreferredPlugin"
@@ -2061,6 +2193,22 @@ Section "Uninstall"
 	RMDir /r "$INSTDIR\plugins\sim-conversion-blobs"
 	RMDir "$INSTDIR\plugins"
 
+	; Workspace-controller registrations whose binary is gone (the Shell's
+	; lives in $INSTDIR and went with the sweep above even when its own
+	; uninstaller did not finish). Needs the files gone, so it runs here.
+	Call un.DxrPruneOrphanControllers
+
+	; dxr-get's download cache (verified installer payloads, named by hash).
+	; Ours alone, and nothing reads it without dxr-get. The conversion model
+	; store (%ProgramData%\DisplayXR\Models or Models\Path) is NOT touched:
+	; it is large, expensive to fetch or build again, and other consumers may
+	; share it (see the top of this section).
+	ReadEnvStr $DxrProgramData "ProgramData"
+	${If} $DxrProgramData == ""
+		StrCpy $DxrProgramData "C:\ProgramData"
+	${EndIf}
+	RMDir /r "$DxrProgramData\DisplayXR\Downloads"
+
 	; Save uninstall log to temp before removing directory
 	StrCpy $0 "$TEMP\DisplayXR_uninstall.log"
 	Push $0
@@ -2073,9 +2221,18 @@ Section "Uninstall"
 	; NON-recursive (never /r): $PROGRAMFILES64\DisplayXR is shared with
 	; vendor plug-ins and workspace controllers installed as separate
 	; products (e.g. ...\DisplayXR\Plugins\<Vendor>), which must survive a
-	; runtime uninstall (#1803).
-	RMDir "$INSTDIR"
-	RMDir "$PROGRAMFILES64\DisplayXR"
+	; runtime uninstall (#1803). un.DxrPruneEmptyDirs removes only EMPTY
+	; directories (RMDir without /r, a few levels down), so it clears the
+	; empty folders other products' uninstallers leave behind (e.g. an
+	; emptied Plugins\<Vendor>) and keeps anything that still holds a file.
+	Push "$INSTDIR"
+	Call un.DxrPruneEmptyDirs
+	Push "$PROGRAMFILES64\DisplayXR"
+	Call un.DxrPruneEmptyDirs
+	; %ProgramData%\DisplayXR: same rule. A model store with blobs in it
+	; is not empty and stays, and so does the folder that holds it.
+	Push "$DxrProgramData\DisplayXR"
+	Call un.DxrPruneEmptyDirs
 
 	; Remove AppData directory
 	RMDir "$APPDATA\DisplayXR"
