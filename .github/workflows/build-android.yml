@@ -247,7 +247,10 @@ jobs:
       # refresh rate, raster correction, debug.cnsdk.sim_viewer. No loader API or
       # INTRODUCED_IN change for anything the plug-in calls. (v0.10.99/.100 = no
       # release.) versions.json cnsdk_services moves with it.
-      CNSDK_TAG: v0.10.104
+      # v0.10.108: matches leia-plugin v2.31.0 (built against
+      # cnsdk-android-0.10.108+226.95ce939). versions.json cnsdk_services moves
+      # with it.
+      CNSDK_TAG: v0.10.108
 
     steps:
 
