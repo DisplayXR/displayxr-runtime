@@ -514,8 +514,9 @@ c->mutex  →  render_mutex  →  { ws_snapshot_mutex, active_compositor_mutex,
   `weave_submit`); the lift thread never takes `immediate_ctx_mutex` (it owns a
   device of its own), and the IPC-side lift calls take `immediate_ctx_mutex` alone,
   for one blit or one copy. Frames cross between the service device and the lift
-  device only as keyed-mutex shared textures (two input slots, two output-ring
-  slots per stream), so neither thread ever waits on the other's GPU queue.
+  device only as keyed-mutex shared textures (two input slots, three output-ring
+  slots per stream: `U_LIFT_INPUT_SLOTS` / `U_LIFT_RING_SIZE`), so neither thread
+  ever waits on the other's GPU queue.
 - Never join the render thread under `render_mutex`; never hold
   `global_state.lock` across a compositor call.
 - **comp_multi (macOS / Linux / Android) has its own, separate order** (#1005):
