@@ -1103,7 +1103,8 @@ V2_ITEMS = {
                 "min_version": "1.34.8",
                 # Source (David, 2026-12-03): Leia's official download folder, whose
                 # manifest names one fixed-name file per platform, overwritten in place on
-                # every official release (`manifest_url`). It stands in for the GitHub
+                # every official release (`manifest_url`), plus the runtime's EULA
+                # (top-level `eula.url`, which becomes `terms_url`). It stands in for the GitHub
                 # releases of LeiaInc/LeiaSR-Runtime until those are public. The file is
                 # still downloaded, size- and sha256-checked against the manifest and
                 # Authenticode-checked here; dxr-get re-checks all of it on the machine.
@@ -1399,8 +1400,18 @@ def resolve_manifest_asset(name, src, verifier, download_dir):
         warn(f"{name}: {fname} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
         return None
     info(f"{name}: {fname} {size} bytes sha256={sha} signer={signer!r}")
-    return {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
-            "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
+    out = {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
+           "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
+    # The vendor's licence for the build, published in the same folder and named by the
+    # manifest's top-level `eula` block. Its link is stable (overwritten in place when the
+    # wording changes). Anything but an https link is left out, never guessed.
+    eula = man.get("eula")
+    terms = eula.get("url") if isinstance(eula, dict) else None
+    if isinstance(terms, str) and terms.startswith("https://"):
+        out["terms_url"] = terms
+    else:
+        warn(f"{name}: manifest names no https licence (`eula.url`); listed with no terms_url")
+    return out
 
 
 def resolve_external_assets(verifier, download_dir):
