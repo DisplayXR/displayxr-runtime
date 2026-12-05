@@ -44,13 +44,13 @@
  * @ingroup ipc_server
  */
 
+#include "xrt/xrt_config_os.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_display_status.h"
 #include "xrt/xrt_input_selection.h"
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_system.h"
 
-#include "os/os_process.h"
 #include "os/os_threading.h"
 #include "os/os_time.h"
 #include "util/u_rendering_modes.h"
@@ -67,6 +67,15 @@
 
 #if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
 #include "d3d11_service/comp_d3d11_service.h"
+#endif
+
+// The service's own pid (os_process is not built on Android).
+#ifdef XRT_OS_WINDOWS
+#include <process.h>
+#define STATUS_SELF_PID() ((int64_t)_getpid())
+#else
+#include <unistd.h>
+#define STATUS_SELF_PID() ((int64_t)getpid())
 #endif
 
 // COMP_MULTI_SHARED_SURFACE (header-only, safe everywhere): the desktop-Linux
@@ -801,7 +810,7 @@ static void
 fill_service(const struct ipc_server_status *st, struct xrt_status_service *out)
 {
 	memset(out, 0, sizeof(*out));
-	out->pid = (int64_t)os_process_current_pid();
+	out->pid = STATUS_SELF_PID();
 	out->start_unix_s = st->start_unix_s;
 	(void)snprintf(out->git_tag, sizeof(out->git_tag), "%s", u_git_tag);
 	// Read each build: file logging may open its file after the status state came up.
