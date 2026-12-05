@@ -7,39 +7,60 @@
 # Browser's first) can embed this one exe and run it on a box with no runtime.
 # Spec: docs/specs/runtime/dxr-get.md.
 
-add_executable(
-	dxr-get
-	get_main.c
-	get_core.c
-	get_http.c
-	get_verify.c
-	get_detect.c
-	${CMAKE_CURRENT_SOURCE_DIR}/../../../external/monocypher/monocypher.c
-	${CMAKE_CURRENT_SOURCE_DIR}/../../../external/monocypher/monocypher-ed25519.c
-	${CMAKE_CURRENT_SOURCE_DIR}/../../../external/cjson/cjson/cJSON.c
-	)
-target_include_directories(
-	dxr-get PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../external/monocypher ${CMAKE_CURRENT_SOURCE_DIR}/../../../external/cjson
-	)
-target_compile_definitions(dxr-get PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
-target_link_libraries(dxr-get PRIVATE winhttp wintrust crypt32 bcrypt setupapi shell32 ole32 advapi32)
-if(MSVC)
-	# Static CRT: it is copied into other installers and run on boxes that
-	# may not have the VC++ redistributable yet.
-	set_property(TARGET dxr-get PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-	target_link_options(
-		dxr-get PRIVATE "/MANIFEST:EMBED"
-		"/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../common/dpi_aware.manifest"
+set(_dxr_get_ext ${CMAKE_CURRENT_SOURCE_DIR}/../../../external)
+set(_dxr_get_common
+    get_main.c
+    get_core.c
+    get_verify.c
+    get_sig.c
+    ${_dxr_get_ext}/monocypher/monocypher.c
+    ${_dxr_get_ext}/monocypher/monocypher-ed25519.c
+    ${_dxr_get_ext}/cjson/cjson/cJSON.c
+    # Compiled in as a source file (no dependencies): SHA-256 for key ids and,
+    # on POSIX, for downloads. dxr-get still links nothing from the runtime.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../auxiliary/util/u_sha256.c
+    )
+
+if(WIN32)
+	add_executable(dxr-get ${_dxr_get_common} get_os_win.c get_http_win.c get_verify_win.c get_detect_win.c)
+	target_compile_definitions(
+		dxr-get PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE DXR_GET_PLATFORM="windows-x64"
 		)
+	target_link_libraries(dxr-get PRIVATE winhttp wintrust crypt32 bcrypt setupapi shell32 ole32 advapi32)
+	if(MSVC)
+		# Static CRT: it is copied into other installers and run on boxes that
+		# may not have the VC++ redistributable yet.
+		set_property(TARGET dxr-get PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+		target_link_options(
+			dxr-get PRIVATE "/MANIFEST:EMBED"
+			"/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../common/dpi_aware.manifest"
+			)
+	endif()
+else()
+	# ADR-064 step 5: the Linux engine. libcurl (libcurl.so.4: the same package
+	# name, libcurl4, on Ubuntu 22.04, and Provided by libcurl4t64 on 24.04 and
+	# 26.04; scripts/package_deb_linux.sh STABLE_SONAMES). macOS has no engine
+	# yet: get/CMakeLists.txt is not added there (targets/CMakeLists.txt).
+	find_package(CURL REQUIRED) # found by targets/CMakeLists.txt before this file is added
+	add_executable(
+		dxr-get ${_dxr_get_common} get_os_posix.c get_store_posix.c get_http_curl.c get_verify_posix.c
+		        get_detect_posix.c
+		)
+	target_compile_definitions(dxr-get PRIVATE _GNU_SOURCE DXR_GET_PLATFORM="linux-x86_64")
+	target_link_libraries(dxr-get PRIVATE CURL::libcurl)
 endif()
+target_include_directories(
+	dxr-get PRIVATE ${_dxr_get_ext}/monocypher ${_dxr_get_ext}/cjson ${CMAKE_CURRENT_SOURCE_DIR}/../../auxiliary
+	)
 
 # TEST ONLY. 64 hex digits of an Ed25519 public key that REPLACES the catalog
 # root keys in dxr-get, so a local fixture catalog signed with a throwaway key
 # (scripts/make_test_catalog.py) can be verified on a test machine without
 # signing test content with the production key. Compile time only: there is no
 # run-time override. Such a binary prints a banner on every run, reads local
-# catalog files only, is not installed into the package, and makes the
-# `installer` target fail. CI asserts no shipped dxr-get carries it.
+# catalog files only (and, on Linux, file:/// asset URLs), is not installed
+# into the package, and makes the `installer` target fail. CI asserts no
+# shipped dxr-get carries it (Windows and Linux).
 # Recipe: docs/specs/runtime/dxr-get.md, "Validating on a test machine".
 set(DXR_GET_TEST_ROOT_KEY
     ""
