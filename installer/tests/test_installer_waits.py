@@ -9,7 +9,8 @@ install section must be bounded, and its "timeout" answer must be reported
 instead of being taken as an exit code.
 
 These checks read installer/DisplayXRInstaller.nsi, installer/Catalog.nsh and
-src/xrt/targets/get/get_main.c as text. No NSIS and no Windows needed.
+src/xrt/targets/get/get_os_win.c (the Windows engine's child wait, which
+the installer runs) as text. No NSIS and no Windows needed.
 
     python3 installer/tests/test_installer_waits.py
 """
@@ -25,7 +26,8 @@ INSTALLER = HERE.parent
 ROOT = INSTALLER.parent
 NSI = INSTALLER / "DisplayXRInstaller.nsi"
 CATALOG = INSTALLER / "Catalog.nsh"
-GET_MAIN = ROOT / "src" / "xrt" / "targets" / "get" / "get_main.c"
+# The Windows half of dxr-get holds the child wait since the Linux engine (ADR-064 step 5).
+GET_MAIN = ROOT / "src" / "xrt" / "targets" / "get" / "get_os_win.c"
 
 # Programs that download or can block on the network / WMI. A call to one of
 # these from an nsExec without /TIMEOUT can hold the install page forever.

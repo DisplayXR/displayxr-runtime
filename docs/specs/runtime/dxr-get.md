@@ -173,8 +173,9 @@ more are given (at most 32). The other verbs still take one.
 ### --log-pipe
 
 `--log-pipe <token>` also sends every message `dxr-get` writes to stderr to a **named pipe the
-caller owns**: `\\.\pipe\dxr-get-log-<token>`. It exists for a front end that started `dxr-get`
-elevated and cannot read its output.
+caller owns**: `\\.\pipe\dxr-get-log-<token>` on Windows, the FIFO `/tmp/dxr-get-log-<token>` on
+Linux (§ Linux has the checks the engine makes before writing to it). It exists for a front end
+that started `dxr-get` elevated and has to read each item's result from it.
 
 `dxr-get` takes **no path to write a log to**. It may be running elevated on a command line
 that came from a process that is not, so anything the caller could aim would be an elevated
