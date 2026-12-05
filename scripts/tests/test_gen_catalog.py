@@ -18,6 +18,7 @@ here is that
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import copy
 import hashlib
@@ -1563,6 +1564,223 @@ class PendingSchema2Items(unittest.TestCase):
                 rc = gen_catalog.cmd_pending(argparse.Namespace(catalog=str(v1), v2=str(v2)))
         self.assertEqual(rc, 0)
         self.assertEqual(buf.getvalue(), "leia_plugin\nbrowser\nmedia-player\n")
+
+
+HAVE_CRYPTO = __import__("importlib").util.find_spec("cryptography") is not None
+
+
+def _throwaway_key(fill: int):
+    """A throwaway Ed25519 key made in the test (never stored): (private, signer entry)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.from_private_bytes(bytes([fill]) * 32)
+    raw = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return priv, {"kind": "ed25519", "key_id": gen_catalog.key_id(raw), "public_key": base64.b64encode(raw).decode()}
+
+
+def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
+    return {
+        "version": "1.2.0",
+        "file": "displayxr-model-builder_1.2.0_amd64.deb",
+        "size": 257514500,
+        "sha256": sha,
+        "key_id": key_id,
+        "urls": ["https://github.com/DisplayXR/displayxr-conversion-open/releases/download/"
+                 "model-builder-v1.2.0/displayxr-model-builder_1.2.0_amd64.deb",
+                 "https://api.github.com/repos/DisplayXR/displayxr-conversion-open/releases/assets/7"],
+        "package": "displayxr-model-builder",
+    }
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class LinuxAssets(unittest.TestCase):
+    """ADR-064 step 5: a linux-x86_64 asset, listed only when its detached signature verifies."""
+
+    def setUp(self):
+        self.priv, self.signer = _throwaway_key(1)
+        self.priv2, self.signer2 = _throwaway_key(2)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "model_builder")
+        self.deb = b"!<arch>\nfake debian package body\n"
+        self.sha = hashlib.sha256(self.deb).hexdigest()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def release(self, with_sig=True, sig_key=None, sig_body=None):
+        """A fake release of model-builder-v1.2.0: the .deb, and maybe `<deb>.sig`."""
+        name = "displayxr-model-builder_1.2.0_amd64.deb"
+        files = {name: self.deb}
+        if with_sig:
+            files[name + ".sig"] = sig_body if sig_body is not None else \
+                base64.b64encode((sig_key or self.priv).sign(self.deb)) + b"\n"
+        files[name + ".sig.json"] = b"{}"  # the provider's sidecar: never read
+        rel = {"tag_name": "model-builder-v1.2.0",
+               "assets": [{"name": n, "size": len(b), "id": i, "digest": "sha256:" + hashlib.sha256(b).hexdigest(),
+                           "browser_download_url": "https://example.invalid/" + n}
+                          for i, (n, b) in enumerate(files.items())]}
+        downloads = []
+
+        def fake_download(url, dest):
+            body = files[url.rsplit("/", 1)[1]]
+            downloads.append(url)
+            Path(dest).write_bytes(body)
+            return len(body), hashlib.sha256(body).hexdigest()
+        return rel, fake_download, downloads
+
+    def block(self, signers, **rel_kw):
+        rel, dl, downloads = self.release(**rel_kw)
+        with mock.patch.object(gen_catalog, "api_json", lambda p: rel), \
+                mock.patch.object(gen_catalog, "download", dl), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.linux_block(self.comp, "1.2.0", str(self.dir), signers=signers)
+        return out, err.getvalue(), downloads
+
+    def test_the_model_builder_names_its_deb(self):
+        self.assertEqual(self.comp["linux"], {"asset": "displayxr-model-builder_{v}_amd64.deb",
+                                              "package": "displayxr-model-builder"})
+
+    def test_no_production_key_yet_lists_nothing_and_touches_no_network(self):
+        self.assertEqual(gen_catalog.SIGNERS_LINUX, [])  # the production key does not exist yet
+        out, err, downloads = self.block([])
+        self.assertIsNone(out)
+        self.assertIn("SIGNERS_LINUX is empty", err)
+        self.assertEqual(downloads, [])
+
+    def test_signed_release_is_listed(self):
+        out, err, _ = self.block([self.signer])
+        self.assertEqual(out["key_id"], self.signer["key_id"])
+        self.assertEqual(out["sha256"], self.sha)
+        self.assertEqual(out["package"], "displayxr-model-builder")
+
+    def test_unsigned_release_keeps_the_windows_asset_alone(self):
+        out, err, _ = self.block([self.signer], with_sig=False)
+        self.assertIsNone(out)
+        self.assertIn("has no displayxr-model-builder_1.2.0_amd64.deb.sig", err)
+
+    def test_signature_by_an_unlisted_key_is_not_listed(self):
+        out, err, _ = self.block([self.signer], sig_key=self.priv2)
+        self.assertIsNone(out)
+        self.assertIn("does not verify", err)
+
+    def test_malformed_sig_is_not_listed(self):
+        out, _, _ = self.block([self.signer], sig_body=b"not base64\n")
+        self.assertIsNone(out)
+
+    def test_rotation_two_listed_keys(self):
+        out, _, _ = self.block([self.signer, self.signer2], sig_key=self.priv2)
+        self.assertEqual(out["key_id"], self.signer2["key_id"])
+        out, _, _ = self.block([self.signer, self.signer2], sig_key=self.priv)
+        self.assertEqual(out["key_id"], self.signer["key_id"])
+
+    def test_a_signer_whose_key_id_is_not_its_key_never_verifies(self):
+        liar = dict(self.signer2, key_id=self.signer["key_id"])  # the label of key 1 on key 2
+        out, _, _ = self.block([liar], sig_key=self.priv2)
+        self.assertIsNone(out)
+
+    def catalog(self, signers, lin=None):
+        extra = extra_fixture()
+        extra["model_builder"] = {"recommended": "1.2.0",
+                                  "windows": win("DisplayXRModelBuilderSetup-1.2.0.exe", "1.2.0", "8" * 64, ["/S"],
+                                                 "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")}
+        if lin is not None:
+            extra["model_builder"]["linux"] = lin
+        return gen_catalog.build_catalog_v2(v1_fixture(), extra=extra, linux_signers=signers)
+
+    def test_v2_item_carries_both_assets_and_validates(self):
+        cat = self.catalog([self.signer], linux_lin(self.signer["key_id"]))
+        item = next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")
+        a = item["assets"]["linux-x86_64"]
+        self.assertEqual(a["signature"], {"kind": "ed25519", "key_id": self.signer["key_id"]})
+        self.assertEqual(a["installer"]["kind"], "deb")
+        self.assertEqual(a["installed"], {"kind": "dpkg", "package": "displayxr-model-builder"})
+        self.assertEqual(a["uninstall"], {"kind": "package", "name": "displayxr-model-builder"})
+        self.assertIn("windows-x64", item["assets"])
+        self.assertEqual(cat["publishers"]["displayxr"]["signers"]["linux-x86_64"], [self.signer])
+        self.assertEqual(gen_catalog.validate_v2(cat), [])
+
+    def test_without_a_linux_block_nothing_linux_is_emitted(self):
+        cat = self.catalog([])
+        item = next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")
+        self.assertEqual(list(item["assets"]), ["windows-x64"])
+        self.assertNotIn("linux-x86_64", cat["publishers"]["displayxr"]["signers"])
+
+    def test_validator_refuses_what_the_engine_would(self):
+        def problems(mutate):
+            cat = self.catalog([self.signer], linux_lin(self.signer["key_id"]))
+            mutate(cat)
+            return "\n".join(gen_catalog.validate_v2(cat))
+
+        def asset(cat):
+            return next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")["assets"]["linux-x86_64"]
+        # a key the publisher was not delegated
+        self.assertIn("is not one of the publisher's linux-x86_64 signers",
+                      problems(lambda c: asset(c)["signature"].update(key_id=self.signer2["key_id"])))
+        # a signer entry whose key_id is not its public key's id
+        self.assertIn("is not the id of its public key", problems(
+            lambda c: c["publishers"]["displayxr"]["signers"]["linux-x86_64"][0].update(key_id="00000000")))
+        self.assertIn("public_key must be base64", problems(
+            lambda c: c["publishers"]["displayxr"]["signers"]["linux-x86_64"][0].update(public_key="AAAA")))
+        self.assertIn("needs a signature", problems(lambda c: asset(c).pop("signature")))
+        self.assertIn("installer.kind must be deb", problems(lambda c: asset(c)["installer"].update(kind="exe")))
+        self.assertIn("installed must be", problems(lambda c: asset(c).update(installed={"kind": "manifest"})))
+        self.assertIn("uninstall must be", problems(lambda c: asset(c)["uninstall"].update(name="x; rm")))
+        self.assertIn("a Linux asset is signed with ed25519", problems(
+            lambda c: asset(c).update(signature={"kind": "authenticode", "signer": "Leia, Inc."})))
+
+    def test_verify_assets_checks_the_detached_signature(self):
+        name = "displayxr-model-builder_1.2.0_amd64.deb"
+        (self.dir / name).write_bytes(self.deb)
+        lin = linux_lin(self.signer["key_id"], self.sha)
+        lin["size"] = len(self.deb)
+        cat = self.catalog([self.signer], lin)
+        (self.dir / (name + ".sig")).write_bytes(base64.b64encode(self.priv.sign(self.deb)) + b"\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gen_catalog.verify_linux_assets(cat, str(self.dir)), [])
+            (self.dir / (name + ".sig")).write_bytes(base64.b64encode(self.priv2.sign(self.deb)) + b"\n")
+            self.assertTrue(any("does not verify" in p for p in gen_catalog.verify_linux_assets(cat, str(self.dir))))
+            (self.dir / name).write_bytes(self.deb + b"x")
+            self.assertTrue(any("not the catalog's bytes" in p
+                                for p in gen_catalog.verify_linux_assets(cat, str(self.dir))))
+            self.assertEqual(gen_catalog.verify_linux_assets(cat, None), [])
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class SignAsset(unittest.TestCase):
+    """scripts/sign_asset.py: the reference signer writes the one-line form gen_catalog and dxr-get read."""
+
+    def test_sign_verify_round_trip(self):
+        import sign_asset
+        priv, signer = _throwaway_key(5)
+        from cryptography.hazmat.primitives import serialization
+        seed = priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                  serialization.NoEncryption())
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "k.seed").write_bytes(base64.b64encode(seed) + b"\n")
+            (t / "a.deb").write_bytes(b"package bytes")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sign_asset.main(["sign", str(t / "a.deb"), "--key-file", str(t / "k.seed")]), 0)
+            line = (t / "a.deb.sig").read_bytes()
+            self.assertEqual(len(line), 89)  # 88 base64 characters + LF, like stable.json.sig
+            self.assertTrue(line.endswith(b"\n") and line.count(b"\n") == 1)
+            self.assertEqual(gen_catalog.verify_detached(str(t / "a.deb"), line.decode(), [signer]),
+                             signer["key_id"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key", signer["public_key"],
+                                                  "--key-id", signer["key_id"]]), 0)
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key", signer["public_key"],
+                                                  "--key-id", "00000000"]), 1)
+                (t / "a.deb").write_bytes(b"package bytes!")
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key",
+                                                  signer["public_key"]]), 1)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sign_asset.main(["signer-entry", "--key-file", str(t / "k.seed")])
+            self.assertEqual(json.loads(out.getvalue()), signer)
+            self.assertEqual(gen_catalog.ed25519_signer_problems(signer), [])
 
 if __name__ == "__main__":
     unittest.main()

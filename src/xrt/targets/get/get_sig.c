@@ -121,7 +121,7 @@ dxr_asset_verify_detached(const struct dxr_catalog *c,
 		return DXR_GET_VERIFY;
 	}
 	if (sig_text == NULL) {
-		(void)snprintf(reason, reason_size, "no detached signature (.sig) for it could be had");
+		(void)snprintf(reason, reason_size, "no detached signature was published beside it (<asset URL>.sig)");
 		return DXR_GET_VERIFY;
 	}
 	// The whole body must be one signature: 64 bytes, then only its padding

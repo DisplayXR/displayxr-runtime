@@ -2573,7 +2573,7 @@ TEST_CASE("linux: the detached Ed25519 signature of an asset", "[get][linux][tru
 	{
 		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
 		CHECK(verify(cat, f, nullptr, &why) == DXR_GET_VERIFY);
-		CHECK(why.find("no detached signature") != std::string::npos);
+		CHECK(why.find("no detached signature was published") != std::string::npos);
 	}
 	SECTION("key_id is a label: one that is not its public key's id is refused")
 	{
