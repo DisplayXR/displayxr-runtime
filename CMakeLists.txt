@@ -422,8 +422,13 @@ option_with_deps(XRT_FEATURE_OPENXR_BODY_TRACKING_CALIBRATION_META "Enable XR_ME
 # WMR, which are core (not extension) profiles and stay. XR_EXT_hand_tracking
 # stays ON (Ultraleap serves it, gated at runtime by xrGetSystemProperties).
 # A vendor can flip any of these back on at configure time.
+#
+# XR_EXT_hand_interaction is ON: the Ultraleap hands provider serves its
+# analog pinch / grasp inputs (LeapC's own strengths) through an alternate
+# `ext/hand_interaction_ext` binding profile. Advertised unconditionally; with
+# no such provider the profile's paths simply never bind.
 option(XRT_FEATURE_OPENXR_INTERACTION_EXT_EYE_GAZE "Enable XR_EXT_eye_gaze_interaction" OFF)
-option(XRT_FEATURE_OPENXR_INTERACTION_EXT_HAND "Enable XR_EXT_hand_interaction" OFF)
+option(XRT_FEATURE_OPENXR_INTERACTION_EXT_HAND "Enable XR_EXT_hand_interaction" ON)
 option(XRT_FEATURE_OPENXR_INTERACTION_EXT_PALM_POSE "Enable XR_EXT_palm_pose" OFF)
 option(XRT_FEATURE_OPENXR_INTERACTION_ML2 "Enable XR_ML_ml2_controller_interaction" OFF)
 option(XRT_FEATURE_OPENXR_INTERACTION_MNDX "Enable XR_MNDX_ball_on_a_stick_controller, XR_MNDX_hydra and XR_MNDX_system_buttons" OFF)

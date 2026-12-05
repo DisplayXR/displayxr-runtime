@@ -16,6 +16,9 @@
  *   pattern), so `get_tracked_pose(at_time_ns)` predicts correctly;
  * - pinch → select click, grab → menu click (hysteresis so a wavering
  *   strength doesn't chatter);
+ * - the same two LeapC strengths UNTHRESHOLDED, as the XR_EXT_hand_interaction
+ *   analog inputs (`pinch_ext/value`, `grasp_ext/value`, + `ready_ext`),
+ *   reachable through an alternate `ext/hand_interaction_ext` binding profile;
  * - the full `xrt_hand_joint_set` is filled per hand and served via
  *   `get_hand_tracking`; the Tier-2 (#825) runtime wiring is in place
  *   (`claim_hand_tracking_roles` in target_builder_input_provider.c and the
@@ -74,6 +77,10 @@
 #define UL_GRIP 2
 #define UL_AIM 3
 #define UL_HAND_TRACKING 4
+#define UL_PINCH_VALUE 5
+#define UL_PINCH_READY 6
+#define UL_GRASP_VALUE 7
+#define UL_GRASP_READY 8
 
 /*!
  * Live device slots on the ONE process-scoped hub (#1545).
@@ -91,6 +98,13 @@
 // Pinch/grab hysteresis (LeapC strengths are 0..1).
 #define UL_PRESS_THRESHOLD 0.85f
 #define UL_RELEASE_THRESHOLD 0.55f
+
+//! A LeapC strength as an XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE value (NaN → 0).
+static inline float
+ul_clamp01(float v)
+{
+	return v > 1.0f ? 1.0f : (v > 0.0f ? v : 0.0f);
+}
 
 /*!
  * #941 idle watchdog: close our LeapC connection when no XR consumer has
@@ -153,6 +167,10 @@ struct ul_device
 	bool tracked;
 	bool btn_select;
 	bool btn_menu;
+	//! LeapC's own pinch / grab strength, 0..1, unthresholded (the tracker's
+	//! signal, not a fingertip-distance derivation).
+	float pinch_strength;
+	float grab_strength;
 	struct xrt_hand_joint_set joint_set;
 };
 
@@ -518,6 +536,8 @@ ul_handle_tracking_event(struct ul_hub *hub, const LEAP_TRACKING_EVENT *ev, int6
 			} else if (hand->grab_strength < UL_RELEASE_THRESHOLD) {
 				dev->btn_menu = false;
 			}
+			dev->pinch_strength = ul_clamp01(hand->pinch_strength);
+			dev->grab_strength = ul_clamp01(hand->grab_strength);
 			ul_process_hand(hub, hand, &dev->joint_set);
 		}
 		os_mutex_unlock(&hub->mutex);
@@ -535,6 +555,8 @@ ul_handle_tracking_event(struct ul_hub *hub, const LEAP_TRACKING_EVENT *ev, int6
 		dev->tracked = false;
 		dev->btn_select = false;
 		dev->btn_menu = false;
+		dev->pinch_strength = 0.0f;
+		dev->grab_strength = 0.0f;
 	}
 	os_mutex_unlock(&hub->mutex);
 }
@@ -562,6 +584,8 @@ ul_set_all_untracked(struct ul_hub *hub)
 			dev->tracked = false;
 			dev->btn_select = false;
 			dev->btn_menu = false;
+			dev->pinch_strength = 0.0f;
+			dev->grab_strength = 0.0f;
 		}
 	}
 	os_mutex_unlock(&hub->mutex);
@@ -1014,6 +1038,8 @@ ul_device_update_inputs(struct xrt_device *xdev)
 	bool tracked = dev->tracked;
 	bool select = dev->btn_select;
 	bool menu = dev->btn_menu;
+	float pinch = dev->pinch_strength;
+	float grasp = dev->grab_strength;
 	os_mutex_unlock(&dev->hub->mutex);
 
 	for (uint32_t i = 0; i < xdev->input_count; i++) {
@@ -1028,6 +1054,13 @@ ul_device_update_inputs(struct xrt_device *xdev)
 	}
 	xdev->inputs[UL_SELECT].value.boolean = select;
 	xdev->inputs[UL_MENU].value.boolean = menu;
+
+	// XR_EXT_hand_interaction: the tracker's strengths as-is. `ready_ext`
+	// is "the hand is observed", which is all LeapC states about it.
+	xdev->inputs[UL_PINCH_VALUE].value.vec1.x = pinch;
+	xdev->inputs[UL_PINCH_READY].value.boolean = true;
+	xdev->inputs[UL_GRASP_VALUE].value.vec1.x = grasp;
+	xdev->inputs[UL_GRASP_READY].value.boolean = true;
 
 	return XRT_SUCCESS;
 }
@@ -1124,14 +1157,42 @@ ul_device_set_output(struct xrt_device *xdev, enum xrt_output_name name, const s
  *
  */
 
+// Order = the UL_* indices above.
 static enum xrt_input_name ul_inputs_left[] = {
     XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_SIMPLE_MENU_CLICK,    XRT_INPUT_SIMPLE_GRIP_POSE,
-    XRT_INPUT_SIMPLE_AIM_POSE,     XRT_INPUT_HT_UNOBSTRUCTED_LEFT,
+    XRT_INPUT_SIMPLE_AIM_POSE,     XRT_INPUT_HT_UNOBSTRUCTED_LEFT, XRT_INPUT_HAND_PINCH_VALUE,
+    XRT_INPUT_HAND_PINCH_READY,    XRT_INPUT_HAND_GRASP_VALUE,     XRT_INPUT_HAND_GRASP_READY,
 };
 
 static enum xrt_input_name ul_inputs_right[] = {
     XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_SIMPLE_MENU_CLICK,     XRT_INPUT_SIMPLE_GRIP_POSE,
-    XRT_INPUT_SIMPLE_AIM_POSE,     XRT_INPUT_HT_UNOBSTRUCTED_RIGHT,
+    XRT_INPUT_SIMPLE_AIM_POSE,     XRT_INPUT_HT_UNOBSTRUCTED_RIGHT, XRT_INPUT_HAND_PINCH_VALUE,
+    XRT_INPUT_HAND_PINCH_READY,    XRT_INPUT_HAND_GRASP_VALUE,      XRT_INPUT_HAND_GRASP_READY,
+};
+
+/*
+ * Alternate profile: /interaction_profiles/ext/hand_interaction_ext
+ * (XR_EXT_hand_interaction). The device stays a khr/simple_controller by name
+ * (the arbiter's profile-stability rule and every existing app depend on it);
+ * this remap is what an app gets when it suggests hand_interaction_ext and NOT
+ * khr/simple_controller — the primary name wins when both are suggested
+ * (oxr_find_profile_for_device). pinch_ext/pose, poke_ext/pose and
+ * aim_activate_ext are not served.
+ */
+static struct xrt_binding_input_pair ul_hand_interaction_inputs[] = {
+    {XRT_INPUT_HAND_GRIP_POSE, XRT_INPUT_SIMPLE_GRIP_POSE},   {XRT_INPUT_HAND_AIM_POSE, XRT_INPUT_SIMPLE_AIM_POSE},
+    {XRT_INPUT_HAND_PINCH_VALUE, XRT_INPUT_HAND_PINCH_VALUE}, {XRT_INPUT_HAND_PINCH_READY, XRT_INPUT_HAND_PINCH_READY},
+    {XRT_INPUT_HAND_GRASP_VALUE, XRT_INPUT_HAND_GRASP_VALUE}, {XRT_INPUT_HAND_GRASP_READY, XRT_INPUT_HAND_GRASP_READY},
+};
+
+static struct xrt_binding_profile ul_binding_profiles[] = {
+    {
+        XRT_DEVICE_EXT_HAND_INTERACTION,
+        ul_hand_interaction_inputs,
+        ARRAY_SIZE(ul_hand_interaction_inputs),
+        NULL,
+        0,
+    },
 };
 
 static enum xrt_output_name ul_outputs_array[] = {
@@ -1158,6 +1219,8 @@ ul_create_device(struct ul_hub *hub, int hand)
 	dev->base.supported.position_tracking = true;
 	dev->base.supported.hand_tracking = true;
 	dev->base.name = XRT_DEVICE_SIMPLE_CONTROLLER;
+	dev->base.binding_profiles = ul_binding_profiles;
+	dev->base.binding_profile_count = ARRAY_SIZE(ul_binding_profiles);
 	dev->base.device_type = is_left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 
 	// 6DOF — origin type must not stay TRACKING_TYPE_NONE, or the
