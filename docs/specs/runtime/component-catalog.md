@@ -402,7 +402,7 @@ its external prerequisites. For each one a client resumes an interrupted downloa
 HTTP `Range` request, accepts only a complete file of exactly `size` bytes, compares its
 SHA-256 with `sha256`, and then checks the signature. All assets of a selection are fetched
 and verified before the first installer runs. What `dxr-get` does today, read from
-`get_http.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
+`get_http_win.c` / `get_http_curl.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
 starts over when the server ignores the range), retries transport errors with backoff, falls
 back to the next URL, names the finished file by its hash so a cached copy is reused only if
 it hashes to the catalog's digest, discards a file whose hash differs, and has no override
@@ -411,7 +411,7 @@ order, with the total size known up front.
 
 **EDID ids are little-endian words.** In an `edid` rule, `man` and `prod` are the 16-bit
 words at EDID bytes 8-9 and 10-11, **both read little-endian**, written in decimal. That is
-how `dxr-get` reads a monitor (`get_detect.c`: `edid[8] | edid[9] << 8`) and the convention
+how `dxr-get` reads a monitor (`get_detect_win.c`: `edid[8] | edid[9] << 8`) and the convention
 of the display plug-in's own table. Dell's bytes `0x10 0xAC` are therefore `man` = `44048`
 (`0xAC10`), and product `0x4147` is `prod` = `16711`. It is not the big-endian word the
 three-letter PNP id is packed in: a rule written from the PNP id would be `4268` (`0x10AC`)

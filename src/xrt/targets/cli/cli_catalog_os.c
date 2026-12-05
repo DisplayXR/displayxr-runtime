@@ -545,7 +545,7 @@ pin_file(const wchar_t *file)
 }
 
 /*
- * The same check dxr-get makes of a downloaded installer (get_verify.c): a
+ * The same check dxr-get makes of a downloaded installer (get_verify_win.c): a
  * valid Authenticode signature that chains to a trusted root, and the leaf
  * certificate's display name. No revocation fetch: the check must not wait
  * on the network, and it runs before a consent prompt that names the
