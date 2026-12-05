@@ -107,6 +107,9 @@ static struct
 	char sat_ids[XRT_CONV_LOADER_MAX_ENTRIES][64]; //!< provider id of sat_hosts[i]
 	uint32_t sat_count;
 	uint64_t adapter_luid;
+	//! POSIX: the satellite GPU lane factory of the installed Vulkan glue (on_gpu).
+	bool (*host_lane_create)(void *ud, struct conv_host_proxy_gpu_ops *out);
+	void *host_lane_ud;
 
 	char cache_path[600];
 
@@ -288,6 +291,33 @@ dp_lift_enabled_by_policy(void)
  * The ingest adapter is known: every satellite is (re)spawned on it, and gets
  * its D3D11 lane there (opened only now, so it can never sit on another adapter).
  */
+#ifdef CONV_HAVE_HOST_PROXY
+/*!
+ * One satellite's GPU lane on @p luid: the installed glue's (POSIX Vulkan) or
+ * the service's own D3D11 one. Lock not held.
+ */
+static bool
+satellite_lane_create(uint64_t luid, struct conv_host_proxy_gpu_ops *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (luid == 0) {
+		return false;
+	}
+	os_mutex_lock(&g.mtx);
+	bool (*fn)(void *, struct conv_host_proxy_gpu_ops *) = g.host_lane_create;
+	void *ud = g.host_lane_ud;
+	os_mutex_unlock(&g.mtx);
+	if (fn != NULL) {
+		return fn(ud, out);
+	}
+#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
+	return d3d11_conv_host_lane_create(luid, out);
+#else
+	return false;
+#endif
+}
+#endif
+
 static void
 satellites_set_adapter(uint64_t luid)
 {
@@ -300,13 +330,10 @@ satellites_set_adapter(uint64_t luid)
 	for (uint32_t i = 0; i < n; i++) {
 #ifdef CONV_HAVE_HOST_PROXY
 		const struct conv_host_proxy_gpu_ops *gp = NULL;
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
 		struct conv_host_proxy_gpu_ops gpu;
-		memset(&gpu, 0, sizeof(gpu));
-		if (d3d11_conv_host_lane_create(luid, &gpu)) {
+		if (satellite_lane_create(luid, &gpu)) {
 			gp = &gpu;
 		}
-#endif
 		conv_host_proxy_set_adapter(hosts[i], luid, gp);
 #else
 		(void)hosts;
@@ -435,10 +462,18 @@ on_gpu(void *ud, const struct ipc_server_conv_gpu *gpu)
 		memset(&g.dp_lift_backend, 0, sizeof(g.dp_lift_backend));
 		g.dp_lift_offer_known = false;
 		os_mutex_unlock(&g.dp_lift_mtx);
+		os_mutex_lock(&g.mtx);
+		g.host_lane_create = NULL;
+		g.host_lane_ud = NULL;
+		os_mutex_unlock(&g.mtx);
 		service_conversion_set_gpu_alloc(NULL);
 		return;
 	}
 	service_conversion_set_gpu_alloc(&gpu->alloc);
+	os_mutex_lock(&g.mtx);
+	g.host_lane_create = gpu->host_lane_create;
+	g.host_lane_ud = gpu->host_lane_ud;
+	os_mutex_unlock(&g.mtx);
 	if (gpu->adapter_luid != 0) {
 		satellites_set_adapter(gpu->adapter_luid);
 	}
@@ -865,22 +900,18 @@ satellite_host_create(const struct xrt_conversion_plugin_entry *e, struct conv_h
 	cfg.adapter_luid = g.adapter_luid; // 0 until the GPU side attached (satellites_set_adapter)
 	os_mutex_unlock(&g.mtx);
 	// The host writes its own log (DisplayXR_conversion-host_<id>.<pid>_<ts>.log).
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
-	// The GPU lane: NT-handle textures + the host's shared fence, observed on
-	// the CPU (the fence rule) -- on the ingest adapter only, so not before it
-	// is known. Without it the satellite serves CPU images only.
+	// The GPU lane: Windows, NT-handle textures + the host's shared fence,
+	// observed on the CPU (the fence rule); POSIX, the Vulkan glue's OPAQUE_FD
+	// lane (no fences) -- on the ingest adapter only, so not before it is known.
+	// Without it the satellite serves CPU images only.
 	struct conv_host_proxy_gpu_ops gpu;
-	memset(&gpu, 0, sizeof(gpu));
-	if (cfg.adapter_luid != 0 && d3d11_conv_host_lane_create(cfg.adapter_luid, &gpu)) {
+	if (satellite_lane_create(cfg.adapter_luid, &gpu)) {
 		cfg.gpu = &gpu;
 	}
-#endif
 	const xrt_result_t r = conv_host_proxy_create(&cfg, out);
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
-	if (r != XRT_SUCCESS && cfg.gpu != NULL) {
+	if (r != XRT_SUCCESS && cfg.gpu != NULL && gpu.destroy != NULL) {
 		gpu.destroy(gpu.ud);
 	}
-#endif
 	if (r != XRT_SUCCESS) {
 		(void)snprintf(why, why_size, "the host proxy could not be created (%d)", (int)r);
 		return false;

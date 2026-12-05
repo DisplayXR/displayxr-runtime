@@ -106,6 +106,35 @@ extern "C" {
 //! Bytes of a git tag / provider id, NUL-terminated.
 #define CONV_HOST_WIRE_TAG_MAX 64u
 
+/*!
+ * POSIX GPU lane: the 64-bit adapter id the service passes as --adapter-luid
+ * and the host reports in hello, folded from the Vulkan deviceUUID
+ * (VkPhysicalDeviceIDProperties; deviceLUID is rarely valid on Linux). Both
+ * sides fold the same way, so the host finds the service's physical device by
+ * enumerating and comparing. Never 0 (0 = CPU lane only).
+ */
+static inline uint64_t
+conv_host_wire_adapter_id_from_uuid(const uint8_t uuid[16])
+{
+	uint64_t lo = 0, hi = 0;
+	memcpy(&lo, uuid, 8);
+	memcpy(&hi, uuid + 8, 8);
+	const uint64_t id = lo ^ (hi * 0x9E3779B97F4A7C15ull);
+	return id != 0 ? id : 1u;
+}
+
+/*!
+ * POSIX GPU lane memory (XRT_CONV_MEM_VK_OPAQUE_FD across the satellite
+ * boundary, both directions). Rows of row_stride bytes from offset 0 of an
+ * allocation of byte_size bytes, NEVER a dedicated allocation (the importer --
+ * Vulkan in the service, CUDA / Vulkan in the provider -- is not told).
+ * Host outputs are VkBuffers created with exactly CONV_HOST_WIRE_VK_BUFFER_USAGE
+ * (TRANSFER_SRC | TRANSFER_DST) in the first DEVICE_LOCAL memory type their
+ * requirements allow: the service imports with the same create info, which
+ * OPAQUE_FD requires (same allocationSize and memoryTypeIndex).
+ */
+#define CONV_HOST_WIRE_VK_BUFFER_USAGE 0x3u
+
 //! Bytes of a forwarded log line, NUL-terminated.
 #define CONV_HOST_WIRE_LOG_MAX 480u
 

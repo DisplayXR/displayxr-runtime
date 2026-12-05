@@ -45,6 +45,9 @@
 #ifdef XRT_OS_WINDOWS
 #include "conv_host_d3d11.h"
 #endif
+#ifdef CONV_HOST_HAVE_VK
+#include "conv_host_vk.h"
+#endif
 
 #include "xrt/xrt_config_os.h"
 #include "os/os_process.h"
@@ -137,6 +140,7 @@ main(int argc, char *argv[])
 
 	// 5. The device, on the service's adapter only.
 	struct conv_host_d3d11 *d3d11 = NULL;
+	struct conv_host_vk *vk = NULL;
 	uint64_t opened_luid = 0;
 #ifdef XRT_OS_WINDOWS
 	if (args.has_adapter_luid) {
@@ -151,9 +155,24 @@ main(int argc, char *argv[])
 		U_LOG_W("conversion host: D3D11 device on '%s' (0x%016llx)", conv_host_d3d11_adapter_name(d3d11),
 		        (unsigned long long)opened_luid);
 	}
+#elif defined(CONV_HOST_HAVE_VK)
+	// POSIX GPU lane: --adapter-luid is the service's folded Vulkan deviceUUID.
+	// Unlike D3D11 a missing device is not fatal: the host serves the CPU lane
+	// (hello reports adapter 0, the service then hands it CPU images only).
+	if (args.has_adapter_luid && args.adapter_luid != 0) {
+		vk = conv_host_vk_create(args.adapter_luid, reason, sizeof(reason));
+		if (vk == NULL) {
+			U_LOG_W("conversion host: no GPU lane on adapter %016llx (%s): CPU lane only",
+			        (unsigned long long)args.adapter_luid, reason);
+		} else {
+			opened_luid = args.adapter_luid;
+			U_LOG_W("conversion host: Vulkan GPU lane on '%s' (adapter id %016llx)", conv_host_vk_device_name(vk),
+			        (unsigned long long)opened_luid);
+		}
+	}
 #else
 	if (args.has_adapter_luid) {
-		U_LOG_I("conversion host: adapter LUID ignored on this platform (CPU lane only in P2)");
+		U_LOG_I("conversion host: adapter LUID ignored on this platform (CPU lane only)");
 	}
 #endif
 
@@ -174,6 +193,7 @@ main(int argc, char *argv[])
 		    .provider_id = args.provider_id,
 		    .provider = &provider,
 		    .d3d11 = d3d11,
+		    .vk = vk,
 		    .adapter_luid = opened_luid,
 		    .idle_exit_ms = args.idle_exit_ms,
 		};
@@ -189,6 +209,13 @@ main(int argc, char *argv[])
 	}
 #else
 	(void)d3d11;
+#endif
+#ifdef CONV_HOST_HAVE_VK
+	if (code != CONV_HOST_EXIT_UPDATE) {
+		conv_host_vk_destroy(&vk); // after the provider: its imports of our buffers are gone
+	}
+#else
+	(void)vk;
 #endif
 	return finish(code);
 }
