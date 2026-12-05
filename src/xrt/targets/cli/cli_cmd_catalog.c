@@ -21,6 +21,7 @@
 #include "cli_component_options.h"
 
 #include "xrt/xrt_component_license.h"
+#include "xrt/xrt_config_os.h"
 
 #include "target_plugin_loader.h"
 #include "target_input_plugin_loader.h"
@@ -80,6 +81,12 @@ cli_cmd_catalog(int argc, const char **argv)
 	    .run_elevated = cli_catalog_os_run_elevated,
 	    .is_interactive = cli_catalog_os_is_interactive,
 	    .signer = cli_catalog_os_signer,
+#ifdef XRT_OS_LINUX_DESKTOP
+	    // No OS signer check: the engine is started as root only when it is a
+	    // root-owned installed file, and pkexec keeps this terminal.
+	    .engine_owner_trusted = cli_catalog_os_engine_owner_trusted,
+	    .elevated_output_shown = true,
+#endif
 	    .log_open = cli_catalog_os_log_open,
 	    .log_take = cli_catalog_os_log_take,
 	    .absolute_path = cli_catalog_os_absolute_path,
