@@ -16,6 +16,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using DisplayXR.Dashboard.Feed;
 using DisplayXR.Dashboard.Model;
@@ -26,7 +27,7 @@ namespace DisplayXR.Dashboard;
 
 /// <summary>
 /// The shell: a left navigation rail with badges, a header (page title and
-/// caption, the feed's source pill, Refresh, Copy report), the feed
+/// caption, the feed's source pill, Refresh, Copy report, Save report…), the feed
 /// banners, and the scrolling page host. Built in code, like its pages.
 /// </summary>
 public sealed class MainWindow : Window
@@ -55,6 +56,7 @@ public sealed class MainWindow : Window
     private readonly TextBlock _railFoot = U.Text("", "meta");
     private string _bannerKey = "";
     private IDisposable? _toastTimer;
+    private bool _reportBusy; // a report is being built: Copy / Save wait for it
     private bool _shutdown;
 
     public MainWindow(string startPage)
@@ -273,7 +275,9 @@ public sealed class MainWindow : Window
         var refresh = U.Button("Refresh", Refresh, "outline", "sm");
         ToolTip.SetTip(refresh, "Read everything again");
         var copy = U.Button("Copy report", () => _ = CopyDiagnostics(), "outline", "sm");
-        ToolTip.SetTip(copy, "Copy the full status (JSON) to the clipboard, for a bug report or for support");
+        ToolTip.SetTip(copy, "Copy a support report (JSON: versions, status, components, log tails; user and machine names redacted) to the clipboard");
+        var save = U.Button("Save report…", () => _ = SaveReport(), "outline", "sm");
+        ToolTip.SetTip(save, "Save a support report with the newest logs (zip, 5 MB at most; user and machine names redacted)");
 
         _pill.Classes.Add("field");
         _pill.Padding = new Thickness(11, 5);
@@ -284,7 +288,7 @@ public sealed class MainWindow : Window
         _pill.Child = U.HStack(8, _pillDot, _pillText);
         _pill.VerticalAlignment = VerticalAlignment.Center;
 
-        var globalActions = U.HStack(10, _pill, refresh, copy);
+        var globalActions = U.HStack(10, _pill, refresh, copy, save);
         globalActions.VerticalAlignment = VerticalAlignment.Center;
         _title.TextTrimming = TextTrimming.CharacterEllipsis;
         _title.VerticalAlignment = VerticalAlignment.Center;
@@ -504,31 +508,81 @@ public sealed class MainWindow : Window
         ShowToast("Refreshed");
     }
 
+    /// <summary>
+    /// The support report from <c>displayxr-cli report --json</c>; when the CLI
+    /// is missing or fails, the status snapshot the feed holds (the old Copy
+    /// report), with the reason in the toast.
+    /// </summary>
     private async Task CopyDiagnostics()
     {
-        var s = _feed.Snapshot;
-        string text;
-        if (s is null)
+        if (_reportBusy) return;
+        _reportBusy = true;
+        try
         {
-            text = "{ \"note\": \"no status snapshot yet\" }";
+            ShowToast("Building the report…", TimeSpan.FromSeconds(30));
+            var r = await _ctx.Cli.RunAsync(SupportReport.CopyArgs, SupportReport.Timeout);
+            if (SupportReport.CopyText(r) is { } report)
+            {
+                await CopyAsync(report);
+                ShowToast("Report copied");
+                return;
+            }
+            string note = SupportReport.FailureNote(r);
+            DashboardLog.Info($"copy report: {note}; copying the status snapshot instead");
+            var s = _feed.Snapshot;
+            await CopyAsync(SupportReport.StatusFallback(s?.RawJson));
+            ShowToast(s is null ? $"{note}. Nothing else to copy yet" : $"{note}. Copied the status only",
+                TimeSpan.FromSeconds(10), Level.Warn);
         }
-        else
+        finally
         {
-            try
-            {
-                using var doc = JsonDocument.Parse(s.RawJson);
-                using var ms = new MemoryStream();
-                using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
-                    doc.WriteTo(w);
-                text = Encoding.UTF8.GetString(ms.ToArray());
-            }
-            catch (Exception)
-            {
-                text = s.RawJson;
-            }
+            _reportBusy = false;
         }
-        await CopyAsync(text);
-        ShowToast(s is null ? "Nothing to copy yet" : "Report copied");
+    }
+
+    /// <summary>"Save report…": a save dialog, then <c>displayxr-cli report --json --zip &lt;path&gt;</c>.</summary>
+    private async Task SaveReport()
+    {
+        if (_reportBusy) return;
+        IStorageFile? file;
+        try
+        {
+            file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Save support report",
+                SuggestedFileName = SupportReport.DefaultFileName(DateTime.Now),
+                DefaultExtension = "zip",
+                ShowOverwritePrompt = true,
+                FileTypeChoices = new[] { new FilePickerFileType("Zip archive") { Patterns = new[] { "*.zip" } } },
+            });
+        }
+        catch (Exception ex)
+        {
+            DashboardLog.Error("save report dialog", ex);
+            ShowToast("Could not open the save dialog", TimeSpan.FromSeconds(6), Level.Critical);
+            return;
+        }
+        if (file is null) return; // cancelled
+        string? path = file.TryGetLocalPath();
+        file.Dispose();
+        if (path is null)
+        {
+            ShowToast("Choose a folder on this computer", TimeSpan.FromSeconds(6), Level.Warn);
+            return;
+        }
+        _reportBusy = true;
+        try
+        {
+            ShowToast("Saving the report…", TimeSpan.FromSeconds(30));
+            var r = await _ctx.Cli.RunAsync(SupportReport.SaveArgs(path), SupportReport.Timeout);
+            var (ok, message) = SupportReport.SaveOutcome(r, path);
+            if (!ok) DashboardLog.Info($"save report: {message}");
+            ShowToast(message, TimeSpan.FromSeconds(ok ? 4 : 10), ok ? Level.Ok : Level.Critical);
+        }
+        finally
+        {
+            _reportBusy = false;
+        }
     }
 
     private async Task CopyAsync(string text)
@@ -544,11 +598,14 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void ShowToast(string text)
+    private void ShowToast(string text) => ShowToast(text, TimeSpan.FromSeconds(2.5));
+
+    private void ShowToast(string text, TimeSpan duration, Level level = Level.Ok)
     {
         _toast.Text = text;
+        _toast.Foreground = Tokens.For(level);
         _toastTimer?.Dispose();
-        _toastTimer = DispatcherTimer.RunOnce(() => _toast.Text = "", TimeSpan.FromSeconds(2.5));
+        _toastTimer = DispatcherTimer.RunOnce(() => _toast.Text = "", duration);
     }
 
     // ── Window ──────────────────────────────────────────────────────────────
