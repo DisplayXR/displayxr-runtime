@@ -15,10 +15,11 @@
  * creates and reads (cli_catalog_os_log_open; the writer is
  * get_log_channel.h). The engine is given a token, never a path.
  *
- * Windows is the platform with an engine. The POSIX `run` exists so the unit
- * test can drive the front end with its fake engine on macOS and Linux;
- * @ref cli_catalog_os_locate_engine never finds one there, so the shipped CLI
- * never reaches it.
+ * Windows and Linux have an engine (ADR-064 step 5). On Linux the elevated
+ * start is pkexec, at its fixed path, and only for an engine that is a
+ * root-owned installed file (cli_catalog_os_engine_owner_trusted). macOS has
+ * none yet: @ref cli_catalog_os_locate_engine finds nothing there, and its
+ * POSIX `run` serves the unit test's fake engine only.
  *
  * @ingroup targets_cli
  */
@@ -739,6 +740,53 @@ cli_catalog_os_absolute_path(void *ud, const char *path, char *out, size_t cap)
 #include <time.h>
 #include <unistd.h>
 
+#ifdef XRT_OS_LINUX_DESKTOP
+//! The runtime package's tool directory (scripts/package_deb_linux.sh).
+#define DXR_LINUX_TOOLS_DIR "/usr/lib/displayxr/bin"
+//! pkexec at its fixed path: never looked up on PATH, because what it runs is root.
+#define PKEXEC "/usr/bin/pkexec"
+
+//! A regular, executable file.
+static bool
+is_exe(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+bool
+cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap)
+{
+	if (cap > 0) {
+		out[0] = '\0';
+	}
+	// Next to this executable (the package's tool directory, a tarball's bin/,
+	// a dev tree whose CLI and engine were put side by side), then the
+	// package's tool directory. Never a path from the environment: it may be
+	// started as root.
+	char self[1024];
+	const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+	if (n > 0) {
+		self[n] = '\0';
+		char *slash = strrchr(self, '/');
+		if (slash != NULL) {
+			*slash = '\0';
+			if ((size_t)snprintf(out, cap, "%s/dxr-get", self) < cap && is_exe(out)) {
+				return true;
+			}
+		}
+	}
+	if ((size_t)snprintf(out, cap, "%s/dxr-get", DXR_LINUX_TOOLS_DIR) < cap && is_exe(out)) {
+		return true;
+	}
+	out[0] = '\0';
+	(void)snprintf(why, why_cap,
+	               "the install engine (dxr-get) was not found next to displayxr-cli or in %s. Nothing was "
+	               "listed or changed. It ships in the DisplayXR runtime package; reinstall it.",
+	               DXR_LINUX_TOOLS_DIR);
+	return false;
+}
+#else
 bool
 cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap)
 {
@@ -746,11 +794,12 @@ cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap)
 		out[0] = '\0';
 	}
 	(void)snprintf(why, why_cap,
-	               "the install engine (dxr-get) exists on Windows only for now; macOS and Linux get one with "
-	               "ADR-064 step 5. Nothing was listed or changed. Until then, install components from "
-	               "their own packages.");
+	               "the install engine (dxr-get) exists on Windows and Linux; macOS has none yet (ADR-064 "
+	               "step 5). Nothing was listed or changed. Until then, install components from their own "
+	               "packages.");
 	return false;
 }
+#endif
 
 static uint64_t
 now_ms(void)
@@ -904,10 +953,45 @@ cli_catalog_os_run(void *ud, struct cli_catalog_run *r)
 enum cli_catalog_run_status
 cli_catalog_os_run_elevated(void *ud, struct cli_catalog_run *r)
 {
-	(void)ud;
 	r->out = NULL;
 	r->exit_code = -1;
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (access(PKEXEC, X_OK) != 0 || r->exe == NULL || r->exe[0] != '/') {
+		return CLI_CATALOG_RUN_UNSUPPORTED;
+	}
+	// `pkexec <engine> <args>`: one consent prompt (a desktop's polkit agent,
+	// or pkttyagent in the terminal). The engine keeps this terminal's stderr,
+	// so its progress shows live; its per-item results also come through the
+	// log channel (--log-pipe), so no outcome is guessed from the exit code.
+	const char **args = (const char **)calloc((size_t)r->n_args + 1, sizeof(char *));
+	if (args == NULL) {
+		return CLI_CATALOG_RUN_FAILED;
+	}
+	args[0] = r->exe;
+	for (int i = 0; i < r->n_args; i++) {
+		args[i + 1] = r->args[i];
+	}
+	struct cli_catalog_run pk = *r;
+	pk.exe = PKEXEC;
+	pk.args = args;
+	pk.n_args = r->n_args + 1;
+	pk.capture_stdout = false;
+	const enum cli_catalog_run_status st = cli_catalog_os_run(ud, &pk);
+	free(args);
+	if (st != CLI_CATALOG_RUN_OK) {
+		return st;
+	}
+	// pkexec: 126 = the dialog was dismissed, 127 = not authorised or it
+	// failed. dxr-get never exits with either.
+	if (pk.exit_code == 126 || pk.exit_code == 127) {
+		return CLI_CATALOG_RUN_DECLINED;
+	}
+	r->exit_code = pk.exit_code;
+	return CLI_CATALOG_RUN_OK;
+#else
+	(void)ud;
 	return CLI_CATALOG_RUN_UNSUPPORTED;
+#endif
 }
 
 bool
@@ -925,7 +1009,61 @@ cli_catalog_os_signer(void *ud, const char *path, char *signer, size_t cap)
 	if (cap > 0) {
 		signer[0] = '\0';
 	}
-	return false; // no engine, no elevated start, nothing to verify
+	return false; // POSIX has no OS signer check: cli_catalog_os_engine_owner_trusted is the test
+}
+
+/*!
+ * Every directory from @p path's parent up to `/` is owned by root and
+ * writable by nobody else: nobody but root can swap the file under the name.
+ */
+static bool
+ancestors_root_only(const char *path, char *why, size_t cap)
+{
+	char dir[1024];
+	(void)snprintf(dir, sizeof(dir), "%s", path);
+	for (;;) {
+		char *slash = strrchr(dir, '/');
+		if (slash == NULL) {
+			return true;
+		}
+		if (slash == dir) {
+			slash[1] = '\0';
+		} else {
+			*slash = '\0';
+		}
+		struct stat st;
+		if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 022) != 0) {
+			(void)snprintf(why, cap, "%s is not a directory only root can write", dir);
+			return false;
+		}
+		if (strcmp(dir, "/") == 0) {
+			return true;
+		}
+	}
+}
+
+bool
+cli_catalog_os_engine_owner_trusted(void *ud, const char *path, char *why, size_t cap)
+{
+	(void)ud;
+	char real[4096];
+	if (path == NULL || realpath(path, real) == NULL) {
+		(void)snprintf(why, cap, "dxr-get cannot be resolved to a file");
+		return false;
+	}
+	struct stat st;
+	if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) {
+		(void)snprintf(why, cap, "%s is not a regular file", real);
+		return false;
+	}
+	if (st.st_uid != 0 || (st.st_mode & 022) != 0) {
+		(void)snprintf(why, cap,
+		               "%s is not owned by root, or others may write it: only an installed engine (the "
+		               "runtime package's) is started as root",
+		               real);
+		return false;
+	}
+	return ancestors_root_only(real, why, cap);
 }
 
 bool
