@@ -813,9 +813,10 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 
 	CHECK(keys(d.root) == V{"schema", "source", "generation", "runtime", "plugins", "screens", "clients",
 	                        "workspace", "warnings", "conv_providers", "conv_tasks", "input_holders",
-	                        "dp_preference", "source_reason", "source_detail", "service",
-	                        "reporter"}); // ADR-053 (#2006), ADR-034 Am.5 (#2181), global DP choice, why headless +
-	                                      // service + reporter: keys only added, schema 1
+	                        "dp_preference", "source_reason", "source_detail", "service", "reporter",
+	                        "recent_failures", "client_failures"}); // keys only added, schema 1: ADR-053 (#2006),
+	                                                                // ADR-034 Am.5 (#2181), global DP choice, why
+	                                                                // headless, service, reporter, failures
 	CHECK(keys(cJSON_GetObjectItem(d.root, "dp_preference")) == V{"plugin_id", "source"});
 	CHECK(str(d.root, "source") == "service");
 	CHECK(keys(cJSON_GetObjectItem(d.root, "generation")) == V{"topology", "status", "conversion"});
@@ -889,7 +890,8 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 
 	const cJSON *cl = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "clients"), 0);
 	CHECK(keys(cl) == V{"id", "pid", "class", "name", "flags", "presenter", "lease", "window", "owner_screen",
-	                    "segments", "views", "integrity", "visibility"});
+	                    "segments", "views", "integrity", "visibility", "last_error"});
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cl, "last_error")));
 	// ADR-062: an untracked window has no visibility block.
 	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cl, "visibility")));
 	CHECK(str(cl, "class") == "APP");
@@ -1697,4 +1699,68 @@ TEST_CASE("status: the service block crosses in the head and serialises", "[stat
 	u_status_snapshot_format_text(s.get(), b.data(), b.size());
 	const std::string t(b.data());
 	CHECK(t.find("SERVICE  pid 1234  ·  since 2026-12-31T23:59:59Z  ·  v2.32.0") != std::string::npos);
+}
+
+TEST_CASE("status: failures serialise (ring, client last_error, pre-connect log)", "[status][json][failures]")
+{
+	auto s = healthy();
+	// Empty: present as an empty array / object, never missing.
+	{
+		json_doc d(*s);
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(d.root, "recent_failures")) == 0);
+		const cJSON *cf = cJSON_GetObjectItem(d.root, "client_failures");
+		REQUIRE(cJSON_IsObject(cf));
+		CHECK(keys(cf) == V{"path", "entries"});
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cf, "entries")) == 0);
+	}
+
+	xrt_status_failure f;
+	memset(&f, 0, sizeof(f));
+	f.time_unix_ms = 1798761599000;
+	f.pid = 99;
+	f.client_id = 3;
+	f.repeat = 41;
+	f.result = -17;
+	SET(f.exe, "browser.exe");
+	SET(f.stage, "weave_submit");
+	SET(f.code, "XRT_ERROR_NOT_AUTHORIZED");
+	SET(f.text, "denied: client class is APP, not PRESENT_OWNER");
+	s->recent_failure_count = 1;
+	s->recent_failures[0] = f;
+	if (s->client_count == 0) {
+		s->client_count = 1;
+		s->clients[0].id = 3;
+	}
+	s->clients[0].last_error = f;
+	s->client_failure_count = 1;
+	s->client_failures[0] = f;
+	SET(s->client_failures[0].stage, "xrCreateInstance");
+	SET(s->client_failures[0].code, "tag_mismatch");
+	s->client_failures[0].client_id = 0;
+	SET(s->client_failures_path, "/home/u/.local/state/displayxr/client_failures.jsonl");
+
+	json_doc d(*s);
+	const cJSON *r0 = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "recent_failures"), 0);
+	REQUIRE(cJSON_IsObject(r0));
+	CHECK(keys(r0) ==
+	      V{"time_unix_ms", "time", "pid", "client_id", "exe", "stage", "code", "result", "text", "repeat"});
+	CHECK(str(r0, "time") == "2026-12-31T23:59:59Z");
+	CHECK(str(r0, "stage") == "weave_submit");
+	CHECK(cJSON_GetObjectItem(r0, "repeat")->valuedouble == 41);
+	const cJSON *cl = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "clients"), 0);
+	CHECK(str(cJSON_GetObjectItem(cl, "last_error"), "code") == "XRT_ERROR_NOT_AUTHORIZED");
+	const cJSON *cf = cJSON_GetObjectItem(d.root, "client_failures");
+	CHECK(str(cf, "path").find("client_failures.jsonl") != std::string::npos);
+	CHECK(str(cJSON_GetArrayItem(cJSON_GetObjectItem(cf, "entries"), 0), "code") == "tag_mismatch");
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("FAILURES  1 recent (service)") != std::string::npos);
+	CHECK(t.find("weave_submit XRT_ERROR_NOT_AUTHORIZED: denied") != std::string::npos);
+	CHECK(t.find("(x42)") != std::string::npos);
+	CHECK(t.find("[browser.exe pid 99]") != std::string::npos);
+	CHECK(t.find("    last error: ") != std::string::npos);
+	CHECK(t.find("CLIENT FAILURES  1 before reaching the service") != std::string::npos);
+	CHECK(t.find("xrCreateInstance tag_mismatch") != std::string::npos);
 }

@@ -108,6 +108,7 @@ set(tests
     tests_ipc_app_group
     tests_status_snapshot
     tests_status_ipc
+    tests_client_failure_log
     tests_aux_display_edid_parse
     tests_aux_tiling_row_origin
     tests_aux_tiling_window_size

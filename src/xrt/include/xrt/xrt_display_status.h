@@ -660,6 +660,30 @@ struct xrt_status_visibility
 	char occluder[64]; //!< process owning the largest occluder when covered ("" = none)
 };
 
+//! Rows in @ref xrt_status_snapshot::recent_failures (the service's failure ring).
+#define XRT_STATUS_MAX_RECENT_FAILURES 32
+//! Rows in @ref xrt_status_snapshot::client_failures (the pre-connect log's tail).
+#define XRT_STATUS_MAX_CLIENT_FAILURES 16
+
+/*!
+ * One refused or failed operation: a client's last error, a row of the
+ * service's failure ring, or a line of the clients' pre-connect failure log
+ * (`client_failures.jsonl`). Crosses DIAG by value, one row per
+ * `system_get_recent_failure(index)` reply. `time_unix_ms` == 0 = empty.
+ */
+struct xrt_status_failure
+{
+	int64_t time_unix_ms; //!< When it (last) happened, Unix milliseconds, UTC (0 = no failure).
+	int64_t pid;          //!< The client process (0 = unknown).
+	uint32_t client_id;   //!< IPC client id (0 = never connected: the pre-connect log).
+	uint32_t repeat;      //!< Further identical failures folded into this row (same client + stage + code).
+	int32_t result;       //!< The `xrt_result_t` (service) / `XrResult` (pre-connect log); 0 = none.
+	char exe[XRT_STATUS_NAME_MAX]; //!< Client executable / application name.
+	char stage[32]; //!< What failed: the IPC call ("session_create", "weave_submit") or "xrCreateInstance".
+	char code[32];  //!< Short code: the result name ("XRT_ERROR_NOT_AUTHORIZED") or a token ("tag_mismatch").
+	char text[XRT_STATUS_TEXT_MAX]; //!< One human line.
+};
+
 /*!
  * One IPC client (phase 2; empty headless).
  */
@@ -679,6 +703,8 @@ struct xrt_status_client
 	struct xrt_status_views views;         //!< View-set counts.
 	struct xrt_status_integrity integrity; //!< Integrity triple + weave placement.
 	struct xrt_status_visibility visibility; //!< ADR-062: window visibility (not tracked: empty).
+	//! The client's last refused / failed operation (session create, swapchain, weave); empty = none.
+	struct xrt_status_failure last_error;
 };
 
 //! Runtime identity block.
@@ -826,6 +852,9 @@ XRT_STATUS_STATIC_ASSERT(sizeof(struct xrt_status_conv_task) + sizeof(struct xrt
                              XRT_STATUS_CONV_ROW_REPLY_MAX,
                          "xrt_status_conv_task row no longer fits one DIAG reply");
 
+XRT_STATUS_STATIC_ASSERT(sizeof(struct xrt_status_failure) + 16 <= XRT_STATUS_CONV_ROW_REPLY_MAX,
+                         "xrt_status_failure row no longer fits one DIAG reply");
+
 //! Max model packs in @ref xrt_status_snapshot::conv_packs (ADR-053 P4).
 #define XRT_STATUS_MAX_CONV_PACKS 8
 
@@ -938,6 +967,24 @@ struct xrt_status_snapshot
 	char source_reason[XRT_STATUS_SOURCE_REASON_MAX];
 	//! One human line for @ref source_reason ("" = none). Filled by the CLI.
 	char source_detail[XRT_STATUS_TEXT_MAX];
+	/*!
+	 * The service's failure ring, newest first (every client, including ones
+	 * gone since): fetched one row per DIAG reply (`system_get_recent_failure`),
+	 * so 0 headless. Not covered by @ref generation beyond the status bump a
+	 * new row causes.
+	 */
+	uint32_t recent_failure_count;
+	struct xrt_status_failure recent_failures[XRT_STATUS_MAX_RECENT_FAILURES];
+	/*!
+	 * The tail of the clients' pre-connect failure log (failures before a
+	 * client ever reached the service: version gate, IPC connect, instance
+	 * creation), newest first, read from disk by the rendering process (the
+	 * CLI), service or headless. @ref client_failures_path names the file
+	 * ("" = no log location on this platform).
+	 */
+	uint32_t client_failure_count;
+	struct xrt_status_failure client_failures[XRT_STATUS_MAX_CLIENT_FAILURES];
+	char client_failures_path[260];
 };
 
 /*!

@@ -135,6 +135,8 @@ add_library(
 	u_logging.h
 	u_file_logging.c
 	u_file_logging.h
+	u_client_failure_log.c
+	u_client_failure_log.h
 	u_crash_guard.c
 	u_crash_guard.h
 	u_metrics.c

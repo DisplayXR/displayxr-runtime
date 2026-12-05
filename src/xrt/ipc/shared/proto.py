@@ -390,6 +390,13 @@ ipc_dispatch(volatile struct ipc_client_state *ics, ipc_command_t *ipc_command)
                          call.name, args, indent="\t\t")
         f.write(";\n")
 
+        # A refused / failed call lands in the status snapshot's failure
+        # ring and the client's last_error (record_failure in proto.json).
+        if call.record_failure and not call.varlen:
+            f.write("\t\tif (reply.result != XRT_SUCCESS) {\n")
+            f.write("\t\t\tipc_server_note_call_failure(ics, \"%s\", reply.result);\n" % call.name)
+            f.write("\t\t}\n")
+
         # TODO do we check reply.result and
         # error out before replying if it's not success?
 

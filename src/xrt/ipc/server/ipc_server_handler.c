@@ -549,6 +549,8 @@ require_present_owner(volatile struct ipc_client_state *ics, const char *what)
 	if (ics->client_state.client_class != XRT_CLIENT_CLASS_PRESENT_OWNER) {
 		IPC_WARN(ics->server, "%s: denied — caller pid %ld is class %s, not PRESENT_OWNER (#960).", what,
 		         ics->peer_pid, ipc_server_client_class_str(ics->client_state.client_class));
+		ipc_server_set_failure_detail(ics, "denied: client class is %s, not PRESENT_OWNER",
+		                              ipc_server_client_class_str(ics->client_state.client_class));
 		return XRT_ERROR_NOT_AUTHORIZED;
 	}
 	return XRT_SUCCESS;
@@ -2971,6 +2973,7 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
 			IPC_WARN(ics->server,
 			         "session_create: denied — RELAY client pid %ld asked for a native compositor (#960).",
 			         ics->peer_pid);
+			ipc_server_set_failure_detail(ics, "denied: a RELAY client asked for a native compositor");
 			return XRT_ERROR_NOT_AUTHORIZED;
 		}
 		if (cls == XRT_CLIENT_CLASS_CAMERA_CONSUMER) {
@@ -2980,6 +2983,7 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
 			         "session_create: denied — CAMERA_CONSUMER client pid %ld may only use the stereo "
 			         "camera entry points (ADR-043 R3).",
 			         ics->peer_pid);
+			ipc_server_set_failure_detail(ics, "denied: a CAMERA_CONSUMER client has no session");
 			return XRT_ERROR_NOT_AUTHORIZED;
 		}
 		if ((xsi->is_workspace_controller && cls != XRT_CLIENT_CLASS_CONTROLLER) ||
@@ -7687,6 +7691,7 @@ ipc_handle_weave_bind_window(volatile struct ipc_client_state *ics, uint64_t hwn
 	// XRT_ERROR_WEAVE_REFUSED (browser#103). The client's session must survive it.
 #if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
 	if (!comp_d3d11_service_weave_bind_window(ics->xc, hwnd)) {
+		ipc_server_set_failure_detail(ics, "the weave engine refused the window");
 		return XRT_ERROR_WEAVE_REFUSED;
 	}
 	// ADR-060 R2: offer the screen list. Inert unless this client's weave DP
@@ -7707,6 +7712,7 @@ ipc_handle_weave_bind_window(volatile struct ipc_client_state *ics, uint64_t hwn
 	return XRT_SUCCESS;
 #elif defined(COMP_MULTI_HAVE_WEAVE)
 	if (!comp_multi_weave_bind_window(ics->xc, hwnd)) {
+		ipc_server_set_failure_detail(ics, "the weave engine refused the window");
 		return XRT_ERROR_WEAVE_REFUSED;
 	}
 	return XRT_SUCCESS;
@@ -10275,6 +10281,21 @@ ipc_handle_system_get_input_holders(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 	return xrt_input_selection_query_holders(input_selection_of(ics), index, out_holders);
+}
+
+xrt_result_t
+ipc_handle_system_get_recent_failure(volatile struct ipc_client_state *ics,
+                                     uint32_t index,
+                                     struct xrt_status_failure *out_row)
+{
+	IPC_TRACE_MARKER();
+
+	memset(out_row, 0, sizeof(*out_row));
+	xrt_result_t xret = require_status_diag(ics, "system_get_recent_failure");
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+	return ipc_server_status_get_recent_failure(ics->server, index, out_row);
 }
 
 xrt_result_t

@@ -234,6 +234,14 @@ struct ipc_client_state
 	//! late to be honoured and is refused.
 	bool handles_sent;
 
+	/*!
+	 * A handler's one-line reason for the failure it is about to return,
+	 * folded into the failure ring by the dispatch hook of a `record_failure`
+	 * call (@ref ipc_server_note_call_failure) and cleared there. Written and
+	 * read on this client's own thread only.
+	 */
+	char failure_detail[96];
+
 #ifdef XRT_OS_LINUX // desktop Linux (v10 dma-buf) + Android (v20 sync_file)
 	/*!
 	 * XR_DXR_weave v10 (#1699) / v20 (Android): fds this process handed to a
@@ -1085,6 +1093,32 @@ ipc_server_status_get_conv_task(struct ipc_server *s,
                                 uint32_t index,
                                 struct xrt_status_conv_task *out_row,
                                 struct xrt_status_generation *out_generation);
+
+/*!
+ * The failure ring (status snapshot `recent_failures` + each client row's
+ * `last_error`): called by the generated dispatch after a call marked
+ * `record_failure` in proto.json returns @p xret != XRT_SUCCESS. Records
+ * time, client, @p call, the result's name and the handler's
+ * `failure_detail` (then clears it). An identical failure (same client, call
+ * and result) as the newest row only bumps that row's `repeat`, so a call that
+ * fails every frame costs one row. No logging here: the handlers log.
+ */
+void
+ipc_server_note_call_failure(volatile struct ipc_client_state *ics, const char *call, xrt_result_t xret);
+
+/*!
+ * Set @p ics's `failure_detail` (printf-style) for the failure the handler is
+ * about to return. Only meaningful in a `record_failure` call.
+ */
+void
+ipc_server_set_failure_detail(volatile struct ipc_client_state *ics, const char *fmt, ...) XRT_PRINTF_FORMAT(2, 3);
+
+/*!
+ * `system_get_recent_failure(index)`: row @p index of the failure ring, newest
+ * first. XRT_ERROR_FEATURE_NOT_SUPPORTED past the end.
+ */
+xrt_result_t
+ipc_server_status_get_recent_failure(struct ipc_server *s, uint32_t index, struct xrt_status_failure *out_row);
 /*!
  * Bump the `conversion` counter from an event site (the conversion core calls
  * it per readiness transition when it has no generation callback). Leaf lock.

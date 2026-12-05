@@ -33,6 +33,7 @@
 #include "xrt/xrt_instance.h"
 #include "os/os_process.h"
 #include "os/os_time.h"
+#include "util/u_client_failure_log.h"
 #include "util/u_git_tag.h"
 #include "util/u_logging.h"
 #include "util/u_status_snapshot.h"
@@ -186,6 +187,15 @@ status_fetch_over(struct ipc_connection *ipc_c, struct xrt_status_snapshot *out)
 			           XRT_SUCCESS) {
 				out->input_holder_count++;
 			}
+			// The service's failure ring, newest first, one row per reply until
+			// "past the end" (an older service has no such call: none).
+			out->recent_failure_count = 0;
+			while (out->recent_failure_count < XRT_STATUS_MAX_RECENT_FAILURES &&
+			       ipc_call_system_get_recent_failure(ipc_c, out->recent_failure_count,
+			                                          &out->recent_failures[out->recent_failure_count]) ==
+			           XRT_SUCCESS) {
+				out->recent_failure_count++;
+			}
 			return XRT_SUCCESS;
 		}
 		xret = XRT_ERROR_IPC_FAILURE;
@@ -229,12 +239,22 @@ status_fetch_service(struct xrt_status_snapshot *out, xrt_result_t *out_why)
 #endif
 }
 
-//! The process rendering the snapshot: this CLI's own build, next to the service's.
+/*!
+ * What the process rendering the snapshot adds from where it runs: its own
+ * build (next to the service's) and the tail of this user's pre-connect client
+ * failure log (`client_failures.jsonl`: clients that never reached the
+ * service), read from disk on every path, service or headless.
+ */
 static void
 status_fill_reporter(struct xrt_status_snapshot *snap)
 {
 	(void)snprintf(snap->reporter.git_tag, sizeof(snap->reporter.git_tag), "%s", u_git_tag);
 	snap->reporter.pid = (int64_t)os_process_current_pid();
+	snap->client_failure_count = 0;
+	if (u_client_failure_log_path(snap->client_failures_path, sizeof(snap->client_failures_path))) {
+		snap->client_failure_count = u_client_failure_read_tail(
+		    snap->client_failures_path, snap->client_failures, XRT_STATUS_MAX_CLIENT_FAILURES);
+	}
 }
 
 /*!
