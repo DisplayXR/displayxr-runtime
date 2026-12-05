@@ -67,6 +67,19 @@
  */
 static char g_skew_service_git_tag[IPC_VERSION_NAME_LEN];
 
+/*
+ * Why the last ipc_client_connection_init() on this process failed, as a
+ * stable token ("" = it succeeded, or none ran). Read by diagnostics
+ * (displayxr-cli status' `source_reason`) and the pre-connect failure log.
+ */
+static char g_last_failure[24];
+
+static void
+ipc_client_note_failure(const char *token)
+{
+	snprintf(g_last_failure, sizeof(g_last_failure), "%s", token != NULL ? token : "");
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(ipc_ignore_version, "IPC_IGNORE_VERSION", false)
 
 #if defined(XRT_OS_LINUX_DESKTOP) || defined(XRT_OS_WINDOWS)
@@ -585,6 +598,11 @@ ipc_client_take_adopted_handle(void)
  * report false and the caller keeps its pre-#1058 behavior. False negatives
  * only cost us the retry window; there are no false positives that matter.
  */
+//! The error of the last failed pipe open (for ipc_client_connection_last_failure).
+static DWORD g_open_err = 0;
+//! The last connect went on to auto-launch the service.
+static bool g_launch_attempted = false;
+
 static bool
 ipc_service_instance_alive(void)
 {
@@ -659,12 +677,14 @@ ipc_open_pipe_busy_retry(struct ipc_connection *ipc_c, const char *pipe_name)
 
 		if (err != ERROR_PIPE_BUSY) {
 			// Server-down or a genuine error: hand back with the error intact.
+			g_open_err = err;
 			SetLastError(err);
 			return INVALID_HANDLE_VALUE;
 		}
 
 		if (waited_ms >= IPC_CONNECT_BUSY_TOTAL_MS) {
 			IPC_ERROR(ipc_c, "Pipe %s still busy after %u ms, giving up", pipe_name, waited_ms);
+			g_open_err = ERROR_PIPE_BUSY;
 			SetLastError(ERROR_PIPE_BUSY);
 			return INVALID_HANDLE_VALUE;
 		}
@@ -747,6 +767,7 @@ ipc_connect_pipe(struct ipc_connection *ipc_c, const char *pipe_name)
 		SetLastError(err);
 		return INVALID_HANDLE_VALUE; // #1966: this process never starts the service
 	}
+	g_launch_attempted = true;
 	IPC_INFO(ipc_c, "Trying to launch " XRT_SERVICE_EXECUTABLE "...");
 	HMODULE hmod;
 	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -923,8 +944,21 @@ ipc_client_socket_connect(struct ipc_connection *ipc_c)
 		return true;
 	}
 
+	g_open_err = 0;
+	g_launch_attempted = false;
 	HANDLE pipe_inst = ipc_connect_pipe(ipc_c, IPC_WINDOWS_PIPE_NAME);
 	if (pipe_inst == INVALID_HANDLE_VALUE) {
+		if (g_launch_attempted) {
+			ipc_client_note_failure("launch_failed");
+		} else if (g_open_err == ERROR_FILE_NOT_FOUND) {
+			ipc_client_note_failure(ipc_service_instance_alive() ? "pipe_not_found" : "not_running");
+		} else if (g_open_err == ERROR_ACCESS_DENIED) {
+			ipc_client_note_failure("access_denied");
+		} else if (g_open_err == ERROR_PIPE_BUSY) {
+			ipc_client_note_failure("busy");
+		} else {
+			ipc_client_note_failure("ipc_error");
+		}
 		return false;
 	}
 	if (!ipc_client_set_pipe_message_mode(ipc_c, pipe_inst)) {
@@ -998,7 +1032,15 @@ ipc_client_posix_dial(struct ipc_connection *ipc_c)
 
 	ret = connect(socket, (struct sockaddr *)&addr, sizeof(addr));
 	if (ret < 0) {
-		IPC_ERROR(ipc_c, "Failed to connect to socket %s: %s!", sock_file, strerror(errno));
+		const int err = errno;
+		IPC_ERROR(ipc_c, "Failed to connect to socket %s: %s!", sock_file, strerror(err));
+		if (err == ENOENT || err == ECONNREFUSED) {
+			ipc_client_note_failure("not_running");
+		} else if (err == EACCES || err == EPERM) {
+			ipc_client_note_failure("access_denied");
+		} else if (err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT || err == EINPROGRESS) {
+			ipc_client_note_failure("timeout");
+		}
 		close(socket);
 		return -1;
 	}
@@ -1282,6 +1324,22 @@ ipc_client_connection_skew_service_version(void)
 	return g_skew_service_git_tag[0] != '\0' ? g_skew_service_git_tag : NULL;
 }
 
+const char *
+ipc_client_connection_last_failure(void)
+{
+	return g_last_failure[0] != '\0' ? g_last_failure : NULL;
+}
+
+bool
+ipc_client_connection_service_instance_alive(void)
+{
+#ifdef XRT_OS_WINDOWS
+	return ipc_service_instance_alive();
+#else
+	return false;
+#endif
+}
+
 xrt_result_t
 ipc_client_connection_init(struct ipc_connection *ipc_c,
                            enum u_logging_level log_level,
@@ -1290,6 +1348,7 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 	xrt_result_t xret;
 
 	g_skew_service_git_tag[0] = '\0';
+	g_last_failure[0] = '\0';
 
 	U_ZERO(ipc_c);
 	ipc_c->imc.ipc_handle = XRT_IPC_HANDLE_INVALID;
@@ -1329,6 +1388,9 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 		          "\"build-dir/src/xrt/targets/service/displayxr-service\"\n"
 		          "#\n"
 		          "###");
+		if (g_last_failure[0] == '\0') {
+			ipc_client_note_failure("ipc_error"); // the dial said nothing more specific
+		}
 		os_mutex_destroy(&ipc_c->mutex);
 		return XRT_ERROR_IPC_FAILURE;
 	}
@@ -1395,8 +1457,16 @@ err_fini:
 		g_handshake_timed_out = true;
 	}
 #endif
+	if (xret == XRT_ERROR_IPC_VERSION_SKEW) {
+		ipc_client_note_failure("tag_mismatch");
+	} else if (xret == XRT_ERROR_CLIENT_LIMIT_REACHED || xret == XRT_ERROR_NOT_AUTHORIZED) {
+		ipc_client_note_failure("refused");
+	} else {
+		ipc_client_note_failure("ipc_error");
+	}
 #ifdef IPC_HANDSHAKE_BOUNDED
 	if (g_handshake_timed_out) {
+		ipc_client_note_failure("timeout");
 		// At the connection's level: the service link's quiet retries stay quiet.
 		IPC_WARN(
 		    ipc_c,

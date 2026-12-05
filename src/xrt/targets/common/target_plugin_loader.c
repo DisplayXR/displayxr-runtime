@@ -581,11 +581,14 @@ target_plugin_platform_remedy_from_status(const struct xrt_plugin_platform_statu
 	}
 	out->update_recommended = (ps->flags & XRT_PLUGIN_PLATFORM_FLAG_UPDATE_RECOMMENDED) != 0;
 	out->update_required = (ps->flags & XRT_PLUGIN_PLATFORM_FLAG_UPDATE_REQUIRED) != 0;
+	// The installed platform version is a fact, not part of a notice: keep it
+	// whenever the plug-in fills it, so a status / bug report always names the
+	// vendor platform build. The other strings only travel with a remedy bit.
+	remedy_copy(out->installed_version, sizeof(out->installed_version), ps->installed_version,
+	            sizeof(ps->installed_version));
 	if (!out->update_recommended && !out->update_required) {
 		return false;
 	}
-	remedy_copy(out->installed_version, sizeof(out->installed_version), ps->installed_version,
-	            sizeof(ps->installed_version));
 	remedy_copy(out->required_version, sizeof(out->required_version), ps->required_version,
 	            sizeof(ps->required_version));
 	remedy_copy(out->action_label, sizeof(out->action_label), ps->action_label, sizeof(ps->action_label));

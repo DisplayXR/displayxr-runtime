@@ -421,8 +421,10 @@ target_plugin_query_iface_platform_state(const struct xrt_plugin_iface *iface, s
  * into @p out (always fully written; all-empty when there is no remedy):
  * only the two `XRT_PLUGIN_PLATFORM_FLAG_UPDATE_*` bits count, every string is
  * copied bounded and NUL-terminated, and an `action_url` that fails
- * @ref target_plugin_remedy_url_ok is dropped (logged at DEBUG). Strings are
- * kept only while a remedy bit is set. Returns true when a remedy bit is set.
+ * @ref target_plugin_remedy_url_ok is dropped (logged at DEBUG). The
+ * `installed_version` is kept whenever the plug-in fills it (a fact a report
+ * needs, notice or not); the other strings only while a remedy bit is set.
+ * Returns true when a remedy bit is set.
  */
 bool
 target_plugin_platform_remedy_from_status(const struct xrt_plugin_platform_status *ps,

@@ -31,7 +31,9 @@
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_display_status.h"
 #include "xrt/xrt_instance.h"
+#include "os/os_process.h"
 #include "os/os_time.h"
+#include "util/u_git_tag.h"
 #include "util/u_logging.h"
 #include "util/u_status_snapshot.h"
 #include "util/u_time.h"
@@ -77,6 +79,9 @@
 //! will refuse again — the class follows the executable's directory — so retry
 //! slowly; every retry is three WARN lines in the service log.
 #define STATUS_REFUSED_RETRY_MS 30000
+
+static void
+status_fill_reporter(struct xrt_status_snapshot *snap);
 
 #ifdef CLI_HAVE_IPC
 //! A fetch that keeps straddling a rebuild gives up after this many tries.
@@ -210,6 +215,7 @@ status_fetch_service(struct xrt_status_snapshot *out, xrt_result_t *out_why)
 	target_conv_store_fill_snapshot(out);
 	// The global display-driver preference: read here too (not in the DIAG head).
 	target_status_snapshot_fill_dp_preference(out);
+	status_fill_reporter(out);
 	if (out_why != NULL) {
 		*out_why = xret;
 	}
@@ -221,6 +227,75 @@ status_fetch_service(struct xrt_status_snapshot *out, xrt_result_t *out_why)
 	}
 	return false;
 #endif
+}
+
+//! The process rendering the snapshot: this CLI's own build, next to the service's.
+static void
+status_fill_reporter(struct xrt_status_snapshot *snap)
+{
+	(void)snprintf(snap->reporter.git_tag, sizeof(snap->reporter.git_tag), "%s", u_git_tag);
+	snap->reporter.pid = (int64_t)os_process_current_pid();
+}
+
+/*!
+ * Record in @p snap WHY it is headless (`source_reason` + `source_detail`),
+ * from the failed connect's result and the IPC client's failure token, then
+ * re-derive the warnings so SERVICE_HEADLESS says it too. Before this, the
+ * reason only reached stderr — gone from `--json`, the Dashboard and a report.
+ */
+static void
+status_note_source(struct xrt_status_snapshot *snap, xrt_result_t why)
+{
+	const char *reason = NULL;
+	if (why == XRT_ERROR_NOT_AUTHORIZED) {
+		reason = "refused";
+	} else if (why == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+		reason = "no_ipc";
+	} else if (why == XRT_ERROR_IPC_VERSION_SKEW) {
+		reason = "tag_mismatch";
+	}
+#ifdef CLI_HAVE_IPC
+	if (reason == NULL) {
+		reason = cli_ipc_last_failure();
+	}
+#endif
+	if (reason == NULL) {
+		reason = "ipc_error";
+	}
+	(void)snprintf(snap->source_reason, sizeof(snap->source_reason), "%s", reason);
+
+	const char *skew = NULL;
+#ifdef CLI_HAVE_IPC
+	skew = ipc_client_connection_skew_service_version();
+#endif
+	char *d = snap->source_detail;
+	const size_t dc = sizeof(snap->source_detail);
+	if (strcmp(reason, "not_running") == 0) {
+		(void)snprintf(d, dc, "displayxr-service is not running");
+	} else if (strcmp(reason, "pipe_not_found") == 0) {
+		(void)snprintf(d, dc, "a displayxr-service process is alive but its IPC pipe is not open");
+	} else if (strcmp(reason, "access_denied") == 0) {
+		(void)snprintf(d, dc, "the service's IPC endpoint denied this process (elevated or sandboxed?)");
+	} else if (strcmp(reason, "busy") == 0) {
+		(void)snprintf(d, dc, "every IPC pipe instance of the service stayed busy");
+	} else if (strcmp(reason, "timeout") == 0) {
+		(void)snprintf(d, dc, "the service accepted the connection but did not answer the handshake");
+	} else if (strcmp(reason, "tag_mismatch") == 0) {
+		(void)snprintf(d, dc, "the running service is %s, this CLI is %s",
+		               skew != NULL ? skew : "another build", u_git_tag);
+		if (skew != NULL) {
+			(void)snprintf(snap->service.git_tag, sizeof(snap->service.git_tag), "%s", skew);
+		}
+	} else if (strcmp(reason, "refused") == 0) {
+		(void)snprintf(d, dc,
+		               "the service refused the status read: run displayxr-cli beside displayxr-service");
+	} else if (strcmp(reason, "no_ipc") == 0) {
+		(void)snprintf(d, dc, "this displayxr-cli was built without IPC");
+	} else {
+		(void)snprintf(d, dc, "IPC failure (xrt_result %d)", (int)why);
+	}
+	status_fill_reporter(snap);
+	u_status_warnings_derive(snap);
 }
 
 //! Build the headless snapshot: an instance + system with NO compositor, as `info` does.
@@ -235,6 +310,15 @@ status_build_headless(struct xrt_status_snapshot *out)
 	target_status_snapshot_build_headless(h.xi, h.xsysd, out);
 	cli_query_teardown(&h);
 	target_conv_store_fill_snapshot(out);
+	status_fill_reporter(out);
+}
+
+//! The headless snapshot after a failed connect, saying why (@p why).
+static void
+status_build_headless_why(struct xrt_status_snapshot *out, xrt_result_t why)
+{
+	status_build_headless(out);
+	status_note_source(out, why);
 }
 
 void
@@ -256,7 +340,7 @@ cli_status_fetch(struct xrt_status_snapshot *out)
 	}
 #endif
 	memset(out, 0, sizeof(*out));
-	status_build_headless(out);
+	status_build_headless_why(out, why);
 	return 0;
 }
 
@@ -523,7 +607,7 @@ status_watch(uint32_t interval_ms, bool json)
 				// keep polling until it is restarted.
 				if (!showing_headless && (!printed_any || grace_over) && !cli_ipc_service_wedged()) {
 					note_headless(why);
-					status_build_headless(snap);
+					status_build_headless_why(snap, why);
 					if (!status_print(snap, json, true, redraw)) {
 						break;
 					}
@@ -543,6 +627,7 @@ status_watch(uint32_t interval_ms, bool json)
 			if (xret == XRT_SUCCESS && (!have_gen || pref_moved || !u_status_generation_equal(&g, &last))) {
 				xret = status_fetch_over(&ipc_c, snap);
 				target_status_snapshot_fill_dp_preference(snap);
+				status_fill_reporter(snap);
 				if (xret == XRT_SUCCESS) {
 					last = snap->generation;
 					have_gen = true;
@@ -572,7 +657,7 @@ status_watch(uint32_t interval_ms, bool json)
 					next_connect_ns =
 					    lost_ns + (uint64_t)STATUS_REFUSED_RETRY_MS * U_TIME_1MS_IN_NS;
 					if (!showing_headless && !printed_any) {
-						status_build_headless(snap);
+						status_build_headless_why(snap, XRT_ERROR_NOT_AUTHORIZED);
 						if (!status_print(snap, json, true, redraw)) {
 							break;
 						}
@@ -594,7 +679,7 @@ status_watch(uint32_t interval_ms, bool json)
 	// No IPC client in this build: the headless snapshot, once, then wait.
 	(void)interval_ms;
 	note_headless(XRT_ERROR_FEATURE_NOT_SUPPORTED);
-	status_build_headless(snap);
+	status_build_headless_why(snap, XRT_ERROR_FEATURE_NOT_SUPPORTED);
 	if (status_print(snap, json, true, redraw)) {
 		while (!g_stop && !stdin_closed() && status_headless_pref_reprint(snap, json, redraw)) {
 			watch_sleep(200);
@@ -699,7 +784,7 @@ cli_cmd_status(int argc, const char **argv)
 		}
 #endif
 		note_headless(why);
-		status_build_headless(snap);
+		status_build_headless_why(snap, why);
 	}
 	(void)status_print(snap, json, false, false);
 	free(snap);

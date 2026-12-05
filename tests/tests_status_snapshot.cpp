@@ -811,10 +811,11 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 	CHECK(std::string(d.root->child->string) == "schema");
 	CHECK(d.root->child->valuedouble == XRT_STATUS_SCHEMA);
 
-	CHECK(keys(d.root) ==
-	      V{"schema", "source", "generation", "runtime", "plugins", "screens", "clients", "workspace", "warnings",
-	        "conv_providers", "conv_tasks", "input_holders",
-	        "dp_preference"}); // ADR-053 (#2006), ADR-034 Am.5 (#2181), global DP choice: keys only added, schema 1
+	CHECK(keys(d.root) == V{"schema", "source", "generation", "runtime", "plugins", "screens", "clients",
+	                        "workspace", "warnings", "conv_providers", "conv_tasks", "input_holders",
+	                        "dp_preference", "source_reason", "source_detail", "service",
+	                        "reporter"}); // ADR-053 (#2006), ADR-034 Am.5 (#2181), global DP choice, why headless +
+	                                      // service + reporter: keys only added, schema 1
 	CHECK(keys(cJSON_GetObjectItem(d.root, "dp_preference")) == V{"plugin_id", "source"});
 	CHECK(str(d.root, "source") == "service");
 	CHECK(keys(cJSON_GetObjectItem(d.root, "generation")) == V{"topology", "status", "conversion"});
@@ -1607,3 +1608,93 @@ TEST_CASE("status: a stored choice on a primary woven by another driver keeps th
 	}
 }
 #endif
+
+
+/*
+ *
+ * Why headless, the service process, the reporter.
+ *
+ */
+
+TEST_CASE("status: source_reason / source_detail are null from the service", "[status][json][source]")
+{
+	auto s = healthy();
+	u_status_warnings_derive(s.get());
+	json_doc d(*s);
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "source_reason")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "source_detail")));
+	// No service block known and no reporter filled: null / nulls, never missing.
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "service")));
+	const cJSON *r = cJSON_GetObjectItem(d.root, "reporter");
+	REQUIRE(cJSON_IsObject(r));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(r, "git_tag")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(r, "matches_service")));
+}
+
+TEST_CASE("status: a headless snapshot says why, in JSON, text and SERVICE_HEADLESS", "[status][json][source]")
+{
+	auto s = healthy();
+	s->source = XRT_STATUS_SOURCE_HEADLESS;
+	SET(s->source_reason, "tag_mismatch");
+	SET(s->source_detail, "the running service is v2.31.0, this CLI is v2.32.0");
+	SET(s->service.git_tag, "v2.31.0");
+	SET(s->reporter.git_tag, "v2.32.0");
+	s->reporter.pid = 4242;
+	u_status_warnings_derive(s.get());
+
+	json_doc d(*s);
+	CHECK(str(d.root, "source_reason") == "tag_mismatch");
+	CHECK(str(d.root, "source_detail").find("v2.31.0") != std::string::npos);
+	const cJSON *sv = cJSON_GetObjectItem(d.root, "service");
+	REQUIRE(cJSON_IsObject(sv));
+	CHECK(str(sv, "git_tag") == "v2.31.0");
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(sv, "pid")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(sv, "log_path")));
+	const cJSON *r = cJSON_GetObjectItem(d.root, "reporter");
+	CHECK(str(r, "git_tag") == "v2.32.0");
+	CHECK(cJSON_GetObjectItem(r, "pid")->valuedouble == 4242);
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(r, "matches_service")));
+
+	const cJSON *w = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "warnings"), 0);
+	CHECK(str(w, "code") == "SERVICE_HEADLESS");
+	CHECK(str(w, "text").find("v2.31.0") != std::string::npos);
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("source: headless (tag_mismatch)") != std::string::npos);
+	CHECK(t.find("SERVICE  v2.31.0 (this CLI: v2.32.0)") != std::string::npos);
+}
+
+TEST_CASE("status: the service block crosses in the head and serialises", "[status][json][source]")
+{
+	auto s = healthy();
+	s->service.pid = 1234;
+	s->service.start_unix_s = 1798761599; // 2026-12-31T23:59:59Z
+	SET(s->service.git_tag, "v2.32.0");
+	SET(s->service.log_path, "C:\\Users\\u\\AppData\\Local\\DisplayXR\\DisplayXR_displayxr-service.exe.1234.log");
+	SET(s->reporter.git_tag, "v2.32.0");
+
+	xrt_status_head head;
+	u_status_snapshot_get_head(s.get(), &head);
+	auto back = std::make_unique<xrt_status_snapshot>();
+	u_status_snapshot_set_head(back.get(), &head);
+	CHECK(back->service.pid == 1234);
+	CHECK(back->service.start_unix_s == 1798761599);
+	CHECK(std::string(back->service.git_tag) == "v2.32.0");
+	CHECK(std::string(back->service.log_path).find("DisplayXR_displayxr-service") != std::string::npos);
+
+	json_doc d(*s);
+	const cJSON *sv = cJSON_GetObjectItem(d.root, "service");
+	REQUIRE(cJSON_IsObject(sv));
+	CHECK(cJSON_GetObjectItem(sv, "pid")->valuedouble == 1234);
+	CHECK(cJSON_GetObjectItem(sv, "start_unix")->valuedouble == 1798761599);
+	CHECK(str(sv, "start") == "2026-12-31T23:59:59Z");
+	CHECK(str(sv, "log_path").find(".log") != std::string::npos);
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(d.root, "reporter"), "matches_service")));
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("SERVICE  pid 1234  ·  since 2026-12-31T23:59:59Z  ·  v2.32.0") != std::string::npos);
+}
