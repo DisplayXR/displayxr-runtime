@@ -55,9 +55,22 @@ if(WIN32)
 	target_link_libraries(cli_catalog PRIVATE shell32 ole32 advapi32 wintrust crypt32 bcrypt)
 endif()
 
+# `displayxr-cli report`: redaction, the size budget and the zip writer (pure,
+# cli_report.c) plus the machine facts (cli_report_os.c), as their own static
+# lib so tests_cli_report covers them and the MinGW check compiles the Windows
+# half (scripts/build-mingw-check.sh cli_report).
+add_library(cli_report STATIC cli_report.c cli_report_os.c cli_report.h)
+target_link_libraries(cli_report PUBLIC xrt-interfaces PRIVATE xrt-external-cjson)
+target_include_directories(cli_report PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(WIN32)
+	# shell32: SHGetFolderPathW; advapi32: the registry and the token.
+	target_link_libraries(cli_report PRIVATE shell32 advapi32)
+endif()
+
 add_executable(
 	cli
 	cli_cmd_info.c
+	cli_cmd_report.c
 	cli_cmd_selftest.c
 	cli_cmd_dp.c
 	cli_cmd_perf.c
@@ -118,6 +131,7 @@ target_link_libraries(
 		aux_math
 		cli_query
 		cli_catalog
+		cli_report
 		target_instance_no_comp
 		target_lists
 		drv_includes

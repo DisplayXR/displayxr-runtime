@@ -34,6 +34,8 @@
 
 #include "xrt/xrt_config_os.h"
 
+#include <cjson/cJSON.h>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -633,6 +635,111 @@ print_slot(const char *label, bool has, const wchar_t *value, bool is_winner)
  *
  */
 
+//! One loader slot as JSON: its value, the runtime it names, and whether it wins.
+static void
+add_slot_json(cJSON *arr, const char *slot, const char *view, bool has, const wchar_t *value, bool is_winner)
+{
+	cJSON *o = cJSON_CreateObject();
+	cJSON_AddStringToObject(o, "slot", slot);
+	cJSON_AddStringToObject(o, "view", view);
+	cJSON_AddBoolToObject(o, "set", has);
+	if (has) {
+		char v[MAX_PATH * 2];
+		to_u8(value, v, (int)sizeof(v));
+		cJSON_AddStringToObject(o, "manifest", v);
+		struct rt_entry e;
+		memset(&e, 0, sizeof(e));
+		_snwprintf_s(e.path, MAX_PATH, _TRUNCATE, L"%s", value);
+		to_u8(e.path, e.path_u8, (int)sizeof(e.path_u8));
+		probe_manifest(&e);
+		cJSON_AddStringToObject(o, "name", e.name);
+		cJSON_AddBoolToObject(o, "manifest_exists", e.file_exists);
+		cJSON_AddBoolToObject(o, "library_exists", e.lib_exists);
+		cJSON_AddBoolToObject(o, "is_displayxr", entry_is_dxr(&e));
+	} else {
+		cJSON_AddNullToObject(o, "manifest");
+	}
+	cJSON_AddBoolToObject(o, "winner", is_winner);
+	cJSON_AddItemToArray(arr, o);
+}
+
+static void
+add_conflict(cJSON *arr, const char *id, const char *text)
+{
+	cJSON *o = cJSON_CreateObject();
+	cJSON_AddStringToObject(o, "id", id);
+	cJSON_AddStringToObject(o, "text", text);
+	cJSON_AddItemToArray(arr, o);
+}
+
+cJSON *
+cli_runtime_status_json(void)
+{
+	struct precedence p;
+	resolve_precedence(&p);
+
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddBoolToObject(root, "supported", true);
+	cJSON *chain = cJSON_AddArrayToObject(root, "chain");
+	add_slot_json(chain, "XR_RUNTIME_JSON", "env", p.has_env, p.env, p.has_env);
+	add_slot_json(chain, "HKCU", "64", p.has_hkcu64, p.hkcu64, !p.has_env && p.has_hkcu64);
+	add_slot_json(chain, "HKLM", "64", p.has_hklm64, p.hklm64, !p.has_env && !p.has_hkcu64 && p.has_hklm64);
+	add_slot_json(chain, "HKCU", "32", p.has_hkcu32, p.hkcu32, !p.has_env && p.has_hkcu32);
+	add_slot_json(chain, "HKLM", "32", p.has_hklm32, p.hklm32, !p.has_env && !p.has_hkcu32 && p.has_hklm32);
+
+	char who64[192], who32[192], v[MAX_PATH * 2];
+	describe(p.win64, who64, (int)sizeof(who64));
+	describe(p.win32, who32, (int)sizeof(who32));
+	const bool dxr64 = path_is_dxr(p.win64);
+	cJSON *eff = cJSON_AddObjectToObject(root, "effective");
+	cJSON *e64 = cJSON_AddObjectToObject(eff, "apps_64");
+	to_u8(p.win64 != NULL ? p.win64 : L"", v, (int)sizeof(v));
+	cJSON_AddStringToObject(e64, "manifest", v);
+	cJSON_AddStringToObject(e64, "runtime", who64);
+	cJSON_AddStringToObject(e64, "via", p.win64_src != NULL ? p.win64_src : "nothing set");
+	cJSON *e32 = cJSON_AddObjectToObject(eff, "apps_32");
+	to_u8(p.win32 != NULL ? p.win32 : L"", v, (int)sizeof(v));
+	cJSON_AddStringToObject(e32, "manifest", v);
+	cJSON_AddStringToObject(e32, "runtime", who32);
+	cJSON_AddStringToObject(e32, "via", p.win32_src != NULL ? p.win32_src : "nothing set");
+	cJSON_AddBoolToObject(root, "displayxr_active_64", dxr64);
+
+	cJSON *conf = cJSON_AddArrayToObject(root, "conflicts");
+	if (p.has_env) {
+		add_conflict(conf, "env_override",
+		             "XR_RUNTIME_JSON is set and overrides both registry views (ignored by elevated processes)");
+	}
+	if (p.has_hkcu64 && p.has_hklm64 && _wcsicmp(p.hkcu64, p.hklm64) != 0) {
+		add_conflict(conf, "hkcu_shadows_hklm", "HKCU shadows HKLM (64-bit): the per-user value wins");
+	}
+	if (p.win64 != NULL && p.win32 != NULL && _wcsicmp(p.win64, p.win32) != 0) {
+		add_conflict(conf, "views_disagree", "the 64-bit and 32-bit views name different runtimes");
+	}
+	if (p.win64 == NULL) {
+		add_conflict(conf, "none_set", "no active runtime is set: every OpenXR app fails to start");
+	} else if (strstr(who64, "MISSING") != NULL || strstr(who64, "library missing") != NULL) {
+		add_conflict(conf, "broken_manifest", "the active manifest's file or library is missing");
+	}
+	if (!dxr64 && p.win64 != NULL) {
+		add_conflict(conf, "hijacked", "another runtime holds the ActiveRuntime key");
+	}
+	return root;
+}
+
+static int
+cmd_status_json(void)
+{
+	cJSON *root = cli_runtime_status_json();
+	const bool dxr64 = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "displayxr_active_64"));
+	char *out = cJSON_Print(root);
+	if (out != NULL) {
+		printf("%s\n", out);
+		cJSON_free(out);
+	}
+	cJSON_Delete(root);
+	return dxr64 ? 0 : 1;
+}
+
 static int
 cmd_status(void)
 {
@@ -1008,7 +1115,7 @@ cli_cmd_runtime(int argc, const char **argv)
 		return cmd_activate(argc, argv);
 	}
 	if (argc >= 3 && strcmp(argv[2], "status") == 0) {
-		return cmd_status();
+		return cli_has_flag(argc, argv, "--json") ? cmd_status_json() : cmd_status();
 	}
 	if (argc >= 3 && strcmp(argv[2], "list") == 0) {
 		return cmd_list(argc, argv);
@@ -1017,7 +1124,7 @@ cli_cmd_runtime(int argc, const char **argv)
 		return cmd_restore();
 	}
 	P("Usage: displayxr-cli runtime <status|list|activate|restore>\n");
-	P("  status                  Resolve the full loader precedence chain (env var, HKCU,\n");
+	P("  status [--json]         Resolve the full loader precedence chain (env var, HKCU,\n");
 	P("                          HKLM, 64- and 32-bit views), name the winner, flag conflicts.\n");
 	P("  list [--json]           Enumerate every OpenXR runtime on this machine, including\n");
 	P("       [--no-scan]        ones that never registered in AvailableRuntimes.\n");
@@ -1029,11 +1136,70 @@ cli_cmd_runtime(int argc, const char **argv)
 
 #else /* !XRT_OS_WINDOWS */
 
+#include <stdlib.h>
+#include <unistd.h>
+
+//! One place the POSIX loader looks for the active runtime.
+static void
+add_posix_slot(cJSON *arr, const char *slot, const char *path, bool *winner_taken)
+{
+	cJSON *o = cJSON_CreateObject();
+	cJSON_AddStringToObject(o, "slot", slot);
+	const bool set = path != NULL && path[0] != '\0' && (strcmp(slot, "XR_RUNTIME_JSON") == 0 || access(path, R_OK) == 0);
+	cJSON_AddBoolToObject(o, "set", set);
+	if (path != NULL && path[0] != '\0') {
+		cJSON_AddStringToObject(o, "manifest", path);
+	} else {
+		cJSON_AddNullToObject(o, "manifest");
+	}
+	cJSON_AddBoolToObject(o, "winner", set && !*winner_taken);
+	if (set) {
+		*winner_taken = true;
+	}
+	cJSON_AddItemToArray(arr, o);
+}
+
+cJSON *
+cli_runtime_status_json(void)
+{
+	// The POSIX loader: XR_RUNTIME_JSON, then the per-user active_runtime.json,
+	// then the system ones (OpenXR loader spec, "Runtime Discovery").
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddBoolToObject(root, "supported", false);
+	cJSON_AddStringToObject(root, "note",
+	                        "ActiveRuntime switching is Windows-only; listed: where the loader looks here");
+	cJSON *chain = cJSON_AddArrayToObject(root, "chain");
+	bool taken = false;
+	add_posix_slot(chain, "XR_RUNTIME_JSON", getenv("XR_RUNTIME_JSON"), &taken);
+	char user[1024] = "";
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+	if (xdg != NULL && xdg[0] != '\0') {
+		snprintf(user, sizeof(user), "%s/openxr/1/active_runtime.json", xdg);
+	} else if (home != NULL) {
+		snprintf(user, sizeof(user), "%s/.config/openxr/1/active_runtime.json", home);
+	}
+	add_posix_slot(chain, "user", user, &taken);
+	add_posix_slot(chain, "system", "/etc/xdg/openxr/1/active_runtime.json", &taken);
+	add_posix_slot(chain, "system", "/usr/local/share/openxr/1/active_runtime.json", &taken);
+	add_posix_slot(chain, "system", "/usr/share/openxr/1/active_runtime.json", &taken);
+	cJSON_AddArrayToObject(root, "conflicts");
+	return root;
+}
+
 int
 cli_cmd_runtime(int argc, const char **argv)
 {
-	(void)argc;
-	(void)argv;
+	if (argc >= 3 && strcmp(argv[2], "status") == 0 && cli_has_flag(argc, argv, "--json")) {
+		cJSON *root = cli_runtime_status_json();
+		char *out = cJSON_Print(root);
+		if (out != NULL) {
+			printf("%s\n", out);
+			cJSON_free(out);
+		}
+		cJSON_Delete(root);
+		return 0;
+	}
 	P("'runtime' (ActiveRuntime switching) is Windows-only; on this platform set\n");
 	P("XR_RUNTIME_JSON or the per-user active-runtime file instead.\n");
 	return 1;
