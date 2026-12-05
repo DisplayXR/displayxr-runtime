@@ -9,6 +9,10 @@
  * installer (and any other component installer) can embed the one exe and
  * run it on a box that has no DisplayXR runtime yet.
  *
+ * Windows and Linux (ADR-064 step 5). The platform halves sit behind
+ * get_os.h; the declarations below that only one platform implements are
+ * marked so.
+ *
  * Contract: docs/specs/runtime/dxr-get.md.
  */
 
@@ -22,6 +26,18 @@
 extern "C" {
 #endif
 
+/*!
+ * A file system path as the platform takes it: UTF-16 on Windows (so a path
+ * outside the ANSI code page works), UTF-8 elsewhere. DXR_PF prints one.
+ */
+#ifdef _WIN32
+typedef wchar_t dxr_pchar;
+#define DXR_PF "%ls"
+#else
+typedef char dxr_pchar;
+#define DXR_PF "%s"
+#endif
+
 enum dxr_get_exit
 {
 	DXR_GET_OK = 0,
@@ -29,7 +45,7 @@ enum dxr_get_exit
 	DXR_GET_OFFLINE = 10,       //!< catalog unreachable, unparsable or expired
 	DXR_GET_BAD_SIGNATURE = 11, //!< catalog signature (or serial) rejected
 	DXR_GET_DOWNLOAD = 20,
-	DXR_GET_VERIFY = 21, //!< size / hash / Authenticode signer mismatch
+	DXR_GET_VERIFY = 21, //!< size / hash / signer (Authenticode, or the detached Ed25519 signature) mismatch
 	DXR_GET_CHILD = 30,  //!< a component installer exited non-zero
 	DXR_GET_NOT_FETCHABLE = 40,
 	DXR_GET_INCOMPATIBLE = 41,     //!< the item's runtime range or class ABI excludes this machine's runtime
@@ -45,8 +61,9 @@ void
 dxr_log(const char *fmt, ...);
 
 /*
- * HTTP (get_http.c). WinHTTP, system/auto proxy, redirects followed, retries
- * with backoff on 5xx/408/transport errors, none on 4xx.
+ * HTTP (get_http_win.c: WinHTTP, system/auto proxy; get_http_curl.c: libcurl,
+ * the environment's proxy). https only, redirects followed (never to plain
+ * http), retries with backoff on 5xx/408/transport errors, none on 4xx.
  */
 
 //! GET into a malloc'd buffer (NUL-terminated for convenience). Returns HTTP-ish status: 200 ok, <0 transport.
@@ -57,19 +74,27 @@ dxr_http_get_mem(const char *url, char **out, size_t *out_len, size_t max_len);
 //! `Accept: application/octet-stream` (the GitHub API asset URL needs it). Returns true on a complete file of
 //! @p expect_size bytes.
 bool
-dxr_http_get_file(const char *url, const wchar_t *path, uint64_t expect_size, bool octet);
+dxr_http_get_file(const char *url, const dxr_pchar *path, uint64_t expect_size, bool octet);
+
+#ifndef _WIN32
+//! TEST-ROOT-KEY builds only: also read `file:///<path>` URLs (a fixture's local package and its .sig).
+void
+dxr_http_allow_file_urls(bool allow);
+#endif
 
 /*
- * Verification (get_verify.c).
+ * Verification (get_verify.c, and per platform get_verify_win.c / get_verify_posix.c).
  */
 
 bool
-dxr_sha256_file(const wchar_t *path, char out_hex[65]);
+dxr_sha256_file(const dxr_pchar *path, char out_hex[65]);
 
+#ifdef _WIN32
 //! true when @p path carries a valid Authenticode signature chaining to a trusted root; its leaf
 //! signer's simple display name (the CN) goes to @p cn.
 bool
 dxr_authenticode_signer(const wchar_t *path, char *cn, size_t cn_size);
+#endif
 
 //! Ed25519 check of @p msg against the compiled-in catalog keys. @p sig_b64 is the .sig file body.
 bool
@@ -81,7 +106,7 @@ const char *
 dxr_test_root_key_banner(void);
 
 /*
- * Detection (get_detect.c).
+ * Detection (get_detect_win.c, get_detect_posix.c).
  */
 
 struct dxr_edid_id
@@ -110,6 +135,11 @@ struct dxr_usb_id
 int
 dxr_detect_usb(struct dxr_usb_id *out, int max);
 
+//! true when @p path names an existing file or directory.
+bool
+dxr_file_exists(const char *path);
+
+#ifdef _WIN32
 //! Reads a DWORD (or a decimal REG_SZ) under HKLM, 64-bit view. Returns false when absent.
 bool
 dxr_reg_read_dword(const char *subkey, const char *value, uint32_t *out);
@@ -127,13 +157,10 @@ dxr_reg_read_path_sz_32(const char *full, char *out, size_t out_size);
 bool
 dxr_reg_key_exists(const char *key);
 
-//! true when @p path names an existing file or directory.
-bool
-dxr_file_exists(const char *path);
-
 //! true when a Windows service of that name is installed (running or not).
 bool
 dxr_service_exists(const char *name);
+#endif
 
 #ifdef __cplusplus
 }
