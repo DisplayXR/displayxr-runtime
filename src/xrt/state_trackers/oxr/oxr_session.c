@@ -2736,7 +2736,16 @@ skip_macos_pump:
 	// A demoted session (ADR-062 D4) reads as neither visible nor focused:
 	// FOCUSED -> VISIBLE -> SYNCHRONIZED in this poll, and back on release.
 	const bool comp_visible = sess->compositor_visible && !sess->window_visibility.demoted;
-	const bool comp_focused = sess->compositor_focused && !sess->window_visibility.demoted;
+	bool comp_focused = sess->compositor_focused && !sess->window_visibility.demoted;
+#ifdef XRT_OS_ANDROID
+	// The compositor reports every on-screen session as focused, so in split
+	// screen or freeform both apps would read FOCUSED. The app's own window
+	// focus says which one the user is in. Unknown (no Activity) keeps the
+	// compositor's answer, and a workspace member's focus is the controller's.
+	if (sess->sys->inst->window_focus < 0 && !android_globals_get_workspace_overlay_member()) {
+		comp_focused = false;
+	}
+#endif // XRT_OS_ANDROID
 
 	// For AppContainer apps, delay VISIBLE/FOCUSED until the poll AFTER SYNCHRONIZED.
 	if (sess->is_appcontainer && sess->state == XR_SESSION_STATE_SYNCHRONIZED) {

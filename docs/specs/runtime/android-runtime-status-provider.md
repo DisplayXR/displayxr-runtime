@@ -79,9 +79,13 @@ on Refresh.
   - `visible`: the session is VISIBLE or FOCUSED.
   - `focused`: the session is FOCUSED, the OpenXR state for the app the user is looking at
     and giving input to. On a phone or tablet that is the foreground app, so this is how
-    the dashboard finds it without a usage-stats permission. Missing on runtimes before
-    this field was added; treat a missing key as "not known" and fall back to the newest
-    visible session.
+    the dashboard finds it without a usage-stats permission. It follows the app window's
+    input focus, so in split screen or freeform only the window the user last touched or
+    opened is `focused`; the other stays `visible`. With no focused window at all (the
+    notification shade or a system dialog is on top) no session is `focused`. Missing on
+    runtimes before this field was added, and on runtimes before the focus fix it equals
+    `visible`; treat a missing key, or no `focused` session, as "not known" and fall back
+    to the newest visible session.
   - `age_ms` is the time since its last report. Reports are sent on change only, so a large
     age is normal for a steady session.
 
@@ -161,7 +165,7 @@ main process, through the oneway `ISessionRegistry`:
     `visible`/`focused`/`display_3d`/`tracking` for itself, so Home's facts are only as
     honest as the app. A forged `focused` from a background app is the case to bound: the
     reported values come from the runtime's state machine, which Android drives to
-    VISIBLE/FOCUSED only for a resumed activity, so only an app that calls the service by
+    VISIBLE only for a resumed activity and FOCUSED only for the window with input focus, so only an app that calls the service by
     hand can lie, and it can describe only its own package.
   - `pid` is reported by the caller (oneway calls carry no calling pid). It is for display
     only; the dashboard never acts on it (no kill by pid).
