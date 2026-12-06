@@ -170,6 +170,7 @@ set(tests
     tests_input_arbiter_per_client
     tests_sim_input_nav
     tests_sim_input_hands
+    tests_net_input_nav
     tests_sim_stylus_script
     tests_sim_stylus_mouse
     tests_gamepad_map
@@ -1306,6 +1307,23 @@ target_include_directories(
 			      ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
 	)
 target_link_libraries(tests_sim_input_hands PRIVATE xrt-interfaces aux_math)
+
+# net_input's NAV message + NAVIGATION setting (the rig role over the loopback
+# wire, discovery spec §5.1). The provider sources are compiled straight in,
+# without XRT_USING_RUNTIME_DLL, and the test plays the external feeder over a
+# real loopback socket (ports 39470+, set through the PORT setting).
+target_sources(
+	tests_net_input_nav PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input/net_input_hub.c
+				    ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input/net_input_plugin.c
+	)
+target_include_directories(
+	tests_net_input_nav PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input
+			    ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+	)
+target_link_libraries(tests_net_input_nav PRIVATE xrt-interfaces aux_util aux_os aux_math)
+if(WIN32)
+	target_link_libraries(tests_net_input_nav PRIVATE ws2_32)
+endif()
 
 # ADR-034 Amendment 8 -- the sim_stylus SCRIPT: the tip on / above the glass,
 # the pressure ramp, the pen axes, the button and dock schedules. Pure C,
