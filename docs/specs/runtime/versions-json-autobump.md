@@ -466,6 +466,25 @@ for `displayxr-runtime`), gated on the repository variable `DXR_VERSIONS_BUMP ==
 'true'` as the Ultraleap provider's is, so a release made before the hub knows the
 field dispatches nothing.
 
+## The `camera_app` field
+
+DXR Camera, `DisplayXR/displayxr-camera`: the 3D photo and video app for an Android
+device with a stereo camera pair. It is the second **Android-only** pin, after
+`cnsdk_services`: the release carries one asset,
+`DisplayXR-Camera-<X.Y.Z>-android-arm64.apk` (package `com.displayxr.camera`), and
+there is no desktop installer, so `setup-displayxr.{sh,bat}` and the desktop bundle
+never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first release
+(v0.1.0), which already existed, so it never went through `FIRST_RELEASE_FIELDS`.
+
+| | |
+|---|---|
+| Android installer app | default (not opt-in): `Catalog.kt` component `camera` in `displayxr-installer` |
+| Android tablet bundle | `build-android-bundle.yml` in `displayxr-installer` downloads it into `apks/3-demos/` |
+| `install-android-bundle.sh` | in the default `COMPONENTS` |
+| Desktop | not installable; `displayxr-installer` lists it in `$IntentionallyUnbundled` |
+| Bump gate | none (an app, not a plug-in) |
+| Needs | runtime v2.74.1 or newer, installed first; camera consent is the runtime's dialog |
+
 ## The `model_builder` field
 
 The model builder (`conversion-provider-discovery.md` §5.6): the signed tool that
