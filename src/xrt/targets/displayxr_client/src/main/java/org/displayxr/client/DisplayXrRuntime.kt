@@ -58,6 +58,9 @@ object DisplayXrRuntime {
 
     private const val WAKE_ACTIVITY = "org.freedesktop.monado.openxr_runtime.WakeActivity"
 
+    /** The Khronos installable runtime broker the loader queries first. */
+    private const val BROKER_AUTHORITY = "org.khronos.openxr.runtime_broker"
+
     /**
      * `ApplicationInfo.FLAG_STOPPED`, which is @hide. Reading a documented bit out
      * of a field we are handed is not a blocklisted API — no reflection is involved
@@ -113,11 +116,18 @@ object DisplayXrRuntime {
             return false
         }
         val stopped = isStopped(context, pkg)
-        if (!stopped && !force) {
-            Log.i(TAG, "runtime $pkg is not stopped; no wake needed")
+        // Not stopped is not the same as reachable. After a reboot the runtime is not
+        // flagged stopped but its process is not running, and an OEM "related start"
+        // policy (ZTE AutoLaunchManagerService on the NP02J and the Lume Phone:
+        // `Provider RelatedStart BlockResult = true`) refuses to cold-start it for the
+        // loader's broker query. Every OpenXR app then fails with RUNTIME_UNAVAILABLE
+        // until the user opens the runtime by hand. So check the broker is reachable.
+        val unreachable = !stopped && !force && !brokerReachable(context, pkg)
+        if (!stopped && !force && !unreachable) {
+            Log.i(TAG, "runtime $pkg is not stopped and its broker is reachable; no wake needed")
             return true
         }
-        Log.i(TAG, "waking $pkg (stopped=$stopped force=$force)")
+        Log.i(TAG, "waking $pkg (stopped=$stopped force=$force unreachable=$unreachable)")
 
         val intent = wakeIntent(context, pkg) ?: run {
             Log.w(TAG, "$pkg exposes no activity this client may start")
@@ -141,7 +151,14 @@ object DisplayXrRuntime {
         // in the act of waking it.
         val deadline = SystemClock.uptimeMillis() + WAKE_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            if (!isStopped(context, pkg)) {
+            if (unreachable) {
+                // Woken for an unreachable broker: wait until the activity start has
+                // brought the process up and the broker resolves.
+                if (brokerReachable(context, pkg)) {
+                    Log.i(TAG, "runtime $pkg awake: broker reachable")
+                    return true
+                }
+            } else if (!isStopped(context, pkg)) {
                 Log.i(TAG, "runtime $pkg awake")
                 return true
             }
@@ -158,8 +175,37 @@ object DisplayXrRuntime {
             Log.i(TAG, "wake activity started for $pkg (was not stopped; nothing to wait for)")
             return true
         }
-        Log.w(TAG, "runtime $pkg still stopped after ${WAKE_TIMEOUT_MS}ms")
+        Log.w(TAG, if (unreachable) "runtime $pkg broker still unreachable after ${WAKE_TIMEOUT_MS}ms"
+                   else "runtime $pkg still stopped after ${WAKE_TIMEOUT_MS}ms")
         return false
+    }
+
+    /**
+     * True if the runtime's broker provider can be acquired by this client right now.
+     *
+     * This asks the system server for the provider, not the runtime: for a running
+     * runtime the provider is already published and the system hands back its binder
+     * without calling into the runtime process, so a frozen runtime is not touched
+     * (R8.3). The reference is released at once and no method is called on it. For a
+     * runtime whose process is not running, the system tries to start it; where an
+     * OEM policy refuses that start, this returns false, which is the case to detect.
+     * On a build without such a policy the attempt simply starts the runtime, which
+     * the loader's query would have done a moment later anyway.
+     */
+    private fun brokerReachable(context: Context, pkg: String): Boolean = try {
+        val owner = context.packageManager.resolveContentProvider(BROKER_AUTHORITY, 0)?.packageName
+        if (owner != pkg) {
+            // Another package owns the authority, or it is not visible: not ours to judge.
+            true
+        } else {
+            context.contentResolver.acquireUnstableContentProviderClient(BROKER_AUTHORITY)?.let {
+                it.close()
+                true
+            } ?: false
+        }
+    } catch (t: Throwable) {
+        Log.w(TAG, "broker probe failed for $pkg: $t")
+        true
     }
 
     /**
