@@ -891,7 +891,7 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 		}
 		const bool spliced =
 		    ipc_viewer_override_eyes(ics, XRT_VIEWER_SCREEN_PRIMARY, at_timestamp_ns, &pair, have_dp_pair);
-		if (!have_dp_pair && !spliced && comp_d3d11_service_client_weave_idle_released(s->xsysc, xc)) {
+		if (!have_dp_pair && !spliced && comp_d3d11_service_weave_idle_released(s->xsysc)) {
 			// A weave present-owner that stopped submitting (a browser window
 			// the user sent to 2D, a page with its tile withheld) has no DP on
 			// purpose. It still renders, so it keeps its view rig, framed for
@@ -899,6 +899,12 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 			// device-default poses, a symmetric frustum with the rig and the
 			// element rect ignored, and its picture would change size and
 			// place a few seconds after it stopped weaving.
+			static bool logged_idle_nominal = false;
+			if (!logged_idle_nominal) {
+				logged_idle_nominal = true;
+				IPC_WARN(s, "ipc_try_get_sr_view_poses: no display processor while weave-idle "
+				            "released, views framed for the nominal viewer");
+			}
 			struct xrt_eye_positions nominal = {0};
 			ipc_fixed_viewer_eyes(fallback_eye_relation, s->xsysc->info.nominal_viewer_z_m, &nominal);
 			left_eye = (struct xrt_vec3){nominal.eyes[0].x, nominal.eyes[0].y, nominal.eyes[0].z};

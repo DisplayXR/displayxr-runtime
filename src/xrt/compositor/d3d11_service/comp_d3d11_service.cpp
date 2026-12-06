@@ -36114,15 +36114,17 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 }
 
 bool
-comp_d3d11_service_client_weave_idle_released(struct xrt_system_compositor *xsysc, struct xrt_compositor *xc)
+comp_d3d11_service_weave_idle_released(struct xrt_system_compositor *xsysc)
 {
-	if (xsysc == NULL || xc == NULL || xc->destroy != compositor_destroy) {
+	if (xsysc == NULL) {
 		return false;
 	}
 	struct d3d11_service_system *sys = d3d11_service_system_from_xrt(xsysc);
-	// The flag is written by the render thread under render_mutex.
+	// Any client, not the caller's: the release takes the panel DP, which
+	// answers the eye query of every client (comp_eye_dp_select), and the
+	// session that locates views need not be the one that weaves.
 	render_mutex_fair_lock render_lock(sys);
-	return d3d11_service_compositor_from_xrt(xc)->weave_idle_released;
+	return svc_any_client_weave_idle_released(sys);
 }
 
 bool
