@@ -224,6 +224,8 @@ struct ipc_server_conv_io_ops
  * to it), the S5 / S6 stages (conv_core_set_gpu), the v3 route's I/O, and
  * the `dp-lift` provider's backend (registered by the service as a core row).
  */
+struct conv_host_proxy_gpu_ops;
+
 struct ipc_server_conv_gpu
 {
 	struct conv_image_alloc_ops alloc;
@@ -234,7 +236,12 @@ struct ipc_server_conv_gpu
 	float nominal_z_m; //!< the display's nominal viewing distance (S3); ≤ 0 = unknown
 	//! The adapter the allocator's images live on (packed LUID; 0 = unknown):
 	//! conversion-host satellites are spawned on it (--adapter-luid, #2034).
+	//! POSIX GPU lane: conv_host_wire_adapter_id_from_uuid of the deviceUUID.
 	uint64_t adapter_luid;
+	/*! The satellite GPU lane on this device (POSIX: vk_conv_gpu_host_lane_create),
+	 *  one per proxy, owned by it; NULL = the service's own (D3D11) or none. */
+	bool (*host_lane_create)(void *ud, struct conv_host_proxy_gpu_ops *out);
+	void *host_lane_ud;
 };
 
 /*!

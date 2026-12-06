@@ -34,6 +34,11 @@
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 
+#ifdef XRT_OS_LINUX_DESKTOP
+#include "conversion/conv_host_proxy.h"
+#include "conversion/conv_host_wire.h"
+#endif
+
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurface.h>
@@ -152,11 +157,19 @@ struct vkc_waits
 	bool temp[VKC_MAX_WAITS]; //!< destroy after the submit (SYNC_FD imports)
 };
 
+struct vkc_lane;
+
 struct vk_conv_gpu
 {
 	struct vk_bundle *vk;
 	struct vk_conv_gpu_caps caps;
 	uint32_t provider_kinds;
+	//! POSIX satellite GPU lanes handed out (vk_conv_gpu_host_lane_create); lanes_mtx.
+	struct vkc_lane *lanes;
+	//! The lane list only. Order: lanes_mtx -> a lane's mtx. Never taken under a
+	//! lane's mtx: lane ops hold theirs while they reach tab_mtx (img_find), which
+	//! is why the list is not under tab_mtx.
+	struct os_mutex lanes_mtx;
 
 	//! Gate: destroy closes it and waits for in-flight calls.
 	struct os_mutex gate_mtx;
@@ -665,6 +678,48 @@ format_exportable(struct vk_bundle *vk,
 
 #endif
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+/*!
+ * Can @p ici (LINEAR, OPAQUE_FD export chained) be created and exported in a
+ * non-dedicated allocation? (A driver that wants it dedicated-only cannot hand
+ * it to a satellite: the import side is not told.)
+ */
+static bool
+linear_exportable(struct vk_bundle *vk, const VkImageCreateInfo *ici)
+{
+	if (vk->vkGetPhysicalDeviceImageFormatProperties2 == NULL) {
+		return false;
+	}
+	VkPhysicalDeviceExternalImageFormatInfo ext = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkPhysicalDeviceImageFormatInfo2 info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+	    .pNext = &ext,
+	    .format = ici->format,
+	    .type = ici->imageType,
+	    .tiling = ici->tiling,
+	    .usage = ici->usage,
+	    .flags = ici->flags,
+	};
+	VkExternalImageFormatProperties ext_props = {
+	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+	};
+	VkImageFormatProperties2 props = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+	    .pNext = &ext_props,
+	};
+	if (vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &info, &props) != VK_SUCCESS) {
+		return false;
+	}
+	const VkExternalMemoryFeatureFlags f = ext_props.externalMemoryProperties.externalMemoryFeatures;
+	return (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0 &&
+	       (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) == 0 && props.imageFormatProperties.maxExtent.width >= ici->extent.width &&
+	       props.imageFormatProperties.maxExtent.height >= ici->extent.height;
+}
+#endif
+
 static void
 img_destroy(struct vk_conv_gpu *g, struct vkc_img *img)
 {
@@ -696,9 +751,15 @@ img_destroy(struct vk_conv_gpu *g, struct vkc_img *img)
 	free(img);
 }
 
-//! Dedicated device-local memory for @p image, @p pnext chained on the allocation.
+/*!
+ * Device-local memory for @p image, @p pnext chained on the allocation: a
+ * dedicated allocation unless @p shared (memory a satellite provider imports
+ * through another API is never dedicated: xrt_conv_image cannot say it is, and
+ * CUDA's import must be told -- see img_create's linear OPAQUE_FD).
+ */
 static bool
-img_bind_memory(struct vk_bundle *vk, VkImage image, const void *pnext, VkDeviceMemory *out_mem, uint64_t *out_size)
+img_bind_memory(
+    struct vk_bundle *vk, VkImage image, const void *pnext, bool shared, VkDeviceMemory *out_mem, uint64_t *out_size)
 {
 	VkMemoryRequirements req;
 	vk->vkGetImageMemoryRequirements(vk->device, image, &req);
@@ -713,7 +774,7 @@ img_bind_memory(struct vk_bundle *vk, VkImage image, const void *pnext, VkDevice
 	};
 	VkMemoryAllocateInfo ai = {
 	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-	    .pNext = &dedicated,
+	    .pNext = shared ? pnext : (const void *)&dedicated,
 	    .allocationSize = req.size,
 	    .memoryTypeIndex = type,
 	};
@@ -733,9 +794,14 @@ img_bind_memory(struct vk_bundle *vk, VkImage image, const void *pnext, VkDevice
 /*!
  * Create an image of @p conv_fmt with export @p kind (0 = private). Leaves it
  * in VK_IMAGE_LAYOUT_UNDEFINED with no view (img_finish adds them).
+ *
+ * @p linear (OPAQUE_FD only, 1 layer): VK_IMAGE_TILING_LINEAR in a
+ * non-dedicated allocation, published with its row pitch -- the layout a
+ * satellite provider reads through another API (CUDA external memory): rows of
+ * row_stride bytes from offset 0 of the allocation (byte_size bytes).
  */
 static struct vkc_img *
-img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t kind)
+img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uint32_t layers, uint32_t kind, bool linear)
 {
 	struct vk_bundle *vk = g->vk;
 	const VkFormat format = conv_to_vk(conv_fmt);
@@ -794,6 +860,10 @@ img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uin
 	}
 #endif
 
+	if (linear && (kind != XRT_CONV_MEM_VK_OPAQUE_FD || layers != 1)) {
+		free(img);
+		return NULL;
+	}
 	VkImageCreateInfo ici = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 	    .flags = flags,
@@ -803,7 +873,7 @@ img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uin
 	    .mipLevels = 1,
 	    .arrayLayers = layers,
 	    .samples = VK_SAMPLE_COUNT_1_BIT,
-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .tiling = linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
 	    .usage = usage,
 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -823,6 +893,10 @@ img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uin
 		ici.pNext = &ext_ici;
 		alloc_next = &export_ai;
 	}
+	if (linear && !linear_exportable(vk, &ici)) {
+		free(img);
+		return NULL;
+	}
 #endif
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects)
 	VkExportMetalObjectCreateInfoEXT export_metal = {
@@ -839,9 +913,21 @@ img_create(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h, uin
 		img_destroy(g, img);
 		return NULL;
 	}
-	if (!img_bind_memory(vk, img->image, alloc_next, &img->mem, &img->byte_size)) {
+	if (!img_bind_memory(vk, img->image, alloc_next, linear, &img->mem, &img->byte_size)) {
 		img_destroy(g, img);
 		return NULL;
+	}
+	if (linear) {
+		const VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+		VkSubresourceLayout lay;
+		memset(&lay, 0, sizeof(lay));
+		vk->vkGetImageSubresourceLayout(vk->device, img->image, &sub, &lay);
+		if (lay.offset != 0 || lay.rowPitch == 0 || lay.rowPitch > UINT32_MAX ||
+		    lay.rowPitch < (VkDeviceSize)w * conv_fmt_bytes(conv_fmt)) {
+			img_destroy(g, img);
+			return NULL;
+		}
+		img->row_stride = (uint32_t)lay.rowPitch;
 	}
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
@@ -1015,6 +1101,9 @@ pick_kind(struct vk_conv_gpu *g,
 		}
 	}
 	*out_private_ok = runtime_only;
+	if (!runtime_only && layers > 1) {
+		allowed &= ~XRT_CONV_MEM_VK_OPAQUE_FD; // a provider's OPAQUE_FD is linear: 1 layer
+	}
 	// Preference: OPAQUE_FD (any layer count) > DMABUF (1 layer) > IOSURFACE (1 layer).
 	if ((allowed & XRT_CONV_MEM_VK_OPAQUE_FD) != 0) {
 		*out_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
@@ -1046,9 +1135,12 @@ glue_alloc(void *ud, const struct conv_image_request *req, struct xrt_conv_image
 		return false;
 	}
 	work_lock(g);
-	struct vkc_img *img = kind != 0 ? img_create(g, req->format, req->width, req->height, layers, kind) : NULL;
+	// A provider imports it (private_ok false): OPAQUE_FD is shared linear (img_create).
+	const bool linear = !private_ok && kind == XRT_CONV_MEM_VK_OPAQUE_FD;
+	struct vkc_img *img =
+	    kind != 0 ? img_create(g, req->format, req->width, req->height, layers, kind, linear) : NULL;
 	if (img == NULL && private_ok) {
-		img = img_create(g, req->format, req->width, req->height, layers, 0);
+		img = img_create(g, req->format, req->width, req->height, layers, 0, false);
 	}
 	const bool ok = img != NULL && img_finish(g, img);
 	os_mutex_unlock(&g->work_mtx);
@@ -1346,7 +1438,7 @@ scratch_ensure(struct vk_conv_gpu *g, struct vkc_img **slot, uint32_t conv_fmt, 
 	vk_conv_viewsyn_invalidate(g->viewsyn);
 	img_destroy(g, s);
 	*slot = NULL;
-	s = img_create(g, conv_fmt, w, h, layers, 0);
+	s = img_create(g, conv_fmt, w, h, layers, 0, false);
 	if (s == NULL || !img_finish(g, s)) {
 		return NULL;
 	}
@@ -2551,7 +2643,7 @@ vk_conv_gpu_export_alloc(struct vk_conv_gpu *g,
 	}
 #endif
 	if (kind == XRT_CONV_MEM_VK_OPAQUE_FD) {
-		img = img_create(g, conv_fmt, w, h, 1, kind);
+		img = img_create(g, conv_fmt, w, h, 1, kind, false);
 	}
 	const bool ok = img != NULL && img_finish(g, img);
 	os_mutex_unlock(&g->work_mtx);
@@ -2841,12 +2933,13 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
 	struct vk_conv_gpu *g = U_TYPED_CALLOC(struct vk_conv_gpu);
 	g->vk = vk;
 	if (os_mutex_init(&g->gate_mtx) != 0 || os_cond_init(&g->gate_cond) != 0 || os_mutex_init(&g->tab_mtx) != 0 ||
-	    os_mutex_init(&g->work_mtx) != 0) {
+	    os_mutex_init(&g->work_mtx) != 0 || os_mutex_init(&g->lanes_mtx) != 0) {
 		free(g);
 		return false;
 	}
 	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	if (vk_cmd_pool_init(vk, &g->pool, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) != VK_SUCCESS) {
+		os_mutex_destroy(&g->lanes_mtx);
 		os_mutex_destroy(&g->work_mtx);
 		os_mutex_destroy(&g->tab_mtx);
 		os_cond_destroy(&g->gate_cond);
@@ -2856,6 +2949,7 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
 	}
 	if (vk->vkCreateFence(vk->device, &fci, NULL, &g->fence) != VK_SUCCESS) {
 		vk_cmd_pool_destroy(vk, &g->pool);
+		os_mutex_destroy(&g->lanes_mtx);
 		os_mutex_destroy(&g->work_mtx);
 		os_mutex_destroy(&g->tab_mtx);
 		os_cond_destroy(&g->gate_cond);
@@ -2869,6 +2963,353 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
 	return true;
 }
 
+
+/*
+ *
+ * The POSIX satellite GPU lane (conv_host_proxy_gpu_ops over Vulkan).
+ *
+ */
+
+bool
+vk_conv_gpu_lane_output_desc_valid(const struct xrt_conv_image *desc, uint32_t *out_layers)
+{
+	// The satellite fills @p desc: it is the less-trusted process, so nothing in it
+	// may reach a division, a wrap or an oversized copy. All products are 64-bit.
+	const uint32_t bpt = desc != NULL ? conv_fmt_bytes(desc->format) : 0;
+	if (desc == NULL || desc->memory_kind != XRT_CONV_MEM_VK_OPAQUE_FD || bpt == 0 || desc->width == 0 ||
+	    desc->height == 0 || desc->row_stride == 0 || desc->row_stride % bpt != 0 ||
+	    (uint64_t)desc->row_stride < (uint64_t)desc->width * bpt ||
+	    desc->byte_size < (uint64_t)desc->row_stride * desc->height) {
+		return false;
+	}
+	if (out_layers != NULL) {
+		const uint64_t layers = desc->byte_size / ((uint64_t)desc->row_stride * desc->height);
+		*out_layers = layers > UINT32_MAX ? UINT32_MAX : (uint32_t)layers;
+	}
+	return true;
+}
+
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * One lane per satellite proxy. Its ops run on the proxy's worker thread and
+ * may outlive the glue (the proxy goes with the conversion core, after the
+ * compositor): every op holds @ref mtx, and vk_conv_gpu_destroy clears @ref g
+ * under it first, after which the ops fail (and leak nothing the device's
+ * destruction does not take).
+ */
+struct vkc_lane
+{
+	struct os_mutex mtx;
+	struct vk_conv_gpu *g; //!< NULL once the glue is gone
+	struct vkc_lane *next; //!< g->lanes (lanes_mtx)
+};
+
+//! A host output imported as a VkBuffer (open_output .. close_output).
+struct vkc_lane_out
+{
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	uint32_t w, h, fmt, row_stride, layers;
+	bool acquired_once;
+};
+
+static bool
+lane_open_output(void *ud, uint64_t handle, const struct xrt_conv_image *desc, void **out_ctx)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	int fd = (int)handle;
+	*out_ctx = NULL;
+	uint32_t layers = 0;
+	if (fd < 0 || !vk_conv_gpu_lane_output_desc_valid(desc, &layers)) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return false;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g == NULL || !gate_enter(g)) {
+		os_mutex_unlock(&l->mtx);
+		close(fd);
+		return false;
+	}
+	struct vk_bundle *vk = g->vk;
+	struct vkc_lane_out *o = U_TYPED_CALLOC(struct vkc_lane_out);
+	o->w = desc->width;
+	o->h = desc->height;
+	o->fmt = desc->format;
+	o->row_stride = desc->row_stride;
+	o->layers = layers; // >= 1: validated
+	bool ok = false;
+	VkExternalMemoryBufferCreateInfo ebi = {
+	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkBufferCreateInfo bci = {
+	    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	    .pNext = &ebi,
+	    .size = desc->byte_size,
+	    .usage = (VkBufferUsageFlags)CONV_HOST_WIRE_VK_BUFFER_USAGE,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+	if (vk->vkCreateBuffer(vk->device, &bci, NULL, &o->buf) == VK_SUCCESS) {
+		VkMemoryRequirements req;
+		vk->vkGetBufferMemoryRequirements(vk->device, o->buf, &req);
+		uint32_t type = 0;
+		if (req.size <= desc->byte_size &&
+		    vk_get_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type)) {
+			VkImportMemoryFdInfoKHR imp = {
+			    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+			    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+			    .fd = fd,
+			};
+			VkMemoryAllocateInfo ai = {
+			    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+			    .pNext = &imp,
+			    .allocationSize = desc->byte_size,
+			    .memoryTypeIndex = type,
+			};
+			if (vk->vkAllocateMemory(vk->device, &ai, NULL, &o->mem) == VK_SUCCESS) {
+				fd = -1; // the driver owns it now
+				ok = vk->vkBindBufferMemory(vk->device, o->buf, o->mem, 0) == VK_SUCCESS;
+			} else {
+				o->mem = VK_NULL_HANDLE;
+			}
+		}
+	} else {
+		o->buf = VK_NULL_HANDLE;
+	}
+	if (!ok) {
+		if (o->buf != VK_NULL_HANDLE) {
+			vk->vkDestroyBuffer(vk->device, o->buf, NULL);
+		}
+		if (o->mem != VK_NULL_HANDLE) {
+			vk->vkFreeMemory(vk->device, o->mem, NULL);
+		}
+		free(o);
+		o = NULL;
+		U_LOG_W("[conv] satellite GPU lane: host output %ux%u (%llu bytes) could not be imported", desc->width,
+		        desc->height, (unsigned long long)desc->byte_size);
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	gate_leave(g);
+	os_mutex_unlock(&l->mtx);
+	*out_ctx = o;
+	return ok;
+}
+
+static bool
+lane_open_fence(void *ud, uint64_t handle, void **out_fence)
+{
+	// No fences on the POSIX lane yet: the host hands outputs over complete
+	// (its provider finished before the completion record). Never announced.
+	(void)ud;
+	*out_fence = NULL;
+	if ((int)handle >= 0) {
+		close((int)handle);
+	}
+	return false;
+}
+
+static bool
+lane_observe_fence(void *ud, void *fence, uint64_t value, uint32_t timeout_ms)
+{
+	(void)ud;
+	(void)fence;
+	(void)value;
+	(void)timeout_ms;
+	return false;
+}
+
+/*!
+ * Copy a host output into the weave target. NO FENCE: this reads the output the
+ * moment the host's completion record arrives, which is correct only because the
+ * POSIX lane's provider contract is XRT_CONV_SYNC_NONE both ways -- the provider's
+ * convert returns with its GPU writes finished (NeurD's _vk first version, for
+ * one). A provider that ever finishes asynchronously must come with a fence on
+ * this lane (open_fence / observe_fence, as the D3D11 lane has), never without.
+ */
+static bool
+lane_copy_output(void *ud, void *src_ctx, const struct xrt_conv_image *dst)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	const struct vkc_lane_out *o = (const struct vkc_lane_out *)src_ctx;
+	if (o == NULL || dst == NULL || !is_glue_image(dst)) {
+		return false;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g == NULL || !gate_enter(g)) {
+		os_mutex_unlock(&l->mtx);
+		return false;
+	}
+	struct vk_bundle *vk = g->vk;
+	bool ok = false;
+	work_lock(g);
+	struct vkc_img *img = img_find(g, dst->import_key);
+	VkCommandBuffer cmd;
+	if (img != NULL && img->w == o->w && img->h == o->h && img->conv_fmt == o->fmt && img->layers <= o->layers &&
+	    cmd_begin(g, &cmd)) {
+		// The provider wrote the buffer through another API: acquire it from
+		// the external queue family before the copy reads it.
+		VkBufferMemoryBarrier acq = {
+		    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+		    .srcAccessMask = 0,
+		    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+		    .dstQueueFamilyIndex = vk->main_queue->family_index,
+		    .buffer = o->buf,
+		    .offset = 0,
+		    .size = VK_WHOLE_SIZE,
+		};
+		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		                         NULL, 1, &acq, 0, NULL);
+		cmd_global_barrier(vk, cmd);
+		img_acquire_foreign(g, cmd, img);
+		VkBufferImageCopy region = {
+		    .bufferOffset = 0,
+		    .bufferRowLength = o->row_stride / conv_fmt_bytes(o->fmt),
+		    .bufferImageHeight = o->h,
+		    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, img->layers},
+		    .imageOffset = {0, 0, 0},
+		    .imageExtent = {img->w, img->h, 1},
+		};
+		vk->vkCmdCopyBufferToImage(cmd, o->buf, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+		cmd_global_barrier(vk, cmd);
+		img_release_foreign(g, cmd, img);
+		// ... and back, for the provider's next write.
+		VkBufferMemoryBarrier rel = acq;
+		rel.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		rel.dstAccessMask = 0;
+		rel.srcQueueFamilyIndex = vk->main_queue->family_index;
+		rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+		                         NULL, 1, &rel, 0, NULL);
+		ok = cmd_submit_wait(g, cmd, NULL);
+	}
+	os_mutex_unlock(&g->work_mtx);
+	gate_leave(g);
+	os_mutex_unlock(&l->mtx);
+	return ok;
+}
+
+static void
+lane_close_output(void *ud, void *ctx)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	struct vkc_lane_out *o = (struct vkc_lane_out *)ctx;
+	if (o == NULL) {
+		return;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g != NULL && gate_enter(g)) {
+		struct vk_bundle *vk = g->vk;
+		vk->vkDestroyBuffer(vk->device, o->buf, NULL);
+		vk->vkFreeMemory(vk->device, o->mem, NULL);
+		gate_leave(g);
+	}
+	os_mutex_unlock(&l->mtx);
+	free(o);
+}
+
+static void
+lane_close_fence(void *ud, void *fence)
+{
+	(void)ud;
+	(void)fence;
+}
+
+/*!
+ * Races vk_conv_gpu_destroy safely in either order:
+ *  - g is still set: the glue's gate keeps g alive (destroy walks the lanes
+ *    before it closes the gate, and frees g only once every call has left), so
+ *    the unlink below runs under lanes_mtx either before destroy's walk (which
+ *    then never sees this lane) or after it (the list is empty by then).
+ *  - g is NULL, or the gate is closed: destroy's walk has passed this lane; it
+ *    cleared g under this lane's mtx and touches the lane no more after that.
+ * Either way nothing reaches the lane once it is freed.
+ */
+static void
+lane_destroy(void *ud)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	const bool in_gate = g != NULL && gate_enter(g); // g is alive while l->g names it
+	os_mutex_unlock(&l->mtx);
+	if (in_gate) {
+		os_mutex_lock(&g->lanes_mtx);
+		for (struct vkc_lane **pp = &g->lanes; *pp != NULL; pp = &(*pp)->next) {
+			if (*pp == l) {
+				*pp = l->next;
+				break;
+			}
+		}
+		os_mutex_lock(&l->mtx);
+		l->g = NULL;
+		os_mutex_unlock(&l->mtx);
+		os_mutex_unlock(&g->lanes_mtx);
+		gate_leave(g);
+	}
+	os_mutex_destroy(&l->mtx);
+	free(l);
+}
+#endif
+
+bool
+vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_ops *out)
+{
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (g == NULL || out == NULL || (g->caps.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) == 0) {
+		return false;
+	}
+	struct vkc_lane *l = U_TYPED_CALLOC(struct vkc_lane);
+	if (os_mutex_init(&l->mtx) != 0) {
+		free(l);
+		return false;
+	}
+	l->g = g;
+	os_mutex_lock(&g->lanes_mtx);
+	l->next = g->lanes;
+	g->lanes = l;
+	os_mutex_unlock(&g->lanes_mtx);
+	memset(out, 0, sizeof(*out));
+	out->ud = l;
+	out->open_output = lane_open_output;
+	out->open_fence = lane_open_fence;
+	out->observe_fence = lane_observe_fence;
+	out->copy_output = lane_copy_output;
+	out->close_output = lane_close_output;
+	out->close_fence = lane_close_fence;
+	out->destroy = lane_destroy;
+	return true;
+#else
+	(void)g;
+	(void)out;
+	return false;
+#endif
+}
+
+uint64_t
+vk_conv_gpu_adapter_id(const struct vk_conv_gpu *g)
+{
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (g == NULL || g->vk == NULL || g->vk->vkGetPhysicalDeviceProperties2 == NULL) {
+		return 0;
+	}
+	VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+	VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+	g->vk->vkGetPhysicalDeviceProperties2(g->vk->physical_device, &p2);
+	return conv_host_wire_adapter_id_from_uuid(id.deviceUUID);
+#else
+	(void)g;
+	return 0;
+#endif
+}
+
 void
 vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 {
@@ -2877,6 +3318,23 @@ vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 	}
 	struct vk_conv_gpu *g = *g_ptr;
 	struct vk_bundle *vk = g->vk;
+#ifdef XRT_OS_LINUX_DESKTOP
+	// Satellite lanes first: each op holds its lane's lock, so once g is
+	// cleared under it no lane call is inside the glue. The walk holds
+	// lanes_mtx throughout, so a lane_destroy cannot free a lane under it, and
+	// reads each next before it lets go of that lane (see lane_destroy).
+	os_mutex_lock(&g->lanes_mtx);
+	struct vkc_lane *l = g->lanes;
+	g->lanes = NULL;
+	while (l != NULL) {
+		os_mutex_lock(&l->mtx);
+		struct vkc_lane *next = l->next;
+		l->g = NULL;
+		os_mutex_unlock(&l->mtx);
+		l = next;
+	}
+	os_mutex_unlock(&g->lanes_mtx);
+#endif
 	os_mutex_lock(&g->gate_mtx);
 	g->closed = true;
 	while (g->calls > 0) {
@@ -2919,6 +3377,7 @@ vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 	vk_cmd_pool_destroy(vk, &g->pool);
 	os_mutex_unlock(&g->work_mtx);
 
+	os_mutex_destroy(&g->lanes_mtx);
 	os_mutex_destroy(&g->work_mtx);
 	os_mutex_destroy(&g->tab_mtx);
 	os_cond_destroy(&g->gate_cond);
