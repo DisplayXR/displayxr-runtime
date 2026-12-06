@@ -204,17 +204,40 @@ TEST_CASE("lift mailbox: the worker never overwrites the latest or a pinned slot
 	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned, nullptr));
 	CHECK(pinned == a);
 
-	// Worker publishes B into the other slot — allowed.
+	static_assert(U_LIFT_RING_SIZE == 3, "this test walks a three-slot ring");
+
+	// Worker publishes B into a free slot — allowed.
 	submit(mb, 2, 20);
 	REQUIRE(convert(mb, 21, 22));
 	int32_t b = mb.latest;
 	CHECK(b != a);
 
-	// Next result: the only non-latest slot is A, still pinned → must wait.
+	// The weave still holds A when the next result is ready (the case that cost
+	// ~13 ms a frame with two slots): the third slot takes it, no wait.
+	submit(mb, 3, 30);
+	REQUIRE(convert(mb, 31, 32));
+	int32_t c = mb.latest;
+	CHECK(c != a);
+	CHECK(c != b);
+
+	// A consumer pins C too: the latest (C) and A are off limits, B is writable.
+	int32_t pinned_c = -1;
+	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned_c, nullptr));
+	CHECK(pinned_c == c);
 	int32_t o = -1;
+	REQUIRE(u_lift_mailbox_begin_output(&mb, &o));
+	CHECK(o == b);
+	u_lift_mailbox_abort_output(&mb, o);
+
+	// Every non-latest slot pinned → must wait.
+	int32_t pinned_b = -1;
+	submit(mb, 4, 40);
+	REQUIRE(convert(mb, 41, 42)); // into B: B latest, A and C pinned
+	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned_b, nullptr));
+	CHECK(pinned_b == b);
 	CHECK_FALSE(u_lift_mailbox_begin_output(&mb, &o));
 
-	// Unpin → A becomes writable, B stays untouched.
+	// Unpin A → A becomes writable, the latest (B) stays untouched.
 	u_lift_mailbox_unpin(&mb, pinned);
 	REQUIRE(u_lift_mailbox_begin_output(&mb, &o));
 	CHECK(o == a);
@@ -223,8 +246,10 @@ TEST_CASE("lift mailbox: the worker never overwrites the latest or a pinned slot
 	u_lift_frame_meta m = {};
 	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &r, &m));
 	CHECK(r == b);
-	CHECK(m.frame_id == 2);
+	CHECK(m.frame_id == 4);
 	u_lift_mailbox_unpin(&mb, r);
+	u_lift_mailbox_unpin(&mb, pinned_b);
+	u_lift_mailbox_unpin(&mb, pinned_c);
 }
 
 TEST_CASE("lift mailbox: an abandoned conversion leaves the previous result in place", "[lift]")
