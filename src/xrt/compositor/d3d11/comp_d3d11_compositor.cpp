@@ -159,6 +159,18 @@ DEBUG_GET_ONCE_BOOL_OPTION(present_opaque_comp, "DXR_PRESENT_OPAQUE", false)
  */
 DEBUG_GET_ONCE_BOOL_OPTION(weave_on_scanout, "DXR_WEAVE_ON_SCANOUT", true)
 
+/*!
+ * ADR-061 arm 2 under the own-legs split: offer the app-device atlas to a 3D app
+ * share at the split's DEPOSIT half, right before the bridge submit. Without it a
+ * session the hub declines (a `_hosted` window, a transparent or PQ session) and
+ * that runs the split instead (the default on every real GPU) never reports a tap
+ * state, so its service link never dials and the app is not listed at all.
+ *
+ * Default on. `DXR_APP_SHARE_SPLIT_TAP=0` is the kill switch: the split path then
+ * makes no share-tap call, exactly as before.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(app_share_split_tap, "DXR_APP_SHARE_SPLIT_TAP", true)
+
 struct comp_d3d11_compositor
 {
 	//! Base type - must be first!
@@ -3374,12 +3386,12 @@ d3d11_route_effective_layout(struct comp_d3d11_compositor *c, uint32_t layer_vie
  * size (d3d11_crop_atlas_for_dp keeps the top-left content box).
  */
 static void
-d3d11_share_tap_commit(struct comp_d3d11_compositor *c,
-                       void *atlas_srv,
-                       uint32_t cols,
-                       uint32_t rows,
-                       uint32_t view_w,
-                       uint32_t view_h)
+d3d11_share_tap_commit_texture(struct comp_d3d11_compositor *c,
+                               ID3D11Resource *atlas,
+                               uint32_t cols,
+                               uint32_t rows,
+                               uint32_t view_w,
+                               uint32_t view_h)
 {
 	if (!c->share_tap_begun) {
 		c->share_tap_begun = true;
@@ -3388,16 +3400,11 @@ d3d11_share_tap_commit(struct comp_d3d11_compositor *c,
 		ti.context = c->context;
 		xbridge_share_tap_begin(&ti, &c->share_tap);
 	}
-	if (c->share_tap == nullptr) {
-		return;
-	}
-	ID3D11Resource *res = nullptr;
-	static_cast<ID3D11ShaderResourceView *>(atlas_srv)->GetResource(&res);
-	if (res == nullptr) {
+	if (c->share_tap == nullptr || atlas == nullptr) {
 		return;
 	}
 	struct comp_xbridge_share_tap_frame tf = {};
-	tf.atlas = res;
+	tf.atlas = atlas;
 	tf.tile_columns = cols;
 	tf.tile_rows = rows;
 	tf.view_count = cols * rows;
@@ -3408,6 +3415,23 @@ d3d11_share_tap_commit(struct comp_d3d11_compositor *c,
 	tf.tile_stride_y = view_h;
 	tf.commit_ns = (int64_t)os_monotonic_get_ns();
 	xbridge_share_tap_commit(c->share_tap, &tf);
+}
+
+//! The single-device leg's form: the atlas the DP is handed, as an SRV.
+static void
+d3d11_share_tap_commit(struct comp_d3d11_compositor *c,
+                       void *atlas_srv,
+                       uint32_t cols,
+                       uint32_t rows,
+                       uint32_t view_w,
+                       uint32_t view_h)
+{
+	ID3D11Resource *res = nullptr;
+	static_cast<ID3D11ShaderResourceView *>(atlas_srv)->GetResource(&res);
+	if (res == nullptr) {
+		return;
+	}
+	d3d11_share_tap_commit_texture(c, res, cols, rows, view_w, view_h);
 	res->Release();
 }
 
@@ -3553,7 +3577,8 @@ d3d11_dp_weave(struct comp_d3d11_compositor *c, bool is_repaint)
 
 	// ADR-061 arm 2: an app frame's atlas, final, on the device that rendered it. A
 	// repaint replays a frame already offered. Under the legacy split this SRV is on
-	// the output adapter, which is not the one the ring can be shared from.
+	// the output device, not the app's: the split taps its deposit half instead
+	// (before comp_xbridge_submit in layer_commit), on the app's device.
 	if (!is_repaint && !c->split_active && atlas_srv != nullptr) {
 		d3d11_share_tap_commit(c, atlas_srv, tile_columns, tile_rows, view_width, view_height);
 	}
@@ -6443,6 +6468,20 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			c->split_seq++;
 			// #1883: the slot carries this frame's segment partition (by seq).
 			comp_segments_content_ring_put(&c->seg_content_ring, c->split_seq, &c->seg_content);
+			/*
+			 * ADR-061 arm 2 under the split: the renderer atlas the bridge ships is
+			 * final here and still on the app's device and context, where the ring
+			 * lives (the weave half's SRV is on the output device). Tiles sit at the
+			 * tile size from the top-left, the box the bridge copies. Recorded on
+			 * this context before the submit, so it is ordered after the passes and
+			 * before the next frame's. `DXR_APP_SHARE_SPLIT_TAP=0` skips it.
+			 */
+			if (debug_get_bool_option_app_share_split_tap()) {
+				auto *share_atlas =
+				    static_cast<ID3D11Texture2D *>(comp_d3d11_renderer_get_atlas_texture(c->renderer));
+				d3d11_share_tap_commit_texture(c, share_atlas, c->eff_layout.cols, c->eff_layout.rows,
+				                               c->eff_layout.tile_w, c->eff_layout.tile_h);
+			}
 			comp_xbridge_submit(c->xbridge, c->split_seq, c->split_layout_gen,
 			                    comp_d3d11_renderer_get_atlas_texture(c->renderer), bridge_w, bridge_h);
 		}

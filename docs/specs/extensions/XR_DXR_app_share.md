@@ -6,7 +6,7 @@
 | **Spec Version** | 1 |
 | **Extension Type** | Instance extension, **requires** [`XR_DXR_stereo_camera`](XR_DXR_stereo_camera.md); service path only for the consumer (an in-process instance enumerates zero sources, as for cameras) |
 | **Header** | [`src/external/openxr_includes/openxr/XR_DXR_app_share.h`](../../../src/external/openxr_includes/openxr/XR_DXR_app_share.h) (+ its `index.json` catalog note) |
-| **Status** | **Shipped on Windows** (ADR-061). Runtime **v2.62.0**: app entries in the camera manager, share consent + `share.*` settings, IPC, state tracker, `DXR_APP_SHARE_FAKE`, `displayxr-cli share` (#2528), the D3D11 service compositor's tap (#2529), the tray share prompt and "Sharing" indicator (#2534). **v2.63.0**: the in-process service link (#2533). **v2.63.1**: the in-process tap and the service's ring import (#2547). **v2.73.0**: a fix for a receiver that froze after the source app changed its content size (#2924). **macOS, Linux, Android: no tap** — a service-composited app is listed `UNAVAILABLE` "no share tap on this platform", an in-process app is not listed (§3). macOS is ADR-061 phase P6 (later); Android has no phase. Not every Windows in-process app can be tapped yet (§3, *Known gap*). Phases in [ADR-061](../../adr/ADR-061-3d-screen-share.md#phases-and-effort). Provisional type values `1004999430–432` (decade `430–439`), pending the Khronos registry |
+| **Status** | **Shipped on Windows** (ADR-061). Runtime **v2.62.0**: app entries in the camera manager, share consent + `share.*` settings, IPC, state tracker, `DXR_APP_SHARE_FAKE`, `displayxr-cli share` (#2528), the D3D11 service compositor's tap (#2529), the tray share prompt and "Sharing" indicator (#2534). **v2.63.0**: the in-process service link (#2533). **v2.63.1**: the in-process tap and the service's ring import (#2547). **Next release** (#2974): a D3D11 session under the own-legs split (the usual `_hosted` window) is tapped too, behind `DXR_APP_SHARE_SPLIT_TAP`. **v2.73.0**: a fix for a receiver that froze after the source app changed its content size (#2924). **macOS, Linux, Android: no tap** — a service-composited app is listed `UNAVAILABLE` "no share tap on this platform", an in-process app is not listed (§3). macOS is ADR-061 phase P6 (later); Android has no phase. Not every Windows in-process app can be tapped yet (§3, *Known gap*). Phases in [ADR-061](../../adr/ADR-061-3d-screen-share.md#phases-and-effort). Provisional type values `1004999430–432` (decade `430–439`), pending the Khronos registry |
 | **Decision record** | [ADR-061](../../adr/ADR-061-3d-screen-share.md) |
 | **Builds on** | [ADR-043](../../adr/ADR-043-stereo-camera-source.md) (the stereo camera stack), [ADR-030](../../adr/ADR-030-crop-before-dp-zero-copy-only-when-swapchain-equals-atlas.md) (crop), [ADR-041](../../adr/ADR-041-fixed-view-count-with-per-frame-activity.md) (view count), [ADR-044](../../adr/ADR-044-colour-contract-per-backend.md) (colour), [ADR-049](../../adr/ADR-049-in-process-lift-rides-the-service.md) (the in-process link), [ADR-059](../../adr/ADR-059-d3d11-hub-compositor-windows.md) (the in-process tap point) |
 
@@ -83,8 +83,9 @@ end, and a 1 Hz tick while any consumer has enumerated.
 | App class | Tap | Covered |
 |---|---|---|
 | Service-composited (`_ipc`, any app under a workspace controller, forced IPC) | the D3D11 service, after the per-client atlas is final in `compositor_layer_commit` | Windows (v2.62.0); macOS P6; elsewhere listed `UNAVAILABLE` "no share tap on this platform" |
-| In-process on Windows, at one of two tap points: a D3D11, D3D12 or Vulkan session on the D3D11 hub (`comp_hub_d3d11`, ADR-059), or a D3D11 session on its own legs while the weave-on-scanout split (ADR-039) is not active | the app process copies its pre-weave content into an NT-shared ring the service imports, over a sessionless share link | Windows (v2.63.1) |
-| Other in-process sessions on Windows: OpenGL; D3D12 or Vulkan not on the hub; D3D11 on its own legs with the split active (the usual case for a D3D11 `_hosted` app, below) | none | **not listed** (see *Known gap*) |
+| In-process on Windows, a D3D11, D3D12 or Vulkan session on the D3D11 hub (`comp_hub_d3d11`, ADR-059) | the app process copies its pre-weave content into an NT-shared ring the service imports, over a sessionless share link | Windows (v2.63.1) |
+| In-process D3D11 on its own legs (the hub declined it — a `_hosted` window, a transparent or PQ session — or `DXR_HUB=0`) | the same ring: on one device, from the atlas the DP is handed (v2.63.1); under the ADR-039 / #918 weave-on-scanout split, from the app-device atlas at the deposit half, before the bridge submit (#2974; `DXR_APP_SHARE_SPLIT_TAP=0` turns that one off) | Windows |
+| Other in-process sessions on Windows: OpenGL; D3D12 or Vulkan not on the hub | none | **not listed** (see *Known gap*) |
 | macOS / Linux / Android in-process | none | not listed — the session never dials the service to share (§3a) |
 
 Both taps produce the same frame: the views are taken from the atlas the display processor
@@ -97,13 +98,14 @@ bottom-up; converted to NV12, BT.601 full range (§8). A LINEAR atlas is encoded
 `UNAVAILABLE` entry with a reason for an app that cannot be tapped. As built, an in-process session
 whose frames reach neither tap point never reports a tap state, so its service link never dials
 and the app is **absent** from the list, not `UNAVAILABLE`. OpenGL sessions never declare `share`
-in the first place (§3a). The common case is an in-process D3D11 **`_hosted`** app (the runtime
-owns the window): the hub refuses runtime-owned windows, so the session runs on its own legs, where
-the weave-on-scanout split is on by default (`DXR_WEAVE_ON_SCANOUT`, `DXR_SPLIT_SAME_ADAPTER`) and
-engages whenever the display processor accepts a weaver on the scanout adapter; the own-legs tap is
-skipped while the split is active. To share such an app today, either run it on the service path
-(`XRT_FORCE_MODE=ipc` in the app's environment, with `displayxr-service` running), or use a
-D3D11 `_handle` app, which goes on the hub by default (`DXR_HUB=0` takes it off).
+in the first place (§3a). D3D12 and Vulkan sessions on their own legs (not on the hub) are the
+other case. Until #2974, an in-process D3D11 **`_hosted`** app (the runtime owns the window) was
+the common one: the hub refuses runtime-owned windows, so the session runs on its own legs, where
+the weave-on-scanout split is on by default and the one-device tap is skipped; #2974 adds a tap at
+the split's deposit half (`DXR_APP_SHARE_SPLIT_TAP=0` restores the old behaviour). To share an app
+that is still not listed, run it on the service path (`XRT_FORCE_MODE=ipc` in the app's
+environment, with `displayxr-service` running), or use a D3D11 `_handle` app, which goes on the
+hub by default (`DXR_HUB=0` takes it off).
 
 ### 3a. In-process apps: the service link — as built
 
@@ -157,11 +159,12 @@ pipe (and which would drop the session's lift streams with it).
 
 - *App side*, `compositor/xbridge/comp_xbridge_share_tap.h`:
   `xbridge_share_tap_begin / _commit / _end`, called once the pre-weave atlas is final by the
-  D3D11 hub (`comp_hub_d3d11.cpp`) and by the D3D11 compositor on its own legs
-  (`comp_d3d11_compositor.cpp`, skipped while the split is active). They reach the link only
-  through `util/u_share_link.h`, a process-wide sink the session installs at `xrBeginSession`
-  (the compositor never links IPC). Built on every platform: the Windows body is
-  `comp_xbridge_share_tap_win.cpp`; elsewhere the body reports "no tap".
+  D3D11 hub (`comp_hub_d3d11_submit_atlas`) and by the D3D11 compositor on its own legs
+  (`d3d11_dp_weave` on one device; under the split, the deposit half in
+  `d3d11_compositor_layer_commit`, before `comp_xbridge_submit`, while `DXR_APP_SHARE_SPLIT_TAP`
+  is on). They reach the link only through `util/u_share_link.h`, a process-wide sink the session
+  installs at `xrBeginSession` (the compositor never links IPC). Built on every platform: the
+  Windows body is `comp_xbridge_share_tap_win.cpp`; elsewhere the body reports "no tap".
 - *Service side*, `struct ipc_server_stereo_camera_platform`: `share_link_adapter_luid`,
   `share_link_import`, `share_link_convert`, `share_link_release_frame`, `share_link_unimport` —
   the same NV12 pass as the service-composited tap (§3, decision 6), filled on Windows by
