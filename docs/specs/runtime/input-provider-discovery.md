@@ -1399,6 +1399,12 @@ Normative definition: `src/xrt/drivers/net_input/net_input_proto.h`
   - **Prediction.** As STATE: poses go through `m_relation_history`,
     predicted at the requested timestamp with at most 50 ms of
     extrapolation.
+  - **Which sessions it moves.** The navigation pose reaches an app only
+    through the head pose (§4b.5), so today it moves only runtime-window
+    (`_hosted`) sessions that do not chain their own `XR_DXR_view_rig`
+    descriptor. A chained rig pose replaces the head pose, and app-window
+    sessions (`_handle`, `_texture`) do not read the head pose for their
+    view plane (§4b.4).
   - **No controllers alongside (v1).** §4b.4 requires a navigating
     provider's controllers to be display-plane-relative (`RIG_LOCAL`),
     while STATE poses are stage-anchored (`XRT_TRACKING_TYPE_OTHER`). So

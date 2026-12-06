@@ -5,7 +5,10 @@ date: 2026-11-03
 # ADR-061: 3D screen share — a running app's pre-weave views are a stereo-camera source of kind app
 
 **Status:** Accepted (2026-11-03; approved by David as recommended — the six open questions of the
-draft are resolved as decisions 16–21). Not implemented. Introduces
+draft are resolved as decisions 16–21). **Implemented on Windows:** runtime v2.62.0 (service tap,
+consent, prompt and indicator), v2.63.0 (the in-process service link), v2.63.1 (the in-process
+tap); DisplayXR Browser v1.9.3 lists app sources. No tap on macOS (P6, later), Linux or Android.
+Current status and known gaps: the spec's header and §3. Introduces
 [`XR_DXR_app_share`](../specs/extensions/XR_DXR_app_share.md) (spec v1, a thin extension that
 depends on [`XR_DXR_stereo_camera`](../specs/extensions/XR_DXR_stereo_camera.md)). Extends
 [ADR-043](ADR-043-stereo-camera-source.md) with a third source kind; amends the
@@ -275,15 +278,18 @@ tap in the D3D11 service (service-composited apps) or by a share link from the a
 
 Agent-days; Windows-bound work is marked **[win]**.
 
-| Phase | Work | Effort |
-|---|---|---|
-| **P0** | This ADR + spec + header | done (this PR) |
-| **P1 spike [win]** | Minimal service tap + `SOURCE_APP` behind `DXR_APP_SHARE_DEV=1`. `cube_handle_d3d11_win` under `XRT_FORCE_MODE=ipc` → `displayxr-cli camera list` / `camera probe --format nv12 --frames 300`; shipping browser 1.9.1 + a localhost page: `enumerateDevices` → `<video>` + a loopback `RTCPeerConnection` with `getStats`. **Exit:** ≥ 28 fps over 60 s at 2×1280×720; app frame time +≤ 0.5 ms; correct eye order and crop; colours within ±2 after NV12; frames flow while the browser has focus, under the shell AND under forced IPC; loopback ≥ 24 fps without CPU limitation; the track ends on app exit. Also settles the TYPELESS-input question and the non-owner atlas write | 4–5 |
-| **P2 runtime v1** | Service tap productised **[win]** (3–4); APP source, own table, rescan, share consent + prompt + indicator, IPC (3–4); extension, state tracker, service fake, tests, CLI (3); in-process share link + fill-arm tap **[win]** (7–9; includes generalising the lift link into the service link) | 16–20 |
-| **P3 browser** | Capture component: `dxr-app:` devices, label, `displayxrStereo.source/appName/zeroDisparityShiftFrac`, list-after-permission, enable `XR_DXR_app_share` (3–4) + a ~2 h build + a hardware check | 4–5 |
-| **P4 SDK + chat app** | Web SDK content tile (display-referred: no camera convergence) and the `displayxr-chat` "Share 3D" UI; runs in parallel from P1 against the dev-exposed device | parallel |
-| **P5 end to end [win]** | Two Windows endpoints, offline LAN, service-composited and in-process apps | 1–2 |
-| **P6 macOS** | Same source kind; tap in the macOS service compositor; the browser has no macOS capture variant yet | later |
+| Phase | Work | Effort | Status |
+|---|---|---|---|
+| **P0** | This ADR + spec + header | done (this PR) | Done: #2527, v2.62.0 |
+| **P1 spike [win]** | Minimal service tap + `SOURCE_APP` behind `DXR_APP_SHARE_DEV=1`. `cube_handle_d3d11_win` under `XRT_FORCE_MODE=ipc` → `displayxr-cli camera list` / `camera probe --format nv12 --frames 300`; shipping browser 1.9.1 + a localhost page: `enumerateDevices` → `<video>` + a loopback `RTCPeerConnection` with `getStats`. **Exit:** ≥ 28 fps over 60 s at 2×1280×720; app frame time +≤ 0.5 ms; correct eye order and crop; colours within ±2 after NV12; frames flow while the browser has focus, under the shell AND under forced IPC; loopback ≥ 24 fps without CPU limitation; the track ends on app exit. Also settles the TYPELESS-input question and the non-owner atlas write | 4–5 | Done: the D3D11 service tap, #2529, v2.62.0 |
+| **P2 runtime v1** | Service tap productised **[win]** (3–4); APP source, own table, rescan, share consent + prompt + indicator, IPC (3–4); extension, state tracker, service fake, tests, CLI (3); in-process share link + fill-arm tap **[win]** (7–9; includes generalising the lift link into the service link) | 16–20 | Done on Windows: #2528, #2529, #2534 (v2.62.0); #2533 (v2.63.0); #2547 (v2.63.1); fix #2924 (v2.73.0). Some in-process apps are not listed yet: spec §3, *Known gap* |
+| **P3 browser** | Capture component: `dxr-app:` devices, label, `displayxrStereo.source/appName/zeroDisparityShiftFrac`, list-after-permission, enable `XR_DXR_app_share` (3–4) + a ~2 h build + a hardware check | 4–5 | Done: browser-pvt#327, first in DisplayXR Browser v1.9.3 |
+| **P4 SDK + chat app** | Web SDK content tile (display-referred: no camera convergence) and the `displayxr-chat` "Share 3D" UI; runs in parallel from P1 against the dev-exposed device | parallel | Outside this repository |
+| **P5 end to end [win]** | Two Windows endpoints, offline LAN, service-composited and in-process apps | 1–2 | Not recorded here |
+| **P6 macOS** | Same source kind; tap in the macOS service compositor; the browser has no macOS capture variant yet | later | Not started |
+
+**Linux and Android have no phase.** Neither has a tap, and no phase plans one; sharing from either
+would need a new phase.
 
 Release order: runtime → browser (with the runtime floor) → SDK → app.
 
