@@ -242,3 +242,210 @@ axis about 12 m behind the camera. That is a telephoto view that keeps the
 | 3 | `XrCameraRigDXR::metersToVirtual` |
 | 4 | The rig descriptors are valid on `XrHandJointsLocateInfoEXT::next`: rig-frame hand joints, radii and velocities (#2189) |
 | 5 | Camera-rig hand joints put the physical glass on the convergence plane (zero parallax), scaled by the camera's virtual screen height / canvas height — the display rig's rule for the camera rig's own virtual screen. Spec 4 anchored them at the nominal viewer, metric. Behaviour change, so the version moves: a consumer can tell which placement it gets. Display rigs unchanged |
+
+Spec 6 is **not** in this table because it has not shipped. See §5.
+
+## 5. PROPOSED (spec 6, not implemented): follow navigation
+
+> **PROPOSED. Not implemented, not shipped.** This section is a design for review
+> ([ADR-034 Amendment 9](../../adr/ADR-034-input-provider-plugins.md), status Proposed).
+> The shipped extension is spec 5 (above). No header, runtime, browser or SDK code has
+> changed. Names, the type value and the bit are provisional until the implementation PR
+> claims them.
+
+### 5.1 What it is for
+
+An app that declares a view rig owns its camera: the runtime uses the declared `pose` in
+place of its own rig. So the runtime's **navigation** (the rig that the fly camera or a
+navigating input provider moves, ADR-034 Amendment 4) never moves that app. Spec 6 lets an
+app ask, per locate, for the rig's travel to be added to its own pose. The motivating use is a
+spectator view: a 3D panel's camera follows the head pose of a person wearing video glasses,
+which a navigating input provider publishes, in any app or web page that opts in.
+
+Terms used below:
+
+- `rig(t)`: the runtime's rig pose at time `t`, from the rig composer.
+- `rig_initial`: the composer's home pose, where a recenter puts the rig.
+- **Travelled rig** `L(t) = inv(rig_initial) ∘ rig(t)`: the rig's motion since home, in the
+  rig's own starting frame.
+- `P`: the `pose` of the chained `XrDisplayRigDXR` or `XrCameraRigDXR`.
+
+### 5.2 The struct and the bit
+
+A new input struct, chained on the same `next` chain as the descriptor
+(`XrViewLocateInfo::next`, and `XrHandJointsLocateInfoEXT::next` for rig-frame joints):
+
+```c
+// PROPOSED for spec 6 — not in the header.
+#define XR_TYPE_VIEW_RIG_FOLLOW_DXR ((XrStructureType)1004999143) // next free value in the
+                                                                  // 140–149 decade; claim it in
+                                                                  // openxr_includes/README.md
+
+typedef XrFlags64 XrViewRigFollowFlagsDXR;
+static const XrViewRigFollowFlagsDXR XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR = 0x00000001;
+// Bits 1–63 reserved; a runtime ignores bits it does not know.
+
+typedef struct XrViewRigFollowDXR {
+    XrStructureType         type;  // XR_TYPE_VIEW_RIG_FOLLOW_DXR
+    const void* XR_MAY_ALIAS next;
+    XrViewRigFollowFlagsDXR flags;
+} XrViewRigFollowDXR;
+```
+
+- It is a **new chained struct**, not a new field. `XrDisplayRigDXR` and `XrCameraRigDXR` do
+  not change size, so no consumer's existing struct layout moves.
+- It means something only next to a descriptor. Chained alone, it is ignored (one WARN per
+  session).
+- The flags field leaves room for later bits (for example rotation-only, or a different pivot:
+  see the open questions in ADR-034 Amendment 9) without another struct.
+
+**Header doc comment (to be written in the implementation PR, described here in prose).** The
+comment on `XrViewRigFollowDXR` should say: it is optional and per locate; with the NAVIGATION
+bit set, the runtime composes the runtime's travelled rig onto the descriptor's `pose` as
+`pose ∘ scaled(L)`, about the pose's own origin and along its own axes; translation is scaled
+into app units by the rig's own length scale and rotation is not; with no navigation (no rig in
+the process, or the kill switch) the pose is used unchanged; a recenter returns the pose to the
+declared one; and the bit is ignored while a workspace controller imposes a rig. The
+`XR_DXR_view_rig_SPEC_VERSION` comment should record spec 6 as "follow navigation". The
+existing comments on `XrDisplayRigDXR::pose` and `XrCameraRigDXR::pose` should add one sentence
+pointing at `XrViewRigFollowDXR`.
+
+### 5.3 Composition
+
+With the bit set and the kill switch not engaged, the pose the runtime uses is
+
+```
+P' = P ∘ S_k(L(t))
+```
+
+- **Order.** `L` multiplies on the **right** of `P`. It acts in the descriptor's own frame: the
+  rig's turn turns the app's plane or camera about the pose's own origin, and the rig's forward
+  step moves it along the pose's own forward. That is exactly how the composer's output moves the
+  display plane of a hosted (runtime-window) session, where the plane *is* `rig(t) = rig_initial
+  ∘ L(t)`.
+- **Space.** `P` arrives in the locate space. Because `L` is on the right, the result does not
+  depend on which space `P` is expressed in (a change of base multiplies on the left), so the
+  runtime may compose before or after it re-expresses `P` in the tracking-origin space.
+- **Units.** `S_k` keeps `L`'s rotation and multiplies its translation by `k`, the rig's own
+  metres-to-app-units scale:
+
+  | Descriptor | `k` |
+  |---|---|
+  | `XrDisplayRigDXR` | `virtualDisplayHeight / canvas height` (the glass scale, `m2v`), with the canvas this locate resolved |
+  | `XrCameraRigDXR` | `metersToVirtual` (0 or unset → 1) |
+
+- **Time.** `L` is sampled at the locate's `displayTime`, the same time as the views. No extra
+  frame of latency: the composition happens inside the locate, not in the app.
+
+### 5.4 When there is nothing to follow
+
+| Situation | Result |
+|---|---|
+| Bit clear, or no `XrViewRigFollowDXR` | `P` unchanged. Bit-identical to spec 5 |
+| `DXR_VIEW_RIG_FOLLOW_NAV=0` in the applying process | `P` unchanged; one WARN per process |
+| No rig composer bound in the process (no fly camera and no navigation device, or a display processor without the `set_pose_source` hook) | `L` = identity, so `P` unchanged; one WARN per session |
+| The rig is held by the fly camera (no navigating provider) | `L` follows the fly camera, as a hosted app does (open question 1 in the ADR) |
+| A provider holds the role, its pose is invalid | The composer holds the rig, so `L` holds: the app's camera stops where it is, no snap |
+| A provider takes or hands back the role | Continuous: the composer guarantees the first composed rig equals the last one |
+| A workspace controller imposes a rig (`xrSetWorkspaceViewRigDXR`) | The client's bit is ignored for that locate |
+
+### 5.5 Recenter
+
+A recenter (the provider's `NAVIGATION_RECENTER`) puts the rig at `rig_initial`, so `L` becomes
+the identity and every follower snaps back to its **own declared** pose. That is the one
+deliberate jump, as in the composer. An app cannot recenter `L` on its own: it controls `P`.
+
+### 5.6 Roles and clients
+
+The rig remains **runtime-wide**. There is one composer per process (per system), and the
+navigation role is arbitrated system-wide; per-client role resolution (#2181, ADR-034
+Amendment 5) covers hands, controllers and the gamepad, and keeps the rig and the head
+runtime-wide. This spec changes none of that. Only the decision to follow is per client, because
+it rides the client's own locate. In a service, every following client follows the same rig.
+
+### 5.7 Hand joints and `RIG_LOCAL` spaces
+
+Everything that already uses "the frame the views were computed with" uses `P'`, not `P`:
+
+- **Rig-frame hand joints (§2).** Chain the same `XrViewRigFollowDXR` on the joint locate. The
+  runtime places joints at `P'`, using the travelled rig of the session's most recent view locate
+  (the same staleness contract as the canvas in §2).
+- **`RIG_LOCAL` action spaces** are placed on the rig plane recorded at the most recent view
+  locate, which becomes the plane of `P'`.
+
+Without this, hands would lag the camera by exactly `L`.
+
+### 5.8 Service mode (IPC)
+
+- `ipc_view_rig_info` gains one **appended** field, `uint64_t follow_flags` (the struct's
+  existing append-only rule). The client copies the app's flags; the service applies the
+  composition, because the composer and `rig_initial` live in the service.
+- `ipc_info_locate_views_rig` gains one **appended** `struct xrt_pose follow_delta` plus a
+  `uint32_t follow_applied`, so the client can place joints and `RIG_LOCAL` planes (§5.7). The
+  existing `static_assert` that the reply fits one IPC message must still hold.
+- Both server paths apply it where the wire pose replaces the head pose:
+  `ipc_try_get_sr_view_poses` (the Windows D3D11 service) and `ipc_try_get_oop_view_poses` (the
+  POSIX and Android service).
+- Client and service are already gated on the same git tag, so there is no mixed-version wire.
+
+### 5.9 Compatibility and version
+
+- **Spec version 5 → 6.** The struct is new behaviour an app must be able to detect: a spec-5
+  runtime ignores the unknown chained struct with no error, and the camera simply does not move.
+  An app reads `XR_DXR_view_rig`'s `extensionVersion` and relies on following only at **≥ 6**.
+- **No change to existing structs.** The repo's extension-struct rule (a struct that grows must
+  be synced to every consumer) does not trigger. Consumers that adopt the feature re-sync the
+  header from `displayxr-extensions`; the others need nothing.
+- `docs/specs/extensions/index.json` keeps its note; the summary may mention following.
+
+### 5.10 What consumers would change (listed, not edited)
+
+| Consumer | Change |
+|---|---|
+| DisplayXR Browser (`displayxr-browser-pvt`) | Read `followNavigation` from the page's view-rig init and chain `XrViewRigFollowDXR` next to the `XrDisplayRigDXR` / `XrCameraRigDXR` it already chains on every locate (the `setViewRig` patch); gate on spec ≥ 6 |
+| Web SDK `@displayxr/inline3d` (`displayxr-web`) | Add `followNavigation?: boolean` to `XRViewRigInit`, document it, and pass it through. Guidance only: the SDK never forces it |
+| Unity plug-in (`displayxr-unity`) | Optional: a component toggle that chains the struct on the provider's locates; header re-sync |
+| Unreal plug-in (`displayxr-unreal`) | Optional: the same, on its view-rig locate; header re-sync |
+| Runtime test apps | A dev switch in one view-rig test app (for example `cube_hosted_metal_macos`) to set the bit, for the end-to-end check |
+
+### 5.11 Test plan
+
+**Unit tests (CI, no hardware).**
+
+- `tests_view_rig_follow` for the pure helper: identity `L` returns `P` bit for bit; a yaw-only
+  `L` turns a camera rig about its own position; translation is scaled by `k` for each descriptor
+  type and rotation is not; the result is the same in two locate spaces (`B ∘ (P ∘ L) =
+  (B ∘ P) ∘ L`); `L` at `rig_initial` (after a recenter) returns `P` exactly.
+- Extend `tests_rig_composer` to read `rig_initial` and `L` through the new accessor across a
+  handover, an invalid hold and a recenter, checking continuity of `L`.
+- A state-tracker test in the `tests_oxr_view_space` style: a locate with no follow struct gives
+  byte-identical views to spec 5; with the bit and a scripted `sim_input` navigation device, the
+  views move; with `DXR_VIEW_RIG_FOLLOW_NAV=0` they do not; rig-frame joints move with the views.
+- Wire: `static_assert` that the new fields are appended after the existing ones and that the
+  reply still fits one message.
+
+**Mac end to end (in-process).**
+
+1. Enable the `net_input` provider with navigation:
+   `displayxr-cli input set net-input NAVIGATION 1` (or `DXR_INPUT_NET_INPUT_NAVIGATION=1` in the
+   app's environment).
+2. Start `cube_hosted_metal_macos` (`run_cube_hosted_metal.sh`) with its dev switch setting the
+   follow bit, then `python3 scripts/net_input_feeder.py --nav` (a yaw sweep; `--nav-yaw-fixed`
+   for a still angle, `--nav-recenter-every` for recenters).
+3. Capture the atlas twice (`touch /tmp/dxr_atlas_trigger`, read `/tmp/dxr_atlas.png`) at two
+   fixed yaws. Expect: the cube turns with the bit set; does not turn without it; does not turn
+   with `DXR_VIEW_RIG_FOLLOW_NAV=0`; returns to its declared view after a recenter. Control: the
+   legacy hosted Metal cube still turns as before #2971 showed.
+4. Repeat with `XRT_FORCE_MODE=ipc` against a dev service on macOS to cover
+   `ipc_try_get_oop_view_poses`, setting the kill switch in the **service's** environment.
+
+**Needs Windows.** The D3D11 service path (`ipc_try_get_sr_view_poses`): `cube_handle_d3d11_win`
+with the bit, under `XRT_FORCE_MODE=ipc`, and the in-process D3D11 / D3D12 paths. The DisplayXR
+Browser page with `followNavigation` (the browser is a service client). The workspace override
+case under the shell (the bit must be ignored).
+
+**Needs hardware.** The spectator setup: video glasses whose head tracker feeds a navigating
+provider, and a real 3D panel's display processor weaving the following app. Check both a
+display plug-in that honours `set_pose_source` and the case where the glasses' display plug-in is
+active in the same process (the risk in ADR-034 Amendment 9). Android (touch provider) if the
+feature is wanted there.

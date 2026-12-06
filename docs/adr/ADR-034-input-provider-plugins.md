@@ -767,3 +767,175 @@ A 6-DoF tracked stylus is the natural tool for a 3D display — the panel is a s
   `tests_input_host_geometry` and `tests_oxr_view_space` (`[stylus_profile]`: every path binds with
   the extension enabled; the profile is refused without it). Spec: input-provider-discovery.md §4
   item 7, §4b.4a, §4b.6; reference: `docs/reference/xrt_input_plugin_iface.md`.
+
+## Amendment 9 — An app may ask its own view rig to follow navigation (2026-12-06)
+
+**Status:** **Proposed.** This is a design note for the owner's review. Nothing in it is
+implemented. It is numbered 9 because Amendment 8 is the last one (this ADR has no Amendment 6).
+The proposed spec text is `XR_DXR_view_rig.md` §5, which is marked PROPOSED.
+
+### Terms
+
+- **Rig.** The runtime's virtual camera: the pose that the runtime's own fly camera (WASD and
+  mouse-look) or a navigating input provider moves through the world. It is the head device's
+  pose, `rig(t)`, produced by the **rig composer** (`target_rig_composer.c`, Amendment 4).
+- **Navigation pose.** What a provider's `XRT_DEVICE_TYPE_NAVIGATION` device publishes, `N(t)`:
+  the absolute rig pose in the provider's own frame (`input-provider-discovery.md` §4b.3). The
+  composer turns it into `rig(t)`, and owns alignment, continuity and recenter.
+- **View-rig descriptor.** The `XrDisplayRigDXR` or `XrCameraRigDXR` an app chains on
+  `XrViewLocateInfo::next` (`XR_DXR_view_rig`). Its `pose` is the app's virtual display plane (a
+  display rig) or its camera (a camera rig), in the app's own world.
+- **Travelled rig.** `L(t) = inv(rig_initial) ∘ rig(t)`: how far the rig has moved and turned
+  since the system was built, in the rig's own starting frame. `rig_initial` is the composer's
+  "home", the pose a recenter returns to, so right after a recenter `L` is the identity.
+
+### What was missing
+
+Navigation moves only the sessions whose display plane **is** the head device pose:
+runtime-window (`_hosted`, legacy) sessions, and the IPC clients the service treats the same
+way. A session that chains a view-rig descriptor has its declared pose **replace** the head pose:
+in-process in `oxr_session.c` (the `rig_active` block right after the `world_head` read), and in
+the service in `ipc_server_handler.c` (the `rig_display || rig_camera` substitution in
+`ipc_try_get_sr_view_poses`, and the `rig_any` substitution in `ipc_try_get_oop_view_poses`).
+External-window sessions without a descriptor get display-local eyes and never read the rig.
+
+So the rig cannot move a modern extension app, or a DisplayXR Browser page, which chains a
+descriptor on every locate from `XRDisplayLayer.setViewRig`. This was confirmed end to end after
+#2971 (the `net_input` NAV message): with a navigation feeder running, a legacy hosted Metal cube
+turns, while `cube_hosted_metal_macos`, which chains `XR_DXR_view_rig`, does not.
+
+The motivating use is a **spectator view**: a 3D panel shows a scene from the head pose of a
+person wearing video glasses, so the panel's camera follows that person's head, for any app. A
+navigating provider can already publish that head pose as `N(t)`. What is missing is a way for
+an app, and a web page in particular, to say "move my camera with the rig".
+
+### Decision
+
+1. **Opt-in, per locate.** A new struct, `XrViewRigFollowDXR`, may be chained next to the
+   view-rig descriptor. Its flag bit `XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR` asks the runtime to
+   compose the travelled rig onto the declared pose. With the struct absent, or the bit clear,
+   behaviour is bit-identical to today. The flag is read on every locate, so it is per client, per
+   session and per zone by construction: an app that does not set it is never moved.
+2. **Composition order: the travelled rig acts in the descriptor's own frame.**
+   `P' = P ∘ S_k(L(t))`. `P` is the declared pose, and `S_k` scales the translation of `L` from
+   metres into the app's units by the rig's own length scale `k` (display rig:
+   `virtualDisplayHeight / canvas height`; camera rig: `metersToVirtual`). Rotation is not
+   scaled. A turn of the rig turns the app's plane or camera about **its own origin**, and a step
+   along the rig's forward moves it along **its own** forward. That is how the composer's output
+   already moves the display plane of a hosted session, so a hosted app and a following app turn
+   alike.
+3. **The source is the rig composer, not the head pose and not the space overseer.** The runtime
+   reads `rig(t)` and `rig_initial` from the composer, at the locate's display time. If no
+   composer is bound in the process (no fly camera and no navigation device, or a display plug-in
+   without `set_pose_source`), `L` is the identity and the flag does nothing; the runtime logs
+   that once per session.
+4. **Where it is applied.** In-process: in `oxr_session.c`, where the descriptor pose replaces
+   the head pose. In service mode: in the service, where the wire pose replaces the head pose
+   (both server paths), because the composer and `rig_initial` live there. The wire struct
+   `ipc_view_rig_info` gains one appended flags field. The reply `ipc_info_locate_views_rig`
+   returns the travelled rig it used, so the client places rig-scoped hand joints (#2189) and
+   `RIG_LOCAL` planes (Amendment 7) on the same composed pose as the views. One pure helper (in
+   `auxiliary/math`, next to `m_view_rig_point.h`) does the composition on both sides.
+5. **The rig stays runtime-wide.** This amendment does not make the rig per client. There is still
+   one composer per process (per `xrt_system_devices`), and the navigation role is still
+   arbitrated system-wide (Amendment 4; #2181 keeps rig and head runtime-wide). Only the choice
+   *to follow* the rig is per client.
+6. **Kill switch.** `DXR_VIEW_RIG_FOLLOW_NAV=0` makes the runtime ignore the bit. It is read once,
+   in the process that applies the flag: the app in-process, the service for IPC clients.
+7. **A workspace override wins.** When a workspace controller imposes a rig with
+   `xrSetWorkspaceViewRigDXR`, the client's follow bit is ignored for that locate, because the
+   controller owns view geometry. Whether the override itself may follow is an open question.
+
+### Alternatives rejected
+
+- **A per-client rig pin** (an Amendment-5-style "rig scope" setting per app: follow, or stay on
+  the fly camera). It needs two state machines in the shared composer, a per-client choice at
+  every consumer of the head pose, and a per-session correction of the overseer's shared
+  rig-delta space. It is several times larger, and it does nothing for a page or an
+  external-window app, because those never consume the rig. It would only help a legacy hosted
+  app that must *not* follow while sharing a service with one that does. Revisit it if that case
+  appears.
+- **Compose with the world-frame delta, `D(t) ∘ P` with `D = rig(t) ∘ inv(rig_initial)`.** That
+  is the delta the space overseer applies to rig-relative devices, which live in the runtime's
+  world. A declared pose lives in the app's world. Multiplying on the left turns `P` about the
+  runtime's tracking origin instead of about the app's camera, adds metres to app units, and gives
+  a different answer for each locate space. `P ∘ L` does not depend on the locate space: a change
+  of base multiplies on the left and commutes with it.
+- **Compose the provider's raw pose, `P ∘ N(t)`.** `N`'s origin is private to the provider and
+  arbitrary. It would lose the composer's alignment, continuity and recenter, and would ignore
+  the fly camera and every handover.
+- **Read the travelled rig from the space overseer.** The overseer arms its rig source only when
+  rig-relative devices exist (`u_builders.c`, gated on `rig_relative_count > 0`). A
+  navigation-only provider, such as `net_input` with `NAVIGATION=1` (which publishes no
+  controllers), leaves it unarmed. The overseer also reads the head pose, which carries the first
+  risk below.
+- **Let the web SDK compose the pose in JavaScript.** The browser would first need to read the
+  rig, which it cannot do today, and the result would arrive one frame late (`setViewRig` is read
+  at pull time). Composing at the locate adds no latency and serves native apps too.
+- **A per-screen rig.** ADR-047 keeps one head device per system. A per-screen rig needs a
+  per-screen composer and a reliable session-to-screen binding. It is the largest change of all.
+
+### Consequences
+
+- **Apps.** Following is a deliberate, per-locate choice. An app that also moves its own camera
+  from the same keys as the fly camera will move twice while the fly camera holds the rig. It
+  should not set the bit, or open question 1 decides the case.
+- **Pages.** The browser passes a new `followNavigation` member of the SDK's view-rig init through
+  to the struct. No page changes unless it opts in.
+- **Engine plug-ins.** Unity and Unreal need a header re-sync and a user-facing toggle only if they
+  expose the feature. Nothing breaks if they do not, because no existing struct changes.
+- **Hosted apps are unchanged.** They already follow the rig. A legacy hosted app in the same
+  process as a following app still turns; stopping that is the per-client pin rejected above.
+- **Recenter** returns every follower to its own declared pose (`L` is the identity), with the one
+  deliberate jump the composer already makes. Arbitrating *which client* may recenter the shared
+  rig is still ADR-035 D2's lease, as Amendment 4 noted.
+- **Doc fix.** `XR_DXR_input_providers.md` §2 said the head pose and the rig are shared by every
+  app "on a display". The code shares them per process (one composer per `xrt_system_devices`, so
+  every IPC client of one service shares one rig). Corrected in the same change as this amendment.
+
+### Open questions for the owner
+
+1. **The fly camera.** Should a follower follow the rig *as composed*, WASD and mouse-look
+   included (recommended: one definition, continuous across handovers, the same as hosted apps)?
+   Or only while a navigating provider holds the role (identity otherwise, which jumps at every
+   handover unless the last delta is held)?
+2. **The pivot of a display rig.** `P ∘ L` turns a display rig about its glass centre, as a hosted
+   app turns. For a spectator view a pivot at the nominal viewer may look more natural. Keep the
+   glass (recommended, consistent), or add a pivot bit later?
+3. **Translation.** Scale it by the rig's own length scale (recommended), or also offer a
+   rotation-only bit? A spectator view may want rotation only, so the panel does not drift with
+   the wearer's posture.
+4. **Workspace override.** Should `xrSetWorkspaceViewRigDXR` accept the follow struct on its own
+   descriptor, so a controller can make a whole workspace follow?
+5. **Reporting back.** Should the runtime tell the app whether it applied the follow (for example
+   a state struct on `XrViewState::next`), so a page can show "following" and an app can tell an
+   old runtime apart from "no navigation present"?
+6. **Form of the kill switch.** An environment variable as specified here, or a persisted runtime
+   setting? The repo prefers registry or settings gates to environment variables for anything a
+   user may need to change.
+7. **A composer without the hook.** Should the builder create the composer whenever a navigation
+   device exists, even when the active display plug-in lacks `set_pose_source`, so a follower
+   still follows on such a display?
+
+### Risks
+
+- **A display plug-in that owns the head pose.** If a video-glasses display plug-in reports the
+  glasses' head rotation as its head device's `HEAD_POSE` and ignores the bound pose source, rig
+  binding in that process goes dead: hosted apps stop navigating, and every rig-relative
+  controller and hand follows head rotation (which breaks Amendment 2). Reading the composer
+  directly keeps a follower working in that case, but nothing here repairs the hosted path. And in
+  a service whose active display plug-in is the glasses one, the panel's clients share that
+  plug-in's head.
+- **The rig is shared.** Navigation and recenter move every follower and every hosted app in the
+  same process. In a service, that is every client.
+- **Double motion** for an app that drives its camera from the same input as the fly camera (open
+  question 1).
+- **A resize rescales travel.** A display rig's `k` uses the canvas height, so resizing a window
+  rescales the travelled translation along with the scene. That is right for the portal model,
+  but visible.
+- **Hands lag the camera** if joints or `RIG_LOCAL` planes are not placed with the same composed
+  pose as the views. The reply carries the delta used for this reason, and the tests must pin it.
+- **A silent no-op on an older runtime.** Runtimes ignore unknown chained structs, so an app must
+  gate on `XR_DXR_view_rig` spec version 6 or later.
+- **The kill switch in the wrong process.** For IPC clients only the service's environment counts
+  (the usual service-environment trap).
