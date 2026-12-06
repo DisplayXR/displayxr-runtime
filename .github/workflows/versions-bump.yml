@@ -7,7 +7,7 @@ name: Bump versions.json
 #   {
 #     "field":       "shell" | "leia_plugin" | "conversion_open" | "leia_conversion" |
 #                    "ultraleap" | "tracking_open" | "model_builder" | "mcp_tools" |
-#                    "browser" | "<name>_demo",
+#                    "browser" | "<name>_demo" | "camera_app",
 #     "tag":         "v1.2.3"   (the browser field also still accepts the
 #                                retiring "preview-0.1.16" shape; the
 #                                model_builder field takes "model-builder-v1.0.0")

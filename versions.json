@@ -14,5 +14,6 @@
   "mediaplayer_demo": "v1.27.1",
   "avatar_demo": "v0.15.2",
   "earthview_demo": "v0.12.4",
-  "cnsdk_services": "v0.10.108"
+  "cnsdk_services": "v0.10.108",
+  "camera_app": "v0.1.0"
 }
