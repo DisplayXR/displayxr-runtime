@@ -187,6 +187,18 @@ comp_d3d11_service_get_predicted_eye_positions_for_client_at(struct xrt_system_c
                                                              struct xrt_vec3 *out_right);
 
 /*!
+ * True while a weave present-owner is weave-idle released: it stopped
+ * submitting, and the display processors were released on purpose. The panel
+ * display processor answers every client's eye query, so those fail for that
+ * reason for every client, and a locate can keep framing its client for the
+ * nominal viewer instead of dropping its view rig.
+ *
+ * @ingroup comp_d3d11_service
+ */
+bool
+comp_d3d11_service_weave_idle_released(struct xrt_system_compositor *xsysc);
+
+/*!
  * Get display dimensions from the D3D11 service compositor's SR weaver.
  *
  * @param xsysc The system compositor (must be D3D11 service compositor).
