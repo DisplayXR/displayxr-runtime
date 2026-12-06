@@ -146,6 +146,57 @@ kind_name(uint32_t k)
 
 } // namespace
 
+// No device needed: the satellite's output description is checked before the
+// lane touches Vulkan, and a zero height used to divide by zero in the service.
+TEST_CASE("vk glue: the POSIX lane rejects a malformed host output description", "[conv_vk_gpu][lane]")
+{
+	xrt_conv_image d{};
+	d.memory_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+	d.format = XRT_CONV_FMT_RGBA8_UNORM;
+	d.width = 64;
+	d.height = 32;
+	d.row_stride = 64 * 4;
+	d.byte_size = (uint64_t)d.row_stride * d.height;
+	uint32_t layers = 0;
+	REQUIRE(vk_conv_gpu_lane_output_desc_valid(&d, &layers));
+	CHECK(layers == 1);
+
+	SECTION("two whole images: two layers")
+	{
+		xrt_conv_image t = d;
+		t.byte_size = d.byte_size * 2 + 7;
+		REQUIRE(vk_conv_gpu_lane_output_desc_valid(&t, &layers));
+		CHECK(layers == 2);
+	}
+	auto rejected = [](xrt_conv_image t) { return !vk_conv_gpu_lane_output_desc_valid(&t, nullptr); };
+	xrt_conv_image t = d;
+	t.height = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.width = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 64 * 4 - 4; // shorter than a row
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 64 * 4 + 2; // not whole texels
+	CHECK(rejected(t));
+	t = d;
+	t.byte_size -= 1; // the last row does not fit
+	CHECK(rejected(t));
+	t = d;
+	t.width = 0x40000001u; // width * 4 wraps in 32 bits to 4
+	t.row_stride = 4096;
+	CHECK(rejected(t));
+	t = d;
+	t.memory_kind = XRT_CONV_MEM_CPU;
+	CHECK(rejected(t));
+	CHECK_FALSE(vk_conv_gpu_lane_output_desc_valid(nullptr, &layers));
+}
+
 TEST_CASE("vk glue: caps name CPU always and the device's exportable kinds", "[conv_vk_gpu]")
 {
 	Glue x;

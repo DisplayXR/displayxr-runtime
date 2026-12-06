@@ -153,6 +153,17 @@ bool
 vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_ops *out);
 
 /*!
+ * The POSIX lane's check of a host output's description, which the satellite
+ * (the less-trusted process) supplies: OPAQUE_FD, a known format, non-zero width
+ * and height, a row pitch that is a whole number of texels and at least a row,
+ * and an allocation holding every row; all in 64-bit. On success @p out_layers
+ * (may be NULL) is the number of whole images the allocation holds (>= 1). Pure:
+ * no device, every platform.
+ */
+bool
+vk_conv_gpu_lane_output_desc_valid(const struct xrt_conv_image *desc, uint32_t *out_layers);
+
+/*!
  * The device's satellite adapter id (conv_host_wire_adapter_id_from_uuid of
  * its deviceUUID): what --adapter-luid carries on the POSIX GPU lane. 0 = none.
  */

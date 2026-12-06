@@ -164,8 +164,12 @@ struct vk_conv_gpu
 	struct vk_bundle *vk;
 	struct vk_conv_gpu_caps caps;
 	uint32_t provider_kinds;
-	//! POSIX satellite GPU lanes handed out (vk_conv_gpu_host_lane_create); tab_mtx.
+	//! POSIX satellite GPU lanes handed out (vk_conv_gpu_host_lane_create); lanes_mtx.
 	struct vkc_lane *lanes;
+	//! The lane list only. Order: lanes_mtx -> a lane's mtx. Never taken under a
+	//! lane's mtx: lane ops hold theirs while they reach tab_mtx (img_find), which
+	//! is why the list is not under tab_mtx.
+	struct os_mutex lanes_mtx;
 
 	//! Gate: destroy closes it and waits for in-flight calls.
 	struct os_mutex gate_mtx;
@@ -2929,12 +2933,13 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
 	struct vk_conv_gpu *g = U_TYPED_CALLOC(struct vk_conv_gpu);
 	g->vk = vk;
 	if (os_mutex_init(&g->gate_mtx) != 0 || os_cond_init(&g->gate_cond) != 0 || os_mutex_init(&g->tab_mtx) != 0 ||
-	    os_mutex_init(&g->work_mtx) != 0) {
+	    os_mutex_init(&g->work_mtx) != 0 || os_mutex_init(&g->lanes_mtx) != 0) {
 		free(g);
 		return false;
 	}
 	VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	if (vk_cmd_pool_init(vk, &g->pool, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) != VK_SUCCESS) {
+		os_mutex_destroy(&g->lanes_mtx);
 		os_mutex_destroy(&g->work_mtx);
 		os_mutex_destroy(&g->tab_mtx);
 		os_cond_destroy(&g->gate_cond);
@@ -2944,6 +2949,7 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
 	}
 	if (vk->vkCreateFence(vk->device, &fci, NULL, &g->fence) != VK_SUCCESS) {
 		vk_cmd_pool_destroy(vk, &g->pool);
+		os_mutex_destroy(&g->lanes_mtx);
 		os_mutex_destroy(&g->work_mtx);
 		os_mutex_destroy(&g->tab_mtx);
 		os_cond_destroy(&g->gate_cond);
@@ -2964,6 +2970,25 @@ vk_conv_gpu_create(struct vk_bundle *vk, struct vk_conv_gpu **out)
  *
  */
 
+bool
+vk_conv_gpu_lane_output_desc_valid(const struct xrt_conv_image *desc, uint32_t *out_layers)
+{
+	// The satellite fills @p desc: it is the less-trusted process, so nothing in it
+	// may reach a division, a wrap or an oversized copy. All products are 64-bit.
+	const uint32_t bpt = desc != NULL ? conv_fmt_bytes(desc->format) : 0;
+	if (desc == NULL || desc->memory_kind != XRT_CONV_MEM_VK_OPAQUE_FD || bpt == 0 || desc->width == 0 ||
+	    desc->height == 0 || desc->row_stride == 0 || desc->row_stride % bpt != 0 ||
+	    (uint64_t)desc->row_stride < (uint64_t)desc->width * bpt ||
+	    desc->byte_size < (uint64_t)desc->row_stride * desc->height) {
+		return false;
+	}
+	if (out_layers != NULL) {
+		const uint64_t layers = desc->byte_size / ((uint64_t)desc->row_stride * desc->height);
+		*out_layers = layers > UINT32_MAX ? UINT32_MAX : (uint32_t)layers;
+	}
+	return true;
+}
+
 #ifdef XRT_OS_LINUX_DESKTOP
 /*!
  * One lane per satellite proxy. Its ops run on the proxy's worker thread and
@@ -2976,7 +3001,7 @@ struct vkc_lane
 {
 	struct os_mutex mtx;
 	struct vk_conv_gpu *g; //!< NULL once the glue is gone
-	struct vkc_lane *next; //!< g->lanes (tab_mtx)
+	struct vkc_lane *next; //!< g->lanes (lanes_mtx)
 };
 
 //! A host output imported as a VkBuffer (open_output .. close_output).
@@ -2994,10 +3019,8 @@ lane_open_output(void *ud, uint64_t handle, const struct xrt_conv_image *desc, v
 	struct vkc_lane *l = (struct vkc_lane *)ud;
 	int fd = (int)handle;
 	*out_ctx = NULL;
-	const uint32_t bpt = desc != NULL ? conv_fmt_bytes(desc->format) : 0;
-	if (desc == NULL || fd < 0 || desc->memory_kind != XRT_CONV_MEM_VK_OPAQUE_FD || bpt == 0 ||
-	    desc->row_stride == 0 || desc->row_stride % bpt != 0 || desc->row_stride < desc->width * bpt ||
-	    desc->byte_size < (uint64_t)desc->row_stride * desc->height) {
+	uint32_t layers = 0;
+	if (fd < 0 || !vk_conv_gpu_lane_output_desc_valid(desc, &layers)) {
 		if (fd >= 0) {
 			close(fd);
 		}
@@ -3016,10 +3039,7 @@ lane_open_output(void *ud, uint64_t handle, const struct xrt_conv_image *desc, v
 	o->h = desc->height;
 	o->fmt = desc->format;
 	o->row_stride = desc->row_stride;
-	o->layers = (uint32_t)(desc->byte_size / ((uint64_t)desc->row_stride * desc->height));
-	if (o->layers == 0) {
-		o->layers = 1;
-	}
+	o->layers = layers; // >= 1: validated
 	bool ok = false;
 	VkExternalMemoryBufferCreateInfo ebi = {
 	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
@@ -3103,6 +3123,14 @@ lane_observe_fence(void *ud, void *fence, uint64_t value, uint32_t timeout_ms)
 	return false;
 }
 
+/*!
+ * Copy a host output into the weave target. NO FENCE: this reads the output the
+ * moment the host's completion record arrives, which is correct only because the
+ * POSIX lane's provider contract is XRT_CONV_SYNC_NONE both ways -- the provider's
+ * convert returns with its GPU writes finished (NeurD's _vk first version, for
+ * one). A provider that ever finishes asynchronously must come with a fence on
+ * this lane (open_fence / observe_fence, as the D3D11 lane has), never without.
+ */
 static bool
 lane_copy_output(void *ud, void *src_ctx, const struct xrt_conv_image *dst)
 {
@@ -3194,23 +3222,37 @@ lane_close_fence(void *ud, void *fence)
 	(void)fence;
 }
 
+/*!
+ * Races vk_conv_gpu_destroy safely in either order:
+ *  - g is still set: the glue's gate keeps g alive (destroy walks the lanes
+ *    before it closes the gate, and frees g only once every call has left), so
+ *    the unlink below runs under lanes_mtx either before destroy's walk (which
+ *    then never sees this lane) or after it (the list is empty by then).
+ *  - g is NULL, or the gate is closed: destroy's walk has passed this lane; it
+ *    cleared g under this lane's mtx and touches the lane no more after that.
+ * Either way nothing reaches the lane once it is freed.
+ */
 static void
 lane_destroy(void *ud)
 {
 	struct vkc_lane *l = (struct vkc_lane *)ud;
 	os_mutex_lock(&l->mtx);
 	struct vk_conv_gpu *g = l->g;
-	l->g = NULL;
+	const bool in_gate = g != NULL && gate_enter(g); // g is alive while l->g names it
 	os_mutex_unlock(&l->mtx);
-	if (g != NULL) {
-		os_mutex_lock(&g->tab_mtx);
+	if (in_gate) {
+		os_mutex_lock(&g->lanes_mtx);
 		for (struct vkc_lane **pp = &g->lanes; *pp != NULL; pp = &(*pp)->next) {
 			if (*pp == l) {
 				*pp = l->next;
 				break;
 			}
 		}
-		os_mutex_unlock(&g->tab_mtx);
+		os_mutex_lock(&l->mtx);
+		l->g = NULL;
+		os_mutex_unlock(&l->mtx);
+		os_mutex_unlock(&g->lanes_mtx);
+		gate_leave(g);
 	}
 	os_mutex_destroy(&l->mtx);
 	free(l);
@@ -3230,10 +3272,10 @@ vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_o
 		return false;
 	}
 	l->g = g;
-	os_mutex_lock(&g->tab_mtx);
+	os_mutex_lock(&g->lanes_mtx);
 	l->next = g->lanes;
 	g->lanes = l;
-	os_mutex_unlock(&g->tab_mtx);
+	os_mutex_unlock(&g->lanes_mtx);
 	memset(out, 0, sizeof(*out));
 	out->ud = l;
 	out->open_output = lane_open_output;
@@ -3278,16 +3320,20 @@ vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 	struct vk_bundle *vk = g->vk;
 #ifdef XRT_OS_LINUX_DESKTOP
 	// Satellite lanes first: each op holds its lane's lock, so once g is
-	// cleared under it no lane call is inside the glue.
-	os_mutex_lock(&g->tab_mtx);
-	struct vkc_lane *lanes = g->lanes;
+	// cleared under it no lane call is inside the glue. The walk holds
+	// lanes_mtx throughout, so a lane_destroy cannot free a lane under it, and
+	// reads each next before it lets go of that lane (see lane_destroy).
+	os_mutex_lock(&g->lanes_mtx);
+	struct vkc_lane *l = g->lanes;
 	g->lanes = NULL;
-	os_mutex_unlock(&g->tab_mtx);
-	for (struct vkc_lane *l = lanes; l != NULL; l = l->next) {
+	while (l != NULL) {
 		os_mutex_lock(&l->mtx);
+		struct vkc_lane *next = l->next;
 		l->g = NULL;
 		os_mutex_unlock(&l->mtx);
+		l = next;
 	}
+	os_mutex_unlock(&g->lanes_mtx);
 #endif
 	os_mutex_lock(&g->gate_mtx);
 	g->closed = true;
@@ -3331,6 +3377,7 @@ vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 	vk_cmd_pool_destroy(vk, &g->pool);
 	os_mutex_unlock(&g->work_mtx);
 
+	os_mutex_destroy(&g->lanes_mtx);
 	os_mutex_destroy(&g->work_mtx);
 	os_mutex_destroy(&g->tab_mtx);
 	os_cond_destroy(&g->gate_cond);

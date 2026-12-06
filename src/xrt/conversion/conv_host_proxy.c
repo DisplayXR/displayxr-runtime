@@ -3108,6 +3108,11 @@ conv_host_proxy_set_adapter(struct conv_host *h, uint64_t adapter_luid, const st
 	const bool changed = p->cfg.adapter_luid != adapter_luid;
 	p->cfg.adapter_luid = adapter_luid;
 	// The GPU lane opens only once the adapter is known; a lane already in use stays.
+	// Latent limit: the lane's ops end with its glue (vk_conv_gpu / the D3D11
+	// glue), so a glue torn down and recreated would leave this proxy on a dead
+	// lane and every GPU result dropped until the service restarts. Today each
+	// glue lives as long as the service; swapping lanes needs the worker thread
+	// to hand over its open outputs first.
 	bool adopted = false;
 	if (gpu != NULL && !p->have_gpu) {
 		p->gpu = *gpu;

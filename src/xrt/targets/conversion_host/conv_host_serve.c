@@ -160,6 +160,11 @@ struct conv_host_serve
 	uint32_t warm_pins[XRT_CONV_MAX_CAPABILITIES]; //!< cap ids warmed (0 = free)
 	uint32_t commands_in_flight;
 	uint32_t input_generation;
+	//! Bumped per output allocation, for the output's import_key ("runtime-unique per
+	//! allocation": providers cache their imports by key). Keyed by input_generation
+	//! before, a key came back for other memory when outputs were reallocated twice
+	//! with no new input registered in between.
+	uint32_t output_generation;
 	bool fence_announced;
 	struct
 	{
@@ -404,7 +409,7 @@ output_alloc_locked(struct conv_host_serve *s,
 	o->img.height = h;
 	o->img.format = fmt;
 	o->img.color_space = role == CONV_HOST_WIRE_OUT_VIEWS ? XRT_CONV_CS_SRGB : XRT_CONV_CS_DATA;
-	o->img.import_key = ((uint64_t)0xC0u << 56) | ((uint64_t)s->input_generation << 16) | idx;
+	o->img.import_key = ((uint64_t)0xC0u << 56) | ((uint64_t)++s->output_generation << 16) | idx;
 
 #ifdef XRT_OS_WINDOWS
 	if (gpu && s->cfg->d3d11 != NULL) {
