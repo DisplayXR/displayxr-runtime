@@ -36114,6 +36114,18 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 }
 
 bool
+comp_d3d11_service_client_weave_idle_released(struct xrt_system_compositor *xsysc, struct xrt_compositor *xc)
+{
+	if (xsysc == NULL || xc == NULL || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_system *sys = d3d11_service_system_from_xrt(xsysc);
+	// The flag is written by the render thread under render_mutex.
+	render_mutex_fair_lock render_lock(sys);
+	return d3d11_service_compositor_from_xrt(xc)->weave_idle_released;
+}
+
+bool
 comp_d3d11_service_get_predicted_eye_positions_for_client_at(struct xrt_system_compositor *xsysc,
                                                              struct xrt_compositor *xc,
                                                              int64_t target_ns,
