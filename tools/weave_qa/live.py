@@ -71,22 +71,37 @@ def _frame_end(buf, a, scan_from=0):
         return -1 if j < 0 else j + 2
 
 
+class SourceStopped(RuntimeError):
+    """The camera source failed part-way; .report is what was measured until then."""
+
+    def __init__(self, message, report):
+        super().__init__(message)
+        self.report = report
+
+
 def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
     """Yield the camera's JPEG frames as bytes, exactly as sent (no decode)."""
     cmd = [capture.find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error"] + capture.camera_input(camera, size) +           (["-t", str(seconds)] if seconds else []) + ["-c:v", "copy", "-bsf:v", "mjpeg2jpeg", "-f", "image2pipe", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     buf = bytearray()
     scan = 0                                         # bytes of the frame at buf[0] already searched for its end
+    ended = False                                    # ffmpeg closed its output (vs. the caller stopping us)
     try:
         while True:
             chunk = p.stdout.read(1 << 20)           # the pipe gives ~32 KB at a time: ~37 reads per 4K frame
             if not chunk:
+                ended = True
                 break
             buf += chunk
             while True:
                 a = buf.find(SOI)
                 if a < 0:
+                    # Keep a trailing FF: it can be the first byte of the next frame's FF D8, split
+                    # across two reads (review on #2906); dropping it would lose that whole frame.
+                    keep = buf[-1:] == SOI[:1]
                     buf.clear()
+                    if keep:
+                        buf += SOI[:1]
                     scan = 0
                     break
                 if a:
@@ -104,10 +119,17 @@ def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
                 del buf[:e]
                 scan = 0
     finally:
-        p.kill()
+        if p.poll() is None:
+            p.kill()
         err = p.stderr.read().decode(errors="replace").strip()
-        if p.wait() not in (0, 1, -9, 9) and err:
+        rc = p.wait()
+        if not ended and rc not in (0, 1, -9, 9) and err:
             print("ffmpeg:", err[-300:], file=sys.stderr)
+    # ffmpeg ended by itself: a non-zero code is a camera that is missing, busy or failed, which
+    # must stop the run as "could not run", not end it quietly as if the camera had been clean
+    # (review on #2906). A caller that stops early never gets here.
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg exited with code {rc}" + (f": {err[-300:]}" if err else ""))
 
 
 def replay_frames(d, fps):
@@ -261,8 +283,11 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             batch = [q.get(timeout=0.2)]
         except queue.Empty:
             continue
-        while len(batch) < 4 and not q.empty():    # catch up in small batches
-            batch.append(q.get_nowait())
+        while len(batch) < 4:                      # catch up in small batches
+            try:
+                batch.append(q.get_nowait())
+            except queue.Empty:                    # the reader may drop the last one meanwhile
+                break
         t0 = time.perf_counter()
         ims = gpu_frames._decode([d for _, d in batch], ex)
         slots = [None if im is None else st.frame(im) for im in ims]
@@ -327,8 +352,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                    "screen_searches": st.acquisitions}
     if stats["error"] is not None:                  # failed part-way: keep what was read, say why it stopped
         rep["source_error"] = f"the camera source stopped after {stats['in']} frames: {stats['error']}"
-        print("WARNING:", rep["source_error"], file=sys.stderr)
-    if "error" not in rep:
+        rep["acquisition"] = "failed"
+        rep["passed"], rep["summary"] = False, rep["source_error"]
+    elif "error" not in rep:
         ok, why = sweep.judge(rep, limit)
         rep["passed"], rep["summary"] = ok, why
     print(f"\n{stats['in']} frames in {wall:.1f} s, {n_done} analysed, {stats['dropped']} dropped, "
@@ -338,6 +364,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         with open(os.path.join(save, "sweep_report.json"), "w") as f:
             json.dump(rep, f, indent=2, default=float)
         sweep.plot(rep, os.path.join(save, "sweep.png"), limit)
+    if stats["error"] is not None:
+        # An incomplete run is never a verdict (review on #2906): the partial report is saved and
+        # carried on the error, and the caller exits "could not run".
+        raise SourceStopped(rep["source_error"], rep) from stats["error"]
     return rep
 
 

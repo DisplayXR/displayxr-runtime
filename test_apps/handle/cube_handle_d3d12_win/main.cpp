@@ -929,7 +929,7 @@ static bool WeavePatternWriteView(D3D12Renderer& r, ID3D12Resource* target, int 
     if (eye < 0 || w == 0 || h == 0 || x + w > desc.Width || y + h > desc.Height) return false;
     const int e = eye == 0 ? 0 : 1; // two halves; any further view gets the right one (as view() does)
     static int logged = -1;
-    const int shown = g_weavePattern.current();
+    const int shown = g_weavePattern.latch(eye); // one image per frame for every view
     if (shown != logged && eye == 0) {
         logged = shown;
         LOG_INFO("weave pattern: showing %s in %ux%u per view (format %d)",
@@ -981,7 +981,7 @@ static bool WeavePatternWriteView(D3D12Renderer& r, ID3D12Resource* target, int 
             memcpy(mapped + (size_t)row * fp.Footprint.RowPitch, px.data() + (size_t)row * w * 4, (size_t)w * 4);
         }
         up->Unmap(0, nullptr);
-        // The image view() resampled (it reads the clock itself, so it can be one past `shown`).
+        // The image view() resampled: the frame's latched one, = `shown`.
         g_patternCache.image[e] = g_weavePattern.cache[e].image;
     }
 

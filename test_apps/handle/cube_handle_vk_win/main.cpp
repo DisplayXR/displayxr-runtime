@@ -192,7 +192,7 @@ static bool WeavePatternUploadViews(VkRenderer& r, uint32_t imageIndex, VkFormat
     }
     if (eyeCount <= 0 || eyeCount > 8) return false;
     static int logged = -1;
-    const int shown = g_weavePattern.current();
+    const int shown = g_weavePattern.latch(0); // one image per frame for every view
     if (shown != logged) {
         logged = shown;
         LOG_INFO("weave pattern: showing %s in %ux%u per view (format %d)",
@@ -204,7 +204,7 @@ static bool WeavePatternUploadViews(VkRenderer& r, uint32_t imageIndex, VkFormat
         if (e.width == 0 || e.height == 0) return false;
         const int half = eye <= 0 ? 0 : 1;
         const std::vector<uint8_t>& px = g_weavePattern.view(eye, e.width, e.height, bgra);
-        // Id from the image view() actually resampled (it reads the clock itself).
+        // Id from the image view() resampled: the frame's latched one.
         up[eye] = {e.viewportX, e.viewportY, e.width, e.height, 0, px.data(),
                    g_weavePattern.cache[half].image * 2 + half};
     }

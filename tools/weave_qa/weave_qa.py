@@ -106,13 +106,16 @@ def judge(rep, max_crosstalk):
     return True, f"crosstalk L {rep['lenses']['L']['crosstalk_pct']} % R {rep['lenses']['R']['crosstalk_pct']} %"
 
 
+CAMERA_FPS = 30.0      # what live.camera_frames asks the camera for (capture.camera_input's default)
+
+
 def launch_app(app, patterns, runtime_json, period_ms, log, extra_env=None):
     env = dict(os.environ)
     env.update(extra_env or {})
     env["DISPLAYXR_WEAVE_PATTERN"] = ";".join(patterns)
     env["DISPLAYXR_WEAVE_PATTERN_PERIOD_MS"] = str(period_ms)
     if runtime_json:
-        env["XR_RUNTIME_JSON"] = runtime_json
+        env["XR_RUNTIME_JSON"] = os.path.abspath(runtime_json)   # the app's cwd is its own folder
     log(f"starting {os.path.basename(app)}")
     si = None
     if os.name == "nt":
@@ -190,7 +193,14 @@ def run_sweep(a, out, report, log, release):
 
 
 def run(a, log=print):
-    out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S"))
+    if getattr(a, "live", None) and not getattr(a, "replay", None) and a.sweep_fps != CAMERA_FPS:
+        # The live camera source always runs at the camera's rate and keeps every frame; timing
+        # it at another rate would stretch every window, speed and lag (review on #2906).
+        raise ValueError(f"--live from the camera runs at {CAMERA_FPS:g} fps; --sweep-fps applies only to "
+                         "recorded sweeps and --replay")
+    # Absolute: the app runs with its own folder as cwd, so a relative --out would point its
+    # pattern paths somewhere else (review on #2906).
+    out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S")))
     if getattr(a, "guide_video", False) and not a.guide_dump:
         a.guide_dump = os.path.join(out, "guide_dump")         # the strips, for <run>/guide.mp4
     os.makedirs(out, exist_ok=True)
@@ -231,9 +241,17 @@ def run(a, log=print):
                 "every line is the last half second (analysis on the NVIDIA GPU)")
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
                    live.camera_frames(a.camera, a.ffmpeg, a.live))
-            rep = live.run(src, a.sweep_fps, a.window_s,
-                           os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
-                           live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+            try:
+                rep = live.run(src, a.sweep_fps, a.window_s,
+                               os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
+                               live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+            except live.SourceStopped:
+                log(f"the partial report is in {os.path.join(out, 'live')}")
+                raise
+            # Like the other modes: a pattern app that died part-way makes the run incomplete, even
+            # if the windows before it were clean (review on #2906).
+            if app.poll() is not None:
+                raise RuntimeError(f"the test app exited during the live run (code {app.returncode})")
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
                                "report": os.path.join(out, "live", "sweep_report.json"),
                                "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),

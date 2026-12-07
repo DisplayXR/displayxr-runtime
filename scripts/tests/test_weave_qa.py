@@ -354,14 +354,23 @@ class Grbl(unittest.TestCase):
     def test_display_mm_map_to_machine_axes_with_origin_and_sign(self):
         g = self.make(axes={"x": "X", "z": "Y"}, origin={"x": -300, "z": 400}, sign={"z": -1}, feed_mm_min=1200)
         g.move_to(x=-150, z=600)
-        self.assertEqual(self.port.sent[-2:], ["G1 X150.000 Y-200.000 F1200", "G4 P0"])
+        self.assertEqual(self.port.sent[-2:], ["G53 G1 X150.000 Y-200.000 F1200", "G4 P0"])
 
     def test_a_move_waits_for_the_motion_to_finish_not_just_to_be_queued(self):
         # GRBL acks G1 when queued; the G4 P0 dwell is acked only once the planner is empty
         g = self.make()
         g.move_to(x=10)
-        i = self.port.sent.index("G1 X10.000 F3000")
+        i = self.port.sent.index("G53 G1 X10.000 F3000")
         self.assertEqual(self.port.sent[i + 1], "G4 P0")
+
+    def test_moves_are_in_machine_coordinates_whatever_the_work_offset(self):
+        # A controller keeps its G54 offset across power cycles; machine_target() is relative to
+        # machine zero, so the move must say G53 or it lands offset (review on #2906).
+        g = self.make(axes={"x": "X"}, origin={"x": -300})
+        g.move_to(x=-100)
+        move = [c for c in self.port.sent if " X" in c][-1]
+        self.assertEqual(move.split()[:2], ["G53", "G1"], move)       # machine frame, not G54
+        self.assertEqual(float(move.split("X")[1].split()[0]), 200.0)  # -100 from origin -300
 
     def test_an_axis_the_machine_lacks_is_not_sent(self):
         g = self.make(axes={"x": "X"})
@@ -917,14 +926,117 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertIsInstance(out.get("exc"), RuntimeError)
         self.assertIn("ffmpeg not found", str(out["exc"]))
 
-    def test_a_source_that_fails_part_way_keeps_what_it_read(self):
+    def test_a_source_that_fails_part_way_is_not_a_verdict(self):
+        # Partial report kept, but the run ends as "could not run", never a PASS (review on #2906).
         def source():
             yield b"not a jpeg"
             raise OSError("camera unplugged")
 
         out = self._run_in_thread(source())
-        self.assertNotIn("exc", out)
-        self.assertIn("camera unplugged", out["rep"]["source_error"])
+        import live
+        self.assertIsInstance(out.get("exc"), live.SourceStopped)
+        rep = out["exc"].report
+        self.assertIn("camera unplugged", rep["source_error"])
+        self.assertEqual(rep["acquisition"], "failed")
+        self.assertIs(rep["passed"], False)
+
+
+class FakeFfmpeg:
+    """subprocess.Popen stand-in: stdout gives the chunks, then ends with the exit code."""
+
+    def __init__(self, chunks, code=0, err=b""):
+        import io
+        self._chunks, self.code, self.killed = list(chunks), code, False
+        self.stdout = self
+        self.stderr = io.BytesIO(err)
+        self.returncode = None
+
+    def read(self, _n):
+        if self._chunks:
+            return self._chunks.pop(0)
+        self.returncode = self.code
+        return b""
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed, self.returncode = True, 1
+
+    def wait(self, *_):
+        return self.returncode if self.returncode is not None else self.code
+
+
+@unittest.skipUnless(HAVE_CV, "live.py needs numpy and opencv-python")
+class CameraStream(unittest.TestCase):
+    """live.camera_frames: frames split across pipe reads, and how ffmpeg ends (review on #2906)."""
+
+    def frames(self, chunks, code=0, err=b"", take=None):
+        import live
+        fake = FakeFfmpeg(chunks, code, err)
+        orig_popen, orig_find = live.subprocess.Popen, live.capture.find_ffmpeg
+        live.subprocess.Popen = lambda *a, **k: fake
+        live.capture.find_ffmpeg = lambda *_: "ffmpeg"
+        try:
+            gen = live.camera_frames("cam", None, 0)
+            got = []
+            for f in gen:
+                got.append(f)
+                if take is not None and len(got) >= take:
+                    gen.close()
+                    break
+            return got
+        finally:
+            live.subprocess.Popen, live.capture.find_ffmpeg = orig_popen, orig_find
+
+    @staticmethod
+    def jpeg(v):
+        import cv2
+        import numpy as np
+        return cv2.imencode(".jpg", np.full((16, 16, 3), v, np.uint8))[1].tobytes()
+
+    def test_a_start_marker_split_across_reads_keeps_the_frame(self):
+        a, b = self.jpeg(10), self.jpeg(200)
+        got = self.frames([a + b[:1], b[1:]])
+        self.assertEqual(got, [a, b])
+
+    def test_a_camera_that_fails_is_an_error_not_a_quiet_end(self):
+        with self.assertRaises(RuntimeError) as e:
+            self.frames([], code=1, err=b"Could not find video device")
+        self.assertIn("Could not find video device", str(e.exception))
+
+    def test_a_clean_end_and_an_early_stop_raise_nothing(self):
+        a = self.jpeg(10)
+        self.assertEqual(self.frames([a + a], code=0), [a, a])
+        self.assertEqual(self.frames([a + a + a], code=1, take=1), [a])
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class LiveRunChecks(unittest.TestCase):
+    def test_live_from_the_camera_refuses_another_frame_rate(self):
+        import types
+        import weave_qa
+        a = types.SimpleNamespace(live=60, replay=None, sweep_fps=15.0)
+        with self.assertRaises(ValueError) as e:
+            weave_qa.run(a, log=lambda *_: None)
+        self.assertIn("30", str(e.exception))
+        self.assertEqual(weave_qa.main_exit_code(a), 2)
+
+    def test_a_relative_runtime_json_reaches_the_app_absolute(self):
+        import weave_qa
+        seen = {}
+        orig = weave_qa.subprocess.Popen
+
+        def fake(cmd, env=None, cwd=None, **_):
+            seen["env"], seen["cwd"] = env, cwd
+            raise OSError("stop here")
+        weave_qa.subprocess.Popen = fake
+        try:
+            with self.assertRaises(OSError):
+                weave_qa.launch_app(os.path.abspath(__file__), [], "rel/runtime.json", 250, lambda *_: None)
+        finally:
+            weave_qa.subprocess.Popen = orig
+        self.assertTrue(os.path.isabs(seen["env"]["XR_RUNTIME_JSON"]))
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")

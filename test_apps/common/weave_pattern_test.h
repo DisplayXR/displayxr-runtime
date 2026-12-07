@@ -53,6 +53,7 @@ struct WeavePattern
 		bool bgra = false;
 		std::vector<uint8_t> px;
 	} cache[2];
+	int latched = -1; //!< the image of the frame being uploaded (see latch())
 
 	bool active() const { return !images.empty(); }
 
@@ -102,13 +103,25 @@ struct WeavePattern
 	}
 
 	/*!
+	 * The image for this frame. View 0 reads the clock; every other view of the same frame gets
+	 * the image view 0 got, so one submitted frame never mixes A and B across its views (a
+	 * 250 ms switch between two eyes' uploads would light the same rows in both and spoil the
+	 * crosstalk reading). Call it for view 0 first, as every renderer here does.
+	 */
+	int latch(int eye)
+	{
+		if (eye <= 0 || latched < 0) latched = current();
+		return latched;
+	}
+
+	/*!
 	 * Pixels of view \p eye (0 left, 1 right; any other view gets the nearer half) at
 	 * \p w x \p h, tightly packed, RGBA or BGRA. Resampled only when the image or size changes.
 	 */
 	const std::vector<uint8_t>& view(int eye, uint32_t w, uint32_t h, bool bgra)
 	{
 		const int e = eye <= 0 ? 0 : 1;
-		const int idx = current();
+		const int idx = latched >= 0 ? latched : current();
 		Cache& c = cache[e];
 		if (c.image == idx && c.w == w && c.h == h && c.bgra == bgra) return c.px;
 		c.image = idx;

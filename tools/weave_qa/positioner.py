@@ -137,7 +137,10 @@ class GrblPositioner(Positioner):
         words = self.machine_target(x, y, z)
         if not words:
             return
-        self._command(f"G1 {' '.join(words)} F{self.feed}")
+        # G53: machine coordinates, the frame machine_target() works in. A plain G1 under G90 uses
+        # the active work offset (G54...), which a controller keeps across power cycles, so a
+        # leftover offset would put the camera somewhere else (review on #2906).
+        self._command(f"G53 G1 {' '.join(words)} F{self.feed}")
         # GRBL answers "ok" to G1 as soon as the move is QUEUED, so a "?" right after can still
         # read Idle before the rail has started. A G4 P0 dwell is only acknowledged once the
         # planner buffer is empty, i.e. when the motion has finished (review on #2906).

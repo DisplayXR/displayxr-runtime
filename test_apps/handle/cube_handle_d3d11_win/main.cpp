@@ -1519,7 +1519,7 @@ static bool WeavePatternWriteView(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex
     }
     if (w == 0 || h == 0) return false;
     static int logged = -1;
-    const int shown = g_weavePattern.current();
+    const int shown = g_weavePattern.latch(eye); // one image per frame for every view
     if (shown != logged && eye == 0) {
         logged = shown;
         LOG_INFO("weave pattern: showing %s in %ux%u per view (format %d)",
