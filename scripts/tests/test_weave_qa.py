@@ -1039,6 +1039,35 @@ class LiveRunChecks(unittest.TestCase):
         self.assertTrue(os.path.isabs(seen["env"]["XR_RUNTIME_JSON"]))
 
 
+@unittest.skipUnless(HAVE_CV and HAVE_GPU, "gpu_flow.py needs numpy, opencv-python and the NVIDIA GPU path")
+class FlowTrackerGeometry(unittest.TestCase):
+    """gpu_flow (the default GPU path, and live mode) must place the lenses where the CPU does.
+    Found with sim.py: from a camera far to one side the GPU search found 2 of 4 markers in one
+    lens, and a marker it had to guess stayed 8 px off for the whole run (lens spacing 73-79 mm
+    for a true 64)."""
+
+    def test_far_left_camera_all_markers_and_true_spacing(self):
+        import numpy as np
+        import sweep
+        import gpu_flow
+        sweep.gp.set_levels("dim")
+        with tempfile.TemporaryDirectory() as d:
+            xs = np.linspace(-150, -110, 16)
+            sweep.simulated_sweep(d, [(x, 40.0, 550.0) for x in xs], lambda x: 0.03, fps=15.0, period_s=0.25)
+            frames = sorted(str(f) for f in Path(d).glob("cam_*.jpg"))
+            recs = gpu_flow.records(frames, sweep.SQUEEZE)
+        seps, full = [], 0
+        for fr in recs[1:]:                       # the first frame is the search
+            by = {r["lens"]: r for r in fr}
+            full += all(len(by.get(l, {}).get("corners", {})) == 4 for l in "LR")
+            if "L" in by and "R" in by:
+                pos = [sweep.lens_position(by[l]["pattern"], by[l]["seen"], by[l]["corners"], 3000.0,
+                                           by[l]["size"], sweep.PANEL_MM) for l in "LR"]
+                seps.append(float(np.linalg.norm(pos[0] - pos[1])))
+        self.assertEqual(full, len(recs) - 1, "a lens lost markers")
+        self.assertAlmostEqual(float(np.median(seps)), 64.0, delta=2.0)
+
+
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
 class ExitCodes(unittest.TestCase):
     """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""

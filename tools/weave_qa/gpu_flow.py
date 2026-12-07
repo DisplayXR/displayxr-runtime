@@ -32,6 +32,7 @@ WIN = 6             # LK window radius (px)
 ITERS = 20
 BIT_OK = 14         # of 16 inner bits that must match the marker's id
 LOST_AFTER = 8      # unreadable frames in a row before the screen is searched for afresh
+REFINE_LEVEL = 2    # a missed marker is measured again from this pyramid level (+-6 px there = +-24 px)
 MIN_MARGIN = float(os.environ.get("WEAVE_QA_MIN_MARGIN", "0.3"))
 # A rolling-shutter frame that straddles the panel's A/B swap shows part of the picture in each
 # pattern: its markers still pass the 14-of-16 bit check, but their bits are blended (low or
@@ -537,6 +538,23 @@ class Stream:
         self.Ws = cp.asarray([p.shape[1] for p in self.ring[0]["pyr"][0]], cp.int32)
         self.Hs = cp.asarray([p.shape[0] for p in self.ring[0]["pyr"][0]], cp.int32)
 
+    @staticmethod
+    def _refine_pyramid(r, greys, items):
+        """items [(lens, 4x2 corners)] the +-4 px measurement missed -> (corners or None, sharpness)
+        per item: a wide profile at quarter size, then +-4 px at half size, then full size (as
+        gpu_acquire does from its search)."""
+        qs = [np.asarray(q, np.float64) for _, q in items]
+        for l in (REFINE_LEVEL, 1):
+            if l < 1:
+                continue
+            s_ = float(1 << l)
+            imgs = [r["pyr"][0][l], r["pyr"][1][l]]
+            wide = l == REFINE_LEVEL
+            got = _refine(imgs, [(k, (q + 0.5) / s_ - 0.5) for (k, _), q in zip(items, qs)],
+                          ptrs=r["levels"][l - 1][1], s0=-6.0 if wide else -4.0, ns=25 if wide else 17)
+            qs = [((g + 0.5) * s_ - 0.5) if g is not None else q for q, g in zip(qs, got)]
+        return _refine(greys, [(k, q) for (k, _), q in zip(items, qs)], metrics=True)
+
     def frame(self, im):
         """One decoded side-by-side frame on the GPU: track, measure, read and queue the warps.
         -> index into the next flush()."""
@@ -588,6 +606,15 @@ class Stream:
         #    the predicted corners are read, and whichever reads is kept.
         items = [(k, s, self.cur[k][s]) for k in range(2) if self.cur[k] for s in sorted(self.cur[k])]
         ref, shp = _refine(greys, [(k, c) for k, _, c in items], metrics=True)
+        # A marker whose edges are not within +-4 px of the prediction (one the search did not find
+        # and _squares placed, or one the flow lost) is measured again coarse to fine. Without this
+        # its predicted corners were kept as long as its bits read, and the error stayed for the
+        # whole run: 8 px on one marker = lens positions off by centimetres (found by sim.py).
+        fail = [i for i, r in enumerate(ref) if r is None]
+        if fail:
+            again, sh2 = self._refine_pyramid(cur_r, greys, [(items[i][0], items[i][2]) for i in fail])
+            for i, r, sh in zip(fail, again, sh2):
+                ref[i], shp[i] = r, sh
         cand = [(k, s, r, sh) for (k, s, c), r, sh in zip(items, ref, shp) if r is not None]
         allit = cand + [(k, s, c, sh) for (k, s, c), sh in zip(items, shp)]
         ids = _read_ids(greys, [(k, s, c) for k, s, c, _ in allit], scores=True)
@@ -617,6 +644,14 @@ class Stream:
             elif self.cur[k] is None:            # nothing to follow: ArUco on the CPU
                 self.acquisitions += 1
                 got = {i: c.astype(np.float64) for i, c in gpu_acquire(cur_r, k, self.squeeze).items() if i < 8}
+                if len(got) < 4:
+                    # The GPU search looks for upright squares: seen at an angle (camera far to one
+                    # side) the far markers are narrow and skewed, and it found 2 of 4 where ArUco
+                    # finds all 4 (sim.py, camera 150 mm left). ArUco on the CPU then, only here.
+                    cpu = {i: np.asarray(c, np.float64).reshape(4, 2)
+                           for i, c in _acquire(cur_r["grey"][k].get()).items() if i < 8}
+                    if len(cpu) > len(got):
+                        got = cpu
                 found[k] = got
                 self.cur[k] = {i % 4: c for i, c in got.items()} if _usable(got) else None
                 self.wait[k] = 0 if self.cur[k] is not None else self.retry_wait
