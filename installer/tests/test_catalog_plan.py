@@ -446,6 +446,59 @@ class ShimTests(unittest.TestCase):
             self.assertEqual((ini["catalog"]["state"], ini["catalog"]["count"]), ("error", "0"), stdout)
             self.assertEqual(ini["catalog"]["passthrough"], "leia_plugin")
 
+    # ---- third-party licences (fixture names, URLs and hashes only) --------------
+    SHA_A = "a" * 64
+    SHA_B = "0123456789abcdef" * 4
+
+    def licence_listing(self):
+        lst = copy.deepcopy(LIST)
+        items = {i["id"]: i for i in lst["items"]}
+        lic_a = {"name": "Fixture Runtime A", "met": False, "installable": True, "action": "install",
+                 "terms_url": "https://example.invalid/a/EULA.txt", "terms_sha256": self.SHA_A,
+                 "terms_accepted": False, "needs_acceptance": True}
+        items["leia-sr"]["prerequisites"] = [copy.deepcopy(lic_a)]
+        items["leia-conversion"]["prerequisites"] = [
+            {"name": "Fixture Runtime B", "met": True, "installable": True, "action": "update",
+             "terms_url": "https://example.invalid/b/EULA.txt", "terms_sha256": self.SHA_B.upper(),
+             "terms_accepted": False, "needs_acceptance": True}]
+        # Same licence needed by a second item: listed once, with both items.
+        items["open-conversion"]["prerequisites"] = [copy.deepcopy(lic_a)]
+        # Already accepted with this text: nothing to show.
+        items["ultraleap"]["prerequisites"] = [
+            {"name": "Fixture Runtime C", "met": False, "installable": True, "action": "install",
+             "terms_url": "https://example.invalid/c/EULA.txt", "terms_sha256": "c" * 64,
+             "terms_accepted": True, "needs_acceptance": False}]
+        return lst
+
+    def licences(self, ini) -> dict:
+        n = int(ini["licences"]["count"])
+        return {ini[f"licence{i}"]["name"]: ini[f"licence{i}"] for i in range(1, n + 1)}
+
+    def test_licences_that_need_acceptance_are_listed_once_with_their_items(self):
+        lic = self.licences(self.run_shim(self.licence_listing()))
+        self.assertEqual(set(lic), {"Fixture Runtime A", "Fixture Runtime B"})
+        a = lic["Fixture Runtime A"]
+        self.assertEqual((a["url"], a["sha256"]), ("https://example.invalid/a/EULA.txt", self.SHA_A))
+        self.assertEqual(set(a["items"].split()), {"leia-sr", "open-conversion"})
+        # The hash is lower-cased; an update (replace) needs acceptance like an install.
+        self.assertEqual(lic["Fixture Runtime B"]["sha256"], self.SHA_B)
+        self.assertEqual(lic["Fixture Runtime B"]["items"], "leia-conversion")
+
+    def test_no_licence_section_entries_without_terms(self):
+        self.assertEqual(self.run_shim()["licences"]["count"], "0")
+
+    def test_malformed_licence_data_is_never_made_acceptable(self):
+        lst = self.licence_listing()
+        p = next(i for i in lst["items"] if i["id"] == "leia-sr")["prerequisites"][0]
+        p.update(terms_sha256="not-a-hash", terms_url="http://example.invalid/a")
+        ini = self.run_shim(lst)
+        sections = [ini[f"licence{i}"] for i in range(1, int(ini["licences"]["count"]) + 1)]
+        bad = next(v for v in sections if "leia-sr" in v["items"].split())
+        self.assertEqual((bad["sha256"], bad["url"]), ("", ""))  # shown, but its box cannot be ticked
+        # A name that cannot travel inside a quoted argument is not offered at all.
+        p.update(name='Evil" --accept-license "X', terms_sha256=self.SHA_A)
+        self.assertNotIn('Evil" --accept-license "X', self.licences(self.run_shim(lst)))
+
     def test_output_is_one_line_per_value(self):
         lst = {"schema": 2, "items": [row("x", "A\r\n[catalog]\nstate=ok", "app", summary="caf\u00e9 \u2014 ok", download=10)]}
         ini = self.run_shim(lst)

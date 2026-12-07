@@ -25,7 +25,7 @@
 //! The verbs that run installers: the engine waits up to one hour per installer.
 #define CHANGE_TIMEOUT_MS (2u * 60u * 60u * 1000u)
 
-#define MAX_ENGINE_ARGS (10 + CLI_CATALOG_MAX_IDS)
+#define MAX_ENGINE_ARGS (14 + CLI_CATALOG_MAX_IDS + 2 * CLI_CATALOG_MAX_ACCEPT)
 //! The most lines of an engine log this CLI shows a person. Every line is still read for results.
 #define MAX_LOG_LINES 400
 
@@ -44,12 +44,15 @@ cli_catalog_exit_message(int code)
 	case 10: return "offline: the catalog could not be reached, or it has expired; nothing was changed";
 	case 11: return "the catalog's signature was refused (or its serial is older than one already accepted)";
 	case 20: return "a download failed after every retry; nothing was installed, and the same command resumes it";
-	case 21: return "verification failed: the size, the SHA-256 or the signer of a download is not the catalog's";
+	case 21:
+		return "verification failed: the size, the SHA-256 or the signer of a download (or the text of a "
+		       "licence) is not the catalog's";
 	case 30: return "an installer or uninstaller failed, or left the component as it was";
 	case 40: return "not available: the catalog has no signed build of it for this machine, or does not list it";
 	case 41: return "not compatible with the installed runtime (version range or class ABI)";
 	case 42: return "not installed through the catalog: there is no install receipt for it";
 	case 43: return "cannot be uninstalled here: no uninstall command was recorded, or other items require it";
+	case 44: return "a prerequisite's licence must be accepted first; nothing was installed";
 	case 50: return "needs an elevated process";
 	case CLI_CATALOG_EXIT_NO_ENGINE: return "the install engine (dxr-get) is not available";
 	case CLI_CATALOG_EXIT_SPAWN: return "dxr-get could not be started";
@@ -201,7 +204,14 @@ cli_catalog_print_usage(FILE *f)
 	    "                               always passed): an item that needs a newer runtime is refused, 41.\n"
 	    "  uninstall <id>...            Remove items that were installed through the catalog.\n"
 	    "  update <id>... | --all       Install the catalog's version of items 'outdated' reports.\n"
+	    "Third-party licences: a prerequisite installed with an item (a vendor runtime) is installed only\n"
+	    "once its licence is accepted. At a terminal, install and update show it and ask you to type\n"
+	    "'I agree'; otherwise pass --accept-license \"<name>=<sha256>\" (the plan names both). An\n"
+	    "acceptance is recorded on this machine; revised terms are asked for again.\n"
 	    "Options:\n"
+	    "  --accept-license <name>=<sha256>\n"
+	    "                               install / update: you have read and accept the licence of that\n"
+	    "                               prerequisite, the text with that SHA-256. Repeatable.\n"
 	    "  --json                       One JSON document on stdout: this CLI's envelope around dxr-get's own.\n"
 	    "  --elevate | --no-elevate     install / uninstall / update need an elevated process. From a\n"
 	    "                               terminal dxr-get is started elevated: one consent prompt for the\n"
@@ -223,7 +233,8 @@ cli_catalog_print_usage(FILE *f)
 	    "The work is done by dxr-get (Windows and Linux; macOS has no install engine yet). Linux elevates\n"
 	    "with pkexec, or run the command as root (sudo). Exit codes are\n"
 	    "dxr-get's: 0 ok, 10 offline, 11 catalog signature, 20 download, 21 verification, 30 installer failed,\n"
-	    "40 not available, 41 not compatible, 42 not installed, 43 cannot uninstall, 50 needs elevation;\n"
+	    "40 not available, 41 not compatible, 42 not installed, 43 cannot uninstall, 44 a licence is not\n"
+	    "accepted, 50 needs elevation;\n"
 	    "and this CLI's: 60 no engine, 61 engine did not start, 62 timed out, 63 unexpected engine output,\n"
 	    "64 cannot be done from this CLI (the runtime itself), 65 engine not signed for an elevated start.\n");
 }
@@ -289,6 +300,20 @@ cli_catalog_parse(int argc, const char **argv, struct cli_catalog_request *out, 
 			out->all = true;
 		} else if (strcmp(a, "--catalog") == 0 && i + 1 < argc) {
 			out->catalog = argv[++i];
+		} else if (strcmp(a, "--accept-license") == 0 && i + 1 < argc) {
+			const char *v = argv[++i];
+			const char *eq = strrchr(v, '=');
+			if (eq == NULL || eq == v || strlen(eq + 1) != 64 ||
+			    strspn(eq + 1, "0123456789abcdefABCDEF") != 64) {
+				return fail(err, err_cap,
+				            "--accept-license takes <prerequisite name>=<64 hex digits of the licence "
+				            "text's SHA-256>, not '%s'",
+				            v);
+			}
+			if (out->n_accept >= CLI_CATALOG_MAX_ACCEPT) {
+				return fail(err, err_cap, "%s", "too many --accept-license on one command line");
+			}
+			out->accept[out->n_accept++] = v;
 		} else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
 			char *end = NULL;
 			const long v = strtol(argv[++i], &end, 10);
@@ -317,6 +342,10 @@ cli_catalog_parse(int argc, const char **argv, struct cli_catalog_request *out, 
 	}
 	if (out->all && v != CLI_CATALOG_VERB_UPDATE) {
 		return fail(err, err_cap, "--all belongs to 'update', not '%s'", out->verb_name);
+	}
+	if (out->n_accept > 0 && v != CLI_CATALOG_VERB_INSTALL && v != CLI_CATALOG_VERB_UPDATE) {
+		return fail(err, err_cap, "--accept-license belongs to 'install' and 'update', not '%s'",
+		            out->verb_name);
 	}
 	if ((out->elevate || out->no_elevate || out->allow_runtime || out->allow_unsigned_engine) && !changes) {
 		return fail(err, err_cap,
@@ -408,6 +437,19 @@ cli_catalog_engine_args(const struct cli_catalog_request *req,
 	if (json) {
 		ADD("--json");
 	}
+	if (strcmp(engine_verb, "install") == 0 && req->n_accept > 0) {
+		for (int i = 0; i < req->n_accept; i++) {
+			ADD("--accept-license");
+			ADD(req->accept[i]);
+		}
+		// Evidence the engine records with the acceptance: where it was given, and by whom.
+		ADD("--front-end");
+		ADD("cli");
+		if (req->accepted_by != NULL && req->accepted_by[0] != '\0') {
+			ADD("--accepted-by");
+			ADD(req->accepted_by);
+		}
+	}
 	if (log_token != NULL) {
 		ADD("--log-pipe");
 		ADD(log_token);
@@ -493,6 +535,11 @@ struct ctx
 	bool receipts_read;
 	int exit_code;      //!< the first failure
 	char catalog[2048]; //!< `--catalog <file>` made absolute; empty: as given
+	//! `--accept-license` values: the command line's, then what the person accepted at the prompt.
+	char accept[CLI_CATALOG_MAX_ACCEPT][200];
+	const char *accept_ptr[CLI_CATALOG_MAX_ACCEPT];
+	int n_accept;
+	char user[300]; //!< who runs this CLI, for the evidence; empty: unknown
 };
 
 static bool
@@ -830,7 +877,10 @@ print_item(struct ctx *c, const cJSON *x, const char *lic_cell)
 		        !met && jstr(p, "info_url") != NULL ? "; " : "",
 		        !met && jstr(p, "info_url") != NULL ? jstr(p, "info_url") : "");
 		if (jstr(p, "terms_url") != NULL) {
-			fprintf(f, "                its licence: %s\n", jstr(p, "terms_url"));
+			fprintf(f, "                its licence: %s%s\n", jstr(p, "terms_url"),
+			        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p, "terms_accepted"))
+			            ? " (accepted on this machine)"
+			            : " (installing it requires accepting it)");
 		}
 	}
 	if (strcmp(lic_cell, "-") != 0) {
@@ -1024,8 +1074,13 @@ print_plan(struct ctx *c, const cJSON *plan)
 		const char *act = jstr(a, "action");
 		if (jstr(a, "terms_url") != NULL && act != NULL &&
 		    (strcmp(act, "install") == 0 || strcmp(act, "update") == 0)) {
-			fprintf(f, "  %s is installed under its own licence, which installing it accepts: %s\n",
-			        or_dash(jstr(a, "name")), jstr(a, "terms_url"));
+			if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(a, "needs_acceptance"))) {
+				fprintf(f, "  %s requires accepting %s's licence: %s\n", or_dash(jstr(a, "name")),
+				        or_dash(jstr(a, "name")), jstr(a, "terms_url"));
+			} else {
+				fprintf(f, "  %s: its licence is accepted (%s)\n", or_dash(jstr(a, "name")),
+				        jstr(a, "terms_url"));
+			}
 		}
 	}
 	(void)fflush(f);
@@ -1210,6 +1265,162 @@ emit_change(struct ctx *c, struct change *ch, bool install)
 	(void)fflush(out);
 }
 
+/*
+ *
+ * Third-party licence acceptance (dxr-get.md § Third-party licence acceptance).
+ *
+ */
+
+static bool
+same_nocase(const char *a, const char *b)
+{
+	for (; *a != '\0' && *b != '\0'; a++, b++) {
+		const char x = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+		const char y = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+		if (x != y) {
+			return false;
+		}
+	}
+	return *a == *b;
+}
+
+//! `<name>=<sha>` is already among this run's acceptances.
+static bool
+accepted_here(const struct ctx *c, const char *name, const char *sha)
+{
+	char want[200];
+	(void)snprintf(want, sizeof(want), "%s=%s", name, sha);
+	for (int i = 0; i < c->n_accept; i++) {
+		if (same_nocase(c->accept[i], want)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! A person can be asked: a terminal, no `--json`, and a way to read their answer.
+static bool
+may_ask(const struct ctx *c)
+{
+	return !c->req->json && c->ops->read_line != NULL && c->ops->is_interactive != NULL &&
+	       c->ops->is_interactive(c->ops->ud);
+}
+
+/*!
+ * Show the licence of prerequisite @p name and ask whether it is accepted.
+ * The text is the engine's (`dxr-get terms <name> --json`), which fetched it
+ * and checked it against the hash the catalog names; it must also be the text
+ * of @p sha, the hash the plan names. True only when the person typed
+ * "I agree". Anything else, including an empty line or the end of input, is
+ * a refusal: nothing is ever accepted on anyone's behalf.
+ */
+static bool
+ask_licence(struct ctx *c, const char *name, const char *url, const char *sha)
+{
+	FILE *err = c->ops->err;
+	const char *args[8];
+	int n = 0;
+	add_catalog_arg(c, args, &n);
+	args[n++] = "terms";
+	args[n++] = name;
+	args[n++] = "--json";
+	const cJSON *doc = NULL;
+	const int code = call_engine(c, args, n, false, false, NULL, &doc, NULL);
+	const char *text = jstr(doc, "text");
+	const char *got = jstr(doc, "sha256");
+	fprintf(err, "\n%s requires accepting %s's licence before it is installed.\n  %s\n", name, name, url);
+	if (code != 0 || text == NULL || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "verified")) ||
+	    got == NULL || !same_nocase(got, sha)) {
+		fprintf(err,
+		        "Its text could not be shown as the catalog names it (%s). It is not accepted, and what "
+		        "needs it is not installed.\n",
+		        code != 0 ? cli_catalog_exit_message(code) : "the text is not the one the plan names");
+		(void)fflush(err);
+		return false;
+	}
+	fprintf(err, "----- %s licence (sha256 %s) -----\n%s%s----- end of the %s licence -----\n", name, sha, text,
+	        text[0] != '\0' && text[strlen(text) - 1] == '\n' ? "" : "\n", name);
+	fprintf(err, "Type 'I agree' to accept the %s licence (anything else declines): ", name);
+	(void)fflush(err);
+	char line[128];
+	if (!c->ops->read_line(c->ops->ud, line, sizeof(line))) {
+		fprintf(err, "\n");
+		return false;
+	}
+	// Surrounding blanks are forgiven, nothing else.
+	char *a = line;
+	while (*a == ' ' || *a == '\t') {
+		a++;
+	}
+	size_t len = strlen(a);
+	while (len > 0 && (a[len - 1] == ' ' || a[len - 1] == '\t')) {
+		a[--len] = '\0';
+	}
+	const bool yes = same_nocase(a, "I agree");
+	fprintf(err, "%s\n", yes ? "Accepted." : "Not accepted: what needs it is not installed.");
+	(void)fflush(err);
+	return yes;
+}
+
+/*!
+ * The prerequisites of @p plan whose licence is not accepted, asked about
+ * one by one (each once per run). Returns how many were newly accepted.
+ */
+static int
+ask_plan_licences(struct ctx *c, const cJSON *plan, char asked[][200], int *n_asked, int max_asked)
+{
+	int got = 0;
+	const cJSON *q;
+	cJSON_ArrayForEach(q, cJSON_GetObjectItemCaseSensitive(plan, "prerequisites"))
+	{
+		const char *name = jstr(q, "name"), *url = jstr(q, "terms_url"), *sha = jstr(q, "terms_sha256");
+		if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(q, "needs_acceptance")) || name == NULL ||
+		    url == NULL || sha == NULL || accepted_here(c, name, sha)) {
+			continue;
+		}
+		char key[200];
+		(void)snprintf(key, sizeof(key), "%s=%s", name, sha);
+		bool seen = false;
+		for (int i = 0; i < *n_asked; i++) {
+			seen = seen || strcmp(asked[i], key) == 0;
+		}
+		if (seen || *n_asked >= max_asked) {
+			continue;
+		}
+		(void)snprintf(asked[(*n_asked)++], 200, "%s", key);
+		if (ask_licence(c, name, url, sha) && c->n_accept < CLI_CATALOG_MAX_ACCEPT) {
+			(void)snprintf(c->accept[c->n_accept], sizeof(c->accept[0]), "%s", key);
+			c->accept_ptr[c->n_accept] = c->accept[c->n_accept];
+			c->n_accept++;
+			got++;
+		}
+	}
+	return got;
+}
+
+//! An item refused for a licence that is not accepted: which, and how to accept it.
+static void
+acceptance_message(struct change *ch, const char *label)
+{
+	size_t n = (size_t)snprintf(ch->msg, sizeof(ch->msg), "%s: nothing was installed", label);
+	const cJSON *q;
+	cJSON_ArrayForEach(q, cJSON_GetObjectItemCaseSensitive(ch->doc, "prerequisites"))
+	{
+		const char *name = jstr(q, "name"), *url = jstr(q, "terms_url"), *sha = jstr(q, "terms_sha256");
+		if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(q, "needs_acceptance")) || name == NULL ||
+		    n >= sizeof(ch->msg)) {
+			continue;
+		}
+		n += (size_t)snprintf(ch->msg + n, sizeof(ch->msg) - n,
+		                      ". %s requires accepting %s's licence (%s); read it, then run this at a terminal "
+		                      "and type 'I agree', or add --accept-license \"%s=%s\"",
+		                      name, name, url != NULL ? url : "-", name, sha != NULL ? sha : "<sha256>");
+	}
+	if (n < sizeof(ch->msg) && strstr(ch->msg, "requires accepting") == NULL) {
+		(void)snprintf(ch->msg + n, sizeof(ch->msg) - n, ": %s", cli_catalog_exit_message(44));
+	}
+}
+
 /*!
  * `install` or `uninstall` of @p n_ids items (none: `install --default`)
  * through the engine: ONE call with this process's rights, and when some
@@ -1244,10 +1455,36 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 	const char *args[MAX_ENGINE_ARGS];
 	struct cli_catalog_request for_engine = *req;
 	for_engine.catalog = catalog_arg(c); // a file path, made absolute: the elevated run starts elsewhere
-	int na = cli_catalog_engine_args(&for_engine, engine_verb, ids, n_ids, no_runtime, true, NULL, args,
-	                                 MAX_ENGINE_ARGS);
+	for_engine.accepted_by = c->user[0] != '\0' ? c->user : NULL;
 	const cJSON *answer = NULL;
-	const int overall = call_engine(c, args, na, true, false, NULL, &answer, NULL);
+	int overall = 0, na = 0;
+	static char asked[CLI_CATALOG_MAX_ACCEPT * 2][200];
+	int n_asked = 0;
+	for (int round = 0;; round++) {
+		for (int i = 0; i < c->n_accept; i++) {
+			c->accept_ptr[i] = c->accept[i];
+			for_engine.accept[i] = c->accept[i];
+		}
+		for_engine.n_accept = c->n_accept;
+		na = cli_catalog_engine_args(&for_engine, engine_verb, ids, n_ids, no_runtime, true, NULL, args,
+		                             MAX_ENGINE_ARGS);
+		overall = call_engine(c, args, na, true, false, NULL, &answer, NULL);
+		// A prerequisite's licence that is not accepted: a person at the terminal
+		// reads it and is asked (never on their behalf), then the same command is
+		// planned again with what they accepted. One round of questions.
+		if (!install || round > 0 || !may_ask(c)) {
+			break;
+		}
+		int got = 0;
+		for (int i = 0; i < n; i++) {
+			int code = 0;
+			const cJSON *doc = item_answer(answer, n, i, install, overall, &code);
+			got += ask_plan_licences(c, doc, asked, &n_asked, (int)ARRAY_SIZE(asked));
+		}
+		if (got == 0) {
+			break;
+		}
+	}
 
 	struct change *need[CLI_CATALOG_MAX_IDS];
 	int n_need = 0;
@@ -1298,6 +1535,8 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 			(void)snprintf(x->msg, sizeof(x->msg),
 			               "%s: %s. It was not ended: an installer may still be running", label,
 			               cli_catalog_exit_message(x->code));
+		} else if (x->code == CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE && install) {
+			acceptance_message(x, label);
 		} else if (x->code == CLI_CATALOG_EXIT_INCOMPATIBLE && install) {
 			const char *why = jstr(x->doc, "gate_reason");
 			(void)snprintf(x->msg, sizeof(x->msg),
@@ -1403,6 +1642,8 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 				(void)snprintf(x->msg, sizeof(x->msg),
 				               "%s: %s. It was not ended: an installer may still be running",
 				               change_label(x), cli_catalog_exit_message(code));
+			} else if (code == CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE && install && n_need == 1) {
+				acceptance_message(x, change_label(x));
 			}
 		}
 		// Several items: the exit code is the first failure, and each item's
@@ -1611,6 +1852,15 @@ cli_catalog_execute(const struct cli_catalog_ops *ops, const struct cli_catalog_
 	if (req->catalog != NULL && !is_url(req->catalog) && ops->absolute_path != NULL &&
 	    !ops->absolute_path(ops->ud, req->catalog, c.catalog, sizeof(c.catalog))) {
 		c.catalog[0] = '\0';
+	}
+
+	for (int i = 0; i < req->n_accept && i < CLI_CATALOG_MAX_ACCEPT; i++) {
+		(void)snprintf(c.accept[i], sizeof(c.accept[i]), "%s", req->accept[i]);
+		c.accept_ptr[i] = c.accept[i];
+		c.n_accept++;
+	}
+	if (ops->user_name == NULL || !ops->user_name(ops->ud, c.user, sizeof(c.user))) {
+		c.user[0] = '\0';
 	}
 
 	if (ops->engine == NULL) {

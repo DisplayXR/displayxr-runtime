@@ -345,16 +345,27 @@ An `external` entry has two supported forms:
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
 
-  It may carry **`terms_url`** (`https`): the licence of the build the asset installs. A
-  prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own licence page,
-  so this is the only place the user meets those terms. Whenever the client will run that
-  installer (absent, or replaced below) it shows the link before or as it installs, saying
-  that installing accepts it: `dxr-get`'s plan text, `displayxr-cli catalog show` /
-  `install`, and the Dashboard's "Works together with" row. A client never shows it for a
-  copy it leaves alone, and drops a URL that is not `https`. A generator that resolves the
-  asset from a release takes the licence from **the same release** (`asset_source.terms_re`),
-  so the terms shown are always those of the build installed; a release with no such file is
-  listed without `terms_url`, never with a guessed link.
+  It may carry **`terms_url`** (`https`): the licence of the build the asset installs, with
+  **`terms_sha256`** (64 lowercase hex digits, the SHA-256 of the licence text at that URL,
+  **required** with `terms_url`) and **`terms_size`** (its size in bytes, optional, a positive
+  integer). A prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own
+  licence page, so the client is where the user meets those terms, and **the client does not
+  run that installer until the user has accepted them** (dxr-get.md § Third-party licence
+  acceptance): it fetches the text, checks it against `terms_sha256`, shows it with an
+  unticked "I agree" box or an "I agree" prompt, and records the acceptance. The hash names
+  the exact text accepted, so revised terms (a new hash) are asked for again, and a text that
+  does not match the hash is refused. A client never asks for a copy it leaves alone, and
+  drops a URL that is not `https`. Validation: `terms_url` without a valid `terms_sha256`, or
+  `terms_sha256` / `terms_size` without `terms_url`, is an error.
+
+  The generator **fails closed**: a prerequisite whose licence text cannot be established
+  (no file, no hash, a size that does not match) is listed declared and detected only,
+  without an asset, so it is never installed with terms nobody could be shown. A generator
+  that resolves the asset from a release takes the licence from **the same release**
+  (`asset_source.terms_re`) and its hash from the release asset's `digest`, or by downloading
+  and hashing the text; one that resolves it from a manifest takes `eula.url`, `eula.sha256`
+  and `eula.size` from that manifest. Either way the terms shown are those of the build
+  installed.
 
 - **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
   Amendment 1). Optional, and only next to an `asset`. It says which copies already on the
@@ -946,9 +957,11 @@ Rules that follow from "never guessed":
   downloads, hashes and signer-checks it at each run, like an item asset. If that release
   cannot be read or verified, the entry is published declared and detected only, never with an
   unverified asset. It carries no `info_url`: no page that names the technology is shown to the
-  user. It does carry `terms_url`, the `EULA.txt` published on the same release
-  (`terms_re`), whenever that release has one: the licence is the one link that must be shown,
-  because the installer runs with `/S` and its own licence page never appears. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
+  user. It does carry `terms_url`, `terms_sha256` and `terms_size` for the `EULA.txt`
+  published on the same release (`terms_re`); a release without one is listed without the
+  asset (above). The licence must be accepted before the installer runs, because it runs with
+  `/S` and its own licence page never appears. Replacing an edition already present runs that
+  installer too, so it asks for the same acceptance. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
   already present is also replaced with it, when leia-conversion is installed or updated, if
   it is an internal or research build: NeurD's installer registers `Edition` (`internal`,
   `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an
@@ -976,7 +989,9 @@ Rules that follow from "never guessed":
   `windows-x64` entry with no GitHub token, downloads the file, requires the manifest's size
   and sha256 (retrying once, since a publish can briefly leave the manifest and the file out
   of step) and an Authenticode signature by Leia, Inc., and lists it. Anything that does not
-  check out leaves the entry declared and detected only. This stands in for GitHub releases
+  check out leaves the entry declared and detected only. The manifest's `eula` block
+  (`url`, `sha256`, `size`) becomes `terms_url` / `terms_sha256` / `terms_size`; a manifest
+  without a complete `eula` block also leaves the entry declared only. This stands in for GitHub releases
   of `LeiaInc/LeiaSR-Runtime` until those are public; the generator still supports a GitHub
   source with `prerelease_ok` (newest published release, never a draft) and an `enabled:
   false` switch for either kind.

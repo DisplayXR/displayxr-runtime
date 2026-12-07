@@ -19,6 +19,15 @@ nothing else.
     make_test_catalog.py build --key DIR/test-root.seed --v1 URL|FILE --out DIR
         Writes DIR/stable.json + DIR/stable.json.sig.
 
+    make_test_catalog.py build ... --terms-url URL --terms-file FILE
+        Adds `fixture.licence`: an item whose prerequisite carries an installer
+        AND names a licence (`terms_url` = URL, `terms_sha256` = the hash of
+        FILE, a copy of what URL serves). For the licence-acceptance checks:
+        refused with 44 until `--accept-license "Fixture licensed
+        prerequisite=<sha>"`, recorded under ...\Catalog\AcceptedTerms
+        after it installs, asked for again when FILE (and URL) change.
+        Use a fixture text, never a real licence.
+
     make_test_catalog.py build --no-sign --v1 FILE --out DIR
         The document alone (no `cryptography` needed), for a dxr-get run with
         DXR_GET_DEV=1 --no-verify-catalog (a test-root-key build of dxr-get only:
@@ -95,8 +104,14 @@ def external(name, rules, asset=None):
     return e
 
 
-def build_fixture(v1):
-    """Schema-2 fixture from a schema-1 catalog. Pure: no network, no clock."""
+LICENCE_PREREQ = "Fixture licensed prerequisite"
+
+
+def build_fixture(v1, terms=None):
+    """Schema-2 fixture from a schema-1 catalog. Pure: no network, no clock.
+
+    `terms` (optional): {"url", "sha256", "size"} of a FIXTURE licence text; adds
+    `fixture.licence`, whose prerequisite installs only once that text is accepted."""
     cat = gen_catalog.build_catalog_v2(v1)
     items = {i["id"]: i for i in cat["items"]}
     for need in ("runtime", "leia-sr", "browser"):
@@ -192,6 +207,16 @@ def build_fixture(v1):
          "summary": "Listing only: shown with its link, never fetched.", "publisher": "fixture-other",
          "version": "1.0.0", "assets": {PLATFORM: {"listing": {"url": "https://example.invalid/fixture/link-out"}}}},
     ]
+    if terms is not None:
+        ext = external(LICENCE_PREREQ,
+                       [{"kind": "registry_key_exists", "key": ABSENT_KEY}],  # never present: always installed
+                       asset={k: copy.deepcopy(v) for k, v in leia_asset.items()
+                              if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")})
+        ext.update({"terms_url": terms["url"], "terms_sha256": terms["sha256"], "terms_size": terms["size"]})
+        extra.append(item("fixture.licence", "Fixture: a prerequisite that names a licence",
+                          "Its prerequisite (the Leia plug-in's installer) installs only once the fixture "
+                          "licence text is accepted: exit 44 without --accept-license.", browser_asset,
+                          requires=[{"kind": "runtime", "version": ">=" + rt_version}, ext]))
     by_id = {i["id"]: i for i in extra}
     by_id["fixture.wrong-signer"]["assets"][PLATFORM]["signature"]["signer"] = "DisplayXR Fixture Signer"
     assert by_id["fixture.undelegated-signer"]["assets"][PLATFORM]["signature"]["signer"] == real_signer
@@ -234,7 +259,17 @@ def cmd_build(args):
     v1 = load_v1(args.v1)
     if v1.get("schema") != 1:
         sys.exit("error: --v1 must be a schema-1 catalog")
-    cat = build_fixture(v1)
+    terms = None
+    if bool(args.terms_url) != bool(args.terms_file):
+        sys.exit("error: --terms-url and --terms-file go together")
+    if args.terms_url:
+        if not args.terms_url.startswith("https://"):
+            sys.exit("error: --terms-url must be an https URL")
+        with open(args.terms_file, "rb") as f:
+            body = f.read()
+        terms = {"url": args.terms_url, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
+        print(f"fixture.licence: {LICENCE_PREREQ}={terms['sha256']}")
+    cat = build_fixture(v1, terms)
     problems = expected_problems(cat)
     if problems:
         sys.exit("error: the fixture is not a valid schema-2 catalog:\n  " + "\n  ".join(problems))
@@ -439,6 +474,8 @@ def main():
                    help="schema-1 catalog the real assets come from (default: the live one)")
     b.add_argument("--key", metavar="FILE", help="test-root.seed from `keygen`")
     b.add_argument("--no-sign", action="store_true")
+    b.add_argument("--terms-url", metavar="URL", help="adds fixture.licence: where its FIXTURE licence text is served")
+    b.add_argument("--terms-file", metavar="FILE", help="a copy of that text, hashed into terms_sha256")
     b.add_argument("--out", required=True, metavar="DIR")
     b.set_defaults(func=cmd_build)
     bl = sub.add_parser("build-linux", help="write and sign the Linux fixture (model builder .deb)")

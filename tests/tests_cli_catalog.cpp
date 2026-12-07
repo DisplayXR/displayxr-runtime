@@ -156,6 +156,27 @@ struct Host
 		return h->owner_trusted == 1;
 	}
 
+	std::vector<std::string> typed; //!< what the person types at each prompt, in order
+	int prompts = 0;
+
+	static bool
+	read_line(void *ud, char *line, size_t cap)
+	{
+		Host *h = static_cast<Host *>(ud);
+		if (h->prompts >= (int)h->typed.size()) {
+			return false; // end of input
+		}
+		(void)snprintf(line, cap, "%s", h->typed[h->prompts++].c_str());
+		return true;
+	}
+
+	static bool
+	user_name(void *, char *name, size_t cap)
+	{
+		(void)snprintf(name, cap, "TESTDOM\\tester");
+		return true;
+	}
+
 	static enum cli_catalog_run_status
 	run_elevated(void *ud, struct cli_catalog_run *r)
 	{
@@ -272,6 +293,8 @@ struct Host
 		ops.engine_owner_trusted = owner_trusted >= 0 ? engine_owner_trusted : nullptr;
 		ops.elevated_output_shown = output_shown;
 		ops.elevation_hint = elevation_hint;
+		ops.read_line = read_line;
+		ops.user_name = user_name;
 		ops.out = out;
 		ops.err = err;
 
@@ -303,7 +326,7 @@ has(const std::string &hay, const char *needle)
 
 TEST_CASE("catalog: every exit code has its own one-line message", "[cli][catalog]")
 {
-	const int codes[] = {0, 2, 10, 11, 20, 21, 30, 40, 41, 42, 43, 50, 60, 61, 62, 63, 64, 65};
+	const int codes[] = {0, 2, 10, 11, 20, 21, 30, 40, 41, 42, 43, 44, 50, 60, 61, 62, 63, 64, 65};
 	const std::string unknown = cli_catalog_exit_message(77);
 	for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
 		const std::string a = cli_catalog_exit_message(codes[i]);
@@ -1415,3 +1438,98 @@ TEST_CASE("catalog: the located engine is a resolved path", "[cli][catalog]")
 	CHECK(std::string(out) == target);
 }
 #endif
+
+// Fixture licence data (tests_cli_catalog_fake_get.c): never a real licence text or its hash.
+#define FIXTURE_TERMS_SHA "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+#define FIXTURE_ACCEPT "Fixture runtime=" FIXTURE_TERMS_SHA
+
+TEST_CASE("catalog: --accept-license is checked, and belongs to install and update", "[cli][catalog][terms]")
+{
+	struct cli_catalog_request req;
+	char err[240];
+	auto parse = [&](std::vector<const char *> args) {
+		std::vector<const char *> argv = {"displayxr-cli", "catalog"};
+		argv.insert(argv.end(), args.begin(), args.end());
+		return cli_catalog_parse(static_cast<int>(argv.size()), argv.data(), &req, err, sizeof(err));
+	};
+	CHECK(parse({"install", "licensed", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK(req.n_accept == 1);
+	CHECK(parse({"update", "--all", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK_FALSE(parse({"install", "licensed", "--accept-license", "Fixture runtime"}));
+	CHECK_FALSE(parse({"install", "licensed", "--accept-license", "Fixture runtime=c0c0"}));
+	CHECK_FALSE(parse({"list", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK_FALSE(parse({"uninstall", "x", "--accept-license", FIXTURE_ACCEPT}));
+}
+
+TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behalf", "[cli][catalog][terms]")
+{
+	Host h;
+	SECTION("not at a terminal: refused with 44, how to accept is said, nothing is started elevated")
+	{
+		Result r = h.run({"install", "licensed"});
+		CHECK(r.exit == 44);
+		CHECK(h.elevated_runs == 0);
+		CHECK(h.prompts == 0);
+		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+		CHECK(has(r.err, "--accept-license \"" FIXTURE_ACCEPT "\""));
+		for (const auto &line : r.engine) {
+			CHECK_FALSE(has(line, "terms")); // nothing was shown, so nothing was asked
+		}
+		Result j = h.run({"install", "licensed", "--json", "--elevate"});
+		CHECK(j.exit == 44);
+		CHECK(j.num({"items", "0", "exit"}) == 44);
+		CHECK(h.elevated_runs == 0);
+	}
+	SECTION("--accept-license: passed to every engine call, with who and where, and it installs")
+	{
+		Result r = h.run({"install", "licensed", "--accept-license", FIXTURE_ACCEPT, "--elevate"});
+		CHECK(r.exit == 0);
+		CHECK(h.elevated_runs == 1);
+		REQUIRE(r.engine.size() >= 2);
+		for (const auto &line : r.engine) {
+			INFO(line);
+			if (line.rfind("install|", 0) == 0) {
+				CHECK(has(line, "|--accept-license|" FIXTURE_ACCEPT
+				                "|--front-end|cli|--accepted-by|TESTDOM\\tester"));
+			}
+		}
+	}
+	SECTION("at a terminal: the text is shown, and only 'I agree' accepts it")
+	{
+		h.interactive = true;
+		h.typed = {"  i AGREE "};
+		Result r = h.run({"install", "licensed"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		CHECK(has(r.err, "FIXTURE LICENCE TEXT v1"));
+		CHECK(has(r.err, "Type 'I agree' to accept the Fixture runtime licence"));
+		CHECK(h.elevated_runs == 1);
+		REQUIRE(r.engine.size() >= 3); // plan, terms, plan again with the acceptance (then the elevated run)
+		CHECK(has(r.engine[1], "terms|Fixture runtime|--json"));
+		CHECK(has(r.engine[2], "--accept-license|" FIXTURE_ACCEPT));
+	}
+	SECTION("at a terminal: anything else, or no answer, declines (the default is no)")
+	{
+		h.interactive = true;
+		for (const std::vector<std::string> &typed :
+		     {std::vector<std::string>{"yes"}, std::vector<std::string>{""},
+		      std::vector<std::string>{"I agree."}, std::vector<std::string>{}}) {
+			h.typed = typed;
+			h.prompts = 0;
+			h.elevated_runs = 0;
+			Result r = h.run({"install", "licensed"});
+			CHECK(r.exit == 44);
+			CHECK(h.elevated_runs == 0);
+			CHECK(has(r.err, "Not accepted") == !typed.empty());
+		}
+	}
+	SECTION("a revised text (another hash than the plan names) is not offered for acceptance")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "revised"});
+		CHECK(r.exit == 44);
+		CHECK(h.prompts == 0); // never asked over a text that is not the one the plan names
+		CHECK(h.elevated_runs == 0);
+	}
+}

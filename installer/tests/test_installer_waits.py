@@ -95,5 +95,43 @@ class InstallerWaits(unittest.TestCase):
         self.assertIn('Delete "$INSTDIR\\install-steps.log"', text.split('Section "Uninstall"', 1)[1])
 
 
+class InstallerLicences(unittest.TestCase):
+    """Third-party licence acceptance (dxr-get.md, "Third-party licence
+    acceptance"): static checks that the acceptance mechanism stays in the
+    installer. dxr-get is the judge (exit 44); these check the installer hands
+    it only what was accepted and reports its refusal."""
+
+    def body(self, fn: str) -> str:
+        text = CATALOG.read_text(encoding="utf-8")
+        return text.split(f"Function {fn}\n", 1)[1].split("FunctionEnd", 1)[0]
+
+    def test_every_install_call_passes_acceptance_and_front_end(self):
+        for fn in ("DxrCatInstallOne", "DxrCatInstallDefault"):
+            calls = [l for l in self.body(fn).splitlines() if "nsExec::" in l and " install " in l]
+            self.assertEqual(len(calls), 1, fn)
+            self.assertIn("--front-end installer$DxrCatAccept", calls[0], fn)
+
+    def test_exit_44_is_reported_as_licence_not_accepted(self):
+        for fn in ("DxrCatInstallOne", "DxrCatInstallDefault"):
+            b = self.body(fn)
+            self.assertIn("$R3 == 44", b, fn)
+            self.assertIn("licence not accepted", b, fn)
+
+    def test_licence_page_boxes_start_unchecked_and_page_is_wired(self):
+        pre = self.body("DxrCatLicencePre")
+        self.assertIn("${NSD_CreateCheckbox}", pre)
+        self.assertIn("${NSD_Uncheck}", pre)
+        self.assertNotIn("${NSD_Check} ", pre)
+        self.assertIn('StrCpy $DxrCatAccept ""', pre)  # an interactive run accepts on the page only
+        self.assertIn("${BST_CHECKED}", self.body("DxrCatLicenceLeave"))
+        nsi = NSI.read_text(encoding="utf-8")
+        comp = nsi.index("!insertmacro MUI_PAGE_COMPONENTS")
+        self.assertLess(comp, nsi.index("!insertmacro DXR_CATALOG_LICENCE_PAGE"))
+        self.assertLess(nsi.index("!insertmacro DXR_CATALOG_LICENCE_PAGE"), nsi.index("!insertmacro MUI_PAGE_INSTFILES"))
+
+    def test_silent_switch_is_read(self):
+        self.assertIn('"/ACCEPT_LICENSES="', self.body("DxrCatInit"))
+
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

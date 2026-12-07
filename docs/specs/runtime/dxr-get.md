@@ -38,7 +38,11 @@ dxr-get [--catalog <url|file>] list [--json]
 dxr-get [--catalog <url|file>] outdated [--json]
 dxr-get list --installed [--json]
 dxr-get uninstall <id>... [--json] [--no-start-service]
+dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]
 ```
+
+`ensure-for` and `install` also take `--accept-license <name>=<sha256>` (repeatable),
+`--front-end <name>` and `--accepted-by <DOMAIN\user>`: § Third-party licence acceptance.
 
 Every verb also takes `--log-pipe <token>` (§ --log-pipe).
 
@@ -76,6 +80,7 @@ path, `detect`, `catalog`, `list`, `outdated` and the `--json` documents.
 | `outdated` | yes | no | the items whose installed version is behind the catalog's |
 | `list --installed` | **no** | no | the install receipts on this machine |
 | `uninstall <id>` | **no** | yes | removes an item that `dxr-get` installed |
+| `terms <name>` | yes | no | fetches the licence text of an external prerequisite, checks it against the catalog's hash, prints it (§ Third-party licence acceptance) |
 
 ### ensure-for
 
@@ -297,7 +302,8 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its external prerequisites that are absent or replaced (`action` `install` / `update`), minus what the download cache holds. `0` when nothing would be installed, **and** when everything is already in the cache. The runtime and other required items are not included; they have rows of their own |
 | `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus the assets of its external prerequisites that are absent or replaced). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
-| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url` (the licence of the build its installer lays down; https only, only on an entry with an asset). The plan text adds "<name> is installed under its own licence, which installing it accepts: <url>" when `action` is `install` or `update` |
+| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url`, `terms_sha256`, `terms_size` (the licence of the build its installer lays down; https only, only on an entry with an asset), `terms_accepted` (that exact text is accepted on this machine or on this command line) and `needs_acceptance` (its installer would run and its licence is not accepted). The plan text says "<name> requires accepting <name>'s licence: <url>" for such a step |
+| `needs_acceptance` | top level: some step of the plan waits for a licence acceptance |
 | `prerequisites[].replaceable` | the copy on this machine is an edition the catalog replaces (§ Replacing an existing prerequisite), whether or not this install would do it |
 | `prerequisites[].action` | what `install <id>` does with it: `install` (absent; its installer runs before the item's), `update` (present and replaceable; its installer runs before the item's), `keep` (present and replaceable, kept by `KeepExistingPrerequisites`), `none` (present and kept, no installer of its own, or the item is current so nothing is installed). An engine from before this field sends none; read it as `none` |
 
@@ -556,6 +562,7 @@ those carries no uninstall command, and `uninstall` answers 43 for it.
 | 41 | the item's runtime range or class ABI excludes this machine's runtime |
 | 42 | `uninstall`: `dxr-get` has no receipt for that id |
 | 43 | `uninstall`: no uninstall command was recorded, or other installed items require it |
+| 44 | a prerequisite's installer would run, and its licence is not accepted (§ Third-party licence acceptance). Nothing was installed. Judged before 50, so a front end asks before it asks for elevation |
 | 50 | installing or uninstalling needs an elevated process. For `uninstall` it is given only when nothing else stands in the way: 42 and 43 are answered first, elevated or not |
 
 Codes 0 to 40 and 50 mean what they meant for the schema-1 tool. `dxr-get` does not relaunch
@@ -940,6 +947,52 @@ plug-in's): installing one really runs that installer.
 | Uninstall with a rule | `install browser`, `list --installed`, `uninstall browser` | the receipt carries an `uninstall_command`; exit 0 and the receipt is gone |
 | Offline | `--catalog C:\no\such\file plan --for browser --json` | exit 10, `{"offline":true,…}` |
 
+## Third-party licence acceptance
+
+An external prerequisite (a vendor runtime that an item needs) is installed by its own
+installer, run silently, so its own licence page never appears. Its catalog entry names the
+licence: `terms_url`, and `terms_sha256`, the hash of the exact text
+(component-catalog.md § Item). **The rule: `dxr-get` never runs that installer, for an
+install, an update or a replacement of an edition already present (ADR-064 §6 Amendment 1),
+until that exact text is accepted.** Merely showing or linking the terms is not acceptance.
+
+- **How it is accepted.** `--accept-license "<name>=<sha256>"` on `install` / `ensure-for`
+  (repeatable, at most 8; the name may contain spaces and `=`, split at the last `=`). A
+  front end passes it only after a person read the text and agreed: `displayxr-cli catalog`
+  shows it and asks for "I agree" typed at the terminal, the Dashboard shows it with an
+  unticked "I agree" box and keeps Install disabled until it is ticked, the runtime installer
+  shows a licence page with unticked boxes. Nothing accepts on anyone's behalf; a silent
+  installer accepts only what its command line names (`/ACCEPT_LICENSES=`, installer/Catalog.nsh).
+- **Recorded acceptance.** An acceptance is kept in
+  `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`: `Sha256`, `Url`, `AcceptedAt`
+  (UTC, ISO 8601), `AcceptedBy` (`--accepted-by`, the user the front end runs as: an elevated
+  engine may run as an administrator who is someone else; otherwise the engine's own user),
+  `FrontEnd` (`--front-end`: `cli`, `dashboard`, `installer`; `dxr-get` when none),
+  `ForItem` and `Version` (the prerequisite version installed). It is written after the
+  prerequisite's installer exits 0, and only for an acceptance given on that run. A recorded
+  `Sha256` equal to the catalog's is not asked for again; **a catalog naming another hash
+  (revised terms) is asked for again**, and accepting it overwrites the record. The key sits
+  beside the install receipts and is never read as one (it has no `Version` at its root).
+- **Before anything is downloaded.** `ensure-for` / `install` check every external step's
+  licence first. One not accepted: exit **44**, nothing changed (`--json`: the plan with
+  `needs_acceptance`). Accepted: the engine fetches the text from `terms_url` (https, at most
+  1 MiB) and checks its SHA-256 against the catalog's; a text that differs is exit **21**
+  (the text accepted is not the text published), one that cannot be fetched is exit **20**.
+- **Unattended sets.** `install --default` skips a candidate whose prerequisite waits for an
+  acceptance, with the reason, installs the rest, and exits 44 when everything else
+  succeeded, so the skip is visible. `ensure-for` leaves out a hardware match whose
+  prerequisite waits (the item is reported not fetchable for that reason).
+- **`terms <name> [--json]`** fetches and checks the text for a front end to show:
+  `{name, url, sha256, size, actual_sha256, verified, accepted, text}` (`text` only when
+  `verified`). Exit 0, 21 (the text is not the catalog's hash: `verified` false, no `text`),
+  20 (cannot be fetched) or 40 (no prerequisite of that name names a licence).
+- **A catalog entry that names a licence without its hash** is treated as not installable
+  (`not fetchable`): there is no text that could be accepted.
+
+**Linux and macOS will need the same.** There is no engine there yet (ADR-064 step 5); when
+one installs a third-party prerequisite it must apply this rule, record the same evidence
+(in a root-owned store), and its front ends must ask the same way.
+
 ## displayxr-cli catalog
 
 `displayxr-cli catalog` is the command-line front end (ADR-064 step 4). It holds no catalog
@@ -951,9 +1004,19 @@ choosing among installed components stays with the per-class verbs (`dp`, `input
 displayxr-cli catalog list [--installed] [--json]
 displayxr-cli catalog outdated [--json]
 displayxr-cli catalog show <id> [--json]
-displayxr-cli catalog install <id>... | --default [--elevate|--no-elevate] [--allow-unsigned-engine] [--json]
+displayxr-cli catalog install <id>... | --default [--accept-license <name>=<sha256>]... [--elevate|--no-elevate] [--allow-unsigned-engine] [--json]
 displayxr-cli catalog uninstall <id>... [--elevate|--no-elevate] [--allow-unsigned-engine] [--json]
-displayxr-cli catalog update <id>... | --all [--elevate|--no-elevate] [--allow-unsigned-engine] [--json]
+displayxr-cli catalog update <id>... | --all [--accept-license <name>=<sha256>]... [--elevate|--no-elevate] [--allow-unsigned-engine] [--json]
+
+`install` and `update` with a prerequisite whose licence is not accepted (engine exit 44):
+at a terminal, without `--json`, the CLI runs `dxr-get terms <name> --json`, shows the URL
+and the full text (only a text whose hash is the one the plan names), and asks
+"Type 'I agree' to accept". Anything else, an empty line or the end of input declines. On
+"I agree" the command is planned again with `--accept-license`, and every engine call,
+the elevated one included, gets `--accept-license`, `--front-end cli` and `--accepted-by`
+(the user running the CLI). Otherwise (`--json`, no terminal, declined) the item exits 44
+and the message names the licence and the `--accept-license "<name>=<sha256>"` to pass.
+`--accept-license` on the command line skips the question.
 ```
 
 Every verb also takes `--catalog <url|file>` (handed to the engine, which still requires a
@@ -1100,6 +1163,7 @@ the exit code is the first failure in the order given. The CLI adds:
 | 2 | the `catalog` command line is malformed |
 | 40 | also: `show` or `update` of an id the catalog does not list |
 | 42 | also: `update` of an item that is not installed |
+| 44 | also: a prerequisite's licence was not accepted at the prompt |
 | 50 | also: the consent prompt was declined |
 | 60 | no engine: `dxr-get` is not installed, or the platform has none |
 | 61 | the engine could not be started; also: several items needed elevation and the log pipe could not be created, so nothing was started |

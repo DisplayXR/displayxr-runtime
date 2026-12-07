@@ -367,7 +367,8 @@ class Schema2OnlyComponents(unittest.TestCase):
                "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
                "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/x.exe"],
                "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
-               "terms_url": url}
+               # Fixture values: never a real licence text's hash.
+               "terms_url": url, "terms_sha256": "5e" * 32, "terms_size": 4321}
         cat = gen_catalog.build_catalog_v2(
             {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
              "components": {}, "signers": {"windows": ["Leia, Inc."]}},
@@ -376,10 +377,27 @@ class Schema2OnlyComponents(unittest.TestCase):
         item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
         ext = next(r for r in item["requires"] if r["kind"] == "external")
         self.assertEqual(ext["terms_url"], url)
-        self.assertNotIn("terms_url", ext["asset"]["windows-x64"])
+        # The text a user accepts is named by its hash, which dxr-get checks before it installs.
+        self.assertEqual((ext["terms_sha256"], ext["terms_size"]), ("5e" * 32, 4321))
+        for key in ("terms_url", "terms_sha256", "terms_size"):
+            self.assertNotIn(key, ext["asset"]["windows-x64"])
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
         ext["terms_url"] = "http://example.com/EULA.txt"
         self.assertTrue(any("terms_url must be an https URL" in p for p in gen_catalog.validate_v2(cat, set())))
+        ext["terms_url"] = url
+        for bad in (None, "5E" * 32, "5e" * 31, ""):
+            if bad is None:
+                del ext["terms_sha256"]
+            else:
+                ext["terms_sha256"] = bad
+            self.assertTrue(any("terms_url without terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())),
+                            bad)
+        ext["terms_sha256"] = "5e" * 32
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext["terms_size"] = 0
+        self.assertTrue(any("terms_size is not a positive integer" in p for p in gen_catalog.validate_v2(cat, set())))
+        del ext["terms_url"]
+        self.assertTrue(any("without terms_url" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_sr_runtime_prerequisite(self):
         # Declared on the plug-in. With no resolved release it installs nothing; it is met by
@@ -455,13 +473,26 @@ class Schema2OnlyComponents(unittest.TestCase):
         got = run(self.GH_SRC)["Test Runtime"]
         self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
         self.assertNotIn("terms_url", got)  # the source names no licence asset
-        # A source that names one: its URL on the same release, or none when it is missing.
+        # A source that names one: its URL on the same release, with the hash of its text. When
+        # it is missing, the build is not listed: never installable without its licence.
         with_terms = copy.deepcopy(self.GH_SRC)
         with_terms["asset_source"]["terms_re"] = r"EULA\.txt"
-        self.assertNotIn("terms_url", run(with_terms)["Test Runtime"])
-        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 1,
+        self.assertNotIn("Test Runtime", run(with_terms))
+        # The release's digest is the hash when GitHub gives one (fixture values) ...
+        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 9, "digest": "sha256:" + "7a" * 32,
                                      "browser_download_url": "https://github.com/x/v1.39.0-rc2/EULA.txt"})
-        self.assertEqual(run(with_terms)["Test Runtime"]["terms_url"], "https://github.com/x/v1.39.0-rc2/EULA.txt")
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         ("https://github.com/x/v1.39.0-rc2/EULA.txt", "7a" * 32, 9))
+        # ... else the text is downloaded and hashed here (the fake download returns (3, "ef"*32)).
+        del listing[2]["assets"][-1]["digest"]
+        listing[2]["assets"][-1]["size"] = 3
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["terms_sha256"], got["terms_size"]), ("ef" * 32, 3))
+        # A text whose size is not the release's: not established, not listed.
+        listing[2]["assets"][-1]["size"] = 4
+        self.assertNotIn("Test Runtime", run(with_terms))
+        listing[2]["assets"][-1]["size"] = 3
         self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
         # Drafts only: nothing is listed.
         listing[:] = [rel("v1.39.0-rc2", None, draft=True)]
@@ -511,18 +542,29 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
         self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
 
-    def test_leiasr_terms_url_from_manifest_eula(self):
+    def test_leiasr_terms_from_manifest_eula(self):
         got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
-        self.assertEqual(got["terms_url"], self._manifest()["eula"]["url"])
-        for eula in (None, {"url": "http://insecure.example/eula.txt"}, {"path": "x"}, "https://x"):
+        eula = self._manifest()["eula"]
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         (eula["url"], eula["sha256"], eula["size"]))
+        # The manifest's hash is taken in any case, published lowercase.
+        man = self._manifest()
+        man["eula"]["sha256"] = "EF" * 32
+        got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
+        self.assertEqual(got["terms_sha256"], "ef" * 32)
+        # A licence that cannot be named exactly: the build is not listed at all, because an
+        # installable prerequisite with no licence to accept would install with no acceptance.
+        good = self._manifest()["eula"]
+        for bad in (None, {"url": "http://insecure.example/eula.txt", "sha256": "ef" * 32, "size": 1},
+                    {"path": "x"}, "https://x", dict(good, sha256="ef" * 31), dict(good, sha256=None),
+                    dict(good, size=0), dict(good, size="6575"), {k: v for k, v in good.items() if k != "size"}):
             man = self._manifest()
-            if eula is None:
+            if bad is None:
                 del man["eula"]
             else:
-                man["eula"] = eula
+                man["eula"] = bad
             got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
-            self.assertIsNotNone(got)  # the asset is still listed
-            self.assertNotIn("terms_url", got, eula)
+            self.assertIsNone(got, bad)
 
     def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
         got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])

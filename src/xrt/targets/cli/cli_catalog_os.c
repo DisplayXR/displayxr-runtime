@@ -1225,3 +1225,43 @@ cli_catalog_os_absolute_path(void *ud, const char *path, char *out, size_t cap)
 }
 
 #endif
+
+/*
+ * Both platforms.
+ */
+
+bool
+cli_catalog_os_read_line(void *ud, char *line, size_t cap)
+{
+	(void)ud;
+	if (cap == 0 || fgets(line, (int)cap, stdin) == NULL) {
+		return false;
+	}
+	size_t n = strlen(line);
+	while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+		line[--n] = '\0';
+	}
+	return true;
+}
+
+bool
+cli_catalog_os_user_name(void *ud, char *name, size_t cap)
+{
+	(void)ud;
+	if (cap == 0) {
+		return false;
+	}
+#ifdef XRT_OS_WINDOWS
+	const char *dom = getenv("USERDOMAIN");
+	const char *user = getenv("USERNAME");
+#else
+	const char *dom = NULL;
+	const char *user = getenv("USER");
+#endif
+	if (user == NULL || user[0] == '\0') {
+		name[0] = '\0';
+		return false;
+	}
+	(void)snprintf(name, cap, "%s%s%s", dom != NULL && dom[0] ? dom : "", dom != NULL && dom[0] ? "\\" : "", user);
+	return true;
+}

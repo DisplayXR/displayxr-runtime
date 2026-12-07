@@ -548,6 +548,67 @@ dxr_os_start_service(void)
 }
 
 /*
+ * Third-party licence acceptance (dxr-get.md § Third-party licence acceptance).
+ */
+
+bool
+dxr_os_terms_supported(void)
+{
+	return true;
+}
+
+//! The name of the user this process runs as, `DOMAIN\user` when the domain is known.
+static void
+own_user(char *out, size_t n)
+{
+	char user[256];
+	DWORD sz = sizeof(user);
+	const char *dom = getenv("USERDOMAIN");
+	if (!GetUserNameA(user, &sz)) {
+		(void)snprintf(user, sizeof(user), "%s", "unknown");
+	}
+	(void)snprintf(out, n, "%s%s%s", dom != NULL && dom[0] ? dom : "", dom != NULL && dom[0] ? "\\" : "", user);
+}
+
+int
+dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap)
+{
+	char key[320];
+	(void)snprintf(key, sizeof(key), DXR_ACCEPTED_TERMS_KEY "\\%s", e->name);
+	if (e->claimed_by != NULL && e->claimed_by[0] != '\0') {
+		(void)snprintf(who, who_cap, "%s", e->claimed_by);
+	} else {
+		own_user(who, who_cap);
+	}
+	HKEY k;
+	if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL) !=
+	    ERROR_SUCCESS) {
+		return -1;
+	}
+	const struct
+	{
+		const char *name, *value;
+	} v[] = {
+	    {"Sha256", e->sha256},
+	    {"Url", e->url},
+	    {"AcceptedAt", e->accepted_at},
+	    {"AcceptedBy", who},
+	    {"FrontEnd", e->front_end != NULL && e->front_end[0] ? e->front_end : "dxr-get"},
+	    {"ForItem", e->for_item},
+	    {"Version", e->version},
+	};
+	bool ok = true;
+	for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+		const char *val = v[i].value != NULL ? v[i].value : "";
+		ok = RegSetValueExA(k, v[i].name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1) ==
+		         ERROR_SUCCESS &&
+		     ok;
+	}
+	RegCloseKey(k);
+	return ok ? 1 : 0;
+}
+
+/*
  * The command line is read as UTF-16 and handed on as UTF-8. The C runtime's
  * `argv` is in the ANSI code page, which cannot hold every path: a front end
  * passes `--catalog C:\\Users\\<a name outside the code page>\\cat.json`.

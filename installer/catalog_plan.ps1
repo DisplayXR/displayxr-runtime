@@ -50,6 +50,21 @@
 #             installed (0|1), status (missing|outdated|current|unavailable)
 #             selected = dxr-get is asked to install or update it.
 #             installed = it is on this machine now (current or outdated).
+#   [licences] count=<number of [licenceN] sections>
+#   [licenceN] one per third-party prerequisite whose licence must still be
+#             accepted before installing an item installs, updates or replaces
+#             it (`needs_acceptance` in the listing; dxr-get.md, "Third-party
+#             licence acceptance"), whatever is ticked:
+#             name    the prerequisite's name, as dxr-get matches it
+#             url     its licence (https only; "" when the listing gives none)
+#             sha256  the hash of that licence text the catalog names ("" when
+#                     the catalog gives none: it cannot be accepted here then)
+#             items   space-separated ids of the listed items that need it
+#   One licence appears once, however many items need it. The installer shows
+#   it with an UNCHECKED box when a ticked item needs it, and passes only what
+#   was ticked to `dxr-get install` as --accept-license "<name>=<sha256>".
+#   Nothing here accepts anything: dxr-get refuses (exit 44) any item whose
+#   prerequisite's licence was not accepted, and that is what gets reported.
 
 param(
     [Parameter(Mandatory = $true)][string]$DxrGet,
@@ -93,6 +108,7 @@ function Format-Size([long]$bytes) {
 }
 
 $lines = New-Object System.Collections.Generic.List[string]
+$licences = New-Object System.Collections.Generic.List[object]
 function Write-Ini([string]$state, [int]$exit, [string]$message, [object[]]$items, [int]$more, [string[]]$passthrough) {
     $lines.Add("[catalog]")
     $lines.Add("state=$state")
@@ -108,6 +124,15 @@ function Write-Ini([string]$state, [int]$exit, [string]$message, [object[]]$item
         foreach ($k in 'id', 'name', 'label', 'desc', 'size_kb', 'selected', 'ro', 'installed', 'status') {
             $lines.Add("$k=$(Clean $it[$k])")
         }
+    }
+    $lines.Add("[licences]")
+    $lines.Add("count=$($licences.Count)")
+    $n = 0
+    foreach ($l in $licences) {
+        $n++
+        $lines.Add("[licence$n]")
+        foreach ($k in 'name', 'url', 'sha256') { $lines.Add("$k=$(Clean $l[$k] 600)") }
+        $lines.Add("items=$(($l['items'] | Where-Object { $_ }) -join ' ')")
     }
     # ASCII: readable by ANSI and Unicode NSIS alike.
     [System.IO.File]::WriteAllLines($Out, $lines.ToArray(), [System.Text.Encoding]::ASCII)
@@ -207,6 +232,28 @@ function Clip-Desc([string]$text) {
     if ($sp -ge ($DescMax - 3 - 20)) { $cut = $cut.Substring(0, $sp) }
     return $cut.TrimEnd(' ', ',', ';', ':', '.', '-', '(') + '...'
 }
+function Add-Licence([object]$q, [string]$itemId) {
+    # The name goes back to dxr-get inside a double-quoted argument. A name
+    # that cannot be carried unchanged (a quote, a comma, a non-ASCII letter)
+    # is not offered: that licence can then not be accepted here, and dxr-get
+    # refuses its item (fail closed).
+    $name = [string](Get-Prop $q 'name')
+    if (-not $name -or $name.Length -gt 120 -or $name -notmatch '^[\x20-\x7E]+$' -or $name -match '[",]') { return }
+    $url = [string](Get-Prop $q 'terms_url')
+    if ($url -notmatch '^https://[\x21-\x7E]+$' -or $url -match '"') { $url = '' }
+    $sha = ([string](Get-Prop $q 'terms_sha256')).ToLowerInvariant()
+    if ($sha -notmatch '^[0-9a-f]{64}$') { $sha = '' }
+    foreach ($l in $licences) {
+        if ($l['name'] -eq $name -and $l['sha256'] -eq $sha) {
+            if (-not $l['items'].Contains($itemId)) { $l['items'].Add($itemId) }
+            return
+        }
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    $list.Add($itemId)
+    $licences.Add(@{ name = $name; url = $url; sha256 = $sha; items = $list })
+}
+
 $items = New-Object System.Collections.Generic.List[object]
 $known = @{}
 $refused = New-Object System.Collections.Generic.List[string]
@@ -263,6 +310,11 @@ foreach ($r in @($rows)) {
         }
         if ($null -ne $q -and ([string](Get-Prop $q 'action')) -eq 'update') {
             $updates += (Clean ([string](Get-Prop $q 'name')) 60)
+        }
+        # A third-party licence that installing this item needs accepted first
+        # (its installer runs silently, so its own licence page never shows).
+        if ($null -ne $q -and (Get-Prop $q 'needs_acceptance') -eq $true) {
+            Add-Licence $q $id
         }
     }
 

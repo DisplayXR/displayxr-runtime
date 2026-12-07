@@ -43,7 +43,20 @@
    "size": 31457280,
    "download": 31457280,
    "compatible": true,
-   "prerequisites": []
+   "prerequisites": [
+    {
+     "name": "LeiaSR Runtime",
+     "met": false,
+     "installable": true,
+     "replaceable": false,
+     "action": "install",
+     "terms_url": "https://example.com/fixture/eula.txt",
+     "terms_sha256": "adc4f82c231a7d518f636ab027d83241164dac91eac8b9cbc47307a8d029a2c4",
+     "terms_size": 134,
+     "terms_accepted": false,
+     "needs_acceptance": true
+    }
+   ]
   },
   {
    "id": "acme-xr-panel",
@@ -346,5 +359,8 @@
    "compatible": true,
    "prerequisites": []
   }
- ]
+ ],
+ "fixture_terms": {
+  "LeiaSR Runtime": "FIXTURE LICENCE TEXT. This is not a real licence; it exists to exercise the Dashboard's licence dialog.\n\n1. Read me.\n2. Tick the box.\n"
+ }
 }
