@@ -192,6 +192,88 @@ def run_sweep(a, out, report, log, release):
     return ok
 
 
+def use_calibration(a, log):
+    """Loads the camera calibration for this run's positions (sweep.CALIB). -> its summary or None."""
+    import calib
+    if getattr(a, "no_calib", False):
+        sweep.set_calibration(None)
+        log("camera calibration: off (--no-calib): positions use a focal length estimated per run")
+        return None
+    path = a.calib or calib.DEFAULT_PATH
+    cal = calib.load(path)
+    sweep.set_calibration(cal)
+    if cal is None:
+        log(f"camera calibration: none at {path} (run --calibrate once): positions use a focal length "
+            "estimated per run, and distances can be off by tens of percent")
+        return None
+    log(f"camera calibration: {path} ({cal.get('created')}, lens spacing {cal['baseline_mm']} mm)")
+    return {"path": cal["path"], "created": cal.get("created"), "baseline_mm": cal["baseline_mm"]}
+
+
+def run_calibrate(a, log=print):
+    """Shows the calibration board, records while the camera is held at the cued poses, fits the
+    lenses and saves the calibration (calib.py)."""
+    import threading
+    import calib
+    import guide
+    out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "calib_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(out, exist_ok=True)
+    board = calib.write_board(os.path.join(out, "board.png"))
+    app_path, target_label, target_env = resolve_app(a)
+    if not os.path.isfile(app_path):
+        raise FileNotFoundError(f"test app not found: {app_path}")
+    capture.find_ffmpeg(a.ffmpeg)
+    seconds = a.calibrate or len(calib.POSES) * calib.POSE_S
+    d = os.path.join(out, "frames")
+    app = launch_app(app_path, [board], a.runtime_json, 60000, log, target_env)
+    spk = guide.Speaker() if not a.no_speak else None
+    stop = threading.Event()
+
+    def cues():
+        per = seconds / len(calib.POSES)
+        for i, words in enumerate(calib.POSES):
+            if stop.is_set():
+                return
+            log(f"  pose {i + 1}/{len(calib.POSES)}: {words}")
+            if spk:
+                spk.say(words)
+            beep(1)
+            stop.wait(per)
+
+    try:
+        time.sleep(a.app_start_s if a.app_start_s is not None else 5.0)
+        if app.poll() is not None:
+            raise RuntimeError(f"the test app exited at start (code {app.returncode})")
+        log(f"CALIBRATION: the board is up. Follow the cues, holding the camera still about 2 s at each "
+            f"({seconds:.0f} s). The whole board should stay in both lenses' pictures.")
+        th = threading.Thread(target=cues, daemon=True)
+        th.start()
+        n = capture.capture(d, seconds, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
+        stop.set()
+        beep(2)
+        if spk:
+            spk.say("Done. Calculating.")
+    finally:
+        stop.set()
+        if app.poll() is None:
+            app.terminate()
+        if spk:
+            spk.close()
+    log(f"recorded {n} frames")
+    res = calib.calibrate_dir(d, a.panel_mm, sweep.SQUEEZE, log=log)
+    with open(os.path.join(out, "camera_calib.json"), "w") as f:
+        json.dump(res, f, indent=2)
+    if "error" in res:
+        log(f"CALIBRATION FAILED: {res['error']}")
+        return False
+    log(res["verdict"])
+    if res["problems"]:
+        log(f"not saved; this attempt is in {out}")
+        return False
+    log(f"saved {calib.save(res, a.calib or calib.DEFAULT_PATH)} (used by every run from now on)")
+    return True
+
+
 def run(a, log=print):
     if getattr(a, "live", None) and not getattr(a, "replay", None) and a.sweep_fps != CAMERA_FPS:
         # The live camera source always runs at the camera's rate and keeps every frame; timing
@@ -208,7 +290,8 @@ def run(a, log=print):
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
     positions = parse_positions(a.positions)
     app_path, target_label, target_env = resolve_app(a)
-    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels,
+    cal = use_calibration(a, log)
+    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels, "calibration": cal,
               "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target_label, "app": app_path,
               "target_env": target_env}
     if not os.path.isfile(app_path):
@@ -379,6 +462,13 @@ def main():
     ap.add_argument("--mask-reflections", action="store_true",
                     help="optional, off by default: correct pattern segments under a reflection (light on the "
                          "black row the pattern cannot explain). The report is built with and without.")
+    ap.add_argument("--calibrate", type=float, nargs="?", const=0.0, default=None, metavar="SECONDS",
+                    help="calibrate the camera instead of a test: the board goes up, spoken cues say where to hold "
+                         "the camera, and the result is saved for every later run (default length: 4 s a pose)")
+    ap.add_argument("--calib", metavar="FILE", help="camera calibration to use / to write (default: "
+                    "%%LOCALAPPDATA%%\DisplayXR\weave_qa\camera_calib.json)")
+    ap.add_argument("--no-calib", action="store_true", help="ignore the camera calibration (old behaviour: a focal "
+                    "length estimated per run)")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
@@ -390,6 +480,8 @@ def main():
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0
+    if a.calibrate is not None:
+        sys.exit(main_exit_code(a, lambda a: {"passed": run_calibrate(a)}))
     sys.exit(main_exit_code(a))
 
 

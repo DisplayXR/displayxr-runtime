@@ -96,14 +96,32 @@ def focal_from_homography(Hm, size):
     return [f for f in out if 0.3 * w < f < 4 * w]
 
 
-def lens_position(pattern, seen, corners, f, size, panel_mm):
-    """Lens centre in the display frame (mm), or None."""
+# The camera's measured lenses (calib.py), or None: then one focal length per recording,
+# principal point in the middle, no distortion. set_calibration() / weave_qa.py --calib.
+CALIB = None
+
+
+def set_calibration(cal):
+    global CALIB
+    CALIB = cal
+
+
+def lens_camera(lens, size, f):
+    """-> (K, dist, source) for this lens: the calibration when it fits these frames, else f."""
+    if CALIB is not None and lens in ("L", "R") and tuple(CALIB["size"]) == tuple(size):
+        return CALIB[lens]["K"], CALIB[lens]["dist"], "calibration"
+    return np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]]), None, "estimate"
+
+
+def lens_position(pattern, seen, corners, f, size, panel_mm, lens=None):
+    """Lens centre in the display frame (mm), or None. With a calibration loaded and lens
+    given, that lens's measured focal, principal point and distortion are used and f is ignored."""
     want = [0, 1, 2, 3] if pattern == "A" else [4, 5, 6, 7]
     obj = object_points_mm(want, panel_mm)
     op = np.vstack([obj[i] for i in seen])
     ip = np.vstack([corners[i] for i in seen])
-    K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
-    ok, rvec, tvec = cv2.solvePnP(op, ip, K, None, flags=cv2.SOLVEPNP_IPPE)
+    K, dist, _ = lens_camera(lens, size, f)
+    ok, rvec, tvec = cv2.solvePnP(op, ip, K, dist, flags=cv2.SOLVEPNP_IPPE)
     if not ok:
         return None
     R, _ = cv2.Rodrigues(rvec)
@@ -419,14 +437,17 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
 
     # one focal length for the whole recording (same camera, fixed zoom)
     size = recs[0]["size"]
-    fs = [f for r in recs for f in focal_from_homography(r["H"], r["size"])]
+    calibrated = CALIB is not None and tuple(CALIB["size"]) == tuple(size)
+    fs = [] if calibrated else [f for r in recs for f in focal_from_homography(r["H"], r["size"])]
     f_est = float(np.median(fs)) if len(fs) >= 5 else None
     f = f_est or (size[0] / 2) / np.tan(np.radians(hfov_deg / 2))
+    if calibrated:
+        f = float(np.mean([CALIB[l]["K"][0, 0] for l in "LR"]))
     for r in recs:
         # Two markers (a diagonal pair is what usually survives blur) leave the pose solve a
         # mirror ambiguity: the lens position flips across the screen centre from frame to
         # frame. Positions come from lenses that see at least MIN_POSE_MARKERS markers.
-        r["pos"] = (lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm)
+        r["pos"] = (lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm, r["lens"])
                     if len(r["corners"]) >= MIN_POSE_MARKERS else None)
 
     # lens separation: a free check on the geometry (the camera's real baseline is fixed)
@@ -463,9 +484,20 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
 
     used = [w for w in windows if w["L"] is not None and w["R"] is not None]
     rep = {"frames": len(frames), "fps": fps, "window_s": window_s, "panel_mm": list(panel_mm),
-           "focal_px": round(f, 1), "focal_from": "the recording" if f_est else f"assumed hfov {hfov_deg} deg",
+           "focal_px": round(f, 1),
+           "focal_from": (f"calibration {CALIB.get('created', '')}".strip() if calibrated else
+                          "the recording" if f_est else f"assumed hfov {hfov_deg} deg"),
            "lens_separation_mm": round(float(np.median(seps)), 1) if seps else None,
+           "calibration": ({"path": CALIB.get("path"), "created": CALIB.get("created"),
+                            "baseline_mm": CALIB.get("baseline_mm")} if calibrated else None),
            "windows": windows, "windows_used": len(used)}
+    # With a calibration the measured lens spacing must match the calibrated one: a gap means
+    # the camera or the panel size is not what the calibration was made with.
+    if calibrated and rep["lens_separation_mm"] is not None and CALIB.get("baseline_mm"):
+        off = rep["lens_separation_mm"] - CALIB["baseline_mm"]
+        rep["geometry_check"] = {"lens_separation_mm": rep["lens_separation_mm"],
+                                 "calibrated_mm": CALIB["baseline_mm"], "off_mm": round(off, 1),
+                                 "ok": abs(off) <= 0.1 * CALIB["baseline_mm"]}
     if not used:
         rep["error"] = "no time window had both patterns readable in both lenses"
         return rep

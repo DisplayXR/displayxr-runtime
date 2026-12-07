@@ -76,6 +76,30 @@ screen, with the origin at the screen centre. `positioner.py` is the Python API:
 
 A robot arm is one more `Positioner` subclass with the same three methods.
 
+## Calibrating the camera (once per camera)
+
+```
+python tools/weave_qa/weave_qa.py --calibrate --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+Without a calibration, positions come from a focal length guessed from each recording, with
+the principal point assumed in the middle and no lens distortion; the SpatialLabs Eyes' lenses
+then read about 43 mm apart instead of about 63, and distances, heights and the guide's grid
+are off by the same factor. `--calibrate` shows a ChArUco board (a chessboard with markers) in
+both views, so the weave does not matter, and spoken cues give about a dozen poses (straight
+on, left, right, up, down, closer, further, rolled, the screen at the picture's edges). Hold
+the camera still for a second or two at each: only held-still frames are used. `calib.py`
+fits each lens's focal length, principal point and distortion, then the lenses' relative pose,
+which gives their real spacing. A good fit is saved to
+`%LOCALAPPDATA%\DisplayXR\weave_qa\camera_calib.json` and every later sweep, live run and
+report uses it (`--calib FILE` for another file, `--no-calib` for the old estimate). A fit
+with problems (fit error over 1 px, too few views, a spacing outside 50-80 mm) is not saved.
+
+Each report says which it used. With a calibration, the lens spacing measured during the run
+is checked against the calibrated one; a gap over 10 % means another camera or another panel
+size than the one calibrated. `python tools/weave_qa/calib.py --selftest` renders a simulated
+stereo camera with known lenses at the cued poses and checks they read back.
+
 ## Sweep: move the camera by hand while it records
 
 ```

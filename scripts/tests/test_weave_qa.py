@@ -1097,5 +1097,128 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(self.code(SystemExit(1)), 1)
 
 
+@unittest.skipUnless(HAVE_CV, "the camera calibration needs numpy and opencv-python")
+class CameraCalibration(unittest.TestCase):
+    """calib.py + sweep.lens_position: measured lenses instead of one guessed focal length."""
+
+    def setUp(self):
+        import sweep
+        self.addCleanup(sweep.set_calibration, None)
+
+    @staticmethod
+    def _camera(f=2400.0, size=(3840, 2160), cx=30.0, cy=-20.0):
+        import numpy as np
+        K = np.array([[f, 0, size[0] / 2 + cx], [0, f, size[1] / 2 + cy], [0, 0, 1.0]])
+        return K, np.array([-0.08, 0.05, 0.0005, -0.0004, 0.0])
+
+    def _fake_dets(self, baseline=63.0, size=(3840, 2160), still=3):
+        """What detect_frame would return for a stereo camera held at 12 poses (no rendering)."""
+        import cv2
+        import numpy as np
+        import calib
+        K, D = self._camera(size=size)
+        b = calib.board()
+        obj = b.getChessboardCorners().astype(np.float64)
+        centre = obj.mean(axis=0)
+        ids = np.arange(len(obj), dtype=np.int32)
+        poses = [((0, 0, -450), 0), ((-150, 0, -430), 0), ((150, 0, -430), 0), ((0, -130, -430), 0),
+                 ((0, 130, -430), 0), ((0, 0, -350), 0), ((0, 0, -600), 0), ((0, 0, -450), 12),
+                 ((0, 0, -450), -12), ((-90, 60, -500), 5), ((90, -60, -500), -5), ((60, 80, -520), 8)]
+        dets = []
+        for C, roll in poses:
+            C = np.asarray(C, float)
+            R0, _ = calib._pose_towards(C, roll)
+            det = {"size": size}
+            for lens, dx in (("L", -baseline / 2), ("R", baseline / 2)):
+                Cl = C + R0.T @ np.array([dx, 0.0, 0.0])
+                rv, _ = cv2.Rodrigues(R0)
+                p, _ = cv2.projectPoints(obj - centre, rv, -R0 @ Cl, K, D)
+                det[lens] = (ids, p.reshape(-1, 2))
+            first = {"size": size, "L": (ids, det["L"][1] + 40.0), "R": (ids, det["R"][1] + 40.0)}   # arriving: moving
+            dets += [first] + [det] * still
+        return dets, K
+
+    def test_calibration_reads_back_the_lenses_and_their_spacing(self):
+        import calib
+        dets, K = self._fake_dets()
+        res = calib.calibrate_dets(dets, log=lambda *_: None)
+        self.assertNotIn("error", res)
+        for lens in "LR":
+            self.assertAlmostEqual(res[lens]["focal_px"], 2400.0, delta=5)
+            self.assertAlmostEqual(res[lens]["K"][0][2], K[0, 2], delta=3)
+        self.assertAlmostEqual(res["baseline_mm"], 63.0, delta=0.3)
+        self.assertEqual(res["problems"], [])
+
+    def test_only_held_still_frames_are_used(self):
+        import calib
+        dets, _ = self._fake_dets(still=3)
+        views = calib.pick_views(dets)
+        # each pose: 1 arriving (moving) frame, then 3 still ones; a frame counts when it matches the
+        # frame 2 before it, so only the third still frame of each pose qualifies
+        self.assertEqual(len(views), 12)
+        self.assertTrue(all(i % 4 == 3 for i in views))
+
+    def test_too_few_poses_is_an_error_not_a_bad_calibration(self):
+        import calib
+        dets, _ = self._fake_dets()
+        res = calib.calibrate_dets(dets[:12], log=lambda *_: None)
+        self.assertIn("error", res)
+
+    def test_a_calibration_with_problems_is_never_loaded(self):
+        import json
+        import calib
+        dets, _ = self._fake_dets()
+        res = calib.calibrate_dets(dets, log=lambda *_: None)
+        with tempfile.TemporaryDirectory() as d:
+            good = calib.save(res, os.path.join(d, "good.json"))
+            self.assertIsNotNone(calib.load(good))
+            res["problems"] = ["lens spacing 40 mm is outside 50-80 mm"]
+            bad = calib.save(res, os.path.join(d, "bad.json"))
+            self.assertIsNone(calib.load(bad))
+            self.assertIsNone(calib.load(os.path.join(d, "missing.json")))
+            json.loads(open(good).read())                  # plain JSON on disk
+
+    def test_position_uses_the_calibrated_lens(self):
+        import cv2
+        import numpy as np
+        import sweep
+        size = (3840, 2160)
+        K, D = self._camera(size=size)
+        C = np.array([-120.0, 40.0, 480.0])
+        R = sweep._look_at(C)
+        rv, _ = cv2.Rodrigues(R)
+        obj = sweep.object_points_mm([0, 1, 2, 3], sweep.PANEL_MM)
+        corners = {i: cv2.projectPoints(P, rv, -R @ C, K, D)[0].reshape(-1, 2) for i, P in obj.items()}
+        # the guess: live.py's fixed focal length, centred principal point, no distortion
+        guessed = sweep.lens_position("A", [0, 1, 2, 3], corners, 2600.0, size, sweep.PANEL_MM, "L")
+        sweep.set_calibration({"size": list(size), "L": {"K": K, "dist": D}, "R": {"K": K, "dist": D}})
+        measured = sweep.lens_position("A", [0, 1, 2, 3], corners, 2400.0, size, sweep.PANEL_MM, "L")
+        np.testing.assert_allclose(measured, C, atol=1.0)
+        self.assertGreater(float(np.linalg.norm(guessed - C)), 20.0)  # the guess is tens of mm off
+        # a calibration for another frame size is not used
+        sweep.set_calibration({"size": [1920, 1080], "L": {"K": K, "dist": D}, "R": {"K": K, "dist": D}})
+        np.testing.assert_allclose(sweep.lens_position("A", [0, 1, 2, 3], corners, 2600.0, size,
+                                                       sweep.PANEL_MM, "L"), guessed)
+
+    def test_sweep_report_uses_the_calibration_and_checks_the_spacing(self):
+        import numpy as np
+        import sweep
+        sweep.gp.set_levels("dim")
+        d = os.path.join(tempfile.gettempdir(), "weave_qa_test_calib_sweep")
+        xs = np.linspace(-120, 120, 16)
+        sweep.simulated_sweep(d, [(x, 40.0, 550.0) for x in xs], lambda x: 0.03, fps=8.0, period_s=0.25)
+        f, size = 3000.0, (int(1920 * sweep.SQUEEZE), 2160)
+        K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+        sweep.set_calibration({"size": list(size), "created": "test", "baseline_mm": 64.0,
+                               "L": {"K": K, "dist": np.zeros(5)}, "R": {"K": K, "dist": np.zeros(5)}})
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"WEAVE_QA_GPU": "0"}):   # the geometry, not the GPU tracker:
+            # at this coarse 8 fps (16 mm a frame) the GPU's frame-to-frame tracking loses markers
+            rep = sweep.analyse_sweep(d, fps=8.0, window_s=0.5, log=lambda *_: None)
+        self.assertTrue(rep["focal_from"].startswith("calibration"))
+        self.assertAlmostEqual(rep["lens_separation_mm"], 64.0, delta=3.0)
+        self.assertTrue(rep["geometry_check"]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

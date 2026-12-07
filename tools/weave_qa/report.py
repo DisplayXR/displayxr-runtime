@@ -1100,9 +1100,25 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     b.append('<h2>All half-second readings</h2><div class="card tbl"><table><tr><th>time (s)</th><th>state</th><th>L</th>'
              f'<th>R</th><th>camera x, y, dist (mm)</th><th>speed (mm/s)</th></tr>{rows}</table></div>')
     b.append(f'<p class="note">Frames: {_esc(res["frames_dir"])}. Built {time.strftime("%Y-%m-%d %H:%M")} by tools/weave_qa/report.py. '
-             f'Camera-space note: the lens separation reads {rep.get("lens_separation_mm", "--")} mm (the real one is 63 mm), '
-             "so positions are approximate until the camera is calibrated.</p>")
+             + _geometry_note(rep) + "</p>")
     return page(title, "".join(b), f"Weave QA run {meta['name']}: {res['summary']}")
+
+
+def _geometry_note(rep):
+    """Where the camera positions come from, and whether the lens spacing confirms them."""
+    sep = rep.get("lens_separation_mm", "--")
+    cal = rep.get("calibration")
+    if not cal:
+        return (f"Camera positions: focal length estimated from this run, no calibration; the lens spacing reads "
+                f"{sep} mm (the real one is about 63 mm), so positions are approximate. "
+                "Run weave_qa.py --calibrate once to fix that.")
+    chk = rep.get("geometry_check") or {}
+    ok = chk.get("ok")
+    return (f"Camera positions: calibrated lenses ({_esc(str(cal.get('created')))}, {_esc(str(cal.get('path')))}). "
+            f"Lens spacing reads {sep} mm against {cal.get('baseline_mm')} mm calibrated"
+            + ("" if ok is None else (" (agrees)." if ok else
+                                      " (DOES NOT AGREE: another camera, or the panel size is not the one calibrated)."))
+            + " ")
 
 
 def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
@@ -1373,7 +1389,13 @@ def main():
                     help="optional filter (see weave_qa.py); with it, each run is reported with and without")
     ap.add_argument("--mask-reflections", action="store_true", help="optional filter (see weave_qa.py)")
     ap.add_argument("--intro", metavar="HTML_FILE", help="a findings snippet to put at the top of compare.html")
+    ap.add_argument("--calib", metavar="FILE", help="camera calibration for positions (default: calib.DEFAULT_PATH "
+                    "if it exists)")
+    ap.add_argument("--no-calib", action="store_true", help="positions from a focal length estimated per run")
     a = ap.parse_args()
+    import calib
+    sweep.set_calibration(None if a.no_calib else calib.load(a.calib))
+    print("camera calibration:", sweep.CALIB["path"] if sweep.CALIB else "none")
     intro = open(a.intro, encoding="utf-8").read() if a.intro else ""
     flt = ({"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
            if a.reject_blur is not None or a.mask_reflections else None)
