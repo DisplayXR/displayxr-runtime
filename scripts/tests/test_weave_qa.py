@@ -1240,6 +1240,43 @@ class CameraCalibration(unittest.TestCase):
             self.assertAlmostEqual(res[lens]["K"][0][2], K[0, 2], delta=3)
         self.assertAlmostEqual(res["baseline_mm"], 63.0, delta=0.3)
         self.assertEqual(res["problems"], [])
+        self.assertLess(res["pair"]["baseline_sd_mm"], 0.3)
+        self.assertLess(abs(res["pair"]["depth_disagree_pct"]), 0.5)
+        self.assertGreater(res["coverage"]["x_pct"], 0)
+
+    @staticmethod
+    def _judged(stereo_rms=0.5, sd=0.5, dz=2.0, cover=(60.0, 40.0)):
+        import calib
+        lens = {"rms_px": 0.35, "views": 40, "K": [[2400, 0, 1920], [0, 2400, 1080], [0, 0, 1]], "focal_px": 2400}
+        res = {"L": dict(lens), "R": dict(lens), "baseline_mm": 64.3, "stereo": {"rms_px": stereo_rms},
+               "pair": {"baseline_sd_mm": sd, "depth_disagree_pct": dz},
+               "coverage": {"x_pct": cover[0], "y_pct": cover[1], "distance_mm": [320, 480]}}
+        return calib.judge(res), res
+
+    def test_a_poor_stereo_fit_alone_warns_but_saves(self):
+        """The real SpatialLabs Eyes recording of 12-07: per-lens fits 0.35 px and a lens spacing of
+        64.3 +/- 0.5 mm view to view, but a 4 px stereo fit. A run never uses the stereo fit (each lens
+        is placed against the panel by itself), so that must not throw the calibration away."""
+        (verdict, probs), res = self._judged(stereo_rms=4.0, cover=(30.0, 15.0))
+        self.assertEqual(probs, [])
+        self.assertTrue(verdict.startswith("good"))
+        self.assertIn("stereo fit error 4.0 px", verdict)
+        self.assertIn("near the middle of the picture", verdict)
+        self.assertEqual(len(res["warnings"]), 2)
+
+    def test_lenses_placed_inconsistently_is_a_problem(self):
+        (verdict, probs), _ = self._judged(sd=3.0)
+        self.assertTrue(verdict.startswith("NOT GOOD"))
+        self.assertIn("varies 3.0 mm", probs[0])
+
+    def test_lenses_disagreeing_on_distance_is_a_problem(self):
+        (verdict, probs), _ = self._judged(dz=-6.0)
+        self.assertIn("disagree on distance by -6.0 %", probs[0])
+
+    def test_good_coverage_has_no_warning(self):
+        (verdict, probs), res = self._judged()
+        self.assertEqual((probs, res["warnings"]), ([], []))
+        self.assertNotIn("WARNING", verdict)
 
     def test_only_held_still_frames_are_used(self):
         import calib
@@ -1553,6 +1590,35 @@ class SimulatedCamera(unittest.TestCase):
         tr = sim.truth(sim.scenario("lag", seconds=20.0))
         self.assertLessEqual(float(np.max(tr["leak_pct"])), 2.5 + 60.0 + 1e-9)
         self.assertGreater(float(np.max(tr["leak_pct"])), 10.0)              # still shows on the moves
+
+    def test_follows_face_truth_grows_away_from_the_face(self):
+        import numpy as np
+        import sim
+        tr = sim.truth(sim.scenario("follows-face", seconds=12.0))
+        x, leak = np.asarray(tr["x"]), np.asarray(tr["leak_pct"])
+        self.assertLess(float(np.max(leak[np.abs(x) < 5])), 4.0)             # at the face: clean
+        self.assertGreater(float(np.min(leak[np.abs(x) > 100])), 30.0)       # far from it: bad
+
+    def test_sim_switch_keeps_the_tracker_switch(self):
+        import weave_qa
+        a = weave_qa.parse_args(["--sim", "good", "--sweep", "16", "--sim-switch", "--out", tempfile.mkdtemp()])
+        import sim
+        orig = sim.render_for_run
+        sim.render_for_run = lambda *args, **kw: "video.mp4"
+        try:
+            weave_qa.apply_sim(a, a.out, 16, lambda *_: None)
+        finally:
+            sim.render_for_run = orig
+            weave_qa.SILENT = False
+        self.assertFalse(a.no_switch)
+        b = weave_qa.parse_args(["--sim", "good", "--sweep", "16", "--out", tempfile.mkdtemp()])
+        sim.render_for_run = lambda *args, **kw: "video.mp4"
+        try:
+            weave_qa.apply_sim(b, b.out, 16, lambda *_: None)
+        finally:
+            sim.render_for_run = orig
+            weave_qa.SILENT = False
+        self.assertTrue(b.no_switch)
 
     def test_light_pair_takes_the_light_scenarios_and_asks_nothing(self):
         import weave_qa

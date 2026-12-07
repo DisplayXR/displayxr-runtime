@@ -90,14 +90,22 @@ Without a calibration, positions come from a focal length guessed from each reco
 the principal point assumed in the middle and no lens distortion; the SpatialLabs Eyes' lenses
 then read about 43 mm apart instead of about 63, and distances, heights and the guide's grid
 are off by the same factor. `--calibrate` shows a ChArUco board (a chessboard with markers) in
-both views, so the weave does not matter, and spoken cues give about a dozen poses (straight
-on, left, right, up, down, closer, further, rolled, the screen at the picture's edges). Hold
-the camera still for a second or two at each: only held-still frames are used. `calib.py`
-fits each lens's focal length, principal point and distortion, then the lenses' relative pose,
-which gives their real spacing. A good fit is saved to
+both views, so the weave does not matter, and spoken cues give 14 poses (straight on, left,
+right, up, down, closer, further, rolled, and the screen at each edge of the picture: left,
+right, top, bottom). Hold the camera still for a second or two at each: only held-still frames
+are used. `calib.py` fits each lens's focal length, principal point and distortion. A run places
+each lens against the panel by itself, so the spacing it checks is the one those per-view
+placements give: the calibration measures it the same way, view by view. A good fit is saved to
 `%LOCALAPPDATA%\DisplayXR\weave_qa\camera_calib.json` and every later sweep, live run and
 report uses it (`--calib FILE` for another file, `--no-calib` for the old estimate). A fit
-with problems (fit error over 1 px, too few views, a spacing outside 50-80 mm) is not saved.
+with problems is not saved: fit error over 1 px, too few views, a spacing outside 50-80 mm or
+varying more than 1.5 mm view to view, or lenses disagreeing on distance by more than 4 %.
+
+Two things warn without blocking. A stereo fit error over 1.5 px: the joint two-lens fit, which
+a run never uses. A real SpatialLabs Eyes recording (12-07) gave 4 px there while the per-view
+spacing held at 64.3 +/- 0.5 mm. And a screen that stayed near the middle of the picture (its
+centre moved over less than 35 % of the width or 25 % of the height), which leaves the focal
+length and distortion loosely pinned: record again with the screen right at each edge.
 
 Each report says which it used. With a calibration, the lens spacing measured during the run
 is checked against the calibrated one; a gap over 10 % means another camera or another panel
@@ -262,7 +270,13 @@ calibration board at the cued poses. `weave_qa.py --sim SCENARIO` plays it as th
 through the real pipeline: no app, no tracker switch, no sound. `--calibrate`, `--repeat`
 (each run its own camera noise, no wait), `--light-pair` (light-on, then light-off, no Enter)
 and `--save-baseline` / `--baseline` (kept apart, under `baselines\sim\`) all run on it.
-`sim.py check` compares what the run reported with the truth. `selftest` runs the list, checks
+`--sim-switch` keeps the real tracker switch around the simulated capture: the installed
+SR tracker goes to the camera alone for the run and back, which tests a new LeiaSR build's
+switching with no camera (`sim.py selftest tracker-switch` checks the status during the run,
+the return to faces, and that `sr_config.ini` is byte-identical afterwards). The
+`follows-face` scenario shows what a run reports when the tracker follows a face instead of
+the camera (crosstalk rising away from the face). `sim.py check` compares what the run
+reported with the truth. `selftest` runs the list, checks
 each run, and writes `selftest.html` (`sim_report.py`): per case the checks, the key numbers, the
 measured crosstalk against the truth, and a rendered frame.
 

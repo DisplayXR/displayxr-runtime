@@ -234,6 +234,8 @@ class StereoCameraTarget:
         self.timeout_s = timeout_s
         self.log = log
         self._originals = None                # the keys' values before the switch; None = not switched
+        self.independent = False              # the tracker has independent face / camera targets
+        self.status = None                    # the tracker's status once switched
 
     def _read_ini(self):
         try:
@@ -301,6 +303,7 @@ class StereoCameraTarget:
         except BaseException:
             self.__exit__(None, None, None)
             raise
+        self.status = st
         self.log(f"tracker follows the stereo camera only ({st.get('algorithm')}"
                  + (", faces off" if self.independent else "") + ") until "
                  f"{time.strftime('%H:%M:%S', time.localtime(until))}")

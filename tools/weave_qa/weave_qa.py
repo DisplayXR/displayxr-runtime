@@ -160,12 +160,15 @@ def apply_sim(a, out, seconds, log):
         return None
     import sim
     SILENT = True
-    a.no_switch, a.no_speak = True, True
+    # --sim-switch: still switch the installed tracker around the simulated capture (tests the
+    # run's tracker path, e.g. a new LeiaSR build, without a camera); its pixels do not matter here
+    a.no_switch, a.no_speak = not getattr(a, "sim_switch", False), True
     a.app_start_s = 0.0
     a.settle_s = min(a.settle_s or 0.5, 0.5)
     a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
                                   seed=getattr(a, "sim_seed", None))
-    log(f"SIMULATED camera: {a.camera} (no app, no tracker switch, no positioner)")
+    log(f"SIMULATED camera: {a.camera} (no app, no positioner, "
+        + ("the installed tracker IS switched: --sim-switch)" if not a.no_switch else "no tracker switch)"))
     return a.camera
 
 
@@ -496,6 +499,7 @@ def run(a, log=print):
             t = StereoCameraTarget(minutes=a.minutes, log=log, device=getattr(a, "sr_device", None))
             t.__enter__()                # restores the file itself if the switch fails
             tracker = t
+            report["tracker_switch"] = {"independent": t.independent, "status": t.status, "dir": t.dir}
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
         log(f"target: {target_label} ({os.path.basename(app_path)})")
         app = (SimApp() if sim_video else launch_app(app_path, patterns, a.runtime_json, period, log, target_env))
@@ -612,6 +616,9 @@ def parse_args(argv=None):
     ap.add_argument("--ffmpeg", help="ffmpeg.exe (default: WEAVE_QA_FFMPEG or PATH)")
     ap.add_argument("--camera", default="SpatialLabs Eyes",
                     help="DirectShow name of the stereo camera, or a side-by-side MJPEG video to play in its place")
+    ap.add_argument("--sim-switch", action="store_true",
+                    help="with --sim: still switch the installed SR tracker to the camera for the run and back "
+                         "(tests the tracker path, e.g. a new LeiaSR build, with no camera)")
     ap.add_argument("--sim", metavar="SCENARIO|VIDEO",
                     help="no hardware: a simulated camera (sim.py list) or a video it rendered; no app, no tracker "
                          "switch, and the run's report.json records the truth to check against (sim.py check)")

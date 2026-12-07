@@ -53,6 +53,9 @@ MIN_CORNERS = 20                      # per lens per frame
 STILL_PX = 2.5                        # corners moved less than this since the frame 2 before = held still
 MAX_VIEWS = 40
 EXPECTED_BASELINE_MM = (50.0, 80.0)   # a stereo camera for eyes; outside this the fit is suspect
+BASELINE_SD_MM = 1.5                  # view-to-view spread of the lens spacing a run would measure
+DEPTH_DISAGREE_PCT = 4.0              # lens-to-lens scale disagreement (x positions scale with it)
+COVER_X_PCT, COVER_Y_PCT = 35.0, 25.0 # board-centre travel across the picture, for the coverage warning
 
 # Spoken cues while recording: where to hold the camera (all aimed at the screen's centre).
 # The edge poses put the board near the picture's edges, which is what pins the distortion.
@@ -66,11 +69,19 @@ POSES = [
     "Further, about 60 centimetres. Hold.",
     "Roll the camera a little clockwise. Hold.",
     "Roll it a little anticlockwise. Hold.",
-    "Turn the camera so the screen sits in the left of the picture. Hold.",
-    "Now so the screen sits in the right of the picture. Hold.",
+    "Turn the camera so the screen sits at the left edge of the picture, still all in view. Hold.",
+    "Now at the right edge of the picture. Hold.",
+    "Tilt the camera so the screen sits at the top edge of the picture. Hold.",
+    "Now at the bottom edge. Hold.",
     "Back to straight in front. Hold.",
 ]
 POSE_S = 4.0
+# The POSES as a simulated camera holds them: (camera centre mm, roll deg, aim point on the panel mm).
+SIM_POSES = [((0, 0, -450), 0, (0, 0)), ((-150, 0, -430), 0, (0, 0)), ((150, 0, -430), 0, (0, 0)),
+             ((0, -130, -430), 0, (0, 0)), ((0, 130, -430), 0, (0, 0)), ((0, 0, -350), 0, (0, 0)),
+             ((0, 0, -600), 0, (0, 0)), ((0, 0, -450), 12, (0, 0)), ((0, 0, -450), -12, (0, 0)),
+             ((-40, 0, -470), 0, (165, 0)), ((40, 0, -470), 0, (-165, 0)), ((60, -60, -500), 6, (-60, 40)),
+             ((0, 20, -470), 0, (0, -75)), ((0, -20, -470), 0, (0, 75))]
 
 
 # ------------------------------------------------------------------ board
@@ -221,6 +232,11 @@ def calibrate_dets(dets, panel_mm=PANEL_MM, log=print):
     srms, _, _, _, _, Rlr, Tlr, _, _ = cv2.stereoCalibrate(op, ipl, ipr, L["K"], L["dist"], R["K"], R["dist"], size,
                                                            flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)
     baseline = float(np.linalg.norm(Tlr))
+    pair = _pair_check(op, ipl, ipr, L, R)
+    cen = np.array([p.reshape(-1, 2).mean(0) for p in ipl])
+    res["coverage"] = {"x_pct": round(100 * float(np.ptp(cen[:, 0])) / size[0], 1),
+                       "y_pct": round(100 * float(np.ptp(cen[:, 1])) / size[1], 1),
+                       "distance_mm": [round(min(pair["z_mm"])), round(max(pair["z_mm"]))]}
     for lens in "LR":
         c = lenses[lens]
         res[lens] = {"K": np.round(c["K"], 4).tolist(), "dist": np.round(c["dist"].ravel(), 6).tolist(),
@@ -228,9 +244,34 @@ def calibrate_dets(dets, panel_mm=PANEL_MM, log=print):
                      "focal_px": round(float((c["K"][0, 0] + c["K"][1, 1]) / 2), 1)}
     res["stereo"] = {"R": np.round(Rlr, 6).tolist(), "T_mm": np.round(Tlr.ravel(), 3).tolist(),
                      "rms_px": round(float(srms), 3), "views": len(op)}
-    res["baseline_mm"] = round(baseline, 2)
+    res["pair"] = {k: v for k, v in pair.items() if k != "z_mm"}
+    # What a run uses: each lens placed against the panel by itself, so the spacing to check is the
+    # one those per-view placements give (the stereo fit's T is kept above for reference).
+    res["baseline_mm"] = pair["baseline_mm"]
+    res["stereo_baseline_mm"] = round(baseline, 2)
     res["verdict"], res["problems"] = judge(res)
     return res
+
+
+def _pair_check(op, ipl, ipr, L, R):
+    """Each lens placed against the board on its own, per view, as a run places them (sweep.py):
+    the spacing and the distance disagreement those placements give, and how steady they are."""
+    base, dz, z = [], [], []
+    for o, pl, pr in zip(op, ipl, ipr):
+        poses = []
+        for p, c in ((pl, L), (pr, R)):
+            _, rv, tv = cv2.solvePnP(o, p, c["K"], c["dist"], flags=cv2.SOLVEPNP_IPPE)
+            _, rv, tv = cv2.solvePnP(o, p, c["K"], c["dist"], rv, tv, True)
+            poses.append((cv2.Rodrigues(rv)[0], tv.reshape(3)))
+        (RL, tL), (RR, tR) = poses
+        r_in_l = RL @ (-RR.T @ tR) + tL                    # right lens centre, in the left lens's frame
+        base.append(float(np.linalg.norm(r_in_l)))
+        z.append(float(np.linalg.norm(tL)))
+        # The lenses sit side by side, so a front-back offset between them is the two fits
+        # disagreeing on scale (focal length), which shows as the same % of every distance.
+        dz.append(100.0 * float(r_in_l[2]) / z[-1])
+    return {"baseline_mm": round(float(np.median(base)), 2), "baseline_sd_mm": round(float(np.std(base)), 2),
+            "depth_disagree_pct": round(float(np.median(dz)), 2), "views": len(base), "z_mm": z}
 
 
 def judge(res):
@@ -244,15 +285,32 @@ def judge(res):
         fx, fy = res[lens]["K"][0][0], res[lens]["K"][1][1]
         if abs(fx - fy) / max(fx, fy) > 0.05:
             probs.append(f"{lens} lens: focal x {fx:.0f} vs y {fy:.0f} px differ > 5 % (wrong --squeeze?)")
-    if res["stereo"]["rms_px"] > 1.5:
-        probs.append(f"stereo fit error {res['stereo']['rms_px']} px (> 1.5 px)")
     lo, hi = EXPECTED_BASELINE_MM
     if not lo <= res["baseline_mm"] <= hi:
         probs.append(f"lens spacing {res['baseline_mm']} mm is outside {lo:.0f}-{hi:.0f} mm")
+    pair = res.get("pair") or {}
+    if pair.get("baseline_sd_mm", 0) > BASELINE_SD_MM:
+        probs.append(f"lens spacing varies {pair['baseline_sd_mm']} mm view to view (> {BASELINE_SD_MM} mm): "
+                     "the lenses are placed inconsistently")
+    if abs(pair.get("depth_disagree_pct", 0)) > DEPTH_DISAGREE_PCT:
+        probs.append(f"the lenses disagree on distance by {pair['depth_disagree_pct']} % "
+                     f"(> {DEPTH_DISAGREE_PCT:.0f} %): their focal lengths are not pinned")
+    # Not blockers: a run never uses the stereo fit (each lens is placed against the panel by
+    # itself), and coverage only explains a failure above. Both are reported so a bad fit has a cause.
+    warns = []
+    if res["stereo"]["rms_px"] > 1.5:
+        warns.append(f"stereo fit error {res['stereo']['rms_px']} px (a run does not use it)")
+    cov = res.get("coverage")
+    if cov and (cov["x_pct"] < COVER_X_PCT or cov["y_pct"] < COVER_Y_PCT):
+        warns.append(f"the screen stayed near the middle of the picture (moved over {cov['x_pct']:.0f} % of its "
+                     f"width, {cov['y_pct']:.0f} % of its height): next time put it near each edge")
+    res["warnings"] = warns
+    tail = ("; WARNING: " + "; ".join(warns)) if warns else ""
     if probs:
-        return "NOT GOOD: " + "; ".join(probs), probs
+        return "NOT GOOD: " + "; ".join(probs) + tail, probs
     return (f"good: focal L {res['L']['focal_px']:.0f} / R {res['R']['focal_px']:.0f} px, lens spacing "
-            f"{res['baseline_mm']:.1f} mm, fit error L {res['L']['rms_px']} / R {res['R']['rms_px']} px"), []
+            f"{res['baseline_mm']:.1f} +/- {pair.get('baseline_sd_mm', 0):.1f} mm, fit error L {res['L']['rms_px']} / "
+            f"R {res['R']['rms_px']} px" + tail), []
 
 
 def calibrate_dir(d, panel_mm=PANEL_MM, squeeze=SQUEEZE, log=print, workers=8):
@@ -348,10 +406,7 @@ def simulate(out_dir, f=2400.0, baseline_mm=63.0, size=(1920, 2160), squeeze=SQU
     D = np.array(dist, np.float64)
     view = eye_image()
     mm_per_px = PANEL_MM[0] / gp.W
-    poses = [((0, 0, -450), 0, (0, 0)), ((-150, 0, -430), 0, (0, 0)), ((150, 0, -430), 0, (0, 0)),
-             ((0, -130, -430), 0, (0, 0)), ((0, 130, -430), 0, (0, 0)), ((0, 0, -350), 0, (0, 0)),
-             ((0, 0, -600), 0, (0, 0)), ((0, 0, -450), 12, (0, 0)), ((0, 0, -450), -12, (0, 0)),
-             ((-40, 0, -470), 0, (110, 0)), ((40, 0, -470), 0, (-110, 0)), ((60, -60, -500), 6, (-60, 40))]
+    poses = SIM_POSES
     n = 0
     for C, roll, aim in poses:
         C = np.array(C, np.float64)

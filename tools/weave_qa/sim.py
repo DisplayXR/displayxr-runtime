@@ -61,6 +61,10 @@ SCENARIOS = {
             "path": {"kind": "steps", "x": [-150.0, 150.0], "y": 40.0, "z": 500.0},
             "lag_ms": 100.0, "per_mm2_pct": 0.05,
             "expect": {"worst_min": 6.0}},
+    "follows-face": {"about": "the tracker follows the operator's face (x 0) instead of the camera: what a run "
+                              "shows if faces stay on",
+                     "aim_x": 0.0, "per_mm2_pct": 0.05,
+                     "expect": {"passed": False, "worst_min": 30.0, "worst_abs_x_min": 60.0}},
     "flat": {"about": "SR falls back to 2D from 8 to 14 s", "flat": [[8.0, 14.0]],
              "expect": {"passed": False, "same_view": True}},
     "swapped": {"about": "the eyes are swapped all the time", "swap": True,
@@ -71,7 +75,7 @@ SCENARIOS = {
     "still": {"about": "the camera held at one place (for fixed-position runs)",
               "path": {"kind": "still", "at": [0.0, 40.0, 550.0]}, "seconds": 12.0,
               "expect": {"passed": True, "worst_max": 8.0}},
-    "calib": {"about": "the calibration board at the 12 cued poses (for --calibrate)",
+    "calib": {"about": "the calibration board at the cued poses (for --calibrate)",
               "path": {"kind": "calib"}, "expect": {"calibration": True}},
 }
 
@@ -130,7 +134,10 @@ def truth(s):
     p = s["path"]
     y = np.full(n, float(p.get("y", p.get("at", [0, 40, 550])[1])))
     z = np.full(n, float(p.get("z", p.get("at", [0, 40, 550])[2])))
-    tracked = np.interp(t - s["lag_ms"] / 1000.0, t, x, left=x[0])
+    if s.get("aim_x") is not None:               # the weave aims at one fixed place (a face), not the camera
+        tracked = np.full(n, float(s["aim_x"]))
+    else:
+        tracked = np.interp(t - s["lag_ms"] / 1000.0, t, x, left=x[0])
     err = x - tracked
     # quadratic for small aim errors, saturating: the other view can at most take over half the light
     cap = 60.0
@@ -178,10 +185,7 @@ def _calib_jpegs(s):
     D = np.array([-0.08, 0.05, 0.0005, -0.0004, 0.0])
     view = calib.eye_image()
     mm_per_px = calib.PANEL_MM[0] / gp.W
-    poses = [((0, 0, -450), 0, (0, 0)), ((-150, 0, -430), 0, (0, 0)), ((150, 0, -430), 0, (0, 0)),
-             ((0, -130, -430), 0, (0, 0)), ((0, 130, -430), 0, (0, 0)), ((0, 0, -350), 0, (0, 0)),
-             ((0, 0, -600), 0, (0, 0)), ((0, 0, -450), 12, (0, 0)), ((0, 0, -450), -12, (0, 0)),
-             ((-40, 0, -470), 0, (110, 0)), ((40, 0, -470), 0, (-110, 0)), ((60, -60, -500), 6, (-60, 40))]
+    poses = calib.SIM_POSES
     per = max(2, int(s["seconds"] / len(poses) * s["fps"]))
     out = []
     for C, roll, aim in poses:
@@ -256,7 +260,11 @@ def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None):
     if spec not in SCENARIOS:
         raise ValueError(f"--sim: {spec!r} is neither a video nor a scenario ({', '.join(SCENARIOS)})")
     s = scenario(spec, seed=seed)
-    if s["path"]["kind"] != "calib":
+    if s["path"]["kind"] == "calib":
+        # every cued pose inside the recording: a longer video loses its last poses (the top and
+        # bottom edges, which pin the vertical) off the end of a shorter --calibrate
+        s["seconds"] = float(seconds)
+    else:
         s["seconds"] = max(s["seconds"], float(seconds) + 2.0)
     return render(s, os.path.join(out_dir, "sim", spec + ".mp4"), ffmpeg=ffmpeg, log=log)
 
@@ -295,6 +303,10 @@ def check(run_dir):
         sep = cal.get("baseline_mm")
         add("calibration", sep is not None and abs(sep - tr["scenario"]["baseline_mm"]) < 3,
             f"lens spacing {sep} mm (true {tr['scenario']['baseline_mm']})")
+        # the cued poses, held as cued, must cover the picture and place the lenses consistently
+        add("calibration warnings", "warnings" in cal and not cal["warnings"],
+            "; ".join(cal.get("warnings") or []) or
+            f"none (coverage {cal.get('coverage')}, spacing +/- {(cal.get('pair') or {}).get('baseline_sd_mm')} mm)")
         t = tr.get("calibration") or {}
         for lens in "LR":
             m = cal.get(lens) or {}
@@ -327,6 +339,9 @@ def check(run_dir):
         if "worst_min" in exp:
             add("worst crosstalk", worst >= exp["worst_min"], f"{worst:.1f} % (at least {exp['worst_min']}; "
                 f"true peak {true_max:.1f} %)")
+        if "worst_abs_x_min" in exp and w.get("camera_mm"):
+            add("worst away from the face", abs(w["camera_mm"][0]) >= exp["worst_abs_x_min"],
+                f"x {w['camera_mm'][0]:+.0f} mm (the face at x 0)")
         if "worst_x_min" in exp and w.get("camera_mm"):
             add("where it is worst", w["camera_mm"][0] >= exp["worst_x_min"], f"x {w['camera_mm'][0]:+.0f} mm")
         if "same_view" in exp:
@@ -379,6 +394,8 @@ FEATURES = {
     "repeat": "--repeat 3 on good: each run its own camera noise, the series REPEATABLE",
     "light-pair": "--light-pair: light-on then light-off; the light change seen, the correction closer to OFF",
     "baseline": "--save-baseline from good; good again = NO REGRESSION, bad-right = WORSE",
+    "tracker-switch": "--sim good --sim-switch: the installed SR tracker really switched to the camera alone "
+                      "(LeiaSR independent targets: faces off) for the run, then back, settings file untouched",
 }
 
 
@@ -415,6 +432,36 @@ def _feature(name, root, mode, ffmpeg):
             er, ec = m["on_raw_minus_ref"], m["on_corrected_minus_ref"]
             res.append((f"{lens} correction", er is not None and ec is not None and abs(ec) < abs(er),
                         f"raw ON - OFF {er:+.2f} pp, corrected ON - OFF {ec:+.2f} pp; {m['verdict']}"))
+    elif name == "tracker-switch":
+        import leiasr_target as lt
+        try:
+            d = lt.pick_config_dir()
+        except lt.TargetError as e:
+            return [("live SR tracker", False, f"none on this machine: {e}")]
+        ini = os.path.join(d, "sr_config.ini")
+
+        def read():
+            return open(ini, encoding="utf-8").read() if os.path.isfile(ini) else ""
+        before, st0 = read(), lt.read_status(d) or {}
+        a, w = _wqa(["--sim", "good", "--sim-switch", "--out", out, "--no-report"] + mode, ffmpeg)
+        code = w.main_exit_code(a, w.pick_runner(a))
+        rp = os.path.join(out, "report.json")
+        rep = json.load(open(rp)) if os.path.isfile(rp) else {}
+        sw = rep.get("tracker_switch") or {}
+        st = sw.get("status") or {}
+        after = lt.read_status(d) or {}
+        res.append(("run", code == 0, f"exit {code} ({'PASSED' if code == 0 else 'not passed'})"))
+        res.append(("tracker build", True, f"{tracker_version()} (before the run: target={st0.get('target')})"))
+        res.append(("independent targets", bool(sw.get("independent")),
+                    "status has face= / stereo_camera=" if sw.get("independent") else "a #948-only tracker"))
+        res.append(("camera alone during the run",
+                    (st.get("target"), st.get("face"), st.get("stereo_camera")) == ("stereo_camera", "off", "on"),
+                    f"target={st.get('target')} face={st.get('face')} stereo_camera={st.get('stereo_camera')} "
+                    f"algorithm={st.get('algorithm')}"))
+        res.append(("back after the run", after.get("target") == st0.get("target"),
+                    f"target={after.get('target')} (was {st0.get('target')})"))
+        res.append(("settings file untouched", read() == before, "byte-identical" if read() == before else "CHANGED"))
+        res += [(f"sim {n}", ok, t) for n, ok, t in check(out)]
     elif name == "baseline":
         tag = "selftest-" + time.strftime("%H%M%S")
         steps = [("save from good", "good", ["--save-baseline", tag], 0, None),
@@ -433,6 +480,26 @@ def _feature(name, root, mode, ffmpeg):
             res.append((label, code == want and (verdict is None or got == verdict),
                         f"exit {code} (want {want})" + (f", page says {got} (want {verdict})" if verdict else "")))
     return res
+
+
+def tracker_version():
+    """The installed LeiaSR Tracker's version (best effort)."""
+    try:
+        import winreg
+        root = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+        # the registry view must be named: a plain open did not list the tracker's key here
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root, 0, winreg.KEY_READ | view) as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    try:
+                        with winreg.OpenKey(k, winreg.EnumKey(k, i)) as sk:
+                            if winreg.QueryValueEx(sk, "DisplayName")[0] == "LeiaSR Tracker":
+                                return "LeiaSR Tracker " + winreg.QueryValueEx(sk, "DisplayVersion")[0]
+                    except OSError:
+                        continue
+    except Exception:  # noqa: BLE001
+        pass
+    return "LeiaSR Tracker (version unknown)"
 
 
 def selftest(names=None, live=False, out_root=None, ffmpeg=None):
