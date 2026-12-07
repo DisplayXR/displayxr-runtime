@@ -44,9 +44,18 @@ policy.*
 | `HAND_TRACKING` (2) | `XR_EXT_hand_tracking` joint data (unobstructed + conforming, L/R) | whether `XR_EXT_hand_tracking` exists at all is a per-system build-time fact and is not affected |
 | `GAMEPAD` (3) | `/user/gamepad` | |
 
-The **head pose** and the **navigation (rig) role** are shared by every app on
-a display (the rig composer feeds the display processor's pose source) and are
-never selected here.
+The **head pose** and the **navigation (rig) role** are never selected here.
+They come from the **rig composer**, and there is one per runtime process: the
+system builder (`target_builder_sim_display.c`, which creates the head device
+through whichever display plug-in is active) creates it once and binds it as
+the head device's pose source through the plug-in's `set_pose_source` hook.
+So the rig is shared per process, not per
+display:
+
+- every client of one `displayxr-service` (IPC apps, apps under a workspace
+  controller) shares the service's single rig;
+- an in-process app has its own composer, so its rig is independent of the
+  service's and of any other in-process app's.
 
 ## 3. Precedence
 
