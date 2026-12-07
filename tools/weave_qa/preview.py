@@ -301,6 +301,8 @@ def main():
     ap.add_argument("--camera", default="SpatialLabs Eyes")
     ap.add_argument("--serial", default=None, help="tracker device serial (default: the only one)")
     ap.add_argument("--minutes", type=float, default=5.0, help="stop after this long")
+    ap.add_argument("--sr-device", metavar="SERIAL", help="which SR device to switch when there are several "
+                    "(its folder name under %%ProgramData%%/Simulated Reality/Devices)")
     a = ap.parse_args()
 
     serial = a.serial
@@ -352,7 +354,7 @@ def main():
 
     app = None
     t0 = time.time()
-    with StereoCameraTarget(minutes=a.minutes + 1, log=print):
+    with StereoCameraTarget(minutes=a.minutes + 1, log=print, device=getattr(a, "sr_device", None)):
         try:
             env = dict(os.environ, DISPLAYXR_WEAVE_PATTERN=";".join(patterns),
                        DISPLAYXR_WEAVE_PATTERN_PERIOD_MS="250")   # as --sweep / --live

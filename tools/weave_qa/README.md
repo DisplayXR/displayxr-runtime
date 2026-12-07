@@ -27,8 +27,11 @@ per position and an overall `report.json`.
 2. `leiasr_target.py` sets `[Service] tracking_target = stereo_camera` with a
    `tracking_target_until` deadline in the device's `config\sr_config.ini`, then waits
    until `config\tracking_target.status` says the tracker has switched. At the end, even
-   after an error, it puts the file back as it was. If this process dies, the tracker goes
-   back to faces by itself at the deadline.
+   after an error, it puts those two keys back as they were (or removes them) and leaves
+   anything else changed during the run alone. If this process dies, the tracker goes
+   back to faces by itself at the deadline. A status file whose `pid` is not a running
+   `SREyeTracker.exe` is left over from an older tracker and the run stops. With several SR
+   devices it uses the one whose tracker is live; if it cannot tell, pass `--sr-device SERIAL`.
 3. `cube_handle_d3d11_win` shows A and B in turn, full screen, one half per view
    (`DISPLAYXR_WEAVE_PATTERN`, `test_apps/common/weave_pattern_test.h`).
 4. For each camera position, `positioner.py` moves the camera, then the run waits for the

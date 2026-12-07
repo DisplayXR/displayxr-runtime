@@ -56,15 +56,15 @@ class ServiceKeys(unittest.TestCase):
 class FakeTracker(threading.Thread):
     """Answers ini edits the way SR Eye Tracker with LeiaSR#948 does."""
 
-    def __init__(self, config_dir, delay_s=0.2):
+    def __init__(self, config_dir, delay_s=0.2, pid=None):
         super().__init__(daemon=True)
-        self.dir, self.delay_s, self.stop = config_dir, delay_s, False
+        self.dir, self.delay_s, self.stop, self.pid = config_dir, delay_s, False, pid
         self.write("face")
 
     def write(self, target):
         with open(os.path.join(self.dir, "tracking_target.status"), "w") as f:
             f.write(f"target={target}\nalgorithm={'STEREOCAM' if target == 'stereo_camera' else 'MPO'}\n"
-                    f"since={time.time():.3f}\n")
+                    f"since={time.time():.3f}\n" + (f"pid={self.pid}\n" if self.pid is not None else ""))
 
     def run(self):
         last = None
@@ -160,6 +160,143 @@ class StereoCameraTarget(unittest.TestCase):
             self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), "changed by someone else\n")
         finally:
             tracker.stop = True
+
+
+class TrackerSwitchReview(unittest.TestCase):
+    """win/spatialeyes's additions on #2906: restore only our keys, refuse a stale status,
+    never guess between SR devices."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = os.path.join(self.tmp.name, "SER1", "config")
+        os.makedirs(self.dir)
+        self.ini = os.path.join(self.dir, "sr_config.ini")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, text):
+        with open(self.ini, "w") as f:
+            f.write(text)
+
+    def target(self, **kw):
+        return leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None,
+                                                alive=lambda pid: True, **kw)
+
+    def test_a_change_made_during_the_run_is_kept(self):
+        self.put("[Weaver]\npattern = 1\n[Service]\nallow_network_clients = off\n")
+        tracker = FakeTracker(self.dir, pid=1234)
+        tracker.start()
+        try:
+            with self.target():
+                text = read(self.ini).replace("pattern = 1", "pattern = 7")   # the Dashboard, mid-run
+                self.put(text + "[AntiCrosstalk]\nxfactor_dc = 0.05\n")
+            out = read(self.ini)
+            self.assertIn("pattern = 7", out)
+            self.assertIn("xfactor_dc = 0.05", out)
+            self.assertNotIn("tracking_target", out)
+            self.assertIn("allow_network_clients = off", out)
+        finally:
+            tracker.stop = True
+
+    def test_keys_that_were_set_before_go_back_to_their_values(self):
+        self.put("[Service]\ntracking_target = face\ntracking_target_until = 42\n[Weaver]\npattern = 1\n")
+        tracker = FakeTracker(self.dir, pid=1234)
+        tracker.start()
+        try:
+            with self.target():
+                self.assertIn("tracking_target = stereo_camera", read(self.ini))
+            out = read(self.ini)
+            self.assertEqual(leiasr_target.service_values(out),
+                             {"tracking_target": "face", "tracking_target_until": "42"})
+            self.assertIn("[Weaver]\npattern = 1", out)
+        finally:
+            tracker.stop = True
+
+    def test_a_status_left_by_a_dead_tracker_is_refused_without_writing(self):
+        original = "[Weaver]\npattern = 1\n"
+        self.put(original)
+        FakeTracker(self.dir, pid=999999)       # writes once; that pid is not a tracker
+        t = leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None, alive=lambda pid: False)
+        with self.assertRaises(leiasr_target.TargetError) as e:
+            with t:
+                self.fail("the body must not run")
+        self.assertIn("left over", str(e.exception))
+        self.assertIn("948", str(e.exception))
+        self.assertEqual(read(self.ini), original)
+
+    def test_a_status_without_a_pid_is_accepted(self):
+        FakeTracker(self.dir)
+        st, why = leiasr_target.live_status(self.dir, alive=lambda pid: False)
+        self.assertEqual(st["target"], "face")
+        self.assertIsNone(why)
+
+    def make_device(self, serial, pid):
+        d = os.path.join(self.tmp.name, serial, "config")
+        os.makedirs(d, exist_ok=True)
+        if pid is not None:
+            FakeTracker(d, pid=pid)
+        return d
+
+    def test_several_devices_pick_the_one_with_a_live_tracker(self):
+        dead = self.make_device("SER1", 1)
+        live = self.make_device("SER2", 2)
+        self.assertEqual(leiasr_target.pick_config_dir([dead, live], alive=lambda pid: pid == "2"), live)
+
+    def test_several_devices_and_no_way_to_tell_is_an_error(self):
+        a, b = self.make_device("SER1", 1), self.make_device("SER2", 2)
+        for alive in (lambda pid: True, lambda pid: False):
+            with self.assertRaises(leiasr_target.TargetError) as e:
+                leiasr_target.pick_config_dir([a, b], alive=alive)
+            self.assertIn("--sr-device", str(e.exception))
+
+    def test_sr_device_names_an_unknown_serial(self):
+        with self.assertRaises(leiasr_target.TargetError):
+            leiasr_target.StereoCameraTarget(device="NO-SUCH-SERIAL-0", log=lambda *_: None)
+
+    @unittest.skipUnless(os.name == "nt", "tasklist")
+    def test_tracker_alive_knows_this_process_is_not_the_tracker(self):
+        self.assertIs(leiasr_target.tracker_alive(os.getpid()), False)
+        self.assertIsNone(leiasr_target.tracker_alive("not a pid"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows share modes")
+    def test_the_status_can_be_deleted_while_we_read_it(self):
+        # LeiaSR#948 deletes the status file and renames the new one in; a read that holds the
+        # file without FILE_SHARE_DELETE made that delete fail (review on #2906).
+        FakeTracker(self.dir, pid=1)
+        path = os.path.join(self.dir, "tracking_target.status")
+        seen = {}
+        import ctypes
+        # Delete from inside the read: the first ReadFile call removes the file first.
+        orig = ctypes.WinDLL
+
+        class K:
+            def __init__(self, inner):
+                self.inner, self.first = inner, True
+
+            def __getattr__(self, name):
+                f = getattr(self.inner, name)
+                if name != "ReadFile":
+                    return f
+
+                def rf(*args):
+                    if self.first:
+                        self.first = False
+                        try:
+                            os.remove(path)
+                            seen["deleted"] = True
+                        except OSError as e:
+                            seen["deleted"] = e
+                    return f(*args)
+                return rf
+
+        ctypes.WinDLL = lambda *a, **kw: K(orig(*a, **kw))
+        try:
+            st = leiasr_target.read_status(self.dir)
+        finally:
+            ctypes.WinDLL = orig
+        self.assertIs(seen.get("deleted"), True)
+        self.assertEqual(st["target"], "face")
 
 
 class FakeGrbl:

@@ -215,7 +215,7 @@ def run(a, log=print):
         if a.home:
             pos.home()
         if not a.no_switch:
-            t = StereoCameraTarget(minutes=a.minutes, log=log)
+            t = StereoCameraTarget(minutes=a.minutes, log=log, device=getattr(a, "sr_device", None))
             t.__enter__()                # restores the file itself if the switch fails
             tracker = t
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
@@ -350,6 +350,8 @@ def main():
     ap.add_argument("--settle-s", type=float, help="wait after each move before capturing (4; 2 with --sweep)")
     ap.add_argument("--app-start-s", type=float)
     ap.add_argument("--minutes", type=float, default=10.0, help="tracking_target_until: fall back to faces after")
+    ap.add_argument("--sr-device", metavar="SERIAL", help="which SR device to switch when there are several "
+                    "(its folder name under %%ProgramData%%/Simulated Reality/Devices)")
     ap.add_argument("--max-crosstalk", type=float, default=15.0, help="fail above this, per lens (%%)")
     ap.add_argument("--no-switch", action="store_true", help="leave the tracker's target alone")
     ap.add_argument("--reject-blur", type=float, nargs="?", const=sweep.BLUR_MIN_SHARP, default=None,
