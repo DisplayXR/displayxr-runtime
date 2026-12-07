@@ -354,12 +354,12 @@ filetime_to_unix(FILETIME ft)
 	return (int64_t)(u.QuadPart / 10000000ULL) - 11644473600LL;
 }
 
-int
-cli_report_os_scan_logs(const char *dir, struct cli_report_log *logs, int n, int cap)
+static int
+scan_logs_pattern(const char *dir, const char *glob, struct cli_report_log *logs, int n, int cap)
 {
 	wchar_t pattern[MAX_PATH + 16];
 	char pat_u8[1100];
-	snprintf(pat_u8, sizeof(pat_u8), "%s\\*.log", dir);
+	snprintf(pat_u8, sizeof(pat_u8), "%s\\%s", dir, glob);
 	if (!to_w(pat_u8, pattern, MAX_PATH + 16)) {
 		return n;
 	}
@@ -390,6 +390,14 @@ cli_report_os_scan_logs(const char *dir, struct cli_report_log *logs, int n, int
 	} while (FindNextFileW(h, &fd));
 	FindClose(h);
 	return n;
+}
+
+int
+cli_report_os_scan_logs(const char *dir, struct cli_report_log *logs, int n, int cap)
+{
+	n = scan_logs_pattern(dir, "*.log", logs, n, cap);
+	// A satellite host's rotated stdout / stderr file does not end in .log (#2975).
+	return scan_logs_pattern(dir, "DisplayXR_*.stderr.log.1", logs, n, cap);
 }
 
 char *
@@ -616,6 +624,12 @@ cli_report_os_log_dirs(char dirs[][1024], int cap)
 		snprintf(dirs[n++], 1024, "%s/displayxr", state);
 	} else if (n < cap && home != NULL && home[0] != '\0') {
 		snprintf(dirs[n++], 1024, "%s/.local/state/displayxr", home);
+	}
+#else
+	// The satellite hosts' logs and stdout / stderr files (conv_host_log.c, service_spawn.c).
+	const char *home = getenv("HOME");
+	if (n < cap && home != NULL && home[0] == '/') {
+		snprintf(dirs[n++], 1024, "%s/Library/Logs/DisplayXR", home);
 	}
 #endif
 	// macOS: the service LaunchAgent writes /tmp/displayxr-service.{out,err}.log.
