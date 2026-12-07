@@ -800,8 +800,9 @@ why (no key delegated yet, no `.sig`, a `.sig` that does not verify); nothing fa
 
 The consequence: **a Linux asset is listed only once the signing provider has signed it.** A
 release made while the provider is unreachable has no `.sig`, and stays out of the catalog's
-Linux assets until it is signed and the catalog is generated again. `SIGNERS_LINUX` is empty
-today (no production key exists yet), so no Linux asset is listed; `scripts/sign_asset.py` is
+Linux assets until it is signed and the catalog is generated again. `SIGNERS_LINUX` holds the
+one production key (`ab667d39`; its private half is the signing provider's secret and exists
+nowhere else, release-signing.md "Linux: detached signatures"); `scripts/sign_asset.py` is
 the reference signer and verifier the provider step can call, and what the tests use with
 throwaway keys. `gen_catalog.py verify --assets DIR` checks every Linux asset found in `DIR`
 (with its `.sig`) as `dxr-get` does: size, sha256, and the signature under the key the asset
