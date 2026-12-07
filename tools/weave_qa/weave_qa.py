@@ -216,7 +216,9 @@ def run_calibrate(a, log=print):
     import threading
     import calib
     import guide
-    out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "calib_" + time.strftime("%Y%m%d_%H%M%S"))
+    # Absolute, as in run(): the app reads the board from its own folder as cwd.
+    out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), "weave_qa",
+                                                "calib_" + time.strftime("%Y%m%d_%H%M%S")))
     os.makedirs(out, exist_ok=True)
     board = calib.write_board(os.path.join(out, "board.png"))
     app_path, target_label, target_env = resolve_app(a)
