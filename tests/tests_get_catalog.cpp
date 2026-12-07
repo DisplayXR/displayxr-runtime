@@ -3864,7 +3864,7 @@ TEST_CASE("licence text: only UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM, dec
 	}
 	SECTION("UTF-16 with its BOM: every character, not the first one or two a C string would keep")
 	{
-		const std::u16string t = u"FIXTURE TERMS Ü € \U0001F600 end\n";
+		const std::u16string t = u"FIXTURE TERMS \u00DC \u20AC \U0001F600 end\n";
 		for (bool le : {true, false}) {
 			Decoded d = decode(utf16(t, le));
 			CHECK(d.enc == (le ? DXR_TERMS_ENC_UTF16LE : DXR_TERMS_ENC_UTF16BE));
@@ -4017,7 +4017,7 @@ TEST_CASE("licence acceptance: the accepted text is kept, verified, locked to ad
 	(void)_snwprintf(root, MAX_PATH, L"%lsdxr-terms-test-%lu", tmp, (unsigned long)GetCurrentProcessId());
 	REQUIRE(CreateDirectoryW(root, NULL));
 	// FIXTURE text: UTF-16LE with its BOM, "FIXTURE LIZENZ Ü v1\n".
-	const std::string text = utf16(u"FIXTURE LIZENZ Ü v1\n", true);
+	const std::string text = utf16(u"FIXTURE LIZENZ \u00DC v1\n", true);
 	const char *sha = "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b";
 	wchar_t path[MAX_PATH];
 	char why[200] = {0};
