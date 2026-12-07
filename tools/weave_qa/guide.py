@@ -625,15 +625,17 @@ def screen_rect_primary():
 
 class Speaker:
     """Windows' built-in voice, in a background PowerShell; say() never blocks, a new cue cuts the last."""
+    # A line starting "!" is spoken to the end and answered with "done" on stdout (say_and_wait).
     PS = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
           "$s.Rate = 2; while ($null -ne ($l = [Console]::In.ReadLine())) { $s.SpeakAsyncCancelAll(); "
-          "[void]$s.SpeakAsync($l) }")
+          "if ($l.StartsWith('!')) { $s.Speak($l.Substring(1)); [Console]::Out.WriteLine('done'); "
+          "[Console]::Out.Flush() } else { [void]$s.SpeakAsync($l) } }")
 
     def __init__(self):
         self.p = None
         try:
             self.p = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", self.PS],
-                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
             self.p = None
@@ -645,6 +647,23 @@ class Speaker:
                 self.p.stdin.flush()
             except OSError:
                 pass
+
+    def say_and_wait(self, words, timeout_s=15.0):
+        """Speak words to the end (the voice loads first if it is cold). False on timeout."""
+        if not (self.p and self.p.poll() is None):
+            return False
+        import threading
+        got = threading.Event()
+
+        def read():
+            try:
+                if self.p.stdout.readline().strip() == "done":
+                    got.set()
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=read, daemon=True).start()
+        self.say("!" + words)
+        return got.wait(timeout_s)
 
     def close(self):
         if self.p:

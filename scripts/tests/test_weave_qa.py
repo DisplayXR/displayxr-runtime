@@ -611,13 +611,41 @@ class ReflectionFit(unittest.TestCase):
         recs = [{"xt": 2.0, "seg": streak}] * 7 + [{"xt": 2.0, "seg": clean}] * 3 + [{"xt": None, "seg": streak}]
         seen = sweep.reflection_seen(recs)
         self.assertEqual((seen["lens_frames"], seen["flagged"]), (10, 7))
-        rep = {"same_view_windows": 0, "swapped_windows": 0, "windows_used": 9, "reflection_seen": seen,
+        rep = {"same_view_windows": 0, "swapped_windows": 0, "windows_used": 12, "reflection_seen": seen,
+               "covered_x_mm": [-120.0, 120.0],
                "worst": {"L": 2.5, "R": 2.4, "camera_mm": [10.0, 0.0, 550.0]}, "median": {"L": 2.0, "R": 2.0}}
         ok, text = sweep.judge(rep, 15.0)
         self.assertTrue(ok)
         self.assertIn("--mask-reflections", text)
         rep["reflection_seen"] = sweep.reflection_seen(recs[7:])           # clean: no warning
         self.assertNotIn("WARNING", sweep.judge(rep, 15.0)[1])
+
+
+    def _rep(self, used, span, z=340.0):
+        return {"same_view_windows": 0, "swapped_windows": 0, "windows_used": used, "covered_x_mm": span,
+                "windows": [{"camera_mm": [span[0] if span else 0.0, 0.0, z]}],
+                "reflection_seen": {"lens_frames": 0, "flagged": 0, "share": 0.0},
+                "worst": {"L": 10.6, "R": 3.8, "camera_mm": [-37.0, 10.0, z]}, "median": {"L": 10.6, "R": 3.8}}
+
+    def test_one_readable_window_is_not_a_pass(self):
+        """12-07 real sweep 20261207_152548: 1 of 119 windows read in both lenses, at one x, and it
+        PASSED. A verdict needs a sweep behind it."""
+        import sweep
+        ok, text = sweep.judge(self._rep(1, [-37.2, -37.2]), 15.0)
+        self.assertFalse(ok)
+        self.assertIn("not enough of the sweep was readable: 1 windows", text)
+        self.assertIn("camera 340-340 mm from the screen", text)
+
+    def test_many_windows_at_one_place_is_not_a_pass(self):
+        import sweep
+        ok, text = sweep.judge(self._rep(30, [-20.0, 40.0]), 15.0)
+        self.assertFalse(ok)
+        self.assertIn("over 60 mm", text)
+
+    def test_enough_windows_over_enough_travel_passes(self):
+        import sweep
+        ok, text = sweep.judge(self._rep(10, [-60.0, 40.0], z=550.0), 15.0)
+        self.assertTrue(ok, text)
 
 
 @unittest.skipUnless(HAVE_CV, "the native math checks needs numpy and opencv-python")

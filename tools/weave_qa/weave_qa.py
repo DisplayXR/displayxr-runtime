@@ -184,21 +184,43 @@ def beep(times=1):
         print("", end="", flush=True)
 
 
-def pace(seconds, pass_s, stop):
-    """Direction cues during a sweep: a high beep = move right, a low beep = move left,
-    alternating every pass_s seconds."""
+def pace(seconds, pass_s, stop, spk=None):
+    """Direction cues during a sweep, every pass_s seconds, alternating: spoken ("right" /
+    "left", then "stop") with spk (a guide.Speaker, started and warmed up by the caller: a cold
+    voice takes seconds to load, and the first cue it misses is the "right" that starts the run),
+    or without one a high beep = right, a low beep = left."""
     if SILENT:
         return
-    try:
-        import winsound
-    except ImportError:
-        return
+    if spk is None:
+        try:
+            import winsound
+        except ImportError:
+            return
     t0, i = time.time(), 0
-    while not stop.is_set() and time.time() - t0 < seconds - 0.3:
-        winsound.Beep(1500 if i % 2 == 0 else 600, 180)
-        i += 1
-        end = t0 + seconds - 0.3
-        stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+    try:
+        while not stop.is_set() and time.time() - t0 < seconds - 0.3:
+            if spk:
+                spk.say("Right" if i % 2 == 0 else "Left")
+            else:
+                winsound.Beep(1500 if i % 2 == 0 else 600, 180)
+            i += 1
+            end = t0 + seconds - 0.3
+            stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+        if spk:
+            spk.say("Stop")
+            time.sleep(0.8)
+    finally:
+        pass
+
+
+def speak_until_heard(spk, words, timeout_s=15.0):
+    """Say words and return once the voice has finished them (so the next cue is not queued behind
+    a voice still loading, which cancels it). Falls back to a fixed wait without a done signal."""
+    if hasattr(spk, "say_and_wait"):
+        spk.say_and_wait(words, timeout_s)
+    else:
+        spk.say(words)
+        time.sleep(3.0)
 
 
 def filters_of(a):
@@ -212,19 +234,32 @@ def run_sweep(a, out, report, log, release):
     """Record while the camera is moved by hand, then analyse by time window.
     release() gives the panel and the tracker back as soon as the recording ends."""
     d = os.path.join(out, "sweep")
-    log(f"SWEEP: start at the left, about 50-60 cm from the screen. High beep = move right, low beep = "
-        f"move left ({a.pass_s:.0f} s a pass, {a.sweep:.0f} s). Two beeps = stop.")
-    time.sleep(a.settle_s)
+    cue = ("a voice says right / left, then stop" if not a.beep_cues else
+           "high beep = move right, low beep = move left, two beeps = stop")
+    log(f"SWEEP: start at the left, about 50-60 cm from the screen; {cue} ({a.pass_s:.0f} s a pass, "
+        f"{a.sweep:.0f} s).")
+    spk = None
+    if not a.beep_cues and not SILENT:
+        import guide
+        spk = guide.Speaker()                 # loads while the panel settles
+        if not spk.p:
+            spk = None
+    t_settle = time.time()
+    if spk:
+        speak_until_heard(spk, "Hold still at the left.")
+    time.sleep(max(0.0, a.settle_s - (time.time() - t_settle)))
     log("RECORDING")
     import threading
     stop = threading.Event()
-    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop), daemon=True)
+    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop, spk), daemon=True)
     cues.start()
     try:
         n = capture.capture(d, a.sweep, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
     finally:
         stop.set()
         cues.join(2)
+        if spk:
+            spk.close()
     time.sleep(0.2)
     beep(2)
     release()
@@ -641,7 +676,9 @@ def parse_args(argv=None):
                     help="--live: analyse every Nth camera frame live (default 1, every frame; 2 measured worse: tracking across "
                          "the gap fails more often); every frame is still saved")
     ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
-    ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
+    ap.add_argument("--beep-cues", action="store_true",
+                    help="sweep: beeps (high = right, low = left) instead of the spoken right / left")
+    ap.add_argument("--pass-s", type=float, default=4.0, help="sweep: seconds per left-right pass (the spoken or beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
     ap.add_argument("--panel-mm", default="344.2x193.6", help="panel width x height (mm), for camera positions")
     ap.add_argument("--settle-s", type=float, help="wait after each move before capturing (4; 2 with --sweep)")

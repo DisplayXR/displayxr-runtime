@@ -236,6 +236,8 @@ REFLECT_WARN = 0.40       # without --mask-reflections: warn when this share of 
                           # reflection. Dec 7, 14 recorded sweeps: clean runs 0 % (the CPU analysis;
                           # at most 18 % noted Dec 3), three with room light on the glass 64-70 %,
                           # the simulated light-on run 100 %.
+MIN_WINDOWS = 10          # readable windows (both lenses) a sweep verdict needs
+MIN_SPAN_MM = 100.0       # and the side-to-side travel they must cover
 
 
 def _seg_xt(r, skip=None):
@@ -557,6 +559,15 @@ def judge(rep, max_crosstalk):
                        f"windows; the tracker probably lost the camera{ys}")
     if rep["swapped_windows"]:
         return False, f"eyes swapped in {rep['swapped_windows']} of {rep['windows_used']} windows"
+    # A verdict needs a sweep behind it: one readable window passed a 30 s run on 12-07.
+    span = rep.get("covered_x_mm")
+    width = (span[1] - span[0]) if span else 0.0
+    if rep["windows_used"] < MIN_WINDOWS or width < MIN_SPAN_MM:
+        cams = [w["camera_mm"] for w in rep.get("windows", []) if w.get("camera_mm")]
+        dist = (f"; camera {min(c[2] for c in cams):.0f}-{max(c[2] for c in cams):.0f} mm from the screen "
+                f"(hold it 500-600 mm away, move slowly)") if cams else ""
+        return False, (f"not enough of the sweep was readable: {rep['windows_used']} windows with both lenses "
+                       f"over {width:.0f} mm (need {MIN_WINDOWS} over {MIN_SPAN_MM:.0f} mm){dist}")
     w = rep["worst"]
     worst = max(w["L"], w["R"])
     where = f" at x {w['camera_mm'][0]:+.0f} mm" if w["camera_mm"] else ""
