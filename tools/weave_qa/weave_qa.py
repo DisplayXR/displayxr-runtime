@@ -274,6 +274,46 @@ def run_calibrate(a, log=print):
     return True
 
 
+def run_repeat(a, log=print):
+    """--repeat N: the same sweep (or live run) N times into one series folder, then series.py's
+    repeatability page. -> the series summary."""
+    import copy
+    import series
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "series_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    spk = None
+    if not a.no_speak:
+        import guide
+        spk = guide.Speaker()
+    runs = []
+    try:
+        for k in range(1, a.repeat + 1):
+            words = (f"Run {k} of {a.repeat}. Same distance as before. Starting in {a.repeat_gap:.0f} seconds."
+                     if k > 1 else f"Run 1 of {a.repeat}. Starting.")
+            log(f"=== {words}")
+            if spk:
+                spk.say(words)
+            if k > 1:
+                time.sleep(a.repeat_gap)
+            b = copy.copy(a)
+            b.out = os.path.join(root, f"run_{k:02d}")
+            try:
+                runs.append(run(b, log))
+            except (TargetError, RuntimeError) as e:
+                log(f"run {k} could not run: {e}")
+        if spk:
+            spk.say("All runs done.")
+    finally:
+        if spk:
+            spk.close()
+    summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
+    page = series.write(root, summ)
+    log(f"{summ['verdict']}: {page}")
+    for p_ in summ["problems"] + summ["notes"]:
+        log(f"  - {p_}")
+    return summ
+
+
 def run(a, log=print):
     if getattr(a, "live", None) and not getattr(a, "replay", None) and a.sweep_fps != CAMERA_FPS:
         # The live camera source always runs at the camera's rate and keeps every frame; timing
@@ -469,6 +509,11 @@ def main():
                     "%%LOCALAPPDATA%%\DisplayXR\weave_qa\camera_calib.json)")
     ap.add_argument("--no-calib", action="store_true", help="ignore the camera calibration (old behaviour: a focal "
                     "length estimated per run)")
+    ap.add_argument("--repeat", type=int, default=0, metavar="N",
+                    help="repeatability: run the same --sweep / --live N times (5 is the usual), then a page with "
+                         "every run's numbers and the spread between them (series.py)")
+    ap.add_argument("--repeat-gap", type=float, default=10.0, metavar="SECONDS",
+                    help="--repeat: pause between runs, to get the camera back to the start (default 10)")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
@@ -480,9 +525,20 @@ def main():
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0
-    if a.calibrate is not None:
-        sys.exit(main_exit_code(a, lambda a: {"passed": run_calibrate(a)}))
-    sys.exit(main_exit_code(a))
+    sys.exit(main_exit_code(a, pick_runner(a)))
+
+
+def pick_runner(a):
+    """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
+    if getattr(a, "calibrate", None) is not None:
+        return lambda a: {"passed": run_calibrate(a)}
+    if getattr(a, "repeat", None):
+        def repeat(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--repeat needs --sweep or --live")
+            return {"passed": run_repeat(a)["verdict"] == "REPEATABLE"}
+        return repeat
+    return run
 
 
 def main_exit_code(a, runner=None):

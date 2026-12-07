@@ -1220,5 +1220,95 @@ class CameraCalibration(unittest.TestCase):
         self.assertTrue(rep["geometry_check"]["ok"])
 
 
+@unittest.skipUnless(HAVE_CV, "the repeatability summary needs numpy")
+class Repeatability(unittest.TestCase):
+    """series.py: N runs of the same sweep, and whether the answer holds still."""
+
+    @staticmethod
+    def _rep(L=4.0, R=6.0, n=20, flat=0, swapped=0, dist=450.0, passed=True, jitter=0.0, seed=0):
+        import numpy as np
+        rng = np.random.default_rng(seed)
+        ws = []
+        for i in range(n):
+            if i < flat:
+                l, r = 3.0, 900.0
+            elif i < flat + swapped:
+                l, r = 800.0, 900.0
+            else:
+                l, r = L + rng.normal(0, 0.5) + jitter, R + rng.normal(0, 0.5) + jitter
+            ws.append({"t0": i * 0.25, "L": l, "R": r, "camera_mm": [-100 + 10 * i, 20.0, dist]})
+        ws.append({"t0": 99, "L": None, "R": None, "camera_mm": None})       # unread: ignored
+        return {"windows": ws, "passed": passed}
+
+    def test_the_same_sweep_five_times_is_repeatable(self):
+        import series
+        runs = [(f"run_{k}", self._rep(seed=k)) for k in range(5)]
+        s = series.summarise(runs)
+        self.assertEqual(s["verdict"], "REPEATABLE", s["problems"])
+        self.assertAlmostEqual(s["stats"]["median_L"]["mean"], 4.0, delta=0.5)
+        self.assertEqual(s["runs"][0]["windows_read"], 20)
+
+    def test_a_drifting_median_is_not_repeatable(self):
+        import series
+        runs = [(f"run_{k}", self._rep(jitter=2.0 * k, seed=k)) for k in range(4)]   # +0..+6 pp
+        s = series.summarise(runs)
+        self.assertEqual(s["verdict"], "NOT REPEATABLE")
+        self.assertTrue(any("median crosstalk, left lens" in p for p in s["problems"]))
+
+    def test_2d_and_swapped_windows_are_not_counted_as_crosstalk(self):
+        import series
+        m = series.metrics(self._rep(flat=5, swapped=2))
+        self.assertAlmostEqual(m["share_flat"], 5 / 20)
+        self.assertAlmostEqual(m["share_swapped"], 2 / 20)
+        self.assertLess(m["high"], 10.0)                    # the 900 % windows did not leak into it
+
+    def test_runs_that_disagree_on_pass_fail_are_flagged(self):
+        import series
+        runs = [("a", self._rep(passed=True)), ("b", self._rep(passed=False, seed=1))]
+        s = series.summarise(runs)
+        self.assertTrue(any("disagree on pass/fail" in p for p in s["problems"]))
+
+    def test_another_distance_is_a_note_not_a_weave_problem(self):
+        import series
+        runs = [("a", self._rep(dist=400.0)), ("b", self._rep(dist=550.0, seed=1))]
+        s = series.summarise(runs)
+        self.assertEqual(s["verdict"], "REPEATABLE")
+        self.assertTrue(any("camera distance differs" in n for n in s["notes"]))
+
+    def test_one_run_is_not_enough(self):
+        import series
+        self.assertEqual(series.summarise([("a", self._rep())])["verdict"], "NOT ENOUGH RUNS")
+
+    def test_the_page_and_json_are_written(self):
+        import series
+        s = series.summarise([(f"run_{k}", self._rep(seed=k)) for k in range(3)])
+        with tempfile.TemporaryDirectory() as d:
+            page = series.write(d, s)
+            self.assertIn("REPEATABLE", open(page, encoding="utf-8").read())
+            self.assertTrue(os.path.isfile(os.path.join(d, "series.json")))
+
+    def test_repeat_runs_n_times_into_one_series(self):
+        import json
+        import types
+        from unittest import mock
+        import weave_qa
+        calls = []
+
+        def fake_run(b, log):
+            calls.append(b.out)
+            os.makedirs(os.path.join(b.out, "sweep"))
+            with open(os.path.join(b.out, "sweep", "sweep_report.json"), "w") as f:
+                json.dump(self._rep(seed=len(calls)), f)
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(out=d, repeat=3, repeat_gap=0.0, no_speak=True, max_crosstalk=15.0)
+            with mock.patch.object(weave_qa, "run", fake_run):
+                summ = weave_qa.run_repeat(a, log=lambda *_: None)
+            self.assertEqual([os.path.basename(c) for c in calls], ["run_01", "run_02", "run_03"])
+            self.assertEqual(len(summ["runs"]), 3)
+            self.assertTrue(os.path.isfile(os.path.join(d, "series.html")))
+
+
 if __name__ == "__main__":
     unittest.main()

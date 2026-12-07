@@ -149,6 +149,24 @@ camera (`--guide-no-windows --guide-dump DIR` for a dry run with no panel).
 `--target d3d11|d3d12|vk|d3d11-ipc` picks which cube app shows the pattern (`--app-dir` for
 the build folder, `--app` for any other pattern-mode app).
 
+## Repeatability: the same sweep several times
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--repeat N` (with `--sweep` or `--live`) runs the same thing N times into one series folder,
+with a spoken "run 2 of 5" and a pause between runs (`--repeat-gap`, 10 s) to get the camera
+back to the start. `series.py` then writes `series.html` and `series.json`: every run's median
+crosstalk per lens, a high reading (the 90th percentile of the worse lens over the half-second
+windows, because the single worst window is one moment and jumps from run to run), the share
+of time in 3D ok / high crosstalk / 2D / eyes swapped, pass or fail, and where the camera was.
+The verdict is REPEATABLE when the medians stay within 3 points of each other, the high
+readings within 6, the share of 2D within 15 % of the time, and every run gets the same pass
+or fail. Runs at distances more than 60 mm apart get a note, because a spread may then come
+from the distance and not the weave. `python tools/weave_qa/series.py RUN_DIR ...` summarises
+any runs after the fact.
+
 ## Reports and optional filters
 
 Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
