@@ -125,7 +125,45 @@ def launch_app(app, patterns, runtime_json, period_ms, log, extra_env=None):
     return proc
 
 
+SILENT = False          # --sim: no beeps, no speech
+
+
+class SimApp:
+    """--sim: stands in for the pattern app's process (the simulated camera already shows it)."""
+    returncode = None
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+    def wait(self, *_):
+        return 0
+
+
+def apply_sim(a, out, seconds, log):
+    """--sim: the camera becomes a rendered video (sim.py); no app, no tracker switch, no sound.
+    -> the video, or None without --sim."""
+    global SILENT
+    if not getattr(a, "sim", None):
+        return None
+    import sim
+    SILENT = True
+    a.no_switch, a.no_speak = True, True
+    a.app_start_s = 0.0
+    a.settle_s = min(a.settle_s or 0.5, 0.5)
+    a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log)
+    log(f"SIMULATED camera: {a.camera} (no app, no tracker switch, no positioner)")
+    return a.camera
+
+
 def beep(times=1):
+    if SILENT:
+        return
     try:
         import winsound
         for _ in range(times):
@@ -138,6 +176,8 @@ def beep(times=1):
 def pace(seconds, pass_s, stop):
     """Direction cues during a sweep: a high beep = move right, a low beep = move left,
     alternating every pass_s seconds."""
+    if SILENT:
+        return
     try:
         import winsound
     except ImportError:
@@ -222,12 +262,16 @@ def run_calibrate(a, log=print):
     os.makedirs(out, exist_ok=True)
     board = calib.write_board(os.path.join(out, "board.png"))
     app_path, target_label, target_env = resolve_app(a)
-    if not os.path.isfile(app_path):
+    seconds = a.calibrate or len(calib.POSES) * calib.POSE_S
+    sim_video = apply_sim(a, out, seconds, log)
+    if sim_video:
+        # never over the real calibration: the simulated lenses are not this box's camera
+        a.calib = os.path.join(out, "saved_camera_calib.json")
+    elif not os.path.isfile(app_path):
         raise FileNotFoundError(f"test app not found: {app_path}")
     capture.find_ffmpeg(a.ffmpeg)
-    seconds = a.calibrate or len(calib.POSES) * calib.POSE_S
     d = os.path.join(out, "frames")
-    app = launch_app(app_path, [board], a.runtime_json, 60000, log, target_env)
+    app = SimApp() if sim_video else launch_app(app_path, [board], a.runtime_json, 60000, log, target_env)
     spk = guide.Speaker() if not a.no_speak else None
     stop = threading.Event()
 
@@ -407,11 +451,16 @@ def run(a, log=print):
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
     positions = parse_positions(a.positions)
     app_path, target_label, target_env = resolve_app(a)
+    sim_video = apply_sim(a, out, a.live or a.sweep or len(positions) * (a.seconds + 1) + 2, log)
+    if sim_video:
+        a.no_calib = True                # the simulated lenses are not this box's camera
     cal = use_calibration(a, log)
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels, "calibration": cal,
               "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target_label, "app": app_path,
               "target_env": target_env}
-    if not os.path.isfile(app_path):
+    if sim_video:
+        report["sim"] = {"video": sim_video, "scenario": a.sim}
+    if not sim_video and not os.path.isfile(app_path):
         raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
                                 "or point --app-dir at the folder holding the cube apps)")
     capture.find_ffmpeg(a.ffmpeg)
@@ -430,7 +479,7 @@ def run(a, log=print):
             tracker = t
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
         log(f"target: {target_label} ({os.path.basename(app_path)})")
-        app = launch_app(app_path, patterns, a.runtime_json, period, log, target_env)
+        app = (SimApp() if sim_video else launch_app(app_path, patterns, a.runtime_json, period, log, target_env))
         time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
         if app.poll() is not None:
             raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
@@ -533,7 +582,7 @@ def run(a, log=print):
     return report
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Weave QA: crosstalk and eye order through a stereo camera.")
     ap.add_argument("--target", choices=sorted(TARGETS), default="d3d11",
                     help="app path under test: " + ", ".join(f"{k} = {v[0]}" for k, v in TARGETS.items()))
@@ -542,7 +591,11 @@ def main():
     ap.add_argument("--no-report", action="store_true", help="skip the HTML report")
     ap.add_argument("--runtime-json", help="XR_RUNTIME_JSON for the app (default: the active runtime)")
     ap.add_argument("--ffmpeg", help="ffmpeg.exe (default: WEAVE_QA_FFMPEG or PATH)")
-    ap.add_argument("--camera", default="SpatialLabs Eyes", help="DirectShow name of the stereo camera")
+    ap.add_argument("--camera", default="SpatialLabs Eyes",
+                    help="DirectShow name of the stereo camera, or a side-by-side MJPEG video to play in its place")
+    ap.add_argument("--sim", metavar="SCENARIO|VIDEO",
+                    help="no hardware: a simulated camera (sim.py list) or a video it rendered; no app, no tracker "
+                         "switch, and the run's report.json records the truth to check against (sim.py check)")
     ap.add_argument("--out", help="output folder (default: %%TEMP%%\\weave_qa\\<time>)")
     ap.add_argument("--levels", choices=sorted(pattern.LEVELS), default="dim")
     ap.add_argument("--positions", help="'x=-150;x=0;x=150' (display mm) or a .json list; default: one, as is")
@@ -603,13 +656,18 @@ def main():
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
                     help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
-    a = ap.parse_args()
-    proc.keep_awake()                                  # no sleep / screen-off during a run
-    if a.pin:
-        print("process:", proc.pin_performance())
+    a = ap.parse_args(argv)
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0
+    return a
+
+
+def main():
+    a = parse_args()
+    proc.keep_awake()                                  # no sleep / screen-off during a run
+    if a.pin:
+        print("process:", proc.pin_performance())
     sys.exit(main_exit_code(a, pick_runner(a)))
 
 

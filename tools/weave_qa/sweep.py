@@ -586,37 +586,60 @@ def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0
     os.makedirs(out_dir, exist_ok=True)
     for fp in glob.glob(os.path.join(out_dir, "cam_*")):
         os.remove(fp)
-    # square-pixel camera of width size[0]*squeeze, stored squeezed to size[0]
-    K = np.array([[f / squeeze, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
-    sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
-    M = np.array([[sx, 0, -gp.W / 2 * sx], [0, -sy, gp.H / 2 * sy], [0, 0, 1.0]])   # display px -> mm (y up)
-    views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
+    r = FrameRenderer(f=f, baseline_mm=baseline_mm, size=size, squeeze=squeeze, panel_mm=panel_mm, gain=gain,
+                      ambient=ambient, noise=noise)
     for i, C in enumerate(path_mm):
-        C = np.asarray(C, np.float64)
         p = "AB"[int((i / fps) // period_s) % 2]
-        leak = leak_of_x(C[0])
-        flat = bool(flat_of_i and flat_of_i(i))
-        refl = float(reflection_of_i(i)) if reflection_of_i else 0.0
+        sbs = r.frame(C, p, leak_of_x(np.asarray(C, float)[0]), flat=bool(flat_of_i and flat_of_i(i)),
+                      reflection=float(reflection_of_i(i)) if reflection_of_i else 0.0, rng=rng)
+        cv2.imwrite(os.path.join(out_dir, f"cam_{i + 1:04d}.jpg"), sbs, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
+class FrameRenderer:
+    """What the stereo camera sees of the panel showing pattern A or B: both lenses aimed at the
+    screen centre from camera centre C (display mm, x right, y up, z towards the viewer); each
+    lens gets its own view + leak x the other view + room light, through an exposure that clips
+    and a camera curve that is not 2.2. One side-by-side frame, each lens squeezed into its half,
+    as the SpatialLabs Eyes sends it. Used by the self-tests and by sim.py."""
+
+    def __init__(self, f=3000.0, baseline_mm=64.0, size=(1920, 2160), squeeze=SQUEEZE, panel_mm=PANEL_MM,
+                 gain=12.0, ambient=0.02, noise=1.5):
+        # square-pixel camera of width size[0]*squeeze, stored squeezed to size[0]
+        self.K = np.array([[f / squeeze, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+        sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
+        self.M = np.array([[sx, 0, -gp.W / 2 * sx], [0, -sy, gp.H / 2 * sy], [0, 0, 1.0]])  # display px -> mm (y up)
+        self.views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
+        self.baseline_mm, self.size, self.gain, self.ambient, self.noise = baseline_mm, size, gain, ambient, noise
+
+    def frame(self, C, pattern, leak, flat=False, swap=False, reflection=0.0, ambient=None, rng=None):
+        """leak: a fraction of the other view, or (L, R). flat: SR's 2D fallback (both lenses see
+        the left view). swap: each lens sees the other eye's view. reflection: light (display
+        linear) of a room-light streak over the black row, over two middle grey steps."""
+        C = np.asarray(C, np.float64)
+        rng = rng if rng is not None else np.random.default_rng(0)
+        amb = self.ambient if ambient is None else ambient
+        leaks = leak if isinstance(leak, (tuple, list)) else (leak, leak)
         halves = []
-        for lens, dx in (("L", -baseline_mm / 2), ("R", baseline_mm / 2)):
+        for k, (lens, dx) in enumerate((("L", -self.baseline_mm / 2), ("R", self.baseline_mm / 2))):
             Cl = C + [dx, 0, 0]
             R = _look_at(Cl)
             t = -R @ Cl
-            Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ M
-            own, other = views[(p, lens)], views[(p, "R" if lens == "L" else "L")]
+            Hm = self.K @ np.column_stack([R[:, 0], R[:, 1], t]) @ self.M
+            seen = ("R" if lens == "L" else "L") if swap else lens
+            own, other = self.views[(pattern, seen)], self.views[(pattern, "R" if seen == "L" else "L")]
             if flat:
-                own, other = views[(p, "L")], views[(p, "R")]
-            light = own + (0.0 if flat else leak) * other + ambient
-            if refl:
+                own, other = self.views[(pattern, "L")], self.views[(pattern, "R")]
+            light = own + (0.0 if flat else leaks[k]) * other + amb
+            if reflection:
                 (y0, y1) = gp.rows()[0][1]
                 light = light.copy()
-                light[y0:y1, int(gp.W * 0.37): int(gp.W * 0.54)] += refl
-            cam = cv2.warpPerspective(light, Hm, size, flags=cv2.INTER_AREA, borderValue=(ambient,) * 3)
-            v = np.clip(cam * gain, 0, None)
+                light[y0:y1, int(gp.W * 0.37): int(gp.W * 0.54)] += reflection
+            cam = cv2.warpPerspective(light, Hm, self.size, flags=cv2.INTER_AREA, borderValue=(amb,) * 3)
+            v = np.clip(cam * self.gain, 0, None)
             code = 255 * (v / (1 + 0.35 * v)) ** (1 / 2.6) / (1 / 1.35) ** (1 / 2.6)
-            code = code + rng.normal(0, noise, code.shape)
+            code = code + rng.normal(0, self.noise, code.shape)
             halves.append(np.clip(code, 0, 255).astype(np.uint8))
-        cv2.imwrite(os.path.join(out_dir, f"cam_{i + 1:04d}.jpg"), np.hstack(halves), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return np.hstack(halves)
 
 
 def selftest():
