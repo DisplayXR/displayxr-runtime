@@ -210,6 +210,40 @@ dxr_os_probe_run(const dxr_pchar *path,
                  size_t reason_size);
 
 /*
+ * Third-party licence acceptance (dxr-get.md § Third-party licence acceptance).
+ * Windows keeps the evidence of an acceptance; no other platform does yet, so
+ * there a prerequisite that names a licence is refused (exit 44), never
+ * installed without it.
+ */
+
+//! This platform can keep the evidence of an accepted licence. false: refuse what needs one.
+bool
+dxr_os_terms_supported(void);
+
+//! What an acceptance given on this run is recorded with (all UTF-8; NULL or "" when not known).
+struct dxr_terms_evidence
+{
+	const char *name;        //!< the prerequisite's name (dxr_terms_name_ok)
+	const char *sha256;      //!< of the accepted text
+	const char *url;         //!< where the text is
+	const char *accepted_at; //!< UTC, ISO 8601
+	const char *front_end;   //!< `--front-end`
+	const char *claimed_by;  //!< `--accepted-by`: the front end's word for who accepted
+	const char *for_item;    //!< the item that needed the prerequisite
+	const char *version;     //!< the version of the prerequisite installed
+};
+
+/*!
+ * Record the evidence of an acceptance, once the prerequisite it allowed was
+ * installed: Windows `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`.
+ * @p who gets who is recorded as having accepted. Returns 1 recorded, 0
+ * recorded in part, -1 not recorded (and always -1 where
+ * dxr_os_terms_supported() is false).
+ */
+int
+dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap);
+
+/*
  * The service, around an installer that replaces something it loads.
  */
 

@@ -49,6 +49,16 @@ public sealed class ComponentsPage : Page
 
     public override string Caption => "What you have, and what you can add.";
 
+    public override void Bind(DashboardContext ctx)
+    {
+        base.Bind(ctx);
+        // The licence dialog of a third-party prerequisite opens over the window this page is in.
+        ctx.LicencePrompt = (item, need) =>
+            TopLevel.GetTopLevel(this) is Window owner
+                ? LicenceWindow.AskAsync(owner, ctx.Catalog, item, need)
+                : System.Threading.Tasks.Task.FromResult<IReadOnlyList<TermsAcceptance>?>(null);
+    }
+
     public override void OnShown()
     {
         _ = Ctx.LoadInfoAsync(force: false);
@@ -1349,7 +1359,7 @@ public sealed class ComponentsPage : Page
             }
             if (p.Terms is { } terms)
             {
-                block.Children.Add(U.Wrapped($"Installed under its own licence, which installing {i.Name} accepts.", "soft"));
+                block.Children.Add(U.Wrapped(p.TermsLine(i.Name), "soft"));
                 var read = U.Button("Read its licence", () => UrlLauncher.Open(terms.AbsoluteUri), "outline", "sm");
                 ToolTip.SetTip(read, $"Opens {terms.Host} in your browser");
                 block.Children.Add(read);

@@ -756,6 +756,28 @@ void
 dxr_os_start_service(void)
 {}
 
+/*
+ * Third-party licence acceptance: Windows only for now. Nothing here keeps the
+ * evidence of an acceptance, so a prerequisite that names a licence is refused
+ * (get_main.c, exit 44) rather than installed without it.
+ */
+
+bool
+dxr_os_terms_supported(void)
+{
+	return false;
+}
+
+int
+dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap)
+{
+	(void)e;
+	if (who_cap > 0) {
+		who[0] = '\0';
+	}
+	return -1;
+}
+
 int
 main(int argc, char **argv)
 {

@@ -36,9 +36,50 @@ public static class CatalogCommands
     /// <summary>Install and Update are the same verb: <c>install</c> brings an item to the catalog's version.</summary>
     public static CliArgs Install(string id) => new("install", Checked(id), "--yes", "--json", "--no-runtime");
 
+    /// <summary>
+    /// <c>install</c> with the licences the user accepted in the dialog: one
+    /// <c>--accept-license &lt;name&gt;=&lt;sha256&gt;</c> each (the exact text, by its hash), then the
+    /// evidence the engine records with them: <c>--front-end dashboard</c> and <c>--accepted-by</c>, the
+    /// user at this (unelevated) Dashboard, not the account an elevated engine runs as. No acceptance:
+    /// the plain command, byte for byte.
+    /// </summary>
+    public static CliArgs Install(string id, IReadOnlyList<TermsAcceptance>? accepted, string? acceptedBy = null)
+    {
+        if (accepted is not { Count: > 0 }) return Install(id);
+        var a = new List<string>(Install(id).Args);
+        foreach (var t in accepted)
+        {
+            if (!t.IsValid) throw new ArgumentException("not a licence acceptance the engine would take", nameof(accepted));
+            a.Add("--accept-license");
+            a.Add(t.Arg);
+        }
+        a.Add("--front-end");
+        a.Add("dashboard");
+        string by = acceptedBy ?? AcceptingUser();
+        if (by.Length is > 0 and <= 128 && !by.Any(char.IsControl))
+        {
+            a.Add("--accepted-by");
+            a.Add(by);
+        }
+        return new CliArgs(a);
+    }
+
+    /// <summary>The user at the Dashboard, <c>DOMAIN\user</c>, for the acceptance evidence.</summary>
+    public static string AcceptingUser()
+    {
+        string domain = Environment.UserDomainName, user = Environment.UserName;
+        return domain.Length > 0 ? $"{domain}\\{user}" : user;
+    }
+
+    /// <summary><c>terms &lt;name&gt; --json</c>: the licence text, fetched and checked against the catalog's hash by the engine.</summary>
+    public static CliArgs Terms(string name) =>
+        name.Length is > 0 and <= 128 && !name.Any(char.IsControl) ? new("terms", name, "--json")
+            : throw new ArgumentException("not a prerequisite name", nameof(name));
+
     public static CliArgs Uninstall(string id) => new("uninstall", Checked(id), "--json");
 
-    public static CliArgs For(CatalogVerb verb, string id) => verb == CatalogVerb.Uninstall ? Uninstall(id) : Install(id);
+    public static CliArgs For(CatalogVerb verb, string id, IReadOnlyList<TermsAcceptance>? accepted = null) =>
+        verb == CatalogVerb.Uninstall ? Uninstall(id) : Install(id, accepted);
 
     private static string Checked(string id) =>
         CatalogList.IdIsSafe(id) ? id : throw new ArgumentException("not a catalog id", nameof(id));
@@ -247,12 +288,13 @@ public sealed class CatalogService
     /// the install itself, as a killable job child. The work run is started directly; it answers the
     /// same exit codes, and "Stop waiting" or closing the window leaves it running.</para>
     /// </summary>
-    public async Task<CatalogOutcome> RunAsync(CatalogVerb verb, CatalogItem item, Action<string> phase, CancellationToken stopWaiting)
+    public async Task<CatalogOutcome> RunAsync(CatalogVerb verb, CatalogItem item, Action<string> phase, CancellationToken stopWaiting,
+                                               IReadOnlyList<TermsAcceptance>? accepted = null)
     {
         if (_engine.Availability != EngineAvailability.Ready)
             return CatalogExit.StartFailed("The install engine is not available on this system.");
         CliArgs args;
-        try { args = CatalogCommands.For(verb, item.Id); }
+        try { args = CatalogCommands.For(verb, item.Id, accepted); }
         catch (ArgumentException) { return CatalogExit.StartFailed("That item has an id the install engine would not accept."); }
 
         if (!_engine.AlreadyElevated)
@@ -266,6 +308,9 @@ public sealed class CatalogService
             if (first.TimedOut)
                 return new CatalogOutcome(false, Level.Info, "The Catalog is taking too long",
                                           $"Nothing was changed: {item.Name} is as it was. Check your connection and try again.");
+            // Exit 44: a prerequisite's licence must be accepted first. Judged before elevation, so no prompt was shown.
+            if (first.ExitCode == CatalogExit.NeedsAcceptance)
+                return CatalogExit.Describe(verb, first.ExitCode, item.Name) with { AcceptanceNeeded = AcceptanceFromPlan(first.Json, item) };
             if (first.ExitCode != CatalogExit.NeedsAdmin) return CatalogExit.Describe(verb, first.ExitCode, item.Name);
         }
 
@@ -277,12 +322,50 @@ public sealed class CatalogService
         var r = await run.ConfigureAwait(false);
         return r.End switch
         {
+            // The elevated run's output cannot be read: the item's own list row says what to accept.
+            ElevatedEnd.Exited when r.ExitCode == CatalogExit.NeedsAcceptance =>
+                CatalogExit.Describe(verb, r.ExitCode, item.Name) with { AcceptanceNeeded = AcceptanceFromPlan(null, item) },
             ElevatedEnd.Exited => CatalogExit.Describe(verb, r.ExitCode, item.Name),
             ElevatedEnd.Declined => CatalogExit.Declined(item.Name),
             ElevatedEnd.TimedOut => CatalogExit.TimedOut(verb, item.Name) with { StillRunning = r.StillRunning },
             ElevatedEnd.StoppedWaiting => CatalogExit.StoppedWaiting(item.Name) with { StillRunning = r.StillRunning },
             _ => CatalogExit.StartFailed(r.Error),
         };
+    }
+
+    /// <summary>
+    /// The prerequisites to accept after an exit 44: from the plan the engine printed (<c>install
+    /// --json</c>), else from the item's list row: every prerequisite whose licence is not accepted.
+    /// </summary>
+    public static IReadOnlyList<CatalogPrereq> AcceptanceFromPlan(string? planJson, CatalogItem item)
+    {
+        if (!string.IsNullOrWhiteSpace(planJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(planJson);
+                var need = LicenceGate.Needed(CatalogPrereq.ListFrom(doc.RootElement));
+                if (need.Count > 0) return need;
+            }
+            catch (JsonException) { }
+        }
+        var fromRow = LicenceGate.Needed(item.Prerequisites);
+        return fromRow.Count > 0 ? fromRow
+            : item.Prerequisites.Where(p => p.TermsUrl is not null && !p.TermsAccepted && p.Installable).ToArray();
+    }
+
+    /// <summary><c>dxr-get terms &lt;name&gt; --json</c>: the text for the dialog, verified by the engine (never elevated).</summary>
+    public async Task<TermsRead> ReadTermsAsync(string name, CancellationToken cancel = default)
+    {
+        if (_engine.Availability != EngineAvailability.Ready)
+            return TermsRead.From(-1, "", false, false, "the install engine is not available on this system", name);
+        CliArgs args;
+        try { args = CatalogCommands.Terms(name); }
+        catch (ArgumentException) { return TermsRead.From(CatalogExit.Usage, "", true, false, null, name); }
+        var r = await _engine.RunAsync(args, ReadTimeout, cancel).ConfigureAwait(false);
+        var read = TermsRead.From(r.ExitCode, r.Json, r.Started, r.TimedOut, r.StartError, name);
+        DashboardLog.Info($"terms {CliArgs.Display(name)}: exit {r.ExitCode}, {(read.Verified ? "verified" : "not verified")}");
+        return read;
     }
 
     // ── Licence ─────────────────────────────────────────────────────────────

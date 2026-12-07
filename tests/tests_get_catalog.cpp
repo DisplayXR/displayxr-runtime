@@ -1659,56 +1659,285 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 	}
 }
 
-TEST_CASE("external prerequisite: terms_url is shown when its installer runs, and only https")
+// FIXTURE licence hashes: never the hash of a real licence text. The mechanism is what is
+// tested (a changed hash asks again, a mismatch is refused, a recorded hash is not asked for).
+#define SHA_TERMS_V1 "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+#define SHA_TERMS_V2 "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+const char *TERMS_URL = "https://example.com/r/EULA.txt";
+const char *TERMS_NAME = "Leia conversion runtime";
+const char *TERMS_RECORD = "HKLM\\SOFTWARE\\DisplayXR\\Catalog\\AcceptedTerms\\Leia conversion runtime\\Sha256";
+
+// lc_with_replace() whose prerequisite names its licence: `terms_url`, and the hash of the
+// text unless @p sha is null. @p item_extra is merged into the leia-conversion item
+// (`recommended`, `detect`) for the default and ensure-for passes.
+std::string
+lc_with_terms(const char *url, const char *sha = SHA_TERMS_V1, const char *item_extra = nullptr)
 {
-	std::string body = lc_with_replace();
-	const std::string from = "\"replace\":{\"when\":[";
-	const size_t at = body.find(from);
-	REQUIRE(at != std::string::npos);
-	const std::string url = "https://example.com/r/EULA.txt";
-	body.replace(at, from.size(), "\"terms_url\":\"" + url + "\",\"replace\":{\"when\":[");
+	const std::string base = lc_with_replace();
+	cJSON *doc = cJSON_Parse(base.c_str());
+	REQUIRE(doc != nullptr);
+	cJSON *item = cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1);
+	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(item, "requires"), 1);
+	cJSON_AddStringToObject(ext, "terms_url", url);
+	if (sha != nullptr) {
+		cJSON_AddStringToObject(ext, "terms_sha256", sha);
+		cJSON_AddNumberToObject(ext, "terms_size", 1234);
+	}
+	if (item_extra != nullptr) {
+		cJSON *extra = cJSON_Parse(item_extra);
+		REQUIRE(extra != nullptr);
+		cJSON *x = extra->child;
+		while (x != nullptr) {
+			cJSON *next = x->next;
+			cJSON_AddItemToObject(item, x->string, cJSON_DetachItemViaPointer(extra, x));
+			x = next;
+		}
+		cJSON_Delete(extra);
+	}
+	char *s = cJSON_PrintUnformatted(doc);
+	std::string out = s;
+	cJSON_free(s);
+	cJSON_Delete(doc);
+	return out;
+}
+
+dxr_plan
+plan_accepting(Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, std::vector<std::string> accept)
+{
+	static dxr_acceptance acc[DXR_MAX_ACCEPT];
+	int n = 0;
+	for (const auto &a : accept) {
+		REQUIRE(dxr_acceptance_parse(a.c_str(), &acc[n]));
+		n++;
+	}
+	dxr_plan p;
+	dxr_env e = m.env();
+	dxr_plan_opts opts = {true, acc, n};
+	dxr_make_plan(&cat.c, &e, x, nullptr, mode, &opts, &p);
+	return p;
+}
+
+const cJSON *
+prereq_row(const cJSON *plan_or_row, int i = 0)
+{
+	return cJSON_GetArrayItem(cJSON_GetObjectItem(plan_or_row, "prerequisites"), i);
+}
+
+TEST_CASE("licence acceptance: --accept-license <name>=<sha256> parses strictly", "[get][terms]")
+{
+	dxr_acceptance a;
+	CHECK(dxr_acceptance_parse("Leia conversion runtime=" SHA_TERMS_V1, &a));
+	CHECK(std::string(a.name) == "Leia conversion runtime");
+	CHECK(std::string(a.sha256) == SHA_TERMS_V1);
+	// Any case in, lowercase kept; the split is at the LAST '='.
+	CHECK(dxr_acceptance_parse("a=b=1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E", &a));
+	CHECK(std::string(a.name) == "a=b");
+	CHECK(std::string(a.sha256) == SHA_TERMS_V1);
+	CHECK_FALSE(dxr_acceptance_parse("no-hash", &a));
+	CHECK_FALSE(dxr_acceptance_parse("=" SHA_TERMS_V1, &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=1e1e", &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=" SHA_TERMS_V1 "00", &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=zz1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e", &a));
+	CHECK_FALSE(dxr_acceptance_parse("a\\b=" SHA_TERMS_V1, &a)); // not a registry key name
+}
+
+TEST_CASE("licence acceptance: a prerequisite that names a licence installs only once that text is accepted",
+          "[get][terms]")
+{
+	const std::string body = lc_with_terms(TERMS_URL);
 	Cat cat(body.c_str());
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
 	m.sz[RT_VER] = "2.71.1";
 	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
-	SECTION("absent: installed, the licence is in the plan, its text and the list row")
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+
+	SECTION("absent, nothing accepted: the plan stops before elevation (44), and says how to accept")
 	{
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(json(p).find("\"terms_url\":\"" + url + "\"") != std::string::npos);
-		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 1);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK(p.prereqs[0].needs_acceptance);
+		CHECK_FALSE(p.prereqs[0].terms_accepted);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE); // elevated or not: never runs
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_NEEDS_ACCEPTANCE, 44)) == "needs_acceptance");
+		const std::string t = text(p);
+		CHECK(t.find("requires accepting Leia conversion runtime's licence: " + std::string(TERMS_URL)) !=
+		      std::string::npos);
+		CHECK(t.find("--accept-license \"" + accept_v1 + "\"") != std::string::npos);
+		CHECK(t.find("installing it accepts") == std::string::npos); // the old wording is gone
+		cJSON *doc = cJSON_Parse(json(p).c_str());
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(doc, "needs_acceptance")));
+		const cJSON *q = prereq_row(doc);
+		CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == "install");
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == TERMS_URL);
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(cJSON_GetObjectItem(q, "terms_size")->valuedouble == 1234);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q, "terms_accepted")));
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "needs_acceptance")));
+		cJSON_Delete(doc);
+		// The setup page reads the same fields from `list --json`.
 		dxr_env e = m.env();
 		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
-		const cJSON *q =
-		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
-		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "terms_url")));
-		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == url);
+		const cJSON *lq = prereq_row(row(all, "leia-conversion"));
+		CHECK(std::string(cJSON_GetObjectItem(lq, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(lq, "needs_acceptance")));
 		cJSON_Delete(all);
+		// ensure-for stops the same way.
+		dxr_plan pe = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_ENSURE, {});
+		CHECK(pe.needs_acceptance == 1);
 	}
-	SECTION("a replaceable copy: updated, the licence is shown")
+	SECTION("accepted on this run, for exactly that text: it runs, and the evidence is to be written")
+	{
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prereqs[0].terms_accepted);
+		CHECK(p.prereqs[0].accepted_now);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PROCEED);
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->prereq == 0);
+		CHECK(text(p).find("its licence is accepted") != std::string::npos);
+		// The name is matched without regard to case, the hash likewise.
+		dxr_plan p2 =
+		    plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                   {"LEIA CONVERSION RUNTIME=1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E"
+		                    "1E1E1E1E1E1E"});
+		CHECK(p2.needs_acceptance == 0);
+	}
+	SECTION("accepted for another text (a hash that is not the catalog's): refused")
+	{
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                            {std::string(TERMS_NAME) + "=" + SHA_TERMS_V2});
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		// Another prerequisite's acceptance does not count either.
+		dxr_plan p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                             {std::string("LeiaSR Runtime=") + SHA_TERMS_V1});
+		CHECK(p2.needs_acceptance == 1);
+	}
+	SECTION("recorded on this machine for the same text: no new acceptance, nothing new is recorded")
+	{
+		m.sz[TERMS_RECORD] = SHA_TERMS_V1;
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prereqs[0].terms_accepted);
+		CHECK_FALSE(p.prereqs[0].accepted_now);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PROCEED);
+	}
+	SECTION("recorded for an earlier text: revised terms are asked for again")
+	{
+		m.sz[TERMS_RECORD] = SHA_TERMS_V2;
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 1);
+		CHECK_FALSE(p.prereqs[0].terms_accepted);
+		dxr_plan p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		CHECK(p2.needs_acceptance == 0);
+		CHECK(p2.prereqs[0].accepted_now);
+	}
+	SECTION("the replace side effect (ADR-064 §6 Amendment 1) needs the acceptance too")
 	{
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "internal";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.prereqs[0].action == DXR_PRE_UPDATE);
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		CHECK(plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1}).needs_acceptance == 0);
 	}
-	SECTION("a copy that is kept: its installer does not run, no acceptance line")
+	SECTION("a copy that is kept: its installer does not run, nothing to accept")
 	{
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "leia";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(text(p).find("installing it accepts") == std::string::npos);
+		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 0);
+		CHECK_FALSE(p.prereqs[0].needs_acceptance);
+		CHECK(text(p).find("requires accepting") == std::string::npos);
 	}
-	SECTION("not https: dropped")
+	SECTION("the catalog names the licence but not the hash of its text: never installed")
 	{
-		std::string bad = body;
-		bad.replace(bad.find(url), 5, "http");
+		const std::string nohash = lc_with_terms(TERMS_URL, nullptr);
+		Cat c2(nohash.c_str());
+		REQUIRE(c2.rc == DXR_GET_OK);
+		dxr_plan p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(std::string(x->reason).find("not the hash of its text") != std::string::npos);
+	}
+	SECTION("not https: no licence, no prerequisite row field")
+	{
+		std::string bad = lc_with_terms("http://example.com/r/EULA.txt");
 		Cat c2(bad.c_str());
 		REQUIRE(c2.rc == DXR_GET_OK);
-		dxr_plan p = plan(c2, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(json(p).find("terms_url") == std::string::npos);
+	}
+	SECTION("dxr-get terms <name>: found by name, any case")
+	{
+		const cJSON *r = dxr_find_terms(&cat.c, "leia CONVERSION runtime");
+		REQUIRE(r != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(r, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(dxr_find_terms(&cat.c, "Nothing of that name") == nullptr);
+	}
+}
+
+TEST_CASE("licence acceptance: unattended passes leave the item out and go on", "[get][terms]")
+{
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+	SECTION("install --default: the item is skipped with its reason, the rest of the set is not stopped")
+	{
+		const std::string body = lc_with_terms(TERMS_URL, SHA_TERMS_V1, R"({"recommended": true})");
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		dxr_env e = m.env();
+		dxr_plan p;
+		dxr_plan_opts opts = {true, nullptr, 0};
+		dxr_make_default_plan(&cat.c, &e, &opts, &p);
+		CHECK(p.needs_acceptance == 0); // nothing that runs needs it ...
+		CHECK(p.skipped_for_acceptance == 1);
+		const dxr_step *x = step(p, "leia-conversion");
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(std::string(x->reason).find("needs acceptance of Leia conversion runtime's licence") !=
+		      std::string::npos);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr); // ... and the prerequisite never runs
+		REQUIRE(p.n_prereqs >= 1);
+		CHECK(p.prereqs[p.n_prereqs - 1].needs_acceptance);
+		CHECK(json(p).find("\"needs_acceptance\":true") != std::string::npos);
+		// Accepted: in the set.
+		dxr_acceptance acc;
+		REQUIRE(dxr_acceptance_parse(accept_v1.c_str(), &acc));
+		dxr_plan_opts with = {true, &acc, 1};
+		dxr_make_default_plan(&cat.c, &e, &with, &p);
+		CHECK(p.skipped_for_acceptance == 0);
+		const dxr_step *y = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(y != nullptr);
+		CHECK(dxr_step_needs_work(y));
+	}
+	SECTION("ensure-for: a DETECTED item whose prerequisite's licence is not accepted is left out")
+	{
+		const std::string body = lc_with_terms(
+		    TERMS_URL, SHA_TERMS_V1,
+		    R"({"detect": [{"kind": "edid", "man": 44048, "prod": 16711, "confidence": "high", "note": "PANEL"}]})");
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		m.edids = {{44048, 16711}};
+		dxr_plan p = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {});
+		CHECK(p.needs_acceptance == 0); // not needed: does not stop the caller's own install
+		const dxr_step *x = step(p, "leia-conversion");
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		dxr_plan p2 = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {accept_v1});
+		REQUIRE(step(p2, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		CHECK(dxr_step_needs_work(step(p2, "leia-conversion")));
 	}
 }
 

@@ -54,11 +54,13 @@ struct cJSON;
 enum cli_catalog_exit
 {
 	CLI_CATALOG_EXIT_OK = 0,
-	CLI_CATALOG_EXIT_USAGE = 2,            //!< same value as the engine's usage code
-	CLI_CATALOG_EXIT_OFFLINE = 10,         //!< engine
-	CLI_CATALOG_EXIT_NOT_FETCHABLE = 40,   //!< engine; also `show` / `update` of an id the catalog does not list
-	CLI_CATALOG_EXIT_INCOMPATIBLE = 41,    //!< engine
-	CLI_CATALOG_EXIT_NOT_INSTALLED = 42,   //!< engine; also `update` of an item that is not installed
+	CLI_CATALOG_EXIT_USAGE = 2,          //!< same value as the engine's usage code
+	CLI_CATALOG_EXIT_OFFLINE = 10,       //!< engine
+	CLI_CATALOG_EXIT_NOT_FETCHABLE = 40, //!< engine; also `show` / `update` of an id the catalog does not list
+	CLI_CATALOG_EXIT_INCOMPATIBLE = 41,  //!< engine
+	CLI_CATALOG_EXIT_NOT_INSTALLED = 42, //!< engine; also `update` of an item that is not installed
+	//! engine: a prerequisite's licence is not accepted (`--accept-license`, or the prompt was declined)
+	CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE = 44,
 	CLI_CATALOG_EXIT_NEEDS_ELEVATION = 50, //!< engine; also "the elevation prompt was declined"
 	CLI_CATALOG_EXIT_NO_ENGINE = 60,       //!< dxr-get is not installed, or this platform (macOS) has no engine yet
 	//! dxr-get could not be started; also: several items were not started elevated, for want of a log channel
@@ -188,6 +190,19 @@ struct cli_catalog_ops
 	 */
 	struct cJSON *(*licence)(void *ud, const char *item_class, const char *registered_id, char *cell, size_t cap);
 
+	/*!
+	 * Read one line the person at the terminal typed (without its line end).
+	 * False on end of input. May be NULL: a prerequisite's licence is then
+	 * never accepted here, only with `--accept-license`.
+	 */
+	bool (*read_line)(void *ud, char *line, size_t cap);
+
+	/*!
+	 * The user running this CLI (`DOMAIN\user`), recorded with an acceptance
+	 * by the engine, which may run elevated as someone else. May be NULL.
+	 */
+	bool (*user_name)(void *ud, char *name, size_t cap);
+
 	FILE *out; //!< results (stdout)
 	FILE *err; //!< messages (stderr)
 };
@@ -210,6 +225,8 @@ enum cli_catalog_verb
 };
 
 #define CLI_CATALOG_MAX_IDS 32
+//! Most `--accept-license` arguments one command takes (the engine's own limit).
+#define CLI_CATALOG_MAX_ACCEPT 8
 
 //! A parsed `catalog …` command line.
 struct cli_catalog_request
@@ -228,6 +245,11 @@ struct cli_catalog_request
 	uint32_t timeout_s;  //!< `--timeout <seconds>`; 0 = the verb's default
 	const char *ids[CLI_CATALOG_MAX_IDS];
 	int n_ids;
+	//! `--accept-license <name>=<sha256>` (install / update): handed to the engine as given.
+	const char *accept[CLI_CATALOG_MAX_ACCEPT];
+	int n_accept;
+	//! Who accepted (`--accepted-by` to the engine); set by the front end, never from the command line.
+	const char *accepted_by;
 };
 
 /*!
@@ -244,7 +266,9 @@ cli_catalog_timeout_ms(const struct cli_catalog_request *req, bool changes_machi
 /*!
  * The engine arguments of one `install` / `uninstall` call, in @p args
  * (at most @p cap, NULL-terminated when room): @p n_ids items, or none for
- * `install --default`. @p log_token: `--log-pipe <token>`. Returns the count.
+ * `install --default`. @p log_token: `--log-pipe <token>`. With acceptances
+ * (`req->accept`), an `install` also gets `--accept-license` for each, and
+ * `--front-end cli` (and `--accepted-by`) for the evidence. Returns the count.
  */
 int
 cli_catalog_engine_args(const struct cli_catalog_request *req,
@@ -345,6 +369,12 @@ cli_catalog_os_log_take(void *ud, const char *token);
 
 bool
 cli_catalog_os_absolute_path(void *ud, const char *path, char *out, size_t cap);
+
+bool
+cli_catalog_os_read_line(void *ud, char *line, size_t cap);
+
+bool
+cli_catalog_os_user_name(void *ud, char *name, size_t cap);
 
 /*!
  * This process's arguments as UTF-8 (Windows: read from the UTF-16 command

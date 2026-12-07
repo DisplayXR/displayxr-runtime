@@ -66,6 +66,8 @@ dxr_core_allow_file_urls(bool allow);
 
 #define DXR_MAX_STEPS 32
 #define DXR_MAX_PREREQS 32
+//! Most `--accept-license` arguments one run takes.
+#define DXR_MAX_ACCEPT 8
 
 /*
  * Small helpers.
@@ -656,6 +658,7 @@ struct dxr_step
 	bool rebuild;    //!< same version, different asset hash than the one installed
 	bool replace;    //!< an external step that replaces the copy on the machine (`replace` rule)
 	int hash_match;  //!< -1 unknown (no receipt), 0 differs, 1 equal
+	int prereq;      //!< an external step: its index in dxr_plan::prereqs (-1: not recorded). Unused otherwise
 	char reason[320];
 };
 
@@ -678,6 +681,13 @@ struct dxr_prereq
 	enum dxr_prereq_action action;
 	char info_url[512];
 	char terms_url[512]; //!< the licence of the build `asset` installs (its installer runs silently)
+	char terms_sha256[65]; //!< SHA-256 of the licence text at `terms_url`, as the catalog names it
+	double terms_size;     //!< its size in bytes, 0 when the catalog does not say
+	//! The licence of exactly that text is accepted: passed on this run, or recorded on this machine.
+	bool terms_accepted;
+	bool accepted_now; //!< accepted by an `--accept-license` of this run (evidence is written when it installs)
+	//! `action` is install or update, the entry has terms, and they are not accepted: the plan stops (exit 44).
+	bool needs_acceptance;
 	char evidence[256];
 	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
 };
@@ -688,6 +698,55 @@ enum dxr_plan_mode
 	DXR_PLAN_INSTALL, //!< X and its prerequisites
 };
 
+//! One `--accept-license <name>=<sha256>`: the caller's user accepted the licence text with that hash.
+struct dxr_acceptance
+{
+	char name[128];
+	char sha256[65]; //!< lowercase
+};
+
+/*!
+ * Parse `<name>=<sha256>` (split at the last '='; 64 hex digits, any case).
+ * False when malformed.
+ */
+bool
+dxr_acceptance_parse(const char *arg, struct dxr_acceptance *out);
+
+/*!
+ * Where the evidence of an accepted licence is kept, per machine:
+ * `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`, REG_SZ values
+ * Sha256, Url, AcceptedAt, AcceptedBy, FrontEnd, ForItem, Version (dxr-get.md
+ * § Third-party licence acceptance). Not a receipt: it has no `Version` of a
+ * DisplayXR item, so the receipt reader skips it.
+ */
+#define DXR_ACCEPTED_TERMS_KEY "SOFTWARE\\DisplayXR\\Catalog\\AcceptedTerms"
+
+//! true when the prerequisite name can be a registry key name (no backslash, no control character, < 128).
+bool
+dxr_terms_name_ok(const char *name);
+
+/*!
+ * Is the licence of @p name, text @p sha256, accepted? By an entry of
+ * @p accepted (case-insensitive name, any-case hash), or by the evidence
+ * recorded on this machine (`Sha256` under @ref DXR_ACCEPTED_TERMS_KEY, read
+ * through @p env). @p now (optional): true when it was an entry of @p accepted.
+ */
+bool
+dxr_terms_accepted(const struct dxr_env *env,
+                   const struct dxr_acceptance *accepted,
+                   int n_accepted,
+                   const char *name,
+                   const char *sha256,
+                   bool *now);
+
+/*!
+ * `dxr-get terms <name>`: the first external prerequisite in the catalog
+ * whose `name` is @p name (case-insensitive) and that names its licence
+ * (`terms_url`). NULL when none does.
+ */
+const cJSON *
+dxr_find_terms(const struct dxr_catalog *c, const char *name);
+
 struct dxr_plan_opts
 {
 	/*!
@@ -696,6 +755,9 @@ struct dxr_plan_opts
 	 * installer, which must not start a second runtime installer inside itself.
 	 */
 	bool no_runtime;
+	//! `--accept-license`: the licences the caller's user accepted on this run.
+	const struct dxr_acceptance *accepted;
+	int n_accepted;
 };
 
 struct dxr_plan
@@ -716,6 +778,10 @@ struct dxr_plan
 	double total_size;
 	double total_download;
 	int todo; //!< steps that need an installer run
+	//! Needed prerequisites whose licence is not accepted: the plan does not run (exit 44).
+	int needs_acceptance;
+	//! `install --default`: items left out of the set because a prerequisite's licence is not accepted.
+	int skipped_for_acceptance;
 };
 
 void
@@ -809,16 +875,18 @@ dxr_uninstall_check(const struct dxr_receipt *r,
 //! What `install` does with a plan, before any download. The order is the single-item verb's.
 enum dxr_install_verdict
 {
-	DXR_INSTALL_PROCEED,       //!< run the plan
-	DXR_INSTALL_NOTHING,       //!< nothing to do: exit 0
-	DXR_INSTALL_INCOMPATIBLE,  //!< exit 41
-	DXR_INSTALL_NEEDS_ADMIN,   //!< exit 50
-	DXR_INSTALL_NOT_FETCHABLE, //!< exit 40
+	DXR_INSTALL_PROCEED,          //!< run the plan
+	DXR_INSTALL_NOTHING,          //!< nothing to do: exit 0
+	DXR_INSTALL_INCOMPATIBLE,     //!< exit 41
+	DXR_INSTALL_NEEDS_ACCEPTANCE, //!< exit 44
+	DXR_INSTALL_NEEDS_ADMIN,      //!< exit 50
+	DXR_INSTALL_NOT_FETCHABLE,    //!< exit 40
 };
 
 /*!
  * Judge an `install` plan: not compatible (41) first, then nothing to do (0),
- * then elevation (50), then not fetchable (40). Elevation is asked for before
+ * then a licence that is not accepted (44: a front end asks its user before it
+ * asks for elevation), then elevation (50), then not fetchable (40). Elevation is asked for before
  * "not fetchable" is reported; that is the single-item verb's order and
  * deployed callers know it.
  */
@@ -827,7 +895,7 @@ dxr_install_judge(const struct dxr_plan *p, bool elevated);
 
 /*!
  * The result word of one item of a several-item `install`: `installed`,
- * `nothing_to_do`, `incompatible`, `needs_elevation`, `not_fetchable`, or
+ * `nothing_to_do`, `incompatible`, `needs_acceptance`, `needs_elevation`, `not_fetchable`, or
  * `failed` (the plan ran and ended with @p code != 0).
  */
 const char *

@@ -27,6 +27,12 @@
  *   install badsig | dlfail | verify | child   11 | 20 | 21 | 30
  *   uninstall leia-sr | open-conv   50 when not elevated, else 0
  *   uninstall browser   43;   uninstall <other>   42
+ *   install licensed    its prerequisite "Fixture runtime" names a licence: 44 unless
+ *                       --accept-license "Fixture runtime=<FAKE_TERMS_SHA>", then like open-conv
+ *   terms <name> --json the fixture licence text of "Fixture runtime" (verified); with
+ *                       --catalog revised, a text of ANOTHER hash (a revised licence)
+ *
+ * Fixture licence data only: never a real licence text or its hash.
  *
  * Like the engine: one item answers with the single-item document; several
  * answer `{"exit","items":[...]}`, each item judged alone, exit = the first
@@ -91,7 +97,13 @@
 	"\"aliases\":[],\"recommended\":true,\"detected\":\"none\",\"size\":1000,\"download\":1000,"                   \
 	"\"compatible\":true,\"prerequisites\":[]}"
 
+//! The hash the fake catalog names for the "Fixture runtime" licence text. Fixture value.
+#define FAKE_TERMS_SHA "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+//! A revised text's hash (`--catalog revised`). Fixture value.
+#define FAKE_TERMS_SHA_REVISED "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+
 static dxr_log_channel_t g_channel = DXR_LOG_CHANNEL_NONE; //!< `--log-pipe <token>`
+static bool g_accepted = false; //!< `--accept-license "Fixture runtime=<FAKE_TERMS_SHA>"` was given
 static bool g_mute = false;                                //!< `--catalog mute`: no `result:` lines
 
 static void
@@ -193,6 +205,29 @@ install_item(const char *id, char *plan_out, size_t cap, const char **word)
 		*word = "nothing_to_do";
 		return 0;
 	}
+	if (strcmp(id, "licensed") == 0) {
+		const bool need = !g_accepted;
+		(void)snprintf(
+		    plan_out, cap,
+		    "{\"for\":\"licensed\",\"schema\":2,\"gate\":0,\"total_size\":1000,\"total_download\":1000,"
+		    "\"needs_acceptance\":%s,\"actions\":["
+		    "{\"component\":\"Fixture runtime\",\"installed\":null,\"state\":\"missing\",\"target\":\"1.0.0\","
+		    "\"size\":500,\"id\":\"licensed\",\"kind\":\"external\",\"action\":\"install\",\"download\":500},"
+		    "{\"component\":\"licensed\",\"installed\":null,\"state\":\"missing\",\"target\":\"9.9.9\","
+		    "\"size\":500,\"id\":\"licensed\",\"kind\":\"item\",\"action\":\"install\",\"download\":500}],"
+		    "\"prerequisites\":[{\"name\":\"Fixture runtime\",\"for\":\"licensed\",\"met\":false,"
+		    "\"installable\":true,\"replaceable\":false,\"action\":\"install\","
+		    "\"terms_url\":\"https://example.invalid/fixture/EULA.txt\",\"terms_sha256\":\"" FAKE_TERMS_SHA
+		    "\","
+		    "\"terms_size\":24,\"terms_accepted\":%s,\"needs_acceptance\":%s}]}",
+		    need ? "true" : "false", need ? "false" : "true", need ? "true" : "false");
+		if (need) {
+			*word = "needs_acceptance";
+			return 44;
+		}
+		*word = is_admin() ? "installed" : "needs_elevation";
+		return is_admin() ? 0 : 50;
+	}
 	if (strcmp(id, "nofetch") == 0) {
 		plan(plan_out, cap, id, "skip", 40, "no signed Windows build");
 		*word = is_admin() ? "not_fetchable" : "needs_elevation";
@@ -258,6 +293,10 @@ main(int argc, char **argv)
 			json = true;
 		} else if (strcmp(a, "--no-runtime") == 0) {
 			// accepted; the fake has no runtime to move
+		} else if (strcmp(a, "--accept-license") == 0 && i + 1 < argc) {
+			g_accepted = g_accepted || strcmp(argv[++i], "Fixture runtime=" FAKE_TERMS_SHA) == 0;
+		} else if ((strcmp(a, "--front-end") == 0 || strcmp(a, "--accepted-by") == 0) && i + 1 < argc) {
+			i++; // evidence only
 		} else if (strcmp(a, "--installed") == 0) {
 			installed = true;
 		} else if (strcmp(a, "--default") == 0) {
@@ -281,6 +320,21 @@ main(int argc, char **argv)
 		return 2;
 	}
 
+	if (strcmp(cmd, "terms") == 0) {
+		if (arg == NULL || strcmp(arg, "Fixture runtime") != 0) {
+			return 40;
+		}
+		const bool revised = strcmp(catalog, "revised") == 0;
+		if (json) {
+			printf(
+			    "{\"name\":\"Fixture runtime\",\"url\":\"https://example.invalid/fixture/EULA.txt\","
+			    "\"sha256\":\"%s\",\"size\":24,\"actual_sha256\":\"%s\",\"verified\":true,"
+			    "\"accepted\":false,\"text\":\"FIXTURE LICENCE TEXT v%d\\n\"}\n",
+			    revised ? FAKE_TERMS_SHA_REVISED : FAKE_TERMS_SHA,
+			    revised ? FAKE_TERMS_SHA_REVISED : FAKE_TERMS_SHA, revised ? 2 : 1);
+		}
+		return 0;
+	}
 	if (strcmp(cmd, "list") == 0 && installed) {
 		printf(
 		    "{\"installed\":["

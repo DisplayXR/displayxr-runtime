@@ -91,6 +91,8 @@ catalog_ops(struct cli_catalog_ops *ops, FILE *out, char *engine, size_t engine_
 	    .log_take = cli_catalog_os_log_take,
 	    .absolute_path = cli_catalog_os_absolute_path,
 	    .licence = catalog_licence,
+	    .read_line = cli_catalog_os_read_line,
+	    .user_name = cli_catalog_os_user_name,
 	    .out = out,
 	    .err = stderr,
 	};

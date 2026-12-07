@@ -128,6 +128,19 @@ class Fixture(unittest.TestCase):
                 self.assertIn("\\DisplayXR\\Fixture\\", path, iid)
                 self.assertNotIn("uninstall", it["assets"]["windows-x64"], iid)
 
+    def test_licence_item_only_when_asked_and_valid(self):
+        self.assertNotIn("fixture.licence", self.items)
+        # A FIXTURE text's hash, never a real licence's.
+        terms = {"url": "https://example.invalid/fixture/licence.txt", "sha256": "3c" * 32, "size": 42}
+        cat = make_test_catalog.build_fixture(v1(), terms)
+        self.assertEqual(make_test_catalog.expected_problems(cat), [])
+        it = next(i for i in cat["items"] if i["id"] == "fixture.licence")
+        ext = next(q for q in it["requires"] if q["kind"] == "external")
+        self.assertEqual(ext["name"], make_test_catalog.LICENCE_PREREQ)
+        self.assertEqual((ext["terms_url"], ext["terms_sha256"], ext["terms_size"]),
+                         (terms["url"], terms["sha256"], terms["size"]))
+        self.assertIn("windows-x64", ext["asset"])  # it carries an installer: acceptance gates it
+
     def test_a_catalog_without_the_three_assets_is_refused(self):
         bad = v1()
         del bad["components"]["browser"]["windows"]

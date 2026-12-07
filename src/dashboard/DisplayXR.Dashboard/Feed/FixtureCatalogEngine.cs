@@ -22,6 +22,12 @@ namespace DisplayXR.Dashboard.Feed;
 /// keys an item may carry, for the unhappy paths: <c>"fixture_exit": N</c> (the install ends with
 /// that exit code; 10, 11 and 41 are answered before the prompt, the rest after it) and
 /// <c>"fixture_prompt": "declined"</c> (the permission prompt is answered No).</para>
+///
+/// <para>Third-party licence acceptance: a prerequisite with <c>"needs_acceptance": true</c> makes
+/// <c>install</c> answer 44 (with the plan's <c>prerequisites</c> on stdout) unless the call carries
+/// <c>--accept-license &lt;name&gt;=&lt;its terms_sha256&gt;</c>. <c>terms &lt;name&gt; --json</c> answers from the
+/// document's top-level <c>"fixture_terms": {"&lt;name&gt;": "&lt;text&gt;"}</c>, hashed here: a text whose
+/// hash is not the prerequisite's <c>terms_sha256</c> is the mismatch case (exit 21). Fixture texts only.</para>
 /// </summary>
 public sealed class FixtureCatalogEngine : ICatalogEngine
 {
@@ -82,6 +88,7 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
             if (OfflineDoc && a is ["list" or "install", ..])
                 return Task.FromResult(Exit(CatalogExit.Offline, _doc.ToJsonString(), "OFFLINE: the DisplayXR catalog could not be reached (or it has expired)."));
             if (a is ["list", ..]) return Task.FromResult(Exit(0, _doc.ToJsonString()));
+            if (a is ["terms", var name, ..]) return Task.FromResult(Terms(name));
             if (a is ["install", var id, ..])
             {
                 if (Item(id) is not { } it) return Task.FromResult(Exit(CatalogExit.NotFetchable));
@@ -89,6 +96,10 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
                 if (forced is CatalogExit.Offline or CatalogExit.BadSignature or CatalogExit.Incompatible) return Task.FromResult(Exit(forced));
                 if (it["compatible"]?.GetValue<bool>() == false) return Task.FromResult(Exit(CatalogExit.Incompatible));
                 if (it["state"]?.GetValue<string>() is "current" or "newer") return Task.FromResult(Exit(0));
+                // The engine's order: acceptance (44) is judged before elevation (50).
+                if (Unaccepted(it, a) is { Count: > 0 } need)
+                    return Task.FromResult(Exit(CatalogExit.NeedsAcceptance, new JsonObject { ["for"] = id, ["prerequisites"] = need }.ToJsonString(),
+                                                "requires accepting a licence: --accept-license <name>=<sha256>"));
                 return Task.FromResult(Exit(CatalogExit.NeedsAdmin, "", "installing needs an elevated process"));
             }
             if (a is ["uninstall", var uid, ..])
@@ -111,6 +122,8 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         lock (_gate) it = Item(id);
         if (it is null) return new(ElevatedEnd.Exited, CatalogExit.NotFetchable);
         if (it["fixture_prompt"]?.GetValue<string>() == "declined") return new(ElevatedEnd.Declined);
+        lock (_gate)
+            if (a[0] == "install" && Unaccepted(it, a).Count > 0) return new(ElevatedEnd.Exited, CatalogExit.NeedsAcceptance);
         started?.Invoke();
         // Like the real engine, the work is never interrupted: stopping the wait leaves it running.
         var work = Task.Run(async () =>
@@ -122,6 +135,42 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         catch (OperationCanceledException) { return new(ElevatedEnd.StoppedWaiting, StillRunning: work); }
     }
 
+    /// <summary>The prerequisites of <paramref name="it"/> that need acceptance and that <paramref name="a"/> does not accept.</summary>
+    private static JsonArray Unaccepted(JsonObject it, string[] a)
+    {
+        var accepted = new System.Collections.Generic.List<string>();
+        for (int i = 0; i + 1 < a.Length; i++)
+            if (a[i] == "--accept-license") accepted.Add(a[i + 1]);
+        var need = new JsonArray();
+        foreach (var q in (it["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+        {
+            if (q["needs_acceptance"]?.GetValue<bool>() != true) continue;
+            string want = $"{q["name"]?.GetValue<string>()}={q["terms_sha256"]?.GetValue<string>()}";
+            if (!accepted.Any(x => string.Equals(x, want, StringComparison.OrdinalIgnoreCase))) need.Add(q.DeepClone());
+        }
+        return need;
+    }
+
+    /// <summary><c>terms &lt;name&gt; --json</c> from <c>fixture_terms</c>.</summary>
+    private CliResult Terms(string name)
+    {
+        var q = (_doc["items"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .SelectMany(i => (i["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+            .FirstOrDefault(x => x["name"]?.GetValue<string>() == name && x["terms_url"] is not null);
+        if (q is null || _doc["fixture_terms"]?[name]?.GetValue<string>() is not { } text) return Exit(CatalogExit.NotFetchable);
+        string want = q["terms_sha256"]?.GetValue<string>() ?? "";
+        string got = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        bool ok = string.Equals(want, got, StringComparison.OrdinalIgnoreCase);
+        var o = new JsonObject
+        {
+            ["name"] = name, ["url"] = q["terms_url"]?.GetValue<string>(), ["sha256"] = want,
+            ["size"] = System.Text.Encoding.UTF8.GetByteCount(text), ["actual_sha256"] = got, ["verified"] = ok,
+            ["accepted"] = q["terms_accepted"]?.GetValue<bool>() == true,
+        };
+        if (ok) o["text"] = text;
+        return Exit(ok ? 0 : CatalogExit.VerifyFailed, o.ToJsonString());
+    }
+
     private int Finish(string[] a, JsonObject it)
     {
         lock (_gate)
@@ -131,6 +180,14 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
                 if (it["fixture_exit"]?.GetValue<int>() is { } forced and not 0) return forced;
                 it["installed"] = it["available"]?.GetValue<string>();
                 it["state"] = "current";
+                // The prerequisites came with it; their accepted licences are recorded.
+                foreach (var q in (it["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+                {
+                    if (q["installable"]?.GetValue<bool>() != true) continue;
+                    q["met"] = true;
+                    q["action"] = "none";
+                    if (q["terms_url"] is not null) { q["terms_accepted"] = true; q["needs_acceptance"] = false; }
+                }
                 it["receipt"] = true;
                 // "fixture_no_uninstall": the item installs from an entry that names no uninstall command.
                 it["can_uninstall"] = it["fixture_no_uninstall"]?.GetValue<bool>() != true;
