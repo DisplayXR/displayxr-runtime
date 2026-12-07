@@ -91,7 +91,14 @@ def parse_positions(text):
     if text.endswith(".json") and os.path.isfile(text):
         with open(text) as f:
             return json.load(f)
-    return [{k: float(v) for k, v in parse_axes(p).items()} for p in text.split(";")]
+    out = []
+    for p in text.split(";"):
+        axes = parse_axes(p)
+        bad = [k for k, v in axes.items() if not isinstance(v, float) or k not in ("x", "y", "z")]
+        if bad or not axes:
+            raise ValueError(f"--positions: {p!r} is not like 'x=-150' or 'x=0,z=600' (axes x, y, z in mm)")
+        out.append(axes)
+    return out
 
 
 def judge(rep, max_crosstalk):
@@ -156,7 +163,8 @@ def apply_sim(a, out, seconds, log):
     a.no_switch, a.no_speak = True, True
     a.app_start_s = 0.0
     a.settle_s = min(a.settle_s or 0.5, 0.5)
-    a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log)
+    a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
+                                  seed=getattr(a, "sim_seed", None))
     log(f"SIMULATED camera: {a.camera} (no app, no tracker switch, no positioner)")
     return a.camera
 
@@ -328,21 +336,24 @@ def run_repeat(a, log=print):
     root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "series_" + time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(root, exist_ok=True)
     spk = None
-    if not a.no_speak:
+    if not (a.no_speak or getattr(a, "sim", None)):
         import guide
         spk = guide.Speaker()
     runs = []
     try:
         for k in range(1, a.repeat + 1):
-            words = (f"Run {k} of {a.repeat}. Same distance as before. Starting in {a.repeat_gap:.0f} seconds."
-                     if k > 1 else f"Run 1 of {a.repeat}. Starting.")
+            gap = 0 if getattr(a, "sim", None) else a.repeat_gap
+            words = (f"Run {k} of {a.repeat}. Same distance as before. Starting in {gap:.0f} seconds."
+                     if k > 1 and gap else f"Run {k} of {a.repeat}. Starting.")
             log(f"=== {words}")
             if spk:
                 spk.say(words)
-            if k > 1:
-                time.sleep(a.repeat_gap)
+            if k > 1 and gap:
+                time.sleep(gap)
             b = copy.copy(a)
             b.out = os.path.join(root, f"run_{k:02d}")
+            if getattr(a, "sim", None):
+                b.sim_seed = 100 + k                   # the same scenario, its own camera noise
             try:
                 runs.append(run(b, log))
             except (TargetError, RuntimeError) as e:
@@ -378,17 +389,23 @@ def run_light_pair(a, log=print, ask=input):
     root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "light_" + time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(root, exist_ok=True)
     spk = None
-    if not a.no_speak:
+    if not (a.no_speak or getattr(a, "sim", None)):
         import guide
         spk = guide.Speaker()
     dirs = {}
     try:
         for name, words in (("on", "Turn the room light ON"), ("off", "Now turn the room light OFF")):
-            if spk:
-                spk.say(words + ", then press Enter.")
-            ask(f"=== {words} (the same lights as a normal run for ON; as dark as the room gets for OFF), "
-                "then press Enter ")
             b = copy.copy(a)
+            if getattr(a, "sim", None):
+                # a scenario name: its room with the light on, then off (sim.py light-on / light-off)
+                if not os.path.isfile(a.sim):
+                    b.sim = "light-" + name
+                log(f"=== {words}: simulated ({b.sim})")
+            else:
+                if spk:
+                    spk.say(words + ", then press Enter.")
+                ask(f"=== {words} (the same lights as a normal run for ON; as dark as the room gets for OFF), "
+                    "then press Enter ")
             b.out = dirs[name] = os.path.join(root, f"light_{name}")
             run(b, log)
         if spk:
@@ -416,9 +433,11 @@ def baseline_steps(a, path, log=print):
     """--save-baseline / --baseline after a run or series. -> False when a measure got worse."""
     import baseline
     ok = True
+    # simulated runs keep their baselines apart from the real ones
+    where = {"directory": os.path.join(baseline.DIR, "sim")} if getattr(a, "sim", None) else {}
     if getattr(a, "baseline", None):
         try:
-            res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk)
+            res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk, **where)
         except FileNotFoundError as e:
             log(f"baseline: {e}")
             return False
@@ -429,7 +448,7 @@ def baseline_steps(a, path, log=print):
         ok = res["verdict"] != "WORSE"
     if getattr(a, "save_baseline", None):
         try:
-            log(f"saved baseline {a.save_baseline}: {baseline.save(a.save_baseline, path, a.runtime_json, a.max_crosstalk)}")
+            log(f"saved baseline {a.save_baseline}: {baseline.save(a.save_baseline, path, a.runtime_json, a.max_crosstalk, **where)}")
         except FileNotFoundError as e:
             log(f"baseline not saved: {e}")
     return ok

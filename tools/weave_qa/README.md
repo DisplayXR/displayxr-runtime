@@ -184,6 +184,11 @@ Two filters are off by default. With either on, the run is reported twice (`repo
   row (the reflection lifts black and hides crosstalk). The correction depends on how the
   black level is fitted; a run with the room light off is the check.
 
+Without `--mask-reflections`, a run where at least 40 % of lens frames show a reflection ends
+its summary with a WARNING (the verdict is unchanged): crosstalk reads low there. On the
+simulated camera a lit room read 0.2 % for a true 2.5 % and passed. Turn the light off, or
+rerun with `--mask-reflections`.
+
 ## Room light on / off: checking the reflection correction
 
 ```
@@ -234,6 +239,28 @@ would:
 | 3 | **Where 3D works in space**: a side view (distance x height), and per distance and height band the x range that stayed 3D. | Height: `--guide-pass height` (grid across x height, cues "now higher" / "now lower"). Distance: `--guide-rows all`. |
 | 4 | **2D <-> 3D switches**: each stretch of 2D, how long it lasted, how fast the change was, and how long the camera had been still before 3D came back. | Any run with 2D in it. |
 | 5 | **Across the screen**: crosstalk per grey step (left to right) and per row (upper vs lower middle). | Left/right: `--levels dim-mix` (the same greys in an order unrelated to position; with `dim` they brighten left to right, so position and brightness cannot be told apart). |
+
+## No hardware: the simulated camera (sim.py)
+
+```
+python tools/weave_qa/sim.py list
+python tools/weave_qa/sim.py selftest                       # good, bad-right, flat, swapped
+python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still calib repeat light-pair baseline
+python tools/weave_qa/weave_qa.py --sim bad-right --sweep 16 --no-report    # one run, by hand
+python tools/weave_qa/sim.py check <run folder>
+```
+
+`sim.py` renders what the SpatialLabs Eyes would send (both lenses side by side, 3840x2160
+MJPEG at 30 fps) for a known camera path and a known weave, and writes the truth next to the
+video (`<video>.truth.json`). Scenarios: a clean weave, a bad zone, a weave that lags the
+camera, a stretch of 2D, swapped eyes, room light on / off, a still camera, and the
+calibration board at the cued poses. `weave_qa.py --sim SCENARIO` plays it as the camera
+through the real pipeline: no app, no tracker switch, no sound. `--calibrate`, `--repeat`
+(each run its own camera noise, no wait), `--light-pair` (light-on, then light-off, no Enter)
+and `--save-baseline` / `--baseline` (kept apart, under `baselines\sim\`) all run on it.
+`sim.py check` compares what the run reported with the truth. `selftest` runs the list, checks
+each run, and writes `selftest.html` (`sim_report.py`): per case the checks, the key numbers, the
+measured crosstalk against the truth, and a rendered frame.
 
 ## Tests
 

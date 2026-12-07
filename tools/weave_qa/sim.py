@@ -66,8 +66,8 @@ SCENARIOS = {
     "swapped": {"about": "the eyes are swapped all the time", "swap": True,
                 "expect": {"passed": False, "swapped": True}},
     "light-on": {"about": "room light on: brighter room and a reflection over the black row",
-                 "ambient": 0.05, "reflection": 0.02, "expect": {}},
-    "light-off": {"about": "the same weave, room light off", "ambient": 0.01, "expect": {"passed": True}},
+                 "ambient": 0.05, "reflection": 0.02, "expect": {"reflection_warning": True}},
+    "light-off": {"about": "the same weave, room light off", "ambient": 0.01, "expect": {"passed": True, "reflection_warning": False}},
     "still": {"about": "the camera held at one place (for fixed-position runs)",
               "path": {"kind": "still", "at": [0.0, 40.0, 550.0]}, "seconds": 12.0,
               "expect": {"passed": True, "worst_max": 8.0}},
@@ -132,7 +132,9 @@ def truth(s):
     z = np.full(n, float(p.get("z", p.get("at", [0, 40, 550])[2])))
     tracked = np.interp(t - s["lag_ms"] / 1000.0, t, x, left=x[0])
     err = x - tracked
-    leak = s["base_pct"] + s["per_mm2_pct"] * err ** 2
+    # quadratic for small aim errors, saturating: the other view can at most take over half the light
+    cap = 60.0
+    leak = s["base_pct"] + cap * np.tanh(s["per_mm2_pct"] * err ** 2 / cap)
     if s["zone"]:
         a, b, extra = s["zone"]
         leak = leak + np.where((x >= a) & (x <= b), extra, 0.0)
@@ -194,7 +196,8 @@ def _calib_jpegs(s):
         moving = cv2.GaussianBlur(np.roll(still, 40, axis=1), (0, 0), 6)
         enc = lambda im: cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()  # noqa: E731
         out += [(enc(moving), max(1, per // 4)), (enc(still), per - max(1, per // 4))]
-    return out, {"f_px": f, "baseline_mm": s["baseline_mm"], "poses": len(poses)}
+    return out, {"f_px": f, "cx": float(K[0, 2]), "cy": float(K[1, 2]), "dist": D.tolist(),
+                 "baseline_mm": s["baseline_mm"], "poses": len(poses)}
 
 
 def render(s, out_path, ffmpeg=None, split=False, workers=None, log=print):
@@ -245,13 +248,14 @@ def render(s, out_path, ffmpeg=None, split=False, workers=None, log=print):
     return out_path
 
 
-def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print):
-    """--sim: a scenario name (rendered into the run folder, long enough for the run) or a video."""
+def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None):
+    """--sim: a scenario name (rendered into the run folder, long enough for the run) or a video.
+    seed: the camera noise's (--repeat gives each run its own)."""
     if os.path.isfile(spec):
         return spec
     if spec not in SCENARIOS:
         raise ValueError(f"--sim: {spec!r} is neither a video nor a scenario ({', '.join(SCENARIOS)})")
-    s = scenario(spec)
+    s = scenario(spec, seed=seed)
     if s["path"]["kind"] != "calib":
         s["seconds"] = max(s["seconds"], float(seconds) + 2.0)
     return render(s, os.path.join(out_dir, "sim", spec + ".mp4"), ffmpeg=ffmpeg, log=log)
@@ -291,6 +295,20 @@ def check(run_dir):
         sep = cal.get("baseline_mm")
         add("calibration", sep is not None and abs(sep - tr["scenario"]["baseline_mm"]) < 3,
             f"lens spacing {sep} mm (true {tr['scenario']['baseline_mm']})")
+        t = tr.get("calibration") or {}
+        for lens in "LR":
+            m = cal.get(lens) or {}
+            if not (m.get("K") and "f_px" in t):
+                continue
+            f, cx, cy = m["K"][0][0], m["K"][0][2], m["K"][1][2]
+            add(f"{lens} focal", abs(f - t["f_px"]) < 0.01 * t["f_px"], f"{f:.0f} px (true {t['f_px']:.0f})")
+            if "cx" in t:
+                add(f"{lens} image centre", abs(cx - t["cx"]) < 8 and abs(cy - t["cy"]) < 8,
+                    f"({cx:.0f}, {cy:.0f}) px (true ({t['cx']:.0f}, {t['cy']:.0f}))")
+            if "dist" in t:
+                k1, k2 = m["dist"][0], m["dist"][1]
+                add(f"{lens} lens distortion", abs(k1 - t["dist"][0]) < 0.01 and abs(k2 - t["dist"][1]) < 0.02,
+                    f"k1 {k1:+.3f} k2 {k2:+.3f} (true {t['dist'][0]:+.3f} {t['dist'][1]:+.3f})")
         return res
     if "passed" in exp:
         add("verdict", rep.get("passed") == exp["passed"],
@@ -320,9 +338,22 @@ def check(run_dir):
         if tr.get("frames"):
             med = np.median(tr["frames"]["leak_pct"])
             got = sw.get("median") or {}
+            tol = max(1.0, 0.25 * med)
             if got.get("L") is not None and not tr["scenario"]["swap"] and not tr["scenario"]["flat"]:
-                add("median crosstalk", abs(got["L"] - med) < 2.5 and abs(got["R"] - med) < 2.5,
-                    f"L {got['L']} % R {got['R']} % (true median {med:.1f} %)")
+                if tr["scenario"].get("reflection"):
+                    # known: a reflection lifts the black row (every segment's zero), so the raw
+                    # reading is LOW; the warning above and --light-pair cover it
+                    add("median reads low (reflection)", got["L"] < med - tol and got["R"] < med - tol,
+                        f"L {got['L']} % R {got['R']} % (true median {med:.1f} %)")
+                else:
+                    add("median crosstalk", abs(got["L"] - med) < tol and abs(got["R"] - med) < tol,
+                        f"L {got['L']} % R {got['R']} % (true median {med:.1f} %, within {tol:.1f})")
+        if "reflection_warning" in exp:
+            import sweep
+            warned = sweep.reflection_warning(sw) is not None
+            add("reflection warning", warned == exp["reflection_warning"],
+                f"{'warned' if warned else 'no warning'} ({100 * ((sw.get('reflection_seen') or {}).get('share') or 0):.0f} % "
+                f"of lens frames under a reflection)")
         sep = sw.get("lens_separation_mm")
         if sep is not None:
             add("lens spacing", abs(sep - tr["scenario"]["baseline_mm"]) < 8,
@@ -344,33 +375,105 @@ def print_check(res):
 
 
 # ------------------------------------------------------------------ self-test: every scenario through weave_qa
+FEATURES = {
+    "repeat": "--repeat 3 on good: each run its own camera noise, the series REPEATABLE",
+    "light-pair": "--light-pair: light-on then light-off; the light change seen, the correction closer to OFF",
+    "baseline": "--save-baseline from good; good again = NO REGRESSION, bad-right = WORSE",
+}
+
+
+def _wqa(argv, ffmpeg):
+    import weave_qa
+    a = weave_qa.parse_args(argv + (["--ffmpeg", ffmpeg] if ffmpeg else []))
+    return a, weave_qa
+
+
+def _feature(name, root, mode, ffmpeg):
+    """[(name, ok, text)] for a feature run on the simulated camera."""
+    import glob
+    out = os.path.join(root, name)
+    res = []
+    if name == "repeat":
+        a, w = _wqa(["--sim", "good", "--out", out, "--no-report", "--repeat", "3"] + mode, ffmpeg)
+        code = w.main_exit_code(a, w.pick_runner(a))
+        with open(os.path.join(out, "series.json")) as f:
+            summ = json.load(f)
+        res.append(("series", code == 0 and summ["verdict"] == "REPEATABLE",
+                    f"{summ['verdict']} (exit {code}); " + "; ".join(summ["problems"] + summ["notes"])))
+        for d in sorted(glob.glob(os.path.join(out, "run_*"))):
+            res += [(f"{os.path.basename(d)} {n}", ok, t) for n, ok, t in check(d)]
+        seeds = {load_truth(v)["scenario"]["seed"] for v in glob.glob(os.path.join(out, "run_*", "sim", "*.mp4"))}
+        res.append(("own noise per run", len(seeds) == 3, f"seeds {sorted(seeds)}"))
+    elif name == "light-pair":
+        a, w = _wqa(["--sim", "good", "--out", out, "--no-report", "--light-pair"] + mode, ffmpeg)
+        r = w.run_light_pair(a, ask=lambda *_: (_ for _ in ()).throw(AssertionError("asked for Enter")))
+        res.append(("light change seen", r["light_changed"], f"black ON/OFF {r['black']['ratio']:.2f}"))
+        for sub in ("light_on", "light_off"):
+            res += [(f"{sub} {n}", ok, t) for n, ok, t in check(os.path.join(out, sub))]
+        for lens in "LR":
+            m = r["lenses"][lens]
+            er, ec = m["on_raw_minus_ref"], m["on_corrected_minus_ref"]
+            res.append((f"{lens} correction", er is not None and ec is not None and abs(ec) < abs(er),
+                        f"raw ON - OFF {er:+.2f} pp, corrected ON - OFF {ec:+.2f} pp; {m['verdict']}"))
+    elif name == "baseline":
+        tag = "selftest-" + time.strftime("%H%M%S")
+        steps = [("save from good", "good", ["--save-baseline", tag], 0, None),
+                 ("good again", "good", ["--baseline", tag], 0, "NO REGRESSION"),
+                 ("bad-right", "bad-right", ["--baseline", tag], 1, "WORSE")]
+        for i, (label, sc, extra, want, verdict) in enumerate(steps):
+            d = os.path.join(out, f"{i}_{sc}")
+            a, w = _wqa(["--sim", sc, "--out", d, "--no-report"] + extra + mode, ffmpeg)
+            a.sim_seed = 50 + i
+            code = w.main_exit_code(a, w.pick_runner(a))
+            got = None
+            if verdict:
+                pages = glob.glob(os.path.join(d, "baseline*.json")) + glob.glob(os.path.join(d, "*baseline*.html"))
+                got = next((v for v in ("NO REGRESSION", "WORSE") for p in pages
+                            if v in open(p, encoding="utf-8", errors="replace").read()), None)
+            res.append((label, code == want and (verdict is None or got == verdict),
+                        f"exit {code} (want {want})" + (f", page says {got} (want {verdict})" if verdict else "")))
+    return res
+
+
 def selftest(names=None, live=False, out_root=None, ffmpeg=None):
     import tempfile
-    import types
     import weave_qa
     out_root = out_root or os.path.join(tempfile.gettempdir(), "weave_qa_sim")
     names = names or ["good", "bad-right", "flat", "swapped"]
-    ok = True
+    mode = ["--live", "20"] if live else ["--sweep", "16"]
+    ok, table, cases = True, [], []
     for name in names:
-        print(f"=== {name}: {SCENARIOS[name]['about']}")
-        argv = ["--sim", name, "--out", os.path.join(out_root, name), "--no-report"]
-        if name == "calib":
-            argv += ["--calibrate", "24"]
-        elif name == "still":
-            argv += ["--positions", "x0", "--seconds", "3"]
-        elif live:
-            argv += ["--live", "20"]
+        print(f"=== {name}: {SCENARIOS[name]['about'] if name in SCENARIOS else FEATURES[name]}")
+        if name in FEATURES:
+            try:
+                res = _feature(name, out_root, mode, ffmpeg)
+            except Exception as e:  # noqa: BLE001
+                res = [(name, False, f"{type(e).__name__}: {e}")]
         else:
-            argv += ["--sweep", "16"]
-        if ffmpeg:
-            argv += ["--ffmpeg", ffmpeg]
-        a = weave_qa.parse_args(argv)
-        code = weave_qa.main_exit_code(a, weave_qa.pick_runner(a) if hasattr(weave_qa, "pick_runner") else None)
-        if code == 2:
-            print(f"FAIL {name}: the run could not complete")
-            ok = False
-            continue
-        ok = print_check(check(a.out)) and ok
+            argv = ["--sim", name, "--out", os.path.join(out_root, name), "--no-report"]
+            if name == "calib":
+                argv += ["--calibrate", "24"]
+            elif name == "still":
+                argv += ["--positions", "x=0", "--seconds", "3"]
+            else:
+                argv += mode
+            if ffmpeg:
+                argv += ["--ffmpeg", ffmpeg]
+            a = weave_qa.parse_args(argv)
+            code = weave_qa.main_exit_code(a, weave_qa.pick_runner(a))
+            res = ([(name, False, "the run could not complete")] if code == 2 else check(a.out))
+        good = print_check(res)
+        table.append((name, good, len(res)))
+        cases.append({"name": name, "about": SCENARIOS[name]["about"] if name in SCENARIOS else FEATURES[name],
+                      "checks": [list(r) for r in res]})
+        ok = good and ok
+    print("\n=== summary")
+    for name, good, n in table:
+        print(f"{'PASS' if good else 'FAIL'} {name} ({n} checks)")
+    import sim_report
+    with open(os.path.join(out_root, "selftest.json"), "w") as f:
+        json.dump({"created": time.strftime("%Y-%m-%d %H:%M:%S"), "live": live, "cases": cases}, f, indent=2)
+    print(f"report: {sim_report.write(out_root, cases, ffmpeg=ffmpeg)}")
     return ok
 
 
@@ -388,7 +491,7 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("run_dir")
     t = sub.add_parser("selftest")
-    t.add_argument("names", nargs="*", choices=sorted(SCENARIOS))
+    t.add_argument("names", nargs="*", choices=sorted(SCENARIOS) + sorted(FEATURES))
     t.add_argument("--live", action="store_true", help="the live (GPU) path instead of recorded sweeps")
     t.add_argument("--out")
     t.add_argument("--ffmpeg")
@@ -396,6 +499,8 @@ def main():
     if a.cmd == "list":
         for k, v in SCENARIOS.items():
             print(f"{k:10s} {v['about']}")
+        for k, v in FEATURES.items():
+            print(f"{k:10s} (feature) {v}")
     elif a.cmd == "render":
         render(scenario(a.scenario, seconds=a.seconds, lag_ms=a.lag_ms), a.out, a.ffmpeg, split=a.split)
     elif a.cmd == "check":

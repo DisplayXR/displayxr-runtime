@@ -232,6 +232,10 @@ BLUR_MIN_SHARP = 0.25     # --reject-blur: edge sharpness of the blurriest marke
 BLUR_MAX_MOTION = 30.0    # --reject-blur: px the screen moved in the camera image per 1/30 s
 REFLECT_MARGIN = 15.0     # --mask-reflections: black-row camera level above the lens's darkest
                           # segments that marks a segment as under a reflection
+REFLECT_WARN = 0.40       # without --mask-reflections: warn when this share of lens frames shows a
+                          # reflection. Dec 7, 14 recorded sweeps: clean runs 0 % (the CPU analysis;
+                          # at most 18 % noted Dec 3), three with room light on the glass 64-70 %,
+                          # the simulated light-on run 100 %.
 
 
 def _seg_xt(r, skip=None):
@@ -513,7 +517,34 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
     swapped = [w for w in used if min(w["L"], w["R"]) > 200]
     rep["same_view_windows"] = len(flat)
     rep["swapped_windows"] = len(swapped)
+    rep["reflection_seen"] = reflection_seen(recs)
     return rep
+
+
+def reflection_seen(recs):
+    """How many lens frames show room light on the glass (reflection_segments), counting what the
+    crosstalk was read from (after --mask-reflections that is the corrected record, so a corrected
+    run shows ~none). A reflection lifts the black row, which is every segment's zero, so crosstalk
+    reads LOW, and a lit room can pass a bad weave. -> {lens_frames, flagged, share}"""
+    n = k = 0
+    for r in recs:
+        if r.get("xt") is None or not r.get("seg"):
+            continue
+        hit = reflection_segments(r["seg"])
+        if hit is None:
+            continue
+        n += 1
+        k += bool(hit)
+    return {"lens_frames": n, "flagged": k, "share": round(k / n, 3) if n else None}
+
+
+def reflection_warning(rep):
+    """A sentence when much of the run was under a reflection and nothing corrected it, else None."""
+    rs = rep.get("reflection_seen") or {}
+    if rs.get("share") is None or rs["share"] < REFLECT_WARN:
+        return None
+    return (f"WARNING: room light reflected on the screen in {100 * rs['share']:.0f} % of lens frames; "
+            "crosstalk reads LOW under a reflection: turn the light off or rerun with --mask-reflections")
 
 
 def judge(rep, max_crosstalk):
@@ -533,6 +564,9 @@ def judge(rep, max_crosstalk):
            if rep.get("covered_x_mm") else "")
     text = (f"worst crosstalk {worst:.1f} %{where} (median L {rep['median']['L']} % R {rep['median']['R']} %, "
             f"{rep['windows_used']} windows{cov})")
+    warn = reflection_warning(rep)
+    if warn:
+        text += "; " + warn
     return worst <= max_crosstalk, text
 
 

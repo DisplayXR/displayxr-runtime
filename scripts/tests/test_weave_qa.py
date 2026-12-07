@@ -543,6 +543,22 @@ class ReflectionFit(unittest.TestCase):
         import sweep
         self.assertEqual(sweep.reflection_segments(self.seg([160, 200, 203, 179, 160, 160, 160, 160])), set())
 
+    def test_a_run_mostly_under_a_reflection_warns_but_keeps_its_verdict(self):
+        """A reflection reads crosstalk LOW (sim light-on: 0.2 % for a true 2.5 %): the run says so."""
+        import sweep
+        streak = self.seg([160, 160, 160, 160, 200, 203, 160, 160])
+        clean = self.seg([160] * 8)
+        recs = [{"xt": 2.0, "seg": streak}] * 7 + [{"xt": 2.0, "seg": clean}] * 3 + [{"xt": None, "seg": streak}]
+        seen = sweep.reflection_seen(recs)
+        self.assertEqual((seen["lens_frames"], seen["flagged"]), (10, 7))
+        rep = {"same_view_windows": 0, "swapped_windows": 0, "windows_used": 9, "reflection_seen": seen,
+               "worst": {"L": 2.5, "R": 2.4, "camera_mm": [10.0, 0.0, 550.0]}, "median": {"L": 2.0, "R": 2.0}}
+        ok, text = sweep.judge(rep, 15.0)
+        self.assertTrue(ok)
+        self.assertIn("--mask-reflections", text)
+        rep["reflection_seen"] = sweep.reflection_seen(recs[7:])           # clean: no warning
+        self.assertNotIn("WARNING", sweep.judge(rep, 15.0)[1])
+
 
 @unittest.skipUnless(HAVE_CV, "the native math checks needs numpy and opencv-python")
 class NativeMath(unittest.TestCase):
@@ -1458,6 +1474,51 @@ class Baseline(unittest.TestCase):
             with self.assertRaises(FileNotFoundError) as cm:
                 baseline.load("nope", d)
             self.assertIn("--save-baseline", str(cm.exception))
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py and sim.py import the OpenCV analysis")
+class SimulatedCamera(unittest.TestCase):
+    def test_positions_parse_and_a_typo_says_what_is_wrong(self):
+        import weave_qa
+        self.assertEqual(weave_qa.parse_positions("x=-150;x=0,z=600"), [{"x": -150.0}, {"x": 0.0, "z": 600.0}])
+        for bad in ("x0", "x=left", "w=10"):
+            with self.assertRaises(ValueError) as cm:
+                weave_qa.parse_positions(bad)
+            self.assertIn("--positions", str(cm.exception))
+
+    def test_lag_truth_stays_physical(self):
+        """The lag model was quadratic without a bound: 321 % crosstalk on a quick move."""
+        import numpy as np
+        import sim
+        tr = sim.truth(sim.scenario("lag", seconds=20.0))
+        self.assertLessEqual(float(np.max(tr["leak_pct"])), 2.5 + 60.0 + 1e-9)
+        self.assertGreater(float(np.max(tr["leak_pct"])), 10.0)              # still shows on the moves
+
+    def test_light_pair_takes_the_light_scenarios_and_asks_nothing(self):
+        import weave_qa
+        a = weave_qa.parse_args(["--sim", "good", "--sweep", "16", "--light-pair", "--out", tempfile.mkdtemp()])
+        seen = []
+        orig_run = weave_qa.run
+        weave_qa.run = lambda b, log=print: seen.append(b.sim) or {"passed": True, "out": b.out}
+        try:
+            with self.assertRaises(RuntimeError):                            # no frames from the fake runs
+                weave_qa.run_light_pair(a, log=lambda *_: None, ask=lambda *_: self.fail("asked for Enter"))
+        finally:
+            weave_qa.run = orig_run
+        self.assertEqual(seen, ["light-on", "light-off"])
+
+    def test_repeat_gives_each_run_its_own_noise_and_no_wait(self):
+        import weave_qa
+        a = weave_qa.parse_args(["--sim", "good", "--sweep", "16", "--repeat", "3", "--out", tempfile.mkdtemp()])
+        seeds, t0 = [], time.time()
+        orig_run = weave_qa.run
+        weave_qa.run = lambda b, log=print: seeds.append(b.sim_seed) or {"passed": True, "out": b.out}
+        try:
+            weave_qa.run_repeat(a, log=lambda *_: None)
+        finally:
+            weave_qa.run = orig_run
+        self.assertEqual(seeds, [101, 102, 103])
+        self.assertLess(time.time() - t0, a.repeat_gap)
 
 
 if __name__ == "__main__":
