@@ -875,6 +875,27 @@ sat_registration_current(void *ud, const char *id, const char *binary)
 }
 #endif
 
+#ifdef CONV_HAVE_HOST_PROXY
+//! `DisplayXR_conversion-host_<id>.stderr.log` in the per-user log directory
+//! (the id kept to a file-name-safe alphabet, as the host's own log does).
+static bool
+sat_stderr_log_path(const char *id, char *buf, size_t buf_size)
+{
+	char safe_id[64];
+	size_t k = 0;
+	for (const char *c = id != NULL ? id : "unknown"; *c != '\0' && k < sizeof(safe_id) - 1; c++) {
+		const char ch = *c;
+		const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+		                ch == '-' || ch == '_' || ch == '.';
+		safe_id[k++] = ok ? ch : '_';
+	}
+	safe_id[k] = '\0';
+	char name[128];
+	(void)snprintf(name, sizeof(name), "DisplayXR_conversion-host_%s.stderr.log", safe_id);
+	return service_spawn_user_log_path(name, buf, buf_size);
+}
+#endif
+
 /*!
  * Build the satellite proxy for @p e: the provider DLL is NOT loaded in the
  * service; the proxy spawns `displayxr-conversion-host` (lazily) and answers
@@ -899,7 +920,15 @@ satellite_host_create(const struct xrt_conversion_plugin_entry *e, struct conv_h
 	os_mutex_lock(&g.mtx);
 	cfg.adapter_luid = g.adapter_luid; // 0 until the GPU side attached (satellites_set_adapter)
 	os_mutex_unlock(&g.mtx);
-	// The host writes its own log (DisplayXR_conversion-host_<id>.<pid>_<ts>.log).
+	// The host writes its own log (DisplayXR_conversion-host_<id>.<pid>_<ts>.log),
+	// but a provider's own stderr never reaches it (a backend falling back to
+	// the CPU says so only there): the host's stdout / stderr go to one file per
+	// provider beside it, DisplayXR_conversion-host_<id>.stderr.log, bounded by
+	// the proxy (conv_host_proxy_config::log_path).
+	char log_path[1024];
+	if (sat_stderr_log_path(e->id, log_path, sizeof(log_path))) {
+		cfg.log_path = log_path;
+	}
 	// The GPU lane: Windows, NT-handle textures + the host's shared fence,
 	// observed on the CPU (the fence rule); POSIX, the Vulkan glue's OPAQUE_FD
 	// lane (no fences) -- on the ingest adapter only, so not before it is known.

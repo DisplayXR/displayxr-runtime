@@ -33,12 +33,13 @@ public class ConverterWordingTests
     private static string BuiltIn(bool hidden = false, string name = BuiltInRegisteredName) =>
         Provider("dp-lift", name, "BUILT_IN", hidden: hidden);
 
-    private static string TaskRow(int provider, string id, string task, bool selected, string state = "READY", string verdict = "selected") =>
+    private static string TaskRow(int provider, string id, string task, bool selected, string state = "READY", string verdict = "selected",
+                                  string backend = "") =>
         $$"""
         { "provider_index": {{provider}}, "provider": "{{id}}", "task": "{{task}}", "cap_id": 1, "composed": false,
           "state": "{{state}}", "reason": "none", "progress": 0, "selected": {{(selected ? "true" : "false")}},
           "order": 0, "verdict": "{{verdict}}", "licence_class": "COMMERCIAL", "streams": 0, "jobs_queued": 0,
-          "cpu_staging": false }
+          "cpu_staging": false, "backend": "{{backend}}" }
         """;
 
     private static StatusSnapshot Snapshot(IEnumerable<string> providers, IEnumerable<string>? tasks = null, string source = "service") =>
@@ -380,5 +381,23 @@ public class ConverterWordingTests
         Assert.EndsWith("id depth-video", fact.Text, StringComparison.Ordinal);
         Assert.DoesNotContain(row.DetailFacts, f => f.Label == "depth-video");
         Assert.Contains(row.DetailFacts, f => f.Label == "aux:acme-relight"); // unknown: the id itself
+    }
+
+    [Fact]
+    public void ATasksBackend_IsALineOfDetails_SoACpuFallbackShows()
+    {
+        // displayxr-conversion-open#24: a provider that fell back from its GPU backend to the CPU
+        // re-describes the capability with the CPU backend; the task still reads ready.
+        var s = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                         new[] { TaskRow(0, "acme", "depth-video", true, backend: "onnxruntime-cpu"),
+                                 TaskRow(0, "acme", "depth-mono", false, verdict: "behind") });
+        Assert.Equal("onnxruntime-cpu", s.Tasks[0].Backend);
+        var row = Assert.Single(Providers(s).Items);
+        var video = Assert.Single(row.DetailFacts, f => f.Label == "Depth from video");
+        Assert.Contains(" backend onnxruntime-cpu ", video.Text, StringComparison.Ordinal);
+        Assert.EndsWith("id depth-video", video.Text, StringComparison.Ordinal);
+        // No backend named: no backend part.
+        var photo = Assert.Single(row.DetailFacts, f => f.Label == "Depth from a photo");
+        Assert.DoesNotContain("backend", photo.Text, StringComparison.Ordinal);
     }
 }

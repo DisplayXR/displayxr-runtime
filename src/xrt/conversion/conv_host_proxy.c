@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef XRT_OS_WINDOWS
 #include "xrt/xrt_windows.h"
@@ -263,6 +264,7 @@ struct proxy
 	char provider_binary[1024];
 	char host_exe[1024];
 	char log_path[1024];
+	bool log_announced; //!< the log path's one WARN line was written (supervisor thread only)
 	struct conv_host_proxy_gpu_ops gpu;
 	bool have_gpu;
 
@@ -1319,6 +1321,109 @@ host_exited(struct proxy *p, int32_t code)
 	report_terminal(p);
 }
 
+/*
+ *
+ * The host's stdout / stderr file.
+ *
+ */
+
+#ifdef XRT_OS_WINDOWS
+//! UTF-8 -> UTF-16 into @p out; false if it does not fit.
+static bool
+px_widen(const char *in, wchar_t *out, int out_count)
+{
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, in, -1, out, out_count) > 0;
+}
+#endif
+
+//! Open @p path (UTF-8) with stdio @p mode; NULL on failure.
+static FILE *
+px_fopen(const char *path, const char *mode)
+{
+#ifdef XRT_OS_WINDOWS
+	wchar_t wpath[1024], wmode[8];
+	if (!px_widen(path, wpath, 1024) || !px_widen(mode, wmode, 8)) {
+		return NULL;
+	}
+	return _wfopen(wpath, wmode);
+#else
+	return fopen(path, mode);
+#endif
+}
+
+//! Move @p from over @p to (replacing it); false if it could not.
+static bool
+px_replace_file(const char *from, const char *to)
+{
+#ifdef XRT_OS_WINDOWS
+	wchar_t wfrom[1024], wto[1040];
+	if (!px_widen(from, wfrom, 1024) || !px_widen(to, wto, 1040)) {
+		return false;
+	}
+	return MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+	return rename(from, to) == 0;
+#endif
+}
+
+/*!
+ * Get the host's stdout / stderr file ready for a spawn: past
+ * CONV_HOST_PROXY_LOG_MAX_BYTES it moves to `<path>.1` (replacing the previous
+ * one), then one start line is appended so a reader can tell the incarnations
+ * apart. NULL (the host's output is discarded) when there is no path or the
+ * file cannot be written: a log must never be the reason a host does not start.
+ * The first time, one WARN names the file. Supervisor thread only.
+ */
+static const char *
+px_prepare_log(struct proxy *p)
+{
+	if (p->log_path[0] == '\0') {
+		return NULL;
+	}
+	FILE *f = px_fopen(p->log_path, "ab");
+	if (f != NULL && fseek(f, 0, SEEK_END) == 0) {
+		const long size = ftell(f);
+		if (size > 0 && (unsigned long)size > CONV_HOST_PROXY_LOG_MAX_BYTES) {
+			char old[sizeof(p->log_path) + 4];
+			(void)snprintf(old, sizeof(old), "%s.1", p->log_path);
+			fclose(f);
+			(void)px_replace_file(p->log_path, old); // kept appending to if it cannot move
+			f = px_fopen(p->log_path, "ab");
+		}
+	}
+	if (f == NULL) {
+		if (!p->log_announced) {
+			p->log_announced = true;
+			U_LOG_W("[conv:%s] cannot write %s: the host's stdout / stderr are discarded", p->provider_id,
+			        p->log_path);
+		}
+		return NULL;
+	}
+	struct timespec ts;
+	if (timespec_get(&ts, TIME_UTC) == 0) {
+		ts.tv_sec = time(NULL);
+	}
+	const time_t t = ts.tv_sec;
+	struct tm tm;
+#ifdef XRT_OS_WINDOWS
+	const bool have_tm = localtime_s(&tm, &t) == 0;
+#else
+	const bool have_tm = localtime_r(&t, &tm) != NULL;
+#endif
+	char when[32] = "?";
+	if (have_tm) {
+		(void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm);
+	}
+	(void)fprintf(f, "=== %s: starting the conversion host for %s (service pid %ld) ===\n", when, p->provider_id,
+	              os_process_current_pid());
+	fclose(f);
+	if (!p->log_announced) {
+		p->log_announced = true;
+		U_LOG_W("[conv:%s] the host's stdout / stderr go to %s", p->provider_id, p->log_path);
+	}
+	return p->log_path;
+}
+
 /*! Start the host. false: not running; *out_exit_code says how it ended
  *  (CONV_SUP_EXIT_SPAWN_FAILED when it never started, else the exit code of
  *  a host that quit before connecting its channel, e.g. 10 = ABI reject). */
@@ -1372,9 +1477,19 @@ do_spawn(struct proxy *p, int32_t *out_exit_code)
 	si.arg_count = n;
 	si.kill_on_parent_exit = true;
 	si.channel_child_handle = child_end;
-	si.log_path = p->log_path[0] != '\0' ? p->log_path : NULL;
+	si.log_path = px_prepare_log(p);
 	struct os_process *proc = NULL;
-	if (os_process_spawn(&si, &proc) != 0) {
+	int spawn_r = os_process_spawn(&si, &proc);
+	if (spawn_r != 0 && si.log_path != NULL) {
+		// Windows refuses the whole spawn when the log cannot be opened: the
+		// host still starts, without its output, and the file is not tried again.
+		U_LOG_W("[conv:%s] could not start the host with its output in %s: starting it without", p->provider_id,
+		        si.log_path);
+		p->log_path[0] = '\0';
+		si.log_path = NULL;
+		spawn_r = os_process_spawn(&si, &proc);
+	}
+	if (spawn_r != 0) {
 		U_LOG_W("[conv:%s] could not start %s", p->provider_id, p->host_exe);
 		os_native_handle_close(child_end);
 		os_channel_destroy(&ch);

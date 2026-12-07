@@ -119,7 +119,13 @@ struct conv_host_proxy_config
 	const char *const *extra_args;
 	uint32_t extra_arg_count;
 
-	//! Append the host's stdout / stderr here (NULL = discard).
+	/*! Append the host's stdout / stderr here (UTF-8 path; NULL = discard).
+	 *  This catches what never reaches the host's own log: a provider's
+	 *  fprintf(stderr) (a backend fallback, a library's warning) and anything
+	 *  printed before the host's logger starts or as it crashes. Before each
+	 *  spawn the file moves to `<path>.1` once past
+	 *  CONV_HOST_PROXY_LOG_MAX_BYTES, and one start line is appended. A file
+	 *  that cannot be written never stops the host: its output is discarded. */
 	const char *log_path;
 
 	/*! Spawn the host as soon as the proxy exists, to describe it. Default
@@ -151,6 +157,9 @@ struct conv_host_proxy_config
 	bool (*registration_current)(void *ud, const char *provider_id, const char *provider_binary);
 	void *registration_ud;
 };
+
+//! conv_host_proxy_config::log_path moves to `<path>.1` at a spawn past this size.
+#define CONV_HOST_PROXY_LOG_MAX_BYTES (1024u * 1024u)
 
 //! Default (and floor) of conv_host_proxy_config::connect_timeout_ms.
 #define CONV_HOST_PROXY_CONNECT_TIMEOUT_MS_DEFAULT 20000u
