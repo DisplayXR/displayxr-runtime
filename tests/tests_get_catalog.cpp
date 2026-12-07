@@ -27,6 +27,7 @@
 
 #include "get_core.h"
 #include "get_sig.h"
+#include "get_terms_text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1884,13 +1885,44 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
 		CHECK(std::string(x->reason).find("not the hash of its text") != std::string::npos);
 	}
-	SECTION("not https: no licence, no prerequisite row field")
+	SECTION("a terms_url that is not https fails CLOSED: the prerequisite is not installable, accepted or not")
 	{
-		std::string bad = lc_with_terms("http://example.com/r/EULA.txt");
-		Cat c2(bad.c_str());
-		REQUIRE(c2.rc == DXR_GET_OK);
-		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {});
-		CHECK(json(p).find("terms_url") == std::string::npos);
+		for (const char *url : {"http://example.com/r/EULA.txt", "file:///C:/EULA.txt", "", "ftp://x/EULA"}) {
+			INFO(url);
+			std::string bad = lc_with_terms(url);
+			Cat c2(bad.c_str());
+			REQUIRE(c2.rc == DXR_GET_OK);
+			for (const std::vector<std::string> &acc :
+			     {std::vector<std::string>{}, std::vector<std::string>{accept_v1}}) {
+				const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, acc);
+				const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+				REQUIRE(x != nullptr);
+				CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+				CHECK_FALSE(dxr_step_needs_work(x));
+				CHECK(std::string(x->reason).find("not https") != std::string::npos);
+				// Like a prerequisite of no definite licence text, or an unsigned one: its
+				// installer never runs, whatever was accepted.
+				for (int i = 0; i < p.n; i++) {
+					CHECK_FALSE(
+					    (p.steps[i].kind == DXR_STEP_EXTERNAL && dxr_step_needs_work(&p.steps[i])));
+				}
+				CHECK(p.needs_acceptance == 0); // nothing to accept: it is not offered at all
+				REQUIRE(p.n_prereqs == 1);
+				CHECK_FALSE(p.prereqs[0].installable);
+				CHECK_FALSE(p.prereqs[0].terms_accepted);
+				CHECK(json(p).find("terms_url") == std::string::npos); // never shown as a link
+			}
+		}
+		// Not a string at all: the same.
+		std::string odd = lc_with_terms(TERMS_URL);
+		const std::string from = std::string("\"terms_url\":\"") + TERMS_URL + "\"";
+		odd.replace(odd.find(from), from.size(), "\"terms_url\":42");
+		Cat c3(odd.c_str());
+		REQUIRE(c3.rc == DXR_GET_OK);
+		const dxr_step *y = step(plan_accepting(c3, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1}),
+		                         "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(y != nullptr);
+		CHECK(y->state == DXR_ST_NOT_FETCHABLE);
 	}
 	SECTION("dxr-get terms <name>: found by name, any case")
 	{
@@ -3768,3 +3800,290 @@ TEST_CASE("probe: only the deciding verbs and detect run it; list only when aske
 	CHECK_FALSE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &without, false, why, sizeof(why)));
 	CHECK(m.calls == 1);
 }
+
+/*
+ * A licence text as bytes (get_terms_text.h): what every front end shows must be
+ * exactly the bytes whose SHA-256 is accepted. FIXTURE texts only.
+ */
+
+namespace {
+
+struct Decoded
+{
+	dxr_terms_encoding enc;
+	std::string text, why;
+};
+
+Decoded
+decode(const std::string &bytes)
+{
+	char *out = nullptr, why[160];
+	size_t n = 0;
+	Decoded d;
+	d.enc =
+	    dxr_terms_decode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), &out, &n, why, sizeof(why));
+	d.text = out != nullptr ? std::string(out, n) : std::string();
+	d.why = why;
+	if (d.enc == DXR_TERMS_ENC_NONE) {
+		CHECK(out == nullptr);
+	}
+	free(out);
+	return d;
+}
+
+//! UTF-16 code units, little- or big-endian, after a BOM unless @p bom is false.
+std::string
+utf16(const std::u16string &s, bool le, bool bom = true)
+{
+	std::string b;
+	if (bom) {
+		b += le ? std::string("\xFF\xFE", 2) : std::string("\xFE\xFF", 2);
+	}
+	for (char16_t c : s) {
+		const char lo = static_cast<char>(c & 0xFF), hi = static_cast<char>(c >> 8);
+		b += le ? std::string{lo, hi} : std::string{hi, lo};
+	}
+	return b;
+}
+
+} // namespace
+
+TEST_CASE("licence text: only UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM, decoded exactly", "[get][terms]")
+{
+	SECTION("UTF-8, with and without its BOM")
+	{
+		Decoded a = decode("FIXTURE TERMS\r\n\tLine 2 \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80\f\n");
+		CHECK(a.enc == DXR_TERMS_ENC_UTF8);
+		CHECK(a.text == "FIXTURE TERMS\r\n\tLine 2 \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80\f\n");
+		Decoded b = decode(
+		    "\xEF\xBB\xBF"
+		    "FIXTURE TERMS\n");
+		CHECK(b.enc == DXR_TERMS_ENC_UTF8_BOM);
+		CHECK(b.text == "FIXTURE TERMS\n"); // the BOM is not shown
+		CHECK(decode("").enc == DXR_TERMS_ENC_UTF8);
+	}
+	SECTION("UTF-16 with its BOM: every character, not the first one or two a C string would keep")
+	{
+		const std::u16string t = u"FIXTURE TERMS Ü € \U0001F600 end\n";
+		for (bool le : {true, false}) {
+			Decoded d = decode(utf16(t, le));
+			CHECK(d.enc == (le ? DXR_TERMS_ENC_UTF16LE : DXR_TERMS_ENC_UTF16BE));
+			CHECK(d.text == "FIXTURE TERMS \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80 end\n");
+		}
+		CHECK(std::string(dxr_terms_encoding_word(DXR_TERMS_ENC_UTF16LE)) == "utf-16le");
+		CHECK(dxr_terms_encoding_parse("utf-16be") == DXR_TERMS_ENC_UTF16BE);
+		CHECK(dxr_terms_encoding_parse("UTF-8") == DXR_TERMS_ENC_NONE);
+		CHECK(dxr_terms_encoding_parse(nullptr) == DXR_TERMS_ENC_NONE);
+	}
+	SECTION("refused: a text that cannot be shown exactly as it is")
+	{
+		const std::u16string t = u"FIXTURE TERMS";
+		struct Case
+		{
+			std::string bytes;
+			const char *why;
+		};
+		const std::vector<Case> cases = {
+		    {utf16(t, true, false), "NUL"},                                       // UTF-16 without a BOM
+		    {std::string("AB\0CD", 5), "NUL"},                                    // a NUL cuts a C string
+		    {"FIXTURE \xFF TERMS", "not valid UTF-8"},                            // Latin-1, a legacy code page
+		    {"\xC0\xAF", "not valid UTF-8"},                                      // overlong
+		    {"\xE0\x80\xAF", "not valid UTF-8"},                                  // overlong
+		    {"\xED\xA0\x80", "not valid UTF-8"},                                  // a surrogate in UTF-8
+		    {"\xF4\x90\x80\x80", "not valid UTF-8"},                              // above U+10FFFF
+		    {"truncated \xE2\x82", "not valid UTF-8"},                            // cut short
+		    {"\x80 stray", "not valid UTF-8"},                                    // a stray continuation byte
+		    {"FIXTURE \x1B[8mhidden\x1B[0m", "control character"},                // ESC: a terminal acts on it
+		    {"bell\x07", "control character"},                                    //
+		    {"del\x7F", "control character"},                                     //
+		    {"c1 \xC2\x9B", "control character"},                                 // U+009B, CSI
+		    {utf16(t, true) + "A", "odd number of bytes"},                        //
+		    {utf16(u"x", true) + std::string("\x00\xD8", 2), "unpaired"},         // a high surrogate at the end
+		    {utf16(u"x", true) + std::string("\x00\xDC\x61\x00", 4), "unpaired"}, // a low one alone
+		    {utf16(u"x", true) + std::string("\x00\xD8\x61\x00", 4), "unpaired"}, // a high one, then no low
+		    {utf16(u"x", false) + std::string("\x00\x00", 2), "NUL"},             // a NUL in UTF-16
+		};
+		for (const Case &c : cases) {
+			INFO(c.why);
+			Decoded d = decode(c.bytes);
+			CHECK(d.enc == DXR_TERMS_ENC_NONE);
+			CHECK(d.text.empty());
+			CHECK(d.why.find(c.why) != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE("licence text: base64 carries the exact bytes, and only canonical base64 is read", "[get][terms]")
+{
+	const std::string bytes = std::string("\xFF\xFE\x46\x00\x49\x00\x58\x00\x00\xD8\x00", 11);
+	for (size_t n = 0; n <= bytes.size(); n++) {
+		const std::string in = bytes.substr(0, n);
+		char *b64 = dxr_base64_encode(reinterpret_cast<const uint8_t *>(in.data()), in.size());
+		REQUIRE(b64 != nullptr);
+		uint8_t *out = nullptr;
+		size_t len = 0;
+		REQUIRE(dxr_base64_decode(b64, &out, &len));
+		CHECK(std::string(reinterpret_cast<char *>(out), len) == in);
+		free(out);
+		free(b64);
+	}
+	char *b = dxr_base64_encode(reinterpret_cast<const uint8_t *>("FIXTURE"), 7);
+	CHECK(std::string(b) == "RklYVFVSRQ==");
+	free(b);
+	uint8_t *out = nullptr;
+	size_t len = 0;
+	for (const char *bad : {"RklYVFVSRQ=", "RklYVFVSRQ", "RklYVFVSRR==", "Rk=YVFVSRQ==", "RklY VFVSRQ==",
+	                        "RklYVFVSRQ=A", "RklYVFVS\nRQ==", "=AAA"}) {
+		INFO(bad);
+		CHECK_FALSE(dxr_base64_decode(bad, &out, &len));
+		CHECK(out == nullptr);
+	}
+	CHECK_FALSE(dxr_base64_decode(nullptr, &out, &len));
+}
+
+TEST_CASE("licence acceptance: who accepted is the interactive session's user, never the caller's word", "[get][terms]")
+{
+	auto user = [](bool known, uint32_t session, const char *name) {
+		dxr_session_user u;
+		memset(&u, 0, sizeof(u));
+		u.known = known;
+		u.session = session;
+		(void)snprintf(u.user, sizeof(u.user), "%s", name);
+		return u;
+	};
+	char who[300];
+	uint32_t s = 99;
+	SECTION("an engine started elevated from the user's desktop: its own session's user")
+	{
+		// Over-the-shoulder UAC: the process runs as the admin, in the standard user's session.
+		const dxr_session_user own = user(true, 2, "PC\\alice"), console = user(true, 1, "PC\\bob");
+		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "session");
+		CHECK(std::string(who) == "PC\\alice");
+		CHECK(s == 2);
+	}
+	SECTION("an engine started by a service or deployment tool (SYSTEM, session 0): the console's user")
+	{
+		const dxr_session_user own = user(true, 0, ""), console = user(true, 1, "CORP\\carol");
+		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "console");
+		CHECK(std::string(who) == "CORP\\carol");
+		CHECK(s == 1);
+	}
+	SECTION("nobody signed in anywhere: none, and no name is made up")
+	{
+		const dxr_session_user own = user(true, 0, "NT AUTHORITY\\SYSTEM"),
+		                       console = user(true, 0xFFFFFFFFu, "");
+		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "none");
+		CHECK(who[0] == '\0');
+		CHECK(s == 0);
+		const dxr_session_user unread = user(false, 3, "PC\\mallory"), empty = user(true, 1, "");
+		CHECK(std::string(dxr_accepter_pick(&unread, &empty, who, sizeof(who), &s)) == "none");
+		CHECK(std::string(dxr_accepter_pick(nullptr, nullptr, who, sizeof(who), nullptr)) == "none");
+	}
+}
+
+TEST_CASE("licence acceptance: the kept copy of a text is named by its hash", "[get][terms]")
+{
+	char name[80];
+	CHECK(dxr_terms_copy_name("1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E", name,
+	                          sizeof(name)));
+	CHECK(std::string(name) == SHA_TERMS_V1 ".txt");
+	CHECK_FALSE(dxr_terms_copy_name("..\\..\\evil", name, sizeof(name)));
+	CHECK(name[0] == '\0');
+	CHECK_FALSE(dxr_terms_copy_name(SHA_TERMS_V1, name, 68)); // no room for the NUL
+	CHECK_FALSE(dxr_terms_copy_name(nullptr, name, sizeof(name)));
+}
+
+#ifdef _WIN32
+/*
+ * The kept copy itself (get_terms_store.c), on the Windows CI runner: written
+ * under a temporary root instead of %ProgramData%. Locking the folders to
+ * Administrators needs an elevated process (the CI runner is one); elsewhere
+ * the test says so and stops.
+ */
+#include "get_terms_store.h"
+
+#include <windows.h>
+#include <aclapi.h>
+#include <shlobj.h>
+
+TEST_CASE("licence acceptance: the accepted text is kept, verified, locked to administrators", "[get][terms][win]")
+{
+	if (!IsUserAnAdmin()) {
+		WARN("not elevated: the kept copy cannot be locked to Administrators here; skipped");
+		return;
+	}
+	wchar_t tmp[MAX_PATH], root[MAX_PATH];
+	REQUIRE(GetTempPathW(MAX_PATH, tmp) > 0);
+	(void)_snwprintf(root, MAX_PATH, L"%lsdxr-terms-test-%lu", tmp, (unsigned long)GetCurrentProcessId());
+	REQUIRE(CreateDirectoryW(root, NULL));
+	// FIXTURE text: UTF-16LE with its BOM, "FIXTURE LIZENZ Ü v1\n".
+	const std::string text = utf16(u"FIXTURE LIZENZ Ü v1\n", true);
+	const char *sha = "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b";
+	wchar_t path[MAX_PATH];
+	char why[200] = {0};
+	const bool kept = dxr_terms_keep_copy(root, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why));
+	INFO(why);
+	REQUIRE(kept);
+	CHECK(wcsstr(path,
+	             L"\\DisplayXR\\Catalog\\AcceptedTerms\\"
+	             L"afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b.txt") != nullptr);
+	// The bytes as accepted, whole (a NUL every other byte is not the end of it).
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+	REQUIRE(f != INVALID_HANDLE_VALUE);
+	char back[256];
+	DWORD got = 0;
+	CHECK(ReadFile(f, back, sizeof(back), &got, NULL));
+	CloseHandle(f);
+	CHECK(std::string(back, got) == text);
+	// Again: kept as it is. A text that is not of the hash: refused, and nothing replaced.
+	CHECK(dxr_terms_keep_copy(root, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why)));
+	CHECK_FALSE(dxr_terms_keep_copy(root, sha, "FIXTURE OTHER TEXT", 18, path, MAX_PATH, why, sizeof(why)));
+	CHECK(std::string(why).find("does not hash") != std::string::npos);
+	CHECK_FALSE(dxr_terms_keep_copy(root, "not a hash", "x", 1, path, MAX_PATH, why, sizeof(why)));
+	// The folder: a protected DACL (nothing inherited), Users may read and not write.
+	wchar_t dir[MAX_PATH];
+	(void)_snwprintf(dir, MAX_PATH, L"%ls\\DisplayXR\\Catalog\\AcceptedTerms", root);
+	PSECURITY_DESCRIPTOR sd = NULL;
+	PACL dacl = NULL;
+	REQUIRE(GetNamedSecurityInfoW(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) ==
+	        ERROR_SUCCESS);
+	SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+	DWORD rev = 0;
+	REQUIRE(GetSecurityDescriptorControl(sd, &ctl, &rev));
+	CHECK((ctl & SE_DACL_PROTECTED) != 0);
+	bool users_write = false;
+	for (DWORD i = 0; dacl != NULL && i < dacl->AceCount; i++) {
+		ACCESS_ALLOWED_ACE *ace = NULL;
+		if (GetAce(dacl, i, (void **)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+		    IsWellKnownSid((PSID)&ace->SidStart, WinBuiltinUsersSid)) {
+			users_write =
+			    users_write || (ace->Mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE)) != 0;
+		}
+	}
+	CHECK_FALSE(users_write);
+	LocalFree(sd);
+	// A junction on the way is refused.
+	wchar_t root2[MAX_PATH];
+	(void)_snwprintf(root2, MAX_PATH, L"%ls-link", root);
+	(void)CreateDirectoryW(root2, NULL);
+	(void)_snwprintf(dir, MAX_PATH, L"%ls\\DisplayXR", root2);
+	REQUIRE(CreateDirectoryW(dir, NULL));
+	wchar_t catalog_dir[MAX_PATH];
+	(void)_snwprintf(catalog_dir, MAX_PATH, L"%ls\\DisplayXR\\Catalog", root2);
+	if (CreateSymbolicLinkW(catalog_dir, tmp, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+		CHECK_FALSE(
+		    dxr_terms_keep_copy(root2, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why)));
+		CHECK(std::string(why).find("not a plain folder") != std::string::npos);
+		(void)RemoveDirectoryW(catalog_dir);
+	}
+	// Clean up (the folders are the test's; an elevated process may change their DACL back).
+	SHFILEOPSTRUCTW op = {};
+	wchar_t both[2 * MAX_PATH + 2] = {0};
+	(void)_snwprintf(both, MAX_PATH, L"%ls", root);
+	(void)_snwprintf(both + wcslen(both) + 1, MAX_PATH, L"%ls", root2);
+	op.wFunc = FO_DELETE;
+	op.pFrom = both;
+	op.fFlags = FOF_NO_UI;
+	(void)SHFileOperationW(&op);
+}
+#endif

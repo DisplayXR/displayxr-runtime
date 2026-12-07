@@ -42,7 +42,8 @@ dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]
 ```
 
 `ensure-for` and `install` also take `--accept-license <name>=<sha256>` (repeatable),
-`--front-end <name>` and `--accepted-by <DOMAIN\user>`: § Third-party licence acceptance.
+`--front-end <name>` and `--accepted-by <DOMAIN\user>` (a hint, recorded apart as
+`ClaimedBy`): § Third-party licence acceptance.
 
 Every verb also takes `--log-pipe <token>` (§ --log-pipe).
 
@@ -963,31 +964,84 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   unticked "I agree" box and keeps Install disabled until it is ticked, the runtime installer
   shows a licence page with unticked boxes. Nothing accepts on anyone's behalf; a silent
   installer accepts only what its command line names (`/ACCEPT_LICENSES=`, installer/Catalog.nsh).
+- **What a person reads is exactly what is accepted.** The hash is over the bytes served at
+  `terms_url`; every front end shows those bytes, decoded without loss, or offers nothing. A
+  licence text must be **UTF-8 (with or without a BOM) or UTF-16 LE / BE with its BOM**,
+  strictly valid (no overlong or truncated UTF-8, no surrogate in UTF-8, no unpaired surrogate
+  or odd length in UTF-16), and free of characters a screen does not show as themselves: NUL,
+  any other C0 control except TAB, LF, CR and FF, DEL, and the C1 controls U+0080..U+009F (a
+  terminal acts on an ESC sequence instead of showing it). The rules are one function in C,
+  `src/xrt/targets/get/get_terms_text.c` (the engine and `displayxr-cli` both link it), and its
+  C# twin `TermsText` in the Dashboard, held to the same fixtures. **Anything else fails
+  closed:** the text is not offered for acceptance, and the prerequisite is not installed
+  (exit 21 from `terms` and from `install` / `ensure-for`), until the catalog names a text that
+  qualifies.
 - **Recorded acceptance.** An acceptance is kept in
-  `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`: `Sha256`, `Url`, `AcceptedAt`
-  (UTC, ISO 8601), `AcceptedBy` (`--accepted-by`, the user the front end runs as: an elevated
-  engine may run as an administrator who is someone else; otherwise the engine's own user),
-  `FrontEnd` (`--front-end`: `cli`, `dashboard`, `installer`; `dxr-get` when none),
-  `ForItem` and `Version` (the prerequisite version installed). It is written after the
-  prerequisite's installer exits 0, and only for an acceptance given on that run. A recorded
-  `Sha256` equal to the catalog's is not asked for again; **a catalog naming another hash
-  (revised terms) is asked for again**, and accepting it overwrites the record. The key sits
-  beside the install receipts and is never read as one (it has no `Version` at its root).
+  `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>` (REG_SZ, UTF-16):
+
+  | value | what |
+  |---|---|
+  | `Sha256` | the hash of the accepted text |
+  | `Url` | where it was fetched (the link is overwritten in place when the wording changes, so it is not the evidence) |
+  | `TextPath` | the kept copy of the accepted text: `%ProgramData%\DisplayXR\Catalog\AcceptedTerms\<sha256>.txt` (below) |
+  | `AcceptedAt` | UTC, ISO 8601 |
+  | `AcceptedBy` | **who accepted, as the engine itself establishes it**: the user signed in to the interactive session the engine runs in (`ProcessIdToSessionId`, then `WTSQuerySessionInformation` `WTSUserName` / `WTSDomainName`). An engine started through UAC, over the shoulder too, still runs in the signed-in user's session, so this is that user, not the administrator who typed a password. An engine in session 0 (a service, a deployment tool, SYSTEM) falls back to the user at the active console (`WTSGetActiveConsoleSessionId`). Empty when there is nobody |
+  | `AcceptedBySource` | `session`, `console` or `none`: how `AcceptedBy` was found |
+  | `SessionId` | that session |
+  | `ProcessUser` | the account the engine ran as (its token's user): an administrator, or `NT AUTHORITY\SYSTEM` |
+  | `ClaimedBy` | what the front end said (`--accepted-by`): **a hint only**, never the evidence. The CLI and the Dashboard pass their user; nothing a caller passes can change `AcceptedBy`. Deleted when a later acceptance passes none |
+  | `FrontEnd` | `--front-end`: `cli`, `dashboard`, `installer`; `dxr-get` when none |
+  | `ForItem`, `Version` | the item it was installed for, and the prerequisite version installed |
+
+  The record is written after the prerequisite's installer exits 0, and only for an
+  acceptance given on that run. A recorded `Sha256` equal to the catalog's is not asked for
+  again; **a catalog naming another hash (revised terms) is asked for again**, and accepting it
+  overwrites the record. The key sits beside the install receipts and is never read as one (it
+  has no `Version` at its root). Acceptance is per machine: once one user accepted a text,
+  another user of the same PC is not asked for that text again.
+- **The kept copy of the accepted text.** The record names a hash; the copy is what the hash
+  is of, so what was agreed to can be shown after the link's wording changes. Before any
+  installer runs, the engine writes the verified bytes, exactly as fetched (no re-encoding), to
+  `%ProgramData%\DisplayXR\Catalog\AcceptedTerms\<sha256>.txt`. The `Catalog` and
+  `AcceptedTerms` folders get a **protected DACL** (nothing inherited from ProgramData, where
+  any user may create folders): full control for SYSTEM and Administrators, read for Users,
+  owner Administrators, also over a folder someone created first. A folder on the way that is
+  a reparse point (a junction or link) is refused. The text goes to a temporary file in the
+  same folder, is flushed, hashed again, moved into place (`MoveFileEx`, replace, write-through)
+  and hashed once more; a copy already there with the right hash is kept as it is (the name is
+  the hash, so it is the same text). **A copy that cannot be kept and verified stops the run
+  (exit 21, nothing installed):** evidence that cannot be kept is no evidence.
+  (`src/xrt/targets/get/get_terms_store.c`.)
 - **Before anything is downloaded.** `ensure-for` / `install` check every external step's
   licence first. One not accepted: exit **44**, nothing changed (`--json`: the plan with
   `needs_acceptance`). Accepted: the engine fetches the text from `terms_url` (https, at most
   1 MiB) and checks its SHA-256 against the catalog's; a text that differs is exit **21**
-  (the text accepted is not the text published), one that cannot be fetched is exit **20**.
+  (the text accepted is not the text published), one that cannot be fetched is exit **20**, a
+  text no front end can show exactly is exit **21**, and so is a kept copy that cannot be
+  written and verified.
 - **Unattended sets.** `install --default` skips a candidate whose prerequisite waits for an
   acceptance, with the reason, installs the rest, and exits 44 when everything else
   succeeded, so the skip is visible. `ensure-for` leaves out a hardware match whose
   prerequisite waits (the item is reported not fetchable for that reason).
 - **`terms <name> [--json]`** fetches and checks the text for a front end to show:
-  `{name, url, sha256, size, actual_sha256, verified, accepted, text}` (`text` only when
-  `verified`). Exit 0, 21 (the text is not the catalog's hash: `verified` false, no `text`),
-  20 (cannot be fetched) or 40 (no prerequisite of that name names a licence).
-- **A catalog entry that names a licence without its hash** is treated as not installable
-  (`not fetchable`): there is no text that could be accepted.
+  `{name, url, sha256, size, actual_sha256, verified, accepted, bytes_base64, encoding,
+  displayable, display_error}`. **The text travels as bytes, not as a JSON string**: a JSON
+  string cannot carry a NUL or invalid UTF-8, and a UTF-16 text is both, so the old `text`
+  field showed one or two characters of a UTF-16 licence while its full hash was recorded.
+  `bytes_base64` is exactly the bytes that were hashed (only when `verified`); `encoding` is
+  the encoding found (`utf-8`, `utf-8-bom`, `utf-16le`, `utf-16be`, or null);
+  `display_error` says why a text is not `displayable`. A front end **hashes the bytes
+  itself** against the hash its plan names, decodes them with the shared rules in exactly the
+  declared encoding, and offers acceptance only when all of that holds; otherwise it shows
+  why and the link, and accepts nothing. Exit 0 (verified and displayable), 21 (the text is
+  not the catalog's hash: `verified` false, no bytes; or verified and not displayable), 20
+  (cannot be fetched) or 40 (no prerequisite of that name names a licence). Without `--json`
+  it prints the decoded text (UTF-8).
+- **A catalog entry that names a licence it cannot be held to is not installable** (`not
+  fetchable`, the prerequisite row's `installable` false), whatever `--accept-license` says:
+  a `terms_url` without `terms_sha256` (there is no text that could be accepted), and **any
+  `terms_url` that is not an `https://` URL** (or not a string): such an entry fails closed,
+  never open. `gen_catalog.py` already refuses to sign either.
 
 **Linux and macOS will need the same.** There is no engine there yet (ADR-064 step 5); when
 one installs a third-party prerequisite it must apply this rule, record the same evidence
@@ -1014,7 +1068,10 @@ and the full text (only a text whose hash is the one the plan names), and asks
 "Type 'I agree' to accept". Anything else, an empty line or the end of input declines. On
 "I agree" the command is planned again with `--accept-license`, and every engine call,
 the elevated one included, gets `--accept-license`, `--front-end cli` and `--accepted-by`
-(the user running the CLI). Otherwise (`--json`, no terminal, declined) the item exits 44
+(the user running the CLI: a hint the engine records as `ClaimedBy`). The text shown is the
+bytes of `terms --json`, hashed by the CLI against the plan's hash and decoded with the shared
+rules in the declared encoding (to a console as UTF-16, so every character shows as itself); a
+text that fails any of that is not offered, and the item exits 44. Otherwise (`--json`, no terminal, declined) the item exits 44
 and the message names the licence and the `--accept-license "<name>=<sha256>"` to pass.
 `--accept-license` on the command line skips the question.
 ```

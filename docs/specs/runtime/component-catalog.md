@@ -354,8 +354,11 @@ An `external` entry has two supported forms:
   acceptance): it fetches the text, checks it against `terms_sha256`, shows it with an
   unticked "I agree" box or an "I agree" prompt, and records the acceptance. The hash names
   the exact text accepted, so revised terms (a new hash) are asked for again, and a text that
-  does not match the hash is refused. A client never asks for a copy it leaves alone, and
-  drops a URL that is not `https`. Validation: `terms_url` without a valid `terms_sha256`, or
+  does not match the hash is refused. The text must be one a client can show exactly (UTF-8,
+  with or without a BOM, or UTF-16 with its BOM, without control characters: dxr-get.md);
+  another is never offered, and the prerequisite is not installed. A client never asks for a
+  copy it leaves alone. A `terms_url` that is not `https` makes the prerequisite **not
+  installable** (fail closed), never a prerequisite without a licence. Validation: `terms_url` without a valid `terms_sha256`, or
   `terms_sha256` / `terms_size` without `terms_url`, is an error.
 
   The generator **fails closed**: a prerequisite whose licence text cannot be established

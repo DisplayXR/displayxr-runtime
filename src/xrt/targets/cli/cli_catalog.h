@@ -198,10 +198,18 @@ struct cli_catalog_ops
 	bool (*read_line)(void *ud, char *line, size_t cap);
 
 	/*!
-	 * The user running this CLI (`DOMAIN\user`), recorded with an acceptance
-	 * by the engine, which may run elevated as someone else. May be NULL.
+	 * The user running this CLI (`DOMAIN\user`), handed to the engine as
+	 * `--accepted-by`. Only a hint, recorded apart as `ClaimedBy`: who accepted
+	 * is the interactive session's user, which the engine finds itself. May be NULL.
 	 */
 	bool (*user_name)(void *ud, char *name, size_t cap);
+
+	/*!
+	 * Write the UTF-8 text @p text (@p len bytes) to @p f so that every
+	 * character shows as itself (Windows: a console gets it as UTF-16 through
+	 * WriteConsoleW, whatever its code page). May be NULL: written as bytes.
+	 */
+	void (*write_text)(void *ud, FILE *f, const char *text, size_t len);
 
 	FILE *out; //!< results (stdout)
 	FILE *err; //!< messages (stderr)
@@ -248,7 +256,8 @@ struct cli_catalog_request
 	//! `--accept-license <name>=<sha256>` (install / update): handed to the engine as given.
 	const char *accept[CLI_CATALOG_MAX_ACCEPT];
 	int n_accept;
-	//! Who accepted (`--accepted-by` to the engine); set by the front end, never from the command line.
+	//! The front end's word for who accepted (`--accepted-by`: a hint the engine records apart); never from the
+	//! command line.
 	const char *accepted_by;
 };
 
@@ -372,6 +381,21 @@ cli_catalog_os_absolute_path(void *ud, const char *path, char *out, size_t cap);
 
 bool
 cli_catalog_os_read_line(void *ud, char *line, size_t cap);
+
+void
+cli_catalog_os_write_text(void *ud, FILE *f, const char *text, size_t len);
+
+/*!
+ * The licence text of a `dxr-get terms <name> --json` answer @p doc, as this
+ * CLI shows it: only when the engine verified it, the answer names the hash
+ * @p want_sha (the plan's), the bytes it carries (`bytes_base64`) hash to that
+ * here, and they decode, with the strict rules of get_terms_text.h, in exactly
+ * the encoding the answer declares. True with the UTF-8 text in @p text
+ * (malloc'd; the caller frees). False otherwise, with @p why (empty when the
+ * engine's exit code says it better): then nothing may be accepted.
+ */
+bool
+cli_catalog_terms_text(const struct cJSON *doc, const char *want_sha, char **text, size_t *len, char *why, size_t cap);
 
 bool
 cli_catalog_os_user_name(void *ud, char *name, size_t cap);

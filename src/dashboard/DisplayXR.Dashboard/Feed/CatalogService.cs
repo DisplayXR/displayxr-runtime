@@ -40,8 +40,9 @@ public static class CatalogCommands
     /// <c>install</c> with the licences the user accepted in the dialog: one
     /// <c>--accept-license &lt;name&gt;=&lt;sha256&gt;</c> each (the exact text, by its hash), then the
     /// evidence the engine records with them: <c>--front-end dashboard</c> and <c>--accepted-by</c>, the
-    /// user at this (unelevated) Dashboard, not the account an elevated engine runs as. No acceptance:
-    /// the plain command, byte for byte.
+    /// user at this Dashboard as it knows them. That is only a hint, recorded apart (<c>ClaimedBy</c>): the
+    /// engine finds who accepted itself (the interactive session's user). No acceptance: the plain
+    /// command, byte for byte.
     /// </summary>
     public static CliArgs Install(string id, IReadOnlyList<TermsAcceptance>? accepted, string? acceptedBy = null)
     {

@@ -768,13 +768,30 @@ dxr_os_terms_supported(void)
 	return false;
 }
 
+bool
+dxr_os_terms_keep_copy(
+    const char *sha256, const void *text, size_t len, char *path_out, size_t path_cap, char *why, size_t why_cap)
+{
+	(void)sha256;
+	(void)text;
+	(void)len;
+	if (path_cap > 0) {
+		path_out[0] = '\0';
+	}
+	(void)snprintf(why, why_cap, "%s", "keeping an accepted licence text is not supported on this platform yet");
+	return false;
+}
+
 int
-dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap)
+dxr_os_terms_record(
+    const struct dxr_terms_evidence *e, char *who, size_t who_cap, const char **source, uint32_t *session)
 {
 	(void)e;
 	if (who_cap > 0) {
 		who[0] = '\0';
 	}
+	*source = "none";
+	*session = 0;
 	return -1;
 }
 

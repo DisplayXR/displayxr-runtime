@@ -42,7 +42,7 @@ endif()
 # own static lib so the unit test (tests_cli_catalog) drives it with a fake
 # engine, and so the MinGW compile check covers its Windows half
 # (scripts/build-mingw-check.sh cli_catalog) without the rest of the CLI.
-add_library(cli_catalog STATIC cli_catalog.c cli_catalog_os.c cli_catalog.h)
+add_library(cli_catalog STATIC cli_catalog.c cli_catalog_os.c cli_catalog.h ../get/get_terms_text.c)
 target_link_libraries(cli_catalog PUBLIC xrt-interfaces PRIVATE aux_util xrt-external-cjson)
 target_include_directories(cli_catalog PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # get_signers.h: the first-party signer names; get_log_channel.h: the name of the log pipe.

@@ -13,6 +13,7 @@ set(_dxr_get_common
     get_core.c
     get_verify.c
     get_sig.c
+    get_terms_text.c
     ${_dxr_get_ext}/monocypher/monocypher.c
     ${_dxr_get_ext}/monocypher/monocypher-ed25519.c
     ${_dxr_get_ext}/cjson/cjson/cJSON.c
@@ -24,11 +25,12 @@ set(_dxr_get_common
 if(WIN32)
 	add_executable(
 		dxr-get ${_dxr_get_common} get_os_win.c get_http_win.c get_verify_win.c get_detect_win.c get_probe_win.c
+		get_terms_store.c
 		)
 	target_compile_definitions(
 		dxr-get PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE DXR_GET_PLATFORM="windows-x64"
 		)
-	target_link_libraries(dxr-get PRIVATE winhttp wintrust crypt32 bcrypt setupapi shell32 ole32 advapi32)
+	target_link_libraries(dxr-get PRIVATE winhttp wintrust crypt32 bcrypt setupapi shell32 ole32 advapi32 wtsapi32)
 	if(MSVC)
 		# Static CRT: it is copied into other installers and run on boxes that
 		# may not have the VC++ redistributable yet.

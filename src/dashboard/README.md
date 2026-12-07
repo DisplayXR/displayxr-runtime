@@ -281,13 +281,20 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
     `dxr-get terms <name> --json` (the engine fetches it and checks its sha256 against the
     catalog's; a text that does not match, or that cannot be fetched, is shown as an error and is
     never shown as the text to accept), and an **unchecked** "I agree to the <name> licence" box.
+    The text arrives as the exact bytes (`bytes_base64`) with the encoding the engine found; the
+    Dashboard hashes them against the plan's `terms_sha256` itself and decodes them with
+    `Model/LicenceAcceptance.cs` `TermsText` (the C# twin of the engine's `get_terms_text.c`:
+    UTF-8, UTF-8 with a BOM, UTF-16 with a BOM; no NUL or control characters). A text that fails
+    is shown as an error ("cannot be shown here exactly as it is") and its box can never be ticked.
     **Install stays disabled until every box is ticked over a verified text**; Cancel installs
     nothing ("Nothing was changed"). The box can only be ticked by the user.
   - Install then passes `--accept-license <name>=<terms_sha256>` (the hash of the text that was
-    shown), `--front-end dashboard` and `--accepted-by <DOMAIN\user>` (the user at the unelevated
-    Dashboard, not the elevated engine's account) to both the unelevated first ask and the elevated
+    shown), `--front-end dashboard` and `--accepted-by <DOMAIN\user>` (the user at the Dashboard: a hint
+    the engine records apart as `ClaimedBy`) to both the unelevated first ask and the elevated
     run. The engine records the evidence per machine
-    (`HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`) once the prerequisite installed.
+    (`HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`) once the prerequisite installed,
+    with who accepted as it finds them itself (the interactive session's user) and a kept copy
+    of the accepted text (`TextPath`).
   - **A recorded acceptance of the same text asks nothing** (`terms_accepted`, no
     `needs_acceptance`); **revised terms** (a new `terms_sha256`) ask again.
   - **Exit 44** (`CatalogExit.NeedsAcceptance`): the engine still wants an acceptance (the list was

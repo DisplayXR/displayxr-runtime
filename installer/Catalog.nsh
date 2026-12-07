@@ -90,7 +90,10 @@
 ; with an acceptance of exactly that licence text: --accept-license
 ; "<name>=<sha256 of the text>", or one already recorded on this machine with
 ; the same hash (HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>: Sha256,
-; Url, AcceptedAt, AcceptedBy, FrontEnd, ForItem, Version, written by dxr-get).
+; Url, TextPath, AcceptedAt, AcceptedBy, AcceptedBySource, SessionId,
+; ProcessUser, ClaimedBy, FrontEnd, ForItem, Version, written by dxr-get; who
+; accepted is the interactive session's user, which dxr-get finds itself, so a
+; silent run as SYSTEM records the console user or none, never SYSTEM as them).
 ; Without it dxr-get refuses the item with exit 44 before it downloads or runs
 ; anything; revised terms (a new hash) are refused until accepted again.
 ;   Interactive: after the components page, a "Third-party licences" page

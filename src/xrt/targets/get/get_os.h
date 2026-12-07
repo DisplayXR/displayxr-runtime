@@ -220,15 +220,28 @@ dxr_os_probe_run(const dxr_pchar *path,
 bool
 dxr_os_terms_supported(void);
 
+/*!
+ * Keep a copy of the accepted licence text @p text (@p len bytes, SHA-256
+ * @p sha256) before anything is installed: Windows
+ * `%ProgramData%\DisplayXR\Catalog\AcceptedTerms\<sha256>.txt` under a
+ * restricted ACL (get_terms_store.h). @p path_out gets its path (UTF-8).
+ * false with @p why when it cannot be kept, and always where
+ * dxr_os_terms_supported() is false.
+ */
+bool
+dxr_os_terms_keep_copy(
+    const char *sha256, const void *text, size_t len, char *path_out, size_t path_cap, char *why, size_t why_cap);
+
 //! What an acceptance given on this run is recorded with (all UTF-8; NULL or "" when not known).
 struct dxr_terms_evidence
 {
 	const char *name;        //!< the prerequisite's name (dxr_terms_name_ok)
 	const char *sha256;      //!< of the accepted text
 	const char *url;         //!< where the text is
+	const char *text_path;   //!< the kept copy (dxr_os_terms_keep_copy)
 	const char *accepted_at; //!< UTC, ISO 8601
 	const char *front_end;   //!< `--front-end`
-	const char *claimed_by;  //!< `--accepted-by`: the front end's word for who accepted
+	const char *claimed_by;  //!< `--accepted-by`: the front end's word for who accepted, recorded apart
 	const char *for_item;    //!< the item that needed the prerequisite
 	const char *version;     //!< the version of the prerequisite installed
 };
@@ -236,12 +249,16 @@ struct dxr_terms_evidence
 /*!
  * Record the evidence of an acceptance, once the prerequisite it allowed was
  * installed: Windows `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`.
- * @p who gets who is recorded as having accepted. Returns 1 recorded, 0
- * recorded in part, -1 not recorded (and always -1 where
- * dxr_os_terms_supported() is false).
+ * Who accepted is established here, never taken from the caller: the user of
+ * the interactive session the engine runs in, else the user at the console
+ * (dxr_accepter_pick). @p who gets that user ("" when none), @p source how it
+ * was found ("session", "console", "none"), @p session its session id.
+ * Returns 1 recorded, 0 recorded in part, -1 not recorded (and always -1
+ * where dxr_os_terms_supported() is false).
  */
 int
-dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap);
+dxr_os_terms_record(
+    const struct dxr_terms_evidence *e, char *who, size_t who_cap, const char **source, uint32_t *session);
 
 /*
  * The service, around an installer that replaces something it loads.
