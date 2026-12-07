@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -285,21 +286,35 @@ struct Cat
 	std::string error;
 };
 
-dxr_plan
+/*!
+ * A plan on the heap. A dxr_plan is large (tens of KiB), and a test case holds
+ * several: on the stack they overflow the 1 MiB Windows default (MSVC gives
+ * every SECTION's locals their own room in one frame). Kept until the process
+ * ends.
+ */
+dxr_plan &
+fresh_plan()
+{
+	static std::vector<std::unique_ptr<dxr_plan>> pool;
+	pool.push_back(std::make_unique<dxr_plan>());
+	return *pool.back();
+}
+
+dxr_plan &
 plan(
     Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, const char *min_runtime = nullptr, bool no_runtime = false)
 {
-	dxr_plan p;
+	dxr_plan &p = fresh_plan();
 	dxr_env e = m.env();
 	dxr_plan_opts opts = {no_runtime};
 	dxr_make_plan(&cat.c, &e, x, min_runtime, mode, &opts, &p);
 	return p;
 }
 
-dxr_plan
+dxr_plan &
 default_plan(Cat &cat, Machine &m, bool no_runtime = false)
 {
-	dxr_plan p;
+	dxr_plan &p = fresh_plan();
 	dxr_env e = m.env();
 	dxr_plan_opts opts = {no_runtime};
 	dxr_make_default_plan(&cat.c, &e, &opts, &p);
@@ -484,7 +499,7 @@ TEST_CASE("ensure-for browser: same plan from schema 1 and schema 2")
 	for (const char *body : {V1, V2}) {
 		Cat cat(body);
 		Machine m; // nothing installed, no Leia display
-		dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+		dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
 		REQUIRE(p.n == 1);
 		CHECK(std::string(p.steps[0].component) == "runtime");
 		CHECK(p.steps[0].state == DXR_ST_MISSING);
@@ -497,12 +512,12 @@ TEST_CASE("ensure-for browser: same plan from schema 1 and schema 2")
 		// --min-runtime replaces the catalog's floor for X.
 		m.sz[RT_VER] = "2.65.0";
 		CHECK(plan(cat, m, "browser", DXR_PLAN_ENSURE).steps[0].state == DXR_ST_OK);
-		dxr_plan p2 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.68.0");
+		dxr_plan &p2 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.68.0");
 		CHECK(p2.steps[0].state == DXR_ST_TOO_OLD);
 		CHECK(std::string(p2.steps[0].required) == ">=2.68.0");
 
 		// A floor the catalog's runtime cannot satisfy: not fetchable (exit 40), as before.
-		dxr_plan p3 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.99.0");
+		dxr_plan &p3 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.99.0");
 		CHECK(p3.steps[0].state == DXR_ST_NOT_FETCHABLE);
 		CHECK(p3.gate == DXR_GET_NOT_FETCHABLE);
 		CHECK(p3.todo == 0);
@@ -522,7 +537,7 @@ TEST_CASE("ensure-for: a hardware item installs on high-confidence evidence only
 
 		// High confidence: the plug-in is wanted and its own floor joins the runtime's.
 		m.edids = {{44048, 16711}};
-		dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+		dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
 		REQUIRE(p.n == 2);
 		CHECK(std::string(p.steps[0].component) == "runtime");
 		CHECK(p.steps[0].state == DXR_ST_TOO_OLD); // 2.64.0 < the plug-in's 2.66.8
@@ -564,7 +579,7 @@ TEST_CASE("plan JSON: the flat shape deployed installers scan")
 	Cat cat(V2);
 	Machine m;
 	m.edids = {{44048, 16711}};
-	dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.62.0");
+	dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.62.0");
 	std::string js = json(p);
 	INFO(js);
 	std::vector<Scanned> s = installer_scan(js);
@@ -604,7 +619,7 @@ TEST_CASE("skip-if-current: an item at the catalog's version is not downloaded")
 	Cat cat(V2);
 	Machine m;
 	m.sz[RT_VER] = "2.70.0";
-	dxr_plan p = plan(cat, m, "runtime", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "runtime", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 1);
 	CHECK(p.steps[0].state == DXR_ST_OK);
 	CHECK(p.steps[0].current);
@@ -657,7 +672,7 @@ TEST_CASE("requires: prerequisites first, an external prerequisite's asset befor
 {
 	Cat cat(V2);
 	Machine m; // bare machine
-	dxr_plan p = plan(cat, m, "acme.depth-pro", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "acme.depth-pro", DXR_PLAN_INSTALL);
 	INFO(text(p));
 	REQUIRE(p.n == 4);
 	CHECK(std::string(p.steps[0].component) == "runtime");
@@ -717,7 +732,7 @@ TEST_CASE("requires: a detection-only external prerequisite is reported, never i
 	Cat cat(V2);
 	Machine m;
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 2);
 	CHECK(p.steps[1].state == DXR_ST_MISSING); // the item still installs
 	CHECK(p.gate == DXR_GET_OK);
@@ -748,7 +763,7 @@ TEST_CASE("requires: an unknown item or a cycle fails the plan instead of loopin
 })json");
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
-	dxr_plan p = plan(cat, m, "a", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "a", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_NOT_FETCHABLE);
 	CHECK(std::string(p.gate_reason).find("cycle") != std::string::npos);
 	p = plan(cat, m, "c", DXR_PLAN_INSTALL);
@@ -775,7 +790,7 @@ TEST_CASE("gating: the runtime range")
 
 	// Inside [2.60.0, 2.69.99]: fine.
 	m.sz[RT_VER] = "2.69.3";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(step(p, "handco.hands")->state == DXR_ST_MISSING);
 
@@ -839,7 +854,7 @@ TEST_CASE("gating: the class ABI")
 	m.sz[RT_VER] = "2.69.0";
 
 	// The installed runtime does not publish its ABI: not checked, not refused, and said so.
-	dxr_plan p = plan(cat, m, "open-conversion", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "open-conversion", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(std::string(step(p, "open-conversion")->reason).find("ABI not checked") != std::string::npos);
 
@@ -983,7 +998,7 @@ TEST_CASE("trust: an unsigned or undelegated asset is not planned")
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
 	for (const char *id : {"unsigned", "undelegated"}) {
-		dxr_plan p = plan(cat, m, id, DXR_PLAN_INSTALL);
+		dxr_plan &p = plan(cat, m, id, DXR_PLAN_INSTALL);
 		REQUIRE(p.n == 1);
 		CHECK(p.steps[0].state == DXR_ST_NOT_FETCHABLE);
 		CHECK(p.gate == DXR_GET_NOT_FETCHABLE);
@@ -995,7 +1010,7 @@ TEST_CASE("install: a link-out item is reported with its listing, never fetched"
 {
 	Cat cat(V2);
 	Machine m;
-	dxr_plan p = plan(cat, m, "acme.viewer", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "acme.viewer", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 1);
 	CHECK(p.steps[0].state == DXR_ST_NOT_FETCHABLE);
 	CHECK(std::string(p.steps[0].reason).find("https://acme.example/viewer") != std::string::npos);
@@ -1374,7 +1389,7 @@ TEST_CASE("list: an external prerequisite's installer counts in download and ins
 			cJSON_Delete(all);
 		}
 		// `plan` agrees: the same bytes, the runtime (current here) contributing nothing.
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(p.total_download == want_download);
 		CHECK(p.total_size == want_install_size);
 	};
@@ -1475,7 +1490,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 		bool replaceable;
 		bool step; // an external step that needs work
 	};
-	auto check = [&](Want w) {
+	auto check = [&](Want w) -> dxr_plan & {
 		dxr_env e = m.env();
 		for (bool fixed : {false, true}) {
 			INFO("fixed_runtime=" << fixed);
@@ -1494,7 +1509,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
 			cJSON_Delete(all);
 		}
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		INFO(text(p));
 		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
 		CHECK((x != nullptr && dxr_step_needs_work(x)) == w.step);
@@ -1506,14 +1521,14 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 
 	SECTION("absent: installed before the item")
 	{
-		dxr_plan p = check({"install", false, true});
+		dxr_plan &p = check({"install", false, true});
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->state == DXR_ST_MISSING);
 		CHECK_FALSE(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->replace);
 	}
 	SECTION("Edition internal: updated before the item, and counted")
 	{
 		present("0.5.0+207.36565b7", "internal");
-		dxr_plan p = check({"update", true, true});
+		dxr_plan &p = check({"update", true, true});
 		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
 		CHECK(x->state == DXR_ST_TOO_OLD);
 		CHECK(x->replace);
@@ -1541,7 +1556,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	SECTION("no Edition, no licensing library, internal QA build at the catalog's number: updated")
 	{
 		present("0.5.1-v0.5.1-rc3-QA+18.abcdef0", nullptr);
-		dxr_plan p = check({"update", true, true});
+		dxr_plan &p = check({"update", true, true});
 		CHECK(std::string(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->installed) ==
 		      "0.5.1-v0.5.1-rc3-QA+18.abcdef0");
 	}
@@ -1551,7 +1566,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 		// legacy group's first two conditions hold; only `-leia` in Version keeps it from
 		// being reinstalled on every install/update of leia-conversion.
 		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
-		dxr_plan p = check({"none", false, false});
+		dxr_plan &p = check({"none", false, false});
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
 		CHECK(p.total_size == LC_SIZE);
 		CHECK(p.total_download == LC_SIZE);
@@ -1587,7 +1602,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 1;
-		dxr_plan p = check({"keep", true, false});
+		dxr_plan &p = check({"keep", true, false});
 		CHECK(text(p).find("kept as it is by this machine's setting") != std::string::npos);
 		// A zero is not an opt-out.
 		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 0;
@@ -1597,7 +1612,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.sz[item_ver] = "0.2.0";
-		dxr_plan p = check({"none", true, false});
+		dxr_plan &p = check({"none", true, false});
 		CHECK(p.todo == 0);
 		// `ensure-for` (the caller installs the item itself) does replace it.
 		p = plan(cat, m, "leia-conversion", DXR_PLAN_ENSURE, nullptr, true);
@@ -1607,7 +1622,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.sz[item_ver] = "0.1.0";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
 		CHECK(step(p, "leia-conversion")->state == DXR_ST_TOO_OLD);
 		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
@@ -1628,7 +1643,7 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
 	SECTION("absent: installed, no notice")
 	{
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("NOTICE-1") == std::string::npos);
 		CHECK(text(p).find("NOTICE-1") == std::string::npos);
 	}
@@ -1637,7 +1652,7 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "internal";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("\"notice\":\"NOTICE-1\"") != std::string::npos);
 		CHECK(text(p).find("Before ") != std::string::npos);
 		CHECK(text(p).find("NOTICE-1") != std::string::npos);
@@ -1654,7 +1669,7 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "leia";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("NOTICE-1") == std::string::npos);
 	}
 }
@@ -1701,7 +1716,7 @@ lc_with_terms(const char *url, const char *sha = SHA_TERMS_V1, const char *item_
 	return out;
 }
 
-dxr_plan
+const dxr_plan &
 plan_accepting(Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, std::vector<std::string> accept)
 {
 	static dxr_acceptance acc[DXR_MAX_ACCEPT];
@@ -1710,7 +1725,7 @@ plan_accepting(Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, std::vec
 		REQUIRE(dxr_acceptance_parse(a.c_str(), &acc[n]));
 		n++;
 	}
-	dxr_plan p;
+	dxr_plan &p = fresh_plan();
 	dxr_env e = m.env();
 	dxr_plan_opts opts = {true, acc, n};
 	dxr_make_plan(&cat.c, &e, x, nullptr, mode, &opts, &p);
@@ -1754,7 +1769,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 
 	SECTION("absent, nothing accepted: the plan stops before elevation (44), and says how to accept")
 	{
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(p.needs_acceptance == 1);
 		REQUIRE(p.n_prereqs == 1);
 		CHECK(p.prereqs[0].needs_acceptance);
@@ -1785,12 +1800,12 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(lq, "needs_acceptance")));
 		cJSON_Delete(all);
 		// ensure-for stops the same way.
-		dxr_plan pe = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_ENSURE, {});
+		const dxr_plan &pe = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_ENSURE, {});
 		CHECK(pe.needs_acceptance == 1);
 	}
 	SECTION("accepted on this run, for exactly that text: it runs, and the evidence is to be written")
 	{
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
 		CHECK(p.needs_acceptance == 0);
 		CHECK(p.prereqs[0].terms_accepted);
 		CHECK(p.prereqs[0].accepted_now);
@@ -1801,7 +1816,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		CHECK(x->prereq == 0);
 		CHECK(text(p).find("its licence is accepted") != std::string::npos);
 		// The name is matched without regard to case, the hash likewise.
-		dxr_plan p2 =
+		const dxr_plan &p2 =
 		    plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
 		                   {"LEIA CONVERSION RUNTIME=1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E"
 		                    "1E1E1E1E1E1E"});
@@ -1809,19 +1824,19 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 	}
 	SECTION("accepted for another text (a hash that is not the catalog's): refused")
 	{
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
-		                            {std::string(TERMS_NAME) + "=" + SHA_TERMS_V2});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                                   {std::string(TERMS_NAME) + "=" + SHA_TERMS_V2});
 		CHECK(p.needs_acceptance == 1);
 		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
 		// Another prerequisite's acceptance does not count either.
-		dxr_plan p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
-		                             {std::string("LeiaSR Runtime=") + SHA_TERMS_V1});
+		const dxr_plan &p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                                    {std::string("LeiaSR Runtime=") + SHA_TERMS_V1});
 		CHECK(p2.needs_acceptance == 1);
 	}
 	SECTION("recorded on this machine for the same text: no new acceptance, nothing new is recorded")
 	{
 		m.sz[TERMS_RECORD] = SHA_TERMS_V1;
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(p.needs_acceptance == 0);
 		CHECK(p.prereqs[0].terms_accepted);
 		CHECK_FALSE(p.prereqs[0].accepted_now);
@@ -1830,10 +1845,10 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 	SECTION("recorded for an earlier text: revised terms are asked for again")
 	{
 		m.sz[TERMS_RECORD] = SHA_TERMS_V2;
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(p.needs_acceptance == 1);
 		CHECK_FALSE(p.prereqs[0].terms_accepted);
-		dxr_plan p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_plan &p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
 		CHECK(p2.needs_acceptance == 0);
 		CHECK(p2.prereqs[0].accepted_now);
 	}
@@ -1842,7 +1857,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "internal";
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(p.prereqs[0].action == DXR_PRE_UPDATE);
 		CHECK(p.needs_acceptance == 1);
 		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
@@ -1853,7 +1868,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "leia";
-		dxr_plan p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(p.needs_acceptance == 0);
 		CHECK_FALSE(p.prereqs[0].needs_acceptance);
 		CHECK(text(p).find("requires accepting") == std::string::npos);
@@ -1863,7 +1878,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		const std::string nohash = lc_with_terms(TERMS_URL, nullptr);
 		Cat c2(nohash.c_str());
 		REQUIRE(c2.rc == DXR_GET_OK);
-		dxr_plan p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
 		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
 		REQUIRE(x != nullptr);
 		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
@@ -1874,7 +1889,7 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		std::string bad = lc_with_terms("http://example.com/r/EULA.txt");
 		Cat c2(bad.c_str());
 		REQUIRE(c2.rc == DXR_GET_OK);
-		dxr_plan p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {});
 		CHECK(json(p).find("terms_url") == std::string::npos);
 	}
 	SECTION("dxr-get terms <name>: found by name, any case")
@@ -1897,7 +1912,7 @@ TEST_CASE("licence acceptance: unattended passes leave the item out and go on", 
 		Cat cat(body.c_str());
 		REQUIRE(cat.rc == DXR_GET_OK);
 		dxr_env e = m.env();
-		dxr_plan p;
+		dxr_plan &p = fresh_plan();
 		dxr_plan_opts opts = {true, nullptr, 0};
 		dxr_make_default_plan(&cat.c, &e, &opts, &p);
 		CHECK(p.needs_acceptance == 0); // nothing that runs needs it ...
@@ -1929,13 +1944,13 @@ TEST_CASE("licence acceptance: unattended passes leave the item out and go on", 
 		Cat cat(body.c_str());
 		REQUIRE(cat.rc == DXR_GET_OK);
 		m.edids = {{44048, 16711}};
-		dxr_plan p = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {});
+		const dxr_plan &p = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {});
 		CHECK(p.needs_acceptance == 0); // not needed: does not stop the caller's own install
 		const dxr_step *x = step(p, "leia-conversion");
 		REQUIRE(x != nullptr);
 		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
-		dxr_plan p2 = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {accept_v1});
+		const dxr_plan &p2 = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {accept_v1});
 		REQUIRE(step(p2, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
 		CHECK(dxr_step_needs_work(step(p2, "leia-conversion")));
 	}
@@ -1950,7 +1965,7 @@ TEST_CASE("external prerequisite: without a `replace` rule a present copy is nev
 	m.keys.insert("HKLM\\SOFTWARE\\LeiaInc\\NeurD");
 	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"] = "0.5.0";
 	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Edition"] = "internal";
-	dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 	CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
 	REQUIRE(p.n_prereqs == 1);
 	CHECK_FALSE(p.prereqs[0].replaceable);
@@ -2120,7 +2135,7 @@ TEST_CASE("--assume-runtime: compatibility with a runtime that is about to be in
 
 	// `plan` takes it too: the runtime is treated as present at that version.
 	m.assume_runtime = "2.69.0";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_ENSURE);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_ENSURE);
 	CHECK(std::string(p.steps[0].installed) == "2.69.0");
 	CHECK(p.steps[0].state == DXR_ST_OK);
 	CHECK(p.gate == DXR_GET_OK);
@@ -2133,7 +2148,7 @@ TEST_CASE("--no-runtime: the runtime is never installed or upgraded")
 
 	// The runtime satisfies the item: nothing changes.
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan p = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &p = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(step(p, "runtime")->state == DXR_ST_OK);
 	CHECK(step(p, "leia-sr")->state == DXR_ST_MISSING);
@@ -2178,7 +2193,7 @@ TEST_CASE("install --default: the recommended set plus high-confidence hardware"
 	m.sz[RT_VER] = "2.70.0";
 
 	// No Leia display: the recommended item only.
-	dxr_plan p = default_plan(cat, m);
+	dxr_plan &p = default_plan(cat, m);
 	INFO(text(p));
 	REQUIRE(p.n == 2);
 	CHECK(std::string(p.steps[0].component) == "runtime");
@@ -2279,7 +2294,7 @@ TEST_CASE("research items (§5.6.6): never pre-ticked, badged, and installing on
 	CHECK(dxr_item_research(it));
 
 	// install --default and the ensure-for hardware pass never pick it.
-	dxr_plan p = default_plan(cat, m);
+	dxr_plan &p = default_plan(cat, m);
 	INFO(text(p));
 	CHECK(step(p, "open-conversion-model-builder") == nullptr);
 	CHECK(step(p, "leia-sr") != nullptr); // the same EDID still selects the real plug-in
@@ -2359,24 +2374,24 @@ TEST_CASE("several items in one install / uninstall: each judged alone, exit = t
 
 	// The verdict of one item's plan, in the single-item verb's order.
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan work = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &work = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(work.todo == 1);
 	CHECK(dxr_install_judge(&work, true) == DXR_INSTALL_PROCEED);
 	CHECK(dxr_install_judge(&work, false) == DXR_INSTALL_NEEDS_ADMIN);
 
 	m.sz[RT_VER] = "2.60.0"; // needs a newer runtime, and --no-runtime forbids moving it
-	dxr_plan refused = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &refused = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(refused.gate == DXR_GET_INCOMPATIBLE);
 	// Not compatible is answered before elevation is asked for: elevating would not help.
 	CHECK(dxr_install_judge(&refused, false) == DXR_INSTALL_INCOMPATIBLE);
 	CHECK(dxr_install_judge(&refused, true) == DXR_INSTALL_INCOMPATIBLE);
 
 	m.sz[RT_VER] = "2.70.0";
-	dxr_plan current = plan(cat, m, "runtime", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &current = plan(cat, m, "runtime", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(current.todo == 0);
 	CHECK(dxr_install_judge(&current, false) == DXR_INSTALL_NOTHING); // nothing to do needs no elevation
 
-	dxr_plan unknown = plan(cat, m, "no-such-item", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &unknown = plan(cat, m, "no-such-item", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(unknown.gate == DXR_GET_NOT_FETCHABLE);
 	// The order deployed callers know: elevation first, then "not fetchable".
 	CHECK(dxr_install_judge(&unknown, false) == DXR_INSTALL_NEEDS_ADMIN);
