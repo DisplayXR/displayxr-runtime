@@ -253,7 +253,7 @@ class StereoCameraTarget:
         deadline = time.time() + self.timeout_s
         while time.time() < deadline:
             st = read_status(self.dir)
-            if st and st.get("target") == target and float(st.get("since", 0)) >= since - 1.0:
+            if st and st.get("target") == target and (since is None or float(st.get("since", 0)) >= since - 1.0):
                 return st
             time.sleep(0.1)
         st = read_status(self.dir)
@@ -267,6 +267,7 @@ class StereoCameraTarget:
                 f"{why} in {self.dir}: SR Eye Tracker is not following tracking_target. It needs LeiaSR with "
                 "LeiaInc/LeiaSR#948 and LEIASR_LIVE_TRACKING_TARGET=1 on the SR Eye Tracker service, then one "
                 "tracker restart.")
+        self._before = st.get("target") or "face"   # what the tracker follows now = what exit goes back to
         current = self._read_ini()
         originals = service_values(current)
         self._had_service = _has_service(current)
@@ -292,13 +293,16 @@ class StereoCameraTarget:
         if self._originals is None:
             return False
         originals, self._originals = self._originals, None   # restore once, even if called twice
-        start = time.time()
         # Edit the file as it is NOW: only our two keys go back to how they were, so a change the
         # Dashboard or another tool made during the run is kept (review on #2906).
         self._write(_restore_service_keys(self._read_ini(), originals, self._had_service))
+        # Wait for what the tracker followed before the run, not always faces: a box whose ini
+        # already said stereo_camera goes back to that (review on #2906). Any status with that
+        # target will do, since it was a different target a moment ago.
         try:
-            self._wait_for("face", start)
-            self.log("tracker follows faces again")
+            self._wait_for(self._before, None)
+            self.log("tracker follows faces again" if self._before == "face"
+                     else f"tracker follows {self._before} again, as before the run")
         except TargetError as e:
             self.log(f"WARNING: {e}")
         return False

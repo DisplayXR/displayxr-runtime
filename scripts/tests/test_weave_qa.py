@@ -213,6 +213,24 @@ class TrackerSwitchReview(unittest.TestCase):
         finally:
             tracker.stop = True
 
+    def test_exit_goes_back_to_what_the_tracker_followed_before(self):
+        # The ini already said stereo_camera (an earlier run, a deadline still ahead): exit must
+        # not wait 15 s for faces and warn (review on #2906).
+        self.put(f"[Service]\ntracking_target = stereo_camera\ntracking_target_until = {int(time.time()) + 600}\n")
+        tracker = FakeTracker(self.dir, pid=1234, delay_s=0.0)
+        tracker.start()
+        logs = []
+        try:
+            time.sleep(0.2)                       # the tracker reads the ini: stereo_camera
+            t = leiasr_target.StereoCameraTarget(config_dir=self.dir, log=logs.append, alive=lambda pid: True,
+                                                 timeout_s=2.0)
+            with t:
+                pass
+        finally:
+            tracker.stop = True
+        self.assertFalse([l for l in logs if "WARNING" in l], logs)
+        self.assertIn("stereo_camera", logs[-1])
+
     def test_a_status_left_by_a_dead_tracker_is_refused_without_writing(self):
         original = "[Weaver]\npattern = 1\n"
         self.put(original)
