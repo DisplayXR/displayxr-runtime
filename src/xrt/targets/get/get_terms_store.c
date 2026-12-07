@@ -87,6 +87,36 @@ out:
 	return ok;
 }
 
+//! SHA-256 of @p len bytes at @p data, 64 lowercase hex digits.
+static bool
+sha256_mem(const void *data, size_t len, char out[65])
+{
+	bool ok = false;
+	BCRYPT_ALG_HANDLE alg = NULL;
+	BCRYPT_HASH_HANDLE h = NULL;
+	uint8_t d[32];
+	out[0] = '\0';
+	if (len > 0xFFFFFFFFu || BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0 ||
+	    BCryptCreateHash(alg, &h, NULL, 0, NULL, 0, 0) != 0) {
+		goto out;
+	}
+	if ((len > 0 && BCryptHashData(h, (PUCHAR)data, (ULONG)len, 0) != 0) || BCryptFinishHash(h, d, 32, 0) != 0) {
+		goto out;
+	}
+	for (int i = 0; i < 32; i++) {
+		(void)snprintf(out + 2 * i, 3, "%02x", d[i]);
+	}
+	ok = true;
+out:
+	if (h) {
+		BCryptDestroyHash(h);
+	}
+	if (alg) {
+		BCryptCloseAlgorithmProvider(alg, 0);
+	}
+	return ok;
+}
+
 //! An existing folder that is not a reparse point.
 static bool
 plain_dir(const wchar_t *path)
@@ -160,6 +190,11 @@ dxr_terms_keep_copy(const wchar_t *root,
 	}
 	if (!dxr_terms_copy_name(sha256, name, sizeof(name)) || (text == NULL && len > 0) || len > 0xFFFFFFFFu) {
 		say(why, why_cap, "not a licence text and its SHA-256", 0);
+		return false;
+	}
+	// The text given must be the one accepted, before anything is looked at on disk.
+	if (!sha256_mem(text, len, got) || strncmp(got, name, 64) != 0) {
+		say(why, why_cap, "the licence text given does not hash to what was accepted", 0);
 		return false;
 	}
 	wchar_t base[MAX_PATH], dir[MAX_PATH], final_path[MAX_PATH], tmp[MAX_PATH];
