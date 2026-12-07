@@ -50,7 +50,7 @@ BASE = {
     "path": {"kind": "sweep", "x": [-150.0, 150.0], "y": 40.0, "z": 550.0, "pass_s": 4.0},
     "base_pct": 2.5, "zone": None, "per_mm2_pct": 0.0, "lag_ms": 0.0,
     "flat": [], "swap": False, "ambient": 0.02, "reflection": 0.0,
-    "f_px": 3000.0, "baseline_mm": 64.0, "noise": 1.5, "seed": 7,
+    "f_px": 2600.0, "baseline_mm": 64.0, "noise": 1.5, "seed": 7,   # f_px = live.FOCAL_PX, the real camera
 }
 SCENARIOS = {
     "good": {"about": "a clean weave everywhere", "expect": {"passed": True, "worst_max": 8.0}},
