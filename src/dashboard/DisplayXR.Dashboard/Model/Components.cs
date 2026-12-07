@@ -839,7 +839,9 @@ public static class Components
                 string load = t.Streams + t.JobsQueued > 0 ? $"{Sep}{t.Streams} streams, {t.JobsQueued} jobs" : "";
                 // The label is the task in plain words; its id (what `conv use` takes) ends the line.
                 string taskName = $"{StatusText.ConversionTaskLabel(t.Task)}{(t.Composed ? " (depth + view synthesis)" : "")}";
-                string taskLine = $"{text}{Sep}{sel}{load}" + (t.CpuStaging ? $"{Sep}CPU staging" : "") + $"{Sep}id {t.Task}";
+                // The capability's backend (the provider's own word, e.g. a CPU fallback) when it names one.
+                string backend = t.Backend.Length > 0 ? $"{Sep}backend {t.Backend}" : "";
+                string taskLine = $"{text}{Sep}{sel}{load}{backend}" + (t.CpuStaging ? $"{Sep}CPU staging" : "") + $"{Sep}id {t.Task}";
                 lines.Add($"{taskName}: {taskLine}");
                 lineFacts.Add((taskName, taskLine));
             }

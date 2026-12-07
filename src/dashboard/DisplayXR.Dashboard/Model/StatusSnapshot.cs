@@ -43,7 +43,7 @@ public sealed record ConvProvider(string Id, string Name, string Vendor, string 
 /// <summary>One per-task row (ADR-053, <c>conv_tasks[]</c>), in the task's selection order.</summary>
 public sealed record ConvTask(int? ProviderIndex, string? Provider, string Task, int CapId, bool Composed, string State,
                               string Reason, double Progress, bool Selected, int? Order, string Verdict, string LicenceClass,
-                              int Streams, int JobsQueued, bool CpuStaging);
+                              int Streams, int JobsQueued, bool CpuStaging, string Backend = "");
 
 /// <summary>
 /// One model pack in the runtime-owned model store (ADR-053 P4, <c>conv_packs[]</c>), read
@@ -329,7 +329,8 @@ public static class StatusSnapshotParser
         t.StrOrNull("provider"), t.Str("task"), t.Int("cap_id"), t.Bool("composed"), t.Str("state", "UNKNOWN"),
         t.Str("reason", "none"), t.Num("progress"), t.Bool("selected"),
         t.Has("order") && t.GetProperty("order").ValueKind == JsonValueKind.Number ? t.Int("order") : null,
-        t.Str("verdict"), t.Str("licence_class", "UNKNOWN"), t.Int("streams"), t.Int("jobs_queued"), t.Bool("cpu_staging"));
+        t.Str("verdict"), t.Str("licence_class", "UNKNOWN"), t.Int("streams"), t.Int("jobs_queued"), t.Bool("cpu_staging"),
+        t.Str("backend"));
 
     private static IReadOnlyList<StatusWarning> ReadWarnings(JsonElement e) =>
         e.Arr("warnings").Where(w => w.ValueKind == JsonValueKind.Object).Select(StatusWarning.From).ToArray();

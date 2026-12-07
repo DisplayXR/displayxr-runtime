@@ -249,7 +249,8 @@ struct Fixture : CoreOps
 	                 bool fake_mutex = false,
 	                 const conv_image_alloc_ops *alloc = nullptr,
 	                 uint64_t adapter_luid = 0,
-	                 const conv_host_proxy_gpu_ops *gpu = nullptr)
+	                 const conv_host_proxy_gpu_ops *gpu = nullptr,
+	                 const char *log_path = nullptr)
 	{
 		conv_core_config cfg{};
 		cfg.alloc.alloc = cpu_alloc;
@@ -289,6 +290,7 @@ struct Fixture : CoreOps
 		pc.scratch_bytes = 4ull * 1024 * 1024;
 		pc.adapter_luid = adapter_luid;
 		pc.gpu = gpu;
+		pc.log_path = log_path;
 		pc.extra_args = args.empty() ? nullptr : args.data();
 		pc.extra_arg_count = (uint32_t)args.size();
 		pc.spawn_for_describe = spawn_for_describe; // these tests start with no describe cache
@@ -512,6 +514,101 @@ TEST_CASE("proxy: the provider's status (FALLBACK, platform state) crosses the w
 	xrt_conv_provider_status st{};
 	REQUIRE(fx.host->ops->get_provider_status(fx.host, &st));
 	CHECK(std::string(st.hint) == "scripted test host");
+}
+
+namespace {
+
+std::string
+read_file(const std::string &path)
+{
+	std::string out;
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (f == nullptr) {
+		return out;
+	}
+	char buf[4096];
+	size_t n = 0;
+	while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+		out.append(buf, n);
+	}
+	std::fclose(f);
+	return out;
+}
+
+bool
+file_exists(const std::string &path)
+{
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (f != nullptr) {
+		std::fclose(f);
+	}
+	return f != nullptr;
+}
+
+} // namespace
+
+TEST_CASE("proxy: the host's stderr lands in log_path; past the cap it rotates to .1 (conversion-open#24)",
+          "[conv_proxy]")
+{
+	const std::string marker = temp_marker();
+	const std::string log = marker + ".stderr.log";
+	const std::string old = log + ".1";
+	std::remove(log.c_str());
+	std::remove(old.c_str());
+
+	SECTION("appended, with a start line per spawn")
+	{
+		{
+			Fixture fx({"--fake-stderr", "[sat-test] depth-video: GPU unavailable (test); using the CPU"},
+			           0, 5, CONV_PROXY_HOST, "sat-test", "scripted", true, nullptr, false, nullptr, 0,
+			           nullptr, log.c_str());
+			REQUIRE(wait_until([&] { return fx.row_state() != XRT_CONV_STATE_UNKNOWN; }, 40000));
+			REQUIRE(wait_until([&] { return read_file(log).find("using the CPU") != std::string::npos; },
+			                   5000));
+		}
+		const std::string text = read_file(log);
+		CHECK(text.find("starting the conversion host for sat-test") != std::string::npos);
+		// The start line comes before the host's own output.
+		CHECK(text.find("starting the conversion host") < text.find("using the CPU"));
+		CHECK_FALSE(file_exists(old));
+	}
+
+	SECTION("a file past CONV_HOST_PROXY_LOG_MAX_BYTES moves to .1 at the next spawn")
+	{
+		{
+			FILE *f = std::fopen(log.c_str(), "wb");
+			REQUIRE(f != nullptr);
+			std::string big(CONV_HOST_PROXY_LOG_MAX_BYTES + 1, 'x');
+			std::fwrite(big.data(), 1, big.size(), f);
+			std::fclose(f);
+		}
+		{
+			Fixture fx({"--fake-stderr", "fresh-incarnation"}, 0, 5, CONV_PROXY_HOST, "sat-test",
+			           "scripted", true, nullptr, false, nullptr, 0, nullptr, log.c_str());
+			REQUIRE(wait_until([&] { return fx.row_state() != XRT_CONV_STATE_UNKNOWN; }, 40000));
+			REQUIRE(wait_until(
+			    [&] { return read_file(log).find("fresh-incarnation") != std::string::npos; }, 5000));
+		}
+		CHECK(read_file(old).size() == (size_t)CONV_HOST_PROXY_LOG_MAX_BYTES + 1);
+		CHECK(read_file(log).size() < 4096); // the new file holds only this start
+	}
+
+	SECTION("an unwritable path never stops the host")
+	{
+		const std::string bad = marker + ".no-such-dir" +
+#ifdef _WIN32
+		                        "\\x.log";
+#else
+		                        "/x.log";
+#endif
+		Fixture fx({"--fake-stderr", "nowhere"}, 0, 5, CONV_PROXY_HOST, "sat-test", "scripted", true, nullptr,
+		           false, nullptr, 0, nullptr, bad.c_str());
+		REQUIRE(wait_until([&] { return fx.row_state() != XRT_CONV_STATE_UNKNOWN; }, 40000));
+		CHECK(fx.sup().state == CONV_SUP_RUNNING);
+	}
+
+	std::remove(log.c_str());
+	std::remove(old.c_str());
 }
 
 TEST_CASE("proxy: the ingest adapter LUID reaches the host; a change restarts it, not a crash", "[conv_proxy]")
