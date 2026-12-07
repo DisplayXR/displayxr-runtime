@@ -185,6 +185,21 @@ def frame_crosstalk(img):
     return res
 
 
+def judge_lenses(L, R):
+    """Crosstalk per lens (%) -> (eye_order, verdict). Same rule as sweep.py / live.py: BOTH lenses
+    seeing mostly the other view = eyes swapped; one lens clean and the other seeing mostly the
+    other view = both see the SAME view, i.e. SR's 2D fallback (the mean of L 2 % and R 900 % is
+    above 200, but that is not a swap)."""
+    lo, worst, avg = min(L, R), max(L, R), (L + R) / 2
+    if lo > 200:
+        return "SWAPPED", "eyes swapped"
+    if lo < 30 and worst > 200:
+        return "n/a (no separation)", "no separation (2D: both lenses see the same view)"
+    if avg > 60:
+        return "n/a (no separation)", "no separation (2D, or weave aimed elsewhere)"
+    return "ok", ("poor" if worst > 15 else "ok" if worst > 5 else "good")
+
+
 def analyse(dirpath):
     frames = sorted(glob.glob(os.path.join(dirpath, "cam_*.png")) + glob.glob(os.path.join(dirpath, "cam_*.jpg")))
     if not frames:
@@ -232,12 +247,9 @@ def analyse(dirpath):
     if None in means:
         report["error"] = "no usable grey segment for a lens (all clipped, too dark, or hidden)"
         return report
-    worst, avg = max(means), sum(means) / 2
     chk = [result[l]["self_check"] for l in "LR" if result[l]["self_check"] is not None]
     report["self_check_ok"] = bool(chk) and all(abs(c - 1) < 0.15 for c in chk)
-    report["eye_order"] = "SWAPPED" if avg > 200 else "ok" if avg < 60 else "n/a (no separation)"
-    report["verdict"] = ("eyes swapped" if avg > 200 else "no separation (2D, or weave aimed elsewhere)"
-                         if avg > 60 else "poor" if worst > 15 else "ok" if worst > 5 else "good")
+    report["eye_order"], report["verdict"] = judge_lenses(*means)
     return report
 
 

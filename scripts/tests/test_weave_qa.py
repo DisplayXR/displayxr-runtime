@@ -126,13 +126,40 @@ class StereoCameraTarget(unittest.TestCase):
         self.assertIn("LEIASR_LIVE_TRACKING_TARGET", str(e.exception))
         self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
 
-    def test_a_switch_that_never_comes_times_out(self):
+    def test_a_switch_that_never_comes_times_out_and_restores_by_itself(self):
+        # Python does not call __exit__ when __enter__ raises (review on #2906): the file must be
+        # back the moment __enter__ fails, with no help from the caller.
         FakeTracker(self.dir)   # writes face once, never answers
-        t = leiasr_target.StereoCameraTarget(config_dir=self.dir, timeout_s=0.5, log=lambda *_: None)
         with self.assertRaises(leiasr_target.TargetError):
+            with leiasr_target.StereoCameraTarget(config_dir=self.dir, timeout_s=0.5, log=lambda *_: None):
+                self.fail("the body must not run")
+        self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+
+    def test_exit_after_a_failed_start_never_touches_the_file(self):
+        # weave_qa.run() keeps the object and calls __exit__ in its finally even when __enter__
+        # failed before reading the file: that must not replace sr_config.ini (review on #2906).
+        settings = "[Weaver]\npattern = 1\n[Service]\nallow_network_clients = off\n[AntiCrosstalk]\nx = 2\n"
+        with open(os.path.join(self.dir, "sr_config.ini"), "w") as f:
+            f.write(settings)
+        t = leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None)
+        with self.assertRaises(leiasr_target.TargetError):        # no tracking_target.status: no #948
             t.__enter__()
         t.__exit__(None, None, None)
-        self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
+        self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), settings)
+
+    def test_exit_restores_only_once(self):
+        tracker = FakeTracker(self.dir)
+        tracker.start()
+        try:
+            t = leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None)
+            t.__enter__()
+            t.__exit__(None, None, None)
+            with open(os.path.join(self.dir, "sr_config.ini"), "w") as f:
+                f.write("changed by someone else\n")
+            t.__exit__(None, None, None)                          # a second call writes nothing
+            self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), "changed by someone else\n")
+        finally:
+            tracker.stop = True
 
 
 class FakeGrbl:
@@ -172,7 +199,14 @@ class Grbl(unittest.TestCase):
     def test_display_mm_map_to_machine_axes_with_origin_and_sign(self):
         g = self.make(axes={"x": "X", "z": "Y"}, origin={"x": -300, "z": 400}, sign={"z": -1}, feed_mm_min=1200)
         g.move_to(x=-150, z=600)
-        self.assertEqual(self.port.sent[-1], "G1 X150.000 Y-200.000 F1200")
+        self.assertEqual(self.port.sent[-2:], ["G1 X150.000 Y-200.000 F1200", "G4 P0"])
+
+    def test_a_move_waits_for_the_motion_to_finish_not_just_to_be_queued(self):
+        # GRBL acks G1 when queued; the G4 P0 dwell is acked only once the planner is empty
+        g = self.make()
+        g.move_to(x=10)
+        i = self.port.sent.index("G1 X10.000 F3000")
+        self.assertEqual(self.port.sent[i + 1], "G4 P0")
 
     def test_an_axis_the_machine_lacks_is_not_sent(self):
         g = self.make(axes={"x": "X"})
@@ -669,6 +703,102 @@ class GuidePasses(unittest.TestCase):
         self.assertEqual(len(g.rows_done()), g.n_rows)
         self.assertIn("now lower", cues)
         self.assertEqual(cues[-1], "height done")
+
+
+@unittest.skipUnless(HAVE_CV, "analyse.py needs numpy and opencv-python")
+class FixedPositionVerdict(unittest.TestCase):
+    """analyse.judge_lenses: the fixed-position verdict uses the sweep's rule (review on #2906)."""
+
+    def test_one_clean_lens_and_one_seeing_the_other_view_is_2d_not_swapped(self):
+        import analyse
+        order, verdict = analyse.judge_lenses(2.0, 900.0)
+        self.assertNotEqual(order, "SWAPPED")
+        self.assertIn("2D", verdict)
+
+    def test_both_lenses_seeing_the_other_view_is_swapped(self):
+        import analyse
+        self.assertEqual(analyse.judge_lenses(850.0, 920.0), ("SWAPPED", "eyes swapped"))
+
+    def test_normal_readings(self):
+        import analyse
+        self.assertEqual(analyse.judge_lenses(2.0, 4.0), ("ok", "good"))
+        self.assertEqual(analyse.judge_lenses(3.0, 9.0), ("ok", "ok"))
+        self.assertEqual(analyse.judge_lenses(3.0, 22.0), ("ok", "poor"))
+
+
+try:
+    import cupy  # noqa: F401
+    HAVE_GPU = True
+except Exception:  # noqa: BLE001  no CUDA, no driver, no package
+    HAVE_GPU = False
+
+
+@unittest.skipUnless(HAVE_CV and HAVE_GPU, "live.py needs numpy, opencv-python and the NVIDIA GPU path")
+class LiveSourceFailure(unittest.TestCase):
+    """live.run: a camera source that fails must end the run with a message, not hang (review on #2906)."""
+
+    def _run_in_thread(self, source, timeout=60):
+        import live
+        out = {}
+
+        def go():
+            try:
+                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0)
+            except BaseException as e:  # noqa: BLE001
+                out["exc"] = e
+
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(timeout)
+        self.assertFalse(t.is_alive(), "live.run hung after the source failed")
+        return out
+
+    def test_a_source_that_fails_at_once_raises(self):
+        def source():
+            raise FileNotFoundError("ffmpeg not found: pass --ffmpeg or set WEAVE_QA_FFMPEG")
+            yield b""                                              # noqa: unreachable, makes a generator
+
+        out = self._run_in_thread(source())
+        self.assertIsInstance(out.get("exc"), RuntimeError)
+        self.assertIn("ffmpeg not found", str(out["exc"]))
+
+    def test_a_source_that_fails_part_way_keeps_what_it_read(self):
+        def source():
+            yield b"not a jpeg"
+            raise OSError("camera unplugged")
+
+        out = self._run_in_thread(source())
+        self.assertNotIn("exc", out)
+        self.assertIn("camera unplugged", out["rep"]["source_error"])
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class ExitCodes(unittest.TestCase):
+    """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""
+
+    def code(self, exc=None, report=None):
+        import types
+        import weave_qa
+
+        def runner(_a):
+            if exc is not None:
+                raise exc
+            return report
+        return weave_qa.main_exit_code(types.SimpleNamespace(), runner)
+
+    def test_pass_and_fail(self):
+        self.assertEqual(self.code(report={"passed": True}), 0)
+        self.assertEqual(self.code(report={"passed": False}), 1)
+
+    def test_anything_that_stops_the_run_is_2(self):
+        import subprocess
+        for exc in (subprocess.TimeoutExpired("ffmpeg", 5), SystemExit("ffmpeg not found"), OSError("COM5"),
+                    RuntimeError("GRBL: no 'ok'"), leiasr_target.TargetError("no status"), KeyError("x")):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(self.code(exc), 2)
+
+    def test_an_integer_exit_is_kept(self):
+        self.assertEqual(self.code(SystemExit(1)), 1)
 
 
 if __name__ == "__main__":

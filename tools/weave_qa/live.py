@@ -195,7 +195,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze, retry_wait=5)          # lost screen: search 5x a second per lens
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
-    stats = {"in": 0, "dropped": 0, "done": False}
+    stats = {"in": 0, "dropped": 0, "done": False, "error": None}
     if save:
         os.makedirs(save, exist_ok=True)
         for f in glob.glob(os.path.join(save, "cam_*.jpg")):
@@ -212,6 +212,16 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 fh.write(data)
 
     def reader():
+        # done must be set however the source ends (ffmpeg missing, the camera gone, Popen
+        # failing), or the loop below waits forever with no message (review on #2906)
+        try:
+            _read()
+        except BaseException as e:  # noqa: BLE001  handed back to the caller below
+            stats["error"] = e
+        finally:
+            stats["done"] = True
+
+    def _read():
         for data in source:
             i = stats["in"]
             stats["in"] += 1
@@ -229,7 +239,6 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                         stats["dropped"] += 1
                     except queue.Empty:
                         pass
-        stats["done"] = True
 
     wt = threading.Thread(target=writer, daemon=True) if save else None
     if wt:
@@ -304,6 +313,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     if wt:
         wq.put(None)
         wt.join()
+    if stats["error"] is not None and stats["in"] == 0:
+        if live_guide is not None:
+            live_guide.close()
+        raise RuntimeError(f"the camera source failed before the first frame: {stats['error']}") from stats["error"]
     n = max(per_frame) + 1 if per_frame else 0
     seq = [per_frame.get(i, []) for i in range(n)]
     rep = sweep.analyse_records(seq, fps, window_s, panel_mm)
@@ -312,6 +325,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"],
                    "gpu_ms_per_frame": round(1000 * busy / max(1, n_done), 2), "wall_s": round(wall, 2),
                    "screen_searches": st.acquisitions}
+    if stats["error"] is not None:                  # failed part-way: keep what was read, say why it stopped
+        rep["source_error"] = f"the camera source stopped after {stats['in']} frames: {stats['error']}"
+        print("WARNING:", rep["source_error"], file=sys.stderr)
     if "error" not in rep:
         ok, why = sweep.judge(rep, limit)
         rep["passed"], rep["summary"] = ok, why

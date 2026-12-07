@@ -138,6 +138,10 @@ class GrblPositioner(Positioner):
         if not words:
             return
         self._command(f"G1 {' '.join(words)} F{self.feed}")
+        # GRBL answers "ok" to G1 as soon as the move is QUEUED, so a "?" right after can still
+        # read Idle before the rail has started. A G4 P0 dwell is only acknowledged once the
+        # planner buffer is empty, i.e. when the motion has finished (review on #2906).
+        self._command("G4 P0")
         self._wait_idle()
         time.sleep(0.3)                        # let the camera stop swinging
 

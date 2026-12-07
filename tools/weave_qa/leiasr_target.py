@@ -123,16 +123,29 @@ class StereoCameraTarget:
             self._saved = ""
         until = int(time.time() + self.minutes * 60)
         start = time.time()
-        self._write(_set_service_keys(self._saved, {"tracking_target": "stereo_camera",
-                                                    "tracking_target_until": str(until)}))
-        st = self._wait_for("stereo_camera", start)
+        # Python does not call __exit__ when __enter__ raises, so a switch that fails after the
+        # file was written (the tracker never confirms, a write is refused) must put the file
+        # back here, or the tracker stays on the camera until the deadline.
+        try:
+            self._write(_set_service_keys(self._saved, {"tracking_target": "stereo_camera",
+                                                        "tracking_target_until": str(until)}))
+            st = self._wait_for("stereo_camera", start)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         self.log(f"tracker follows the stereo camera ({st.get('algorithm')}) until "
                  f"{time.strftime('%H:%M:%S', time.localtime(until))}")
         return self
 
     def __exit__(self, *exc):
+        # Nothing was saved = nothing was switched (the start failed before reading the file):
+        # writing now would replace sr_config.ini with a file holding only tracking_target and
+        # lose every other SR setting.
+        if self._saved is None:
+            return False
+        saved, self._saved = self._saved, None              # restore once, even if called twice
         start = time.time()
-        self._write(self._saved if self._saved is not None else _set_service_keys("", {"tracking_target": "face"}))
+        self._write(saved)
         try:
             self._wait_for("face", start)
             self.log("tracker follows faces again")

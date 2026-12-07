@@ -128,12 +128,14 @@ static bool g_fullscreen = false;
 static bool g_fullscreenOnPanel = false;
 static uint32_t g_panelPxW = 0, g_panelPxH = 0;   // the 3D panel's native mode (display info)
 
-// The monitor whose current mode is the 3D panel's resolution; the primary monitor if none or
-// several match. Used instead of the runtime's desktop position, which can name the wrong
-// monitor when a second screen is on (seen with runtime v2.59.1: the laptop's origin).
+// The 3D panel's monitor. One monitor at the panel's native resolution: that one (the runtime's
+// desktop position can name the wrong monitor when a second screen is on; seen with runtime
+// v2.59.1: the laptop's origin). None or several (a 4K laptop next to a 4K panel): the monitor
+// at the runtime's desktop position, preferring one of the resolution matches. The primary
+// monitor only as a last resort (review on #2906: it put the pattern on the laptop).
 static HMONITOR FindPanelMonitor()
 {
-    struct Ctx { HMONITOR hit; int n; } ctx = {nullptr, 0};
+    struct Ctx { HMONITOR hits[16]; int n; } ctx = {{}, 0};
     if (g_panelPxW && g_panelPxH) {
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
             Ctx* c = (Ctx*)lp;
@@ -142,14 +144,21 @@ static HMONITOR FindPanelMonitor()
             DEVMODEW dm = {};
             dm.dmSize = sizeof(dm);
             if (GetMonitorInfoW(m, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-                dm.dmPelsWidth == g_panelPxW && dm.dmPelsHeight == g_panelPxH) {
-                c->hit = m;
-                c->n++;
+                dm.dmPelsWidth == g_panelPxW && dm.dmPelsHeight == g_panelPxH && c->n < 16) {
+                c->hits[c->n++] = m;
             }
             return TRUE;
         }, (LPARAM)&ctx);
     }
-    if (ctx.n == 1) return ctx.hit;
+    if (ctx.n == 1) return ctx.hits[0];
+    POINT at = {(LONG)g_displayScreenLeft, (LONG)g_displayScreenTop};
+    HMONITOR there = MonitorFromPoint(at, MONITOR_DEFAULTTONULL);
+    if (there) {
+        if (ctx.n == 0) return there;
+        for (int i = 0; i < ctx.n; i++)
+            if (ctx.hits[i] == there) return there;
+    }
+    if (ctx.n > 1) return ctx.hits[0];
     POINT origin = {0, 0};
     return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
 }

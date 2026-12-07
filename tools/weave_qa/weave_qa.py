@@ -197,9 +197,9 @@ def run(a, log=print):
     pattern.set_levels(a.levels)
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
     positions = parse_positions(a.positions)
-    app_path, target, target_env = resolve_app(a)
+    app_path, target_label, target_env = resolve_app(a)
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels,
-              "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target, "app": app_path,
+              "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target_label, "app": app_path,
               "target_env": target_env}
     if not os.path.isfile(app_path):
         raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
@@ -210,15 +210,16 @@ def run(a, log=print):
                                                        "origin": parse_axes(a.grbl_origin) or None}
                                                       if a.positioner.startswith("grbl") else {}))
     app = None
-    target = None
+    tracker = None                       # StereoCameraTarget, only once its switch succeeded
     try:
         if a.home:
             pos.home()
         if not a.no_switch:
-            target = StereoCameraTarget(minutes=a.minutes, log=log)
-            target.__enter__()
+            t = StereoCameraTarget(minutes=a.minutes, log=log)
+            t.__enter__()                # restores the file itself if the switch fails
+            tracker = t
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
-        log(f"target: {target} ({os.path.basename(app_path)})")
+        log(f"target: {target_label} ({os.path.basename(app_path)})")
         app = launch_app(app_path, patterns, a.runtime_json, period, log, target_env)
         time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
         if app.poll() is not None:
@@ -240,14 +241,14 @@ def run(a, log=print):
             positions = []
         if a.sweep and not a.live:
             def release():
-                nonlocal app, target
+                nonlocal app, tracker
                 if app.poll() is not None:
                     raise RuntimeError(f"the test app exited during the recording (code {app.returncode})")
                 app.terminate()
                 app = None
-                if target is not None:
-                    target.__exit__(None, None, None)
-                    target = None
+                if tracker is not None:
+                    tracker.__exit__(None, None, None)
+                    tracker = None
             run_sweep(a, out, report, log, release)
             positions = []
         for i, where in enumerate(positions):
@@ -277,8 +278,8 @@ def run(a, log=print):
                 app.wait(10)
             except subprocess.TimeoutExpired:
                 app.kill()
-        if target is not None:
-            target.__exit__(None, None, None)
+        if tracker is not None:
+            tracker.__exit__(None, None, None)
         pos.close()
     report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
                         bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
@@ -369,12 +370,26 @@ def main():
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0
+    sys.exit(main_exit_code(a))
+
+
+def main_exit_code(a, runner=None):
+    """0 = passed, 1 = the weave failed, 2 = the test could not run. Anything that stops the run
+    itself (a timeout, a serial port, a tool exiting with a message) is 2, never a weave failure."""
     try:
-        report = run(a)
-    except (TargetError, RuntimeError, FileNotFoundError, ValueError) as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        sys.exit(2)
-    sys.exit(0 if report["passed"] else 1)
+        report = (runner or run)(a)
+    except KeyboardInterrupt:
+        print("ERROR: stopped by the user", file=sys.stderr)
+        return 2
+    except SystemExit as e:                            # e.g. sys.exit("message") from a helper
+        if isinstance(e.code, int) and e.code in (0, 1, 2):
+            return e.code
+        print(f"ERROR: {e.code}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001  TargetError, TimeoutExpired, SerialException, ...
+        print(f"ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
