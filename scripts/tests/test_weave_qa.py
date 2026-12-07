@@ -1096,6 +1096,22 @@ class ExitCodes(unittest.TestCase):
     def test_an_integer_exit_is_kept(self):
         self.assertEqual(self.code(SystemExit(1)), 1)
 
+    def test_modes_that_need_a_sweep_or_live_run_say_so_with_2(self):
+        import types
+        import weave_qa
+        for flag in ("repeat", "light_pair", "baseline", "save_baseline"):
+            with self.subTest(flag=flag):
+                a = types.SimpleNamespace(calibrate=None, sweep=False, live=False, repeat=None, light_pair=False,
+                                          baseline=None, save_baseline=None)
+                setattr(a, flag, 3 if flag == "repeat" else (True if flag == "light_pair" else "b1"))
+                self.assertEqual(weave_qa.main_exit_code(a, weave_qa.pick_runner(a)), 2)
+
+    def test_plain_run_is_the_default_mode(self):
+        import types
+        import weave_qa
+        a = types.SimpleNamespace(calibrate=None, repeat=None, light_pair=False, baseline=None, save_baseline=None)
+        self.assertIs(weave_qa.pick_runner(a), weave_qa.run)
+
 
 @unittest.skipUnless(HAVE_CV, "the camera calibration needs numpy and opencv-python")
 class CameraCalibration(unittest.TestCase):
@@ -1380,6 +1396,68 @@ class LightPair(unittest.TestCase):
             self.assertIn("OFF", asked[1])
             self.assertIn("RIGHT", res["lenses"]["L"]["verdict"])
             self.assertTrue(os.path.isfile(os.path.join(d, "light.html")))
+
+
+@unittest.skipUnless(HAVE_CV, "the baseline comparison needs numpy")
+class Baseline(unittest.TestCase):
+    """baseline.py: a new build against a saved run, judged against run-to-run noise."""
+
+    def _series(self, root, L=(4.0,), flat=0, dist=450.0):
+        import json
+        for k, l in enumerate(L):
+            d = os.path.join(root, f"run_{k + 1:02d}", "sweep")
+            os.makedirs(d)
+            rep = Repeatability._rep(L=l, flat=flat, dist=dist, seed=k)
+            with open(os.path.join(d, "sweep_report.json"), "w") as f:
+                json.dump(rep, f)
+        return root
+
+    def _save_and_compare(self, base_kw, new_kw):
+        from unittest import mock
+        import baseline
+        with tempfile.TemporaryDirectory() as d,                 mock.patch.object(baseline, "versions", lambda *_: {"runtime": "test"}):
+            b = self._series(os.path.join(d, "base"), **base_kw)
+            n = self._series(os.path.join(d, "new"), **new_kw)
+            baseline.save("t", b, directory=os.path.join(d, "bl"))
+            res, page = baseline.compare_dir("t", n, directory=os.path.join(d, "bl"))
+            self.assertTrue(os.path.isfile(page))
+            return res
+
+    def test_the_same_weave_is_no_regression(self):
+        res = self._save_and_compare({"L": (4.0, 4.5, 3.8)}, {"L": (4.2, 3.9, 4.4)})
+        self.assertEqual(res["verdict"], "NO REGRESSION", res)
+
+    def test_more_crosstalk_than_the_noise_is_worse(self):
+        res = self._save_and_compare({"L": (4.0, 4.5, 3.8)}, {"L": (9.0, 9.5, 8.8)})
+        self.assertEqual(res["verdict"], "WORSE")
+        self.assertIn("median crosstalk, left lens", res["worse"])
+
+    def test_less_crosstalk_is_better_not_worse(self):
+        res = self._save_and_compare({"L": (9.0,)}, {"L": (3.0,)})
+        self.assertEqual(res["verdict"], "NO REGRESSION")
+        self.assertEqual([m["verdict"] for m in res["measures"] if m["key"] == "median_L"], ["better"])
+
+    def test_more_2d_is_worse(self):
+        res = self._save_and_compare({"L": (4.0,)}, {"L": (4.0,), "flat": 8})
+        self.assertIn("share of time 2D (tracker lost the camera)", res["worse"])
+
+    def test_a_noisy_baseline_widens_the_tolerance(self):
+        res = self._save_and_compare({"L": (3.0, 9.0)}, {"L": (8.0,)})            # spread 6 pp
+        m = [m for m in res["measures"] if m["key"] == "median_L"][0]
+        self.assertGreaterEqual(m["tolerance"], 5.5)
+        self.assertEqual(m["verdict"], "same")
+
+    def test_another_distance_and_single_runs_get_notes(self):
+        res = self._save_and_compare({"L": (4.0,), "dist": 400.0}, {"L": (4.0,), "dist": 550.0})
+        self.assertTrue(any("camera distance" in n for n in res["notes"]))
+        self.assertTrue(any("one run on each side" in n for n in res["notes"]))
+
+    def test_a_missing_baseline_says_how_to_make_one(self):
+        import baseline
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(FileNotFoundError) as cm:
+                baseline.load("nope", d)
+            self.assertIn("--save-baseline", str(cm.exception))
 
 
 if __name__ == "__main__":

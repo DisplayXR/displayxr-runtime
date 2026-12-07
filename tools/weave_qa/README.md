@@ -201,6 +201,26 @@ row's level confirms the light really changed (ON / OFF of at least 1.25); other
 result says so. `python tools/weave_qa/lightpair.py --selftest` checks a simulated pair with a
 known leak.
 
+## Regression baseline: did a new build make it worse?
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --save-baseline sr-1.39 --ffmpeg ...
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --baseline sr-1.39 --ffmpeg ...
+```
+
+`--save-baseline NAME` stores a run or a `--repeat` series in
+`%LOCALAPPDATA%\DisplayXR\weave_qa\baselines\NAME.json`. It records the measures from
+`series.py` and what made them: the DisplayXR runtime version (or the dev runtime's JSON), the
+display plug-in's version, the SR eye tracker's version, the test target and the camera
+calibration. `--baseline NAME` compares a new run or series with it and writes
+`baseline_NAME.html` / `.json` next to the run. Each measure (median crosstalk per lens, the
+high reading, time in 3D ok / 2D / eyes swapped) is judged worse, same or better against a
+tolerance that is never below run-to-run noise: the repeatability rule's allowed spread, or the
+spread actually seen on either side when it was a series. A run at another camera distance,
+another target, or with calibration on one side only gets a note. The exit code is 1 when a
+measure got worse. `python tools/weave_qa/baseline.py save|compare|list` works on finished
+runs.
+
 ## More measurements (measure.py)
 
 Every run's report ends with five more findings, worked out from the same frames
@@ -220,6 +240,7 @@ would:
 - `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake
   tracker, GRBL G-code against a fake serial port, and (when numpy and OpenCV are
   installed; skipped otherwise, as on the lint runner) sweep geometry, the live guide, the
-  native math, the reflection fit and the measurements.
+  native math, the reflection fit, the measurements, the camera calibration, repeatability,
+  the light on/off check and the baseline comparison.
 - `python tools/weave_qa/analyse.py --selftest [--levels dim|normal]`: a fake camera with
   known leaks (none, 10 %, 2D, swapped) must be read back correctly.

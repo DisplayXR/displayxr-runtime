@@ -308,6 +308,7 @@ def run_repeat(a, log=print):
             spk.close()
     summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
     page = series.write(root, summ)
+    summ["out"] = root
     log(f"{summ['verdict']}: {page}")
     for p_ in summ["problems"] + summ["notes"]:
         log(f"  - {p_}")
@@ -363,6 +364,29 @@ def run_light_pair(a, log=print, ask=input):
         log(f"  - {p_}")
     log(f"light on / off: {page}")
     return res
+
+
+def baseline_steps(a, path, log=print):
+    """--save-baseline / --baseline after a run or series. -> False when a measure got worse."""
+    import baseline
+    ok = True
+    if getattr(a, "baseline", None):
+        try:
+            res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk)
+        except FileNotFoundError as e:
+            log(f"baseline: {e}")
+            return False
+        log(f"against baseline {a.baseline}: {res['verdict']}" + (f" ({', '.join(res['worse'])})" if res["worse"] else ""))
+        for n in res["notes"]:
+            log(f"  - {n}")
+        log(f"baseline comparison: {page}")
+        ok = res["verdict"] != "WORSE"
+    if getattr(a, "save_baseline", None):
+        try:
+            log(f"saved baseline {a.save_baseline}: {baseline.save(a.save_baseline, path, a.runtime_json, a.max_crosstalk)}")
+        except FileNotFoundError as e:
+            log(f"baseline not saved: {e}")
+    return ok
 
 
 def run(a, log=print):
@@ -568,6 +592,11 @@ def main():
     ap.add_argument("--light-pair", action="store_true",
                     help="the same --sweep / --live with the room light ON, then OFF (it asks you to switch it), and "
                          "a verdict on the reflection correction (lightpair.py)")
+    ap.add_argument("--save-baseline", metavar="NAME",
+                    help="save this run (or --repeat series) as a regression baseline, with the runtime, plug-in "
+                         "and SR tracker versions (baseline.py)")
+    ap.add_argument("--baseline", metavar="NAME",
+                    help="compare this run (or --repeat series) with a saved baseline; exit 1 if a measure got worse")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
@@ -592,12 +621,22 @@ def pick_runner(a):
                 raise ValueError("--light-pair needs --sweep or --live")
             return {"passed": bool(run_light_pair(a)["light_changed"])}
         return light_pair
+    wants_baseline = bool(getattr(a, "baseline", None) or getattr(a, "save_baseline", None))
     if getattr(a, "repeat", None):
         def repeat(a):
             if not (a.sweep or a.live):
                 raise ValueError("--repeat needs --sweep or --live")
-            return {"passed": run_repeat(a)["verdict"] == "REPEATABLE"}
+            summ = run_repeat(a)
+            no_regression = baseline_steps(a, summ["out"])
+            return {"passed": summ["verdict"] == "REPEATABLE" and no_regression}
         return repeat
+    if wants_baseline:
+        def with_baseline(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--baseline / --save-baseline need --sweep or --live")
+            report = run(a)
+            return {**report, "passed": bool(baseline_steps(a, report["out"]) and report["passed"])}
+        return with_baseline
     return run
 
 
