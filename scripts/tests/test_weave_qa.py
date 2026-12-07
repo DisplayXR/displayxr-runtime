@@ -1310,5 +1310,77 @@ class Repeatability(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(d, "series.html")))
 
 
+@unittest.skipUnless(HAVE_CV, "the light on/off check needs numpy and opencv-python")
+class LightPair(unittest.TestCase):
+    """lightpair.py: the light-off run is the reference for the reflection correction."""
+
+    @staticmethod
+    def _run(on_raw, on_cor, off_raw, off_cor, black):
+        def rep(v):
+            return {"windows": [{"L": v, "R": v, "camera_mm": [x, 0.0, 500.0]} for x in range(-100, 101, 20)]}
+        return {"black": black, "raw": rep(on_raw), "corrected": rep(on_cor),
+                "median": {"raw": {"L": on_raw, "R": on_raw}, "corrected": {"L": on_cor, "R": on_cor}}}, \
+               {"black": black / 2.0 if black else None, "raw": rep(off_raw), "corrected": rep(off_cor),
+                "median": {"raw": {"L": off_raw, "R": off_raw}, "corrected": {"L": off_cor, "R": off_cor}}}
+
+    def test_a_correction_that_lands_on_the_reference_is_right(self):
+        import lightpair
+        res = lightpair.compare(*self._run(2.0, 5.2, 5.0, 5.0, 0.02))
+        self.assertTrue(res["light_changed"])
+        self.assertIn("RIGHT", res["lenses"]["L"]["verdict"])
+        self.assertAlmostEqual(res["lenses"]["L"]["on_raw_minus_ref"], -3.0)
+
+    def test_overshooting_further_than_raw_is_wrong(self):
+        import lightpair
+        res = lightpair.compare(*self._run(3.0, 10.0, 5.0, 5.0, 0.02))
+        self.assertIn("WRONG", res["lenses"]["R"]["verdict"])
+
+    def test_changing_the_light_off_run_is_called_out(self):
+        import lightpair
+        res = lightpair.compare(*self._run(2.0, 5.0, 5.0, 8.0, 0.02))
+        self.assertIn("not there", res["lenses"]["L"]["verdict"])
+
+    def test_no_light_change_is_a_problem(self):
+        import lightpair
+        on, off = self._run(5.0, 5.0, 5.0, 5.0, 0.02)
+        off["black"] = 0.019
+        res = lightpair.compare(on, off)
+        self.assertFalse(res["light_changed"])
+        self.assertTrue(res["problems"])
+        self.assertIn("no real difference", res["lenses"]["L"]["verdict"])
+
+    def test_2d_windows_are_left_out(self):
+        import lightpair
+        on, off = self._run(2.0, 5.0, 5.0, 5.0, 0.02)
+        on["raw"]["windows"].append({"L": 3.0, "R": 900.0, "camera_mm": [0.0, 0.0, 500.0]})
+        res = lightpair.compare(on, off)
+        self.assertAlmostEqual(res["lenses"]["L"]["on_raw_minus_ref"], -3.0)
+
+    def test_the_pair_asks_for_the_light_and_compares(self):
+        import types
+        from unittest import mock
+        import lightpair
+        import weave_qa
+        asked, outs = [], []
+
+        def fake_run(b, log):
+            outs.append(b.out)
+            os.makedirs(os.path.join(b.out, "sweep"))
+            open(os.path.join(b.out, "sweep", "cam_0001.jpg"), "wb").close()
+            return {"passed": True}
+
+        on, off = self._run(2.0, 5.0, 5.0, 5.0, 0.02)
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(out=d, no_speak=True, sweep_fps=30.0, window_s=0.5, panel_mm=(344.2, 193.6))
+            with mock.patch.object(weave_qa, "run", fake_run), \
+                    mock.patch.object(lightpair, "analyse_run", side_effect=[on, off]):
+                res = weave_qa.run_light_pair(a, log=lambda *_: None, ask=asked.append)
+            self.assertEqual([os.path.basename(o) for o in outs], ["light_on", "light_off"])
+            self.assertIn("ON", asked[0])
+            self.assertIn("OFF", asked[1])
+            self.assertIn("RIGHT", res["lenses"]["L"]["verdict"])
+            self.assertTrue(os.path.isfile(os.path.join(d, "light.html")))
+
+
 if __name__ == "__main__":
     unittest.main()

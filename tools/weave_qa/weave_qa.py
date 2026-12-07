@@ -314,6 +314,57 @@ def run_repeat(a, log=print):
     return summ
 
 
+def frames_of(run_dir):
+    """Where a run's camera frames are (sweep/ or live/)."""
+    for sub in ("sweep", "live"):
+        d = os.path.join(run_dir, sub)
+        if glob.glob(os.path.join(d, "cam_*.jpg")) or glob.glob(os.path.join(d, "cam_*.png")):
+            return d
+    return None
+
+
+def run_light_pair(a, log=print, ask=input):
+    """--light-pair: the same sweep / live run with the room light ON, then OFF, and lightpair.py's
+    verdict on the reflection correction. -> the comparison."""
+    import copy
+    import lightpair
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "light_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    spk = None
+    if not a.no_speak:
+        import guide
+        spk = guide.Speaker()
+    dirs = {}
+    try:
+        for name, words in (("on", "Turn the room light ON"), ("off", "Now turn the room light OFF")):
+            if spk:
+                spk.say(words + ", then press Enter.")
+            ask(f"=== {words} (the same lights as a normal run for ON; as dark as the room gets for OFF), "
+                "then press Enter ")
+            b = copy.copy(a)
+            b.out = dirs[name] = os.path.join(root, f"light_{name}")
+            run(b, log)
+        if spk:
+            spk.say("Both runs done. You can turn the light back on.")
+    finally:
+        if spk:
+            spk.close()
+    fon, foff = frames_of(dirs["on"]), frames_of(dirs["off"])
+    if not (fon and foff):
+        raise RuntimeError("a light run left no camera frames to compare")
+    log("comparing light ON with light OFF, raw and reflection-corrected")
+    on = lightpair.analyse_run(fon, a.sweep_fps, a.window_s, a.panel_mm, log)
+    off = lightpair.analyse_run(foff, a.sweep_fps, a.window_s, a.panel_mm, log)
+    res = lightpair.compare(on, off)
+    page = lightpair.write(root, res)
+    for lens in "LR":
+        log(f"{lens}: {res['lenses'][lens]['verdict']}")
+    for p_ in res["problems"]:
+        log(f"  - {p_}")
+    log(f"light on / off: {page}")
+    return res
+
+
 def run(a, log=print):
     if getattr(a, "live", None) and not getattr(a, "replay", None) and a.sweep_fps != CAMERA_FPS:
         # The live camera source always runs at the camera's rate and keeps every frame; timing
@@ -514,6 +565,9 @@ def main():
                          "every run's numbers and the spread between them (series.py)")
     ap.add_argument("--repeat-gap", type=float, default=10.0, metavar="SECONDS",
                     help="--repeat: pause between runs, to get the camera back to the start (default 10)")
+    ap.add_argument("--light-pair", action="store_true",
+                    help="the same --sweep / --live with the room light ON, then OFF (it asks you to switch it), and "
+                         "a verdict on the reflection correction (lightpair.py)")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
@@ -532,6 +586,12 @@ def pick_runner(a):
     """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
     if getattr(a, "calibrate", None) is not None:
         return lambda a: {"passed": run_calibrate(a)}
+    if getattr(a, "light_pair", None):
+        def light_pair(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--light-pair needs --sweep or --live")
+            return {"passed": bool(run_light_pair(a)["light_changed"])}
+        return light_pair
     if getattr(a, "repeat", None):
         def repeat(a):
             if not (a.sweep or a.live):

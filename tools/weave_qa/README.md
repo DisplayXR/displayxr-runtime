@@ -184,6 +184,23 @@ Two filters are off by default. With either on, the run is reported twice (`repo
   row (the reflection lifts black and hides crosstalk). The correction depends on how the
   black level is fitted; a run with the room light off is the check.
 
+## Room light on / off: checking the reflection correction
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --light-pair --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--light-pair` runs the same sweep twice: first with the room light on, then off. It asks for
+the switch, by voice and in the terminal, and waits for Enter. With the light off there is no
+reflection to correct, so that run is the reference. `lightpair.py` reads both runs raw and
+with the reflection correction and writes `light.html` / `light.json`. Per lens it says
+whether the correction lands on the reference (RIGHT), helps but not fully, or makes it worse
+(WRONG), and whether it changes the light-off run, which would mean it corrects reflections
+that are not there. Readings are compared in 40 mm camera-x bins both runs covered. The black
+row's level confirms the light really changed (ON / OFF of at least 1.25); otherwise the
+result says so. `python tools/weave_qa/lightpair.py --selftest` checks a simulated pair with a
+known leak.
+
 ## More measurements (measure.py)
 
 Every run's report ends with five more findings, worked out from the same frames
