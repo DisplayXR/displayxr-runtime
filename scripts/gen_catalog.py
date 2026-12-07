@@ -70,9 +70,13 @@ SIGNERS_WINDOWS = ["Leia, Inc."]
 # of the 32 raw bytes>}. ONE key signs every first-party Linux asset; it is held by the
 # signing provider (docs/specs/runtime/release-signing.md, "Linux: detached
 # signatures"), never by a publishing repo, and is never the catalog key. A list, so two
-# keys can be valid at once during a rotation. EMPTY until that key exists: with no key
-# no Linux asset can verify, so none is listed and every item keeps its Windows asset.
-SIGNERS_LINUX = []
+# keys can be valid at once during a rotation. With an empty list no Linux asset can
+# verify, so none is listed and every item keeps its Windows asset.
+# ab667d39: the production key, created 2026-12-05; its private half is the signing
+# provider's secret DXR_LINUX_ASSET_ED25519_KEY and exists nowhere else.
+SIGNERS_LINUX = [
+    {"kind": "ed25519", "key_id": "ab667d39", "public_key": "34UmxadUQEDyxb4Xf4AkcaHESzk7gU3qgs6+BpxlqFw="},
+]
 
 # Ed25519 public keys trusted for the catalog, base64 of the 32 raw bytes.
 # Key id = first 8 hex of sha256(raw pubkey). Rotation: ADD a key here and in
@@ -217,7 +221,7 @@ V2_ONLY_COMPONENTS = [
         # model-builder-v1.2.0 the release also carries the Linux package
         # (`linux` below). Its linux-x86_64 asset is listed only when the same
         # release carries `<deb>.sig` and it verifies under a key in
-        # SIGNERS_LINUX (linux_block); until then the item keeps its Windows
+        # SIGNERS_LINUX (linux_block); a release without one keeps its Windows
         # asset alone and the run says why.
         "name": "model_builder",
         "pin": "model_builder",

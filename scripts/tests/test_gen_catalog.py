@@ -1064,7 +1064,8 @@ class ModelBuilderItem(unittest.TestCase):
         finally:
             for n, f in saved.items():
                 setattr(gen_catalog, n, f)
-        self.assertEqual(asked, ["/repos/DisplayXR/displayxr-conversion-open/releases/tags/model-builder-v1.0.0"])
+        # Asked once for the Windows asset and once more for the Linux one: the same prefixed tag.
+        self.assertEqual(set(asked), {"/repos/DisplayXR/displayxr-conversion-open/releases/tags/model-builder-v1.0.0"})
         self.assertEqual(out["model_builder"]["recommended"], "1.0.0")
         self.assertEqual(out["model_builder"]["windows"]["file"], "DisplayXRModelBuilderSetup-1.0.0.exe")
         v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=out)
@@ -1642,8 +1643,16 @@ class LinuxAssets(unittest.TestCase):
         self.assertEqual(self.comp["linux"], {"asset": "displayxr-model-builder_{v}_amd64.deb",
                                               "package": "displayxr-model-builder"})
 
-    def test_no_production_key_yet_lists_nothing_and_touches_no_network(self):
-        self.assertEqual(gen_catalog.SIGNERS_LINUX, [])  # the production key does not exist yet
+    def test_the_production_signer_list_is_well_formed(self):
+        self.assertTrue(gen_catalog.SIGNERS_LINUX)
+        for s in gen_catalog.SIGNERS_LINUX:
+            self.assertEqual(set(s), {"kind", "key_id", "public_key"})
+            self.assertEqual(s["kind"], "ed25519")
+            raw = base64.b64decode(s["public_key"], validate=True)
+            self.assertEqual(len(raw), 32)
+            self.assertEqual(s["key_id"], hashlib.sha256(raw).hexdigest()[:8])  # a label, recomputed
+
+    def test_no_delegated_key_lists_nothing_and_touches_no_network(self):
         out, err, downloads = self.block([])
         self.assertIsNone(out)
         self.assertIn("SIGNERS_LINUX is empty", err)
