@@ -52,9 +52,25 @@ public class LicenceAcceptanceTests
         return Assert.Single(list!.Items);
     }
 
-    private static TermsRead Verified(string sha, string text) =>
-        TermsRead.From(0, new JsonObject { ["name"] = "Fixture Runtime", ["url"] = "https://example.com/fixture/eula.txt",
-            ["sha256"] = sha, ["actual_sha256"] = sha, ["verified"] = true, ["text"] = text }.ToJsonString(), true, false, null, "Fixture Runtime");
+    private static TermsRead Verified(string sha, string text) => VerifiedBytes(sha, Encoding.UTF8.GetBytes(text), "utf-8");
+
+    /// <summary>A <c>terms --json</c> answer the way the engine writes it: the exact bytes, and the encoding it found.</summary>
+    private static TermsRead VerifiedBytes(string sha, byte[] bytes, string? encoding, int exit = 0, string? displayError = null)
+    {
+        var o = new JsonObject
+        {
+            ["name"] = "Fixture Runtime", ["url"] = "https://example.com/fixture/eula.txt", ["sha256"] = sha, ["actual_sha256"] = sha,
+            ["verified"] = true, ["bytes_base64"] = Convert.ToBase64String(bytes), ["encoding"] = encoding,
+            ["displayable"] = displayError is null,
+        };
+        if (displayError is not null) o["display_error"] = displayError;
+        return TermsRead.From(exit, o.ToJsonString(), true, false, null, "Fixture Runtime");
+    }
+
+    private static string HashBytes(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
+
+    // FIXTURE: UTF-16LE with its BOM, "FIXTURE LIZENZ \u00dc v1\n" (the same bytes as the engine's C tests).
+    private static readonly byte[] Utf16Le = Convert.FromBase64String("//5GAEkAWABUAFUAUgBFACAATABJAFoARQBOAFoAIADcACAAdgAxAAoA");
 
     // ── list --json ─────────────────────────────────────────────────────────
 
@@ -123,10 +139,87 @@ public class LicenceAcceptanceTests
         Assert.Contains(Sha[..12], bad.Error);
 
         // Exit 0 with a text the engine did not call verified, or whose hash differs: not verified either.
-        string lies = new JsonObject { ["sha256"] = Sha, ["actual_sha256"] = RevisedSha, ["verified"] = true, ["text"] = RevisedText }.ToJsonString();
+        string lies = new JsonObject { ["sha256"] = Sha, ["actual_sha256"] = RevisedSha, ["verified"] = true,
+                                       ["bytes_base64"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(RevisedText)), ["encoding"] = "utf-8" }.ToJsonString();
         Assert.False(TermsRead.From(0, lies, true, false, null, "Fixture Runtime").Verified);
+        // Bytes that do not hash to the plan's sha, even with the engine's word that they do: refused HERE.
+        var forged = VerifiedBytes(Sha, Encoding.UTF8.GetBytes(RevisedText), "utf-8");
+        Assert.False(forged.Verified);
+        Assert.Null(forged.Text);
+        // A plain `text` field (the old answer) is never shown: only the exact bytes are.
+        string old = new JsonObject { ["sha256"] = Sha, ["actual_sha256"] = Sha, ["verified"] = true, ["text"] = FixtureText }.ToJsonString();
+        Assert.False(TermsRead.From(0, old, true, false, null, "Fixture Runtime").Verified);
         Assert.False(TermsRead.From(CatalogExit.DownloadFailed, "", true, false, null, "Fixture Runtime").Verified);
         Assert.False(TermsRead.From(-1, "", false, false, "no exe", "Fixture Runtime").Verified);
+    }
+
+    [Fact]
+    public void Terms_AUtf16Text_IsShownWhole_AndItsHashIsWhatIsAccepted()
+    {
+        string sha = HashBytes(Utf16Le);
+        var r = VerifiedBytes(sha, Utf16Le, "utf-16le");
+        Assert.True(r.Verified);
+        Assert.Equal("FIXTURE LIZENZ \u00dc v1\n", r.Text); // every character, not the one or two before a NUL
+        Assert.Equal("utf-16le", r.Encoding);
+        var m = new LicenceDialogModel("x", LicenceGate.Needed(Item(sha: sha).Prerequisites));
+        m.SetRead(0, r);
+        m.SetTicked(0, true);
+        Assert.Equal(new TermsAcceptance("Fixture Runtime", sha), Assert.Single(m.Result()!));
+    }
+
+    [Fact]
+    public void Terms_ATextThatCannotBeShownExactly_FailsClosed()
+    {
+        // The engine says so (exit 21, displayable false): never offered, and the reason is shown.
+        byte[] nul = Encoding.ASCII.GetBytes("FIXTURE\0TEXT\n");
+        var r = VerifiedBytes(HashBytes(nul), nul, null, CatalogExit.VerifyFailed, "a NUL character (at byte 7)");
+        Assert.False(r.Verified);
+        Assert.Null(r.Text);
+        Assert.Contains("cannot be shown here exactly as it is", r.Error);
+        Assert.Contains("NUL", r.Error);
+        var m = new LicenceDialogModel("x", LicenceGate.Needed(Item(sha: HashBytes(nul)).Prerequisites));
+        m.SetRead(0, r);
+        m.SetTicked(0, true);
+        Assert.False(m.CanInstall);
+
+        // An engine that claims it is fine: decoded here, refused here all the same.
+        Assert.False(VerifiedBytes(HashBytes(nul), nul, "utf-8").Verified);
+        // Declared in another encoding than the bytes are in.
+        var lying = VerifiedBytes(HashBytes(Utf16Le), Utf16Le, "utf-8");
+        Assert.False(lying.Verified);
+        Assert.Contains("not in the encoding", lying.Error);
+    }
+
+    [Theory]
+    [InlineData("RklYVFVSRSBURVJNUwo=", "utf-8", "FIXTURE TERMS\n")]                   // UTF-8
+    [InlineData("77u/RklYVFVSRSBURVJNUwo=", "utf-8-bom", "FIXTURE TERMS\n")]           // UTF-8, BOM not shown
+    [InlineData("/v8ARgBJAFgAVABVAFIARQAgANwACg==", "utf-16be", "FIXTURE \u00dc\n")] // UTF-16BE
+    [InlineData("CUxpbmUgMg0KDA==", "utf-8", "\tLine 2\r\n\f")]                        // TAB CR LF FF are shown
+    public void TermsText_DecodesExactly(string b64, string encoding, string text)
+    {
+        Assert.True(TermsText.TryDecode(Convert.FromBase64String(b64), out var enc, out var got, out var why), why);
+        Assert.Equal(encoding, enc);
+        Assert.Equal(text, got);
+    }
+
+    [Theory]
+    [InlineData("RgBJAFgA", "NUL")]                        // UTF-16 without a BOM
+    [InlineData("RklYVFVSRSD/", "not valid UTF-8")]        // a Latin-1 byte
+    [InlineData("wK8=", "not valid UTF-8")]                // overlong
+    [InlineData("7aCA", "not valid UTF-8")]                // a surrogate in UTF-8
+    [InlineData("9JCAgA==", "not valid UTF-8")]            // above U+10FFFF
+    [InlineData("RklYVFVSRSAbWzhtaGlkZGVu", "control")]    // ESC: a terminal acts on it
+    [InlineData("ZGVsfw==", "control")]                    // DEL
+    [InlineData("YzEgwps=", "control")]                    // U+009B
+    [InlineData("//54AEE=", "odd number")]                 // UTF-16, odd length
+    [InlineData("//54AADY", "surrogate")]                  // a high surrogate at the end
+    [InlineData("//54AADcYQA=", "surrogate")]              // a low one alone
+    public void TermsText_RefusesWhatCannotBeShownExactly(string b64, string reason)
+    {
+        Assert.False(TermsText.TryDecode(Convert.FromBase64String(b64), out var enc, out var text, out var why));
+        Assert.Null(enc);
+        Assert.Null(text);
+        Assert.Contains(reason, why);
     }
 
     // ── the dialog's rule ───────────────────────────────────────────────────
@@ -241,6 +334,27 @@ public class LicenceAcceptanceTests
             Assert.False(read.Verified);
             Assert.Equal(CatalogExit.VerifyFailed, read.ExitCode);
             Assert.Null(read.Text);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public async Task TheFixtureEngine_ServesRawBytes_AUtf16TextIsReadWhole()
+    {
+        var doc = JsonNode.Parse(File.ReadAllText(TestData.Path("catalog-list.json")))!.AsObject();
+        string sha = HashBytes(Utf16Le);
+        doc["fixture_terms"]!["LeiaSR Runtime"] = new JsonObject { ["base64"] = Convert.ToBase64String(Utf16Le) };
+        foreach (var it in doc["items"]!.AsArray())
+            foreach (var q in it!["prerequisites"]?.AsArray() ?? new JsonArray())
+                if (q!["name"]?.GetValue<string>() == "LeiaSR Runtime") q["terms_sha256"] = sha;
+        string file = Path.Combine(Path.GetTempPath(), $"catalog-terms-{Guid.NewGuid():N}.json");
+        File.WriteAllText(file, doc.ToJsonString());
+        try
+        {
+            var svc = new CatalogService(new FixtureCatalogEngine(file, TimeSpan.Zero), new NoCli());
+            var read = await svc.ReadTermsAsync("LeiaSR Runtime");
+            Assert.True(read.Verified);
+            Assert.Equal("FIXTURE LIZENZ \u00dc v1\n", read.Text);
         }
         finally { File.Delete(file); }
     }

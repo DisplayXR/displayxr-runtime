@@ -97,13 +97,42 @@
 	"\"aliases\":[],\"recommended\":true,\"detected\":\"none\",\"size\":1000,\"download\":1000,"                   \
 	"\"compatible\":true,\"prerequisites\":[]}"
 
-//! The hash the fake catalog names for the "Fixture runtime" licence text. Fixture value.
-#define FAKE_TERMS_SHA "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
-//! A revised text's hash (`--catalog revised`). Fixture value.
-#define FAKE_TERMS_SHA_REVISED "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+/*
+ * The "Fixture runtime" licence texts, as bytes (base64) with their real
+ * SHA-256: the CLI hashes and decodes what it is given. Fixture texts only.
+ *   v1      "FIXTURE LICENCE TEXT v1\n", UTF-8 (the default catalog)
+ *   v2      "FIXTURE LICENCE TEXT v2\n", UTF-8 (`--catalog revised`: the plan still names v1)
+ *   utf16   UTF-16LE with its BOM, "FIXTURE LIZENZ \u00dc v1\n" (`--catalog utf16`)
+ *   nul     "FIXTURE\0TEXT\n": no front end can show it (`--catalog nul`)
+ * `--catalog lying`: the utf16 bytes, declared "utf-8". `--catalog forged`: the
+ * v1 hash claimed over the v2 bytes.
+ */
+#define FAKE_TERMS_SHA "f8f82e30c41bd24ea944f71d688deea791aab9256bafaba683e6a1fdc37e2de1"
+#define FAKE_TERMS_B64 "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjEK"
+#define FAKE_TERMS_SHA_REVISED "f271d28b17a9de48a91a2995838a5527003005d6e026f76f8aa847487bb061f1"
+#define FAKE_TERMS_B64_REVISED "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjIK"
+#define FAKE_TERMS_SHA_UTF16 "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b"
+#define FAKE_TERMS_B64_UTF16 "//5GAEkAWABUAFUAUgBFACAATABJAFoARQBOAFoAIADcACAAdgAxAAoA"
+#define FAKE_TERMS_SHA_NUL "f0db901ce214a5d487eeaec7efdb6dd7757f09d16301c26e11af1792bd5a4fca"
+#define FAKE_TERMS_B64_NUL "RklYVFVSRQBURVhUCg=="
 
 static dxr_log_channel_t g_channel = DXR_LOG_CHANNEL_NONE; //!< `--log-pipe <token>`
-static bool g_accepted = false; //!< `--accept-license "Fixture runtime=<FAKE_TERMS_SHA>"` was given
+static bool g_accepted = false;         //!< `--accept-license "Fixture runtime=<the plan's hash>"` was given
+static const char *g_accept_arg = NULL; //!< the last `--accept-license` value
+static const char *g_catalog = "";      //!< `--catalog <word>`: which fixture
+
+//! The hash the plan of `licensed` names: the text of the catalog the call uses.
+static const char *
+plan_terms_sha(void)
+{
+	if (strcmp(g_catalog, "utf16") == 0 || strcmp(g_catalog, "lying") == 0) {
+		return FAKE_TERMS_SHA_UTF16;
+	}
+	if (strcmp(g_catalog, "nul") == 0) {
+		return FAKE_TERMS_SHA_NUL;
+	}
+	return FAKE_TERMS_SHA; // the default, `revised` (the link serves v2 now) and `forged`
+}
 static bool g_mute = false;                                //!< `--catalog mute`: no `result:` lines
 
 static void
@@ -206,6 +235,7 @@ install_item(const char *id, char *plan_out, size_t cap, const char **word)
 		return 0;
 	}
 	if (strcmp(id, "licensed") == 0) {
+		const char *sha = plan_terms_sha();
 		const bool need = !g_accepted;
 		(void)snprintf(
 		    plan_out, cap,
@@ -217,10 +247,9 @@ install_item(const char *id, char *plan_out, size_t cap, const char **word)
 		    "\"size\":500,\"id\":\"licensed\",\"kind\":\"item\",\"action\":\"install\",\"download\":500}],"
 		    "\"prerequisites\":[{\"name\":\"Fixture runtime\",\"for\":\"licensed\",\"met\":false,"
 		    "\"installable\":true,\"replaceable\":false,\"action\":\"install\","
-		    "\"terms_url\":\"https://example.invalid/fixture/EULA.txt\",\"terms_sha256\":\"" FAKE_TERMS_SHA
-		    "\","
+		    "\"terms_url\":\"https://example.invalid/fixture/EULA.txt\",\"terms_sha256\":\"%s\","
 		    "\"terms_size\":24,\"terms_accepted\":%s,\"needs_acceptance\":%s}]}",
-		    need ? "true" : "false", need ? "false" : "true", need ? "true" : "false");
+		    need ? "true" : "false", sha, need ? "false" : "true", need ? "true" : "false");
 		if (need) {
 			*word = "needs_acceptance";
 			return 44;
@@ -276,14 +305,14 @@ main(int argc, char **argv)
 		}
 	}
 
-	const char *catalog = "", *cmd = NULL;
+	const char *cmd = NULL;
 	const char *ids[MAX_IDS];
 	int n_ids = 0;
 	bool json = false, installed = false, use_default = false;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		if (strcmp(a, "--catalog") == 0 && i + 1 < argc) {
-			catalog = argv[++i];
+			g_catalog = argv[++i];
 		} else if (strcmp(a, "--log-pipe") == 0 && i + 1 < argc) {
 			if (!dxr_log_token_ok(argv[++i])) {
 				return 2;
@@ -294,7 +323,7 @@ main(int argc, char **argv)
 		} else if (strcmp(a, "--no-runtime") == 0) {
 			// accepted; the fake has no runtime to move
 		} else if (strcmp(a, "--accept-license") == 0 && i + 1 < argc) {
-			g_accepted = g_accepted || strcmp(argv[++i], "Fixture runtime=" FAKE_TERMS_SHA) == 0;
+			g_accept_arg = argv[++i];
 		} else if ((strcmp(a, "--front-end") == 0 || strcmp(a, "--accepted-by") == 0) && i + 1 < argc) {
 			i++; // evidence only
 		} else if (strcmp(a, "--installed") == 0) {
@@ -314,6 +343,11 @@ main(int argc, char **argv)
 	if (cmd == NULL) {
 		return 2;
 	}
+	if (g_accept_arg != NULL) {
+		char want[100];
+		(void)snprintf(want, sizeof(want), "Fixture runtime=%s", plan_terms_sha());
+		g_accepted = strcmp(g_accept_arg, want) == 0;
+	}
 	const char *arg = n_ids > 0 ? ids[0] : NULL;
 	const bool many = n_ids > 1;
 	if (many && strcmp(cmd, "install") != 0 && strcmp(cmd, "uninstall") != 0) {
@@ -324,16 +358,32 @@ main(int argc, char **argv)
 		if (arg == NULL || strcmp(arg, "Fixture runtime") != 0) {
 			return 40;
 		}
-		const bool revised = strcmp(catalog, "revised") == 0;
+		// What the catalog's link serves: its hash (the engine verified it against
+		// the catalog, so `sha256` is that too), its bytes and the encoding found.
+		const char *sha = FAKE_TERMS_SHA, *b64 = FAKE_TERMS_B64, *enc = "\"utf-8\"";
+		const char *claimed = NULL; // `forged`: a hash claimed over other bytes
+		int code = 0;
+		if (strcmp(g_catalog, "revised") == 0) {
+			sha = FAKE_TERMS_SHA_REVISED, b64 = FAKE_TERMS_B64_REVISED;
+		} else if (strcmp(g_catalog, "utf16") == 0) {
+			sha = FAKE_TERMS_SHA_UTF16, b64 = FAKE_TERMS_B64_UTF16, enc = "\"utf-16le\"";
+		} else if (strcmp(g_catalog, "lying") == 0) {
+			sha = FAKE_TERMS_SHA_UTF16, b64 = FAKE_TERMS_B64_UTF16;
+		} else if (strcmp(g_catalog, "nul") == 0) {
+			sha = FAKE_TERMS_SHA_NUL, b64 = FAKE_TERMS_B64_NUL, enc = "null", code = 21;
+		} else if (strcmp(g_catalog, "forged") == 0) {
+			b64 = FAKE_TERMS_B64_REVISED, claimed = FAKE_TERMS_SHA;
+		}
 		if (json) {
 			printf(
 			    "{\"name\":\"Fixture runtime\",\"url\":\"https://example.invalid/fixture/EULA.txt\","
 			    "\"sha256\":\"%s\",\"size\":24,\"actual_sha256\":\"%s\",\"verified\":true,"
-			    "\"accepted\":false,\"text\":\"FIXTURE LICENCE TEXT v%d\\n\"}\n",
-			    revised ? FAKE_TERMS_SHA_REVISED : FAKE_TERMS_SHA,
-			    revised ? FAKE_TERMS_SHA_REVISED : FAKE_TERMS_SHA, revised ? 2 : 1);
+			    "\"accepted\":false,\"bytes_base64\":\"%s\",\"encoding\":%s,\"displayable\":%s%s}\n",
+			    claimed != NULL ? claimed : sha, claimed != NULL ? claimed : sha, b64, enc,
+			    code == 0 ? "true" : "false",
+			    code == 0 ? "" : ",\"display_error\":\"a NUL character (at byte 7)\"");
 		}
-		return 0;
+		return code;
 	}
 	if (strcmp(cmd, "list") == 0 && installed) {
 		printf(
@@ -346,10 +396,10 @@ main(int argc, char **argv)
 		    "\"install_time\":\"2026-11-19T10:00:00Z\",\"can_uninstall\":false}]}\n");
 		return 0;
 	}
-	if (strcmp(catalog, "slow") == 0) {
+	if (strcmp(g_catalog, "slow") == 0) {
 		nap_ms(5000);
 	}
-	if (strcmp(catalog, "offline") == 0) {
+	if (strcmp(g_catalog, "offline") == 0) {
 		say("OFFLINE: the DisplayXR catalog could not be reached (or it has expired).\n");
 		if (json) {
 			printf(
@@ -360,7 +410,7 @@ main(int argc, char **argv)
 		return 10;
 	}
 	if (strcmp(cmd, "list") == 0) {
-		if (strcmp(catalog, "garbage") == 0) {
+		if (strcmp(g_catalog, "garbage") == 0) {
 			printf("this is not JSON\n");
 			return 0;
 		}
@@ -373,11 +423,11 @@ main(int argc, char **argv)
 		return 0;
 	}
 	if (strcmp(cmd, "outdated") == 0) {
-		if (strcmp(catalog, "current") == 0) {
+		if (strcmp(g_catalog, "current") == 0) {
 			printf("{\"schema\":2,\"outdated\":[]}\n");
 			return 0;
 		}
-		if (strcmp(catalog, "two") == 0) { // two plug-ins to update, and the runtime
+		if (strcmp(g_catalog, "two") == 0) { // two plug-ins to update, and the runtime
 			printf("{\"schema\":2,\"outdated\":[" ROW_RUNTIME "," ROW_LEIA "," ROW_CONV_OLD "]}\n");
 			return 0;
 		}
@@ -385,12 +435,12 @@ main(int argc, char **argv)
 		return 0;
 	}
 
-	if (strcmp(catalog, "garbage") == 0 && (strcmp(cmd, "install") == 0 || strcmp(cmd, "uninstall") == 0)) {
+	if (strcmp(g_catalog, "garbage") == 0 && (strcmp(cmd, "install") == 0 || strcmp(cmd, "uninstall") == 0)) {
 		printf("this is not JSON\n");
 		return 0;
 	}
-	const bool flooding = many && strcmp(catalog, "flood") == 0;
-	g_mute = many && strcmp(catalog, "mute") == 0;
+	const bool flooding = many && strcmp(g_catalog, "flood") == 0;
+	g_mute = many && strcmp(g_catalog, "mute") == 0;
 
 	static char doc[4096];
 	if (strcmp(cmd, "install") == 0) {

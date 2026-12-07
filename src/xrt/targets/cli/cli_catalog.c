@@ -12,6 +12,8 @@
 #include "cli_catalog.h"
 
 #include "get_signers.h"
+#include "get_terms_text.h"
+#include "util/u_sha256.h"
 
 #include <cjson/cJSON.h>
 
@@ -1298,6 +1300,60 @@ accepted_here(const struct ctx *c, const char *name, const char *sha)
 	return false;
 }
 
+bool
+cli_catalog_terms_text(const struct cJSON *doc, const char *want_sha, char **text, size_t *len, char *why, size_t cap)
+{
+	*text = NULL;
+	*len = 0;
+	if (cap > 0) {
+		why[0] = '\0';
+	}
+	// Unverified (not fetched, or another text): no reason of ours, the engine's exit code says it.
+	if (doc == NULL || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "verified"))) {
+		return false;
+	}
+	const char *got = jstr(doc, "sha256");
+	if (want_sha == NULL || got == NULL || !same_nocase(got, want_sha)) {
+		(void)snprintf(why, cap, "%s", "the text is not the one the plan names");
+		return false;
+	}
+	// The exact bytes, hashed HERE: what is shown is what the accepted hash is of.
+	uint8_t *bytes = NULL;
+	size_t n = 0;
+	if (!dxr_base64_decode(jstr(doc, "bytes_base64"), &bytes, &n)) {
+		const char *e = jstr(doc, "display_error");
+		(void)snprintf(why, cap, "%s", e != NULL ? e : "the engine gave no text");
+		return false;
+	}
+	uint8_t d[32];
+	char hex[65];
+	u_sha256(bytes, n, d);
+	for (int i = 0; i < 32; i++) {
+		(void)snprintf(hex + 2 * i, 3, "%02x", d[i]);
+	}
+	if (!same_nocase(hex, want_sha)) {
+		free(bytes);
+		(void)snprintf(why, cap, "%s", "the text given does not hash to the one the plan names");
+		return false;
+	}
+	// Decoded here with the same strict rules as the engine, and only as the encoding it declared.
+	char dwhy[160];
+	const enum dxr_terms_encoding found = dxr_terms_decode(bytes, n, text, len, dwhy, sizeof(dwhy));
+	free(bytes);
+	if (found == DXR_TERMS_ENC_NONE) {
+		(void)snprintf(why, cap, "%s", dwhy);
+		return false;
+	}
+	if (found != dxr_terms_encoding_parse(jstr(doc, "encoding"))) {
+		free(*text);
+		*text = NULL;
+		*len = 0;
+		(void)snprintf(why, cap, "%s", "the text is not in the encoding the engine names");
+		return false;
+	}
+	return true;
+}
+
 //! A person can be asked: a terminal, no `--json`, and a way to read their answer.
 static bool
 may_ask(const struct ctx *c)
@@ -1326,20 +1382,29 @@ ask_licence(struct ctx *c, const char *name, const char *url, const char *sha)
 	args[n++] = "--json";
 	const cJSON *doc = NULL;
 	const int code = call_engine(c, args, n, false, false, NULL, &doc, NULL);
-	const char *text = jstr(doc, "text");
-	const char *got = jstr(doc, "sha256");
 	fprintf(err, "\n%s requires accepting %s's licence before it is installed.\n  %s\n", name, name, url);
-	if (code != 0 || text == NULL || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "verified")) ||
-	    got == NULL || !same_nocase(got, sha)) {
+	char *text = NULL, why[200] = {0};
+	size_t text_len = 0;
+	const bool shown = cli_catalog_terms_text(doc, sha, &text, &text_len, why, sizeof(why));
+	if (code != 0 || !shown) {
+		free(text);
 		fprintf(err,
-		        "Its text could not be shown as the catalog names it (%s). It is not accepted, and what "
-		        "needs it is not installed.\n",
-		        code != 0 ? cli_catalog_exit_message(code) : "the text is not the one the plan names");
+		        "Its text cannot be shown here exactly as it is (%s). It is not accepted, and what needs it "
+		        "is not installed. Read it at the address above.\n",
+		        why[0] != '\0' ? why : cli_catalog_exit_message(code));
 		(void)fflush(err);
 		return false;
 	}
-	fprintf(err, "----- %s licence (sha256 %s) -----\n%s%s----- end of the %s licence -----\n", name, sha, text,
-	        text[0] != '\0' && text[strlen(text) - 1] == '\n' ? "" : "\n", name);
+	fprintf(err, "----- %s licence (sha256 %s) -----\n", name, sha);
+	(void)fflush(err);
+	if (c->ops->write_text != NULL) {
+		c->ops->write_text(c->ops->ud, err, text, text_len);
+	} else {
+		(void)fwrite(text, 1, text_len, err);
+	}
+	fprintf(err, "%s----- end of the %s licence -----\n", text_len > 0 && text[text_len - 1] == '\n' ? "" : "\n",
+	        name);
+	free(text);
 	fprintf(err, "Type 'I agree' to accept the %s licence (anything else declines): ", name);
 	(void)fflush(err);
 	char line[128];

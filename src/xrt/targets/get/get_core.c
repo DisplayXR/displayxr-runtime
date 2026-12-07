@@ -1804,6 +1804,53 @@ dxr_terms_accepted(const struct dxr_env *env,
 	return env->reg_sz(env->user, path, got, sizeof(got)) && eq_nocase(got, sha256);
 }
 
+const char *
+dxr_accepter_pick(const struct dxr_session_user *own,
+                  const struct dxr_session_user *console,
+                  char *out,
+                  size_t cap,
+                  uint32_t *session)
+{
+	const struct dxr_session_user *const cand[2] = {own, console};
+	static const char *const words[2] = {"session", "console"};
+	for (int i = 0; i < 2; i++) {
+		const struct dxr_session_user *u = cand[i];
+		// 0: the services session; 0xFFFFFFFF: no session (nobody at the console).
+		if (u != NULL && u->known && u->session != 0 && u->session != 0xFFFFFFFFu && u->user[0] != '\0' &&
+		    u->user[0] != '\\') {
+			copy(out, cap, u->user);
+			if (session != NULL) {
+				*session = u->session;
+			}
+			return words[i];
+		}
+	}
+	if (cap > 0) {
+		out[0] = '\0';
+	}
+	if (session != NULL) {
+		*session = 0;
+	}
+	return "none";
+}
+
+bool
+dxr_terms_copy_name(const char *sha256, char *out, size_t cap)
+{
+	if (!is_hex64(sha256) || cap < 69) {
+		if (cap > 0) {
+			out[0] = '\0';
+		}
+		return false;
+	}
+	for (int i = 0; i < 64; i++) {
+		const char ch = sha256[i];
+		out[i] = (ch >= 'A' && ch <= 'F') ? (char)(ch - 'A' + 'a') : ch;
+	}
+	memcpy(out + 64, ".txt", 5);
+	return true;
+}
+
 const cJSON *
 dxr_find_terms(const struct dxr_catalog *c, const char *name)
 {
@@ -2250,12 +2297,23 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		    met && asset != NULL &&
 		    dxr_external_replaceable(r, asset, b->env, inst, sizeof(inst), rwhy, sizeof(rwhy));
 		const bool keep = replaceable && dxr_keep_existing_prereqs(b->env);
+		// Any `terms_url` at all makes the licence gate apply (fail closed): one
+		// that is not https, or that has no hash of its text, is not a licence
+		// anyone can accept, so the prerequisite is not installable.
+		const cJSON *terms_j = cJSON_GetObjectItemCaseSensitive(r, "terms_url");
+		const bool names_terms = asset != NULL && terms_j != NULL && !cJSON_IsNull(terms_j);
 		const char *terms = jstr(r, "terms_url");
-		const bool has_terms = asset != NULL && terms != NULL && strncmp(terms, "https://", 8) == 0;
+		const bool has_terms = names_terms && terms != NULL && strncmp(terms, "https://", 8) == 0;
 		const char *terms_sha = jstr(r, "terms_sha256");
+		const char *terms_bad = !names_terms ? NULL
+		                        : !has_terms ? "the catalog names its licence at an address that is not https"
+		                        : !is_hex64(terms_sha)
+		                            ? "the catalog names its licence but not the hash of its text"
+		                            : NULL;
 		bool accepted_now = false;
 		const bool accepted =
-		    has_terms && dxr_terms_accepted(b->env, b->accepted, b->n_accepted, name, terms_sha, &accepted_now);
+		    has_terms && terms_bad == NULL &&
+		    dxr_terms_accepted(b->env, b->accepted, b->n_accepted, name, terms_sha, &accepted_now);
 		struct dxr_prereq *q = NULL;
 		int qi = -1;
 		if (b->p->n_prereqs < DXR_MAX_PREREQS) {
@@ -2281,7 +2339,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 			}
 			copy(q->evidence, sizeof(q->evidence), replaceable ? rwhy : why);
 			q->met = met;
-			q->installable = asset != NULL;
+			q->installable = asset != NULL && terms_bad == NULL;
 			q->replaceable = replaceable;
 			if (replaceable) {
 				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
@@ -2326,9 +2384,10 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		}
 		// Signed by a signer delegated to the same publisher, like any asset.
 		bool fetchable = dxr_asset_check(b->c, item, asset, NULL, why, sizeof(why)) == DXR_GET_OK;
-		if (fetchable && has_terms && !is_hex64(terms_sha)) {
-			// A licence of no definite text cannot be accepted: never installed.
-			copy(why, sizeof(why), "the catalog names its licence but not the hash of its text");
+		if (fetchable && terms_bad != NULL) {
+			// A licence of no definite text, or at no address it can be checked
+			// at, cannot be accepted: never installed.
+			copy(why, sizeof(why), terms_bad);
 			fetchable = false;
 		}
 		if (!fetchable) {

@@ -93,6 +93,7 @@ catalog_ops(struct cli_catalog_ops *ops, FILE *out, char *engine, size_t engine_
 	    .licence = catalog_licence,
 	    .read_line = cli_catalog_os_read_line,
 	    .user_name = cli_catalog_os_user_name,
+	    .write_text = cli_catalog_os_write_text,
 	    .out = out,
 	    .err = stderr,
 	};

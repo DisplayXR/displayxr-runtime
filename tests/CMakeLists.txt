@@ -1605,7 +1605,7 @@ set(_get_dir ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
 set(_get_ext ${PROJECT_SOURCE_DIR}/src/external)
 target_sources(
 	tests_get_catalog
-	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_sig.c ${_get_ext}/monocypher/monocypher.c
+	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_sig.c ${_get_dir}/get_terms_text.c ${_get_ext}/monocypher/monocypher.c
 		${_get_ext}/monocypher/monocypher-ed25519.c
 	)
 target_include_directories(
@@ -1627,6 +1627,10 @@ if(NOT WIN32)
 		tests_get_posix PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
 		)
 	add_test(NAME tests_get_posix COMMAND tests_get_posix --success)
+else()
+	# The kept copy of an accepted licence text (Windows only; self-contained).
+	target_sources(tests_get_catalog PRIVATE ${_get_dir}/get_terms_store.c)
+	target_link_libraries(tests_get_catalog PRIVATE bcrypt advapi32 wtsapi32 shell32 ole32)
 endif()
 
 # ADR-064 step 4: `displayxr-cli catalog`. The fake engine is a test binary the

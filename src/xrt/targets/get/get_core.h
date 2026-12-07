@@ -740,6 +740,42 @@ dxr_terms_accepted(const struct dxr_env *env,
                    bool *now);
 
 /*!
+ * Who accepted a licence, as the engine itself establishes it (never from the
+ * caller's word, nor from environment variables): the user signed in to an
+ * interactive Windows session. One candidate session, as the OS reports it.
+ */
+struct dxr_session_user
+{
+	bool known;       //!< the session and its user could be read
+	uint32_t session; //!< its id; 0 is the services session, which has no interactive user
+	char user[300];   //!< `DOMAIN\user` signed in to it; empty: nobody
+};
+
+/*!
+ * Pick the user an acceptance is recorded for. @p own: the session this
+ * process runs in (the front end's, when it started the engine elevated: an
+ * over-the-shoulder UAC prompt still runs in the signed-in user's session).
+ * @p console: the active console session (the fallback for an engine started
+ * by a service or deployment tool, which runs as SYSTEM in session 0).
+ * Returns how it was found: "session", "console", or "none" (no interactive
+ * user: @p out is empty). @p out gets `DOMAIN\user`, @p session its session.
+ */
+const char *
+dxr_accepter_pick(const struct dxr_session_user *own,
+                  const struct dxr_session_user *console,
+                  char *out,
+                  size_t cap,
+                  uint32_t *session);
+
+/*!
+ * The file name of the kept copy of an accepted licence text, under
+ * `%ProgramData%\DisplayXR\Catalog\AcceptedTerms`: `<sha256>.txt`, the hash in
+ * lowercase. False when @p sha256 is not 64 hex digits.
+ */
+bool
+dxr_terms_copy_name(const char *sha256, char *out, size_t cap);
+
+/*!
  * `dxr-get terms <name>`: the first external prerequisite in the catalog
  * whose `name` is @p name (case-insensitive) and that names its licence
  * (`terms_url`). NULL when none does.

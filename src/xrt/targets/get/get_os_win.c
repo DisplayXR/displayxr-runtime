@@ -11,6 +11,7 @@
 #include "get.h"
 #include "get_core.h"
 #include "get_os.h"
+#include "get_terms_store.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -557,28 +558,57 @@ dxr_os_terms_supported(void)
 	return true;
 }
 
-//! The name of the user this process runs as, `DOMAIN\user` when the domain is known.
-static void
-own_user(char *out, size_t n)
+bool
+dxr_os_terms_keep_copy(
+    const char *sha256, const void *text, size_t len, char *path_out, size_t path_cap, char *why, size_t why_cap)
 {
-	char user[256];
-	DWORD sz = sizeof(user);
-	const char *dom = getenv("USERDOMAIN");
-	if (!GetUserNameA(user, &sz)) {
-		(void)snprintf(user, sizeof(user), "%s", "unknown");
+	wchar_t w[MAX_PATH];
+	if (path_cap > 0) {
+		path_out[0] = '\0';
 	}
-	(void)snprintf(out, n, "%s%s%s", dom != NULL && dom[0] ? dom : "", dom != NULL && dom[0] ? "\\" : "", user);
+	if (!dxr_terms_keep_copy(NULL, sha256, text, len, w, MAX_PATH, why, why_cap)) {
+		return false;
+	}
+	if (WideCharToMultiByte(CP_UTF8, 0, w, -1, path_out, (int)path_cap, NULL, NULL) <= 0) {
+		path_out[0] = '\0'; // kept; only its name cannot be given
+	}
+	return true;
 }
 
-int
-dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_cap)
+//! UTF-8 -> a REG_SZ value of @p k (the W API: a user or a path may be outside the ANSI code page).
+static bool
+reg_set_utf8(HKEY k, const char *name, const char *value)
 {
-	char key[320];
+	wchar_t wname[64], wvalue[1024];
+	if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64) <= 0 ||
+	    MultiByteToWideChar(CP_UTF8, 0, value != NULL ? value : "", -1, wvalue, 1024) <= 0) {
+		return false;
+	}
+	return RegSetValueExW(k, wname, 0, REG_SZ, (const BYTE *)wvalue,
+	                      (DWORD)((wcslen(wvalue) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+/*
+ * Who accepted: the user of the interactive session this engine runs in (an
+ * elevated engine started through UAC, even over the shoulder, is in that
+ * user's session), else the user at the console (an engine started by a
+ * service or deployment tool runs as SYSTEM in session 0). The account the
+ * engine itself runs as, and what the front end claims (`--accepted-by`), are
+ * recorded beside it, apart.
+ */
+int
+dxr_os_terms_record(
+    const struct dxr_terms_evidence *e, char *who, size_t who_cap, const char **source, uint32_t *session)
+{
+	char key[320], sid[16], proc[300];
 	(void)snprintf(key, sizeof(key), DXR_ACCEPTED_TERMS_KEY "\\%s", e->name);
-	if (e->claimed_by != NULL && e->claimed_by[0] != '\0') {
-		(void)snprintf(who, who_cap, "%s", e->claimed_by);
-	} else {
-		own_user(who, who_cap);
+	struct dxr_session_user own, console;
+	dxr_session_users(&own, &console);
+	*session = 0;
+	*source = dxr_accepter_pick(&own, &console, who, who_cap, session);
+	(void)snprintf(sid, sizeof(sid), "%lu", (unsigned long)*session);
+	if (!dxr_process_user(proc, sizeof(proc))) {
+		(void)snprintf(proc, sizeof(proc), "%s", "unknown");
 	}
 	HKEY k;
 	if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL) !=
@@ -591,18 +621,25 @@ dxr_os_terms_record(const struct dxr_terms_evidence *e, char *who, size_t who_ca
 	} v[] = {
 	    {"Sha256", e->sha256},
 	    {"Url", e->url},
+	    {"TextPath", e->text_path},
 	    {"AcceptedAt", e->accepted_at},
 	    {"AcceptedBy", who},
+	    {"AcceptedBySource", *source},
+	    {"SessionId", sid},
+	    {"ProcessUser", proc},
 	    {"FrontEnd", e->front_end != NULL && e->front_end[0] ? e->front_end : "dxr-get"},
 	    {"ForItem", e->for_item},
 	    {"Version", e->version},
 	};
 	bool ok = true;
 	for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
-		const char *val = v[i].value != NULL ? v[i].value : "";
-		ok = RegSetValueExA(k, v[i].name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1) ==
-		         ERROR_SUCCESS &&
-		     ok;
+		ok = reg_set_utf8(k, v[i].name, v[i].value) && ok;
+	}
+	// The front end's word for who it was: a hint, kept apart; never one left from an earlier acceptance.
+	if (e->claimed_by != NULL && e->claimed_by[0] != '\0') {
+		ok = reg_set_utf8(k, "ClaimedBy", e->claimed_by) && ok;
+	} else {
+		(void)RegDeleteValueA(k, "ClaimedBy");
 	}
 	RegCloseKey(k);
 	return ok ? 1 : 0;

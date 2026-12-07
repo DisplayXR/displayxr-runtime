@@ -1440,8 +1440,15 @@ TEST_CASE("catalog: the located engine is a resolved path", "[cli][catalog]")
 #endif
 
 // Fixture licence data (tests_cli_catalog_fake_get.c): never a real licence text or its hash.
-#define FIXTURE_TERMS_SHA "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+// The hashes are the real SHA-256 of the fixture bytes: the CLI hashes what it is given.
+#define FIXTURE_TERMS_SHA "f8f82e30c41bd24ea944f71d688deea791aab9256bafaba683e6a1fdc37e2de1"
 #define FIXTURE_ACCEPT "Fixture runtime=" FIXTURE_TERMS_SHA
+// UTF-16LE with its BOM: "FIXTURE LIZENZ \u00dc v1\n".
+#define FIXTURE_TERMS_SHA_UTF16 "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b"
+#define FIXTURE_TERMS_B64_UTF16 "//5GAEkAWABUAFUAUgBFACAATABJAFoARQBOAFoAIADcACAAdgAxAAoA"
+// "FIXTURE LICENCE TEXT v1\n" and "FIXTURE LICENCE TEXT v2\n" (v2: SHA f271d28b...).
+#define FIXTURE_TERMS_B64 "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjEK"
+#define FIXTURE_TERMS_B64_V2 "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjIK"
 
 TEST_CASE("catalog: --accept-license is checked, and belongs to install and update", "[cli][catalog][terms]")
 {
@@ -1501,7 +1508,8 @@ TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behal
 		Result r = h.run({"install", "licensed"});
 		CHECK(r.exit == 0);
 		CHECK(h.prompts == 1);
-		CHECK(has(r.err, "FIXTURE LICENCE TEXT v1"));
+		CHECK(has(r.err, "----- Fixture runtime licence (sha256 " FIXTURE_TERMS_SHA ") -----\n"
+		                 "FIXTURE LICENCE TEXT v1\n----- end of the Fixture runtime licence -----"));
 		CHECK(has(r.err, "Type 'I agree' to accept the Fixture runtime licence"));
 		CHECK(h.elevated_runs == 1);
 		REQUIRE(r.engine.size() >= 3); // plan, terms, plan again with the acceptance (then the elevated run)
@@ -1532,4 +1540,101 @@ TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behal
 		CHECK(h.prompts == 0); // never asked over a text that is not the one the plan names
 		CHECK(h.elevated_runs == 0);
 	}
+	SECTION("a UTF-16 text (with its BOM) is shown whole, decoded, and its hash is what is accepted")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "utf16"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		// Every character, the non-ASCII one too: not the one or two a C string of UTF-16 would show.
+		CHECK(has(r.err, "-----\nFIXTURE LIZENZ \xC3\x9C v1\n----- end of the Fixture runtime licence"));
+		bool forwarded = false;
+		for (const auto &line : r.engine) {
+			forwarded = forwarded || has(line, "--accept-license|Fixture runtime=" FIXTURE_TERMS_SHA_UTF16);
+		}
+		CHECK(forwarded);
+	}
+	SECTION("a text no front end can show exactly (a NUL) is never offered: it fails closed")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "nul"});
+		CHECK(r.exit == 44);
+		CHECK(h.prompts == 0);
+		CHECK(h.elevated_runs == 0);
+		CHECK(has(r.err, "cannot be shown here exactly as it is (a NUL character"));
+		CHECK_FALSE(has(r.err, "Type 'I agree'"));
+	}
+	SECTION("bytes in another encoding than declared, or that do not hash to the plan's: never offered")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result lying = h.run({"install", "licensed", "--catalog", "lying"});
+		CHECK(lying.exit == 44);
+		CHECK(has(lying.err, "not in the encoding the engine names"));
+		Result forged = h.run({"install", "licensed", "--catalog", "forged"});
+		CHECK(forged.exit == 44);
+		CHECK(has(forged.err, "does not hash to the one the plan names"));
+		CHECK(h.prompts == 0);
+		CHECK(h.elevated_runs == 0);
+	}
+}
+
+namespace {
+
+//! A `dxr-get terms --json` answer, for cli_catalog_terms_text.
+std::string
+terms_answer(const char *sha, const char *b64, const char *enc, bool verified = true)
+{
+	std::string s = std::string("{\"name\":\"Fixture runtime\",\"sha256\":\"") + sha +
+	                "\",\"verified\":" + (verified ? "true" : "false") + ",\"encoding\":" + enc;
+	if (b64 != nullptr) {
+		s += std::string(",\"bytes_base64\":\"") + b64 + "\"";
+	}
+	return s + "}";
+}
+
+bool
+shown(const std::string &answer, const char *want, std::string *text, std::string *why)
+{
+	cJSON *doc = cJSON_Parse(answer.c_str());
+	REQUIRE(doc != nullptr);
+	char *t = nullptr, w[200];
+	size_t n = 0;
+	const bool ok = cli_catalog_terms_text(doc, want, &t, &n, w, sizeof(w));
+	cJSON_Delete(doc);
+	*text = t != nullptr ? std::string(t, n) : std::string();
+	*why = w;
+	free(t);
+	return ok;
+}
+
+} // namespace
+
+TEST_CASE("catalog: a licence text is shown only as the exact bytes the accepted hash is of", "[cli][catalog][terms]")
+{
+	std::string text, why;
+	CHECK(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(text == "FIXTURE LICENCE TEXT v1\n");
+	CHECK(shown(terms_answer(FIXTURE_TERMS_SHA_UTF16, FIXTURE_TERMS_B64_UTF16, "\"utf-16le\""),
+	            FIXTURE_TERMS_SHA_UTF16, &text, &why));
+	CHECK(text == "FIXTURE LIZENZ \xC3\x9C v1\n");
+	// Not verified by the engine: no reason of the CLI's (the exit code says it).
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\"", false), FIXTURE_TERMS_SHA,
+	                  &text, &why));
+	CHECK(text.empty());
+	// Another hash than the plan's; bytes that are not of the hash; the wrong encoding; no bytes.
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\""), FIXTURE_TERMS_SHA_UTF16,
+	                  &text, &why));
+	CHECK(why == "the text is not the one the plan names");
+	CHECK_FALSE(
+	    shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64_V2, "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(why == "the text given does not hash to the one the plan names");
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA_UTF16, FIXTURE_TERMS_B64_UTF16, "\"utf-8\""),
+	                  FIXTURE_TERMS_SHA_UTF16, &text, &why));
+	CHECK(why == "the text is not in the encoding the engine names");
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, nullptr, "null"), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, "not base64!", "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(text.empty());
 }

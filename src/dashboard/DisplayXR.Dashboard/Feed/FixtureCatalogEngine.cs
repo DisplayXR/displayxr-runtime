@@ -26,8 +26,11 @@ namespace DisplayXR.Dashboard.Feed;
 /// <para>Third-party licence acceptance: a prerequisite with <c>"needs_acceptance": true</c> makes
 /// <c>install</c> answer 44 (with the plan's <c>prerequisites</c> on stdout) unless the call carries
 /// <c>--accept-license &lt;name&gt;=&lt;its terms_sha256&gt;</c>. <c>terms &lt;name&gt; --json</c> answers from the
-/// document's top-level <c>"fixture_terms": {"&lt;name&gt;": "&lt;text&gt;"}</c>, hashed here: a text whose
-/// hash is not the prerequisite's <c>terms_sha256</c> is the mismatch case (exit 21). Fixture texts only.</para>
+/// document's top-level <c>"fixture_terms": {"&lt;name&gt;": "&lt;text&gt;"}</c> (a UTF-8 text) or
+/// <c>{"&lt;name&gt;": {"base64": "..."}}</c> (raw bytes: a UTF-16 text, a text with a NUL), hashed here, and
+/// answered like the engine: the exact bytes as <c>bytes_base64</c> with the <c>encoding</c> found. A text whose
+/// hash is not the prerequisite's <c>terms_sha256</c>, or that no front end can show exactly, is exit 21.
+/// Fixture texts only.</para>
 /// </summary>
 public sealed class FixtureCatalogEngine : ICatalogEngine
 {
@@ -157,18 +160,31 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         var q = (_doc["items"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
             .SelectMany(i => (i["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
             .FirstOrDefault(x => x["name"]?.GetValue<string>() == name && x["terms_url"] is not null);
-        if (q is null || _doc["fixture_terms"]?[name]?.GetValue<string>() is not { } text) return Exit(CatalogExit.NotFetchable);
+        // A string is a UTF-8 text; {"base64": "..."} is raw bytes (a UTF-16 text, a text with a NUL).
+        var served = _doc["fixture_terms"]?[name];
+        byte[]? bytes = served switch
+        {
+            JsonValue v when v.TryGetValue<string>(out var text) => System.Text.Encoding.UTF8.GetBytes(text),
+            JsonObject o when o["base64"]?.GetValue<string>() is { } b => Convert.FromBase64String(b),
+            _ => null,
+        };
+        if (q is null || bytes is null) return Exit(CatalogExit.NotFetchable);
         string want = q["terms_sha256"]?.GetValue<string>() ?? "";
-        string got = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        string got = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
         bool ok = string.Equals(want, got, StringComparison.OrdinalIgnoreCase);
-        var o = new JsonObject
+        // Like the engine: the exact bytes (base64) and the encoding found; a verified text no front
+        // end can show exactly is exit 21 with displayable false.
+        bool shown = TermsText.TryDecode(bytes, out var encoding, out _, out var why);
+        var answer = new JsonObject
         {
             ["name"] = name, ["url"] = q["terms_url"]?.GetValue<string>(), ["sha256"] = want,
-            ["size"] = System.Text.Encoding.UTF8.GetByteCount(text), ["actual_sha256"] = got, ["verified"] = ok,
+            ["size"] = bytes.Length, ["actual_sha256"] = got, ["verified"] = ok,
             ["accepted"] = q["terms_accepted"]?.GetValue<bool>() == true,
+            ["encoding"] = encoding, ["displayable"] = shown,
         };
-        if (ok) o["text"] = text;
-        return Exit(ok ? 0 : CatalogExit.VerifyFailed, o.ToJsonString());
+        if (ok) answer["bytes_base64"] = Convert.ToBase64String(bytes);
+        if (!shown) answer["display_error"] = why;
+        return Exit(ok && shown ? 0 : CatalogExit.VerifyFailed, answer.ToJsonString());
     }
 
     private int Finish(string[] a, JsonObject it)

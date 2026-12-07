@@ -31,6 +31,7 @@
 #include "get_core.h"
 #include "get_log_channel.h"
 #include "get_os.h"
+#include "get_terms_text.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -575,7 +576,8 @@ write_receipt(const struct dxr_step *s)
 //! `--accept-license <name>=<sha256>`: what the caller's user accepted on this run.
 static struct dxr_acceptance g_accept[DXR_MAX_ACCEPT];
 static int g_n_accept = 0;
-//! `--accepted-by <user>`: who accepted, as the (non-elevated) front end knows them. Evidence only.
+//! `--accepted-by <user>`: who accepted, as the front end CLAIMS them. Only a hint, recorded as
+//! `ClaimedBy`: the engine establishes who accepted itself (the interactive session's user).
 static const char *g_accepted_by = NULL;
 //! `--front-end <word>`: where the acceptance was given. Evidence only.
 static const char *g_front_end = NULL;
@@ -629,11 +631,36 @@ fetch_terms(const char *name, const char *url, const char *want_sha, char **text
 }
 
 /*!
+ * Is @p text (@p len bytes) a licence text a front end can show exactly
+ * (get_terms_text.h)? Logs why not. A text that is not is never accepted.
+ */
+static bool
+terms_displayable(const char *name, const char *text, size_t len)
+{
+	char why[160];
+	if (dxr_terms_decode((const uint8_t *)text, len, NULL, NULL, why, sizeof(why)) == DXR_TERMS_ENC_NONE) {
+		dxr_log(
+		    "%s: its licence text cannot be shown exactly as it is (%s). Only UTF-8 (with or without a "
+		    "BOM) or UTF-16 with a BOM, without control characters, can be accepted; nothing is "
+		    "installed until the catalog names such a text.\n",
+		    name, why);
+		return false;
+	}
+	return true;
+}
+
+/*!
  * Record the evidence of an acceptance given on this run, once the
  * prerequisite it allowed was installed (get_os.h: per machine, Windows only).
+ * @p text_path: the kept copy of the accepted text (dxr_os_terms_keep_copy),
+ * made before anything ran.
+ *
+ * Who accepted is established by the platform, never taken from the caller
+ * (dxr_os_terms_record). What the front end claims (`--accepted-by`) is
+ * recorded beside it, apart.
  */
 static void
-record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s)
+record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const char *text_path)
 {
 	char at[32], who[300];
 	if (!dxr_terms_name_ok(q->name)) {
@@ -645,15 +672,22 @@ record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s)
 	    .name = q->name,
 	    .sha256 = q->terms_sha256,
 	    .url = q->terms_url,
+	    .text_path = text_path,
 	    .accepted_at = at,
 	    .front_end = g_front_end,
 	    .claimed_by = g_accepted_by,
 	    .for_item = q->for_id,
 	    .version = s->target != NULL ? s->target : "",
 	};
-	const int rec = dxr_os_terms_record(&e, who, sizeof(who));
+	const char *source = "none";
+	uint32_t session = 0;
+	const int rec = dxr_os_terms_record(&e, who, sizeof(who), &source, &session);
 	if (rec > 0) {
-		dxr_log("%s: acceptance of its licence recorded (sha256 %s, by %s)\n", q->name, q->terms_sha256, who);
+		dxr_log(
+		    "%s: acceptance of its licence recorded (sha256 %s, by %s [%s, session %lu], the text kept at "
+		    "%s)\n",
+		    q->name, q->terms_sha256, who[0] ? who : "no interactive user", source, (unsigned long)session,
+		    text_path != NULL && text_path[0] ? text_path : "-");
 	} else if (rec == 0) {
 		dxr_log("%s: installed, but the acceptance of its licence was recorded only in part\n", q->name);
 	} else {
@@ -687,9 +721,14 @@ static int
 execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, const char *retry_hint)
 {
 	static dxr_pchar paths[DXR_MAX_STEPS][DXR_PATH_MAX];
+	// The kept copy of each text accepted on this run (UTF-8), by prerequisite row.
+	static char text_paths[DXR_MAX_PREREQS][1024];
+	memset(text_paths, 0, sizeof(text_paths));
 	// A prerequisite that names its licence runs only when that exact text was
 	// accepted. The plan was judged on the catalog's hash; here the text the
-	// link serves now must be that text. Checked before anything is fetched.
+	// link serves now must be that text, one a front end can show exactly, and
+	// a text accepted on this run is kept (keyed by its hash) before anything
+	// runs: evidence that cannot be kept is no evidence, so nothing installs.
 	for (int i = 0; i < p->n; i++) {
 		struct dxr_step *s = &p->steps[i];
 		const struct dxr_prereq *q = dxr_step_needs_work(s) ? step_terms(p, s) : NULL;
@@ -711,7 +750,19 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		}
 		char *text = NULL, actual[65];
 		size_t len = 0;
-		const int tr = fetch_terms(q->name, q->terms_url, q->terms_sha256, &text, &len, actual);
+		int tr = fetch_terms(q->name, q->terms_url, q->terms_sha256, &text, &len, actual);
+		if (tr == DXR_GET_OK && !terms_displayable(q->name, text, len)) {
+			tr = DXR_GET_VERIFY;
+		}
+		if (tr == DXR_GET_OK && q->accepted_now) {
+			char why[200];
+			if (!dxr_os_terms_keep_copy(q->terms_sha256, text, len, text_paths[s->prereq],
+			                            sizeof(text_paths[s->prereq]), why, sizeof(why))) {
+				dxr_log("%s: a verified copy of the accepted licence text could not be kept (%s).\n",
+				        q->name, why);
+				tr = DXR_GET_VERIFY;
+			}
+		}
 		free(text);
 		if (tr != DXR_GET_OK) {
 			dxr_log("Nothing was installed.\n");
@@ -766,7 +817,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		}
 		const struct dxr_prereq *q = r == DXR_GET_OK ? step_terms(p, s) : NULL;
 		if (q != NULL && q->accepted_now) {
-			record_acceptance(q, s);
+			record_acceptance(q, s, text_paths[s->prereq][0] != '\0' ? text_paths[s->prereq] : NULL);
 		}
 	}
 	// #2713: a failed child install (exit 6: a program holds the client DLL)
@@ -849,8 +900,9 @@ usage(void)
 	    "                       (plan, ensure-for, install; repeatable) the user accepted the licence\n"
 	    "                       of prerequisite <name>, the text with that SHA-256 (`terms` shows it).\n"
 	    "                       A prerequisite that names a licence is never installed without it\n"
-	    "  --accepted-by <user> --front-end <word>\n"
-	    "                       who accepted, and where: recorded with the acceptance\n"
+	    "  --front-end <word>   where the acceptance was given: recorded with it\n"
+	    "  --accepted-by <user> the front end's word for who accepted: recorded apart, as ClaimedBy.\n"
+	    "                       Who accepted is the interactive session's user, found by dxr-get itself\n"
 	    "  --log-pipe <token>   also send every message to the named pipe dxr-get-log-<token> (32 hex\n"
 	    "                       digits) that the calling front end created; dxr-get writes to no file\n"
 	    "  several items        install / uninstall: each is judged and run alone, in order; one that\n"
@@ -879,9 +931,23 @@ cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
 	const char *pname = jstr(r, "name"), *url = jstr(r, "terms_url"), *sha = jstr(r, "terms_sha256");
 	const cJSON *sz = cJSON_GetObjectItemCaseSensitive(r, "terms_size");
 	const bool accepted = dxr_terms_accepted(&k_env, NULL, 0, pname, sha, NULL);
-	char *text = NULL, actual[65];
+	char *text = NULL, actual[65], why[160] = {0};
 	size_t len = 0;
-	const int code = fetch_terms(pname, url, sha, &text, &len, actual);
+	const int fetched = fetch_terms(pname, url, sha, &text, &len, actual);
+	// The bytes go out exactly as hashed (base64): JSON strings cannot carry a
+	// NUL or invalid UTF-8, and a UTF-16 text is neither. The encoding found
+	// tells the front end how to decode them; it decodes them itself, with the
+	// same strict rules (get_terms_text.h), and offers acceptance only then.
+	char *shown = NULL;
+	size_t shown_len = 0;
+	const enum dxr_terms_encoding enc =
+	    text != NULL ? dxr_terms_decode((const uint8_t *)text, len, &shown, &shown_len, why, sizeof(why))
+	                 : DXR_TERMS_ENC_NONE;
+	int code = fetched;
+	if (fetched == DXR_GET_OK && enc == DXR_TERMS_ENC_NONE) {
+		(void)terms_displayable(pname, text, len); // logs why
+		code = DXR_GET_VERIFY;
+	}
 	if (json) {
 		cJSON *o = cJSON_CreateObject();
 		cJSON_AddStringToObject(o, "name", pname);
@@ -897,21 +963,35 @@ cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
 		} else {
 			cJSON_AddNullToObject(o, "actual_sha256");
 		}
-		cJSON_AddBoolToObject(o, "verified", code == DXR_GET_OK);
+		cJSON_AddBoolToObject(o, "verified", fetched == DXR_GET_OK);
 		cJSON_AddBoolToObject(o, "accepted", accepted);
 		if (text != NULL) {
-			cJSON_AddStringToObject(o, "text", text);
+			char *b64 = dxr_base64_encode((const uint8_t *)text, len);
+			if (b64 != NULL) {
+				cJSON_AddStringToObject(o, "bytes_base64", b64);
+				free(b64);
+			}
+		}
+		if (enc != DXR_TERMS_ENC_NONE) {
+			cJSON_AddStringToObject(o, "encoding", dxr_terms_encoding_word(enc));
+		} else {
+			cJSON_AddNullToObject(o, "encoding");
+		}
+		cJSON_AddBoolToObject(o, "displayable", enc != DXR_TERMS_ENC_NONE);
+		if (text != NULL && enc == DXR_TERMS_ENC_NONE) {
+			cJSON_AddStringToObject(o, "display_error", why);
 		}
 		print_json(o);
-	} else if (text != NULL) {
-		dxr_log("%s licence (%s, sha256 %s)%s:\n", pname, url, sha,
+	} else if (shown != NULL) {
+		dxr_log("%s licence (%s, sha256 %s, %s)%s:\n", pname, url, sha, dxr_terms_encoding_word(enc),
 		        accepted ? " -- already accepted on this machine" : "");
-		(void)fwrite(text, 1, len, stdout);
-		if (len > 0 && text[len - 1] != '\n') {
+		(void)fwrite(shown, 1, shown_len, stdout);
+		if (shown_len > 0 && shown[shown_len - 1] != '\n') {
 			(void)fputc('\n', stdout);
 		}
 		(void)fflush(stdout);
 	}
+	free(shown);
 	free(text);
 	return code;
 }
