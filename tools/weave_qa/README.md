@@ -45,7 +45,16 @@ per position and an overall `report.json`.
 - **The stereo camera**, switched on and connected for data (DirectShow name
   `SpatialLabs Eyes`; `--camera` for another), facing the panel at about viewing distance.
 - **ffmpeg** (`--ffmpeg`, `WEAVE_QA_FFMPEG` or PATH), Python 3 with `opencv-python` (4.7 or
-  newer, for `cv2.aruco`) and `numpy`, and `pyserial` for a GRBL positioner.
+  newer, for `cv2.aruco`), `numpy`, `matplotlib` and `Pillow`, and `pyserial` for a GRBL
+  positioner.
+- **Optional, for live runs: an NVIDIA GPU** with `pip install cupy-cuda12x
+  nvidia-nvimgcodec-cu12`. The frame analysis then runs on the GPU (JPEG decode, marker
+  tracking, warp and sums), about 10 ms a frame, so `--live` keeps up with the camera's
+  30 fps. Without them, or with `WEAVE_QA_GPU=0`, the same analysis runs on the CPU: fine
+  for `--sweep` (analysed after the recording), too slow for `--live`.
+- **Optional: `native\build.bat`** builds `wqa_native.dll` (MSVC) for the per-frame math
+  that is left on the CPU. Without it a numpy fallback is used (`WEAVE_QA_NATIVE=0` forces
+  the fallback).
 - **The test app**: `scripts\build_windows.bat test-apps`. `--runtime-json` runs it against
   a dev runtime instead of the installed one.
 
@@ -91,6 +100,45 @@ does a tracker that cannot keep up, which is the point of testing while moving.
 bad zone on the right) and checks that the path, the lens separation, the distance and the
 bad zone read back.
 
+## Live runs and the guide
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--live SECONDS` analyses the camera as it records (needs the GPU path above) and prints a
+line every 0.25 s. `--guide` draws a short strip over the QA app, kept clear of the
+pattern: crosstalk per lens for the last half second with bars against the limit, the
+weave's state (3D ok, high crosstalk, 2D, eyes swapped), the camera's distance, the worst
+reading so far, and a coverage grid (2 cm columns across, 5 cm rows near to far) that fills
+in as the camera covers the space in front of the screen. Spoken cues ("closer", "go left",
+"target done"; `--no-speak` to silence) lead the sweep until the target band
+(`--target-cm`, 45 by default, where the SpatialLabs Eyes are sharp) is covered. A missing
+number says why ("no clean read", "A only"), so a gap is never read as a bad weave.
+`--guide-pass height|lag` runs the passes `measure.py` needs (below); `--guide-video` saves
+the strips with the run. `--replay DIR` feeds recorded or simulated frames instead of the
+camera (`--guide-no-windows --guide-dump DIR` for a dry run with no panel).
+
+`--target d3d11|d3d12|vk|d3d11-ipc` picks which cube app shows the pattern (`--app-dir` for
+the build folder, `--app` for any other pattern-mode app).
+
+## Reports and optional filters
+
+Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
+the tracking overlay, the overlay video, crosstalk against time, position and speed, a
+drawing of the screen from above and the front coloured by what the weave did, and the
+camera positions on the same drawing), and an `index.html` across runs. `--no-report`
+skips it.
+
+Two filters are off by default. With either on, the run is reported twice (`report\` and
+`report_filtered\`, plus `compare.html`), so a filter can never hide a result:
+
+- `--reject-blur [0.25]` drops frames whose markers are smeared by fast motion. On the runs
+  so far, blur did not drive crosstalk; it only costs readings.
+- `--mask-reflections` corrects a pattern segment where a room light reflects on the black
+  row (the reflection lifts black and hides crosstalk). The correction depends on how the
+  black level is fitted; a run with the room light off is the check.
+
 ## More measurements (measure.py)
 
 Every run's report ends with five more findings, worked out from the same frames
@@ -108,6 +156,8 @@ would:
 ## Tests
 
 - `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake
-  tracker, and GRBL G-code against a fake serial port.
+  tracker, GRBL G-code against a fake serial port, and (when numpy and OpenCV are
+  installed; skipped otherwise, as on the lint runner) sweep geometry, the live guide, the
+  native math, the reflection fit and the measurements.
 - `python tools/weave_qa/analyse.py --selftest [--levels dim|normal]`: a fake camera with
   known leaks (none, 10 %, 2D, swapped) must be read back correctly.
