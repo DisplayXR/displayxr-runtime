@@ -56,24 +56,44 @@ class ServiceKeys(unittest.TestCase):
 class FakeTracker(threading.Thread):
     """Answers ini edits the way SR Eye Tracker with LeiaSR#948 does."""
 
-    def __init__(self, config_dir, delay_s=0.2, pid=None):
+    def __init__(self, config_dir, delay_s=0.2, pid=None, independent=False):
+        """independent: LeiaSR feat/independent-tracking-targets: face_tracking /
+        stereo_camera_tracking override their half of tracking_target, and the status has
+        face= / stereo_camera= fields."""
         super().__init__(daemon=True)
         self.dir, self.delay_s, self.stop, self.pid = config_dir, delay_s, False, pid
-        self.write("face")
+        self.independent = independent
+        self.write(self.resolve(self.ini()))
 
-    def write(self, target):
+    def ini(self):
+        try:
+            return leiasr_target.service_values(read(os.path.join(self.dir, "sr_config.ini")),
+                                                leiasr_target.KEYS + leiasr_target.TARGET_KEYS)
+        except OSError:
+            return {}
+
+    def resolve(self, v):
+        """(face, stereo_camera) as LeiaSR's resolveTrackingTargets: the legacy key first, then
+        the explicit keys override their half (the independent build only)."""
+        cam = v.get("tracking_target") == "stereo_camera"
+        face, stereo = not cam, cam
+        if self.independent:
+            face = {"on": True, "off": False}.get(v.get("face_tracking"), face)
+            stereo = {"on": True, "off": False}.get(v.get("stereo_camera_tracking"), stereo)
+        return face, stereo
+
+    def write(self, targets):
+        face, stereo = targets
+        target = "face+stereo_camera" if face and stereo else "stereo_camera" if stereo else "face" if face else "none"
+        extra = f"face={'on' if face else 'off'}\nstereo_camera={'on' if stereo else 'off'}\n" if self.independent else ""
         with open(os.path.join(self.dir, "tracking_target.status"), "w") as f:
-            f.write(f"target={target}\nalgorithm={'STEREOCAM' if target == 'stereo_camera' else 'MPO'}\n"
+            f.write(f"target={target}\n{extra}algorithm={'STEREOCAM' if target == 'stereo_camera' else 'MPO'}\n"
                     f"since={time.time():.3f}\n" + (f"pid={self.pid}\n" if self.pid is not None else ""))
 
     def run(self):
-        last = None
+        last = self.resolve(self.ini())
         while not self.stop:
-            try:
-                text = read(os.path.join(self.dir, "sr_config.ini"))
-            except OSError:
-                text = ""
-            want = "stereo_camera" if "tracking_target = stereo_camera" in text else "face"
+            want = self.resolve(self.ini())
             if want != last:
                 time.sleep(self.delay_s)
                 self.write(want)
@@ -105,6 +125,46 @@ class StereoCameraTarget(unittest.TestCase):
                 self.assertEqual(leiasr_target.read_status(self.dir)["target"], "stereo_camera")
             self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
             self.assertEqual(leiasr_target.read_status(self.dir)["target"], "face")
+        finally:
+            tracker.stop = True
+
+    def test_independent_targets_turn_faces_off_even_when_the_dashboard_ticked_them(self):
+        """LeiaSR feat/independent-tracking-targets: face_tracking = on overrides tracking_target's
+        face half, so the legacy key alone would leave faces on (the operator's face wins)."""
+        ticked = "[Weaver]\npattern = 1\n[Service]\nface_tracking = on\ntracking_prefer = face\n"
+        with open(os.path.join(self.dir, "sr_config.ini"), "w") as f:
+            f.write(ticked)
+        tracker = FakeTracker(self.dir, independent=True)
+        tracker.start()
+        try:
+            with leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None) as t:
+                self.assertTrue(t.independent)
+                st = leiasr_target.read_status(self.dir)
+                self.assertEqual((st["target"], st["face"], st["stereo_camera"]), ("stereo_camera", "off", "on"))
+                v = leiasr_target.service_values(read(os.path.join(self.dir, "sr_config.ini")),
+                                                 leiasr_target.TARGET_KEYS)
+                self.assertEqual(v, {"face_tracking": "off", "stereo_camera_tracking": "on"})
+            self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), ticked)   # face_tracking = on is back
+            self.assertEqual(leiasr_target.read_status(self.dir)["target"], "face")
+        finally:
+            tracker.stop = True
+
+    def test_legacy_key_alone_would_have_followed_faces_too(self):
+        """Documents why: on the independent build, tracking_target = stereo_camera with face_tracking = on
+        resolves to both."""
+        t = FakeTracker(self.dir, independent=True)
+        self.assertEqual(t.resolve({"tracking_target": "stereo_camera", "face_tracking": "on"}), (True, True))
+
+    def test_a_948_only_tracker_gets_no_new_keys(self):
+        tracker = FakeTracker(self.dir)                        # status without face= / stereo_camera=
+        tracker.start()
+        try:
+            with leiasr_target.StereoCameraTarget(config_dir=self.dir, log=lambda *_: None) as t:
+                self.assertFalse(t.independent)
+                text = read(os.path.join(self.dir, "sr_config.ini"))
+                self.assertNotIn("face_tracking", text)
+                self.assertNotIn("stereo_camera_tracking", text)
+            self.assertEqual(read(os.path.join(self.dir, "sr_config.ini")), self.original)
         finally:
             tracker.stop = True
 

@@ -45,6 +45,10 @@ per position and an overall `report.json`.
   environment variable `LEIASR_LIVE_TRACKING_TARGET=1`, set once, then one restart of the
   SR Eye Tracker. Without it the tool stops with that message and changes nothing. Setting
   it up is the only step that needs admin rights; the runs themselves need none.
+  On a tracker with independent targets (LeiaSR `feat/independent-tracking-targets`: its
+  status file has `face=` / `stereo_camera=`), a run also sets `face_tracking = off` and
+  `stereo_camera_tracking = on` for its duration, so "Track faces" in the Dashboard cannot
+  make the tracker follow the operator; all of them are put back afterwards.
 - **The stereo camera**, switched on and connected for data (DirectShow name
   `SpatialLabs Eyes`; `--camera` for another), facing the panel at about viewing distance.
 - **ffmpeg** (`--ffmpeg`, `WEAVE_QA_FFMPEG` or PATH), Python 3 with `opencv-python` (4.7 or
