@@ -69,10 +69,12 @@ class Guide:
                 "now higher": 6.0, "now lower": 6.0, "sweep across": 6.0,
                 "quick move": 1.5, "hold": 2.5,
                 "can't see the screen": 5.0, "target done": 1e9, "all done": 1e9, "height done": 1e9,
-                "lag test done": 1e9}
+                "lag test done": 1e9,
+                "good position": 4.0, "higher": 3.0, "lower": 3.0, "too dark": 5.0, "not readable": 5.0}
     LAG_STOPS = 12                # stops the lag pass asks for
     HEIGHT_ROW_CELLS = 3          # cells a height row needs read to count as done
     MOVE_MM_S, STILL_MM_S = 120.0, 30.0
+    POS_HEIGHT_MM, POS_SIDE_MM = 40.0, 50.0   # position pass: how far off centre still counts as good
 
     def __init__(self, target_mm=500.0, tol_mm=50.0, half_width_mm=200.0, col_mm=20.0, row_mm=50.0, n_rows=6,
                  limit=15.0, rows="target", pass_="width", height_mm=150.0):
@@ -166,6 +168,8 @@ class Guide:
         self._flat_since = (self._flat_since if self._flat_since is not None else t) if st == "flat" else None
         if self._flat_since is not None and t - self._flat_since >= 0.3:
             return self._say(t, "tracking lost")
+        if self.pass_ == "position":
+            return self._position_cue(t, st)
         if reflection >= 0.5 and st != "noscreen":
             return self._say(t, "reflection")
         if self.pass_ == "lag":
@@ -179,6 +183,29 @@ class Guide:
         if self.cam is not None and t - self.cue_t >= 3.0 and t - self.t_start >= 3.0:
             return self._coverage_cue(t)
         return None
+
+    def _position_cue(self, t, st):
+        """Position pass: no sweep, just steer the camera to a spot where the run can read the screen.
+        In order: distance, height, side, tracking, then readability; "good position" once both
+        lenses read in 3D. Before 12-08 nothing said why a run read nothing (camera 14 cm too low,
+        window glare darkening the panel): every check cost a 12 s run and a frame to look at."""
+        if self.cam is None:
+            return None
+        x, y, z = self.cam
+        if abs(z - self.target) > self.tol:
+            return self._say(t, "closer" if z > self.target else "back a bit")
+        if abs(y) > self.POS_HEIGHT_MM:
+            return self._say(t, "higher" if y < 0 else "lower")
+        if abs(x) > self.POS_SIDE_MM:
+            return self._say(t, "go right" if x < 0 else "go left")
+        if self._flat_since is not None:
+            return self._say(t, "tracking lost")
+        if st in ("ok", "high"):
+            return self._say(t, "good position")
+        whys = [w[0] for w in self.why.values() if w]
+        if whys and all(w == "no clean read" for w in whys):
+            return self._say(t, "too dark")
+        return self._say(t, "not readable")
 
     def _lag_cue(self, t):
         """Quick moves and holds: a stop is a move faster than MOVE_MM_S followed by STILL_MM_S."""
@@ -778,9 +805,10 @@ def add_guide_args(ap):
     ap.add_argument("--tolerance-cm", type=float, default=5.0, help="guide: how far off the target distance may be")
     ap.add_argument("--guide-rows", choices=["target", "all"], default="target",
                     help="guide: fill only the target distance rows, or every row (closer and further too)")
-    ap.add_argument("--guide-pass", choices=["width", "height", "lag"], default="width",
+    ap.add_argument("--guide-pass", choices=["width", "height", "lag", "position"], default="width",
                     help="guide: width = across x distance (default); height = across x height, cues "
-                         "higher/lower; lag = quick sideways moves and holds, for the lag measurement")
+                         "higher/lower; lag = quick sideways moves and holds, for the lag measurement; "
+                         "position = no sweep, cues to a readable spot and says 'good position'")
     ap.add_argument("--no-speak", action="store_true", help="guide: no spoken cues")
     ap.add_argument("--guide-reflections", action="store_true",
                     help="guide: check each frame for a reflection on the black row and say 'reflection' (off: "

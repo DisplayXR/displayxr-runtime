@@ -959,6 +959,24 @@ class GuidePasses(unittest.TestCase):
         self.assertIn("quick move", cues)
         self.assertEqual(cues[-1], "lag test done")
 
+    def test_position_pass_steers_then_says_good(self):
+        """12-08 panel: the camera sat 14 cm low with a window darkening the panel; the run said nothing."""
+        g, t = self.guide.Guide(pass_="position", target_mm=550.0), 0.0
+
+        def say(L, R, cam, why=None):
+            nonlocal t
+            t += 5.0                                   # past every repeat gap
+            return g.tick(t, L, R, cam, why=why)
+        self.assertEqual(say(None, None, [0, 0, 700]), "closer")
+        self.assertEqual(say(None, None, [0, -140, 550]), "higher")
+        self.assertEqual(say(None, None, [0, 80, 550]), "lower")
+        self.assertEqual(say(None, None, [-110, -30, 550]), "go right")
+        self.assertEqual(say(None, None, [90, 0, 550]), "go left")
+        dark = {"L": ("no clean read", None), "R": ("no clean read", None)}
+        self.assertEqual(say(None, None, [-40, -30, 550], dark), "too dark")
+        self.assertEqual(say(4.0, 6.0, [-40, -30, 550]), "good position")
+        self.assertEqual(say(5.0, 900.0, [-40, -30, 550]), "tracking lost")
+
     def test_height_pass_walks_the_rows(self):
         g = self.guide.Guide(pass_="height", target_mm=450.0)
         t, cues = 0.0, []
