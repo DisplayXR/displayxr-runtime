@@ -7,7 +7,9 @@ date: 2026-11-03
 **Status:** Accepted (2026-11-03; approved by David as recommended — the six open questions of the
 draft are resolved as decisions 16–21). **Implemented on Windows:** runtime v2.62.0 (service tap,
 consent, prompt and indicator), v2.63.0 (the in-process service link), v2.63.1 (the in-process
-tap); DisplayXR Browser v1.9.3 lists app sources. No tap on macOS (P6, later), Linux or Android.
+tap: the hub, and a D3D11 session on its own legs); a D3D11 session under the own-legs split (a
+`_hosted` window) is tapped at the split's deposit half, behind `DXR_APP_SHARE_SPLIT_TAP` (#2974);
+DisplayXR Browser v1.9.3 lists app sources. No tap on macOS (P6, later), Linux or Android.
 Current status and known gaps: the spec's header and §3. Introduces
 [`XR_DXR_app_share`](../specs/extensions/XR_DXR_app_share.md) (spec v1, a thin extension that
 depends on [`XR_DXR_stereo_camera`](../specs/extensions/XR_DXR_stereo_camera.md)). Extends
