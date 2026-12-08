@@ -1071,6 +1071,8 @@ struct late_weave_stage2_gate
 	uint32_t direct_streak = 0;
 	UINT last_pc = 0;
 	uint32_t unknown_probes = 0; //!< probes with no usable answer (diagnostic)
+	uint64_t held_log_qpc = 0;   //!< COMPOSED-held diagnostic, see allowed()
+	uint32_t held_probes = 0, held_not_direct = 0, held_same_pc = 0;
 	bool unknown_logged = false;
 
 	void
@@ -1143,11 +1145,41 @@ struct late_weave_stage2_gate
 			const bool direct = st.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_OVERLAY ||
 			                    st.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_NONE;
 			int verdict = composed;
-			if (!direct) {
+			// A reading whose PresentCount did not move since the last probe
+			// describes no new frame. It must not demote a chain already seen
+			// flipping directly: statistics that stop advancing (seen after a
+			// full-screen resize) would otherwise hold the chain "composed"
+			// for good, since the way back needs 30 NEW direct frames.
+			const bool fresh = st.PresentCount != last_pc;
+			if (!direct && (fresh || composed != 0)) {
 				direct_streak = 0;
 				verdict = 1;
-			} else if (st.PresentCount != last_pc && ++direct_streak >= 30) {
+			} else if (direct && fresh && ++direct_streak >= 30) {
 				verdict = 0;
+			}
+			// Diagnostic: a chain held COMPOSED says, once per 10 s, what the
+			// statistics read, so a stale or wrong answer can be told from a
+			// real composed chain (PresentMon showed Independent Flip for a
+			// whole run this gate held COMPOSED after a full-screen resize).
+			if (composed == 1 && verdict == 1) {
+				held_probes++;
+				if (st.PresentCount == last_pc) {
+					held_same_pc++;
+				}
+				if (!direct) {
+					held_not_direct++;
+				}
+				if (held_log_qpc == 0) {
+					held_log_qpc = now;
+				} else if (now - held_log_qpc >= 10ull * (uint64_t)f_li.QuadPart) {
+					U_LOG_W("Late-weave (%s): chain still read as COMPOSED -- %u probes in 10 s: %u not "
+					        "direct, %u with an unchanged PresentCount; last CompositionMode=%d "
+					        "PresentCount=%u streak=%u (stage-2 scanout wait OFF)",
+					        site, held_probes, held_not_direct, held_same_pc, (int)st.CompositionMode,
+					        st.PresentCount, direct_streak);
+					held_log_qpc = now;
+					held_probes = held_not_direct = held_same_pc = 0;
+				}
 			}
 			last_pc = st.PresentCount;
 			if (verdict >= 0 && verdict != composed) {
