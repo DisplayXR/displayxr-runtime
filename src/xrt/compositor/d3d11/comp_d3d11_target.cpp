@@ -1336,6 +1336,10 @@ comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicte
 			wait_timed_out = WaitForSingleObject(g_frame_latency_waitable, 100) == WAIT_TIMEOUT;
 			// A timeout took nothing, so there is nothing to carry.
 			g_app_holds_token = !wait_timed_out;
+			if (!wait_timed_out) {
+				// A depth decrease the non-blocking pay above could not settle.
+				g_lw_ledger_d3d11.settle(g_frame_latency_waitable, "d3d11");
+			}
 		}
 		const uint64_t wait_t1 = os_monotonic_get_ns();
 		const bool wait_blocked = (wait_t1 - wait_t0) > 2000000; // >2 ms

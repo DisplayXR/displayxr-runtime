@@ -999,6 +999,44 @@ struct late_weave_token_ledger
 		}
 		return paid;
 	}
+
+	/*!
+	 * Settle one owed token by waiting for it, after the frame's own stage-1
+	 * wait has succeeded.
+	 *
+	 * @ref pay only takes a token that is already there, and on a chain that
+	 * keeps its frame rate none ever is: tokens appear at a vblank, the
+	 * presenter arrives before it and blocks, and every retire's token is
+	 * consumed by the next frame. The depth the governor gave back then stays
+	 * in the flip queue as one frame presented behind another for the life of
+	 * the chain. Measured (hybrid laptop, 3840x2160 independent flip, 60 Hz):
+	 * after one 1 -> 2 -> 1 the chain held present->display 32.5 ms with
+	 * Present returning in 0.2 ms, against 15.9 ms on runs that never backed
+	 * off, and no token was ever drained. Waiting for a second token skips one
+	 * vblank, once per owed token, and empties the queue.
+	 *
+	 * Bounded: a chain DWM has stopped picking up yields no token, and the
+	 * debt then simply stays owed.
+	 */
+	bool
+	settle(HANDLE waitable, const char *site)
+	{
+		if (debt == 0 || waitable == nullptr) {
+			return false;
+		}
+		if (WaitForSingleObject(waitable, 50) != WAIT_OBJECT_0) {
+			return false;
+		}
+		debt--;
+		if (!settle_logged) {
+			settle_logged = true;
+			U_LOG_W("Late-weave (%s): waited out one extra vblank to take back a waitable token a governor "
+			        "depth decrease left queued (logged once)",
+			        site);
+		}
+		return true;
+	}
+	bool settle_logged = false;
 };
 
 /*!
@@ -1637,7 +1675,13 @@ struct late_weave_governor
 						over_frames = 0;
 						calm_frames = 0;
 						backoff_qpc = now;
-						log_change(now, freq_hz, from, "slip-rate escalation");
+						backoff_provisional =
+						    !probe_was_early && settle_until_qpc != 0 && now < settle_until_qpc;
+						probe_was_early = false;
+						log_change(now, freq_hz, from,
+						           backoff_provisional
+						               ? "slip-rate escalation, provisional: within 10 s of a resize"
+						               : "slip-rate escalation");
 						return +1;
 					}
 					if (effective < LATE_WEAVE_MAX_DEPTH) {
