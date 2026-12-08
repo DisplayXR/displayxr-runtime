@@ -5918,7 +5918,33 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	if (is_repaint) {
 		slot = comp_xbridge_get_weave_slot(s->xbridge);
 	} else {
-		slot = comp_xbridge_pick_slot(s->xbridge, want_gen);
+		/*
+		 * DXR_HUB_PICK_INFLIGHT=1 (experiment): weave the slot THIS frame's
+		 * submit just started filling instead of the newest finished one. The
+		 * ordinary pick takes the previous frame's slot almost always (the
+		 * transit is not done when the weave runs, one call after the submit),
+		 * so the atlas on glass is one app frame older than it need be, and
+		 * under weave-on-render so are the eyes it was woven for. The price is
+		 * the GPU-side wait for the transit inside this frame.
+		 */
+		static int pick_inflight = -1;
+		if (pick_inflight < 0) {
+			const char *e = getenv("DXR_HUB_PICK_INFLIGHT");
+			pick_inflight = (e != nullptr && e[0] == '1') ? 1 : 0;
+			if (pick_inflight == 1) {
+				U_LOG_W("D3D11 hub: DXR_HUB_PICK_INFLIGHT=1 - the weave takes the slot of the frame just "
+				        "submitted and waits GPU-side for its transit");
+			}
+		}
+		if (pick_inflight == 1) {
+			slot = comp_xbridge_pick_inflight_slot(s->xbridge, want_gen);
+			if (slot >= 0) {
+				s->inflight_weaves++;
+			}
+		}
+		if (slot < 0) {
+			slot = comp_xbridge_pick_slot(s->xbridge, want_gen);
+		}
 		if (slot < 0) {
 			/*
 			 * #918 R1, the TRANSITION pick. Presenting nothing here is not
