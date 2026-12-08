@@ -705,15 +705,17 @@ verbs, the plan, compatibility, the order of work, the exit codes, the receipts'
 | elevation | root (effective uid 0). Not root and something must be installed or removed: exit 50, as on Windows |
 | download cache | as root `/var/cache/displayxr/catalog/<sha256>-<file>` (`.part` while downloading). Both directories must be root-owned and writable by nobody else (checked before use, never followed through a symbolic link), so the file that was verified is the file `apt-get` installs. Not root (`fetch`, the sizes of a `plan`): `$XDG_CACHE_HOME/displayxr/catalog`, else `~/.cache/displayxr/catalog` |
 | HTTP | libcurl (`libcurl.so.4`): https only, redirects too; 15 s to connect, a transfer that moves nothing for 60 s fails; Range resume; four attempts (1 s, 4 s, 15 s) on transport errors, 408 and 5xx. The proxy is libcurl's (`https_proxy` / `no_proxy`); an engine started through pkexec has a clean environment, so none |
-| who signed it | the detached Ed25519 `<asset>.sig` (§ Trust rules) |
+| who signed it | the detached Ed25519 `<asset>.sig` (§ Trust rules); then the file's own `Package:` (`/usr/bin/dpkg-deb -f <file> Package`, fixed argv) must be the asset's `installed.package`, or exit 21, before any installer runs |
+| package rules | a `deb` asset's `file` ends in `.deb`, `uninstall.name` equals `installed.package`, and that package is not `displayxr-runtime` unless the item is the runtime (which `displayxr-cli catalog` never installs); otherwise the asset is refused (`not_fetchable` in a plan) |
+| `fetch --out <dir>` | as root only into a directory that is root-owned, not a symbolic link and not writable by group or others; every file the engine writes (`.part`, the finished file, receipts) is opened without following a symbolic link, and a new one exclusively |
 | installer | `installer.kind: deb` only (any other kind is `not_fetchable`): `/usr/bin/apt-get install -y -q -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold [--reinstall] <the verified file>`, so dependencies resolve from the system's repositories. `--reinstall` for a rebuild (the same version, other bytes). A fixed argv started with `execve`, environment `PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8`, stdin `/dev/null`, its output to dxr-get's stderr; waited at most an hour with a line every 30 s |
-| installed version | `installed: {kind: dpkg, package}`: the version in `/var/lib/dpkg/status` when that package is `install ok installed` (epoch dropped). The runtime's own version, when the catalog does not say, is the `displayxr-runtime` package's |
+| installed version | `installed: {kind: dpkg, package}`: the version in `/var/lib/dpkg/status` when that package's status is `<any selection> ok installed` (`install`, `hold`, `deinstall`; epoch dropped). The runtime's own version, when the catalog does not say, is the `displayxr-runtime` package's |
 | uninstall | `uninstall: {kind: package, name}`: the receipt records `apt-get remove -y <name>`; `uninstall` runs exactly `apt-get remove -y -q -o DPkg::Lock::Timeout=300 <name>` and refuses any other recorded command. The item is gone when dpkg no longer reports the package |
 | receipts | `/var/lib/displayxr/catalog/<id>.json` (root, 0644, written through a temporary file and a rename): one object with the Windows value names (`Name`, `Class`, `Publisher`, `Version`, `SourceUrl`, `Sha256`, `File`, `InstallTime`, `UninstallCommand`, `VersionPath`, `Requires`). `VersionPath` is `dpkg:<package>` |
 | rollback guard | `/var/lib/displayxr/catalog/CatalogSerialV2.serial` / `CatalogSerial.serial`, written by root only |
 | the service | not stopped or started: on Linux it is a per-user unit (socket-activated). For an item of a class the service loads, the log says to run `systemctl --user restart displayxr.service`; a package's own postinst may do it (`displayxr-restart-service`). The model builder is not loaded by the service |
 | detection | `file_exists` with an absolute POSIX path (no `$`, `%`, `..`); registry and service rules never match; no EDID or USB evidence is gathered yet (`detect` lists none) |
-| `--log-pipe` | a FIFO the front end creates, `/tmp/dxr-get-log-<token>`; the engine opens it without creating anything, never through a symbolic link, and only when it is a FIFO owned by the user who asked for elevation (`PKEXEC_UID`, else `SUDO_UID`, else its real uid) |
+| `--log-pipe` | a FIFO the front end creates, `/tmp/dxr-get-log-<token>` (removed at exit and on SIGINT / SIGTERM / SIGHUP / SIGQUIT, so a killed CLI leaves none); the engine opens it without creating anything, never through a symbolic link, and only when it is a FIFO owned by the user who asked for elevation (`PKEXEC_UID`, else `SUDO_UID`, else its real uid) |
 
 **A test-root-key build** (CMake `DXR_GET_TEST_ROOT_KEY`, § Validating on a test machine) of the
 Linux engine also accepts `file:///<absolute path>` asset URLs, and reads `<path>.sig` beside
@@ -904,8 +906,12 @@ nothing was changed.
 fixed path, never looked up on `PATH`): one consent prompt, from the desktop's polkit agent or
 `pkttyagent` in the terminal. The engine keeps the terminal's stderr, so its progress shows as
 it runs, and each item's `result:` line still comes back through `--log-pipe` (a FIFO, § Linux),
-so nothing is guessed from the exit code; the log is not printed a second time. pkexec's 126
-(dialog dismissed) and 127 (not authorised) are a declined prompt: exit 50. Without pkexec
+so nothing is guessed from the exit code; the log is not printed a second time. Before pkexec
+starts, the CLI says that a system authentication prompt should appear, and that with no
+polkit agent for the session (pkexec then waits without a word) the way out is Ctrl+C and
+sudo. pkexec's 126 (dialog dismissed) and 127 (not authorised, or authentication failed) are
+each reported as that cause, with the sudo alternative: exit 50. pkexec is handed the
+resolved engine path (`realpath`), the same file the ownership test checked. Without pkexec
 nothing is started (exit 61) and the message says to run the same command as root (`sudo
 displayxr-cli catalog …`, which runs the engine directly). **Before every such start the engine
 must be trusted the way `platform-trusted` trusts a package:** a regular file owned by root and
@@ -1041,8 +1047,8 @@ engine on every platform.
 - One stop and start of the service for a several-item run: it is stopped and started around
   each item that needs it, so N such items mean N restarts (ADR-064 step 4c).
 - macOS (step 5). Linux landed; still open there: the Dashboard's Components tab, EDID / USB
-  evidence (sysfs), a detector that reads a version from a file, the production signing key and
-  the release step that signs (release-signing.md), and a published catalog with a Linux asset.
+  evidence (sysfs), a detector that reads a version from a file. (The first-party Linux key,
+  `ab667d39`, and the release step that signs are in place: release-signing.md.)
 - Progress output a setup UI can render.
 
 ## Runtime installer: ActiveRuntime on upgrade
