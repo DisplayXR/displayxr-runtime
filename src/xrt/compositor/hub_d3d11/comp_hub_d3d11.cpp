@@ -235,6 +235,26 @@ struct comp_hub_d3d11
 		uint64_t weaves;
 		uint64_t skips;
 	} wor;
+
+	/*!
+	 * DXR_HUB_WEAVE_GPU_TIMING=1: GPU time of the display processor's
+	 * process_atlas alone (timestamp queries on the scanout device around
+	 * the weave on the bridge route), logged every 5 s. Diagnostic only.
+	 */
+	struct
+	{
+		int enabled; //!< 0 unprobed, 1 on, 2 off
+		ID3D11Query *dis[4];
+		ID3D11Query *t0[4];
+		ID3D11Query *t1[4];
+		bool pending[4];
+		uint32_t head;
+		int open; //!< index bracketing the current weave, or -1
+		double sum_ms, max_ms;
+		uint32_t n, disjoint;
+		uint64_t last_log_ns;
+		uint32_t w, h;
+	} gt;
 	LUID render_luid;
 	//! @}
 
@@ -1392,6 +1412,21 @@ split_release_out(struct comp_hub_d3d11 *s)
 		s->out_factory->Release();
 		s->out_factory = NULL;
 	}
+	for (int i = 0; i < 4; i++) {
+		if (s->gt.dis[i] != NULL) {
+			s->gt.dis[i]->Release();
+			s->gt.dis[i] = NULL;
+		}
+		if (s->gt.t0[i] != NULL) {
+			s->gt.t0[i]->Release();
+			s->gt.t0[i] = NULL;
+		}
+		if (s->gt.t1[i] != NULL) {
+			s->gt.t1[i]->Release();
+			s->gt.t1[i] = NULL;
+		}
+		s->gt.pending[i] = false;
+	}
 	if (s->out_ctx != NULL) {
 		s->out_ctx->Release();
 		s->out_ctx = NULL;
@@ -1404,6 +1439,7 @@ split_release_out(struct comp_hub_d3d11 *s)
 		s->app_ctx4->Release();
 		s->app_ctx4 = NULL;
 	}
+	// (The GPU-timing queries were released with the scanout device above.)
 	// Weave-on-render: its textures live on the (borrowed) render device.
 	if (s->wor.rtv != NULL) {
 		s->wor.rtv->Release();
@@ -3671,6 +3707,106 @@ split_overhang_clip(struct comp_hub_d3d11 *s,
 		    view_h, o.canvas.w, o.canvas.h, o.canvas.x, o.canvas.y);
 	}
 	return true;
+}
+
+/*
+ * DXR_HUB_WEAVE_GPU_TIMING (see struct comp_hub_d3d11::gt).
+ */
+static void
+gt_poll(struct comp_hub_d3d11 *s)
+{
+	for (int i = 0; i < 4; i++) {
+		if (!s->gt.pending[i]) {
+			continue;
+		}
+		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
+		UINT64 a = 0, b = 0;
+		if (s->out_ctx->GetData(s->gt.dis[i], &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+		    s->out_ctx->GetData(s->gt.t0[i], &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+		    s->out_ctx->GetData(s->gt.t1[i], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+			continue;
+		}
+		s->gt.pending[i] = false;
+		if (dj.Disjoint || dj.Frequency == 0 || b < a) {
+			s->gt.disjoint++;
+			continue;
+		}
+		const double ms = (double)(b - a) * 1000.0 / (double)dj.Frequency;
+		s->gt.sum_ms += ms;
+		if (ms > s->gt.max_ms) {
+			s->gt.max_ms = ms;
+		}
+		s->gt.n++;
+	}
+	const uint64_t now = os_monotonic_get_ns();
+	if (s->gt.last_log_ns == 0) {
+		s->gt.last_log_ns = now;
+	}
+	if (now - s->gt.last_log_ns >= 5000000000ULL) {
+		if (s->gt.n > 0 || s->gt.disjoint > 0) {
+			U_LOG_W("[hub weave GPU] process_atlas on the scanout device: avg %.2f ms, max %.2f ms over %u "
+			        "weaves (%u disjoint), target %ux%u",
+			        s->gt.n ? s->gt.sum_ms / (double)s->gt.n : 0.0, s->gt.max_ms, s->gt.n, s->gt.disjoint,
+			        s->gt.w, s->gt.h);
+		}
+		s->gt.sum_ms = 0.0;
+		s->gt.max_ms = 0.0;
+		s->gt.n = 0;
+		s->gt.disjoint = 0;
+		s->gt.last_log_ns = now;
+	}
+}
+
+static void
+gt_begin(struct comp_hub_d3d11 *s, uint32_t w, uint32_t h)
+{
+	s->gt.open = -1;
+	if (s->gt.enabled == 0) {
+		const char *e = getenv("DXR_HUB_WEAVE_GPU_TIMING");
+		s->gt.enabled = (e != NULL && e[0] == '1') ? 1 : 2;
+		if (s->gt.enabled == 1) {
+			D3D11_QUERY_DESC qd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+			D3D11_QUERY_DESC qt = {D3D11_QUERY_TIMESTAMP, 0};
+			for (int i = 0; i < 4; i++) {
+				if (FAILED(s->out_dev->CreateQuery(&qd, &s->gt.dis[i])) ||
+				    FAILED(s->out_dev->CreateQuery(&qt, &s->gt.t0[i])) ||
+				    FAILED(s->out_dev->CreateQuery(&qt, &s->gt.t1[i]))) {
+					s->gt.enabled = 2;
+					break;
+				}
+			}
+			U_LOG_W("DXR_HUB_WEAVE_GPU_TIMING=1: %s", s->gt.enabled == 1
+			                                              ? "timing the hub's weave pass on the GPU, one line per 5 s"
+			                                              : "timestamp queries unavailable on the scanout device");
+		}
+	}
+	if (s->gt.enabled != 1) {
+		return;
+	}
+	gt_poll(s);
+	const int i = (int)(s->gt.head % 4);
+	if (s->gt.pending[i]) {
+		return; // not read back yet: skip this weave rather than reuse the query
+	}
+	s->gt.w = w;
+	s->gt.h = h;
+	s->out_ctx->Begin(s->gt.dis[i]);
+	s->out_ctx->End(s->gt.t0[i]);
+	s->gt.open = i;
+}
+
+static void
+gt_end(struct comp_hub_d3d11 *s)
+{
+	const int i = s->gt.open;
+	if (i < 0) {
+		return;
+	}
+	s->out_ctx->End(s->gt.t1[i]);
+	s->out_ctx->End(s->gt.dis[i]);
+	s->gt.pending[i] = true;
+	s->gt.head++;
+	s->gt.open = -1;
 }
 
 /*
@@ -5981,10 +6117,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 				comp_d3d11_target_bind(s->target);
 			}
 		} else {
+			gt_begin(s, tgt_w, tgt_h);
 			xrt_display_processor_d3d11_process_atlas(
 			    s->dp, s->out_ctx, atlas_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
 			    (uint32_t)split_dp_view_format(atlas_srv), tgt_w, tgt_h, cv.offset.w, cv.offset.h,
 			    (uint32_t)cv.extent.w, (uint32_t)cv.extent.h);
+			gt_end(s);
 		}
 	}
 	// #2342 P2c: an armed capture's DP input (the slot's content box).
