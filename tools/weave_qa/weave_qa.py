@@ -549,9 +549,10 @@ def run(a, log=print):
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
                    live.camera_frames(a.camera, a.ffmpeg, a.live))
             try:
-                rep = live.run(src, a.sweep_fps, a.window_s,
-                               os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
-                               live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+                with live.gpu_frames.gpu_lock(log=log):   # another analysis on the GPU at once hangs both
+                    rep = live.run(src, a.sweep_fps, a.window_s,
+                                   os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE,
+                                   live.FOCAL_PX, live.guide.make_guide(a, a.max_crosstalk), a.live_every)
             except live.SourceStopped:
                 log(f"the partial report is in {os.path.join(out, 'live')}")
                 raise

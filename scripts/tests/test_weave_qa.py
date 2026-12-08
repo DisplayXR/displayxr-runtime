@@ -1675,5 +1675,53 @@ class SimulatedCamera(unittest.TestCase):
         self.assertLess(time.time() - t0, a.repeat_gap)
 
 
+class GpuLock(unittest.TestCase):
+    """gpu_frames.gpu_lock: one GPU analysis at a time across processes (two at once hung for
+    good in nvJPEG's decode, 12-07)."""
+
+    def test_a_second_process_waits_for_the_first(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "gpu.lock")
+            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_frames; "
+                    "t = time.time(); l = gpu_frames.gpu_lock(log=lambda m: print('WAIT', flush=True), path=sys.argv[2]); "
+                    "l.__enter__(); print('GOT %.2f' % time.time(), flush=True); time.sleep(1.5); l.__exit__(None, None, None)")
+            here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "weave_qa")
+            a = subprocess.Popen([sys.executable, "-c", code, here, lock], stdout=subprocess.PIPE, text=True)
+            first = a.stdout.readline()                      # A holds the lock
+            b = subprocess.Popen([sys.executable, "-c", code, here, lock], stdout=subprocess.PIPE, text=True)
+            out_b = b.communicate(timeout=60)[0]
+            a.communicate(timeout=60)
+            self.assertTrue(first.startswith("GOT"), first)
+            self.assertIn("WAIT", out_b)
+            got_a = float(first.split()[1])
+            got_b = float([l for l in out_b.splitlines() if l.startswith("GOT")][0].split()[1])
+            self.assertGreaterEqual(got_b - got_a, 1.4)       # B only after A let go
+
+    def test_the_lock_is_released_when_its_holder_dies(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            lock = os.path.join(d, "gpu.lock")
+            here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "weave_qa")
+            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_frames; "
+                    "gpu_frames.gpu_lock(path=sys.argv[2]).__enter__(); print('GOT', flush=True); time.sleep(60)")
+            a = subprocess.Popen([sys.executable, "-c", code, here, lock], stdout=subprocess.PIPE, text=True)
+            a.stdout.readline()
+            a.kill()
+            a.wait(10)
+            sys.path.insert(0, here)
+            import gpu_frames
+            import threading
+            got = threading.Event()
+
+            def take():
+                with gpu_frames.gpu_lock(log=lambda *_: None, path=lock):
+                    got.set()
+            threading.Thread(target=take, daemon=True).start()
+            self.assertTrue(got.wait(10))
+
+
 if __name__ == "__main__":
     unittest.main()

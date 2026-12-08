@@ -213,10 +213,11 @@ def all_frame_records(frames, panel_mm, squeeze=SQUEEZE, log=print):
         try:
             import gpu_frames
             if gpu_frames.available():
-                if os.environ.get("WEAVE_QA_TRACK", "flow") == "flow":
-                    import gpu_flow                # optical-flow tracking, all on the GPU
-                    return gpu_flow.records(frames, squeeze)
-                return gpu_frames.records(frames, squeeze)
+                with gpu_frames.gpu_lock(log=print):  # two analyses on the GPU at once hang
+                    if os.environ.get("WEAVE_QA_TRACK", "flow") == "flow":
+                        import gpu_flow            # optical-flow tracking, all on the GPU
+                        return gpu_flow.records(frames, squeeze)
+                    return gpu_frames.records(frames, squeeze)
         except Exception as e:  # noqa: BLE001 - any GPU trouble falls back to the CPU
             log(f"GPU analysis not used ({e}); using the CPU")
     from concurrent.futures import ThreadPoolExecutor
