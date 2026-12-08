@@ -94,6 +94,7 @@ pump_on_app_cmd(struct glue_app *app, int32_t cmd)
 	switch (cmd) {
 	case GLUE_CMD_INIT_WINDOW:
 		r->withheld++;
+		r->window_init = true;
 		U_LOG_W("glue pump (#2087): INIT_WINDOW arrived inside a runtime call — not forwarded to the app");
 		return;
 	case GLUE_CMD_TEARDOWN_A:
@@ -105,7 +106,11 @@ pump_on_app_cmd(struct glue_app *app, int32_t cmd)
 		    "forwarded to the app; the runtime call fails",
 		    cmd);
 		return;
-	case GLUE_CMD_TERM_WINDOW: r->teardown = true; break;
+	case GLUE_CMD_TERM_WINDOW:
+		// Not a teardown by itself (#2982): the caller decides whether to wait
+		// for the window to come back.
+		r->window_lost = true;
+		break;
 	default: break;
 	}
 
