@@ -50,7 +50,15 @@ static inline bool
 xrt_rig_travel_get(struct xrt_rig_travel *rt, int64_t at_timestamp_ns, struct xrt_pose *out_travel)
 {
 	if (rt == NULL || rt->get_travel == NULL) {
-		*out_travel = (struct xrt_pose)XRT_POSE_IDENTITY;
+		// Field-wise, not a compound literal: this header is included from
+		// C++ too, and MSVC rejects (struct T){...} there (C4576).
+		out_travel->orientation.x = 0.0f;
+		out_travel->orientation.y = 0.0f;
+		out_travel->orientation.z = 0.0f;
+		out_travel->orientation.w = 1.0f;
+		out_travel->position.x = 0.0f;
+		out_travel->position.y = 0.0f;
+		out_travel->position.z = 0.0f;
 		return false;
 	}
 	return rt->get_travel(rt, at_timestamp_ns, out_travel);
