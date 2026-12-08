@@ -1781,7 +1781,9 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		const std::string t = text(p);
 		CHECK(t.find("requires accepting Leia conversion runtime's licence: " + std::string(TERMS_URL)) !=
 		      std::string::npos);
-		CHECK(t.find("--accept-license \"" + accept_v1 + "\"") != std::string::npos);
+		// The hash to accept is never in the plan: only `dxr-get terms` gives it, after the text.
+		CHECK(t.find("dxr-get terms \"" + std::string(TERMS_NAME) + "\"") != std::string::npos);
+		CHECK(t.find(SHA_TERMS_V1) == std::string::npos);
 		CHECK(t.find("installing it accepts") == std::string::npos); // the old wording is gone
 		cJSON *doc = cJSON_Parse(json(p).c_str());
 		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(doc, "needs_acceptance")));

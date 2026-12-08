@@ -1478,7 +1478,8 @@ TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behal
 		CHECK(h.elevated_runs == 0);
 		CHECK(h.prompts == 0);
 		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
-		CHECK(has(r.err, "--accept-license \"" FIXTURE_ACCEPT "\""));
+		CHECK(has(r.err, "dxr-get terms \"Fixture runtime\""));
+		CHECK_FALSE(has(r.err, FIXTURE_TERMS_SHA)); // no copy-paste accept for a text nobody was shown
 		for (const auto &line : r.engine) {
 			CHECK_FALSE(has(line, "terms")); // nothing was shown, so nothing was asked
 		}

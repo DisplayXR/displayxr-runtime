@@ -990,6 +990,11 @@ cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
 			(void)fputc('\n', stdout);
 		}
 		(void)fflush(stdout);
+		if (!accepted && code == DXR_GET_OK && sha != NULL) {
+			// The hash to accept is given only here, after the text itself, so a
+			// script cannot be told how to accept a text nobody was shown.
+			dxr_log("To accept exactly this text: --accept-license \"%s=%s\"\n", pname, sha);
+		}
 	}
 	free(shown);
 	free(text);
