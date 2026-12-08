@@ -510,9 +510,21 @@ oxr_session_populate_vk_native(struct oxr_logger *log,
 		 * runs. So wait in short slices and service the glue's command
 		 * queue between them (android_glue_pump_once() is a no-op on a
 		 * thread that is not a glue thread).
+		 *
+		 * #2982: the activity's window going away during this wait is not
+		 * final. An activity that is stopped and started again in quick
+		 * succession (launched while the lock screen is being dismissed) loses
+		 * its window and gets a new one a moment later, and failing on the
+		 * loss left the app with no session and nothing drawn. So a lost
+		 * window only suspends the wait: the surface is not taken until a new
+		 * window has arrived, and the wait still ends at the same deadline. A
+		 * stop or destroy of the activity (pr.teardown) fails at once, as
+		 * before: the UI thread is waiting for this thread there.
 		 */
 		ANativeWindow *win = NULL;
 		bool glue_teardown = false;
+		bool window_gone = false;
+		uint32_t window_losses = 0;
 		uint32_t glue_cmds = 0;
 		{
 			const uint64_t slice_ms = 20;
@@ -524,11 +536,33 @@ oxr_session_populate_vk_native(struct oxr_logger *log,
 					glue_teardown = true;
 					break;
 				}
-				win = android_custom_surface_wait_get_surface(cs, slice_ms);
+				// One pass can carry both: the loss, then the new window.
+				if (pr.window_lost) {
+					window_gone = true;
+					window_losses++;
+				}
+				if (pr.window_init) {
+					window_gone = false;
+				}
+				if (window_gone) {
+					// No window to host the surface on: keep the queue moving
+					// and wait for the new one.
+					os_nanosleep((int64_t)slice_ms * 1000LL * 1000LL);
+				} else {
+					win = android_custom_surface_wait_get_surface(cs, slice_ms);
+				}
 				if (win == NULL && os_monotonic_get_ns() >= deadline_ns) {
 					break;
 				}
 			}
+		}
+		if (window_losses > 0) {
+			U_LOG_IFL_W(U_LOGGING_WARN,
+			            "Android: the activity's window went away %u time(s) while waiting for the "
+			            "hosted surface (#2982) — %s",
+			            window_losses,
+			            win != NULL ? "a new window arrived and the wait went on"
+			                        : (window_gone ? "no new window arrived" : "a new window arrived"));
 		}
 		if (glue_cmds > 0) {
 			U_LOG_IFL_W(U_LOGGING_WARN,
@@ -540,7 +574,12 @@ oxr_session_populate_vk_native(struct oxr_logger *log,
 			android_custom_surface_destroy(&cs);
 			if (glue_teardown) {
 				return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED,
-				                 "Android: the activity's window went away during xrCreateSession");
+				                 "Android: the activity was stopped or destroyed during xrCreateSession");
+			}
+			if (window_gone) {
+				return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED,
+				                 "Android: the activity's window went away during xrCreateSession and "
+				                 "no new one arrived within 5 s");
 			}
 			return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED,
 			                 "Android: surfaceCreated callback never fired within 5 s");
