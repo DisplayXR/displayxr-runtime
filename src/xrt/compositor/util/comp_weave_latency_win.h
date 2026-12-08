@@ -1376,6 +1376,23 @@ struct late_weave_governor
 	static constexpr double kResizeHoldNs = 500e6;
 	uint64_t resize_hold_until_qpc = 0;
 	bool resize_hold_logged = false;
+	/*!
+	 * Settling window after a resize. A window going full screen rebuilds the
+	 * chain, the bridge ring and the DP's targets, and the first seconds at
+	 * the new size can hold thirty slow frames with nothing wrong in steady
+	 * state (measured: Model Viewer to 3840x2160 on a hybrid laptop, one
+	 * "interval 24.1 ms" backoff 3.2 s after the resize in one run of two,
+	 * then 90 s at depth 1 with 0 drops in the other). A starvation backoff
+	 * inside the window is therefore treated as PROVISIONAL: its return probe
+	 * waits kSettleProbeNs instead of the 30 s probe dwell, and if that probe
+	 * fails the load was real and the ordinary dwell applies from then on,
+	 * without the failed-probe doubling the early probe did not earn.
+	 */
+	static constexpr double kSettleNs = 10e9;
+	static constexpr double kSettleProbeNs = 5e9;
+	uint64_t settle_until_qpc = 0;
+	bool backoff_provisional = false;
+	bool probe_was_early = false;
 
 	//! #2564: is a resize hold in force right now? The target also skips its
 	//! stage-2 scanout wait while it is: ResizeBuffers makes the chain's
@@ -1398,6 +1415,7 @@ struct late_weave_governor
 		QueryPerformanceCounter(&now_li);
 		resize_hold_until_qpc =
 		    (uint64_t)now_li.QuadPart + (uint64_t)(kResizeHoldNs * (double)freq_hz / 1e9);
+		settle_until_qpc = (uint64_t)now_li.QuadPart + (uint64_t)(kSettleNs * (double)freq_hz / 1e9);
 		on_wait_timeout();
 		if (!resize_hold_logged) {
 			resize_hold_logged = true;
@@ -1664,8 +1682,11 @@ struct late_weave_governor
 			if (over_frames >= 30) {
 				// Backoff shortly after a return probe = the probe
 				// failed → double the next dwell.
-				if (last_probe_qpc != 0 &&
-				    (double)(now - last_probe_qpc) * 1e9 / (double)freq_hz < 5e9) {
+				if (probe_was_early) {
+					// The provisional backoff's early probe failed: the
+					// load is real. No doubling; the ordinary dwell rules.
+				} else if (last_probe_qpc != 0 &&
+				           (double)(now - last_probe_qpc) * 1e9 / (double)freq_hz < 5e9) {
 					probe_dwell_ns = probe_dwell_ns >= 150ull * 1000000000ull
 					                     ? 300ull * 1000000000ull
 					                     : probe_dwell_ns * 2;
@@ -1678,7 +1699,11 @@ struct late_weave_governor
 				effective = (want > effective) ? want : effective + 1;
 				over_frames = 0;
 				backoff_qpc = now;
-				log_change(now, freq_hz, from, "starvation backoff");
+				backoff_provisional = !probe_was_early && settle_until_qpc != 0 && now < settle_until_qpc;
+				probe_was_early = false;
+				log_change(now, freq_hz, from,
+				           backoff_provisional ? "starvation backoff, provisional: within 10 s of a resize"
+				                               : "starvation backoff");
 				return +1;
 			}
 		} else if (roomy) {
@@ -1693,14 +1718,17 @@ struct late_weave_governor
 			// not a ratchet, is what converges a chronic slipper.
 			const bool slip_quiet =
 			    (slip_cap_enabled != 1) || clean_windows >= 3 || effective > needed_depth();
-			if (calm_frames >= 300 && since_backoff_ns > (double)probe_dwell_ns && slip_quiet) {
+			const double dwell_ns = backoff_provisional ? kSettleProbeNs : (double)probe_dwell_ns;
+			if (calm_frames >= 300 && since_backoff_ns > dwell_ns && slip_quiet) {
 				// Step down one level at a time: the probe is what
 				// re-tests the pipeline, so it must be gentle.
 				const int from = effective;
 				effective--;
 				calm_frames = 0;
 				last_probe_qpc = now;
-				log_change(now, freq_hz, from, "return probe");
+				probe_was_early = backoff_provisional;
+				backoff_provisional = false;
+				log_change(now, freq_hz, from, probe_was_early ? "return probe, early" : "return probe");
 				return -1;
 			}
 		} else {
