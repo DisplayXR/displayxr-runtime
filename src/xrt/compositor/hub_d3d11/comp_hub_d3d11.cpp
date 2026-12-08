@@ -268,6 +268,9 @@ struct comp_hub_d3d11
 	struct comp_lazy_transparency lazy;
 	bool lazy_tried;
 	uint32_t lazy_frame; //!< app frames seen while engaged, for the idle probe cadence
+	//! The probe's unit on the RENDER device, for weave-on-render (the atlas
+	//! never reaches the scanout device there). Owned; destroyed at teardown.
+	struct comp_d3d11_outcomp *lazy_app_outcomp;
 	LUID render_luid;
 	//! @}
 
@@ -1456,6 +1459,7 @@ split_release_out(struct comp_hub_d3d11 *s)
 	}
 	// (The GPU-timing queries were released with the scanout device above.)
 	// Weave-on-render: its textures live on the (borrowed) render device.
+	comp_d3d11_outcomp_destroy(&s->lazy_app_outcomp); // on the (still live) render device
 	if (s->wor.rtv != NULL) {
 		s->wor.rtv->Release();
 		s->wor.rtv = NULL;
@@ -3832,8 +3836,13 @@ gt_end(struct comp_hub_d3d11 *s, struct comp_hub_d3d11::hub_gt *t)
  * frame after an idle stretch is woven with the DP still idle.
  */
 static void
-lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atlas_srv, uint32_t content_w, uint32_t content_h)
+lazy_transparency_frame(struct comp_hub_d3d11 *s,
+                        ID3D11ShaderResourceView *atlas_srv,
+                        uint32_t content_w,
+                        uint32_t content_h,
+                        bool on_render)
 {
+	struct comp_d3d11_outcomp *oc = nullptr;
 	if (!s->lazy_tried) {
 		s->lazy_tried = true;
 		const char *e = getenv("DXR_LAZY_TRANSPARENCY");
@@ -3846,7 +3855,10 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atla
 		} else if (!xrt_display_processor_d3d11_supports_transparency_active(s->dp)) {
 			U_LOG_W("lazy transparency (D3D11 hub): display processor has no set_transparency_active "
 			        "slot - transparency stays active for the whole session");
-		} else if (split_ensure_outcomp(s)) {
+		} else if (on_render ? (comp_d3d11_outcomp_create(s->app_dev, s->app_ctx, &s->lazy_app_outcomp) ==
+		                            XRT_SUCCESS &&
+		                        s->lazy_app_outcomp != nullptr)
+		                     : split_ensure_outcomp(s)) {
 			xrt_display_processor_d3d11_set_transparency_active(s->dp, false);
 			comp_lazy_transparency_engage(&s->lazy, 0);
 			U_LOG_W("lazy transparency (D3D11 hub): engaged - the DP idles its transparency work until "
@@ -3854,11 +3866,12 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atla
 			        s->lazy.idle_after);
 		}
 	}
-	if (!s->lazy.engaged || s->outcomp == nullptr) {
+	oc = on_render ? s->lazy_app_outcomp : s->outcomp;
+	if (!s->lazy.engaged || oc == nullptr) {
 		return;
 	}
 	uint64_t blocks = 0;
-	if (comp_d3d11_outcomp_alpha_probe_read(s->outcomp, &blocks)) {
+	if (comp_d3d11_outcomp_alpha_probe_read(oc, &blocks)) {
 		const enum comp_lazy_transparency_transition t = comp_lazy_transparency_update(&s->lazy, blocks != 0);
 		if (t != COMP_LAZY_TRANSPARENCY_NONE) {
 			const bool active = (t == COMP_LAZY_TRANSPARENCY_TO_ACTIVE);
@@ -3880,8 +3893,13 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atla
 	if (!s->lazy.active && (s->lazy_frame++ & 3u) != 0) {
 		return;
 	}
+	if (on_render) {
+		// The timer's queries live on the scanout device.
+		comp_d3d11_outcomp_alpha_probe_record(oc, atlas_srv, content_w, content_h);
+		return;
+	}
 	gt_begin(s, &s->gtp, "alpha probe", content_w, content_h);
-	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
+	comp_d3d11_outcomp_alpha_probe_record(oc, atlas_srv, content_w, content_h);
 	gt_end(s, &s->gtp);
 }
 
@@ -3969,6 +3987,9 @@ wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *
 		                                                       /*client_presents=*/false);
 		xrt_display_processor_d3d11_set_shared_texture_present(s->dp, false);
 		s->wor.active = true;
+		// The lazy-transparency decision belongs to THIS display processor.
+		s->lazy_tried = false;
+		s->lazy = {};
 	} else {
 		s->dp = NULL;
 		(void)split_make_dp(s); // back to the scanout device
@@ -4079,6 +4100,9 @@ wor_weave(struct comp_hub_d3d11 *s,
 	if (FAILED(s->app_dev->CreateShaderResourceView(src, nullptr, &srv)) || srv == nullptr) {
 		return false;
 	}
+
+	// Lazy transparency on the render device: every weave here is an app frame.
+	lazy_transparency_frame(s, srv, content_w, content_h, true);
 
 	// The horizon: this weave's distance to the first vblank it can reach on
 	// the scanout chain, plus whatever whole periods the #1435 loop has learned
@@ -6031,7 +6055,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	// Lazy transparency: an app frame's atlas, before the DP sees it. A
 	// repaint replays a frame and must not advance the debounce.
 	if (!is_repaint && !s->wor.active && !seg_split) {
-		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch);
+		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch, false);
 	}
 
 	if (!s->wor.active) {
