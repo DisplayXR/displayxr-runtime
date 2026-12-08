@@ -754,6 +754,21 @@ is_exe(const char *path)
 	return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
 }
 
+/*!
+ * Replace @p path by its resolved path (no symbolic link left anywhere in
+ * it), so the file the ownership test checks is the file pkexec is handed.
+ */
+static bool
+resolve_in_place(char *path, size_t cap)
+{
+	char real[4096];
+	if (realpath(path, real) == NULL || (size_t)snprintf(path, cap, "%s", real) >= cap) {
+		path[0] = '\0';
+		return false;
+	}
+	return true;
+}
+
 bool
 cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap)
 {
@@ -772,12 +787,12 @@ cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap)
 		if (slash != NULL) {
 			*slash = '\0';
 			if ((size_t)snprintf(out, cap, "%s/dxr-get", self) < cap && is_exe(out)) {
-				return true;
+				return resolve_in_place(out, cap);
 			}
 		}
 	}
 	if ((size_t)snprintf(out, cap, "%s/dxr-get", DXR_LINUX_TOOLS_DIR) < cap && is_exe(out)) {
-		return true;
+		return resolve_in_place(out, cap);
 	}
 	out[0] = '\0';
 	(void)snprintf(why, why_cap,
@@ -971,6 +986,14 @@ cli_catalog_os_run_elevated(void *ud, struct cli_catalog_run *r)
 	for (int i = 0; i < r->n_args; i++) {
 		args[i + 1] = r->args[i];
 	}
+	// With no polkit agent for this session (no desktop agent, and stdin not a
+	// terminal for pkttyagent) pkexec waits without a word. Say what should
+	// happen, so a missing prompt is recognisable.
+	fprintf(stderr,
+	        "A system authentication prompt (polkit, through pkexec) should appear now. If none does, no "
+	        "authentication agent is running for this session: press Ctrl+C and run the same command as "
+	        "root, for example with sudo.\n");
+	(void)fflush(stderr);
 	struct cli_catalog_run pk = *r;
 	pk.exe = PKEXEC;
 	pk.args = args;
@@ -983,8 +1006,11 @@ cli_catalog_os_run_elevated(void *ud, struct cli_catalog_run *r)
 	}
 	// pkexec: 126 = the dialog was dismissed, 127 = not authorised or it
 	// failed. dxr-get never exits with either.
-	if (pk.exit_code == 126 || pk.exit_code == 127) {
+	if (pk.exit_code == 126) {
 		return CLI_CATALOG_RUN_DECLINED;
+	}
+	if (pk.exit_code == 127) {
+		return CLI_CATALOG_RUN_NOT_AUTHORIZED;
 	}
 	r->exit_code = pk.exit_code;
 	return CLI_CATALOG_RUN_OK;
@@ -1051,6 +1077,12 @@ cli_catalog_os_engine_owner_trusted(void *ud, const char *path, char *why, size_
 		(void)snprintf(why, cap, "dxr-get cannot be resolved to a file");
 		return false;
 	}
+	// The path pkexec is handed must be the file checked here: a resolved one,
+	// with no symbolic link left in it (cli_catalog_os_locate_engine resolves it).
+	if (strcmp(path, real) != 0) {
+		(void)snprintf(why, cap, "%s is not a resolved path (it is %s)", path, real);
+		return false;
+	}
 	struct stat st;
 	if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) {
 		(void)snprintf(why, cap, "%s is not a regular file", real);
@@ -1064,6 +1096,59 @@ cli_catalog_os_engine_owner_trusted(void *ud, const char *path, char *why, size_
 		return false;
 	}
 	return ancestors_root_only(real, why, cap);
+}
+
+/*
+ * The FIFO is a name in /tmp: a CLI ended by a signal (Ctrl+C, `timeout`, a
+ * closed terminal) or by exit() in between must not leave it behind. The path
+ * is copied where a signal handler may read it; unlink() is async-signal-safe.
+ */
+static char g_fifo_cleanup[1024];
+static volatile sig_atomic_t g_fifo_armed = 0;
+
+static void
+fifo_cleanup(void)
+{
+	if (g_fifo_armed) {
+		g_fifo_armed = 0;
+		(void)unlink(g_fifo_cleanup);
+	}
+}
+
+static void
+fifo_cleanup_signal(int sig)
+{
+	fifo_cleanup();
+	// Then die of the same signal, as the process would have.
+	(void)signal(sig, SIG_DFL);
+	(void)raise(sig);
+}
+
+static void
+fifo_cleanup_arm(const char *path)
+{
+	static bool at_exit = false;
+	(void)snprintf(g_fifo_cleanup, sizeof(g_fifo_cleanup), "%s", path);
+	g_fifo_armed = 1;
+	if (!at_exit) {
+		at_exit = true;
+		(void)atexit(fifo_cleanup);
+	}
+	// Checked on every arm: something else may have replaced the handler since.
+	const int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+	for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+		struct sigaction old;
+		// A signal the caller ignores stays ignored (nohup); ours is not set twice.
+		if (sigaction(sigs[i], NULL, &old) == 0 &&
+		    (old.sa_handler == SIG_IGN || old.sa_handler == fifo_cleanup_signal)) {
+			continue;
+		}
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = fifo_cleanup_signal;
+		sigemptyset(&sa.sa_mask);
+		(void)sigaction(sigs[i], &sa, NULL);
+	}
 }
 
 bool
@@ -1093,9 +1178,10 @@ cli_catalog_os_log_open(void *ud, char *token, size_t cap)
 	if (mkfifo(g_log.path, 0600) != 0) { // fails when the name exists
 		return false;
 	}
+	fifo_cleanup_arm(g_log.path);
 	g_log.fd = open(g_log.path, O_RDONLY | O_NONBLOCK);
 	if (g_log.fd < 0) {
-		(void)unlink(g_log.path);
+		fifo_cleanup();
 		return false;
 	}
 	g_log.open = true;
@@ -1112,7 +1198,7 @@ cli_catalog_os_log_take(void *ud, const char *token)
 	}
 	log_pump();
 	close(g_log.fd);
-	(void)unlink(g_log.path);
+	fifo_cleanup();
 	g_log.open = false;
 	return log_capture_take(&g_log.got);
 }

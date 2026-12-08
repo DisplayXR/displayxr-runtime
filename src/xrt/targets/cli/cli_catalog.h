@@ -85,11 +85,12 @@ cli_catalog_exit_message(int code);
 
 enum cli_catalog_run_status
 {
-	CLI_CATALOG_RUN_OK = 0,      //!< the engine ran and exited; `exit_code` is valid
-	CLI_CATALOG_RUN_FAILED,      //!< it could not be started
-	CLI_CATALOG_RUN_TIMEOUT,     //!< it was still running when `timeout_ms` passed
-	CLI_CATALOG_RUN_DECLINED,    //!< elevated start only: the user refused the prompt
-	CLI_CATALOG_RUN_UNSUPPORTED, //!< elevated start only: none is available here (Linux: no pkexec)
+	CLI_CATALOG_RUN_OK = 0,         //!< the engine ran and exited; `exit_code` is valid
+	CLI_CATALOG_RUN_FAILED,         //!< it could not be started
+	CLI_CATALOG_RUN_TIMEOUT,        //!< it was still running when `timeout_ms` passed
+	CLI_CATALOG_RUN_DECLINED,       //!< elevated start only: the user refused the prompt
+	CLI_CATALOG_RUN_UNSUPPORTED,    //!< elevated start only: none is available here (Linux: no pkexec)
+	CLI_CATALOG_RUN_NOT_AUTHORIZED, //!< elevated start only: not authorised, or authentication failed (pkexec 127)
 };
 
 //! One engine invocation.
@@ -151,6 +152,13 @@ struct cli_catalog_ops
 	 * and not shown a second time.
 	 */
 	bool elevated_output_shown;
+
+	/*!
+	 * What to do instead when the elevated start was declined or not
+	 * authorised (Linux: run the same command as root with sudo). Appended to
+	 * those messages; NULL adds nothing (Windows).
+	 */
+	const char *elevation_hint;
 
 	/*!
 	 * Open the channel the elevated engine reports through (`--log-pipe`): a
