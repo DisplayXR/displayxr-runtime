@@ -20,6 +20,7 @@
 #include "util/u_misc.h"
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -201,6 +202,46 @@ static const VkImageAspectFlagBits memory_plane_aspects[XRT_WEAVE_DMABUF_MAX_PLA
  *
  */
 
+/*!
+ * The foreign-queue answer of vk_dmabuf_supported, per physical device. The
+ * desktop-Linux weave asks on every submit, and enumerating the device's
+ * extensions through the loader (twice, plus an allocation) cost ~1.5 ms a
+ * frame on NVIDIA -- most of a 60 Hz present-owner's slack. A physical
+ * device's extension list never changes, so it is asked once.
+ */
+static bool
+physical_device_has_queue_family_foreign(struct vk_bundle *vk)
+{
+	static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+	static struct
+	{
+		VkPhysicalDevice pd;
+		bool has;
+	} cache[8];
+	static uint32_t cache_n;
+
+	pthread_mutex_lock(&mtx);
+	for (uint32_t i = 0; i < cache_n; i++) {
+		if (cache[i].pd == vk->physical_device) {
+			const bool has = cache[i].has;
+			pthread_mutex_unlock(&mtx);
+			return has;
+		}
+	}
+	pthread_mutex_unlock(&mtx);
+
+	const bool has = physical_device_has_extension(vk, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+
+	pthread_mutex_lock(&mtx);
+	if (cache_n < sizeof(cache) / sizeof(cache[0])) {
+		cache[cache_n].pd = vk->physical_device;
+		cache[cache_n].has = has;
+		cache_n++;
+	}
+	pthread_mutex_unlock(&mtx);
+	return has;
+}
+
 bool
 vk_dmabuf_supported(struct vk_bundle *vk)
 {
@@ -212,7 +253,7 @@ vk_dmabuf_supported(struct vk_bundle *vk)
 	    vk->vkGetImageMemoryRequirements2 == NULL || get_memory_fd_properties_fn(vk) == NULL) {
 		return false;
 	}
-	return physical_device_has_extension(vk, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+	return physical_device_has_queue_family_foreign(vk);
 }
 
 bool
