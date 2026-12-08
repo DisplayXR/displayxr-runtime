@@ -1285,14 +1285,25 @@ struct late_weave_governor
 	uint32_t depth_changes = 0;
 	uint32_t depth_changes_suppressed = 0;
 	uint64_t depth_log_qpc = 0;
+	uint32_t depth_log_burst = 0; //!< lines printed in the current 10 s window
 
 	void
 	log_change(uint64_t now, uint64_t freq_hz, int from, const char *reason)
 	{
 		depth_changes++;
-		if (depth_log_qpc != 0 && (double)(now - depth_log_qpc) < 2.0 * (double)freq_hz) {
-			depth_changes_suppressed++;
-			return;
+		// Up to four lines per 10 s, then silence until the window ends. One
+		// line per 2 s hid the change that mattered: an early return at
+		// t and the re-escalation 1.2 s later read as "returned to depth 1"
+		// for a run that spent its remaining 20 s at depth 2.
+		if (depth_log_qpc != 0 && (double)(now - depth_log_qpc) < 10.0 * (double)freq_hz) {
+			if (depth_log_burst >= 4) {
+				depth_changes_suppressed++;
+				return;
+			}
+			depth_log_burst++;
+		} else {
+			depth_log_qpc = 0; // a new window starts at this line
+			depth_log_burst = 1;
 		}
 		U_LOG_W("Late-weave governor: depth %d -> %d (%s; interval %.1f ms, period %.1f ms, need %d, "
 		        "probe dwell %llu s; change #%u, %u suppressed since last line)",
