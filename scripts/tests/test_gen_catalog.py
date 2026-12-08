@@ -1659,6 +1659,30 @@ class LinuxAssets(unittest.TestCase):
         self.assertIsNone(out)
         self.assertIn("does not verify", err)
 
+    def test_a_failed_download_drops_the_linux_asset_with_a_warning_only(self):
+        # component-catalog.md, "Publishing": a publish run downloads the .deb and its .sig; one
+        # that cannot be fetched drops the Linux asset from that run, warns, and fails nothing.
+        rel, dl, _ = self.release()
+
+        def flaky(url, dest):
+            if url.endswith(".sig"):
+                raise urllib.error.URLError("connection reset")
+            return dl(url, dest)
+        with mock.patch.object(gen_catalog, "api_json", lambda p: rel), \
+                mock.patch.object(gen_catalog, "download", flaky), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.linux_block(self.comp, "1.2.0", str(self.dir), signers=[self.signer])
+        self.assertIsNone(out)
+        self.assertIn("WARNING", err.getvalue())
+        self.assertIn("no Linux asset", err.getvalue())
+
+    def test_the_production_key_is_well_formed(self):
+        # SIGNERS_LINUX goes live on merge (schema 2 is published): every entry must pass
+        # the same check dxr-get makes (key_id recomputed from the public key).
+        self.assertTrue(gen_catalog.SIGNERS_LINUX)
+        for s in gen_catalog.SIGNERS_LINUX:
+            self.assertEqual(gen_catalog.ed25519_signer_problems(s), [], s)
+
     def test_malformed_sig_is_not_listed(self):
         out, _, _ = self.block([self.signer], sig_body=b"not base64\n")
         self.assertIsNone(out)
@@ -1723,6 +1747,20 @@ class LinuxAssets(unittest.TestCase):
         self.assertIn("uninstall must be", problems(lambda c: asset(c)["uninstall"].update(name="x; rm")))
         self.assertIn("a Linux asset is signed with ed25519", problems(
             lambda c: asset(c).update(signature={"kind": "authenticode", "signer": "Leia, Inc."})))
+        # The package names are tied together, the file is a .deb, the runtime's package is the runtime's.
+        self.assertIn("must be installed.package", problems(lambda c: asset(c)["uninstall"].update(name="libc6")))
+        self.assertIn("must end in .deb", problems(lambda c: asset(c).update(file="displayxr-model-builder.tar")))
+        self.assertIn("runtime's own package", problems(lambda c: (
+            asset(c)["installed"].update(package="displayxr-runtime"),
+            asset(c)["uninstall"].update(name="displayxr-runtime"))))
+        # Each platform's asset carries its own engine's signature kind.
+        self.assertIn("a linux-x86_64 asset must be signed with ed25519", problems(
+            lambda c: asset(c).update(signature={"kind": "authenticode", "signer": "Leia, Inc."})))
+
+        def win_asset(c):
+            return next(i for i in c["items"] if i["id"] == "open-conversion-model-builder")["assets"]["windows-x64"]
+        self.assertIn("a windows-x64 asset must be signed with authenticode", problems(
+            lambda c: win_asset(c).update(signature={"kind": "ed25519", "key_id": self.signer["key_id"]})))
 
     def test_verify_assets_checks_the_detached_signature(self):
         name = "displayxr-model-builder_1.2.0_amd64.deb"

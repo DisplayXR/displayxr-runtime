@@ -71,7 +71,8 @@ SIGNERS_WINDOWS = ["Leia, Inc."]
 # signing provider (docs/specs/runtime/release-signing.md, "Linux: detached
 # signatures"), never by a publishing repo, and is never the catalog key. A list, so two
 # keys can be valid at once during a rotation. With an empty list no Linux asset can
-# verify, so none is listed and every item keeps its Windows asset.
+# verify, so none is listed and every item keeps its Windows asset. Schema 2 IS
+# published (DXR_PUBLISH_CATALOG_V2), so what this list lets through goes live on merge.
 # ab667d39: the production key, created 2026-12-05; its private half is the signing
 # provider's secret DXR_LINUX_ASSET_ED25519_KEY and exists nowhere else.
 SIGNERS_LINUX = [
@@ -1943,20 +1944,31 @@ def _also_provides_problems(where, item):
     return out
 
 
-def _linux_asset_problems(where, asset):
-    """A Linux asset is what the Linux engine runs: a .deb, signed with ed25519, its
-    version read from dpkg, removed as a package."""
+RUNTIME_DEB_PACKAGE = "displayxr-runtime"
+
+
+def _linux_asset_problems(where, asset, item_class=None):
+    """A Linux asset is what the Linux engine runs (dxr_deb_asset_rules in get_core.c): a
+    .deb file, signed with ed25519, its version read from dpkg, removed as that same
+    package, and never the runtime's own package unless the item is the runtime."""
     out = []
     if (asset.get("signature") or {}).get("kind") != "ed25519":
         out.append(f"{where}: a Linux asset is signed with ed25519 (a detached .sig)")
     if (asset.get("installer") or {}).get("kind") != "deb":
         out.append(f"{where}: installer.kind must be deb")
+    elif not str(asset.get("file", "")).endswith(".deb") or str(asset.get("file", "")) == ".deb":
+        out.append(f"{where}: a deb asset's file must end in .deb")
     inst = asset.get("installed") or {}
-    if inst.get("kind") != "dpkg" or not DEB_PACKAGE_RE.match(str(inst.get("package", ""))):
+    pkg = str(inst.get("package", ""))
+    if inst.get("kind") != "dpkg" or not DEB_PACKAGE_RE.match(pkg):
         out.append(f"{where}: installed must be {{kind: dpkg, package: <Debian package name>}}")
     un = asset.get("uninstall")
     if un is not None and (un.get("kind") != "package" or not DEB_PACKAGE_RE.match(str(un.get("name", "")))):
         out.append(f"{where}: uninstall must be {{kind: package, name: <Debian package name>}}")
+    elif un is not None and un.get("name") != pkg:
+        out.append(f"{where}: uninstall.name {un.get('name')!r} must be installed.package {pkg!r}")
+    if pkg == RUNTIME_DEB_PACKAGE and item_class != "runtime":
+        out.append(f"{where}: names the runtime's own package {pkg!r} under a {item_class!r} item")
     return out
 
 
@@ -2066,8 +2078,12 @@ def validate_v2(cat, forbidden_sha256=None):
                                     f"publisher's {platform} signers")
             elif sig.get("kind") != "authenticode":
                 problems.append(f"{awhere}: unknown signature kind {sig.get('kind')!r}")
+            # Each engine checks one kind: Authenticode on Windows, a detached Ed25519 on Linux.
+            want = {V2_PLATFORM_WINDOWS: "authenticode", V2_PLATFORM_LINUX: "ed25519"}.get(platform)
+            if want is not None and sig.get("kind") != want:
+                problems.append(f"{awhere}: a {platform} asset must be signed with {want}, not {sig.get('kind')!r}")
             if platform == V2_PLATFORM_LINUX:
-                problems += _linux_asset_problems(awhere, asset)
+                problems += _linux_asset_problems(awhere, asset, cls)
     return problems
 
 
