@@ -267,6 +267,7 @@ struct comp_hub_d3d11
 	 */
 	struct comp_lazy_transparency lazy;
 	bool lazy_tried;
+	uint32_t lazy_frame; //!< app frames seen while engaged, for the idle probe cadence
 	LUID render_luid;
 	//! @}
 
@@ -3871,6 +3872,13 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atla
 				        s->lazy.idle_after);
 			}
 		}
+	}
+	// While IDLE the probe is the only transparency cost left, and it reads the
+	// whole atlas (1.6 ms at 3840x1080 on an Intel UHD): probe every 4th app
+	// frame, so a see-through toggle is seen at most 3 frames later. While
+	// ACTIVE every frame is probed, so the 60-frame idle debounce stays 60.
+	if (!s->lazy.active && (s->lazy_frame++ & 3u) != 0) {
+		return;
 	}
 	gt_begin(s, &s->gtp, "alpha probe", content_w, content_h);
 	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
