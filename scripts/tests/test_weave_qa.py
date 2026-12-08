@@ -1684,7 +1684,7 @@ class GpuLock(unittest.TestCase):
         import sys
         with tempfile.TemporaryDirectory() as d:
             lock = os.path.join(d, "gpu.lock")
-            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_frames; "
+            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_lock as gpu_frames; "
                     "t = time.time(); l = gpu_frames.gpu_lock(log=lambda m: print('WAIT', flush=True), path=sys.argv[2]); "
                     "l.__enter__(); print('GOT %.2f' % time.time(), flush=True); time.sleep(1.5); l.__exit__(None, None, None)")
             here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "weave_qa")
@@ -1705,14 +1705,14 @@ class GpuLock(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             lock = os.path.join(d, "gpu.lock")
             here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "weave_qa")
-            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_frames; "
+            code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_lock as gpu_frames; "
                     "gpu_frames.gpu_lock(path=sys.argv[2]).__enter__(); print('GOT', flush=True); time.sleep(60)")
             a = subprocess.Popen([sys.executable, "-c", code, here, lock], stdout=subprocess.PIPE, text=True)
             a.stdout.readline()
             a.kill()
             a.wait(10)
             sys.path.insert(0, here)
-            import gpu_frames
+            import gpu_lock as gpu_frames
             import threading
             got = threading.Event()
 
