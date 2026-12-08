@@ -422,7 +422,7 @@ def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
     Paints over every marker position, in the picture's median tone, (all four corners, quiet zone + pad), projected through the
     screen position, so the camera can never find a second set of markers in the lens views."""
     out = raw.copy()
-    fill = tuple(int(v) for v in np.median(raw.reshape(-1, 3), 0))   # the picture's own background tone:
+    fill = tuple(int(v) for v in np.median(raw[::4, ::4].reshape(-1, 3), 0))   # the picture's own background tone:
     S = np.diag([squeeze / sub, 1.0 / sub, 1.0]) @ H_raw                # a dark fill reads as a marker to the eye
     s = gp.MARK + 2 * gp.QUIET
     for x, y in gp.marker_origins():
@@ -435,8 +435,23 @@ def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
 
 def blurred(raw):
     """A lens picture whose screen was not found: too soft for any marker to be read."""
-    k = max(3, (min(raw.shape[:2]) // 6) | 1)
-    return cv2.GaussianBlur(raw, (k, k), 0)
+    # shrunk to ~12 px on the short side and stretched back: as soft as the old Gaussian with a kernel a
+    # sixth of the picture, but ~0.3 ms instead of ~18 ms (it ran on every update with a lens lost)
+    h, w = raw.shape[:2]
+    f = 12.0 / max(1, min(h, w))
+    tiny = cv2.resize(raw, (max(2, int(round(w * f))), max(2, int(round(h * f)))), interpolation=cv2.INTER_AREA)
+    return cv2.resize(tiny, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def _stretch_lut(im, dim):
+    """uint8 image -> a 256-entry table stretching its 1st..99.5th percentile to 0..255*dim (a histogram
+    instead of np.percentile on a float copy: the same levels, a fraction of the time at 30 updates a second)."""
+    c = np.cumsum(np.bincount(im.ravel(), minlength=256))
+    n = c[-1]
+    lo = int(np.searchsorted(c, 0.01 * n))
+    hi = int(np.searchsorted(c, 0.995 * n))
+    v = np.arange(256, dtype=np.float32)
+    return np.clip((v - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
 
 
 def render_lens_views(views, width_px, limit=15.0, dim=0.8):
@@ -465,9 +480,8 @@ def render_lens_views(views, width_px, limit=15.0, dim=0.8):
                         0.5 * u, DIM, 1, cv2.LINE_AA)
         rx, ry = x0 + cam_w + int(6 * u) + gut, head + (cam_h - rows_h) // 2
         if img is not None:
-            im = cv2.resize(img, (rows_w, rows_h), interpolation=cv2.INTER_AREA).astype(np.float32)
-            lo, hi = np.percentile(im, 1), np.percentile(im, 99.5)         # stretch: the dim levels read on screen
-            out[ry:ry + rows_h, rx:rx + rows_w] = np.clip((im - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
+            im = cv2.resize(img, (rows_w, rows_h), interpolation=cv2.INTER_AREA)
+            out[ry:ry + rows_h, rx:rx + rows_w] = cv2.LUT(im, _stretch_lut(im, dim))   # the dim levels read on screen
             rh = rows_h / 4.0
             for r, nm in enumerate(row_names(lens, pat or "A")):
                 cv2.putText(out, nm, (rx - gut, int(ry + (r + 0.5) * rh + 5 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * u,
@@ -744,7 +758,8 @@ class LiveGuide:
         self.dt = threading.Thread(target=self._draw_loop, daemon=True)
         self.dt.start()
 
-    period = 0.1                                         # s between updates (10 a second)
+    period = 1 / 30.0                                    # s between updates: every camera frame the analysis keeps up with
+                                                         # (10 a second looked slow; the cues are timed in seconds, not ticks)
 
     def tick(self, t, L, R, cam_mm, reflection, screen_seen, frame, behind, why=None):
         """frame: see build_lens_views (the lens views are built on the drawing thread)."""
@@ -752,10 +767,15 @@ class LiveGuide:
         if cue and self.speaker:
             self.speaker.say(cue)
         snap = copy.deepcopy(self.g)
-        try:
-            self.dq.put_nowait((snap, frame, behind))
-        except queue.Full:                               # drawing behind: skip this update, keep the newest
-            pass
+        while True:                                      # drawing behind: drop the OLDEST waiting update, so
+            try:                                         # the windows always show the newest frame (dropping
+                self.dq.put_nowait((snap, frame, behind))    # the new one kept the picture up to two updates stale)
+                break
+            except queue.Full:
+                try:
+                    self.dq.get_nowait()
+                except queue.Empty:
+                    pass
         return cue
 
     def _draw_loop(self):

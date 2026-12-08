@@ -303,7 +303,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                     last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
-        if live_guide is not None and now - last_guide >= live_guide.period and per_frame:
+        since = now - last_guide
+        # the guide takes the analysis' spare time: up to 30 updates a second while the analysis keeps
+        # up with the camera, never fewer than 10 (the old fixed rate) while frames are waiting
+        if live_guide is not None and per_frame and since >= live_guide.period and (q.empty() or since >= 0.1):
             last_guide = now
             top = max(per_frame)
             seq = [per_frame.get(i, []) for i in range(top + 1)]

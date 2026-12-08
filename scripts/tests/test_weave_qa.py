@@ -940,6 +940,44 @@ class Measurements(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
+@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
+class GuideDrawing(unittest.TestCase):
+    """The live guide's drawing: always the newest update, and cheap enough for 30 a second."""
+
+    def setUp(self):
+        import numpy as np
+        import guide
+        self.np, self.guide = np, guide
+
+    def test_full_draw_queue_keeps_the_newest_update(self):
+        lg = self.guide.LiveGuide(speak=False, windows=False, lens_views=False)
+        lg.dq.put(None)                          # stop the drawing thread, so the queue fills
+        lg.dt.join(5)
+        for k in range(4):
+            lg.tick(k * 0.1, 5.0, 5.0, None, 0.0, True, f"frame{k}", False)
+        kept = [lg.dq.get_nowait()[1] for _ in range(lg.dq.qsize())]
+        self.assertEqual(kept, ["frame2", "frame3"])   # dropping the new one kept frame0/frame1 on screen
+
+    def test_stretch_matches_the_percentile_stretch(self):
+        np = self.np
+        rng = np.random.default_rng(1)
+        im = np.clip(rng.normal(40, 12, (60, 200, 3)), 0, 255).astype(np.uint8)
+        lo, hi = np.percentile(im.astype(np.float32), 1), np.percentile(im.astype(np.float32), 99.5)
+        want = np.clip((im.astype(np.float32) - lo) / max(hi - lo, 1.0) * 255 * 0.8, 0, 255).astype(np.uint8)
+        got = self.guide._stretch_lut(im, 0.8)[im]
+        self.assertLessEqual(int(np.abs(got.astype(int) - want.astype(int)).max()), 8)
+
+    def test_lost_lens_picture_is_too_soft_for_markers(self):
+        np, cv2 = self.np, self.guide.cv2
+        im = np.zeros((270, 480, 3), np.uint8)
+        im[::8] = 255                            # fine stripes, like a marker's cells
+        out = self.guide.blurred(im)
+        self.assertEqual(out.shape, im.shape)
+        sharp = cv2.Laplacian(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+        soft = cv2.Laplacian(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+        self.assertLess(soft, sharp * 0.01)
+
+
 class GuidePasses(unittest.TestCase):
     def setUp(self):
         import guide
