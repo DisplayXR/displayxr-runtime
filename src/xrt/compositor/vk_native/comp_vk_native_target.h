@@ -121,6 +121,17 @@ uint64_t
 comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target);
 
 /*!
+ * #206 FORWARD horizon of the weave marked just before this call: ns from now
+ * to the vblank it is expected to land on, from the presenting chain's own
+ * frame statistics plus the learned whole-period pipeline offset (#1435).
+ * Windows DXGI bridge chains only; 0 = no trusted grid (and everywhere else),
+ * the caller then keeps @ref comp_vk_native_target_weave_to_scanout_ns.
+ * Call after comp_vk_native_target_weave_mark[_repaint].
+ */
+uint64_t
+comp_vk_native_target_predict_weave_to_scanout_ns(struct comp_vk_native_target *target);
+
+/*!
  * Acquire the next swapchain image for rendering.
  *
  * @param target The target.

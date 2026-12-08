@@ -34,6 +34,17 @@
 // same memset reason as the weave-latency log.
 #include "util/comp_weave_latency_win.h"
 static late_weave_governor g_lw_gov_vk_bridge;
+/*!
+ * The DXGI bridge chain's vblank grid and #206 forward horizon. Every Windows
+ * window-bound session on the tier's own legs presents through a DXGI flip
+ * chain (composed when transparent, plain under DXR_PRESENT_OPAQUE), so the
+ * same log the D3D11 target uses applies: it reads the chain's frame
+ * statistics after each Present, snaps a weave to the first vblank it can
+ * reach and learns the whole-period pipeline offset (#1435). Before this the
+ * bridge handed the display processor no horizon at all and the plug-in ran
+ * its N x interval heuristic (33 ms asked on a 48 ms path).
+ */
+static weave_latency_log g_weave_latency_vk_bridge;
 // Defined later in this file; dcomp_setup consults it at creation so the
 // bridge waitable is never built on devices where VK's own present_wait
 // will pace (nothing should double-pace on NVIDIA).
@@ -2228,6 +2239,13 @@ dcomp_setup(struct comp_vk_native_target *target, HWND hwnd, uint32_t w, uint32_
 	target->dcomp_active = true;
 	// PREMULTIPLIED composition swapchain, unless #833 opaque present.
 	target->alpha_capable = !present_opaque;
+	// A new chain: the join-coverage verdict belonged to the old one. A
+	// composed chain is one composition pass further from glass than a plain
+	// flip; start there, the loop corrects it from realised flips.
+	g_weave_latency_vk_bridge.po_gate_reset();
+	if (!present_opaque) {
+		g_weave_latency_vk_bridge.po_seed(1);
+	}
 
 	U_LOG_W(
 	    "DComp bridge active: %ux%u, %u-deep ring, %s, "
@@ -2262,8 +2280,9 @@ dcomp_present_swap(struct comp_vk_native_target *target)
 				        "without VK_KHR_present_wait",
 				        fs.PresentCount, (long long)fs.SyncQPCTime.QuadPart);
 			} else {
-				U_LOG_W("#870: bridge frame statistics unavailable (0x%08x) — measurement "
-				        "half needs estimation, pacing is unaffected",
+				U_LOG_W("#870: bridge frame statistics not ready on the first present (0x%08x; "
+				        "DISJOINT here is the ordinary first-call answer) — the forward horizon "
+				        "keeps asking every present",
 				        shr);
 			}
 		}
@@ -2272,6 +2291,9 @@ dcomp_present_swap(struct comp_vk_native_target *target)
 		U_LOG_E("DComp bridge: Present failed: 0x%08x", hr);
 		return XRT_ERROR_VULKAN;
 	}
+	// #206 on the bridge: the grid, the headroom and the #1435 join. No
+	// governor: the bridge's pacing keeps its own period source (#912).
+	g_weave_latency_vk_bridge.after_present("vk-bridge", target->dcomp_swapchain, nullptr);
 	if (target->dcomp_dcomp_device != NULL) { target->dcomp_dcomp_device->Commit(); }
 	return XRT_SUCCESS;
 }
@@ -3444,6 +3466,20 @@ comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target)
 }
 
 extern "C" uint64_t
+comp_vk_native_target_predict_weave_to_scanout_ns(struct comp_vk_native_target *target)
+{
+#ifdef XRT_OS_WINDOWS
+	if (target == NULL || !target->dcomp_active) {
+		return 0;
+	}
+	return g_weave_latency_vk_bridge.predict_weave_to_scanout_ns();
+#else
+	(void)target;
+	return 0;
+#endif
+}
+
+extern "C" uint64_t
 comp_vk_native_target_vblank_period_ns(struct comp_vk_native_target *target)
 {
 	if (target == NULL) {
@@ -4284,6 +4320,9 @@ comp_vk_native_target_weave_mark_repaint(struct comp_vk_native_target *target, b
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	target->weave_mark_qpc = (uint64_t)now.QuadPart;
+	if (target->dcomp_active) {
+		g_weave_latency_vk_bridge.mark_weave("vk-bridge", 0, true);
+	}
 	struct wl_harness *wl = wl_get(target);
 	if (wl != nullptr) {
 		wl->pending_weave_qpc = (uint64_t)now.QuadPart;
@@ -4436,6 +4475,9 @@ comp_vk_native_target_weave_mark(struct comp_vk_native_target *target, bool mode
 		}
 	}
 	target->weave_mark_qpc = (uint64_t)now.QuadPart; // always: feeds set_frame_timing
+	if (target->dcomp_active) {
+		g_weave_latency_vk_bridge.mark_weave("vk-bridge", 0);
+	}
 	struct wl_harness *wl = wl_get(target);
 	if (wl != nullptr) {
 		wl->pending_weave_qpc = (uint64_t)now.QuadPart;

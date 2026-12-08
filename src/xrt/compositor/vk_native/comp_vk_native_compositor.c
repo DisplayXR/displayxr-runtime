@@ -9589,7 +9589,12 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 				 * value: loose enough never to clip a real slow frame,
 				 * tight enough to catch a correlation that has gone wrong.
 				 */
-				const uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+				// The forward value where the presenting chain has a vblank
+				// grid (Windows DXGI bridge); the measured residual elsewhere.
+				uint64_t horizon_ns = comp_vk_native_target_predict_weave_to_scanout_ns(c->target);
+				if (horizon_ns == 0) {
+					horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+				}
 				const uint64_t horizon_max_ns = 200 * U_TIME_1MS_IN_NS;
 				if (horizon_ns > horizon_max_ns) {
 					// Lifecycle-rare by construction; never per frame.
