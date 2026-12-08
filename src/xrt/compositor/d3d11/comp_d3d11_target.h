@@ -276,6 +276,16 @@ uint64_t
 comp_d3d11_target_predict_weave_to_scanout_ns(struct comp_d3d11_target *target);
 
 /*!
+ * Weave-on-render (hub): the weave ran earlier, on another device, and its
+ * frame reaches this target's Present only now. Put the horizon that weave was
+ * handed, and the QPC it was measured from, on record for the Present about to
+ * happen, so the #1435 loop scores the weave's real time to scan-out (bridge
+ * transit included). 0 / 0 = nothing on record for this present.
+ */
+void
+comp_d3d11_target_arm_horizon(struct comp_d3d11_target *target, uint64_t horizon_ns, uint64_t base_qpc);
+
+/*!
  * Get target dimensions.
  *
  * @ingroup comp_d3d11

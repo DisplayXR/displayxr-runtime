@@ -1515,6 +1515,14 @@ comp_d3d11_target_predict_weave_to_scanout_ns(struct comp_d3d11_target *target)
 	return g_weave_latency_d3d11.predict_weave_to_scanout_ns();
 }
 
+extern "C" void
+comp_d3d11_target_arm_horizon(struct comp_d3d11_target *target, uint64_t horizon_ns, uint64_t base_qpc)
+{
+	(void)target;
+	g_weave_latency_d3d11.pending_horizon_ns = horizon_ns;
+	g_weave_latency_d3d11.pending_horizon_base_qpc = base_qpc;
+}
+
 extern "C" xrt_result_t
 comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interval)
 {

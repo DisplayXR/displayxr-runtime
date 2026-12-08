@@ -203,6 +203,38 @@ struct comp_hub_d3d11
 	//! `Wait` / `Signal` live here; NULL on a stack without the interface.
 	ID3D11DeviceContext4 *app_ctx4;
 	IDXGIAdapter *app_adapter;
+
+	/*!
+	 * WEAVE-ON-RENDER (experimental, DXR_HUB_WEAVE_ON_RENDER=1, cross-adapter
+	 * xbridge route only). The display processor lives on the RENDER device and
+	 * weaves the deposit there into @ref wor.tex; that window-size woven frame
+	 * is what crosses the bridge, and the output device only copies it to the
+	 * back buffer (composite, HUD, present and the vblank grid stay there).
+	 * For panels whose weave the scanout adapter cannot do in a period.
+	 * Not supported in this mode and silently absent: the 2D-under backdrop,
+	 * the zone wish mask, multi-screen segments, and a re-weave on repaint
+	 * (a repaint replays the last woven frame).
+	 */
+	struct
+	{
+		bool tried;  //!< activation attempted (once per hub)
+		bool active; //!< s->dp is on app_dev
+		ID3D11Texture2D *tex;
+		ID3D11RenderTargetView *rtv;
+		uint32_t w, h;
+		ID3D11Texture2D *crop_tex; //!< content-sized copy when the deposit is larger than its content
+		uint32_t crop_w, crop_h;
+		//! The horizon each woven frame was handed, by bridge seq, for the
+		//! Present that finally shows it (comp_d3d11_target_arm_horizon).
+		struct
+		{
+			uint64_t seq;
+			uint64_t horizon_ns;
+			uint64_t base_qpc;
+		} rec[8];
+		uint64_t weaves;
+		uint64_t skips;
+	} wor;
 	LUID render_luid;
 	//! @}
 
@@ -1371,6 +1403,19 @@ split_release_out(struct comp_hub_d3d11 *s)
 	if (s->app_ctx4 != NULL) {
 		s->app_ctx4->Release();
 		s->app_ctx4 = NULL;
+	}
+	// Weave-on-render: its textures live on the (borrowed) render device.
+	if (s->wor.rtv != NULL) {
+		s->wor.rtv->Release();
+		s->wor.rtv = NULL;
+	}
+	if (s->wor.tex != NULL) {
+		s->wor.tex->Release();
+		s->wor.tex = NULL;
+	}
+	if (s->wor.crop_tex != NULL) {
+		s->wor.crop_tex->Release();
+		s->wor.crop_tex = NULL;
 	}
 	// app_dev / app_ctx / app_adapter are the DEPOSIT's and are borrowed.
 	s->app_dev = NULL;
@@ -3289,7 +3334,7 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (!GetClientRect(s->hwnd, &r) || r.right <= 0 || r.bottom <= 0 || !ClientToScreen(s->hwnd, &origin)) {
 		return;
 	}
-	if (xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
+	if (!s->wor.active && xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
 	                                                        (int32_t)origin.y, (uint32_t)r.right,
 	                                                        (uint32_t)r.bottom, seq)) {
 		s->zone_published = true;
@@ -3628,6 +3673,243 @@ split_overhang_clip(struct comp_hub_d3d11 *s,
 	return true;
 }
 
+/*
+ * ---------------------------------------------------------------------------
+ * Weave-on-render (experimental; see struct comp_hub_d3d11::wor).
+ * ---------------------------------------------------------------------------
+ */
+static bool
+wor_env(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const char *e = getenv("DXR_HUB_WEAVE_ON_RENDER");
+		cached = (e != NULL && e[0] == '1') ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+static void
+wor_release(struct comp_hub_d3d11 *s)
+{
+	if (s->wor.rtv != nullptr) {
+		s->wor.rtv->Release();
+		s->wor.rtv = nullptr;
+	}
+	if (s->wor.tex != nullptr) {
+		s->wor.tex->Release();
+		s->wor.tex = nullptr;
+	}
+	if (s->wor.crop_tex != nullptr) {
+		s->wor.crop_tex->Release();
+		s->wor.crop_tex = nullptr;
+	}
+	s->wor.w = s->wor.h = 0;
+	s->wor.crop_w = s->wor.crop_h = 0;
+}
+
+/*!
+ * Move the session's display processor from the scanout device to the render
+ * device. Once per hub, at the first bridged frame (the deposit's shape is only
+ * known then). On any failure the scanout-device weaver is put back and the
+ * session runs the ordinary split.
+ */
+static void
+wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *handoff)
+{
+	if (s->wor.tried) {
+		return;
+	}
+	s->wor.tried = true;
+	if (!wor_env()) {
+		return;
+	}
+	const char *why = nullptr;
+	if (s->same_adapter) {
+		why = "one adapter";
+	} else if (s->direct.active || s->client_presents || s->xbridge == nullptr) {
+		why = "not the bridge route";
+	} else if (s->stable_atlas) {
+		why = "stable-atlas producer";
+	} else if (handoff->keyed_mutex != nullptr) {
+		why = "keyed-mutex deposit";
+	} else if (s->wire_fmt != (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM) {
+		why = "bridge format is not R8G8B8A8_UNORM";
+	} else if (s->dp_factory_d3d11 == NULL || s->app_dev == nullptr || s->app_ctx == nullptr) {
+		why = "no factory or render device";
+	}
+	if (why != nullptr) {
+		U_LOG_W("D3D11 hub: DXR_HUB_WEAVE_ON_RENDER=1 NOT engaged (%s) - the weave stays on the scanout adapter",
+		        why);
+		return;
+	}
+
+	if (s->mutexes_init) {
+		os_mutex_lock(&s->dp_mutex);
+	}
+	xrt_display_processor_d3d11_destroy(&s->dp);
+	auto factory = (xrt_dp_factory_d3d11_fn_t)s->dp_factory_d3d11;
+	xrt_result_t ret = factory(s->app_dev, s->app_ctx, s->hwnd, &s->dp);
+	bool ok = ret == XRT_SUCCESS && s->dp != NULL;
+	if (ok) {
+		xrt_display_processor_d3d11_set_transparent_background(s->dp, s->transparent_background,
+		                                                       /*client_presents=*/false);
+		xrt_display_processor_d3d11_set_shared_texture_present(s->dp, false);
+		s->wor.active = true;
+	} else {
+		s->dp = NULL;
+		(void)split_make_dp(s); // back to the scanout device
+	}
+	if (s->mutexes_init) {
+		os_mutex_unlock(&s->dp_mutex);
+	}
+	if (ok) {
+		U_LOG_W("D3D11 hub: WEAVE-ON-RENDER engaged - the display processor weaves on the render adapter and "
+		        "the woven frame crosses the bridge (experimental; no backdrop, zone wish, segments or "
+		        "repaint re-weave)");
+	} else {
+		U_LOG_W("D3D11 hub: weave-on-render: the display processor declined the render device (error %d) - "
+		        "weaver restored on the scanout adapter%s",
+		        (int)ret, s->dp != NULL ? "" : " FAILED: this session has no weaver");
+	}
+}
+
+/*!
+ * Weave this frame's deposit on the render device into the woven texture.
+ * @return true with the woven extent, false to skip the frame.
+ */
+static bool
+wor_weave(struct comp_hub_d3d11 *s,
+          const struct comp_hub_d3d11_handoff *handoff,
+          uint32_t cols,
+          uint32_t rows,
+          uint32_t view_w,
+          uint32_t view_h,
+          uint32_t *out_w,
+          uint32_t *out_h)
+{
+	uint32_t w = 0, h = 0;
+	comp_d3d11_target_get_dimensions(s->target, &w, &h);
+	if (w == 0 || h == 0 || s->dp == NULL) {
+		return false;
+	}
+	if (s->wor.tex == nullptr || s->wor.w != w || s->wor.h != h) {
+		if (s->wor.rtv != nullptr) {
+			s->wor.rtv->Release();
+			s->wor.rtv = nullptr;
+		}
+		if (s->wor.tex != nullptr) {
+			s->wor.tex->Release();
+			s->wor.tex = nullptr;
+		}
+		D3D11_TEXTURE2D_DESC d = {};
+		d.Width = w;
+		d.Height = h;
+		d.MipLevels = 1;
+		d.ArraySize = 1;
+		d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d.SampleDesc.Count = 1;
+		d.Usage = D3D11_USAGE_DEFAULT;
+		d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		if (FAILED(s->app_dev->CreateTexture2D(&d, nullptr, &s->wor.tex)) ||
+		    FAILED(s->app_dev->CreateRenderTargetView(s->wor.tex, nullptr, &s->wor.rtv))) {
+			wor_release(s);
+			return false;
+		}
+		s->wor.w = w;
+		s->wor.h = h;
+	}
+
+	// Crop before the DP (ADR-030), on the render device: the deposit is the
+	// worst-case atlas, the DP takes the content box.
+	const uint32_t content_w = cols * view_w;
+	const uint32_t content_h = rows * view_h;
+	ID3D11Texture2D *src = (ID3D11Texture2D *)handoff->texture;
+	D3D11_TEXTURE2D_DESC src_desc = {};
+	src->GetDesc(&src_desc);
+	// A deposit slot is a render target for its producer and need not be
+	// sampleable; one that is not goes through the same content-sized copy.
+	if (content_w != handoff->width || content_h != handoff->height ||
+	    (src_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
+		if (content_w > handoff->width || content_h > handoff->height) {
+			return false;
+		}
+		if (s->wor.crop_tex == nullptr || s->wor.crop_w != content_w || s->wor.crop_h != content_h) {
+			if (s->wor.crop_tex != nullptr) {
+				s->wor.crop_tex->Release();
+				s->wor.crop_tex = nullptr;
+			}
+			D3D11_TEXTURE2D_DESC d = src_desc;
+			d.Width = content_w;
+			d.Height = content_h;
+			d.MipLevels = 1;
+			d.ArraySize = 1;
+			d.Usage = D3D11_USAGE_DEFAULT;
+			d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			d.MiscFlags = 0;
+			d.CPUAccessFlags = 0;
+			if (FAILED(s->app_dev->CreateTexture2D(&d, nullptr, &s->wor.crop_tex))) {
+				s->wor.crop_tex = nullptr;
+				return false;
+			}
+			s->wor.crop_w = content_w;
+			s->wor.crop_h = content_h;
+		}
+		const D3D11_BOX box = {0, 0, 0, content_w, content_h, 1};
+		s->app_ctx->CopySubresourceRegion(s->wor.crop_tex, 0, 0, 0, 0, src, 0, &box);
+		src = s->wor.crop_tex;
+	}
+	ID3D11ShaderResourceView *srv = nullptr;
+	if (FAILED(s->app_dev->CreateShaderResourceView(src, nullptr, &srv)) || srv == nullptr) {
+		return false;
+	}
+
+	// The horizon: this weave's distance to the first vblank it can reach on
+	// the scanout chain, plus whatever whole periods the #1435 loop has learned
+	// (which, in this mode, include the bridge transit: see the arm at Present).
+	LARGE_INTEGER q;
+	QueryPerformanceCounter(&q);
+	const uint64_t horizon_ns = comp_d3d11_target_predict_weave_to_scanout_ns(s->target);
+	// The retrospective residual is measured from the output-side copy, not
+	// from this weave, so it is not a horizon for it: 0 = unknown.
+	xrt_display_processor_d3d11_set_frame_timing(s->dp, 0, comp_d3d11_target_get_display_period_ns(s->target));
+	xrt_display_processor_d3d11_set_predicted_scanout(s->dp, horizon_ns);
+	const uint64_t seq = s->seq + 1; // the seq the submit below takes
+	s->wor.rec[seq % 8].seq = seq;
+	s->wor.rec[seq % 8].horizon_ns = horizon_ns;
+	s->wor.rec[seq % 8].base_qpc = (uint64_t)q.QuadPart;
+
+	struct xrt_rect cv = {};
+	if (s->mutexes_init) {
+		os_mutex_lock(&s->seg_mutex);
+		cv = s->last_canvas;
+		os_mutex_unlock(&s->seg_mutex);
+	}
+	if (cv.extent.w <= 0 || cv.extent.h <= 0) {
+		cv.offset.w = 0;
+		cv.offset.h = 0;
+		cv.extent.w = (int32_t)w;
+		cv.extent.h = (int32_t)h;
+	}
+
+	const float clear[4] = {0.0f, 0.0f, 0.0f, s->transparent_background ? 0.0f : 1.0f};
+	s->app_ctx->ClearRenderTargetView(s->wor.rtv, clear);
+	s->app_ctx->OMSetRenderTargets(1, &s->wor.rtv, nullptr);
+	D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+	s->app_ctx->RSSetViewports(1, &vp);
+	xrt_display_processor_d3d11_process_atlas(s->dp, s->app_ctx, srv, view_w, view_h, cols, rows,
+	                                          (uint32_t)split_dp_view_format(srv), w, h, cv.offset.w, cv.offset.h,
+	                                          (uint32_t)cv.extent.w, (uint32_t)cv.extent.h);
+	ID3D11RenderTargetView *none = nullptr;
+	s->app_ctx->OMSetRenderTargets(1, &none, nullptr);
+	srv->Release();
+
+	s->wor.weaves++;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}
+
 extern "C" void
 comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
                             const struct comp_hub_d3d11_handoff *handoff,
@@ -3667,11 +3949,12 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		s->app_ctx4->Wait((ID3D11Fence *)handoff->fence, handoff->fence_value);
 	}
 
-	const uint32_t content_w = cols * view_w;
-	const uint32_t content_h = rows * view_h;
+	uint32_t content_w = cols * view_w;
+	uint32_t content_h = rows * view_h;
 	if (content_w == 0 || content_h == 0) {
 		return;
 	}
+	void *submit_tex = handoff->texture;
 
 	// ADR-061 arm 2: this atlas is the one the DP will weave. Copied on the
 	// producer's device, the one that can be on the service's adapter; the copy
@@ -3707,6 +3990,29 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 			tf.keyed_mutex = handoff->keyed_mutex;
 		}
 		xbridge_share_tap_commit(s->share_tap, &tf);
+	}
+
+	/*
+	 * Weave-on-render: weave HERE, on the render device, and let the woven
+	 * window-size frame be what the bridge carries: from this point the frame
+	 * is a 1x1 "atlas" of the target's size.
+	 */
+	if (!s->direct.active) {
+		wor_try_activate(s, handoff);
+	}
+	if (s->wor.active) {
+		uint32_t ww = 0, wh = 0;
+		if (!wor_weave(s, handoff, cols, rows, view_w, view_h, &ww, &wh)) {
+			s->wor.skips++;
+			return;
+		}
+		cols = 1;
+		rows = 1;
+		view_w = ww;
+		view_h = wh;
+		content_w = ww;
+		content_h = wh;
+		submit_tex = s->wor.tex;
 	}
 
 	/*
@@ -3815,7 +4121,7 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 	// #1575: staged right before the submit it belongs to (a skipped frame
 	// above must not leave it armed; the bridge disarms it in the submit).
 	comp_xbridge_stage_tile_clip(s->xbridge, clipped ? &clip : nullptr);
-	comp_xbridge_submit(s->xbridge, s->seq, s->layout_gen, handoff->texture, box_w, box_h);
+	comp_xbridge_submit(s->xbridge, s->seq, s->layout_gen, submit_tex, box_w, box_h);
 	if (clipped) {
 		s->clip_frames++;
 	}
@@ -5469,7 +5775,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * (Amendment 2) may swap s->dp, and everything below feeds s->dp.
 	 */
 	struct comp_seg_rect seg_window = {0, 0, 0, 0};
-	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, &seg_window);
+	const bool seg_split = !s->wor.active && split_segments_update(s, tgt_w, tgt_h, &seg_window);
 
 	// Late-weave pacing + the weave-latency harness mark, on the scanout
 	// adapter where the present now happens.
@@ -5506,15 +5812,29 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * shiver is unchanged. Kept because the inconsistency is real on its own
 	 * terms: two arms told the same DP different things about the same panel.
 	 */
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
-	                                             comp_d3d11_target_get_display_period_ns(s->target));
+	if (!s->wor.active) {
+		xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
+		                                             comp_d3d11_target_get_display_period_ns(s->target));
 
-	// #206: and the FORWARD-computed horizon for THIS weave, from the
-	// vsync-locked vblank grid — exact per weave, no estimator lag under
-	// variable cadence. 0 = no trusted grid; the DP then keeps the
-	// retrospective value above.
-	xrt_display_processor_d3d11_set_predicted_scanout(
-	    s->dp, comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+		// #206: and the FORWARD-computed horizon for THIS weave, from the
+		// vsync-locked vblank grid — exact per weave, no estimator lag under
+		// variable cadence. 0 = no trusted grid; the DP then keeps the
+		// retrospective value above.
+		xrt_display_processor_d3d11_set_predicted_scanout(
+		    s->dp, comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+	} else {
+		// Weave-on-render: the weave ran at submit, on the render device. Put
+		// the horizon IT was handed on record for this Present, so the loop
+		// scores that weave's real time to scan-out. A repaint replays a frame
+		// already scored: nothing on record.
+		uint64_t wseq = 0, hz = 0, base = 0;
+		if (!is_repaint && comp_xbridge_slot_seq(s->xbridge, slot, &wseq) && s->wor.rec[wseq % 8].seq == wseq) {
+			hz = s->wor.rec[wseq % 8].horizon_ns;
+			base = s->wor.rec[wseq % 8].base_qpc;
+			s->wor.rec[wseq % 8].seq = 0; // consumed
+		}
+		comp_d3d11_target_arm_horizon(s->target, hz, base);
+	}
 
 	comp_d3d11_target_bind(s->target);
 
@@ -5529,7 +5849,9 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * that filled this slot produced no 2D-under layers, and the display
 	 * processor falls back to the captured desktop alone.
 	 */
-	split_set_backdrop(s, slot);
+	if (!s->wor.active) {
+		split_set_backdrop(s, slot);
+	}
 
 	struct xrt_rect cv = {};
 	if (canvas != nullptr) {
@@ -5642,10 +5964,27 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 				s->out_ctx->ClearRenderTargetView(rtv, clear);
 			}
 		}
-		xrt_display_processor_d3d11_process_atlas(s->dp, s->out_ctx, atlas_srv, weave_view_w, weave_view_h,
-		                                          weave_cols, weave_rows, (uint32_t)split_dp_view_format(atlas_srv),
-		                                          tgt_w, tgt_h, cv.offset.w, cv.offset.h, (uint32_t)cv.extent.w,
-		                                          (uint32_t)cv.extent.h);
+		if (s->wor.active) {
+			// Weave-on-render: the slot IS the woven frame. Copy the part
+			// that fits the back buffer (a resize in flight leaves them a
+			// frame apart) and leave the rest as the acquire left it.
+			ID3D11Resource *src_res = nullptr;
+			atlas_srv->GetResource(&src_res);
+			auto *bb = static_cast<ID3D11Texture2D *>(comp_d3d11_target_get_back_buffer(s->target));
+			if (src_res != nullptr && bb != nullptr) {
+				const D3D11_BOX box = {0, 0, 0, slot_cw < tgt_w ? slot_cw : tgt_w,
+				                       slot_ch < tgt_h ? slot_ch : tgt_h, 1};
+				s->out_ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, src_res, 0, &box);
+			}
+			if (src_res != nullptr) {
+				src_res->Release();
+			}
+		} else {
+			xrt_display_processor_d3d11_process_atlas(
+			    s->dp, s->out_ctx, atlas_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
+			    (uint32_t)split_dp_view_format(atlas_srv), tgt_w, tgt_h, cv.offset.w, cv.offset.h,
+			    (uint32_t)cv.extent.w, (uint32_t)cv.extent.h);
+		}
 	}
 	// #2342 P2c: an armed capture's DP input (the slot's content box).
 	split_capture_dp_input(s, is_repaint, atlas_srv, cap_w, cap_h);
