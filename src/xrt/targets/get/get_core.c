@@ -21,7 +21,7 @@
 
 #define RUNTIME_VERSION_PATH "HKLM\\SOFTWARE\\DisplayXR\\Runtime\\Version"
 //! Linux: the runtime's own .deb (scripts/package_deb_linux.sh).
-#define RUNTIME_VERSION_DPKG DXR_DPKG_SOURCE "displayxr-runtime"
+#define RUNTIME_VERSION_DPKG DXR_DPKG_SOURCE DXR_RUNTIME_DEB_PACKAGE
 #define RUNTIME_ABI_KEY "HKLM\\SOFTWARE\\DisplayXR\\Runtime\\Abi"
 //! The runtime version the Abi values were written by. They count only while it is the installed one.
 #define RUNTIME_ABI_STAMP RUNTIME_ABI_KEY "\\RuntimeVersion"
@@ -574,7 +574,11 @@ dxr_dpkg_status_version(const char *status, size_t len, const char *package, cha
 		const size_t n = (size_t)(le - p);
 		// A blank line (or the end) closes a stanza.
 		if (n == 0 || (n == 1 && p[0] == '\r')) {
-			if (strcmp(pkg, package) == 0 && strcmp(st, "install ok installed") == 0 && ver[0] != '\0') {
+			// `<want> ok installed`: installed whatever the selection says
+			// (install, hold, deinstall: still on the machine until removed).
+			const size_t sl = strlen(st), tl = strlen(" ok installed");
+			const bool installed = sl > tl && strcmp(st + sl - tl, " ok installed") == 0;
+			if (strcmp(pkg, package) == 0 && installed && ver[0] != '\0') {
 				const char *colon = strchr(ver, ':');
 				const char *bare = colon != NULL ? colon + 1 : ver; // the epoch is not part of A.B.C
 				copy(out, out_size, bare);
@@ -629,6 +633,47 @@ static bool
 safe_file_name(const char *f)
 {
 	return f != NULL && f[0] != '\0' && strpbrk(f, "/\\:") == NULL && strcmp(f, "..") != 0 && strcmp(f, ".") != 0;
+}
+
+int
+dxr_deb_asset_rules(const cJSON *item, const cJSON *asset, const char *file_package, char *reason, size_t reason_size)
+{
+	reason[0] = '\0';
+	const char *file = jstr(asset, "file");
+	const size_t fl = file != NULL ? strlen(file) : 0;
+	if (fl <= 4 || strcmp(file + fl - 4, ".deb") != 0) {
+		(void)snprintf(reason, reason_size, "a deb asset's file must end in .deb (\"%s\")", file ? file : "");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *inst = jobj(asset, "installed");
+	const char *ik = jstr(inst, "kind"), *pkg = jstr(inst, "package");
+	if (ik == NULL || strcmp(ik, "dpkg") != 0 || !dxr_deb_package_ok(pkg)) {
+		copy(reason, reason_size, "a deb asset needs installed: {kind: dpkg, package: <Debian package name>}");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *un = jobj(asset, "uninstall");
+	if (un != NULL) {
+		const char *uk = jstr(un, "kind"), *un_name = jstr(un, "name");
+		if (uk == NULL || strcmp(uk, "package") != 0 || un_name == NULL || strcmp(un_name, pkg) != 0) {
+			(void)snprintf(reason, reason_size,
+			               "its uninstall rule does not remove the package it installs (\"%s\")", pkg);
+			return DXR_GET_VERIFY;
+		}
+	}
+	// The runtime is never installed or replaced through an item that is not
+	// the runtime: a package name must not get around that rule.
+	const char *cls = dxr_item_class(item);
+	if (strcmp(pkg, DXR_RUNTIME_DEB_PACKAGE) == 0 && (cls == NULL || strcmp(cls, "runtime") != 0)) {
+		(void)snprintf(reason, reason_size, "item \"%s\" (class %s) names the runtime's own package %s",
+		               dxr_item_id(item) ? dxr_item_id(item) : "?", cls ? cls : "?", pkg);
+		return DXR_GET_VERIFY;
+	}
+	if (file_package != NULL && strcmp(file_package, pkg) != 0) {
+		(void)snprintf(reason, reason_size, "the downloaded package is \"%s\", not the catalog's \"%s\"",
+		               file_package, pkg);
+		return DXR_GET_VERIFY;
+	}
+	return DXR_GET_OK;
 }
 
 //! Exactly 8 lowercase hex digits.
@@ -762,6 +807,10 @@ dxr_asset_check(const struct dxr_catalog *c,
 		return DXR_GET_NOT_FETCHABLE;
 	}
 	if (!dxr_platform_is_windows()) {
+		const int pr = dxr_deb_asset_rules(item, asset, NULL, reason, reason_size);
+		if (pr != DXR_GET_OK) {
+			return pr;
+		}
 		// A detached Ed25519 signature, by a key delegated to this item's publisher.
 		uint8_t pub[32];
 		char kid[9];
@@ -2590,7 +2639,10 @@ dxr_package_uninstall_command(const cJSON *asset, char *out, size_t out_size)
 	out[0] = '\0';
 	const cJSON *un = jobj(asset, "uninstall");
 	const char *kind = jstr(un, "kind"), *name = jstr(un, "name");
-	if (kind == NULL || strcmp(kind, "package") != 0 || !dxr_deb_package_ok(name)) {
+	const char *installed = jstr(jobj(asset, "installed"), "package");
+	// It removes exactly the package the asset installs (dxr_deb_asset_rules).
+	if (kind == NULL || strcmp(kind, "package") != 0 || !dxr_deb_package_ok(name) || installed == NULL ||
+	    strcmp(installed, name) != 0) {
 		return false;
 	}
 	(void)snprintf(out, out_size, APT_REMOVE "%s", name);

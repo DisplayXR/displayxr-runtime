@@ -13,6 +13,7 @@
  */
 
 #include "get.h"
+#include "get_store_posix.h"
 
 #include <curl/curl.h>
 
@@ -287,13 +288,13 @@ file_write_easy(char *data, size_t size, size_t nmemb, void *ud)
 		if (code == 200) {
 			d->have = 0;
 			d->written = 0;
-			d->f = fopen(d->path, "wb");
+			d->f = dxr_posix_open_write(d->path, false); // never through a symbolic link
 		} else if (code == 206) {
 			if (d->range_start >= 0 && (uint64_t)d->range_start != d->have) {
 				d->restart = true;
 				return 0;
 			}
-			d->f = fopen(d->path, "ab");
+			d->f = dxr_posix_open_write(d->path, true);
 		} else {
 			return size * nmemb; // an error page: read and dropped, the status decides
 		}
@@ -328,7 +329,7 @@ copy_file_url(const char *url, const char *path, uint64_t expect_size)
 		dxr_log("  cannot read %s\n", url);
 		return false;
 	}
-	FILE *out = fopen(path, "wb");
+	FILE *out = dxr_posix_open_write(path, false);
 	if (out == NULL) {
 		fclose(in);
 		return false;

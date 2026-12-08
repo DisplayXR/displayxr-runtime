@@ -36,6 +36,7 @@
 #define STATE_PARENT "/var/lib/displayxr"
 
 #define APT_GET "/usr/bin/apt-get"
+#define DPKG_DEB "/usr/bin/dpkg-deb"
 
 //! How long apt-get is waited for. Still running after this: reported as failed, not killed.
 #define CHILD_WAIT_MS (60u * 60u * 1000u)
@@ -158,6 +159,16 @@ dxr_os_out_dir(const char *utf8, char *out, size_t cap)
 		return false;
 	}
 	if (mkdir(out, 0755) != 0 && errno != EEXIST) {
+		return false;
+	}
+	// As root, write only where nobody else can plant a file or a link under
+	// the name dxr-get is about to use (the .part and the finished file are
+	// opened without following links as well, get_http_curl.c).
+	if (geteuid() == 0 && !dxr_posix_dir_root_only(out)) {
+		dxr_log(
+		    "--out %s: as root dxr-get writes only into a directory owned by root that nobody else can "
+		    "write (and that is not a symbolic link)\n",
+		    out);
 		return false;
 	}
 	struct stat st;
@@ -371,7 +382,20 @@ dxr_os_verify_signature(const struct dxr_catalog *c,
 		dxr_log("%s: %s -- refusing\n", name, why);
 		return DXR_GET_VERIFY;
 	}
-	dxr_log("%s: verified (sha256 ok, Ed25519 %s)\n", name, why);
+	char signed_by[256];
+	(void)snprintf(signed_by, sizeof(signed_by), "%s", why);
+	// The package the file itself declares, read before any installer runs:
+	// it must be the one the catalog says the asset installs (and removes).
+	char file_pkg[128];
+	if (!dxr_posix_deb_package(DPKG_DEB, path, file_pkg, sizeof(file_pkg))) {
+		dxr_log("%s: the downloaded file's Package field cannot be read (%s -f) -- refusing\n", name, DPKG_DEB);
+		return DXR_GET_VERIFY;
+	}
+	if (dxr_deb_asset_rules(item, asset, file_pkg, why, sizeof(why)) != DXR_GET_OK) {
+		dxr_log("%s: %s -- refusing\n", name, why);
+		return DXR_GET_VERIFY;
+	}
+	dxr_log("%s: verified (sha256 ok, Ed25519 %s, package %s)\n", name, signed_by, file_pkg);
 	return DXR_GET_OK;
 }
 

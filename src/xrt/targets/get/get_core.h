@@ -261,6 +261,21 @@ dxr_installed_version(const struct dxr_env *env, const cJSON *item, char *out, s
 bool
 dxr_version_read(const struct dxr_env *env, const char *source, char *out, size_t out_size);
 
+//! The runtime's own Debian package (scripts/package_deb_linux.sh).
+#define DXR_RUNTIME_DEB_PACKAGE "displayxr-runtime"
+
+/*!
+ * The rules a `deb` asset obeys before anything is downloaded, and, with
+ * @p file_package (the `Package:` field of the downloaded file; NULL before
+ * the download), after: its `file` ends in `.deb`; `installed` is
+ * `{kind: dpkg, package}`; an `uninstall` rule removes that same package; the
+ * package is not the runtime's own (`displayxr-runtime`) unless the item is
+ * the runtime; and the downloaded file is that package. DXR_GET_OK or
+ * DXR_GET_VERIFY with the reason.
+ */
+int
+dxr_deb_asset_rules(const cJSON *item, const cJSON *asset, const char *file_package, char *reason, size_t reason_size);
+
 //! A Debian package name (policy 5.6.1): `[a-z0-9][a-z0-9+.-]+`, at most 100 characters.
 bool
 dxr_deb_package_ok(const char *name);
@@ -268,8 +283,8 @@ dxr_deb_package_ok(const char *name);
 /*!
  * The version of @p package in the text of a dpkg status database
  * (`/var/lib/dpkg/status`), when a stanza for it says `Status: install ok
- * installed`. The epoch (`1:`) is dropped, the Debian revision kept
- * (dxr_vercmp stops at '-'). false when it is not installed.
+ * installed` (or any other selection with `ok installed`: `hold`, `deinstall`). The epoch (`1:`) is dropped, the Debian
+ * revision kept (dxr_vercmp stops at '-'). false when it is not installed.
  */
 bool
 dxr_dpkg_status_version(const char *status, size_t len, const char *package, char *out, size_t out_size);

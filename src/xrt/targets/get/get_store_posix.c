@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 //! The most this store reads of one file: a receipt is a few hundred bytes.
@@ -210,4 +213,116 @@ dxr_posix_pkg_version(const char *status_path, const char *package, char *out, s
 	const bool ok = dxr_dpkg_status_version(text, len, package, out, out_size);
 	free(text);
 	return ok;
+}
+
+FILE *
+dxr_posix_open_write(const char *path, bool append)
+{
+	int fd;
+	if (append) {
+		fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+	} else {
+		(void)unlink(path); // removes a symbolic link itself, never what it points at
+		fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	}
+	if (fd < 0) {
+		return NULL;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return NULL;
+	}
+	FILE *f = fdopen(fd, append ? "ab" : "wb");
+	if (f == NULL) {
+		close(fd);
+	}
+	return f;
+}
+
+bool
+dxr_posix_dir_root_only(const char *path)
+{
+	struct stat st;
+	return path != NULL && lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 &&
+	       (st.st_mode & 022) == 0;
+}
+
+bool
+dxr_posix_deb_package(const char *dpkg_deb, const char *path, char *out, size_t out_size)
+{
+	out[0] = '\0';
+	int fds[2];
+	if (pipe(fds) != 0) {
+		return false;
+	}
+	(void)fflush(NULL);
+	const pid_t pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return false;
+	}
+	if (pid == 0) {
+		const int null_fd = open("/dev/null", O_RDWR);
+		if (null_fd >= 0) {
+			(void)dup2(null_fd, STDIN_FILENO);
+			(void)dup2(null_fd, STDERR_FILENO);
+			close(null_fd);
+		}
+		(void)dup2(fds[1], STDOUT_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		char *const argv[] = {(char *)dpkg_deb, (char *)"-f", (char *)path, (char *)"Package", NULL};
+		char *const envp[] = {(char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin", (char *)"LANG=C", NULL};
+		execve(dpkg_deb, argv, envp);
+		_exit(127);
+	}
+	close(fds[1]);
+	(void)fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+	char buf[256];
+	size_t len = 0;
+	int status = 0;
+	bool done = false;
+	for (int waited = 0; waited < 60000; waited += 10) {
+		for (;;) {
+			const ssize_t n = read(fds[0], buf + len, sizeof(buf) - 1 - len);
+			if (n <= 0) {
+				break;
+			}
+			len += (size_t)n;
+			if (len >= sizeof(buf) - 1) {
+				break;
+			}
+		}
+		const pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == pid) {
+			done = true;
+			ssize_t n;
+			while (len < sizeof(buf) - 1 && (n = read(fds[0], buf + len, sizeof(buf) - 1 - len)) > 0) {
+				len += (size_t)n;
+			}
+			break;
+		}
+		struct timespec nap = {0, 10 * 1000 * 1000};
+		(void)nanosleep(&nap, NULL);
+	}
+	close(fds[0]);
+	if (!done) {
+		(void)kill(pid, SIGKILL);
+		(void)waitpid(pid, &status, 0);
+		return false;
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		return false;
+	}
+	buf[len] = '\0';
+	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
+		buf[--len] = '\0';
+	}
+	if (!dxr_deb_package_ok(buf)) {
+		return false;
+	}
+	(void)snprintf(out, out_size, "%s", buf);
+	return true;
 }

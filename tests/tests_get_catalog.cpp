@@ -2750,3 +2750,75 @@ TEST_CASE("linux: file_exists takes the path shape of its own platform", "[get][
 	cJSON_Delete(win);
 	cJSON_Delete(dots);
 }
+
+TEST_CASE("linux: a deb asset's package rules (name tie, runtime, .deb)", "[get][linux][trust]")
+{
+	LinuxPlatform lp;
+	TestKey k(1);
+	char why[256];
+	auto check = [&](const std::string &body, const char *file_pkg = nullptr) {
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		return dxr_deb_asset_rules(it, dxr_item_asset(it), file_pkg, why, sizeof(why));
+	};
+	auto with = [&](const std::string &from, const std::string &to) {
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const size_t at = body.find(from);
+		REQUIRE(at != std::string::npos);
+		return body.replace(at, from.size(), to);
+	};
+	const std::string base = linux_catalog(k.signer(), "", k.id.c_str());
+	CHECK(check(base) == DXR_GET_OK);
+	CHECK(check(base, "displayxr-model-builder") == DXR_GET_OK);
+
+	// The downloaded file must be the package the catalog names.
+	CHECK(check(base, "displayxr-something-else") == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("not the catalog's") != std::string::npos);
+
+	// uninstall removes exactly what installed installs.
+	CHECK(check(with(R"("name": "displayxr-model-builder")", R"("name": "libc6")")) == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("does not remove the package it installs") != std::string::npos);
+
+	// The runtime's own package, under an item that is not the runtime.
+	const std::string rt = with(R"("package": "displayxr-model-builder")", R"("package": "displayxr-runtime")");
+	std::string rt2 = rt;
+	const std::string mb_name = R"("name": "displayxr-model-builder")";
+	rt2.replace(rt2.find(mb_name), mb_name.size(), R"("name": "displayxr-runtime")");
+	CHECK(check(rt2) == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("runtime's own package") != std::string::npos);
+	{
+		Cat cat(rt2.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, dxr_item_asset(it), nullptr, why, sizeof(why)) == DXR_GET_VERIFY);
+		char cmd[128];
+		CHECK(dxr_package_uninstall_command(dxr_item_asset(it), cmd, sizeof(cmd))); // the name tie holds here
+	}
+
+	// file must end in .deb.
+	CHECK(check(with("displayxr-model-builder_1.2.0_amd64.deb\",", "displayxr-model-builder_1.2.0_amd64.tar\",")) ==
+	      DXR_GET_VERIFY);
+	CHECK(std::string(why).find("must end in .deb") != std::string::npos);
+
+	// The recorded uninstall command is not derived from a rule that removes another package.
+	{
+		Cat cat(with(R"("name": "displayxr-model-builder")", R"("name": "libc6")").c_str());
+		char cmd[128];
+		CHECK_FALSE(dxr_package_uninstall_command(linux_asset(cat), cmd, sizeof(cmd)));
+	}
+}
+
+TEST_CASE("linux: dpkg `hold ok installed` is installed", "[get][linux]")
+{
+	const char *status =
+	    "Package: held\nStatus: hold ok installed\nVersion: 4.5.6\n\n"
+	    "Package: going\nStatus: deinstall ok installed\nVersion: 1.0\n\n"
+	    "Package: half\nStatus: install ok half-installed\nVersion: 2.0\n\n"
+	    "Package: gone\nStatus: deinstall ok config-files\nVersion: 3.0\n";
+	char v[64];
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "held", v, sizeof(v)));
+	CHECK(std::string(v) == "4.5.6");
+	CHECK(dxr_dpkg_status_version(status, strlen(status), "going", v, sizeof(v)));
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "half", v, sizeof(v)));
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "gone", v, sizeof(v)));
+}
