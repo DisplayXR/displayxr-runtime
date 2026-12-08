@@ -1527,6 +1527,13 @@ comp_d3d11_target_arm_horizon(struct comp_d3d11_target *target, uint64_t horizon
 	g_weave_latency_d3d11.pending_horizon_base_qpc = base_qpc;
 }
 
+extern "C" void
+comp_d3d11_target_seed_horizon_offset(struct comp_d3d11_target *target, int periods)
+{
+	(void)target;
+	g_weave_latency_d3d11.po_seed(periods);
+}
+
 extern "C" xrt_result_t
 comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interval)
 {

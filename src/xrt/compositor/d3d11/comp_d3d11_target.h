@@ -286,6 +286,16 @@ void
 comp_d3d11_target_arm_horizon(struct comp_d3d11_target *target, uint64_t horizon_ns, uint64_t base_qpc);
 
 /*!
+ * Start the forward horizon's whole-period offset at @p periods for a route
+ * whose depth is known when it is set up (weave-on-render: the bridge transit
+ * sits between the weave and this target's Present). A starting point only;
+ * the #1435 loop corrects it from realised flips. No-op once the loop has made
+ * a change of its own.
+ */
+void
+comp_d3d11_target_seed_horizon_offset(struct comp_d3d11_target *target, int periods);
+
+/*!
  * Get target dimensions.
  *
  * @ingroup comp_d3d11

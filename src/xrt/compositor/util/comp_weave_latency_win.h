@@ -464,7 +464,9 @@ struct weave_latency_log
 	void
 	po_seed(int k)
 	{
-		if (k <= 0 || po_applied != 0 || po_changes != 0) {
+		// A larger seed may replace a smaller one (a route known to be deeper
+		// than its chain: weave-on-render), never a value the loop chose.
+		if (k <= 0 || po_applied >= k || po_changes != 0) {
 			return;
 		}
 		po_applied = k > 4 ? 4 : k;

@@ -1890,6 +1890,8 @@ split_direct_forced_off(void);
 static bool
 split_direct_forced_on(void);
 static bool
+hub_pick_inflight_env(void);
+static bool
 split_wire_direct(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *handoff);
 static void
 split_submit_direct(struct comp_hub_d3d11 *s,
@@ -3987,6 +3989,10 @@ wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *
 		                                                       /*client_presents=*/false);
 		xrt_display_processor_d3d11_set_shared_texture_present(s->dp, false);
 		s->wor.active = true;
+		// Measured (Vulkan cube, 3840x2160): the woven frame flips at the first
+		// vblank after the weave + 2 periods, + 1 when the hub weaves the
+		// in-flight slot. Start there instead of climbing a period per 17 s.
+		comp_d3d11_target_seed_horizon_offset(s->target, hub_pick_inflight_env() ? 1 : 2);
 		// The lazy-transparency decision belongs to THIS display processor.
 		s->lazy_tried = false;
 		s->lazy = {};
@@ -5878,6 +5884,21 @@ split_direct_demote_for_planes(struct comp_hub_d3d11 *s)
 	split_direct_to_xbridge(s, COMP_HUB_INGRESS_REASON_PLANES);
 }
 
+static bool
+hub_pick_inflight_env(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("DXR_HUB_PICK_INFLIGHT");
+		v = (e != nullptr && e[0] == '1') ? 1 : 0;
+		if (v == 1) {
+			U_LOG_W("D3D11 hub: DXR_HUB_PICK_INFLIGHT=1 - the weave takes the slot of the frame just "
+			        "submitted and waits GPU-side for its transit");
+		}
+	}
+	return v == 1;
+}
+
 extern "C" bool
 comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
@@ -5927,16 +5948,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		 * under weave-on-render so are the eyes it was woven for. The price is
 		 * the GPU-side wait for the transit inside this frame.
 		 */
-		static int pick_inflight = -1;
-		if (pick_inflight < 0) {
-			const char *e = getenv("DXR_HUB_PICK_INFLIGHT");
-			pick_inflight = (e != nullptr && e[0] == '1') ? 1 : 0;
-			if (pick_inflight == 1) {
-				U_LOG_W("D3D11 hub: DXR_HUB_PICK_INFLIGHT=1 - the weave takes the slot of the frame just "
-				        "submitted and waits GPU-side for its transit");
-			}
-		}
-		if (pick_inflight == 1) {
+		if (hub_pick_inflight_env()) {
 			slot = comp_xbridge_pick_inflight_slot(s->xbridge, want_gen);
 			if (slot >= 0) {
 				s->inflight_weaves++;
