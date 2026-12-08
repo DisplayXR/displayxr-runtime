@@ -3733,8 +3733,9 @@ wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *
 		why = "stable-atlas producer";
 	} else if (handoff->keyed_mutex != nullptr) {
 		why = "keyed-mutex deposit";
-	} else if (s->wire_fmt != (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM) {
-		why = "bridge format is not R8G8B8A8_UNORM";
+	} else if (s->wire_fmt != (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM &&
+	           s->wire_fmt != (uint32_t)DXGI_FORMAT_B8G8R8A8_UNORM) {
+		why = "bridge format is neither R8G8B8A8_UNORM nor B8G8R8A8_UNORM";
 	} else if (s->dp_factory_d3d11 == NULL || s->app_dev == nullptr || s->app_ctx == nullptr) {
 		why = "no factory or render device";
 	}
@@ -3807,7 +3808,10 @@ wor_weave(struct comp_hub_d3d11 *s,
 		d.Height = h;
 		d.MipLevels = 1;
 		d.ArraySize = 1;
-		d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		// The bridge's own format (its copies are format-checked); the output
+		// side samples the slot into the back buffer, so the channel order
+		// need not match the swapchain's.
+		d.Format = (DXGI_FORMAT)s->wire_fmt;
 		d.SampleDesc.Count = 1;
 		d.Usage = D3D11_USAGE_DEFAULT;
 		d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -5965,19 +5969,16 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 			}
 		}
 		if (s->wor.active) {
-			// Weave-on-render: the slot IS the woven frame. Copy the part
-			// that fits the back buffer (a resize in flight leaves them a
-			// frame apart) and leave the rest as the acquire left it.
-			ID3D11Resource *src_res = nullptr;
-			atlas_srv->GetResource(&src_res);
-			auto *bb = static_cast<ID3D11Texture2D *>(comp_d3d11_target_get_back_buffer(s->target));
-			if (src_res != nullptr && bb != nullptr) {
-				const D3D11_BOX box = {0, 0, 0, slot_cw < tgt_w ? slot_cw : tgt_w,
-				                       slot_ch < tgt_h ? slot_ch : tgt_h, 1};
-				s->out_ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, src_res, 0, &box);
-			}
-			if (src_res != nullptr) {
-				src_res->Release();
+			// Weave-on-render: the slot IS the woven frame. Draw the part
+			// that fits the back buffer 1:1 (a resize in flight leaves them
+			// a frame apart); a sampled draw, because the ring's channel
+			// order (BGRA on some stacks) need not be the swapchain's.
+			const uint32_t cw = slot_cw < tgt_w ? slot_cw : tgt_w;
+			const uint32_t ch = slot_ch < tgt_h ? slot_ch : tgt_h;
+			if (split_ensure_outcomp(s)) {
+				(void)comp_d3d11_outcomp_blit_rect(s->outcomp, atlas_srv, 0, 0, cw, ch,
+				                                   comp_d3d11_target_get_rtv(s->target), 0, 0, cw, ch);
+				comp_d3d11_target_bind(s->target);
 			}
 		} else {
 			xrt_display_processor_d3d11_process_atlas(
