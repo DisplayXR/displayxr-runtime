@@ -1471,15 +1471,16 @@ acceptance_message(struct change *ch, const char *label)
 	const cJSON *q;
 	cJSON_ArrayForEach(q, cJSON_GetObjectItemCaseSensitive(ch->doc, "prerequisites"))
 	{
-		const char *name = jstr(q, "name"), *url = jstr(q, "terms_url"), *sha = jstr(q, "terms_sha256");
+		const char *name = jstr(q, "name"), *url = jstr(q, "terms_url");
 		if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(q, "needs_acceptance")) || name == NULL ||
 		    n >= sizeof(ch->msg)) {
 			continue;
 		}
 		n += (size_t)snprintf(ch->msg + n, sizeof(ch->msg) - n,
-		                      ". %s requires accepting %s's licence (%s); read it, then run this at a terminal "
-		                      "and type 'I agree', or add --accept-license \"%s=%s\"",
-		                      name, name, url != NULL ? url : "-", name, sha != NULL ? sha : "<sha256>");
+		                      ". %s requires accepting %s's licence (%s); run this at a terminal to read it "
+		                      "and type 'I agree', or read it with dxr-get terms \"%s\", which then prints "
+		                      "the --accept-license value for exactly that text",
+		                      name, name, url != NULL ? url : "-", name);
 	}
 	if (n < sizeof(ch->msg) && strstr(ch->msg, "requires accepting") == NULL) {
 		(void)snprintf(ch->msg + n, sizeof(ch->msg) - n, ": %s", cli_catalog_exit_message(44));

@@ -2862,8 +2862,9 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 			if (q->needs_acceptance) {
 				(void)fprintf(out,
 				              "%s requires accepting %s's licence: %s\n"
-				              "  Read it, then accept it with --accept-license \"%s=%s\"\n",
-				              q->name, q->name, q->terms_url, q->name, q->terms_sha256);
+				              "  Read it with: dxr-get terms \"%s\" (it prints the text, then the\n"
+				              "  --accept-license value that accepts exactly that text)\n",
+				              q->name, q->name, q->terms_url, q->name);
 			} else {
 				(void)fprintf(out, "%s: its licence is accepted (%s)\n", q->name, q->terms_url);
 			}
