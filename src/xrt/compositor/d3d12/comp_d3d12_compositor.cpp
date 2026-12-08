@@ -9673,6 +9673,21 @@ comp_d3d12_compositor_get_eye_positions_at(struct xrt_compositor *xc,
 	    out_eye_pos->valid) {
 		return true;
 	}
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	// Hub reroute: the DP is the hub's D3D11 one, so the target-time ask goes
+	// there (as the D3D11 and GL tiers do); before, this route only ever got
+	// the vendor's "latest".
+	if (!has && c->reroute.active && c->reroute.split != NULL &&
+	    comp_hub_d3d11_has_eye_positions_at(c->reroute.split)) {
+		if (comp_hub_d3d11_get_eye_positions_at(c->reroute.split, target_ns, out_eye_pos) &&
+		    out_eye_pos->valid) {
+			return true;
+		}
+		if (u_eye_history_get_clamped(&c->eye_hist, target_ns, out_eye_pos) != U_EYE_HISTORY_RESULT_EMPTY) {
+			return out_eye_pos->valid;
+		}
+	}
+#endif
 	if (has && u_eye_history_get_clamped(&c->eye_hist, target_ns, out_eye_pos) != U_EYE_HISTORY_RESULT_EMPTY) {
 		return out_eye_pos->valid;
 	}

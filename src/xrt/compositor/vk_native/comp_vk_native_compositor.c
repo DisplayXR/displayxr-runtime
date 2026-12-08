@@ -4284,6 +4284,12 @@ vk_dp_eyes_at(struct comp_vk_native_compositor *c, int64_t target_ns, struct xrt
 		has = xrt_display_processor_vk_has_eye_positions_at(vdp);
 		ok = has && xrt_display_processor_vk_get_eye_positions_at(vdp, target_ns, out_eye_pos);
 		os_mutex_unlock(&c->dp_swap_mutex);
+	} else {
+		// Hub route: the DP is the hub's D3D11 one, so the target-time ask goes
+		// there (as the GL tier does). Without this the app's eyes on this
+		// route were always the vendor's "latest", never the display time.
+		has = comp_hub_d3d11_has_eye_positions_at(c->split);
+		ok = has && comp_hub_d3d11_get_eye_positions_at(c->split, target_ns, out_eye_pos);
 	}
 #else
 	struct xrt_display_processor_vk *vdp = (struct xrt_display_processor_vk *)c->display_processor;
