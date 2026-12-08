@@ -1450,12 +1450,14 @@ struct multi_compositor
 		 * conversion stream with a submit + host wait of its own, which kept the
 		 * present-owner waiting past its frame. Every submit, and teardown, joins
 		 * it first (weave_lift_join), so _begin never sees a frame still in
-		 * flight. lift_job is guarded by lift_oth's mutex.
+		 * flight. lift_job and the stats are guarded by lift_oth's mutex.
 		 * @{
 		 */
 		struct os_thread_helper lift_oth;
 		bool lift_oth_initialized;
 		bool lift_job; //!< a completion is queued or running on lift_oth
+		int64_t lift_async_ns_sum, lift_async_ns_max, lift_join_ns_sum;
+		uint32_t lift_async_n;
 		//! @}
 
 		//! #2207: file-trigger capture (input / atlas / woven PNGs) —
