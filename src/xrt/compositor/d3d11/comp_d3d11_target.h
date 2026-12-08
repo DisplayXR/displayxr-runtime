@@ -296,6 +296,14 @@ void
 comp_d3d11_target_seed_horizon_offset(struct comp_d3d11_target *target, int periods);
 
 /*!
+ * Tell the late-weave governor that this chain presents frames woven upstream
+ * (hub weave-on-render), so it holds its depth instead of answering a starved
+ * producer with queue depth. See late_weave_governor::upstream_weave.
+ */
+void
+comp_d3d11_target_set_upstream_weave(struct comp_d3d11_target *target, bool upstream);
+
+/*!
  * Get target dimensions.
  *
  * @ingroup comp_d3d11

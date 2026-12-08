@@ -1169,6 +1169,15 @@ struct late_weave_governor
 {
 	int base = -1;         // DXR_LATE_WEAVE_MAX_LATENCY, probed once (1..MAX)
 	int auto_backoff = -1; // DXR_LATE_WEAVE_AUTOBACKOFF, default 1
+	/*!
+	 * The chain presents a frame woven elsewhere (hub weave-on-render): its
+	 * own work is one blit, so a starved interval means the producer had no
+	 * frame, and a deeper queue adds latency without adding frames. Measured
+	 * (Model Viewer, 3840x2160, dGPU at 83 C): depth went 1 -> 2 -> 3 while
+	 * the frame count fell to 120 per 3 s. Hold the initial depth.
+	 */
+	bool upstream_weave = false;
+	bool upstream_logged = false;
 	//! #1339: last repaint present (QPC), stamped by the target's repaint mark.
 	//! While repaints are flowing the governor holds the initialised depth and
 	//! walks any escalation back: the extra queue levels a saturated app earns
@@ -1603,7 +1612,15 @@ struct late_weave_governor
 			        "saturation signal here (#1339)",
 			        u_app_partition_divisor(), effective);
 		}
-		if (paced || base != 1 || auto_backoff != 1 || period_ns <= 0.0 || interval_ema_ns <= 0.0) {
+		if (upstream_weave && !upstream_logged) {
+			upstream_logged = true;
+			U_LOG_W("Late-weave: the weave runs upstream of this chain (weave-on-render) -- governor held "
+			        "at max latency %d; this chain only copies a finished frame, so a slow interval is "
+			        "the producer's and queue depth here cannot absorb it",
+			        effective);
+		}
+		if (paced || upstream_weave || base != 1 || auto_backoff != 1 || period_ns <= 0.0 ||
+		    interval_ema_ns <= 0.0) {
 			return 0;
 		}
 		// #1339: repaints flowing (one in the last second) -> hold at base
