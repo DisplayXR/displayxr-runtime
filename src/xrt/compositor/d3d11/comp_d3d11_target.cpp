@@ -807,6 +807,8 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 			const int lat = g_lw_gov_d3d11.base_latency();
 			// #2564: a fresh chain owes no tokens and has no presentation mode yet.
 			g_lw_gov_d3d11.upstream_weave = false; // per chain; the hub sets it at weave-on-render
+			g_lw_stage2_d3d11.upstream_weave = false;
+			g_lw_stage2_d3d11.upstream_logged = false;
 			g_lw_gov_d3d11.upstream_logged = false;
 			g_lw_ledger_d3d11.reset();
 			g_lw_stage2_d3d11.reset();
@@ -1534,6 +1536,7 @@ comp_d3d11_target_set_upstream_weave(struct comp_d3d11_target *target, bool upst
 {
 	(void)target;
 	g_lw_gov_d3d11.upstream_weave = upstream;
+	g_lw_stage2_d3d11.upstream_weave = upstream;
 }
 
 extern "C" void

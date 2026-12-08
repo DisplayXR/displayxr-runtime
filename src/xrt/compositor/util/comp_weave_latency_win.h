@@ -1071,6 +1071,8 @@ struct late_weave_stage2_gate
 	uint32_t direct_streak = 0;
 	UINT last_pc = 0;
 	uint32_t unknown_probes = 0; //!< probes with no usable answer (diagnostic)
+	bool upstream_weave = false; //!< set by the target; survives reset()
+	bool upstream_logged = false;
 	uint64_t held_log_qpc = 0;   //!< COMPOSED-held diagnostic, see allowed()
 	uint32_t held_probes = 0, held_not_direct = 0, held_same_pc = 0;
 	bool unknown_logged = false;
@@ -1106,6 +1108,23 @@ struct late_weave_stage2_gate
 		const int ov = override_mode();
 		if (ov != 2) {
 			return ov == 1;
+		}
+		if (upstream_weave) {
+			// The chain presents a frame woven upstream (hub weave-on-render)
+			// and, with the in-flight pick, runs its blit late in the period:
+			// only the scan-out wait keeps that Present on the right side of
+			// the vblank. Measured, Model Viewer 3840x2160: wait on 17-24
+			// slipped frames a minute, wait off 260-510, from the same cool
+			// start. The presentation-mode probe below cannot be trusted to
+			// decide it: after a full-screen resize it reads COMPOSED on every
+			// frame of a chain PresentMon shows flipping independently.
+			if (!upstream_logged) {
+				upstream_logged = true;
+				U_LOG_W("Late-weave (%s): weave runs upstream of this chain -- stage-2 scanout wait held ON "
+				        "whatever the presentation-mode probe says (DXR_LATE_WEAVE_SCANOUT_WAIT=0 turns it off)",
+				        site);
+			}
+			return true;
 		}
 		if (sc == nullptr) {
 			return false;
