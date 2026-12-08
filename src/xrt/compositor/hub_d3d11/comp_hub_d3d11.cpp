@@ -3988,6 +3988,12 @@ wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *
 		xrt_display_processor_d3d11_set_transparent_background(s->dp, s->transparent_background,
 		                                                       /*client_presents=*/false);
 		xrt_display_processor_d3d11_set_shared_texture_present(s->dp, false);
+		// The session's display-mode wish went to the DP this one replaces. A
+		// weaver that never hears it stays in its 2D-start tracking policy:
+		// it weaves for a nominal viewer and reports no tracked eyes, so the
+		// app renders without look-around (measured: untracked for a whole
+		// 45 s run with a face tracked).
+		(void)xrt_display_processor_d3d11_request_display_mode(s->dp, s->mode_3d && !split_primary_gate_2d(s));
 		s->wor.active = true;
 		// Measured (Vulkan cube, 3840x2160): the woven frame flips at the first
 		// vblank after the weave + 2 periods, + 1 when the hub weaves the
