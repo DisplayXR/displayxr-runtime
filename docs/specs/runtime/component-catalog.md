@@ -233,7 +233,7 @@ every component class, on several platforms.
 | `url`, `support_url` | no | `https` |
 | `signers.<platform>` | no | the signing identities **delegated to this publisher** on that platform. An asset's signature is accepted only if it matches one of its own publisher's signers for the asset's platform. A publisher with no signers for a platform can list link-outs only on it: every fetchable asset is signed |
 | signer `kind: authenticode` | | `subject_cn` = the leaf certificate's subject (its simple display name), compared exactly, as schema 1 does. Pinning the subject organisation or the issuer as well is a possible later tightening, not part of schema 2: it resists a look-alike certificate better, and makes a publisher's renewal or change of authority break installs until the registry is updated |
-| signer `kind: ed25519` | | for platforms with no OS signer check (Linux; macOS later): `{ "kind": "ed25519", "key_id", "public_key" }`, the **full** public key (base64 of its 32 raw bytes). `key_id` = the first 8 hex digits of sha256(raw public key) and is only a **label** for picking the entry: `dxr-get` and the generator recompute it from `public_key` and refuse an entry whose label is not its key's. The list may hold two keys at once (a rotation): an asset names the one that signed it. First-party Linux assets are signed with **one** key held by the signing provider ([release-signing.md, "Linux: detached signatures"](release-signing.md)), never a publishing repo's and never the catalog key; a third party has its own key through its own publisher entry. Landed with ADR-064 step 5 (Linux); the first-party list is **empty** until that key exists, so no Linux asset is listed yet |
+| signer `kind: ed25519` | | for platforms with no OS signer check (Linux; macOS later): `{ "kind": "ed25519", "key_id", "public_key" }`, the **full** public key (base64 of its 32 raw bytes). `key_id` = the first 8 hex digits of sha256(raw public key) and is only a **label** for picking the entry: `dxr-get` and the generator recompute it from `public_key` and refuse an entry whose label is not its key's. The list may hold two keys at once (a rotation): an asset names the one that signed it. First-party Linux assets are signed with **one** key held by the signing provider ([release-signing.md, "Linux: detached signatures"](release-signing.md)), never a publishing repo's and never the catalog key; a third party has its own key through its own publisher entry. Landed with ADR-064 step 5 (Linux). The first-party list holds that one key, `ab667d39` (`SIGNERS_LINUX` in the generator) |
 
 ### Item
 
@@ -295,7 +295,7 @@ not checked and the client says so.
 | `sha256` | yes | 64 lowercase hex, of the file |
 | `urls` | yes | non-empty, `https` only, tried in order. Publisher-hosted. A URL under `api.github.com` is fetched with `Accept: application/octet-stream` |
 | `signature` | yes, unless `listing` | `{ "kind": "authenticode", "signer": "<CN>" }` (Windows) or `{ "kind": "ed25519", "key_id": "…" }` (Linux). The named signer must be one of the publisher's `signers` for this platform; the registry and the generator's `verify` both check it. **Required on every asset that is not `listing`**: there is no unsigned, hash-pinned-only form. An `ed25519` asset has its signature published **next to it, on the same release**: `<asset>.sig`, one line of standard padded base64 of the 64-byte Ed25519 signature over the asset's exact bytes, then LF (the encoding of `stable.json.sig`). `dxr-get` fetches it from each of the asset's `urls` plus `.sig` (an `api.github.com` URL has none and is skipped). The asset's `sha256` still binds which bytes are installed: the hash **and** the signature are both checked, so one validly signed file cannot stand in for another. A sidecar such as `<asset>.sig.json` is not read |
-| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement: the Windows engine runs `exe`, the Linux engine `deb` (`apt-get install` of the verified local file, so dependencies resolve from the system's repositories; `args` is not used). There is no "run this script" kind |
+| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement: the Windows engine runs `exe`, the Linux engine `deb` (`apt-get install` of the verified local file, so dependencies resolve from the system's repositories; `args` is not used). A `deb` asset's `file` ends in `.deb`, its `uninstall.name` equals its `installed.package`, and that package is not the runtime's own (`displayxr-runtime`) unless the item is the runtime: the engine and `validate_v2` both refuse otherwise, and before any installer runs the engine also reads the downloaded file's own `Package:` (`dpkg-deb -f`) and refuses a file that is another package (exit 21). There is no "run this script" kind |
 | `installer.args` | no | arguments for the silent install. Fixed strings: no placeholders, no shell |
 | `installer.scope` | yes | `machine` or `user` |
 | `installer.elevation` | yes | `required` or `none`. A client that is not elevated relaunches itself elevated for `required` |
@@ -802,7 +802,22 @@ The consequence: **a Linux asset is listed only once the signing provider has si
 release made while the provider is unreachable has no `.sig`, and stays out of the catalog's
 Linux assets until it is signed and the catalog is generated again. `SIGNERS_LINUX` holds the
 one production key (`ab667d39`; its private half is the signing provider's secret and exists
-nowhere else, release-signing.md "Linux: detached signatures"); `scripts/sign_asset.py` is
+nowhere else, release-signing.md "Linux: detached signatures"), and the model builder's
+`model-builder-v1.2.0` release carries its `.sig`, so the model builder **is** listed with a
+`linux-x86_64` asset and the first-party publisher with that `linux-x86_64` signer.
+
+**Publishing.** Schema 2 is published: the repository variable `DXR_PUBLISH_CATALOG_V2` is
+`true`, and `publish-catalog.yml` runs on every push to `main` that touches the generator. A
+merge that changes what the generator emits therefore publishes it. Two side effects of Linux
+assets on every publish run:
+
+- the run **downloads each listed `.deb`** (the model builder's is about 250 MB) to check its
+  size, sha256 and detached signature before it lists it;
+- a `.deb` or `.sig` that cannot be downloaded in that run (or a signature that does not
+  verify) **drops that Linux asset from that run's catalog, with a warning only**: the run
+  succeeds, the item keeps its Windows asset, and the next run lists it again.
+
+`scripts/sign_asset.py` is
 the reference signer and verifier the provider step can call, and what the tests use with
 throwaway keys. `gen_catalog.py verify --assets DIR` checks every Linux asset found in `DIR`
 (with its `.sig`) as `dxr-get` does: size, sha256, and the signature under the key the asset

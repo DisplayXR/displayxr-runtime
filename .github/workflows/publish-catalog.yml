@@ -32,10 +32,14 @@ name: Publish component catalog
 #
 # Windows runner: the Authenticode check is Get-AuthenticodeSignature.
 #
-# Schema 2 (ADR-064, catalog/v2/stable.json) is OFF by default. It is generated,
-# signed with the same key and published next to schema 1 only when the
-# repository variable DXR_PUBLISH_CATALOG_V2 is "true", or a manual run ticks
-# `publish_v2`. Merging this file therefore publishes nothing new.
+# Schema 2 (ADR-064, catalog/v2/stable.json) is generated, signed with the same
+# key and published next to schema 1 when the repository variable
+# DXR_PUBLISH_CATALOG_V2 is "true" (it IS set: schema 2 is published on every
+# run), or when a manual run ticks `publish_v2`. Without the variable it is off.
+# So a merge that changes scripts/gen_catalog.py publishes what that generator
+# now emits, Linux assets included (ADR-064 step 5: every run downloads each
+# listed .deb to check its detached signature; a .deb or .sig that cannot be
+# fetched drops that Linux asset from the run, with a warning, nothing else).
 #
 # Schema 1 never depends on schema 2:
 #   - schema 2 is derived in the SAME generator run (same serial, same assets),
