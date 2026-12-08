@@ -30,6 +30,7 @@
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 #include "util/u_tiling.h"
+#include "util/comp_lazy_transparency.h"
 #include "util/u_image_capture.h"
 
 #include "os/os_time.h"
@@ -241,7 +242,7 @@ struct comp_hub_d3d11
 	 * process_atlas alone (timestamp queries on the scanout device around
 	 * the weave on the bridge route), logged every 5 s. Diagnostic only.
 	 */
-	struct
+	struct hub_gt
 	{
 		int enabled; //!< 0 unprobed, 1 on, 2 off
 		ID3D11Query *dis[4];
@@ -254,7 +255,18 @@ struct comp_hub_d3d11
 		uint32_t n, disjoint;
 		uint64_t last_log_ns;
 		uint32_t w, h;
-	} gt;
+	} gt, gtp; //!< gt = the DP's process_atlas, gtp = the lazy-transparency probe
+
+	/*!
+	 * Lazy transparency (xrt_display_processor_d3d11::set_transparency_active):
+	 * a transparency-capable session's display processor is told when the
+	 * content actually carries alpha < 1. The probe runs on the atlas this
+	 * device is about to weave (comp_d3d11_outcomp_alpha_probe_*), once per
+	 * app frame, on the bridge route. Not engaged ⟹ the DP's transparency
+	 * stays active all session, as before.
+	 */
+	struct comp_lazy_transparency lazy;
+	bool lazy_tried;
 	LUID render_luid;
 	//! @}
 
@@ -1412,20 +1424,22 @@ split_release_out(struct comp_hub_d3d11 *s)
 		s->out_factory->Release();
 		s->out_factory = NULL;
 	}
-	for (int i = 0; i < 4; i++) {
-		if (s->gt.dis[i] != NULL) {
-			s->gt.dis[i]->Release();
-			s->gt.dis[i] = NULL;
+	for (struct comp_hub_d3d11::hub_gt *t : {&s->gt, &s->gtp}) {
+		for (int i = 0; i < 4; i++) {
+			if (t->dis[i] != NULL) {
+				t->dis[i]->Release();
+				t->dis[i] = NULL;
+			}
+			if (t->t0[i] != NULL) {
+				t->t0[i]->Release();
+				t->t0[i] = NULL;
+			}
+			if (t->t1[i] != NULL) {
+				t->t1[i]->Release();
+				t->t1[i] = NULL;
+			}
+			t->pending[i] = false;
 		}
-		if (s->gt.t0[i] != NULL) {
-			s->gt.t0[i]->Release();
-			s->gt.t0[i] = NULL;
-		}
-		if (s->gt.t1[i] != NULL) {
-			s->gt.t1[i]->Release();
-			s->gt.t1[i] = NULL;
-		}
-		s->gt.pending[i] = false;
 	}
 	if (s->out_ctx != NULL) {
 		s->out_ctx->Release();
@@ -3713,100 +3727,154 @@ split_overhang_clip(struct comp_hub_d3d11 *s,
  * DXR_HUB_WEAVE_GPU_TIMING (see struct comp_hub_d3d11::gt).
  */
 static void
-gt_poll(struct comp_hub_d3d11 *s)
+gt_poll(struct comp_hub_d3d11 *s, struct comp_hub_d3d11::hub_gt *t, const char *what)
 {
 	for (int i = 0; i < 4; i++) {
-		if (!s->gt.pending[i]) {
+		if (!t->pending[i]) {
 			continue;
 		}
 		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
 		UINT64 a = 0, b = 0;
-		if (s->out_ctx->GetData(s->gt.dis[i], &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
-		    s->out_ctx->GetData(s->gt.t0[i], &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
-		    s->out_ctx->GetData(s->gt.t1[i], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+		if (s->out_ctx->GetData(t->dis[i], &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+		    s->out_ctx->GetData(t->t0[i], &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+		    s->out_ctx->GetData(t->t1[i], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
 			continue;
 		}
-		s->gt.pending[i] = false;
+		t->pending[i] = false;
 		if (dj.Disjoint || dj.Frequency == 0 || b < a) {
-			s->gt.disjoint++;
+			t->disjoint++;
 			continue;
 		}
 		const double ms = (double)(b - a) * 1000.0 / (double)dj.Frequency;
-		s->gt.sum_ms += ms;
-		if (ms > s->gt.max_ms) {
-			s->gt.max_ms = ms;
+		t->sum_ms += ms;
+		if (ms > t->max_ms) {
+			t->max_ms = ms;
 		}
-		s->gt.n++;
+		t->n++;
 	}
 	const uint64_t now = os_monotonic_get_ns();
-	if (s->gt.last_log_ns == 0) {
-		s->gt.last_log_ns = now;
+	if (t->last_log_ns == 0) {
+		t->last_log_ns = now;
 	}
-	if (now - s->gt.last_log_ns >= 5000000000ULL) {
-		if (s->gt.n > 0 || s->gt.disjoint > 0) {
-			U_LOG_W("[hub weave GPU] process_atlas on the scanout device: avg %.2f ms, max %.2f ms over %u "
+	if (now - t->last_log_ns >= 5000000000ULL) {
+		if (t->n > 0 || t->disjoint > 0) {
+			U_LOG_W("[hub weave GPU] %s on the scanout device: avg %.2f ms, max %.2f ms over %u "
 			        "weaves (%u disjoint), target %ux%u",
-			        s->gt.n ? s->gt.sum_ms / (double)s->gt.n : 0.0, s->gt.max_ms, s->gt.n, s->gt.disjoint,
-			        s->gt.w, s->gt.h);
+			        what, t->n ? t->sum_ms / (double)t->n : 0.0, t->max_ms, t->n, t->disjoint,
+			        t->w, t->h);
 		}
-		s->gt.sum_ms = 0.0;
-		s->gt.max_ms = 0.0;
-		s->gt.n = 0;
-		s->gt.disjoint = 0;
-		s->gt.last_log_ns = now;
+		t->sum_ms = 0.0;
+		t->max_ms = 0.0;
+		t->n = 0;
+		t->disjoint = 0;
+		t->last_log_ns = now;
 	}
 }
 
 static void
-gt_begin(struct comp_hub_d3d11 *s, uint32_t w, uint32_t h)
+gt_begin(struct comp_hub_d3d11 *s, struct comp_hub_d3d11::hub_gt *t, const char *what, uint32_t w, uint32_t h)
 {
-	s->gt.open = -1;
-	if (s->gt.enabled == 0) {
+	t->open = -1;
+	if (t->enabled == 0) {
 		const char *e = getenv("DXR_HUB_WEAVE_GPU_TIMING");
-		s->gt.enabled = (e != NULL && e[0] == '1') ? 1 : 2;
-		if (s->gt.enabled == 1) {
+		t->enabled = (e != NULL && e[0] == '1') ? 1 : 2;
+		if (t->enabled == 1) {
 			D3D11_QUERY_DESC qd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
 			D3D11_QUERY_DESC qt = {D3D11_QUERY_TIMESTAMP, 0};
 			for (int i = 0; i < 4; i++) {
-				if (FAILED(s->out_dev->CreateQuery(&qd, &s->gt.dis[i])) ||
-				    FAILED(s->out_dev->CreateQuery(&qt, &s->gt.t0[i])) ||
-				    FAILED(s->out_dev->CreateQuery(&qt, &s->gt.t1[i]))) {
-					s->gt.enabled = 2;
+				if (FAILED(s->out_dev->CreateQuery(&qd, &t->dis[i])) ||
+				    FAILED(s->out_dev->CreateQuery(&qt, &t->t0[i])) ||
+				    FAILED(s->out_dev->CreateQuery(&qt, &t->t1[i]))) {
+					t->enabled = 2;
 					break;
 				}
 			}
-			U_LOG_W("DXR_HUB_WEAVE_GPU_TIMING=1: %s", s->gt.enabled == 1
+			U_LOG_W("DXR_HUB_WEAVE_GPU_TIMING=1 (%s): %s", what, t->enabled == 1
 			                                              ? "timing the hub's weave pass on the GPU, one line per 5 s"
 			                                              : "timestamp queries unavailable on the scanout device");
 		}
 	}
-	if (s->gt.enabled != 1) {
+	if (t->enabled != 1) {
 		return;
 	}
-	gt_poll(s);
-	const int i = (int)(s->gt.head % 4);
-	if (s->gt.pending[i]) {
+	gt_poll(s, t, what);
+	const int i = (int)(t->head % 4);
+	if (t->pending[i]) {
 		return; // not read back yet: skip this weave rather than reuse the query
 	}
-	s->gt.w = w;
-	s->gt.h = h;
-	s->out_ctx->Begin(s->gt.dis[i]);
-	s->out_ctx->End(s->gt.t0[i]);
-	s->gt.open = i;
+	t->w = w;
+	t->h = h;
+	s->out_ctx->Begin(t->dis[i]);
+	s->out_ctx->End(t->t0[i]);
+	t->open = i;
 }
 
 static void
-gt_end(struct comp_hub_d3d11 *s)
+gt_end(struct comp_hub_d3d11 *s, struct comp_hub_d3d11::hub_gt *t)
 {
-	const int i = s->gt.open;
+	const int i = t->open;
 	if (i < 0) {
 		return;
 	}
-	s->out_ctx->End(s->gt.t1[i]);
-	s->out_ctx->End(s->gt.dis[i]);
-	s->gt.pending[i] = true;
-	s->gt.head++;
-	s->gt.open = -1;
+	s->out_ctx->End(t->t1[i]);
+	s->out_ctx->End(t->dis[i]);
+	t->pending[i] = true;
+	t->head++;
+	t->open = -1;
+}
+
+/*
+ * Lazy transparency (see struct comp_hub_d3d11::lazy). Once per APP frame on
+ * the bridge route, before the display processor is handed the atlas: consume
+ * the oldest finished probe verdict, forward a transition to the DP, then
+ * probe this frame's atlas. The verdict lags a frame, so the first see-through
+ * frame after an idle stretch is woven with the DP still idle.
+ */
+static void
+lazy_transparency_frame(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *atlas_srv, uint32_t content_w, uint32_t content_h)
+{
+	if (!s->lazy_tried) {
+		s->lazy_tried = true;
+		const char *e = getenv("DXR_LAZY_TRANSPARENCY");
+		const bool off = e != nullptr && e[0] == '0';
+		if (!s->transparent_background || s->client_presents) {
+			// nothing to idle, or the caller owns the present (the gate is its alpha)
+		} else if (off) {
+			U_LOG_W("lazy transparency (D3D11 hub): disabled (DXR_LAZY_TRANSPARENCY=0) - transparency "
+			        "stays active for the whole session");
+		} else if (!xrt_display_processor_d3d11_supports_transparency_active(s->dp)) {
+			U_LOG_W("lazy transparency (D3D11 hub): display processor has no set_transparency_active "
+			        "slot - transparency stays active for the whole session");
+		} else if (split_ensure_outcomp(s)) {
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, false);
+			comp_lazy_transparency_engage(&s->lazy, 0);
+			U_LOG_W("lazy transparency (D3D11 hub): engaged - the DP idles its transparency work until "
+			        "a frame carries alpha < 1, and again after %u consecutive opaque frames",
+			        s->lazy.idle_after);
+		}
+	}
+	if (!s->lazy.engaged || s->outcomp == nullptr) {
+		return;
+	}
+	uint64_t blocks = 0;
+	if (comp_d3d11_outcomp_alpha_probe_read(s->outcomp, &blocks)) {
+		const enum comp_lazy_transparency_transition t = comp_lazy_transparency_update(&s->lazy, blocks != 0);
+		if (t != COMP_LAZY_TRANSPARENCY_NONE) {
+			const bool active = (t == COMP_LAZY_TRANSPARENCY_TO_ACTIVE);
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, active);
+			// A see-through toggle, debounced: lifecycle-rare.
+			if (active) {
+				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1",
+				        (unsigned long long)blocks);
+			} else {
+				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames",
+				        s->lazy.idle_after);
+			}
+		}
+	}
+	gt_begin(s, &s->gtp, "alpha probe", content_w, content_h);
+	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
+	gt_end(s, &s->gtp);
 }
 
 /*
@@ -5952,6 +6020,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * shiver is unchanged. Kept because the inconsistency is real on its own
 	 * terms: two arms told the same DP different things about the same panel.
 	 */
+	// Lazy transparency: an app frame's atlas, before the DP sees it. A
+	// repaint replays a frame and must not advance the debounce.
+	if (!is_repaint && !s->wor.active && !seg_split) {
+		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch);
+	}
+
 	if (!s->wor.active) {
 		xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
 		                                             comp_d3d11_target_get_display_period_ns(s->target));
@@ -6117,12 +6191,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 				comp_d3d11_target_bind(s->target);
 			}
 		} else {
-			gt_begin(s, tgt_w, tgt_h);
+			gt_begin(s, &s->gt, "process_atlas", tgt_w, tgt_h);
 			xrt_display_processor_d3d11_process_atlas(
 			    s->dp, s->out_ctx, atlas_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
 			    (uint32_t)split_dp_view_format(atlas_srv), tgt_w, tgt_h, cv.offset.w, cv.offset.h,
 			    (uint32_t)cv.extent.w, (uint32_t)cv.extent.h);
-			gt_end(s);
+			gt_end(s, &s->gt);
 		}
 	}
 	// #2342 P2c: an armed capture's DP input (the slot's content box).
