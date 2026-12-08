@@ -2111,6 +2111,7 @@ struct AppXrSession {
     // XR_DXR_atlas_capture (W6 of #396): runtime-owned 'I'-key atlas capture.
     bool hasAtlasCaptureExt = false;
     bool hasViewRigExt = false;  // XR_DXR_view_rig (#396 W7)
+    uint32_t viewRigSpecVersion = 0; // spec 6: XrViewRigFollowDXR (DXR_VIEW_RIG_FOLLOW=1)
     bool hasCursorDepthExt = false; // XR_DXR_cursor_depth (ADR-046)
     uint32_t cursorDepthSpecVersion = 0;
     bool hasLayerDepthExt = false;  // XR_KHR_composition_layer_depth
@@ -2179,8 +2180,10 @@ static bool InitializeOpenXR(AppXrSession &app)
             app.hasLocal3DZoneExt = true;
         if (strcmp(e.extensionName, XR_DXR_MCP_TOOLS_EXTENSION_NAME) == 0)
             g_hasMcpToolsExt = true;
-        if (strcmp(e.extensionName, XR_DXR_VIEW_RIG_EXTENSION_NAME) == 0)
+        if (strcmp(e.extensionName, XR_DXR_VIEW_RIG_EXTENSION_NAME) == 0) {
             app.hasViewRigExt = true;
+            app.viewRigSpecVersion = e.extensionVersion;
+        }
         if (strcmp(e.extensionName, XR_DXR_CURSOR_DEPTH_EXTENSION_NAME) == 0) {
             app.hasCursorDepthExt = true;
             app.cursorDepthSpecVersion = e.extensionVersion;
@@ -3981,6 +3984,26 @@ int main(int argc, char **argv)
             viewState.next = &viewRigRaw;
         }
 
+        // XR_DXR_view_rig spec 6 (ADR-034 Amendment 9) dev switch:
+        // DXR_VIEW_RIG_FOLLOW=1 asks the runtime to move this rig with its
+        // navigation (fly camera / a navigating input provider, e.g. net_input
+        // NAVIGATION=1 + scripts/net_input_feeder.py --nav). Off by default.
+        // =0 sets no bit but logs the same view-pose line, as the control.
+        static const char *followEnv = getenv("DXR_VIEW_RIG_FOLLOW");
+        static const bool followNav = followEnv != nullptr && followEnv[0] == '1';
+        XrViewRigFollowDXR rigFollow = {XR_TYPE_VIEW_RIG_FOLLOW_DXR};
+        if (useRig && followNav && app.viewRigSpecVersion >= 6) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LOG_INFO("DXR_VIEW_RIG_FOLLOW=1: the view rig follows navigation (XR_DXR_view_rig v%u)",
+                         app.viewRigSpecVersion);
+            }
+            rigFollow.flags = XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR;
+            rigFollow.next = locateInfo.next;
+            locateInfo.next = &rigFollow;
+        }
+
         // XR_DXR_cursor_depth (ADR-046): pointer UV, the footprint hit test
         // against the previous locate's views (a frame late, which the
         // runtime's filter absorbs), and the hint / draw-request / state
@@ -4079,6 +4102,20 @@ int main(int argc, char **argv)
         if (useRig && viewRigRaw.canvasSizeMeters.height > 0.0f) {
             g_input.canvasWidthM = viewRigRaw.canvasSizeMeters.width;
             g_input.canvasHeightM = viewRigRaw.canvasSizeMeters.height;
+        }
+
+        // Spec 6 dev switch: show the follow in the log - the view pose the
+        // runtime returned against the pose this app declared (~1 Hz).
+        if (useRig && followEnv != nullptr && viewCount > 0) {
+            static int followLogCounter = 0;
+            if (followLogCounter++ % 60 == 0) {
+                const XrPosef &v = views[0].pose;
+                LOG_INFO("view-rig FOLLOW=%d: declared pos=(%.3f,%.3f,%.3f) -> view[0] pos=(%.3f,%.3f,%.3f) "
+                         "ori=(%.3f,%.3f,%.3f,%.3f)",
+                         rigFollow.flags != 0 ? 1 : 0, rigPose.position.x, rigPose.position.y, rigPose.position.z, v.position.x,
+                         v.position.y, v.position.z, v.orientation.x, v.orientation.y, v.orientation.z,
+                         v.orientation.w);
+            }
         }
 
         // XR_DXR_view_rig raw-channel verification (#396 W7): one-shot proof

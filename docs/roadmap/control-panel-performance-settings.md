@@ -617,6 +617,13 @@ setting, never `getenv`): `displayxr-cli input …` surfaces both.
 |---|---|---|---|---|---|---|
 | `InputProviders\Policy\EmulatedControllers` (POSIX: the per-user `emulated_controllers` file) | `targets/common/target_input_plugin_loader.c` (`target_input_plugin_get_emulated_controllers`, the shared loader's `target_component_read_policy_dword`); consumed by `target_builder_qwerty_input.c` at system build and by `target_input_plugin_reread_policy` live | registry DWORD, HKCU over HKLM 64-bit under `InputProviders\Policy\Lock`; POSIX first-byte file | absent = 1 | Both | 2 | ADR-054 N7 (#2143): `0` withholds the qwerty emulated controller **pair** — no qwerty left/right device, no hand-role floor, the hands sit at -1 (`XR_NULL_PATH`) whenever no provider holds them; the qwerty head (look-around) stays. Live in the service as a withdrawal / re-admission of a pair that exists (the policy watch covers the root); a pair not created at start, or a box with no provider resident, applies at the next start. Orthogonal to `Input\ForceQwerty` (skip the providers); both = no hand devices, one WARN. `displayxr-cli input emulated on\|off [--machine]`; `input list` / `selftest --json` → `emulated_controllers: {value, source}`. The CTS prep (`run_cts.ps1`) asserts it is absent or 1 and never writes it. A Dashboard toggle is N3e's (`ComponentSection`) |
 
+Runtime-policy **settings** of the input class (persisted, managed in `u_setting.c`; the
+environment still wins):
+
+| Var | Read site | Mechanism | Default | Proc | Tier | What it does |
+|---|---|---|---|---|---|---|
+| `DXR_VIEW_RIG_FOLLOW_NAV` | `state_trackers/oxr/oxr_session.c` (`session_view_rig_follow`, in-process) and `ipc/server/ipc_server_handler.c` (`ipc_view_rig_follow`, the service for IPC clients) | `DEBUG_GET_ONCE_BOOL` (settings chain, managed) | **on** (kill switch) | App + Svc | 1 | ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): an app that chains `XrViewRigFollowDXR` with the NAVIGATION bit next to its view-rig descriptor has the rig's travel (fly camera or navigating input provider) composed onto its declared pose. `0` ignores the bit (one WARN per process); the bit does nothing unless an app sets it. For IPC clients only the service's value counts. `displayxr-cli perf set DXR_VIEW_RIG_FOLLOW_NAV 0` |
+
 ### Diagnostics / observers
 
 | Var | Read site | Mechanism | Default | Proc | Tier | What it does |

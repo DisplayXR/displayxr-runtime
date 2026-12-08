@@ -67,6 +67,8 @@ add_library(
 	m_space.h
 	m_vec2.h
 	m_vec3.h
+	m_view_rig_follow.c
+	m_view_rig_follow.h
 	m_view_rig_point.c
 	m_view_rig_point.h
 	)

@@ -35,6 +35,7 @@
 #include "xrt/xrt_config_have.h"
 
 #include "math/m_api.h"
+#include "math/m_view_rig_follow.h"
 
 #ifdef XRT_GRAPHICS_SYNC_HANDLE_IS_FD
 #include <unistd.h>
@@ -106,6 +107,7 @@ multi_workspace_find_client_xc(struct ipc_server *s, uint32_t client_id);
 #include "qwerty_interface.h"
 #endif
 
+#include "xrt/xrt_rig_travel.h" // XR_DXR_view_rig spec 6: the service owns the rig composer
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_viewer_tracking.h" // ADR-054 N6 Part 2: the service hosts the viewer-tracking provider
 
@@ -749,6 +751,86 @@ fill_rig_canvas(struct ipc_info_locate_views_rig *r,
 	r->canvas.plane = *phys_plane;
 }
 
+/*
+ * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): follow navigation for IPC
+ * clients. The kill switch is read in THIS process (the service), through the
+ * settings chain like every managed name - the client's environment never
+ * reaches it.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(view_rig_follow_nav, "DXR_VIEW_RIG_FOLLOW_NAV", true)
+
+/*!
+ * Compose the service's travelled rig onto a client's forwarded rig pose
+ * (`P' = P o S_k(L)`, math/m_view_rig_follow.h) when the client chained the
+ * NAVIGATION bit. @p wire_rig is the CLIENT's rig as it arrived - never the
+ * workspace override (the controller owns view geometry) nor the qwerty
+ * synthesis. @p canvas_height_m is the canvas this locate resolved (the display
+ * rig's k). Records the result in @p rig_reply (may be NULL). Returns whether it
+ * composed; @p inout_pose is untouched otherwise.
+ */
+XRT_MAYBE_UNUSED static bool
+ipc_view_rig_follow(struct ipc_server *s,
+                    const struct ipc_view_rig_info *wire_rig,
+                    int64_t at_timestamp_ns,
+                    float canvas_height_m,
+                    struct xrt_pose *inout_pose,
+                    struct ipc_info_locate_views_rig *rig_reply)
+{
+	if (rig_reply != NULL) {
+		rig_reply->follow_applied = 0;
+		rig_reply->follow_scaled = (struct xrt_pose)XRT_POSE_IDENTITY;
+	}
+	if (wire_rig == NULL || (wire_rig->follow_flags & IPC_VIEW_RIG_FOLLOW_NAVIGATION_BIT) == 0 ||
+	    (wire_rig->rig_type != IPC_VIEW_RIG_DISPLAY && wire_rig->rig_type != IPC_VIEW_RIG_CAMERA)) {
+		return false;
+	}
+	if (!debug_get_bool_option_view_rig_follow_nav()) {
+		static bool warned_killed = false;
+		if (!warned_killed) {
+			warned_killed = true;
+			IPC_WARN(s,
+			         "XR_DXR_view_rig: a client asks its view rig to follow navigation, but the service's "
+			         "DXR_VIEW_RIG_FOLLOW_NAV=0 - the declared pose is used unchanged. Logged once.");
+		}
+		return false;
+	}
+	struct xrt_rig_travel *rt = (s != NULL && s->xsysd != NULL) ? s->xsysd->rig_travel : NULL;
+	struct xrt_pose travel;
+	if (!xrt_rig_travel_get(rt, at_timestamp_ns, &travel)) {
+		static bool warned_no_rig = false;
+		if (!warned_no_rig) {
+			warned_no_rig = true;
+			IPC_WARN(s,
+			         "XR_DXR_view_rig: a client asks its view rig to follow navigation, but the service "
+			         "has no rig (no fly camera and no navigation device) - nothing to follow. Logged "
+			         "once.");
+		}
+		return false;
+	}
+	const float k = wire_rig->rig_type == IPC_VIEW_RIG_CAMERA
+	                    ? m_view_rig_follow_k_camera(wire_rig->m2v)
+	                    : m_view_rig_follow_k_display(wire_rig->virtual_display_height, canvas_height_m);
+	struct xrt_pose scaled;
+	m_view_rig_follow_scale(&travel, k, &scaled);
+	struct xrt_pose composed;
+	m_view_rig_follow_apply(inout_pose, &scaled, &composed);
+	*inout_pose = composed;
+	if (rig_reply != NULL) {
+		rig_reply->follow_applied = 1;
+		rig_reply->follow_scaled = scaled;
+	}
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		IPC_WARN(s,
+		         "XR_DXR_view_rig: first client view rig that follows navigation (spec 6), %s rig, "
+		         "travel pos=(%.3f,%.3f,%.3f) k=%.3f.",
+		         wire_rig->rig_type == IPC_VIEW_RIG_CAMERA ? "camera" : "display", scaled.position.x,
+		         scaled.position.y, scaled.position.z, k);
+	}
+	return true;
+}
+
 #if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
 /*!
  * Try to get SR-aware view poses for IPC clients.
@@ -1377,6 +1459,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 	// no client-side gate. The controller's own chrome locates (caller PID ==
 	// workspace controller PID) keep whatever they chained. ws_override is
 	// function-scoped so `rig` can point at it for the rest of this call.
+	// Spec 6: the CLIENT's rig as it arrived, before the workspace override or
+	// the qwerty synthesis below may replace `rig` - only it may follow.
+	const struct ipc_view_rig_info *wire_rig = rig;
 	struct ipc_view_rig_info ws_override;
 	{
 		unsigned long caller_pid = (unsigned long)ics->client_state.pid;
@@ -1454,6 +1539,15 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 		// client owns XrViewLocateInfo::space; the server never sees it).
 		display_pos = rig->pose.position;
 		display_ori = rig->pose.orientation;
+		// XR_DXR_view_rig spec 6: a client rig that follows navigation
+		// (a workspace override wins: `rig` is then not the wire rig).
+		if (rig == wire_rig) {
+			struct xrt_pose p = {display_ori, display_pos};
+			if (ipc_view_rig_follow(s, wire_rig, at_timestamp_ns, screen_height_m, &p, rig_reply)) {
+				display_pos = p.position;
+				display_ori = p.orientation;
+			}
+		}
 		static bool rig_logged = false;
 		if (!rig_logged) {
 			rig_logged = true;
@@ -2348,6 +2442,13 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 	if (rig_any) {
 		display_pos = rig->pose.position;
 		display_ori = rig->pose.orientation;
+		// XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): follow navigation.
+		// This path has no workspace rig override, so `rig` is the wire rig.
+		struct xrt_pose p = {display_ori, display_pos};
+		if (ipc_view_rig_follow(s, rig, at_timestamp_ns, screen_height_m, &p, rig_reply)) {
+			display_pos = p.position;
+			display_ori = p.orientation;
+		}
 	}
 
 	dxr_screen scr = {screen_width_m, screen_height_m};

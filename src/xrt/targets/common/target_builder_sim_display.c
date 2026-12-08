@@ -87,6 +87,16 @@ struct sim_display_builder
 	struct xrt_device *rig_composer;
 };
 
+//! Does the active display plug-in implement `set_pose_source` (an appended slot)?
+static bool
+sim_display_plugin_has_pose_source(const struct xrt_plugin_iface *plugin)
+{
+	return plugin != NULL &&
+	       plugin->struct_size >=
+	           offsetof(struct xrt_plugin_iface, set_pose_source) + sizeof(plugin->set_pose_source) &&
+	       plugin->set_pose_source != NULL;
+}
+
 static xrt_result_t
 sim_display_open_system_impl(struct xrt_builder *xb,
                              cJSON *config,
@@ -173,6 +183,9 @@ sim_display_open_system_impl(struct xrt_builder *xb,
 	// xrSyncActions — per app start, and mid-session on plug/unplug.
 	t_input_arbiter_install(xsysd);
 
+	// The rig composer built for this system below, if any (ADR-034 Amendment 9).
+	struct xrt_device *composer_this_system = NULL;
+
 #ifdef XRT_BUILD_DRIVER_QWERTY
 	// Configure qwerty HMD pose and delegate head's pose to qwerty for
 	// WASD/mouse camera control. Vendor-agnostic via the plug-in iface
@@ -208,20 +221,26 @@ sim_display_open_system_impl(struct xrt_builder *xb,
 		// NAVIGATION device takes the role the composer owns alignment,
 		// continuity, recenter and composition. The display plug-in and
 		// sim_display are untouched -- this is the same one hook.
-		if (plugin != NULL &&
-		    plugin->struct_size >=
-		        offsetof(struct xrt_plugin_iface, set_pose_source) + sizeof(plugin->set_pose_source) &&
-		    plugin->set_pose_source != NULL) {
-			struct sim_display_builder *sdb = (struct sim_display_builder *)xb;
-			struct xrt_device *source = qwerty_hmd;
+		//
+		// ADR-034 Amendment 9: the composer is created even when the
+		// display plug-in lacks the hook. It then drives no head pose
+		// (hosted apps do not navigate on such a display, as before), but
+		// it still answers the travelled rig, so an app that asks its own
+		// view rig to follow navigation (XR_DXR_view_rig spec 6) follows
+		// the fly camera and any navigating provider on that display too.
+		struct sim_display_builder *sdb = (struct sim_display_builder *)xb;
+		t_rig_composer_destroy(&sdb->rig_composer);
+		sdb->rig_composer = t_rig_composer_create(qwerty_hmd, xsysd, head);
+		composer_this_system = sdb->rig_composer;
 
-			t_rig_composer_destroy(&sdb->rig_composer);
-			sdb->rig_composer = t_rig_composer_create(qwerty_hmd, xsysd, head);
-			if (sdb->rig_composer != NULL) {
-				source = sdb->rig_composer;
-			}
-
+		if (sim_display_plugin_has_pose_source(plugin)) {
+			struct xrt_device *source = sdb->rig_composer != NULL ? sdb->rig_composer : qwerty_hmd;
 			plugin->set_pose_source(target_plugin_get_active_instance(), head, source);
+		} else if (sdb->rig_composer != NULL) {
+			U_LOG_W(
+			    "sim_display builder: the display plug-in has no set_pose_source hook - the rig composer "
+			    "drives no head pose and serves only view rigs that follow navigation (ADR-034 "
+			    "Amendment 9).");
 		}
 	}
 #endif
@@ -237,12 +256,11 @@ sim_display_open_system_impl(struct xrt_builder *xb,
 	 * box whose provider never claims is byte-for-byte unchanged. Gated on a
 	 * navigation device actually being present so every other Android box —
 	 * no provider, or a vendor DP without the hook — keeps today's head
-	 * pose path untouched.
+	 * pose path untouched. (ADR-034 Amendment 9: without the hook the
+	 * composer is still created, unbound, for view rigs that follow
+	 * navigation.)
 	 */
-	if (qwerty_hmd == NULL && plugin != NULL &&
-	    plugin->struct_size >=
-	        offsetof(struct xrt_plugin_iface, set_pose_source) + sizeof(plugin->set_pose_source) &&
-	    plugin->set_pose_source != NULL) {
+	if (qwerty_hmd == NULL) {
 		bool have_nav = false;
 		for (uint32_t i = 0; i < xsysd->xdev_count; i++) {
 			if (xsysd->xdevs[i] != NULL && xsysd->xdevs[i]->device_type == XRT_DEVICE_TYPE_NAVIGATION) {
@@ -254,7 +272,10 @@ sim_display_open_system_impl(struct xrt_builder *xb,
 			struct sim_display_builder *sdb = (struct sim_display_builder *)xb;
 			t_rig_composer_destroy(&sdb->rig_composer);
 			sdb->rig_composer = t_rig_composer_create(NULL, xsysd, head);
-			if (sdb->rig_composer != NULL) {
+			composer_this_system = sdb->rig_composer;
+			// ADR-034 Amendment 9: created with or without the hook (see the
+			// qwerty block above); bound as the head's pose source only with it.
+			if (sdb->rig_composer != NULL && sim_display_plugin_has_pose_source(plugin)) {
 				plugin->set_pose_source(target_plugin_get_active_instance(), head, sdb->rig_composer);
 				U_LOG_W(
 				    "sim_display builder: no fly camera on this platform — the rig composer is bound "
@@ -262,6 +283,12 @@ sim_display_open_system_impl(struct xrt_builder *xb,
 			}
 		}
 	}
+
+	// ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): publish the travelled rig
+	// for view rigs that follow navigation — only a composer built for THIS
+	// system. NULL (no composer) = nothing to follow; the builder owns the
+	// composer and outlives xsysd.
+	xsysd->rig_travel = t_rig_composer_get_travel(composer_this_system);
 
 	return XRT_SUCCESS;
 }

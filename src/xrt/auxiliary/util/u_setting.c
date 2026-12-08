@@ -92,6 +92,12 @@ static const char *const managed_names[] = {
     // XR_DXR_window_visibility (minimize = default | off = kill switch |
     // all = compatibility-test lever). Read in the app process.
     "DXR_HIDDEN_DEMOTE_FORCE",
+    // ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): the kill switch for an
+    // app's view rig following navigation (=0 ignores the app's follow bit).
+    // Read once per process where the follow is applied: the app in-process,
+    // the service for IPC clients. Default on; the bit only acts when an app
+    // sets it.
+    "DXR_VIEW_RIG_FOLLOW_NAV",
 };
 
 #define MANAGED_COUNT ((uint32_t)(sizeof(managed_names) / sizeof(managed_names[0])))
