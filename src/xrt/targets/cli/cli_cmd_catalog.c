@@ -85,6 +85,7 @@ catalog_ops(struct cli_catalog_ops *ops, FILE *out, char *engine, size_t engine_
 	    // root-owned installed file, and pkexec keeps this terminal.
 	    .engine_owner_trusted = cli_catalog_os_engine_owner_trusted,
 	    .elevated_output_shown = true,
+	    .elevation_hint = "Run the same command as root instead, for example: sudo displayxr-cli catalog ...",
 #endif
 	    .log_open = cli_catalog_os_log_open,
 	    .log_take = cli_catalog_os_log_take,

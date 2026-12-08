@@ -573,7 +573,8 @@ call_engine(struct ctx *c,
 	switch (st) {
 	case CLI_CATALOG_RUN_OK: code = r.exit_code; break;
 	case CLI_CATALOG_RUN_TIMEOUT: code = CLI_CATALOG_EXIT_TIMEOUT; break;
-	case CLI_CATALOG_RUN_DECLINED: code = CLI_CATALOG_EXIT_NEEDS_ELEVATION; break;
+	case CLI_CATALOG_RUN_DECLINED:
+	case CLI_CATALOG_RUN_NOT_AUTHORIZED: code = CLI_CATALOG_EXIT_NEEDS_ELEVATION; break;
 	default: code = CLI_CATALOG_EXIT_SPAWN; break;
 	}
 
@@ -584,8 +585,9 @@ call_engine(struct ctx *c,
 	}
 	cJSON_AddNumberToObject(rec, "exit", code);
 	cJSON_AddStringToObject(rec, "message",
-	                        st == CLI_CATALOG_RUN_DECLINED ? "the elevation prompt was declined"
-	                                                       : cli_catalog_exit_message(code));
+	                        st == CLI_CATALOG_RUN_DECLINED         ? "the elevation prompt was declined"
+	                        : st == CLI_CATALOG_RUN_NOT_AUTHORIZED ? "elevation was not authorised"
+	                                                               : cli_catalog_exit_message(code));
 	cJSON_AddBoolToObject(rec, "elevated", elevated);
 	cJSON *doc = r.out != NULL ? cJSON_Parse(r.out) : NULL;
 	if (doc != NULL) {
@@ -1380,10 +1382,17 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 			struct change *x = need[i];
 			x->code = code;
 			x->elevated = st == CLI_CATALOG_RUN_OK;
+			const char *hint = c->ops->elevation_hint;
 			if (st == CLI_CATALOG_RUN_DECLINED) {
 				(void)snprintf(x->msg, sizeof(x->msg),
-				               "%s: the elevation prompt was declined; nothing was changed",
-				               change_label(x));
+				               "%s: the elevation prompt was declined; nothing was changed%s%s",
+				               change_label(x), hint != NULL ? ". " : "", hint != NULL ? hint : "");
+			} else if (st == CLI_CATALOG_RUN_NOT_AUTHORIZED) {
+				(void)snprintf(
+				    x->msg, sizeof(x->msg),
+				    "%s: elevation was not authorised, or authentication failed; nothing was "
+				    "changed%s%s",
+				    change_label(x), hint != NULL ? ". " : "", hint != NULL ? hint : "");
 			} else if (st == CLI_CATALOG_RUN_UNSUPPORTED) {
 				(void)snprintf(
 				    x->msg, sizeof(x->msg),
