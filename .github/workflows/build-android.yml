@@ -250,7 +250,14 @@ jobs:
       # v0.10.108: matches leia-plugin v2.31.0 (built against
       # cnsdk-android-0.10.108+226.95ce939). versions.json cnsdk_services moves
       # with it.
-      CNSDK_TAG: v0.10.108
+      # v0.10.112: matches leia-plugin v2.31.2 (built against
+      # cnsdk-android-0.10.112+228.6fde2cd). Service side only: the head-tracking
+      # service reloads the display config when it changes, the natural
+      # orientation comes from the display config when the platform property is
+      # missing, and a failed panel-memory read is no longer cached across a
+      # config upgrade. Released headers and loader exports are the same as
+      # v0.10.108. versions.json cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.112
 
     steps:
 

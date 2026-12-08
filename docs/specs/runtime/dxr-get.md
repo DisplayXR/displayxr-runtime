@@ -1,22 +1,29 @@
 # dxr-get — fetch, verify, install and remove DisplayXR components
 
-Epic [#2702](https://github.com/DisplayXR/displayxr-runtime/issues/2702) · P1 [#2704](https://github.com/DisplayXR/displayxr-runtime/issues/2704) · P2 [#2705](https://github.com/DisplayXR/displayxr-runtime/issues/2705) · [ADR-064](../../adr/ADR-064-component-catalog-and-third-party-trust.md) steps 2 and 3 · catalog: [component-catalog.md](component-catalog.md)
+Epic [#2702](https://github.com/DisplayXR/displayxr-runtime/issues/2702) · P1 [#2704](https://github.com/DisplayXR/displayxr-runtime/issues/2704) · P2 [#2705](https://github.com/DisplayXR/displayxr-runtime/issues/2705) · [ADR-064](../../adr/ADR-064-component-catalog-and-third-party-trust.md) steps 2, 3 and 5 (Linux, [#2961](https://github.com/DisplayXR/displayxr-runtime/issues/2961)) · catalog: [component-catalog.md](component-catalog.md)
 
 `dxr-get.exe` is the install engine of the DisplayXR Catalog. It reads the signed catalog,
 works out what a component needs, downloads and verifies it, runs the installers in order,
 and records what it installed. Its first user is the DisplayXR Browser installer, which calls
 it to bring in a missing or too-old runtime.
 
-It is a small standalone Windows executable (`src/xrt/targets/get/`, static CRT, links nothing
-from the runtime), so any installer can embed it and run it on a machine that has no DisplayXR
-yet. The runtime installer also installs it into the runtime directory.
+It is a small standalone executable (`src/xrt/targets/get/`, links nothing from the runtime),
+so any installer can embed it and run it on a machine that has no DisplayXR yet. On Windows
+(`dxr-get.exe`, static CRT) the runtime installer installs it into the runtime directory; on
+Linux (since ADR-064 step 5) the runtime `.deb` installs it as
+`/usr/lib/displayxr/bin/dxr-get` (and `/usr/bin/dxr-get`), and the tarball as `bin/dxr-get`.
+macOS has no engine yet. § Linux has what differs there.
 
-The code has two halves:
+The code:
 
 | File | What it holds |
 |---|---|
-| `get_core.c` | every decision: the catalog model, the plan, compatibility, signer delegation, the inventory. No operating-system calls. Unit-tested on every platform (`tests/tests_get_catalog.cpp`) |
-| `get_main.c`, `get_http.c`, `get_verify.c`, `get_detect.c` | Windows: the network, the registry, Authenticode, the installers |
+| `get_core.c` | every decision: the catalog model, the plan, compatibility, signer delegation (Authenticode subject or Ed25519 key), the inventory. No operating-system calls. Unit-tested on every platform (`tests/tests_get_catalog.cpp`) |
+| `get_sig.c` | the detached Ed25519 signature of a Linux asset, streamed (portable; same tests) |
+| `get_main.c` | the verbs and the order of work, the same on every platform |
+| `get_os.h` | the platform interface: elevation, the download cache, receipts, serials, who signed a download, the installer, the service |
+| `get_os_win.c`, `get_http_win.c`, `get_verify_win.c`, `get_detect_win.c` | Windows: the registry, WinHTTP, Authenticode, the `exe` installers, the service |
+| `get_os_posix.c`, `get_store_posix.c`, `get_http_curl.c`, `get_verify_posix.c`, `get_detect_posix.c` | Linux: root, `/var/cache` and `/var/lib`, libcurl, `apt-get`, dpkg (`tests/tests_get_posix.cpp` covers the store) |
 
 ## Commands
 
@@ -35,8 +42,8 @@ dxr-get uninstall <id>... [--json] [--no-start-service]
 
 Every verb also takes `--log-pipe <token>` (§ --log-pipe).
 
-**The command line is read as UTF-16** (`GetCommandLineW`) and handled as UTF-8, so a
-`--catalog` or `--out` path outside the ANSI code page works. An argument that holds a control
+**On Windows the command line is read as UTF-16** (`GetCommandLineW`) and handled as UTF-8, so a
+`--catalog` or `--out` path outside the ANSI code page works (Linux takes `argv` as it is). An argument that holds a control
 character is refused (§ --log-pipe).
 
 Options for callers that are themselves installers:
@@ -166,8 +173,9 @@ more are given (at most 32). The other verbs still take one.
 ### --log-pipe
 
 `--log-pipe <token>` also sends every message `dxr-get` writes to stderr to a **named pipe the
-caller owns**: `\\.\pipe\dxr-get-log-<token>`. It exists for a front end that started `dxr-get`
-elevated and cannot read its output.
+caller owns**: `\\.\pipe\dxr-get-log-<token>` on Windows, the FIFO `/tmp/dxr-get-log-<token>` on
+Linux (§ Linux has the checks the engine makes before writing to it). It exists for a front end
+that started `dxr-get` elevated and has to read each item's result from it.
 
 `dxr-get` takes **no path to write a log to**. It may be running elevated on a command line
 that came from a process that is not, so anything the caller could aim would be an elevated
@@ -452,7 +460,7 @@ the research opt-in, below). With it set nothing present is replaced: `list` and
 report the prerequisite with `action` `keep`, and the text plan says
 `(an edition the catalog would replace; kept as it is by this machine's setting)`. It lives
 on the key that holds the install receipts (one subkey per item), as a value, so it is never
-read as a receipt. Windows only: there is no POSIX engine yet (ADR-064 step 5).
+read as a receipt. Windows only: the Linux engine reads no registry and has no such setting.
 
 **The research opt-in is not touched.** `displayxr-cli conv research on` (the
 `AllowResearchOnly` value, conversion-provider-discovery.md §3.1) is not read or changed by
@@ -540,9 +548,9 @@ those carries no uninstall command, and `uninstall` answers 43 for it.
 | 10 | offline: catalog unreachable, unparsable, unsupported schema, or **expired** |
 | 11 | catalog signature invalid, or its serial is older than one this machine already accepted |
 | 20 | download failed (after retries on every URL) |
-| 21 | verification failed: size, SHA-256, Authenticode signer, a signer the publisher was not delegated, or a revoked build |
+| 21 | verification failed: size, SHA-256, Authenticode signer (Windows), the detached Ed25519 signature (Linux: missing, malformed, not verifying, or by a key the publisher was not delegated), a signer the publisher was not delegated, or a revoked build |
 | 30 | a component installer or uninstaller exited non-zero, was still running after an hour, or left the component installed |
-| 40 | a needed component has no signed Windows build in the catalog that satisfies the floor |
+| 40 | a needed component has no signed build for this platform in the catalog that satisfies the floor. A catalog-side trust refusal found **before** any download (a signer or key the publisher was not delegated, an asset with no `signature`) makes the plan `not_fetchable`, so `install` answers 40 and `fetch` answers 21 |
 | 41 | the item's runtime range or class ABI excludes this machine's runtime |
 | 42 | `uninstall`: `dxr-get` has no receipt for that id |
 | 43 | `uninstall`: no uninstall command was recorded, or other installed items require it |
@@ -574,6 +582,18 @@ itself elevated; a front end that wants that does it: [`displayxr-cli catalog`](
   for it the delegation is the list compiled into dxr-get (`Leia, Inc.`, in `get_signers.h`),
   exactly as before. `displayxr-cli catalog` reads the same list before an elevated start.
   For schema 2 the only thing compiled in is the catalog keys.
+- **Linux: a detached Ed25519 signature instead of Authenticode.** A `linux-x86_64` asset says
+  `signature: {kind: ed25519, key_id}`. The key is the entry of **its own item's publisher's**
+  `signers.linux-x86_64` with that `key_id`; the engine recomputes the id from the entry's
+  `public_key` (first 8 hex of its SHA-256) and refuses an entry whose label is not its key's.
+  After the size and SHA-256 match, it fetches `<url>.sig` for each of the asset's URLs (an
+  `api.github.com` URL is skipped: it has no `.sig` beside it) and checks the signature over
+  the file's exact bytes, streamed. The hash and the signature are both required: the hash
+  binds which bytes are installed, the signature who vouched for them. No `.sig`, a malformed
+  one (anything but one base64 signature of 64 bytes, padding and white space), one that does
+  not verify, or a key of another publisher: exit 21. A `.sig` that could not be fetched for a
+  network reason (no answer from any URL): exit 20. Two keys may be listed at once (a
+  rotation); an asset names the one that signed it.
 - **Revoked builds.** An asset whose SHA-256 is in the catalog's `revoked` list is refused.
 - **Every payload is checked:** size and SHA-256 must equal the catalog's, then the signer
   rule above. This holds for an external prerequisite's asset too.
@@ -592,7 +612,7 @@ itself elevated; a front end that wants that does it: [`displayxr-cli catalog`](
   |---|---|---|
   | `--catalog <url\|file>`, `DXR_GET_CATALOG=<url\|file>` | another catalog **location**. That catalog must still carry a valid signature under a compiled-in key, and the serial guard applies, so it grants nothing | every build |
   | `DXR_GET_DEV=1` plus `--no-verify-catalog` | the catalog signature (and the serial guard) is not checked | a **test-root-key build only** |
-  | `DXR_GET_ALLOW_UNSIGNED=1` | the Authenticode check of a downloaded file is skipped. The size and hash checks and the catalog-side signer delegation stay on | a **test-root-key build only** |
+  | `DXR_GET_ALLOW_UNSIGNED=1` | the Authenticode check (Linux: the detached signature check) of a downloaded file is skipped. The size and hash checks and the catalog-side signer delegation stay on | a **test-root-key build only** |
 
   A test-root-key build is one compiled with `DXR_GET_TEST_ROOT_KEY` (§ Validating on a test
   machine): it is never installed or attached to a release, and it prints a banner on every
@@ -672,6 +692,75 @@ Their behaviour and exit codes are the schema-1 tool's, with these deliberate di
 | `detect --json` | one `leia_plugin` object | the same object (plus its `id`), and one per other item with detect rules; plus `usb` evidence, a `display_plugins` list (#2737) and a `detected_items` list (#2742) |
 | any | waited for a child installer without limit | waits at most one hour |
 | `install`, `uninstall` | exactly one item; a second was a usage error (exit 2) | several items (§ Several items). One item behaves as before |
+
+## Linux
+
+What the Linux engine does differently (ADR-064 step 5). Everything not named here (the
+verbs, the plan, compatibility, the order of work, the exit codes, the receipts' fields,
+`--log-pipe`, offline behaviour) is the same code as on Windows.
+
+| | Linux |
+|---|---|
+| assets read | `linux-x86_64` only; an item with no Linux asset is `not_fetchable` here (`no signed build for this platform in the catalog`) |
+| elevation | root (effective uid 0). Not root and something must be installed or removed: exit 50, as on Windows |
+| download cache | as root `/var/cache/displayxr/catalog/<sha256>-<file>` (`.part` while downloading). Both directories must be root-owned and writable by nobody else (checked before use, never followed through a symbolic link), so the file that was verified is the file `apt-get` installs. Not root (`fetch`, the sizes of a `plan`): `$XDG_CACHE_HOME/displayxr/catalog`, else `~/.cache/displayxr/catalog` |
+| HTTP | libcurl (`libcurl.so.4`): https only, redirects too; 15 s to connect, a transfer that moves nothing for 60 s fails; Range resume; four attempts (1 s, 4 s, 15 s) on transport errors, 408 and 5xx. The proxy is libcurl's (`https_proxy` / `no_proxy`); an engine started through pkexec has a clean environment, so none |
+| who signed it | the detached Ed25519 `<asset>.sig` (§ Trust rules); then the file's own `Package:` (`/usr/bin/dpkg-deb -f <file> Package`, fixed argv) must be the asset's `installed.package`, or exit 21, before any installer runs |
+| package rules | a `deb` asset's `file` ends in `.deb`, `uninstall.name` equals `installed.package`, and that package is not `displayxr-runtime` unless the item is the runtime (which `displayxr-cli catalog` never installs); otherwise the asset is refused (`not_fetchable` in a plan) |
+| `fetch --out <dir>` | as root only into a directory that is root-owned, not a symbolic link and not writable by group or others; every file the engine writes (`.part`, the finished file, receipts) is opened without following a symbolic link, and a new one exclusively |
+| installer | `installer.kind: deb` only (any other kind is `not_fetchable`): `/usr/bin/apt-get install -y -q -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold [--reinstall] <the verified file>`, so dependencies resolve from the system's repositories. `--reinstall` for a rebuild (the same version, other bytes). A fixed argv started with `execve`, environment `PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8`, stdin `/dev/null`, its output to dxr-get's stderr; waited at most an hour with a line every 30 s |
+| installed version | `installed: {kind: dpkg, package}`: the version in `/var/lib/dpkg/status` when that package's status is `<any selection> ok installed` (`install`, `hold`, `deinstall`; epoch dropped). The runtime's own version, when the catalog does not say, is the `displayxr-runtime` package's |
+| uninstall | `uninstall: {kind: package, name}`: the receipt records `apt-get remove -y <name>`; `uninstall` runs exactly `apt-get remove -y -q -o DPkg::Lock::Timeout=300 <name>` and refuses any other recorded command. The item is gone when dpkg no longer reports the package |
+| receipts | `/var/lib/displayxr/catalog/<id>.json` (root, 0644, written through a temporary file and a rename): one object with the Windows value names (`Name`, `Class`, `Publisher`, `Version`, `SourceUrl`, `Sha256`, `File`, `InstallTime`, `UninstallCommand`, `VersionPath`, `Requires`). `VersionPath` is `dpkg:<package>` |
+| rollback guard | `/var/lib/displayxr/catalog/CatalogSerialV2.serial` / `CatalogSerial.serial`, written by root only |
+| the service | not stopped or started: on Linux it is a per-user unit (socket-activated). For an item of a class the service loads, the log says to run `systemctl --user restart displayxr.service`; a package's own postinst may do it (`displayxr-restart-service`). The model builder is not loaded by the service |
+| detection | `file_exists` with an absolute POSIX path (no `$`, `%`, `..`); registry and service rules never match; no EDID or USB evidence is gathered yet (`detect` lists none) |
+| `--log-pipe` | a FIFO the front end creates, `/tmp/dxr-get-log-<token>` (removed at exit and on SIGINT / SIGTERM / SIGHUP / SIGQUIT, so a killed CLI leaves none); the engine opens it without creating anything, never through a symbolic link, and only when it is a FIFO owned by the user who asked for elevation (`PKEXEC_UID`, else `SUDO_UID`, else its real uid) |
+
+**A test-root-key build** (CMake `DXR_GET_TEST_ROOT_KEY`, § Validating on a test machine) of the
+Linux engine also accepts `file:///<absolute path>` asset URLs, and reads `<path>.sig` beside
+them, so a fixture can name a local package. No other build accepts them. CI
+(`build-linux.yml`) fails on a cache with the option set or a `dxr-get` that carries the banner,
+and `package_deb_linux.sh` / `package_linux.sh` refuse to package one.
+
+### Validating the Linux engine on a test machine
+
+Needs root for the install steps, so it is run by a person on the test box. Keys are throwaway:
+`test-root` stands in for the catalog key, `asset` for the signing provider's Linux key.
+
+```
+cd <runtime checkout>
+python3 scripts/make_test_catalog.py keygen --out ~/dxr-e2e/keys                 # test-root.seed, prints the 64-hex key
+python3 scripts/make_test_catalog.py keygen --out ~/dxr-e2e/keys --name asset    # asset.seed
+cmake -B build-e2e -S . -G Ninja -DCMAKE_BUILD_TYPE=Debug -DXRT_MODULE_CLI=ON -DBUILD_TESTING=OFF \
+      -DDXR_GET_TEST_ROOT_KEY=<64 hex printed by the first keygen>
+cmake --build build-e2e --target dxr-get
+python3 scripts/make_test_catalog.py build-linux --key ~/dxr-e2e/keys/test-root.seed \
+      --asset-key ~/dxr-e2e/keys/asset.seed --deb <dir>/displayxr-model-builder_<v>_amd64.deb --out ~/dxr-e2e/fx
+G=$PWD/build-e2e/src/xrt/targets/get/dxr-get; C=~/dxr-e2e/fx/stable.json
+```
+
+The fixture holds the real model builder item, signed with the asset key, and three fixture
+items on the same package: `fixture.linux-tampered` (one byte changed, so its hash is its own,
+with the original's `.sig`), `fixture.linux-unsigned` (no `.sig` beside it) and
+`fixture.linux-other-key` (a key delegated only to another publisher). The package must not be
+installed already (`sudo apt-get remove displayxr-model-builder` first), or every row is
+`current` and nothing is downloaded.
+
+| Case | Command | Expected |
+|---|---|---|
+| Not root | `$G --catalog $C install open-conversion-model-builder` | the plan, then `installing needs an elevated process`, exit 50 |
+| Install | `sudo $G --catalog $C install open-conversion-model-builder` | `verified (sha256 ok, Ed25519 signed with key <asset id>)`, `apt-get install` runs, `installed`, `receipt written`; exit 0. `dpkg -s displayxr-model-builder` says installed; `/var/lib/displayxr/catalog/open-conversion-model-builder.json` exists |
+| Receipt | `$G list --installed --json` | the receipt, `installed` = the dpkg version, `can_uninstall: true`, `uninstall_command` `apt-get remove -y displayxr-model-builder` |
+| Again | `sudo $G --catalog $C install open-conversion-model-builder` | `nothing to do (never downgrades)`, exit 0 |
+| Uninstall | `sudo $G uninstall open-conversion-model-builder` | `apt-get remove` runs, `uninstalled`, receipt gone; exit 0 |
+| Tampered | `sudo $G --catalog $C install fixture.linux-tampered` | downloads, `its Ed25519 signature does not verify under key <asset id> -- refusing`, `Nothing was installed`; exit 21. The package is not installed |
+| Unsigned | `sudo $G --catalog $C install fixture.linux-unsigned` | downloads, `no detached signature was published beside it (<asset URL>.sig) -- refusing`; exit 21 |
+| Another publisher's key | `sudo $G --catalog $C install fixture.linux-other-key` | refused before any download, `catalog names signing key <id>, which is not delegated to publisher "displayxr"`; exit 40 (`fetch` answers 21) |
+| Front end | `displayxr-cli catalog install open-conversion-model-builder --catalog $C --allow-unsigned-engine` with this `dxr-get` beside `displayxr-cli` | one pkexec prompt; the engine's progress in the terminal; the CLI's summary line for the item |
+
+Afterwards: delete `~/dxr-e2e` (the seeds and the copies), `build-e2e`, and
+`/var/cache/displayxr/catalog` if you want the downloads gone.
 
 ## Validating on a test machine
 
@@ -769,11 +858,12 @@ character is a usage error (exit 2), as it is for the engine.
 | `update --all` | `outdated --json`, then `install` as above for every row that can be installed | the runtime row and rows without a build are reported, not installed. One run updates at most 32 items; a row past that is reported as not updated in this run (exit 0), and running the command again does the rest |
 | `update <id>...` | `outdated --json`, then `install` as above | an id that is not outdated is explained from one `list --json`: current (exit 0), not installed (42), not listed (40) |
 
-**Where the engine is.** `dxr-get.exe` next to `displayxr-cli.exe`, else in the directory named
-by `HKLM\Software\DisplayXR\Runtime\InstallPath`. No environment variable or option names
-another engine, because that path may be started elevated. Without an engine every verb exits
-60 and prints nothing else. On macOS and Linux there is no engine yet (ADR-064 step 5), so
-that is the answer there.
+**Where the engine is.** Windows: `dxr-get.exe` next to `displayxr-cli.exe`, else in the
+directory named by `HKLM\Software\DisplayXR\Runtime\InstallPath`. Linux: `dxr-get` next to
+`displayxr-cli` (its real path, through `/proc/self/exe`), else `/usr/lib/displayxr/bin/dxr-get`.
+No environment variable or option names another engine, because that path may be started
+elevated. Without an engine every verb exits 60 and prints nothing else. macOS has no engine
+yet, so that is the answer there.
 
 **The runtime itself is not installed, replaced or updated from the CLI.** `install` always
 passes `--no-runtime`, so an item that needs a newer runtime is refused with exit 41 and a
@@ -812,7 +902,24 @@ An item whose plan `gate` is 40 is reported as 40 and is not part of the elevate
 engine checks for elevation before it reports that gate). A declined prompt is exit 50, and
 nothing was changed.
 
-**The engine's signature is checked before every elevated start**, and only then. `dxr-get.exe`
+**Linux elevation.** The elevated start is `/usr/bin/pkexec <engine> <args>` (pkexec at its
+fixed path, never looked up on `PATH`): one consent prompt, from the desktop's polkit agent or
+`pkttyagent` in the terminal. The engine keeps the terminal's stderr, so its progress shows as
+it runs, and each item's `result:` line still comes back through `--log-pipe` (a FIFO, § Linux),
+so nothing is guessed from the exit code; the log is not printed a second time. Before pkexec
+starts, the CLI says that a system authentication prompt should appear, and that with no
+polkit agent for the session (pkexec then waits without a word) the way out is Ctrl+C and
+sudo. pkexec's 126 (dialog dismissed) and 127 (not authorised, or authentication failed) are
+each reported as that cause, with the sudo alternative: exit 50. pkexec is handed the
+resolved engine path (`realpath`), the same file the ownership test checked. Without pkexec
+nothing is started (exit 61) and the message says to run the same command as root (`sudo
+displayxr-cli catalog …`, which runs the engine directly). **Before every such start the engine
+must be trusted the way `platform-trusted` trusts a package:** a regular file owned by root and
+writable by nobody else, in directories only root can write, all the way up to `/` (the
+installed `/usr/lib/displayxr/bin/dxr-get` is; a dev build or a user-level tarball install is
+not). Otherwise exit 65, unless `--allow-unsigned-engine`.
+
+**The engine's signature is checked before every elevated start** (Windows), and only then. `dxr-get.exe`
 must pass three rules:
 
 1. it carries a valid Authenticode signature that chains to a trusted root (`WinVerifyTrust`,
@@ -932,13 +1039,16 @@ engine on every platform.
 ## Not implemented yet
 
 - A second, standby catalog root key (ADR-064 §4): it needs a key pair generated offline.
-- Installer kinds other than `exe` (`msi`, `deb`, `pkg`): such an asset is `not_fetchable`.
+- Installer kinds other than `exe` on Windows and `deb` on Linux (`msi`, `pkg`): such an asset
+  is `not_fetchable`.
 - Updating the runtime from the installed tools: `displayxr-cli catalog` refuses it (exit 64),
   because `dxr-get.exe` runs from the directory the runtime installer has to replace
   (§ displayxr-cli catalog; ADR-064 step 4b).
 - One stop and start of the service for a several-item run: it is stopped and started around
   each item that needs it, so N such items mean N restarts (ADR-064 step 4c).
-- macOS and Linux (step 5).
+- macOS (step 5). Linux landed; still open there: the Dashboard's Components tab, EDID / USB
+  evidence (sysfs), a detector that reads a version from a file. (The first-party Linux key,
+  `ab667d39`, and the release step that signs are in place: release-signing.md.)
 - Progress output a setup UI can render.
 
 ## Runtime installer: ActiveRuntime on upgrade

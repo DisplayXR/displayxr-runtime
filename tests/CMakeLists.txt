@@ -1595,11 +1595,38 @@ set_target_properties(tests_cli_conv_models_pick PROPERTIES CXX_STANDARD 17)
 target_include_directories(tests_cli_lever_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
 target_link_libraries(tests_cli_lever_catalog PRIVATE xrt-interfaces)
 
-# ADR-064 steps 2 and 3: dxr-get's catalog model, plan and trust decisions.
-# dxr-get is Windows-only; get_core.c has no OS calls (the machine comes in
-# through a callback table the test fakes), so this runs on every platform.
-target_sources(tests_get_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/get/get_core.c)
-target_include_directories(tests_get_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
+# ADR-064 steps 2, 3 and 5: dxr-get's catalog model, plan and trust decisions,
+# and the detached Ed25519 signature of a Linux asset (SHA-256: aux_util's
+# u_sha256, which dxr-get compiles in as a source). get_core.c and
+# get_sig.c have no OS calls (the machine comes in through a callback table
+# the test fakes), so this runs on every platform.
+set(_get_dir ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
+set(_get_ext ${PROJECT_SOURCE_DIR}/src/external)
+target_sources(
+	tests_get_catalog
+	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_sig.c ${_get_ext}/monocypher/monocypher.c
+		${_get_ext}/monocypher/monocypher-ed25519.c
+	)
+target_include_directories(
+	tests_get_catalog PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+	)
+# std::filesystem: the detached-signature cases write a package and its .sig to a temporary directory.
+set_target_properties(tests_get_catalog PROPERTIES CXX_STANDARD 17)
+
+# ADR-064 step 5: the POSIX engine's receipt store and dpkg read, against a
+# temporary directory.
+if(NOT WIN32)
+	add_executable(tests_get_posix tests_get_posix.cpp)
+	target_link_libraries(tests_get_posix PRIVATE xrt-external-catch2 xrt-external-cjson aux_util)
+	target_sources(
+		tests_get_posix PRIVATE ${_get_dir}/get_store_posix.c ${_get_dir}/get_core.c ${_get_dir}/get_sig.c
+					${_get_ext}/monocypher/monocypher.c ${_get_ext}/monocypher/monocypher-ed25519.c
+		)
+	target_include_directories(
+		tests_get_posix PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+		)
+	add_test(NAME tests_get_posix COMMAND tests_get_posix --success)
+endif()
 
 # ADR-064 step 4: `displayxr-cli catalog`. The fake engine is a test binary the
 # test names in the ops table; the CLI has no such override (cli_catalog.h).
