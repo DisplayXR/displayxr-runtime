@@ -8,16 +8,22 @@
  * platform; get_core.c holds every decision. What differs per platform is
  * here, behind one interface:
  *
- * | | Windows (get_os_win.c) | Linux (get_os_posix.c) |
- * |---|---|---|
- * | elevation | an elevated token (IsUserAnAdmin) | root (euid 0) |
- * | download cache | `%ProgramData%\DisplayXR\Downloads` | `/var/cache/displayxr/catalog` (root, 0755);
- * `~/.cache/displayxr/catalog` for a non-root `fetch` | | receipts | `HKLM\Software\DisplayXR\Catalog\<id>` |
- * `/var/lib/displayxr/catalog/<id>.json` | | catalog serials | `HKLM\SOFTWARE\DisplayXR\Update` |
- * `/var/lib/displayxr/catalog/serial/<name>` | | who signed a download | Authenticode (WinVerifyTrust) | the detached
- * Ed25519 `.sig` (get_sig.h) | | installer | the asset's `exe` with its `args` | `apt-get install` of the local `.deb`
- * | | uninstall | the recorded command line | `apt-get remove -y <package>` (fixed argv) | | the service around loaded
- * classes | stopped and restarted | left alone (a per-user unit; see dxr-get.md) |
+ * - elevation: Windows an elevated token (IsUserAnAdmin); Linux root (euid 0).
+ * - download cache: Windows `%ProgramData%\DisplayXR\Downloads`; Linux
+ *   `/var/cache/displayxr/catalog` (root, 0755), `~/.cache/displayxr/catalog`
+ *   for a non-root `fetch`.
+ * - receipts: Windows `HKLM\Software\DisplayXR\Catalog\<id>`; Linux
+ *   `/var/lib/displayxr/catalog/<id>.json`.
+ * - catalog serials: Windows `HKLM\SOFTWARE\DisplayXR\Update`; Linux
+ *   `/var/lib/displayxr/catalog/<name>.serial`.
+ * - who signed a download: Windows Authenticode (WinVerifyTrust); Linux the
+ *   detached Ed25519 `.sig` (get_sig.h), then the file's own `Package:`.
+ * - installer: Windows the asset's `exe` with its `args`; Linux `apt-get
+ *   install` of the local `.deb`.
+ * - uninstall: Windows the recorded command line; Linux `apt-get remove -y
+ *   <package>` (fixed argv).
+ * - the service around loaded classes: Windows stopped and restarted; Linux
+ *   left alone (a per-user unit; see dxr-get.md).
  *
  * Every wait is bounded; nothing here goes through a shell.
  */
