@@ -42,7 +42,9 @@ struct android_glue_pump_result
 	bool window_lost;
 
 	//! A new window arrived (INIT_WINDOW; withheld from the app, see
-	//! android_glue_pump_once()).
+	//! android_glue_pump_once()) and was not lost again later in the same
+	//! pass. So with both flags set the window was lost and then replaced;
+	//! with only @ref window_lost set there is no window now.
 	bool window_init;
 };
 

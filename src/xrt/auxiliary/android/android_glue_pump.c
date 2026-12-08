@@ -108,8 +108,11 @@ pump_on_app_cmd(struct glue_app *app, int32_t cmd)
 		return;
 	case GLUE_CMD_TERM_WINDOW:
 		// Not a teardown by itself (#2982): the caller decides whether to wait
-		// for the window to come back.
+		// for the window to come back. One pass can carry several commands, so
+		// a loss also cancels a window that arrived earlier in the same pass:
+		// the last transition is what the caller sees.
 		r->window_lost = true;
+		r->window_init = false;
 		break;
 	default: break;
 	}
