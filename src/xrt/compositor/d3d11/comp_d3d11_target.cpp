@@ -701,6 +701,10 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 	const bool present_opaque = debug_get_bool_option_present_opaque();
 	const bool use_transparent = transparent && hwnd != nullptr && !present_opaque;
 	g_target_is_composed = use_transparent;
+	if (use_transparent) {
+		// A composition chain flips one DWM frame after the grid snap.
+		g_weave_latency_d3d11.po_seed(1);
+	}
 	g_scanout_stats_strikes = 0;
 	if (transparent && hwnd != nullptr && present_opaque) {
 		U_LOG_W("DXR_PRESENT_OPAQUE: HWND flip-model opaque present; DP compose-under-bg keeps "

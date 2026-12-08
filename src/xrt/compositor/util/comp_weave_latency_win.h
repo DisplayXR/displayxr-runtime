@@ -442,6 +442,35 @@ struct weave_latency_log
 		po_last_change_armed = 0;
 		po_coverage_ok = false;
 		po_edge_ns = 0;
+		// A new chain's first residuals are start-up cost, not the pipeline:
+		// withhold them from the DP again (see measured_weave_ns_fresh).
+		measured_r_n = 0;
+	}
+
+	/*!
+	 * Start the #1435 offset at a KNOWN value for a chain whose composition
+	 * is known at creation, instead of learning it from zero.
+	 *
+	 * A DComp (transparent) chain flips one composition frame after the grid
+	 * snap at every governor depth measured (+1 at depth 1 and at depth 2).
+	 * Learning that takes the loop's first epoch (PO_EPOCH_ARMED armed
+	 * horizons), during which the DP is handed a horizon one period short.
+	 * The seed is only a starting point: the loop still scores every weave
+	 * and steps away from it (floor 0) if this chain disagrees.
+	 *
+	 * No-op once the loop has made any change of its own, or holds a value
+	 * carried over from the process's previous chain.
+	 */
+	void
+	po_seed(int k)
+	{
+		if (k <= 0 || po_applied != 0 || po_changes != 0) {
+			return;
+		}
+		po_applied = k > 4 ? 4 : k;
+		U_LOG_W("#1435 forward horizon: pipeline offset seeded at %+d periods (composed chain); the loop "
+		        "corrects it from realised flips",
+		        po_applied);
 	}
 
 	uint64_t seq = 0;
@@ -485,6 +514,13 @@ struct weave_latency_log
 	//! frame and treated it as fresh for the whole session. The getter now
 	//! reports 0 (unknown) once the value is older than 250 ms.
 	uint64_t measured_r_qpc = 0;
+	//! App-weave residuals resolved on THIS chain. The first ones carry the
+	//! swapchain's start-up (a 116 ms first sample was measured on a chain
+	//! that settles at 16 ms; the DP clamped it to its 60 ms ceiling and
+	//! predicted the first frames that far out), so the DP hand-off withholds
+	//! the value until MEASURED_R_WARMUP of them have been seen.
+	uint32_t measured_r_n = 0;
+	static constexpr uint32_t MEASURED_R_WARMUP = 4;
 
 	/*
 	 * #206 forward horizon — the vblank GRID, captured always-on from DXGI
@@ -542,7 +578,7 @@ struct weave_latency_log
 	uint64_t
 	measured_weave_ns_fresh()
 	{
-		if (measured_r_ns == 0 || measured_r_qpc == 0) {
+		if (measured_r_ns == 0 || measured_r_qpc == 0 || measured_r_n < MEASURED_R_WARMUP) {
 			return 0;
 		}
 		LARGE_INTEGER now;
@@ -1907,6 +1943,9 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 						                        ring[idx].qpc) *
 						               1000000000.0 / (double)freq());
 						measured_r_qpc = (uint64_t)now.QuadPart;
+						if (measured_r_n < MEASURED_R_WARMUP) {
+							measured_r_n++;
+						}
 					}
 					// #867: xrWaitFrame's promise vs this frame's real
 					// photon time. os_monotonic_get_ns() is QPC scaled
