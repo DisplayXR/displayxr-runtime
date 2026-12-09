@@ -940,7 +940,6 @@ class Measurements(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
-@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
 class GuideDrawing(unittest.TestCase):
     """The live guide's drawing: always the newest update, and cheap enough for 30 a second."""
 
@@ -978,6 +977,7 @@ class GuideDrawing(unittest.TestCase):
         self.assertLess(soft, sharp * 0.01)
 
 
+@unittest.skipUnless(HAVE_CV, "the live guide needs numpy and opencv-python")
 class GuidePasses(unittest.TestCase):
     def setUp(self):
         import guide
@@ -1523,6 +1523,7 @@ class Repeatability(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(d, "series.html")))
 
 
+@unittest.skipUnless(HAVE_CV, "the distances runner and summary need numpy and opencv-python")
 class Distances(unittest.TestCase):
     """distances.py + --distances-cm: the same sweep near, at the design distance and far."""
 
@@ -1736,6 +1737,57 @@ class Baseline(unittest.TestCase):
             with self.assertRaises(FileNotFoundError) as cm:
                 baseline.load("nope", d)
             self.assertIn("--save-baseline", str(cm.exception))
+
+
+@unittest.skipUnless(HAVE_CV, "brightness stability needs numpy and opencv-python")
+class BrightnessStability(unittest.TestCase):
+    """Ask 3 (David, 12-08): the white's frame-to-frame rms, read without trusting the camera's curve."""
+
+    def _recs(self, bright, leak=0.025, C=(20.0, 40.0, 550.0), seed=1):
+        import cv2
+        import numpy as np
+        import sweep
+        r = sweep.FrameRenderer(f=2600.0, size=(1920, 2160))
+        img = r.frame(np.array(C), "A", leak, bright=bright, rng=np.random.default_rng(seed))
+        with tempfile.TemporaryDirectory() as d:
+            fp = os.path.join(d, "f.jpg")
+            cv2.imwrite(fp, img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            return {r_["lens"]: r_ for r_ in sweep.frame_records(fp, sweep.PANEL_MM)}
+
+    def test_a_brighter_panel_reads_as_its_step(self):
+        import sweep
+        a, b = self._recs(1.0), self._recs(1.04, seed=2)
+        for lens in "LR":
+            self.assertAlmostEqual(sweep.brightness_step(a[lens], b[lens]), 0.04, delta=0.006)
+
+    def test_a_steady_panel_reads_near_zero(self):
+        import sweep
+        a, b = self._recs(1.0), self._recs(1.0, seed=2)
+        self.assertLess(abs(sweep.brightness_step(a["L"], b["L"])), 0.004)
+
+    def test_steps_pair_only_neighbouring_frames_and_summarise(self):
+        import sweep
+        base = self._recs(1.0)["L"]
+        recs = [dict(base, t=t) for t in (0.0, 1 / 30, 2 / 30, 0.5, 0.5 + 1 / 30)]  # a gap between 2/30 and 0.5
+        steps = sweep.brightness_steps(recs, fps=30.0)
+        self.assertEqual(len(steps["L"]), 3)
+        self.assertEqual(steps["R"], [])
+        s = sweep.brightness_summary([(k, v) for k, v in enumerate([0.01, -0.01, 0.01, -0.01, 0.01])])
+        self.assertAlmostEqual(s["rms_pct"], 1.0, places=6)
+        self.assertEqual((s["pairs"], s["max_pct"]), (5, 1.0))
+        self.assertIsNone(sweep.brightness_summary([(0, 0.01)])["rms_pct"])
+
+    def test_verdict_text_series_and_sim_truth(self):
+        import series
+        import sim
+        import sweep
+        rep = {"brightness": {"L": {"rms_pct": 0.21}, "R": {"rms_pct": 0.9}}, "windows": []}
+        self.assertEqual(sweep.brightness_text(rep), "white frame to frame rms L 0.21 % R 0.90 %")
+        self.assertIsNone(sweep.brightness_text({"windows": []}))
+        self.assertEqual(series.metrics(rep)["bright_rms"], 0.9)
+        self.assertEqual(series._v(0.9, "%2"), "0.90 %")
+        self.assertEqual(sim.true_brightness_rms(sim.truth(sim.scenario("good"))["white"]), 0.0)
+        self.assertGreater(sim.true_brightness_rms(sim.truth(sim.scenario("pump"))["white"]), 0.5)
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py and sim.py import the OpenCV analysis")
