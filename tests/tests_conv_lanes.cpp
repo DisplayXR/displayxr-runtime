@@ -31,14 +31,17 @@
 #include "conversion/conv_pipeline.h"
 #include "conversion/conv_readiness.h"
 #include "conversion/conv_policy.h"
+#include "conversion/conv_select.h"
 #include "conversion/conv_stage.h"
 
 #include "os/os_time.h"
+#include "util/u_logging.h"
 
 #include <atomic>
 #include <string>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3345,4 +3348,87 @@ TEST_CASE("core: a running core follows a rebound and a removed registration (sp
 	}
 	conv_fake_fini(&fa);
 	conv_fake_fini(&fo);
+}
+
+
+namespace {
+
+//! Every WARN+ line the core logs while a LogCapture lives (#2975).
+struct LogCapture
+{
+	std::mutex m;
+	std::vector<std::string> lines;
+
+	static void
+	sink(const char *, int, const char *, enum u_logging_level level, const char *format, va_list args, void *data)
+	{
+		if (level < U_LOGGING_WARN) {
+			return;
+		}
+		char buf[512];
+		va_list copy;
+		va_copy(copy, args);
+		vsnprintf(buf, sizeof(buf), format, copy);
+		va_end(copy);
+		auto *self = static_cast<LogCapture *>(data);
+		std::lock_guard<std::mutex> lk(self->m);
+		self->lines.emplace_back(buf);
+	}
+
+	LogCapture()
+	{
+		u_log_set_sink(sink, this);
+	}
+	~LogCapture()
+	{
+		u_log_set_sink(nullptr, nullptr);
+	}
+
+	size_t
+	count(const std::string &needle)
+	{
+		std::lock_guard<std::mutex> lk(m);
+		size_t n = 0;
+		for (const std::string &l : lines) {
+			if (l.find(needle) != std::string::npos) {
+				n++;
+			}
+		}
+		return n;
+	}
+};
+
+} // namespace
+
+TEST_CASE("core: the state line names the backend; a re-described backend is logged once (#2975)", "[conv_lanes]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-gpu");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	snprintf(c->cap.backend, sizeof(c->cap.backend), "%s", "onnxruntime-dml");
+	c->warm_ms = 20;
+	{
+		LogCapture log;
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		CHECK(conv_core_warm_task(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		const std::string ready = "prov-gpu cap 1 (" + std::string(conv_task_name(XRT_CONV_TASK_DEPTH_VIDEO)) +
+		                          "): warming -> ready (onnxruntime-dml)";
+		REQUIRE(wait_until([&] { return log.count(ready) == 1; }, 3000));
+
+		// The provider moves the capability to the CPU after the warm (a GPU
+		// fallback) and bumps its generation: the re-describe says so, once.
+		os_mutex_lock(&f.mtx);
+		snprintf(c->cap.backend, sizeof(c->cap.backend), "%s", "onnxruntime-cpu");
+		f.generation++;
+		os_mutex_unlock(&f.mtx);
+		const std::string moved = "prov-gpu cap 1 (" + std::string(conv_task_name(XRT_CONV_TASK_DEPTH_VIDEO)) +
+		                          "): backend onnxruntime-dml -> onnxruntime-cpu (state ready)";
+		REQUIRE(wait_until([&] { return log.count(moved) == 1; }, 3000));
+		sleep_ms(100); // a few ticks: no repeat while nothing changes
+		CHECK(log.count("backend onnxruntime-dml -> onnxruntime-cpu") == 1);
+		CHECK(log.count("-> ready") == 1);
+	}
+	conv_fake_fini(&f);
 }
