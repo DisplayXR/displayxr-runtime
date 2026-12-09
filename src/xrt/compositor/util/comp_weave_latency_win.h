@@ -318,6 +318,14 @@ struct weave_latency_log
 		if (po_enabled != PO_ON || period_ns == 0) {
 			return;
 		}
+		if (po_held) {
+			// Weave-on-render: see po_hold. Count what the loop would have
+			// seen, so the hold is visible, and change nothing.
+			if (k != 0) {
+				po_held_nonzero++;
+			}
+			return;
+		}
 		if (k < -2) {
 			k = -2;
 		}
@@ -474,6 +482,34 @@ struct weave_latency_log
 		        "corrects it from realised flips",
 		        po_applied);
 	}
+
+	/*
+	 * Weave-on-render: hold the offset at @p k and stop learning. The loop
+	 * reads "realised later than asked" as pipeline depth and adds a period
+	 * to the horizon. On this route the chain only copies a finished frame
+	 * and its depth is fixed by the route, so a late realisation is a
+	 * producer that missed its vblank, which a longer horizon cannot fix: it
+	 * only moves the predicted display time out. Seen live: +1 -> +2 -> +3
+	 * in one minute on a half-rate app, never undone, eyes asked 64 ms ahead.
+	 * Per chain; the target clears it at create.
+	 */
+	void
+	po_hold(int k)
+	{
+		if (k < 0) {
+			k = 0;
+		}
+		po_applied = k > 4 ? 4 : k;
+		po_win_n = 0;
+		if (!po_held) {
+			U_LOG_W("#1435 forward horizon: pipeline offset HELD at %+d periods (weave-on-render: the weave "
+			        "runs upstream, this chain's depth is fixed by the route); the loop does not learn here",
+			        po_applied);
+		}
+		po_held = true;
+	}
+	bool po_held = false;
+	uint64_t po_held_nonzero = 0;
 
 	uint64_t seq = 0;
 	uint64_t qpc_weave = 0; // armed by mark_weave, consumed by after_present

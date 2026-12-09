@@ -3998,7 +3998,7 @@ wor_try_activate(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *
 		// Measured (Vulkan cube, 3840x2160): the woven frame flips at the first
 		// vblank after the weave + 2 periods, + 1 when the hub weaves the
 		// in-flight slot. Start there instead of climbing a period per 17 s.
-		comp_d3d11_target_seed_horizon_offset(s->target, hub_pick_inflight_env() ? 1 : 2);
+		comp_d3d11_target_hold_horizon_offset(s->target, hub_pick_inflight_env() ? 1 : 2);
 		comp_d3d11_target_set_upstream_weave(s->target, true);
 		// The lazy-transparency decision belongs to THIS display processor.
 		s->lazy_tried = false;
@@ -4318,6 +4318,10 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 	if (s->wor.active) {
 		uint32_t ww = 0, wh = 0;
 		submit_csv.wor = true;
+		// Per frame, not only at activation: a presenter chain created after
+		// the activation (a mode or window change) starts with these cleared.
+		comp_d3d11_target_hold_horizon_offset(s->target, hub_pick_inflight_env() ? 1 : 2);
+		comp_d3d11_target_set_upstream_weave(s->target, true);
 		if (submit_csv.f != nullptr) {
 			submit_csv.w0 = hub_submit_csv_scope::now();
 		}

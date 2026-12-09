@@ -808,6 +808,7 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 			// #2564: a fresh chain owes no tokens and has no presentation mode yet.
 			g_lw_gov_d3d11.upstream_weave = false; // per chain; the hub sets it at weave-on-render
 			g_lw_stage2_d3d11.upstream_weave = false;
+			g_weave_latency_d3d11.po_held = false;
 			g_lw_stage2_d3d11.upstream_logged = false;
 			g_lw_gov_d3d11.upstream_logged = false;
 			g_lw_ledger_d3d11.reset();
@@ -1544,6 +1545,13 @@ comp_d3d11_target_seed_horizon_offset(struct comp_d3d11_target *target, int peri
 {
 	(void)target;
 	g_weave_latency_d3d11.po_seed(periods);
+}
+
+extern "C" void
+comp_d3d11_target_hold_horizon_offset(struct comp_d3d11_target *target, int periods)
+{
+	(void)target;
+	g_weave_latency_d3d11.po_hold(periods);
 }
 
 extern "C" xrt_result_t

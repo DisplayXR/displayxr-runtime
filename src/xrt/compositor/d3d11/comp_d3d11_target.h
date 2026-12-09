@@ -296,6 +296,13 @@ void
 comp_d3d11_target_seed_horizon_offset(struct comp_d3d11_target *target, int periods);
 
 /*!
+ * Hold the forward-horizon pipeline offset at @p periods and stop the loop
+ * learning on this chain (weave-on-render). See weave_latency::po_hold.
+ */
+void
+comp_d3d11_target_hold_horizon_offset(struct comp_d3d11_target *target, int periods);
+
+/*!
  * Tell the late-weave governor that this chain presents frames woven upstream
  * (hub weave-on-render), so it holds its depth instead of answering a starved
  * producer with queue depth. See late_weave_governor::upstream_weave.
