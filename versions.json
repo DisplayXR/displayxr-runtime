@@ -5,7 +5,7 @@
   "leia_plugin": "v2.31.2",
   "conversion_open": "v0.3.1",
   "model_builder": "model-builder-v1.2.0",
-  "leia_conversion": "v0.3.0",
+  "leia_conversion": "v0.4.0",
   "ultraleap": "v0.2.2",
   "mcp_tools":   "v0.6.0",
   "browser":     "v1.14.1",
