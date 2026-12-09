@@ -1523,6 +1523,87 @@ class Repeatability(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(d, "series.html")))
 
 
+class Distances(unittest.TestCase):
+    """distances.py + --distances-cm: the same sweep near, at the design distance and far."""
+
+    _rep = staticmethod(Repeatability._rep)
+
+    def test_cm_list_is_sorted_near_to_far_and_checked(self):
+        import distances
+        self.assertEqual(distances.parse_cm("80, 35,55"), [35.0, 55.0, 80.0])
+        self.assertEqual(distances.folder(37.5), "d_37.5cm")
+        for bad in ("55", "a,b", "0,40"):
+            with self.assertRaises(ValueError):
+                distances.parse_cm(bad)
+
+    def test_every_distance_at_its_distance_and_passed_is_pass(self):
+        import distances
+        by = [(cm, [("run", self._rep(dist=cm * 10, seed=i))]) for i, cm in enumerate((35, 55, 80))]
+        s = distances.summarise(by)
+        self.assertEqual(s["verdict"], "PASS", s["problems"])
+        self.assertEqual([r["cm"] for r in s["distances"]], [35, 55, 80])
+
+    def test_a_failed_distance_is_named(self):
+        import distances
+        by = [(35, [("run", self._rep(dist=350))]), (80, [("run", self._rep(dist=800, passed=False, seed=1))])]
+        s = distances.summarise(by)
+        self.assertEqual(s["verdict"], "FAIL")
+        self.assertIn("failed at 80 cm", s["problems"][0])
+
+    def test_a_run_off_its_distance_is_incomplete_not_a_weave_failure(self):
+        import distances
+        by = [(35, [("run", self._rep(dist=350))]), (80, [("run", self._rep(dist=600, seed=1))])]
+        s = distances.summarise(by, tol_mm=50.0)
+        self.assertEqual(s["verdict"], "INCOMPLETE")
+        self.assertTrue(any("80 cm" in p and "60 cm" in p for p in s["problems"]), s["problems"])
+
+    def test_crosstalk_changing_with_distance_is_noted(self):
+        import distances
+        by = [(35, [("run", self._rep(L=3.0, R=3.0, dist=350))]),
+              (80, [("run", self._rep(L=11.0, R=11.0, dist=800, seed=1))])]
+        s = distances.summarise(by)
+        self.assertTrue(any("changes with distance" in n for n in s["notes"]), s["notes"])
+
+    def test_runner_steers_each_distance_and_repeats_inside_it(self):
+        import json
+        import types
+        from unittest import mock
+        import distances
+        import weave_qa
+        calls = []
+
+        def fake_run(b, log):
+            calls.append((os.path.relpath(b.out, root), b.target_cm, b.sim_z_mm))
+            os.makedirs(os.path.join(b.out, "sweep"))
+            with open(os.path.join(b.out, "sweep", "sweep_report.json"), "w") as f:
+                json.dump(self._rep(dist=b.target_cm * 10, seed=len(calls)), f)
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as root:
+            a = types.SimpleNamespace(out=root, distances_cm="80,35", repeat=2, repeat_gap=0.0, no_speak=True,
+                                      max_crosstalk=15.0, tolerance_cm=5.0)
+            with mock.patch.object(weave_qa, "run", fake_run):
+                summ = weave_qa.run_distances(a, log=lambda *_: None)
+            self.assertEqual([(c[0].replace(os.sep, "/"), c[1]) for c in calls],
+                             [("d_35cm/run_01", 35.0), ("d_35cm/run_02", 35.0),
+                              ("d_80cm/run_01", 80.0), ("d_80cm/run_02", 80.0)])
+            self.assertEqual(calls[0][2], 350.0)
+            self.assertEqual(summ["verdict"], "PASS", summ["problems"])
+            self.assertEqual([r["runs"] for r in summ["distances"]], [2, 2])
+            with open(os.path.join(root, "distances.html"), encoding="utf-8") as f:
+                page = f.read()
+            self.assertIn("35 cm", page)
+            self.assertIn("d_35cm/series.html", page)
+            self.assertEqual(len(distances.load(root)), 2)
+
+    def test_needs_a_sweep_or_live_and_no_baseline(self):
+        import weave_qa
+        a = weave_qa.parse_args(["--distances-cm", "35,55,80"])
+        self.assertEqual(weave_qa.main_exit_code(a, weave_qa.pick_runner(a)), 2)
+        a = weave_qa.parse_args(["--live", "10", "--distances-cm", "35,55", "--baseline", "x"])
+        self.assertEqual(weave_qa.main_exit_code(a, weave_qa.pick_runner(a)), 2)
+
+
 @unittest.skipUnless(HAVE_CV, "the light on/off check needs numpy and opencv-python")
 class LightPair(unittest.TestCase):
     """lightpair.py: the light-off run is the reference for the reflection correction."""

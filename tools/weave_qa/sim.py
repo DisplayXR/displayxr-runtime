@@ -252,15 +252,19 @@ def render(s, out_path, ffmpeg=None, split=False, workers=None, log=print):
     return out_path
 
 
-def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None):
+def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None, z_mm=None):
     """--sim: a scenario name (rendered into the run folder, long enough for the run) or a video.
-    seed: the camera noise's (--repeat gives each run its own)."""
+    seed: the camera noise's (--repeat gives each run its own); z_mm: the camera's distance from
+    the screen (--distances-cm moves it), else the scenario's."""
     if os.path.isfile(spec):
         return spec
     if spec not in SCENARIOS:
         raise ValueError(f"--sim: {spec!r} is neither a video nor a scenario ({', '.join(SCENARIOS)})")
     s = scenario(spec, seed=seed)
-    if s["path"]["kind"] == "calib":
+    if z_mm is not None and s["path"]["kind"] != "calib":
+        s["path"] = dict(s["path"], z=float(z_mm))
+        if "at" in s["path"]:
+            s["path"]["at"] = [s["path"]["at"][0], s["path"]["at"][1], float(z_mm)]
         # every cued pose inside the recording: a longer video loses its last poses (the top and
         # bottom edges, which pin the vertical) off the end of a shorter --calibrate
         s["seconds"] = float(seconds)
@@ -392,6 +396,7 @@ def print_check(res):
 # ------------------------------------------------------------------ self-test: every scenario through weave_qa
 FEATURES = {
     "repeat": "--repeat 3 on good: each run its own camera noise, the series REPEATABLE",
+    "distances": "--distances-cm 35,55,80 on good: each run at its distance, every distance passed",
     "light-pair": "--light-pair: light-on then light-off; the light change seen, the correction closer to OFF",
     "baseline": "--save-baseline from good; good again = NO REGRESSION, bad-right = WORSE",
     "tracker-switch": "--sim good --sim-switch: the installed SR tracker really switched to the camera alone "
@@ -421,6 +426,19 @@ def _feature(name, root, mode, ffmpeg):
             res += [(f"{os.path.basename(d)} {n}", ok, t) for n, ok, t in check(d)]
         seeds = {load_truth(v)["scenario"]["seed"] for v in glob.glob(os.path.join(out, "run_*", "sim", "*.mp4"))}
         res.append(("own noise per run", len(seeds) == 3, f"seeds {sorted(seeds)}"))
+    elif name == "distances":
+        a, w = _wqa(["--sim", "good", "--out", out, "--no-report", "--distances-cm", "35,55,80"] + mode, ffmpeg)
+        code = w.main_exit_code(a, w.pick_runner(a))
+        with open(os.path.join(out, "distances.json")) as f:
+            summ = json.load(f)
+        res.append(("distances", code == 0 and summ["verdict"] == "PASS",
+                    f"{summ['verdict']} (exit {code}); " + "; ".join(summ["problems"] + summ["notes"])))
+        for r in summ["distances"]:
+            d = r["dist_mm"]
+            res.append((f"{r['cm']:g} cm measured", d is not None and abs(d - r["target_mm"]) <= 50.0,
+                        "--" if d is None else f"{d / 10:.1f} cm (asked {r['cm']:g})"))
+        for d in sorted(glob.glob(os.path.join(out, "d_*cm"))):
+            res += [(f"{os.path.basename(d)} {n}", ok, t) for n, ok, t in check(d)]
     elif name == "light-pair":
         a, w = _wqa(["--sim", "good", "--out", out, "--no-report", "--light-pair"] + mode, ffmpeg)
         r = w.run_light_pair(a, ask=lambda *_: (_ for _ in ()).throw(AssertionError("asked for Enter")))

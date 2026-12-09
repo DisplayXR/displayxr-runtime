@@ -166,7 +166,7 @@ def apply_sim(a, out, seconds, log):
     a.app_start_s = 0.0
     a.settle_s = min(a.settle_s or 0.5, 0.5)
     a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
-                                  seed=getattr(a, "sim_seed", None))
+                                  seed=getattr(a, "sim_seed", None), z_mm=getattr(a, "sim_z_mm", None))
     log(f"SIMULATED camera: {a.camera} (no app, no positioner, "
         + ("the installed tracker IS switched: --sim-switch)" if not a.no_switch else "no tracker switch)"))
     return a.camera
@@ -403,6 +403,55 @@ def run_repeat(a, log=print):
             spk.close()
     summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
     page = series.write(root, summ)
+    summ["out"] = root
+    log(f"{summ['verdict']}: {page}")
+    for p_ in summ["problems"] + summ["notes"]:
+        log(f"  - {p_}")
+    return summ
+
+
+def run_distances(a, log=print):
+    """--distances-cm 35,55,80: the same sweep (or live run) at each distance, near to far, each
+    in its own d_<cm>cm folder (with --repeat N, N runs there), then distances.py's page.
+    -> the distances summary."""
+    import copy
+    import distances
+    cms = distances.parse_cm(a.distances_cm)
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "dist_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    sim_ = bool(getattr(a, "sim", None))
+    spk = None
+    if not (a.no_speak or sim_):
+        import guide
+        spk = guide.Speaker()
+    try:
+        for k, cm in enumerate(cms, 1):
+            gap = 0 if (sim_ or k == 1) else a.repeat_gap
+            words = (f"Distance {k} of {len(cms)}: {cm:g} centimetres. Move the camera to {cm:g} centimetres"
+                     + (f". Starting in {gap:.0f} seconds." if gap else ". Starting."))
+            log(f"=== {words}")
+            if spk:
+                spk.say(words)
+            if gap:
+                time.sleep(gap)
+            b = copy.copy(a)
+            b.target_cm = cm                           # the live guide steers to it
+            b.sim_z_mm = cm * 10.0                     # --sim: the simulated camera sweeps there
+            b.out = os.path.join(root, distances.folder(cm))
+            try:
+                if getattr(a, "repeat", None):
+                    run_repeat(b, log)
+                else:
+                    run(b, log)
+            except (TargetError, RuntimeError) as e:
+                log(f"{cm:g} cm could not run: {e}")
+        if spk:
+            spk.say("All distances done.")
+    finally:
+        if spk:
+            spk.close()
+    summ = distances.summarise(distances.load(root), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
+    page = distances.write(root, summ)
     summ["out"] = root
     log(f"{summ['verdict']}: {page}")
     for p_ in summ["problems"] + summ["notes"]:
@@ -708,6 +757,10 @@ def parse_args(argv=None):
                          "every run's numbers and the spread between them (series.py)")
     ap.add_argument("--repeat-gap", type=float, default=10.0, metavar="SECONDS",
                     help="--repeat: pause between runs, to get the camera back to the start (default 10)")
+    ap.add_argument("--distances-cm", metavar="NEAR,DESIGN,FAR",
+                    help="the same --sweep / --live at each distance (cm from the screen, e.g. 35,55,80), near to "
+                         "far; the guide steers to each; with --repeat N, N runs per distance; then one page with "
+                         "every distance side by side (distances.py)")
     ap.add_argument("--light-pair", action="store_true",
                     help="the same --sweep / --live with the room light ON, then OFF (it asks you to switch it), and "
                          "a verdict on the reflection correction (lightpair.py)")
@@ -745,6 +798,14 @@ def pick_runner(a):
                 raise ValueError("--light-pair needs --sweep or --live")
             return {"passed": bool(run_light_pair(a)["light_changed"])}
         return light_pair
+    if getattr(a, "distances_cm", None):
+        def by_distance(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--distances-cm needs --sweep or --live")
+            if getattr(a, "baseline", None) or getattr(a, "save_baseline", None):
+                raise ValueError("--distances-cm does not take --baseline / --save-baseline yet")
+            return {"passed": run_distances(a)["passed"]}
+        return by_distance
     wants_baseline = bool(getattr(a, "baseline", None) or getattr(a, "save_baseline", None))
     if getattr(a, "repeat", None):
         def repeat(a):

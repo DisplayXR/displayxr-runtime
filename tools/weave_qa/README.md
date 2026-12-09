@@ -179,6 +179,25 @@ or fail. Runs at distances more than 60 mm apart get a note, because a spread ma
 from the distance and not the weave. `python tools/weave_qa/series.py RUN_DIR ...` summarises
 any runs after the fact.
 
+## Distances: near, design distance and far
+
+```
+python tools/weave_qa/weave_qa.py --live 45 --guide --distances-cm 35,55,80 --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--distances-cm` (with `--sweep` or `--live`) runs the same thing at each distance, near to
+far, each in its own `d_<cm>cm` folder. Before each one it says "distance 2 of 3: 55
+centimetres" and pauses (`--repeat-gap`), and with `--guide` the live guide steers to that
+distance (`--tolerance-cm` as usual). With `--repeat N` each distance gets N runs and its
+own repeatability page. `distances.py` then writes `distances.html` and `distances.json`, with
+one column per distance: median crosstalk per lens, the high reading, the share of time 3D ok,
+too high, 2D or swapped, where the camera really was, and pass or fail. The verdict is PASS
+when every distance passed and every run's median camera distance was within the tolerance;
+FAIL names the distances that failed; INCOMPLETE means a run was off its distance, so its
+numbers belong to another distance. A worse-lens median that changes by more than 3 points
+across distances gets a note. `python tools/weave_qa/distances.py ROOT` summarises after the
+fact. `--baseline` does not combine with it yet.
+
 ## Reports and optional filters
 
 Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
@@ -257,7 +276,7 @@ would:
 ```
 python tools/weave_qa/sim.py list
 python tools/weave_qa/sim.py selftest                       # good, bad-right, flat, swapped
-python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still calib repeat light-pair baseline
+python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still calib repeat distances light-pair baseline
 python tools/weave_qa/weave_qa.py --sim bad-right --sweep 16 --no-report    # one run, by hand
 python tools/weave_qa/sim.py check <run folder>
 ```
