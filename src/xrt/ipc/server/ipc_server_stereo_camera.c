@@ -92,6 +92,15 @@
  * px, |b| <= 2 px / 100 px), gated (>= 50 matches over >= 3 frames),
  * re-verified on every re-open, and DXR_STEREO_CAMERA_REFINE=0 turns it off.
  *
+ * Frame motion — a plug-in whose lenses run free reports per frame the
+ * inter-eye capture gap and the late eye's rotation over it
+ * (stereo_camera_get_frame_motion). A RECTIFIED frame with a valid, sane
+ * report is remapped with a per-camera copy of the grid maps whose late eye
+ * is rebuilt for that rotation (rectifier_motion_prepare, camera thread, lock
+ * released); everything else (RAW, hardware-buffer transports, stills, the
+ * worker's RAW samples) is untouched. DXR_STEREO_CAMERA_FRAME_MOTION /
+ * debug.dxr.scam_frame_motion = 0 turns it off.
+ *
  * Sources (Amendment 4) — a camera comes from the active plug-in's
  * stereo_camera_* slots or from the service's own vendor-neutral UVC
  * side-by-side source (util/u_stereo_uvc.h over os/os_uvc_capture.h: Media
@@ -220,6 +229,22 @@ DEBUG_GET_ONCE_BOOL_OPTION(app_share_dev, "DXR_APP_SHARE_DEV", false)
 // "link" = a synthetic in-process registrant over the share-link core (ADR-061
 // arm 2), "both" = both.
 DEBUG_GET_ONCE_OPTION(app_share_fake, "DXR_APP_SHARE_FAKE", NULL)
+
+/*
+ * Frame motion (xrt_plugin_iface::stereo_camera_get_frame_motion): sanity
+ * limits on what a plug-in reports. A frame outside them is rectified as
+ * before (no correction) and counted; nothing is ever extrapolated.
+ */
+//! |gap| above this many frame periods is not a pairing the correction models.
+#define MOTION_MAX_GAP_PERIODS 1.5
+//! The frame period assumed while the source's rate is not known yet.
+#define MOTION_FALLBACK_PERIOD_NS (100.0 * 1000.0 * 1000.0)
+//! Rotation over one gap above this is not hand-held motion (a glitch, a wrong unit).
+#define MOTION_MAX_ANGLE_RAD (5.0 * 3.14159265358979323846 / 180.0)
+//! |quaternion| further than this from 1 = not a rotation.
+#define MOTION_QUAT_NORM_TOL 1e-3
+//! The throttled INFO with the counts.
+#define MOTION_LOG_PERIOD_NS (10ll * 1000 * 1000 * 1000)
 
 /*!
  * ADR-061: app entries live in their OWN table (mgr->apps), never in cams[]
@@ -638,6 +663,24 @@ struct scam_rectifier
 	uint64_t count;
 
 	/*
+	 * Frame motion (camera thread only, like apply; the worker never touches
+	 * these). @ref mlut: a coarse-grid copy of the maps whose LATE eye is
+	 * rebuilt per frame for that frame's rotation (rectifier_motion_prepare);
+	 * the early eye stays bit-identical to its pristine source (@ref lut when
+	 * it is a grid, else @ref mbase, a grid built for the purpose). Rebuilt
+	 * from scratch whenever @ref lut_gen moves (any change of lut / geo).
+	 * @ref use_mlut is set only around one apply.
+	 */
+	uint64_t lut_gen;
+	uint64_t mlut_gen;    //!< lut_gen the motion maps were built for
+	bool mlut_ok;         //!< mlut (+ mbase) built for mlut_gen
+	bool mlut_failed;     //!< could not be built for mlut_gen (not retried until lut_gen moves)
+	bool mlut_rotated[2]; //!< that eye of mlut currently differs from its pristine source
+	bool use_mlut;        //!< the next apply remaps with mlut
+	struct u_stereo_rectify_lut mlut[2];
+	struct u_stereo_rectify_lut mbase[2];
+
+	/*
 	 * Online vertical-alignment refinement. Everything below is guarded by the
 	 * manager lock except where noted. The worker never touches geo, and reads
 	 * lut[0] only while a RAW job is pending (job_pending && job_is_raw): the
@@ -757,6 +800,45 @@ struct scam_link
 struct scam_link_src;
 struct scam_fake_link;
 
+//! Frame motion of the frame the camera thread is on, checked (motion_from_plugin).
+struct scam_motion_frame
+{
+	bool valid;        //!< correct this frame
+	uint32_t late_eye; //!< 0 = left, 1 = right
+	double early_from_late[9];
+	int64_t gap_ns;
+	double angle_rad;
+};
+
+//! Why a reported frame motion was not used (counted, never logged per frame).
+enum scam_motion_reject
+{
+	MOTION_REJECT_EYE = 0,   //!< late_eye out of range or against the gap's sign
+	MOTION_REJECT_GAP = 1,   //!< |gap| above MOTION_MAX_GAP_PERIODS frame periods
+	MOTION_REJECT_QUAT = 2,  //!< not finite, or not a unit quaternion
+	MOTION_REJECT_ANGLE = 3, //!< above MOTION_MAX_ANGLE_RAD
+	MOTION_REJECT_COUNT = 4,
+};
+
+/*!
+ * Frame motion per camera (xrt_plugin_iface::stereo_camera_get_frame_motion).
+ * @ref cur: camera thread only. Counters: camera thread, manager lock held.
+ */
+struct scam_motion
+{
+	//! A plug-in camera whose plug-in fills the slot and the switch is on: asked every frame.
+	bool asked;
+	struct scam_motion_frame cur;
+	//! Since the last INFO: frames reported valid, rectified corrected, rejected per reason, no maps.
+	uint64_t reported, corrected, no_maps;
+	uint64_t rejected[MOTION_REJECT_COUNT];
+	double gap_abs_sum_ns, angle_sum_rad; //!< over the corrected frames
+	int64_t log_ns;
+	//! Since the camera was registered (status / tests).
+	uint64_t total_corrected, total_rejected;
+	bool first_logged; //!< the one WARN at the first corrected frame of this service run
+};
+
 struct scam_camera
 {
 	uint32_t index; //!< stream key: position in mgr->cams, or APP_SLOT_BASE + position in mgr->apps
@@ -807,6 +889,8 @@ struct scam_camera
 	//! reports once known (the plug-in's enumerate-time rate is a guess, and
 	//! was 2x wrong on the Leia SR tracking camera).
 	struct u_stereo_camera_rate_meter rate_meter;
+	//! Frame motion (inter-eye capture gap + rotation, see struct scam_motion).
+	struct scam_motion motion;
 	bool rate_logged;
 	int64_t last_stats_log_ns;
 
@@ -1024,6 +1108,14 @@ struct ipc_server_stereo_camera
 	 */
 	bool gpu_enabled;
 	bool gpu_switch;   //!< the kill switch alone (logged)
+	/*!
+	 * Frame motion (xrt_plugin_iface::stereo_camera_get_frame_motion): the
+	 * switch (DXR_STEREO_CAMERA_FRAME_MOTION / debug.dxr.scam_frame_motion,
+	 * default ON, read once here). On = a frame the plug-in reports a valid
+	 * rotation for is rectified with its late eye turned back; nothing changes
+	 * for a plug-in without the slot or a frame it reports nothing for.
+	 */
+	bool motion_switch;
 	bool gpu_platform; //!< the platform has hardware buffers
 	struct ipc_server_stereo_camera_gpu_ops gpu;
 	uint64_t gpu_next_uid;
@@ -2567,22 +2659,24 @@ rectify_cpu_into(struct scam_rectifier *r,
 		return false;
 	}
 	int64_t t0 = os_monotonic_get_ns();
+	// Frame motion: this frame's maps (the late eye turned), see rectifier_motion_prepare.
+	const struct u_stereo_rectify_lut *L = r->use_mlut ? r->mlut : r->lut;
 	switch (in->format) {
 	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8:
-		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		u_stereo_rectify_lut_apply(&L[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
 		                           lay->pitch[0]);
 		break;
 	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12:
 		if (in->planes[1] == NULL) {
 			return false;
 		}
-		u_stereo_rectify_lut_apply(&r->lut[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		u_stereo_rectify_lut_apply(&L[0], 1, in->planes[0], in->pitches[0], dst + lay->offset[0],
 		                           lay->pitch[0]);
-		u_stereo_rectify_lut_apply(&r->lut[1], 2, in->planes[1], in->pitches[1], dst + lay->offset[1],
+		u_stereo_rectify_lut_apply(&L[1], 2, in->planes[1], in->pitches[1], dst + lay->offset[1],
 		                           lay->pitch[1]);
 		break;
 	case XRT_PLUGIN_STEREO_CAMERA_FORMAT_BGRA8:
-		u_stereo_rectify_lut_apply(&r->lut[0], 4, in->planes[0], in->pitches[0], dst + lay->offset[0],
+		u_stereo_rectify_lut_apply(&L[0], 4, in->planes[0], in->pitches[0], dst + lay->offset[0],
 		                           lay->pitch[0]);
 		break;
 	default: return false;
@@ -2697,6 +2791,10 @@ rectifier_destroy(struct scam_rectifier **rp)
 	}
 	u_stereo_rectify_lut_fini(&r->lut[0]);
 	u_stereo_rectify_lut_fini(&r->lut[1]);
+	for (int p = 0; p < 2; p++) {
+		u_stereo_rectify_lut_fini(&r->mlut[p]);
+		u_stereo_rectify_lut_fini(&r->mbase[p]);
+	}
 	if (r->pending_ready) {
 		u_stereo_rectify_lut_fini(&r->pending_lut[0]);
 		u_stereo_rectify_lut_fini(&r->pending_lut[1]);
@@ -2710,6 +2808,88 @@ rectifier_destroy(struct scam_rectifier **rp)
 	free(r->buf);
 	free(r);
 	*rp = NULL;
+}
+
+//! Frame motion: the unturned grid maps of plane @p p (the rectifier's own, or the grid built beside its taps).
+static const struct u_stereo_rectify_lut *
+rectifier_motion_pristine(const struct scam_rectifier *r, uint32_t p)
+{
+	return r->lut[p].grid != 0 ? &r->lut[p] : &r->mbase[p];
+}
+
+/*!
+ * Frame motion, camera thread, manager lock RELEASED (like apply): make @ref
+ * scam_rectifier::mlut the maps of a frame whose eye @p late_eye turned by
+ * @p early_from_late (row-major) since the other eye's capture. Builds the
+ * motion maps first when the rectifier's maps changed. @return false = no
+ * correction possible for this frame (it is rectified with the plain maps).
+ */
+static bool
+rectifier_motion_prepare(struct scam_rectifier *r, uint32_t late_eye, const double early_from_late[9])
+{
+	if (r->passthrough || r->apply != rectify_apply_cpu || late_eye > 1) {
+		return false;
+	}
+	if (r->mlut_gen != r->lut_gen || (!r->mlut_ok && !r->mlut_failed)) {
+		for (int p = 0; p < 2; p++) {
+			u_stereo_rectify_lut_fini(&r->mlut[p]);
+			u_stereo_rectify_lut_fini(&r->mbase[p]);
+		}
+		r->mlut_gen = r->lut_gen;
+		r->mlut_ok = false;
+		r->mlut_failed = false;
+		r->mlut_rotated[0] = r->mlut_rotated[1] = false;
+		bool ok = true;
+		for (uint32_t p = 0; ok && p < 2; p++) {
+			const struct u_stereo_rectify_lut *src = &r->lut[p];
+			if (src->grid == 0) {
+				// Per-pixel taps (the desktop default): a grid of the same maps,
+				// built once per geometry, is the pristine source instead.
+				ok = u_stereo_rectify_lut_init_ex(&r->mbase[p], &r->geo, src->sub,
+				                                  U_STEREO_RECTIFY_GRID_AUTO,
+				                                  u_stereo_rectify_have_neon()) &&
+				     r->mbase[p].grid != 0;
+				src = &r->mbase[p];
+			}
+			ok = ok && u_stereo_rectify_lut_clone(&r->mlut[p], src);
+		}
+		if (!ok) {
+			for (int p = 0; p < 2; p++) {
+				u_stereo_rectify_lut_fini(&r->mlut[p]);
+				u_stereo_rectify_lut_fini(&r->mbase[p]);
+			}
+			r->mlut_failed = true;
+			U_LOG_W(
+			    "stereo camera %llu: frame-motion maps could not be built for this calibration (no "
+			    "coarse grid within budget) — frames are rectified without the correction",
+			    (unsigned long long)r->camera_id);
+			return false;
+		}
+		r->mlut_ok = true;
+	}
+	if (!r->mlut_ok) {
+		return false;
+	}
+	const uint32_t early = 1u - late_eye;
+	if (r->mlut_rotated[early]) {
+		// The previous corrected frame turned the other eye: back to its plain map.
+		for (uint32_t p = 0; p < 2; p++) {
+			(void)u_stereo_rectify_lut_copy_eye(&r->mlut[p], rectifier_motion_pristine(r, p), early);
+		}
+		r->mlut_rotated[early] = false;
+	}
+	r->mlut_rotated[late_eye] = true;
+	for (uint32_t p = 0; p < 2; p++) {
+		if (!u_stereo_rectify_lut_set_eye_motion(&r->mlut[p], &r->geo, late_eye, early_from_late)) {
+			for (uint32_t q = 0; q < 2; q++) {
+				(void)u_stereo_rectify_lut_copy_eye(&r->mlut[q], rectifier_motion_pristine(r, q),
+				                                    late_eye);
+			}
+			r->mlut_rotated[late_eye] = false;
+			return false;
+		}
+	}
+	return true;
 }
 
 //! Stop and join the refinement worker (manager lock NOT held).
@@ -2992,6 +3172,7 @@ rectifier_swap_pending_locked(struct scam_camera *cam)
 	r->geo = r->pending_geo;
 	r->lut[0] = r->pending_lut[0];
 	r->lut[1] = r->pending_lut[1];
+	r->lut_gen++; // frame motion: its maps follow
 	r->pending_ready = false;
 	// A folded-in correction needs real maps: a nominal pass-through ends here.
 	r->passthrough = false;
@@ -3215,6 +3396,7 @@ rectifier_resize_locked(struct ipc_server_stereo_camera *m, struct scam_camera *
 	r->geo = g;
 	r->lut[0] = lut[0];
 	r->lut[1] = lut[1];
+	r->lut_gen++;  // frame motion: its maps follow
 	r->in = plain; // the worker folds its correction in on top of this
 	if (r->pending_ready) {
 		// Built by the worker for the old size: worthless now.
@@ -5994,6 +6176,136 @@ gpu_sweep_all_locked(struct ipc_server_stereo_camera *m)
 }
 
 /*!
+ * Frame motion: check what the plug-in reported for one frame and turn it into
+ * a rotation matrix. @p period_ns: the source's frame period (0 = unknown).
+ * @return -1 = nothing to correct (not reported, or no valid rotation), 0 = use
+ *         it (@p out filled), else 1 + the enum scam_motion_reject reason.
+ */
+static int
+motion_from_plugin(const struct xrt_plugin_stereo_camera_frame_motion *pm,
+                   double period_ns,
+                   struct scam_motion_frame *out)
+{
+	memset(out, 0, sizeof(*out));
+	const uint32_t gap_bits =
+	    XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_MEASURED | XRT_PLUGIN_STEREO_CAMERA_MOTION_GAP_ESTIMATED;
+	if ((pm->flags & XRT_PLUGIN_STEREO_CAMERA_MOTION_ROTATION_VALID) == 0 || (pm->flags & gap_bits) == 0) {
+		return -1;
+	}
+	if (pm->late_eye > 1 || (pm->gap_ns > 0 && pm->late_eye != 1) || (pm->gap_ns < 0 && pm->late_eye != 0)) {
+		return 1 + MOTION_REJECT_EYE;
+	}
+	const double period = period_ns > 0.0 ? period_ns : MOTION_FALLBACK_PERIOD_NS;
+	const double gap_abs = pm->gap_ns < 0 ? -(double)pm->gap_ns : (double)pm->gap_ns;
+	if (gap_abs > MOTION_MAX_GAP_PERIODS * period) {
+		return 1 + MOTION_REJECT_GAP;
+	}
+	double q[4];
+	double n2 = 0.0;
+	for (int i = 0; i < 4; i++) {
+		q[i] = (double)pm->late_eye_rotation[i];
+		if (!isfinite(q[i])) {
+			return 1 + MOTION_REJECT_QUAT;
+		}
+		n2 += q[i] * q[i];
+	}
+	const double n = sqrt(n2);
+	if (!(fabs(n - 1.0) <= MOTION_QUAT_NORM_TOL)) {
+		return 1 + MOTION_REJECT_QUAT;
+	}
+	for (int i = 0; i < 4; i++) {
+		q[i] /= n;
+	}
+	const double x = q[0], y = q[1], z = q[2], w = q[3];
+	const double angle = 2.0 * atan2(sqrt(x * x + y * y + z * z), fabs(w));
+	if (angle > MOTION_MAX_ANGLE_RAD) {
+		return 1 + MOTION_REJECT_ANGLE;
+	}
+	// Row-major R(q): d_early = R * d_late (xrt_plugin_stereo_camera_frame_motion).
+	double *m = out->early_from_late;
+	m[0] = 1.0 - 2.0 * (y * y + z * z);
+	m[1] = 2.0 * (x * y - z * w);
+	m[2] = 2.0 * (x * z + y * w);
+	m[3] = 2.0 * (x * y + z * w);
+	m[4] = 1.0 - 2.0 * (x * x + z * z);
+	m[5] = 2.0 * (y * z - x * w);
+	m[6] = 2.0 * (x * z - y * w);
+	m[7] = 2.0 * (y * z + x * w);
+	m[8] = 1.0 - 2.0 * (x * x + y * y);
+	out->valid = true;
+	out->late_eye = pm->late_eye;
+	out->gap_ns = pm->gap_ns;
+	out->angle_rad = angle;
+	return 0;
+}
+
+/*!
+ * Camera thread, lock RELEASED, right after a WAIT_OK and before the frame is
+ * released: ask the plug-in for the frame's motion (cam->motion.cur). Returns
+ * the motion_from_plugin verdict (-1 = nothing reported or not asked).
+ */
+static int
+motion_fetch(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src)
+{
+	memset(&cam->motion.cur, 0, sizeof(cam->motion.cur));
+	if (!cam->motion.asked || cam->source != XRT_STEREO_CAMERA_SOURCE_PLUGIN ||
+	    !XRT_PLUGIN_IFACE_SLOT_PRESENT(m->iface, stereo_camera_get_frame_motion)) {
+		return -1;
+	}
+	struct xrt_plugin_stereo_camera_frame_motion pm;
+	memset(&pm, 0, sizeof(pm));
+	pm.struct_size = (uint32_t)sizeof(pm);
+	pm.late_eye_rotation[3] = 1.0f;
+	if (m->iface->stereo_camera_get_frame_motion((struct xrt_plugin_stereo_camera *)src, &pm) != XRT_SUCCESS) {
+		return -1;
+	}
+	const float hz = source_rate_hz(cam);
+	return motion_from_plugin(&pm, hz > 0.0f ? 1e9 / (double)hz : 0.0, &cam->motion.cur);
+}
+
+//! Camera thread, lock held: count one frame's verdict, and the throttled INFO.
+static void
+motion_account_locked(struct scam_camera *cam, int verdict, int64_t now)
+{
+	struct scam_motion *mo = &cam->motion;
+	if (!mo->asked) {
+		return;
+	}
+	if (verdict == 0) {
+		mo->reported++;
+	} else if (verdict > 0) {
+		mo->rejected[verdict - 1]++;
+		mo->total_rejected++;
+	}
+	if (mo->log_ns == 0) {
+		mo->log_ns = now;
+	}
+	if (now - mo->log_ns < MOTION_LOG_PERIOD_NS) {
+		return;
+	}
+	const uint64_t rej = mo->rejected[0] + mo->rejected[1] + mo->rejected[2] + mo->rejected[3];
+	if (mo->reported + rej > 0) {
+		U_LOG_I(
+		    "stereo camera %llu: frame motion over %.0f s — %llu reported valid, %llu rectified corrected "
+		    "(mean |gap| %.2f ms, mean rotation %.3f deg), %llu without maps; rejected: %llu eye, %llu gap, "
+		    "%llu quaternion, %llu angle",
+		    (unsigned long long)cam->camera_id, (double)(now - mo->log_ns) * 1e-9,
+		    (unsigned long long)mo->reported, (unsigned long long)mo->corrected,
+		    mo->corrected > 0 ? mo->gap_abs_sum_ns * 1e-6 / (double)mo->corrected : 0.0,
+		    mo->corrected > 0 ? mo->angle_sum_rad * (180.0 / 3.14159265358979323846) / (double)mo->corrected
+		                      : 0.0,
+		    (unsigned long long)mo->no_maps, (unsigned long long)mo->rejected[MOTION_REJECT_EYE],
+		    (unsigned long long)mo->rejected[MOTION_REJECT_GAP],
+		    (unsigned long long)mo->rejected[MOTION_REJECT_QUAT],
+		    (unsigned long long)mo->rejected[MOTION_REJECT_ANGLE]);
+	}
+	mo->reported = mo->corrected = mo->no_maps = 0;
+	memset(mo->rejected, 0, sizeof(mo->rejected));
+	mo->gap_abs_sum_ns = mo->angle_sum_rad = 0.0;
+	mo->log_ns = now;
+}
+
+/*!
  * Camera thread, lock held: one source frame @p f with pixels (CPU delivery, or a
  * CPU-mappable GPU frame packed by gpu_serve_cpu_locked) through rectify,
  * refinement and publish to the shared-memory streams. @p arrived: the frame
@@ -6077,11 +6389,37 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 				d.s = NULL;
 			}
 			direct_slot = d.s != NULL ? d.slot : -1;
+			const struct scam_motion_frame *mf = &cam->motion.cur; // camera thread only
 			os_mutex_unlock(&m->lock);
+			// Frame motion: this frame's late eye turned back to the early eye's instant.
+			const bool motion =
+			    mf->valid && rectifier_motion_prepare(rect, mf->late_eye, mf->early_from_late);
+			rect->use_mlut = motion;
 			bool ok =
 			    d.s != NULL ? rectify_cpu_into(rect, f, d.dst, &d.lay, &rf) : rect->apply(rect, f, &rf);
+			rect->use_mlut = false;
 			bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
 			os_mutex_lock(&m->lock);
+			if (mf->valid && want_rect) {
+				struct scam_motion *mo = &cam->motion;
+				if (motion && ok) {
+					mo->corrected++;
+					mo->total_corrected++;
+					mo->gap_abs_sum_ns += mf->gap_ns < 0 ? -(double)mf->gap_ns : (double)mf->gap_ns;
+					mo->angle_sum_rad += mf->angle_rad;
+					if (!mo->first_logged) {
+						mo->first_logged = true;
+						U_LOG_W(
+						    "stereo camera %llu: first frame-motion corrected RECTIFIED frame "
+						    "(gap %.2f ms, %s eye late, %.3f deg)",
+						    (unsigned long long)cam->camera_id, (double)mf->gap_ns * 1e-6,
+						    mf->late_eye == 1 ? "right" : "left",
+						    mf->angle_rad * (180.0 / 3.14159265358979323846));
+					}
+				} else if (!motion) {
+					mo->no_maps++;
+				}
+			}
 			if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
 				direct_stream = -1;
 			}
@@ -6429,8 +6767,13 @@ camera_thread(void *ptr)
 				res.eye_time_ns[1] = pr.eye_time_ns[1];
 			}
 		}
+		// The frame's inter-eye gap + rotation, before it is released (frame motion).
+		const int motion_verdict = w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK ? motion_fetch(m, cam, src) : -1;
 		os_mutex_lock(&m->lock);
 		now = os_monotonic_get_ns();
+		if (w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK) {
+			motion_account_locked(cam, motion_verdict, now);
+		}
 
 		switch (w) {
 		case XRT_PLUGIN_STEREO_CAMERA_WAIT_OK: {
@@ -7306,6 +7649,20 @@ insert_camera_locked(struct ipc_server_stereo_camera *m, struct scam_candidate *
 		        : !m->gpu_switch   ? "off (DXR_STEREO_CAMERA_GPU_BUFFERS / debug.dxr.scam_gpu_buffers)"
 		        : !m->gpu_platform ? "off (no hardware buffers on this platform)"
 		                           : "not offered (monochrome, tracking-shared or budget too small)");
+	}
+	// Frame motion: fixed for the service run, like the slots.
+	if (c->source == XRT_STEREO_CAMERA_SOURCE_PLUGIN &&
+	    XRT_PLUGIN_IFACE_SLOT_PRESENT(m->iface, stereo_camera_get_frame_motion)) {
+		cam->motion.asked = m->motion_switch;
+		U_LOG_W(
+		    "stereo camera %llu \"%s\": the plug-in reports per-frame motion (inter-eye capture gap + "
+		    "rotation) — frame-motion correction %s",
+		    (unsigned long long)c->camera_id, c->info.display_name,
+		    !m->motion_switch ? "OFF (DXR_STEREO_CAMERA_FRAME_MOTION / debug.dxr.scam_frame_motion)"
+		    : cam->rect != NULL
+		        ? "ON for RECTIFIED frames the plug-in reports a valid rotation for"
+		        : "available, but this camera is not rectified by the service (RAW frames are never "
+		          "corrected)");
 	}
 	cam->ctl.struct_size = (uint32_t)sizeof(cam->ctl);
 	cam->mgr = m;
@@ -8345,6 +8702,30 @@ gpu_kill_switch_on(void)
 	return false;
 }
 
+/*!
+ * The frame-motion switch, read once at create: DXR_STEREO_CAMERA_FRAME_MOTION
+ * in the environment wins; on Android the short property
+ * debug.dxr.scam_frame_motion (as debug.dxr.scam_gpu_buffers: the generic
+ * debug.xrt.DXR_... spelling exceeds the 31-character property-name limit).
+ * Default ON: the correction only ever engages for frames a plug-in reports a
+ * valid rotation for, so OFF is the kill switch.
+ */
+static bool
+motion_switch_on(void)
+{
+	const char *e = getenv("DXR_STEREO_CAMERA_FRAME_MOTION");
+	if (e != NULL && e[0] != '\0') {
+		return debug_string_to_bool(e);
+	}
+#ifdef XRT_OS_ANDROID
+	char v[PROP_VALUE_MAX] = {0};
+	if (__system_property_get("debug.dxr.scam_frame_motion", v) > 0) {
+		return debug_string_to_bool(v);
+	}
+#endif
+	return true;
+}
+
 struct ipc_server_stereo_camera *
 ipc_server_stereo_camera_create(struct xrt_instance *xinst)
 {
@@ -8387,6 +8768,7 @@ ipc_server_stereo_camera_create_ex(struct xrt_instance *xinst, const struct ipc_
 	m->gpu_switch = opts != NULL && opts->gpu_buffers != 0 ? opts->gpu_buffers > 0 : gpu_kill_switch_on();
 	m->gpu_platform = m->gpu.platform_has_buffers;
 	m->gpu_enabled = m->gpu_switch && m->gpu_platform;
+	m->motion_switch = opts != NULL && opts->frame_motion != 0 ? opts->frame_motion > 0 : motion_switch_on();
 	for (uint32_t i = 0; i < GPU_FENCE_QUEUE_MAX; i++) {
 		m->fences[i].fd = -1;
 	}
@@ -10807,6 +11189,8 @@ ipc_server_stereo_camera_get_status(struct ipc_server_stereo_camera_status *out)
 			out->refine_measures += r->measure_count;
 			out->refine_worker_remaps += r->raw_jobs;
 		}
+		out->frame_motion_corrected += m->cams[i].motion.total_corrected;
+		out->frame_motion_rejected += m->cams[i].motion.total_rejected;
 		struct ipc_server_stereo_camera_gpu_totals t;
 		gpu_period_totals_locked(m, &m->cams[i], &t);
 		out->gpu.periods += t.periods;

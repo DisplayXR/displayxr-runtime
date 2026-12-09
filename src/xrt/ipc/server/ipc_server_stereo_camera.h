@@ -201,6 +201,13 @@ struct ipc_server_stereo_camera_options
 	int32_t gpu_buffers;
 	//! Buffer / fence seams (NULL = the platform's).
 	const struct ipc_server_stereo_camera_gpu_ops *gpu_ops;
+
+	/*!
+	 * Frame-motion correction (xrt_plugin_iface::stereo_camera_get_frame_motion):
+	 * 0 = DXR_STEREO_CAMERA_FRAME_MOTION / debug.dxr.scam_frame_motion (default
+	 * on), > 0 on, < 0 off.
+	 */
+	int32_t frame_motion;
 };
 
 struct ipc_server_stereo_camera *
@@ -578,6 +585,13 @@ struct ipc_server_stereo_camera_status
 	uint64_t frame_rectifies;
 	uint64_t refine_measures;
 	uint64_t refine_worker_remaps;
+	/*
+	 * Frame motion (xrt_plugin_iface::stereo_camera_get_frame_motion), summed
+	 * over the cameras: RECTIFIED frames rectified with the late eye turned
+	 * back, and reported motions the sanity limits refused.
+	 */
+	uint64_t frame_motion_corrected;
+	uint64_t frame_motion_rejected;
 	//! Spec v9 §5.10: each camera's current (or last) GPU-delivery period, summed over the cameras.
 	struct ipc_server_stereo_camera_gpu_totals gpu;
 };

@@ -1330,3 +1330,215 @@ TEST_CASE("stereo rectify: CPU cost per 2x1280x720 NV12 pair, taps vs grid", "[.
 		u_stereo_rectify_lut_fini(&p.luv);
 	}
 }
+
+
+/*
+ *
+ * Frame motion: the late eye of a pair turned by a known rotation over the
+ * inter-eye capture gap (u_stereo_rectify_map_point_motion and the per-frame
+ * grid rebuild the service uses, u_stereo_rectify_lut_set_eye_motion).
+ *
+ */
+
+namespace {
+
+//! Row-major rotation about +y (OpenCV camera frame: +x right, +y down, +z forward).
+void
+yaw_matrix(double theta, double m[9])
+{
+	const double c = std::cos(theta), s = std::sin(theta);
+	const double r[9] = {c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c};
+	std::memcpy(m, r, sizeof(r));
+}
+
+//! An ideal parallel pair: one undistorted pinhole, identity rotation, 60 mm baseline.
+u_stereo_rectify_input
+ideal_pair(uint32_t w, uint32_t h, double f)
+{
+	u_stereo_rectify_input in;
+	std::memset(&in, 0, sizeof(in));
+	in.width = w;
+	in.height = h;
+	for (int e = 0; e < 2; e++) {
+		in.eye[e].fx = in.eye[e].fy = f;
+		in.eye[e].cx = (w - 1) * 0.5;
+		in.eye[e].cy = (h - 1) * 0.5;
+		in.eye[e].model = U_STEREO_RECTIFY_MODEL_NONE;
+	}
+	in.R[0][0] = in.R[1][1] = in.R[2][2] = 1.0;
+	in.T[0] = -60.0;
+	return in;
+}
+
+} // namespace
+
+TEST_CASE("frame motion: a yaw of theta moves the late eye's picture by f tan(theta), either eye, either sign",
+          "[stereo_rectify][frame_motion]")
+{
+	const u_stereo_rectify_input in = ideal_pair(640, 480, 500.0);
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	for (uint32_t e = 0; e < 2; e++) {
+		for (double deg : {1.5, -1.5, 0.3}) {
+			INFO("eye " << e << ", yaw " << deg << " deg");
+			const double th = deg * k_pi / 180.0;
+			double m[9];
+			yaw_matrix(th, m);
+			// What the raw principal ray shows lands f tan(theta) to the +x side
+			// (for theta > 0) in the corrected output, on the same row.
+			double x0, y0, x1, y1;
+			REQUIRE(u_stereo_rectify_map_point(&r, e, r.cx, r.cy, &x0, &y0));
+			REQUIRE(u_stereo_rectify_map_point_motion(&r, e, r.cx + r.f * std::tan(th), r.cy, m, &x1, &y1));
+			CHECK(x1 == Catch::Approx(x0).margin(1e-6));
+			CHECK(y1 == Catch::Approx(y0).margin(1e-6));
+			// Equivalently: the output's principal point samples the raw image
+			// f tan(theta) to the -x side.
+			REQUIRE(u_stereo_rectify_map_point_motion(&r, e, r.cx, r.cy, m, &x1, &y1));
+			CHECK(x1 == Catch::Approx(x0 - r.raw[e].fx * std::tan(th)).margin(1e-6));
+			CHECK(y1 == Catch::Approx(y0).margin(1e-9));
+		}
+	}
+}
+
+TEST_CASE("frame motion: no motion is bit-identical to today's map, on a real calibration",
+          "[stereo_rectify][frame_motion]")
+{
+	u_stereo_rectify_input in = input_1280x720_radtan8();
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	const double ident[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+	for (uint32_t e = 0; e < 2; e++) {
+		for (double v = 0.0; v < r.height; v += 37.0) {
+			for (double u = 0.0; u < r.width; u += 41.0) {
+				double xa, ya, xb, yb, xc, yc;
+				const bool a = u_stereo_rectify_map_point(&r, e, u, v, &xa, &ya);
+				const bool b = u_stereo_rectify_map_point_motion(&r, e, u, v, nullptr, &xb, &yb);
+				const bool c = u_stereo_rectify_map_point_motion(&r, e, u, v, ident, &xc, &yc);
+				REQUIRE(a == b);
+				REQUIRE(a == c);
+				if (a) {
+					CHECK(xa == xb);
+					CHECK(ya == yb);
+					CHECK(xa == xc);
+					CHECK(ya == yc);
+				}
+			}
+		}
+	}
+}
+
+TEST_CASE("frame motion: the per-frame grid rebuild turns one eye only, and copy_eye undoes it bit for bit",
+          "[stereo_rectify][frame_motion]")
+{
+	u_stereo_rectify_input in = input_1280x720_radtan8();
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	for (uint32_t sub : {1u, 2u}) {
+		INFO("sub " << sub);
+		u_stereo_rectify_lut base, ml;
+		REQUIRE(u_stereo_rectify_lut_init_ex(&base, &r, sub, 16, false));
+		REQUIRE(base.grid == 16);
+		REQUIRE(u_stereo_rectify_lut_clone(&ml, &base));
+		const size_t eye_nodes = 2 * (size_t)base.gw * base.gh;
+		const size_t bits = ((size_t)base.width + 7) / 8 * base.height;
+		const size_t spans = 2 * 2 * (size_t)base.height;
+		CHECK(std::memcmp(ml.gxy, base.gxy, sizeof(int32_t) * 2 * eye_nodes) == 0);
+
+		// Identity motion: the turned eye's nodes are today's, bit for bit.
+		const double ident[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+		REQUIRE(u_stereo_rectify_lut_set_eye_motion(&ml, &r, 1, ident));
+		CHECK(std::memcmp(ml.gxy + eye_nodes, base.gxy + eye_nodes, sizeof(int32_t) * eye_nodes) == 0);
+
+		// A 1 degree yaw of the right eye.
+		double m[9];
+		yaw_matrix(1.0 * k_pi / 180.0, m);
+		REQUIRE(u_stereo_rectify_lut_set_eye_motion(&ml, &r, 1, m));
+		// The left eye is untouched.
+		CHECK(std::memcmp(ml.gxy, base.gxy, sizeof(int32_t) * eye_nodes) == 0);
+		bool left_same = true;
+		for (uint32_t y = 0; y < base.height; y++) {
+			left_same = left_same && ml.span[(y * 2 + 0) * 2] == base.span[(y * 2 + 0) * 2] &&
+			            ml.span[(y * 2 + 0) * 2 + 1] == base.span[(y * 2 + 0) * 2 + 1];
+		}
+		CHECK(left_same);
+		// The right eye's grid positions follow the exact rotated map (the
+		// grid's own interpolation budget, plus a little for the turn).
+		const uint32_t ew = base.width / 2;
+		const double half = (sub - 1) * 0.5;
+		double worst = 0.0;
+		for (uint32_t y = 8; y + 8 < base.height; y += 13) {
+			for (uint32_t x = 8; x + 8 < ew; x += 11) {
+				double gx, gy, ex, ey;
+				REQUIRE(u_stereo_rectify_lut_grid_position(&ml, ew + x, y, &gx, &gy));
+				REQUIRE(u_stereo_rectify_map_point_motion(&r, 1, x * (double)sub + half,
+				                                          y * (double)sub + half, m, &ex, &ey));
+				ex = (ex - half) / sub;
+				ey = (ey - half) / sub;
+				worst = std::max(worst, std::max(std::fabs(gx - ex), std::fabs(gy - ey)));
+			}
+		}
+		std::printf("[frame motion] sub %u: turned grid vs exact rotated map, max %.4f px\n", sub, worst);
+		CHECK(worst < 2.0 * U_STEREO_RECTIFY_GRID_MAX_ERR_PX);
+
+		// Remap: the left eye's output is today's; the right eye's differs.
+		const uint32_t SW = base.width, H = base.height, CH = sub == 1 ? 1 : 2;
+		std::vector<uint8_t> src = noise((size_t)SW * H * CH, 7), a(src.size()), b(src.size());
+		u_stereo_rectify_lut_apply(&base, CH, src.data(), SW * CH, a.data(), SW * CH);
+		u_stereo_rectify_lut_apply(&ml, CH, src.data(), SW * CH, b.data(), SW * CH);
+		bool left_out_same = true, right_out_differs = false;
+		for (uint32_t y = 0; y < H; y++) {
+			const size_t row = (size_t)y * SW * CH;
+			left_out_same = left_out_same && std::memcmp(&a[row], &b[row], (size_t)ew * CH) == 0;
+			right_out_differs = right_out_differs ||
+			                    std::memcmp(&a[row + ew * CH], &b[row + ew * CH], (size_t)ew * CH) != 0;
+		}
+		CHECK(left_out_same);
+		CHECK(right_out_differs);
+
+		// copy_eye restores the right eye: the whole LUT is the original again.
+		REQUIRE(u_stereo_rectify_lut_copy_eye(&ml, &base, 1));
+		CHECK(std::memcmp(ml.gxy, base.gxy, sizeof(int32_t) * 2 * eye_nodes) == 0);
+		CHECK(std::memcmp(ml.span, base.span, sizeof(uint16_t) * spans) == 0);
+		CHECK(std::memcmp(ml.valid_bits, base.valid_bits, bits) == 0);
+		u_stereo_rectify_lut_apply(&ml, CH, src.data(), SW * CH, b.data(), SW * CH);
+		CHECK(a == b);
+
+		// A taps LUT cannot be turned (the service builds a grid beside it).
+		u_stereo_rectify_lut taps, none;
+		REQUIRE(u_stereo_rectify_lut_init_ex(&taps, &r, sub, 0, false));
+		CHECK_FALSE(u_stereo_rectify_lut_clone(&none, &taps));
+		CHECK_FALSE(u_stereo_rectify_lut_set_eye_motion(&taps, &r, 1, m));
+		u_stereo_rectify_lut_fini(&taps);
+		u_stereo_rectify_lut_fini(&ml);
+		u_stereo_rectify_lut_fini(&base);
+	}
+}
+
+TEST_CASE("frame motion: per-frame cost of turning one eye of a 2x1280x720 NV12 pair", "[.perf][stereo_rectify]")
+{
+	u_stereo_rectify_input in = input_1280x720_radtan8();
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	for (uint32_t g : {16u, 8u}) {
+		u_stereo_rectify_lut y, uv;
+		REQUIRE(u_stereo_rectify_lut_init_ex(&y, &r, 1, g, u_stereo_rectify_have_neon()));
+		REQUIRE(u_stereo_rectify_lut_init_ex(&uv, &r, 2, g, u_stereo_rectify_have_neon()));
+		using clk = std::chrono::steady_clock;
+		std::vector<double> t;
+		for (int i = 0; i < 300; i++) {
+			double m[9];
+			yaw_matrix((0.2 + 0.001 * i) * k_pi / 180.0, m);
+			auto a = clk::now();
+			REQUIRE(u_stereo_rectify_lut_set_eye_motion(&y, &r, i & 1, m));
+			REQUIRE(u_stereo_rectify_lut_set_eye_motion(&uv, &r, i & 1, m));
+			t.push_back(std::chrono::duration<double, std::milli>(clk::now() - a).count());
+		}
+		std::sort(t.begin(), t.end());
+		std::printf(
+		    "[perf] frame motion, grid %u: turn one eye (Y %ux%u nodes + UV %ux%u) min %.3f ms, median %.3f "
+		    "ms\n",
+		    g, y.gw, y.gh, uv.gw, uv.gh, t.front(), t[t.size() / 2]);
+		u_stereo_rectify_lut_fini(&y);
+		u_stereo_rectify_lut_fini(&uv);
+	}
+}

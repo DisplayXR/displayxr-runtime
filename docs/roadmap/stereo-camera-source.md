@@ -375,6 +375,49 @@ where:
   for a consumer the OS cannot see; the Windows tray + WTS + dialog code is written to the API
   but has only been compile-reasoned on macOS: it needs the Windows box.
 
+### Frame motion as built (per-frame inter-eye capture gap)
+
+A provider whose two lenses run free (not hardware-synchronised) delivers pairs whose eyes were
+captured at different instants; the gap drifts through a whole frame period, either sign. Under
+device rotation the late eye has turned by the time it captures, which reads as a depth shift of
+the whole picture (a horizontal turn) or a row offset (a vertical one). The runtime undoes it in
+the frames it rectifies, from what the provider reports per frame:
+
+- **Plug-in slot** `stereo_camera_get_frame_motion` (appended per ADR-020,
+  `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_FRAME_MOTION`; [reference](../reference/xrt_plugin_iface.md#per-frame-motion-stereo_camera_get_frame_motion)):
+  per delivered pair, the signed gap (right − left), which eye was late, and the late eye's
+  rotation over the gap as a unit quaternion in that eye's raw camera frame (OpenCV axes),
+  `d_early = R · d_late`. Called on the camera thread right after `wait_frame`, like
+  `get_capture_result`; it must not block. Runtime-internal: not part of `XR_DXR_stereo_camera`,
+  never over IPC, and `xrt_stereo_camera_capture_result` is unchanged.
+- **Rectification:** `u_stereo_rectify_map_point_motion` composes `R^T` after the rectified-to-raw
+  rotation and before the lens model. Per corrected frame the service rebuilds only the late
+  eye's coarse-grid nodes (`u_stereo_rectify_lut_set_eye_motion`: gw × gh map evaluations per
+  plane, spans and border validity from the interpolated positions) in a camera-thread-only copy
+  of the maps; the early eye stays bit-identical to the plain maps
+  (`u_stereo_rectify_lut_copy_eye` restores an eye that was turned on the previous frame). On a
+  host whose default remap is the per-pixel taps a grid of the same maps is built once per
+  geometry beside them. The copy is rebuilt whenever the plain maps change (refinement swap, mode
+  resize, calibration refresh); the refinement worker never sees it. The per-frame cost is
+  negligible next to the remap itself.
+- **Switch:** `DXR_STEREO_CAMERA_FRAME_MOTION` (Android `debug.dxr.scam_frame_motion`), default
+  ON; the correction only engages for frames the provider reports `ROTATION_VALID` for. One WARN
+  per camera at registration (slot present, ON / OFF), one at the first corrected frame, a
+  throttled INFO every 10 s (frames reported / corrected, mean |gap|, mean angle, rejections).
+- **Guardrails:** a frame is rectified plainly (and counted) when |gap| > 1.5 frame periods (100 ms
+  assumed while the rate is unknown), the rotation exceeds 5°, the quaternion is not finite or not
+  unit (±1e-3), or `late_eye` contradicts the gap's sign. Nothing is extrapolated.
+- **Not corrected:** RAW streams (by definition), frames handed to apps as hardware buffers
+  (spec v9 GPU transport: apps get the provider's unrectified buffers), stills, and the
+  refinement's off-thread RAW samples (the worker remaps those with the plain maps; samples taken
+  from a corrected RECTIFIED frame are corrected).
+- **Tests:** `tests_stereo_rectify [frame_motion]` (a yaw of θ moves the late eye's picture by
+  f·tan θ, both eyes, both signs; no motion is bit-identical; one eye turned, the other untouched,
+  `copy_eye` restores bit for bit) and `tests_stereo_camera_manager [frame_motion]` (the v8 fake
+  with the slot: the late eye of a RECTIFIED frame of a ramp shifts by the expected pixels, the
+  early eye and RAW frames do not; no slot, no rotation, every refused input and the switch off
+  leave the frame as before).
+
 ## F. Risks
 
 - **Undocumented vendor channel.** The raw-camera shared memory is a reader-defined contract with
