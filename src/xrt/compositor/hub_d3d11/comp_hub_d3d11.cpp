@@ -4318,6 +4318,13 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 	if (s->wor.active) {
 		uint32_t ww = 0, wh = 0;
 		submit_csv.wor = true;
+		// ADR-062: nothing is presented while the window is hidden, so a
+		// weave here would be woven for nobody (seen live: 60 weaves a second
+		// on the render GPU for a whole minute behind another window).
+		if (s->window_hidden) {
+			s->wor.skips++;
+			return;
+		}
 		// Per frame, not only at activation: a presenter chain created after
 		// the activation (a mode or window change) starts with these cleared.
 		comp_d3d11_target_hold_horizon_offset(s->target, hub_pick_inflight_env() ? 1 : 2);
