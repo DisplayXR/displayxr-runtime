@@ -695,6 +695,28 @@ record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const ch
 	}
 }
 
+/*!
+ * Say why a prerequisite that names a licence stops the plan (exit 44). The
+ * hash to accept is never given here, only by `dxr-get terms`, after the text
+ * itself. @p what: the item it was asked for ("" for none).
+ */
+static void
+log_needs_acceptance(const char *what, const struct dxr_prereq *q)
+{
+	const char *sep = what != NULL && what[0] != '\0' ? ": " : "";
+	if (!dxr_os_terms_supported()) {
+		dxr_log(
+		    "%s%s%s requires accepting %s's licence (%s), and dxr-get keeps the evidence of an acceptance "
+		    "on Windows only for now: it cannot be installed on this platform. Nothing was installed.\n",
+		    what != NULL ? what : "", sep, q->name, q->name, q->terms_url);
+		return;
+	}
+	dxr_log(
+	    "%s%s%s requires accepting %s's licence: %s -- nothing was installed. Read it with: dxr-get terms "
+	    "\"%s\" (it prints the text, then the --accept-license value that accepts exactly that text)\n",
+	    what != NULL ? what : "", sep, q->name, q->name, q->terms_url, q->name);
+}
+
 //! The prerequisite row an external step installs, when it names a licence; NULL otherwise.
 static const struct dxr_prereq *
 step_terms(const struct dxr_plan *p, const struct dxr_step *s)
@@ -1330,12 +1352,7 @@ install_one(const struct dxr_catalog *c,
 	case DXR_INSTALL_NEEDS_ACCEPTANCE:
 		for (int i = 0; i < p.n_prereqs; i++) {
 			if (p.prereqs[i].needs_acceptance) {
-				dxr_log(
-				    "%s: %s requires accepting %s's licence: %s -- nothing was installed. Read it, "
-				    "then "
-				    "pass --accept-license \"%s=%s\"\n",
-				    what, p.prereqs[i].name, p.prereqs[i].name, p.prereqs[i].terms_url,
-				    p.prereqs[i].name, p.prereqs[i].terms_sha256);
+				log_needs_acceptance(what, &p.prereqs[i]);
 			}
 		}
 		r = DXR_GET_NEEDS_ACCEPTANCE;
@@ -1489,7 +1506,13 @@ dxr_main(int argc, char **argv)
 			return DXR_GET_USAGE;
 		}
 	}
-	opts.n_accepted = g_n_accept;
+	// Where the evidence of an acceptance cannot be kept, an acceptance given
+	// on the command line counts for nothing: a prerequisite that names a
+	// licence stays "needs acceptance" (exit 44, before any elevation).
+	if (g_n_accept > 0 && !dxr_os_terms_supported()) {
+		dxr_log("--accept-license: accepting a licence is supported on Windows only for now; ignored\n");
+	}
+	opts.n_accepted = dxr_os_terms_supported() ? g_n_accept : 0;
 	arg = n_ids > 0 ? ids[0] : NULL;
 	const bool many = n_ids > 1;
 	if (many && (cmd == NULL || (strcmp(cmd, "install") != 0 && strcmp(cmd, "uninstall") != 0))) {
@@ -1645,11 +1668,7 @@ dxr_main(int argc, char **argv)
 		if (p.needs_acceptance > 0) {
 			for (int i = 0; i < p.n_prereqs; i++) {
 				if (p.prereqs[i].needs_acceptance) {
-					dxr_log(
-					    "%s requires accepting %s's licence: %s -- nothing was installed. Read it, "
-					    "then pass --accept-license \"%s=%s\"\n",
-					    p.prereqs[i].name, p.prereqs[i].name, p.prereqs[i].terms_url,
-					    p.prereqs[i].name, p.prereqs[i].terms_sha256);
+					log_needs_acceptance(NULL, &p.prereqs[i]);
 				}
 			}
 			r = DXR_GET_NEEDS_ACCEPTANCE;
