@@ -301,7 +301,8 @@ class StartGate:
         dark = screen and state == "unread" and bool(whys) and all(w == "no clean read" for w in whys)
         if self._hold("noscreen", not screen, t) >= self.NO_SCREEN_S and not self.seen_screen:
             raise CannotRun("noscreen", f"the camera has not seen the screen in {self.NO_SCREEN_S:g} s",
-                            "point the camera at the 3D panel; is the pattern app showing on it? (if the app "
+                            "point the camera at the 3D panel; is the pattern app showing on it? A bright room "
+                            "can wash the panel out so the camera cannot find it: close the blind. (If the app "
                             "is stuck connecting, SR may be hung: weave_qa.py --check)")
         if self._hold("flat", state == "flat", t) >= self.NO_3D_S:
             raise CannotRun("no3d", f"the weave stayed 2D for {self.NO_3D_S:g} s: the tracker is not following "
