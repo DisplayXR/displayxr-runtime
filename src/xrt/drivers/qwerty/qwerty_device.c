@@ -1526,9 +1526,15 @@ qwerty_adjust_convergence(struct qwerty_system *qs, float direction)
 	//
 	// Convergence at infinity (0 diopters) has no gain (f = 0 for any m2v): m2v*invd
 	// is held across it and restored on the way back.
+	//
+	// The step snaps to the 0.05 grid: repeated float adds would otherwise leave a
+	// residue near 0 (~1e-6 after 40 steps down from 2) and dividing by it would
+	// blow m2v up by ~1e5. m2v follows whatever value lands, so the gain holds
+	// even when a profile or a mode toggle left the diopters off the grid.
+	const float step = 0.05f;
 	const float old_conv = qs->cam_convergence;
-	qs->cam_convergence = clampf(qs->cam_convergence + direction * 0.05f, 0.0f, 2.0f);
-	const float new_conv = qs->cam_convergence;
+	const float new_conv = clampf(roundf((old_conv + direction * step) / step) * step, 0.0f, 2.0f);
+	qs->cam_convergence = new_conv;
 	if (old_conv > 0.0f && new_conv > 0.0f) {
 		qs->cam_m2v *= old_conv / new_conv;
 	} else if (old_conv > 0.0f) {
@@ -1536,6 +1542,18 @@ qwerty_adjust_convergence(struct qwerty_system *qs, float direction)
 	} else if (new_conv > 0.0f && qs->cam_m2v_invd_hold > 0.0f) {
 		qs->cam_m2v = qs->cam_m2v_invd_hold / new_conv; // leaving infinity
 		qs->cam_m2v_invd_hold = 0.0f;
+	}
+	// The IPD ceiling M = 1/f is unbounded at infinity (f = 0), so the spread may
+	// have grown there; coming back to a finite gain re-applies it. Elsewhere f is
+	// unchanged by the step and this is a no-op.
+	if (new_conv > 0.0f) {
+		dxr_rig_display_info info = {qs->screen_height_m, 1.0f, qs->nominal_viewer_z};
+		dxr_camera_rig cam = {.inv_convergence_distance = new_conv, .m2v = qs->cam_m2v};
+		const float ipd_max = dxr_rig_max_ipd_factor(&cam, &info);
+		if (qs->cam_spread_factor > ipd_max) {
+			qs->cam_spread_factor = ipd_max;
+			qs->cam_parallax_factor = ipd_max;
+		}
 	}
 	U_LOG_I("Qwerty: Convergence = %.2f diopters, m2v = %.3f (gain held)", new_conv, qs->cam_m2v);
 	os_mutex_unlock(&qs->view_lock);
