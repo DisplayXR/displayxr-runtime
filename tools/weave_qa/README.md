@@ -139,6 +139,50 @@ does a tracker that cannot keep up, which is the point of testing while moving.
 bad zone on the right) and checks that the path, the lens separation, the distance and the
 bad zone read back.
 
+## Before a run: the pre-flight check
+
+```
+python tools/weave_qa/weave_qa.py --check --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+Every past panel run that was wasted failed on something that takes seconds to check, but the
+problem only showed up after the tracker switch, the app start and a full recording. So every
+run with the real camera first checks, in about 5 s:
+
+| check | fails when | what it says to do |
+|---|---|---|
+| the stereo camera streams | the Eyes are not connected, or send under 25 frames a second for 3 s | switch them on, replug, charge |
+| SR and the runtime answer | `displayxr-cli selftest` fails, or does not answer in 20 s (SR hung) | reboot; restart the SR service after an install |
+| the SR tracker's camera | `products\D1\ft_user.ini` is all zero bytes, or the newest Eye Tracker log says "No data arrived" | copy the ini back from the installer; restart the tracker |
+| the 3D panel is the main display | the app would open on the laptop screen | make the panel the main display, or turn the laptop screen off |
+
+`--check` runs these alone (exit 0 ready, 2 not). A failed check stops the run with exit 2
+before the tracker is switched; `--no-preflight` skips them. In a `--repeat` or
+`--distances-cm` series the camera and SR are checked again before each run, and the series
+stops at the first failure instead of failing every run left. The check that failed is in
+the run's `report.json` (`cannot_run`).
+
+**The start gate (`--live`).** A live run does not start recording at once. The guide steers
+the camera to `--target-cm`, at the screen's centre (within 6 cm of its height and 5 cm of
+its middle). Recording starts when the camera has been there, reading 3D in both lenses, for
+2 s; it then runs for the full `--live` seconds, and the frames before it are dropped. The
+gate stops the run, with the reason, when:
+
+- the screen is never seen for 8 s (a hung app, or the camera pointed elsewhere);
+- the weave stays 2D for 15 s (the tracker is not following the camera);
+- room light reflects on the screen in 40 % of lens frames for 3 s (`--mask-reflections`
+  accepts it instead);
+- the pattern is too dark to read for 6 s (it says `--levels normal`, or to close the blind);
+- the camera is not in place within `--place-timeout` (60 s; it says where the camera was).
+
+The gate is on with the real camera and off with `--sim` (`--start-gate on|off` to choose).
+
+**What a run is on.** Every run's `report.json` has `context`: the runtime, LeiaSR plug-in
+and SR tracker versions, the SR device serial, the panel's screen, `--panel-id` and `--note`
+(e.g. `--note "blind closed, lamp off"`). It also has the pre-flight results and the start
+gate's reading (how long placing took, the most reflection seen). The run page shows them in
+one line under its title.
+
 ## Live runs and the guide
 
 ```

@@ -210,14 +210,31 @@ def _small_frame(im, sub=4):
     return np.ascontiguousarray(small)
 
 
-def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None, every=1):
+def keep_from(save, first):
+    """Drop the saved frames before the recording started and number the rest from 1, as if the
+    recording had started there (the report reads cam_0001.jpg as the first window's frame)."""
+    names = sorted(glob.glob(os.path.join(save, "cam_*.jpg")), key=lambda p: int(os.path.basename(p)[4:-4]))
+    for p in names:                             # ascending: each new name is already free
+        k = int(os.path.basename(p)[4:-4])
+        if k <= first:
+            os.remove(p)
+        else:
+            os.replace(p, os.path.join(save, f"cam_{k - first:04d}.jpg"))
+
+
+def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None, every=1,
+        gate=None, record_s=None):
     """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None.
     every: analyse every Nth camera frame live (2 = half the GPU work, for headroom next to the QA
-    app and the tracker); with save, every frame is still kept for the report."""
+    app and the tracker); with save, every frame is still kept for the report.
+    gate: a preflight.StartGate: nothing counts until it says the camera is in place (the guide
+    steers there meanwhile); then record_s seconds are recorded and the source is stopped. The
+    frames before are dropped from the analysis and from save. A gate that gives up raises
+    preflight.CannotRun with its reason."""
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze, retry_wait=5)          # lost screen: search 5x a second per lens
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
-    stats = {"in": 0, "dropped": 0, "done": False, "error": None}
+    stats = {"in": 0, "dropped": 0, "done": False, "error": None, "stop": False, "stop_idx": None}
     if save:
         os.makedirs(save, exist_ok=True)
         for f in glob.glob(os.path.join(save, "cam_*.jpg")):
@@ -246,6 +263,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     def _read():
         for data in source:
             i = stats["in"]
+            if stats["stop"] or (stats["stop_idx"] is not None and i >= stats["stop_idx"]):
+                if hasattr(source, "close"):
+                    source.close()              # a camera: ffmpeg is killed now, not at garbage collection
+                break
             stats["in"] += 1
             if save:
                 wq.put((i, data))
@@ -262,6 +283,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                     except queue.Empty:
                         pass
 
+    def stop_source():
+        stats["stop"] = True
+        rt.join(5)                              # the reader closes the source on its next frame
+
     wt = threading.Thread(target=writer, daemon=True) if save else None
     if wt:
         wt.start()
@@ -272,6 +297,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     refl = {}                                   # camera frame index -> (lens records with a reflection, lens records)
     last_im, last_recs = None, []
     focal = focal_guess                         # fixed: estimates from a few frames scatter 1.7k..4.5k px
+    go_idx = 0 if gate is None else None        # first frame of the recording
+    last_gate = -1.0
     dropped_at_tick = 0
     last_guide = 0.0
     t_start, last_print, n_done, busy = time.perf_counter(), 0.0, 0, 0.0
@@ -295,14 +322,43 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         busy += time.perf_counter() - t0
         for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
-            if live_guide is not None:
-                if live_guide.reflections:              # off unless asked for: no filters live
-                    rs = [r for r in per_frame[i] if r.get("xt") is not None]
-                    refl[i] = (sum(_reflected(r) for r in rs), len(rs))
-                if im is not None:              # the lens pictures always show the newest frame
-                    last_im, last_recs = im, per_frame[i]
+            if (live_guide is not None and live_guide.reflections) or go_idx is None:
+                rs = [r for r in per_frame[i] if r.get("xt") is not None]   # off unless asked for, or the
+                refl[i] = (sum(_reflected(r) for r in rs), len(rs))        # start gate's room check
+            if live_guide is not None and im is not None:   # the lens pictures always show the newest frame
+                last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
+        if go_idx is None and now - last_gate >= 0.1:
+            last_gate = now
+            top = max(per_frame)
+            gw = window_now([per_frame.get(i, []) for i in range(top + 1)], fps, window_s, panel_mm, focal)
+            recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
+            n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
+            seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
+            st_ = guide.state_key(gw["L"], gw["R"], limit) if seen else "noscreen"
+            try:
+                verdict = gate.tick(top / fps, st_, gw["camera"], n_ref / n_all if n_all else 0.0,
+                                    {k: gw.get(k + "_why") for k in "LR"})
+            except Exception:
+                stop_source()
+                if wt:
+                    wq.put(None)
+                    wt.join()
+                    for f in glob.glob(os.path.join(save, "cam_*.jpg")):   # only positioning: ~1 GB a
+                        os.remove(f)                                       # minute of 4K frames
+                if live_guide is not None:
+                    live_guide.close()
+                ex.shutdown(wait=False)
+                raise
+            if verdict == "go":
+                go_idx = top + 1
+                if record_s:
+                    stats["stop_idx"] = go_idx + int(round(record_s * fps))
+                print(f"       IN PLACE after {gate.summary()['waited_s']} s: RECORDING {record_s or 0:g} s "
+                      f"from frame {go_idx}", flush=True)
+                if live_guide is not None:
+                    live_guide.start_recording()
         since = now - last_guide
         # the guide takes the analysis' spare time: up to 30 updates a second while the analysis keeps
         # up with the camera, never fewer than 10 (the old fixed rate) while frames are waiting
@@ -345,9 +401,21 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         if live_guide is not None:
             live_guide.close()
         raise RuntimeError(f"the camera source failed before the first frame: {stats['error']}") from stats["error"]
+    if go_idx is None:                              # the source ended while waiting for the camera
+        if live_guide is not None:
+            live_guide.close()
+        import preflight
+        raise preflight.CannotRun("place", "the camera source ended before the camera was in place "
+                                  f"({gate.where(None, 'unknown')})" if stats["error"] is None else
+                                  f"the camera source stopped while waiting: {stats['error']}",
+                                  "hold the camera at the target distance, at the screen's centre")
+    if save and go_idx:
+        keep_from(save, go_idx)
     n = max(per_frame) + 1 if per_frame else 0
-    seq = [per_frame.get(i, []) for i in range(n)]
+    seq = [per_frame.get(i, []) for i in range(go_idx, n)]
     rep = sweep.analyse_records(seq, fps, window_s, panel_mm)
+    if gate is not None:
+        rep["start_gate"] = gate.summary() | {"first_frame": go_idx}
     if live_guide is not None:
         rep["guide"] = live_guide.close()
     rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"],
