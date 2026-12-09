@@ -1296,6 +1296,42 @@ The same values are u_var debug tunables on the "Ultraleap Input Hub" root
 radius / velocity gain, the settings parse) — compiled on every box, since CI
 carries no Leap SDK and never builds the plug-in itself.
 
+**`ultraleap` pinch and grab: a click, and the tracker's analog strength.**
+LeapC computes a pinch and a grab strength per hand (`LEAP_HAND::pinch_strength`
+/ `grab_strength`, 0..1) inside the tracker. They are the tracker's own
+signal, not a fingertip-distance derivation, so they can hold where the
+`XR_EXT_hand_tracking` joints are guessed (one fingertip hiding the other from
+the camera). The device exposes them twice:
+
+| What | Interaction profile | Path (per `/user/hand/{left,right}`) | Type |
+|---|---|---|---|
+| pinch, thresholded (press > 0.85, release < 0.55) | `/interaction_profiles/khr/simple_controller` | `/input/select/click` | boolean |
+| grab, thresholded (same hysteresis) | `/interaction_profiles/khr/simple_controller` | `/input/menu/click` | boolean |
+| pinch strength | `/interaction_profiles/ext/hand_interaction_ext` | `/input/pinch_ext/value` | float 0..1 |
+| grab strength | `/interaction_profiles/ext/hand_interaction_ext` | `/input/grasp_ext/value` | float 0..1 |
+| hand observed | `/interaction_profiles/ext/hand_interaction_ext` | `/input/pinch_ext/ready_ext`, `/input/grasp_ext/ready_ext` | boolean |
+| palm pose | either | `/input/grip/pose`, `/input/aim/pose` | pose |
+
+The analog rows need `XR_EXT_hand_interaction` enabled by the app (the runtime
+builds with `XRT_FEATURE_OPENXR_INTERACTION_EXT_HAND` = ON and advertises it
+unconditionally). Three limits, all deliberate:
+
+- The device is still a `khr/simple_controller` by name; `hand_interaction_ext`
+  is an **alternate** binding profile (`xrt_device::binding_profiles`). The
+  state tracker tries the primary name first, so an app that suggests bindings
+  for **both** profiles gets `khr/simple_controller` for the Leap hands and its
+  `pinch_ext` actions stay unbound. To read the analog value, suggest
+  `hand_interaction_ext` and not `khr/simple_controller` (the keyboard / mouse
+  floor still binds through any of the touch / index / vive / WMR profiles).
+  The name did not change because the arbiter's profile-stability rule (§4)
+  mirrors the provider's primary name onto the floor.
+- `pinch_ext/pose`, `poke_ext/pose` and `aim_activate_ext` are not served.
+- `ready_ext` is "the hand is tracked"; LeapC states nothing finer.
+
+Values are the latest tracking frame's, clamped to 0..1, zero and inactive
+while the hand is not tracked. They ride the ordinary input array, so they
+reach IPC clients the same way the clicks do.
+
 ### 5.2 touch_input — gestures, and where its events come from (#132)
 
 On a flat 3D display there is no tracked head or hand, so content needs a
