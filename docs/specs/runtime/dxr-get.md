@@ -1023,6 +1023,12 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   acceptance, with the reason, installs the rest, and exits 44 when everything else
   succeeded, so the skip is visible. `ensure-for` leaves out a hardware match whose
   prerequisite waits (the item is reported not fetchable for that reason).
+- **Windows only, for now.** The record and the kept copy are Windows'
+  (`get_os_win.c`). The Linux engine has neither yet, so it **fails closed**: a prerequisite
+  that names a licence is never installed there. `--accept-license` is ignored (with a
+  message), and `plan` / `ensure-for` / `install` stop with exit **44** before any elevation,
+  saying acceptance is not supported on this platform yet. `terms <name>` still shows the
+  text. Items whose prerequisites name no licence are unaffected.
 - **`terms <name> [--json]`** fetches and checks the text for a front end to show:
   `{name, url, sha256, size, actual_sha256, verified, accepted, bytes_base64, encoding,
   displayable, display_error}`. **The text travels as bytes, not as a JSON string**: a JSON
