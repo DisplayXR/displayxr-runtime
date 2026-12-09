@@ -340,7 +340,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             try:
                 verdict = gate.tick(top / fps, st_, gw["camera"], n_ref / n_all if n_all else 0.0,
                                     {k: gw.get(k + "_why") for k in "LR"})
-            except Exception:
+            except Exception as e:
+                e.gate = gate.summary()             # what the camera did until it gave up
                 stop_source()
                 if wt:
                     wq.put(None)

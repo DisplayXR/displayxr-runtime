@@ -598,6 +598,8 @@ def run(a, log=print):
         # not a weave verdict, but the run is still on record: what stopped it, and on what build
         report["passed"] = False
         report["cannot_run"] = {"kind": e.kind, "reason": e.reason, "fix": e.fix}
+        if getattr(e, "gate", None):
+            report["start_gate"] = e.gate
         finish_context(report, ctx)
         with open(os.path.join(out, "report.json"), "w") as f:
             json.dump(report, f, indent=2)

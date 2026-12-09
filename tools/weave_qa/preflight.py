@@ -269,6 +269,7 @@ class StartGate:
         self.go_t = None
         self.reflect_max = 0.0
         self.reason = "waiting"
+        self.trace = []                # [t, state, x, y, z, reflection] per tick, for the run page
 
     def _hold(self, key, cond, t):
         """Seconds the condition has held without a break (0 when it does not hold now)."""
@@ -290,6 +291,8 @@ class StartGate:
             return None
         self.t0 = t if self.t0 is None else self.t0
         el = t - self.t0
+        self.trace.append([round(el, 2), state] + ([round(float(v)) for v in cam] if cam is not None else
+                                                   [None, None, None]) + [round(float(reflection), 2)])
         screen = state != "noscreen"
         self.seen_screen |= screen
         if screen:
@@ -331,7 +334,8 @@ class StartGate:
 
     def summary(self):
         return {"waited_s": None if self.go_t is None else round(self.go_t - (self.t0 or 0), 2),
-                "reflection_max": round(self.reflect_max, 2), "target_mm": self.target}
+                "reflection_max": round(self.reflect_max, 2), "target_mm": self.target, "tol_mm": self.tol,
+                "trace": self.trace[-1200:]}
 
 
 def main(argv=None):
