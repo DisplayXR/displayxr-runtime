@@ -25,6 +25,7 @@ set(tests
     tests_worker
     tests_pose
     tests_view_rig_point
+    tests_view_rig_follow
     tests_camera_rig_disparity
     tests_mirror_calib
     tests_vec3_angle
@@ -743,6 +744,10 @@ target_link_libraries(tests_pose PRIVATE aux_math)
 # shared core's eye mapping: bit-for-bit against displayxr-common across a sweep,
 # plus the issue's joint cases.
 target_link_libraries(tests_view_rig_point PRIVATE aux_math)
+# XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): follow navigation's composition
+# P' = P o S_k(L) -- identity when unset, translation scaled, rotation about the
+# descriptor's own origin, locate-space independent.
+target_link_libraries(tests_view_rig_follow PRIVATE aux_math)
 # #2451: the legacy camera rig's disparity is canvas-relative, independent of the
 # display's physical size and of the dormant display-rig virtual height.
 target_link_libraries(tests_camera_rig_disparity PRIVATE aux_math)

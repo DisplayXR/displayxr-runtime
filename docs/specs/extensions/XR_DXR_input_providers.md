@@ -48,14 +48,18 @@ The **head pose** and the **navigation (rig) role** are never selected here.
 They come from the **rig composer**, and there is one per runtime process: the
 system builder (`target_builder_sim_display.c`, which creates the head device
 through whichever display plug-in is active) creates it once and binds it as
-the head device's pose source through the plug-in's `set_pose_source` hook.
-So the rig is shared per process, not per
+the head device's pose source through the plug-in's `set_pose_source` hook
+(a plug-in without the hook still gets a composer, which then serves only
+following view rigs). So the rig is shared per process, not per
 display:
 
 - every client of one `displayxr-service` (IPC apps, apps under a workspace
   controller) shares the service's single rig;
 - an in-process app has its own composer, so its rig is independent of the
   service's and of any other in-process app's.
+
+An app that declares its own view rig can opt in to following the rig: see
+`XR_DXR_view_rig.md` §5 (spec 6).
 
 ## 3. Precedence
 

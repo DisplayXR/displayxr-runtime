@@ -53,7 +53,9 @@
 #include "util/u_camera_profile.h"
 
 #include "math/m_api.h"
+#include "math/m_view_rig_follow.h"
 #include "math/m_view_rig_point.h"
+#include "xrt/xrt_rig_travel.h"
 #include "math/m_mathinclude.h"
 #include "math/m_space.h"
 
@@ -252,6 +254,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(mono_auto_2d, "DXR_MONO_AUTO_2D", true)
 // contract (oxr_session_views_display_relative). Opt-in; see the census.
 DEBUG_GET_ONCE_BOOL_OPTION(hosted_raw_views, "DXR_HOSTED_RAW_VIEWS", false)
 DEBUG_GET_ONCE_BOOL_OPTION(cursor_measure, "DXR_CURSOR_MEASURE", true)
+// XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): the kill switch for follow
+// navigation. A persisted runtime setting (u_setting.c allow-list), the
+// environment winning as for every managed name. Default on: the bit only acts
+// when an app sets it. Read in the process that applies the follow - the app
+// in-process, the SERVICE for IPC clients (ipc_server_handler.c).
+DEBUG_GET_ONCE_BOOL_OPTION(view_rig_follow_nav, "DXR_VIEW_RIG_FOLLOW_NAV", true)
 DEBUG_GET_ONCE_OPTION(comfort_zone, "DXR_COMFORT_ZONE", NULL)
 DEBUG_GET_ONCE_FLOAT_OPTION(comfort_depth_scale, "DXR_COMFORT_DEPTH_SCALE", 1.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(hand_tracking_prioritize_conforming, "OXR_HAND_TRACKING_PRIORITIZE_CONFORMING", false)
@@ -3098,7 +3106,18 @@ view_rig_parse_chain(struct oxr_view_rig_state *rig, const void *chain_head)
 {
 	const XrDisplayRigDXR *drig = OXR_GET_INPUT_FROM_CHAIN(chain_head, XR_TYPE_DISPLAY_RIG_DXR, XrDisplayRigDXR);
 	const XrCameraRigDXR *crig = OXR_GET_INPUT_FROM_CHAIN(chain_head, XR_TYPE_CAMERA_RIG_DXR, XrCameraRigDXR);
+	// Spec 6 (ADR-034 Amendment 9): follow navigation, per locate.
+	const XrViewRigFollowDXR *follow =
+	    OXR_GET_INPUT_FROM_CHAIN(chain_head, XR_TYPE_VIEW_RIG_FOLLOW_DXR, XrViewRigFollowDXR);
+	rig->follow_flags = follow != NULL ? (uint64_t)follow->flags : 0;
 	if (drig == NULL && crig == NULL) {
+		if (follow != NULL && !rig->follow_alone_warned) {
+			rig->follow_alone_warned = true;
+			U_LOG_W(
+			    "XR_DXR_view_rig: XrViewRigFollowDXR chained without an XrDisplayRigDXR / XrCameraRigDXR "
+			    "- ignored (it modifies a descriptor). Logged once per session.");
+		}
+		rig->follow_flags = 0;
 		return OXR_VIEW_RIG_NONE;
 	}
 
@@ -4158,6 +4177,67 @@ struct oxr_locate_segment
 	bool skip_cursor_depth;
 };
 
+#ifdef OXR_HAVE_DXR_view_rig
+/*!
+ * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9), in-process: the scaled
+ * travelled rig `S_k(L(t))` a following locate composes onto its declared pose
+ * (`P' = P o S_k(L)`, m_view_rig_follow.h). @p canvas_height_m is the canvas
+ * this locate resolved (the display rig's k). Returns false - and @p out_scaled
+ * the identity - when the locate does not follow: the bit is clear, the kill
+ * switch is engaged (one WARN per process), or the process has no rig (one
+ * WARN per session).
+ */
+static bool
+session_view_rig_follow(struct oxr_session *sess,
+                        struct oxr_view_rig_state *vr,
+                        int64_t at_ns,
+                        float canvas_height_m,
+                        struct xrt_pose *out_scaled)
+{
+	*out_scaled = (struct xrt_pose)XRT_POSE_IDENTITY;
+	if ((vr->follow_flags & (uint64_t)XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR) == 0) {
+		return false;
+	}
+	if (!debug_get_bool_option_view_rig_follow_nav()) {
+		static bool warned_killed = false;
+		if (!warned_killed) {
+			warned_killed = true;
+			U_LOG_W(
+			    "XR_DXR_view_rig: an app asks its view rig to follow navigation, but "
+			    "DXR_VIEW_RIG_FOLLOW_NAV=0 - the declared pose is used unchanged. Logged once.");
+		}
+		return false;
+	}
+	struct xrt_rig_travel *rt = sess->sys->xsysd != NULL ? sess->sys->xsysd->rig_travel : NULL;
+	struct xrt_pose travel;
+	if (!xrt_rig_travel_get(rt, at_ns, &travel)) {
+		if (!vr->follow_no_rig_warned) {
+			vr->follow_no_rig_warned = true;
+			U_LOG_W(
+			    "XR_DXR_view_rig: the view rig asks to follow navigation, but this process has no rig "
+			    "(no fly camera and no navigation device) - nothing to follow. Logged once per "
+			    "session.");
+		}
+		return false;
+	}
+	const float k = vr->type == OXR_VIEW_RIG_CAMERA
+	                    ? m_view_rig_follow_k_camera(vr->m2v)
+	                    : m_view_rig_follow_k_display(vr->virtual_display_height, canvas_height_m);
+	m_view_rig_follow_scale(&travel, k, out_scaled);
+	return true;
+}
+
+//! Spec 6: what the latest view locate followed with, for rig-frame hand joints.
+static void
+session_record_rig_follow(struct oxr_session *sess, bool valid, const struct xrt_pose *scaled)
+{
+	os_mutex_lock(&sess->rig_canvas.lock);
+	sess->rig_canvas.follow_valid = valid;
+	sess->rig_canvas.follow_scaled = valid ? *scaled : (struct xrt_pose)XRT_POSE_IDENTITY;
+	os_mutex_unlock(&sess->rig_canvas.lock);
+}
+#endif // OXR_HAVE_DXR_view_rig
+
 /*!
  * XR_DXR_view_rig spec 4 (#2189): publish the canvas + physical display plane a
  * view locate just resolved, for rig-scoped hand joints (sess->rig_canvas).
@@ -5111,6 +5191,54 @@ locate_views_one(struct oxr_logger *log,
 	if (rig_active) {
 		struct xrt_pose rig_origin = sess->view_rig.pose;
 		locate_views_pose_base_to_origin(&T_base_xdev, &sess->view_rig.pose, &rig_origin);
+#ifdef OXR_HAVE_DXR_view_rig
+		// XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): follow navigation.
+		// P' = P o S_k(L), L the travelled rig from this process's rig
+		// composer at displayTime. L on the RIGHT acts in the descriptor's
+		// own frame, so composing after the base->origin re-expression gives
+		// the same answer as before it. In service mode the SERVICE composes
+		// (the composer lives there): the flags ride ipc_view_rig_info below.
+		// Bridge relays keep their descriptors inert. One view locate per
+		// segment on a split window: each composes with its own canvas's k.
+		const bool follow_here =
+		    (sess->view_rig.follow_flags & (uint64_t)XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR) != 0 &&
+		    !sess->is_bridge_relay && !(sess->sys->xsysc != NULL && sess->sys->xsysc->info.is_service_mode);
+		if (follow_here) {
+			float canvas_h = 0.0f;
+			if (rig_display) {
+				struct oxr_locate_canvas flc;
+				locate_resolve_canvas(sess, seg,
+#ifdef OXR_HAVE_DXR_display_zones
+				                      zone,
+#endif
+				                      false, &flc);
+				canvas_h = flc.canvas.height_m;
+			}
+			struct xrt_pose scaled;
+			const bool followed =
+			    session_view_rig_follow(sess, &sess->view_rig, (int64_t)xdisplay_time, canvas_h, &scaled);
+			if (followed) {
+				struct xrt_pose composed;
+				m_view_rig_follow_apply(&rig_origin, &scaled, &composed);
+				rig_origin = composed;
+			}
+			if (seg == NULL || seg->side_effects) {
+				session_record_rig_follow(sess, followed, &scaled);
+			}
+			if (followed && !sess->view_rig.follow_logged) {
+				sess->view_rig.follow_logged = true;
+				U_LOG_W(
+				    "XR_DXR_view_rig: the %s rig follows navigation (spec 6) - first travel "
+				    "pos=(%.3f,%.3f,%.3f) ori=(%.3f,%.3f,%.3f,%.3f), in-process. Logged once per "
+				    "session.",
+				    rig_camera ? "camera" : "display", scaled.position.x, scaled.position.y,
+				    scaled.position.z, scaled.orientation.x, scaled.orientation.y, scaled.orientation.z,
+				    scaled.orientation.w);
+			}
+		} else if (seg == NULL || seg->side_effects) {
+			session_record_rig_follow(sess, false, NULL);
+		}
+#endif
 		world_head_pos = rig_origin.position;
 		world_head_ori = rig_origin.orientation;
 	}
@@ -5636,6 +5764,14 @@ locate_views_one(struct oxr_logger *log,
 			rig_info.m2v = sess->view_rig.m2v;
 			rig_info.ipd_factor = sess->view_rig.ipd_factor;
 			rig_info.parallax_factor = sess->view_rig.parallax_factor;
+			// Spec 6 (ADR-034 Amendment 9): the service composes the
+			// travelled rig; world_head_* above is still the declared pose
+			// (the in-process follow is skipped in service mode).
+			// Translated bit by bit (only the bits this runtime knows).
+			rig_info.follow_flags =
+			    (sess->view_rig.follow_flags & (uint64_t)XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR) != 0
+			        ? IPC_VIEW_RIG_FOLLOW_NAVIGATION_BIT
+			        : 0;
 		}
 
 		// #521: forward the ACTIVE rendering mode's view count (1 = mono/2D,
@@ -5664,6 +5800,18 @@ locate_views_one(struct oxr_logger *log,
 		if (xret == XRT_SUCCESS) {
 			ipc_rig_done = true;
 			T_xdev_head = reply.head_relation;
+			// Spec 6: what the service followed with, for rig-frame joints.
+			if (rig_route_native) {
+				session_record_rig_follow(sess, reply.follow_applied != 0, &reply.follow_scaled);
+			}
+			if (reply.follow_applied != 0 && !sess->view_rig.follow_logged) {
+				sess->view_rig.follow_logged = true;
+				U_LOG_W(
+				    "XR_DXR_view_rig: the rig follows navigation (spec 6) - applied by the service, "
+				    "first travel pos=(%.3f,%.3f,%.3f). Logged once per session.",
+				    reply.follow_scaled.position.x, reply.follow_scaled.position.y,
+				    reply.follow_scaled.position.z);
+			}
 			// #2189: the canvas + physical plane the SERVICE resolved for these
 			// views — rig-scoped hand joints use it, never a local re-derivation.
 			if (reply.canvas.valid) {
@@ -9537,6 +9685,21 @@ hand_joints_resolve_rig(struct oxr_logger *log,
 	memset(out_rig, 0, sizeof(*out_rig));
 	out_rig->kind = jr->type == OXR_VIEW_RIG_CAMERA ? M_VIEW_RIG_CAMERA : M_VIEW_RIG_DISPLAY;
 	out_rig->pose = jr->pose;
+	// XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): a following joint locate
+	// composes the travel the latest view locate followed with (the same
+	// staleness contract as the canvas), so hands do not lag the camera. L on
+	// the right: base-space independent, like the views.
+	if ((jr->follow_flags & (uint64_t)XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR) != 0) {
+		os_mutex_lock(&sess->rig_canvas.lock);
+		const bool fv = sess->rig_canvas.follow_valid;
+		const struct xrt_pose fs = sess->rig_canvas.follow_scaled;
+		os_mutex_unlock(&sess->rig_canvas.lock);
+		if (fv) {
+			struct xrt_pose composed;
+			m_view_rig_follow_apply(&jr->pose, &fs, &composed);
+			out_rig->pose = composed;
+		}
+	}
 	out_rig->virtual_display_height = jr->virtual_display_height;
 	out_rig->perspective_factor = jr->perspective_factor;
 	out_rig->m2v = jr->m2v;

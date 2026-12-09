@@ -34,7 +34,7 @@ Rules:
 | 1004999100–113 | `XR_DXR_spatial_workspace` | 111–112 screens / placement (spec v25), 113 = `XR_TYPE_WORKSPACE_OVERLAY_SCREEN_DXR` (spec v26); 114–119 free for it |
 | 1004999120–122 | `XR_DXR_workspace_file_dialog` | 122 is an `XrResult`, not an `XrStructureType` |
 | 1004999130–132 | `XR_DXR_mcp_tools` | |
-| 1004999140–142 | `XR_DXR_view_rig` | |
+| 1004999140–143 | `XR_DXR_view_rig` | 143 = `XR_TYPE_VIEW_RIG_FOLLOW_DXR` (spec v6, follow navigation — ADR-034 Amendment 9); 144–149 free |
 | 1004999150–154 | `XR_DXR_display_zones` | 150–153 spec v1; 154 = `XR_TYPE_DISPLAY_ZONE_FEATHER_DXR` (spec v3) |
 | 1004999160–166 | `XR_DXR_local_3d_zone` | relocated from 130–136 (collided with mcp_tools) — spec v4 |
 | 1004999170–171 | `XR_DXR_atlas_capture` | relocated from 120–121 (collided with workspace_file_dialog) — spec v3 |

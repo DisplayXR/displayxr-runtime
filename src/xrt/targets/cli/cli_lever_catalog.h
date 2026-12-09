@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 84 levers: 64 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 85 levers: 65 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -83,6 +83,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_ULTRALEAP_SETTLE_MS", 1, "Both", "UL_SETTLE_DEFAULT_MS", "How long to wait for a definitive Leap \"attached\" answer before role arbitration"},
 	{"DXR_VIEWS_CHANGE_EVENT", 1, "App", "on", "#1488 kill switch. 0 never emits XrEventDataViewConfigurationViewsChangedEXT."},
 	{"DXR_VIEWS_CHANGE_LIVE", 1, "App", "on", "#1488 kill switch. 0 makes xrEnumerateViewConfigurationViews always answer from the frozen xrCreateInstance-time snapshot, i.e. exactly the pre-#1488 behaviour, regardless of enablement - and..."},
+	{"DXR_VIEW_RIG_FOLLOW_NAV", 1, "App + Svc", "on (kill switch)", "ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): an app that chains XrViewRigFollowDXR with the NAVIGATION bit next to its view-rig descriptor has the rig's travel (fly camera or navigating input..."},
 	{"DXR_VK_BRIDGE_PACING", 1, "App", "governor (auto)", "0..3 pins the VK bridge queue depth and disables governor transitions (#912)"},
 	{"DXR_VK_DEPOSIT", 1, "App", "off", "VK-0 same-adapter D3D11 deposit for the atlas (#1178)"},
 	{"DXR_VK_FORCE_GPU", 1, "Both", "unset", "Same contract for the Vulkan physical device"},

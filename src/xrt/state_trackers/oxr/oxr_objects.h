@@ -2994,6 +2994,19 @@ struct oxr_view_rig_state
 
 	//! One-shot WARN latch for out-of-range descriptor clamping.
 	bool clamp_warned;
+
+	/*!
+	 * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): the flags of an
+	 * XrViewRigFollowDXR chained next to the descriptor on this locate
+	 * (0 = absent). Per locate, like every other field here.
+	 */
+	uint64_t follow_flags;
+	//! One-shot WARN latch: XrViewRigFollowDXR chained without a descriptor.
+	bool follow_alone_warned;
+	//! One-shot WARN latch: the bit is set but the process has no rig to follow.
+	bool follow_no_rig_warned;
+	//! One-shot WARN latch: the first locate that followed.
+	bool follow_logged;
 };
 
 /*!
@@ -3441,6 +3454,15 @@ struct oxr_session
 		 */
 		bool rig_plane_valid;
 		struct xrt_pose rig_plane_origin;
+		/*!
+		 * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): the travelled
+		 * rig, already scaled into the rig's units (`S_k(L)`), that the
+		 * same view locate composed onto its declared pose — what a
+		 * following rig-frame hand-joint locate composes onto its own.
+		 * In service mode, the one the SERVICE applied (the reply).
+		 */
+		bool follow_valid;
+		struct xrt_pose follow_scaled;
 		/*!
 		 * RIG_LOCAL_PHYSICAL (ADR-034 Amendment 8): where the same rig
 		 * puts the GLASS — a plane-relative pose L lands at

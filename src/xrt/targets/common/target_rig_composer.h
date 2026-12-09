@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 struct xrt_device;
+struct xrt_rig_travel;
 struct xrt_system_devices;
 
 /*!
@@ -52,6 +53,17 @@ struct xrt_system_devices;
  */
 struct xrt_device *
 t_rig_composer_create(struct xrt_device *qwerty_hmd, struct xrt_system_devices *xsysd, struct xrt_device *head);
+
+/*!
+ * The composer's travelled-rig interface (ADR-034 Amendment 9,
+ * `xrt/xrt_rig_travel.h`): `L(t) = inv(rig_initial) o rig(t)`, for an app that
+ * asks its declared view rig to follow navigation. Owned by the composer; valid
+ * until @ref t_rig_composer_destroy. NULL for a NULL composer.
+ *
+ * @ingroup xrt_target_common
+ */
+struct xrt_rig_travel *
+t_rig_composer_get_travel(struct xrt_device *xdev);
 
 /*!
  * Destroy a composer created by @ref t_rig_composer_create and NULL the handle.
