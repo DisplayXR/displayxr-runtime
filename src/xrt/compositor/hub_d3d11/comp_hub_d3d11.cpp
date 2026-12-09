@@ -4163,6 +4163,67 @@ wor_weave(struct comp_hub_d3d11 *s,
 	return true;
 }
 
+/*
+ * DXR_WEAVE_LATENCY_CSV, submit side: `<prefix>.submit.csv`, one row per
+ * comp_hub_d3d11_submit_atlas call on the APP thread,
+ *   H,qpc_freq
+ *   W,seq,qpc_enter,qpc_weave_start,qpc_weave_end,qpc_exit,weave_on_render
+ * (weave times 0 when the hub did not weave at submit). The present-side file
+ * has no row for a frame that never arrived; this one says when each frame
+ * entered and left the submit, so a missed vblank can be put on the app (late
+ * entry), the weave call, or what follows it (staging and the bridge deposit).
+ */
+struct hub_submit_csv_scope
+{
+	static FILE *
+	file()
+	{
+		static FILE *f = nullptr;
+		static bool probed = false;
+		if (!probed) {
+			probed = true;
+			const char *prefix = getenv("DXR_WEAVE_LATENCY_CSV");
+			if (prefix != nullptr && prefix[0] != '\0') {
+				char path[MAX_PATH];
+				snprintf(path, sizeof(path), "%s.submit.csv", prefix);
+				f = fopen(path, "a");
+				if (f != nullptr) {
+					LARGE_INTEGER fr;
+					QueryPerformanceFrequency(&fr);
+					fprintf(f, "H,%lld\n", (long long)fr.QuadPart);
+				}
+			}
+		}
+		return f;
+	}
+	static uint64_t
+	now()
+	{
+		LARGE_INTEGER q;
+		QueryPerformanceCounter(&q);
+		return (uint64_t)q.QuadPart;
+	}
+	FILE *f;
+	uint64_t enter = 0, w0 = 0, w1 = 0;
+	bool wor = false;
+	hub_submit_csv_scope() : f(file())
+	{
+		if (f != nullptr) {
+			enter = now();
+		}
+	}
+	~hub_submit_csv_scope()
+	{
+		if (f != nullptr) {
+			static uint64_t seq = 0;
+			fprintf(f, "W,%llu,%llu,%llu,%llu,%llu,%d\n", (unsigned long long)seq++,
+			        (unsigned long long)enter, (unsigned long long)w0, (unsigned long long)w1,
+			        (unsigned long long)now(), wor ? 1 : 0);
+		}
+	}
+};
+
+
 extern "C" void
 comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
                             const struct comp_hub_d3d11_handoff *handoff,
@@ -4171,6 +4232,7 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
                             uint32_t view_w,
                             uint32_t view_h)
 {
+	hub_submit_csv_scope submit_csv;
 	if (s == nullptr || (s->xbridge == nullptr && !s->direct.active) || handoff == nullptr ||
 	    handoff->texture == nullptr) {
 		return;
@@ -4255,7 +4317,15 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 	}
 	if (s->wor.active) {
 		uint32_t ww = 0, wh = 0;
-		if (!wor_weave(s, handoff, cols, rows, view_w, view_h, &ww, &wh)) {
+		submit_csv.wor = true;
+		if (submit_csv.f != nullptr) {
+			submit_csv.w0 = hub_submit_csv_scope::now();
+		}
+		const bool wove = wor_weave(s, handoff, cols, rows, view_w, view_h, &ww, &wh);
+		if (submit_csv.f != nullptr) {
+			submit_csv.w1 = hub_submit_csv_scope::now();
+		}
+		if (!wove) {
 			s->wor.skips++;
 			return;
 		}
