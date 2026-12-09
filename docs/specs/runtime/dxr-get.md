@@ -525,6 +525,11 @@ class row, `HKLM\Software\DisplayXR\<ClassRoot>\<registered_id>\Version`); for a
 no asset here, from the runtime's version value or the class row; and only when the catalog
 gives nothing to read, from the receipt.
 
+The runtime uninstaller deletes `HKLM\Software\DisplayXR\Catalog` (every receipt and
+`KeepExistingPrerequisites`) and dxr-get's download cache, `%ProgramData%\DisplayXR\Downloads`.
+A component still installed then reads as installed by its own installer (below). An upgrade
+never runs the uninstaller, so receipts survive it.
+
 A receipt exists only for what `dxr-get` installed. A component installed by its own
 installer or by the bundle has none: it shows in `list` and `outdated`, not in
 `list --installed`, and `uninstall` answers 42 for it. The generator emits an `uninstall`
@@ -569,7 +574,8 @@ itself elevated; a front end that wants that does it: [`displayxr-cli catalog`](
   `HKLM\SOFTWARE\DisplayXR\Update`, in `CatalogSerialV2` for schema 2 and `CatalogSerial` for
   schema 1, and an older serial is refused. The two values are separate so that a schema-1
   catalog accepted by an older `dxr-get` on the machine cannot make this one refuse a
-  schema-2 catalog.
+  schema-2 catalog. The runtime uninstaller deletes the `Update` key (dxr-get goes with the
+  runtime, so nothing reads it any more); an upgrade never runs the uninstaller and keeps it.
 - **Every installable binary is signed.** An asset without a `signature` is not installable
   (state `not_fetchable`). There is no hash-pinned-only form.
 - **Signers are per publisher.** The signed catalog names each publisher's signers
