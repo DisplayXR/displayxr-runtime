@@ -430,6 +430,63 @@ def filters_text(st):
     return "; ".join(out)
 
 
+BRIGHT_MIN_SEGMENTS = 3       # grey steps a frame pair needs for a brightness step
+
+
+def brightness_step(prev, cur):
+    """Relative change (fraction) of the reference row's light from lens record prev to cur, or None.
+
+    The reference row (lit in both views) is the white. The camera's response is unknown and its
+    exposure cannot be locked, so prev's own reference greys + black calibrate the camera
+    (an.response) and cur's reference row is read through that calibration: under a camera
+    that did not change between two frames, cur's greys come back as (1 + step) x the known
+    panel light of each grey."""
+    curves = an.response(prev["lev"], prev["clip"])
+    blk = np.nanmean(cur["lev"][1], axis=0)
+    ratios = []
+    for s, (name, col) in enumerate(gp.SEGMENTS):
+        if not name.startswith("grey") or max(prev["clip"][3, s], cur["clip"][3, s]) > an.CLIP_FRAC:
+            continue
+        chans = [c for c in range(3) if curves[c] is not None]
+        if not chans:
+            return None
+        got = np.array([an.to_light(cur["lev"][3, s, c], curves[c]) - an.to_light(blk[c], curves[c])
+                        for c in chans])
+        want = np.array([float(an.display_linear(col[c])) for c in chans])
+        w = an.LUMA[chans] / an.LUMA[chans].sum()
+        if np.isnan(got).any() or float(w @ want) <= 1e-6:
+            continue
+        ratios.append(float(w @ got) / float(w @ want))
+    return float(np.median(ratios)) - 1.0 if len(ratios) >= BRIGHT_MIN_SEGMENTS else None
+
+
+def brightness_steps(recs, fps=30.0):
+    """{lens: [(t, step fraction)]} between consecutive frames of each lens (gaps of more than
+    1.5 frames are not paired: a step across a gap is not frame to frame)."""
+    out = {}
+    for lens in "LR":
+        rs = sorted((r for r in recs if r["lens"] == lens and r.get("lev") is not None), key=lambda r: r["t"])
+        steps = []
+        for a, b in zip(rs, rs[1:]):
+            if b["t"] - a["t"] > 1.5 / fps:
+                continue
+            v = brightness_step(a, b)
+            if v is not None:
+                steps.append((b["t"], v))
+        out[lens] = steps
+    return out
+
+
+def brightness_summary(steps):
+    """[(t, step)] -> {rms_pct, p95_pct, max_pct, pairs} (rms = frame-to-frame rms of the white's light)."""
+    v = np.array([s for _, s in steps], np.float64)
+    if len(v) < 5:
+        return {"rms_pct": None, "p95_pct": None, "max_pct": None, "pairs": int(len(v))}
+    a = np.abs(v) * 100
+    return {"rms_pct": round(float(np.sqrt(np.mean(v ** 2)) * 100), 2), "p95_pct": round(float(np.percentile(a, 95)), 2),
+            "max_pct": round(float(a.max()), 2), "pairs": int(len(v))}
+
+
 def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0):
     """Per-frame lens records (frame i at i / fps) -> the sweep report. Shared by the offline
     analysis and live mode."""
@@ -464,6 +521,8 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
     seps = [float(np.linalg.norm(v["L"]["pos"] - v["R"]["pos"])) for v in by_t.values()
             if "L" in v and "R" in v and v["L"]["pos"] is not None and v["R"]["pos"] is not None]
 
+    bsteps = brightness_steps(recs, fps)
+
     # time windows, half overlapping; each needs A and B for each lens
     t_end = (len(frames) - 1) / fps
     windows = []
@@ -487,6 +546,8 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
                 v = [r["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r["xt"] is not None]
                 ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)
             w[lens] = round(float(np.mean(ab)), 1) if None not in ab else None
+            bs = [v for t, v in bsteps[lens] if t0 <= t < t0 + window_s]
+            w["bright_" + lens] = round(float(np.sqrt(np.mean(np.square(bs))) * 100), 2) if len(bs) >= 3 else None
         windows.append(w)
 
     used = [w for w in windows if w["L"] is not None and w["R"] is not None]
@@ -497,7 +558,9 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
            "lens_separation_mm": round(float(np.median(seps)), 1) if seps else None,
            "calibration": ({"path": CALIB.get("path"), "created": CALIB.get("created"),
                             "baseline_mm": CALIB.get("baseline_mm")} if calibrated else None),
-           "windows": windows, "windows_used": len(used)}
+           "windows": windows, "windows_used": len(used),
+           # ask 3 (David, 12-08): frame-to-frame rms of the white's light while the camera moves
+           "brightness": {lens: brightness_summary(bsteps[lens]) for lens in "LR"}}
     # With a calibration the measured lens spacing must match the calibrated one: a gap means
     # the camera or the panel size is not what the calibration was made with.
     if calibrated and rep["lens_separation_mm"] is not None and CALIB.get("baseline_mm"):
@@ -576,10 +639,23 @@ def judge(rep, max_crosstalk):
            if rep.get("covered_x_mm") else "")
     text = (f"worst crosstalk {worst:.1f} %{where} (median L {rep['median']['L']} % R {rep['median']['R']} %, "
             f"{rep['windows_used']} windows{cov})")
+    bt = brightness_text(rep)
+    if bt:
+        text += "; " + bt
     warn = reflection_warning(rep)
     if warn:
         text += "; " + warn
     return worst <= max_crosstalk, text
+
+
+def brightness_text(rep):
+    """'white frame to frame rms L x % R y %' (shown, not judged: no limit agreed yet), or None."""
+    b = rep.get("brightness") or {}
+    v = {l: (b.get(l) or {}).get("rms_pct") for l in "LR"}
+    if v["L"] is None and v["R"] is None:
+        return None
+    f = lambda x: "--" if x is None else f"{x:.2f} %"  # noqa: E731
+    return f"white frame to frame rms L {f(v['L'])} R {f(v['R'])}"
 
 
 def plot(rep, path, max_crosstalk=15.0):
@@ -657,10 +733,11 @@ class FrameRenderer:
         self.views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
         self.baseline_mm, self.size, self.gain, self.ambient, self.noise = baseline_mm, size, gain, ambient, noise
 
-    def frame(self, C, pattern, leak, flat=False, swap=False, reflection=0.0, ambient=None, rng=None):
+    def frame(self, C, pattern, leak, flat=False, swap=False, reflection=0.0, ambient=None, rng=None, bright=1.0):
         """leak: a fraction of the other view, or (L, R). flat: SR's 2D fallback (both lenses see
         the left view). swap: each lens sees the other eye's view. reflection: light (display
-        linear) of a room-light streak over the black row, over two middle grey steps."""
+        linear) of a room-light streak over the black row, over two middle grey steps. bright: the
+        panel's light as a factor (brightness that pumps)."""
         C = np.asarray(C, np.float64)
         rng = rng if rng is not None else np.random.default_rng(0)
         amb = self.ambient if ambient is None else ambient
@@ -675,7 +752,7 @@ class FrameRenderer:
             own, other = self.views[(pattern, seen)], self.views[(pattern, "R" if seen == "L" else "L")]
             if flat:
                 own, other = self.views[(pattern, "L")], self.views[(pattern, "R")]
-            light = own + (0.0 if flat else leaks[k]) * other + amb
+            light = bright * (own + (0.0 if flat else leaks[k]) * other) + amb   # bright: the panel's light
             if reflection:
                 (y0, y1) = gp.rows()[0][1]
                 light = light.copy()

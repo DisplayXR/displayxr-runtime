@@ -198,6 +198,26 @@ numbers belong to another distance. A worse-lens median that changes by more tha
 across distances gets a note. `python tools/weave_qa/distances.py ROOT` summarises after the
 fact. `--baseline` does not combine with it yet.
 
+## Brightness stability: the white from frame to frame
+
+Every sweep also reports how much the white changes from one camera frame to the next, per
+lens: the frame-to-frame rms of the reference row's light (the row lit in both views, so it is
+the white), with its 95th percentile, largest step, and the rms per half second by camera
+position on the run page. It shows a correction that pumps brightness as the head moves.
+
+The camera's response curve is unknown and its exposure cannot be locked, so the number does
+not trust either. Each frame's reference greys and black row calibrate the camera, and the next
+frame's reference row is read through that calibration: under a camera that did not change in
+1/30 s, a panel that got 2 % brighter reads as +2 %. Auto-exposure moves slowly, so it shows as
+drift, not as frame-to-frame steps. Frames more than 1.5 frame times apart are not paired.
+
+It is shown, not judged: no limit is agreed yet. It is in the verdict line (`white frame to
+frame rms L x % R y %`), on the run page, and as a row of the repeatability and distances
+pages. On the simulated camera a steady panel reads 0.13-0.14 % (the noise floor); a 4 % ripple
+with position (`sim.py selftest pump`) reads 0.96 % against a true 0.98 %. A weave that leaks
+also changes the white (the other view adds its copy of the row), so crossing a bad zone shows
+here too.
+
 ## Reports and optional filters
 
 Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
@@ -276,7 +296,7 @@ would:
 ```
 python tools/weave_qa/sim.py list
 python tools/weave_qa/sim.py selftest                       # good, bad-right, flat, swapped
-python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still calib repeat distances light-pair baseline
+python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still pump calib repeat distances light-pair baseline
 python tools/weave_qa/weave_qa.py --sim bad-right --sweep 16 --no-report    # one run, by hand
 python tools/weave_qa/sim.py check <run folder>
 ```
@@ -284,7 +304,7 @@ python tools/weave_qa/sim.py check <run folder>
 `sim.py` renders what the SpatialLabs Eyes would send (both lenses side by side, 3840x2160
 MJPEG at 30 fps) for a known camera path and a known weave, and writes the truth next to the
 video (`<video>.truth.json`). Scenarios: a clean weave, a bad zone, a weave that lags the
-camera, a stretch of 2D, swapped eyes, room light on / off, a still camera, and the
+camera, a stretch of 2D, swapped eyes, panel brightness that pumps with position, room light on / off, a still camera, and the
 calibration board at the cued poses. `weave_qa.py --sim SCENARIO` plays it as the camera
 through the real pipeline: no app, no tracker switch, no sound. `--calibrate`, `--repeat`
 (each run its own camera noise, no wait), `--light-pair` (light-on, then light-off, no Enter)

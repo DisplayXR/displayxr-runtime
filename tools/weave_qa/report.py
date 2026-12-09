@@ -636,6 +636,39 @@ def chart_map(fr_all, view):
 
 
 # ------------------------------------------------------------------ more measurements (measure.py)
+def brightness_section(rep, bin_mm=20.0):
+    """Ask 3: how much the white (the reference row, lit in both views) changes from frame to frame,
+    per sweep and by camera position. None when the sweep has no brightness readings."""
+    br = rep.get("brightness") or {}
+    if not any((br.get(l) or {}).get("rms_pct") is not None for l in "LR"):
+        return None
+    bins = {}
+    for w in rep.get("windows") or []:
+        v = [w.get("bright_" + l) for l in "LR"]
+        v = [x for x in v if x is not None]
+        if v and w.get("camera_mm"):
+            bins.setdefault(round(w["camera_mm"][0] / bin_mm) * bin_mm, []).append(max(v))
+    xs = sorted(bins)
+    chart = chart_line(xs, [float(np.mean(bins[x])) for x in xs], "camera x (mm)", "rms %") if len(xs) >= 2 else None
+    rows = "".join(f'<tr><td>{l}</td><td class="num">{_fmt2((br.get(l) or {}).get("rms_pct"))}</td>'
+                   f'<td class="num">{_fmt2((br.get(l) or {}).get("p95_pct"))}</td>'
+                   f'<td class="num">{_fmt2((br.get(l) or {}).get("max_pct"))}</td>'
+                   f'<td class="num">{(br.get(l) or {}).get("pairs", 0)}</td></tr>' for l in "LR")
+    return ('<h2>Brightness stability: the white from frame to frame</h2><p class="sub">The reference row is lit '
+            'in both views, so it is the white. Each frame\'s reference greys calibrate the camera and the next '
+            'frame is read through that calibration: the change between two frames, in panel light, without '
+            'trusting the camera\'s curve. The camera\'s exposure cannot be locked, but it changes slowly, so a '
+            'frame-to-frame number shows fast pumping (with head movement), not slow drift. Shown, not judged: no '
+            'limit is agreed yet.</p><div class="card"><table><tr><th>lens</th><th class="num">rms</th>'
+            '<th class="num">95th percentile</th><th class="num">largest step</th><th class="num">frame pairs</th>'
+            f'</tr>{rows}</table>' + (f'<p class="note">rms per half second, worse lens, by camera x:</p>{chart}'
+                                       if chart else "") + "</div>")
+
+
+def _fmt2(v):
+    return "--" if v is None else f"{v:.2f} %"
+
+
 def chart_line(xs, ys, xlabel, ylabel, mark_x=None, band=None, w=440, h=240):
     """A small line chart; mark_x: a vertical line (e.g. the lag found); band: (x0, x1) shaded."""
     if not xs:
@@ -1001,6 +1034,10 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     stats = [("median crosstalk L", _fmt(med.get("L"))), ("median crosstalk R", _fmt(med.get("R"))),
              ("half-second readings", f'{rep.get("windows_used", 0)}'),
              ("camera covered x", f'{rep["covered_x_mm"][0]:+.0f}..{rep["covered_x_mm"][1]:+.0f} mm' if rep.get("covered_x_mm") else "--")]
+    br = rep.get("brightness") or {}
+    brv = [(br.get(l) or {}).get("rms_pct") for l in "LR"]
+    if any(v is not None for v in brv):
+        stats.append(("white frame to frame rms", " / ".join("--" if v is None else f"{v:.2f} %" for v in brv)))
     if lag and lag["clean_to"] is not None:
         stats.append(("clean up to", f'{lag["clean_to"]:.0f} mm/s'))
     b.append('<div class="card stats">' + "".join(f'<div class="stat"><b>{_esc(v)}</b><span>{_esc(k)}</span></div>'
@@ -1055,6 +1092,9 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     bx = chart_by_x(res, limit)
     if bx:
         b.append('<h2>Crosstalk by camera position</h2><div class="card">' + bx + "</div>")
+    bb = brightness_section(rep)
+    if bb:
+        b.append(bb)
 
     # speed
     sp = [(w["speed"], max(v for v in (w["L"], w["R"]) if v is not None) if (w["L"] is not None or w["R"] is not None) else None,

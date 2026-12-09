@@ -49,7 +49,7 @@ BASE = {
     "seconds": 30.0, "fps": FPS, "period_ms": 250, "levels": "dim",
     "path": {"kind": "sweep", "x": [-150.0, 150.0], "y": 40.0, "z": 550.0, "pass_s": 4.0},
     "base_pct": 2.5, "zone": None, "per_mm2_pct": 0.0, "lag_ms": 0.0,
-    "flat": [], "swap": False, "ambient": 0.02, "reflection": 0.0,
+    "flat": [], "swap": False, "ambient": 0.02, "reflection": 0.0, "pump": None,
     "f_px": 2600.0, "baseline_mm": 64.0, "noise": 1.5, "seed": 7,   # f_px = live.FOCAL_PX, the real camera
 }
 SCENARIOS = {
@@ -65,6 +65,9 @@ SCENARIOS = {
                               "shows if faces stay on",
                      "aim_x": 0.0, "per_mm2_pct": 0.05,
                      "expect": {"passed": False, "worst_min": 30.0, "worst_abs_x_min": 60.0}},
+    "pump": {"about": "the panel's light ripples 4 % with the camera's x (period 50 mm): brightness that pumps "
+                      "as the head moves, a clean weave otherwise",
+             "pump": [4.0, 50.0], "expect": {"passed": True, "worst_max": 8.0, "pumps": True}},
     "flat": {"about": "SR falls back to 2D from 8 to 14 s", "flat": [[8.0, 14.0]],
              "expect": {"passed": False, "same_view": True}},
     "swapped": {"about": "the eyes are swapped all the time", "swap": True,
@@ -149,7 +152,16 @@ def truth(s):
     for a, b in s["flat"]:
         flat |= (t >= a) & (t < b)
     pat = np.array(["AB"[int(tt * 1000 / s["period_ms"]) % 2] for tt in t])
-    return {"t": t, "x": x, "y": y, "z": z, "aim_error_mm": err, "leak_pct": leak, "flat": flat, "pattern": pat}
+    # the panel's light (x 1 = as sent); pump = [amplitude %, period mm] along the camera's x
+    bright = np.ones(n)
+    if s.get("pump"):
+        amp, period = s["pump"]
+        bright = 1.0 + amp / 100.0 * np.sin(2 * np.pi * x / period)
+    # the reference row (the white, lit in both views) as a lens sees it: the leaked other view
+    # adds its copy of the row, except in 2D where both lenses see one view
+    white = bright * np.where(flat, 1.0, 1.0 + leak / 100.0)
+    return {"t": t, "x": x, "y": y, "z": z, "aim_error_mm": err, "leak_pct": leak, "flat": flat, "pattern": pat,
+            "bright": bright, "white": white}
 
 
 # ------------------------------------------------------------------ rendering
@@ -167,9 +179,9 @@ def _renderer(s):
 
 
 def _frame_jpeg(args):
-    s, i, C, pattern, leak, flat = args
+    s, i, C, pattern, leak, flat, bright = args
     r = _renderer(s)
-    img = r.frame(C, pattern, leak / 100.0, flat=flat, swap=s["swap"], reflection=s["reflection"],
+    img = r.frame(C, pattern, leak / 100.0, flat=flat, swap=s["swap"], reflection=s["reflection"], bright=bright,
                   ambient=s["ambient"], rng=np.random.default_rng(s["seed"] * 100003 + i))
     return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
 
@@ -225,7 +237,7 @@ def render(s, out_path, ffmpeg=None, split=False, workers=None, log=print):
         else:
             tr = truth(s)
             jobs = [(s, i, (tr["x"][i], tr["y"][i], tr["z"][i]), tr["pattern"][i], float(tr["leak_pct"][i]),
-                     bool(tr["flat"][i])) for i in range(len(tr["t"]))]
+                     bool(tr["flat"][i]), float(tr["bright"][i])) for i in range(len(tr["t"]))]
             from concurrent.futures import ProcessPoolExecutor
             workers = workers or max(1, (os.cpu_count() or 2) - 2)
             with ProcessPoolExecutor(workers) as ex:
@@ -272,6 +284,15 @@ def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None, z_
     else:
         s["seconds"] = max(s["seconds"], float(seconds) + 2.0)
     return render(s, os.path.join(out_dir, "sim", spec + ".mp4"), ffmpeg=ffmpeg, log=log)
+
+
+BRIGHT_TOL_PP, BRIGHT_TOL_REL = 0.3, 0.3     # measured brightness rms against the truth
+
+
+def true_brightness_rms(white):
+    """Frame-to-frame rms (%) of the white's true light, from the truth's per-frame factors."""
+    w = np.asarray(white, np.float64)
+    return float(np.sqrt(np.mean((w[1:] / w[:-1] - 1.0) ** 2)) * 100) if len(w) > 1 else 0.0
 
 
 def load_truth(video):
@@ -374,6 +395,17 @@ def check(run_dir):
             add("reflection warning", warned == exp["reflection_warning"],
                 f"{'warned' if warned else 'no warning'} ({100 * ((sw.get('reflection_seen') or {}).get('share') or 0):.0f} % "
                 f"of lens frames under a reflection)")
+        tw = (tr.get("frames") or {}).get("white")
+        got_b = {l: ((sw.get("brightness") or {}).get(l) or {}).get("rms_pct") for l in "LR"}
+        if tw is not None and None not in got_b.values():
+            want = true_brightness_rms(tw)
+            tol = max(BRIGHT_TOL_PP, BRIGHT_TOL_REL * want)
+            worst_b = max(got_b.values())
+            add("brightness steps", abs(worst_b - want) <= tol,
+                f"frame to frame rms L {got_b['L']:.2f} % R {got_b['R']:.2f} % (true {want:.2f} %, within {tol:.2f})")
+            if "pumps" in exp:
+                add("pumping seen", (worst_b >= 3 * BRIGHT_TOL_PP) == exp["pumps"],
+                    f"{worst_b:.2f} % ({'at least' if exp['pumps'] else 'under'} {3 * BRIGHT_TOL_PP:.2f} %)")
         sep = sw.get("lens_separation_mm")
         if sep is not None:
             add("lens spacing", abs(sep - tr["scenario"]["baseline_mm"]) < 8,

@@ -82,6 +82,8 @@ def metrics(rep, limit=15.0):
         "height_mm": float(np.median([c[1] for c in cams])) if cams else None,
         "x_range_mm": [float(min(c[0] for c in cams)), float(max(c[0] for c in cams))] if cams else None,
         "calibrated": bool(rep.get("calibration")),
+        # ask 3: the white's frame-to-frame rms, worse lens (shown, not judged: no limit agreed yet)
+        "bright_rms": _worse_bright(rep),
     }
     return m
 
@@ -90,6 +92,7 @@ MEASURES = [  # key, label, unit, allowed spread (None = shown only)
     ("median_L", "median crosstalk, left lens", "%", SPREAD_OK_PP),
     ("median_R", "median crosstalk, right lens", "%", SPREAD_OK_PP),
     ("high", "high reading (90th percentile, worse lens)", "%", HIGH_SPREAD_OK_PP),
+    ("bright_rms", "white frame to frame rms (worse lens)", "%2", None),
     ("share_ok", "share of time 3D ok", "frac", None),
     ("share_high", "share of time crosstalk too high", "frac", None),
     ("share_flat", "share of time 2D (tracker lost the camera)", "frac", FLAT_SPREAD_OK),
@@ -140,9 +143,18 @@ def summarise(runs, limit=15.0):
                       "flat_share_spread": FLAT_SPREAD_OK}}
 
 
+def _worse_bright(rep):
+    b = rep.get("brightness") or {}
+    v = [(b.get(l) or {}).get("rms_pct") for l in "LR"]
+    v = [x for x in v if x is not None]
+    return float(max(v)) if v else None
+
+
 def _v(v, unit):
     if v is None:
         return "--"
+    if unit == "%2":
+        return f"{v:.2f} %"
     if unit == "frac":
         return f"{v * 100:.0f} %"
     if unit == "%":
@@ -173,8 +185,8 @@ def write(out, summ):
         if s is None:
             spread = "--"
         else:
-            sp = f"{s['spread']:.1f} pp" if unit == "%" else (f"{s['spread'] * 100:.0f} %" if unit == "frac"
-                                                               else f"{s['spread']:.0f}")
+            sp = (f"{s['spread']:.1f} pp" if unit == "%" else f"{s['spread']:.2f} pp" if unit == "%2" else
+                  f"{s['spread'] * 100:.0f} %" if unit == "frac" else f"{s['spread']:.0f}")
             cls = "" if s["ok"] is None else (' class="ok"' if s["ok"] else ' class="bad"')
             spread = f"<span{cls}>{sp}</span>"
         body.append(f"<tr><td>{e(label)}</td>{cells}<td class=\"num\">{spread}</td></tr>")
