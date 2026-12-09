@@ -2458,9 +2458,15 @@ static void ApplyScrollFactor(float dy, uint32_t mods) {
         if (g_input.viewParams.parallaxFactor > 1.0f) g_input.viewParams.parallaxFactor = 1.0f;
     } else if (alt) {
         if (g_input.cameraMode) {
+            // Reconverge at constant camera-rig gain f = m2v * invd * N (XR_DXR_view_rig
+            // section 3): rescale m2v by old/new invd, so depth and head-motion parallax
+            // do not fade as the convergence plane moves away (displayxr-unity#496).
+            // Same rule as dxr::RigAdjustConvergence in displayxr-common >= the #105 fix.
+            const float oldInvd = g_input.viewParams.invConvergenceDistance;
             g_input.viewParams.invConvergenceDistance *= factor;
             if (g_input.viewParams.invConvergenceDistance < 0.1f) g_input.viewParams.invConvergenceDistance = 0.1f;
             if (g_input.viewParams.invConvergenceDistance > 10.0f) g_input.viewParams.invConvergenceDistance = 10.0f;
+            if (oldInvd > 0.0f) g_input.viewParams.cameraM2v *= oldInvd / g_input.viewParams.invConvergenceDistance;
         } else {
             g_input.viewParams.perspectiveFactor *= factor;
             if (g_input.viewParams.perspectiveFactor < 0.1f) g_input.viewParams.perspectiveFactor = 0.1f;
