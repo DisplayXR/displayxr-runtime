@@ -899,16 +899,23 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 			// device-default poses, a symmetric frustum with the rig and the
 			// element rect ignored, and its picture would change size and
 			// place a few seconds after it stopped weaving.
+			// ONE eye, at the nominal viewer's centre, for every view: what it
+			// renders is shown flat (nothing weaves it), so a pair would show
+			// one eye of two, half an eye distance off centre, where the
+			// tracked 2D view it had until the release was a single eye.
 			static bool logged_idle_nominal = false;
 			if (!logged_idle_nominal) {
 				logged_idle_nominal = true;
-				IPC_WARN(s, "ipc_try_get_sr_view_poses: no display processor while weave-idle "
-				            "released, views framed for the nominal viewer");
+				IPC_WARN(s,
+				         "ipc_try_get_sr_view_poses: no display processor while weave-idle "
+				         "released, views framed for one eye at the nominal viewer");
 			}
 			struct xrt_eye_positions nominal = {0};
 			ipc_fixed_viewer_eyes(fallback_eye_relation, s->xsysc->info.nominal_viewer_z_m, &nominal);
-			left_eye = (struct xrt_vec3){nominal.eyes[0].x, nominal.eyes[0].y, nominal.eyes[0].z};
-			right_eye = (struct xrt_vec3){nominal.eyes[1].x, nominal.eyes[1].y, nominal.eyes[1].z};
+			left_eye = (struct xrt_vec3){0.5f * (nominal.eyes[0].x + nominal.eyes[1].x),
+			                             0.5f * (nominal.eyes[0].y + nominal.eyes[1].y),
+			                             0.5f * (nominal.eyes[0].z + nominal.eyes[1].z)};
+			right_eye = left_eye;
 		} else if (!have_dp_pair && !spliced) {
 			static bool logged_no_eye_pos = false;
 			if (!logged_no_eye_pos) {
