@@ -265,6 +265,7 @@ def render_for_run(spec, out_dir, seconds, ffmpeg=None, log=print, seed=None, z_
         s["path"] = dict(s["path"], z=float(z_mm))
         if "at" in s["path"]:
             s["path"]["at"] = [s["path"]["at"][0], s["path"]["at"][1], float(z_mm)]
+    if s["path"]["kind"] == "calib":
         # every cued pose inside the recording: a longer video loses its last poses (the top and
         # bottom edges, which pin the vertical) off the end of a shorter --calibrate
         s["seconds"] = float(seconds)
