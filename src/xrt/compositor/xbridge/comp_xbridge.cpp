@@ -3950,6 +3950,25 @@ comp_xbridge_slot_ready(struct comp_xbridge *xb, int32_t slot)
 	return xb->f_out_cons->GetCompletedValue() >= want;
 }
 
+extern "C" int
+comp_xbridge_slot_transit_done(struct comp_xbridge *xb, int32_t slot)
+{
+	if (xb == nullptr || slot < 0 || slot >= XB_EGRESS_RING) {
+		return -1;
+	}
+	const uint64_t want = xb->eg_seq[slot];
+	if (want == 0) {
+		return -1;
+	}
+	if (xb->f_out_cons != nullptr) {
+		return xb->f_out_cons->GetCompletedValue() >= want ? 1 : 0;
+	}
+	if (xb->f_out_out11 != nullptr) {
+		return xb->f_out_out11->GetCompletedValue() >= want ? 1 : 0;
+	}
+	return -1;
+}
+
 extern "C" void *
 comp_xbridge_get_srv(struct comp_xbridge *xb, int32_t slot)
 {

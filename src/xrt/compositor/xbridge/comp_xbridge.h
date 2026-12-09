@@ -876,6 +876,15 @@ comp_xbridge_gpu_wait_slot(struct comp_xbridge *xb, int32_t slot);
 bool
 comp_xbridge_slot_ready(struct comp_xbridge *xb, int32_t slot);
 
+/*!
+ * Diagnostic: has the copy filling @p slot actually finished on the GPU, read
+ * from the fence itself? 1 yes, 0 still in transit, -1 unknown. Unlike
+ * @ref comp_xbridge_slot_ready this never answers "ready" on the strength of
+ * the queue-side wait.
+ */
+int
+comp_xbridge_slot_transit_done(struct comp_xbridge *xb, int32_t slot);
+
 //! `ID3D11ShaderResourceView *` the DP samples for @p slot (NULL if invalid).
 //! D3D11 ends only — a D3D12-ends bridge has no D3D11 view to hand out and
 //! always returns NULL. Use @ref comp_xbridge_get_egress_resource there.

@@ -6081,7 +6081,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	// on time and shown one vblank late is the second case, if anything is.
 	if (FILE *pf = hub_submit_csv_scope::file()) {
 		fprintf(pf, "P,%llu,%d,%d,%d\n", (unsigned long long)hub_submit_csv_scope::now(), slot,
-		        comp_xbridge_slot_ready(s->xbridge, slot) ? 1 : 0, is_repaint ? 1 : 0);
+		        comp_xbridge_slot_transit_done(s->xbridge, slot), is_repaint ? 1 : 0);
 	}
 	comp_xbridge_gpu_wait_slot(s->xbridge, slot);
 	ID3D11ShaderResourceView *atlas_srv = (ID3D11ShaderResourceView *)comp_xbridge_get_srv(s->xbridge, slot);
