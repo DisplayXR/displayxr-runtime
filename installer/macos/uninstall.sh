@@ -71,7 +71,7 @@ pkill -x displayxr-dashboard 2>/dev/null || true
 sudo rm -rf "/Applications/DXR Dashboard.app" "/Applications/DisplayXR Dashboard.app"
 
 echo "Removing test app..."
-rm -rf "/Applications/DisplayXRCube.app"
+sudo rm -rf "/Applications/DisplayXRCube.app"
 
 echo "Forgetting installer receipts..."
 # Identifiers must match the --identifier values in build_installer.sh
