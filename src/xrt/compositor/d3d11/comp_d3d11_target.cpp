@@ -342,6 +342,8 @@ struct comp_d3d11_target
 	//! nothing may touch this chain, its device or its context again: the
 	//! worker is still inside the driver, holding them. Destroy leaks them.
 	bool present_wedged;
+	//! One WARN when a bound expiry is read as CPU starvation (#2603).
+	bool present_starved_logged;
 
 	/*
 	 * #2635 present-hook re-entry. The app calls xrEndFrame from inside a
@@ -565,6 +567,36 @@ target_close_present_worker_handles(struct comp_d3d11_target *target)
 			*h = nullptr;
 		}
 	}
+}
+
+/*!
+ * Share of the last interval the whole machine sat idle, 0..1, from
+ * GetSystemTimes deltas (@p prev_* are updated). Used to tell a Present that
+ * is slow because the box is CPU-starved from one the driver will never wake:
+ * measured 2026-12-09, 16 busy processes on a 16-thread laptop held the
+ * cross-adapter Present for 7.5 s and it then returned by itself, while the
+ * 5 s bound had already ended the session. Touches no D3D or DXGI object, so
+ * it is safe to call while the worker is still inside Present.
+ */
+static double
+target_system_idle_share(ULONGLONG *prev_idle, ULONGLONG *prev_total)
+{
+	FILETIME fi, fk, fu;
+	if (!GetSystemTimes(&fi, &fk, &fu)) {
+		return 1.0; // unknown: do not claim starvation
+	}
+	auto u64 = [](const FILETIME &f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+	const ULONGLONG idle = u64(fi);
+	const ULONGLONG total = u64(fk) + u64(fu); // kernel time includes idle
+	const ULONGLONG d_idle = idle - *prev_idle;
+	const ULONGLONG d_total = total - *prev_total;
+	const bool first = *prev_total == 0;
+	*prev_idle = idle;
+	*prev_total = total;
+	if (first || d_total == 0) {
+		return 1.0;
+	}
+	return (double)d_idle / (double)d_total;
 }
 
 extern "C" void
@@ -1607,7 +1639,33 @@ comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interv
 		// still presenting) is treated as wedged: never touch the chain again.
 		target->pw_sync_interval = sync_interval;
 		SetEvent(target->pw_req);
-		if (WaitForSingleObject(target->pw_done, target->present_bound_ms) != WAIT_OBJECT_0) {
+		// A starved box is not a lost device: when the bound expires and
+		// the machine had almost no idle time across it, the Present is
+		// late, not wedged. Grant it further bounds (up to 6 in all), each
+		// one only while the starvation lasts. A TDR on a box with idle
+		// time still ends the session at the first bound.
+		ULONGLONG idle0 = 0, total0 = 0;
+		(void)target_system_idle_share(&idle0, &total0);
+		DWORD wr = WAIT_TIMEOUT;
+		for (int grant = 0; grant < 6; grant++) {
+			wr = WaitForSingleObject(target->pw_done, target->present_bound_ms);
+			if (wr != WAIT_TIMEOUT) {
+				break;
+			}
+			const double idle = target_system_idle_share(&idle0, &total0);
+			if (idle >= 0.10) {
+				break;
+			}
+			if (!target->present_starved_logged) {
+				target->present_starved_logged = true;
+				U_LOG_W("d3d11 target: Present has not returned after %u ms, but the machine was "
+				        "%.0f %% busy across that time: treating it as CPU starvation, not a lost "
+				        "device, and waiting on (up to 6 bounds, each only while the starvation "
+				        "lasts; logged once) (#2603)",
+				        target->present_bound_ms * (unsigned)(grant + 1), (1.0 - idle) * 100.0);
+			}
+		}
+		if (wr != WAIT_OBJECT_0) {
 			U_LOG_W("d3d11 target: wedge — caller tid=%lu waited on the #2603 worker tid=%lu; "
 			        "present-hook re-entry=%d (#2635/#2603)",
 			        (unsigned long)GetCurrentThreadId(), (unsigned long)GetThreadId(target->pw_thread),
