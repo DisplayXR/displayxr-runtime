@@ -54,6 +54,7 @@ Options for callers that are themselves installers:
 | `--assume-runtime X.Y.Z` | `list`, `plan` (accepted by `ensure-for` and `install` too) | answer as if runtime `X.Y.Z` were installed, whatever the machine has |
 | `--assume-abi <class>=<major>` | with `--assume-runtime` | the assumed runtime implements that major of that class ABI. Repeatable |
 | `--default` | `plan`, `install` | stands in for the item: the catalog's recommended set plus hardware matches. § install --default |
+| `--no-probe` | any | never download or start a catalog `probe` detect program; detection uses the other rules only. § The probe rule |
 
 `<item>` is a catalog id (`dxr-get list` shows them) or one of an item's `aliases`. The
 schema-1 names `runtime`, `leia_plugin` and `browser` keep working, with either schema.
@@ -659,6 +660,7 @@ displayxr-leia-plugin).
 | `registry_key_exists` | the `HKLM` key exists |
 | `file_exists` | `path` exists. An absolute path only; a path with `%` or without a drive is never matched |
 | `service_exists` | a Windows service named `name` is installed (running or not) |
+| `probe` | the vendor's signed probe program, run as a last resort, finds its device. § The probe rule |
 
 Registry rules read the 64-bit view. An `edid` rule with only `man`, or a `usb` rule with only
 `vid`, is always treated as **low** confidence, whatever the catalog says. A malformed rule (half
@@ -677,6 +679,107 @@ prerequisite (#2742). `component` is the item's schema-1 name. `display_plugins`
 entries, filtered to `class` `display_processor`. The per-name objects (so the Leia plug-in's key
 is still `leia_plugin`) are kept for one release. Low-confidence rules (the generic Acer product ids 0–3) are reported and never trigger
 an install.
+
+### The `probe` rule
+
+A `probe` rule names a small program, signed by the display vendor, that asks the hardware
+directly. It recognises a panel before any of the vendor's software is installed, which the
+registry rule cannot (the SR platform writes `NConnectedDevices` only once it is installed)
+and which an EDID rule cannot for a panel whose EDID is not in the table yet. The catalog
+generator adds one to the Leia display plug-in item (`leia-sr`) from the vendor's
+`probe-vX.Y.Z` releases; the rule shape is in `component-catalog.md` § The probe rule.
+
+**When it runs.** Never first, and at most once per invocation:
+
+1. The item's other rules are evaluated as before. If any matches at the confidence asked for
+   (a `high` question for `install --default`, an `ensure-for` hardware pass and the pre-tick
+   of `list`), the probe is not run. In particular a machine where the SR platform already
+   reports `NConnectedDevices >= 1` never runs it.
+2. Otherwise the probe's asset for this machine is chosen: `windows-arm64` first when the
+   machine's native architecture is ARM64 (the x64 engine runs emulated there and asks
+   `IsWow64Process2`), then `windows-x64`; on Linux `linux-x86_64`. No asset for the machine:
+   no match.
+3. Its result is kept for the rest of the run, whatever the result was. `plan`, `install
+   --default`, `ensure-for`, `list` and `detect` each ask at most once; the prerequisite
+   checks of an external requirement never run a probe.
+
+`--no-probe` (every verb) answers from the other rules only and starts no program.
+
+**What it answers.** The probe prints one JSON object on stdout,
+`{"schema":1,"probe":"X.Y.Z","leia":true|false|null,"busy":bool,"devices":[{"vid","pid","port","serial","product_code","fw","identified"}]}`,
+and exits 0 (found), 1 (none), 2 (busy: the vendor's own service holds the device) or 3
+(error). The rule matches **only** on exit 0 with `"leia":true`; the evidence names the
+product codes, serials and `vid:pid` it reported (`identified:false` means the device answered
+but its identity could not be read: it still matches, as `device V:P (identity not read)`).
+Everything else is **no match, never an install failure**, logged in one line on stderr:
+
+| Outcome | When |
+|---|---|
+| `none` | exit 1 with `"leia":false` |
+| `busy` | exit 2 or `"busy":true`: the vendor's service is running and owns the port. On such a machine the SR platform is installed, so its registry rule normally matched first |
+| `failed` | exit 3, any other exit code, or an answer that contradicts its exit code |
+| `timeout` | still running after `timeout_s` (default 15, 1–60): the probe and anything it started are killed |
+| `bad_output` | not one schema-1 JSON object, or more than 64 KiB on stdout (the read stops there and the probe is killed) |
+| `unavailable` | not run: no asset for this machine, offline, the download or a trust check failed, or it could not be started |
+
+Device fields are copied with every control character replaced, so a probe cannot inject
+lines into the log or the `--json` document.
+
+**Trust.** The probe runs with the engine's rights, and the runtime installer and the bundle
+run the engine elevated, so the probe is held to the same rules as an installer, and both
+checks are mandatory:
+
+- **pinned**: the signed catalog carries its size and SHA-256 (§ Trust rules: the catalog
+  signature covers them), and the file is downloaded into the ordinary download cache and
+  checked like any asset (§ Downloads);
+- **signed**: on Windows an Authenticode signature whose subject is a signer the item's
+  publisher was delegated **for that platform** (`publishers.<id>.signers.windows-x64` /
+  `windows-arm64`) and that the rule names; on Linux a detached Ed25519 signature carried
+  **inline in the rule** (`signature.sig`) by a key delegated for `linux-x86_64`, checked
+  with the same code as every other Linux asset (§ Linux). A rule whose signer is not
+  delegated, an asset in the `revoked` list, a non-https URL or a malformed digest is refused
+  before anything is downloaded.
+
+What closes the gap between checking the file and running it:
+
+- **Windows**: the file is opened read-only with only read sharing (nobody can write or
+  replace it while it is open), hashed and Authenticode-checked **through that handle**, and
+  started while the handle is held. When the engine is elevated it is first copied into a new
+  directory under `%ProgramData%\DisplayXR` whose ACL gives write access to SYSTEM and
+  Administrators only, so a DLL planted beside the cached file in a user-writable folder cannot
+  be loaded into an elevated probe; the copy is checked again and deleted afterwards. The
+  process starts suspended in a job object (killed with the job, so a timeout takes its
+  children too), with no window, stdin and stderr on `NUL`, stdout on a pipe that is the only
+  handle it inherits, and `System32` as its working directory.
+- **Linux**: the cached file (root-owned when the engine runs as root, § Linux) is opened without following a
+  symbolic link, hashed through that descriptor and run with `fexecve` on the same
+  descriptor, in its own process group with a fixed minimal environment; a timeout or an
+  oversized answer kills the group.
+
+The Linux probe opens the panel's serial port. Run as root (the bundle's case) it can always
+read the device's identity; run by a user who is not in `dialout` it may report
+`"leia":true` with `identified:false`. When `leiasr.service` is active the probe answers busy.
+
+`detect` shows what happened under `"probe"`: `{"ran":bool, "outcome":"found|none|busy|failed|timeout|bad_output|unavailable|not_run",
+"reason", "item", "platform", "exit_code", "probe_version", "devices":[{vid, pid, port,
+serial, product_code, fw, identified}]}` (`exit_code` and `probe_version` only when it ran).
+When it did not run, `reason` says why: `skipped: a cheaper detect rule of the item matched
+first` or `skipped: the catalog has no probe rule`. The human output is one line, `probe:
+<outcome> -- <reason>`. `probe` is a reserved item id for that reason.
+
+**Old engines.** Every `dxr-get` since the first (v2.68.3's `detect_match`) skips a rule of a
+kind it does not know and goes on to the next one, and none validates `detect` rules when it
+loads a catalog. A catalog that carries a `probe` rule therefore reads to an older engine
+exactly as the same catalog without it (`tests_get_catalog.cpp` pins that the plans are
+identical). The generator writes the rule into the schema-2 document only; the schema-1
+document's bytes are unchanged.
+
+**macOS.** No `dxr-get` runs on macOS. The catalog carries the `macos-arm64` asset (a zip
+holding the universal binary, `signature.kind` `developer_id`) for the macOS bundle to use the
+same way: download, check size and SHA-256 against the signed catalog, unzip into a
+root-owned directory, check the Developer ID signature and notarisation (`codesign --verify
+--strict` and `spctl --assess`, and the team id when the rule names one) before running it,
+and read busy as "the launchd daemon `com.leia.srservice` is running".
 
 ## What changed for the three first-party components
 

@@ -1025,8 +1025,412 @@ dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, 
 				return true;
 			}
 		}
-		// A rule of an unknown kind is not matched.
+		// A rule of an unknown kind is not matched; neither is a `probe` rule
+		// here (dxr_detect_item runs it, after every cheaper rule).
 	}
+	return false;
+}
+
+/*
+ * The `probe` detect kind (get_core.h; dxr-get.md § Detection).
+ */
+
+const char *
+dxr_probe_outcome_name(enum dxr_probe_outcome o)
+{
+	switch (o) {
+	case DXR_PROBE_FOUND: return "found";
+	case DXR_PROBE_NONE: return "none";
+	case DXR_PROBE_BUSY: return "busy";
+	case DXR_PROBE_FAILED: return "failed";
+	case DXR_PROBE_TIMEOUT: return "timeout";
+	case DXR_PROBE_BAD_OUTPUT: return "bad_output";
+	case DXR_PROBE_UNAVAILABLE: return "unavailable";
+	case DXR_PROBE_NOT_RUN:
+	default: return "not_run";
+	}
+}
+
+bool
+dxr_probe_rule_parse(const cJSON *rule, struct dxr_probe_rule *out)
+{
+	memset(out, 0, sizeof(*out));
+	const char *kind = jstr(rule, "kind");
+	if (kind == NULL || strcmp(kind, "probe") != 0) {
+		return false;
+	}
+	out->assets = jobj(rule, "assets");
+	if (out->assets == NULL) {
+		return false;
+	}
+	out->timeout_s = DXR_PROBE_TIMEOUT_DEFAULT_S;
+	const cJSON *t = cJSON_GetObjectItemCaseSensitive(rule, "timeout_s");
+	if (t != NULL) {
+		// An integer within bounds; anything else makes the rule malformed (no match).
+		if (!cJSON_IsNumber(t) || t->valuedouble < DXR_PROBE_TIMEOUT_MIN_S ||
+		    t->valuedouble > DXR_PROBE_TIMEOUT_MAX_S || (double)(unsigned)t->valuedouble != t->valuedouble) {
+			return false;
+		}
+		out->timeout_s = (unsigned)t->valuedouble;
+	}
+	const char *conf = jstr(rule, "confidence");
+	out->high = conf != NULL && strcmp(conf, "high") == 0;
+	out->note = jstr(rule, "note");
+	return true;
+}
+
+int
+dxr_probe_platforms(bool native_arm64, const char **out, int max)
+{
+	int n = 0;
+	if (dxr_platform_is_windows()) {
+		if (native_arm64 && n < max) {
+			out[n++] = DXR_PLATFORM_WINDOWS_ARM64;
+		}
+		if (n < max) {
+			out[n++] = DXR_PLATFORM_WINDOWS;
+		}
+	} else if (strcmp(dxr_platform(), DXR_PLATFORM_LINUX) == 0 && n < max) {
+		out[n++] = DXR_PLATFORM_LINUX;
+	}
+	return n;
+}
+
+static bool
+is_lower_hex64(const char *s)
+{
+	if (s == NULL || strlen(s) != 64) {
+		return false;
+	}
+	for (const char *p = s; *p; p++) {
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int
+dxr_probe_asset_check(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      const char *platform,
+                      const char *actual_cn,
+                      char *reason,
+                      size_t reason_size)
+{
+	reason[0] = '\0';
+	const char *sha = jstr(asset, "sha256");
+	const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
+	const cJSON *urls = jarr(asset, "urls");
+	bool urls_ok = urls != NULL && cJSON_GetArraySize(urls) > 0;
+	const cJSON *u;
+	cJSON_ArrayForEach(u, urls)
+	{
+		urls_ok = urls_ok && cJSON_IsString(u) &&
+		          (strncmp(u->valuestring, "https://", 8) == 0 ||
+		           (g_allow_file_urls && strncmp(u->valuestring, "file:///", 8) == 0));
+	}
+	if (asset == NULL || !is_lower_hex64(sha) || !safe_file_name(jstr(asset, "file")) || !cJSON_IsNumber(size) ||
+	    size->valuedouble <= 0 || size->valuedouble > DXR_PROBE_MAX_SIZE ||
+	    (double)(uint64_t)size->valuedouble != size->valuedouble || !urls_ok) {
+		copy(reason, reason_size, "malformed probe entry in the catalog");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *rv;
+	cJSON_ArrayForEach(rv, c->revoked)
+	{
+		const char *rsha = jstr(rv, "sha256");
+		if (rsha != NULL && strcmp(rsha, sha) == 0) {
+			copy(reason, reason_size, "this probe build was revoked");
+			return DXR_GET_VERIFY;
+		}
+	}
+	const cJSON *sig = jobj(asset, "signature");
+	const char *skind = jstr(sig, "kind");
+	const char *pub_id = jstr(item, "publisher");
+	if (strncmp(platform, "windows-", 8) == 0 && dxr_platform_is_windows()) {
+		const char *signer = jstr(sig, "signer");
+		if (skind == NULL || strcmp(skind, "authenticode") != 0 || signer == NULL || signer[0] == '\0') {
+			(void)snprintf(reason, reason_size, "probe signature kind \"%s\" is not authenticode",
+			               skind ? skind : "(none)");
+			return DXR_GET_VERIFY;
+		}
+		// Delegated to THIS item's publisher, under the asset's own platform key.
+		const cJSON *delegated = jarr(jobj(jobj(c->publishers, pub_id ? pub_id : ""), "signers"), platform);
+		bool found = false;
+		const cJSON *d;
+		cJSON_ArrayForEach(d, delegated)
+		{
+			const char *dk = jstr(d, "kind"), *cn = jstr(d, "subject_cn");
+			found = found || (dk != NULL && strcmp(dk, "authenticode") == 0 && cn != NULL &&
+			                  strcmp(cn, signer) == 0);
+		}
+		if (!found) {
+			(void)snprintf(reason, reason_size,
+			               "probe signer \"%s\" is not delegated to publisher \"%s\" for %s", signer,
+			               pub_id ? pub_id : "(none)", platform);
+			return DXR_GET_VERIFY;
+		}
+		if (actual_cn != NULL && strcmp(actual_cn, signer) != 0) {
+			(void)snprintf(reason, reason_size, "probe Authenticode signer \"%s\" does not match \"%s\"",
+			               actual_cn, signer);
+			return DXR_GET_VERIFY;
+		}
+		return DXR_GET_OK;
+	}
+	if (strcmp(platform, DXR_PLATFORM_LINUX) == 0 && strcmp(dxr_platform(), DXR_PLATFORM_LINUX) == 0) {
+		// The detached Ed25519 signature, carried inline (the probe's own
+		// release has no `.sig` beside it), by a key delegated to the publisher.
+		const char *inline_sig = jstr(sig, "sig");
+		if (inline_sig == NULL || inline_sig[0] == '\0') {
+			copy(reason, reason_size, "the Linux probe carries no inline signature (signature.sig)");
+			return DXR_GET_VERIFY;
+		}
+		uint8_t pub[32];
+		char kid[9];
+		return dxr_asset_ed25519_key(c, item, asset, pub, kid, reason, reason_size);
+	}
+	(void)snprintf(reason, reason_size, "this dxr-get does not run a %s probe", platform);
+	return DXR_GET_VERIFY;
+}
+
+static void
+probe_str(const cJSON *o, const char *k, char *out, size_t n)
+{
+	copy(out, n, jstr(o, k));
+	// One line of text from another program: no control character at all.
+	for (unsigned char *p = (unsigned char *)out; *p != '\0'; p++) {
+		if (*p < 0x20 || *p == 0x7F) {
+			*p = '?';
+		}
+	}
+}
+
+void
+dxr_probe_parse_output(
+    const char *out, size_t len, bool truncated, bool timed_out, int exit_code, struct dxr_probe_result *r)
+{
+	r->exit_code = timed_out ? -1 : exit_code;
+	r->n_devices = 0;
+	r->version[0] = '\0';
+	if (timed_out) {
+		r->outcome = DXR_PROBE_TIMEOUT;
+		copy(r->reason, sizeof(r->reason), "the probe did not finish in time and was stopped");
+		return;
+	}
+	if (truncated || len > DXR_PROBE_MAX_OUTPUT) {
+		r->outcome = DXR_PROBE_BAD_OUTPUT;
+		(void)snprintf(r->reason, sizeof(r->reason), "the probe printed more than %u bytes",
+		               (unsigned)DXR_PROBE_MAX_OUTPUT);
+		return;
+	}
+	cJSON *doc = out != NULL && len > 0 ? cJSON_ParseWithLength(out, len) : NULL;
+	const cJSON *schema = cJSON_GetObjectItemCaseSensitive(doc, "schema");
+	if (!cJSON_IsObject(doc) || !cJSON_IsNumber(schema) || schema->valuedouble != 1) {
+		cJSON_Delete(doc);
+		// Exit 2 is "busy" even with nothing readable on stdout.
+		if (exit_code == 2) {
+			r->outcome = DXR_PROBE_BUSY;
+			copy(r->reason, sizeof(r->reason), "the vendor's service holds the device (probe exit 2)");
+			return;
+		}
+		r->outcome = DXR_PROBE_BAD_OUTPUT;
+		(void)snprintf(r->reason, sizeof(r->reason),
+		               "the probe's output is not a schema-1 JSON object (exit %d)", exit_code);
+		return;
+	}
+	probe_str(doc, "probe", r->version, sizeof(r->version));
+	const cJSON *leia = cJSON_GetObjectItemCaseSensitive(doc, "leia");
+	const bool leia_true = cJSON_IsTrue(leia), leia_false = cJSON_IsFalse(leia);
+	const bool busy = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "busy"));
+	const cJSON *dev;
+	cJSON_ArrayForEach(dev, jarr(doc, "devices"))
+	{
+		if (!cJSON_IsObject(dev) || r->n_devices >= DXR_PROBE_MAX_DEVICES) {
+			continue;
+		}
+		struct dxr_probe_device *d = &r->devices[r->n_devices++];
+		probe_str(dev, "vid", d->vid, sizeof(d->vid));
+		probe_str(dev, "pid", d->pid, sizeof(d->pid));
+		probe_str(dev, "port", d->port, sizeof(d->port));
+		probe_str(dev, "serial", d->serial, sizeof(d->serial));
+		probe_str(dev, "product_code", d->product_code, sizeof(d->product_code));
+		probe_str(dev, "fw", d->fw, sizeof(d->fw));
+		d->identified = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dev, "identified"));
+	}
+	cJSON_Delete(doc);
+	if (exit_code == 2 || busy) {
+		r->outcome = DXR_PROBE_BUSY;
+		r->n_devices = 0;
+		copy(r->reason, sizeof(r->reason), "the vendor's service holds the device; nothing was asked");
+	} else if (exit_code == 0 && leia_true) {
+		r->outcome = DXR_PROBE_FOUND;
+		(void)snprintf(r->reason, sizeof(r->reason), "%d device(s) found", r->n_devices);
+	} else if (exit_code == 1 && leia_false) {
+		r->outcome = DXR_PROBE_NONE;
+		r->n_devices = 0;
+		copy(r->reason, sizeof(r->reason), "no display found");
+	} else {
+		// Exit 3, an unknown exit code, or an answer that contradicts its exit code.
+		r->outcome = DXR_PROBE_FAILED;
+		(void)snprintf(r->reason, sizeof(r->reason), "the probe failed (exit %d)", exit_code);
+	}
+}
+
+void
+dxr_probe_evaluate(const struct dxr_catalog *c,
+                   const cJSON *item,
+                   const cJSON *rule,
+                   const struct dxr_probe_ops *ops,
+                   struct dxr_probe_result *r)
+{
+	memset(r, 0, sizeof(*r));
+	r->exit_code = -1;
+	r->outcome = DXR_PROBE_UNAVAILABLE;
+	struct dxr_probe_rule pr;
+	if (!dxr_probe_rule_parse(rule, &pr)) {
+		copy(r->reason, sizeof(r->reason), "malformed probe rule");
+		return;
+	}
+	const char *plats[4];
+	const int np = dxr_probe_platforms(ops->native_arm64, plats, 4);
+	const cJSON *asset = NULL;
+	for (int i = 0; i < np && asset == NULL; i++) {
+		asset = jobj(pr.assets, plats[i]);
+		if (asset != NULL) {
+			copy(r->platform, sizeof(r->platform), plats[i]);
+		}
+	}
+	if (asset == NULL) {
+		(void)snprintf(r->reason, sizeof(r->reason), "the catalog has no probe for %s", dxr_platform());
+		return;
+	}
+	char why[200]; // the reason's prefix fits beside it in r->reason
+	if (dxr_probe_asset_check(c, item, asset, r->platform, NULL, why, sizeof(why)) != DXR_GET_OK) {
+		(void)snprintf(r->reason, sizeof(r->reason), "refused: %s", why);
+		return;
+	}
+	if (ops->fetch == NULL || ops->run == NULL) {
+		copy(r->reason, sizeof(r->reason), "this dxr-get cannot run a probe here");
+		return;
+	}
+	why[0] = '\0';
+	if (ops->fetch(ops->user, c, item, asset, r->platform, why, sizeof(why)) != DXR_GET_OK) {
+		(void)snprintf(r->reason, sizeof(r->reason), "not fetched: %s", why);
+		return;
+	}
+	char *out = (char *)malloc(DXR_PROBE_MAX_OUTPUT + 1);
+	if (out == NULL) {
+		copy(r->reason, sizeof(r->reason), "out of memory");
+		return;
+	}
+	size_t len = 0;
+	bool truncated = false, timed_out = false;
+	int code = -1;
+	const char *signer = jstr(jobj(asset, "signature"), "signer");
+	why[0] = '\0';
+	const int rr = ops->run(ops->user, asset, signer, pr.timeout_s * 1000u, out, DXR_PROBE_MAX_OUTPUT, &len,
+	                        &truncated, &timed_out, &code, why, sizeof(why));
+	if (rr != DXR_GET_OK) {
+		free(out);
+		(void)snprintf(r->reason, sizeof(r->reason), "not run: %s", why);
+		return;
+	}
+	dxr_probe_parse_output(out, len, truncated, timed_out, code, r);
+	free(out);
+}
+
+void
+dxr_probe_evidence(const struct dxr_probe_result *r, const char *note, bool high, char *why, size_t why_size)
+{
+	int w = snprintf(why, why_size, "probe%s%s:", note ? " " : "", note ? note : "");
+	size_t l = w > 0 ? (size_t)w : 0;
+	for (int i = 0; i < r->n_devices && l < why_size; i++) {
+		const struct dxr_probe_device *d = &r->devices[i];
+		if (d->identified) {
+			w = snprintf(why + l, why_size - l, "%s %s serial %s (%s:%s)", i ? "," : "",
+			             d->product_code[0] ? d->product_code : "?", d->serial[0] ? d->serial : "?", d->vid,
+			             d->pid);
+		} else {
+			w = snprintf(why + l, why_size - l, "%s device %s:%s (identity not read)", i ? "," : "", d->vid,
+			             d->pid);
+		}
+		l += w > 0 ? (size_t)w : 0;
+	}
+	if (r->n_devices == 0 && l < why_size) {
+		w = snprintf(why + l, why_size - l, " display found");
+		l += w > 0 ? (size_t)w : 0;
+	}
+	if (l < why_size) {
+		(void)snprintf(why + l, why_size - l, " (%s confidence)", high ? "high" : "low");
+	}
+}
+
+cJSON *
+dxr_probe_result_json(const struct dxr_probe_result *r)
+{
+	cJSON *o = cJSON_CreateObject();
+	const bool ran = r->outcome == DXR_PROBE_FOUND || r->outcome == DXR_PROBE_NONE ||
+	                 r->outcome == DXR_PROBE_BUSY || r->outcome == DXR_PROBE_FAILED ||
+	                 r->outcome == DXR_PROBE_TIMEOUT || r->outcome == DXR_PROBE_BAD_OUTPUT;
+	cJSON_AddBoolToObject(o, "ran", ran);
+	cJSON_AddStringToObject(o, "outcome", dxr_probe_outcome_name(r->outcome));
+	cJSON_AddStringToObject(o, "reason", r->reason);
+	cJSON_AddStringToObject(o, "platform", r->platform);
+	if (ran) {
+		cJSON_AddNumberToObject(o, "exit_code", r->exit_code);
+		cJSON_AddStringToObject(o, "probe_version", r->version);
+	}
+	cJSON *devs = cJSON_AddArrayToObject(o, "devices");
+	for (int i = 0; i < r->n_devices; i++) {
+		const struct dxr_probe_device *d = &r->devices[i];
+		cJSON *x = cJSON_CreateObject();
+		cJSON_AddStringToObject(x, "vid", d->vid);
+		cJSON_AddStringToObject(x, "pid", d->pid);
+		cJSON_AddStringToObject(x, "port", d->port);
+		cJSON_AddStringToObject(x, "serial", d->serial);
+		cJSON_AddStringToObject(x, "product_code", d->product_code);
+		cJSON_AddStringToObject(x, "fw", d->fw);
+		cJSON_AddBoolToObject(x, "identified", d->identified);
+		cJSON_AddItemToArray(devs, x);
+	}
+	return o;
+}
+
+bool
+dxr_detect_item(const struct dxr_catalog *c,
+                const cJSON *item,
+                const struct dxr_env *env,
+                bool high_only,
+                char *why,
+                size_t why_size)
+{
+	const cJSON *rules = jarr(item, "detect");
+	// Cheap rules first: an EDID, USB or registry match (the SR platform's
+	// connected-device count among them) means no probe is ever started.
+	if (dxr_detect_rules(rules, env, high_only, why, why_size)) {
+		return true;
+	}
+	if (env->probe == NULL) {
+		return false;
+	}
+	const cJSON *r;
+	cJSON_ArrayForEach(r, rules)
+	{
+		struct dxr_probe_rule pr;
+		if (!dxr_probe_rule_parse(r, &pr) || (high_only && !pr.high)) {
+			continue;
+		}
+		struct dxr_probe_result res;
+		memset(&res, 0, sizeof(res));
+		env->probe(env->user, c, item, r, &res);
+		if (res.outcome == DXR_PROBE_FOUND) {
+			dxr_probe_evidence(&res, pr.note, pr.high, why, why_size);
+			return true;
+		}
+	}
+	why[0] = '\0';
 	return false;
 }
 
@@ -1790,8 +2194,7 @@ build_plan(const struct dxr_catalog *c,
 			// A research item is never selected without being asked for by name
 			// (§5.6.6), whatever its catalog entry says about detection.
 			if (it == x || it == b->runtime || dxr_item_find(c, dxr_item_id(it)) != it ||
-			    dxr_item_research(it) ||
-			    !dxr_detect_rules(jarr(it, "detect"), env, true, why, sizeof(why))) {
+			    dxr_item_research(it) || !dxr_detect_item(c, it, env, true, why, sizeof(why))) {
 				continue;
 			}
 			(void)snprintf(buf, sizeof(buf), "detected: %s", why);
@@ -1955,7 +2358,7 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 			continue;
 		}
 		// Hardware evidence outranks the recommendation as the stated reason.
-		if (dxr_detect_rules(jarr(it, "detect"), env, true, why, sizeof(why))) {
+		if (dxr_detect_item(c, it, env, true, why, sizeof(why))) {
 			(void)snprintf(whys[n], sizeof(whys[n]), "detected: %s", why);
 		} else if (cJSON_IsTrue(rec)) {
 			copy(whys[n], sizeof(whys[n]), "recommended");
@@ -2243,9 +2646,9 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 			cJSON_AddStringToObject(x, "badge", DXR_RESEARCH_BADGE);
 		}
 		char why[256];
-		const cJSON *rules = research ? NULL : jarr(it, "detect");
-		const bool high = dxr_detect_rules(rules, env, true, why, sizeof(why));
-		const bool any = high || dxr_detect_rules(rules, env, false, why, sizeof(why));
+		why[0] = '\0';
+		const bool high = !research && dxr_detect_item(c, it, env, true, why, sizeof(why));
+		const bool any = high || (!research && dxr_detect_item(c, it, env, false, why, sizeof(why)));
 		cJSON_AddStringToObject(x, "detected", high ? "high" : (any ? "low" : "none"));
 		if (any) {
 			cJSON_AddStringToObject(x, "evidence", why);

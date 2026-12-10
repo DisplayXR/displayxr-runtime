@@ -343,21 +343,8 @@ static struct dxr_dev_switches g_dev = {false, false};
  * apply.
  */
 static int
-fetch_asset(const struct dxr_catalog *c,
-            const cJSON *item,
-            const cJSON *asset,
-            const char *name,
-            dxr_pchar *out_path,
-            size_t cap,
-            const dxr_pchar *dir_override,
-            bool allow_unsigned)
+download_asset(const cJSON *asset, const char *name, dxr_pchar *out_path, size_t cap, const dxr_pchar *dir_override)
 {
-	char why[256];
-	int r = dxr_asset_check(c, item, asset, NULL, why, sizeof(why));
-	if (r != DXR_GET_OK) {
-		dxr_log("%s: %s\n", name, why);
-		return r;
-	}
 	const char *sha = jstr(asset, "sha256"), *file = jstr(asset, "file");
 	const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
 	const cJSON *urls = cJSON_GetObjectItemCaseSensitive(asset, "urls");
@@ -385,7 +372,8 @@ fetch_asset(const struct dxr_catalog *c,
 	} else {
 		dxr_os_delete(out_path);
 		const uint64_t resume = dxr_os_file_size(part);
-		dxr_log("%s: downloading %s %s (%.1f MB)\n", name, file, jstr(asset, "version"), want / 1048576.0);
+		dxr_log("%s: downloading %s %s (%.1f MB)\n", name, file,
+		        jstr(asset, "version") ? jstr(asset, "version") : "", want / 1048576.0);
 		if (resume > 0 && resume <= want) {
 			dxr_log("%s: resuming at %.1f MB\n", name, resume / 1048576.0);
 		}
@@ -421,7 +409,125 @@ fetch_asset(const struct dxr_catalog *c,
 			return DXR_GET_DOWNLOAD;
 		}
 	}
+	return DXR_GET_OK;
+}
+
+static int
+fetch_asset(const struct dxr_catalog *c,
+            const cJSON *item,
+            const cJSON *asset,
+            const char *name,
+            dxr_pchar *out_path,
+            size_t cap,
+            const dxr_pchar *dir_override,
+            bool allow_unsigned)
+{
+	char why[256];
+	int r = dxr_asset_check(c, item, asset, NULL, why, sizeof(why));
+	if (r != DXR_GET_OK) {
+		dxr_log("%s: %s\n", name, why);
+		return r;
+	}
+	r = download_asset(asset, name, out_path, cap, dir_override);
+	if (r != DXR_GET_OK) {
+		return r;
+	}
 	return dxr_os_verify_signature(c, item, asset, out_path, name, allow_unsigned);
+}
+
+/*
+ * The `probe` detect rule: run at most once per rule per run, whatever asks
+ * (`detect`, `list`, a plan's hardware pass), and never an install failure.
+ */
+#define MAX_PROBES 4
+
+static struct
+{
+	const cJSON *rule; //!< the catalog's rule object (the catalog lives for the whole run)
+	const char *item_id;
+	struct dxr_probe_result result;
+} g_probes[MAX_PROBES];
+static int g_n_probes = 0;
+//! The file probe_fetch verified, for probe_run.
+static dxr_pchar g_probe_path[DXR_PATH_MAX];
+
+static int
+probe_fetch(void *u,
+            const struct dxr_catalog *c,
+            const cJSON *item,
+            const cJSON *asset,
+            const char *platform,
+            char *reason,
+            size_t reason_size)
+{
+	(void)u;
+	(void)platform;
+	const int r = download_asset(asset, "probe", g_probe_path, DXR_PATH_MAX, NULL);
+	if (r != DXR_GET_OK) {
+		(void)snprintf(reason, reason_size, "%s", r == DXR_GET_VERIFY ? "SHA-256 mismatch" : "download failed");
+		return r;
+	}
+	return dxr_os_probe_verify(c, item, asset, g_probe_path, g_dev.allow_unsigned, reason, reason_size);
+}
+
+static int
+probe_run(void *u,
+          const cJSON *asset,
+          const char *signer,
+          unsigned timeout_ms,
+          char *out,
+          size_t max_out,
+          size_t *out_len,
+          bool *truncated,
+          bool *timed_out,
+          int *exit_code,
+          char *reason,
+          size_t reason_size)
+{
+	(void)u;
+	return dxr_os_probe_run(g_probe_path, asset, signer, g_dev.allow_unsigned, timeout_ms, out, max_out, out_len,
+	                        truncated, timed_out, exit_code, reason, reason_size);
+}
+
+static void
+env_probe(void *u, const struct dxr_catalog *c, const cJSON *item, const cJSON *rule, struct dxr_probe_result *out)
+{
+	(void)u;
+	for (int i = 0; i < g_n_probes; i++) {
+		if (g_probes[i].rule == rule) {
+			*out = g_probes[i].result;
+			return;
+		}
+	}
+	const struct dxr_probe_ops ops = {
+	    .user = NULL,
+	    .native_arm64 = dxr_os_native_arm64(),
+	    .fetch = probe_fetch,
+	    .run = probe_run,
+	};
+	dxr_probe_evaluate(c, item, rule, &ops, out);
+	dxr_log("probe (%s): %s -- %s\n", dxr_item_id(item), dxr_probe_outcome_name(out->outcome), out->reason);
+	if (g_n_probes < MAX_PROBES) {
+		g_probes[g_n_probes].rule = rule;
+		g_probes[g_n_probes].item_id = dxr_item_id(item);
+		g_probes[g_n_probes].result = *out;
+		g_n_probes++;
+	}
+}
+
+//! Does any detect rule of @p item have the `probe` kind?
+static bool
+item_has_probe(const cJSON *item)
+{
+	const cJSON *r;
+	cJSON_ArrayForEach(r, cJSON_GetObjectItemCaseSensitive(item, "detect"))
+	{
+		const char *k = jstr(r, "kind");
+		if (k != NULL && strcmp(k, "probe") == 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void
@@ -609,6 +715,7 @@ usage(void)
 	    "  dxr-get uninstall <id>... [--json] [--no-start-service]\n"
 	    "\n"
 	    "  --default            the catalog's recommended items plus high-confidence hardware matches\n"
+	    "  --no-probe           never download or start a catalog `probe` detect program\n"
 	    "  --no-runtime         (plan, ensure-for, install, list) never install or upgrade the runtime\n"
 	    "                       itself; an item that would need it is refused with exit 41\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
@@ -658,6 +765,7 @@ cmd_detect(const struct dxr_catalog *c, bool json)
 	// `detected_items` list (#2742), in `display_plugins` (#2737) when it is a
 	// display processor, and -- for one release -- also as an object keyed by
 	// the name a schema-1 caller knows it by (so `leia_plugin` keeps its key).
+	const cJSON *probe_item = NULL; // the first item with a `probe` rule
 	cJSON *all = cJSON_AddArrayToObject(o, "detected_items");
 	cJSON *dps = cJSON_AddArrayToObject(o, "display_plugins");
 	const cJSON *it;
@@ -669,8 +777,11 @@ cmd_detect(const struct dxr_catalog *c, bool json)
 			continue;
 		}
 		char why_hi[256], why_any[256];
-		bool hi = dxr_detect_rules(rules, &k_env, true, why_hi, sizeof(why_hi));
-		bool any = dxr_detect_rules(rules, &k_env, false, why_any, sizeof(why_any));
+		bool hi = dxr_detect_item(c, it, &k_env, true, why_hi, sizeof(why_hi));
+		bool any = hi || dxr_detect_item(c, it, &k_env, false, why_any, sizeof(why_any));
+		if (item_has_probe(it) && probe_item == NULL) {
+			probe_item = it;
+		}
 		const char *name = dxr_item_legacy_name(it);
 		cJSON *l = cJSON_AddObjectToObject(o, name);
 		cJSON_AddBoolToObject(l, "match", any);
@@ -696,6 +807,30 @@ cmd_detect(const struct dxr_catalog *c, bool json)
 			       any ? " -- " : "", hi ? why_hi : why_any);
 		}
 	}
+	// The probe: what it answered, or why it was not run.
+	cJSON *p = NULL;
+	if (g_n_probes > 0) {
+		p = dxr_probe_result_json(&g_probes[0].result);
+		cJSON_AddStringToObject(p, "item", g_probes[0].item_id);
+	} else {
+		p = cJSON_CreateObject();
+		cJSON_AddBoolToObject(p, "ran", false);
+		cJSON_AddStringToObject(p, "outcome", "not_run");
+		cJSON_AddStringToObject(p, "reason",
+		                        probe_item != NULL ? "skipped: a cheaper detect rule of the item matched first"
+		                                           : "skipped: the catalog has no probe rule");
+		cJSON_AddArrayToObject(p, "devices");
+		if (probe_item != NULL) {
+			cJSON_AddStringToObject(p, "item", dxr_item_id(probe_item));
+		}
+	}
+	if (!json) {
+		const cJSON *pr = cJSON_GetObjectItemCaseSensitive(p, "reason");
+		const cJSON *po = cJSON_GetObjectItemCaseSensitive(p, "outcome");
+		printf("probe: %s -- %s\n", cJSON_IsString(po) ? po->valuestring : "",
+		       cJSON_IsString(pr) ? pr->valuestring : "");
+	}
+	cJSON_AddItemToObject(o, "probe", p);
 	if (json) {
 		print_json(o);
 	} else {
@@ -955,6 +1090,7 @@ dxr_main(int argc, char **argv)
 	// compiled-in key, and the serial guard still applies.
 	const char *catalog_where = getenv("DXR_GET_CATALOG");
 	dxr_os_env_init(&k_env);
+	k_env.probe = env_probe;
 	const char *cmd = NULL, *arg = NULL, *for_c = NULL, *min_runtime = NULL, *out_dir = NULL, *log_token = NULL;
 	// Every item named. Only `install` and `uninstall` take more than one.
 	const char *ids[DXR_MAX_IDS];
@@ -1014,6 +1150,8 @@ dxr_main(int argc, char **argv)
 				dxr_log("--log-pipe takes a token of 32 lowercase hex digits, not a path or a name\n");
 				return DXR_GET_USAGE;
 			}
+		} else if (strcmp(a, "--no-probe") == 0) {
+			k_env.probe = NULL; // detect from the cheap rules only: start no program
 		} else if (strcmp(a, "--no-start-service") == 0) {
 			no_start = true;
 		} else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {

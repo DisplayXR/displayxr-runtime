@@ -428,6 +428,7 @@ for Dell and would never match.
 | `registry_key_exists` | `key` | the HKLM key exists |
 | `file_exists` | `path` | the file exists; an absolute path, no environment expansion |
 | `service_exists` | `name` | a Windows service of that name is installed, running or not |
+| `probe` | `assets`, optional `version`, `timeout_s` | the vendor's signed probe program finds its device. Schema 2 only, generator-made, display plug-in items only: see [The probe rule](#the-probe-rule) |
 
 Every rule may carry `confidence` (`high` or `low`; required on `edid`, `usb`,
 `registry_dword_min`) and `note` (shown as evidence). An `edid` rule with only `man`, or a
@@ -444,11 +445,89 @@ external requirement's `detect` rule that is not already in that clean form. A m
 half or inverted range, a product id given both exactly and as a range, a value outside 16
 bits or not an integer) matches nothing. A client treats a rule of an unknown kind as not matched and goes on to
 the next rule; the generator drops it. Item ids and aliases `edids`, `usb`,
-`display_plugins` and `detected_items` are reserved: they are top-level keys of
+`display_plugins`, `detected_items` and `probe` are reserved: they are top-level keys of
 `dxr-get detect --json`.
 `edid` ranges and `usb` are #2737 additions: a `dxr-get` from before them skips a range rule
 (no `prod`) and a `usb` rule, which is why the generator still emits one exact `edid` rule per
 Leia table row rather than compacting runs into ranges.
+
+#### The probe rule
+
+A `probe` rule names a vendor-signed program that `dxr-get` runs, as a last resort, to
+recognise a display before any vendor software is installed (`dxr-get.md` § The probe rule:
+when it runs, what its output means, how it is run). One asset per platform, keyed like an
+item's `assets`:
+
+```json
+{ "kind": "probe", "version": "1.0.0", "timeout_s": 15, "confidence": "high",
+  "note": "the display vendor's probe found a connected display",
+  "assets": {
+    "windows-x64":   { "file": "leiasr-probe-win64.exe", "size": 412345, "sha256": "…",
+                       "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/probe-v1.0.0/leiasr-probe-win64.exe",
+                                "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/123"],
+                       "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+    "windows-arm64": { "file": "leiasr-probe-winarm64.exe", "…": "…",
+                       "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+    "linux-x86_64":  { "file": "leiasr-probe-linux-x86_64", "…": "…",
+                       "signature": { "kind": "ed25519", "key_id": "ab667d39", "sig": "<base64 of 64 bytes>" } },
+    "macos-arm64":   { "file": "leiasr-probe-macos-universal.zip", "…": "…", "archive": "zip",
+                       "signature": { "kind": "developer_id" } } } }
+```
+
+| Field | Rule |
+|---|---|
+| `assets` | non-empty; keys `windows-x64`, `windows-arm64`, `linux-x86_64`, `macos-arm64` only. A platform the release does not have is simply absent |
+| `file` | a plain file name (`[A-Za-z0-9][A-Za-z0-9._-]*`) |
+| `size` | integer, 1 to 64 MiB |
+| `sha256` | 64 lowercase hex digits |
+| `urls` | non-empty, https only, tried in order |
+| `signature` | per platform, required: Windows `{kind: authenticode, signer}` (the signer must be delegated to the item's publisher for that platform: the generator adds `signers.windows-arm64` with the `windows-x64` subjects when an arm64 build is listed); Linux `{kind: ed25519, key_id, sig}` with the detached signature **inline**, by a key delegated for `linux-x86_64`; macOS `{kind: developer_id[, team_id]}` |
+| `archive` | macOS only: `zip` |
+| `timeout_s` | integer 1–60; `dxr-get` uses 15 when it is absent |
+| `confidence` | `high` allowed: the vendor's own signed program finding its device names the product |
+
+Where a probe may appear: only in a `display_processor` item's own `detect` list. A vendor's
+`displayxr-detect.json` and an external requirement's `detect` cannot carry one (the generator
+drops it from a manifest; `validate_v2` refuses it anywhere else), so the only probe in the
+catalog is the one the generator resolved and verified itself. `probe` is a reserved item id.
+
+**How the generator resolves it** (`resolve_probe` in `scripts/gen_catalog.py`, schema 2
+only, run by `publish-catalog.yml` with the PowerShell verifier):
+
+1. The newest **published** release of `LeiaInc/LeiaSR-Runtime` tagged `probe-vX.Y.Z`. Drafts
+   (no public URL) and pre-releases are skipped; when only those exist the run WARNs and says
+   to publish one.
+2. `SHA256SUMS` from that release. Each platform asset present is downloaded and must equal
+   both the release's own size and its `SHA256SUMS` line.
+3. Windows: its Authenticode signer must be one of the catalog's Windows signers. Linux: the
+   release must also carry `<file>.sig` (below), and it must verify under a first-party Linux
+   key; the signature is copied into the rule. macOS: size and hash only; the macOS consumer
+   checks the Developer ID.
+4. A platform that is missing or fails a check is left out with a WARN; the rest are listed.
+   No release, an unreadable one, or no platform left: WARN and **no probe rule**. A probe
+   never fails the catalog build. The rule is appended to the `leia-sr` item's `detect` list.
+
+**The Linux signature.** The vendor does not sign its Linux build, so it is signed by
+DisplayXR's own Linux signing key, as every other Linux asset is (ADR-064 step 5): a detached
+Ed25519 signature. It lives **inline in the signed catalog** rather than as a `<url>.sig`
+beside the file, because the file is hosted on the vendor's release, not ours. Producing it
+is a manual step per probe release, before the catalog run that should list it, with the
+same script and provider workflow as every other Linux asset (`release-signing.md` §
+*Linux: detached signatures*):
+
+```bash
+scripts/sign_linux_release_asset.sh LeiaInc/LeiaSR-Runtime probe-vX.Y.Z leiasr-probe-linux-x86_64
+```
+
+It dispatches the provider's `sign-detached`, checks the returned signature against the
+bytes on the release (size and GitHub's digest) and uploads `leiasr-probe-linux-x86_64.sig`
+to that release, so it needs write access to the vendor's release; without it, hand the
+`.sig` to the vendor to attach. Then re-run `publish-catalog.yml`. The generator reads the
+`.sig` from the release, verifies it again and copies it into the rule.
+
+Until the `.sig` is on the release, the catalog lists the other platforms and WARNs that
+the Linux probe is left out. No weaker path exists: a hash pinned in the signed catalog is
+not enough for a Linux asset.
 
 #### Licence
 

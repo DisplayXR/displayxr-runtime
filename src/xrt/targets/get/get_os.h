@@ -159,6 +159,57 @@ int
 dxr_os_run_uninstaller(const char *name, const char *command);
 
 /*
+ * The `probe` detect rule (get_core.h, dxr-get.md § Detection).
+ */
+
+//! Windows: the machine is ARM64 (whatever this process is). Elsewhere false.
+bool
+dxr_os_native_arm64(void);
+
+/*!
+ * What can be checked of a downloaded probe at rest, after its size and
+ * SHA-256 matched: Linux, the inline detached Ed25519 signature
+ * (`signature.sig`) by a key delegated to @p item's publisher. Windows checks
+ * the Authenticode signer in @ref dxr_os_probe_run instead, on the bytes it
+ * is about to start. DXR_GET_OK or DXR_GET_VERIFY.
+ */
+int
+dxr_os_probe_verify(const struct dxr_catalog *c,
+                    const cJSON *item,
+                    const cJSON *asset,
+                    const dxr_pchar *path,
+                    bool allow_unsigned,
+                    char *reason,
+                    size_t reason_size);
+
+/*!
+ * Start the verified probe at @p path hidden, with no arguments, its stdout
+ * captured through a pipe (at most @p max_out bytes: more sets @p truncated
+ * and stops it) and stdin / stderr on the null device, and stop it (and
+ * anything it started) after @p timeout_ms. Immediately before it starts,
+ * the bytes it runs from are hashed again against @p asset's `sha256` and,
+ * on Windows, their Authenticode signer must be @p signer (unless
+ * @p allow_unsigned, a test-root-key build). Elevated on Windows, it runs
+ * from a copy in a directory only administrators may write.
+ * DXR_GET_OK when it ran, whatever its exit code; DXR_GET_VERIFY or
+ * DXR_GET_CHILD (could not start) otherwise, the reason in @p reason.
+ */
+int
+dxr_os_probe_run(const dxr_pchar *path,
+                 const cJSON *asset,
+                 const char *signer,
+                 bool allow_unsigned,
+                 unsigned timeout_ms,
+                 char *out,
+                 size_t max_out,
+                 size_t *out_len,
+                 bool *truncated,
+                 bool *timed_out,
+                 int *exit_code,
+                 char *reason,
+                 size_t reason_size);
+
+/*
  * The service, around an installer that replaces something it loads.
  */
 

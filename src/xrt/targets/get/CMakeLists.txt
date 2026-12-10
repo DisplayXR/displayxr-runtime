@@ -22,7 +22,9 @@ set(_dxr_get_common
     )
 
 if(WIN32)
-	add_executable(dxr-get ${_dxr_get_common} get_os_win.c get_http_win.c get_verify_win.c get_detect_win.c)
+	add_executable(
+		dxr-get ${_dxr_get_common} get_os_win.c get_http_win.c get_verify_win.c get_detect_win.c get_probe_win.c
+		)
 	target_compile_definitions(
 		dxr-get PRIVATE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE DXR_GET_PLATFORM="windows-x64"
 		)
