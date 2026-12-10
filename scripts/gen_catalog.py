@@ -543,13 +543,31 @@ RULE_KEYS = {
     "registry_key_exists": ("key",),
     "file_exists": ("path",),
     "service_exists": ("name",),
+    # A vendor-signed program dxr-get runs to ask the hardware (dxr-get.md § Detection).
+    # Generator-made only (resolve_probe), and only on a display plug-in item: a vendor
+    # detect manifest and an external prerequisite cannot carry one (validate_rule's
+    # allow_probe). Old engines skip a kind they do not know, so it is safe to add.
+    "probe": ("version", "timeout_s", "assets"),
 }
 RULE_KINDS = tuple(RULE_KEYS)
 # `high` is an unattended install. Only evidence that names THE product may claim it:
-# a product-specific edid / usb rule, or a device count a vendor's own platform
-# reports. Anything that is true on ordinary machines (a file, a service, a
-# registry key) could install a plug-in everywhere, so it is downgraded to `low`.
-HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min")
+# a product-specific edid / usb rule, a device count a vendor's own platform reports,
+# or the vendor's own signed probe finding its device. Anything that is true on
+# ordinary machines (a file, a service, a registry key) could install a plug-in
+# everywhere, so it is downgraded to `low`.
+HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min", "probe")
+# The platform keys a probe rule's `assets` may carry, and each one's signature kind.
+# macos-arm64 is carried for the macOS bundle (no dxr-get runs on macOS); the
+# generator cannot check a Developer ID signature, the consumer must.
+PROBE_PLATFORMS = {
+    "windows-x64": "authenticode",
+    "windows-arm64": "authenticode",
+    "linux-x86_64": "ed25519",
+    "macos-arm64": "developer_id",
+}
+PROBE_TIMEOUT_MIN_S, PROBE_TIMEOUT_MAX_S = 1, 60  # dxr-get's DXR_PROBE_TIMEOUT_{MIN,MAX}_S
+PROBE_MAX_SIZE = 64 * 1024 * 1024  # dxr-get's DXR_PROBE_MAX_SIZE
+PROBE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # The conditions of an external prerequisite's `replace` rule (component-catalog.md §
 # Requires): when a copy that is ALREADY present is one the catalog replaces with its own
 # asset. They are not detect rules: each tests for an absence or an exact value, which as
@@ -580,20 +598,61 @@ def _str(v):
     return isinstance(v, str) and v != ""
 
 
-def validate_rule(rule):
+def probe_asset_problems(platform, a):
+    """Problems of one platform asset of a `probe` rule, as strings."""
+    where = f"probe {platform}"
+    if not isinstance(a, dict):
+        return [f"{where}: asset is not an object"]
+    allowed = {"file", "size", "sha256", "urls", "signature"} | ({"archive"} if platform.startswith("macos-") else set())
+    out = []
+    if set(a) - allowed:
+        out.append(f"{where}: unknown key(s) {sorted(set(a) - allowed)}")
+    f = a.get("file")
+    if not (isinstance(f, str) and PROBE_FILE_RE.match(f)):
+        out.append(f"{where}: file must be a plain file name")
+    size = a.get("size")
+    if not (isinstance(size, int) and not isinstance(size, bool) and 0 < size <= PROBE_MAX_SIZE):
+        out.append(f"{where}: size must be an integer 1..{PROBE_MAX_SIZE}")
+    if not (isinstance(a.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", a["sha256"])):
+        out.append(f"{where}: sha256 must be 64 lowercase hex digits")
+    urls = a.get("urls")
+    if not (isinstance(urls, list) and urls and all(isinstance(u, str) and u.startswith("https://") for u in urls)):
+        out.append(f"{where}: urls must be a non-empty list of https URLs")
+    if "archive" in a and a["archive"] != "zip":
+        out.append(f"{where}: archive must be \"zip\"")
+    sig = a.get("signature")
+    want = PROBE_PLATFORMS[platform]
+    if not (isinstance(sig, dict) and sig.get("kind") == want):
+        return out + [f"{where}: signature must be of kind {want}"]
+    if want == "authenticode":
+        if set(sig) != {"kind", "signer"} or not _str(sig.get("signer")):
+            out.append(f"{where}: an authenticode signature is {{kind, signer}}")
+    elif want == "ed25519":
+        if set(sig) != {"kind", "key_id", "sig"} or not re.fullmatch(r"[0-9a-f]{8}", str(sig.get("key_id"))) \
+                or decode_detached_sig(str(sig.get("sig", ""))) is None:
+            out.append(f"{where}: an ed25519 signature is {{kind, key_id, sig}} (sig: base64 of 64 bytes)")
+    elif set(sig) - {"kind", "team_id"} or ("team_id" in sig and not re.fullmatch(r"[A-Z0-9]{10}", str(sig["team_id"]))):
+        out.append(f"{where}: a developer_id signature is {{kind[, team_id]}}")
+    return out
+
+
+def validate_rule(rule, allow_probe=False):
     """Return (clean_rule or None, [problems]).
 
     Unknown kinds are dropped (dxr-get ignores them anyway; this generator ships with
     the dxr-get that would read a new one), and so are keys a kind does not define.
     `high` survives only on HIGH_OK_KINDS, and on `edid` / `usb` only with a product
     id: a manufacturer- or vendor-only rule is downgraded to low, as dxr-get also
-    enforces. A clean rule comes back unchanged, so `clean == rule` means "already
-    clean"."""
+    enforces. A `probe` rule is accepted only with `allow_probe` (a display plug-in
+    item of the schema-2 catalog) and only when every part of it is well-formed. A
+    clean rule comes back unchanged, so `clean == rule` means "already clean"."""
     if not isinstance(rule, dict):
         return None, ["rule is not an object"]
     kind = rule.get("kind")
     if kind not in RULE_KINDS:
         return None, [f"unknown rule kind {kind!r} (dropped)"]
+    if kind == "probe" and not allow_probe:
+        return None, ["probe: only the generator adds a probe rule, and only to a display plug-in item (dropped)"]
     probs = []
     allowed = _COMMON_RULE_KEYS + RULE_KEYS[kind]
     extra = [k for k in rule if k not in allowed]
@@ -604,7 +663,7 @@ def validate_rule(rule):
     if conf == "high" and kind not in HIGH_OK_KINDS:
         probs.append(f"{kind}: high confidence is not allowed for this kind; downgraded to low")
         out["confidence"] = "low"
-    if kind in ("edid", "usb", "registry_dword_min") or conf is not None:
+    if kind in ("edid", "usb", "registry_dword_min", "probe") or conf is not None:
         if conf not in ("high", "low"):
             return None, [f"{kind}: confidence {conf!r} is not high|low"]
     if "note" in rule and not isinstance(rule["note"], str):
@@ -649,6 +708,22 @@ def validate_rule(rule):
     elif kind == "service_exists":
         if not _str(rule.get("name")):
             return None, [f"{kind}: name must be a non-empty string"]
+    elif kind == "probe":
+        if "version" in rule and not (isinstance(rule["version"], str) and VERSION_RE.match(rule["version"])):
+            return None, [f"{kind}: version must be X.Y.Z"]
+        if "timeout_s" in rule:
+            t = rule["timeout_s"]
+            if not (isinstance(t, int) and not isinstance(t, bool) and PROBE_TIMEOUT_MIN_S <= t <= PROBE_TIMEOUT_MAX_S):
+                return None, [f"{kind}: timeout_s must be an integer {PROBE_TIMEOUT_MIN_S}..{PROBE_TIMEOUT_MAX_S}"]
+        assets = rule.get("assets")
+        if not (isinstance(assets, dict) and assets):
+            return None, [f"{kind}: assets must be a non-empty object keyed by platform"]
+        unknown = [p for p in assets if p not in PROBE_PLATFORMS]
+        if unknown:
+            return None, [f"{kind}: unknown platform(s) {unknown}"]
+        ap = [x for p, a in assets.items() for x in probe_asset_problems(p, a)]
+        if ap:
+            return None, ap
     return out, probs
 
 
@@ -1490,7 +1565,7 @@ V2_REGISTERED_CLASSES = ("display_processor", "input_provider", "conversion_prov
 RESEARCH_BADGE = "Research preview (non-commercial)"
 # Top-level keys of `dxr-get detect --json`, which also keys an object per item by
 # its schema-1 name / id: an item must not take one of these names.
-V2_RESERVED_IDS = ("edids", "usb", "display_plugins", "detected_items")
+V2_RESERVED_IDS = ("edids", "usb", "display_plugins", "detected_items", "probe")
 V2_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)?$")
 V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -1654,6 +1729,191 @@ def resolve_external_assets(verifier, download_dir):
     return out
 
 
+# The display probe (dxr-get.md § Detection, kind `probe`): a small program the display
+# vendor signs and publishes as its own release line, `probe-vX.Y.Z`, next to its SR
+# runtime. dxr-get runs it to recognise a display before any of the vendor's software is
+# installed. One asset per platform plus SHA256SUMS; a release may carry only some of
+# them (they ship platform by platform), and the rule lists the ones that verify.
+PROBE_SOURCE = {
+    "org": "LeiaInc",
+    "repo": "LeiaSR-Runtime",
+    "tag_re": r"^probe-v(\d+)\.(\d+)\.(\d+)$",
+    "sums": "SHA256SUMS",
+    "assets": {
+        "windows-x64": "leiasr-probe-win64.exe",
+        "windows-arm64": "leiasr-probe-winarm64.exe",
+        "linux-x86_64": "leiasr-probe-linux-x86_64",
+        "macos-arm64": "leiasr-probe-macos-universal.zip",
+    },
+    "item": "leia-sr",  # the schema-2 item whose detect list gets the rule
+    "timeout_s": 15,
+    "note": "the display vendor's probe found a connected display",
+}
+# Apple Team ID the macOS probe's Developer ID must carry, written into the rule for the
+# macOS bundle to check (`codesign` / `spctl`). None: the rule names no team.
+PROBE_MACOS_TEAM_ID = None
+
+
+def parse_sha256sums(text):
+    """{file name: lowercase sha256} from a `sha256sum` listing (`<hex>  <name>` or `<hex> *<name>`)."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9A-Fa-f]{64})\s+\*?(\S.*?)\s*$", line)
+        if m:
+            out[os.path.basename(m.group(2))] = m.group(1).lower()
+    return out
+
+
+def fetch_text_url(url, limit=1 << 20):
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def resolve_probe(verifier, download_dir, linux_signers=None, source=None):
+    """The `probe` detect rule for the newest published probe release, or None.
+
+    Each platform asset of the release is downloaded and must equal both the release's
+    size and SHA256SUMS; then its signer is checked the way that platform's engine
+    checks it: Windows Authenticode by a SIGNERS_WINDOWS signer (needs the PowerShell
+    verifier), Linux a detached Ed25519 signature (`<file>.sig` on the same release,
+    produced by the first-party signing provider) by a key of `linux_signers`, carried
+    inline in the rule. macOS is pinned by size and hash only and carries
+    `developer_id` for its consumer to check. Anything missing or not checking out is a
+    WARNING and leaves that platform (or the whole rule) out: a probe never fails the
+    catalog build."""
+    src = source or PROBE_SOURCE
+    signers = SIGNERS_LINUX if linux_signers is None else linux_signers
+    where = f"{src['org']}/{src['repo']}"
+    if verifier is VERIFIERS["none"]:
+        info("probe: no verifier on this run (a dry run); no probe rule")
+        return None  # like resolve_external_assets: a dry run fetches nothing
+    try:
+        rels = api_json(f"/repos/{where}/releases?per_page=100")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        warn(f"probe: releases of {where} unreadable ({e}); no probe rule")
+        return None
+    rx = re.compile(src["tag_re"])
+    probes = [r for r in rels if isinstance(r, dict) and rx.match(str(r.get("tag_name", "")))]
+    # A draft has no public download URL; a pre-release is not a release to ship.
+    published = [r for r in probes if not r.get("draft") and not r.get("prerelease")]
+    if not published:
+        if probes:
+            kinds = sorted({"draft" if r.get("draft") else "pre-release" for r in probes})
+            warn(f"probe: {where} has only {' / '.join(kinds)} probe releases "
+                 f"({', '.join(r.get('tag_name', '?') for r in probes)}); a draft has no public download "
+                 "URL -- publish it to have it listed. No probe rule")
+        else:
+            warn(f"probe: {where} has no published probe-vX.Y.Z release; no probe rule")
+        return None
+    rel = max(published, key=lambda r: tuple(int(x) for x in rx.match(r["tag_name"]).groups()))
+    tag = rel["tag_name"]
+    version = ".".join(rx.match(tag).groups())
+    by_name = {a.get("name"): a for a in rel.get("assets", []) if isinstance(a, dict)}
+    sums_asset = by_name.get(src["sums"])
+    if sums_asset is None:
+        warn(f"probe: {where}@{tag} has no {src['sums']}; no probe rule")
+        return None
+    try:
+        sums = parse_sha256sums(fetch_text_url(sums_asset["browser_download_url"]))
+    except (urllib.error.URLError, OSError, KeyError) as e:
+        warn(f"probe: {src['sums']} of {where}@{tag} unreadable ({e}); no probe rule")
+        return None
+    pdir = os.path.join(download_dir, "probe-" + version)
+    os.makedirs(pdir, exist_ok=True)
+    assets = {}
+    for platform, name in src["assets"].items():
+        a = by_name.get(name)
+        if a is None:
+            warn(f"probe: {where}@{tag} has no {name}; no {platform} probe")
+            continue
+        want = sums.get(name)
+        url = str(a.get("browser_download_url", ""))
+        if want is None or not url.startswith("https://"):
+            warn(f"probe: {name} is not in {src['sums']} (or has no https URL); no {platform} probe")
+            continue
+        dest = os.path.join(pdir, name)
+        try:
+            if os.path.exists(dest) and os.path.getsize(dest) == a.get("size"):
+                size, sha = hash_file(dest)
+            else:
+                info(f"probe: downloading {url}")
+                size, sha = download(url, dest)
+        except (urllib.error.URLError, OSError) as e:
+            warn(f"probe: download of {name} failed ({e}); no {platform} probe")
+            continue
+        if size != a.get("size") or sha != want or (a.get("digest") and a["digest"] != "sha256:" + sha):
+            warn(f"probe: {name} does not match its release size / {src['sums']}; no {platform} probe")
+            continue
+        if size > PROBE_MAX_SIZE:
+            warn(f"probe: {name} is larger than {PROBE_MAX_SIZE} bytes; no {platform} probe")
+            continue
+        entry = {"file": name, "size": size, "sha256": sha,
+                 "urls": [url, f"{API}/repos/{where}/releases/assets/{a['id']}"] if a.get("id") else [url]}
+        kind = PROBE_PLATFORMS[platform]
+        if kind == "authenticode":
+            if verifier is VERIFIERS["none"]:
+                warn(f"probe: no Authenticode verifier on this host; no {platform} probe")
+                continue
+            signer = verifier(dest)
+            if signer not in SIGNERS_WINDOWS:
+                warn(f"probe: {name} signer {signer!r} not in {SIGNERS_WINDOWS}; no {platform} probe")
+                continue
+            entry["signature"] = {"kind": "authenticode", "signer": signer}
+        elif kind == "ed25519":
+            sig_asset = by_name.get(name + ".sig")
+            if sig_asset is None:
+                warn(f"probe: {where}@{tag} has no {name}.sig (the first-party detached signature, "
+                     "dxr-get.md § Detection); no linux-x86_64 probe")
+                continue
+            try:
+                sig_text = fetch_text_url(sig_asset["browser_download_url"], 4096)
+            except (urllib.error.URLError, OSError, KeyError) as e:
+                warn(f"probe: {name}.sig unreadable ({e}); no {platform} probe")
+                continue
+            kid = verify_detached(dest, sig_text, signers)
+            if kid is None:
+                warn(f"probe: {name}.sig does not verify under a first-party Linux key; no {platform} probe")
+                continue
+            entry["signature"] = {"kind": "ed25519", "key_id": kid, "sig": sig_text.strip()}
+        else:
+            # Developer ID + notarisation: nothing on the catalog host checks it. The hash
+            # pinned in the signed catalog binds the bytes; the macOS consumer checks the
+            # signature (and the team below) before it runs anything.
+            entry["archive"] = "zip"
+            entry["signature"] = {"kind": "developer_id"}
+            if PROBE_MACOS_TEAM_ID:
+                entry["signature"]["team_id"] = PROBE_MACOS_TEAM_ID
+        info(f"probe: {platform} {name} {size} bytes sha256={sha}")
+        assets[platform] = entry
+    if not assets:
+        warn(f"probe: no asset of {where}@{tag} verified; no probe rule")
+        return None
+    rule = {"kind": "probe", "version": version, "timeout_s": src["timeout_s"], "confidence": "high",
+            "note": src["note"], "assets": assets}
+    clean, probs = validate_rule(rule, allow_probe=True)
+    if clean is None or clean != rule:
+        warn(f"probe: the rule built from {where}@{tag} is not clean ({'; '.join(probs)}); no probe rule")
+        return None
+    return rule
+
+
+def add_probe_rule(catalog2, rule, item_id=None):
+    """Append `rule` to the display plug-in item's detect list (in place), and delegate the
+    windows-arm64 Authenticode signers (the windows-x64 ones) when the rule carries an arm64
+    build. A missing item is a WARNING."""
+    item_id = item_id or PROBE_SOURCE["item"]
+    item = next((i for i in catalog2["items"] if i.get("id") == item_id), None)
+    if item is None or item.get("class") != "display_processor":
+        warn(f"probe: no display plug-in item {item_id!r} in the schema-2 catalog; no probe rule")
+        return
+    item["detect"] = list(item.get("detect", [])) + [rule]
+    if "windows-arm64" in rule["assets"]:
+        pub = catalog2["publishers"][item["publisher"]]
+        win = pub.get("signers", {}).get(V2_PLATFORM_WINDOWS, [])
+        pub.setdefault("signers", {}).setdefault("windows-arm64", [dict(s) for s in win])
+
+
 def v2_asset(win, uninstall=None):
     """Schema-1 `windows` block -> schema-2 asset. Same bytes, same signer, regrouped.
 
@@ -1697,7 +1957,7 @@ def v2_linux_asset(lin):
     }
 
 
-def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, linux_signers=None):
+def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, linux_signers=None, probe=None):
     """Schema-2 catalog for the components of a schema-1 catalog, then `extra`
     (build_extra_components: the schema-2-only ones). Modifies neither.
 
@@ -1706,7 +1966,10 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
     becomes the item id and registered_id, its `label` the item name (#2737).
 
     Both are keyword-only: a caller with one argument (make_test_catalog.py) gets
-    the three schema-1 components and nothing else."""
+    the three schema-1 components and nothing else.
+
+    `probe` (resolve_probe): the display probe rule, appended to the display plug-in
+    item's detect list. Schema 2 only: the schema-1 document never carries it."""
     items = []
     for name, comp in list(v1.get("components", {}).items()) + list((extra or {}).items()):
         meta = V2_ITEMS.get(name)
@@ -1783,7 +2046,7 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
     linux_signers = SIGNERS_LINUX if linux_signers is None else linux_signers
     if linux_signers:
         signers[V2_PLATFORM_LINUX] = [dict(s) for s in linux_signers]
-    return {
+    cat2 = {
         "schema": 2,
         "serial": v1["serial"],
         "generated": v1["generated"],
@@ -1799,17 +2062,21 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
         },
         "items": items,
     }
+    if probe:
+        add_probe_rule(cat2, probe)
+    return cat2
 
 
-def _detect_problems(where, rules):
-    """A detect array must hold only clean rules: validate_rule() would keep each one as is."""
+def _detect_problems(where, rules, allow_probe=False):
+    """A detect array must hold only clean rules: validate_rule() would keep each one as is.
+    `allow_probe`: the array is a display plug-in item's own (the only place a probe goes)."""
     if rules is None:
         return []
     if not isinstance(rules, list):
         return [f"{where}: is not an array"]
     out = []
     for i, r in enumerate(rules):
-        clean, probs = validate_rule(r)
+        clean, probs = validate_rule(r, allow_probe)
         if clean is None or clean != r:
             out.append(f"{where}[{i}]: {'; '.join(probs) or 'not a clean rule'}")
     return out
@@ -2014,7 +2281,8 @@ def validate_v2(cat, forbidden_sha256=None):
             if name in V2_RESERVED_IDS:
                 problems.append(f"{where}: id or alias {name!r} is reserved")
             seen.add(name)
-        problems += _detect_problems(f"{where} detect", item.get("detect"))
+        problems += _detect_problems(f"{where} detect", item.get("detect"),
+                                    allow_probe=item.get("class") == "display_processor")
         problems += _research_problems(where, item)
         cls = item.get("class")
         if cls not in V2_CLASSES:
@@ -2164,8 +2432,9 @@ def cmd_generate(args):
             sys.exit("error: --out-v2 must be a different directory from --out")
         extra = build_extra_components(versions, VERIFIERS[args.verifier], download_dir)
         external_assets = resolve_external_assets(VERIFIERS[args.verifier], download_dir)
+        probe = resolve_probe(VERIFIERS[args.verifier], download_dir)
         catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
-                                    external_assets=external_assets)
+                                    external_assets=external_assets, probe=probe)
         problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))

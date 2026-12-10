@@ -24,12 +24,26 @@
 bool
 dxr_sha256_file(const wchar_t *path, char out_hex[65])
 {
-	bool ok = false;
-	BCRYPT_ALG_HANDLE alg = NULL;
-	BCRYPT_HASH_HANDLE h = NULL;
 	HANDLE f =
 	    CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
 	if (f == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	const bool ok = dxr_sha256_handle(f, out_hex);
+	CloseHandle(f);
+	return ok;
+}
+
+bool
+dxr_sha256_handle(void *file, char out_hex[65])
+{
+	bool ok = false;
+	BCRYPT_ALG_HANDLE alg = NULL;
+	BCRYPT_HASH_HANDLE h = NULL;
+	HANDLE f = (HANDLE)file;
+	LARGE_INTEGER zero;
+	zero.QuadPart = 0;
+	if (!SetFilePointerEx(f, zero, NULL, FILE_BEGIN)) {
 		return false;
 	}
 	if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0 ||
@@ -64,18 +78,26 @@ out:
 	if (alg) {
 		BCryptCloseAlgorithmProvider(alg, 0);
 	}
-	CloseHandle(f);
 	return ok;
 }
 
 bool
 dxr_authenticode_signer(const wchar_t *path, char *cn, size_t cn_size)
 {
+	return dxr_authenticode_signer_handle(path, NULL, cn, cn_size);
+}
+
+bool
+dxr_authenticode_signer_handle(const wchar_t *path, void *file, char *cn, size_t cn_size)
+{
 	cn[0] = '\0';
 	WINTRUST_FILE_INFO fi;
 	memset(&fi, 0, sizeof(fi));
 	fi.cbStruct = sizeof(fi);
 	fi.pcwszFilePath = path;
+	// With a handle, WinVerifyTrust reads the bytes through it: the ones a
+	// caller holding it open without write sharing is about to start.
+	fi.hFile = (HANDLE)file;
 	WINTRUST_DATA wd;
 	memset(&wd, 0, sizeof(wd));
 	wd.cbStruct = sizeof(wd);

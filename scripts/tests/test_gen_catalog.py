@@ -1829,5 +1829,277 @@ class SignAsset(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue()), signer)
             self.assertEqual(gen_catalog.ed25519_signer_problems(signer), [])
 
+
+# --------------------------------------------------------------------------- probe rule
+
+PROBE_SHA = "ab" * 32
+
+
+def probe_rule(**over) -> dict:
+    """A clean `probe` rule as resolve_probe() writes it (Windows x64 + macOS)."""
+    rule = {
+        "kind": "probe", "version": "1.0.0", "timeout_s": 15, "confidence": "high",
+        "note": "the display vendor's probe found a connected display",
+        "assets": {
+            "windows-x64": {"file": "leiasr-probe-win64.exe", "size": 400000, "sha256": PROBE_SHA,
+                            "urls": ["https://example.invalid/leiasr-probe-win64.exe"],
+                            "signature": {"kind": "authenticode", "signer": "Leia, Inc."}},
+            "macos-arm64": {"file": "leiasr-probe-macos-universal.zip", "size": 400000, "sha256": PROBE_SHA,
+                            "urls": ["https://example.invalid/leiasr-probe-macos-universal.zip"],
+                            "archive": "zip", "signature": {"kind": "developer_id"}},
+        },
+    }
+    rule.update(over)
+    return rule
+
+
+class ProbeRuleValidation(unittest.TestCase):
+    def check(self, rule, allow_probe=True):
+        return gen_catalog.validate_rule(rule, allow_probe=allow_probe)
+
+    def test_a_clean_rule_is_kept_as_is_and_may_be_high(self):
+        clean, probs = self.check(probe_rule())
+        self.assertEqual(clean, probe_rule())
+        self.assertEqual(probs, [])
+        self.assertIn("probe", gen_catalog.HIGH_OK_KINDS)
+
+    def test_refused_where_a_probe_does_not_belong(self):
+        clean, probs = self.check(probe_rule(), allow_probe=False)
+        self.assertIsNone(clean)
+        self.assertIn("only the generator", probs[0])
+        # A vendor's displayxr-detect.json cannot smuggle one in.
+        m = {"schema": 1, "detect": [{"kind": "edid", "man": 1, "prod": 2, "confidence": "high"}, probe_rule()]}
+        clean, probs = gen_catalog.validate_detect_manifest(m)
+        self.assertEqual([r["kind"] for r in clean["detect"]], ["edid"])
+
+    def test_malformed_rules_are_refused(self):
+        def asset(**kw):
+            a = copy.deepcopy(probe_rule()["assets"]["windows-x64"])
+            a.update(kw)
+            return {"assets": {"windows-x64": a}}
+        bad = [
+            {"timeout_s": 0}, {"timeout_s": 61}, {"timeout_s": True}, {"timeout_s": 1.5},
+            {"version": "v1"}, {"confidence": "maybe"}, {"assets": {}}, {"assets": []},
+            {"assets": {"windows-x86": probe_rule()["assets"]["windows-x64"]}},
+            asset(urls=["http://example.invalid/p.exe"]), asset(urls=[]),
+            asset(sha256="AB" * 32), asset(sha256="ab"),
+            asset(file="../p.exe"), asset(file="dir/p.exe"), asset(file=""),
+            asset(size=0), asset(size=True), asset(size=gen_catalog.PROBE_MAX_SIZE + 1), asset(size="10"),
+            asset(signature={"kind": "ed25519", "key_id": "abcdef01"}),
+            asset(signature={"kind": "authenticode"}),
+            asset(signature={"kind": "authenticode", "signer": "Leia, Inc.", "extra": 1}),
+            asset(archive="zip"),  # only a macOS build is an archive
+            asset(unexpected=1),
+        ]
+        for over in bad:
+            with self.subTest(over=over):
+                clean, probs = self.check(probe_rule(**over))
+                self.assertIsNone(clean, probs)
+
+    def test_linux_and_macos_signatures(self):
+        sig = base64.b64encode(bytes(64)).decode()
+        lin = {"file": "leiasr-probe-linux-x86_64", "size": 10, "sha256": PROBE_SHA,
+               "urls": ["https://example.invalid/leiasr-probe-linux-x86_64"],
+               "signature": {"kind": "ed25519", "key_id": "ab667d39", "sig": sig}}
+        self.assertIsNotNone(self.check(probe_rule(assets={"linux-x86_64": lin}))[0])
+        for s in ({"kind": "ed25519", "key_id": "ab667d39"}, {"kind": "ed25519", "key_id": "AB667D39", "sig": sig},
+                  {"kind": "ed25519", "key_id": "ab667d39", "sig": base64.b64encode(bytes(32)).decode()}):
+            self.assertIsNone(self.check(probe_rule(assets={"linux-x86_64": dict(lin, signature=s)}))[0], s)
+        mac = probe_rule()["assets"]["macos-arm64"]
+        self.assertIsNotNone(self.check(probe_rule(assets={"macos-arm64": dict(
+            mac, signature={"kind": "developer_id", "team_id": "ABCDE12345"})}))[0])
+        self.assertIsNone(self.check(probe_rule(assets={"macos-arm64": dict(
+            mac, signature={"kind": "developer_id", "team_id": "nope"})}))[0])
+
+    def test_validate_v2_only_on_a_display_plugin_item(self):
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), probe=probe_rule())
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        leia = next(i for i in v2["items"] if i["id"] == "leia-sr")
+        self.assertEqual(leia["detect"][-1], probe_rule())
+        # On an app item, or in an external prerequisite's detect: refused.
+        bad = copy.deepcopy(v2)
+        next(i for i in bad["items"] if i["class"] != "display_processor").setdefault("detect", []).append(probe_rule())
+        self.assertTrue(any("probe" in p for p in gen_catalog.validate_v2(bad)))
+        self.assertIn("probe", gen_catalog.V2_RESERVED_IDS)
+
+    def test_schema1_is_untouched_and_arm64_signers_follow_the_rule(self):
+        v1 = v1_fixture()
+        before = copy.deepcopy(v1)
+        plain = gen_catalog.build_catalog_v2(v1)
+        v2 = gen_catalog.build_catalog_v2(v1, probe=probe_rule())
+        self.assertEqual(v1, before)
+        self.assertEqual(hashlib.sha256(gen_catalog.canonical_bytes(v1)).hexdigest(), V1_FIXTURE_SHA256)
+        self.assertNotIn("windows-arm64", v2["publishers"]["displayxr"]["signers"])
+        # Without a probe nothing changes: the document is the one built before the kind existed.
+        self.assertEqual(gen_catalog.canonical_bytes(gen_catalog.build_catalog_v2(v1, probe=None)),
+                         gen_catalog.canonical_bytes(plain))
+        rule = probe_rule()
+        rule["assets"]["windows-arm64"] = dict(rule["assets"]["windows-x64"], file="leiasr-probe-winarm64.exe")
+        v2 = gen_catalog.build_catalog_v2(v1, probe=rule)
+        signers = v2["publishers"]["displayxr"]["signers"]
+        self.assertEqual(signers["windows-arm64"], signers["windows-x64"])
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+
+
+class ProbeResolution(unittest.TestCase):
+    """resolve_probe(): the newest published probe-vX.Y.Z release, every asset checked."""
+
+    WIN = b"MZ fake windows probe"
+    ARM = b"MZ fake arm64 probe"
+    LIN = b"\x7fELF fake linux probe"
+    MAC = b"PK fake macos zip"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def release(self, tag="probe-v1.0.0", names=("win", "arm", "mac"), draft=False, prerelease=False,
+                sums_override=None, with_sums=True, extra=None):
+        files = {}
+        table = {"win": ("leiasr-probe-win64.exe", self.WIN), "arm": ("leiasr-probe-winarm64.exe", self.ARM),
+                 "lin": ("leiasr-probe-linux-x86_64", self.LIN), "mac": ("leiasr-probe-macos-universal.zip", self.MAC)}
+        for n in names:
+            files[table[n][0]] = table[n][1]
+        files.update(extra or {})
+        if with_sums:
+            sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in files.items()
+                           if not n.endswith(".sig"))
+            files["SHA256SUMS"] = (sums_override or sums).encode()
+        rel = {"tag_name": tag, "draft": draft, "prerelease": prerelease,
+               "assets": [{"name": n, "size": len(b), "id": i + 1,
+                           "browser_download_url": f"https://example.invalid/{tag}/{n}"}
+                          for i, (n, b) in enumerate(files.items())]}
+        return rel, files
+
+    def resolve(self, releases, signer="Leia, Inc.", linux_signers=None):
+        bodies = {}
+        for rel, files in releases:
+            for n, b in files.items():
+                bodies[f"https://example.invalid/{rel['tag_name']}/{n}"] = b
+        asked = []
+
+        def fake_api(path):
+            asked.append(path)
+            return [rel for rel, _ in releases]
+
+        def fake_download(url, dest):
+            Path(dest).write_bytes(bodies[url])
+            return len(bodies[url]), hashlib.sha256(bodies[url]).hexdigest()
+
+        with mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", fake_download), \
+                mock.patch.object(gen_catalog, "fetch_text_url", lambda url, limit=0: bodies[url].decode()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.resolve_probe(lambda path: signer, self.dir, linux_signers=linux_signers or [])
+        return out, err.getvalue(), asked
+
+    def test_windows_and_macos_assets_become_a_clean_rule(self):
+        rule, err, asked = self.resolve([self.release()])
+        self.assertEqual(asked, ["/repos/LeiaInc/LeiaSR-Runtime/releases?per_page=100"])
+        self.assertEqual(rule["kind"], "probe")
+        self.assertEqual(rule["version"], "1.0.0")
+        self.assertEqual(rule["confidence"], "high")
+        self.assertEqual(sorted(rule["assets"]), ["macos-arm64", "windows-arm64", "windows-x64"])
+        w = rule["assets"]["windows-x64"]
+        self.assertEqual(w["sha256"], hashlib.sha256(self.WIN).hexdigest())
+        self.assertEqual(w["size"], len(self.WIN))
+        self.assertEqual(w["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertTrue(all(u.startswith("https://") for u in w["urls"]))
+        self.assertEqual(rule["assets"]["macos-arm64"]["signature"], {"kind": "developer_id"})
+        self.assertEqual(gen_catalog.validate_rule(rule, allow_probe=True), (rule, []))
+        # No Linux build in this release: said so, not fatal.
+        self.assertIn("no linux-x86_64 probe", err)
+
+    def test_a_partial_release_lists_what_it_has(self):
+        rule, err, _ = self.resolve([self.release(names=("win",))])
+        self.assertEqual(list(rule["assets"]), ["windows-x64"])
+        self.assertIn("no windows-arm64 probe", err)
+        self.assertIn("no macos-arm64 probe", err)
+
+    def test_the_newest_published_release_wins(self):
+        old = self.release(tag="probe-v1.2.0")
+        new = self.release(tag="probe-v1.10.0")
+        pre = self.release(tag="probe-v2.0.0", prerelease=True)
+        draft = self.release(tag="probe-v3.0.0", draft=True)
+        other = self.release(tag="v9.9.9")  # the SR runtime's own line
+        rule, _, _ = self.resolve([draft, pre, old, other, new])
+        self.assertEqual(rule["version"], "1.10.0")
+
+    def test_drafts_only_say_so_and_give_no_rule(self):
+        rule, err, _ = self.resolve([self.release(draft=True)])
+        self.assertIsNone(rule)
+        self.assertIn("draft", err)
+        self.assertIn("publish", err)
+        rule, err, _ = self.resolve([])
+        self.assertIsNone(rule)
+        self.assertIn("no published probe-vX.Y.Z release", err)
+
+    def test_unreadable_releases_give_no_rule(self):
+        with mock.patch.object(gen_catalog, "api_json",
+                               lambda p: (_ for _ in ()).throw(urllib.error.URLError("down"))), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(gen_catalog.resolve_probe(lambda path: "Leia, Inc.", self.dir))
+        self.assertIn("unreadable", err.getvalue())
+
+    def test_no_sums_no_rule_and_a_mismatch_drops_that_platform(self):
+        rule, err, _ = self.resolve([self.release(with_sums=False)])
+        self.assertIsNone(rule)
+        self.assertIn("SHA256SUMS", err)
+        sums = (f"{'0' * 64}  leiasr-probe-win64.exe\n"
+                f"{hashlib.sha256(self.MAC).hexdigest()}  leiasr-probe-macos-universal.zip\n")
+        rule, err, _ = self.resolve([self.release(names=("win", "mac"), sums_override=sums)])
+        self.assertEqual(list(rule["assets"]), ["macos-arm64"])
+        self.assertIn("does not match", err)
+
+    def test_a_windows_build_by_another_signer_is_left_out(self):
+        rule, err, _ = self.resolve([self.release(names=("win", "mac"))], signer="Someone Else")
+        self.assertEqual(list(rule["assets"]), ["macos-arm64"])
+        self.assertIn("not in", err)
+        rule, _, _ = self.resolve([self.release(names=("win",))], signer=None)
+        self.assertIsNone(rule)
+
+    def test_a_dry_run_fetches_nothing(self):
+        with mock.patch.object(gen_catalog, "api_json", lambda p: self.fail("network in a dry run")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gen_catalog.resolve_probe(gen_catalog.VERIFIERS["none"], self.dir))
+
+    def test_linux_without_its_detached_signature_is_left_out(self):
+        rule, err, _ = self.resolve([self.release(names=("win", "lin"))])
+        self.assertEqual(list(rule["assets"]), ["windows-x64"])
+        self.assertIn("leiasr-probe-linux-x86_64.sig", err)
+
+    @unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+    def test_linux_with_a_first_party_signature_carries_it_inline(self):
+        priv, signer = _throwaway_key(5)
+        other, _ = _throwaway_key(6)
+        good = base64.b64encode(priv.sign(self.LIN)) + b"\n"
+        rule, _, _ = self.resolve(
+            [self.release(names=("lin",), extra={"leiasr-probe-linux-x86_64.sig": good})], linux_signers=[signer])
+        lin = rule["assets"]["linux-x86_64"]
+        self.assertEqual(lin["signature"], {"kind": "ed25519", "key_id": signer["key_id"], "sig": good.decode().strip()})
+        self.assertEqual(gen_catalog.validate_rule(rule, allow_probe=True)[1], [])
+        bad = base64.b64encode(other.sign(self.LIN)) + b"\n"
+        rule, err, _ = self.resolve(
+            [self.release(names=("lin",), extra={"leiasr-probe-linux-x86_64.sig": bad})], linux_signers=[signer])
+        self.assertIsNone(rule)
+        self.assertIn("does not verify", err)
+
+    def test_generate_puts_the_rule_in_schema2_only(self):
+        rule = probe_rule()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(gen_catalog, "resolve_probe", lambda verifier, download_dir: rule):
+            tmp = Path(tmp)
+            Schema1Untouched.run_generate(self, tmp / "a", tmp / "a2")
+            data = (tmp / "a" / "stable.json").read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), V1_FIXTURE_SHA256)
+            self.assertNotIn(b"probe", data)
+            v2 = json.loads((tmp / "a2" / "stable.json").read_bytes())
+            leia = next(i for i in v2["items"] if i["id"] == "leia-sr")
+            self.assertEqual(leia["detect"][-1], rule)
+
+
 if __name__ == "__main__":
     unittest.main()

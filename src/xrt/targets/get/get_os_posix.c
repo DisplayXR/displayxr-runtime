@@ -19,8 +19,12 @@
 #include "get_sig.h"
 #include "get_store_posix.h"
 
+#include "util/u_sha256.h"
+
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -532,6 +536,204 @@ dxr_os_run_uninstaller(const char *name, const char *command)
 	    (char *)"-o",    (char *)APT_LOCK_TIMEOUT, pkg,          NULL,
 	};
 	return run_child(name, argv, "uninstaller");
+}
+
+/*
+ * The `probe` detect rule (get_os.h; dxr-get.md § Detection). The program is
+ * started from the bytes that were checked: the file is opened once, hashed
+ * through that descriptor and started from it with fexecve, so nothing that
+ * renames or replaces the path in between is run. As root the file sits in
+ * the root-owned cache (root_dir_ok); as a user, in that user's own cache.
+ */
+
+bool
+dxr_os_native_arm64(void)
+{
+	return false;
+}
+
+int
+dxr_os_probe_verify(const struct dxr_catalog *c,
+                    const cJSON *item,
+                    const cJSON *asset,
+                    const char *path,
+                    bool allow_unsigned,
+                    char *reason,
+                    size_t reason_size)
+{
+	if (allow_unsigned) { // a test-root-key build only (dxr_dev_switches_resolve)
+		dxr_log(
+		    "probe: WARNING detached signature check skipped (DXR_GET_ALLOW_UNSIGNED, test-root-key build)\n");
+		return DXR_GET_OK;
+	}
+	// The detached Ed25519 signature travels inline in the signed catalog
+	// (`signature.sig`): the probe's release is the vendor's, with no `.sig`.
+	const char *sig = jstr(cJSON_GetObjectItemCaseSensitive(asset, "signature"), "sig");
+	const int r = dxr_asset_verify_detached(c, item, asset, path, sig, reason, reason_size);
+	return r == DXR_GET_OK ? DXR_GET_OK : DXR_GET_VERIFY;
+}
+
+int
+dxr_os_probe_run(const char *path,
+                 const cJSON *asset,
+                 const char *signer,
+                 bool allow_unsigned,
+                 unsigned timeout_ms,
+                 char *out,
+                 size_t max_out,
+                 size_t *out_len,
+                 bool *truncated,
+                 bool *timed_out,
+                 int *exit_code,
+                 char *reason,
+                 size_t reason_size)
+{
+	(void)signer; // no OS signer check here: dxr_os_probe_verify checked the Ed25519 signature
+	(void)allow_unsigned;
+	*out_len = 0;
+	*truncated = false;
+	*timed_out = false;
+	*exit_code = -1;
+	reason[0] = '\0';
+	const char *sha = jstr(asset, "sha256");
+	if (sha == NULL) {
+		(void)snprintf(reason, reason_size, "malformed probe entry");
+		return DXR_GET_VERIFY;
+	}
+	const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		(void)snprintf(reason, reason_size, "cannot open the downloaded probe (%s)", strerror(errno));
+		return DXR_GET_CHILD;
+	}
+	// The bytes about to start: hashed through the descriptor they start from.
+	struct u_sha256 h;
+	u_sha256_init(&h);
+	static unsigned char buf[64 * 1024];
+	for (;;) {
+		const ssize_t n = read(fd, buf, sizeof(buf));
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			break;
+		}
+		u_sha256_update(&h, buf, (size_t)n);
+	}
+	uint8_t d[32];
+	u_sha256_final(&h, d);
+	char got[65];
+	for (int i = 0; i < 32; i++) {
+		(void)snprintf(got + 2 * i, 3, "%02x", d[i]);
+	}
+	if (strcmp(got, sha) != 0) {
+		close(fd);
+		(void)snprintf(reason, reason_size, "SHA-256 of the probe does not match the catalog");
+		return DXR_GET_VERIFY;
+	}
+	// The cache keeps 0644 files: the owner (root, or the user in its own
+	// cache) makes this one executable to start it.
+	(void)fchmod(fd, 0755);
+
+	int pipefd[2];
+	if (pipe(pipefd) != 0) {
+		close(fd);
+		(void)snprintf(reason, reason_size, "cannot create a pipe (%s)", strerror(errno));
+		return DXR_GET_CHILD;
+	}
+	(void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+	(void)fflush(NULL);
+	const pid_t pid = fork();
+	if (pid < 0) {
+		close(fd);
+		close(pipefd[0]);
+		close(pipefd[1]);
+		(void)snprintf(reason, reason_size, "cannot start the probe (%s)", strerror(errno));
+		return DXR_GET_CHILD;
+	}
+	if (pid == 0) {
+		(void)setpgid(0, 0); // its own group: a timeout stops everything it started
+		const int null_fd = open("/dev/null", O_RDWR);
+		if (null_fd >= 0) {
+			(void)dup2(null_fd, STDIN_FILENO);
+			(void)dup2(null_fd, STDERR_FILENO);
+		}
+		(void)dup2(pipefd[1], STDOUT_FILENO);
+		char *argv[] = {(char *)"probe", NULL};
+		fexecve(fd, argv, k_child_env);
+		_exit(127);
+	}
+	(void)setpgid(pid, pid);
+	close(pipefd[1]);
+	close(fd);
+
+	const uint64_t start = now_ms();
+	for (;;) {
+		const uint64_t spent = now_ms() - start;
+		if (spent >= timeout_ms) {
+			*timed_out = true;
+			break;
+		}
+		const uint64_t left = timeout_ms - spent;
+		struct pollfd p = {pipefd[0], POLLIN, 0};
+		const int pr = poll(&p, 1, left < 100 ? (int)left : 100);
+		if (pr < 0 && errno != EINTR) {
+			break;
+		}
+		if (pr <= 0) {
+			continue;
+		}
+		char chunk[4096];
+		const ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			break; // every writer closed: it exited (or closed its stdout)
+		}
+		if (*out_len + (size_t)n > max_out) {
+			*truncated = true;
+			break;
+		}
+		memcpy(out + *out_len, chunk, (size_t)n);
+		*out_len += (size_t)n;
+	}
+	close(pipefd[0]);
+	if (*timed_out || *truncated) {
+		(void)kill(-pid, SIGKILL);
+		(void)kill(pid, SIGKILL);
+	}
+	// Stdout is closed: it has the rest of its time to exit, then it is stopped.
+	int status = 0;
+	bool reaped = false;
+	for (;;) {
+		const pid_t w = waitpid(pid, &status, WNOHANG);
+		if (w == pid) {
+			reaped = true;
+			break;
+		}
+		if (w < 0 && errno != EINTR) {
+			break;
+		}
+		if (now_ms() - start >= timeout_ms) {
+			if (!*truncated) {
+				*timed_out = true;
+			}
+			(void)kill(-pid, SIGKILL);
+			(void)kill(pid, SIGKILL);
+			reaped = waitpid(pid, &status, 0) == pid;
+			break;
+		}
+		dxr_os_sleep_ms(10);
+	}
+	out[*out_len] = '\0';
+	if (!*timed_out && !*truncated && reaped && WIFEXITED(status)) {
+		*exit_code = WEXITSTATUS(status);
+		if (*exit_code == 127 && *out_len == 0) {
+			(void)snprintf(reason, reason_size, "the probe could not be started");
+			return DXR_GET_CHILD;
+		}
+	}
+	return DXR_GET_OK;
 }
 
 /*

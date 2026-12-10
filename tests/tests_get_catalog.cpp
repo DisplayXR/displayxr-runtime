@@ -2822,3 +2822,705 @@ TEST_CASE("linux: dpkg `hold ok installed` is installed", "[get][linux]")
 	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "half", v, sizeof(v)));
 	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "gone", v, sizeof(v)));
 }
+
+/*
+ * The `probe` detect kind (dxr-get.md § Detection): a vendor-signed program
+ * run to ask the hardware, only when no cheaper rule of the item matched.
+ */
+
+namespace {
+
+#define SHA_PROBE "abababababababababababababababababababababababababababababababab"
+#define SHA_PROBE_ARM "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+const char *SR_RULE =
+    R"({ "kind": "registry_dword_min", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality", "value": "NConnectedDevices", "min": 1, "confidence": "high", "note": "SR platform reports a connected SR device" })";
+
+const char *EDID_LOW = R"({ "kind": "edid", "man": 1138, "prod": 2, "confidence": "low", "note": "generic" } ])";
+
+std::string
+probe_rule(const char *confidence = "high", const std::string &extra_assets = "", const char *timeout = "15")
+{
+	return std::string(R"({ "kind": "probe", "version": "1.0.0", "timeout_s": )") + timeout +
+	       R"(, "confidence": ")" + confidence + R"(", "note": "display probe",
+	  "assets": {
+	   "windows-x64": { "file": "leiasr-probe-win64.exe", "size": 400000, "sha256": ")" SHA_PROBE R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-win64.exe"],
+	     "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+	   "windows-arm64": { "file": "leiasr-probe-winarm64.exe", "size": 400000, "sha256": ")" SHA_PROBE_ARM R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-winarm64.exe"],
+	     "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+	   "macos-arm64": { "file": "leiasr-probe-macos-universal.zip", "size": 400000, "sha256": ")" SHA_PROBE R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-macos-universal.zip"], "archive": "zip",
+	     "signature": { "kind": "developer_id" } } )" +
+	       extra_assets + R"( } })";
+}
+
+//! V2 with the leia-sr item's detect list = its EDID rules (+ the SR registry rule) + @p probe.
+std::string
+v2_with_probe(const std::string &probe, bool arm64_signer = true, bool sr_rule = true)
+{
+	std::string s = V2;
+	const std::string edid_low = EDID_LOW;
+	size_t at = s.find(edid_low);
+	REQUIRE(at != std::string::npos);
+	s.replace(at, edid_low.size(),
+	          edid_low.substr(0, edid_low.size() - 1) + ", " + (sr_rule ? std::string(SR_RULE) + ", " : "") +
+	              probe + " ]");
+	if (arm64_signer) {
+		// The arm64 Authenticode signer, delegated like the x64 one.
+		const std::string pub =
+		    R"("displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } })";
+		at = s.find(pub);
+		REQUIRE(at != std::string::npos);
+		s.replace(
+		    at, pub.size(),
+		    R"("displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ], "windows-arm64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } })");
+	}
+	return s;
+}
+
+const char *FOUND_OUT =
+    R"({"schema":1,"probe":"1.0.0","leia":true,"busy":false,"devices":[{"vid":"354B","pid":"0116","port":"COM5","serial":"SN123","product_code":"D1","fw":"3.16.68","identified":true}]})";
+
+//! A Machine whose probe callback answers @p answer and counts its calls.
+struct ProbeMachine : Machine
+{
+	int calls = 0;
+	dxr_probe_outcome answer = DXR_PROBE_FOUND;
+
+	dxr_env
+	env_with_probe()
+	{
+		dxr_env e = env();
+		e.user = this;
+		e.probe = [](void *u, const dxr_catalog *, const cJSON *, const cJSON *, dxr_probe_result *out) {
+			auto *pm = static_cast<ProbeMachine *>(u);
+			pm->calls++;
+			memset(out, 0, sizeof(*out));
+			if (pm->answer == DXR_PROBE_FOUND) {
+				dxr_probe_parse_output(FOUND_OUT, strlen(FOUND_OUT), false, false, 0, out);
+			} else {
+				out->outcome = pm->answer;
+			}
+		};
+		return e;
+	}
+};
+
+//! Fake OS seam for dxr_probe_evaluate.
+struct FakeOps
+{
+	int fetches = 0, runs = 0;
+	int fetch_rc = DXR_GET_OK, run_rc = DXR_GET_OK;
+	std::string fetched_platform, run_signer;
+	std::string output = FOUND_OUT;
+	int exit_code = 0;
+	bool timed_out = false;
+	unsigned timeout_ms = 0;
+
+	dxr_probe_ops
+	ops(bool native_arm64 = false)
+	{
+		dxr_probe_ops o = {};
+		o.user = this;
+		o.native_arm64 = native_arm64;
+		o.fetch = [](void *u, const dxr_catalog *, const cJSON *, const cJSON *, const char *platform,
+		             char *reason, size_t rs) {
+			auto *f = static_cast<FakeOps *>(u);
+			f->fetches++;
+			f->fetched_platform = platform;
+			snprintf(reason, rs, "%s", f->fetch_rc == DXR_GET_OK ? "" : "offline");
+			return f->fetch_rc;
+		};
+		o.run = [](void *u, const cJSON *, const char *signer, unsigned timeout_ms, char *out, size_t max_out,
+		           size_t *out_len, bool *truncated, bool *timed_out, int *exit_code, char *reason, size_t rs) {
+			auto *f = static_cast<FakeOps *>(u);
+			f->runs++;
+			f->run_signer = signer ? signer : "";
+			f->timeout_ms = timeout_ms;
+			if (f->run_rc != DXR_GET_OK) {
+				snprintf(reason, rs, "cannot start");
+				return f->run_rc;
+			}
+			// What the OS seam does: at most max_out bytes, more = truncated.
+			const size_t n = std::min(f->output.size(), max_out);
+			memcpy(out, f->output.data(), n);
+			*out_len = n;
+			*truncated = f->output.size() > max_out;
+			*timed_out = f->timed_out;
+			*exit_code = f->exit_code;
+			return (int)DXR_GET_OK;
+		};
+		return o;
+	}
+};
+
+dxr_probe_result
+parse_out(const std::string &out, int code, bool truncated = false, bool timed_out = false)
+{
+	dxr_probe_result r;
+	memset(&r, 0, sizeof(r));
+	dxr_probe_parse_output(out.data(), out.size(), truncated, timed_out, code, &r);
+	return r;
+}
+
+const cJSON *
+leia_probe_rule(Cat &cat)
+{
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	const cJSON *r;
+	cJSON_ArrayForEach(r, cJSON_GetObjectItem(it, "detect"))
+	{
+		const cJSON *k = cJSON_GetObjectItem(r, "kind");
+		if (cJSON_IsString(k) && strcmp(k->valuestring, "probe") == 0) {
+			return r;
+		}
+	}
+	return nullptr;
+}
+
+//! Evaluate the leia-sr item's probe rule of @p cat with @p f.
+dxr_probe_result
+evaluate(Cat &cat, FakeOps &f, bool native_arm64 = false)
+{
+	dxr_probe_result r;
+	dxr_probe_ops o = f.ops(native_arm64);
+	dxr_probe_evaluate(&cat.c, dxr_item_find(&cat.c, "leia-sr"), leia_probe_rule(cat), &o, &r);
+	return r;
+}
+
+std::string
+one_asset_rule(const char *platform, const std::string &body)
+{
+	return std::string(R"({ "kind": "probe", "confidence": "high", "assets": { ")") + platform + R"(": { )" + body +
+	       " } } }";
+}
+
+} // namespace
+
+TEST_CASE("probe: a catalog with a probe rule reads the same to an engine that does not know the kind", "[get][probe]")
+{
+	// An engine from before this kind evaluates an item's rules with
+	// dxr_detect_rules alone (no dxr_detect_item, no env.probe): the probe
+	// rule is an unknown kind, skipped, and the other rules still count.
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	REQUIRE(it != nullptr);
+	Machine m;
+	dxr_env e = m.env(); // no probe callback, as an older engine
+	char why[256];
+	const cJSON *rules = cJSON_GetObjectItem(it, "detect");
+	CHECK_FALSE(dxr_detect_rules(rules, &e, true, why, sizeof(why)));
+	CHECK_FALSE(dxr_detect_rules(rules, &e, false, why, sizeof(why)));
+	m.edids = {{44048, 16711}};
+	CHECK(dxr_detect_rules(rules, &e, true, why, sizeof(why)));
+	CHECK(std::string(why).find("DELL_8K32") != std::string::npos);
+	// Without a probe callback, the plan is the one made from the catalog without the rule.
+	Cat plain(v2_with_probe(std::string(SR_RULE)).c_str());
+	Machine none;
+	none.sz[RT_VER] = "2.70.0";
+	CHECK(json(plan(cat, none, "browser", DXR_PLAN_ENSURE)) == json(plan(plain, none, "browser", DXR_PLAN_ENSURE)));
+	m.sz[RT_VER] = "2.70.0";
+	CHECK(json(plan(cat, m, "browser", DXR_PLAN_ENSURE)) == json(plan(plain, m, "browser", DXR_PLAN_ENSURE)));
+}
+
+TEST_CASE("probe: rule parsing", "[get][probe]")
+{
+	auto parse = [](const std::string &s, dxr_probe_rule *pr) {
+		cJSON *j = cJSON_Parse(s.c_str());
+		REQUIRE(j != nullptr);
+		bool ok = dxr_probe_rule_parse(j, pr);
+		cJSON_Delete(j);
+		return ok;
+	};
+	dxr_probe_rule pr;
+	REQUIRE(parse(probe_rule(), &pr));
+	CHECK(pr.high);
+	CHECK(pr.timeout_s == 15);
+	CHECK(parse(probe_rule("low", "", "30"), &pr));
+	CHECK_FALSE(pr.high);
+	CHECK(pr.timeout_s == 30);
+	CHECK(parse(R"({"kind":"probe","assets":{}})", &pr));
+	CHECK(pr.timeout_s == DXR_PROBE_TIMEOUT_DEFAULT_S);
+	CHECK_FALSE(parse(probe_rule("high", "", "0"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "61"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "1.5"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "\"15\""), &pr));
+	CHECK_FALSE(parse(R"({"kind":"probe"})", &pr));
+	CHECK_FALSE(parse(R"({"kind":"probe","assets":[]})", &pr));
+	CHECK_FALSE(parse(R"({"kind":"edid","assets":{}})", &pr));
+}
+
+TEST_CASE("probe: cheap rules first, the probe only when none matched", "[get][probe]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	char why[256];
+
+	SECTION("a high EDID match: the probe never runs")
+	{
+		ProbeMachine m;
+		m.edids = {{44048, 16711}};
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(std::string(why).find("EDID") != std::string::npos);
+		CHECK(dxr_detect_item(&cat.c, it, &e, false, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("the SR platform's connected-device count: the probe never runs")
+	{
+		ProbeMachine m;
+		m.dword["HKLM\\SOFTWARE\\Dimenco\\Simulated Reality|NConnectedDevices"] = 1;
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(dxr_detect_item(&cat.c, it, &e, false, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("nothing else matched: the probe runs and its answer is the evidence")
+	{
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 1);
+		const std::string w = why;
+		CHECK(w.find("D1") != std::string::npos);
+		CHECK(w.find("SN123") != std::string::npos);
+		CHECK(w.find("354B:0116") != std::string::npos);
+		CHECK(w.find("high confidence") != std::string::npos);
+	}
+	SECTION("a low-confidence match does not stop the high pass from probing")
+	{
+		ProbeMachine m;
+		m.edids = {{1138, 2}}; // the generic low rule
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 1);
+	}
+	SECTION("the probe answers anything but found: no match")
+	{
+		for (dxr_probe_outcome o : {DXR_PROBE_NONE, DXR_PROBE_BUSY, DXR_PROBE_FAILED, DXR_PROBE_TIMEOUT,
+		                            DXR_PROBE_BAD_OUTPUT, DXR_PROBE_UNAVAILABLE}) {
+			ProbeMachine m;
+			m.answer = o;
+			dxr_env e = m.env_with_probe();
+			CHECK_FALSE(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+			CHECK(why[0] == '\0');
+		}
+	}
+	SECTION("a low-confidence probe rule is not run for a high-only question")
+	{
+		Cat low(v2_with_probe(probe_rule("low")).c_str());
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		const cJSON *li = dxr_item_find(&low.c, "leia-sr");
+		CHECK_FALSE(dxr_detect_item(&low.c, li, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 0);
+		CHECK(dxr_detect_item(&low.c, li, &e, false, why, sizeof(why)));
+		CHECK(std::string(why).find("low confidence") != std::string::npos);
+	}
+	SECTION("dxr_detect_rules (external prerequisites) never runs a probe")
+	{
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		CHECK_FALSE(dxr_detect_rules(cJSON_GetObjectItem(it, "detect"), &e, true, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("ensure-for and list act on a probe's positive evidence")
+	{
+		ProbeMachine m;
+		m.sz[RT_VER] = "2.70.0";
+		dxr_env e = m.env_with_probe();
+		dxr_plan p;
+		dxr_plan_opts opts = {false};
+		dxr_make_plan(&cat.c, &e, "browser", nullptr, DXR_PLAN_ENSURE, &opts, &p);
+		const dxr_step *s = step(p, "leia-sr");
+		REQUIRE(s != nullptr);
+		CHECK(std::string(s->reason).find("detected: probe") != std::string::npos);
+		cJSON *l = dxr_list_catalog(&cat.c, &e, false, false);
+		const cJSON *lr = row(l, "leia-sr");
+		REQUIRE(lr != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(lr, "detected")->valuestring) == "high");
+		cJSON_Delete(l);
+	}
+}
+
+TEST_CASE("probe: what its output means", "[get][probe]")
+{
+	SECTION("found")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		REQUIRE(r.n_devices == 1);
+		CHECK(std::string(r.devices[0].product_code) == "D1");
+		CHECK(std::string(r.devices[0].port) == "COM5");
+		CHECK(r.devices[0].identified);
+		CHECK(std::string(r.version) == "1.0.0");
+	}
+	SECTION("found, identity not read: still a match, named by VID:PID")
+	{
+		dxr_probe_result r = parse_out(
+		    R"({"schema":1,"probe":"1.0.0","leia":true,"busy":false,"devices":[{"vid":"354B","pid":"0116","port":"/dev/ttyACM0","serial":"","product_code":"","fw":"","identified":false}]})",
+		    0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		REQUIRE(r.n_devices == 1);
+		CHECK_FALSE(r.devices[0].identified);
+		char why[256];
+		dxr_probe_evidence(&r, nullptr, true, why, sizeof(why));
+		CHECK(std::string(why).find("354B:0116 (identity not read)") != std::string::npos);
+	}
+	SECTION("none")
+	{
+		dxr_probe_result r =
+		    parse_out(R"({"schema":1,"probe":"1.0.0","leia":false,"busy":false,"devices":[]})", 1);
+		CHECK(r.outcome == DXR_PROBE_NONE);
+		CHECK(r.exit_code == 1);
+	}
+	SECTION("busy: by exit code, by the field, or with nothing readable")
+	{
+		const char *busy = R"({"schema":1,"probe":"1.0.0","busy":true,"leia":null,"devices":[]})";
+		CHECK(parse_out(busy, 2).outcome == DXR_PROBE_BUSY);
+		CHECK(parse_out(busy, 0).outcome == DXR_PROBE_BUSY);
+		CHECK(parse_out("", 2).outcome == DXR_PROBE_BUSY);
+	}
+	SECTION("error and contradictions are failures")
+	{
+		CHECK(parse_out(R"({"schema":1,"probe":"1.0.0","leia":null,"busy":false,"devices":[]})", 3).outcome ==
+		      DXR_PROBE_FAILED);
+		CHECK(parse_out(R"({"schema":1,"leia":false,"devices":[]})", 0).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(R"({"schema":1,"leia":true,"devices":[]})", 1).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(FOUND_OUT, 7).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(FOUND_OUT, -1).outcome == DXR_PROBE_FAILED); // stopped by a signal
+	}
+	SECTION("garbage, another schema, an array, a cut document: bad output")
+	{
+		CHECK(parse_out("hello", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out("", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(R"({"schema":2,"leia":true})", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(R"([1,2])", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(std::string(FOUND_OUT).substr(0, 40), 0).outcome == DXR_PROBE_BAD_OUTPUT);
+	}
+	SECTION("oversize: bad output, whatever it said")
+	{
+		CHECK(parse_out(FOUND_OUT, 0, true).outcome == DXR_PROBE_BAD_OUTPUT);
+		const std::string big(DXR_PROBE_MAX_OUTPUT + 1, ' ');
+		CHECK(parse_out(big, 0).outcome == DXR_PROBE_BAD_OUTPUT);
+	}
+	SECTION("timeout: stopped, no exit code")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0, false, true);
+		CHECK(r.outcome == DXR_PROBE_TIMEOUT);
+		CHECK(r.exit_code == -1);
+	}
+	SECTION("at most DXR_PROBE_MAX_DEVICES devices; control characters are taken out")
+	{
+		std::string many = R"({"schema":1,"leia":true,"devices":[)";
+		for (int i = 0; i < 20; i++) {
+			many += std::string(i ? "," : "") +
+			        R"({"vid":"354B","pid":"0116","serial":"a\nb\u001bc","identified":true})";
+		}
+		many += "]}";
+		dxr_probe_result r = parse_out(many, 0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(r.n_devices == DXR_PROBE_MAX_DEVICES);
+		CHECK(std::string(r.devices[0].serial).find('\n') == std::string::npos);
+		CHECK(std::string(r.devices[0].serial).find('\x1b') == std::string::npos);
+	}
+	SECTION("detect --json shape")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0);
+		cJSON *j = dxr_probe_result_json(&r);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(j, "ran")));
+		CHECK(std::string(cJSON_GetObjectItem(j, "outcome")->valuestring) == "found");
+		CHECK(cJSON_GetObjectItem(j, "exit_code")->valueint == 0);
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(j, "devices")) == 1);
+		cJSON_Delete(j);
+		dxr_probe_result u;
+		memset(&u, 0, sizeof(u));
+		u.outcome = DXR_PROBE_UNAVAILABLE;
+		j = dxr_probe_result_json(&u);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(j, "ran")));
+		CHECK(cJSON_GetObjectItem(j, "exit_code") == nullptr);
+		cJSON_Delete(j);
+	}
+}
+
+TEST_CASE("probe: choosing, checking, fetching and running the asset", "[get][probe][trust]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	REQUIRE(leia_probe_rule(cat) != nullptr);
+
+	SECTION("Windows x64: the x64 build, the rule's signer and timeout")
+	{
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(f.fetched_platform == "windows-x64");
+		CHECK(f.run_signer == "Leia, Inc.");
+		CHECK(f.timeout_ms == 15000);
+		CHECK(std::string(r.platform) == "windows-x64");
+	}
+	SECTION("Windows on ARM64: the arm64 build first")
+	{
+		FakeOps f;
+		evaluate(cat, f, true);
+		CHECK(f.fetched_platform == "windows-arm64");
+	}
+	SECTION("Windows on ARM64 with only an x64 build: that one (it runs emulated)")
+	{
+		Cat x64only(
+		    v2_with_probe(one_asset_rule("windows-x64", R"("file": "p.exe", "size": 10, "sha256": ")" SHA_PROBE
+		                                                R"(", "urls": ["https://example.invalid/p.exe"],
+		    "signature": { "kind": "authenticode", "signer": "Leia, Inc." })"))
+		        .c_str());
+		FakeOps f;
+		evaluate(x64only, f, true);
+		CHECK(f.fetched_platform == "windows-x64");
+	}
+	SECTION("refused before any download: signer not delegated, wrong kind, bad hash, plain http, revoked, size")
+	{
+		const std::string ok_head = R"("file": "p.exe", "size": 10, "sha256": ")" SHA_PROBE R"(", )";
+		const std::string https = R"("urls": ["https://example.invalid/p.exe"], )";
+		const std::string leia_sig = R"("signature": { "kind": "authenticode", "signer": "Leia, Inc." })";
+		const std::vector<std::string> bad = {
+		    ok_head + https + R"("signature": { "kind": "authenticode", "signer": "Acme Displays, Inc." })",
+		    ok_head + https + R"("signature": { "kind": "ed25519", "key_id": "abcdef01" })",
+		    ok_head + https.substr(0, 0) + R"("urls": [], )" + leia_sig,
+		    ok_head + R"("urls": ["http://example.invalid/p.exe"], )" + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "1234", )" + https + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB", )" +
+		        https + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "9999999999999999999999999999999999999999999999999999999999999999", )" +
+		        https + leia_sig,
+		    R"("file": "../p.exe", "size": 10, "sha256": ")" SHA_PROBE R"(", )" + https + leia_sig,
+		    R"("file": "p.exe", "size": 999999999999, "sha256": ")" SHA_PROBE R"(", )" + https + leia_sig,
+		};
+		for (const std::string &body : bad) {
+			Cat c2(v2_with_probe(one_asset_rule("windows-x64", body)).c_str());
+			REQUIRE(c2.rc == DXR_GET_OK);
+			FakeOps f;
+			dxr_probe_result r = evaluate(c2, f);
+			CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+			CHECK(std::string(r.reason).find("refused") != std::string::npos);
+			CHECK(f.fetches == 0);
+		}
+	}
+	SECTION("the arm64 signer must be delegated under windows-arm64")
+	{
+		Cat c3(v2_with_probe(probe_rule(), false).c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(c3, f, true);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("windows-arm64") != std::string::npos);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("offline, not started, timed out, oversize, busy")
+	{
+		FakeOps off;
+		off.fetch_rc = DXR_GET_DOWNLOAD;
+		CHECK(evaluate(cat, off).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(off.runs == 0);
+
+		FakeOps bad_hash;
+		bad_hash.fetch_rc = DXR_GET_VERIFY;
+		CHECK(evaluate(cat, bad_hash).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(bad_hash.runs == 0);
+
+		FakeOps nostart;
+		nostart.run_rc = DXR_GET_CHILD;
+		CHECK(evaluate(cat, nostart).outcome == DXR_PROBE_UNAVAILABLE);
+
+		FakeOps wrong_signer;
+		wrong_signer.run_rc = DXR_GET_VERIFY;
+		CHECK(evaluate(cat, wrong_signer).outcome == DXR_PROBE_UNAVAILABLE);
+
+		FakeOps slow;
+		slow.timed_out = true;
+		CHECK(evaluate(cat, slow).outcome == DXR_PROBE_TIMEOUT);
+
+		FakeOps chatty;
+		chatty.output = std::string(DXR_PROBE_MAX_OUTPUT + 10, 'x');
+		CHECK(evaluate(cat, chatty).outcome == DXR_PROBE_BAD_OUTPUT);
+
+		FakeOps busy;
+		busy.output = R"({"schema":1,"probe":"1.0.0","busy":true,"leia":null,"devices":[]})";
+		busy.exit_code = 2;
+		CHECK(evaluate(cat, busy).outcome == DXR_PROBE_BUSY);
+	}
+	SECTION("no build for this platform (a macOS-only rule), and no OS seam")
+	{
+		Cat mac(
+		    v2_with_probe(one_asset_rule("macos-arm64", R"("file": "p.zip", "size": 10, "sha256": ")" SHA_PROBE
+		                                                R"(", "urls": ["https://example.invalid/p.zip"],
+		    "signature": { "kind": "developer_id" })"))
+		        .c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(mac, f);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("no probe for") != std::string::npos);
+		CHECK(f.fetches == 0);
+		dxr_probe_ops none = {};
+		dxr_probe_evaluate(&cat.c, dxr_item_find(&cat.c, "leia-sr"), leia_probe_rule(cat), &none, &r);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+	}
+}
+
+TEST_CASE("probe: Linux takes its own build, signed inline by a delegated key", "[get][probe][linux][trust]")
+{
+	LinuxPlatform lp;
+	TestKey k(7), acme(8);
+	const std::string sig_field = R"(, "sig": "AAAA")";
+	const std::string lin = std::string(R"(, "linux-x86_64": { "file": "leiasr-probe-linux-x86_64", "size": 10,
+	  "sha256": ")" SHA_PROBE R"(", "urls": ["https://example.invalid/leiasr-probe-linux-x86_64"],
+	  "signature": { "kind": "ed25519", "key_id": ")") +
+	                        k.id + "\"" + sig_field + " } }";
+	auto catalog = [&](const std::string &extra, const std::string &linux_signers) {
+		std::string s = v2_with_probe(probe_rule("high", extra));
+		const std::string anchor =
+		    R"("windows-arm64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ])";
+		const size_t at = s.find(anchor);
+		REQUIRE(at != std::string::npos);
+		s.replace(at, anchor.size(), anchor + R"(, "linux-x86_64": [ )" + linux_signers + " ]");
+		return s;
+	};
+	SECTION("a delegated key and an inline signature: the linux-x86_64 build")
+	{
+		Cat cat(catalog(lin, k.signer()).c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(f.fetched_platform == "linux-x86_64");
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+	}
+	SECTION("a key that is not the publisher's: refused before download")
+	{
+		Cat cat(catalog(lin, acme.signer()).c_str());
+		FakeOps f;
+		CHECK(evaluate(cat, f).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("no inline signature: refused")
+	{
+		std::string no_sig = lin;
+		no_sig.replace(no_sig.find(sig_field), sig_field.size(), "");
+		Cat cat(catalog(no_sig, k.signer()).c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("inline signature") != std::string::npos);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("a release with only the Windows builds: nothing to run here")
+	{
+		Cat cat(catalog("", k.signer()).c_str());
+		FakeOps f;
+		CHECK(evaluate(cat, f).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(f.fetches == 0);
+	}
+}
+
+TEST_CASE("probe: a definitive answer is kept for the run, an indefinite one is retried once", "[get][probe]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *item = dxr_item_find(&cat.c, "leia-sr");
+	const cJSON *rule = leia_probe_rule(cat);
+	REQUIRE(rule != nullptr);
+	dxr_probe_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	FakeOps f;
+	const dxr_probe_ops o = f.ops();
+	dxr_probe_result r;
+
+	SECTION("found: run once, then answered from the cache")
+	{
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		for (int i = 0; i < 5; i++) {
+			CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+			CHECK(r.outcome == DXR_PROBE_FOUND);
+		}
+		CHECK(f.runs == 1);
+	}
+	SECTION("none is definitive too")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":false,"busy":false,"devices":[]})";
+		f.exit_code = 1;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_NONE);
+		CHECK(f.runs == 1);
+	}
+	SECTION("busy is not an answer: asked again, then the last result is kept")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":null,"busy":true,"devices":[]})";
+		f.exit_code = 2;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+	}
+	SECTION("a timeout, then a found on the retry: the found is kept")
+	{
+		f.timed_out = true;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_TIMEOUT);
+		f.timed_out = false;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(f.runs == 2);
+	}
+	SECTION("offline: fetched at most twice")
+	{
+		f.fetch_rc = DXR_GET_OFFLINE;
+		for (int i = 0; i < 4; i++) {
+			(void)dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r);
+			CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		}
+		CHECK(f.fetches == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK(f.runs == 0);
+	}
+	CHECK(dxr_probe_definitive(DXR_PROBE_FOUND));
+	CHECK(dxr_probe_definitive(DXR_PROBE_NONE));
+	for (auto o2 : {DXR_PROBE_NOT_RUN, DXR_PROBE_BUSY, DXR_PROBE_FAILED, DXR_PROBE_TIMEOUT, DXR_PROBE_BAD_OUTPUT,
+	                DXR_PROBE_UNAVAILABLE}) {
+		CHECK_FALSE(dxr_probe_definitive(o2));
+	}
+}
+
+TEST_CASE("probe: only the deciding verbs and detect run it; list only when asked", "[get][probe]")
+{
+	for (const char *v : {"plan", "ensure-for", "install", "detect"}) {
+		CHECK(dxr_probe_verb_allowed(v, false, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, true)); // --no-probe wins
+	}
+	for (const char *v : {"list", "outdated"}) {
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, false));
+		CHECK(dxr_probe_verb_allowed(v, true, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, true, true));
+	}
+	CHECK_FALSE(dxr_probe_verb_allowed(nullptr, true, false));
+
+	// What `list` without --probe answers on a machine only the probe would recognise:
+	// not detected, as before the kind existed (no env->probe, so the rule is skipped).
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	ProbeMachine m;
+	dxr_env with = m.env_with_probe();
+	char why[256] = "";
+	REQUIRE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &with, false, why, sizeof(why)));
+	REQUIRE(m.calls == 1);
+	dxr_env without = with;
+	without.probe = nullptr;
+	why[0] = '\0';
+	CHECK_FALSE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &without, false, why, sizeof(why)));
+	CHECK(m.calls == 1);
+}

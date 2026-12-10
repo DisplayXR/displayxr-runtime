@@ -94,6 +94,14 @@ dxr_sha256_file(const dxr_pchar *path, char out_hex[65]);
 //! signer's simple display name (the CN) goes to @p cn.
 bool
 dxr_authenticode_signer(const wchar_t *path, char *cn, size_t cn_size);
+
+//! As @ref dxr_authenticode_signer, reading the file through the open handle @p file (a HANDLE).
+bool
+dxr_authenticode_signer_handle(const wchar_t *path, void *file, char *cn, size_t cn_size);
+
+//! SHA-256 of what the open handle @p file (a HANDLE) reads from its start.
+bool
+dxr_sha256_handle(void *file, char out_hex[65]);
 #endif
 
 //! Ed25519 check of @p msg against the compiled-in catalog keys. @p sig_b64 is the .sig file body.
