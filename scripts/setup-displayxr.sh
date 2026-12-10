@@ -79,8 +79,7 @@ Usage: $0 [flags]
   --with open-tracking
                     Also install the open camera tracking provider: head, eye
                     and hand tracking from the built-in camera, with open
-                    models. Opt-in because it uses the camera. Warn+skips until
-                    versions.json pins its first release.
+                    models. Opt-in because it uses the camera.
   --with-demos      Also install each demo's prebuilt release asset
                     (no build needed — same install path as the runtime).
                     Demos without a release asset for this OS are skipped.

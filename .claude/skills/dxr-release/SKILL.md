@@ -73,11 +73,12 @@ from cwd — that's the old cwd-detecting behavior this skill replaced.
 
 **`leia-conversion` has been released** (v0.1.0, 2026-11-23): `leia_conversion` is an
 ordinary pinned field and Phase 4 reports `BUMPED` for it. **So has `ultraleap`** (v0.1.0,
-2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **`open-tracking`
-has no release as far as `versions.json` is concerned** (its v0.1.x releases carry only the
-macOS `.pkg` and dispatched no bump). The first two points below apply to it until its first
-dispatching release; the third holds for every provider on every release:
-- **`versions.json` has no `tracking_open` field.** That is deliberate: a pin naming a tag that
+2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **So has
+`open-tracking`** (v0.2.0, its first release to carry the Windows installer and to dispatch
+a bump; v0.1.x carried the macOS `.pkg` only): `tracking_open` is an ordinary pinned field.
+No component awaits a first release today. For the next one, the first two points below apply
+until its first dispatching release; the third holds for every provider on every release:
+- **`versions.json` has no field for it.** That is deliberate: a pin naming a tag that
   does not exist breaks `setup-displayxr` and `displayxr-installer`'s coverage check. The
   first release's `versions-bump` dispatch **adds** the field
   (`scripts/apply_versions_bump.py`, `FIRST_RELEASE_FIELDS`), so Phase 4 reports `ADDED`,
@@ -110,8 +111,8 @@ variable `ULTRALEAP_SDK_RUNNER`) and the release is created with the catalog man
 Step 3.5.3 then finds no CI asset to delete and uploads the signed `<ver>.0` installer.
 `open-tracking` (one DLL registered as `TrackingProviders\open-tracking` and
 `InputProviders\open-tracking-hands`; opt-in because it opens a camera) gates its dispatch
-on the repository variable `DXR_VERSIONS_BUMP=true` like `ultraleap`; leave the variable
-unset on `displayxr-tracking-open` until this hub knows the `tracking_open` field. Its
+on the repository variable `DXR_VERSIONS_BUMP=true` like `ultraleap` (set since v0.2.0,
+which added the `tracking_open` field). Its
 macOS `.pkg` is signed and notarized by its own `release.yml`. Its Windows installer is
 signed through Phase 3.5 like `open-conversion`: signing component `open-tracking`,
 installer `DisplayXROpenTrackingSetup-<version>.exe` (the provider's recipe rebuilds it from
