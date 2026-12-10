@@ -82,10 +82,11 @@ class FirstRelease(unittest.TestCase):
             self.assertNotIn(field, real, f"{field} is pinned now: remove it from FIRST_RELEASE_FIELDS")
 
     def test_the_real_table_is_what_this_file_assumes(self):
-        # The real-file cases below name `tracking_open` and its neighbour. If the
-        # table moves on, they must be rewritten, not left passing on a stale
-        # assumption. `synth` is this class's fixture, not a real field.
-        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {"tracking_open": "conversion_open"})
+        # No component awaits its first release today (`tracking_open` was the
+        # last, until v0.2.0 added its field), so every case here runs on
+        # synthetic fields. If a real entry is added, keep these cases on
+        # fixtures and update this assertion. `synth` is this class's fixture.
+        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {})
         self.assertIn("leia_conversion", PINNED)
         self.assertNotIn("synth", PINNED)
 
@@ -182,34 +183,39 @@ class FirstRelease(unittest.TestCase):
         self.assertIn('"leia_conversion"', changed[0][0])
         self.assertIn('"v9.9.9"', changed[0][1])
 
-    def test_real_file_accepts_every_first_release_field(self):
+    def test_tracking_open_left_the_table_after_v0_2_0(self):
+        # tracking_open's first dispatching release (v0.2.0) added its field; it
+        # now bumps in place on the real file and is refused where it is absent.
+        self.assertNotIn("tracking_open", avb.FIRST_RELEASE_FIELDS)
         real = (REPO_ROOT / "versions.json").read_text(encoding="utf-8")
-        self.assertTrue(REAL_FIRST_RELEASE_FIELDS, "nothing awaits a first release: rewrite this case on a fixture")
-        text = real
-        for field in REAL_FIRST_RELEASE_FIELDS:
-            text, what = avb.apply(text, field, "v0.1.0")
-            self.assertEqual(what, "added", field)
+        self.assertIn('"tracking_open"', real)
+        text, what = avb.apply(real, "tracking_open", "v9.9.9")
+        self.assertEqual(what, "bumped")
+        self.assertEqual(len(text.splitlines()), len(real.splitlines()))
+        with self.assertRaises(ValueError):
+            avb.apply(PINNED, "tracking_open", "v0.2.1")
+
+    def test_real_file_accepts_a_first_release_field(self):
+        # The insertion path on the real file, with synthetic fields: one whose
+        # neighbour is pinned, one whose neighbour is absent (FALLBACK_ANCHOR).
+        real = (REPO_ROOT / "versions.json").read_text(encoding="utf-8")
+        table = {"synth": "leia_conversion", "synth_orphan": "no_such_neighbour"}
+        with mock.patch.dict(avb.FIRST_RELEASE_FIELDS, table, clear=True):
+            text = real
+            for field in table:
+                text, what = avb.apply(text, field, "v0.1.0")
+                self.assertEqual(what, "added", field)
         after, before = json.loads(text), json.loads(real)
-        self.assertEqual({k: v for k, v in after.items() if k not in REAL_FIRST_RELEASE_FIELDS}, before)
-        self.assertEqual({k for k in after if k not in before}, set(REAL_FIRST_RELEASE_FIELDS))
+        self.assertEqual({k: v for k, v in after.items() if k not in table}, before)
+        self.assertEqual({k for k in after if k not in before}, set(table))
         # Every pre-existing line is untouched, and in the same order.
         kept = [line for line in text.splitlines() if line in real.splitlines()]
         self.assertEqual(kept, real.splitlines())
         lines = text.splitlines()
-        # tracking_open lands directly after the other open provider.
-        at = next(i for i, line in enumerate(lines) if '"tracking_open"' in line)
-        self.assertIn('"conversion_open"', lines[at - 1])
-
-    def test_tracking_open_first_release_adds_the_field_then_bumps_it(self):
-        self.assertEqual(avb.FIRST_RELEASE_FIELDS.get("tracking_open"), "conversion_open")
-        text, what = avb.apply(PINNED, "tracking_open", "v0.2.0")
-        self.assertEqual(what, "added")
-        self.assertEqual(text, PINNED.replace(
-            '  "conversion_open": "v0.1.1",\n',
-            '  "conversion_open": "v0.1.1",\n  "tracking_open": "v0.2.0",\n'))
-        text2, what = avb.apply(text, "tracking_open", "v0.2.1")
-        self.assertEqual(what, "bumped")
-        self.assertEqual(text2.count("tracking_open"), 1)
+        at = next(i for i, line in enumerate(lines) if '"synth"' in line)
+        self.assertIn('"leia_conversion"', lines[at - 1])
+        at = next(i for i, line in enumerate(lines) if '"synth_orphan"' in line)
+        self.assertIn(f'"{avb.FALLBACK_ANCHOR}"', lines[at - 1])
 
 
 if __name__ == "__main__":

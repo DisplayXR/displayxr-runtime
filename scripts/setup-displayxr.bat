@@ -74,16 +74,17 @@ set "COMPONENT_MARKER_ultraleap=HKLM\Software\DisplayXR\Plugins\Ultraleap"
 REM DXR Open Tracking provider: one DLL registered as the viewer-tracking provider
 REM TrackingProviders\open-tracking and the hands input provider
 REM InputProviders\open-tracking-hands. Opt-in only (--with open-tracking): it opens a
-REM camera. NOT RELEASED YET for versions.json: the tracking_open field is added by the
-REM first release that dispatches a bump (its first Windows installer); until then the
-REM flag warns and skips.
+REM camera. First released for versions.json as v0.2.0 (its first Windows installer),
+REM whose bump added the tracking_open field, so a missing pin is an error.
 set "COMPONENT_REPO_tracking_open=DisplayXR/displayxr-tracking-open"
 set "COMPONENT_EXE_tracking_open=DisplayXROpenTrackingSetup-*.exe"
 set "COMPONENT_MARKER_tracking_open=HKLM\Software\DisplayXR\Plugins\OpenTracking"
 
 REM Components that may have NO pin in versions.json yet (no release). Mirrors
 REM COMPONENTS_AWAITING_FIRST_RELEASE in scripts\lib\components.sh; keep in sync.
-set "COMPONENTS_AWAITING_FIRST_RELEASE=tracking_open"
+REM Empty while none does: tracking_open was the last, until v0.2.0. Such a
+REM component is read with :read_pin_optional, everything else with :read_pin.
+set "COMPONENTS_AWAITING_FIRST_RELEASE="
 
 set "COMPONENT_REPO_mcp_tools=DisplayXR/displayxr-mcp"
 set "COMPONENT_EXE_mcp_tools=DisplayXRMCPSetup-*.exe"
@@ -219,9 +220,7 @@ call :read_pin mcp_tools MCP_TAG
 call :read_pin browser BROWSER_TAG
 call :read_pin leia_conversion LEIACONV_TAG
 call :read_pin ultraleap ULTRALEAP_TAG
-REM Not released yet: an absent pin is expected, so these are read only when
-REM asked for, and :read_pin_optional never raises the exit code.
-if "%WITH_OPEN_TRACKING%"=="1" call :read_pin_optional tracking_open OPENTRACKING_TAG
+call :read_pin tracking_open OPENTRACKING_TAG
 
 REM --- Staging dir ---
 set "STAGING=%TEMP%\dxr-setup-%RANDOM%%RANDOM%"
@@ -367,7 +366,6 @@ call set "_IC_MARKER=%%COMPONENT_MARKER_%_IC_NAME%%%"
 
 if "%_IC_TAG%"=="" (
     echo WARN: skipping %_IC_NAME% — no pin in versions.json 1>&2
-    echo       ^(ultraleap and tracking_open have none until their first release.^) 1>&2
     exit /b 0
 )
 

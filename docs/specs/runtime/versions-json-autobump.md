@@ -447,9 +447,11 @@ The open camera tracking provider, `DisplayXR/displayxr-tracking-open`: **one**
 binary (`DisplayXR-OpenTracking.{dll,dylib}`) registered in **two** roles, the
 viewer-tracking provider `TrackingProviders\open-tracking` and the hands input
 provider `InputProviders\open-tracking-hands`. Its releases v0.1.0 and v0.1.1
-carry the macOS `.pkg` only and dispatched no bump, so `versions.json` has **no
-`tracking_open` field yet**: the first release that dispatches one adds it (it is
-in `FIRST_RELEASE_FIELDS`, next to `conversion_open`).
+carried the macOS `.pkg` only and dispatched no bump; v0.2.0, the first to carry
+the Windows installer, dispatched the bump that **added** the `tracking_open` field
+(through `FIRST_RELEASE_FIELDS`, after `conversion_open`). It is an ordinary pinned
+field since, and no longer in `FIRST_RELEASE_FIELDS` or
+`COMPONENTS_AWAITING_FIRST_RELEASE`.
 
 | | |
 |---|---|
@@ -542,11 +544,12 @@ After the first release, delete the name from `FIRST_RELEASE_FIELDS` and from bo
 That second failure is on `main` and on every PR from the moment the bump lands,
 so the cleanup is the next change after a first release, not a later one.
 
-`ultraleap` and `tracking_open` are the components in this state today.
-`leia_conversion` was, until its first release (v0.1.0) added the field; it is
-`ultraleap`'s preferred neighbour in `FIRST_RELEASE_FIELDS`, so the two provider pins
-sit together, and `tracking_open` goes after `conversion_open`, the other open
-provider.
+No component is in this state today: the tables are empty, and the mechanism is
+tested on synthetic fields. `leia_conversion` (v0.1.0), `ultraleap` (v0.1.0,
+inserted after `leia_conversion`, so the two provider pins sit together) and
+`tracking_open` (v0.2.0, inserted after `conversion_open`, the other open
+provider) each went through it: their first release added the field, and the
+cleanup above followed.
 
 The mirror to `displayxr-installer` needs nothing special: the bump's own mirror
 step copies the file byte for byte, new key included.
@@ -665,7 +668,7 @@ known-good matrix that's been continuously curated by this flow.
 | ABI mismatch on runtime self-bump | Bump skipped, issue opened on leia repo | Rebuild leia + tag, *then* re-run `workflow_dispatch` on `versions-bump.yml` with `field=runtime, tag=<this runtime tag>` |
 | ABI gate could not run (rc 2: network after retries, missing tag/file, unparsable header) | Job fails red with `::error::`; no bump, no issue | Fix the cause, then re-run the failed job (runtime self-bump) or the `versions-bump.yml` run (leia bump) |
 | A `versions.json` field is edited by hand and merged as an ordinary PR | `versions-mirror.yml` mirrors it to `displayxr-installer` within ~1 min of the merge | None needed. Before that workflow existed this silently blocked every bundle release (`assert-versions-in-sync`) until the next component bump |
-| First release of `ultraleap` or `tracking_open` (as `leia_conversion`'s was): the field is not in `versions.json` | The bump **adds** it (`ADDED` in the log) and mirrors it | Before that release, list the field in `displayxr-installer`'s `$IntentionallyUnbundled`; after it, drop the name from `FIRST_RELEASE_FIELDS` and `COMPONENTS_AWAITING_FIRST_RELEASE` |
+| First release of a component in `FIRST_RELEASE_FIELDS` (as `leia_conversion`'s, `ultraleap`'s and `tracking_open`'s were): the field is not in `versions.json` | The bump **adds** it (`ADDED` in the log) and mirrors it | Before that release, list the field in `displayxr-installer`'s `$IntentionallyUnbundled`; after it, drop the name from `FIRST_RELEASE_FIELDS` and `COMPONENTS_AWAITING_FIRST_RELEASE` |
 | Any other field that is not in `versions.json` is dispatched | Run fails: `versions.json has no field '<field>'` | Add the field in a PR (with its `components.sh` rows), or fix the sender's payload |
 | ABI mismatch on a `leia_conversion` / `ultraleap` / `tracking_open` bump (for `tracking_open`, either of its two ABIs) | Run fails red; no bump, no issue | Rebuild the provider against the current runtime headers, tag a new release |
 | Sibling repo forgets the dispatch step | `versions.json` doesn't update | Manual `workflow_dispatch` on `versions-bump.yml` with the field + tag, then fix the sibling repo's release workflow |
