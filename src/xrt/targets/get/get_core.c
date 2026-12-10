@@ -1341,6 +1341,66 @@ dxr_probe_evaluate(const struct dxr_catalog *c,
 	free(out);
 }
 
+bool
+dxr_probe_definitive(enum dxr_probe_outcome outcome)
+{
+	return outcome == DXR_PROBE_FOUND || outcome == DXR_PROBE_NONE;
+}
+
+bool
+dxr_probe_cached(struct dxr_probe_cache *cache,
+                 const struct dxr_catalog *c,
+                 const cJSON *item,
+                 const cJSON *rule,
+                 const struct dxr_probe_ops *ops,
+                 struct dxr_probe_result *r)
+{
+	int s = -1;
+	for (int i = 0; i < cache->n; i++) {
+		if (cache->slot[i].rule == rule) {
+			s = i;
+			break;
+		}
+	}
+	if (s >= 0 && (dxr_probe_definitive(cache->slot[s].result.outcome) ||
+	               cache->slot[s].attempts >= DXR_PROBE_MAX_ATTEMPTS)) {
+		*r = cache->slot[s].result;
+		return false;
+	}
+	if (s < 0 && cache->n >= DXR_PROBE_CACHE_SLOTS) {
+		// More probe rules than a catalog has any reason to carry: refuse
+		// rather than run an unbounded number of programs.
+		memset(r, 0, sizeof(*r));
+		r->outcome = DXR_PROBE_UNAVAILABLE;
+		r->exit_code = -1;
+		(void)snprintf(r->reason, sizeof(r->reason), "not run: more than %d probe rules in one run",
+		               DXR_PROBE_CACHE_SLOTS);
+		return false;
+	}
+	dxr_probe_evaluate(c, item, rule, ops, r);
+	if (s < 0) {
+		s = cache->n++;
+		cache->slot[s].rule = rule;
+		cache->slot[s].item_id = dxr_item_id(item);
+		cache->slot[s].attempts = 0;
+	}
+	cache->slot[s].attempts++;
+	cache->slot[s].result = *r;
+	return true;
+}
+
+bool
+dxr_probe_verb_allowed(const char *cmd, bool explicit_probe, bool no_probe)
+{
+	if (no_probe || cmd == NULL) {
+		return false;
+	}
+	if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
+		return explicit_probe;
+	}
+	return true;
+}
+
 void
 dxr_probe_evidence(const struct dxr_probe_result *r, const char *note, bool high, char *why, size_t why_size)
 {

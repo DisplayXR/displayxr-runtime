@@ -3421,3 +3421,106 @@ TEST_CASE("probe: Linux takes its own build, signed inline by a delegated key", 
 		CHECK(f.fetches == 0);
 	}
 }
+
+TEST_CASE("probe: a definitive answer is kept for the run, an indefinite one is retried once", "[get][probe]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *item = dxr_item_find(&cat.c, "leia-sr");
+	const cJSON *rule = leia_probe_rule(cat);
+	REQUIRE(rule != nullptr);
+	dxr_probe_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	FakeOps f;
+	const dxr_probe_ops o = f.ops();
+	dxr_probe_result r;
+
+	SECTION("found: run once, then answered from the cache")
+	{
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		for (int i = 0; i < 5; i++) {
+			CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+			CHECK(r.outcome == DXR_PROBE_FOUND);
+		}
+		CHECK(f.runs == 1);
+	}
+	SECTION("none is definitive too")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":false,"busy":false,"devices":[]})";
+		f.exit_code = 1;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_NONE);
+		CHECK(f.runs == 1);
+	}
+	SECTION("busy is not an answer: asked again, then the last result is kept")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":null,"busy":true,"devices":[]})";
+		f.exit_code = 2;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+	}
+	SECTION("a timeout, then a found on the retry: the found is kept")
+	{
+		f.timed_out = true;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_TIMEOUT);
+		f.timed_out = false;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(f.runs == 2);
+	}
+	SECTION("offline: fetched at most twice")
+	{
+		f.fetch_rc = DXR_GET_OFFLINE;
+		for (int i = 0; i < 4; i++) {
+			(void)dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r);
+			CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		}
+		CHECK(f.fetches == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK(f.runs == 0);
+	}
+	CHECK(dxr_probe_definitive(DXR_PROBE_FOUND));
+	CHECK(dxr_probe_definitive(DXR_PROBE_NONE));
+	for (auto o2 : {DXR_PROBE_NOT_RUN, DXR_PROBE_BUSY, DXR_PROBE_FAILED, DXR_PROBE_TIMEOUT, DXR_PROBE_BAD_OUTPUT,
+	                DXR_PROBE_UNAVAILABLE}) {
+		CHECK_FALSE(dxr_probe_definitive(o2));
+	}
+}
+
+TEST_CASE("probe: only the deciding verbs and detect run it; list only when asked", "[get][probe]")
+{
+	for (const char *v : {"plan", "ensure-for", "install", "detect"}) {
+		CHECK(dxr_probe_verb_allowed(v, false, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, true)); // --no-probe wins
+	}
+	for (const char *v : {"list", "outdated"}) {
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, false));
+		CHECK(dxr_probe_verb_allowed(v, true, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, true, true));
+	}
+	CHECK_FALSE(dxr_probe_verb_allowed(nullptr, true, false));
+
+	// What `list` without --probe answers on a machine only the probe would recognise:
+	// not detected, as before the kind existed (no env->probe, so the rule is skipped).
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	ProbeMachine m;
+	dxr_env with = m.env_with_probe();
+	char why[256] = "";
+	REQUIRE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &with, false, why, sizeof(why)));
+	REQUIRE(m.calls == 1);
+	dxr_env without = with;
+	without.probe = nullptr;
+	why[0] = '\0';
+	CHECK_FALSE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &without, false, why, sizeof(why)));
+	CHECK(m.calls == 1);
+}

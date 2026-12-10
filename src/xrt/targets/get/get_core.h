@@ -510,6 +510,57 @@ dxr_probe_evaluate(const struct dxr_catalog *c,
                    const struct dxr_probe_ops *ops,
                    struct dxr_probe_result *r);
 
+/*!
+ * Is @p outcome an answer about the hardware (FOUND or NONE), as opposed to a
+ * probe that could not tell (busy, failed, timeout, bad output, unavailable)?
+ */
+bool
+dxr_probe_definitive(enum dxr_probe_outcome outcome);
+
+#define DXR_PROBE_CACHE_SLOTS 4
+//! A probe that could not tell is run at most this many times per rule per invocation.
+#define DXR_PROBE_MAX_ATTEMPTS 2
+
+/*!
+ * The results of one invocation, by rule. A definitive answer is kept for the
+ * rest of the invocation; an indefinite one (busy, error, timeout, ...) is not
+ * trusted as an answer, so a later question runs the probe again, at most
+ * DXR_PROBE_MAX_ATTEMPTS times in all (a hung probe must not cost a run its
+ * timeout once per question). Nothing is kept on disk.
+ */
+struct dxr_probe_cache
+{
+	int n;
+	struct
+	{
+		const cJSON *rule; //!< the catalog's rule object (the catalog outlives the cache)
+		const char *item_id;
+		int attempts;
+		struct dxr_probe_result result; //!< the last result
+	} slot[DXR_PROBE_CACHE_SLOTS];
+};
+
+/*!
+ * @ref dxr_probe_evaluate through @p cache: returns the kept answer, or runs
+ * the probe. Returns true when the probe was run by this call.
+ */
+bool
+dxr_probe_cached(struct dxr_probe_cache *cache,
+                 const struct dxr_catalog *c,
+                 const cJSON *item,
+                 const cJSON *rule,
+                 const struct dxr_probe_ops *ops,
+                 struct dxr_probe_result *r);
+
+/*!
+ * May verb @p cmd run a probe? `--no-probe` never; `list` and `outdated` only
+ * with an explicit `--probe` (front ends call them often, and they decide
+ * nothing); the deciding verbs (`plan`, `ensure-for`, `install`) and
+ * `detect` by default.
+ */
+bool
+dxr_probe_verb_allowed(const char *cmd, bool explicit_probe, bool no_probe);
+
 //! The evidence line of a FOUND result: the product codes, serials and VID:PIDs it named.
 void
 dxr_probe_evidence(const struct dxr_probe_result *r, const char *note, bool high, char *why, size_t why_size);

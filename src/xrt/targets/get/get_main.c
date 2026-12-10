@@ -436,18 +436,11 @@ fetch_asset(const struct dxr_catalog *c,
 }
 
 /*
- * The `probe` detect rule: run at most once per rule per run, whatever asks
- * (`detect`, `list`, a plan's hardware pass), and never an install failure.
+ * The `probe` detect rule: only where a decision is made (a plan's hardware
+ * pass, `detect`; `list` / `outdated` only with --probe), a definitive answer
+ * at most once per rule per run, and never an install failure.
  */
-#define MAX_PROBES 4
-
-static struct
-{
-	const cJSON *rule; //!< the catalog's rule object (the catalog lives for the whole run)
-	const char *item_id;
-	struct dxr_probe_result result;
-} g_probes[MAX_PROBES];
-static int g_n_probes = 0;
+static struct dxr_probe_cache g_probes;
 //! The file probe_fetch verified, for probe_run.
 static dxr_pchar g_probe_path[DXR_PATH_MAX];
 
@@ -493,25 +486,14 @@ static void
 env_probe(void *u, const struct dxr_catalog *c, const cJSON *item, const cJSON *rule, struct dxr_probe_result *out)
 {
 	(void)u;
-	for (int i = 0; i < g_n_probes; i++) {
-		if (g_probes[i].rule == rule) {
-			*out = g_probes[i].result;
-			return;
-		}
-	}
 	const struct dxr_probe_ops ops = {
 	    .user = NULL,
 	    .native_arm64 = dxr_os_native_arm64(),
 	    .fetch = probe_fetch,
 	    .run = probe_run,
 	};
-	dxr_probe_evaluate(c, item, rule, &ops, out);
-	dxr_log("probe (%s): %s -- %s\n", dxr_item_id(item), dxr_probe_outcome_name(out->outcome), out->reason);
-	if (g_n_probes < MAX_PROBES) {
-		g_probes[g_n_probes].rule = rule;
-		g_probes[g_n_probes].item_id = dxr_item_id(item);
-		g_probes[g_n_probes].result = *out;
-		g_n_probes++;
+	if (dxr_probe_cached(&g_probes, c, item, rule, &ops, out)) {
+		dxr_log("probe (%s): %s -- %s\n", dxr_item_id(item), dxr_probe_outcome_name(out->outcome), out->reason);
 	}
 }
 
@@ -716,6 +698,8 @@ usage(void)
 	    "\n"
 	    "  --default            the catalog's recommended items plus high-confidence hardware matches\n"
 	    "  --no-probe           never download or start a catalog `probe` detect program\n"
+	    "  --probe              (list, outdated) run it as well; by default only plan, ensure-for,\n"
+	    "                       install and detect do\n"
 	    "  --no-runtime         (plan, ensure-for, install, list) never install or upgrade the runtime\n"
 	    "                       itself; an item that would need it is refused with exit 41\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
@@ -809,9 +793,9 @@ cmd_detect(const struct dxr_catalog *c, bool json)
 	}
 	// The probe: what it answered, or why it was not run.
 	cJSON *p = NULL;
-	if (g_n_probes > 0) {
-		p = dxr_probe_result_json(&g_probes[0].result);
-		cJSON_AddStringToObject(p, "item", g_probes[0].item_id);
+	if (g_probes.n > 0) {
+		p = dxr_probe_result_json(&g_probes.slot[0].result);
+		cJSON_AddStringToObject(p, "item", g_probes.slot[0].item_id);
 	} else {
 		p = cJSON_CreateObject();
 		cJSON_AddBoolToObject(p, "ran", false);
@@ -1096,7 +1080,7 @@ dxr_main(int argc, char **argv)
 	const char *ids[DXR_MAX_IDS];
 	int n_ids = 0;
 	bool json = false, yes = false, no_verify = false, no_start = false, installed_only = false;
-	bool use_default = false;
+	bool use_default = false, no_probe = false, want_probe = false;
 	struct dxr_plan_opts opts = {false};
 	// Before anything is read from it: no argument may hold a control character.
 	// An item id with a line feed in it would otherwise write a second line into
@@ -1151,7 +1135,9 @@ dxr_main(int argc, char **argv)
 				return DXR_GET_USAGE;
 			}
 		} else if (strcmp(a, "--no-probe") == 0) {
-			k_env.probe = NULL; // detect from the cheap rules only: start no program
+			no_probe = true; // detect from the cheap rules only: start no program
+		} else if (strcmp(a, "--probe") == 0) {
+			want_probe = true; // list / outdated: run the probe as well
 		} else if (strcmp(a, "--no-start-service") == 0) {
 			no_start = true;
 		} else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -1245,6 +1231,9 @@ dxr_main(int argc, char **argv)
 	bool is_known = false;
 	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		is_known = is_known || strcmp(cmd, known[i]) == 0;
+	}
+	if (!dxr_probe_verb_allowed(cmd, want_probe, no_probe)) {
+		k_env.probe = NULL; // the item is detected from its cheap rules only
 	}
 	const bool plan_verb = strcmp(cmd, "plan") == 0 || strcmp(cmd, "ensure-for") == 0;
 	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0;

@@ -55,6 +55,7 @@ Options for callers that are themselves installers:
 | `--assume-abi <class>=<major>` | with `--assume-runtime` | the assumed runtime implements that major of that class ABI. Repeatable |
 | `--default` | `plan`, `install` | stands in for the item: the catalog's recommended set plus hardware matches. § install --default |
 | `--no-probe` | any | never download or start a catalog `probe` detect program; detection uses the other rules only. § The probe rule |
+| `--probe` | `list`, `outdated` | run the `probe` detect program as well (they do not by default; `plan`, `ensure-for`, `install` and `detect` do). § The probe rule |
 
 `<item>` is a catalog id (`dxr-get list` shows them) or one of an item's `aliases`. The
 schema-1 names `runtime`, `leia_plugin` and `browser` keep working, with either schema.
@@ -689,21 +690,34 @@ and which an EDID rule cannot for a panel whose EDID is not in the table yet. Th
 generator adds one to the Leia display plug-in item (`leia-sr`) from the vendor's
 `probe-vX.Y.Z` releases; the rule shape is in `component-catalog.md` § The probe rule.
 
-**When it runs.** Never first, and at most once per invocation:
+**Which verbs run it.** Only the ones that decide something, plus `detect`:
+
+| Verb | Probe |
+|---|---|
+| `plan`, `ensure-for`, `install` (incl. `--default`: the bundle's path) | yes, in the hardware pass |
+| `detect` | yes |
+| `list`, `outdated` | **no**, unless `--probe` is given. Front ends (the Dashboard, the runtime installer's component listing) call `list` often and decide nothing from it, so a machine without the vendor's software would otherwise pay a download, a serial-port open and up to `timeout_s` on every refresh. Without `--probe` an item that only the probe would recognise is listed as not detected, exactly as before the kind existed |
+| any, with `--no-probe` | no (wins over `--probe`) |
+
+**When it runs.** Never first:
 
 1. The item's other rules are evaluated as before. If any matches at the confidence asked for
-   (a `high` question for `install --default`, an `ensure-for` hardware pass and the pre-tick
-   of `list`), the probe is not run. In particular a machine where the SR platform already
-   reports `NConnectedDevices >= 1` never runs it.
+   (a `high` question for `install --default` and an `ensure-for` hardware pass), the probe is
+   not run. In particular a machine where the SR platform already reports
+   `NConnectedDevices >= 1` never runs it.
 2. Otherwise the probe's asset for this machine is chosen: `windows-arm64` first when the
    machine's native architecture is ARM64 (the x64 engine runs emulated there and asks
    `IsWow64Process2`), then `windows-x64`; on Linux `linux-x86_64`. No asset for the machine:
    no match.
-3. Its result is kept for the rest of the run, whatever the result was. `plan`, `install
-   --default`, `ensure-for`, `list` and `detect` each ask at most once; the prerequisite
-   checks of an external requirement never run a probe.
-
-`--no-probe` (every verb) answers from the other rules only and starts no program.
+3. A **definitive** answer (`found` or `none`) is kept for the rest of the invocation, so the
+   probe runs once however many times the run asks. An answer that says nothing about the
+   hardware (`busy`, `failed`, `timeout`, `bad_output`, `unavailable`) is not trusted as one:
+   a later question in the same run tries again, at most twice per rule in all, after which
+   the last result stands (a hung probe costs a run at most two timeouts). Nothing is kept
+   on disk: a panel plugged in between two runs must be seen by the second, and a stored
+   result would need a trusted location and an invalidation rule for little gain, since only
+   a deciding run starts the probe. The prerequisite checks of an external requirement never
+   run a probe.
 
 **What it answers.** The probe prints one JSON object on stdout,
 `{"schema":1,"probe":"X.Y.Z","leia":true|false|null,"busy":bool,"devices":[{"vid","pid","port","serial","product_code","fw","identified"}]}`,
