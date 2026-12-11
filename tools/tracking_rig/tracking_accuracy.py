@@ -300,7 +300,19 @@ def chart(truth_samples, reported_samples, res, path, title="Tracking accuracy")
             sp.set_color("#30363d")
         ax.grid(True, color="#21262d", linewidth=0.8)
     hx = lambda s: 500.0 * (s.left[0] + s.right[0])  # head X in mm
-    ax1.plot([(s.t - t0) / 1e9 for s in truth_samples], [hx(s) for s in truth_samples], color="#58a6ff", lw=2, label="rig (truth)")
+
+    def gapped(ts, vs, gap_s=0.1):
+        """Break the line where there is no data, so a gap does not read as a straight move."""
+        ox, oy = [], []
+        for i, (t, v) in enumerate(zip(ts, vs)):
+            if i and t - ts[i - 1] > gap_s:
+                ox.append(float("nan"))
+                oy.append(float("nan"))
+            ox.append(t)
+            oy.append(v)
+        return ox, oy
+    ax1.plot(*gapped([(s.t - t0) / 1e9 for s in truth_samples], [hx(s) for s in truth_samples]), color="#58a6ff", lw=2,
+             label="rig (truth)")
     rt = [s for s in reported_samples if s.tracking]
     ax1.plot([(s.t - t0) / 1e9 for s in rt], [hx(s) for s in rt], ".", color="#f0883e", ms=3, label="tracker (reported)")
     lost = [s for s in reported_samples if not s.tracking]
@@ -318,7 +330,7 @@ def chart(truth_samples, reported_samples, res, path, title="Tracking accuracy")
         e = 0.5 * (_norm(_sub(r.left, g[1])) + _norm(_sub(r.right, g[2]))) * 1000.0
         xs.append((r.t - t0) / 1e9)
         ys.append(e)
-    ax2.plot(xs, ys, color="#f0883e", lw=1)
+    ax2.plot(*gapped(xs, ys), color="#f0883e", lw=1)
     b = res["error"]["both"]
     if b:
         ax2.axhline(b["p95_mm"], color="#d29922", ls="--", lw=1, label="p95 %.1f mm" % b["p95_mm"])
