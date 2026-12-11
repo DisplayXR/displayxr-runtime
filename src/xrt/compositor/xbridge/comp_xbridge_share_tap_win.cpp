@@ -281,9 +281,10 @@ cursor_locate(struct comp_xbridge_share_tap *t, HWND hwnd, HCURSOR *cursor, POIN
 	if (pt->x < 0 || pt->y < 0 || pt->x >= client->cx || pt->y >= client->cy) {
 		return false;
 	}
-	// The monitor's, not the window's: an unaware window reports 96 at any scale.
+	// The pointer's monitor, not the window's DPI: an unaware window reports 96 at
+	// any scale, and a window can span monitors.
 	UINT dpi_x = 0, dpi_y = 0;
-	const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+	const HMONITOR mon = MonitorFromPoint(ci.ptScreenPos, MONITOR_DEFAULTTONEAREST);
 	*scale =
 	    SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)) && dpi_y != 0 ? dpi_y / 96.0f : 1.0f;
 	*cursor = ci.hCursor;
