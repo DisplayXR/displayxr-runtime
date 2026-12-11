@@ -1744,6 +1744,19 @@ uint32_t
 comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc);
 
 /*!
+ * XR_DXR_weave v21 (XrWeaveSubmitPresentFeedbackDXR): when earlier woven frames
+ * of this present-owner session reached the screen. The service pairs each
+ * report with the weave start it recorded for that fenceValue and from then on
+ * hands the display processor the forward horizon of every weave
+ * (set_predicted_scanout). Present times are nanoseconds on the runtime's
+ * monotonic clock (QueryPerformanceCounter scaled to ns), which is what DXGI's
+ * frame statistics report. No report, or none for a second: horizon unknown.
+ * Ignored with DXR_WEAVE_PRESENT_FEEDBACK=0.
+ */
+void
+comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
+
+/*!
  * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): stage the weave-rect cursor
  * request for the NEXT @ref comp_d3d11_service_weave_submit of @p xc. Per
  * submit, like the lift rects: the submit consumes it; a submit without one
