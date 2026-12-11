@@ -582,6 +582,8 @@ struct comp_hub_d3d11
 	struct comp_xbridge_share_tap *share_tap;
 	bool share_tap_begun;
 	uint32_t share_tap_declined; //!< enum xrt_app_share_availability, set by the producer
+	//! ADR-061: the DP was asked to keep tracking because a share is fed; re-sent to a swapped-in DP. Under dp_mutex.
+	bool keep_tracking;
 	/*! @} */
 
 	uint64_t composites, composite_bails;
@@ -1459,6 +1461,9 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 		xrt_display_processor_d3d11_set_shared_texture_present(dp, false);
 		if (s->eye_tracking_mode_set) {
 			xrt_display_processor_d3d11_set_eye_tracking_mode(dp, s->eye_tracking_mode);
+		}
+		if (s->keep_tracking) {
+			xrt_display_processor_d3d11_set_keep_tracking(dp, true);
 		}
 		if (s->atlas_encoding_set) {
 			xrt_display_processor_d3d11_set_atlas_encoding(dp, s->atlas_encoding);
@@ -3707,6 +3712,17 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 			tf.keyed_mutex = handoff->keyed_mutex;
 		}
 		xbridge_share_tap_commit(s->share_tap, &tf);
+		// ADR-061: a covered or background window's viewer tracking may rest,
+		// which collapses the eye pair and flattens what the share sends.
+		const bool sharing = xbridge_share_tap_active(s->share_tap);
+		if (sharing != s->keep_tracking) {
+			os_mutex_lock(&s->dp_mutex);
+			s->keep_tracking = sharing;
+			xrt_display_processor_d3d11_set_keep_tracking(s->dp, sharing);
+			os_mutex_unlock(&s->dp_mutex);
+			U_LOG_W("D3D11 hub: share %s - viewer tracking %s (ADR-061)", sharing ? "started" : "stopped",
+			        sharing ? "kept on while the window is covered" : "back to the vendor's rule");
+		}
 	}
 
 	/*
