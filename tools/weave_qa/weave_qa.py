@@ -647,21 +647,24 @@ def finish_context(report, ctx):
 def preflight_mode(a, sim_video):
     """full | quick | off: full before a single run or a series' first; quick (camera + SR) before
     the others; off with --no-preflight, --sim or --replay (no camera to check)."""
-    if sim_video or getattr(a, "no_preflight", False):
+    if sim_video or getattr(a, "replay", None) or getattr(a, "no_preflight", False):
         return "off"
     return getattr(a, "preflight", None) or "full"
 
 
 def gate_on(a, sim_video):
+    """The start gate waits for a camera being placed: a recording (--replay) or a simulated camera
+    already starts where it starts, so auto is off for both."""
     g = getattr(a, "start_gate", "auto") or "auto"
-    return g == "on" or (g == "auto" and not sim_video)
+    return g == "on" or (g == "auto" and not sim_video and not getattr(a, "replay", None))
 
 
 def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_label, target_env, sim_video):
     mode = preflight_mode(a, sim_video)
     if mode != "off":
         pf = preflight.require(None if getattr(a, "replay", None) else a.camera, capture.find_ffmpeg(a.ffmpeg),
-                               quick=(mode == "quick"), log=log)
+                               quick=(mode == "quick"), log=log,
+                               cli=preflight.find_cli(getattr(a, "runtime_json", None)))
         report["preflight"] = pf
         if pf.get("panel"):
             report["context"]["screen"] = pf["panel"]
@@ -702,7 +705,7 @@ def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_la
                 log(f"waiting for the camera: {a.target_cm:g} cm from the screen, at its centre, reading 3D for "
                     f"{gate.HOLD_S:g} s (up to {a.place_timeout:g} s); then {a.live:g} s are recorded")
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
-                   live.camera_frames(a.camera, a.ffmpeg, a.live + (a.place_timeout + 10 if gate else 0)))
+                   live.CameraFrames(a.camera, a.ffmpeg, a.live + (a.place_timeout + 10 if gate else 0)))
             lg = live.guide.make_guide(a, a.max_crosstalk)
             if lg is not None and gate is not None:
                 lg.begin_positioning()
@@ -918,7 +921,8 @@ def pick_runner(a):
     """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
     if getattr(a, "check", False):
         def check(a):
-            ok, _, _ = preflight.checks(None if a.replay else a.camera, capture.find_ffmpeg(a.ffmpeg))
+            ok, _, _ = preflight.checks(None if a.replay else a.camera, capture.find_ffmpeg(a.ffmpeg),
+                                        cli=preflight.find_cli(getattr(a, "runtime_json", None)))
             print("READY" if ok else "NOT READY")
             if not ok:
                 raise SystemExit(2)

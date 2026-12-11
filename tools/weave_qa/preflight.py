@@ -104,7 +104,14 @@ def check_camera(camera, ffmpeg, seconds=CAMERA_TEST_S, runner=_run, lister=list
 
 
 # ------------------------------------------------------------------ SR and the runtime
-def find_cli():
+def find_cli(runtime_json=None):
+    """displayxr-cli: the one beside --runtime-json when a dev runtime is named (the installed one
+    can be older and read NOT READY on a dev box), else the installed one."""
+    if runtime_json:
+        for n in ("displayxr-cli.exe", "displayxr-cli"):
+            c = os.path.join(os.path.dirname(os.path.abspath(runtime_json)), n)
+            if os.path.isfile(c):
+                return c
     for c in (shutil.which("displayxr-cli"), shutil.which("displayxr-cli.exe"), CLI_DEFAULT):
         if c and os.path.isfile(c):
             return c
@@ -233,10 +240,10 @@ KIND_OF = {"stereo camera streams": "camera", "SR and the runtime answer": "sr",
            "the 3D panel is the main display": "screen"}
 
 
-def require(camera, ffmpeg, quick=False, log=print):
+def require(camera, ffmpeg, quick=False, log=print, cli=None):
     """checks(); raises CannotRun on the first failure. -> {"checks": [...], **extra}"""
     log("pre-flight" + (" (camera, SR)" if quick else "") + ":")
-    ok, res, extra = checks(camera, ffmpeg, quick=quick, log=log)
+    ok, res, extra = checks(camera, ffmpeg, cli=cli, quick=quick, log=log)
     if not ok:
         bad = next(r for r in res if r["ok"] is False)
         raise CannotRun(KIND_OF.get(bad["name"], "check"), f"pre-flight: {bad['name']}: {bad['detail']}", bad["fix"])
@@ -253,16 +260,22 @@ class StartGate:
     reading 3D in both lenses, for HOLD_S without a break (the tracker settles on the lenses in the
     first second: run 152318 had swapped windows in its first 2 s).
 
-    Stops: no screen for NO_SCREEN_S from the start; the screen seen but the weave 2D for NO_3D_S;
+    A weave that is wrong, not unreadable, starts the recording too, so the sweep fails it (exit 1):
+    swapped eyes in place for SWAPPED_S, or 2D for NO_3D_S while the SR tracker's camera is fine.
+
+    Stops: no screen for NO_SCREEN_S from the start; 2D for NO_3D_S with the SR tracker's camera down;
     a reflection on the black row in REFLECT_SHARE of the last second's lens frames for GLARE_S
     (unless reflections are corrected: --mask-reflections); unreadable as too dark for DARK_S;
     nothing of these but never in place within timeout_s."""
     HOLD_S, NO_SCREEN_S, NO_3D_S, GLARE_S, DARK_S = 2.0, 8.0, 15.0, 3.0, 6.0
+    SWAPPED_S = 6.0                # swapped in place this long is not the tracker settling
     REFLECT_SHARE = 0.40           # sweep.REFLECT_WARN
     POS_HEIGHT_MM, POS_SIDE_MM = 60.0, 50.0    # = guide.Guide's position pass
 
-    def __init__(self, target_mm, tol_mm=50.0, timeout_s=60.0, levels="dim", glare_ok=False):
+    def __init__(self, target_mm, tol_mm=50.0, timeout_s=60.0, levels="dim", glare_ok=False, tracker_check=None):
         self.target, self.tol, self.timeout, self.levels, self.glare_ok = target_mm, tol_mm, timeout_s, levels, glare_ok
+        # -> None when the SR tracker's camera is fine, else what is wrong (default: check_tracker)
+        self.tracker_check = tracker_check or _tracker_problem
         self.t0 = None
         self.since = {}                # condition -> time it began (continuously)
         self.seen_screen = False
@@ -305,8 +318,15 @@ class StartGate:
                             "can wash the panel out so the camera cannot find it: close the blind. (If the app "
                             "is stuck connecting, SR may be hung: weave_qa.py --check)")
         if self._hold("flat", state == "flat", t) >= self.NO_3D_S:
-            raise CannotRun("no3d", f"the weave stayed 2D for {self.NO_3D_S:g} s: the tracker is not following "
-                            "the camera's lenses", "check the tracker switch and the SR tracker (weave_qa.py --check)")
+            # 2D for this long is a weave failure (a runtime or plug-in regression that keeps the panel
+            # 2D must count as one), unless the SR tracker's own camera is down: then it cannot run.
+            bad = self.tracker_check()
+            if bad:
+                raise CannotRun("no3d", f"the weave stayed 2D for {self.NO_3D_S:g} s and {bad}",
+                                "check the tracker switch and the SR tracker (weave_qa.py --check)")
+            self.go_t = t
+            self.reason = f"the weave stayed 2D for {self.NO_3D_S:g} s: recorded, so the sweep judges it"
+            return "go"
         if not self.glare_ok and self._hold("glare", screen and reflection >= self.REFLECT_SHARE, t) >= self.GLARE_S:
             raise CannotRun("glare", f"room light reflects on the screen ({100 * reflection:.0f} % of lens frames): "
                             "crosstalk would read wrong", "close the blind or switch the light off "
@@ -320,6 +340,13 @@ class StartGate:
         if self._hold("good", good, t) >= self.HOLD_S:
             self.go_t = t
             self.reason = "in place"
+            return "go"
+        # Swapped eyes that last past the tracker's settling (seconds, not one) are the weave's answer:
+        # recorded so the sweep fails it ("eyes swapped", exit 1), not timed out as could-not-run.
+        swapped = state == "swapped" and self.in_place(cam) and not glare
+        if self._hold("swapped", swapped, t) >= self.SWAPPED_S:
+            self.go_t = t
+            self.reason = f"eyes swapped for {self.SWAPPED_S:g} s in place: recorded, so the sweep judges it"
             return "go"
         if el >= self.timeout:
             raise CannotRun("place", f"the camera did not reach a readable spot in {self.timeout:g} s "
@@ -337,6 +364,15 @@ class StartGate:
         return {"waited_s": None if self.go_t is None else round(self.go_t - (self.t0 or 0), 2),
                 "reflection_max": round(self.reflect_max, 2), "target_mm": self.target, "tol_mm": self.tol,
                 "trace": self.trace[-1200:]}
+
+
+def _tracker_problem():
+    """None when the SR tracker's own camera delivers (check_tracker), else what is wrong."""
+    try:
+        c = check_tracker()
+    except Exception:  # noqa: BLE001  a check that cannot run is no evidence either way
+        return None
+    return None if c.get("ok") else f"the SR tracker's camera is down ({c.get('detail') or 'see --check'})"
 
 
 def main(argv=None):

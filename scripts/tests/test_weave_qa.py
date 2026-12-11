@@ -2258,10 +2258,37 @@ class StartGate(unittest.TestCase):
         self.assertEqual(e.kind, "noscreen")
         self.assertIn("--check", e.fix)
 
-    def test_a_weave_that_stays_2d_stops(self):
+    def test_a_weave_that_stays_2d_is_recorded_unless_the_tracker_camera_is_down(self):
+        # review on #2988: a 2D weave is a weave failure (exit 1), not could-not-run, unless SR's
+        # tracker camera is down
         import preflight
-        e = self._stops(preflight.StartGate(450.0), [(20, "flat", (0.0, 0.0, 450.0), 0, None)])
+        here = (0.0, 0.0, 450.0)
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        t = self._feed(g, [(20, "flat", here, 0, None)])
+        self.assertAlmostEqual(t, preflight.StartGate.NO_3D_S, delta=0.15)
+        self.assertIn("2D", g.reason)
+        e = self._stops(preflight.StartGate(450.0, tracker_check=lambda: "the SR tracker's camera is down (x)"),
+                        [(20, "flat", here, 0, None)])
         self.assertEqual(e.kind, "no3d")
+        self.assertIn("tracker", e.reason)
+
+    def test_swapped_eyes_in_place_are_recorded_not_timed_out(self):
+        # review on #2988: a swapped weave must reach the sweep, which fails it (exit 1)
+        import preflight
+        here = (0.0, 0.0, 450.0)
+        g = preflight.StartGate(450.0, timeout_s=60, tracker_check=lambda: None)
+        t = self._feed(g, [(1.5, "swapped", here, 0, None), (0.5, "ok", here, 0, None), (20, "swapped", here, 0, None)])
+        self.assertAlmostEqual(t, 2.0 + preflight.StartGate.SWAPPED_S, delta=0.15)   # settling swaps don't count
+        self.assertIn("swapped", g.reason)
+        # a short swap while the tracker settles, then 3D: the normal start, after HOLD_S of 3D
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        t = self._feed(g, [(1.0, "swapped", here, 0, None), (5, "ok", here, 0, None)])
+        self.assertAlmostEqual(t, 1.0 + preflight.StartGate.HOLD_S, delta=0.15)
+        self.assertEqual(g.reason, "in place")
+        # swapped but not in place is still not a start
+        e = self._stops(preflight.StartGate(450.0, timeout_s=10, tracker_check=lambda: None),
+                        [(20, "swapped", (0.0, 0.0, 700.0), 0, None)])
+        self.assertEqual(e.kind, "place")
 
     def test_glare_stops_unless_reflections_are_corrected(self):
         import preflight
@@ -2287,6 +2314,60 @@ class StartGate(unittest.TestCase):
         e = self._stops(preflight.StartGate(450.0, timeout_s=10), [(20, "ok", (0.0, 0.0, 340.0), 0, None)])
         self.assertEqual(e.kind, "place")
         self.assertIn("34 cm", e.reason)
+
+
+class DevCli(unittest.TestCase):
+    """Review on #2988: pre-flight asks the dev runtime's own displayxr-cli when --runtime-json names one."""
+
+    def test_the_cli_beside_the_runtime_json_wins(self):
+        import preflight
+        with tempfile.TemporaryDirectory() as d:
+            rj = os.path.join(d, "DisplayXR_win64.json")
+            open(rj, "w").close()
+            self.assertNotEqual(preflight.find_cli(rj), os.path.join(d, "displayxr-cli.exe"))   # none there yet
+            open(os.path.join(d, "displayxr-cli.exe"), "w").close()
+            self.assertEqual(preflight.find_cli(rj), os.path.join(d, "displayxr-cli.exe"))
+
+
+class CameraKill(unittest.TestCase):
+    """Review on #2988: a gate stop kills ffmpeg at once, even when the camera has stopped sending."""
+
+    def test_kill_ends_a_silent_ffmpeg_without_an_error(self):
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("live.py needs numpy")
+        try:
+            import live
+        except Exception as e:  # noqa: BLE001  no GPU stack
+            self.skipTest(f"live.py does not import here: {e}")
+        import subprocess
+        from unittest import mock
+        silent = [sys.executable, "-c", "import time; time.sleep(120)"]       # a camera that sends nothing
+        real = subprocess.Popen
+        with mock.patch.object(live.capture, "find_ffmpeg", lambda _f: "ffmpeg"), \
+                mock.patch.object(live.capture, "camera_input", lambda c, s: []), \
+                mock.patch.object(live.subprocess, "Popen", lambda cmd, **kw: real(silent, **kw)):
+            src = live.CameraFrames("cam", None, 120)
+            got = {}
+
+            def read():
+                try:
+                    got["frames"] = list(src)
+                except BaseException as e:  # noqa: BLE001
+                    got["error"] = e
+            th = threading.Thread(target=read, daemon=True)
+            th.start()
+            t0 = time.time()
+            while src.proc is None and time.time() - t0 < 10:
+                time.sleep(0.05)
+            self.assertIsNotNone(src.proc)
+            t1 = time.time()
+            src.kill()
+            th.join(10)
+            self.assertFalse(th.is_alive(), "the reader still waits on ffmpeg")
+            self.assertLess(time.time() - t1, 5)
+            self.assertIsNotNone(src.proc.poll())
+            self.assertEqual(got, {"frames": []})       # a kill is not a camera failure
 
 
 class LiveKeepFrom(unittest.TestCase):
@@ -2379,6 +2460,11 @@ class CannotRunStopsTheSeries(unittest.TestCase):
         self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="auto"), None))
         self.assertFalse(weave_qa.gate_on(types.SimpleNamespace(start_gate="auto"), "sim.mp4"))
         self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="on"), "sim.mp4"))
+        # review on #2988: a replay has no camera being placed and no panel to check
+        rp = types.SimpleNamespace(start_gate="auto", replay="C:/runs/r1/live")
+        self.assertFalse(weave_qa.gate_on(rp, None))
+        self.assertEqual(weave_qa.preflight_mode(rp, None), "off")
+        self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="on", replay="x"), None))
         a = weave_qa.parse_args(["--live", "30", "--panel-id", "DS1", "--note", "blind closed"])
         self.assertEqual((a.panel_id, a.note, a.start_gate, a.place_timeout), ("DS1", "blind closed", "auto", 60.0))
 
