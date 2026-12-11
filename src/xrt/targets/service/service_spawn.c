@@ -173,3 +173,91 @@ service_spawn_file_exists(const char *path)
 }
 
 #endif
+
+
+/*
+ *
+ * The per-user log directory (both platforms).
+ *
+ */
+
+#if defined(XRT_OS_WINDOWS)
+
+bool
+service_spawn_user_log_path(const char *file_name, char *buf, size_t buf_size)
+{
+	if (file_name == NULL || buf == NULL || buf_size == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+	wchar_t dir[MAX_PATH + 16];
+	const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+	if (len == 0 || len >= MAX_PATH) {
+		return false;
+	}
+	wcscat_s(dir, sizeof(dir) / sizeof(dir[0]), L"\\DisplayXR");
+	if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+		return false;
+	}
+	char dir8[MAX_PATH * 3 + 32];
+	if (WideCharToMultiByte(CP_UTF8, 0, dir, -1, dir8, (int)sizeof(dir8), NULL, NULL) <= 0) {
+		return false;
+	}
+	const int n = snprintf(buf, buf_size, "%s\\%s", dir8, file_name);
+	if (n <= 0 || (size_t)n >= buf_size) {
+		buf[0] = '\0';
+		return false;
+	}
+	return true;
+}
+
+#elif !defined(XRT_OS_ANDROID)
+
+#include <errno.h>
+#include <stdlib.h>
+
+bool
+service_spawn_user_log_path(const char *file_name, char *buf, size_t buf_size)
+{
+	if (file_name == NULL || buf == NULL || buf_size == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+	char dir[900] = {0};
+	const char *home = getenv("HOME");
+#if defined(XRT_OS_MACOS)
+	if (home != NULL && home[0] == '/') {
+		(void)snprintf(dir, sizeof(dir), "%s/Library/Logs/DisplayXR", home);
+	}
+#else
+	const char *xdg = getenv("XDG_STATE_HOME");
+	if (xdg != NULL && xdg[0] == '/') {
+		(void)snprintf(dir, sizeof(dir), "%s/displayxr", xdg);
+	} else if (home != NULL && home[0] == '/') {
+		(void)snprintf(dir, sizeof(dir), "%s/.local/state/displayxr", home);
+	}
+#endif
+	// No shared /tmp fallback: a fixed name there is another user's to pre-create.
+	if (dir[0] == '\0') {
+		return false;
+	}
+	// mkdir -p, owner-only for what is created.
+	for (char *p = dir + 1; *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(dir, 0700);
+			*p = '/';
+		}
+	}
+	if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+		return false;
+	}
+	const int n = snprintf(buf, buf_size, "%s/%s", dir, file_name);
+	if (n <= 0 || (size_t)n >= buf_size) {
+		buf[0] = '\0';
+		return false;
+	}
+	return true;
+}
+
+#endif

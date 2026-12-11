@@ -145,7 +145,7 @@ find_package(cJSON MODULE)
 include(FetchContent)
 FetchContent_Declare(displayxr_mcp
     GIT_REPOSITORY https://github.com/DisplayXR/displayxr-mcp.git
-    GIT_TAG v0.5.6)
+    GIT_TAG v0.5.8)
 # Build the stdio↔socket adapter alongside the lib so the Phase A test
 # scripts under tests/mcp/ can find a binary at a known path during dev
 # (build/_deps/displayxr_mcp-build/displayxr-mcp). Production
@@ -276,6 +276,34 @@ option_with_deps(XRT_HAVE_WIL "Use WIL for Windows-specific functionality" DEPEN
 option_with_deps(XRT_HAVE_WINRT "Use WinRT APIs for some Windows-specific functionality" DEPENDS WINDOWSAPP_LIBRARY)
 
 option_with_deps(XRT_HAVE_VULKAN "Enable Vulkan Graphics API support (also needed for compositor)" DEPENDS VULKAN_FOUND)
+
+# struct vk_bundle (vk_helpers.h) gains an encode_queue field when the Vulkan
+# headers define VK_KHR_video_encode_queue (1.3.274+). A desktop-Linux display
+# plug-in that shares vk_bundle but is built against older headers (the 22.04
+# packaged ones) disagrees on every field after it. Warn rather than fail: the
+# 24.04/26.04 and Newest builds use newer headers on purpose.
+if(XRT_HAVE_VULKAN AND XRT_HAVE_LINUX AND NOT ANDROID)
+	include(CheckCSourceCompiles)
+	set(CMAKE_REQUIRED_INCLUDES ${Vulkan_INCLUDE_DIR})
+	check_c_source_compiles(
+		"#include <vulkan/vulkan_core.h>
+#ifdef VK_KHR_video_encode_queue
+#error vk_bundle has encode_queue
+#endif
+int main(void) { return 0; }"
+		XRT_VK_BUNDLE_WITHOUT_ENCODE_QUEUE
+		)
+	unset(CMAKE_REQUIRED_INCLUDES)
+	if(NOT XRT_VK_BUNDLE_WITHOUT_ENCODE_QUEUE)
+		message(
+			WARNING
+				"These Vulkan headers define VK_KHR_video_encode_queue, so struct vk_bundle "
+				"carries encode_queue. A display plug-in built against older headers "
+				"(Ubuntu 22.04's packaged ones) disagrees on the vk_bundle layout; build the "
+				"plug-in against the same headers as the runtime."
+			)
+	endif()
+endif()
 option_with_deps(XRT_HAVE_METAL "Enable Metal Graphics API support" DEPENDS APPLE)
 option_with_deps(XRT_HAVE_D3D11 "Enable Direct3D 11 Graphics API support" DEPENDS D3D11_LIBRARY XRT_HAVE_VULKAN XRT_HAVE_DXGI XRT_HAVE_WIL)
 option_with_deps(XRT_HAVE_D3D12 "Enable Direct3D 12 Graphics API support" DEPENDS D3D12_LIBRARY XRT_HAVE_D3D11 XRT_HAVE_VULKAN XRT_HAVE_DXGI XRT_HAVE_WIL)

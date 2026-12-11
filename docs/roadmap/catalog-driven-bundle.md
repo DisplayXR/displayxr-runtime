@@ -63,7 +63,9 @@ so neither the marker nor half a word lands on a third line that the box does no
 - The description box says why an item is ticked, and names an external prerequisite that was
   not found and that DisplayXR does not install (for example the NeurD runtime for the Leia
   conversion provider). A prerequisite that carries its own installer in the catalog is
-  installed by `dxr-get` before the item, and its size is in the row's download size.
+  installed by `dxr-get` before the item, and its size is in the row's download size. One
+  that is present in an edition the catalog replaces (`action: "update"`, ADR-064 §6
+  Amendment 1) is named too: "<name> will be updated to the commercial build."
 
 ### No connection
 
@@ -144,6 +146,7 @@ What the page takes from each `list` row, unchanged:
 | `installed` (a version) | already installed ⇒ ticked: with `state` `outdated` / `rebuilt` the row is pre-ticked; at the catalog version it is shown ticked and greyed |
 | `download` | the size on the row and in the total: what `install <id>` would still fetch, prerequisite installers included, the download cache deducted. `0` reads "already downloaded" |
 | `prerequisites[]` with `met: false` and no installer of its own | named in the description box as needed and not found |
+| `prerequisites[]` with `action: "update"` | named in the description box: "<name> will be updated to the commercial build." |
 | `summary`, `aliases` | the description, and the names `/COMPONENTS=` accepts |
 
 `--assume-runtime` is what makes the answers right before anything is installed: `dxr-get`
@@ -273,15 +276,23 @@ installer:
 ## 2. The bundle (`displayxr-installer`)
 
 Today `DisplayXRBundle-*.exe` embeds every child installer and runs them in order: runtime,
-shell, MCP tools, Leia SR plug-in, open conversion provider, five demos
-(`installer/windows/DisplayXRBundleInstaller.nsi`, `scripts/build-bundle.bat`).
+shell, MCP tools, Leia SR plug-in, open conversion provider, three demos
+(`installer/windows/DisplayXRBundleInstaller.nsi`, `scripts/build-bundle.bat`). The other two
+demos, DXR Avatar and DXR EarthView, are offered unticked and are **not embedded**: ticking one
+makes the bundle run the installed runtime's `dxr-get install <id> --yes --no-runtime
+--no-start-service` after the runtime child, so the download, its hash and Authenticode checks
+and the silent install are `dxr-get`'s, as for every other catalog item (one engine, no second
+downloader in the bundle). Without a connection the bundle says so, records the demo as not
+installed, and finishes. An Avatar or EarthView that is already installed shows ticked and is
+brought to the catalog's version the same way; unticking it removes it, as before.
 
 ### Already needed, independent of the rest
 
 `scripts/check_bundle_coverage.ps1` fails on any `versions.json` key that is neither chained nor
-listed in `$IntentionallyUnbundled`. The first release of the Leia conversion provider or of the
-Ultraleap provider adds a key (`leia_conversion`, `ultraleap`) and the mirror carries it there
-in the same run, so **both names must be in `$IntentionallyUnbundled` before either release**.
+listed in `$IntentionallyUnbundled`. The first release of the Leia conversion provider, of the
+Ultraleap provider or of the open tracking provider adds a key (`leia_conversion`, `ultraleap`,
+`tracking_open`) and the mirror carries it there in the same run, so **each name must be in
+`$IntentionallyUnbundled` before that release**.
 Prepared on the branch `feat/catalog-driven-bundle` of that repository.
 
 ### Two outputs from one script
@@ -291,9 +302,14 @@ Prepared on the branch `feat/catalog-driven-bundle` of that repository.
 | `DisplayXRBundle-<v>.exe` (default) | the runtime installer, the shell, MCP tools, the demos | needed for the catalog components; without it they are skipped and reported |
 | `DisplayXRBundle-<v>-offline.exe` | everything the bundle embeds today, plus the providers a deployment asks for | none |
 
-The demos stay embedded in both for now: they are first-party, not vendor providers, and
-they are not in the catalog. The shell is described in schema 2 (section 4); whether the
-online bundle keeps embedding it is one of the open decisions listed there.
+All five demos are catalog items (schema 2, class `app`: `splat-viewer`, `model-viewer`,
+`media-player`, `avatar`, `earthview`; each is also reachable by its `versions.json` field
+name). That is what lets the Dashboard's Apps group, `displayxr-cli catalog install` and the
+runtime installer's component page offer them, and what the bundle's download-on-tick uses
+for Avatar and EarthView. Splat Viewer, Model Viewer and Media Player stay embedded in both
+outputs and ticked; the offline output keeps embedding Avatar and EarthView, unticked. The
+shell is described in schema 2 (section 4); whether the online bundle keeps embedding it is
+one of the open decisions listed there.
 
 ### Change list
 
@@ -303,7 +319,7 @@ online bundle keeps embedding it is one of the open decisions listed there.
    their `/D` defines are not passed to `makensis`; `/DBUNDLE_ONLINE` is.
 2. `--offline` keeps today's behaviour and the output name gains `-offline`.
 3. `--offline-with <field,...>` embeds further pinned components (`leia_conversion`,
-   `ultraleap`) for a deployment that needs them; each must have a pin and a release.
+   `ultraleap`, `tracking_open`) for a deployment that needs them; each must have a pin and a release.
 
 `installer/windows/DisplayXRBundleInstaller.nsi`
 

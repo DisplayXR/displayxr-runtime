@@ -43,6 +43,13 @@ else()
 		# shm_open lives in librt on glibc < 2.34 (Ubuntu 22.04 is 2.35, but
 		# keep the floor explicit for older toolchains).
 		target_link_libraries(conv_host_core PUBLIC rt xrt-pthreads)
+		# The POSIX GPU lane (conv_host_vk.h): output buffers on the service's
+		# Vulkan device, exported as OPAQUE_FD.
+		if(TARGET Vulkan::Vulkan)
+			target_sources(conv_host_core PRIVATE conv_host_vk.c conv_host_vk.h)
+			target_link_libraries(conv_host_core PUBLIC Vulkan::Vulkan)
+			target_compile_definitions(conv_host_core PUBLIC CONV_HOST_HAVE_VK)
+		endif()
 	endif()
 endif()
 

@@ -98,15 +98,91 @@ struct u_stereo_camera_decimator
 	int64_t period_ns; //!< 0 = pass everything
 	int64_t next_due_ns;
 	bool started;
+	int64_t last_t_ns;      //!< the previous source frame's stamp (0 = none yet)
+	int64_t last_accept_ns; //!< the last delivered frame's stamp
+	int64_t src_period_ns;  //!< the source's frame period: the median of the last steps (0 = not yet)
+	int64_t steps_ns[9];    //!< the last steps between source frames
+	uint32_t n_steps;       //!< steps seen (the ring holds the newest 9)
 };
 
-//! @p max_rate <= 0 or >= @p source_rate = pass everything.
+/*!
+ * @p max_rate <= 0 or >= @p source_rate = pass everything.
+ *
+ * Two rules, chosen per frame from the source period the stamps show (seeded
+ * by @p source_rate, 0 = unknown):
+ *
+ * - The source runs at (nearly, within 5 %) a whole multiple n >= 2 of the
+ *   asked rate (59 fps into 30, 60 into 30, 30 into 15): every n-th frame,
+ *   counted from the last delivered one. A due time on the consumer's own
+ *   grid would beat against the source instead: 59 fps into 30 gave 34 ms
+ *   steps with a 17 ms step every ~0.8 s and 51 ms ones around it, which a
+ *   moving picture shows as jerks. When the frame it wanted never arrived
+ *   (the camera thread skipped it), the next one is taken.
+ * - Otherwise (30 into 20): the due-time grid, with a tenth of a period of
+ *   slack for jitter.
+ *
+ * Neither interpolates, and neither bursts after a pause.
+ */
 void
 u_stereo_camera_decimator_init(struct u_stereo_camera_decimator *d, float max_rate, float source_rate);
 
 //! Should the frame stamped @p t_ns be delivered?
 bool
 u_stereo_camera_decimator_accept(struct u_stereo_camera_decimator *d, int64_t t_ns);
+
+/*!
+ * Would @ref u_stereo_camera_decimator_accept return true for @p t_ns right
+ * now? Changes nothing (it runs accept on a copy, so the answer is accept's
+ * by construction): the camera thread asks it BEFORE rectifying a frame (is
+ * any RECTIFIED stream due?), and the accept that follows, on the same state
+ * and timestamp, returns the same answer.
+ */
+bool
+u_stereo_camera_decimator_would_accept(const struct u_stereo_camera_decimator *d, int64_t t_ns);
+
+
+/*
+ *
+ * Rectify plan: should a source frame be rectified at all, and may it be
+ * rectified straight into one stream's ring slot? Pure decision, so the
+ * camera thread's gate is unit-tested (tests_stereo_camera).
+ *
+ */
+
+//! One started RECTIFIED stream of the camera, as the plan sees it.
+struct u_stereo_camera_rectify_want
+{
+	bool due;        //!< it will take THIS frame (visible, servable, its decimator would accept)
+	uint32_t format; //!< the stream's format (xrt_stereo_camera_format values)
+	uint32_t width;  //!< the stream's SBS width
+	uint32_t height; //!< the stream's height
+};
+
+struct u_stereo_camera_rectify_plan
+{
+	bool rectify;       //!< run the rectifier on this frame for the streams
+	uint32_t due_count; //!< wants with @ref u_stereo_camera_rectify_want::due
+	int32_t direct;     //!< the want to rectify straight into, -1 = none (rectify into the scratch buffer)
+};
+
+/*!
+ * @p gate false = today's rule: rectify whenever any RECTIFIED stream is
+ * started. @p gate true: only when at least one is due on this frame.
+ * @p direct: when exactly one want is due and its format and size equal the
+ * rectifier's output (@p src_format, @p src_width x @p src_height: the
+ * rectifier keeps the source's format and size), the plan names it, so its
+ * ring slot can be the rectifier's destination and the per-stream copy goes.
+ * Several due wants, a scaled stream or another format keep the copy.
+ */
+void
+u_stereo_camera_rectify_plan_make(const struct u_stereo_camera_rectify_want *wants,
+                                  uint32_t count,
+                                  uint32_t src_format,
+                                  uint32_t src_width,
+                                  uint32_t src_height,
+                                  bool gate,
+                                  bool direct,
+                                  struct u_stereo_camera_rectify_plan *out);
 
 
 /*
@@ -182,6 +258,108 @@ u_stereo_camera_convert(uint32_t src_format,
                         const struct u_stereo_camera_planes *dst_layout,
                         uint32_t width,
                         uint32_t height);
+
+
+/*
+ *
+ * Resampling (spec v8 modes: a smaller stream is served from a larger source
+ * mode; also the UVC source's split).
+ *
+ */
+
+//! One 8-bit channel of a plane region: samples at base + y * pitch + x * step.
+struct u_stereo_camera_chan
+{
+	const uint8_t *base;
+	uint32_t pitch;
+	uint32_t step;
+	uint32_t w, h;
+};
+
+//! The writable counterpart of @ref u_stereo_camera_chan.
+struct u_stereo_camera_dchan
+{
+	uint8_t *base;
+	uint32_t pitch;
+	uint32_t step;
+	uint32_t w, h;
+};
+
+/*!
+ * Resample one channel: an integer box pre-reduction (anti-aliasing) then
+ * bilinear with pixel-centre mapping; same size = a copy.
+ * @return false on a zero extent or allocation failure.
+ */
+bool
+u_stereo_camera_resample(const struct u_stereo_camera_chan *s, const struct u_stereo_camera_dchan *d);
+
+/*!
+ * Rescale one SBS image of @p src_width x @p src_height to @p dst_width x
+ * @p dst_height in the SAME @p format (GRAY8 / NV12 / BGRA8), each eye half
+ * from its own half only (no bleed across the seam). @p dst_layout is the
+ * layout of @p format at the destination size. The service only ever
+ * downscales (spec v8 §5.5: a stream never gets a smaller mode scaled up).
+ * @return false on bad arguments (odd NV12 sizes, unknown format).
+ */
+bool
+u_stereo_camera_scale(uint32_t format,
+                      const uint8_t *const src_planes[2],
+                      const uint32_t src_pitches[2],
+                      uint32_t src_width,
+                      uint32_t src_height,
+                      uint8_t *dst,
+                      const struct u_stereo_camera_planes *dst_layout,
+                      uint32_t dst_width,
+                      uint32_t dst_height);
+
+/*!
+ * Rescale pinhole intrinsics given for a @p from_w x @p from_h image to a
+ * @p to_w x @p to_h image of the same field of view, pixel-centre aware
+ * (f' = f s, c' = (c + 1/2) s - 1/2). Distortion is unitless and unchanged.
+ */
+/*!
+ * Spec v8 §5.5: the intrinsics of a MODE of @p to_w x @p to_h per eye from
+ * those of the default mode (@p from_w x @p from_h). Every mode has the
+ * default's horizontal field of view about the same optical axis; its vertical
+ * extent may differ (a centred vertical crop or extension). So: scale by the
+ * width ratio s = to_w / from_w on both axes (square pixels), keep the
+ * principal point's offset from the frame centre (scaled), pixel-centre aware:
+ *   f' = f s,  cx' = (cx + 1/2) s - 1/2,  cy' = (cy + 1/2 - from_h / 2) s + to_h / 2 - 1/2.
+ * Distortion is unitless and unchanged.
+ */
+void
+u_stereo_camera_mode_intrinsics(double fx,
+                                double fy,
+                                double cx,
+                                double cy,
+                                uint32_t from_w,
+                                uint32_t from_h,
+                                uint32_t to_w,
+                                uint32_t to_h,
+                                double out[4]);
+
+/*!
+ * Spec v8 §5.5: the centred rows of a @p src_w x @p src_h image (per eye) that,
+ * scaled to @p dst_w x @p dst_h, keep square pixels: rows = dst_h * src_w /
+ * dst_w, rounded to even, starting at an even row. Never letterbox, never
+ * stretch.
+ * @return false when the source has fewer rows than needed (it cannot serve
+ * that aspect) or @p dst_w > @p src_w.
+ */
+bool
+u_stereo_camera_fit_rows(
+    uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, uint32_t *out_y0, uint32_t *out_rows);
+
+void
+u_stereo_camera_scale_intrinsics(double fx,
+                                 double fy,
+                                 double cx,
+                                 double cy,
+                                 uint32_t from_w,
+                                 uint32_t from_h,
+                                 uint32_t to_w,
+                                 uint32_t to_h,
+                                 double out[4]);
 
 
 /*

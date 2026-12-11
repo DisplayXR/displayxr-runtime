@@ -49,6 +49,15 @@ cli_ipc_connect(struct ipc_connection *ipc_c, enum u_logging_level log_level, co
 bool
 cli_ipc_service_wedged(void);
 
+/*!
+ * Why the last @ref cli_ipc_connect failed, as the stable token
+ * `ipc_client_connection_last_failure` documents (`not_running`,
+ * `pipe_not_found`, `access_denied`, `busy`, `timeout`, `tag_mismatch`,
+ * `refused`, `ipc_error`); NULL when it succeeded.
+ */
+const char *
+cli_ipc_last_failure(void);
+
 //! What @ref cli_ipc_poke_component_reselect got back.
 enum cli_ipc_poke_result
 {

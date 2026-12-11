@@ -44,6 +44,7 @@
 
 #include "cli_common.h"
 #include "cli_component_options.h"
+#include "cli_conv_warm_plan.h"
 #include "cli_ipc.h"
 
 #include "xrt/xrt_config_os.h"
@@ -65,6 +66,9 @@
 #include "conversion/conv_readiness.h"
 #include "conversion/conv_select.h"
 #include "conversion/conv_model_store.h"
+#include "conversion/conv_model_build.h"
+#include "cli_conv_models_build.h"
+#include "cli_conv_models_pick.h"
 
 #ifdef CLI_HAVE_IPC
 #include "xrt/xrt_results.h"
@@ -735,6 +739,24 @@ note_service_pickup(void)
 	P("No DisplayXR service reachable -- applies when it next starts.\n");
 }
 
+/*!
+ * The model store changed under the running service (a model fetched or built, removed,
+ * pruned, a build cancelled, a licence accepted or withdrawn): poke the conversion class
+ * re-select, whose rescan runs conv_core_provider_changed for every provider (#2005). That
+ * retries the rows that went terminal ABSENT because their model was not in the store, so
+ * a model built with `conv models fetch` serves without a service restart (#2898). Silent:
+ * `--json` / `--events` output stays one document, and an unreachable service is fine (it
+ * reads the store when it starts).
+ */
+void
+note_store_changed(void)
+{
+#ifdef CLI_HAVE_IPC
+	xrt_result_t xret = XRT_SUCCESS;
+	(void)cli_ipc_poke_component_reselect(TARGET_COMPONENT_CLASS_CONVERSION, &xret);
+#endif
+}
+
 //! Is @p id a registered provider (or the built-in adapter)? Enumeration only.
 bool
 provider_known(const char *id)
@@ -1224,25 +1246,21 @@ cmd_warm(int argc, const char **argv)
 	if (task != 0) {
 		tasks.push_back(task);
 	} else {
-		bool matched = false;
-		for (uint32_t i = 0; i < snap->conv_task_count && i < XRT_STATUS_MAX_CONV_TASKS; i++) {
-			const struct xrt_status_conv_task &t = snap->conv_tasks[i];
-			if (strcmp(provider_id_of(snap.get(), t), id.c_str()) != 0 || (cap != 0 && t.cap_id != cap) ||
-			    (only_task != 0 && t.task != only_task)) {
-				continue;
-			}
-			matched = true;
-			if (t.selected) {
-				if (std::find(tasks.begin(), tasks.end(), t.task) == tasks.end()) {
-					tasks.push_back(t.task);
-				}
-				continue;
-			}
-			const struct xrt_status_conv_task *sel = selected_row(snap.get(), t.task);
-			P("%s: %s cap %u is not the selected capability (selected: %s) -- `conv warm` warms the "
-			  "selection; `conv use %s %s` first to change it.\n",
-			  t.task_name, id.c_str(), t.cap_id, sel != nullptr ? provider_id_of(snap.get(), *sel) : "none",
-			  t.task_name, id.c_str());
+		// One verdict per TASK, not per row (cli_conv_warm_plan.h): a
+		// provider's sibling rows for a task it is selected for are not
+		// reported, and a task it is not selected for is reported once.
+		const cli_conv_warm_plan plan = cli_conv_warm_plan_for_provider(
+		    snap->conv_tasks,
+		    snap->conv_task_count < XRT_STATUS_MAX_CONV_TASKS ? snap->conv_task_count
+		                                                      : XRT_STATUS_MAX_CONV_TASKS,
+		    snap->conv_providers,
+		    snap->conv_provider_count < XRT_STATUS_MAX_CONV_PROVIDERS ? snap->conv_provider_count
+		                                                              : XRT_STATUS_MAX_CONV_PROVIDERS,
+		    id.c_str(), cap, only_task);
+		const bool matched = plan.matched;
+		tasks = plan.tasks;
+		for (const std::string &note : plan.notes) {
+			P("%s\n", note.c_str());
 			rc = 1;
 		}
 		if (!matched) {
@@ -1253,18 +1271,35 @@ cmd_warm(int argc, const char **argv)
 		}
 	}
 
-	std::vector<uint32_t> pending;
+	// The row each warm went to: --wait follows THAT row, not whatever is
+	// selected later (a row that fails hands selection to another provider,
+	// whose row is cold until something warms it; leia-conversion#11).
+	struct followed
+	{
+		uint32_t task;
+		uint32_t provider;
+		uint32_t cap_id;
+		uint32_t retargets;
+	};
+	auto follow = [&](uint32_t t, uint32_t retargets) {
+		const struct xrt_status_conv_task *row = selected_row(snap.get(), t);
+		return followed{t, row != nullptr ? row->provider : XRT_STATUS_CONV_NO_PROVIDER,
+		                row != nullptr ? row->cap_id : 0u, retargets};
+	};
+	std::vector<followed> pending;
 	for (uint32_t t : tasks) {
 		uint32_t now = 0;
 		const int r = warm_one(&ipc_c, t, snap.get(), &now);
 		rc = r > rc ? r : rc;
 		if (r == 0 && now != XRT_CONV_STATE_READY && !conv_state_is_terminal(now)) {
-			pending.push_back(t);
+			pending.push_back(follow(t, 0));
 		}
 	}
 
-	// --wait: follow the selected rows through the status reads until each is
-	// READY or terminal (never re-sending the warm: that would be a retry).
+	// --wait: follow each warmed row through the status reads until it is
+	// READY or terminal. A terminal row is never warmed again (that would be a
+	// retry); when selection has moved to ANOTHER provider's row, that row is
+	// warmed once and followed instead, at most once per provider.
 	if (wait && !pending.empty()) {
 		const uint64_t end = os_monotonic_get_ns() + (uint64_t)timeout_s * U_TIME_1S_IN_NS;
 		while (!pending.empty() && os_monotonic_get_ns() < end) {
@@ -1273,11 +1308,51 @@ cmd_warm(int argc, const char **argv)
 				break;
 			}
 			for (auto it = pending.begin(); it != pending.end();) {
-				const struct xrt_status_conv_task *row = selected_row(snap.get(), *it);
+				const struct xrt_status_conv_task *row = nullptr;
+				for (uint32_t i = 0; i < snap->conv_task_count && i < XRT_STATUS_MAX_CONV_TASKS; i++) {
+					const struct xrt_status_conv_task &c = snap->conv_tasks[i];
+					if (c.task == it->task && c.provider == it->provider && c.cap_id == it->cap_id) {
+						row = &c;
+						break;
+					}
+				}
+				if (row == nullptr) {
+					row = selected_row(snap.get(), it->task); // the warmed row is gone: follow selection
+				}
 				const uint32_t st = row != nullptr ? row->state : XRT_CONV_STATE_ABSENT;
+				const struct xrt_status_conv_task *sel = selected_row(snap.get(), it->task);
+				const bool moved = conv_state_is_terminal(st) && sel != nullptr && sel != row &&
+				                   it->retargets < snap->conv_provider_count;
+				if (moved) {
+					char a[16];
+					P("%s: %s cap %u %s%s%s; selection moved to %s cap %u\n", conv_task_name(it->task),
+					  row != nullptr ? provider_id_of(snap.get(), *row) : "?",
+					  row != nullptr ? row->cap_id : 0u, state_upper(st, a, sizeof(a)),
+					  row != nullptr && row->reason_name[0] != '\0' ? " reason=" : "",
+					  row != nullptr ? row->reason_name : "", provider_id_of(snap.get(), *sel), sel->cap_id);
+					const uint32_t retargets = it->retargets + 1;
+					const uint32_t t = it->task;
+					uint32_t now = sel->state;
+					if (sel->state != XRT_CONV_STATE_READY && !conv_state_is_terminal(sel->state)) {
+						const int r = warm_one(&ipc_c, t, snap.get(), &now);
+						if (r != 0) {
+							rc = r > rc ? r : rc;
+							it = pending.erase(it);
+							continue;
+						}
+					}
+					*it = follow(t, retargets);
+					if (now == XRT_CONV_STATE_READY) {
+						P("%s: READY\n", conv_task_name(t));
+						it = pending.erase(it);
+					} else {
+						++it;
+					}
+					continue;
+				}
 				if (st == XRT_CONV_STATE_READY || conv_state_is_terminal(st)) {
 					char a[16];
-					P("%s: %s%s%s\n", conv_task_name(*it), state_upper(st, a, sizeof(a)),
+					P("%s: %s%s%s\n", conv_task_name(it->task), state_upper(st, a, sizeof(a)),
 					  row != nullptr && row->reason_name[0] != '\0' && st != XRT_CONV_STATE_READY
 					      ? " reason="
 					      : "",
@@ -1289,8 +1364,8 @@ cmd_warm(int argc, const char **argv)
 				}
 			}
 		}
-		for (uint32_t t : pending) {
-			P("%s: still warming after %u s (`conv status --watch` follows it).\n", conv_task_name(t),
+		for (const followed &f : pending) {
+			P("%s: still warming after %u s (`conv status --watch` follows it).\n", conv_task_name(f.task),
 			  timeout_s);
 			rc = rc > 1 ? rc : 1;
 		}
@@ -1355,39 +1430,113 @@ struct store_guard
 	}
 };
 
-//! `conv models fetch <pack-url|path> [--prefetch] [--model <name>] [--installer]`.
+//! `conv models fetch <pack-url|path|pack-id> [--prefetch] [--model <name> ...] [--installer] [--events]`.
 int
-fetch_one(const char *src, int argc, const char **argv, conv_model_store *s, bool json)
+fetch_one(const char *src_arg, int argc, const char **argv, conv_model_store *s, bool json)
 {
 	const bool prefetch = cli_has_flag(argc, argv, "--prefetch");
 	const bool installer = cli_has_flag(argc, argv, "--installer");
-	const char *only = flag_value(argc, argv, "--model");
-	std::unique_ptr<conv_pack> pack(new conv_pack());
-	char err[192];
-	if (!conv_pack_load_url(src, pack.get(), err, sizeof(err))) {
-		P("conv models fetch: %s\n", err);
+	// §5.6.3: --events streams NDJSON on stdout (the Dashboard's Build); human text goes to stderr.
+	const bool events = cli_has_flag(argc, argv, "--events");
+	json = json || events;
+	std::vector<std::string> only = cli_flag_values(argc, argv, "--model");
+	std::string src;
+	if (!cli_conv_resolve_pack(src_arg, src)) {
 		return 2;
 	}
+	std::unique_ptr<conv_pack> pack(new conv_pack());
+	char err[192];
+	if (!conv_pack_load_url(src.c_str(), pack.get(), err, sizeof(err))) {
+		fprintf(json ? stderr : stdout, "conv models fetch: %s\n", err);
+		return 2;
+	}
+	std::vector<cli_conv_auto_pick> picks;
+	const auto auto_at = std::find(only.begin(), only.end(), std::string(CLI_CONV_MODEL_AUTO));
+	if (auto_at != only.end() && conv_pack_find_model(pack.get(), CLI_CONV_MODEL_AUTO) == nullptr) {
+		// `--model auto`: the model this machine's provider picks (its capability row), then as if named.
+		only.erase(std::remove(only.begin(), only.end(), std::string(CLI_CONV_MODEL_AUTO)), only.end());
+		auto snap = std::make_unique<xrt_status_snapshot>();
+		auto policy = std::make_unique<target_conv_policy>();
+		std::string why;
+		fetch_rows(snap.get(), policy.get(), why);
+		picks = cli_conv_models_auto(pack.get(), snap->conv_tasks, snap->conv_task_count, snap->conv_providers,
+		                             snap->conv_provider_count);
+		FILE *human = json ? stderr : stdout;
+		if (picks.empty()) {
+			fprintf(human,
+			        "conv models fetch: --model auto: no capability of provider '%s' names a model of pack "
+			        "'%s' on this machine (is the provider installed and does it list this pack? see "
+			        "`displayxr-cli conv status`); name the model with --model <name>\n",
+			        pack->provider, pack->pack);
+			return 2;
+		}
+		const char *from = snap->source == XRT_STATUS_SOURCE_HEADLESS ? "headless describe" : "running service";
+		for (const cli_conv_auto_pick &k : picks) {
+			fprintf(human, "--model auto: %s (what %s picks for %s on this machine, from the %s%s)\n",
+			        k.model.c_str(), k.provider.c_str(), k.task.c_str(), from,
+			        k.selected ? "" : "; not the task's selection right now");
+			if (std::find(only.begin(), only.end(), k.model) == only.end()) {
+				only.push_back(k.model);
+			}
+		}
+	}
 	cJSON *o = json ? cJSON_CreateObject() : nullptr;
+	if (o != nullptr && events) {
+		// The stream's last line: {"v":1,"event":"result", ...the --json object} (§5.6.3 JSON).
+		cJSON_AddNumberToObject(o, "v", 1);
+		cJSON_AddStringToObject(o, "event", "result");
+	}
 	cJSON *arr = o != nullptr ? cJSON_AddArrayToObject(o, "models") : nullptr;
 	if (o != nullptr) {
 		cJSON_AddStringToObject(o, "pack", pack->pack);
 		cJSON_AddStringToObject(o, "store_root", conv_model_store_root(s));
+		if (!picks.empty()) {
+			cJSON *ap = cJSON_AddArrayToObject(o, "model_auto");
+			for (const cli_conv_auto_pick &k : picks) {
+				cJSON *e = cJSON_CreateObject();
+				cJSON_AddStringToObject(e, "task", k.task.c_str());
+				cJSON_AddStringToObject(e, "model", k.model.c_str());
+				cJSON_AddStringToObject(e, "provider", k.provider.c_str());
+				cJSON_AddBoolToObject(e, "selected", k.selected);
+				cJSON_AddItemToArray(ap, e);
+			}
+		}
 	} else {
 		P("Pack '%s' (%u models) -> %s\n", pack->pack, pack->model_count, conv_model_store_root(s));
 	}
 	int failed = 0;
+	for (const std::string &name : only) {
+		if (conv_pack_find_model(pack.get(), name.c_str()) == nullptr) {
+			failed++;
+			if (arr != nullptr) {
+				cJSON *e = cJSON_CreateObject();
+				cJSON_AddStringToObject(e, "name", name.c_str());
+				cJSON_AddStringToObject(e, "result", "unknown-model");
+				cJSON_AddItemToArray(arr, e);
+			} else {
+				P("  %-28s unknown-model\n", name.c_str());
+			}
+		}
+	}
+	std::vector<std::string> to_build;
 	for (uint32_t i = 0; i < pack->model_count; i++) {
 		const conv_pack_model &m = pack->models[i];
-		const bool wanted = only != nullptr ? strcmp(only, m.name) == 0 : prefetch ? m.prefetch : true;
+		const bool named = std::find(only.begin(), only.end(), std::string(m.name)) != only.end();
+		const bool wanted = !only.empty() ? named : prefetch ? m.prefetch : true;
 		if (!wanted) {
 			continue;
 		}
 		const char *result;
 		std::string hint;
-		if (installer && !m.commercial) {
+		if (installer && m.buildable) {
+			// §5.6.3: an installer never builds.
+			result = "skipped-buildable";
+		} else if (installer && !m.commercial) {
 			// A signed installer never pre-fetches a non-commercial blob (roadmap §11.1 c).
 			result = "skipped-non-commercial";
+		} else if (m.buildable && named) {
+			to_build.emplace_back(m.name); // §5.6.3: only an explicit --model runs a build
+			continue;
 		} else {
 			const conv_store_blob_result r =
 			    conv_model_store_fetch_model(s, pack.get(), &m, nullptr, /*skip_stamped=*/installer);
@@ -1402,6 +1551,11 @@ fetch_one(const char *src, int argc, const char **argv, conv_model_store *s, boo
 				if (m.local_build[0] != '\0') {
 					hint += std::string("; its bytes are built locally by ") + m.local_build;
 				}
+			} else if (r == CONV_STORE_BLOB_LOCAL_BUILD && m.buildable) {
+				hint = std::string(
+				           "never downloaded: build it on this machine with `displayxr-cli conv models "
+				           "fetch ") +
+				       pack->pack + " --model " + m.name + "`";
 			} else if (r == CONV_STORE_BLOB_LOCAL_BUILD) {
 				hint = std::string("never downloaded: build it locally with ") + m.local_build +
 				       ", which writes it into this store";
@@ -1419,13 +1573,21 @@ fetch_one(const char *src, int argc, const char **argv, conv_model_store *s, boo
 			P("  %-28s %s%s%s\n", m.name, result, hint.empty() ? "" : "  -- ", hint.c_str());
 		}
 	}
+	failed += cli_conv_build_models(s, pack.get(), to_build, argc, argv, json, events, arr);
 	if (o != nullptr) {
 		cJSON_AddNumberToObject(o, "failed", failed);
-		char *t = cJSON_Print(o);
-		P("%s\n", t);
-		cJSON_free(t);
+		if (events) {
+			char *t = cJSON_PrintUnformatted(o);
+			P("%s\n", t);
+			cJSON_free(t);
+		} else {
+			char *t = cJSON_Print(o);
+			P("%s\n", t);
+			cJSON_free(t);
+		}
 		cJSON_Delete(o);
 	}
+	fflush(stdout);
 	return failed > 0 ? 2 : 0;
 }
 
@@ -1465,10 +1627,15 @@ cmd_models(int argc, const char **argv)
 	const char *verb = argc >= 4 && argv[3][0] != '-' ? argv[3] : "list";
 	const bool json = cli_has_flag(argc, argv, "--json");
 	if (strcmp(verb, "list") != 0 && strcmp(verb, "prune") != 0 && strcmp(verb, "verify") != 0 &&
-	    strcmp(verb, "fetch") != 0 && strcmp(verb, "init") != 0) {
+	    strcmp(verb, "fetch") != 0 && strcmp(verb, "init") != 0 && strcmp(verb, "cancel") != 0 &&
+	    strcmp(verb, "remove") != 0 && strcmp(verb, "license") != 0) {
 		P("usage: displayxr-cli conv models list|verify|prune|init [--json] [--root <dir>]\n"
-		  "       displayxr-cli conv models fetch <pack-url|path> [--prefetch] [--model <name>] [--installer]\n"
-		  "                                         [--allow-research-only]\n");
+		  "       displayxr-cli conv models fetch <pack> [--prefetch] [--model <name> ...] [--installer]\n"
+		  "                                         [--allow-research-only] [--accept-license <id> ...]\n"
+		  "                                         [--events] [--json]\n"
+		  "       displayxr-cli conv models cancel|remove <pack> --model <name> [--json]\n"
+		  "       displayxr-cli conv models license accept|withdraw|status <licence-id> [--pack <pack>] "
+		  "[--json]\n");
 		return 1;
 	}
 	char root[512] = "", source[64] = "";
@@ -1493,7 +1660,7 @@ cmd_models(int argc, const char **argv)
 	if (installer) {
 		snprintf(cfg.nonce, sizeof(cfg.nonce), "installer");
 	}
-	if (strcmp(verb, "fetch") == 0 && !json) {
+	if (strcmp(verb, "fetch") == 0 && !json && !cli_has_flag(argc, argv, "--events")) {
 		cfg.on_progress = fetch_progress;
 	}
 	store_guard g;
@@ -1507,8 +1674,30 @@ cmd_models(int argc, const char **argv)
 		P("%s %s\n", ok ? "Model store ready:" : "Could not create the model store at", root);
 		return ok ? 0 : 1;
 	}
+	// fetch / cancel / remove / license change what the store can hand out: the running
+	// service re-reads it after each (note_store_changed, #2898).
 	if (strcmp(verb, "fetch") == 0) {
-		return models_fetch(argc, argv, g.s, json);
+		const int rc = models_fetch(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
+	}
+	// §5.6.3: locally built models (cli_conv_models_build.cpp).
+	if (strcmp(verb, "cancel") == 0) {
+		const int rc = cli_conv_models_cancel(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
+	}
+	if (strcmp(verb, "remove") == 0) {
+		const int rc = cli_conv_models_remove(argc, argv, g.s, json);
+		note_store_changed();
+		return rc;
+	}
+	if (strcmp(verb, "license") == 0) {
+		const int rc = cli_conv_models_license(argc, argv, g.s, json);
+		if (argc >= 5 && strcmp(argv[4], "status") != 0) {
+			note_store_changed();
+		}
+		return rc;
 	}
 
 	// list / verify / prune: the registered providers' packs.
@@ -1527,12 +1716,18 @@ cmd_models(int argc, const char **argv)
 			return 0;
 		}
 		uint64_t bytes = 0;
+		// §5.6.3 step 6: stale build staging (no live lock, > 24 h, this user's) goes too.
+		const uint32_t staged = conv_model_store_clean_staging(g.s, 24ull * 3600ull);
 		const uint32_t deleted = conv_model_store_prune(g.s, &bytes);
 		if (json) {
-			P("{ \"store_root\": \"%s\", \"pruned\": %u, \"bytes\": %llu }\n", root, deleted,
-			  (unsigned long long)bytes);
+			P("{ \"store_root\": \"%s\", \"pruned\": %u, \"bytes\": %llu, \"staging_deleted\": %u }\n",
+			  root, deleted, (unsigned long long)bytes, staged);
 		} else {
-			P("Pruned %u blob(s), %s, from %s\n", deleted, mb(bytes).c_str(), root);
+			P("Pruned %u blob(s), %s, from %s%s\n", deleted, mb(bytes).c_str(), root,
+			  staged > 0 ? " (and stale build staging)" : "");
+		}
+		if (deleted > 0) {
+			note_store_changed();
 		}
 		return 0;
 	}
@@ -1541,6 +1736,7 @@ cmd_models(int argc, const char **argv)
 	cJSON *o = cJSON_CreateObject();
 	cJSON_AddStringToObject(o, "store_root", root);
 	cJSON_AddStringToObject(o, "source", source);
+	cli_conv_models_list_root(o, g.s, &policy);
 	cJSON *ja = cJSON_AddArrayToObject(o, "packs");
 	if (!json) {
 		P("Model store: %s  (%s)\n", root, source);
@@ -1574,6 +1770,8 @@ cmd_models(int argc, const char **argv)
 			cJSON_AddStringToObject(e, "task", pm.task);
 			cJSON_AddBoolToObject(e, "commercial", pm.commercial);
 			cJSON_AddBoolToObject(e, "prefetch", pm.prefetch);
+			// §5.6.5: what the Dashboard's buildable-model row shows.
+			cli_conv_models_list_model(e, p.get(), &pm, g.s);
 			cJSON *jf = cJSON_AddArrayToObject(e, "files");
 			std::string line;
 			for (uint32_t v = 0; v < pm.variant_count; v++) {
@@ -1638,6 +1836,11 @@ usage(void)
 	P("  models list|verify|prune|init [--json] [--root <dir>]   the runtime-owned model store\n");
 	P("  models fetch <pack-url|path> [--prefetch] [--model <name>] [--installer] [--allow-research-only]\n"
 	  "                                      the write protocol, here (research-only models need the opt-in)\n");
+	P("  models fetch <pack> --model <name|auto> [--accept-license <id>] [--events] [--json]\n"
+	  "                                      a locally built model: runs the signed builder (§5.6);\n"
+	  "                                      auto = the model this machine's provider picks (`conv status`)\n");
+	P("  models cancel|remove <pack> --model <name>   stop a running build / delete a model's files\n");
+	P("  models license accept|withdraw|status <licence-id>   this user's licence acceptance record\n");
 	P("  research on|off|status [--machine]  AllowResearchOnly: research-only / unknown-licence models may be\n"
 	  "                                      selected, fetched and loaded (per user; never set by an installer)\n");
 	P("  run <task> <in> [<in-right>] <out> [options]   one splat job, file to file (`conv run` for options)\n");

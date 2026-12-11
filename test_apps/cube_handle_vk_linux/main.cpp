@@ -75,6 +75,7 @@
 // xrLocateViews returned, so the views this fixed-SBS app does not render
 // alias view 0's subimage.
 #include "dxr_view_config.h"
+#include "dxr_worst_case.h" // INV-4.2: size the swapchain once at the runtime's stated worst case
 #include "dxr_stylus.h" // --stylus: the shared OpenXR half (ADR-034 Amendment 8)
 #include "lift_cpu_probe.h" // --lift: XR_DXR_lift spec 4 over CPU images (POSIX v1)
 #include "bar_label_font.h" // the status bar's text label (5x7 bitmap font as clear rects)
@@ -1066,6 +1067,11 @@ struct TrackingLossDirector {
     bool capsManual = true;   // SetCaps: MANUAL bit (0x2)
     bool mode3D = true;       // SetMode3D: active mode lights the lens (LENS_2D owns it only then)
     void SetMode3D(bool hardware3D) { mode3D = hardware3D; }
+    //! The ACTIVE mode consumes viewer tracking (XrDisplayRenderingModeTrackingInfoDXR::
+    //! hasTracking; true while unknown). Mirrors TrackingLossDirector::SetModeTracking:
+    //! false = no face to lose, so the bar says "No tracking" and MANUAL stays idle.
+    bool modeTracking = true;
+    void SetModeTracking(bool hasTracking) { modeTracking = hasTracking; }
     //! Mirrors TrackingLossDirector::SetCaps (tracking_loss_director.h).
     void SetCaps(unsigned long long supportedModes) {
         capsTracking = supportedModes != 0;
@@ -1111,7 +1117,7 @@ struct TrackingLossDirector {
         const Phase before = phase;
         int lens = -1;
         if (!mode3D) lens2DRequested = false; // user chose 2D: recovery must not request 3D over it
-        if (!manual || preset == OFF) {
+        if (!manual || preset == OFF || !modeTracking) {
             u = u + dt / kRecoverS > 1.0f ? 1.0f : u + dt / kRecoverS;
             if (lens2DRequested) { lens = 1; lens2DRequested = false; }
             phase = IDLE;
@@ -1144,7 +1150,7 @@ struct TrackingLossDirector {
     //! Zero-disparity status bar: length = current depth, colour = state.
     void BarColor(bool manual, float rgb[3]) const {
         auto set = [&](float r, float g, float b) { rgb[0] = r; rgb[1] = g; rgb[2] = b; };
-        if (!capsTracking) { set(0.5f, 0.5f, 0.5f); return; }                                  // grey: no tracking
+        if (!capsTracking || !modeTracking) { set(0.5f, 0.5f, 0.5f); return; }                 // grey: display or mode does not track
         if (!manual) { tracked ? set(0.15f, 0.45f, 1.0f) : set(1.0f, 0.15f, 0.15f); return; }   // MANAGED: blue / red
         if (preset == OFF) { tracked ? set(0.7f, 0.3f, 1.0f) : set(1.0f, 0.15f, 0.15f); return; } // purple / red
         switch (phase) {
@@ -1155,13 +1161,18 @@ struct TrackingLossDirector {
         }
     }
     //! The bar's text label (mirrors TrackingLossDirector::BarLabel in
-    //! test_apps/common/tracking_loss_director.h): "MANAGED", "MANAGED - face
+    //! test_apps/common/tracking_loss_director.h): "NO EYE TRACKING", "No tracking"
+    //! (the active mode does not track), "MANAGED", "MANAGED - face
     //! lost", "MANUAL", "MANUAL [lens-2D] - face lost (collapse)", ...; the
     //! preset is named only when it is not the default (converge).
     const char* BarLabel(bool manual, char* buf, size_t n) const {
         if (buf == nullptr || n == 0) return "";
         if (!capsTracking) {
             snprintf(buf, n, "%s", "NO EYE TRACKING");
+            return buf;
+        }
+        if (!modeTracking) {
+            snprintf(buf, n, "%s", "No tracking");
             return buf;
         }
         if (!manual) {
@@ -2272,6 +2283,8 @@ struct AppXrSession {
 
     XrViewConfigurationType viewConfigType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     std::vector<XrViewConfigurationView> configViews;
+    // XR_DXR_display_info enabled on the instance (gates the v28 worst-case query).
+    bool hasDisplayInfo = false;
     // PRIMARY_MULTIVIEW_DXR begun: render every ACTIVE view (activeViewCount),
     // one view set per display when the window spans displays (multi-screen M3).
     bool isMultiview = false;
@@ -2345,6 +2358,9 @@ struct AppXrSession {
     uint32_t currentModeIndex = 0;
     bool haveCurrentMode = false;
     XrDisplayRenderingModeInfoDXR modes[kMaxModes] = {};
+    //! modes[i] consumes viewer tracking (XrDisplayRenderingModeTrackingInfoDXR,
+    //! v14). Pre-set true, so a runtime that does not fill it keeps the old bar.
+    bool modeHasTracking[kMaxModes] = {};
 };
 
 // XR_DXR_cursor_depth (ADR-046): the app owns the depth - "ray -> first cube
@@ -2473,6 +2489,7 @@ static bool InitializeOpenXR(AppXrSession& xr, DxrWindowBackend requestedBackend
         // compromise path; the render loop sizes its tiles from the ACTIVE
         // mode's scale/tile grid, so a mode change is followed per frame.
         enabledExtensions.push_back(XR_DXR_DISPLAY_INFO_EXTENSION_NAME);
+        xr.hasDisplayInfo = true;
         LOG_INFO("XR_DXR_display_info: AVAILABLE (enabled for panel position + dims + rendering modes)");
     }
     // XR_DXR_view_rig (#396 W7): the app chains XrDisplayRigDXR on every
@@ -2830,8 +2847,10 @@ static bool CreateVulkanDevice(AppXrSession& xr, VkPhysicalDevice physDevice, ui
     return true;
 }
 
-//! (Re)read the runtime's rendering-mode table and the active mode. Called once
-//! after xrCreateSession; the active mode then follows the mode-changed event.
+//! (Re)read the runtime's rendering-mode table and the active mode. Called after
+//! xrCreateSession and again on XrEventDataRenderingModeChangedDXR and
+//! XrEventDataRenderingModeTableChangedDXR (a mode's view count, layout or
+//! tracking can change with the table).
 static void EnumerateRenderingModes(AppXrSession& xr) {
     if (xr.pfnEnumerateDisplayRenderingModes == nullptr || xr.session == XR_NULL_HANDLE) {
         return;
@@ -2841,6 +2860,14 @@ static void EnumerateRenderingModes(AppXrSession& xr) {
         return;
     }
     std::vector<XrDisplayRenderingModeInfoDXR> modes(count, {XR_TYPE_DISPLAY_RENDERING_MODE_INFO_DXR});
+    // Per-mode tracking (v14): chain the struct on every element before the fill.
+    std::vector<XrDisplayRenderingModeTrackingInfoDXR> tracking(count);
+    for (uint32_t i = 0; i < count; i++) {
+        tracking[i] = {};
+        tracking[i].type = XR_TYPE_DISPLAY_RENDERING_MODE_TRACKING_INFO_DXR;
+        tracking[i].hasTracking = XR_TRUE;
+        modes[i].next = &tracking[i];
+    }
     if (XR_FAILED(xr.pfnEnumerateDisplayRenderingModes(xr.session, count, &count, modes.data()))) {
         return;
     }
@@ -2849,14 +2876,15 @@ static void EnumerateRenderingModes(AppXrSession& xr) {
     for (uint32_t i = 0; i < xr.renderingModeCount; i++) {
         xr.modes[i] = modes[i];
         xr.modes[i].next = nullptr;
+        xr.modeHasTracking[i] = tracking[i].hasTracking == XR_TRUE;
         if (modes[i].isActive) {
             xr.currentModeIndex = modes[i].modeIndex;
             xr.haveCurrentMode = true;
         }
-        LOG_INFO("  [%u] %s (views=%u, tiles=%ux%u, scale=%.2fx%.2f, 3D=%s%s%s)", modes[i].modeIndex,
+        LOG_INFO("  [%u] %s (views=%u, tiles=%ux%u, scale=%.2fx%.2f, 3D=%s, tracked=%s%s%s)", modes[i].modeIndex,
                  modes[i].modeName, modes[i].viewCount, modes[i].tileColumns, modes[i].tileRows,
                  modes[i].viewScaleX, modes[i].viewScaleY, modes[i].hardwareDisplay3D ? "yes" : "no",
-                 modes[i].isActive ? ", active" : "", modes[i].isRequestable ? "" : ", locked by workspace");
+                 xr.modeHasTracking[i] ? "yes" : "no", modes[i].isActive ? ", active" : "", modes[i].isRequestable ? "" : ", locked by workspace");
     }
 }
 
@@ -2871,6 +2899,12 @@ static const XrDisplayRenderingModeInfoDXR* ActiveRenderingMode(const AppXrSessi
         }
     }
     return nullptr;
+}
+
+//! Does the active mode consume viewer tracking? True while unknown.
+static bool ActiveModeHasTracking(const AppXrSession& xr) {
+    const XrDisplayRenderingModeInfoDXR* am = ActiveRenderingMode(xr);
+    return am == nullptr || xr.modeHasTracking[am - xr.modes];
 }
 
 /*!
@@ -3064,11 +3098,13 @@ static bool CreateSwapchain(AppXrSession& xr) {
 
     const auto& view = xr.configViews[0];
 
-    // Worst case across the enumerated rendering modes (ADR-010): each mode
-    // needs cols x (display x scaleX) by rows x (display x scaleY) — the 2-view
-    // SBS mode and 2D both fit a display-sized atlas, so a mode switch never
-    // needs a new swapchain. Without a mode table (no display_info), keep the
-    // historical 2-view SBS envelope.
+    // Sized ONCE at the worst case the runtime states (INV-4.2, ADR-066
+    // Amendment 2): XrDisplayRenderingWorstCaseDXR covers every declared entry
+    // of every screen, so a live 3D-mode switch or a move to another screen
+    // retiles into this same swapchain. The start-up table below is the
+    // fallback for a runtime that states none (display_info < v28): each mode
+    // needs cols x (display x scaleX) by rows x (display x scaleY). Without a
+    // mode table (no display_info), keep the historical 2-view SBS envelope.
     uint32_t scWidth = view.recommendedImageRectWidth * 2;
     uint32_t scHeight = view.recommendedImageRectHeight;
     if (xr.renderingModeCount > 0 && xr.displayPixelWidth > 0 && xr.displayPixelHeight > 0) {
@@ -3082,6 +3118,21 @@ static bool CreateSwapchain(AppXrSession& xr) {
             const uint32_t h = rows * (uint32_t)std::ceil(xr.displayPixelHeight * sy);
             if (w > scWidth) scWidth = w;
             if (h > scHeight) scHeight = h;
+        }
+    }
+    {
+        const uint32_t tableW = scWidth, tableH = scHeight;
+        XrDisplayRenderingWorstCaseDXR wc;
+        if (DxrApplyRenderingWorstCase(xr.instance, xr.systemId, xr.hasDisplayInfo ? 1 : 0, 0, &scWidth, &scHeight,
+                                       &wc)) {
+            LOG_INFO("Swapchain at the runtime's worst case: atlas %ux%u (view %ux%u, %u views) -> %ux%u "
+                     "(the start-up table alone gave %ux%u)",
+                     wc.maxAtlasWidthPixels, wc.maxAtlasHeightPixels, wc.maxViewWidthPixels,
+                     wc.maxViewHeightPixels, wc.maxViewCount, scWidth, scHeight, tableW, tableH);
+        } else {
+            LOG_WARN("Runtime states no rendering worst case (XR_DXR_display_info < v28 or no display info): "
+                     "swapchain %ux%u from the start-up table; a later larger 3D mode is resampled",
+                     scWidth, scHeight);
         }
     }
     if (view.maxImageRectWidth > 0 && scWidth > view.maxImageRectWidth) scWidth = view.maxImageRectWidth;
@@ -3152,11 +3203,23 @@ static bool PollEvents(AppXrSession& xr) {
             break;
         case XR_TYPE_EVENT_DATA_RENDERING_MODE_CHANGED_DXR: {
             auto* modeEvent = (XrEventDataRenderingModeChangedDXR*)&event;
+            // Re-read the table first (it can change with the mode); the
+            // event's index stays authoritative.
+            EnumerateRenderingModes(xr);
             xr.currentModeIndex = modeEvent->currentModeIndex;
             xr.haveCurrentMode = true;
             const XrDisplayRenderingModeInfoDXR* m = ActiveRenderingMode(xr);
             LOG_INFO("Rendering mode changed: %u -> %u (%s)", modeEvent->previousModeIndex,
                      modeEvent->currentModeIndex, m ? m->modeName : "?");
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_RENDERING_MODE_TABLE_CHANGED_DXR: {
+            // v27: the table changed under an unchanged active index.
+            auto* te = (XrEventDataRenderingModeTableChangedDXR*)&event;
+            EnumerateRenderingModes(xr);
+            xr.currentModeIndex = te->activeModeIndex;
+            xr.haveCurrentMode = true;
+            LOG_INFO("Rendering mode table changed (active %u)", te->activeModeIndex);
             break;
         }
         case XR_TYPE_EVENT_DATA_EYE_TRACKING_STATE_CHANGED_DXR: {
@@ -3786,6 +3849,8 @@ int main(int argc, char** argv) {
                         {
                             const XrDisplayRenderingModeInfoDXR* am = ActiveRenderingMode(xr);
                             g_lossDirector.SetMode3D(am == nullptr || am->hardwareDisplay3D);
+                            // No tracking in this mode = no face to lose ("No tracking").
+                            g_lossDirector.SetModeTracking(ActiveModeHasTracking(xr));
                         }
                         const int lens = g_lossDirector.Update(deltaTime, manual);
                         if (lens >= 0 && xr.pfnRequestDisplayMode != nullptr) {

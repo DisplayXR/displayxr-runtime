@@ -18,7 +18,10 @@
 #       libvulkan-dev vulkan-validationlayers glslang-tools \
 #       libeigen3-dev libcjson-dev \
 #       libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libxrandr-dev \
-#       libwayland-dev libdbus-1-dev
+#       libwayland-dev libdbus-1-dev libcurl4-openssl-dev
+#   # libcurl4-openssl-dev builds dxr-get, the catalog's install engine (ADR-064
+#   # step 5); without it everything else builds and the packaging scripts
+#   # refuse to package.
 #   # libwayland-dev enables the XR_DXR_wayland_surface_binding present path;
 #   # libdbus-1-dev adds the Wayland window-geometry provider (#817) so
 #   # windowed weaving works under Wayland (GNOME extension in contrib/).
@@ -222,7 +225,7 @@ cat > "$PLUGIN_DIR/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimDisplay.so",
@@ -248,7 +251,7 @@ if [ -n "$SIMINPUT_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimInput.so",
@@ -271,7 +274,7 @@ if [ -n "$SIMSTYLUS_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-stylus",
-        "display_name": "DisplayXR Sim Stylus",
+        "display_name": "DXR Sim Stylus",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimStylus.so",
@@ -291,7 +294,7 @@ if [ -n "$SIMTRACK_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-tracking",
-        "display_name": "DisplayXR Sim Tracking",
+        "display_name": "DXR Sim Tracking",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimTracking.so",
@@ -312,7 +315,7 @@ if [ -n "$GAMEPAD_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "gamepad",
-        "display_name": "DisplayXR Gamepad",
+        "display_name": "DXR Gamepad",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-Gamepad.so",
@@ -343,7 +346,7 @@ if [ -n "$SIMCONV_PLUGIN" ]; then
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "dev",
         "binary_path":  "$PLUGIN_DIR/DisplayXR-SimConversion.so",
@@ -470,9 +473,10 @@ if [ "$BUILD_APPS" = "ON" ]; then
 # compositor is ready (fractional-scale + viewporter + the window-geometry
 # extension), else X11 (XWayland counts). --help lists the rest.
 # OXR_ENABLE_VK_NATIVE_COMPOSITOR=1 selects the native Vulkan compositor path;
-# SIM_DISPLAY_OUTPUT picks the sim-display 3D kind (anaglyph/sbs/...); sim-display
-# starts in 2D (ADR-065), so SIM_DISPLAY_START_3D=1 opens the app in the kind as
-# before. V toggles 2D <-> 3D; 0 / 1 select them.
+# sim-display's 3D mode is Same as 2D by default (ADR-066); pick another live with
+# 'displayxr-cli dp mode set anaglyph --screen <key>' (or SIM_DISPLAY_OUTPUT=...).
+# sim-display starts in 2D (ADR-065), so SIM_DISPLAY_START_3D=1 opens the app in
+# the 3D mode. V toggles 2D <-> 3D; 0 / 1 select them.
 export XR_RUNTIME_JSON="$BUILD_DIR/openxr_displayxr-dev.json"
 export LD_LIBRARY_PATH="$OPENXR_DIR/lib:\${LD_LIBRARY_PATH:-}"
 $PLUGIN_LINE
@@ -481,7 +485,6 @@ $PLUGIN_LINE
 # single-graphics-queue GPUs). Installed builds use the system manifest path.
 export VK_LAYER_PATH="$BUILD_DIR/src/xrt/targets/vk_layer\${VK_LAYER_PATH:+:\$VK_LAYER_PATH}"
 export OXR_ENABLE_VK_NATIVE_COMPOSITOR="\${OXR_ENABLE_VK_NATIVE_COMPOSITOR:-1}"
-export SIM_DISPLAY_OUTPUT="\${SIM_DISPLAY_OUTPUT:-anaglyph}"
 export SIM_DISPLAY_START_3D="\${SIM_DISPLAY_START_3D:-1}"
 $FORCE_IPC
 exec "$APP_DIR/build/$APP" "\$@"

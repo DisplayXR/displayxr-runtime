@@ -49,6 +49,9 @@
 #include "multi/comp_multi_workspace.h"
 #include "util/comp_bg2d.h"
 #include "main/comp_target.h"
+#ifdef XRT_OS_ANDROID
+#include "main/comp_target_swapchain.h" // #206: per-session weave->scanout residual
+#endif
 #include "xrt/xrt_display_processor_vk.h" // #1033: per-window weave phase (set_window_screen_rect)
 
 // Per-session rendering support (Phase 4)
@@ -95,6 +98,7 @@
 #include <stdio.h>
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +142,277 @@ DEBUG_GET_ONCE_BOOL_OPTION(android_adpf, "DXR_ANDROID_ADPF", true)
  * restore the synchronous wait.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(android_pipeline_weave, "DXR_ANDROID_PIPELINE_WEAVE", true)
+/*
+ * DXR_ANDROID_OOP_PREDICTED_SCANOUT — #206 on the per-session (IPC client) route.
+ * The in-process Vulkan compositor hands the display processor the MEASURED
+ * weave->scanout residual before every weave (set_predicted_scanout), so the
+ * vendor eye predictor aims at the frame's real scan-out. This route never did:
+ * an IPC client's weave was predicted across the vendor's fixed default (40 ms on
+ * a Leia device) whatever the queue really took. When on (default), the residual
+ * is measured here the same way (VK_GOOGLE_display_timing's actualPresentTime of a
+ * past present minus the weave start stamped for it) and published per weave;
+ * 0 = unknown (no display timing, or nothing measured in the last second) keeps
+ * the DP's own default. Set debug.xrt.DXR_ANDROID_OOP_PREDICTED_SCANOUT=0 to
+ * restore the previous behaviour (nothing published).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_predicted_scanout, "DXR_ANDROID_OOP_PREDICTED_SCANOUT", true)
+/*
+ * DXR_ANDROID_OOP_REPAINT — re-weave an IPC client's last frame on every display
+ * tick it does not deliver a new one (the per-session route's #868).
+ *
+ * This route wove only when the client delivered a frame: the delivered slot was
+ * retired right after its one render, so a client slower than the panel (the
+ * camera app renders 50-57 fps at 60 Hz; 44 fps with its rear pair open) left
+ * every missed vblank showing a weave made for eyes one or two periods old.
+ * When on (default) the delivered frame stays until the next one replaces it
+ * (the shared-surface path's and the native compositors' model) and is woven
+ * again with a fresh eye pose and a fresh horizon. Only for a frame whose
+ * swapchains all have at least two images: the client then renders its next
+ * frame into another image than the one being read. An invisible or ended
+ * session still drops its frame (transfer_layers_locked).
+ * Set debug.xrt.DXR_ANDROID_OOP_REPAINT=0 for the previous behaviour.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_repaint, "DXR_ANDROID_OOP_REPAINT", true)
+/*
+ * DXR_ANDROID_OOP_TIMING_TRACE — one WARN every 5 s with the per-session route's
+ * timing: weaves, new frames and repaints, the weave->scanout residual, the time
+ * from a client's layer_commit to the weave of that frame, and the present
+ * margin display timing reports. Default off (a measurement aid).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_timing_trace, "DXR_ANDROID_OOP_TIMING_TRACE", false)
+/*
+ * DXR_ANDROID_OOP_SCANOUT_GRID — what the per-session route publishes as the
+ * weave's scan-out: the vsync THIS present will get, on the panel's vsync grid
+ * (comp_target_swapchain_predict_scanout_ns), instead of "now + the residual
+ * last measured". The measured residual belongs to a present two or three
+ * frames back whose weave started at another phase of the refresh period, so
+ * consecutive targets came out 8-25 ms apart on a 60 Hz panel (the vendor
+ * predictor reads the refresh rate off that spacing and saw 60 / 90 / 120 Hz).
+ * On the grid two targets are a whole number of periods apart, never less than
+ * one. Set debug.xrt.DXR_ANDROID_OOP_SCANOUT_GRID=0 for the previous rule.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_scanout_grid, "DXR_ANDROID_OOP_SCANOUT_GRID", true)
+/*
+ * DXR_ANDROID_OOP_PHASE_LOCK — lock the service loop to the panel's vsync.
+ *
+ * The loop's pacer free-runs at the nominal rate (60.00 Hz) against the panel's
+ * real one (59.84 Hz on an NP02J), so the loop's phase in the refresh period
+ * slides through a whole period every ~6 s: the weave->scanout time breathes
+ * 16 -> 33 ms as a sawtooth, and once per cycle a present misses its vsync.
+ * When on, and while a per-session target reports display timing, the loop
+ * wakes on the panel's own grid (the newest actualPresentTime plus whole
+ * refresh periods) at a phase steered so that presentMargin (how long a woven
+ * frame waited for its composition) sits at DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS:
+ * a constant, short weave->scanout time. The predicted display time handed to
+ * the clients moves with the wake, so their frames keep the same lead on it.
+ * It changes the pacing of EVERY IPC client on Android, hence the switch:
+ * debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 restores the free-running loop.
+ *
+ * A locked loop gives the system compositor a frame on every vsync, so a
+ * display pipeline that fell one frame behind stays behind (40.5 ms
+ * weave->scanout where 23.8 ms is expected on the NP02J): the loop drains it
+ * on purpose, see android_oop_drain_tick.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_oop_phase_lock, "DXR_ANDROID_OOP_PHASE_LOCK", true)
+DEBUG_GET_ONCE_FLOAT_OPTION(android_oop_phase_lock_margin_ms, "DXR_ANDROID_OOP_PHASE_LOCK_MARGIN_MS", 4.0f)
+
+/*
+ * The panel grid as the last per-session target saw it this tick, for the
+ * loop's phase lock. Written by render_session_to_own_target and read by the
+ * main loop: both run on the multi-client thread.
+ */
+static struct
+{
+	uint64_t anchor_ns, period_ns, at_ns;
+	int64_t margin_ns;
+	uint64_t margin_seq;
+	// The loop's state.
+	bool locked;
+	int64_t phase_ns;         //!< wake = anchor + k * period + phase
+	uint64_t margin_seq_seen; //!< the margin sample the phase last moved for
+	uint64_t wakes;           //!< wakes placed on the grid (trace)
+	int64_t shift_sum_ns;     //!< how far they were moved from the pacer's (trace)
+	// Draining the display's present queue (android_oop_drain_tick).
+	uint32_t drain_holdoff;  //!< ticks until the next drain may happen
+	uint64_t drain_floor_ns; //!< the measured weave->scanout floor when the last drain was tried
+	int drain_tried;         //!< a drain waits for its check: 1 = backlog rule, 2 = late rule
+	uint64_t drain_ref_ns;   //!< the shortest floor this swapchain showed, 0 = none yet
+	uint32_t drain_late_run; //!< consecutive ticks measured a period late
+	uint32_t drain_fails;    //!< drains in a row that changed nothing
+	uint64_t drains;         //!< ticks skipped (trace)
+} g_oop_grid;
+
+/*!
+ * With the loop locked to the panel's rate, a display pipeline that is one
+ * frame deep stays one frame deep: every later weave reaches the glass a whole
+ * period later than it could (40 ms instead of 23 on the NP02J).
+ *
+ * Where the frame waits (measured on the NP02J, Android 13): not in this
+ * swapchain. The system compositor latches each buffer at the usual time and
+ * finishes its composition on time, and the display shows that composition
+ * one refresh late ("late present, on-time finish", late by exactly one
+ * period, for every frame). It starts with one late composition, typically
+ * while the app's own window is still drawing, and it lasts for as long as the
+ * system compositor has something to compose on EVERY vsync, which is what a
+ * loop locked to the panel gives it. The free-running loop lost one vsync
+ * every ~6 s (59.84 Hz against 60.00) and so recovered by itself.
+ *
+ * It ends on the first vsync with nothing to compose, so it is drained on
+ * purpose: true = do not weave or present on this tick (the panel repeats one
+ * frame, the delivered frame stays for the next tick). A drained tick only
+ * helps when no OTHER layer updates on that vsync, which this process cannot
+ * know: each drain is checked 12 ticks later by the weave -> scanout time
+ * before and after it, and one that changed nothing is tried again: three
+ * times at once, then after twice as many ticks each time (40, 80, ... 600).
+ *
+ * Signs of a pipeline a frame deep: three weaves in a row predicted behind a
+ * queue that display timing showed to be deep
+ * (comp_target_swapchain_get_present_backlog), or three ticks in a row measured
+ * 5/8 of a period or more above the shortest floor this swapchain showed, or,
+ * for a swapchain that never showed a shorter one (a session that starts
+ * behind a pipeline already a frame deep: an app coming back to the front),
+ * 1.75 periods or more. The last one is an inference: a weave that really
+ * costs that much looks the same, and then costs one repeated frame every
+ * 600 ticks, for as long as it lasts.
+ */
+static bool
+android_oop_drain_tick(struct comp_target *ct)
+{
+	if (!g_oop_grid.locked) {
+		return false;
+	}
+	uint64_t floor_ns = 0, raw_ns = 0, period_ns = 0;
+	const uint32_t run = comp_target_swapchain_get_present_backlog(ct, &floor_ns, &raw_ns, &period_ns);
+
+	// The shortest floor of this swapchain. It follows a floor that rises a
+	// little (a heavier weave) and never one that rose by most of a period.
+	if (floor_ns == 0) {
+		g_oop_grid.drain_ref_ns = 0; // a new swapchain
+	} else if (g_oop_grid.drain_ref_ns == 0 || floor_ns < g_oop_grid.drain_ref_ns) {
+		g_oop_grid.drain_ref_ns = floor_ns;
+	} else if (floor_ns < g_oop_grid.drain_ref_ns + period_ns / 2) {
+		g_oop_grid.drain_ref_ns += (floor_ns - g_oop_grid.drain_ref_ns) / 16;
+	}
+
+	if (g_oop_grid.drain_holdoff > 0) {
+		if (--g_oop_grid.drain_holdoff == 0 && g_oop_grid.drain_tried != 0) {
+			// Did that tick take a frame out of the pipeline? The measured
+			// time is then half a period or more shorter than before it.
+			const bool no_help = raw_ns + period_ns / 2 > g_oop_grid.drain_floor_ns;
+			g_oop_grid.drain_tried = 0;
+			if (no_help) {
+				// Keep the scan-out predictions right while it lasts.
+				comp_target_swapchain_accept_floor(ct);
+				g_oop_grid.drain_fails++;
+				// The first three again at once (a window that is still
+				// drawing, an animation), then after 40, 80, ... 600 ticks.
+				const uint32_t n = g_oop_grid.drain_fails;
+				const uint32_t wait = n <= 3 ? 1 : 20u << (n - 3 < 5 ? n - 3 : 5);
+				g_oop_grid.drain_holdoff = wait < 600 ? wait : 600;
+				if (g_oop_grid.drain_fails == 1) {
+					U_LOG_W(
+					    "#206: phase lock: a skipped tick did not shorten weave->scanout "
+					    "(%.1f ms before, %.1f ms after; shortest seen %.1f ms): another "
+					    "layer was composed on that vsync, or it is the weave's own cost. "
+					    "Trying again, less often each time",
+					    (double)g_oop_grid.drain_floor_ns / 1e6, (double)raw_ns / 1e6,
+					    (double)g_oop_grid.drain_ref_ns / 1e6);
+				}
+			} else {
+				if (g_oop_grid.drain_fails > 0) {
+					U_LOG_W(
+					    "#206: phase lock: weave->scanout is back to %.1f ms (%.1f ms "
+					    "before) after %u skipped tick(s) that changed nothing",
+					    (double)raw_ns / 1e6, (double)g_oop_grid.drain_floor_ns / 1e6,
+					    g_oop_grid.drain_fails);
+				}
+				g_oop_grid.drain_fails = 0;
+			}
+		}
+		return false;
+	}
+	if (period_ns == 0 || raw_ns == 0) {
+		return false;
+	}
+	const bool late_seen = g_oop_grid.drain_ref_ns != 0 && raw_ns >= g_oop_grid.drain_ref_ns + period_ns * 5 / 8;
+	const bool late_guess = raw_ns >= period_ns + period_ns * 3 / 4;
+	g_oop_grid.drain_late_run = (late_seen || late_guess) ? g_oop_grid.drain_late_run + 1 : 0;
+	const bool by_run = run >= 3;
+	const bool by_late = g_oop_grid.drain_late_run >= 3;
+	if (!by_run && !by_late) {
+		return false;
+	}
+	g_oop_grid.drain_holdoff = 12;
+	g_oop_grid.drain_tried = by_run ? 1 : 2;
+	g_oop_grid.drain_floor_ns = raw_ns;
+	g_oop_grid.drain_late_run = 0;
+	g_oop_grid.drains++;
+	return true;
+}
+
+/*!
+ * Phase lock (DXR_ANDROID_OOP_PHASE_LOCK): move this tick's wake-up onto the
+ * panel's vsync grid, and the predicted display time with it. No-op without a
+ * grid younger than 250 ms (no per-session target presenting: the pacer's own
+ * times stand, and the next lock starts from the phase the loop then has).
+ */
+static void
+android_oop_phase_lock(int64_t now_ns, int64_t *inout_wake_up_time_ns, int64_t *inout_predicted_display_time_ns)
+{
+	if (!debug_get_bool_option_android_oop_phase_lock() || g_oop_grid.period_ns == 0 ||
+	    (uint64_t)now_ns - g_oop_grid.at_ns > 250ULL * U_TIME_1MS_IN_NS) {
+		if (g_oop_grid.locked) {
+			g_oop_grid.locked = false;
+			U_LOG_W("#206: service loop phase lock released (no per-session target reports display timing)");
+		}
+		return;
+	}
+	const int64_t period = (int64_t)g_oop_grid.period_ns;
+	const int64_t anchor = (int64_t)g_oop_grid.anchor_ns;
+	if (!g_oop_grid.locked) {
+		// Start from the phase the free-running wake has now: no jump.
+		int64_t ph = (*inout_wake_up_time_ns - anchor) % period;
+		g_oop_grid.phase_ns = ph < 0 ? ph + period : ph;
+		g_oop_grid.margin_seq_seen = g_oop_grid.margin_seq;
+		g_oop_grid.locked = true;
+		g_oop_grid.drain_holdoff = 20;
+		g_oop_grid.drain_tried = 0;
+		g_oop_grid.drain_ref_ns = 0;
+		g_oop_grid.drain_late_run = 0;
+		g_oop_grid.drain_fails = 0;
+		U_LOG_W(
+		    "#206: service loop phase-locked to the panel: refresh period %.3f ms (%.2f Hz), wake phase %.2f "
+		    "ms "
+		    "after a vsync, present margin target %.1f ms (debug.xrt.DXR_ANDROID_OOP_PHASE_LOCK=0 turns it "
+		    "off)",
+		    (double)period / 1e6, 1e9 / (double)period, (double)g_oop_grid.phase_ns / 1e6,
+		    (double)debug_get_float_option_android_oop_phase_lock_margin_ms());
+	} else if (g_oop_grid.margin_seq != g_oop_grid.margin_seq_seen) {
+		// A woven frame that waited longer for its composition than wanted
+		// could have started that much later, and the other way round. A
+		// tenth of the error per sample, 0.3 ms at most: the samples are two
+		// or three frames old.
+		g_oop_grid.margin_seq_seen = g_oop_grid.margin_seq;
+		const int64_t want = (int64_t)(debug_get_float_option_android_oop_phase_lock_margin_ms() * 1e6f);
+		int64_t step = (g_oop_grid.margin_ns - want) / 10;
+		const int64_t lim = 300 * 1000;
+		step = step > lim ? lim : step < -lim ? -lim : step;
+		int64_t ph = (g_oop_grid.phase_ns + step) % period;
+		g_oop_grid.phase_ns = ph < 0 ? ph + period : ph;
+	}
+	// The first grid wake that is not in the past.
+	const int64_t base = anchor + g_oop_grid.phase_ns;
+	int64_t k = (now_ns - base) / period;
+	int64_t wake = base + k * period;
+	while (wake < now_ns) {
+		wake += period;
+	}
+	const int64_t shift = wake - *inout_wake_up_time_ns;
+	*inout_wake_up_time_ns = wake;
+	*inout_predicted_display_time_ns += shift;
+	g_oop_grid.wakes++;
+	g_oop_grid.shift_sum_ns += shift;
+}
 #endif
 
 
@@ -2241,7 +2516,7 @@ session_render_hud_overlay(struct multi_compositor *mc,
 	data.render_width = render_w;
 	data.render_height = render_h;
 	if (xdev != NULL && xdev->rendering_mode_count > 0) {
-		u_tiling_compute_system_atlas(xdev->rendering_modes, xdev->rendering_mode_count,
+		u_tiling_compute_system_atlas(xdev->rendering_modes, u_device_rendering_modes_envelope_count(xdev),
 		                              &data.swapchain_width, &data.swapchain_height);
 	}
 	data.window_width = fb_width;
@@ -3272,6 +3547,14 @@ black_canvas:; // force_black (minimized) jumps here, skipping all content/view 
 		comp_target_mark_begin(ct, frame_id, now_ns);
 	}
 
+#ifdef XRT_OS_ANDROID
+	// Phase lock: a backed-up present queue is drained by one tick without a
+	// present (android_oop_drain_tick).
+	if (android_oop_drain_tick(ct)) {
+		return;
+	}
+#endif
+
 	// Acquire the next swapchain image from the per-session target
 	uint32_t buffer_index = 0;
 #ifdef XRT_OS_ANDROID
@@ -3736,6 +4019,180 @@ black_canvas:; // force_black (minimized) jumps here, skipping all content/view 
 			// it — which is why in-process Leia 3D works but OOP was black. (#510 M2)
 			xrt_display_processor_set_target_color_view(mc->session_render.display_processor,
 			                                            ct->images[buffer_index].view);
+
+#ifdef XRT_OS_ANDROID
+			// #206 (per-session route): the measured weave->scanout residual,
+			// per weave, exactly as the in-process route publishes it. The
+			// weave start is stamped for this frame's presentID; the residual
+			// comes back with a later frame's display timing. Unsmoothed; 0
+			// (nothing measured within the last second) = the DP's default.
+			if (debug_get_bool_option_android_oop_predicted_scanout()) {
+				const uint64_t weave_start_ns = (uint64_t)os_monotonic_get_ns();
+				// The vsync this present gets, on the panel's grid
+				// (DXR_ANDROID_OOP_SCANOUT_GRID); without a grid yet, or with
+				// the switch off, the residual last measured.
+				static uint64_t prev_target_ns = 0;
+				static uint64_t win_tgt_n = 0, win_tgt_same = 0, win_tgt_short = 0, win_tgt_skip = 0;
+				uint64_t horizon_ns = 0;
+				bool on_grid = false;
+				if (debug_get_bool_option_android_oop_scanout_grid()) {
+					const uint64_t target_ns = comp_target_swapchain_predict_scanout_ns(
+					    ct, weave_start_ns, 1000ULL * U_TIME_1MS_IN_NS);
+					if (target_ns > weave_start_ns) {
+						horizon_ns = target_ns - weave_start_ns;
+						on_grid = true;
+						uint64_t a = 0, period = 0, mseq = 0;
+						int64_t margin = 0;
+						if (prev_target_ns != 0 &&
+						    comp_target_swapchain_get_vsync_grid(ct, weave_start_ns,
+						                                         1000ULL * U_TIME_1MS_IN_NS, &a, &period,
+						                                         &margin, &mseq)) {
+							const int64_t d = (int64_t)target_ns - (int64_t)prev_target_ns;
+							win_tgt_n++;
+							if (d < (int64_t)(period / 4) && d > -(int64_t)(period / 4)) {
+								win_tgt_same++;
+							} else if (d < (int64_t)(period - period / 8)) {
+								win_tgt_short++;
+							} else if (d > (int64_t)(period + period / 2)) {
+								win_tgt_skip++;
+							}
+						}
+						prev_target_ns = target_ns;
+					}
+				} else {
+					comp_target_swapchain_mark_weave_start(ct, weave_start_ns);
+				}
+				if (!on_grid) {
+					prev_target_ns = 0;
+					horizon_ns = comp_target_swapchain_get_weave_to_scanout_ns(
+					    ct, weave_start_ns, 1000ULL * U_TIME_1MS_IN_NS);
+				}
+				{
+					// For the loop's phase lock (DXR_ANDROID_OOP_PHASE_LOCK).
+					uint64_t a = 0, period = 0, mseq = 0;
+					int64_t margin = 0;
+					if (comp_target_swapchain_get_vsync_grid(ct, weave_start_ns, 250ULL * U_TIME_1MS_IN_NS,
+					                                         &a, &period, &margin, &mseq)) {
+						g_oop_grid.anchor_ns = a;
+						g_oop_grid.period_ns = period;
+						g_oop_grid.margin_ns = margin;
+						g_oop_grid.margin_seq = mseq;
+						g_oop_grid.at_ns = weave_start_ns;
+					}
+				}
+				xrt_display_processor_vk_set_predicted_scanout(
+				    (struct xrt_display_processor_vk *)mc->session_render.display_processor, horizon_ns);
+
+				// One WARN when the first horizon goes out, then a 5 s summary
+				// (never per frame): INFO, or WARN with the timing trace on.
+				static bool first_logged = false;
+				static uint64_t last_log_ns = 0, win_n = 0, win_sum = 0, win_min = UINT64_MAX, win_max = 0;
+				static uint64_t win_unknown = 0;
+				static uint64_t win_new = 0, win_repaint = 0;
+				static int64_t win_c2w_sum = 0, win_c2w_min = INT64_MAX, win_c2w_max = 0;
+				static int64_t win_margin_sum = 0, win_margin_min = INT64_MAX, win_margin_max = 0;
+				static uint64_t win_margin_n = 0;
+				if (mc->delivered.render_count == 0) {
+					win_new++;
+					if (mc->delivered.commit_ns != 0) {
+						const int64_t c2w = (int64_t)weave_start_ns - mc->delivered.commit_ns;
+						win_c2w_sum += c2w;
+						win_c2w_min = c2w < win_c2w_min ? c2w : win_c2w_min;
+						win_c2w_max = c2w > win_c2w_max ? c2w : win_c2w_max;
+					}
+				} else {
+					win_repaint++;
+				}
+				{
+					const int64_t m = comp_target_swapchain_get_last_present_margin_ns(ct);
+					if (m >= 0) {
+						win_margin_n++;
+						win_margin_sum += m;
+						win_margin_min = m < win_margin_min ? m : win_margin_min;
+						win_margin_max = m > win_margin_max ? m : win_margin_max;
+					}
+				}
+				if (horizon_ns != 0) {
+					win_n++;
+					win_sum += horizon_ns;
+					win_min = horizon_ns < win_min ? horizon_ns : win_min;
+					win_max = horizon_ns > win_max ? horizon_ns : win_max;
+					if (!first_logged) {
+						first_logged = true;
+						U_LOG_W("#206: per-session (IPC client) route — first measured "
+						        "weave->scanout residual %.1f ms published to the display "
+						        "processor (debug.xrt.DXR_ANDROID_OOP_PREDICTED_SCANOUT=0 turns "
+						        "it off)",
+						        (double)horizon_ns / 1e6);
+					}
+				} else {
+					win_unknown++;
+				}
+				if (weave_start_ns - last_log_ns > 5ULL * U_TIME_1S_IN_NS) {
+					if (last_log_ns != 0) {
+						char line[900];
+						uint64_t ck_exact = 0, ck_late = 0, ck_early = 0;
+						static uint64_t ck_prev[3] = {0, 0, 0};
+						comp_target_swapchain_get_scanout_check(ct, &ck_exact, &ck_late, &ck_early);
+						if (ck_exact + ck_late + ck_early < ck_prev[0] + ck_prev[1] + ck_prev[2]) {
+							ck_prev[0] = ck_prev[1] = ck_prev[2] = 0; // a new swapchain counts from zero
+						}
+						const int n = snprintf(line, sizeof(line),
+						         "#206: per-session route over 5 s — %" PRIu64 " weaves (%" PRIu64
+						         " new frames, %" PRIu64 " repaints); weave->scanout residual mean %.1f "
+						         "min %.1f max %.1f ms (%" PRIu64 " weave(s) with none); layer_commit -> "
+						         "weave of that frame mean %.1f min %.1f max %.1f ms; present margin "
+						         "mean %.1f min %.1f max %.1f ms (n %" PRIu64 ")",
+						         win_new + win_repaint, win_new, win_repaint,
+						         win_n ? (double)win_sum / (double)win_n / 1e6 : 0.0,
+						         win_n ? (double)win_min / 1e6 : 0.0, (double)win_max / 1e6, win_unknown,
+						         win_new ? (double)win_c2w_sum / (double)win_new / 1e6 : 0.0,
+						         win_new ? (double)win_c2w_min / 1e6 : 0.0, (double)win_c2w_max / 1e6,
+						         win_margin_n ? (double)win_margin_sum / (double)win_margin_n / 1e6 : 0.0,
+						         win_margin_n ? (double)win_margin_min / 1e6 : 0.0,
+						         (double)win_margin_max / 1e6, win_margin_n);
+						if (n > 0 && (size_t)n < sizeof(line)) {
+							snprintf(line + n, sizeof(line) - (size_t)n,
+							         "; scan-out target %s: %" PRIu64 " consecutive pair(s), %" PRIu64
+							         " less than a period apart, %" PRIu64 " on the same vsync, %" PRIu64
+							         " more than a period apart; checked against display timing: %" PRIu64
+							         " on the predicted vsync, %" PRIu64 " later, %" PRIu64
+							         " earlier; loop %s, %" PRIu64 " wake(s) on the panel grid (mean shift %.2f "
+							         "ms, phase %.2f ms after a vsync), %" PRIu64 " tick(s) skipped to drain the "
+							         "present queue",
+							         debug_get_bool_option_android_oop_scanout_grid()
+							             ? "on the vsync grid"
+							             : "= now + last residual",
+							         win_tgt_n, win_tgt_short, win_tgt_same, win_tgt_skip,
+							         ck_exact - ck_prev[0], ck_late - ck_prev[1], ck_early - ck_prev[2],
+							         g_oop_grid.locked ? "phase-locked" : "free-running", g_oop_grid.wakes,
+							         g_oop_grid.wakes
+							             ? (double)g_oop_grid.shift_sum_ns / (double)g_oop_grid.wakes / 1e6
+							             : 0.0,
+							         (double)g_oop_grid.phase_ns / 1e6, g_oop_grid.drains);
+						}
+						ck_prev[0] = ck_exact;
+						ck_prev[1] = ck_late;
+						ck_prev[2] = ck_early;
+						win_tgt_n = win_tgt_same = win_tgt_short = win_tgt_skip = 0;
+						g_oop_grid.wakes = 0;
+						g_oop_grid.shift_sum_ns = 0;
+						g_oop_grid.drains = 0;
+						if (debug_get_bool_option_android_oop_timing_trace()) {
+							U_LOG_W("%s", line);
+						} else {
+							U_LOG_I("%s", line);
+						}
+					}
+					last_log_ns = weave_start_ns;
+					win_n = win_sum = win_max = win_unknown = 0;
+					win_min = UINT64_MAX;
+					win_new = win_repaint = win_margin_n = 0;
+					win_c2w_sum = win_c2w_max = win_margin_sum = win_margin_max = 0;
+					win_c2w_min = win_margin_min = INT64_MAX;
+				}
+			}
+#endif
 
 			// Call display processor with atlas input
 			xrt_display_processor_process_atlas(
@@ -6398,10 +6855,32 @@ render_per_session_clients_locked(struct multi_system_compositor *msc, int64_t d
 
 		// Render this session to its own target (black canvas + overlays if hidden)
 		render_session_to_own_target(mc, vk, display_time_ns, hidden);
+		mc->delivered.render_count++;
 
 		// Retire the delivered frame for this session (applied by the main
 		// loop under list_and_timing_lock, #1005).
 		msc->render_retire[k] = true;
+#ifdef XRT_OS_ANDROID
+		// Repaint (DXR_ANDROID_OOP_REPAINT): keep the frame for the next tick
+		// unless a new one replaces it, so every vblank gets a weave for the
+		// eyes of that vblank. Not for a hidden client, and only when every
+		// swapchain of the frame has another image for the client to render.
+		if (!hidden && debug_get_bool_option_android_oop_repaint() && mc->delivered.active) {
+			bool rereadable = mc->delivered.layer_count > 0;
+			for (uint32_t li = 0; li < mc->delivered.layer_count && rereadable; li++) {
+				for (size_t si = 0; si < ARRAY_SIZE(mc->delivered.layers[li].xscs); si++) {
+					const struct xrt_swapchain *xsc = mc->delivered.layers[li].xscs[si];
+					if (xsc != NULL && xsc->image_count < 2) {
+						rereadable = false;
+						break;
+					}
+				}
+			}
+			if (rereadable) {
+				msc->render_retire[k] = false;
+			}
+		}
+#endif
 	}
 }
 #endif // COMP_MULTI_PER_SESSION_TARGET
@@ -6923,8 +7402,22 @@ android_window_transition_locked(struct multi_system_compositor *msc)
 		// directly — an edge here, cleared by the next submit. The weave
 		// mutex guards mc->weave.dp against fini; the submit path never
 		// takes list_and_timing_lock inside it, so the order is safe.
-		if (weave_idle && !mc->weave.idle_released && mc->weave.mutex_initialized) {
-			os_mutex_lock(&mc->weave.mutex);
+		//
+		// TRYLOCK, never block: comp_multi_weave_fini() holds this mutex for
+		// the whole weave-DP destroy — seconds when the vendor's core release
+		// is slow — and that is exactly when a
+		// paused client crosses the idle threshold. Blocking here parked the
+		// IPC mainloop (holding render_lock + list_and_timing_lock) behind
+		// fini; fini then unlocked and DESTROYED the mutex under the waiter,
+		// which never woke, and the client's own destroy blocked on
+		// render_lock forever: xrDestroySession never returned and the app
+		// froze on resume (an emulator's pause -> resume, ~half the runs). A busy
+		// mutex means the client is mid-submit or mid-teardown; this pass is
+		// convergent, so the next tick (50 ms) retries. fini also clears
+		// mutex_initialized under list_and_timing_lock before destroying the
+		// mutex, so the check below can never see a destroyed one.
+		if (weave_idle && !mc->weave.idle_released && mc->weave.mutex_initialized &&
+		    os_mutex_trylock(&mc->weave.mutex) == 0) {
 			// #1387 defect 2: TWO independent things happen on this edge and
 			// they had been fused under one `dp != NULL` guard.
 			//
@@ -7134,6 +7627,12 @@ multi_main_loop(struct multi_system_compositor *msc)
 		    &predicted_gpu_time_ns,        //
 		    &predicted_display_time_ns,    //
 		    &predicted_display_period_ns); //
+
+#ifdef XRT_OS_ANDROID
+		// Phase lock to the panel (DXR_ANDROID_OOP_PHASE_LOCK): the wake and
+		// the display time move together onto the vsync grid.
+		android_oop_phase_lock(os_monotonic_get_ns(), &wake_up_time_ns, &predicted_display_time_ns);
+#endif
 
 		// Do this as soon as we have the new display time.
 		broadcast_timings_to_clients(msc, predicted_display_time_ns);
@@ -7665,6 +8164,23 @@ multi_system_weave_screens_snapshot(struct multi_system_compositor *msc,
 	return gen;
 }
 #endif // XRT_OS_LINUX_DESKTOP || XRT_OS_MACOS
+
+bool
+multi_system_any_display_processor(struct xrt_system_compositor *xsysc)
+{
+	if (xsysc == NULL) {
+		return false;
+	}
+	struct multi_system_compositor *msc = multi_system_compositor(xsysc);
+	bool any = false;
+	os_mutex_lock(&msc->list_and_timing_lock);
+	for (size_t k = 0; k < ARRAY_SIZE(msc->clients) && !any; k++) {
+		struct multi_compositor *mc = msc->clients[k];
+		any = mc != NULL && mc->session_render.initialized && mc->session_render.display_processor != NULL;
+	}
+	os_mutex_unlock(&msc->list_and_timing_lock);
+	return any;
+}
 
 bool
 multi_system_request_display_mode_any(struct xrt_system_compositor *xsysc, bool enable_3d)

@@ -281,7 +281,7 @@ def run_sweep(a, out, report, log, release):
         log(f"CSV export skipped: {e}")
     log(f"{'PASS' if ok else 'FAIL'} sweep: {why}")
     report["sweep"] = {"passed": ok, "summary": why, "report": os.path.join(d, "sweep_report.json"),
-                       "chart": chart, "frames": n}
+                       "chart": chart, "frames": n, "incomplete": rep.get("incomplete")}
     return ok
 
 
@@ -300,7 +300,24 @@ def use_calibration(a, log):
             "estimated per run, and distances can be off by tens of percent")
         return None
     log(f"camera calibration: {path} ({cal.get('created')}, lens spacing {cal['baseline_mm']} mm)")
-    return {"path": cal["path"], "created": cal.get("created"), "baseline_mm": cal["baseline_mm"]}
+    age = calib_age_days(cal)
+    if age is None or age > CALIB_OLD_DAYS:
+        # not refused: the sweep's lens-spacing check stops a calibration that no longer fits
+        log(f"WARNING: camera calibration is {'of unknown age' if age is None else f'{age:.0f} days old'}: "
+            "recalibrate (--calibrate) if the camera or its mount changed")
+    return {"path": cal["path"], "created": cal.get("created"), "baseline_mm": cal["baseline_mm"], "age_days": age}
+
+
+CALIB_OLD_DAYS = 30
+
+
+def calib_age_days(cal, now=None):
+    """Days since the calibration was made, or None when it carries no readable date."""
+    try:
+        made = time.mktime(time.strptime(cal.get("created") or "", "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return None
+    return ((now or time.time()) - made) / 86400.0
 
 
 def run_calibrate(a, log=print):
@@ -476,7 +493,8 @@ def run_distances(a, log=print):
     finally:
         if spk:
             spk.close()
-    summ = distances.summarise(distances.load(root), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
+    # only this run's distances: a reused --out may hold d_*cm folders from an earlier run
+    summ = distances.summarise(distances.load(root, only=cms), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
     if stopped:
         summ["problems"].insert(0, f"stopped: {stopped.reason}")
     page = distances.write(root, summ)
@@ -634,21 +652,24 @@ def finish_context(report, ctx):
 def preflight_mode(a, sim_video):
     """full | quick | off: full before a single run or a series' first; quick (camera + SR) before
     the others; off with --no-preflight, --sim or --replay (no camera to check)."""
-    if sim_video or getattr(a, "no_preflight", False):
+    if sim_video or getattr(a, "replay", None) or getattr(a, "no_preflight", False):
         return "off"
     return getattr(a, "preflight", None) or "full"
 
 
 def gate_on(a, sim_video):
+    """The start gate waits for a camera being placed: a recording (--replay) or a simulated camera
+    already starts where it starts, so auto is off for both."""
     g = getattr(a, "start_gate", "auto") or "auto"
-    return g == "on" or (g == "auto" and not sim_video)
+    return g == "on" or (g == "auto" and not sim_video and not getattr(a, "replay", None))
 
 
 def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_label, target_env, sim_video):
     mode = preflight_mode(a, sim_video)
     if mode != "off":
         pf = preflight.require(None if getattr(a, "replay", None) else a.camera, capture.find_ffmpeg(a.ffmpeg),
-                               quick=(mode == "quick"), log=log)
+                               quick=(mode == "quick"), log=log,
+                               cli=preflight.find_cli(getattr(a, "runtime_json", None)))
         report["preflight"] = pf
         if pf.get("panel"):
             report["context"]["screen"] = pf["panel"]
@@ -689,7 +710,7 @@ def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_la
                 log(f"waiting for the camera: {a.target_cm:g} cm from the screen, at its centre, reading 3D for "
                     f"{gate.HOLD_S:g} s (up to {a.place_timeout:g} s); then {a.live:g} s are recorded")
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
-                   live.camera_frames(a.camera, a.ffmpeg, a.live + (a.place_timeout + 10 if gate else 0)))
+                   live.CameraFrames(a.camera, a.ffmpeg, a.live + (a.place_timeout + 10 if gate else 0)))
             lg = live.guide.make_guide(a, a.max_crosstalk)
             if lg is not None and gate is not None:
                 lg.begin_positioning()
@@ -708,7 +729,7 @@ def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_la
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
                                "report": os.path.join(out, "live", "sweep_report.json"),
                                "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
-                               "guide": rep.get("guide")}
+                               "guide": rep.get("guide"), "incomplete": rep.get("incomplete")}
             if rep.get("start_gate"):
                 report["start_gate"] = rep["start_gate"]
             positions = []
@@ -756,10 +777,12 @@ def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_la
         pos.close()
     report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
                         bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
+    report["incomplete"] = (report.get("sweep") or {}).get("incomplete")
     finish_context(report, ctx)
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
-    log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
+    log(f"{'PASSED' if report['passed'] else 'COULD NOT MEASURE' if report['incomplete'] else 'FAILED'}: "
+        f"{os.path.join(out, 'report.json')}")
     if a.live and a.guide and a.guide_video and a.guide_dump:
         try:                             # the live strips as a video, before the report embeds it
             import make_video
@@ -848,7 +871,7 @@ def parse_args(argv=None):
                     help="calibrate the camera instead of a test: the board goes up, spoken cues say where to hold "
                          "the camera, and the result is saved for every later run (default length: 4 s a pose)")
     ap.add_argument("--calib", metavar="FILE", help="camera calibration to use / to write (default: "
-                    "%%LOCALAPPDATA%%\DisplayXR\weave_qa\camera_calib.json)")
+                    "%%LOCALAPPDATA%%\\DisplayXR\\weave_qa\\camera_calib.json)")
     ap.add_argument("--no-calib", action="store_true", help="ignore the camera calibration (old behaviour: a focal "
                     "length estimated per run)")
     ap.add_argument("--repeat", type=int, default=0, metavar="N",
@@ -905,19 +928,27 @@ def pick_runner(a):
     """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
     if getattr(a, "check", False):
         def check(a):
-            ok, _, _ = preflight.checks(None if a.replay else a.camera, capture.find_ffmpeg(a.ffmpeg))
+            ok, _, _ = preflight.checks(None if a.replay else a.camera, capture.find_ffmpeg(a.ffmpeg),
+                                        cli=preflight.find_cli(getattr(a, "runtime_json", None)))
             print("READY" if ok else "NOT READY")
             if not ok:
                 raise SystemExit(2)
             return {"passed": True}
         return check
     if getattr(a, "calibrate", None) is not None:
-        return lambda a: {"passed": run_calibrate(a)}
+        def calibrate(a):
+            ok = run_calibrate(a)
+            return {"passed": ok, "incomplete": None if ok else "the camera calibration failed (see above)"}
+        return calibrate
     if getattr(a, "light_pair", None):
         def light_pair(a):
             if not (a.sweep or a.live):
                 raise ValueError("--light-pair needs --sweep or --live")
-            return {"passed": bool(run_light_pair(a)["light_changed"])}
+            res = run_light_pair(a)
+            if not res["light_changed"]:
+                return {"passed": False, "incomplete": "the room light did not change between the two runs, so "
+                                                       "the reflection correction could not be checked"}
+            return {"passed": True}
         return light_pair
     if getattr(a, "distances_cm", None):
         def by_distance(a):
@@ -925,7 +956,10 @@ def pick_runner(a):
                 raise ValueError("--distances-cm needs --sweep or --live")
             if getattr(a, "baseline", None) or getattr(a, "save_baseline", None):
                 raise ValueError("--distances-cm does not take --baseline / --save-baseline yet")
-            return {"passed": run_distances(a)["passed"]}
+            summ = run_distances(a)
+            if summ["verdict"] == "INCOMPLETE":
+                return {"passed": False, "incomplete": "; ".join(summ["problems"]) or "a distance has no reading"}
+            return {"passed": summ["passed"]}
         return by_distance
     wants_baseline = bool(getattr(a, "baseline", None) or getattr(a, "save_baseline", None))
     if getattr(a, "repeat", None):
@@ -933,8 +967,12 @@ def pick_runner(a):
             if not (a.sweep or a.live):
                 raise ValueError("--repeat needs --sweep or --live")
             summ = run_repeat(a)
+            if summ["verdict"] == "NOT ENOUGH RUNS" or summ.get("weave_passed") is None:
+                return {"passed": False, "incomplete": "; ".join(summ["problems"]) or
+                        "not every run could be measured"}
             no_regression = baseline_steps(a, summ["out"])
-            return {"passed": summ["verdict"] == "REPEATABLE" and no_regression}
+            # repeatable is not enough: five runs that all fail the same way agree, and still fail
+            return {"passed": summ["verdict"] == "REPEATABLE" and summ["weave_passed"] and no_regression}
         return repeat
     if wants_baseline:
         def with_baseline(a):
@@ -961,6 +999,9 @@ def main_exit_code(a, runner=None):
         return 2
     except Exception as e:  # noqa: BLE001  TargetError, TimeoutExpired, SerialException, ...
         print(f"ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    if report.get("incomplete") and not report.get("passed"):
+        print(f"COULD NOT MEASURE: {report['incomplete']}", file=sys.stderr)
         return 2
     return 0 if report["passed"] else 1
 

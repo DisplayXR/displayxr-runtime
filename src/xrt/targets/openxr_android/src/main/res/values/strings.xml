@@ -23,6 +23,7 @@
     <string name="diag_btn_copy">Copy JSON</string>
     <string name="diag_btn_share">Share report</string>
     <string name="diag_btn_shutdown">Shut down runtime</string>
+    <string name="diag_btn_open_dashboard">Open DXR Dashboard</string>
     <string name="diag_flavor_hybrid">hybrid runtime (in-process + service)</string>
     <string name="diag_live_service_not_running">service not running</string>
     <string name="diag_battery_opt_granted">background exemption: granted</string>

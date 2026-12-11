@@ -71,7 +71,17 @@ FetchContent_Declare(
     #   +[NSCursor hide] there, which gave a double cursor (displayxr-common#83).
     # v2.36.0: DxrLinuxWindow drains XR_DXR_workspace_client_input, so the app gets
     #   mouse + keyboard under the Linux workspace (displayxr-common#93, runtime#2779).
-    GIT_TAG v2.36.0
+    # v2.37.1: PollEvents handles XrEventDataRenderingModeTableChangedDXR and re-reads the
+    #   table into the renderingMode* arrays (displayxr-common#94), so a live 3D-mode change
+    #   (Dashboard picker, ADR-066 C1) reaches the apps' mono/stereo + tile decisions; without it
+    #   an app that began on a 1-view entry kept rendering one eye into every tile (runtime#2852).
+    #   Also the signed mouse-coordinate drag fix (displayxr-common#96).
+    # v2.42.0: dxr::RigAdjustConvergence; camera-mode Alt+wheel now holds the camera-rig gain
+    #   f = m2v*invd*N instead of fading depth at far convergence (displayxr-common#105,
+    #   displayxr-unity#496). Also brings v2.38-v2.41: the shared content browser, gamepad actions
+    #   on /user/gamepad, the 2D/3D keys moving to Ctrl+Shift+3/2/1, and the parallax ramp in
+    #   ModeSwitch.
+    GIT_TAG v2.42.0
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(displayxr_common)

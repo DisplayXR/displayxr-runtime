@@ -8,7 +8,7 @@
  * text + JSON serializers over it. `info` and `selftest` are thin wrappers:
  * they run the query and pick a serializer; the boilerplate that creates an
  * instance, runs vendor plug-in discovery with no compositor, and reads the
- * vendor-neutral display info lives here once. The DisplayXR Dashboard
+ * vendor-neutral display info lives here once. The DXR Dashboard
  * (successor of the #378 Control Panel) and the session-free MCP tools
  * consume the same `--json` shape.
  *
@@ -185,6 +185,10 @@ struct cli_gpu_adapter
 	//! @ref d3d_scanout_adapter_luid returns.
 	uint64_t luid;
 	uint64_t dedicated_vram_bytes;
+	uint32_t vendor_id; //!< PCI vendor id (DXGI_ADAPTER_DESC1::VendorId)
+	uint32_t device_id; //!< PCI device id
+	//! The user-mode driver version, "a.b.c.d" (IDXGIAdapter::CheckInterfaceSupport); "" when unknown.
+	char driver_version[32];
 };
 
 /*!

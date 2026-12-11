@@ -18,6 +18,14 @@
  * remote endpoint's header, `conv run --facts` and this writer share one
  * vocabulary.
  *
+ * Where the block lives: SOG v3 files may carry it in their application-defined
+ * `extras`, as `extras.displayxr.camera`; v2 files carry it as the top-level
+ * `camera`. Readers take `extras.displayxr.camera` first (when it is an object)
+ * and fall back to the top level, the order of the web reader. Both places count
+ * when deciding whether a block is the author's. The writer still adds a NEW
+ * block at the top level (every shipped reader finds it there) and replaces an
+ * earlier auto block wherever it is.
+ *
  * SOG archives are rewritten entry by entry: every other entry keeps its
  * compressed bytes; `meta.json` is written stored. A `meta.json` that is
  * itself deflated is refused (writers of the contract store it).
@@ -41,6 +49,20 @@ typedef struct cJSON cJSON;
 
 //! Spark refuses a larger meta.json; the writer never produces one.
 #define CONV_SOG_META_MAX_BYTES 65536u
+
+/*!
+ * The newest SOG `meta.json` `version` this runtime reads (splat-transform's v3).
+ * A meta.json with a larger (or non-integer) version is refused: the reader
+ * ignores its camera block, and the writer leaves the file alone.
+ */
+#define CONV_SOG_VERSION_MAX 3u
+
+/*!
+ * The newest `extras.displayxr.version` this runtime reads (the namespace the
+ * gallery writes as `{version: 1, camera, collision}`). A newer namespace is not
+ * read (the reader falls back to the top-level `camera`) and not rewritten.
+ */
+#define CONV_SOG_DXR_EXTRAS_VERSION_MAX 1u
 
 /*!
  * The facts of a splat job as X-DXR-Result-shaped JSON (caller frees with
@@ -74,7 +96,10 @@ conv_camera_block_result_str(enum conv_camera_block_result r);
 /*!
  * @p meta_json with @p block as its `camera` key (inserted right after `count`,
  * other keys in order), into a malloc'd *@p out (NULL when KEPT_AUTHORED or
- * ERROR).
+ * ERROR). An earlier auto block in `extras.displayxr.camera` is replaced there
+ * instead (and any top-level auto block it shadowed is dropped). An authored
+ * block in either place is KEPT_AUTHORED; a meta.json whose `version` is above
+ * CONV_SOG_VERSION_MAX (or not an integer) is ERROR, untouched.
  */
 enum conv_camera_block_result
 conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **out, char *err, size_t err_size);
@@ -105,13 +130,50 @@ void
 conv_splat_facts_scale_intrinsics(cJSON *facts, double sx, double sy);
 
 /*!
+ * Re-express a camera block's `intrinsics` in the caller's pixels, in place,
+ * with EXACTLY the rule conv_splat_facts_scale_intrinsics applies to the facts
+ * (fx, cx, width by @p sx; fy, cy, height by @p sy; width / height rounded), so
+ * the block and the facts of one lift result agree to the same digits (#2836).
+ * Only `intrinsics` changes: every other key, and the key order, is kept.
+ *
+ * No change (false) when @p block is not an object, it has no `intrinsics`,
+ * the scale is 1, 1 (or not positive), or the intrinsics are malformed (not an
+ * object, or one of the six keys present but not a finite number: logged once
+ * as a WARN, the block is left exactly as authored). True when rescaled.
+ */
+bool
+conv_camera_block_scale_intrinsics(cJSON *block, double sx, double sy);
+
+/*!
+ * The runtime cropped the caller's photo before the provider saw it (the
+ * letterbox bars of a video frame): re-express @p obj's `intrinsics` (facts or
+ * a camera block, already in the caller's pixel SCALE, see
+ * conv_splat_facts_scale_intrinsics) in the caller's FULL frame, in place:
+ * cx += @p ox, cy += @p oy, width = @p full_w, height = @p full_h. fx / fy are
+ * unchanged (a crop keeps the focal). The splats then sit exactly where the
+ * picture sat in the frame the caller submitted, and the bars stay empty.
+ *
+ * No change (false) when @p obj has no `intrinsics` object, a present key is
+ * not a finite number, or there is nothing to do (no offset, same size).
+ */
+bool
+conv_intrinsics_uncrop(cJSON *obj, double ox, double oy, uint32_t full_w, uint32_t full_h);
+
+/*!
  * The camera block a lift caller receives with a GAUSSIANS blob (XR_DXR_lift
  * spec 6): the SAME v2 object `conv run --camera-block auto` writes into a SOG,
  * built by the RUNTIME from the common facts schema whatever provider made the
  * splats, so a consumer parses it exactly like a SOG's `meta.json` camera.
  *
+ * @p facts are already in the caller's pixels; @p src_scale_x / @p src_scale_y
+ * are the scale they were given (conv_splat_facts_scale_intrinsics; 1, 1 when
+ * the photo was not downscaled).
+ *
  *  - A SOG blob that already carries an AUTHORED camera block (any `camera`
- *    whose `source` is not "auto"): that block, verbatim.
+ *    whose `source` is not "auto"): that block, with only its `intrinsics`
+ *    re-expressed in the caller's pixels (conv_camera_block_scale_intrinsics
+ *    with @p src_scale_x / @p src_scale_y; verbatim at 1, 1). The result is a
+ *    view of the file: the blob itself is never rewritten (#2836).
  *  - Else conv_camera_block_from_facts(); when the facts lack intrinsics, the
  *    same block without `intrinsics` (a viewer estimates them; never a
  *    nominal field of view).
@@ -124,8 +186,14 @@ conv_splat_facts_scale_intrinsics(cJSON *facts, double sx, double sy);
  * caller frees with cJSON_Delete); NULL with @p err for other formats.
  */
 cJSON *
-conv_lift_camera_block(
-    const cJSON *facts, const uint8_t *blob, size_t size, uint32_t conv_blob_format, char *err, size_t err_size);
+conv_lift_camera_block(const cJSON *facts,
+                       double src_scale_x,
+                       double src_scale_y,
+                       const uint8_t *blob,
+                       size_t size,
+                       uint32_t conv_blob_format,
+                       char *err,
+                       size_t err_size);
 
 #ifdef __cplusplus
 }

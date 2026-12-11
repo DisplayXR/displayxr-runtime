@@ -640,7 +640,7 @@ def chart_map(fr_all, view):
 
 # ------------------------------------------------------------------ more measurements (measure.py)
 def brightness_section(rep, bin_mm=20.0):
-    """Ask 3: how much the white (the reference row, lit in both views) changes from frame to frame,
+    """Brightness stability: how much the white (the reference row, lit in both views) changes from frame to frame,
     per sweep and by camera position. None when the sweep has no brightness readings."""
     br = rep.get("brightness") or {}
     if not any((br.get(l) or {}).get("rms_pct") is not None for l in "LR"):

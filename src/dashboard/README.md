@@ -1,4 +1,4 @@
-# DisplayXR Dashboard
+# DXR Dashboard
 
 `displayxr-dashboard.exe` — the runtime's desktop dashboard (Avalonia 11 / .NET 10), the
 successor of the ImGui Control Panel (`displayxr-control-panel.exe`, now removed; the
@@ -13,6 +13,7 @@ the sibling `displayxr-cli.exe`, rendering its JSON.
 | Home | the status feed; `info --json` once per show and on Refresh; `dp list --json` (each screen's effective DP, read-only); `selftest --json` on click | `runtime activate`, `dp reset` (only when a machine-wide override is set) |
 | Displays | the status feed (screens, desktop map); `dp list --json` for the per-screen selector (its options: that screen's `candidates`) | `dp use <id> --screen <key>`, `dp reset --screen <key>`; the camera calibration verbs (below) |
 | Components | the status feed (clients by class; per screen `eye_tracking.viewer_source` / `viewer_reason` / `viewer_policy` for the tracking card); `info --json` (incl. `tracking_providers`: probe results, the primary screen's arbitration); `workspace list --json`; `dp options <id> --json` (a display driver's Options, below); `dp\|input\|conv\|tracking list --json` (ADR-054 N3e: `enabled`, `enabled_source`, `preferred`, `provenance`, conv `built_in`, tracking `first`, `policy.policy_lock`; ADR-054 N5: each row's `licence` object, shown in the row's Details as a *Licence* line — `unlicensed`, `licence expired`, `trial until <date>`, `licensed`, or `included with your display` when the entitlement comes with the hardware; nothing for a component with no licence to report. The Dashboard only shows it: the component decides it) | `workspace set <id> --hotkey <combo>` / `--no-hotkey` / `--mode auto\|disabled`, `workspace reset <id>` (back to the runtime default, Ctrl+Shift+Space / auto), `workspace launch <id>`; `dp set <id> <KEY> <value>` / `dp unset <id> <KEY>` (Options); `dp\|input\|conv enable\|disable <id>`, `dp\|input use <id>` / `reset`, `input use <id> --app <exe>` / `input reset --app <exe>` (the Input card's **Per app** table, ADR-034 Am.5: each pinned or running app's pin per role family and its live holder from `input list --json` `per_app` + `holders`; per user only — no machine-wide per-app pin exists — and disabled under `Policy\Lock`), `conv use <task> <id>` / `conv reset <task>\|all` (per user; `--machine` only from an elevated dashboard, otherwise every control's `--machine` command — Enabled, "Use this one", "Choose automatically" — is shown for an administrator, in the row's Details). No Enabled or "Use this one" on the built-in `dp-lift` row; under `Policy\Lock` the class shows "Managed by your administrator" (the technical `Policy\Lock` line is in each row's Details) and its per-user controls are disabled (for tracking, the per-user "Use this one" / "Choose automatically" too). **Viewer tracking** (tracking providers, ADR-054 N6): `tracking enable\|disable <id>`, `tracking use <id>` / `tracking reset` (then re-reads `tracking list --json` and `info --json`); per screen the viewer source and why (provider; standby: the display tracks; no source; source paused; FIXED / OWN) beside the display's viewer policy, with a link to Displays on provider-served screens, where the display's card has **Calibrate camera…**, which opens the calibration window (below): `tracking calibrate --screen <key> --watch --json` (long-lived), `tracking calibrate solve --in <tmp> --mode b --eye mid --reject-mm 5 --json`, `tracking calibrate apply --screen <key> --camera <key> --pose <setting> --provider <id> --rms-mm <rms> --samples <n> --mode b [--depth-scale <iris>] --json` (writes the runtime-owned camera calibration store, shared by every provider; `--provider` is accepted and ignored; then re-reads `tracking list --json` and `info --json`) |
+| Components (2D-to-3D models built on this PC, conversion-provider-discovery.md §5.6.5) | `conv models list --json` (each model's `local_build`, `license_accepted`; the root's `research` and `machine`); the licence text file it names, shown only when its sha256 matches | `conv research on` then `conv models fetch <pack> --model <name> --accept-license <id> --events` (Build, with the tick; the NDJSON stream drives the progress), `conv models cancel <pack> --model <name>`, `conv models remove <pack> --model <name> --json`, `conv models license withdraw <id> --json`; Get / Update the builder installs its catalog item through `dxr-get` like every other install |
 | Components (catalog side) | the install engine's `dxr-get list --json --no-runtime` (one call: state, versions, detection, sizes, compatibility, prerequisites), `dxr-get list --installed --json` when offline; `dp\|input\|conv\|tracking list --json` for an installed item's `licence` object | `dxr-get install <id> --yes --json --no-runtime`, `dxr-get uninstall <id> --json` (elevated for that one run, see below); `displayxr-cli <class> activate <id> @<key file> --json`; `displayxr-cli <class> activate-begin <id> --json` (Buy) |
 | Settings (`settings`; `performance` opens it) | `perf list --json`, `info --json` (adapters), `workspace list --json` | `perf set` / `perf reset`; the spatial desktop's `workspace set` / `reset` / `launch` (as on Components) |
 | Troubleshooting > Running 3D apps (`windows` opens it) | the status feed (clients; present owners and status readers by role) | — |
@@ -179,7 +180,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   below it in the same box. Every section card takes the full width, one per row. Under them, a row the catalog knows has
   **Install** / **Update**, **Details** (what it does, version, size, publisher, category, each
   external prerequisite with *Ready* / *Included* / *Get it first* and a link to its maker for an
-  unmet one, the licence block, **Uninstall**). *Works with your display* (`detected: high`) is a
+  unmet one, or *Update* ("Will be updated to the commercial build.") when the engine says `action: update`, the licence block, **Uninstall**). *Works with your display* (`detected: high`) is a
   chip on the row; Details says the same in one fixed sentence; the engine's `evidence` string (internal panel codes) is parsed and never shown. An item the engine would refuse
   (`compatible: false`) has no button and one calm line; the engine's own reason is in its detail.
 - **What a row shows, and what is in Details** (`ComponentRow.Face`). On the row: the name, the status
@@ -377,10 +378,15 @@ lines, the scope and command-line notes, the catalog detail and the removal sent
 
   | Driver | Key | Label | Control | Values shown |
   |---|---|---|---|---|
-  | simulated display (`sim-display`) | `OUTPUT` | 3D preview kind | drop-down | Red / cyan (anaglyph) `anaglyph`, Side by side `sbs`, Side by side, squeezed `squeezed` (also `squeezed_sbs`), Four views (2x2) `quad`, Interlaced `interlaced` (also `interlace`), Blend `blend`. `2d` / `passthrough` are not offered (Start in and Always 2D cover 2D); a stored one reads "No 3D preview kind is chosen: apps stay in 2D", nothing selected, and Start in then carries "Has no effect until a 3D preview kind is chosen." No top-and-bottom kind exists. |
-  | simulated display | `START_3D` | Start in | two-way choice | 2D `0`, 3D preview `1` |
+  | simulated display (`sim-display`) | `OUTPUT` | 3D preview kind | drop-down | Red / cyan (anaglyph) `anaglyph`, Side by side `sbs`, Side by side, squeezed `squeezed` (also `squeezed_sbs`), Four views (2x2) `quad`, Interlaced `interlaced` (also `interlace`), Blend `blend`. `2d` / `passthrough` are not offered (Always 2D covers 2D); a stored one reads "No 3D preview kind is chosen: apps stay in 2D", nothing selected. No top-and-bottom kind exists. `START_3D` has no friendly control any more: it is a deprecated no-op (ADR-065 Amendment 1: the app picks its start mode) and shows only in the raw list. |
   | simulated display | `FORCE_MODE` | Always 2D | switch | on writes `0`; off always writes the default `-1` for this user (never an unset: `dp options` shows only the winning layer, so an unset could leave a machine-wide value winning); "Use the default" unsets; a stored `1` shows as its own state, *Always 3D preview*, with "Use the default" |
   | any driver | `MULTI_VIEWER` | Several viewers | drop-down | Follow the display's own setting `system`, On `on`, Off `off` |
+
+  `MULTI_VIEWER` is also an alias since [ADR-066 Amendment 1](../../docs/adr/ADR-066-live-display-driver-settings-envelope-sizing.md#amendment-1-2026-11-25-leiasr-multi-viewer-is-a-declared-3d-entry):
+  on a Windows Leia screen whose SR runtime can weave for several viewers, the plug-in declares
+  "LeiaSR multi-viewer" as its own 3D mode, so the choice is offered per screen as a 3D mode, and
+  `on` only makes that entry the default of a screen with no stored choice (which the runtime
+  applies live). Elsewhere it is the start-up driver setting it always was.
 
   The four-view kind carries "For checking four-view apps. Most apps show only two of the views, or
   stay in 2D." under the control while it is in force. The CLI's JSON has no per-value view count
@@ -467,7 +473,13 @@ scale). Method: [tracking-provider-discovery.md §6](../../docs/specs/runtime/tr
   background" (headless), the technical source line in its tooltip. A headless snapshot also
   shows the banner "DisplayXR isn't running in the background" (`StatusText.NotRunningText`:
   what the pages show and what is missing; it does not promise that 3D apps work meanwhile).
-  **Copy report** copies the full status snapshot as JSON (unchanged).
+  **Copy report** runs `displayxr-cli report --json` (versions, OS, the status snapshot, `info`,
+  the ActiveRuntime chain, installed components, providers and the newest log tails, redacted
+  by the CLI) and copies that document. If the CLI is missing, too old, times out or fails, it
+  copies the status snapshot the feed holds instead (the old behaviour) and the toast says why.
+  **Save report…** opens a save dialog and runs `displayxr-cli report --json --zip <path>`
+  (report.json plus the newest logs, 5 MB in all); the toast gives the outcome from the CLI's
+  result object. One report at a time (`Model/SupportReport.cs`, `SupportReportTests`).
 - `info --json` (≈ 10 s: it loads every plug-in) is never polled.
 - Every child is in a kill-on-close job object: no `displayxr-cli` outlives the dashboard.
 - One dashboard per logon session (a second launch raises the first): each one holds a
@@ -495,13 +507,13 @@ Needs the .NET 10 SDK. Output: `_package\bin\displayxr-dashboard.exe` (~47 MB,
 self-contained, compressed single file). CI: the `Dashboard` job in `build-windows.yml`
 (tests + artifact `DisplayXR-Dashboard`); the `Runtime` job publishes it into the package
 before the installer, which installs it beside `displayxr-cli.exe` with a Start-menu
-shortcut "DisplayXR Dashboard".
+shortcut "DXR Dashboard".
 
 ## Linux
 
 The `.deb` and the tarball ship it (`scripts/package_deb_linux.sh`,
 `scripts/package_linux.sh`): `/usr/lib/displayxr/bin/displayxr-dashboard` (tarball:
-`bin/displayxr-dashboard`) beside `displayxr-cli`, plus a "DisplayXR Dashboard" menu entry
+`bin/displayxr-dashboard`) beside `displayxr-cli`, plus a "DXR Dashboard" menu entry
 and icon from `scripts/linux/dashboard/`. Published as
 
 ```bash
@@ -519,10 +531,51 @@ artifact for both packages). On Linux the CLI is resolved next to the binary, th
 `/usr/lib/displayxr/bin`, `~/.local/share/displayxr/bin`, `/usr/bin`. The Windows-only
 parts (the job object, raising the first instance) are no-ops there.
 
+## macOS
+
+The runtime `.pkg` (`installer/macos/build_installer.sh`) ships it as
+**`/Applications/DXR Dashboard.app`**, inside the runtime component (so the meta-installer
+bundle, which re-wraps only `runtime.pkg`, carries it too). Built by
+`installer/macos/create_dashboard_app.sh`:
+
+```bash
+dotnet publish src/dashboard/DisplayXR.Dashboard/DisplayXR.Dashboard.csproj -c Release -r osx-arm64 \
+  --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false \
+  -p:PublishTrimmed=false -p:EnableCompressionInSingleFile=true -o "<app>/Contents/MacOS"
+```
+
+- **osx-arm64 only**, like the runtime `.pkg` (built on Apple-silicon runners against Homebrew's
+  arm64 Vulkan / MoltenVK). Self-contained: no .NET on the Mac.
+- **Single file, natives beside it** (unlike Windows / Linux): `Contents/MacOS` holds the
+  executable and the Skia / HarfBuzz / AvaloniaNative dylibs (thinned to arm64, `@rpath` ids), all
+  Mach-O. Extracted natives (`~/.net`) would carry no Developer ID signature and fail library
+  validation, and a plain directory publish puts ~200 managed `.dll` files in `Contents/MacOS`,
+  which `codesign` treats as unsigned code. ~48 MB.
+- **Signing** is the runtime's: `sign-tree` signs the bundle with the payload (ad-hoc on PR / main
+  builds; Developer ID + hardened runtime on canonical `v*` tags, and the `.pkg` is notarized and
+  stapled). Under the hardened runtime CoreCLR needs `com.apple.security.cs.allow-jit`
+  (`installer/macos/entitlements/dotnet-app.entitlements`); without it the app dies at start
+  ("Failed to create CoreCLR, HRESULT: 0x80070008").
+- `Info.plist`: `com.displayxr.dashboard`, `LSMinimumSystemVersion` 13.0 (the `.pkg`'s floor), the
+  icon from `installer/macos/DisplayXRDashboard.icns`. Launched from Finder / Launchpad as the
+  user, so it is never elevated.
+- **The CLI**: the bundle carries none. The Dashboard runs
+  `/Library/Application Support/DisplayXR/bin/displayxr-cli`, the copy beside the service (the only
+  one the service admits as a status reader, #960), then the postinstall's `/usr/local/bin` link.
+- **What differs on macOS**: the catalog has no install engine yet, so Components lists what is
+  installed and shows "Installs come from the Download page for now"; there is no ActiveRuntime
+  switcher (`runtime` is a Windows verb; the `.pkg` registers the runtime); the Windows-only levers
+  (`DXR_D3D_*`, `DXR_HUB`, …) are listed under Troubleshooting > Advanced at their defaults; the job
+  object and "raise the first instance" are no-ops (Launch Services brings an open app to the front).
+- The uninstaller (`/Library/Application Support/DisplayXR/uninstall.sh`) removes the app.
+- CI: `build-macos.yml` `BuildInstaller` runs the tests on macOS, builds the `.pkg` with
+  `DXR_REQUIRE_DASHBOARD=1`, and checks the app is in the payload, its `Info.plist`, its signature
+  (and `allow-jit` on signed builds) and that `--version` runs.
+
 ## Run and debug
 
-- The CLI is resolved next to the exe, then `C:\Program Files\DisplayXR\Runtime` (Linux:
-  see above); `DXR_DASHBOARD_CLI=<path>` overrides it (development).
+- The CLI is resolved next to the exe, then `C:\Program Files\DisplayXR\Runtime` (Linux,
+  macOS: see above); `DXR_DASHBOARD_CLI=<path>` overrides it (development).
 - **Run the CLI that sits beside the running service.** The service admits a DIAG client
   (the status feed) only from its own directory (#960); any other `displayxr-cli` is
   admitted as APP and refused the status read. The CLI then says so on stderr and shows
@@ -546,7 +599,7 @@ parts (the job object, raising the first instance) are no-ops there.
   `unset` for that display driver. A `workspace-list.json` beside the fixture simulates the
   `workspace list|set|launch` verbs in memory, and a `dp-machine-override.txt` (one plug-in
   id) simulates a machine-wide `PreferredPlugin` that a global `dp reset` clears.
-- Log: `%LOCALAPPDATA%\DisplayXR\dashboard.log` — lifecycle, child starts / exits, and
+- Log: `%LOCALAPPDATA%\DisplayXR\dashboard.log` (macOS: `~/Library/Application Support/DisplayXR/dashboard.log`) — lifecycle, child starts / exits, and
   every exception (unhandled AppDomain / TaskScheduler / Dispatcher handlers log and keep
   going). Troubleshooting > Advanced shows its path and the session's error count.
 - From an elevated shell, launch it through Explorer to drop elevation:

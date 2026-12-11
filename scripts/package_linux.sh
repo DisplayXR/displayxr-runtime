@@ -12,10 +12,13 @@
 #       provider's supervised host process, spawned by the service from its own directory)
 #   bin/displayxr-conversion-host  (ADR-053 D5: the conversion-provider satellite,
 #       spawned by the service from its own directory)
+#   bin/dxr-get  (the catalog's install engine, ADR-064 step 5; displayxr-cli finds it here)
 #   bin/displayxr-gnome-extension-enable
-#   bin/displayxr-dashboard  (the DisplayXR Dashboard: self-contained .NET single
+#   bin/displayxr-restart-service  (install.sh stops a running displayxr.service
+#       with it before copying over the binaries it runs from)
+#   bin/displayxr-dashboard  (the DXR Dashboard: self-contained .NET single
 #       file, beside the displayxr-cli it runs; from resolve_dashboard_bin.sh)
-#   share/applications/displayxr-dashboard.desktop.in + share/icons/displayxr-dashboard.png
+#   share/applications/displayxr-dashboard.desktop.in + share/icons/displayxr-dashboard.png + share/icons/hicolor/<N>x<N>/apps/
 #       (install.sh writes the menu entry with the installed path)
 #   lib/openxr_displayxr.so
 #   lib/libVkLayer_DXR_queue_lock.so + share/vulkan/VkLayer_DXR_queue_lock.json.in
@@ -82,6 +85,17 @@ SERVICE_BIN="$(find "$BUILD_DIR/src/xrt/targets/service" -maxdepth 1 -name displ
 HOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-conversion-host -type f 2>/dev/null | head -1 || true)"
 # Tracking-provider-discovery §4a: the viewer-tracking host, same rule.
 TRACKHOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-tracking-host -type f 2>/dev/null | head -1 || true)"
+# ADR-064 step 5: the catalog's install engine (needs libcurl4-openssl-dev to build).
+DXRGET_BIN="$(find "$BUILD_DIR/src/xrt/targets/get" -maxdepth 1 -name dxr-get -type f 2>/dev/null | head -1 || true)"
+[ -n "$DXRGET_BIN" ] || {
+    echo "error: dxr-get not built under $BUILD_DIR/src/xrt/targets/get — the tarball ships it (ADR-064" >&2
+    echo "       step 5). Install libcurl4-openssl-dev and rebuild (build_linux.sh --clean)." >&2
+    exit 1
+}
+if grep -aq "TEST ROOT KEY BUILD" "$DXRGET_BIN"; then
+    echo "error: $DXRGET_BIN is a TEST ROOT KEY build of dxr-get — it must not ship." >&2
+    exit 1
+fi
 PLUGIN_SO="$(find "$BUILD_DIR/src/xrt/drivers" -name "DisplayXR-SimDisplay.so" -type f | head -1)"
 # ADR-054 §2 clause 3: every component class ships its sim_* reference. Both
 # decline at probe until their ENABLE setting is on, so staging them changes
@@ -134,7 +148,7 @@ fi
 # why this is a strings check rather than a NEEDED one).
 "$ROOT/scripts/check_linux_runtime_wayland.sh" "$RUNTIME_SO" || exit 1
 
-# The DisplayXR Dashboard — same source as the .deb's (see package_deb_linux.sh).
+# The DXR Dashboard — same source as the .deb's (see package_deb_linux.sh).
 DASH_TMP="$(mktemp -d)"
 trap 'rm -rf "$DASH_TMP"' EXIT
 DASHBOARD_BIN="$("$ROOT/scripts/linux/dashboard/resolve_dashboard_bin.sh" "$DASH_TMP")"
@@ -185,10 +199,15 @@ if [ -n "$DASHBOARD_BIN" ]; then
     mkdir -p "$STAGE/share/applications" "$STAGE/share/icons"
     cp "$ROOT/scripts/linux/dashboard/displayxr-dashboard.desktop.in" "$STAGE/share/applications/"
     cp "$ROOT/scripts/linux/dashboard/displayxr-dashboard.png" "$STAGE/share/icons/"
+    cp -R "$ROOT/scripts/linux/dashboard/hicolor" "$STAGE/share/icons/"
 fi
 cp "$SERVICE_BIN" "$STAGE/bin/"
 cp "$HOST_BIN" "$STAGE/bin/"
 cp "$TRACKHOST_BIN" "$STAGE/bin/"
+# Beside displayxr-cli, which finds it there. A user-level install leaves it
+# owned by the user, so `displayxr-cli catalog` will not start it as root
+# (--allow-unsigned-engine, or `sudo dxr-get ...`); a --system install is root's.
+cp "$DXRGET_BIN" "$STAGE/bin/"
 cp "$ROOT/scripts/linux/systemd/displayxr.socket" "$ROOT/scripts/linux/systemd/displayxr.service.in" \
     "$STAGE/share/systemd/user/"
 cp "$RUNTIME_SO" "$STAGE/lib/"
@@ -200,6 +219,7 @@ cp "$ROOT/src/xrt/targets/vk_layer/VkLayer_DXR_queue_lock.json.in" "$STAGE/share
 cp "$ROOT/src/xrt/targets/vk_layer/VkLayer_DXR_queue_lock_implicit.json.in" "$STAGE/share/vulkan/"  # #886
 for f in $EXT_FILES; do cp "$EXT_SRC/$f" "$STAGE/share/gnome-shell/extensions/$EXT_UUID/"; done
 install -m 0755 "$ROOT/scripts/linux/displayxr-gnome-extension-enable" "$STAGE/bin/"
+install -m 0755 "$ROOT/scripts/linux/displayxr-restart-service" "$STAGE/bin/"
 cp "$ROOT/scripts/linux/install.sh" "$ROOT/scripts/linux/uninstall.sh" "$STAGE/"
 chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh"
 echo "$VERSION" > "$STAGE/VERSION"
@@ -266,7 +286,7 @@ Check it is running:
 
 ## Dashboard
 
-\`install.sh\` adds "DisplayXR Dashboard" to your applications menu
+\`install.sh\` adds "DXR Dashboard" to your applications menu
 (\`bin/displayxr-dashboard\`, beside the displayxr-cli it runs). It needs a
 desktop session's fontconfig and X11 client libraries (present on every
 desktop); \`displayxr-dashboard --version\` runs without a display.

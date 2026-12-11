@@ -123,6 +123,7 @@ class DashboardActivity : AppCompatActivity() {
         // process at xrCreateInstance, not at build time.
         findViewById<TextView>(R.id.textFlavor).text = getString(R.string.diag_flavor_hybrid)
 
+        findViewById<Button>(R.id.btnOpenDashboard).setOnClickListener { openDxrDashboard() }
         findViewById<Button>(R.id.btnRefresh).setOnClickListener { runQuery() }
         findViewById<Button>(R.id.btnCopyJson).setOnClickListener { copyJson() }
         findViewById<Button>(R.id.btnShare).setOnClickListener { shareJson() }
@@ -152,6 +153,22 @@ class DashboardActivity : AppCompatActivity() {
         tx.commit()
 
         runQuery()
+    }
+
+    /*
+     * Installs and updates belong to the DXR Dashboard app (com.displayxr.installer), never to the
+     * runtime: a runtime that replaced itself would kill its own process and every connected 3D app
+     * mid-update. Without the dashboard installed, open the release page that carries its APK.
+     */
+    private fun openDxrDashboard() {
+        val launch = packageManager.getLaunchIntentForPackage(RuntimeStatusProvider.DASHBOARD_PACKAGE)
+        val intent =
+            launch ?: Intent(Intent.ACTION_VIEW, Uri.parse(DXR_DASHBOARD_DOWNLOAD_URL))
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, DXR_DASHBOARD_DOWNLOAD_URL, Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onResume() {
@@ -590,6 +607,10 @@ class DashboardActivity : AppCompatActivity() {
         private const val DIAG_CLIENT_NAME = "displayxr-diag"
         private const val TAG = "DashboardActivity"
         private const val PREFS_NAME = "displayxr_dashboard"
+
+        /** Where DXR Dashboard (DisplayXR-Installer-<ver>.apk) is published. */
+        private const val DXR_DASHBOARD_DOWNLOAD_URL =
+            "https://github.com/DisplayXR/displayxr-installer/releases/latest"
         private const val PREF_BATTERY_OPT_ASKED = "battery_opt_asked"
         private const val PREF_BATTERY_OPT_PENDING = "battery_opt_pending"
         private const val PREF_CAMERA_ASKED = "camera_asked"

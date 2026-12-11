@@ -79,6 +79,59 @@ os_display_native_source_str(enum os_display_native_source src)
 }
 
 /*!
+ * Where a monitor's rect (@ref os_display_desktop_info::left .. height) came
+ * from. Zero is every platform's own window system, so only a fallback has to
+ * say anything.
+ */
+enum os_display_rect_source
+{
+	//! The window system the OS places windows with: GDI on Windows,
+	//! CoreGraphics on macOS, X11/RandR (incl. XWayland) on desktop Linux.
+	OS_DISPLAY_RECT_SOURCE_WINDOW_SYSTEM = 0,
+	//! Desktop Linux with no X11 display to ask (no DISPLAY in the process's
+	//! environment, or the connection failed): synthesised from the
+	//! compositor's own monitor layout (Mutter DisplayConfig). See
+	//! os_display_mutter_to_desktop for the coordinate space.
+	OS_DISPLAY_RECT_SOURCE_COMPOSITOR = 1,
+	//! No placement source answered (headless resolvers use this in their
+	//! decision; never stored on a record that was written).
+	OS_DISPLAY_RECT_SOURCE_NONE = 2,
+};
+
+//! Short name of a @ref os_display_rect_source, for logs.
+static inline const char *
+os_display_rect_source_str(enum os_display_rect_source src)
+{
+	switch (src) {
+	case OS_DISPLAY_RECT_SOURCE_WINDOW_SYSTEM: return "window system";
+	case OS_DISPLAY_RECT_SOURCE_COMPOSITOR: return "compositor (Mutter DisplayConfig)";
+	case OS_DISPLAY_RECT_SOURCE_NONE:
+	default: return "none";
+	}
+}
+
+/*!
+ * Which desktop-display variables the process's environment carries. A
+ * systemd user unit inherits its manager's environment, which can lose
+ * DISPLAY / WAYLAND_DISPLAY (the 2026-11-30 ds1-linux incident): the service
+ * then has no X11 desktop to read monitor positions from. Pure getenv.
+ */
+struct os_display_session_env
+{
+	bool have_x11;     //!< DISPLAY is set and non-empty.
+	bool have_wayland; //!< WAYLAND_DISPLAY is set and non-empty.
+	//! The missing variable names, space-separated ("" when both are set).
+	char missing[40];
+};
+
+/*!
+ * Fill @p out from the process environment. Desktop Linux only (implemented
+ * next to the X11 resolver); other platforms have no such variables.
+ */
+void
+os_display_session_env_read(struct os_display_session_env *out);
+
+/*!
  * Desktop geometry and identity of one monitor.
  */
 struct os_display_desktop_info
@@ -194,6 +247,9 @@ struct os_display_desktop_info
 	uint32_t preferred_width;
 	uint32_t preferred_height;
 	/*! @} */
+
+	//! Where the rect came from (zero = the platform's window system).
+	enum os_display_rect_source rect_source;
 };
 
 /*!

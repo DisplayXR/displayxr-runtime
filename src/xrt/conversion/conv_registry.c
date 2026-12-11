@@ -120,6 +120,9 @@ conv_registry_set_usable(struct conv_registry *reg, uint32_t provider, bool usab
 {
 	if (provider < reg->provider_count) {
 		reg->providers[provider].usable = usable;
+		// The loader's verdict owns the flag now: a later READY status must
+		// not override a reject (#2828).
+		reg->providers[provider].platform_unusable = false;
 	}
 }
 
@@ -394,6 +397,14 @@ conv_registry_describe(struct conv_registry *reg, uint32_t pi, uint64_t now_ns)
 			if (st.state == CONV_PLATFORM_STATE_PLATFORM_ABSENT ||
 			    st.state == CONV_PLATFORM_STATE_INCOMPATIBLE) {
 				p->usable = false;
+				p->platform_unusable = true;
+			} else if (p->platform_unusable) {
+				// #2828: the platform came back (a satellite host re-probed
+				// after a settings fix, the platform was installed). Only the
+				// platform made it unusable, so the platform lifts it; a
+				// loader reject (conv_registry_set_usable) is not undone here.
+				p->usable = true;
+				p->platform_unusable = false;
 			}
 		}
 	}
@@ -614,6 +625,27 @@ rows_of(const struct conv_registry *reg, uint32_t pi)
 	return n;
 }
 
+/*!
+ * Does a cached describe carry a capability whose licence class is not yet
+ * settled (UNKNOWN) and that the licence gate would drop? Exempt rows (the
+ * grandfathered adapter, a model the user installed under its own licence)
+ * pass the gate whatever their class, so they stay cacheable.
+ */
+static bool
+licence_unsettled(const struct conv_provider *p, const struct xrt_conv_capability *caps, uint32_t n)
+{
+	if ((p->flags & CONV_PROV_LICENCE_EXEMPT) != 0) {
+		return false;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (caps[i].licence_class == XRT_CONV_LICENCE_UNKNOWN &&
+		    (caps[i].flags & XRT_CONV_CAP_LICENSED_LOCAL_INSTALL) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 size_t
 conv_registry_cache_save(const struct conv_registry *reg, uint8_t *buf, size_t buf_size)
 {
@@ -774,6 +806,16 @@ conv_registry_cache_load(struct conv_registry *reg, const uint8_t *buf, size_t l
 			cap.backend[sizeof(cap.backend) - 1] = '\0';
 			cap.display_name[sizeof(cap.display_name) - 1] = '\0';
 			accept_cap(p, &cap, caps, &n);
+		}
+		if (licence_unsettled(p, caps, n)) {
+			// leia-conversion#11 follow-up: a capability whose licence class
+			// is UNKNOWN is a describe taken while the provider could not tell
+			// (its module or a service it needs was down). Selection drops
+			// such a row without the research opt-in, so it is never warmed
+			// and the provider never re-describes: restored, one outage of a
+			// dependency would disable the provider until its binary changed.
+			// Re-describe at start instead, as for an unavailable platform.
+			continue;
 		}
 		install_rows(reg, (uint32_t)pi, caps, n, now_ns);
 		p->described = true;

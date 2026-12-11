@@ -688,6 +688,8 @@ endif() # XRT_FEATURE_OPENXR AND NOT ANDROID - DisplayXR-SimStylus block
 if(XRT_FEATURE_OPENXR AND NOT ANDROID)
 add_library(drv_sim_tracking_plugin SHARED
 	sim_tracking/sim_tracking_plugin.c
+	sim_tracking/sim_tracking_rig.c
+	sim_tracking/sim_tracking_rig.h
 	sim_tracking/sim_tracking_script.c
 	sim_tracking/sim_tracking_script.h
 	# SOURCE=webcam (#1855 moved here): the provider wrapper + the shared core.
@@ -722,6 +724,9 @@ else()
 		target_link_options(drv_sim_tracking_plugin PRIVATE
 			"/DELAYLOAD:mf.dll" "/DELAYLOAD:mfplat.dll" "/DELAYLOAD:mfreadwrite.dll")
 		target_link_libraries(drv_sim_tracking_plugin PRIVATE delayimp)
+	endif()
+	if(WIN32)
+		target_link_libraries(drv_sim_tracking_plugin PRIVATE ws2_32) # SOURCE=rig's loopback UDP
 	endif()
 endif()
 if(XRT_SIM_WEBCAM_ESTIMATOR STREQUAL "onnx")

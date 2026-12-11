@@ -22,6 +22,7 @@
 #include "hud_renderer.h"
 #include "text_overlay.h"
 #include "tracking_loss_director.h" // MANUAL eye-tracking demo (T + L)
+#include "dxr_mode_tracking.h" // does the ACTIVE rendering mode track the viewer?
 #include "atlas_capture.h"
 #include "weave_pattern_test.h" // tools/weave_qa: side-by-side test patterns, one half per view
 
@@ -96,6 +97,7 @@ static std::atomic<bool> g_hwToggleRequested{false};
 // director itself lives on the render thread.
 static std::atomic<bool> g_lossPresetCycleRequested{false};
 static dxr_demo::TrackingLossDirector g_lossDirector;
+static dxr_demo::ModeTrackingWatch g_modeTracking; // the active mode's hasTracking
 static bool g_hwOverrideActive = false;       // render-thread only
 static bool g_hwOverride3D = false;           // render-thread only
 static uint32_t g_hwOverrideModeIndex = 0;    // render-thread only
@@ -850,6 +852,10 @@ static void RenderThreadFunc(
         // ipdFactor below; LENS_2D also asks for the lens.
         {
             bool lossCycle = g_lossPresetCycleRequested.exchange(false);
+            // A mode that advertises no viewer tracking has no face to lose: the bar
+            // says "No tracking" (decided from the runtime's per-mode hasTracking).
+            g_lossDirector.SetModeTracking(g_modeTracking.Update(xr->pfnEnumerateDisplayRenderingModesEXT, xr->session,
+                                                                 xr->currentModeIndex, perfStats.deltaTime));
             g_lossDirector.SetMode3D(xr->renderingModeCount == 0 || xr->renderingModeDisplay3D[xr->currentModeIndex]);
             dxr_demo::TrackingLossStep(
                 g_lossDirector, perfStats.deltaTime,
@@ -1061,9 +1067,11 @@ static void RenderThreadFunc(
                         // the runtime hands out one view set per display; render
                         // ALL of them (the sum is activeViewCount), each set's
                         // local view j into tile j at that display's segment
-                        // rect (placed below once the tile size is known).
+                        // rect (placed below once the tile size is known). A
+                        // 2D mode routes too: one view per display, each framed
+                        // for that display's part of the window.
                         const bool routedViews =
-                            !monoMode && xr->viewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MULTIVIEW_DXR &&
+                            xr->viewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MULTIVIEW_DXR &&
                             viewBindings.bindingCountOutput > 0 && viewBindings.bindingCountOutput <= 4;
                         if (routedViews) {
                             int routedEyes = 0;
@@ -1075,6 +1083,8 @@ static void RenderThreadFunc(
                             if (routedEyes > (int)locatedCount) routedEyes = (int)locatedCount;
                             if (routedEyes > 0) eyeCount = routedEyes;
                         }
+                        // 2D with ONE view for the whole window (not routed).
+                        const bool monoOneView = monoMode && !routedViews;
                         {
                             // Log the bindings when they change (one line, never per frame).
                             static std::string lastBindings;
@@ -1279,10 +1289,10 @@ static void RenderThreadFunc(
                                 eyeParams[eye].width = vpW;
                                 eyeParams[eye].height = vpH;
                                 if (useAppProjection) {
-                                    int vi = monoMode ? 0 : eye;
+                                    int vi = monoOneView ? 0 : eye;
                                     eyeParams[eye].viewMatrix = ColumnMajorToXMMatrix(stereoViews[vi].view_matrix);
                                     eyeParams[eye].projMatrix = ColumnMajorToXMMatrix(stereoViews[vi].projection_matrix);
-                                } else if (monoMode) {
+                                } else if (monoOneView) {
                                     eyeParams[eye].viewMatrix = monoViewMatrix;
                                     eyeParams[eye].projMatrix = monoProjMatrix;
                                 } else {
@@ -1316,10 +1326,10 @@ static void RenderThreadFunc(
                                     (int32_t)eyeParams[eye].height
                                 };
                                 projectionViews[eye].subImage.imageArrayIndex = 0;
-                                projectionViews[eye].pose = monoMode ? monoPose : rawViews[eye < (int)viewCount ? eye : 0].pose;
+                                projectionViews[eye].pose = monoOneView ? monoPose : rawViews[eye < (int)viewCount ? eye : 0].pose;
                                 projectionViews[eye].fov = useAppProjection ?
-                                    stereoViews[monoMode ? 0 : eye].fov :
-                                    (monoMode ? rawViews[0].fov : rawViews[eye < (int)viewCount ? eye : 0].fov);
+                                    stereoViews[monoOneView ? 0 : eye].fov :
+                                    (monoOneView ? rawViews[0].fov : rawViews[eye < (int)viewCount ? eye : 0].fov);
                             }
 
                             // ADR-041: point the inactive tail

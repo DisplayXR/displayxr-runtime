@@ -20,6 +20,7 @@
 #include "util/u_time.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
+#include "util/u_client_failure_log.h"
 #include "util/u_git_tag.h"
 #include "util/u_logging.h"
 #include "util/u_builders.h"
@@ -120,6 +121,19 @@ on_activity_lifecycle_state_changed(struct xrt_instance_android *xinst_android,
 	inst->activity_state = event;
 
 	// Return false to not be removed from the list of callbacks
+	return false;
+}
+
+static bool
+on_window_focus_changed(struct xrt_instance_android *xinst_android,
+                        enum xrt_android_lifecycle_event event,
+                        void *userdata)
+{
+	struct oxr_instance *inst = (struct oxr_instance *)userdata;
+	// Kept apart from activity_state: focus is not a lifecycle state and must
+	// not overwrite the pause/resume the session poll steers by.
+	inst->window_focus = event == XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED ? 1 : -1;
+	U_LOG_I("Activity window %s input focus", inst->window_focus > 0 ? "gained" : "lost");
 	return false;
 }
 #endif // #ifdef XRT_OS_ANDROID
@@ -628,13 +642,25 @@ oxr_instance_create(struct oxr_logger *log,
 	 * Monado initialisation.
 	 */
 
+	/*
+	 * A failure from here to the end of instance creation never reaches the
+	 * service's failure ring (no session exists), and the app may have no UI:
+	 * each one appends ONE line to the per-user client_failures.jsonl
+	 * (u_client_failure_log.h), with the IPC client's cause when it set one.
+	 * Never on a hot path: instance creation, failures only.
+	 */
+	u_client_failure_clear_cause();
 	xret = xrt_instance_create(&i_info, &inst->xinst);
 	if (xret == XRT_SUCCESS && inst->xinst != NULL) {
 		// Nothing below the state tracker stores it: the service link names the app from here.
 		inst->xinst->instance_info = i_info;
+		// A hybrid runtime that fell back in-process: an IPC cause no longer applies.
+		u_client_failure_clear_cause();
 	}
 	if (xret == XRT_ERROR_CLIENT_LIMIT_REACHED) {
 		// #960: the service refused us at the class quota / client cap.
+		u_client_failure_record("xrCreateInstance", "refused", XR_ERROR_LIMIT_REACHED,
+		                        "the service refused the connection: client quota reached");
 		ret = oxr_error(log, XR_ERROR_LIMIT_REACHED,
 		                "The DisplayXR service refused the connection: client quota reached (class %u)",
 		                i_info.app_info.declared_client_class);
@@ -648,6 +674,8 @@ oxr_instance_create(struct oxr_logger *log,
 		// that reconnects mid-session can report "relaunch" instead of
 		// retrying blind — but still recoverable, so not a permanent state.
 		// The client library already logged both git tags.
+		u_client_failure_record("xrCreateInstance", "tag_mismatch", XR_ERROR_RUNTIME_VERSION_SKEW_DXR,
+		                        "the client library and the running service are different builds");
 		ret = oxr_error(log, XR_ERROR_RUNTIME_VERSION_SKEW_DXR,
 		                "The DisplayXR client library and the running service are different builds "
 		                "(version skew) - relaunch the application");
@@ -655,6 +683,9 @@ oxr_instance_create(struct oxr_logger *log,
 		return ret;
 	}
 	if (xret != XRT_SUCCESS) {
+		char why[64];
+		(void)snprintf(why, sizeof(why), "instance creation failed (xrt_result %d)", (int)xret);
+		u_client_failure_record("xrCreateInstance", "instance_failed", XR_ERROR_RUNTIME_FAILURE, why);
 		ret = oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create instance '%i'", xret);
 		oxr_instance_destroy(log, &inst->handle);
 		return ret;
@@ -668,6 +699,15 @@ oxr_instance_create(struct oxr_logger *log,
 	// failed to register activity lifecycle callback.
 	if (xret != XRT_SUCCESS) {
 		oxr_warn(log, "Failed to register activity lifecycle callback '%i'", xret);
+	} else {
+		xret = xrt_instance_android_register_activity_lifecycle_callback(
+		    inst->xinst->android_instance, on_window_focus_changed,
+		    XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED |
+		        XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_LOST,
+		    inst);
+		if (xret != XRT_SUCCESS) {
+			oxr_warn(log, "Failed to register window focus callback '%i'", xret);
+		}
 	}
 #endif // XRT_OS_ANDROID
 
@@ -684,6 +724,9 @@ oxr_instance_create(struct oxr_logger *log,
 	}
 
 	if (xret != XRT_SUCCESS) {
+		char why[64];
+		(void)snprintf(why, sizeof(why), "system creation failed (xrt_result %d)", (int)xret);
+		u_client_failure_record("xrCreateInstance", "system_failed", XR_ERROR_INITIALIZATION_FAILED, why);
 		ret = oxr_error(log, XR_ERROR_INITIALIZATION_FAILED, "Failed to create the system '%i'", xret);
 		oxr_instance_destroy(log, &inst->handle);
 		return ret;
@@ -707,6 +750,8 @@ oxr_instance_create(struct oxr_logger *log,
 	// @todo Headless with only controllers?
 	struct xrt_device *dev = GET_XDEV_BY_ROLE(sys, head);
 	if (dev == NULL) {
+		u_client_failure_record("xrCreateInstance", "no_display", XR_ERROR_RUNTIME_FAILURE,
+		                        "no display device (no display processor found)");
 		ret = oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to find any HMD device");
 		oxr_instance_destroy(log, &inst->handle);
 		return ret;

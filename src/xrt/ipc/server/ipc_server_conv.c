@@ -85,6 +85,9 @@ struct sc_stream
 	char *camera_json;               //!< runtime-built camera block v2 of the latched blob
 	char *facts_json;                //!< the provider's facts, intrinsics in the caller's pixels
 	double job_scale_x, job_scale_y; //!< caller px / provider px of the newest job (downscale)
+	//! The newest job's letterbox crop: its top-left in the caller's photo and
+	//! that photo's full size (0 x 0 = not cropped).
+	uint32_t job_crop_x, job_crop_y, job_full_w, job_full_h;
 	bool fail_latched;               //!< the newest job FAILED: report it once
 	uint64_t fail_frame_id;
 	int64_t fail_source_time;
@@ -859,6 +862,32 @@ ipc_server_conv_lift_properties(struct ipc_server_conv *sc, struct xrt_dp_lift_c
 	memcpy(out->backend, "conversion", sizeof("conversion"));
 }
 
+/*!
+ * A live lift stream was just asked for (Convert to 3D on a picture or a video):
+ * warm the photo -> splats capability now, so the user's Explore on the same
+ * element finds the model loaded instead of waiting for it. On the win box a
+ * cold SHARP warm took ~10 s and a first job on a fresh host ~8 s; Explore is
+ * one click away from every converted element, and the conversion that makes
+ * it possible has just started. conv_core_warm_task picks the provider that
+ * would serve the task (licence gate included: a research-only model is warmed
+ * only where research-only is allowed) and is a no-op when it is warm already.
+ * DXR_CONV_PREWARM_SPLATS=0 turns it off.
+ */
+static void
+prewarm_splats_for_lift(struct ipc_server_conv *sc)
+{
+	static bool logged = false;
+	const char *env = getenv("DXR_CONV_PREWARM_SPLATS");
+	if (env != NULL && strcmp(env, "0") == 0) {
+		return;
+	}
+	if (conv_core_warm_task(sc->core, XRT_CONV_TASK_SPLATS_MONO) == XRT_SUCCESS && !logged) {
+		logged = true;
+		U_LOG_W("[conv] splats-mono warm requested at a live lift stream (Explore will find it loaded; "
+		        "DXR_CONV_PREWARM_SPLATS=0 turns it off)");
+	}
+}
+
 xrt_result_t
 ipc_server_conv_lift_stream_create(struct ipc_server_conv *sc,
                                    uint64_t client_id,
@@ -878,6 +907,9 @@ ipc_server_conv_lift_stream_create(struct ipc_server_conv *sc,
 	const bool gaussians = mode == XRT_DP_LIFT_MODE_GAUSSIANS;
 	if (gaussians ? !gaussians_routable(sc, &io) : !mode_routable(mode)) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	if (!gaussians) {
+		prewarm_splats_for_lift(sc);
 	}
 	struct sc_stream st;
 	memset(&st, 0, sizeof(st));
@@ -1060,16 +1092,43 @@ gaussians_job_submit(struct ipc_server_conv *sc,
                      uint8_t *px,
                      uint64_t *out_frame_id)
 {
-	uint32_t pw = args->width, ph = args->height;
-	px = photo_downscale(px, args->width, args->height, IPC_SERVER_CONV_PHOTO_MAX_EDGE, &pw, &ph);
+	// The picture only: a video frame's letterbox bars are cut off first, by the
+	// live stream's own policy (u_lift_letterbox_measure_still), so the provider
+	// never spends its splats, or its depth, on black. The camera block is put
+	// back into the caller's full frame afterwards (gaussians_describe).
+	uint32_t crop_x = 0, crop_y = 0, cw = args->width, ch = args->height;
+	struct u_lift_crop lc;
+	if (u_lift_letterbox_parse(getenv("DXR_LIFT_LETTERBOX")) &&
+	    u_lift_letterbox_measure_still(px, args->width, args->height, args->width * 4u, false, &lc)) {
+		cw = args->width - lc.left - lc.right;
+		ch = args->height - lc.top - lc.bottom;
+		uint8_t *cropped = (uint8_t *)malloc((size_t)cw * ch * 4u);
+		if (cropped == NULL) {
+			free(px);
+			return XRT_ERROR_ALLOCATION;
+		}
+		for (uint32_t y = 0; y < ch; y++) {
+			memcpy(cropped + (size_t)y * cw * 4u, px + ((size_t)(y + lc.top) * args->width + lc.left) * 4u,
+			       (size_t)cw * 4u);
+		}
+		free(px);
+		px = cropped;
+		crop_x = lc.left;
+		crop_y = lc.top;
+		U_LOG_W("[conv] GAUSSIANS: photo %ux%u cropped to its picture %ux%u at (%u, %u) (letterbox bars top %u "
+		        "bottom %u left %u right %u)",
+		        args->width, args->height, cw, ch, crop_x, crop_y, lc.top, lc.bottom, lc.left, lc.right);
+	}
+	uint32_t pw = cw, ph = ch;
+	px = photo_downscale(px, cw, ch, IPC_SERVER_CONV_PHOTO_MAX_EDGE, &pw, &ph);
 	if (px == NULL) {
 		return XRT_ERROR_ALLOCATION;
 	}
-	const double scale_x = (double)args->width / (double)pw;
-	const double scale_y = (double)args->height / (double)ph;
-	if (pw != args->width || ph != args->height) {
-		U_LOG_W("[conv] GAUSSIANS: photo %ux%u downscaled to %ux%u for the provider (max edge %u)", args->width,
-		        args->height, pw, ph, IPC_SERVER_CONV_PHOTO_MAX_EDGE);
+	const double scale_x = (double)cw / (double)pw;
+	const double scale_y = (double)ch / (double)ph;
+	if (pw != cw || ph != ch) {
+		U_LOG_W("[conv] GAUSSIANS: photo %ux%u downscaled to %ux%u for the provider (max edge %u)", cw, ch, pw,
+		        ph, IPC_SERVER_CONV_PHOTO_MAX_EDGE);
 	}
 	struct conv_job_create_info ji;
 	memset(&ji, 0, sizeof(ji));
@@ -1111,6 +1170,11 @@ gaussians_job_submit(struct ipc_server_conv *sc,
 	st->job_source_time = args->source_time;
 	st->job_scale_x = scale_x;
 	st->job_scale_y = scale_y;
+	const bool cropped = cw != args->width || ch != args->height;
+	st->job_crop_x = cropped ? crop_x : 0u;
+	st->job_crop_y = cropped ? crop_y : 0u;
+	st->job_full_w = cropped ? args->width : 0u;
+	st->job_full_h = cropped ? args->height : 0u;
 	st->fail_latched = false; // a newer photo supersedes an unreported failure
 	*out_frame_id = st->job_frame_id;
 	return XRT_SUCCESS;
@@ -1484,7 +1548,8 @@ ipc_server_conv_lift_stats(struct ipc_server_conv *sc,
 /*!
  * Spec 6: the facts and the runtime-built camera block of a succeeded job's
  * blob, as compact JSON (either may stay NULL). The provider's intrinsics are
- * re-expressed in the caller's pixels when the facade downscaled the photo.
+ * re-expressed in the caller's pixels when the facade downscaled the photo,
+ * and in the caller's full frame when it cut off letterbox bars.
  */
 static void
 gaussians_describe(struct ipc_server_conv *sc,
@@ -1508,10 +1573,21 @@ gaussians_describe(struct ipc_server_conv *sc,
 	if (facts == NULL) {
 		return;
 	}
-	conv_splat_facts_scale_intrinsics(facts, st->job_scale_x > 0.0 ? st->job_scale_x : 1.0,
-	                                  st->job_scale_y > 0.0 ? st->job_scale_y : 1.0);
+	const double sx = st->job_scale_x > 0.0 ? st->job_scale_x : 1.0;
+	const double sy = st->job_scale_y > 0.0 ? st->job_scale_y : 1.0;
+	conv_splat_facts_scale_intrinsics(facts, sx, sy);
 	char err[160] = {0};
-	cJSON *block = conv_lift_camera_block(facts, blob, (size_t)size, jr->blob_format, err, sizeof(err));
+	// The same scale reaches an authored SOG block's intrinsics (#2836).
+	cJSON *block = conv_lift_camera_block(facts, sx, sy, blob, (size_t)size, jr->blob_format, err, sizeof(err));
+	if (st->job_full_w != 0) {
+		// The letterbox crop: the same full-frame rule for the facts and the block.
+		(void)conv_intrinsics_uncrop(facts, (double)st->job_crop_x, (double)st->job_crop_y, st->job_full_w,
+		                             st->job_full_h);
+		if (block != NULL) {
+			(void)conv_intrinsics_uncrop(block, (double)st->job_crop_x, (double)st->job_crop_y,
+			                             st->job_full_w, st->job_full_h);
+		}
+	}
 	if (block != NULL) {
 		*out_camera = cJSON_PrintUnformatted(block);
 		const cJSON *focus = cJSON_GetObjectItemCaseSensitive(block, "focus");
@@ -2270,6 +2346,9 @@ ipc_server_conv_v5_stream_create(struct ipc_server_conv *sc,
 	}
 	if ((d.lanes & XRT_CONV_LANE_STREAM) == 0 || !v4_task_is_stream_task(task)) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // a job-lane task (spec 5)
+	}
+	if (task == XRT_CONV_TASK_VIEWS_MONO || task == XRT_CONV_TASK_DEPTH_VIDEO) {
+		prewarm_splats_for_lift(sc); // a live Convert to 3D stream (see the helper)
 	}
 	if ((d.input_kinds & input_kind) == 0 && d.input_kinds != 0) {
 		return XRT_ERROR_INPUT_UNSUPPORTED;

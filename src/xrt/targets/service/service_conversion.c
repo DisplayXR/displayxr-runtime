@@ -107,6 +107,9 @@ static struct
 	char sat_ids[XRT_CONV_LOADER_MAX_ENTRIES][64]; //!< provider id of sat_hosts[i]
 	uint32_t sat_count;
 	uint64_t adapter_luid;
+	//! POSIX: the satellite GPU lane factory of the installed Vulkan glue (on_gpu).
+	bool (*host_lane_create)(void *ud, struct conv_host_proxy_gpu_ops *out);
+	void *host_lane_ud;
 
 	char cache_path[600];
 
@@ -288,6 +291,33 @@ dp_lift_enabled_by_policy(void)
  * The ingest adapter is known: every satellite is (re)spawned on it, and gets
  * its D3D11 lane there (opened only now, so it can never sit on another adapter).
  */
+#ifdef CONV_HAVE_HOST_PROXY
+/*!
+ * One satellite's GPU lane on @p luid: the installed glue's (POSIX Vulkan) or
+ * the service's own D3D11 one. Lock not held.
+ */
+static bool
+satellite_lane_create(uint64_t luid, struct conv_host_proxy_gpu_ops *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (luid == 0) {
+		return false;
+	}
+	os_mutex_lock(&g.mtx);
+	bool (*fn)(void *, struct conv_host_proxy_gpu_ops *) = g.host_lane_create;
+	void *ud = g.host_lane_ud;
+	os_mutex_unlock(&g.mtx);
+	if (fn != NULL) {
+		return fn(ud, out);
+	}
+#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
+	return d3d11_conv_host_lane_create(luid, out);
+#else
+	return false;
+#endif
+}
+#endif
+
 static void
 satellites_set_adapter(uint64_t luid)
 {
@@ -300,13 +330,10 @@ satellites_set_adapter(uint64_t luid)
 	for (uint32_t i = 0; i < n; i++) {
 #ifdef CONV_HAVE_HOST_PROXY
 		const struct conv_host_proxy_gpu_ops *gp = NULL;
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
 		struct conv_host_proxy_gpu_ops gpu;
-		memset(&gpu, 0, sizeof(gpu));
-		if (d3d11_conv_host_lane_create(luid, &gpu)) {
+		if (satellite_lane_create(luid, &gpu)) {
 			gp = &gpu;
 		}
-#endif
 		conv_host_proxy_set_adapter(hosts[i], luid, gp);
 #else
 		(void)hosts;
@@ -435,10 +462,18 @@ on_gpu(void *ud, const struct ipc_server_conv_gpu *gpu)
 		memset(&g.dp_lift_backend, 0, sizeof(g.dp_lift_backend));
 		g.dp_lift_offer_known = false;
 		os_mutex_unlock(&g.dp_lift_mtx);
+		os_mutex_lock(&g.mtx);
+		g.host_lane_create = NULL;
+		g.host_lane_ud = NULL;
+		os_mutex_unlock(&g.mtx);
 		service_conversion_set_gpu_alloc(NULL);
 		return;
 	}
 	service_conversion_set_gpu_alloc(&gpu->alloc);
+	os_mutex_lock(&g.mtx);
+	g.host_lane_create = gpu->host_lane_create;
+	g.host_lane_ud = gpu->host_lane_ud;
+	os_mutex_unlock(&g.mtx);
 	if (gpu->adapter_luid != 0) {
 		satellites_set_adapter(gpu->adapter_luid);
 	}
@@ -782,6 +817,85 @@ resolve_hosting(const struct xrt_conversion_plugin_entry *e, bool *out_from_env)
 	return target_conversion_plugin_resolve_hosting(e->hosting, env_value, out_from_env);
 }
 
+#ifdef CONV_HAVE_HOST_PROXY
+/*!
+ * conv_host_proxy_config::registration_current (#2793, discovery spec §3.8.1).
+ * A satellite's supervisor is about to spawn its host and asks whether the
+ * row the service holds is still the registered one. An uninstaller removes
+ * the binary and the row under the provider's maintenance mutex; the
+ * supervisor polls that mutex itself, so without this it started one host on
+ * the binary that was leaving, between the release and the watch thread's
+ * rescan (the host exited 11, "before it was up").
+ *
+ * Reads the registrations afresh and compares what rescan compares (`Version`
+ * and `Binary`, and the row being there at all), so the spawn and the rescan
+ * decide on the same row. Not current: the proxy takes the spawn back and
+ * holds further ones, and the watch is poked so rescan re-reads the row now
+ * and releases the hold (a rebind, or a row that reads the same again) or
+ * keeps it (a removal). A provider the service holds no row for yet (its
+ * proxy is created before its row is stored) has nothing to compare: current.
+ * Supervisor thread; no proxy lock held; takes g.mtx only to read the held
+ * row. One registry read per host start.
+ */
+static bool
+sat_registration_current(void *ud, const char *id, const char *binary)
+{
+	(void)ud;
+	(void)binary; // the held row's Binary is the proxy's: rebind_entry writes both
+	struct xrt_conversion_plugin_entry *fresh = calloc(XRT_CONV_LOADER_MAX_ENTRIES, sizeof(*fresh));
+	if (fresh == NULL) {
+		return true; // cannot tell: as before this check existed
+	}
+	const int n = target_conversion_plugin_enumerate(fresh, XRT_CONV_LOADER_MAX_ENTRIES);
+	const struct xrt_conversion_plugin_entry *row = NULL;
+	for (int i = 0; i < n; i++) {
+		if (strcmp(fresh[i].id, id) == 0) {
+			row = &fresh[i];
+			break;
+		}
+	}
+	os_mutex_lock(&g.mtx);
+	const int k = find_entry_locked(id);
+	const bool gone = k >= 0 && g.entry_gone[k];
+	const bool current = k < 0 || (row != NULL && !gone && strcmp(g.entries[k].version, row->version) == 0 &&
+	                               strcmp(g.entries[k].binary_path, row->binary_path) == 0);
+	os_mutex_unlock(&g.mtx);
+	if (!current) {
+		U_LOG_W(
+		    "[conv] provider %s: its registration %s since the service last read it; no host is started "
+		    "until the service has re-read it",
+		    id,
+		    row == NULL ? "was removed"
+		    : gone      ? "is back"
+		                : "changed");
+		(void)service_component_watch_poke(TARGET_COMPONENT_CLASS_CONVERSION, SERVICE_COMPONENT_WATCH_POKED);
+	}
+	free(fresh);
+	return current;
+}
+#endif
+
+#ifdef CONV_HAVE_HOST_PROXY
+//! `DisplayXR_conversion-host_<id>.stderr.log` in the per-user log directory
+//! (the id kept to a file-name-safe alphabet, as the host's own log does).
+static bool
+sat_stderr_log_path(const char *id, char *buf, size_t buf_size)
+{
+	char safe_id[64];
+	size_t k = 0;
+	for (const char *c = id != NULL ? id : "unknown"; *c != '\0' && k < sizeof(safe_id) - 1; c++) {
+		const char ch = *c;
+		const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+		                ch == '-' || ch == '_' || ch == '.';
+		safe_id[k++] = ok ? ch : '_';
+	}
+	safe_id[k] = '\0';
+	char name[128];
+	(void)snprintf(name, sizeof(name), "DisplayXR_conversion-host_%s.stderr.log", safe_id);
+	return service_spawn_user_log_path(name, buf, buf_size);
+}
+#endif
+
 /*!
  * Build the satellite proxy for @p e: the provider DLL is NOT loaded in the
  * service; the proxy spawns `displayxr-conversion-host` (lazily) and answers
@@ -802,26 +916,31 @@ satellite_host_create(const struct xrt_conversion_plugin_entry *e, struct conv_h
 	cfg.provider_id = e->id;
 	cfg.provider_binary = e->binary_path;
 	cfg.host_exe = host_exe;
+	cfg.registration_current = sat_registration_current; // #2793
 	os_mutex_lock(&g.mtx);
 	cfg.adapter_luid = g.adapter_luid; // 0 until the GPU side attached (satellites_set_adapter)
 	os_mutex_unlock(&g.mtx);
-	// The host writes its own log (DisplayXR_conversion-host_<id>.<pid>_<ts>.log).
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
-	// The GPU lane: NT-handle textures + the host's shared fence, observed on
-	// the CPU (the fence rule) -- on the ingest adapter only, so not before it
-	// is known. Without it the satellite serves CPU images only.
+	// The host writes its own log (DisplayXR_conversion-host_<id>.<pid>_<ts>.log),
+	// but a provider's own stderr never reaches it (a backend falling back to
+	// the CPU says so only there): the host's stdout / stderr go to one file per
+	// provider beside it, DisplayXR_conversion-host_<id>.stderr.log, bounded by
+	// the proxy (conv_host_proxy_config::log_path).
+	char log_path[1024];
+	if (sat_stderr_log_path(e->id, log_path, sizeof(log_path))) {
+		cfg.log_path = log_path;
+	}
+	// The GPU lane: Windows, NT-handle textures + the host's shared fence,
+	// observed on the CPU (the fence rule); POSIX, the Vulkan glue's OPAQUE_FD
+	// lane (no fences) -- on the ingest adapter only, so not before it is known.
+	// Without it the satellite serves CPU images only.
 	struct conv_host_proxy_gpu_ops gpu;
-	memset(&gpu, 0, sizeof(gpu));
-	if (cfg.adapter_luid != 0 && d3d11_conv_host_lane_create(cfg.adapter_luid, &gpu)) {
+	if (satellite_lane_create(cfg.adapter_luid, &gpu)) {
 		cfg.gpu = &gpu;
 	}
-#endif
 	const xrt_result_t r = conv_host_proxy_create(&cfg, out);
-#ifdef SERVICE_HAVE_CONV_HOST_LANE_D3D11
-	if (r != XRT_SUCCESS && cfg.gpu != NULL) {
+	if (r != XRT_SUCCESS && cfg.gpu != NULL && gpu.destroy != NULL) {
 		gpu.destroy(gpu.ud);
 	}
-#endif
 	if (r != XRT_SUCCESS) {
 		(void)snprintf(why, why_size, "the host proxy could not be created (%d)", (int)r);
 		return false;
@@ -1233,6 +1352,11 @@ rescan(void)
 		}
 #ifdef CONV_HAVE_HOST_PROXY
 		if (sat != NULL) {
+			// #2793: the row is present and was re-read with its maintenance
+			// mutex free (anything else was deferred above): a spawn the
+			// proxy held on it may go. A rebind released it already; this
+			// covers a row that reads the same again.
+			conv_host_proxy_set_registration_pending(sat, false);
 			bool clear_gate = reregistered;
 			if (!clear_gate) {
 				// #2153 (found live): a satellite whose host failed to LOAD --
@@ -1338,7 +1462,22 @@ rescan(void)
 		os_mutex_lock(&g.mtx);
 		g.entry_gone[k] = true;
 		g.entries[k].enabled = false;
+		struct conv_host *gone_sat = NULL;
+		for (uint32_t j = 0; j < g.sat_count; j++) {
+			if (strcmp(g.sat_ids[j], g.entries[k].id) == 0) {
+				gone_sat = g.sat_hosts[j];
+			}
+		}
 		os_mutex_unlock(&g.mtx);
+#ifdef CONV_HAVE_HOST_PROXY
+		if (gone_sat != NULL) {
+			// #2793: no host is started for a provider that is not registered
+			// (its binary is gone or leaving). Released when the row is back.
+			conv_host_proxy_set_registration_pending(gone_sat, true);
+		}
+#else
+		(void)gone_sat;
+#endif
 		conv_core_set_provider_enabled(g.core, g.entries[k].id, false);
 		conv_core_set_provider_registered(g.core, g.entries[k].id, false);
 		U_LOG_W(

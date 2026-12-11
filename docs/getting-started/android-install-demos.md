@@ -24,10 +24,14 @@ downloads every component at its `versions.json` pin and installs the set:
 # needs: gh (authenticated), adb, device connected
 curl -fsSLO https://raw.githubusercontent.com/DisplayXR/displayxr-runtime/main/scripts/install-android-bundle.sh
 chmod +x install-android-bundle.sh
-./install-android-bundle.sh                 # runtime (Leia) + all five demos
+./install-android-bundle.sh                 # runtime (Leia) + Model Viewer, Media Player, Splat Viewer
 ./install-android-bundle.sh --list          # show what would install, install nothing
+./install-android-bundle.sh --with-avatar --with-earthview  # + the two optional demos
 ./install-android-bundle.sh --with-browser  # + DisplayXR Browser
+./install-android-bundle.sh --with-all      # everything above
 ```
+
+DXR Avatar and DXR EarthView are optional: installed only when named.
 
 It works from a clone or standalone (it fetches `versions.json` and
 `install-android.sh` from GitHub when run outside a checkout).

@@ -63,8 +63,15 @@ for rt in /etc/xdg/openxr/1/active_runtime.json /usr/local/share/openxr/1/active
     esac
 done
 
+echo "Removing DXR Dashboard..."
+# Shipped inside the runtime component (build_installer.sh); quit it first.
+# "DisplayXR Dashboard.app" is its pre-rename name (the runtime preinstall
+# removes it on upgrade; also swept here for an install that never upgraded).
+pkill -x displayxr-dashboard 2>/dev/null || true
+sudo rm -rf "/Applications/DXR Dashboard.app" "/Applications/DisplayXR Dashboard.app"
+
 echo "Removing test app..."
-rm -rf "/Applications/DisplayXRCube.app"
+sudo rm -rf "/Applications/DisplayXRCube.app"
 
 echo "Forgetting installer receipts..."
 # Identifiers must match the --identifier values in build_installer.sh

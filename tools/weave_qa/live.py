@@ -79,10 +79,35 @@ class SourceStopped(RuntimeError):
         self.report = report
 
 
-def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
-    """Yield the camera's JPEG frames as bytes, exactly as sent (no decode)."""
+class CameraFrames:
+    """camera_frames as an iterable that can also be killed from another thread: a camera that has
+    stopped sending would otherwise keep ffmpeg (and the camera) until its -t ran out, because the
+    reader only closes the source when the next frame arrives (review on #2988)."""
+
+    def __init__(self, camera, ffmpeg, seconds, size="3840x2160"):
+        self.args = (camera, ffmpeg, seconds, size)
+        self.proc = None
+        self.killed = False
+
+    def __iter__(self):
+        return camera_frames(*self.args, owner=self)
+
+    def kill(self):
+        self.killed = True
+        p = self.proc
+        if p is not None and p.poll() is None:
+            p.kill()
+
+
+def camera_frames(camera, ffmpeg, seconds, size="3840x2160", owner=None):
+    """Yield the camera's JPEG frames as bytes, exactly as sent (no decode). owner: a CameraFrames
+    that is given the ffmpeg process, so it can kill it."""
     cmd = [capture.find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error"] + capture.camera_input(camera, size) +           (["-t", str(seconds)] if seconds else []) + ["-c:v", "copy", "-bsf:v", "mjpeg2jpeg", "-f", "image2pipe", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    if owner is not None:
+        owner.proc = p
+        if owner.killed:                             # killed before ffmpeg started
+            p.kill()
     buf = bytearray()
     scan = 0                                         # bytes of the frame at buf[0] already searched for its end
     ended = False                                    # ffmpeg closed its output (vs. the caller stopping us)
@@ -123,12 +148,15 @@ def camera_frames(camera, ffmpeg, seconds, size="3840x2160"):
             p.kill()
         err = p.stderr.read().decode(errors="replace").strip()
         rc = p.wait()
+        for pipe in (p.stdout, p.stderr):
+            if hasattr(pipe, "close"):
+                pipe.close()
         if not ended and rc not in (0, 1, -9, 9) and err:
             print("ffmpeg:", err[-300:], file=sys.stderr)
     # ffmpeg ended by itself: a non-zero code is a camera that is missing, busy or failed, which
     # must stop the run as "could not run", not end it quietly as if the camera had been clean
     # (review on #2906). A caller that stops early never gets here.
-    if rc != 0:
+    if rc != 0 and not (owner is not None and owner.killed):
         raise RuntimeError(f"ffmpeg exited with code {rc}" + (f": {err[-300:]}" if err else ""))
 
 
@@ -296,7 +324,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
 
     def stop_source():
         stats["stop"] = True
-        rt.join(5)                              # the reader closes the source on its next frame
+        if hasattr(source, "kill"):
+            source.kill()                       # a camera that sends nothing more must not keep ffmpeg
+        rt.join(5)                              # otherwise the reader closes the source on its next frame
 
     wt = threading.Thread(target=writer, daemon=True) if save else None
     if wt:
@@ -483,7 +513,7 @@ def main():
     if a.pin:
         print("process:", proc.pin_performance())
     pw, ph = (float(v) for v in a.panel_mm.lower().split("x"))
-    src = replay_frames(a.replay, a.fps) if a.replay else camera_frames(a.camera, a.ffmpeg, a.seconds)
+    src = replay_frames(a.replay, a.fps) if a.replay else CameraFrames(a.camera, a.ffmpeg, a.seconds)
     try:
         run(src, a.fps, a.window_s, a.save, (pw, ph), a.max_crosstalk, a.squeeze, a.focal_px,
             guide.make_guide(a, a.max_crosstalk), a.every)

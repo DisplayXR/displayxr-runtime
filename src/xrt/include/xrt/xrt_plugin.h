@@ -58,6 +58,7 @@ extern "C" {
  * by pointer, so a forward decl is sufficient at this layer.
  */
 struct xrt_device;
+struct xrt_rendering_mode;
 
 
 /*!
@@ -875,11 +876,73 @@ struct xrt_plugin_host_iface
 	xrt_component_get_setting_fn_t get_setting;
 
 	/*!
+	 * Android: may THIS process open a camera right now, as far as the
+	 * platform's camera app-op is concerned? Returns one of
+	 * `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_*`.
+	 *
+	 * A plug-in that sources a camera from inside the runtime's service
+	 * process (ADR-043) opens it as the runtime's uid, whose camera access is
+	 * "only while in use": the app-op is allowed only while the uid's state,
+	 * as the app-op service has COMMITTED it, is a foreground one that carries
+	 * the camera capability. The runtime gets that from the app that binds it
+	 * (`BIND_INCLUDE_CAPABILITIES`), and the app-op service may apply the new
+	 * state late: up to Android 13 it holds a change from "foreground service"
+	 * to "bound to the top app" for its settle time (5 s by default), and
+	 * every `openCamera` in that window is refused with
+	 * `ERROR_CAMERA_DISABLED`. A refused open is not free (it is logged by the
+	 * camera service, and a plug-in that hands a tracking camera over around
+	 * the open churns that hand-over), so ask first:
+	 *
+	 * - `ALLOWED`: open now.
+	 * - `WAITING`: the mode is "only while in use" and the uid's committed
+	 *   state does not allow it now. An open would be refused. It may lift by
+	 *   itself (the settle time) or not (the consumer's app is not in the
+	 *   foreground, a device policy or the privacy toggle restricts the
+	 *   camera): bound the wait and fall back to opening.
+	 * - `DENIED`: the permission or the app-op itself says no; waiting does
+	 *   not help.
+	 * - `UNKNOWN`: the host cannot answer (not the runtime's service process,
+	 *   an OS before Android 10, any JNI trouble). Behave as if this slot did
+	 *   not exist.
+	 *
+	 * @param wait_ms 0 = answer at once. Otherwise block for up to this long
+	 *                while the answer is `WAITING` and return as soon as it is
+	 *                anything else (the host watches the app-op, so the return
+	 *                is prompt). Keep it short (<= a few hundred ms) and call
+	 *                again: the call cannot be interrupted.
+	 *
+	 * Callable from any thread; it has no side effect on the camera service.
+	 * Carved out of the former `reserved[]` block like the slots above:
+	 * `struct_size` is unchanged and an older runtime leaves it zero, so
+	 * plug-ins MUST NULL-check it, and no @ref XRT_PLUGIN_API_VERSION_CURRENT
+	 * bump is needed. Announced by
+	 * @ref XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS.
+	 */
+	int32_t (*android_camera_access)(uint32_t wait_ms);
+
+	/*!
 	 * Reserved space for forward-compatible host-supplied callbacks.
 	 * Plug-ins MUST NOT dereference any reserved slot.
 	 */
-	void *reserved[8];
+	void *reserved[7];
 };
+
+/*!
+ * Defined when this header carries the
+ * @ref xrt_plugin_host_iface::android_camera_access slot and its
+ * `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_*` answers, so a plug-in that must also
+ * compile against an older runtime header can `#ifdef`-guard its use.
+ */
+#define XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS 1
+
+//! @ref xrt_plugin_host_iface::android_camera_access: the host cannot answer.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_UNKNOWN 0
+//! The camera app-op is allowed for this process now.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_ALLOWED 1
+//! "Only while in use", and the uid's committed state does not allow it now.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_WAITING 2
+//! The permission or the app-op itself denies the camera.
+#define XRT_PLUGIN_ANDROID_CAMERA_ACCESS_DENIED 3
 
 /*!
  * Defined when this header carries the
@@ -955,6 +1018,15 @@ enum xrt_plugin_stereo_camera_format
 	XRT_PLUGIN_STEREO_CAMERA_FORMAT_GRAY8 = 1,
 	XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12 = 2,
 	XRT_PLUGIN_STEREO_CAMERA_FORMAT_BGRA8 = 3,
+	/*!
+	 * XR_DXR_stereo_camera v9 (§9c): a frame of a camera in GPU delivery
+	 * (@ref xrt_plugin_iface::stereo_camera_set_delivery). It carries no
+	 * pixels (planes NULL, pitches 0); width / height are the side-by-side
+	 * extent after crop + turn, as CPU delivery would pack it. The buffers come
+	 * from @ref xrt_plugin_iface::stereo_camera_take_gpu_frame. Never a value
+	 * of xrt_plugin_stereo_camera_info::format.
+	 */
+	XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR = 0x100,
 };
 
 //! Lens models (values equal XrStereoCameraDistortionModelDXR).
@@ -1053,10 +1125,22 @@ struct xrt_plugin_stereo_camera_info
 	uint32_t frame_orientation;
 };
 
+//! Where a calibration's numbers come from. Values equal XrStereoCameraCalibrationSourceDXR.
+enum xrt_plugin_stereo_camera_calibration_source
+{
+	//! Not known, or not reported (also every plug-in built before the field).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_UNKNOWN = 0,
+	//! Written once at manufacture (a factory block stored on the device).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY = 1,
+	//! Measured later on this unit (a calibration tool, a served per-unit record).
+	XRT_PLUGIN_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED = 2,
+};
+
 /*!
  * RAW calibration of ONE camera — the device behind that camera index (its
  * device_identity), never "the first calibration on the machine" and never
- * another device's.
+ * another device's. The runtime sets @ref struct_size and zero-fills the rest;
+ * the plug-in must not write past it (copy min(struct_size, its own sizeof)).
  */
 struct xrt_plugin_stereo_camera_calibration
 {
@@ -1071,6 +1155,22 @@ struct xrt_plugin_stereo_camera_calibration
 	double distortion[2][8];
 	double rotation_right_from_left[3][3];
 	double translation_right_from_left_mm[3];
+
+	/*
+	 * Appended (XR_DXR_stereo_camera v8), gated by @ref struct_size. A plug-in
+	 * built before it copies only the fields above, so the runtime's zero
+	 * fill reads UNKNOWN. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE.
+	 */
+
+	/*!
+	 * @ref xrt_plugin_stereo_camera_calibration_source of these numbers. A
+	 * change of it is a change of calibration: the plug-in moves
+	 * xrt_plugin_iface::stereo_camera_get_calibration_generation, and the
+	 * runtime re-reads it with the numbers. Apps see it as
+	 * XrStereoCameraCalibrationDXR::source.
+	 */
+	uint32_t source;
 };
 
 /*!
@@ -1096,6 +1196,317 @@ struct xrt_plugin_stereo_camera_frame
 
 //! Opaque plug-in-owned open camera.
 struct xrt_plugin_stereo_camera;
+
+/*
+ *
+ * Stereo camera v9 GPU frames (XR_DXR_stereo_camera spec v9 §5.10, §9c).
+ *
+ */
+
+//! @ref xrt_plugin_stereo_camera_gpu_caps::flags: the camera can deliver GPU frames
+//! (@ref xrt_plugin_iface::stereo_camera_set_delivery with
+//! XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU).
+#define XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS (1u << 0)
+//! Caps and per-frame flag: the buffers can be locked for CPU reads
+//! (AHardwareBuffer_lock with a CPU read usage), so CPU consumers can be served
+//! from them alongside.
+#define XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE (1u << 1)
+//! Caps flag, tracking-shared cameras only: GPU delivery keeps the tracking feed
+//! at its rate. A tracking-shared camera advertises XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS
+//! only together with this bit.
+#define XRT_PLUGIN_STEREO_CAMERA_GPU_KEEPS_TRACKING (1u << 2)
+
+/*!
+ * What GPU delivery camera @p index offers (@ref
+ * xrt_plugin_iface::stereo_camera_get_gpu_caps). The runtime sets @ref
+ * struct_size and zero-fills; a plug-in writes only what its own struct_size
+ * covers.
+ */
+struct xrt_plugin_stereo_camera_gpu_caps
+{
+	uint32_t struct_size;
+	//! XRT_PLUGIN_STEREO_CAMERA_GPU_* bits; 0 = no GPU delivery for this camera.
+	uint32_t flags;
+	/*!
+	 * Taken GPU frames the runtime may hold at once (taken and not yet given
+	 * back with @ref xrt_plugin_iface::stereo_camera_release_gpu_frame)
+	 * without the source running out of buffers for new captures. The runtime
+	 * keeps its holding at or under it: every client grant is sized against
+	 * it (spec §5.10.3). One grant needs maxHeld (2) + 2 frames behind client
+	 * release fences + 1 pending + 1 on the camera thread = 6, and 7 with
+	 * XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE (the refinement's read). 0 with
+	 * XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS = treated as no GPU delivery.
+	 */
+	uint32_t max_frames_out;
+	uint32_t reserved;
+};
+
+//! @ref xrt_plugin_iface::stereo_camera_set_delivery @p delivery values.
+enum xrt_plugin_stereo_camera_delivery
+{
+	//! What every camera opens in: frames carry pixels (v8 behaviour).
+	XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU = 0,
+	//! Frames are XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR; take each one's buffers.
+	XRT_PLUGIN_STEREO_CAMERA_DELIVERY_GPU = 1,
+};
+
+//! @ref xrt_plugin_iface::stereo_camera_set_delivery @p flags: retire every
+//! buffer handed out so far (no capture is issued into one of them again) and
+//! deliver later frames in fresh buffers.
+#define XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET (1u << 0)
+
+/*!
+ * One GPU frame (@ref xrt_plugin_iface::stereo_camera_take_gpu_frame). The
+ * runtime sets @ref struct_size and zero-fills. Fixed-width members only, the
+ * same layout on every 64-bit target (112 bytes; `tests_stereo_camera` pins it).
+ */
+struct xrt_plugin_stereo_camera_gpu_frame
+{
+	uint32_t struct_size;
+	//! XRT_PLUGIN_STEREO_CAMERA_GPU_CPU_MAPPABLE when this frame's buffers can be locked for CPU reads.
+	uint32_t flags;
+	/*!
+	 * Per eye (0 = left), the platform's buffer object: AHardwareBuffer * on
+	 * Android (no other platform delivers GPU frames yet). The plug-in's own
+	 * reference, valid until this frame's release_gpu_frame. Read-only for
+	 * the runtime and every client.
+	 */
+	void *buffer[2];
+	//! Unique and stable per buffer for its set's life; never 0.
+	uint64_t buffer_id[2];
+	//! Changes whenever the buffers change (a mode switch, NEW_BUFFER_SET, a reopen); never 0.
+	uint64_t buffer_set;
+	//! Per eye: x, y, width, height of the eye's picture in buffer pixels, before the turn.
+	uint32_t eye_rect[2][4];
+	//! Clockwise degrees (0, 90, 180, 270) CPU delivery would turn each cropped eye by when packing.
+	uint32_t eye_rotation;
+	//! Per eye: a sync_file that signals when the buffer's contents are complete,
+	//! ownership to the runtime; -1 = complete now.
+	int32_t acquire_fence[2];
+	//! XrStereoCameraYcbcrModelDXR value the samples are encoded in; 0 = unknown.
+	uint32_t ycbcr_model;
+	//! XrStereoCameraYcbcrRangeDXR value; 0 = unknown.
+	uint32_t ycbcr_range;
+	uint32_t reserved;
+	//! Names this frame in release_gpu_frame; unique per open camera.
+	uint64_t token;
+};
+
+/*
+ *
+ * Stereo camera v8 (XR_DXR_stereo_camera spec v8 §5.5-§5.7, §9b): capture
+ * modes, controls + per-frame capture state, stills. All optional, each an
+ * appended xrt_plugin_iface slot (ADR-020). Every call that takes a
+ * `struct xrt_plugin_stereo_camera *` is made from that camera's ONE
+ * runtime-owned camera thread (the one that calls wait_frame), never
+ * concurrently with wait_frame — a plug-in needs no lock of its own for them.
+ *
+ */
+
+//! @ref xrt_plugin_stereo_camera_mode::flags (index 0 is the default mode, implicitly).
+#define XRT_PLUGIN_STEREO_CAMERA_MODE_STREAM (1u << 1) //!< a stream may run it
+#define XRT_PLUGIN_STEREO_CAMERA_MODE_STILL (1u << 2)  //!< a still may be taken at this size
+
+/*!
+ * One capture mode. The runtime sets @ref struct_size; the plug-in must not
+ * write past it. Mode 0 MUST be the default — its eye size equal to
+ * xrt_plugin_stereo_camera_info::eye_width / eye_height — or the runtime
+ * ignores the list. Every mode has the default's HORIZONTAL field of view about
+ * the same optical axis and square pixels; its vertical extent may differ (a
+ * centred vertical crop or extension of the default, e.g. the full 4:3 sensor
+ * beside a 16:9 default cut from it). The one RAW calibration (of the default)
+ * then describes every mode: s = w / w_default, f' = f s, cx' = (cx + 1/2) s - 1/2,
+ * cy' = (cy + 1/2 - h_default / 2) s + h / 2 - 1/2, distortion unchanged. The
+ * runtime drops a mode whose relative height is outside [1/2, 2] of the
+ * default's or whose derived principal point falls outside its frame. Frames
+ * of a mode are 2 * eye_width x eye_height SBS.
+ */
+struct xrt_plugin_stereo_camera_mode
+{
+	uint32_t struct_size;
+	uint32_t eye_width;
+	uint32_t eye_height;
+	//! Highest rate of the mode, Hz, ONLY if known; 0 = not known yet (a mode the
+	//! source has not run — do not copy a HAL table you cannot trust) and a
+	//! still-only size. The runtime measures each mode once it runs.
+	float max_frame_rate;
+	//! XRT_PLUGIN_STEREO_CAMERA_MODE_* bits.
+	uint32_t flags;
+};
+
+//! Bits of @ref xrt_plugin_stereo_camera_control_caps::supported_controls and
+//! @ref xrt_plugin_stereo_camera_controls::valid_controls (= XrStereoCameraControlFlagsDXR).
+#define XRT_PLUGIN_STEREO_CAMERA_CONTROL_FOCUS_MODE (1u << 0)
+#define XRT_PLUGIN_STEREO_CAMERA_CONTROL_FOCUS_DISTANCE (1u << 1)
+#define XRT_PLUGIN_STEREO_CAMERA_CONTROL_METERING_POINT (1u << 2)
+#define XRT_PLUGIN_STEREO_CAMERA_CONTROL_EXPOSURE_COMPENSATION (1u << 3)
+
+//! Focus modes (values equal XrStereoCameraFocusModeDXR).
+enum xrt_plugin_stereo_camera_focus_mode
+{
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_CONTINUOUS_AUTO = 1,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_AUTO_ONCE = 2, //!< search once at the metering point, then hold
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_MANUAL = 3,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_LOCKED = 4,
+};
+
+//! Values equal XrStereoCameraFocusCalibrationDXR (Camera2 LENS_INFO_FOCUS_DISTANCE_CALIBRATION).
+enum xrt_plugin_stereo_camera_focus_calibration
+{
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_UNCALIBRATED = 0,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_APPROXIMATE = 1,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_CALIBRATED = 2,
+};
+
+/*!
+ * What one camera can be told (no open needed). The runtime sets
+ * @ref struct_size and zero-fills the rest; the plug-in must not write past it.
+ */
+struct xrt_plugin_stereo_camera_control_caps
+{
+	uint32_t struct_size;
+	//! XRT_PLUGIN_STEREO_CAMERA_CONTROL_* bits; 0 = no controls.
+	uint32_t supported_controls;
+	//! Bit (1 << xrt_plugin_stereo_camera_focus_mode) per supported focus mode.
+	uint32_t supported_focus_modes;
+	//! Nearest focus, dioptres; 0 = fixed focus.
+	float min_focus_distance_diopters;
+	//! @ref xrt_plugin_stereo_camera_focus_calibration.
+	uint32_t focus_distance_calibration;
+	//! Exposure compensation range and step, EV; step 0 = none.
+	float exposure_compensation_min_ev;
+	float exposure_compensation_max_ev;
+	float exposure_compensation_step_ev;
+
+	/*
+	 * Appended (XR_DXR_stereo_camera v8, after the Leia Android source), gated by
+	 * @ref struct_size; announced by XRT_PLUGIN_STEREO_CAMERA_CONTROL_CAPS_HAS_DEFAULT_FOCUS.
+	 * A plug-in that does not write them reads as UNKNOWN.
+	 */
+
+	//! @ref xrt_plugin_stereo_camera_default_focus: what the source does with no focus control set.
+	uint32_t default_focus;
+	//! With XRT_PLUGIN_STEREO_CAMERA_DEFAULT_FOCUS_FIXED: the distance it holds, dioptres (0 = infinity).
+	float default_focus_distance_diopters;
+};
+
+//! @ref xrt_plugin_stereo_camera_control_caps::default_focus. 0 = UNKNOWN on purpose.
+enum xrt_plugin_stereo_camera_default_focus
+{
+	XRT_PLUGIN_STEREO_CAMERA_DEFAULT_FOCUS_UNKNOWN = 0,
+	//! The source holds a fixed distance (a multi-lens source whose own AF cannot drive a pair).
+	XRT_PLUGIN_STEREO_CAMERA_DEFAULT_FOCUS_FIXED = 1,
+	//! The source focuses by itself.
+	XRT_PLUGIN_STEREO_CAMERA_DEFAULT_FOCUS_AUTO = 2,
+};
+
+//! Defined when xrt_plugin_stereo_camera_control_caps carries default_focus / default_focus_distance_diopters.
+#define XRT_PLUGIN_STEREO_CAMERA_CONTROL_CAPS_HAS_DEFAULT_FOCUS 1
+
+/*!
+ * The WHOLE control state the runtime wants (it merges the app's partial
+ * updates; the plug-in never sees a partial one). A field whose bit is clear
+ * in @ref valid_controls is "the source's own default" — valid_controls == 0
+ * (the hold was released) = back to the source's defaults entirely.
+ */
+struct xrt_plugin_stereo_camera_controls
+{
+	uint32_t struct_size;
+	uint32_t valid_controls;
+	uint32_t focus_mode; //!< @ref xrt_plugin_stereo_camera_focus_mode
+	//! Bumped each time the app sets AUTO_ONCE: start a NEW search when it changes.
+	uint32_t focus_trigger;
+	float focus_distance_diopters; //!< MANUAL, 0 = infinity .. caps' minimum
+	//! Metering / focus point normalised in the LEFT eye of the RAW frame the
+	//! plug-in delivers (the runtime maps the app's rectified point back).
+	float metering_x, metering_y;
+	float exposure_compensation_ev; //!< within the caps' range, on its step
+};
+
+//! @ref xrt_plugin_stereo_camera_capture_result::valid_fields (= XrStereoCameraCaptureResultFlagsDXR).
+#define XRT_PLUGIN_STEREO_CAMERA_RESULT_FOCUS_DISTANCE (1u << 0)
+#define XRT_PLUGIN_STEREO_CAMERA_RESULT_FOCUS_STATE (1u << 1)
+#define XRT_PLUGIN_STEREO_CAMERA_RESULT_EXPOSURE_TIME (1u << 2)
+#define XRT_PLUGIN_STEREO_CAMERA_RESULT_SENSITIVITY (1u << 3)
+//! Only when the source stamps EACH lens itself; a HAL that stamps both identically leaves it clear.
+#define XRT_PLUGIN_STEREO_CAMERA_RESULT_EYE_TIMES (1u << 4)
+
+//! Values equal XrStereoCameraFocusStateDXR.
+enum xrt_plugin_stereo_camera_focus_state
+{
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_STATE_UNKNOWN = 0,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_STATE_SEARCHING = 1,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_STATE_LOCKED = 2,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_STATE_FIXED = 3,
+	XRT_PLUGIN_STEREO_CAMERA_FOCUS_STATE_FAILED = 4,
+};
+
+/*!
+ * The capture state of one frame / still. The runtime sets @ref struct_size
+ * and zero-fills the rest; the plug-in fills what it knows and sets the bit.
+ */
+struct xrt_plugin_stereo_camera_capture_result
+{
+	uint32_t struct_size;
+	uint32_t valid_fields; //!< XRT_PLUGIN_STEREO_CAMERA_RESULT_* bits
+	float focus_distance_diopters;
+	uint32_t focus_state; //!< @ref xrt_plugin_stereo_camera_focus_state
+	int64_t exposure_time_ns;
+	uint32_t sensitivity_iso;
+	uint32_t reserved;
+	int64_t eye_time_ns[2]; //!< start of exposure per eye, os_monotonic_get_ns() domain
+};
+
+/*!
+ * One still request (@ref xrt_plugin_iface::stereo_camera_request_still).
+ */
+struct xrt_plugin_stereo_camera_still_request
+{
+	uint32_t struct_size;
+	//! Per eye: a mode this camera listed with XRT_PLUGIN_STEREO_CAMERA_MODE_STILL.
+	uint32_t eye_width;
+	uint32_t eye_height;
+	uint32_t reserved;
+	//! The runtime's id (logs only).
+	uint64_t request_id;
+};
+
+//! Result of @ref xrt_plugin_iface::stereo_camera_poll_still.
+enum xrt_plugin_stereo_camera_still_poll
+{
+	XRT_PLUGIN_STEREO_CAMERA_STILL_NONE = 0,   //!< nothing yet
+	XRT_PLUGIN_STEREO_CAMERA_STILL_READY = 1,  //!< @p out holds it; call stereo_camera_release_still
+	XRT_PLUGIN_STEREO_CAMERA_STILL_FAILED = 2, //!< the request is over, no still (refused / failed)
+};
+
+/*!
+ * A captured still: ONE side-by-side RAW pair, left eye left, in the plug-in's
+ * native format (the runtime rectifies and converts). Planes stay valid until
+ * stereo_camera_release_still. The runtime sets @ref struct_size.
+ */
+struct xrt_plugin_stereo_camera_still
+{
+	uint32_t struct_size;
+	//! Full SBS extent; may be SMALLER than asked (a tracking-shared camera
+	//! protecting its tracker), never larger, same field of view.
+	uint32_t width;
+	uint32_t height;
+	uint32_t format; //!< @ref xrt_plugin_stereo_camera_format
+	const uint8_t *planes[2];
+	uint32_t pitches[2];
+	int64_t time_ns; //!< os_monotonic_get_ns() domain
+	uint32_t time_is_exposure;
+	//! XRT_PLUGIN_STEREO_CAMERA_STILL_* bits (was `reserved`: same offset, same size).
+	uint32_t flags;
+};
+
+//! @ref xrt_plugin_stereo_camera_still::flags: the pixels were lossy-compressed
+//! before the plug-in decoded them (e.g. one JPEG output per lens, where a second
+//! YUV output would abort the HAL).
+#define XRT_PLUGIN_STEREO_CAMERA_STILL_LOSSY_SOURCE (1u << 0)
+
+//! Defined when xrt_plugin_stereo_camera_still carries @ref xrt_plugin_stereo_camera_still::flags.
+#define XRT_PLUGIN_STEREO_CAMERA_STILL_HAS_FLAGS 1
 
 //! Bytes per id of @ref xrt_plugin_iface::get_claimed_cameras (NUL included).
 #define XRT_PLUGIN_CLAIMED_CAMERA_ID_MAX 256
@@ -2005,7 +2416,317 @@ struct xrt_plugin_iface
 	 * @ref XRT_PLUGIN_IFACE_HAS_SETTING_STATUS.
 	 */
 	xrt_component_get_setting_status_fn_t get_setting_status;
+
+	/*!
+	 * The DECLARED rendering-mode list of ONE monitor this plug-in won
+	 * (ADR-047 Amendment 10, ADR-066 C1): the per-monitor twin of the head
+	 * device's `xrt_device::rendering_modes`, so a screen other than the
+	 * head's has its own mode table — its own 3D entries, view counts, tile
+	 * grids and view scales — and its own per-screen "3D mode" choice.
+	 *
+	 * The plug-in fills up to @p capacity entries (at most
+	 * `XRT_MAX_RENDERING_MODES`) of @p out_modes in its OWN order, with the
+	 * same rules as a device's table: entry 0 is the flat full-screen 2D
+	 * entry, the rest are the 3D entries it can show on that monitor, each
+	 * with `mode_index` = its position, `view_count`, `view_scale_x/y` (in the
+	 * monitor's native axes), `tile_columns/rows`, `hardware_display_3d`,
+	 * `mode_name` and `mode_flags` (HAS_TRACKING, 3D_PASSTHROUGH,
+	 * START_UP_ONLY, CAN_ROTATE). The runtime computes the pixel fields
+	 * (`u_tiling_compute_mode`). @p out_default_3d is the entry the plug-in's
+	 * own configuration puts in the 3D slot when the user has made no
+	 * per-screen choice (its index, >= 1).
+	 *
+	 * @p display / @p physical as for @ref get_display_info_for_monitor.
+	 * Cheap, any thread, re-callable: the runtime re-asks when the screen
+	 * table changes. A display processor made for that monitor through a
+	 * `create_dp_*_for_screen` factory is told which entry to draw through
+	 * its variant's `set_output_entry` slot (in this numbering).
+	 *
+	 * Optional. NULL (or a plug-in whose `struct_size` predates this field),
+	 * or false, reads the monitor's list as the head device's — today's
+	 * behaviour. Appended per ADR-020 (append-only within a major; gated by
+	 * @ref struct_size; no XRT_PLUGIN_API_VERSION_CURRENT bump) after
+	 * @ref get_setting_status. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_RENDERING_MODES_FOR_MONITOR.
+	 */
+	bool (*get_rendering_modes_for_monitor)(struct xrt_plugin_instance *inst,
+	                                        const struct xrt_display_descriptor *display,
+	                                        const struct xrt_display_physical *physical,
+	                                        struct xrt_rendering_mode *out_modes,
+	                                        uint32_t capacity,
+	                                        uint32_t *out_count,
+	                                        uint32_t *out_default_3d);
+
+	/*!
+	 * @name Stereo camera v8 (XR_DXR_stereo_camera spec v8 §9b)
+	 *
+	 * Appended per ADR-020 (append-only within a major; gated by
+	 * @ref struct_size; no XRT_PLUGIN_API_VERSION_CURRENT bump) after
+	 * @ref get_rendering_modes_for_monitor. Each slot is optional on its own: NULL (or a
+	 * plug-in whose struct_size predates it) = the feature is absent and
+	 * the camera behaves as in v7. Calls taking an open camera run on that
+	 * camera's runtime-owned camera thread only (never concurrently with its
+	 * wait_frame). Announced by @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES,
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS and
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL.
+	 * @{
+	 */
+
+	/*!
+	 * The capture modes of camera @p index: fill up to @p capacity entries of
+	 * @p out (struct_size preset) and return how many exist. Mode 0 is the
+	 * default (= the info's eye size). Pure and cheap, any thread (called at
+	 * registration, with the camera closed). A plug-in that lists more than
+	 * one STREAM mode must implement @ref stereo_camera_set_mode.
+	 */
+	uint32_t (*stereo_camera_enumerate_modes)(struct xrt_plugin_instance *inst,
+	                                          uint32_t index,
+	                                          uint32_t capacity,
+	                                          struct xrt_plugin_stereo_camera_mode *out);
+
+	/*!
+	 * Switch the OPEN camera to mode @p mode_index (an index of
+	 * stereo_camera_enumerate_modes). A camera opens in mode 0; when the
+	 * runtime wants another one it calls this right after stereo_camera_open,
+	 * before the first wait_frame — so a plug-in should configure its capture
+	 * session lazily (on the first wait_frame or this call). A RECONFIGURE,
+	 * not a re-open: sequence numbers keep counting; frames may pause for at
+	 * most 500 ms. An error = the camera stays in the mode it runs (the
+	 * runtime ends the streams that mode cannot serve). A tracking-shared
+	 * camera may refuse a mode that would hurt tracking.
+	 */
+	xrt_result_t (*stereo_camera_set_mode)(struct xrt_plugin_stereo_camera *cam, uint32_t mode_index);
+
+	/*!
+	 * What camera @p index can be told (focus, metering, exposure). Pure and
+	 * cheap, any thread, camera closed. supported_controls == 0 (or an error)
+	 * = no controls.
+	 */
+	xrt_result_t (*stereo_camera_get_control_caps)(struct xrt_plugin_instance *inst,
+	                                               uint32_t index,
+	                                               struct xrt_plugin_stereo_camera_control_caps *out);
+
+	/*!
+	 * Apply the WHOLE control state @p controls to the OPEN camera (between
+	 * two wait_frame calls). Only advertised controls are ever set. Re-sent
+	 * after every open while an app holds the controls.
+	 */
+	xrt_result_t (*stereo_camera_set_controls)(struct xrt_plugin_stereo_camera *cam,
+	                                           const struct xrt_plugin_stereo_camera_controls *controls);
+
+	/*!
+	 * The capture state of the frame the last wait_frame returned (called
+	 * after a WAIT_OK, before stereo_camera_release_frame). XRT_SUCCESS =
+	 * @p out filled (struct_size preset, zero-filled; set the valid bits);
+	 * anything else = nothing known for this frame.
+	 */
+	xrt_result_t (*stereo_camera_get_capture_result)(struct xrt_plugin_stereo_camera *cam,
+	                                                 struct xrt_plugin_stereo_camera_capture_result *out);
+
+	/*!
+	 * Start capturing ONE still at a STILL mode's size (asynchronous: return
+	 * at once). At most one request is outstanding per camera. Frames may
+	 * pause while the still is taken (at most 1 s) and must resume by
+	 * themselves. An error = refused now (the runtime reports it BUSY).
+	 */
+	xrt_result_t (*stereo_camera_request_still)(struct xrt_plugin_stereo_camera *cam,
+	                                            const struct xrt_plugin_stereo_camera_still_request *req);
+
+	/*!
+	 * Has the outstanding still arrived? Polled by the camera thread after
+	 * every wait_frame while a request is outstanding. Returns an
+	 * @ref xrt_plugin_stereo_camera_still_poll; on READY @p out (and, if the
+	 * plug-in knows it, @p out_result) are filled — struct_size preset on
+	 * both — and stay valid until @ref stereo_camera_release_still.
+	 */
+	uint32_t (*stereo_camera_poll_still)(struct xrt_plugin_stereo_camera *cam,
+	                                     struct xrt_plugin_stereo_camera_still *out,
+	                                     struct xrt_plugin_stereo_camera_capture_result *out_result);
+
+	//! Done with the still poll_still returned READY.
+	void (*stereo_camera_release_still)(struct xrt_plugin_stereo_camera *cam);
+
+	/*! @} */
+
+	/*!
+	 * The calibration generation of camera @p index: a value the plug-in
+	 * changes whenever @ref stereo_camera_get_calibration for that index would
+	 * now return different numbers — a new calibration SOURCE (a factory block
+	 * replaced by a user / served record, a record saved or reset by a
+	 * calibration tool) or new values from the same source. Any change of the
+	 * value means "re-read"; it need not count up by one.
+	 *
+	 * The runtime reads it once when it registers the camera (before its
+	 * stereo_camera_get_calibration), then on the camera's thread while the
+	 * source is open and has delivered (at most every 250 ms). On a change it
+	 * re-reads the calibration, rebuilds its rectifier and moves the frames'
+	 * calibrationGeneration (XR_DXR_stereo_camera §4): the camera keeps its
+	 * id, persistentId, flags, modes and streams. A calibration the rectifier
+	 * rejects is ignored (the previous one is kept, one WARN).
+	 *
+	 * Must be cheap (a counter read) and safe on any thread, the camera open
+	 * or closed. Optional: NULL (or a plug-in whose struct_size predates it) =
+	 * the calibration read at registration is used until the service restarts,
+	 * as before. Appended per ADR-020 (append-only within a major; gated by
+	 * @ref struct_size; no XRT_PLUGIN_API_VERSION_CURRENT bump) after
+	 * @ref stereo_camera_release_still. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION.
+	 */
+	uint32_t (*stereo_camera_get_calibration_generation)(struct xrt_plugin_instance *inst, uint32_t index);
+
+	/*!
+	 * @name Stereo camera v9 GPU frames (XR_DXR_stereo_camera spec v9 §5.10, §9c)
+	 *
+	 * Appended per ADR-020 (append-only within a major; gated by
+	 * @ref struct_size; no XRT_PLUGIN_API_VERSION_CURRENT bump) after
+	 * @ref stereo_camera_get_calibration_generation. The four come as a set:
+	 * the runtime uses GPU delivery only when all four are present (@ref
+	 * xrt_plugin_iface_has_stereo_camera_gpu_frames) and the camera's caps
+	 * advertise XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS. Announced by
+	 * @ref XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES.
+	 *
+	 * **The runtime asks; the plug-in never switches by itself.** A camera
+	 * opens in CPU delivery and delivers GPU frames only after
+	 * stereo_camera_set_delivery(GPU). A plug-in setting may withhold the
+	 * capability (report no GPU_PAIRS); it never forces GPU delivery on a
+	 * runtime that did not ask.
+	 * @{
+	 */
+
+	/*!
+	 * What GPU delivery camera @p index offers. Pure and cheap, any thread,
+	 * the camera open or closed. An error, or flags without
+	 * XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS = none.
+	 */
+	xrt_result_t (*stereo_camera_get_gpu_caps)(struct xrt_plugin_instance *inst,
+	                                           uint32_t index,
+	                                           struct xrt_plugin_stereo_camera_gpu_caps *out);
+
+	/*!
+	 * Switch the OPEN camera's delivery to @p delivery (an @ref
+	 * xrt_plugin_stereo_camera_delivery) on its camera thread, between two
+	 * wait_frame calls, like @ref stereo_camera_set_mode: a RECONFIGURE
+	 * (frames may pause <= 500 ms; sequence numbers keep counting). With
+	 * XRT_PLUGIN_STEREO_CAMERA_DELIVERY_NEW_BUFFER_SET in @p flags (or on any
+	 * change of delivery, and on set_mode) the plug-in stops issuing captures
+	 * into every buffer it handed out so far BEFORE it returns, and delivers
+	 * later frames in fresh buffers (buffer_set moves). Captures already in
+	 * flight at that instant may still land. Taken frames of the old set stay
+	 * valid until released. An error = the delivery did not change (the
+	 * runtime falls back or ends its GPU streams).
+	 */
+	xrt_result_t (*stereo_camera_set_delivery)(struct xrt_plugin_stereo_camera *cam,
+	                                           uint32_t delivery,
+	                                           uint32_t flags);
+
+	/*!
+	 * Take the GPU frame the last wait_frame returned (called on the camera
+	 * thread after a WAIT_OK with format XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR,
+	 * before stereo_camera_release_frame; at most once per frame). XRT_SUCCESS
+	 * = @p out filled (struct_size preset, zero-filled) and the frame is the
+	 * runtime's until @ref stereo_camera_release_gpu_frame(token):
+	 * stereo_camera_release_frame then ends only the wait cycle, and the
+	 * plug-in must not let the producer write either buffer meanwhile. A frame
+	 * the runtime does not take goes back to the source at
+	 * stereo_camera_release_frame. The runtime never holds more than the
+	 * camera's max_frames_out taken frames; should it hold that many, the
+	 * plug-in drops new captures (latest-wins, counted) and never blocks its
+	 * capture callbacks or the producer.
+	 */
+	xrt_result_t (*stereo_camera_take_gpu_frame)(struct xrt_plugin_stereo_camera *cam,
+	                                             struct xrt_plugin_stereo_camera_gpu_frame *out);
+
+	/*!
+	 * Give back taken frame @p token: its buffers may be written again. Any
+	 * thread (it may run concurrently with wait_frame and the other camera
+	 * calls), never blocks, any order, exactly once per taken frame, and always
+	 * before @ref stereo_camera_close of that camera (the runtime gives back
+	 * every frame it still holds first, whatever its clients do). The runtime
+	 * passes no client fence down: it gives a frame back only once every client
+	 * finished reading it, or when it closes the camera.
+	 */
+	void (*stereo_camera_release_gpu_frame)(struct xrt_plugin_stereo_camera *cam, uint64_t token);
+
+	/*! @} */
 };
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_enumerate_modes and
+ * xrt_plugin_iface::stereo_camera_set_mode (XR_DXR_stereo_camera v8).
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_get_control_caps,
+ * xrt_plugin_iface::stereo_camera_set_controls and
+ * xrt_plugin_iface::stereo_camera_get_capture_result (XR_DXR_stereo_camera v8).
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CONTROLS 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_request_still,
+ * xrt_plugin_iface::stereo_camera_poll_still and
+ * xrt_plugin_iface::stereo_camera_release_still (XR_DXR_stereo_camera v8).
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_STILL 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries
+ * xrt_plugin_iface::stereo_camera_get_calibration_generation (a calibration
+ * that changes while the service runs: re-read, rectifier rebuilt, frames'
+ * calibrationGeneration moved), so a plug-in built against an older runtime
+ * header can #ifdef-guard filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION 1
+
+/*!
+ * Defined when @ref xrt_plugin_stereo_camera_calibration carries
+ * xrt_plugin_stereo_camera_calibration::source (appended, gated by its
+ * struct_size; XR_DXR_stereo_camera v8), so a plug-in built against an older
+ * runtime header can #ifdef-guard filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_SOURCE 1
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries the v9 GPU-frame slots
+ * (xrt_plugin_iface::stereo_camera_get_gpu_caps, ::stereo_camera_set_delivery,
+ * ::stereo_camera_take_gpu_frame, ::stereo_camera_release_gpu_frame), @ref
+ * xrt_plugin_stereo_camera_gpu_caps, @ref xrt_plugin_stereo_camera_gpu_frame
+ * and XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR (XR_DXR_stereo_camera v9 §9c),
+ * so a plug-in built against an older runtime header can #ifdef-guard them.
+ */
+#define XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES 1
+
+//! True when @p iface's struct_size covers slot @p field and the slot is set.
+#define XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, field)                                                                    \
+	((iface) != NULL &&                                                                                            \
+	 (size_t)(iface)->struct_size >= offsetof(struct xrt_plugin_iface, field) + sizeof((iface)->field) &&          \
+	 (iface)->field != NULL)
+
+/*!
+ * Defined when @ref xrt_plugin_iface carries @ref
+ * xrt_plugin_iface::get_rendering_modes_for_monitor (ADR-047 Amendment 10),
+ * so a plug-in built against an older runtime header can #ifdef-guard
+ * filling it.
+ */
+#define XRT_PLUGIN_IFACE_HAS_RENDERING_MODES_FOR_MONITOR 1
+
+/*!
+ * True when @p iface implements @ref
+ * xrt_plugin_iface::get_rendering_modes_for_monitor (and its struct_size
+ * covers the slot).
+ */
+static inline bool
+xrt_plugin_iface_has_rendering_modes_for_monitor(const struct xrt_plugin_iface *iface)
+{
+	return iface != NULL &&
+	       iface->struct_size >= offsetof(struct xrt_plugin_iface, get_rendering_modes_for_monitor) +
+	                                 sizeof(iface->get_rendering_modes_for_monitor) &&
+	       iface->get_rendering_modes_for_monitor != NULL;
+}
 
 /*!
  * Defined when @ref xrt_plugin_iface carries @ref
@@ -2378,6 +3099,19 @@ xrt_plugin_iface_has_stereo_camera(const struct xrt_plugin_iface *iface)
 	return iface->stereo_camera_enumerate != NULL && iface->stereo_camera_get_calibration != NULL &&
 	       iface->stereo_camera_open != NULL && iface->stereo_camera_wait_frame != NULL &&
 	       iface->stereo_camera_release_frame != NULL && iface->stereo_camera_close != NULL;
+}
+
+/*!
+ * True when @p iface fills the whole v9 GPU-frame slot set (and its
+ * struct_size covers it). GPU delivery needs all four.
+ */
+static inline bool
+xrt_plugin_iface_has_stereo_camera_gpu_frames(const struct xrt_plugin_iface *iface)
+{
+	return XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, stereo_camera_get_gpu_caps) &&
+	       XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, stereo_camera_set_delivery) &&
+	       XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, stereo_camera_take_gpu_frame) &&
+	       XRT_PLUGIN_IFACE_SLOT_PRESENT(iface, stereo_camera_release_gpu_frame);
 }
 
 

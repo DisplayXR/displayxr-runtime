@@ -48,9 +48,29 @@ static_assert(XRT_COMPONENT_SETTING_STATE_UNKNOWN == 0 && XRT_COMPONENT_SETTING_
 static_assert(offsetof(xrt_plugin_iface, get_setting_status) ==
                   offsetof(xrt_plugin_iface, activate) + sizeof(xrt_component_activate_fn_t),
               "get_setting_status must directly follow activate");
-static_assert(sizeof(xrt_plugin_iface) ==
+// ADR-047 Amendment 10 appended get_rendering_modes_for_monitor right after it.
+static_assert(offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) ==
                   offsetof(xrt_plugin_iface, get_setting_status) + sizeof(xrt_component_get_setting_status_fn_t),
-              "a slot was appended after get_setting_status: pin it here and in xrt_plugin_iface.md");
+              "get_rendering_modes_for_monitor must directly follow get_setting_status");
+// XR_DXR_stereo_camera v8 appended its eight slots right after get_rendering_modes_for_monitor (pinned in
+// tests_stereo_camera).
+static_assert(offsetof(xrt_plugin_iface, stereo_camera_enumerate_modes) ==
+                  offsetof(xrt_plugin_iface, get_rendering_modes_for_monitor) +
+                      sizeof(((xrt_plugin_iface *)nullptr)->get_rendering_modes_for_monitor),
+              "the stereo camera v8 slots must directly follow get_rendering_modes_for_monitor");
+// stereo_camera_get_calibration_generation follows them.
+static_assert(offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) ==
+                  offsetof(xrt_plugin_iface, stereo_camera_release_still) + sizeof(void *),
+              "stereo_camera_get_calibration_generation must directly follow stereo_camera_release_still");
+// XR_DXR_stereo_camera v9 appended its four GPU-frame slots after it (order pinned in tests_stereo_camera);
+// stereo_camera_release_gpu_frame is the last slot.
+static_assert(offsetof(xrt_plugin_iface, stereo_camera_get_gpu_caps) ==
+                  offsetof(xrt_plugin_iface, stereo_camera_get_calibration_generation) + sizeof(void *),
+              "the stereo camera v9 slots must directly follow stereo_camera_get_calibration_generation");
+static_assert(sizeof(xrt_plugin_iface) ==
+                  offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *),
+              "a slot was appended after stereo_camera_release_gpu_frame: pin it here and in "
+              "xrt_plugin_iface.md");
 
 enum class Mode
 {

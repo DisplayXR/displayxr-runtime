@@ -50,6 +50,13 @@ SERVICE_LINK_CALLS = ['service_link_register', 'service_link_share_poll', 'servi
 #: Window-drag phase snap for an ordinary session client, appended after the service link's calls.
 APP_SNAP_CALLS = ['compositor_snap_window_rect']
 
+#: The status snapshot's failure ring (DIAG, one row per reply), appended LAST (after the app snap).
+STATUS_FAILURE_CALLS = ['system_get_recent_failure']
+
+#: Calls whose non-success result the generated dispatch records (status failure ring + last_error).
+RECORD_FAILURE_CALLS = ['session_create', 'swapchain_create', 'swapchain_import', 'weave_bind_window',
+                        'weave_submit', 'weave_submit_dmabuf', 'weave_submit_sync', 'weave_get_output']
+
 #: ADR-034 Amendment 5 (#2181): per-client input selection, appended after the spec-4 family.
 INPUT_SELECTION_CALLS = ['input_providers_enumerate', 'input_set_provider_preference', 'system_get_input_holders']
 
@@ -356,9 +363,15 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         self.assertIn("ipc_handle_system_get_conv_provider_row(", text)
         self.assertIn("ipc_handle_system_get_conv_task_row(", text)
 
-    def _names_before_app_snap(self):
-        """Command names up to the session client's window-drag snap call, appended LAST."""
+    def _names_before_status_failures(self):
+        """Command names up to the failure-ring read, appended LAST."""
         names = [c.name for c in self.p.calls]
+        self.assertEqual(names[-len(STATUS_FAILURE_CALLS):], STATUS_FAILURE_CALLS)
+        return names[:-len(STATUS_FAILURE_CALLS)]
+
+    def _names_before_app_snap(self):
+        """Command names up to the session client's window-drag snap call; only the failure ring follows."""
+        names = self._names_before_status_failures()
         self.assertEqual(names[-len(APP_SNAP_CALLS):], APP_SNAP_CALLS)
         return names[:-len(APP_SNAP_CALLS)]
 
@@ -620,9 +633,9 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
 
     def test_app_snap_call_is_appended(self):
         # The window-drag snap for an ordinary session client rides at the very
-        # END, so every earlier command keeps its enum value. Plain scalars in
-        # and out: no handles, no variable-length payload.
-        names = [c.name for c in self.p.calls]
+        # END (only the failure ring follows), so every earlier command keeps
+        # its enum value. Plain scalars in and out: no handles, no variable-length payload.
+        names = self._names_before_status_failures()
         self.assertEqual(names[-len(APP_SNAP_CALLS):], APP_SNAP_CALLS)
         snap = self._call("compositor_snap_window_rect")
         self.assertEqual([(a.name, a.typename) for a in snap.in_args],
@@ -630,6 +643,30 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
                           ("target_x", "int32_t"), ("target_y", "int32_t")])
         self.assertEqual([a.name for a in snap.out_args], ["snapped", "snapped_x", "snapped_y", "never"])
         self.assertFalse(snap.in_handles or snap.out_handles or snap.varlen)
+
+    def test_status_failure_ring_call_is_appended(self):
+        # The failure ring's DIAG read rides at the very END, so every earlier
+        # command keeps its enum value: an index in, one fixed-size row out.
+        names = [c.name for c in self.p.calls]
+        self.assertEqual(names[-len(STATUS_FAILURE_CALLS):], STATUS_FAILURE_CALLS)
+        call = self._call("system_get_recent_failure")
+        self.assertEqual([(a.name, a.typename) for a in call.in_args], [("index", "uint32_t")])
+        self.assertEqual([(a.name, a.typename) for a in call.out_args], [("row", "struct xrt_status_failure")])
+        self.assertFalse(call.in_handles or call.out_handles or call.varlen or call.record_failure)
+
+    def test_record_failure_hook(self):
+        # Exactly the marked calls hand a non-success result to the failure
+        # ring, right after their handler runs and before the reply is sent.
+        marked = sorted(c.name for c in self.p.calls if c.record_failure)
+        self.assertEqual(marked, sorted(RECORD_FAILURE_CALLS))
+        text = self._generate("generate_server_c", "ipc_server_generated.c")
+        for name in RECORD_FAILURE_CALLS:
+            self.assertIn('ipc_server_note_call_failure(ics, "%s", reply.result);' % name, text)
+        self.assertEqual(text.count("ipc_server_note_call_failure("), len(RECORD_FAILURE_CALLS))
+        i = text.index("case IPC_SESSION_CREATE:")
+        hook = text.index("ipc_server_note_call_failure", i)
+        self.assertLess(text.index("ipc_handle_session_create(", i), hook)
+        self.assertLess(hook, text.index("ipc_send(", i))
 
 
 if __name__ == "__main__":

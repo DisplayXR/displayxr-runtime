@@ -188,6 +188,9 @@ dependencies {
     // for Hilt dependency injection
     api "com.google.dagger:hilt-android:$hiltVersion"
     kapt "com.google.dagger:hilt-compiler:$hiltVersion"
+
+    // Host unit tests of the pure policy classes (./gradlew :src:xrt:ipc:testDebugUnitTest).
+    testImplementation "junit:junit:4.13.2"
 }
 
 spotless {

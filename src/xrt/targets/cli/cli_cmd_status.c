@@ -31,7 +31,10 @@
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_display_status.h"
 #include "xrt/xrt_instance.h"
+#include "os/os_process.h"
 #include "os/os_time.h"
+#include "util/u_client_failure_log.h"
+#include "util/u_git_tag.h"
 #include "util/u_logging.h"
 #include "util/u_status_snapshot.h"
 #include "util/u_time.h"
@@ -77,6 +80,9 @@
 //! will refuse again — the class follows the executable's directory — so retry
 //! slowly; every retry is three WARN lines in the service log.
 #define STATUS_REFUSED_RETRY_MS 30000
+
+static void
+status_fill_reporter(struct xrt_status_snapshot *snap);
 
 #ifdef CLI_HAVE_IPC
 //! A fetch that keeps straddling a rebuild gives up after this many tries.
@@ -181,6 +187,15 @@ status_fetch_over(struct ipc_connection *ipc_c, struct xrt_status_snapshot *out)
 			           XRT_SUCCESS) {
 				out->input_holder_count++;
 			}
+			// The service's failure ring, newest first, one row per reply until
+			// "past the end" (an older service has no such call: none).
+			out->recent_failure_count = 0;
+			while (out->recent_failure_count < XRT_STATUS_MAX_RECENT_FAILURES &&
+			       ipc_call_system_get_recent_failure(ipc_c, out->recent_failure_count,
+			                                          &out->recent_failures[out->recent_failure_count]) ==
+			           XRT_SUCCESS) {
+				out->recent_failure_count++;
+			}
 			return XRT_SUCCESS;
 		}
 		xret = XRT_ERROR_IPC_FAILURE;
@@ -210,6 +225,7 @@ status_fetch_service(struct xrt_status_snapshot *out, xrt_result_t *out_why)
 	target_conv_store_fill_snapshot(out);
 	// The global display-driver preference: read here too (not in the DIAG head).
 	target_status_snapshot_fill_dp_preference(out);
+	status_fill_reporter(out);
 	if (out_why != NULL) {
 		*out_why = xret;
 	}
@@ -221,6 +237,85 @@ status_fetch_service(struct xrt_status_snapshot *out, xrt_result_t *out_why)
 	}
 	return false;
 #endif
+}
+
+/*!
+ * What the process rendering the snapshot adds from where it runs: its own
+ * build (next to the service's) and the tail of this user's pre-connect client
+ * failure log (`client_failures.jsonl`: clients that never reached the
+ * service), read from disk on every path, service or headless.
+ */
+static void
+status_fill_reporter(struct xrt_status_snapshot *snap)
+{
+	(void)snprintf(snap->reporter.git_tag, sizeof(snap->reporter.git_tag), "%s", u_git_tag);
+	snap->reporter.pid = (int64_t)os_process_current_pid();
+	snap->client_failure_count = 0;
+	if (u_client_failure_log_path(snap->client_failures_path, sizeof(snap->client_failures_path))) {
+		snap->client_failure_count = u_client_failure_read_tail(
+		    snap->client_failures_path, snap->client_failures, XRT_STATUS_MAX_CLIENT_FAILURES);
+	}
+}
+
+/*!
+ * Record in @p snap WHY it is headless (`source_reason` + `source_detail`),
+ * from the failed connect's result and the IPC client's failure token, then
+ * re-derive the warnings so SERVICE_HEADLESS says it too. Before this, the
+ * reason only reached stderr — gone from `--json`, the Dashboard and a report.
+ */
+static void
+status_note_source(struct xrt_status_snapshot *snap, xrt_result_t why)
+{
+	const char *reason = NULL;
+	if (why == XRT_ERROR_NOT_AUTHORIZED) {
+		reason = "refused";
+	} else if (why == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+		reason = "no_ipc";
+	} else if (why == XRT_ERROR_IPC_VERSION_SKEW) {
+		reason = "tag_mismatch";
+	}
+#ifdef CLI_HAVE_IPC
+	if (reason == NULL) {
+		reason = cli_ipc_last_failure();
+	}
+#endif
+	if (reason == NULL) {
+		reason = "ipc_error";
+	}
+	(void)snprintf(snap->source_reason, sizeof(snap->source_reason), "%s", reason);
+
+	const char *skew = NULL;
+#ifdef CLI_HAVE_IPC
+	skew = ipc_client_connection_skew_service_version();
+#endif
+	char *d = snap->source_detail;
+	const size_t dc = sizeof(snap->source_detail);
+	if (strcmp(reason, "not_running") == 0) {
+		(void)snprintf(d, dc, "displayxr-service is not running");
+	} else if (strcmp(reason, "pipe_not_found") == 0) {
+		(void)snprintf(d, dc, "a displayxr-service process is alive but its IPC pipe is not open");
+	} else if (strcmp(reason, "access_denied") == 0) {
+		(void)snprintf(d, dc, "the service's IPC endpoint denied this process (elevated or sandboxed?)");
+	} else if (strcmp(reason, "busy") == 0) {
+		(void)snprintf(d, dc, "every IPC pipe instance of the service stayed busy");
+	} else if (strcmp(reason, "timeout") == 0) {
+		(void)snprintf(d, dc, "the service accepted the connection but did not answer the handshake");
+	} else if (strcmp(reason, "tag_mismatch") == 0) {
+		(void)snprintf(d, dc, "the running service is %s, this CLI is %s",
+		               skew != NULL ? skew : "another build", u_git_tag);
+		if (skew != NULL) {
+			(void)snprintf(snap->service.git_tag, sizeof(snap->service.git_tag), "%s", skew);
+		}
+	} else if (strcmp(reason, "refused") == 0) {
+		(void)snprintf(d, dc,
+		               "the service refused the status read: run displayxr-cli beside displayxr-service");
+	} else if (strcmp(reason, "no_ipc") == 0) {
+		(void)snprintf(d, dc, "this displayxr-cli was built without IPC");
+	} else {
+		(void)snprintf(d, dc, "IPC failure (xrt_result %d)", (int)why);
+	}
+	status_fill_reporter(snap);
+	u_status_warnings_derive(snap);
 }
 
 //! Build the headless snapshot: an instance + system with NO compositor, as `info` does.
@@ -235,12 +330,38 @@ status_build_headless(struct xrt_status_snapshot *out)
 	target_status_snapshot_build_headless(h.xi, h.xsysd, out);
 	cli_query_teardown(&h);
 	target_conv_store_fill_snapshot(out);
+	status_fill_reporter(out);
+}
+
+//! The headless snapshot after a failed connect, saying why (@p why).
+static void
+status_build_headless_why(struct xrt_status_snapshot *out, xrt_result_t why)
+{
+	status_build_headless(out);
+	status_note_source(out, why);
 }
 
 void
 cli_status_build_headless(struct xrt_status_snapshot *out)
 {
 	status_build_headless(out);
+}
+
+int
+cli_status_fetch(struct xrt_status_snapshot *out)
+{
+	xrt_result_t why = XRT_SUCCESS;
+	if (status_fetch_service(out, &why)) {
+		return 1;
+	}
+#ifdef CLI_HAVE_IPC
+	if (cli_ipc_service_wedged()) {
+		return -1;
+	}
+#endif
+	memset(out, 0, sizeof(*out));
+	status_build_headless_why(out, why);
+	return 0;
 }
 
 //! Say why the service refused: the one cause is a CLI outside the service's directory (#960).
@@ -285,6 +406,13 @@ note_headless(xrt_result_t why)
 {
 	if (why == XRT_ERROR_NOT_AUTHORIZED) {
 		note_refused();
+	}
+	if (why == XRT_ERROR_IPC_VERSION_SKEW) {
+		// cli_ipc_connect already named both versions and the restart.
+		fprintf(stderr,
+		        "displayxr-cli status: the running service is a different version — showing the HEADLESS "
+		        "snapshot (what a process of this version starting now would get).\n");
+		return;
 	}
 #ifdef XRT_OS_MACOS
 	if (why != XRT_ERROR_NOT_AUTHORIZED && why != XRT_ERROR_FEATURE_NOT_SUPPORTED) {
@@ -499,7 +627,7 @@ status_watch(uint32_t interval_ms, bool json)
 				// keep polling until it is restarted.
 				if (!showing_headless && (!printed_any || grace_over) && !cli_ipc_service_wedged()) {
 					note_headless(why);
-					status_build_headless(snap);
+					status_build_headless_why(snap, why);
 					if (!status_print(snap, json, true, redraw)) {
 						break;
 					}
@@ -519,6 +647,7 @@ status_watch(uint32_t interval_ms, bool json)
 			if (xret == XRT_SUCCESS && (!have_gen || pref_moved || !u_status_generation_equal(&g, &last))) {
 				xret = status_fetch_over(&ipc_c, snap);
 				target_status_snapshot_fill_dp_preference(snap);
+				status_fill_reporter(snap);
 				if (xret == XRT_SUCCESS) {
 					last = snap->generation;
 					have_gen = true;
@@ -548,7 +677,7 @@ status_watch(uint32_t interval_ms, bool json)
 					next_connect_ns =
 					    lost_ns + (uint64_t)STATUS_REFUSED_RETRY_MS * U_TIME_1MS_IN_NS;
 					if (!showing_headless && !printed_any) {
-						status_build_headless(snap);
+						status_build_headless_why(snap, XRT_ERROR_NOT_AUTHORIZED);
 						if (!status_print(snap, json, true, redraw)) {
 							break;
 						}
@@ -570,7 +699,7 @@ status_watch(uint32_t interval_ms, bool json)
 	// No IPC client in this build: the headless snapshot, once, then wait.
 	(void)interval_ms;
 	note_headless(XRT_ERROR_FEATURE_NOT_SUPPORTED);
-	status_build_headless(snap);
+	status_build_headless_why(snap, XRT_ERROR_FEATURE_NOT_SUPPORTED);
 	if (status_print(snap, json, true, redraw)) {
 		while (!g_stop && !stdin_closed() && status_headless_pref_reprint(snap, json, redraw)) {
 			watch_sleep(200);
@@ -579,6 +708,66 @@ status_watch(uint32_t interval_ms, bool json)
 #endif
 	free(snap);
 	return 0;
+}
+
+/*!
+ * `report`: the `status --json` document plus how it was obtained (whether the
+ * service was reached, and why not). Never prints the headless note: the
+ * reason goes into @p out_fetch instead.
+ */
+cJSON *
+cli_status_report_json(cJSON **out_fetch)
+{
+	cJSON *fetch = cJSON_CreateObject();
+	*out_fetch = fetch;
+	struct xrt_status_snapshot *snap = calloc(1, sizeof(*snap));
+	if (snap == NULL) {
+		cJSON_AddStringToObject(fetch, "error", "out of memory");
+		return NULL;
+	}
+	xrt_result_t why = XRT_SUCCESS;
+	const bool reached = status_fetch_service(snap, &why);
+	cJSON_AddBoolToObject(fetch, "service_reached", reached);
+	cJSON_AddNumberToObject(fetch, "xrt_result", (double)why);
+	const char *reason = "reached";
+	bool wedged = false;
+	if (!reached) {
+#ifdef CLI_HAVE_IPC
+		wedged = cli_ipc_service_wedged();
+		const bool listening = cli_service_pipe_present();
+#else
+		const bool listening = false;
+#endif
+		if (wedged) {
+			reason = "service_wedged: it accepted the connection but never answered the handshake";
+		} else if (why == XRT_ERROR_NOT_AUTHORIZED) {
+			reason = "refused: the service admits status reads only from a displayxr-cli in its own directory";
+		} else if (why == XRT_ERROR_IPC_VERSION_SKEW) {
+			reason = "version_skew: the running service is a different build than this displayxr-cli";
+		} else if (why == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+			reason = "no_ipc: this displayxr-cli was built without service support";
+		} else if (!listening) {
+			reason = "not_running: no service is listening";
+		} else {
+			reason = "connect_failed: a service is listening but the connection failed";
+		}
+	}
+	cJSON_AddStringToObject(fetch, "reason", reason);
+	if (wedged) {
+		// No headless fallback: it would open the plug-in the wedged service holds.
+		cJSON_AddStringToObject(fetch, "source", "none");
+		free(snap);
+		return NULL;
+	}
+	if (!reached) {
+		memset(snap, 0, sizeof(*snap));
+		status_build_headless(snap);
+	}
+	cJSON_AddStringToObject(fetch, "source", reached ? "service" : "headless");
+	cJSON *root = u_status_snapshot_to_cjson(snap);
+	cli_camera_calibration_annotate_status(root);
+	free(snap);
+	return root;
 }
 
 int
@@ -615,7 +804,7 @@ cli_cmd_status(int argc, const char **argv)
 		}
 #endif
 		note_headless(why);
-		status_build_headless(snap);
+		status_build_headless_why(snap, why);
 	}
 	(void)status_print(snap, json, false, false);
 	free(snap);

@@ -327,27 +327,37 @@ behaviour (the runtime uses your `get_predicted_eye_positions` answer unchanged)
 slot opts in to display-time sampling. Contract:
 [eye-tracking-modes.md § Target-time query](../specs/vendor/eye-tracking-modes.md#target-time-query-adr-054-41--n6-part-1-2144).
 
-### Two rendering modes, and your 3D kinds as a setting (ADR-065)
+### Two rendering-mode slots, and your 3D modes (ADR-065, ADR-066)
 
-Your `create_device` device declares exactly **two** rendering modes:
+Your `create_device` device declares at least **two** rendering modes:
 `rendering_modes[0]` = 2D (1 view, `hardware_display_3d = false`, 1 × 1 tiles) and
-`rendering_modes[1]` = your 3D mode, with `mode_index` equal to the array position. That is
+`rendering_modes[1]` = your 3D mode, with `mode_index` equal to the array position. Two slots are
 what every app sees (`xrEnumerateDisplayRenderingModesDXR` returns two entries), what V
 toggles between, and what 0 / 1 select.
 
-**Declare your 3D kinds as a setting, not as more modes.** If the display supports several
-layouts or weaver variants, add an ENUM to your `describe_settings` (the way sim-display's
-`OUTPUT` selects anaglyph / sbs / squeezed / quad / interlaced / blend), read it through
-`get_setting` when you create the device, and fill mode 1 from it. It applies the next time
-the runtime starts — view counts and the worst-case atlas stay fixed for an instance, as
-OpenXR requires, and no app swapchain is ever rebuilt (ADR-010). A variant that changes no
-geometry (a weaver option) can apply live through your own setting without being a kind at
-all. A kind with more than two views is an *inspection* kind: stereo apps cannot fill it and
-fall back to 2D.
+**You do not choose the mode apps start in.** The runtime starts every app in mode 1 (your 3D
+mode) unless the app asks otherwise (`xrRequestDisplayRenderingModeDXR`): whatever
+`active_rendering_mode_index` your device sets at creation is overridden right after the
+two-slot trim, and your `set_property(OUTPUT_MODE, 1)` is called so your display processor draws
+mode 1 ([ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md) Amendment 1). Implement
+`OUTPUT_MODE`, and answer `OUTPUT_MODE_PINNED` true only for a developer pin.
 
-An older plug-in that declares more modes keeps working: the runtime trims the table to
-mode 0 plus one 3D mode (the one active at creation, else the first) and logs a WARN naming
-your plug-in. See [ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md) and
+**Several 3D modes: declare them all, apps still see two.** If the display supports several
+layouts or weaver variants the user should be able to pick between, declare each as its own 3D
+entry after mode 0, up to `XRT_MAX_RENDERING_MODES` ([ADR-066](../adr/ADR-066-live-display-driver-settings-envelope-sizing.md)
+C1). The declared list is the sizing envelope; apps still see two slots, and slot 1 is the entry
+the screen's **3D mode** names (`displayxr-cli dp mode set <name> --screen <key>`, or the
+Dashboard's picker), applied live (ADR-066 C1.9). With no stored choice,
+slot 1 is the entry your `get_property(CONFIGURED_3D_MODE)` answers from your current settings
+(sim-display's `OUTPUT`). Which entry slot 1 maps to reaches you through `set_property(OUTPUT_MODE)`
+in your own numbering; mark an entry that needs a restart with `XRT_RENDERING_MODE_FLAG_START_UP_ONLY`
+and put it last. A weaver variant that changes no geometry belongs in the list too when the user
+should pick it per screen: the Leia plug-in's "LeiaSR multi-viewer" entry is one (ADR-066
+Amendment 1). A setting that is not a mode (a tuning value) stays a setting. A kind with more
+than two views is an *inspection* kind: stereo apps cannot fill it and fall back to 2D.
+
+A plug-in that declares two modes keeps working exactly as under
+[ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md). See
 [`xrt_plugin_iface.md` § create_device](../reference/xrt_plugin_iface.md#create_device).
 
 ### Per-mode tracking capability (`mode_flags`, ABI v3 / #441)
@@ -515,7 +525,7 @@ windowed path.
 ### Optional: per-screen status for the dashboard
 
 Implement `get_screen_status` (ADR-051 D2, `#ifdef XRT_PLUGIN_IFACE_HAS_GET_SCREEN_STATUS`) to
-give each screen you claim a row in `displayxr-cli status` and the DisplayXR Dashboard: ready /
+give each screen you claim a row in `displayxr-cli status` and the DXR Dashboard: ready /
 verified / calibrated, tracker and lens state, model and serial, up to eight warnings shown
 verbatim, and an optional command line that opens your own dashboard on that screen. It must be
 passive — no tracker / lens / display handle, no per-call SDK instance, < 20 ms, pollable every
@@ -762,7 +772,7 @@ Uninstall is the same without the respawn. On POSIX there is no Restart Manager 
 2. **Register on a dev box** with a from-source runtime: `scripts\register_dev_plugin.bat conv C:\path\to\DisplayXR-<Vendor>Conversion.dll` (elevated; ProbeOrder 50; writes `Version` last), or the template's own `scripts/register-dev.{bat,sh}`. POSIX: drop the manifest into a directory on `XRT_PLUGIN_SEARCH_PATH`.
 3. **`displayxr-cli conv list [--json]`** prints every provider × capability, the selection order with a `selected` column and the reason each row was kept or dropped; **`conv status [--watch]`** prints readiness live. With no service running both fall back to a headless pass that negotiates, probes and describes but never warms, and say so (`source: headless`).
 4. **`displayxr-cli selftest`** includes a `conversion_providers` check: ABI, a well-formed `describe_cap` (known task, lanes set, `min_views ≤ max_views ≤ 8`, `VIEWS_*` ⇒ `EXPLICIT_VIEWPOINTS`, unique `cap_id`, known licence class) and in-range states. A malformed descriptor exits **13**; a missing provider never fails it.
-5. **Through the service**: with your row registered and the service running (non-elevated), a lift client reaches your provider in its satellite host. `displayxr-cli lift probe <image> --mode depth` drives a depth stream (it asks for video content, which is served by `DEPTH_VIDEO`; a `DEPTH_MONO`-only provider is reached by a photo depth stream or a spec-4 `XR_LIFT_TASK_DEPTH_MONO_DXR` stream). The host writes `%LOCALAPPDATA%\DisplayXR\DisplayXR_conversion-host_<id>.<pid>_<ts>.log`, and its WARN lines appear in the service log prefixed `[conv:<id>]`.
+5. **Through the service**: with your row registered and the service running (non-elevated), a lift client reaches your provider in its satellite host. `displayxr-cli lift probe <image> --mode depth` drives a depth stream (it asks for video content, which is served by `DEPTH_VIDEO`; a `DEPTH_MONO`-only provider is reached by a photo depth stream or a spec-4 `XR_LIFT_TASK_DEPTH_MONO_DXR` stream). The host writes `%LOCALAPPDATA%\DisplayXR\DisplayXR_conversion-host_<id>.<pid>_<ts>.log`, and its WARN lines appear in the service log prefixed `[conv:<id>]`. Whatever your provider prints to stdout / stderr goes to `DisplayXR_conversion-host_<id>.stderr.log` beside it; report anything a user should see (a backend fallback, say) through the runtime logger or the capability's `backend` as well, since nothing reads that file for them.
 6. **A known-good comparison**: `scripts\register_dev_plugin.bat conv sim` registers the in-tree `sim-conversion` provider (FALLBACK, ProbeOrder 250, enabled with setting `ENABLE` = 1). Its knobs script every readiness state, latency, hangs and device loss, so you can see what the runtime does with each before your provider produces it.
 7. **The update path**: take the maintenance mutex, run a Restart Manager session on your DLL with a stream live, and check that `RmGetList` names the host only, the stream survives, and the task returns to `READY` after you release the mutex.
 

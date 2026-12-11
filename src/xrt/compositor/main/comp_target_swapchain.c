@@ -20,6 +20,7 @@
 
 #include "main/comp_compositor.h"
 #include "main/comp_target_swapchain.h"
+#include "util/comp_vblank_grid.h"
 
 #ifdef XRT_OS_ANDROID
 #include "android/android_globals.h"
@@ -421,6 +422,75 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	    timings);                          //
 	int64_t now_ns = os_monotonic_get_ns();
 	for (uint32_t i = 0; i < count; i++) {
+		// #206 (per-session route): the weave->scanout residual of this past
+		// present, when its weave start was stamped. The last measured sample,
+		// unsmoothed; a stalled frame (>= 100 ms) is not a latency.
+		cts->weave_scanout.margin_ns = (int64_t)timings[i].presentMargin;
+		const uint32_t slot = timings[i].presentID % ARRAY_SIZE(cts->weave_scanout.ring);
+		if (cts->weave_scanout.ring[slot].present_id == timings[i].presentID &&
+		    cts->weave_scanout.ring[slot].start_ns != 0 &&
+		    timings[i].actualPresentTime > cts->weave_scanout.ring[slot].start_ns) {
+			const uint64_t r = timings[i].actualPresentTime - cts->weave_scanout.ring[slot].start_ns;
+			// Under 100 ms: the first frame of a session takes ~170 ms to
+			// reach the glass (pipelines, first weave) and would otherwise be
+			// the horizon of the second.
+			if (r < 100ULL * 1000 * 1000) {
+				cts->weave_scanout.residual_ns = r;
+				cts->weave_scanout.residual_at_ns = (uint64_t)now_ns;
+				cts->weave_scanout.samples++;
+
+				// The vsync grid: this present's scan-out anchors it, and
+				// residual - presentMargin is what a present that just makes
+				// its vsync takes from the weave start (the floor).
+				const uint64_t seq = cts->weave_scanout.ring[slot].seq;
+				if (seq >= cts->weave_scanout.anchor_seq) {
+					cts->weave_scanout.anchor_ns = timings[i].actualPresentTime;
+					cts->weave_scanout.anchor_seq = seq;
+					cts->weave_scanout.anchor_at_ns = (uint64_t)now_ns;
+				}
+				const uint64_t period = cts->weave_scanout.period_ns;
+				uint64_t margin = timings[i].presentMargin;
+				if (period != 0 && margin > period) {
+					margin %= period;
+				}
+				cts->weave_scanout.grid_margin_ns = (int64_t)margin;
+				cts->weave_scanout.grid_margin_seq++;
+				// A present that took half a period more than the floor waited
+				// behind another one in the queue: it says the queue is backed
+				// up, not what a weave needs, so it does not raise the floor
+				// (comp_target_swapchain_accept_floor does, when a drained tick
+				// shows it was the weave's own cost after all).
+				if (r > margin) {
+					const uint64_t f = r - margin;
+					cts->weave_scanout.raw_floor_ns = f;
+					if (cts->weave_scanout.floor_ns == 0) {
+						cts->weave_scanout.floor_ns = f;
+						cts->weave_scanout.backlog = false;
+					} else if (period != 0 && f > cts->weave_scanout.floor_ns + period / 2) {
+						cts->weave_scanout.backlog = true;
+					} else if (f < cts->weave_scanout.floor_ns) {
+						cts->weave_scanout.backlog = false;
+						cts->weave_scanout.floor_ns -= (cts->weave_scanout.floor_ns - f) / 4;
+					} else {
+						cts->weave_scanout.backlog = false;
+						cts->weave_scanout.floor_ns += (f - cts->weave_scanout.floor_ns) / 16;
+					}
+				}
+				// Check the prediction made for this present.
+				const uint64_t tgt = cts->weave_scanout.ring[slot].target_ns;
+				if (tgt != 0 && period != 0) {
+					const int64_t err = (int64_t)timings[i].actualPresentTime - (int64_t)tgt;
+					if (err > (int64_t)(period / 2)) {
+						cts->weave_scanout.check.late++;
+					} else if (err < -(int64_t)(period / 2)) {
+						cts->weave_scanout.check.early++;
+					} else {
+						cts->weave_scanout.check.exact++;
+					}
+				}
+			}
+			cts->weave_scanout.ring[slot].start_ns = 0;
+		}
 		u_pc_info(cts->upc,                       //
 		          timings[i].presentID,           //
 		          timings[i].desiredPresentTime,  //
@@ -431,6 +501,141 @@ do_update_timings_google_display_timing(struct comp_target_swapchain *cts)
 	}
 
 	free(timings);
+}
+
+void
+comp_target_swapchain_mark_weave_start(struct comp_target *ct, uint64_t weave_start_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->current_frame_id <= 0) {
+		return;
+	}
+	const uint32_t id = (uint32_t)cts->current_frame_id;
+	const uint32_t slot = id % ARRAY_SIZE(cts->weave_scanout.ring);
+	cts->weave_scanout.ring[slot].present_id = id;
+	cts->weave_scanout.ring[slot].start_ns = weave_start_ns;
+	cts->weave_scanout.ring[slot].seq = cts->weave_scanout.presents + 1;
+	cts->weave_scanout.ring[slot].target_ns = 0;
+}
+
+uint64_t
+comp_target_swapchain_predict_scanout_ns(struct comp_target *ct, uint64_t weave_start_ns, uint64_t max_age_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	comp_target_swapchain_mark_weave_start(ct, weave_start_ns);
+	if (cts->current_frame_id <= 0) {
+		return 0;
+	}
+	const uint64_t anchor = cts->weave_scanout.anchor_ns;
+	const uint64_t period = cts->weave_scanout.period_ns;
+	const uint64_t floor = cts->weave_scanout.floor_ns;
+	if (anchor == 0 || period == 0 || floor == 0 || weave_start_ns - cts->weave_scanout.anchor_at_ns > max_age_ns) {
+		cts->weave_scanout.last_target_ns = 0;
+		return 0;
+	}
+	// The first vsync a weave starting now can make. Half a millisecond of
+	// tolerance: a present that is a hair late for the floor still makes it
+	// as often as not, and the check below says which way it went.
+	const uint64_t earliest = weave_start_ns + floor;
+	uint64_t k = comp_vblank_grid_steps_to(anchor, period, earliest, U_TIME_HALF_MS_IN_NS);
+	// Behind a backed-up queue: one vsync per present queued since the
+	// anchor's. Not otherwise: a present that is merely late becomes due
+	// together with the next one, and the compositor then drops it.
+	const uint64_t seq = cts->weave_scanout.presents + 1;
+	const uint64_t queued = seq > cts->weave_scanout.anchor_seq ? seq - cts->weave_scanout.anchor_seq : 0;
+	const bool behind = cts->weave_scanout.backlog && k < queued;
+	if (behind) {
+		k = queued;
+	}
+	cts->weave_scanout.backlog_run = cts->weave_scanout.backlog ? cts->weave_scanout.backlog_run + 1 : 0;
+	const uint64_t target = anchor + k * period;
+	const uint32_t slot = (uint32_t)cts->current_frame_id % ARRAY_SIZE(cts->weave_scanout.ring);
+	cts->weave_scanout.ring[slot].target_ns = target;
+	cts->weave_scanout.last_target_ns = target;
+	return target;
+}
+
+bool
+comp_target_swapchain_get_vsync_grid(struct comp_target *ct,
+                                     uint64_t now_ns,
+                                     uint64_t max_age_ns,
+                                     uint64_t *out_anchor_ns,
+                                     uint64_t *out_period_ns,
+                                     int64_t *out_margin_ns,
+                                     uint64_t *out_margin_seq)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->weave_scanout.anchor_ns == 0 || cts->weave_scanout.period_ns == 0 ||
+	    now_ns - cts->weave_scanout.anchor_at_ns > max_age_ns) {
+		return false;
+	}
+	*out_anchor_ns = cts->weave_scanout.anchor_ns;
+	*out_period_ns = cts->weave_scanout.period_ns;
+	*out_margin_ns = cts->weave_scanout.grid_margin_ns;
+	*out_margin_seq = cts->weave_scanout.grid_margin_seq;
+	return true;
+}
+
+uint32_t
+comp_target_swapchain_get_present_backlog(struct comp_target *ct,
+                                          uint64_t *out_floor_ns,
+                                          uint64_t *out_raw_floor_ns,
+                                          uint64_t *out_period_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	*out_floor_ns = cts->weave_scanout.floor_ns;
+	*out_raw_floor_ns = cts->weave_scanout.raw_floor_ns;
+	*out_period_ns = cts->weave_scanout.period_ns;
+	return cts->weave_scanout.backlog_run;
+}
+
+void
+comp_target_swapchain_accept_floor(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->weave_scanout.raw_floor_ns != 0) {
+		cts->weave_scanout.floor_ns = cts->weave_scanout.raw_floor_ns;
+	}
+	cts->weave_scanout.backlog = false;
+	cts->weave_scanout.backlog_run = 0;
+}
+
+void
+comp_target_swapchain_get_scanout_check(struct comp_target *ct,
+                                        uint64_t *out_exact,
+                                        uint64_t *out_late,
+                                        uint64_t *out_early)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	*out_exact = cts->weave_scanout.check.exact;
+	*out_late = cts->weave_scanout.check.late;
+	*out_early = cts->weave_scanout.check.early;
+}
+
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_ns(struct comp_target *ct, uint64_t now_ns, uint64_t max_age_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	if (cts->weave_scanout.residual_ns == 0 || now_ns - cts->weave_scanout.residual_at_ns > max_age_ns) {
+		return 0;
+	}
+	return cts->weave_scanout.residual_ns;
+}
+
+int64_t
+comp_target_swapchain_get_last_present_margin_ns(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	const int64_t m = cts->weave_scanout.margin_ns;
+	cts->weave_scanout.margin_ns = -1;
+	return m;
+}
+
+uint64_t
+comp_target_swapchain_get_weave_to_scanout_samples(struct comp_target *ct)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+	return cts->weave_scanout.samples;
 }
 
 static void
@@ -984,6 +1189,20 @@ comp_target_swapchain_create_images(struct comp_target *ct, const struct comp_ta
 
 	VK_NAME_SWAPCHAIN(vk, cts->swapchain.handle, "comp_target_swapchain swapchain");
 
+	// A new swapchain: its presents and their timing start over. The refresh
+	// period is the one display timing reports for it (the measured panel
+	// period, not the nominal one), else the compositor's frame interval.
+	U_ZERO(&cts->weave_scanout);
+	cts->weave_scanout.margin_ns = -1;
+#ifdef VK_GOOGLE_display_timing
+	if (vk->has_GOOGLE_display_timing && vk->vkGetRefreshCycleDurationGOOGLE != NULL) {
+		VkRefreshCycleDurationGOOGLE rc = {0};
+		if (vk->vkGetRefreshCycleDurationGOOGLE(vk->device, cts->swapchain.handle, &rc) == VK_SUCCESS) {
+			cts->weave_scanout.period_ns = rc.refreshDuration;
+		}
+	}
+#endif
+
 
 	/*
 	 * Set target info.
@@ -1432,6 +1651,9 @@ comp_target_swapchain_present(struct comp_target *ct,
 	vk_queue_lock(vk->main_queue);
 	VkResult ret = vk->vkQueuePresentKHR(queue, &present_info);
 	vk_queue_unlock(vk->main_queue);
+	if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
+		cts->weave_scanout.presents++; // queued: it takes a vsync of its own
+	}
 
 #ifdef VK_EXT_display_control
 	if (cts->vblank.has_started) {

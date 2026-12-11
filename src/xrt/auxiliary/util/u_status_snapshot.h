@@ -26,6 +26,8 @@
  * | `DP_DEGRADED`      | warn     | screen |
  * | `DP_STALE`         | critical | screen |
  * | `CLAIM_FORCED`     | info     | screen |
+ * | `DESKTOP_ORIGIN_UNKNOWN` | critical | screen (claimed) |
+ * | `DESKTOP_FROM_COMPOSITOR` | warn | screen (claimed) |
  * | `CONV_CRASH_LOOP`  | critical | system |
  * | `CONV_RESEARCH_MODEL_ENABLED` | warn | system |
  * | `CONV_TASK_UNSERVED` | warn   | system |
@@ -61,9 +63,13 @@ extern "C" {
 #define U_STATUS_W_DP_DEGRADED "DP_DEGRADED"
 #define U_STATUS_W_DP_STALE "DP_STALE"
 #define U_STATUS_W_CLAIM_FORCED "CLAIM_FORCED"
+//! A claimed screen whose desktop position is unknown (no placement source answered).
+#define U_STATUS_W_DESKTOP_ORIGIN_UNKNOWN "DESKTOP_ORIGIN_UNKNOWN"
+//! The desktop rect came from the compositor's layout: the process has no X11 display.
+#define U_STATUS_W_DESKTOP_FROM_COMPOSITOR "DESKTOP_FROM_COMPOSITOR"
 //! ADR-053: a conversion capability is FAILED(crash_loop) — 5 abnormal host exits in 10 min.
 #define U_STATUS_W_CONV_CRASH_LOOP "CONV_CRASH_LOOP"
-//! ADR-053: a task is served by a RESEARCH_ONLY / UNKNOWN-licence model (AllowResearchOnly is on).
+//! ADR-053: a task is served by a RESEARCH_ONLY model, or an UNKNOWN-licence one while AllowResearchOnly is on.
 #define U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED "CONV_RESEARCH_MODEL_ENABLED"
 //! ADR-053: a task has candidates, but every one is in a terminal state (nothing selected).
 #define U_STATUS_W_CONV_TASK_UNSERVED "CONV_TASK_UNSERVED"
@@ -167,6 +173,30 @@ u_status_dp_preference_add_cjson(cJSON *root, const struct xrt_status_dp_prefere
  */
 bool
 u_status_dp_preference_format(const struct xrt_status_dp_preference *pref, char *out, size_t cap);
+
+/*!
+ * Add `service` ({pid, start_unix, start, git_tag, log_path}, or null when
+ * nothing is known) and `reporter` ({git_tag, pid, matches_service}) to
+ * @p root. `matches_service` is null when either tag is unknown. Part of
+ * @ref u_status_snapshot_to_cjson.
+ */
+void
+u_status_service_add_cjson(cJSON *root, const struct xrt_status_snapshot *snap);
+
+/*!
+ * One failure row (a client's `last_error`, a `recent_failures[]` element, a
+ * `client_failures.jsonl` line): `{time_unix_ms, time, pid, client_id, exe,
+ * stage, code, result, text, repeat}`. Caller owns it.
+ */
+cJSON *
+u_status_failure_to_cjson(const struct xrt_status_failure *f);
+
+/*!
+ * The inverse of @ref u_status_failure_to_cjson (missing keys read as empty).
+ * False when @p o is not a failure row (no time, or neither stage nor code).
+ */
+bool
+u_status_failure_from_cjson(const cJSON *o, struct xrt_status_failure *out);
 
 /*!
  * The design §3 JSON of @p snap (`schema` first). Caller owns the tree.
@@ -288,6 +318,54 @@ u_status_conv_to_cjson(const struct xrt_status_snapshot *snap);
 bool
 u_status_generation_equal(const struct xrt_status_generation *a, const struct xrt_status_generation *b);
 
+//! ADR-066 C1: "runtime_default" / "driver_default" / "user" / "machine".
+const char *
+u_status_mode_3d_source_str(uint32_t source);
+
+//! ADR-066 C1: "now" / "restart_app" / "not_supported".
+const char *
+u_status_mode_3d_applies_str(uint32_t applies);
+
+//! ADR-066 C1: a screen's `mode_3d` object (null when nothing is known). Caller owns the tree.
+cJSON *
+u_status_mode_3d_to_cjson(const struct xrt_status_mode_3d *m3);
+
+/*!
+ * ADR-066 C1: the choice that IS the active entry reads `applies: now` with no
+ * reason - choosing it changes nothing, whatever it needed to become active (a
+ * start-up-only entry declared at this start, a screen sized late). Every other
+ * live (`now`) choice of more than two views carries the stereo-apps caveat.
+ * Called by every builder of a `mode_3d` and after anything that moves
+ * `active`, so the rows describe the active entry the object names.
+ */
+void
+u_status_mode_3d_mark_active(struct xrt_status_mode_3d *m3);
+
+/*!
+ * ADR-066 C1 x display dashboard phase 7: is screen @p sc the system-default
+ * screen, with a known 3D-mode table that belongs to another display driver
+ * than the one that claims (weaves) it? That is the case after
+ * `dp use <id> --screen <primary>`: the preference moves only the screen's
+ * weaving DP (at the next session); the head device, and with it the 3D-mode
+ * table apps are sized for and `dp mode set` reaches, stays the active
+ * plug-in's at every time - now, at the next session, after a service restart.
+ * Pure.
+ */
+bool
+u_status_mode_3d_driver_differs(const struct xrt_status_screen *sc);
+
+/*!
+ * When @ref u_status_mode_3d_driver_differs, write the top-level `reason` that
+ * says so ("its 3D modes are those of the head display driver '<driver>';
+ * '<claim>' only weaves it"), replacing a stored-choice reason (the driver
+ * split is why a name the weaving driver offers is not in this table).
+ * Called after the stored choice was applied. Pure.
+ *
+ * @return true when the note was written.
+ */
+bool
+u_status_mode_3d_note_driver(struct xrt_status_screen *sc);
+
 /*!
  * @name Stable enum spellings (as serialised)
  * @{
@@ -308,6 +386,9 @@ const char *
 u_status_vendor_lens_str(enum xrt_status_vendor_lens l);
 const char *
 u_status_mm_source_str(enum xrt_status_mm_source s);
+//! `enum xrt_status_desktop_source` as serialised: "window_system", "compositor", "unknown".
+const char *
+u_status_desktop_source_str(uint32_t source);
 const char *
 u_status_layout_source_str(uint32_t xrt_screen_info_source);
 const char *

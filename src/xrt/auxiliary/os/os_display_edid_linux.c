@@ -438,6 +438,7 @@ os_display_edid_linux_join(const struct os_display_desktop_info *randr,
 		m->pixel_width = r->width;
 		m->pixel_height = r->height;
 		m->is_primary = r->is_primary;
+		m->origin_from_compositor = r->rect_source == OS_DISPLAY_RECT_SOURCE_COMPOSITOR;
 		m->native_width = r->native_width;
 		m->native_height = r->native_height;
 		m->preferred_width = r->preferred_width;

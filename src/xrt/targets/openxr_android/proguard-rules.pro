@@ -29,6 +29,15 @@
     public static <fields>;
 }
 
+# P2b: SessionStatusReporter's statics are called over JNI from the runtime .so
+# loaded into an APP's process (android_session_status.cpp), and the reporter talks
+# to SessionRegistryService through ISessionRegistry. Same reasoning as above:
+# minification is off today; this keeps turning it on from breaking the pair.
+-keep class org.freedesktop.monado.ipc.SessionStatusReporter {
+    public static <methods>;
+}
+-keep class org.freedesktop.monado.ipc.ISessionRegistry** { *; }
+
 -keep class com.leia.sdk.** { *; }
 -keep class com.leia.core.** { *; }
 -keep class com.leia.internal.** { *; }

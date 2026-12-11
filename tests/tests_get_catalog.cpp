@@ -26,10 +26,14 @@
 #include "catch_amalgamated.hpp"
 
 #include "get_core.h"
+#include "get_sig.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -60,6 +64,7 @@ struct Machine
 	std::vector<dxr_usb_id> usb;
 	std::map<std::string, dxr_receipt> receipts;
 	std::map<std::string, uint64_t> cached; // sha256 -> bytes in the download cache
+	std::map<std::string, std::string> pkgs; // dpkg: installed package -> version
 
 	// --assume-runtime / --assume-abi, as dxr-get's command line sets them.
 	const char *assume_runtime = nullptr;
@@ -122,6 +127,15 @@ struct Machine
 				return false;
 			}
 			*out = it->second;
+			return true;
+		};
+		e.pkg_version = [](void *u, const char *pkg, char *out, size_t n) {
+			auto &m = static_cast<Machine *>(u)->pkgs;
+			auto it = m.find(pkg);
+			if (it == m.end()) {
+				return false;
+			}
+			snprintf(out, n, "%s", it->second.c_str());
 			return true;
 		};
 		e.cached_bytes = [](void *u, const char *sha, const char *, uint64_t) -> uint64_t {
@@ -1057,6 +1071,12 @@ TEST_CASE("detect rules (#2737): edid product range, usb VID:PID, vendor-only ru
 	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod_min":16700,"confidence":"high"}])"));
 	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod":16711,"prod_max":16720,"confidence":"high"}])"));
 	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod":80000,"confidence":"high"}])"));
+	// Not an integer (#2742): 16711.9 is malformed, not truncated to 16711.
+	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod":16711.9,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"edid","man":44048.5,"prod":16711,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod_min":16700.5,"prod_max":16711,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"edid","man":44048,"prod_min":16700,"prod_max":16711.2,"confidence":"high"}])"));
+	CHECK(match(R"([{"kind":"edid","man":44048,"prod":16711.0,"confidence":"high"}])", true));
 
 	// Manufacturer only: matches, but never as high confidence (Dell ships 2D monitors).
 	CHECK(match(R"([{"kind":"edid","man":44048,"confidence":"high"}])"));
@@ -1073,6 +1093,9 @@ TEST_CASE("detect rules (#2737): edid product range, usb VID:PID, vendor-only ru
 	CHECK(match(R"([{"kind":"usb","vid":1133,"confidence":"high"}])"));
 	CHECK_FALSE(match(R"([{"kind":"usb","vid":1133,"confidence":"high"}])", true));
 	CHECK_FALSE(match(R"([{"kind":"usb","pid":7,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"usb","vid":11012,"pid":7.5,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"usb","vid":11012.1,"pid":7,"confidence":"high"}])"));
+	CHECK_FALSE(match(R"([{"kind":"usb","vid":11012,"pid_min":1,"pid_max":9.9,"confidence":"high"}])"));
 
 	// An unknown kind before a matching rule does not stop evaluation.
 	const char *unknown_then_edid =
@@ -1288,6 +1311,540 @@ TEST_CASE("list: one call answers a setup page")
 	cJSON_Delete(all);
 }
 
+// The shape of the published `leia-conversion` item: a first-party item whose external
+// prerequisite (a 279 MB runtime) carries its own signed installer. The Dashboard showed
+// "Download 638 KB" for it (the item's own asset alone) on a machine without the prerequisite.
+#define SHA_LC "8888888888888888888888888888888888888888888888888888888888888888"
+#define SHA_LC_RT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const double LC_SIZE = 653328, LC_RT_SIZE = 279389632;
+const char *LC = R"json({
+ "schema": 2, "serial": 100, "generated": "2026-11-10T00:00:00Z", "expires": "2026-12-10T00:00:00Z",
+ "channel": "stable",
+ "publishers": {
+  "displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } }
+ },
+ "items": [
+  { "id": "runtime", "class": "runtime", "name": "DisplayXR Runtime", "publisher": "displayxr", "version": "2.71.1",
+    "assets": { "windows-x64": { "version": "2.71.1", "file": "DisplayXRSetup-2.71.1.exe", "size": 50000000,
+      "sha256": ")json" SHA_RT R"json(", "urls": ["https://example.invalid/rt.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S", "/NOSTART"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Runtime\\Version" } } } },
+  { "id": "leia-conversion", "aliases": ["leia_conversion"], "class": "conversion_provider",
+    "registered_id": "leia-conversion", "name": "DXR Leia Conversion", "publisher": "displayxr", "version": "0.2.0",
+    "requires": [
+     { "kind": "runtime", "version": ">=2.41.0" },
+     { "kind": "external", "name": "Leia conversion runtime", "min_version": "0.4.6",
+       "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "min": "0.4.6" } ],
+       "asset": { "windows-x64": { "version": "0.5.1", "file": "NeurD-Runtime-0.5.1+214.4278742-leia-win64.exe",
+         "size": 279389632, "sha256": ")json" SHA_LC_RT R"json(", "urls": ["https://example.invalid/neurd.exe"],
+         "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+         "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+         "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version" } } } } ],
+    "assets": { "windows-x64": { "version": "0.2.0", "file": "DisplayXRLeiaConversionSetup-0.2.0.exe", "size": 653328,
+      "sha256": ")json" SHA_LC R"json(", "urls": ["https://example.invalid/lc.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version" } } } }
+ ]
+})json";
+
+TEST_CASE("list: an external prerequisite's installer counts in download and install_size, cache-aware")
+{
+	Cat cat(LC);
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	// The registry_sz_min detector reads the value through reg_sz as "<key>\<value>".
+	const std::string neurd = "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version";
+
+	// As `install leia-conversion` plans it: the prerequisite's installer, then the item's.
+	auto check = [&](double want_download, double want_install_size) {
+		// With and without --no-runtime (the Dashboard passes it).
+		for (bool fixed : {false, true}) {
+			INFO("fixed_runtime=" << fixed);
+			dxr_env e = m.env();
+			cJSON *all = dxr_list_catalog(&cat.c, &e, false, fixed);
+			const cJSON *lc = row(all, "leia-conversion");
+			REQUIRE(lc != nullptr);
+			CHECK(cJSON_GetObjectItem(lc, "size")->valuedouble == LC_SIZE);
+			CHECK(cJSON_GetObjectItem(lc, "download")->valuedouble == want_download);
+			REQUIRE(cJSON_GetObjectItem(lc, "install_size") != nullptr);
+			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == want_install_size);
+			cJSON_Delete(all);
+		}
+		// `plan` agrees: the same bytes, the runtime (current here) contributing nothing.
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(p.total_download == want_download);
+		CHECK(p.total_size == want_install_size);
+	};
+
+	SECTION("nothing cached: both installers are fetched")
+	{
+		check(LC_RT_SIZE + LC_SIZE, LC_RT_SIZE + LC_SIZE);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *pre = cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites");
+		REQUIRE(cJSON_GetArraySize(pre) == 1);
+		CHECK_FALSE(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetArrayItem(pre, 0), "met")));
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetArrayItem(pre, 0), "installable")));
+		cJSON_Delete(all);
+	}
+	SECTION("part of the prerequisite is in the download cache")
+	{
+		m.cached[SHA_LC_RT] = 100000000;
+		check(LC_RT_SIZE - 100000000 + LC_SIZE, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("the prerequisite is cached whole, the item is not")
+	{
+		m.cached[SHA_LC_RT] = (uint64_t)LC_RT_SIZE;
+		check(LC_SIZE, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("both cached: nothing to fetch, but both installers still run")
+	{
+		// The case the Dashboard showed as "Download 638 KB": `download` 0 made it fall back
+		// to `size`, the item's own asset, which leaves the prerequisite out.
+		m.cached[SHA_LC_RT] = (uint64_t)LC_RT_SIZE;
+		m.cached[SHA_LC] = (uint64_t)LC_SIZE;
+		check(0, LC_RT_SIZE + LC_SIZE);
+	}
+	SECTION("the prerequisite is present: the item's installer alone")
+	{
+		m.sz[neurd] = "0.5.1";
+		check(LC_SIZE, LC_SIZE);
+	}
+	SECTION("everything installed: nothing at all")
+	{
+		m.sz[neurd] = "0.5.1";
+		m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.2.0";
+		check(0, 0);
+	}
+}
+
+// The published leia-conversion item with the `replace` rule the generator emits on its
+// prerequisite: an internal or research edition of the prerequisite that is already on the
+// machine is replaced by the catalog's public build when the item is installed or updated.
+// Never a downgrade, never a vendor-licensed edition, never on a machine that opted out.
+std::string
+lc_with_replace()
+{
+	cJSON *doc = cJSON_Parse(LC);
+	REQUIRE(doc != nullptr);
+	cJSON *items = cJSON_GetObjectItem(doc, "items");
+	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetArrayItem(items, 1), "requires"), 1);
+	REQUIRE(std::string(cJSON_GetObjectItem(ext, "kind")->valuestring) == "external");
+	cJSON *replace = cJSON_Parse(R"json({ "when": [
+	  [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition", "equals": "internal" } ],
+	  [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition" },
+	    { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "", "file": "LexActivator.dll" },
+	    { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "substring": "-leia" } ]
+	] })json");
+	REQUIRE(replace != nullptr);
+	cJSON_AddItemToObject(ext, "replace", replace);
+	char *s = cJSON_PrintUnformatted(doc);
+	std::string out = s;
+	cJSON_free(s);
+	cJSON_Delete(doc);
+	return out;
+}
+
+TEST_CASE("external prerequisite: an edition the catalog replaces is updated with the item, and only then")
+{
+	const std::string body = lc_with_replace();
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	const std::string dir = "C:\\Program Files\\LeiaInc\\NeurD";
+	const std::string lex = dir + "\\LexActivator.dll";
+	const char *item_ver = "HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version";
+	// A copy of the prerequisite on the machine, as its installer registers it.
+	auto present = [&](const char *version, const char *edition) {
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = version;
+		m.sz[key + "\\"] = dir; // the key's default value: the install directory
+		if (edition != nullptr) {
+			m.sz[key + "\\Edition"] = edition;
+		}
+	};
+
+	struct Want
+	{
+		const char *action;
+		bool replaceable;
+		bool step; // an external step that needs work
+	};
+	auto check = [&](Want w) {
+		dxr_env e = m.env();
+		for (bool fixed : {false, true}) {
+			INFO("fixed_runtime=" << fixed);
+			cJSON *all = dxr_list_catalog(&cat.c, &e, false, fixed);
+			const cJSON *lc = row(all, "leia-conversion");
+			REQUIRE(lc != nullptr);
+			const cJSON *pre = cJSON_GetObjectItem(lc, "prerequisites");
+			REQUIRE(cJSON_GetArraySize(pre) == 1);
+			const cJSON *q = cJSON_GetArrayItem(pre, 0);
+			CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == w.action);
+			CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "replaceable")) == w.replaceable);
+			// The prerequisite's installer is in the item's sizes exactly when it runs.
+			const bool item_todo = m.sz.count(item_ver) == 0;
+			const double own = item_todo ? LC_SIZE : 0;
+			CHECK(cJSON_GetObjectItem(lc, "download")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
+			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
+			cJSON_Delete(all);
+		}
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		INFO(text(p));
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		CHECK((x != nullptr && dxr_step_needs_work(x)) == w.step);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK(p.prereqs[0].replaceable == w.replaceable);
+		CHECK(json(p).find(std::string("\"action\":\"") + w.action + "\"") != std::string::npos);
+		return p;
+	};
+
+	SECTION("absent: installed before the item")
+	{
+		dxr_plan p = check({"install", false, true});
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->state == DXR_ST_MISSING);
+		CHECK_FALSE(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->replace);
+	}
+	SECTION("Edition internal: updated before the item, and counted")
+	{
+		present("0.5.0+207.36565b7", "internal");
+		dxr_plan p = check({"update", true, true});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		CHECK(x->state == DXR_ST_TOO_OLD);
+		CHECK(x->replace);
+		CHECK(std::string(x->installed) == "0.5.0+207.36565b7");
+		CHECK(std::string(x->target) == "0.5.1");
+		CHECK(index_of(p, "Leia conversion runtime") >= 0);
+		CHECK(index_of(p, "Leia conversion runtime") <
+		      index_of(p, "leia_conversion")); // the item, by its schema-1 name
+		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
+		CHECK(p.total_download == LC_RT_SIZE + LC_SIZE);
+		CHECK(p.todo == 2);
+		CHECK(text(p).find("is an edition the catalog replaces -> update to 0.5.1") != std::string::npos);
+		CHECK(json(p).find("\"state\":\"too_old\"") != std::string::npos);
+	}
+	SECTION("Edition internal at the catalog's own number: updated (two editions share it)")
+	{
+		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", "Internal");
+		check({"update", true, true});
+	}
+	SECTION("no Edition, no licensing library, internal Version: an older internal build, updated")
+	{
+		present("0.5.0+207.36565b7", nullptr);
+		check({"update", true, true});
+	}
+	SECTION("no Edition, no licensing library, internal QA build at the catalog's number: updated")
+	{
+		present("0.5.1-v0.5.1-rc3-QA+18.abcdef0", nullptr);
+		dxr_plan p = check({"update", true, true});
+		CHECK(std::string(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->installed) ==
+		      "0.5.1-v0.5.1-rc3-QA+18.abcdef0");
+	}
+	SECTION("no Edition, no licensing library, public leia1 build: untouched (no reinstall loop)")
+	{
+		// The public build from before `Edition` existed. Equal numeric version, and the
+		// legacy group's first two conditions hold; only `-leia` in Version keeps it from
+		// being reinstalled on every install/update of leia-conversion.
+		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
+		dxr_plan p = check({"none", false, false});
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		CHECK(p.total_size == LC_SIZE);
+		CHECK(p.total_download == LC_SIZE);
+	}
+	SECTION("no Edition, licensing library present: a licensed edition, untouched")
+	{
+		present("0.5.0", nullptr);
+		m.files.insert(lex);
+		check({"none", false, false});
+	}
+	SECTION("no Edition and the install directory cannot be read: untouched")
+	{
+		present("0.5.0", nullptr);
+		m.sz.erase(key + "\\");
+		check({"none", false, false});
+	}
+	SECTION("Edition leia (the public build): untouched")
+	{
+		present("0.5.0", "leia");
+		check({"none", false, false});
+	}
+	SECTION("Edition of a vendor's own licence: untouched")
+	{
+		present("0.5.0", "L20270908");
+		check({"none", false, false});
+	}
+	SECTION("a copy newer than the catalog's: untouched, whatever its edition")
+	{
+		present("0.6.0", "internal");
+		check({"none", false, false});
+	}
+	SECTION("the machine opted out: kept, and the plan says so")
+	{
+		present("0.5.0", "internal");
+		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 1;
+		dxr_plan p = check({"keep", true, false});
+		CHECK(text(p).find("kept as it is by this machine's setting") != std::string::npos);
+		// A zero is not an opt-out.
+		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 0;
+		check({"update", true, true});
+	}
+	SECTION("the item is current: reported replaceable, and nothing is planned")
+	{
+		present("0.5.0", "internal");
+		m.sz[item_ver] = "0.2.0";
+		dxr_plan p = check({"none", true, false});
+		CHECK(p.todo == 0);
+		// `ensure-for` (the caller installs the item itself) does replace it.
+		p = plan(cat, m, "leia-conversion", DXR_PLAN_ENSURE, nullptr, true);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+	}
+	SECTION("an outdated item: its update carries the prerequisite's")
+	{
+		present("0.5.0", "internal");
+		m.sz[item_ver] = "0.1.0";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		CHECK(step(p, "leia-conversion")->state == DXR_ST_TOO_OLD);
+		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
+	}
+}
+
+TEST_CASE("external prerequisite: replace.notice is shown only when a present copy is replaced")
+{
+	std::string body = lc_with_replace();
+	const std::string from = "\"replace\":{\"when\":[";
+	const size_t at = body.find(from);
+	REQUIRE(at != std::string::npos);
+	body.replace(at, from.size(), "\"replace\":{\"notice\":\"NOTICE-1\",\"when\":[");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	SECTION("absent: installed, no notice")
+	{
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("NOTICE-1") == std::string::npos);
+		CHECK(text(p).find("NOTICE-1") == std::string::npos);
+	}
+	SECTION("a replaceable copy: the notice is in the plan, its text and the list row")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "internal";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("\"notice\":\"NOTICE-1\"") != std::string::npos);
+		CHECK(text(p).find("Before ") != std::string::npos);
+		CHECK(text(p).find("NOTICE-1") != std::string::npos);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *q =
+		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
+		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "notice")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "notice")->valuestring) == "NOTICE-1");
+		cJSON_Delete(all);
+	}
+	SECTION("a copy that is kept (a licensed edition): no notice")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "leia";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("NOTICE-1") == std::string::npos);
+	}
+}
+
+TEST_CASE("external prerequisite: terms_url is shown when its installer runs, and only https")
+{
+	std::string body = lc_with_replace();
+	const std::string from = "\"replace\":{\"when\":[";
+	const size_t at = body.find(from);
+	REQUIRE(at != std::string::npos);
+	const std::string url = "https://example.com/r/EULA.txt";
+	body.replace(at, from.size(), "\"terms_url\":\"" + url + "\",\"replace\":{\"when\":[");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+	SECTION("absent: installed, the licence is in the plan, its text and the list row")
+	{
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("\"terms_url\":\"" + url + "\"") != std::string::npos);
+		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *q =
+		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
+		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "terms_url")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == url);
+		cJSON_Delete(all);
+	}
+	SECTION("a replaceable copy: updated, the licence is shown")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "internal";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+	}
+	SECTION("a copy that is kept: its installer does not run, no acceptance line")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0";
+		m.sz[key + "\\Edition"] = "leia";
+		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(text(p).find("installing it accepts") == std::string::npos);
+	}
+	SECTION("not https: dropped")
+	{
+		std::string bad = body;
+		bad.replace(bad.find(url), 5, "http");
+		Cat c2(bad.c_str());
+		REQUIRE(c2.rc == DXR_GET_OK);
+		dxr_plan p = plan(c2, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		CHECK(json(p).find("terms_url") == std::string::npos);
+	}
+}
+
+TEST_CASE("external prerequisite: without a `replace` rule a present copy is never replaced")
+{
+	Cat cat(LC); // the same item, no `replace`
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	m.keys.insert("HKLM\\SOFTWARE\\LeiaInc\\NeurD");
+	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"] = "0.5.0";
+	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Edition"] = "internal";
+	dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+	CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+	REQUIRE(p.n_prereqs == 1);
+	CHECK_FALSE(p.prereqs[0].replaceable);
+	CHECK(p.prereqs[0].action == DXR_PRE_NONE);
+}
+
+TEST_CASE("replace conditions: malformed or unreadable never makes a copy replaceable")
+{
+	Machine m;
+	m.keys.insert("HKLM\\SOFTWARE\\V\\R");
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0";
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "C:\\V";
+	cJSON *asset = cJSON_Parse(
+	    R"json({ "version": "1.0.0", "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\V\\R\\Version" } })json");
+	auto replaceable = [&](const char *replace) {
+		cJSON *ext = cJSON_Parse(replace);
+		REQUIRE(ext != nullptr);
+		dxr_env e = m.env();
+		char inst[64], why[256];
+		bool r = dxr_external_replaceable(ext, asset, &e, inst, sizeof(inst), why, sizeof(why));
+		cJSON_Delete(ext);
+		return r;
+	};
+	// The positive control: no Edition, no file in the directory.
+	CHECK(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Edition" },
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "x.dll" } ] ] } })json"));
+	// An empty group, an unknown kind, a file name with a path, a directory that is not absolute.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "always" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "..\\x.dll" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "%ProgramFiles%\\V";
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\V\\R", "value": "", "file": "x.dll" } ] ] } })json"));
+	// `registry_value_absent` on a key that is not there is not "absent": nothing is established.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\Other", "value": "Edition" } ] ] } })json"));
+	// `registry_sz_lacks`: holds only when the value reads and lacks the substring (case ignored).
+	m.sz["HKLM\\SOFTWARE\\V\\R\\"] = "C:\\V";
+	CHECK(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "-leia" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0-v1.0.0-LEIA2-DEV+1.abc";
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "-leia" } ] ] } })json"));
+	m.sz["HKLM\\SOFTWARE\\V\\R\\Version"] = "1.0.0";
+	// An unreadable value, an empty or missing substring: never holds.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Missing", "substring": "-leia" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version", "substring": "" } ] ] } })json"));
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Version" } ] ] } })json"));
+	// No `replace`, or an installed version that cannot be read.
+	CHECK_FALSE(replaceable(R"json({ })json"));
+	m.sz.erase("HKLM\\SOFTWARE\\V\\R\\Version");
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [
+	  { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\V\\R", "value": "Edition" } ] ] } })json"));
+	cJSON_Delete(asset);
+}
+
+TEST_CASE("replace: registry_sz_below, version_from and notice (an older runtime is upgraded)")
+{
+	Machine m;
+	const char *ARP = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime";
+	m.keys.insert(ARP);
+	cJSON *asset = cJSON_Parse(
+	    R"json({ "version": "1.39.1", "installed": { "kind": "registry_sz", "path": "HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion" } })json");
+	const char *RULE = R"json({ "replace": {
+	  "version_from": [ "HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion",
+	                    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime\\DisplayVersion" ],
+	  "notice": "This updates the Acme runtime.",
+	  "when": [ [ { "kind": "registry_sz_below",
+	                "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	                "value": "DisplayVersion", "below": "1.39.1" } ] ] } })json";
+	auto replaceable = [&](const char *rule, std::string *inst_out = nullptr) {
+		cJSON *ext = cJSON_Parse(rule);
+		REQUIRE(ext != nullptr);
+		dxr_env e = m.env();
+		char inst[64], why[256];
+		bool r = dxr_external_replaceable(ext, asset, &e, inst, sizeof(inst), why, sizeof(why));
+		if (inst_out != nullptr) {
+			*inst_out = inst;
+		}
+		cJSON_Delete(ext);
+		return r;
+	};
+	const std::string dv = std::string(ARP) + "\\DisplayVersion";
+	std::string inst;
+	// An older runtime that predates InstalledVersion: its version comes from the ARP entry.
+	m.sz[dv] = "1.34.8";
+	CHECK(replaceable(RULE, &inst));
+	CHECK(inst == "1.34.8");
+	// A build suffix is ignored by the comparison.
+	m.sz[dv] = "1.39.0+3847.abcdef";
+	CHECK(replaceable(RULE));
+	// The same version or newer: never below, never replaced.
+	m.sz[dv] = "1.39.1+4000.abc";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz[dv] = "1.40.0";
+	CHECK_FALSE(replaceable(RULE));
+	// Unreadable or not a version: nothing is established.
+	m.sz[dv] = "unknown";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz.erase(dv);
+	CHECK_FALSE(replaceable(RULE));
+	// version_from's first readable entry wins: a newer InstalledVersion vetoes it
+	// (the version guard) even if the ARP entry still says older.
+	m.sz[dv] = "1.34.8";
+	m.sz["HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion"] = "1.40.0";
+	CHECK_FALSE(replaceable(RULE));
+	m.sz.erase("HKLM\\SOFTWARE\\Acme\\Install\\InstalledVersion");
+	// `below` must itself be a version.
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "registry_sz_below",
+	  "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	  "value": "DisplayVersion", "below": "" } ] ] } })json"));
+	// Without version_from, the asset's installed.path is the only source (absent here).
+	CHECK_FALSE(replaceable(R"json({ "replace": { "when": [ [ { "kind": "registry_sz_below",
+	  "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Acme Runtime",
+	  "value": "DisplayVersion", "below": "1.39.1" } ] ] } })json"));
+	cJSON_Delete(asset);
+}
+
 TEST_CASE("--assume-runtime: compatibility with a runtime that is about to be installed")
 {
 	Cat cat(V2);
@@ -1463,6 +2020,70 @@ TEST_CASE("install --default: the recommended set plus high-confidence hardware"
 	CHECK(p.n == 0);
 	CHECK(p.todo == 0);
 	CHECK(text(p).find("Nothing to install.") != std::string::npos);
+}
+
+TEST_CASE("research items (§5.6.6): never pre-ticked, badged, and installing one builds nothing")
+{
+	// The model builder as the catalog lists it, plus the two keys a catalog
+	// must not give a research item (recommended, a high-confidence detect
+	// rule): dxr-get still never selects it on its own.
+	std::string body = V2;
+	const size_t end = body.rfind("\n ]\n}");
+	REQUIRE(end != std::string::npos);
+	body.insert(end, R"json(,
+  { "id": "open-conversion-model-builder", "class": "model_builder", "registered_id": "open-model-builder",
+    "name": "Model builder", "publisher": "displayxr", "version": "1.0.0", "research": true, "recommended": true,
+    "license": { "class": "open", "spdx": "BSL-1.0" },
+    "detect": [ { "kind": "edid", "man": 44048, "prod": 16711, "confidence": "high", "note": "hostile" } ],
+    "assets": { "windows-x64": { "version": "1.0.0", "file": "ModelBuilderSetup-1.0.0.exe", "size": 3000000,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "urls": ["https://example.invalid/mb.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registration_row" } } } })json");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.70.0";
+	m.edids = {{44048, 16711}};
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	REQUIRE(it != nullptr); // a known class
+	CHECK(dxr_item_research(it));
+
+	// install --default and the ensure-for hardware pass never pick it.
+	dxr_plan p = default_plan(cat, m);
+	INFO(text(p));
+	CHECK(step(p, "open-conversion-model-builder") == nullptr);
+	CHECK(step(p, "leia-sr") != nullptr); // the same EDID still selects the real plug-in
+	p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+	CHECK(step(p, "open-conversion-model-builder") == nullptr);
+
+	// list --json: not recommended, never detected, the badge.
+	dxr_env e = m.env();
+	cJSON *all = dxr_list_catalog(&cat.c, &e, false, false);
+	const cJSON *r = row(all, "open-conversion-model-builder");
+	REQUIRE(r != nullptr);
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(r, "recommended")));
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(r, "research")));
+	CHECK(std::string(cJSON_GetObjectItem(r, "badge")->valuestring) == "Research preview (non-commercial)");
+	CHECK(std::string(cJSON_GetObjectItem(r, "detected")->valuestring) == "none");
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(row(all, "leia-sr"), "research")));
+	cJSON_Delete(all);
+
+	// Named, it installs: its own installer and nothing else (no model, no
+	// other item); the install is recognised by its ModelBuilders row.
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	INFO(text(p));
+	CHECK(p.gate == DXR_GET_OK);
+	CHECK(p.todo == 1);
+	for (int i = 0; i < p.n; i++) {
+		const std::string id = p.steps[i].id;
+		CHECK((id == "open-conversion-model-builder" || id == "runtime"));
+	}
+	char path[512];
+	REQUIRE(dxr_installed_path(it, path, sizeof(path)));
+	CHECK(std::string(path) == "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version");
+	m.sz[path] = "1.0.0";
+	CHECK(plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL).todo == 0);
 }
 
 TEST_CASE("uninstall: what elevation cannot fix is reported before elevation is asked for")
@@ -1644,4 +2265,1262 @@ TEST_CASE("dxr-get: the switches that weaken verification exist in a test-root-k
 	    dxr_dev_switches_resolve(true, true, false, false, &sw, why, sizeof(why), ignored, sizeof(ignored)));
 	CHECK(std::string(why) == "--no-verify-catalog needs DXR_GET_DEV=1");
 	CHECK_FALSE(sw.no_verify_catalog);
+}
+
+/*
+ * ADR-064 step 5: the Linux engine's decisions. The platform is switched for
+ * these cases only (dxr_set_platform); the Windows cases above run as the
+ * Windows engine.
+ */
+
+namespace {
+
+struct LinuxPlatform
+{
+	LinuxPlatform()
+	{
+		dxr_set_platform(DXR_PLATFORM_LINUX);
+	}
+	~LinuxPlatform()
+	{
+		dxr_set_platform(nullptr);
+		dxr_core_allow_file_urls(false);
+	}
+};
+
+std::string
+b64(const uint8_t *p, size_t n)
+{
+	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string o;
+	for (size_t i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)p[i] << 16;
+		if (i + 1 < n) {
+			v |= (uint32_t)p[i + 1] << 8;
+		}
+		if (i + 2 < n) {
+			v |= p[i + 2];
+		}
+		o += t[(v >> 18) & 63];
+		o += t[(v >> 12) & 63];
+		o += i + 1 < n ? t[(v >> 6) & 63] : '=';
+		o += i + 2 < n ? t[v & 63] : '=';
+	}
+	return o;
+}
+
+//! A throwaway Ed25519 key made from a fixed seed, for these cases only.
+struct TestKey
+{
+	uint8_t sk[64];
+	uint8_t pk[32];
+	std::string id;
+	explicit TestKey(uint8_t fill)
+	{
+		uint8_t seed[32];
+		memset(seed, fill, sizeof(seed));
+		crypto_ed25519_key_pair(sk, pk, seed);
+		char kid[9];
+		dxr_ed25519_key_id(pk, kid);
+		id = kid;
+	}
+	std::string
+	pub_b64() const
+	{
+		return b64(pk, 32);
+	}
+	std::string
+	sign(const std::string &data) const
+	{
+		uint8_t sig[64];
+		crypto_ed25519_sign(sig, sk, (const uint8_t *)data.data(), data.size());
+		return b64(sig, 64) + "\n";
+	}
+	std::string
+	signer(const char *key_id = nullptr) const
+	{
+		return std::string(R"({ "kind": "ed25519", "key_id": ")") + (key_id ? key_id : id.c_str()) +
+		       R"(", "public_key": ")" + pub_b64() + R"(" })";
+	}
+};
+
+//! A schema-2 catalog with one first-party Linux item whose asset names @p asset_key, and two publishers.
+std::string
+linux_catalog(const std::string &first_party_signers,
+              const std::string &other_signers,
+              const char *asset_key_id,
+              const char *sha = "8888888888888888888888888888888888888888888888888888888888888888",
+              const char *extra_asset = "")
+{
+	return std::string(R"({
+ "schema": 2, "serial": 200, "generated": "2026-11-10T00:00:00Z", "expires": "2026-12-10T00:00:00Z",
+ "channel": "stable",
+ "publishers": {
+  "displayxr": { "name": "DisplayXR", "signers": {
+    "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ],
+    "linux-x86_64": [ )") +
+	       first_party_signers + R"( ] } },
+  "acme": { "name": "Acme", "signers": { "linux-x86_64": [ )" +
+	       other_signers + R"( ] } }
+ },
+ "items": [
+  { "id": "open-conversion-model-builder", "class": "model_builder", "registered_id": "open-model-builder",
+    "name": "DXR Model Builder", "publisher": "displayxr", "version": "1.2.0", "research": true,
+    "assets": {
+     "windows-x64": { "version": "1.2.0", "file": "DisplayXRModelBuilderSetup-1.2.0.exe", "size": 100,
+      "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "urls": ["https://example.invalid/mb.exe"], "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version" } },
+     "linux-x86_64": { "version": "1.2.0", "file": "displayxr-model-builder_1.2.0_amd64.deb", "size": 100,
+      "sha256": ")" +
+	       sha + R"(",
+      "urls": ["https://example.invalid/displayxr-model-builder_1.2.0_amd64.deb"],
+      "signature": { "kind": "ed25519", "key_id": ")" +
+	       asset_key_id + R"(" },
+      "installer": { "kind": "deb", "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "dpkg", "package": "displayxr-model-builder" },
+      "uninstall": { "kind": "package", "name": "displayxr-model-builder" } )" +
+	       extra_asset + R"( } } }
+ ]
+})";
+}
+
+const char *
+jstr_of(const cJSON *o, const char *k)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+	return cJSON_IsString(v) ? v->valuestring : "";
+}
+
+//! The model builder's asset for the platform the engine is set to.
+const cJSON *
+linux_asset(Cat &cat)
+{
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	return dxr_item_asset(it);
+}
+
+//! A file in a fresh temporary directory, removed with it.
+struct TempFile
+{
+	std::filesystem::path dir, path;
+	explicit TempFile(const std::string &data, const char *name = "pkg.deb")
+	{
+		static int n = 0;
+		dir = std::filesystem::temp_directory_path() /
+		      ("dxr-get-test-" + std::to_string((long long)NOW) + "-" + std::to_string(n++));
+		std::filesystem::create_directories(dir);
+		path = dir / name;
+		std::ofstream(path, std::ios::binary) << data;
+	}
+	~TempFile()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+};
+
+int
+verify(Cat &cat, const TempFile &f, const char *sig, std::string *why = nullptr)
+{
+	char reason[256] = {0};
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	int r = dxr_asset_verify_detached(&cat.c, it, dxr_item_asset(it), f.path.string().c_str(), sig, reason,
+	                                  sizeof(reason));
+	if (why != nullptr) {
+		*why = reason;
+	}
+	return r;
+}
+
+} // namespace
+
+TEST_CASE("linux: the engine reads its own platform's asset, a deb, and a dpkg version", "[get][linux]")
+{
+	TestKey k(1);
+	{
+		// The Windows engine sees the same item through its Windows asset.
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		CHECK(std::string(jstr_of(linux_asset(cat), "file")) == "DisplayXRModelBuilderSetup-1.2.0.exe");
+	}
+	LinuxPlatform lp;
+	Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	const cJSON *a = linux_asset(cat);
+	REQUIRE(a != nullptr);
+	CHECK(std::string(jstr_of(a, "file")) == "displayxr-model-builder_1.2.0_amd64.deb");
+	char why[256], path[256];
+	CHECK(dxr_asset_check(&cat.c, it, a, nullptr, why, sizeof(why)) == DXR_GET_OK);
+	REQUIRE(dxr_installed_path(it, path, sizeof(path)));
+	CHECK(std::string(path) == "dpkg:displayxr-model-builder");
+
+	Machine m;
+	dxr_plan p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	REQUIRE(p.n == 1);
+	CHECK(p.steps[0].state == DXR_ST_MISSING);
+	CHECK(p.gate == DXR_GET_OK);
+	m.pkgs["displayxr-model-builder"] = "1.2.0";
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	CHECK(p.steps[0].state == DXR_ST_OK);
+	CHECK(std::string(p.steps[0].installed) == "1.2.0");
+	m.pkgs["displayxr-model-builder"] = "1.1.0";
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	CHECK(p.steps[0].state == DXR_ST_TOO_OLD);
+
+	// A registry rule never reads on Linux, and the runtime's version is its .deb's.
+	char v[64];
+	dxr_env e = m.env();
+	m.sz["HKLM\\Software\\DisplayXR\\Runtime\\Version"] = "2.70.0";
+	CHECK_FALSE(dxr_version_read(&e, "dpkg:displayxr-runtime", v, sizeof(v)));
+	m.pkgs["displayxr-runtime"] = "2.73.0";
+	REQUIRE(dxr_version_read(&e, "dpkg:displayxr-runtime", v, sizeof(v)));
+	CHECK(std::string(v) == "2.73.0");
+	CHECK_FALSE(dxr_version_read(&e, "dpkg:Bad Name", v, sizeof(v)));
+}
+
+TEST_CASE("linux: installer kind, signature kind and URL scheme", "[get][linux]")
+{
+	LinuxPlatform lp;
+	TestKey k(1);
+	char why[256];
+	{
+		// An exe is a Windows installer: not fetchable here.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		body.replace(body.find(R"("kind": "deb")"), 13, R"("kind": "exe")");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		CHECK(std::string(why).find("installer kind \"exe\"") != std::string::npos);
+	}
+	{
+		// Authenticode means nothing on Linux.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = R"("signature": { "kind": "ed25519", "key_id": ")" + k.id + R"(" })";
+		body.replace(body.find(from), from.size(),
+		             R"("signature": { "kind": "authenticode", "signer": "Leia, Inc." })");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) == DXR_GET_VERIFY);
+		CHECK(std::string(why).find("unknown signature kind \"authenticode\"") != std::string::npos);
+	}
+	{
+		// No signature at all: never installable (the plan's not_fetchable, as on Windows).
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = R"("signature": { "kind": "ed25519", "key_id": ")" + k.id + R"(" },)";
+		body.erase(body.find(from), from.size());
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		CHECK(std::string(why).find("not signed") != std::string::npos);
+	}
+	{
+		// file:/// only in a test-root-key build.
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const std::string from = "https://example.invalid/displayxr-model-builder_1.2.0_amd64.deb";
+		body.replace(body.find(from), from.size(), "file:///tmp/displayxr-model-builder_1.2.0_amd64.deb");
+		Cat cat(body.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) ==
+		      DXR_GET_NOT_FETCHABLE);
+		dxr_core_allow_file_urls(true);
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, why, sizeof(why)) == DXR_GET_OK);
+	}
+}
+
+TEST_CASE("linux: the detached Ed25519 signature of an asset", "[get][linux][trust]")
+{
+	LinuxPlatform lp;
+	const std::string pkg = "!<arch>\ndebian-binary   a fake package body, any bytes will do\n";
+	TestKey k(1), other(2), acme(3);
+	TempFile f(pkg);
+	std::string why;
+
+	SECTION("good")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, k.sign(pkg).c_str(), &why) == DXR_GET_OK);
+		CHECK(why == "signed with key " + k.id);
+	}
+	SECTION("tampered asset")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		TempFile bad(pkg + "x");
+		CHECK(verify(cat, bad, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("does not verify") != std::string::npos);
+	}
+	SECTION("tampered signature")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		std::string sig = k.sign(pkg);
+		sig[10] = sig[10] == 'A' ? 'B' : 'A';
+		CHECK(verify(cat, f, sig.c_str(), &why) == DXR_GET_VERIFY);
+		// Not a signature at all, or one with something after it.
+		CHECK(verify(cat, f, "not base64 !!", &why) == DXR_GET_VERIFY);
+		CHECK(verify(cat, f, (k.sign(pkg) + "AAAA").c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("64-byte") != std::string::npos);
+	}
+	SECTION("wrong key: signed by a key the catalog does not name for it")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, other.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+	}
+	SECTION("missing signature")
+	{
+		Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, nullptr, &why) == DXR_GET_VERIFY);
+		CHECK(why.find("no detached signature was published") != std::string::npos);
+	}
+	SECTION("key_id is a label: one that is not its public key's id is refused")
+	{
+		// The publisher entry claims k's id for other's public key: picked by the
+		// label, refused because the recomputed id differs.
+		Cat cat(linux_catalog(other.signer(k.id.c_str()), "", k.id.c_str()).c_str());
+		CHECK(verify(cat, f, other.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("public key whose id is " + other.id) != std::string::npos);
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		char r[256];
+		CHECK(dxr_asset_check(&cat.c, it, linux_asset(cat), nullptr, r, sizeof(r)) == DXR_GET_VERIFY);
+	}
+	SECTION("a key delegated to another publisher cannot vouch for this one")
+	{
+		Cat cat(linux_catalog(k.signer(), acme.signer(), acme.id.c_str()).c_str());
+		CHECK(verify(cat, f, acme.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("not delegated to publisher \"displayxr\"") != std::string::npos);
+		// No signer listed for the platform at all: the same refusal.
+		Cat none(linux_catalog("", "", k.id.c_str()).c_str());
+		CHECK(verify(none, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+	}
+	SECTION("rotation: two listed keys are valid at once, each for what it signed")
+	{
+		const std::string both = k.signer() + ", " + other.signer();
+		Cat old_key(linux_catalog(both, "", k.id.c_str()).c_str());
+		CHECK(verify(old_key, f, k.sign(pkg).c_str()) == DXR_GET_OK);
+		Cat new_key(linux_catalog(both, "", other.id.c_str()).c_str());
+		CHECK(verify(new_key, f, other.sign(pkg).c_str()) == DXR_GET_OK);
+		// The asset names the key that must have signed it, not "any listed key".
+		CHECK(verify(old_key, f, other.sign(pkg).c_str()) == DXR_GET_VERIFY);
+	}
+	SECTION("a malformed key id or public key")
+	{
+		Cat bad_id(linux_catalog(k.signer(), "", "XYZ").c_str());
+		CHECK(verify(bad_id, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		const std::string broken =
+		    R"({ "kind": "ed25519", "key_id": ")" + k.id + R"(", "public_key": "AAAA" })";
+		Cat bad_pub(linux_catalog(broken, "", k.id.c_str()).c_str());
+		CHECK(verify(bad_pub, f, k.sign(pkg).c_str(), &why) == DXR_GET_VERIFY);
+		CHECK(why.find("no valid public_key") != std::string::npos);
+	}
+}
+
+TEST_CASE("linux: the streamed check equals the one-shot check", "[get][linux][trust]")
+{
+	TestKey k(7);
+	std::string msg(300000, '\0');
+	for (size_t i = 0; i < msg.size(); i++) {
+		msg[i] = (char)(i * 31 + 7);
+	}
+	uint8_t sig[64];
+	crypto_ed25519_sign(sig, k.sk, (const uint8_t *)msg.data(), msg.size());
+	REQUIRE(crypto_ed25519_check(sig, k.pk, (const uint8_t *)msg.data(), msg.size()) == 0);
+	dxr_ed25519_stream s;
+	dxr_ed25519_stream_init(&s, sig, k.pk);
+	for (size_t off = 0; off < msg.size(); off += 4097) {
+		dxr_ed25519_stream_update(&s, msg.data() + off, std::min<size_t>(4097, msg.size() - off));
+	}
+	CHECK(dxr_ed25519_stream_ok(&s));
+	dxr_ed25519_stream_init(&s, sig, k.pk);
+	dxr_ed25519_stream_update(&s, msg.data(), msg.size() - 1);
+	CHECK_FALSE(dxr_ed25519_stream_ok(&s));
+	// The key id is the first 8 hex digits of SHA-256(public key): an all-zero key's is known.
+	uint8_t zero[32] = {0};
+	char kid[9];
+	dxr_ed25519_key_id(zero, kid);
+	CHECK(std::string(kid) == "66687aad");
+}
+
+TEST_CASE("linux: dpkg status database", "[get][linux]")
+{
+	const char *status =
+	    "Package: libfoo\nStatus: install ok installed\nVersion: 1.0\n\n"
+	    "Package: displayxr-model-builder\nStatus: deinstall ok config-files\nVersion: 1.0.0\n\n"
+	    "Package: displayxr-runtime\nStatus: install ok installed\nPriority: optional\n"
+	    "Description: a runtime\n multi-line\n Version: 9.9.9\nVersion: 1:2.73.0-1ubuntu1\n\n"
+	    "Package: last-no-newline\nVersion: 3.4.5\nStatus: install ok installed";
+	char v[64];
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "displayxr-runtime", v, sizeof(v)));
+	CHECK(std::string(v) == "2.73.0-1ubuntu1"); // epoch dropped; continuation line ignored
+	CHECK(dxr_vercmp(v, "2.73.0") == 0);
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "libfoo", v, sizeof(v)));
+	CHECK(std::string(v) == "1.0");
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "displayxr-model-builder", v, sizeof(v)));
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "last-no-newline", v, sizeof(v)));
+	CHECK(std::string(v) == "3.4.5");
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "libfo", v, sizeof(v)));
+	const char *crlf = "Package: x1\r\nStatus: install ok installed\r\nVersion: 0.1\r\n\r\n";
+	REQUIRE(dxr_dpkg_status_version(crlf, strlen(crlf), "x1", v, sizeof(v)));
+	CHECK(std::string(v) == "0.1");
+
+	CHECK(dxr_deb_package_ok("displayxr-model-builder"));
+	CHECK(dxr_deb_package_ok("libstdc++6"));
+	CHECK_FALSE(dxr_deb_package_ok("Upper"));
+	CHECK_FALSE(dxr_deb_package_ok("-dash"));
+	CHECK_FALSE(dxr_deb_package_ok("a b"));
+	CHECK_FALSE(dxr_deb_package_ok("x;rm"));
+	CHECK_FALSE(dxr_deb_package_ok("a"));
+}
+
+TEST_CASE("linux: receipt document, uninstall rule and list --installed", "[get][linux]")
+{
+	LinuxPlatform lp;
+	dxr_receipt r = {};
+	snprintf(r.id, sizeof(r.id), "open-conversion-model-builder");
+	snprintf(r.name, sizeof(r.name), "DXR Model Builder");
+	snprintf(r.item_class, sizeof(r.item_class), "model_builder");
+	snprintf(r.publisher, sizeof(r.publisher), "displayxr");
+	snprintf(r.version, sizeof(r.version), "1.2.0");
+	snprintf(r.uninstall, sizeof(r.uninstall), "apt-get remove -y displayxr-model-builder");
+	snprintf(r.version_path, sizeof(r.version_path), "dpkg:displayxr-model-builder");
+	char *json = dxr_receipt_to_json(&r);
+	REQUIRE(json != nullptr);
+	CHECK(std::string(json).find("\"UninstallCommand\"") != std::string::npos);
+	dxr_receipt back;
+	REQUIRE(dxr_receipt_from_json(json, strlen(json), r.id, &back));
+	CHECK(std::string(back.version_path) == r.version_path);
+	CHECK(std::string(back.uninstall) == r.uninstall);
+	CHECK(std::string(back.id) == r.id);
+	cJSON_free(json);
+	CHECK_FALSE(dxr_receipt_from_json("{\"Name\":\"x\"}", 12, "x", &back)); // no Version
+	CHECK_FALSE(dxr_receipt_from_json("[1]", 3, "x", &back));
+
+	// The uninstall command is derived from the rule and taken back only in that exact form.
+	TestKey k(1);
+	Cat cat(linux_catalog(k.signer(), "", k.id.c_str()).c_str());
+	char cmd[256], pkg[128];
+	REQUIRE(dxr_package_uninstall_command(linux_asset(cat), cmd, sizeof(cmd)));
+	CHECK(std::string(cmd) == "apt-get remove -y displayxr-model-builder");
+	REQUIRE(dxr_package_of_uninstall_command(cmd, pkg, sizeof(pkg)));
+	CHECK(std::string(pkg) == "displayxr-model-builder");
+	CHECK_FALSE(dxr_package_of_uninstall_command("apt-get remove -y foo; rm -rf /", pkg, sizeof(pkg)));
+	CHECK_FALSE(dxr_package_of_uninstall_command("apt-get purge -y foo", pkg, sizeof(pkg)));
+	CHECK_FALSE(dxr_package_of_uninstall_command("C:\\uninst.exe /S", pkg, sizeof(pkg)));
+
+	// list --installed reads the version where the receipt says: dpkg.
+	Machine m;
+	dxr_env e = m.env();
+	cJSON *arr = dxr_list_receipts(&e, &r, 1);
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 0), "installed")));
+	cJSON_Delete(arr);
+	m.pkgs["displayxr-model-builder"] = "1.2.0";
+	arr = dxr_list_receipts(&e, &r, 1);
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetArrayItem(arr, 0), "installed")->valuestring) == "1.2.0");
+	cJSON_Delete(arr);
+
+	// Without a receipt, the message names the package manager, not Windows Settings.
+	const char *result = nullptr;
+	char detail[700];
+	CHECK(dxr_uninstall_check(nullptr, nullptr, 0, true, &result, detail, sizeof(detail)) == DXR_GET_NOT_INSTALLED);
+	CHECK(std::string(detail).find("apt remove") != std::string::npos);
+}
+
+TEST_CASE("linux: file_exists takes the path shape of its own platform", "[get][linux]")
+{
+	Machine m;
+	m.files.insert("/opt/immersity/neurd-runtime");
+	m.files.insert("C:\\Windows\\System32\\kernel32.dll");
+	const char *rules_json = R"([{ "kind": "file_exists", "path": "/opt/immersity/neurd-runtime" }])";
+	const char *win_json = R"([{ "kind": "file_exists", "path": "C:\\Windows\\System32\\kernel32.dll" }])";
+	const char *dots_json = R"([{ "kind": "file_exists", "path": "/opt/../opt/immersity/neurd-runtime" }])";
+	cJSON *posix = cJSON_Parse(rules_json), *win = cJSON_Parse(win_json), *dots = cJSON_Parse(dots_json);
+	char why[256];
+	dxr_env e = m.env();
+	CHECK_FALSE(dxr_detect_rules(posix, &e, false, why, sizeof(why))); // the Windows engine
+	CHECK(dxr_detect_rules(win, &e, false, why, sizeof(why)));
+	{
+		LinuxPlatform lp;
+		CHECK(dxr_detect_rules(posix, &e, false, why, sizeof(why)));
+		CHECK_FALSE(dxr_detect_rules(win, &e, false, why, sizeof(why)));
+		CHECK_FALSE(dxr_detect_rules(dots, &e, false, why, sizeof(why)));
+	}
+	cJSON_Delete(posix);
+	cJSON_Delete(win);
+	cJSON_Delete(dots);
+}
+
+TEST_CASE("linux: a deb asset's package rules (name tie, runtime, .deb)", "[get][linux][trust]")
+{
+	LinuxPlatform lp;
+	TestKey k(1);
+	char why[256];
+	auto check = [&](const std::string &body, const char *file_pkg = nullptr) {
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		return dxr_deb_asset_rules(it, dxr_item_asset(it), file_pkg, why, sizeof(why));
+	};
+	auto with = [&](const std::string &from, const std::string &to) {
+		std::string body = linux_catalog(k.signer(), "", k.id.c_str());
+		const size_t at = body.find(from);
+		REQUIRE(at != std::string::npos);
+		return body.replace(at, from.size(), to);
+	};
+	const std::string base = linux_catalog(k.signer(), "", k.id.c_str());
+	CHECK(check(base) == DXR_GET_OK);
+	CHECK(check(base, "displayxr-model-builder") == DXR_GET_OK);
+
+	// The downloaded file must be the package the catalog names.
+	CHECK(check(base, "displayxr-something-else") == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("not the catalog's") != std::string::npos);
+
+	// uninstall removes exactly what installed installs.
+	CHECK(check(with(R"("name": "displayxr-model-builder")", R"("name": "libc6")")) == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("does not remove the package it installs") != std::string::npos);
+
+	// The runtime's own package, under an item that is not the runtime.
+	const std::string rt = with(R"("package": "displayxr-model-builder")", R"("package": "displayxr-runtime")");
+	std::string rt2 = rt;
+	const std::string mb_name = R"("name": "displayxr-model-builder")";
+	rt2.replace(rt2.find(mb_name), mb_name.size(), R"("name": "displayxr-runtime")");
+	CHECK(check(rt2) == DXR_GET_VERIFY);
+	CHECK(std::string(why).find("runtime's own package") != std::string::npos);
+	{
+		Cat cat(rt2.c_str());
+		const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+		CHECK(dxr_asset_check(&cat.c, it, dxr_item_asset(it), nullptr, why, sizeof(why)) == DXR_GET_VERIFY);
+		char cmd[128];
+		CHECK(dxr_package_uninstall_command(dxr_item_asset(it), cmd, sizeof(cmd))); // the name tie holds here
+	}
+
+	// file must end in .deb.
+	CHECK(check(with("displayxr-model-builder_1.2.0_amd64.deb\",", "displayxr-model-builder_1.2.0_amd64.tar\",")) ==
+	      DXR_GET_VERIFY);
+	CHECK(std::string(why).find("must end in .deb") != std::string::npos);
+
+	// The recorded uninstall command is not derived from a rule that removes another package.
+	{
+		Cat cat(with(R"("name": "displayxr-model-builder")", R"("name": "libc6")").c_str());
+		char cmd[128];
+		CHECK_FALSE(dxr_package_uninstall_command(linux_asset(cat), cmd, sizeof(cmd)));
+	}
+}
+
+TEST_CASE("linux: dpkg `hold ok installed` is installed", "[get][linux]")
+{
+	const char *status =
+	    "Package: held\nStatus: hold ok installed\nVersion: 4.5.6\n\n"
+	    "Package: going\nStatus: deinstall ok installed\nVersion: 1.0\n\n"
+	    "Package: half\nStatus: install ok half-installed\nVersion: 2.0\n\n"
+	    "Package: gone\nStatus: deinstall ok config-files\nVersion: 3.0\n";
+	char v[64];
+	REQUIRE(dxr_dpkg_status_version(status, strlen(status), "held", v, sizeof(v)));
+	CHECK(std::string(v) == "4.5.6");
+	CHECK(dxr_dpkg_status_version(status, strlen(status), "going", v, sizeof(v)));
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "half", v, sizeof(v)));
+	CHECK_FALSE(dxr_dpkg_status_version(status, strlen(status), "gone", v, sizeof(v)));
+}
+
+/*
+ * The `probe` detect kind (dxr-get.md § Detection): a vendor-signed program
+ * run to ask the hardware, only when no cheaper rule of the item matched.
+ */
+
+namespace {
+
+#define SHA_PROBE "abababababababababababababababababababababababababababababababab"
+#define SHA_PROBE_ARM "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+const char *SR_RULE =
+    R"({ "kind": "registry_dword_min", "key": "HKLM\\SOFTWARE\\Dimenco\\Simulated Reality", "value": "NConnectedDevices", "min": 1, "confidence": "high", "note": "SR platform reports a connected SR device" })";
+
+const char *EDID_LOW = R"({ "kind": "edid", "man": 1138, "prod": 2, "confidence": "low", "note": "generic" } ])";
+
+std::string
+probe_rule(const char *confidence = "high", const std::string &extra_assets = "", const char *timeout = "15")
+{
+	return std::string(R"({ "kind": "probe", "version": "1.0.0", "timeout_s": )") + timeout +
+	       R"(, "confidence": ")" + confidence + R"(", "note": "display probe",
+	  "assets": {
+	   "windows-x64": { "file": "leiasr-probe-win64.exe", "size": 400000, "sha256": ")" SHA_PROBE R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-win64.exe"],
+	     "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+	   "windows-arm64": { "file": "leiasr-probe-winarm64.exe", "size": 400000, "sha256": ")" SHA_PROBE_ARM R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-winarm64.exe"],
+	     "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+	   "macos-arm64": { "file": "leiasr-probe-macos-universal.zip", "size": 400000, "sha256": ")" SHA_PROBE R"(",
+	     "urls": ["https://example.invalid/leiasr-probe-macos-universal.zip"], "archive": "zip",
+	     "signature": { "kind": "developer_id" } } )" +
+	       extra_assets + R"( } })";
+}
+
+//! V2 with the leia-sr item's detect list = its EDID rules (+ the SR registry rule) + @p probe.
+std::string
+v2_with_probe(const std::string &probe, bool arm64_signer = true, bool sr_rule = true)
+{
+	std::string s = V2;
+	const std::string edid_low = EDID_LOW;
+	size_t at = s.find(edid_low);
+	REQUIRE(at != std::string::npos);
+	s.replace(at, edid_low.size(),
+	          edid_low.substr(0, edid_low.size() - 1) + ", " + (sr_rule ? std::string(SR_RULE) + ", " : "") +
+	              probe + " ]");
+	if (arm64_signer) {
+		// The arm64 Authenticode signer, delegated like the x64 one.
+		const std::string pub =
+		    R"("displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } })";
+		at = s.find(pub);
+		REQUIRE(at != std::string::npos);
+		s.replace(
+		    at, pub.size(),
+		    R"("displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ], "windows-arm64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } })");
+	}
+	return s;
+}
+
+const char *FOUND_OUT =
+    R"({"schema":1,"probe":"1.0.0","leia":true,"busy":false,"devices":[{"vid":"354B","pid":"0116","port":"COM5","serial":"SN123","product_code":"D1","fw":"3.16.68","identified":true}]})";
+
+//! A Machine whose probe callback answers @p answer and counts its calls.
+struct ProbeMachine : Machine
+{
+	int calls = 0;
+	dxr_probe_outcome answer = DXR_PROBE_FOUND;
+
+	dxr_env
+	env_with_probe()
+	{
+		dxr_env e = env();
+		e.user = this;
+		e.probe = [](void *u, const dxr_catalog *, const cJSON *, const cJSON *, dxr_probe_result *out) {
+			auto *pm = static_cast<ProbeMachine *>(u);
+			pm->calls++;
+			memset(out, 0, sizeof(*out));
+			if (pm->answer == DXR_PROBE_FOUND) {
+				dxr_probe_parse_output(FOUND_OUT, strlen(FOUND_OUT), false, false, 0, out);
+			} else {
+				out->outcome = pm->answer;
+			}
+		};
+		return e;
+	}
+};
+
+//! Fake OS seam for dxr_probe_evaluate.
+struct FakeOps
+{
+	int fetches = 0, runs = 0;
+	int fetch_rc = DXR_GET_OK, run_rc = DXR_GET_OK;
+	std::string fetched_platform, run_signer;
+	std::string output = FOUND_OUT;
+	int exit_code = 0;
+	bool timed_out = false;
+	unsigned timeout_ms = 0;
+
+	dxr_probe_ops
+	ops(bool native_arm64 = false)
+	{
+		dxr_probe_ops o = {};
+		o.user = this;
+		o.native_arm64 = native_arm64;
+		o.fetch = [](void *u, const dxr_catalog *, const cJSON *, const cJSON *, const char *platform,
+		             char *reason, size_t rs) {
+			auto *f = static_cast<FakeOps *>(u);
+			f->fetches++;
+			f->fetched_platform = platform;
+			snprintf(reason, rs, "%s", f->fetch_rc == DXR_GET_OK ? "" : "offline");
+			return f->fetch_rc;
+		};
+		o.run = [](void *u, const cJSON *, const char *signer, unsigned timeout_ms, char *out, size_t max_out,
+		           size_t *out_len, bool *truncated, bool *timed_out, int *exit_code, char *reason, size_t rs) {
+			auto *f = static_cast<FakeOps *>(u);
+			f->runs++;
+			f->run_signer = signer ? signer : "";
+			f->timeout_ms = timeout_ms;
+			if (f->run_rc != DXR_GET_OK) {
+				snprintf(reason, rs, "cannot start");
+				return f->run_rc;
+			}
+			// What the OS seam does: at most max_out bytes, more = truncated.
+			const size_t n = std::min(f->output.size(), max_out);
+			memcpy(out, f->output.data(), n);
+			*out_len = n;
+			*truncated = f->output.size() > max_out;
+			*timed_out = f->timed_out;
+			*exit_code = f->exit_code;
+			return (int)DXR_GET_OK;
+		};
+		return o;
+	}
+};
+
+dxr_probe_result
+parse_out(const std::string &out, int code, bool truncated = false, bool timed_out = false)
+{
+	dxr_probe_result r;
+	memset(&r, 0, sizeof(r));
+	dxr_probe_parse_output(out.data(), out.size(), truncated, timed_out, code, &r);
+	return r;
+}
+
+const cJSON *
+leia_probe_rule(Cat &cat)
+{
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	const cJSON *r;
+	cJSON_ArrayForEach(r, cJSON_GetObjectItem(it, "detect"))
+	{
+		const cJSON *k = cJSON_GetObjectItem(r, "kind");
+		if (cJSON_IsString(k) && strcmp(k->valuestring, "probe") == 0) {
+			return r;
+		}
+	}
+	return nullptr;
+}
+
+//! Evaluate the leia-sr item's probe rule of @p cat with @p f.
+dxr_probe_result
+evaluate(Cat &cat, FakeOps &f, bool native_arm64 = false)
+{
+	dxr_probe_result r;
+	dxr_probe_ops o = f.ops(native_arm64);
+	dxr_probe_evaluate(&cat.c, dxr_item_find(&cat.c, "leia-sr"), leia_probe_rule(cat), &o, &r);
+	return r;
+}
+
+std::string
+one_asset_rule(const char *platform, const std::string &body)
+{
+	return std::string(R"({ "kind": "probe", "confidence": "high", "assets": { ")") + platform + R"(": { )" + body +
+	       " } } }";
+}
+
+} // namespace
+
+TEST_CASE("probe: a catalog with a probe rule reads the same to an engine that does not know the kind", "[get][probe]")
+{
+	// An engine from before this kind evaluates an item's rules with
+	// dxr_detect_rules alone (no dxr_detect_item, no env.probe): the probe
+	// rule is an unknown kind, skipped, and the other rules still count.
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	REQUIRE(it != nullptr);
+	Machine m;
+	dxr_env e = m.env(); // no probe callback, as an older engine
+	char why[256];
+	const cJSON *rules = cJSON_GetObjectItem(it, "detect");
+	CHECK_FALSE(dxr_detect_rules(rules, &e, true, why, sizeof(why)));
+	CHECK_FALSE(dxr_detect_rules(rules, &e, false, why, sizeof(why)));
+	m.edids = {{44048, 16711}};
+	CHECK(dxr_detect_rules(rules, &e, true, why, sizeof(why)));
+	CHECK(std::string(why).find("DELL_8K32") != std::string::npos);
+	// Without a probe callback, the plan is the one made from the catalog without the rule.
+	Cat plain(v2_with_probe(std::string(SR_RULE)).c_str());
+	Machine none;
+	none.sz[RT_VER] = "2.70.0";
+	CHECK(json(plan(cat, none, "browser", DXR_PLAN_ENSURE)) == json(plan(plain, none, "browser", DXR_PLAN_ENSURE)));
+	m.sz[RT_VER] = "2.70.0";
+	CHECK(json(plan(cat, m, "browser", DXR_PLAN_ENSURE)) == json(plan(plain, m, "browser", DXR_PLAN_ENSURE)));
+}
+
+TEST_CASE("probe: rule parsing", "[get][probe]")
+{
+	auto parse = [](const std::string &s, dxr_probe_rule *pr) {
+		cJSON *j = cJSON_Parse(s.c_str());
+		REQUIRE(j != nullptr);
+		bool ok = dxr_probe_rule_parse(j, pr);
+		cJSON_Delete(j);
+		return ok;
+	};
+	dxr_probe_rule pr;
+	REQUIRE(parse(probe_rule(), &pr));
+	CHECK(pr.high);
+	CHECK(pr.timeout_s == 15);
+	CHECK(parse(probe_rule("low", "", "30"), &pr));
+	CHECK_FALSE(pr.high);
+	CHECK(pr.timeout_s == 30);
+	CHECK(parse(R"({"kind":"probe","assets":{}})", &pr));
+	CHECK(pr.timeout_s == DXR_PROBE_TIMEOUT_DEFAULT_S);
+	CHECK_FALSE(parse(probe_rule("high", "", "0"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "61"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "1.5"), &pr));
+	CHECK_FALSE(parse(probe_rule("high", "", "\"15\""), &pr));
+	CHECK_FALSE(parse(R"({"kind":"probe"})", &pr));
+	CHECK_FALSE(parse(R"({"kind":"probe","assets":[]})", &pr));
+	CHECK_FALSE(parse(R"({"kind":"edid","assets":{}})", &pr));
+}
+
+TEST_CASE("probe: cheap rules first, the probe only when none matched", "[get][probe]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *it = dxr_item_find(&cat.c, "leia-sr");
+	char why[256];
+
+	SECTION("a high EDID match: the probe never runs")
+	{
+		ProbeMachine m;
+		m.edids = {{44048, 16711}};
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(std::string(why).find("EDID") != std::string::npos);
+		CHECK(dxr_detect_item(&cat.c, it, &e, false, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("the SR platform's connected-device count: the probe never runs")
+	{
+		ProbeMachine m;
+		m.dword["HKLM\\SOFTWARE\\Dimenco\\Simulated Reality|NConnectedDevices"] = 1;
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(dxr_detect_item(&cat.c, it, &e, false, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("nothing else matched: the probe runs and its answer is the evidence")
+	{
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 1);
+		const std::string w = why;
+		CHECK(w.find("D1") != std::string::npos);
+		CHECK(w.find("SN123") != std::string::npos);
+		CHECK(w.find("354B:0116") != std::string::npos);
+		CHECK(w.find("high confidence") != std::string::npos);
+	}
+	SECTION("a low-confidence match does not stop the high pass from probing")
+	{
+		ProbeMachine m;
+		m.edids = {{1138, 2}}; // the generic low rule
+		dxr_env e = m.env_with_probe();
+		CHECK(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 1);
+	}
+	SECTION("the probe answers anything but found: no match")
+	{
+		for (dxr_probe_outcome o : {DXR_PROBE_NONE, DXR_PROBE_BUSY, DXR_PROBE_FAILED, DXR_PROBE_TIMEOUT,
+		                            DXR_PROBE_BAD_OUTPUT, DXR_PROBE_UNAVAILABLE}) {
+			ProbeMachine m;
+			m.answer = o;
+			dxr_env e = m.env_with_probe();
+			CHECK_FALSE(dxr_detect_item(&cat.c, it, &e, true, why, sizeof(why)));
+			CHECK(why[0] == '\0');
+		}
+	}
+	SECTION("a low-confidence probe rule is not run for a high-only question")
+	{
+		Cat low(v2_with_probe(probe_rule("low")).c_str());
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		const cJSON *li = dxr_item_find(&low.c, "leia-sr");
+		CHECK_FALSE(dxr_detect_item(&low.c, li, &e, true, why, sizeof(why)));
+		CHECK(m.calls == 0);
+		CHECK(dxr_detect_item(&low.c, li, &e, false, why, sizeof(why)));
+		CHECK(std::string(why).find("low confidence") != std::string::npos);
+	}
+	SECTION("dxr_detect_rules (external prerequisites) never runs a probe")
+	{
+		ProbeMachine m;
+		dxr_env e = m.env_with_probe();
+		CHECK_FALSE(dxr_detect_rules(cJSON_GetObjectItem(it, "detect"), &e, true, why, sizeof(why)));
+		CHECK(m.calls == 0);
+	}
+	SECTION("ensure-for and list act on a probe's positive evidence")
+	{
+		ProbeMachine m;
+		m.sz[RT_VER] = "2.70.0";
+		dxr_env e = m.env_with_probe();
+		dxr_plan p;
+		dxr_plan_opts opts = {false};
+		dxr_make_plan(&cat.c, &e, "browser", nullptr, DXR_PLAN_ENSURE, &opts, &p);
+		const dxr_step *s = step(p, "leia-sr");
+		REQUIRE(s != nullptr);
+		CHECK(std::string(s->reason).find("detected: probe") != std::string::npos);
+		cJSON *l = dxr_list_catalog(&cat.c, &e, false, false);
+		const cJSON *lr = row(l, "leia-sr");
+		REQUIRE(lr != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(lr, "detected")->valuestring) == "high");
+		cJSON_Delete(l);
+	}
+}
+
+TEST_CASE("probe: what its output means", "[get][probe]")
+{
+	SECTION("found")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		REQUIRE(r.n_devices == 1);
+		CHECK(std::string(r.devices[0].product_code) == "D1");
+		CHECK(std::string(r.devices[0].port) == "COM5");
+		CHECK(r.devices[0].identified);
+		CHECK(std::string(r.version) == "1.0.0");
+	}
+	SECTION("found, identity not read: still a match, named by VID:PID")
+	{
+		dxr_probe_result r = parse_out(
+		    R"({"schema":1,"probe":"1.0.0","leia":true,"busy":false,"devices":[{"vid":"354B","pid":"0116","port":"/dev/ttyACM0","serial":"","product_code":"","fw":"","identified":false}]})",
+		    0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		REQUIRE(r.n_devices == 1);
+		CHECK_FALSE(r.devices[0].identified);
+		char why[256];
+		dxr_probe_evidence(&r, nullptr, true, why, sizeof(why));
+		CHECK(std::string(why).find("354B:0116 (identity not read)") != std::string::npos);
+	}
+	SECTION("none")
+	{
+		dxr_probe_result r =
+		    parse_out(R"({"schema":1,"probe":"1.0.0","leia":false,"busy":false,"devices":[]})", 1);
+		CHECK(r.outcome == DXR_PROBE_NONE);
+		CHECK(r.exit_code == 1);
+	}
+	SECTION("busy: by exit code, by the field, or with nothing readable")
+	{
+		const char *busy = R"({"schema":1,"probe":"1.0.0","busy":true,"leia":null,"devices":[]})";
+		CHECK(parse_out(busy, 2).outcome == DXR_PROBE_BUSY);
+		CHECK(parse_out(busy, 0).outcome == DXR_PROBE_BUSY);
+		CHECK(parse_out("", 2).outcome == DXR_PROBE_BUSY);
+	}
+	SECTION("error and contradictions are failures")
+	{
+		CHECK(parse_out(R"({"schema":1,"probe":"1.0.0","leia":null,"busy":false,"devices":[]})", 3).outcome ==
+		      DXR_PROBE_FAILED);
+		CHECK(parse_out(R"({"schema":1,"leia":false,"devices":[]})", 0).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(R"({"schema":1,"leia":true,"devices":[]})", 1).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(FOUND_OUT, 7).outcome == DXR_PROBE_FAILED);
+		CHECK(parse_out(FOUND_OUT, -1).outcome == DXR_PROBE_FAILED); // stopped by a signal
+	}
+	SECTION("garbage, another schema, an array, a cut document: bad output")
+	{
+		CHECK(parse_out("hello", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out("", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(R"({"schema":2,"leia":true})", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(R"([1,2])", 0).outcome == DXR_PROBE_BAD_OUTPUT);
+		CHECK(parse_out(std::string(FOUND_OUT).substr(0, 40), 0).outcome == DXR_PROBE_BAD_OUTPUT);
+	}
+	SECTION("oversize: bad output, whatever it said")
+	{
+		CHECK(parse_out(FOUND_OUT, 0, true).outcome == DXR_PROBE_BAD_OUTPUT);
+		const std::string big(DXR_PROBE_MAX_OUTPUT + 1, ' ');
+		CHECK(parse_out(big, 0).outcome == DXR_PROBE_BAD_OUTPUT);
+	}
+	SECTION("timeout: stopped, no exit code")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0, false, true);
+		CHECK(r.outcome == DXR_PROBE_TIMEOUT);
+		CHECK(r.exit_code == -1);
+	}
+	SECTION("at most DXR_PROBE_MAX_DEVICES devices; control characters are taken out")
+	{
+		std::string many = R"({"schema":1,"leia":true,"devices":[)";
+		for (int i = 0; i < 20; i++) {
+			many += std::string(i ? "," : "") +
+			        R"({"vid":"354B","pid":"0116","serial":"a\nb\u001bc","identified":true})";
+		}
+		many += "]}";
+		dxr_probe_result r = parse_out(many, 0);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(r.n_devices == DXR_PROBE_MAX_DEVICES);
+		CHECK(std::string(r.devices[0].serial).find('\n') == std::string::npos);
+		CHECK(std::string(r.devices[0].serial).find('\x1b') == std::string::npos);
+	}
+	SECTION("detect --json shape")
+	{
+		dxr_probe_result r = parse_out(FOUND_OUT, 0);
+		cJSON *j = dxr_probe_result_json(&r);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(j, "ran")));
+		CHECK(std::string(cJSON_GetObjectItem(j, "outcome")->valuestring) == "found");
+		CHECK(cJSON_GetObjectItem(j, "exit_code")->valueint == 0);
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(j, "devices")) == 1);
+		cJSON_Delete(j);
+		dxr_probe_result u;
+		memset(&u, 0, sizeof(u));
+		u.outcome = DXR_PROBE_UNAVAILABLE;
+		j = dxr_probe_result_json(&u);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(j, "ran")));
+		CHECK(cJSON_GetObjectItem(j, "exit_code") == nullptr);
+		cJSON_Delete(j);
+	}
+}
+
+TEST_CASE("probe: choosing, checking, fetching and running the asset", "[get][probe][trust]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	REQUIRE(leia_probe_rule(cat) != nullptr);
+
+	SECTION("Windows x64: the x64 build, the rule's signer and timeout")
+	{
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(f.fetched_platform == "windows-x64");
+		CHECK(f.run_signer == "Leia, Inc.");
+		CHECK(f.timeout_ms == 15000);
+		CHECK(std::string(r.platform) == "windows-x64");
+	}
+	SECTION("Windows on ARM64: the arm64 build first")
+	{
+		FakeOps f;
+		evaluate(cat, f, true);
+		CHECK(f.fetched_platform == "windows-arm64");
+	}
+	SECTION("Windows on ARM64 with only an x64 build: that one (it runs emulated)")
+	{
+		Cat x64only(
+		    v2_with_probe(one_asset_rule("windows-x64", R"("file": "p.exe", "size": 10, "sha256": ")" SHA_PROBE
+		                                                R"(", "urls": ["https://example.invalid/p.exe"],
+		    "signature": { "kind": "authenticode", "signer": "Leia, Inc." })"))
+		        .c_str());
+		FakeOps f;
+		evaluate(x64only, f, true);
+		CHECK(f.fetched_platform == "windows-x64");
+	}
+	SECTION("refused before any download: signer not delegated, wrong kind, bad hash, plain http, revoked, size")
+	{
+		const std::string ok_head = R"("file": "p.exe", "size": 10, "sha256": ")" SHA_PROBE R"(", )";
+		const std::string https = R"("urls": ["https://example.invalid/p.exe"], )";
+		const std::string leia_sig = R"("signature": { "kind": "authenticode", "signer": "Leia, Inc." })";
+		const std::vector<std::string> bad = {
+		    ok_head + https + R"("signature": { "kind": "authenticode", "signer": "Acme Displays, Inc." })",
+		    ok_head + https + R"("signature": { "kind": "ed25519", "key_id": "abcdef01" })",
+		    ok_head + https.substr(0, 0) + R"("urls": [], )" + leia_sig,
+		    ok_head + R"("urls": ["http://example.invalid/p.exe"], )" + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "1234", )" + https + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB", )" +
+		        https + leia_sig,
+		    R"("file": "p.exe", "size": 10, "sha256": "9999999999999999999999999999999999999999999999999999999999999999", )" +
+		        https + leia_sig,
+		    R"("file": "../p.exe", "size": 10, "sha256": ")" SHA_PROBE R"(", )" + https + leia_sig,
+		    R"("file": "p.exe", "size": 999999999999, "sha256": ")" SHA_PROBE R"(", )" + https + leia_sig,
+		};
+		for (const std::string &body : bad) {
+			Cat c2(v2_with_probe(one_asset_rule("windows-x64", body)).c_str());
+			REQUIRE(c2.rc == DXR_GET_OK);
+			FakeOps f;
+			dxr_probe_result r = evaluate(c2, f);
+			CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+			CHECK(std::string(r.reason).find("refused") != std::string::npos);
+			CHECK(f.fetches == 0);
+		}
+	}
+	SECTION("the arm64 signer must be delegated under windows-arm64")
+	{
+		Cat c3(v2_with_probe(probe_rule(), false).c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(c3, f, true);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("windows-arm64") != std::string::npos);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("offline, not started, timed out, oversize, busy")
+	{
+		FakeOps off;
+		off.fetch_rc = DXR_GET_DOWNLOAD;
+		CHECK(evaluate(cat, off).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(off.runs == 0);
+
+		FakeOps bad_hash;
+		bad_hash.fetch_rc = DXR_GET_VERIFY;
+		CHECK(evaluate(cat, bad_hash).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(bad_hash.runs == 0);
+
+		FakeOps nostart;
+		nostart.run_rc = DXR_GET_CHILD;
+		CHECK(evaluate(cat, nostart).outcome == DXR_PROBE_UNAVAILABLE);
+
+		FakeOps wrong_signer;
+		wrong_signer.run_rc = DXR_GET_VERIFY;
+		CHECK(evaluate(cat, wrong_signer).outcome == DXR_PROBE_UNAVAILABLE);
+
+		FakeOps slow;
+		slow.timed_out = true;
+		CHECK(evaluate(cat, slow).outcome == DXR_PROBE_TIMEOUT);
+
+		FakeOps chatty;
+		chatty.output = std::string(DXR_PROBE_MAX_OUTPUT + 10, 'x');
+		CHECK(evaluate(cat, chatty).outcome == DXR_PROBE_BAD_OUTPUT);
+
+		FakeOps busy;
+		busy.output = R"({"schema":1,"probe":"1.0.0","busy":true,"leia":null,"devices":[]})";
+		busy.exit_code = 2;
+		CHECK(evaluate(cat, busy).outcome == DXR_PROBE_BUSY);
+	}
+	SECTION("no build for this platform (a macOS-only rule), and no OS seam")
+	{
+		Cat mac(
+		    v2_with_probe(one_asset_rule("macos-arm64", R"("file": "p.zip", "size": 10, "sha256": ")" SHA_PROBE
+		                                                R"(", "urls": ["https://example.invalid/p.zip"],
+		    "signature": { "kind": "developer_id" })"))
+		        .c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(mac, f);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("no probe for") != std::string::npos);
+		CHECK(f.fetches == 0);
+		dxr_probe_ops none = {};
+		dxr_probe_evaluate(&cat.c, dxr_item_find(&cat.c, "leia-sr"), leia_probe_rule(cat), &none, &r);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+	}
+}
+
+TEST_CASE("probe: Linux takes its own build, signed inline by a delegated key", "[get][probe][linux][trust]")
+{
+	LinuxPlatform lp;
+	TestKey k(7), acme(8);
+	const std::string sig_field = R"(, "sig": "AAAA")";
+	const std::string lin = std::string(R"(, "linux-x86_64": { "file": "leiasr-probe-linux-x86_64", "size": 10,
+	  "sha256": ")" SHA_PROBE R"(", "urls": ["https://example.invalid/leiasr-probe-linux-x86_64"],
+	  "signature": { "kind": "ed25519", "key_id": ")") +
+	                        k.id + "\"" + sig_field + " } }";
+	auto catalog = [&](const std::string &extra, const std::string &linux_signers) {
+		std::string s = v2_with_probe(probe_rule("high", extra));
+		const std::string anchor =
+		    R"("windows-arm64": [ { "kind": "authenticode", "subject_cn": "Leia, Inc." } ])";
+		const size_t at = s.find(anchor);
+		REQUIRE(at != std::string::npos);
+		s.replace(at, anchor.size(), anchor + R"(, "linux-x86_64": [ )" + linux_signers + " ]");
+		return s;
+	};
+	SECTION("a delegated key and an inline signature: the linux-x86_64 build")
+	{
+		Cat cat(catalog(lin, k.signer()).c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(f.fetched_platform == "linux-x86_64");
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+	}
+	SECTION("a key that is not the publisher's: refused before download")
+	{
+		Cat cat(catalog(lin, acme.signer()).c_str());
+		FakeOps f;
+		CHECK(evaluate(cat, f).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("no inline signature: refused")
+	{
+		std::string no_sig = lin;
+		no_sig.replace(no_sig.find(sig_field), sig_field.size(), "");
+		Cat cat(catalog(no_sig, k.signer()).c_str());
+		FakeOps f;
+		dxr_probe_result r = evaluate(cat, f);
+		CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(std::string(r.reason).find("inline signature") != std::string::npos);
+		CHECK(f.fetches == 0);
+	}
+	SECTION("a release with only the Windows builds: nothing to run here")
+	{
+		Cat cat(catalog("", k.signer()).c_str());
+		FakeOps f;
+		CHECK(evaluate(cat, f).outcome == DXR_PROBE_UNAVAILABLE);
+		CHECK(f.fetches == 0);
+	}
+}
+
+TEST_CASE("probe: a definitive answer is kept for the run, an indefinite one is retried once", "[get][probe]")
+{
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	const cJSON *item = dxr_item_find(&cat.c, "leia-sr");
+	const cJSON *rule = leia_probe_rule(cat);
+	REQUIRE(rule != nullptr);
+	dxr_probe_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	FakeOps f;
+	const dxr_probe_ops o = f.ops();
+	dxr_probe_result r;
+
+	SECTION("found: run once, then answered from the cache")
+	{
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		for (int i = 0; i < 5; i++) {
+			CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+			CHECK(r.outcome == DXR_PROBE_FOUND);
+		}
+		CHECK(f.runs == 1);
+	}
+	SECTION("none is definitive too")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":false,"busy":false,"devices":[]})";
+		f.exit_code = 1;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_NONE);
+		CHECK(f.runs == 1);
+	}
+	SECTION("busy is not an answer: asked again, then the last result is kept")
+	{
+		f.output = R"({"schema":1,"probe":"1.0.0","leia":null,"busy":true,"devices":[]})";
+		f.exit_code = 2;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_BUSY);
+		CHECK(f.runs == DXR_PROBE_MAX_ATTEMPTS);
+	}
+	SECTION("a timeout, then a found on the retry: the found is kept")
+	{
+		f.timed_out = true;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_TIMEOUT);
+		f.timed_out = false;
+		CHECK(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK_FALSE(dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r));
+		CHECK(r.outcome == DXR_PROBE_FOUND);
+		CHECK(f.runs == 2);
+	}
+	SECTION("offline: fetched at most twice")
+	{
+		f.fetch_rc = DXR_GET_OFFLINE;
+		for (int i = 0; i < 4; i++) {
+			(void)dxr_probe_cached(&cache, &cat.c, item, rule, &o, &r);
+			CHECK(r.outcome == DXR_PROBE_UNAVAILABLE);
+		}
+		CHECK(f.fetches == DXR_PROBE_MAX_ATTEMPTS);
+		CHECK(f.runs == 0);
+	}
+	CHECK(dxr_probe_definitive(DXR_PROBE_FOUND));
+	CHECK(dxr_probe_definitive(DXR_PROBE_NONE));
+	for (auto o2 : {DXR_PROBE_NOT_RUN, DXR_PROBE_BUSY, DXR_PROBE_FAILED, DXR_PROBE_TIMEOUT, DXR_PROBE_BAD_OUTPUT,
+	                DXR_PROBE_UNAVAILABLE}) {
+		CHECK_FALSE(dxr_probe_definitive(o2));
+	}
+}
+
+TEST_CASE("probe: only the deciding verbs and detect run it; list only when asked", "[get][probe]")
+{
+	for (const char *v : {"plan", "ensure-for", "install", "detect"}) {
+		CHECK(dxr_probe_verb_allowed(v, false, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, true)); // --no-probe wins
+	}
+	for (const char *v : {"list", "outdated"}) {
+		CHECK_FALSE(dxr_probe_verb_allowed(v, false, false));
+		CHECK(dxr_probe_verb_allowed(v, true, false));
+		CHECK_FALSE(dxr_probe_verb_allowed(v, true, true));
+	}
+	CHECK_FALSE(dxr_probe_verb_allowed(nullptr, true, false));
+
+	// What `list` without --probe answers on a machine only the probe would recognise:
+	// not detected, as before the kind existed (no env->probe, so the rule is skipped).
+	Cat cat(v2_with_probe(probe_rule()).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	ProbeMachine m;
+	dxr_env with = m.env_with_probe();
+	char why[256] = "";
+	REQUIRE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &with, false, why, sizeof(why)));
+	REQUIRE(m.calls == 1);
+	dxr_env without = with;
+	without.probe = nullptr;
+	why[0] = '\0';
+	CHECK_FALSE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &without, false, why, sizeof(why)));
+	CHECK(m.calls == 1);
 }

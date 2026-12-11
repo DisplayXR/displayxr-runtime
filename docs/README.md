@@ -181,6 +181,7 @@ Integrate your 3D display hardware into DisplayXR.
 - [ADR-063](adr/ADR-063-input-provider-device-abi-hardening.md) — Harden the provider-device ABI — the devices an input provider returns get a versioned contract
 - [ADR-064](adr/ADR-064-component-catalog-and-third-party-trust.md) — Component catalog and third-party trust
 - [ADR-065](adr/ADR-065-two-runtime-rendering-modes.md) — Two run-time rendering modes per display driver; the 3D kind is a start-up setting
+- [ADR-066](adr/ADR-066-live-display-driver-settings-envelope-sizing.md) — Display-driver settings apply live; envelope sizing first, swapchain recreation as the rare path
 <!-- END ADR INDEX -->
 
 ---
@@ -239,7 +240,7 @@ Cross-cutting references that don't belong to a single audience.
 - [Adapter Selection](reference/adapter-selection.md) — `DXR_D3D_FORCE_GPU` / `DXR_VK_FORCE_GPU` supported contract (hybrid iGPU/dGPU machines, in-process `getenv` caveat)
 - [DPI Awareness](reference/dpi-awareness.md) — the DLL rule: Win32 geometry read inside the runtime answers in the HOST app's DPI space, so publish-worthy rects must pin a per-monitor-v2 thread context
 - [Performance settings (Control Panel → Dashboard)](roadmap/control-panel-performance-settings.md) — census of all 71 `DXR_*` levers (read site, mechanism, default, tier) + the design for a persisted settings store the runtime reads inside the app process (design only)
-- [Display dashboard](roadmap/display-dashboard.md) — multi-screen status for the CLI (`status --watch`), the DisplayXR Dashboard (Displays + Windows pages) and agents: snapshot schema, warnings as data, the DIAG RPCs, the `get_screen_status` plug-in slot, phasing (design, ADR-051)
+- [Display dashboard](roadmap/display-dashboard.md) — multi-screen status for the CLI (`status --watch`), the DXR Dashboard (Displays + Windows pages) and agents: snapshot schema, warnings as data, the DIAG RPCs, the `get_screen_status` plug-in slot, phasing (design, ADR-051)
 - [Workspace Stability](reference/workspace-stability.md) — the wedge family (lock starvation, fence jams, blocking presents, vendor-DP and MCP write wedges), the no-unbounded-work principle (#925), and the diagnostic toolkit ([RENDER] tell, PDBs, wedge captures, close gauntlet)
 
 Vendor-specific reference docs now live in [`vendors/<vendor>/`](vendors/).

@@ -135,6 +135,8 @@ add_library(
 	u_logging.h
 	u_file_logging.c
 	u_file_logging.h
+	u_client_failure_log.c
+	u_client_failure_log.h
 	u_crash_guard.c
 	u_crash_guard.h
 	u_metrics.c
@@ -170,6 +172,8 @@ add_library(
 	u_resampler.h
 	u_sandbox.c
 	u_sandbox.h
+	u_screen_modes.c
+	u_screen_modes.h
 	u_sd_notify.c
 	u_sd_notify.h
 	u_session.c
@@ -317,6 +321,17 @@ endif()
 # Is basically used everywhere, so link with here.
 if(ANDROID)
 	target_link_libraries(aux_util PUBLIC ${ANDROID_LOG_LIBRARY})
+	# The stereo-camera rectifier is optimised even in a Debug APK. The Android
+	# debug variant compiles at -O0 (no -O flag), and there the LUT remap of one
+	# 2x1280x720 NV12 pair costs 25-28 ms on the NP02J, over the 16.7 ms a 60 fps
+	# pair allows, so the service published the camera at 32-47 Hz and every
+	# measurement made on a Debug tablet build saw a camera slower than a release
+	# build has. Host benchmark of this file: 13.2 ms at -O0, 4.2 ms at -O2 (~3x).
+	# Only this file: the rest of a Debug build stays debuggable. A Release APK
+	# already builds it at -O3 and is untouched. A Release tablet build is the
+	# better baseline for any timing work; this only stops the camera being the
+	# one thing a Debug build gets badly wrong.
+	set_source_files_properties(u_stereo_rectify.c PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 
 ####

@@ -35,12 +35,22 @@
 #   /usr/bin/displayxr-cli -> ../lib/displayxr/bin/displayxr-cli  (PATH symlink;
 #       exec'd via the symlink, ld.so still takes $ORIGIN from the real target)
 #   /usr/bin/displayxr-service -> ../lib/displayxr/bin/displayxr-service
+#   /usr/lib/displayxr/bin/dxr-get                       (the catalog's install engine,
+#       ADR-064 step 5: `displayxr-cli catalog` runs it, and starts it as root
+#       through pkexec only because it is this root-owned file)
+#   /usr/bin/dxr-get -> ../lib/displayxr/bin/dxr-get
 #   /usr/lib/systemd/user/displayxr.socket + displayxr.service
 #       systemd USER units (scripts/linux/systemd/): the socket is enabled for
 #       every user (postinst: systemctl --global enable) and socket-activates
 #       the service on the first client that dials it, so a user who never runs
 #       a present-owner / workspace client never starts it; the service exits
 #       30 s after its last client leaves (IPC_EXIT_WHEN_IDLE).
+#   /usr/lib/displayxr/bin/displayxr-restart-service
+#       restarts a RUNNING displayxr.service in every user manager (never starts
+#       one). postinst runs it on every configure, so an upgrade does not leave
+#       a live service on the old binaries refusing every new client at the
+#       version gate. Sibling .debs that ship something the service loads (a
+#       display processor, a provider) call it from their own postinst.
 #   /usr/share/gnome-shell/extensions/window-geometry@displayxr.org/
 #       the GNOME Shell extension from contrib/gnome-shell/ (window geometry for
 #       windowed Wayland weaving; capture exclusion for transparency)
@@ -50,12 +60,12 @@
 #       explicit opt-out (the script's header has the rules, and why a dconf
 #       default alone would not reach most users)
 #
-#   /usr/lib/displayxr/bin/displayxr-dashboard          (the DisplayXR Dashboard:
+#   /usr/lib/displayxr/bin/displayxr-dashboard          (the DXR Dashboard:
 #       Avalonia / .NET 10, self-contained single file — no .NET runtime Depends;
 #       it runs the displayxr-cli beside it)
 #   /usr/bin/displayxr-dashboard -> ../lib/displayxr/bin/displayxr-dashboard
 #   /usr/share/applications/displayxr-dashboard.desktop
-#   /usr/share/icons/hicolor/256x256/apps/displayxr-dashboard.png
+#   /usr/share/icons/hicolor/<N>x<N>/apps/displayxr-dashboard.png (16..512)
 #       (scripts/linux/dashboard/; the binary comes from
 #       resolve_dashboard_bin.sh — CI's DashboardLinux artifact)
 #
@@ -153,6 +163,9 @@ VKLAYER_SO="$(find "$BUILD_DIR/src/xrt/targets/vk_layer" -maxdepth 1 -name libVk
 HOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-conversion-host -type f 2>/dev/null | head -1 || true)"
 # Tracking-provider-discovery §4a: the viewer-tracking host, same rule.
 TRACKHOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-tracking-host -type f 2>/dev/null | head -1 || true)"
+# ADR-064 step 5: the catalog's install engine. Optional at CMake time (it needs
+# libcurl's headers, libcurl4-openssl-dev), required here.
+DXRGET_BIN="$(find "$BUILD_DIR/src/xrt/targets/get" -maxdepth 1 -name dxr-get -type f 2>/dev/null | head -1 || true)"
 
 for f in "$RUNTIME_SO" "$CLI_BIN" "$PLUGIN_SO"; do
     [ -n "$f" ] || { echo "error: missing build artifact (runtime/cli/plugin)" >&2; exit 1; }
@@ -164,6 +177,19 @@ done
     echo "       (the .deb ships it, #2036)." >&2
     exit 1
 }
+[ -n "$DXRGET_BIN" ] || {
+    echo "error: dxr-get not built under $BUILD_DIR/src/xrt/targets/get — the .deb ships it (ADR-064" >&2
+    echo "       step 5). Install libcurl4-openssl-dev and rebuild (build_linux.sh --clean)." >&2
+    exit 1
+}
+# A test-root-key build trusts a throwaway catalog key instead of the real ones
+# (CMake DXR_GET_TEST_ROOT_KEY): it must never ship. Its banner text exists only
+# in such a build.
+if grep -aq "TEST ROOT KEY BUILD" "$DXRGET_BIN"; then
+    echo "error: $DXRGET_BIN is a TEST ROOT KEY build of dxr-get — it must not ship." >&2
+    echo "       Reconfigure with -UDXR_GET_TEST_ROOT_KEY and rebuild." >&2
+    exit 1
+fi
 [ -n "$SERVICE_BIN" ] || {
     echo "error: displayxr-service not built — the .deb ships it (#1744). Build with" >&2
     echo "       scripts/build_linux.sh --hybrid (--no-build reuses whatever is in $BUILD_DIR)." >&2
@@ -190,7 +216,7 @@ SIMCONV_PACK="$(dirname "$SIMCONV_SO")/sim-conversion.models.json"
     exit 1
 }
 
-# The DisplayXR Dashboard (src/dashboard): prebuilt (DXR_DASHBOARD_BIN), else
+# The DXR Dashboard (src/dashboard): prebuilt (DXR_DASHBOARD_BIN), else
 # published here when the .NET SDK is present; CI sets DXR_REQUIRE_DASHBOARD=1.
 DASH_TMP="$(mktemp -d)"
 trap 'rm -rf "$DASH_TMP"' EXIT
@@ -240,6 +266,8 @@ for f in $EXT_FILES; do
     [ -f "$EXT_SRC/$f" ] || { echo "error: missing $EXT_SRC/$f (GNOME Shell extension payload)" >&2; exit 1; }
 done
 [ -f "$EXT_ENABLE" ] || { echo "error: missing $EXT_ENABLE" >&2; exit 1; }
+RESTART_SVC="$ROOT/scripts/linux/displayxr-restart-service"
+[ -f "$RESTART_SVC" ] || { echo "error: missing $RESTART_SVC" >&2; exit 1; }
 
 # --- Version: what the binaries in $BUILD_DIR were BUILT as (#1790). ---------
 # cmake/DisplayXRVersion.cmake derives it once per configure and writes it next
@@ -296,6 +324,7 @@ install -m 0755 "$CLI_BIN"     "$STAGE/usr/lib/displayxr/bin/displayxr-cli"
 install -m 0755 "$SERVICE_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-service"
 install -m 0755 "$HOST_BIN"    "$STAGE/usr/lib/displayxr/bin/displayxr-conversion-host"
 install -m 0755 "$TRACKHOST_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-tracking-host"
+install -m 0755 "$DXRGET_BIN"  "$STAGE/usr/lib/displayxr/bin/dxr-get"
 install -m 0644 "$RUNTIME_SO"  "$STAGE/usr/lib/displayxr/lib/openxr_displayxr.so"
 install -m 0644 "$PLUGIN_SO"   "$STAGE/usr/lib/displayxr/plugins/DisplayXR-SimDisplay.so"
 install -m 0644 "$SIMINPUT_SO" "$STAGE/usr/lib/displayxr/plugins/DisplayXR-SimInput.so"
@@ -309,16 +338,21 @@ install -m 0644 "$VKLAYER_SO"  "$STAGE/usr/lib/displayxr/lib/libVkLayer_DXR_queu
 if [ -n "$DASHBOARD_BIN" ]; then
     install -m 0755 "$DASHBOARD_BIN" "$STAGE/usr/lib/displayxr/bin/displayxr-dashboard"
     ln -s ../lib/displayxr/bin/displayxr-dashboard "$STAGE/usr/bin/displayxr-dashboard"
-    mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
+    mkdir -p "$STAGE/usr/share/applications"
     sed 's|@DASHBOARD_BIN@|/usr/lib/displayxr/bin/displayxr-dashboard|g' \
         "$DASH_SRC/displayxr-dashboard.desktop.in" >"$STAGE/usr/share/applications/displayxr-dashboard.desktop"
     chmod 0644 "$STAGE/usr/share/applications/displayxr-dashboard.desktop"
-    install -m 0644 "$DASH_SRC/displayxr-dashboard.png" \
-        "$STAGE/usr/share/icons/hicolor/256x256/apps/displayxr-dashboard.png"
+    # Every hicolor size the icon is drawn at (16..512), so menus and docks
+    # never upscale or downscale one bitmap.
+    for icon in "$DASH_SRC"/hicolor/*/apps/displayxr-dashboard.png; do
+        size_dir="$(basename "$(dirname "$(dirname "$icon")")")"
+        install -D -m 0644 "$icon" "$STAGE/usr/share/icons/hicolor/$size_dir/apps/displayxr-dashboard.png"
+    done
 fi
 # PATH entry — relative symlink so it stays valid regardless of install root.
 ln -s ../lib/displayxr/bin/displayxr-cli "$STAGE/usr/bin/displayxr-cli"
 ln -s ../lib/displayxr/bin/displayxr-service "$STAGE/usr/bin/displayxr-service"
+ln -s ../lib/displayxr/bin/dxr-get "$STAGE/usr/bin/dxr-get"
 
 # --- systemd user units: socket-activated service (#1744) -------------------
 # Why socket activation (vs. an always-on user service or an XDG autostart
@@ -331,6 +365,8 @@ install -m 0644 "$SYSTEMD_SRC/displayxr.socket" "$STAGE/usr/lib/systemd/user/dis
 sed 's|@SERVICE_BIN@|/usr/lib/displayxr/bin/displayxr-service|g' "$SYSTEMD_SRC/displayxr.service.in" \
     >"$STAGE/usr/lib/systemd/user/displayxr.service"
 chmod 0644 "$STAGE/usr/lib/systemd/user/displayxr.service"
+# The restart-on-upgrade helper: postinst below and sibling .debs' postinst.
+install -m 0755 "$RESTART_SVC" "$STAGE/usr/lib/displayxr/bin/displayxr-restart-service"
 
 # --- GNOME Shell extension + the per-user enable at login -------------------
 for f in $EXT_FILES; do
@@ -361,7 +397,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/200-sim-display.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-display",
-        "display_name": "DisplayXR Sim Display",
+        "display_name": "DXR Sim Display",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimDisplay.so",
@@ -381,7 +417,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/200-sim-input-input-provider.json" <<EOF
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-input",
-        "display_name": "DisplayXR Sim Input",
+        "display_name": "DXR Sim Input",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimInput.so",
@@ -394,7 +430,7 @@ cat > "$STAGE/usr/lib/displayxr/plugins/250-sim-conversion-conversion-provider.j
     "file_format_version": "1.0",
     "plugin": {
         "id":           "sim-conversion",
-        "display_name": "DisplayXR Sim Conversion",
+        "display_name": "DXR Sim Conversion",
         "vendor":       "DisplayXR",
         "version":      "$VERSION",
         "binary_path":  "/usr/lib/displayxr/plugins/DisplayXR-SimConversion.so",
@@ -465,12 +501,16 @@ STABLE_SONAMES=(
     libxcb-shape.so.0               # libxcb-shape0 (adopt-own-window input region, #2322)
     libXrandr.so.2                  # libxrandr2
     libwayland-client.so.0          # libwayland-client0 (move-sync frame tag, #1748)
+    libcurl.so.4                    # dxr-get (ADR-064 step 5): libcurl4 on 22.04; libcurl4t64 on
+                                    # 24.04 / 26.04 Provides `libcurl4 (= <version>)`, so the
+                                    # versioned `libcurl4 (>= x)` dpkg-shlibdeps derives on 22.04
+                                    # resolves on all three (DebInstall proves it)
 )
 # EVERY ELF the .deb installs (the staging block above) — one list, so a binary
 # added there must be added here. It used to be assigned twice: the second
 # assignment silently dropped the queue-lock layer from these checks, and the
 # sim-input / sim-conversion plug-ins were never in it.
-ELF_FILES=("$RUNTIME_SO" "$CLI_BIN" "$SERVICE_BIN" "$HOST_BIN" "$TRACKHOST_BIN" "$PLUGIN_SO"
+ELF_FILES=("$RUNTIME_SO" "$CLI_BIN" "$SERVICE_BIN" "$HOST_BIN" "$TRACKHOST_BIN" "$DXRGET_BIN" "$PLUGIN_SO"
     "$SIMINPUT_SO" "$SIMCONV_SO" "$VKLAYER_SO")
 # The dashboard's ELF host goes through the same checks (its DT_NEEDED are libc,
 # libm, libstdc++, libgcc_s ...; .NET's host needs glibc >= 2.23). The Skia /
@@ -579,7 +619,7 @@ Homepage: https://github.com/DisplayXR/displayxr-runtime
 Description: DisplayXR OpenXR runtime for 3D displays (sim-display)
  Lightweight standalone OpenXR runtime purpose-built for 3D displays. This
  package ships the runtime, the displayxr-service out-of-process compositor,
- the displayxr-cli diagnostic tool, the DisplayXR Dashboard (displays,
+ the displayxr-cli diagnostic tool, the DXR Dashboard (displays,
  windows, components and performance settings, over displayxr-cli), and the
  vendor-neutral sim-display display processor as the built-in fallback.
  .
@@ -655,6 +695,12 @@ JSON
         systemctl --global enable displayxr.socket >/dev/null 2>&1 || true
         dxr_each_user_manager daemon-reload
         dxr_each_user_manager start displayxr.socket
+        # An upgrade replaced the binaries under a service that may be RUNNING
+        # (a live client keeps it from going idle): it would keep serving the
+        # old version and refuse every new client at the version gate. Restart
+        # the running ones; never start one that is not (socket activation
+        # brings up the new binary on first use).
+        /usr/lib/displayxr/bin/displayxr-restart-service try-restart || true
         echo "displayxr-runtime: displayxr-service is socket-activated per user (displayxr.socket)"
         echo "  check with  systemctl --user status displayxr.socket"
     fi
@@ -703,10 +749,11 @@ EOF
 cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 # Before the unit files go away: stop displayxr-service in running user
-# sessions and drop the global enablement (#1744). NOT on upgrade: a live
-# service keeps serving its clients with the old binary and exits when idle,
-# and the next connect starts the new one — stopping it here would cut off a
-# running browser mid-session.
+# sessions and drop the global enablement (#1744). NOT on upgrade: postinst
+# restarts a running service once the new binaries are in place (the
+# displayxr-restart-service helper). Leaving it running on the old binaries
+# is not an option: the version gate refuses every client of the new version
+# for as long as any old client keeps it from going idle.
 set -e
 
 # Run `systemctl --user <args>` in every user manager running right now

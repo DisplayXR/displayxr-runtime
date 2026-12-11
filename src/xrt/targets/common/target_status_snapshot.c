@@ -14,6 +14,7 @@
 #include "target_conv_status.h"
 #include "target_plugin_loader.h"
 #include "target_screens.h"
+#include "target_screen_modes.h"
 #include "target_viewer_tracking.h"
 
 #include "xrt/xrt_compositor.h" // xrt_dp_factory_registry
@@ -25,9 +26,11 @@
 
 #include "os/os_display_desktop.h"
 #include "os/os_display_edid.h"
+#include "util/u_rendering_modes.h"
 #include "util/u_git_tag.h"
 #include "util/u_openxr_runtime.h"
 #include "util/u_screen_info.h"
+#include "util/u_setting.h"
 #include "util/u_status_snapshot.h"
 
 #include <math.h>
@@ -201,7 +204,8 @@ resolve_system(struct xrt_system_devices *xsysd, struct target_screens_system *s
 	u_screen_info_from_plugin(&info, XRT_SCREEN_INFO_SOURCE_SYSTEM, &sys->info);
 	if (!(sys->info.recommended_view_scale_x > 0.0f) || !(sys->info.recommended_view_scale_y > 0.0f)) {
 		float min_x = 1.0f, min_y = 1.0f;
-		for (uint32_t i = 0; i < head->rendering_mode_count && i < XRT_MAX_RENDERING_MODES; i++) {
+		const uint32_t n_modes = u_device_rendering_modes_envelope_count(head);
+		for (uint32_t i = 0; i < n_modes && i < XRT_MAX_RENDERING_MODES; i++) {
 			const struct xrt_rendering_mode *rm = &head->rendering_modes[i];
 			if (rm->view_scale_x > 0.0f && rm->view_scale_x < min_x) {
 				min_x = rm->view_scale_x;
@@ -427,6 +431,20 @@ fill_viewer_source(struct xrt_status_screen *s, const struct target_viewer_scree
 		s->eye_tracking.supported = sup;
 		s->eye_tracking.default_mode = def;
 	}
+	// ADR-066 Part B: the per-screen setting, its effect per slot, and whether it is offered here.
+	struct xrt_status_viewer_tracking *vt = &s->eye_tracking.viewer_tracking;
+	vt->evaluated = true;
+	snprintf(vt->setting, sizeof(vt->setting), "%s", target_viewer_setting_str(sd->d.setting));
+	snprintf(vt->setting_source, sizeof(vt->setting_source), "%s",
+	         u_setting_source_str((enum u_setting_source)sd->setting_source));
+	snprintf(vt->effective, sizeof(vt->effective), "%s", target_viewer_setting_str(sd->d.effective_setting));
+	vt->tracked_2d = sd->d.source == XRT_VIEWER_SOURCE_PROVIDER && sd->d.tracked_2d;
+	vt->tracked_3d = sd->d.source == XRT_VIEWER_SOURCE_PROVIDER && sd->d.tracked_3d;
+	vt->available = sd->offered;
+	snprintf(vt->reason, sizeof(vt->reason), "%s", sd->offer_reason);
+	snprintf(vt->provider, sizeof(vt->provider), "%s", sd->d.provider_id);
+	snprintf(vt->key, sizeof(vt->key), "%s", sd->key);
+
 	target_viewer_source_label(&sd->d, s->eye_tracking.viewer_source, sizeof(s->eye_tracking.viewer_source));
 	snprintf(s->eye_tracking.viewer_reason, sizeof(s->eye_tracking.viewer_reason), "%s", sd->d.reason);
 	snprintf(s->eye_tracking.viewer_policy, sizeof(s->eye_tracking.viewer_policy), "%s",
@@ -502,6 +520,14 @@ fill_screen(const struct xrt_screen *in,
 		(void)snprintf(s->edid.product, sizeof(s->edid.product), "%04X", (unsigned)mon.product_id);
 		s->edid.serial = mon.serial_number;
 		s->native.refresh_mhz = mon.refresh_hz * 1000u;
+	}
+	// Where the desktop rect came from: a DRM-only record has no position at
+	// all, and on desktop Linux a process with no X11 display gets the
+	// compositor's layout. Both are warnings (§4), never a silent (0, 0).
+	if (have_mon && mon.origin_unknown) {
+		s->desktop.source = XRT_STATUS_DESKTOP_SOURCE_UNKNOWN;
+	} else if (have_mon && mon.origin_from_compositor) {
+		s->desktop.source = XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR;
 	}
 	if (have_mon && mon.display_name[0] != '\0') {
 		(void)snprintf(s->friendly_name, sizeof(s->friendly_name), "%s", mon.display_name);
@@ -661,6 +687,23 @@ fill_screens(const struct xrt_screen_list *list,
 	}
 }
 
+static int
+head_screen_row(const struct xrt_status_snapshot *out);
+
+/*!
+ * The head device's table is the active plug-in's: a per-screen preference on
+ * the system-default screen moves only its weaving DP (display dashboard
+ * phase 7), so name the table's driver for u_status_mode_3d_note_driver.
+ */
+static void
+mark_head_driver(struct xrt_status_mode_3d *m3)
+{
+	const struct xrt_plugin_iface *active = target_plugin_get_active();
+	if (m3 != NULL && m3->valid && active != NULL && active->id != NULL) {
+		(void)snprintf(m3->driver, sizeof(m3->driver), "%s", active->id);
+	}
+}
+
 void
 target_status_snapshot_build_headless(struct xrt_instance *xi,
                                       struct xrt_system_devices *xsysd,
@@ -699,6 +742,18 @@ target_status_snapshot_build_headless(struct xrt_instance *xi,
 
 	fill_screens(&list, &reg, out);
 
+	// ADR-066 C1: the head's 3D mode, on the system-default screen's row.
+	{
+		const int hr = head_screen_row(out);
+		struct xrt_device *head = xsysd != NULL ? xsysd->static_roles.head : NULL;
+		if (hr >= 0 && head != NULL) {
+			u_device_rendering_modes_fill_status(head, &out->screens[hr].mode_3d);
+			mark_head_driver(&out->screens[hr].mode_3d);
+		}
+		// ADR-047 Amendment 10: every other screen's own 3D mode.
+		target_screen_modes_fill_status(&list, &reg, head, out);
+	}
+
 	// ADR-053: conversion providers, described headless (no model load).
 	struct target_conv_status *conv = calloc(1, sizeof(*conv));
 	if (conv != NULL) {
@@ -727,11 +782,113 @@ target_status_dp_preference_read(struct xrt_status_dp_preference *out)
 	}
 }
 
+//! The row of the system-default screen: the head device's screen (its DP is the primary).
+static int
+head_screen_row(const struct xrt_status_snapshot *out)
+{
+	for (uint32_t i = 0; i < out->screen_count; i++) {
+		if (out->screens[i].roles.runtime_default) {
+			return (int)i;
+		}
+	}
+	return out->screen_count > 0 ? 0 : -1;
+}
+
+//! One row of target_status_snapshot_fill_mode_3d_setting: its stored choice.
+static void
+fill_row_mode_3d_setting(const struct xrt_status_snapshot *out, struct xrt_status_screen *sc)
+{
+	if (sc->key[0] == '\0') {
+		return;
+	}
+	char name[64];
+	enum u_setting_source src = U_SETTING_SOURCE_DEFAULT;
+	if (u_setting_get_mode_3d_for_screen(sc->key, name, sizeof(name), &src) == NULL) {
+		// Nothing stored: what chose the slot is the driver's or the runtime's
+		// default, as the builder reported it.
+		sc->mode_3d.setting[0] = '\0';
+		if (sc->mode_3d.source == XRT_STATUS_MODE_3D_SOURCE_USER ||
+		    sc->mode_3d.source == XRT_STATUS_MODE_3D_SOURCE_MACHINE) {
+			sc->mode_3d.source = XRT_STATUS_MODE_3D_SOURCE_DRIVER_DEFAULT;
+		}
+		return;
+	}
+	(void)snprintf(sc->mode_3d.setting, sizeof(sc->mode_3d.setting), "%s", name);
+	const enum xrt_status_mode_3d_source stored_in =
+	    src == U_SETTING_SOURCE_MACHINE ? XRT_STATUS_MODE_3D_SOURCE_MACHINE : XRT_STATUS_MODE_3D_SOURCE_USER;
+	if (!sc->mode_3d.valid) {
+		// ADR-047 Amendment 10: keep a stored choice visible on a screen
+		// whose driver declares no 3D modes now (driver changed, unclaimed).
+		sc->mode_3d.active[0] = '\0';
+		sc->mode_3d.choice_count = 0;
+		sc->mode_3d.source = stored_in;
+		(void)snprintf(sc->mode_3d.reason, sizeof(sc->mode_3d.reason),
+		               "this display's driver declares no 3D modes now");
+		return;
+	}
+	const struct xrt_status_mode_3d_choice *row = NULL;
+	for (uint32_t k = 0; k < sc->mode_3d.choice_count && k < XRT_STATUS_MAX_MODE_3D_CHOICES; k++) {
+		if (strcmp(sc->mode_3d.choices[k].name, name) == 0) {
+			row = &sc->mode_3d.choices[k];
+		}
+	}
+	// The stored choice is reported where it is stored, whether or not it
+	// is honoured: `source` says which store a reset must clear.
+	sc->mode_3d.source = stored_in;
+	if (row == NULL) {
+		// A name the driver's table does not list (an entry it no longer
+		// declares, a hand-written typo): never honoured, the default is
+		// drawn. Say so, so a reader can offer the reset.
+		sc->mode_3d.reason[0] = '\0';
+		const int w = snprintf(sc->mode_3d.reason, sizeof(sc->mode_3d.reason),
+		                       "the chosen 3D mode '%s' is not offered by this display's driver; the "
+		                       "default is used",
+		                       name);
+		if (w < 0 || (size_t)w >= sizeof(sc->mode_3d.reason)) {
+			(void)snprintf(sc->mode_3d.reason, sizeof(sc->mode_3d.reason),
+			               "chosen 3D mode '%.31s' not offered by the driver; default used", name);
+		}
+		return;
+	}
+	if (row->applies == XRT_STATUS_MODE_3D_APPLIES_NOT_SUPPORTED) {
+		(void)snprintf(sc->mode_3d.reason, sizeof(sc->mode_3d.reason),
+		               "the chosen 3D mode '%.24s' cannot apply here; the default is used", name);
+		return;
+	}
+	// Headless: no live remap ran in this process; the choice is what a
+	// session would get - unless it applies only at the next start
+	// (restart_app): then `active` stays what is drawn now, and
+	// `setting` != `active` reads "chosen, waiting for a restart".
+	if (out->source == XRT_STATUS_SOURCE_HEADLESS && row->applies == XRT_STATUS_MODE_3D_APPLIES_NOW) {
+		(void)snprintf(sc->mode_3d.active, sizeof(sc->mode_3d.active), "%s", name);
+		u_status_mode_3d_mark_active(&sc->mode_3d);
+	}
+}
+
+void
+target_status_snapshot_fill_mode_3d_setting(struct xrt_status_snapshot *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < out->screen_count && i < XRT_STATUS_MAX_SCREENS; i++) {
+		struct xrt_status_screen *sc = &out->screens[i];
+		fill_row_mode_3d_setting(out, sc);
+		// A per-screen preference on the system-default screen moves only
+		// its weaving DP; its 3D-mode table stays the head device's. Say so
+		// rather than show that table as the chosen driver's.
+		(void)u_status_mode_3d_note_driver(sc);
+	}
+}
+
 void
 target_status_snapshot_fill_dp_preference(struct xrt_status_snapshot *out)
 {
 	if (out != NULL) {
 		target_status_dp_preference_read(&out->dp_preference);
+		// ADR-066 C1: the per-screen 3D-mode choice is read here too, like the
+		// preference: every render path (service, headless, watch) calls this.
+		target_status_snapshot_fill_mode_3d_setting(out);
 	}
 }
 
@@ -826,6 +983,13 @@ merge_live_dps(const struct xrt_status_live *live, struct xrt_status_snapshot *o
 			s->mode = live->mode;
 		}
 	}
+
+	// ADR-066 C1: the head's 3D mode belongs to the system-default screen.
+	const int hr = screen_index_of(out, def);
+	if (hr >= 0 && live->mode_3d.valid) {
+		out->screens[hr].mode_3d = live->mode_3d;
+		mark_head_driver(&out->screens[hr].mode_3d);
+	}
 }
 
 void
@@ -871,6 +1035,9 @@ target_status_snapshot_build_service(struct xrt_instance *xi,
 		}
 		out->client_count = nc;
 		merge_live_dps(live, out);
+		// ADR-047 Amendment 10: every other screen's own 3D mode, from the
+		// service's registry (its live slot-1 mapping).
+		target_screen_modes_fill_status(NULL, reg, NULL, out);
 		out->workspace = live->workspace;
 		// ADR-053: the conversion core's rows, as the service's conversion
 		// status source reported them (none registered yet = 0 rows; #2003).

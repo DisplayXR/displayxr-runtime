@@ -42,6 +42,11 @@ name: lint
 #   clone lets the history tests replay v2.21.0 -> v2.21.1 (must bump on
 #   XRT_DP_VK_HAS_TRANSPARENCY_ACTIVE) and v2.20.1 -> v2.21.0 (must not).
 #
+# - test_apps live-mode gate (in the downstream-pin-guard job, next to the
+#   app-linter unit tests): scripts/lint_test_apps.py lints every app under
+#   test_apps/ for the ADR-066 rules INV-2.10 / INV-4.2 / INV-4.9 only and
+#   fails on a finding its baseline does not list.
+#
 # Add other lightweight lint jobs here as needed (yaml validity,
 # CLAUDE.md presence, etc.).
 
@@ -346,12 +351,24 @@ jobs:
       - name: Pin-bump gate unit tests
         run: python3 scripts/tests/test_downstream_pin_bump.py
 
+      - name: U_LOG_*IFL* level argument is a single operand
+        # Hermetic (reads src/). The macros paste `level` unparenthesised, so a
+        # bare `a ? WARN : INFO` defeats the global-level guard (always logs)
+        # and `n < 16 ? ...` is a hard error on newer Clang. The macro itself is
+        # left alone: u_logging.h gates the Ultraleap provider (layout track).
+        run: python3 scripts/tests/test_u_log_ifl_level_args.py
+
       - name: Runtime version derivation unit tests (#1790)
         # Hermetic (throwaway git repos + `cmake -P`): tag build = exactly the
         # tag, dev build = last release + describe, rc / bookmark tags ignored,
         # git archive tarballs, the versions.json fallback, the override, and
         # never a made-up number.
         run: python3 scripts/tests/test_runtime_version.py
+
+      - name: Tracking rig feeder + accuracy scorer unit tests
+        # Hermetic (loopback UDP + synthetic trackers with known bias / lag /
+        # noise / dropouts that the score must recover). Pure Python, no numpy.
+        run: python3 scripts/tests/test_tracking_rig.py
 
       - name: App-linter INV-4.6 colour-swapchain unit tests
         # Hermetic (synthetic app trees). Pins the per-leg _SRGB-first check that
@@ -385,6 +402,23 @@ jobs:
         # check: the runtime never eases a 2D<->3D switch, the app must.
         run: python3 scripts/tests/test_check_displayxr_app_mode_switch.py
 
+      - name: App-linter ADR-066 live-mode-table unit tests
+        # Hermetic. Pins INV-2.10 (re-read the rendering-mode table on
+        # XrEventDataRenderingModeTableChangedDXR), INV-4.2 (size the projection
+        # swapchain at XrDisplayRenderingWorstCaseDXR) and INV-4.9 (never
+        # xrCreateSwapchain from an event handler), plus the test_apps gate below.
+        run: python3 scripts/tests/test_check_displayxr_app_live_mode_table.py
+
+      - name: test_apps hold the ADR-066 live-mode contract
+        # Lints every app under test_apps/ for INV-2.10 / INV-4.2 / INV-4.9 only
+        # (the linter's other findings on these apps are not gated here) and
+        # fails on any finding scripts/lint_test_apps_baseline.json does not
+        # list. The in-tree apps drifted from this contract twice in one week:
+        # they read the mode table once (#2875) and sized from it. A baseline
+        # entry that no longer matches is a notice; drop it with
+        # `python3 scripts/lint_test_apps.py --update-baseline`.
+        run: python3 scripts/lint_test_apps.py
+
       - name: Drift-audit existing-issue lookup unit tests
         # Hermetic (gh stubbed). Pins that the weekly audit finds its own open
         # issue by matching the HTML-comment marker in the body client-side
@@ -398,6 +432,14 @@ jobs:
         # against a fake dxr-get: default pre-ticks, /COMPONENTS= tokens, the
         # runtime-range filter, the offline and "no such verb" outcomes.
         run: python3 installer/tests/test_catalog_plan.py
+
+      - name: Runtime installer waits are bounded (#2841)
+        # Static: every nsExec call in the installer that runs dxr-get, a
+        # model fetch or PowerShell carries /TIMEOUT and its "timeout" answer
+        # is reported, and dxr-get's child heartbeat is well inside that limit.
+        # An unbounded wait there leaves the wizard on the install step with
+        # every button disabled.
+        run: python3 installer/tests/test_installer_waits.py
 
       - name: Component-catalog generator unit tests (ADR-064)
         # Hermetic (no network, no signing key). Pins the schema-1 catalog bytes

@@ -336,6 +336,7 @@
 	},
 
 	"session_create": {
+		"record_failure": true,
 		"in": [
 			{"name": "xsi", "type": "struct xrt_session_info"},
 			{"name": "create_native_compositor", "type": "bool"}
@@ -632,6 +633,7 @@
 	},
 
 	"swapchain_create": {
+		"record_failure": true,
 		"in": [
 			{"name": "info", "type": "struct xrt_swapchain_create_info"}
 		],
@@ -660,6 +662,7 @@
 	"compositor_destroy_passthrough": {},
 
 	"swapchain_import": {
+		"record_failure": true,
 		"in": [
 			{"name": "info", "type": "struct xrt_swapchain_create_info"},
 			{"name": "args", "type": "struct ipc_arg_swapchain_from_native"}
@@ -739,6 +742,7 @@
 	},
 
 	"weave_bind_window": {
+		"record_failure": true,
 		"in": [
 			{"name": "hwnd", "type": "uint64_t"}
 		]
@@ -759,6 +763,7 @@
 	},
 
 	"weave_submit": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"}
 		],
@@ -809,6 +814,7 @@
 	},
 
 	"weave_get_output": {
+		"record_failure": true,
 		"out": [
 			{"name": "have_output", "type": "bool"},
 			{"name": "width", "type": "uint32_t"},
@@ -825,6 +831,7 @@
 	},
 
 	"weave_submit_dmabuf": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"},
 			{"name": "dmabuf", "type": "struct ipc_arg_weave_dmabuf"}
@@ -846,6 +853,7 @@
 	},
 
 	"weave_submit_sync": {
+		"record_failure": true,
 		"in": [
 			{"name": "args", "type": "struct ipc_arg_weave_submit"},
 			{"name": "want_release_fence", "type": "uint32_t"}
@@ -1321,10 +1329,21 @@
 	"stereo_camera_get_calibration": {
 		"in": [
 			{"name": "camera_id", "type": "uint64_t"},
-			{"name": "output", "type": "uint32_t"}
+			{"name": "output", "type": "uint32_t"},
+			{"name": "eye_width", "type": "uint32_t"},
+			{"name": "eye_height", "type": "uint32_t"}
 		],
 		"out": [
 			{"name": "calib", "type": "struct xrt_stereo_camera_calibration"}
+		]
+	},
+
+	"stereo_camera_get_refinement": {
+		"in": [
+			{"name": "camera_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "refinement", "type": "struct xrt_stereo_camera_refinement"}
 		]
 	},
 
@@ -1379,7 +1398,8 @@
 		"out": [
 			{"name": "ready", "type": "bool"},
 			{"name": "frame", "type": "struct xrt_stereo_camera_frame_info"},
-			{"name": "app", "type": "struct xrt_app_share_frame_info"}
+			{"name": "app", "type": "struct xrt_app_share_frame_info"},
+			{"name": "capture", "type": "struct xrt_stereo_camera_capture_result"}
 		]
 	},
 
@@ -1416,6 +1436,97 @@
 		"out": [
 			{"name": "value", "type": "uint32_t"}
 		]
+	},
+
+	"stereo_camera_get_modes": {
+		"in": [
+			{"name": "camera_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "modes", "type": "struct xrt_stereo_camera_mode_list"}
+		]
+	},
+
+	"stereo_camera_get_control_caps": {
+		"in": [
+			{"name": "camera_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "caps", "type": "struct xrt_stereo_camera_control_caps"}
+		]
+	},
+
+	"stereo_camera_set_controls": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "controls", "type": "struct xrt_stereo_camera_controls"}
+		]
+	},
+
+	"stereo_camera_release_controls": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"}
+		]
+	},
+
+	"stereo_camera_request_still": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "req", "type": "struct xrt_stereo_camera_still_request"}
+		],
+		"out": [
+			{"name": "request_id", "type": "uint64_t"}
+		]
+	},
+
+	"stereo_camera_acquire_still": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "request_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "info", "type": "struct xrt_stereo_camera_still_info"}
+		],
+		"out_handles": {"type": "xrt_shmem_handle_t"}
+	},
+
+	"stereo_camera_release_still": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "request_id", "type": "uint64_t"}
+		]
+	},
+
+	"stereo_camera_acquire_gpu": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "ready", "type": "bool"},
+			{"name": "frame", "type": "struct xrt_stereo_camera_frame_info"},
+			{"name": "gpu", "type": "struct xrt_stereo_camera_gpu_frame_info"},
+			{"name": "capture", "type": "struct xrt_stereo_camera_capture_result"}
+		],
+		"out_handles": {"type": "xrt_graphics_buffer_handle_t", "name": "buffers"}
+	},
+
+	"stereo_camera_acquire_gpu_fences": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "frame_index", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "fence_mask", "type": "uint32_t"}
+		],
+		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "fences"}
+	},
+
+	"stereo_camera_release_gpu": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"},
+			{"name": "frame_index", "type": "uint64_t"}
+		],
+		"in_handles": {"type": "xrt_graphics_sync_handle_t", "name": "fences"}
 	},
 
 	"compositor_segments_enable": {
@@ -1764,6 +1875,15 @@
 			{"name": "snapped_x", "type": "int32_t"},
 			{"name": "snapped_y", "type": "int32_t"},
 			{"name": "never", "type": "bool"}
+		]
+	},
+
+	"system_get_recent_failure": {
+		"in": [
+			{"name": "index", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "row", "type": "struct xrt_status_failure"}
 		]
 	}
 }

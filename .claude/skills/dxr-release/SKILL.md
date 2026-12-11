@@ -34,7 +34,7 @@ Spec: [`docs/specs/runtime/versions-json-autobump.md`](../../docs/specs/runtime/
 ```
 /dxr-release <component> <version-spec>
 
-  <component>     shell | leia-plugin (leia) | leia-conversion | ultraleap | mcp | browser | gauss (demo-gaussiansplat) | modelviewer (demo-modelviewer) | mediaplayer (demo-mediaplayer) | avatar (demo-avatar) | earthview (demo-earthview) | unity
+  <component>     shell | leia-plugin (leia) | leia-conversion | open-conversion | ultraleap | open-tracking | mcp | browser | gauss (demo-gaussiansplat) | modelviewer (demo-modelviewer) | mediaplayer (demo-mediaplayer) | avatar (demo-avatar) | earthview (demo-earthview) | unity
   <version-spec>  vX.Y.Z  |  patch  |  minor  |  major        (browser too, from v1.0.0 — see "Browser is special")
 ```
 
@@ -60,7 +60,9 @@ from cwd — that's the old cwd-detecting behavior this skill replaced.
 | `browser` | `DisplayXR/displayxr-browser-pvt` | `browser` | `publish-browser-releases.yml` | `displayxr-browser` (public, keeps its name) |
 | `leia-plugin` / `leia` | `DisplayXR/displayxr-leia-plugin` | `leia_plugin` | `build-windows.yml` | same repo |
 | `leia-conversion` | `DisplayXR/displayxr-leia-conversion` | `leia_conversion` | `release.yml` | same repo |
+| `open-conversion` | `DisplayXR/displayxr-conversion-open` | `conversion_open` | `release.yml` | same repo |
 | `ultraleap` | `DisplayXR/displayxr-ultraleap` | `ultraleap` | `release.yml` | same repo |
+| `open-tracking` | `DisplayXR/displayxr-tracking-open` | `tracking_open` | `release.yml` | same repo |
 | `mcp` | `DisplayXR/displayxr-mcp` | `mcp_tools` | `build.yml` | same repo |
 | `gauss` / `demo-gaussiansplat` | `DisplayXR/displayxr-demo-gaussiansplat` | `gauss_demo` | `build-windows.yml` | same repo |
 | `modelviewer` / `demo-modelviewer` | `DisplayXR/displayxr-demo-modelviewer` | `modelviewer_demo` | `build-windows.yml` | same repo |
@@ -70,10 +72,13 @@ from cwd — that's the old cwd-detecting behavior this skill replaced.
 | `unity` | `DisplayXR/displayxr-unity` | *(none — not pinned)* | `build-native.yml` | same repo |
 
 **`leia-conversion` has been released** (v0.1.0, 2026-11-23): `leia_conversion` is an
-ordinary pinned field and Phase 4 reports `BUMPED` for it. **`ultraleap` has no release
-yet.** The first two points below apply to `ultraleap` until it has one; the third holds
-for both providers on every release:
-- **`versions.json` has no `ultraleap` field.** That is deliberate: a pin naming a tag that
+ordinary pinned field and Phase 4 reports `BUMPED` for it. **So has `ultraleap`** (v0.1.0,
+2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **So has
+`open-tracking`** (v0.2.0, its first release to carry the Windows installer and to dispatch
+a bump; v0.1.x carried the macOS `.pkg` only): `tracking_open` is an ordinary pinned field.
+No component awaits a first release today. For the next one, the first two points below apply
+until its first dispatching release; the third holds for every provider on every release:
+- **`versions.json` has no field for it.** That is deliberate: a pin naming a tag that
   does not exist breaks `setup-displayxr` and `displayxr-installer`'s coverage check. The
   first release's `versions-bump` dispatch **adds** the field
   (`scripts/apply_versions_bump.py`, `FIRST_RELEASE_FIELDS`), so Phase 4 reports `ADDED`,
@@ -86,19 +91,53 @@ for both providers on every release:
   `$IntentionallyUnbundled` (`scripts/check_bundle_coverage.ps1`). Otherwise the mirrored
   `versions.json` fails that repo's `build-bundle.yml` on the new key.
 - **The bump is ABI-gated, and a mismatch is a red run with no issue opened**: the
-  conversion ABI for `leia-conversion`, the input ABI for `ultraleap`
-  (`check_plugin_abi.py --component`). For `ultraleap` the run also warns when the
+  conversion ABI for `leia-conversion`, the input ABI for `ultraleap`, and BOTH the
+  viewer-tracking and the input ABI for `open-tracking` (one binary, two registered roles;
+  read from its vendored `include/xrt/` at the tag) (`check_plugin_abi.py --component`). For `ultraleap` the run also warns when the
   provider's runtime pin is not the runtime `versions.json` pins: that build installs only
   on the runtime it was built at (ADR-063).
 
-`ultraleap` builds on a self-hosted runner that has the Ultraleap SDK, and its repo gates
-the dispatch on the repository variable `DXR_VERSIONS_BUMP=true`. `ultraleap` is not known
-to the signing provider yet, so Phase 3.5 has nothing to dispatch for it (`INST=""`): an
-unsigned provider release is **not listed in the component catalog** (every listed asset
-is signed), so teach the signing provider the component before expecting it there.
+`ultraleap` builds only where the Ultraleap SDK header (`LeapC.h`) is, which today is the
+signing provider's runner, and its repo gates the dispatch on the repository variable `DXR_VERSIONS_BUMP=true`. Phase 3.5 dispatches the
+signing provider's `ultraleap` recipe like any installer component; a provider without that
+recipe fails the run and the release ships unsigned, and an unsigned provider release is
+**not listed in the component catalog** (every listed asset is signed). Its installer name
+carries a build number (`DisplayXRUltraleapSetup-<ver>.<n>.exe`: CI stamps the run number,
+the signing provider stamps 0, the catalog generator picks the highest), so Step 3.5.3
+matches it by pattern and the CI asset is replaced by delete + upload, not `--clobber`.
+Today that is the **only** installer on the release: `release.yml`'s unsigned `windows` job
+needs a self-hosted `ultraleap-sdk` runner that does not exist, so it is skipped (repository
+variable `ULTRALEAP_SDK_RUNNER`) and the release is created with the catalog manifest only;
+Step 3.5.3 then finds no CI asset to delete and uploads the signed `<ver>.0` installer.
+`open-tracking` (one DLL registered as `TrackingProviders\open-tracking` and
+`InputProviders\open-tracking-hands`; opt-in because it opens a camera) gates its dispatch
+on the repository variable `DXR_VERSIONS_BUMP=true` like `ultraleap` (set since v0.2.0,
+which added the `tracking_open` field). Its
+macOS `.pkg` is signed and notarized by its own `release.yml`. Its Windows installer is
+signed through Phase 3.5 like `open-conversion`: signing component `open-tracking`,
+installer `DisplayXROpenTrackingSetup-<version>.exe` (the provider's recipe rebuilds it from
+the tag and takes the converted models from the `release-models` artifact of that tag's
+`release.yml` run, so wait for that run before Phase 3.5). **The recipe is pending its first
+test run**: if the signing run fails or returns no such `.exe`, the release ships the unsigned
+CI asset, which the component catalog does not list (every listed asset is signed).
 `leia-conversion` is signed through Phase 3.5 like any installer component once the signing
 provider's `leia-conversion` recipe is merged; a provider without it returns no
 `DisplayXRLeiaConversionSetup-<version>.exe` and the release ships unsigned.
+
+**`open-conversion`** (the open-model conversion provider every install gets by default) is
+an ordinary installer component: its `release.yml` attaches an unsigned
+`DisplayXROpenConversionSetup-<version>.exe` plus a Linux tarball, and Phase 3.5 replaces the
+`.exe` with the signing provider's `open-conversion` build (provider DLL, uninstaller and
+installer signed; the bundled ONNX Runtime, DirectML and OpenVINO DLLs keep their vendors'
+signatures). The Linux tarball stays as CI built it. Two things differ from `leia-conversion`:
+- **Its `release.yml` may not dispatch the `versions-bump` itself.** v0.2.0 to v0.2.2 had no
+  dispatch job (that is why `conversion_open` lagged at v0.2.0); one is added by a
+  `displayxr-conversion-open` PR. Phase 4 checks the tag's run for a
+  `dispatch-versions-bump` job and, when there is none, dispatches the bump by hand
+  (`gh workflow run versions-bump.yml -R DisplayXR/displayxr-runtime -f field=conversion_open
+  -f tag=<tag> -f source_repo=DisplayXR/displayxr-conversion-open`).
+- **The bump is not ABI-gated** (`versions-bump.yml` gates only `leia_plugin`,
+  `leia_conversion` and `ultraleap`), so a green run means the pin moved.
 
 **Browser is special** — it is the second private→public split after the shell
 (source, patch series, build lanes and the Android keystore live in the PRIVATE
@@ -257,7 +296,9 @@ case "$COMPONENT" in
   browser)                       REPO=DisplayXR/displayxr-browser-pvt;        FIELD=browser;     WORKFLOW=publish-browser-releases.yml; REL_REPO=DisplayXR/displayxr-browser ;;
   leia|leia-plugin)              REPO=DisplayXR/displayxr-leia-plugin;        FIELD=leia_plugin; WORKFLOW=build-windows.yml;           REL_REPO=DisplayXR/displayxr-leia-plugin ;;
   leia-conversion)               REPO=DisplayXR/displayxr-leia-conversion;    FIELD=leia_conversion; WORKFLOW=release.yml;             REL_REPO=DisplayXR/displayxr-leia-conversion ;;
+  open-conversion)               REPO=DisplayXR/displayxr-conversion-open;    FIELD=conversion_open; WORKFLOW=release.yml;             REL_REPO=DisplayXR/displayxr-conversion-open ;;
   ultraleap)                     REPO=DisplayXR/displayxr-ultraleap;          FIELD=ultraleap;   WORKFLOW=release.yml;                 REL_REPO=DisplayXR/displayxr-ultraleap ;;
+  open-tracking)                 REPO=DisplayXR/displayxr-tracking-open;      FIELD=tracking_open; WORKFLOW=release.yml;               REL_REPO=DisplayXR/displayxr-tracking-open ;;
   mcp)                           REPO=DisplayXR/displayxr-mcp;                FIELD=mcp_tools;   WORKFLOW=build.yml;                   REL_REPO=DisplayXR/displayxr-mcp ;;
   gauss|demo-gaussiansplat)      REPO=DisplayXR/displayxr-demo-gaussiansplat; FIELD=gauss_demo; WORKFLOW=build-windows.yml;           REL_REPO=DisplayXR/displayxr-demo-gaussiansplat ;;
   modelviewer|demo-modelviewer)  REPO=DisplayXR/displayxr-demo-modelviewer;   FIELD=modelviewer_demo; WORKFLOW=build-windows.yml;      REL_REPO=DisplayXR/displayxr-demo-modelviewer ;;
@@ -267,7 +308,7 @@ case "$COMPONENT" in
   unity)                         REPO=DisplayXR/displayxr-unity;              FIELD="";               WORKFLOW=build-native.yml;      REL_REPO=DisplayXR/displayxr-unity ;;
   runtime)                       echo "Use /release (in-repo) for the runtime."; exit 1 ;;
   installer)                     echo "Use /installer-release for the bundle.";  exit 1 ;;
-  *)                             echo "Unknown component '$COMPONENT'. One of: shell, leia-plugin, leia-conversion, ultraleap, mcp, browser, gauss, modelviewer, mediaplayer, avatar, earthview, unity."; exit 1 ;;
+  *)                             echo "Unknown component '$COMPONENT'. One of: shell, leia-plugin, leia-conversion, open-conversion, ultraleap, open-tracking, mcp, browser, gauss, modelviewer, mediaplayer, avatar, earthview, unity."; exit 1 ;;
 esac
 # FIELD="" (unity) → no versions.json entry; skip the Phase 4 versions-bump watch.
 # Tag shape is `vX.Y.Z` for EVERY component, browser included (browser-pvt#120 retired
@@ -813,12 +854,14 @@ fi
 ```
 
 ### Step 3.5.2: Normalize the component name for the workflow
-The workflow expects canonical names (`runtime|leia-plugin|leia-conversion|mcp|gauss|modelviewer|mediaplayer|avatar|earthview`).
+The workflow expects canonical names (`runtime|leia-plugin|leia-conversion|open-conversion|open-tracking|mcp|gauss|modelviewer|mediaplayer|avatar|earthview`).
 Map the skill's aliases:
 ```bash
 case "$COMPONENT" in
   leia|leia-plugin)              COMP=leia-plugin ;;
   leia-conversion)               COMP=leia-conversion ;;
+  open-conversion)               COMP=open-conversion ;;
+  open-tracking)                 COMP=open-tracking ;;   # recipe pending its first test run
   gauss|demo-gaussiansplat)      COMP=gauss ;;
   modelviewer|demo-modelviewer)  COMP=modelviewer ;;
   avatar|demo-avatar)            COMP=avatar ;;
@@ -837,6 +880,9 @@ esac
 case "$COMP" in
   leia-plugin) INST=DisplayXRLeiaSRSetup ;;
   leia-conversion) INST=DisplayXRLeiaConversionSetup ;;
+  open-conversion) INST=DisplayXROpenConversionSetup ;;
+  open-tracking) INST=DisplayXROpenTrackingSetup ;;
+  ultraleap)   INST=DisplayXRUltraleapSetup ;;
   mcp)         INST=DisplayXRMCPSetup ;;
   gauss)       INST=DisplayXRGaussianSplatSetup ;;
   modelviewer) INST=DisplayXRModelViewerSetup ;;
@@ -872,6 +918,12 @@ if [ "$SIGNED" = yes ]; then
   # EXACTLY $WANT_EXE (no other .exe) and the bare version inside it.
   GOT_EXES=$(cd _signed 2>/dev/null && for f in *.exe; do [ -f "$f" ] && echo "$f"; done)
   SIGNED_EXE=""
+  # ultraleap is the one component whose installer name carries a build number
+  # (`<Name>-<ver>.<n>.exe`); accept exactly one such file and use its real name.
+  if [ "$COMP" = ultraleap ] && [ "$(echo "$GOT_EXES" | wc -l | tr -d ' ')" = 1 ] &&
+     echo "$GOT_EXES" | grep -Eq "^${INST}-${VER//./[.]}[.][0-9]+[.]exe\$"; then
+    WANT_EXE="$GOT_EXES"
+  fi
   if [ "$GOT_EXES" != "$WANT_EXE" ]; then
     echo "REFUSING: artifact of run $SIGN_RUN holds [${GOT_EXES//$'\n'/, }], expected exactly $WANT_EXE — another component's run? ship unsigned"; SIGNED=no
   elif ! exe_has_version "_signed/$WANT_EXE" "$VER"; then
@@ -1077,6 +1129,26 @@ fi
 Spec: `docs/specs/runtime/versions-json-autobump.md` §"The browser pin LAGS the newest
 release on purpose".
 
+**open-conversion — dispatch the bump by hand when its release run did not.** A
+`displayxr-conversion-open` tag whose `release.yml` has no `dispatch-versions-bump` job (every
+tag up to v0.2.2) sends nothing, so the pin would wait forever below. Look at the tag's run
+(`RUN_ID` from Phase 3) and, only when the job is absent, dispatch `versions-bump.yml` with the
+same three values the job would send. The hand dispatch is a `workflow_dispatch` event, so the
+run-id lookup below searches that event instead:
+```bash
+BUMP_EVENT=repository_dispatch
+if [ "$COMPONENT" = open-conversion ] && [ -z "$SKIP_BUMP" ]; then
+  HAS_DISPATCH=$(gh run view "$RUN_ID" -R "$REPO" --json jobs \
+                   --jq '[.jobs[].name | select(. == "dispatch-versions-bump")] | length')
+  if [ "$HAS_DISPATCH" = 0 ]; then
+    echo "open-conversion $NEW_TAG: release.yml has no dispatch-versions-bump job; dispatching the bump by hand"
+    gh workflow run versions-bump.yml -R DisplayXR/displayxr-runtime \
+      -f field=conversion_open -f tag="$NEW_TAG" -f source_repo="$REPO"
+    BUMP_EVENT=workflow_dispatch
+  fi
+fi
+```
+
 ```bash
 # Resolve the bump by its RESULT, not by "newest run": several components release
 # concurrently (2026-09-18: shell, modelviewer, avatar, earthview, mediaplayer bumped within
@@ -1096,7 +1168,7 @@ done
 # for the other dispatch shapes, so match BOTH exact quoted values, never a bare substring.
 BUMP_RUN=""
 for _id in $(gh run list -R DisplayXR/displayxr-runtime --workflow=versions-bump.yml \
-               --event=repository_dispatch --limit=12 --json databaseId --jq '.[].databaseId'); do
+               --event="${BUMP_EVENT:-repository_dispatch}" --limit=12 --json databaseId --jq '.[].databaseId'); do
   _log=$(gh run view "$_id" -R DisplayXR/displayxr-runtime --log 2>/dev/null)
   if grep -q -F "FIELD=\"${FIELD}\"" <<<"$_log" && grep -q -F "TAG=\"${NEW_TAG}\"" <<<"$_log"; then
     BUMP_RUN="$_id"; break
@@ -1105,7 +1177,7 @@ done
 # A run still in progress has no log yet: if nothing matched, wait and retry once, then
 # fall back to the bump COMMIT on runtime/main (`chore(versions): bump <field> → <tag>`)
 # as the evidence and say "run id unresolved" in the report — never `.[0]`.
-[ -n "$BUMP_RUN" ] || { sleep 30; for _id in $(gh run list -R DisplayXR/displayxr-runtime --workflow=versions-bump.yml --event=repository_dispatch --limit=12 --json databaseId --jq '.[].databaseId'); do _log=$(gh run view "$_id" -R DisplayXR/displayxr-runtime --log 2>/dev/null); if grep -q -F "FIELD=\"${FIELD}\"" <<<"$_log" && grep -q -F "TAG=\"${NEW_TAG}\"" <<<"$_log"; then BUMP_RUN="$_id"; break; fi; done; }
+[ -n "$BUMP_RUN" ] || { sleep 30; for _id in $(gh run list -R DisplayXR/displayxr-runtime --workflow=versions-bump.yml --event="${BUMP_EVENT:-repository_dispatch}" --limit=12 --json databaseId --jq '.[].databaseId'); do _log=$(gh run view "$_id" -R DisplayXR/displayxr-runtime --log 2>/dev/null); if grep -q -F "FIELD=\"${FIELD}\"" <<<"$_log" && grep -q -F "TAG=\"${NEW_TAG}\"" <<<"$_log"; then BUMP_RUN="$_id"; break; fi; done; }
 [ -n "$BUMP_RUN" ] || echo "bump run id unresolved for ${FIELD}=${NEW_TAG} — cite the bump commit on runtime/main instead"
 BUMP_CONC="unresolved"
 [ -n "$BUMP_RUN" ] && while :; do
