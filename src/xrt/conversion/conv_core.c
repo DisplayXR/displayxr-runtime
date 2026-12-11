@@ -803,6 +803,23 @@ prewarm_mask(const struct conv_core *core)
 	return core->cfg.prewarm_task_mask != 0 ? core->cfg.prewarm_task_mask : CONV_PREWARM_DEFAULT_MASK;
 }
 
+/*!
+ * PrewarmOn's trigger has fired (registry_mtx held): a provider added later, the
+ * rows a change brought back, and the candidate a terminal row falls through to
+ * follow it as the first prewarm did. FIRST_CREATE counts once the first create
+ * prewarmed (conv_stream.c), never before: no warm ahead of that create.
+ */
+static bool
+prewarm_armed_locked(const struct conv_core *core)
+{
+	switch (core->cfg.prewarm_on) {
+	case CONV_PREWARM_START: return true;
+	case CONV_PREWARM_INTEREST: return core->interest_seen;
+	case CONV_PREWARM_FIRST_CREATE: return core->first_create_seen;
+	default: return false;
+	}
+}
+
 int32_t
 conv_core_add_provider(struct conv_core *core, const struct conv_provider_desc *desc)
 {
@@ -852,8 +869,7 @@ conv_core_add_provider(struct conv_core *core, const struct conv_provider_desc *
 	}
 
 	os_mutex_lock(&core->registry_mtx);
-	if (core->cfg.prewarm_on == CONV_PREWARM_START ||
-	    (core->cfg.prewarm_on == CONV_PREWARM_INTEREST && core->interest_seen)) {
+	if (prewarm_armed_locked(core)) {
 		prewarm_locked(core, prewarm_mask(core));
 	}
 	os_mutex_unlock(&core->registry_mtx);
@@ -1705,6 +1721,22 @@ poll_failed_row_locked(struct conv_core *core, uint32_t ri, struct conv_host *ho
  * the row back to INSTALLED (dropping its retry timer) re-described through a
  * host still holding the old probe, and the provider stayed off for good.
  */
+//! This row's own warm is submitted and not completed yet (registry_mtx held).
+static bool
+warm_in_flight_locked(const struct conv_core *core, uint32_t provider, uint32_t cap_id)
+{
+	if (provider >= CONV_REGISTRY_MAX_PROVIDERS) {
+		return false;
+	}
+	const struct conv_host_slot *hs = &core->hosts[provider];
+	for (uint32_t i = 0; i < XRT_CONV_MAX_CAPABILITIES; i++) {
+		if (hs->warms[i].cap_id == cap_id) {
+			return hs->warms[i].busy;
+		}
+	}
+	return false;
+}
+
 static bool
 platform_recheck_due_locked(const struct conv_core *core, uint32_t p, const struct xrt_conv_state *st)
 {
@@ -1760,10 +1792,15 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 				struct conv_readiness_event ev = mk_ev(CONV_EV_MODEL_ABSENT, t);
 				ev.reason = CONV_REASON_POLICY;
 				apply_locked(core, i, &ev);
-			} else if (provider_failed(&st)) {
+			} else if (provider_failed(&st) &&
+			           !warm_in_flight_locked(core, row->provider, row->cap.cap_id)) {
 				// The warm's own completion normally reports this; a WARMING row
 				// whose warm is queued behind another (or lost) must not wait on
-				// a provider that already gave up.
+				// a provider that already gave up. While this row's own warm
+				// runs, the answer may be the failure it is retrying (a
+				// satellite's cache moves only when the host reports, the
+				// in-service provider's state only when the warm starts): that
+				// warm's completion reads the state afresh and reports it.
 				struct conv_readiness_event ev = mk_ev(CONV_EV_RUNTIME_FAILED, t);
 				ev.reason = provider_failed_reason(&st);
 				ev.retryable = st.retryable != 0;
@@ -1856,8 +1893,7 @@ ctrl_main(void *ptr)
 		if (core->prewarm_after_describe || core->prewarm_after_terminal) {
 			core->prewarm_after_describe = false;
 			core->prewarm_after_terminal = false;
-			if (core->cfg.prewarm_on == CONV_PREWARM_START ||
-			    (core->cfg.prewarm_on == CONV_PREWARM_INTEREST && core->interest_seen)) {
+			if (prewarm_armed_locked(core)) {
 				prewarm_locked(core, prewarm_mask(core));
 			}
 		}

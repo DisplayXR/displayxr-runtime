@@ -1832,6 +1832,38 @@ TEST_CASE("core: the prewarmed provider fails, so the next candidate is prewarme
 		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_UNAVAILABLE);
 		conv_core_destroy(&c);
 	}
+	SECTION("PrewarmOn first-create: nothing before the first create, the fallback after it")
+	{
+		// The first create (another task) prewarms views-mono; its first
+		// candidate fails with no stream of that task to rebind.
+		cfg.prewarm_on = CONV_PREWARM_FIRST_CREATE;
+		cfg.prewarm_task_mask = 1ull << XRT_CONV_TASK_VIEWS_MONO;
+		conv_fake_provider d;
+		conv_fake_init(&d, "prov-depth");
+		conv_fake_cap *dc =
+		    conv_fake_add_cap(&d, 4, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+		dc->warm_ms = 5;
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+		REQUIRE(add(c, d, 300) == 2);
+		sleep_ms(100);
+		CHECK(warms(l) == 0u);
+		CHECK(warms(o) == 0u);
+
+		auto sd = stream_desc(XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_OUT_DEPTH, 0);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(c, 1, &sd, nullptr, &cr) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_READY; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+		REQUIRE(conv_core_stream_destroy(c, cr.stream_id) == XRT_SUCCESS);
+		conv_core_destroy(&c);
+		conv_fake_fini(&d);
+	}
 	conv_fake_fini(&l);
 	conv_fake_fini(&o);
 }
@@ -3384,6 +3416,42 @@ TEST_CASE("core: a FAILED row is retried once its provider reads retryable again
 		// Armed once: the poll keeps seeing the same answer and changes nothing.
 		sleep_ms(300);
 		CHECK(row_deadline(core, 0, 1) == due);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a retried row's warm is not failed again by the failure it is retrying", "[conv_lanes]")
+{
+	// A satellite's cached state moves only when its host reports: right
+	// after a retry submits the warm, it still reads the FAILED being
+	// retried. The poll took that for the warm's answer, failed the row again
+	// and doubled its backoff, then ignored the warm's READY (the row was
+	// FAILED): recovery waited for the next timer, up to 10 minutes.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_LOAD;
+	c->retryable = 1;
+	c->warm_ms = 400; // 40 ticks reading the stale FAILED
+	c->warm_recovers = true;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		REQUIRE(row_deadline(core, 0, 1) != 0u);
+
+		// The retry (`conv warm`: the timer's path without its 15 s).
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING);
+		sleep_ms(200); // mid-warm: the provider still reads FAILED
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_WARMING);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.backoff_ns == 0u);
+		CHECK(rd.retry_due_ns == 0u);
 	}
 	conv_fake_fini(&f);
 }
