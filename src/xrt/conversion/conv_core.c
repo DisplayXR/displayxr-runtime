@@ -1697,6 +1697,27 @@ poll_failed_row_locked(struct conv_core *core, uint32_t ri, struct conv_host *ho
 	apply_locked(core, ri, &ev);
 }
 
+/*!
+ * A cold row of a provider its platform made unusable (#2828: describe read
+ * PLATFORM_ABSENT / INCOMPATIBLE) whose capability reads ABSENT, retryable
+ * (registry_mtx held). Selection drops the provider, so nothing would warm the
+ * row, and only a warm re-checks the platform: a registry change that brought
+ * the row back to INSTALLED (dropping its retry timer) re-described through a
+ * host still holding the old probe, and the provider stayed off for good.
+ */
+static bool
+platform_recheck_due_locked(const struct conv_core *core, uint32_t p, const struct xrt_conv_state *st)
+{
+	if (p >= core->reg.provider_count || p >= CONV_REGISTRY_MAX_PROVIDERS) {
+		return false;
+	}
+	const struct conv_provider *pv = &core->reg.providers[p];
+	if (!pv->platform_unusable || pv->host_failed_reason != 0 || core->hosts[p].down || core->retrying[p]) {
+		return false;
+	}
+	return st->state == XRT_CONV_STATE_ABSENT && st->retryable != 0 && st->failure_reason != XRT_CONV_FAIL_POLICY;
+}
+
 static void
 poll_providers_locked(struct conv_core *core, uint64_t t)
 {
@@ -1781,6 +1802,17 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 			ev.reason = provider_failed_reason(&st);
 			ev.retryable = st.retryable != 0;
 			apply_locked(core, i, &ev);
+		} else if (s != XRT_CONV_STATE_READY && platform_recheck_due_locked(core, row->provider, &st)) {
+			// Cold, and nothing selects it: FAILED + the backoff timer, whose
+			// warm re-checks the platform (15 s, doubling to 10 min).
+			struct conv_readiness_event ev = mk_ev(CONV_EV_RUNTIME_FAILED, t);
+			ev.reason = st.failure_reason != 0 ? st.failure_reason : XRT_CONV_FAIL_MODEL;
+			ev.retryable = true;
+			apply_locked(core, i, &ev);
+			U_LOG_W("[conv] %s cap %u (%s): platform unavailable, the provider reads retryable: "
+			        "re-checking with a warm in %.0f s",
+			        core->reg.providers[row->provider].id, row->cap.cap_id, conv_task_name(row->cap.task),
+			        (double)row->rd.backoff_ns / 1e9);
 		}
 	}
 	// A changed generation means describe_cap would answer differently.

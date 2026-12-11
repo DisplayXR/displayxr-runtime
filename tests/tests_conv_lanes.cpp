@@ -3388,6 +3388,83 @@ TEST_CASE("core: a FAILED row is retried once its provider reads retryable again
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("core: a platform-absent provider's cold rows are re-checked while it reads retryable", "[conv_lanes]")
+{
+	// NeurD reinstalled under a running service: the respawned host probed
+	// mid-install (module not found: describe PLATFORM_ABSENT, every
+	// capability ABSENT(MODEL) retryable), then a registry change brought the
+	// FAILED rows back to INSTALLED, which drops their retry timer. Selection
+	// drops an unusable provider, so nothing warmed them, and only a warm
+	// re-checks the platform: the provider stayed off until a service restart.
+	struct PlatformGuard
+	{
+		PlatformGuard(uint32_t st)
+		{
+			conv_fake_platform_state = st;
+		}
+		~PlatformGuard()
+		{
+			conv_fake_platform_state = 0;
+		}
+	};
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_ABSENT;
+	c->failure_reason = XRT_CONV_FAIL_MODEL;
+	c->retryable = 1;
+
+	SECTION("platform absent, capability retryable: FAILED + the backoff timer")
+	{
+		PlatformGuard g(2); // PLATFORM_ABSENT
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		{
+			static conv_registry reg;
+			conv_core_copy_registry(core.c, &reg);
+			REQUIRE(reg.providers[0].platform_unusable);
+		}
+		// The describe found the module absent: ABSENT, lifted by a re-describe.
+		REQUIRE(row_state(core, 0, 1) == XRT_CONV_STATE_ABSENT);
+		// The registry change (the reinstall's own write): INSTALLED, and the
+		// re-describe through the same host still reads the platform absent.
+		conv_core_provider_changed(core.c, "prov-module");
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.state == XRT_CONV_STATE_FAILED);
+		CHECK(rd.reason == XRT_CONV_FAIL_MODEL);
+		CHECK(rd.retryable);
+		CHECK(rd.backoff_ns == CONV_BACKOFF_FIRST_NS);
+		// Armed once.
+		const uint64_t due = row_deadline(core, 0, 1);
+		sleep_ms(200);
+		CHECK(row_deadline(core, 0, 1) == due);
+	}
+	SECTION("platform absent, capability not retryable: left alone")
+	{
+		c->retryable = 0;
+		PlatformGuard g(2);
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		conv_core_provider_changed(core.c, "prov-module");
+		sleep_ms(300);
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_INSTALLED);
+		CHECK(row_deadline(core, 0, 1) == 0u);
+	}
+	SECTION("platform fine: a cold ABSENT row is a model to fetch at warm, never failed")
+	{
+		PlatformGuard g(0);
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		conv_core_provider_changed(core.c, "prov-module");
+		sleep_ms(300);
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_INSTALLED);
+		CHECK(row_deadline(core, 0, 1) == 0u);
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("stream: a discontinuity latest-wins skipped rides on the next result acquired", "[conv_lanes]")
 {
 	// #2054: the result right after a reset may be superseded before the

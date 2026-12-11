@@ -61,10 +61,12 @@ sleep_ms(uint32_t ms)
 
 /* [C] */
 
+uint32_t conv_fake_platform_state = 0;
+
 static bool
 fake_status(struct xrt_conv_provider_status *out)
 {
-	out->state = 0;
+	out->state = conv_fake_platform_state;
 	out->flags = 0;
 	return true;
 }

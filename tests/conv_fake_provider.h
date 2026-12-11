@@ -98,6 +98,13 @@ struct conv_fake_cap *
 conv_fake_add_cap(
     struct conv_fake_provider *f, uint32_t cap_id, uint32_t task, uint32_t lanes, uint32_t outputs, uint32_t flags);
 
+/*!
+ * Provider status every fake reports (get_provider_status takes no instance):
+ * 0 = UNKNOWN (default), 2 = PLATFORM_ABSENT, 5 = INCOMPATIBLE. Tests that set
+ * it reset it to 0.
+ */
+extern uint32_t conv_fake_platform_state;
+
 //! Script a state (bumps the generation when @p bump).
 void
 conv_fake_set_state(struct conv_fake_provider *f, uint32_t cap_id, uint32_t state, uint32_t reason, bool bump);
