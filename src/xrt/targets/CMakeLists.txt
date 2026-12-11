@@ -57,13 +57,26 @@ if(ANDROID AND XRT_MODULE_CLI)
 	add_subdirectory(diag-lib)
 endif()
 
+# dxr-get, the catalog's install engine (ADR-064): Windows, and Linux since
+# step 5. On Linux it needs libcurl's headers (libcurl4-openssl-dev); a build
+# host without them builds everything else and says so, and the packaging
+# scripts refuse to package without dxr-get. macOS has no engine yet.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+	find_package(CURL QUIET)
+	if(CURL_FOUND)
+		add_subdirectory(get)
+	else()
+		message(STATUS "dxr-get: libcurl development files not found (libcurl4-openssl-dev); not built")
+	endif()
+endif()
+
 # DisplayXR Windows components
 if(WIN32)
 	add_subdirectory(get)
 
 	# (The standalone DisplayXRSwitcher was retired in #378 — its
 	# ActiveRuntime-switching function moved into `displayxr-cli runtime
-	# activate` and the DisplayXR Dashboard, src/dashboard/.)
+	# activate` and the DXR Dashboard, src/dashboard/.)
 
 	# DisplayXR Shell (workspace controller) source has moved to
 	# DisplayXR/displayxr-shell-pvt and ships from there. The runtime

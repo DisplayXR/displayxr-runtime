@@ -162,7 +162,9 @@ Each rule must hold in both hostings.
 
 ### 2.6 Splat jobs: facts, suggestions, intent (ADR-057 S1)
 
-A splat result carries three kinds of information with three owners (ADR-057 §3). **Facts** — what the provider measured: the intrinsics of the grid it unprojected through, the coordinate convention, `metric` + `baseline_m` + the fit statistics or a refusal, near / far, splat and layer counts, the build stamp — are the provider's, never invented, absent = unknown. **Suggestions** — a focus point, a subject distance — are the provider's too, labelled with their source, and an author may discard them. **Intent** — the rig, the rest pose, the chosen focus (= pivot = convergence), the `dxr.*` factors — is the author's. **The runtime never writes or rewrites a content file's camera block**: it returns the blob and the facts as typed fields; the app or SDK that saves the content writes the block. Display-time behaviour (convergence and depth budget on *this* panel) stays runtime policy and reads the author's intent; it never changes the file.
+A splat result carries three kinds of information with three owners (ADR-057 §3). **Facts** — what the provider measured: the intrinsics of the grid it unprojected through, the coordinate convention, `metric` + `baseline_m` + the fit statistics or a refusal, near / far, splat and layer counts, the build stamp — are the provider's, never invented, absent = unknown. **Suggestions** — a focus point, a subject distance — are the provider's too, labelled with their source, and an author may discard them. **Intent** — the rig, the rest pose, the chosen focus (= pivot = convergence), the `dxr.*` factors — is the author's. **The runtime never writes or rewrites an authored camera block**: it returns the blob and the facts as typed fields; the app or SDK that saves the content writes the block. Display-time behaviour (convergence and depth budget on *this* panel) stays runtime policy and reads the author's intent; it never changes the file.
+
+**A provider may author the block in a container it produces (ADR-057 Amendment 2026-11-25).** A provider that encodes the splat container itself (a SOG) MAY write the camera block into it; it never has to. When it does, the block is camera block v2 in the shape the convenience writer below and `XR_DXR_lift` §5.2 document (`intrinsics` = the focal actually unprojected through, in the pixels of the image the provider was handed; `stereo.baseline_m` only when metric), its `focus` follows the nearest-substantial-clump rule (the `NEAREST_CLUMP` focus suggestion; no clump = no `focus` key), and it carries **no top-level `"source": "auto"`**, so every runtime path treats it as authored. The provider still returns every fact, and facts and block carry the same numbers. Provider-side spec: [`displayxr-conversion-open` `docs/sog-camera-block.md`](https://github.com/DisplayXR/displayxr-conversion-open/blob/main/docs/sog-camera-block.md). The runtime's side, by case: a **PLY + facts** result gets a block built by the runtime (the GAUSSIANS lift path, which asks for PLY); an **authored** block (a provider's or a person's) is never rewritten in the file — the convenience writer reports `kept-authored` — and the lift path returns it as authored, except that when the runtime downscaled the photo its `intrinsics` are re-expressed in the caller's pixels with exactly the scale the `facts` get, so the two agree (a view of the file, not the file; #2836); only an **`auto`** block is replaced. When both exist, the provider-authored block wins and the runtime never merges its own estimate into it; the runtime keeps authority over an `auto` block's suggestion.
 
 **`struct xrt_conv_splat_result`** (`xrt_conversion_plugin.h`, `XRT_CONVERSION_PLUGIN_HAS_SPLAT_RESULT`). A new **top-level** struct (`struct_size`, append-only, flat, no hidden padding, 568 bytes) reached through **`xrt_conv_job_out::splat_result`**, a pointer appended at the job result's tail. Why a chained struct and not more fields: `xrt_conv_splat_info` is embedded by value in `xrt_conv_job_out` and is therefore **frozen** (§2.2); growth goes into a new top-level struct, and a pointer at the tail of the top-level out-struct is the one place an older provider never writes (its `struct_size` check stops before it). The runtime zero-fills it, sets its `struct_size` and points to it for every `SPLATS_*` job (NULL otherwise); a provider writes through it only when `XRT_CONV_COVERS(out, struct xrt_conv_job_out, splat_result)` and it is non-NULL, and only within its `struct_size`.
 
@@ -345,7 +347,7 @@ The ABI allows one DLL to export both `xrtPluginNegotiate` and `xrtConversionPlu
 | 5 | `RmEndSession`. **Do not start the host, and do not start or stop the service** | — |
 | 6 | Release and close the mutex | With the mutex free, the supervisor respawns the host when there is demand (a bound task, a stream, a job or a prewarm), or when the row or manifest changes; the core re-describes, re-warms and re-opens every provider stream (one result flagged `discontinuity`). Tasks go `WARMING` → `READY` with no client action |
 
-Code: the mutex poll and spawn gate are `conv_host_proxy.c` + `conv_supervisor.c` (`conv_supervisor_set_maintenance`); the session-end window and the 3 s backstop are `conv_host_os_win.c` (POSIX: `SIGTERM`, `conv_host_os_posix.c`); the exit codes are `conv_host_wire.h`; the `WARMING(updating)` report is `conv_core.c` / `conv_readiness.c`; what the service does with a changed row is §3.8.1 (`service_conversion.c` `rescan` → `rebind_entry`).
+Code: the mutex poll and spawn gate are `conv_host_proxy.c` + `conv_supervisor.c` (`conv_supervisor_set_maintenance`; the per-spawn row check is `registration_allows_spawn` + `conv_supervisor_spawn_withheld`, answered by `service_conversion.c` `sat_registration_current`); the session-end window and the 3 s backstop are `conv_host_os_win.c` (POSIX: `SIGTERM`, `conv_host_os_posix.c`); the exit codes are `conv_host_wire.h`; the `WARMING(updating)` report is `conv_core.c` / `conv_readiness.c`; what the service does with a changed row is §3.8.1 (`service_conversion.c` `rescan` → `rebind_entry`).
 
 - **Exit codes** the supervisor reads are in §4.4. Codes 10–14 are terminal (`FAILED` with a matching reason) until the row changes or a retry; 20 is the update path above; anything unlisted is a crash.
 - **Uninstall** is the same sequence without a respawn: the row is gone, the running service stops listing the provider (§3.8.1), and its tasks fall through to the next candidate at the next create (§3.4). A live stream on the removed provider moves once, flagged `discontinuity` (§3.4 rule 5).
@@ -385,6 +387,7 @@ The service is not restarted by an install, an update or an uninstall, so it mus
 Rules that go with it:
 
 - **Maintenance mutex first.** While `Global\DisplayXR-ConvMaintenance-<id>` is held, a changed row for `<id>` is **not acted on at all**: nothing is rebound, added, removed or re-described, and the held row is left as it was. An installer mid-update may already have written `Binary` while the file is not there yet. The service checks the mutex about once a second and applies the change when it is released; an installer need not touch the registry again to trigger that. A row that did **not** change is never delayed by the mutex.
+- **The row is read again for every host spawn.** A satellite's supervisor polls the mutex itself, so it sees a release before the watch has re-read anything. Before it starts a host it asks the service for the provider's row once more (one registry read per host start); if the row is gone or its `Binary` / `Version` differ from the row the service holds, the spawn is taken back — no host is started on the binary that is leaving, and nothing is counted as an exit or a crash — the watch is woken, and the next spawn waits until the row was re-read: at once on the new binary after a rebind, never for a provider that is gone (until it is back).
 - **No mutex taken** (an older installer, a hand edit, POSIX): the change is acted on at the next watch wake (500 ms debounce on Windows). If the binary was not in place yet, the spawn fails, the tasks read `FAILED` until the next row change, and the write of `Version` — last, by contract — is that change.
 - **Provenance** (ADR-054 N4b) is never cached across a rebind. The service does not map a satellite provider's binary, so the trust decision is made where it always is: by the host process's load gate at the next spawn, and by the status reader from the `binary` the snapshot now reports. A rebound row therefore reads `signed` / `allowlisted` / `unverified` for the **new** file.
 - **Live sessions and streams.** A rebind closes at most the provider's own host. Streams keep their handles and their last result, read `WARMING(updating)`, and continue on the new host with one result flagged `discontinuity` — the same cost as the update sequence above, never a client error. A removal moves each live stream on that provider once to the next candidate (§3.4 rule 5).
@@ -591,11 +594,11 @@ Both hostings implement the same service-side **host interface** (describe, warm
   | 13 | no usable device on `--adapter-luid` | same |
   | 14 | refused to run elevated | same |
   | 15 | the inherited control channel is unusable | crash accounting |
-  | 16 | the provider's probe declined (`XRT_ERROR_PROBER_NOT_SUPPORTED`): an opt-in provider not enabled (sim-conversion without `ENABLE=1`), or nothing to serve here. Not an error: the host logs it at WARN | `FAILED` (`probe_declined`) until a configuration change |
+  | 16 | the provider's probe declined (`XRT_ERROR_PROBER_NOT_SUPPORTED`): an opt-in provider not enabled (sim-conversion without `ENABLE=1`), or nothing to serve here. Not an error: the host logs it at WARN | `FAILED` (`probe_declined`) until a configuration change. The service reports the provider's row as `load: PROBE_DECLINED` (hint `probe returned -17 ...`), the same word the headless CLI pass uses, until a host comes up or the row is rebound to another binary (§3.8.1); it stays through a retry |
   | 20 | closed for update (§3.8) | no backoff, no crash accounting; respawn only per §3.8 |
   | 30 | killed by the supervisor (call watchdog, hello timeout, heartbeat silence) | crash accounting |
   | other | crash; the host wrote a minidump | backoff, crash-loop cutoff |
-- **Logs:** `DisplayXR_conversion-host_<id>.<pid>_<ts>.log`; WARN+ lines are forwarded into the service log, prefixed `[conv:<id>]`.
+- **Logs:** `DisplayXR_conversion-host_<id>.<pid>_<ts>.log`; WARN+ lines are forwarded into the service log, prefixed `[conv:<id>]`. The host's **stdout and stderr** go to `DisplayXR_conversion-host_<id>.stderr.log` in the same per-user log directory (one file per provider, appended across host starts with one `=== … starting the conversion host …` line each, moved to `.stderr.log.1` at a start once past 1 MiB). That file is where a provider's own `fprintf(stderr, …)` lands, e.g. a backend falling back to the CPU, and anything printed before the host's logger starts or as it crashes. The service logs its path once, `[conv:<id>] the host's stdout / stderr go to …`; a file it cannot write never stops the host.
 - **Licence state (ADR-054 N5, §4.3a).** The provider runs in the host, so its licence state crosses the control channel: the host sends `LICENSE_STATE` (0x0008, the flat twin of `xrt_component_license_state`) once it has one to report and again on every change, plus `STATE_CHANGED` with cap 0 when the state crosses the blocking line, so the service re-describes and selection follows. A provider with nothing to report sends nothing: the channel is byte-for-byte what it was. The service hands an activation token to the provider with `ACTIVATE` (0x0116; the token is opaque to both ends and neither logs it), and the reply carries the provider's answer and its state after the call. Exit code 12 stays reserved: an unlicensed provider is a state, not an exit.
 
 ### 4.5 The legacy DP-lift adapter (`dp-lift`)
@@ -699,7 +702,7 @@ Schema 2 replaces the browser's `models.json` schema 1. The browser's store is d
 - **Signing.** A signed installer MUST NOT pre-fetch a non-commercial blob; the open-provider repo's CI asserts it.
 - **Blob identity.** `sha256` + `size` identify a blob; variants may share blobs.
 - **URL.** `<blobBaseUrl>/<sha256>.<format>`, unless the model gives its own `url` (§5.5).
-- **Locally built models (`local_build`).** A model whose bytes may not be redistributed can be produced on the user's box by a deterministic script instead (ADR-057 §5): the model carries `"local_build": { "script": "<repo-relative path>", … }` (other keys informational) and its files list the sha256 + size the script produces, like any blob. The store treats the bytes like any other blob (hash, stamp, the `AllowResearchOnly` gate on fetch and hand-out); only the outcome of a fetch that finds nothing changes: when the blob is not in the store and no source answered (no `url` / `blobBaseUrl`, or a mirror that does not have it), the result is **`build-locally`** (`CONV_STORE_BLOB_LOCAL_BUILD`), not `network`, and `conv models fetch` names the script. A `url` or `blobBaseUrl` that serves the bytes (a dev mirror) is still fetched normally. `model_request` for a missing locally built blob that nothing can serve (its URL is empty, or a `file://` path that does not exist — a pack with no `url` / `blobBaseUrl` resolves to its manifest's directory) **queues no download**: it returns false, logs `build-locally` with the script, and `model_resolve` reads `ABSENT` with `failure_reason = XRT_CONV_FAIL_MODEL` (missing; not `POLICY`, so a provider that names the model says it must be built rather than that a policy forbids it). This wins over `AllowDownloads` = 0; the `AllowResearchOnly` gate still answers first. It is not sticky: once the script has written and stamped the blob (it hashes the bytes first, which is the entry check) it reads `READY`; a blob written without a stamp is hashed and stamped by the next request. An http(s) mirror is a source and is fetched as usual.
+- **Locally built models (`local_build`).** A model whose bytes may not be redistributed can be produced on the user's box by a deterministic script instead (ADR-057 §5): the model carries `"local_build": { "script": "<repo-relative path>", … }` (other keys informational) and its files list the sha256 + size the script produces, like any blob. The store treats the bytes like any other blob (hash, stamp, the `AllowResearchOnly` gate on fetch and hand-out); only the outcome of a fetch that finds nothing changes: when the blob is not in the store and no source answered (no `url` / `blobBaseUrl`, or a mirror that does not have it), the result is **`build-locally`** (`CONV_STORE_BLOB_LOCAL_BUILD`), not `network`, and `conv models fetch` names the script. A `url` or `blobBaseUrl` that serves the bytes (a dev mirror) is still fetched normally. `model_request` for a missing locally built blob that nothing can serve (its URL is empty, or a `file://` path that does not exist — a pack with no `url` / `blobBaseUrl` resolves to its manifest's directory) **queues no download**: it returns false, logs `build-locally` with the script, and `model_resolve` reads `ABSENT` with `failure_reason = XRT_CONV_FAIL_MODEL` (missing; not `POLICY`, so a provider that names the model says it must be built rather than that a policy forbids it). This wins over `AllowDownloads` = 0; the `AllowResearchOnly` gate still answers first. It is not sticky: once the script has written and stamped the blob (it hashes the bytes first, which is the entry check) it reads `READY`; a blob written without a stamp is hashed and stamped by the next request. An http(s) mirror is a source and is fetched as usual. A model whose `local_build` also names a `tool` and `sources` can be built by the runtime itself, on the user's explicit request: §5.6.
 - **Validation.** `scripts/check_model_pack.py` (open-provider repo) checks the schema and the licence AND; `--verify-store` checks a store against its packs.
 
 ### 5.4 The store as built (P4, #2108)
@@ -845,6 +848,441 @@ Two optional model keys, so a pack can point at an upstream file (a vendor CDN, 
 - Research-only weights are still never bundled, mirrored or pre-fetched (§5.3); `url` exists so the
   user's own download can come from the official source.
 
+### 5.6 Locally built models: the builder contract (ADR-057 amendment 2026-11-27)
+
+A research-only model whose licence forbids us to publish its weights, or any file made from them,
+can still be installed from the Dashboard or the CLI: the user's machine downloads the **upstream
+checkpoint** from its official source at a pinned revision and converts it **on the machine** with
+a **signed builder** we ship. We host no weights and no derived file, ever. The first user is the
+SHARP pack (`dxr-open-sharp`, `displayxr-conversion-open`). §5.3's `local_build` rule still
+holds; this section adds what lets the runtime run the build itself instead of naming a script.
+
+#### 5.6.1 Pack schema: `local_build.tool` and `local_build.sources`
+
+A model is runtime-buildable when its `local_build` carries `recipe`, `variant`, `tool` and
+`sources`. A `local_build` without `tool` keeps today's behaviour (`build-locally`, script named).
+
+```jsonc
+"local_build": {
+  "script": "scripts/export_sharp.py",     // unchanged: the recipe's source, informational
+  "script_version": "1.0.0",               // unchanged: the recipe version these bytes come from
+  "deterministic": true,                   // required true for a buildable model
+  "recipe": "sharp-onnx",                  // build recipe id; models that share it can be built in one run
+  "variant": "int4",                       // the builder's --variant that produces THIS model's files
+  "tool": {
+    "id": "open-model-builder",            // registered id (§5.6.3) == catalog item registered_id
+    "catalog_id": "open-conversion-model-builder",   // the schema-2 catalog item (§5.6.6)
+    "min_version": "1.0.0",                // lowest builder version whose output equals this model's files
+    "signer": "first-party"                // Windows: one of DXR_FIRST_PARTY_SIGNERS (get_signers.h)
+  },
+  "sources": [{
+    "role": "checkpoint",                  // the builder's --source <role>=...
+    "url": "https://huggingface.co/apple/Sharp/resolve/<revision>/sharp_2572gikvuh.pt",
+    "revision": "50753d96c1f7ad0bae4184ddfb6aa98bca975f29",   // the url names it; informational
+    "sha256": "<64 hex>", "size": 2809738232,
+    "auth": null,                          // optional, §5.5 rules
+    "license": {
+      "id": "apple-amlr",                  // what --accept-license must equal
+      "name": "Apple Machine Learning Research Model licence",
+      "link": "https://huggingface.co/apple/Sharp/blob/<revision>/LICENSE",
+      "text": "dxr-open-sharp.apple-amlr.txt",   // beside the pack manifest, shipped with the provider
+      "text_sha256": "<64 hex>"            // of that file; what an acceptance record names
+    }
+  }],
+  "needs": { "ram_mb": 8192, "disk_mb": 10240, "os": ["windows>=10.0.19041", "linux", "macos"] }
+}
+```
+
+Rules:
+
+- **Output is the model's existing `variants[].files`** (sha256 + size). Nothing about a built blob
+  differs from a downloaded one: same `blobs/<sha256>`, same `.ok` stamp, same load check (§5.4).
+- **`sources[]`** are fetched by the store's own downloader (§5.4, §5.5: redirects, auth, size then
+  sha256 while streaming). A source is never a store blob and never kept: it lives in the build's
+  staging directory and is deleted with it. Every source carries a `license`; each distinct
+  `license.id` needs its own acceptance (§5.6.4).
+- **`license.text`** is a file shipped beside the pack (so it can be shown offline and pinned by
+  hash); the provider repo's CI checks it against `license.link` at the pinned revision. A text whose
+  sha256 is not `text_sha256` is refused: no row offers the build.
+- **`needs`** is the build's peak, not the model's run-time need (`variants[].min_ram_mb` keeps
+  that). `disk_mb` counts the sources, the builder's work files and the output, all on the store's
+  volume.
+- **A buildable model has no download path for its files**: no `url`, and its files are not under
+  any `blobBaseUrl` we publish. `check_model_pack.py` refuses a non-commercial model that has both
+  `local_build.tool` and a `url` / `blobBaseUrl` pointing at a host we run.
+- **Licence class is unchanged**: the model's `license.commercial` is false, so the capability stays
+  `RESEARCH_ONLY` and everything in §3.4 / §5.4 about `AllowResearchOnly` applies.
+- **The runtime refuses a half-described build** (the whole pack, like any other schema error):
+  a `local_build.tool` without `recipe`, `variant` and `sources`, or with `deterministic` not
+  `true`; a buildable model with its own `url`; a source without `role`, an https / http / file
+  `url`, `sha256` and `size`; a source licence without `id`, `text` and `text_sha256`; a
+  `license.text` that is not a bare file name (no directory part, never `..`); `tool.signer`
+  other than `first-party`; source `auth` without an https `url`. Ids (`recipe`, `variant`,
+  `role`, `license.id`, `tool.id`) are `[A-Za-z0-9._-]`. As built a pack holds at most 8
+  buildable models and a model at most 2 sources (`CONV_STORE_MAX_BUILDS`,
+  `CONV_STORE_MAX_SOURCES`, `conv_model_store.h`).
+
+#### 5.6.2 The builder's command line
+
+One executable per platform (`dxr-model-builder.exe`, `dxr-model-builder`). It holds every pinned
+dependency of every recipe it serves, so its output is byte-identical to the pack's hashes. It never
+runs as a server, never writes the store, the registry or the user's home directory.
+
+```
+dxr-model-builder describe --json
+dxr-model-builder build --recipe <id> --variant <v> [--variant <v> ...]
+                        --source <role>=<path | https-url> [...]
+                        --out <dir> --work <dir> --cancel-file <path>
+                        --accept-license <licence-id> [...] [--threads <n>]
+```
+
+- **`describe --json`** prints one object and exits 0: `{"v":1, "tool":"open-model-builder",
+  "version":"X.Y.Z", "recipes":[{"recipe","variants":[…], "sources":[{"role","sha256","size",
+  "license_id"}], "needs":{…}}]}`. The store compares `version` with `tool.min_version` and the
+  recipe's pins with the pack's `sources`; a disagreement is `build-tool-mismatch`.
+- **`--source`** takes a file (the runtime always passes a file it downloaded and verified) or an
+  `https` URL (standalone use; the builder downloads it into `--work`). Either way the builder
+  re-checks size and sha256 against **its own compiled-in pins** before reading a byte of it.
+- **`--accept-license`** must name every `license_id` of the recipe's sources, exactly. Missing or
+  different = exit 10, before any download or file read.
+- **Writes only into `--work` and `--out`**, both directories the store created inside the build's
+  staging directory (§5.6.3). The builder points every library cache (`TMP`, `TEMP`, `TMPDIR`, the
+  framework caches) into `--work`. Output files go flat into `--out`, named as it likes; the store
+  identifies them by hash, not by name. It deletes nothing outside `--work`.
+- **Progress** on **stdout**, one JSON object per line (UTF-8, `\n`), nothing else on stdout; human
+  text goes to stderr. Every line has `"v":1` and `"event"`. Unknown keys and events are ignored by
+  readers.
+
+  | `event` | keys | when |
+  |---|---|---|
+  | `start` | `tool`, `version`, `recipe`, `variants[]` | first line |
+  | `phase` | `phase` (`verify-source`, `download-source`, `prepare`, `export`, `convert`, `write`), `variant` (or null), `step`, `steps` | a phase begins |
+  | `progress` | `phase`, `done`, `total` (0 = unknown; bytes for downloads, units otherwise) | at most 4 per second |
+  | `output` | `variant`, `role`, `file` (relative to `--out`), `sha256`, `size` | a file is complete |
+  | `warning` | `message` | non-fatal |
+  | `error` | `code` (the exit-code name below), `message` | just before a non-zero exit |
+  | `done` | `ok` | last line |
+
+- **Exit codes** (the runtime maps each to a `conv models fetch` result, §5.6.3):
+
+  | code | name | meaning |
+  |---|---|---|
+  | 0 | `ok` | every requested variant written to `--out` |
+  | 1 | `internal` | anything not below |
+  | 2 | `usage` | bad arguments, unknown recipe or variant |
+  | 10 | `license` | `--accept-license` missing or not the recipe's licence id |
+  | 11 | `download` | a source URL could not be fetched (standalone use only) |
+  | 12 | `source-mismatch` | a source's size or sha256 is not the pinned one |
+  | 13 | `output-mismatch` | the builder's own check of its output against its pins failed |
+  | 14 | `memory` | out of memory (including a failed large allocation) |
+  | 15 | `disk` | out of disk space in `--work` or `--out` |
+  | 16 | `unsupported` | this machine cannot run the recipe (OS, CPU architecture or instruction set) |
+  | 17 | `cancelled` | the cancel file appeared, or SIGINT / SIGTERM / Ctrl+C / Ctrl+Break |
+
+- **Cancellation.** The builder checks `--cancel-file` at least once a second and exits 17 within
+  10 s of it appearing, leaving whatever it wrote in `--work` / `--out` (the store deletes the
+  staging directory).
+- **What the store gives the builder** (as built, `conv_model_build.c`): `argv` only, in this
+  order — `build --recipe <r>`, one `--variant` per requested model of the recipe, one
+  `--source <role>=<path>` per source (the file is `source/<role>`, already verified), `--out`,
+  `--work`, `--cancel-file <root>/staging/<nonce>/cancel`, then one `--accept-license` per
+  distinct source licence id. The working directory is `--work`; stdin is the null device;
+  **stderr is appended to a per-user log**, `<scratch root>/model-builder/<recipe>-<nonce>.log`
+  (the scratch root of #2194, `conv_host_paths.h`), which the fetch result names. The
+  environment is exactly: POSIX `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LANG` and `LC_ALL`
+  `C.UTF-8`, and `HOME`, `TMPDIR`, `TMP`, `TEMP` = `--work`; Windows `SystemRoot`,
+  `SystemDrive`, `windir`, `PATH=%SystemRoot%\System32;%SystemRoot%`,
+  `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`, and `TMP`, `TEMP`, `USERPROFILE`, `APPDATA`,
+  `LOCALAPPDATA`, `HOME` = `--work`. Nothing else is inherited: a builder that needs a variable
+  (a framework's cache path, a thread count) sets it itself, under `--work`.
+- **Reading stdout.** A line is at most 16 KiB; a longer one, and any line that is not a JSON
+  object with `"v":1` and an `event`, is dropped (logged, never forwarded). Only stdout bytes
+  reset the no-output watchdog; stderr does not. After the builder exits the store drains its
+  stdout for at most 2 s (a grandchild holding the pipe does not hold the build).
+
+#### 5.6.3 Store behaviour: `conv models fetch` for a buildable model
+
+`displayxr-cli conv models fetch <pack> --model <name> [--model <name> ...] [--accept-license <id>]
+[--events] [--json]` (the Dashboard's Build button runs exactly this). **Only this explicit action
+runs a build.** `model_request` in the service or a satellite never does: a missing buildable model
+still reads `ABSENT` with `XRT_CONV_FAIL_MODEL` and logs `build-locally` (§5.3), and an installer
+never builds (`--installer` refuses a buildable model, as it refuses every non-commercial one).
+
+**The running service hears about it.** `conv models fetch`, `cancel`, `remove`, `prune` (when it
+deleted a blob) and `license accept|withdraw` change what the store can hand out from the CLI's own
+process, so each ends with the conversion class re-select poke (DIAG
+`system_request_component_reselect`, the one a policy write sends, §3.4): the service rescans and
+retries every provider's `ABSENT` and `FAILED` rows (`conv_core_provider_changed`). A row that went
+terminal `ABSENT(model)` because its model had to be built therefore re-warms once the build lands,
+with no service restart (#2898). The poke is silent (`--json` / `--events` stay one document) and an
+unreachable service is not an error.
+
+`--model auto` (unless the pack has a model named `auto`) names the model this machine's provider
+would load: per task, the `model_id` of the pack's provider's capability row in the conversion
+status (`conv status`: the service's rows, else the headless describe), the selected row first, then
+selection order. The provider makes that choice (the open provider's `MODEL=auto`), never the CLI.
+The pick is printed (stderr under `--json` / `--events`, and as `model_auto` in the JSON) and the
+fetch proceeds as if it had been named; with no such row it exits 2 and says why. The "Accepting
+licence" notice for `--accept-license` is printed once per licence id per run, however many builds
+share the licence.
+
+In order, failing closed (the first failure is the result; nothing is written to the store):
+
+1. **Policy.** The model is non-commercial, so the `AllowResearchOnly` gate (§3.1, POSIX §3.5) or
+   the per-run `--allow-research-only` must be on: else `policy`. Under HKLM `Policy\Lock` with HKLM
+   `AllowResearchOnly` = 0, nothing can turn it on and the result is `policy-locked`.
+2. **Licence.** Every source licence needs this user's acceptance record (§5.6.4) whose
+   `text_sha256` equals the pack's, or `--accept-license <id>` on this command, which writes the
+   record first (the CLI prints the licence name, link and the local text path when it does).
+   Else `build-license`. Before either, the text file beside the pack must hash to
+   `text_sha256`, else `build-license-text` (the user cannot accept a text nobody can show
+   them). A model whose files are all already stamped in the store then reads `ok` and nothing
+   is built (the acceptance still had to be this user's).
+3. **Builder.** Found by `tool.id`:
+   - Windows: `HKLM\Software\DisplayXR\ModelBuilders\<id>` (64-bit view), values `Binary`
+     (absolute), `Version`, `DisplayName`, `UninstallString`, written by the builder's signed
+     installer, `Version` last.
+   - POSIX: `<id>.json` (`{"id","version","binary"}`) in `/usr/share/displayxr/model-builders/`
+     (the `.deb`) or `/Library/Application Support/DisplayXR/ModelBuilders/` (the macOS `.pkg`).
+   - Dev boxes only: `DXR_MODEL_BUILDER_<ID>=<path>`, honoured only with
+     `DXR_ALLOW_DEV_PLUGIN_PATHS` on a non-elevated process. `<ID>` is `tool.id` upper-cased
+     with `-` and `.` as `_` (`DXR_MODEL_BUILDER_OPEN_MODEL_BUILDER`). When honoured it wins
+     over a registration; it has no `Version`, so `build-tool-old` is not checked and
+     `describe --json` decides (`build-tool-mismatch`).
+   - The POSIX manifest must be root-owned, up to `/`, and not group- or world-writable (the
+     platform-trusted owner chain of plugin-discovery §4.3); one that is not is ignored, so the
+     result is `build-tool-missing`.
+
+   Absent = `build-tool-missing` (the result names `tool.catalog_id`). `Version` below
+   `tool.min_version` = `build-tool-old`.
+4. **Builder provenance**, through the shared classifier (`target_component_provenance_classify`,
+   plugin-discovery §4.3) with a stricter rule than the load gate, on every platform and whatever
+   `Trust\Enforce` says, because the store runs this binary:
+   - Windows: `signed` **and** the leaf CN is one of `DXR_FIRST_PARTY_SIGNERS`; or `allowlisted`.
+   - Linux / macOS: `platform-trusted` (root-owned file under a root-owned path, not group- or
+     world-writable); or `allowlisted` (`/etc/displayxr/trust/allowlist`).
+   - `dev-override` only for a builder found through `DXR_MODEL_BUILDER_<ID>`; a registered
+     row's unsigned binary is not admitted by the dev switch. Anything else is
+     `build-tool-untrusted`, with the verdict's reason. A Windows binary validly signed by
+     anyone else is refused even if it is also allowlisted (the classifier stops at `signed`).
+     `describe --json` must then agree with the pack (`build-tool-mismatch`): it runs before
+     anything is staged, in the per-user scratch dir, with the same minimal environment, and
+     must exit 0 within 60 s.
+5. **Resources.** Free space on the store's volume ≥ `needs.disk_mb`, and the machine's physical
+   memory ≥ `needs.ram_mb`, and the OS in `needs.os`: else `build-disk`, `build-memory`,
+   `build-unsupported`, before any download. For models built in one run the need is the
+   largest of theirs. `needs.os` entries are `windows`, `macos` or `linux`, optionally
+   `>=<dotted version>` (Windows: `RtlGetVersion` major.minor.build; macOS:
+   `kern.osproductversion`; Linux: the kernel release); no entry = any OS.
+6. **Staging.** `<root>/staging/<nonce>/{source,work,out}`, created by this user on the store's
+   volume (so ingest is a rename). One build per `recipe` at a time per store: a second fetch
+   waits on a lock file `<root>/staging/<recipe>.lock` held by a live process, or reports `busy`
+   with `--events` (a terminal fetch waits). The lock file is created exclusively and holds
+   `<pid> <nonce> <pack>/<model> ...`; a lock whose process is gone is stale and taken over.
+   Stale staging directories (no live lock, older than 24 h, written by this user — on Windows
+   an elevated writer's default owner, `BUILTIN\Administrators`, counts as this user) are
+   deleted by the next build and by `conv models prune`. A failure to create the staging
+   directory, the lock or the store is `io`.
+7. **Sources.** Downloaded into `source/` by the store's downloader (progress as a `phase` /
+   `progress` pair with `phase: "download-source"`). Failure = `build-download` (retryable) or
+   `bad-download` (size / hash).
+8. **Run.** The builder is started directly (no shell; argv array; working directory `work/`; a
+   minimal environment, §5.6.2), in a Windows job object with kill-on-close / its own POSIX process group,
+   with every requested model's `variant` that shares the `recipe` (one source download serves
+   them). `--events` forwards each builder line to stdout unchanged. A builder that prints nothing
+   for 10 minutes is killed (`build-stalled`). Exit code → result: 10 `build-license`, 11
+   `build-download`, 12 `build-source-mismatch`, 13 / output mismatch `build-output-mismatch`, 14
+   `build-memory`, 15 `build-disk`, 16 `build-unsupported`, 17 `build-cancelled`, anything else
+   `build-failed`.
+9. **Ingest.** The store ignores the builder's `output` lines for trust: it hashes every regular
+   file in `out/`, matches `(sha256, size)` against the requested models' files, and moves each
+   match into `blobs/<sha256>` under the entry rule of §5.3 (this hash is the entry check; then
+   rename, `.ok` stamp last; `data` role before `model` role). A requested model with any file
+   unmatched is `build-output-mismatch` and none of its files is stamped; other models of the run
+   that matched are kept. Unmatched files are deleted. Then the staging directory is deleted, the
+   pack is recorded under `packs/`, and the result is `built`.
+
+**Cancel.** `displayxr-cli conv models cancel <pack> --model <name>` creates the running build's
+cancel file (`<root>/staging/<nonce>/cancel`, found through the live lock that names
+`<pack>/<model>`; exit 1 when no live build has it); the builder exits 17; the store kills the
+process tree after a further 10 s and deletes the staging directory. The store polls the same
+file during the source download (a cancelled download is `build-cancelled` too). Ctrl+C,
+Ctrl+Break, SIGINT, SIGTERM or SIGHUP to the fetch process write the cancel file and take the
+same path. A fetch process that is killed outright takes the builder with it through the
+Windows job object and, on Linux, `PR_SET_PDEATHSIG`; **macOS has no parent-death signal**, so
+there a builder whose fetch process was `SIGKILL`ed runs to its own end (its output is never
+ingested, and its staging directory is cleaned as stale).
+
+**Remove.** `displayxr-cli conv models remove <pack> --model <name>` deletes that model's blobs that
+no other model of a registered pack references. It does not touch `AllowResearchOnly` or the
+licence record.
+
+**JSON.** With `--json` the per-model entry of `fetch` keeps `name`, `result`, `hint` and adds
+`build`: `{ "tool", "tool_version", "provenance", "staging", "log", "exit_code" }` for a model
+that ran a build (`exit_code` -1: killed, or never started). With `--events` the stdout stream is
+NDJSON: forwarded builder lines, the store's own `phase` / `progress` lines with
+`phase: "download-source"` and one `phase: "ingest"` line before the store hashes `out/`, and a
+final `{"v":1,"event":"result", …}` carrying that JSON object; human text goes to stderr. The
+exit code is 0 when every model is `built` or `ok`, 2 otherwise, 1 for a usage error, like the
+other `conv models` verbs.
+
+**Results beyond the steps above:** `ok` (already in the store), `unknown-model` (the pack has
+no such model), `not-buildable` (its `local_build` names no tool), `skipped-buildable`
+(`--installer`), `busy` (step 6), `io` (step 6, or recording an acceptance failed). A fetch
+that does not name a buildable model with `--model` (a whole-pack fetch, `--prefetch`) never
+builds it: it reads `build-locally` with the `conv models fetch <pack> --model <name>` hint.
+`<pack>` is a manifest path or URL, or the id of a registered pack.
+
+**Hand-out.** Unchanged (§5.4) plus one rule: a model whose `local_build.sources` carry a licence is
+handed out to a process only when that process's user has an acceptance record for every such
+licence with the pack's `text_sha256`. Without one, `model_resolve` reads `ABSENT` with
+`XRT_CONV_FAIL_POLICY` and `model_request`'s log names the licence. As built the store asks a
+callback (`conv_model_store_config::licence_accepted`); both hosts install the per-user record
+reader through `target_conv_store_configure`, and a store with no callback hands no such model
+out (fail closed). This matters on Windows, where one store
+serves every user of the PC: another user's build is not this user's acceptance.
+
+#### 5.6.4 Licence acceptance and the `AllowResearchOnly` decision
+
+**Acceptance is per user, per licence id, per text hash.** It is never written by an installer and
+has no machine tier.
+
+| Platform | Where | Value |
+|---|---|---|
+| Windows | `HKCU\Software\DisplayXR\ConversionProviders\LicenceAccepted`, value `<licence-id>` (REG_SZ) | `"<text_sha256> <unix-seconds>"` |
+| Linux, macOS | file `conversion-licence-<licence-id>` in the per-user dir of §3.5, beside `conversion-allow-research-only` | `<text_sha256> <unix-seconds>\n` |
+
+A new licence text (another `text_sha256`) needs a new acceptance. `conv models license
+accept|withdraw|status <licence-id> [--pack <pack>] [--json]` reads and writes it; withdrawing makes every model under that
+licence `ABSENT(POLICY)` for this user at the next resolve (blobs stay until `remove`). `accept`
+finds the licence in the registered packs (and `--pack`), verifies its text and records that
+text's hash (`unknown-licence`, `ambiguous` when two packs pin different texts under one id,
+`build-license-text`); `status` reads `accepted`, `outdated` (a record for another text) or
+`not-accepted`. `LicenceAccepted` is a reserved subkey of `ConversionProviders` (never a
+provider id, §3.1).
+
+**Decision: the gate stays `AllowResearchOnly`, unchanged and global per user; there is no
+per-model allow.** The Dashboard's single accept step writes the acceptance record **and** turns on
+the per-user `AllowResearchOnly` (HKCU, or the §3.5 file), and its tick says so in words. Why:
+
+- Selection filters **capabilities** by licence class (§3.4 step 2), and the provider picks the
+  model inside its capability (`MODEL=auto`). A per-model allow could not open selection without a
+  new ABI field naming the model a capability will load; with the gate shut the capability is never
+  selected, whatever the store would hand out.
+- One gate keeps one code path that every reader already honours (selection, the store's fetch and
+  hand-out, `conv run`, `conv list`'s `policy.allow_research_only`) and one setting the user can
+  find and switch off.
+- What the per-model allow would have added, consent to *this* licence, is carried by the
+  acceptance record, which the store checks at hand-out (§5.6.3).
+
+The CLI does not turn the gate on by itself: `conv models fetch` asks for it (`policy`, with the
+`conv research on` hint), because a terminal user may want the per-run `--allow-research-only`
+only. Removing the model does not turn the gate off; the Dashboard's Settings toggle does.
+
+#### 5.6.5 Dashboard
+
+One row per buildable model in the **2D-to-3D models** section (`ModelPacks`, `Components.cs`), from
+`conv models list --json` (which gains, per model, `installed`, `size` (bytes of its first
+variant's files), `local_build` {`recipe`, `variant`, `tool` {`id`, `catalog_id`,
+`min_version`}, `tool_installed`, `tool_version`, `tool_current`, `needs` {`ram_mb`, `disk_mb`,
+`os`[]}, `download_size`, `sources`[{`role`, `size`, `url`, `license` {`id`, `name`, `link`,
+`text` (absolute path), `text_sha256`, `text_verified`, `accepted`, `accepted_at`}}]} and
+`license_accepted`; and at the root `research` {`allow_research_only`, `locked_off`} and
+`machine` {`phys_mb`, `free_mb`, `os`, `os_version`}, the store volume's free space).
+
+- **Badge:** `Research preview (non-commercial)`. Title: the model name; a line "Built on this PC
+  from the official file. DisplayXR does not host this model." and "Model and licence: <source
+  licence `name`>" with `license.link` as a link. (The pack names no licence owner as a field,
+  so the row quotes the licence's own name rather than deriving an owner from it.)
+- **Facts:** Download (sum of `sources[].size`), Space needed while building (`needs.disk_mb`),
+  Memory needed to build (`needs.ram_mb`), Size when installed (sum of the model's files), Licence
+  (`name`).
+- **Licence:** the full text from `license.text`, shown in the row (scrollable), after its sha256 is
+  checked; a mismatch hides the Build action and says "The licence text could not be verified."
+- **Tick** (never pre-ticked; shown unticked every time unless this user has a record for this text
+  hash, in which case it reads "Licence accepted on <date>" with a Withdraw link): *"I have read
+  this licence. I will use this model for non-commercial research only, and I allow DisplayXR to use
+  research-only models on this account."*
+- **Actions:** no builder installed → **Get the builder** (installs `tool.catalog_id` through the
+  catalog, §5.6.6); a builder below `tool.min_version` → **Update the builder**; else **Build**
+  (enabled only when ticked, the machine meets `needs`, and the gate can be turned on); while
+  running, **Cancel**; when installed, **Remove**. With the tick, Build runs `conv research on`
+  and then `conv models fetch <pack> --model <name> --accept-license <id> --events`; the tick is
+  shown again whenever this user's record for this text **or** the gate is missing (a new text,
+  or the gate turned off in Settings since). The builder's catalog row sits in the same section
+  with the badge; with no such section it is listed with the apps.
+- **Progress:** from `--events`: "Downloading the official file: X of Y MB", then "Converting on
+  this PC: step n of m (<phase>)", then "Checking and storing". Percent from `done / total` when
+  `total` > 0, else an indeterminate bar.
+- **Machine check before Build:** physical memory below `needs.ram_mb` → disabled, "This PC has X GB
+  of memory; building needs Y GB."; free space below `needs.disk_mb` on the store's drive →
+  disabled, "Building needs Y GB free on <drive>; X GB is free."; `policy-locked` → hidden,
+  "Your administrator has turned off research-only models."
+- **Failure messages** (by result):
+
+  | result | message |
+  |---|---|
+  | `build-license` | "The licence was not accepted. Tick the box to build." |
+  | `build-download`, `bad-download` | "The official file could not be downloaded. Check the connection and try again." |
+  | `build-source-mismatch` | "The downloaded file is not the expected one, so nothing was built." |
+  | `build-output-mismatch` | "The built model did not match the expected files, so it was not installed. Update the builder and try again." |
+  | `build-memory` | "This PC ran out of memory while building. Close other apps and try again." |
+  | `build-disk` | "Not enough free space on <drive>. Free Y GB and try again." |
+  | `build-unsupported` | "This PC cannot build this model." |
+  | `build-cancelled` | "Cancelled. Nothing was installed." |
+  | `build-tool-missing`, `build-tool-old` | "Get the builder first." / "Update the builder first." (with the catalog action) |
+  | `build-tool-untrusted`, `build-tool-mismatch` | "The installed builder could not be verified. Reinstall it from the Catalog." |
+  | `build-stalled`, `build-failed` | "The build stopped unexpectedly. Try again; the log is in <path>." |
+  | `build-license-text` | "The licence text could not be verified." |
+  | `policy`, `policy-locked` | "Turn on research-only models to build this." / "Your administrator has turned off research-only models." |
+  | `busy` | "Another build of this model is running on this PC. Try again when it has finished." |
+  | `io`, anything else | "The model could not be stored. Try again; the log is in <path>." |
+
+#### 5.6.6 Catalog and installers
+
+- **The builder is a catalog item, never a model.** Schema-2 item (component-catalog.md § Item) with
+  a new class **`model_builder`** (an older client skips it, as it skips any unknown class), id
+  `open-conversion-model-builder`, `registered_id` `open-model-builder` (the `ModelBuilders\<id>`
+  row / POSIX manifest of §5.6.3), publisher DisplayXR, `license` `{ "class": "open", "spdx":
+  "BSL-1.0" }` (the builder's own code) and a new item key **`research: true`**, which a client
+  shows as the badge `Research preview (non-commercial)` and which forbids `recommended` and
+  `detect` on the item. So it is **never pre-ticked** and `install --default` never installs it.
+- **Assets:** signed like every asset (Authenticode by a first-party signer on Windows; a `.deb` /
+  `.pkg` installing into the platform-trusted paths of §5.6.3 on Linux / macOS, `provenance.mode`
+  `platform-trusted`). The installer writes the builder and its row; it downloads nothing, builds
+  nothing and never writes `AllowResearchOnly` or an acceptance record.
+- **No model weights, sources or derived files are ever a catalog asset or inside one.** The
+  catalog generator's `verify` refuses an asset whose sha256 equals any registered pack file or
+  `sources[]` sha256, and the builder's CI asserts that no file in its installer does. As built
+  the generator has no registry of packs: they are passed to it, `gen_catalog.py generate|verify
+  --pack <manifest|dir>` (repeatable), and the check covers every item asset and every external
+  prerequisite's asset.
+- The runtime bundle and `versions.json`: the builder is **not** in the default bundle. Its
+  `versions.json` field is `model_builder`, pinning its own tag line `model-builder-vX.Y.Z` in
+  `displayxr-conversion-open` (versions-json-autobump.md, "The `model_builder` field"); it is
+  offered from the catalog, not by `setup-displayxr`.
+
+#### 5.6.7 Platforms
+
+- **`AllowResearchOnly`** is read in `target_conv_policy_read`
+  (`src/xrt/targets/common/target_conv_status.c`): on Windows from HKCU / HKLM `ConversionProviders`
+  via `conv_select_resolve_research_only` (HKCU over HKLM unless `Policy\Lock`); on Linux and macOS
+  from the per-user file `conversion-allow-research-only` (`read_research_file`, §3.5, since #2759);
+  on Android not at all (always off). The POSIX setting therefore already exists and this contract
+  uses it unchanged; the acceptance record (§5.6.4) sits beside it in the same per-user dir and the
+  service's per-user dir poll covers both. (The `displayxr-conversion-open` README paragraph saying
+  the runtime reads it only from the Windows registry predates #2759.)
+- **Android:** out of scope; no builder, no buildable rows.
+
+#### 5.6.8 Out of scope
+
+- Hosting, mirroring or caching converted weights, or the upstream checkpoint, anywhere we run (no
+  release asset, no CDN, no `blobBaseUrl`, no remote endpoint fed from a built file).
+- Putting a buildable model in a default pack, the installer's pre-fetch set, or any default
+  install; building at install time.
+- Partner / OEM material: no vendor-specific builders, no OEM pre-builds or pre-acceptance, no
+  partner bundle that includes the builder or an acceptance.
+
 ---
 
 ## 6. Reference provider and stage
@@ -973,6 +1411,7 @@ Verbs (ADR-053); `lift caps|probe` stay as aliases.
 | `conv credential set\|delete\|status <name>` | the OS credential store | stores a provider's token (`set` reads one line from stdin; `status` never prints it). On macOS an item a DisplayXR binary made is readable by DisplayXR binaries without a prompt; one made with the `security` tool is not (its partition list names Apple's tools), and reads as `denied` — never a prompt, never a hang |
 | `conv jobs` / `conv cancel <id>` | DIAG | |
 | `conv models list\|verify\|prune\|fetch\|init` | local + registry | model store (§5.4) |
+| `conv models fetch <pack> --model <name> [--accept-license <id>] [--allow-research-only] [--events] [--json]`, `conv models cancel\|remove <pack> --model <name>`, `conv models license accept\|withdraw\|status <licence-id> [--pack <pack>]` for a locally built model | local + registry + the builder | runs the signed builder, ingests its output by hash, records the licence acceptance (§5.6) |
 
 The CLI never loads a second model instance. When a service is reachable it asks it; otherwise it loads providers headless and calls `describe_cap` / `get_state` only, **never `warm`** (today's `probe_lift_caps_d3d11`, `cli_query.c:270-347`, which instantiates the module on WARP and waits up to 8 s, is retired). MCP `convert_file` and `get_conversion_status` are CLI-backed (ADR-051 D4).
 

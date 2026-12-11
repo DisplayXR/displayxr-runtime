@@ -125,6 +125,11 @@
                     }
                 }
             },
+            "record_failure": {
+                "type": "boolean",
+                "title": "Record a failed result",
+                "description": "Server dispatch hands a non-success result to ipc_server_note_call_failure: the status snapshot's recent_failures ring and the client's last_error."
+            },
             "in": {
                 "title": "Input parameters",
                 "$ref": "#/definitions/param_list"

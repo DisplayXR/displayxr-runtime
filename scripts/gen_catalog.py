@@ -11,8 +11,9 @@ https://updates.displayxr.org/catalog/v1/stable.json (+ .sig) by
     gen_catalog.py generate --out DIR [--no-sign] [--versions versions.json]
                             [--download-dir DIR] [--verifier powershell|none]
                             [--previous URL|FILE] [--out-v2 DIR2]
-    gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig]
+    gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig] [--assets DIR]
     gen_catalog.py validate-detect displayxr-detect.json
+    gen_catalog.py pending  DIR/stable.json [--v2 DIR2/stable.json]
 
 Display plug-ins (kind "display_plugin") describe themselves (#2737): each release
 may attach a `displayxr-detect.json` (schema 1: id, label, registry_version,
@@ -26,6 +27,12 @@ three schema-1 components are derived from the schema-1 catalog of the same run,
 which is written unchanged; the components in V2_ONLY_COMPONENTS (providers that
 schema 1 cannot describe: an external prerequisite, a maximum runtime) are added
 from their own releases. Nothing publishes it yet.
+
+Linux assets (ADR-064 step 5): a component with a `linux` row (the model builder's .deb)
+gets a `linux-x86_64` asset only when its release also carries `<asset>.sig` and that
+detached Ed25519 signature verifies under a key in SIGNERS_LINUX (linux_block). The
+signature is made by the signing provider (scripts/sign_asset.py is the reference
+signer); a release it has not signed yet stays Windows-only in the catalog.
 
 Signing key: env DXR_CATALOG_ED25519_KEY = base64 of the 32-byte Ed25519 seed.
 The matching public key is hardcoded below (PUBLIC_KEYS) and compiled into dxr-get.
@@ -49,12 +56,28 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 ORG = "DisplayXR"
 API = "https://api.github.com"
 
 # Authenticode signer CNs a listed asset may carry. dxr-get compiles in the same set.
 SIGNERS_WINDOWS = ["Leia, Inc."]
+
+# ADR-064 step 5: the Ed25519 keys delegated to the first-party publisher for Linux
+# assets, as the catalog lists them (`publishers.displayxr.signers.linux-x86_64`):
+# {"kind": "ed25519", "key_id": <first 8 hex of sha256(raw key)>, "public_key": <base64
+# of the 32 raw bytes>}. ONE key signs every first-party Linux asset; it is held by the
+# signing provider (docs/specs/runtime/release-signing.md, "Linux: detached
+# signatures"), never by a publishing repo, and is never the catalog key. A list, so two
+# keys can be valid at once during a rotation. With an empty list no Linux asset can
+# verify, so none is listed and every item keeps its Windows asset. Schema 2 IS
+# published (DXR_PUBLISH_CATALOG_V2), so what this list lets through goes live on merge.
+# ab667d39: the production key, created 2026-12-05; its private half is the signing
+# provider's secret DXR_LINUX_ASSET_ED25519_KEY and exists nowhere else.
+SIGNERS_LINUX = [
+    {"kind": "ed25519", "key_id": "ab667d39", "public_key": "34UmxadUQEDyxb4Xf4AkcaHESzk7gU3qgs6+BpxlqFw="},
+]
 
 # Ed25519 public keys trusted for the catalog, base64 of the 32 raw bytes.
 # Key id = first 8 hex of sha256(raw pubkey). Rotation: ADD a key here and in
@@ -105,7 +128,9 @@ COMPONENTS = [
 #   asset_re       regex over the release's asset names, for an asset whose name
 #                  carries more than the version ({v} is the escaped version)
 #   floor          where the component declares its minimum runtime, read at the
-#                  released tag: {"file", "cmake_set": <variable>}, or
+#                  released tag: {"file", "cmake_set": <variable>},
+#                  {"file", "nsis_define": <name>} = its installer's own
+#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION), or
 #                  {"consumer_floor": <repo>} = that repo's `declared_floor` in
 #                  downstream-pins.json (the literal the drift audit checks)
 #   floor_required the component's own installer refuses an older runtime, so
@@ -113,6 +138,16 @@ COMPONENTS = [
 #   source_repo    where `floor` is read, when the releases live in another repo
 #   runtime_exact  where the provider pins the ONE runtime it was built at, read
 #                  at the released tag: the item then carries runtime.min == max
+#   runtime_range  where the provider publishes the range it VERIFIED its build on
+#                  (a JSON file with runtime_range {build, min, verified_max}),
+#                  read from the provider's default branch so a raised
+#                  verified_max lists without a new provider release; used only
+#                  when that file describes this release and was built at the
+#                  runtime_exact pin, else runtime.min == max as above
+#   tag_prefix     the release tag is <tag_prefix>vX.Y.Z, not vX.Y.Z: a component
+#                  with its own version line in a repo that also tags something
+#                  else (the model builder in displayxr-conversion-open); the
+#                  versions.json pin carries the same prefix
 # Nothing here is a version: every number is read from the release.
 V2_ONLY_COMPONENTS = [
     {
@@ -141,6 +176,28 @@ V2_ONLY_COMPONENTS = [
         "args": ["/S"],
         "registry_version": "HKLM\\Software\\DisplayXR\\Plugins\\Ultraleap\\Version",
         "runtime_exact": {"file": "CMakeLists.txt", "cmake_set": "DXR_RUNTIME_GIT_TAG"},
+        "runtime_range": {"file": "catalog/ultraleap-hands.json"},
+    },
+    {
+        # The open camera tracking provider: one installer, one DLL, two
+        # registered roles (V2_ITEMS: `registered_id` + `also_provides`).
+        "name": "tracking_open",
+        "pin": "tracking_open",
+        "repo": "displayxr-tracking-open",
+        "asset": "DisplayXROpenTrackingSetup-{v}.exe",
+        # /S only: like the other providers, an unattended install restarts the
+        # service so the new provider is probed (the installer's /NOSTART is for
+        # a caller that restarts the service itself).
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Plugins\\OpenTracking\\Version",
+        # A floor, not an exact range. Its hands role fills raw struct xrt_device
+        # from vendored headers, the ADR-063 concern that gives the Ultraleap item
+        # runtime.min == max; here the downstream-pins.json `layout` track asks
+        # for a rebuild when those headers change, and no maximum is predicted
+        # (the spec: `max` is for a known break). The variable does not exist at
+        # any release yet: until one sets it the item is listed with no floor
+        # (warned, not guessed).
+        "floor": {"file": "CMakeLists.txt", "cmake_set": "DXR_TRACKING_MIN_RUNTIME_VERSION"},
     },
     {
         # The DisplayXR Shell: one registered workspace controller, a component
@@ -158,7 +215,87 @@ V2_ONLY_COMPONENTS = [
         "floor": {"consumer_floor": "displayxr-shell-pvt"},
         "floor_required": True,
     },
+    {
+        # The model builder (conversion-provider-discovery.md §5.6): a research
+        # item (V2_ITEMS), never recommended. Its own version line in the open
+        # conversion provider's repo: tags are model-builder-vX.Y.Z. Since
+        # model-builder-v1.2.0 the release also carries the Linux package
+        # (`linux` below). Its linux-x86_64 asset is listed only when the same
+        # release carries `<deb>.sig` and it verifies under a key in
+        # SIGNERS_LINUX (linux_block); a release without one keeps its Windows
+        # asset alone and the run says why.
+        "name": "model_builder",
+        "pin": "model_builder",
+        "repo": "displayxr-conversion-open",
+        "tag_prefix": "model-builder-",
+        "asset": "DisplayXRModelBuilderSetup-{v}.exe",
+        "linux": {"asset": "displayxr-model-builder_{v}_amd64.deb", "package": "displayxr-model-builder"},
+        "args": ["/S"],
+        # Its installer writes the ModelBuilders row's Version value last, so
+        # the value's presence is the installed marker (§5.6.3).
+        "registry_version": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version",
+    },
+    # The five first-party demo apps (class `app`, like the browser). Each
+    # installer writes HKLM\Software\DisplayXR\Demos\<X> "Version" (the
+    # installed marker; the bundle and setup-displayxr read the same key) and
+    # an Add/Remove Programs key DisplayXR<X> whose UninstallString honours /S
+    # (V2_ITEMS `uninstall`). Listed so the Dashboard, `displayxr-cli catalog`
+    # and the meta-installer can fetch a demo on demand instead of embedding it
+    # (Avatar and EarthView are unticked in the bundle and downloaded when
+    # ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
+    # enforces; the media player's installer declares none, so none is listed.
+    {
+        "name": "gauss_demo",
+        "pin": "gauss_demo",
+        "repo": "displayxr-demo-gaussiansplat",
+        "asset": "DisplayXRGaussianSplatSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\GaussianSplat\\Version",
+        "floor": {"file": "installer/DisplayXRGaussianSplatInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "modelviewer_demo",
+        "pin": "modelviewer_demo",
+        "repo": "displayxr-demo-modelviewer",
+        "asset": "DisplayXRModelViewerSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\ModelViewer\\Version",
+        "floor": {"file": "installer/DisplayXRModelViewerInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "mediaplayer_demo",
+        "pin": "mediaplayer_demo",
+        "repo": "displayxr-demo-mediaplayer",
+        # The free player only: the repo also tags pro-vX.Y.Z (Media Player Pro),
+        # a separate product with its own installer and registry row.
+        "asset": "DisplayXRMediaPlayerSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer\\Version",
+    },
+    {
+        "name": "avatar_demo",
+        "pin": "avatar_demo",
+        "repo": "displayxr-demo-avatar",
+        "asset": "DisplayXRAvatarSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\Avatar\\Version",
+        "floor": {"file": "installer/DisplayXRAvatarInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        "name": "earthview_demo",
+        "pin": "earthview_demo",
+        "repo": "displayxr-demo-earthview",
+        "asset": "DisplayXREarthViewSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
+        "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
 ]
+
+# Leia's official LeiaSR runtime downloads: a manifest (schema 1) naming one file per
+# platform. Anyone-with-the-link, no sign-in; no token is ever sent to it.
+LEIASR_MANIFEST_URL = ("https://leiainc.sharepoint.com/sites/Demo_Windows/_layouts/15/download.aspx"
+                       "?share=IQAGNOdyemUjR7Hf5NmaQFPcAeF1JGxRnG16YT7yojJdI5I")
 
 # Fixed P2 detector (contract §6): the SR platform reports a connected SR device.
 SR_REGISTRY_DETECT = {
@@ -406,13 +543,45 @@ RULE_KEYS = {
     "registry_key_exists": ("key",),
     "file_exists": ("path",),
     "service_exists": ("name",),
+    # A vendor-signed program dxr-get runs to ask the hardware (dxr-get.md § Detection).
+    # Generator-made only (resolve_probe), and only on a display plug-in item: a vendor
+    # detect manifest and an external prerequisite cannot carry one (validate_rule's
+    # allow_probe). Old engines skip a kind they do not know, so it is safe to add.
+    "probe": ("version", "timeout_s", "assets"),
 }
 RULE_KINDS = tuple(RULE_KEYS)
 # `high` is an unattended install. Only evidence that names THE product may claim it:
-# a product-specific edid / usb rule, or a device count a vendor's own platform
-# reports. Anything that is true on ordinary machines (a file, a service, a
-# registry key) could install a plug-in everywhere, so it is downgraded to `low`.
-HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min")
+# a product-specific edid / usb rule, a device count a vendor's own platform reports,
+# or the vendor's own signed probe finding its device. Anything that is true on
+# ordinary machines (a file, a service, a registry key) could install a plug-in
+# everywhere, so it is downgraded to `low`.
+HIGH_OK_KINDS = ("edid", "usb", "registry_dword_min", "probe")
+# The platform keys a probe rule's `assets` may carry, and each one's signature kind.
+# macos-arm64 is carried for the macOS bundle (no dxr-get runs on macOS); the
+# generator cannot check a Developer ID signature, the consumer must.
+PROBE_PLATFORMS = {
+    "windows-x64": "authenticode",
+    "windows-arm64": "authenticode",
+    "linux-x86_64": "ed25519",
+    "macos-arm64": "developer_id",
+}
+PROBE_TIMEOUT_MIN_S, PROBE_TIMEOUT_MAX_S = 1, 60  # dxr-get's DXR_PROBE_TIMEOUT_{MIN,MAX}_S
+PROBE_MAX_SIZE = 64 * 1024 * 1024  # dxr-get's DXR_PROBE_MAX_SIZE
+PROBE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# The conditions of an external prerequisite's `replace` rule (component-catalog.md §
+# Requires): when a copy that is ALREADY present is one the catalog replaces with its own
+# asset. They are not detect rules: each tests for an absence or an exact value, which as
+# evidence of a product would match ordinary machines, so validate_rule() does not know
+# them, a vendor detect manifest (schema 1) cannot carry them, and dxr-get reads them only
+# inside `replace`. `value` "" names a key's default value.
+REPLACE_KEYS = {
+    "registry_sz_equals": ("key", "value", "equals"),
+    "registry_sz_lacks": ("key", "value", "substring"),
+    "registry_value_absent": ("key", "value"),
+    "file_absent_in_registry_dir": ("key", "value", "file"),
+    "registry_sz_below": ("key", "value", "below"),
+}
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 FLOOR_RE = re.compile(r"^>=\s*(\d+\.\d+\.\d+)$")
 HKLM_RE = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)\\.+", re.I)
 
@@ -429,20 +598,61 @@ def _str(v):
     return isinstance(v, str) and v != ""
 
 
-def validate_rule(rule):
+def probe_asset_problems(platform, a):
+    """Problems of one platform asset of a `probe` rule, as strings."""
+    where = f"probe {platform}"
+    if not isinstance(a, dict):
+        return [f"{where}: asset is not an object"]
+    allowed = {"file", "size", "sha256", "urls", "signature"} | ({"archive"} if platform.startswith("macos-") else set())
+    out = []
+    if set(a) - allowed:
+        out.append(f"{where}: unknown key(s) {sorted(set(a) - allowed)}")
+    f = a.get("file")
+    if not (isinstance(f, str) and PROBE_FILE_RE.match(f)):
+        out.append(f"{where}: file must be a plain file name")
+    size = a.get("size")
+    if not (isinstance(size, int) and not isinstance(size, bool) and 0 < size <= PROBE_MAX_SIZE):
+        out.append(f"{where}: size must be an integer 1..{PROBE_MAX_SIZE}")
+    if not (isinstance(a.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", a["sha256"])):
+        out.append(f"{where}: sha256 must be 64 lowercase hex digits")
+    urls = a.get("urls")
+    if not (isinstance(urls, list) and urls and all(isinstance(u, str) and u.startswith("https://") for u in urls)):
+        out.append(f"{where}: urls must be a non-empty list of https URLs")
+    if "archive" in a and a["archive"] != "zip":
+        out.append(f"{where}: archive must be \"zip\"")
+    sig = a.get("signature")
+    want = PROBE_PLATFORMS[platform]
+    if not (isinstance(sig, dict) and sig.get("kind") == want):
+        return out + [f"{where}: signature must be of kind {want}"]
+    if want == "authenticode":
+        if set(sig) != {"kind", "signer"} or not _str(sig.get("signer")):
+            out.append(f"{where}: an authenticode signature is {{kind, signer}}")
+    elif want == "ed25519":
+        if set(sig) != {"kind", "key_id", "sig"} or not re.fullmatch(r"[0-9a-f]{8}", str(sig.get("key_id"))) \
+                or decode_detached_sig(str(sig.get("sig", ""))) is None:
+            out.append(f"{where}: an ed25519 signature is {{kind, key_id, sig}} (sig: base64 of 64 bytes)")
+    elif set(sig) - {"kind", "team_id"} or ("team_id" in sig and not re.fullmatch(r"[A-Z0-9]{10}", str(sig["team_id"]))):
+        out.append(f"{where}: a developer_id signature is {{kind[, team_id]}}")
+    return out
+
+
+def validate_rule(rule, allow_probe=False):
     """Return (clean_rule or None, [problems]).
 
     Unknown kinds are dropped (dxr-get ignores them anyway; this generator ships with
     the dxr-get that would read a new one), and so are keys a kind does not define.
     `high` survives only on HIGH_OK_KINDS, and on `edid` / `usb` only with a product
     id: a manufacturer- or vendor-only rule is downgraded to low, as dxr-get also
-    enforces. A clean rule comes back unchanged, so `clean == rule` means "already
-    clean"."""
+    enforces. A `probe` rule is accepted only with `allow_probe` (a display plug-in
+    item of the schema-2 catalog) and only when every part of it is well-formed. A
+    clean rule comes back unchanged, so `clean == rule` means "already clean"."""
     if not isinstance(rule, dict):
         return None, ["rule is not an object"]
     kind = rule.get("kind")
     if kind not in RULE_KINDS:
         return None, [f"unknown rule kind {kind!r} (dropped)"]
+    if kind == "probe" and not allow_probe:
+        return None, ["probe: only the generator adds a probe rule, and only to a display plug-in item (dropped)"]
     probs = []
     allowed = _COMMON_RULE_KEYS + RULE_KEYS[kind]
     extra = [k for k in rule if k not in allowed]
@@ -453,7 +663,7 @@ def validate_rule(rule):
     if conf == "high" and kind not in HIGH_OK_KINDS:
         probs.append(f"{kind}: high confidence is not allowed for this kind; downgraded to low")
         out["confidence"] = "low"
-    if kind in ("edid", "usb", "registry_dword_min") or conf is not None:
+    if kind in ("edid", "usb", "registry_dword_min", "probe") or conf is not None:
         if conf not in ("high", "low"):
             return None, [f"{kind}: confidence {conf!r} is not high|low"]
     if "note" in rule and not isinstance(rule["note"], str):
@@ -498,6 +708,22 @@ def validate_rule(rule):
     elif kind == "service_exists":
         if not _str(rule.get("name")):
             return None, [f"{kind}: name must be a non-empty string"]
+    elif kind == "probe":
+        if "version" in rule and not (isinstance(rule["version"], str) and VERSION_RE.match(rule["version"])):
+            return None, [f"{kind}: version must be X.Y.Z"]
+        if "timeout_s" in rule:
+            t = rule["timeout_s"]
+            if not (isinstance(t, int) and not isinstance(t, bool) and PROBE_TIMEOUT_MIN_S <= t <= PROBE_TIMEOUT_MAX_S):
+                return None, [f"{kind}: timeout_s must be an integer {PROBE_TIMEOUT_MIN_S}..{PROBE_TIMEOUT_MAX_S}"]
+        assets = rule.get("assets")
+        if not (isinstance(assets, dict) and assets):
+            return None, [f"{kind}: assets must be a non-empty object keyed by platform"]
+        unknown = [p for p in assets if p not in PROBE_PLATFORMS]
+        if unknown:
+            return None, [f"{kind}: unknown platform(s) {unknown}"]
+        ap = [x for p, a in assets.items() for x in probe_asset_problems(p, a)]
+        if ap:
+            return None, ap
     return out, probs
 
 
@@ -585,7 +811,7 @@ def fetch_detect_manifest(comp, tag):
 def windows_block(comp, version, verifier, download_dir, registry_version=None):
     repo = comp["repo"]
     asset_name = comp["asset"].format(v=version) if "asset" in comp else None
-    tag = "v" + version
+    tag = release_tag(comp, version)
     try:
         rel = api_json(f"/repos/{ORG}/{repo}/releases/tags/{tag}")
     except urllib.error.HTTPError as e:
@@ -649,6 +875,122 @@ def pick_asset(comp, version, assets):
     return best[1] if best else None
 
 
+# --------------------------------------------------------------------------- Linux assets (ADR-064 step 5)
+
+
+def ed25519_signer_problems(entry, where="signer"):
+    """A Linux signer entry: {kind: ed25519, key_id, public_key}. The key id is a label
+    for picking the entry; it must be the id of the public key, recomputed here."""
+    if not isinstance(entry, dict) or entry.get("kind") != "ed25519":
+        return [f"{where}: kind must be ed25519"]
+    if set(entry) - {"kind", "key_id", "public_key"}:
+        return [f"{where}: unknown key(s) {sorted(set(entry) - {'kind', 'key_id', 'public_key'})}"]
+    kid, pub = entry.get("key_id"), entry.get("public_key")
+    if not (isinstance(kid, str) and re.fullmatch(r"[0-9a-f]{8}", kid)):
+        return [f"{where}: key_id must be 8 lowercase hex digits"]
+    try:
+        raw = base64.b64decode(str(pub), validate=True)
+    except ValueError:
+        raw = b""
+    if len(raw) != 32:
+        return [f"{where}: public_key must be base64 of a 32-byte Ed25519 key"]
+    if key_id(raw) != kid:
+        return [f"{where}: key_id {kid} is not the id of its public key ({key_id(raw)})"]
+    return []
+
+
+def decode_detached_sig(text):
+    """The 64 bytes of a `.sig` body (one line of padded base64), or None."""
+    try:
+        sig = base64.b64decode(text.strip(), validate=True)
+    except (ValueError, TypeError):
+        return None
+    return sig if len(sig) == 64 else None
+
+
+def verify_detached(path, sig_text, signers):
+    """The key_id of the first signer in `signers` under which the file's detached
+    signature verifies, or None. Ed25519 over the file's exact bytes."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    sig = decode_detached_sig(sig_text)
+    if sig is None:
+        return None
+    with open(path, "rb") as f:
+        data = f.read()
+    for s in signers:
+        if ed25519_signer_problems(s):
+            continue  # never trust an entry whose key_id is not its key's
+        try:
+            Ed25519PublicKey.from_public_bytes(base64.b64decode(s["public_key"])).verify(sig, data)
+            return s["key_id"]
+        except InvalidSignature:
+            continue
+    return None
+
+
+def linux_block(comp, version, download_dir, signers=None):
+    """A component's Linux package as the catalog lists it, or None (the item then keeps
+    its Windows asset alone; the reason is printed, the run does not fail).
+
+    Listed only when the same release carries `<asset>.sig` (the provider's one-line
+    detached signature) and it verifies under a key in `signers` (SIGNERS_LINUX)."""
+    spec = comp["linux"]
+    name = spec["asset"].format(v=version)
+    signers = SIGNERS_LINUX if signers is None else signers
+    if not signers:
+        info(f"{comp['name']}: no Linux signing key is delegated yet (SIGNERS_LINUX is empty); "
+             f"{name} is not listed, the item keeps its Windows asset")
+        return None
+    tag = release_tag(comp, version)
+    try:
+        rel = api_json(f"/repos/{ORG}/{comp['repo']}/releases/tags/{tag}")
+    except urllib.error.HTTPError as e:
+        warn(f"{comp['name']}: release {comp['repo']}@{tag} not found (HTTP {e.code}); no Linux asset")
+        return None
+    assets = {a.get("name"): a for a in rel.get("assets", [])}
+    asset, sig_asset = assets.get(name), assets.get(name + ".sig")
+    if asset is None:
+        info(f"{comp['name']}: {comp['repo']}@{tag} has no {name}; no Linux asset")
+        return None
+    if sig_asset is None:
+        warn(f"{comp['name']}: {comp['repo']}@{tag} has no {name}.sig (not signed yet); Linux asset not "
+             "listed until the signing provider has signed it")
+        return None
+    dest = os.path.join(download_dir, name)
+    try:
+        if os.path.exists(dest) and os.path.getsize(dest) == asset["size"]:
+            size, sha = hash_file(dest)
+        else:
+            info(f"{comp['name']}: downloading {asset['browser_download_url']}")
+            size, sha = download(asset["browser_download_url"], dest)
+        sig_dest = dest + ".sig"
+        download(sig_asset["browser_download_url"], sig_dest)
+        with open(sig_dest, "r", encoding="ascii", errors="replace") as f:
+            sig_text = f.read(4096)
+    except (urllib.error.URLError, OSError) as e:
+        warn(f"{comp['name']}: download of {name} or its .sig failed ({e}); no Linux asset")
+        return None
+    if size != asset["size"] or (asset.get("digest") and asset["digest"] != "sha256:" + sha):
+        warn(f"{comp['name']}: {name} does not match its release's size/digest; no Linux asset")
+        return None
+    kid = verify_detached(dest, sig_text, signers)
+    if kid is None:
+        warn(f"{comp['name']}: {name}.sig does not verify under any key in SIGNERS_LINUX; Linux asset not listed")
+        return None
+    info(f"{comp['name']}: {name} {size} bytes sha256={sha} ed25519 key {kid}")
+    return {
+        "version": version,
+        "file": name,
+        "size": size,
+        "sha256": sha,
+        "key_id": kid,
+        "urls": [asset["browser_download_url"], f"{API}/repos/{ORG}/{comp['repo']}/releases/assets/{asset['id']}"],
+        "package": spec["package"],
+    }
+
+
 def cmake_set_value(repo, spec, tag):
     """The literal a provider's CMake file sets a variable to at a tag, as X.Y.Z, or None."""
     text = repo_file(repo, spec["file"], tag)
@@ -662,6 +1004,70 @@ def cmake_set_value(repo, spec, tag):
     return SEMVER_RE.match(m.group(1)).group(1)
 
 
+def nsis_define_value(repo, spec, tag):
+    """The X.Y.Z an installer script `!define`s a name to at a tag, or None."""
+    text = repo_file(repo, spec["file"], tag)
+    if text is None:
+        return None
+    # Line-anchored, like cmake_set_value: a comment quoting the define is not it.
+    m = re.search(r'(?m)^[ \t]*!define\s+' + re.escape(spec["nsis_define"]) + r'\s+"([^"]+)"', text)
+    if not m or not SEMVER_RE.match(m.group(1)):
+        warn(f"{repo}@{tag}: no usable !define {spec['nsis_define']} in {spec['file']}; omitted, not guessed")
+        return None
+    return SEMVER_RE.match(m.group(1)).group(1)
+
+
+def pin_version(comp, pin):
+    """X.Y.Z of a versions.json pin, or None when the pin is not the component's
+    tag shape (<tag_prefix>vX.Y.Z; the prefix is empty for every other component)."""
+    prefix = comp.get("tag_prefix", "")
+    if not pin or not pin.startswith(prefix):
+        return None
+    m = SEMVER_RE.match(pin[len(prefix):])
+    if not m or (prefix and not pin[len(prefix):].startswith("v")):
+        return None
+    return m.group(1)
+
+
+def release_tag(comp, version):
+    """The release tag of a component's version X.Y.Z."""
+    return comp.get("tag_prefix", "") + "v" + version
+
+
+def verified_runtime_range(comp, version, tag, exact):
+    """(min, max) of the runtime range a provider verified for THIS release, or None.
+
+    Read from the provider's default branch first (raising verified_max there is how
+    a header-identical runtime release becomes listed, with no rebuild), then at the
+    release tag. A file is used only if it describes `version` and its `build` is the
+    runtime the release was built at; anything else falls back to the exact pin."""
+    spec = comp["runtime_range"]
+    for ref in ("HEAD", tag):
+        text = repo_file(comp["repo"], spec["file"], ref)
+        if text is None:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            warn(f"{comp['repo']}:{spec['file']}@{ref} is not JSON; ignored")
+            continue
+        rng = doc.get("runtime_range") or {}
+        described = doc.get("recommended") or (doc.get("windows") or {}).get("version")
+        if described != version:
+            continue  # main already describes a later release: try the tag
+        lo, hi, build = rng.get("min"), rng.get("verified_max"), rng.get("build")
+        if not all(isinstance(v, str) and SEMVER_RE.match(v) for v in (lo, hi, build)):
+            warn(f"{comp['name']}@{ref}: runtime_range incomplete; using the exact pin")
+            return None
+        lo, hi, build = (SEMVER_RE.match(v).group(1) for v in (lo, hi, build))
+        if build != exact or not (_ver(lo) <= _ver(exact) <= _ver(hi)):
+            warn(f"{comp['name']}@{ref}: runtime_range {lo}..{hi} (build {build}) does not "
+                 f"contain the release's pin {exact}; using the exact pin")
+            return None
+        return lo, hi
+    return None
+
+
 def build_extra_components(versions, verifier, download_dir):
     """Schema-2-only components, in the schema-1 component shape plus
     `runtime_exact`. A component with no pin has no release yet: not listed."""
@@ -671,12 +1077,12 @@ def build_extra_components(versions, verifier, download_dir):
         if pin is None:
             info(f"{comp['name']}: no versions.json pin (no release yet); not listed")
             continue
-        m = SEMVER_RE.match(pin)
-        if not m:
-            warn(f"versions.json[{comp['pin']}] = {pin!r} is not vX.Y.Z; component skipped")
+        version = pin_version(comp, pin)
+        if version is None:
+            warn(f"versions.json[{comp['pin']}] = {pin!r} is not {comp.get('tag_prefix', '')}vX.Y.Z; "
+                 "component skipped")
             continue
-        version = m.group(1)
-        tag = "v" + version
+        tag = release_tag(comp, version)
         entry = {"recommended": version}
         if "runtime_exact" in comp:
             exact = cmake_set_value(comp["repo"], comp["runtime_exact"], tag)
@@ -686,9 +1092,15 @@ def build_extra_components(versions, verifier, download_dir):
                 continue
             entry["runtime_exact"] = exact
             entry["requires"] = {"runtime": ">=" + exact}
+            rng = verified_runtime_range(comp, version, tag, exact) if "runtime_range" in comp else None
+            if rng:
+                entry["runtime_range"] = {"min": rng[0], "max": rng[1]}
+                entry["requires"] = {"runtime": ">=" + rng[0]}
         elif "floor" in comp:
             if "consumer_floor" in comp["floor"]:
                 floor = declared_floor(comp["floor"]["consumer_floor"], tag)
+            elif "nsis_define" in comp["floor"]:
+                floor = nsis_define_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
             else:
                 floor = cmake_set_value(comp["repo"], comp["floor"], tag)
             if floor:
@@ -701,6 +1113,10 @@ def build_extra_components(versions, verifier, download_dir):
         win = windows_block(comp, version, verifier, download_dir)
         if win:
             entry["windows"] = win
+        if "linux" in comp:
+            lin = linux_block(comp, version, download_dir)
+            if lin:
+                entry["linux"] = lin
         out[comp["name"]] = entry
     return out
 
@@ -832,13 +1248,41 @@ def canonical_bytes(catalog):
 
 V2_PUBLISHER = "displayxr"
 V2_PLATFORM_WINDOWS = "windows-x64"
+V2_PLATFORM_LINUX = "linux-x86_64"
+DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
 
 # Facts about the first-party components that schema 1 carries only implicitly.
+# Item `name`s follow the platform naming rule: "DisplayXR" is the platform (the
+# runtime keeps "DisplayXR Runtime"); every component that runs on it is
+# "DXR <App>", the same string as its Add/Remove Programs DisplayName.
 # `uninstall` is deliberately absent for the runtime: dxr-get never removes the
 # trunk. The three schema-2-only providers get theirs once their installers'
 # key names have been read from a release.
 # Keyed by the schema-1 component name (the versions.json field).
 V2_ITEMS = {
+    # §5.6.6: the signed tool that builds a research-only model on the user's
+    # machine from its official checkpoint. Its release facts (repo, tag shape,
+    # asset name, registry_version) are its V2_ONLY_COMPONENTS row, its pin the
+    # versions.json field `model_builder` (first release model-builder-v1.0.0).
+    # `research` keeps it out of every default set: never recommended, never
+    # detected.
+    "model_builder": {
+        "id": "open-conversion-model-builder",
+        "class": "model_builder",
+        "registered_id": "open-model-builder",
+        # No "(research preview)" in the name: every front end shows the item's
+        # RESEARCH_BADGE beside it. The installer's Add/Remove Programs name has no
+        # badge, so it keeps the suffix there.
+        "name": "DXR Model Builder",
+        "summary": "Builds research-only 2D-to-3D models on this PC from their official files. "
+                   "Builds nothing by itself.",
+        "research": True,
+        "license": {"class": "open", "spdx": "BSL-1.0"},
+        "uninstall": {
+            "path": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\UninstallString",
+            "args": ["/S"],
+        },
+    },
     "runtime": {
         "id": "runtime",
         "class": "runtime",
@@ -848,18 +1292,88 @@ V2_ITEMS = {
         "id": "leia-sr",
         "class": "display_processor",
         "registered_id": "leia-sr",
-        "name": "Leia SR display processor",
+        "name": "DXR Leia SR Plug-in",
         # Where the plug-in's own installer leaves its uninstall command (its
         # Add/Remove Programs key, installer/DisplayXRLeiaSRInstaller.nsi).
         "uninstall": {
             "path": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DisplayXRLeiaSR\\UninstallString",
             "args": ["/S"],
         },
+        # The plug-in needs a LeiaSR runtime on the machine (1.34.8 or later). Leia ships
+        # it signed by Leia, Inc.; where it is fetched from is the asset_source below.
+        #
+        # It is installed only on a machine with NO LeiaSR runtime at all. Present means: a 1.39+
+        # runtime (InstalledVersion), the runtime's Add/Remove Programs entry, or the
+        # `SR Service` Windows service, which every LeiaSR runtime installs (1.34.x included,
+        # e.g. a display maker's) and its uninstaller removes. Not the Dimenco key: 1.39's
+        # uninstaller leaves it behind (Leia ST-6026), so it read as a ghost install.
+        # LeiaSR's installer is 32-bit NSIS, so its Add/Remove Programs entry is in the 32-bit
+        # view; dxr-get reads the 64-bit view, so the paths name WOW6432Node explicitly
+        # (both verified on a clean Windows box, 2026-12-03). This entry carries a
+        # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
+        # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
+        # install-time settings across its uninstall-before-install (Leia ST-6025: the
+        # SpatialLabs variant, skin, notifications, server address). Until the manifest
+        # offers that build, present copies are left alone. To switch it on, set
+        # `replace_from_asset` to the first such version: the rule is then emitted only
+        # while the listed asset is that build or newer.
+        # `dxr-get` compares A.B.C only (it stops at '+'), so the floor has no build number.
+        "external": [
+            {
+                "kind": "external",
+                "name": "LeiaSR Runtime",
+                "min_version": "1.34.8",
+                # Source (David, 2026-12-03): Leia's official download folder, whose
+                # manifest names one fixed-name file per platform, overwritten in place on
+                # every official release (`manifest_url`), plus the runtime's EULA
+                # (top-level `eula.url`, which becomes `terms_url`). It stands in for the GitHub
+                # releases of LeiaInc/LeiaSR-Runtime until those are public. The file is
+                # still downloaded, size- and sha256-checked against the manifest and
+                # Authenticode-checked here; dxr-get re-checks all of it on the machine.
+                "asset_source": {"manifest_url": LEIASR_MANIFEST_URL,
+                                 "manifest_platform": "windows-x64",
+                                 "file_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
+                                 # /SOURCE=displayxr tags installs DisplayXR triggers
+                                 # (InstallSource under ...\LeiaSR\Install). A silent
+                                 # install keeps a newer runtime: it never downgrades.
+                                 "args": ["/S", "/SOURCE=displayxr"],
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
+                "detect": [
+                    {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install",
+                     "value": "InstalledVersion", "min": "1.34.8",
+                     "note": "LeiaSR runtime 1.39 or later, registered by its own installer"},
+                    {"kind": "registry_sz_min",
+                     "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                     "value": "DisplayVersion", "min": "1.34.8",
+                     "note": "LeiaSR runtime, by its Add/Remove Programs entry"},
+                    {"kind": "service_exists", "name": "SR Service",
+                     "note": "an earlier LeiaSR runtime, for example one the display maker installed; "
+                             "left as it is"},
+                ],
+                "replace_from_asset": None,  # None = off; "1.39.X" = the ST-6025 build
+                # Older than what the catalog lists (the version as Add/Remove Programs
+                # records it on every release, 1.34.x included). Never a downgrade:
+                # dxr-get's guard reads `version_from` and keeps anything not older.
+                "replace": {
+                    "notice": ("This updates the LeiaSR runtime on this computer to the version "
+                               "DisplayXR uses. Your display's settings are kept. To go back to "
+                               "your display maker's version, reinstall it from the display maker."),
+                    "version_from": [
+                        "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+                        "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform\\DisplayVersion",
+                    ],
+                    "when": [[{"kind": "registry_sz_below",
+                               "key": "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform",
+                               "value": "DisplayVersion", "below": "@asset"}]],
+                },
+                "info_url": "https://github.com/LeiaInc/LeiaSR-Runtime",
+            },
+        ],
     },
     "browser": {
         "id": "browser",
         "class": "app",
-        "name": "DisplayXR Browser",
+        "name": "DXR Browser",
         # The browser installer's Add/Remove Programs key (browser-pvt
         # installer/DisplayXRBrowserInstaller.nsi, `!define ARP`).
         "uninstall": {
@@ -872,7 +1386,7 @@ V2_ITEMS = {
         "id": "open-conversion",
         "class": "conversion_provider",
         "registered_id": "open-conversion",
-        "name": "Open conversion provider",
+        "name": "DXR Open Conversion",
         "summary": "2D-to-3D conversion with open models. Needs no vendor software.",
         # ADR-064 §7: a setup UI pre-ticks it, so "Convert to 3D" exists on a
         # machine whose display vendor ships no converter.
@@ -884,7 +1398,7 @@ V2_ITEMS = {
         "registered_id": "leia-conversion",
         # User-facing strings name neither the vendor's converter technology nor
         # how it works: the item, its summary and its prerequisite are plain.
-        "name": "Leia conversion",
+        "name": "DXR Leia Conversion",
         "summary": "2D-to-3D conversion from the display maker.",
         # Declared and detected only (spec § Requires): NeurD has its own
         # installer, licence and update channel; DisplayXR never fetches it.
@@ -892,9 +1406,13 @@ V2_ITEMS = {
         # (displayxr-leia-conversion: `MinVersion` default in leia_conv_plugin.cpp,
         # the search order in leia_lift_neurd.cpp / leia_conv_neurd_posix.cpp):
         #
-        #   - There is NO public download of NeurD yet, so the entry has no
-        #     `info_url` and no installer `asset`. When a public signed build
-        #     exists it gains an asset (url, sha256, size, signer).
+        #   - The public download is the build that is free on Leia displays,
+        #     `NeurD-Runtime-<version>-leia-win64.exe` on the latest release of
+        #     LeiaInc/NeurD-Runtime (signed by Leia, Inc.). `asset_source` says
+        #     where; resolve_external_assets() turns it into the entry's Windows
+        #     `asset` (url, sha256, size, signer) at generation time. When that
+        #     release cannot be read or verified, the entry stays declared and
+        #     detected only, as before.
         #   - Floor: 0.4.6 on Windows (the provider's `MinVersion`). On Linux
         #     0.4.6 converts with a fixed pair of views and look-around needs
         #     0.5.0 (the first NeurD that exports NeurD_get_table_size).
@@ -915,12 +1433,48 @@ V2_ITEMS = {
                 "kind": "external",
                 "name": "Leia conversion runtime",
                 "min_version": "0.4.6",
+                "asset_source": {"org": "LeiaInc", "repo": "NeurD-Runtime",
+                                 "asset_re": r"NeurD-Runtime-[0-9][^/]*-leia-win64\.exe",
+                                 "args": ["/S"],
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+                                 # Its licence, published on the same release: becomes the
+                                 # entry's `terms_url`, so the terms shown are those of the
+                                 # build that is installed. The installer is run with /S,
+                                 # which skips its own licence page.
+                                 "terms_re": r"EULA\.txt"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                      "value": "Version", "min": "0.4.6",
-                     "note": "registered by NeurD's own installer; a NeurD found only on PATH "
-                             "or through NEURD_PATH is not seen by this rule"},
+                     "note": "registered by its own installer; a copy found only on PATH "
+                             "or through an environment variable is not seen by this rule"},
                 ],
+                # An internal or research build already on the machine is replaced by
+                # the public build above when leia-conversion is installed or updated
+                # (ADR-064 §6, Amendment 1). The installer writes `Edition` (internal |
+                # leia | an OEM licence name) from the build after 0.5.1 on; a build
+                # without it is told apart by the licensing library an OEM-licensed
+                # edition ships in its install directory (the key's default value), and
+                # from a public build of the same era by its Version string: public builds
+                # carry `-leia` (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not
+                # (`0.5.0+207.36565b7`, `0.5.1-v0.5.1-rc3-QA+18.abcdef0`). Without that
+                # third condition an installed leia1 would match, and with equal-version ->
+                # replace every install/update of leia-conversion would reinstall the same
+                # public build under UAC. Never `leia`, never an OEM edition, never a newer copy (dxr-get's
+                # version guard), never on a machine with KeepExistingPrerequisites.
+                # Emitted only with the resolved asset: there is nothing to replace with
+                # otherwise.
+                "replace": {
+                    "when": [
+                        [{"kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Edition", "equals": "internal"}],
+                        [{"kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Edition"},
+                         {"kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "", "file": "LexActivator.dll"},
+                         {"kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                          "value": "Version", "substring": "-leia"}],
+                    ],
+                },
             },
         ],
     },
@@ -928,7 +1482,7 @@ V2_ITEMS = {
         "id": "ultraleap",
         "class": "input_provider",
         "registered_id": "ultraleap",
-        "name": "Ultraleap hands",
+        "name": "DXR Ultraleap Hands",
         "summary": "Hand tracking from an Ultraleap camera, as controllers and hand joints.",
         "external": [
             {
@@ -942,13 +1496,24 @@ V2_ITEMS = {
             },
         ],
     },
+    "tracking_open": {
+        "id": "open-tracking",
+        "class": "tracking_provider",
+        "registered_id": "open-tracking",
+        # The same binary is also the hands input provider (ADR-034): one item,
+        # because one installer lays down and removes both registrations.
+        "also_provides": [{"class": "input_provider", "registered_id": "open-tracking-hands"}],
+        "name": "DXR Open Tracking",
+        "summary": "Head, eye and hand tracking from a webcam, with open models.",
+        # Not `recommended`: it opens a camera, so a user picks it by name.
+    },
     "shell": {
         # ADR-064 worked example. Not `recommended`: a setup UI lists it
         # unticked, and the user picks it.
         "id": "displayxr-shell",
         "class": "workspace_controller",
         "registered_id": "shell",
-        "name": "DisplayXR Shell",
+        "name": "DXR Shell",
         "summary": "Spatial desktop: several 3D apps side by side in one workspace, opened with a keyboard shortcut.",
         # The registration row's own UninstallString, which the workspace-controller
         # contract requires of every controller and requires to honour /S.
@@ -959,17 +1524,407 @@ V2_ITEMS = {
     },
 }
 
+# The demo apps (V2_ONLY_COMPONENTS): class `app`, the same as the browser. Names are
+# their Add/Remove Programs DisplayName; `uninstall` is that ARP key's
+# UninstallString, which every demo installer writes and which honours /S.
+# None is `recommended`: a setup UI lists them unticked and the user picks.
+def _demo_item(item_id, name, summary, arp_key):
+    return {
+        "id": item_id,
+        "class": "app",
+        "name": name,
+        "summary": summary,
+        "uninstall": {
+            "path": f"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{arp_key}\\UninstallString",
+            "args": ["/S"],
+        },
+    }
+
+
+V2_ITEMS.update({
+    "gauss_demo": _demo_item("splat-viewer", "DXR Splat Viewer",
+                             "Demo app: views 3D Gaussian splat scenes.", "DisplayXRGaussianSplat"),
+    "modelviewer_demo": _demo_item("model-viewer", "DXR Model Viewer",
+                                   "Demo app: views glTF 3D models.", "DisplayXRModelViewer"),
+    "mediaplayer_demo": _demo_item("media-player", "DXR Media Player",
+                                   "Demo app: plays stereo photos and videos.", "DisplayXRMediaPlayer"),
+    "avatar_demo": _demo_item("avatar", "DXR Avatar",
+                              "Demo app: a see-through 3D avatar over the live screen.", "DisplayXRAvatar"),
+    "earthview_demo": _demo_item("earthview", "DXR EarthView",
+                                 "Demo app: streams 3D city views. Needs a Google Map Tiles API key.",
+                                 "DisplayXREarthView"),
+})
+
 V2_CLASSES = ("runtime", "display_processor", "input_provider", "conversion_provider",
-              "tracking_provider", "workspace_controller", "companion", "app", "sdk")
-# Classes the runtime loads or spawns under a registered id.
+              "tracking_provider", "workspace_controller", "companion", "model_builder", "app", "sdk")
+# Classes that register under an id (the runtime loads or spawns them, or, for a
+# model_builder, `conv models fetch` runs it: ModelBuilders\<id>, §5.6.3).
 V2_REGISTERED_CLASSES = ("display_processor", "input_provider", "conversion_provider",
-                         "tracking_provider", "workspace_controller", "companion")
+                         "tracking_provider", "workspace_controller", "companion", "model_builder")
+# The badge a front end shows on a `research: true` item (conversion-provider-discovery.md §5.6.6).
+RESEARCH_BADGE = "Research preview (non-commercial)"
 # Top-level keys of `dxr-get detect --json`, which also keys an object per item by
 # its schema-1 name / id: an item must not take one of these names.
-V2_RESERVED_IDS = ("edids", "usb", "display_plugins")
+V2_RESERVED_IDS = ("edids", "usb", "display_plugins", "detected_items", "probe")
 V2_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)?$")
 V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def fetch_json_url(url):
+    """A JSON document from a non-GitHub URL: no GitHub token, no API headers."""
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())
+
+
+def resolve_manifest_asset(name, src, verifier, download_dir):
+    """An external prerequisite published through a vendor download manifest
+    ({schema: 1, platforms: {<key>: {source_name, version, build, sha256, size, url}}}):
+    the windows block, or None (declared and detected only) when anything does not check
+    out. The manifest's file is overwritten in place on each release, so a size/sha
+    mismatch during a publish is retried once."""
+    try:
+        man = fetch_json_url(src["manifest_url"])
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        warn(f"{name}: download manifest unreadable ({e}); declared only")
+        return None
+    ent = (man.get("platforms") or {}).get(src["manifest_platform"]) if man.get("schema") == 1 else None
+    if not isinstance(ent, dict):
+        warn(f"{name}: manifest has no schema-1 {src['manifest_platform']} entry; declared only")
+        return None
+    fname, url, ver = ent.get("source_name", ""), ent.get("url", ""), ent.get("version", "")
+    want_size, want_sha = ent.get("size"), str(ent.get("sha256", "")).lower()
+    if not (re.fullmatch(src["file_re"], fname) and str(url).startswith("https://")
+            and V2_VERSION_RE.match(ver) and isinstance(want_size, int)
+            and re.fullmatch(r"[0-9a-f]{64}", want_sha)):
+        warn(f"{name}: manifest entry {fname!r} is incomplete or not the expected file; declared only")
+        return None
+    dest = os.path.join(download_dir, fname)
+    size = sha = None
+    for attempt in (1, 2):
+        try:
+            if attempt == 1 and os.path.exists(dest) and os.path.getsize(dest) == want_size:
+                size, sha = hash_file(dest)
+            else:
+                info(f"{name}: downloading {fname}")
+                size, sha = download(url, dest)
+        except (urllib.error.URLError, OSError) as e:
+            warn(f"{name}: download of {fname} failed ({e})")
+            size = sha = None
+        if size == want_size and sha == want_sha:
+            break
+    if size != want_size or sha != want_sha:
+        warn(f"{name}: {fname} does not match the manifest's size/sha256; declared only")
+        return None
+    signer = verifier(dest)
+    if signer not in SIGNERS_WINDOWS:
+        warn(f"{name}: {fname} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
+        return None
+    info(f"{name}: {fname} {size} bytes sha256={sha} signer={signer!r}")
+    out = {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
+           "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
+    # The vendor's licence for the build, published in the same folder and named by the
+    # manifest's top-level `eula` block. Its link is stable (overwritten in place when the
+    # wording changes). Anything but an https link is left out, never guessed.
+    eula = man.get("eula")
+    terms = eula.get("url") if isinstance(eula, dict) else None
+    if isinstance(terms, str) and terms.startswith("https://"):
+        out["terms_url"] = terms
+    else:
+        warn(f"{name}: manifest names no https licence (`eula.url`); listed with no terms_url")
+    return out
+
+
+def resolve_external_assets(verifier, download_dir):
+    """External prerequisites that name an `asset_source` (V2_ITEMS[...]["external"]):
+    the Windows asset of the latest published release of that repository, downloaded,
+    hashed and signer-checked like any item asset. Returns {external name: schema-1
+    style windows block}. A source that cannot be read or verified is left out, so its
+    entry stays declared and detected only: never listed unsigned or unverified."""
+    out = {}
+    if verifier is VERIFIERS["none"]:
+        return out  # lists no Windows assets, so fetches nothing
+    for meta in V2_ITEMS.values():
+        for ext in meta.get("external", []):
+            src = ext.get("asset_source")
+            if not src or ext["name"] in out:
+                continue
+            if src.get("enabled") is False:
+                info(f"{ext['name']}: download source switched off; declared and detected only")
+                continue
+            if src.get("manifest_url"):
+                win = resolve_manifest_asset(ext["name"], src, verifier, download_dir)
+                if win:
+                    out[ext["name"]] = win
+                continue
+            name, where = ext["name"], f"{src['org']}/{src['repo']}"
+            try:
+                if src.get("prerelease_ok"):
+                    # `/releases/latest` skips pre-releases. A source that publishes only
+                    # pre-releases takes its newest published one; a draft never (a token
+                    # with access to the repository would see drafts too).
+                    rels = [r for r in api_json(f"/repos/{where}/releases?per_page=30")
+                            if not r.get("draft")]
+                    rels.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+                    if not rels:
+                        raise ValueError("no published release")
+                    rel = rels[0]
+                else:
+                    rel = api_json(f"/repos/{where}/releases/latest")
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                warn(f"{name}: no published release readable in {where} ({e}); declared only")
+                continue
+            rx = re.compile(src["asset_re"])
+            asset = next((a for a in rel.get("assets", []) if rx.fullmatch(a.get("name", ""))), None)
+            if asset is None:
+                warn(f"{name}: {where}@{rel.get('tag_name')} has no asset matching {src['asset_re']}; declared only")
+                continue
+            # vX.Y.Z, or vX.Y.Z-<pre-release> (a QA build published for testing): X.Y.Z
+            m = re.match(r"^v?(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$", rel.get("tag_name", ""))
+            if not m:
+                warn(f"{name}: {where} tag {rel.get('tag_name')!r} is not vX.Y.Z[-pre]; declared only")
+                continue
+            version = m.group(1)
+            dest = os.path.join(download_dir, asset["name"])
+            try:
+                if os.path.exists(dest) and os.path.getsize(dest) == asset["size"]:
+                    size, sha = hash_file(dest)
+                else:
+                    info(f"{name}: downloading {asset['browser_download_url']}")
+                    size, sha = download(asset["browser_download_url"], dest)
+            except (urllib.error.URLError, OSError) as e:
+                warn(f"{name}: download of {asset['name']} failed ({e}); declared only")
+                continue
+            if size != asset["size"] or (asset.get("digest") and asset["digest"] != "sha256:" + sha):
+                warn(f"{name}: {asset['name']} does not match its release's size/digest; declared only")
+                continue
+            signer = verifier(dest)
+            if signer not in SIGNERS_WINDOWS:
+                warn(f"{name}: {asset['name']} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
+                continue
+            info(f"{name}: {asset['name']} {size} bytes sha256={sha} signer={signer!r}")
+            terms = None
+            if src.get("terms_re"):
+                trx = re.compile(src["terms_re"])
+                terms = next((a["browser_download_url"] for a in rel.get("assets", [])
+                              if trx.fullmatch(a.get("name", ""))
+                              and str(a.get("browser_download_url", "")).startswith("https://")), None)
+                if terms is None:
+                    warn(f"{name}: {where}@{rel.get('tag_name')} has no licence matching {src['terms_re']}; "
+                         "listed with no terms_url")
+            out[name] = {
+                "version": version,
+                "file": asset["name"],
+                "size": size,
+                "sha256": sha,
+                "signer": signer,
+                "urls": [asset["browser_download_url"],
+                         f"{API}/repos/{where}/releases/assets/{asset['id']}"],
+                "args": list(src["args"]),
+                "registry_version": src["registry_version"],
+            }
+            if terms:
+                out[name]["terms_url"] = terms
+    return out
+
+
+# The display probe (dxr-get.md § Detection, kind `probe`): a small program the display
+# vendor signs and publishes as its own release line, `probe-vX.Y.Z`. The vendor's
+# release is mirrored byte for byte into the Leia plug-in repo (same tag), because the
+# Linux build needs a first-party detached signature and the signing provider signs only
+# DisplayXR repos. dxr-get runs it to recognise a display before any of the vendor's software is
+# installed. One asset per platform plus SHA256SUMS; a release may carry only some of
+# them (they ship platform by platform), and the rule lists the ones that verify.
+PROBE_SOURCE = {
+    "org": "DisplayXR",
+    "repo": "displayxr-leia-plugin",  # mirror of LeiaInc/LeiaSR-Runtime probe-vX.Y.Z
+    "tag_re": r"^probe-v(\d+)\.(\d+)\.(\d+)$",
+    "sums": "SHA256SUMS",
+    "assets": {
+        "windows-x64": "leiasr-probe-win64.exe",
+        "windows-arm64": "leiasr-probe-winarm64.exe",
+        "linux-x86_64": "leiasr-probe-linux-x86_64",
+        "macos-arm64": "leiasr-probe-macos",  # universal Mach-O, published bare (no zip)
+    },
+    "item": "leia-sr",  # the schema-2 item whose detect list gets the rule
+    "timeout_s": 15,
+    "note": "the display vendor's probe found a connected display",
+}
+# Apple Team ID the macOS probe's Developer ID must carry, written into the rule for the
+# macOS bundle to check (`codesign` / `spctl`). None would name no team.
+PROBE_MAX_PAGES = 5  # release pages resolve_probe reads at most
+PROBE_MACOS_TEAM_ID = "U94X68N2MW"  # Leia Inc., as on probe-v1.0.0's notarised build
+
+
+def parse_sha256sums(text):
+    """{file name: lowercase sha256} from a `sha256sum` listing (`<hex>  <name>` or `<hex> *<name>`)."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9A-Fa-f]{64})\s+\*?(\S.*?)\s*$", line)
+        if m:
+            out[os.path.basename(m.group(2))] = m.group(1).lower()
+    return out
+
+
+def fetch_text_url(url, limit=1 << 20):
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def resolve_probe(verifier, download_dir, linux_signers=None, source=None):
+    """The `probe` detect rule for the newest published probe release, or None.
+
+    Each platform asset of the release is downloaded and must equal both the release's
+    size and SHA256SUMS; then its signer is checked the way that platform's engine
+    checks it: Windows Authenticode by a SIGNERS_WINDOWS signer (needs the PowerShell
+    verifier), Linux a detached Ed25519 signature (`<file>.sig` on the same release,
+    produced by the first-party signing provider) by a key of `linux_signers`, carried
+    inline in the rule. macOS is pinned by size and hash only and carries
+    `developer_id` for its consumer to check. Anything missing or not checking out is a
+    WARNING and leaves that platform (or the whole rule) out: a probe never fails the
+    catalog build."""
+    src = source or PROBE_SOURCE
+    signers = SIGNERS_LINUX if linux_signers is None else linux_signers
+    where = f"{src['org']}/{src['repo']}"
+    if verifier is VERIFIERS["none"]:
+        info("probe: no verifier on this run (a dry run); no probe rule")
+        return None  # like resolve_external_assets: a dry run fetches nothing
+    rx = re.compile(src["tag_re"])
+    # The repo also carries the plug-in's own releases, so the probe line can sit past
+    # the first page: read pages (newest first) until one holds a published probe.
+    rels = []
+    try:
+        for page in range(1, PROBE_MAX_PAGES + 1):
+            got = api_json(f"/repos/{where}/releases?per_page=100" + (f"&page={page}" if page > 1 else ""))
+            got = got if isinstance(got, list) else []
+            rels += got
+            if len(got) < 100 or any(isinstance(r, dict) and rx.match(str(r.get("tag_name", "")))
+                                     and not r.get("draft") and not r.get("prerelease") for r in got):
+                break
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        warn(f"probe: releases of {where} unreadable ({e}); no probe rule")
+        return None
+    probes = [r for r in rels if isinstance(r, dict) and rx.match(str(r.get("tag_name", "")))]
+    # A draft has no public download URL; a pre-release is not a release to ship.
+    published = [r for r in probes if not r.get("draft") and not r.get("prerelease")]
+    if not published:
+        if probes:
+            kinds = sorted({"draft" if r.get("draft") else "pre-release" for r in probes})
+            warn(f"probe: {where} has only {' / '.join(kinds)} probe releases "
+                 f"({', '.join(r.get('tag_name', '?') for r in probes)}); a draft has no public download "
+                 "URL -- publish it to have it listed. No probe rule")
+        else:
+            warn(f"probe: {where} has no published probe-vX.Y.Z release; no probe rule")
+        return None
+    rel = max(published, key=lambda r: tuple(int(x) for x in rx.match(r["tag_name"]).groups()))
+    tag = rel["tag_name"]
+    version = ".".join(rx.match(tag).groups())
+    by_name = {a.get("name"): a for a in rel.get("assets", []) if isinstance(a, dict)}
+    sums_asset = by_name.get(src["sums"])
+    if sums_asset is None:
+        warn(f"probe: {where}@{tag} has no {src['sums']}; no probe rule")
+        return None
+    try:
+        sums = parse_sha256sums(fetch_text_url(sums_asset["browser_download_url"]))
+    except (urllib.error.URLError, OSError, KeyError) as e:
+        warn(f"probe: {src['sums']} of {where}@{tag} unreadable ({e}); no probe rule")
+        return None
+    pdir = os.path.join(download_dir, "probe-" + version)
+    os.makedirs(pdir, exist_ok=True)
+    assets = {}
+    for platform, name in src["assets"].items():
+        a = by_name.get(name)
+        if a is None:
+            warn(f"probe: {where}@{tag} has no {name}; no {platform} probe")
+            continue
+        want = sums.get(name)
+        url = str(a.get("browser_download_url", ""))
+        if want is None or not url.startswith("https://"):
+            warn(f"probe: {name} is not in {src['sums']} (or has no https URL); no {platform} probe")
+            continue
+        dest = os.path.join(pdir, name)
+        try:
+            if os.path.exists(dest) and os.path.getsize(dest) == a.get("size"):
+                size, sha = hash_file(dest)
+            else:
+                info(f"probe: downloading {url}")
+                size, sha = download(url, dest)
+        except (urllib.error.URLError, OSError) as e:
+            warn(f"probe: download of {name} failed ({e}); no {platform} probe")
+            continue
+        if size != a.get("size") or sha != want or (a.get("digest") and a["digest"] != "sha256:" + sha):
+            warn(f"probe: {name} does not match its release size / {src['sums']}; no {platform} probe")
+            continue
+        if size > PROBE_MAX_SIZE:
+            warn(f"probe: {name} is larger than {PROBE_MAX_SIZE} bytes; no {platform} probe")
+            continue
+        entry = {"file": name, "size": size, "sha256": sha,
+                 "urls": [url, f"{API}/repos/{where}/releases/assets/{a['id']}"] if a.get("id") else [url]}
+        kind = PROBE_PLATFORMS[platform]
+        if kind == "authenticode":
+            if verifier is VERIFIERS["none"]:
+                warn(f"probe: no Authenticode verifier on this host; no {platform} probe")
+                continue
+            signer = verifier(dest)
+            if signer not in SIGNERS_WINDOWS:
+                warn(f"probe: {name} signer {signer!r} not in {SIGNERS_WINDOWS}; no {platform} probe")
+                continue
+            entry["signature"] = {"kind": "authenticode", "signer": signer}
+        elif kind == "ed25519":
+            sig_asset = by_name.get(name + ".sig")
+            if sig_asset is None:
+                warn(f"probe: {where}@{tag} has no {name}.sig (the first-party detached signature, "
+                     "dxr-get.md § Detection); no linux-x86_64 probe")
+                continue
+            try:
+                sig_text = fetch_text_url(sig_asset["browser_download_url"], 4096)
+            except (urllib.error.URLError, OSError, KeyError) as e:
+                warn(f"probe: {name}.sig unreadable ({e}); no {platform} probe")
+                continue
+            kid = verify_detached(dest, sig_text, signers)
+            if kid is None:
+                warn(f"probe: {name}.sig does not verify under a first-party Linux key; no {platform} probe")
+                continue
+            entry["signature"] = {"kind": "ed25519", "key_id": kid, "sig": sig_text.strip()}
+        else:
+            # Developer ID + notarisation: nothing on the catalog host checks it. The hash
+            # pinned in the signed catalog binds the bytes; the macOS consumer checks the
+            # signature (and the team below) before it runs anything.
+            if name.endswith(".zip"):
+                entry["archive"] = "zip"
+            entry["signature"] = {"kind": "developer_id"}
+            if PROBE_MACOS_TEAM_ID:
+                entry["signature"]["team_id"] = PROBE_MACOS_TEAM_ID
+        info(f"probe: {platform} {name} {size} bytes sha256={sha}")
+        assets[platform] = entry
+    if not assets:
+        warn(f"probe: no asset of {where}@{tag} verified; no probe rule")
+        return None
+    rule = {"kind": "probe", "version": version, "timeout_s": src["timeout_s"], "confidence": "high",
+            "note": src["note"], "assets": assets}
+    clean, probs = validate_rule(rule, allow_probe=True)
+    if clean is None or clean != rule:
+        warn(f"probe: the rule built from {where}@{tag} is not clean ({'; '.join(probs)}); no probe rule")
+        return None
+    return rule
+
+
+def add_probe_rule(catalog2, rule, item_id=None):
+    """Append `rule` to the display plug-in item's detect list (in place), and delegate the
+    windows-arm64 Authenticode signers (the windows-x64 ones) when the rule carries an arm64
+    build. A missing item is a WARNING."""
+    item_id = item_id or PROBE_SOURCE["item"]
+    item = next((i for i in catalog2["items"] if i.get("id") == item_id), None)
+    if item is None or item.get("class") != "display_processor":
+        warn(f"probe: no display plug-in item {item_id!r} in the schema-2 catalog; no probe rule")
+        return
+    item["detect"] = list(item.get("detect", [])) + [rule]
+    if "windows-arm64" in rule["assets"]:
+        pub = catalog2["publishers"][item["publisher"]]
+        win = pub.get("signers", {}).get(V2_PLATFORM_WINDOWS, [])
+        pub.setdefault("signers", {}).setdefault("windows-arm64", [dict(s) for s in win])
 
 
 def v2_asset(win, uninstall=None):
@@ -999,7 +1954,23 @@ def v2_asset(win, uninstall=None):
     return asset
 
 
-def build_catalog_v2(v1, *, manifests=None, extra=None):
+def v2_linux_asset(lin):
+    """A linux_block -> schema-2 asset: the .deb, its detached Ed25519 signature by the
+    key the block verified, installed with apt, its version read from dpkg."""
+    return {
+        "version": lin["version"],
+        "file": lin["file"],
+        "size": lin["size"],
+        "sha256": lin["sha256"],
+        "urls": list(lin["urls"]),
+        "signature": {"kind": "ed25519", "key_id": lin["key_id"]},
+        "installer": {"kind": "deb", "scope": "machine", "elevation": "required"},
+        "installed": {"kind": "dpkg", "package": lin["package"]},
+        "uninstall": {"kind": "package", "name": lin["package"]},
+    }
+
+
+def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, linux_signers=None, probe=None):
     """Schema-2 catalog for the components of a schema-1 catalog, then `extra`
     (build_extra_components: the schema-2-only ones). Modifies neither.
 
@@ -1008,7 +1979,10 @@ def build_catalog_v2(v1, *, manifests=None, extra=None):
     becomes the item id and registered_id, its `label` the item name (#2737).
 
     Both are keyword-only: a caller with one argument (make_test_catalog.py) gets
-    the three schema-1 components and nothing else."""
+    the three schema-1 components and nothing else.
+
+    `probe` (resolve_probe): the display probe rule, appended to the display plug-in
+    item's detect list. Schema 2 only: the schema-1 document never carries it."""
     items = []
     for name, comp in list(v1.get("components", {}).items()) + list((extra or {}).items()):
         meta = V2_ITEMS.get(name)
@@ -1025,30 +1999,67 @@ def build_catalog_v2(v1, *, manifests=None, extra=None):
         item["class"] = meta["class"]
         if "registered_id" in meta:
             item["registered_id"] = meta["registered_id"]
+        if "also_provides" in meta:
+            item["also_provides"] = [dict(r) for r in meta["also_provides"]]
         item["name"] = meta["name"]
         if "summary" in meta:
             item["summary"] = meta["summary"]
         item["publisher"] = V2_PUBLISHER
         item["version"] = comp["recommended"]
-        if "runtime_exact" in comp:
+        if "runtime_range" in comp:
+            # Built at one runtime release, verified header-identical on this run
+            # of releases (the provider's runtime_range.py, re-checked in its CI).
+            item["runtime"] = dict(comp["runtime_range"])
+        elif "runtime_exact" in comp:
             # Built at one runtime release and known-good only there (ADR-063).
             item["runtime"] = {"min": comp["runtime_exact"], "max": comp["runtime_exact"]}
         requires = []
         floor = comp.get("requires", {}).get("runtime")
         if floor:
             requires.append({"kind": "runtime", "version": floor})
-        requires.extend(json.loads(json.dumps(meta.get("external", []))))  # deep copy
+        for ext in json.loads(json.dumps(meta.get("external", []))):  # deep copy
+            ext.pop("asset_source", None)  # generator-only
+            gate = ext.pop("replace_from_asset", "always")  # generator-only, see LeiaSR below
+            win = (external_assets or {}).get(ext["name"])
+            if win:
+                ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
+                if win.get("terms_url"):
+                    ext["terms_url"] = win["terms_url"]  # the licence of that build
+                if "replace" in ext and not replace_enabled(gate, win["version"]):
+                    ext.pop("replace")  # switched off, or the asset predates the build it waits for
+                for group in (ext.get("replace") or {}).get("when", []):
+                    for cond in group:
+                        if cond.get("below") == "@asset":
+                            cond["below"] = win["version"]  # "older than what the catalog ships"
+            else:
+                ext.pop("replace", None)  # nothing to replace with: declared and detected only
+            requires.append(ext)
         if requires:
             item["requires"] = requires
         if "windows" in comp:
-            item["assets"] = {V2_PLATFORM_WINDOWS: v2_asset(comp["windows"], meta.get("uninstall"))}
+            item.setdefault("assets", {})[V2_PLATFORM_WINDOWS] = v2_asset(comp["windows"], meta.get("uninstall"))
+        if "linux" in comp:
+            item.setdefault("assets", {})[V2_PLATFORM_LINUX] = v2_linux_asset(comp["linux"])
         if "detect" in comp:
             item["detect"] = [dict(r) for r in comp["detect"]]
-        if meta.get("recommended"):
+        if "license" in meta:
+            item["license"] = dict(meta["license"])
+        if meta.get("research"):
+            item["research"] = True  # §5.6.6: never recommended, never detected
+        elif meta.get("recommended"):
             item["recommended"] = True
         items.append(item)
 
-    return {
+    signers = {
+        V2_PLATFORM_WINDOWS: [
+            {"kind": "authenticode", "subject_cn": cn}
+            for cn in v1.get("signers", {}).get("windows", [])
+        ],
+    }
+    linux_signers = SIGNERS_LINUX if linux_signers is None else linux_signers
+    if linux_signers:
+        signers[V2_PLATFORM_LINUX] = [dict(s) for s in linux_signers]
+    cat2 = {
         "schema": 2,
         "serial": v1["serial"],
         "generated": v1["generated"],
@@ -1059,41 +2070,218 @@ def build_catalog_v2(v1, *, manifests=None, extra=None):
             V2_PUBLISHER: {
                 "name": "DisplayXR",
                 "url": "https://displayxr.org",
-                "signers": {
-                    V2_PLATFORM_WINDOWS: [
-                        {"kind": "authenticode", "subject_cn": cn}
-                        for cn in v1.get("signers", {}).get("windows", [])
-                    ],
-                },
+                "signers": signers,
             },
         },
         "items": items,
     }
+    if probe:
+        add_probe_rule(cat2, probe)
+    return cat2
 
 
-def _detect_problems(where, rules):
-    """A detect array must hold only clean rules: validate_rule() would keep each one as is."""
+def _detect_problems(where, rules, allow_probe=False):
+    """A detect array must hold only clean rules: validate_rule() would keep each one as is.
+    `allow_probe`: the array is a display plug-in item's own (the only place a probe goes)."""
     if rules is None:
         return []
     if not isinstance(rules, list):
         return [f"{where}: is not an array"]
     out = []
     for i, r in enumerate(rules):
-        clean, probs = validate_rule(r)
+        clean, probs = validate_rule(r, allow_probe)
         if clean is None or clean != r:
             out.append(f"{where}[{i}]: {'; '.join(probs) or 'not a clean rule'}")
     return out
 
 
-def validate_v2(cat):
-    """Structural problems of a schema-2 catalog, as strings. Empty list = valid."""
+def replace_enabled(gate, asset_version):
+    """An external prerequisite's generator-only `replace_from_asset`: "always" (the
+    default) emits its `replace` rule; None keeps it switched off; an A.B.C version emits it
+    only once the resolved asset is at least that version (the first build that is safe to
+    upgrade with)."""
+    if gate == "always":
+        return True
+    if gate is None or not VERSION_RE.match(str(gate)):
+        return False
+    norm = lambda v: tuple(int(x) for x in re.match(r"^(\d+)\.(\d+)\.(\d+)", v).groups())
+    try:
+        return norm(asset_version) >= norm(gate)
+    except (AttributeError, ValueError):
+        return False
+
+
+def _replace_problems(where, req):
+    """An external requirement's `replace` rule (component-catalog.md § Requires): only
+    `when`, a non-empty list of non-empty groups of known, clean conditions, and an
+    `asset` whose every platform says where the installed version is read (the version
+    guard). Anything else would let a copy be replaced on evidence nobody reviewed."""
+    rep = req.get("replace")
+    if rep is None:
+        return []
+    where = f"{where} replace"
+    if not isinstance(rep, dict) or "when" not in rep or set(rep) - {"when", "notice", "version_from"}:
+        return [f"{where}: must be an object with `when` and optionally `notice`, `version_from`"]
+    out = []
+    if "notice" in rep and not _str(rep["notice"]):
+        out.append(f"{where}: notice must be a non-empty string")
+    vfrom = rep.get("version_from")
+    if vfrom is not None and not (isinstance(vfrom, list) and vfrom
+                                  and all(_str(v) and HKLM_RE.match(v) for v in vfrom)):
+        out.append(f"{where}: version_from must be a non-empty array of HKLM\\ value paths")
+    assets = req.get("asset") or {}
+    if not assets:
+        out.append(f"{where}: needs an `asset` to replace the copy with")
+    for platform, a in assets.items():
+        if vfrom is None and not str(((a or {}).get("installed") or {}).get("path", "")):
+            out.append(f"{where}: {platform} asset has no `installed.path` (the version guard reads it)")
+    when = rep["when"]
+    if not isinstance(when, list) or not when:
+        return out + [f"{where}: when must be a non-empty array of groups"]
+    for g, group in enumerate(when):
+        if not isinstance(group, list) or not group:
+            out.append(f"{where}.when[{g}]: a group is a non-empty array (an empty one would hold everywhere)")
+            continue
+        for c, cond in enumerate(group):
+            at = f"{where}.when[{g}][{c}]"
+            kind = cond.get("kind") if isinstance(cond, dict) else None
+            if kind not in REPLACE_KEYS:
+                out.append(f"{at}: unknown condition kind {kind!r}")
+                continue
+            allowed = ("kind",) + REPLACE_KEYS[kind]
+            if sorted(cond) != sorted(allowed):
+                out.append(f"{at}: {kind} takes exactly {', '.join(allowed)}")
+                continue
+            if not (_str(cond["key"]) and HKLM_RE.match(cond["key"])):
+                out.append(f"{at}: key must be an HKLM\\ path")
+            if not isinstance(cond["value"], str) or (cond["value"] == "" and kind != "file_absent_in_registry_dir"):
+                out.append(f"{at}: value must be a non-empty string (\"\" = the default value, "
+                           "file_absent_in_registry_dir only)")
+            if kind == "registry_sz_equals" and not _str(cond["equals"]):
+                out.append(f"{at}: equals must be a non-empty string")
+            if kind == "registry_sz_lacks" and not _str(cond["substring"]):
+                out.append(f"{at}: substring must be a non-empty string")
+            if kind == "registry_sz_below" and not (_str(cond["below"]) and VERSION_RE.match(cond["below"])):
+                out.append(f"{at}: below must be an A.B.C version")
+            if kind == "file_absent_in_registry_dir" and not (
+                    _str(cond["file"]) and not re.search(r"[\\/:%]", cond["file"]) and cond["file"] not in (".", "..")):
+                out.append(f"{at}: file must be a plain file name")
+    return out
+
+
+def pack_hashes(paths):
+    """sha256 -> where, for every file a model pack names (variants[].files[]) and every
+    `local_build.sources[]` (§5.6.1). No catalog asset may be one of them (§5.6.6).
+    `paths` are pack manifests (`<pack>.models.json`) or directories holding them."""
+    out = {}
+    for p in paths or []:
+        files = sorted(Path(p).glob("*.models.json")) if Path(p).is_dir() else [Path(p)]
+        for f in files:
+            with open(f, encoding="utf-8") as fh:
+                pack = json.load(fh)
+            pid = pack.get("pack", f.name)
+            for m in pack.get("models", []):
+                for v in m.get("variants", []):
+                    for x in v.get("files", []):
+                        if isinstance(x.get("sha256"), str):
+                            out[x["sha256"].lower()] = f"{pid}/{m.get('name')} file"
+                for src in (m.get("local_build") or {}).get("sources", []):
+                    if isinstance(src.get("sha256"), str):
+                        out[src["sha256"].lower()] = f"{pid}/{m.get('name')} source {src.get('role')!r}"
+    return out
+
+
+def _research_problems(where, item):
+    """§5.6.6: `research: true` is a boolean that forbids `recommended` and `detect`;
+    a model_builder is always a research item (it exists only for models we may not ship)."""
+    out = []
+    research = item.get("research")
+    if research is not None and not isinstance(research, bool):
+        out.append(f"{where}: research must be true or false")
+    if research is True:
+        if item.get("recommended"):
+            out.append(f"{where}: a research item must not be recommended")
+        if item.get("detect"):
+            out.append(f"{where}: a research item must not carry detect rules")
+    if item.get("class") == "model_builder" and research is not True:
+        out.append(f"{where}: a model_builder item must be research: true")
+    return out
+
+
+def _also_provides_problems(where, item):
+    """`also_provides` (ADR-054 §5): the other registered roles of the same binary.
+    Each is a registered class with an id; no role is listed twice, and the item's
+    own role is not repeated in it."""
+    roles = item.get("also_provides")
+    if roles is None:
+        return []
+    if not isinstance(roles, list) or not roles:
+        return [f"{where}: also_provides must be a non-empty array"]
+    out = []
+    seen = {(item.get("class"), item.get("registered_id"))}
+    for i, r in enumerate(roles):
+        rwhere = f"{where} also_provides[{i}]"
+        if not isinstance(r, dict) or sorted(r) != ["class", "registered_id"]:
+            out.append(f"{rwhere}: must be exactly {{class, registered_id}}")
+            continue
+        if r["class"] not in V2_REGISTERED_CLASSES:
+            out.append(f"{rwhere}: class {r['class']!r} is not a registered class")
+        if not isinstance(r["registered_id"], str) or not V2_ID_RE.match(r["registered_id"]):
+            out.append(f"{rwhere}: registered_id is not [a-z0-9-]")
+        key = (r["class"], r["registered_id"])
+        if key in seen:
+            out.append(f"{rwhere}: role {key} is listed twice")
+        seen.add(key)
+    return out
+
+
+RUNTIME_DEB_PACKAGE = "displayxr-runtime"
+
+
+def _linux_asset_problems(where, asset, item_class=None):
+    """A Linux asset is what the Linux engine runs (dxr_deb_asset_rules in get_core.c): a
+    .deb file, signed with ed25519, its version read from dpkg, removed as that same
+    package, and never the runtime's own package unless the item is the runtime."""
+    out = []
+    if (asset.get("signature") or {}).get("kind") != "ed25519":
+        out.append(f"{where}: a Linux asset is signed with ed25519 (a detached .sig)")
+    if (asset.get("installer") or {}).get("kind") != "deb":
+        out.append(f"{where}: installer.kind must be deb")
+    elif not str(asset.get("file", "")).endswith(".deb") or str(asset.get("file", "")) == ".deb":
+        out.append(f"{where}: a deb asset's file must end in .deb")
+    inst = asset.get("installed") or {}
+    pkg = str(inst.get("package", ""))
+    if inst.get("kind") != "dpkg" or not DEB_PACKAGE_RE.match(pkg):
+        out.append(f"{where}: installed must be {{kind: dpkg, package: <Debian package name>}}")
+    un = asset.get("uninstall")
+    if un is not None and (un.get("kind") != "package" or not DEB_PACKAGE_RE.match(str(un.get("name", "")))):
+        out.append(f"{where}: uninstall must be {{kind: package, name: <Debian package name>}}")
+    elif un is not None and un.get("name") != pkg:
+        out.append(f"{where}: uninstall.name {un.get('name')!r} must be installed.package {pkg!r}")
+    if pkg == RUNTIME_DEB_PACKAGE and item_class != "runtime":
+        out.append(f"{where}: names the runtime's own package {pkg!r} under a {item_class!r} item")
+    return out
+
+
+def validate_v2(cat, forbidden_sha256=None):
+    """Structural problems of a schema-2 catalog, as strings. Empty list = valid.
+
+    `forbidden_sha256` (pack_hashes()): sha256 -> what it is. An asset whose hash is a
+    model file or a build source is refused (§5.6.6: no weights, sources or derived
+    files are ever a catalog asset)."""
     problems = []
+    forbidden = forbidden_sha256 or {}
     publishers = cat.get("publishers")
     if not isinstance(publishers, dict):
         return ["publishers is not an object"]
     items = cat.get("items")
     if not isinstance(items, list):
         return ["items is not an array"]
+    for pid, pub in publishers.items():
+        for platform, lst in ((pub or {}).get("signers") or {}).items():
+            for i, entry in enumerate(lst or []):
+                if isinstance(entry, dict) and entry.get("kind") == "ed25519":
+                    problems += ed25519_signer_problems(entry, f"publisher {pid!r} {platform} signer[{i}]")
     seen = set()
     for item in items:
         iid = item.get("id")
@@ -1106,12 +2294,15 @@ def validate_v2(cat):
             if name in V2_RESERVED_IDS:
                 problems.append(f"{where}: id or alias {name!r} is reserved")
             seen.add(name)
-        problems += _detect_problems(f"{where} detect", item.get("detect"))
+        problems += _detect_problems(f"{where} detect", item.get("detect"),
+                                    allow_probe=item.get("class") == "display_processor")
+        problems += _research_problems(where, item)
         cls = item.get("class")
         if cls not in V2_CLASSES:
             problems.append(f"{where}: unknown class {cls!r}")
         if cls in V2_REGISTERED_CLASSES and not item.get("registered_id"):
             problems.append(f"{where}: class {cls} needs registered_id")
+        problems += _also_provides_problems(where, item)
         pub = publishers.get(item.get("publisher"))
         if pub is None:
             problems.append(f"{where}: publisher {item.get('publisher')!r} is not in publishers")
@@ -1135,6 +2326,16 @@ def validate_v2(cat):
                 problems.append(f"{where}: requires version {req.get('version')!r} is not >=X.Y.Z")
             elif kind == "external":
                 problems += _detect_problems(f"{where} requires {req.get('name')!r} detect", req.get("detect"))
+                problems += _replace_problems(f"{where} requires {req.get('name')!r}", req)
+                for key in ("info_url", "terms_url"):
+                    if key in req and not str(req[key]).startswith("https://"):
+                        problems.append(f"{where} requires {req.get('name')!r}: {key} must be an https URL")
+                for platform, ext in (req.get("asset") or {}).items():
+                    sha = str((ext or {}).get("sha256", "")).lower()
+                    if sha in forbidden:
+                        problems.append(f"{where} requires {req.get('name')!r} {platform}: asset is a model "
+                                        f"pack's {forbidden[sha]} (no weights, sources or derived files are "
+                                        "ever a catalog asset)")
         for platform, asset in item.get("assets", {}).items():
             awhere = f"{where} {platform}"
             if "listing" in asset:  # link-out: nothing is downloaded or run
@@ -1143,6 +2344,9 @@ def validate_v2(cat):
                 continue
             if not re.fullmatch(r"[0-9a-f]{64}", asset.get("sha256", "")):
                 problems.append(f"{awhere}: sha256 is not 64 lowercase hex")
+            elif asset["sha256"] in forbidden:
+                problems.append(f"{awhere}: asset is a model pack's {forbidden[asset['sha256']]} (no weights, "
+                                "sources or derived files are ever a catalog asset)")
             if not isinstance(asset.get("size"), int) or asset["size"] <= 0:
                 problems.append(f"{awhere}: size is not a positive integer")
             urls = asset.get("urls")
@@ -1158,6 +2362,20 @@ def validate_v2(cat):
                     a.get("subject_cn") for a in allowed if a.get("kind") == "authenticode"]:
                 problems.append(f"{awhere}: signer {sig.get('signer')!r} is not one of the "
                                 f"publisher's {platform} signers")
+            elif sig.get("kind") == "ed25519":
+                # The key_id picks the entry; the entry's own check (above) proved it is its key's id.
+                match = [a for a in allowed if a.get("kind") == "ed25519" and a.get("key_id") == sig.get("key_id")]
+                if not match:
+                    problems.append(f"{awhere}: ed25519 key {sig.get('key_id')!r} is not one of the "
+                                    f"publisher's {platform} signers")
+            elif sig.get("kind") != "authenticode":
+                problems.append(f"{awhere}: unknown signature kind {sig.get('kind')!r}")
+            # Each engine checks one kind: Authenticode on Windows, a detached Ed25519 on Linux.
+            want = {V2_PLATFORM_WINDOWS: "authenticode", V2_PLATFORM_LINUX: "ed25519"}.get(platform)
+            if want is not None and sig.get("kind") != want:
+                problems.append(f"{awhere}: a {platform} asset must be signed with {want}, not {sig.get('kind')!r}")
+            if platform == V2_PLATFORM_LINUX:
+                problems += _linux_asset_problems(awhere, asset, cls)
     return problems
 
 
@@ -1226,8 +2444,11 @@ def cmd_generate(args):
         if os.path.abspath(args.out_v2) == os.path.abspath(args.out):
             sys.exit("error: --out-v2 must be a different directory from --out")
         extra = build_extra_components(versions, VERIFIERS[args.verifier], download_dir)
-        catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra)
-        problems = validate_v2(catalog2)
+        external_assets = resolve_external_assets(VERIFIERS[args.verifier], download_dir)
+        probe = resolve_probe(VERIFIERS[args.verifier], download_dir)
+        catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
+                                    external_assets=external_assets, probe=probe)
+        problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))
         data2 = canonical_bytes(catalog2)
@@ -1276,7 +2497,8 @@ def cmd_verify(args):
     if cat.get("schema") not in (1, 2):
         problems.append(f"schema {cat.get('schema')} is not 1 or 2")
     if cat.get("schema") == 2:
-        problems.extend(validate_v2(cat))
+        problems.extend(validate_v2(cat, pack_hashes(getattr(args, "pack", None))))
+        problems.extend(verify_linux_assets(cat, getattr(args, "assets", None)))
     exp = datetime.datetime.strptime(cat.get("expires", ""), "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=datetime.timezone.utc)
     if exp <= datetime.datetime.now(datetime.timezone.utc):
@@ -1294,6 +2516,76 @@ def cmd_verify(args):
             print(f"FAIL: {p}", file=sys.stderr)
         return 1
     print(f"OK: signature valid (key id {kid}), serial {cat['serial']}, expires {cat['expires']}")
+    return 0
+
+
+def verify_linux_assets(cat, assets_dir):
+    """`verify --assets DIR`: every Linux asset whose file and `<file>.sig` are in DIR is
+    checked as the engine checks it: size, sha256, and the detached signature under the
+    publisher key its `signature.key_id` names. Without DIR the structural rules of
+    validate_v2 are all there is (the files are not fetched here)."""
+    if not assets_dir:
+        return []
+    problems = []
+    for item in cat.get("items", []):
+        asset = item.get("assets", {}).get(V2_PLATFORM_LINUX)
+        if not asset or "listing" in asset:
+            continue
+        where = f"item {item.get('id')!r} {V2_PLATFORM_LINUX}"
+        path = os.path.join(assets_dir, asset.get("file", ""))
+        if not (os.path.isfile(path) and os.path.isfile(path + ".sig")):
+            info(f"{where}: {asset.get('file')} or its .sig not in {assets_dir}; signature not checked")
+            continue
+        size, sha = hash_file(path)
+        if size != asset.get("size") or sha != asset.get("sha256"):
+            problems.append(f"{where}: {asset.get('file')} is not the catalog's bytes (size/sha256)")
+            continue
+        pub = cat.get("publishers", {}).get(item.get("publisher"), {})
+        named = [s for s in pub.get("signers", {}).get(V2_PLATFORM_LINUX, [])
+                 if s.get("key_id") == (asset.get("signature") or {}).get("key_id")]
+        with open(path + ".sig", "r", encoding="ascii", errors="replace") as f:
+            sig_text = f.read(4096)
+        if not named or verify_detached(path, sig_text, named) is None:
+            problems.append(f"{where}: the detached signature does not verify under the key the asset names")
+        else:
+            info(f"{where}: detached signature verified (key {named[0]['key_id']})")
+    return problems
+
+
+def pending_components(catalog):
+    """Components whose pin is not what the catalog lists for Windows: the windows
+    block was carried forward from an older release, or there is none. Typically a
+    release whose signed asset had not replaced the unsigned CI one when this run
+    looked (#2758); publish-catalog.yml runs again later while this is non-empty."""
+    return [name for name, comp in catalog.get("components", {}).items()
+            if comp.get("windows", {}).get("version") != comp.get("recommended")]
+
+
+def pending_items_v2(catalog2):
+    """Schema-2 items whose Windows asset is missing or older than the item's
+    version. The schema-2-only components (the demo apps, the conversion and
+    tracking providers, the shell) have no schema-1 entry and no carry-forward, so
+    a run that looks before their signed asset lands lists the item with NO Windows
+    asset ("Not available" on the installer's component page) -- and, before this,
+    reported nothing pending, so no re-check ever ran. Media Player 1.26.0,
+    2026-12-02: signed 9 min after the only catalog run, unlisted until a manual run."""
+    out = []
+    for item in catalog2.get("items", []):
+        asset = item.get("assets", {}).get(V2_PLATFORM_WINDOWS)
+        if asset is None or asset.get("version") != item.get("version"):
+            out.append(item["id"])
+    return out
+
+
+def cmd_pending(args):
+    with open(args.catalog, encoding="utf-8") as f:
+        cat = json.load(f)
+    names = pending_components(cat)
+    if getattr(args, "v2", None):
+        with open(args.v2, encoding="utf-8") as f:
+            names += [i for i in pending_items_v2(json.load(f)) if i not in names]
+    for name in names:
+        print(name)
     return 0
 
 
@@ -1330,16 +2622,31 @@ def main():
                         "listable keeps that catalog's signed windows block")
     g.add_argument("--verifier", choices=sorted(VERIFIERS), default="powershell",
                    help="Authenticode check (default powershell; 'none' lists no windows blocks)")
+    g.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",
+                   help="a model pack manifest (or a directory of *.models.json): no schema-2 asset may "
+                        "hash to one of its files or build sources (§5.6.6); repeatable")
     g.set_defaults(func=cmd_generate)
 
     v = sub.add_parser("verify", help="check a catalog's signature and basic invariants")
     v.add_argument("catalog", help="path to stable.json")
     v.add_argument("--sig", help="signature path (default <catalog>.sig)")
+    v.add_argument("--assets", metavar="DIR",
+                   help="a directory holding Linux assets and their .sig files: check each one found as "
+                        "dxr-get does (size, sha256, detached Ed25519 signature)")
+    v.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",
+                   help="a model pack manifest (or a directory of *.models.json): refuse an asset that "
+                        "hashes to one of its files or build sources (§5.6.6); repeatable")
     v.set_defaults(func=cmd_verify)
 
     d = sub.add_parser("validate-detect", help=f"check a display plug-in's {DETECT_MANIFEST} (schema 1)")
     d.add_argument("manifest", help=f"path to {DETECT_MANIFEST}")
     d.set_defaults(func=cmd_validate_detect)
+
+    p = sub.add_parser("pending", help="print the components whose pin is not listed yet, one per line")
+    p.add_argument("catalog", help="path to stable.json")
+    p.add_argument("--v2", metavar="FILE",
+                   help="also report the schema-2 items of FILE whose Windows asset is missing or behind")
+    p.set_defaults(func=cmd_pending)
 
     args = ap.parse_args()
     return args.func(args)

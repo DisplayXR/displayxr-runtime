@@ -37,7 +37,9 @@
  *    completion signal. weave_get_fence reports no fence; XrWeaveOutputDXR::fence
  *    stays NULL and fenceValue is a plain monotonic counter. From spec v20 a
  *    caller that chains XrWeaveOutputSyncDXR gets a per-frame release sync_file
- *    instead, and the reply no longer waits for the weave.
+ *    instead, and the reply no longer waits for the weave; the engine then
+ *    keeps up to `debug.dxr.weave_frames` (default 1) such frames in flight,
+ *    one command-buffer / fence / semaphore slot each (see "sync_file weave").
  *  - Window geometry: Android has no HWND, and a SurfaceView's on-screen
  *    position is known only to the app (a pure MOVE raises no resize, so nothing
  *    in the pipeline can observe it). The caller therefore publishes it
@@ -112,6 +114,116 @@ weave_split_enabled(void)
 #include <poll.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/resource.h>
+
+#include "os/os_time.h"
+
+/*
+ *
+ * Stage timing of the weave handler (DXR_ANDROID_WEAVE_STAGE_TRACE).
+ *
+ * The whole weave runs on the client's IPC thread (ipc_server_client_thread,
+ * one per connection), inside the synchronous submit the caller blocks on: the
+ * handler waits the previous weave's GPU work, imports, records, runs the
+ * display processor's weave, submits and returns. When a heavy app loads every
+ * core (a video call on an Android 13 tablet) the caller's synchronous submit
+ * grew from ~3-4 ms to ~11-12 ms while the runtime's own work stayed under
+ * 1 ms; this line says where the handler's time goes, and how much of the
+ * caller's time is spent before the handler even runs (its submit time minus
+ * "total").
+ *
+ */
+
+/*
+ * debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE — one WARN every 5 s while a client
+ * weaves, "weave stages (5 s)": p50 / p95 / max of each stage of the submit,
+ * the client's IPC calls per weave and the handler thread's nice value. Default
+ * off (a measurement aid, like DXR_ANDROID_OOP_TIMING_TRACE); set it to 1
+ * before the service starts.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(android_weave_stage_trace, "DXR_ANDROID_WEAVE_STAGE_TRACE", false)
+
+//! Period of the "weave stages" line.
+#define WEAVE_STAGE_LOG_PERIOD_NS (5ULL * U_TIME_1S_IN_NS)
+
+//! The calling thread's nice value (0 if it cannot be read).
+static int
+weave_thread_get_nice(void)
+{
+	errno = 0;
+	const int v = getpriority(PRIO_PROCESS, (id_t)gettid());
+	return (v == -1 && errno != 0) ? 0 : v;
+}
+
+static inline int64_t
+weave_stage_ns(uint64_t from, uint64_t to)
+{
+	return (from != 0 && to >= from) ? (int64_t)(to - from) : 0;
+}
+
+/*!
+ * Record one submit's stages (weave mutex held) and emit the 5 s line when due.
+ * A stamp of 0 means the submit never reached that point: the stage is not
+ * sampled. @p ok = the submit wove.
+ */
+static void
+weave_stage_record(struct multi_compositor *mc,
+                   bool ok,
+                   uint64_t t_entry,
+                   uint64_t t_wait0,
+                   uint64_t t_wait1,
+                   uint64_t t_rec0,
+                   uint64_t t_dp0,
+                   uint64_t t_dp1,
+                   uint64_t t_sub0,
+                   uint64_t t_sub1,
+                   uint64_t t_return)
+{
+	struct comp_weave_stage_stats *st = &mc->weave.stages;
+	comp_weave_stage_open(st, t_entry);
+	comp_weave_stage_note_ipc(st, COMP_WEAVE_IPC_SUBMIT);
+	if (!ok) {
+		st->refused++;
+	} else {
+		st->weaves++;
+		if (mc->weave.stage_last_return_ns != 0) {
+			comp_weave_stage_add(st, COMP_WEAVE_STAGE_GAP,
+			                     weave_stage_ns(mc->weave.stage_last_return_ns, t_entry));
+		}
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_GPU_WAIT, weave_stage_ns(t_wait0, t_wait1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_IMPORT, weave_stage_ns(t_wait1, t_rec0));
+		// Recording is split around the DP call: before it, and after it up to the submit.
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_RECORD,
+		                     weave_stage_ns(t_rec0, t_dp0) + weave_stage_ns(t_dp1, t_sub0));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_DP, weave_stage_ns(t_dp0, t_dp1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_SUBMIT, weave_stage_ns(t_sub0, t_sub1));
+		comp_weave_stage_add(st, COMP_WEAVE_STAGE_TOTAL, weave_stage_ns(t_entry, t_return));
+	}
+	mc->weave.stage_last_return_ns = t_return;
+
+	if (!comp_weave_stage_due(st, t_return, WEAVE_STAGE_LOG_PERIOD_NS)) {
+		return;
+	}
+	struct comp_weave_stage_summary s;
+	comp_weave_stage_take(st, t_return, &s);
+	if (s.weaves == 0 && s.refused == 0) {
+		return;
+	}
+#define WSF "%.2f/%.2f/%.2f"
+#define WSA(i) s.stage[i].p50_ns / 1e6, s.stage[i].p95_ns / 1e6, s.stage[i].max_ns / 1e6
+	U_LOG_W("weave stages (5 s): weaves %u (%.1f/s) refused %u | p50/p95/max ms: gap " WSF " gpu_wait " WSF
+	        " import " WSF " record " WSF " dp " WSF " submit " WSF " total " WSF
+	        " | ipc/weave %.2f (pf %u fence %u submit %u) | tid %d nice %d%s",
+	        s.weaves, s.window_ns != 0 ? s.weaves * 1e9 / (double)s.window_ns : 0.0, s.refused,
+	        WSA(COMP_WEAVE_STAGE_GAP), WSA(COMP_WEAVE_STAGE_GPU_WAIT), WSA(COMP_WEAVE_STAGE_IMPORT),
+	        WSA(COMP_WEAVE_STAGE_RECORD), WSA(COMP_WEAVE_STAGE_DP), WSA(COMP_WEAVE_STAGE_SUBMIT),
+	        WSA(COMP_WEAVE_STAGE_TOTAL), s.ipc_per_weave, s.ipc[COMP_WEAVE_IPC_PRESENT_FEEDBACK],
+	        s.ipc[COMP_WEAVE_IPC_ACQUIRE_FENCE], s.ipc[COMP_WEAVE_IPC_SUBMIT], (int)gettid(),
+	        weave_thread_get_nice(), s.dropped != 0 ? " (window full: samples dropped)" : "");
+#undef WSA
+#undef WSF
+}
+
 
 /*
  *
@@ -796,6 +908,40 @@ weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const
  * (compatible with the DP's own — same single RGBA8 color attachment), and the
  * DP instance from the plug-in's Vulkan factory.
  */
+/*!
+ * `debug.dxr.weave_frames` (1..COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES, default 1):
+ * how many v20 submits the engine may have on the GPU at once, i.e. how far
+ * ahead of the GPU the caller's submit thread may run. 1 (the default): every
+ * v20 submit CPU-waits the previous weave before recording, which holds the
+ * caller's thread for about one GPU frame whenever the GPU is the bottleneck.
+ * 2 (opt-in) removes that wait but puts a frame of content latency between the
+ * caller's render and scan-out, and gains no frame rate when the GPU is the
+ * bottleneck, so it only pays off for a caller limited by the submit wait
+ * itself. Pair it with v21 present feedback so the weave's scan-out target
+ * follows the extra frame. Read once per process at engine bring-up; only
+ * callers that chain the v20 release fence ever have more than one frame
+ * pending.
+ */
+static uint32_t
+weave_frames_wanted(void)
+{
+	static int cached = -1; // benign race: every reader computes the same value
+	if (cached < 0) {
+		char value[PROP_VALUE_MAX] = {0};
+		int n = 1;
+		if (__system_property_get("debug.dxr.weave_frames", value) > 0) {
+			const long v = strtol(value, NULL, 10);
+			if (v >= 1 && v <= COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES) {
+				n = (int)v;
+			}
+		}
+		cached = n;
+		U_LOG_W("weave(#1036): %d v20 frame(s) in flight (debug.dxr.weave_frames=%s)", n,
+		        value[0] != '\0' ? value : "<unset>");
+	}
+	return (uint32_t)cached;
+}
+
 static bool
 weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 {
@@ -822,18 +968,24 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 	    .commandBufferCount = 1,
 	};
-	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &mc->weave.cmd_post) != VK_SUCCESS) {
-		U_LOG_E("weave(#1036): vkAllocateCommandBuffers (post) failed");
-		return false;
-	}
-	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &mc->weave.cmd) != VK_SUCCESS) {
-		U_LOG_E("weave(#1036): vkAllocateCommandBuffers failed");
-		return false;
-	}
 	VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	if (vk->vkCreateFence(vk->device, &fence_info, NULL, &mc->weave.fence) != VK_SUCCESS) {
-		U_LOG_E("weave(#1036): vkCreateFence failed");
-		return false;
+	mc->weave.frame_count = weave_frames_wanted();
+	mc->weave.frame_next = 0;
+	for (uint32_t i = 0; i < mc->weave.frame_count; i++) {
+		struct comp_multi_weave_android_frame *fr = &mc->weave.frames[i];
+		if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &fr->cmd_post) != VK_SUCCESS) {
+			U_LOG_E("weave(#1036): vkAllocateCommandBuffers (post, frame %u) failed", i);
+			return false;
+		}
+		if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &fr->cmd) != VK_SUCCESS) {
+			U_LOG_E("weave(#1036): vkAllocateCommandBuffers (frame %u) failed", i);
+			return false;
+		}
+		if (vk->vkCreateFence(vk->device, &fence_info, NULL, &fr->fence) != VK_SUCCESS) {
+			U_LOG_E("weave(#1036): vkCreateFence (frame %u) failed", i);
+			return false;
+		}
+		fr->fence_pending = false;
 	}
 
 	// Render pass the output framebuffer is created against. Compatibility with
@@ -894,7 +1046,10 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 
 	mc->weave.engine_initialized = true;
 	mc->weave.engine_failed = false;
-	U_LOG_W("weave(#1036): Android weave engine initialized (RGBA8, AHardwareBuffer, synchronous)");
+	U_LOG_W(
+	    "weave(#1036): Android weave engine initialized (RGBA8, AHardwareBuffer; up to %u v20 frame(s) "
+	    "in flight, debug.dxr.weave_frames)",
+	    mc->weave.frame_count);
 	if (mc->weave.eye_tracking_mode_plus1 != 0) {
 		const uint32_t mode = mc->weave.eye_tracking_mode_plus1 - 1;
 		xrt_display_processor_set_eye_tracking_mode(mc->weave.dp, mode);
@@ -952,8 +1107,22 @@ comp_multi_weave_android_request_display_mode(struct multi_compositor *mc, bool 
  * The caller's acquire sync_file is imported (temporarily) into a binary
  * semaphore and waited by the first batch that reads the input; the final batch
  * signals an exportable semaphore whose SYNC_FD export is the caller's release
- * fence, and the submit then returns without the CPU vkWaitForFences (the next
- * submit waits that fence before it reuses the command buffers). A
+ * fence, and the submit then returns without the CPU vkWaitForFences.
+ *
+ * Frame ring: each submit records into its own slot (command buffers, fence,
+ * the four semaphores below, a descriptor pool in each local2d helper), round-
+ * robin over `debug.dxr.weave_frames` slots, and waits only that slot's fence
+ * — the submit frame_count back — before reusing it. With a single slot the
+ * next submit waited the previous weave's fence before recording anything,
+ * which held the caller's thread for about one GPU frame whenever the GPU was
+ * the bottleneck, so only one frame was ever in flight. The images every slot
+ * shares (input, overlay, scratch, output) need no slot of their own: the
+ * caller's acquire fence for frame N+1 also covers its read of frame N's woven
+ * output, which cannot start before frame N's release fence, so the GPU work
+ * of consecutive weaves never overlaps. Re-importing an input or overlay
+ * (a new buffer id) waits every slot first.
+ *
+ * A
  * self-submitting DP (CNSDK) sits between the two runtime batches, so it must
  * join the chain through set_weave_sync: pre_sem (runtime -> DP) and dp_sem
  * (DP -> runtime). Every path that cannot honour the chain falls back to the
@@ -1058,6 +1227,31 @@ weave_present_feedback_enabled(void)
 	return cached != 0;
 }
 
+/*!
+ * `debug.dxr.weave_pf_grid` (default 1): 0 publishes the median residual for
+ * every weave (the v21 behaviour before the grid) instead of the vsync this
+ * weave is predicted to hit. Read per weave (a property lookup, no I/O) so it
+ * can be flipped live for an A/B in one sitting; logged on change. Only
+ * matters while `debug.dxr.weave_present_feedback` is on.
+ */
+static bool
+weave_pf_grid_enabled(void)
+{
+	// Process-wide and unsynchronised: it only decides when to log, so two
+	// sessions racing on it at worst log the change twice.
+	static int last = -1;
+	char value[PROP_VALUE_MAX] = {0};
+	const bool off = __system_property_get("debug.dxr.weave_pf_grid", value) > 0 && value[0] == '0';
+	const int now = off ? 0 : 1;
+	if (now != last) {
+		last = now;
+		U_LOG_W("#206: weave present feedback horizon = %s (debug.dxr.weave_pf_grid=%s)",
+		        off ? "the MEDIAN residual for every weave" : "the vsync each weave is predicted to hit (grid)",
+		        value[0] != '\0' ? value : "<unset>");
+	}
+	return !off;
+}
+
 //! Same bound, for the same reason, as the in-process route's publish site.
 #define WEAVE_PF_HORIZON_MAX_NS (200ULL * U_TIME_1MS_IN_NS)
 //! Period of the summary line.
@@ -1067,38 +1261,98 @@ weave_present_feedback_enabled(void)
  * Publish the horizon for the weave that starts at @p weave_start_ns. Call
  * with the weave mutex held, right before process_atlas. A session that never
  * reported touches nothing.
+ *
+ * The horizon is the vsync this weave is predicted to hit, minus its start
+ * (comp_weave_pf_predict_grid), falling back to the median residual while the
+ * grid is not established; `debug.dxr.weave_pf_grid=0` uses the median always.
+ *
+ * @return the scan-out time stated to the DP (absolute), 0 = nothing published;
+ *         pass it to comp_weave_pf_record_stated so the report can check it.
  */
-static void
+static uint64_t
 weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 {
 	if (!mc->weave.pf_seen) {
-		return;
+		return 0;
 	}
+	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
 	// 0 = unknown (no fresh report): the DP keeps its own heuristic.
-	uint64_t horizon_ns = comp_weave_pf_predict(&mc->weave.pf, weave_start_ns);
+	uint64_t horizon_ns = 0;
+	const bool grid_on = weave_pf_grid_enabled();
+	if (grid_on) {
+		horizon_ns = comp_weave_pf_predict_grid(&mc->weave.pf, weave_start_ns, weave_start_ns);
+		if (horizon_ns != 0 && horizon_ns <= WEAVE_PF_HORIZON_MAX_NS) {
+			source = COMP_WEAVE_PF_SOURCE_GRID;
+		} else {
+			horizon_ns = 0; // out of bounds: try the median before giving up
+		}
+	}
+	if (horizon_ns == 0) {
+		horizon_ns = comp_weave_pf_predict(&mc->weave.pf, weave_start_ns);
+		if (horizon_ns != 0) {
+			source = COMP_WEAVE_PF_SOURCE_MEDIAN;
+		}
+	}
 	if (horizon_ns > WEAVE_PF_HORIZON_MAX_NS) {
-		// Lifecycle-rare by construction (a median this large); never per frame.
-		if (horizon_ns != mc->weave.pf_last_bad_ns) {
+		// WARN on the good->bad edge only: the median moves with nearly every
+		// report, so a value-change guard would log about once per frame.
+		if (!mc->weave.pf_bad) {
+			mc->weave.pf_bad = true;
 			mc->weave.pf_last_bad_ns = horizon_ns;
-			U_LOG_W("#206: weave present feedback — measured weave->scanout residual %" PRIu64
-			        " ms is outside [0, 200] — NOT published; the DP keeps its own heuristic. A "
-			        "value this large means the fenceValue/actualPresentTime correlation is wrong.",
+			U_LOG_W("#206: weave present feedback — predicted weave->scanout horizon %" PRIu64
+			        " ms (median of the measured residuals; the grid's was out of bounds too or off) "
+			        "is outside [0, 200] — NOT published; the DP keeps its own heuristic. A value this "
+			        "large means the fenceValue/actualPresentTime correlation is wrong.",
 			        horizon_ns / U_TIME_1MS_IN_NS);
 		}
 		horizon_ns = 0;
+		source = COMP_WEAVE_PF_SOURCE_NONE;
+	} else {
+		mc->weave.pf_bad = false;
 	}
+	if (source == COMP_WEAVE_PF_SOURCE_GRID && !mc->weave.pf_grid_logged) {
+		mc->weave.pf_grid_logged = true;
+		U_LOG_W(
+		    "#206: weave present feedback — horizon now on the panel's vsync grid: period %.3f ms (%.2f Hz, "
+		    "from the reported present times), deadline offset %.2f ms, this weave's target %.2f ms out",
+		    mc->weave.pf.grid.period_ns / 1e6, 1e9 / (double)mc->weave.pf.grid.period_ns,
+		    mc->weave.pf.deadline_ns / 1e6, horizon_ns / 1e6);
+	}
+	comp_weave_pf_note_publish(&mc->weave.pf, source);
 	xrt_display_processor_vk_set_predicted_scanout((struct xrt_display_processor_vk *)mc->weave.dp, horizon_ns);
 
 	if (weave_start_ns - mc->weave.pf_last_log_ns > WEAVE_PF_LOG_PERIOD_NS) {
 		mc->weave.pf_last_log_ns = weave_start_ns;
 		const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(&mc->weave.pf, weave_start_ns);
+		const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&mc->weave.pf);
 		if (st.accepted != 0 || st.rejected != 0) {
 			U_LOG_I("#206: weave->scanout residual over 5 s (present feedback) — n=%" PRIu64
 			        " median %.2f ms%s, min %.2f ms, max %.2f ms, rejected %" PRIu64,
 			        st.accepted, st.median_ns / 1e6, st.median_ns == 0 ? " (unknown)" : "", st.min_ns / 1e6,
 			        st.max_ns / 1e6, st.rejected);
+			const uint64_t landed = g.landed[0] + g.landed[1] + g.landed[2] + g.landed[3];
+			const uint64_t stated = g.exact + g.late + g.early;
+			const double lp = landed != 0 ? 100.0 / (double)landed : 0.0;
+			const double sp = stated != 0 ? 100.0 / (double)stated : 0.0;
+			// Both modes log the same numbers: the before/after figure is "exact".
+			U_LOG_I("#206: weave horizon over 5 s — mode %s, published grid %" PRIu64 " / median %" PRIu64
+			        " / none %" PRIu64
+			        "; landed on vsync #1 %.0f%% #2 %.0f%% #3 %.0f%% #4+ %.0f%% after weave start",
+			        grid_on ? "grid" : "median", g.published[COMP_WEAVE_PF_SOURCE_GRID],
+			        g.published[COMP_WEAVE_PF_SOURCE_MEDIAN], g.published[COMP_WEAVE_PF_SOURCE_NONE],
+			        g.landed[0] * lp, g.landed[1] * lp, g.landed[2] * lp, g.landed[3] * lp);
+			U_LOG_I(
+			    "#206: weave horizon over 5 s — stated minus actual scan-out of %" PRIu64
+			    " weaves (unstated %" PRIu64
+			    "): exact %.0f%% late %.0f%% early %.0f%% (half-period bins), "
+			    "median %+.2f ms, |err| p50 %.2f p95 %.2f max %.2f ms; period %.3f ms, deadline %.2f ms, "
+			    "period changes %u",
+			    stated, g.unstated, g.exact * sp, g.late * sp, g.early * sp, g.err_median_ms,
+			    g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms, g.period_ns / 1e6,
+			    g.deadline_ns / 1e6, g.period_changes);
 		}
 	}
+	return horizon_ns != 0 ? weave_start_ns + horizon_ns : 0;
 }
 
 void
@@ -1157,18 +1411,21 @@ weave_sync_poll_and_close(int fd)
 static void
 weave_sync_destroy_sems(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	VkSemaphore *sems[] = {&mc->weave.sync_acquire_sem, &mc->weave.sync_pre_sem, &mc->weave.sync_dp_sem,
-	                       &mc->weave.sync_release_sem};
-	for (size_t i = 0; i < ARRAY_SIZE(sems); i++) {
-		if (*sems[i] != VK_NULL_HANDLE) {
-			vk->vkDestroySemaphore(vk->device, *sems[i], NULL);
-			*sems[i] = VK_NULL_HANDLE;
+	for (uint32_t f = 0; f < COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES; f++) {
+		struct comp_multi_weave_android_frame *fr = &mc->weave.frames[f];
+		VkSemaphore *sems[] = {&fr->sync_acquire_sem, &fr->sync_pre_sem, &fr->sync_dp_sem,
+		                       &fr->sync_release_sem};
+		for (size_t i = 0; i < ARRAY_SIZE(sems); i++) {
+			if (*sems[i] != VK_NULL_HANDLE) {
+				vk->vkDestroySemaphore(vk->device, *sems[i], NULL);
+				*sems[i] = VK_NULL_HANDLE;
+			}
 		}
 	}
 	mc->weave.sync_sems_ok = false;
 }
 
-//! Create the four semaphores once; false = this device cannot do the GPU chain.
+//! Create every slot's four semaphores once; false = this device cannot do the GPU chain.
 static bool
 weave_sync_ensure_sems(struct vk_bundle *vk, struct multi_compositor *mc)
 {
@@ -1188,13 +1445,16 @@ weave_sync_ensure_sems(struct vk_bundle *vk, struct multi_compositor *mc)
 	    .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
 	};
 	VkSemaphoreCreateInfo exportable = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &export_info};
-	if (vk->vkCreateSemaphore(vk->device, &plain, NULL, &mc->weave.sync_acquire_sem) != VK_SUCCESS ||
-	    vk->vkCreateSemaphore(vk->device, &plain, NULL, &mc->weave.sync_pre_sem) != VK_SUCCESS ||
-	    vk->vkCreateSemaphore(vk->device, &plain, NULL, &mc->weave.sync_dp_sem) != VK_SUCCESS ||
-	    vk->vkCreateSemaphore(vk->device, &exportable, NULL, &mc->weave.sync_release_sem) != VK_SUCCESS) {
-		U_LOG_W("weave v20: sync semaphore creation failed — fences stay CPU-side");
-		weave_sync_destroy_sems(vk, mc);
-		return false;
+	for (uint32_t f = 0; f < mc->weave.frame_count; f++) {
+		struct comp_multi_weave_android_frame *fr = &mc->weave.frames[f];
+		if (vk->vkCreateSemaphore(vk->device, &plain, NULL, &fr->sync_acquire_sem) != VK_SUCCESS ||
+		    vk->vkCreateSemaphore(vk->device, &plain, NULL, &fr->sync_pre_sem) != VK_SUCCESS ||
+		    vk->vkCreateSemaphore(vk->device, &plain, NULL, &fr->sync_dp_sem) != VK_SUCCESS ||
+		    vk->vkCreateSemaphore(vk->device, &exportable, NULL, &fr->sync_release_sem) != VK_SUCCESS) {
+			U_LOG_W("weave v20: sync semaphore creation failed — fences stay CPU-side");
+			weave_sync_destroy_sems(vk, mc);
+			return false;
+		}
 	}
 	mc->weave.sync_sems_ok = true;
 	return true;
@@ -1239,25 +1499,40 @@ weave_sync_import(struct vk_bundle *vk, VkSemaphore sem, int fd)
 }
 
 /*!
- * Wait the previous submit's fence if it returned asynchronously (v20). Must run
- * before anything reuses the command buffers or releases a resource that frame
- * may still read. False = still not done after 1 s (the submit is refused; the
- * fence stays pending and the next submit re-waits it).
+ * Wait one slot's fence if its submit returned asynchronously (v20). Must run
+ * before anything reuses that slot's command buffers or semaphores. False =
+ * still not done after 1 s (the submit is refused; the fence stays pending and
+ * the next submit on this slot re-waits it).
  */
 static bool
-weave_sync_wait_prev(struct vk_bundle *vk, struct multi_compositor *mc)
+weave_frame_wait(struct vk_bundle *vk, struct comp_multi_weave_android_frame *fr)
 {
-	if (!mc->weave.fence_pending) {
+	if (!fr->fence_pending) {
 		return true;
 	}
-	VkResult ret = vk->vkWaitForFences(vk->device, 1, &mc->weave.fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
+	VkResult ret = vk->vkWaitForFences(vk->device, 1, &fr->fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
 	if (ret != VK_SUCCESS) {
-		U_LOG_E("weave v20: previous weave did not complete within 1s: %s", vk_result_string(ret));
+		U_LOG_E("weave v20: an earlier weave did not complete within 1s: %s", vk_result_string(ret));
 		return false;
 	}
-	vk->vkResetFences(vk->device, 1, &mc->weave.fence);
-	mc->weave.fence_pending = false;
+	vk->vkResetFences(vk->device, 1, &fr->fence);
+	fr->fence_pending = false;
 	return true;
+}
+
+/*!
+ * Wait every slot (v20). For what any in-flight frame may still read and is
+ * about to be destroyed: a re-imported input or overlay. Rare — the caches are
+ * keyed by buffer id and a caller re-sends the same buffers.
+ */
+static bool
+weave_frames_wait_all(struct vk_bundle *vk, struct multi_compositor *mc)
+{
+	bool ok = true;
+	for (uint32_t i = 0; i < mc->weave.frame_count; i++) {
+		ok = weave_frame_wait(vk, &mc->weave.frames[i]) && ok;
+	}
+	return ok;
 }
 
 /*
@@ -1277,9 +1552,18 @@ comp_multi_weave_bind_window(struct xrt_compositor *xc, uint64_t window_id)
 	os_mutex_lock(&mc->weave.mutex);
 	// Opaque on Android: there is no window handle the runtime can act on. The
 	// geometry that actually matters arrives through set_window_geometry.
+	const bool first = !mc->weave.window_bound;
+	const bool changed = first || mc->weave.window_id != window_id;
+	mc->weave.window_bound = true;
 	mc->weave.window_id = window_id;
 	os_mutex_unlock(&mc->weave.mutex);
-	U_LOG_W("weave(#1036): bound present-owner window id 0x%" PRIx64, window_id);
+	// A present-owner may re-bind on every move: one WARN for the session's
+	// first bind, INFO when the id changes, silence on a repeat (as Linux).
+	if (first) {
+		U_LOG_W("weave(#1036): bound present-owner window id 0x%" PRIx64, window_id);
+	} else if (changed) {
+		U_LOG_I("weave(#1036): present-owner window id now 0x%" PRIx64, window_id);
+	}
 	return true;
 }
 
@@ -1300,6 +1584,7 @@ comp_multi_weave_set_window_geometry(struct xrt_compositor *xc,
 	const bool changed = !mc->weave.have_geometry || mc->weave.win_x != origin_x || mc->weave.win_y != origin_y ||
 	                     mc->weave.win_w != client_w || mc->weave.win_h != client_h ||
 	                     mc->weave.win_display_id != display_id;
+	const bool geometry_lifecycle = !mc->weave.have_geometry || mc->weave.win_display_id != display_id;
 	mc->weave.have_geometry = true;
 	mc->weave.win_x = origin_x;
 	mc->weave.win_y = origin_y;
@@ -1309,10 +1594,12 @@ comp_multi_weave_set_window_geometry(struct xrt_compositor *xc,
 	mc->weave.geometry_dirty = mc->weave.geometry_dirty || changed;
 	os_mutex_unlock(&mc->weave.mutex);
 	if (changed) {
-		// Lifecycle event (the present-owner's window moved / resized), and the
-		// caller is expected to re-publish every frame — so log only on change.
-		U_LOG_W("weave(#1036): present-owner window %d,%d %ux%u on display %d", origin_x, origin_y, client_w,
-		        client_h, display_id);
+		// The caller re-publishes every frame and a drag / resize changes the
+		// rect on every one: WARN for the first geometry and a display change,
+		// INFO for a move or resize.
+		U_LOG_IFL((geometry_lifecycle ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
+		          "weave(#1036): present-owner window %d,%d %ux%u on display %d", origin_x, origin_y, client_w,
+		          client_h, display_id);
 	}
 	return true;
 }
@@ -2207,6 +2494,19 @@ comp_multi_weave_android_set_sync(struct xrt_compositor *xc, int acquire_fence_f
 	os_mutex_unlock(&mc->weave.mutex);
 }
 
+void
+comp_multi_weave_android_note_ipc(struct xrt_compositor *xc, enum comp_weave_ipc kind)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || !debug_get_bool_option_android_weave_stage_trace()) {
+		return;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&mc->weave.mutex);
+	comp_weave_stage_note_ipc(&mc->weave.stages, kind);
+	os_mutex_unlock(&mc->weave.mutex);
+}
+
 int
 comp_multi_weave_android_take_sync_result(struct xrt_compositor *xc)
 {
@@ -2579,6 +2879,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	(void)flat_rect_count;
 	(void)flat_rects;
 
+	// Stage timing: entry of the handler's weave (see weave_stage_record).
+	const uint64_t t_entry = os_monotonic_get_ns();
+
 	struct multi_compositor *mc = multi_compositor(xc);
 	if (mc == NULL || mc->msc == NULL || in_handle == XRT_GRAPHICS_BUFFER_HANDLE_INVALID) {
 		return false;
@@ -2609,6 +2912,12 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	bool dp_dropped = false;       // ... and reported the frame dropped
 	bool capturing = false;        // #2501: this submit consumed a capture trigger
 	uint64_t weave_start_ns = 0;   // v21: stamped right before process_atlas
+	uint64_t weave_stated_ns = 0;  // v21: the scan-out published for this weave (0 = none)
+	struct comp_multi_weave_android_frame *fr = NULL; // this submit's ring slot
+	uint32_t fr_index = 0;
+	// Stage stamps (0 = not reached): previous-slot GPU wait, record start,
+	// process_atlas start / end, final submit start / completion.
+	uint64_t t_wait0 = 0, t_wait1 = 0, t_rec0 = 0, t_dp0 = 0, t_dp1 = 0, t_sub0 = 0, t_sub1 = 0;
 
 	bool ok = false;
 	do {
@@ -2616,13 +2925,20 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			break;
 		}
 
-		// v20: a previous submit that returned without the CPU wait must be
-		// done before anything below reuses its command buffers or releases a
-		// resource it reads. No-op for a caller that never asked for a release
-		// fence (fence_pending is only ever set by one).
-		if (!weave_sync_wait_prev(vk, mc)) {
+		// v20 frame ring: record into the next slot, waiting only ITS previous
+		// submit — the one frame_count submits back — before reusing its
+		// command buffers and semaphores. With one slot this is the pre-ring
+		// wait on the immediately previous weave, which held the caller's
+		// thread for about one GPU frame. No-op for a caller that never asked
+		// for a release fence (fence_pending is only ever set by one).
+		fr_index = mc->weave.frame_next;
+		fr = &mc->weave.frames[fr_index];
+		t_wait0 = os_monotonic_get_ns();
+		if (!weave_frame_wait(vk, fr)) {
 			break;
 		}
+		t_wait1 = os_monotonic_get_ns();
+		mc->weave.frame_next = (fr_index + 1) % mc->weave.frame_count;
 		if (mc->weave.sync_dirty) {
 			weave_sync_recreate_sems(vk, mc);
 		}
@@ -2676,6 +2992,10 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		const uint64_t input_id = weave_ahb_id((void *)input);
 		if (mc->weave.in_image == VK_NULL_HANDLE ||
 		    !weave_ahb_matches(mc->weave.in_ahb, mc->weave.in_ahb_id, (void *)input, input_id)) {
+			// An earlier slot may still be reading the cached import.
+			if (!weave_frames_wait_all(vk, mc)) {
+				break;
+			}
 			weave_release_input(vk, mc);
 			if (!weave_import_ahb(vk, (void *)input,
 			                      XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC,
@@ -2717,6 +3037,10 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		if (overlay != XRT_GRAPHICS_BUFFER_HANDLE_INVALID &&
 		    (mc->weave.overlay_image == VK_NULL_HANDLE ||
 		     !weave_ahb_matches(mc->weave.overlay_ahb, mc->weave.overlay_ahb_id, (void *)overlay, overlay_id))) {
+			// An earlier slot may still be reading the cached import.
+			if (!weave_frames_wait_all(vk, mc)) {
+				break;
+			}
 			weave_release_overlay(vk, mc);
 			if (weave_import_ahb(
 			        vk, (void *)overlay,
@@ -2831,8 +3155,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 				mc->weave.sbs_h = want_h;
 				mc->weave.sbs_first_use = true;
 			}
-			U_LOG_W("weave(#1036): output %ux%u (%s layout)", want_w, want_h,
-			        nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"));
+			// The first output is a WARN; a re-allocation follows every resize step.
+			U_LOG_IFL((mc->weave.out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO),
+			          u_log_get_global_level(), "weave(#1036): output %ux%u (%s layout)", want_w, want_h,
+			          nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"));
+			mc->weave.out_allocs_logged++;
 		}
 
 		// v6 crop staging: (re)create when the packed region is smaller than the
@@ -2855,15 +3182,17 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			mc->weave.crop_first_use = true;
 		}
 
-		// #2501: file-trigger capture. One poll per submit (the previous submit's
-		// fence is retired by now); only a submit that consumed a trigger records
-		// readbacks (input / atlas / overlay / woven) and writes the PNGs after
-		// its own completion.
+		// #2501: file-trigger capture. One poll per submit; only a submit that
+		// consumed a trigger records readbacks (input / atlas / overlay / woven)
+		// and writes the PNGs after its own completion. A capturing submit
+		// completes synchronously, so its readback buffers are idle before any
+		// later submit (whatever its ring slot) can poll again.
 		pthread_once(&weave_capture_dir_once, weave_capture_resolve_dir);
 		capturing = comp_multi_weave_capture_begin(&mc->weave.capture, vk);
 
 		// ---- Record ----
-		VkCommandBuffer cmd = mc->weave.cmd;
+		t_rec0 = os_monotonic_get_ns();
+		VkCommandBuffer cmd = fr->cmd;
 		vk->vkResetCommandBuffer(cmd, 0);
 		VkCommandBufferBeginInfo begin = {
 		    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -3124,7 +3453,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &sbs_to_attach);
 
 			if (copy_count > 0 || clear_count > 0) {
-				vk_local2d_composite_begin_frame(&mc->weave.unsqueeze, vk);
+				(void)vk_local2d_composite_begin_frame_slot(&mc->weave.unsqueeze, vk, fr_index);
 				if (!vk_local2d_composite_clamped_copy(
 				        &mc->weave.unsqueeze, vk, cmd, mc->weave.sbs_fb, mc->weave.sbs_w,
 				        mc->weave.sbs_h, mc->weave.in_view, mc->weave.in_w, mc->weave.in_h, clears,
@@ -3407,8 +3736,13 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			    (struct xrt_display_processor_vk *)mc->weave.dp, mc->weave.win_x, mc->weave.win_y,
 			    dp_w, dp_h, mc->weave.win_display_id);
 			if (mc->weave.geometry_dirty) {
+				// Dirty on every drag step: WARN once per verdict, INFO after.
 				mc->weave.geometry_dirty = false;
-				U_LOG_W("weave(#1036): window rect %s the DP phase slot", fed ? "fed to" : "NOT accepted by");
+				const int verdict = fed ? 1 : 2;
+				U_LOG_IFL((mc->weave.rect_fed_logged != verdict ? U_LOGGING_WARN : U_LOGGING_INFO),
+				          u_log_get_global_level(), "weave(#1036): window rect %s the DP phase slot",
+				          fed ? "fed to" : "NOT accepted by");
+				mc->weave.rect_fed_logged = verdict;
 			}
 		}
 
@@ -3509,8 +3843,8 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// set_target_color_view lies between here and process_atlas. A DP that
 		// lacks the slot or declines it gets the v9 frame.
 		if (sync_gpu && weave_split) {
-			if (xrt_display_processor_vk_set_weave_sync(dp_vk, (VkSemaphore_XDP)mc->weave.sync_pre_sem, 0,
-			                                            (VkSemaphore_XDP)mc->weave.sync_dp_sem, 0)) {
+			if (xrt_display_processor_vk_set_weave_sync(dp_vk, (VkSemaphore_XDP)fr->sync_pre_sem, 0,
+			                                            (VkSemaphore_XDP)fr->sync_dp_sem, 0)) {
 				dp_sync_armed = true;
 				weave_sync_log_mode(mc, WEAVE_SYNC_MODE_GPU_DP_CHAIN);
 			} else {
@@ -3528,11 +3862,15 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// An import failure CPU-polls it instead and keeps the release chain.
 		if (sync_gpu && acquire_fd >= 0) {
 			const int dup_fd = fcntl(acquire_fd, F_DUPFD_CLOEXEC, 0);
-			if (dup_fd >= 0 && weave_sync_import(vk, mc->weave.sync_acquire_sem, dup_fd)) {
+			if (dup_fd >= 0 && weave_sync_import(vk, fr->sync_acquire_sem, dup_fd)) {
 				close(acquire_fd);
 				acquire_imported = true;
 			} else {
-				U_LOG_W("weave v20: acquire sync_file import failed — CPU-polling it this frame");
+				// Once per session at WARN: a failing import fails every frame.
+				U_LOG_IFL((mc->weave.sync_import_warned ? U_LOGGING_INFO : U_LOGGING_WARN),
+				          u_log_get_global_level(),
+				          "weave v20: acquire sync_file import failed — CPU-polling it this frame");
+				mc->weave.sync_import_warned = true;
 				const bool signalled = weave_sync_poll_and_close(acquire_fd);
 				if (!signalled) {
 					acquire_fd = -1;
@@ -3551,12 +3889,12 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			VkSubmitInfo pre_submit = {
 			    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 			    .waitSemaphoreCount = acquire_imported ? 1u : 0u,
-			    .pWaitSemaphores = &mc->weave.sync_acquire_sem,
+			    .pWaitSemaphores = &fr->sync_acquire_sem,
 			    .pWaitDstStageMask = &sync_wait_stage,
 			    .commandBufferCount = 1,
 			    .pCommandBuffers = &cmd,
 			    .signalSemaphoreCount = dp_sync_armed ? 1u : 0u,
-			    .pSignalSemaphores = &mc->weave.sync_pre_sem,
+			    .pSignalSemaphores = &fr->sync_pre_sem,
 			};
 			vk_queue_lock(vk->main_queue);
 			VkResult pre_ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &pre_submit, VK_NULL_HANDLE);
@@ -3567,9 +3905,10 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			}
 			acquire_consumed = acquire_imported;
 			// Everything after the weave records into the second buffer; the
-			// final submit + fence + wait below then retire BOTH batches (same
-			// queue, in order), so next frame's reset of either is safe.
-			cmd = mc->weave.cmd_post;
+			// final submit's fence then retires BOTH batches (same queue, in
+			// order), so the next submit on this slot may reset either once
+			// it has waited that fence.
+			cmd = fr->cmd_post;
 			vk->vkResetCommandBuffer(cmd, 0);
 			VkCommandBufferBeginInfo post_begin = {
 			    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -3591,10 +3930,13 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// this is the instant its eye prediction is anchored to (the in-process
 		// route stamps its weave start at the same place relative to the weave:
 		// after any wait, before the DP call). Recorded against this submit's
-		// fence value below; the horizon published now is the median of what
-		// the caller reported for earlier frames (0 = unknown, DP default).
+		// fence value below; the horizon published now is the vsync this weave
+		// is predicted to hit (or, until the grid is established or with
+		// debug.dxr.weave_pf_grid=0, the median of what the caller reported for
+		// earlier frames; 0 = unknown, DP default). See weave_pf_publish.
 		weave_start_ns = os_monotonic_get_ns();
-		weave_pf_publish(mc, weave_start_ns);
+		t_dp0 = weave_start_ns;
+		weave_stated_ns = weave_pf_publish(mc, weave_start_ns);
 
 		// ONE process_atlas per submit. Legacy/batch: 2x1 SBS, per-eye dims = the
 		// window. v6: the caller's grid at content_view dims.
@@ -3610,6 +3952,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		                                    (VkFormat_XDP)WEAVE_VK_FORMAT,          //
 		                                    0, 0, 0, 0);
 		atlas_done = true;
+		t_dp1 = os_monotonic_get_ns();
 		// v20: a dropped frame may not have signalled dp_sem (the slot contract
 		// asks the DP to signal anyway, but the runtime does not bet a GPU hang
 		// on it): no GPU wait on it, CPU completion, fresh semaphores next time.
@@ -3693,7 +4036,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 				                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0,
 				                         NULL, 1, &out_weave_to_blend);
 
-				vk_local2d_composite_begin_frame(&mc->weave.overlay_blend, vk);
+				(void)vk_local2d_composite_begin_frame_slot(&mc->weave.overlay_blend, vk, fr_index);
 				vk_local2d_composite_flatten_draw(&mc->weave.overlay_blend, vk, cmd, mc->weave.out_fb,
 				                                  mc->weave.out_w, mc->weave.out_h,
 				                                  mc->weave.overlay_view,                 //
@@ -3737,20 +4080,21 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		}
 
 		// ---- Submit + completion ----
+		t_sub0 = os_monotonic_get_ns();
 		// v9 (no sync chained): synchronous — the bounded CPU wait below, so the
 		// IPC reply IS the completion signal (the Android/macOS contract).
 		// v20 GPU chain: this batch waits the acquire (no split) and/or the DP's
 		// dp_sem, signals release_sem, and its SYNC_FD export is the caller's
-		// release fence; the CPU wait moves to the top of the next submit.
+		// release fence; the CPU wait moves to the next submit on this slot.
 		VkSemaphore final_waits[2];
 		VkPipelineStageFlags final_stages[2];
 		uint32_t final_wait_count = 0;
 		if (!weave_split && acquire_imported) {
-			final_waits[final_wait_count] = mc->weave.sync_acquire_sem;
+			final_waits[final_wait_count] = fr->sync_acquire_sem;
 			final_stages[final_wait_count++] = sync_wait_stage;
 		}
 		if (dp_sync_armed && !dp_dropped) {
-			final_waits[final_wait_count] = mc->weave.sync_dp_sem;
+			final_waits[final_wait_count] = fr->sync_dp_sem;
 			final_stages[final_wait_count++] = sync_wait_stage;
 		}
 		// #2501: a capturing submit completes synchronously (release -1 is a
@@ -3764,10 +4108,10 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		    .commandBufferCount = 1,
 		    .pCommandBuffers = &cmd,
 		    .signalSemaphoreCount = signal_release ? 1u : 0u,
-		    .pSignalSemaphores = &mc->weave.sync_release_sem,
+		    .pSignalSemaphores = &fr->sync_release_sem,
 		};
 		vk_queue_lock(vk->main_queue);
-		VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, mc->weave.fence);
+		VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, fr->fence);
 		vk_queue_unlock(vk->main_queue);
 		if (ret != VK_SUCCESS) {
 			U_LOG_E("weave(#1036): vkQueueSubmit failed: %s", vk_result_string(ret));
@@ -3781,7 +4125,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		if (signal_release) {
 			VkSemaphoreGetFdInfoKHR get_info = {
 			    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-			    .semaphore = mc->weave.sync_release_sem,
+			    .semaphore = fr->sync_release_sem,
 			    .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
 			};
 			int release_fd = -1;
@@ -3791,7 +4135,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 				// caller is answered without our CPU wait.
 				mc->weave.sync_release_fd = release_fd;
 				mc->weave.sync_have_release = true;
-				mc->weave.fence_pending = true;
+				fr->fence_pending = true;
 				completed_async = true;
 			} else {
 				// release_sem now holds a signal nobody consumes: synchronous
@@ -3804,14 +4148,14 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		if (!completed_async) {
 			// Bounded wait (#967b style): a wedged vendor weaver must not hang
 			// the caller's present thread forever behind a synchronous IPC call.
-			ret =
-			    vk->vkWaitForFences(vk->device, 1, &mc->weave.fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
-			vk->vkResetFences(vk->device, 1, &mc->weave.fence);
+			ret = vk->vkWaitForFences(vk->device, 1, &fr->fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
+			vk->vkResetFences(vk->device, 1, &fr->fence);
 			if (ret != VK_SUCCESS) {
 				U_LOG_E("weave(#1036): weave did not complete within 1s: %s", vk_result_string(ret));
 				break;
 			}
 		}
+		t_sub1 = os_monotonic_get_ns();
 		if (dp_dropped) {
 			// The DP cannot know whether its vendor weaver consumed pre_sem on a
 			// drop (and must not wait it twice), and it signals dp_sem itself
@@ -3841,7 +4185,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 
 		mc->weave.fence_value++;
 		// v21: the caller's present feedback names this frame by this value.
-		comp_weave_pf_record(&mc->weave.pf, mc->weave.fence_value, weave_start_ns);
+		comp_weave_pf_record_stated(&mc->weave.pf, mc->weave.fence_value, weave_start_ns, weave_stated_ns);
 		mc->weave.last_submit_ns = os_monotonic_get_ns(); // #1278 idle tracking
 		if (mc->weave.idle_released) {
 			// #1278: weaving resumed after an idle release. The lens re-binds
@@ -3898,6 +4242,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		}
 		mc->weave.sync_have_release = false;
 		mc->weave.sync_release_fd = -1;
+	}
+
+	const uint64_t t_return = os_monotonic_get_ns();
+	if (debug_get_bool_option_android_weave_stage_trace()) {
+		weave_stage_record(mc, ok, t_entry, t_wait0, t_wait1, t_rec0, t_dp0, t_dp1, t_sub0, t_sub1, t_return);
 	}
 
 	os_mutex_unlock(&mc->weave.mutex);
@@ -4030,10 +4379,16 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 		// v20: the queue is idle (above), so no batch still waits or signals these.
 		weave_sync_destroy_sems(vk, mc);
 		mc->weave.sync_sems_tried = false;
-		mc->weave.fence_pending = false;
-		if (mc->weave.fence != VK_NULL_HANDLE) {
-			vk->vkDestroyFence(vk->device, mc->weave.fence, NULL);
-			mc->weave.fence = VK_NULL_HANDLE;
+		for (uint32_t i = 0; i < COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES; i++) {
+			struct comp_multi_weave_android_frame *fr = &mc->weave.frames[i];
+			fr->fence_pending = false;
+			if (fr->fence != VK_NULL_HANDLE) {
+				vk->vkDestroyFence(vk->device, fr->fence, NULL);
+				fr->fence = VK_NULL_HANDLE;
+			}
+			// Freed with the pool below.
+			fr->cmd = VK_NULL_HANDLE;
+			fr->cmd_post = VK_NULL_HANDLE;
 		}
 		if (mc->weave.cmd_pool != VK_NULL_HANDLE) {
 			vk->vkDestroyCommandPool(vk->device, mc->weave.cmd_pool, NULL);
@@ -4052,8 +4407,23 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 	mc->weave.sync_requested = false;
 	mc->weave.engine_initialized = false;
 	os_mutex_unlock(&mc->weave.mutex);
-	os_mutex_destroy(&mc->weave.mutex);
+
+	// Retire the mutex under list_and_timing_lock. The IPC mainloop's
+	// convergence pass (android_window_transition_locked, #1278 weave-idle
+	// edge) reads mutex_initialized and then takes this mutex, both with
+	// list_and_timing_lock held — so clearing the flag under that lock means
+	// the pass is either done with the mutex or will never touch it again.
+	// Destroying it with the flag still set let the pass lock a destroyed
+	// mutex and never wake (an emulator's pause -> resume freeze). Lock order is
+	// list_and_timing_lock -> weave.mutex everywhere; nothing is held here.
+	if (mc->msc != NULL) {
+		os_mutex_lock(&mc->msc->list_and_timing_lock);
+	}
 	mc->weave.mutex_initialized = false;
+	if (mc->msc != NULL) {
+		os_mutex_unlock(&mc->msc->list_and_timing_lock);
+	}
+	os_mutex_destroy(&mc->weave.mutex);
 }
 
 #endif // XRT_OS_ANDROID

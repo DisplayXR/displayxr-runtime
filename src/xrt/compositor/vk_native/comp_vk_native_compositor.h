@@ -357,6 +357,19 @@ bool
 comp_vk_native_compositor_request_display_mode(struct xrt_compositor *xc, bool enable_3d);
 
 /*!
+ * Whether this compositor weaves: it holds a display processor, or has a factory that
+ * will create one with its first target. False means the session's frames reach the
+ * panel unwoven from here (e.g. the vendor plug-in's VK DP factory was refused); the
+ * weave, if any, is the system compositor's (Android in-process, #1031).
+ *
+ * A lock-free read for status reporting; never use it to gate a DP call.
+ *
+ * @ingroup comp_vk_native
+ */
+bool
+comp_vk_native_compositor_has_weaver(struct xrt_compositor *xc);
+
+/*!
  * ADR-062 D1: the session's window is hidden on its 3D screen (debounced; the
  * lens wish is 2D while it is). For the state tracker's events: it reports the
  * visibility-driven lens edges and answers a 3D request made while hidden

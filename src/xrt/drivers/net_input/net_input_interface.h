@@ -14,8 +14,8 @@
  *
  * Derived from Monado's removed `remote` driver (r_hub/r_device),
  * modernized: versioned handshake, per-message framing, controllers
- * only (no head), poses pushed into `m_relation_history` and predicted
- * at the requested timestamp.
+ * or the rig (never the head), poses pushed into `m_relation_history`
+ * and predicted at the requested timestamp.
  *
  * @author David Fattal
  * @ingroup drv_net_input
@@ -26,6 +26,7 @@
 #include "xrt/xrt_input_plugin.h"
 #include "xrt/xrt_results.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -36,17 +37,34 @@ struct xrt_device;
 
 /*!
  * Create the net_input hub (loopback listen socket + feed thread) and
- * its left+right motion-controller devices. The hub's lifetime is
- * refcounted onto the two devices — when the runtime destroys the last
- * one, the thread is stopped and the sockets closed.
+ * its devices. The hub's lifetime is refcounted onto the devices — when
+ * the runtime destroys the last one, the thread is stopped and the
+ * sockets closed.
  *
- * @param port TCP port to listen on (loopback only); 0 = default
- *             @ref NET_INPUT_DEFAULT_PORT.
+ * - @p navigation false: the left+right motion controllers, fed by STATE
+ *   messages (the behaviour before NAV existed, bit for bit).
+ * - @p navigation true: ONE `XRT_DEVICE_TYPE_NAVIGATION` device, fed by
+ *   NAV messages (the rig role, discovery spec §4b), and no controllers.
+ *   A navigating provider's controllers must be display-plane-relative
+ *   (`RIG_LOCAL`, §4b.4) while the STATE wire format is stage-anchored, so
+ *   the two are not offered together; STATE messages are then parsed and
+ *   ignored.
+ *
+ * @param port        TCP port to listen on (loopback only); 0 = default
+ *                    @ref NET_INPUT_DEFAULT_PORT.
+ * @param navigation  see above.
+ * @param out_devices receives the devices, in that order.
+ * @param max_count   capacity of @p out_devices (2 suffices for both).
+ * @param out_count   number written.
  *
  * @ingroup drv_net_input
  */
 xrt_result_t
-net_input_create_devices(uint16_t port, struct xrt_device **out_left, struct xrt_device **out_right);
+net_input_create_devices(uint16_t port,
+                         bool navigation,
+                         struct xrt_device **out_devices,
+                         uint32_t max_count,
+                         uint32_t *out_count);
 
 /*!
  * Is a feeder currently connected? For a wire-protocol provider the peer

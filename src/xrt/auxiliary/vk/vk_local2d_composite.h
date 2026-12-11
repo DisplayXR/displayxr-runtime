@@ -26,7 +26,9 @@
  * transitions (this mirrors `vk_hud_blend_draw_no_layout`). Descriptor sets are
  * allocated from an internal pool that the caller resets once per frame via
  * vk_local2d_composite_begin_frame() — valid because the vk_native compositor
- * drains the GPU (vkQueueWaitIdle) at the end of every frame.
+ * drains the GPU (vkQueueWaitIdle) at the end of every frame. A caller with
+ * frames in flight rotates per-frame pools with
+ * vk_local2d_composite_begin_frame_slot() instead.
  *
  * @author David Fattal
  * @ingroup aux_vk
@@ -44,6 +46,8 @@ extern "C" {
 //! Bounded by XRT_MAX_LAYERS Local2D layers + a little headroom; the pool is
 //! reset each frame so this is a per-frame, not lifetime, ceiling.
 #define VK_LOCAL2D_MAX_SETS 65 // +1: the weave snapshot draw (DXR_VK_ZONES_COPY_TO_DRAW)
+//! Descriptor pools a caller can rotate through with vk_local2d_composite_begin_frame_slot.
+#define VK_LOCAL2D_FRAME_POOLS 3
 
 /*!
  * Vulkan resources for the masked 2D-over-3D composite.
@@ -99,7 +103,14 @@ struct vk_local2d_composite
 	VkRenderPass snapshot_rp; //!< snapshot_fmt, LOAD_OP_DONT_CARE.
 	VkPipeline snapshot_pipe; //!< flatten shader, blend OFF.
 
-	VkDescriptorPool desc_pool; //!< Reset each frame by begin_frame.
+	VkDescriptorPool desc_pool; //!< The current frame's pool; reset by begin_frame / begin_frame_slot.
+	/*!
+	 * One pool per frame slot. [0] is created by init and is what begin_frame
+	 * resets; the others are created on first use by begin_frame_slot, for a
+	 * caller that records the next frame while an earlier one is still on the
+	 * GPU (a pool must not be reset while a pending command buffer uses its sets).
+	 */
+	VkDescriptorPool frame_pools[VK_LOCAL2D_FRAME_POOLS];
 
 	bool initialized;
 };
@@ -238,6 +249,20 @@ vk_local2d_composite_snapshot_draw(struct vk_local2d_composite *lc,
  */
 void
 vk_local2d_composite_begin_frame(struct vk_local2d_composite *lc, struct vk_bundle *vk);
+
+/*!
+ * begin_frame for a caller that keeps several frames in flight: select frame
+ * slot @p slot's descriptor pool (created on first use) and reset it. The
+ * caller must know that slot's previous frame has completed on the GPU — a
+ * slot is typically tied to a command buffer + fence the caller waits before
+ * reusing. Slot 0 is the pool vk_local2d_composite_begin_frame resets.
+ *
+ * @return false if @p slot is out of range or its pool could not be created
+ *         (nothing was reset; draw calls then use the previous slot's pool).
+ * @ingroup aux_vk
+ */
+bool
+vk_local2d_composite_begin_frame_slot(struct vk_local2d_composite *lc, struct vk_bundle *vk, uint32_t slot);
 
 /*!
  * Rasterize an R8 zone mask: LOAD_OP_CLEAR fills the whole attachment with

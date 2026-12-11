@@ -204,17 +204,40 @@ TEST_CASE("lift mailbox: the worker never overwrites the latest or a pinned slot
 	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned, nullptr));
 	CHECK(pinned == a);
 
-	// Worker publishes B into the other slot — allowed.
+	static_assert(U_LIFT_RING_SIZE == 3, "this test walks a three-slot ring");
+
+	// Worker publishes B into a free slot — allowed.
 	submit(mb, 2, 20);
 	REQUIRE(convert(mb, 21, 22));
 	int32_t b = mb.latest;
 	CHECK(b != a);
 
-	// Next result: the only non-latest slot is A, still pinned → must wait.
+	// The weave still holds A when the next result is ready (the case that cost
+	// ~13 ms a frame with two slots): the third slot takes it, no wait.
+	submit(mb, 3, 30);
+	REQUIRE(convert(mb, 31, 32));
+	int32_t c = mb.latest;
+	CHECK(c != a);
+	CHECK(c != b);
+
+	// A consumer pins C too: the latest (C) and A are off limits, B is writable.
+	int32_t pinned_c = -1;
+	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned_c, nullptr));
+	CHECK(pinned_c == c);
 	int32_t o = -1;
+	REQUIRE(u_lift_mailbox_begin_output(&mb, &o));
+	CHECK(o == b);
+	u_lift_mailbox_abort_output(&mb, o);
+
+	// Every non-latest slot pinned → must wait.
+	int32_t pinned_b = -1;
+	submit(mb, 4, 40);
+	REQUIRE(convert(mb, 41, 42)); // into B: B latest, A and C pinned
+	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &pinned_b, nullptr));
+	CHECK(pinned_b == b);
 	CHECK_FALSE(u_lift_mailbox_begin_output(&mb, &o));
 
-	// Unpin → A becomes writable, B stays untouched.
+	// Unpin A → A becomes writable, the latest (B) stays untouched.
 	u_lift_mailbox_unpin(&mb, pinned);
 	REQUIRE(u_lift_mailbox_begin_output(&mb, &o));
 	CHECK(o == a);
@@ -223,8 +246,10 @@ TEST_CASE("lift mailbox: the worker never overwrites the latest or a pinned slot
 	u_lift_frame_meta m = {};
 	REQUIRE(u_lift_mailbox_pin_latest(&mb, false, &r, &m));
 	CHECK(r == b);
-	CHECK(m.frame_id == 2);
+	CHECK(m.frame_id == 4);
 	u_lift_mailbox_unpin(&mb, r);
+	u_lift_mailbox_unpin(&mb, pinned_b);
+	u_lift_mailbox_unpin(&mb, pinned_c);
 }
 
 TEST_CASE("lift mailbox: an abandoned conversion leaves the previous result in place", "[lift]")
@@ -795,4 +820,79 @@ TEST_CASE("lift letterbox: the line-sample profile equals the D3D11 reduction", 
 	CHECK(u_lift_letterbox_sample_pos(95, 96) == 95);
 	CHECK(u_lift_letterbox_sample_pos(0, 1920) == 10);
 	CHECK(u_lift_letterbox_sample_pos(95, 1920) == 1910);
+}
+
+
+/*
+ * The one-shot crop (u_lift_letterbox_measure_still): an Explore of a paused
+ * video sends ONE frame; its bars come off by the same policy a live stream
+ * settles on, so the splats are made from the picture only.
+ */
+namespace {
+//! A w x h RGBA frame: black, with a lit picture in [x0, x1) x [y0, y1).
+std::vector<uint8_t>
+still_frame(uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+	std::vector<uint8_t> px((size_t)w * h * 4u, 0);
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t x = 0; x < w; x++) {
+			uint8_t *p = &px[((size_t)y * w + x) * 4u];
+			p[3] = 255;
+			if (x >= x0 && x < x1 && y >= y0 && y < y1) {
+				p[0] = (uint8_t)(80 + (x * 7) % 120); // a textured picture, never black
+				p[1] = (uint8_t)(90 + (y * 5) % 110);
+				p[2] = 120;
+			}
+		}
+	}
+	return px;
+}
+} // namespace
+
+TEST_CASE("lift letterbox: one still frame is cropped to its picture", "[lift][letterbox]")
+{
+	u_lift_crop c = {};
+	SECTION("pillarbox: 4:3 in 16:9 (the YouTube frame on the win box)")
+	{
+		// 1920x1080 with a 1440x1080 picture centred: bars of 240 columns each side.
+		const std::vector<uint8_t> px = still_frame(1920, 1080, 240, 0, 1680, 1080);
+		REQUIRE(u_lift_letterbox_measure_still(px.data(), 1920, 1080, 1920 * 4, false, &c));
+		CHECK(c.left == 240);
+		CHECK(c.right == 240);
+		CHECK(c.top == 0);
+		CHECK(c.bottom == 0);
+	}
+	SECTION("letterbox: 2.39:1 in 16:9")
+	{
+		const std::vector<uint8_t> px = still_frame(1920, 1080, 0, 138, 1920, 941);
+		REQUIRE(u_lift_letterbox_measure_still(px.data(), 1920, 1080, 1920 * 4, false, &c));
+		CHECK(c.top == 138);
+		CHECK(c.bottom == 1080 - 941);
+		CHECK(c.left == 0);
+		CHECK(c.right == 0);
+	}
+	SECTION("a full-frame picture crops nothing")
+	{
+		const std::vector<uint8_t> px = still_frame(1280, 720, 0, 0, 1280, 720);
+		CHECK_FALSE(u_lift_letterbox_measure_still(px.data(), 1280, 720, 1280 * 4, false, &c));
+		CHECK_FALSE(u_lift_crop_active(&c));
+	}
+	SECTION("a black frame crops nothing (a fade is not a letterbox)")
+	{
+		const std::vector<uint8_t> px = still_frame(1280, 720, 0, 0, 0, 0);
+		CHECK_FALSE(u_lift_letterbox_measure_still(px.data(), 1280, 720, 1280 * 4, false, &c));
+		CHECK_FALSE(u_lift_crop_active(&c));
+	}
+	SECTION("a padded row stride is honoured")
+	{
+		const uint32_t w = 640, h = 360, stride = (w + 32) * 4;
+		const std::vector<uint8_t> tight = still_frame(w, h, 80, 0, 560, h);
+		std::vector<uint8_t> padded((size_t)stride * h, 0xEE); // lit padding must be ignored
+		for (uint32_t y = 0; y < h; y++) {
+			memcpy(&padded[(size_t)y * stride], &tight[(size_t)y * w * 4], (size_t)w * 4);
+		}
+		REQUIRE(u_lift_letterbox_measure_still(padded.data(), w, h, stride, false, &c));
+		CHECK(c.left == 80);
+		CHECK(c.right == 80);
+	}
 }

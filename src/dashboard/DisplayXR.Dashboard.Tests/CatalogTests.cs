@@ -36,6 +36,81 @@ public class CatalogTests
 
     // ── list --json ─────────────────────────────────────────────────────────
 
+    // An item with an external prerequisite whose installer is in the download cache, as is
+    // the item's: `download` 0, `install_size` both installers. Seen as "Download 638 KB".
+    private static string PrereqRow(string? installSize) => $$"""
+    {"schema":2,"items":[
+      {"id":"leia-conversion","name":"DXR Leia Conversion","class":"conversion_provider","registered_id":"leia-conversion",
+       "publisher":"displayxr","tier":"listed","installed":null,"available":"0.2.0","state":"not_installed","installable":true,
+       "receipt":false,"aliases":["leia_conversion"],"recommended":false,"research":false,"detected":"none",
+       "size":653328,"download":0,{{(installSize is null ? "" : $"\"install_size\":{installSize},")}}"compatible":true,
+       "prerequisites":[{"name":"Leia conversion runtime","met":false,"installable":true}]}
+    ]}
+    """;
+
+    [Fact]
+    public void SizeText_CountsAPrerequisitesInstallerWhenEverythingIsCached()
+    {
+        Assert.True(CatalogList.TryParse(PrereqRow("280042960"), out var list));
+        var i = Assert.Single(list!.Items);
+        Assert.Equal(280042960, i.InstallSize);
+        Assert.Equal("267 MB", i.SizeText); // not the item's own 638 KB
+
+        // An engine that predates `install_size`: the old fallback, unchanged.
+        Assert.True(CatalogList.TryParse(PrereqRow(null), out list));
+        Assert.Equal("638 KB", Assert.Single(list!.Items).SizeText);
+    }
+
+    [Fact]
+    public void Prerequisite_ThatTheCatalogReplaces_ReadsUpdate()
+    {
+        // ADR-064 §6 Amendment 1: an internal edition on this machine is updated with the item.
+        var json = PrereqRow("280042960").Replace("\"met\":false,\"installable\":true}",
+                                                  "\"met\":true,\"installable\":true,\"replaceable\":true,\"action\":\"update\"}");
+        Assert.True(CatalogList.TryParse(json, out var list));
+        var p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+        Assert.True(p.WillUpdate);
+        Assert.Equal(("Update", Level.Info), p.Chip);
+        Assert.Equal("Will be updated to the commercial build.", p.NextStep);
+
+        // Kept by this machine's setting, or no `action` at all (an older engine): present and ready.
+        foreach (var other in new[] { ",\"action\":\"keep\"}", "}" })
+        {
+            Assert.True(CatalogList.TryParse(json.Replace(",\"action\":\"update\"}", other), out list));
+            p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+            Assert.False(p.WillUpdate);
+            Assert.Equal(("Ready", Level.Ok), p.Chip);
+            Assert.Equal("Ready on this machine.", p.NextStep);
+        }
+    }
+
+    [Fact]
+    public void Prerequisite_Terms_OnlyWhenItsInstallerRuns_AndOnlyHttps()
+    {
+        // `terms_url`: the licence of the build installed with the item. Its installer runs
+        // silently, so the page links it whenever that installer will run.
+        const string url = "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/EULA.txt";
+        var json = PrereqRow("280042960").Replace("\"met\":false,\"installable\":true}",
+                                                  $"\"met\":false,\"installable\":true,\"terms_url\":\"{url}\"}}");
+        Assert.True(CatalogList.TryParse(json, out var list));
+        var p = Assert.Single(Assert.Single(list!.Items).Prerequisites);
+        Assert.Equal(url, p.Terms?.AbsoluteUri);
+
+        // Replaced with the item: shown too.
+        Assert.True(CatalogList.TryParse(json.Replace("\"met\":false,", "\"met\":true,\"action\":\"update\","), out list));
+        Assert.NotNull(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+
+        // Present and kept: its installer does not run, nothing to accept.
+        Assert.True(CatalogList.TryParse(json.Replace("\"met\":false,", "\"met\":true,"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+
+        // Not https, or absent (an older engine): no link.
+        Assert.True(CatalogList.TryParse(json.Replace("https://", "http://"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+        Assert.True(CatalogList.TryParse(PrereqRow("280042960"), out list));
+        Assert.Null(Assert.Single(Assert.Single(list!.Items).Prerequisites).Terms);
+    }
+
     [Fact]
     public void Schema2_ReadsEveryFieldThePageShows()
     {

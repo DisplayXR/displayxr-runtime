@@ -66,6 +66,14 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Updates and installs live in the DXR Dashboard app, never in the runtime. -->
+        <Button
+            android:id="@+id/btnOpenDashboard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/diag_btn_open_dashboard" />
+
         <!-- Query progress / error line -->
         <LinearLayout
             android:id="@+id/rowQueryStatus"

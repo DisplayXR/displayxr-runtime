@@ -39,7 +39,7 @@ name: Build Linux
 # supported-release list changes); the LinuxPackaging aggregator below carries
 # the stable required context "Linux Packaging" on their behalf.
 #
-# DashboardLinux job: tests + publishes the DisplayXR Dashboard (src/dashboard,
+# DashboardLinux job: tests + publishes the DXR Dashboard (src/dashboard,
 # Avalonia / .NET 10) as a self-contained linux-x64 single file, ONCE; Deb and
 # Package download that artifact so the .deb and the tarball ship the same bits.
 
@@ -125,7 +125,7 @@ jobs:
             libvulkan-dev vulkan-validationlayers glslang-tools \
             libeigen3-dev libcjson-dev libudev-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libwayland-dev \
-            libdbus-1-dev \
+            libdbus-1-dev libcurl4-openssl-dev \
             libgl-dev libglvnd-dev libegl1-mesa-dev libxrandr-dev libxxf86vm-dev libxcb-glx0-dev
 
       - name: Build + headless selftest + test app
@@ -137,7 +137,36 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./scripts/build_linux.sh --apps
 
-  # The DisplayXR Dashboard for Linux (src/dashboard/README.md): xunit tests on
+      - name: Catalog install engine unit tests (ADR-064 step 5)
+        # dxr-get's decisions (tests_get_catalog: the Linux asset, the detached
+        # Ed25519 signature, dpkg), the POSIX receipt store (tests_get_posix) and
+        # the `displayxr-cli catalog` front end over a fake engine
+        # (tests_cli_catalog: the Linux ownership test, pkexec results).
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ctest --test-dir build -R "^tests_(get_catalog|get_posix|cli_catalog)$" --output-on-failure
+
+      - name: dxr-get is not a test-root-key build, and runs
+        # Same assertion as build-windows.yml: a dxr-get compiled with
+        # DXR_GET_TEST_ROOT_KEY trusts a throwaway catalog key and must never
+        # ship. The packaging scripts refuse one too; this fails the PR early.
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: |
+          set -e
+          bin=build/src/xrt/targets/get/dxr-get
+          test -x "$bin" || { echo "::error::dxr-get was not built (libcurl4-openssl-dev missing?)"; exit 1; }
+          if grep -q '^DXR_GET_TEST_ROOT_KEY:[A-Z]*=.\+$' build/CMakeCache.txt; then
+            echo "::error::DXR_GET_TEST_ROOT_KEY is set in build/CMakeCache.txt -- this build must not ship."; exit 1
+          fi
+          if grep -aq 'TEST ROOT KEY BUILD' "$bin"; then
+            echo "::error::$bin is a TEST ROOT KEY build -- it must not ship."; exit 1
+          fi
+          "$bin" --help >/dev/null
+          "$bin" list --installed --json
+          # A shipped build refuses the switches that weaken verification.
+          rc=0; DXR_GET_DEV=1 "$bin" --no-verify-catalog list || rc=$?
+          test "$rc" -eq 2 || { echo "::error::--no-verify-catalog answered $rc, want 2"; exit 1; }
+
+  # The DXR Dashboard for Linux (src/dashboard/README.md): xunit tests on
   # Linux, then `dotnet publish` linux-x64, self-contained single file (no .NET
   # runtime on the target, InvariantGlobalization = no ICU, the Skia / HarfBuzz
   # natives inside the bundle). Built on the host runner, not in the 22.04
@@ -231,7 +260,7 @@ jobs:
             libvulkan-dev vulkan-validationlayers glslang-tools \
             libeigen3-dev libcjson-dev libudev-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libwayland-dev \
-            libdbus-1-dev \
+            libdbus-1-dev libcurl4-openssl-dev \
             libgl-dev libglvnd-dev libegl1-mesa-dev libxrandr-dev libxxf86vm-dev libxcb-glx0-dev
 
       - uses: actions/checkout@v5
@@ -338,7 +367,7 @@ jobs:
             libvulkan-dev vulkan-validationlayers glslang-tools \
             libeigen3-dev libcjson-dev libudev-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libwayland-dev \
-            libdbus-1-dev \
+            libdbus-1-dev libcurl4-openssl-dev \
             libgl-dev libglvnd-dev libegl1-mesa-dev libxrandr-dev libxxf86vm-dev libxcb-glx0-dev
 
       - uses: actions/checkout@v5
@@ -378,7 +407,7 @@ jobs:
             libvulkan-dev vulkan-validationlayers glslang-tools \
             libeigen3-dev libcjson-dev libudev-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libwayland-dev \
-            libdbus-1-dev \
+            libdbus-1-dev libcurl4-openssl-dev \
             libgl-dev libglvnd-dev libegl1-mesa-dev libxrandr-dev libxxf86vm-dev libxcb-glx0-dev
 
       - name: Build service + IPC-client runtime (headless selftest)
@@ -462,7 +491,7 @@ jobs:
             libvulkan-dev glslang-tools \
             libeigen3-dev libcjson-dev libudev-dev \
             libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libx11-dev libx11-xcb-dev libwayland-dev \
-            libdbus-1-dev \
+            libdbus-1-dev libcurl4-openssl-dev \
             libxrandr-dev \
             dpkg-dev fakeroot
           cmake --version | head -1

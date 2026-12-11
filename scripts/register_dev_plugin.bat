@@ -100,7 +100,7 @@ if not exist "!DLL!" (
 set "KEY=HKLM\Software\DisplayXR\DisplayProcessors\sim-display"
 reg add "%KEY%" /v Binary      /t REG_SZ    /d "!DLL!"                 /f >nul || goto :regfail
 reg add "%KEY%" /v ProbeOrder  /t REG_DWORD /d 200                    /f >nul || goto :regfail
-reg add "%KEY%" /v DisplayName /t REG_SZ    /d "Simulated 3D Display" /f >nul || goto :regfail
+reg add "%KEY%" /v DisplayName /t REG_SZ    /d "DXR Sim Display" /f >nul || goto :regfail
 echo Registered dev sim-display (ProbeOrder 200, fallback):
 echo   !DLL!
 set "ALLOW_FILE=!DLL!"
@@ -171,21 +171,21 @@ if /I "!DLL!"=="sim" (
     set "DLL=!REPO!\_package\bin\plugins\DisplayXR-SimInput.dll"
     set "IPID=sim-input"
     set "IPKEY=HKLM\Software\DisplayXR\InputProviders\sim-input"
-    set "IPNAME=DisplayXR Sim Input"
+    set "IPNAME=DXR Sim Input"
     set "IPORDER=200"
     set "IPSIM=1"
 ) else if /I "!DLL!"=="stylus" (
     set "DLL=!REPO!\_package\bin\plugins\DisplayXR-SimStylus.dll"
     set "IPID=sim-stylus"
     set "IPKEY=HKLM\Software\DisplayXR\InputProviders\sim-stylus"
-    set "IPNAME=DisplayXR Sim Stylus"
+    set "IPNAME=DXR Sim Stylus"
     set "IPORDER=190"
     set "IPSIM="
 ) else if /I "!DLL!"=="gamepad" (
     set "DLL=!REPO!\_package\bin\plugins\DisplayXR-Gamepad.dll"
     set "IPID=gamepad"
     set "IPKEY=HKLM\Software\DisplayXR\InputProviders\gamepad"
-    set "IPNAME=DisplayXR Gamepad"
+    set "IPNAME=DXR Gamepad"
     set "IPORDER=150"
     set "IPSIM="
 ) else (
@@ -246,7 +246,7 @@ if "!DLL!"=="" (
 if /I "!DLL!"=="sim" (
     set "DLL=!REPO!\_package\bin\plugins\DisplayXR-SimConversion.dll"
     set "CPID=sim-conversion"
-    set "CPNAME=DisplayXR Sim Conversion"
+    set "CPNAME=DXR Sim Conversion"
     set "CPORDER=250"
 ) else (
     for %%F in ("!DLL!") do set "CPID=%%~nF"

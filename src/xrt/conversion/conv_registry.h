@@ -112,6 +112,10 @@ struct conv_provider
 	//! Default true; the loader clears it (conv_registry_set_usable) on a
 	//! reject, the registry on a PLATFORM_ABSENT / INCOMPATIBLE status.
 	bool usable;
+	//! #2828: @ref usable was cleared by a PLATFORM_ABSENT / INCOMPATIBLE
+	//! status alone, so a later describe that reads any other state sets it
+	//! again. Cleared by conv_registry_set_usable (a loader verdict).
+	bool platform_unusable;
 	uint32_t platform_state; //!< xrt_conv_provider_status::state
 	//! ADR-054 N5: the provider's licence state at the last live describe
 	//! (`not_applicable` = nothing to report). For showing: the consequence
@@ -313,7 +317,9 @@ conv_registry_cache_save(const struct conv_registry *reg, uint8_t *buf, size_t b
  * replaces them. A record whose provider reported its platform unavailable
  * (any platform state but READY / UNKNOWN) is not restored, so that provider
  * re-describes: the platform can be installed without the binary changing
- * (#2596).
+ * (#2596). Nor is a record with a non-exempt capability whose licence class
+ * is UNKNOWN: the licence gate would drop that row, so it would never be
+ * warmed and the provider never re-described (leia-conversion#11 follow-up).
  *
  * @return providers restored (≥ 0), or a CONV_CACHE_ERR_* value.
  */

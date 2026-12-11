@@ -43,7 +43,7 @@ public sealed record ConvProvider(string Id, string Name, string Vendor, string 
 /// <summary>One per-task row (ADR-053, <c>conv_tasks[]</c>), in the task's selection order.</summary>
 public sealed record ConvTask(int? ProviderIndex, string? Provider, string Task, int CapId, bool Composed, string State,
                               string Reason, double Progress, bool Selected, int? Order, string Verdict, string LicenceClass,
-                              int Streams, int JobsQueued, bool CpuStaging);
+                              int Streams, int JobsQueued, bool CpuStaging, string Backend = "");
 
 /// <summary>
 /// One model pack in the runtime-owned model store (ADR-053 P4, <c>conv_packs[]</c>), read
@@ -135,17 +135,72 @@ public sealed record ScreenLayout(double WidthM, double HeightM, NominalViewer V
 public sealed record EyeTracking(IReadOnlyList<string> Supported, string? Default, string State,
                                  string? ViewerSource = null, string? ViewerReason = null, string? ViewerPolicy = null);
 
+/// <summary>
+/// ADR-066 Part B: a screen's per-screen viewer-tracking setting (<c>screens[i].viewer_tracking</c>).
+/// <see cref="Setting"/> is what is stored ("off" / "3d" / "always" / "default"), <see cref="Effective"/>
+/// what it resolved to, <see cref="Available"/> whether it is offered here (else <see cref="Reason"/>
+/// says why); <see cref="Detail"/> what the provider tracks from when it is.
+/// </summary>
+public sealed record ViewerTracking(string Setting, string SettingSource, string Effective, bool Tracked2D,
+                                    bool Tracked3D, string? CurrentMode, bool? Active, string? Provider,
+                                    bool Available, string? Reason, string? Detail);
+
 public sealed record ScreenMode(int Index, string Name, int Views, bool Is3D);
+
+/// <summary>
+/// One 3D mode a screen's display driver offers (<c>screens[i].mode_3d.choices[j]</c>). <see cref="Name"/>
+/// is what <c>dp mode set</c> takes, <see cref="Label"/> the driver's own words (shown as given).
+/// <see cref="Applies"/> is "now" (a live change) / "restart_app" (the choice is stored and used the next
+/// time an app starts) / "not_supported" (it cannot be chosen). <see cref="Reason"/> is the runtime's
+/// note: why, when it is not "now"; a "now" mode can carry one too ("4 views: stereo apps show 2D").
+/// </summary>
+public sealed record Mode3DChoice(string Name, string Label, int Views, bool Tracked, bool Passthrough,
+                                  string Applies, string? Reason)
+{
+    public bool NotSupported => Applies == "not_supported";
+    public bool NeedsRestart => Applies == "restart_app";
+}
+
+/// <summary>
+/// A screen's 3D mode (<c>screens[i].mode_3d</c>): which of its driver's 3D modes is drawn now
+/// (<see cref="Active"/>), what is stored for this screen (<see cref="Setting"/>, null = nothing), and
+/// what chose it (<see cref="Source"/>: "driver_default" / "runtime_default" / "user" / "machine").
+/// The two differ while a stored choice waits for the next app start. A stored choice on a screen whose
+/// driver reports no 3D modes reads <see cref="Active"/> null, no <see cref="Choices"/> and a
+/// <see cref="Reason"/>. The whole record is null when the feed says <c>null</c> (nothing known and
+/// nothing stored) or predates it.
+/// </summary>
+public sealed record Mode3D(string? Active, string? Setting, string Source, IReadOnlyList<Mode3DChoice> Choices)
+{
+    /// <summary>Why there are no choices (the feed's top-level <c>reason</c>); null otherwise.</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>
+    /// The display driver whose 3D modes <see cref="Choices"/> are (the feed's <c>driver</c>); null when not said.
+    /// On the system-default display it is the head display driver's, also when the display was given another
+    /// driver of its own: that driver only weaves it.
+    /// </summary>
+    public string? Driver { get; init; }
+
+    public Mode3DChoice? Find(string? name) => name is null ? null : Choices.FirstOrDefault(c => c.Name == name);
+}
 
 public sealed record ScreenDp(long ClientId, string Api, string Kind, string Backend);
 
 public sealed record VendorCell(bool Present, bool Ready, bool Verified, bool Calibrated, string Tracker, string Lens,
                                 string Model, string Serial, StatusWarning? WorstWarning, string? DashboardCommand);
 
-public sealed record Screen(
+public sealed partial record Screen(
     string Id, string? Key, int Index, string DeviceName, string FriendlyName, EdidInfo Edid, DesktopInfo Desktop, NativeMode Native,
     PhysicalMm PhysicalMm, Roles Roles, Claim Claim, ScreenLayout Layout, EyeTracking EyeTracking, ScreenMode? Mode,
-    IReadOnlyList<ScreenDp> Dps, VendorCell Vendor, IReadOnlyList<StatusWarning> Warnings);
+    IReadOnlyList<ScreenDp> Dps, VendorCell Vendor, IReadOnlyList<StatusWarning> Warnings,
+    ViewerTracking? ViewerTracking = null);
+
+public sealed partial record Screen
+{
+    /// <summary>The screen's 3D mode and the modes its driver offers; null when there is nothing to choose.</summary>
+    public Mode3D? Mode3D { get; init; }
+}
 
 public sealed record ClientFlags(bool Active, bool Visible, bool Focused, bool Overlay);
 
@@ -241,7 +296,8 @@ public static class StatusSnapshotParser
                            (ulong)Math.Max(0, gen.Long("conversion"))),
             new RuntimeInfo(rt.Str("version"), rt.Str("git_tag"), rt.Int("plugin_abi"), rt.StrOrNull("active_openxr_runtime")),
             root.Arr("plugins").Where(p => p.ValueKind == JsonValueKind.Object).Select(ReadPlugin).ToArray(),
-            root.Arr("screens").Where(s => s.ValueKind == JsonValueKind.Object).Select(ReadScreen).ToArray(),
+            root.Arr("screens").Where(s => s.ValueKind == JsonValueKind.Object)
+                .Select(s => ReadScreen(s) with { Mode3D = ReadMode3D(s.Obj("mode_3d")) }).ToArray(),
             root.Arr("clients").Where(c => c.ValueKind == JsonValueKind.Object).Select(ReadClient).ToArray(),
             new Workspace(ws.Bool("enabled"), ws.StrOrNull("controller")),
             ReadWarnings(root),
@@ -273,7 +329,8 @@ public static class StatusSnapshotParser
         t.StrOrNull("provider"), t.Str("task"), t.Int("cap_id"), t.Bool("composed"), t.Str("state", "UNKNOWN"),
         t.Str("reason", "none"), t.Num("progress"), t.Bool("selected"),
         t.Has("order") && t.GetProperty("order").ValueKind == JsonValueKind.Number ? t.Int("order") : null,
-        t.Str("verdict"), t.Str("licence_class", "UNKNOWN"), t.Int("streams"), t.Int("jobs_queued"), t.Bool("cpu_staging"));
+        t.Str("verdict"), t.Str("licence_class", "UNKNOWN"), t.Int("streams"), t.Int("jobs_queued"), t.Bool("cpu_staging"),
+        t.Str("backend"));
 
     private static IReadOnlyList<StatusWarning> ReadWarnings(JsonElement e) =>
         e.Arr("warnings").Where(w => w.ValueKind == JsonValueKind.Object).Select(StatusWarning.From).ToArray();
@@ -285,6 +342,24 @@ public static class StatusSnapshotParser
         p.Str("id"), p.Str("name"), p.Str("vendor"), p.Str("version"), p.Str("load"),
         p.Str("platform_state", "UNKNOWN"), p.Str("hint"), p.Bool("fallback"), p.Int("probe_order"))
     { Remedy = PlatformRemedy.Read(p), Enabled = p.Bool("enabled", true) };
+
+    /// <summary>
+    /// A screen's <c>mode_3d</c>: null for a JSON <c>null</c> or a missing key. A choice without a name
+    /// cannot be set and is dropped; one without a label shows its name; a missing <c>applies</c> reads "now".
+    /// </summary>
+    private static Mode3D? ReadMode3D(JsonElement? m3)
+    {
+        if (m3 is not { } o) return null;
+        var choices = o.Arr("choices").Where(c => c.ValueKind == JsonValueKind.Object && c.Str("name").Length > 0)
+            .Select(c => new Mode3DChoice(c.Str("name"), c.Str("label", c.Str("name")), c.Int("views"), c.Bool("tracked"),
+                                          c.Bool("passthrough"), c.Str("applies", "now"), c.StrOrNull("reason")))
+            .ToArray();
+        return new Mode3D(o.StrOrNull("active"), o.StrOrNull("setting"), o.Str("source", "runtime_default"), choices)
+        {
+            Reason = o.StrOrNull("reason") is { Length: > 0 } why ? why : null,
+            Driver = o.StrOrNull("driver") is { Length: > 0 } drv ? drv : null,
+        };
+    }
 
     private static PixelRect ReadRect(JsonElement? e) =>
         new(e.Long("left"), e.Long("top"), e.Long("width"), e.Long("height"));
@@ -330,7 +405,22 @@ public static class StatusSnapshotParser
             new VendorCell(v.Bool("present"), v.Bool("ready"), v.Bool("verified"), v.Bool("calibrated"),
                            v.Str("tracker", "UNKNOWN"), v.Str("lens", "UNKNOWN"), v.Str("model"), v.Str("serial"),
                            ww is { } w ? StatusWarning.From(w) : null, v.StrOrNull("dashboard_command")),
-            ReadWarnings(s));
+            ReadWarnings(s),
+            ReadViewerTracking(s.Obj("viewer_tracking")));
+    }
+
+    /// <summary>ADR-066 Part B: null from a CLI that predates it, or where the builder did not evaluate it.</summary>
+    private static ViewerTracking? ReadViewerTracking(JsonElement? vt)
+    {
+        if (vt is not { } o) return null;
+        var tracked = o.Obj("tracked");
+        bool? active = o.TryGetProperty("active", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? a.GetBoolean()
+            : null;
+        return new ViewerTracking(o.Str("setting", "default"), o.Str("setting_source", "default"),
+                                  o.Str("effective", "off"), tracked.Bool("2d"), tracked.Bool("3d"),
+                                  o.StrOrNull("current_mode"), active, o.StrOrNull("provider"), o.Bool("available"),
+                                  o.StrOrNull("reason"), o.StrOrNull("detail"));
     }
 
     private static Client ReadClient(JsonElement c)

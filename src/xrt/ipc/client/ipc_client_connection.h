@@ -166,11 +166,20 @@ ipc_client_connection_disable_service_launch(void);
 
 /*!
  * Process-wide: bound the connect + handshake of every following
- * ipc_client_connection_init() to about @p timeout_ms per socket call (#2515);
- * 0 (the default) blocks forever, as every app client does. Meant for
- * diagnostics (displayxr-cli), which must not hang on a wedged service that
- * still holds its listening socket. Only the handshake is bounded: the
- * timeouts are cleared once it succeeds. Desktop Linux only; a no-op elsewhere.
+ * ipc_client_connection_init() to about @p timeout_ms per socket call / pipe
+ * read; 0 blocks forever. Only the handshake is bounded: the timeouts are
+ * cleared once it succeeds.
+ *
+ * Desktop Linux (#2515): 0 is the default, as every app client does (systemd's
+ * watchdog restarts a wedged service); displayxr-cli sets a bound.
+ *
+ * Windows (browser#205): every client is bounded by default (5000 ms, or
+ * DXR_IPC_HANDSHAKE_TIMEOUT_MS; 0 = forever) because nothing supervises a
+ * wedged service there; calling this overrides that. Reads only — the pipe
+ * open and the service launch have deadlines of their own, and a handshake
+ * write lands in the service's pipe buffer whether or not it reads.
+ *
+ * A no-op elsewhere.
  *
  * @ingroup ipc_client
  */
@@ -185,6 +194,48 @@ ipc_client_connection_set_handshake_timeout_ms(uint32_t timeout_ms);
  */
 bool
 ipc_client_connection_handshake_timed_out(void);
+
+/*!
+ * When the last ipc_client_connection_init() on this process failed the
+ * client/service version gate (XRT_ERROR_IPC_VERSION_SKEW): the running
+ * service's version string. NULL otherwise. Not thread-safe; meant for
+ * diagnostics that connect from one thread (displayxr-cli).
+ *
+ * @ingroup ipc_client
+ */
+const char *
+ipc_client_connection_skew_service_version(void);
+
+/*!
+ * Why the last ipc_client_connection_init() on this process failed, as a
+ * stable token; NULL when it succeeded (or none ran):
+ *  - `not_running`    no service listening (Windows: no pipe and no service
+ *                     process; POSIX: no socket, or nobody accepting on it)
+ *  - `pipe_not_found` Windows: a service process is alive but its pipe is not
+ *                     posted (starting, or stuck before it listens)
+ *  - `access_denied`  the pipe / socket refused this process (an elevated or
+ *                     sandboxed caller, a pipe ACL)
+ *  - `busy`           every pipe instance stayed busy past the retry window
+ *  - `timeout`        connected, but the handshake was not answered in time
+ *  - `tag_mismatch`   the client/service version gate refused the connection
+ *  - `refused`        the service refused this client (class quota, policy)
+ *  - `launch_failed`  Windows: the auto-launch of the service failed
+ *  - `ipc_error`      anything else (the log has the detail)
+ * Same threading note as @ref ipc_client_connection_skew_service_version.
+ *
+ * @ingroup ipc_client
+ */
+const char *
+ipc_client_connection_last_failure(void);
+
+/*!
+ * Windows: is a displayxr-service process alive in this session (its
+ * single-instance mutex can be opened)? Best effort; false elsewhere.
+ *
+ * @ingroup ipc_client
+ */
+bool
+ipc_client_connection_service_instance_alive(void);
 
 /*!
  * Set up the basics of the client connection: socket and shared mem

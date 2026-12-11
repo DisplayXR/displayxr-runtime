@@ -54,6 +54,18 @@ service_spawn_sibling_path(const char *exe_name, char *buf, size_t buf_size);
 bool
 service_spawn_file_exists(const char *path);
 
+#ifndef XRT_OS_ANDROID
+/*!
+ * @p file_name in this user's DisplayXR log directory, as a UTF-8 path, the
+ * directory created if missing: Windows `%LOCALAPPDATA%\DisplayXR\`, macOS
+ * `~/Library/Logs/DisplayXR/`, Linux `$XDG_STATE_HOME/displayxr/` (default
+ * `~/.local/state/displayxr/`), where the service and its satellites write
+ * their own logs. false (and "" in @p buf) when there is no such directory.
+ */
+bool
+service_spawn_user_log_path(const char *file_name, char *buf, size_t buf_size);
+#endif
+
 #ifdef XRT_OS_WINDOWS
 
 /*! @name service_spawn_child flags @{ */

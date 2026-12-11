@@ -123,7 +123,12 @@ claimed the monitor at **any** confidence (sim-display's `FALLBACK` claim
 included); otherwise it is ignored with one WARN and the monitor resolves as
 above. The entry is marked `forced` with its source. On the system-default
 screen it also moves the primary DP (`primary_override`, scalars follow); the
-head device stays the active plug-in's. The service re-reads the preference on
+head device stays the active plug-in's, and so do its rendering modes: the
+screen's 3D-mode table (`status --json` `screens[i].mode_3d`, ADR-066 C1.3)
+stays the head device's at every time, now, at the next session and after a
+service restart, and says so (`mode_3d.driver` names the head's plug-in, the
+top-level `reason` that the chosen plug-in only weaves the screen). Only a
+global `dp use <id>` changes it. The service re-reads the preference on
 every re-probe (§4.2) and recreates a changed **secondary** screen's segment
 DPs; the primary DP never swaps live, so the primary screen's choice applies at
 the next session / service start. The screen key is the EDID form
@@ -262,7 +267,7 @@ a per-user `Enabled` for it would be an orphan row `dp list` can never show.
 
 This is the non-destructive replacement for the old "delete the vendor
 registry key to force sim-display" workaround. Manage it with
-`displayxr-cli dp use <id>` / `dp reset` (or the DisplayXR Dashboard); the
+`displayxr-cli dp use <id>` / `dp reset` (or the DXR Dashboard); the
 default writes HKCU (no admin), `--machine` writes the 64-bit HKLM view
 (administrator rights required). `FORCE_SIM_DISPLAY` is unrelated — it only
 nudges *builder* priority, not which *plug-in* loads.

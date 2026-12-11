@@ -439,6 +439,50 @@ TEST_CASE("conv_registry: provider status (FALLBACK, platform absent)")
 	g_status_fake = nullptr;
 }
 
+TEST_CASE("conv_registry: a provider whose platform comes back is selectable again (#2828)")
+{
+	// open-conversion's host re-probed READY after a bad ONNXRUNTIME setting was
+	// unset, but its rows stayed drop-unusable until the service restarted.
+	auto reg = new_registry();
+	fake f;
+	f.caps = {cap(1, XRT_CONV_TASK_DEPTH_MONO)};
+	g_status_fake = &f;
+	auto d = desc("open-conversion", 200, &f);
+	conv_registry_add(reg.get(), &d);
+
+	f.status_state = 2; // PLATFORM_ABSENT
+	conv_registry_describe(reg.get(), 0, S);
+	REQUIRE_FALSE(reg->providers[0].usable);
+	CHECK(select_task(*reg, XRT_CONV_TASK_DEPTH_MONO).row == -1);
+
+	SECTION("a re-describe that reads READY lifts it")
+	{
+		f.status_state = 1; // READY
+		conv_registry_describe(reg.get(), 0, 2 * S);
+		CHECK(reg->providers[0].platform_state == 1u);
+		CHECK(reg->providers[0].usable);
+		CHECK(select_task(*reg, XRT_CONV_TASK_DEPTH_MONO).row >= 0);
+
+		f.status_state = 5; // INCOMPATIBLE: and back out again
+		conv_registry_describe(reg.get(), 0, 3 * S);
+		CHECK_FALSE(reg->providers[0].usable);
+	}
+	SECTION("a status that does not answer keeps it out")
+	{
+		g_status_fake = nullptr;
+		conv_registry_describe(reg.get(), 0, 2 * S);
+		CHECK_FALSE(reg->providers[0].usable);
+	}
+	SECTION("a loader reject is not undone by a READY status")
+	{
+		conv_registry_set_usable(reg.get(), 0, false); // e.g. probe failed
+		f.status_state = 1;
+		conv_registry_describe(reg.get(), 0, 2 * S);
+		CHECK_FALSE(reg->providers[0].usable);
+	}
+	g_status_fake = nullptr;
+}
+
 TEST_CASE("conv_registry: describe cache does not pin a platform-unavailable provider (#2596)")
 {
 	// leia-conversion described while NeurD was not installed (PLATFORM_ABSENT);
@@ -472,6 +516,76 @@ TEST_CASE("conv_registry: describe cache does not pin a platform-unavailable pro
 	CHECK(cold->providers[1].described);
 	CHECK(cold->providers[1].from_cache);
 	CHECK_FALSE(conv_registry_discovery_settled(cold.get()));
+}
+
+TEST_CASE("conv_registry: describe cache does not pin an unsettled licence class (leia-conversion#11 follow-up)")
+{
+	// A provider wraps a module that only initialises while a service it
+	// depends on runs. With that service down, its module refused (licence)
+	// and its describe read licence class UNKNOWN. That describe was cached
+	// under the unchanged binary key; restored, the licence gate dropped the
+	// rows, so they were never warmed and the provider never re-described:
+	// it stayed off after the service came back, until the cache was deleted.
+	const char *path = "C:\\providers\\module.dll";
+	auto live = new_registry();
+	fake down, healthy;
+	down.caps = {cap(1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LICENCE_UNKNOWN),
+	             cap(3, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LICENCE_UNKNOWN)};
+	healthy.caps = {cap(2, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LICENCE_COMMERCIAL)};
+	auto dd = desc("module", 50, &down, nullptr, path);
+	auto dh = desc("healthy", 200, &healthy, nullptr, "C:\\providers\\healthy.dll");
+	conv_registry_add(live.get(), &dd);
+	conv_registry_add(live.get(), &dh);
+	conv_registry_describe(live.get(), 0, S);
+	conv_registry_describe(live.get(), 1, S);
+	std::vector<uint8_t> buf(conv_registry_cache_save(live.get(), nullptr, 0));
+	conv_registry_cache_save(live.get(), buf.data(), buf.size());
+
+	// "Restart" with the dependency back: the same binary now describes COMMERCIAL.
+	auto cold = new_registry();
+	fake back;
+	back.caps = {cap(1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LICENCE_COMMERCIAL),
+	             cap(3, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LICENCE_COMMERCIAL)};
+	auto cd = desc("module", 50, &back, nullptr, path);
+	auto ch = desc("healthy", 200, nullptr, nullptr, "C:\\providers\\healthy.dll");
+	conv_registry_add(cold.get(), &cd);
+	conv_registry_add(cold.get(), &ch);
+	CHECK(conv_registry_cache_load(cold.get(), buf.data(), buf.size(), S) == 1);
+	CHECK_FALSE(cold->providers[0].described); // re-describes at start
+	CHECK(cold->providers[1].described);       // a settled describe keeps the cache's benefit
+	CHECK(cold->providers[1].from_cache);
+
+	// What the service does for an undescribed provider at start.
+	for (uint32_t pi = 0; pi < cold->provider_count; pi++) {
+		if (!cold->providers[pi].described) {
+			conv_registry_describe(cold.get(), pi, 2 * S);
+		}
+	}
+	std::vector<conv_select_row> rows;
+	auto r = select_task(*cold, XRT_CONV_TASK_DEPTH_VIDEO, 0, false, &rows);
+	REQUIRE(r.row >= 0);
+	CHECK(std::string(rows[r.row].provider_id) == "module");
+	r = select_task(*cold, XRT_CONV_TASK_VIEWS_MONO, 2, false, &rows);
+	REQUIRE(r.row >= 0);
+	CHECK(std::string(rows[r.row].provider_id) == "module");
+
+	SECTION("an exempt UNKNOWN row is settled: it restores from the cache")
+	{
+		auto reg = new_registry();
+		fake f;
+		f.caps = {cap(4, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LICENCE_UNKNOWN)};
+		f.caps[0].flags |= XRT_CONV_CAP_LICENSED_LOCAL_INSTALL;
+		auto d = desc("local", 50, &f, nullptr, path);
+		conv_registry_add(reg.get(), &d);
+		conv_registry_describe(reg.get(), 0, S);
+		std::vector<uint8_t> b(conv_registry_cache_save(reg.get(), nullptr, 0));
+		conv_registry_cache_save(reg.get(), b.data(), b.size());
+		auto c = new_registry();
+		auto cd2 = desc("local", 50, nullptr, nullptr, path);
+		conv_registry_add(c.get(), &cd2);
+		CHECK(conv_registry_cache_load(c.get(), b.data(), b.size(), S) == 1);
+		CHECK(c->providers[0].from_cache);
+	}
 }
 
 TEST_CASE("conv_registry: Supersedes hides only the named provider id")

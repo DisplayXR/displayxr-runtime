@@ -6,14 +6,17 @@
  *         from the signed component catalog. Epic #2702 (P1 #2704, P2 #2705);
  *         ADR-064 steps 2 and 3 (schema 2, receipts, uninstall, inventory).
  *
- * This file is the Windows half: the network, the registry, Authenticode and
- * the installers. What to do is decided in get_core.c, which has no OS calls
- * and is unit-tested (tests/tests_get_catalog.cpp).
+ * This file is the order of work, the same on every platform: the verbs,
+ * loading and checking the catalog, fetching and verifying every asset before
+ * any installer runs, the receipts. What to do is decided in get_core.c,
+ * which has no OS calls and is unit-tested (tests/tests_get_catalog.cpp);
+ * what the machine does is get_os.h's (get_os_win.c, get_os_posix.c).
  *
  * Rules that matter more than the code (docs/specs/runtime/dxr-get.md):
- * - Fail closed: a payload installs only if its size, SHA-256 and
- *   Authenticode signer all match the signed catalog, and the signer is one
- *   the catalog delegates to the item's own publisher.
+ * - Fail closed: a payload installs only if its size, SHA-256 and signer
+ *   (Authenticode on Windows, the detached Ed25519 signature on Linux) all
+ *   match the signed catalog, and the signer is one the catalog delegates to
+ *   the item's own publisher.
  * - Every installable binary is signed. There is no hash-pinned-only form.
  * - A stale or unreachable catalog is "offline", never an authority: it can
  *   only ever cause dxr-get to do nothing.
@@ -27,14 +30,7 @@
 #include "get.h"
 #include "get_core.h"
 #include "get_log_channel.h"
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <shellapi.h>
-#include <shlobj.h>
-#include <tlhelp32.h>
+#include "get_os.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -44,13 +40,8 @@
 
 #define CATALOG_V2 "https://updates.displayxr.org/catalog/v2/stable.json"
 #define CATALOG_V1 "https://updates.displayxr.org/catalog/v1/stable.json"
-#define SERIAL_KEY "SOFTWARE\\DisplayXR\\Update"
-#define RECEIPT_KEY "SOFTWARE\\DisplayXR\\Catalog"
 #define MAX_RECEIPTS 128
 
-//! How long a child installer or uninstaller is waited for. One that is still
-//! running after this is reported as failed; it is not killed.
-#define CHILD_WAIT_MS (60u * 60u * 1000u)
 //! How long an uninstaller that returned at once (NSIS re-executes itself from
 //! %TEMP%) is given to actually remove the component.
 #define UNINSTALL_SETTLE_MS (120u * 1000u)
@@ -114,205 +105,53 @@ print_json(cJSON *o)
 static bool
 is_admin(void)
 {
-	return IsUserAnAdmin() != FALSE;
+	return dxr_os_is_admin();
 }
 
-/*
- * Download cache.
- */
-
+//! ASCII case-insensitive equality (a hex digest written in either case).
 static bool
-downloads_dir(wchar_t *out, size_t cap, bool create)
+ascii_ieq(const char *a, const char *b)
 {
-	wchar_t *pd = NULL;
-	if (FAILED(SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, NULL, &pd))) {
-		return false;
+	for (; *a != '\0' && *b != '\0'; a++, b++) {
+		char x = *a, y = *b;
+		if (x >= 'A' && x <= 'Z') {
+			x = (char)(x - 'A' + 'a');
+		}
+		if (y >= 'A' && y <= 'Z') {
+			y = (char)(y - 'A' + 'a');
+		}
+		if (x != y) {
+			return false;
+		}
 	}
-	(void)_snwprintf(out, cap, L"%ls\\DisplayXR\\Downloads", pd);
-	CoTaskMemFree(pd);
-	if (create) {
-		(void)SHCreateDirectoryExW(NULL, out, NULL);
+	return *a == *b;
+}
+
+//! ASCII case-insensitive prefix test.
+static bool
+ascii_iprefix(const char *s, const char *prefix)
+{
+	for (; *prefix != '\0'; s++, prefix++) {
+		char x = *s, y = *prefix;
+		if (x >= 'A' && x <= 'Z') {
+			x = (char)(x - 'A' + 'a');
+		}
+		if (y >= 'A' && y <= 'Z') {
+			y = (char)(y - 'A' + 'a');
+		}
+		if (x == '\0' || x != y) {
+			return false;
+		}
 	}
 	return true;
-}
-
-static uint64_t
-size_of_file(const wchar_t *path)
-{
-	WIN32_FILE_ATTRIBUTE_DATA fa;
-	if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) {
-		return 0;
-	}
-	return ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-}
-
-/*
- * Receipts: HKLM\Software\DisplayXR\Catalog\<id>, 64-bit view.
- */
-
-static bool
-receipt_id_ok(const char *id)
-{
-	return id != NULL && id[0] != '\0' && strlen(id) < 96 && strpbrk(id, "\\/") == NULL;
-}
-
-static void
-reg_get(HKEY k, const char *name, char *out, size_t out_size)
-{
-	DWORD sz = (DWORD)out_size;
-	out[0] = '\0';
-	if (RegGetValueA(k, NULL, name, RRF_RT_REG_SZ, NULL, out, &sz) != ERROR_SUCCESS) {
-		out[0] = '\0';
-	}
-}
-
-static bool
-receipt_read(const char *id, struct dxr_receipt *r)
-{
-	memset(r, 0, sizeof(*r));
-	if (!receipt_id_ok(id)) {
-		return false;
-	}
-	char key[256];
-	(void)snprintf(key, sizeof(key), RECEIPT_KEY "\\%s", id);
-	HKEY k;
-	if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) {
-		return false;
-	}
-	(void)snprintf(r->id, sizeof(r->id), "%s", id);
-	reg_get(k, "Name", r->name, sizeof(r->name));
-	reg_get(k, "Class", r->item_class, sizeof(r->item_class));
-	reg_get(k, "Publisher", r->publisher, sizeof(r->publisher));
-	reg_get(k, "Version", r->version, sizeof(r->version));
-	reg_get(k, "SourceUrl", r->source_url, sizeof(r->source_url));
-	reg_get(k, "Sha256", r->sha256, sizeof(r->sha256));
-	reg_get(k, "File", r->file, sizeof(r->file));
-	reg_get(k, "InstallTime", r->install_time, sizeof(r->install_time));
-	reg_get(k, "UninstallCommand", r->uninstall, sizeof(r->uninstall));
-	reg_get(k, "VersionPath", r->version_path, sizeof(r->version_path));
-	reg_get(k, "Requires", r->requires_ids, sizeof(r->requires_ids));
-	RegCloseKey(k);
-	return r->version[0] != '\0';
-}
-
-static bool
-receipt_write(const struct dxr_receipt *r)
-{
-	if (!receipt_id_ok(r->id)) {
-		return false;
-	}
-	char key[256];
-	(void)snprintf(key, sizeof(key), RECEIPT_KEY "\\%s", r->id);
-	HKEY k;
-	if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL) !=
-	    ERROR_SUCCESS) {
-		return false;
-	}
-	const struct
-	{
-		const char *name, *value;
-	} v[] = {
-	    {"Name", r->name},
-	    {"Class", r->item_class},
-	    {"Publisher", r->publisher},
-	    {"Version", r->version},
-	    {"SourceUrl", r->source_url},
-	    {"Sha256", r->sha256},
-	    {"File", r->file},
-	    {"InstallTime", r->install_time},
-	    {"UninstallCommand", r->uninstall},
-	    {"VersionPath", r->version_path},
-	    {"Requires", r->requires_ids},
-	};
-	bool ok = true;
-	for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
-		ok = RegSetValueExA(k, v[i].name, 0, REG_SZ, (const BYTE *)v[i].value, (DWORD)strlen(v[i].value) + 1) ==
-		         ERROR_SUCCESS &&
-		     ok;
-	}
-	RegCloseKey(k);
-	return ok;
-}
-
-static void
-receipt_delete(const char *id)
-{
-	char key[256];
-	if (!receipt_id_ok(id)) {
-		return;
-	}
-	(void)snprintf(key, sizeof(key), RECEIPT_KEY "\\%s", id);
-	(void)RegDeleteKeyExA(HKEY_LOCAL_MACHINE, key, KEY_WOW64_64KEY, 0);
-}
-
-static int
-receipts_all(struct dxr_receipt *out, int max)
-{
-	HKEY k;
-	int n = 0;
-	if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, RECEIPT_KEY, 0, KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &k) !=
-	    ERROR_SUCCESS) {
-		return 0;
-	}
-	for (DWORD i = 0; n < max; i++) {
-		char name[128];
-		DWORD sz = sizeof(name);
-		if (RegEnumKeyExA(k, i, name, &sz, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
-			break;
-		}
-		if (receipt_read(name, &out[n])) {
-			n++;
-		}
-	}
-	RegCloseKey(k);
-	return n;
-}
-
-/*
- * The machine, as get_core.c sees it.
- */
-
-static bool
-env_reg_sz(void *u, const char *full, char *out, size_t n)
-{
-	(void)u;
-	return dxr_reg_read_path_sz(full, out, n);
-}
-
-static bool
-env_reg_dword(void *u, const char *key, const char *value, uint32_t *out)
-{
-	(void)u;
-	return dxr_reg_read_dword(key, value, out);
-}
-
-static bool
-env_reg_key_exists(void *u, const char *key)
-{
-	(void)u;
-	return dxr_reg_key_exists(key);
-}
-
-static bool
-env_file_exists(void *u, const char *path)
-{
-	(void)u;
-	return dxr_file_exists(path);
-}
-
-static bool
-env_service_exists(void *u, const char *name)
-{
-	(void)u;
-	return dxr_service_exists(name);
 }
 
 /*
  * Detect evidence, gathered once per run (#2737): `list` evaluates every item's
  * rules, and a SetupAPI walk per rule set would be wasted work.
  */
-#define MAX_EDIDS 32
-#define MAX_USB 128
+#define MAX_EDIDS DXR_MAX_EDIDS
+#define MAX_USB DXR_MAX_USB
 
 static struct
 {
@@ -350,33 +189,31 @@ static bool
 env_receipt(void *u, const char *id, struct dxr_receipt *out)
 {
 	(void)u;
-	return receipt_read(id, out);
+	return dxr_os_receipt_read(id, out);
 }
 
 static uint64_t
 env_cached_bytes(void *u, const char *sha, const char *file, uint64_t size)
 {
 	(void)u;
-	wchar_t dir[MAX_PATH], path[MAX_PATH + 8];
-	if (!downloads_dir(dir, MAX_PATH, false)) {
+	dxr_pchar dir[DXR_PATH_MAX], path[DXR_PATH_MAX + 8];
+	if (!dxr_os_downloads_dir(dir, DXR_PATH_MAX, false)) {
 		return 0;
 	}
-	(void)_snwprintf(path, MAX_PATH, L"%ls\\%hs-%hs", dir, sha, file);
-	if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+	dxr_os_asset_path(path, DXR_PATH_MAX, dir, sha, file, "");
+	if (dxr_os_path_exists(path)) {
 		return size; // a finished file is named by its hash; it is re-hashed before use
 	}
-	(void)_snwprintf(path, MAX_PATH + 8, L"%ls\\%hs-%hs.part", dir, sha, file);
-	uint64_t got = size_of_file(path);
+	dxr_os_asset_path(path, DXR_PATH_MAX + 8, dir, sha, file, ".part");
+	uint64_t got = dxr_os_file_size(path);
 	return got > size ? 0 : got;
 }
 
-//! Not const: --assume-runtime / --assume-abi fill in the tail of it.
+/*!
+ * Not const: --assume-runtime / --assume-abi fill in the tail of it, and the
+ * platform fills in how it reads the machine (dxr_os_env_init, in dxr_main).
+ */
 static struct dxr_env k_env = {
-    .reg_sz = env_reg_sz,
-    .reg_dword = env_reg_dword,
-    .reg_key_exists = env_reg_key_exists,
-    .file_exists = env_file_exists,
-    .service_exists = env_service_exists,
     .edids = env_edids,
     .usb = env_usb,
     .receipt = env_receipt,
@@ -386,32 +223,6 @@ static struct dxr_env k_env = {
 /*
  * Catalog.
  */
-
-static bool
-read_whole_file(const char *path, char **out, size_t *len)
-{
-	// The path is UTF-8 (the command line is read as UTF-16, see main).
-	wchar_t w[2200];
-	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, 2200) <= 0) {
-		return false;
-	}
-	FILE *f = _wfopen(w, L"rb");
-	if (f == NULL) {
-		return false;
-	}
-	(void)fseek(f, 0, SEEK_END);
-	long n = ftell(f);
-	(void)fseek(f, 0, SEEK_SET);
-	if (n < 0 || n > 8 * 1024 * 1024) {
-		fclose(f);
-		return false;
-	}
-	*out = (char *)malloc((size_t)n + 1);
-	*len = fread(*out, 1, (size_t)n, f);
-	(*out)[*len] = '\0';
-	fclose(f);
-	return *len == (size_t)n;
-}
 
 /*!
  * Fetches, verifies and parses one catalog document (schema 1 or 2).
@@ -427,7 +238,7 @@ load_catalog(const char *where, bool verify, struct dxr_catalog *c, bool *no_net
 	size_t blen = 0, slen = 0;
 	char sig_where[2100];
 	(void)snprintf(sig_where, sizeof(sig_where), "%s.sig", where);
-	const bool remote = _strnicmp(where, "https://", 8) == 0 || _strnicmp(where, "http://", 7) == 0;
+	const bool remote = ascii_iprefix(where, "https://") || ascii_iprefix(where, "http://");
 	dxr_log("catalog: %s\n", where);
 	if (remote) {
 		int st = dxr_http_get_mem(where, &body, &blen, 4 * 1024 * 1024);
@@ -443,11 +254,11 @@ load_catalog(const char *where, bool verify, struct dxr_catalog *c, bool *no_net
 			return DXR_GET_OFFLINE;
 		}
 	} else {
-		if (!read_whole_file(where, &body, &blen)) {
+		if (!dxr_os_read_whole_file(where, &body, &blen)) {
 			dxr_log("cannot read catalog file %s\n", where);
 			return DXR_GET_OFFLINE;
 		}
-		if (verify && !read_whole_file(sig_where, &sig, &slen)) {
+		if (verify && !dxr_os_read_whole_file(sig_where, &sig, &slen)) {
 			free(body);
 			dxr_log("cannot read catalog signature %s\n", sig_where);
 			return DXR_GET_OFFLINE;
@@ -482,12 +293,9 @@ load_catalog(const char *where, bool verify, struct dxr_catalog *c, bool *no_net
 	// on this machine can never make this one refuse a schema-2 catalog.
 	if (verify) {
 		const char *value = c->schema == 2 ? "CatalogSerialV2" : "CatalogSerial";
-		char buf[32] = {0};
-		DWORD sz = sizeof(buf);
 		long long last = 0;
-		if (RegGetValueA(HKEY_LOCAL_MACHINE, SERIAL_KEY, value, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL,
-		                 buf, &sz) == ERROR_SUCCESS) {
-			last = _atoi64(buf);
+		if (!dxr_os_serial_read(value, &last)) {
+			last = 0;
 		}
 		if (c->serial < last) {
 			dxr_log("catalog serial %lld is older than one already seen (%lld) -- refusing it\n", c->serial,
@@ -496,13 +304,7 @@ load_catalog(const char *where, bool verify, struct dxr_catalog *c, bool *no_net
 			return DXR_GET_BAD_SIGNATURE;
 		}
 		if (c->serial > last) {
-			HKEY k;
-			if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, SERIAL_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
-			                    NULL, &k, NULL) == ERROR_SUCCESS) {
-				(void)snprintf(buf, sizeof(buf), "%lld", c->serial);
-				(void)RegSetValueExA(k, value, 0, REG_SZ, (const BYTE *)buf, (DWORD)strlen(buf) + 1);
-				RegCloseKey(k);
-			}
+			dxr_os_serial_write(value, c->serial);
 		}
 	}
 	dxr_log("catalog ok: schema %d, serial %lld, key %s, expires %s\n", c->schema, c->serial, key_id,
@@ -536,51 +338,42 @@ static struct dxr_dev_switches g_dev = {false, false};
 
 /*!
  * Downloads (resuming a partial file), then checks size, SHA-256 and the
- * Authenticode signer of one asset. @p item is the catalog item whose
- * publisher's signers apply.
+ * signer of one asset (dxr_os_verify_signature: Authenticode, or the detached
+ * Ed25519 signature). @p item is the catalog item whose publisher's signers
+ * apply.
  */
 static int
-fetch_asset(const struct dxr_catalog *c,
-            const cJSON *item,
-            const cJSON *asset,
-            const char *name,
-            wchar_t *out_path,
-            size_t cap,
-            const wchar_t *dir_override,
-            bool allow_unsigned)
+download_asset(const cJSON *asset, const char *name, dxr_pchar *out_path, size_t cap, const dxr_pchar *dir_override)
 {
-	char why[256];
-	int r = dxr_asset_check(c, item, asset, NULL, why, sizeof(why));
-	if (r != DXR_GET_OK) {
-		dxr_log("%s: %s\n", name, why);
-		return r;
-	}
 	const char *sha = jstr(asset, "sha256"), *file = jstr(asset, "file");
 	const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
 	const cJSON *urls = cJSON_GetObjectItemCaseSensitive(asset, "urls");
 
-	wchar_t dir[MAX_PATH];
+	dxr_pchar dir[DXR_PATH_MAX];
 	if (dir_override) {
-		(void)_snwprintf(dir, MAX_PATH, L"%ls", dir_override);
-		(void)SHCreateDirectoryExW(NULL, dir, NULL);
-	} else if (!downloads_dir(dir, MAX_PATH, true)) {
+		size_t n = 0;
+		for (; n + 1 < DXR_PATH_MAX && dir_override[n] != 0; n++) {
+			dir[n] = dir_override[n];
+		}
+		dir[n] = 0;
+	} else if (!dxr_os_downloads_dir(dir, DXR_PATH_MAX, true)) {
 		return DXR_GET_DOWNLOAD;
 	}
 	// Named by hash, so a resumed or cached file can only ever be these bytes.
-	wchar_t part[MAX_PATH];
-	(void)_snwprintf(out_path, cap, L"%ls\\%hs-%hs", dir, sha, file);
-	(void)_snwprintf(part, MAX_PATH, L"%ls.part", out_path);
+	dxr_pchar part[DXR_PATH_MAX];
+	dxr_os_asset_path(out_path, cap, dir, sha, file, "");
+	dxr_os_asset_path(part, DXR_PATH_MAX, dir, sha, file, ".part");
 
 	const uint64_t want = (uint64_t)size->valuedouble;
 	char got_sha[65] = {0};
-	bool have = GetFileAttributesW(out_path) != INVALID_FILE_ATTRIBUTES && dxr_sha256_file(out_path, got_sha) &&
-	            _stricmp(got_sha, sha) == 0;
+	bool have = dxr_os_path_exists(out_path) && dxr_sha256_file(out_path, got_sha) && ascii_ieq(got_sha, sha);
 	if (have) {
-		dxr_log("%s: using cached %ls\n", name, out_path);
+		dxr_log("%s: using cached " DXR_PF "\n", name, out_path);
 	} else {
-		(void)DeleteFileW(out_path);
-		const uint64_t resume = size_of_file(part);
-		dxr_log("%s: downloading %s %s (%.1f MB)\n", name, file, jstr(asset, "version"), want / 1048576.0);
+		dxr_os_delete(out_path);
+		const uint64_t resume = dxr_os_file_size(part);
+		dxr_log("%s: downloading %s %s (%.1f MB)\n", name, file,
+		        jstr(asset, "version") ? jstr(asset, "version") : "", want / 1048576.0);
 		if (resume > 0 && resume <= want) {
 			dxr_log("%s: resuming at %.1f MB\n", name, resume / 1048576.0);
 		}
@@ -607,150 +400,116 @@ fetch_asset(const struct dxr_catalog *c,
 			dxr_log("%s: download failed\n", name);
 			return DXR_GET_DOWNLOAD;
 		}
-		if (!dxr_sha256_file(part, got_sha) || _stricmp(got_sha, sha) != 0) {
-			(void)DeleteFileW(part);
+		if (!dxr_sha256_file(part, got_sha) || !ascii_ieq(got_sha, sha)) {
+			dxr_os_delete(part);
 			dxr_log("%s: SHA-256 mismatch (got %s, catalog %s) -- discarded\n", name, got_sha, sha);
 			return DXR_GET_VERIFY;
 		}
-		if (!MoveFileExW(part, out_path, MOVEFILE_REPLACE_EXISTING)) {
+		if (!dxr_os_rename(part, out_path)) {
 			return DXR_GET_DOWNLOAD;
 		}
 	}
-
-	if (allow_unsigned) { // a test-root-key build only (dxr_dev_switches_resolve)
-		dxr_log("%s: WARNING Authenticode check skipped (DXR_GET_ALLOW_UNSIGNED, test-root-key build)\n", name);
-	} else {
-		char cn[256];
-		if (!dxr_authenticode_signer(out_path, cn, sizeof(cn))) {
-			dxr_log("%s: no valid Authenticode signature -- refusing\n", name);
-			return DXR_GET_VERIFY;
-		}
-		if (dxr_asset_check(c, item, asset, cn, why, sizeof(why)) != DXR_GET_OK) {
-			dxr_log("%s: %s -- refusing\n", name, why);
-			return DXR_GET_VERIFY;
-		}
-		dxr_log("%s: verified (sha256 ok, signed by %s)\n", name, cn);
-	}
-	return DXR_GET_OK;
-}
-
-//! Runs @p cmd and waits a bounded time. @p what: "installer" / "uninstaller".
-static int
-run_child(const char *name, wchar_t *cmd, const char *what)
-{
-	dxr_log("%s: running %s %ls\n", name, what, cmd);
-	STARTUPINFOW si;
-	PROCESS_INFORMATION pi;
-	memset(&si, 0, sizeof(si));
-	si.cb = sizeof(si);
-	if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-		dxr_log("%s: cannot start the %s (error %lu)\n", name, what, GetLastError());
-		return DXR_GET_CHILD;
-	}
-	// NSIS /S installers re-exec themselves from %TEMP% (the uninstaller copy
-	// trick) for some paths; waiting on the parent is what NSIS documents as
-	// sufficient for a plain installer. The wait is bounded: a child that is
-	// still running after an hour is hung, and this tool is run by installers
-	// that are themselves being waited for.
-	DWORD code = 1;
-	if (WaitForSingleObject(pi.hProcess, CHILD_WAIT_MS) != WAIT_OBJECT_0) {
-		dxr_log("%s: the %s is still running after %u minutes -- not waiting any longer\n", name, what,
-		        CHILD_WAIT_MS / 60000u);
-		CloseHandle(pi.hProcess);
-		CloseHandle(pi.hThread);
-		return DXR_GET_CHILD;
-	}
-	(void)GetExitCodeProcess(pi.hProcess, &code);
-	CloseHandle(pi.hProcess);
-	CloseHandle(pi.hThread);
-	if (code != 0) {
-		dxr_log("%s: %s exited with %lu\n", name, what, code);
-		return DXR_GET_CHILD;
-	}
 	return DXR_GET_OK;
 }
 
 static int
-run_installer(const char *name, const wchar_t *path, const cJSON *args)
+fetch_asset(const struct dxr_catalog *c,
+            const cJSON *item,
+            const cJSON *asset,
+            const char *name,
+            dxr_pchar *out_path,
+            size_t cap,
+            const dxr_pchar *dir_override,
+            bool allow_unsigned)
 {
-	static wchar_t cmd[4096];
-	int n = _snwprintf(cmd, 4096, L"\"%ls\"", path);
-	const cJSON *a;
-	cJSON_ArrayForEach(a, args)
-	{
-		if (cJSON_IsString(a) && n > 0 && n < 4000) {
-			n += _snwprintf(cmd + n, 4096 - n, L" %hs", a->valuestring);
-		}
+	char why[256];
+	int r = dxr_asset_check(c, item, asset, NULL, why, sizeof(why));
+	if (r != DXR_GET_OK) {
+		dxr_log("%s: %s\n", name, why);
+		return r;
 	}
-	int r = run_child(name, cmd, "installer");
-	if (r == DXR_GET_OK) {
-		dxr_log("%s: installed\n", name);
+	r = download_asset(asset, name, out_path, cap, dir_override);
+	if (r != DXR_GET_OK) {
+		return r;
 	}
-	return r;
+	return dxr_os_verify_signature(c, item, asset, out_path, name, allow_unsigned);
 }
 
-//! Stops the service and its satellites. Returns true when a running
-//! displayxr-service.exe was found, so a failed install can put it back (#2713).
-static bool
-stop_service(void)
+/*
+ * The `probe` detect rule: only where a decision is made (a plan's hardware
+ * pass, `detect`; `list` / `outdated` only with --probe), a definitive answer
+ * at most once per rule per run, and never an install failure.
+ */
+static struct dxr_probe_cache g_probes;
+//! The file probe_fetch verified, for probe_run.
+static dxr_pchar g_probe_path[DXR_PATH_MAX];
+
+static int
+probe_fetch(void *u,
+            const struct dxr_catalog *c,
+            const cJSON *item,
+            const cJSON *asset,
+            const char *platform,
+            char *reason,
+            size_t reason_size)
 {
-	bool was_running = false;
-	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-	if (snap == INVALID_HANDLE_VALUE) {
-		return false;
+	(void)u;
+	(void)platform;
+	const int r = download_asset(asset, "probe", g_probe_path, DXR_PATH_MAX, NULL);
+	if (r != DXR_GET_OK) {
+		(void)snprintf(reason, reason_size, "%s", r == DXR_GET_VERIFY ? "SHA-256 mismatch" : "download failed");
+		return r;
 	}
-	PROCESSENTRY32W pe;
-	pe.dwSize = sizeof(pe);
-	for (BOOL more = Process32FirstW(snap, &pe); more; more = Process32NextW(snap, &pe)) {
-		// The satellites map plug-in DLLs too (the conversion host loads the
-		// vendor's conversion DLL), and they are not job-bound to the service
-		// (#969), so they can outlive it.
-		if (_wcsicmp(pe.szExeFile, L"displayxr-service.exe") != 0 &&
-		    _wcsicmp(pe.szExeFile, L"displayxr-conversion-host.exe") != 0 &&
-		    _wcsicmp(pe.szExeFile, L"displayxr-tracking-host.exe") != 0) {
-			continue;
-		}
-		if (_wcsicmp(pe.szExeFile, L"displayxr-service.exe") == 0) {
-			was_running = true;
-		}
-		HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-		if (h != NULL) {
-			dxr_log("stopping %ls (pid %lu)\n", pe.szExeFile, pe.th32ProcessID);
-			(void)TerminateProcess(h, 0);
-			(void)WaitForSingleObject(h, 5000);
-			CloseHandle(h);
-		}
-	}
-	CloseHandle(snap);
-	return was_running;
+	return dxr_os_probe_verify(c, item, asset, g_probe_path, g_dev.allow_unsigned, reason, reason_size);
 }
 
-//! Starts the service the way the runtime installer does (#1478): through the
-//! user's explorer.exe, so it runs at Medium integrity even though dxr-get is
-//! elevated. A High-integrity service would lock every Medium app out of IPC.
+static int
+probe_run(void *u,
+          const cJSON *asset,
+          const char *signer,
+          unsigned timeout_ms,
+          char *out,
+          size_t max_out,
+          size_t *out_len,
+          bool *truncated,
+          bool *timed_out,
+          int *exit_code,
+          char *reason,
+          size_t reason_size)
+{
+	(void)u;
+	return dxr_os_probe_run(g_probe_path, asset, signer, g_dev.allow_unsigned, timeout_ms, out, max_out, out_len,
+	                        truncated, timed_out, exit_code, reason, reason_size);
+}
+
 static void
-start_service(void)
+env_probe(void *u, const struct dxr_catalog *c, const cJSON *item, const cJSON *rule, struct dxr_probe_result *out)
 {
-	char dir[MAX_PATH];
-	if (!dxr_reg_read_path_sz("HKLM\\SOFTWARE\\DisplayXR\\Runtime\\InstallPath", dir, sizeof(dir))) {
-		return;
+	(void)u;
+	const struct dxr_probe_ops ops = {
+	    .user = NULL,
+	    .native_arm64 = dxr_os_native_arm64(),
+	    .fetch = probe_fetch,
+	    .run = probe_run,
+	};
+	if (dxr_probe_cached(&g_probes, c, item, rule, &ops, out)) {
+		dxr_log("probe (%s): %s -- %s\n", dxr_item_id(item), dxr_probe_outcome_name(out->outcome), out->reason);
 	}
-	wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32], win[MAX_PATH];
-	(void)_snwprintf(exe, MAX_PATH, L"%hs\\displayxr-service.exe", dir);
-	if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
-		return;
+}
+
+//! Does any detect rule of @p item have the `probe` kind?
+static bool
+item_has_probe(const cJSON *item)
+{
+	const cJSON *r;
+	cJSON_ArrayForEach(r, cJSON_GetObjectItemCaseSensitive(item, "detect"))
+	{
+		const char *k = jstr(r, "kind");
+		if (k != NULL && strcmp(k, "probe") == 0) {
+			return true;
+		}
 	}
-	(void)GetWindowsDirectoryW(win, MAX_PATH);
-	(void)_snwprintf(cmd, MAX_PATH + 32, L"\"%ls\\explorer.exe\" \"%ls\"", win, exe);
-	STARTUPINFOW si;
-	PROCESS_INFORMATION pi;
-	memset(&si, 0, sizeof(si));
-	si.cb = sizeof(si);
-	if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-		dxr_log("started DisplayXR service via explorer.exe\n");
-		CloseHandle(pi.hProcess);
-		CloseHandle(pi.hThread);
-	}
+	return false;
 }
 
 static void
@@ -785,21 +544,7 @@ write_receipt(const struct dxr_step *s)
 
 	// The uninstall command is read NOW, from where the component's installer
 	// just wrote it, so `uninstall` needs no catalog (and works offline).
-	const cJSON *un = cJSON_GetObjectItemCaseSensitive(s->asset, "uninstall");
-	const char *kind = jstr(un, "kind"), *path = jstr(un, "path");
-	char cmd[768];
-	if (kind != NULL && strcmp(kind, "registry_command") == 0 && path != NULL &&
-	    (dxr_reg_read_path_sz(path, cmd, sizeof(cmd)) || dxr_reg_read_path_sz_32(path, cmd, sizeof(cmd))) &&
-	    cmd[0] != '\0') {
-		size_t l = (size_t)snprintf(r.uninstall, sizeof(r.uninstall), "%s", cmd);
-		const cJSON *a;
-		cJSON_ArrayForEach(a, cJSON_GetObjectItemCaseSensitive(un, "args"))
-		{
-			if (cJSON_IsString(a) && l < sizeof(r.uninstall)) {
-				l += (size_t)snprintf(r.uninstall + l, sizeof(r.uninstall) - l, " %s", a->valuestring);
-			}
-		}
-	}
+	dxr_os_uninstall_command(s->asset, r.uninstall, sizeof(r.uninstall));
 	const cJSON *q;
 	cJSON_ArrayForEach(q, cJSON_GetObjectItemCaseSensitive(s->item, "requires"))
 	{
@@ -815,7 +560,7 @@ write_receipt(const struct dxr_step *s)
 			(void)snprintf(r.requires_ids + l, sizeof(r.requires_ids) - l, "%s%s", l ? "," : "", dep);
 		}
 	}
-	if (!receipt_write(&r)) {
+	if (!dxr_os_receipt_write(&r)) {
 		dxr_log("%s: installed, but the install receipt could not be written\n", s->label);
 	} else if (r.uninstall[0] == '\0') {
 		dxr_log("%s: receipt written (the catalog gives no uninstall command for it)\n", s->label);
@@ -836,7 +581,7 @@ step_stops_service(const struct dxr_step *s)
 static int
 execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, const char *retry_hint)
 {
-	static wchar_t paths[DXR_MAX_STEPS][MAX_PATH];
+	static dxr_pchar paths[DXR_MAX_STEPS][DXR_PATH_MAX];
 	// A network failure halfway must not leave a new runtime next to an
 	// ABI-stale plug-in, or an item without the prerequisite it needs.
 	for (int i = 0; i < p->n; i++) {
@@ -844,7 +589,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		if (!dxr_step_needs_work(s)) {
 			continue;
 		}
-		int r = fetch_asset(c, s->item, s->asset, s->label, paths[i], MAX_PATH, NULL, g_dev.allow_unsigned);
+		int r = fetch_asset(c, s->item, s->asset, s->label, paths[i], DXR_PATH_MAX, NULL, g_dev.allow_unsigned);
 		if (r != DXR_GET_OK) {
 			dxr_log("Nothing was installed. Not installed:");
 			for (int j = 0; j < p->n; j++) {
@@ -872,15 +617,14 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		touches_service =
 		    touches_service || (dxr_step_needs_work(&p->steps[i]) && step_stops_service(&p->steps[i]));
 	}
-	bool was_running = touches_service ? stop_service() : false;
+	bool was_running = touches_service ? dxr_os_stop_service() : false;
 	int r = DXR_GET_OK;
 	for (int i = 0; i < p->n && r == DXR_GET_OK; i++) {
 		struct dxr_step *s = &p->steps[i];
 		if (!dxr_step_needs_work(s)) {
 			continue;
 		}
-		const cJSON *ins = cJSON_GetObjectItemCaseSensitive(s->asset, "installer");
-		r = run_installer(s->label, paths[i], cJSON_GetObjectItemCaseSensitive(ins, "args"));
+		r = dxr_os_run_installer(s->label, paths[i], s->asset, s->rebuild);
 		if (r == DXR_GET_OK && s->kind == DXR_STEP_ITEM) {
 			write_receipt(s);
 		}
@@ -891,7 +635,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 	// is single-instance, so racing the installer's own restore-on-abort is
 	// harmless.
 	if (touches_service && !no_start && (r == DXR_GET_OK || was_running)) {
-		start_service();
+		dxr_os_start_service();
 	}
 	return r;
 }
@@ -953,6 +697,9 @@ usage(void)
 	    "  dxr-get uninstall <id>... [--json] [--no-start-service]\n"
 	    "\n"
 	    "  --default            the catalog's recommended items plus high-confidence hardware matches\n"
+	    "  --no-probe           never download or start a catalog `probe` detect program\n"
+	    "  --probe              (list, outdated) run it as well; by default only plan, ensure-for,\n"
+	    "                       install and detect do\n"
 	    "  --no-runtime         (plan, ensure-for, install, list) never install or upgrade the runtime\n"
 	    "                       itself; an item that would need it is refused with exit 41\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
@@ -998,40 +745,76 @@ cmd_detect(const struct dxr_catalog *c, bool json)
 			printf("USB device %04X:%04X\n", usb[i].vid, usb[i].pid);
 		}
 	}
-	// One entry per item that has detect rules: in the `display_plugins` list
-	// (#2737), and -- for one release -- also as an object keyed by the name a
-	// schema-1 caller knows it by (so `leia_plugin` keeps its key).
+	// One entry per item that has detect rules, of any class: in the
+	// `detected_items` list (#2742), in `display_plugins` (#2737) when it is a
+	// display processor, and -- for one release -- also as an object keyed by
+	// the name a schema-1 caller knows it by (so `leia_plugin` keeps its key).
+	const cJSON *probe_item = NULL; // the first item with a `probe` rule
+	cJSON *all = cJSON_AddArrayToObject(o, "detected_items");
 	cJSON *dps = cJSON_AddArrayToObject(o, "display_plugins");
 	const cJSON *it;
 	cJSON_ArrayForEach(it, c->items)
 	{
 		const cJSON *rules = cJSON_GetObjectItemCaseSensitive(it, "detect");
-		if (!cJSON_IsArray(rules) || dxr_item_find(c, dxr_item_id(it)) != it) {
+		// §5.6.6: a research item is never "detected" (it installs only when named).
+		if (!cJSON_IsArray(rules) || dxr_item_find(c, dxr_item_id(it)) != it || dxr_item_research(it)) {
 			continue;
 		}
 		char why_hi[256], why_any[256];
-		bool hi = dxr_detect_rules(rules, &k_env, true, why_hi, sizeof(why_hi));
-		bool any = dxr_detect_rules(rules, &k_env, false, why_any, sizeof(why_any));
+		bool hi = dxr_detect_item(c, it, &k_env, true, why_hi, sizeof(why_hi));
+		bool any = hi || dxr_detect_item(c, it, &k_env, false, why_any, sizeof(why_any));
+		if (item_has_probe(it) && probe_item == NULL) {
+			probe_item = it;
+		}
 		const char *name = dxr_item_legacy_name(it);
 		cJSON *l = cJSON_AddObjectToObject(o, name);
 		cJSON_AddBoolToObject(l, "match", any);
 		cJSON_AddBoolToObject(l, "high_confidence", hi);
 		cJSON_AddStringToObject(l, "evidence", hi ? why_hi : why_any);
 		cJSON_AddStringToObject(l, "id", dxr_item_id(it));
+		const char *cls = dxr_item_class(it);
 		cJSON *d = cJSON_CreateObject();
 		cJSON_AddStringToObject(d, "id", dxr_item_id(it));
 		cJSON_AddStringToObject(d, "component", name);
 		cJSON_AddStringToObject(d, "label", dxr_item_label(it));
+		cJSON_AddStringToObject(d, "class", cls != NULL ? cls : "");
 		cJSON_AddBoolToObject(d, "match", any);
 		cJSON_AddBoolToObject(d, "high_confidence", hi);
 		cJSON_AddStringToObject(d, "evidence", hi ? why_hi : why_any);
-		cJSON_AddItemToArray(dps, d);
+		if (cls != NULL && strcmp(cls, "display_processor") == 0) {
+			cJSON_AddItemToArray(dps, cJSON_Duplicate(d, true));
+		}
+		cJSON_AddItemToArray(all, d);
 		if (!json) {
 			printf("%s: %s%s%s\n", name,
 			       any ? (hi ? "MATCH (high confidence)" : "match (low confidence)") : "no match",
 			       any ? " -- " : "", hi ? why_hi : why_any);
 		}
 	}
+	// The probe: what it answered, or why it was not run.
+	cJSON *p = NULL;
+	if (g_probes.n > 0) {
+		p = dxr_probe_result_json(&g_probes.slot[0].result);
+		cJSON_AddStringToObject(p, "item", g_probes.slot[0].item_id);
+	} else {
+		p = cJSON_CreateObject();
+		cJSON_AddBoolToObject(p, "ran", false);
+		cJSON_AddStringToObject(p, "outcome", "not_run");
+		cJSON_AddStringToObject(p, "reason",
+		                        probe_item != NULL ? "skipped: a cheaper detect rule of the item matched first"
+		                                           : "skipped: the catalog has no probe rule");
+		cJSON_AddArrayToObject(p, "devices");
+		if (probe_item != NULL) {
+			cJSON_AddStringToObject(p, "item", dxr_item_id(probe_item));
+		}
+	}
+	if (!json) {
+		const cJSON *pr = cJSON_GetObjectItemCaseSensitive(p, "reason");
+		const cJSON *po = cJSON_GetObjectItemCaseSensitive(p, "outcome");
+		printf("probe: %s -- %s\n", cJSON_IsString(po) ? po->valuestring : "",
+		       cJSON_IsString(pr) ? pr->valuestring : "");
+	}
+	cJSON_AddItemToObject(o, "probe", p);
 	if (json) {
 		print_json(o);
 	} else {
@@ -1068,7 +851,7 @@ static int
 cmd_list_installed(bool json)
 {
 	static struct dxr_receipt all[MAX_RECEIPTS];
-	int n = receipts_all(all, MAX_RECEIPTS);
+	int n = dxr_os_receipts_all(all, MAX_RECEIPTS);
 	cJSON *arr = dxr_list_receipts(&k_env, all, n);
 	if (json) {
 		cJSON *o = cJSON_CreateObject();
@@ -1164,33 +947,31 @@ cmd_uninstall(const char *id, bool json, bool no_start)
 	struct dxr_receipt r;
 	char detail[700];
 	const char *result = "";
-	const bool have = receipt_read(id, &r);
-	int n = receipts_all(all, MAX_RECEIPTS);
+	const bool have = dxr_os_receipt_read(id, &r);
+	int n = dxr_os_receipts_all(all, MAX_RECEIPTS);
 	int check = dxr_uninstall_check(have ? &r : NULL, all, n, is_admin(), &result, detail, sizeof(detail));
 	if (check != DXR_GET_OK) {
 		return uninstall_result(id, check, result, detail, json);
 	}
 	const bool loaded = dxr_class_is_loaded(r.item_class);
 	const bool is_runtime = strcmp(r.item_class, "runtime") == 0;
-	bool was_running = loaded ? stop_service() : false;
-	static wchar_t cmd[2048];
-	(void)_snwprintf(cmd, 2048, L"%hs", r.uninstall);
-	int rc = run_child(r.name[0] ? r.name : id, cmd, "uninstaller");
+	bool was_running = loaded ? dxr_os_stop_service() : false;
+	int rc = dxr_os_run_uninstaller(r.name[0] ? r.name : id, r.uninstall);
 	bool gone = rc == DXR_GET_OK;
 	if (rc == DXR_GET_OK && r.version_path[0] != '\0') {
 		// An NSIS uninstaller copies itself to %TEMP% and returns at once. The
 		// component is gone when its version value is; wait a bounded time.
 		char v[64];
-		for (DWORD waited = 0;; waited += 500) {
-			gone = !dxr_reg_read_path_sz(r.version_path, v, sizeof(v)) || v[0] == '\0';
+		for (unsigned waited = 0;; waited += 500) {
+			gone = !dxr_version_read(&k_env, r.version_path, v, sizeof(v));
 			if (gone || waited >= UNINSTALL_SETTLE_MS) {
 				break;
 			}
-			Sleep(500);
+			dxr_os_sleep_ms(500);
 		}
 	}
 	if (loaded && !is_runtime && !no_start && (was_running || gone)) {
-		start_service();
+		dxr_os_start_service();
 	}
 	if (rc != DXR_GET_OK) {
 		return uninstall_result(id, DXR_GET_CHILD, "failed", "the uninstaller did not finish successfully",
@@ -1203,7 +984,7 @@ cmd_uninstall(const char *id, bool json, bool no_start)
 		    "the receipt is kept",
 		    json);
 	}
-	receipt_delete(id);
+	dxr_os_receipt_delete(id);
 	(void)snprintf(detail, sizeof(detail), "%s %s removed", r.name[0] ? r.name : id, r.version);
 	return uninstall_result(id, DXR_GET_OK, "uninstalled", detail, json);
 }
@@ -1285,19 +1066,21 @@ install_one(const struct dxr_catalog *c,
 	return r;
 }
 
-static int
+int
 dxr_main(int argc, char **argv)
 {
 	// DXR_GET_CATALOG redirects to another catalog (a test or staging copy). It
 	// grants nothing: that catalog must still carry a valid signature from a
 	// compiled-in key, and the serial guard still applies.
 	const char *catalog_where = getenv("DXR_GET_CATALOG");
+	dxr_os_env_init(&k_env);
+	k_env.probe = env_probe;
 	const char *cmd = NULL, *arg = NULL, *for_c = NULL, *min_runtime = NULL, *out_dir = NULL, *log_token = NULL;
 	// Every item named. Only `install` and `uninstall` take more than one.
 	const char *ids[DXR_MAX_IDS];
 	int n_ids = 0;
 	bool json = false, yes = false, no_verify = false, no_start = false, installed_only = false;
-	bool use_default = false;
+	bool use_default = false, no_probe = false, want_probe = false;
 	struct dxr_plan_opts opts = {false};
 	// Before anything is read from it: no argument may hold a control character.
 	// An item id with a line feed in it would otherwise write a second line into
@@ -1351,6 +1134,10 @@ dxr_main(int argc, char **argv)
 				dxr_log("--log-pipe takes a token of 32 lowercase hex digits, not a path or a name\n");
 				return DXR_GET_USAGE;
 			}
+		} else if (strcmp(a, "--no-probe") == 0) {
+			no_probe = true; // detect from the cheap rules only: start no program
+		} else if (strcmp(a, "--probe") == 0) {
+			want_probe = true; // list / outdated: run the probe as well
 		} else if (strcmp(a, "--no-start-service") == 0) {
 			no_start = true;
 		} else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -1389,6 +1176,13 @@ dxr_main(int argc, char **argv)
 		    "***\n\n",
 		    test_banner);
 	}
+#ifndef _WIN32
+	if (test_banner != NULL) {
+		// A fixture names its local package and .sig as file:/// URLs: only here.
+		dxr_core_allow_file_urls(true);
+		dxr_http_allow_file_urls(true);
+	}
+#endif
 	if (cmd == NULL) {
 		usage();
 		return DXR_GET_USAGE;
@@ -1438,6 +1232,9 @@ dxr_main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		is_known = is_known || strcmp(cmd, known[i]) == 0;
 	}
+	if (!dxr_probe_verb_allowed(cmd, want_probe, no_probe)) {
+		k_env.probe = NULL; // the item is detected from its cheap rules only
+	}
 	const bool plan_verb = strcmp(cmd, "plan") == 0 || strcmp(cmd, "ensure-for") == 0;
 	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0;
 	// --default stands in for the item, on `plan` and `install` only.
@@ -1453,7 +1250,7 @@ dxr_main(int argc, char **argv)
 	}
 	const char *target = use_default ? "--default" : (plan_verb ? for_c : arg);
 
-	if (test_banner != NULL && (catalog_where == NULL || _strnicmp(catalog_where, "http", 4) == 0)) {
+	if (test_banner != NULL && (catalog_where == NULL || ascii_iprefix(catalog_where, "http"))) {
 		// It cannot verify the real catalog (it does not hold its keys), and it
 		// must never be pointed at one by accident.
 		dxr_log("this build reads a local test catalog only: pass --catalog <file>\n");
@@ -1549,47 +1346,19 @@ dxr_main(int argc, char **argv)
 			r = DXR_GET_NOT_FETCHABLE;
 			goto done;
 		}
-		wchar_t wout[MAX_PATH], path[MAX_PATH];
-		if (out_dir) {
-			(void)MultiByteToWideChar(CP_UTF8, 0, out_dir, -1, wout, MAX_PATH);
+		dxr_pchar wout[DXR_PATH_MAX], path[DXR_PATH_MAX];
+		if (out_dir && !dxr_os_out_dir(out_dir, wout, DXR_PATH_MAX)) {
+			dxr_log("--out: cannot use %s\n", out_dir);
+			r = DXR_GET_DOWNLOAD;
+			goto done;
 		}
-		r = fetch_asset(&c, item, dxr_item_asset(item), arg, path, MAX_PATH, out_dir ? wout : NULL,
+		r = fetch_asset(&c, item, dxr_item_asset(item), arg, path, DXR_PATH_MAX, out_dir ? wout : NULL,
 		                g_dev.allow_unsigned);
 		if (r == DXR_GET_OK) {
-			printf("%ls\n", path);
+			printf(DXR_PF "\n", path);
 		}
 	}
 done:
 	dxr_catalog_free(&c);
 	return r;
-}
-
-/*
- * The command line is read as UTF-16 and handed on as UTF-8. The C runtime's
- * `argv` is in the ANSI code page, which cannot hold every path: a front end
- * passes `--catalog C:\\Users\\<a name outside the code page>\\cat.json`.
- */
-int
-main(void)
-{
-	int argc = 0;
-	wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	if (wargv == NULL || argc < 1) {
-		return DXR_GET_USAGE;
-	}
-	char **argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
-	if (argv == NULL) {
-		return DXR_GET_USAGE;
-	}
-	for (int i = 0; i < argc; i++) {
-		const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
-		argv[i] = (char *)calloc(n > 0 ? (size_t)n : 1, 1);
-		if (argv[i] == NULL ||
-		    (n > 0 && WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, argv[i], n, NULL, NULL) <= 0)) {
-			return DXR_GET_USAGE;
-		}
-	}
-	LocalFree(wargv);
-	// argv lives for the whole run: the option parser keeps pointers into it.
-	return dxr_main(argc, argv);
 }

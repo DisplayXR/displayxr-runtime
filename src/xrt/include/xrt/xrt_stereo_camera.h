@@ -234,8 +234,21 @@ struct xrt_stereo_camera_properties
 	//! upright in the device's natural orientation, or
 	//! XRT_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN.
 	uint32_t frame_orientation_deg;
-	uint32_t reserved1;
+	/*!
+	 * Spec v9 (§5.10.1), was reserved (0): bits 0-7 = XRT_STEREO_CAMERA_BIT(output)
+	 * of the outputs this camera serves as hardware buffers, bits 8-15 = the
+	 * maxHeldFrames a granted stream gets (XRT_STEREO_CAMERA_HWBUF_CAPS_*). 0 unless
+	 * @ref supported_transports has XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER.
+	 * Packed, not appended: this struct is embedded by value in a plug-in-facing
+	 * struct (xrt_input_host_camera_open), so its size must not change.
+	 */
+	uint32_t hwbuf_caps;
 };
+
+#define XRT_STEREO_CAMERA_HWBUF_CAPS(outputs, max_held)                                                                \
+	((uint32_t)((outputs)&0xFFu) | ((uint32_t)((max_held)&0xFFu) << 8))
+#define XRT_STEREO_CAMERA_HWBUF_CAPS_OUTPUTS(caps) ((uint32_t)(caps)&0xFFu)
+#define XRT_STEREO_CAMERA_HWBUF_CAPS_MAX_HELD(caps) (((uint32_t)(caps) >> 8) & 0xFFu)
 
 struct xrt_stereo_camera_intrinsics
 {
@@ -252,11 +265,41 @@ struct xrt_stereo_camera_intrinsics
 struct xrt_stereo_camera_calibration
 {
 	uint32_t output; //!< enum xrt_stereo_camera_output these numbers describe
-	uint32_t reserved;
+	//! enum xrt_plugin_stereo_camera_calibration_source (= XrStereoCameraCalibrationSourceDXR) of the
+	//! calibration these numbers derive from, RAW and RECTIFIED alike (was reserved; same wire size).
+	uint32_t source;
 	struct xrt_stereo_camera_intrinsics eye[2];
-	float orientation[4]; //!< right-from-left rotation, quaternion x y z w
-	float position[3];    //!< right-from-left translation, metres
+	//! The RIGHT camera's pose in the LEFT camera's frame (x_L = R(q) x_R + p):
+	//! quaternion x y z w = R^T of the plug-in's OpenCV x_R = R x_L + T.
+	float orientation[4];
+	float position[3]; //!< the right camera's centre in the left frame, metres (= -R^T T)
 	float baseline_mm;
+};
+
+//! XRT_STEREO_CAMERA_REFINEMENT_* (= XrStereoCameraVerticalRefinementFlagsDXR).
+#define XRT_STEREO_CAMERA_REFINEMENT_VALID (1u << 0)
+//! Spec v9 §5.10.5: the refinement cannot measure this camera now (GPU-only buffers in
+//! GPU delivery); independent of VALID (with it, the fields are the last fit, still in force).
+#define XRT_STEREO_CAMERA_REFINEMENT_PAUSED (1u << 1)
+
+/*!
+ * Spec v8 §5.9: the online vertical-alignment correction in force
+ * (XrStereoCameraVerticalRefinementDXR): D(y) = offset + slope * y, right minus
+ * left, normalised rectified coordinates of the frame @ref rect_rotation defines.
+ */
+struct xrt_stereo_camera_refinement
+{
+	uint32_t flags; //!< XRT_STEREO_CAMERA_REFINEMENT_*
+	float offset;   //!< normalised
+	float slope;
+	float rect_rotation[2][4]; //!< rectified-from-raw per eye (OpenCV R1, R2), x y z w
+	uint32_t eye_width, eye_height;
+	float focal_px;
+	float residual_px;
+	uint32_t matches;
+	uint32_t windows;
+	uint32_t updates;
+	uint32_t reserved;
 };
 
 /*!
@@ -269,6 +312,109 @@ struct xrt_stereo_camera_stream_request
 	uint32_t format;    //!< enum xrt_stereo_camera_format
 	uint32_t transport; //!< enum xrt_stereo_camera_transport
 	float max_frame_rate;
+	//! Spec v8: the stream's mode (per-eye size of a STREAM mode); 0 x 0 = the default mode.
+	uint32_t eye_width;
+	uint32_t eye_height;
+};
+
+/*
+ *
+ * Spec v8: modes, controls, capture state, stills (spec §5.5 - §5.7).
+ *
+ */
+
+//! Most modes one camera lists (service-side cap).
+#define XRT_STEREO_CAMERA_MAX_MODES 16
+
+//! xrt_stereo_camera_mode::flags (= XrStereoCameraModeFlagsDXR).
+#define XRT_STEREO_CAMERA_MODE_DEFAULT (1u << 0)
+#define XRT_STEREO_CAMERA_MODE_STREAM (1u << 1)
+#define XRT_STEREO_CAMERA_MODE_STILL (1u << 2)
+
+//! One capture mode (XrStereoCameraModeDXR).
+struct xrt_stereo_camera_mode
+{
+	uint32_t eye_width;
+	uint32_t eye_height;
+	float max_frame_rate;
+	uint32_t flags; //!< XRT_STEREO_CAMERA_MODE_*
+};
+
+//! A camera's modes, as one wire struct (`stereo_camera_get_modes`).
+struct xrt_stereo_camera_mode_list
+{
+	uint32_t count;
+	uint32_t reserved;
+	struct xrt_stereo_camera_mode modes[XRT_STEREO_CAMERA_MAX_MODES];
+};
+
+/*!
+ * XrStereoCameraControlCapabilitiesDXR. Bit values equal the plug-in's
+ * XRT_PLUGIN_STEREO_CAMERA_CONTROL_* and the XR ones.
+ */
+struct xrt_stereo_camera_control_caps
+{
+	uint32_t supported_controls;
+	uint32_t supported_focus_modes; //!< bit (1 << focus mode)
+	float min_focus_distance_diopters;
+	uint32_t focus_distance_calibration;
+	float exposure_compensation_min_ev;
+	float exposure_compensation_max_ev;
+	float exposure_compensation_step_ev;
+	//! Fixed distance held with no focus control set, dioptres; < 0 = not fixed / unknown (was reserved).
+	float default_focus_distance_diopters;
+};
+
+//! XrStereoCameraControlsDXR (a partial update: only valid_controls fields apply).
+struct xrt_stereo_camera_controls
+{
+	uint32_t valid_controls;
+	uint32_t focus_mode;
+	float focus_distance_diopters;
+	float metering_x, metering_y; //!< normalised in the LEFT eye of the stream's output
+	float exposure_compensation_ev;
+};
+
+/*!
+ * XrStereoCameraCaptureResultDXR; times on the os_monotonic clock (the state
+ * tracker converts). valid_fields 0 = nothing known.
+ */
+struct xrt_stereo_camera_capture_result
+{
+	uint32_t valid_fields; //!< = XrStereoCameraCaptureResultFlagsDXR bits
+	float focus_distance_diopters;
+	uint32_t focus_state;
+	uint32_t sensitivity_iso;
+	int64_t exposure_time_ns;
+	int64_t eye_time_ns[2];
+};
+
+//! XrStereoCameraStillRequestDXR.
+struct xrt_stereo_camera_still_request
+{
+	uint32_t eye_width; //!< 0 x 0 = the largest still size
+	uint32_t eye_height;
+	uint32_t output; //!< enum xrt_stereo_camera_output
+	uint32_t format; //!< enum xrt_stereo_camera_format
+};
+
+//! One delivered still (XrStereoCameraStillDXR + its chained structs).
+struct xrt_stereo_camera_still_info
+{
+	uint64_t request_id;
+	uint32_t width; //!< full SBS
+	uint32_t height;
+	uint32_t format;
+	uint32_t output;
+	uint32_t row_pitch[2];
+	uint64_t plane_offset[2];
+	uint64_t section_size;
+	int64_t capture_time_ns;
+	uint32_t time_is_exposure;
+	uint32_t flags; //!< XrStereoCameraStillDXR::sourceFlags bits (was reserved)
+	struct xrt_stereo_camera_capture_result result;
+	//! The calibration of exactly these pixels (for its output).
+	struct xrt_stereo_camera_calibration calibration;
 };
 
 /*!
@@ -285,7 +431,56 @@ struct xrt_stereo_camera_stream_layout
 	uint64_t section_size;
 	uint64_t slot_stride;
 	uint32_t slot_count;
-	uint32_t reserved;
+	/*!
+	 * Spec v9 (§5.10.1), was reserved (0): for a stream that asked for
+	 * AHARDWAREBUFFER, bits 0-7 = why it was started on shared memory instead
+	 * (enum xrt_stereo_camera_hwbuf_fallback; NONE when @ref transport is
+	 * AHARDWAREBUFFER), bits 8-15 = the frames a granted stream may hold (0
+	 * otherwise): XRT_STEREO_CAMERA_HWBUF_INFO_*. Packed, not appended: this
+	 * struct is embedded by value in xrt_input_host_camera_open (a plug-in ABI).
+	 */
+	uint32_t hwbuf_info;
+};
+
+#define XRT_STEREO_CAMERA_HWBUF_INFO(fallback, max_held)                                                               \
+	((uint32_t)((fallback)&0xFFu) | ((uint32_t)((max_held)&0xFFu) << 8))
+#define XRT_STEREO_CAMERA_HWBUF_INFO_FALLBACK(info) ((uint32_t)(info)&0xFFu)
+#define XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(info) (((uint32_t)(info) >> 8) & 0xFFu)
+
+//! = XrStereoCameraHardwareBufferFallbackDXR.
+enum xrt_stereo_camera_hwbuf_fallback
+{
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE = 0,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED = 1,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE = 2,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT = 3,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_BUDGET = 4,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_OTHER_CLIENT = 5,
+	XRT_STEREO_CAMERA_HWBUF_FALLBACK_CPU_CONSUMER = 6,
+};
+
+/*!
+ * Spec v9 (§5.10.2): the hardware-buffer half of a frame acquired on a stream
+ * that asked for AHARDWAREBUFFER (stereo_camera_acquire_gpu). The buffers ride
+ * the reply as handles: only those this stream has not received for this set
+ * yet (@ref sent_mask, eye 0 first). The acquire fences are fetched by a second
+ * call when @ref fence_mask is non-zero (a call carries one handle type).
+ */
+struct xrt_stereo_camera_gpu_frame_info
+{
+	//! 0 = the stream runs on shared memory: nothing was acquired, use the ring acquire.
+	uint32_t granted;
+	//! Bit e: buffer[e] rides this reply (in eye order). A buffer both eyes share rides once (bit 0).
+	uint32_t sent_mask;
+	uint64_t buffer_set_id;
+	uint32_t buffer_index[2];
+	//! Per eye: x, y, width, height in buffer pixels, before the turn (the stream's crop applied).
+	int32_t eye_rect[2][4];
+	uint32_t eye_rotation;
+	//! Bit e: eye e has an acquire fence (stereo_camera_acquire_gpu_fences).
+	uint32_t fence_mask;
+	uint32_t ycbcr_model; //!< XrStereoCameraYcbcrModelDXR value, 0 = unknown
+	uint32_t ycbcr_range; //!< XrStereoCameraYcbcrRangeDXR value, 0 = unknown
 };
 
 /*!
@@ -346,6 +541,8 @@ enum xrt_stereo_camera_event_kind
 	XRT_STEREO_CAMERA_EVENT_CAMERA_STATE = 1,    //!< XrEventDataStereoCameraStateChangedDXR
 	XRT_STEREO_CAMERA_EVENT_STREAM_ENDED = 2,    //!< XrEventDataStereoCameraStreamEndedDXR
 	XRT_STEREO_CAMERA_EVENT_CAMERAS_CHANGED = 3, //!< XrEventDataStereoCamerasChangedDXR
+	XRT_STEREO_CAMERA_EVENT_STILL_READY = 4,     //!< XrEventDataStereoCameraStillReadyDXR (v8)
+	XRT_STEREO_CAMERA_EVENT_STILL_FAILED = 5,    //!< XrEventDataStereoCameraStillFailedDXR (v8)
 };
 
 //! Why the service ended a stream (= XrStereoCameraStreamEndReasonDXR).
@@ -357,6 +554,10 @@ enum xrt_stereo_camera_end_reason
 	//! The source could not start (held by another process / errored before its first
 	//! frame / never delivered): UNAVAILABLE until the retry succeeds (#2221).
 	XRT_STEREO_CAMERA_END_SOURCE_BUSY = 4,
+	//! Spec v9 (§5.10.1): a granted AHARDWAREBUFFER stream can no longer be served
+	//! with hardware buffers (a CPU consumer arrived, a stalled release fence, the
+	//! source's GPU delivery failed). A stream never switches transport silently.
+	XRT_STEREO_CAMERA_END_TRANSPORT_LOST = 5,
 };
 
 /*!
@@ -368,7 +569,10 @@ struct xrt_stereo_camera_event
 	uint32_t kind;  //!< enum xrt_stereo_camera_event_kind
 	uint32_t value; //!< CAMERA_STATE: the state; STREAM_ENDED: the reason
 	uint64_t camera_id;
-	uint64_t stream_id; //!< STREAM_ENDED only
+	uint64_t stream_id;  //!< STREAM_ENDED, STILL_*
+	uint64_t request_id; //!< STILL_* (v8)
+	int32_t result;      //!< STILL_FAILED: the xrt_result_t why (v8)
+	uint32_t reserved;
 };
 
 //! `stereo_camera_control` ops (DIAG clients and the service's own UI only).
@@ -397,9 +601,12 @@ struct xrt_stereo_camera_client
 	xrt_result_t (*get_properties)(struct xrt_stereo_camera_client *c,
 	                               uint32_t index,
 	                               struct xrt_stereo_camera_properties *out_props);
+	//! @p eye_width x @p eye_height: the mode the numbers describe (v8); 0 x 0 = the default mode.
 	xrt_result_t (*get_calibration)(struct xrt_stereo_camera_client *c,
 	                                uint64_t camera_id,
 	                                uint32_t output,
+	                                uint32_t eye_width,
+	                                uint32_t eye_height,
 	                                struct xrt_stereo_camera_calibration *out_calib);
 	xrt_result_t (*stream_create)(struct xrt_stereo_camera_client *c,
 	                              const struct xrt_stereo_camera_stream_request *req,
@@ -416,13 +623,14 @@ struct xrt_stereo_camera_client
 	/*!
 	 * @p out_ready false = nothing newer than the last acquire. @p out_app
 	 * (may be NULL): the frame's XR_DXR_app_share metadata (valid = 0 for a
-	 * camera frame).
+	 * camera frame). @p out_result (may be NULL): the frame's capture state (v8).
 	 */
 	xrt_result_t (*acquire)(struct xrt_stereo_camera_client *c,
 	                        uint64_t stream_id,
 	                        bool *out_ready,
 	                        struct xrt_stereo_camera_frame_info *out_frame,
-	                        struct xrt_app_share_frame_info *out_app);
+	                        struct xrt_app_share_frame_info *out_app,
+	                        struct xrt_stereo_camera_capture_result *out_result);
 	//! ADR-061: the XR_DXR_app_share description of APP_CONTENT entry @p camera_id.
 	xrt_result_t (*get_app_source)(struct xrt_stereo_camera_client *c,
 	                               uint64_t camera_id,
@@ -436,6 +644,60 @@ struct xrt_stereo_camera_client
 	                           struct xrt_stereo_camera_event *out_event);
 	//! R3: enum xrt_stereo_camera_control_op (DIAG clients only).
 	xrt_result_t (*control)(struct xrt_stereo_camera_client *c, uint32_t op, uint32_t arg, uint32_t *out_value);
+
+	// Spec v8.
+	xrt_result_t (*get_modes)(struct xrt_stereo_camera_client *c,
+	                          uint64_t camera_id,
+	                          struct xrt_stereo_camera_mode_list *out_modes);
+	xrt_result_t (*get_control_caps)(struct xrt_stereo_camera_client *c,
+	                                 uint64_t camera_id,
+	                                 struct xrt_stereo_camera_control_caps *out_caps);
+	xrt_result_t (*set_controls)(struct xrt_stereo_camera_client *c,
+	                             uint64_t stream_id,
+	                             const struct xrt_stereo_camera_controls *controls);
+	xrt_result_t (*release_controls)(struct xrt_stereo_camera_client *c, uint64_t stream_id);
+	xrt_result_t (*request_still)(struct xrt_stereo_camera_client *c,
+	                              uint64_t stream_id,
+	                              const struct xrt_stereo_camera_still_request *req,
+	                              uint64_t *out_request_id);
+	//! @p out_section is a NEW read-only handle owned by the caller.
+	xrt_result_t (*acquire_still)(struct xrt_stereo_camera_client *c,
+	                              uint64_t stream_id,
+	                              uint64_t request_id,
+	                              struct xrt_stereo_camera_still_info *out_info,
+	                              xrt_shmem_handle_t *out_section);
+	xrt_result_t (*release_still)(struct xrt_stereo_camera_client *c, uint64_t stream_id, uint64_t request_id);
+	//! Spec v8 §5.9: the online vertical-alignment correction (same gate as get_calibration).
+	xrt_result_t (*get_refinement)(struct xrt_stereo_camera_client *c,
+	                               uint64_t camera_id,
+	                               struct xrt_stereo_camera_refinement *out_refinement);
+
+	// Spec v9 (§5.10): hardware-buffer streams.
+	/*!
+	 * Acquire on a stream that asked for AHARDWAREBUFFER. @p out_gpu->granted 0 =
+	 * the stream runs on shared memory: nothing was acquired, use @ref acquire.
+	 * When @p out_ready, the frame is HELD by the stream until @ref release_gpu
+	 * (or the service reclaims it); @p out_buffers are BORROWED from the client
+	 * library's cache (valid while the stream exists and a frame of their set is
+	 * held), @p out_acquire_fences are NEW fds owned by the caller (-1 = none).
+	 */
+	xrt_result_t (*acquire_gpu)(struct xrt_stereo_camera_client *c,
+	                            uint64_t stream_id,
+	                            bool *out_ready,
+	                            struct xrt_stereo_camera_frame_info *out_frame,
+	                            struct xrt_stereo_camera_gpu_frame_info *out_gpu,
+	                            struct xrt_stereo_camera_capture_result *out_result,
+	                            void *out_buffers[2],
+	                            int32_t out_acquire_fences[2]);
+	/*!
+	 * Give back held frame @p frame_index. @p release_fence: a sync_file, or -1.
+	 * On XRT_SUCCESS it is consumed (closed by the runtime); on any error it is
+	 * still the caller's.
+	 */
+	xrt_result_t (*release_gpu)(struct xrt_stereo_camera_client *c,
+	                            uint64_t stream_id,
+	                            uint64_t frame_index,
+	                            int32_t release_fence);
 };
 
 #ifdef __cplusplus

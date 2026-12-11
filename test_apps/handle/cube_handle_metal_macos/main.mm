@@ -53,10 +53,12 @@
 #include <openxr/XR_DXR_view_rig.h>
 #include <openxr/XR_DXR_cursor_depth.h>
 #include "dxr_view_config.h" // #1486 PRIMARY_MULTIVIEW_DXR opt-in
+#include "dxr_worst_case.h"  // INV-4.2: size the swapchain once at the stated worst case
 #include "cursor_depth.h"    // dxr::CursorDepth — XR_DXR_cursor_depth bookkeeping (ADR-046)
 #include "stereo_photo_test.h" // XR_DXR_cursor_depth v7 test content (ADR-046 Amendment 3)
 #include "dxr_stylus.h"       // --stylus: the shared OpenXR half (ADR-034 Amendment 8)
 #include "tracking_loss_director.h" // T/L: MANUAL eye-tracking demo (director + status bar)
+#include "dxr_mode_tracking.h" // does the ACTIVE rendering mode track the viewer?
 #include "bar_label_font.h"          // the status bar's text label (5x7 bitmap font as rects)
 
 // ============================================================================
@@ -1169,6 +1171,7 @@ static void DrawCursorSprite(MetalRenderer &r, id<MTLRenderCommandEncoder> enc, 
 // bar + text label show the mode and phase. Same keys and log lines as
 // cube_handle_d3d11_win.
 static dxr_demo::TrackingLossDirector g_lossDirector;
+static dxr_demo::ModeTrackingWatch g_modeTracking; // the active mode's hasTracking
 static bool g_lossPresetCycleRequested = false;
 
 //! What RenderScene draws as the status bar (set by the frame loop).
@@ -1889,9 +1892,15 @@ static void PumpMacOSEvents()
                     if (g_input.viewParams.parallaxFactor > 1.0f) g_input.viewParams.parallaxFactor = 1.0f;
                 } else if (scrollMods & NSEventModifierFlagOption) {
                     if (g_input.cameraMode) {
+                        // Reconverge at constant camera-rig gain f = m2v * invd * N (XR_DXR_view_rig
+                        // section 3): rescale m2v by old/new invd, so depth and head-motion parallax
+                        // do not fade as the convergence plane moves away (displayxr-unity#496).
+                        // Same rule as dxr::RigAdjustConvergence in displayxr-common >= the #105 fix.
+                        const float oldInvd = g_input.viewParams.invConvergenceDistance;
                         g_input.viewParams.invConvergenceDistance *= factor;
                         if (g_input.viewParams.invConvergenceDistance < 0.1f) g_input.viewParams.invConvergenceDistance = 0.1f;
                         if (g_input.viewParams.invConvergenceDistance > 10.0f) g_input.viewParams.invConvergenceDistance = 10.0f;
+                        if (oldInvd > 0.0f) g_input.viewParams.cameraM2v *= oldInvd / g_input.viewParams.invConvergenceDistance;
                     } else {
                         g_input.viewParams.perspectiveFactor *= factor;
                         if (g_input.viewParams.perspectiveFactor < 0.1f) g_input.viewParams.perspectiveFactor = 0.1f;
@@ -2466,6 +2475,54 @@ static bool GetMetalGraphicsRequirements(AppXrSession &app)
     return true;
 }
 
+//! (Re)read the runtime's rendering-mode table into the renderingMode* arrays
+//! and the active index. Called after xrCreateSession and again on
+//! XrEventDataRenderingModeChangedDXR and XrEventDataRenderingModeTableChangedDXR
+//! (XR_DXR_display_info v27, ADR-066 C1): a live 3D-mode change re-describes
+//! slot 1 (view count, tiles, scale, hardwareDisplay3D) under an unchanged
+//! index, and the frame loop reads its tiling from these arrays (#2852).
+static void EnumerateRenderingModes(AppXrSession &app)
+{
+    app.renderingModeCount = 0;
+    if (app.pfnEnumerateDisplayRenderingModesEXT && app.session != XR_NULL_HANDLE) {
+        uint32_t modeCount = 0;
+        XrResult enumRes = app.pfnEnumerateDisplayRenderingModesEXT(app.session, 0, &modeCount, nullptr);
+        if (XR_SUCCEEDED(enumRes) && modeCount > 0) {
+            std::vector<XrDisplayRenderingModeInfoDXR> modes(modeCount);
+            for (uint32_t i = 0; i < modeCount; i++) {
+                modes[i].type = XR_TYPE_DISPLAY_RENDERING_MODE_INFO_DXR;
+                modes[i].next = nullptr;
+            }
+            enumRes = app.pfnEnumerateDisplayRenderingModesEXT(app.session, modeCount, &modeCount, modes.data());
+            if (XR_SUCCEEDED(enumRes)) {
+                app.renderingModeCount = modeCount > 8 ? 8 : modeCount;
+                LOG_INFO("Display rendering modes (%u):", modeCount);
+                for (uint32_t i = 0; i < app.renderingModeCount; i++) {
+                    strncpy(app.renderingModeNames[i], modes[i].modeName, XR_MAX_SYSTEM_NAME_SIZE - 1);
+                    app.renderingModeNames[i][XR_MAX_SYSTEM_NAME_SIZE - 1] = '\0';
+                    app.renderingModeViewCounts[i] = modes[i].viewCount;
+                    app.renderingModeTileColumns[i] = modes[i].tileColumns;
+                    app.renderingModeTileRows[i] = modes[i].tileRows;
+                    app.renderingModeScaleX[i] = modes[i].viewScaleX;
+                    app.renderingModeScaleY[i] = modes[i].viewScaleY;
+                    app.renderingModeDisplay3D[i] = modes[i].hardwareDisplay3D ? true : false;
+                    app.renderingModeIsRequestable[i] = modes[i].isRequestable ? true : false;
+                    // v13 initial-mode-sync: trust runtime-reported active mode.
+                    if (modes[i].isActive) {
+                        app.currentModeIndex = modes[i].modeIndex;
+                    }
+                    LOG_INFO("  [%u] %s (views=%u, tiles=%ux%u, scale=%.2fx%.2f, 3D=%s)",
+                        modes[i].modeIndex, modes[i].modeName,
+                        modes[i].viewCount, modes[i].tileColumns, modes[i].tileRows,
+                        modes[i].viewScaleX, modes[i].viewScaleY,
+                        modes[i].hardwareDisplay3D ? "yes" : "no");
+                }
+                g_input.renderingModeCount = app.renderingModeCount;
+            }
+        }
+    }
+}
+
 static bool CreateSession(AppXrSession &app, MetalRenderer &r)
 {
     LOG_INFO("Creating OpenXR session with Metal binding + cocoa_window_binding...");
@@ -2598,45 +2655,8 @@ static bool CreateSession(AppXrSession &app, MetalRenderer &r)
         }
     }
 
-    // Enumerate available rendering modes and store names
-    app.renderingModeCount = 0;
-    if (app.pfnEnumerateDisplayRenderingModesEXT && app.session != XR_NULL_HANDLE) {
-        uint32_t modeCount = 0;
-        XrResult enumRes = app.pfnEnumerateDisplayRenderingModesEXT(app.session, 0, &modeCount, nullptr);
-        if (XR_SUCCEEDED(enumRes) && modeCount > 0) {
-            std::vector<XrDisplayRenderingModeInfoDXR> modes(modeCount);
-            for (uint32_t i = 0; i < modeCount; i++) {
-                modes[i].type = XR_TYPE_DISPLAY_RENDERING_MODE_INFO_DXR;
-                modes[i].next = nullptr;
-            }
-            enumRes = app.pfnEnumerateDisplayRenderingModesEXT(app.session, modeCount, &modeCount, modes.data());
-            if (XR_SUCCEEDED(enumRes)) {
-                app.renderingModeCount = modeCount > 8 ? 8 : modeCount;
-                LOG_INFO("Display rendering modes (%u):", modeCount);
-                for (uint32_t i = 0; i < app.renderingModeCount; i++) {
-                    strncpy(app.renderingModeNames[i], modes[i].modeName, XR_MAX_SYSTEM_NAME_SIZE - 1);
-                    app.renderingModeNames[i][XR_MAX_SYSTEM_NAME_SIZE - 1] = '\0';
-                    app.renderingModeViewCounts[i] = modes[i].viewCount;
-                    app.renderingModeTileColumns[i] = modes[i].tileColumns;
-                    app.renderingModeTileRows[i] = modes[i].tileRows;
-                    app.renderingModeScaleX[i] = modes[i].viewScaleX;
-                    app.renderingModeScaleY[i] = modes[i].viewScaleY;
-                    app.renderingModeDisplay3D[i] = modes[i].hardwareDisplay3D ? true : false;
-                    app.renderingModeIsRequestable[i] = modes[i].isRequestable ? true : false;
-                    // v13 initial-mode-sync: trust runtime-reported active mode.
-                    if (modes[i].isActive) {
-                        app.currentModeIndex = modes[i].modeIndex;
-                    }
-                    LOG_INFO("  [%u] %s (views=%u, tiles=%ux%u, scale=%.2fx%.2f, 3D=%s)",
-                        modes[i].modeIndex, modes[i].modeName,
-                        modes[i].viewCount, modes[i].tileColumns, modes[i].tileRows,
-                        modes[i].viewScaleX, modes[i].viewScaleY,
-                        modes[i].hardwareDisplay3D ? "yes" : "no");
-                }
-                g_input.renderingModeCount = app.renderingModeCount;
-            }
-        }
-    }
+    // Enumerate available rendering modes (re-read on a live table change)
+    EnumerateRenderingModes(app);
 
     app.sessionState = XR_SESSION_STATE_UNKNOWN;
     app.sessionRunning = false;
@@ -2788,6 +2808,24 @@ static bool CreateSwapchain(AppXrSession &app)
             uint32_t mh = (uint32_t)(app.renderingModeTileRows[i] * app.renderingModeScaleY[i] * app.displayPixelHeight);
             if (mw > w) w = mw;
             if (mh > h) h = mh;
+        }
+    }
+    // INV-4.2 / ADR-066 Amendment 2: size ONCE at the worst case the runtime
+    // states (XrDisplayRenderingWorstCaseDXR covers every declared entry of
+    // every screen), so a live 3D-mode switch or a move to another screen
+    // retiles into this same swapchain. The start-up mode table above is the fallback
+    // for a runtime that states none (display_info < v28).
+    {
+        const uint32_t startW = w, startH = h;
+        XrDisplayRenderingWorstCaseDXR wc;
+        if (DxrApplyRenderingWorstCase(app.instance, app.systemId, app.hasDisplayInfoExt ? 1 : 0, 0, &w, &h, &wc)) {
+            LOG_INFO("Swapchain at the runtime's worst case: atlas %ux%u (view %ux%u, %u views) -> %ux%u "
+                     "(the start-up mode table alone gave %ux%u)",
+                     wc.maxAtlasWidthPixels, wc.maxAtlasHeightPixels, wc.maxViewWidthPixels,
+                     wc.maxViewHeightPixels, wc.maxViewCount, w, h, startW, startH);
+        } else {
+            LOG_WARN("Runtime states no rendering worst case (XR_DXR_display_info < v28 or no display info): "
+                     "swapchain %ux%u from the start-up mode table", w, h);
         }
     }
 
@@ -3347,9 +3385,21 @@ static void PollEvents(AppXrSession &app)
         }
         case (XrStructureType)XR_TYPE_EVENT_DATA_RENDERING_MODE_CHANGED_DXR: {
             auto* modeEvent = (XrEventDataRenderingModeChangedDXR*)&event;
+            // Re-read the table first (it can change with the mode); the
+            // event's index stays authoritative.
+            EnumerateRenderingModes(app);
             LOG_INFO("Rendering mode changed: %u -> %u",
                 modeEvent->previousModeIndex, modeEvent->currentModeIndex);
             app.currentModeIndex = modeEvent->currentModeIndex;
+            break;
+        }
+        case (XrStructureType)XR_TYPE_EVENT_DATA_RENDERING_MODE_TABLE_CHANGED_DXR: {
+            // v27: the table changed under an unchanged active index (a live
+            // 3D-mode change, ADR-066 C1). Re-read it and retile (#2852).
+            auto* tableEvent = (XrEventDataRenderingModeTableChangedDXR*)&event;
+            EnumerateRenderingModes(app);
+            app.currentModeIndex = tableEvent->activeModeIndex;
+            LOG_INFO("Rendering mode table changed (active %u)", tableEvent->activeModeIndex);
             break;
         }
         case (XrStructureType)XR_TYPE_EVENT_DATA_EYE_TRACKING_STATE_CHANGED_DXR: {
@@ -3705,6 +3755,10 @@ int main(int argc, char **argv)
         // frame's per-frame tracking state.
         {
             const bool manualEt = app.activeEyeTrackingMode == XR_EYE_TRACKING_MODE_MANUAL_DXR;
+            // A mode that advertises no viewer tracking has no face to lose:
+            // the bar says "No tracking" (the runtime's per-mode hasTracking).
+            g_lossDirector.SetModeTracking(g_modeTracking.Update(app.pfnEnumerateDisplayRenderingModesEXT,
+                                                                 app.session, app.currentModeIndex, dt));
             dxr_demo::TrackingLossStep(
                 g_lossDirector, dt, manualEt, app.isEyeTracking, &g_lossPresetCycleRequested,
                 [](const char *line) { LOG_INFO("%s", line); },

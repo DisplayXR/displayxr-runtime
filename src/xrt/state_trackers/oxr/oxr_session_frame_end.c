@@ -3147,6 +3147,11 @@ oxr_session_frame_end(struct oxr_logger *log, struct oxr_session *sess, const Xr
 		return oxr_error(log, XR_ERROR_CALL_ORDER_INVALID, "Frame not begun with xrBeginFrame");
 	}
 
+#ifdef XRT_OS_ANDROID
+	// P2b: one compare per frame; sends on change, at most once a second.
+	oxr_session_status_tick(sess);
+#endif
+
 	if (frameEndInfo->displayTime <= 0) {
 		return oxr_error(log, XR_ERROR_TIME_INVALID,
 		                 "(frameEndInfo->displayTime == %" PRIi64

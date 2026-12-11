@@ -15,6 +15,13 @@
 #                                             meta-bundle (displayxr-installer #781 Phase 3).
 #   COMPONENT_INSTALL_MARKER_MACOS_<name>     Absolute file path that must exist after a
 #                                             successful install on macOS. Empty = skip check.
+#   COMPONENT_INSTALL_MARKER_MACOS_LEGACY_<name>
+#                                             Optional: the SAME component's marker under a
+#                                             name it had before a rename (e.g. a demo .app
+#                                             renamed to "DXR <App>.app"). Either path proves
+#                                             the install, so a pin on a release from before
+#                                             the rename still passes. Test it through
+#                                             component_install_marker, never directly.
 #   COMPONENT_INSTALL_MARKER_WINDOWS_<name>   Registry key whose existence proves a
 #                                             successful install on Windows. Empty = skip check.
 #   COMPONENT_INSTALL_MARKER_LINUX_<name>     Absolute file path that must exist after a
@@ -91,6 +98,30 @@ COMPONENT_INSTALL_MARKER_MACOS_conversion_open=""
 COMPONENT_INSTALL_MARKER_WINDOWS_conversion_open="HKLM\Software\DisplayXR\ConversionProviders\open-conversion"
 COMPONENT_INSTALL_MARKER_LINUX_conversion_open=""
 
+# --- model_builder ---
+# The model builder (conversion-provider-discovery.md §5.6): a signed tool that
+# builds a research-only conversion model on the user's machine from its
+# official checkpoint, run by `displayxr-cli conv models fetch` and the
+# Dashboard. Registers HKLM\Software\DisplayXR\ModelBuilders\open-model-builder
+# (its `Version` value is written last, so it is the installed marker). It ships
+# from displayxr-conversion-open on its OWN version line: tags are
+# `model-builder-vX.Y.Z`, separate from the provider's vX.Y.Z (versions-bump.yml
+# validates that shape for this field).
+#
+# Not part of the default install, not in the bundle, and not installed by
+# setup-displayxr: it is offered from the signed catalog only, as a research
+# item (catalog id open-conversion-model-builder, never pre-ticked). The table
+# entry exists so the catalog generator and this table name one repo.
+# Linux: displayxr-model-builder_<ver>_amd64.deb is planned, not released yet,
+# so the .deb glob stays empty (declare it only once a pinned release carries it).
+COMPONENT_REPO_model_builder="DisplayXR/displayxr-conversion-open"
+COMPONENT_PKG_MACOS_model_builder=""
+COMPONENT_EXE_WINDOWS_model_builder="DisplayXRModelBuilderSetup-*.exe"
+COMPONENT_DEB_LINUX_model_builder=""
+COMPONENT_INSTALL_MARKER_MACOS_model_builder=""
+COMPONENT_INSTALL_MARKER_WINDOWS_model_builder="HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder"
+COMPONENT_INSTALL_MARKER_LINUX_model_builder=""
+
 # --- leia_conversion ---
 # Leia 2D-to-3D conversion provider (ADR-053), split out of the Leia SR plug-in
 # into its own repo. Registers ConversionProviders\leia-conversion (ProbeOrder 50).
@@ -121,13 +152,10 @@ COMPONENT_INSTALL_MARKER_LINUX_leia_conversion=""
 # its own repo. Registers InputProviders\ultraleap (ProbeOrder 50). It needs the
 # Ultraleap tracking software and a camera, neither of which DisplayXR ships.
 #
-# OPT-IN (`--with ultraleap`) and NOT RELEASED YET: versions.json has no
-# `ultraleap` field until the first release's versions-bump dispatch adds it
-# (versions-json-autobump.md, "A component with no release yet"). Until then
-# `--with ultraleap` warns and skips. The Windows glob is declared ahead of
-# that release on purpose: no bundle build reads this entry by name, so the
-# "declare a glob only after a release carries it" rule (same document) has
-# nothing to trip. The Linux .deb glob stays empty until a release carries one.
+# OPT-IN (`--with ultraleap`). First released as v0.1.0 (a preview, signed):
+# its versions-bump dispatch added the `ultraleap` field (versions-json-autobump.md,
+# "A component with no release yet"). The release carries the Windows installer
+# only; the Linux .deb glob stays empty until a release carries one.
 # One more constraint: a build is only known-good on the runtime release
 # it was built at (it returns raw struct xrt_device, ADR-063), and its installer
 # exits 3 on any other runtime, so `--with ultraleap` can fail on a box whose
@@ -140,18 +168,42 @@ COMPONENT_INSTALL_MARKER_MACOS_ultraleap=""
 COMPONENT_INSTALL_MARKER_WINDOWS_ultraleap="HKLM\\Software\\DisplayXR\\Plugins\\Ultraleap"
 COMPONENT_INSTALL_MARKER_LINUX_ultraleap=""
 
+# --- tracking_open ---
+# Open camera tracking provider (displayxr-tracking-open): ONE binary,
+# DisplayXR-OpenTracking.{dll,dylib}, registered in TWO roles: the viewer-
+# tracking provider TrackingProviders\open-tracking and the hands input provider
+# InputProviders\open-tracking-hands (both ProbeOrder 100). Webcam + open models.
+#
+# OPT-IN (`--with open-tracking`), never part of the default install: it opens
+# a camera. Its v0.1.x releases carried the macOS .pkg only and dispatched no
+# bump; v0.2.0, the first release to carry the Windows installer (silent /S,
+# marker HKLM\Software\DisplayXR\Plugins\OpenTracking), dispatched the
+# versions-bump that added the `tracking_open` field (versions-json-autobump.md,
+# "A component with no release yet"). It is an ordinary pinned field since.
+# No Linux package yet.
+# The macOS marker is the tracking role's manifest the .pkg lays down (its
+# release workflow's payload check names the same path).
+COMPONENT_REPO_tracking_open="DisplayXR/displayxr-tracking-open"
+COMPONENT_PKG_MACOS_tracking_open="DisplayXR-OpenTracking-*.pkg"
+COMPONENT_EXE_WINDOWS_tracking_open="DisplayXROpenTrackingSetup-*.exe"
+COMPONENT_DEB_LINUX_tracking_open=""
+COMPONENT_INSTALL_MARKER_MACOS_tracking_open="/Library/Application Support/DisplayXR/DisplayProcessors/100-open-tracking-tracking-provider.json"
+COMPONENT_INSTALL_MARKER_WINDOWS_tracking_open="HKLM\\Software\\DisplayXR\\Plugins\\OpenTracking"
+COMPONENT_INSTALL_MARKER_LINUX_tracking_open=""
+
 # Opt-in components (`--with <name>`): never installed by default. Space-
 # separated "<flag-name>:<component>" pairs; `setup-displayxr.bat` keeps its
 # own copy. A component whose versions.json pin is absent (not released yet)
 # is warned about and skipped, never an error.
-OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion ultraleap:ultraleap"
+OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion ultraleap:ultraleap open-tracking:tracking_open"
 
 # Components that may legitimately have NO pin in versions.json: they have a
 # repo and all their plumbing, but no release yet. Asking for one is a warning
 # and a skip. Remove a name here once its field is in versions.json, so a
 # missing pin becomes an error again (keep in step with FIRST_RELEASE_FIELDS in
 # scripts/apply_versions_bump.py; scripts/tests/test_component_tables.py checks).
-COMPONENTS_AWAITING_FIRST_RELEASE="ultraleap"
+# Empty while none does: `tracking_open` was the last, until v0.2.0.
+COMPONENTS_AWAITING_FIRST_RELEASE=""
 
 # --- mcp_tools ---
 # displayxr-mcp ships a Windows installer (NSIS) and a macOS .pkg
@@ -210,7 +262,8 @@ COMPONENT_REPO_gauss_demo="DisplayXR/displayxr-demo-gaussiansplat"
 COMPONENT_PKG_MACOS_gauss_demo="DisplayXRGaussianSplat-*.pkg"
 COMPONENT_EXE_WINDOWS_gauss_demo="DisplayXRGaussianSplatSetup-*.exe"
 COMPONENT_DEB_LINUX_gauss_demo="displayxr-gaussiansplat_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_gauss_demo="/Applications/Gaussian Splat Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_gauss_demo="/Applications/DXR Splat Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_gauss_demo="/Applications/Gaussian Splat Viewer.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_gauss_demo="HKLM\\Software\\DisplayXR\\Demos\\GaussianSplat"
 COMPONENT_INSTALL_MARKER_LINUX_gauss_demo="/usr/bin/displayxr-gaussiansplat"
 # Pin key defaults to the component name (top-level "gauss_demo" in
@@ -225,12 +278,14 @@ DEMO_COMPONENTS="gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthv
 # --- modelviewer_demo ---
 # glTF 2.0 PBR model viewer demo (displayxr-demo-modelviewer). Dual-platform:
 # its build-macos.yml + Windows CI both attach installers on every v* tag
-# (macOS .pkg since v0.3.0; the macOS app installs to "3D Model Viewer.app").
+# (macOS .pkg since v0.3.0; the macOS app installs to "DXR Model Viewer.app",
+# "3D Model Viewer.app" in releases before the DXR app-name rename).
 COMPONENT_REPO_modelviewer_demo="DisplayXR/displayxr-demo-modelviewer"
 COMPONENT_PKG_MACOS_modelviewer_demo="DisplayXRModelViewer-*.pkg"
 COMPONENT_EXE_WINDOWS_modelviewer_demo="DisplayXRModelViewerSetup-*.exe"
 COMPONENT_DEB_LINUX_modelviewer_demo="displayxr-modelviewer_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_modelviewer_demo="/Applications/3D Model Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_modelviewer_demo="/Applications/DXR Model Viewer.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_modelviewer_demo="/Applications/3D Model Viewer.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_modelviewer_demo="HKLM\\Software\\DisplayXR\\Demos\\ModelViewer"
 COMPONENT_INSTALL_MARKER_LINUX_modelviewer_demo="/usr/bin/displayxr-modelviewer"
 
@@ -244,7 +299,8 @@ COMPONENT_REPO_mediaplayer_demo="DisplayXR/displayxr-demo-mediaplayer"
 COMPONENT_PKG_MACOS_mediaplayer_demo="DisplayXRMediaPlayer-*.pkg"
 COMPONENT_EXE_WINDOWS_mediaplayer_demo="DisplayXRMediaPlayerSetup-*.exe"
 COMPONENT_DEB_LINUX_mediaplayer_demo="displayxr-mediaplayer_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_mediaplayer_demo="/Applications/Stereo Media Player.app"
+COMPONENT_INSTALL_MARKER_MACOS_mediaplayer_demo="/Applications/DXR Media Player.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_mediaplayer_demo="/Applications/Stereo Media Player.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_mediaplayer_demo="HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer"
 COMPONENT_INSTALL_MARKER_LINUX_mediaplayer_demo="/usr/bin/displayxr-mediaplayer"
 
@@ -252,13 +308,15 @@ COMPONENT_INSTALL_MARKER_LINUX_mediaplayer_demo="/usr/bin/displayxr-mediaplayer"
 # 3D Avatar demo (displayxr-demo-avatar). See-through avatar over the live
 # screen via the OpenXR extension wire protocol — no vendor SR SDK. Both
 # installers (macOS .pkg + Windows .exe) are built + attached by CI on a v*
-# tag. The macOS app installs to "3D Avatar.app" (note the leading digit and
-# the space — consumers must quote when testing existence).
+# tag. The macOS app installs to "DXR Avatar.app" ("3D Avatar.app" in releases
+# before the DXR app-name rename; note the space — consumers must quote when
+# testing existence).
 COMPONENT_REPO_avatar_demo="DisplayXR/displayxr-demo-avatar"
 COMPONENT_PKG_MACOS_avatar_demo="DisplayXRAvatar-*.pkg"
 COMPONENT_EXE_WINDOWS_avatar_demo="DisplayXRAvatarSetup-*.exe"
 COMPONENT_DEB_LINUX_avatar_demo="displayxr-avatar_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_avatar_demo="/Applications/3D Avatar.app"
+COMPONENT_INSTALL_MARKER_MACOS_avatar_demo="/Applications/DXR Avatar.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_avatar_demo="/Applications/3D Avatar.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_avatar_demo="HKLM\\Software\\DisplayXR\\Demos\\Avatar"
 COMPONENT_INSTALL_MARKER_LINUX_avatar_demo="/usr/bin/displayxr-avatar"
 
@@ -267,12 +325,13 @@ COMPONENT_INSTALL_MARKER_LINUX_avatar_demo="/usr/bin/displayxr-avatar"
 # earthview). Fly the full-scale world camera-style, or double-click a landmark
 # to inspect + orbit it. Both installers (macOS .pkg + Windows .exe) are built +
 # attached by CI on a v* tag. First release v0.1.0. The macOS app installs to
-# "EarthView.app". Needs a user-supplied Google Map Tiles API key at first run.
+# "DXR EarthView.app" ("EarthView.app" before the DXR app-name rename). Needs a user-supplied Google Map Tiles API key at first run.
 COMPONENT_REPO_earthview_demo="DisplayXR/displayxr-demo-earthview"
 COMPONENT_PKG_MACOS_earthview_demo="DisplayXREarthView-*.pkg"
 COMPONENT_EXE_WINDOWS_earthview_demo="DisplayXREarthViewSetup-*.exe"
 COMPONENT_DEB_LINUX_earthview_demo="displayxr-earthview_*_amd64.deb"
-COMPONENT_INSTALL_MARKER_MACOS_earthview_demo="/Applications/EarthView.app"
+COMPONENT_INSTALL_MARKER_MACOS_earthview_demo="/Applications/DXR EarthView.app"
+COMPONENT_INSTALL_MARKER_MACOS_LEGACY_earthview_demo="/Applications/EarthView.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_earthview_demo="HKLM\\Software\\DisplayXR\\Demos\\EarthView"
 COMPONENT_INSTALL_MARKER_LINUX_earthview_demo="/usr/bin/displayxr-earthview"
 
@@ -283,6 +342,24 @@ COMPONENT_INSTALL_MARKER_LINUX_earthview_demo="/usr/bin/displayxr-earthview"
 component_field() {
     local var="COMPONENT_${2}_${1}"
     printf '%s' "${!var-}"
+}
+
+# Helper: the install marker that proves <name> is installed on <platform>.
+#   $1 = component name, $2 = platform (MACOS, WINDOWS, LINUX)
+# Prints the first marker path that exists on disk (the current name, then the
+# pre-rename COMPONENT_INSTALL_MARKER_<platform>_LEGACY_<name>), and returns 0.
+# Returns 1, printing the current marker, when none exists. Returns 0 and
+# prints nothing when the component declares no marker (= skip the check).
+# Filesystem markers only: the Windows registry markers are tested by the .bat.
+component_install_marker() {
+    local primary legacy
+    primary="$(component_field "$1" "INSTALL_MARKER_${2}")"
+    legacy="$(component_field "$1" "INSTALL_MARKER_${2}_LEGACY")"
+    [ -z "$primary" ] && [ -z "$legacy" ] && return 0
+    if [ -n "$primary" ] && [ -e "$primary" ]; then printf '%s' "$primary"; return 0; fi
+    if [ -n "$legacy" ] && [ -e "$legacy" ]; then printf '%s' "$legacy"; return 0; fi
+    printf '%s' "${primary:-$legacy}"
+    return 1
 }
 
 # Helper: choose the ONE Windows installer to run when more than one asset

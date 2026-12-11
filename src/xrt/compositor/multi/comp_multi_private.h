@@ -22,6 +22,7 @@
 #include "xrt/xrt_weave_dmabuf.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_display_processor.h"
+#include "xrt/xrt_device.h" // ADR-047 Amendment 10: struct xrt_rendering_mode (the head's slots)
 
 #include "os/os_time.h"
 #include "os/os_threading.h"
@@ -48,6 +49,7 @@
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_stage_stats.h"
 #include "xrt/xrt_display_metrics.h"
 #endif
 
@@ -140,6 +142,10 @@ struct multi_layer_slot
 	uint32_t layer_count;
 	struct multi_layer_entry layers[MULTI_MAX_LAYERS];
 	bool active;
+	//! When the client's layer_commit for this frame arrived (os_monotonic).
+	int64_t commit_ns;
+	//! Times this frame was rendered to a per-session target (0 = not yet).
+	uint32_t render_count;
 };
 
 /*!
@@ -230,6 +236,39 @@ struct comp_multi_weave_eye_stage
 	uint32_t w, h;
 	VkFormat format; //!< The input's format, so the copy is a same-format box copy.
 };
+
+#ifdef XRT_OS_ANDROID
+//! Most frames the Android weave engine records ahead of the GPU (see comp_multi_weave_android_frame).
+#define COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES 3
+
+/*!
+ * One in-flight frame of the Android weave engine (XR_DXR_weave on the service
+ * path). Everything here is reused by the NEXT submit that lands on this slot,
+ * so it is waited (@ref fence) before that submit records anything. Resources
+ * shared by every slot (input / overlay / output / scratch images) are
+ * serialised on the GPU by the v20 contract itself: the caller's acquire fence
+ * for frame N+1 covers its read of frame N's woven output, which it can only
+ * start once frame N's release fence has signalled.
+ */
+struct comp_multi_weave_android_frame
+{
+	VkCommandBuffer cmd;
+	//! Post-weave half of the split submission (self-submitting DP
+	//! ordering fix): lets the pre-weave batch be flushed BEFORE process_atlas.
+	VkCommandBuffer cmd_post;
+	VkFence fence;
+	bool fence_pending; //!< submitted with @ref fence and not yet waited on the CPU
+
+	//! @name XR_DXR_weave v20 sync_file chain (created on first use per slot)
+	//! @{
+	VkSemaphore sync_acquire_sem; //!< temporary SYNC_FD import target
+	VkSemaphore sync_pre_sem;     //!< runtime pre-weave batch -> self-submitting DP
+	VkSemaphore sync_dp_sem;      //!< self-submitting DP -> runtime post-weave batch
+	VkSemaphore sync_release_sem; //!< exportable SYNC_FD, signalled by the final batch
+
+	//! @}
+};
+#endif
 
 struct multi_compositor
 {
@@ -650,6 +689,8 @@ struct multi_compositor
 		bool hw_2d_confirmed;
 
 		uint64_t window_id;   //!< Present-owner window id from bind (future phase use).
+		bool window_bound;    //!< A bind has happened (first-bind WARN; repeats are silent).
+		uint32_t overlay_imports_logged; //!< Overlay imports logged at WARN (capped at 16).
 		uint64_t fence_value; //!< Monotonic; completion is synchronous on macOS.
 
 		//! @name Explicit window geometry (spec v7 XrWeaveWindowGeometryDXR)
@@ -790,6 +831,21 @@ struct multi_compositor
 		bool segs_split;                              //!< the last submit was woven per screen
 		uint64_t segs_logged_key;                     //!< what the last WARN described (change-only)
 		//! @}
+
+		/*!
+		 * @name The view size follows the window's screen (ADR-047 Amendment 10)
+		 * The desktop-Linux block's twin: the head's two slots (set by the IPC
+		 * server before each submit) and the effective table the last submit
+		 * published for the IPC main loop. @ref pub_mutex is a leaf.
+		 * @{
+		 */
+		struct xrt_rendering_mode head_modes[2];
+		uint32_t head_mode_count;
+		bool pub_mutex_initialized;
+		struct os_mutex pub_mutex;
+		bool pub_weaves;
+		struct xrt_effective_mode_table pub_eff;
+		//! @}
 	} weave;
 #endif
 
@@ -827,15 +883,23 @@ struct multi_compositor
 		bool display_mode_requested;
 		bool engine_failed; //!< One-shot: don't retry a hopeless bring-up every frame.
 		VkCommandPool cmd_pool;
-		VkCommandBuffer cmd;
-		//! Post-weave half of the split submission (self-submitting DP
-		//! ordering fix): lets the pre-weave batch be flushed BEFORE process_atlas.
-		VkCommandBuffer cmd_post;
-		VkFence fence;
+		/*!
+		 * Per-frame recording state, used round-robin (@ref frame_next). A
+		 * v20 submit returns before its weave completes, so the next submit
+		 * records into the NEXT slot and only waits the fence of the submit
+		 * @ref frame_count back — not the one just made. One slot (or any
+		 * caller that completes synchronously) is the pre-ring behaviour.
+		 */
+		struct comp_multi_weave_android_frame frames[COMP_MULTI_WEAVE_ANDROID_MAX_FRAMES];
+		uint32_t frame_count;     //!< Slots in use (1..MAX_FRAMES), set at engine bring-up.
+		uint32_t frame_next;      //!< Slot the next submit records into.
 		VkRenderPass render_pass; //!< Output fb's pass (DP-compatible, RGBA8).
 		struct xrt_display_processor *dp;
 
 		uint64_t window_id;   //!< Present-owner window id from bind (opaque on Android).
+		bool window_bound;    //!< A bind has happened (first-bind WARN; repeats are silent).
+		int rect_fed_logged;  //!< Last DP phase-slot verdict logged at WARN (0 none, 1 fed, 2 refused).
+		uint32_t out_allocs_logged; //!< Outputs allocated (the first is a WARN, re-allocations INFO).
 		uint64_t fence_value; //!< Monotonic; completion is synchronous.
 
 		//! @name Explicit window geometry (spec v7 XrWeaveWindowGeometryDXR)
@@ -1007,6 +1071,20 @@ struct multi_compositor
 		bool pf_logged_first;    //!< the one-time WARN for the first accepted report
 		uint64_t pf_last_log_ns; //!< throttle of the periodic summary
 		uint64_t pf_last_bad_ns; //!< last out-of-bounds horizon logged (not published)
+		bool pf_bad;             //!< the residual is out of bounds now (WARN on the good->bad edge only)
+		bool pf_grid_logged;     //!< the one-time WARN for the first grid-snapped horizon
+		bool sync_import_warned; //!< the acquire sync_file import failure WARN was logged
+		//! @}
+
+		/*!
+		 * @name Stage timing (`debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE`)
+		 * Per-weave time of each stage of the submit (comp_weave_stage_stats.h)
+		 * plus this client's IPC calls per weave, summarised as one WARN every
+		 * 5 s ("weave stages (5 s)"). Default off. Guarded by the weave mutex.
+		 * @{
+		 */
+		struct comp_weave_stage_stats stages;
+		uint64_t stage_last_return_ns; //!< when the previous weave returned (0 = none yet)
 		//! @}
 
 		/*!
@@ -1028,15 +1106,10 @@ struct multi_compositor
 		bool sync_want_release;
 		bool sync_have_release; //!< sync_release_fd was produced by the last submit
 		int sync_release_fd;
-		bool fence_pending; //!< the last submit returned without a CPU wait on @c fence
 		bool sync_sems_tried;
 		bool sync_sems_ok;
-		bool sync_dirty;              //!< a semaphore may hold a stale signal/payload: recreate before reuse
-		uint8_t sync_last_mode;       //!< last logged decision (WARN on change only)
-		VkSemaphore sync_acquire_sem; //!< temporary SYNC_FD import target
-		VkSemaphore sync_pre_sem;     //!< runtime pre-weave batch -> self-submitting DP
-		VkSemaphore sync_dp_sem;      //!< self-submitting DP -> runtime post-weave batch
-		VkSemaphore sync_release_sem; //!< exportable SYNC_FD, signalled by the final batch
+		bool sync_dirty;        //!< a semaphore may hold a stale signal/payload: recreate before reuse
+		uint8_t sync_last_mode; //!< last logged decision (WARN on change only)
 		//! @}
 
 		//! @name Arch-C weave satellite (#1277 P0) — service-presented weave
@@ -1131,6 +1204,7 @@ struct multi_compositor
 		struct xrt_display_processor *dp;
 
 		uint64_t window_id;   //!< Present-owner window id from bind (an XID; recorded only).
+		uint32_t out_allocs_logged; //!< Outputs allocated (the first is a WARN, re-allocations INFO).
 		bool window_bound;    //!< A bind has happened (first-bind WARN; repeats are silent).
 		uint64_t fence_value; //!< Monotonic; completion is synchronous in stage A.
 
@@ -1241,6 +1315,27 @@ struct multi_compositor
 		int segs_frame;                               //!< last enum comp_weave_frame (-1 = none yet)
 		bool segs_split;                              //!< the last submit was woven per screen
 		uint64_t segs_logged_key;                     //!< what the last WARN described (change-only)
+		//! @}
+
+		/*!
+		 * @name The view size follows the window's screen (ADR-047 Amendment 10)
+		 * The head device's two slots (set by the IPC server before each
+		 * submit: the per-client mc has no xsysd out-of-process), and what
+		 * the last submit published for the session's OTHER readers — the
+		 * IPC main loop (the effective table into every client's shared
+		 * memory) and a locating session's frame (the per-screen table with
+		 * each screen's eyes). @ref pub_mutex is a leaf (taken with
+		 * global_state.lock held, never the other way round).
+		 * @{
+		 */
+		struct xrt_rendering_mode head_modes[2];
+		uint32_t head_mode_count;
+		bool pub_mutex_initialized;
+		struct os_mutex pub_mutex;
+		bool pub_weaves;                         //!< a placed window this engine weaves
+		uint64_t pub_window_id;                  //!< the bound window's id (0 on Wayland)
+		struct xrt_effective_mode_table pub_eff; //!< the table its window's apps are told
+		struct xrt_segment_metrics pub_segs;     //!< the last per-screen table (count 0 = one DP)
 		//! @}
 		uint64_t slot_clock;    //!< LRU tick, bumped per lookup.
 		bool size_probe_warned; //!< One-shot: lseek could not size an opaque fd.
@@ -1846,6 +1941,13 @@ multi_compositor_init_session_render(struct multi_compositor *mc);
 bool
 multi_system_request_display_mode_any(struct xrt_system_compositor *xsysc, bool enable_3d);
 
+/*!
+ * True if any client's session_render holds a display processor now, i.e. some
+ * session on this system compositor is actually woven. Status reporting only.
+ */
+bool
+multi_system_any_display_processor(struct xrt_system_compositor *xsysc);
+
 #ifdef COMP_MULTI_HAVE_WEAVE
 /*!
  * @name XR_DXR_weave on the comp_multi service path (macOS #759, Android #1036)
@@ -1996,6 +2098,16 @@ comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struc
  */
 int
 comp_multi_weave_android_take_sync_result(struct xrt_compositor *xc);
+
+/*!
+ * Count one IPC call of @p kind from this session's client for the weave
+ * route's stage-timing line (calls per weave). The submit itself is counted by
+ * the engine; the handlers call this for the acquire fence (the present
+ * feedback is counted where the engine receives it). No-op unless
+ * `debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE=1`.
+ */
+void
+comp_multi_weave_android_note_ipc(struct xrt_compositor *xc, enum comp_weave_ipc kind);
 #endif
 
 bool
@@ -2047,6 +2159,16 @@ comp_multi_weave_macos_window_on_panel(struct multi_compositor *mc,
  */
 void
 comp_multi_weave_macos_set_capture_tag(struct xrt_compositor *xc, const char *tag);
+
+/*!
+ * ADR-047 Amendment 10: the head device's presented table (its two slots), set
+ * by the IPC handler before every submit (the desktop-Linux twin:
+ * comp_multi_weave_linux_set_head_modes).
+ */
+void
+comp_multi_weave_macos_set_head_modes(struct xrt_compositor *xc,
+                                      const struct xrt_rendering_mode *modes,
+                                      uint32_t count);
 
 #ifdef COMP_MULTI_WEAVE_HAVE_METAL
 /*!
@@ -2184,8 +2306,53 @@ comp_multi_weave_linux_set_overlay_hints(struct xrt_compositor *xc, bool overlay
  */
 void
 comp_multi_weave_linux_set_capture_tag(struct xrt_compositor *xc, const char *tag);
+
+/*!
+ * ADR-047 Amendment 10: the head device's presented table (its two slots),
+ * set by the IPC handler before every submit — the engine needs it to tell a
+ * window on the session screen apart (the head's table stands) and to fill a
+ * straddle that covers the session screen.
+ */
+void
+comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc,
+                                      const struct xrt_rendering_mode *modes,
+                                      uint32_t count);
 /*! @} */
 #endif // XRT_OS_LINUX_DESKTOP
+
+#if defined(XRT_OS_LINUX_DESKTOP) || defined(XRT_OS_MACOS)
+struct u_weave_window_key;
+
+/*!
+ * ADR-047 Amendment 10 over IPC: what this session's weave engine published
+ * at its last submit, read by the IPC server's main loop (with
+ * global_state.lock held: leaf locks only). @p out_key is the bound window,
+ * @p out_table the rendering-mode table that window's apps are told (invalid
+ * while it is wholly on the session screen). @return true when this session
+ * weaves a placed window (its table is authoritative for it).
+ */
+bool
+comp_multi_weave_get_published_table(struct xrt_compositor *xc,
+                                     struct u_weave_window_key *out_key,
+                                     struct xrt_effective_mode_table *out_table);
+
+/*!
+ * The per-screen table of this session's last weave, each screen's eyes as of
+ * that weave (count 0 = woven by one DP / no weave), and the bound window.
+ * Leaf locks only. @return true when @p out has segments.
+ */
+bool
+comp_multi_weave_get_published_segments(struct xrt_compositor *xc,
+                                        struct u_weave_window_key *out_key,
+                                        struct xrt_segment_metrics *out);
+
+/*!
+ * The window this session is bound to (its own bind / geometry calls),
+ * whether or not it weaves. Leaf locks only.
+ */
+bool
+comp_multi_weave_get_window_key(struct xrt_compositor *xc, struct u_weave_window_key *out_key);
+#endif
 
 bool
 comp_multi_weave_snap_window_rect(struct xrt_compositor *xc,

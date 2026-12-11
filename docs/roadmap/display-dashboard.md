@@ -72,7 +72,7 @@ service RPCs in §5 expose. The last row is what the plug-in slot in §6 carries
     { "id": "0x8c413a2f61152ce7", "index": 0,
       "device_name": "\\\\.\\DISPLAY1", "friendly_name": "AUO B194",
       "edid": { "manufacturer": "AUO", "product": "B194", "serial": 0 },
-      "desktop": { "left": 0, "top": 0, "width": 3840, "height": 2160, "scale": 2.5 },
+      "desktop": { "left": 0, "top": 0, "width": 3840, "height": 2160, "scale": 2.5, "source": "window_system" },
       "native": { "width": 3840, "height": 2160, "refresh_mhz": 60000, "is_native": true },
       "physical_mm": { "width": 344, "height": 194, "source": "plugin" },   // plugin | edid | none
       "roles": { "os_main": true, "runtime_default": true, "vendor_primary": true },
@@ -270,6 +270,86 @@ installed with no panel attached, or one that never reported a platform state do
 2D-only PC never reads "chosen". The rule is per PC: the snapshot's claim names only the winner,
 so it cannot say which display the real driver would claim.
 
+### 3.5 Why headless, the service process, the reporter
+
+Three blocks a bug report needs on its first line. Keys only added; `schema` stays 1.
+
+```json
+"source": "headless",
+"source_reason": "tag_mismatch",          // null from the service
+"source_detail": "the running service is v2.74.0, this CLI is v2.74.1",
+"service": { "pid": 9120, "start_unix": 1796380800, "start": "2026-12-02T08:00:00Z",
+             "git_tag": "v2.74.1", "log_path": "C:\\Users\\u\\AppData\\Local\\DisplayXR\\DisplayXR_displayxr-service.exe.9120_2026-12-02_00-00-00.log" },
+"reporter": { "git_tag": "v2.74.1", "pid": 4411, "matches_service": true }
+```
+
+| Key | Values |
+|---|---|
+| `source_reason` | why a service was asked for and the snapshot is headless: `not_running` (no pipe / socket and no service process), `pipe_not_found` (Windows: a service process is alive, its pipe is not open: starting, or stuck), `access_denied` (the pipe / socket refused this process: elevated, sandboxed, ACL), `busy` (every pipe instance stayed busy), `timeout` (connected, handshake not answered), `tag_mismatch` (the client/service version gate), `refused` (the service refused the DIAG read: a CLI not beside the service), `no_ipc` (a CLI built without IPC), `ipc_error` (anything else). `null` from the service, and from a command that asked for headless on purpose |
+| `source_detail` | one human line for the reason, or `null`; `SERVICE_HEADLESS`'s text repeats it |
+| `service` | the service process: `pid`, `start_unix` + `start` (when its IPC server came up), `git_tag`, `log_path` (Windows: the service's file log; `null` on POSIX, which logs to stdout / the journal). `null` when nothing is known (headless). On `tag_mismatch` the block carries the running service's `git_tag` only, so both builds show |
+| `reporter` | the process that rendered the snapshot (the CLI): its `git_tag` and `pid`; `matches_service` compares its tag with the service's (`null` when either is unknown) |
+
+Before this the reason only reached stderr, so `--json`, the Dashboard and a pasted report lost
+it. The CLI derives it from the failed connect: the client library records a failure token at
+the point it knows (`ipc_client_connection_last_failure`), the CLI's no-pipe pre-check adds
+`not_running` / `pipe_not_found`. Text output: `source: headless (tag_mismatch)` on the header
+line, and a `SERVICE  pid 9120  ·  since …  ·  v2.74.1 (this CLI: …)  ·  log …` line when a
+service answered (or the version gate named it).
+
+**Plug-in `installed_version`** (the `plugins[]` row's flat remedy keys, ADR-045 Amendment
+2026-11-22) is now kept whenever the plug-in reports it, not only alongside an update notice: it
+is the vendor platform build a report needs. The other remedy strings still travel only with an
+`update_*` bit, and a row with `installed_version` but no bit is still no notice.
+
+### 3.6 Failures: a client's last error, the service's ring, the pre-connect log
+
+A client the service refused, or a weave call that failed, used to leave one WARN line in the
+service log and nothing in the snapshot, and a client that never reached the service (the version
+gate, an IPC connect failure) left nothing a user could see at all: a browser's GPU process has
+no window to show it in. Three additions, keys only (the schema stays 1):
+
+```jsonc
+"clients": [{ /* … */, "last_error": {          // null = none
+    "time_unix_ms": 1798761599000, "time": "2026-12-31T23:59:59Z",
+    "pid": 9120, "client_id": 3, "exe": "browser.exe",
+    "stage": "weave_bind_window", "code": "XRT_ERROR_NOT_AUTHORIZED", "result": -39,
+    "text": "denied: client class is APP, not PRESENT_OWNER", "repeat": 0 } }],
+"recent_failures": [ /* same row shape, newest first, ≤ 32, every client incl. gone ones */ ],
+"client_failures": {
+  "path": "C:\\Users\\u\\AppData\\Local\\DisplayXR\\client_failures.jsonl",
+  "entries": [ { "stage": "xrCreateInstance", "code": "tag_mismatch", "client_id": 0,
+                 "text": "client v2.74.1 refused by service v2.63.0 (versions must match)", … } ] }
+```
+
+- **Which calls record.** Those marked `"record_failure": true` in `proto.json`: `session_create`,
+  `swapchain_create`, `swapchain_import`, `weave_bind_window`, `weave_submit`,
+  `weave_submit_dmabuf`, `weave_submit_sync`, `weave_get_output`. The generated dispatch hands a
+  non-success result to `ipc_server_note_call_failure` (no handler changes needed to add a call);
+  a handler that knows *why* sets one line first with `ipc_server_set_failure_detail` (the
+  present-owner gate, the session-class refusals and the weave engine's refusal do). `code` is the
+  `xrt_result_t` name.
+- **Bounded.** The ring holds 32 rows; a failure identical to the newest row (same client, call,
+  result) only bumps its `repeat` and time, so a call that fails every frame costs one row and no
+  status-generation bump. No logging is added: the handlers already log.
+- **Over DIAG.** `system_get_recent_failure(index)`, one row per reply until "past the end", like
+  `system_get_input_holders`; an older service has no such call and the array is empty. The
+  per-client `last_error` rides the existing client row.
+- **The pre-connect log** (`util/u_client_failure_log.h`). When `xrCreateInstance` fails (quota
+  refusal, version skew, instance or system creation, no display device) the runtime appends ONE
+  JSON line (the row above, `client_id` 0) to a per-user file, with the IPC client's failure token
+  (`tag_mismatch`, `not_running`, `access_denied`, … — the §3.5 tokens) as `code` when it set one:
+  `%LOCALAPPDATA%\DisplayXR\client_failures.jsonl` on Windows, `~/Library/Logs/DisplayXR/` on
+  macOS, `$XDG_STATE_HOME/displayxr/` (`~/.local/state/displayxr/`) on Linux, none on Android.
+  Rotated to `client_failures.jsonl.1` past 256 KB. Never on a hot path: failures at instance
+  creation only. `displayxr-cli status` reads the newest 16 lines (across the rotation) into
+  `client_failures` on every path, service or headless, so a report that embeds `status --json`
+  carries them. Caveat: a sandboxed Windows process that cannot write to `%LOCALAPPDATA%\DisplayXR`
+  falls back to its own `%TEMP%`, which the CLI does not read.
+
+Text output: a `last error:` line under the client, then `FAILURES  N recent (service)` and
+`CLIENT FAILURES  N before reaching the service (<path>)` blocks of up to five lines each.
+
 ## 4. Warnings as data
 
 Each warning is `{code, level, text}` with `level ∈ info | warn | critical`. Only `warn`
@@ -282,13 +362,15 @@ and `critical` light the panel's tab badge; `info` shows in place. Runtime-deriv
 | `CLAIM_FALLBACK` | warn | a 3D-capable monitor is claimed only at FALLBACK confidence (sim_display took it) |
 | `CLAIM_EDID_ONLY` | info | claimed by EDID identity, not verified by the vendor |
 | `NO_PHYSICAL_SIZE` | warn | no millimetres from plug-in or EDID: a segment on this screen gets one view set for the whole window (the 0 m trap) |
+| `DESKTOP_ORIGIN_UNKNOWN` | critical | a claimed screen has no desktop position (`desktop.source` = `unknown`: no X11 display and no compositor layout reached, e.g. a `displayxr.service` whose environment lost DISPLAY / WAYLAND_DISPLAY); text names `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` |
+| `DESKTOP_FROM_COMPOSITOR` | warn | desktop Linux: a claimed screen's position came from Mutter DisplayConfig because the reporting process has no X11 display (`desktop.source` = `compositor`); correct, but the environment wants the same fix |
 | `SEGMENT_FLAT_2D` | warn | a live window spans this screen but its segment has no DP |
 | `TRACKER_DOWN` | warn | the screen's claim says tracking is supported and a DP is bound, but no DP on it is tracking for more than 5 s while a viewer is tracked elsewhere |
 | `PLUGIN_NOT_READY` | critical | the claiming plug-in's platform state is not READY (text = the plug-in's hint, verbatim) |
-| `SERVICE_HEADLESS` | info | system-level: snapshot built without a service; live rows are absent |
+| `SERVICE_HEADLESS` | info | system-level: snapshot built without a service; live rows are absent (text names `source_detail` when the CLI knows why, §3.5) |
 | `DP_DEGRADED` / `DP_STALE` | warn / critical | a bound DP's backend state |
 | `CONV_CRASH_LOOP` | critical | system-level: a conversion capability is `FAILED(crash_loop)` (5 abnormal host exits in 10 min; retried after 30 min) |
-| `CONV_RESEARCH_MODEL_ENABLED` | warn | system-level: a task is served by a `RESEARCH_ONLY` / `UNKNOWN`-licence model (only reachable with `AllowResearchOnly`; the grandfathered `dp-lift` adapter never raises it) |
+| `CONV_RESEARCH_MODEL_ENABLED` | warn | system-level: a task is served by a `RESEARCH_ONLY` model, or by an `UNKNOWN`-licence one while `AllowResearchOnly` is on (the provider row's `research_opt_in`). An `UNKNOWN` row with the setting off is one nothing settled yet (a headless describe with no model loaded) and does not warn; the text says "AllowResearchOnly is on" only when it is. The grandfathered `dp-lift` adapter never raises it |
 | `CONV_TASK_UNSERVED` | warn | system-level: a task had ordered candidates but every one is terminal (nothing selected) |
 | `CONV_CPU_STAGING` | info | system-level: a live conversion stream copies through the CPU (no GPU-shared import) |
 
@@ -409,7 +491,7 @@ WINDOWS  1 client
     views 2/2 (reported 4)   paint 1811 present 1809 skip 2   weave: scanout
 ```
 
-## 8. The Control Panel — now the DisplayXR Dashboard
+## 8. The Control Panel — now the DXR Dashboard
 
 **The panel is the Avalonia app `displayxr-dashboard.exe`** (`src/dashboard/`, .NET 10 /
 Avalonia 11, the vendor dashboard's toolset and visual language: a left navigation rail
@@ -522,7 +604,7 @@ enable is a shared vote that `destroy` does not withdraw); config resolve at mos
 | **1** ✅ landed | `xrt_display_status.h`; headless builder `target_status_snapshot_build_headless` (targets/common) + pure `u_status_warnings_derive` / `u_status_snapshot_to_cjson` / `u_status_snapshot_format_text` (aux_util); `displayxr-cli status [--json]` (`status_fetch_service` stub for phase 2); warnings §4; `struct ipc_service_health` + `ipc_server_get_health` behind `[HEALTH]`, `struct comp_d3d11_render_diag` + `comp_d3d11_service_get_render_diag` behind `[RENDER]` (log lines byte-identical); `tests_status_snapshot` | — |
 | **2** ✅ landed | the three DIAG-only RPCs (`system_get_status_generation`; `system_get_status_snapshot(screen_index)` = `xrt_status_head` + one screen row; `system_get_client_segments(client_id)` = one client row + its raw `xrt_segment_metrics`) — fixed-size by-value replies, each stamped with its generation; the service snapshot (`ipc_server_status.c` + `target_status_snapshot_build_service`, registered by the service target as `ipc_server_status_provider`) with `topology` / `status` counters bumped on connect / disconnect / re-probe and on whatever a status read finds moved (screen list, plug-in state, client flags, presenter, lease, window, segment generation, owner, DP backend, `is_tracking` edge, mode), 2 s floor, lazy rebuild; Windows `native` from DisplayConfig's preferred mode (`NOT_NATIVE` can fire); `status` over DIAG with labelled headless fallback, `status --watch [--interval ms]` (NDJSON with `--json`); `clients` gains presenter / lease / window / owner_screen; `tests_status_ipc` | 1 |
 | **3** ✅ | plug-in slot `get_screen_status` + `sim_display` implementation + iface doc — **landed** (slot first; its consumer arrives with 1/2) | 1 |
-| **4** | The DisplayXR Dashboard (`src/dashboard/`, Avalonia): pages, long-lived `--watch` child, Displays + Windows pages, desktop map, Home summary line | 2 |
+| **4** | The DXR Dashboard (`src/dashboard/`, Avalonia): pages, long-lived `--watch` child, Displays + Windows pages, desktop map, Home summary line | 2 |
 | **5** ✅ landed | MCP `get_status_snapshot` (session-free, returns `displayxr-cli status --json` verbatim) | 2 |
 | **6** | the vendor plug-in fills the cell from the SDK query; "Open in vendor" | 3 + §9.1–9.2 |
 | **8** ✅ landed | components by role + user-customizable launch settings (§13): `workspace list [--json]` (`active_id`, registration values, live `connected` / `pid`, `launch` {mode, hotkey, source}), `workspace set / reset / launch / hotkey-suspend`; `info --json` `workspace_controllers[]`; `service.json` `controllers` map; the combo grammar; the hook matches the configured combo exactly; DIAG `system_reload_service_config`, `system_workspace_launch`, `system_workspace_hotkey_suspend`; tray shows the configured combo; `tests_service_workspace_config`, `tests_ipc_proto` | 2 |
@@ -637,7 +719,7 @@ the dashboard's amber state.
 | screen / process | what happens after `dp use --screen` | `apply` |
 |---|---|---|
 | a secondary screen, service path (an IPC app's window spanning onto it) | the CLI asks the service to re-probe (`system_request_display_reprobe`, DIAG); the service re-reads the stores, rebuilds the registry and hands the new screens to every client's segment manager; a screen whose plug-in changed gets its segment DP released and recreated with the new plug-in on the next frames, with the lifecycle's hysteresis (WARN `segments: screen 0x… now claimed by '<id>' (was '<old>') — segment DP recreated`) | `live` |
-| the system-default (primary) screen, service path | the registry changes at once, but the session's own DP never swaps live (plugin-discovery §4.2): the next session the service starts on it — or the service's next start — weaves with the new plug-in | `next-session` |
+| the system-default (primary) screen, service path | the registry changes at once, but the session's own DP never swaps live (plugin-discovery §4.2): the next session the service starts on it — or the service's next start — weaves with the new plug-in. Its 3D-mode table (`mode_3d`) stays the head device's at every time; `mode_3d.reason` says so (ADR-066 C1.3) | `next-session` |
 | any screen, in-process app | in-process apps do not re-probe: every new session resolves the stores at instance create | `next-session` |
 
 No reachable service (none running, or an elevated prompt on Windows): the CLI says

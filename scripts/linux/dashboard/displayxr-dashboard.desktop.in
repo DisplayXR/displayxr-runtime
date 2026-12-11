@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=DisplayXR Dashboard
+Name=DXR Dashboard
 GenericName=3D display settings
 Comment=Displays, windows, components and performance of the DisplayXR runtime
 Exec=@DASHBOARD_BIN@

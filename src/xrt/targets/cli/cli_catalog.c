@@ -58,7 +58,11 @@ cli_catalog_exit_message(int code)
 	case CLI_CATALOG_EXIT_NOT_FROM_HERE:
 		return "cannot be done from this CLI: use the DisplayXR runtime installer or the bundle";
 	case CLI_CATALOG_EXIT_ENGINE_UNTRUSTED:
+#ifdef _WIN32
 		return "dxr-get.exe is not validly signed, so it was not started elevated";
+#else
+		return "dxr-get is not a root-owned installed engine, so it was not started elevated";
+#endif
 	default: return "dxr-get ended with an exit code this CLI does not know";
 	}
 }
@@ -203,10 +207,12 @@ cli_catalog_print_usage(FILE *f)
 	    "                               terminal dxr-get is started elevated: one consent prompt for the\n"
 	    "                               whole command. With --json, or when not at a terminal, it is not:\n"
 	    "                               exit 50, unless --elevate is given. --no-elevate: never.\n"
-	    "  --allow-unsigned-engine      Development builds only. dxr-get.exe is started elevated only when it\n"
-	    "                               is Authenticode-signed by a DisplayXR signer (and by this CLI's own\n"
-	    "                               signer, when the CLI is signed); otherwise exit 65. This lifts that\n"
-	    "                               check, and nothing else does: --elevate does not imply it.\n"
+	    "  --allow-unsigned-engine      Development builds only. dxr-get is started elevated only when it\n"
+	    "                               is trusted: on Windows Authenticode-signed by a DisplayXR signer (and\n"
+	    "                               by this CLI's own signer, when the CLI is signed); on Linux a root-owned\n"
+	    "                               file only root can replace (the installed package). Otherwise exit 65.\n"
+	    "                               This lifts that check, and nothing else does: --elevate does not imply "
+	    "it.\n"
 	    "  --allow-runtime              Not available yet (exit 64). Replacing the runtime as part of an\n"
 	    "                               install needs an engine that does not run from the runtime's own\n"
 	    "                               directory; 'install runtime' and 'update runtime' are refused for\n"
@@ -214,7 +220,8 @@ cli_catalog_print_usage(FILE *f)
 	    "  --timeout <seconds>          How long to wait for the engine (default 600 for list / show /\n"
 	    "                               outdated, 7200 for the verbs that install).\n"
 	    "  --catalog <url|file>         Another catalog, handed to dxr-get; it must still be signed.\n"
-	    "The work is done by dxr-get (Windows; macOS and Linux have no install engine yet). Exit codes are\n"
+	    "The work is done by dxr-get (Windows and Linux; macOS has no install engine yet). Linux elevates\n"
+	    "with pkexec, or run the command as root (sudo). Exit codes are\n"
 	    "dxr-get's: 0 ok, 10 offline, 11 catalog signature, 20 download, 21 verification, 30 installer failed,\n"
 	    "40 not available, 41 not compatible, 42 not installed, 43 cannot uninstall, 50 needs elevation;\n"
 	    "and this CLI's: 60 no engine, 61 engine did not start, 62 timed out, 63 unexpected engine output,\n"
@@ -566,7 +573,8 @@ call_engine(struct ctx *c,
 	switch (st) {
 	case CLI_CATALOG_RUN_OK: code = r.exit_code; break;
 	case CLI_CATALOG_RUN_TIMEOUT: code = CLI_CATALOG_EXIT_TIMEOUT; break;
-	case CLI_CATALOG_RUN_DECLINED: code = CLI_CATALOG_EXIT_NEEDS_ELEVATION; break;
+	case CLI_CATALOG_RUN_DECLINED:
+	case CLI_CATALOG_RUN_NOT_AUTHORIZED: code = CLI_CATALOG_EXIT_NEEDS_ELEVATION; break;
 	default: code = CLI_CATALOG_EXIT_SPAWN; break;
 	}
 
@@ -577,8 +585,9 @@ call_engine(struct ctx *c,
 	}
 	cJSON_AddNumberToObject(rec, "exit", code);
 	cJSON_AddStringToObject(rec, "message",
-	                        st == CLI_CATALOG_RUN_DECLINED ? "the elevation prompt was declined"
-	                                                       : cli_catalog_exit_message(code));
+	                        st == CLI_CATALOG_RUN_DECLINED         ? "the elevation prompt was declined"
+	                        : st == CLI_CATALOG_RUN_NOT_AUTHORIZED ? "elevation was not authorised"
+	                                                               : cli_catalog_exit_message(code));
 	cJSON_AddBoolToObject(rec, "elevated", elevated);
 	cJSON *doc = r.out != NULL ? cJSON_Parse(r.out) : NULL;
 	if (doc != NULL) {
@@ -820,6 +829,9 @@ print_item(struct ctx *c, const cJSON *x, const char *lic_cell)
 		fprintf(f, "  prerequisite: %s: %s%s%s\n", or_dash(jstr(p, "name")), met ? "present" : "MISSING",
 		        !met && jstr(p, "info_url") != NULL ? "; " : "",
 		        !met && jstr(p, "info_url") != NULL ? jstr(p, "info_url") : "");
+		if (jstr(p, "terms_url") != NULL) {
+			fprintf(f, "                its licence: %s\n", jstr(p, "terms_url"));
+		}
 	}
 	if (strcmp(lic_cell, "-") != 0) {
 		fprintf(f, "  licence:      %s\n", lic_cell);
@@ -1009,6 +1021,12 @@ print_plan(struct ctx *c, const cJSON *plan)
 			fprintf(f, "  prerequisite MISSING: %s (needed by %s); DisplayXR does not install it: %s\n",
 			        or_dash(jstr(a, "name")), or_dash(jstr(a, "for")), or_dash(jstr(a, "info_url")));
 		}
+		const char *act = jstr(a, "action");
+		if (jstr(a, "terms_url") != NULL && act != NULL &&
+		    (strcmp(act, "install") == 0 || strcmp(act, "update") == 0)) {
+			fprintf(f, "  %s is installed under its own licence, which installing it accepts: %s\n",
+			        or_dash(jstr(a, "name")), jstr(a, "terms_url"));
+		}
 	}
 	(void)fflush(f);
 }
@@ -1065,6 +1083,9 @@ static bool
 engine_trusted(struct ctx *c, char *why, size_t cap)
 {
 	const struct cli_catalog_ops *ops = c->ops;
+	if (ops->engine_owner_trusted != NULL) {
+		return ops->engine_owner_trusted(ops->ud, ops->engine, why, cap);
+	}
 	if (ops->signer == NULL) {
 		(void)snprintf(why, cap, "the signature of dxr-get.exe cannot be checked here");
 		return false;
@@ -1107,7 +1128,7 @@ read_engine_log(struct ctx *c, const char *text, struct change *need[], int n_ne
 					need[i]->reported = true;
 				}
 			}
-		} else if (!c->req->json && line[0] != '\0') {
+		} else if (!c->req->json && !c->ops->elevated_output_shown && line[0] != '\0') {
 			if (shown < MAX_LOG_LINES) {
 				fprintf(c->ops->err, "  dxr-get: %s\n", line);
 			} else if (shown == MAX_LOG_LINES) {
@@ -1332,11 +1353,10 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 	}
 	if (start) {
 		if (!req->json) {
-			fprintf(
-			    err,
-			    "Asking for elevation to run dxr-get (one consent prompt for %d item%s). Its own window "
-			    "shows the progress.\n",
-			    n_need, n_need == 1 ? "" : "s");
+			fprintf(err, "Asking for elevation to run dxr-get (one consent prompt for %d item%s). %s\n",
+			        n_need, n_need == 1 ? "" : "s",
+			        c->ops->elevated_output_shown ? "Its progress follows here."
+			                                      : "Its own window shows the progress.");
 			(void)fflush(err);
 		}
 		const char *need_ids[CLI_CATALOG_MAX_IDS];
@@ -1362,13 +1382,23 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 			struct change *x = need[i];
 			x->code = code;
 			x->elevated = st == CLI_CATALOG_RUN_OK;
+			const char *hint = c->ops->elevation_hint;
 			if (st == CLI_CATALOG_RUN_DECLINED) {
 				(void)snprintf(x->msg, sizeof(x->msg),
-				               "%s: the elevation prompt was declined; nothing was changed",
-				               change_label(x));
+				               "%s: the elevation prompt was declined; nothing was changed%s%s",
+				               change_label(x), hint != NULL ? ". " : "", hint != NULL ? hint : "");
+			} else if (st == CLI_CATALOG_RUN_NOT_AUTHORIZED) {
+				(void)snprintf(
+				    x->msg, sizeof(x->msg),
+				    "%s: elevation was not authorised, or authentication failed; nothing was "
+				    "changed%s%s",
+				    change_label(x), hint != NULL ? ". " : "", hint != NULL ? hint : "");
 			} else if (st == CLI_CATALOG_RUN_UNSUPPORTED) {
-				(void)snprintf(x->msg, sizeof(x->msg), "%s: this platform has no elevated start",
-				               change_label(x));
+				(void)snprintf(
+				    x->msg, sizeof(x->msg),
+				    "%s: no elevated start is available here (no pkexec). Nothing was changed. "
+				    "Run the same command as root, for example with sudo",
+				    change_label(x));
 			} else if (st == CLI_CATALOG_RUN_TIMEOUT) {
 				(void)snprintf(x->msg, sizeof(x->msg),
 				               "%s: %s. It was not ended: an installer may still be running",

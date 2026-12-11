@@ -16,6 +16,7 @@ REM   scripts\setup-displayxr.bat --with mcp           :: also DisplayXR MCP Too
 REM   scripts\setup-displayxr.bat --with browser       :: also DisplayXR Browser (opt-in)
 REM   scripts\setup-displayxr.bat --with leia-conversion :: also the Leia conversion provider (opt-in)
 REM   scripts\setup-displayxr.bat --with ultraleap     :: also the Ultraleap hands provider (opt-in)
+REM   scripts\setup-displayxr.bat --with open-tracking :: also the open camera tracking provider (opt-in)
 REM   scripts\setup-displayxr.bat --with-demos         :: also install each demo's prebuilt release
 REM   scripts\setup-displayxr.bat --with-demo-sources  :: also clone each demo's source into demos\
 REM   scripts\setup-displayxr.bat --dry-run            :: print plan, install nothing
@@ -63,17 +64,27 @@ set "COMPONENT_MARKER_leia_conversion=HKLM\Software\DisplayXR\Plugins\LeiaConver
 
 REM Ultraleap hands input provider (ADR-034), moved out of the runtime trunk.
 REM Opt-in only (--with ultraleap). It needs the Ultraleap tracking software and a
-REM camera. NOT RELEASED YET: versions.json has no ultraleap field until the first
-REM release adds it, and until then the flag warns and skips
-REM (COMPONENTS_AWAITING_FIRST_RELEASE below). A build only installs on the runtime
+REM camera. First released as v0.1.0 (a preview, signed); versions.json pins it as
+REM ultraleap. A build only installs on the runtime
 REM release it was built at (ADR-063): its installer exits 3 on any other runtime.
 set "COMPONENT_REPO_ultraleap=DisplayXR/displayxr-ultraleap"
 set "COMPONENT_EXE_ultraleap=DisplayXRUltraleapSetup-*.exe"
 set "COMPONENT_MARKER_ultraleap=HKLM\Software\DisplayXR\Plugins\Ultraleap"
 
+REM DXR Open Tracking provider: one DLL registered as the viewer-tracking provider
+REM TrackingProviders\open-tracking and the hands input provider
+REM InputProviders\open-tracking-hands. Opt-in only (--with open-tracking): it opens a
+REM camera. First released for versions.json as v0.2.0 (its first Windows installer),
+REM whose bump added the tracking_open field, so a missing pin is an error.
+set "COMPONENT_REPO_tracking_open=DisplayXR/displayxr-tracking-open"
+set "COMPONENT_EXE_tracking_open=DisplayXROpenTrackingSetup-*.exe"
+set "COMPONENT_MARKER_tracking_open=HKLM\Software\DisplayXR\Plugins\OpenTracking"
+
 REM Components that may have NO pin in versions.json yet (no release). Mirrors
 REM COMPONENTS_AWAITING_FIRST_RELEASE in scripts\lib\components.sh; keep in sync.
-set "COMPONENTS_AWAITING_FIRST_RELEASE=ultraleap"
+REM Empty while none does: tracking_open was the last, until v0.2.0. Such a
+REM component is read with :read_pin_optional, everything else with :read_pin.
+set "COMPONENTS_AWAITING_FIRST_RELEASE="
 
 set "COMPONENT_REPO_mcp_tools=DisplayXR/displayxr-mcp"
 set "COMPONENT_EXE_mcp_tools=DisplayXRMCPSetup-*.exe"
@@ -125,6 +136,7 @@ set "WITH_MCP=0"
 set "WITH_BROWSER=0"
 set "WITH_LEIA_CONVERSION=0"
 set "WITH_ULTRALEAP=0"
+set "WITH_OPEN_TRACKING=0"
 set "WITH_DEMOS=0"
 set "WITH_DEMO_SOURCES=0"
 set "DRY_RUN=0"
@@ -147,12 +159,13 @@ exit /b 2
 
 :arg_with
 shift
-if "%~1"=="" echo ERROR: --with requires an argument (one of: mcp, browser, leia-conversion, ultraleap) 1>&2 & exit /b 2
+if "%~1"=="" echo ERROR: --with requires an argument (one of: mcp, browser, leia-conversion, ultraleap, open-tracking) 1>&2 & exit /b 2
 if /i "%~1"=="mcp" set "WITH_MCP=1" & shift & goto :argloop
 if /i "%~1"=="browser" set "WITH_BROWSER=1" & shift & goto :argloop
 if /i "%~1"=="leia-conversion" set "WITH_LEIA_CONVERSION=1" & shift & goto :argloop
 if /i "%~1"=="ultraleap" set "WITH_ULTRALEAP=1" & shift & goto :argloop
-echo ERROR: Unknown --with target: %~1 (supported: mcp, browser, leia-conversion, ultraleap) 1>&2
+if /i "%~1"=="open-tracking" set "WITH_OPEN_TRACKING=1" & shift & goto :argloop
+echo ERROR: Unknown --with target: %~1 (supported: mcp, browser, leia-conversion, ultraleap, open-tracking) 1>&2
 exit /b 2
 
 :argdone
@@ -206,9 +219,8 @@ call :read_pin conversion_open CONVOPEN_TAG
 call :read_pin mcp_tools MCP_TAG
 call :read_pin browser BROWSER_TAG
 call :read_pin leia_conversion LEIACONV_TAG
-REM Not released yet: an absent pin is expected, so this one is read only when
-REM asked for, and :read_pin_optional never raises the exit code.
-if "%WITH_ULTRALEAP%"=="1" call :read_pin_optional ultraleap ULTRALEAP_TAG
+call :read_pin ultraleap ULTRALEAP_TAG
+call :read_pin tracking_open OPENTRACKING_TAG
 
 REM --- Staging dir ---
 set "STAGING=%TEMP%\dxr-setup-%RANDOM%%RANDOM%"
@@ -223,6 +235,7 @@ if "%WITH_MCP%"=="1" call :install_component mcp_tools "%MCP_TAG%"
 if "%WITH_BROWSER%"=="1" call :install_component browser "%BROWSER_TAG%"
 if "%WITH_LEIA_CONVERSION%"=="1" call :install_component leia_conversion "%LEIACONV_TAG%"
 if "%WITH_ULTRALEAP%"=="1" call :install_component ultraleap "%ULTRALEAP_TAG%"
+if "%WITH_OPEN_TRACKING%"=="1" call :install_component tracking_open "%OPENTRACKING_TAG%"
 
 REM --- --with-demos: install each demo's prebuilt release asset ---
 REM After the core components so demo installers that require the runtime
@@ -284,6 +297,10 @@ echo                     Also install the Leia 2D-to-3D conversion provider.
 echo                     ^(Opt-in. Needs the Leia conversion runtime, installed separately.^)
 echo   --with ultraleap  Also install the Ultraleap hands input provider.
 echo                     ^(Opt-in. Needs the Ultraleap tracking software.^)
+echo   --with open-tracking
+echo                     Also install the open camera tracking provider: head,
+echo                     eye and hand tracking from a webcam, with open models.
+echo                     ^(Opt-in: it uses the camera.^)
 echo   --with-demos      Also install each demo's prebuilt release installer
 echo                     ^(no build needed; demos with no Windows asset skip^).
 echo   --with-demo-sources
@@ -293,7 +310,7 @@ echo                     build them^). Independent of --with-demos.
 echo   --dry-run         Print everything that would be downloaded and
 echo                     installed; perform no privileged operations.
 echo   --uninstall       Silent-uninstall every DisplayXR-published component
-echo                     ^(scans HKLM\...\Uninstall\* for Publisher=DisplayXR^).
+echo                     ^(scans HKLM\...\Uninstall\DisplayXR* ARP keys^).
 echo   -h, --help        Show this message.
 echo.
 echo Pins live in versions.json. Bump that file to upgrade the dev box.
@@ -303,7 +320,7 @@ echo write to HKLM and Program Files.
 exit /b 0
 
 :usage
-echo Usage: scripts\setup-displayxr.bat [--with mcp^|browser^|leia-conversion^|ultraleap] [--with-demos] [--with-demo-sources] [--dry-run] [--uninstall] [-h^|--help]
+echo Usage: scripts\setup-displayxr.bat [--with mcp^|browser^|leia-conversion^|ultraleap^|open-tracking] [--with-demos] [--with-demo-sources] [--dry-run] [--uninstall] [-h^|--help]
 exit /b 0
 
 REM Read a pinned tag from versions.json into the named env var.
@@ -349,7 +366,6 @@ call set "_IC_MARKER=%%COMPONENT_MARKER_%_IC_NAME%%%"
 
 if "%_IC_TAG%"=="" (
     echo WARN: skipping %_IC_NAME% — no pin in versions.json 1>&2
-    echo       ^(ultraleap has none until its first release.^) 1>&2
     exit /b 0
 )
 
@@ -501,18 +517,27 @@ for /f "usebackq delims=" %%i in (`gh repo list DisplayXR --limit 50 --json name
 exit /b 0
 
 REM Uninstall every DisplayXR-published component via the Apps & Features
-REM registry. Uses Publisher=DisplayXR as the discovery key (set by each
-REM component's NSIS installer); QuietUninstallString runs silently with /S.
+REM registry; QuietUninstallString runs silently with /S.
+REM
+REM Components are identified by their ARP **key name**, never by DisplayName.
+REM The key name is identity (it never changes across versions), while
+REM DisplayName is a display string: the "DXR <App>" rebrand renamed every
+REM component's DisplayName, and the Leia SR / Leia Conversion plug-ins
+REM (Publisher "Leia Inc.") and Ultraleap (Publisher "The DisplayXR Project")
+REM used to be found ONLY by a 'DisplayXR *' DisplayName match. Every
+REM DisplayXR-shipped installer writes its ARP entry under a key whose name
+REM starts with "DisplayXR" (DisplayXR, DisplayXRShell, DisplayXRLeiaSR,
+REM DisplayXRLeiaConversion, DisplayXRUltraleap, DisplayXROpenTracking,
+REM "DisplayXR Browser", DisplayXRUnity<Sample>, ...), in old and new versions
+REM alike, so the key-name match covers installs from before the rename too.
+REM Publisher=DisplayXR is kept as a second, equally stable key.
 :do_uninstall
 echo ==^> Discovering installed DisplayXR components...
-REM Match by DisplayName prefix as well — the Leia SR plug-in's installer
-REM sets Publisher='Leia Inc.', not 'DisplayXR', but every DisplayXR-shipped
-REM installer uses 'DisplayXR <component>' as the DisplayName.
 if "%DRY_RUN%"=="1" (
-    powershell -NoProfile -Command "Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.Publisher -eq 'DisplayXR' -or $_.DisplayName -like 'DisplayXR *' } | ForEach-Object { Write-Host ('  (dry-run) would uninstall: ' + $_.DisplayName + ' (' + $_.DisplayVersion + ')') }"
+    powershell -NoProfile -Command "Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'DisplayXR*' -or $_.Publisher -eq 'DisplayXR' } | ForEach-Object { Write-Host ('  (dry-run) would uninstall: ' + $_.DisplayName + ' (' + $_.DisplayVersion + ')') }"
     exit /b 0
 )
-powershell -NoProfile -Command "$comps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.Publisher -eq 'DisplayXR' -or $_.DisplayName -like 'DisplayXR *' }; if (-not $comps) { Write-Host 'WARN: No DisplayXR-published components are installed.'; exit 0 }; foreach ($c in $comps) { Write-Host ('==> Uninstalling ' + $c.DisplayName + ' (' + $c.DisplayVersion + ')'); $u = if ($c.QuietUninstallString) { $c.QuietUninstallString } else { $c.UninstallString + ' /S' }; cmd /c $u; if ($LASTEXITCODE -ne 0) { Write-Host ('WARN: uninstaller for ' + $c.DisplayName + ' exited ' + $LASTEXITCODE) } else { Write-Host (' OK  ' + $c.DisplayName + ' uninstalled.') } }"
+powershell -NoProfile -Command "$comps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'DisplayXR*' -or $_.Publisher -eq 'DisplayXR' }; if (-not $comps) { Write-Host 'WARN: No DisplayXR-published components are installed.'; exit 0 }; foreach ($c in $comps) { Write-Host ('==> Uninstalling ' + $c.DisplayName + ' (' + $c.DisplayVersion + ')'); $u = if ($c.QuietUninstallString) { $c.QuietUninstallString } else { $c.UninstallString + ' /S' }; cmd /c $u; if ($LASTEXITCODE -ne 0) { Write-Host ('WARN: uninstaller for ' + $c.DisplayName + ' exited ' + $LASTEXITCODE) } else { Write-Host (' OK  ' + $c.DisplayName + ' uninstalled.') } }"
 if exist "%REPO_ROOT%\demos" (
     echo WARN: %REPO_ROOT%\demos\ is present. Leaving it in place — remove 1>&2
     echo       manually if intended ^(it may contain local changes^). 1>&2

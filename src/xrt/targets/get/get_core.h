@@ -30,8 +30,39 @@
 extern "C" {
 #endif
 
-//! The one platform this engine installs for. Other platforms' assets are ignored.
-#define DXR_PLATFORM "windows-x64"
+#define DXR_PLATFORM_WINDOWS "windows-x64"
+#define DXR_PLATFORM_LINUX "linux-x86_64"
+
+/*!
+ * The one platform this engine installs for; other platforms' assets are
+ * ignored. dxr-get's build sets DXR_GET_PLATFORM (get/CMakeLists.txt); a
+ * build that does not (the unit tests) is a Windows engine until
+ * @ref dxr_set_platform says otherwise.
+ */
+#ifndef DXR_GET_PLATFORM
+#define DXR_GET_PLATFORM DXR_PLATFORM_WINDOWS
+#endif
+#define DXR_PLATFORM DXR_GET_PLATFORM
+
+//! The platform key this engine reads assets and signers under (DXR_PLATFORM unless changed).
+const char *
+dxr_platform(void);
+
+//! For the unit tests: judge the catalog as the engine of another platform would. NULL restores the default.
+void
+dxr_set_platform(const char *platform);
+
+//! true when this engine installs Windows assets (Authenticode, the registry, `exe` installers).
+bool
+dxr_platform_is_windows(void);
+
+/*!
+ * TEST-ROOT-KEY builds of the POSIX engine only (get_main.c): accept
+ * `file:///<absolute path>` asset URLs besides `https://`, so a fixture can
+ * point at a local package and its `.sig`. Off in every build that ships.
+ */
+void
+dxr_core_allow_file_urls(bool allow);
 
 #define DXR_MAX_STEPS 32
 #define DXR_MAX_PREREQS 32
@@ -53,7 +84,8 @@ time_t
 dxr_parse_utc(const char *s);
 
 /*
- * Install receipt (HKLM\Software\DisplayXR\Catalog\<id> on Windows).
+ * Install receipt (HKLM\Software\DisplayXR\Catalog\<id> on Windows,
+ * /var/lib/displayxr/catalog/<id>.json on Linux).
  */
 struct dxr_receipt
 {
@@ -71,15 +103,54 @@ struct dxr_receipt
 	char requires_ids[512]; //!< comma-separated catalog ids this item required
 };
 
+/*!
+ * A receipt as the JSON document the POSIX engine stores: one object whose
+ * keys are the Windows receipt's value names (`Name`, `Class`, `Publisher`,
+ * `Version`, `SourceUrl`, `Sha256`, `File`, `InstallTime`, `UninstallCommand`,
+ * `VersionPath`, `Requires`). The id is the file's name, not a key. Caller
+ * frees with cJSON_free().
+ */
+char *
+dxr_receipt_to_json(const struct dxr_receipt *r);
+
+//! Parse what @ref dxr_receipt_to_json wrote. false unless it is an object with a non-empty `Version`.
+bool
+dxr_receipt_from_json(const char *text, size_t len, const char *id, struct dxr_receipt *r);
+
+/*!
+ * The POSIX `uninstall` rule `{ "kind": "package", "name" }`: the command the
+ * receipt records, `apt-get remove -y <name>`. false when the asset has no
+ * such rule or the name is not a Debian package name.
+ */
+bool
+dxr_package_uninstall_command(const cJSON *asset, char *out, size_t out_size);
+
+/*!
+ * The package a recorded uninstall command removes. Only the exact form
+ * @ref dxr_package_uninstall_command writes is accepted, so the engine runs a
+ * fixed argv and never a command line taken from a file.
+ */
+bool
+dxr_package_of_uninstall_command(const char *command, char *package, size_t package_size);
+
 /*
  * What the machine contributes. Any callback may be NULL: it then answers
  * "absent" / "no".
  */
+struct dxr_catalog;
+struct dxr_probe_result;
+
 struct dxr_env
 {
 	void *user;
 	//! REG_SZ named as `HKLM\Sub\Key\Value` (64-bit view).
 	bool (*reg_sz)(void *user, const char *full_path, char *out, size_t out_size);
+	/*!
+	 * The version of an installed package, as the platform's package manager
+	 * records it (Linux: dpkg, `Status: install ok installed`). false when the
+	 * package is not installed. The `dpkg` kind of an asset's `installed` rule.
+	 */
+	bool (*pkg_version)(void *user, const char *package, char *out, size_t out_size);
 	//! DWORD (or decimal REG_SZ) under an `HKLM\...` key.
 	bool (*reg_dword)(void *user, const char *key, const char *value, uint32_t *out);
 	bool (*reg_key_exists)(void *user, const char *key);
@@ -91,6 +162,15 @@ struct dxr_env
 	bool (*receipt)(void *user, const char *id, struct dxr_receipt *out);
 	//! Bytes of this asset already in the download cache (complete or partial).
 	uint64_t (*cached_bytes)(void *user, const char *sha256, const char *file, uint64_t size);
+	/*!
+	 * Run (or answer from this run's cache) the `probe` rule @p rule of
+	 * @p item: @ref dxr_probe_evaluate. NULL: probes are not run.
+	 */
+	void (*probe)(void *user,
+	              const struct dxr_catalog *c,
+	              const cJSON *item,
+	              const cJSON *rule,
+	              struct dxr_probe_result *out);
 
 	/*!
 	 * `--assume-runtime X.Y.Z`: answer as if this runtime version were the one
@@ -162,6 +242,17 @@ dxr_runtime_item(const struct dxr_catalog *c);
 bool
 dxr_class_is_loaded(const char *item_class);
 
+//! The badge a front end shows on a `research: true` item (conversion-provider-discovery.md §5.6.6).
+#define DXR_RESEARCH_BADGE "Research preview (non-commercial)"
+
+/*!
+ * `research: true` (§5.6.6): the item installs only when named. Never in
+ * `install --default` or an `ensure-for` hardware pass, never "recommended" or
+ * "detected" in `list --json`, whatever else its entry says.
+ */
+bool
+dxr_item_research(const cJSON *item);
+
 //! Registry value holding the item's installed version. false when the catalog does not say.
 bool
 dxr_installed_path(const cJSON *item, char *out, size_t out_size);
@@ -170,12 +261,72 @@ dxr_installed_path(const cJSON *item, char *out, size_t out_size);
 bool
 dxr_installed_version(const struct dxr_env *env, const cJSON *item, char *out, size_t out_size);
 
+//! Prefix of a version source that names a dpkg package (`dpkg:<package>`) instead of a registry value.
+#define DXR_DPKG_SOURCE "dpkg:"
+
+/*!
+ * Read the version a version source names: a registry value (`HKLM\...\Value`,
+ * through `reg_sz`) or, for `dpkg:<package>`, the installed package's version
+ * (through `pkg_version`). What @ref dxr_installed_path returns and a receipt's
+ * `VersionPath` records. false when it reads nothing.
+ */
+bool
+dxr_version_read(const struct dxr_env *env, const char *source, char *out, size_t out_size);
+
+//! The runtime's own Debian package (scripts/package_deb_linux.sh).
+#define DXR_RUNTIME_DEB_PACKAGE "displayxr-runtime"
+
+/*!
+ * The rules a `deb` asset obeys before anything is downloaded, and, with
+ * @p file_package (the `Package:` field of the downloaded file; NULL before
+ * the download), after: its `file` ends in `.deb`; `installed` is
+ * `{kind: dpkg, package}`; an `uninstall` rule removes that same package; the
+ * package is not the runtime's own (`displayxr-runtime`) unless the item is
+ * the runtime; and the downloaded file is that package. DXR_GET_OK or
+ * DXR_GET_VERIFY with the reason.
+ */
+int
+dxr_deb_asset_rules(const cJSON *item, const cJSON *asset, const char *file_package, char *reason, size_t reason_size);
+
+//! A Debian package name (policy 5.6.1): `[a-z0-9][a-z0-9+.-]+`, at most 100 characters.
+bool
+dxr_deb_package_ok(const char *name);
+
+/*!
+ * The version of @p package in the text of a dpkg status database
+ * (`/var/lib/dpkg/status`), when a stanza for it says `Status: install ok
+ * installed` (or any other selection with `ok installed`: `hold`, `deinstall`). The epoch (`1:`) is dropped, the Debian
+ * revision kept (dxr_vercmp stops at '-'). false when it is not installed.
+ */
+bool
+dxr_dpkg_status_version(const char *status, size_t len, const char *package, char *out, size_t out_size);
+
+/*!
+ * The Ed25519 key an asset of a platform with detached signatures must be
+ * signed with: the asset's `signature` is `{ "kind": "ed25519", "key_id" }`,
+ * and its item's publisher lists, for this platform, a signer
+ * `{ "kind": "ed25519", "key_id", "public_key" }` with that key id. The key
+ * id is recomputed from the public key (first 8 hex of its SHA-256) and must
+ * match: the catalog's field is not trusted on its own. Returns DXR_GET_OK
+ * with the raw key in @p pub and its id in @p key_id, or DXR_GET_VERIFY.
+ */
+int
+dxr_asset_ed25519_key(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      uint8_t pub[32],
+                      char key_id[9],
+                      char *reason,
+                      size_t reason_size);
+
 /*!
  * May this asset be installed? Checks, without touching the file: it is not
- * revoked, it carries an Authenticode signature, its installer kind is one
- * this engine runs, and its signer is delegated to the item's publisher.
- * With @p actual_cn (the certificate subject WinVerifyTrust reported) it also
- * checks that the file was signed by exactly that signer.
+ * revoked, it carries a signature of this platform's kind (Windows:
+ * Authenticode; Linux: a detached Ed25519 signature), its installer kind is
+ * one this engine runs (`exe`; `deb`), and its signer is delegated to the
+ * item's publisher. With @p actual_cn (Windows: the certificate subject
+ * WinVerifyTrust reported) it also checks that the file was signed by exactly
+ * that signer; the Linux file check is dxr_asset_verify_detached (get_sig.h).
  *
  * Returns DXR_GET_OK, DXR_GET_NOT_FETCHABLE (nothing installable here) or
  * DXR_GET_VERIFY (a trust rule refuses it); @p reason says why.
@@ -188,9 +339,284 @@ dxr_asset_check(const struct dxr_catalog *c,
                 char *reason,
                 size_t reason_size);
 
-//! Evaluates detect rules; true on the first match, with the evidence in @p why.
+/*!
+ * Evaluates detect rules; true on the first match, with the evidence in @p why.
+ * A `probe` rule is never run here: it needs the item it belongs to (whose
+ * publisher's signers vouch for the program). @ref dxr_detect_item runs it.
+ */
 bool
 dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, char *why, size_t why_size);
+
+/*
+ * The `probe` detect kind (dxr-get.md § Detection): a small program the item's
+ * publisher signed, run to ask the hardware itself whether a display it serves
+ * is connected, for a machine where no EDID, USB or registry rule can tell yet
+ * (nothing of the vendor's is installed). Rule shape:
+ *
+ *   { "kind": "probe", "version": "1.0.0", "timeout_s": 15, "confidence": "high",
+ *     "note": "...", "assets": { "<platform>": { "file", "size", "sha256",
+ *     "urls": [...], "signature": {...} }, ... } }
+ *
+ * `assets` is keyed by platform like an item's: `windows-x64`,
+ * `windows-arm64` (Authenticode, the signer delegated to the item's
+ * publisher for that key), `linux-x86_64` (Ed25519 by a key delegated to the
+ * publisher, the signature carried inline as `signature.sig`), `macos-arm64`
+ * (carried for the macOS bundle; no engine runs it). The program prints one
+ * JSON object (schema 1) and exits 0 = found, 1 = none, 2 = busy (the
+ * vendor's service holds the device), 3 = error.
+ */
+#define DXR_PROBE_MAX_DEVICES 8
+//! The most stdout a probe may print; more is treated as bad output and the probe is stopped.
+#define DXR_PROBE_MAX_OUTPUT (64u * 1024u)
+#define DXR_PROBE_TIMEOUT_MIN_S 1u
+#define DXR_PROBE_TIMEOUT_MAX_S 60u
+#define DXR_PROBE_TIMEOUT_DEFAULT_S 15u
+//! The largest probe file the engine downloads.
+#define DXR_PROBE_MAX_SIZE (64.0 * 1024.0 * 1024.0)
+#define DXR_PLATFORM_WINDOWS_ARM64 "windows-arm64"
+
+struct dxr_probe_device
+{
+	char vid[8];
+	char pid[8];
+	char port[64];
+	char serial[64];
+	char product_code[32];
+	char fw[32];
+	bool identified; //!< false: the VID/PID matched but the identity read failed
+};
+
+enum dxr_probe_outcome
+{
+	DXR_PROBE_NOT_RUN = 0, //!< not evaluated in this run
+	DXR_PROBE_FOUND,       //!< exit 0 and `leia: true`: a display was found
+	DXR_PROBE_NONE,        //!< exit 1: none connected
+	DXR_PROBE_BUSY,        //!< exit 2 / `busy: true`: the vendor's service holds the device
+	DXR_PROBE_FAILED,      //!< exit 3, or any other exit code, or an answer that contradicts its exit code
+	DXR_PROBE_TIMEOUT,     //!< still running after `timeout_s`: stopped
+	DXR_PROBE_BAD_OUTPUT,  //!< not one schema-1 JSON object, or more than DXR_PROBE_MAX_OUTPUT
+	DXR_PROBE_UNAVAILABLE, //!< not run: no build here, offline, refused by a trust rule, or not started
+};
+
+struct dxr_probe_result
+{
+	enum dxr_probe_outcome outcome;
+	int exit_code;     //!< -1 when it did not exit by itself
+	char platform[32]; //!< the asset that was chosen, "" when none
+	char version[32];  //!< the probe's own `probe` field
+	int n_devices;
+	struct dxr_probe_device devices[DXR_PROBE_MAX_DEVICES];
+	char reason[256]; //!< one line: why it did not match (or what it found)
+};
+
+//! "found", "none", "busy", "failed", "timeout", "bad_output", "unavailable", "not_run".
+const char *
+dxr_probe_outcome_name(enum dxr_probe_outcome o);
+
+struct dxr_probe_rule
+{
+	const cJSON *assets;
+	unsigned timeout_s;
+	bool high;
+	const char *note;
+};
+
+//! A well-formed `probe` rule: an `assets` object and, when given, `timeout_s` within bounds. false: no match.
+bool
+dxr_probe_rule_parse(const cJSON *rule, struct dxr_probe_rule *out);
+
+/*!
+ * The asset keys of a probe rule this engine runs, best first: Windows on an
+ * ARM64 machine `windows-arm64` then `windows-x64` (it runs emulated);
+ * Windows x64 `windows-x64`; Linux `linux-x86_64`. Returns how many.
+ */
+int
+dxr_probe_platforms(bool native_arm64, const char **out, int max);
+
+/*!
+ * May this probe asset be run? Well-formed (file, size, sha256, https urls),
+ * not revoked, and signed in this platform's way by a signer the catalog
+ * delegates to @p item's publisher for @p platform. With @p actual_cn
+ * (Windows) also that the file's Authenticode signer is that one.
+ * DXR_GET_OK or DXR_GET_VERIFY, the reason in @p reason.
+ */
+int
+dxr_probe_asset_check(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      const char *platform,
+                      const char *actual_cn,
+                      char *reason,
+                      size_t reason_size);
+
+/*!
+ * What a probe's run means. @p out / @p len: its stdout (need not be
+ * terminated); @p truncated: it printed more than DXR_PROBE_MAX_OUTPUT;
+ * @p timed_out: it was stopped. Fills outcome, exit code, version and devices.
+ */
+void
+dxr_probe_parse_output(
+    const char *out, size_t len, bool truncated, bool timed_out, int exit_code, struct dxr_probe_result *r);
+
+/*!
+ * What the machine does for a probe: get_main.c gives the real one; the unit
+ * tests give fakes.
+ */
+struct dxr_probe_ops
+{
+	void *user;
+	bool native_arm64;
+	/*!
+	 * Download the asset (or find it in the cache) and check its size,
+	 * SHA-256 and, where the platform checks it at rest, its signature.
+	 */
+	int (*fetch)(void *user,
+	             const struct dxr_catalog *c,
+	             const cJSON *item,
+	             const cJSON *asset,
+	             const char *platform,
+	             char *reason,
+	             size_t reason_size);
+	/*!
+	 * Run what fetch verified, hidden, stdout captured (at most @p max_out
+	 * bytes, else @p truncated and stopped), stopped after @p timeout_ms. The
+	 * file is checked again against @p asset's SHA-256 and, on Windows, its
+	 * Authenticode signer against @p signer, immediately before it starts.
+	 * DXR_GET_OK when it ran (whatever it exited with); DXR_GET_VERIFY or
+	 * DXR_GET_CHILD (not started) otherwise.
+	 */
+	int (*run)(void *user,
+	           const cJSON *asset,
+	           const char *signer,
+	           unsigned timeout_ms,
+	           char *out,
+	           size_t max_out,
+	           size_t *out_len,
+	           bool *truncated,
+	           bool *timed_out,
+	           int *exit_code,
+	           char *reason,
+	           size_t reason_size);
+};
+
+/*!
+ * Choose the asset for this machine, check it, fetch it, run it and read its
+ * answer. Never fails: every problem is an outcome with a reason.
+ */
+void
+dxr_probe_evaluate(const struct dxr_catalog *c,
+                   const cJSON *item,
+                   const cJSON *rule,
+                   const struct dxr_probe_ops *ops,
+                   struct dxr_probe_result *r);
+
+/*!
+ * Is @p outcome an answer about the hardware (FOUND or NONE), as opposed to a
+ * probe that could not tell (busy, failed, timeout, bad output, unavailable)?
+ */
+bool
+dxr_probe_definitive(enum dxr_probe_outcome outcome);
+
+#define DXR_PROBE_CACHE_SLOTS 4
+//! A probe that could not tell is run at most this many times per rule per invocation.
+#define DXR_PROBE_MAX_ATTEMPTS 2
+
+/*!
+ * The results of one invocation, by rule. A definitive answer is kept for the
+ * rest of the invocation; an indefinite one (busy, error, timeout, ...) is not
+ * trusted as an answer, so a later question runs the probe again, at most
+ * DXR_PROBE_MAX_ATTEMPTS times in all (a hung probe must not cost a run its
+ * timeout once per question). Nothing is kept on disk.
+ */
+struct dxr_probe_cache
+{
+	int n;
+	struct
+	{
+		const cJSON *rule; //!< the catalog's rule object (the catalog outlives the cache)
+		const char *item_id;
+		int attempts;
+		struct dxr_probe_result result; //!< the last result
+	} slot[DXR_PROBE_CACHE_SLOTS];
+};
+
+/*!
+ * @ref dxr_probe_evaluate through @p cache: returns the kept answer, or runs
+ * the probe. Returns true when the probe was run by this call.
+ */
+bool
+dxr_probe_cached(struct dxr_probe_cache *cache,
+                 const struct dxr_catalog *c,
+                 const cJSON *item,
+                 const cJSON *rule,
+                 const struct dxr_probe_ops *ops,
+                 struct dxr_probe_result *r);
+
+/*!
+ * May verb @p cmd run a probe? `--no-probe` never; `list` and `outdated` only
+ * with an explicit `--probe` (front ends call them often, and they decide
+ * nothing); the deciding verbs (`plan`, `ensure-for`, `install`) and
+ * `detect` by default.
+ */
+bool
+dxr_probe_verb_allowed(const char *cmd, bool explicit_probe, bool no_probe);
+
+//! The evidence line of a FOUND result: the product codes, serials and VID:PIDs it named.
+void
+dxr_probe_evidence(const struct dxr_probe_result *r, const char *note, bool high, char *why, size_t why_size);
+
+//! A result as `detect --json` reports it (`ran`, `outcome`, `exit_code`, `devices`, ...).
+cJSON *
+dxr_probe_result_json(const struct dxr_probe_result *r);
+
+/*!
+ * An item's detect rules: every cheap rule first (@ref dxr_detect_rules);
+ * only when none of them matched, its `probe` rules, through `env->probe`.
+ * So a probe never runs when the item's EDID, USB or registry evidence
+ * already matched. Use this for an item; @ref dxr_detect_rules for an
+ * external prerequisite (a probe there is never run).
+ */
+bool
+dxr_detect_item(const struct dxr_catalog *c,
+                const cJSON *item,
+                const struct dxr_env *env,
+                bool high_only,
+                char *why,
+                size_t why_size);
+
+/*!
+ * The machine setting that keeps every external prerequisite already on the
+ * machine as it is: a DWORD, non-zero = keep (dxr-get.md § Replacing an
+ * existing prerequisite). For a test machine that runs another edition of a
+ * prerequisite on purpose. Windows only: the POSIX engine has no such setting (it reads no registry).
+ */
+#define DXR_KEEP_PREREQS_KEY "HKLM\\SOFTWARE\\DisplayXR\\Catalog"
+#define DXR_KEEP_PREREQS_VALUE "KeepExistingPrerequisites"
+
+//! true when the machine opted out of replacing existing prerequisites (@ref DXR_KEEP_PREREQS_KEY).
+bool
+dxr_keep_existing_prereqs(const struct dxr_env *env);
+
+/*!
+ * Is the copy of external prerequisite @p ext that is on this machine one the
+ * catalog replaces with @p asset (component-catalog.md § Requires, `replace`)?
+ * true only when everything is established: the entry carries a `replace`
+ * rule, the installed version is readable at the asset's `installed.path` and
+ * is not newer than the asset's `version` (equal is replaced: two editions
+ * can share a number), and one `replace.when` group holds in full. Anything
+ * that cannot be read counts against replacing. @p installed (optional)
+ * receives the installed version, @p why the evidence.
+ *
+ * The machine setting (@ref dxr_keep_existing_prereqs) is not looked at here.
+ */
+bool
+dxr_external_replaceable(const cJSON *ext,
+                         const cJSON *asset,
+                         const struct dxr_env *env,
+                         char *installed,
+                         size_t installed_size,
+                         char *why,
+                         size_t why_size);
 
 /*
  * Plan.
@@ -228,8 +654,18 @@ struct dxr_step
 	bool is_target;  //!< the item `install` was asked for
 	bool current;    //!< installed at exactly the catalog's version
 	bool rebuild;    //!< same version, different asset hash than the one installed
+	bool replace;    //!< an external step that replaces the copy on the machine (`replace` rule)
 	int hash_match;  //!< -1 unknown (no receipt), 0 differs, 1 equal
 	char reason[320];
+};
+
+//! What a plan does with an external prerequisite (`action` in `list` / `plan --json`).
+enum dxr_prereq_action
+{
+	DXR_PRE_NONE,    //!< nothing: present and kept, or the item is not being installed
+	DXR_PRE_INSTALL, //!< absent: its installer runs before the item's
+	DXR_PRE_UPDATE,  //!< present, and an edition the catalog replaces: its installer runs before the item's
+	DXR_PRE_KEEP,    //!< present and replaceable, but the machine setting keeps it as it is
 };
 
 struct dxr_prereq
@@ -238,8 +674,12 @@ struct dxr_prereq
 	char for_id[128];
 	bool met;
 	bool installable; //!< carries an asset for this platform
+	bool replaceable; //!< present, and the catalog would replace it (whether or not this plan does)
+	enum dxr_prereq_action action;
 	char info_url[512];
+	char terms_url[512]; //!< the licence of the build `asset` installs (its installer runs silently)
 	char evidence[256];
+	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
 };
 
 enum dxr_plan_mode

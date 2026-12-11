@@ -6,9 +6,11 @@ name: Bump versions.json
 #
 #   {
 #     "field":       "shell" | "leia_plugin" | "conversion_open" | "leia_conversion" |
-#                    "ultraleap" | "mcp_tools" | "browser" | "<name>_demo",
+#                    "ultraleap" | "tracking_open" | "model_builder" | "mcp_tools" |
+#                    "browser" | "<name>_demo" | "camera_app",
 #     "tag":         "v1.2.3"   (the browser field also still accepts the
-#                                retiring "preview-0.1.16" shape)
+#                                retiring "preview-0.1.16" shape; the
+#                                model_builder field takes "model-builder-v1.0.0")
 #     "source_repo": "DisplayXR/displayxr-<repo>"
 #   }
 #
@@ -17,13 +19,15 @@ name: Bump versions.json
 #   2. For leia_plugin only: runs scripts/check_plugin_abi.py first. If
 #      the sibling's ABI doesn't match the runtime's, the bump is skipped
 #      and a tracking issue is opened in displayxr-leia-plugin asking for
-#      a rebuild. For leia_conversion and ultraleap: the same check against
-#      the ABI those providers negotiate (conversion / input); a mismatch
-#      fails this run red and bumps nothing. Other fields skip the ABI gate.
+#      a rebuild. For leia_conversion, ultraleap and tracking_open: the same
+#      check against the ABI(s) those providers negotiate (conversion / input /
+#      viewer-tracking AND input, the last read from the provider's vendored
+#      headers at the tag); a mismatch fails this run red and bumps nothing.
+#      Other fields skip the ABI gate.
 #   3. Writes the new tag into versions.json (scripts/apply_versions_bump.py).
 #      A field that is not in the file is refused, except a component that
-#      has no release yet (FIRST_RELEASE_FIELDS in that script; ultraleap
-#      today): its first release's dispatch ADDS the field. See versions-json-autobump.md,
+#      has no release yet (FIRST_RELEASE_FIELDS in that script;
+#      tracking_open today): its first release's dispatch ADDS the field. See versions-json-autobump.md,
 #      "A component with no release yet".
 #   4. Direct-commits to main via the displayxr-publish-bot GitHub App.
 #
@@ -99,6 +103,11 @@ jobs:
             # (preview-150.0.7871.129). vX.Y.Z is exactly 3, as everywhere else.
             browser) TAG_RE='^(preview-[0-9]+(\.[0-9]+){2,3}|v[0-9]+\.[0-9]+\.[0-9]+)$'
                      TAG_SHAPE='vX.Y.Z (preview-X.Y.Z accepted during the channel transition)' ;;
+            # The model builder (conversion-provider-discovery.md §5.6) has its
+            # own version line in displayxr-conversion-open, next to that repo's
+            # provider tags (vX.Y.Z), so its tags carry the tool's name.
+            model_builder) TAG_RE='^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$'
+                     TAG_SHAPE='model-builder-vX.Y.Z' ;;
             *)       TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'        ; TAG_SHAPE='vX.Y.Z' ;;
           esac
           if [[ ! "$TAG" =~ $TAG_RE ]]; then
@@ -195,15 +204,16 @@ jobs:
           exit 0
 
       # Providers that ship from their own repo and negotiate a plug-in ABI other
-      # than the display one (ADR-053 conversion, ADR-034 input). Same question
+      # than the display one (ADR-053 conversion, ADR-034 input, ADR-054 N6
+      # viewer tracking; tracking_open negotiates two and both must match). Same question
       # as the leia_plugin gate, asked of that ABI. Any non-zero result fails
       # this run and bumps nothing: rc 1 is a real mismatch (the loader would
       # reject the provider), rc 2 means the check could not run. No issue is
       # opened: the publish bot's token is not scoped to these repos, and
       # widening it to a repo the App is not installed on would break every bump.
-      - name: ABI assertion (leia_conversion, ultraleap)
+      - name: ABI assertion (leia_conversion, ultraleap, tracking_open)
         id: provider_abi
-        if: steps.inputs.outputs.field == 'leia_conversion' || steps.inputs.outputs.field == 'ultraleap'
+        if: steps.inputs.outputs.field == 'leia_conversion' || steps.inputs.outputs.field == 'ultraleap' || steps.inputs.outputs.field == 'tracking_open'
         env:
           FIELD: ${{ steps.inputs.outputs.field }}
           TAG:   ${{ steps.inputs.outputs.tag }}

@@ -5,10 +5,10 @@
 
 Connects to the runtime's net_input provider on loopback TCP, streams
 sine-wave motion-controller poses + a scripted button pattern for both
-hands, and prints haptic events the runtime sends back. Doubles as the
-executable specification of the wire protocol in
-`src/xrt/drivers/net_input/net_input_proto.h` — the struct layouts below
-are the normative v1 frame formats.
+hands (or, with --nav, a scripted rig pose), and prints haptic events the
+runtime sends back. Doubles as the executable specification of the wire
+protocol in `src/xrt/drivers/net_input/net_input_proto.h` — the struct
+layouts below are the normative v1 frame formats.
 
 Wire protocol v1 (all little-endian; loopback only):
 
@@ -25,11 +25,30 @@ Wire protocol v1 (all little-endian; loopback only):
   HAPTIC     provider -> feeder, 24 bytes:
              <IB3xffq>  type=2, hand, amplitude, frequency, duration_ns
 
+  NAV        feeder -> provider, 72 bytes (additive in v1; the provider
+             uses it only with its NAVIGATION setting = 1):
+             <IB3xq13fI>  type=3, valid (bit0 position, bit1 orientation),
+             timestamp_ns (as STATE), position[3], orientation quat[4]
+             (x,y,z,w), linear_velocity[3], angular_velocity[3],
+             recenter_counter (any change = one recenter; the first NAV
+             of a connection only sets the baseline)
+             Frame F: right-handed, +Y up, -Z forward, metres,
+             gravity-aligned; the pose is ABSOLUTE in F. A rotation-only
+             source sends position (0,0,0) with the position bit set.
+
 Usage:
   python3 scripts/net_input_feeder.py                    # feed until ^C
   python3 scripts/net_input_feeder.py --duration 10      # feed 10 s
   python3 scripts/net_input_feeder.py --assert-haptic --duration 15
       # exit 0 iff at least one haptic event arrived (CI round-trip)
+  python3 scripts/net_input_feeder.py --nav
+      # drive the rig: a scripted yaw sweep (needs NAVIGATION=1:
+      # displayxr-cli input set net-input NAVIGATION 1, or
+      # DXR_INPUT_NET_INPUT_NAVIGATION=1 in the hosting process)
+  python3 scripts/net_input_feeder.py --nav --nav-yaw-fixed 20
+      # hold the rig at a fixed 20 degree yaw
+  python3 scripts/net_input_feeder.py --nav --nav-recenter-every 5
+      # also bump recenter_counter every 5 s
 """
 
 import argparse
@@ -46,10 +65,16 @@ DEFAULT_PORT = 9427
 
 MSG_STATE = 1
 MSG_HAPTIC = 2
+MSG_NAV = 3
 
 HELLO = struct.Struct("<II")
 STATE = struct.Struct("<I4Bq13fI")
 HAPTIC = struct.Struct("<IB3xffq")
+NAV = struct.Struct("<IB3xq13fI")
+assert STATE.size == 72 and HAPTIC.size == 24 and NAV.size == 72
+
+NAV_POSITION_VALID = 1 << 0
+NAV_ORIENTATION_VALID = 1 << 1
 
 BUTTON_SELECT = 1 << 0
 BUTTON_MENU = 1 << 1
@@ -90,6 +115,31 @@ def state_packet(hand: int, t: float) -> bytes:
     )
 
 
+def nav_packet(t: float, args: argparse.Namespace, recenter_counter: int) -> bytes:
+    """Rotation-only rig pose at time t (seconds): position stays at F's
+    origin (sent as zeros WITH the position bit set) and the rig yaws about
+    +Y, either sweeping (amplitude/period) or held at a fixed angle."""
+    if args.nav_yaw_fixed is not None:
+        yaw = math.radians(args.nav_yaw_fixed)
+        yaw_rate = 0.0
+    else:
+        w = 2.0 * math.pi / args.nav_period
+        amp = math.radians(args.nav_yaw_amplitude)
+        yaw = amp * math.sin(w * t)
+        yaw_rate = amp * w * math.cos(w * t)
+    half = 0.5 * yaw
+    return NAV.pack(
+        MSG_NAV,
+        NAV_POSITION_VALID | NAV_ORIENTATION_VALID,
+        time.monotonic_ns(),
+        0.0, 0.0, 0.0,  # position: rotation-only source
+        0.0, math.sin(half), 0.0, math.cos(half),
+        0.0, 0.0, 0.0,  # linear velocity
+        0.0, yaw_rate, 0.0,  # angular velocity (rad/s about +Y)
+        recenter_counter & 0xFFFFFFFF,
+    )
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     """Read exactly n bytes. MSG_WAITALL is unusable here: Windows raises
     WinError 10045 when the socket has a timeout set (create_connection)."""
@@ -109,6 +159,16 @@ def main() -> int:
     ap.add_argument("--duration", type=float, default=0.0, help="seconds to run; 0 = until ^C")
     ap.add_argument("--assert-haptic", action="store_true",
                     help="exit 0 only if at least one haptic event was received")
+    ap.add_argument("--nav", action="store_true",
+                    help="send NAV (rig pose) messages instead of hand STATE messages")
+    ap.add_argument("--nav-yaw-amplitude", type=float, default=30.0,
+                    help="--nav: peak yaw of the sweep, degrees")
+    ap.add_argument("--nav-period", type=float, default=8.0,
+                    help="--nav: period of the yaw sweep, seconds")
+    ap.add_argument("--nav-yaw-fixed", type=float, default=None,
+                    help="--nav: hold this yaw (degrees) instead of sweeping")
+    ap.add_argument("--nav-recenter-every", type=float, default=0.0,
+                    help="--nav: increment recenter_counter every N seconds; 0 = never")
     args = ap.parse_args()
 
     sock = socket.create_connection(("127.0.0.1", args.port), timeout=5.0)
@@ -128,6 +188,8 @@ def main() -> int:
     start = time.monotonic()
     period = 1.0 / args.rate
     rx = b""
+    recenter_counter = 0
+    next_recenter = args.nav_recenter_every if args.nav_recenter_every > 0 else None
 
     try:
         while True:
@@ -135,8 +197,16 @@ def main() -> int:
             if args.duration > 0 and t >= args.duration:
                 break
 
+            if args.nav and next_recenter is not None and t >= next_recenter:
+                recenter_counter += 1
+                next_recenter += args.nav_recenter_every
+                print(f"NAV recenter #{recenter_counter} at t={t:.1f}s")
+
             try:
-                sock.sendall(state_packet(0, t) + state_packet(1, t))
+                if args.nav:
+                    sock.sendall(nav_packet(t, args, recenter_counter))
+                else:
+                    sock.sendall(state_packet(0, t) + state_packet(1, t))
             except (BrokenPipeError, ConnectionResetError):
                 print("provider closed the connection", file=sys.stderr)
                 break

@@ -1,7 +1,7 @@
 <ResourceDictionary xmlns="https://github.com/avaloniaui"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- The DisplayXR Dashboard palette: the one place a colour, a radius or a
+    <!-- The DXR Dashboard palette: the one place a colour, a radius or a
          font is written down. Pages use DynamicResource; code uses Ui/Tokens.cs.
          Dark only. -->
 

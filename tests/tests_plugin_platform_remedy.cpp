@@ -204,7 +204,12 @@ TEST_CASE("remedy: unknown flag bits are not a remedy", "[remedy]")
 	const xrt_status_platform_remedy r = query(Mode::UnknownFlags);
 	CHECK_FALSE(r.update_recommended);
 	CHECK_FALSE(r.update_required);
-	CHECK(r.installed_version[0] == '\0'); // strings only travel with a remedy bit
+	// The installed version is kept without a notice; the notice's strings are not.
+	CHECK(std::string(r.installed_version) == "9");
+	CHECK(r.required_version[0] == '\0');
+	CHECK(r.action_label[0] == '\0');
+	CHECK(r.action_url[0] == '\0');
+	CHECK(line(r).empty()); // and it is still no notice
 }
 
 TEST_CASE("remedy: an older runtime's struct_size hides the new fields from the plug-in", "[remedy]")

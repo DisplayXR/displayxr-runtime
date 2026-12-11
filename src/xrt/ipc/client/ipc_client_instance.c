@@ -243,8 +243,7 @@ ipc_client_instance_destroy(struct xrt_instance *xinst)
 {
 	struct ipc_client_instance *ii = ipc_client_instance(xinst);
 
-	free(ii->base.stereo_camera);
-	ii->base.stereo_camera = NULL;
+	ipc_client_stereo_camera_client_destroy(&ii->base.stereo_camera);
 
 	// service considers us to be connected until fd is closed
 	ipc_client_connection_fini(&ii->ipc_c);

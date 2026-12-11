@@ -131,6 +131,19 @@ on_activity_destroyed(JNIEnv *env, jobject thiz, jlong native_callback_ptr, jobj
 	}
 }
 
+/*!
+ * Window focus of the most recently resumed Activity (the Java side watches only
+ * that one), so like track_current_activity it is NOT gated on the Activity
+ * captured at instance creation: a #1392 freeform relaunch replaces it.
+ */
+static void
+on_window_focus_changed(JNIEnv *env, jobject thiz, jlong native_callback_ptr, jobject activity, jboolean has_focus)
+{
+	auto *alc = reinterpret_cast<android_lifecycle_callbacks *>(native_callback_ptr);
+	android_lifecycle_callbacks_invoke(alc, has_focus ? XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED
+	                                                  : XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_LOST);
+}
+
 static JNINativeMethod methods[] = {
     {"nativeOnActivityCreated", "(JLandroid/app/Activity;)V", (void *)&on_activity_created},
     {"nativeOnActivityStarted", "(JLandroid/app/Activity;)V", (void *)&on_activity_started},
@@ -139,6 +152,7 @@ static JNINativeMethod methods[] = {
     {"nativeOnActivityStopped", "(JLandroid/app/Activity;)V", (void *)&on_activity_stopped},
     {"nativeOnActivitySaveInstanceState", "(JLandroid/app/Activity;)V", (void *)&on_activity_save_instance_state},
     {"nativeOnActivityDestroyed", "(JLandroid/app/Activity;)V", (void *)&on_activity_destroyed},
+    {"nativeOnWindowFocusChanged", "(JLandroid/app/Activity;Z)V", (void *)&on_window_focus_changed},
 };
 
 #define CATCH_CLAUSES(ACTION, RET)                                                                                     \

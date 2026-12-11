@@ -236,7 +236,28 @@ jobs:
       # GL late-latching null/size guard; #770: the service connection rebinds
       # after the head-tracking engine dies (lives in the service APK, so older
       # loaders get it too). (v0.10.92/.93 were intermediate releases.)
-      CNSDK_TAG: v0.10.98
+      # v0.10.98: matches leia-plugin v2.20.2 (CNSDK #775 shared-camera throttle,
+      # #771 Vulkan 2D filter, #774 per-panel 2D strength).
+      # v0.10.104: matches leia-plugin v2.28.0 (built against
+      # cnsdk-android-0.10.104+223.6cfab43). The motion sensors (gyroscope,
+      # accelerometer) keep running after an app returns from the background
+      # (before, one round trip could stop them for the rest of the session).
+      # Also carries 0.10.101-0.10.103: gyro-assisted weave predictor (default on
+      # Android), panel timing from the display config chosen by the display's own
+      # refresh rate, raster correction, debug.cnsdk.sim_viewer. No loader API or
+      # INTRODUCED_IN change for anything the plug-in calls. (v0.10.99/.100 = no
+      # release.) versions.json cnsdk_services moves with it.
+      # v0.10.108: matches leia-plugin v2.31.0 (built against
+      # cnsdk-android-0.10.108+226.95ce939). versions.json cnsdk_services moves
+      # with it.
+      # v0.10.112: matches leia-plugin v2.31.2 (built against
+      # cnsdk-android-0.10.112+228.6fde2cd). Service side only: the head-tracking
+      # service reloads the display config when it changes, the natural
+      # orientation comes from the display config when the platform property is
+      # missing, and a failed panel-memory read is no longer cached across a
+      # config upgrade. Released headers and loader exports are the same as
+      # v0.10.108. versions.json cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.112
 
     steps:
 
@@ -425,6 +446,13 @@ jobs:
           fi
           ./gradlew :src:xrt:targets:openxr_android:assembleRelease --no-daemon --stacktrace $ARGS
 
+      # JVM unit tests of the Android ipc module (IdleForegroundPolicyTest,
+      # SessionTableTest). They compiled with every build but nothing RAN them,
+      # so a broken policy or an unbounded session registry stayed green.
+      - name: Android ipc unit tests
+        if: needs.DetectChanges.outputs.docs_only != 'true' && matrix.variant == 'neutral'
+        run: ./gradlew :src:xrt:ipc:testDebugUnitTest --no-daemon --stacktrace
+
       # #1402 -- the XR_DXR_android_surface_binding REFERENCE app.
       #
       # cube_handle_vk_android is what the extension spec points adopters at and
@@ -562,6 +590,17 @@ jobs:
           vcode=$(printf '%s\n' "$badging" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -1)
           vname=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
           echo "APK stamps: versionCode='${vcode}' versionName='${vname}'"
+
+          # ---- not debuggable (RuntimeStatusProvider) ------------------------
+          # BuildConfig.DEBUG follows the build type's debuggable flag. A
+          # debug runtime's status provider accepts ANY signer of the DXR
+          # Dashboard package; that relaxation must never reach a released
+          # APK. Proven from the artifact, like the stamps above.
+          if printf '%s\n' "$badging" | grep -q "^application-debuggable"; then
+            echo "::error::the release runtime APK is debuggable, so BuildConfig.DEBUG would be true and RuntimeStatusProvider would trust a debug-signed DXR Dashboard. Do not ship it."
+            exit 1
+          fi
+          echo "  ok: release APK is not debuggable (status provider pins the dashboard's release key)"
 
           if [ -z "$vcode" ]; then
             echo "::error::APK has an EMPTY versionCode. Android cannot compare versions, so no installed unit can upgrade in place. This is #1226 -- do not ship it."

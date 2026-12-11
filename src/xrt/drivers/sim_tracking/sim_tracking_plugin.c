@@ -4,7 +4,7 @@
  * @file
  * @brief  sim_tracking — the in-tree reference viewer-tracking provider (ADR-054 §4.1, N6 Part 2).
  *
- * Implements `xrt/xrt_tracking_plugin.h`, with two sources (`SOURCE`):
+ * Implements `xrt/xrt_tracking_plugin.h`, with three sources (`SOURCE`):
  *  - `script` (default): a scripted viewer (`SCRIPT=sweep|offset`) — the
  *    hardware-free source CI uses to prove that `xrLocateViews` follows a
  *    provider on a display that does not track (sim_display, EXTERNAL_OK).
@@ -13,7 +13,12 @@
  *    sim_tracking_webcam.h). Display-space eye samples plus the camera-space
  *    block (camera key, per-eye direction + distance). Needs a face estimator
  *    built in (`-DXRT_SIM_WEBCAM_ESTIMATOR=onnx`); the default build's probe
- *    declines.
+ *    declines;
+ *  - `rig`: a test rig that KNOWS where the viewer is (a camera on a robot
+ *    arm, a stage or a tripod) sends its pose over loopback UDP
+ *    (sim_tracking_rig.h). The reference "known position" source: it drives
+ *    the views and is the ground truth a tracking-accuracy score is measured
+ *    against, for any display.
  * Both camera sources report display eyes through the camera's pose as the
  * RUNTIME answers it (`host->get_camera_pose`: display-declared >
  * user-calibration > placement-hint > default-prior, spec §6) — R * cam + T,
@@ -21,7 +26,7 @@
  * own any more; the legacy `CAMERA_POSE_<n>` settings (and, for the webcam,
  * an explicit `WEBCAM_OFFSET_MM`) are read only as one-release fallbacks.
  *
- * **Opt-in.** `probe()` declines unless the `ENABLE` setting is 1 — being
+ * **Opt-in.** `ENABLE` = 1 serves every screen with no per-screen value (ADR-066 Part B) — being
  * registered is not enough (a scripted head sweeping the views with nothing
  * driving it is not something a user should ever get by accident). Settings
  * come ONLY through the host iface (ADR-054 decision 7): `displayxr-cli
@@ -44,6 +49,7 @@
 #include "os/os_time.h"
 #include "util/u_logging.h"
 
+#include "sim_tracking_rig.h"
 #include "sim_tracking_script.h"
 #include "sim_tracking_webcam.h"
 #include "../sim_common/sim_license.h" // the scripted licence state (ADR-054 N5)
@@ -63,11 +69,12 @@
 
 static const struct xrt_component_setting_desc g_descs[] = {
     {"ENABLE", XRT_COMPONENT_SETTING_TYPE_BOOL, "0",
-     "probe() declines unless 1: being registered is not enough (a scripted viewer would drive the views of "
-     "every display that accepts an external viewer)"},
-    {"SOURCE", XRT_COMPONENT_SETTING_TYPE_ENUM, "script",
-     "script (a scripted viewer; see SCRIPT, CAMERA) | webcam (the webcam eye tracker; needs a face estimator "
-     "built in, -DXRT_SIM_WEBCAM_ESTIMATOR=onnx; see WEBCAM_*)"},
+     "1: serve every screen that has no per-screen viewer-tracking value (the legacy opt-in; a screen set to "
+     "3d / always is served without it, ADR-066 Part B)"},
+    {"SOURCE", XRT_COMPONENT_SETTING_TYPE_ENUM, "",
+     "unset = script under ENABLE 1, else webcam | script (a scripted test viewer; see SCRIPT, CAMERA) | webcam "
+     "(the webcam eye tracker; needs a face estimator built in, -DXRT_SIM_WEBCAM_ESTIMATOR=onnx; see WEBCAM_*) | "
+     "rig (a test rig that knows where the viewer is sends it over loopback UDP; see RIG_*)"},
     {"SCRIPT", XRT_COMPONENT_SETTING_TYPE_ENUM, "sweep",
      "sweep (the head sweeps left-right, AMPLITUDE_M over PERIOD_MS) | offset (holds still at nominal + "
      "OFFSET_*_M)"},
@@ -102,6 +109,11 @@ static const struct xrt_component_setting_desc g_descs[] = {
      "DEPRECATED (SOURCE=webcam): when set, the legacy bezel-offset model (camera at the panel's top-centre + "
      "\"x,y,z\" mm) replaces the runtime's default prior; a calibration or placement hint still wins"},
     {"WEBCAM_MIRROR", XRT_COMPONENT_SETTING_TYPE_BOOL, "0", "SOURCE=webcam: the source delivers a mirrored image"},
+    {"RIG_PORT", XRT_COMPONENT_SETTING_TYPE_INT, "6790",
+     "SOURCE=rig: loopback UDP port (127.0.0.1 only) for 'DXRRIG1 <seq> <0|1> lx ly lz rx ry rz [t_ns]' "
+     "datagrams, display space, metres"},
+    {"RIG_TIMEOUT_MS", XRT_COMPONENT_SETTING_TYPE_INT, "250",
+     "SOURCE=rig: a pose older than this is reported as tracking lost (the views hold the last pose)"},
     SIM_LICENSE_SETTING_DESCS, // LICENSE_SIM + LICENSE_KEY (a `secret`): the scripted licence state (ADR-054 N5)
 };
 
@@ -164,21 +176,50 @@ webcam_get(void *ctx, const char *key, char *buf, size_t cap)
 
 static const struct sim_webcam_settings g_webcam_settings = {webcam_get, NULL};
 
-//! SOURCE=webcam? (anything else, unset included, is the script)
+//! Is SOURCE set explicitly (to anything)?
+static bool
+source_named(void)
+{
+	char v[16];
+	return setting("SOURCE", v, sizeof(v));
+}
+
+/*!
+ * The source this provider runs (ADR-066 Part B). SOURCE when it is set.
+ * Unset: the scripted viewer under the legacy ENABLE=1 opt-in (what it always
+ * was), else the webcam: a screen whose viewer-tracking setting asks for this
+ * provider wants a real camera, never a scripted head sweeping the views.
+ */
 static bool
 source_is_webcam(void)
 {
 	char v[16];
 	if (!setting("SOURCE", v, sizeof(v))) {
-		return false;
+		return !setting_on("ENABLE");
 	}
 	if (strcmp(v, "webcam") == 0) {
 		return true;
 	}
-	if (strcmp(v, "script") != 0) {
-		U_LOG_W("sim-tracking: SOURCE='%s' is not script|webcam - using script.", v);
+	if (strcmp(v, "script") != 0 && strcmp(v, "rig") != 0) {
+		U_LOG_W("sim-tracking: SOURCE='%s' is not script|webcam|rig - using script.", v);
 	}
 	return false;
+}
+
+//! SOURCE=rig? Only ever by name: a rig is a test setup someone started on purpose.
+static bool
+source_is_rig(void)
+{
+	char v[16];
+	return setting("SOURCE", v, sizeof(v)) && strcmp(v, "rig") == 0;
+}
+
+//! RIG_PORT, clamped to a usable port.
+static uint16_t
+rig_port(void)
+{
+	const int64_t p = setting_ms("RIG_PORT", SIM_TRACKING_RIG_DEFAULT_PORT);
+	return (p >= 1 && p <= 65535) ? (uint16_t)p : (uint16_t)SIM_TRACKING_RIG_DEFAULT_PORT;
 }
 
 //! The scripted licence (ADR-054 N5; ../sim_common/sim_license.h), loaded at negotiate.
@@ -225,6 +266,7 @@ struct sim_tracking
 	bool oth_ready;
 	bool running;
 	struct sim_tracking_webcam *webcam; //!< SOURCE=webcam while started
+	struct sim_tracking_rig *rig;       //!< SOURCE=rig while started
 	const struct xrt_tracking_sink *sink;
 	struct sim_tracking_script script;
 	int64_t interval_ns;
@@ -431,18 +473,53 @@ run(void *ptr)
 	return NULL;
 }
 
+/*!
+ * ADR-066 Part B: could this provider serve, and why not. Enumerates, never
+ * opens a camera. The scripted source is a test source: available whenever
+ * it is the selected one (SOURCE=script, or the legacy ENABLE=1 with SOURCE
+ * unset). ENABLE is this provider's own opt-in: SERVE_BY_DEFAULT, i.e. every
+ * screen with no per-screen viewer-tracking value.
+ */
+static xrt_result_t
+sim_tracking_get_availability(struct xrt_tracking_availability *out)
+{
+	if (out == NULL ||
+	    out->struct_size < offsetof(struct xrt_tracking_availability, detail) + sizeof(out->detail)) {
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	const bool enable = setting_on("ENABLE");
+	out->flags = enable ? XRT_TRACKING_AVAILABILITY_SERVE_BY_DEFAULT : 0u;
+	if (source_is_webcam()) {
+		// Quiet unless the webcam was asked for (SOURCE=webcam, or the opt-in is on).
+		(void)sim_tracking_webcam_availability(&g_webcam_settings, !source_named() && !enable, out);
+		return XRT_SUCCESS;
+	}
+	out->available = 1;
+	out->reason = XRT_TRACKING_UNAVAILABLE_NONE;
+	if (source_is_rig()) {
+		snprintf(out->detail, sizeof(out->detail), "test rig on udp 127.0.0.1:%u (test source)",
+		         (unsigned)rig_port());
+		return XRT_SUCCESS;
+	}
+	snprintf(out->detail, sizeof(out->detail), "scripted viewer (test source, no camera)");
+	return XRT_SUCCESS;
+}
+
 static xrt_result_t
 sim_tracking_probe(struct xrt_tracking_plugin_instance **out_inst)
 {
 	*out_inst = (struct xrt_tracking_plugin_instance *)&g_st;
-	if (!setting_on("ENABLE")) {
-		U_LOG_I(
-		    "sim-tracking: declining — 'displayxr-cli tracking set sim-tracking ENABLE 1' (or "
-		    "DXR_TRACKING_SIM_TRACKING_ENABLE=1 in the hosting process) enables the scripted viewer.");
+	// The availability slot contract: probe says yes whenever the provider is
+	// AVAILABLE; ENABLE only decides whether it serves screens that have no
+	// per-screen viewer-tracking value (SERVE_BY_DEFAULT). Probe must still
+	// never say yes without a usable source.
+	struct xrt_tracking_availability a;
+	memset(&a, 0, sizeof(a));
+	a.struct_size = (uint32_t)sizeof(a);
+	(void)sim_tracking_get_availability(&a);
+	if (a.available == 0) {
+		U_LOG_I("sim-tracking: declining - %s", a.detail);
 		return XRT_ERROR_PROBER_NOT_SUPPORTED;
-	}
-	if (source_is_webcam() && !sim_tracking_webcam_probe(&g_webcam_settings)) {
-		return XRT_ERROR_PROBER_NOT_SUPPORTED; // probe must not say yes without a usable source
 	}
 	return XRT_SUCCESS;
 }
@@ -456,6 +533,12 @@ sim_tracking_describe(struct xrt_tracking_plugin_instance *inst, struct xrt_trac
 	}
 	if (source_is_webcam()) {
 		sim_tracking_webcam_describe(&g_webcam_settings, out);
+		return XRT_SUCCESS;
+	}
+	if (source_is_rig()) {
+		out->tracks = XRT_TRACKING_TRACKS_EYE_PAIR | XRT_TRACKING_TRACKS_HEAD_POSE;
+		out->typical_latency_ns = 0;
+		snprintf(out->source, sizeof(out->source), "test rig (udp 127.0.0.1:%u)", (unsigned)rig_port());
 		return XRT_SUCCESS;
 	}
 	out->tracks = XRT_TRACKING_TRACKS_EYE_PAIR | XRT_TRACKING_TRACKS_HEAD_POSE;
@@ -562,6 +645,24 @@ sim_tracking_start(struct xrt_tracking_plugin_instance *inst, const struct xrt_t
 		return XRT_SUCCESS;
 	}
 
+	if (source_is_rig()) {
+		const int64_t timeout_ns = setting_ms("RIG_TIMEOUT_MS", 250) * 1000000LL;
+		const float at[3] = {sc->nominal[0] + sc->offset[0], sc->nominal[1] + sc->offset[1],
+		                     sc->nominal[2] + sc->offset[2]};
+		const uint16_t port = rig_port();
+		st->rig = sim_tracking_rig_start(port, st->interval_ns, timeout_ns, at, sc->ipd_m, sink);
+		if (st->rig == NULL) {
+			st->sink = NULL;
+			return XRT_ERROR_PROBER_NOT_SUPPORTED; // the receiver WARNed why
+		}
+		st->running = true;
+		U_LOG_W(
+		    "sim-tracking: started — RIG viewer on udp 127.0.0.1:%u (not tracking until the rig sends; a pose "
+		    "older than %lld ms is tracking lost).",
+		    (unsigned)port, (long long)(timeout_ns / 1000000));
+		return XRT_SUCCESS;
+	}
+
 	load_camera(st, display_height_m);
 
 	// One sample synchronously, so the first locate after start() has data.
@@ -603,6 +704,12 @@ sim_tracking_stop(struct xrt_tracking_plugin_instance *inst)
 		st->sink = NULL;
 		return;
 	}
+	if (st->rig != NULL) {
+		sim_tracking_rig_stop(&st->rig); // returns after the last push; closes the socket
+		st->running = false;
+		st->sink = NULL;
+		return;
+	}
 	os_thread_helper_stop_and_wait(&st->oth);
 	// A stopped helper cannot be restarted: re-init it for the next start().
 	os_thread_helper_destroy(&st->oth);
@@ -618,6 +725,9 @@ sim_tracking_get_status(struct xrt_tracking_plugin_instance *inst)
 	if (st != NULL && st->running && st->webcam != NULL) {
 		return sim_tracking_webcam_status(st->webcam);
 	}
+	if (st != NULL && st->running && st->rig != NULL) {
+		return sim_tracking_rig_status(st->rig);
+	}
 	return (st != NULL && st->running) ? XRT_TRACKING_PROVIDER_STATUS_RUNNING
 	                                   : XRT_TRACKING_PROVIDER_STATUS_STOPPED;
 }
@@ -632,7 +742,7 @@ static struct xrt_tracking_plugin_iface g_iface = {
     .struct_size = sizeof(struct xrt_tracking_plugin_iface),
     .reserved_0 = 0,
     .id = SIM_TRACKING_ID,
-    .display_name = "DisplayXR Sim Tracking",
+    .display_name = "DXR Sim Tracking",
     .vendor = "DisplayXR",
     .version = NULL,
     .probe = sim_tracking_probe,
@@ -644,6 +754,7 @@ static struct xrt_tracking_plugin_iface g_iface = {
     .describe_settings = describe_settings,
     .get_license_state = get_license_state,
     .activate = activate,
+    .get_availability = sim_tracking_get_availability,
 };
 
 XRT_TRACKING_PLUGIN_EXPORT xrt_result_t

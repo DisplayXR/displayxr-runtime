@@ -20,10 +20,12 @@
  *     u_stereo_rectify_build_map: for each OUTPUT pixel, the RAW source
  *     position (float). A float map is what a GPU backend uploads (RG32F
  *     texture sampled bilinearly in a compute/fragment pass).
- *  3. **CPU backend** — @ref u_stereo_rectify_lut: the maps packed as
- *     fixed-point bilinear taps over the whole side-by-side image, applied per
- *     plane (GRAY8 = 1 channel, NV12 = a full-res Y LUT + a half-res 2-channel
- *     UV LUT, BGRA8 = 4 channels).
+ *  3. **CPU backend** — @ref u_stereo_rectify_lut: the maps over the whole
+ *     side-by-side image, applied per plane (GRAY8 = 1 channel, NV12 = a
+ *     full-res Y LUT + a half-res 2-channel UV LUT, BGRA8 = 4 channels) as an
+ *     8-bit-fraction bilinear sample, either from per-pixel fixed-point taps
+ *     or (the default on arm64) from a coarse grid of exact positions
+ *     interpolated per row, with NEON kernels.
  *
  * Conventions: pixel centres at integer coordinates (OpenCV), intrinsics fx
  * fy cx cy with zero skew, distortion coefficients in OpenCV order
@@ -192,22 +194,101 @@ struct u_stereo_rectify_tap
 	uint8_t wx, wy; //!< fraction * 256, 0..255 (the 256 case folds into the next tap)
 };
 
+/*!
+ * Grid request for @ref u_stereo_rectify_lut_init_ex: pick the step per plane
+ * by measurement, the coarsest of 16 and 8 whose interpolated source position
+ * stays within @ref U_STEREO_RECTIFY_GRID_MAX_ERR_PX of the exact map on every
+ * output sample (and the per-pixel taps if neither does).
+ */
+#define U_STEREO_RECTIFY_GRID_AUTO 1
+
+//! The accuracy budget of the automatic grid step, in source samples.
+#define U_STEREO_RECTIFY_GRID_MAX_ERR_PX 0.05
+
 struct u_stereo_rectify_lut
 {
 	uint32_t width;  //!< SBS width of this plane (samples)
 	uint32_t height; //!< rows of this plane
 	uint32_t sub;    //!< 1 = full-res, 2 = NV12 chroma
 	uint32_t valid;  //!< taps that sample inside the raw image
+	//! Per-pixel taps (width x height); NULL when the coarse grid is used.
 	struct u_stereo_rectify_tap *taps;
+
+	/*!
+	 * Coarse-grid map (the default): the exact source position is kept only
+	 * at every @ref grid -th output sample in x and y, as 16.16 fixed point,
+	 * and the remap interpolates it per pixel (bilinear in the grid, then the
+	 * usual bilinear sample of the source). 0 = per-pixel taps.
+	 */
+	uint32_t grid;
+	uint32_t grid_shift; //!< log2(grid)
+	uint32_t gw, gh;     //!< grid nodes per eye in x / y
+	//! [eye][gh][gw] x then y, 16.16 source position in this eye's half.
+	int32_t *gxy;
+	/*!
+	 * [row][eye] the fast run [k0, k1): the grid spans whose samples are all
+	 * valid and all sample strictly inside the eye (no clamp needed), which
+	 * the fast kernels take. Other spans go sample by sample.
+	 */
+	uint16_t *span;
+	//! [row][SBS sample] one bit: the exact map is inside the raw image (else
+	//! the output is black, exactly as the taps make it).
+	uint8_t *valid_bits;
+	//! Largest |grid position - exact map| over the valid samples, measured
+	//! when the grid was built (source samples of this plane).
+	double grid_max_err;
+	//! Use the NEON kernels of the grid path (arm64 only; false = scalar).
+	bool neon;
 };
 
 /*!
  * Build the SBS LUT for one plane: the left eye fills x < width/2, the right
  * eye x >= width/2 (sampling its own half of the source).
+ *
+ * The representation follows two debug options, read once:
+ * `DXR_STEREO_RECTIFY_GRID` (unset = the build's default: the coarse grid on
+ * arm64, where the NEON kernels exist, the per-pixel taps elsewhere, where the
+ * scalar grid kernel is slower than the taps; 0 = the per-pixel tap LUT, the
+ * pre-grid path; 1 = the coarse grid with its step picked by measurement, see
+ * @ref U_STEREO_RECTIFY_GRID_AUTO; 8, 16 or 32 = that step) and
+ * `DXR_STEREO_RECTIFY_NEON` (default on: the NEON kernels on arm64; 0 = the
+ * scalar grid kernels, for A/B).
  * @return false on allocation failure or an extent the tap format cannot hold.
  */
 bool
 u_stereo_rectify_lut_init(struct u_stereo_rectify_lut *lut, const struct u_stereo_rectify_result *r, uint32_t sub);
+
+/*!
+ * @ref u_stereo_rectify_lut_init with an explicit representation: @p grid 0 =
+ * per-pixel taps, @ref U_STEREO_RECTIFY_GRID_AUTO, or a step of 8, 16 or 32;
+ * @p neon = use the NEON kernels where the build has them. When the grid
+ * cannot be built (or, for AUTO, no step meets the accuracy budget) the LUT
+ * falls back to the per-pixel taps.
+ */
+bool
+u_stereo_rectify_lut_init_ex(
+    struct u_stereo_rectify_lut *lut, const struct u_stereo_rectify_result *r, uint32_t sub, uint32_t grid, bool neon);
+
+/*!
+ * The active remap path, for logs: "lut" (per-pixel taps) or "gridN", then
+ * "/neon" or "/scalar" (e.g. "grid16/neon").
+ */
+const char *
+u_stereo_rectify_lut_path(const struct u_stereo_rectify_lut *lut);
+
+/*!
+ * The source position the grid path samples for output sample (@p x, @p y)
+ * of the SBS plane, before the border clamp (eye-local, in this plane's
+ * samples). For measuring the grid's interpolation error against the exact
+ * map; false when the LUT has no grid or the sample is outside the plane.
+ */
+bool
+u_stereo_rectify_lut_grid_position(
+    const struct u_stereo_rectify_lut *lut, uint32_t x, uint32_t y, double *out_x, double *out_y);
+
+//! True when this build has the NEON kernels (arm64).
+bool
+u_stereo_rectify_have_neon(void);
 
 void
 u_stereo_rectify_lut_fini(struct u_stereo_rectify_lut *lut);

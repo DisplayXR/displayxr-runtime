@@ -23,6 +23,7 @@
 #include "util/u_misc.h"
 #include "util/u_file.h"
 #include "util/u_debug.h"
+#include "util/u_client_failure_log.h"
 #include "util/u_git_tag.h"
 #include "util/u_system_helpers.h"
 
@@ -36,6 +37,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if !defined(XRT_OS_WINDOWS)
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -59,11 +61,80 @@
 #include "android/android_globals.h"
 #endif // XRT_OS_ANDROID
 
+/*
+ * The service's version when the last ipc_client_connection_init() on this
+ * process was refused by the git-tag gate; empty otherwise. Read by
+ * diagnostics (displayxr-cli) so they can name both versions instead of
+ * reporting "no service reachable" while one is running.
+ */
+static char g_skew_service_git_tag[IPC_VERSION_NAME_LEN];
+
+/*
+ * Why the last ipc_client_connection_init() on this process failed, as a
+ * stable token ("" = it succeeded, or none ran). Read by diagnostics
+ * (displayxr-cli status' `source_reason`) and the pre-connect failure log.
+ */
+static char g_last_failure[24];
+
+static void
+ipc_client_note_failure(const char *token)
+{
+	snprintf(g_last_failure, sizeof(g_last_failure), "%s", token != NULL ? token : "");
+	if (token == NULL || token[0] == '\0') {
+		u_client_failure_clear_cause();
+		return;
+	}
+	// The same token is this thread's cause for the pre-connect failure log
+	// line xrCreateInstance writes if the instance then fails.
+	char text[160];
+	if (strcmp(token, "tag_mismatch") == 0 && g_skew_service_git_tag[0] != '\0') {
+		(void)snprintf(text, sizeof(text), "client %s refused by service %s (versions must match)", u_git_tag,
+		               g_skew_service_git_tag);
+	} else {
+		(void)snprintf(text, sizeof(text), "could not connect to displayxr-service (%s)", token);
+	}
+	u_client_failure_set_cause(token, text);
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(ipc_ignore_version, "IPC_IGNORE_VERSION", false)
 
-#ifdef XRT_OS_LINUX_DESKTOP
+#if defined(XRT_OS_LINUX_DESKTOP) || defined(XRT_OS_WINDOWS)
+#define IPC_HANDSHAKE_BOUNDED 1
 #include "os/os_time.h"
 #include "util/u_time.h"
+
+static volatile bool g_handshake_timed_out = false;
+#endif
+
+#ifdef XRT_OS_WINDOWS
+/*
+ * browser#205: Windows bounds the handshake of EVERY client by default. Linux
+ * leaves app clients unbounded because systemd's watchdog restarts a wedged
+ * service (#2515); Windows has no such supervisor, so a service that accepted
+ * the pipe and then never answered blocked xrCreateInstance in ReadFile
+ * forever. The value matches the Linux CLI's bound. Set through
+ * ipc_client_connection_set_handshake_timeout_ms (the CLI), else
+ * DXR_IPC_HANDSHAKE_TIMEOUT_MS; 0 = block forever (the pre-#205 behaviour).
+ */
+#define IPC_HANDSHAKE_TIMEOUT_DEFAULT_MS 5000
+#define IPC_HANDSHAKE_TIMEOUT_UNSET UINT32_MAX
+DEBUG_GET_ONCE_NUM_OPTION(ipc_handshake_timeout_ms, "DXR_IPC_HANDSHAKE_TIMEOUT_MS", IPC_HANDSHAKE_TIMEOUT_DEFAULT_MS)
+static volatile uint32_t g_handshake_timeout_ms = IPC_HANDSHAKE_TIMEOUT_UNSET;
+
+static uint32_t
+ipc_client_handshake_timeout_ms(void)
+{
+	const uint32_t set_ms = g_handshake_timeout_ms;
+	if (set_ms != IPC_HANDSHAKE_TIMEOUT_UNSET) {
+		return set_ms;
+	}
+	// A Windows long is 32-bit, so a positive value always fits below UNSET.
+	const long env_ms = debug_get_num_option_ipc_handshake_timeout_ms();
+	return env_ms > 0 ? (uint32_t)env_ms : 0;
+}
+#endif
+
+#ifdef XRT_OS_LINUX_DESKTOP
 #include <sys/time.h> // struct timeval (SO_RCVTIMEO / SO_SNDTIMEO)
 
 /*
@@ -71,7 +142,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(ipc_ignore_version, "IPC_IGNORE_VERSION", false)
  * handshake_timeout_ms). 0 = block forever, the default for every client.
  */
 static volatile uint32_t g_handshake_timeout_ms = 0;
-static volatile bool g_handshake_timed_out = false;
+
+static uint32_t
+ipc_client_handshake_timeout_ms(void)
+{
+	return g_handshake_timeout_ms;
+}
 
 //! Apply (ms > 0) or clear (ms == 0) the per-call send/receive timeouts on @p fd.
 static void
@@ -538,6 +614,11 @@ ipc_client_take_adopted_handle(void)
  * report false and the caller keeps its pre-#1058 behavior. False negatives
  * only cost us the retry window; there are no false positives that matter.
  */
+//! The error of the last failed pipe open (for ipc_client_connection_last_failure).
+static DWORD g_open_err = 0;
+//! The last connect went on to auto-launch the service.
+static bool g_launch_attempted = false;
+
 static bool
 ipc_service_instance_alive(void)
 {
@@ -612,12 +693,14 @@ ipc_open_pipe_busy_retry(struct ipc_connection *ipc_c, const char *pipe_name)
 
 		if (err != ERROR_PIPE_BUSY) {
 			// Server-down or a genuine error: hand back with the error intact.
+			g_open_err = err;
 			SetLastError(err);
 			return INVALID_HANDLE_VALUE;
 		}
 
 		if (waited_ms >= IPC_CONNECT_BUSY_TOTAL_MS) {
 			IPC_ERROR(ipc_c, "Pipe %s still busy after %u ms, giving up", pipe_name, waited_ms);
+			g_open_err = ERROR_PIPE_BUSY;
 			SetLastError(ERROR_PIPE_BUSY);
 			return INVALID_HANDLE_VALUE;
 		}
@@ -700,6 +783,7 @@ ipc_connect_pipe(struct ipc_connection *ipc_c, const char *pipe_name)
 		SetLastError(err);
 		return INVALID_HANDLE_VALUE; // #1966: this process never starts the service
 	}
+	g_launch_attempted = true;
 	IPC_INFO(ipc_c, "Trying to launch " XRT_SERVICE_EXECUTABLE "...");
 	HMODULE hmod;
 	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -876,8 +960,21 @@ ipc_client_socket_connect(struct ipc_connection *ipc_c)
 		return true;
 	}
 
+	g_open_err = 0;
+	g_launch_attempted = false;
 	HANDLE pipe_inst = ipc_connect_pipe(ipc_c, IPC_WINDOWS_PIPE_NAME);
 	if (pipe_inst == INVALID_HANDLE_VALUE) {
+		if (g_launch_attempted) {
+			ipc_client_note_failure("launch_failed");
+		} else if (g_open_err == ERROR_FILE_NOT_FOUND) {
+			ipc_client_note_failure(ipc_service_instance_alive() ? "pipe_not_found" : "not_running");
+		} else if (g_open_err == ERROR_ACCESS_DENIED) {
+			ipc_client_note_failure("access_denied");
+		} else if (g_open_err == ERROR_PIPE_BUSY) {
+			ipc_client_note_failure("busy");
+		} else {
+			ipc_client_note_failure("ipc_error");
+		}
 		return false;
 	}
 	if (!ipc_client_set_pipe_message_mode(ipc_c, pipe_inst)) {
@@ -951,7 +1048,15 @@ ipc_client_posix_dial(struct ipc_connection *ipc_c)
 
 	ret = connect(socket, (struct sockaddr *)&addr, sizeof(addr));
 	if (ret < 0) {
-		IPC_ERROR(ipc_c, "Failed to connect to socket %s: %s!", sock_file, strerror(errno));
+		const int err = errno;
+		IPC_ERROR(ipc_c, "Failed to connect to socket %s: %s!", sock_file, strerror(err));
+		if (err == ENOENT || err == ECONNREFUSED) {
+			ipc_client_note_failure("not_running");
+		} else if (err == EACCES || err == EPERM) {
+			ipc_client_note_failure("access_denied");
+		} else if (err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT || err == EINPROGRESS) {
+			ipc_client_note_failure("timeout");
+		}
 		close(socket);
 		return -1;
 	}
@@ -1080,6 +1185,8 @@ ipc_client_check_git_tag(struct ipc_connection *ipc_c)
 
 	IPC_ERROR(ipc_c, "DisplayXR client library version %s does not match service version %s", u_git_tag,
 	          ipc_c->ism->u_git_tag);
+	snprintf(g_skew_service_git_tag, sizeof(g_skew_service_git_tag), "%.*s", (int)(IPC_VERSION_NAME_LEN - 1),
+	         ipc_c->ism->u_git_tag);
 
 	if (!debug_get_bool_option_ipc_ignore_version()) {
 		IPC_ERROR(ipc_c, "Set IPC_IGNORE_VERSION=1 to ignore this version conflict");
@@ -1207,7 +1314,10 @@ ipc_client_connection_disable_service_launch(void)
 void
 ipc_client_connection_set_handshake_timeout_ms(uint32_t timeout_ms)
 {
-#ifdef XRT_OS_LINUX_DESKTOP
+#if defined(XRT_OS_WINDOWS)
+	// UINT32_MAX is the "never set" sentinel; clamp so a setter never resets.
+	g_handshake_timeout_ms = timeout_ms == IPC_HANDSHAKE_TIMEOUT_UNSET ? timeout_ms - 1 : timeout_ms;
+#elif defined(XRT_OS_LINUX_DESKTOP)
 	g_handshake_timeout_ms = timeout_ms;
 #else
 	(void)timeout_ms;
@@ -1217,8 +1327,30 @@ ipc_client_connection_set_handshake_timeout_ms(uint32_t timeout_ms)
 bool
 ipc_client_connection_handshake_timed_out(void)
 {
-#ifdef XRT_OS_LINUX_DESKTOP
+#ifdef IPC_HANDSHAKE_BOUNDED
 	return g_handshake_timed_out;
+#else
+	return false;
+#endif
+}
+
+const char *
+ipc_client_connection_skew_service_version(void)
+{
+	return g_skew_service_git_tag[0] != '\0' ? g_skew_service_git_tag : NULL;
+}
+
+const char *
+ipc_client_connection_last_failure(void)
+{
+	return g_last_failure[0] != '\0' ? g_last_failure : NULL;
+}
+
+bool
+ipc_client_connection_service_instance_alive(void)
+{
+#ifdef XRT_OS_WINDOWS
+	return ipc_service_instance_alive();
 #else
 	return false;
 #endif
@@ -1231,13 +1363,17 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 {
 	xrt_result_t xret;
 
+	g_skew_service_git_tag[0] = '\0';
+	g_last_failure[0] = '\0';
+	u_client_failure_clear_cause();
+
 	U_ZERO(ipc_c);
 	ipc_c->imc.ipc_handle = XRT_IPC_HANDLE_INVALID;
 	ipc_c->imc.log_level = log_level;
 	ipc_c->ism_handle = XRT_SHMEM_HANDLE_INVALID;
 
-#ifdef XRT_OS_LINUX_DESKTOP
-	const uint32_t hs_timeout_ms = g_handshake_timeout_ms;
+#ifdef IPC_HANDSHAKE_BOUNDED
+	const uint32_t hs_timeout_ms = ipc_client_handshake_timeout_ms();
 	const uint64_t hs_start_ns = os_monotonic_get_ns();
 	g_handshake_timed_out = false;
 #endif
@@ -1269,9 +1405,20 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 		          "\"build-dir/src/xrt/targets/service/displayxr-service\"\n"
 		          "#\n"
 		          "###");
+		if (g_last_failure[0] == '\0') {
+			ipc_client_note_failure("ipc_error"); // the dial said nothing more specific
+		}
 		os_mutex_destroy(&ipc_c->mutex);
 		return XRT_ERROR_IPC_FAILURE;
 	}
+
+#ifdef XRT_OS_WINDOWS
+	// browser#205: bound every handshake read (the pipe-open and service-launch
+	// waits above have deadlines of their own). Writes need no bound: the
+	// service's pipe buffer (IPC_BUF_SIZE) holds each small request whether or
+	// not anyone reads it, and the next write only follows a reply.
+	ipc_c->imc.read_timeout_ms = hs_timeout_ms;
+#endif
 
 	// browser#103 RC-1: MUST precede ipc_client_setup_shm — that is the call
 	// that transfers the first handle, and a declaration afterwards is too late
@@ -1299,12 +1446,15 @@ ipc_client_connection_init(struct ipc_connection *ipc_c,
 		goto err_fini; // Already logged.
 	}
 
+	// #2515 / browser#205: the bound covers the handshake only; later calls (a
+	// consent prompt, a long-poll) may legitimately wait longer.
 #ifdef XRT_OS_LINUX_DESKTOP
-	// #2515: the bound covers the handshake only; later calls (a consent
-	// prompt, a long-poll) may legitimately wait longer.
 	if (hs_timeout_ms > 0) {
 		ipc_client_set_socket_timeouts(ipc_c->imc.ipc_handle, 0);
 	}
+#endif
+#ifdef XRT_OS_WINDOWS
+	ipc_c->imc.read_timeout_ms = 0;
 #endif
 
 	return XRT_SUCCESS;
@@ -1316,6 +1466,33 @@ err_fini:
 	if (hs_timeout_ms > 0 &&
 	    os_monotonic_get_ns() - hs_start_ns >= (uint64_t)hs_timeout_ms * U_TIME_1MS_IN_NS * 9u / 10u) {
 		g_handshake_timed_out = true;
+	}
+#endif
+#ifdef XRT_OS_WINDOWS
+	// Exact on Windows: the channel says whether a read gave up on the bound.
+	if (ipc_c->imc.read_timed_out) {
+		g_handshake_timed_out = true;
+	}
+#endif
+	if (xret == XRT_ERROR_IPC_VERSION_SKEW) {
+		ipc_client_note_failure("tag_mismatch");
+	} else if (xret == XRT_ERROR_CLIENT_LIMIT_REACHED || xret == XRT_ERROR_NOT_AUTHORIZED) {
+		ipc_client_note_failure("refused");
+	} else {
+		ipc_client_note_failure("ipc_error");
+	}
+#ifdef IPC_HANDSHAKE_BOUNDED
+	if (g_handshake_timed_out) {
+		ipc_client_note_failure("timeout");
+		// At the connection's level: the service link's quiet retries stay quiet.
+		IPC_WARN(
+		    ipc_c,
+		    "displayxr-service accepted the connection but did not answer the IPC handshake within %u ms "
+		    "(%llu ms elapsed) - it is wedged; failing instead of waiting forever (browser#205, #2515). "
+		    "Restart displayxr-service. DXR_IPC_HANDSHAKE_TIMEOUT_MS changes the bound on Windows; 0 waits "
+		    "forever.",
+		    (unsigned)hs_timeout_ms,
+		    (unsigned long long)((os_monotonic_get_ns() - hs_start_ns) / U_TIME_1MS_IN_NS));
 	}
 #endif
 	ipc_client_connection_fini(ipc_c);

@@ -9,6 +9,8 @@
 #include "conv_camera_block.h"
 #include "conv_splat_focus.h"
 
+#include "util/u_logging.h"
+
 #include <cjson/cJSON.h>
 
 #include <math.h>
@@ -307,6 +309,88 @@ conv_camera_block_result_str(enum conv_camera_block_result r)
 	}
 }
 
+/*
+ *
+ * Where a SOG keeps its camera block, and which SOG versions this reader knows.
+ *
+ */
+
+/*!
+ * The `version` of a parsed meta.json is one this runtime reads: absent, or an
+ * integer 1..CONV_SOG_VERSION_MAX. Anything else (a newer format, or a version
+ * that is not an integer) is refused rather than guessed at: its `camera` keys
+ * may mean something else. *@p out_ver is the version read (0 = absent; -1 =
+ * not a number).
+ */
+static bool
+sog_version_known(const cJSON *meta, int *out_ver)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(meta, "version");
+	*out_ver = 0;
+	if (v == NULL) {
+		return true; // pre-versioned writers
+	}
+	if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble)) {
+		*out_ver = -1;
+		return false;
+	}
+	const double d = v->valuedouble;
+	*out_ver = d >= -1e6 && d <= 1e6 ? (int)d : -1;
+	return d == floor(d) && d >= 1.0 && d <= (double)CONV_SOG_VERSION_MAX;
+}
+
+/*!
+ * `extras.displayxr.camera` of a parsed meta.json (SOG v3's application-defined
+ * `extras`, namespaced so another producer's extras are never read as ours), or
+ * NULL when the path is absent. The value may be any JSON type: callers decide
+ * what a non-object means.
+ */
+static cJSON *
+sog_extras_camera(const cJSON *meta, cJSON **out_ns)
+{
+	if (out_ns != NULL) {
+		*out_ns = NULL;
+	}
+	const cJSON *ex = cJSON_GetObjectItemCaseSensitive(meta, "extras");
+	cJSON *ns = cJSON_IsObject(ex) ? cJSON_GetObjectItemCaseSensitive(ex, "displayxr") : NULL;
+	if (!cJSON_IsObject(ns)) {
+		return NULL;
+	}
+	if (out_ns != NULL) {
+		*out_ns = ns;
+	}
+	return cJSON_GetObjectItemCaseSensitive(ns, "camera");
+}
+
+/*!
+ * The `extras.displayxr` namespace's own `version` is one this runtime reads:
+ * absent or 1 (the gallery writes `{version: 1, camera, collision}`). A newer
+ * namespace may change what `camera` means, so it is not read.
+ */
+static bool
+sog_ns_version_known(const cJSON *ns, int *out_ver)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(ns, "version");
+	*out_ver = 0;
+	if (v == NULL) {
+		return true;
+	}
+	if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble)) {
+		*out_ver = -1;
+		return false;
+	}
+	const double d = v->valuedouble;
+	*out_ver = d >= -1e6 && d <= 1e6 ? (int)d : -1;
+	return d == floor(d) && d >= 1.0 && d <= (double)CONV_SOG_DXR_EXTRAS_VERSION_MAX;
+}
+
+static bool
+is_auto_block(const cJSON *b)
+{
+	const cJSON *src = cJSON_GetObjectItemCaseSensitive(b, "source");
+	return cJSON_IsObject(b) && cJSON_IsString(src) && strcmp(src->valuestring, "auto") == 0;
+}
+
 enum conv_camera_block_result
 conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **out, char *err, size_t err_size)
 {
@@ -317,22 +401,76 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 		seterr(err, err_size, "meta.json is not a JSON object");
 		return CONV_CAMERA_BLOCK_ERROR;
 	}
-	// EVERY `camera` key counts (a document may repeat one; readers disagree on
-	// which wins): if any is not an auto block, the file is the author's.
+	int ver = 0;
+	if (!sog_version_known(meta, &ver)) {
+		cJSON_Delete(meta);
+		if (err != NULL && err_size > 0) {
+			(void)snprintf(err, err_size, "unsupported SOG version %d (this runtime reads versions 1-%u)",
+			               ver, CONV_SOG_VERSION_MAX);
+		}
+		return CONV_CAMERA_BLOCK_ERROR;
+	}
+	// EVERY camera block counts, in both places (SOG v3 extras.displayxr.camera
+	// and the top-level key, which a document may even repeat; readers disagree
+	// on which wins): if any is not an auto block, the file is the author's.
 	enum conv_camera_block_result res = CONV_CAMERA_BLOCK_WRITTEN;
+	cJSON *ns = NULL;
+	cJSON *ex_cam = sog_extras_camera(meta, &ns);
+	if (ns != NULL && !sog_ns_version_known(ns, &ver)) {
+		cJSON_Delete(meta);
+		if (err != NULL && err_size > 0) {
+			(void)snprintf(err, err_size,
+			               "unsupported extras.displayxr version %d (this runtime reads versions 1-%u)",
+			               ver, CONV_SOG_DXR_EXTRAS_VERSION_MAX);
+		}
+		return CONV_CAMERA_BLOCK_ERROR;
+	}
+	if (ex_cam != NULL && !cJSON_IsObject(ex_cam)) {
+		// Not a camera block: every reader (this runtime's and the web SDK's) skips it
+		// and reads the top level, so the writer does too. Left in place, untouched.
+		U_LOG_W("[conv] SOG extras.displayxr.camera is not an object: ignored, the top-level block is written");
+		ex_cam = NULL;
+	}
+	if (ex_cam != NULL && !is_auto_block(ex_cam)) {
+		cJSON_Delete(meta);
+		return CONV_CAMERA_BLOCK_KEPT_AUTHORED;
+	}
 	const cJSON *old = NULL;
 	cJSON_ArrayForEach(old, meta)
 	{
 		if (old->string == NULL || strcmp(old->string, "camera") != 0) {
 			continue;
 		}
-		const cJSON *src = cJSON_GetObjectItemCaseSensitive(old, "source");
-		if (!(cJSON_IsObject(old) && cJSON_IsString(src) && strcmp(src->valuestring, "auto") == 0)) {
+		if (!is_auto_block(old)) {
 			// The author's block: never rewritten, whatever the new facts say.
 			cJSON_Delete(meta);
 			return CONV_CAMERA_BLOCK_KEPT_AUTHORED;
 		}
 		res = CONV_CAMERA_BLOCK_REPLACED_AUTO;
+	}
+	if (ex_cam != NULL) {
+		// An earlier auto block in extras: readers take it before the top level,
+		// so replace it THERE (any top-level auto block it shadows goes, stale).
+		(void)cJSON_ReplaceItemInObjectCaseSensitive(ns, "camera", cJSON_Duplicate(block, true));
+		while (cJSON_GetObjectItemCaseSensitive(meta, "camera") != NULL) {
+			cJSON_DeleteItemFromObjectCaseSensitive(meta, "camera");
+		}
+		char *t = cJSON_Print(meta);
+		cJSON_Delete(meta);
+		if (t == NULL) {
+			seterr(err, err_size, "out of memory");
+			return CONV_CAMERA_BLOCK_ERROR;
+		}
+		if (strlen(t) > CONV_SOG_META_MAX_BYTES) {
+			free(t);
+			if (err != NULL && err_size > 0) {
+				(void)snprintf(err, err_size, "meta.json would exceed %u bytes (viewers refuse it)",
+				               CONV_SOG_META_MAX_BYTES);
+			}
+			return CONV_CAMERA_BLOCK_ERROR;
+		}
+		*out = t;
+		return CONV_CAMERA_BLOCK_REPLACED_AUTO;
 	}
 	// Rebuild with `camera` right after `count`, every other key in order.
 	cJSON *nm = cJSON_CreateObject();
@@ -361,7 +499,10 @@ conv_camera_block_apply_meta(const char *meta_json, const cJSON *block, char **o
 	}
 	if (strlen(text) > CONV_SOG_META_MAX_BYTES) {
 		free(text);
-		seterr(err, err_size, "meta.json would exceed 65536 bytes (viewers refuse it)");
+		if (err != NULL && err_size > 0) {
+			(void)snprintf(err, err_size, "meta.json would exceed %u bytes (viewers refuse it)",
+			               CONV_SOG_META_MAX_BYTES);
+		}
 		return CONV_CAMERA_BLOCK_ERROR;
 	}
 	*out = text;
@@ -838,6 +979,67 @@ conv_splat_facts_scale_intrinsics(cJSON *facts, double sx, double sy)
 	scale_num(in, "height", sy, true);
 }
 
+bool
+conv_camera_block_scale_intrinsics(cJSON *block, double sx, double sy)
+{
+	if (!cJSON_IsObject(block) || !(sx > 0.0) || !(sy > 0.0) || (sx == 1.0 && sy == 1.0)) {
+		return false;
+	}
+	const cJSON *in = cJSON_GetObjectItemCaseSensitive(block, "intrinsics");
+	if (in == NULL) {
+		return false; // nothing to re-express: a viewer estimates them
+	}
+	bool ok = cJSON_IsObject(in);
+	const char *keys[6] = {"fx", "fy", "cx", "cy", "width", "height"};
+	for (int i = 0; ok && i < 6; i++) {
+		const cJSON *v = cJSON_GetObjectItemCaseSensitive(in, keys[i]);
+		ok = v == NULL || (cJSON_IsNumber(v) && isfinite(v->valuedouble));
+	}
+	if (!ok) {
+		U_LOG_W("[conv] authored camera block: malformed intrinsics, kept as authored (scale %.4g x %.4g)", sx,
+		        sy);
+		return false;
+	}
+	// The facts' own rule, so the two agree to the digit.
+	conv_splat_facts_scale_intrinsics(block, sx, sy);
+	return true;
+}
+
+bool
+conv_intrinsics_uncrop(cJSON *obj, double ox, double oy, uint32_t full_w, uint32_t full_h)
+{
+	cJSON *in = cJSON_GetObjectItemCaseSensitive(obj, "intrinsics");
+	if (!cJSON_IsObject(in) || full_w == 0 || full_h == 0 || !isfinite(ox) || !isfinite(oy)) {
+		return false;
+	}
+	const char *keys[4] = {"cx", "cy", "width", "height"};
+	cJSON *v[4];
+	for (int i = 0; i < 4; i++) {
+		v[i] = cJSON_GetObjectItemCaseSensitive(in, keys[i]);
+		if (v[i] != NULL && !(cJSON_IsNumber(v[i]) && isfinite(v[i]->valuedouble))) {
+			return false;
+		}
+	}
+	const bool same_size = (v[2] == NULL || (uint32_t)v[2]->valuedouble == full_w) &&
+	                       (v[3] == NULL || (uint32_t)v[3]->valuedouble == full_h);
+	if (ox == 0.0 && oy == 0.0 && same_size) {
+		return false;
+	}
+	if (v[0] != NULL) {
+		cJSON_SetNumberValue(v[0], v[0]->valuedouble + ox);
+	}
+	if (v[1] != NULL) {
+		cJSON_SetNumberValue(v[1], v[1]->valuedouble + oy);
+	}
+	if (v[2] != NULL) {
+		cJSON_SetNumberValue(v[2], (double)full_w);
+	}
+	if (v[3] != NULL) {
+		cJSON_SetNumberValue(v[3], (double)full_h);
+	}
+	return true;
+}
+
 //! The `camera` object of a SOG's meta.json, or NULL; *@p authored when its source is not "auto".
 static cJSON *
 sog_camera(const uint8_t *blob, size_t size, bool *authored)
@@ -846,6 +1048,29 @@ sog_camera(const uint8_t *blob, size_t size, bool *authored)
 	char *meta_text = conv_sog_read_meta_mem(blob, size, NULL, 0);
 	cJSON *meta = meta_text != NULL ? cJSON_Parse(meta_text) : NULL;
 	free(meta_text);
+	int ver = 0;
+	if (cJSON_IsObject(meta) && !sog_version_known(meta, &ver)) {
+		// A format this runtime does not know: its camera keys are not trusted.
+		U_LOG_W("[conv] SOG meta.json version %d is unknown (this runtime reads 1-%u): camera block ignored",
+		        ver, CONV_SOG_VERSION_MAX);
+		cJSON_Delete(meta);
+		return NULL;
+	}
+	// SOG v3 extras.displayxr.camera first (the web reader's order); a value
+	// there that is not an object falls through to the top level, never hides it.
+	cJSON *ns = NULL;
+	const cJSON *ex_cam = sog_extras_camera(meta, &ns);
+	if (ns != NULL && !sog_ns_version_known(ns, &ver)) {
+		U_LOG_W("[conv] SOG extras.displayxr version %d is unknown (this runtime reads 1-%u): not read", ver,
+		        CONV_SOG_DXR_EXTRAS_VERSION_MAX);
+		ex_cam = NULL;
+	}
+	if (cJSON_IsObject(ex_cam)) {
+		*authored = !is_auto_block(ex_cam);
+		cJSON *dup = cJSON_Duplicate(ex_cam, true);
+		cJSON_Delete(meta);
+		return dup;
+	}
 	cJSON *cam = NULL;
 	const cJSON *it = NULL;
 	cJSON_ArrayForEach(it, meta)
@@ -853,8 +1078,7 @@ sog_camera(const uint8_t *blob, size_t size, bool *authored)
 		if (it->string == NULL || strcmp(it->string, "camera") != 0) {
 			continue;
 		}
-		const cJSON *src = cJSON_GetObjectItemCaseSensitive(it, "source");
-		const bool is_auto = cJSON_IsObject(it) && cJSON_IsString(src) && strcmp(src->valuestring, "auto") == 0;
+		const bool is_auto = is_auto_block(it);
 		if (!is_auto || cam == NULL) {
 			cJSON_Delete(cam);
 			cam = cJSON_Duplicate(it, true);
@@ -869,8 +1093,14 @@ sog_camera(const uint8_t *blob, size_t size, bool *authored)
 }
 
 cJSON *
-conv_lift_camera_block(
-    const cJSON *facts, const uint8_t *blob, size_t size, uint32_t conv_blob_format, char *err, size_t err_size)
+conv_lift_camera_block(const cJSON *facts,
+                       double src_scale_x,
+                       double src_scale_y,
+                       const uint8_t *blob,
+                       size_t size,
+                       uint32_t conv_blob_format,
+                       char *err,
+                       size_t err_size)
 {
 	if (err != NULL && err_size > 0) {
 		err[0] = 0;
@@ -886,7 +1116,11 @@ conv_lift_camera_block(
 		bool authored = false;
 		sog_cam = sog_camera(blob, size, &authored);
 		if (authored) {
-			return sog_cam; // the author's block: verbatim, never rewritten
+			// The author's block, never rewritten in the file; the caller
+			// gets it with its intrinsics in the caller's pixels, as the
+			// facts are (#2836). Verbatim when nothing was downscaled.
+			(void)conv_camera_block_scale_intrinsics(sog_cam, src_scale_x, src_scale_y);
+			return sog_cam;
 		}
 	}
 	cJSON *empty = NULL;

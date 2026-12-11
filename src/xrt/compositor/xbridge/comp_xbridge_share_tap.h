@@ -138,6 +138,10 @@ xbridge_share_tap_begin(const struct comp_xbridge_share_tap_info *info, struct c
 xrt_result_t
 xbridge_share_tap_commit(struct comp_xbridge_share_tap *tap, const struct comp_xbridge_share_tap_frame *frame);
 
+//! A share is being fed from this tap right now (it holds a ring). False for a NULL tap.
+bool
+xbridge_share_tap_active(const struct comp_xbridge_share_tap *tap);
+
 //! Release the ring, publish "no tap", free. NULL-safe; clears @p *tap_ptr.
 void
 xbridge_share_tap_end(struct comp_xbridge_share_tap **tap_ptr);

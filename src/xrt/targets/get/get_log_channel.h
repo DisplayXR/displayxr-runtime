@@ -24,9 +24,18 @@
  *
  * Header only, with no dependencies, so `dxr-get`, the unit tests and the
  * test stand-in for the engine (tests_cli_catalog_fake_get.c) all use the
- * same code. The POSIX half exists for that stand-in alone: there is no
- * engine, and no elevated start, on macOS and Linux yet. There the channel
- * is a FIFO named by the same token in the caller's temporary directory.
+ * same code.
+ *
+ * POSIX: the channel is a FIFO the front end creates (mode 0600), named by
+ * the token. On Linux it is `/tmp/dxr-get-log-<token>` whatever the
+ * environment says: the engine started through pkexec has a clean
+ * environment, so a `$TMPDIR` the front end saw would not reach it. What the
+ * engine opens there is checked as on Windows: never followed through a
+ * symbolic link, opened without creating anything, required to be a FIFO,
+ * and owned by the user the elevation was granted to (PKEXEC_UID, else
+ * SUDO_UID, else this process's real uid), so an elevated engine never writes
+ * into a file another user placed under that name. macOS (no engine yet;
+ * the unit test's stand-in only) uses `$TMPDIR`.
  */
 
 #pragma once
@@ -135,26 +144,32 @@ dxr_log_channel_close(dxr_log_channel_t h)
 	}
 }
 
-#else // !_WIN32: the test stand-in's half
+#else // !_WIN32: the Linux engine's half (and the macOS test stand-in's)
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 typedef int dxr_log_channel_t;
 #define DXR_LOG_CHANNEL_NONE (-1)
 
-//! `$TMPDIR/dxr-get-log-<token>`, for a token that passed @ref dxr_log_token_ok.
+//! `/tmp/dxr-get-log-<token>` (Linux) or `$TMPDIR/dxr-get-log-<token>`, for a token that passed @ref dxr_log_token_ok.
 static inline void
 dxr_log_channel_name(const char *token, char *out, size_t cap)
 {
+#ifdef __linux__
+	const char *dir = "/tmp";
+#else
 	const char *dir = getenv("TMPDIR");
 	if (dir == NULL || dir[0] == '\0') {
 		dir = "/tmp";
 	}
+#endif
 	const size_t len = strlen(dir);
 	(void)snprintf(out, cap, "%s%s" DXR_LOG_PIPE_PREFIX "%s", dir, dir[len - 1] == '/' ? "" : "/", token);
 }
@@ -168,7 +183,28 @@ dxr_log_channel_open(const char *token)
 	char name[1024];
 	dxr_log_channel_name(token, name, sizeof(name));
 	// Non-blocking: without a reader this fails (ENXIO) instead of waiting for one.
-	return open(name, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+	// No O_CREAT: a name that is not there is not made.
+	const int fd = open(name, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return DXR_LOG_CHANNEL_NONE;
+	}
+	// The user the channel must belong to: who asked for the elevation.
+	uid_t want = getuid();
+	if (geteuid() == 0) {
+		const char *e = getenv("PKEXEC_UID");
+		if (e == NULL || e[0] == '\0') {
+			e = getenv("SUDO_UID");
+		}
+		if (e != NULL && e[0] >= '0' && e[0] <= '9') {
+			want = (uid_t)strtoul(e, NULL, 10);
+		}
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != want) {
+		close(fd);
+		return DXR_LOG_CHANNEL_NONE;
+	}
+	return fd;
 }
 
 static inline bool

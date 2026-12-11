@@ -114,6 +114,7 @@
 #include "xrt/xrt_weave_dmabuf.h"
 
 #include "os/os_time.h"
+#include "os/os_xlib_lock.h"
 
 #include "util/u_misc.h"
 #include "util/u_logging.h"
@@ -122,6 +123,7 @@
 #include "util/u_weave_span2d.h"
 #include "util/u_weave_present_origin.h"
 #include "util/u_weave_flat.h"
+#include "util/u_weave_peer.h"
 
 #include "vk/vk_helpers.h"
 #include "vk/vk_dmabuf.h"
@@ -231,6 +233,10 @@ weave_ensure_mutex(struct multi_compositor *mc)
 		os_mutex_init(&mc->weave.mutex);
 		mc->weave.out_fd = -1;
 		mc->weave.mutex_initialized = true;
+	}
+	if (!mc->weave.pub_mutex_initialized) {
+		os_mutex_init(&mc->weave.pub_mutex); // ADR-047 Amendment 10: the published copies
+		mc->weave.pub_mutex_initialized = true;
 	}
 	pthread_mutex_unlock(&g_weave_mutex_init_lock);
 }
@@ -1152,11 +1158,13 @@ weave_create_output_dmabuf(struct vk_bundle *vk, struct multi_compositor *mc, ui
 	mc->weave.out_w = w;
 	mc->weave.out_h = h;
 	mc->weave.out_is_dmabuf = true;
-	U_LOG_W("weave(#1699): output %ux%u is a dma-buf: fourcc 0x%08x modifier 0x%016" PRIx64
-	        " (%s from %u), %u plane(s), plane0 offset %u stride %u, %" PRIu64 " bytes",
-	        w, h, desc.drm_fourcc, desc.drm_modifier,
-	        force_linear ? "DXR_WEAVE_OUTPUT_LINEAR" : (mod_count > 0 ? "driver-picked" : "LINEAR fallback"),
-	        mod_count, desc.plane_count, desc.offsets[0], desc.strides[0], desc.size);
+	// The first output is a WARN; a re-allocation follows every resize step.
+	U_LOG_IFL((mc->weave.out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
+	          "weave(#1699): output %ux%u is a dma-buf: fourcc 0x%08x modifier 0x%016" PRIx64
+	          " (%s from %u), %u plane(s), plane0 offset %u stride %u, %" PRIu64 " bytes",
+	          w, h, desc.drm_fourcc, desc.drm_modifier,
+	          force_linear ? "DXR_WEAVE_OUTPUT_LINEAR" : (mod_count > 0 ? "driver-picked" : "LINEAR fallback"),
+	          mod_count, desc.plane_count, desc.offsets[0], desc.strides[0], desc.size);
 	return weave_create_output_view_fb(vk, mc, w, h);
 }
 
@@ -1659,10 +1667,15 @@ weave_feed_dp_geometry(struct multi_compositor *mc)
 	const bool fed =
 	    xrt_display_processor_vk_set_present_origin((struct xrt_display_processor_vk *)mc->weave.dp, ox, oy);
 	if (mc->weave.geometry_dirty || panel_moved || !mc->weave.have_panel_frame) {
+		// The first resolve and a panel change are lifecycle events (WARN);
+		// an origin-only change follows every step of a drag (INFO), as the
+		// macOS engine does.
+		const bool lifecycle = !mc->weave.have_panel_frame || panel_moved;
 		mc->weave.geometry_dirty = false;
 		mc->weave.panel_frame = panel;
 		mc->weave.have_panel_frame = true;
-		U_LOG_W(
+		U_LOG_IFL(
+		    (lifecycle ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
 		    "weave(#1699): present origin (%d,%d) panel-relative (from %s; window %d,%d, panel X11 origin "
 		    "(%d,%d) %ux%u, device %ux%u @ %.4f) %s the DP phase slot%s",
 		    ox, oy, u_weave_origin_source_str(src), mc->weave.win_x, mc->weave.win_y, panel.screen_left,
@@ -1826,20 +1839,54 @@ weave_segs_log(struct multi_compositor *mc, bool split)
 }
 
 /*!
+ * ADR-047 Amendment 10: publish what this submit decided for the session's
+ * other readers (the IPC main loop, a locating session): the effective table
+ * the window's apps are told and, when woven per screen, the per-screen table
+ * with every screen's eyes as of now. Holding weave.mutex; pub_mutex is a leaf.
+ */
+static void
+weave_publish(struct multi_compositor *mc,
+              bool weaves,
+              const struct xrt_effective_mode_table *eff,
+              const struct xrt_segment_metrics *segs)
+{
+	if (!mc->weave.pub_mutex_initialized) {
+		return;
+	}
+	os_mutex_lock(&mc->weave.pub_mutex);
+	mc->weave.pub_weaves = weaves;
+	mc->weave.pub_window_id = mc->weave.window_id;
+	if (eff != NULL) {
+		mc->weave.pub_eff = *eff;
+	} else {
+		U_ZERO(&mc->weave.pub_eff);
+	}
+	if (segs != NULL) {
+		mc->weave.pub_segs = *segs;
+	} else {
+		U_ZERO(&mc->weave.pub_segs);
+	}
+	os_mutex_unlock(&mc->weave.pub_mutex);
+}
+
+/*!
  * One metric update of the per-screen weave: place the screens in the
  * window's frame (comp_weave_screens_project), hand a moved projection to the
- * manager without disturbing its DPs, recompute the table and run the DP
- * lifecycle (hysteresis: a DP is created after 2 updates on its screen and
- * retired ~30 updates after the window left it).
+ * manager without disturbing its DPs, follow the view size (ADR-047 Amendment
+ * 10: every submit with a placed window, also the ones that cannot split, so
+ * the size follows the window back), and - when @p may_split - recompute the
+ * table and run the DP lifecycle (hysteresis: a DP is created after 2 updates
+ * on its screen and retired ~30 updates after the window left it).
  *
  * Holding weave.mutex, the previous frame waited.
  *
  * @return true when this submit must be woven per screen.
  */
 static bool
-weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc)
+weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_split)
 {
 	if (!weave_segs_sync(vk, mc)) {
+		weave_publish(mc, mc->weave.have_geometry, NULL, NULL);
 		return false;
 	}
 	const struct comp_weave_window win = {
@@ -1866,21 +1913,61 @@ weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc)
 		            : "");
 	}
 	if (frame == COMP_WEAVE_FRAME_NONE) {
+		weave_publish(mc, true, NULL, NULL);
 		return false;
 	}
 	if (comp_weave_screens_compare(mc->weave.segs_proj, &proj) != COMP_WEAVE_SCREENS_SAME) {
 		if (!comp_vk_native_segments_set_screen_geometry(mc->weave.segs, &proj)) {
+			weave_publish(mc, true, NULL, NULL);
 			return false; // cannot happen (same list, same filter): stay single-DP
 		}
 		*mc->weave.segs_proj = proj;
 	}
 	const struct comp_seg_rect canvas = {0, 0, wr.w, wr.h};
-	const bool split = comp_vk_native_segments_update(mc->weave.segs, &wr, &canvas, (int32_t)WEAVE_VK_FORMAT,
-	                                                  !mc->weave.fence_pending, 0);
-	// Every per-screen DP follows this session's confirmed 2D/3D state, like
-	// the engine's own DP (a DP the update just created gets it here).
-	comp_vk_native_segments_set_display_mode(mc->weave.segs, !mc->weave.hw_2d_confirmed);
-	weave_segs_log(mc, split);
+
+	// ADR-047 Amendment 10: the view size follows the window's screen. The
+	// present-owner is never a legacy app; it lays its views out from what it
+	// enumerates, so no view cap here (0) and the instance's worst case clamps.
+	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
+	(void)comp_vk_native_segments_update_view_size(mc->weave.segs, &wr, &canvas, mc->weave.head_modes,
+	                                               mc->weave.head_mode_count, 0, info->atlas_width_pixels,
+	                                               info->atlas_height_pixels);
+	struct xrt_effective_mode_table eff;
+	(void)comp_vk_native_segments_get_effective_table(mc->weave.segs, &eff);
+
+	bool split = false;
+	if (may_split) {
+		split = comp_vk_native_segments_update(mc->weave.segs, &wr, &canvas, (int32_t)WEAVE_VK_FORMAT,
+		                                       !mc->weave.fence_pending, 0);
+		// Every per-screen DP follows this session's confirmed 2D/3D state, like
+		// the engine's own DP (a DP the update just created gets it here).
+		comp_vk_native_segments_set_display_mode(mc->weave.segs, !mc->weave.hw_2d_confirmed);
+		weave_segs_log(mc, split);
+	}
+
+	// The per-screen table with every screen's eyes NOW, for a locating
+	// session whose element lies wholly on a non-primary screen (the
+	// Amendment 4 addendum): that screen's own DP's eyes (nominal where it
+	// does not track), never this engine's DP's (the session screen's camera).
+	struct xrt_segment_metrics *segs = NULL;
+	struct xrt_segment_metrics m;
+	if (split && comp_vk_native_segments_get_metrics(mc->weave.segs, &wr, &canvas, true, &m)) {
+		for (uint32_t k = 0; k < m.count && k < XRT_MAX_SEGMENTS; k++) {
+			struct xrt_segment_metric *g = &m.seg[k];
+			if (g->is_primary) {
+				g->have_eyes =
+				    xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, &g->eyes) &&
+				    g->eyes.valid;
+			} else {
+				g->have_eyes = comp_vk_native_segments_get_eyes(mc->weave.segs, g->screen_id, &g->eyes);
+			}
+			if (!g->have_eyes) {
+				U_ZERO(&g->eyes);
+			}
+		}
+		segs = &m;
+	}
+	weave_publish(mc, true, &eff, segs);
 	return split;
 }
 #endif // COMP_MULTI_WEAVE_HAVE_SEGMENTS
@@ -2232,6 +2319,97 @@ weave_paint_offpanel(struct vk_bundle *vk,
  */
 
 //! This submit's lifted rects (taken at the top of the submit: valid for exactly one).
+/*!
+ * How far a weave tile's edge pixels reach into the SBS atlas around the tile when a 2D layer
+ * is composited in the weave (displayxr-runtime #2546, the D3D11 batch weave's
+ * WEAVE_TILE_EDGE_UNDERLAY_PX). The DP's 2D lens filter reaches about half a lens period plus
+ * half the slant over a colour cycle plus ~2 px past a hole edge, one more period and cycle while
+ * the layer changes (LeiaSR sr_dx11.h): a few pixels on current panels. Anything wider only costs
+ * fill, because the opaque page covers it.
+ */
+#define WEAVE_TILE_EDGE_UNDERLAY_PX 16
+
+/*!
+ * One edge strip: a one-texel-wide column or row of an eye's source, replicated (NEAREST) over a
+ * margin of its atlas tile.
+ */
+struct weave_edge_blit
+{
+	VkImage src;
+	VkImageLayout src_layout;
+	VkImageBlit blit;
+};
+
+/*!
+ * Append the four edge strips of one eye's tile (ADR-027 hole-edge contract; the Linux port of
+ * #2546's weave_extend_tile_edges).
+ *
+ * The page layer has an alpha-0 hole where the tile is, and a DP that band-limits that layer for
+ * its lens softens the hole's edge, so coverage falls below 1 just OUTSIDE the tile. The DP blends
+ * layer + (1 - coverage) * woven there; without this the woven side is the scratch's cleared
+ * (0,0,0,0) and every windowed tile gets a dark line around it, at any page colour, scaling with
+ * the filter strength. With the tile's own edge colour underneath the blend stays continuous;
+ * everywhere the page is opaque the margin is covered and never seen.
+ *
+ * Recorded before ANY tile is stretched, so a neighbouring tile overwrites the margin. Corners
+ * come from the left and right strips, stretched over the extra rows. Each strip is clamped to the
+ * eye's own tile [tile_x, tile_x + tile_w) x [0, tile_h): the scratch holds both eyes side by side.
+ *
+ * @param sx,sy,sw,sh The eye's pixels in @p src (its staged copy: 0,0,w,h; or the input half-rect).
+ * @param tile_x      Where this eye's tile starts in the scratch (0, or out_w).
+ * @param rx,ry,rw,rh The rect in window pixels, as the tile itself is stretched.
+ */
+static uint32_t
+weave_edge_blits_append(struct weave_edge_blit *out,
+                        VkImage src,
+                        VkImageLayout src_layout,
+                        int32_t sx,
+                        int32_t sy,
+                        int32_t sw,
+                        int32_t sh,
+                        int32_t tile_x,
+                        int32_t tile_w,
+                        int32_t tile_h,
+                        int32_t rx,
+                        int32_t ry,
+                        int32_t rw,
+                        int32_t rh)
+{
+	const VkImageSubresourceLayers color_layer = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
+	const int32_t m = WEAVE_TILE_EDGE_UNDERLAY_PX;
+	const int32_t left = rx - m > 0 ? rx - m : 0;
+	const int32_t right = rx + rw + m < tile_w ? rx + rw + m : tile_w;
+	const int32_t top = ry - m > 0 ? ry - m : 0;
+	const int32_t bottom = ry + rh + m < tile_h ? ry + rh + m : tile_h;
+	uint32_t n = 0;
+
+	// {source x0, y0, x1, y1}, {dest x0, y0, x1, y1} (dest in window pixels, before + tile_x).
+	const int32_t strips[4][8] = {
+	    {sx, sy, sx + 1, sy + sh, left, top, rx, bottom},                          // left column
+	    {sx + sw - 1, sy, sx + sw, sy + sh, rx + rw, top, right, bottom},          // right column
+	    {sx, sy, sx + sw, sy + 1, rx, top, rx + rw, ry},                           // top row
+	    {sx, sy + sh - 1, sx + sw, sy + sh, rx, ry + rh, rx + rw, bottom},         // bottom row
+	};
+	for (uint32_t k = 0; k < 4; k++) {
+		const int32_t *q = strips[k];
+		if (q[6] <= q[4] || q[7] <= q[5]) {
+			continue; // The rect touches the tile's edge on this side: no margin.
+		}
+		out[n++] = (struct weave_edge_blit){
+		    .src = src,
+		    .src_layout = src_layout,
+		    .blit =
+		        {
+		            .srcSubresource = color_layer,
+		            .srcOffsets = {{q[0], q[1], 0}, {q[2], q[3], 1}},
+		            .dstSubresource = color_layer,
+		            .dstOffsets = {{tile_x + q[4], q[5], 0}, {tile_x + q[6], q[7], 1}},
+		        },
+		};
+	}
+	return n;
+}
+
 struct weave_lift_set
 {
 	uint32_t count;
@@ -2427,6 +2605,12 @@ weave_cursor_x11_pointer(int *out_x, int *out_y)
 	if (!g_weave_x11.tried) {
 		g_weave_x11.tried = true;
 		if (weave_cursor_session_is_x11()) {
+			// XOpenDisplay touches Xlib's process-global state, which no
+			// XInitThreads guards here: take the runtime's Xlib lock against
+			// the display hotplug sweep's own connections (os_xlib_lock.h).
+			// The per-submit XQueryPointer below is a core request on this
+			// private connection only, so g_weave_x11.lock is enough for it.
+			os_xlib_lock();
 			void *lib = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
 			void *(*open_display)(const char *) = NULL;
 			unsigned long (*default_root)(void *) = NULL;
@@ -2448,6 +2632,7 @@ weave_cursor_x11_pointer(int *out_x, int *out_y)
 					dlclose(lib);
 				}
 			}
+			os_xlib_unlock();
 		}
 		U_LOG_W("[weave cursor] pointer source: %s (ADR-046 Amendment 6)",
 		        g_weave_x11.dpy != NULL
@@ -2752,9 +2937,13 @@ weave_run_frame(struct vk_bundle *vk,
 			mc->weave.sbs_h = want_h;
 			mc->weave.sbs_first_use = true;
 		}
-		U_LOG_W("weave(#1699): output %ux%u (%s layout), exported %s %" PRIu64 " bytes", want_w, want_h,
-		        nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"),
-		        want_dmabuf_out ? "dma-buf" : "OPAQUE_FD", (uint64_t)mc->weave.out_size);
+		// The first output is a WARN; a re-allocation follows every resize step.
+		U_LOG_IFL((mc->weave.out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO),
+		          u_log_get_global_level(),
+		          "weave(#1699): output %ux%u (%s layout), exported %s %" PRIu64 " bytes", want_w, want_h,
+		          nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"),
+		          want_dmabuf_out ? "dma-buf" : "OPAQUE_FD", (uint64_t)mc->weave.out_size);
+		mc->weave.out_allocs_logged++;
 	}
 
 	// v6 crop staging: (re)create when the packed region is smaller than the
@@ -2967,6 +3156,14 @@ weave_run_frame(struct vk_bundle *vk,
 		uint32_t staged_count = 0;
 		const VkImageSubresourceLayers color_layer = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
 
+		// Under a 2D layer the DP softens each tile's hole edge: give that edge the tile's own colour
+		// to blend with, not the cleared scratch (ADR-027 hole-edge contract). Batch submits only:
+		// the legacy layout's one rect is the whole window, so it has no margin.
+		const bool extend_edges = ov != NULL && rect_count > 0;
+		struct weave_edge_blit edge_blits[COMP_MULTI_WEAVE_EYE_STAGE_SLOTS * 2 * 4];
+		int32_t eye_geom[COMP_MULTI_WEAVE_EYE_STAGE_SLOTS * 2][7]; // src_x, src_w, rx, ry, rw, rh, tile_x
+		uint32_t edge_count = 0;
+
 		for (uint32_t i = 0; i < blit_count; i++) {
 			// xrt_offset names its fields w/h; they hold x/y here.
 			int32_t rx = blit_rects[i].offset.w;
@@ -3035,6 +3232,13 @@ weave_run_frame(struct vk_bundle *vk,
 					staged_count++;
 				}
 				eye_src[eye_count] = stage;
+				eye_geom[eye_count][0] = src_x[e];
+				eye_geom[eye_count][1] = src_w[e];
+				eye_geom[eye_count][2] = rx;
+				eye_geom[eye_count][3] = ry;
+				eye_geom[eye_count][4] = rw;
+				eye_geom[eye_count][5] = rh;
+				eye_geom[eye_count][6] = tile_x[e];
 				eye_count++;
 			}
 		}
@@ -3055,6 +3259,32 @@ weave_run_frame(struct vk_bundle *vk,
 			}
 			vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 			                         0, NULL, 0, NULL, staged_count, stage_barriers);
+		}
+
+		// Edge margins first, so every tile (and a neighbouring tile) overwrites them. NEAREST: a
+		// one-texel source span replicates that texel exactly, with no bleed from beyond the rect.
+		if (extend_edges) {
+			for (uint32_t k = 0; k < eye_count; k++) {
+				const int32_t *g = eye_geom[k];
+				const bool staged = eye_src[k] != VK_NULL_HANDLE;
+				edge_count += weave_edge_blits_append(
+				    &edge_blits[edge_count], staged ? eye_src[k] : in->image,
+				    staged ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+				    staged ? 0 : g[0], staged ? 0 : g[3], g[1], g[5], g[6], (int32_t)mc->weave.out_w,
+				    (int32_t)mc->weave.out_h, g[2], g[3], g[4], g[5]);
+			}
+			for (uint32_t k = 0; k < edge_count; k++) {
+				vk->vkCmdBlitImage(cmd, edge_blits[k].src, edge_blits[k].src_layout, mc->weave.sbs_image,
+				                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &edge_blits[k].blit,
+				                   VK_FILTER_NEAREST);
+			}
+			if (edge_count > 0) {
+				// Margin writes before the stretches that overwrite part of them (WAW).
+				weave_layout_barrier(vk, cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+				                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+			}
 		}
 
 		// Stretches, in rect order (a later rect still overwrites an overlapping
@@ -3126,8 +3356,14 @@ weave_run_frame(struct vk_bundle *vk,
 		const bool mono_frame = mc->weave.mono_in_2d && mc->weave.hw_2d_confirmed;
 		const bool whole_window = (nview || rect_count > 0) && mc->weave.have_geometry &&
 		                          mc->weave.out_w == mc->weave.win_w && mc->weave.out_h == mc->weave.win_h;
-		if (whole_window && !mono_frame && !xrt_display_processor_is_self_submitting(mc->weave.dp)) {
-			seg_split = weave_segs_update(vk, mc);
+		const bool may_split =
+		    whole_window && !mono_frame && !xrt_display_processor_is_self_submitting(mc->weave.dp);
+		// ADR-047 Amendment 10: every submit with a placed window follows the
+		// view size; only the frames above may also be woven per screen.
+		if (mc->weave.have_geometry) {
+			seg_split = weave_segs_update(vk, mc, may_split);
+		} else {
+			weave_publish(mc, false, NULL, NULL);
 		}
 		mc->weave.segs_split = seg_split;
 	}
@@ -3301,6 +3537,9 @@ weave_run_frame(struct vk_bundle *vk,
 		    .transparent_background = false, // the engine never declares transparency to its DP
 		    .atlas_encoding = -1,            // nor an atlas encoding
 		    .primary_dp = mc->weave.dp,
+		    // ADR-047 Amendment 10: each other screen's DP draws THAT screen's
+		    // entry for the session's slot (its confirmed 2D/3D state).
+		    .active_slot = mc->weave.hw_2d_confirmed ? 0u : 1u,
 		};
 		(void)comp_vk_native_segments_record(mc->weave.segs, &sf);
 		// The record leaves the target in PRESENT_SRC_KHR (the DP contract it
@@ -3520,6 +3759,23 @@ weave_run_frame(struct vk_bundle *vk,
 	};
 	vk_queue_lock(vk->main_queue);
 	VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, mc->weave.fence);
+	// Tell the DP its weave went to the GPU, and on which queue — the same
+	// edge vk_native's in-process weave gives it. The DP recorded this weave
+	// (into `cmd`, or its own batch when self-submitting) but this submit is
+	// ours, so without this a vendor
+	// late-latching hook never learns a frame is in flight and would see a
+	// submit it was never told about. Same queue we submitted to, and still
+	// under the queue lock: the hook may submit its own fence-carrying batch
+	// on it. Only when the primary DP actually wove this frame (not mono /
+	// fully off-panel, where the DP recorded nothing); a missing slot or a
+	// NULL DP is a no-op in the helper.
+	//
+	// Behaviour-neutral today: weave_wait_prev_frame keeps at most one frame
+	// in flight (depth <= 1), so a vendor latch normally has nothing queued
+	// to correct. The call exists so the plumbing is right if that depth grows.
+	if (ret == VK_SUCCESS && (seg_split || !skip_weave)) {
+		(void)xrt_display_processor_vk_weave_submitted(dp_vk, vk->main_queue->queue);
+	}
 	vk_queue_unlock(vk->main_queue);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkQueueSubmit failed: %s", vk_result_string(ret));
@@ -3596,8 +3852,13 @@ weave_run_frame(struct vk_bundle *vk,
 		bool on_primary = true;
 		const uint64_t eye_screen =
 		    comp_weave_screens_eye_screen(comp_vk_native_segments_get_table(mc->weave.segs), &on_primary);
-		if (eye_screen != 0 && !on_primary &&
-		    comp_vk_native_segments_get_eyes(mc->weave.segs, eye_screen, out_eyes)) {
+		if (eye_screen != 0 && !on_primary) {
+			if (!comp_vk_native_segments_get_eyes(mc->weave.segs, eye_screen, out_eyes)) {
+				// That screen's DP is not up yet (the lifecycle hysteresis):
+				// no eyes this frame rather than the session screen's camera
+				// (the bug class of runtime #2757).
+				U_ZERO(out_eyes);
+			}
 			return true;
 		}
 		U_ZERO(out_eyes);
@@ -3684,6 +3945,7 @@ comp_multi_weave_set_window_geometry_logical(struct xrt_compositor *xc,
 	                     mc->weave.win_w != client_w || mc->weave.win_h != client_h ||
 	                     mc->weave.win_display_id != display_id;
 	const bool logical_first = lo.valid && !mc->weave.win_logical.valid;
+	const bool geometry_lifecycle = !mc->weave.have_geometry || mc->weave.win_display_id != display_id;
 	mc->weave.have_geometry = true;
 	mc->weave.win_x = origin_x;
 	mc->weave.win_y = origin_y;
@@ -3694,10 +3956,12 @@ comp_multi_weave_set_window_geometry_logical(struct xrt_compositor *xc,
 	mc->weave.geometry_dirty = mc->weave.geometry_dirty || changed;
 	os_mutex_unlock(&mc->weave.mutex);
 	if (changed) {
-		// Lifecycle event (the window moved / resized); the caller may
-		// re-publish every frame, so log only on change.
-		U_LOG_W("weave(#1699): present-owner window %d,%d %ux%u on display %d", origin_x, origin_y, client_w,
-		        client_h, display_id);
+		// The caller re-publishes every frame and a drag / resize changes the
+		// rect on every one: WARN for the first geometry and a display change,
+		// INFO for a move or resize.
+		U_LOG_IFL((geometry_lifecycle ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
+		          "weave(#1699): present-owner window %d,%d %ux%u on display %d", origin_x, origin_y, client_w,
+		          client_h, display_id);
 	}
 	if (logical_first) {
 		// One-off per transition (not per move): the caller now reports its
@@ -4182,6 +4446,107 @@ comp_multi_weave_linux_set_capture_tag(struct xrt_compositor *xc, const char *ta
 }
 
 void
+comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc, const struct xrt_rendering_mode *modes, uint32_t count)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&mc->weave.mutex);
+	const uint32_t n = (modes != NULL && count > 0) ? (count < 2 ? count : 2) : 0;
+	for (uint32_t i = 0; i < n; i++) {
+		mc->weave.head_modes[i] = modes[i];
+	}
+	mc->weave.head_mode_count = n;
+	os_mutex_unlock(&mc->weave.mutex);
+}
+
+//! The bound window as this session's own bind / geometry calls described it
+//! (read unlocked, the trade multi_compositor_get_window_metrics makes: a torn
+//! read during a drag costs one tick of a stale match).
+static void
+weave_window_key(const struct multi_compositor *mc, struct u_weave_window_key *out)
+{
+	U_ZERO(out);
+	out->valid = mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0;
+	out->window_id = mc->weave.window_bound ? mc->weave.window_id : 0;
+	out->x = mc->weave.win_x;
+	out->y = mc->weave.win_y;
+	out->w = mc->weave.win_w;
+	out->h = mc->weave.win_h;
+}
+
+bool
+comp_multi_weave_get_window_key(struct xrt_compositor *xc, struct u_weave_window_key *out_key)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (out_key == NULL) {
+		return false;
+	}
+	U_ZERO(out_key);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	weave_window_key(mc, out_key);
+	return out_key->valid;
+}
+
+bool
+comp_multi_weave_get_published_table(struct xrt_compositor *xc,
+                                     struct u_weave_window_key *out_key,
+                                     struct xrt_effective_mode_table *out_table)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (out_key == NULL || out_table == NULL) {
+		return false;
+	}
+	U_ZERO(out_key);
+	U_ZERO(out_table);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	weave_window_key(mc, out_key);
+	if (!mc->weave.pub_mutex_initialized) {
+		return false;
+	}
+	os_mutex_lock(&mc->weave.pub_mutex);
+	const bool weaves = mc->weave.pub_weaves;
+	*out_table = mc->weave.pub_eff;
+	os_mutex_unlock(&mc->weave.pub_mutex);
+	return weaves && out_key->valid;
+}
+
+bool
+comp_multi_weave_get_published_segments(struct xrt_compositor *xc,
+                                        struct u_weave_window_key *out_key,
+                                        struct xrt_segment_metrics *out)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (out_key == NULL || out == NULL) {
+		return false;
+	}
+	U_ZERO(out_key);
+	U_ZERO(out);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	weave_window_key(mc, out_key);
+	if (!mc->weave.pub_mutex_initialized) {
+		return false;
+	}
+	os_mutex_lock(&mc->weave.pub_mutex);
+	const bool weaves = mc->weave.pub_weaves;
+	*out = mc->weave.pub_segs;
+	os_mutex_unlock(&mc->weave.pub_mutex);
+	if (!weaves || out->count == 0 || out->count > XRT_MAX_SEGMENTS) {
+		U_ZERO(out);
+		return false;
+	}
+	return true;
+}
+
+void
 comp_multi_weave_set_cursor_request(struct xrt_compositor *xc, const struct xrt_weave_cursor_request *req)
 {
 	struct multi_compositor *mc = multi_compositor(xc);
@@ -4299,6 +4664,10 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 	os_mutex_unlock(&mc->weave.mutex);
 	os_mutex_destroy(&mc->weave.mutex);
 	mc->weave.mutex_initialized = false;
+	if (mc->weave.pub_mutex_initialized) {
+		os_mutex_destroy(&mc->weave.pub_mutex);
+		mc->weave.pub_mutex_initialized = false;
+	}
 }
 
 #endif // XRT_OS_LINUX_DESKTOP

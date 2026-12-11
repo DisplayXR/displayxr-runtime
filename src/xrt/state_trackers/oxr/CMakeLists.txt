@@ -56,6 +56,7 @@ add_library(
 	oxr_session.c
 	oxr_session_window_binding.h
 	oxr_session_frame_end.c
+	oxr_session_status.c
 	oxr_space.c
 	oxr_swapchain.c
 	oxr_system.c

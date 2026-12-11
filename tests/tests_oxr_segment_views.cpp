@@ -181,6 +181,10 @@ TEST_CASE("PRIMARY_MULTIVIEW_DXR reports one view set per possible segment", "[o
 	CHECK(oxr_segment_views_multiview_count(4, 2) == 8); // sim_display quad
 	// Capped at XRT_MAX_VIEWS: a device that already fills it gets no second set.
 	CHECK(oxr_segment_views_multiview_count(XRT_MAX_VIEWS, 2) == XRT_MAX_VIEWS);
+	// ADR-066 C1.5: full view sets only - never a partial second set.
+	CHECK(oxr_segment_views_multiview_count(5, 2) == 5);
+	CHECK(oxr_segment_views_multiview_count(3, 2) == 6);
+	CHECK(oxr_segment_views_multiview_count(XRT_MAX_VIEWS + 4, 2) == XRT_MAX_VIEWS);
 }
 
 TEST_CASE("the #1499 mode floor asks one segment's share", "[oxr][segment_views]")
@@ -390,6 +394,28 @@ TEST_CASE("per-segment view sets need an app that can learn the sum", "[oxr][seg
 	// PRIMARY_STEREO / a camera-centric or zone-scoped locate never split.
 	CHECK_FALSE(oxr_segment_views_can_split(false, true, true, true));
 	CHECK_FALSE(oxr_segment_views_can_split(true, false, true, true));
+}
+
+TEST_CASE("per-segment awareness is latched per session, not decided per call", "[oxr][segment_views]")
+{
+	bool latch = false;
+	// Never chained: not aware, one view set.
+	CHECK_FALSE(oxr_segment_views_aware_latch(&latch, false, false));
+	CHECK_FALSE(oxr_segment_views_can_split(true, true, latch, false));
+	// The render locate chains the activity state: aware from now on.
+	CHECK(oxr_segment_views_aware_latch(&latch, true, false));
+	CHECK(oxr_segment_views_can_split(true, true, latch, false));
+	// A later locate in the same frame that chains nothing (a pick / UI
+	// locate) gets the SAME answer, not one view set.
+	CHECK(oxr_segment_views_aware_latch(&latch, false, false));
+	CHECK(oxr_segment_views_can_split(true, true, latch, false));
+	// Bindings alone latch too.
+	bool latch2 = false;
+	CHECK(oxr_segment_views_aware_latch(&latch2, false, true));
+	CHECK(oxr_segment_views_aware_latch(&latch2, false, false));
+	// The latch never overrides the rig / zone / view-configuration rules.
+	CHECK_FALSE(oxr_segment_views_can_split(true, false, latch, false));
+	CHECK_FALSE(oxr_segment_views_can_split(false, true, latch, false));
 }
 
 TEST_CASE("a segment takes its DP's eyes tracked or not, like the single-screen path", "[oxr][segment_views]")

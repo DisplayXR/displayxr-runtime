@@ -307,6 +307,7 @@ class Call:
         self.in_handles = None
         self.out_handles = None
         self.varlen = False
+        self.record_failure = False
         for key, val in data.items():
             if key == 'id':
                 self.id = val
@@ -320,6 +321,8 @@ class Call:
                 self.in_handles = HandleType(val)
             elif key == 'varlen':
                 self.varlen = val
+            elif key == 'record_failure':
+                self.record_failure = bool(val)
             else:
                 raise RuntimeError("Unrecognized key")
         if not self.id:

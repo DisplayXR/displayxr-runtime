@@ -581,11 +581,14 @@ target_plugin_platform_remedy_from_status(const struct xrt_plugin_platform_statu
 	}
 	out->update_recommended = (ps->flags & XRT_PLUGIN_PLATFORM_FLAG_UPDATE_RECOMMENDED) != 0;
 	out->update_required = (ps->flags & XRT_PLUGIN_PLATFORM_FLAG_UPDATE_REQUIRED) != 0;
+	// The installed platform version is a fact, not part of a notice: keep it
+	// whenever the plug-in fills it, so a status / bug report always names the
+	// vendor platform build. The other strings only travel with a remedy bit.
+	remedy_copy(out->installed_version, sizeof(out->installed_version), ps->installed_version,
+	            sizeof(ps->installed_version));
 	if (!out->update_recommended && !out->update_required) {
 		return false;
 	}
-	remedy_copy(out->installed_version, sizeof(out->installed_version), ps->installed_version,
-	            sizeof(ps->installed_version));
 	remedy_copy(out->required_version, sizeof(out->required_version), ps->required_version,
 	            sizeof(ps->required_version));
 	remedy_copy(out->action_label, sizeof(out->action_label), ps->action_label, sizeof(ps->action_label));
@@ -1015,6 +1018,7 @@ dp_platform_prepare_discovery(void)
 #elif defined(XRT_OS_ANDROID)
 
 #include "android/android_globals.h"
+#include "util/u_camera_consent_android.h"
 
 #include <jni.h>
 
@@ -1602,6 +1606,9 @@ dp_fill_host_iface(struct xrt_plugin_host_iface *host)
 	// not ship. Class loading only — see xrt_plugin.h.
 	host->get_android_class_host_context = plugin_host_get_android_class_host_context;
 	host->android_package_is_visible = plugin_host_android_package_is_visible;
+	// May this process open a camera now (the camera app-op for the uid's
+	// committed state)? Answered by the service target; UNKNOWN elsewhere.
+	host->android_camera_access = u_camera_access_android_query;
 #endif
 }
 

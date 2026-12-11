@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- DisplayXR Dashboard (ADR-051 D4): an Avalonia renderer over displayxr-cli.
+  <!-- DXR Dashboard (ADR-051 D4): an Avalonia renderer over displayxr-cli.
        It links no runtime or vendor code; every fact comes from the CLI's JSON. -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -9,12 +9,13 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>displayxr-dashboard</AssemblyName>
     <RootNamespace>DisplayXR.Dashboard</RootNamespace>
-    <Product>DisplayXR Dashboard</Product>
+    <Product>DXR Dashboard</Product>
+    <AssemblyTitle>DXR Dashboard</AssemblyTitle>
     <Company>The DisplayXR Project</Company>
     <Copyright>Copyright 2026, The DisplayXR Project</Copyright>
     <Version>1.0.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>../../../assets/displayxr_app.ico</ApplicationIcon>
+    <ApplicationIcon>../../../assets/displayxr_dashboard.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <InvariantGlobalization>true</InvariantGlobalization>
@@ -28,8 +29,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- The runtime's own app icon (assets/displayxr_app.ico): window + exe icon. -->
-    <AvaloniaResource Include="../../../assets/displayxr_app.ico" Link="Assets/displayxr.ico" />
+    <!-- The Dashboard's own icon (assets/displayxr_dashboard.ico): window + exe icon. -->
+    <AvaloniaResource Include="../../../assets/displayxr_dashboard.ico" Link="Assets/displayxr.ico" />
   </ItemGroup>
 
   <ItemGroup>

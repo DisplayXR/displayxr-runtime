@@ -360,6 +360,12 @@ xbridge_share_tap_commit(struct comp_xbridge_share_tap *t, const struct comp_xbr
 	return XRT_SUCCESS;
 }
 
+extern "C" bool
+xbridge_share_tap_active(const struct comp_xbridge_share_tap *t)
+{
+	return t != nullptr && t->has_ring;
+}
+
 extern "C" void
 xbridge_share_tap_end(struct comp_xbridge_share_tap **tap_ptr)
 {

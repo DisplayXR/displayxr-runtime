@@ -46,6 +46,10 @@
 #include <process.h>
 #define test_pid() _getpid()
 #else
+#include <climits>
+#include <csignal>
+#include <cstdlib>
+#include <sys/wait.h>
 #include <unistd.h>
 #define test_pid() getpid()
 #endif
@@ -137,6 +141,20 @@ struct Host
 	bool log_channel = true;     //!< false: the channel cannot be opened
 	bool absolute_paths = false; //!< true: the host resolves `--catalog <file>`, as the CLI does
 	std::vector<std::string> licence_asks;
+	//! Linux: the engine-ownership test replaces the signer test (-1: not set, 0: refuses, 1: accepts).
+	int owner_trusted = -1;
+	int owner_asks = 0;
+	bool output_shown = false; //!< Linux: pkexec keeps the terminal, so the log is not relayed again
+	const char *elevation_hint = nullptr; //!< Linux: what to do instead of a declined prompt
+
+	static bool
+	engine_owner_trusted(void *ud, const char *path, char *why, size_t cap)
+	{
+		Host *h = static_cast<Host *>(ud);
+		h->owner_asks++;
+		(void)snprintf(why, cap, "%s is not owned by root", path != nullptr ? path : "(none)");
+		return h->owner_trusted == 1;
+	}
 
 	static enum cli_catalog_run_status
 	run_elevated(void *ud, struct cli_catalog_run *r)
@@ -251,6 +269,9 @@ struct Host
 		ops.log_take = cli_catalog_os_log_take;
 		ops.absolute_path = absolute_paths ? absolute_path : nullptr;
 		ops.licence = licence;
+		ops.engine_owner_trusted = owner_trusted >= 0 ? engine_owner_trusted : nullptr;
+		ops.elevated_output_shown = output_shown;
+		ops.elevation_hint = elevation_hint;
 		ops.out = out;
 		ops.err = err;
 
@@ -385,11 +406,19 @@ TEST_CASE("catalog: no engine means no answer, not a stub", "[cli][catalog]")
 	CHECK(cJSON_GetArraySize(j.at({"calls"})) == 0);
 	CHECK(h.elevated_runs == 0);
 
-	// The shipped locator: nothing on macOS / Linux, and it says why.
-#ifndef _WIN32
+	// The shipped locator: nothing on macOS, and it says why. On Linux it looks
+	// next to this executable and in the package's tool directory only.
+#if defined(__APPLE__)
 	char path[64], why[300];
 	CHECK_FALSE(cli_catalog_os_locate_engine(path, sizeof(path), why, sizeof(why)));
-	CHECK(has(why, "Windows only"));
+	CHECK(has(why, "macOS has none"));
+#elif !defined(_WIN32)
+	char path[1100], why[300];
+	if (cli_catalog_os_locate_engine(path, sizeof(path), why, sizeof(why))) {
+		CHECK(has(path, "/dxr-get")); // an installed runtime package on this machine
+	} else {
+		CHECK(has(why, "/usr/lib/displayxr/bin"));
+	}
 #endif
 }
 
@@ -1235,5 +1264,154 @@ TEST_CASE("dxr-get: a --catalog path outside the ANSI code page is read", "[cli]
 	CHECK_FALSE(has(r.log, "cannot read catalog file"));
 	CHECK(has(r.log, utf8(dir).c_str())); // and the path came through as UTF-8, unchanged
 	std::filesystem::remove_all(dir);
+}
+#endif
+
+TEST_CASE("catalog (Linux shape): the engine is started as root only when root owns it", "[cli][catalog]")
+{
+	SECTION("refused by the ownership test: exit 65, the signer is never asked")
+	{
+		Host h;
+		h.owner_trusted = 0;
+		Result r = h.run({"install", "open-conv", "--json", "--elevate"});
+		CHECK(r.exit == 65);
+		CHECK(h.elevated_runs == 0);
+		CHECK(h.owner_asks == 1);
+		CHECK(h.signer_asks == 0);
+		CHECK(has(r.str({"items", "0", "message"}), "not owned by root"));
+		// The explicit switch stays the only way around it.
+		Result ok = h.run({"install", "open-conv", "--json", "--elevate", "--allow-unsigned-engine"});
+		CHECK(ok.exit == 0);
+		CHECK(h.elevated_runs == 1);
+	}
+	SECTION("accepted: one elevated run, results from the log channel, the log not shown twice")
+	{
+		Host h;
+		h.owner_trusted = 1;
+		h.output_shown = true;
+		h.interactive = true;
+		Result r = h.run({"install", "open-conv", "leia-sr"});
+		CHECK(r.exit == 0);
+		CHECK(h.elevated_runs == 1);
+		CHECK(h.signer_asks == 0);
+		CHECK(r.err.find("  dxr-get: ") == std::string::npos); // pkexec showed it already
+		CHECK(has(r.err, "Its progress follows here"));
+		REQUIRE(h.log_tokens.size() == 1);
+		CHECK(Host::channel_gone(h.log_tokens[0]));
+	}
+	SECTION("no pkexec: nothing changed, and it says to run the command as root")
+	{
+		Host h;
+		h.owner_trusted = 1;
+		h.elevated_status = CLI_CATALOG_RUN_UNSUPPORTED;
+		Result r = h.run({"install", "open-conv", "--json", "--elevate"});
+		CHECK(r.exit == 61); // not started (CLI_CATALOG_EXIT_SPAWN)
+		CHECK(has(r.str({"items", "0", "message"}), "sudo"));
+	}
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+TEST_CASE("catalog: the Linux ownership test itself", "[cli][catalog]")
+{
+	char why[300];
+	// A root-owned binary in root-only directories passes (any system has /bin/sh),
+	// given as its resolved path: the path pkexec is handed must be the file checked.
+	char sh[4096];
+	REQUIRE(realpath("/bin/sh", sh) != nullptr);
+	CHECK(cli_catalog_os_engine_owner_trusted(nullptr, sh, why, sizeof(why)));
+	if (strcmp(sh, "/bin/sh") != 0) {
+		CHECK_FALSE(cli_catalog_os_engine_owner_trusted(nullptr, "/bin/sh", why, sizeof(why)));
+		CHECK(has(why, "not a resolved path"));
+	}
+	// A file this (non-root) test made does not, and neither does a missing one.
+	if (geteuid() != 0) {
+		const std::filesystem::path p =
+		    std::filesystem::temp_directory_path() / ("dxr_owner_" + std::to_string(test_pid()));
+		std::ofstream(p) << "#!/bin/sh\n";
+		CHECK_FALSE(cli_catalog_os_engine_owner_trusted(nullptr, p.string().c_str(), why, sizeof(why)));
+		CHECK(has(why, "not owned by root"));
+		std::filesystem::remove(p);
+	}
+	CHECK_FALSE(cli_catalog_os_engine_owner_trusted(nullptr, "/nonexistent/dxr-get", why, sizeof(why)));
+}
+#endif
+
+TEST_CASE("catalog (Linux shape): a declined or refused elevation says why, and what to do instead", "[cli][catalog]")
+{
+	for (auto st : {CLI_CATALOG_RUN_DECLINED, CLI_CATALOG_RUN_NOT_AUTHORIZED}) {
+		Host h;
+		h.owner_trusted = 1;
+		h.elevation_hint = "Run the same command as root instead, for example: sudo displayxr-cli catalog ...";
+		h.elevated_status = st;
+		Result r = h.run({"install", "open-conv", "--json", "--elevate"});
+		CHECK(r.exit == 50);
+		const std::string msg = r.str({"items", "0", "message"});
+		CHECK(has(msg, st == CLI_CATALOG_RUN_DECLINED ? "declined" : "not authorised"));
+		CHECK(has(msg, "sudo"));
+	}
+	// Windows fills no hint: its message is unchanged.
+	Host w;
+	w.elevated_status = CLI_CATALOG_RUN_DECLINED;
+	Result r = w.run({"install", "open-conv", "--json", "--elevate"});
+	CHECK(r.str({"items", "0", "message"}) == "open-conv: the elevation prompt was declined; nothing was changed");
+}
+
+#if !defined(_WIN32)
+TEST_CASE("catalog: the log FIFO is removed when the CLI is killed", "[cli][catalog]")
+{
+	for (int sig : {SIGTERM, SIGINT}) {
+		int fds[2];
+		REQUIRE(pipe(fds) == 0);
+		const pid_t pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			close(fds[0]);
+			char token[64] = {0};
+			if (!cli_catalog_os_log_open(nullptr, token, sizeof(token))) {
+				_exit(3);
+			}
+			(void)!write(fds[1], token, strlen(token));
+			close(fds[1]);
+			(void)raise(sig); // as `timeout` or Ctrl+C would
+			_exit(4);         // not reached
+		}
+		close(fds[1]);
+		char token[64] = {0};
+		const ssize_t n = read(fds[0], token, sizeof(token) - 1);
+		close(fds[0]);
+		int status = 0;
+		REQUIRE(waitpid(pid, &status, 0) == pid);
+		REQUIRE(n == 32);
+		CHECK(WIFSIGNALED(status));
+		CHECK(WTERMSIG(status) == sig);
+		char name[1024];
+		dxr_log_channel_name(token, name, sizeof(name));
+		CHECK_FALSE(std::filesystem::exists(name));
+	}
+}
+#endif
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+TEST_CASE("catalog: the located engine is a resolved path", "[cli][catalog]")
+{
+	// A dxr-get beside this test binary that is a symbolic link: the locator
+	// hands back what it points at, the file the ownership test then checks.
+	char self[4096];
+	const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+	REQUIRE(n > 0);
+	self[n] = '\0';
+	const std::filesystem::path dir = std::filesystem::path(self).parent_path();
+	const std::filesystem::path link = dir / "dxr-get";
+	if (std::filesystem::exists(link)) {
+		SKIP("a dxr-get already sits beside the test binary");
+	}
+	char target[4096];
+	REQUIRE(realpath("/bin/sh", target) != nullptr);
+	std::filesystem::create_symlink("/bin/sh", link);
+	char out[4096], why[300];
+	const bool found = cli_catalog_os_locate_engine(out, sizeof(out), why, sizeof(why));
+	std::filesystem::remove(link);
+	REQUIRE(found);
+	CHECK(std::string(out) == target);
 }
 #endif

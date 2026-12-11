@@ -58,17 +58,25 @@ def parse_cm(text):
     return vals
 
 
-def load(root):
-    """[(cm, [(run name, sweep report)])] near to far, from ROOT/d_<cm>cm/."""
+def load(root, only=None):
+    """[(cm, [(run name, sweep report)])] near to far, from ROOT/d_<cm>cm/. With only (a list of cm),
+    just those distances: a requested distance with no folder comes back with no runs."""
     out = []
+    seen = set()
     for d in glob.glob(os.path.join(root, "d_*cm")):
         m = DIR_RE.match(os.path.basename(d))
         if not (m and os.path.isdir(d)):
             continue
+        if only is not None and not any(abs(float(m.group(1)) - c) < 1e-6 for c in only):
+            continue
+        seen.add(float(m.group(1)))
         runs = series.load_runs(sorted(glob.glob(os.path.join(d, "run_*"))))
         if not runs:
             runs = series.load_runs([d])
         out.append((float(m.group(1)), runs))
+    for c in only or ():
+        if not any(abs(c - s) < 1e-6 for s in seen):
+            out.append((float(c), []))
     return sorted(out)
 
 
@@ -101,12 +109,14 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
             row["series"] = {"verdict": s["verdict"], "problems": s["problems"]}
         if not read:
             problems.append(f"{cm:g} cm: no readings")
+        elif row["passed"] is None:
+            problems.append(f"{cm:g} cm: the run could not be measured (too little of the sweep was readable)")
         for m in off:
             what = f"run {m['name']}" if len(ms) > 1 else "the run"
             problems.append(f"{cm:g} cm: {what} was at {m['dist_mm'] / 10:.0f} cm (more than "
                             f"{tol_mm / 10:g} cm off): its numbers belong to another distance")
-        if row["dist_mm"] is None and read:
-            notes.append(f"{cm:g} cm: no camera positions, so the distance could not be checked")
+        if row["dist_mm"] is None and read:      # a pass here would be unverified: incomplete
+            problems.append(f"{cm:g} cm: no camera positions, so the distance could not be checked")
         if row["series"] and row["series"]["verdict"] != "REPEATABLE":
             notes.append(f"{cm:g} cm: {row['series']['verdict'].lower()} over {len(ms)} runs")
         rows.append(row)

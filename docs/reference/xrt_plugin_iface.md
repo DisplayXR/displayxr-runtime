@@ -80,6 +80,7 @@ older runtime sees a zeroed slot.
 ### `get_android_class_host_context` (ADR-036 D2, #1037)
 | `request_display_rescan` | all | "My displays may have changed": the runtime re-runs the per-monitor claim sweep (ADR-047 Amendment 8) — re-enumerates the monitors, probes every plug-in that is not a claim source yet (so one whose `probe()` declined is asked again), calls `probe_displays` on every source and publishes the new screen table to live sessions. Debounced, served on a runtime thread, returns at once; callable from any thread (a vendor SDK's event thread, under the plug-in's own locks) and after `probe()` declined — copy the pointer at negotiate time. Call it when the vendor backend recognises or loses a panel (Leia SR: `SR_EVENT_TYPE_DISPLAY_TOPOLOGY_CHANGED`). `XRT_PLUGIN_HOST_HAS_DISPLAY_RESCAN`. |
 | `get_setting` | all | The one options contract (ADR-054 decision 7, N3c): `get_setting(iface->id, "KEY", buf, cap)` resolves the plug-in's own setting through the runtime's chain — `DXR_DP_<ID>_<KEY>` in the hosting process's environment (always wins) → the per-user store (HKCU `…\DisplayProcessors\<id>\Settings\<KEY>` / POSIX `<id>.settings.json`) → the row's HKLM `Settings\<KEY>` / manifest `settings` → false (keep your compiled default). Strings; you parse. The ONLY way a plug-in reads a knob — never `getenv`. Process-lifetime pointer (copy it at negotiate); read at init and cache. `xrt/xrt_component_settings.h`; `XRT_PLUGIN_HOST_HAS_GET_SETTING`. Pair it with the optional `describe_settings` vtable slot below so `displayxr-cli dp options <id>` can list the keys. |
+| `android_camera_access` | Android | "May THIS process open a camera now?" for a plug-in that opens a camera inside the runtime's service process (ADR-043): the camera app-op of the runtime's uid, evaluated for the uid state the platform has COMMITTED, as `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_{UNKNOWN,ALLOWED,WAITING,DENIED}`. `WAITING` = "only while in use" and not allowed yet: up to Android 13 the app-op service applies the state a binding top app gives the runtime only after a settle time (5 s by default) when the uid was a foreground service, and every `openCamera` in that window is refused with `CAMERA_DISABLED`. `wait_ms` > 0 blocks while `WAITING` and returns as soon as the answer changes (the host watches the app-op); keep it short and call again. No side effect on the camera service. `UNKNOWN` (in-process, older OS, JNI trouble) = behave as without the slot. Bound any wait by your own retry budget and open anyway at its end. `XRT_PLUGIN_HOST_HAS_ANDROID_CAMERA_ACCESS`. |
 
 ```c
 void *(*get_android_class_host_context)(void);   /* jobject, or NULL */
@@ -161,23 +162,32 @@ Construct the plug-in's `xrt_device` — the head / HMD-equivalent device for th
 
 Ownership of `*out_dev` is transferred to the runtime, which destroys the device via the usual `xrt_device::destroy` vtable method (not through this iface's `destroy`).
 
-**The device's rendering-mode table: two modes at run time
-([ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md)).** Declare `rendering_modes[0]`
-= the flat 2D mode (1 view, `hardware_display_3d = false`) and `rendering_modes[1]` = your
-3D mode, `rendering_mode_count = 2`, `mode_index` = the array position. If your display
-supports several 3D *kinds* (layouts, weaver variants), expose the choice as a setting
-(`describe_settings` ENUM + `get_setting`) read when you create the device, and fill mode 1
-from it — the kind applies the next time the runtime starts, never under running apps. Set
-`active_rendering_mode_index` to the mode you start in. The runtime enforces the contract
+**The device's rendering-mode table: two slots at run time
+([ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md),
+[ADR-066](../adr/ADR-066-live-display-driver-settings-envelope-sizing.md) C1).** Declare
+`rendering_modes[0]` = the flat 2D mode (1 view, `hardware_display_3d = false`) and
+`rendering_modes[1]` = your 3D mode, `mode_index` = the array position. If your display
+supports several 3D *kinds* (layouts, weaver variants the user picks between), declare each as
+a further 3D entry: the full list is the sizing envelope, apps still see two slots, and slot 1
+is the entry the screen's 3D mode names (a stored per-screen choice, else your
+`XRT_DEVICE_PROPERTY_CONFIGURED_3D_MODE` answer), switched live. A weaver variant with no
+geometry of its own qualifies (the Leia plug-in's "LeiaSR multi-viewer", ADR-066 Amendment 1). You do
+not choose the mode apps start in: whatever `active_rendering_mode_index` you set, the runtime
+starts every app in mode 1 right after the trim and calls your `set_property(OUTPUT_MODE, 1)`
+(ADR-065 Amendment 1; only a developer pin, `OUTPUT_MODE_PINNED`, keeps yours). The runtime enforces the contract
 where it takes the table (right after `create_device`, again when your display info is
-applied): a longer table is trimmed to mode 0 plus one 3D mode (the one active at creation
-if it is 3D, else the first 3D one), with a WARN naming your plug-in and what was dropped,
-and `hmd->view_count` is recomputed from what remains. A table whose mode 0 is not the 1-view
+applied): a longer table is presented as mode 0 plus one 3D mode (the stored choice, else your
+`CONFIGURED_3D_MODE`, else the one active at creation if it is 3D, else the first 3D one) with
+the rest kept behind `rendering_mode_count` for sizing and live remaps, a WARN naming your
+plug-in, and `hmd->view_count` taken over the declared envelope (every entry but the `START_UP_ONLY` ones). A table whose mode 0 is not the 1-view
 2D mode is kept as declared, with a WARN — it does not meet the contract. When the 3D mode
 kept is not your index 1, `XRT_DEVICE_PROPERTY_OUTPUT_MODE` still reaches your
 `set_property` / `get_property` in your own numbering, and for the duration of that call
 (under a lock the runtime owns) your device shows your own `rendering_mode_count`, so an
-index check and a `rendering_modes[index]` read still work — but declare two modes.
+index check and a `rendering_modes[index]` read still work. The head screen's entry reaches
+you only this way: `set_output_entry` is called on non-primary segment DPs alone (ADR-066
+Amendment 1, note 1), and the first `OUTPUT_MODE` of a session, not instance creation, tells
+you which entry slot 1 maps to (note 2).
 `XRT_MAX_RENDERING_MODES` and the struct layout are unchanged; this is not an ABI change.
 
 ### Per-API DP factories
@@ -499,7 +509,7 @@ xrt_result_t (*get_screen_status)(struct xrt_plugin_instance *inst, uint64_t mon
 
 The vendor summary cell for ONE screen the plug-in claimed (`monitor_id` is a
 `xrt_display_descriptor::monitor_id` it returned a claim for). The dashboard (`displayxr-cli
-status`, the DisplayXR Dashboard's Displays page) shows the values and strings; the runtime never
+status`, the DXR Dashboard's Displays page) shows the values and strings; the runtime never
 learns what they mean for a vendor. `struct xrt_plugin_screen_status` (caller sets `struct_size`
 and zero-fills; the plug-in sets `version = 1` and never writes past `struct_size`):
 
@@ -671,6 +681,48 @@ The stored value is never rewritten: the Dashboard keeps the control editable an
 (`offsetof == 296`, `sizeof(struct xrt_plugin_iface) == 304` on 64-bit; gated by `struct_size`,
 no API bump): `#ifdef XRT_PLUGIN_IFACE_HAS_SETTING_STATUS`; the runtime reads through
 `xrt_plugin_iface_setting_status()`. Spec: plugin-discovery.md §2.3 *Setting status*.
+
+### `get_rendering_modes_for_monitor` (a screen's own mode list, ADR-047 Amendment 10)
+
+```c
+bool (*get_rendering_modes_for_monitor)(struct xrt_plugin_instance *inst,
+                                        const struct xrt_display_descriptor *display,
+                                        const struct xrt_display_physical *physical,
+                                        struct xrt_rendering_mode *out_modes,
+                                        uint32_t capacity,
+                                        uint32_t *out_count,
+                                        uint32_t *out_default_3d);
+```
+
+Declare the rendering modes you can show on ONE monitor you won (the per-monitor twin of your head
+device's `rendering_modes`), so a screen other than the head's gets its own 3D entries, view
+counts, tile grids and view scales, and its own per-screen 3D mode (`displayxr-cli dp mode set
+--screen <key>`). Same rules as a device table: entry 0 is the flat full-screen 2D entry; the rest
+are 3D entries, each with `view_count`, `view_scale_x/y` in the monitor's native axes,
+`tile_columns/rows`, `hardware_display_3d`, `mode_name` and `mode_flags` (`HAS_TRACKING`,
+`3D_PASSTHROUGH`, `START_UP_ONLY`, `CAN_ROTATE`). Leave the pixel fields 0: the runtime fills them.
+`*out_default_3d` is the entry your own configuration puts in the 3D slot when the user chose
+nothing. Cheap, any thread, re-callable.
+
+The runtime keeps the list for that screen, sizes the instance's worst case over it (and every
+other claimed screen's), and tells a DP made by your `create_dp_vk_for_screen` factory which entry
+to draw through `set_output_entry` (`xrt_display_processor_vk`, and its D3D11 / D3D12 / GL twins
+for a DP made by `create_dp_d3d11_for_screen` / `_d3d12_` / `_gl_`; each gated by `struct_size` and
+announced by `XRT_DP_{VK,D3D11,D3D12,GL}_HAS_OUTPUT_ENTRY`), in THIS list's numbering, before the
+`process_atlas` that hands it an atlas laid out as that entry's tiles. That is a non-primary
+segment's DP only: the head screen's DP is never told through this slot, and follows the entry
+the head device receives through `set_property(OUTPUT_MODE)` (ADR-066 Amendment 1, note 1).
+
+On macOS a DP made by your `create_dp_metal_for_screen` factory is told the same through
+`xrt_display_processor_metal::set_output_entry` (appended after `get_eye_positions_at`, gated by
+`struct_size`, `#ifdef XRT_DP_METAL_HAS_OUTPUT_ENTRY`). A DP without the slot draws its default for
+the atlas it is handed.
+
+**NULL is allowed**: the screen's list is then the head device's (the behaviour before the slot).
+Appended per ADR-020 after `get_setting_status` (`offsetof == 304` on 64-bit; the stereo camera v8
+slots follow it; gated by `struct_size`, no API bump):
+`#ifdef XRT_PLUGIN_IFACE_HAS_RENDERING_MODES_FOR_MONITOR`; the runtime reads through
+`xrt_plugin_iface_has_rendering_modes_for_monitor()`. Reference implementation: sim_display.
 
 ### `get_platform_state` and the platform remedy (ADR-045, Amendment 1)
 
@@ -1133,6 +1185,16 @@ receives PQ through the base's existing `set_atlas_encoding` (slot 14) before `p
 Windows weave-on-scanout split the Vulkan atlas is woven by the D3D11 DP on the output adapter, so there
 the D3D11 slot above is the one asked.
 
+## Shared sessions keep their viewer: `set_keep_tracking` (D3D11)
+
+`void (*set_keep_tracking)(xdp, bool keep)` — an optional slot appended to the D3D11 vtable after
+`set_output_entry` (ADR-020, ABI unchanged, `#ifdef XRT_DP_D3D11_HAS_KEEP_TRACKING`; helper
+`xrt_display_processor_d3d11_set_keep_tracking()`, a no-op for an absent slot or NULL). The D3D11 hub
+passes true while a 3D screen share (ADR-061 arm 2) is fed from the session and false when it stops. The
+shared window is then often covered or in the background, and a vendor that rests the tracking of a weaver
+whose lens it is not showing collapses the eye pair, so the share goes flat. A DP whose tracking never
+rests can leave it NULL.
+
 ## Frame-timing inputs are an offer, never a requirement
 
 The runtime does a lot of work to make each frame reach the panel as late and
@@ -1212,6 +1274,57 @@ everything that was on `main` before them: `… vk_bundle_fn_table_offset` → `
 `tests_stereo_camera` pins that order (lift right after the vk fingerprint, platform-state right
 after lift, the camera block right after platform-state and ending the struct), so a reorder or a
 slot squeezed in between fails on the host, not on a vendor box.
+
+### Stereo camera v8: modes, controls, stills (spec v8 §9b)
+
+Eight more optional slots, appended after `get_rendering_modes_for_monitor` (now the last members; gated by
+`struct_size`, no API bump; `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_MODES` / `_CONTROLS` / `_STILL`):
+
+```c
+uint32_t     (*stereo_camera_enumerate_modes)(inst, index, capacity, struct xrt_plugin_stereo_camera_mode *out);
+xrt_result_t (*stereo_camera_set_mode)(cam, uint32_t mode_index);
+xrt_result_t (*stereo_camera_get_control_caps)(inst, index, struct xrt_plugin_stereo_camera_control_caps *out);
+xrt_result_t (*stereo_camera_set_controls)(cam, const struct xrt_plugin_stereo_camera_controls *controls);
+xrt_result_t (*stereo_camera_get_capture_result)(cam, struct xrt_plugin_stereo_camera_capture_result *out);
+xrt_result_t (*stereo_camera_request_still)(cam, const struct xrt_plugin_stereo_camera_still_request *req);
+uint32_t     (*stereo_camera_poll_still)(cam, struct xrt_plugin_stereo_camera_still *out,
+                                         struct xrt_plugin_stereo_camera_capture_result *out_result);
+void         (*stereo_camera_release_still)(cam);
+```
+
+Each is optional on its own (NULL = that feature as in v7). Slots taking `cam` run on the camera's
+own runtime thread, never concurrently with `wait_frame`. The rules — mode 0 = the default, one
+field of view per camera, lazy session setup because `set_mode` follows `open` before the first
+frame, the whole control state on every `set_controls`, AF edge-triggered by `focus_trigger`, the
+metering point in the raw left eye, at most one still in flight, frames paused ≤ 1 s around a still
+— are in [spec §9b](../specs/extensions/XR_DXR_stereo_camera.md#9b-plug-in-contract-spec-v8-modes-controls-stills).
+`sim_display`'s fake implements all eight. `tests_stereo_camera` pins the order;
+`sizeof(struct xrt_plugin_iface)` grew by 64 bytes on 64-bit.
+
+One more after them, now the last member: `uint32_t (*stereo_camera_get_calibration_generation)(inst,
+index)` (`XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_CALIB_GENERATION`) — the plug-in moves it whenever
+`stereo_camera_get_calibration` would return different numbers or a different source; the service
+re-reads the calibration and moves the frames' `calibrationGeneration` (spec §9b).
+
+Four more after it, now the last members (XR_DXR_stereo_camera v9 GPU frames; gated by `struct_size`,
+no API bump; `XRT_PLUGIN_IFACE_HAS_STEREO_CAMERA_GPU_FRAMES`):
+
+```c
+xrt_result_t (*stereo_camera_get_gpu_caps)(inst, index, struct xrt_plugin_stereo_camera_gpu_caps *out);
+xrt_result_t (*stereo_camera_set_delivery)(cam, uint32_t delivery, uint32_t flags);   // CPU / GPU, NEW_BUFFER_SET
+xrt_result_t (*stereo_camera_take_gpu_frame)(cam, struct xrt_plugin_stereo_camera_gpu_frame *out);
+void         (*stereo_camera_release_gpu_frame)(cam, uint64_t token);                // any thread, before close
+```
+
+They come as a set (`xrt_plugin_iface_has_stereo_camera_gpu_frames()`): a camera whose caps advertise
+`XRT_PLUGIN_STEREO_CAMERA_GPU_PAIRS` can be switched by the runtime, and only by the runtime, to GPU
+delivery. Its frames are then `XRT_PLUGIN_STEREO_CAMERA_FORMAT_GPU_PAIR` (no pixels); the runtime takes
+each frame's per-eye buffers (AHardwareBuffer on Android), crop, turn, acquire fences and Y'CbCr model
+and range, holds at most `max_frames_out` of them, and gives each back exactly once, from any thread,
+before it closes the camera. `NEW_BUFFER_SET` (implied by any change of delivery and by `set_mode`)
+stops all writes into buffers handed out so far before the call returns. Rules: [spec
+§9c](../specs/extensions/XR_DXR_stereo_camera.md#9c-plug-in-contract-spec-v9-gpu-frames--in-xrt_pluginh).
+`tests_stereo_camera` pins the order and the descriptor layout (112 bytes on 64-bit).
 
 ## Aux surface — separate from the iface
 

@@ -19,6 +19,7 @@
 #include <openxr/openxr_platform.h>
 #include <openxr/XR_DXR_display_info.h>
 #include "dxr_view_config.h" // #1486 PRIMARY_MULTIVIEW_DXR opt-in
+#include "dxr_worst_case.h"  // INV-4.2: size the swapchain once at the stated worst case
 #include "dxr_stylus.h"      // --stylus: the shared OpenXR half (ADR-034 Amendment 8)
 
 #include <cmath>
@@ -758,6 +759,8 @@ struct AppXrSession {
     SwapchainInfo swapchain;
     XrViewConfigurationType viewConfigType;
     std::vector<XrViewConfigurationView> configViews;
+    // XR_DXR_display_info enabled on the instance (gates the v28 worst-case query).
+    bool hasDisplayInfoExt = false;
     XrSessionState sessionState;
     bool sessionRunning;
     bool exitRequested;
@@ -815,6 +818,7 @@ static bool InitializeOpenXR(AppXrSession &app)
     std::vector<const char*> enabledExts = {XR_KHR_METAL_ENABLE_EXTENSION_NAME};
     if (hasDisplayInfoExt)
         enabledExts.push_back("XR_DXR_display_info");
+    app.hasDisplayInfoExt = hasDisplayInfoExt;
     if (g_hasMxInkExt)
         enabledExts.push_back(XR_LOGITECH_MX_INK_STYLUS_INTERACTION_EXTENSION_NAME);
     if (g_stylusMode)
@@ -888,27 +892,14 @@ static bool GetMetalGraphicsRequirements(AppXrSession &app)
     return true;
 }
 
-static bool CreateSession(AppXrSession &app, MetalRenderer &r)
+//! (Re)read the runtime's rendering-mode table into the renderingMode* arrays
+//! and the active index. Called after xrCreateSession and again on
+//! XrEventDataRenderingModeChangedDXR and XrEventDataRenderingModeTableChangedDXR
+//! (XR_DXR_display_info v27, ADR-066 C1): a live 3D-mode change re-describes
+//! slot 1 (view count, tiles, scale, hardwareDisplay3D) under an unchanged
+//! index, and the frame loop reads its tiling from these arrays (#2852).
+static void EnumerateRenderingModes(AppXrSession &app)
 {
-    XrGraphicsBindingMetalKHR binding = {XR_TYPE_GRAPHICS_BINDING_METAL_KHR};
-    binding.commandQueue = (__bridge void *)r.commandQueue;
-
-    XrSessionCreateInfo sessionInfo = {XR_TYPE_SESSION_CREATE_INFO};
-    sessionInfo.next = &binding;
-    sessionInfo.systemId = app.systemId;
-
-    XR_CHECK(xrCreateSession(app.instance, &sessionInfo, &app.session));
-    LOG_INFO("OpenXR session created with Metal binding");
-
-    app.sessionState = XR_SESSION_STATE_UNKNOWN;
-    app.sessionRunning = false;
-    app.exitRequested = false;
-
-    // Get rendering mode enumeration function pointer
-    xrGetInstanceProcAddr(app.instance, "xrEnumerateDisplayRenderingModesDXR",
-        (PFN_xrVoidFunction*)&app.pfnEnumerateDisplayRenderingModesEXT);
-
-    // Enumerate rendering modes for tile layout info
     if (app.pfnEnumerateDisplayRenderingModesEXT) {
         uint32_t modeCount = 0;
         XrResult enumRes = app.pfnEnumerateDisplayRenderingModesEXT(app.session, 0, &modeCount, nullptr);
@@ -936,6 +927,30 @@ static bool CreateSession(AppXrSession &app, MetalRenderer &r)
             }
         }
     }
+}
+
+static bool CreateSession(AppXrSession &app, MetalRenderer &r)
+{
+    XrGraphicsBindingMetalKHR binding = {XR_TYPE_GRAPHICS_BINDING_METAL_KHR};
+    binding.commandQueue = (__bridge void *)r.commandQueue;
+
+    XrSessionCreateInfo sessionInfo = {XR_TYPE_SESSION_CREATE_INFO};
+    sessionInfo.next = &binding;
+    sessionInfo.systemId = app.systemId;
+
+    XR_CHECK(xrCreateSession(app.instance, &sessionInfo, &app.session));
+    LOG_INFO("OpenXR session created with Metal binding");
+
+    app.sessionState = XR_SESSION_STATE_UNKNOWN;
+    app.sessionRunning = false;
+    app.exitRequested = false;
+
+    // Get rendering mode enumeration function pointer
+    xrGetInstanceProcAddr(app.instance, "xrEnumerateDisplayRenderingModesDXR",
+        (PFN_xrVoidFunction*)&app.pfnEnumerateDisplayRenderingModesEXT);
+
+    // Enumerate available rendering modes (re-read on a live table change)
+    EnumerateRenderingModes(app);
 
     return true;
 }
@@ -1019,6 +1034,24 @@ static bool CreateSwapchain(AppXrSession &app)
             uint32_t mh = (uint32_t)(app.renderingModeTileRows[i] * app.renderingModeScaleY[i] * app.displayPixelHeight);
             if (mw > w) w = mw;
             if (mh > h) h = mh;
+        }
+    }
+    // INV-4.2 / ADR-066 Amendment 2: size ONCE at the worst case the runtime
+    // states (XrDisplayRenderingWorstCaseDXR covers every declared entry of
+    // every screen), so a live 3D-mode switch or a move to another screen
+    // retiles into this same swapchain. The start-up mode table above is the fallback
+    // for a runtime that states none (display_info < v28).
+    {
+        const uint32_t startW = w, startH = h;
+        XrDisplayRenderingWorstCaseDXR wc;
+        if (DxrApplyRenderingWorstCase(app.instance, app.systemId, app.hasDisplayInfoExt ? 1 : 0, 0, &w, &h, &wc)) {
+            LOG_INFO("Swapchain at the runtime's worst case: atlas %ux%u (view %ux%u, %u views) -> %ux%u "
+                     "(the start-up mode table alone gave %ux%u)",
+                     wc.maxAtlasWidthPixels, wc.maxAtlasHeightPixels, wc.maxViewWidthPixels,
+                     wc.maxViewHeightPixels, wc.maxViewCount, w, h, startW, startH);
+        } else {
+            LOG_WARN("Runtime states no rendering worst case (XR_DXR_display_info < v28 or no display info): "
+                     "swapchain %ux%u from the start-up mode table", w, h);
         }
     }
 
@@ -1106,8 +1139,20 @@ static void PollEvents(AppXrSession &app)
         }
         case XR_TYPE_EVENT_DATA_RENDERING_MODE_CHANGED_DXR: {
             auto *rmc = (XrEventDataRenderingModeChangedDXR *)&event;
+            // Re-read the table first (it can change with the mode); the
+            // event's index stays authoritative.
+            EnumerateRenderingModes(app);
             app.currentModeIndex = rmc->currentModeIndex;
             LOG_INFO("Rendering mode changed: %u -> %u", rmc->previousModeIndex, rmc->currentModeIndex);
+            break;
+        }
+        case (XrStructureType)XR_TYPE_EVENT_DATA_RENDERING_MODE_TABLE_CHANGED_DXR: {
+            // v27: the table changed under an unchanged active index (a live
+            // 3D-mode change, ADR-066 C1). Re-read it and retile (#2852).
+            auto* tableEvent = (XrEventDataRenderingModeTableChangedDXR*)&event;
+            EnumerateRenderingModes(app);
+            app.currentModeIndex = tableEvent->activeModeIndex;
+            LOG_INFO("Rendering mode table changed (active %u)", tableEvent->activeModeIndex);
             break;
         }
         case (XrStructureType)XR_TYPE_EVENT_DATA_EYE_TRACKING_STATE_CHANGED_DXR: {
@@ -1282,9 +1327,21 @@ int main(int argc, char **argv)
             ? app.renderingModeTileColumns[app.currentModeIndex] : (modeViewCount >= 2 ? 2 : 1);
         uint32_t tileRows = (app.currentModeIndex < app.renderingModeCount)
             ? app.renderingModeTileRows[app.currentModeIndex] : ((modeViewCount + tileColumns - 1) / tileColumns);
+        // One tile = the ACTIVE mode's view: panel x viewScale (the hosted
+        // window is the runtime's native-res window). The swapchain is sized
+        // at the runtime's worst case (INV-4.2), which can be larger than this
+        // mode's atlas, so a tile is NOT swapchain / columns; it is clamped to
+        // that as the overflow guard. No display info: the old swapchain split.
+        uint32_t eyeW = tileColumns > 0 ? app.swapchain.width / tileColumns : app.swapchain.width;
+        uint32_t eyeH = tileRows > 0 ? app.swapchain.height / tileRows : app.swapchain.height;
+        if (app.currentModeIndex < app.renderingModeCount && app.displayPixelWidth > 0 &&
+            app.displayPixelHeight > 0) {
+            const uint32_t mw = (uint32_t)(app.renderingModeScaleX[app.currentModeIndex] * app.displayPixelWidth);
+            const uint32_t mh = (uint32_t)(app.renderingModeScaleY[app.currentModeIndex] * app.displayPixelHeight);
+            if (mw > 0 && mw < eyeW) eyeW = mw;
+            if (mh > 0 && mh < eyeH) eyeH = mh;
+        }
         if (frameState.shouldRender && modeViewCount >= 1) {
-            uint32_t eyeW = tileColumns > 0 ? app.swapchain.width / tileColumns : app.swapchain.width;
-            uint32_t eyeH = tileRows > 0 ? app.swapchain.height / tileRows : app.swapchain.height;
 
             std::vector<EyeRenderParams> eyeParams(modeViewCount);
             for (uint32_t i = 0; i < modeViewCount; i++) {
@@ -1310,8 +1367,6 @@ int main(int argc, char **argv)
         for (uint32_t i = 0; i < modeViewCount; i++) {
             uint32_t tileX = i % tileColumns;
             uint32_t tileY = i / tileColumns;
-            uint32_t eyeW = tileColumns > 0 ? app.swapchain.width / tileColumns : app.swapchain.width;
-            uint32_t eyeH = tileRows > 0 ? app.swapchain.height / tileRows : app.swapchain.height;
             projViews[i].pose = views[i].pose;
             projViews[i].fov = views[i].fov;
             projViews[i].subImage.swapchain = app.swapchain.swapchain;

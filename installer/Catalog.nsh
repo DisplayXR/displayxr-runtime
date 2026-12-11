@@ -36,6 +36,15 @@
 ; processor of the connected display). Detection is dxr-get's; nothing here
 ; reads an EDID.
 ;
+; RESEARCH ITEMS ARE NEVER PRE-TICKED. An item the catalog marks
+; `research: true` (the model builder, conversion-provider-discovery.md
+; section 5.6.6) is offered unticked with the badge "Research preview
+; (non-commercial)", by none of the rules above or below (not recommended, not
+; detected, not "installed with an update", not a /COMPONENTS= keyword); only
+; its own id in /COMPONENTS= ticks it. Installing it lays down the builder and
+; its registration row and nothing else: no model is downloaded or built at
+; install time, and no licence acceptance or AllowResearchOnly is written.
+;
 ; ALREADY INSTALLED => TICKED, for every item. An installed item that has an
 ; update is pre-ticked (the update comes with the runtime; clearing the box
 ; keeps the installed version). An item already at the catalog version is
@@ -66,6 +75,12 @@
 ; So an unattended install with no switch does exactly what it did before this
 ; file existed, which also means a runtime installer that dxr-get itself runs
 ; (`/S /NOSTART`) never calls back into dxr-get.
+;
+; BOUNDED (#2841). Every dxr-get call runs with nsExec /TIMEOUT (time without
+; output, DXR_CAT_SILENCE_MS); dxr-get prints a line every 30 s while a
+; component's own installer runs. A call that is ended is reported like any
+; other failure, so the install step always reaches the finish page.
+; $INSTDIR\install-steps.log gets a line before and after each such call.
 ;
 ; NEVER THE RUNTIME. Every install this file triggers passes `--no-runtime`:
 ; dxr-get must not start a second runtime installer from inside this one. An
@@ -103,8 +118,18 @@
 !include "FileFunc.nsh"
 
 ; Slots in the component list. More listed items than slots: the ticked ones
-; are kept and the page says how many are not shown.
-!define DXR_CAT_SLOTS 8
+; are kept and the page says how many are not shown. 16 since the five demo
+; apps joined the catalog (12 items besides the runtime); each slot is one
+; empty hidden section, a Var and a description line below, kept in step.
+!define DXR_CAT_SLOTS 16
+
+; #2841: the longest time a dxr-get call may print NOTHING before it is
+; stopped (nsExec /TIMEOUT counts time since the last output line). dxr-get
+; prints download progress, and a line every 30 s while a component's own
+; installer runs, so 10 minutes of silence means it is hung. A stopped call is
+; reported like any other failure and Setup goes on to the finish page: the
+; install page must never be left waiting on a process that will not answer.
+!define DXR_CAT_SILENCE_MS 600000
 
 ; IDC_INTROTEXT of the components page (the text above the list).
 !define DXR_CAT_IDC_TOP 1006
@@ -172,6 +197,14 @@ Var DxrCatDesc5
 Var DxrCatDesc6
 Var DxrCatDesc7
 Var DxrCatDesc8
+Var DxrCatDesc9
+Var DxrCatDesc10
+Var DxrCatDesc11
+Var DxrCatDesc12
+Var DxrCatDesc13
+Var DxrCatDesc14
+Var DxrCatDesc15
+Var DxrCatDesc16
 !endif
 
 ;--------------------------------
@@ -209,6 +242,22 @@ Var DxrCatDesc8
 	SectionEnd
 	Section /o "" DxrCatSlot8
 	SectionEnd
+	Section /o "" DxrCatSlot9
+	SectionEnd
+	Section /o "" DxrCatSlot10
+	SectionEnd
+	Section /o "" DxrCatSlot11
+	SectionEnd
+	Section /o "" DxrCatSlot12
+	SectionEnd
+	Section /o "" DxrCatSlot13
+	SectionEnd
+	Section /o "" DxrCatSlot14
+	SectionEnd
+	Section /o "" DxrCatSlot15
+	SectionEnd
+	Section /o "" DxrCatSlot16
+	SectionEnd
 
 	; Runs after the runtime section (dxr-get, the registry Version value and
 	; the service are in place) and before the conversion-models section, which
@@ -229,6 +278,14 @@ Var DxrCatDesc8
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot6} "$DxrCatDesc6"
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot7} "$DxrCatDesc7"
 	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot8} "$DxrCatDesc8"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot9} "$DxrCatDesc9"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot10} "$DxrCatDesc10"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot11} "$DxrCatDesc11"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot12} "$DxrCatDesc12"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot13} "$DxrCatDesc13"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot14} "$DxrCatDesc14"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot15} "$DxrCatDesc15"
+	!insertmacro MUI_DESCRIPTION_TEXT ${DxrCatSlot16} "$DxrCatDesc16"
 !endif
 !macroend
 
@@ -385,6 +442,14 @@ Function DxrCatPopulate
 	ReadINIStr $DxrCatDesc6 "$DxrCatIni" "item6" "desc"
 	ReadINIStr $DxrCatDesc7 "$DxrCatIni" "item7" "desc"
 	ReadINIStr $DxrCatDesc8 "$DxrCatIni" "item8" "desc"
+	ReadINIStr $DxrCatDesc9 "$DxrCatIni" "item9" "desc"
+	ReadINIStr $DxrCatDesc10 "$DxrCatIni" "item10" "desc"
+	ReadINIStr $DxrCatDesc11 "$DxrCatIni" "item11" "desc"
+	ReadINIStr $DxrCatDesc12 "$DxrCatIni" "item12" "desc"
+	ReadINIStr $DxrCatDesc13 "$DxrCatIni" "item13" "desc"
+	ReadINIStr $DxrCatDesc14 "$DxrCatIni" "item14" "desc"
+	ReadINIStr $DxrCatDesc15 "$DxrCatIni" "item15" "desc"
+	ReadINIStr $DxrCatDesc16 "$DxrCatIni" "item16" "desc"
 	ClearErrors
 FunctionEnd
 
@@ -489,15 +554,25 @@ Function DxrCatInstallOne
 	${EndIf}
 	ClearErrors
 	; --no-runtime: never a second runtime installer inside this one.
-	nsExec::ExecToLog '$R1 install $R8 --yes --no-runtime$R2'
+	Push "catalog: dxr-get install $R8 - started"
+	Call DxrStepLog
+	nsExec::ExecToLog /TIMEOUT=${DXR_CAT_SILENCE_MS} '$R1 install $R8 --yes --no-runtime$R2'
 	Pop $R3
+	Push "catalog: dxr-get install $R8 - returned $R3"
+	Call DxrStepLog
 	${If} $R3 == 0
 		DetailPrint "Catalog: $R9 - done."
 		Return
 	${EndIf}
-	; Exit codes: docs/specs/runtime/dxr-get.md.
+	; Exit codes: docs/specs/runtime/dxr-get.md. nsExec's own two answers
+	; are words, not numbers (#2841).
 	StrCpy $R4 "dxr-get reported $R3"
-	${If} $R3 == 10
+	${If} $R3 == "timeout"
+		StrCpy $R4 "dxr-get stopped answering and was ended after 10 minutes without output"
+		StrCpy $DxrCatRetry 1
+	${ElseIf} $R3 == "error"
+		StrCpy $R4 "dxr-get could not be started"
+	${ElseIf} $R3 == 10
 		StrCpy $R4 "no connection, or the catalog could not be read"
 		StrCpy $DxrCatOffline 1
 	${ElseIf} $R3 == 11
@@ -546,14 +621,23 @@ Function DxrCatInstallDefault
 	${EndIf}
 	ClearErrors
 	DetailPrint "Catalog: installing the default set (dxr-get install --default)"
-	nsExec::ExecToLog '$R1 install --default --yes --no-runtime$R2'
+	Push "catalog: dxr-get install --default - started"
+	Call DxrStepLog
+	nsExec::ExecToLog /TIMEOUT=${DXR_CAT_SILENCE_MS} '$R1 install --default --yes --no-runtime$R2'
 	Pop $R3
+	Push "catalog: dxr-get install --default - returned $R3"
+	Call DxrStepLog
 	${If} $R3 == 0
 		DetailPrint "Catalog: default set - done (items dxr-get skipped are listed above)."
 		Return
 	${EndIf}
 	StrCpy $R4 "dxr-get reported $R3"
-	${If} $R3 == 10
+	${If} $R3 == "timeout"
+		StrCpy $R4 "dxr-get stopped answering and was ended after 10 minutes without output"
+		StrCpy $DxrCatRetry 1
+	${ElseIf} $R3 == "error"
+		StrCpy $R4 "dxr-get could not be started"
+	${ElseIf} $R3 == 10
 		StrCpy $R4 "no connection, or the catalog could not be read"
 	${ElseIf} $R3 == 11
 		StrCpy $R4 "the catalog failed its signature check"
