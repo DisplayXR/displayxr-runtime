@@ -97,6 +97,9 @@ enum conv_readiness_event_type
 	CONV_EV_HOST_CRASH, //!< abnormal host exit or watchdog kill
 	//! The satellite host closed for an update (exit 20): READY / WARMING ->
 	//! WARMING(updating). No crash record, no backoff; the respawn re-warms it.
+	//! FAILED -> WARMING(updating) too (except RESOURCES): the update may
+	//! replace what failed, and a warm cut short by the closing host can land
+	//! as a failure just before its exit does.
 	CONV_EV_HOST_UPDATING,
 	CONV_EV_CRASH_LOOP,       //!< supervisor-declared cutoff (the FSM also counts on its own)
 	CONV_EV_DISABLE,          //!< `conv disable`, Enabled = 0
@@ -140,6 +143,15 @@ enum conv_readiness_event_type
 	 * registry change (CONV_EV_REGISTRY_CHANGED) is the way back.
 	 */
 	CONV_EV_HOST_FAILED,
+	/*!
+	 * A FAILED row with no retry timer (its failure was not retryable) now
+	 * reads retryable from the provider: get_state answers FAILED or ABSENT
+	 * with retryable = 1, e.g. a fresh host after the one that failed, or a
+	 * module that was being installed. Arms the backoff timer (15 s, doubling
+	 * to 10 min); the timer then re-warms the row. FAILED(RESOURCES) keeps
+	 * waiting for a budget change.
+	 */
+	CONV_EV_PROVIDER_RETRYABLE,
 };
 
 /*! @name Event flags (conv_readiness_event::flags) @{ */
@@ -197,6 +209,9 @@ struct conv_readiness
 //! 2 Hz, at least 5 %, and always the step to 100 %). The caller bumps its
 //! status generation only on this bit.
 #define CONV_RD_PROGRESS_DUE (1u << 5)
+//! A FAILED row became retryable and its backoff timer was armed; the state
+//! is unchanged. The caller logs it and bumps its status generation.
+#define CONV_RD_RETRY_ARMED (1u << 6)
 
 /*! @name Progress report rate limit @{ */
 #define CONV_PROGRESS_MIN_NS (CONV_NS_PER_S / 2u)

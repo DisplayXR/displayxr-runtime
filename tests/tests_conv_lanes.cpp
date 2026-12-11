@@ -3194,6 +3194,117 @@ TEST_CASE("satellite: a failed host leaves tasks another live provider backs alo
 	conv_fake_fini(&fb);
 }
 
+namespace {
+
+//! The row's readiness record, copied out of the running core.
+conv_readiness
+row_rd(Core &core, uint32_t provider, uint32_t cap_id)
+{
+	static conv_registry reg; // big; tests run serially
+	conv_core_copy_registry(core.c, &reg);
+	const int32_t ri = conv_registry_find_row(&reg, provider, cap_id);
+	REQUIRE(ri >= 0);
+	return reg.rows[ri].rd;
+}
+
+uint64_t
+row_deadline(Core &core, uint32_t provider, uint32_t cap_id)
+{
+	const conv_readiness rd = row_rd(core, provider, cap_id);
+	return conv_readiness_next_deadline(&rd);
+}
+
+} // namespace
+
+TEST_CASE("satellite: a FAILED row follows its host's close for update; the respawn re-warms it", "[conv_lanes]")
+{
+	// The NeurD install that left the service on open-conversion: Restart
+	// Manager closed the host mid-warm, the cut-short warm replied first (a
+	// non-retryable failure), then the exit 20 arrived. The row used to stay
+	// FAILED with no timer, and selection fell through for good.
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->warm_ms = 5;
+	c->warm_end_state = XRT_CONV_STATE_FAILED; // the warm reply of the closing host
+	{
+		Core core(false);
+		FakeSat *sat = add_satellite(core, f, 100);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_VIEWS_MONO);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_FAILED; }, 2000));
+		{
+			const conv_readiness rd = row_rd(core, 0, 4);
+			REQUIRE_FALSE(rd.retryable);
+			REQUIRE(conv_readiness_next_deadline(&rd) == 0u);
+		}
+
+		// The updated binary warms fine.
+		os_mutex_lock(&f.mtx);
+		c->warm_end_state = 0;
+		os_mutex_unlock(&f.mtx);
+
+		sat->die(20); // CONV_HOST_EXIT_UPDATE
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_WARMING; }, 2000));
+		CHECK(row_rd(core, 0, 4).reason == CONV_REASON_UPDATING);
+		CHECK(row_rd(core, 0, 4).crash_count == 0u);
+
+		sat->revive(); // the installer released the maintenance mutex
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_READY; }, 2000));
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a FAILED row is retried once its provider reads retryable again", "[conv_lanes]")
+{
+	// The other half of the same incident: the respawned host probed while
+	// NeurD was being installed and read it absent (retryable). A failure
+	// recorded as not retryable must not outlive the provider saying so.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->warm_ms = 5;
+	c->warm_end_state = XRT_CONV_STATE_FAILED; // fails, retryable 0
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) >= 0);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_DEPTH_MONO);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+
+		// Not retryable, and the provider agrees: no timer, however long.
+		sleep_ms(300);
+		{
+			const conv_readiness rd = row_rd(core, 0, 1);
+			CHECK(rd.state == XRT_CONV_STATE_FAILED);
+			CHECK_FALSE(rd.retryable);
+			CHECK(conv_readiness_next_deadline(&rd) == 0u);
+		}
+
+		// The provider now reads its module absent, retryable (the Leia
+		// provider's answer while NeurD is not found).
+		os_mutex_lock(&f.mtx);
+		c->state = XRT_CONV_STATE_ABSENT;
+		c->failure_reason = XRT_CONV_FAIL_MODEL;
+		c->retryable = 1;
+		os_mutex_unlock(&f.mtx);
+
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.state == XRT_CONV_STATE_FAILED); // still failed until the timer retries it
+		CHECK(rd.retryable);
+		CHECK(rd.backoff_ns == CONV_BACKOFF_FIRST_NS);
+		const uint64_t due = conv_readiness_next_deadline(&rd);
+		CHECK(due >= rd.failed_ns + CONV_BACKOFF_FIRST_NS);
+		CHECK(due <= rd.failed_ns + CONV_BACKOFF_FIRST_NS + 5 * CONV_NS_PER_S);
+
+		// Armed once: the poll keeps seeing the same answer and changes nothing.
+		sleep_ms(300);
+		CHECK(row_deadline(core, 0, 1) == due);
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("stream: a discontinuity latest-wins skipped rides on the next result acquired", "[conv_lanes]")
 {
 	// #2054: the result right after a reset may be superseded before the

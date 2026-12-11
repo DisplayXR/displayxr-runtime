@@ -157,6 +157,14 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 	} else if ((r & CONV_RD_PROGRESS_DUE) != 0) {
 		// Rate-limited (2 Hz / 5 %): `status --watch` and the dashboard print on a bump.
 		core->status_gen++;
+	} else if ((r & CONV_RD_RETRY_ARMED) != 0) {
+		// Once per failure: the timer is armed, so the poll stops asking.
+		core->status_gen++;
+		U_LOG_W("[conv] %s cap %u (%s): failed%s%s, the provider reads retryable: retrying in %.0f s",
+		        core->reg.providers[provider].id, cap_id, conv_task_name(row->cap.task),
+		        row->rd.reason != 0 ? " reason=" : "",
+		        row->rd.reason != 0 ? conv_reason_name(row->rd.reason) : "", (double)row->rd.backoff_ns / 1e9);
+		os_cond_signal(&core->ctrl_cond);
 	}
 	if ((r & CONV_RD_ACT_REDESCRIBE) != 0 && provider < CONV_REGISTRY_MAX_PROVIDERS) {
 		core->redescribe[provider] = true;
@@ -1645,6 +1653,45 @@ watchdog_locked(struct conv_core *core, uint64_t t)
 	}
 }
 
+/*!
+ * A FAILED row with no retry timer: ask the provider again (registry_mtx held).
+ *
+ * A failure recorded as not retryable stays FAILED until something retries it,
+ * and selection meanwhile falls through to the next provider. When the
+ * provider itself now answers FAILED or ABSENT with retryable = 1 (a fresh
+ * host after the one that failed, a module that was being installed), arm the
+ * ordinary backoff: the timer re-warms the row, and the warm re-reads what the
+ * provider can find. A host that failed for good, a host that is down (its
+ * cached answer is the old one's) and FAILED(RESOURCES) are left alone.
+ */
+static void
+poll_failed_row_locked(struct conv_core *core, uint32_t ri, struct conv_host *host, uint64_t t)
+{
+	struct conv_cap_row *row = &core->reg.rows[ri];
+	const uint32_t p = row->provider;
+	if (row->rd.retry_due_ns != 0 || row->rd.reason == XRT_CONV_FAIL_RESOURCES ||
+	    p >= CONV_REGISTRY_MAX_PROVIDERS || p >= core->reg.provider_count) {
+		return;
+	}
+	if (core->hosts[p].down || core->retrying[p] || core->reg.providers[p].host_failed_reason != 0) {
+		return;
+	}
+	struct xrt_conv_state st;
+	memset(&st, 0, sizeof(st));
+	st.struct_size = (uint32_t)sizeof(st);
+	if (conv_host_get_state(host, row->cap.cap_id, &st) != XRT_SUCCESS) {
+		return;
+	}
+	if ((st.state != XRT_CONV_STATE_FAILED && st.state != XRT_CONV_STATE_ABSENT) || st.retryable == 0 ||
+	    st.failure_reason == XRT_CONV_FAIL_POLICY || st.failure_reason == XRT_CONV_FAIL_RESOURCES) {
+		return;
+	}
+	struct conv_readiness_event ev = mk_ev(CONV_EV_PROVIDER_RETRYABLE, t);
+	ev.reason = st.failure_reason;
+	ev.retryable = true;
+	apply_locked(core, ri, &ev);
+}
+
 static void
 poll_providers_locked(struct conv_core *core, uint64_t t)
 {
@@ -1658,6 +1705,10 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 			continue;
 		}
 		const uint32_t s = row->rd.state;
+		if (s == XRT_CONV_STATE_FAILED) {
+			poll_failed_row_locked(core, i, host, t);
+			continue;
+		}
 		// Cold rows too (leia-conversion#11): a provider failing a sibling's warm
 		// fails this row with it, and get_state is a [C] slot (a cached answer
 		// for a satellite host), so polling it costs nothing.
