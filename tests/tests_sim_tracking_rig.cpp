@@ -18,6 +18,8 @@
 #include "os/os_time.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -36,6 +38,87 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+
+/*
+ * tools/tracking_rig/provider_host.py mirrors these structs in ctypes to load a
+ * provider without the runtime. These asserts pin the header to the numbers the
+ * mirror uses (64-bit); scripts/tests/test_tracking_rig.py reads this block and
+ * checks the ctypes side against the same numbers, so a drift on either side fails.
+ * PROVIDER_HOST_LAYOUT_BEGIN
+ */
+#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFull
+static_assert(sizeof(xrt_tracking_camera_sample) == 192, "xrt_tracking_camera_sample");
+static_assert(offsetof(xrt_tracking_camera_sample, camera_key) == 0, "xrt_tracking_camera_sample.camera_key");
+static_assert(offsetof(xrt_tracking_camera_sample, left_dir) == 128, "xrt_tracking_camera_sample.left_dir");
+static_assert(offsetof(xrt_tracking_camera_sample, left_distance_m) == 140,
+              "xrt_tracking_camera_sample.left_distance_m");
+static_assert(offsetof(xrt_tracking_camera_sample, right_dir) == 144, "xrt_tracking_camera_sample.right_dir");
+static_assert(offsetof(xrt_tracking_camera_sample, right_distance_m) == 156,
+              "xrt_tracking_camera_sample.right_distance_m");
+static_assert(offsetof(xrt_tracking_camera_sample, reserved) == 160, "xrt_tracking_camera_sample.reserved");
+static_assert(sizeof(xrt_tracking_viewer_sample) == 272, "xrt_tracking_viewer_sample");
+static_assert(offsetof(xrt_tracking_viewer_sample, struct_size) == 0, "xrt_tracking_viewer_sample.struct_size");
+static_assert(offsetof(xrt_tracking_viewer_sample, flags) == 4, "xrt_tracking_viewer_sample.flags");
+static_assert(offsetof(xrt_tracking_viewer_sample, capture_ns) == 8, "xrt_tracking_viewer_sample.capture_ns");
+static_assert(offsetof(xrt_tracking_viewer_sample, left_eye) == 16, "xrt_tracking_viewer_sample.left_eye");
+static_assert(offsetof(xrt_tracking_viewer_sample, right_eye) == 28, "xrt_tracking_viewer_sample.right_eye");
+static_assert(offsetof(xrt_tracking_viewer_sample, head_position) == 40, "xrt_tracking_viewer_sample.head_position");
+static_assert(offsetof(xrt_tracking_viewer_sample, head_orientation) == 52,
+              "xrt_tracking_viewer_sample.head_orientation");
+static_assert(offsetof(xrt_tracking_viewer_sample, confidence) == 68, "xrt_tracking_viewer_sample.confidence");
+static_assert(offsetof(xrt_tracking_viewer_sample, screen_hint) == 72, "xrt_tracking_viewer_sample.screen_hint");
+static_assert(offsetof(xrt_tracking_viewer_sample, camera) == 76, "xrt_tracking_viewer_sample.camera");
+static_assert(sizeof(xrt_tracking_sink) == 56, "xrt_tracking_sink");
+static_assert(offsetof(xrt_tracking_sink, struct_size) == 0, "xrt_tracking_sink.struct_size");
+static_assert(offsetof(xrt_tracking_sink, reserved_0) == 4, "xrt_tracking_sink.reserved_0");
+static_assert(offsetof(xrt_tracking_sink, push) == 8, "xrt_tracking_sink.push");
+static_assert(offsetof(xrt_tracking_sink, ctx) == 16, "xrt_tracking_sink.ctx");
+static_assert(offsetof(xrt_tracking_sink, reserved) == 24, "xrt_tracking_sink.reserved");
+static_assert(sizeof(xrt_tracking_host_display_geometry) == 24, "xrt_tracking_host_display_geometry");
+static_assert(offsetof(xrt_tracking_host_display_geometry, struct_size) == 0,
+              "xrt_tracking_host_display_geometry.struct_size");
+static_assert(offsetof(xrt_tracking_host_display_geometry, display_width_m) == 4,
+              "xrt_tracking_host_display_geometry.display_width_m");
+static_assert(offsetof(xrt_tracking_host_display_geometry, display_height_m) == 8,
+              "xrt_tracking_host_display_geometry.display_height_m");
+static_assert(offsetof(xrt_tracking_host_display_geometry, nominal_viewer_x_m) == 12,
+              "xrt_tracking_host_display_geometry.nominal_viewer_x_m");
+static_assert(offsetof(xrt_tracking_host_display_geometry, nominal_viewer_y_m) == 16,
+              "xrt_tracking_host_display_geometry.nominal_viewer_y_m");
+static_assert(offsetof(xrt_tracking_host_display_geometry, nominal_viewer_z_m) == 20,
+              "xrt_tracking_host_display_geometry.nominal_viewer_z_m");
+static_assert(sizeof(xrt_tracking_plugin_host_iface) == 120, "xrt_tracking_plugin_host_iface");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, struct_size) == 0, "xrt_tracking_plugin_host_iface.struct_size");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, host_api_version) == 4,
+              "xrt_tracking_plugin_host_iface.host_api_version");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, get_setting) == 8, "xrt_tracking_plugin_host_iface.get_setting");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, get_display_geometry) == 16,
+              "xrt_tracking_plugin_host_iface.get_display_geometry");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, get_camera_pose) == 24,
+              "xrt_tracking_plugin_host_iface.get_camera_pose");
+static_assert(offsetof(xrt_tracking_plugin_host_iface, reserved) == 32, "xrt_tracking_plugin_host_iface.reserved");
+static_assert(sizeof(xrt_tracking_provider_info) == 304, "xrt_tracking_provider_info");
+static_assert(offsetof(xrt_tracking_provider_info, struct_size) == 0, "xrt_tracking_provider_info.struct_size");
+static_assert(offsetof(xrt_tracking_provider_info, tracks) == 4, "xrt_tracking_provider_info.tracks");
+static_assert(offsetof(xrt_tracking_provider_info, typical_latency_ns) == 8,
+              "xrt_tracking_provider_info.typical_latency_ns");
+static_assert(offsetof(xrt_tracking_provider_info, source) == 16, "xrt_tracking_provider_info.source");
+static_assert(offsetof(xrt_tracking_provider_info, camera_key) == 144, "xrt_tracking_provider_info.camera_key");
+static_assert(offsetof(xrt_tracking_provider_info, reserved) == 272, "xrt_tracking_provider_info.reserved");
+static_assert(offsetof(xrt_tracking_plugin_iface, struct_size) == 0, "xrt_tracking_plugin_iface.struct_size");
+static_assert(offsetof(xrt_tracking_plugin_iface, reserved_0) == 4, "xrt_tracking_plugin_iface.reserved_0");
+static_assert(offsetof(xrt_tracking_plugin_iface, id) == 8, "xrt_tracking_plugin_iface.id");
+static_assert(offsetof(xrt_tracking_plugin_iface, display_name) == 16, "xrt_tracking_plugin_iface.display_name");
+static_assert(offsetof(xrt_tracking_plugin_iface, vendor) == 24, "xrt_tracking_plugin_iface.vendor");
+static_assert(offsetof(xrt_tracking_plugin_iface, version) == 32, "xrt_tracking_plugin_iface.version");
+static_assert(offsetof(xrt_tracking_plugin_iface, probe) == 40, "xrt_tracking_plugin_iface.probe");
+static_assert(offsetof(xrt_tracking_plugin_iface, describe) == 48, "xrt_tracking_plugin_iface.describe");
+static_assert(offsetof(xrt_tracking_plugin_iface, start) == 56, "xrt_tracking_plugin_iface.start");
+static_assert(offsetof(xrt_tracking_plugin_iface, stop) == 64, "xrt_tracking_plugin_iface.stop");
+static_assert(offsetof(xrt_tracking_plugin_iface, get_status) == 72, "xrt_tracking_plugin_iface.get_status");
+static_assert(offsetof(xrt_tracking_plugin_iface, destroy) == 80, "xrt_tracking_plugin_iface.destroy");
+#endif
+// PROVIDER_HOST_LAYOUT_END
 
 using Catch::Approx;
 
@@ -219,7 +302,7 @@ TEST_CASE("sim_tracking rig: sample rule", "[sim_tracking_rig]")
 		sim_tracking_rig_msg m{};
 		REQUIRE(parse("DXRRIG1 1 1 0.10 0.02 0.5 0.163 0.02 0.5", &m));
 		const int64_t t0 = 5000000000LL;
-		REQUIRE(sim_tracking_rig_accept(&st, &m, t0));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, t0, 250000000));
 		sim_tracking_rig_make_sample(&st, t0 + 100000000, 250000000, nominal, 0.064f, &s);
 		CHECK((s.flags & XRT_TRACKING_SAMPLE_TRACKING) != 0);
 		CHECK(s.capture_ns == t0);
@@ -236,7 +319,7 @@ TEST_CASE("sim_tracking rig: sample rule", "[sim_tracking_rig]")
 	{
 		sim_tracking_rig_msg m{};
 		REQUIRE(parse("DXRRIG1 1 0 0 0 0.5 0.06 0 0.5", &m));
-		REQUIRE(sim_tracking_rig_accept(&st, &m, 1000));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, 1000, 250000000));
 		sim_tracking_rig_make_sample(&st, 2000, 250000000, nominal, 0.064f, &s);
 		CHECK((s.flags & XRT_TRACKING_SAMPLE_TRACKING) == 0);
 	}
@@ -246,13 +329,13 @@ TEST_CASE("sim_tracking rig: sample rule", "[sim_tracking_rig]")
 		sim_tracking_rig_msg m{};
 		const int64_t now = 10000000000LL;
 		REQUIRE(parse("DXRRIG1 1 1 0 0 0.5 0.06 0 0.5 9990000000", &m));
-		REQUIRE(sim_tracking_rig_accept(&st, &m, now));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, now, 250000000));
 		CHECK(st.capture_ns == 9990000000LL);
 		REQUIRE(parse("DXRRIG1 2 1 0 0 0.5 0.06 0 0.5 20000000000", &m)); // in the future
-		REQUIRE(sim_tracking_rig_accept(&st, &m, now));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, now, 250000000));
 		CHECK(st.capture_ns == now);
 		REQUIRE(parse("DXRRIG1 3 1 0 0 0.5 0.06 0 0.5 1000", &m)); // a different clock (~10 s old)
-		REQUIRE(sim_tracking_rig_accept(&st, &m, now));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, now, 250000000));
 		CHECK(st.capture_ns == now);
 	}
 
@@ -260,14 +343,27 @@ TEST_CASE("sim_tracking rig: sample rule", "[sim_tracking_rig]")
 	{
 		sim_tracking_rig_msg m{};
 		REQUIRE(parse("DXRRIG1 50 1 0.01 0 0.5 0.07 0 0.5", &m));
-		REQUIRE(sim_tracking_rig_accept(&st, &m, 1000));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, 1000, 250000000));
 		REQUIRE(parse("DXRRIG1 49 1 0.99 0 0.5 0.99 0 0.5", &m));
-		CHECK_FALSE(sim_tracking_rig_accept(&st, &m, 2000));
+		CHECK_FALSE(sim_tracking_rig_accept(&st, &m, 2000, 250000000));
 		CHECK(st.reordered == 1);
 		CHECK(st.last.left[0] == Approx(0.01f));
 		REQUIRE(parse("DXRRIG1 0 1 0.02 0 0.5 0.08 0 0.5", &m));
-		CHECK(sim_tracking_rig_accept(&st, &m, 3000));
+		CHECK(sim_tracking_rig_accept(&st, &m, 3000, 250000000));
 		CHECK(st.last.left[0] == Approx(0.02f));
+	}
+
+	SECTION("a lower sequence after a pause longer than the timeout is a restart, not a late datagram")
+	{
+		sim_tracking_rig_msg m{};
+		REQUIRE(parse("DXRRIG1 500 1 0.01 0 0.5 0.07 0 0.5", &m));
+		REQUIRE(sim_tracking_rig_accept(&st, &m, 1000000000LL, 250000000));
+		REQUIRE(parse("DXRRIG1 40 1 0.03 0 0.5 0.09 0 0.5", &m));
+		CHECK_FALSE(sim_tracking_rig_accept(&st, &m, 1100000000LL, 250000000)); // 100 ms later: late
+		CHECK(sim_tracking_rig_accept(&st, &m, 1400000000LL, 250000000));       // 400 ms quiet: restart
+		CHECK(st.last.seq == 40);
+		CHECK(st.last.left[0] == Approx(0.03f));
+		CHECK(st.reordered == 1);
 	}
 }
 
@@ -318,7 +414,12 @@ TEST_CASE("sim_tracking SOURCE=rig: provider ABI end to end over loopback UDP", 
 	REQUIRE(iface->start(inst, &sink) == XRT_SUCCESS);
 
 	// The synchronous first sample: nominal, not tracking; no rig yet.
-	REQUIRE(wait_until([] { return !g_samples.empty(); }, 500));
+	REQUIRE(wait_until(
+	    [] {
+		    std::lock_guard<std::mutex> g(g_lock);
+		    return !g_samples.empty();
+	    },
+	    500));
 	CHECK((last_sample().flags & XRT_TRACKING_SAMPLE_TRACKING) == 0);
 	CHECK(iface->get_status(inst) == XRT_TRACKING_PROVIDER_STATUS_NO_SOURCE);
 

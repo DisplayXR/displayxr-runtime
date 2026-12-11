@@ -14,9 +14,14 @@ provider turns into viewer samples (src/xrt/drivers/sim_tracking/sim_tracking_ri
 Every pose sent is also the ground truth for tracking_accuracy.py, so a run
 can log it (--log, NDJSON: {"t_ns", "tracking", "left", "right"}).
 
-Enable the provider first (no admin needed for a per-user setting):
+Point the provider at the rig in the environment of the process that runs it,
+so nothing persists and a running service keeps its own setting:
 
-    displayxr-cli tracking set sim-tracking SOURCE rig
+    set DXR_TRACKING_SIM_TRACKING_SOURCE=rig      (measure.py: --env DXR_TRACKING_SIM_TRACKING_SOURCE=rig)
+
+The persisted `displayxr-cli tracking set sim-tracking SOURCE rig` also works,
+but then a running service binds port 6790 too, and the CLI that measure.py
+starts cannot.
 
 Examples:
 

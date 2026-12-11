@@ -29,6 +29,7 @@ typedef SOCKET rig_socket_t;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -131,9 +132,15 @@ sim_tracking_rig_parse(const char *buf, size_t len, struct sim_tracking_rig_msg 
 }
 
 bool
-sim_tracking_rig_accept(struct sim_tracking_rig_state *st, const struct sim_tracking_rig_msg *m, int64_t recv_ns)
+sim_tracking_rig_accept(struct sim_tracking_rig_state *st,
+                        const struct sim_tracking_rig_msg *m,
+                        int64_t recv_ns,
+                        int64_t restart_after_ns)
 {
-	if (st->have && m->seq < st->last.seq && m->seq > 1) {
+	// A lower sequence is a late datagram, unless the rig restarted: it counts from 0 or 1 again,
+	// or it went quiet for longer than the timeout first (a positioner may restart at any number).
+	const bool restarted = m->seq <= 1 || recv_ns - st->recv_ns > restart_after_ns;
+	if (st->have && m->seq < st->last.seq && !restarted) {
 		st->reordered++;
 		return false;
 	}
@@ -143,6 +150,7 @@ sim_tracking_rig_accept(struct sim_tracking_rig_state *st, const struct sim_trac
 	}
 	st->last = *m;
 	st->capture_ns = cap;
+	st->recv_ns = recv_ns;
 	st->have = true;
 	st->received++;
 	return true;
@@ -222,21 +230,41 @@ rig_run(void *ptr)
 	struct sim_tracking_rig *r = (struct sim_tracking_rig *)ptr;
 	os_thread_helper_name(&r->oth, "sim-tracking-rig");
 	bool warned_bad = false;
+	bool warned_order = false;
 	int64_t last_push_ns = 0;
+	const int64_t wait_us = r->interval_ns / 1000 > 0 ? r->interval_ns / 1000 : 1000;
 	os_thread_helper_lock(&r->oth);
 	while (os_thread_helper_is_running_locked(&r->oth)) {
 		os_thread_helper_unlock(&r->oth);
 
 		char buf[512];
-		// The socket's receive timeout bounds this wait (and so stop()'s join).
-		const int got = (int)recv(r->fd, buf, (int)sizeof(buf), 0);
+		int got = 0;
+		// select() bounds this wait (and so stop()'s join) to one push interval.
+		fd_set rd;
+		FD_ZERO(&rd);
+		FD_SET(r->fd, &rd);
+		struct timeval tv;
+		tv.tv_sec = (long)(wait_us / 1000000);
+		tv.tv_usec = (long)(wait_us % 1000000);
+		if (select((int)r->fd + 1, &rd, NULL, NULL, &tv) > 0 && FD_ISSET(r->fd, &rd)) {
+			got = (int)recv(r->fd, buf, (int)sizeof(buf), 0);
+		}
 		const int64_t now = (int64_t)os_monotonic_get_ns();
 		if (got > 0) {
 			struct sim_tracking_rig_msg m;
 			bool taken = false;
 			os_mutex_lock(&r->mutex);
 			if (sim_tracking_rig_parse(buf, (size_t)got, &m)) {
-				taken = sim_tracking_rig_accept(&r->state, &m, now);
+				const uint64_t last_seq = r->state.last.seq;
+				taken = sim_tracking_rig_accept(&r->state, &m, now, r->timeout_ns);
+				if (!taken && !warned_order) {
+					warned_order = true;
+					U_LOG_W(
+					    "sim-tracking rig: dropped datagram seq %llu, older than seq %llu "
+					    "(a restarted rig must count from 0 or pause longer than "
+					    "RIG_TIMEOUT_MS; further drops are counted, not logged).",
+					    (unsigned long long)m.seq, (unsigned long long)last_seq);
+				}
 			} else {
 				r->state.rejected++;
 				if (!warned_bad) {
@@ -315,6 +343,11 @@ sim_tracking_rig_start(uint16_t port,
 		rig_free(r);
 		return NULL;
 	}
+#ifdef XRT_OS_WINDOWS
+	// No other process may bind the same port over us (Windows otherwise allows it with SO_REUSEADDR).
+	BOOL excl = TRUE;
+	setsockopt(r->fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&excl, sizeof(excl));
+#endif
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -326,18 +359,6 @@ sim_tracking_rig_start(uint16_t port,
 		rig_free(r);
 		return NULL;
 	}
-	// Wake at least once per interval, so stop() joins promptly and a quiet rig still pushes.
-	const int64_t wait_ms = r->interval_ns / 1000000 > 0 ? r->interval_ns / 1000000 : 1;
-#ifdef XRT_OS_WINDOWS
-	DWORD tv = (DWORD)wait_ms;
-	setsockopt(r->fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-#else
-	struct timeval tv;
-	tv.tv_sec = (time_t)(wait_ms / 1000);
-	tv.tv_usec = (suseconds_t)((wait_ms % 1000) * 1000);
-	setsockopt(r->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-
 	// One sample synchronously, so the first locate after start() has data (not tracking yet).
 	push_now(r);
 

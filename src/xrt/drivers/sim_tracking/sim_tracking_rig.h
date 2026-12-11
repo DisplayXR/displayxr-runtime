@@ -74,6 +74,7 @@ struct sim_tracking_rig_state
 	bool have; //!< at least one datagram arrived
 	struct sim_tracking_rig_msg last;
 	int64_t capture_ns; //!< the sample time of @ref last (its t_ns, or its arrival)
+	int64_t recv_ns;    //!< when @ref last arrived (host clock)
 	uint64_t received;  //!< datagrams accepted
 	uint64_t rejected;  //!< datagrams that did not parse
 	uint64_t reordered; //!< datagrams dropped as older than @ref last (seq went back)
@@ -87,7 +88,10 @@ struct sim_tracking_rig_state
  * a restart (seq 0..1 after a larger one). Returns whether it was taken.
  */
 bool
-sim_tracking_rig_accept(struct sim_tracking_rig_state *st, const struct sim_tracking_rig_msg *m, int64_t recv_ns);
+sim_tracking_rig_accept(struct sim_tracking_rig_state *st,
+                        const struct sim_tracking_rig_msg *m,
+                        int64_t recv_ns,
+                        int64_t restart_after_ns);
 
 /*!
  * The sample to push at @p now_ns. Before the first datagram the eyes sit at

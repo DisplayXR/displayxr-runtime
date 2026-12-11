@@ -10,7 +10,8 @@ streams, stops the command by closing its stdin, then scores the run with
 tracking_accuracy.py. Everything lands in --out:
 
   truth.ndjson     what the rig sent
-  reported.ndjson  what the tracker printed
+  reported.ndjson  what the tracker printed, each sample stamped with
+                   "recv_ns" (when this script read it, on the rig's clock)
   score.json       tracking_accuracy's result
   chart.png        rig vs tracker over time, and the error
   summary.txt      the verdict in words
@@ -18,7 +19,15 @@ tracking_accuracy.py. Everything lands in --out:
 The rig only has to drive a real camera's mount for the numbers to mean
 something about a real tracker. With `--provider sim-tracking` and the
 provider's SOURCE=rig the tracker IS the rig, which measures the pipeline
-itself (error ~0, lag = transport): the zero point every real score sits on.
+itself (error ~0, timestamp error ~0, lag = transport from the rig through the
+provider and the CLI to this script): the zero point every real score sits on.
+
+Lag is end to end, from the arrival stamps; the tracker's own time stamps
+give only its timestamp error (see tracking_accuracy.py).
+
+With no --max-* / --min-coverage limit the verdict is UNGATED: measured, not
+judged. A tracker command that reports an error or exits badly after it
+started fails the run whatever the numbers say.
 
 Examples:
 
@@ -53,13 +62,20 @@ def default_cli():
 
 
 class Recorder:
-    """Reads a child's stdout line by line into a list (and a file), on its own thread."""
+    """Reads a child's stdout line by line into a list (and a file), on its own thread.
 
-    def __init__(self, proc, path):
+    Every line tracking_accuracy can read as a sample (either shape) is kept and
+    stamped with recv_ns, the moment it was read, on the rig's clock. Error
+    records are kept apart: before the first sample they mean "did not start",
+    after it they fail the run."""
+
+    def __init__(self, proc, path, clock=None):
         self.proc = proc
+        self.clock = clock or rig_feed.now_ns
         self.lines = []
         self.hello = None
-        self.error = None
+        self.error = None          # an error before the first sample
+        self.late_errors = []      # errors after it
         self.f = open(path, "w", encoding="utf-8")
         self.t = threading.Thread(target=self._run, daemon=True)
         self.first_sample = threading.Event()
@@ -67,24 +83,45 @@ class Recorder:
 
     def _run(self):
         for raw in self.proc.stdout:
+            recv = self.clock()
             ln = raw.strip()
             if not ln:
                 continue
-            self.f.write(ln + "\n")
             try:
                 o = json.loads(ln)
             except ValueError:
+                self.f.write(ln + "\n")
                 continue
-            if o.get("type") == "hello":
+            if isinstance(o, dict) and o.get("type") == "hello":
                 self.hello = o
-            elif o.get("type") == "error":
-                self.error = o
-                self.first_sample.set()
-            elif o.get("type") == "sample":
+            elif isinstance(o, dict) and o.get("type") == "error":
+                if self.first_sample.is_set():
+                    self.late_errors.append(o)
+                else:
+                    self.error = o
+                    self.first_sample.set()
+            elif ta.parse_line(o) is not None:
+                o["recv_ns"] = recv
+                ln = json.dumps(o)
                 self.lines.append(ln)
                 self.first_sample.set()
+            self.f.write(ln + "\n")
         self.f.close()
         self.first_sample.set()
+
+
+def tracker_failures(rec, exited_early, stop_timed_out, returncode):
+    """Why the tracker command failed after it started (empty when it did not)."""
+    why = []
+    for e in rec.late_errors:
+        why.append("tracker error after start: %s" % (e.get("reason") or e.get("message") or json.dumps(e)))
+    if exited_early:
+        why.append("tracker exited during the run (code %s)" % returncode)
+    elif stop_timed_out:
+        why.append("tracker did not stop within 5 s of its stdin closing")
+    elif returncode not in (0, None):
+        why.append("tracker exited with code %s" % returncode)
+    return why
 
 
 def main(argv=None):
@@ -110,6 +147,8 @@ def main(argv=None):
     ap.add_argument("--max-p95-mm", type=float, default=None)
     ap.add_argument("--max-lag-ms", type=float, default=None)
     ap.add_argument("--min-coverage", type=float, default=None)
+    ap.add_argument("--fresh-ms", type=float, default=150.0)
+    ap.add_argument("--min-motion-mm", type=float, default=20.0)
     ap.add_argument("--title", default=None)
     a = ap.parse_args(argv)
 
@@ -156,16 +195,28 @@ def main(argv=None):
     finally:
         feed.close()
     time.sleep(0.4)  # the tracker's tail
+    exited_early = proc.poll() is not None
+    stop_timed_out = False
     try:
         proc.stdin.close()  # the CLI's stop
-        proc.wait(5.0)
     except Exception:
+        pass
+    try:
+        proc.wait(5.0)
+    except subprocess.TimeoutExpired:
+        stop_timed_out = True
         proc.kill()
+        proc.wait()
     rec.t.join(2.0)
 
     truth = ta.load(os.path.join(a.out, "truth.ndjson"))
     rep = ta.load(rec.lines)
-    res = ta.score(truth, rep, max_p95_mm=a.max_p95_mm, max_lag_limit_ms=a.max_lag_ms, min_coverage=a.min_coverage)
+    res = ta.score(truth, rep, max_p95_mm=a.max_p95_mm, max_lag_limit_ms=a.max_lag_ms, min_coverage=a.min_coverage,
+                   fresh_ms=a.fresh_ms, min_motion_mm=a.min_motion_mm)
+    bad = tracker_failures(rec, exited_early, stop_timed_out, proc.returncode)
+    if bad:
+        res["fail_reasons"] = bad + res["fail_reasons"]
+        res["verdict"] = "FAIL"
     res["run"] = {"provider": a.provider, "source": (rec.hello or {}).get("source"), "poses_sent": n,
                   "duration_s": duration, "trajectory": "steps " + a.steps if a.steps else "sweep %.3f m / %.1f s" % (a.sweep, a.period)}
     with open(os.path.join(a.out, "score.json"), "w", encoding="utf-8") as f:
@@ -179,7 +230,7 @@ def main(argv=None):
     except ImportError:
         pass
     print(text)
-    return 0 if res["verdict"] == "PASS" else 1
+    return 1 if res["verdict"] == "FAIL" else 0
 
 
 if __name__ == "__main__":

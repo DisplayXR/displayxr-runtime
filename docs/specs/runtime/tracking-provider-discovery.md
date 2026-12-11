@@ -860,12 +860,15 @@ or a stage, a tripod at a measured spot, or a script) sends one ASCII datagram p
 `127.0.0.1:RIG_PORT`: `DXRRIG1 <seq> <tracking 0|1> lx ly lz rx ry rz [t_ns]` — the two eyes (a
 stereo camera's two lenses) in display space, metres, and optionally when the rig measured them
 on the host's monotonic clock (`os_monotonic_get_ns`; an implausible time falls back to the
-arrival time). Out-of-order datagrams are dropped, a restarted sender (seq 0/1) is taken, and a
-rig that goes quiet is reported as tracking lost after `RIG_TIMEOUT_MS`. The rig is the
+arrival time). Out-of-order datagrams are dropped (the first drop is logged once); a restarted
+sender is taken when it counts from 0/1 again or when it was quiet longer than `RIG_TIMEOUT_MS`
+first, and a rig that goes quiet is reported as tracking lost after `RIG_TIMEOUT_MS`. The rig is the
 vendor-neutral **ground truth**: it drives the views of a display that accepts an external viewer,
 and it is what `tools/tracking_rig/tracking_accuracy.py` scores any tracker's reported eyes
-against (error in mm with the lag removed and as served, lag, coverage, false tracking, error per
-screen zone). `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
+against: error in mm at the tracker's own time stamps and as served at arrival; end-to-end lag from
+when samples reached the host, kept apart from the tracker's timestamp error; coverage and false
+tracking on a fixed time grid, where silence counts as lost; error per screen zone. With no limit
+given the verdict is `UNGATED`, not `PASS`, and a still rig reports no lag. `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
 `measure.py` runs a rig trajectory against a tracker command and scores it;
 `provider_host.py` hosts a provider binary straight from a path (no HKLM registration) and prints
 the same NDJSON as `tracking calibrate --watch --json`. Wire format and sample rule:

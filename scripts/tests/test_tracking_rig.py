@@ -7,17 +7,24 @@ The scorer is checked against synthetic trackers whose faults are known
 the score. Pure Python, like the tools, so this runs on the lint runner.
 """
 
+import ctypes
 import json
 import math
 import os
 import random
+import re
 import socket
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "tracking_rig"))
+import measure  # noqa: E402
+import provider_host  # noqa: E402
 import rig_feed  # noqa: E402
 import tracking_accuracy as ta  # noqa: E402
+
+REPO = os.path.join(os.path.dirname(__file__), "..", "..")
 
 MS = 1000000
 
@@ -196,6 +203,137 @@ class TestScore(unittest.TestCase):
         self.assertIsNone(T.at(250 * MS))
         T = ta.Truth([a, b], max_gap_ns=10**9)
         self.assertAlmostEqual(T.at(250 * MS)[1][0], 0.5)
+
+
+class TestVerdictAndTiming(unittest.TestCase):
+    """The review's cases: no limits, a silent tracker, arrival lag, a still rig."""
+
+    def test_no_limits_is_ungated_not_pass(self):
+        tr = truth_sweep()
+        bad = fake_tracker(tr, bias=(0.3, 0, 0), drop=[(0.2, 7.9)])
+        res = ta.score(tr, bad)
+        self.assertEqual(res["verdict"], "UNGATED")
+        self.assertIn("measured, not judged", ta.summary_text(res))
+
+    def test_silence_counts_as_not_tracking(self):
+        tr = truth_sweep(seconds=10)
+        rep = [s for s in fake_tracker(tr) if s.t - tr[0].t < 10**9]  # reports only in the first second
+        res = ta.score(tr, rep, lag_ns=0, min_coverage=0.95)
+        self.assertAlmostEqual(res["coverage"], 0.1, delta=0.02)
+        self.assertEqual(res["verdict"], "FAIL")
+
+    def test_lag_comes_from_arrival_not_the_tracker_stamp(self):
+        tr = truth_sweep()
+        rep = fake_tracker(tr)  # perfect stamps...
+        for s in rep:
+            s.recv = s.t + 200 * MS  # ...delivered 200 ms late
+        res = ta.score(tr, rep, max_lag_limit_ms=50)
+        self.assertEqual(res["lag_basis"], "arrival")
+        self.assertAlmostEqual(res["lag_ms"], 200.0, delta=1.0)
+        self.assertAlmostEqual(res["timestamp_error_ms"], 0.0, delta=0.5)
+        self.assertLess(res["error"]["both"]["p95_mm"], 0.1)        # right about where, at its stamp
+        self.assertGreater(res["served_error"]["both"]["p95_mm"], 20)  # late as served
+        self.assertEqual(res["verdict"], "FAIL")
+
+    def test_without_arrival_the_lag_says_it_is_from_stamps(self):
+        tr = truth_sweep()
+        res = ta.score(tr, fake_tracker(tr, lag_ms=40.0))
+        self.assertEqual(res["lag_basis"], "capture")
+        self.assertIn("own time stamps", ta.summary_text(res))
+
+    def test_still_rig_has_no_lag(self):
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        rep = [ta.Sample(s.t, True, s.left, s.right, s.t + 5 * MS) for s in hold]
+        res = ta.score(hold, rep, max_lag_limit_ms=10, max_p95_mm=1)
+        self.assertIsNone(res["lag_ms"])
+        self.assertIsNone(res["timestamp_error_ms"])
+        self.assertIn("no timing signal", res["lag_note"])
+        self.assertEqual(res["verdict"], "PASS")
+
+    def test_flat_error_resolves_to_zero_shift(self):
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0, 0, 0.6], 0.063)) for i in range(300)]
+        self.assertEqual(ta.estimate_lag(ta.Truth(hold), hold), 0)
+
+    def test_identical_logs_score_clean_at_loss_edges(self):
+        tr = truth_sweep(seconds=6, lost=[(2.0, 3.0)])
+        res = ta.score(tr, [ta.Sample(s.t, s.tracking, s.left, s.right, s.t) for s in tr])
+        self.assertEqual(res["coverage"], 1.0)
+        self.assertEqual(res["false_tracking"], 0.0)
+
+    def test_exact_lookup_ignores_the_next_sample(self):
+        a = ta.Sample(0, True, [0, 0, 0], [0, 0, 0])
+        b = ta.Sample(500 * MS, False, [1, 0, 0], [1, 0, 0])
+        self.assertTrue(ta.Truth([a, b]).at(0)[0])
+        self.assertTrue(ta.Truth([a, b], max_gap_ns=10).at(0)[0])  # also right before a gap
+
+
+class FakeProc:
+    def __init__(self, lines):
+        self.stdout = iter(lines)
+
+
+class TestMeasureRecorder(unittest.TestCase):
+    def record(self, lines):
+        d = tempfile.mkdtemp()
+        clock = iter(range(1000, 10**6, 10))
+        rec = measure.Recorder(FakeProc(lines), os.path.join(d, "r.ndjson"), clock=lambda: next(clock))
+        rec.t.join(5)
+        return rec
+
+    def test_both_sample_shapes_are_kept_and_stamped(self):
+        rec = self.record([
+            json.dumps({"type": "hello", "provider": "x"}) + "\n",
+            json.dumps({"t_ns": 4, "tracking": True, "left": [0, 0, 0.6], "right": [0.06, 0, 0.6]}) + "\n",
+            json.dumps({"type": "sample", "capture_ns": 5, "display": {"left_eye": [0, 0, 0.6],
+                                                                     "right_eye": [0.06, 0, 0.6]}}) + "\n",
+        ])
+        self.assertTrue(rec.first_sample.is_set())
+        got = ta.load(rec.lines)
+        self.assertEqual(len(got), 2)
+        self.assertTrue(all(s.recv is not None for s in got))
+
+    def test_an_error_after_start_fails_the_run(self):
+        rec = self.record([
+            json.dumps({"t_ns": 4, "tracking": True, "left": [0, 0, 0.6], "right": [0.06, 0, 0.6]}) + "\n",
+            json.dumps({"type": "error", "reason": "camera lost"}) + "\n",
+        ])
+        self.assertIsNone(rec.error)
+        why = measure.tracker_failures(rec, False, False, 0)
+        self.assertEqual(len(why), 1)
+        self.assertIn("camera lost", why[0])
+
+    def test_bad_exits_fail_the_run(self):
+        rec = self.record([])
+        self.assertEqual(measure.tracker_failures(rec, False, False, 0), [])
+        self.assertIn("exited during", measure.tracker_failures(rec, True, False, 2)[0])
+        self.assertIn("did not stop", measure.tracker_failures(rec, False, True, -9)[0])
+        self.assertIn("code 3", measure.tracker_failures(rec, False, False, 3)[0])
+
+
+@unittest.skipUnless(ctypes.sizeof(ctypes.c_void_p) == 8, "the pinned layout is the 64-bit one")
+class TestProviderHostLayout(unittest.TestCase):
+    """provider_host.py's ctypes structs against the numbers the C test asserts on the header."""
+
+    def test_ctypes_matches_the_header_asserts(self):
+        with open(os.path.join(REPO, "tests", "tests_sim_tracking_rig.cpp"), encoding="utf-8") as f:
+            src = f.read()
+        block = src.split("PROVIDER_HOST_LAYOUT_BEGIN", 1)[1].split("PROVIDER_HOST_LAYOUT_END", 1)[0]
+        cls = {"xrt_tracking_camera_sample": provider_host.CameraSample,
+               "xrt_tracking_viewer_sample": provider_host.ViewerSample,
+               "xrt_tracking_sink": provider_host.Sink,
+               "xrt_tracking_host_display_geometry": provider_host.Geometry,
+               "xrt_tracking_plugin_host_iface": provider_host.HostIface,
+               "xrt_tracking_provider_info": provider_host.ProviderInfo,
+               "xrt_tracking_plugin_iface": provider_host.PluginIface}
+        n = 0
+        for name, val in re.findall(r"sizeof\((\w+)\) == (\d+)", block):
+            self.assertEqual(ctypes.sizeof(cls[name]), int(val), name)
+            n += 1
+        for name, field, val in re.findall(r"offsetof\((\w+), (\w+)\) == (\d+)", block):
+            self.assertEqual(getattr(cls[name], field).offset, int(val), "%s.%s" % (name, field))
+            n += 1
+        # every mirrored field is pinned
+        self.assertEqual(n, sum(len(c._fields_) for c in cls.values()) + len(cls) - 1)
 
 
 if __name__ == "__main__":
