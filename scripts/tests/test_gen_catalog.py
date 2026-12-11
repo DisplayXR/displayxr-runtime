@@ -1960,7 +1960,7 @@ class ProbeResolution(unittest.TestCase):
                 sums_override=None, with_sums=True, extra=None):
         files = {}
         table = {"win": ("leiasr-probe-win64.exe", self.WIN), "arm": ("leiasr-probe-winarm64.exe", self.ARM),
-                 "lin": ("leiasr-probe-linux-x86_64", self.LIN), "mac": ("leiasr-probe-macos-universal.zip", self.MAC)}
+                 "lin": ("leiasr-probe-linux-x86_64", self.LIN), "mac": ("leiasr-probe-macos", self.MAC)}
         for n in names:
             files[table[n][0]] = table[n][1]
         files.update(extra or {})
@@ -2008,7 +2008,10 @@ class ProbeResolution(unittest.TestCase):
         self.assertEqual(w["size"], len(self.WIN))
         self.assertEqual(w["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
         self.assertTrue(all(u.startswith("https://") for u in w["urls"]))
-        self.assertEqual(rule["assets"]["macos-arm64"]["signature"], {"kind": "developer_id"})
+        m = rule["assets"]["macos-arm64"]
+        self.assertEqual(m["signature"], {"kind": "developer_id", "team_id": gen_catalog.PROBE_MACOS_TEAM_ID})
+        self.assertEqual(m["file"], "leiasr-probe-macos")
+        self.assertNotIn("archive", m)  # published as a bare universal binary, not zipped
         self.assertEqual(gen_catalog.validate_rule(rule, allow_probe=True), (rule, []))
         # No Linux build in this release: said so, not fatal.
         self.assertIn("no linux-x86_64 probe", err)
@@ -2049,7 +2052,7 @@ class ProbeResolution(unittest.TestCase):
         self.assertIsNone(rule)
         self.assertIn("SHA256SUMS", err)
         sums = (f"{'0' * 64}  leiasr-probe-win64.exe\n"
-                f"{hashlib.sha256(self.MAC).hexdigest()}  leiasr-probe-macos-universal.zip\n")
+                f"{hashlib.sha256(self.MAC).hexdigest()}  leiasr-probe-macos\n")
         rule, err, _ = self.resolve([self.release(names=("win", "mac"), sums_override=sums)])
         self.assertEqual(list(rule["assets"]), ["macos-arm64"])
         self.assertIn("does not match", err)

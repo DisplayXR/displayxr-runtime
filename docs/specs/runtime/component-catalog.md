@@ -470,8 +470,8 @@ item's `assets`:
                        "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
     "linux-x86_64":  { "file": "leiasr-probe-linux-x86_64", "…": "…",
                        "signature": { "kind": "ed25519", "key_id": "ab667d39", "sig": "<base64 of 64 bytes>" } },
-    "macos-arm64":   { "file": "leiasr-probe-macos-universal.zip", "…": "…", "archive": "zip",
-                       "signature": { "kind": "developer_id" } } } }
+    "macos-arm64":   { "file": "leiasr-probe-macos", "…": "…",
+                       "signature": { "kind": "developer_id", "team_id": "U94X68N2MW" } } } }
 ```
 
 | Field | Rule |
@@ -482,7 +482,7 @@ item's `assets`:
 | `sha256` | 64 lowercase hex digits |
 | `urls` | non-empty, https only, tried in order |
 | `signature` | per platform, required: Windows `{kind: authenticode, signer}` (the signer must be delegated to the item's publisher for that platform: the generator adds `signers.windows-arm64` with the `windows-x64` subjects when an arm64 build is listed); Linux `{kind: ed25519, key_id, sig}` with the detached signature **inline**, by a key delegated for `linux-x86_64`; macOS `{kind: developer_id[, team_id]}` |
-| `archive` | macOS only: `zip` |
+| `archive` | macOS only: `zip`, present only when the vendor publishes the build zipped; a bare universal binary has none |
 | `timeout_s` | integer 1–60; `dxr-get` uses 15 when it is absent |
 | `confidence` | `high` allowed: the vendor's own signed program finding its device names the product |
 
