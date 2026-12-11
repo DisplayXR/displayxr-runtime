@@ -274,6 +274,11 @@ def run_sweep(a, out, report, log, release):
     with open(os.path.join(d, "sweep_report.json"), "w") as f:
         json.dump(rep, f, indent=2)
     chart = sweep.plot(rep, os.path.join(d, "sweep.png"), a.max_crosstalk)
+    try:                                               # the raw numbers as CSV (export.py)
+        import export
+        export.write_all(rep, d, limit=a.max_crosstalk)
+    except Exception as e:  # noqa: BLE001
+        log(f"CSV export skipped: {e}")
     log(f"{'PASS' if ok else 'FAIL'} sweep: {why}")
     report["sweep"] = {"passed": ok, "summary": why, "report": os.path.join(d, "sweep_report.json"),
                        "chart": chart, "frames": n, "incomplete": rep.get("incomplete")}
@@ -902,7 +907,9 @@ def parse_args(argv=None):
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
                     help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
-    a = ap.parse_args(argv)
+    import settings
+    settings.add_args(ap)
+    a = settings.apply(ap, argv)
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0

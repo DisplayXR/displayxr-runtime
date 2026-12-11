@@ -238,6 +238,15 @@ def _small_frame(im, sub=4):
     return np.ascontiguousarray(small)
 
 
+def write_csv(rep, folder, limit):
+    """The run's raw numbers as CSV beside the report (export.py); never fails the run."""
+    try:
+        import export
+        export.write_all(rep, folder, limit=limit)
+    except Exception as e:  # noqa: BLE001
+        print(f"CSV export skipped: {e}")
+
+
 def keep_from(save, first):
     """Drop the saved frames before the recording started and number the rest from 1, as if the
     recording had started there (the report reads cam_0001.jpg as the first window's frame)."""
@@ -295,6 +304,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 if hasattr(source, "close"):
                     source.close()              # a camera: ffmpeg is killed now, not at garbage collection
                 break
+            if i == 0:
+                stats["first_epoch_s"] = time.time()   # the epoch clock a state_log.json may use
             stats["in"] += 1
             if save:
                 wq.put((i, data))
@@ -449,6 +460,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         rep["start_gate"] = gate.summary() | {"first_frame": go_idx}
     if live_guide is not None:
         rep["guide"] = live_guide.close()
+    # what an outside log's times convert with (paired.py): when frame 0 arrived, and where the
+    # analysed part starts (the start gate's wait is cut off before it)
+    rep["clock"] = {"first_frame_epoch_s": stats.get("first_epoch_s"), "analysed_from_frame": go_idx or 0,
+                    "fps": fps}
     rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"],
                    "gpu_ms_per_frame": round(1000 * busy / max(1, n_done), 2), "wall_s": round(wall, 2),
                    "screen_searches": st.acquisitions}
@@ -466,6 +481,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         with open(os.path.join(save, "sweep_report.json"), "w") as f:
             json.dump(rep, f, indent=2, default=float)
         sweep.plot(rep, os.path.join(save, "sweep.png"), limit)
+        write_csv(rep, save, limit)
     if stats["error"] is not None:
         # An incomplete run is never a verdict (review on #2906): the partial report is saved and
         # carried on the error, and the caller exits "could not run".

@@ -2481,5 +2481,357 @@ class CannotRunStopsTheSeries(unittest.TestCase):
         self.assertEqual(report.context_text({}), "")
 
 
+# ------------------------------------------------------------------ 12-09 items 7, 10, 12, 17, 22
+def _win(t0, x, L, R, seg_l=None, seg_r=None, z=550.0, y=40.0):
+    return {"t0": t0, "t1": t0 + 0.5, "camera_mm": [x, y, z], "camera_moved_mm": 5.0, "L": L, "R": R,
+            "bright_L": 0.2, "bright_R": 0.3, "seg_L": seg_l or {}, "seg_R": seg_r or {}}
+
+
+class Export(unittest.TestCase):
+    """export.py (items 10 + 12): pure Python, no numpy."""
+
+    def rep(self):
+        import export  # noqa: F401
+        ws = [_win(0.0, -120, 4.0, 5.0, {"grey8": 6.0, "grey48": 3.0, "red": 4.5}, {"grey8": 7.0, "grey48": 4.0}),
+              _win(0.25, -80, 5.0, 6.0, {"grey8": 6.4, "grey48": 3.2}, {"grey8": 7.2}),
+              _win(0.5, 30, 20.0, 6.0),                     # high
+              _win(0.75, 60, 5.0, 300.0),                   # 2D
+              _win(1.0, 90, 250.0, 300.0),                  # swapped
+              {"t0": 1.25, "t1": 1.75, "camera_mm": None, "L": None, "R": None}]
+        return {"windows": ws, "by_segment": {
+            "L": [{"segment": "grey8", "median": 6.2, "p90": 6.4, "n": 2},
+                  {"segment": "grey48", "median": 3.1, "p90": 3.2, "n": 2},
+                  {"segment": "red", "median": 4.5, "p90": 4.5, "n": 1}],
+            "R": [{"segment": "grey8", "median": 7.1, "p90": 7.2, "n": 2},
+                  {"segment": "grey48", "median": 4.0, "p90": 4.0, "n": 1}]}}
+
+    def test_window_rows_carry_state_and_segments(self):
+        import export
+        head, rows = export.window_rows(self.rep())
+        self.assertEqual([r[6] for r in rows], ["ok", "ok", "high", "2d", "swapped", "unread"])
+        self.assertIn("L_grey8_pct", head)
+        self.assertIn("R_red_pct", head)
+        self.assertEqual(rows[0][head.index("L_grey8_pct")], 6.0)
+        self.assertIsNone(rows[1][head.index("L_red_pct")])
+
+    def test_positions_only_count_crosstalk_windows(self):
+        import export
+        head, rows = export.position_rows(self.rep(), x_band_mm=100, z_band_mm=100)
+        self.assertEqual(sum(r[head.index("windows")] for r in rows), 3)     # ok, ok, high
+        bands = {(r[2], r[3]): r for r in rows}
+        self.assertEqual(bands[(-200, -100)][head.index("windows")], 1)
+        self.assertEqual(bands[(0, 100)][head.index("worse_lens_max_pct")], 20.0)
+
+    def test_segments_and_spread(self):
+        import export
+        head, rows = export.segment_rows(self.rep())
+        self.assertEqual([r[0] for r in rows], ["grey8", "grey48", "red"])
+        self.assertEqual(rows[2][1], "colour")
+        self.assertEqual(rows[2][head.index("windows_R")], 0)
+        self.assertEqual(export.segment_spread(self.rep()), {"L": 3.1, "R": 3.1})
+
+    def test_write_all_and_cli(self):
+        import json
+        import export
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "sweep_report.json"), "w") as f:
+                json.dump(self.rep(), f)
+            self.assertEqual(export.main([d]), 0)
+            for n in ("sweep_windows.csv", "sweep_positions.csv", "sweep_segments.csv"):
+                self.assertTrue(os.path.getsize(os.path.join(d, n)) > 20, n)
+            self.assertEqual(export.main([os.path.join(d, "nothing")]), 2)
+
+
+class ExportSeries(unittest.TestCase):
+    def test_a_series_is_not_read_as_its_first_run(self):
+        import json
+        import export
+        with tempfile.TemporaryDirectory() as d:
+            for k in ("run_001", "run_002"):
+                os.makedirs(os.path.join(d, k))
+                with open(os.path.join(d, k, "sweep_report.json"), "w") as f:
+                    json.dump({"windows": [_win(0.0, 0, 4.0, 5.0)]}, f)
+            with self.assertRaises(export.Ambiguous):
+                export.find_report(d)
+            self.assertEqual(export.main([d]), 0)                      # export writes every run's CSVs
+            for k in ("run_001", "run_002"):
+                self.assertTrue(os.path.isfile(os.path.join(d, k, "sweep_windows.csv")))
+
+
+class Settings(unittest.TestCase):
+    """settings.py (item 22): saved flags are defaults, typed flags win, per-run flags never saved."""
+
+    def parser(self):
+        import argparse
+        import settings
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--levels", default="dim")
+        ap.add_argument("--sweep", type=float, default=0)
+        ap.add_argument("--guide", action="store_true")
+        ap.add_argument("--out")
+        ap.add_argument("--note")
+        ap.add_argument("--panel-mm", default="344.2x193.6")
+        settings.add_args(ap)
+        return ap
+
+    def test_save_then_load(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            log = []
+            settings.apply(self.parser(), ["--sweep", "4", "--guide", "--out", "x", "--note", "n",
+                                           "--save-settings", "desk"], d, log.append)
+            self.assertEqual(settings.load("desk", d), {"sweep": 4.0, "guide": True})
+            a = settings.apply(self.parser(), ["--settings", "desk"], d, log.append)
+            self.assertEqual((a.sweep, a.guide, a.levels, a.out), (4.0, True, "dim", None))
+            a = settings.apply(self.parser(), ["--settings", "desk", "--sweep", "8"], d, log.append)
+            self.assertEqual(a.sweep, 8.0)                             # typed wins
+            self.assertIn("--guide --sweep 4.0", log[1])
+
+    def test_a_typed_mode_replaces_the_saved_one(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            ap = self.parser()
+            ap.add_argument("--live", type=float, default=0)
+            settings.save("desk", {"live": 60.0, "guide": True}, d)
+            log = []
+            a = settings.apply(ap, ["--settings", "desk", "--sweep", "4"], d, log.append)
+            self.assertEqual((a.live, a.sweep, a.guide), (0, 4.0, True))
+            self.assertTrue(any("left out: live" in m for m in log))
+
+    def test_unset_drops_a_saved_on_off_flag(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            settings.save("desk", {"guide": True, "sweep": 4.0}, d)
+            a = settings.apply(self.parser(), ["--settings", "desk", "--unset", "guide"], d, lambda m: None)
+            self.assertEqual((a.guide, a.sweep), (False, 4.0))
+            a = settings.apply(self.parser(), ["--settings", "desk", "--unset=--guide", "--save-settings", "d2"],
+                               d, lambda m: None)
+            self.assertEqual(settings.load("d2", d), {"sweep": 4.0})
+
+    def test_unknown_saved_flag_is_ignored_with_a_note(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            settings.save("old", {"sweep": 2.0, "gone_flag": 1}, d)
+            log = []
+            a = settings.apply(self.parser(), ["--settings", "old"], d, log.append)
+            self.assertEqual(a.sweep, 2.0)
+            self.assertTrue(any("gone_flag" in m for m in log))
+
+    def test_missing_and_bad_names(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(FileNotFoundError):
+                settings.apply(self.parser(), ["--settings", "nope"], d, lambda m: None)
+            with self.assertRaises(ValueError):
+                settings.path_of("../evil", d)
+
+
+class Paired(unittest.TestCase):
+    """paired.py (item 7): synthetic windows with a known effect, old/new every 5 s."""
+
+    def rep(self, scale=0.5, noise=0.4, seconds=40, base=8.0, seed=3):
+        import math
+        import random
+        rnd = random.Random(seed)
+        ws = []
+        t = 0.0
+        while t + 0.5 <= seconds:
+            x = 150 * math.sin(2 * math.pi * t / 8.0)
+            new = int(t // 5) % 2 == 1
+            k = scale if new else 1.0
+            L = base * k * (1 + 0.01 * abs(x)) + rnd.gauss(0, noise)
+            R = (base + 1) * k + rnd.gauss(0, noise)
+            ws.append(_win(t, x, round(L, 2), round(R, 2), {"grey8": round(L * 1.2, 2), "grey48": round(L, 2)},
+                           {"grey8": round(R, 2)}))
+            t += 0.25
+        return {"windows": ws}
+
+    def sw(self, seconds=40):
+        return [(float(t), "new" if (t // 5) % 2 else "old") for t in range(0, seconds, 5)]
+
+    def test_states_and_windows(self):
+        import paired
+        self.assertEqual(paired.parse_states("5:new, 0:old"), [(0.0, "old"), (5.0, "new")])
+        sw = [(0.0, "old"), (5.0, "new")]
+        self.assertEqual(paired.state_at(sw, 1.0, 1.5, 0.5), "old")
+        self.assertIsNone(paired.state_at(sw, 4.75, 5.25, 0.5))      # spans the switch
+        self.assertIsNone(paired.state_at(sw, 5.25, 5.75, 0.5))      # settling
+        self.assertEqual(paired.state_at(sw, 5.5, 6.0, 0.5), "new")
+        self.assertEqual(paired.switches_from_frames(["old"] * 3 + ["new"] * 2, 1.0, first_frame=1),
+                         [(-1.0, "old"), (2.0, "new")])
+
+    def test_halved_leak_is_better(self):
+        import paired
+        res = paired.analyse(self.rep(0.5), self.sw())
+        self.assertEqual(res["verdict"], "better")
+        for l in "LR":
+            self.assertLess(res["lens"][l]["ci95_pp"][1], -1.0)
+        self.assertGreater(res["pairs"], 20)
+        self.assertEqual({s["verdict"] for s in res["by_segment"]["L"]}, {"better"})
+
+    def test_no_effect_is_no_change(self):
+        import paired
+        res = paired.analyse(self.rep(1.0), self.sw())
+        self.assertEqual(res["verdict"], "no change")
+        self.assertIsNotNone(res["noise_pp"])
+
+    def test_worse_is_flagged(self):
+        import paired
+        self.assertEqual(paired.analyse(self.rep(1.6), self.sw())["verdict"], "worse")
+
+    def test_unreadable_windows_and_far_pairs_are_left_out(self):
+        import paired
+        rep = self.rep(0.5)
+        for w in rep["windows"][:8]:
+            w["L"], w["R"] = 5.0, 300.0                               # 2D
+        res = paired.analyse(rep, self.sw())
+        self.assertEqual(res["windows"]["old"] + res["windows"]["new"] + res["windows"]["near_a_switch"],
+                         len(rep["windows"]) - 8)                     # the 2D windows are not read
+        res = paired.analyse(rep, self.sw(), match_mm=-1.0)            # nothing close enough
+        self.assertEqual(res["pairs"], 0)
+        self.assertEqual(res["lens"]["L"]["verdict"], "too few pairs")
+
+    def test_cli_with_a_state_log(self):
+        import json
+        import paired
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "sweep_report.json"), "w") as f:
+                json.dump(self.rep(0.5), f)
+            with open(os.path.join(d, "state_log.json"), "w") as f:
+                json.dump({"clock": "analysed", "switches": self.sw()}, f)
+            self.assertEqual(paired.main([d]), 0)
+            self.assertTrue(os.path.isfile(os.path.join(d, "paired.html")))
+            with open(os.path.join(d, "paired.json")) as f:
+                self.assertEqual(json.load(f)["switches_from"], "state_log.json (analysed clock)")
+            self.assertEqual(paired.main([os.path.join(d, "sweep_report.json")]), 0)   # the report itself
+            with open(os.path.join(d, "state_log.json"), "w") as f:
+                json.dump({"switches": self.sw()}, f)                 # no clock: refused
+            self.assertEqual(paired.main([d]), 2)
+            os.remove(os.path.join(d, "state_log.json"))
+            self.assertEqual(paired.main([d]), 2)                     # no timeline
+
+    def test_state_log_clocks(self):
+        import paired
+        log = {"switches": [[1.0, "old"], [6.0, "NEW"]]}
+        rep = {"fps": 30.0, "start_gate": {"first_frame": 60}}        # the gate waited 2 s
+        self.assertEqual(paired.state_log_switches(dict(log, clock="analysed"), rep)[0], [(1.0, "old"), (6.0, "new")])
+        self.assertEqual(paired.state_log_switches(dict(log, clock="recording"), rep)[0], [(-1.0, "old"), (4.0, "new")])
+        ep = {"clock": "epoch", "switches": [[1000.5, "old"], [1005.5, "new"]]}
+        self.assertIsNone(paired.state_log_switches(ep, rep)[0])      # the run has no epoch record
+        rep["clock"] = {"first_frame_epoch_s": 998.0}
+        self.assertEqual(paired.state_log_switches(ep, rep)[0], [(0.5, "old"), (5.5, "new")])
+        self.assertIsNone(paired.state_log_switches({"clock": "analysed", "switches": [[0, "on"]]}, rep)[0])
+
+    def test_interval_needs_ten_pairs_from_two_periods(self):
+        import paired
+        self.assertIsNone(paired.period_ci([1.0] * 9))
+        self.assertIsNone(paired.period_ci([1.0] * 20, [0] * 20))      # one period
+        self.assertIsNotNone(paired.period_ci([1.0, 1.2] * 10, [0, 1] * 10))
+
+    def test_too_few_pairs_is_said_overall(self):
+        import paired
+        res = paired.analyse(self.rep(0.5), self.sw(), match_mm=-1.0)
+        self.assertEqual(res["verdict"], "too few pairs")
+
+    def test_interval_holds_zero_under_drift(self):
+        """A no-effect run with slow drift shared by neighbouring, half-overlapping windows: the
+        interval must hold 0 about 95 % of the time (single-pair resampling: ~65 %)."""
+        import math
+        import random
+        import paired
+        sw = [(float(t), "new" if (t // 5) % 2 else "old") for t in range(0, 60, 5)]
+        held, runs = 0, 60
+        for seed in range(runs):
+            rnd = random.Random(seed)
+            ws, t, d, a = [], 0.0, 0.0, math.exp(-0.25 / 3.0)
+            while t + 0.5 <= 60:
+                d = a * d + math.sqrt(1 - a * a) * rnd.gauss(0, 0.8)
+                ws.append(_win(t, 150 * math.sin(2 * math.pi * t / 8.0), 8 + d + rnd.gauss(0, 0.4), 9.0))
+                t += 0.25
+            lo, hi = paired.analyse({"windows": ws}, sw, floor_pp=0.0)["lens"]["L"]["ci95_pp"]
+            held += lo <= 0 <= hi
+        self.assertGreaterEqual(held / runs, 0.88)
+
+
+try:
+    import numpy  # noqa: F401,F811
+    HAVE_NP = True
+except ImportError:
+    HAVE_NP = False
+
+
+@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+class SegmentFilters(unittest.TestCase):
+    def test_rejected_frames_and_masked_segments_stay_out(self):
+        import sweep
+        def rec(p, g8, g48, **kw):
+            return {"lens": "L", "pattern": p, "seg": {"grey8": {"xt": g8, "check": 1.0},
+                                                       "grey48": {"xt": g48, "check": 1.0}}, **kw}
+        sel = [rec("A", 4.0, 4.0), rec("B", 4.0, 4.0),
+               rec("A", 90.0, 90.0, xt=None, filtered="blur"),        # rejected for blur: not used
+               rec("B", 4.0, 90.0, masked_segments=["grey48"])]       # grey48 masked: only grey8 used
+        got = sweep.window_segments(sel, "L")
+        self.assertEqual(got, {"grey8": 4.0, "grey48": 4.0})
+
+
+@unittest.skipUnless(HAVE_NP, "baseline.py needs numpy")
+class CompareRuns(unittest.TestCase):
+    """compare.py (item 17): two runs, no saved baseline; versions from each run's record."""
+
+    def run_dir(self, root, name, L, R, versions):
+        import json
+        d = os.path.join(root, name)
+        os.makedirs(os.path.join(d, "sweep"))                         # where a real run keeps it
+        ws = [_win(i * 0.25, -150 + i * 10, L + (i % 3) * 0.2, R) for i in range(30)]
+        with open(os.path.join(d, "sweep", "sweep_report.json"), "w") as f:
+            json.dump({"windows": ws, "passed": True}, f)
+        with open(os.path.join(d, "report.json"), "w") as f:
+            json.dump({"started": "2026-12-11 10:00:00", "context": {"versions": versions, "panel_id": "p15-a"}}, f)
+        return d
+
+    def test_worse_build_is_flagged_and_named(self):
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "sr3697", 4.0, 5.0, {"sr_tracker": "1.39.0+3697"})
+            b = self.run_dir(root, "sr3708", 11.0, 5.0, {"sr_tracker": "1.39.0+3708"})
+            res, page = compare.compare_runs(a, b)
+            self.assertEqual(res["verdict"], "WORSE")
+            self.assertIn("median crosstalk, left lens", res["worse"])
+            self.assertTrue(os.path.basename(page).startswith("compare_sr3697_vs_sr3708"))
+            html_text = read(page)
+            self.assertIn("1.39.0+3708", html_text)
+            self.assertIn("p15-a", html_text)
+            self.assertIn("before: sr3697", html_text)
+            self.assertIn("Weave QA: sr3697 (before) against sr3708 (after)", html_text)
+            self.assertNotIn("against baseline", html_text)
+            self.assertNotIn(">baseline (", html_text)
+            self.assertIn("<th>after: sr3708</th>", html_text)
+            self.assertEqual(compare.main([a, a, "--out", root]), 0)
+
+    def test_cannot_compare_is_not_worse(self):
+        import json
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "a", 4.0, 5.0, {})
+            self.assertEqual(compare.main([a, os.path.join(root, "missing")]), compare.EXIT_CANNOT)
+            empty = os.path.join(root, "empty")
+            os.makedirs(os.path.join(empty, "sweep"))
+            with open(os.path.join(empty, "sweep", "sweep_report.json"), "w") as f:
+                json.dump({"windows": [], "passed": False}, f)
+            self.assertEqual(compare.main([empty, empty, "--out", root]), compare.EXIT_CANNOT)
+
+    def test_names_are_escaped_and_out_dir_kept(self):
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "r&d 'x'", 4.0, 5.0, {})
+            b = self.run_dir(root, "d", 4.0, 5.0, {})
+            out = os.path.join(root, "baseline_x")
+            res, page = compare.compare_runs(a, b, out=out)
+            self.assertEqual(os.path.dirname(page), out)
+            text = read(page)
+            self.assertIn("r&amp;d &#x27;x&#x27;", text)
+            self.assertNotIn("r&d 'x'", text)
+
+
 if __name__ == "__main__":
     unittest.main()

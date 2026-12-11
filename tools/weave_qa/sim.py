@@ -49,7 +49,7 @@ BASE = {
     "seconds": 30.0, "fps": FPS, "period_ms": 250, "levels": "dim",
     "path": {"kind": "sweep", "x": [-150.0, 150.0], "y": 40.0, "z": 550.0, "pass_s": 4.0},
     "base_pct": 2.5, "zone": None, "per_mm2_pct": 0.0, "lag_ms": 0.0,
-    "flat": [], "swap": False, "ambient": 0.02, "reflection": 0.0, "pump": None,
+    "flat": [], "swap": False, "ambient": 0.02, "reflection": 0.0, "pump": None, "correction": None,
     "f_px": 2600.0, "baseline_mm": 64.0, "noise": 1.5, "seed": 7,   # f_px = live.FOCAL_PX, the real camera
 }
 SCENARIOS = {
@@ -78,6 +78,14 @@ SCENARIOS = {
     "still": {"about": "the camera held at one place (for fixed-position runs)",
               "path": {"kind": "still", "at": [0.0, 40.0, 550.0]}, "seconds": 12.0,
               "expect": {"passed": True, "worst_max": 8.0}},
+    # Old / new: a correction toggled every 5 s, as a hot key in the build under test would.
+    # "correction" = [period_s, scale]: the leak is multiplied by scale while the NEW correction is on.
+    "correction-half": {"about": "a new correction that halves the leak, toggled old / new every 5 s",
+                        "base_pct": 8.0, "correction": [5.0, 0.5],
+                        "expect": {"paired": "better"}},
+    "correction-none": {"about": "a 'new' correction that changes nothing, toggled every 5 s (the null check)",
+                        "base_pct": 8.0, "correction": [5.0, 1.0],
+                        "expect": {"paired": "no change"}},
     "calib": {"about": "the calibration board at the cued poses (for --calibrate)",
               "path": {"kind": "calib"}, "expect": {"calibration": True}},
 }
@@ -148,6 +156,12 @@ def truth(s):
     if s["zone"]:
         a, b, extra = s["zone"]
         leak = leak + np.where((x >= a) & (x <= b), extra, 0.0)
+    state = np.array(["old"] * n, dtype=object)
+    if s.get("correction"):
+        period, scale = s["correction"]
+        new = (np.floor(t / period).astype(int) % 2) == 1
+        state[new] = "new"
+        leak = np.where(new, leak * scale, leak)
     flat = np.zeros(n, bool)
     for a, b in s["flat"]:
         flat |= (t >= a) & (t < b)
@@ -161,7 +175,7 @@ def truth(s):
     # adds its copy of the row, except in 2D where both lenses see one view
     white = bright * np.where(flat, 1.0, 1.0 + leak / 100.0)
     return {"t": t, "x": x, "y": y, "z": z, "aim_error_mm": err, "leak_pct": leak, "flat": flat, "pattern": pat,
-            "bright": bright, "white": white}
+            "bright": bright, "white": white, "state": state}
 
 
 # ------------------------------------------------------------------ rendering
@@ -376,12 +390,36 @@ def check(run_dir):
         if "swapped" in exp:
             add("swap found", bool(sw.get("swapped_windows")) == exp["swapped"],
                 f"{sw.get('swapped_windows')} swapped windows")
+        if "paired" in exp:                        # item 7: old against new, from the truth's timeline
+            import paired
+            switches, src = paired.find_switches(run_dir, sw)
+            if switches is None:
+                add("old against new", False, src)
+            else:
+                pr = paired.analyse(sw, switches)
+                lv = pr["lens"]
+                add("old against new", pr["verdict"] == exp["paired"],
+                    f"{pr['verdict']} (expected {exp['paired']}): new - old L {lv['L']['mean_diff_pp']} pp "
+                    f"{lv['L']['ci95_pp']}, R {lv['R']['mean_diff_pp']} pp {lv['R']['ci95_pp']}, {pr['pairs']} pairs")
         if tr.get("frames"):
             med = np.median(tr["frames"]["leak_pct"])
             got = sw.get("median") or {}
             tol = max(1.0, 0.25 * med)
             if got.get("L") is not None and not tr["scenario"]["swap"] and not tr["scenario"]["flat"]:
-                if tr["scenario"].get("reflection"):
+                if tr["scenario"].get("correction"):
+                    # old / new toggled: no single true median; each state against its own true level
+                    import paired
+                    switches, _ = paired.find_switches(run_dir, sw)
+                    pr = paired.analyse(sw, switches) if switches else None
+                    st = np.asarray(tr["frames"]["state"])
+                    lk = np.asarray(tr["frames"]["leak_pct"])
+                    want = {s: float(np.median(lk[st == s])) for s in ("old", "new")}
+                    for s in ("old", "new"):
+                        gl = [pr["lens"][l][f"{s}_median"] for l in "LR"] if pr else [None, None]
+                        tol_s = max(1.0, 0.25 * want[s])
+                        add(f"median crosstalk ({s})", None not in gl and all(abs(g - want[s]) < tol_s for g in gl),
+                            f"L {gl[0]} % R {gl[1]} % (true {want[s]:.1f} %, within {tol_s:.1f})")
+                elif tr["scenario"].get("reflection"):
                     # known: a reflection lifts the black row (every segment's zero), so the raw
                     # reading is LOW; the warning above and --light-pair cover it
                     add("median reads low (reflection)", got["L"] < med - tol and got["R"] < med - tol,
