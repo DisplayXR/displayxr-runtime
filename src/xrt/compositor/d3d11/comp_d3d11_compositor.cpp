@@ -3414,6 +3414,7 @@ d3d11_share_tap_commit_texture(struct comp_d3d11_compositor *c,
 	tf.tile_stride_x = view_w;
 	tf.tile_stride_y = view_h;
 	tf.commit_ns = (int64_t)os_monotonic_get_ns();
+	tf.hwnd = c->hwnd != nullptr ? c->hwnd : c->app_hwnd;
 	xbridge_share_tap_commit(c->share_tap, &tf);
 }
 
