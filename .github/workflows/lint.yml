@@ -365,6 +365,11 @@ jobs:
         # never a made-up number.
         run: python3 scripts/tests/test_runtime_version.py
 
+      - name: Tracking rig feeder + accuracy scorer unit tests
+        # Hermetic (loopback UDP + synthetic trackers with known bias / lag /
+        # noise / dropouts that the score must recover). Pure Python, no numpy.
+        run: python3 scripts/tests/test_tracking_rig.py
+
       - name: App-linter INV-4.6 colour-swapchain unit tests
         # Hermetic (synthetic app trees). Pins the per-leg _SRGB-first check that
         # would have caught the gauss demo's Android leg preferring UNORM after

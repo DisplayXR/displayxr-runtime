@@ -188,6 +188,7 @@ set(tests
     tests_stereo_uvc
     tests_sim_webcam_tracking
     tests_sim_tracking_webcam
+    tests_sim_tracking_rig
 	)
 if(XRT_BUILD_DRIVER_QWERTY)
 	list(APPEND tests tests_qwerty_camera_profile tests_qwerty_velocity)
@@ -2528,11 +2529,30 @@ target_sources(
 	tests_sim_tracking_webcam
 	PRIVATE ${_sim_webcam_test_core}
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_plugin.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_rig.c
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_script.c
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_webcam.c
 	)
 target_include_directories(tests_sim_tracking_webcam PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking)
 target_link_libraries(tests_sim_tracking_webcam PRIVATE aux_os aux_os_uvc xrt-interfaces)
+
+# sim_tracking SOURCE=rig: the datagram parser and sample rule (pure), and the
+# provider end to end through its ABI with a fake host, fed real loopback UDP
+# datagrams from the test (no rig, camera or display needed).
+target_sources(
+	tests_sim_tracking_rig
+	PRIVATE ${_sim_webcam_test_core}
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_plugin.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_rig.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_script.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_webcam.c
+	)
+target_include_directories(tests_sim_tracking_rig PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking)
+target_link_libraries(tests_sim_tracking_rig PRIVATE aux_os aux_os_uvc xrt-interfaces)
+if(WIN32)
+	target_link_libraries(tests_sim_tracking_webcam PRIVATE ws2_32)
+	target_link_libraries(tests_sim_tracking_rig PRIVATE ws2_32)
+endif()
 
 # N6 Part 1 (#2144): sim_display's synthetic viewer at a target time — the pure
 # half of its get_eye_positions_at slot (sway + square-wave tracking), pinned
