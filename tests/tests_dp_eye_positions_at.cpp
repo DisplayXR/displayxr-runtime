@@ -53,6 +53,8 @@ static_assert(offsetof(xrt_display_processor_d3d11, accepts_atlas_encoding) + si
 static_assert(offsetof(xrt_display_processor_d3d11, set_output_entry) + sizeof(void *) ==
               offsetof(xrt_display_processor_d3d11, set_keep_tracking)); // ADR-061 share keep-tracking appended it
 static_assert(offsetof(xrt_display_processor_d3d11, set_keep_tracking) + sizeof(void *) ==
+              offsetof(xrt_display_processor_d3d11, set_transparency_active)); // lazy transparency appended it
+static_assert(offsetof(xrt_display_processor_d3d11, set_transparency_active) + sizeof(void *) ==
               sizeof(xrt_display_processor_d3d11));
 static_assert(offsetof(xrt_display_processor_d3d12, get_eye_positions_at) ==
               offsetof(xrt_display_processor_d3d12, set_present_origin) + sizeof(void *));

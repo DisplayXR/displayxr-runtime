@@ -208,6 +208,37 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
                              uint32_t dst_w,
                              uint32_t dst_h);
 
+/*!
+ * Lazy transparency probe, record half: count, on the unit's device, the
+ * 4x4-texel blocks of the @p content_w × @p content_h top-left region of
+ * @p srv that hold any alpha < 1. One quarter-resolution draw into a private
+ * target under an occlusion query; each probe pixel takes the MIN of four
+ * bilinear taps that together cover its whole block, so a one-texel
+ * see-through feature cannot fall between samples. No readback texture.
+ *
+ * Changes the bound render target, viewport, shaders and fixed-function
+ * state; the caller rebinds its own before drawing.
+ *
+ * @ingroup comp_d3d11
+ */
+void
+comp_d3d11_outcomp_alpha_probe_record(struct comp_d3d11_outcomp *outcomp,
+                                      void *srv,
+                                      uint32_t content_w,
+                                      uint32_t content_h);
+
+/*!
+ * Lazy transparency probe, read half: the oldest finished verdict, if any.
+ * Never blocks and never flushes; a verdict is typically one frame old.
+ *
+ * @param out_transparent_blocks Probe pixels that saw alpha < 1.
+ * @return true when a verdict was read.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_alpha_probe_read(struct comp_d3d11_outcomp *outcomp, uint64_t *out_transparent_blocks);
+
 #ifdef __cplusplus
 }
 #endif
