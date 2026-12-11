@@ -868,7 +868,8 @@ and it is what `tools/tracking_rig/tracking_accuracy.py` scores any tracker's re
 against: error in mm at the tracker's own time stamps and as served at arrival; end-to-end lag from
 when samples reached the host, kept apart from the tracker's timestamp error; coverage and false
 tracking on a fixed time grid, where silence counts as lost; error per screen zone. With no limit
-given the verdict is `UNGATED`, not `PASS`, and a still rig reports no lag. `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
+given, or none with a number to judge (a lag limit on a still rig, which reports no lag), the
+verdict is `UNGATED`, not `PASS`; a limit left without a number is listed as not judged. `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
 `measure.py` runs a rig trajectory against a tracker command and scores it;
 `provider_host.py` hosts a provider binary straight from a path (no HKLM registration) and prints
 the same NDJSON as `tracking calibrate --watch --json`. Wire format and sample rule:
