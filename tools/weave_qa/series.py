@@ -77,12 +77,13 @@ def metrics(rep, limit=15.0):
         "share_high": (sum(1 for v in worse if v > limit) / len(read)) if read else None,
         "share_flat": (sum(1 for _, s in read if s == "flat") / len(read)) if read else None,
         "share_swapped": (sum(1 for _, s in read if s == "swapped") / len(read)) if read else None,
-        "passed": rep.get("passed"),
+        # a run that could not be measured is neither a pass nor a fail
+        "passed": None if rep.get("incomplete") else rep.get("passed"),
         "dist_mm": float(np.median([c[2] for c in cams])) if cams else None,
         "height_mm": float(np.median([c[1] for c in cams])) if cams else None,
         "x_range_mm": [float(min(c[0] for c in cams)), float(max(c[0] for c in cams))] if cams else None,
         "calibrated": bool(rep.get("calibration")),
-        # ask 3: the white's frame-to-frame rms, worse lens (shown, not judged: no limit agreed yet)
+        # brightness stability: the white's frame-to-frame rms, worse lens (shown, not judged: no limit agreed yet)
         "bright_rms": _worse_bright(rep),
     }
     return m
@@ -137,8 +138,16 @@ def summarise(runs, limit=15.0):
     if any(not r["calibrated"] for r in rows):
         notes.append("not every run used a camera calibration: distances and heights are approximate")
     verdict = ("REPEATABLE" if not problems else "NOT REPEATABLE") if len(usable) >= 2 else "NOT ENOUGH RUNS"
+    # Repeatability says the runs agree, not that the weave is good: runs that all fail the same
+    # way are repeatable and still a fail. None when a run could not be measured and none failed.
+    pv = [r["passed"] for r in usable]
+    weave_passed = (False if any(p is False for p in pv) else None if (not pv or any(p is None for p in pv))
+                    else True)
+    if weave_passed is False:
+        problems_or_notes = notes if verdict == "REPEATABLE" else problems
+        problems_or_notes.append(f"the weave failed in {sum(1 for p in pv if p is False)} of {len(pv)} runs")
     return {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "runs": rows, "stats": stats, "limit": limit,
-            "verdict": verdict, "problems": problems, "notes": notes,
+            "verdict": verdict, "weave_passed": weave_passed, "problems": problems, "notes": notes,
             "rules": {"median_spread_pp": SPREAD_OK_PP, "high_spread_pp": HIGH_SPREAD_OK_PP,
                       "flat_share_spread": FLAT_SPREAD_OK}}
 
@@ -193,7 +202,7 @@ def write(out, summ):
     passed = "".join(f'<td class="num">{"pass" if r["passed"] else "FAIL" if r["passed"] is False else "--"}</td>'
                      for r in runs)
     body.append(f"<tr><td>passed</td>{passed}<td></td></tr>")
-    v_cls = "ok" if summ["verdict"] == "REPEATABLE" else "bad"
+    v_cls = "ok" if summ["verdict"] == "REPEATABLE" and summ.get("weave_passed") else "bad"
     probs = "".join(f"<li>{e(p)}</li>" for p in summ["problems"])
     notes = "".join(f"<li>{e(p)}</li>" for p in summ["notes"])
     links = "".join(f'<li><a href="{e(r["name"])}/report/report.html">{e(r["name"])}</a></li>' for r in runs)
@@ -241,11 +250,13 @@ def main():
     out = a.out or os.path.commonpath([os.path.abspath(d) for d in dirs])
     if len(dirs) == 1:
         out = a.out or os.path.dirname(os.path.abspath(dirs[0]))
-    print(summ["verdict"])
+    print(summ["verdict"] + (", but the weave failed" if summ["weave_passed"] is False else ""))
     for p in summ["problems"] + summ["notes"]:
         print(" -", p)
     print("wrote", write(out, summ))
-    return 0 if summ["verdict"] == "REPEATABLE" else 1
+    if summ["verdict"] == "NOT ENOUGH RUNS" or summ["weave_passed"] is None:
+        return 2                                    # could not measure
+    return 0 if summ["verdict"] == "REPEATABLE" and summ["weave_passed"] else 1
 
 
 if __name__ == "__main__":

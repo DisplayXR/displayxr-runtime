@@ -56,7 +56,7 @@ WHAT = {   # the feature each case exercises
     "calib": "--calibrate (camera calibration on the panel)", "repeat": "--repeat N (repeatability)",
     "light-pair": "--light-pair (reflection correction)", "baseline": "--save-baseline / --baseline",
     "follows-face": "what a run shows when the tracker follows a face",
-    "tracker-switch": "the real SR tracker's switch (David's independent targets), --sim-switch",
+    "tracker-switch": "the real SR tracker's switch (LeiaSR's independent face / stereo-camera targets), --sim-switch",
     "light-on": "room light on", "light-off": "room light off",
 }
 
