@@ -248,8 +248,16 @@
  * positions across; with the feedback the runtime measures it (present time
  * minus the time that frame's weave started) and owns the prediction. Optional
  * and best effort: no report, or none for a while, means the display processor's
- * own default. Acted on by the Android engine; accepted and ignored elsewhere.
- * Details on the struct.
+ * own default. Acted on by the Android engine and, from SPEC_VERSION 22, by
+ * the Windows D3D11 service; accepted and ignored elsewhere. Details on the
+ * struct.
+ *
+ * Present feedback on Windows (SPEC_VERSION 22). No new structure: the Windows
+ * D3D11 service now acts on XrWeaveSubmitPresentFeedbackDXR, with present
+ * times on the QueryPerformanceCounter clock in nanoseconds. Until v22 the
+ * Windows weave route gave its display processor no scan-out time at all, so
+ * the lens was aimed for the processor's default horizon however long the
+ * caller held the frame before presenting it.
  *
  * Android sync_file fences (SPEC_VERSION 20). No new structure: from v20 the
  * Android engine accepts v10's XrWeaveSubmitSyncDXR and XrWeaveOutputSyncDXR on
@@ -374,7 +382,7 @@ extern "C" {
 #endif
 
 #define XR_DXR_weave 1
-#define XR_DXR_weave_SPEC_VERSION 21
+#define XR_DXR_weave_SPEC_VERSION 22
 #define XR_DXR_WEAVE_EXTENSION_NAME "XR_DXR_weave"
 
 // Reserved 1004999190..199. Final values reconcile with the Khronos registry
@@ -1200,7 +1208,7 @@ typedef struct XrWeaveSubmitOverlayFilterDXR {
  */
 typedef struct XrWeavePresentFeedbackEntryDXR {
     uint64_t fenceValue;          //!< XrWeaveOutputDXR::fenceValue of the reported frame
-    int64_t  actualPresentTimeNs; //!< when it was presented, ns (CLOCK_MONOTONIC on Android)
+    int64_t  actualPresentTimeNs; //!< when it was presented, ns (CLOCK_MONOTONIC on Android, QPC on Windows)
 } XrWeavePresentFeedbackEntryDXR;
 
 /*!
@@ -1214,7 +1222,12 @@ typedef struct XrWeavePresentFeedbackEntryDXR {
  * RUNTIME OWNS THE PREDICTION: the caller reports raw platform timestamps and
  * never a latency, a filtered value or a guess.
  *
- *  - CLOCK. The platform's monotonic clock in nanoseconds: CLOCK_MONOTONIC on
+ *  - CLOCK. The platform's monotonic clock in nanoseconds: on Windows (spec
+ *    v22) QueryPerformanceCounter scaled to nanoseconds (ticks * 1e9 /
+ *    QueryPerformanceFrequency), which is the clock of DXGI frame statistics
+ *    (DXGI_FRAME_STATISTICS::SyncQPCTime) and of the compositor's present
+ *    statistics; report the vertical blank at which the frame's flip was
+ *    latched, never the time Present was called. CLOCK_MONOTONIC on
  *    Android (what the platform's frame-timing / presentation callbacks report
  *    there). A caller whose platform reports another clock must not send it.
  *  - WHICH FRAMES. Only frames whose present time the platform actually
@@ -1232,11 +1245,12 @@ typedef struct XrWeavePresentFeedbackEntryDXR {
  *    XR_ERROR_VALIDATION_FAILURE; nothing else in this struct can fail.
  *
  * The feedback describes the session's woven frames, so it applies from the
- * submit that carries it onward. Acted on by the Android engine; every other
- * platform accepts the struct and ignores it (their weave routes measure the
- * interval themselves or have no predictor to feed). A pre-v21 runtime skips
- * the unknown struct, so no version gate is needed to send it;
- * extensionVersion >= 21 tells a caller the reports are worth collecting.
+ * submit that carries it onward. Acted on by the Android engine and, from spec
+ * v22, by the Windows D3D11 service; every other platform accepts the struct
+ * and ignores it (their weave routes measure the interval themselves or have
+ * no predictor to feed). A pre-v21 runtime skips the unknown struct, so no
+ * version gate is needed to send it; extensionVersion >= 21 on Android and
+ * >= 22 on Windows tells a caller the reports are worth collecting.
  */
 typedef struct XrWeaveSubmitPresentFeedbackDXR {
     XrStructureType                type;       //!< XR_TYPE_WEAVE_SUBMIT_PRESENT_FEEDBACK_DXR

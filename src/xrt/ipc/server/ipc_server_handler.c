@@ -8314,6 +8314,10 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 #if defined(XRT_OS_ANDROID) && defined(COMP_MULTI_HAVE_WEAVE)
 	comp_multi_weave_android_note_ipc(ics->xc, COMP_WEAVE_IPC_PRESENT_FEEDBACK); // stage trace
 	comp_multi_weave_android_present_feedback(ics->xc, feedback);
+#elif defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	if (ics->server != NULL && comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
+		comp_d3d11_service_weave_present_feedback(ics->xc, feedback);
+	}
 #endif
 	return XRT_SUCCESS;
 }
