@@ -91,7 +91,14 @@ def parse_positions(text):
     if text.endswith(".json") and os.path.isfile(text):
         with open(text) as f:
             return json.load(f)
-    return [{k: float(v) for k, v in parse_axes(p).items()} for p in text.split(";")]
+    out = []
+    for p in text.split(";"):
+        axes = parse_axes(p)
+        bad = [k for k, v in axes.items() if not isinstance(v, float) or k not in ("x", "y", "z")]
+        if bad or not axes:
+            raise ValueError(f"--positions: {p!r} is not like 'x=-150' or 'x=0,z=600' (axes x, y, z in mm)")
+        out.append(axes)
+    return out
 
 
 def judge(rep, max_crosstalk):
@@ -125,7 +132,49 @@ def launch_app(app, patterns, runtime_json, period_ms, log, extra_env=None):
     return proc
 
 
+SILENT = False          # --sim: no beeps, no speech
+
+
+class SimApp:
+    """--sim: stands in for the pattern app's process (the simulated camera already shows it)."""
+    returncode = None
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+    def wait(self, *_):
+        return 0
+
+
+def apply_sim(a, out, seconds, log):
+    """--sim: the camera becomes a rendered video (sim.py); no app, no tracker switch, no sound.
+    -> the video, or None without --sim."""
+    global SILENT
+    if not getattr(a, "sim", None):
+        return None
+    import sim
+    SILENT = True
+    # --sim-switch: still switch the installed tracker around the simulated capture (tests the
+    # run's tracker path, e.g. a new LeiaSR build, without a camera); its pixels do not matter here
+    a.no_switch, a.no_speak = not getattr(a, "sim_switch", False), True
+    a.app_start_s = 0.0
+    a.settle_s = min(a.settle_s or 0.5, 0.5)
+    a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
+                                  seed=getattr(a, "sim_seed", None), z_mm=getattr(a, "sim_z_mm", None))
+    log(f"SIMULATED camera: {a.camera} (no app, no positioner, "
+        + ("the installed tracker IS switched: --sim-switch)" if not a.no_switch else "no tracker switch)"))
+    return a.camera
+
+
 def beep(times=1):
+    if SILENT:
+        return
     try:
         import winsound
         for _ in range(times):
@@ -135,19 +184,43 @@ def beep(times=1):
         print("", end="", flush=True)
 
 
-def pace(seconds, pass_s, stop):
-    """Direction cues during a sweep: a high beep = move right, a low beep = move left,
-    alternating every pass_s seconds."""
-    try:
-        import winsound
-    except ImportError:
+def pace(seconds, pass_s, stop, spk=None):
+    """Direction cues during a sweep, every pass_s seconds, alternating: spoken ("right" /
+    "left", then "stop") with spk (a guide.Speaker, started and warmed up by the caller: a cold
+    voice takes seconds to load, and the first cue it misses is the "right" that starts the run),
+    or without one a high beep = right, a low beep = left."""
+    if SILENT:
         return
+    if spk is None:
+        try:
+            import winsound
+        except ImportError:
+            return
     t0, i = time.time(), 0
-    while not stop.is_set() and time.time() - t0 < seconds - 0.3:
-        winsound.Beep(1500 if i % 2 == 0 else 600, 180)
-        i += 1
-        end = t0 + seconds - 0.3
-        stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+    try:
+        while not stop.is_set() and time.time() - t0 < seconds - 0.3:
+            if spk:
+                spk.say("Right" if i % 2 == 0 else "Left")
+            else:
+                winsound.Beep(1500 if i % 2 == 0 else 600, 180)
+            i += 1
+            end = t0 + seconds - 0.3
+            stop.wait(max(0.0, min(t0 + i * pass_s, end) - time.time()))
+        if spk:
+            spk.say("Stop")
+            time.sleep(0.8)
+    finally:
+        pass
+
+
+def speak_until_heard(spk, words, timeout_s=15.0):
+    """Say words and return once the voice has finished them (so the next cue is not queued behind
+    a voice still loading, which cancels it). Falls back to a fixed wait without a done signal."""
+    if hasattr(spk, "say_and_wait"):
+        spk.say_and_wait(words, timeout_s)
+    else:
+        spk.say(words)
+        time.sleep(3.0)
 
 
 def filters_of(a):
@@ -161,19 +234,32 @@ def run_sweep(a, out, report, log, release):
     """Record while the camera is moved by hand, then analyse by time window.
     release() gives the panel and the tracker back as soon as the recording ends."""
     d = os.path.join(out, "sweep")
-    log(f"SWEEP: start at the left, about 50-60 cm from the screen. High beep = move right, low beep = "
-        f"move left ({a.pass_s:.0f} s a pass, {a.sweep:.0f} s). Two beeps = stop.")
-    time.sleep(a.settle_s)
+    cue = ("a voice says right / left, then stop" if not a.beep_cues else
+           "high beep = move right, low beep = move left, two beeps = stop")
+    log(f"SWEEP: start at the left, about 50-60 cm from the screen; {cue} ({a.pass_s:.0f} s a pass, "
+        f"{a.sweep:.0f} s).")
+    spk = None
+    if not a.beep_cues and not SILENT:
+        import guide
+        spk = guide.Speaker()                 # loads while the panel settles
+        if not spk.p:
+            spk = None
+    t_settle = time.time()
+    if spk:
+        speak_until_heard(spk, "Hold still at the left.")
+    time.sleep(max(0.0, a.settle_s - (time.time() - t_settle)))
     log("RECORDING")
     import threading
     stop = threading.Event()
-    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop), daemon=True)
+    cues = threading.Thread(target=pace, args=(a.sweep, a.pass_s, stop, spk), daemon=True)
     cues.start()
     try:
         n = capture.capture(d, a.sweep, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
     finally:
         stop.set()
         cues.join(2)
+        if spk:
+            spk.close()
     time.sleep(0.2)
     beep(2)
     release()
@@ -188,7 +274,288 @@ def run_sweep(a, out, report, log, release):
     chart = sweep.plot(rep, os.path.join(d, "sweep.png"), a.max_crosstalk)
     log(f"{'PASS' if ok else 'FAIL'} sweep: {why}")
     report["sweep"] = {"passed": ok, "summary": why, "report": os.path.join(d, "sweep_report.json"),
-                       "chart": chart, "frames": n}
+                       "chart": chart, "frames": n, "incomplete": rep.get("incomplete")}
+    return ok
+
+
+def use_calibration(a, log):
+    """Loads the camera calibration for this run's positions (sweep.CALIB). -> its summary or None."""
+    import calib
+    if getattr(a, "no_calib", False):
+        sweep.set_calibration(None)
+        log("camera calibration: off (--no-calib): positions use a focal length estimated per run")
+        return None
+    path = a.calib or calib.DEFAULT_PATH
+    cal = calib.load(path)
+    sweep.set_calibration(cal)
+    if cal is None:
+        log(f"camera calibration: none at {path} (run --calibrate once): positions use a focal length "
+            "estimated per run, and distances can be off by tens of percent")
+        return None
+    log(f"camera calibration: {path} ({cal.get('created')}, lens spacing {cal['baseline_mm']} mm)")
+    age = calib_age_days(cal)
+    if age is None or age > CALIB_OLD_DAYS:
+        # not refused: the sweep's lens-spacing check stops a calibration that no longer fits
+        log(f"WARNING: camera calibration is {'of unknown age' if age is None else f'{age:.0f} days old'}: "
+            "recalibrate (--calibrate) if the camera or its mount changed")
+    return {"path": cal["path"], "created": cal.get("created"), "baseline_mm": cal["baseline_mm"], "age_days": age}
+
+
+CALIB_OLD_DAYS = 30
+
+
+def calib_age_days(cal, now=None):
+    """Days since the calibration was made, or None when it carries no readable date."""
+    try:
+        made = time.mktime(time.strptime(cal.get("created") or "", "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return None
+    return ((now or time.time()) - made) / 86400.0
+
+
+def run_calibrate(a, log=print):
+    """Shows the calibration board, records while the camera is held at the cued poses, fits the
+    lenses and saves the calibration (calib.py)."""
+    import threading
+    import calib
+    import guide
+    # Absolute, as in run(): the app reads the board from its own folder as cwd.
+    out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), "weave_qa",
+                                                "calib_" + time.strftime("%Y%m%d_%H%M%S")))
+    os.makedirs(out, exist_ok=True)
+    board = calib.write_board(os.path.join(out, "board.png"))
+    app_path, target_label, target_env = resolve_app(a)
+    seconds = a.calibrate or len(calib.POSES) * calib.POSE_S
+    sim_video = apply_sim(a, out, seconds, log)
+    if sim_video:
+        # never over the real calibration: the simulated lenses are not this box's camera
+        a.calib = os.path.join(out, "saved_camera_calib.json")
+    elif not os.path.isfile(app_path):
+        raise FileNotFoundError(f"test app not found: {app_path}")
+    capture.find_ffmpeg(a.ffmpeg)
+    d = os.path.join(out, "frames")
+    app = SimApp() if sim_video else launch_app(app_path, [board], a.runtime_json, 60000, log, target_env)
+    spk = guide.Speaker() if not a.no_speak else None
+    stop = threading.Event()
+
+    def cues():
+        per = seconds / len(calib.POSES)
+        for i, words in enumerate(calib.POSES):
+            if stop.is_set():
+                return
+            log(f"  pose {i + 1}/{len(calib.POSES)}: {words}")
+            if spk:
+                spk.say(words)
+            beep(1)
+            stop.wait(per)
+
+    try:
+        time.sleep(a.app_start_s if a.app_start_s is not None else 5.0)
+        if app.poll() is not None:
+            raise RuntimeError(f"the test app exited at start (code {app.returncode})")
+        log(f"CALIBRATION: the board is up. Follow the cues, holding the camera still about 2 s at each "
+            f"({seconds:.0f} s). The whole board should stay in both lenses' pictures.")
+        th = threading.Thread(target=cues, daemon=True)
+        th.start()
+        n = capture.capture(d, seconds, camera=a.camera, ffmpeg=a.ffmpeg, fps=a.sweep_fps, ext="jpg")
+        stop.set()
+        beep(2)
+        if spk:
+            spk.say("Done. Calculating.")
+    finally:
+        stop.set()
+        if app.poll() is None:
+            app.terminate()
+        if spk:
+            spk.close()
+    log(f"recorded {n} frames")
+    res = calib.calibrate_dir(d, a.panel_mm, sweep.SQUEEZE, log=log)
+    with open(os.path.join(out, "camera_calib.json"), "w") as f:
+        json.dump(res, f, indent=2)
+    if "error" in res:
+        log(f"CALIBRATION FAILED: {res['error']}")
+        return False
+    log(res["verdict"])
+    if res["problems"]:
+        log(f"not saved; this attempt is in {out}")
+        return False
+    log(f"saved {calib.save(res, a.calib or calib.DEFAULT_PATH)} (used by every run from now on)")
+    return True
+
+
+def run_repeat(a, log=print):
+    """--repeat N: the same sweep (or live run) N times into one series folder, then series.py's
+    repeatability page. -> the series summary."""
+    import copy
+    import series
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "series_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    spk = None
+    if not (a.no_speak or getattr(a, "sim", None)):
+        import guide
+        spk = guide.Speaker()
+    runs = []
+    try:
+        for k in range(1, a.repeat + 1):
+            gap = 0 if getattr(a, "sim", None) else a.repeat_gap
+            words = (f"Run {k} of {a.repeat}. Same distance as before. Starting in {gap:.0f} seconds."
+                     if k > 1 and gap else f"Run {k} of {a.repeat}. Starting.")
+            log(f"=== {words}")
+            if spk:
+                spk.say(words)
+            if k > 1 and gap:
+                time.sleep(gap)
+            b = copy.copy(a)
+            b.out = os.path.join(root, f"run_{k:02d}")
+            if getattr(a, "sim", None):
+                b.sim_seed = 100 + k                   # the same scenario, its own camera noise
+            try:
+                runs.append(run(b, log))
+            except (TargetError, RuntimeError) as e:
+                log(f"run {k} could not run: {e}")
+        if spk:
+            spk.say("All runs done.")
+    finally:
+        if spk:
+            spk.close()
+    summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
+    page = series.write(root, summ)
+    summ["out"] = root
+    log(f"{summ['verdict']}: {page}")
+    for p_ in summ["problems"] + summ["notes"]:
+        log(f"  - {p_}")
+    return summ
+
+
+def run_distances(a, log=print):
+    """--distances-cm 35,55,80: the same sweep (or live run) at each distance, near to far, each
+    in its own d_<cm>cm folder (with --repeat N, N runs there), then distances.py's page.
+    -> the distances summary."""
+    import copy
+    import distances
+    cms = distances.parse_cm(a.distances_cm)
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "dist_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    sim_ = bool(getattr(a, "sim", None))
+    spk = None
+    if not (a.no_speak or sim_):
+        import guide
+        spk = guide.Speaker()
+    try:
+        for k, cm in enumerate(cms, 1):
+            gap = 0 if (sim_ or k == 1) else a.repeat_gap
+            words = (f"Distance {k} of {len(cms)}: {cm:g} centimetres. Move the camera to {cm:g} centimetres"
+                     + (f". Starting in {gap:.0f} seconds." if gap else ". Starting."))
+            log(f"=== {words}")
+            if spk:
+                spk.say(words)
+            if gap:
+                time.sleep(gap)
+            b = copy.copy(a)
+            b.target_cm = cm                           # the live guide steers to it
+            b.sim_z_mm = cm * 10.0                     # --sim: the simulated camera sweeps there
+            b.out = os.path.join(root, distances.folder(cm))
+            try:
+                if getattr(a, "repeat", None):
+                    run_repeat(b, log)
+                else:
+                    run(b, log)
+            except (TargetError, RuntimeError) as e:
+                log(f"{cm:g} cm could not run: {e}")
+        if spk:
+            spk.say("All distances done.")
+    finally:
+        if spk:
+            spk.close()
+    # only this run's distances: a reused --out may hold d_*cm folders from an earlier run
+    summ = distances.summarise(distances.load(root, only=cms), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
+    page = distances.write(root, summ)
+    summ["out"] = root
+    log(f"{summ['verdict']}: {page}")
+    for p_ in summ["problems"] + summ["notes"]:
+        log(f"  - {p_}")
+    return summ
+
+
+def frames_of(run_dir):
+    """Where a run's camera frames are (sweep/ or live/)."""
+    for sub in ("sweep", "live"):
+        d = os.path.join(run_dir, sub)
+        if glob.glob(os.path.join(d, "cam_*.jpg")) or glob.glob(os.path.join(d, "cam_*.png")):
+            return d
+    return None
+
+
+def run_light_pair(a, log=print, ask=input):
+    """--light-pair: the same sweep / live run with the room light ON, then OFF, and lightpair.py's
+    verdict on the reflection correction. -> the comparison."""
+    import copy
+    import lightpair
+    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "light_" + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(root, exist_ok=True)
+    spk = None
+    if not (a.no_speak or getattr(a, "sim", None)):
+        import guide
+        spk = guide.Speaker()
+    dirs = {}
+    try:
+        for name, words in (("on", "Turn the room light ON"), ("off", "Now turn the room light OFF")):
+            b = copy.copy(a)
+            if getattr(a, "sim", None):
+                # a scenario name: its room with the light on, then off (sim.py light-on / light-off)
+                if not os.path.isfile(a.sim):
+                    b.sim = "light-" + name
+                log(f"=== {words}: simulated ({b.sim})")
+            else:
+                if spk:
+                    spk.say(words + ", then press Enter.")
+                ask(f"=== {words} (the same lights as a normal run for ON; as dark as the room gets for OFF), "
+                    "then press Enter ")
+            b.out = dirs[name] = os.path.join(root, f"light_{name}")
+            run(b, log)
+        if spk:
+            spk.say("Both runs done. You can turn the light back on.")
+    finally:
+        if spk:
+            spk.close()
+    fon, foff = frames_of(dirs["on"]), frames_of(dirs["off"])
+    if not (fon and foff):
+        raise RuntimeError("a light run left no camera frames to compare")
+    log("comparing light ON with light OFF, raw and reflection-corrected")
+    on = lightpair.analyse_run(fon, a.sweep_fps, a.window_s, a.panel_mm, log)
+    off = lightpair.analyse_run(foff, a.sweep_fps, a.window_s, a.panel_mm, log)
+    res = lightpair.compare(on, off)
+    page = lightpair.write(root, res)
+    for lens in "LR":
+        log(f"{lens}: {res['lenses'][lens]['verdict']}")
+    for p_ in res["problems"]:
+        log(f"  - {p_}")
+    log(f"light on / off: {page}")
+    return res
+
+
+def baseline_steps(a, path, log=print):
+    """--save-baseline / --baseline after a run or series. -> False when a measure got worse."""
+    import baseline
+    ok = True
+    # simulated runs keep their baselines apart from the real ones
+    where = {"directory": os.path.join(baseline.DIR, "sim")} if getattr(a, "sim", None) else {}
+    if getattr(a, "baseline", None):
+        try:
+            res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk, **where)
+        except FileNotFoundError as e:
+            log(f"baseline: {e}")
+            return False
+        log(f"against baseline {a.baseline}: {res['verdict']}" + (f" ({', '.join(res['worse'])})" if res["worse"] else ""))
+        for n in res["notes"]:
+            log(f"  - {n}")
+        log(f"baseline comparison: {page}")
+        ok = res["verdict"] != "WORSE"
+    if getattr(a, "save_baseline", None):
+        try:
+            log(f"saved baseline {a.save_baseline}: {baseline.save(a.save_baseline, path, a.runtime_json, a.max_crosstalk, **where)}")
+        except FileNotFoundError as e:
+            log(f"baseline not saved: {e}")
     return ok
 
 
@@ -208,10 +575,16 @@ def run(a, log=print):
     patterns = pattern.write_patterns(os.path.join(out, "patterns"), a.levels)
     positions = parse_positions(a.positions)
     app_path, target_label, target_env = resolve_app(a)
-    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels,
+    sim_video = apply_sim(a, out, a.live or a.sweep or len(positions) * (a.seconds + 1) + 2, log)
+    if sim_video:
+        a.no_calib = True                # the simulated lenses are not this box's camera
+    cal = use_calibration(a, log)
+    report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "out": out, "levels": a.levels, "calibration": cal,
               "max_crosstalk_pct": a.max_crosstalk, "positions": [], "target": target_label, "app": app_path,
               "target_env": target_env}
-    if not os.path.isfile(app_path):
+    if sim_video:
+        report["sim"] = {"video": sim_video, "scenario": a.sim}
+    if not sim_video and not os.path.isfile(app_path):
         raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
                                 "or point --app-dir at the folder holding the cube apps)")
     capture.find_ffmpeg(a.ffmpeg)
@@ -228,9 +601,10 @@ def run(a, log=print):
             t = StereoCameraTarget(minutes=a.minutes, log=log, device=getattr(a, "sr_device", None))
             t.__enter__()                # restores the file itself if the switch fails
             tracker = t
+            report["tracker_switch"] = {"independent": t.independent, "status": t.status, "dir": t.dir}
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
         log(f"target: {target_label} ({os.path.basename(app_path)})")
-        app = launch_app(app_path, patterns, a.runtime_json, period, log, target_env)
+        app = (SimApp() if sim_video else launch_app(app_path, patterns, a.runtime_json, period, log, target_env))
         time.sleep(a.app_start_s if a.app_start_s is not None else (5.0 if (a.sweep or a.live) else 8.0))
         if app.poll() is not None:
             raise RuntimeError(f"the test app exited at start (code {app.returncode}); see its log in "
@@ -242,9 +616,10 @@ def run(a, log=print):
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
                    live.camera_frames(a.camera, a.ffmpeg, a.live))
             try:
-                rep = live.run(src, a.sweep_fps, a.window_s,
-                               os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE, live.FOCAL_PX,
-                               live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+                with live.gpu_frames.gpu_lock(log=log):   # another analysis on the GPU at once hangs both
+                    rep = live.run(src, a.sweep_fps, a.window_s,
+                                   os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE,
+                                   live.FOCAL_PX, live.guide.make_guide(a, a.max_crosstalk), a.live_every)
             except live.SourceStopped:
                 log(f"the partial report is in {os.path.join(out, 'live')}")
                 raise
@@ -255,7 +630,7 @@ def run(a, log=print):
             report["sweep"] = {"passed": bool(rep.get("passed")), "summary": rep.get("summary", rep.get("error")),
                                "report": os.path.join(out, "live", "sweep_report.json"),
                                "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
-                               "guide": rep.get("guide")}
+                               "guide": rep.get("guide"), "incomplete": rep.get("incomplete")}
             positions = []
         if a.sweep and not a.live:
             def release():
@@ -301,9 +676,11 @@ def run(a, log=print):
         pos.close()
     report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
                         bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
+    report["incomplete"] = (report.get("sweep") or {}).get("incomplete")
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
-    log(f"{'PASSED' if report['passed'] else 'FAILED'}: {os.path.join(out, 'report.json')}")
+    log(f"{'PASSED' if report['passed'] else 'COULD NOT MEASURE' if report['incomplete'] else 'FAILED'}: "
+        f"{os.path.join(out, 'report.json')}")
     if a.live and a.guide and a.guide_video and a.guide_dump:
         try:                             # the live strips as a video, before the report embeds it
             import make_video
@@ -333,7 +710,7 @@ def run(a, log=print):
     return report
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Weave QA: crosstalk and eye order through a stereo camera.")
     ap.add_argument("--target", choices=sorted(TARGETS), default="d3d11",
                     help="app path under test: " + ", ".join(f"{k} = {v[0]}" for k, v in TARGETS.items()))
@@ -342,7 +719,14 @@ def main():
     ap.add_argument("--no-report", action="store_true", help="skip the HTML report")
     ap.add_argument("--runtime-json", help="XR_RUNTIME_JSON for the app (default: the active runtime)")
     ap.add_argument("--ffmpeg", help="ffmpeg.exe (default: WEAVE_QA_FFMPEG or PATH)")
-    ap.add_argument("--camera", default="SpatialLabs Eyes", help="DirectShow name of the stereo camera")
+    ap.add_argument("--camera", default="SpatialLabs Eyes",
+                    help="DirectShow name of the stereo camera, or a side-by-side MJPEG video to play in its place")
+    ap.add_argument("--sim-switch", action="store_true",
+                    help="with --sim: still switch the installed SR tracker to the camera for the run and back "
+                         "(tests the tracker path, e.g. a new LeiaSR build, with no camera)")
+    ap.add_argument("--sim", metavar="SCENARIO|VIDEO",
+                    help="no hardware: a simulated camera (sim.py list) or a video it rendered; no app, no tracker "
+                         "switch, and the run's report.json records the truth to check against (sim.py check)")
     ap.add_argument("--out", help="output folder (default: %%TEMP%%\\weave_qa\\<time>)")
     ap.add_argument("--levels", choices=sorted(pattern.LEVELS), default="dim")
     ap.add_argument("--positions", help="'x=-150;x=0;x=150' (display mm) or a .json list; default: one, as is")
@@ -362,7 +746,9 @@ def main():
                     help="--live: analyse every Nth camera frame live (default 1, every frame; 2 measured worse: tracking across "
                          "the gap fails more often); every frame is still saved")
     ap.add_argument("--sweep-fps", type=float, default=30.0, help="frames per second kept in a sweep (the camera gives 30)")
-    ap.add_argument("--pass-s", type=float, default=2.0, help="sweep: seconds per left-right pass (beep cues)")
+    ap.add_argument("--beep-cues", action="store_true",
+                    help="sweep: beeps (high = right, low = left) instead of the spoken right / left")
+    ap.add_argument("--pass-s", type=float, default=4.0, help="sweep: seconds per left-right pass (the spoken or beep cues)")
     ap.add_argument("--window-s", type=float, default=0.5, help="sweep: crosstalk per window of this length")
     ap.add_argument("--panel-mm", default="344.2x193.6", help="panel width x height (mm), for camera positions")
     ap.add_argument("--settle-s", type=float, help="wait after each move before capturing (4; 2 with --sweep)")
@@ -379,18 +765,98 @@ def main():
     ap.add_argument("--mask-reflections", action="store_true",
                     help="optional, off by default: correct pattern segments under a reflection (light on the "
                          "black row the pattern cannot explain). The report is built with and without.")
+    ap.add_argument("--calibrate", type=float, nargs="?", const=0.0, default=None, metavar="SECONDS",
+                    help="calibrate the camera instead of a test: the board goes up, spoken cues say where to hold "
+                         "the camera, and the result is saved for every later run (default length: 4 s a pose)")
+    ap.add_argument("--calib", metavar="FILE", help="camera calibration to use / to write (default: "
+                    "%%LOCALAPPDATA%%\\DisplayXR\\weave_qa\\camera_calib.json)")
+    ap.add_argument("--no-calib", action="store_true", help="ignore the camera calibration (old behaviour: a focal "
+                    "length estimated per run)")
+    ap.add_argument("--repeat", type=int, default=0, metavar="N",
+                    help="repeatability: run the same --sweep / --live N times (5 is the usual), then a page with "
+                         "every run's numbers and the spread between them (series.py)")
+    ap.add_argument("--repeat-gap", type=float, default=10.0, metavar="SECONDS",
+                    help="--repeat: pause between runs, to get the camera back to the start (default 10)")
+    ap.add_argument("--distances-cm", metavar="NEAR,DESIGN,FAR",
+                    help="the same --sweep / --live at each distance (cm from the screen, e.g. 35,55,80), near to "
+                         "far; the guide steers to each; with --repeat N, N runs per distance; then one page with "
+                         "every distance side by side (distances.py)")
+    ap.add_argument("--light-pair", action="store_true",
+                    help="the same --sweep / --live with the room light ON, then OFF (it asks you to switch it), and "
+                         "a verdict on the reflection correction (lightpair.py)")
+    ap.add_argument("--save-baseline", metavar="NAME",
+                    help="save this run (or --repeat series) as a regression baseline, with the runtime, plug-in "
+                         "and SR tracker versions (baseline.py)")
+    ap.add_argument("--baseline", metavar="NAME",
+                    help="compare this run (or --repeat series) with a saved baseline; exit 1 if a measure got worse")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
                     help="high priority on the performance cores (measured no gain with the SR tracker running: 571/600 frames pinned vs 591/600 not)")
-    a = ap.parse_args()
-    proc.keep_awake()                                  # no sleep / screen-off during a run
-    if a.pin:
-        print("process:", proc.pin_performance())
+    a = ap.parse_args(argv)
     a.panel_mm = tuple(float(v) for v in a.panel_mm.lower().split("x"))
     if a.settle_s is None:
         a.settle_s = 2.0 if a.sweep else 4.0
-    sys.exit(main_exit_code(a))
+    return a
+
+
+def main():
+    a = parse_args()
+    proc.keep_awake()                                  # no sleep / screen-off during a run
+    if a.pin:
+        print("process:", proc.pin_performance())
+    sys.exit(main_exit_code(a, pick_runner(a)))
+
+
+def pick_runner(a):
+    """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
+    if getattr(a, "calibrate", None) is not None:
+        def calibrate(a):
+            ok = run_calibrate(a)
+            return {"passed": ok, "incomplete": None if ok else "the camera calibration failed (see above)"}
+        return calibrate
+    if getattr(a, "light_pair", None):
+        def light_pair(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--light-pair needs --sweep or --live")
+            res = run_light_pair(a)
+            if not res["light_changed"]:
+                return {"passed": False, "incomplete": "the room light did not change between the two runs, so "
+                                                       "the reflection correction could not be checked"}
+            return {"passed": True}
+        return light_pair
+    if getattr(a, "distances_cm", None):
+        def by_distance(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--distances-cm needs --sweep or --live")
+            if getattr(a, "baseline", None) or getattr(a, "save_baseline", None):
+                raise ValueError("--distances-cm does not take --baseline / --save-baseline yet")
+            summ = run_distances(a)
+            if summ["verdict"] == "INCOMPLETE":
+                return {"passed": False, "incomplete": "; ".join(summ["problems"]) or "a distance has no reading"}
+            return {"passed": summ["passed"]}
+        return by_distance
+    wants_baseline = bool(getattr(a, "baseline", None) or getattr(a, "save_baseline", None))
+    if getattr(a, "repeat", None):
+        def repeat(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--repeat needs --sweep or --live")
+            summ = run_repeat(a)
+            if summ["verdict"] == "NOT ENOUGH RUNS" or summ.get("weave_passed") is None:
+                return {"passed": False, "incomplete": "; ".join(summ["problems"]) or
+                        "not every run could be measured"}
+            no_regression = baseline_steps(a, summ["out"])
+            # repeatable is not enough: five runs that all fail the same way agree, and still fail
+            return {"passed": summ["verdict"] == "REPEATABLE" and summ["weave_passed"] and no_regression}
+        return repeat
+    if wants_baseline:
+        def with_baseline(a):
+            if not (a.sweep or a.live):
+                raise ValueError("--baseline / --save-baseline need --sweep or --live")
+            report = run(a)
+            return {**report, "passed": bool(baseline_steps(a, report["out"]) and report["passed"])}
+        return with_baseline
+    return run
 
 
 def main_exit_code(a, runner=None):
@@ -408,6 +874,9 @@ def main_exit_code(a, runner=None):
         return 2
     except Exception as e:  # noqa: BLE001  TargetError, TimeoutExpired, SerialException, ...
         print(f"ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    if report.get("incomplete") and not report.get("passed"):
+        print(f"COULD NOT MEASURE: {report['incomplete']}", file=sys.stderr)
         return 2
     return 0 if report["passed"] else 1
 

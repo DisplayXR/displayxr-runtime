@@ -69,10 +69,12 @@ class Guide:
                 "now higher": 6.0, "now lower": 6.0, "sweep across": 6.0,
                 "quick move": 1.5, "hold": 2.5,
                 "can't see the screen": 5.0, "target done": 1e9, "all done": 1e9, "height done": 1e9,
-                "lag test done": 1e9}
+                "lag test done": 1e9,
+                "good position": 4.0, "higher": 3.0, "lower": 3.0, "too dark": 5.0, "not readable": 5.0}
     LAG_STOPS = 12                # stops the lag pass asks for
     HEIGHT_ROW_CELLS = 3          # cells a height row needs read to count as done
     MOVE_MM_S, STILL_MM_S = 120.0, 30.0
+    POS_HEIGHT_MM, POS_SIDE_MM = 40.0, 50.0   # position pass: how far off centre still counts as good
 
     def __init__(self, target_mm=500.0, tol_mm=50.0, half_width_mm=200.0, col_mm=20.0, row_mm=50.0, n_rows=6,
                  limit=15.0, rows="target", pass_="width", height_mm=150.0):
@@ -166,6 +168,8 @@ class Guide:
         self._flat_since = (self._flat_since if self._flat_since is not None else t) if st == "flat" else None
         if self._flat_since is not None and t - self._flat_since >= 0.3:
             return self._say(t, "tracking lost")
+        if self.pass_ == "position":
+            return self._position_cue(t, st)
         if reflection >= 0.5 and st != "noscreen":
             return self._say(t, "reflection")
         if self.pass_ == "lag":
@@ -179,6 +183,29 @@ class Guide:
         if self.cam is not None and t - self.cue_t >= 3.0 and t - self.t_start >= 3.0:
             return self._coverage_cue(t)
         return None
+
+    def _position_cue(self, t, st):
+        """Position pass: no sweep, just steer the camera to a spot where the run can read the screen.
+        In order: distance, height, side, tracking, then readability; "good position" once both
+        lenses read in 3D. Before 12-08 nothing said why a run read nothing (camera 14 cm too low,
+        window glare darkening the panel): every check cost a 12 s run and a frame to look at."""
+        if self.cam is None:
+            return None
+        x, y, z = self.cam
+        if abs(z - self.target) > self.tol:
+            return self._say(t, "closer" if z > self.target else "back a bit")
+        if abs(y) > self.POS_HEIGHT_MM:
+            return self._say(t, "higher" if y < 0 else "lower")
+        if abs(x) > self.POS_SIDE_MM:
+            return self._say(t, "go right" if x < 0 else "go left")
+        if self._flat_since is not None:
+            return self._say(t, "tracking lost")
+        if st in ("ok", "high"):
+            return self._say(t, "good position")
+        whys = [w[0] for w in self.why.values() if w]
+        if whys and all(w == "no clean read" for w in whys):
+            return self._say(t, "too dark")
+        return self._say(t, "not readable")
 
     def _lag_cue(self, t):
         """Quick moves and holds: a stop is a move faster than MOVE_MM_S followed by STILL_MM_S."""
@@ -395,7 +422,7 @@ def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
     Paints over every marker position, in the picture's median tone, (all four corners, quiet zone + pad), projected through the
     screen position, so the camera can never find a second set of markers in the lens views."""
     out = raw.copy()
-    fill = tuple(int(v) for v in np.median(raw.reshape(-1, 3), 0))   # the picture's own background tone:
+    fill = tuple(int(v) for v in np.median(raw[::4, ::4].reshape(-1, 3), 0))   # the picture's own background tone:
     S = np.diag([squeeze / sub, 1.0 / sub, 1.0]) @ H_raw                # a dark fill reads as a marker to the eye
     s = gp.MARK + 2 * gp.QUIET
     for x, y in gp.marker_origins():
@@ -408,8 +435,23 @@ def blank_markers(raw, H_raw, sub, squeeze, pad=0.25):
 
 def blurred(raw):
     """A lens picture whose screen was not found: too soft for any marker to be read."""
-    k = max(3, (min(raw.shape[:2]) // 6) | 1)
-    return cv2.GaussianBlur(raw, (k, k), 0)
+    # shrunk to ~12 px on the short side and stretched back: as soft as the old Gaussian with a kernel a
+    # sixth of the picture, but ~0.3 ms instead of ~18 ms (it ran on every update with a lens lost)
+    h, w = raw.shape[:2]
+    f = 12.0 / max(1, min(h, w))
+    tiny = cv2.resize(raw, (max(2, int(round(w * f))), max(2, int(round(h * f)))), interpolation=cv2.INTER_AREA)
+    return cv2.resize(tiny, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def _stretch_lut(im, dim):
+    """uint8 image -> a 256-entry table stretching its 1st..99.5th percentile to 0..255*dim (a histogram
+    instead of np.percentile on a float copy: the same levels, a fraction of the time at 30 updates a second)."""
+    c = np.cumsum(np.bincount(im.ravel(), minlength=256))
+    n = c[-1]
+    lo = int(np.searchsorted(c, 0.01 * n))
+    hi = int(np.searchsorted(c, 0.995 * n))
+    v = np.arange(256, dtype=np.float32)
+    return np.clip((v - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
 
 
 def render_lens_views(views, width_px, limit=15.0, dim=0.8):
@@ -438,9 +480,8 @@ def render_lens_views(views, width_px, limit=15.0, dim=0.8):
                         0.5 * u, DIM, 1, cv2.LINE_AA)
         rx, ry = x0 + cam_w + int(6 * u) + gut, head + (cam_h - rows_h) // 2
         if img is not None:
-            im = cv2.resize(img, (rows_w, rows_h), interpolation=cv2.INTER_AREA).astype(np.float32)
-            lo, hi = np.percentile(im, 1), np.percentile(im, 99.5)         # stretch: the dim levels read on screen
-            out[ry:ry + rows_h, rx:rx + rows_w] = np.clip((im - lo) / max(hi - lo, 1.0) * 255 * dim, 0, 255).astype(np.uint8)
+            im = cv2.resize(img, (rows_w, rows_h), interpolation=cv2.INTER_AREA)
+            out[ry:ry + rows_h, rx:rx + rows_w] = cv2.LUT(im, _stretch_lut(im, dim))   # the dim levels read on screen
             rh = rows_h / 4.0
             for r, nm in enumerate(row_names(lens, pat or "A")):
                 cv2.putText(out, nm, (rx - gut, int(ry + (r + 0.5) * rh + 5 * u)), cv2.FONT_HERSHEY_SIMPLEX, 0.4 * u,
@@ -625,15 +666,17 @@ def screen_rect_primary():
 
 class Speaker:
     """Windows' built-in voice, in a background PowerShell; say() never blocks, a new cue cuts the last."""
+    # A line starting "!" is spoken to the end and answered with "done" on stdout (say_and_wait).
     PS = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
           "$s.Rate = 2; while ($null -ne ($l = [Console]::In.ReadLine())) { $s.SpeakAsyncCancelAll(); "
-          "[void]$s.SpeakAsync($l) }")
+          "if ($l.StartsWith('!')) { $s.Speak($l.Substring(1)); [Console]::Out.WriteLine('done'); "
+          "[Console]::Out.Flush() } else { [void]$s.SpeakAsync($l) } }")
 
     def __init__(self):
         self.p = None
         try:
             self.p = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", self.PS],
-                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:
             self.p = None
@@ -645,6 +688,23 @@ class Speaker:
                 self.p.stdin.flush()
             except OSError:
                 pass
+
+    def say_and_wait(self, words, timeout_s=15.0):
+        """Speak words to the end (the voice loads first if it is cold). False on timeout."""
+        if not (self.p and self.p.poll() is None):
+            return False
+        import threading
+        got = threading.Event()
+
+        def read():
+            try:
+                if self.p.stdout.readline().strip() == "done":
+                    got.set()
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=read, daemon=True).start()
+        self.say("!" + words)
+        return got.wait(timeout_s)
 
     def close(self):
         if self.p:
@@ -698,7 +758,8 @@ class LiveGuide:
         self.dt = threading.Thread(target=self._draw_loop, daemon=True)
         self.dt.start()
 
-    period = 0.1                                         # s between updates (10 a second)
+    period = 1 / 30.0                                    # s between updates: every camera frame the analysis keeps up with
+                                                         # (10 a second looked slow; the cues are timed in seconds, not ticks)
 
     def tick(self, t, L, R, cam_mm, reflection, screen_seen, frame, behind, why=None):
         """frame: see build_lens_views (the lens views are built on the drawing thread)."""
@@ -706,10 +767,15 @@ class LiveGuide:
         if cue and self.speaker:
             self.speaker.say(cue)
         snap = copy.deepcopy(self.g)
-        try:
-            self.dq.put_nowait((snap, frame, behind))
-        except queue.Full:                               # drawing behind: skip this update, keep the newest
-            pass
+        while True:                                      # drawing behind: drop the OLDEST waiting update, so
+            try:                                         # the windows always show the newest frame (dropping
+                self.dq.put_nowait((snap, frame, behind))    # the new one kept the picture up to two updates stale)
+                break
+            except queue.Full:
+                try:
+                    self.dq.get_nowait()
+                except queue.Empty:
+                    pass
         return cue
 
     def _draw_loop(self):
@@ -759,9 +825,10 @@ def add_guide_args(ap):
     ap.add_argument("--tolerance-cm", type=float, default=5.0, help="guide: how far off the target distance may be")
     ap.add_argument("--guide-rows", choices=["target", "all"], default="target",
                     help="guide: fill only the target distance rows, or every row (closer and further too)")
-    ap.add_argument("--guide-pass", choices=["width", "height", "lag"], default="width",
+    ap.add_argument("--guide-pass", choices=["width", "height", "lag", "position"], default="width",
                     help="guide: width = across x distance (default); height = across x height, cues "
-                         "higher/lower; lag = quick sideways moves and holds, for the lag measurement")
+                         "higher/lower; lag = quick sideways moves and holds, for the lag measurement; "
+                         "position = no sweep, cues to a readable spot and says 'good position'")
     ap.add_argument("--no-speak", action="store_true", help="guide: no spoken cues")
     ap.add_argument("--guide-reflections", action="store_true",
                     help="guide: check each frame for a reflection on the black row and say 'reflection' (off: "

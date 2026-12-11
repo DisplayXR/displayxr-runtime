@@ -96,14 +96,39 @@ def focal_from_homography(Hm, size):
     return [f for f in out if 0.3 * w < f < 4 * w]
 
 
-def lens_position(pattern, seen, corners, f, size, panel_mm):
-    """Lens centre in the display frame (mm), or None."""
+# The camera's measured lenses (calib.py), or None: then one focal length per recording,
+# principal point in the middle, no distortion. set_calibration() / weave_qa.py --calib.
+CALIB = None
+
+
+def set_calibration(cal):
+    global CALIB
+    CALIB = cal
+
+
+def calib_fits(size, squeeze=SQUEEZE):
+    """The loaded calibration was made with frames of this size AND this squeeze (calib.matches):
+    the size alone can match a camera stored at another squeeze."""
+    return (CALIB is not None and tuple(CALIB["size"]) == tuple(size)
+            and abs(float(CALIB.get("squeeze") or SQUEEZE) - squeeze) < 1e-6)
+
+
+def lens_camera(lens, size, f, squeeze=SQUEEZE):
+    """-> (K, dist, source) for this lens: the calibration when it fits these frames, else f."""
+    if lens in ("L", "R") and calib_fits(size, squeeze):
+        return CALIB[lens]["K"], CALIB[lens]["dist"], "calibration"
+    return np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]]), None, "estimate"
+
+
+def lens_position(pattern, seen, corners, f, size, panel_mm, lens=None, squeeze=SQUEEZE):
+    """Lens centre in the display frame (mm), or None. With a calibration loaded and lens
+    given, that lens's measured focal, principal point and distortion are used and f is ignored."""
     want = [0, 1, 2, 3] if pattern == "A" else [4, 5, 6, 7]
     obj = object_points_mm(want, panel_mm)
     op = np.vstack([obj[i] for i in seen])
     ip = np.vstack([corners[i] for i in seen])
-    K = np.array([[f, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
-    ok, rvec, tvec = cv2.solvePnP(op, ip, K, None, flags=cv2.SOLVEPNP_IPPE)
+    K, dist, _ = lens_camera(lens, size, f, squeeze)
+    ok, rvec, tvec = cv2.solvePnP(op, ip, K, dist, flags=cv2.SOLVEPNP_IPPE)
     if not ok:
         return None
     R, _ = cv2.Rodrigues(rvec)
@@ -121,7 +146,7 @@ def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQ
         nv = lambda v: None if np.isnan(v) else float(v)            # noqa: E731
         return {"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
                 "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
-                "size": (int(part_wh[0] * squeeze), part_wh[1]),
+                "size": (int(part_wh[0] * squeeze), part_wh[1]), "squeeze": squeeze,
                 "xt": nv(xt_lens),
                 "lev": np.asarray(lev, np.float32), "clip": np.asarray(clip, np.float32),
                 "seg": {k: {"xt": nv(xt[s_]), "check": nv(chk[s_]), "black": nv(blk[s_]), "lit": nv(lit[s_])}
@@ -132,7 +157,7 @@ def lens_record(lens, pattern, seen, corners, Hm, lev, clip, part_wh, squeeze=SQ
             and CHECK_LO <= v["check"] <= CHECK_HI]
     return {"lens": lens, "pattern": pattern, "seen": seen, "corners": geo,
             "H": np.diag([squeeze, 1.0, 1.0]) @ Hm,
-            "size": (int(part_wh[0] * squeeze), part_wh[1]),
+            "size": (int(part_wh[0] * squeeze), part_wh[1]), "squeeze": squeeze,
             # Very large values are real when the self-check holds: the lens sees the
             # OTHER eye's view and almost none of its own (eyes swapped for this lens).
             "xt": float(np.median(good)) if good else None,
@@ -195,10 +220,11 @@ def all_frame_records(frames, panel_mm, squeeze=SQUEEZE, log=print):
         try:
             import gpu_frames
             if gpu_frames.available():
-                if os.environ.get("WEAVE_QA_TRACK", "flow") == "flow":
-                    import gpu_flow                # optical-flow tracking, all on the GPU
-                    return gpu_flow.records(frames, squeeze)
-                return gpu_frames.records(frames, squeeze)
+                with gpu_frames.gpu_lock(log=print):  # two analyses on the GPU at once hang
+                    if os.environ.get("WEAVE_QA_TRACK", "flow") == "flow":
+                        import gpu_flow            # optical-flow tracking, all on the GPU
+                        return gpu_flow.records(frames, squeeze)
+                    return gpu_frames.records(frames, squeeze)
         except Exception as e:  # noqa: BLE001 - any GPU trouble falls back to the CPU
             log(f"GPU analysis not used ({e}); using the CPU")
     from concurrent.futures import ThreadPoolExecutor
@@ -214,6 +240,12 @@ BLUR_MIN_SHARP = 0.25     # --reject-blur: edge sharpness of the blurriest marke
 BLUR_MAX_MOTION = 30.0    # --reject-blur: px the screen moved in the camera image per 1/30 s
 REFLECT_MARGIN = 15.0     # --mask-reflections: black-row camera level above the lens's darkest
                           # segments that marks a segment as under a reflection
+REFLECT_WARN = 0.40       # without --mask-reflections: warn when this share of lens frames shows a
+                          # reflection. Dec 7, 14 recorded sweeps: clean runs 0 % (the CPU analysis;
+                          # at most 18 % noted Dec 3), three with room light on the glass 64-70 %,
+                          # the simulated light-on run 100 %.
+MIN_WINDOWS = 10          # readable windows (both lenses) a sweep verdict needs
+MIN_SPAN_MM = 100.0       # and the side-to-side travel they must cover
 
 
 def _seg_xt(r, skip=None):
@@ -405,6 +437,87 @@ def filters_text(st):
     return "; ".join(out)
 
 
+BRIGHT_MIN_SEGMENTS = 3       # grey steps a frame pair needs for a brightness step
+
+
+def brightness_step(prev, cur):
+    """Relative change (fraction) of the reference row's light from lens record prev to cur, or None.
+    A step up past prev's brightest grey cannot be read through prev's curve (to_light gives NaN),
+    so then cur's curve reads prev and the step is inverted: increases count as well as decreases."""
+    v = _brightness_step(prev, cur)
+    if v is not None:
+        return v
+    back = _brightness_step(cur, prev)
+    return None if back is None or back <= -1.0 else 1.0 / (1.0 + back) - 1.0
+
+
+def _brightness_step(prev, cur):
+    """brightness_step read through prev's curve only.
+
+    What it cannot tell apart from the panel's own light (so the number is shown, not judged):
+    - the camera's exposure or gain changing between the two frames (it cannot be locked);
+    - crosstalk changing: the reference row is lit in both views, so the other view's leak adds
+      to the white, and a camera moving into a zone with more leak reads as a brighter white.
+    The per-window median (brightness_summary) shows the steady level beside the overall rms.
+
+    The reference row (lit in both views) is the white. The camera's response is unknown and its
+    exposure cannot be locked, so prev's own reference greys + black calibrate the camera
+    (an.response) and cur's reference row is read through that calibration: under a camera
+    that did not change between two frames, cur's greys come back as (1 + step) x the known
+    panel light of each grey."""
+    curves = an.response(prev["lev"], prev["clip"])
+    blk = np.nanmean(cur["lev"][1], axis=0)
+    ratios = []
+    for s, (name, col) in enumerate(gp.SEGMENTS):
+        if not name.startswith("grey") or max(prev["clip"][3, s], cur["clip"][3, s]) > an.CLIP_FRAC:
+            continue
+        chans = [c for c in range(3) if curves[c] is not None]
+        if not chans:
+            return None
+        got = np.array([an.to_light(cur["lev"][3, s, c], curves[c]) - an.to_light(blk[c], curves[c])
+                        for c in chans])
+        want = np.array([float(an.display_linear(col[c])) for c in chans])
+        w = an.LUMA[chans] / an.LUMA[chans].sum()
+        if np.isnan(got).any() or float(w @ want) <= 1e-6:
+            continue
+        ratios.append(float(w @ got) / float(w @ want))
+    return float(np.median(ratios)) - 1.0 if len(ratios) >= BRIGHT_MIN_SEGMENTS else None
+
+
+def brightness_steps(recs, fps=30.0):
+    """{lens: [(t, step fraction)]} between consecutive frames of each lens (gaps of more than
+    1.5 frames are not paired: a step across a gap is not frame to frame)."""
+    out = {}
+    for lens in "LR":
+        rs = sorted((r for r in recs if r["lens"] == lens and r.get("lev") is not None), key=lambda r: r["t"])
+        steps = []
+        for a, b in zip(rs, rs[1:]):
+            if b["t"] - a["t"] > 1.5 / fps:
+                continue
+            v = brightness_step(a, b)
+            if v is not None:
+                steps.append((b["t"], v))
+        out[lens] = steps
+    return out
+
+
+def brightness_summary(steps, window_s=0.5):
+    """[(t, step)] -> {rms_pct, p95_pct, max_pct, pairs, window_median_pct} (rms = frame-to-frame
+    rms of the white's light). window_median_pct: the median of the rms in each window_s window,
+    the sweep's steady level: a few windows where crosstalk or exposure jumped raise the rms, not this."""
+    v = np.array([s for _, s in steps], np.float64)
+    if len(v) < 5:
+        return {"rms_pct": None, "p95_pct": None, "max_pct": None, "pairs": int(len(v)), "window_median_pct": None}
+    a = np.abs(v) * 100
+    wins = {}
+    for t, s in steps:
+        wins.setdefault(int(t // window_s), []).append(s)
+    per = [float(np.sqrt(np.mean(np.square(w))) * 100) for w in wins.values() if len(w) >= 3]
+    return {"rms_pct": round(float(np.sqrt(np.mean(v ** 2)) * 100), 2), "p95_pct": round(float(np.percentile(a, 95)), 2),
+            "max_pct": round(float(a.max()), 2), "pairs": int(len(v)),
+            "window_median_pct": round(float(np.median(per)), 2) if per else None}
+
+
 def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_deg=70.0):
     """Per-frame lens records (frame i at i / fps) -> the sweep report. Shared by the offline
     analysis and live mode."""
@@ -419,14 +532,18 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
 
     # one focal length for the whole recording (same camera, fixed zoom)
     size = recs[0]["size"]
-    fs = [f for r in recs for f in focal_from_homography(r["H"], r["size"])]
+    squeeze = recs[0].get("squeeze", SQUEEZE)
+    calibrated = calib_fits(size, squeeze)
+    fs = [] if calibrated else [f for r in recs for f in focal_from_homography(r["H"], r["size"])]
     f_est = float(np.median(fs)) if len(fs) >= 5 else None
     f = f_est or (size[0] / 2) / np.tan(np.radians(hfov_deg / 2))
+    if calibrated:
+        f = float(np.mean([CALIB[l]["K"][0, 0] for l in "LR"]))
     for r in recs:
         # Two markers (a diagonal pair is what usually survives blur) leave the pose solve a
         # mirror ambiguity: the lens position flips across the screen centre from frame to
         # frame. Positions come from lenses that see at least MIN_POSE_MARKERS markers.
-        r["pos"] = (lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm)
+        r["pos"] = (lens_position(r["pattern"], r["seen"], r["corners"], f, r["size"], panel_mm, r["lens"], squeeze)
                     if len(r["corners"]) >= MIN_POSE_MARKERS else None)
 
     # lens separation: a free check on the geometry (the camera's real baseline is fixed)
@@ -435,6 +552,8 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
         by_t.setdefault(r["t"], {})[r["lens"]] = r
     seps = [float(np.linalg.norm(v["L"]["pos"] - v["R"]["pos"])) for v in by_t.values()
             if "L" in v and "R" in v and v["L"]["pos"] is not None and v["R"]["pos"] is not None]
+
+    bsteps = brightness_steps(recs, fps)
 
     # time windows, half overlapping; each needs A and B for each lens
     t_end = (len(frames) - 1) / fps
@@ -459,13 +578,29 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
                 v = [r["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r["xt"] is not None]
                 ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)
             w[lens] = round(float(np.mean(ab)), 1) if None not in ab else None
+            bs = [v for t, v in bsteps[lens] if t0 <= t < t0 + window_s]
+            w["bright_" + lens] = round(float(np.sqrt(np.mean(np.square(bs))) * 100), 2) if len(bs) >= 3 else None
         windows.append(w)
 
     used = [w for w in windows if w["L"] is not None and w["R"] is not None]
     rep = {"frames": len(frames), "fps": fps, "window_s": window_s, "panel_mm": list(panel_mm),
-           "focal_px": round(f, 1), "focal_from": "the recording" if f_est else f"assumed hfov {hfov_deg} deg",
+           "focal_px": round(f, 1),
+           "focal_from": (f"calibration {CALIB.get('created', '')}".strip() if calibrated else
+                          "the recording" if f_est else f"assumed hfov {hfov_deg} deg"),
            "lens_separation_mm": round(float(np.median(seps)), 1) if seps else None,
-           "windows": windows, "windows_used": len(used)}
+           "calibration": ({"path": CALIB.get("path"), "created": CALIB.get("created"),
+                            "baseline_mm": CALIB.get("baseline_mm")} if calibrated else None),
+           "windows": windows, "windows_used": len(used),
+           # frame-to-frame rms of the white's light while the camera moves (brightness_step says what
+           # else it includes)
+           "brightness": {lens: brightness_summary(bsteps[lens], window_s) for lens in "LR"}}
+    # With a calibration the measured lens spacing must match the calibrated one: a gap means
+    # the camera or the panel size is not what the calibration was made with.
+    if calibrated and rep["lens_separation_mm"] is not None and CALIB.get("baseline_mm"):
+        off = rep["lens_separation_mm"] - CALIB["baseline_mm"]
+        rep["geometry_check"] = {"lens_separation_mm": rep["lens_separation_mm"],
+                                 "calibrated_mm": CALIB["baseline_mm"], "off_mm": round(off, 1),
+                                 "ok": abs(off) <= 0.1 * CALIB["baseline_mm"]}
     if not used:
         rep["error"] = "no time window had both patterns readable in both lenses"
         return rep
@@ -481,7 +616,34 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
     swapped = [w for w in used if min(w["L"], w["R"]) > 200]
     rep["same_view_windows"] = len(flat)
     rep["swapped_windows"] = len(swapped)
+    rep["reflection_seen"] = reflection_seen(recs)
     return rep
+
+
+def reflection_seen(recs):
+    """How many lens frames show room light on the glass (reflection_segments), counting what the
+    crosstalk was read from (after --mask-reflections that is the corrected record, so a corrected
+    run shows ~none). A reflection lifts the black row, which is every segment's zero, so crosstalk
+    reads LOW, and a lit room can pass a bad weave. -> {lens_frames, flagged, share}"""
+    n = k = 0
+    for r in recs:
+        if r.get("xt") is None or not r.get("seg"):
+            continue
+        hit = reflection_segments(r["seg"])
+        if hit is None:
+            continue
+        n += 1
+        k += bool(hit)
+    return {"lens_frames": n, "flagged": k, "share": round(k / n, 3) if n else None}
+
+
+def reflection_warning(rep):
+    """A sentence when much of the run was under a reflection and nothing corrected it, else None."""
+    rs = rep.get("reflection_seen") or {}
+    if rs.get("share") is None or rs["share"] < REFLECT_WARN:
+        return None
+    return (f"WARNING: room light reflected on the screen in {100 * rs['share']:.0f} % of lens frames; "
+            "crosstalk reads LOW under a reflection: turn the light off or rerun with --mask-reflections")
 
 
 def judge(rep, max_crosstalk):
@@ -494,6 +656,25 @@ def judge(rep, max_crosstalk):
                        f"windows; the tracker probably lost the camera{ys}")
     if rep["swapped_windows"]:
         return False, f"eyes swapped in {rep['swapped_windows']} of {rep['windows_used']} windows"
+    gc = rep.get("geometry_check")
+    if gc and gc.get("ok") is False:
+        # the calibration does not fit this camera or panel, so every position (and the distance
+        # that decides --distances-cm) is wrong: could not measure, not a weave result
+        why = (f"the measured lens spacing ({gc['lens_separation_mm']} mm) is {gc['off_mm']:+.1f} mm off the "
+               f"calibration's ({gc['calibrated_mm']} mm): recalibrate (--calibrate) or check --panel-mm")
+        rep["incomplete"] = why
+        return False, why
+    # A verdict needs a sweep behind it: one readable window passed a 30 s run on 12-07.
+    span = rep.get("covered_x_mm")
+    width = (span[1] - span[0]) if span else 0.0
+    if rep["windows_used"] < MIN_WINDOWS or width < MIN_SPAN_MM:
+        cams = [w["camera_mm"] for w in rep.get("windows", []) if w.get("camera_mm")]
+        dist = (f"; camera {min(c[2] for c in cams):.0f}-{max(c[2] for c in cams):.0f} mm from the screen "
+                f"(hold it 500-600 mm away, move slowly)") if cams else ""
+        why = (f"not enough of the sweep was readable: {rep['windows_used']} windows with both lenses "
+               f"over {width:.0f} mm (need {MIN_WINDOWS} over {MIN_SPAN_MM:.0f} mm){dist}")
+        rep["incomplete"] = why          # could not measure: exit 2, not a weave failure
+        return False, why
     w = rep["worst"]
     worst = max(w["L"], w["R"])
     where = f" at x {w['camera_mm'][0]:+.0f} mm" if w["camera_mm"] else ""
@@ -501,7 +682,28 @@ def judge(rep, max_crosstalk):
            if rep.get("covered_x_mm") else "")
     text = (f"worst crosstalk {worst:.1f} %{where} (median L {rep['median']['L']} % R {rep['median']['R']} %, "
             f"{rep['windows_used']} windows{cov})")
+    bt = brightness_text(rep)
+    if bt:
+        text += "; " + bt
+    warn = reflection_warning(rep)
+    if warn:
+        text += "; " + warn
     return worst <= max_crosstalk, text
+
+
+def brightness_text(rep):
+    """'white frame to frame rms L x % R y %' (shown, not judged: no limit agreed yet; it includes
+    camera exposure and crosstalk changes, see brightness_step), plus the per-window median, or None."""
+    b = rep.get("brightness") or {}
+    v = {l: (b.get(l) or {}).get("rms_pct") for l in "LR"}
+    if v["L"] is None and v["R"] is None:
+        return None
+    f = lambda x: "--" if x is None else f"{x:.2f} %"  # noqa: E731
+    text = f"white frame to frame rms L {f(v['L'])} R {f(v['R'])}"
+    m = {l: (b.get(l) or {}).get("window_median_pct") for l in "LR"}
+    if m["L"] is not None or m["R"] is not None:
+        text += f" (window median L {f(m['L'])} R {f(m['R'])})"
+    return text
 
 
 def plot(rep, path, max_crosstalk=15.0):
@@ -554,37 +756,61 @@ def simulated_sweep(out_dir, path_mm, leak_of_x, fps=5.0, period_s=1.0, f=3000.0
     os.makedirs(out_dir, exist_ok=True)
     for fp in glob.glob(os.path.join(out_dir, "cam_*")):
         os.remove(fp)
-    # square-pixel camera of width size[0]*squeeze, stored squeezed to size[0]
-    K = np.array([[f / squeeze, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
-    sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
-    M = np.array([[sx, 0, -gp.W / 2 * sx], [0, -sy, gp.H / 2 * sy], [0, 0, 1.0]])   # display px -> mm (y up)
-    views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
+    r = FrameRenderer(f=f, baseline_mm=baseline_mm, size=size, squeeze=squeeze, panel_mm=panel_mm, gain=gain,
+                      ambient=ambient, noise=noise)
     for i, C in enumerate(path_mm):
-        C = np.asarray(C, np.float64)
         p = "AB"[int((i / fps) // period_s) % 2]
-        leak = leak_of_x(C[0])
-        flat = bool(flat_of_i and flat_of_i(i))
-        refl = float(reflection_of_i(i)) if reflection_of_i else 0.0
+        sbs = r.frame(C, p, leak_of_x(np.asarray(C, float)[0]), flat=bool(flat_of_i and flat_of_i(i)),
+                      reflection=float(reflection_of_i(i)) if reflection_of_i else 0.0, rng=rng)
+        cv2.imwrite(os.path.join(out_dir, f"cam_{i + 1:04d}.jpg"), sbs, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
+class FrameRenderer:
+    """What the stereo camera sees of the panel showing pattern A or B: both lenses aimed at the
+    screen centre from camera centre C (display mm, x right, y up, z towards the viewer); each
+    lens gets its own view + leak x the other view + room light, through an exposure that clips
+    and a camera curve that is not 2.2. One side-by-side frame, each lens squeezed into its half,
+    as the SpatialLabs Eyes sends it. Used by the self-tests and by sim.py."""
+
+    def __init__(self, f=3000.0, baseline_mm=64.0, size=(1920, 2160), squeeze=SQUEEZE, panel_mm=PANEL_MM,
+                 gain=12.0, ambient=0.02, noise=1.5):
+        # square-pixel camera of width size[0]*squeeze, stored squeezed to size[0]
+        self.K = np.array([[f / squeeze, 0, size[0] / 2], [0, f, size[1] / 2], [0, 0, 1.0]])
+        sx, sy = panel_mm[0] / gp.W, panel_mm[1] / gp.H
+        self.M = np.array([[sx, 0, -gp.W / 2 * sx], [0, -sy, gp.H / 2 * sy], [0, 0, 1.0]])  # display px -> mm (y up)
+        self.views = {(p, e): an.display_linear(gp.eye_image(p, e)).astype(np.float32) for p in "AB" for e in "LR"}
+        self.baseline_mm, self.size, self.gain, self.ambient, self.noise = baseline_mm, size, gain, ambient, noise
+
+    def frame(self, C, pattern, leak, flat=False, swap=False, reflection=0.0, ambient=None, rng=None, bright=1.0):
+        """leak: a fraction of the other view, or (L, R). flat: SR's 2D fallback (both lenses see
+        the left view). swap: each lens sees the other eye's view. reflection: light (display
+        linear) of a room-light streak over the black row, over two middle grey steps. bright: the
+        panel's light as a factor (brightness that pumps)."""
+        C = np.asarray(C, np.float64)
+        rng = rng if rng is not None else np.random.default_rng(0)
+        amb = self.ambient if ambient is None else ambient
+        leaks = leak if isinstance(leak, (tuple, list)) else (leak, leak)
         halves = []
-        for lens, dx in (("L", -baseline_mm / 2), ("R", baseline_mm / 2)):
+        for k, (lens, dx) in enumerate((("L", -self.baseline_mm / 2), ("R", self.baseline_mm / 2))):
             Cl = C + [dx, 0, 0]
             R = _look_at(Cl)
             t = -R @ Cl
-            Hm = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ M
-            own, other = views[(p, lens)], views[(p, "R" if lens == "L" else "L")]
+            Hm = self.K @ np.column_stack([R[:, 0], R[:, 1], t]) @ self.M
+            seen = ("R" if lens == "L" else "L") if swap else lens
+            own, other = self.views[(pattern, seen)], self.views[(pattern, "R" if seen == "L" else "L")]
             if flat:
-                own, other = views[(p, "L")], views[(p, "R")]
-            light = own + (0.0 if flat else leak) * other + ambient
-            if refl:
+                own, other = self.views[(pattern, "L")], self.views[(pattern, "R")]
+            light = bright * (own + (0.0 if flat else leaks[k]) * other) + amb   # bright: the panel's light
+            if reflection:
                 (y0, y1) = gp.rows()[0][1]
                 light = light.copy()
-                light[y0:y1, int(gp.W * 0.37): int(gp.W * 0.54)] += refl
-            cam = cv2.warpPerspective(light, Hm, size, flags=cv2.INTER_AREA, borderValue=(ambient,) * 3)
-            v = np.clip(cam * gain, 0, None)
+                light[y0:y1, int(gp.W * 0.37): int(gp.W * 0.54)] += reflection
+            cam = cv2.warpPerspective(light, Hm, self.size, flags=cv2.INTER_AREA, borderValue=(amb,) * 3)
+            v = np.clip(cam * self.gain, 0, None)
             code = 255 * (v / (1 + 0.35 * v)) ** (1 / 2.6) / (1 / 1.35) ** (1 / 2.6)
-            code = code + rng.normal(0, noise, code.shape)
+            code = code + rng.normal(0, self.noise, code.shape)
             halves.append(np.clip(code, 0, 255).astype(np.uint8))
-        cv2.imwrite(os.path.join(out_dir, f"cam_{i + 1:04d}.jpg"), np.hstack(halves), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return np.hstack(halves)
 
 
 def selftest():
