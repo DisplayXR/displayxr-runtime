@@ -1159,6 +1159,116 @@ TEST_CASE("stream: rebinding on a terminal FAILED is signalled by discontinuity"
 	conv_fake_fini(&fb);
 }
 
+namespace {
+
+//! begin_submit and hold the slot, as a producer copying its snapshot does.
+conv_submit_slot
+begin_only(conv_core *c, uint64_t sid)
+{
+	conv_submit_layout lay{};
+	lay.image_count = 1;
+	lay.width[0] = 64;
+	lay.height[0] = 32;
+	lay.format[0] = XRT_CONV_FMT_RGBA8_UNORM;
+	lay.color_space[0] = XRT_CONV_CS_SRGB;
+	lay.role[0] = XRT_CONV_IMG_COLOR;
+	conv_submit_slot slot{};
+	REQUIRE(conv_core_stream_begin_submit(c, sid, &lay, &slot) == XRT_SUCCESS);
+	return slot;
+}
+
+} // namespace
+
+// #2980: the Linux weave completes lifted rects on its own thread after the IPC
+// reply, so the client's destroy / disconnect can land between begin_submit and
+// commit. The stream must stay alive for that write.
+TEST_CASE("stream: one destroyed mid-write is freed only after the commit or abort", "[conv_lanes]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_cap *c = conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->state = XRT_CONV_STATE_READY;
+	c->convert_ms = 2;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+
+		for (const bool commit : {true, false}) {
+			CAPTURE(commit);
+			xrt_conv_wire_stream_created cr{};
+			REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+			const conv_submit_slot slot = begin_only(core.c, cr.stream_id);
+			const int live = g_live_images.load();
+			REQUIRE(live > 0);
+
+			// Client destroys the stream (or disconnects) mid-write.
+			if (commit) {
+				REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+			} else {
+				conv_core_client_gone(core.c, 1);
+			}
+			sleep_ms(150); // the lane has had every chance to reap it
+			CHECK(g_live_images.load() == live);
+
+			// The producer's write still lands in live memory (ASan run).
+			std::memset(slot.images[0].cpu_ptr, 0x40, (size_t)slot.images[0].byte_size);
+
+			if (commit) {
+				conv_frame_submit fr{};
+				fr.source_time = (int64_t)now_ns();
+				uint64_t fid = 0;
+				CHECK(conv_core_stream_commit_submit(core.c, cr.stream_id, slot.slot, &fr, &fid) ==
+				      XRT_ERROR_FEATURE_NOT_SUPPORTED);
+			} else {
+				conv_core_stream_abort_submit(core.c, cr.stream_id, slot.slot);
+			}
+			// The write is over: the stream goes.
+			CHECK(wait_until([&] { return g_live_images.load() == 0; }, 2000));
+		}
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a rebind waits for a write in progress", "[conv_lanes]")
+{
+	conv_fake_provider fa, fb;
+	conv_fake_init(&fa, "provider-a");
+	conv_fake_init(&fb, "provider-b");
+	for (conv_fake_provider *f : {&fa, &fb}) {
+		conv_fake_cap *c =
+		    conv_fake_add_cap(f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+		c->state = XRT_CONV_STATE_READY;
+		c->convert_ms = 2;
+	}
+	{
+		Core core(false);
+		REQUIRE(core.add(fa, 50) >= 0);
+		REQUIRE(core.add(fb, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+
+		// One slot held mid-write; a frame in the other fails terminally on A.
+		const conv_submit_slot held = begin_only(core.c, cr.stream_id);
+		conv_fake_find(&fa, 4)->fail_converts = true;
+		REQUIRE(submit(core.c, cr.stream_id));
+		REQUIRE(wait_until([&] { return core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED); },
+		                   3000));
+		sleep_ms(150);
+		CHECK(stats(core.c, cr.stream_id).rebinds == 0u); // the write holds it
+
+		conv_core_stream_abort_submit(core.c, cr.stream_id, held.slot);
+		REQUIRE(wait_until([&] { return stats(core.c, cr.stream_id).rebinds == 1u; }, 3000));
+		CHECK(std::string(stats(core.c, cr.stream_id).provider_id) == "provider-b");
+		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&fa);
+	conv_fake_fini(&fb);
+}
+
 
 /*
  *

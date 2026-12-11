@@ -687,9 +687,12 @@ lb_count_line(const uint8_t *line, uint32_t len, uint32_t ri, uint32_t bi, uint8
  * One axis: @p n buckets over @p len lines (the D3D11 shader's bucket edges).
  *
  * The lit count of every line is taken in ONE sequential pass over each
- * sampled line, then each bucket reads the counts of its three lines. The
- * same test, so the same profile, bit for bit, as lb_line_frac per bucket
- * line -- which read a 4-byte texel a whole line apart per sample, and three
+ * sampled line, then each bucket reads the counts of its three lines. It is
+ * the same test as lb_line_frac per bucket line, so the same profile: bit
+ * for bit on x86-64, while a target whose compiler fuses the luma's
+ * multiply-adds (aarch64) may round a texel sitting exactly on the threshold
+ * the other way in one of the two -- one sample of 96 in a line's fraction.
+ * lb_line_frac read a 4-byte texel a whole line apart per sample, and three
  * times over when a bucket is one line wide (n == len, any rect up to 8192
  * px: the fullscreen case): ~10 ms a frame at 3840x2160 on the weave's lift
  * completion, ~2 ms this way. Falls back to it if the counts cannot be

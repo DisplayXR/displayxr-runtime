@@ -1455,7 +1455,8 @@ struct multi_compositor
 		 */
 		struct os_thread_helper lift_oth;
 		bool lift_oth_initialized;
-		bool lift_job; //!< a completion is queued or running on lift_oth
+		bool lift_oth_failed; //!< the thread did not start: complete inline (latched)
+		bool lift_job;        //!< a completion is queued or running on lift_oth
 		int64_t lift_async_ns_sum, lift_async_ns_max, lift_join_ns_sum;
 		uint32_t lift_async_n;
 		//! @}

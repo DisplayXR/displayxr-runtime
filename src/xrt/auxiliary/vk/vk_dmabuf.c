@@ -207,7 +207,9 @@ static const VkImageAspectFlagBits memory_plane_aspects[XRT_WEAVE_DMABUF_MAX_PLA
  * desktop-Linux weave asks on every submit, and enumerating the device's
  * extensions through the loader (twice, plus an allocation) cost ~1.5 ms a
  * frame on NVIDIA -- most of a 60 Hz present-owner's slack. A physical
- * device's extension list never changes, so it is asked once.
+ * device's extension list never changes, so it is asked once. The key is the
+ * (instance, physical device) pair, not the device handle alone: a handle can
+ * be reused once its instance is destroyed, and then belong to another GPU.
  */
 static bool
 physical_device_has_queue_family_foreign(struct vk_bundle *vk)
@@ -215,6 +217,7 @@ physical_device_has_queue_family_foreign(struct vk_bundle *vk)
 	static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 	static struct
 	{
+		VkInstance instance;
 		VkPhysicalDevice pd;
 		bool has;
 	} cache[8];
@@ -222,7 +225,7 @@ physical_device_has_queue_family_foreign(struct vk_bundle *vk)
 
 	pthread_mutex_lock(&mtx);
 	for (uint32_t i = 0; i < cache_n; i++) {
-		if (cache[i].pd == vk->physical_device) {
+		if (cache[i].instance == vk->instance && cache[i].pd == vk->physical_device) {
 			const bool has = cache[i].has;
 			pthread_mutex_unlock(&mtx);
 			return has;
@@ -234,6 +237,7 @@ physical_device_has_queue_family_foreign(struct vk_bundle *vk)
 
 	pthread_mutex_lock(&mtx);
 	if (cache_n < sizeof(cache) / sizeof(cache[0])) {
+		cache[cache_n].instance = vk->instance;
 		cache[cache_n].pd = vk->physical_device;
 		cache[cache_n].has = has;
 		cache_n++;

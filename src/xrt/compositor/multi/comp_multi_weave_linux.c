@@ -169,8 +169,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(dxr_weave_output_linear, "DXR_WEAVE_OUTPUT_LINEAR", f
 DEBUG_GET_ONCE_TRISTATE_OPTION(dxr_linux_weave_sync_fd, "DXR_LINUX_WEAVE_SYNC_FD")
 
 // Stage timers for the stage-B (dma-buf) submit: DXR_LINUX_WEAVE_STAGE_LOG=<n>
-// logs the mean and max of each stage every n submits; unset or 0 and not even
-// a clock is read. Wall time on the IPC thread, so a stage that ends in a wait
+// logs the mean and max of each stage every n submits (at most once a second);
+// unset or 0 and not even a clock is read. Wall time on the IPC thread, so a stage that ends in a wait
 // carries that wait -- which is what the present-owner pays before its reply.
 // The state is per thread: a submit begins and ends on its client's IPC
 // thread, and two clients' submits run under different weave mutexes.
@@ -179,6 +179,9 @@ DEBUG_GET_ONCE_NUM_OPTION(dxr_linux_weave_stage_log, "DXR_LINUX_WEAVE_STAGE_LOG"
 // Lifted rects complete after the IPC reply of a synchronous weave, on their own
 // thread (default ON). 0 completes them before the reply, as before (the A/B).
 DEBUG_GET_ONCE_BOOL_OPTION(dxr_linux_weave_lift_async, "DXR_LINUX_WEAVE_LIFT_ASYNC", true)
+
+//! The stage log's floor between two lines (it is a U_LOG_W: visible by default).
+#define WEAVE_STAGE_LOG_MIN_INTERVAL_NS 1000000000LL
 
 enum weave_stage
 {
@@ -199,7 +202,7 @@ static const char *const weave_stage_names[WST_COUNT] = {"join",   "prev", "impo
 static _Thread_local struct
 {
 	bool active;
-	int64_t start_ns, mark_ns, last_start_ns;
+	int64_t start_ns, mark_ns, last_start_ns, last_log_ns;
 	int64_t cur[WST_COUNT];
 	int64_t sum[WST_COUNT], max[WST_COUNT];
 	int64_t sum_total, max_total, sum_interval, max_interval;
@@ -257,6 +260,11 @@ weave_stage_end(struct multi_compositor *mc, bool ok)
 	if (++g_wst.n < (uint32_t)(every > 0 ? every : 1)) {
 		return;
 	}
+	// At most one line a second, whatever n is (=1 would warn per submit);
+	// the means then cover every submit since the last line.
+	if (g_wst.last_log_ns != 0 && g_wst.mark_ns - g_wst.last_log_ns < WEAVE_STAGE_LOG_MIN_INTERVAL_NS) {
+		return;
+	}
 	char line[512];
 	int at = 0;
 	const double n = (double)g_wst.n;
@@ -288,8 +296,10 @@ weave_stage_end(struct multi_compositor *mc, bool ok)
 	    (double)g_wst.max_total / 1e6, line, iv, (double)g_wst.max_interval / 1e6, an,
 	    an > 0 ? (double)asum / an / 1e6 : 0.0, (double)amax / 1e6, (double)jsum / n / 1e6);
 	const int64_t keep_last = g_wst.last_start_ns;
+	const int64_t logged_at = g_wst.mark_ns;
 	memset(&g_wst, 0, sizeof(g_wst));
 	g_wst.last_start_ns = keep_last;
+	g_wst.last_log_ns = logged_at;
 }
 
 #define WEAVE_VENDOR_ID_NVIDIA 0x10de
@@ -1724,11 +1734,17 @@ weave_lift_defer(struct multi_compositor *mc)
 	}
 	struct os_thread_helper *oth = &mc->weave.lift_oth;
 	if (!mc->weave.lift_oth_initialized) {
-		if (os_thread_helper_init(oth) != 0) {
-			return false;
+		if (mc->weave.lift_oth_failed) {
+			return false; // tried once for this compositor: inline from now on
 		}
-		if (os_thread_helper_start(oth, weave_lift_thread, mc) != 0) {
+		bool started = os_thread_helper_init(oth) == 0;
+		if (started && os_thread_helper_start(oth, weave_lift_thread, mc) != 0) {
 			os_thread_helper_destroy(oth);
+			started = false;
+		}
+		if (!started) {
+			// Latched, like engine_failed: not retried (and logged) per frame.
+			mc->weave.lift_oth_failed = true;
 			U_LOG_W("weave(#1699): lift completion thread did not start — completing inline");
 			return false;
 		}
