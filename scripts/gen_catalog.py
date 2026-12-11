@@ -1743,15 +1743,15 @@ PROBE_SOURCE = {
         "windows-x64": "leiasr-probe-win64.exe",
         "windows-arm64": "leiasr-probe-winarm64.exe",
         "linux-x86_64": "leiasr-probe-linux-x86_64",
-        "macos-arm64": "leiasr-probe-macos-universal.zip",
+        "macos-arm64": "leiasr-probe-macos",  # universal Mach-O, published bare (no zip)
     },
     "item": "leia-sr",  # the schema-2 item whose detect list gets the rule
     "timeout_s": 15,
     "note": "the display vendor's probe found a connected display",
 }
 # Apple Team ID the macOS probe's Developer ID must carry, written into the rule for the
-# macOS bundle to check (`codesign` / `spctl`). None: the rule names no team.
-PROBE_MACOS_TEAM_ID = None
+# macOS bundle to check (`codesign` / `spctl`). None would name no team.
+PROBE_MACOS_TEAM_ID = "U94X68N2MW"  # Leia Inc., as on probe-v1.0.0's notarised build
 
 
 def parse_sha256sums(text):
@@ -1880,7 +1880,8 @@ def resolve_probe(verifier, download_dir, linux_signers=None, source=None):
             # Developer ID + notarisation: nothing on the catalog host checks it. The hash
             # pinned in the signed catalog binds the bytes; the macOS consumer checks the
             # signature (and the team below) before it runs anything.
-            entry["archive"] = "zip"
+            if name.endswith(".zip"):
+                entry["archive"] = "zip"
             entry["signature"] = {"kind": "developer_id"}
             if PROBE_MACOS_TEAM_ID:
                 entry["signature"]["team_id"] = PROBE_MACOS_TEAM_ID
