@@ -62,11 +62,13 @@ def compare_runs(a_path, b_path, limit=15.0, out=None):
         os.replace(src, dst)
     with open(final, encoding="utf-8") as f:
         html_text = f.read()
-    html_text = (html_text.replace(f"Weave QA against baseline &quot;{res['baseline']}&quot;",
+    import html as _h
+    html_text = (html_text.replace(f'Weave QA against baseline "{_h.escape(res["baseline"])}"',
                                    f"Weave QA: {a['name']} (before) against {b['name']} (after)")
                  .replace(f"Weave QA vs baseline {res['baseline']}", f"Weave QA {a['name']} vs {b['name']}")
-                 .replace(">baseline (", ">before: " + a["name"] + " (", 1)
-                 .replace(">now (", ">after: " + b["name"] + " (", 1))
+                 .replace(">baseline (", ">before: " + a["name"] + " (")
+                 .replace(">now (", ">after: " + b["name"] + " (", 1)
+                 .replace("<th>now</th>", "<th>after: " + _h.escape(b["name"]) + "</th>", 1))
     with open(final, "w", encoding="utf-8") as f:
         f.write(html_text)
     return res, final

@@ -2418,6 +2418,10 @@ class CompareRuns(unittest.TestCase):
             self.assertIn("1.39.0+3708", html_text)
             self.assertIn("p15-a", html_text)
             self.assertIn("before: sr3697", html_text)
+            self.assertIn("Weave QA: sr3697 (before) against sr3708 (after)", html_text)
+            self.assertNotIn("against baseline", html_text)
+            self.assertNotIn(">baseline (", html_text)
+            self.assertIn("<th>after: sr3708</th>", html_text)
             self.assertEqual(compare.main([a, a, "--out", root]), 0)
 
 
