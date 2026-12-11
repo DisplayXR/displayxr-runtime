@@ -1753,6 +1753,89 @@ TEST_CASE("core: conv_hint_interest prewarms the default tasks; nothing register
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("core: the prewarmed provider fails, so the next candidate is prewarmed and v3 reads READY", "[conv_lanes]")
+{
+	// The DisplayXR Browser waits for READY before its first create. The hint
+	// prewarmed the first candidate; it failed (NeurD without its models), so
+	// selection fell through to the next one -- which nobody warmed: v3 read
+	// ACTIVATING forever and no stream was ever created to rebind.
+	conv_core_config cfg{};
+	cfg.alloc.alloc = cpu_alloc;
+	cfg.alloc.free = cpu_free;
+	cfg.prewarm_on = CONV_PREWARM_INTEREST;
+	cfg.tick_ms = 10;
+
+	conv_fake_provider l, o;
+	conv_fake_init(&l, "prov-module");
+	conv_fake_init(&o, "prov-open");
+	conv_fake_cap *lc =
+	    conv_fake_add_cap(&l, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	lc->warm_ms = 5;
+	lc->warm_end_state = XRT_CONV_STATE_FAILED; // fails, retryable 0
+	conv_fake_cap *oc =
+	    conv_fake_add_cap(&o, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	oc->warm_ms = 5;
+
+	auto add = [](conv_core *c, conv_fake_provider &f, uint32_t order) {
+		conv_provider_desc d{};
+		d.id = f.id;
+		d.probe_order = order;
+		d.enabled = true;
+		d.iface = &f.iface;
+		d.inst = conv_fake_inst(&f);
+		return conv_core_add_provider(c, &d);
+	};
+	auto state_of = [](conv_core *c, uint32_t provider) {
+		static conv_registry reg; // big; tests run serially
+		conv_core_copy_registry(c, &reg);
+		const int32_t ri = conv_registry_find_row(&reg, provider, 4);
+		return ri < 0 ? XRT_CONV_STATE_UNKNOWN : reg.rows[ri].rd.state;
+	};
+	auto warms = [](conv_fake_provider &f) {
+		os_mutex_lock(&f.mtx);
+		const uint64_t n = f.warms;
+		os_mutex_unlock(&f.mtx);
+		return n;
+	};
+
+	SECTION("the next candidate warms to READY")
+	{
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_ACTIVATING);
+
+		conv_core_hint_interest(c, 7, 0);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_READY; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		CHECK(conv_core_task_state(c, XRT_CONV_TASK_VIEWS_MONO) == XRT_CONV_STATE_READY);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		conv_core_destroy(&c);
+	}
+	SECTION("every candidate failing warms each once, never a loop")
+	{
+		oc->warm_end_state = XRT_CONV_STATE_FAILED;
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+
+		conv_core_hint_interest(c, 7, 0);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		sleep_ms(200); // 20 ticks
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_UNAVAILABLE);
+		conv_core_destroy(&c);
+	}
+	conv_fake_fini(&l);
+	conv_fake_fini(&o);
+}
+
 
 /*
  *

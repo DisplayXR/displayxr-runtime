@@ -149,6 +149,11 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 		            row->rd.reason, row->rd.progress);
 		if (conv_state_is_terminal(row->rd.state)) {
 			core->rebind_check = true;
+			// New creates fall through to the next candidate; warm it under
+			// PrewarmOn like the one that failed. The rebind above moves only
+			// live streams, and a client that waits for READY before its
+			// first create (the browser) would otherwise wait on a cold row.
+			core->prewarm_after_terminal = true;
 		}
 		if (row->rd.state == XRT_CONV_STATE_READY) {
 			core->wake_pending = true;
@@ -1813,9 +1818,12 @@ ctrl_main(void *ptr)
 			rewarm_locked(core, p);
 		}
 		// #2005: rows a change brought back follow PrewarmOn like rows of a
-		// provider added after the first hint (conv_core_add_provider).
-		if (core->prewarm_after_describe) {
+		// provider added after the first hint (conv_core_add_provider). So
+		// does the candidate a terminal row falls through to. No loop: once
+		// every candidate is terminal, selection binds nothing to warm.
+		if (core->prewarm_after_describe || core->prewarm_after_terminal) {
 			core->prewarm_after_describe = false;
+			core->prewarm_after_terminal = false;
 			if (core->cfg.prewarm_on == CONV_PREWARM_START ||
 			    (core->cfg.prewarm_on == CONV_PREWARM_INTEREST && core->interest_seen)) {
 				prewarm_locked(core, prewarm_mask(core));
