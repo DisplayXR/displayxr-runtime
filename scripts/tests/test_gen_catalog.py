@@ -1996,9 +1996,32 @@ class ProbeResolution(unittest.TestCase):
             out = gen_catalog.resolve_probe(lambda path: signer, self.dir, linux_signers=linux_signers or [])
         return out, err.getvalue(), asked
 
+    def test_the_probe_line_is_found_past_a_page_of_plugin_releases(self):
+        rel, files = self.release()
+        plugin = [{"tag_name": f"v2.{i}.0", "assets": []} for i in range(100)]
+        bodies = {f"https://example.invalid/{rel['tag_name']}/{n}": b for n, b in files.items()}
+        asked = []
+
+        def fake_api(path):
+            asked.append(path)
+            return plugin if "&page=" not in path else [rel]
+
+        def fake_download(url, dest):
+            Path(dest).write_bytes(bodies[url])
+            return len(bodies[url]), hashlib.sha256(bodies[url]).hexdigest()
+
+        with mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", fake_download), \
+                mock.patch.object(gen_catalog, "fetch_text_url", lambda url, limit=0: bodies[url].decode()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rule = gen_catalog.resolve_probe(lambda path: "Leia, Inc.", self.dir, linux_signers=[])
+        self.assertEqual(rule["version"], "1.0.0")
+        self.assertEqual(asked[1], "/repos/DisplayXR/displayxr-leia-plugin/releases?per_page=100&page=2")
+        self.assertEqual(len(asked), 2)
+
     def test_windows_and_macos_assets_become_a_clean_rule(self):
         rule, err, asked = self.resolve([self.release()])
-        self.assertEqual(asked, ["/repos/LeiaInc/LeiaSR-Runtime/releases?per_page=100"])
+        self.assertEqual(asked, ["/repos/DisplayXR/displayxr-leia-plugin/releases?per_page=100"])
         self.assertEqual(rule["kind"], "probe")
         self.assertEqual(rule["version"], "1.0.0")
         self.assertEqual(rule["confidence"], "high")
