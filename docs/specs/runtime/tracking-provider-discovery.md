@@ -832,7 +832,7 @@ Settings (`displayxr-cli tracking options sim-tracking`):
 | Key | Default | |
 |---|---|---|
 | `ENABLE` | 0 | serve every screen with no per-screen value (the legacy opt-in; §4c) |
-| `SOURCE` | unset | `script` / `webcam`; unset = `script` under `ENABLE=1`, else `webcam` |
+| `SOURCE` | unset | `script` / `webcam` / `rig`; unset = `script` under `ENABLE=1`, else `webcam`. `rig` is only ever chosen by name |
 | `SCRIPT` | sweep | `sweep` (head sweeps left-right) / `offset` (holds still) |
 | `PERIOD_MS`, `AMPLITUDE_M` | 4000, 0.10 | sweep |
 | `OFFSET_X_M` / `_Y_M` / `_Z_M` | 0 | from the nominal viewer (host geometry) |
@@ -852,6 +852,25 @@ Settings (`displayxr-cli tracking options sim-tracking`):
 | `WEBCAM_IPD_MM` | 63 | IPD prior for the monocular depth |
 | `WEBCAM_OFFSET_MM` | unset | **deprecated**: when set, the legacy bezel-offset model (top-centre of the panel + `x,y,z` mm) replaces the runtime's default prior; a stored calibration or placement hint still wins. Use `camera calibration set-placement` instead (§6) |
 | `WEBCAM_MIRROR` | 0 | the source delivers a mirrored image |
+| `RIG_PORT` | 6790 | `SOURCE=rig`: the loopback UDP port (bound on 127.0.0.1 only) |
+| `RIG_TIMEOUT_MS` | 250 | `SOURCE=rig`: a pose older than this is reported as tracking lost; the eyes hold the last pose |
+
+**`SOURCE=rig`: a viewer whose position is known.** A test rig (a stereo camera on a robot arm
+or a stage, a tripod at a measured spot, or a script) sends one ASCII datagram per pose to
+`127.0.0.1:RIG_PORT`: `DXRRIG1 <seq> <tracking 0|1> lx ly lz rx ry rz [t_ns]` — the two eyes (a
+stereo camera's two lenses) in display space, metres, and optionally when the rig measured them
+on the host's monotonic clock (`os_monotonic_get_ns`; an implausible time falls back to the
+arrival time). Out-of-order datagrams are dropped, a restarted sender (seq 0/1) is taken, and a
+rig that goes quiet is reported as tracking lost after `RIG_TIMEOUT_MS`. The rig is the
+vendor-neutral **ground truth**: it drives the views of a display that accepts an external viewer,
+and it is what `tools/tracking_rig/tracking_accuracy.py` scores any tracker's reported eyes
+against (error in mm with the lag removed and as served, lag, coverage, false tracking, error per
+screen zone). `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
+`measure.py` runs a rig trajectory against a tracker command and scores it;
+`provider_host.py` hosts a provider binary straight from a path (no HKLM registration) and prints
+the same NDJSON as `tracking calibrate --watch --json`. Wire format and sample rule:
+`src/xrt/drivers/sim_tracking/sim_tracking_rig.h`; tests: `tests_sim_tracking_rig`,
+`scripts/tests/test_tracking_rig.py`.
 
 **Which estimator is built in is a build-time choice.** The default build (and every release)
 compiles the stub estimator and fetches nothing, so `SOURCE=webcam` declines in probe with one
