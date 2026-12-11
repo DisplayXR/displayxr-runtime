@@ -16735,6 +16735,12 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		                              !(fc->segments != nullptr && comp_d3d11_segments_enabled(fc->segments));
 		const float dp_hz = dp_weaves_window ? svc_client_hz(fc) : sys->refresh_rate;
 		xrt_display_processor_d3d11_set_frame_timing(dp, mc->panel_r_ns, (uint64_t)(U_TIME_1S_IN_NS / dp_hz));
+		// The forward horizon for THIS weave, from the vblank grid of the chain it
+		// is about to present on (the in-process tiers have always passed it; the
+		// service passed none, so the DP fell back to its retrospective guess).
+		// 0 = unknown, stated on every weave so a stale value is never inherited.
+		xrt_display_processor_d3d11_set_predicted_scanout(
+		    dp, weave_lat != nullptr ? weave_lat->predict_weave_to_scanout_ns() : 0);
 		svc_assert_same_device(dp_input_srv, svc_out_device(sys));
 		// Multi-screen M6 (ADR-047 Amendment 3): a window across a seam is
 		// woven per screen; anything else (and every client that never
@@ -21610,6 +21616,10 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 		// predictor's exact horizon.
 		xrt_display_processor_d3d11_set_frame_timing(compose_dp, mc->panel_r_ns,
 		                                             (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
+		// And the forward horizon for this weave, from the workspace chain's
+		// vblank grid (0 = unknown), as the in-process tiers pass it.
+		xrt_display_processor_d3d11_set_predicted_scanout(compose_dp,
+		                                                  mc->weave_lat.predict_weave_to_scanout_ns());
 		// #918: `weave_view_*` is `dp_view_*` off the split, and the dims of the
 		// slot actually being woven under it — which through a resize the R2
 		// hysteresis survived can be one frame behind the live box. The DP derives
@@ -33219,6 +33229,13 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// single-layer Model A passthrough, exactly like the direct path.
 		pipeline_dp_set_encoding(sys->multi_comp, dp, service_single_client_atlas_encoding(c), "weave");
 	}
+	// Timing for a present-owner weave. The service does not present this frame,
+	// so it has no vblank grid to predict from: state the panel period and an
+	// explicit "unknown" horizon on every weave. Before this the DP was told
+	// nothing here, and on the shared panel DP it kept whatever the last
+	// compose or direct weave had left.
+	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, 0);
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
 	// here and the on-change rule still holds.
