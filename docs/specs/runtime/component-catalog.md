@@ -463,8 +463,8 @@ item's `assets`:
   "note": "the display vendor's probe found a connected display",
   "assets": {
     "windows-x64":   { "file": "leiasr-probe-win64.exe", "size": 412345, "sha256": "…",
-                       "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/probe-v1.0.0/leiasr-probe-win64.exe",
-                                "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/123"],
+                       "urls": ["https://github.com/DisplayXR/displayxr-leia-plugin/releases/download/probe-v1.0.0/leiasr-probe-win64.exe",
+                                "https://api.github.com/repos/DisplayXR/displayxr-leia-plugin/releases/assets/123"],
                        "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
     "windows-arm64": { "file": "leiasr-probe-winarm64.exe", "…": "…",
                        "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },

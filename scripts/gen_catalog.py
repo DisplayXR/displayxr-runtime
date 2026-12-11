@@ -1730,13 +1730,15 @@ def resolve_external_assets(verifier, download_dir):
 
 
 # The display probe (dxr-get.md § Detection, kind `probe`): a small program the display
-# vendor signs and publishes as its own release line, `probe-vX.Y.Z`, next to its SR
-# runtime. dxr-get runs it to recognise a display before any of the vendor's software is
+# vendor signs and publishes as its own release line, `probe-vX.Y.Z`. The vendor's
+# release is mirrored byte for byte into the Leia plug-in repo (same tag), because the
+# Linux build needs a first-party detached signature and the signing provider signs only
+# DisplayXR repos. dxr-get runs it to recognise a display before any of the vendor's software is
 # installed. One asset per platform plus SHA256SUMS; a release may carry only some of
 # them (they ship platform by platform), and the rule lists the ones that verify.
 PROBE_SOURCE = {
-    "org": "LeiaInc",
-    "repo": "LeiaSR-Runtime",
+    "org": "DisplayXR",
+    "repo": "displayxr-leia-plugin",  # mirror of LeiaInc/LeiaSR-Runtime probe-vX.Y.Z
     "tag_re": r"^probe-v(\d+)\.(\d+)\.(\d+)$",
     "sums": "SHA256SUMS",
     "assets": {
@@ -1751,6 +1753,7 @@ PROBE_SOURCE = {
 }
 # Apple Team ID the macOS probe's Developer ID must carry, written into the rule for the
 # macOS bundle to check (`codesign` / `spctl`). None would name no team.
+PROBE_MAX_PAGES = 5  # release pages resolve_probe reads at most
 PROBE_MACOS_TEAM_ID = "U94X68N2MW"  # Leia Inc., as on probe-v1.0.0's notarised build
 
 
@@ -1788,12 +1791,21 @@ def resolve_probe(verifier, download_dir, linux_signers=None, source=None):
     if verifier is VERIFIERS["none"]:
         info("probe: no verifier on this run (a dry run); no probe rule")
         return None  # like resolve_external_assets: a dry run fetches nothing
+    rx = re.compile(src["tag_re"])
+    # The repo also carries the plug-in's own releases, so the probe line can sit past
+    # the first page: read pages (newest first) until one holds a published probe.
+    rels = []
     try:
-        rels = api_json(f"/repos/{where}/releases?per_page=100")
+        for page in range(1, PROBE_MAX_PAGES + 1):
+            got = api_json(f"/repos/{where}/releases?per_page=100" + (f"&page={page}" if page > 1 else ""))
+            got = got if isinstance(got, list) else []
+            rels += got
+            if len(got) < 100 or any(isinstance(r, dict) and rx.match(str(r.get("tag_name", "")))
+                                     and not r.get("draft") and not r.get("prerelease") for r in got):
+                break
     except (urllib.error.URLError, OSError, ValueError) as e:
         warn(f"probe: releases of {where} unreadable ({e}); no probe rule")
         return None
-    rx = re.compile(src["tag_re"])
     probes = [r for r in rels if isinstance(r, dict) and rx.match(str(r.get("tag_name", "")))]
     # A draft has no public download URL; a pre-release is not a release to ship.
     published = [r for r in probes if not r.get("draft") and not r.get("prerelease")]
