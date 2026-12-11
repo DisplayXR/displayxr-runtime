@@ -2113,5 +2113,373 @@ class GpuLock(unittest.TestCase):
             self.assertTrue(got.wait(10))
 
 
+class Preflight(unittest.TestCase):
+    """preflight.py: the checks before a run, against fake tools (stdlib only)."""
+
+    def test_camera_missing_slow_and_ok(self):
+        import preflight
+        lister = lambda ff: ["Integrated Camera"]  # noqa: E731
+        r = preflight.check_camera("SpatialLabs Eyes", "ffmpeg", lister=lister)
+        self.assertIs(r["ok"], False)
+        self.assertIn("not connected", r["detail"])
+        self.assertIn("Integrated Camera", r["detail"])
+        eyes = lambda ff: ["SpatialLabs Eyes"]  # noqa: E731
+        slow = lambda cmd, t: (0, "frame=   12 fps=4\nframe=   40 fps=13")  # noqa: E731
+        r = preflight.check_camera("SpatialLabs Eyes", "ffmpeg", seconds=3, runner=slow, lister=eyes)
+        self.assertIs(r["ok"], False)
+        self.assertIn("13 frames a second", r["detail"])
+        hung = lambda cmd, t: (None, "")  # noqa: E731
+        self.assertIs(preflight.check_camera("SpatialLabs Eyes", "ffmpeg", runner=hung, lister=eyes)["ok"], False)
+        good = lambda cmd, t: (0, "frame=   89 fps=30")  # noqa: E731
+        r = preflight.check_camera("SpatialLabs Eyes", "ffmpeg", seconds=3, runner=good, lister=eyes)
+        self.assertIs(r["ok"], True, r)
+        self.assertIsNone(preflight.check_camera(None, "ffmpeg")["ok"])          # --replay: nothing to check
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            vid = f.name
+        try:
+            self.assertIsNone(preflight.check_camera(vid, "ffmpeg")["ok"])         # a video in its place
+        finally:
+            os.remove(vid)
+
+    def test_sr_hung_failed_and_answering(self):
+        import preflight
+        r = preflight.check_sr("cli", runner=lambda c, t: (None, ""))
+        self.assertIs(r["ok"], False)
+        self.assertIn("hung", r["detail"])
+        r = preflight.check_sr("cli", runner=lambda c, t: (1, "PASS: a\nFAIL: active_runtime - HIJACKED\n"))
+        self.assertIs(r["ok"], False)
+        self.assertIn("HIJACKED", r["detail"])
+        self.assertIs(preflight.check_sr("cli", runner=lambda c, t: (0, "SELF-TEST PASSED"))["ok"], True)
+        self.assertIsNone(preflight.check_sr(None)["ok"])
+
+    def _status(self, screens):
+        import json
+        return lambda c, t: (0, "noise before\n" + json.dumps({"screens": screens}))
+
+    def test_screen_must_be_the_main_display(self):
+        import preflight
+        panel = {"key": "ACR-0000@DISPLAY1", "roles": {"os_main": False}, "claim": {"plugin_id": "leia-sr"}}
+        laptop = {"key": "LEN-1@DISPLAY2", "roles": {"os_main": True}, "claim": None}
+        r, info = preflight.check_screen("cli", runner=self._status([panel, laptop]))
+        self.assertIs(r["ok"], False)
+        self.assertIn("LEN-1@DISPLAY2", r["detail"])
+        self.assertIn("main display", r["fix"])
+        panel["roles"]["os_main"] = True
+        r, info = preflight.check_screen("cli", runner=self._status([panel]))
+        self.assertIs(r["ok"], True, r)
+        self.assertEqual(info["panel"], "ACR-0000@DISPLAY1")
+        sim = {"key": "SIM@DISPLAY1", "roles": {"os_main": True}, "claim": {"plugin_id": "sim-display"}}
+        self.assertIs(preflight.check_screen("cli", runner=self._status([sim]))[0]["ok"], False)
+        self.assertIsNone(preflight.check_screen("cli", runner=lambda c, t: (1, "service down"))[0]["ok"])
+
+    def test_tracker_zeroed_ini_and_dead_camera(self):
+        import preflight
+        with tempfile.TemporaryDirectory() as d:
+            ini = os.path.join(d, "ft_user.ini")
+            with open(ini, "wb") as f:
+                f.write(b"\0" * 6158)                                  # what the 12-08 reboot left
+            r = preflight.check_tracker(log_dir=d, ini=ini)
+            self.assertIs(r["ok"], False)
+            self.assertIn("zero", r["detail"])
+            with open(ini, "w") as f:
+                f.write("[Camera]\ncameraName=MEDIAFOUNDATION\n")
+            self.assertIsNone(preflight.check_tracker(log_dir=d, ini=ini)["ok"])   # no log yet
+            old = os.path.join(d, "EyeTracker20261208-120000.1.txt")
+            with open(old, "w") as f:
+                f.write("main.cpp:1421] Camera name: MEDIAFOUNDATION\n")
+            os.utime(old, (1, 1))
+            new = os.path.join(d, "EyeTracker20261208-123433.2.txt")
+            with open(new, "w") as f:
+                f.write("main.cpp:1421] Camera name: REALSENSE\n" +
+                        "RealSense.cpp:521] mi_00_1L: No data arrived in 1s, trying to reset the camera\n")
+            r = preflight.check_tracker(log_dir=d, ini=ini)
+            self.assertIs(r["ok"], False)
+            self.assertIn("REALSENSE", r["detail"])
+            with open(new, "w") as f:
+                f.write("main.cpp:1421] Camera name: MEDIAFOUNDATION\nall good\n")
+            r = preflight.check_tracker(log_dir=d, ini=ini)
+            self.assertIs(r["ok"], True, r)
+            self.assertIn("MEDIAFOUNDATION", r["detail"])
+
+    def test_require_raises_with_the_first_failure(self):
+        from unittest import mock
+        import preflight
+        ok = {"name": "SR and the runtime answer", "ok": True, "detail": "", "fix": None}
+        bad = {"name": "stereo camera streams", "ok": False, "detail": "not connected", "fix": "plug it in"}
+        with mock.patch.object(preflight, "checks", lambda *a_, **k: (False, [ok, bad], {})):
+            with self.assertRaises(preflight.CannotRun) as cm:
+                preflight.require("SpatialLabs Eyes", "ffmpeg", log=lambda *_: None)
+        self.assertEqual(cm.exception.kind, "camera")
+        self.assertIn("plug it in", str(cm.exception))
+
+
+class StartGate(unittest.TestCase):
+    """preflight.StartGate: a live run records only once the camera is in place, and says why not."""
+
+    def _feed(self, gate, states, dt=0.1, t0=0.0):
+        """states: [(seconds, state, cam, reflection, why)] fed at dt; -> (time of 'go' or None)."""
+        t = t0
+        for secs, st, cam, refl, why in states:
+            for _ in range(int(round(secs / dt))):
+                if gate.tick(t, st, cam, refl, why) == "go":
+                    return t
+                t += dt
+        return None
+
+    def test_records_after_two_steady_seconds_in_place(self):
+        import preflight
+        g = preflight.StartGate(450.0, 50.0)
+        here, far = (0.0, 0.0, 450.0), (0.0, 0.0, 700.0)
+        t = self._feed(g, [(3, "ok", far, 0, None), (1, "ok", here, 0, None), (0.5, "unread", here, 0, None),
+                           (5, "ok", here, 0, None)])
+        self.assertIsNotNone(t)
+        self.assertAlmostEqual(t, 4.5 + preflight.StartGate.HOLD_S, delta=0.15)  # the break restarts the hold
+        self.assertIsNone(g.tick(t + 1, "flat", here, 0, None))                  # done: no more stops
+        self.assertAlmostEqual(g.summary()["waited_s"], t, delta=0.01)
+
+    def test_off_centre_or_too_low_is_not_in_place(self):
+        import preflight
+        g = preflight.StartGate(450.0, 50.0)
+        self.assertFalse(g.in_place((0.0, -140.0, 450.0)))      # 12-01: held 14 cm too low
+        self.assertTrue(g.in_place((0.0, 48.0, 550.0 - 100.0)))  # the simulated camera's height reads fine
+        self.assertFalse(g.in_place((80.0, 0.0, 450.0)))
+        self.assertFalse(g.in_place((0.0, 0.0, 340.0)))         # 12-07: at 34 cm for a 45 cm target
+        self.assertTrue(g.in_place((30.0, 20.0, 480.0)))
+
+    def _stops(self, gate, states):
+        import preflight
+        with self.assertRaises(preflight.CannotRun) as cm:
+            self._feed(gate, states)
+        return cm.exception
+
+    def test_never_seeing_the_screen_stops_after_8_s(self):
+        import preflight
+        e = self._stops(preflight.StartGate(450.0), [(20, "noscreen", None, 0, None)])
+        self.assertEqual(e.kind, "noscreen")
+        self.assertIn("--check", e.fix)
+
+    def test_a_weave_that_stays_2d_is_recorded_unless_the_tracker_camera_is_down(self):
+        # review on #2988: a 2D weave is a weave failure (exit 1), not could-not-run, unless SR's
+        # tracker camera is down
+        import preflight
+        here = (0.0, 0.0, 450.0)
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        t = self._feed(g, [(20, "flat", here, 0, None)])
+        self.assertAlmostEqual(t, preflight.StartGate.NO_3D_S, delta=0.15)
+        self.assertIn("2D", g.reason)
+        e = self._stops(preflight.StartGate(450.0, tracker_check=lambda: "the SR tracker's camera is down (x)"),
+                        [(20, "flat", here, 0, None)])
+        self.assertEqual(e.kind, "no3d")
+        self.assertIn("tracker", e.reason)
+
+    def test_swapped_eyes_in_place_are_recorded_not_timed_out(self):
+        # review on #2988: a swapped weave must reach the sweep, which fails it (exit 1)
+        import preflight
+        here = (0.0, 0.0, 450.0)
+        g = preflight.StartGate(450.0, timeout_s=60, tracker_check=lambda: None)
+        t = self._feed(g, [(1.5, "swapped", here, 0, None), (0.5, "ok", here, 0, None), (20, "swapped", here, 0, None)])
+        self.assertAlmostEqual(t, 2.0 + preflight.StartGate.SWAPPED_S, delta=0.15)   # settling swaps don't count
+        self.assertIn("swapped", g.reason)
+        # a short swap while the tracker settles, then 3D: the normal start, after HOLD_S of 3D
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        t = self._feed(g, [(1.0, "swapped", here, 0, None), (5, "ok", here, 0, None)])
+        self.assertAlmostEqual(t, 1.0 + preflight.StartGate.HOLD_S, delta=0.15)
+        self.assertEqual(g.reason, "in place")
+        # swapped but not in place is still not a start
+        e = self._stops(preflight.StartGate(450.0, timeout_s=10, tracker_check=lambda: None),
+                        [(20, "swapped", (0.0, 0.0, 700.0), 0, None)])
+        self.assertEqual(e.kind, "place")
+
+    def test_glare_stops_unless_reflections_are_corrected(self):
+        import preflight
+        here = (0.0, 0.0, 450.0)
+        e = self._stops(preflight.StartGate(450.0), [(5, "high", here, 0.7, None)])
+        self.assertEqual(e.kind, "glare")
+        self.assertIn("blind", e.fix)
+        g = preflight.StartGate(450.0, glare_ok=True)
+        self.assertIsNotNone(self._feed(g, [(5, "ok", here, 0.7, None)]))
+        self.assertEqual(g.summary()["reflection_max"], 0.7)
+
+    def test_too_dark_says_what_to_change(self):
+        import preflight
+        dark = {"L": ("no clean read", None), "R": ("no clean read", None)}
+        e = self._stops(preflight.StartGate(450.0, levels="dim"), [(10, "unread", (0.0, 0.0, 450.0), 0, dark)])
+        self.assertEqual(e.kind, "dark")
+        self.assertIn("--levels normal", e.fix)
+        e = self._stops(preflight.StartGate(450.0, levels="normal"), [(10, "unread", (0.0, 0.0, 450.0), 0, dark)])
+        self.assertIn("blind", e.fix)
+
+    def test_never_in_place_times_out_with_where_it_was(self):
+        import preflight
+        e = self._stops(preflight.StartGate(450.0, timeout_s=10), [(20, "ok", (0.0, 0.0, 340.0), 0, None)])
+        self.assertEqual(e.kind, "place")
+        self.assertIn("34 cm", e.reason)
+
+
+class DevCli(unittest.TestCase):
+    """Review on #2988: pre-flight asks the dev runtime's own displayxr-cli when --runtime-json names one."""
+
+    def test_the_cli_beside_the_runtime_json_wins(self):
+        import preflight
+        with tempfile.TemporaryDirectory() as d:
+            rj = os.path.join(d, "DisplayXR_win64.json")
+            open(rj, "w").close()
+            self.assertNotEqual(preflight.find_cli(rj), os.path.join(d, "displayxr-cli.exe"))   # none there yet
+            open(os.path.join(d, "displayxr-cli.exe"), "w").close()
+            self.assertEqual(preflight.find_cli(rj), os.path.join(d, "displayxr-cli.exe"))
+
+
+class CameraKill(unittest.TestCase):
+    """Review on #2988: a gate stop kills ffmpeg at once, even when the camera has stopped sending."""
+
+    def test_kill_ends_a_silent_ffmpeg_without_an_error(self):
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("live.py needs numpy")
+        try:
+            import live
+        except Exception as e:  # noqa: BLE001  no GPU stack
+            self.skipTest(f"live.py does not import here: {e}")
+        import subprocess
+        from unittest import mock
+        silent = [sys.executable, "-c", "import time; time.sleep(120)"]       # a camera that sends nothing
+        real = subprocess.Popen
+        with mock.patch.object(live.capture, "find_ffmpeg", lambda _f: "ffmpeg"), \
+                mock.patch.object(live.capture, "camera_input", lambda c, s: []), \
+                mock.patch.object(live.subprocess, "Popen", lambda cmd, **kw: real(silent, **kw)):
+            src = live.CameraFrames("cam", None, 120)
+            got = {}
+
+            def read():
+                try:
+                    got["frames"] = list(src)
+                except BaseException as e:  # noqa: BLE001
+                    got["error"] = e
+            th = threading.Thread(target=read, daemon=True)
+            th.start()
+            t0 = time.time()
+            while src.proc is None and time.time() - t0 < 10:
+                time.sleep(0.05)
+            self.assertIsNotNone(src.proc)
+            t1 = time.time()
+            src.kill()
+            th.join(10)
+            self.assertFalse(th.is_alive(), "the reader still waits on ffmpeg")
+            self.assertLess(time.time() - t1, 5)
+            self.assertIsNotNone(src.proc.poll())
+            self.assertEqual(got, {"frames": []})       # a kill is not a camera failure
+
+
+class LiveKeepFrom(unittest.TestCase):
+    def test_frames_before_the_recording_are_dropped_and_renumbered(self):
+        import importlib.util
+        spec = importlib.util.find_spec("numpy")
+        if spec is None:
+            self.skipTest("live.py needs numpy")
+        try:
+            import live
+        except Exception as e:  # noqa: BLE001  no GPU stack
+            self.skipTest(f"live.py does not import here: {e}")
+        with tempfile.TemporaryDirectory() as d:
+            for k in range(1, 10006, 1000):                          # past 9999: numeric, not text, order
+                Path(d, f"cam_{k:04d}.jpg").write_text(str(k))
+            live.keep_from(d, 1001)
+            got = sorted(os.listdir(d), key=lambda n: int(n[4:-4]))
+            self.assertEqual(got[0], "cam_1000.jpg")
+            self.assertEqual(Path(d, "cam_1000.jpg").read_text(), "2001")
+            self.assertEqual(Path(d, "cam_9000.jpg").read_text(), "10001")
+            self.assertEqual(len(got), 9)
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class CannotRunStopsTheSeries(unittest.TestCase):
+    def test_repeat_stops_at_a_dead_camera_and_exits_could_not_run(self):
+        import json
+        import types
+        from unittest import mock
+        import preflight
+        import weave_qa
+        seen = []
+
+        def fake_run(b, log):
+            seen.append((os.path.basename(b.out), getattr(b, "preflight", None)))
+            if len(seen) == 2:
+                raise preflight.CannotRun("camera", "pre-flight: stereo camera streams: not connected", "plug in")
+            os.makedirs(os.path.join(b.out, "sweep"))
+            with open(os.path.join(b.out, "sweep", "sweep_report.json"), "w") as f:
+                json.dump(Repeatability._rep(seed=len(seen)), f)
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as root:
+            a = types.SimpleNamespace(out=root, repeat=5, repeat_gap=0.0, no_speak=True, max_crosstalk=15.0)
+            with mock.patch.object(weave_qa, "run", fake_run):
+                with self.assertRaises(preflight.CannotRun):
+                    weave_qa.run_repeat(a, log=lambda *_: None)
+                self.assertEqual(seen, [("run_01", None), ("run_02", "quick")])   # stopped: no run 3-5
+                with open(os.path.join(root, "series.html"), encoding="utf-8") as f:
+                    self.assertIn("series stopped after 1 of 5 runs", f.read())
+                a.out = os.path.join(root, "again")
+                seen.clear()
+                self.assertEqual(weave_qa.main_exit_code(a, weave_qa.run_repeat), 2)
+
+    def test_distances_stop_too(self):
+        import json
+        import types
+        from unittest import mock
+        import preflight
+        import weave_qa
+        seen = []
+
+        def fake_run(b, log):
+            seen.append(b.target_cm)
+            if b.target_cm == 55:
+                raise preflight.CannotRun("glare", "room light reflects on the screen", "close the blind")
+            os.makedirs(os.path.join(b.out, "sweep"))
+            with open(os.path.join(b.out, "sweep", "sweep_report.json"), "w") as f:
+                json.dump(Repeatability._rep(dist=b.target_cm * 10), f)
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as root:
+            a = types.SimpleNamespace(out=root, distances_cm="35,55,80", repeat=0, repeat_gap=0.0, no_speak=True,
+                                      max_crosstalk=15.0, tolerance_cm=5.0)
+            with mock.patch.object(weave_qa, "run", fake_run):
+                with self.assertRaises(preflight.CannotRun):
+                    weave_qa.run_distances(a, log=lambda *_: None)
+            self.assertEqual(seen, [35.0, 55.0])
+            with open(os.path.join(root, "distances.html"), encoding="utf-8") as f:
+                self.assertIn("room light reflects", f.read())
+
+    def test_modes(self):
+        import types
+        import weave_qa
+        a = types.SimpleNamespace()
+        self.assertEqual(weave_qa.preflight_mode(a, None), "full")
+        self.assertEqual(weave_qa.preflight_mode(a, "sim.mp4"), "off")
+        self.assertEqual(weave_qa.preflight_mode(types.SimpleNamespace(preflight="quick"), None), "quick")
+        self.assertEqual(weave_qa.preflight_mode(types.SimpleNamespace(no_preflight=True), None), "off")
+        self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="auto"), None))
+        self.assertFalse(weave_qa.gate_on(types.SimpleNamespace(start_gate="auto"), "sim.mp4"))
+        self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="on"), "sim.mp4"))
+        # review on #2988: a replay has no camera being placed and no panel to check
+        rp = types.SimpleNamespace(start_gate="auto", replay="C:/runs/r1/live")
+        self.assertFalse(weave_qa.gate_on(rp, None))
+        self.assertEqual(weave_qa.preflight_mode(rp, None), "off")
+        self.assertTrue(weave_qa.gate_on(types.SimpleNamespace(start_gate="on", replay="x"), None))
+        a = weave_qa.parse_args(["--live", "30", "--panel-id", "DS1", "--note", "blind closed"])
+        self.assertEqual((a.panel_id, a.note, a.start_gate, a.place_timeout), ("DS1", "blind closed", "auto", 60.0))
+
+    def test_run_page_line_names_build_panel_and_room(self):
+        import report
+        meta = {"context": {"versions": {"runtime": "2.59.1", "leia_plugin": "2.19.7", "sr_tracker": "1.39.0"},
+                            "panel_id": "DS1", "sr_device": "QI012150D10060", "note": "blind closed"},
+                "start_gate": {"waited_s": 4.2, "reflection_max": 0.12},
+                "preflight": [{"name": "stereo camera streams", "ok": True}]}
+        t = report.context_text(meta)
+        for part in ("runtime 2.59.1", "LeiaSR plug-in 2.19.7", "SR tracker 1.39.0", "panel DS1 / QI012150D10060",
+                     "in place after 4.2 s, reflection up to 12 %", "pre-flight ok", "note: blind closed"):
+            self.assertIn(part, t)
+        self.assertEqual(report.context_text({}), "")
+
+
 if __name__ == "__main__":
     unittest.main()

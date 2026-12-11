@@ -41,6 +41,8 @@ import analyse  # noqa: E402
 import capture  # noqa: E402
 import proc  # noqa: E402
 import pattern  # noqa: E402
+import preflight  # noqa: E402
+from preflight import CannotRun  # noqa: E402
 import sweep  # noqa: E402
 from leiasr_target import StereoCameraTarget, TargetError  # noqa: E402
 from positioner import open_positioner  # noqa: E402
@@ -395,6 +397,7 @@ def run_repeat(a, log=print):
         import guide
         spk = guide.Speaker()
     runs = []
+    stopped = None
     try:
         for k in range(1, a.repeat + 1):
             gap = 0 if getattr(a, "sim", None) else a.repeat_gap
@@ -407,23 +410,34 @@ def run_repeat(a, log=print):
                 time.sleep(gap)
             b = copy.copy(a)
             b.out = os.path.join(root, f"run_{k:02d}")
+            if k > 1:
+                b.preflight = "quick"                  # the camera and SR again: they die mid-series
             if getattr(a, "sim", None):
                 b.sim_seed = 100 + k                   # the same scenario, its own camera noise
             try:
                 runs.append(run(b, log))
+            except CannotRun as e:                     # the camera, SR or the room: every later run would
+                stopped = e                            # fail the same way, so the series stops here
+                log(f"series stopped at run {k} of {a.repeat}: {e.reason}")
+                break
             except (TargetError, RuntimeError) as e:
                 log(f"run {k} could not run: {e}")
         if spk:
-            spk.say("All runs done.")
+            spk.say("Series stopped." if stopped else "All runs done.")
     finally:
         if spk:
             spk.close()
-    summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
+    loaded = series.load_runs(sorted(glob.glob(os.path.join(root, "run_*"))))
+    summ = series.summarise(loaded, a.max_crosstalk)
+    if stopped:
+        summ["problems"].insert(0, f"series stopped after {len(loaded)} of {a.repeat} runs: {stopped.reason}")
     page = series.write(root, summ)
     summ["out"] = root
     log(f"{summ['verdict']}: {page}")
     for p_ in summ["problems"] + summ["notes"]:
         log(f"  - {p_}")
+    if stopped:
+        raise stopped
     return summ
 
 
@@ -437,6 +451,7 @@ def run_distances(a, log=print):
     root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "dist_" + time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(root, exist_ok=True)
     sim_ = bool(getattr(a, "sim", None))
+    stopped = None
     spk = None
     if not (a.no_speak or sim_):
         import guide
@@ -452,6 +467,8 @@ def run_distances(a, log=print):
             if gap:
                 time.sleep(gap)
             b = copy.copy(a)
+            if k > 1:
+                b.preflight = "quick"
             b.target_cm = cm                           # the live guide steers to it
             b.sim_z_mm = cm * 10.0                     # --sim: the simulated camera sweeps there
             b.out = os.path.join(root, distances.folder(cm))
@@ -460,20 +477,28 @@ def run_distances(a, log=print):
                     run_repeat(b, log)
                 else:
                     run(b, log)
+            except CannotRun as e:
+                stopped = e
+                log(f"distances stopped at {cm:g} cm: {e.reason}")
+                break
             except (TargetError, RuntimeError) as e:
                 log(f"{cm:g} cm could not run: {e}")
         if spk:
-            spk.say("All distances done.")
+            spk.say("Distances stopped." if stopped else "All distances done.")
     finally:
         if spk:
             spk.close()
     # only this run's distances: a reused --out may hold d_*cm folders from an earlier run
     summ = distances.summarise(distances.load(root, only=cms), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
+    if stopped:
+        summ["problems"].insert(0, f"stopped: {stopped.reason}")
     page = distances.write(root, summ)
     summ["out"] = root
     log(f"{summ['verdict']}: {page}")
     for p_ in summ["problems"] + summ["notes"]:
         log(f"  - {p_}")
+    if stopped:
+        raise stopped
     return summ
 
 
@@ -584,6 +609,65 @@ def run(a, log=print):
               "target_env": target_env}
     if sim_video:
         report["sim"] = {"video": sim_video, "scenario": a.sim}
+    ctx = start_context(a, report)
+    try:
+        return _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_label, target_env, sim_video)
+    except CannotRun as e:
+        # not a weave verdict, but the run is still on record: what stopped it, and on what build
+        report["passed"] = False
+        report["cannot_run"] = {"kind": e.kind, "reason": e.reason, "fix": e.fix}
+        if getattr(e, "gate", None):
+            report["start_gate"] = e.gate
+        finish_context(report, ctx)
+        with open(os.path.join(out, "report.json"), "w") as f:
+            json.dump(report, f, indent=2)
+        log(f"COULD NOT RUN: {e.reason}" + (f"\n  fix: {e.fix}" if e.fix else ""))
+        raise
+
+
+def start_context(a, report):
+    """What the run is on (item 5 of 12-09): build versions (read in the background: PowerShell
+    takes a second or two each), the panel, a free note. -> handle for finish_context."""
+    import threading
+    import baseline
+    box = {}
+    th = threading.Thread(target=lambda: box.update(baseline.versions(getattr(a, "runtime_json", None))),
+                          daemon=True)
+    th.start()
+    report["context"] = {"panel_id": getattr(a, "panel_id", None), "note": getattr(a, "note", None)}
+    return th, box
+
+
+def finish_context(report, ctx):
+    th, box = ctx
+    th.join(30)
+    report.setdefault("context", {})["versions"] = dict(box) or None
+
+
+def preflight_mode(a, sim_video):
+    """full | quick | off: full before a single run or a series' first; quick (camera + SR) before
+    the others; off with --no-preflight, --sim or --replay (no camera to check)."""
+    if sim_video or getattr(a, "replay", None) or getattr(a, "no_preflight", False):
+        return "off"
+    return getattr(a, "preflight", None) or "full"
+
+
+def gate_on(a, sim_video):
+    """The start gate waits for a camera being placed: a recording (--replay) or a simulated camera
+    already starts where it starts, so auto is off for both."""
+    g = getattr(a, "start_gate", "auto") or "auto"
+    return g == "on" or (g == "auto" and not sim_video and not getattr(a, "replay", None))
+
+
+def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_label, target_env, sim_video):
+    mode = preflight_mode(a, sim_video)
+    if mode != "off":
+        pf = preflight.require(None if getattr(a, "replay", None) else a.camera, capture.find_ffmpeg(a.ffmpeg),
+                               quick=(mode == "quick"), log=log,
+                               cli=preflight.find_cli(getattr(a, "runtime_json", None)))
+        report["preflight"] = pf
+        if pf.get("panel"):
+            report["context"]["screen"] = pf["panel"]
     if not sim_video and not os.path.isfile(app_path):
         raise FileNotFoundError(f"test app not found: {app_path} (build it: scripts\\build_windows.bat test-apps, "
                                 "or point --app-dir at the folder holding the cube apps)")
@@ -602,6 +686,7 @@ def run(a, log=print):
             t.__enter__()                # restores the file itself if the switch fails
             tracker = t
             report["tracker_switch"] = {"independent": t.independent, "status": t.status, "dir": t.dir}
+            report["context"]["sr_device"] = os.path.basename(os.path.dirname(t.dir)) if t.dir else None
         period = a.period_ms or (250 if (a.sweep or a.live) else 3000)
         log(f"target: {target_label} ({os.path.basename(app_path)})")
         app = (SimApp() if sim_video else launch_app(app_path, patterns, a.runtime_json, period, log, target_env))
@@ -613,13 +698,22 @@ def run(a, log=print):
             import live
             log(f"LIVE for {a.live:.0f} s: move the camera slowly in front of the screen; "
                 "every line is the last half second (analysis on the NVIDIA GPU)")
+            gate = None
+            if gate_on(a, sim_video):
+                gate = preflight.StartGate(a.target_cm * 10, a.tolerance_cm * 10, a.place_timeout, a.levels,
+                                           glare_ok=a.mask_reflections)
+                log(f"waiting for the camera: {a.target_cm:g} cm from the screen, at its centre, reading 3D for "
+                    f"{gate.HOLD_S:g} s (up to {a.place_timeout:g} s); then {a.live:g} s are recorded")
             src = (live.replay_frames(a.replay, a.sweep_fps) if a.replay else
-                   live.camera_frames(a.camera, a.ffmpeg, a.live))
+                   live.CameraFrames(a.camera, a.ffmpeg, a.live + (a.place_timeout + 10 if gate else 0)))
+            lg = live.guide.make_guide(a, a.max_crosstalk)
+            if lg is not None and gate is not None:
+                lg.begin_positioning()
             try:
                 with live.gpu_frames.gpu_lock(log=log):   # another analysis on the GPU at once hangs both
                     rep = live.run(src, a.sweep_fps, a.window_s,
                                    os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE,
-                                   live.FOCAL_PX, live.guide.make_guide(a, a.max_crosstalk), a.live_every)
+                                   live.FOCAL_PX, lg, a.live_every, gate=gate, record_s=a.live if gate else None)
             except live.SourceStopped:
                 log(f"the partial report is in {os.path.join(out, 'live')}")
                 raise
@@ -631,6 +725,8 @@ def run(a, log=print):
                                "report": os.path.join(out, "live", "sweep_report.json"),
                                "frames": rep.get("live", {}).get("frames_in"), "live": rep.get("live"),
                                "guide": rep.get("guide"), "incomplete": rep.get("incomplete")}
+            if rep.get("start_gate"):
+                report["start_gate"] = rep["start_gate"]
             positions = []
         if a.sweep and not a.live:
             def release():
@@ -677,6 +773,7 @@ def run(a, log=print):
     report["passed"] = (report["sweep"]["passed"] if "sweep" in report else
                         bool(report["positions"]) and all(p["passed"] for p in report["positions"]))
     report["incomplete"] = (report.get("sweep") or {}).get("incomplete")
+    finish_context(report, ctx)
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
     log(f"{'PASSED' if report['passed'] else 'COULD NOT MEASURE' if report['incomplete'] else 'FAILED'}: "
@@ -789,6 +886,18 @@ def parse_args(argv=None):
                          "and SR tracker versions (baseline.py)")
     ap.add_argument("--baseline", metavar="NAME",
                     help="compare this run (or --repeat series) with a saved baseline; exit 1 if a measure got worse")
+    ap.add_argument("--check", action="store_true",
+                    help="pre-flight only: is the stereo camera streaming, does SR answer, is the SR tracker's camera "
+                         "alive, is the 3D panel the main display; exit 0 ready, 2 not (every real run does this first)")
+    ap.add_argument("--no-preflight", action="store_true", help="skip the pre-flight checks before a run")
+    ap.add_argument("--start-gate", choices=["auto", "on", "off"], default="auto",
+                    help="--live: hold the recording until the camera is at --target-cm, centred and reading 3D for "
+                         "2 s; stop with the reason on glare, too dark, no screen or no 3D (auto = on with the real "
+                         "camera, off with --sim)")
+    ap.add_argument("--place-timeout", type=float, default=60.0, metavar="SECONDS",
+                    help="--live with the start gate: give up when the camera is not in place by then")
+    ap.add_argument("--panel-id", help="which panel this is (a label or serial), recorded in the run")
+    ap.add_argument("--note", help="a free note recorded in the run (e.g. 'blind closed, lamp off')")
     import guide
     guide.add_guide_args(ap)
     ap.add_argument("--pin", action="store_true",
@@ -810,6 +919,15 @@ def main():
 
 def pick_runner(a):
     """The mode asked for, as a function a -> {"passed": bool, ...}; main_exit_code maps how it ends."""
+    if getattr(a, "check", False):
+        def check(a):
+            ok, _, _ = preflight.checks(None if a.replay else a.camera, capture.find_ffmpeg(a.ffmpeg),
+                                        cli=preflight.find_cli(getattr(a, "runtime_json", None)))
+            print("READY" if ok else "NOT READY")
+            if not ok:
+                raise SystemExit(2)
+            return {"passed": True}
+        return check
     if getattr(a, "calibrate", None) is not None:
         def calibrate(a):
             ok = run_calibrate(a)
