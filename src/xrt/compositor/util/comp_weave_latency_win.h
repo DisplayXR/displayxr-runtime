@@ -1207,6 +1207,14 @@ struct late_weave_governor
 	 * dwell doubling (not a ratchet) is what converges a chronic slipper.
 	 */
 	int slip_cap_enabled = -1;      // DXR_LATE_WEAVE_SLIP_CAP, default 1
+	//! DXR_LATE_WEAVE_SLIP_ESCALATION, default 0: jitter slips no longer buy a
+	//! queue level. Measured on the Leia panel (mirror takes, 2026-12-11): a few
+	//! slow frames at the start of a take put the chain at depth 2 for 60 s; the
+	//! lens was unharmed (the horizon followed) but every xrLocateViews then asked
+	//! the eye predictor for 48 ms ahead and not 32, and look-around error is the
+	//! larger term. Latency first: a jittering app drops the odd frame at depth 1.
+	//! The starvation path (an app whose frame cost needs the depth) is unchanged.
+	int slip_escalation = -1;
 	int clean_windows = 0;          // consecutive slip windows below the threshold
 	uint32_t depth_changes = 0;
 	uint32_t depth_changes_suppressed = 0;
@@ -1239,6 +1247,8 @@ struct late_weave_governor
 			auto_backoff = (a != nullptr && a[0] == '0') ? 0 : 1;
 			const char *sc = getenv("DXR_LATE_WEAVE_SLIP_CAP");
 			slip_cap_enabled = (sc != nullptr && sc[0] == '0') ? 0 : 1;
+			const char *se = getenv("DXR_LATE_WEAVE_SLIP_ESCALATION");
+			slip_escalation = (se != nullptr && se[0] == '1') ? 1 : 0;
 			effective = base;
 		}
 		return base;
@@ -1546,7 +1556,7 @@ struct late_weave_governor
 				// #2402: the start-up window is judged as neither — not an
 				// escalation, not a clean window for the return probe.
 				const bool judged = !slip_warmup;
-				const bool slipping = judged && slip_count >= 10; // ~8%
+				const bool slipping = judged && slip_escalation == 1 && slip_count >= 10; // ~8%
 				slip_warmup = false;
 				slip_marks = 0;
 				slip_count = 0;
