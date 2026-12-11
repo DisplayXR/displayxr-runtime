@@ -45,8 +45,10 @@ What it reports, in millimetres unless said:
 Both lags are left out (None) when the rig moved less than --min-motion-mm:
 a still rig carries no timing signal.
 
-Verdict: PASS or FAIL against the limits given; UNGATED when no limit was
-given (the numbers are measured, not judged). No overlap is always FAIL.
+Verdict: PASS or FAIL against the limits given; UNGATED when no limit could
+judge the run: none given, or only limits whose number is missing (lag on a
+still rig, for example). Those are listed as not judged. No overlap is
+always FAIL.
 
 Pure Python (no numpy), so it runs anywhere the tests run. --chart needs
 matplotlib.
@@ -324,26 +326,41 @@ def score(truth_samples, reported_samples, lag_ns=None, max_lag_ms=300.0, band_m
         "by_x": [{"x_from_m": k, "x_to_m": round(k + band_m, 4), **_stats(v)} for k, v in sorted(by_x.items())],
     }
 
-    fails = []
+    fails, judged, unjudged = [], [], []
     b = res["error"]["both"]
     if b is None:
         fails.append("no overlapping tracked samples")
-    if max_p95_mm is not None and b is not None and b["p95_mm"] > max_p95_mm:
-        fails.append("p95 error %.1f mm > %.1f mm" % (b["p95_mm"], max_p95_mm))
-    if max_lag_limit_ms is not None and res["lag_ms"] is not None and abs(res["lag_ms"]) > max_lag_limit_ms:
-        fails.append("lag %.1f ms > %.1f ms" % (res["lag_ms"], max_lag_limit_ms))
-    if min_coverage is not None and res["coverage"] is not None and res["coverage"] < min_coverage:
-        fails.append("coverage %.1f %% < %.1f %%" % (100 * res["coverage"], 100 * min_coverage))
-    gated = any(v is not None for v in (max_p95_mm, max_lag_limit_ms, min_coverage))
-    res["verdict"] = "FAIL" if fails else ("PASS" if gated else "UNGATED")
+    # A limit only judges the run when its number exists: a limit whose number is None (no
+    # matched samples, no timing signal, no grid) is listed as not judged, and a run where no
+    # limit could be judged is UNGATED, not PASS.
+    for name, limit, value, bad, why in (
+            ("p95 error", max_p95_mm, None if b is None else b["p95_mm"],
+             lambda v: v > max_p95_mm, lambda v: "p95 error %.1f mm > %.1f mm" % (v, max_p95_mm)),
+            ("lag", max_lag_limit_ms, res["lag_ms"],
+             lambda v: abs(v) > max_lag_limit_ms, lambda v: "lag %.1f ms > %.1f ms" % (v, max_lag_limit_ms)),
+            ("coverage", min_coverage, res["coverage"],
+             lambda v: v < min_coverage, lambda v: "coverage %.1f %% < %.1f %%" % (100 * v, 100 * min_coverage))):
+        if limit is None:
+            continue
+        if value is None:
+            unjudged.append(name)
+            continue
+        judged.append(name)
+        if bad(value):
+            fails.append(why(value))
+    res["verdict"] = "FAIL" if fails else ("PASS" if judged else "UNGATED")
     res["fail_reasons"] = fails
+    res["judged"], res["not_judged"] = judged, unjudged
     return res
 
 
 def summary_text(res, title="tracking accuracy"):
     L = ["%s: %s%s" % (title, res["verdict"], (" (" + "; ".join(res["fail_reasons"]) + ")") if res["fail_reasons"] else "")]
     L.append("  samples: %d rig, %d tracker, %d matched" % (res["truth_samples"], res["reported_samples"], res["matched_samples"]))
-    if res["verdict"] == "UNGATED":
+    if res["not_judged"]:
+        L.append("  limit%s not judged (no number to judge): %s" % ("s" if len(res["not_judged"]) > 1 else "",
+                                                                   ", ".join(res["not_judged"])))
+    if res["verdict"] == "UNGATED" and not res["not_judged"]:
         L.append("  no limits given (--max-p95-mm / --max-lag-ms / --min-coverage): measured, not judged")
     if res["lag_ms"] is not None:
         L.append("  lag: %.1f ms (%s)" % (res["lag_ms"], {"arrival": "end to end, from arrival times",

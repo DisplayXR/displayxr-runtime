@@ -25,8 +25,8 @@ provider and the CLI to this script): the zero point every real score sits on.
 Lag is end to end, from the arrival stamps; the tracker's own time stamps
 give only its timestamp error (see tracking_accuracy.py).
 
-With no --max-* / --min-coverage limit the verdict is UNGATED: measured, not
-judged. A tracker command that reports an error or exits badly after it
+With no --max-* / --min-coverage limit, or none that had a number to judge
+(lag on a still rig), the verdict is UNGATED: measured, not judged. A tracker command that reports an error or exits badly after it
 started fails the run whatever the numbers say.
 
 Examples:
