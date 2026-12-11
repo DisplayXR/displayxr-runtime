@@ -18,7 +18,14 @@
  *    <= 0.5 px and the horizontal disparity equals f_rect * B / Z within
  *    0.5 px, for the background and the bar;
  *  - the NV12 / BGRA8 plane paths agree with GRAY8;
- *  - [.perf] (hidden): CPU cost per 1280x480 frame.
+ *  - [grid]: the coarse-grid map (the default CPU path on arm64) — its
+ *    interpolation error per step on every golden calibration, the automatic
+ *    step within the 0.05 px budget, black borders identical to the taps',
+ *    NEON bit-identical to the scalar grid, and the taps (kill switch) still
+ *    rectifying the distorted fake;
+ *  - [.perf] (hidden): CPU cost per 1280x480 frame, and per 2x1280x720 NV12
+ *    pair for the taps vs the grid (scalar / NEON):
+ *    `tests_stereo_rectify "[.perf]"`.
  */
 
 #include "catch_amalgamated.hpp"
@@ -34,6 +41,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -413,6 +421,78 @@ TEST_CASE("stereo rectify: END TO END on the distorted sim fake", "[stereo_recti
 	CHECK(bg_dev <= 0.5f);
 	CHECK(bar_dev <= 0.5f);
 
+	u_stereo_rectify_lut_fini(&lut);
+	sim_stereo_camera_distorted_fini(&d);
+}
+
+TEST_CASE("spec v8: a 4:3 mode's calibration DERIVED from a 16:9 default rectifies exactly", "[stereo_rectify][v8]")
+{
+	// The tablet case: the default mode is a centred 16:9 cut (640x360) of a 4:3
+	// sensor; the 4:3 mode (640x480) has the same horizontal field of view and a
+	// taller vertical one. The plug-in reports ONE calibration, for the default;
+	// the 4:3 mode's is derived by spec §5.5 (scale by width, principal point kept
+	// about the frame centre) — and must rectify the 4:3 frames as exactly as the
+	// default calibration rectifies the default frames.
+	const uint32_t W = 640, Hd = 360, H = 480;
+	sim_stereo_camera_truth def;
+	sim_stereo_camera_truth_init(&def, W, Hd, k_ideal_fx_640, 50.0, 2.0, 0.6);
+	sim_stereo_camera_distorted d; // the 4:3 frames: the default's lenses about the same axis
+	REQUIRE(sim_stereo_camera_distorted_init_ex(&d, W, H, k_ideal_fx_640, 50.0, 2.0, 0.6, (double)Hd));
+	std::vector<uint8_t> raw(2 * W * H), rect(2 * W * H);
+	sim_stereo_camera_render_gray_distorted(&d, 4321, raw.data(), 2 * W);
+
+	u_stereo_rectify_input in;
+	std::memset(&in, 0, sizeof(in));
+	in.width = W;
+	in.height = H;
+	for (int e = 0; e < 2; e++) {
+		double k[4];
+		u_stereo_camera_mode_intrinsics(def.fx[e], def.fy[e], def.cx[e], def.cy[e], W, Hd, W, H, k);
+		// The derivation reproduces the 4:3 truth exactly (the fake's lens is the default's).
+		CHECK(k[2] == Catch::Approx(d.truth.cx[e]).margin(1e-9));
+		CHECK(k[3] == Catch::Approx(d.truth.cy[e]).margin(1e-9));
+		in.eye[e].fx = k[0];
+		in.eye[e].fy = k[1];
+		in.eye[e].cx = k[2];
+		in.eye[e].cy = k[3];
+		in.eye[e].model = U_STEREO_RECTIFY_MODEL_RADTAN5;
+		std::memcpy(in.eye[e].d, def.dist[e], sizeof(def.dist[e]));
+	}
+	std::memcpy(in.R, def.R, sizeof(in.R));
+	std::memcpy(in.T, def.T_mm, sizeof(in.T));
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	u_stereo_rectify_lut lut;
+	REQUIRE(u_stereo_rectify_lut_init(&lut, &r, 1));
+	u_stereo_rectify_lut_apply(&lut, 1, raw.data(), 2 * W, rect.data(), 2 * W);
+
+	const double ifx = d.truth.ideal_fx, icx = d.truth.ideal_cx, icy = d.truth.ideal_cy;
+	auto to_ideal = [&](uint32_t x, uint32_t y, double *u, double *v) {
+		*u = ifx * (x - r.cx) / r.f + icx;
+		*v = ifx * (y - r.cy) / r.f + icy;
+	};
+	block_stats st = match_blocks(rect.data(), 2 * W, W, H, d.scene, to_ideal);
+	REQUIRE(st.dx_bg.size() > 20);
+	REQUIRE(st.dx_bar.size() > 5);
+	std::vector<float> dy_all = st.dy_bg;
+	dy_all.insert(dy_all.end(), st.dy_bar.begin(), st.dy_bar.end());
+	const float gt_bg = (float)(r.f * 0.05 / 2.0), gt_bar = (float)(r.f * 0.05 / 0.6);
+	const float dy_max = max_abs_dev(dy_all, 0.0f);
+	const float bg_dev = max_abs_dev(st.dx_bg, gt_bg), bar_dev = max_abs_dev(st.dx_bar, gt_bar);
+	std::printf(
+	    "[v8 4:3 from 16:9] RECTIFIED f %.3f: |dy| max %.3f px (%zu blocks); bg err %.3f px, bar err %.3f px\n",
+	    r.f, dy_max, dy_all.size(), bg_dev, bar_dev);
+	CHECK(dy_max <= 0.5f);
+	CHECK(bg_dev <= 0.5f);
+	CHECK(bar_dev <= 0.5f);
+
+	// A 16:9 consumer served from these rectified 4:3 frames takes the centred
+	// rows: the same pixels, so the same alignment; its numbers are the 4:3
+	// rectified ones with the principal point moved up by the crop.
+	uint32_t y0 = 0, rows = 0;
+	REQUIRE(u_stereo_camera_fit_rows(W, H, W, Hd, &y0, &rows));
+	CHECK(y0 == 60);
+	CHECK(rows == 360);
 	u_stereo_rectify_lut_fini(&lut);
 	sim_stereo_camera_distorted_fini(&d);
 }
@@ -891,4 +971,362 @@ TEST_CASE("stereo rectify: CPU cost per 1280x480 frame", "[.perf][stereo_rectify
 	    setup_ms, g, y + uvp, y, uvp, b);
 	u_stereo_rectify_lut_fini(&full);
 	u_stereo_rectify_lut_fini(&half);
+}
+
+/*
+ *
+ * Coarse-grid map (the default CPU path) vs the per-pixel taps.
+ *
+ */
+
+namespace {
+
+//! The radtan8 fixture's lenses (calibrated at 1280x960) on the centred
+//! 1280x720 cut a phone-class stereo camera streams (spec v8 §5.5 derivation).
+u_stereo_rectify_input
+input_1280x720_radtan8()
+{
+	const stereo_rectify_fixture &f = k_fixture_radtan8_scaled;
+	u_stereo_rectify_input in = input_from(f);
+	in.width = 1280;
+	in.height = 720;
+	in.calib_width = in.calib_height = 0;
+	for (int e = 0; e < 2; e++) {
+		double k[4];
+		u_stereo_camera_mode_intrinsics(f.K[e][0], f.K[e][4], f.K[e][2], f.K[e][5], (uint32_t)f.calib_width,
+		                                (uint32_t)f.calib_height, 1280, 720, k);
+		in.eye[e].fx = k[0];
+		in.eye[e].fy = k[1];
+		in.eye[e].cx = k[2];
+		in.eye[e].cy = k[3];
+	}
+	return in;
+}
+
+struct grid_err
+{
+	double max = 0.0, sum = 0.0;
+	size_t n = 0;
+};
+
+//! Interpolated grid position vs the exact map, over every valid sample.
+grid_err
+measure_grid(const u_stereo_rectify_result &r, uint32_t sub, uint32_t grid)
+{
+	u_stereo_rectify_lut lut;
+	grid_err out;
+	REQUIRE(u_stereo_rectify_lut_init_ex(&lut, &r, sub, grid, false));
+	REQUIRE(lut.grid == grid);
+	const uint32_t ew = r.width / sub, eh = r.height / sub;
+	std::vector<float> map(2 * (size_t)ew * eh);
+	for (uint32_t e = 0; e < 2; e++) {
+		u_stereo_rectify_build_map(&r, e, sub, map.data());
+		for (uint32_t y = 0; y < eh; y++) {
+			for (uint32_t x = 0; x < ew; x++) {
+				const float *m = &map[2 * ((size_t)y * ew + x)];
+				if (m[0] < 0.0f) {
+					continue;
+				}
+				double gx, gy;
+				REQUIRE(u_stereo_rectify_lut_grid_position(&lut, e * ew + x, y, &gx, &gy));
+				double d = std::max(std::fabs(gx - m[0]), std::fabs(gy - m[1]));
+				out.max = std::max(out.max, d);
+				out.sum += d;
+				out.n++;
+			}
+		}
+	}
+	u_stereo_rectify_lut_fini(&lut);
+	return out;
+}
+
+struct pix_diff
+{
+	int max = 0;
+	double mean = 0.0;
+	double frac = 0.0; //!< share of samples that differ at all
+	size_t black_mismatch = 0;
+};
+
+pix_diff
+compare_planes(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+{
+	pix_diff d;
+	size_t ndiff = 0;
+	double sum = 0.0;
+	for (size_t i = 0; i < a.size(); i++) {
+		int v = std::abs((int)a[i] - (int)b[i]);
+		d.max = std::max(d.max, v);
+		sum += v;
+		ndiff += v != 0;
+	}
+	d.mean = sum / (double)a.size();
+	d.frac = (double)ndiff / (double)a.size();
+	return d;
+}
+
+std::vector<uint8_t>
+noise(size_t n, uint32_t seed)
+{
+	std::vector<uint8_t> v(n);
+	uint32_t s = seed;
+	for (size_t i = 0; i < n; i++) {
+		s = s * 1664525u + 1013904223u;
+		v[i] = (uint8_t)(s >> 24);
+	}
+	return v;
+}
+
+} // namespace
+
+TEST_CASE("stereo rectify: coarse grid error per step, and the automatic step stays within budget",
+          "[stereo_rectify][grid]")
+{
+	struct named
+	{
+		const char *name;
+		u_stereo_rectify_input in;
+	};
+	std::vector<named> cases;
+	for (const stereo_rectify_fixture *fx : k_fixtures) {
+		cases.push_back({fx->name, input_from(*fx)});
+	}
+	cases.push_back({"radtan8@1280x720", input_1280x720_radtan8()});
+	for (const named &c : cases) {
+		INFO("calibration " << c.name);
+		u_stereo_rectify_result r;
+		REQUIRE(u_stereo_rectify_compute(&c.in, &r));
+		for (uint32_t sub : {1u, 2u}) {
+			for (uint32_t g : {8u, 16u, 32u}) {
+				grid_err e = measure_grid(r, sub, g);
+				REQUIRE(e.n > 0);
+				std::printf(
+				    "[grid] %-17s %s G=%-2u  |grid - exact| max %.4f px, mean %.5f px (%zu samples)\n",
+				    c.name, sub == 1 ? "Y " : "UV", g, e.max, e.sum / (double)e.n, e.n);
+			}
+			// The automatic step: the coarsest within budget, measured at build.
+			u_stereo_rectify_lut lut;
+			REQUIRE(u_stereo_rectify_lut_init_ex(&lut, &r, sub, U_STEREO_RECTIFY_GRID_AUTO, false));
+			REQUIRE(lut.grid != 0);
+			grid_err e = measure_grid(r, sub, lut.grid);
+			std::printf("[grid] %-17s %s AUTO -> G=%u, max %.4f px\n", c.name, sub == 1 ? "Y " : "UV",
+			            lut.grid, lut.grid_max_err);
+			CHECK(lut.grid_max_err <= U_STEREO_RECTIFY_GRID_MAX_ERR_PX);
+			CHECK(e.max == Catch::Approx(lut.grid_max_err).margin(1e-9));
+			u_stereo_rectify_lut_fini(&lut);
+		}
+	}
+}
+
+TEST_CASE("stereo rectify: coarse grid output vs the per-pixel taps", "[stereo_rectify][grid]")
+{
+	u_stereo_rectify_input in = input_1280x720_radtan8();
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	const uint32_t W = r.width, H = r.height, SW = 2 * W;
+
+	// Zoom out past the valid region too, so black borders (curved, different per
+	// row) are exercised: the grid must black out exactly the taps' samples.
+	for (double zoom : {1.0, 0.8}) {
+		u_stereo_rectify_result rz = r;
+		rz.f *= zoom;
+		for (uint32_t sub : {1u, 2u}) {
+			const uint32_t ch = sub == 1 ? 1 : 2;
+			const uint32_t pitch = SW / sub * ch, rows = H / sub;
+			u_stereo_rectify_lut taps, grid;
+			REQUIRE(u_stereo_rectify_lut_init_ex(&taps, &rz, sub, 0, false));
+			REQUIRE(u_stereo_rectify_lut_init_ex(&grid, &rz, sub, U_STEREO_RECTIFY_GRID_AUTO, false));
+			REQUIRE(taps.grid == 0);
+			REQUIRE(grid.grid != 0);
+			CHECK(grid.valid == taps.valid);
+			if (zoom == 1.0) {
+				CHECK(taps.valid == taps.width * taps.height);
+			} else {
+				CHECK(taps.valid < taps.width * taps.height);
+			}
+			std::vector<uint8_t> src = noise((size_t)pitch * rows, 99 + sub);
+			std::vector<uint8_t> a(src.size()), b(src.size());
+			u_stereo_rectify_lut_apply(&taps, ch, src.data(), pitch, a.data(), pitch);
+			u_stereo_rectify_lut_apply(&grid, ch, src.data(), pitch, b.data(), pitch);
+
+			// Black samples are identical: build the taps' black mask from a
+			// constant source (black = 0 for Y, 128 for UV).
+			std::vector<uint8_t> flat(src.size(), 200), fa(src.size()), fb(src.size());
+			u_stereo_rectify_lut_apply(&taps, ch, flat.data(), pitch, fa.data(), pitch);
+			u_stereo_rectify_lut_apply(&grid, ch, flat.data(), pitch, fb.data(), pitch);
+			// Parenthesised: Catch2 must not print two multi-MB planes under --success
+			// (ctest's mode), which crashed the test on arm64.
+			CHECK((fa == fb));
+
+			pix_diff d = compare_planes(a, b);
+			std::printf(
+			    "[grid] zoom %.1f %s noise: grid%u (max err %.4f px) vs taps |diff| max %d, mean %.4f, "
+			    "%.2f%% of "
+			    "samples differ\n",
+			    zoom, sub == 1 ? "Y " : "UV", grid.grid, grid.grid_max_err, d.max, d.mean, 100.0 * d.frac);
+			// White noise is the worst case: a sample moves by at most the
+			// grid error in x and in y, over a gradient of at most 255 per
+			// sample, plus the 8-bit fraction's rounding on each side. Real
+			// images (below) differ far less.
+			const int bound = (int)std::ceil(255.0 * 2.0 * grid.grid_max_err) + 3;
+			CHECK(d.max <= bound);
+
+#ifdef __aarch64__
+			// The NEON kernels are bit-identical to the scalar grid.
+			u_stereo_rectify_lut gn;
+			REQUIRE(u_stereo_rectify_lut_init_ex(&gn, &rz, sub, grid.grid, true));
+			CHECK(gn.neon);
+			std::vector<uint8_t> c(src.size());
+			u_stereo_rectify_lut_apply(&gn, ch, src.data(), pitch, c.data(), pitch);
+			CHECK((b == c));
+			u_stereo_rectify_lut_fini(&gn);
+#endif
+			u_stereo_rectify_lut_fini(&taps);
+			u_stereo_rectify_lut_fini(&grid);
+		}
+	}
+
+	// A real image: the distorted sim fake at 640x480.
+	{
+		const uint32_t w = 640, h = 480;
+		sim_stereo_camera_distorted d;
+		REQUIRE(sim_stereo_camera_distorted_init(&d, w, h, k_ideal_fx_640, 50.0, 2.0, 0.6));
+		std::vector<uint8_t> raw(2 * w * h), a(2 * w * h), b(2 * w * h);
+		sim_stereo_camera_render_gray_distorted(&d, 5, raw.data(), 2 * w);
+		u_stereo_rectify_input in2 = input_from(k_fixture_sim_distorted);
+		u_stereo_rectify_result r2;
+		REQUIRE(u_stereo_rectify_compute(&in2, &r2));
+		u_stereo_rectify_lut taps, grid;
+		REQUIRE(u_stereo_rectify_lut_init_ex(&taps, &r2, 1, 0, false));
+		REQUIRE(u_stereo_rectify_lut_init_ex(&grid, &r2, 1, U_STEREO_RECTIFY_GRID_AUTO, true));
+		u_stereo_rectify_lut_apply(&taps, 1, raw.data(), 2 * w, a.data(), 2 * w);
+		u_stereo_rectify_lut_apply(&grid, 1, raw.data(), 2 * w, b.data(), 2 * w);
+		pix_diff pd = compare_planes(a, b);
+		std::printf("[grid] sim scene Y: %s vs taps |diff| max %d, mean %.4f, %.2f%% of samples differ\n",
+		            u_stereo_rectify_lut_path(&grid), pd.max, pd.mean, 100.0 * pd.frac);
+		CHECK(pd.max <= 8);
+		u_stereo_rectify_lut_fini(&taps);
+		u_stereo_rectify_lut_fini(&grid);
+		sim_stereo_camera_distorted_fini(&d);
+	}
+}
+
+TEST_CASE("stereo rectify: the tap LUT path still rectifies the distorted fake (kill switch)", "[stereo_rectify][grid]")
+{
+	// The END TO END case above runs the default (grid) path; this one pins the
+	// per-pixel taps that DXR_STEREO_RECTIFY_GRID=0 restores.
+	const uint32_t W = 640, H = 480;
+	sim_stereo_camera_distorted d;
+	REQUIRE(sim_stereo_camera_distorted_init(&d, W, H, k_ideal_fx_640, 50.0, 2.0, 0.6));
+	std::vector<uint8_t> raw(2 * W * H), rect(2 * W * H);
+	sim_stereo_camera_render_gray_distorted(&d, 1234, raw.data(), 2 * W);
+	u_stereo_rectify_input in;
+	std::memset(&in, 0, sizeof(in));
+	in.width = W;
+	in.height = H;
+	for (int e = 0; e < 2; e++) {
+		in.eye[e].fx = d.truth.fx[e];
+		in.eye[e].fy = d.truth.fy[e];
+		in.eye[e].cx = d.truth.cx[e];
+		in.eye[e].cy = d.truth.cy[e];
+		in.eye[e].model = U_STEREO_RECTIFY_MODEL_RADTAN5;
+		std::memcpy(in.eye[e].d, d.truth.dist[e], sizeof(d.truth.dist[e]));
+	}
+	std::memcpy(in.R, d.truth.R, sizeof(in.R));
+	std::memcpy(in.T, d.truth.T_mm, sizeof(in.T));
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	u_stereo_rectify_lut lut;
+	REQUIRE(u_stereo_rectify_lut_init_ex(&lut, &r, 1, 0, false));
+	CHECK(std::string(u_stereo_rectify_lut_path(&lut)) == "lut/scalar");
+	u_stereo_rectify_lut_apply(&lut, 1, raw.data(), 2 * W, rect.data(), 2 * W);
+	const double ifx = d.truth.ideal_fx, icx = d.truth.ideal_cx, icy = d.truth.ideal_cy;
+	auto to_ideal = [&](uint32_t x, uint32_t y, double *u, double *v) {
+		*u = ifx * (x - r.cx) / r.f + icx;
+		*v = ifx * (y - r.cy) / r.f + icy;
+	};
+	block_stats st = match_blocks(rect.data(), 2 * W, W, H, d.scene, to_ideal);
+	std::vector<float> dy_all = st.dy_bg;
+	dy_all.insert(dy_all.end(), st.dy_bar.begin(), st.dy_bar.end());
+	CHECK(max_abs_dev(dy_all, 0.0f) <= 0.5f);
+	CHECK(max_abs_dev(st.dx_bg, (float)(r.f * 0.05 / 2.0)) <= 0.5f);
+	CHECK(max_abs_dev(st.dx_bar, (float)(r.f * 0.05 / 0.6)) <= 0.5f);
+	u_stereo_rectify_lut_fini(&lut);
+	sim_stereo_camera_distorted_fini(&d);
+}
+
+TEST_CASE("stereo rectify: CPU cost per 2x1280x720 NV12 pair, taps vs grid", "[.perf][stereo_rectify]")
+{
+	// The tablet's stream: a 2x1280x720 NV12 SBS pair, rectified with a real
+	// calibration (the radtan8 fixture's lenses on the centred 16:9 cut).
+	u_stereo_rectify_input in = input_1280x720_radtan8();
+	u_stereo_rectify_result r;
+	REQUIRE(u_stereo_rectify_compute(&in, &r));
+	const uint32_t SW = 2 * r.width, H = r.height;
+	std::vector<uint8_t> y = noise((size_t)SW * H, 1), uv = noise((size_t)SW * H / 2, 2);
+	std::vector<uint8_t> yo(y.size()), uvo(uv.size());
+	struct path
+	{
+		std::string name;
+		uint32_t grid;
+		bool neon;
+		u_stereo_rectify_lut ly, luv;
+		double setup_ms;
+		std::vector<double> pair, ys, uvs;
+	};
+	std::vector<path> paths;
+	paths.push_back({"lut/scalar (old)", 0, false, {}, {}, 0.0, {}, {}, {}});
+	for (uint32_t g : {(uint32_t)U_STEREO_RECTIFY_GRID_AUTO, 8u, 16u}) {
+		const std::string n = g == U_STEREO_RECTIFY_GRID_AUTO ? "auto" : "grid" + std::to_string(g);
+		paths.push_back({n + "/scalar", g, false, {}, {}, 0.0, {}, {}, {}});
+		if (u_stereo_rectify_have_neon()) {
+			paths.push_back({n + "/neon", g, true, {}, {}, 0.0, {}, {}, {}});
+		}
+	}
+	using clk = std::chrono::steady_clock;
+	auto ms = [](clk::time_point a, clk::time_point b) {
+		return std::chrono::duration<double, std::milli>(b - a).count();
+	};
+	for (path &p : paths) {
+		auto t0 = clk::now();
+		REQUIRE(u_stereo_rectify_lut_init_ex(&p.ly, &r, 1, p.grid, p.neon));
+		REQUIRE(u_stereo_rectify_lut_init_ex(&p.luv, &r, 2, p.grid, p.neon));
+		p.setup_ms = ms(t0, clk::now());
+		const std::string got = u_stereo_rectify_lut_path(&p.ly);
+		REQUIRE(got.substr(0, 4) == (p.grid == 0 ? "lut/" : "grid"));
+		if (p.grid == U_STEREO_RECTIFY_GRID_AUTO) {
+			p.name += " (Y " + got + ", UV " + u_stereo_rectify_lut_path(&p.luv) + ")";
+		}
+	}
+	// Interleaved single-pair timings (the paths see the same host load), many
+	// rounds; the minimum is the unloaded cost, the median the typical one.
+	const int rounds = 400;
+	for (int i = 0; i < rounds; i++) {
+		for (path &p : paths) {
+			auto a = clk::now();
+			u_stereo_rectify_lut_apply(&p.ly, 1, y.data(), SW, yo.data(), SW);
+			auto b = clk::now();
+			u_stereo_rectify_lut_apply(&p.luv, 2, uv.data(), SW, uvo.data(), SW);
+			auto c = clk::now();
+			p.ys.push_back(ms(a, b));
+			p.uvs.push_back(ms(b, c));
+			p.pair.push_back(ms(a, c));
+		}
+	}
+	auto med = [](std::vector<double> v) {
+		std::sort(v.begin(), v.end());
+		return v[v.size() / 2];
+	};
+	auto mn = [](const std::vector<double> &v) { return *std::min_element(v.begin(), v.end()); };
+	const double base = mn(paths[0].pair);
+	std::printf("[perf] 2x1280x720 NV12 pair, %d interleaved rounds (ms; min = unloaded, median = typical)\n",
+	            rounds);
+	for (path &p : paths) {
+		std::printf(
+		    "[perf]   %-46s pair min %.3f  median %.3f  (Y %.3f + UV %.3f min)  x%.2f vs old  LUT build "
+		    "%.1f ms\n",
+		    p.name.c_str(), mn(p.pair), med(p.pair), mn(p.ys), mn(p.uvs), base / mn(p.pair), p.setup_ms);
+		u_stereo_rectify_lut_fini(&p.ly);
+		u_stereo_rectify_lut_fini(&p.luv);
+	}
 }

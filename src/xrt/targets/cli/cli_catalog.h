@@ -17,7 +17,8 @@
  *    reached through @ref cli_catalog_ops, so the unit test drives it with a
  *    fake engine on every platform (tests/tests_cli_catalog.cpp).
  *  - cli_catalog_os.c: finding the engine, running it with a bounded wait,
- *    the `ShellExecuteEx` "runas" relaunch.
+ *    the elevated start (Windows: the `ShellExecuteEx` "runas" relaunch;
+ *    Linux: pkexec).
  *
  * The engine path is a field of the ops table the caller fills. The CLI fills
  * it from @ref cli_catalog_os_locate_engine only; there is no environment
@@ -59,7 +60,7 @@ enum cli_catalog_exit
 	CLI_CATALOG_EXIT_INCOMPATIBLE = 41,    //!< engine
 	CLI_CATALOG_EXIT_NOT_INSTALLED = 42,   //!< engine; also `update` of an item that is not installed
 	CLI_CATALOG_EXIT_NEEDS_ELEVATION = 50, //!< engine; also "the elevation prompt was declined"
-	CLI_CATALOG_EXIT_NO_ENGINE = 60,       //!< dxr-get is not installed, or this platform has no engine yet
+	CLI_CATALOG_EXIT_NO_ENGINE = 60,       //!< dxr-get is not installed, or this platform (macOS) has no engine yet
 	//! dxr-get could not be started; also: several items were not started elevated, for want of a log channel
 	CLI_CATALOG_EXIT_SPAWN = 61,
 	CLI_CATALOG_EXIT_TIMEOUT = 62, //!< dxr-get was still running when the bounded wait ended
@@ -67,7 +68,8 @@ enum cli_catalog_exit
 	CLI_CATALOG_EXIT_BAD_OUTPUT = 63,
 	//! Refused here: replacing the runtime, whose directory the engine itself runs from.
 	CLI_CATALOG_EXIT_NOT_FROM_HERE = 64,
-	//! dxr-get.exe is not validly signed, so it was not started elevated (`--allow-unsigned-engine`).
+	//! dxr-get is not a trusted engine (Windows: not validly signed; Linux: not a root-owned installed file), so it
+	//! was not started elevated (`--allow-unsigned-engine`).
 	CLI_CATALOG_EXIT_ENGINE_UNTRUSTED = 65,
 };
 
@@ -83,11 +85,12 @@ cli_catalog_exit_message(int code);
 
 enum cli_catalog_run_status
 {
-	CLI_CATALOG_RUN_OK = 0,      //!< the engine ran and exited; `exit_code` is valid
-	CLI_CATALOG_RUN_FAILED,      //!< it could not be started
-	CLI_CATALOG_RUN_TIMEOUT,     //!< it was still running when `timeout_ms` passed
-	CLI_CATALOG_RUN_DECLINED,    //!< elevated start only: the user refused the prompt
-	CLI_CATALOG_RUN_UNSUPPORTED, //!< elevated start only: this platform has none
+	CLI_CATALOG_RUN_OK = 0,         //!< the engine ran and exited; `exit_code` is valid
+	CLI_CATALOG_RUN_FAILED,         //!< it could not be started
+	CLI_CATALOG_RUN_TIMEOUT,        //!< it was still running when `timeout_ms` passed
+	CLI_CATALOG_RUN_DECLINED,       //!< elevated start only: the user refused the prompt
+	CLI_CATALOG_RUN_UNSUPPORTED,    //!< elevated start only: none is available here (Linux: no pkexec)
+	CLI_CATALOG_RUN_NOT_AUTHORIZED, //!< elevated start only: not authorised, or authentication failed (pkexec 127)
 };
 
 //! One engine invocation.
@@ -133,6 +136,29 @@ struct cli_catalog_ops
 	 * `--allow-unsigned-engine`.
 	 */
 	bool (*signer)(void *ud, const char *path, char *signer, size_t cap);
+
+	/*!
+	 * POSIX: may the engine at @p path be started elevated? The Linux
+	 * counterpart of the signer test: the engine is a regular file owned by
+	 * root that nobody else may write, in directories only root may write
+	 * (the root-owned install locations `platform-trusted` vouches for). When
+	 * set, it replaces the `signer` test; false with the reason in @p why.
+	 */
+	bool (*engine_owner_trusted)(void *ud, const char *path, char *why, size_t cap);
+
+	/*!
+	 * The elevated engine's stderr reaches the person directly (pkexec keeps
+	 * the terminal), so its log channel is read for the `result:` lines only
+	 * and not shown a second time.
+	 */
+	bool elevated_output_shown;
+
+	/*!
+	 * What to do instead when the elevated start was declined or not
+	 * authorised (Linux: run the same command as root with sudo). Appended to
+	 * those messages; NULL adds nothing (Windows).
+	 */
+	const char *elevation_hint;
 
 	/*!
 	 * Open the channel the elevated engine reports through (`--log-pipe`): a
@@ -288,9 +314,9 @@ cli_catalog_main(const struct cli_catalog_ops *ops, int argc, const char **argv)
 
 /*!
  * Find the installed engine: next to this executable, then in the runtime's
- * install directory (`HKLM\Software\DisplayXR\Runtime\InstallPath`). False
- * with the reason in @p why when there is none; always false on macOS and
- * Linux, which have no engine yet (ADR-064 step 5).
+ * install directory (Windows: `HKLM\Software\DisplayXR\Runtime\InstallPath`;
+ * Linux: `/usr/lib/displayxr/bin`). False with the reason in @p why when there
+ * is none; always false on macOS, which has no engine yet.
  */
 bool
 cli_catalog_os_locate_engine(char *out, size_t cap, char *why, size_t why_cap);
@@ -306,6 +332,10 @@ cli_catalog_os_is_interactive(void *ud);
 
 bool
 cli_catalog_os_signer(void *ud, const char *path, char *signer, size_t cap);
+
+//! POSIX: the engine-ownership test of @ref cli_catalog_ops.engine_owner_trusted.
+bool
+cli_catalog_os_engine_owner_trusted(void *ud, const char *path, char *why, size_t cap);
 
 bool
 cli_catalog_os_log_open(void *ud, char *token, size_t cap);

@@ -167,7 +167,7 @@ static struct xrt_input_plugin_iface g_gamepad_iface = {
     .reserved_0 = 0,
 
     .id = GAMEPAD_ID,
-    .display_name = "DisplayXR Gamepad",
+    .display_name = "DXR Gamepad",
     .vendor = "DisplayXR",
     .version = NULL, /* matches the runtime's release tag at install time */
 

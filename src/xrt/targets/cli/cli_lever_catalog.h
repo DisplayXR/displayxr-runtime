@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 82 levers: 62 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 84 levers: 64 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -70,10 +70,12 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_LINUX_DIRECT_SCANOUT", 1, "App", "off", "Opt-in RandR direct-scanout present path on Linux"},
 	{"DXR_MAX_CLIENTS", 1, "Svc", "0 = auto", "#959 admitted-client cap. Read once at service start"},
 	{"DXR_MONO_AUTO_2D", 1, "App", "on (kill switch)", "Kill switch for automatic hardware 2D when a stereo session submits one flat picture (every projection view on the same swapchain, imageArrayIndex and imageRect; projection layers only) for 0.5 s..."},
+	{"DXR_MULTI_MODE_WISH_KEEP", 1, "Service", "on (kill switch)", "A session's hardware 2D/3D request that arrives while its render path is down (between xrEndSession and the rebuild after xrBeginSession) is kept as the standing wish, and a reused (cached, #528)..."},
 	{"DXR_PRESENT_OPAQUE", 1, "App", "off", "Opaque flip chain instead of the composed chain."},
 	{"DXR_SPLIT_D3D12_HYBRID_REROUTE", 1, "App", "on on a cross-adapter box (a false spelling kills; DXR_HUB=0 also kills it when this is unset)", "#2375: hybrid d3d12 sessions weave through the D3D11 hub by default, with legs still open (single-dGPU #2371, Unreal, 2D-to-3D and view-count keys, eye-tracking change)."},
 	{"DXR_SPLIT_INGRESS", 1, "App", "adaptive", "adaptive reads a still source in place; staged pins the PR 3-5 per-frame copy."},
 	{"DXR_STEREO_CAMERA", 1, "Svc", "on", "ADR-043 admin/dev kill switch: 0 = the service enumerates zero stereo cameras (indistinguishable from \"none\", on purpose) and every start returns XR_ERROR_STEREO_CAMERA_DISABLED_DXR."},
+	{"DXR_STEREO_CAMERA_GPU_BUFFERS", 1, "Svc", "off", "XR_DXR_stereo_camera spec v9 ?5.10 stage 1 kill switch: 1 = a camera whose plug-in can pass its own frames through as hardware buffers advertises..."},
 	{"DXR_STEREO_CAMERA_UVC", 1, "Svc", "unset (= on when configured)", "ADR-043 Amendment 4: 0 = the service's vendor-neutral UVC side-by-side stereo webcam source claims nothing, whatever stereo-cameras.json says."},
 	{"DXR_STEREO_CAMERA_UVC_ADAPTER", 1, "Svc", "unset (= the capable adapter with the most dedicated memory)", "ADR-043 Amendment 4: description substring of the adapter the hardware MJPEG decode runs on (e.g. Intel for the iGPU)"},
 	{"DXR_STEREO_CAMERA_UVC_CONFIG", 1, "Svc", "%LOCALAPPDATA%\\DisplayXR\\stereo-cameras.json / $XDG_CONFIG_HOME/displayxr/stereo-cameras.json", "ADR-043 Amendment 4: path of the UVC stereo webcam config the service reads at start (the per-user file is the normal channel; the service reads ITS OWN environment, so this only helps a service..."},

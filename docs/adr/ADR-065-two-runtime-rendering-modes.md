@@ -8,8 +8,14 @@ related: [ADR-010, ADR-014, ADR-022, ADR-027, ADR-028, ADR-030, ADR-041]
 # ADR-065: Two run-time rendering modes per display driver; the 3D kind is a start-up setting
 
 **Status:** Accepted (2026-11-22), stage A of
-[#2766](https://github.com/DisplayXR/displayxr-runtime/issues/2766). Stage B (changing the kind
-while apps run) is explicitly deferred. Related:
+[#2766](https://github.com/DisplayXR/displayxr-runtime/issues/2766). **Stage B is superseded by
+ADR-066 C1** (implemented): the runtime keeps each driver's full declared list as the sizing
+envelope, apps still see two slots, and the 3D kind (now "the screen's 3D mode", a runtime-owned
+per-screen setting with the driver's own setting as its default) applies live by remapping slot 1,
+announced with `XrEventDataRenderingModeTableChangedDXR` (`XR_DXR_display_info` v27). Decisions 1,
+2 and 4 below are amended by it (nothing is dropped; sizing is over the full list; the kind applies
+live), and sim_display's default kind is now **Same as 2D**, not anaglyph. The text below is the
+ADR as accepted. Related:
 [ADR-010](ADR-010-shared-app-iosurface-worst-case-sized.md) (size once, never recreate — kept),
 [ADR-028](ADR-028-display-mode-recipe-vs-hardware-state.md) (the mode is the content recipe),
 [ADR-041](ADR-041-fixed-view-count-with-per-frame-activity.md) (fixed view count),
@@ -74,7 +80,8 @@ modes with the kind fixed at start-up needs none of that.
    machine). A driver with one kind declares nothing new. `sim_display`'s kind is its existing
    `OUTPUT` setting; anaglyph stays the default kind (the only position-preserving one, so it
    composes with display zones), and `blend` finally has a run-time home.
-3. **`sim_display` starts in 2D.** A PC with no 3D display shows a normal picture; V (or 1, or
+3. ~~**`sim_display` starts in 2D.**~~ *Withdrawn by [Amendment 1](#amendment-1-2026-11-26-the-driver-never-decides-an-apps-start-mode):
+   the runtime starts every app in slot 1, for every driver.* (Original text:) A PC with no 3D display shows a normal picture; V (or 1, or
    an app request) turns the chosen kind on. `START_3D=1` starts it in the kind. `FORCE_MODE`
    remains a developer pin, limited to 0 or 1.
 4. **Sizing covers 2D and the selected kind.** `u_tiling_compute_system_atlas` takes its
@@ -122,6 +129,9 @@ modes with the kind fixed at start-up needs none of that.
 
 ## Deferred: changing the kind while apps run (stage B)
 
+> **Superseded by ADR-066 C1 (implemented).** The envelope is the list each driver already
+> declares, so no swapchain is recreated for any entry of it; see the status note above.
+
 Not decided here. It would need a new display-info event ("the mode table changed: re-read it
 and recreate your swapchains") with a SPEC_VERSION bump and a defined outcome for apps that
 never answer; a resync channel for the IPC copy of the table; a settings re-read hook on the
@@ -139,3 +149,35 @@ would buy switching the kind without restarting 3D apps; it would not buy a smal
   plug-in with three modes would keep exposing three. The runtime enforces the contract at the
   one apply point; drivers are updated to declare two anyway.
 - **Raise or lower `XRT_MAX_RENDERING_MODES`.** Rejected: an ABI break for no gain.
+
+## Amendment 1 (2026-11-26): the driver never decides an app's start mode
+
+**Decision.** Decision 3 ("`sim_display` starts in 2D") is withdrawn. Project lead, 2026-11-26:
+"sim display should NOT decide for the app, the app decides which mode it starts in."
+
+- The **runtime** owns the start mode of an app that does not ask for one: slot 1 (the 3D slot),
+  for every display driver. It is applied once at system creation, right after the two-slot trim
+  (`u_device_rendering_modes_apply_start_slot`): whatever start index the driver wrote is
+  overridden (one WARN when it differs) and the driver is told through `set_property(OUTPUT_MODE)`
+  so it and its display processor draw that slot. So a vendor plug-in cannot choose an app's start
+  mode either, by design or by accident. The shipping drivers already start there (the Leia plug-in
+  in `LEIA_MODE_3D`; `sim_display` since this amendment), so for them it changes nothing.
+- Exceptions, unchanged: a device pinned by its developer override (`OUTPUT_MODE_PINNED`, i.e.
+  sim-display `FORCE_MODE`), a table with no 3D slot, a refused table, and the existing session
+  floors (a session that cannot fill slot 1 is floored to 2D at begin).
+- The **app** picks its mode: `xrRequestDisplayRenderingModeDXR` (or the user, with V / 0 / 1). A
+  driver setting never chooses it for the app.
+- `START_3D` is deprecated: still declared (so stored values and old recipes do not error), no
+  effect, one WARN when set. The Dashboard drops its "Start in" control. `FORCE_MODE` stays: it
+  is a developer pin, not a start policy.
+
+**Why decision 3's reason is gone.** It existed so a PC with no 3D display would not open apps in
+red/cyan. Since ADR-066 the default 3D mode is **Same as 2D** (one full-resolution passthrough
+view), so slot 1 already looks like 2D on an ordinary screen. A user who picks a stereo kind
+(anaglyph, SBS, ...) in the Dashboard expects to see it in the app at once, not after a key press.
+
+**Unchanged.** Decisions 4-7 (sizing over the two modes, no swapchain rebuilds, the floors for
+kinds with more views than a session can fill, the key map). A legacy app keeps its sizing rule
+(`oxr_legacy_compromise_mode_index`); a session that cannot fill slot 1 is floored to 2D at begin
+exactly as before.
+

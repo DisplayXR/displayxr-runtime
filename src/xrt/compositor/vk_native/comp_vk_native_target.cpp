@@ -10,6 +10,7 @@
 #include "comp_vk_native_target.h"
 #include "comp_vk_native_compositor.h"
 #include "comp_vk_native_swapchain.h"
+#include "comp_vk_native_lost_latch.h"
 
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_vulkan_includes.h"
@@ -386,6 +387,7 @@ dxr_acquire_timeout_ns(void)
 #include <vulkan/vulkan_xcb.h>
 #include <X11/Xlib.h>
 #include <vulkan/vulkan_xlib.h> // Xlib surface fallback (#2322)
+#include "os/os_xlib_lock.h"
 #include <xcb/xcb.h>
 #include "comp_vk_native_window_xcb.h"
 // #902: the desktop-Linux vblank-grid source (wp_presentation / X11 Present).
@@ -409,10 +411,22 @@ target_xcb_surface_fn(struct vk_bundle *vk)
 //! The Xlib connection the Xlib-surface fallback builds on (#2322). One per
 //! process, opened on first use and kept open: every VkSurfaceKHR built on it
 //! must not outlive it, and a surface is rebuilt per session.
+//!
+//! The open runs under the runtime's Xlib lock (os_xlib_lock.h): XOpenDisplay
+//! touches Xlib's process-global state, unguarded unless the host called
+//! XInitThreads, and the in-process display hotplug sweep opens its own
+//! connections from another thread. The lock is released before any Vulkan
+//! call builds on the connection.
 static Display *
 target_xlib_display(void)
 {
-	static Display *dpy = XOpenDisplay(NULL); // C++11: initialized once, thread-safe
+	// C++11: initialized once, thread-safe.
+	static Display *dpy = [] {
+		os_xlib_lock();
+		Display *d = XOpenDisplay(NULL);
+		os_xlib_unlock();
+		return d;
+	}();
 	return dpy;
 }
 
@@ -544,6 +558,9 @@ struct comp_vk_native_target
 {
 	//! Vulkan bundle (borrowed).
 	struct vk_bundle *vk;
+
+	//! Readback submits that keep failing mean the device is lost; see the header.
+	struct comp_vk_lost_latch rb_submit_lost;
 
 	//! Win32 surface.
 	VkSurfaceKHR surface;
@@ -2604,8 +2621,18 @@ dcomp_present_readback(struct comp_vk_native_target *target, VkQueue queue, VkSe
 	vk->vkResetFences(vk->device, 1, &target->rb_fence[s]);
 	const uint64_t submit_ns = os_monotonic_get_ns();
 	VkResult res = vk->vkQueueSubmit(queue, 1, &si, target->rb_fence[s]);
+	if (comp_vk_lost_latch_note(&target->rb_submit_lost, res)) {
+		if (target->rb_submit_lost.lost) {
+			U_LOG_E("DComp bridge #2708: readback submit failed: %d (%u in a row) - treating the Vulkan "
+			        "device as lost",
+			        res, target->rb_submit_lost.consecutive_failures);
+		} else {
+			U_LOG_E("DComp bridge #2708: readback submit failed: %d (further failures in this run are "
+			        "not logged)",
+			        res);
+		}
+	}
 	if (res != VK_SUCCESS) {
-		U_LOG_E("DComp bridge #2708: readback submit failed: %d", res);
 		return XRT_ERROR_VULKAN;
 	}
 	target->rb_w[s] = width;
@@ -5994,6 +6021,12 @@ bool
 comp_vk_native_target_images_sampled(struct comp_vk_native_target *target)
 {
 	return target != NULL && target->images_sampled;
+}
+
+bool
+comp_vk_native_target_is_device_lost(struct comp_vk_native_target *target)
+{
+	return target != NULL && target->rb_submit_lost.lost;
 }
 
 bool

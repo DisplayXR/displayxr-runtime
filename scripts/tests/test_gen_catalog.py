@@ -18,12 +18,18 @@ here is that
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
 import copy
 import hashlib
+import io
 import json
+import re
 import sys
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -107,6 +113,12 @@ def extra_fixture() -> dict:
             "requires": {"runtime": ">=2.69.3"},
             "windows": win("DisplayXRUltraleapSetup-0.1.0.7.exe", "0.1.0", "e" * 64, ["/S"],
                            "HKLM\\Software\\DisplayXR\\Plugins\\Ultraleap\\Version"),
+        },
+        "tracking_open": {
+            "recommended": "0.2.0",
+            "requires": {"runtime": ">=2.58.0"},
+            "windows": win("DisplayXROpenTrackingSetup-0.2.0.exe", "0.2.0", "9" * 64, ["/S"],
+                           "HKLM\\Software\\DisplayXR\\Plugins\\OpenTracking\\Version"),
         },
         "shell": {
             "recommended": "2.4.2",
@@ -216,7 +228,11 @@ class Schema2Content(unittest.TestCase):
         self.assertEqual(self.items["leia-sr"]["assets"]["windows-x64"]["version"], "2.22.0")
 
     def test_requires_and_detect(self):
-        self.assertEqual(self.items["leia-sr"]["requires"], [{"kind": "runtime", "version": ">=2.66.8"}])
+        req = self.items["leia-sr"]["requires"]
+        self.assertEqual(req[0], {"kind": "runtime", "version": ">=2.66.8"})
+        self.assertEqual((req[1]["kind"], req[1]["name"], req[1]["min_version"]),
+                         ("external", "LeiaSR Runtime", "1.34.8"))
+        self.assertEqual(len(req), 2)
         self.assertNotIn("requires", self.items["runtime"])
         self.assertEqual(self.items["leia-sr"]["detect"], self.v1["components"]["leia_plugin"]["detect"])
 
@@ -267,7 +283,7 @@ class Schema2OnlyComponents(unittest.TestCase):
     def test_they_follow_the_schema1_components_and_validate(self):
         self.assertEqual([i["id"] for i in self.v2["items"]],
                          ["runtime", "leia-sr", "browser", "open-conversion", "leia-conversion", "ultraleap",
-                          "displayxr-shell"])
+                          "open-tracking", "displayxr-shell"])
         self.assertEqual(gen_catalog.validate_v2(self.v2), [])
 
     def test_schema1_never_carries_them(self):
@@ -289,7 +305,7 @@ class Schema2OnlyComponents(unittest.TestCase):
         # thing it requires (Dashboard rows, the installer's component page, `dxr-get`).
         # Ids, aliases, registry keys and a detect rule's `note` are not shown and stay.
         item = self.items["leia-conversion"]
-        self.assertEqual(item["name"], "Leia conversion")
+        self.assertEqual(item["name"], "DXR Leia Conversion")
         self.assertEqual(item["summary"], "2D-to-3D conversion from the display maker.")
         self.assertEqual(item["requires"][1]["name"], "Leia conversion runtime")
         self.assertEqual((item["id"], item["registered_id"], item["aliases"]),
@@ -300,21 +316,289 @@ class Schema2OnlyComponents(unittest.TestCase):
             for text in shown:
                 self.assertNotIn("neurd", text.lower(), "%s: %r" % (i["id"], text))
 
+    def test_leia_conversion_neurd_asset_when_resolved(self):
+        # resolve_external_assets() found the public build: the external entry carries it
+        # as an ordinary signed Windows asset, installed only when the detect rule is unmet.
+        win = {"version": "0.5.1", "file": "NeurD-Runtime-0.5.1+300.abcdef0-leia-win64.exe",
+               "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/x.exe",
+                        "https://api.github.com/repos/LeiaInc/NeurD-Runtime/releases/assets/1"],
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"}
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        self.assertEqual((src["org"], src["repo"]), ("LeiaInc", "NeurD-Runtime"))
+        self.assertTrue(re.fullmatch(src["asset_re"], win["file"]))
+        self.assertFalse(re.fullmatch(src["asset_re"], "NeurD-Runtime-0.5.1+300.abcdef0-internal-win64.exe"))
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertNotIn("asset_source", ext)
+        a = ext["asset"]["windows-x64"]
+        self.assertEqual((a["version"], a["file"], a["sha256"]), ("0.5.1", win["file"], win["sha256"]))
+        self.assertEqual(a["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertEqual(a["installer"]["args"], ["/S"])
+        self.assertEqual(a["installed"]["path"], "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version")
+        # ADR-064 §6 Amendment 1: an internal or research copy already present is replaced
+        # with this build. Replaceable = Edition "internal", or no Edition, no OEM
+        # licensing library in the install directory (the key's default value) and no
+        # `-leia` in Version (a public build from before Edition, e.g. leia1, is not
+        # reinstalled on every install/update).
+        key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD"
+        self.assertEqual(ext["replace"], {"when": [
+            [{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
+            [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
+             {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "LexActivator.dll"},
+             {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
+        ]})
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        # No licence on that release: no terms_url (never a guessed link).
+        self.assertNotIn("terms_url", ext)
+
+    def test_leia_conversion_neurd_terms_url(self):
+        # The licence published on the same release as the build travels with it: the
+        # installer runs with /S, which skips its own licence page, so a client shows this.
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        self.assertTrue(re.fullmatch(src["terms_re"], "EULA.txt"))
+        url = "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/EULA.txt"
+        win = {"version": "0.5.2", "file": "NeurD-Runtime-0.5.2+300.abcdef0-leia-win64.exe",
+               "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/x.exe"],
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+               "terms_url": url}
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertEqual(ext["terms_url"], url)
+        self.assertNotIn("terms_url", ext["asset"]["windows-x64"])
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext["terms_url"] = "http://example.com/EULA.txt"
+        self.assertTrue(any("terms_url must be an https URL" in p for p in gen_catalog.validate_v2(cat, set())))
+
+    def test_leia_sr_runtime_prerequisite(self):
+        # Declared on the plug-in. With no resolved release it installs nothing; it is met by
+        # a 1.39+ runtime (InstalledVersion) or by ANY SR platform, so a display maker's
+        # 1.34.x is never replaced: no `replace`, ever.
+        ext = self.items["leia-sr"]["requires"][1]
+        self.assertNotIn("asset", ext)
+        self.assertNotIn("asset_source", ext)
+        self.assertNotIn("replace", ext)
+        kinds = [(r["kind"], r.get("key", r.get("name"))) for r in ext["detect"]]
+        self.assertEqual(kinds, [
+            ("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install"),
+            ("registry_sz_min", "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Simulated Reality Platform"),
+            ("service_exists", "SR Service")])
+        self.assertEqual(src_args := gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]["args"],
+                         ["/S", "/SOURCE=displayxr"])
+        self.assertEqual(ext["detect"][0]["min"], ext["min_version"])
+        src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
+        self.assertEqual((src["manifest_url"], src["manifest_platform"]),
+                         (gen_catalog.LEIASR_MANIFEST_URL, "windows-x64"))
+        self.assertNotIn("enabled", src)  # live (David, 2026-12-03)
+        self.assertTrue(re.fullmatch(src["file_re"], "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
+        self.assertFalse(re.fullmatch(src["file_re"], "LeiaSR-SRService-1.39.0+3844.d46e76c542-win-arm64.zip"))
+        self.assertFalse(re.fullmatch(src["file_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
+
+    def test_leia_sr_runtime_asset_when_resolved(self):
+        win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe",
+               "size": 345302656, "sha256": "cd" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.0-rc2-QA/x.exe",
+                        "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/1"],
+               "args": ["/S"],
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+        v1 = v1_fixture()
+        cat = gen_catalog.build_catalog_v2(v1, external_assets={"LeiaSR Runtime": win})
+        item = next(i for i in cat["items"] if i["id"] == "leia-sr")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        a = ext["asset"]["windows-x64"]
+        self.assertEqual((a["version"], a["file"], a["size"]), ("1.39.0", win["file"], win["size"]))
+        self.assertEqual(a["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertEqual(a["installed"]["path"], win["registry_version"])
+        self.assertNotIn("replace", ext)
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+
+    GH_SRC = {"kind": "external", "name": "Test Runtime", "min_version": "1.0.0", "detect": [],
+              "asset_source": {"org": "Acme", "repo": "Runtime", "prerelease_ok": True,
+                               "asset_re": r"Runtime-[0-9][^/]*-win64\.exe", "args": ["/S"],
+                               "registry_version": "HKLM\\SOFTWARE\\Acme\\Version"}}
+
+    def _only(self, ext):
+        return {"x": {"external": [ext]}}
+
+    def test_prerelease_source_takes_newest_published_never_a_draft(self):
+        def rel(tag, published, draft=False):
+            return {"tag_name": tag, "draft": draft, "prerelease": True, "published_at": published,
+                    "assets": [{"id": 7, "name": f"Runtime-{tag[1:]}-win64.exe", "size": 3,
+                                "browser_download_url": f"https://github.com/x/{tag}.exe"}]}
+        listing = [rel("v1.40.0-rc1", None, draft=True), rel("v1.39.0-rc1", "2026-11-22T00:00:00Z"),
+                   rel("v1.39.0-rc2", "2026-12-02T00:00:00Z")]
+        calls = []
+
+        def fake_api(path):
+            calls.append(path)
+            if path.endswith("/releases/latest"):
+                raise urllib.error.URLError("404")  # only pre-releases exist
+            return listing
+
+        def run(ext):
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(gen_catalog, "V2_ITEMS", self._only(ext)), \
+                    mock.patch.object(gen_catalog, "api_json", fake_api), \
+                    mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+                return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
+        got = run(self.GH_SRC)["Test Runtime"]
+        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
+        self.assertNotIn("terms_url", got)  # the source names no licence asset
+        # A source that names one: its URL on the same release, or none when it is missing.
+        with_terms = copy.deepcopy(self.GH_SRC)
+        with_terms["asset_source"]["terms_re"] = r"EULA\.txt"
+        self.assertNotIn("terms_url", run(with_terms)["Test Runtime"])
+        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 1,
+                                     "browser_download_url": "https://github.com/x/v1.39.0-rc2/EULA.txt"})
+        self.assertEqual(run(with_terms)["Test Runtime"]["terms_url"], "https://github.com/x/v1.39.0-rc2/EULA.txt")
+        self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
+        # Drafts only: nothing is listed.
+        listing[:] = [rel("v1.39.0-rc2", None, draft=True)]
+        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        # Switched off: not even asked.
+        off = copy.deepcopy(self.GH_SRC)
+        off["asset_source"]["enabled"] = False
+        calls.clear()
+        self.assertNotIn("Test Runtime", run(off))
+        self.assertEqual(calls, [])
+
+    def _manifest(self, **over):
+        ent = {"source_name": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", "version": "1.39.0", "build": "3847",
+               "sha256": "ab" * 32, "size": 5,
+               "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=FILE"}
+        ent.update(over)
+        return {"schema": 1, "version": "1.39.0", "platforms": {"windows-x64": ent, "linux-x64": {}},
+                "eula": {"path": "LeiaSR-Runtime-EULA.txt", "size": 6575, "sha256": "ef" * 32,
+                         "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=EULA"}}
+
+    def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc."):
+        seen = {"fetch": [], "download": []}
+
+        def fake_fetch(url):
+            seen["fetch"].append(url)
+            return manifest
+
+        def fake_download(url, dest):
+            seen["download"].append(url)
+            return downloads.pop(0)
+
+        def no_github(path):
+            raise AssertionError("the manifest source must not touch the GitHub API")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "fetch_json_url", fake_fetch), \
+                mock.patch.object(gen_catalog, "api_json", lambda p: (_ for _ in ()).throw(urllib.error.URLError("x"))
+                                  if "NeurD" in p else no_github(p)), \
+                mock.patch.object(gen_catalog, "download", fake_download):
+            out = gen_catalog.resolve_external_assets(lambda path: signer, d)
+        return out.get("LeiaSR Runtime"), seen
+
+    def test_leiasr_from_manifest(self):
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
+        self.assertEqual(seen["fetch"], [gen_catalog.LEIASR_MANIFEST_URL])
+        self.assertEqual((got["version"], got["file"], got["size"], got["sha256"], got["signer"]),
+                         ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", 5, "ab" * 32, "Leia, Inc."))
+        self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
+        self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
+
+    def test_leiasr_terms_url_from_manifest_eula(self):
+        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
+        self.assertEqual(got["terms_url"], self._manifest()["eula"]["url"])
+        for eula in (None, {"url": "http://insecure.example/eula.txt"}, {"path": "x"}, "https://x"):
+            man = self._manifest()
+            if eula is None:
+                del man["eula"]
+            else:
+                man["eula"] = eula
+            got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
+            self.assertIsNotNone(got)  # the asset is still listed
+            self.assertNotIn("terms_url", got, eula)
+
+    def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])
+        self.assertIsNotNone(got)  # mid-publish mismatch, second read matches
+        self.assertEqual(len(seen["download"]), 2)
+        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "cd" * 32)])
+        self.assertIsNone(got)
+
+    def test_leiasr_manifest_refusals(self):
+        for bad in (self._manifest(source_name="LeiaSR-SRService-1.39.0-win-arm64.zip"),
+                    self._manifest(url="http://insecure.example/x.exe"),
+                    self._manifest(sha256="nothex"),
+                    {"schema": 2, "platforms": {}}):
+            got, seen = self._resolve_leiasr(bad, [(5, "ab" * 32)])
+            self.assertIsNone(got, bad)
+            self.assertEqual(seen["download"], [])
+        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)], signer="Someone Else")
+        self.assertIsNone(got)
+
+    def test_fetch_json_url_sends_no_token(self):
+        captured = {}
+
+        class R(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["headers"] = dict(req.header_items())
+            return R(b"{}")
+        with mock.patch.object(gen_catalog, "gh_token", lambda: "SECRET"), \
+                mock.patch.object(gen_catalog.urllib.request, "urlopen", fake_urlopen):
+            gen_catalog.fetch_json_url("https://leiainc.sharepoint.com/x")
+        self.assertNotIn("Authorization", captured["headers"])
+
+    def test_leiasr_upgrade_rule_is_switched_off(self):
+        ext = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]
+        self.assertIsNone(ext["replace_from_asset"])  # off until Leia's ST-6025 build is listed
+        win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-win64.exe", "size": 5, "sha256": "ab" * 32,
+               "signer": "Leia, Inc.", "urls": ["https://x/y"], "args": ["/S"],
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+
+        def emitted(gate, version="1.39.0"):
+            items = copy.deepcopy(gen_catalog.V2_ITEMS)
+            items["leia_plugin"]["external"][0]["replace_from_asset"] = gate
+            with mock.patch.object(gen_catalog, "V2_ITEMS", items):
+                doc = gen_catalog.build_catalog_v2(v1_fixture(),
+                                                   external_assets={"LeiaSR Runtime": dict(win, version=version)})
+            self.assertEqual(gen_catalog.validate_v2(doc, set()), [])
+            sr = next(i for i in doc["items"] if i["id"] == "leia-sr")
+            ext = next(r for r in sr["requires"] if r.get("kind") == "external")
+            self.assertNotIn("replace_from_asset", ext)  # generator-only
+            return ext.get("replace")
+        self.assertIsNone(emitted(None))
+        self.assertIsNone(emitted("1.39.1"))           # the listed asset predates the gate
+        rep = emitted("1.39.1", version="1.39.1")      # the fixed build is listed: on
+        self.assertEqual(rep["when"][0][0]["below"], "1.39.1")  # "@asset" filled in
+        self.assertTrue(rep["notice"])
+        self.assertEqual(len(rep["version_from"]), 2)
+
     def test_leia_conversion_declares_neurd_and_installs_nothing_for_it(self):
         item = self.items["leia-conversion"]
         self.assertEqual(item["aliases"], ["leia_conversion"])
         self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.41.0"})
         ext = item["requires"][1]
         self.assertEqual((ext["kind"], ext["min_version"]), ("external", "0.4.6"))
-        self.assertNotIn("asset", ext)       # declared and detected only: no public NeurD build exists
-        self.assertNotIn("info_url", ext)    # and no public page to point at
+        self.assertNotIn("asset", ext)       # no resolved public build in this run: declared and detected only
+        self.assertNotIn("asset_source", ext)  # generator-only: never in the published document
+        self.assertNotIn("info_url", ext)    # no page named for the user: the asset installs it
         # The Windows floor and the Windows registry leg: all schema 2 can say today.
         self.assertEqual(sorted(ext), ["detect", "kind", "min_version", "name"])
         self.assertEqual(len(ext["detect"]), 1)
         rule = ext["detect"][0]
         self.assertEqual((rule["kind"], rule["key"], rule["value"], rule["min"]),
                          ("registry_sz_min", "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "Version", "0.4.6"))
-        self.assertIn("NEURD_PATH", rule["note"])  # what the rule cannot see is said, not guessed around
+        self.assertIn("environment variable", rule["note"])  # what the rule cannot see is said, not guessed around
+        self.assertNotIn("neurd", rule["note"].lower())  # the note is shown to the user: plain words only
         self.assertNotIn("confidence", rule)
         self.assertEqual(gen_catalog.validate_rule(rule), (rule, []))
         self.assertNotIn("runtime", item)    # a floor, not a range
@@ -326,6 +610,83 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.69.3"})
         self.assertEqual(item["requires"][1]["kind"], "external")
         self.assertEqual(item["assets"]["windows-x64"]["file"], "DisplayXRUltraleapSetup-0.1.0.7.exe")
+
+    def test_ultraleap_lists_its_verified_runtime_range(self):
+        comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "ultraleap")
+        cmake = 'set(DXR_RUNTIME_GIT_TAG "v2.73.0")\n'
+        def cat(ver, lo="2.70.13", hi="2.73.1", build="2.73.0"):
+            return json.dumps({"recommended": ver, "windows": {"version": ver},
+                               "runtime_range": {"build": build, "min": lo, "verified_max": hi}})
+        saved = {n: getattr(gen_catalog, n) for n in ("repo_file", "windows_block", "warn", "info")}
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+            run = lambda: gen_catalog.build_extra_components({"ultraleap": "v0.2.1"}, lambda p: None, ".")["ultraleap"]
+            files = {"HEAD": cat("0.2.1"), "v0.2.1": cat("0.2.1", hi="2.73.0")}
+            gen_catalog.repo_file = lambda repo, path, ref: cmake if path == "CMakeLists.txt" else files.get(ref)
+            # Default branch wins: a raised verified_max lists with no new provider release.
+            e = run()
+            self.assertEqual(e["runtime_range"], {"min": "2.70.13", "max": "2.73.1"})
+            self.assertEqual(e["requires"], {"runtime": ">=2.70.13"})
+            # Main already describes the next release: the tag's file is used.
+            files["HEAD"] = cat("0.2.2", hi="2.74.0")
+            self.assertEqual(run()["runtime_range"], {"min": "2.70.13", "max": "2.73.0"})
+            # A range not built at the release's pin is ignored: exact pin, as before.
+            files.update({"HEAD": cat("0.2.1", build="2.72.0", lo="2.72.0"), "v0.2.1": None})
+            e = run()
+            self.assertNotIn("runtime_range", e)
+            self.assertEqual(e["requires"], {"runtime": ">=2.73.0"})
+            # No file anywhere: exact pin.
+            files.update({"HEAD": None})
+            self.assertNotIn("runtime_range", run())
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
+
+    def test_ultraleap_item_carries_the_verified_range(self):
+        extra = extra_fixture()
+        extra["ultraleap"]["runtime_range"] = {"min": "2.69.0", "max": "2.70.1"}
+        extra["ultraleap"]["requires"] = {"runtime": ">=2.69.0"}
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        item = next(i for i in v2["items"] if i["id"] == "ultraleap")
+        self.assertEqual(item["runtime"], {"min": "2.69.0", "max": "2.70.1"})
+        self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.69.0"})
+
+    def test_open_tracking_is_one_item_with_two_roles_and_a_floor(self):
+        item = self.items["open-tracking"]
+        self.assertEqual((item["class"], item["registered_id"]), ("tracking_provider", "open-tracking"))
+        self.assertEqual(item["also_provides"], [{"class": "input_provider", "registered_id": "open-tracking-hands"}])
+        self.assertEqual(item["aliases"], ["tracking_open"])  # the versions.json field: `/COMPONENTS=tracking_open`
+        self.assertNotIn("recommended", item)                 # it opens a camera: the user picks it
+        self.assertNotIn("detect", item)
+        self.assertNotIn("runtime", item)                     # a floor, never a predicted maximum
+        self.assertEqual(item["requires"], [{"kind": "runtime", "version": ">=2.58.0"}])
+        asset = item["assets"]["windows-x64"]
+        self.assertEqual(asset["file"], "DisplayXROpenTrackingSetup-0.2.0.exe")
+        self.assertEqual(asset["installer"]["args"], ["/S"])
+        self.assertEqual(asset["installed"], {"kind": "registry_sz",
+                                              "path": "HKLM\\Software\\DisplayXR\\Plugins\\OpenTracking\\Version"})
+        self.assertNotIn("uninstall", asset)  # not read from a release yet; not guessed
+
+    def test_open_tracking_floor_is_read_from_its_cmake_and_optional(self):
+        comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "tracking_open")
+        self.assertNotIn("runtime_exact", comp)
+        self.assertFalse(comp.get("floor_required"))
+        saved = {n: getattr(gen_catalog, n) for n in ("repo_file", "windows_block", "warn", "info")}
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+            gen_catalog.repo_file = lambda repo, path, ref: 'set(DXR_TRACKING_MIN_RUNTIME_VERSION "2.58.0")\n'
+            self.assertEqual(gen_catalog.build_extra_components({"tracking_open": "v0.2.0"}, lambda p: None, "."),
+                             {"tracking_open": {"recommended": "0.2.0", "requires": {"runtime": ">=2.58.0"}}})
+            # No such variable at the tag: listed, with no floor (warned, never guessed).
+            gen_catalog.repo_file = lambda repo, path, ref: 'set(DXR_RUNTIME_GIT_TAG "v2.53.0-17-ge5d7ffa57")\n'
+            self.assertEqual(gen_catalog.build_extra_components({"tracking_open": "v0.2.0"}, lambda p: None, "."),
+                             {"tracking_open": {"recommended": "0.2.0"}})
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
 
     def test_shell_is_a_workspace_controller_the_user_picks(self):
         item = self.items["displayxr-shell"]
@@ -396,7 +757,7 @@ class Schema2OnlyComponents(unittest.TestCase):
                     self.assertEqual((clean, problems), (rule, []), rule)
                     self.assertNotIn("confidence", rule)
                     n += 1
-        self.assertEqual(n, 2)
+        self.assertEqual(n, 5)  # NeurD 1, Ultraleap 1, LeiaSR 3
 
     def test_asset_with_a_build_number_picks_the_highest_build(self):
         comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "ultraleap")
@@ -484,6 +845,85 @@ class Schema2Validation(unittest.TestCase):
         self.assertIn("requires kind 'magic'", text)
         self.assertIn("is not >=X.Y.Z", text)
 
+    def test_also_provides_rules(self):
+        ok = [{"class": "input_provider", "registered_id": "leia-sr-hands"}]
+        self.v2["items"][1]["also_provides"] = ok
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        for bad, want in (
+                ([], "non-empty array"),
+                ([{"class": "app", "registered_id": "x"}], "is not a registered class"),
+                ([{"class": "input_provider", "registered_id": "Bad_Id"}], "registered_id is not"),
+                ([{"class": "input_provider"}], "exactly {class, registered_id}"),
+                ([{"class": "display_processor", "registered_id": "leia-sr"}], "listed twice"),
+                (ok + ok, "listed twice")):
+            with self.subTest(bad=bad):
+                self.v2["items"][1]["also_provides"] = bad
+                self.assertIn(want, self.problems())
+
+    def test_replace_rule(self):
+        # An external requirement's `replace` (component-catalog.md § Requires).
+        key = "HKLM\\SOFTWARE\\V\\R"
+        asset = {"windows-x64": {"installed": {"kind": "registry_sz", "path": key + "\\Version"}}}
+        good = {"when": [[{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "internal"}],
+                         [{"kind": "registry_value_absent", "key": key, "value": "Edition"},
+                          {"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "x.dll"},
+                          {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-x"}]]}
+
+        def problems(replace, a=asset):
+            req = {"kind": "external", "name": "v", "replace": replace}
+            if a is not None:
+                req["asset"] = a
+            return "\n".join(gen_catalog._replace_problems("item", req))
+
+        self.assertEqual(problems(good), "")
+        for bad, want in (
+                (good, "needs an `asset`"),
+                ({"when": [], "extra": 1}, "optionally `notice`"),
+                ({"when": []}, "non-empty array of groups"),
+                ({"when": [[]]}, "an empty one would hold everywhere"),
+                ({"when": [[{"kind": "registry_sz_min", "key": key, "value": "V", "min": "1"}]]},
+                 "unknown condition kind"),
+                ({"when": [[{"kind": "registry_value_absent", "key": key, "value": "E", "note": "x"}]]},
+                 "takes exactly"),
+                ({"when": [[{"kind": "registry_value_absent", "key": "HKCU\\X", "value": "E"}]]}, "HKLM"),
+                ({"when": [[{"kind": "registry_sz_equals", "key": key, "value": "", "equals": "x"}]]},
+                 "non-empty string"),
+                ({"when": [[{"kind": "registry_sz_equals", "key": key, "value": "E", "equals": ""}]]},
+                 "equals must be"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": ""}]]},
+                 "substring must be"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "Version"}]]},
+                 "takes exactly"),
+                ({"when": [[{"kind": "registry_sz_lacks", "key": key, "value": "", "substring": "-x"}]]},
+                 "non-empty string"),
+                ({"when": [[{"kind": "file_absent_in_registry_dir", "key": key, "value": "", "file": "..\\x"}]]},
+                 "plain file name"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2"}]]},
+                 "A.B.C version"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "@asset"}]]},
+                 "A.B.C version"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                  "notice": ""}, "notice must be"),
+                ({"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                  "version_from": ["HKCU\\X"]}, "version_from must be")):
+            with self.subTest(bad=bad):
+                self.assertIn(want, problems(bad, None if want == "needs an `asset`" else asset))
+        no_path = {"windows-x64": {"installed": {}}}
+        self.assertIn("installed.path", problems(good, no_path))
+        # version_from replaces installed.path as the guard's source.
+        below = {"when": [[{"kind": "registry_sz_below", "key": key, "value": "V", "below": "1.2.3"}]],
+                 "notice": "n", "version_from": [key + "\\V"]}
+        self.assertEqual(problems(below, no_path), "")
+        # Wired into validate_v2.
+        self.v2["items"][1]["requires"].append({"kind": "external", "name": "v", "replace": {"when": [[]]}})
+        self.assertIn("an empty one would hold everywhere", self.problems())
+
+    def test_replace_conditions_are_not_detect_rules(self):
+        # Schema 1 and detect arrays are untouched: a vendor manifest cannot carry them.
+        for kind in gen_catalog.REPLACE_KEYS:
+            self.assertNotIn(kind, gen_catalog.RULE_KINDS)
+            self.assertIsNone(gen_catalog.validate_rule({"kind": kind, "key": "HKLM\\X", "value": "v"})[0])
+
     def test_external_requirement_is_allowed(self):
         self.v2["items"][1]["requires"].append({"kind": "external", "name": "vendor-service"})
         self.assertEqual(gen_catalog.validate_v2(self.v2), [])
@@ -497,6 +937,149 @@ class Schema2Validation(unittest.TestCase):
         self.assertEqual(gen_catalog.validate_v2(self.v2), [])
         self.v2["items"][2]["assets"]["android-arm64"]["listing"]["url"] = "http://example.invalid/app"
         self.assertIn("listing.url must be an https URL", self.problems())
+
+
+# --------------------------------------------------------------------------- §5.6.6 model builder
+
+def builder_item(**over) -> dict:
+    """The model builder as build_catalog_v2 lists it, with an asset."""
+    item = {
+        "id": "open-conversion-model-builder",
+        "class": "model_builder",
+        "registered_id": "open-model-builder",
+        "name": "DXR Model Builder",
+        "publisher": "displayxr",
+        "version": "1.0.0",
+        "research": True,
+        "license": {"class": "open", "spdx": "BSL-1.0"},
+        "assets": {"windows-x64": gen_catalog.v2_asset(win(
+            "DisplayXRModelBuilderSetup-1.0.0.exe", "1.0.0", SHA_C, ["/S"],
+            "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version"))},
+    }
+    item.update(over)
+    return item
+
+
+class ModelBuilderItem(unittest.TestCase):
+    def setUp(self):
+        self.v2 = gen_catalog.build_catalog_v2(v1_fixture())
+        self.v2["items"].append(builder_item())
+
+    def problems(self, forbidden=None) -> str:
+        return "\n".join(gen_catalog.validate_v2(self.v2, forbidden))
+
+    def test_builder_item_is_valid(self):
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+
+    def test_class_needs_registered_id(self):
+        del self.v2["items"][-1]["registered_id"]
+        self.assertIn("class model_builder needs registered_id", self.problems())
+
+    def test_research_forbids_recommended_and_detect(self):
+        self.v2["items"][-1]["recommended"] = True
+        self.v2["items"][-1]["detect"] = [{"kind": "edid", "man": 1, "prod": 2, "confidence": "high"}]
+        text = self.problems()
+        self.assertIn("a research item must not be recommended", text)
+        self.assertIn("a research item must not carry detect rules", text)
+
+    def test_model_builder_must_be_research(self):
+        del self.v2["items"][-1]["research"]
+        self.assertIn("a model_builder item must be research: true", self.problems())
+        self.v2["items"][-1]["research"] = "yes"
+        self.assertIn("research must be true or false", self.problems())
+
+    def test_research_is_allowed_on_other_classes_too(self):
+        self.v2["items"][2]["research"] = True
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+
+    def test_an_asset_that_is_a_pack_file_or_source_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "dxr-open-sharp.models.json"
+            pack.write_text(json.dumps({
+                "schema": 2, "pack": "dxr-open-sharp", "models": [{
+                    "name": "sharp", "variants": [{"files": [{"sha256": SHA_A.upper(), "size": 1}]}],
+                    "local_build": {"sources": [{"role": "checkpoint", "sha256": SHA_C, "size": 2}]},
+                }],
+            }))
+            hashes = gen_catalog.pack_hashes([tmp])
+        self.assertEqual(hashes[SHA_A], "dxr-open-sharp/sharp file")
+        self.assertEqual(hashes[SHA_C], "dxr-open-sharp/sharp source 'checkpoint'")
+        # The builder's own asset hashes to the pack's checkpoint: refused.
+        text = self.problems(hashes)
+        self.assertIn("open-conversion-model-builder", text)
+        self.assertIn("source 'checkpoint'", text)
+        # The runtime's asset hashes to a model file: refused too.
+        self.assertIn("sharp file", text)
+        self.assertEqual(gen_catalog.validate_v2(self.v2, {"d" * 64: "elsewhere"}), [])
+
+    def test_derivation_writes_research_and_never_recommended(self):
+        meta = gen_catalog.V2_ITEMS["model_builder"]
+        self.assertTrue(meta["research"])
+        self.assertNotIn("recommended", meta)
+        v1 = v1_fixture()
+        extra = {"model_builder": {"recommended": "1.0.0", "windows": win(
+            "DisplayXRModelBuilderSetup-1.0.0.exe", "1.0.0", SHA_C, ["/S"],
+            "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")}}
+        v2 = gen_catalog.build_catalog_v2(v1, extra=extra)
+        item = [i for i in v2["items"] if i["id"] == "open-conversion-model-builder"][0]
+        self.assertIs(item["research"], True)
+        self.assertNotIn("recommended", item)
+        self.assertNotIn("detect", item)
+        self.assertEqual(item["class"], "model_builder")
+        # The badge says "research preview"; the name must not say it a second time.
+        self.assertEqual(item["name"], "DXR Model Builder")
+        self.assertEqual(item["license"], {"class": "open", "spdx": "BSL-1.0"})
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        self.assertEqual(gen_catalog.RESEARCH_BADGE, "Research preview (non-commercial)")
+
+    def test_release_row_reads_its_own_tag_line(self):
+        comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "model_builder")
+        self.assertEqual(comp["repo"], "displayxr-conversion-open")
+        self.assertEqual(comp["registry_version"],
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")
+        self.assertEqual(gen_catalog.pin_version(comp, "model-builder-v1.0.0"), "1.0.0")
+        # The provider's own tags, and near misses, are not this component's tags.
+        for bad in ("v1.0.0", "1.0.0", "model-builder-1.0.0", "model-builder-v1.0", "", None):
+            with self.subTest(pin=bad):
+                self.assertIsNone(gen_catalog.pin_version(comp, bad))
+        self.assertEqual(gen_catalog.release_tag(comp, "1.0.0"), "model-builder-v1.0.0")
+        # Every other component keeps the plain vX.Y.Z shape.
+        shell = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "shell")
+        self.assertEqual(gen_catalog.pin_version(shell, "v2.4.2"), "2.4.2")
+        self.assertIsNone(gen_catalog.pin_version(shell, "model-builder-v2.4.2"))
+        self.assertEqual(gen_catalog.release_tag(shell, "2.4.2"), "v2.4.2")
+
+    def test_generate_asks_for_the_prefixed_release_and_lists_a_research_item(self):
+        saved = {n: getattr(gen_catalog, n) for n in ("api_json", "download", "hash_file", "warn", "info")}
+        asked = []
+        asset = {"name": "DisplayXRModelBuilderSetup-1.0.0.exe", "size": 4, "id": 7,
+                 "browser_download_url": "https://example.invalid/DisplayXRModelBuilderSetup-1.0.0.exe"}
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.api_json = lambda path: asked.append(path) or {"assets": [asset]}
+            gen_catalog.download = lambda url, dest: (4, SHA_C)
+            with tempfile.TemporaryDirectory() as d:
+                out = gen_catalog.build_extra_components({"model_builder": "model-builder-v1.0.0"},
+                                                         lambda p: "Leia, Inc.", d)
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
+        # Asked once for the Windows asset and once more for the Linux one: the same prefixed tag.
+        self.assertEqual(set(asked), {"/repos/DisplayXR/displayxr-conversion-open/releases/tags/model-builder-v1.0.0"})
+        self.assertEqual(out["model_builder"]["recommended"], "1.0.0")
+        self.assertEqual(out["model_builder"]["windows"]["file"], "DisplayXRModelBuilderSetup-1.0.0.exe")
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=out)
+        item = [i for i in v2["items"] if i["id"] == "open-conversion-model-builder"][0]
+        self.assertIs(item["research"], True)
+        self.assertNotIn("recommended", item)
+        self.assertEqual(item["aliases"], ["model_builder"])
+        self.assertEqual(list(item["assets"]), ["windows-x64"])  # no Linux asset is listed yet
+        a = item["assets"]["windows-x64"]
+        self.assertEqual(a["installed"], {"kind": "registry_sz", "path":
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version"})
+        self.assertEqual(a["uninstall"]["path"],
+                         "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\UninstallString")
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
 
 
 # --------------------------------------------------------------------------- #2737
@@ -521,6 +1104,96 @@ static const uint16_t leia_edid_table[][2] = {
     {44806, 3},       // ACER_GENERIC
 };
 """
+
+
+class DemoAppItems(unittest.TestCase):
+    """The five first-party demos are catalog `app` items (schema 2 only), so a front
+    end can fetch one on demand instead of embedding it (the meta-installer's
+    unticked Avatar and EarthView)."""
+
+    DEMOS = {
+        # versions.json field: (item id, name, ARP key, Demos\<X>, installer floor file)
+        "gauss_demo": ("splat-viewer", "DXR Splat Viewer", "DisplayXRGaussianSplat", "GaussianSplat",
+                       "installer/DisplayXRGaussianSplatInstaller.nsi"),
+        "modelviewer_demo": ("model-viewer", "DXR Model Viewer", "DisplayXRModelViewer", "ModelViewer",
+                             "installer/DisplayXRModelViewerInstaller.nsi"),
+        "mediaplayer_demo": ("media-player", "DXR Media Player", "DisplayXRMediaPlayer", "MediaPlayer", None),
+        "avatar_demo": ("avatar", "DXR Avatar", "DisplayXRAvatar", "Avatar",
+                        "installer/DisplayXRAvatarInstaller.nsi"),
+        "earthview_demo": ("earthview", "DXR EarthView", "DisplayXREarthView", "EarthView",
+                           "installer/windows/DisplayXREarthViewInstaller.nsi"),
+    }
+
+    def extra(self):
+        out = {}
+        for i, (name, (_, _, _, folder, _)) in enumerate(self.DEMOS.items()):
+            comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == name)
+            out[name] = {"recommended": "1.0.0", "requires": {"runtime": ">=1.3.0"},
+                         "windows": win(comp["asset"].format(v="1.0.0"), "1.0.0", str(i + 1) * 64, ["/S"],
+                                        comp["registry_version"])}
+        return out
+
+    def setUp(self):
+        self.v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=self.extra())
+        self.items = {i["id"]: i for i in self.v2["items"]}
+
+    def test_every_demo_is_an_unrecommended_app_item_that_validates(self):
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        for name, (item_id, label, arp, folder, _) in self.DEMOS.items():
+            with self.subTest(demo=name):
+                item = self.items[item_id]
+                self.assertEqual(item["class"], "app")
+                self.assertNotIn("registered_id", item)  # an app registers nothing the runtime loads
+                self.assertEqual(item["name"], label)    # = its Add/Remove Programs DisplayName
+                self.assertEqual(item["aliases"], [name])  # the versions.json field keeps resolving
+                self.assertNotIn("recommended", item)    # never pre-ticked, never in `install --default`
+                self.assertNotIn("detect", item)
+                self.assertNotIn("research", item)
+                self.assertTrue(item["summary"].startswith("Demo app: "))
+                asset = item["assets"]["windows-x64"]
+                self.assertEqual(asset["installer"]["args"], ["/S"])
+                self.assertEqual(asset["installed"], {
+                    "kind": "registry_sz", "path": f"HKLM\\Software\\DisplayXR\\Demos\\{folder}\\Version"})
+                self.assertEqual(asset["uninstall"], {
+                    "kind": "registry_command",
+                    "path": f"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{arp}\\UninstallString",
+                    "args": ["/S"]})
+
+    def test_demo_table_rows(self):
+        for name, (_, _, _, _, floor_file) in self.DEMOS.items():
+            with self.subTest(demo=name):
+                comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == name)
+                self.assertEqual(comp["pin"], name)
+                self.assertTrue(comp["repo"].startswith("displayxr-demo-"))
+                self.assertNotIn(name, {c["name"] for c in gen_catalog.COMPONENTS})  # schema 1 stays frozen
+                if floor_file is None:
+                    self.assertNotIn("floor", comp)
+                else:
+                    self.assertEqual(comp["floor"], {"file": floor_file, "nsis_define": "MIN_RUNTIME_VERSION"})
+                self.assertFalse(comp.get("floor_required"))
+
+    def test_floor_is_read_from_the_installers_define(self):
+        saved = {n: getattr(gen_catalog, n) for n in ("repo_file", "windows_block", "warn", "info")}
+        asked = []
+        nsi = ('; makensis /DMIN_RUNTIME_VERSION would not override this\n'
+               ';!define MIN_RUNTIME_VERSION "9.9.9"\n'
+               '!define MIN_RUNTIME_VERSION "1.9.1"\n')
+        try:
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+            gen_catalog.repo_file = lambda repo, path, ref: asked.append((repo, path, ref)) or nsi
+            out = gen_catalog.build_extra_components({"avatar_demo": "v0.14.7", "mediaplayer_demo": "v1.24.0"},
+                                                     lambda p: None, ".")
+            self.assertEqual(out, {"avatar_demo": {"recommended": "0.14.7", "requires": {"runtime": ">=1.9.1"}},
+                                   "mediaplayer_demo": {"recommended": "1.24.0"}})
+            self.assertEqual(asked, [("displayxr-demo-avatar", "installer/DisplayXRAvatarInstaller.nsi", "v0.14.7")])
+            # No such define: listed with no floor (its installer is what enforces it), never guessed.
+            gen_catalog.repo_file = lambda repo, path, ref: '!define VERSION "0.14.7"\n'
+            self.assertEqual(gen_catalog.build_extra_components({"avatar_demo": "v0.14.7"}, lambda p: None, "."),
+                             {"avatar_demo": {"recommended": "0.14.7"}})
+        finally:
+            for n, f in saved.items():
+                setattr(gen_catalog, n, f)
 
 
 class DetectRuleValidation(unittest.TestCase):
@@ -780,6 +1453,678 @@ class Schema2DetectValidation(unittest.TestCase):
     def test_reserved_ids(self):
         self.leia["aliases"] = ["leia_plugin", "display_plugins"]
         self.assertIn("'display_plugins' is reserved", self.problems())
+        self.leia["aliases"] = ["leia_plugin", "detected_items"]
+        self.assertIn("'detected_items' is reserved", self.problems())
+
+
+
+class PendingAfterALateSignedAsset(unittest.TestCase):
+    """#2758: a run that looks before the signed asset replaced the unsigned CI one
+    carries the old block forward and must say so (`pending`), so the workflow runs
+    again; the run after the swap lists the pin and reports nothing pending.
+
+    Replays 2026-11-22: leia_plugin bumped to v2.23.1 at 10:54 (its installer was
+    signed at 11:01), runtime bumped to v2.69.4 at 11:29 (signed at 11:30)."""
+
+    def build(self, versions, signed, previous):
+        def windows_block(comp, version, verifier, download_dir, registry_version=None):
+            if (comp["name"], version) not in signed:
+                return None  # what the generator returns for an unsigned asset
+            return win(f"{comp['name']}-{version}.exe", version, SHA_A, ["/S"], "HKLM\\x")
+
+        saved = {k: getattr(gen_catalog, k) for k in (
+            "windows_block", "fetch_detect_manifest", "browser_floor", "leia_floor", "leia_detect",
+            "warn", "info")}
+        try:
+            gen_catalog.windows_block = windows_block
+            gen_catalog.fetch_detect_manifest = lambda comp, tag: None
+            gen_catalog.browser_floor = gen_catalog.leia_floor = lambda tag: None
+            gen_catalog.leia_detect = lambda tag: []
+            gen_catalog.warn = gen_catalog.info = lambda msg: None
+            return gen_catalog.build_catalog(versions, gen_catalog.VERIFIERS["none"], "unused", previous)
+        finally:
+            for k, v in saved.items():
+                setattr(gen_catalog, k, v)
+
+    def test_replay_of_the_v2_69_4_release(self):
+        signed = {("runtime", "2.69.3"), ("leia_plugin", "2.23.0"), ("browser", "1.10.5")}
+        pins = {"runtime": "v2.69.3", "leia_plugin": "v2.23.0", "browser": "v1.10.5"}
+        live = self.build(pins, signed, None)
+        self.assertEqual(gen_catalog.pending_components(live), [])
+
+        # 10:54, the plug-in pin bump: its asset is still the unsigned CI build.
+        pins["leia_plugin"] = "v2.23.1"
+        live = self.build(pins, signed, live)
+        self.assertEqual(live["components"]["leia_plugin"]["windows"]["version"], "2.23.0")
+        self.assertEqual(gen_catalog.pending_components(live), ["leia_plugin"])
+
+        # 11:29, the runtime's own bump: the runtime is unsigned too, the plug-in now signed.
+        signed.add(("leia_plugin", "2.23.1"))
+        pins["runtime"] = "v2.69.4"
+        live = self.build(pins, signed, live)
+        self.assertEqual(live["components"]["leia_plugin"]["windows"]["version"], "2.23.1")
+        self.assertEqual(live["components"]["runtime"]["windows"]["version"], "2.69.3")
+        self.assertEqual(gen_catalog.pending_components(live), ["runtime"])
+
+        # The re-run after the runtime installer was signed lists everything.
+        signed.add(("runtime", "2.69.4"))
+        live = self.build(pins, signed, live)
+        self.assertEqual(gen_catalog.pending_components(live), [])
+        self.assertEqual({k: c["windows"]["version"] for k, c in live["components"].items()},
+                         {"runtime": "2.69.4", "leia_plugin": "2.23.1", "browser": "1.10.5"})
+
+    def test_carried_forward_and_missing_blocks_are_pending(self):
+        # The fixture's leia_plugin lags its pin; its browser has no windows block.
+        self.assertEqual(gen_catalog.pending_components(v1_fixture()), ["leia_plugin", "browser"])
+
+    def test_cli_prints_one_name_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stable.json"
+            path.write_bytes(gen_catalog.canonical_bytes(v1_fixture()))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = gen_catalog.cmd_pending(argparse.Namespace(catalog=str(path)))
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "leia_plugin\nbrowser\n")
+
+
+
+class PendingSchema2Items(unittest.TestCase):
+    """The schema-2-only items (apps, providers) have no schema-1 entry, so
+    `pending` must read the schema-2 document too, or an app whose signed asset
+    lands after the run is listed with no Windows asset and never re-checked
+    (Media Player 1.26.0, 2026-12-02)."""
+
+    @staticmethod
+    def doc(*items):
+        return {"schema": 2, "items": [dict(i) for i in items]}
+
+    @staticmethod
+    def item(item_id, version, asset_version=None):
+        it = {"id": item_id, "version": version}
+        if asset_version is not None:
+            it["assets"] = {gen_catalog.V2_PLATFORM_WINDOWS: {"version": asset_version}}
+        return it
+
+    def test_missing_and_lagging_assets_are_pending(self):
+        d = self.doc(self.item("media-player", "1.26.0"),          # unsigned: no asset
+                     self.item("avatar", "0.15.1", "0.15.0"),       # behind its pin
+                     self.item("splat-viewer", "1.31.0", "1.31.0"))  # listed
+        self.assertEqual(gen_catalog.pending_items_v2(d), ["media-player", "avatar"])
+
+    def test_cli_appends_v2_items_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = Path(tmp) / "stable.json"
+            v1.write_bytes(gen_catalog.canonical_bytes(v1_fixture()))
+            v2 = Path(tmp) / "v2.json"
+            v2.write_text(json.dumps(self.doc(self.item("leia_plugin", "9.9.9"),
+                                              self.item("media-player", "1.26.0"),
+                                              self.item("model-viewer", "0.40.1", "0.40.1"))))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = gen_catalog.cmd_pending(argparse.Namespace(catalog=str(v1), v2=str(v2)))
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "leia_plugin\nbrowser\nmedia-player\n")
+
+
+HAVE_CRYPTO = __import__("importlib").util.find_spec("cryptography") is not None
+
+
+def _throwaway_key(fill: int):
+    """A throwaway Ed25519 key made in the test (never stored): (private, signer entry)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.from_private_bytes(bytes([fill]) * 32)
+    raw = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return priv, {"kind": "ed25519", "key_id": gen_catalog.key_id(raw), "public_key": base64.b64encode(raw).decode()}
+
+
+def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
+    return {
+        "version": "1.2.0",
+        "file": "displayxr-model-builder_1.2.0_amd64.deb",
+        "size": 257514500,
+        "sha256": sha,
+        "key_id": key_id,
+        "urls": ["https://github.com/DisplayXR/displayxr-conversion-open/releases/download/"
+                 "model-builder-v1.2.0/displayxr-model-builder_1.2.0_amd64.deb",
+                 "https://api.github.com/repos/DisplayXR/displayxr-conversion-open/releases/assets/7"],
+        "package": "displayxr-model-builder",
+    }
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class LinuxAssets(unittest.TestCase):
+    """ADR-064 step 5: a linux-x86_64 asset, listed only when its detached signature verifies."""
+
+    def setUp(self):
+        self.priv, self.signer = _throwaway_key(1)
+        self.priv2, self.signer2 = _throwaway_key(2)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "model_builder")
+        self.deb = b"!<arch>\nfake debian package body\n"
+        self.sha = hashlib.sha256(self.deb).hexdigest()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def release(self, with_sig=True, sig_key=None, sig_body=None):
+        """A fake release of model-builder-v1.2.0: the .deb, and maybe `<deb>.sig`."""
+        name = "displayxr-model-builder_1.2.0_amd64.deb"
+        files = {name: self.deb}
+        if with_sig:
+            files[name + ".sig"] = sig_body if sig_body is not None else \
+                base64.b64encode((sig_key or self.priv).sign(self.deb)) + b"\n"
+        files[name + ".sig.json"] = b"{}"  # the provider's sidecar: never read
+        rel = {"tag_name": "model-builder-v1.2.0",
+               "assets": [{"name": n, "size": len(b), "id": i, "digest": "sha256:" + hashlib.sha256(b).hexdigest(),
+                           "browser_download_url": "https://example.invalid/" + n}
+                          for i, (n, b) in enumerate(files.items())]}
+        downloads = []
+
+        def fake_download(url, dest):
+            body = files[url.rsplit("/", 1)[1]]
+            downloads.append(url)
+            Path(dest).write_bytes(body)
+            return len(body), hashlib.sha256(body).hexdigest()
+        return rel, fake_download, downloads
+
+    def block(self, signers, **rel_kw):
+        rel, dl, downloads = self.release(**rel_kw)
+        with mock.patch.object(gen_catalog, "api_json", lambda p: rel), \
+                mock.patch.object(gen_catalog, "download", dl), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.linux_block(self.comp, "1.2.0", str(self.dir), signers=signers)
+        return out, err.getvalue(), downloads
+
+    def test_the_model_builder_names_its_deb(self):
+        self.assertEqual(self.comp["linux"], {"asset": "displayxr-model-builder_{v}_amd64.deb",
+                                              "package": "displayxr-model-builder"})
+
+    def test_the_production_signer_list_is_well_formed(self):
+        self.assertTrue(gen_catalog.SIGNERS_LINUX)
+        for s in gen_catalog.SIGNERS_LINUX:
+            self.assertEqual(set(s), {"kind", "key_id", "public_key"})
+            self.assertEqual(s["kind"], "ed25519")
+            raw = base64.b64decode(s["public_key"], validate=True)
+            self.assertEqual(len(raw), 32)
+            self.assertEqual(s["key_id"], hashlib.sha256(raw).hexdigest()[:8])  # a label, recomputed
+
+    def test_no_delegated_key_lists_nothing_and_touches_no_network(self):
+        out, err, downloads = self.block([])
+        self.assertIsNone(out)
+        self.assertIn("SIGNERS_LINUX is empty", err)
+        self.assertEqual(downloads, [])
+
+    def test_signed_release_is_listed(self):
+        out, err, _ = self.block([self.signer])
+        self.assertEqual(out["key_id"], self.signer["key_id"])
+        self.assertEqual(out["sha256"], self.sha)
+        self.assertEqual(out["package"], "displayxr-model-builder")
+
+    def test_unsigned_release_keeps_the_windows_asset_alone(self):
+        out, err, _ = self.block([self.signer], with_sig=False)
+        self.assertIsNone(out)
+        self.assertIn("has no displayxr-model-builder_1.2.0_amd64.deb.sig", err)
+
+    def test_signature_by_an_unlisted_key_is_not_listed(self):
+        out, err, _ = self.block([self.signer], sig_key=self.priv2)
+        self.assertIsNone(out)
+        self.assertIn("does not verify", err)
+
+    def test_a_failed_download_drops_the_linux_asset_with_a_warning_only(self):
+        # component-catalog.md, "Publishing": a publish run downloads the .deb and its .sig; one
+        # that cannot be fetched drops the Linux asset from that run, warns, and fails nothing.
+        rel, dl, _ = self.release()
+
+        def flaky(url, dest):
+            if url.endswith(".sig"):
+                raise urllib.error.URLError("connection reset")
+            return dl(url, dest)
+        with mock.patch.object(gen_catalog, "api_json", lambda p: rel), \
+                mock.patch.object(gen_catalog, "download", flaky), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.linux_block(self.comp, "1.2.0", str(self.dir), signers=[self.signer])
+        self.assertIsNone(out)
+        self.assertIn("WARNING", err.getvalue())
+        self.assertIn("no Linux asset", err.getvalue())
+
+    def test_the_production_key_is_well_formed(self):
+        # SIGNERS_LINUX goes live on merge (schema 2 is published): every entry must pass
+        # the same check dxr-get makes (key_id recomputed from the public key).
+        self.assertTrue(gen_catalog.SIGNERS_LINUX)
+        for s in gen_catalog.SIGNERS_LINUX:
+            self.assertEqual(gen_catalog.ed25519_signer_problems(s), [], s)
+
+    def test_malformed_sig_is_not_listed(self):
+        out, _, _ = self.block([self.signer], sig_body=b"not base64\n")
+        self.assertIsNone(out)
+
+    def test_rotation_two_listed_keys(self):
+        out, _, _ = self.block([self.signer, self.signer2], sig_key=self.priv2)
+        self.assertEqual(out["key_id"], self.signer2["key_id"])
+        out, _, _ = self.block([self.signer, self.signer2], sig_key=self.priv)
+        self.assertEqual(out["key_id"], self.signer["key_id"])
+
+    def test_a_signer_whose_key_id_is_not_its_key_never_verifies(self):
+        liar = dict(self.signer2, key_id=self.signer["key_id"])  # the label of key 1 on key 2
+        out, _, _ = self.block([liar], sig_key=self.priv2)
+        self.assertIsNone(out)
+
+    def catalog(self, signers, lin=None):
+        extra = extra_fixture()
+        extra["model_builder"] = {"recommended": "1.2.0",
+                                  "windows": win("DisplayXRModelBuilderSetup-1.2.0.exe", "1.2.0", "8" * 64, ["/S"],
+                                                 "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")}
+        if lin is not None:
+            extra["model_builder"]["linux"] = lin
+        return gen_catalog.build_catalog_v2(v1_fixture(), extra=extra, linux_signers=signers)
+
+    def test_v2_item_carries_both_assets_and_validates(self):
+        cat = self.catalog([self.signer], linux_lin(self.signer["key_id"]))
+        item = next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")
+        a = item["assets"]["linux-x86_64"]
+        self.assertEqual(a["signature"], {"kind": "ed25519", "key_id": self.signer["key_id"]})
+        self.assertEqual(a["installer"]["kind"], "deb")
+        self.assertEqual(a["installed"], {"kind": "dpkg", "package": "displayxr-model-builder"})
+        self.assertEqual(a["uninstall"], {"kind": "package", "name": "displayxr-model-builder"})
+        self.assertIn("windows-x64", item["assets"])
+        self.assertEqual(cat["publishers"]["displayxr"]["signers"]["linux-x86_64"], [self.signer])
+        self.assertEqual(gen_catalog.validate_v2(cat), [])
+
+    def test_without_a_linux_block_nothing_linux_is_emitted(self):
+        cat = self.catalog([])
+        item = next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")
+        self.assertEqual(list(item["assets"]), ["windows-x64"])
+        self.assertNotIn("linux-x86_64", cat["publishers"]["displayxr"]["signers"])
+
+    def test_validator_refuses_what_the_engine_would(self):
+        def problems(mutate):
+            cat = self.catalog([self.signer], linux_lin(self.signer["key_id"]))
+            mutate(cat)
+            return "\n".join(gen_catalog.validate_v2(cat))
+
+        def asset(cat):
+            return next(i for i in cat["items"] if i["id"] == "open-conversion-model-builder")["assets"]["linux-x86_64"]
+        # a key the publisher was not delegated
+        self.assertIn("is not one of the publisher's linux-x86_64 signers",
+                      problems(lambda c: asset(c)["signature"].update(key_id=self.signer2["key_id"])))
+        # a signer entry whose key_id is not its public key's id
+        self.assertIn("is not the id of its public key", problems(
+            lambda c: c["publishers"]["displayxr"]["signers"]["linux-x86_64"][0].update(key_id="00000000")))
+        self.assertIn("public_key must be base64", problems(
+            lambda c: c["publishers"]["displayxr"]["signers"]["linux-x86_64"][0].update(public_key="AAAA")))
+        self.assertIn("needs a signature", problems(lambda c: asset(c).pop("signature")))
+        self.assertIn("installer.kind must be deb", problems(lambda c: asset(c)["installer"].update(kind="exe")))
+        self.assertIn("installed must be", problems(lambda c: asset(c).update(installed={"kind": "manifest"})))
+        self.assertIn("uninstall must be", problems(lambda c: asset(c)["uninstall"].update(name="x; rm")))
+        self.assertIn("a Linux asset is signed with ed25519", problems(
+            lambda c: asset(c).update(signature={"kind": "authenticode", "signer": "Leia, Inc."})))
+        # The package names are tied together, the file is a .deb, the runtime's package is the runtime's.
+        self.assertIn("must be installed.package", problems(lambda c: asset(c)["uninstall"].update(name="libc6")))
+        self.assertIn("must end in .deb", problems(lambda c: asset(c).update(file="displayxr-model-builder.tar")))
+        self.assertIn("runtime's own package", problems(lambda c: (
+            asset(c)["installed"].update(package="displayxr-runtime"),
+            asset(c)["uninstall"].update(name="displayxr-runtime"))))
+        # Each platform's asset carries its own engine's signature kind.
+        self.assertIn("a linux-x86_64 asset must be signed with ed25519", problems(
+            lambda c: asset(c).update(signature={"kind": "authenticode", "signer": "Leia, Inc."})))
+
+        def win_asset(c):
+            return next(i for i in c["items"] if i["id"] == "open-conversion-model-builder")["assets"]["windows-x64"]
+        self.assertIn("a windows-x64 asset must be signed with authenticode", problems(
+            lambda c: win_asset(c).update(signature={"kind": "ed25519", "key_id": self.signer["key_id"]})))
+
+    def test_verify_assets_checks_the_detached_signature(self):
+        name = "displayxr-model-builder_1.2.0_amd64.deb"
+        (self.dir / name).write_bytes(self.deb)
+        lin = linux_lin(self.signer["key_id"], self.sha)
+        lin["size"] = len(self.deb)
+        cat = self.catalog([self.signer], lin)
+        (self.dir / (name + ".sig")).write_bytes(base64.b64encode(self.priv.sign(self.deb)) + b"\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gen_catalog.verify_linux_assets(cat, str(self.dir)), [])
+            (self.dir / (name + ".sig")).write_bytes(base64.b64encode(self.priv2.sign(self.deb)) + b"\n")
+            self.assertTrue(any("does not verify" in p for p in gen_catalog.verify_linux_assets(cat, str(self.dir))))
+            (self.dir / name).write_bytes(self.deb + b"x")
+            self.assertTrue(any("not the catalog's bytes" in p
+                                for p in gen_catalog.verify_linux_assets(cat, str(self.dir))))
+            self.assertEqual(gen_catalog.verify_linux_assets(cat, None), [])
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class SignAsset(unittest.TestCase):
+    """scripts/sign_asset.py: the reference signer writes the one-line form gen_catalog and dxr-get read."""
+
+    def test_sign_verify_round_trip(self):
+        import sign_asset
+        priv, signer = _throwaway_key(5)
+        from cryptography.hazmat.primitives import serialization
+        seed = priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                  serialization.NoEncryption())
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "k.seed").write_bytes(base64.b64encode(seed) + b"\n")
+            (t / "a.deb").write_bytes(b"package bytes")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sign_asset.main(["sign", str(t / "a.deb"), "--key-file", str(t / "k.seed")]), 0)
+            line = (t / "a.deb.sig").read_bytes()
+            self.assertEqual(len(line), 89)  # 88 base64 characters + LF, like stable.json.sig
+            self.assertTrue(line.endswith(b"\n") and line.count(b"\n") == 1)
+            self.assertEqual(gen_catalog.verify_detached(str(t / "a.deb"), line.decode(), [signer]),
+                             signer["key_id"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key", signer["public_key"],
+                                                  "--key-id", signer["key_id"]]), 0)
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key", signer["public_key"],
+                                                  "--key-id", "00000000"]), 1)
+                (t / "a.deb").write_bytes(b"package bytes!")
+                self.assertEqual(sign_asset.main(["verify", str(t / "a.deb"), "--public-key",
+                                                  signer["public_key"]]), 1)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sign_asset.main(["signer-entry", "--key-file", str(t / "k.seed")])
+            self.assertEqual(json.loads(out.getvalue()), signer)
+            self.assertEqual(gen_catalog.ed25519_signer_problems(signer), [])
+
+
+# --------------------------------------------------------------------------- probe rule
+
+PROBE_SHA = "ab" * 32
+
+
+def probe_rule(**over) -> dict:
+    """A clean `probe` rule as resolve_probe() writes it (Windows x64 + macOS)."""
+    rule = {
+        "kind": "probe", "version": "1.0.0", "timeout_s": 15, "confidence": "high",
+        "note": "the display vendor's probe found a connected display",
+        "assets": {
+            "windows-x64": {"file": "leiasr-probe-win64.exe", "size": 400000, "sha256": PROBE_SHA,
+                            "urls": ["https://example.invalid/leiasr-probe-win64.exe"],
+                            "signature": {"kind": "authenticode", "signer": "Leia, Inc."}},
+            "macos-arm64": {"file": "leiasr-probe-macos-universal.zip", "size": 400000, "sha256": PROBE_SHA,
+                            "urls": ["https://example.invalid/leiasr-probe-macos-universal.zip"],
+                            "archive": "zip", "signature": {"kind": "developer_id"}},
+        },
+    }
+    rule.update(over)
+    return rule
+
+
+class ProbeRuleValidation(unittest.TestCase):
+    def check(self, rule, allow_probe=True):
+        return gen_catalog.validate_rule(rule, allow_probe=allow_probe)
+
+    def test_a_clean_rule_is_kept_as_is_and_may_be_high(self):
+        clean, probs = self.check(probe_rule())
+        self.assertEqual(clean, probe_rule())
+        self.assertEqual(probs, [])
+        self.assertIn("probe", gen_catalog.HIGH_OK_KINDS)
+
+    def test_refused_where_a_probe_does_not_belong(self):
+        clean, probs = self.check(probe_rule(), allow_probe=False)
+        self.assertIsNone(clean)
+        self.assertIn("only the generator", probs[0])
+        # A vendor's displayxr-detect.json cannot smuggle one in.
+        m = {"schema": 1, "detect": [{"kind": "edid", "man": 1, "prod": 2, "confidence": "high"}, probe_rule()]}
+        clean, probs = gen_catalog.validate_detect_manifest(m)
+        self.assertEqual([r["kind"] for r in clean["detect"]], ["edid"])
+
+    def test_malformed_rules_are_refused(self):
+        def asset(**kw):
+            a = copy.deepcopy(probe_rule()["assets"]["windows-x64"])
+            a.update(kw)
+            return {"assets": {"windows-x64": a}}
+        bad = [
+            {"timeout_s": 0}, {"timeout_s": 61}, {"timeout_s": True}, {"timeout_s": 1.5},
+            {"version": "v1"}, {"confidence": "maybe"}, {"assets": {}}, {"assets": []},
+            {"assets": {"windows-x86": probe_rule()["assets"]["windows-x64"]}},
+            asset(urls=["http://example.invalid/p.exe"]), asset(urls=[]),
+            asset(sha256="AB" * 32), asset(sha256="ab"),
+            asset(file="../p.exe"), asset(file="dir/p.exe"), asset(file=""),
+            asset(size=0), asset(size=True), asset(size=gen_catalog.PROBE_MAX_SIZE + 1), asset(size="10"),
+            asset(signature={"kind": "ed25519", "key_id": "abcdef01"}),
+            asset(signature={"kind": "authenticode"}),
+            asset(signature={"kind": "authenticode", "signer": "Leia, Inc.", "extra": 1}),
+            asset(archive="zip"),  # only a macOS build is an archive
+            asset(unexpected=1),
+        ]
+        for over in bad:
+            with self.subTest(over=over):
+                clean, probs = self.check(probe_rule(**over))
+                self.assertIsNone(clean, probs)
+
+    def test_linux_and_macos_signatures(self):
+        sig = base64.b64encode(bytes(64)).decode()
+        lin = {"file": "leiasr-probe-linux-x86_64", "size": 10, "sha256": PROBE_SHA,
+               "urls": ["https://example.invalid/leiasr-probe-linux-x86_64"],
+               "signature": {"kind": "ed25519", "key_id": "ab667d39", "sig": sig}}
+        self.assertIsNotNone(self.check(probe_rule(assets={"linux-x86_64": lin}))[0])
+        for s in ({"kind": "ed25519", "key_id": "ab667d39"}, {"kind": "ed25519", "key_id": "AB667D39", "sig": sig},
+                  {"kind": "ed25519", "key_id": "ab667d39", "sig": base64.b64encode(bytes(32)).decode()}):
+            self.assertIsNone(self.check(probe_rule(assets={"linux-x86_64": dict(lin, signature=s)}))[0], s)
+        mac = probe_rule()["assets"]["macos-arm64"]
+        self.assertIsNotNone(self.check(probe_rule(assets={"macos-arm64": dict(
+            mac, signature={"kind": "developer_id", "team_id": "ABCDE12345"})}))[0])
+        self.assertIsNone(self.check(probe_rule(assets={"macos-arm64": dict(
+            mac, signature={"kind": "developer_id", "team_id": "nope"})}))[0])
+
+    def test_validate_v2_only_on_a_display_plugin_item(self):
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), probe=probe_rule())
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        leia = next(i for i in v2["items"] if i["id"] == "leia-sr")
+        self.assertEqual(leia["detect"][-1], probe_rule())
+        # On an app item, or in an external prerequisite's detect: refused.
+        bad = copy.deepcopy(v2)
+        next(i for i in bad["items"] if i["class"] != "display_processor").setdefault("detect", []).append(probe_rule())
+        self.assertTrue(any("probe" in p for p in gen_catalog.validate_v2(bad)))
+        self.assertIn("probe", gen_catalog.V2_RESERVED_IDS)
+
+    def test_schema1_is_untouched_and_arm64_signers_follow_the_rule(self):
+        v1 = v1_fixture()
+        before = copy.deepcopy(v1)
+        plain = gen_catalog.build_catalog_v2(v1)
+        v2 = gen_catalog.build_catalog_v2(v1, probe=probe_rule())
+        self.assertEqual(v1, before)
+        self.assertEqual(hashlib.sha256(gen_catalog.canonical_bytes(v1)).hexdigest(), V1_FIXTURE_SHA256)
+        self.assertNotIn("windows-arm64", v2["publishers"]["displayxr"]["signers"])
+        # Without a probe nothing changes: the document is the one built before the kind existed.
+        self.assertEqual(gen_catalog.canonical_bytes(gen_catalog.build_catalog_v2(v1, probe=None)),
+                         gen_catalog.canonical_bytes(plain))
+        rule = probe_rule()
+        rule["assets"]["windows-arm64"] = dict(rule["assets"]["windows-x64"], file="leiasr-probe-winarm64.exe")
+        v2 = gen_catalog.build_catalog_v2(v1, probe=rule)
+        signers = v2["publishers"]["displayxr"]["signers"]
+        self.assertEqual(signers["windows-arm64"], signers["windows-x64"])
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+
+
+class ProbeResolution(unittest.TestCase):
+    """resolve_probe(): the newest published probe-vX.Y.Z release, every asset checked."""
+
+    WIN = b"MZ fake windows probe"
+    ARM = b"MZ fake arm64 probe"
+    LIN = b"\x7fELF fake linux probe"
+    MAC = b"PK fake macos zip"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def release(self, tag="probe-v1.0.0", names=("win", "arm", "mac"), draft=False, prerelease=False,
+                sums_override=None, with_sums=True, extra=None):
+        files = {}
+        table = {"win": ("leiasr-probe-win64.exe", self.WIN), "arm": ("leiasr-probe-winarm64.exe", self.ARM),
+                 "lin": ("leiasr-probe-linux-x86_64", self.LIN), "mac": ("leiasr-probe-macos", self.MAC)}
+        for n in names:
+            files[table[n][0]] = table[n][1]
+        files.update(extra or {})
+        if with_sums:
+            sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in files.items()
+                           if not n.endswith(".sig"))
+            files["SHA256SUMS"] = (sums_override or sums).encode()
+        rel = {"tag_name": tag, "draft": draft, "prerelease": prerelease,
+               "assets": [{"name": n, "size": len(b), "id": i + 1,
+                           "browser_download_url": f"https://example.invalid/{tag}/{n}"}
+                          for i, (n, b) in enumerate(files.items())]}
+        return rel, files
+
+    def resolve(self, releases, signer="Leia, Inc.", linux_signers=None):
+        bodies = {}
+        for rel, files in releases:
+            for n, b in files.items():
+                bodies[f"https://example.invalid/{rel['tag_name']}/{n}"] = b
+        asked = []
+
+        def fake_api(path):
+            asked.append(path)
+            return [rel for rel, _ in releases]
+
+        def fake_download(url, dest):
+            Path(dest).write_bytes(bodies[url])
+            return len(bodies[url]), hashlib.sha256(bodies[url]).hexdigest()
+
+        with mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", fake_download), \
+                mock.patch.object(gen_catalog, "fetch_text_url", lambda url, limit=0: bodies[url].decode()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = gen_catalog.resolve_probe(lambda path: signer, self.dir, linux_signers=linux_signers or [])
+        return out, err.getvalue(), asked
+
+    def test_the_probe_line_is_found_past_a_page_of_plugin_releases(self):
+        rel, files = self.release()
+        plugin = [{"tag_name": f"v2.{i}.0", "assets": []} for i in range(100)]
+        bodies = {f"https://example.invalid/{rel['tag_name']}/{n}": b for n, b in files.items()}
+        asked = []
+
+        def fake_api(path):
+            asked.append(path)
+            return plugin if "&page=" not in path else [rel]
+
+        def fake_download(url, dest):
+            Path(dest).write_bytes(bodies[url])
+            return len(bodies[url]), hashlib.sha256(bodies[url]).hexdigest()
+
+        with mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", fake_download), \
+                mock.patch.object(gen_catalog, "fetch_text_url", lambda url, limit=0: bodies[url].decode()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rule = gen_catalog.resolve_probe(lambda path: "Leia, Inc.", self.dir, linux_signers=[])
+        self.assertEqual(rule["version"], "1.0.0")
+        self.assertEqual(asked[1], "/repos/DisplayXR/displayxr-leia-plugin/releases?per_page=100&page=2")
+        self.assertEqual(len(asked), 2)
+
+    def test_windows_and_macos_assets_become_a_clean_rule(self):
+        rule, err, asked = self.resolve([self.release()])
+        self.assertEqual(asked, ["/repos/DisplayXR/displayxr-leia-plugin/releases?per_page=100"])
+        self.assertEqual(rule["kind"], "probe")
+        self.assertEqual(rule["version"], "1.0.0")
+        self.assertEqual(rule["confidence"], "high")
+        self.assertEqual(sorted(rule["assets"]), ["macos-arm64", "windows-arm64", "windows-x64"])
+        w = rule["assets"]["windows-x64"]
+        self.assertEqual(w["sha256"], hashlib.sha256(self.WIN).hexdigest())
+        self.assertEqual(w["size"], len(self.WIN))
+        self.assertEqual(w["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
+        self.assertTrue(all(u.startswith("https://") for u in w["urls"]))
+        m = rule["assets"]["macos-arm64"]
+        self.assertEqual(m["signature"], {"kind": "developer_id", "team_id": gen_catalog.PROBE_MACOS_TEAM_ID})
+        self.assertEqual(m["file"], "leiasr-probe-macos")
+        self.assertNotIn("archive", m)  # published as a bare universal binary, not zipped
+        self.assertEqual(gen_catalog.validate_rule(rule, allow_probe=True), (rule, []))
+        # No Linux build in this release: said so, not fatal.
+        self.assertIn("no linux-x86_64 probe", err)
+
+    def test_a_partial_release_lists_what_it_has(self):
+        rule, err, _ = self.resolve([self.release(names=("win",))])
+        self.assertEqual(list(rule["assets"]), ["windows-x64"])
+        self.assertIn("no windows-arm64 probe", err)
+        self.assertIn("no macos-arm64 probe", err)
+
+    def test_the_newest_published_release_wins(self):
+        old = self.release(tag="probe-v1.2.0")
+        new = self.release(tag="probe-v1.10.0")
+        pre = self.release(tag="probe-v2.0.0", prerelease=True)
+        draft = self.release(tag="probe-v3.0.0", draft=True)
+        other = self.release(tag="v9.9.9")  # the SR runtime's own line
+        rule, _, _ = self.resolve([draft, pre, old, other, new])
+        self.assertEqual(rule["version"], "1.10.0")
+
+    def test_drafts_only_say_so_and_give_no_rule(self):
+        rule, err, _ = self.resolve([self.release(draft=True)])
+        self.assertIsNone(rule)
+        self.assertIn("draft", err)
+        self.assertIn("publish", err)
+        rule, err, _ = self.resolve([])
+        self.assertIsNone(rule)
+        self.assertIn("no published probe-vX.Y.Z release", err)
+
+    def test_unreadable_releases_give_no_rule(self):
+        with mock.patch.object(gen_catalog, "api_json",
+                               lambda p: (_ for _ in ()).throw(urllib.error.URLError("down"))), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(gen_catalog.resolve_probe(lambda path: "Leia, Inc.", self.dir))
+        self.assertIn("unreadable", err.getvalue())
+
+    def test_no_sums_no_rule_and_a_mismatch_drops_that_platform(self):
+        rule, err, _ = self.resolve([self.release(with_sums=False)])
+        self.assertIsNone(rule)
+        self.assertIn("SHA256SUMS", err)
+        sums = (f"{'0' * 64}  leiasr-probe-win64.exe\n"
+                f"{hashlib.sha256(self.MAC).hexdigest()}  leiasr-probe-macos\n")
+        rule, err, _ = self.resolve([self.release(names=("win", "mac"), sums_override=sums)])
+        self.assertEqual(list(rule["assets"]), ["macos-arm64"])
+        self.assertIn("does not match", err)
+
+    def test_a_windows_build_by_another_signer_is_left_out(self):
+        rule, err, _ = self.resolve([self.release(names=("win", "mac"))], signer="Someone Else")
+        self.assertEqual(list(rule["assets"]), ["macos-arm64"])
+        self.assertIn("not in", err)
+        rule, _, _ = self.resolve([self.release(names=("win",))], signer=None)
+        self.assertIsNone(rule)
+
+    def test_a_dry_run_fetches_nothing(self):
+        with mock.patch.object(gen_catalog, "api_json", lambda p: self.fail("network in a dry run")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(gen_catalog.resolve_probe(gen_catalog.VERIFIERS["none"], self.dir))
+
+    def test_linux_without_its_detached_signature_is_left_out(self):
+        rule, err, _ = self.resolve([self.release(names=("win", "lin"))])
+        self.assertEqual(list(rule["assets"]), ["windows-x64"])
+        self.assertIn("leiasr-probe-linux-x86_64.sig", err)
+
+    @unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+    def test_linux_with_a_first_party_signature_carries_it_inline(self):
+        priv, signer = _throwaway_key(5)
+        other, _ = _throwaway_key(6)
+        good = base64.b64encode(priv.sign(self.LIN)) + b"\n"
+        rule, _, _ = self.resolve(
+            [self.release(names=("lin",), extra={"leiasr-probe-linux-x86_64.sig": good})], linux_signers=[signer])
+        lin = rule["assets"]["linux-x86_64"]
+        self.assertEqual(lin["signature"], {"kind": "ed25519", "key_id": signer["key_id"], "sig": good.decode().strip()})
+        self.assertEqual(gen_catalog.validate_rule(rule, allow_probe=True)[1], [])
+        bad = base64.b64encode(other.sign(self.LIN)) + b"\n"
+        rule, err, _ = self.resolve(
+            [self.release(names=("lin",), extra={"leiasr-probe-linux-x86_64.sig": bad})], linux_signers=[signer])
+        self.assertIsNone(rule)
+        self.assertIn("does not verify", err)
+
+    def test_generate_puts_the_rule_in_schema2_only(self):
+        rule = probe_rule()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(gen_catalog, "resolve_probe", lambda verifier, download_dir: rule):
+            tmp = Path(tmp)
+            Schema1Untouched.run_generate(self, tmp / "a", tmp / "a2")
+            data = (tmp / "a" / "stable.json").read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), V1_FIXTURE_SHA256)
+            self.assertNotIn(b"probe", data)
+            v2 = json.loads((tmp / "a2" / "stable.json").read_bytes())
+            leia = next(i for i in v2["items"] if i["id"] == "leia-sr")
+            self.assertEqual(leia["detect"][-1], rule)
 
 
 if __name__ == "__main__":

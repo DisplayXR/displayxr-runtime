@@ -1169,7 +1169,7 @@ hand-over still show). The default `SOURCE` = `script` never touches the camera.
 |---|---|---|
 | `sim_input` | **Shipped and packaged** (`src/xrt/drivers/sim_input/`, plug-in DLL `DisplayXR-SimInput`; the Windows installer registers the `sim-input` row and allowlists the DLL, the `.deb` / tarball / `.pkg` ship it with `200-sim-input-input-provider.json` — ADR-054 §2 clause 3; inert until `ENABLE` = 1) | Deterministic synthetic motion controllers (circular motion, scripted button presses; `khr/simple_controller`) — hardware-free CI gate, adapted from Monado's `simulated_controller.c`. Also serves scripted 26-joint hand tracking (#825 Tier 2: curl wave over the same analytic circle, via `u_hand_simulation`) — the hardware-free test vehicle for `XR_EXT_hand_tracking`. Hands and controllers are **display-plane-relative** (`RIG_LOCAL`, §4b.4) and placed in front of the glass; `HANDS` / `PINCH` / `HAND_DISTANCE_M` shape them (below, #2191). ProbeOrder 200. **Test vehicle only — not a product path:** `probe()` declines unless `DXR_SIM_INPUT` is set (§4.6). Dev builds stage it automatically (`build_macos.sh` / `build_linux.sh`); Windows registers via `register_dev_plugin.bat input sim`. |
 | `sim_stylus` | **Shipped** (`src/xrt/drivers/sim_stylus/`, plug-in DLL `DisplayXR-SimStylus`; the Windows installer registers the `sim-stylus` row at ProbeOrder 190 and allowlists the DLL; `build_macos.sh` / `build_linux.sh` stage `190-sim-stylus-input-provider.json`; Windows dev boxes: `register_dev_plugin.bat input stylus`; inert until `ENABLE` = 1) | The reference **stylus** provider (ADR-034 *Amendment 8*, §4b.4a): one scripted pen on `/interaction_profiles/logitech/mx_ink_stylus_logitech` (`XRT_DEVICE_MX_INK_STYLUS`, every input of the profile + its haptic output), declared `XRT_DEVICE_TYPE_DOMINANT_HAND_CONTROLLER` so the builder puts it on the user's dominant hand (`HAND` = `dominant` \| `right` \| `left`; on a runtime without the `get_handedness` slot it declares RIGHT / LEFT itself), published on an `XRT_TRACKING_TYPE_RIG_LOCAL_PHYSICAL` origin. `MODE` = `draw` (the tip traces a figure-eight **on** the glass, z = 0, with a rising-and-falling pressure ramp and a short pen-up arc between strokes) \| `hover` (the same figure `HOVER_HEIGHT_M` above the glass, no pressure); `PERIOD_S` (6); `BUTTONS` (1: front / back click, front / back double tap and a middle-cluster force ramp on fixed schedules). `DOCK_MS` = n docks the pen every n ms for n ms (`docked_logitech` true, no pressure or buttons) and after `DOCK_SLEEP_MS` (1000; 0 = never) of docking the pen stops tracking and `get_presence` reports ABSENT — the hot-plug path: the hand role falls back and returns at undock. `MODE` = `mouse` (Windows; elsewhere one WARN and `draw`) makes the desktop mouse the pen: the cursor over the panel's monitor (auto-picked by EDID size + aspect, `SCREEN` overrides) maps onto the glass, the left button puts the tip on the glass with a `RAMP_MS` (300) force ramp, PageUp / PageDown step the hover height (Shift ×4, 0 – 0.15 m), right / middle = front / back cluster click (double press = double tap), Ctrl / X1 = middle force, X2 = system, Home = dock, at a fixed `TILT_DEG` (30) lean; `GATE` = `scrolllock` (default: the pen exists only while Scroll Lock is on, otherwise `get_presence` is ABSENT) \| `none`; the cursor on another monitor = untracked but PRESENT. Pinned by `tests/tests_sim_stylus_mouse.cpp`. Haptic events are counted and logged (the first as a WARN). ProbeOrder 190, ahead of `sim-input`, so with both enabled the pen takes the dominant hand and `sim-input` the other. The pure script is pinned by `tests/tests_sim_stylus_script.cpp`; CI's per-class conformance step checks the decline-without-ENABLE, the DOMINANT → RIGHT / LEFT resolution and the ABI fall-through. App side: `cube_handle_d3d11_win --stylus` (or `DXR_STYLUS=1`) binds the profile and draws the tip (coloured by pressure), the barrel and the aim ray, and buzzes on a front-button press. |
-| `net_input` | **Shipped** (`src/xrt/drivers/net_input/`, plug-in DLL `DisplayXR-NetInput`) | Loopback-TCP-fed devices — an external tracking process feeds timestamped poses + button state and receives haptic events back (wire protocol below). Opt-in: never registered by default. |
+| `net_input` | **Shipped** (`src/xrt/drivers/net_input/`, plug-in DLL `DisplayXR-NetInput`) | Loopback-TCP-fed devices — an external tracking process feeds timestamped poses + button state and receives haptic events back (wire protocol below). Opt-in: never registered by default. Settings (`displayxr-cli input options net-input`): `NAVIGATION` (bool, 0) — 1 = the provider creates ONE `XRT_DEVICE_TYPE_NAVIGATION` device fed by NAV messages (an external pose source drives the rig role, §4b) **instead of** the left / right controllers; `PORT` (int, 9427). With `NAVIGATION` unset the provider is exactly the controllers-only one it was before NAV existed. |
 | `gamepad` | **Shipped and packaged** (`src/xrt/drivers/gamepad/`, plug-in DLL `DisplayXR-Gamepad`; the Windows installer registers the `gamepad` row at ProbeOrder 150 and allowlists the DLL; `build_macos.sh` / `build_linux.sh` stage `150-gamepad-input-provider.json`; Windows dev boxes: `register_dev_plugin.bat input gamepad`) | The one controller every desk has, on the existing input-provider class (§4c): a `XRT_DEVICE_TYPE_GAMEPAD` device on `microsoft/xbox_controller` (every button, stick, trigger and the four haptic outputs; `XR_EXT_dpad_binding` works over its sticks through the runtime's generic dpad emulation), a NAVIGATION device so a present pad drives the rig (§4b: left stick = translate in the rig's yaw frame, right stick = yaw / pitch, triggers = up / down, right-stick click = recenter — the durable level-with-timestamp of §4b.3, with the pose reset to F's origin in the same publication), and — `EMULATE_CONTROLLERS` = 1, the default — an emulated left / right `khr/simple_controller` pair at fixed display-plane-relative (`RIG_LOCAL`, §4b.4) poses: shoulders / X / A = select, View / Menu = menu, vibration → the pad's motors. **Presence-gated, so registered-by-default is inert:** `probe()` claims wherever the platform has a pad reader (on Windows XInput + HID: an XInput pad is read through XInput, and while none is connected a Sony DualSense / DualSense Edge / DualShock 4 — plain HID game controllers with no XInput node — is read over HID, USB or Bluetooth; GameController.framework on macOS with `shouldMonitorBackgroundEvents` so it is focus-independent too) and declines where it has none (desktop Linux — an evdev backend is the follow-up); `get_presence` follows the hub's hot-plug poll (250 Hz attached, 2 Hz detached) under the "last-used input wins" rule of §4c — touching a pad mid-session takes the gamepad, rig and hand roles at the arbiter's next presence poll; leaving it idle for `IDLE_TIMEOUT_S` (or unplugging it) hands them all back. Settings (ADR-054 decision 7, `displayxr-cli input options gamepad`): `DEADZONE` (radial, 0.15), `NAV_SPEED` (m/s, 1.0), `NAV_TURN_SPEED` (deg/s, 90), `NAV` (1), `EMULATE_CONTROLLERS` (1), `INVERT_LOOK_Y` (0), `IDLE_TIMEOUT_S` (20; the "last-used input wins" window of §4c — `0` = connected-only). The whole mapping policy is one table (`gamepad_map.c`, pinned by `tests/tests_gamepad_map.cpp`), so a per-title bindings mechanism (#1381) replaces the table, not the devices. |
 | `touch_input` | **Shipped on Android** (`src/xrt/drivers/touch_input/`; `libdxri100_touch_input.so` in the runtime APK, `DisplayXR-TouchInput` on desktop builds where it is a dev-only artefact — not staged, not registered, `probe()` declines unless `ENABLE` = 1 because nothing feeds pointer events there) | The first Android input provider (#132, §5.2): touch gestures → a `NAVIGATION` device (the rig role of §4b) + an emulated `khr/simple_controller` (`ANY_HAND`, aim ray under the finger, SELECT on tap / hold). ProbeOrder 100. Presence is unconditional — the touch screen is the hardware. Settings (§3): `ENABLE` (Android default 1, `0` withdraws it), `CONTROLLER` (default 1; `0` = navigation only), `SENSITIVITY` (orbit-rate multiplier, default 1.0). |
 | `ultraleap` | **Shipped, SDK-gated** (`src/xrt/drivers/ultraleap/`, plug-in DLL `DisplayXR-Ultraleap`; builds only where the Ultraleap Gemini SDK / LeapC is found — `LEAPSDK_DIR`) | Hand-as-motion-controller provider (#825 Tier 1, adapted from Monado's removed `ultraleap_v5`): palm pose → grip/aim, pinch → select, grab → menu; 26-joint sets filled for the Tier-2 `XR_EXT_hand_tracking` wiring. Hands, joints and controllers are **display-plane-relative** (`RIG_LOCAL`, §4b.4), placed by a **relative** mapping in display heights by default (`MAPPING` / `ANCHOR_*_H` / `GAIN_H_PER_M`, or `physical` + `MOUNT_*_M`; below). On Windows the SDK's `LeapC.dll` is staged **next to the plug-in** (#933) — the loader's `LOAD_WITH_ALTERED_SEARCH_PATH` then resolves it app-locally instead of from the system PATH, where the LeiaSR Platform ships its own shadowing copy. Opt-in: never registered by default. |
@@ -1372,6 +1372,54 @@ Normative definition: `src/xrt/drivers/net_input/net_input_proto.h`
 - **HAPTIC** (provider → feeder, 24 bytes): `type=2`, hand, amplitude,
   frequency (0 = unspecified), duration_ns — emitted whenever the
   runtime applies haptic feedback to the device.
+- **NAV** (feeder → provider, 72 bytes; additive in v1): `type=3`,
+  `valid` (bit0 position valid, bit1 orientation valid), feeder monotonic
+  `timestamp_ns` (0 = stamp on receipt; same clock mapping as STATE),
+  position[3], orientation quat[4] (x,y,z,w), linear + angular
+  velocity[3], `u32 recenter_counter`. It is N(t) of §4b.3: the
+  **absolute** rig pose in the feeder's navigation frame F (right-handed,
+  +Y up, −Z forward, metres, gravity-aligned; F's origin is the feeder's
+  and is never interpreted). A rotation-only source (an IMU with no
+  position) sends position (0,0,0) **with** the position bit set: the rig
+  stays at F's origin and turns. Used only when the provider's
+  `NAVIGATION` setting is 1; otherwise parsed and ignored, so a feeder may
+  always send it.
+  - **Validity, not presence (§4b.2).** Presence stays "a feeder is
+    connected". A NAV with either valid bit clear, or no NAV for
+    **500 ms** (`NET_INPUT_NAV_TIMEOUT_NS`), clears the pose's VALID bits
+    and the rig holds; the next valid NAV re-aligns it where it stands.
+    A disconnect is ABSENT, which hands the rig back to the fly camera.
+  - **Recenter.** Any change of `recenter_counter` from the previous NAV of
+    the same connection is one recenter; the first NAV of a connection only
+    sets the baseline, and the counter wraps freely. The provider turns it
+    into the durable `NAVIGATION_RECENTER` level of §4b.3 — `true`, its
+    timestamp the message's sample time (strictly increasing, never
+    cleared) — published under the same lock as the pose of that same
+    message, which is the post-reset pose.
+  - **Prediction.** As STATE: poses go through `m_relation_history`,
+    predicted at the requested timestamp with at most 50 ms of
+    extrapolation.
+  - **Which sessions it moves.** The navigation pose reaches an app only
+    through the head pose (§4b.5), so today it moves only runtime-window
+    (`_hosted`) sessions that do not chain their own `XR_DXR_view_rig`
+    descriptor. A chained rig pose replaces the head pose, and app-window
+    sessions (`_handle`, `_texture`) do not read the head pose for their
+    view plane (§4b.4).
+  - **No controllers alongside (v1).** §4b.4 requires a navigating
+    provider's controllers to be display-plane-relative (`RIG_LOCAL`),
+    while STATE poses are stage-anchored (`XRT_TRACKING_TYPE_OTHER`). So
+    `NAVIGATION` = 1 publishes the navigation device only and STATE
+    messages are ignored; a nav-only feeder then leaves the hand roles to
+    the next provider (qwerty) instead of holding them with two idle
+    controllers. Display-plane-relative STATE poses behind a separate
+    opt-in are the follow-up if a feeder needs both.
+- **Why NAV is in v1, not a v2.** Both sides send their hello at once, so
+  the provider cannot answer an old feeder with an old version, and the
+  reference feeder rejects any provider version but its own. Keeping
+  version 1 keeps every existing feeder working against a NAV-capable
+  provider. The other pairing — a NAV feeder against a provider that
+  predates NAV — fails loudly: the old provider drops the connection on
+  the unknown type 3 (`net_input: unexpected message type 3`).
 - **Clock mapping:** non-zero feeder timestamps are translated into the
   provider's monotonic domain with a latency-floor offset estimate
   (running minimum with slow drift decay) and pushed into
@@ -1381,6 +1429,13 @@ Normative definition: `src/xrt/drivers/net_input/net_input_proto.h`
   [seconds]` fires vibrations on the hand-role devices while
   `scripts/net_input_feeder.py --assert-haptic` streams poses in and
   asserts the haptic events arrive back.
+- **Rig from the reference feeder:** with `NAVIGATION` = 1,
+  `scripts/net_input_feeder.py --nav` sends a rotation-only yaw sweep
+  (`--nav-yaw-amplitude`, `--nav-period`; `--nav-yaw-fixed <deg>` holds
+  one angle) and `--nav-recenter-every <s>` bumps the recenter counter.
+  Pinned by `tests/tests_net_input_nav.cpp` (NAV served; timeout and
+  cleared bits drop validity, not presence; recenter level; no navigation
+  device with the setting unset).
 
 ## 6. Diagnostics
 

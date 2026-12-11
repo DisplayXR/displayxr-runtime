@@ -34,6 +34,16 @@ u_status_source_str(enum xrt_status_source s)
 }
 
 const char *
+u_status_desktop_source_str(uint32_t source)
+{
+	switch (source) {
+	case XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM: return "window_system";
+	case XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR: return "compositor";
+	default: return "unknown";
+	}
+}
+
+const char *
 u_status_tracking_str(enum xrt_status_tracking t)
 {
 	switch (t) {
@@ -190,6 +200,118 @@ const char *
 u_status_apply_str(enum xrt_status_apply a)
 {
 	return a == XRT_STATUS_APPLY_NEXT_SESSION ? "next-session" : "live";
+}
+
+const char *
+u_status_mode_3d_source_str(uint32_t source)
+{
+	switch (source) {
+	case XRT_STATUS_MODE_3D_SOURCE_DRIVER_DEFAULT: return "driver_default";
+	case XRT_STATUS_MODE_3D_SOURCE_USER: return "user";
+	case XRT_STATUS_MODE_3D_SOURCE_MACHINE: return "machine";
+	case XRT_STATUS_MODE_3D_SOURCE_RUNTIME_DEFAULT:
+	default: return "runtime_default";
+	}
+}
+
+const char *
+u_status_mode_3d_applies_str(uint32_t applies)
+{
+	switch (applies) {
+	case XRT_STATUS_MODE_3D_APPLIES_RESTART_APP: return "restart_app";
+	case XRT_STATUS_MODE_3D_APPLIES_NOT_SUPPORTED: return "not_supported";
+	case XRT_STATUS_MODE_3D_APPLIES_NOW:
+	default: return "now";
+	}
+}
+
+void
+u_status_mode_3d_mark_active(struct xrt_status_mode_3d *m3)
+{
+	if (m3 == NULL || !m3->valid) {
+		return;
+	}
+	for (uint32_t i = 0; i < m3->choice_count && i < XRT_STATUS_MAX_MODE_3D_CHOICES; i++) {
+		struct xrt_status_mode_3d_choice *c = &m3->choices[i];
+		if (m3->active[0] != '\0' && strcmp(c->name, m3->active) == 0) {
+			c->applies = XRT_STATUS_MODE_3D_APPLIES_NOW;
+			c->reason[0] = '\0';
+		} else if (c->applies == XRT_STATUS_MODE_3D_APPLIES_NOW && c->views > 2 && c->reason[0] == '\0') {
+			(void)snprintf(c->reason, sizeof(c->reason), "%u views: stereo apps show 2D", c->views);
+		}
+	}
+}
+
+bool
+u_status_mode_3d_driver_differs(const struct xrt_status_screen *sc)
+{
+	if (sc == NULL || !sc->roles.runtime_default || !sc->mode_3d.valid) {
+		return false;
+	}
+	const char *table = sc->mode_3d.driver;
+	const char *weaver = sc->claim.plugin_id;
+	return table[0] != '\0' && weaver[0] != '\0' && strcmp(table, weaver) != 0;
+}
+
+bool
+u_status_mode_3d_note_driver(struct xrt_status_screen *sc)
+{
+	if (!u_status_mode_3d_driver_differs(sc)) {
+		return false;
+	}
+	struct xrt_status_mode_3d *m3 = &sc->mode_3d;
+	(void)snprintf(m3->reason, sizeof(m3->reason),
+	               "its 3D modes are those of the head display driver '%.31s'; '%.31s' only weaves it", m3->driver,
+	               sc->claim.plugin_id);
+	return true;
+}
+
+cJSON *
+u_status_mode_3d_to_cjson(const struct xrt_status_mode_3d *m3)
+{
+	if (m3 == NULL || (!m3->valid && m3->setting[0] == '\0')) {
+		return cJSON_CreateNull();
+	}
+	cJSON *mo = cJSON_CreateObject();
+	if (m3->valid && m3->active[0] != '\0') {
+		cJSON_AddStringToObject(mo, "active", m3->active);
+	} else {
+		cJSON_AddNullToObject(mo, "active");
+	}
+	if (m3->setting[0] != '\0') {
+		cJSON_AddStringToObject(mo, "setting", m3->setting);
+	} else {
+		cJSON_AddNullToObject(mo, "setting");
+	}
+	cJSON_AddStringToObject(mo, "source", u_status_mode_3d_source_str(m3->source));
+	if (m3->reason[0] != '\0') {
+		cJSON_AddStringToObject(mo, "reason", m3->reason);
+	} else {
+		cJSON_AddNullToObject(mo, "reason");
+	}
+	if (m3->driver[0] != '\0') {
+		cJSON_AddStringToObject(mo, "driver", m3->driver);
+	} else {
+		cJSON_AddNullToObject(mo, "driver");
+	}
+	cJSON *ch = cJSON_AddArrayToObject(mo, "choices");
+	for (uint32_t i = 0; m3->valid && i < m3->choice_count && i < XRT_STATUS_MAX_MODE_3D_CHOICES; i++) {
+		const struct xrt_status_mode_3d_choice *c = &m3->choices[i];
+		cJSON *co = cJSON_CreateObject();
+		cJSON_AddStringToObject(co, "name", c->name);
+		cJSON_AddStringToObject(co, "label", c->label);
+		cJSON_AddNumberToObject(co, "views", (double)c->views);
+		cJSON_AddBoolToObject(co, "tracked", c->tracked);
+		cJSON_AddBoolToObject(co, "passthrough", c->passthrough);
+		cJSON_AddStringToObject(co, "applies", u_status_mode_3d_applies_str(c->applies));
+		if (c->reason[0] != '\0') {
+			cJSON_AddStringToObject(co, "reason", c->reason);
+		} else {
+			cJSON_AddNullToObject(co, "reason");
+		}
+		cJSON_AddItemToArray(ch, co);
+	}
+	return mo;
 }
 
 const char *
@@ -381,20 +503,33 @@ conv_warnings_derive(struct xrt_status_snapshot *snap)
 	}
 
 	// CONV_RESEARCH_MODEL_ENABLED — a selected row whose model is not cleared for
-	// commercial use (only reachable with AllowResearchOnly on; the grandfathered
-	// dp-lift adapter is exempt and never warns).
+	// commercial use. A RESEARCH_ONLY model always warns. An UNKNOWN licence
+	// warns only when AllowResearchOnly is actually on: without it the gate
+	// treats UNKNOWN as research-only and drops it, so a "selected" UNKNOWN
+	// row with the setting off is a row nothing settled yet (a headless
+	// describe with no model loaded), not a research model in use. The text
+	// names the setting only when the row says it is on. The grandfathered
+	// dp-lift adapter (and a user-installed model) is exempt and never warns.
 	for (uint32_t i = 0; i < nt; i++) {
 		const struct xrt_status_conv_task *t = &snap->conv_tasks[i];
-		if (!t->selected ||
-		    (t->licence_class != XRT_CONV_LICENCE_RESEARCH_ONLY && t->licence_class != XRT_CONV_LICENCE_UNKNOWN)) {
+		if (!t->selected) {
 			continue;
 		}
-		if (t->provider < snap->conv_provider_count && t->provider < XRT_STATUS_MAX_CONV_PROVIDERS &&
-		    snap->conv_providers[t->provider].licence_exempt) {
+		const bool have_provider =
+		    t->provider < snap->conv_provider_count && t->provider < XRT_STATUS_MAX_CONV_PROVIDERS;
+		const struct xrt_status_conv_provider *p = have_provider ? &snap->conv_providers[t->provider] : NULL;
+		if (p != NULL && p->licence_exempt) {
 			continue;
 		}
-		(void)snprintf(text, sizeof(text), "%s is served by a research-only model (%s): AllowResearchOnly is on.",
-		               t->task_name, conv_task_provider_id(snap, t));
+		const bool opt_in = p != NULL && p->research_opt_in;
+		const bool research = t->licence_class == XRT_CONV_LICENCE_RESEARCH_ONLY;
+		const bool unknown = t->licence_class == XRT_CONV_LICENCE_UNKNOWN;
+		if (!research && !(unknown && opt_in)) {
+			continue;
+		}
+		(void)snprintf(text, sizeof(text), "%s is served by a %s model (%s)%s", t->task_name,
+		               research ? "research-only" : "licence-undeclared", conv_task_provider_id(snap, t),
+		               opt_in ? ": AllowResearchOnly is on." : ".");
 		(void)u_status_warning_push(snap->warnings, &snap->warning_count, XRT_STATUS_MAX_WARNINGS,
 		                            U_STATUS_W_CONV_RESEARCH_MODEL_ENABLED, XRT_STATUS_LEVEL_WARN, text);
 		break;
@@ -598,6 +733,22 @@ u_status_warnings_derive(struct xrt_status_snapshot *snap)
 			screen_warn(s, U_STATUS_W_CLAIM_FORCED, XRT_STATUS_LEVEL_INFO, text);
 		}
 
+		// DESKTOP_ORIGIN_UNKNOWN / DESKTOP_FROM_COMPOSITOR — the 2026-11-30
+		// trap: a service whose environment lost DISPLAY / WAYLAND_DISPLAY has
+		// no X11 desktop to place the panel on. Unresolved, the origin is a
+		// plug-in's (0, 0) and every window weaves at the wrong offset; read
+		// from the compositor it is right, but the environment wants fixing.
+		// Kept under XRT_STATUS_TEXT_MAX (128).
+		if (claimed && s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_UNKNOWN) {
+			screen_warn(s, U_STATUS_W_DESKTOP_ORIGIN_UNKNOWN, XRT_STATUS_LEVEL_CRITICAL,
+			            "Desktop position unknown (no DISPLAY?): systemctl --user import-environment "
+			            "DISPLAY WAYLAND_DISPLAY, then restart the service.");
+		} else if (claimed && s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR) {
+			screen_warn(s, U_STATUS_W_DESKTOP_FROM_COMPOSITOR, XRT_STATUS_LEVEL_WARN,
+			            "Position from Mutter (no X11 display in the env): systemctl --user "
+			            "import-environment DISPLAY WAYLAND_DISPLAY, then restart.");
+		}
+
 		// NO_PHYSICAL_SIZE — the 0 m trap, for a screen a DP can be made for.
 		if (claimed && s->physical.source == XRT_STATUS_MM_SOURCE_NONE &&
 		    !(s->layout.width_m > 0.0f && s->layout.height_m > 0.0f)) {
@@ -667,10 +818,18 @@ u_status_warnings_derive(struct xrt_status_snapshot *snap)
 
 	// System level.
 	if (snap->source == XRT_STATUS_SOURCE_HEADLESS) {
+		char text[XRT_STATUS_TEXT_MAX];
+		if (snap->source_detail[0] != '\0') {
+			// Why, first: the rest of the sentence is the same every time.
+			(void)snprintf(text, sizeof(text), "No service reached (%s): live rows are absent.",
+			               snap->source_detail);
+		} else {
+			(void)snprintf(text, sizeof(text), "%s",
+			               "No service reached: this is what a process starting now would get; live rows "
+			               "are absent.");
+		}
 		(void)u_status_warning_push(snap->warnings, &snap->warning_count, XRT_STATUS_MAX_WARNINGS,
-		                            U_STATUS_W_SERVICE_HEADLESS, XRT_STATUS_LEVEL_INFO,
-		                            "No service reached: this is what a process starting now would get; live "
-		                            "rows are absent.");
+		                            U_STATUS_W_SERVICE_HEADLESS, XRT_STATUS_LEVEL_INFO, text);
 	}
 	// The active plug-in not READY and claiming no screen has nowhere else to show.
 	for (uint32_t i = 0; i < snap->plugin_count && i < XRT_STATUS_MAX_PLUGINS; i++) {
@@ -727,6 +886,7 @@ u_status_snapshot_get_head(const struct xrt_status_snapshot *snap, struct xrt_st
 	                               : XRT_STATUS_MAX_CONV_PROVIDERS;
 	out->conv_task_count =
 	    snap->conv_task_count < XRT_STATUS_MAX_CONV_TASKS ? snap->conv_task_count : XRT_STATUS_MAX_CONV_TASKS;
+	out->service = snap->service;
 }
 
 void
@@ -757,6 +917,9 @@ u_status_snapshot_set_head(struct xrt_status_snapshot *snap, const struct xrt_st
 	                                : XRT_STATUS_MAX_CONV_PROVIDERS;
 	snap->conv_task_count =
 	    head->conv_task_count < XRT_STATUS_MAX_CONV_TASKS ? head->conv_task_count : XRT_STATUS_MAX_CONV_TASKS;
+	snap->service = head->service;
+	snap->service.git_tag[sizeof(snap->service.git_tag) - 1] = '\0'; // the wire is untrusted
+	snap->service.log_path[sizeof(snap->service.log_path) - 1] = '\0';
 }
 
 bool
@@ -1004,6 +1167,7 @@ screen_to_cjson(const struct xrt_status_screen *s)
 	cJSON_AddNumberToObject(desk, "width", (double)s->desktop.width);
 	cJSON_AddNumberToObject(desk, "height", (double)s->desktop.height);
 	cJSON_AddNumberToObject(desk, "scale", (double)s->desktop.scale);
+	cJSON_AddStringToObject(desk, "source", u_status_desktop_source_str(s->desktop.source));
 
 	cJSON *nat = cJSON_AddObjectToObject(o, "native");
 	cJSON_AddNumberToObject(nat, "width", (double)s->native.width);
@@ -1089,6 +1253,34 @@ screen_to_cjson(const struct xrt_status_screen *s)
 		cJSON_AddNullToObject(et, "viewer_host");
 	}
 
+	// ADR-066 Part B: the per-screen viewer-tracking setting (off / 3d / always), its
+	// effect per slot and for the current mode, and whether it is offered here.
+	const struct xrt_status_viewer_tracking *vt = &s->eye_tracking.viewer_tracking;
+	if (vt->evaluated) {
+		cJSON *v = cJSON_AddObjectToObject(o, "viewer_tracking");
+		cJSON_AddStringToObject(v, "setting", vt->setting);
+		cJSON_AddStringToObject(v, "setting_source", vt->setting_source);
+		cJSON_AddStringToObject(v, "effective", vt->effective);
+		cJSON *modes = cJSON_AddObjectToObject(v, "tracked");
+		cJSON_AddBoolToObject(modes, "2d", vt->tracked_2d);
+		cJSON_AddBoolToObject(modes, "3d", vt->tracked_3d);
+		// The state in the CURRENT mode: needs the screen's mode (a service with a session on it).
+		if (s->mode.valid) {
+			cJSON_AddStringToObject(v, "current_mode", s->mode.is_3d ? "3d" : "2d");
+			cJSON_AddBoolToObject(v, "active", s->mode.is_3d ? vt->tracked_3d : vt->tracked_2d);
+		} else {
+			cJSON_AddNullToObject(v, "current_mode");
+			cJSON_AddNullToObject(v, "active");
+		}
+		add_str_or_null(v, "provider", vt->provider);
+		cJSON_AddBoolToObject(v, "available", vt->available);
+		// Unavailable: why (the dashboard greys the selector out with it). Available: what it tracks from.
+		add_str_or_null(v, "reason", vt->available ? "" : vt->reason);
+		add_str_or_null(v, "detail", vt->available ? vt->reason : "");
+	} else {
+		cJSON_AddNullToObject(o, "viewer_tracking");
+	}
+
 	if (s->mode.valid) {
 		cJSON *mode = cJSON_AddObjectToObject(o, "mode");
 		cJSON_AddNumberToObject(mode, "index", (double)s->mode.index);
@@ -1098,6 +1290,9 @@ screen_to_cjson(const struct xrt_status_screen *s)
 	} else {
 		cJSON_AddNullToObject(o, "mode");
 	}
+
+	// ADR-066 C1: the screen's "3D mode" (null when nothing is known about it).
+	cJSON_AddItemToObject(o, "mode_3d", u_status_mode_3d_to_cjson(&s->mode_3d));
 
 	cJSON *dps = cJSON_AddArrayToObject(o, "dps");
 	for (uint32_t i = 0; i < s->dp_count && i < XRT_STATUS_MAX_SCREEN_DPS; i++) {
@@ -1129,6 +1324,78 @@ screen_to_cjson(const struct xrt_status_screen *s)
 
 	add_warnings(o, s->warnings, s->warning_count);
 	return o;
+}
+
+cJSON *
+u_status_failure_to_cjson(const struct xrt_status_failure *f)
+{
+	cJSON *o = cJSON_CreateObject();
+	if (o == NULL || f == NULL) {
+		return o;
+	}
+	char iso[32];
+	u_status_unix_time_str(f->time_unix_ms / 1000, true, iso, sizeof(iso));
+	cJSON_AddNumberToObject(o, "time_unix_ms", (double)f->time_unix_ms);
+	add_str_or_null(o, "time", iso);
+	cJSON_AddNumberToObject(o, "pid", (double)f->pid);
+	cJSON_AddNumberToObject(o, "client_id", (double)f->client_id);
+	add_str_or_null(o, "exe", f->exe);
+	add_str_or_null(o, "stage", f->stage);
+	add_str_or_null(o, "code", f->code);
+	cJSON_AddNumberToObject(o, "result", (double)f->result);
+	add_str_or_null(o, "text", f->text);
+	cJSON_AddNumberToObject(o, "repeat", (double)f->repeat);
+	return o;
+}
+
+//! Copy a JSON string member into a fixed buffer ("" when absent / not a string).
+static void
+failure_str(const cJSON *o, const char *key, char *dst, size_t cap)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+	(void)snprintf(dst, cap, "%s", cJSON_IsString(v) && v->valuestring != NULL ? v->valuestring : "");
+}
+
+static double
+failure_num(const cJSON *o, const char *key)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+	return cJSON_IsNumber(v) ? v->valuedouble : 0.0;
+}
+
+bool
+u_status_failure_from_cjson(const cJSON *o, struct xrt_status_failure *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (!cJSON_IsObject(o)) {
+		return false;
+	}
+	out->time_unix_ms = (int64_t)failure_num(o, "time_unix_ms");
+	out->pid = (int64_t)failure_num(o, "pid");
+	const double id = failure_num(o, "client_id");
+	out->client_id = id > 0 && id < 4294967296.0 ? (uint32_t)id : 0u;
+	const double rep = failure_num(o, "repeat");
+	out->repeat = rep > 0 && rep < 4294967296.0 ? (uint32_t)rep : 0u;
+	const double res = failure_num(o, "result");
+	out->result = res >= -2147483648.0 && res <= 2147483647.0 ? (int32_t)res : 0;
+	failure_str(o, "exe", out->exe, sizeof(out->exe));
+	failure_str(o, "stage", out->stage, sizeof(out->stage));
+	failure_str(o, "code", out->code, sizeof(out->code));
+	failure_str(o, "text", out->text, sizeof(out->text));
+	// A row needs a time and a stage or code; anything else is not one of ours.
+	return out->time_unix_ms > 0 && (out->stage[0] != '\0' || out->code[0] != '\0');
+}
+
+static void
+add_failures(cJSON *root, const char *key, const struct xrt_status_failure *rows, uint32_t count, uint32_t cap)
+{
+	cJSON *a = cJSON_AddArrayToObject(root, key);
+	for (uint32_t i = 0; i < count && i < cap; i++) {
+		cJSON_AddItemToArray(a, u_status_failure_to_cjson(&rows[i]));
+	}
 }
 
 static cJSON *
@@ -1200,6 +1467,12 @@ client_to_cjson(const struct xrt_status_client *c)
 		add_str_or_null(vi, "occluder", c->visibility.occluder);
 	} else {
 		cJSON_AddNullToObject(o, "visibility");
+	}
+	// The client's last refused / failed operation (keys only added; the schema stays 1).
+	if (c->last_error.time_unix_ms > 0) {
+		cJSON_AddItemToObject(o, "last_error", u_status_failure_to_cjson(&c->last_error));
+	} else {
+		cJSON_AddNullToObject(o, "last_error");
 	}
 	return o;
 }
@@ -1399,6 +1672,53 @@ u_status_dp_preference_format(const struct xrt_status_dp_preference *pref, char 
 	return true;
 }
 
+void
+u_status_service_add_cjson(cJSON *root, const struct xrt_status_snapshot *snap)
+{
+	const struct xrt_status_service *sv = &snap->service;
+	const bool known = sv->pid != 0 || sv->start_unix_s != 0 || sv->git_tag[0] != '\0' || sv->log_path[0] != '\0';
+	if (!known) {
+		cJSON_AddNullToObject(root, "service");
+	} else {
+		cJSON *o = cJSON_AddObjectToObject(root, "service");
+		if (sv->pid != 0) {
+			cJSON_AddNumberToObject(o, "pid", (double)sv->pid);
+		} else {
+			cJSON_AddNullToObject(o, "pid");
+		}
+		if (sv->start_unix_s > 0) {
+			char iso[32];
+			u_status_unix_time_str(sv->start_unix_s, true, iso, sizeof(iso));
+			cJSON_AddNumberToObject(o, "start_unix", (double)sv->start_unix_s);
+			add_str_or_null(o, "start", iso);
+		} else {
+			cJSON_AddNullToObject(o, "start_unix");
+			cJSON_AddNullToObject(o, "start");
+		}
+		add_str_or_null(o, "git_tag", sv->git_tag);
+		add_str_or_null(o, "log_path", sv->log_path);
+	}
+
+	const struct xrt_status_reporter *rp = &snap->reporter;
+	cJSON *r = cJSON_AddObjectToObject(root, "reporter");
+	add_str_or_null(r, "git_tag", rp->git_tag);
+	if (rp->pid != 0) {
+		cJSON_AddNumberToObject(r, "pid", (double)rp->pid);
+	} else {
+		cJSON_AddNullToObject(r, "pid");
+	}
+	// The service's tag: its own block, else (from the service) the runtime block it filled.
+	const char *svc_tag = sv->git_tag;
+	if (svc_tag[0] == '\0' && snap->source == XRT_STATUS_SOURCE_SERVICE) {
+		svc_tag = snap->runtime.git_tag;
+	}
+	if (rp->git_tag[0] == '\0' || svc_tag[0] == '\0') {
+		cJSON_AddNullToObject(r, "matches_service");
+	} else {
+		cJSON_AddBoolToObject(r, "matches_service", strcmp(rp->git_tag, svc_tag) == 0);
+	}
+}
+
 cJSON *
 u_status_snapshot_to_cjson(const struct xrt_status_snapshot *snap)
 {
@@ -1484,6 +1804,18 @@ u_status_snapshot_to_cjson(const struct xrt_status_snapshot *snap)
 	                                                                                   : XRT_STATUS_MAX_CLIENTS);
 	// The global display-driver preference (keys only added; the schema stays 1).
 	u_status_dp_preference_add_cjson(root, &snap->dp_preference);
+	// Why headless (null from the service), the service process and the process
+	// that rendered this (keys only added; the schema stays 1).
+	add_str_or_null(root, "source_reason", snap->source_reason);
+	add_str_or_null(root, "source_detail", snap->source_detail);
+	u_status_service_add_cjson(root, snap);
+	// The service's failure ring + the clients' pre-connect log tail, newest
+	// first (keys only added; the schema stays 1).
+	add_failures(root, "recent_failures", snap->recent_failures, snap->recent_failure_count,
+	             XRT_STATUS_MAX_RECENT_FAILURES);
+	cJSON *cf = cJSON_AddObjectToObject(root, "client_failures");
+	add_str_or_null(cf, "path", snap->client_failures_path);
+	add_failures(cf, "entries", snap->client_failures, snap->client_failure_count, XRT_STATUS_MAX_CLIENT_FAILURES);
 	return root;
 }
 
@@ -1615,6 +1947,9 @@ format_screen(struct text_buf *t, const struct xrt_status_screen *s)
 		(void)snprintf(desk, sizeof(desk), "%ux%u @%d,%d", s->desktop.width, s->desktop.height, s->desktop.left,
 		               s->desktop.top);
 	}
+	if (s->desktop.source == XRT_STATUS_DESKTOP_SOURCE_UNKNOWN) {
+		(void)snprintf(desk, sizeof(desk), "%ux%u @unknown", s->desktop.width, s->desktop.height);
+	}
 	char mode[32];
 	if (s->native.refresh_mhz > 0) {
 		(void)snprintf(mode, sizeof(mode), "%ux%u@%u", s->desktop.width, s->desktop.height,
@@ -1701,6 +2036,22 @@ format_screen(struct text_buf *t, const struct xrt_status_screen *s)
 	}
 }
 
+//! One failure line: `<prefix><time> <stage> <code>: <text> (xN) [exe pid]`.
+static void
+format_failure(struct text_buf *t, const char *prefix, const struct xrt_status_failure *f, bool who)
+{
+	char iso[32];
+	u_status_unix_time_str(f->time_unix_ms / 1000, true, iso, sizeof(iso));
+	tb_printf(t, "%s%s %s %s%s%s", prefix, iso, f->stage, f->code, f->text[0] != '\0' ? ": " : "", f->text);
+	if (f->repeat > 0) {
+		tb_printf(t, " (x%u)", f->repeat + 1);
+	}
+	if (who) {
+		tb_printf(t, "  [%s pid %lld]", f->exe[0] != '\0' ? f->exe : "?", (long long)f->pid);
+	}
+	tb_printf(t, "\n");
+}
+
 static void
 format_client(struct text_buf *t, const struct xrt_status_snapshot *snap, const struct xrt_status_client *c)
 {
@@ -1742,6 +2093,9 @@ format_client(struct text_buf *t, const struct xrt_status_snapshot *snap, const 
 		          : c->visibility.hidden          ? " - lens 2D"
 		                                          : "");
 	}
+	if (c->last_error.time_unix_ms > 0) {
+		format_failure(t, "    last error: ", &c->last_error, false);
+	}
 }
 
 size_t
@@ -1758,6 +2112,9 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 	// Header.
 	tb_printf(&t, "DisplayXR %s (%s)  ·  source: %s", snap->runtime.version, snap->runtime.git_tag,
 	          u_status_source_str(snap->source));
+	if (snap->source == XRT_STATUS_SOURCE_HEADLESS && snap->source_reason[0] != '\0') {
+		tb_printf(&t, " (%s)", snap->source_reason);
+	}
 	if (snap->source == XRT_STATUS_SOURCE_SERVICE) {
 		tb_printf(&t, " (gen %llu/%llu/%llu)", (unsigned long long)snap->generation.topology,
 		          (unsigned long long)snap->generation.status, (unsigned long long)snap->generation.conversion);
@@ -1775,6 +2132,32 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 		tb_printf(&t, "%s%s %s", i > 0 ? ", " : "", p->id, state);
 	}
 	tb_printf(&t, "\n");
+	// The service process, when one answered (or the version gate named it).
+	if (snap->service.pid != 0 || snap->service.git_tag[0] != '\0') {
+		const char *sep = "SERVICE  ";
+		if (snap->service.pid != 0) {
+			tb_printf(&t, "%spid %lld", sep, (long long)snap->service.pid);
+			sep = "  ·  ";
+		}
+		if (snap->service.start_unix_s > 0) {
+			char iso[32];
+			u_status_unix_time_str(snap->service.start_unix_s, true, iso, sizeof(iso));
+			tb_printf(&t, "%ssince %s", sep, iso);
+			sep = "  ·  ";
+		}
+		if (snap->service.git_tag[0] != '\0') {
+			tb_printf(&t, "%s%s", sep, snap->service.git_tag);
+			sep = "  ·  ";
+			if (snap->reporter.git_tag[0] != '\0' &&
+			    strcmp(snap->reporter.git_tag, snap->service.git_tag) != 0) {
+				tb_printf(&t, " (this CLI: %s)", snap->reporter.git_tag);
+			}
+		}
+		if (snap->service.log_path[0] != '\0') {
+			tb_printf(&t, "%slog %s", sep, snap->service.log_path);
+		}
+		tb_printf(&t, "\n");
+	}
 	// ADR-045 Amendment 2026-11-22: one line per plug-in with an update notice.
 	for (uint32_t i = 0; i < snap->plugin_count && i < XRT_STATUS_MAX_PLUGINS; i++) {
 		char line[512];
@@ -1853,6 +2236,27 @@ u_status_snapshot_format_text(const struct xrt_status_snapshot *snap, char *buf,
 			tb_printf(&t, "  streams %u jobs %u", c->streams, c->jobs_queued);
 		}
 		tb_printf(&t, "\n");
+	}
+
+	// The service's failure ring and the clients' pre-connect log (newest first; a few lines each).
+	const uint32_t nrf = snap->recent_failure_count < XRT_STATUS_MAX_RECENT_FAILURES
+	                         ? snap->recent_failure_count
+	                         : XRT_STATUS_MAX_RECENT_FAILURES;
+	if (nrf > 0) {
+		tb_printf(&t, "FAILURES  %u recent (service)\n", nrf);
+		for (uint32_t i = 0; i < nrf && i < 5; i++) {
+			format_failure(&t, "  ", &snap->recent_failures[i], true);
+		}
+	}
+	const uint32_t ncf = snap->client_failure_count < XRT_STATUS_MAX_CLIENT_FAILURES
+	                         ? snap->client_failure_count
+	                         : XRT_STATUS_MAX_CLIENT_FAILURES;
+	if (ncf > 0) {
+		tb_printf(&t, "CLIENT FAILURES  %u before reaching the service (%s)\n", ncf,
+		          snap->client_failures_path);
+		for (uint32_t i = 0; i < ncf && i < 5; i++) {
+			format_failure(&t, "  ", &snap->client_failures[i], true);
+		}
 	}
 
 	// Workspace + system warnings.

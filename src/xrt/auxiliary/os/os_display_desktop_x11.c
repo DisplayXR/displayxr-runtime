@@ -69,16 +69,35 @@
  * absolute position, by design. Under a Wayland session without XWayland this
  * reports "unknown", which is the honest answer. Under XWayland the X11 path
  * works and reports the XWayland view of the layout.
+ *
+ * ## No X11 display: the compositor's layout
+ *
+ * A process can sit in a session with XWayland running and still have no X11
+ * connection: the socket-activated `displayxr.service` user unit inherits the
+ * systemd user manager's environment, and that manager can lose DISPLAY and
+ * WAYLAND_DISPLAY (ds1-linux, 2026-11-30). Every query here then failed, the
+ * panel origin stayed at a plug-in's (0, 0) for a panel really at x = 3456,
+ * and the weave engine painted parallax with no depth while nothing said why.
+ *
+ * So when X11 yields no monitor, @ref query_monitors asks the compositor:
+ * Mutter's `org.gnome.Mutter.DisplayConfig.GetCurrentState` on the session bus
+ * (the same bounded, no-autolaunch call the device-mode annotation already
+ * makes), turned into the X11 placement space by os_display_mutter_to_desktop.
+ * Each record says so (`rect_source` COMPOSITOR), so the runtime can warn. A
+ * WAYLAND_DISPLAY probe would not help: a Wayland connection carries no global
+ * coordinates (see "Wayland" above), and the session bus does not need one.
  */
 
 #include "os_display_desktop.h"
 #include "os_display_connector_linux.h"
 #include "os_display_edid_linux.h"
+#include "os_xlib_lock.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 
 // Minimal local declarations so this file needs no X11 headers at build time —
@@ -148,21 +167,54 @@ struct x11_fns
 	                            unsigned char **);
 };
 
+/*!
+ * Every Xlib sequence in this file runs under this lock (taken by
+ * x11_fns_load, released by x11_fns_unload). Xlib without XInitThreads() -
+ * which only a process's first Xlib call may make, and this code runs inside
+ * host processes - keeps process-global state unlocked: XOpenDisplay
+ * initialises the resource-manager quark table, the extension list and the
+ * error-handler chain. Two of our threads opening their private connections at
+ * once (the display-hotplug sweep and a session's registry build, both
+ * enumerating monitors) corrupted the heap in exactly that state. The private
+ * connection keeps us off the host's Display; this lock keeps our own threads
+ * off each other.
+ *
+ * Shared through os_xlib_lock.h with the runtime's other Xlib users (the
+ * service weave engine's pointer reader, the cursor look's Xft.dpi read, the
+ * vk_native Xlib-surface fallback and direct-scanout backend).
+ */
+static pthread_mutex_t g_x11_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void
+os_xlib_lock(void)
+{
+	pthread_mutex_lock(&g_x11_lock);
+}
+
+void
+os_xlib_unlock(void)
+{
+	pthread_mutex_unlock(&g_x11_lock);
+}
+
 static bool
 x11_fns_load(struct x11_fns *f)
 {
 	memset(f, 0, sizeof(*f));
+	os_xlib_lock();
 
 	// Versioned sonames: the unversioned .so lives in the -dev package, which a
 	// runtime box has no reason to have installed.
 	f->lib_x11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
 	if (f->lib_x11 == NULL) {
+		os_xlib_unlock();
 		return false;
 	}
 	f->lib_xrandr = dlopen("libXrandr.so.2", RTLD_LAZY | RTLD_LOCAL);
 	if (f->lib_xrandr == NULL) {
 		dlclose(f->lib_x11);
 		f->lib_x11 = NULL;
+		os_xlib_unlock();
 		return false;
 	}
 
@@ -197,6 +249,7 @@ fail:
 	dlclose(f->lib_xrandr);
 	dlclose(f->lib_x11);
 	memset(f, 0, sizeof(*f));
+	os_xlib_unlock();
 	return false;
 }
 
@@ -206,10 +259,14 @@ x11_fns_unload(struct x11_fns *f)
 	if (f->lib_xrandr != NULL) {
 		dlclose(f->lib_xrandr);
 	}
+	const bool loaded = f->lib_x11 != NULL;
 	if (f->lib_x11 != NULL) {
 		dlclose(f->lib_x11);
 	}
 	memset(f, 0, sizeof(*f));
+	if (loaded) {
+		os_xlib_unlock(); // taken by the x11_fns_load that succeeded
+	}
 }
 
 /*!
@@ -350,6 +407,23 @@ query_monitors(struct os_display_desktop_info *out_infos, uint32_t max_infos)
 
 	x11_fns_unload(&f);
 
+	// No X11 display to ask — DISPLAY missing from a systemd user unit's
+	// environment, or the connection failed: the compositor's own layout
+	// (Mutter DisplayConfig, session bus) in the same X11 placement space.
+	// Without it every monitor here would be "unknown" and the panel origin
+	// would silently stay at the plug-in's (0, 0) — see "No X11 display" at
+	// the top.
+	if (written == 0) {
+		struct os_display_mutter_state mutter;
+		const uint32_t from_mutter =
+		    os_display_mutter_query(&mutter) ? os_display_mutter_to_desktop(&mutter, out_infos, max_infos) : 0;
+		if (os_display_linux_pick_rect_source(written, from_mutter) == OS_DISPLAY_RECT_SOURCE_COMPOSITOR) {
+			// Already annotated with the compositor's modes and scale.
+			return from_mutter;
+		}
+		return 0;
+	}
+
 	// The device mode behind each X11 rect (#1831): under XWayland the rect
 	// is in the scaled X screen, and the panel can only be recognised — and
 	// a 1:1 presentation only be judged — by what the connector runs.
@@ -422,6 +496,20 @@ os_display_x11_read_monitor_edids(struct os_display_randr_edid *out, uint32_t ma
 	}
 	x11_fns_unload(&f);
 	return written;
+}
+
+void
+os_display_session_env_read(struct os_display_session_env *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	const char *x = getenv("DISPLAY");
+	const char *w = getenv("WAYLAND_DISPLAY");
+	out->have_x11 = x != NULL && x[0] != '\0';
+	out->have_wayland = w != NULL && w[0] != '\0';
+	(void)snprintf(out->missing, sizeof(out->missing), "%s%s%s", out->have_x11 ? "" : "DISPLAY",
+	               (!out->have_x11 && !out->have_wayland) ? " " : "", out->have_wayland ? "" : "WAYLAND_DISPLAY");
 }
 
 uint32_t

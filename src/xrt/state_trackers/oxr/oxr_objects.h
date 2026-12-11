@@ -971,6 +971,20 @@ oxr_session_begin(struct oxr_logger *log, struct oxr_session *sess, const XrSess
 XrResult
 oxr_session_end(struct oxr_logger *log, struct oxr_session *sess);
 
+#ifdef XRT_OS_ANDROID
+/*!
+ * P2b: report this session's 2D/3D and tracking state to the runtime's session
+ * registry, on change only (oxr_session_status.c). tick is rate-limited to 1 Hz and
+ * runs from xrEndFrame; state_changed sends at once; end removes the session.
+ */
+void
+oxr_session_status_tick(struct oxr_session *sess);
+void
+oxr_session_status_state_changed(struct oxr_session *sess);
+void
+oxr_session_status_end(struct oxr_session *sess);
+#endif
+
 XrResult
 oxr_session_request_exit(struct oxr_logger *log, struct oxr_session *sess);
 
@@ -1719,6 +1733,16 @@ oxr_event_push_XrEventDataReferenceSpaceChangePending(struct oxr_logger *log,
                                                       XrTime changeTime,
                                                       XrBool32 poseValid,
                                                       const XrPosef *poseInPreviousSpace);
+
+/*!
+ * ADR-066 C1 (XR_DXR_display_info v27): the rendering-mode table changed, the
+ * active index did not. Never the answer to a mode request.
+ */
+XrResult
+oxr_event_push_XrEventDataRenderingModeTableChanged(struct oxr_logger *log,
+                                                    struct oxr_session *sess,
+                                                    uint32_t activeModeIndex,
+                                                    uint64_t flags);
 
 XrResult
 oxr_event_push_XrEventDataRenderingModeChanged(struct oxr_logger *log,
@@ -2917,6 +2941,15 @@ struct oxr_instance
 
 #ifdef XRT_OS_ANDROID
 	enum xrt_android_lifecycle_event activity_state;
+
+	/*!
+	 * Input focus of the app's current Activity window: 0 not known yet (no
+	 * Activity, e.g. a service overlay), 1 focused, -1 not focused. Written on
+	 * the UI thread, read by the session poll. In split screen or freeform
+	 * every visible Activity is resumed, so this, not activity_state, says
+	 * which app the user is in.
+	 */
+	xrt_atomic_s32_t window_focus;
 #endif // XRT_OS_ANDROID
 };
 
@@ -3224,6 +3257,22 @@ struct oxr_session
 	struct xrt_segment_view_routing seg_route_logged;
 	//! One-shot WARN: a spanning multiview window whose app cannot take per-segment view sets.
 	bool warned_split_needs_activity;
+	/*!
+	 * The app has chained XrViewActivityStateDXR or XrViewDisplayBindingsDXR
+	 * on an xrLocateViews: it can take per-segment view sets, for the rest of
+	 * the session (oxr_segment_views_aware_latch).
+	 */
+	bool segment_views_aware;
+	/*!
+	 * The split decision of the app's last xrLocateViews (true: per-segment
+	 * view sets were allowed). The runtime's own locate
+	 * (oxr_session_frame_view_cameras, which chains nothing) takes this
+	 * instead of deciding from its own chain, so the frame's cameras are the
+	 * views the app was handed.
+	 */
+	bool app_locate_can_split;
+	//! The locate in progress is the runtime's own (oxr_session_frame_view_cameras), not the app's.
+	bool locate_internal;
 	/*!
 	 * Multi-screen over IPC (ADR-047 Amendment 3): this service session asked
 	 * the service to segment its window (compositor_segments_enable), so its
@@ -3768,6 +3817,22 @@ struct oxr_session
 	//! Active eye tracking mode (0=MANAGED, 1=MANUAL). Default: 0 (MANAGED).
 	uint32_t eye_tracking_mode;
 
+#ifdef XRT_OS_ANDROID
+	//! What this session last told the runtime's session registry (P2b,
+	//! oxr_session_status.c). key 0 = never reported.
+	struct oxr_session_status_report
+	{
+		uint32_t key;
+		bool sent;
+		uint32_t mode;
+		bool display_3d;
+		int32_t tracking;
+		bool visible;
+		bool focused;
+		uint64_t last_sent_ns;
+	} status_report;
+#endif
+
 	//! Last derived isTracking value (#441): -1 = no sample yet, else 0/1.
 	//! Edge detection in the xrLocateViews path pushes
 	//! XrEventDataEyeTrackingStateChangedDXR on change.
@@ -3799,6 +3864,29 @@ struct oxr_session
 
 	//! Cached rendering mode index for detecting compositor-driven mode changes.
 	uint32_t last_rendering_mode_index;
+
+	//! ADR-066 C1: the head's slot-table generation this session last told
+	//! the app about (u_device_rendering_modes_generation). A change is a live
+	//! config switch: oxr_session_poll queues an equal-index
+	//! XrEventDataRenderingModeChangedDXR.
+	uint32_t rendering_mode_generation;
+	//! When this session was last sent XrEventDataRenderingModeTableChangedDXR
+	//! (monotonic ns; 0 = never): at most one per second, coalesced.
+	uint64_t rendering_mode_table_event_ns;
+
+	/*!
+	 * ADR-047 Amendment 10: the table this session's app is told — its
+	 * window's screen(s), from the compositor's segment table (each locate
+	 * refreshes it). Invalid = the head device's table (the window is on the
+	 * session screen, or nothing segments it). Answered by
+	 * xrEnumerateDisplayRenderingModesDXR; a change bumps
+	 * @ref eff_table_gen and oxr_session_poll sends
+	 * XrEventDataRenderingModeTableChangedDXR once @ref eff_table_gen_told
+	 * catches up (the same one-per-second rule).
+	 */
+	struct xrt_effective_mode_table eff_table;
+	uint32_t eff_table_gen;
+	uint32_t eff_table_gen_told;
 
 	//! (#1041's end->begin restore memory moved to oxr_system — see
 	//! oxr_system::ended_rendering_mode_index.)
@@ -5225,6 +5313,10 @@ struct oxr_stereo_camera_stream_dxr
 	uint64_t id;        //!< service-side stream id
 	uint64_t camera_id; //!< service-side camera id
 	bool started;
+	//! Spec v9: created with transport AHARDWAREBUFFER.
+	bool asked_hwbuf;
+	//! Spec v9: what the last start got, learnt on the first acquire: 0 unknown, 1 granted, 2 shared memory.
+	uint8_t hwbuf_state;
 };
 
 //! R3: drain the service's queued camera events into the instance queue (xrPollEvent).
@@ -5245,6 +5337,21 @@ oxr_event_push_XrEventDataStereoCameraStreamEnded(struct oxr_logger *log,
 
 XrResult
 oxr_event_push_XrEventDataStereoCamerasChanged(struct oxr_logger *log, struct oxr_instance *inst);
+
+//! Spec v8 §5.7.
+XrResult
+oxr_event_push_XrEventDataStereoCameraStillReady(struct oxr_logger *log,
+                                                 struct oxr_instance *inst,
+                                                 XrStereoCameraStreamDXR stream,
+                                                 uint64_t requestId);
+
+//! Spec v8 §5.7.
+XrResult
+oxr_event_push_XrEventDataStereoCameraStillFailed(struct oxr_logger *log,
+                                                  struct oxr_instance *inst,
+                                                  XrStereoCameraStreamDXR stream,
+                                                  uint64_t requestId,
+                                                  XrResult result);
 #endif // OXR_HAVE_DXR_stereo_camera
 
 

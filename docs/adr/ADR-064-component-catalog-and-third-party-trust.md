@@ -253,6 +253,41 @@ software on the box that depends on it (#2702 already has this rule for the SR p
 fetched only when missing, never upgraded on its own). Either way the front ends show an
 unmet prerequisite before install, instead of after.
 
+#### Amendment 1 (2026-12-02): replacing a present prerequisite of a known edition
+
+The rule above ("never to upgrade one that is present") stays the default. One exception,
+decided by the product owner for the leia-conversion item's model runtime: a prerequisite
+entry may carry a `replace` rule naming the **editions** of a copy already on the machine
+that the catalog replaces with its own asset, and the engine then runs that asset's
+installer over such a copy, before the item, when the item is installed or updated.
+
+- **What is replaced.** Only a copy the rule positively identifies (an internal or research
+  build); a condition that cannot be read never identifies one. A vendor-licensed (OEM)
+  edition, the public edition itself, and a copy **newer** than the catalog's are never
+  replaced; equal versions are, because two editions can share a number. "The public
+  edition itself" includes a public build from before the edition was recorded: for the
+  leia-conversion runtime the legacy rule (no `Edition`, no OEM licensing library) also
+  requires that `Version` carry no `-leia`, which every public build's does
+  (`…-leia1-DEV…`). Without it an installed public leia1, at the catalog's own number,
+  would be reinstalled on every install or update of the item.
+- **When.** Only while the item that requires it is being installed or updated. Listing a
+  current item reports the copy as replaceable and does nothing.
+- **Opt-out.** A machine setting (`KeepExistingPrerequisites`, dxr-get.md) keeps every
+  present prerequisite as it is: for QA machines that run the internal build with the
+  research opt-in on purpose.
+- **Shown before the user commits**, like an absent one: its size is in the item's
+  download and install size, and the front ends say "Will be updated to the commercial
+  build."
+- **The research opt-in** is not changed. The rows the public build serves are commercial,
+  so the opt-in no longer matters for them.
+
+Why not the general "never upgrade" reason: that reason protects other software from an
+upgrade it did not ask for. An internal build is not something other software depends on
+being internal, and the replacement is the same family, at the same or a newer version, of
+the build the catalog already installs on a machine that has none. Spec:
+component-catalog.md § Requires (`replace`), dxr-get.md § Replacing an existing
+prerequisite.
+
 ### 7. Default converter
 
 The runtime installer and the bundle pull the **open conversion provider** by default. "Convert
@@ -299,8 +334,10 @@ What `dxr-get` already covers for this, verified in `get_main.c`, `get_http.c`,
 
 - **Android is listing-only** (ADR-038): the vendor plug-in ships inside the runtime APK and
   nothing is installed separately, so an Android asset is a link, never an installer.
-- **The POSIX install engine is a later step.** Until then macOS and Linux items are listed
-  with their assets and installed by the user from the publisher's `.pkg` / `.deb`.
+- **The POSIX install engine: Linux landed (step 5), macOS open.** On Linux `dxr-get` installs
+  a `.deb` asset that carries a detached Ed25519 signature by a key the publisher's
+  `signers.linux-x86_64` lists; until a macOS engine exists, macOS items are installed by the
+  user from the publisher's `.pkg`.
 
 ## What is deliberately not done
 
@@ -344,7 +381,7 @@ What `dxr-get` already covers for this, verified in `get_main.c`, `get_http.c`,
 
 ## Implementation plan
 
-Each step is one pull request unless noted. Steps 1–4 are Windows.
+Each step is one pull request unless noted. Steps 1–4 are Windows; step 5 brings Linux.
 
 | # | Step | Amends |
 |---|---|---|
@@ -354,7 +391,7 @@ Each step is one pull request unless noted. Steps 1–4 are Windows.
 | 4 | **`displayxr-cli catalog list|show|install|uninstall|update`**, with an elevation relaunch for the verbs that need one, and `--json` on every verb **Status: landed, Windows** (plus `outdated`): a front end over `dxr-get` with no catalog logic of its own. `dxr-get install` / `uninstall` take several items, so one command is one engine call and one consent prompt; the engine is started elevated (`ShellExecuteEx` "runas") only when it answered 50, from a terminal or with `--elevate`, and only when its Authenticode signature is valid (`--allow-unsigned-engine` for development builds); its messages come back through a named pipe the CLI owns (`dxr-get --log-pipe <token>`: the elevated engine is given no path to write to). macOS and Linux exit 60 until step 5. **Not landed:** steps 4b and 4c | new CLI section in dxr-get.md or a `catalog` section in the CLI reference; ADR-054 §2.6 note (the four verbs stay per class; `catalog` is distribution, not selection) |
 | 4b | **Updating the runtime through the catalog.** `displayxr-cli catalog install|update runtime` and `--allow-runtime` are refused today (exit 64): `dxr-get.exe` and `displayxr-cli.exe` run from the runtime directory, and the runtime installer writes both with a plain `File` and has no handling for a running copy, so a silent upgrade started from them would stop part-way. To design: `dxr-get` relaunching itself from a protected temporary location (one an unprivileged process cannot write, since the copy runs elevated) before it starts the runtime installer, or the runtime installer replacing its own running tools (rename and replace, or a stub that waits for them to exit) | dxr-get.md (§ displayxr-cli catalog, § The runtime installer); `installer/DisplayXRInstaller.nsi` |
 | 4c | **One service restart for a several-item run.** `dxr-get install a b c` / `uninstall a b c` (and so `displayxr-cli catalog install|uninstall|update` with several items) run each item through the single-item path, which stops the service and its satellites and starts the service again around every item of a class the runtime or the service loads. Observable cost: N such items mean N stops and N starts, so running IPC clients lose the service N times and the run takes N service start-ups longer, where one stop before the first installer and one start after the last would do. Needs `execute_plan` split into download / stop / run / start phases the several-item loop can share; not done with step 4, to keep the single-item path untouched | dxr-get.md (§ Several items, § ensure-for "Order") |
-| 5 | **POSIX engine.** The same commands on macOS and Linux: `.pkg` / `.deb` assets, a detached Ed25519 signature per asset in place of Authenticode, the receipt under `/var/lib/displayxr/catalog/`; installed binaries pass the gate as `platform-trusted` in the root-owned package locations | dxr-get.md; plugin-discovery.md §4.3 (POSIX has no signer check today) |
+| 5 | **POSIX engine.** The same commands on macOS and Linux: `.pkg` / `.deb` assets, a detached Ed25519 signature per asset in place of Authenticode, the receipt under `/var/lib/displayxr/catalog/`; installed binaries pass the gate as `platform-trusted` in the root-owned package locations **Status: Linux landed (#2961); macOS open.** `dxr-get` builds and runs on Linux (libcurl, root as elevation, a root-owned download cache, `apt-get` for `installer.kind: deb`, `installed: {kind: dpkg}`, `uninstall: {kind: package}`, JSON receipts under `/var/lib/displayxr/catalog/`); every Linux asset is checked for size, sha256 **and** its `<asset>.sig` under the publisher key its `signature.key_id` names (the key id recomputed from the key). `displayxr-cli catalog` works on Linux: it starts the engine through pkexec only when the engine is a root-owned installed file. The generator lists a `linux-x86_64` asset (first: the model builder's `.deb`) only when its release carries a `.sig` that verifies under `SIGNERS_LINUX`, which holds the one first-party key (`ab667d39`, held by the signing provider; release-signing.md "Linux: detached signatures"). Schema 2 is published (`DXR_PUBLISH_CATALOG_V2`), so this step's merge publishes the model builder's Linux asset and the publisher's Linux signer. **Open:** macOS (`.pkg`), the Dashboard's Components tab on Linux, EDID / USB evidence on Linux, a platform key on an external entry's `min_version` / `detect` | dxr-get.md; plugin-discovery.md §4.3 (POSIX has no signer check today) |
 | 6 | **Licence-state slot + `secret` setting type.** *Done (#2736; ADR-054 Amendment 2), with the `activate` slot step 7 delivers tokens through.* The appended slot and feature macro on all four class vtables, carrying state, message, purchase URL and the optional `source` and `expiry`; the fall-through rule in each selection path, `status --json` and `list` columns, `XRT_COMPONENT_SETTING_TYPE_SECRET` with redaction on every read path | ADR-054 (N5 done, and decision 7 gains a type); ADR-020 (one more worked example of an appended slot); ADR-053 (maps `UNLICENSED` onto the shared vocabulary); `xrt_plugin_iface.md`, `xrt_input_plugin_iface.md`; plugin-discovery.md §2.3 and the three provider-discovery specs; the two onboarding guides. ADR-063 needs a note only: the slot is on the provider interface, not on the provider-device descriptor it proposes |
 | 7 | **`displayxr://activate` handler.** Scheme registration by the runtime installer, nonce start / consume RPCs on the service's DIAG channel, token delivery through the plug-in's activation slot | dxr-get.md or a new activation spec; ADR-051 (a Dashboard action that starts a browser flow); service-architecture.md |
 | 8 | **Dashboard catalog.** Browse, install, uninstall, update, tier and prerequisite display, Buy / Activate. Renders the CLI's JSON. Shipped as a Catalog tab, then merged into the Components tab: one list of installed and catalog items (`src/dashboard/README.md`) | ADR-051; `src/dashboard/README.md` |

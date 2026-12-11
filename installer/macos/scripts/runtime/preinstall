@@ -1,0 +1,15 @@
+#!/bin/bash
+# Pre-install: remove the Dashboard bundle under its pre-rename name.
+#
+# The Dashboard ships in the runtime component as /Applications/DXR Dashboard.app.
+# Releases before the "DXR <App>" rename installed it as
+# "/Applications/DisplayXR Dashboard.app" (same bundle id, com.displayxr.dashboard).
+# A .pkg installs by path, so an upgrade would otherwise leave the old bundle
+# behind next to the new one: two Dashboards in Launchpad. Remove exactly that
+# one old path, nothing else.
+OLD_APP="/Applications/DisplayXR Dashboard.app"
+if [ -d "$OLD_APP" ]; then
+    pkill -x displayxr-dashboard 2>/dev/null || true
+    rm -rf "$OLD_APP"
+fi
+exit 0

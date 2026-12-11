@@ -14,15 +14,27 @@ types it advertises, how many views each reports, what `xrLocateViews` and
 > Landed for [#1486](https://github.com/DisplayXR/displayxr-runtime/issues/1486)
 > (option B) / [#80](https://github.com/DisplayXR/displayxr-runtime/issues/80).
 
-> **Two rendering modes per driver ([ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md)).**
-> At run time every display driver serves exactly two modes: mode 0 = 2D (1 view)
-> and mode 1 = its 3D *kind*, chosen by a driver setting when the device is created
-> (sim-display's `OUTPUT`). The runtime trims a longer table at the apply point. So
-> the device max view count — what `PRIMARY_MULTIVIEW_DXR` reports — is the
-> selected kind's (2 for every stereo kind, 4 only for sim-display's `quad`
-> inspection kind), and it is fixed for the instance, as OpenXR requires. A stereo
-> session against a 4-view kind has no 2-view 3D mode to fall back to: the floor
-> below takes it to **2D**, and a request for mode 1 is denied.
+> **Two slots per driver, the full declared list behind them
+> ([ADR-065](../adr/ADR-065-two-runtime-rendering-modes.md),
+> ADR-066 (design PR #2792) C1).**
+> Apps see exactly two modes: slot 0 = 2D (1 view) and slot 1 = the screen's **3D
+> mode**, one entry of the display driver's declared list (a per-screen `dp mode set`
+> choice, else the driver's own default, e.g. sim-display's `OUTPUT`). The runtime
+> keeps the whole declared list as the envelope, so the device max view count —
+> what `PRIMARY_MULTIVIEW_DXR` locates — is the **maximum over the declared list**,
+> not over the two slots, and it is fixed for the instance, as OpenXR requires. Slot 1
+> is the 3D mode **by position** — it may be a one-view passthrough entry — so never find
+> it by `viewCount >= 2` or `hardwareDisplay3D`. A
+> 3D-mode switch remaps slot 1 live (`XrEventDataRenderingModeTableChangedDXR`) and
+> never changes the located count; the active slot's view count moves, and
+> `XrViewActivityStateDXR.activeViewCount` reports it. On sim-display the default
+> list tops out at 2 views (Quad is declared only when it is the 3D mode at start-up:
+> `OUTPUT=quad`, or a stored `dp mode set quad` choice),
+> so nothing changes there by default. A stereo session against a 4-view slot 1 has
+> no 2-view 3D mode to fall back to: the floor below takes it to **2D** (also at a
+> live switch, with a 1 → 0 mode-changed event), and a request for mode 1 is denied.
+> Full view sets only: the located count is `floor(XRT_MAX_VIEWS / max) × max`,
+> at least one set and at most the view-set capacity.
 
 ## What the runtime advertises
 
@@ -282,8 +294,8 @@ removes: the session is moved out of a mode it cannot fill before its first
 frame ([below](#the-mode-floor-1499)). One direct consequence worth knowing
 before someone debugs it cold:
 
-- A CTS lane **forced** into quad (`SIM_DISPLAY_OUTPUT=quad`, plus `SIM_DISPLAY_START_3D=1`
-  since ADR-065) used to fail
+- A CTS lane **forced** into quad (`SIM_DISPLAY_OUTPUT=quad`; it starts in that kind, slot 1,
+  since ADR-065 Amendment 1) used to fail
   `xrLocateSpace_xrLocateViews` — not on its `views.size() == 2` assertion,
   which now passes, but on its **centroid check**: VIEW space was the centre of
   the fan, while the centroid of tiles 0 and 1 is not. #1502 closes that gap
@@ -520,8 +532,8 @@ CTS failure, so a box running it is out of contract on purpose.
 
 **Nothing in-tree actually renders more than 2 views of content.** The only
 device that ever sets `view_count > 2` is `sim_display`, whose Quad kind is
-opt-in (`SIM_DISPLAY_OUTPUT=quad`, with `SIM_DISPLAY_START_3D=1` or
-`SIM_DISPLAY_FORCE_MODE=1` to start or pin it) and self-described
+opt-in (`SIM_DISPLAY_OUTPUT=quad`; apps start in it since ADR-065 Amendment 1, and
+`SIM_DISPLAY_FORCE_MODE=1` pins it) and self-described
 as a *"view-inspection tool, not a sane default"*
 (`sim_display_device.c:52-56`). The Leia plug-in hardcodes
 `hmd->base.hmd->view_count = 2` on every platform (`src/drv_leia/leia_device.c:257`)

@@ -187,6 +187,18 @@ comp_d3d11_service_get_predicted_eye_positions_for_client_at(struct xrt_system_c
                                                              struct xrt_vec3 *out_right);
 
 /*!
+ * True while a weave present-owner is weave-idle released: it stopped
+ * submitting, and the display processors were released on purpose. The panel
+ * display processor answers every client's eye query, so those fail for that
+ * reason for every client, and a locate can keep framing its client for the
+ * nominal viewer instead of dropping its view rig.
+ *
+ * @ingroup comp_d3d11_service
+ */
+bool
+comp_d3d11_service_weave_idle_released(struct xrt_system_compositor *xsysc);
+
+/*!
  * Get display dimensions from the D3D11 service compositor's SR weaver.
  *
  * @param xsysc The system compositor (must be D3D11 service compositor).
@@ -1840,6 +1852,27 @@ comp_d3d11_service_app_snap_window_rect(struct xrt_compositor *xc,
  */
 bool
 comp_d3d11_service_weave_get_segments(struct xrt_compositor *xc, struct xrt_segment_metrics *out);
+
+/*!
+ * ADR-047 Amendment 10 over IPC: the rendering-mode table client @p xc's app
+ * is told, as its last weave / locate computed it from where its window is
+ * (the direct pipeline's app window, the present-owner's bound window, the
+ * workspace tile's footprint), and the window it was framed against
+ * (@p out_key, the HWND as id). Called by the IPC main loop with
+ * global_state.lock held: takes only the client's leaf `seg_mutex`.
+ *
+ * @return true once a table was computed for it (authoritative for that
+ *         window, valid or not; the last one stands while the client is not
+ *         woven); false = never (a peer weaving the same window may answer,
+ *         else the head's table stands).
+ */
+struct u_weave_window_key;
+struct xrt_effective_mode_table;
+bool
+comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
+                                       struct xrt_compositor *xc,
+                                       struct u_weave_window_key *out_key,
+                                       struct xrt_effective_mode_table *out_table);
 
 /*!
  * XR_DXR_weave v19 cheap split signal (ADR-047 Amendment 4, addendum): the

@@ -31,6 +31,8 @@ add_library(
 	android_main_thread.h
 	android_mini_window.cpp
 	android_mini_window.h
+	android_session_status.cpp
+	android_session_status.h
 	android_perf_hint.c
 	android_perf_hint.h
 	org.freedesktop.monado.auxiliary.cpp

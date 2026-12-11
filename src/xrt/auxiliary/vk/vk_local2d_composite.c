@@ -201,6 +201,32 @@ make_pipeline(struct vk_bundle *vk,
  *
  */
 
+
+/*!
+ * The descriptor pool one frame's draws allocate from: 1 composite set
+ * (3 samplers) + up to VK_LOCAL2D_MAX_SETS-1 flatten sets (1 sampler).
+ */
+static bool
+create_desc_pool(struct vk_bundle *vk, VkDescriptorPool *out_pool)
+{
+	VkDescriptorPoolSize pool_size = {
+	    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	    VK_LOCAL2D_MAX_SETS + 2, // +2 for the composite set's extra 2 samplers
+	};
+	VkDescriptorPoolCreateInfo dp_ci = {
+	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+	    .maxSets = VK_LOCAL2D_MAX_SETS,
+	    .poolSizeCount = 1,
+	    .pPoolSizes = &pool_size,
+	};
+	if (vk->vkCreateDescriptorPool(vk->device, &dp_ci, NULL, out_pool) != VK_SUCCESS) {
+		U_LOG_E("[local2d] descriptor pool failed");
+		*out_pool = VK_NULL_HANDLE;
+		return false;
+	}
+	return true;
+}
+
 bool
 vk_local2d_composite_init(struct vk_local2d_composite *lc,
                           struct vk_bundle *vk,
@@ -331,22 +357,11 @@ vk_local2d_composite_init(struct vk_local2d_composite *lc,
 		return false;
 	}
 
-	// One pool, reset each frame. 1 composite set (3 samplers) + up to
-	// VK_LOCAL2D_MAX_SETS-1 flatten sets (1 sampler) per frame.
-	VkDescriptorPoolSize pool_size = {
-	    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-	    VK_LOCAL2D_MAX_SETS + 2, // +2 for the composite set's extra 2 samplers
-	};
-	VkDescriptorPoolCreateInfo dp_ci = {
-	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	    .maxSets = VK_LOCAL2D_MAX_SETS,
-	    .poolSizeCount = 1,
-	    .pPoolSizes = &pool_size,
-	};
-	if (vk->vkCreateDescriptorPool(vk->device, &dp_ci, NULL, &lc->desc_pool) != VK_SUCCESS) {
-		U_LOG_E("[local2d] descriptor pool failed");
+	// One pool, reset each frame (frame slot 0; see begin_frame_slot for more).
+	if (!create_desc_pool(vk, &lc->frame_pools[0])) {
 		return false;
 	}
+	lc->desc_pool = lc->frame_pools[0];
 
 	lc->initialized = true;
 	return true;
@@ -493,7 +508,22 @@ vk_local2d_composite_begin_frame(struct vk_local2d_composite *lc, struct vk_bund
 	if (!lc->initialized) {
 		return;
 	}
+	lc->desc_pool = lc->frame_pools[0];
 	vk->vkResetDescriptorPool(vk->device, lc->desc_pool, 0);
+}
+
+bool
+vk_local2d_composite_begin_frame_slot(struct vk_local2d_composite *lc, struct vk_bundle *vk, uint32_t slot)
+{
+	if (!lc->initialized || slot >= VK_LOCAL2D_FRAME_POOLS) {
+		return false;
+	}
+	if (lc->frame_pools[slot] == VK_NULL_HANDLE && !create_desc_pool(vk, &lc->frame_pools[slot])) {
+		return false;
+	}
+	lc->desc_pool = lc->frame_pools[slot];
+	vk->vkResetDescriptorPool(vk->device, lc->desc_pool, 0);
+	return true;
 }
 
 // Allocate a descriptor set and bind @p count image views (all with @p sampler)
@@ -1226,7 +1256,10 @@ vk_local2d_composite_fini(struct vk_local2d_composite *lc, struct vk_bundle *vk)
 	DESTROY(vkDestroyPipelineLayout, lc->flatten_layout);
 	DESTROY(vkDestroyDescriptorSetLayout, lc->composite_dsl);
 	DESTROY(vkDestroyDescriptorSetLayout, lc->flatten_dsl);
-	DESTROY(vkDestroyDescriptorPool, lc->desc_pool);
+	for (uint32_t i = 0; i < VK_LOCAL2D_FRAME_POOLS; i++) {
+		DESTROY(vkDestroyDescriptorPool, lc->frame_pools[i]);
+	}
+	lc->desc_pool = VK_NULL_HANDLE; // was one of frame_pools[]
 	DESTROY(vkDestroyRenderPass, lc->composite_rp);
 	DESTROY(vkDestroyRenderPass, lc->flatten_rp);
 	DESTROY(vkDestroyRenderPass, lc->flatten_srgb_rp);

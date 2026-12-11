@@ -15,6 +15,7 @@
 #include "client/ipc_client.h"
 #include "client/ipc_client_connection.h"
 #include "ipc_client_generated.h"
+#include "util/u_git_tag.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -33,6 +34,9 @@
  */
 DEBUG_GET_ONCE_NUM_OPTION(cli_ipc_timeout_ms, "DXR_CLI_IPC_TIMEOUT_MS", 5000)
 #endif
+
+//! Why the last cli_ipc_connect failed BEFORE dialling ("" = it dialled; ask the client library).
+static char g_precheck_failure[24];
 
 bool
 cli_service_pipe_present(void)
@@ -54,7 +58,11 @@ cli_ipc_connect(struct ipc_connection *ipc_c, enum u_logging_level log_level, co
 	// on every reconnect poll); the flag is what makes it race-free: the
 	// service can die between this check and the connect below.
 	ipc_client_connection_disable_service_launch();
+	g_precheck_failure[0] = '\0';
 	if (!cli_service_pipe_present()) {
+		// No pipe: a live service process without one is "starting / stuck", not "not running".
+		snprintf(g_precheck_failure, sizeof(g_precheck_failure), "%s",
+		         ipc_client_connection_service_instance_alive() ? "pipe_not_found" : "not_running");
 		return XRT_ERROR_IPC_FAILURE;
 	}
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -77,7 +85,39 @@ cli_ipc_connect(struct ipc_connection *ipc_c, enum u_logging_level log_level, co
 		}
 	}
 #endif
+	if (xret == XRT_ERROR_IPC_VERSION_SKEW) {
+		// A service IS running, but a different build: the client/service
+		// version gate refused this CLI. Never let a caller report that as "no
+		// service reachable" without saying so (typically a package upgrade
+		// left the old service running). Once per process: `status --watch`
+		// reconnects in a loop.
+		static bool said_skew = false;
+		if (!said_skew) {
+			said_skew = true;
+			const char *svc = ipc_client_connection_skew_service_version();
+#ifdef XRT_OS_LINUX_DESKTOP
+			const char *restart = "systemctl --user restart displayxr.service";
+#else
+			const char *restart = "restart displayxr-service (or log out and back in)";
+#endif
+			fprintf(stderr,
+			        "displayxr-cli: a DisplayXR service is running, but it is version %s and this "
+			        "displayxr-cli is %s:\n"
+			        "  the version gate refused the connection, so nothing below comes from that service.\n"
+			        "  Run the installed version with: %s\n",
+			        svc != NULL ? svc : "(unknown)", u_git_tag, restart);
+		}
+	}
 	return xret;
+}
+
+const char *
+cli_ipc_last_failure(void)
+{
+	if (g_precheck_failure[0] != '\0') {
+		return g_precheck_failure;
+	}
+	return ipc_client_connection_last_failure();
 }
 
 bool

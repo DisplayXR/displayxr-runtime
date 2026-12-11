@@ -34,6 +34,8 @@
 #include "conv_fake_provider.h"
 
 #include "conversion/conv_core.h"
+#include "conversion/conv_host_wire.h"
+#include "conversion/conv_host_proxy.h"
 #include "server/ipc_server_conv.h"
 #include "server/ipc_server_conv_cpu.h"
 #include "shared/ipc_cpu_buffer.h"
@@ -51,6 +53,7 @@
 #include <IOSurface/IOSurface.h>
 #endif
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -142,6 +145,57 @@ kind_name(uint32_t k)
 }
 
 } // namespace
+
+// No device needed: the satellite's output description is checked before the
+// lane touches Vulkan, and a zero height used to divide by zero in the service.
+TEST_CASE("vk glue: the POSIX lane rejects a malformed host output description", "[conv_vk_gpu][lane]")
+{
+	xrt_conv_image d{};
+	d.memory_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+	d.format = XRT_CONV_FMT_RGBA8_UNORM;
+	d.width = 64;
+	d.height = 32;
+	d.row_stride = 64 * 4;
+	d.byte_size = (uint64_t)d.row_stride * d.height;
+	uint32_t layers = 0;
+	REQUIRE(vk_conv_gpu_lane_output_desc_valid(&d, &layers));
+	CHECK(layers == 1);
+
+	SECTION("two whole images: two layers")
+	{
+		xrt_conv_image t = d;
+		t.byte_size = d.byte_size * 2 + 7;
+		REQUIRE(vk_conv_gpu_lane_output_desc_valid(&t, &layers));
+		CHECK(layers == 2);
+	}
+	auto rejected = [](xrt_conv_image t) { return !vk_conv_gpu_lane_output_desc_valid(&t, nullptr); };
+	xrt_conv_image t = d;
+	t.height = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.width = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 0;
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 64 * 4 - 4; // shorter than a row
+	CHECK(rejected(t));
+	t = d;
+	t.row_stride = 64 * 4 + 2; // not whole texels
+	CHECK(rejected(t));
+	t = d;
+	t.byte_size -= 1; // the last row does not fit
+	CHECK(rejected(t));
+	t = d;
+	t.width = 0x40000001u; // width * 4 wraps in 32 bits to 4
+	t.row_stride = 4096;
+	CHECK(rejected(t));
+	t = d;
+	t.memory_kind = XRT_CONV_MEM_CPU;
+	CHECK(rejected(t));
+	CHECK_FALSE(vk_conv_gpu_lane_output_desc_valid(nullptr, &layers));
+}
 
 TEST_CASE("vk glue: caps name CPU always and the device's exportable kinds", "[conv_vk_gpu]")
 {
@@ -530,6 +584,241 @@ TEST_CASE("vk glue (Linux): an OPAQUE_FD export re-imports into a second image w
 	vk_cmd_pool_destroy(vk, &pool);
 	CHECK(std::memcmp(src.data(), back.data(), src.size()) == 0);
 	x.ops.free(x.ops.ud, &img);
+}
+#endif
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+namespace {
+
+//! Import @p fd (consumed) as a VkBuffer of @p size bytes in conv_host_wire.h's POSIX lane memory.
+bool
+import_lane_buffer(struct vk_bundle *vk, int fd, VkDeviceSize size, VkBuffer *out_buf, VkDeviceMemory *out_mem)
+{
+	VkExternalMemoryBufferCreateInfo ebi = {};
+	ebi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	VkBufferCreateInfo bci = {};
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.pNext = &ebi;
+	bci.size = size;
+	bci.usage = (VkBufferUsageFlags)CONV_HOST_WIRE_VK_BUFFER_USAGE;
+	if (vk->vkCreateBuffer(vk->device, &bci, nullptr, out_buf) != VK_SUCCESS) {
+		close(fd);
+		return false;
+	}
+	VkMemoryRequirements req;
+	vk->vkGetBufferMemoryRequirements(vk->device, *out_buf, &req);
+	uint32_t type = 0;
+	if (!vk_get_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type)) {
+		close(fd);
+		return false;
+	}
+	VkImportMemoryFdInfoKHR imp = {};
+	imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+	imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	imp.fd = fd;
+	VkMemoryAllocateInfo ai = {};
+	ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	ai.pNext = &imp;
+	ai.allocationSize = size;
+	ai.memoryTypeIndex = type;
+	if (vk->vkAllocateMemory(vk->device, &ai, nullptr, out_mem) != VK_SUCCESS) {
+		close(fd);
+		return false;
+	}
+	return vk->vkBindBufferMemory(vk->device, *out_buf, *out_mem, 0) == VK_SUCCESS;
+}
+
+} // namespace
+
+TEST_CASE("vk glue (Linux): a provider's OPAQUE_FD image is linear: row pitch, non-dedicated, rows from offset 0",
+          "[conv_vk_gpu][fd][satellite]")
+{
+	Glue x;
+	if (!make_glue(x)) {
+		SKIP("no Vulkan device available");
+	}
+	vk_conv_gpu_caps c{};
+	vk_conv_gpu_get_caps(x.g, &c);
+	if ((c.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) == 0) {
+		SKIP("this device cannot export OPAQUE_FD images");
+	}
+	struct vk_bundle *vk = x.vk.get();
+	vk_conv_gpu_set_provider_kinds(x.g, XRT_CONV_MEM_VK_OPAQUE_FD);
+	const uint32_t w = 37, h = 11; // an odd width: a pitch wider than the row shows
+	auto r = req_of(w, h, XRT_CONV_FMT_RGBA8_UNORM, CONV_IMAGE_USAGE_INPUT, 1,
+	                XRT_CONV_MEM_CPU | XRT_CONV_MEM_VK_OPAQUE_FD);
+	xrt_conv_image img{};
+	REQUIRE(x.ops.alloc(x.ops.ud, &r, &img));
+	REQUIRE(img.memory_kind == XRT_CONV_MEM_VK_OPAQUE_FD);
+	CHECK(img.row_stride >= w * 4u);
+	CHECK(img.byte_size >= (uint64_t)img.row_stride * h);
+	SUCCEED("linear pitch " << img.row_stride << " for " << w << " texels, allocation " << img.byte_size);
+
+	std::vector<uint8_t> src((size_t)w * h * 4);
+	for (size_t i = 0; i < src.size(); i++) {
+		src[i] = (uint8_t)(i * 7 + 3);
+	}
+	REQUIRE(vk_conv_gpu_write(x.g, &img, src.data(), 0));
+
+	// What a satellite provider sees: the memory as a buffer (CUDA external
+	// memory is one), rows of row_stride bytes from offset 0, imported WITHOUT
+	// a dedicated allocation.
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	REQUIRE(import_lane_buffer(vk, dup((int)img.handle), img.byte_size, &buf, &mem));
+	Buffer stage;
+	REQUIRE(make_buffer(vk, stage, img.byte_size));
+	struct vk_cmd_pool pool = {};
+	REQUIRE(vk_cmd_pool_init(vk, &pool, 0) == VK_SUCCESS);
+	REQUIRE(run_cmd(vk, &pool, [&](VkCommandBuffer cmd) {
+		barrier_all(vk, cmd);
+		VkBufferCopy bc = {0, 0, img.byte_size};
+		vk->vkCmdCopyBuffer(cmd, buf, stage.buf, 1, &bc);
+		barrier_all(vk, cmd);
+		return true;
+	}));
+	vk_cmd_pool_destroy(vk, &pool);
+	bool rows_ok = true;
+	for (uint32_t y = 0; y < h && rows_ok; y++) {
+		rows_ok = std::memcmp((const uint8_t *)stage.map + (size_t)y * img.row_stride, src.data() + (size_t)y * w * 4,
+		                      (size_t)w * 4) == 0;
+	}
+	CHECK(rows_ok);
+	vk->vkDestroyBuffer(vk->device, buf, nullptr);
+	vk->vkFreeMemory(vk->device, mem, nullptr);
+	x.ops.free(x.ops.ud, &img);
+
+	// More than one layer: a provider's OPAQUE_FD is linear, which is one layer.
+	r = req_of(w, h, XRT_CONV_FMT_RGBA8_UNORM, CONV_IMAGE_USAGE_PROVIDER_OUT, 2,
+	           XRT_CONV_MEM_CPU | XRT_CONV_MEM_VK_OPAQUE_FD);
+	CHECK_FALSE(x.ops.alloc(x.ops.ud, &r, &img)); // declined: the CPU allocator serves it
+	// A runtime-only image stays optimal (no pitch).
+	r = req_of(w, h, XRT_CONV_FMT_RGBA8_UNORM, CONV_IMAGE_USAGE_RENDER_TARGET | CONV_IMAGE_USAGE_EXPORT);
+	REQUIRE(x.ops.alloc(x.ops.ud, &r, &img));
+	CHECK(img.row_stride == 0u);
+	x.ops.free(x.ops.ud, &img);
+	vk_conv_gpu_set_provider_kinds(x.g, 0);
+}
+
+TEST_CASE("vk glue (Linux): the satellite GPU lane imports a host output and copies it into a runtime target",
+          "[conv_vk_gpu][fd][satellite]")
+{
+	Glue x;
+	if (!make_glue(x)) {
+		SKIP("no Vulkan device available");
+	}
+	vk_conv_gpu_caps c{};
+	vk_conv_gpu_get_caps(x.g, &c);
+	conv_host_proxy_gpu_ops lane{};
+	if ((c.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) == 0) {
+		CHECK_FALSE(vk_conv_gpu_host_lane_create(x.g, &lane));
+		SKIP("this device cannot export OPAQUE_FD memory");
+	}
+	struct vk_bundle *vk = x.vk.get();
+	CHECK(vk_conv_gpu_adapter_id(x.g) != 0u);
+	REQUIRE(vk_conv_gpu_host_lane_create(x.g, &lane));
+	REQUIRE(lane.open_output != nullptr);
+	REQUIRE(lane.copy_output != nullptr);
+
+	// The host's side (conv_host_vk.c): a buffer in the POSIX lane memory,
+	// padded rows this time (the lane honours row_stride), filled on the GPU.
+	const uint32_t w = 24, h = 9, stride = w * 4 + 32;
+	const VkDeviceSize bytes = (VkDeviceSize)stride * h;
+	VkExternalMemoryBufferCreateInfo ebi = {};
+	ebi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	VkBufferCreateInfo bci = {};
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.pNext = &ebi;
+	bci.size = bytes;
+	bci.usage = (VkBufferUsageFlags)CONV_HOST_WIRE_VK_BUFFER_USAGE;
+	VkBuffer hbuf = VK_NULL_HANDLE;
+	REQUIRE(vk->vkCreateBuffer(vk->device, &bci, nullptr, &hbuf) == VK_SUCCESS);
+	VkMemoryRequirements req;
+	vk->vkGetBufferMemoryRequirements(vk->device, hbuf, &req);
+	uint32_t type = 0;
+	REQUIRE(vk_get_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type));
+	VkExportMemoryAllocateInfo exp = {};
+	exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+	exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	VkMemoryAllocateInfo ai = {};
+	ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	ai.pNext = &exp;
+	ai.allocationSize = req.size > bytes ? req.size : bytes;
+	ai.memoryTypeIndex = type;
+	VkDeviceMemory hmem = VK_NULL_HANDLE;
+	REQUIRE(vk->vkAllocateMemory(vk->device, &ai, nullptr, &hmem) == VK_SUCCESS);
+	REQUIRE(vk->vkBindBufferMemory(vk->device, hbuf, hmem, 0) == VK_SUCCESS);
+	std::vector<uint8_t> rows((size_t)bytes, 0xEE), expect((size_t)w * h * 4);
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t i = 0; i < w * 4; i++) {
+			const uint8_t v = (uint8_t)(y * 31 + i * 5 + 1);
+			rows[(size_t)y * stride + i] = v;
+			expect[(size_t)y * w * 4 + i] = v;
+		}
+	}
+	Buffer fill;
+	REQUIRE(make_buffer(vk, fill, bytes));
+	std::memcpy(fill.map, rows.data(), rows.size());
+	struct vk_cmd_pool pool = {};
+	REQUIRE(vk_cmd_pool_init(vk, &pool, 0) == VK_SUCCESS);
+	REQUIRE(run_cmd(vk, &pool, [&](VkCommandBuffer cmd) {
+		VkBufferCopy bc = {0, 0, bytes};
+		vk->vkCmdCopyBuffer(cmd, fill.buf, hbuf, 1, &bc);
+		barrier_all(vk, cmd);
+		return true;
+	}));
+	vk_cmd_pool_destroy(vk, &pool);
+	VkMemoryGetFdInfoKHR gi = {};
+	gi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+	gi.memory = hmem;
+	gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	int fd = -1;
+	REQUIRE(vk->vkGetMemoryFdKHR(vk->device, &gi, &fd) == VK_SUCCESS);
+
+	xrt_conv_image desc{};
+	desc.memory_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+	desc.width = w;
+	desc.height = h;
+	desc.format = XRT_CONV_FMT_RGBA8_UNORM;
+	desc.row_stride = stride;
+	desc.byte_size = ai.allocationSize;
+	void *ctx = nullptr;
+	REQUIRE(lane.open_output(lane.ud, (uint64_t)(uint32_t)fd, &desc, &ctx)); // takes the fd
+	REQUIRE(ctx != nullptr);
+
+	// The runtime's target (a glue image), then the copy, then its bytes.
+	auto r = req_of(w, h, XRT_CONV_FMT_RGBA8_UNORM, CONV_IMAGE_USAGE_RENDER_TARGET);
+	xrt_conv_image target{};
+	REQUIRE(x.ops.alloc(x.ops.ud, &r, &target));
+	REQUIRE(lane.copy_output(lane.ud, ctx, &target));
+	std::vector<uint8_t> back(expect.size());
+	REQUIRE(vk_conv_gpu_read(x.g, &target, back.data(), 0));
+	CHECK(std::memcmp(back.data(), expect.data(), expect.size()) == 0);
+	// A target of another extent: refused, nothing copied.
+	auto r2 = req_of(w + 1, h, XRT_CONV_FMT_RGBA8_UNORM, CONV_IMAGE_USAGE_RENDER_TARGET);
+	xrt_conv_image other{};
+	REQUIRE(x.ops.alloc(x.ops.ud, &r2, &other));
+	CHECK_FALSE(lane.copy_output(lane.ud, ctx, &other));
+	x.ops.free(x.ops.ud, &other);
+	// Malformed descriptions: refused (and the fd closed).
+	xrt_conv_image bad = desc;
+	bad.row_stride = w * 4 - 4;
+	void *bctx = nullptr;
+	CHECK_FALSE(lane.open_output(lane.ud, (uint64_t)(uint32_t)open("/dev/null", O_RDONLY), &bad, &bctx));
+	// No fences on the POSIX lane.
+	void *fence = nullptr;
+	CHECK_FALSE(lane.open_fence(lane.ud, (uint64_t)(uint32_t)-1, &fence));
+
+	// The lane outlives the glue: once it is gone its ops fail, they never crash.
+	x.ops.free(x.ops.ud, &target);
+	vk_conv_gpu_destroy(&x.g);
+	CHECK_FALSE(lane.copy_output(lane.ud, ctx, &target));
+	lane.close_output(lane.ud, ctx);
+	lane.destroy(lane.ud);
+	vk->vkDestroyBuffer(vk->device, hbuf, nullptr);
+	vk->vkFreeMemory(vk->device, hmem, nullptr);
 }
 #endif
 

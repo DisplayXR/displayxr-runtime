@@ -55,8 +55,10 @@ checkout. Requires `gh` (authenticated), `adb`, and a connected device.
 
 | flag | effect |
 |---|---|
-| *(none)* | runtime (**Leia** variant) + all five demos |
+| *(none)* | runtime (**Leia** variant) + Model Viewer, Media Player, Splat Viewer |
+| `--with-avatar`, `--with-earthview` | also installs that optional demo |
 | `--with-browser` | also installs the DisplayXR Browser APK |
+| `--with-all` | all three opt-ins above |
 | `--neutral` | installs the vendor-neutral runtime instead of the Leia one |
 | `--list` | print what *would* install and exit — no device writes |
 | `--force-reinstall` | uninstall first. **Wipes app data**, including EarthView's saved Google Maps API key. Without it installs are `adb install -r` upgrades and the key survives. |

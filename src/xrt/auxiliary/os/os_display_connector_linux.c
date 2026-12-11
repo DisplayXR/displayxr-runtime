@@ -30,6 +30,7 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,14 +70,6 @@ os_display_connector_normalise(const char *in, char *out, size_t out_size)
 #define MAX_CONNECTORS 32
 #define MUTTER_TIMEOUT_MS 500
 
-struct connector_mode
-{
-	char name[64]; // normalised
-	uint32_t w, h;
-	double scale;         // 0 = unknown
-	uint32_t refresh_mhz; // current mode's refresh, 0 = unknown
-	uint32_t pw, ph;      // the preferred mode (`is-preferred`), 0 = unknown
-};
 
 // Local declarations of the libdbus ABI used here (stable since dbus 1.0).
 typedef struct os_dbus_connection os_dbus_connection;
@@ -97,6 +90,7 @@ typedef struct
 #define OS_DBUS_TYPE_INT32 'i'
 #define OS_DBUS_TYPE_DOUBLE 'd'
 #define OS_DBUS_TYPE_BOOLEAN 'b'
+#define OS_DBUS_TYPE_UINT32 'u'
 
 struct dbus_fns
 {
@@ -227,12 +221,38 @@ dict_bool(struct dbus_fns *f, os_dbus_iter *dict_array, const char *key)
 	return false;
 }
 
-static struct connector_mode *
-find_connector(struct connector_mode *cm, uint32_t count, const char *norm)
+//! In an `a{sv}`, the uint32 value of key @p key (false when absent).
+static bool
+dict_u32(struct dbus_fns *f, os_dbus_iter *dict_array, const char *key, uint32_t *out)
 {
-	for (uint32_t i = 0; i < count; i++) {
-		if (strcmp(cm[i].name, norm) == 0) {
-			return &cm[i];
+	if (f->message_iter_get_arg_type(dict_array) != OS_DBUS_TYPE_ARRAY) {
+		return false;
+	}
+	os_dbus_iter d;
+	f->message_iter_recurse(dict_array, &d);
+	while (f->message_iter_get_arg_type(&d) == OS_DBUS_TYPE_DICT_ENTRY) {
+		os_dbus_iter e;
+		f->message_iter_recurse(&d, &e);
+		const char *k = NULL;
+		if (iter_take(f, &e, OS_DBUS_TYPE_STRING, &k) && k != NULL && strcmp(k, key) == 0 &&
+		    f->message_iter_get_arg_type(&e) == OS_DBUS_TYPE_VARIANT) {
+			os_dbus_iter v;
+			f->message_iter_recurse(&e, &v);
+			return iter_take(f, &v, OS_DBUS_TYPE_UINT32, out);
+		}
+		f->message_iter_next(&d);
+	}
+	return false;
+}
+
+static struct os_display_mutter_monitor *
+find_mutter_monitor(struct os_display_mutter_state *st, const char *norm)
+{
+	for (uint32_t i = 0; i < st->count; i++) {
+		char n[64];
+		os_display_connector_normalise(st->monitors[i].connector, n, sizeof(n));
+		if (strcmp(n, norm) == 0) {
+			return &st->monitors[i];
 		}
 	}
 	return NULL;
@@ -246,22 +266,153 @@ find_connector(struct connector_mode *cm, uint32_t count, const char *norm)
  *
  * Monitors give each connector's current mode (the mode whose properties carry
  * `is-current`) and its preferred mode (`is-preferred`); logical monitors give
- * the scale each connector is painted at.
+ * the position, scale, transform and primary flag each connector is placed
+ * with; the properties give the `layout-mode`.
  */
-static uint32_t
-query_mutter(struct connector_mode *out, uint32_t max)
+static bool
+parse_state(struct dbus_fns *f, os_dbus_message *reply, struct os_display_mutter_state *st)
 {
+	memset(st, 0, sizeof(*st));
+	os_dbus_iter top;
+	if (!f->message_iter_init(reply, &top)) {
+		return false;
+	}
+	f->message_iter_next(&top); // serial
+
+	// Physical monitors: connector + current mode.
+	if (f->message_iter_get_arg_type(&top) != OS_DBUS_TYPE_ARRAY) {
+		return false;
+	}
+	os_dbus_iter mons;
+	f->message_iter_recurse(&top, &mons);
+	while (f->message_iter_get_arg_type(&mons) == OS_DBUS_TYPE_STRUCT &&
+	       st->count < OS_DISPLAY_MUTTER_MAX_MONITORS) {
+		os_dbus_iter mon;
+		f->message_iter_recurse(&mons, &mon);
+		const char *connector = NULL;
+		if (read_spec_connector(f, &mon, &connector) && connector != NULL && connector[0] != '\0') {
+			struct os_display_mutter_monitor *c = &st->monitors[st->count++];
+			(void)snprintf(c->connector, sizeof(c->connector), "%s", connector);
+			f->message_iter_next(&mon); // past the spec, to the modes array
+			if (f->message_iter_get_arg_type(&mon) == OS_DBUS_TYPE_ARRAY) {
+				os_dbus_iter modes;
+				f->message_iter_recurse(&mon, &modes);
+				while (f->message_iter_get_arg_type(&modes) == OS_DBUS_TYPE_STRUCT) {
+					os_dbus_iter m;
+					f->message_iter_recurse(&modes, &m);
+					const char *id = NULL;
+					int32_t w = 0, h = 0;
+					double refresh = 0, pref = 0;
+					if (iter_take(f, &m, OS_DBUS_TYPE_STRING, &id) &&
+					    iter_take(f, &m, OS_DBUS_TYPE_INT32, &w) &&
+					    iter_take(f, &m, OS_DBUS_TYPE_INT32, &h) &&
+					    iter_take(f, &m, OS_DBUS_TYPE_DOUBLE, &refresh) &&
+					    iter_take(f, &m, OS_DBUS_TYPE_DOUBLE, &pref)) {
+						f->message_iter_next(&m); // supported scales
+						if (dict_bool(f, &m, "is-current") && w > 0 && h > 0) {
+							c->mode_w = (uint32_t)w;
+							c->mode_h = (uint32_t)h;
+							c->refresh_mhz =
+							    refresh > 0.0 ? (uint32_t)(refresh * 1000.0 + 0.5) : 0u;
+						}
+						if (dict_bool(f, &m, "is-preferred") && w > 0 && h > 0) {
+							c->pref_w = (uint32_t)w;
+							c->pref_h = (uint32_t)h;
+						}
+					}
+					f->message_iter_next(&modes);
+				}
+			}
+		}
+		f->message_iter_next(&mons);
+	}
+	f->message_iter_next(&top);
+
+	// Logical monitors: where and at what scale each connector is placed.
+	if (f->message_iter_get_arg_type(&top) == OS_DBUS_TYPE_ARRAY) {
+		os_dbus_iter lms;
+		f->message_iter_recurse(&top, &lms);
+		while (f->message_iter_get_arg_type(&lms) == OS_DBUS_TYPE_STRUCT) {
+			os_dbus_iter lm;
+			f->message_iter_recurse(&lms, &lm);
+			int32_t x = 0, y = 0;
+			double scale = 0.0;
+			uint32_t transform = 0, primary = 0;
+			if (iter_take(f, &lm, OS_DBUS_TYPE_INT32, &x) && iter_take(f, &lm, OS_DBUS_TYPE_INT32, &y) &&
+			    iter_take(f, &lm, OS_DBUS_TYPE_DOUBLE, &scale) &&
+			    iter_take(f, &lm, OS_DBUS_TYPE_UINT32, &transform) &&
+			    iter_take(f, &lm, OS_DBUS_TYPE_BOOLEAN, &primary) &&
+			    f->message_iter_get_arg_type(&lm) == OS_DBUS_TYPE_ARRAY) {
+				os_dbus_iter specs;
+				f->message_iter_recurse(&lm, &specs);
+				while (f->message_iter_get_arg_type(&specs) == OS_DBUS_TYPE_STRUCT) {
+					const char *connector = NULL;
+					if (read_spec_connector(f, &specs, &connector) && connector != NULL) {
+						char norm[64];
+						os_display_connector_normalise(connector, norm, sizeof(norm));
+						struct os_display_mutter_monitor *c = find_mutter_monitor(st, norm);
+						if (c != NULL) {
+							c->placed = true;
+							c->logical_x = x;
+							c->logical_y = y;
+							c->scale = scale > 0.0 ? scale : 0.0;
+							c->transform = transform;
+							c->primary = primary != 0;
+						}
+					}
+					f->message_iter_next(&specs);
+				}
+			}
+			f->message_iter_next(&lms);
+		}
+	}
+	f->message_iter_next(&top);
+
+	// Properties: the layout mode (absent on a Mutter too old to have one,
+	// which only ever had the logical layout).
+	uint32_t layout = 0;
+	if (dict_u32(f, &top, "layout-mode", &layout) &&
+	    (layout == OS_DISPLAY_MUTTER_LAYOUT_LOGICAL || layout == OS_DISPLAY_MUTTER_LAYOUT_PHYSICAL)) {
+		st->layout = (enum os_display_mutter_layout)layout;
+	}
+	return true;
+}
+
+bool
+os_display_mutter_parse_reply(void *dbus_message, struct os_display_mutter_state *out)
+{
+	if (dbus_message == NULL || out == NULL) {
+		return false;
+	}
+	struct dbus_fns f;
+	if (!dbus_fns_load(&f)) {
+		memset(out, 0, sizeof(*out));
+		return false;
+	}
+	const bool ok = parse_state(&f, (os_dbus_message *)dbus_message, out);
+	dlclose(f.lib);
+	return ok;
+}
+
+bool
+os_display_mutter_query(struct os_display_mutter_state *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+
 	char address[600];
 	if (!session_bus_address(address, sizeof(address))) {
-		return 0;
+		return false;
 	}
 
 	struct dbus_fns f;
 	if (!dbus_fns_load(&f)) {
-		return 0;
+		return false;
 	}
 
-	uint32_t count = 0;
+	bool ok = false;
 	os_dbus_connection *conn = f.connection_open_private(address, NULL);
 	if (conn == NULL) {
 		goto out_lib;
@@ -282,111 +433,105 @@ query_mutter(struct connector_mode *out, uint32_t max)
 	if (reply == NULL) {
 		goto out_conn; // not GNOME, or Mutter did not answer in time
 	}
-
-	os_dbus_iter top;
-	if (!f.message_iter_init(reply, &top)) {
-		goto out_reply;
-	}
-	f.message_iter_next(&top); // serial
-
-	// Physical monitors: connector + current mode.
-	if (f.message_iter_get_arg_type(&top) == OS_DBUS_TYPE_ARRAY) {
-		os_dbus_iter mons;
-		f.message_iter_recurse(&top, &mons);
-		while (f.message_iter_get_arg_type(&mons) == OS_DBUS_TYPE_STRUCT && count < max) {
-			os_dbus_iter mon;
-			f.message_iter_recurse(&mons, &mon);
-			const char *connector = NULL;
-			if (read_spec_connector(&f, &mon, &connector) && connector != NULL) {
-				f.message_iter_next(&mon); // past the spec, to the modes array
-				uint32_t cw = 0, ch = 0, pw = 0, ph = 0;
-				double crefresh = 0.0;
-				if (f.message_iter_get_arg_type(&mon) == OS_DBUS_TYPE_ARRAY) {
-					os_dbus_iter modes;
-					f.message_iter_recurse(&mon, &modes);
-					while (f.message_iter_get_arg_type(&modes) == OS_DBUS_TYPE_STRUCT) {
-						os_dbus_iter m;
-						f.message_iter_recurse(&modes, &m);
-						const char *id = NULL;
-						int32_t w = 0, h = 0;
-						double refresh = 0, pref = 0;
-						if (iter_take(&f, &m, OS_DBUS_TYPE_STRING, &id) &&
-						    iter_take(&f, &m, OS_DBUS_TYPE_INT32, &w) &&
-						    iter_take(&f, &m, OS_DBUS_TYPE_INT32, &h) &&
-						    iter_take(&f, &m, OS_DBUS_TYPE_DOUBLE, &refresh) &&
-						    iter_take(&f, &m, OS_DBUS_TYPE_DOUBLE, &pref)) {
-							f.message_iter_next(&m); // supported scales
-							if (dict_bool(&f, &m, "is-current") && w > 0 && h > 0) {
-								cw = (uint32_t)w;
-								ch = (uint32_t)h;
-								crefresh = refresh;
-							}
-							if (dict_bool(&f, &m, "is-preferred") && w > 0 && h > 0) {
-								pw = (uint32_t)w;
-								ph = (uint32_t)h;
-							}
-						}
-						f.message_iter_next(&modes);
-					}
-				}
-				if (cw > 0 && ch > 0) {
-					struct connector_mode *c = &out[count++];
-					memset(c, 0, sizeof(*c));
-					os_display_connector_normalise(connector, c->name, sizeof(c->name));
-					c->w = cw;
-					c->h = ch;
-					c->refresh_mhz = crefresh > 0.0 ? (uint32_t)(crefresh * 1000.0 + 0.5) : 0u;
-					c->pw = pw;
-					c->ph = ph;
-				}
-			}
-			f.message_iter_next(&mons);
-		}
-	}
-	f.message_iter_next(&top);
-
-	// Logical monitors: the scale each connector is painted at.
-	if (f.message_iter_get_arg_type(&top) == OS_DBUS_TYPE_ARRAY) {
-		os_dbus_iter lms;
-		f.message_iter_recurse(&top, &lms);
-		while (f.message_iter_get_arg_type(&lms) == OS_DBUS_TYPE_STRUCT) {
-			os_dbus_iter lm;
-			f.message_iter_recurse(&lms, &lm);
-			int32_t x = 0, y = 0;
-			double scale = 0.0;
-			if (iter_take(&f, &lm, OS_DBUS_TYPE_INT32, &x) && iter_take(&f, &lm, OS_DBUS_TYPE_INT32, &y) &&
-			    iter_take(&f, &lm, OS_DBUS_TYPE_DOUBLE, &scale)) {
-				f.message_iter_next(&lm); // transform
-				f.message_iter_next(&lm); // primary
-				if (f.message_iter_get_arg_type(&lm) == OS_DBUS_TYPE_ARRAY) {
-					os_dbus_iter specs;
-					f.message_iter_recurse(&lm, &specs);
-					while (f.message_iter_get_arg_type(&specs) == OS_DBUS_TYPE_STRUCT) {
-						const char *connector = NULL;
-						if (read_spec_connector(&f, &specs, &connector) && connector != NULL) {
-							char norm[64];
-							os_display_connector_normalise(connector, norm, sizeof(norm));
-							struct connector_mode *c = find_connector(out, count, norm);
-							if (c != NULL && scale > 0.0) {
-								c->scale = scale;
-							}
-						}
-						f.message_iter_next(&specs);
-					}
-				}
-			}
-			f.message_iter_next(&lms);
-		}
-	}
-
-out_reply:
+	ok = parse_state(&f, reply, out);
 	f.message_unref(reply);
+
 out_conn:
 	f.connection_close(conn);
 	f.connection_unref(conn);
 out_lib:
 	dlclose(f.lib);
-	return count;
+	return ok;
+}
+
+
+/*
+ *
+ * Mutter's layout as an X11-space monitor list (the no-DISPLAY fallback).
+ *
+ */
+
+static int32_t
+round_half_away(double v)
+{
+	return (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+uint32_t
+os_display_mutter_to_desktop(const struct os_display_mutter_state *state,
+                             struct os_display_desktop_info *out,
+                             uint32_t max)
+{
+	if (state == NULL || out == NULL || max == 0) {
+		return 0;
+	}
+	memset(out, 0, sizeof(*out) * max);
+
+	const bool physical = state->layout == OS_DISPLAY_MUTTER_LAYOUT_PHYSICAL;
+	const uint32_t count =
+	    state->count < OS_DISPLAY_MUTTER_MAX_MONITORS ? state->count : OS_DISPLAY_MUTTER_MAX_MONITORS;
+
+	// The X root's global scale G (see the header): 1 in PHYSICAL layout,
+	// else ceil(largest scale) — Mutter's xwayland-native-scaling factor.
+	double g = 1.0;
+	if (!physical) {
+		for (uint32_t i = 0; i < count; i++) {
+			const struct os_display_mutter_monitor *m = &state->monitors[i];
+			if (m->placed && m->mode_w > 0 && m->scale > 0.0) {
+				const double c = ceil(m->scale - 1e-4);
+				if (c > g) {
+					g = c;
+				}
+			}
+		}
+	}
+
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < count && n < max; i++) {
+		const struct os_display_mutter_monitor *m = &state->monitors[i];
+		if (!m->placed || m->mode_w == 0 || m->mode_h == 0) {
+			continue; // disabled connector: not placeable
+		}
+		const bool swap = (m->transform & 1u) != 0; // 90 / 270, flipped or not
+		const uint32_t dev_w = swap ? m->mode_h : m->mode_w;
+		const uint32_t dev_h = swap ? m->mode_w : m->mode_h;
+		const double scale = m->scale > 0.0 ? m->scale : 1.0;
+
+		// The logical monitor's extent in the layout's own units.
+		const double lw = physical ? (double)dev_w : (double)dev_w / scale;
+		const double lh = physical ? (double)dev_h : (double)dev_h / scale;
+
+		struct os_display_desktop_info *o = &out[n++];
+		o->left = round_half_away((double)m->logical_x * g);
+		o->top = round_half_away((double)m->logical_y * g);
+		o->width = (uint32_t)round_half_away(lw * g);
+		o->height = (uint32_t)round_half_away(lh * g);
+		o->is_primary = m->primary;
+		o->width_in_caller_dpi = o->width;
+		o->height_in_caller_dpi = o->height;
+		(void)snprintf(o->device_name, sizeof(o->device_name), "%s", m->connector);
+		o->native_width = m->mode_w;
+		o->native_height = m->mode_h;
+		o->scale = m->scale;
+		o->native_source = OS_DISPLAY_NATIVE_SOURCE_COMPOSITOR;
+		o->native_refresh_mhz = m->refresh_mhz;
+		o->preferred_width = m->pref_w;
+		o->preferred_height = m->pref_h;
+		o->rect_source = OS_DISPLAY_RECT_SOURCE_COMPOSITOR;
+	}
+	return n;
+}
+
+enum os_display_rect_source
+os_display_linux_pick_rect_source(uint32_t x11_count, uint32_t compositor_count)
+{
+	if (x11_count > 0) {
+		return OS_DISPLAY_RECT_SOURCE_WINDOW_SYSTEM;
+	}
+	if (compositor_count > 0) {
+		return OS_DISPLAY_RECT_SOURCE_COMPOSITOR;
+	}
+	return OS_DISPLAY_RECT_SOURCE_NONE;
 }
 
 
@@ -486,8 +631,8 @@ os_display_connector_annotate(struct os_display_desktop_info *mons, uint32_t cou
 		return;
 	}
 
-	struct connector_mode mutter[MAX_CONNECTORS];
-	const uint32_t mutter_count = query_mutter(mutter, MAX_CONNECTORS);
+	struct os_display_mutter_state mutter;
+	(void)os_display_mutter_query(&mutter);
 
 	struct drm_connector drm[MAX_CONNECTORS];
 	const uint32_t drm_count = enumerate_drm(drm, MAX_CONNECTORS);
@@ -500,14 +645,14 @@ os_display_connector_annotate(struct os_display_desktop_info *mons, uint32_t cou
 			continue;
 		}
 
-		const struct connector_mode *mc = find_connector(mutter, mutter_count, norm);
-		if (mc != NULL) {
-			m->native_width = mc->w;
-			m->native_height = mc->h;
+		const struct os_display_mutter_monitor *mc = find_mutter_monitor(&mutter, norm);
+		if (mc != NULL && mc->mode_w > 0 && mc->mode_h > 0) {
+			m->native_width = mc->mode_w;
+			m->native_height = mc->mode_h;
 			m->scale = mc->scale;
 			m->native_refresh_mhz = mc->refresh_mhz;
-			m->preferred_width = mc->pw;
-			m->preferred_height = mc->ph;
+			m->preferred_width = mc->pref_w;
+			m->preferred_height = mc->pref_h;
 			m->native_source = OS_DISPLAY_NATIVE_SOURCE_COMPOSITOR;
 			continue;
 		}

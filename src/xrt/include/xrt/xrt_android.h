@@ -36,6 +36,11 @@ enum xrt_android_lifecycle_event
 	XRT_ANDROID_LIVECYCLE_EVENT_ON_RESUME = 1 << 3,
 	XRT_ANDROID_LIVECYCLE_EVENT_ON_START = 1 << 4,
 	XRT_ANDROID_LIVECYCLE_EVENT_ON_STOP = 1 << 5,
+	//! The current Activity's window gained input focus (not a lifecycle state:
+	//! in multi-window several Activities are resumed but only one has focus).
+	XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_GAINED = 1 << 6,
+	//! The current Activity's window lost input focus.
+	XRT_ANDROID_LIVECYCLE_EVENT_ON_WINDOW_FOCUS_LOST = 1 << 7,
 };
 
 /*!

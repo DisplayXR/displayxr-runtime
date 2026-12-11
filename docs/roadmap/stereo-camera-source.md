@@ -266,6 +266,19 @@ against the sim fake).
   source; **budget: ≤ 2 ms per frame on the camera thread**, above which the rows split across
   threads (`u_stereo_rectify_lut_apply_rows`) or the GPU backend takes over. Setup (geometry + both
   LUTs) 9–18 ms, once per calibration; LUT memory 6 bytes per output sample (3.7 MB + 0.9 MB).
+- **Coarse-grid remap (default on arm64).** The per-pixel taps stream 13.8 MB per 2×1280×720
+  NV12 pair, which made the remap memory-bound on an Android 13 tablet (~10 ms per pair idle,
+  18–28 ms under a video call). The CPU backend now keeps the exact source position only every
+  8 or 16 output samples (16.16 fixed point, a few KB), interpolates it per row and steps it along
+  each span, with NEON kernels on arm64 (8 samples per step; the gather is a table lookup into
+  32-byte windows of at most three source rows). The step is picked per plane by measurement at
+  LUT build: the coarsest of 16 / 8 whose interpolated position stays within 0.05 source samples
+  of the exact map on every valid sample, else the taps. Border samples stay exact (a validity bit
+  per sample, the taps' clamp). Host (M-series, -O3) per 2×1280×720 NV12 pair: taps 3.9 ms, grid
+  NEON 2.0 ms; the scalar grid kernel is slower than the taps on a desktop core (5.0 ms), so
+  off arm64 the taps stay the default. `DXR_STEREO_RECTIFY_GRID` (0 = taps, 1 = auto grid, 8 / 16 /
+  32 = forced step) and `DXR_STEREO_RECTIFY_NEON=0` (scalar grid) for A/B; the service's
+  `rectify … ms` stats line names the active path per plane.
 - **Online vertical-alignment refinement** (`auxiliary/util/u_stereo_vrefine.{h,c}` + the service
   worker). Why: on a Leia SR laptop the rectified rows were still +1.71 px apart, and OpenCV's own
   `stereoRectify` on the same frame and calibration gave the same +1.71 px — the stored calibration
@@ -282,7 +295,12 @@ against the sim fake).
   an open or an update, then one ≥ 3-frame window every 30 s; 2.7 ms per measurement at -O2 on the
   worker (< 0.4 ms per frame amortised at 30 Hz), 8 ms per rebuild. Safety: |a| ≤ 6 px,
   |b| ≤ 2 px / 100 px, ≥ 50 matches over ≥ 3 frames, re-verified on every re-open, WARN on first
-  application and INFO after, `DXR_STEREO_CAMERA_REFINE=0` kill switch. Fake:
+  application and INFO after, `DXR_STEREO_CAMERA_REFINE=0` kill switch. A sample of a frame no
+  stream takes RECTIFIED (a RAW-only camera, or a frame the rectify gate skipped) is rectified by
+  the worker itself, luma only, from a copy of the frame's luma: the camera thread never remaps a
+  frame nobody reads (`DXR_STEREO_CAMERA_REFINE_OFFTHREAD=0` = the camera thread remaps the whole
+  frame for the sample, as before; at 2x1920x1440 that held the frame path 30 - 60 ms per sample
+  on an Android 13 tablet). The 10 s rectify-cost WARN reports the worker's share. Fake:
   `SIM_DISPLAY_FAKE_STEREO_CAMERA_DY` / `_DY_SLOPE` (px, px per 100 px) inject an uncalibrated
   misalignment. `probe` prints the state, the applied a/b and dy before → after.
   Tests (`tests_stereo_vrefine`): the fake with the SR model (+2.6 px, −0.47 px / 100 px) converges

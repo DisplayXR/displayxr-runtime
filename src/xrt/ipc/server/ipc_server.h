@@ -234,6 +234,14 @@ struct ipc_client_state
 	//! late to be honoured and is refused.
 	bool handles_sent;
 
+	/*!
+	 * A handler's one-line reason for the failure it is about to return,
+	 * folded into the failure ring by the dispatch hook of a `record_failure`
+	 * call (@ref ipc_server_note_call_failure) and cleared there. Written and
+	 * read on this client's own thread only.
+	 */
+	char failure_detail[96];
+
 #ifdef XRT_OS_LINUX // desktop Linux (v10 dma-buf) + Android (v20 sync_file)
 	/*!
 	 * XR_DXR_weave v10 (#1699) / v20 (Android): fds this process handed to a
@@ -288,6 +296,20 @@ struct ipc_client_state
 	 * connections. Every stream it owns is destroyed at client teardown.
 	 */
 	uint64_t stereo_camera_owner;
+
+	/*!
+	 * XR_DXR_stereo_camera v9 (§5.10): what the last GPU-frame reply handed the
+	 * generated dispatch to send — the manager's own buffer references and
+	 * acquire-fence dups. The dispatch sends a handler's out handles after it
+	 * returns (manager lock released) and has no post-send hook, so they are
+	 * kept until that reply is on the wire: released by the next GPU-frame call
+	 * on this connection (strictly request/reply, so the reply went out), or at
+	 * teardown. Count-based, so a zeroed client state is empty.
+	 */
+	void *stereo_camera_sent_buffers[2];
+	uint32_t stereo_camera_sent_buffer_count;
+	int stereo_camera_sent_fences[2];
+	uint32_t stereo_camera_sent_fence_count;
 
 	/*!
 	 * ADR-061: the session opted out of app share (XrSessionShareabilityDXR
@@ -568,6 +590,9 @@ struct ipc_server
 	//! Workspace mode: multi-compositor with shared window for all clients.
 	bool workspace_mode;
 
+	//! ADR-066 C1: the head's slot-table generation last copied into the clients' shm (main loop).
+	uint32_t rendering_mode_generation_synced;
+
 	//! PID of the IPC client that activated workspace mode. Captured at
 	//! ipc_handle_workspace_activate; checked in common_shutdown so that
 	//! abrupt controller-process death (e.g. orchestrator killing the
@@ -791,6 +816,19 @@ ipc_server_set_workspace_pid_provider(ipc_server_workspace_pid_provider_fn fn);
  */
 unsigned long
 ipc_server_get_orchestrator_workspace_pid(void);
+
+/*!
+ * ADR-047 Amendment 10 over IPC: the rendering-mode table client @p ics's app
+ * is told - computed from where its window is (its own weave engine's /
+ * per-client segment manager's table, else that of a session weaving the same
+ * window). Invalid = the head's table. Called by the main loop with
+ * global_state.lock held: leaf compositor locks only.
+ */
+struct xrt_effective_mode_table;
+void
+ipc_server_client_effective_table(struct ipc_server *s,
+                                  volatile struct ipc_client_state *ics,
+                                  struct xrt_effective_mode_table *out);
 
 /*!
  * #960: class-verification provider. The IPC server verifies a client's declared
@@ -1055,6 +1093,32 @@ ipc_server_status_get_conv_task(struct ipc_server *s,
                                 uint32_t index,
                                 struct xrt_status_conv_task *out_row,
                                 struct xrt_status_generation *out_generation);
+
+/*!
+ * The failure ring (status snapshot `recent_failures` + each client row's
+ * `last_error`): called by the generated dispatch after a call marked
+ * `record_failure` in proto.json returns @p xret != XRT_SUCCESS. Records
+ * time, client, @p call, the result's name and the handler's
+ * `failure_detail` (then clears it). An identical failure (same client, call
+ * and result) as the newest row only bumps that row's `repeat`, so a call that
+ * fails every frame costs one row. No logging here: the handlers log.
+ */
+void
+ipc_server_note_call_failure(volatile struct ipc_client_state *ics, const char *call, xrt_result_t xret);
+
+/*!
+ * Set @p ics's `failure_detail` (printf-style) for the failure the handler is
+ * about to return. Only meaningful in a `record_failure` call.
+ */
+void
+ipc_server_set_failure_detail(volatile struct ipc_client_state *ics, const char *fmt, ...) XRT_PRINTF_FORMAT(2, 3);
+
+/*!
+ * `system_get_recent_failure(index)`: row @p index of the failure ring, newest
+ * first. XRT_ERROR_FEATURE_NOT_SUPPORTED past the end.
+ */
+xrt_result_t
+ipc_server_status_get_recent_failure(struct ipc_server *s, uint32_t index, struct xrt_status_failure *out_row);
 /*!
  * Bump the `conversion` counter from an event site (the conversion core calls
  * it per readiness transition when it has no generation callback). Leaf lock.

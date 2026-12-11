@@ -69,7 +69,7 @@ add_screen(xrt_status_snapshot &s, uint64_t id, const char *plugin, uint32_t con
 	SET(sc.key, sc.index == 0 ? "AUO-B194-00000000@DISPLAY1" : "AUO-B194-00000000@DISPLAY5");
 	SET(sc.edid.manufacturer, "AUO");
 	SET(sc.edid.product, "B194");
-	sc.desktop = {sc.index == 0 ? 0 : 3840, 0, 3840, 2160, 2.5f};
+	sc.desktop = {sc.index == 0 ? 0 : 3840, 0, 3840, 2160, 2.5f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	sc.native = {3840, 2160, 60000, true, XRT_STATUS_NATIVE_BASIS_DESKTOP, 0, 0};
 	sc.physical = {344, 194, XRT_STATUS_MM_SOURCE_PLUGIN};
 	sc.roles.os_main = sc.index == 0;
@@ -218,7 +218,7 @@ TEST_CASE("status: compositor native rule — scaled GNOME Wayland, current == p
 	// ds1-linux: eDP-1 at 167 %. Mutter: current 2880x1800 == preferred; the
 	// desktop rect is XWayland's logical 3456x2160.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 3456, 2160, 1.6667f};
+	s->screens[0].desktop = {0, 0, 3456, 2160, 1.6667f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2880, 1800, 2880, 1800, 3456, 2160);
 	CHECK(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.basis == XRT_STATUS_NATIVE_BASIS_COMPOSITOR);
@@ -231,7 +231,7 @@ TEST_CASE("status: compositor native rule — scaled GNOME Wayland, current == p
 TEST_CASE("status: compositor native rule — current mode is not the preferred one", "[status][warnings][native]")
 {
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 2304, 1440, 1.0f};
+	s->screens[0].desktop = {0, 0, 2304, 1440, 1.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2304, 1440, 2880, 1800, 2304, 1440);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.width == 2880); // native = the preferred mode
@@ -261,7 +261,7 @@ TEST_CASE("status: no compositor info keeps the desktop-rect rule", "[status][wa
 	CHECK(screen_codes(*s, 0).empty());
 
 	// The same scaled rect with no compositor facts: the old rule fires.
-	s->screens[0].desktop = {0, 0, 3456, 2160, 0.0f};
+	s->screens[0].desktop = {0, 0, 3456, 2160, 0.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve(&s->screens[0].native, 2880, 1800, 0, 0, 3456, 2160);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -275,7 +275,7 @@ TEST_CASE("status: macOS backing rule — Retina default mode is native", "[stat
 	// 14" MacBook Pro default: looks like 1512x982 points @2x = 3024x1964
 	// backing on a 3024x1964 panel. The desktop rect is in points.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f};
+	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3024, 1964, 3024, 1964);
 	CHECK(s->screens[0].native.is_native);
 	CHECK(s->screens[0].native.basis == XRT_STATUS_NATIVE_BASIS_BACKING);
@@ -290,7 +290,7 @@ TEST_CASE("status: macOS backing rule — More Space scaled mode warns", "[statu
 {
 	// looks like 1800x1169 @2x = 3600x2338 backing, downsampled to the panel.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1800, 1169, 2.0f};
+	s->screens[0].desktop = {0, 0, 1800, 1169, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3600, 2338, 3024, 1964);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -307,7 +307,7 @@ TEST_CASE("status: macOS backing rule — Larger Text scaled mode warns", "[stat
 {
 	// looks like 1280x831 @2x = 2560x1662 backing, upsampled to the panel.
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1280, 831, 2.0f};
+	s->screens[0].desktop = {0, 0, 1280, 831, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 2560, 1662, 3024, 1964);
 	CHECK_FALSE(s->screens[0].native.is_native);
 	u_status_warnings_derive(s.get());
@@ -319,7 +319,7 @@ TEST_CASE("status: macOS backing rule — Larger Text scaled mode warns", "[stat
 TEST_CASE("status: macOS backing rule — unknown panel grid never warns", "[status][warnings][native]")
 {
 	auto s = healthy();
-	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f};
+	s->screens[0].desktop = {0, 0, 1512, 982, 2.0f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 	u_status_native_resolve_backing(&s->screens[0].native, 3024, 1964, 0, 0);
 	CHECK(s->screens[0].native.width == 0);
 	CHECK(s->screens[0].native.current_width == 3024);
@@ -399,6 +399,49 @@ TEST_CASE("status: CLAIM_FORCED is info on a screen a per-screen preference forc
 		s->screens[0].claim.preferred_source = XRT_STATUS_PREF_SOURCE_ENV;
 		u_status_warnings_derive(s.get());
 		CHECK(screen_codes(*s, 0).empty());
+	}
+}
+
+TEST_CASE("status: a desktop position that is unknown or compositor-read warns, with the fix", "[status][warnings]")
+{
+	// ds1-linux 2026-11-30: the service lost DISPLAY / WAYLAND_DISPLAY and
+	// weaved a panel at x = 3456 as if at (0, 0), with nothing anywhere saying
+	// so. An unknown origin is critical; one read from the compositor is right
+	// but the environment wants fixing. Both name the command.
+	auto s = healthy();
+	s->screens[0].desktop.source = XRT_STATUS_DESKTOP_SOURCE_UNKNOWN;
+	s->screens[1].desktop.source = XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR;
+	u_status_warnings_derive(s.get());
+	REQUIRE(screen_codes(*s, 0) == V{"DESKTOP_ORIGIN_UNKNOWN"});
+	CHECK(s->screens[0].warnings[0].level == XRT_STATUS_LEVEL_CRITICAL);
+	CHECK(std::string(s->screens[0].warnings[0].text)
+	          .find("systemctl --user import-environment DISPLAY "
+	                "WAYLAND_DISPLAY") != std::string::npos);
+	REQUIRE(screen_codes(*s, 1) == V{"DESKTOP_FROM_COMPOSITOR"});
+	CHECK(s->screens[1].warnings[0].level == XRT_STATUS_LEVEL_WARN);
+	CHECK(std::string(s->screens[1].warnings[0].text).find("import-environment DISPLAY WAYLAND_DISPLAY") !=
+	      std::string::npos);
+
+	json_doc_light d(*s);
+	const cJSON *scr = cJSON_GetObjectItem(d.root, "screens");
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetArrayItem(scr, 0), "desktop"), "source")
+	                      ->valuestring) == "unknown");
+	CHECK(std::string(cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetArrayItem(scr, 1), "desktop"), "source")
+	                      ->valuestring) == "compositor");
+
+	SECTION("an unclaimed screen is not the panel: no warning")
+	{
+		s->screens[0].claim.plugin_id[0] = '\0';
+		u_status_warnings_derive(s.get());
+		CHECK(screen_codes(*s, 0).empty());
+	}
+	SECTION("the window system is the normal case")
+	{
+		s->screens[0].desktop.source = XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM;
+		s->screens[1].desktop.source = XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM;
+		u_status_warnings_derive(s.get());
+		CHECK(screen_codes(*s, 0).empty());
+		CHECK(screen_codes(*s, 1).empty());
 	}
 }
 
@@ -768,10 +811,12 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 	CHECK(std::string(d.root->child->string) == "schema");
 	CHECK(d.root->child->valuedouble == XRT_STATUS_SCHEMA);
 
-	CHECK(keys(d.root) ==
-	      V{"schema", "source", "generation", "runtime", "plugins", "screens", "clients", "workspace", "warnings",
-	        "conv_providers", "conv_tasks", "input_holders",
-	        "dp_preference"}); // ADR-053 (#2006), ADR-034 Am.5 (#2181), global DP choice: keys only added, schema 1
+	CHECK(keys(d.root) == V{"schema", "source", "generation", "runtime", "plugins", "screens", "clients",
+	                        "workspace", "warnings", "conv_providers", "conv_tasks", "input_holders",
+	                        "dp_preference", "source_reason", "source_detail", "service", "reporter",
+	                        "recent_failures", "client_failures"}); // keys only added, schema 1: ADR-053 (#2006),
+	                                                                // ADR-034 Am.5 (#2181), global DP choice, why
+	                                                                // headless, service, reporter, failures
 	CHECK(keys(cJSON_GetObjectItem(d.root, "dp_preference")) == V{"plugin_id", "source"});
 	CHECK(str(d.root, "source") == "service");
 	CHECK(keys(cJSON_GetObjectItem(d.root, "generation")) == V{"topology", "status", "conversion"});
@@ -793,11 +838,12 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 	CHECK(str(p0, "platform_state") == "READY");
 
 	const cJSON *sc = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "screens"), 0);
-	CHECK(keys(sc) == V{"id", "index", "device_name", "friendly_name", "key", "edid", "desktop", "native", "physical_mm",
-	                    "roles", "claim", "layout", "eye_tracking", "mode", "dps", "vendor", "warnings"});
+	CHECK(keys(sc) == V{"id", "index", "device_name", "friendly_name", "key", "edid", "desktop", "native",
+	                    "physical_mm", "roles", "claim", "layout", "eye_tracking", "viewer_tracking", "mode",
+	                    "mode_3d", "dps", "vendor", "warnings"});
 	CHECK(str(sc, "id") == "0x8c413a2f61152ce7");
 	CHECK(keys(cJSON_GetObjectItem(sc, "edid")) == V{"manufacturer", "product", "serial"});
-	CHECK(keys(cJSON_GetObjectItem(sc, "desktop")) == V{"left", "top", "width", "height", "scale"});
+	CHECK(keys(cJSON_GetObjectItem(sc, "desktop")) == V{"left", "top", "width", "height", "scale", "source"});
 	CHECK(keys(cJSON_GetObjectItem(sc, "native")) == V{"width", "height", "refresh_mhz", "is_native"});
 	CHECK(keys(cJSON_GetObjectItem(sc, "physical_mm")) == V{"width", "height", "source"});
 	CHECK(str(cJSON_GetObjectItem(sc, "physical_mm"), "source") == "plugin");
@@ -844,7 +890,8 @@ TEST_CASE("status: JSON has schema first and the §3 key set", "[status][json]")
 
 	const cJSON *cl = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "clients"), 0);
 	CHECK(keys(cl) == V{"id", "pid", "class", "name", "flags", "presenter", "lease", "window", "owner_screen",
-	                    "segments", "views", "integrity", "visibility"});
+	                    "segments", "views", "integrity", "visibility", "last_error"});
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cl, "last_error")));
 	// ADR-062: an untracked window has no visibility block.
 	CHECK(cJSON_IsNull(cJSON_GetObjectItem(cl, "visibility")));
 	CHECK(str(cl, "class") == "APP");
@@ -1100,7 +1147,8 @@ worst_case()
 		fill_long(sc.device_name, sizeof(sc.device_name));
 		fill_long(sc.friendly_name, sizeof(sc.friendly_name));
 		fill_long(sc.claim.plugin_id, sizeof(sc.claim.plugin_id));
-		sc.desktop = {-2147483647, -2147483647, 4294967295u, 4294967295u, 123.456f};
+		sc.desktop = {-2147483647, -2147483647, 4294967295u,
+		              4294967295u, 123.456f,    XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 		sc.roles = {true, true, true};
 		sc.vendor.present = true;
 		fill_long(sc.vendor.model, sizeof(sc.vendor.model));
@@ -1203,4 +1251,516 @@ TEST_CASE("status: text shows the §7 sections", "[status][text]")
 	CHECK(t.find("roles: OS main · runtime default") != std::string::npos);
 	CHECK(t.find("WINDOWS") != std::string::npos);
 	CHECK(t.find("[info] SERVICE_HEADLESS") != std::string::npos);
+}
+
+TEST_CASE("status: per-screen viewer_tracking object (ADR-066 Part B)", "[status][json][viewer_tracking]")
+{
+	auto s = healthy();
+	// Screen A: a laptop-style screen set to 3d, served by the provider, in the 3D mode right now.
+	xrt_status_viewer_tracking &a = s->screens[0].eye_tracking.viewer_tracking;
+	a.evaluated = true;
+	SET(a.setting, "3d");
+	SET(a.setting_source, "user");
+	SET(a.effective, "3d");
+	a.tracked_3d = true;
+	a.available = true;
+	SET(a.reason, "webcam 'Integrated Camera'");
+	SET(a.provider, "sim-tracking");
+	s->screens[0].mode = {true, 1, "3D", 2, true};
+	// Screen B: a panel that tracks the viewer itself: not offered.
+	xrt_status_viewer_tracking &b = s->screens[1].eye_tracking.viewer_tracking;
+	b.evaluated = true;
+	SET(b.setting, "default");
+	SET(b.setting_source, "default");
+	SET(b.effective, "off");
+	SET(b.reason, "this display tracks the viewer itself");
+
+	json_doc d(*s);
+	const cJSON *screens = cJSON_GetObjectItem(d.root, "screens");
+	const cJSON *va = cJSON_GetObjectItem(cJSON_GetArrayItem(screens, 0), "viewer_tracking");
+	CHECK(keys(va) == std::vector<std::string>{"setting", "setting_source", "effective", "tracked", "current_mode",
+	                                           "active", "provider", "available", "reason", "detail"});
+	CHECK(str(va, "setting") == "3d");
+	CHECK(str(va, "effective") == "3d");
+	CHECK(str(va, "current_mode") == "3d");
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(va, "active")));
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(cJSON_GetObjectItem(va, "tracked"), "2d")));
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(va, "tracked"), "3d")));
+	CHECK(str(va, "provider") == "sim-tracking");
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(va, "available")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(va, "reason")));
+	CHECK(str(va, "detail") == "webcam 'Integrated Camera'");
+
+	const cJSON *vb = cJSON_GetObjectItem(cJSON_GetArrayItem(screens, 1), "viewer_tracking");
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(vb, "available")));
+	CHECK(str(vb, "reason") == "this display tracks the viewer itself");
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(vb, "detail")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(vb, "current_mode"))); // no session on it: no mode
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(vb, "active")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(vb, "provider")));
+}
+
+namespace {
+
+//! The head device's table as the vendor plug-in declares it: one 3D entry.
+void
+leia_head_mode_3d(xrt_status_mode_3d &m)
+{
+	std::memset(&m, 0, sizeof(m));
+	m.valid = true;
+	SET(m.active, "leiasr");
+	SET(m.driver, "leia-sr");
+	m.source = XRT_STATUS_MODE_3D_SOURCE_RUNTIME_DEFAULT;
+	m.choice_count = 1;
+	SET(m.choices[0].name, "leiasr");
+	SET(m.choices[0].label, "LeiaSR");
+	m.choices[0].views = 2;
+	m.choices[0].tracked = true;
+	m.choices[0].applies = XRT_STATUS_MODE_3D_APPLIES_NOW;
+}
+
+//! `dp use sim-display --screen <primary>`: the primary is claimed (woven) by sim-display, forced.
+void
+force_primary_to_sim(xrt_status_snapshot &s)
+{
+	xrt_status_screen &sc = s.screens[0];
+	SET(sc.claim.plugin_id, "sim-display");
+	sc.claim.confidence = XRT_DISPLAY_CLAIM_FALLBACK;
+	sc.claim.forced = true;
+	SET(sc.claim.preferred_plugin, "sim-display");
+	sc.claim.preferred_source = XRT_STATUS_PREF_SOURCE_USER;
+	sc.claim.apply = XRT_STATUS_APPLY_NEXT_SESSION;
+}
+
+} // namespace
+
+TEST_CASE("status: the primary screen's 3D modes say whose they are when another driver weaves it",
+          "[status][mode_3d][driver]")
+{
+	auto s = healthy();
+	leia_head_mode_3d(s->screens[0].mode_3d);
+	leia_head_mode_3d(s->screens[1].mode_3d);
+
+	SECTION("the head's own screen: no note, `driver` names the table's plug-in")
+	{
+		CHECK_FALSE(u_status_mode_3d_driver_differs(&s->screens[0]));
+		CHECK_FALSE(u_status_mode_3d_note_driver(&s->screens[0]));
+		CHECK(s->screens[0].mode_3d.reason[0] == '\0');
+		cJSON *j = u_status_mode_3d_to_cjson(&s->screens[0].mode_3d);
+		CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(j, "driver"))) == "leia-sr");
+		CHECK(cJSON_IsNull(cJSON_GetObjectItem(j, "reason")));
+		cJSON_Delete(j);
+	}
+	SECTION("dp use sim-display --screen <primary>: the table stays the head's, and says so")
+	{
+		force_primary_to_sim(*s);
+		CHECK(u_status_mode_3d_driver_differs(&s->screens[0]));
+		REQUIRE(u_status_mode_3d_note_driver(&s->screens[0]));
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.reason) ==
+		      "its 3D modes are those of the head display driver 'leia-sr'; 'sim-display' only weaves it");
+		// The table itself is untouched: what the head device maps slot 1 to.
+		CHECK(std::string(m.active) == "leiasr");
+		CHECK(m.choice_count == 1);
+		cJSON *j = u_status_mode_3d_to_cjson(&m);
+		CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(j, "driver"))) == "leia-sr");
+		CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(j, "reason"))) == m.reason);
+		cJSON_Delete(j);
+	}
+	SECTION("the note replaces a stored-choice reason: the split is why the name is missing")
+	{
+		force_primary_to_sim(*s);
+		SET(s->screens[0].mode_3d.setting, "anaglyph");
+		SET(s->screens[0].mode_3d.reason,
+		    "the chosen 3D mode 'anaglyph' is not offered by this display's driver; the default is used");
+		REQUIRE(u_status_mode_3d_note_driver(&s->screens[0]));
+		CHECK(std::string(s->screens[0].mode_3d.reason).rfind("its 3D modes are those of", 0) == 0);
+		CHECK(std::string(s->screens[0].mode_3d.setting) == "anaglyph");
+	}
+	SECTION("only the system-default screen: a secondary screen's table is its own plug-in's")
+	{
+		SET(s->screens[1].claim.plugin_id, "sim-display");
+		CHECK_FALSE(u_status_mode_3d_driver_differs(&s->screens[1]));
+		CHECK_FALSE(u_status_mode_3d_note_driver(&s->screens[1]));
+	}
+	SECTION("nothing to say without a table, or without a known driver")
+	{
+		force_primary_to_sim(*s);
+		s->screens[0].mode_3d.driver[0] = '\0'; // an older service's row
+		CHECK_FALSE(u_status_mode_3d_driver_differs(&s->screens[0]));
+		cJSON *j = u_status_mode_3d_to_cjson(&s->screens[0].mode_3d);
+		CHECK(cJSON_IsNull(cJSON_GetObjectItem(j, "driver")));
+		cJSON_Delete(j);
+		SET(s->screens[0].mode_3d.driver, "leia-sr");
+		s->screens[0].mode_3d.valid = false;
+		CHECK_FALSE(u_status_mode_3d_driver_differs(&s->screens[0]));
+	}
+	SECTION("long plug-in ids are cut, never overflow")
+	{
+		SET(s->screens[0].claim.plugin_id, "a-very-long-display-driver-id-31c");
+		SET(s->screens[0].mode_3d.driver, "another-very-long-driver-id-31ch");
+		REQUIRE(u_status_mode_3d_note_driver(&s->screens[0]));
+		CHECK(std::strlen(s->screens[0].mode_3d.reason) < sizeof(s->screens[0].mode_3d.reason));
+	}
+}
+
+#if defined(DXR_TEST_HAVE_TARGET_LISTS) && !defined(_WIN32)
+#include "target_status_snapshot.h"
+#include "util/u_setting.h"
+
+#include <cstdlib>
+#include <unistd.h>
+
+namespace {
+
+void
+add_choice(
+    xrt_status_mode_3d &m, const char *name, const char *label, uint32_t views, uint32_t applies, const char *reason)
+{
+	xrt_status_mode_3d_choice &c = m.choices[m.choice_count++];
+	SET(c.name, name);
+	SET(c.label, label);
+	c.views = views;
+	c.passthrough = views == 1;
+	c.applies = applies;
+	SET(c.reason, reason);
+}
+
+//! sim-display's table as a running instance reports it: Quad declared only at start-up.
+void
+sim_mode_3d(xrt_status_mode_3d &m)
+{
+	std::memset(&m, 0, sizeof(m));
+	m.valid = true;
+	SET(m.active, "same_as_2d");
+	m.source = XRT_STATUS_MODE_3D_SOURCE_DRIVER_DEFAULT;
+	add_choice(m, "same_as_2d", "Same as 2D", 1, XRT_STATUS_MODE_3D_APPLIES_NOW, "");
+	add_choice(m, "anaglyph", "Anaglyph", 2, XRT_STATUS_MODE_3D_APPLIES_NOW, "");
+	add_choice(m, "cropped_sbs", "Cropped SBS", 2, XRT_STATUS_MODE_3D_APPLIES_NOW, "");
+	add_choice(m, "quad", "Quad", 4, XRT_STATUS_MODE_3D_APPLIES_RESTART_APP,
+	           "declared only at start-up: restart the app to apply");
+}
+
+std::string
+mode_3d_json(const xrt_status_mode_3d &m)
+{
+	cJSON *j = u_status_mode_3d_to_cjson(&m);
+	char *txt = cJSON_PrintUnformatted(j);
+	std::string out = txt != nullptr ? txt : "";
+	cJSON_free(txt);
+	cJSON_Delete(j);
+	return out;
+}
+
+} // namespace
+
+TEST_CASE("status: a stored 3D mode the driver does not offer is reported, with a reason, until reset",
+          "[status][mode_3d]")
+{
+	char tmpl[] = "/tmp/dxr_m3d_cfg_XXXXXX";
+	REQUIRE(mkdtemp(tmpl) != nullptr);
+	const char *old_cfg = getenv("XDG_CONFIG_HOME");
+	const std::string saved = old_cfg != nullptr ? old_cfg : "";
+	setenv("XDG_CONFIG_HOME", tmpl, 1);
+
+	auto s = healthy();
+	const std::string key = s->screens[0].key;
+	sim_mode_3d(s->screens[0].mode_3d);
+
+	SECTION("not in the table: setting = the stored name, source = its store, active = what is drawn")
+	{
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), "lenticular_9"));
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.setting) == "lenticular_9");
+		CHECK(m.source == XRT_STATUS_MODE_3D_SOURCE_USER);
+		CHECK(std::string(m.active) == "same_as_2d");
+		CHECK(std::string(m.reason) ==
+		      "the chosen 3D mode 'lenticular_9' is not offered by this display's driver; the default is used");
+		std::printf("stale-choice mode_3d JSON: %s\n", mode_3d_json(m).c_str());
+
+		// Headless says the same: a name it cannot find is never shown as active.
+		sim_mode_3d(s->screens[0].mode_3d);
+		s->source = XRT_STATUS_SOURCE_HEADLESS;
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		CHECK(std::string(m.active) == "same_as_2d");
+		CHECK(m.reason[0] != '\0');
+
+		// `dp mode reset --screen <key>` (the same writer, NULL) clears it.
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), nullptr));
+		sim_mode_3d(s->screens[0].mode_3d);
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		CHECK(m.setting[0] == '\0');
+		CHECK(m.reason[0] == '\0');
+		CHECK(m.source == XRT_STATUS_MODE_3D_SOURCE_DRIVER_DEFAULT);
+	}
+	SECTION("a restart_app choice is chosen and waiting: setting != active, no top-level reason")
+	{
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), "quad"));
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.setting) == "quad");
+		CHECK(m.source == XRT_STATUS_MODE_3D_SOURCE_USER);
+		CHECK(std::string(m.active) == "same_as_2d");
+		CHECK(m.reason[0] == '\0');
+		CHECK(m.choices[3].applies == XRT_STATUS_MODE_3D_APPLIES_RESTART_APP);
+		std::printf("restart_app-waiting mode_3d JSON: %s\n", mode_3d_json(m).c_str());
+	}
+	SECTION("a live choice, headless: shown active, its row `now` with no reason")
+	{
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), "anaglyph"));
+		s->source = XRT_STATUS_SOURCE_HEADLESS;
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.active) == "anaglyph");
+		CHECK(m.choices[1].applies == XRT_STATUS_MODE_3D_APPLIES_NOW);
+		CHECK(m.choices[1].reason[0] == '\0');
+	}
+
+	(void)u_setting_user_clear_mode_3d_per_screen();
+	const std::string f = std::string(tmpl) + "/displayxr/settings.json";
+	std::remove(f.c_str());
+	rmdir((std::string(tmpl) + "/displayxr").c_str());
+	rmdir(tmpl);
+	if (old_cfg != nullptr) {
+		setenv("XDG_CONFIG_HOME", saved.c_str(), 1);
+	} else {
+		unsetenv("XDG_CONFIG_HOME");
+	}
+}
+
+TEST_CASE("status: the active 3D mode's row reads `now` with no reason", "[status][mode_3d]")
+{
+	// An instance that started with the start-up-only Quad chosen: Quad is
+	// declared and drawn. Its row is not "restart the app to apply".
+	xrt_status_mode_3d m;
+	sim_mode_3d(m);
+	SET(m.active, "quad");
+	m.choices[3].applies = XRT_STATUS_MODE_3D_APPLIES_NOW; // declared for this instance
+	m.choices[3].reason[0] = '\0';
+	SET(m.choices[3].reason, "4 views: stereo apps show 2D");
+	u_status_mode_3d_mark_active(&m);
+	CHECK(m.choices[3].applies == XRT_STATUS_MODE_3D_APPLIES_NOW);
+	CHECK(m.choices[3].reason[0] == '\0');
+	// The others are live switches away from it.
+	for (uint32_t k = 0; k < 3; k++) {
+		CHECK(m.choices[k].applies == XRT_STATUS_MODE_3D_APPLIES_NOW);
+		CHECK(m.choices[k].reason[0] == '\0');
+	}
+	// Moving `active` again restores the caveat on the row left behind.
+	SET(m.active, "anaglyph");
+	u_status_mode_3d_mark_active(&m);
+	CHECK(std::string(m.choices[3].reason) == "4 views: stereo apps show 2D");
+	CHECK(m.choices[1].reason[0] == '\0');
+}
+TEST_CASE("status: a stored choice on a primary woven by another driver keeps the head's table, with the note",
+          "[status][mode_3d][driver]")
+{
+	char tmpl[] = "/tmp/dxr_m3d_drv_XXXXXX";
+	REQUIRE(mkdtemp(tmpl) != nullptr);
+	const char *old_cfg = getenv("XDG_CONFIG_HOME");
+	const std::string saved = old_cfg != nullptr ? old_cfg : "";
+	setenv("XDG_CONFIG_HOME", tmpl, 1);
+
+	auto s = healthy();
+	const std::string key = s->screens[0].key;
+	leia_head_mode_3d(s->screens[0].mode_3d);
+	force_primary_to_sim(*s);
+
+	SECTION("nothing stored: the note alone")
+	{
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(m.setting[0] == '\0');
+		CHECK(std::string(m.active) == "leiasr");
+		CHECK(std::string(m.reason).rfind("its 3D modes are those of the head display driver 'leia-sr'", 0) ==
+		      0);
+		std::printf("primary-woven-by-sim mode_3d JSON: %s\n", mode_3d_json(m).c_str());
+	}
+	SECTION("a sim-display name stored for the screen: kept, not drawn, and the note says why")
+	{
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), "anaglyph"));
+		s->source = XRT_STATUS_SOURCE_HEADLESS;
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.setting) == "anaglyph");
+		CHECK(m.source == XRT_STATUS_MODE_3D_SOURCE_USER);
+		CHECK(std::string(m.active) == "leiasr"); // never shown as drawn
+		CHECK(std::string(m.reason).rfind("its 3D modes are those of", 0) == 0);
+	}
+	SECTION("the head's own entry stored: honoured, the note stays")
+	{
+		REQUIRE(u_setting_user_set_mode_3d_for_screen(key.c_str(), "leiasr"));
+		target_status_snapshot_fill_mode_3d_setting(s.get());
+		const xrt_status_mode_3d &m = s->screens[0].mode_3d;
+		CHECK(std::string(m.setting) == "leiasr");
+		CHECK(std::string(m.active) == "leiasr");
+		CHECK(std::string(m.reason).rfind("its 3D modes are those of", 0) == 0);
+	}
+
+	(void)u_setting_user_clear_mode_3d_per_screen();
+	const std::string f = std::string(tmpl) + "/displayxr/settings.json";
+	std::remove(f.c_str());
+	rmdir((std::string(tmpl) + "/displayxr").c_str());
+	rmdir(tmpl);
+	if (old_cfg != nullptr) {
+		setenv("XDG_CONFIG_HOME", saved.c_str(), 1);
+	} else {
+		unsetenv("XDG_CONFIG_HOME");
+	}
+}
+#endif
+
+
+/*
+ *
+ * Why headless, the service process, the reporter.
+ *
+ */
+
+TEST_CASE("status: source_reason / source_detail are null from the service", "[status][json][source]")
+{
+	auto s = healthy();
+	u_status_warnings_derive(s.get());
+	json_doc d(*s);
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "source_reason")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "source_detail")));
+	// No service block known and no reporter filled: null / nulls, never missing.
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(d.root, "service")));
+	const cJSON *r = cJSON_GetObjectItem(d.root, "reporter");
+	REQUIRE(cJSON_IsObject(r));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(r, "git_tag")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(r, "matches_service")));
+}
+
+TEST_CASE("status: a headless snapshot says why, in JSON, text and SERVICE_HEADLESS", "[status][json][source]")
+{
+	auto s = healthy();
+	s->source = XRT_STATUS_SOURCE_HEADLESS;
+	SET(s->source_reason, "tag_mismatch");
+	SET(s->source_detail, "the running service is v2.31.0, this CLI is v2.32.0");
+	SET(s->service.git_tag, "v2.31.0");
+	SET(s->reporter.git_tag, "v2.32.0");
+	s->reporter.pid = 4242;
+	u_status_warnings_derive(s.get());
+
+	json_doc d(*s);
+	CHECK(str(d.root, "source_reason") == "tag_mismatch");
+	CHECK(str(d.root, "source_detail").find("v2.31.0") != std::string::npos);
+	const cJSON *sv = cJSON_GetObjectItem(d.root, "service");
+	REQUIRE(cJSON_IsObject(sv));
+	CHECK(str(sv, "git_tag") == "v2.31.0");
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(sv, "pid")));
+	CHECK(cJSON_IsNull(cJSON_GetObjectItem(sv, "log_path")));
+	const cJSON *r = cJSON_GetObjectItem(d.root, "reporter");
+	CHECK(str(r, "git_tag") == "v2.32.0");
+	CHECK(cJSON_GetObjectItem(r, "pid")->valuedouble == 4242);
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(r, "matches_service")));
+
+	const cJSON *w = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "warnings"), 0);
+	CHECK(str(w, "code") == "SERVICE_HEADLESS");
+	CHECK(str(w, "text").find("v2.31.0") != std::string::npos);
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("source: headless (tag_mismatch)") != std::string::npos);
+	CHECK(t.find("SERVICE  v2.31.0 (this CLI: v2.32.0)") != std::string::npos);
+}
+
+TEST_CASE("status: the service block crosses in the head and serialises", "[status][json][source]")
+{
+	auto s = healthy();
+	s->service.pid = 1234;
+	s->service.start_unix_s = 1798761599; // 2026-12-31T23:59:59Z
+	SET(s->service.git_tag, "v2.32.0");
+	SET(s->service.log_path, "C:\\Users\\u\\AppData\\Local\\DisplayXR\\DisplayXR_displayxr-service.exe.1234.log");
+	SET(s->reporter.git_tag, "v2.32.0");
+
+	xrt_status_head head;
+	u_status_snapshot_get_head(s.get(), &head);
+	auto back = std::make_unique<xrt_status_snapshot>();
+	u_status_snapshot_set_head(back.get(), &head);
+	CHECK(back->service.pid == 1234);
+	CHECK(back->service.start_unix_s == 1798761599);
+	CHECK(std::string(back->service.git_tag) == "v2.32.0");
+	CHECK(std::string(back->service.log_path).find("DisplayXR_displayxr-service") != std::string::npos);
+
+	json_doc d(*s);
+	const cJSON *sv = cJSON_GetObjectItem(d.root, "service");
+	REQUIRE(cJSON_IsObject(sv));
+	CHECK(cJSON_GetObjectItem(sv, "pid")->valuedouble == 1234);
+	CHECK(cJSON_GetObjectItem(sv, "start_unix")->valuedouble == 1798761599);
+	CHECK(str(sv, "start") == "2026-12-31T23:59:59Z");
+	CHECK(str(sv, "log_path").find(".log") != std::string::npos);
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(d.root, "reporter"), "matches_service")));
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("SERVICE  pid 1234  ·  since 2026-12-31T23:59:59Z  ·  v2.32.0") != std::string::npos);
+}
+
+TEST_CASE("status: failures serialise (ring, client last_error, pre-connect log)", "[status][json][failures]")
+{
+	auto s = healthy();
+	// Empty: present as an empty array / object, never missing.
+	{
+		json_doc d(*s);
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(d.root, "recent_failures")) == 0);
+		const cJSON *cf = cJSON_GetObjectItem(d.root, "client_failures");
+		REQUIRE(cJSON_IsObject(cf));
+		CHECK(keys(cf) == V{"path", "entries"});
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cf, "entries")) == 0);
+	}
+
+	xrt_status_failure f;
+	memset(&f, 0, sizeof(f));
+	f.time_unix_ms = 1798761599000;
+	f.pid = 99;
+	f.client_id = 3;
+	f.repeat = 41;
+	f.result = -17;
+	SET(f.exe, "browser.exe");
+	SET(f.stage, "weave_submit");
+	SET(f.code, "XRT_ERROR_NOT_AUTHORIZED");
+	SET(f.text, "denied: client class is APP, not PRESENT_OWNER");
+	s->recent_failure_count = 1;
+	s->recent_failures[0] = f;
+	if (s->client_count == 0) {
+		s->client_count = 1;
+		s->clients[0].id = 3;
+	}
+	s->clients[0].last_error = f;
+	s->client_failure_count = 1;
+	s->client_failures[0] = f;
+	SET(s->client_failures[0].stage, "xrCreateInstance");
+	SET(s->client_failures[0].code, "tag_mismatch");
+	s->client_failures[0].client_id = 0;
+	SET(s->client_failures_path, "/home/u/.local/state/displayxr/client_failures.jsonl");
+
+	json_doc d(*s);
+	const cJSON *r0 = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "recent_failures"), 0);
+	REQUIRE(cJSON_IsObject(r0));
+	CHECK(keys(r0) ==
+	      V{"time_unix_ms", "time", "pid", "client_id", "exe", "stage", "code", "result", "text", "repeat"});
+	CHECK(str(r0, "time") == "2026-12-31T23:59:59Z");
+	CHECK(str(r0, "stage") == "weave_submit");
+	CHECK(cJSON_GetObjectItem(r0, "repeat")->valuedouble == 41);
+	const cJSON *cl = cJSON_GetArrayItem(cJSON_GetObjectItem(d.root, "clients"), 0);
+	CHECK(str(cJSON_GetObjectItem(cl, "last_error"), "code") == "XRT_ERROR_NOT_AUTHORIZED");
+	const cJSON *cf = cJSON_GetObjectItem(d.root, "client_failures");
+	CHECK(str(cf, "path").find("client_failures.jsonl") != std::string::npos);
+	CHECK(str(cJSON_GetArrayItem(cJSON_GetObjectItem(cf, "entries"), 0), "code") == "tag_mismatch");
+
+	std::vector<char> b(u_status_snapshot_format_text(s.get(), nullptr, 0) + 1);
+	u_status_snapshot_format_text(s.get(), b.data(), b.size());
+	const std::string t(b.data());
+	CHECK(t.find("FAILURES  1 recent (service)") != std::string::npos);
+	CHECK(t.find("weave_submit XRT_ERROR_NOT_AUTHORIZED: denied") != std::string::npos);
+	CHECK(t.find("(x42)") != std::string::npos);
+	CHECK(t.find("[browser.exe pid 99]") != std::string::npos);
+	CHECK(t.find("    last error: ") != std::string::npos);
+	CHECK(t.find("CLIENT FAILURES  1 before reaching the service") != std::string::npos);
+	CHECK(t.find("xrCreateInstance tag_mismatch") != std::string::npos);
 }

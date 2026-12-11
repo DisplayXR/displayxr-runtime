@@ -81,6 +81,9 @@
         <package android:name="com.leialoft.display.config" />
         <package android:name="com.leia.headtrackingservice" />
         <package android:name="com.leiainc.media.service" />
+        <!-- The DXR Dashboard: RuntimeStatusProvider checks its signer, and the
+             DisplayXR screen's "Open DXR Dashboard" button launches it. -->
+        <package android:name="com.displayxr.installer" />
     </queries>
 
     <application
@@ -224,6 +227,21 @@
             service-intent discovery on its own — broker is the
             primary mechanism on Android-12+).
         -->
+        <!--
+            Read-only runtime status for the Android DXR Dashboard
+            (com.displayxr.installer): call() only, methods "status" and
+            "selftest". exported=true because another app reads it; the provider
+            itself refuses every caller but the dashboard's release signer (any
+            signer on a debug runtime). A signature permission cannot do this:
+            the two APKs have different keys.
+            Contract: docs/specs/runtime/android-runtime-status-provider.md
+        -->
+        <provider
+            android:name=".RuntimeStatusProvider"
+            android:authorities="com.displayxr.runtime.status"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
         <provider
             android:name="org.freedesktop.monado.openxr_runtime.OpenXRRuntimeBroker"
             android:authorities="org.khronos.openxr.runtime_broker"

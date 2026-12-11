@@ -301,6 +301,20 @@ struct xrt_status_edid
 	uint32_t serial;      //!< EDID serial number; 0 = none.
 };
 
+//! Where a screen's desktop rect came from (JSON lower-case: "window_system", ...).
+enum xrt_status_desktop_source
+{
+	//! The OS window system (GDI, CoreGraphics, X11/RandR): the normal case.
+	XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM = 0,
+	//! Desktop Linux with no X11 display in the reporting process's
+	//! environment: synthesised from the compositor's layout (Mutter
+	//! DisplayConfig). Correct, but the environment wants fixing.
+	XRT_STATUS_DESKTOP_SOURCE_COMPOSITOR = 1,
+	//! No placement source answered: @ref xrt_status_desktop::left / top are
+	//! NOT a desktop position.
+	XRT_STATUS_DESKTOP_SOURCE_UNKNOWN = 2,
+};
+
 //! A screen's place on the desktop.
 struct xrt_status_desktop
 {
@@ -309,6 +323,8 @@ struct xrt_status_desktop
 	uint32_t width; //!< Current mode width, pixels.
 	uint32_t height;
 	float scale; //!< Desktop compositor scale (e.g. 2.5); 0 = unknown.
+	//! Where the rect came from (`enum xrt_status_desktop_source`).
+	uint32_t source;
 };
 
 //! How @ref xrt_status_native::is_native was decided.
@@ -388,6 +404,28 @@ struct xrt_status_layout
 	uint32_t source;          //!< `enum xrt_screen_info_source`.
 };
 
+/*!
+ * ADR-066 Part B: a screen's per-screen viewer-tracking setting, as the
+ * arbitration that built the snapshot read it (`status --json`
+ * `screens[i].viewer_tracking`). What a dashboard needs to draw a three-way
+ * selector (off / 3d / always), greyed out with @ref reason when not offered.
+ */
+struct xrt_status_viewer_tracking
+{
+	bool evaluated;          //!< false = not evaluated in the process that built the snapshot
+	char setting[16];        //!< "off" / "3d" / "always" / "default" (no per-screen value)
+	char setting_source[16]; //!< "env" / "user" / "machine" / "default"
+	char effective[16];      //!< after "default" was resolved: "off" / "3d" / "always"
+	bool tracked_2d;         //!< the 2D slot's views follow the provider
+	bool tracked_3d;         //!< the 3D slot's views follow the provider
+	bool available;          //!< the setting is offered on this screen (a compatible camera / provider)
+	//! Unavailable: why ("this display tracks the viewer itself", "no face estimator in this build", ...).
+	//! Available: what the provider tracks from ("webcam 'Integrated Camera'"), or "".
+	char reason[128];
+	char provider[XRT_STATUS_NAME_MAX]; //!< the provider that would serve ("" = none usable)
+	char key[64];                       //!< the screen key the setting is stored under
+};
+
 //! Eye-tracking capability and live state of a screen.
 struct xrt_status_eye_tracking
 {
@@ -432,6 +470,8 @@ struct xrt_status_eye_tracking
 	uint32_t viewer_host_restarts; //!< host restarts since the service started
 	//! The serving viewer-tracking provider's licence state (ADR-054 N5), where the views follow one.
 	struct xrt_status_licence viewer_licence;
+	//! ADR-066 Part B: the per-screen viewer-tracking setting (serialised as `screens[i].viewer_tracking`).
+	struct xrt_status_viewer_tracking viewer_tracking;
 };
 
 //! The rendering mode a screen is in (phase 2; absent headless).
@@ -442,6 +482,63 @@ struct xrt_status_mode
 	char name[32];  //!< Mode name.
 	uint32_t views; //!< View count.
 	bool is_3d;     //!< Hardware display in 3D.
+};
+
+//! Choices carried in @ref xrt_status_mode_3d (= XRT_MAX_RENDERING_MODES).
+#define XRT_STATUS_MAX_MODE_3D_CHOICES 8
+
+//! Where a screen's 3D mode came from (ADR-066 C1). JSON strings in parentheses.
+enum xrt_status_mode_3d_source
+{
+	XRT_STATUS_MODE_3D_SOURCE_RUNTIME_DEFAULT = 0, //!< ("runtime_default") nothing chose: the runtime's pick.
+	XRT_STATUS_MODE_3D_SOURCE_DRIVER_DEFAULT = 1,  //!< ("driver_default") the driver's own setting.
+	XRT_STATUS_MODE_3D_SOURCE_USER = 2,            //!< ("user") the per-user per-screen choice.
+	XRT_STATUS_MODE_3D_SOURCE_MACHINE = 3,         //!< ("machine") the machine-wide per-screen choice.
+};
+
+//! Whether a 3D-mode choice can take effect (JSON "now" / "restart_app" / "not_supported").
+enum xrt_status_mode_3d_applies
+{
+	XRT_STATUS_MODE_3D_APPLIES_NOW = 0,           //!< In the declared list: a live remap.
+	XRT_STATUS_MODE_3D_APPLIES_RESTART_APP = 1,   //!< Needs a new instance (outside what is sized).
+	XRT_STATUS_MODE_3D_APPLIES_NOT_SUPPORTED = 2, //!< Cannot apply on this screen.
+};
+
+//! One declared rendering mode a screen's 3D slot can map to.
+struct xrt_status_mode_3d_choice
+{
+	char name[32];    //!< Stable choice name (the slug of the driver's mode name, e.g. "same_as_2d").
+	char label[32];   //!< The driver's own mode name, plain words (e.g. "Same as 2D").
+	uint32_t views;   //!< View count.
+	bool tracked;     //!< The entry follows the viewer (HAS_TRACKING).
+	bool passthrough; //!< One full-resolution view serving as the 3D slot (lens stays 2D).
+	uint32_t applies; //!< `enum xrt_status_mode_3d_applies`.
+	char reason[96];  //!< Why, when not NOW, or a NOW caveat ("" otherwise; always "" for the active entry).
+};
+
+/*!
+ * A screen's "3D mode" (ADR-066 C1): which declared entry its 3D slot maps
+ * to, what chose it, and every entry it could map to. JSON `mode_3d`.
+ */
+struct xrt_status_mode_3d
+{
+	bool valid;       //!< The screen's driver table is known (@ref active, @ref choices meaningful).
+	char active[32];  //!< The entry slot 1 maps to now (a choice name).
+	char setting[32]; //!< The stored per-screen choice ("" = none: JSON null).
+	uint32_t source;  //!< `enum xrt_status_mode_3d_source`.
+	uint32_t choice_count;
+	struct xrt_status_mode_3d_choice choices[XRT_STATUS_MAX_MODE_3D_CHOICES];
+	//! Why the stored choice is not honoured ("" = it is, or none is stored): a
+	//! name the driver's table does not list, a `not_supported` entry, or a
+	//! screen whose driver declares no 3D modes now (JSON top-level `reason`).
+	//! On the system-default screen it also says when the table is not the
+	//! weaving driver's (u_status_mode_3d_note_driver), and that note wins.
+	char reason[128];
+	//! The display driver (plug-in id) whose declared list @ref choices is ("" =
+	//! unknown: JSON null). On the system-default screen it is the head device's
+	//! plug-in, also when a per-screen preference gave the screen another
+	//! weaving driver (`claim.plugin_id`): the head device keeps its modes.
+	char driver[32];
 };
 
 //! One DP bound to a screen (phase 2).
@@ -473,6 +570,7 @@ struct xrt_status_screen
 	struct xrt_status_layout layout;             //!< Metres + nominal viewer.
 	struct xrt_status_eye_tracking eye_tracking; //!< Caps + live state.
 	struct xrt_status_mode mode;                 //!< Current rendering mode (phase 2).
+	struct xrt_status_mode_3d mode_3d;           //!< The screen's 3D mode (ADR-066 C1).
 	uint32_t dp_count;                           //!< Valid entries in @ref dps.
 	struct xrt_status_dp dps[XRT_STATUS_MAX_SCREEN_DPS];         //!< DPs bound to the screen (phase 2).
 	struct xrt_status_vendor vendor;                             //!< Vendor cell (phase 3).
@@ -562,6 +660,30 @@ struct xrt_status_visibility
 	char occluder[64]; //!< process owning the largest occluder when covered ("" = none)
 };
 
+//! Rows in @ref xrt_status_snapshot::recent_failures (the service's failure ring).
+#define XRT_STATUS_MAX_RECENT_FAILURES 32
+//! Rows in @ref xrt_status_snapshot::client_failures (the pre-connect log's tail).
+#define XRT_STATUS_MAX_CLIENT_FAILURES 16
+
+/*!
+ * One refused or failed operation: a client's last error, a row of the
+ * service's failure ring, or a line of the clients' pre-connect failure log
+ * (`client_failures.jsonl`). Crosses DIAG by value, one row per
+ * `system_get_recent_failure(index)` reply. `time_unix_ms` == 0 = empty.
+ */
+struct xrt_status_failure
+{
+	int64_t time_unix_ms; //!< When it (last) happened, Unix milliseconds, UTC (0 = no failure).
+	int64_t pid;          //!< The client process (0 = unknown).
+	uint32_t client_id;   //!< IPC client id (0 = never connected: the pre-connect log).
+	uint32_t repeat;      //!< Further identical failures folded into this row (same client + stage + code).
+	int32_t result;       //!< The `xrt_result_t` (service) / `XrResult` (pre-connect log); 0 = none.
+	char exe[XRT_STATUS_NAME_MAX]; //!< Client executable / application name.
+	char stage[32]; //!< What failed: the IPC call ("session_create", "weave_submit") or "xrCreateInstance".
+	char code[32];  //!< Short code: the result name ("XRT_ERROR_NOT_AUTHORIZED") or a token ("tag_mismatch").
+	char text[XRT_STATUS_TEXT_MAX]; //!< One human line.
+};
+
 /*!
  * One IPC client (phase 2; empty headless).
  */
@@ -581,6 +703,8 @@ struct xrt_status_client
 	struct xrt_status_views views;         //!< View-set counts.
 	struct xrt_status_integrity integrity; //!< Integrity triple + weave placement.
 	struct xrt_status_visibility visibility; //!< ADR-062: window visibility (not tracked: empty).
+	//! The client's last refused / failed operation (session create, swapchain, weave); empty = none.
+	struct xrt_status_failure last_error;
 };
 
 //! Runtime identity block.
@@ -591,6 +715,33 @@ struct xrt_status_runtime
 	uint32_t plugin_abi;             //!< XRT_PLUGIN_API_VERSION_CURRENT.
 	char active_openxr_runtime[260]; //!< The OS's ActiveRuntime manifest ("" = unset / n/a).
 };
+
+/*!
+ * The service process that served the snapshot (phase 2). Filled by the
+ * service at every read; empty headless, except @ref git_tag when the CLI was
+ * refused by the client/service version gate (it then names the running
+ * service's build).
+ */
+struct xrt_status_service
+{
+	int64_t pid;          //!< Service process id (0 = unknown).
+	int64_t start_unix_s; //!< When the service started (its IPC server came up), Unix seconds, UTC (0 = unknown).
+	char git_tag[128];    //!< The service's build git tag ("" = unknown).
+	char log_path[260];   //!< The service's log file ("" = none: POSIX logs to stdout / the journal).
+};
+
+/*!
+ * The process that RENDERED the snapshot (the CLI): its own build, next to the
+ * service's, so a client/service version mismatch shows. Never crosses IPC.
+ */
+struct xrt_status_reporter
+{
+	char git_tag[128]; //!< The renderer's build git tag ("" = not filled).
+	int64_t pid;       //!< The renderer's process id (0 = not filled).
+};
+
+//! Size of @ref xrt_status_snapshot::source_reason, incl. the NUL.
+#define XRT_STATUS_SOURCE_REASON_MAX 24
 
 //! Generation counters (phase 2; 0 headless).
 struct xrt_status_generation
@@ -701,6 +852,9 @@ XRT_STATUS_STATIC_ASSERT(sizeof(struct xrt_status_conv_task) + sizeof(struct xrt
                              XRT_STATUS_CONV_ROW_REPLY_MAX,
                          "xrt_status_conv_task row no longer fits one DIAG reply");
 
+XRT_STATUS_STATIC_ASSERT(sizeof(struct xrt_status_failure) + 16 <= XRT_STATUS_CONV_ROW_REPLY_MAX,
+                         "xrt_status_failure row no longer fits one DIAG reply");
+
 //! Max model packs in @ref xrt_status_snapshot::conv_packs (ADR-053 P4).
 #define XRT_STATUS_MAX_CONV_PACKS 8
 
@@ -800,6 +954,37 @@ struct xrt_status_snapshot
 	struct xrt_input_client_holders input_holders[XRT_STATUS_MAX_CLIENTS];
 	//! The global display-driver preference (filled by the rendering process; not in @ref xrt_status_head).
 	struct xrt_status_dp_preference dp_preference;
+	//! The service process (from the head; empty headless).
+	struct xrt_status_service service;
+	//! The process that rendered the snapshot (filled by the CLI; not in @ref xrt_status_head).
+	struct xrt_status_reporter reporter;
+	/*!
+	 * Why the snapshot is HEADLESS when a service was asked for ("" = not
+	 * stated, and always "" from the service): `not_running`,
+	 * `pipe_not_found`, `access_denied`, `tag_mismatch`, `timeout`,
+	 * `refused`, `busy`, `no_ipc`, `ipc_error`. Filled by the CLI.
+	 */
+	char source_reason[XRT_STATUS_SOURCE_REASON_MAX];
+	//! One human line for @ref source_reason ("" = none). Filled by the CLI.
+	char source_detail[XRT_STATUS_TEXT_MAX];
+	/*!
+	 * The service's failure ring, newest first (every client, including ones
+	 * gone since): fetched one row per DIAG reply (`system_get_recent_failure`),
+	 * so 0 headless. Not covered by @ref generation beyond the status bump a
+	 * new row causes.
+	 */
+	uint32_t recent_failure_count;
+	struct xrt_status_failure recent_failures[XRT_STATUS_MAX_RECENT_FAILURES];
+	/*!
+	 * The tail of the clients' pre-connect failure log (failures before a
+	 * client ever reached the service: version gate, IPC connect, instance
+	 * creation), newest first, read from disk by the rendering process (the
+	 * CLI), service or headless. @ref client_failures_path names the file
+	 * ("" = no log location on this platform).
+	 */
+	uint32_t client_failure_count;
+	struct xrt_status_failure client_failures[XRT_STATUS_MAX_CLIENT_FAILURES];
+	char client_failures_path[260];
 };
 
 /*!
@@ -827,6 +1012,8 @@ struct xrt_status_head
 	//! `system_get_conv_task_row`), so the head reply does not grow by ~20 KB.
 	uint32_t conv_provider_count;
 	uint32_t conv_task_count;
+	//! The service process (pid, start time, build, log file).
+	struct xrt_status_service service;
 };
 
 //! Live DPs the service reports into one build (one primary per client + its segment DPs + its own).
@@ -859,6 +1046,7 @@ struct xrt_status_live
 	uint32_t dp_count;                                        //!< Valid entries in @ref dps.
 	struct xrt_status_live_dp dps[XRT_STATUS_MAX_LIVE_DPS];   //!< Bound DPs.
 	struct xrt_status_mode mode;                              //!< The head's current rendering mode.
+	struct xrt_status_mode_3d mode_3d;                        //!< The head's 3D mode (ADR-066 C1).
 	struct xrt_status_workspace workspace;                    //!< Workspace state.
 	//! ADR-053: the conversion core's rows as the service's conversion status
 	//! source reports them (`ipc_server_set_conv_status_source`; none = 0 rows).

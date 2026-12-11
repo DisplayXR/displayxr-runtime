@@ -27,7 +27,10 @@ The result separates **facts** the model measured (intrinsics, baseline, metric 
 refusal, near/far, a build stamp) from **intent**: the rig, the rest view and the focus point
 an author chooses. Facts are the provider's to report and never invented. The **camera block
 in the content file is authored**: the app or the person who made the picture writes it, the
-runtime never does. A provider may *suggest* a focus, labelled as a suggestion. Research-only
+runtime never does. A provider may *suggest* a focus, labelled as a suggestion. *(Amended
+2026-11-25: a provider may also write the block into a splat container it produces itself, under
+the same schema and focus rule; see "Amendment: a provider may author the block in its own
+container".)* Research-only
 weights are never bundled, never mirrored and never pre-fetched; the user downloads them, or
 uses a remote endpoint, with the licence shown.
 
@@ -149,6 +152,10 @@ combining facts with its own intent. Convenience writers — `displayxr-cli conv
 helper — may write a block from facts plus suggestions, marked `source: "auto"`, which an
 author overrides. The runtime never rewrites a block it reads.
 
+*Amended 2026-11-25: a provider that produces the container itself (a SOG) may write the block
+into it; the runtime passes that block through like any authored block. See "Amendment: a
+provider may author the block in its own container" below.*
+
 **What stays runtime policy is display-time behaviour**, as ADR-054 §4.6 says: how a splat is
 converged and budgeted *on this display*, for this viewer. That policy *reads* the author's
 intent as input. It may adapt to the panel, for example clamping to the depth budget
@@ -203,7 +210,9 @@ build X" signal a downstream copy uses to re-pull.
   (`source_url`, the parent hash, the converter and its version) and carries the parent's
   licence. Where the licence allows us to publish the derivative, it goes to our model
   releases. Where it does not, as for Sharp, the user runs the conversion script locally
-  after downloading the official file.
+  after downloading the official file. *(Amended 2026-11-27: the runtime runs that conversion
+  itself through a signed builder, on the user's request; see "Amendment: research preview,
+  built locally".)*
 - **The model store's tamper rule is unchanged:** the host re-hashes a blob on first load.
   *Amended 2026-11-22, see "Amendment: verified on entry" below.*
 
@@ -260,6 +269,93 @@ catch a same-size in-place edit or bit rot after entry, which the on-demand chec
 same-user attacker able to rewrite a blob can rewrite its stamp and the manifest it is checked
 against too, so they were out of scope before and still are. Spec:
 `conversion-provider-discovery.md` §5.1, §5.3, §5.4.
+
+### Amendment (2026-11-25): a provider may author the block in its own container
+
+§3 said only the app, the SDK or a convenience writer writes the camera block. The open
+conversion provider (`displayxr-conversion-open` v0.2.2) now encodes the SOG itself when its
+output is `.sog`, and the moment it writes the container is the one moment it knows, exactly,
+the focal it unprojected through and the clump it measured. A block added after the fact by
+another tool can only repeat those numbers. The gallery's online generator has always done the
+same. So the rule is widened, not reversed: **facts stay the provider's, intent stays the
+author's, and a provider that builds the container is the author of that file's first block.**
+
+- **A provider MAY write the camera block into a splat container it produces itself** (today a
+  SOG's `meta.json` `camera` key). It is never required to: a provider that returns PLY, or a SOG
+  without a block, is as conformant as before.
+- **When it does, the block follows the one schema and the one focus rule.**
+  - The schema is the camera block v2 the runtime already documents
+    ([`XR_DXR_lift.md` §5.2](../specs/extensions/XR_DXR_lift.md), discovery spec §2.6):
+    `convention`, `rig`, `rest`, `intrinsics` (the focal the Gaussians were actually unprojected
+    through, in the pixels of the image the provider was handed), `stereo.baseline_m` only for a
+    metric result, `metric` only for a fit, `focus`, `dxr`.
+  - The focus is the nearest-substantial-clump rule the gallery uses (the provider's
+    `focus_suggestion` with source `NEAREST_CLUMP`); no clump means no `focus` key.
+  - The provider-side text is the provider's spec,
+    [`docs/sog-camera-block.md`](https://github.com/DisplayXR/displayxr-conversion-open/blob/main/docs/sog-camera-block.md)
+    in `displayxr-conversion-open`: the mono block (`rig: "camera"`, identity `rest`, no `stereo`
+    key, `dxr` factors 1 / 1) and the rule's constants.
+- **Facts and block agree.** A provider that writes a block still returns every fact in
+  `xrt_conv_splat_info` / `xrt_conv_splat_result` (or `X-DXR-Result`), and the two carry the same
+  numbers: intrinsics, focus suggestion, near / far, metric and baseline. The block never replaces
+  the facts.
+- **It is an authored block.** It carries no top-level `"source": "auto"`, so every runtime path
+  treats it as authored, exactly as it treats one a person wrote.
+- **What the runtime does, by case.**
+  - **PLY + facts** (today's GAUSSIANS lift path, which asks for PLY): the runtime builds the
+    block from the facts, as before.
+  - **An authored block** (any `camera` without a top-level `"source": "auto"`, a provider's or a
+    person's): passed through unchanged. `conv camera-block` and `conv run --camera-block auto`
+    leave the file byte for byte (`kept-authored`). The lift path returns it as authored, with one
+    re-expression: when it downscaled the photo, the block's `intrinsics` come back in the
+    caller's pixels, scaled exactly as the `facts` are (#2836); the file is never rewritten.
+  - **An `auto` block**: the only kind the runtime rewrites. The convenience writer replaces it;
+    the lift path builds its own block from the facts and keeps the auto block's focus.
+- **Authority when both exist.** A provider-authored block in the file wins over anything the
+  runtime would build: the runtime passes it through and never merges its own estimate into it.
+  For an `auto` block the runtime keeps authority over the suggestion and may replace it. An app
+  or a person may still replace a provider's block (they own the content file); the runtime never
+  does.
+
+What does not change: the runtime still never writes or rewrites an authored block, display-time
+behaviour stays runtime policy (§3), and no ABI, struct or enum moves. Resolved
+([#2836](https://github.com/DisplayXR/displayxr-runtime/issues/2836)): when the lift path
+downscaled the photo, a provider-authored SOG block used to come back with intrinsics in the
+downscaled pixels while `facts` were scaled to the caller's. The lift result's camera block is now
+a view of the file: only its `intrinsics` are re-expressed in the caller's pixels, with the scale
+the `facts` get, and the file is never rewritten. (The lift path asks for PLY, so today only the
+open provider's `SPLAT_FORMAT=sog` test switch reaches it.)
+
+### Amendment (2026-11-27): research preview, built locally by a signed builder
+
+Decision (David Fattal, 2026-11-27). SHARP becomes an opt-in **"Research preview
+(non-commercial)"** item that the Dashboard and the catalog can install. §5 already forbade hosting
+the weights and said the user runs the conversion script; what was missing was a way to do that
+without a Python environment and a terminal.
+
+- **We host nothing derived from the checkpoint.** The user's machine downloads the official
+  checkpoint from its upstream Hugging Face repository at a pinned revision (size + SHA-256
+  checked) and converts it locally with a **signed builder** we ship. The output is the pack's
+  existing blobs by SHA-256, so the model store's verification is unchanged.
+- **The builder is a catalog item** of a new class `model_builder`, flagged `research`: never in
+  the default install, never pre-ticked, never `recommended`. No weights, sources or derived files
+  are ever a catalog asset.
+- **The licence is shown and accepted before the download.** The pack ships the licence text and
+  pins its hash; acceptance is recorded per user, per licence id and per text hash, and the store
+  also checks it when it hands a model out, so a build by one user of a PC is not another user's
+  acceptance.
+- **The gate stays `AllowResearchOnly`.** No per-model allow: selection filters capabilities by
+  licence class and the provider picks the model inside its capability, so a per-model flag could
+  not open selection without a new ABI field. The Dashboard's single accept step records the
+  acceptance and turns the per-user `AllowResearchOnly` on, and says so in the tick's text. The CLI
+  never turns it on by itself.
+- **Only an explicit action builds** (`conv models fetch`, the Dashboard's Build button). A
+  provider's `model_request` and every installer still never fetch or build a research-only model.
+
+Contract: `conversion-provider-discovery.md` §5.6 (pack schema `local_build.tool` /
+`local_build.sources`, the builder's command line, progress events and exit codes, the store's
+sequence, the acceptance record, the Dashboard row, the catalog item). Out of scope: hosting
+converted weights, the default pack, partner / OEM material, Android.
 
 ## Consequences
 

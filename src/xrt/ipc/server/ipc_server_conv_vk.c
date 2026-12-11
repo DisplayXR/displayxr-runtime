@@ -54,6 +54,7 @@
  * @ingroup ipc_server
  */
 
+#include <stdlib.h>
 #include "server/ipc_server.h"
 #include "server/ipc_server_conv.h"
 #include "server/ipc_server_conv_cpu.h"
@@ -144,6 +145,23 @@ gpu_copy(void *ud, const struct xrt_conv_image *src, const struct xrt_conv_image
 	return vk_conv_gpu_copy((struct vk_conv_gpu *)ud, src, dst);
 }
 
+static bool
+host_lane_create(void *ud, struct conv_host_proxy_gpu_ops *out)
+{
+	return vk_conv_gpu_host_lane_create((struct vk_conv_gpu *)ud, out);
+}
+
+/*!
+ * The POSIX conversion-host GPU lane is on unless DXR_CONV_SATELLITE_GPU=0
+ * (every satellite provider back on the CPU lane, for A/B and triage).
+ */
+static bool
+satellite_gpu_enabled(void)
+{
+	const char *v = getenv("DXR_CONV_SATELLITE_GPU");
+	return v == NULL || strcmp(v, "0") != 0;
+}
+
 void
 ipc_server_conv_attach_vk(struct xrt_system_compositor *xsysc)
 {
@@ -175,13 +193,28 @@ ipc_server_conv_attach_vk(struct xrt_system_compositor *xsysc)
 	vk_conv_gpu_stage_ops(g_conv_vk.glue, &gpu.viewsyn, &gpu.readback);
 	// gpu.dp_lift: none (D3D11 only).
 	gpu.nominal_z_m = xsysc->info.nominal_viewer_z_m;
-	gpu.adapter_luid = 0; // satellites are CPU-lane only on POSIX
-
 	struct vk_conv_gpu_caps caps;
 	vk_conv_gpu_get_caps(g_conv_vk.glue, &caps);
+	// The satellite GPU lane (OPAQUE_FD both ways, linear): providers that
+	// import OPAQUE_FD get GPU inputs / targets; the host is spawned on this
+	// device (--adapter-luid = the folded deviceUUID) and allocates its outputs
+	// there. Off: every satellite on the CPU lane, as before.
+	const bool sat_gpu = satellite_gpu_enabled() && (caps.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0;
+	gpu.adapter_luid = sat_gpu ? vk_conv_gpu_adapter_id(g_conv_vk.glue) : 0;
+	if (sat_gpu && gpu.adapter_luid != 0) {
+		vk_conv_gpu_set_provider_kinds(g_conv_vk.glue, XRT_CONV_MEM_VK_OPAQUE_FD);
+		gpu.host_lane_create = host_lane_create;
+		gpu.host_lane_ud = g_conv_vk.glue;
+		U_LOG_W("[conv] Vulkan glue: satellite GPU lane on (OPAQUE_FD, linear; adapter id %016llx)",
+		        (unsigned long long)gpu.adapter_luid);
+	} else {
+		gpu.adapter_luid = 0;
+		U_LOG_W("[conv] Vulkan glue: satellite GPU lane off (%s): satellites on the CPU lane",
+		        !satellite_gpu_enabled() ? "DXR_CONV_SATELLITE_GPU=0" : "no OPAQUE_FD export");
+	}
+
 	U_LOG_W(
-	    "[conv] Vulkan glue attached: memory kinds 0x%x (CPU%s%s%s), sync kinds 0x%x; providers on the CPU lane; "
-	    "S5 hand-over: %s",
+	    "[conv] Vulkan glue attached: memory kinds 0x%x (CPU%s%s%s), sync kinds 0x%x; S5 hand-over: %s",
 	    caps.memory_kinds, (caps.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0 ? " OPAQUE_FD" : "",
 	    (caps.memory_kinds & XRT_CONV_MEM_DMABUF) != 0 ? " DMABUF" : "",
 	    (caps.memory_kinds & XRT_CONV_MEM_IOSURFACE) != 0 ? " IOSURFACE" : "", caps.sync_kinds,

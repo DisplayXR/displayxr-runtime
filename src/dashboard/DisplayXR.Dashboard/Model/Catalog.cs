@@ -15,11 +15,32 @@ namespace DisplayXR.Dashboard.Model;
 // words the page shows, what each exit code means to a person, the licence block
 // and the URL rule. The page only lays these out; the tests pin them.
 
-/// <summary>An external prerequisite of an item (<c>prerequisites[]</c>): something DisplayXR does not ship.</summary>
-public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl)
+/// <summary>
+/// An external prerequisite of an item (<c>prerequisites[]</c>): something DisplayXR does not ship.
+/// <paramref name="Action"/> is the engine's <c>action</c>: <c>update</c> when the copy on this
+/// machine is an edition the catalog replaces with its own build as the item installs
+/// (ADR-064 §6 Amendment 1), <c>keep</c> when this machine's setting keeps it. An engine that
+/// predates the field sends none: read as <c>none</c>.
+/// </summary>
+public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none", string? TermsUrl = null)
 {
+    /// <summary>
+    /// The licence of the build installed with the item (<c>terms_url</c>), when its installer
+    /// will run: absent and included, or replaced. That installer runs silently, so its own
+    /// licence page is never shown; this is where the user reads it. Https only.
+    /// </summary>
+    public Uri? Terms => (WillUpdate || (!Met && Installable)) && SafeUrl.TryHttps(TermsUrl, out var u) ? u : null;
+
+    /// <summary>Installing (or updating) the item also updates the copy on this machine.</summary>
+    public bool WillUpdate => Action == "update";
+
+    /// <summary>The chip of its row in "Works together with".</summary>
+    public (string Text, Level Level) Chip => WillUpdate ? ("Update", Level.Info)
+        : Met ? ("Ready", Level.Ok) : Installable ? ("Included", Level.Info) : ("Get it first", Level.Info);
+
     /// <summary>What to do about it, in one line. A met one needs nothing.</summary>
-    public string NextStep => Met ? "Ready on this machine."
+    public string NextStep => WillUpdate ? "Will be updated to the commercial build."
+        : Met ? "Ready on this machine."
         : Installable ? "Installed for you together with this item."
         : SafeUrl.TryHttps(InfoUrl, out var u) ? $"Get it from {u!.Host}, then come back."
         : "Get it from its maker, then come back.";
@@ -37,9 +58,15 @@ public sealed record CatalogItem(
     string? Installed, string? Available, string State, bool Installable, bool Receipt, string? Listing,
     string Summary, IReadOnlyList<string> Aliases, bool Recommended, string Detected, string? Evidence,
     long Size, long Download, bool Compatible, string? IncompatibleReason, IReadOnlyList<CatalogPrereq> Prerequisites,
-    bool HasUninstallCommand = false)
+    bool HasUninstallCommand = false, bool Research = false, long InstallSize = 0)
 {
     public bool IsRuntime => Class == "runtime";
+
+    /// <summary>
+    /// The badge of a research item (§5.6.6: the model builder). It is offered, never suggested:
+    /// the engine reports it neither recommended nor detected, and this does not rely on that.
+    /// </summary>
+    public string? ResearchBadge => Research ? ModelBuildRow.BadgeText : null;
 
     /// <summary>Present on this machine, whoever installed it.</summary>
     public bool IsInstalled => State is "current" or "outdated" or "rebuilt" or "newer" or "installed";
@@ -79,12 +106,20 @@ public sealed record CatalogItem(
     /// </summary>
     public bool CanUninstall => IsInstalled && Receipt && HasUninstallCommand && !IsRuntime;
 
-    /// <summary>"48 MB": what Install would still fetch, else the item's own size; null when unknown.</summary>
+    /// <summary>
+    /// "48 MB": what Install would still fetch, else every installer it would run (the engine's
+    /// <c>install_size</c>: the item's own and its unmet prerequisites', cached or not), else the
+    /// item's own size; null when unknown. <c>download</c> 0 means "already downloaded", so it
+    /// must not fall back to <c>size</c> alone: that drops a prerequisite's installer (a 279 MB
+    /// one read "638 KB"). An engine that predates <c>install_size</c> falls back as before.
+    /// </summary>
     public string? SizeText
     {
         get
         {
-            long bytes = !IsInstalled || HasUpdate ? (Download > 0 ? Download : Size) : Size;
+            long bytes = !IsInstalled || HasUpdate
+                ? (Download > 0 ? Download : InstallSize > 0 ? InstallSize : Size)
+                : Size;
             return bytes > 0 ? CatalogText.Bytes(bytes) : null;
         }
     }
@@ -137,6 +172,7 @@ public static class CatalogClasses
         ("workspace_controller", "Spatial desktop", "A spatial desktop for your apps.", "spatial desktops"),
         ("app", "Apps", "Ready to open on your display.", "apps"),
         ("companion", "Companions", "Works alongside your display.", "companions"),
+        ("model_builder", "Model builders", "Builds research-only 2D-to-3D models on this PC from their official files.", "model builders"),
         ("sdk", "Developer tools", "Build your own.", "tools"),
         ("runtime", "DisplayXR", "The runtime everything here plugs into.", "components"),
     };
@@ -203,14 +239,16 @@ public sealed record CatalogList(int Schema, IReadOnlyList<CatalogItem> Items)
                     e.Str("state", "not_installed"), e.Bool("installable"), e.Bool("receipt"), e.StrOrNull("listing"),
                     e.Str("summary"),
                     e.Arr("aliases").Where(a => a.ValueKind == JsonValueKind.String).Select(a => a.GetString() ?? "").ToArray(),
-                    e.Bool("recommended"), e.Str("detected", "none"), e.StrOrNull("evidence"),
+                    // §5.6.6: a research item is never recommended or "works with your display", whatever was sent.
+                    e.Bool("recommended") && !e.Bool("research"), e.Bool("research") ? "none" : e.Str("detected", "none"),
+                    e.Bool("research") ? null : e.StrOrNull("evidence"),
                     e.Long("size"), e.Long("download"),
                     // An engine that predates the field judges nothing: the install itself will say.
                     e.Has("compatible") ? e.Bool("compatible") : true, e.StrOrNull("incompatible_reason"),
                     e.Arr("prerequisites").Where(p => p.ValueKind == JsonValueKind.Object && p.Str("name").Length > 0)
-                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url")))
+                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none"), p.StrOrNull("terms_url")))
                         .ToArray(),
-                    e.Bool("can_uninstall")))
+                    e.Bool("can_uninstall"), e.Bool("research"), e.Long("install_size")))
                 .ToArray();
             list = new CatalogList(root.Int("schema"), items);
             return true;

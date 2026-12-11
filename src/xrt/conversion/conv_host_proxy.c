@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef XRT_OS_WINDOWS
 #include "xrt/xrt_windows.h"
@@ -263,6 +264,7 @@ struct proxy
 	char provider_binary[1024];
 	char host_exe[1024];
 	char log_path[1024];
+	bool log_announced; //!< the log path's one WARN line was written (supervisor thread only)
 	struct conv_host_proxy_gpu_ops gpu;
 	bool have_gpu;
 
@@ -294,6 +296,16 @@ struct proxy
 	uint64_t raised_terminal_at;
 	uint64_t next_maintenance_ns;
 	bool maintenance_held; //!< the last probe's answer (logged on change)
+	/*! #2793: no spawn until the owner re-read the provider's row (it changed
+	 *  or went away under the maintenance mutex, or it is gone). Folded into
+	 *  the supervisor's maintenance gate. */
+	bool reg_pending;
+	uint32_t reg_gen; //!< bumped by every owner write of reg_pending (a late "stale" answer loses)
+	/*! #2798: the exit code of the last host start the supervisor latched as a
+	 *  terminal refusal (16 = probe declined, 10, 11, ...); 0 = none. Kept
+	 *  across a retry, cleared when a host comes up or the registration is
+	 *  rebound (conv_host_ops::get_load_failure). */
+	int32_t load_failure;
 
 	/* The current incarnation. */
 	uint32_t epoch;
@@ -633,6 +645,7 @@ handle_hello(struct proxy *p, const uint8_t *payload, uint32_t bytes)
 	os_mutex_lock(&p->m);
 	conv_supervisor_hello(&p->sup, now_ns(), reject == CONV_HOST_REJECT_NONE);
 	if (reject == CONV_HOST_REJECT_NONE) {
+		p->load_failure = 0; // a host is up: whatever an earlier start reported is over
 		p->hello_ok = true;
 		p->hello_caps = h.capability_count;
 		p->hello_luid = h.adapter_luid;
@@ -1296,8 +1309,119 @@ host_exited(struct proxy *p, int32_t code)
 	} else {
 		conv_supervisor_exited(&p->sup, now_ns(), code);
 	}
+	if (p->sup.state == CONV_SUP_FAILED && p->sup.failure_reason != XRT_CONV_FAIL_CRASH_LOOP) {
+		// #2798: a terminal refusal (its probe declined, an ABI reject, ...).
+		// Remembered so the status rows can say why the provider is not
+		// loaded instead of reading like one that was never started.
+		p->load_failure = code;
+	} else if (!orderly) {
+		p->load_failure = 0; // a crash is not a load refusal: the supervisor's state says it
+	}
 	os_mutex_unlock(&p->m);
 	report_terminal(p);
+}
+
+/*
+ *
+ * The host's stdout / stderr file.
+ *
+ */
+
+#ifdef XRT_OS_WINDOWS
+//! UTF-8 -> UTF-16 into @p out; false if it does not fit.
+static bool
+px_widen(const char *in, wchar_t *out, int out_count)
+{
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, in, -1, out, out_count) > 0;
+}
+#endif
+
+//! Open @p path (UTF-8) with stdio @p mode; NULL on failure.
+static FILE *
+px_fopen(const char *path, const char *mode)
+{
+#ifdef XRT_OS_WINDOWS
+	wchar_t wpath[1024], wmode[8];
+	if (!px_widen(path, wpath, 1024) || !px_widen(mode, wmode, 8)) {
+		return NULL;
+	}
+	return _wfopen(wpath, wmode);
+#else
+	return fopen(path, mode);
+#endif
+}
+
+//! Move @p from over @p to (replacing it); false if it could not.
+static bool
+px_replace_file(const char *from, const char *to)
+{
+#ifdef XRT_OS_WINDOWS
+	wchar_t wfrom[1024], wto[1040];
+	if (!px_widen(from, wfrom, 1024) || !px_widen(to, wto, 1040)) {
+		return false;
+	}
+	return MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+	return rename(from, to) == 0;
+#endif
+}
+
+/*!
+ * Get the host's stdout / stderr file ready for a spawn: past
+ * CONV_HOST_PROXY_LOG_MAX_BYTES it moves to `<path>.1` (replacing the previous
+ * one), then one start line is appended so a reader can tell the incarnations
+ * apart. NULL (the host's output is discarded) when there is no path or the
+ * file cannot be written: a log must never be the reason a host does not start.
+ * The first time, one WARN names the file. Supervisor thread only.
+ */
+static const char *
+px_prepare_log(struct proxy *p)
+{
+	if (p->log_path[0] == '\0') {
+		return NULL;
+	}
+	FILE *f = px_fopen(p->log_path, "ab");
+	if (f != NULL && fseek(f, 0, SEEK_END) == 0) {
+		const long size = ftell(f);
+		if (size > 0 && (unsigned long)size > CONV_HOST_PROXY_LOG_MAX_BYTES) {
+			char old[sizeof(p->log_path) + 4];
+			(void)snprintf(old, sizeof(old), "%s.1", p->log_path);
+			fclose(f);
+			(void)px_replace_file(p->log_path, old); // kept appending to if it cannot move
+			f = px_fopen(p->log_path, "ab");
+		}
+	}
+	if (f == NULL) {
+		if (!p->log_announced) {
+			p->log_announced = true;
+			U_LOG_W("[conv:%s] cannot write %s: the host's stdout / stderr are discarded", p->provider_id,
+			        p->log_path);
+		}
+		return NULL;
+	}
+	struct timespec ts;
+	if (timespec_get(&ts, TIME_UTC) == 0) {
+		ts.tv_sec = time(NULL);
+	}
+	const time_t t = ts.tv_sec;
+	struct tm tm;
+#ifdef XRT_OS_WINDOWS
+	const bool have_tm = localtime_s(&tm, &t) == 0;
+#else
+	const bool have_tm = localtime_r(&t, &tm) != NULL;
+#endif
+	char when[32] = "?";
+	if (have_tm) {
+		(void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm);
+	}
+	(void)fprintf(f, "=== %s: starting the conversion host for %s (service pid %ld) ===\n", when, p->provider_id,
+	              os_process_current_pid());
+	fclose(f);
+	if (!p->log_announced) {
+		p->log_announced = true;
+		U_LOG_W("[conv:%s] the host's stdout / stderr go to %s", p->provider_id, p->log_path);
+	}
+	return p->log_path;
 }
 
 /*! Start the host. false: not running; *out_exit_code says how it ended
@@ -1353,9 +1477,19 @@ do_spawn(struct proxy *p, int32_t *out_exit_code)
 	si.arg_count = n;
 	si.kill_on_parent_exit = true;
 	si.channel_child_handle = child_end;
-	si.log_path = p->log_path[0] != '\0' ? p->log_path : NULL;
+	si.log_path = px_prepare_log(p);
 	struct os_process *proc = NULL;
-	if (os_process_spawn(&si, &proc) != 0) {
+	int spawn_r = os_process_spawn(&si, &proc);
+	if (spawn_r != 0 && si.log_path != NULL) {
+		// Windows refuses the whole spawn when the log cannot be opened: the
+		// host still starts, without its output, and the file is not tried again.
+		U_LOG_W("[conv:%s] could not start the host with its output in %s: starting it without", p->provider_id,
+		        si.log_path);
+		p->log_path[0] = '\0';
+		si.log_path = NULL;
+		spawn_r = os_process_spawn(&si, &proc);
+	}
+	if (spawn_r != 0) {
 		U_LOG_W("[conv:%s] could not start %s", p->provider_id, p->host_exe);
 		os_native_handle_close(child_end);
 		os_channel_destroy(&ch);
@@ -1449,6 +1583,50 @@ maintenance_probe(struct proxy *p)
 #endif
 }
 
+/*!
+ * #2793 (discovery spec §3.8.1): the supervisor wants to spawn. Ask the owner
+ * whether the provider's registration is still the one this proxy is bound
+ * to, so the spawn and the owner's rescan decide on the same row: an
+ * uninstaller (or an installer) changes the row under the maintenance mutex,
+ * and this thread sees the release before the owner's watch thread has
+ * re-read anything. Not current: the spawn is taken back (not an exit, no
+ * accounting) and nothing spawns until the owner re-read the row
+ * (conv_host_proxy_rebind / conv_host_proxy_set_registration_pending).
+ * Supervisor thread, no lock held. One registry read per host start.
+ */
+static bool
+registration_allows_spawn(struct proxy *p)
+{
+	if (p->cfg.registration_current == NULL) {
+		return true;
+	}
+	char binary[sizeof(p->provider_binary)];
+	os_mutex_lock(&p->m);
+	memcpy(binary, p->provider_binary, sizeof(binary));
+	const uint32_t gen = p->reg_gen;
+	os_mutex_unlock(&p->m);
+	if (p->cfg.registration_current(p->cfg.registration_ud, p->provider_id, binary)) {
+		return true;
+	}
+	os_mutex_lock(&p->m);
+	conv_supervisor_spawn_withheld(&p->sup);
+	// An owner write that landed during the question (a rebind, a "row
+	// re-read") is newer than the answer: the next pass asks again.
+	const bool hold = gen == p->reg_gen;
+	if (hold) {
+		p->reg_pending = true;
+	}
+	conv_supervisor_set_maintenance(&p->sup, p->maintenance_held || p->reg_pending);
+	os_mutex_unlock(&p->m);
+	if (hold) {
+		U_LOG_W(
+		    "[conv:%s] host spawn withheld: the registration is not the one this host was bound to (%s); "
+		    "waiting for it to be re-read",
+		    p->provider_id, binary);
+	}
+	return false;
+}
+
 static void *
 sup_main(void *ptr)
 {
@@ -1512,7 +1690,8 @@ sup_main(void *ptr)
 			os_mutex_lock(&p->m);
 			const bool changed = held != p->maintenance_held;
 			p->maintenance_held = held;
-			conv_supervisor_set_maintenance(&p->sup, held);
+			// #2793: a spawn withheld on the registration stays withheld.
+			conv_supervisor_set_maintenance(&p->sup, held || p->reg_pending);
 			p->next_maintenance_ns = t + PX_MAINTENANCE_POLL_NS;
 			os_mutex_unlock(&p->m);
 			if (changed) {
@@ -1546,6 +1725,9 @@ sup_main(void *ptr)
 
 		switch (a) {
 		case CONV_SUP_ACTION_SPAWN: {
+			if (!registration_allows_spawn(p)) {
+				continue;
+			}
 			int32_t code = CONV_SUP_EXIT_SPAWN_FAILED;
 			const bool ok = do_spawn(p, &code);
 			const bool started = ok || code != CONV_SUP_EXIT_SPAWN_FAILED;
@@ -2855,6 +3037,16 @@ px_get_license_state(struct conv_host *h, struct xrt_component_license_state *ou
 	return out->state; // what the host process last reported; not_applicable before its first message
 }
 
+static int32_t
+px_get_load_failure(struct conv_host *h)
+{
+	struct proxy *p = px(h);
+	os_mutex_lock(&p->m);
+	const int32_t code = p->load_failure;
+	os_mutex_unlock(&p->m);
+	return code;
+}
+
 static bool
 px_activate(
     struct conv_host *h, const char *token, struct xrt_component_license_state *out_state, char *err, uint32_t err_cap)
@@ -2931,6 +3123,7 @@ static const struct conv_host_ops k_proxy_ops = {
     .destroy = px_destroy,
     .get_license_state = px_get_license_state,
     .activate = px_activate,
+    .get_load_failure = px_get_load_failure,
 };
 
 
@@ -3030,6 +3223,11 @@ conv_host_proxy_set_adapter(struct conv_host *h, uint64_t adapter_luid, const st
 	const bool changed = p->cfg.adapter_luid != adapter_luid;
 	p->cfg.adapter_luid = adapter_luid;
 	// The GPU lane opens only once the adapter is known; a lane already in use stays.
+	// Latent limit: the lane's ops end with its glue (vk_conv_gpu / the D3D11
+	// glue), so a glue torn down and recreated would leave this proxy on a dead
+	// lane and every GPU result dropped until the service restarts. Today each
+	// glue lives as long as the service; swapping lanes needs the worker thread
+	// to hand over its open outputs first.
 	bool adopted = false;
 	if (gpu != NULL && !p->have_gpu) {
 		p->gpu = *gpu;
@@ -3088,6 +3286,13 @@ conv_host_proxy_rebind(struct conv_host *h, const char *provider_binary, bool re
 	// one at its first spawn, and ask for that spawn (demand_locked).
 	p->described = false;
 	p->want_describe = true;
+	// #2798: what the previous binary's last start reported (its probe
+	// declined, ...) says nothing about this one.
+	p->load_failure = 0;
+	// #2793: the row was re-read; a spawn held on it may go (mutex permitting).
+	p->reg_pending = false;
+	p->reg_gen++;
+	conv_supervisor_set_maintenance(&p->sup, p->maintenance_held);
 	// A host still up is running the previous binary (Restart Manager did not
 	// reach it): the supervisor thread ends it as closed for update -- the
 	// adapter-change path (no backoff, no crash accounting, respawn owed).
@@ -3100,6 +3305,34 @@ conv_host_proxy_rebind(struct conv_host *h, const char *provider_binary, bool re
 	U_LOG_W("[conv:%s] registration rebound: the next host spawn loads %s%s", p->provider_id, next,
 	        alive ? "; closing the host still running the previous binary (closed for update)" : "");
 	return true;
+}
+
+void
+conv_host_proxy_set_registration_pending(struct conv_host *h, bool pending)
+{
+	struct proxy *p = px(h);
+	os_mutex_lock(&p->m);
+	const bool changed = p->reg_pending != pending;
+	p->reg_pending = pending;
+	p->reg_gen++;
+	conv_supervisor_set_maintenance(&p->sup, p->maintenance_held || pending);
+	os_cond_broadcast(&p->cond);
+	os_mutex_unlock(&p->m);
+	if (changed) {
+		U_LOG_W("[conv:%s] registration %s", p->provider_id,
+		        pending ? "is not current: no host spawn until it is re-read"
+		                : "re-read: host spawns may resume");
+	}
+}
+
+bool
+conv_host_proxy_registration_pending(struct conv_host *h)
+{
+	struct proxy *p = px(h);
+	os_mutex_lock(&p->m);
+	const bool pending = p->reg_pending;
+	os_mutex_unlock(&p->m);
+	return pending;
 }
 
 void

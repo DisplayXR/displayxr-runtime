@@ -1,6 +1,7 @@
 # Release code-signing
 
-How DisplayXR releases get Authenticode-signed, and how to keep releasing when
+How DisplayXR releases get signed (Authenticode on Windows, Developer ID on macOS,
+detached signatures on Linux), and how to keep releasing when
 the signer is unavailable or changes. This is the contract the `/release`,
 `/dxr-release`, and `/installer-release` skills implement.
 
@@ -36,14 +37,14 @@ outer `.exe` only needs a single-file sign (no rebuild).
 
 ## The provider contract
 
-A signing provider is any repo `$DXR_SIGN_REPO` implementing these two
-`workflow_dispatch` workflows. Point the skills at a different provider by
+A signing provider is any repo `$DXR_SIGN_REPO` implementing these
+`workflow_dispatch` workflows (the first two for Windows, the third for Linux). Point the skills at a different provider by
 setting `DXR_SIGN_REPO=<owner/repo>` in the release box's environment — that is
 the entire "switch signers" operation.
 
 ### 1. `build-signed-release.yml` — build + sign a component (used by `/release`, `/dxr-release`)
 
-- **Inputs:** `component` (`runtime|leia-plugin|leia-conversion|mcp|gauss|modelviewer|mediaplayer|avatar`),
+- **Inputs:** `component` (`runtime|leia-plugin|leia-conversion|open-conversion|open-tracking|mcp|gauss|modelviewer|mediaplayer|avatar`; `open-tracking` pending its first test run),
   `repo` (`owner/name`), `ref` (the tag, e.g. `v1.6.0`).
 - **Behavior:** checkout `repo@ref` on a Windows runner that has the cert; set
   `SIGN_CMD` to the runner-local signer; run that component's own signed build
@@ -61,6 +62,16 @@ the entire "switch signers" operation.
   signer; verify.
 - **Output:** artifact **`signed`** containing `signed.zip` (same layout, signed).
 - This is what `C:\displayxr-signing\sign-hook.sh` wraps for local use.
+
+### 3. `sign-detached` — detached signature for a Linux asset (used by `scripts/sign_linux_release_asset.sh`)
+
+- **Inputs:** `repo` (`owner/name`), `tag`, `asset` (exact file name on that release).
+- **Behavior:** download the asset from the release, sign its bytes with the provider's
+  Ed25519 key, verify the result. It rebuilds nothing.
+- **Output:** artifact **`signature`** containing `<asset>.sig` and `<asset>.sig.json`
+  (size, sha256, `key_id`, public key).
+- It needs no certificate, so a provider can run it on any runner. Details:
+  *Linux: detached signatures* below.
 
 ## Concurrency — identify the signing run, never take "the newest"
 
@@ -126,6 +137,57 @@ secret; `SR_PATH` (Simulated Reality SDK) for the leia-plugin build; a
 `COMPONENT_READ_PAT` secret only if signing a **private** component repo. macOS
 `.pkg` signing (Apple Developer ID + notarization) is a separate track, not
 covered by the Windows runner — see below.
+
+## Linux: detached signatures
+
+A `.deb` or a tarball carries no embedded signature, so there is nothing like Authenticode
+for the Linux catalog install engine to check. Instead each Linux asset the catalog lists
+has a **detached signature** published next to it on the release:
+
+| Item | Value |
+|---|---|
+| File | `<asset>.sig`, a release asset next to `<asset>` |
+| Content | one line: base64 (standard alphabet, padded) of the 64-byte signature |
+| Algorithm | pure Ed25519 (RFC 8032) over the asset's raw bytes |
+| Trusted keys | the publisher's `signers.linux-x86_64` list in the signed catalog; each entry carries the full public key (base64 of the raw 32 bytes) |
+| `key_id` | first 8 hex digits of `sha256(raw public key)`. A label for picking the entry, never what is trusted |
+
+**Who holds the key.** The signing provider, exactly as for Authenticode. No publishing
+repo holds a copy, and it is **not** the key that signs the catalog: the catalog already
+vouches for each asset's hash, so one key in both roles would leave a single key to steal.
+One key covers every first-party Linux asset; a third party signs with its own key, listed
+under its own publisher.
+
+**Unsigned means unlisted.** The catalog generator lists a Linux asset only when its `.sig`
+exists and verifies against a listed key. A release made while the provider is unreachable
+still publishes, as on Windows, but its Linux assets stay out of the catalog until signed.
+Signing later needs no rebuild and no new tag.
+
+**Signing a release asset** (after the tag's CI has attached the asset):
+
+```bash
+scripts/sign_linux_release_asset.sh DisplayXR/displayxr-conversion-open model-builder-v1.2.0 \
+    displayxr-model-builder_1.2.0_amd64.deb
+```
+
+The script dispatches `sign-detached` on `$DXR_SIGN_REPO`, tracks **its own** run (the
+run-name carries repo, tag and asset; see *Concurrency*), checks that the returned
+signature is for the bytes on the release (size, and GitHub's sha256 digest of the asset)
+and uploads `<asset>.sig`. `--key-id <8 hex>` also pins the signing key. Exit 3 means no
+provider was reachable and nothing was done.
+
+**Rotation.** `signers.linux-x86_64` is a list so two keys can be valid at once: add the new
+public key to the catalog, switch the provider to the new private key, and remove the old
+public key once no listed asset is signed with it. An asset signed with a removed key drops
+out of the catalog until it is signed again.
+
+**Check one by hand** (OpenSSL 3, public key from the catalog):
+
+```bash
+base64 -d <asset>.sig > sig.bin
+{ printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; echo '<public key>' | base64 -d; } > pub.der
+openssl pkeyutl -verify -pubin -inkey pub.der -keyform DER -rawin -in <asset> -sigfile sig.bin
+```
 
 ## macOS: Developer ID + notarization (#280)
 

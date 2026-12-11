@@ -17,6 +17,9 @@
 #ifdef XRT_OS_WINDOWS
 #include "conv_host_d3d11.h"
 #endif
+#ifdef CONV_HOST_HAVE_VK
+#include "conv_host_vk.h"
+#endif
 
 #include "util/u_shm_ring.h"
 #include "os/os_process.h"
@@ -56,6 +59,9 @@ struct out_image
 	uint64_t map_bytes;
 #ifdef XRT_OS_WINDOWS
 	struct conv_host_d3d11_image tex;
+#endif
+#ifdef CONV_HOST_HAVE_VK
+	struct conv_host_vk_buffer vkbuf; //!< POSIX GPU lane output (fd = img.handle)
 #endif
 };
 
@@ -154,6 +160,11 @@ struct conv_host_serve
 	uint32_t warm_pins[XRT_CONV_MAX_CAPABILITIES]; //!< cap ids warmed (0 = free)
 	uint32_t commands_in_flight;
 	uint32_t input_generation;
+	//! Bumped per output allocation, for the output's import_key ("runtime-unique per
+	//! allocation": providers cache their imports by key). Keyed by input_generation
+	//! before, a key came back for other memory when outputs were reallocated twice
+	//! with no new input registered in between.
+	uint32_t output_generation;
 	bool fence_announced;
 	struct
 	{
@@ -345,6 +356,11 @@ output_free_locked(struct conv_host_serve *s, uint32_t idx)
 		conv_host_d3d11_free_image(s->cfg->d3d11, &o->tex);
 	}
 #endif
+#ifdef CONV_HOST_HAVE_VK
+	if (o->img.memory_kind == XRT_CONV_MEM_VK_OPAQUE_FD) {
+		conv_host_vk_free(s->cfg->vk, &o->vkbuf); // closes the fd img.handle names
+	}
+#endif
 	memset(o, 0, sizeof(*o));
 }
 
@@ -393,7 +409,7 @@ output_alloc_locked(struct conv_host_serve *s,
 	o->img.height = h;
 	o->img.format = fmt;
 	o->img.color_space = role == CONV_HOST_WIRE_OUT_VIEWS ? XRT_CONV_CS_SRGB : XRT_CONV_CS_DATA;
-	o->img.import_key = ((uint64_t)0xC0u << 56) | ((uint64_t)s->input_generation << 16) | idx;
+	o->img.import_key = ((uint64_t)0xC0u << 56) | ((uint64_t)++s->output_generation << 16) | idx;
 
 #ifdef XRT_OS_WINDOWS
 	if (gpu && s->cfg->d3d11 != NULL) {
@@ -403,6 +419,26 @@ output_alloc_locked(struct conv_host_serve *s,
 		}
 		o->img.memory_kind = XRT_CONV_MEM_WIN32_NT_HANDLE;
 		o->img.handle = o->tex.nt_handle;
+		o->img.adapter_luid = s->cfg->adapter_luid;
+		o->used = true;
+		o->stream = stream;
+		o->role = role;
+		return idx;
+	}
+#elif defined(CONV_HOST_HAVE_VK)
+	if (gpu && s->cfg->vk != NULL) {
+		// conv_host_wire.h's POSIX lane memory: tight rows, layers back to back.
+		const uint32_t gbpt = bytes_per_texel(fmt);
+		const uint64_t gstride = (uint64_t)w * gbpt;
+		const uint64_t gbytes = gstride * h * (layers > 0 ? layers : 1);
+		if (gbpt == 0 || gstride > UINT32_MAX || !conv_host_vk_alloc(s->cfg->vk, gbytes, &o->vkbuf)) {
+			memset(o, 0, sizeof(*o));
+			return CONV_HOST_WIRE_NO_INDEX;
+		}
+		o->img.memory_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+		o->img.handle = (uint64_t)(uint32_t)o->vkbuf.fd;
+		o->img.row_stride = (uint32_t)gstride;
+		o->img.byte_size = o->vkbuf.allocation_size; // what the importer allocates
 		o->img.adapter_luid = s->cfg->adapter_luid;
 		o->used = true;
 		o->stream = stream;
@@ -468,8 +504,10 @@ handle_alloc_outputs(struct conv_host_serve *s, uint32_t rid, const void *payloa
 	}
 	// GPU outputs only when the service can take them: a CPU-target stream
 	// (CONV_HOST_ALLOC_OUTPUTS_CPU) gets shm outputs whatever the capability imports.
-	const bool gpu = s->cfg->d3d11 != NULL && (cap_import_kinds(s, cap_id) & XRT_CONV_MEM_WIN32_NT_HANDLE) != 0 &&
-	                 (a.flags & CONV_HOST_ALLOC_OUTPUTS_CPU) == 0;
+	const uint32_t kinds = cap_import_kinds(s, cap_id);
+	const bool gpu = (a.flags & CONV_HOST_ALLOC_OUTPUTS_CPU) == 0 &&
+	                 ((s->cfg->d3d11 != NULL && (kinds & XRT_CONV_MEM_WIN32_NT_HANDLE) != 0) ||
+	                  (s->cfg->vk != NULL && (kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0));
 	const uint32_t layers = info.views_layout == XRT_CONV_VIEWS_ARRAY && info.view_count > 0 ? info.view_count : 1;
 
 	// Allocate the new sets; the previous ones go after the reply (§ wire).

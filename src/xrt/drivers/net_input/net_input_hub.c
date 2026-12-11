@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  net_input hub — loopback-TCP-fed motion controllers.
+ * @brief  net_input hub — loopback-TCP-fed motion controllers or rig.
  *
  * Socket plumbing derived from Monado's removed `remote` driver
  * (`r_hub.c`, restored from the pre-strip history for #823); the device
@@ -13,6 +13,17 @@
  * `get_tracked_pose(at_time_ns)` interpolates/predicts at the requested
  * timestamp instead of returning "latest sample". Haptic output events
  * are written back to the feeder on the same socket.
+ *
+ * With the provider's `NAVIGATION` setting on, the hub instead creates ONE
+ * `XRT_DEVICE_TYPE_NAVIGATION` device (the rig role, discovery spec §4b)
+ * fed by NAV messages from an external pose source: N(t) goes through the
+ * same `m_relation_history` + prediction path, and a change of the NAV
+ * message's `recenter_counter` becomes the §4b.3 durable
+ * NAVIGATION_RECENTER level, published under the same mutex as the pose of
+ * the same message (one latched publication). Presence stays "a feeder is
+ * connected"; a NAV stream that stops for @ref NET_INPUT_NAV_TIMEOUT_NS, or
+ * a NAV message with a valid bit cleared, only clears the pose's VALID bits
+ * so the rig holds (§4b.2 — validity is not presence).
  *
  * Threading: one hub thread (accept → handshake → read loop, guarded
  * throughout by 500 ms select()/poll() timeouts so `os_thread_helper` can stop
@@ -100,6 +111,16 @@ typedef int net_input_socket_t;
  */
 #define NET_INPUT_STALE_NS (250LL * 1000 * 1000)
 
+/*!
+ * No NAV message for this long (against the provider's monotonic clock, from
+ * the receipt of the newest one) and the navigation pose reports INVALID: the
+ * rig holds where it is. Presence is NOT affected — the feeder is still
+ * connected, and flipping presence would hand the rig to the fly camera and
+ * back (a visible jump, §4b.2). Generous next to any real pose stream
+ * (>= 30 Hz) so a scheduling hiccup never drops validity.
+ */
+#define NET_INPUT_NAV_TIMEOUT_NS (500LL * 1000 * 1000)
+
 //! Quaternions shorter than this cannot be normalised; the sample is dropped.
 #define NET_INPUT_MIN_QUAT_LEN 1e-6f
 
@@ -110,6 +131,10 @@ typedef int net_input_socket_t;
 #define NET_INPUT_AIM 3
 //! #1633: `grip_surface` / `palm_ext`, derived from NET_INPUT_GRIP.
 #define NET_INPUT_PALM 4
+
+// Indices into the navigation device's base.inputs (net_input_nav_inputs_array).
+#define NET_INPUT_NAV_POSE 0
+#define NET_INPUT_NAV_RECENTER 1
 
 struct net_input_hub;
 
@@ -132,6 +157,38 @@ struct net_input_device
 	bool btn_select;
 	bool btn_menu;
 	uint8_t battery_pct;
+};
+
+/*!
+ * The rig (navigation) device: N(t) from NAV messages. Everything but the
+ * history is guarded by hub->mutex; the history follows the controllers'
+ * rule (pushes and clears under hub->mutex, reads lock-free).
+ */
+struct net_input_nav_device
+{
+	struct xrt_device base;
+
+	struct net_input_hub *hub;
+
+	struct m_relation_history *history;
+
+	//! A NAV message has been accepted on the current connection.
+	bool have_msg;
+	//! Provider-clock receipt time of the newest accepted NAV message.
+	int64_t last_recv_ns;
+	//! VALID bits the newest accepted NAV message declared
+	//! (XRT_SPACE_RELATION_{POSITION,ORIENTATION}_VALID_BIT).
+	enum xrt_space_relation_flags valid_flags;
+
+	//! recenter_counter baseline of the current connection.
+	bool have_counter;
+	uint32_t last_counter;
+
+	//! The durable NAVIGATION_RECENTER level: time of the most recent
+	//! recenter (provider clock), 0 = never. Never cleared, strictly
+	//! increasing.
+	int64_t recenter_ns;
+	uint64_t recenter_count;
 };
 
 struct net_input_hub
@@ -161,8 +218,15 @@ struct net_input_hub
 	uint64_t haptic_msg_count;
 	//! Haptics not delivered because the feeder's receive window was full.
 	uint64_t haptic_drop_count;
+	//! NAV messages received / rejected (non-finite floats, degenerate
+	//! quaternion), whether or not a navigation device exists.
+	uint64_t nav_msg_count;
+	uint64_t nav_reject_count;
 
 	struct net_input_device *devices[2];
+
+	//! The navigation device (NAVIGATION = 1), else NULL.
+	struct net_input_nav_device *nav;
 
 	//! Live device count; the last xrt_device::destroy tears the hub down.
 	int device_refcount;
@@ -494,6 +558,112 @@ handle_state_msg(struct net_input_hub *hub, const struct net_input_state_msg *ms
 	os_mutex_unlock(&hub->mutex);
 }
 
+static bool
+nav_msg_floats_finite(const struct net_input_nav_msg *msg)
+{
+	return floats_finite(msg->position, ARRAY_SIZE(msg->position)) &&
+	       floats_finite(msg->orientation, ARRAY_SIZE(msg->orientation)) &&
+	       floats_finite(msg->linear_velocity, ARRAY_SIZE(msg->linear_velocity)) &&
+	       floats_finite(msg->angular_velocity, ARRAY_SIZE(msg->angular_velocity));
+}
+
+/*!
+ * One NAV message: the pose, its validity and the recenter counter are
+ * published together, under hub->mutex — the "one latched publication" of
+ * discovery spec §4b.3. Without a navigation device (NAVIGATION = 0) the
+ * message is counted and ignored, never an error: a feeder may always send
+ * it.
+ */
+static void
+handle_nav_msg(struct net_input_hub *hub, const struct net_input_nav_msg *msg, int64_t recv_ns)
+{
+	const bool pos_valid = (msg->valid & NET_INPUT_NAV_POSITION_VALID_BIT) != 0;
+	const bool ori_valid = (msg->valid & NET_INPUT_NAV_ORIENTATION_VALID_BIT) != 0;
+
+	// Same validation as STATE: never let NaN or an unnormalised quaternion
+	// into the history. A message that declares the pose invalid carries no
+	// pose to check — it only says "hold".
+	struct xrt_quat q = {msg->orientation[0], msg->orientation[1], msg->orientation[2], msg->orientation[3]};
+	bool ok = true;
+	if (pos_valid && ori_valid) {
+		ok = nav_msg_floats_finite(msg);
+		float len = ok ? sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) : 0.0f;
+		if (!(len >= NET_INPUT_MIN_QUAT_LEN)) {
+			ok = false;
+		} else {
+			q.x /= len;
+			q.y /= len;
+			q.z /= len;
+			q.w /= len;
+		}
+	}
+
+	bool recentered = false;
+	uint64_t recenter_count = 0;
+
+	os_mutex_lock(&hub->mutex);
+	hub->nav_msg_count++;
+	struct net_input_nav_device *nd = hub->nav;
+	if (nd == NULL) {
+		os_mutex_unlock(&hub->mutex);
+		return;
+	}
+	if (!ok) {
+		hub->nav_reject_count++;
+		os_mutex_unlock(&hub->mutex);
+		return;
+	}
+
+	int64_t ts = map_feeder_timestamp(hub, msg->timestamp_ns, recv_ns);
+
+	nd->have_msg = true;
+	nd->last_recv_ns = recv_ns;
+	nd->valid_flags = (enum xrt_space_relation_flags)((pos_valid ? XRT_SPACE_RELATION_POSITION_VALID_BIT : 0) |
+	                                                  (ori_valid ? XRT_SPACE_RELATION_ORIENTATION_VALID_BIT : 0));
+
+	// Recenter: any change of the counter since the previous NAV message of
+	// this connection. The level's timestamp is this message's sample time,
+	// kept strictly increasing so the composer (which consumes
+	// "timestamp > last consumed") can never miss one. The history is
+	// cleared so no query interpolates across the reset; the post-reset
+	// pose of THIS message is pushed below, inside the same lock.
+	if (nd->have_counter && msg->recenter_counter != nd->last_counter) {
+		int64_t r = ts > nd->recenter_ns ? ts : nd->recenter_ns + 1;
+		nd->recenter_ns = r;
+		nd->recenter_count++;
+		recenter_count = nd->recenter_count;
+		m_relation_history_clear(nd->history);
+		recentered = true;
+	}
+	nd->have_counter = true;
+	nd->last_counter = msg->recenter_counter;
+
+	if (pos_valid && ori_valid) {
+		struct xrt_space_relation rel = {0};
+		rel.pose.position.x = msg->position[0];
+		rel.pose.position.y = msg->position[1];
+		rel.pose.position.z = msg->position[2];
+		rel.pose.orientation = q;
+		rel.linear_velocity.x = msg->linear_velocity[0];
+		rel.linear_velocity.y = msg->linear_velocity[1];
+		rel.linear_velocity.z = msg->linear_velocity[2];
+		rel.angular_velocity.x = msg->angular_velocity[0];
+		rel.angular_velocity.y = msg->angular_velocity[1];
+		rel.angular_velocity.z = msg->angular_velocity[2];
+		rel.relation_flags = (enum xrt_space_relation_flags)(
+		    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+		    XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT | XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
+		m_relation_history_push(nd->history, &rel, ts);
+	}
+	os_mutex_unlock(&hub->mutex);
+
+	if (recentered) {
+		// A user action, not a per-frame event.
+		U_LOG_I("net_input: navigation recenter #%llu from the feeder.", (unsigned long long)recenter_count);
+	}
+}
+
 /*!
  * Process-wide mirror of "is a feeder attached", read by
  * @ref net_input_get_presence without a lock. For net_input the wire peer
@@ -532,20 +702,38 @@ run_connection(struct net_input_hub *hub, net_input_socket_t client)
 
 	U_LOG_W("net_input: feeder connected (proto v%u).", theirs.version);
 
+	// Read the leading type word first, then the rest of that type's frame:
+	// v1 has no length prefix, so the type is what sizes the frame.
 	for (;;) {
-		struct net_input_state_msg msg;
-		if (!read_exact(hub, client, &msg, sizeof(msg))) {
+		uint32_t type = 0;
+		if (!read_exact(hub, client, &type, sizeof(type))) {
 			break;
 		}
-		int64_t recv_ns = (int64_t)os_monotonic_get_ns();
-		if (msg.type != NET_INPUT_MSG_STATE) {
-			U_LOG_W("net_input: unexpected message type %u — dropping connection.", msg.type);
+		if (type == NET_INPUT_MSG_STATE) {
+			struct net_input_state_msg msg;
+			msg.type = type;
+			if (!read_exact(hub, client, (uint8_t *)&msg + sizeof(type), sizeof(msg) - sizeof(type))) {
+				break;
+			}
+			handle_state_msg(hub, &msg, (int64_t)os_monotonic_get_ns());
+		} else if (type == NET_INPUT_MSG_NAV) {
+			struct net_input_nav_msg msg;
+			msg.type = type;
+			if (!read_exact(hub, client, (uint8_t *)&msg + sizeof(type), sizeof(msg) - sizeof(type))) {
+				break;
+			}
+			handle_nav_msg(hub, &msg, (int64_t)os_monotonic_get_ns());
+		} else {
+			// Unknown type: without a length prefix the rest of the
+			// stream cannot be re-framed.
+			U_LOG_W("net_input: unexpected message type %u — dropping connection.", type);
 			break;
 		}
-		handle_state_msg(hub, &msg, recv_ns);
 	}
 
-	// Disconnected: mark devices inactive, clear the socket.
+	// Disconnected: mark devices inactive, clear the socket. The navigation
+	// device drops its pose (presence goes ABSENT just below, which hands
+	// the rig back to the floor) but keeps its durable recenter level.
 	os_mutex_lock(&hub->mutex);
 	hub->connected = false;
 	hub->client_fd = NET_INPUT_INVALID_SOCKET;
@@ -554,6 +742,12 @@ run_connection(struct net_input_hub *hub, net_input_socket_t client)
 			hub->devices[i]->active = false;
 			m_relation_history_clear(hub->devices[i]->history);
 		}
+	}
+	if (hub->nav != NULL) {
+		hub->nav->have_msg = false;
+		hub->nav->have_counter = false;
+		hub->nav->valid_flags = (enum xrt_space_relation_flags)0;
+		m_relation_history_clear(hub->nav->history);
 	}
 	os_mutex_unlock(&hub->mutex);
 	g_net_input_presence = (int)XRT_INPUT_PROVIDER_PRESENCE_ABSENT;
@@ -790,6 +984,180 @@ net_input_device_set_output(struct xrt_device *xdev, enum xrt_output_name name, 
 
 /*
  *
+ * Navigation device member functions.
+ *
+ */
+
+static inline struct net_input_nav_device *
+net_input_nav_device(struct xrt_device *xdev)
+{
+	return (struct net_input_nav_device *)xdev;
+}
+
+static void
+net_input_nav_destroy(struct xrt_device *xdev)
+{
+	struct net_input_nav_device *nd = net_input_nav_device(xdev);
+	struct net_input_hub *hub = nd->hub;
+
+	os_mutex_lock(&hub->mutex);
+	hub->nav = NULL;
+	int remaining = --hub->device_refcount;
+	os_mutex_unlock(&hub->mutex);
+
+	m_relation_history_destroy(&nd->history);
+	u_device_free(&nd->base);
+
+	if (remaining == 0) {
+		hub_destroy(hub);
+	}
+}
+
+static xrt_result_t
+net_input_nav_update_inputs(struct xrt_device *xdev)
+{
+	struct net_input_nav_device *nd = net_input_nav_device(xdev);
+	int64_t now = (int64_t)os_monotonic_get_ns();
+
+	os_mutex_lock(&nd->hub->mutex);
+	bool connected = nd->hub->connected;
+	int64_t recenter_ns = nd->recenter_ns;
+	os_mutex_unlock(&nd->hub->mutex);
+
+	xdev->inputs[NET_INPUT_NAV_POSE].active = connected;
+	xdev->inputs[NET_INPUT_NAV_POSE].timestamp = now;
+
+	// DURABLE level-with-timestamp (§4b.3): `true` from the first recenter
+	// on, timestamp = the most recent one, never cleared — so however many
+	// other update_inputs sweeps (xrSyncActions, the IPC server) land
+	// before the composer polls, it still sees the recenter. Kept active
+	// across a disconnect: the level is a fact about the past.
+	struct xrt_input *rc = &xdev->inputs[NET_INPUT_NAV_RECENTER];
+	if (recenter_ns == 0) {
+		rc->active = false;
+		rc->value.boolean = false;
+		rc->timestamp = now;
+	} else {
+		rc->active = true;
+		rc->value.boolean = true;
+		rc->timestamp = recenter_ns;
+	}
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+net_input_nav_get_tracked_pose(struct xrt_device *xdev,
+                               enum xrt_input_name name,
+                               int64_t at_timestamp_ns,
+                               struct xrt_space_relation *out_relation)
+{
+	struct net_input_nav_device *nd = net_input_nav_device(xdev);
+
+	if (name != XRT_INPUT_GENERIC_NAVIGATION_POSE) {
+		U_LOG_E("net_input: unsupported navigation input name: 0x%08x", name);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+
+	os_mutex_lock(&nd->hub->mutex);
+	bool connected = nd->hub->connected;
+	bool have_msg = nd->have_msg;
+	int64_t last_recv_ns = nd->last_recv_ns;
+	enum xrt_space_relation_flags declared = nd->valid_flags;
+	os_mutex_unlock(&nd->hub->mutex);
+
+	int64_t newest_ns = 0;
+	struct xrt_space_relation newest = {0};
+	if (!m_relation_history_get_latest(nd->history, &newest_ns, &newest)) {
+		// No valid pose on this connection yet: nothing to hold.
+		U_ZERO(out_relation);
+		out_relation->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
+		out_relation->relation_flags = 0;
+		return XRT_SUCCESS;
+	}
+
+	// Bounded forward extrapolation, as for the controllers.
+	int64_t at_ns = at_timestamp_ns;
+	if (at_ns - newest_ns > NET_INPUT_EXTRAPOLATE_MAX_NS) {
+		at_ns = newest_ns + NET_INPUT_EXTRAPOLATE_MAX_NS;
+	}
+	struct xrt_space_relation rel = {0};
+	if (m_relation_history_get(nd->history, at_ns, &rel) == M_RELATION_HISTORY_RESULT_INVALID) {
+		rel = newest;
+	}
+
+	// Validity (§4b.2 / §4b.3): the newest message's declared VALID bits,
+	// all cleared once the stream has gone quiet. The pose stays the last
+	// one — on cleared bits the composer holds the rig; presence (the
+	// connection) is untouched, so the role stays here.
+	int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	bool fresh = connected && have_msg && (now_ns - last_recv_ns) <= NET_INPUT_NAV_TIMEOUT_NS;
+	uint32_t keep = 0;
+	if (fresh && (declared & XRT_SPACE_RELATION_POSITION_VALID_BIT) != 0) {
+		keep |= XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+		        XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT;
+	}
+	if (fresh && (declared & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) != 0) {
+		keep |= XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+		        XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
+	}
+	rel.relation_flags = (enum xrt_space_relation_flags)(rel.relation_flags & keep);
+
+	*out_relation = rel;
+	return XRT_SUCCESS;
+}
+
+static enum xrt_input_name net_input_nav_inputs_array[] = {
+    XRT_INPUT_GENERIC_NAVIGATION_POSE,
+    XRT_INPUT_GENERIC_NAVIGATION_RECENTER,
+};
+
+static struct net_input_nav_device *
+create_nav_device(struct net_input_hub *hub)
+{
+	const enum u_device_alloc_flags flags = U_DEVICE_ALLOC_TRACKING_NONE;
+	const uint32_t input_count = ARRAY_SIZE(net_input_nav_inputs_array);
+
+	struct net_input_nav_device *nd = U_DEVICE_ALLOCATE(struct net_input_nav_device, flags, input_count, 0);
+	if (nd == NULL) {
+		return NULL;
+	}
+	nd->base.update_inputs = net_input_nav_update_inputs;
+	nd->base.get_tracked_pose = net_input_nav_get_tracked_pose;
+	nd->base.get_hand_tracking = u_device_ni_get_hand_tracking;
+	nd->base.get_view_poses = u_device_ni_get_view_poses;
+	nd->base.destroy = net_input_nav_destroy;
+	nd->base.supported.orientation_tracking = true;
+	nd->base.supported.position_tracking = true;
+
+	// XRT_DEVICE_INVALID: a navigation device binds no interaction profile;
+	// it is read by the rig composer, never by the action system (same as
+	// sim_input / gamepad).
+	nd->base.name = XRT_DEVICE_INVALID;
+	nd->base.device_type = XRT_DEVICE_TYPE_NAVIGATION;
+
+	// TYPE_OTHER, not RIG_LOCAL: N lives in the feeder's private frame F,
+	// which the runtime aligns against rather than anchors.
+	nd->base.tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
+	snprintf(nd->base.tracking_origin->name, XRT_TRACKING_NAME_LEN, "%s", "Network Navigation Frame");
+
+	snprintf(nd->base.str, sizeof(nd->base.str), "%s", "Network navigation");
+	snprintf(nd->base.serial, sizeof(nd->base.serial), "%s", "NET-INPUT-NAV");
+
+	for (uint32_t i = 0; i < input_count; i++) {
+		nd->base.inputs[i].active = false; // inactive until the feeder speaks
+		nd->base.inputs[i].name = net_input_nav_inputs_array[i];
+	}
+
+	nd->hub = hub;
+	m_relation_history_create(&nd->history);
+
+	return nd;
+}
+
+
+/*
+ *
  * khr/simple_controller data arrays.
  *
  */
@@ -857,8 +1225,18 @@ create_device(struct net_input_hub *hub, uint8_t hand)
  */
 
 xrt_result_t
-net_input_create_devices(uint16_t port, struct xrt_device **out_left, struct xrt_device **out_right)
+net_input_create_devices(uint16_t port,
+                         bool navigation,
+                         struct xrt_device **out_devices,
+                         uint32_t max_count,
+                         uint32_t *out_count)
 {
+	*out_count = 0;
+	const uint32_t needed = navigation ? 1 : 2;
+	if (out_devices == NULL || max_count < needed) {
+		return XRT_ERROR_ALLOCATION;
+	}
+
 	struct net_input_hub *hub = U_TYPED_CALLOC(struct net_input_hub);
 	if (hub == NULL) {
 		return XRT_ERROR_ALLOCATION;
@@ -886,15 +1264,34 @@ net_input_create_devices(uint16_t port, struct xrt_device **out_left, struct xrt
 		return XRT_ERROR_DEVICE_CREATION_FAILED;
 	}
 
-	struct net_input_device *left = create_device(hub, NET_INPUT_HAND_LEFT);
-	struct net_input_device *right = create_device(hub, NET_INPUT_HAND_RIGHT);
-	hub->devices[NET_INPUT_HAND_LEFT] = left;
-	hub->devices[NET_INPUT_HAND_RIGHT] = right;
-	hub->device_refcount = 2;
+	struct xrt_device *created[2] = {NULL, NULL};
+	if (navigation) {
+		struct net_input_nav_device *nd = create_nav_device(hub);
+		if (nd == NULL) {
+			socket_close(hub->accept_fd);
+			os_thread_helper_destroy(&hub->oth);
+			os_mutex_destroy(&hub->mutex);
+			free(hub);
+			return XRT_ERROR_ALLOCATION;
+		}
+		hub->nav = nd;
+		hub->device_refcount = 1;
+		created[0] = &nd->base;
+	} else {
+		struct net_input_device *left = create_device(hub, NET_INPUT_HAND_LEFT);
+		struct net_input_device *right = create_device(hub, NET_INPUT_HAND_RIGHT);
+		hub->devices[NET_INPUT_HAND_LEFT] = left;
+		hub->devices[NET_INPUT_HAND_RIGHT] = right;
+		hub->device_refcount = 2;
+		created[0] = &left->base;
+		created[1] = &right->base;
+	}
 
 	if (os_thread_helper_start(&hub->oth, hub_thread, hub) != 0) {
-		left->base.destroy(&left->base);   // refcount 2 → 1
-		right->base.destroy(&right->base); // refcount 1 → 0, destroys hub
+		// Each destroy drops one ref; the last one destroys the hub.
+		for (uint32_t i = 0; i < needed; i++) {
+			created[i]->destroy(created[i]);
+		}
 		return XRT_ERROR_ALLOCATION;
 	}
 
@@ -903,13 +1300,19 @@ net_input_create_devices(uint16_t port, struct xrt_device **out_left, struct xrt
 	u_var_add_ro_u64(hub, &hub->state_msg_count, "state_msg_count");
 	u_var_add_ro_u64(hub, &hub->haptic_msg_count, "haptic_msg_count");
 	u_var_add_ro_u64(hub, &hub->haptic_drop_count, "haptic_drop_count");
+	u_var_add_ro_u64(hub, &hub->nav_msg_count, "nav_msg_count");
+	u_var_add_ro_u64(hub, &hub->nav_reject_count, "nav_reject_count");
 	u_var_add_bool(hub, &hub->connected, "connected");
 
-	U_LOG_W("net_input: listening on 127.0.0.1:%u (proto v%u) — feed with scripts/net_input_feeder.py.", hub->port,
-	        NET_INPUT_PROTO_VERSION);
+	U_LOG_W("net_input: listening on 127.0.0.1:%u (proto v%u, %s) — feed with scripts/net_input_feeder.py.",
+	        hub->port, NET_INPUT_PROTO_VERSION,
+	        navigation ? "NAVIGATION: a rig device fed by NAV messages, no controllers"
+	                   : "left/right controllers fed by STATE messages");
 
-	*out_left = &left->base;
-	*out_right = &right->base;
+	for (uint32_t i = 0; i < needed; i++) {
+		out_devices[i] = created[i];
+	}
+	*out_count = needed;
 	return XRT_SUCCESS;
 }
 

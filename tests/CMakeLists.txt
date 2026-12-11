@@ -62,8 +62,11 @@ set(tests
     tests_cli_dims_check
     tests_cli_metres_check
     tests_cli_conv_run_math
+    tests_cli_conv_warm_plan
+    tests_cli_conv_models_pick
     tests_cli_lever_catalog
     tests_cli_input_predict
+    tests_ipc_macos_keys
     tests_cli_dp_predict
     tests_cli_option_parse
     tests_component_setting_status
@@ -73,6 +76,7 @@ set(tests
     tests_comp_late_weave_adapt
     tests_comp_residual_window
     tests_comp_weave_present_feedback
+    tests_comp_weave_stage_stats
     tests_comp_feedback_pace
     tests_comp_late_weave_depth
     tests_comp_present_hook
@@ -104,6 +108,7 @@ set(tests
     tests_ipc_app_group
     tests_status_snapshot
     tests_status_ipc
+    tests_client_failure_log
     tests_aux_display_edid_parse
     tests_aux_tiling_row_origin
     tests_aux_tiling_window_size
@@ -123,6 +128,7 @@ set(tests
     tests_aux_tracking_any
     tests_comp_rear_budget
     tests_comp_segments
+    tests_comp_metal_segments_geom
     tests_comp_texture_target
     tests_comp_texture_target_screens
     tests_comp_weave_screens
@@ -150,11 +156,13 @@ set(tests
     tests_oxr_legacy_mode_rule
     tests_oxr_mode_fillable_rule
     tests_oxr_mode_observed_rule
+    tests_comp_multi_mode_wish
     tests_oxr_tracking_properties_rule
     tests_oxr_hosted_raw_views_rule
     tests_oxr_input_providers_rule
     tests_xrt_active_mode_scale
     tests_u_rendering_modes
+    tests_u_screen_modes
     tests_sim_display_modes
     tests_input_arbiter_rig
     tests_input_arbiter_rerank
@@ -162,6 +170,7 @@ set(tests
     tests_input_arbiter_per_client
     tests_sim_input_nav
     tests_sim_input_hands
+    tests_net_input_nav
     tests_sim_stylus_script
     tests_sim_stylus_mouse
     tests_gamepad_map
@@ -179,6 +188,7 @@ set(tests
     tests_stereo_uvc
     tests_sim_webcam_tracking
     tests_sim_tracking_webcam
+    tests_sim_tracking_rig
 	)
 if(XRT_BUILD_DRIVER_QWERTY)
 	list(APPEND tests tests_qwerty_camera_profile tests_qwerty_velocity)
@@ -187,6 +197,11 @@ endif()
 # placement through their wire forms. Needs the generated protocol.
 if(TARGET ipc_shared)
 	list(APPEND tests tests_workspace_screens_ipc)
+endif()
+# browser#205 -- a bounded Windows IPC read gives up on a pipe peer that
+# accepted and never answers (the client handshake's wedged-service case).
+if(WIN32 AND TARGET ipc_shared)
+	list(APPEND tests tests_ipc_pipe_read_timeout)
 endif()
 # #1727 -- the X11 qwerty front-end's edge logic (one click = one select edge).
 if(XRT_BUILD_DRIVER_QWERTY AND XRT_HAVE_XCB AND NOT ANDROID)
@@ -230,6 +245,10 @@ if(TARGET target_lists)
 	# (DIAG reply size, generation, CONV_* warnings, `conv list --json`), and the
 	# headless pass + selftest exit-13 path on stub providers.
 	list(APPEND tests tests_conv_snapshot)
+	# §5.6 (ADR-057 amendment 2026-11-27) -- locally built models: the store's
+	# build sequence against a fake builder, the acceptance record, the
+	# builder provenance rule; model_request never builds.
+	list(APPEND tests tests_conv_model_build)
 	# ADR-054 N6 Part 2 -- the viewer arbitration (DP > provider > nominal), the
 	# composed XR_DXR_display_info advertisement, the viewer-policy slot rule,
 	# the -tracking-provider.json router and sim_tracking's script (pure).
@@ -395,10 +414,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 	# parser, DRM sysfs reader (against a temp-dir fixture) and the
 	# RandR <-> DRM join. Hardware-free.
 	list(APPEND tests tests_aux_display_edid_linux)
+	# The no-X11-display placement fallback (ds1-linux 2026-11-30): Mutter
+	# DisplayConfig state -> X11 placement space -> DRM join -> claim rule,
+	# plus the session-environment report. Hardware- and desktop-free; the
+	# D-Bus reply parse runs when libdbus-1-dev is present.
+	list(APPEND tests tests_aux_display_mutter_fallback)
 	# sim_display adopts a real monitor's device mode + EDID size on desktop
 	# Linux (the #369 fix's twin): the pick, pinned on the DS1 box's records
 	# and end to end from a temp-dir DRM sysfs fixture.
 	list(APPEND tests tests_sim_display_monitor_geometry)
+	# The process-wide Xlib lock (#2820 follow-up): exclusion, identity with
+	# the desktop-rect resolver's lock, and an X stress when DISPLAY is set.
+	list(APPEND tests tests_aux_xlib_lock)
 endif()
 if(APPLE)
 	# macOS monitor enumeration -- CG vendor byte order, the EDID <-> display
@@ -506,6 +533,11 @@ if(TARGET cli_catalog)
 	list(APPEND tests tests_cli_catalog)
 endif()
 
+# `displayxr-cli report`: redaction, the 5 MB budget and the zip writer.
+if(TARGET cli_report)
+	list(APPEND tests tests_cli_report)
+endif()
+
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
 	target_link_libraries(${testname} PRIVATE xrt-external-catch2)
@@ -519,6 +551,18 @@ endforeach()
 # compiled straight in (portable C) so the test does not need the compositor module.
 target_sources(tests_share_link PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/xbridge/comp_xbridge_share_tap.c)
 target_include_directories(tests_share_link PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/xbridge)
+
+if(TARGET tests_aux_xlib_lock)
+	target_link_libraries(tests_aux_xlib_lock PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if(TARGET tests_aux_display_mutter_fallback AND XRT_HAVE_DBUS)
+	# Builds GetCurrentState replies with the real libdbus; the code under
+	# test dlopens the same libdbus-1.so.3.
+	target_compile_definitions(tests_aux_display_mutter_fallback PRIVATE DXR_TEST_HAVE_DBUS)
+	target_include_directories(tests_aux_display_mutter_fallback SYSTEM PRIVATE ${DBUS_INCLUDE_DIRS})
+	target_link_libraries(tests_aux_display_mutter_fallback PRIVATE ${DBUS_LIBRARIES})
+endif()
 
 target_include_directories(tests_oxr_session_window_binding PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr)
 
@@ -624,6 +668,12 @@ target_include_directories(tests_ipc_app_group PRIVATE ${PROJECT_SOURCE_DIR}/src
 # ADR-051 -- the display status snapshot: §4 warning rules, §3 JSON shape, §7
 # text formatter (util/u_status_snapshot.h). Pure; synthetic snapshots only.
 target_link_libraries(tests_status_snapshot PRIVATE xrt-interfaces)
+# ADR-066 C1 -- the per-screen 3D-mode choice as `mode_3d` reports it
+# (target_status_snapshot_fill_mode_3d_setting over the real per-user store).
+if(TARGET target_lists)
+	target_link_libraries(tests_status_snapshot PRIVATE target_lists aux_util)
+	target_compile_definitions(tests_status_snapshot PRIVATE DXR_TEST_HAVE_TARGET_LISTS=1)
+endif()
 
 # ADR-051 D3 (phase 2) -- the snapshot crosses the DIAG IPC path as head + one
 # screen row per system_get_status_snapshot reply + one client row per
@@ -1038,7 +1088,7 @@ if(TARGET tests_oxr_view_space)
 		set(_rig_hands_dir "${CMAKE_CURRENT_BINARY_DIR}/rig_hands_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_rig_hands_dir}/200-sim-input-input-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-input\",\n    \"display_name\": \"DisplayXR Sim Input\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_input_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-input\",\n    \"display_name\": \"DXR Sim Input\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_input_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_input_plugin)
 		# POSIX discovery reads XRT_PLUGIN_SEARCH_PATH; Windows discovery is
@@ -1065,7 +1115,7 @@ if(TARGET tests_oxr_view_space)
 		set(_stylus_dir "${CMAKE_CURRENT_BINARY_DIR}/stylus_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_stylus_dir}/190-sim-stylus-input-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-stylus\",\n    \"display_name\": \"DisplayXR Sim Stylus\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_stylus_plugin>\",\n    \"probe_order\": 190\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-stylus\",\n    \"display_name\": \"DXR Sim Stylus\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_stylus_plugin>\",\n    \"probe_order\": 190\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_stylus_plugin)
 		add_test(NAME tests_oxr_view_space_stylus
@@ -1092,11 +1142,11 @@ if(TARGET tests_oxr_view_space)
 		set(_viewer_dir "${CMAKE_CURRENT_BINARY_DIR}/viewer_tracking_plugins/$<CONFIG>")
 		file(GENERATE
 		     OUTPUT "${_viewer_dir}/200-sim-tracking-tracking-provider.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-tracking\",\n    \"display_name\": \"DisplayXR Sim Tracking\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_tracking_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-tracking\",\n    \"display_name\": \"DXR Sim Tracking\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_tracking_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		file(GENERATE
 		     OUTPUT "${_viewer_dir}/200-sim-display.json"
-		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DisplayXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+		     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 		     )
 		add_dependencies(tests_oxr_view_space drv_sim_tracking_plugin drv_sim_display_plugin)
 		add_test(NAME tests_oxr_view_space_viewer_tracking
@@ -1127,6 +1177,32 @@ if(TARGET tests_oxr_view_space)
 			                 $<TARGET_FILE:tests_tracking_host> --success
 			         )
 		endif()
+
+		# ADR-066 Part B, headless: the per-screen viewer-tracking setting (off / 3d /
+		# always) over the real sim_tracking plug-in and the runtime glue. Two
+		# processes (the scan is one-shot): the scripted source with its own opt-in
+		# off (it serves only screens that ask), and SOURCE=webcam on the default
+		# build's stub estimator ("unavailable: no face estimator"). No camera is
+		# opened in either arm; DXR_VIEWER_POSE_PAGE=none keeps a dev box's
+		# service page out of it.
+		add_executable(tests_viewer_tracking_per_screen tests_viewer_tracking_per_screen.cpp)
+		target_link_libraries(
+			tests_viewer_tracking_per_screen PRIVATE xrt-external-catch2 target_lists xrt-interfaces aux_util
+			                                         aux_os
+			)
+		add_dependencies(tests_viewer_tracking_per_screen drv_sim_tracking_plugin)
+		add_test(NAME tests_viewer_tracking_per_screen_script
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=script DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_VIEWER_POSE_PAGE=none
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[script],[script_default]" --success
+		         )
+		add_test(NAME tests_viewer_tracking_per_screen_stub
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=webcam DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_TRACKING_SIM_TRACKING_WEBCAM_ESTIMATOR=none DXR_VIEWER_POSE_PAGE=none
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[stub]" --success
+		         )
 
 		# Camera-pose calibration end to end (tracking-provider-discovery.md, "Camera
 		# pose calibration"): the real sim_tracking plug-in with a hidden
@@ -1232,6 +1308,23 @@ target_include_directories(
 			      ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
 	)
 target_link_libraries(tests_sim_input_hands PRIVATE xrt-interfaces aux_math)
+
+# net_input's NAV message + NAVIGATION setting (the rig role over the loopback
+# wire, discovery spec §5.1). The provider sources are compiled straight in,
+# without XRT_USING_RUNTIME_DLL, and the test plays the external feeder over a
+# real loopback socket (ports 39470+, set through the PORT setting).
+target_sources(
+	tests_net_input_nav PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input/net_input_hub.c
+				    ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input/net_input_plugin.c
+	)
+target_include_directories(
+	tests_net_input_nav PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/net_input
+			    ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+	)
+target_link_libraries(tests_net_input_nav PRIVATE xrt-interfaces aux_util aux_os aux_math)
+if(WIN32)
+	target_link_libraries(tests_net_input_nav PRIVATE ws2_32)
+endif()
 
 # ADR-034 Amendment 8 -- the sim_stylus SCRIPT: the tip on / above the glass,
 # the pressure ramp, the pen axes, the button and dock schedules. Pure C,
@@ -1432,6 +1525,13 @@ target_include_directories(
 	)
 target_link_libraries(tests_oxr_mode_observed_rule PRIVATE xrt-interfaces)
 
+# The per-session hardware 2D/3D wish across a session end -> begin bounce
+# (comp_multi_mode_wish.h): recorded while the render path is down, re-told to
+# a reused (cached) display processor. Pure header, no device.
+target_include_directories(
+	tests_comp_multi_mode_wish PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/multi
+	)
+
 # #1631 — what XrSystemTrackingProperties advertises on a 3D display: the head's
 # own flags OR the display processor's eye-tracking capability OR any tracked
 # role device. Same reason as the three rules above that it is only the RULE
@@ -1461,9 +1561,9 @@ target_link_libraries(tests_oxr_input_providers_rule PRIVATE xrt-interfaces)
 # by hand, which is exactly why it is worth pinning.
 target_link_libraries(tests_xrt_active_mode_scale PRIVATE xrt-interfaces)
 
-# ADR-065 -- sim_display's two run-time modes (2D + the OUTPUT kind) and its
-# start-up rule (sim_display_modes.h, header-only), checked against the
-# runtime's two-mode rule (util/u_rendering_modes.h). No plug-in load.
+# ADR-066 C1 -- sim_display's declared list, its OUTPUT config (Same as 2D by
+# default) and start-up rule (sim_display_modes.h, header-only), run through
+# the runtime's selection + a live remap (util/u_rendering_modes). No plug-in load.
 target_link_libraries(tests_sim_display_modes PRIVATE xrt-interfaces)
 target_include_directories(tests_sim_display_modes PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_display)
 
@@ -1480,17 +1580,54 @@ target_link_libraries(tests_cli_metres_check PRIVATE xrt-interfaces)
 # `conv run`: the input downscale and the given intrinsics that follow it. Header-only.
 target_include_directories(tests_cli_conv_run_math PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
 
+# `conv warm <id>`: one verdict per task, never one per row. Header-only.
+target_include_directories(tests_cli_conv_warm_plan PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
+target_link_libraries(tests_cli_conv_warm_plan PRIVATE xrt-interfaces)
+
+# `conv models fetch`: a shared licence announced once per run; `--model auto` =
+# the model the provider's capability row names. Header-only.
+target_include_directories(tests_cli_conv_models_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
+target_link_libraries(tests_cli_conv_models_pick PRIVATE xrt-interfaces displayxr::conversion_store)
+set_target_properties(tests_cli_conv_models_pick PROPERTIES CXX_STANDARD 17)
+
 # perf-settings Phase 2A: the generated Tier 1/2 lever catalog behind
 # `perf list --all` (scripts/gen_lever_catalog.py). Header-only data; aux_util
 # (linked by the loop) supplies u_setting_is_managed for the managed-lever check.
 target_include_directories(tests_cli_lever_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
 target_link_libraries(tests_cli_lever_catalog PRIVATE xrt-interfaces)
 
-# ADR-064 steps 2 and 3: dxr-get's catalog model, plan and trust decisions.
-# dxr-get is Windows-only; get_core.c has no OS calls (the machine comes in
-# through a callback table the test fakes), so this runs on every platform.
-target_sources(tests_get_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/get/get_core.c)
-target_include_directories(tests_get_catalog PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
+# ADR-064 steps 2, 3 and 5: dxr-get's catalog model, plan and trust decisions,
+# and the detached Ed25519 signature of a Linux asset (SHA-256: aux_util's
+# u_sha256, which dxr-get compiles in as a source). get_core.c and
+# get_sig.c have no OS calls (the machine comes in through a callback table
+# the test fakes), so this runs on every platform.
+set(_get_dir ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
+set(_get_ext ${PROJECT_SOURCE_DIR}/src/external)
+target_sources(
+	tests_get_catalog
+	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_sig.c ${_get_ext}/monocypher/monocypher.c
+		${_get_ext}/monocypher/monocypher-ed25519.c
+	)
+target_include_directories(
+	tests_get_catalog PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+	)
+# std::filesystem: the detached-signature cases write a package and its .sig to a temporary directory.
+set_target_properties(tests_get_catalog PROPERTIES CXX_STANDARD 17)
+
+# ADR-064 step 5: the POSIX engine's receipt store and dpkg read, against a
+# temporary directory.
+if(NOT WIN32)
+	add_executable(tests_get_posix tests_get_posix.cpp)
+	target_link_libraries(tests_get_posix PRIVATE xrt-external-catch2 xrt-external-cjson aux_util)
+	target_sources(
+		tests_get_posix PRIVATE ${_get_dir}/get_store_posix.c ${_get_dir}/get_core.c ${_get_dir}/get_sig.c
+					${_get_ext}/monocypher/monocypher.c ${_get_ext}/monocypher/monocypher-ed25519.c
+		)
+	target_include_directories(
+		tests_get_posix PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+		)
+	add_test(NAME tests_get_posix COMMAND tests_get_posix --success)
+endif()
 
 # ADR-064 step 4: `displayxr-cli catalog`. The fake engine is a test binary the
 # test names in the ops table; the CLI has no such override (cli_catalog.h).
@@ -1516,6 +1653,10 @@ if(TARGET tests_cli_catalog)
 	endif()
 endif()
 
+if(TARGET tests_cli_report)
+	target_link_libraries(tests_cli_report PRIVATE cli_report xrt-external-cjson)
+endif()
+
 # N3a (ADR-054): the `input list` prediction rule — PreferredPlugin over
 # ProbeOrder, Enabled=0 never predicted — and the provider-id check behind
 # `input enable|disable|use`. Header-only; the loader header it includes is
@@ -1524,6 +1665,11 @@ target_include_directories(
 	tests_cli_input_predict PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli ${PROJECT_SOURCE_DIR}/src/xrt/targets/common
 	)
 target_link_libraries(tests_cli_input_predict PRIVATE xrt-interfaces)
+
+# #2782: the macOS AppKit pump's key character -> Win32 VK code mapping. Plain C
+# with no AppKit dependency, so it runs on every platform.
+target_sources(tests_ipc_macos_keys PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/ipc/server/ipc_server_macos_keys.c)
+target_include_directories(tests_ipc_macos_keys PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/ipc/server)
 
 # N3b (ADR-054): the `dp list` twin — PreferredPlugin over ProbeOrder among
 # ENABLED plug-ins, a disabled one never predicted (the fallback takes over),
@@ -1554,6 +1700,8 @@ target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_D
 target_include_directories(
 	tests_comp_weave_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 )
+# Android weave route: per-stage timing window + handler-thread nice ladder. Header-only.
+target_include_directories(tests_comp_weave_stage_stats PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: feedback pacing (wait / slip / backoff). Header-only.
 target_include_directories(tests_comp_feedback_pace PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2119: present_wait depth governor (lag floor + slip machine). Header-only.
@@ -1622,8 +1770,17 @@ target_link_libraries(tests_comp_rear_budget PRIVATE xrt-interfaces aux_os xrt-e
 # lifecycle hysteresis. Pure math -- compiled into the unit like
 # tests_comp_rear_budget instead of linking the Vulkan-gated comp_util.
 target_sources(tests_comp_segments PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_segments.c)
+# ADR-047 Amendment 10: comp_segments_view_size.h (header-only) next to the pure screen-mode rules.
+target_include_directories(tests_u_screen_modes PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+# ADR-047 Amendment 10: comp_segments_view_size_update_for_window cuts its own table (comp_segments_compute).
+target_sources(tests_u_screen_modes PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_segments.c)
 target_include_directories(tests_comp_segments PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 target_link_libraries(tests_comp_segments PRIVATE xrt-interfaces aux_util)
+# ADR-047 Amendment 10 on macOS: the in-process Metal compositor's segment
+# geometry on a 2x + 1x desktop (comp_metal_segments_geom.h, header-only, no Metal).
+target_sources(tests_comp_metal_segments_geom PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_segments.c)
+target_include_directories(tests_comp_metal_segments_geom PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+target_link_libraries(tests_comp_metal_segments_geom PRIVATE xrt-interfaces aux_util)
 
 # #2370: the windowless D3D11 DP rule shared by the native texture tier and the
 # hub's client-presents strategy (header-only).
@@ -1707,6 +1864,10 @@ if(TARGET ipc_shared)
 		${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr
 		)
 	target_link_libraries(tests_workspace_screens_ipc PRIVATE xrt-interfaces aux_util ipc_shared xrt-external-openxr)
+endif()
+
+if(TARGET tests_ipc_pipe_read_timeout)
+	target_link_libraries(tests_ipc_pipe_read_timeout PRIVATE xrt-interfaces aux_util ipc_shared)
 endif()
 
 # XR_DXR_weave v19 (#1884, ADR-047 Amendment 4): a present-owner's weave rects
@@ -2210,6 +2371,73 @@ set_target_properties(tests_conv_store PROPERTIES CXX_STANDARD 17)
 target_link_libraries(tests_conv_lift_camera PRIVATE displayxr::conversion_store xrt-external-cjson)
 set_target_properties(tests_conv_lift_camera PROPERTIES CXX_STANDARD 17)
 
+# §5.6: locally built models. The fake builder implements the §5.6.2 command
+# line; its behaviour is chosen by the variant names the test packs ask for.
+if(TARGET tests_conv_model_build)
+	add_executable(tests_conv_fake_model_builder conv_fake_model_builder.c)
+	target_link_libraries(tests_conv_fake_model_builder PRIVATE aux_util)
+	target_link_libraries(
+		tests_conv_model_build PRIVATE target_lists displayxr::conversion_store xrt-interfaces aux_os
+		)
+	target_include_directories(tests_conv_model_build PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/common)
+	set_target_properties(tests_conv_model_build PROPERTIES CXX_STANDARD 17)
+	target_compile_definitions(
+		tests_conv_model_build PRIVATE "FAKE_MODEL_BUILDER=\"$<TARGET_FILE:tests_conv_fake_model_builder>\""
+		)
+	add_dependencies(tests_conv_model_build tests_conv_fake_model_builder)
+
+	# The CLI end to end (conv_build_cli_e2e.cmake): installers and bulk fetches
+	# never build, everywhere; the build itself through the dev override, which
+	# an elevated process (the Windows CI runner) never honours -- so that half
+	# runs on POSIX only. The pack is written here with the fake builder's bytes.
+	if(TARGET cli)
+		set(_cb "${CMAKE_CURRENT_BINARY_DIR}/conv_build_cli")
+		set(_licence "Test licence: research use only.\n")
+		string(REPEAT "dxr-fake-checkpoint\n" 200 _src)
+		string(REPEAT "dxr-fake-output:a\n" 100 _out)
+		file(WRITE "${_cb}/pack/test.licence.txt" "${_licence}")
+		file(WRITE "${_cb}/pack/src/checkpoint.bin" "${_src}")
+		string(SHA256 _licence_sha "${_licence}")
+		string(SHA256 _src_sha "${_src}")
+		string(SHA256 _out_sha "${_out}")
+		string(LENGTH "${_src}" _src_len)
+		string(LENGTH "${_out}" _out_len)
+		set(_src_url "file://${_cb}/pack/src/checkpoint.bin")
+		if(WIN32)
+			set(_src_url "file:///${_cb}/pack/src/checkpoint.bin")
+		endif()
+		file(
+			WRITE "${_cb}/pack/dxr-test-build.models.json"
+			"{ \"schema\": 2, \"pack\": \"dxr-test-build\", \"provider\": \"test\", \"models\": [{\n"
+			"  \"name\": \"m-a\", \"version\": \"1.0.0\", \"task\": \"splats-mono\",\n"
+			"  \"license\": { \"spdx\": \"LicenseRef-test\", \"commercial\": false },\n"
+			"  \"local_build\": { \"script\": \"scripts/export.py\", \"deterministic\": true, \"recipe\": \"fake\",\n"
+			"    \"variant\": \"a\", \"tool\": { \"id\": \"fake-model-builder\", \"catalog_id\": \"test-builder\",\n"
+			"    \"min_version\": \"1.0.0\", \"signer\": \"first-party\" },\n"
+			"    \"sources\": [{ \"role\": \"checkpoint\", \"url\": \"${_src_url}\", \"sha256\": \"${_src_sha}\",\n"
+			"      \"size\": ${_src_len}, \"license\": { \"id\": \"test-licence\", \"name\": \"Test licence\",\n"
+			"      \"link\": \"https://example.invalid/LICENSE\", \"text\": \"test.licence.txt\",\n"
+			"      \"text_sha256\": \"${_licence_sha}\" } }],\n"
+			"    \"needs\": { \"ram_mb\": 16, \"disk_mb\": 1 } },\n"
+			"  \"variants\": [{ \"id\": \"v\", \"files\": [{ \"role\": \"model\", \"format\": \"bin\",\n"
+			"    \"sha256\": \"${_out_sha}\", \"size\": ${_out_len} }] }] }] }\n"
+			)
+		set(_fake "$<TARGET_FILE:tests_conv_fake_model_builder>")
+		if(WIN32)
+			set(_fake "")
+		endif()
+		add_test(
+			NAME conv_models_build_cli_e2e
+			COMMAND
+				${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:cli>"
+				"-DPACK=${_cb}/pack/dxr-test-build.models.json" "-DWORK=${_cb}/work"
+				"-DFAKE_BUILDER=${_fake}" "-DFAKE_ENV=DXR_MODEL_BUILDER_FAKE_MODEL_BUILDER" -P
+				${CMAKE_CURRENT_SOURCE_DIR}/conv_build_cli_e2e.cmake
+			)
+		add_dependencies(tests_conv_model_build cli)
+	endif()
+endif()
+
 # ADR-053 P1a (#2001): the conversion core's runtime half (hosts, lanes,
 # pipeline, policy, jobs) against a scriptable CPU fake provider.
 target_sources(tests_conv_lanes PRIVATE conv_fake_provider.c)
@@ -2301,11 +2529,30 @@ target_sources(
 	tests_sim_tracking_webcam
 	PRIVATE ${_sim_webcam_test_core}
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_plugin.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_rig.c
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_script.c
 		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_webcam.c
 	)
 target_include_directories(tests_sim_tracking_webcam PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking)
 target_link_libraries(tests_sim_tracking_webcam PRIVATE aux_os aux_os_uvc xrt-interfaces)
+
+# sim_tracking SOURCE=rig: the datagram parser and sample rule (pure), and the
+# provider end to end through its ABI with a fake host, fed real loopback UDP
+# datagrams from the test (no rig, camera or display needed).
+target_sources(
+	tests_sim_tracking_rig
+	PRIVATE ${_sim_webcam_test_core}
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_plugin.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_rig.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_script.c
+		${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking/sim_tracking_webcam.c
+	)
+target_include_directories(tests_sim_tracking_rig PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/sim_tracking)
+target_link_libraries(tests_sim_tracking_rig PRIVATE aux_os aux_os_uvc xrt-interfaces)
+if(WIN32)
+	target_link_libraries(tests_sim_tracking_webcam PRIVATE ws2_32)
+	target_link_libraries(tests_sim_tracking_rig PRIVATE ws2_32)
+endif()
 
 # N6 Part 1 (#2144): sim_display's synthetic viewer at a target time — the pure
 # half of its get_eye_positions_at slot (sway + square-wave tracking), pinned
@@ -2352,6 +2599,17 @@ if(TARGET ipc_server)
 	add_test(NAME tests_stereo_camera_manager COMMAND tests_stereo_camera_manager --success
 							 --allow-running-no-tests
 		)
+	# The off-thread refinement on both map representations, whatever the host's
+	# default (the coarse grid on arm64, the per-pixel taps elsewhere): a grid map
+	# has no taps, and the worker must still take the RAW samples.
+	add_test(NAME tests_stereo_camera_manager_refine_grid COMMAND tests_stereo_camera_manager
+								  "[refine_offthread]" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_refine_grid PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16")
+	add_test(NAME tests_stereo_camera_manager_refine_taps COMMAND tests_stereo_camera_manager
+								  "[refine_offthread]" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_refine_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
 endif()
 
 # ADR-043 Amendment 4, Windows: the Media Foundation UVC backend's scaled output
@@ -2461,7 +2719,7 @@ if(NOT WIN32
 	set(_hermetic_plugins "${_hermetic_root}/plugins/$<CONFIG>")
 	file(GENERATE
 	     OUTPUT "${_hermetic_plugins}/200-sim-display.json"
-	     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DisplayXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
+	     CONTENT "{\n  \"file_format_version\": \"1.0\",\n  \"plugin\": {\n    \"id\": \"sim-display\",\n    \"display_name\": \"DXR Sim Display\",\n    \"binary_path\": \"$<TARGET_FILE:drv_sim_display_plugin>\",\n    \"probe_order\": 200\n  }\n}\n"
 	     )
 	file(MAKE_DIRECTORY "${_hermetic_root}/config" "${_hermetic_root}/data" "${_hermetic_root}/state"
 	     "${_hermetic_root}/cache"

@@ -59,7 +59,7 @@ two_panel_snapshot()
 		sc.id = 0x8c413a2f61152ce7ull + i;
 		sc.index = i;
 		std::snprintf(sc.device_name, sizeof(sc.device_name), "\\\\.\\DISPLAY%u", i == 0 ? 1u : 5u);
-		sc.desktop = {(int32_t)(i * 3840), 0, 3840, 2160, 2.5f};
+		sc.desktop = {(int32_t)(i * 3840), 0, 3840, 2160, 2.5f, XRT_STATUS_DESKTOP_SOURCE_WINDOW_SYSTEM};
 		sc.native = {3840, 2160, 60000, true, XRT_STATUS_NATIVE_BASIS_DESKTOP, 0, 0};
 		sc.physical = {344, 194, XRT_STATUS_MM_SOURCE_PLUGIN};
 		sc.roles.runtime_default = i == 0;
@@ -183,6 +183,9 @@ TEST_CASE("status ipc: the generated messages round-trip every piece")
 	// Every piece is a fraction of the whole snapshot.
 	STATIC_REQUIRE(sizeof(ipc_system_get_status_snapshot_reply) < sizeof(xrt_status_snapshot) / 2);
 	STATIC_REQUIRE(sizeof(ipc_system_get_client_segments_reply) < 4096);
+	// The failure ring: one row per reply, under the DIAG row bound.
+	STATIC_REQUIRE(sizeof(ipc_system_get_recent_failure_msg) <= IPC_BUF_SIZE);
+	STATIC_REQUIRE(sizeof(ipc_system_get_recent_failure_reply) <= XRT_STATUS_CONV_ROW_REPLY_MAX);
 
 	auto src = two_panel_snapshot();
 	std::unique_ptr<xrt_status_snapshot> dst(new xrt_status_snapshot);

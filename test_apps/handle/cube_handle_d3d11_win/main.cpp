@@ -27,6 +27,7 @@
 #include "weave_pattern_test.h" // tools/weave_qa: side-by-side test patterns, one half per view
 #include "text_overlay.h"
 #include "tracking_loss_director.h" // MANUAL eye-tracking demo (T + L)
+#include "dxr_mode_tracking.h" // does the ACTIVE rendering mode track the viewer?
 #include "xr_session.h"
 #include "dxr_stylus.h" // --stylus: the shared OpenXR half (test_apps/common)
 #include <d3d11_1.h>
@@ -619,6 +620,7 @@ static bool g_hwToggleRequested = false;
 // MANUAL eye-tracking demo (tracking_loss_director.h): L cycles the app's
 // tracker-loss preset (converge / lens-2D / off); P is parallax here.
 static dxr_demo::TrackingLossDirector g_lossDirector;
+static dxr_demo::ModeTrackingWatch g_modeTracking; // the active mode's hasTracking
 static bool g_lossPresetCycleRequested = false;
 
 // The status bar's text label (TrackingLossDirector::BarLabel), drawn just
@@ -1802,6 +1804,10 @@ static void RenderOneFrame(RenderState& rs) {
     // MANUAL eye-tracking demo: the app's own tracker-loss transition (the
     // display does nothing in MANUAL). Its depth factor multiplies the rig's
     // ipdFactor below; LENS_2D also asks for the lens.
+    // A mode that advertises no viewer tracking has no face to lose: the bar
+    // says "No tracking" (decided from the runtime's per-mode hasTracking).
+    g_lossDirector.SetModeTracking(g_modeTracking.Update(xr.pfnEnumerateDisplayRenderingModesEXT, xr.session,
+                                                         xr.currentModeIndex, rs.perfStats->deltaTime));
     g_lossDirector.SetMode3D(xr.renderingModeCount == 0 || xr.renderingModeDisplay3D[xr.currentModeIndex]);
     dxr_demo::TrackingLossStep(
         g_lossDirector, rs.perfStats->deltaTime,
@@ -2133,9 +2139,12 @@ static void RenderOneFrame(RenderState& rs) {
                     // of them (the sum is activeViewCount), each set's local
                     // view j into tile j at that display's segment rect (placed
                     // below once the tile size is known). Tiled layout only;
-                    // the array layout keeps its two slices.
+                    // the array layout keeps its two slices. A 2D mode routes
+                    // too: one view per display, each framed for that
+                    // display's part of the window (rendering only view 0
+                    // would put display 0's framing on every display).
                     const bool routedViews =
-                        !ArrayLayoutEnabled() && !monoMode &&
+                        !ArrayLayoutEnabled() &&
                         xr.viewConfigType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MULTIVIEW_DXR &&
                         viewBindings.bindingCountOutput > 0 && viewBindings.bindingCountOutput <= 4;
                     if (routedViews) {
@@ -2147,6 +2156,9 @@ static void RenderOneFrame(RenderState& rs) {
                         if (routedEyes > (int)locatedCount) routedEyes = (int)locatedCount;
                         if (routedEyes > 0) eyeCount = routedEyes;
                     }
+                    // 2D with ONE view for the whole window (not routed): the
+                    // centre-eye view drawn once. Routed 2D draws each view.
+                    const bool monoOneView = monoMode && !routedViews;
                     {
                         // Log the bindings when they change (one line, never per frame).
                         static std::string lastBindings;
@@ -2569,10 +2581,10 @@ static void RenderOneFrame(RenderState& rs) {
 
                             XMMATRIX viewMatrix, projMatrix;
                             if (useAppProjection) {
-                                int vi = monoMode ? 0 : eye;
+                                int vi = monoOneView ? 0 : eye;
                                 viewMatrix = ColumnMajorToXMMatrix(stereoViews[vi].view_matrix);
                                 projMatrix = ColumnMajorToXMMatrix(stereoViews[vi].projection_matrix);
-                            } else if (monoMode) {
+                            } else if (monoOneView) {
                                 viewMatrix = monoViewMatrix;
                                 projMatrix = monoProjMatrix;
                             } else {
@@ -2779,10 +2791,10 @@ static void RenderOneFrame(RenderState& rs) {
                             projectionViews[eye].subImage.imageArrayIndex = arrayLayout ? (uint32_t)eye : 0;
 
                             int safeIdx = (eye < (int)viewCount) ? eye : 0;
-                            projectionViews[eye].pose = monoMode ? monoPose : rawViews[safeIdx].pose;
+                            projectionViews[eye].pose = monoOneView ? monoPose : rawViews[safeIdx].pose;
                             projectionViews[eye].fov = useAppProjection ?
-                                stereoViews[monoMode ? 0 : eye].fov :
-                                (monoMode ? monoFov : rawViews[safeIdx].fov);
+                                stereoViews[monoOneView ? 0 : eye].fov :
+                                (monoOneView ? monoFov : rawViews[safeIdx].fov);
 
                             // #1956: the depth this view was rendered into — same
                             // rect + array index as its colour subimage.

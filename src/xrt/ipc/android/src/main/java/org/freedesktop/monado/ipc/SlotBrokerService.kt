@@ -31,6 +31,7 @@ class SlotBrokerService : Service() {
     override fun onCreate() {
         super.onCreate()
         broker = SlotBroker(this, BuildConfig.SATELLITE_SLOT_COUNT)
+        SlotBroker.current = broker
         Log.i(
             TAG,
             "onCreate: broker up, ${BuildConfig.SATELLITE_SLOT_COUNT} satellite slots, pid=" +
@@ -39,6 +40,11 @@ class SlotBrokerService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder = broker
+
+    override fun onDestroy() {
+        if (SlotBroker.current === broker) SlotBroker.current = null
+        super.onDestroy()
+    }
 
     companion object {
         private const val TAG = "dxr-slot-broker"

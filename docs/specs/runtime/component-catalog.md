@@ -126,7 +126,11 @@ without the key is the only revocation.
 
 `publish-catalog.yml` (windows-latest) runs on a push to `main` touching `versions.json`
 (or the generator/workflow), after a successful `Bump versions.json` run (sibling bumps
-commit with `[skip ci]` and create no push run), weekly, and on dispatch. It mints the
+commit with `[skip ci]` and create no push run), weekly, and on dispatch. The runtime's
+own bump (`BumpVersionsJsonOnTag` in `build-windows.yml`, also `[skip ci]`) dispatches it.
+A bump usually lands before the signed asset replaces the unsigned CI one, so while any
+component's `windows.version` is not its `recommended` pin (`gen_catalog.py pending`), the
+workflow's `recheck` job dispatches it again after 15 minutes, up to 8 times (#2758). It mints the
 publish-bot App token (`displayxr-browser` to write; `displayxr-browser-pvt` to read the
 browser's floor), generates with `--previous` = the live catalog, verifies, and commits
 `feed/catalog/v1/stable.json` + `.sig` to `displayxr-browser` `main`. That commit is **not**
@@ -229,7 +233,7 @@ every component class, on several platforms.
 | `url`, `support_url` | no | `https` |
 | `signers.<platform>` | no | the signing identities **delegated to this publisher** on that platform. An asset's signature is accepted only if it matches one of its own publisher's signers for the asset's platform. A publisher with no signers for a platform can list link-outs only on it: every fetchable asset is signed |
 | signer `kind: authenticode` | | `subject_cn` = the leaf certificate's subject (its simple display name), compared exactly, as schema 1 does. Pinning the subject organisation or the issuer as well is a possible later tightening, not part of schema 2: it resists a look-alike certificate better, and makes a publisher's renewal or change of authority break installs until the registry is updated |
-| signer `kind: ed25519` | | for platforms with no OS signer check: a detached signature `<asset>.sig` over the asset bytes, `key_id` = first 8 hex of sha256(raw public key) *(planned, step 5)* |
+| signer `kind: ed25519` | | for platforms with no OS signer check (Linux; macOS later): `{ "kind": "ed25519", "key_id", "public_key" }`, the **full** public key (base64 of its 32 raw bytes). `key_id` = the first 8 hex digits of sha256(raw public key) and is only a **label** for picking the entry: `dxr-get` and the generator recompute it from `public_key` and refuse an entry whose label is not its key's. The list may hold two keys at once (a rotation): an asset names the one that signed it. First-party Linux assets are signed with **one** key held by the signing provider ([release-signing.md, "Linux: detached signatures"](release-signing.md)), never a publishing repo's and never the catalog key; a third party has its own key through its own publisher entry. Landed with ADR-064 step 5 (Linux). The first-party list holds that one key, `ab667d39` (`SIGNERS_LINUX` in the generator) |
 
 ### Item
 
@@ -237,9 +241,9 @@ every component class, on several platforms.
 |---|---|---|
 | `id` | yes | catalog id, `[a-z0-9][a-z0-9-]*`, or `<publisher-id>.<name>` for a third-party item. Unique across `id` and `aliases` of the whole document. Never reused |
 | `aliases` | no | other names a client accepts for this item. The first-party items carry their schema-1 component name here (`leia-sr` ← `leia_plugin`), so `ensure-for leia_plugin` keeps resolving |
-| `class` | yes | `runtime`, `display_processor`, `input_provider`, `conversion_provider`, `tracking_provider`, `workspace_controller`, `companion`, `app`, `sdk`. A client skips an item whose class it does not know |
-| `registered_id` | for the six registered classes | the id the component registers under in its class root (`DisplayProcessors\<id>`, `InputProviders\<id>`, `ConversionProviders\<id>`, `TrackingProviders\<id>`, `WorkspaceControllers\<id>`; POSIX: the manifest `id`). It is what `displayxr-cli <class> list` shows, and how a client joins a catalog item to an installed component |
-| `also_provides` | no | `[{ "class", "registered_id" }]` for a plug-in that carries components of more than one class (ADR-054 §5) |
+| `class` | yes | `runtime`, `display_processor`, `input_provider`, `conversion_provider`, `tracking_provider`, `workspace_controller`, `companion`, `model_builder`, `app`, `sdk`. A client skips an item whose class it does not know. `model_builder` (conversion-provider-discovery.md §5.6.6) is the signed tool `conv models fetch` runs to build a research-only model on the user's machine; it registers under `ModelBuilders\<id>` and is always a `research` item |
+| `registered_id` | for the seven registered classes | the id the component registers under in its class root (`DisplayProcessors\<id>`, `InputProviders\<id>`, `ConversionProviders\<id>`, `TrackingProviders\<id>`, `WorkspaceControllers\<id>`, `ModelBuilders\<id>`; POSIX: the manifest `id`). It is what `displayxr-cli <class> list` shows, and how a client joins a catalog item to an installed component |
+| `also_provides` | no | `[{ "class", "registered_id" }]` for a plug-in that carries components of more than one class (ADR-054 §5): the item's other registered roles, installed and removed by the same asset. Each is a registered class with an id; the item's own (`class`, `registered_id`) is not repeated and no role is listed twice (`validate_v2`). A client joins an installed component to the item by any of its roles. First use: the open tracking provider (`open-tracking` + `open-tracking-hands`) |
 | `name` | yes | display name |
 | `summary` | no | one line, plain text, at most 200 characters |
 | `publisher` | yes | a key of `publishers` |
@@ -254,6 +258,7 @@ every component class, on several platforms.
 | `license` | no | see § Licence. Absent = no statement; a client shows "see publisher" |
 | `detect` | no | array of rules, as schema 1's `leia_plugin.detect`, for any item. A `high`-confidence match pre-ticks the item in a setup UI and lets `ensure-for` install it unattended; a `low` one is reported only |
 | `recommended` | no | `true` puts the item in the recommended set a setup UI pre-ticks without a hardware match (the open conversion provider) |
+| `research` | no | `true` (conversion-provider-discovery.md §5.6.6): the item exists for research-only use. A client shows the badge `Research preview (non-commercial)` and **never selects it on its own**: it is not in `install --default`, not in an `ensure-for` hardware pass, never pre-ticked, never reported recommended or detected, whatever else the entry says. It forbids `recommended` and `detect` (the generator's `validate_v2` refuses them), and `model_builder` items must carry it. Installing such an item lays down its own files and registration only |
 | `links` | no | `{ "homepage", "support", "privacy", "eula", "source", "listing" }`, each `https`. `listing` is the target of a link-out item |
 
 **Platforms.** `windows-x64`, `linux-x86_64`, `macos-universal`, `android-arm64`. A client
@@ -289,13 +294,13 @@ not checked and the client says so.
 | `size` | yes | bytes, positive integer |
 | `sha256` | yes | 64 lowercase hex, of the file |
 | `urls` | yes | non-empty, `https` only, tried in order. Publisher-hosted. A URL under `api.github.com` is fetched with `Accept: application/octet-stream` |
-| `signature` | yes, unless `listing` | `{ "kind": "authenticode", "signer": "<CN>" }` or `{ "kind": "ed25519", "key_id": "…" }`. The named signer must be one of the publisher's `signers` for this platform; the registry and the generator's `verify` both check it. **Required on every asset that is not `listing`**: there is no unsigned, hash-pinned-only form |
-| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement. There is no "run this script" kind |
+| `signature` | yes, unless `listing` | `{ "kind": "authenticode", "signer": "<CN>" }` (Windows) or `{ "kind": "ed25519", "key_id": "…" }` (Linux). The named signer must be one of the publisher's `signers` for this platform; the registry and the generator's `verify` both check it. **Required on every asset that is not `listing`**: there is no unsigned, hash-pinned-only form. An `ed25519` asset has its signature published **next to it, on the same release**: `<asset>.sig`, one line of standard padded base64 of the 64-byte Ed25519 signature over the asset's exact bytes, then LF (the encoding of `stable.json.sig`). `dxr-get` fetches it from each of the asset's `urls` plus `.sig` (an `api.github.com` URL has none and is skipped). The asset's `sha256` still binds which bytes are installed: the hash **and** the signature are both checked, so one validly signed file cannot stand in for another. A sidecar such as `<asset>.sig.json` is not read |
+| `installer.kind` | yes, unless `listing` | `exe` (a self-contained silent installer run with `args`), `msi`, `deb`, `pkg`. A client refuses a kind it does not implement: the Windows engine runs `exe`, the Linux engine `deb` (`apt-get install` of the verified local file, so dependencies resolve from the system's repositories; `args` is not used). A `deb` asset's `file` ends in `.deb`, its `uninstall.name` equals its `installed.package`, and that package is not the runtime's own (`displayxr-runtime`) unless the item is the runtime: the engine and `validate_v2` both refuse otherwise, and before any installer runs the engine also reads the downloaded file's own `Package:` (`dpkg-deb -f`) and refuses a file that is another package (exit 21). There is no "run this script" kind |
 | `installer.args` | no | arguments for the silent install. Fixed strings: no placeholders, no shell |
 | `installer.scope` | yes | `machine` or `user` |
 | `installer.elevation` | yes | `required` or `none`. A client that is not elevated relaunches itself elevated for `required` |
-| `installed` | yes, unless `listing` | how to read the installed version. `{ "kind": "registry_sz", "path": "HKLM\\…\\Value" }` (64-bit view), or `{ "kind": "registration_row" }` = the `Version` value of the item's own class row *(planned, step 3)*, or `{ "kind": "manifest" }` on POSIX |
-| `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on POSIX. Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
+| `installed` | yes, unless `listing` | how to read the installed version. `{ "kind": "registry_sz", "path": "HKLM\\…\\Value" }` (64-bit view), or `{ "kind": "registration_row" }` = the `Version` value of the item's own class row *(planned, step 3)*, or, for a `.deb`, `{ "kind": "dpkg", "package": "<Debian package name>" }`: the version dpkg records for that package when its status is `install ok installed` (the epoch dropped). `{ "kind": "manifest" }` (a POSIX registration manifest's version) stays *planned*: for a package the package manager is the honest source |
+| `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on Linux: the receipt records `apt-get remove -y <name>`, and the engine runs exactly that as a fixed argv (it accepts no other recorded form). Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
 | `listing` | no | `{ "url": "https://…" }`: a **listing-only** asset. Nothing is downloaded or run; the client shows the link. All Android assets are listing-only (ADR-038), and so are `app` and `sdk` items from third parties |
 
 #### Requires
@@ -335,10 +340,61 @@ An `external` entry has two supported forms:
       "installer": { "kind": "exe", "args": ["/quiet"], "scope": "machine", "elevation": "required" } } } }
   ```
 
-  The client installs it **only when `detect` says it is absent**, never to upgrade one that
-  is present, and **in order: before the item**. Its `size` is added to the item's, and the
+  The client installs it **when `detect` says it is absent**, and **in order: before the
+  item**. A present copy is left alone unless the entry also carries `replace` (below). Its `size` is added to the item's, and the
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
+
+  It may carry **`terms_url`** (`https`): the licence of the build the asset installs. A
+  prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own licence page,
+  so this is the only place the user meets those terms. Whenever the client will run that
+  installer (absent, or replaced below) it shows the link before or as it installs, saying
+  that installing accepts it: `dxr-get`'s plan text, `displayxr-cli catalog show` /
+  `install`, and the Dashboard's "Works together with" row. A client never shows it for a
+  copy it leaves alone, and drops a URL that is not `https`. A generator that resolves the
+  asset from a release takes the licence from **the same release** (`asset_source.terms_re`),
+  so the terms shown are always those of the build installed; a release with no such file is
+  listed without `terms_url`, never with a guessed link.
+
+- **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
+  Amendment 1). Optional, and only next to an `asset`. It says which copies already on the
+  machine the client replaces with the asset, while the item is being installed or updated:
+
+  ```json
+  "replace": { "when": [
+    [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition", "equals": "internal" } ],
+    [ { "kind": "registry_value_absent", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Edition" },
+      { "kind": "file_absent_in_registry_dir", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "", "file": "Licensing.dll" },
+      { "kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Version", "substring": "-public" } ]
+  ] }
+  ```
+
+  `when` is a list of groups; a copy is replaceable when **every** condition of **one** group
+  holds. A condition holds only when it is established: a value that cannot be read never
+  holds. The version guard: the installed version is read from the asset's `installed.path`,
+  or, when the rule carries `version_from` (a non-empty list of `HKLM\...` value paths), from
+  the first of those that reads, for a product whose older releases record their version
+  somewhere else. It must be readable and not newer than the asset's `version` (equal is
+  replaced; two editions may share a number). An optional **`notice`** is text from the
+  catalog that a client shows before it replaces a present copy (`dxr-get` prints it as
+  `Before <name> is updated: …` and returns it as `notice` on the prerequisite in its plan and
+  list JSON), so the user is told before anything on the machine changes. The runtime never
+  writes that text: it is catalog data, like the rule itself. A machine can opt out
+  (`KeepExistingPrerequisites`, dxr-get.md § Replacing an existing prerequisite).
+
+  | condition `kind` | fields | holds when |
+  |---|---|---|
+  | `registry_sz_equals` | `key` (`HKLM\...`), `value`, `equals` | the REG_SZ reads and equals `equals` (ASCII case ignored) |
+  | `registry_sz_lacks` | `key`, `value`, `substring` (non-empty) | the REG_SZ reads and does **not** contain `substring` (ASCII case ignored). A value that cannot be read does not "lack" it |
+  | `registry_value_absent` | `key`, `value` | the key exists and has no string value of that name |
+  | `file_absent_in_registry_dir` | `key`, `value` (`""` = the key's default value), `file` | the REG_SZ is an absolute Windows path (no `%`) and `<dir>\<file>` does not exist. `file` is a plain file name |
+  | `registry_sz_below` | `key`, `value`, `below` (`A.B.C`) | the REG_SZ reads, starts with a digit, and is older than `below` (`dxr_vercmp`: A.B.C, a `+build` or `-tag` suffix is ignored). This is how an *outdated* copy is upgraded |
+
+  These are **not** `detect` kinds: each tests an absence or an exact value, which as evidence
+  of a product would match ordinary machines. A `detect` array (and a schema-1 vendor detect
+  manifest) cannot carry them; `validate_v2` checks `replace` on its own: only `when`, no
+  empty group, only these kinds with exactly their fields, and an `installed.path` on every
+  platform's asset. A client that predates `replace` ignores it and keeps the copy.
 
 **Every asset is resumed and verified** (the schema-1 tool's rule, applied to every asset of
 a plan since ADR-064 step 2). One item can now mean several downloads: its own asset and the assets of
@@ -346,7 +402,7 @@ its external prerequisites. For each one a client resumes an interrupted downloa
 HTTP `Range` request, accepts only a complete file of exactly `size` bytes, compares its
 SHA-256 with `sha256`, and then checks the signature. All assets of a selection are fetched
 and verified before the first installer runs. What `dxr-get` does today, read from
-`get_http.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
+`get_http_win.c` / `get_http_curl.c`, `get_main.c` and `dxr-get.md`: it resumes a `.part` file with `Range` (and
 starts over when the server ignores the range), retries transport errors with backoff, falls
 back to the next URL, names the finished file by its hash so a cached copy is reused only if
 it hashes to the catalog's digest, discards a file whose hash differs, and has no override
@@ -355,7 +411,7 @@ order, with the total size known up front.
 
 **EDID ids are little-endian words.** In an `edid` rule, `man` and `prod` are the 16-bit
 words at EDID bytes 8-9 and 10-11, **both read little-endian**, written in decimal. That is
-how `dxr-get` reads a monitor (`get_detect.c`: `edid[8] | edid[9] << 8`) and the convention
+how `dxr-get` reads a monitor (`get_detect_win.c`: `edid[8] | edid[9] << 8`) and the convention
 of the display plug-in's own table. Dell's bytes `0x10 0xAC` are therefore `man` = `44048`
 (`0xAC10`), and product `0x4147` is `prod` = `16711`. It is not the big-endian word the
 three-letter PNP id is packed in: a rule written from the PNP id would be `4268` (`0x10AC`)
@@ -372,6 +428,7 @@ for Dell and would never match.
 | `registry_key_exists` | `key` | the HKLM key exists |
 | `file_exists` | `path` | the file exists; an absolute path, no environment expansion |
 | `service_exists` | `name` | a Windows service of that name is installed, running or not |
+| `probe` | `assets`, optional `version`, `timeout_s` | the vendor's signed probe program finds its device. Schema 2 only, generator-made, display plug-in items only: see [The probe rule](#the-probe-rule) |
 
 Every rule may carry `confidence` (`high` or `low`; required on `edid`, `usb`,
 `registry_dword_min`) and `note` (shown as evidence). An `edid` rule with only `man`, or a
@@ -386,12 +443,91 @@ plus `kind`, `confidence` and `note`; the generator strips any other key, so a v
 cannot add unreviewed keys to the signed catalog, and `validate_v2` rejects an item's or an
 external requirement's `detect` rule that is not already in that clean form. A malformed rule (a
 half or inverted range, a product id given both exactly and as a range, a value outside 16
-bits) matches nothing. A client treats a rule of an unknown kind as not matched and goes on to
-the next rule; the generator drops it. Item ids and aliases `edids`, `usb` and
-`display_plugins` are reserved: they are top-level keys of `dxr-get detect --json`.
+bits or not an integer) matches nothing. A client treats a rule of an unknown kind as not matched and goes on to
+the next rule; the generator drops it. Item ids and aliases `edids`, `usb`,
+`display_plugins`, `detected_items` and `probe` are reserved: they are top-level keys of
+`dxr-get detect --json`.
 `edid` ranges and `usb` are #2737 additions: a `dxr-get` from before them skips a range rule
 (no `prod`) and a `usb` rule, which is why the generator still emits one exact `edid` rule per
 Leia table row rather than compacting runs into ranges.
+
+#### The probe rule
+
+A `probe` rule names a vendor-signed program that `dxr-get` runs, as a last resort, to
+recognise a display before any vendor software is installed (`dxr-get.md` § The probe rule:
+when it runs, what its output means, how it is run). One asset per platform, keyed like an
+item's `assets`:
+
+```json
+{ "kind": "probe", "version": "1.0.0", "timeout_s": 15, "confidence": "high",
+  "note": "the display vendor's probe found a connected display",
+  "assets": {
+    "windows-x64":   { "file": "leiasr-probe-win64.exe", "size": 412345, "sha256": "…",
+                       "urls": ["https://github.com/DisplayXR/displayxr-leia-plugin/releases/download/probe-v1.0.0/leiasr-probe-win64.exe",
+                                "https://api.github.com/repos/DisplayXR/displayxr-leia-plugin/releases/assets/123"],
+                       "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+    "windows-arm64": { "file": "leiasr-probe-winarm64.exe", "…": "…",
+                       "signature": { "kind": "authenticode", "signer": "Leia, Inc." } },
+    "linux-x86_64":  { "file": "leiasr-probe-linux-x86_64", "…": "…",
+                       "signature": { "kind": "ed25519", "key_id": "ab667d39", "sig": "<base64 of 64 bytes>" } },
+    "macos-arm64":   { "file": "leiasr-probe-macos", "…": "…",
+                       "signature": { "kind": "developer_id", "team_id": "U94X68N2MW" } } } }
+```
+
+| Field | Rule |
+|---|---|
+| `assets` | non-empty; keys `windows-x64`, `windows-arm64`, `linux-x86_64`, `macos-arm64` only. A platform the release does not have is simply absent |
+| `file` | a plain file name (`[A-Za-z0-9][A-Za-z0-9._-]*`) |
+| `size` | integer, 1 to 64 MiB |
+| `sha256` | 64 lowercase hex digits |
+| `urls` | non-empty, https only, tried in order |
+| `signature` | per platform, required: Windows `{kind: authenticode, signer}` (the signer must be delegated to the item's publisher for that platform: the generator adds `signers.windows-arm64` with the `windows-x64` subjects when an arm64 build is listed); Linux `{kind: ed25519, key_id, sig}` with the detached signature **inline**, by a key delegated for `linux-x86_64`; macOS `{kind: developer_id[, team_id]}` |
+| `archive` | macOS only: `zip`, present only when the vendor publishes the build zipped; a bare universal binary has none |
+| `timeout_s` | integer 1–60; `dxr-get` uses 15 when it is absent |
+| `confidence` | `high` allowed: the vendor's own signed program finding its device names the product |
+
+Where a probe may appear: only in a `display_processor` item's own `detect` list. A vendor's
+`displayxr-detect.json` and an external requirement's `detect` cannot carry one (the generator
+drops it from a manifest; `validate_v2` refuses it anywhere else), so the only probe in the
+catalog is the one the generator resolved and verified itself. `probe` is a reserved item id.
+
+**How the generator resolves it** (`resolve_probe` in `scripts/gen_catalog.py`, schema 2
+only, run by `publish-catalog.yml` with the PowerShell verifier):
+
+1. The newest **published** release of `LeiaInc/LeiaSR-Runtime` tagged `probe-vX.Y.Z`. Drafts
+   (no public URL) and pre-releases are skipped; when only those exist the run WARNs and says
+   to publish one.
+2. `SHA256SUMS` from that release. Each platform asset present is downloaded and must equal
+   both the release's own size and its `SHA256SUMS` line.
+3. Windows: its Authenticode signer must be one of the catalog's Windows signers. Linux: the
+   release must also carry `<file>.sig` (below), and it must verify under a first-party Linux
+   key; the signature is copied into the rule. macOS: size and hash only; the macOS consumer
+   checks the Developer ID.
+4. A platform that is missing or fails a check is left out with a WARN; the rest are listed.
+   No release, an unreadable one, or no platform left: WARN and **no probe rule**. A probe
+   never fails the catalog build. The rule is appended to the `leia-sr` item's `detect` list.
+
+**The Linux signature.** The vendor does not sign its Linux build, so it is signed by
+DisplayXR's own Linux signing key, as every other Linux asset is (ADR-064 step 5): a detached
+Ed25519 signature. It lives **inline in the signed catalog** rather than as a `<url>.sig`
+beside the file, because the file is hosted on the vendor's release, not ours. Producing it
+is a manual step per probe release, before the catalog run that should list it, with the
+same script and provider workflow as every other Linux asset (`release-signing.md` §
+*Linux: detached signatures*):
+
+```bash
+scripts/sign_linux_release_asset.sh LeiaInc/LeiaSR-Runtime probe-vX.Y.Z leiasr-probe-linux-x86_64
+```
+
+It dispatches the provider's `sign-detached`, checks the returned signature against the
+bytes on the release (size and GitHub's digest) and uploads `leiasr-probe-linux-x86_64.sig`
+to that release, so it needs write access to the vendor's release; without it, hand the
+`.sig` to the vendor to attach. Then re-run `publish-catalog.yml`. The generator reads the
+`.sig` from the release, verifies it again and copies it into the rule.
+
+Until the `.sig` is on the release, the catalog lists the other platforms and WARNs that
+the Linux probe is left out. No weaker path exists: a hash pinned in the signed catalog is
+not enough for a Linux asset.
 
 #### Licence
 
@@ -731,12 +867,49 @@ first-party providers schema 1 has no words for. They are read from their own re
 the same run (`build_extra_components`), with the same rule as schema 1: an asset is listed
 only when its Authenticode signature is valid with a listed signer.
 
+**Linux assets (ADR-064 step 5).** A component row with a `linux` entry (today the model
+builder: `displayxr-model-builder_<v>_amd64.deb`, dpkg package `displayxr-model-builder`, from
+its `model-builder-v*` release in `displayxr-conversion-open`) gets a `linux-x86_64` asset
+(`linux_block`) only when **the same release carries `<asset>.sig`** (that exact name) **and it
+verifies** under one of `SIGNERS_LINUX`, the first-party publisher's Ed25519 keys. The asset is
+then `signature: {kind: ed25519, key_id}` (the key that verified), `installer: {kind: deb}`,
+`installed: {kind: dpkg, package}`, `uninstall: {kind: package, name}`, and the publisher lists
+its `linux-x86_64` signers. Otherwise the item keeps its Windows asset alone and the run prints
+why (no key delegated yet, no `.sig`, a `.sig` that does not verify); nothing fails.
+
+The consequence: **a Linux asset is listed only once the signing provider has signed it.** A
+release made while the provider is unreachable has no `.sig`, and stays out of the catalog's
+Linux assets until it is signed and the catalog is generated again. `SIGNERS_LINUX` holds the
+one production key (`ab667d39`; its private half is the signing provider's secret and exists
+nowhere else, release-signing.md "Linux: detached signatures"), and the model builder's
+`model-builder-v1.2.0` release carries its `.sig`, so the model builder **is** listed with a
+`linux-x86_64` asset and the first-party publisher with that `linux-x86_64` signer.
+
+**Publishing.** Schema 2 is published: the repository variable `DXR_PUBLISH_CATALOG_V2` is
+`true`, and `publish-catalog.yml` runs on every push to `main` that touches the generator. A
+merge that changes what the generator emits therefore publishes it. Two side effects of Linux
+assets on every publish run:
+
+- the run **downloads each listed `.deb`** (the model builder's is about 250 MB) to check its
+  size, sha256 and detached signature before it lists it;
+- a `.deb` or `.sig` that cannot be downloaded in that run (or a signature that does not
+  verify) **drops that Linux asset from that run's catalog, with a warning only**: the run
+  succeeds, the item keeps its Windows asset, and the next run lists it again.
+
+`scripts/sign_asset.py` is
+the reference signer and verifier the provider step can call, and what the tests use with
+throwaway keys. `gen_catalog.py verify --assets DIR` checks every Linux asset found in `DIR`
+(with its `.sig`) as `dxr-get` does: size, sha256, and the signature under the key the asset
+names.
+
 | Pin (`versions.json`) | Item `id` | Class | What schema 1 could not say | Where the number comes from |
 |---|---|---|---|---|
 | `conversion_open` | `open-conversion` | `conversion_provider` | `recommended: true`, the converter a setup UI pre-ticks (ADR-064 §7) | no floor is declared by that repository, so none is written |
 | `leia_conversion` | `leia-conversion` | `conversion_provider` | an external prerequisite (the NeurD runtime), declared and detected only | floor = `DXR_CONV_MIN_RUNTIME_VERSION` in its `CMakeLists.txt` at the released tag |
 | `ultraleap` | `ultraleap` | `input_provider` | an **exact** runtime range and an external prerequisite (the Ultraleap tracking software) | `runtime.min == runtime.max` = `DXR_RUNTIME_GIT_TAG` in its `CMakeLists.txt` at the released tag |
+| `tracking_open` | `open-tracking` | `tracking_provider`, `also_provides` `input_provider` `open-tracking-hands` | one asset, two registered roles. Not `recommended` and no `detect`: it opens a camera, so the user picks it | floor = `DXR_TRACKING_MIN_RUNTIME_VERSION` in its `CMakeLists.txt` at the released tag; **no** `runtime.max` (below) |
 | `shell` | `displayxr-shell` | `workspace_controller` | nothing schema 1 lacks words for; it was simply never one of the three frozen names. Not `recommended` and no `detect`: a setup UI lists it **unticked** and `install --default` never installs it | floor = `MIN_RUNTIME_VERSION` in its installer at the released tag, located through `downstream-pins.json` `consumer_floors` (`declared_floor`), the literal the drift audit checks |
+| `gauss_demo`, `modelviewer_demo`, `mediaplayer_demo`, `avatar_demo`, `earthview_demo` | `splat-viewer`, `model-viewer`, `media-player`, `avatar`, `earthview` | `app` | nothing; they were never schema-1 names. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Demos\<X>\Version`, `uninstall` = the ARP key `DisplayXR<X>`'s `UninstallString` with `/S`, both written by each demo's own installer, so a demo the bundle installed is recognised. The meta-installer fetches Avatar and EarthView through `dxr-get install` when ticked instead of embedding them | floor = `!define MIN_RUNTIME_VERSION` in the demo's installer script at the released tag (`floor: {file, nsis_define}`); the media player's installer declares none, so none is written |
 
 Rules that follow from "never guessed":
 
@@ -760,12 +933,69 @@ Rules that follow from "never guessed":
   (versions-json-autobump.md, "A component with no release yet").
 - If the Ultraleap provider's runtime pin cannot be read at its tag, the item is **not
   listed at all**: without the range it would read as "works on any runtime".
-- The NeurD prerequisite carries no `info_url` and no installer `asset`: no public download
-  of NeurD exists yet. When a public signed build exists the entry gains an asset.
+- The open tracking provider's hands role also fills raw `struct xrt_device` (ADR-063), but
+  its item carries a **floor only**: `runtime.max` is for a known break, and "a header the
+  hands role shares changed" is detected on the runtime side by its `downstream-pins.json`
+  `layout` track, which opens a repin PR (a rebuild request) instead of predicting a break.
+  Until a release sets `DXR_TRACKING_MIN_RUNTIME_VERSION` the item is listed with **no** floor
+  (warned; its v0.1.x releases do not set it). It is one item, not two, because one installer
+  lays down and removes both registrations: two items would each claim the other's files.
+- The NeurD prerequisite's Windows `asset` is the public build that is free on Leia displays:
+  the `-leia-win64.exe` installer of the latest published release of `LeiaInc/NeurD-Runtime`,
+  signed by Leia, Inc. The generator (`asset_source` on the entry, `resolve_external_assets`)
+  downloads, hashes and signer-checks it at each run, like an item asset. If that release
+  cannot be read or verified, the entry is published declared and detected only, never with an
+  unverified asset. It carries no `info_url`: no page that names the technology is shown to the
+  user. It does carry `terms_url`, the `EULA.txt` published on the same release
+  (`terms_re`), whenever that release has one: the licence is the one link that must be shown,
+  because the installer runs with `/S` and its own licence page never appears. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
+  already present is also replaced with it, when leia-conversion is installed or updated, if
+  it is an internal or research build: NeurD's installer registers `Edition` (`internal`,
+  `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an
+  older one without `Edition` is internal or public when its install directory (the key's
+  default value) holds no `LexActivator.dll`, which only OEM-licensed editions ship. The
+  entry's `replace` therefore holds for `Edition` = `internal`, or for no `Edition`, no
+  `LexActivator.dll` and no `-leia` in `Version` (`registry_sz_lacks`). That last condition
+  keeps out a public build from before `Edition` existed: its `Version` carries `-leia`
+  (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not (`0.5.0+207.36565b7`,
+  `0.5.1-v0.5.1-rc3-QA+18.abcdef0`), and since equal versions are replaced, without it every
+  install or update of leia-conversion would reinstall the same ~279 MB public build under
+  UAC. `Edition` `leia` or any other value is never replaced, nor is a copy
+  newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
+  generator writes `replace` only next to a resolved asset.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's
   `MinVersion`) and the `Version` value under `HKLM\SOFTWARE\LeiaInc\NeurD`, which NeurD's own
   installer writes. The rule's `note` says what it does not see. The Linux facts (below) are
   recorded here and in the generator, not in the document.
+
+- The Leia SR display plug-in (`leia-sr`) declares the **LeiaSR runtime** as an external
+  prerequisite, floor 1.34.8. Its Windows `asset` comes from **Leia's official download
+  manifest** (`asset_source.manifest_url`, `LEIASR_MANIFEST_URL` in the generator; schema 1:
+  `platforms.<key>` = `{source_name, version, build, sha256, size, url}`, one fixed-name file
+  per platform overwritten in place on each official release). The generator reads the
+  `windows-x64` entry with no GitHub token, downloads the file, requires the manifest's size
+  and sha256 (retrying once, since a publish can briefly leave the manifest and the file out
+  of step) and an Authenticode signature by Leia, Inc., and lists it. Anything that does not
+  check out leaves the entry declared and detected only. This stands in for GitHub releases
+  of `LeiaInc/LeiaSR-Runtime` until those are public; the generator still supports a GitHub
+  source with `prerelease_ok` (newest published release, never a draft) and an `enabled:
+  false` switch for either kind.
+  It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
+  the first installer that writes it), by its Add/Remove Programs entry
+  (`HKLM\SOFTWARE\WOW6432Node\...\Uninstall\Simulated Reality Platform`, `DisplayVersion`: LeiaSR's installer is 32-bit, so its entry is in the 32-bit view, which dxr-get only reaches by naming WOW6432Node), **or by any SR platform at
+  all** (the `SR Service` Windows service, which every LeiaSR runtime installs and its uninstaller removes; not `HKLM\SOFTWARE\Dimenco\Simulated Reality`, which 1.39's uninstaller leaves behind), so it installs
+  only on a machine with no LeiaSR runtime. Its `replace` rule (a copy whose Add/Remove
+  Programs `DisplayVersion` is older than the listed asset, with a `notice`, the version read
+  from `InstalledVersion` and then `DisplayVersion`) is **switched off**: the generator emits it
+  only once `replace_from_asset` names a version and the listed asset is at least that
+  version. It waits for the first LeiaSR build whose installer keeps a display maker's
+  install-time settings across an upgrade (David, 2026-12-03). Installs it triggers pass
+  `/S /SOURCE=displayxr`, so the runtime records DisplayXR as their source; a silent install
+  never downgrades. `dxr-get` compares `A.B.C` only (`dxr_vercmp` stops at `+`), so a LeiaSR
+  build number (`1.39.0+3696`) cannot be a floor today. Only `windows-x64` is listed: the
+  Linux engine (ADR-064 step 5) has no external prerequisite with a Linux asset to install yet,
+  none runs on macOS, and the catalog has no Windows-on-Arm key
+  (Leia's arm64 file is a zip, not an installer).
 
 **What an external prerequisite cannot say.** Found while encoding NeurD; none of it is
 worked around with an invented key or detector kind.
@@ -777,17 +1007,18 @@ worked around with an invented key or detector kind.
 | Windows: registered under `HKLM\SOFTWARE\LeiaInc\NeurD` | yes: `registry_sz_min` | |
 | Windows: found on `PATH` | **no** | no detector resolves a library name on `PATH` |
 | Windows and Linux: the `NEURD_PATH` environment variable | **no** | no detector reads an environment variable; `file_exists` takes an absolute path with no expansion, on purpose |
-| Linux: `/opt/immersity/neurd-runtime` | **no** | `detect` rules carry no platform, and `file_exists` accepts a Windows drive path only |
+| Linux: `/opt/immersity/neurd-runtime` | **partly** | since step 5 each engine reads `file_exists` paths of its own platform's shape (the Windows engine a drive path, the Linux engine an absolute POSIX path with no `$`, `%` or `..`), so a POSIX rule is now expressible; `detect` rules still carry no platform key |
 | Linux: the version in that directory's `VERSION.txt` | **no** | no detector reads a version from a file |
 | macOS: nothing to install | yes: the item lists no macOS asset | |
 
 Consequences today, all on the safe side: on Windows a NeurD present only through `PATH` or
 `NEURD_PATH` is reported as unmet (the item still installs, and the provider finds it); the
-authoritative answer on any box is `displayxr-cli conv status`. On Linux nothing is evaluated,
-because the POSIX engine does not exist yet (ADR-064 step 5). What that step needs, as a
-follow-up to this schema: a platform key on an external entry's `min_version` and `detect`,
-and POSIX detector kinds (a file at an absolute POSIX path, a version read from a file, a
-library that resolves).
+authoritative answer on any box is `displayxr-cli conv status`. The Linux engine (ADR-064
+step 5) evaluates `file_exists` at an absolute POSIX path; registry, service, EDID and USB rules
+never match there (it reads no registry, and gathers no monitor or USB evidence yet). Still
+open, as follow-ups to this schema: a platform key on an external entry's `min_version` and
+`detect`, a detector that reads a version from a file, one that resolves a library, and the
+EDID / USB evidence on Linux (sysfs).
 - The Ultraleap asset name carries a build number (`DisplayXRUltraleapSetup-<v>.<build>.exe`);
   the highest build of the pinned version is taken.
 - There is no carry-forward for these components yet: it needs a previously *published*

@@ -467,8 +467,38 @@ fi
 echo "SHA256SUMS: $SUMS"
 ```
 
-Only the Windows `.exe` is covered; the macOS `.pkg` uses an Apple Developer ID
-cert + notarization (separate track). Carry `SIGNED` into the report.
+Only the Windows `.exe` is covered here; the macOS `.pkg` is Phase 4.6. Carry `SIGNED`
+into the report.
+
+---
+
+## PHASE 4.6: CHECK THE MACOS .PKG SIGNATURE (signed in CI; manual only on fallback)
+
+`publish-bundle.yml`'s `build-macos` signs, notarizes and staples the `.pkg` itself
+(org Apple secrets, hosted runner — no provider, no `DXR_SIGN_REPO`), so normally there
+is nothing to do. It is **soft**: missing secrets, a component that cannot be notarized,
+or a notary failure publish the **unsigned** `.pkg` with a warning. Read the outcome
+from the release job's `Report the macOS bundle signature` step (or the `build-macos`
+summary), or from the asset itself on a mac:
+
+```bash
+gh release download "$TAG" -R DisplayXR/displayxr-installer -p 'DisplayXRBundle-*.pkg' -D "$D/mac"
+pkgutil --check-signature "$D"/mac/DisplayXRBundle-*.pkg | head -3   # "Developer ID Installer" = signed
+xcrun stapler validate "$D"/mac/DisplayXRBundle-*.pkg                # ticket stapled
+```
+
+`MACSIGN` = `signed + notarized + stapled` or the `unsigned (...)` reason. If unsigned:
+- **`not notarizable: <components>`** — a component's Mach-O is not Developer ID +
+  hardened runtime. Not fixable here: that component's repo must sign its payload (as
+  the runtime and mediaplayer demo do), release, and the bundle be re-cut. Report the list.
+- **anything else** (notary outage, secrets) — re-sign in place, **after** Step 4.5.3 has
+  finished (both rewrite `SHA256SUMS`; never run them concurrently):
+  ```bash
+  gh workflow run sign-macos-bundle.yml -R DisplayXR/displayxr-installer -f tag="$TAG"
+  ```
+  It size- and sha256-checks the download, signs + notarizes + staples + verifies,
+  uploads with size proof (restoring the original on failure) and refreshes the `.pkg`
+  line in `SHA256SUMS`. A red run before its upload step leaves the release untouched.
 
 ---
 
@@ -492,7 +522,8 @@ Assets:     DisplayXRBundle-X.Y.Z.pkg (~N MB)
             SHA256SUMS
 Prerelease: true/false
 Checksums:  $SUMS
-Signing:    [signed → "bundle .exe signed on the provider runner (run $RID) and re-uploaded"] | [none → "⚠ bundle UNSIGNED — provider unreachable; set DXR_SIGN_REPO or ship unsigned"]  (macOS .pkg: unsigned, TODO)
+Signing:    [signed → "bundle .exe signed on the provider runner (run $RID) and re-uploaded"] | [none → "⚠ bundle UNSIGNED — provider unreachable; set DXR_SIGN_REPO or ship unsigned"]  
+            macOS .pkg: $MACSIGN
 
 Source of truth verification:
   installer/versions.json == runtime/versions.json    ✓
@@ -526,7 +557,7 @@ STOP.
   → the release ships unsigned (gate fails, flagged in the report);
   swap providers by pointing `DXR_SIGN_REPO` elsewhere. Full contract:
   `docs/specs/runtime/release-signing.md`. macOS `.pkg` signing (Apple
-  Developer ID + notarization) is still TODO.
+  Developer ID + notarization) is a CI step in `publish-bundle.yml` (Phase 4.6).
 - Don't bump component pins by hand in installer's versions.json —
   the file is auto-mirrored from runtime. If you find yourself
   wanting to, you're working around the system. Investigate why

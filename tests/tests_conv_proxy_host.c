@@ -17,6 +17,7 @@
  *   --fake-update-after <n>        exit(20) ("closed for update") when the n-th convert arrives
  *   --fake-update-once <file>      ... only when <file> does not exist (it is created first)
  *   --fake-binary-log <file>       append the provider binary path this process was given
+ *   --fake-stderr <text>           print <text> to stderr at start (the proxy's log_path)
  *                                  (CONV_HOST_ARG_BINARY), one line per start
  *   --fake-rm-unresponsive 1       Windows: own a hidden top-level window that never pumps
  *                                  messages (as a provider dependency may), so Restart
@@ -551,6 +552,10 @@ main(int argc, char **argv)
 			binary = v;
 		} else if (strcmp(k, "--fake-binary-log") == 0) {
 			binary_log = v;
+		} else if (strcmp(k, "--fake-stderr") == 0) {
+			// A provider's own stderr line (a backend fallback, ...).
+			fprintf(stderr, "%s\n", v);
+			fflush(stderr);
 		} else if (strcmp(k, CONV_HOST_ARG_CHANNEL) == 0) {
 			token = v;
 		} else if (strcmp(k, CONV_HOST_ARG_ADAPTER_LUID) == 0) {
@@ -589,6 +594,18 @@ main(int argc, char **argv)
 			g_require_cpu_outputs = (unsigned)strtoul(v, NULL, 10);
 		} else if (strcmp(k, "--fake-exit-at-start") == 0) {
 			return (int)strtol(v, NULL, 10);
+		} else if (strcmp(k, "--fake-decline-once") == 0) {
+			// #2798: the probe declines (exit 16) at the first start only; the
+			// marker file makes every later start come up.
+			FILE *f = fopen(v, "rb");
+			if (f == NULL) {
+				f = fopen(v, "wb");
+				if (f != NULL) {
+					fclose(f);
+				}
+				return CONV_HOST_EXIT_PROBE_DECLINED;
+			}
+			fclose(f);
 		}
 	}
 	if (binary_log != NULL) {

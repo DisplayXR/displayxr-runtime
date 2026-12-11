@@ -72,7 +72,7 @@ if not defined SIM for /r "%REPO%\build_vs2022" %%F in (DisplayXR-SimDisplay.dll
 if defined SIM (
     reg add "HKLM\Software\DisplayXR\DisplayProcessors\sim-display" /v Binary      /t REG_SZ    /d "!SIM!"                          /f >nul
     reg add "HKLM\Software\DisplayXR\DisplayProcessors\sim-display" /v ProbeOrder  /t REG_DWORD /d 200                              /f >nul
-    reg add "HKLM\Software\DisplayXR\DisplayProcessors\sim-display" /v DisplayName /t REG_SZ    /d "Simulated 3D Display (VS %CFG%)" /f >nul
+    reg add "HKLM\Software\DisplayXR\DisplayProcessors\sim-display" /v DisplayName /t REG_SZ    /d "DXR Sim Display (VS %CFG%)" /f >nul
     echo sim-display -^> !SIM!
 ) else (
     echo WARN: DisplayXR-SimDisplay.dll not found under build_vs2022 — build ALL_BUILD first.

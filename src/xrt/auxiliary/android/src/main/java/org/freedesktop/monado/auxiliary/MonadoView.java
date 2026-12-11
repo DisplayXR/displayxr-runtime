@@ -1125,6 +1125,19 @@ public class MonadoView extends SurfaceView
             view.windowContainer = container;
         }
 
+        // The woven surface covers the whole panel whatever the system bars do. A window's
+        // default fit-insets types are the system bars, and FLAG_FULLSCREEN does not take the
+        // status bar out of them here (dumpsys: fitTypes=STATUS_BARS NAVIGATION_BARS
+        // CAPTION_BAR on our window). So when the system shows the status bar for a moment
+        // although every window asks for it hidden -- one tablet's system UI does, for about
+        // 1.5 s, each time a camera opens -- the window was laid out below it: 0,60 2560x1540 instead of
+        // 0,0 2560x1600, a new buffer size, the picture squeezed under a 60 px margin and woven
+        // for the wrong rectangle until the bar went away and the window snapped back. The bar
+        // may draw over the top of the picture; the picture must not move.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            lp.setFitInsetsTypes(0);
+        }
+
         Handler handler = new Handler(Looper.getMainLooper());
         handler.post(
                 () -> {

@@ -58,7 +58,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li><b>Prompt.</b> {@link #prompt} shows {@link CameraConsentActivity} ("Allow &lt;app&gt; to use the
  *       3D camera?") and blocks for the answer.
  *   <li><b>In use.</b> {@link #inUseChanged} keeps a notification "3D camera in use by &lt;app&gt;" with a
- *       Stop action up while any stream is started.
+ *       Stop action up while any stream is started. It is a quiet, ongoing status entry (its own
+ *       low-importance channel): it never slides over the app that just started the camera.
  *   <li><b>Lock.</b> {@link #startWatching} reports screen off / keyguard to native (streams SUSPEND,
  *       resume on unlock).
  * </ul>
@@ -94,6 +95,22 @@ public final class StereoCameraConsent {
     static final String MODE_RUNTIME_PERMISSION = "runtime_permission";
 
     private static final String CHANNEL_ID = "dxr_stereo_camera";
+
+    /*
+     * The in-use entry has its own channel, at IMPORTANCE_LOW. On the prompt's channel
+     * (IMPORTANCE_HIGH, needed there: it is how the user answers when the dialog could not come
+     * up) every camera start slid a banner over the top of the app that had just asked for the
+     * camera, and a camera app's front / rear switch (stop, then start) did it again each time.
+     * A status that says "this is happening, here is Stop" does not need to interrupt: it sits in
+     * the status bar and the shade for as long as a stream is started, exactly as before.
+     */
+    private static final String CHANNEL_IN_USE_ID = "dxr_stereo_camera_in_use";
+
+    /** How long the in-use entry outlives the last stream: a stop followed by a start keeps it. */
+    private static final long IN_USE_LINGER_MS = 1500;
+
+    private static final Object inUseLock = new Object();
+    private static Runnable inUseCancel = null;
     private static final int NOTIF_IN_USE_BASE = 0x5ca0;
     private static final int NOTIF_PROMPT_BASE = 0x5cb0;
     private static final long PROMPT_FALLBACK_MS = 2000;
@@ -371,6 +388,119 @@ public final class StereoCameraConsent {
         }
     }
 
+    /*
+     * "May this process open a camera now?" (the plug-in host slot android_camera_access).
+     *
+     * The runtime holds the camera "only while in use": its app-op mode is MODE_FOREGROUND, and
+     * what the camera service gets when it starts the op is that mode EVALUATED for the uid's
+     * state as the app-op service has committed it. The runtime's foreground state and its
+     * camera capability come from the app that binds it (BIND_INCLUDE_CAPABILITIES), and the
+     * app-op service may apply them late: up to Android 13 a move from "foreground service" to
+     * "bound to the top app" counts as a move to a less important state and is held back for
+     * the settle time (5 s by default). Every openCamera in that window is refused. These two
+     * methods let native ask first: one reads the modes, the other waits for the next change.
+     * Neither touches the camera service.
+     */
+
+    /** Returned by {@link #cameraOpModes} when the modes cannot be read. */
+    public static final int CAMERA_OP_MODES_UNKNOWN = -1;
+
+    private static final Object cameraOpLock = new Object();
+    private static long cameraOpGeneration = 0;
+    private static boolean cameraOpWatching = false;
+
+    /** Longest sleep between two reads while waiting: the fallback if the watcher never fires. */
+    private static final long CAMERA_OP_POLL_MS = 50;
+
+    /**
+     * The camera app-op of this process's own uid, packed for native
+     * (u_camera_access_android_classify): bit 16 = this process holds CAMERA, bits 8-15 = the
+     * mode as set ({@code unsafeCheckOpRawNoThrow}), bits 0-7 = the mode evaluated for the uid's
+     * committed state ({@code unsafeCheckOpNoThrow}). {@link #CAMERA_OP_MODES_UNKNOWN} before
+     * Android 10 (no raw read) or when the app-op service cannot be asked.
+     */
+    @Keep
+    public static int cameraOpModes(@NonNull Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return CAMERA_OP_MODES_UNKNOWN;
+        }
+        try {
+            AppOpsManager ops = (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+            if (ops == null) {
+                return CAMERA_OP_MODES_UNKNOWN;
+            }
+            boolean granted =
+                    context.checkSelfPermission(Manifest.permission.CAMERA)
+                            == PackageManager.PERMISSION_GRANTED;
+            int uid = Process.myUid();
+            String pkg = context.getPackageName();
+            int evaluated = ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_CAMERA, uid, pkg);
+            int raw = ops.unsafeCheckOpRawNoThrow(AppOpsManager.OPSTR_CAMERA, uid, pkg);
+            return (granted ? 1 << 16 : 0) | ((raw & 0xff) << 8) | (evaluated & 0xff);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "camera access: cannot read the camera app-op: " + e);
+            return CAMERA_OP_MODES_UNKNOWN;
+        }
+    }
+
+    /**
+     * Block for up to {@code waitMs} (and never longer than {@link #CAMERA_OP_POLL_MS}) or until
+     * the app-op service reports a change of the camera op for this package, whichever is first.
+     * The watcher asks for foreground changes too: that is the notification the app-op service
+     * sends when it commits a uid state that changes what "only while in use" evaluates to. The
+     * caller reads the modes again after every return, so a watcher that never fires only costs
+     * the poll period.
+     */
+    @Keep
+    public static void awaitCameraOpChange(@NonNull Context context, int waitMs) {
+        if (waitMs <= 0) {
+            return;
+        }
+        long wait = Math.min((long) waitMs, CAMERA_OP_POLL_MS);
+        synchronized (cameraOpLock) {
+            if (!cameraOpWatching && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cameraOpWatching = true; // one attempt: a failure leaves the poll
+                try {
+                    AppOpsManager ops =
+                            (AppOpsManager) context.getSystemService(Context.APP_OPS_SERVICE);
+                    if (ops != null) {
+                        ops.startWatchingMode(
+                                AppOpsManager.OPSTR_CAMERA,
+                                context.getPackageName(),
+                                AppOpsManager.WATCH_FOREGROUND_CHANGES,
+                                new AppOpsManager.OnOpChangedListener() {
+                                    @Override
+                                    public void onOpChanged(String op, String packageName) {
+                                        synchronized (cameraOpLock) {
+                                            cameraOpGeneration++;
+                                            cameraOpLock.notifyAll();
+                                        }
+                                    }
+                                });
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(
+                            TAG,
+                            "camera access: cannot watch the camera app-op (polling instead): "
+                                    + e);
+                }
+            }
+            long seen = cameraOpGeneration;
+            long deadline = android.os.SystemClock.uptimeMillis() + wait;
+            try {
+                while (cameraOpGeneration == seen) {
+                    long left = deadline - android.os.SystemClock.uptimeMillis();
+                    if (left <= 0) {
+                        break;
+                    }
+                    cameraOpLock.wait(left);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     /**
      * The runtime package's own CAMERA permission (the runtime opens the camera). If missing, ask the
      * user through {@link CameraConsentActivity} and wait up to {@code timeoutMs}.
@@ -498,7 +628,23 @@ public final class StereoCameraConsent {
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel ch =
                     new NotificationChannel(CHANNEL_ID, "3D camera", NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription("Shown while an app uses the 3D camera, and to ask for permission");
+            ch.setDescription("Asks for permission to use the 3D camera when the dialog could not be shown");
+            ch.setShowBadge(false);
+            ch.enableVibration(false);
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private static void ensureInUseChannel(NotificationManager nm) {
+        if (nm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        if (nm.getNotificationChannel(CHANNEL_IN_USE_ID) == null) {
+            NotificationChannel ch =
+                    new NotificationChannel(
+                            CHANNEL_IN_USE_ID, "3D camera in use", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Shown, with a Stop button, while an app uses the 3D camera");
             ch.setShowBadge(false);
             ch.enableVibration(false);
             ch.setSound(null, null);
@@ -548,13 +694,42 @@ public final class StereoCameraConsent {
         if (nm == null) {
             return;
         }
-        int id = NOTIF_IN_USE_BASE + (Process.myPid() & 0xf);
+        final int id = NOTIF_IN_USE_BASE + (Process.myPid() & 0xf);
         setPolling(streams > 0);
-        if (streams <= 0) {
-            nm.cancel(id);
-            return;
+        final NotificationManager fnm = nm;
+        synchronized (inUseLock) {
+            Handler h = watchHandler;
+            if (inUseCancel != null && h != null) {
+                h.removeCallbacks(inUseCancel);
+            }
+            inUseCancel = null;
+            if (streams <= 0) {
+                // No stream: the entry goes, a moment later. A consumer that stops one stream to
+                // start another (a camera app switching cameras) keeps one steady entry instead
+                // of a removal and a new one. The entry never outlives the camera by more than
+                // IN_USE_LINGER_MS, and the OS's own camera indicator is not ours to hold.
+                if (h == null) {
+                    nm.cancel(id);
+                    return;
+                }
+                inUseCancel =
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                synchronized (inUseLock) {
+                                    if (inUseCancel != this) {
+                                        return; // a stream started meanwhile
+                                    }
+                                    inUseCancel = null;
+                                    fnm.cancel(id);
+                                }
+                            }
+                        };
+                h.postDelayed(inUseCancel, IN_USE_LINGER_MS);
+                return;
+            }
         }
-        ensureChannel(context, nm);
+        ensureInUseChannel(nm);
         StringBuilder who = new StringBuilder();
         if (consumers != null) {
             for (String p : consumers.split(",")) {
@@ -573,7 +748,7 @@ public final class StereoCameraConsent {
         }
         String action = stopAction;
         Notification.Builder b =
-                new Notification.Builder(context, CHANNEL_ID)
+                new Notification.Builder(context, CHANNEL_IN_USE_ID)
                         .setSmallIcon(android.R.drawable.ic_menu_camera)
                         .setContentTitle("3D camera in use")
                         .setContentText("Used by " + who)

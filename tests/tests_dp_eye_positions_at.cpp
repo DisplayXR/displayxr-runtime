@@ -49,6 +49,12 @@ static_assert(offsetof(xrt_display_processor_d3d11, get_eye_positions_at) ==
 static_assert(offsetof(xrt_display_processor_d3d11, get_eye_positions_at) + sizeof(void *) ==
               offsetof(xrt_display_processor_d3d11, accepts_atlas_encoding));
 static_assert(offsetof(xrt_display_processor_d3d11, accepts_atlas_encoding) + sizeof(void *) ==
+              offsetof(xrt_display_processor_d3d11, set_output_entry)); // ADR-047 Amendment 10 appended it
+static_assert(offsetof(xrt_display_processor_d3d11, set_output_entry) + sizeof(void *) ==
+              offsetof(xrt_display_processor_d3d11, set_keep_tracking)); // ADR-061 share keep-tracking appended it
+static_assert(offsetof(xrt_display_processor_d3d11, set_keep_tracking) + sizeof(void *) ==
+              offsetof(xrt_display_processor_d3d11, set_transparency_active)); // lazy transparency appended it
+static_assert(offsetof(xrt_display_processor_d3d11, set_transparency_active) + sizeof(void *) ==
               sizeof(xrt_display_processor_d3d11));
 static_assert(offsetof(xrt_display_processor_d3d12, get_eye_positions_at) ==
               offsetof(xrt_display_processor_d3d12, set_present_origin) + sizeof(void *));
@@ -56,6 +62,8 @@ static_assert(offsetof(xrt_display_processor_d3d12, get_eye_positions_at) ==
 static_assert(offsetof(xrt_display_processor_d3d12, get_eye_positions_at) + sizeof(void *) ==
               offsetof(xrt_display_processor_d3d12, snap_window_rect));
 static_assert(offsetof(xrt_display_processor_d3d12, snap_window_rect) + sizeof(void *) ==
+              offsetof(xrt_display_processor_d3d12, set_output_entry)); // ADR-047 Amendment 10 appended it
+static_assert(offsetof(xrt_display_processor_d3d12, set_output_entry) + sizeof(void *) ==
               sizeof(xrt_display_processor_d3d12));
 static_assert(offsetof(xrt_display_processor_gl, get_eye_positions_at) ==
               offsetof(xrt_display_processor_gl, set_present_origin) + sizeof(void *));
@@ -63,10 +71,14 @@ static_assert(offsetof(xrt_display_processor_gl, get_eye_positions_at) ==
 static_assert(offsetof(xrt_display_processor_gl, get_eye_positions_at) + sizeof(void *) ==
               offsetof(xrt_display_processor_gl, snap_window_rect));
 static_assert(offsetof(xrt_display_processor_gl, snap_window_rect) + sizeof(void *) ==
+              offsetof(xrt_display_processor_gl, set_output_entry)); // ADR-047 Amendment 10 appended it
+static_assert(offsetof(xrt_display_processor_gl, set_output_entry) + sizeof(void *) ==
               sizeof(xrt_display_processor_gl));
 static_assert(offsetof(xrt_display_processor_metal, get_eye_positions_at) ==
               offsetof(xrt_display_processor_metal, snap_window_rect) + sizeof(void *));
 static_assert(offsetof(xrt_display_processor_metal, get_eye_positions_at) + sizeof(void *) ==
+              offsetof(xrt_display_processor_metal, set_output_entry)); // ADR-047 Amendment 10 appended it
+static_assert(offsetof(xrt_display_processor_metal, set_output_entry) + sizeof(void *) ==
               sizeof(xrt_display_processor_metal));
 // Vulkan: on the VARIANT (the base is embedded by value; a base append would
 // move every variant slot), after set_weave_sync.
@@ -76,6 +88,8 @@ static_assert(offsetof(xrt_display_processor_vk, get_eye_positions_at) ==
 static_assert(offsetof(xrt_display_processor_vk, get_eye_positions_at) + sizeof(void *) ==
               offsetof(xrt_display_processor_vk, accepts_atlas_encoding));
 static_assert(offsetof(xrt_display_processor_vk, accepts_atlas_encoding) + sizeof(void *) ==
+              offsetof(xrt_display_processor_vk, set_output_entry)); // ADR-047 Amendment 10 appended it
+static_assert(offsetof(xrt_display_processor_vk, set_output_entry) + sizeof(void *) ==
               sizeof(xrt_display_processor_vk));
 // And the base itself did NOT grow (that would be the silent break).
 static_assert(sizeof(xrt_display_processor) == offsetof(xrt_display_processor, clear_local_zone_mask) + sizeof(void *));

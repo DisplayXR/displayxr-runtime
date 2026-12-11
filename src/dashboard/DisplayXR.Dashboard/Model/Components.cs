@@ -324,7 +324,7 @@ public sealed record ComponentItem(string Name, Level Level, IReadOnlyList<(stri
                                    RegisteredController? Controller = null, PolicyRow? Policy = null, string? Id = null,
                                    bool BuiltIn = false, IReadOnlyList<(string Label, string Text)>? Facts = null,
                                    PlainState State = PlainState.None, string? Summary = null,
-                                   IReadOnlyList<(string Label, string Text)>? LineFacts = null)
+                                   IReadOnlyList<(string Label, string Text)>? LineFacts = null, string? Badge = null)
 {
     /// <summary>What the row's Details lists, label by label: its state facts, then its technical lines.</summary>
     public IReadOnlyList<(string Label, string Text)> DetailFacts =>
@@ -632,6 +632,9 @@ public static class Components
     /// </summary>
     public const string ModuleName = "Converter";
 
+    /// <summary>What <c>lift_caps.backend</c> reads when the conversion service, not the display driver, answers.</summary>
+    public const string ConversionServiceBackend = "conversion";
+
     /// <summary>
     /// The converter the display driver reports (<c>info --json</c> <c>lift_caps</c>).
     /// <paramref name="noConverter"/> is <see cref="NoConverterLine"/>: when it is set and the display
@@ -641,7 +644,10 @@ public static class Components
     {
         var items = new List<ComponentItem>();
         var l = info.Lift;
-        bool present = l is { Probed: true, Malformed: false } && (l.Modes != 0 || l.Backend is { Length: > 0 });
+        // backend "conversion" is the runtime's conversion service answering (ipc_server_conv.c): its
+        // providers have their own section. It is not a converter in the display driver.
+        bool service = l?.Backend == ConversionServiceBackend;
+        bool present = l is { Probed: true, Malformed: false } && !service && (l.Modes != 0 || l.Backend is { Length: > 0 });
         if (l is not null && (l.Probed || l.Note.Length > 0))
         {
             var lines = new List<string>();
@@ -833,7 +839,9 @@ public static class Components
                 string load = t.Streams + t.JobsQueued > 0 ? $"{Sep}{t.Streams} streams, {t.JobsQueued} jobs" : "";
                 // The label is the task in plain words; its id (what `conv use` takes) ends the line.
                 string taskName = $"{StatusText.ConversionTaskLabel(t.Task)}{(t.Composed ? " (depth + view synthesis)" : "")}";
-                string taskLine = $"{text}{Sep}{sel}{load}" + (t.CpuStaging ? $"{Sep}CPU staging" : "") + $"{Sep}id {t.Task}";
+                // The capability's backend (the provider's own word, e.g. a CPU fallback) when it names one.
+                string backend = t.Backend.Length > 0 ? $"{Sep}backend {t.Backend}" : "";
+                string taskLine = $"{text}{Sep}{sel}{load}{backend}" + (t.CpuStaging ? $"{Sep}CPU staging" : "") + $"{Sep}id {t.Task}";
                 lines.Add($"{taskName}: {taskLine}");
                 lineFacts.Add((taskName, taskLine));
             }

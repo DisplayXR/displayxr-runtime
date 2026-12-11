@@ -150,12 +150,21 @@ public static class ComponentRows
     /// Dashboard runs). The installer puts its own plug-ins there and nothing else does: a plug-in
     /// with its own installer has its own folder, and a build registered from another tree is
     /// outside it. Compared as text (either slash, any case) so it does not depend on the host OS.
+    /// The macOS .pkg and the Linux packages keep the CLI in <c>&lt;root&gt;/bin</c> and the plug-ins
+    /// beside that folder: <c>&lt;root&gt;/lib/displayxr/plugins</c> (macOS) or <c>&lt;root&gt;/plugins</c>
+    /// (Linux, <c>/usr/lib/displayxr</c>); a CLI directory named <c>bin</c> also matches those.
     /// </summary>
     public static bool ShippedByRuntime(string? binaryPath, string? runtimeDir)
     {
         if (string.IsNullOrWhiteSpace(binaryPath) || string.IsNullOrWhiteSpace(runtimeDir)) return false;
         string dir = runtimeDir.Replace('\\', '/').TrimEnd('/');
-        return dir.Length > 0 && binaryPath.Replace('\\', '/').StartsWith(dir + "/plugins/", StringComparison.OrdinalIgnoreCase);
+        if (dir.Length == 0) return false;
+        string bin = binaryPath.Replace('\\', '/');
+        bool Under(string folder) => bin.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase);
+        if (Under(dir + "/plugins")) return true;
+        if (!dir.EndsWith("/bin", StringComparison.OrdinalIgnoreCase)) return false;
+        string root = dir[..^4];
+        return root.Length > 0 && (Under(root + "/plugins") || Under(root + "/lib/displayxr/plugins"));
     }
 
     /// <summary>The catalog class whose items live in a Components section; null for a section the catalog has no class for.</summary>
@@ -166,6 +175,8 @@ public static class ComponentRows
         "tracking_providers" => "tracking_provider",
         "conversion_providers" => "conversion_provider",
         "workspace_controller" => "workspace_controller",
+        // §5.6.6: the model builder sits with the models it builds.
+        "conversion_models" => "model_builder",
         _ => null,
     };
 
@@ -238,7 +249,11 @@ public static class ComponentRows
         var runtime = Ordered(items.Where(c => c.IsRuntime)).Select(c => CatalogOnly(c, stale)).ToArray();
         if (runtime.Length > 0)
             groups.Insert(0, CatalogGroup(RuntimeGroupId, "DisplayXR", "DisplayXR itself: what every add-on and app here runs on.", runtime));
-        var apps = Ordered(items.Where(c => !c.IsRuntime && !ComponentClassNames.Contains(c.Class))).Select(c => CatalogOnly(c, stale)).ToArray();
+        // A class whose section is shown is joined there (a model builder under 2D-to-3D models);
+        // with that section absent it is listed with the apps rather than dropped.
+        var joined = sections.Select(x => CatalogClassOf(x.Id)).Where(c => c is not null).ToHashSet();
+        var apps = Ordered(items.Where(c => !c.IsRuntime && !ComponentClassNames.Contains(c.Class) && !joined.Contains(c.Class)))
+            .Select(c => CatalogOnly(c, stale)).ToArray();
         if (apps.Length > 0)
             groups.Add(CatalogGroup(AppsGroupId, "Apps", "Apps and tools for your display. They run on DisplayXR.", apps));
         return groups;

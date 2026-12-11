@@ -174,6 +174,74 @@ u_camera_consent_user_facing_gate(bool gate_enabled, bool camera_user_facing, bo
 	return !gate_enabled || !camera_user_facing || presenting;
 }
 
+/*
+ *
+ * "May this process open a camera now?" (the plug-in host slot
+ * xrt_plugin_host_iface::android_camera_access).
+ *
+ */
+
+/*!
+ * Answers. The values are those of `XRT_PLUGIN_ANDROID_CAMERA_ACCESS_*`
+ * (xrt/xrt_plugin.h): one number on both sides.
+ */
+enum u_camera_access_android
+{
+	U_CAMERA_ACCESS_ANDROID_UNKNOWN = 0, //!< nobody can answer here
+	U_CAMERA_ACCESS_ANDROID_ALLOWED = 1, //!< the camera app-op is allowed now
+	U_CAMERA_ACCESS_ANDROID_WAITING = 2, //!< "only while in use", and the uid's state does not allow it now
+	U_CAMERA_ACCESS_ANDROID_DENIED = 3,  //!< the permission or the app-op itself says no
+};
+
+//! AppOpsManager.MODE_ALLOWED (public API constant).
+#define U_CAMERA_ACCESS_ANDROID_MODE_ALLOWED 0
+//! AppOpsManager.MODE_FOREGROUND, "only while in use" (public API constant, API 29).
+#define U_CAMERA_ACCESS_ANDROID_MODE_FOREGROUND 4
+
+/*!
+ * The answer for the camera app-op of the runtime's own uid. Pure.
+ *
+ * The camera service opens a camera only if the app-op, evaluated for the
+ * uid's state as the app-op service has COMMITTED it, is allowed. A runtime
+ * that holds the camera "only while in use" has raw mode FOREGROUND, and the
+ * evaluated mode follows the uid state: allowed in a foreground state that
+ * carries the camera capability, ignored otherwise. Up to Android 13 the
+ * app-op service holds a change from "foreground service" to "bound to the top
+ * app" back for its settle time (5 s by default), so the evaluated mode can
+ * stay "ignored" for seconds after the consumer's app came forward: WAITING.
+ *
+ * @param permission_granted the process holds android.permission.CAMERA
+ * @param evaluated_mode     AppOpsManager.unsafeCheckOpNoThrow for the uid
+ * @param raw_mode           AppOpsManager.unsafeCheckOpRawNoThrow for the uid
+ */
+enum u_camera_access_android
+u_camera_access_android_classify(bool permission_granted, int evaluated_mode, int raw_mode);
+
+/*!
+ * One wait step of the host slot, as a pure decision: given the answer just
+ * read and the time spent, is the call over? Over when the answer is anything
+ * but WAITING, or when @p waited_ms reached @p wait_ms.
+ */
+static inline bool
+u_camera_access_android_wait_done(enum u_camera_access_android now, uint32_t waited_ms, uint32_t wait_ms)
+{
+	return now != U_CAMERA_ACCESS_ANDROID_WAITING || waited_ms >= wait_ms;
+}
+
+//! Blocks for up to @p wait_ms while the answer is WAITING; see the host slot.
+typedef int32_t (*u_camera_access_android_fn)(uint32_t wait_ms);
+
+/*!
+ * Register who answers (the service target, once its Java half is resolved);
+ * NULL unregisters. Set once at start-up, before a plug-in opens a camera.
+ */
+void
+u_camera_access_android_set_provider(u_camera_access_android_fn fn);
+
+//! Ask the registered provider; U_CAMERA_ACCESS_ANDROID_UNKNOWN without one.
+int32_t
+u_camera_access_android_query(uint32_t wait_ms);
+
 /*!
  * A short display label for a consent subject or executable path: the
  * package for an Android subject, the base name for a path ("" -> "").
