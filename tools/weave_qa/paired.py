@@ -3,12 +3,17 @@
 # SPDX-License-Identifier: BSL-1.0
 """Weave QA, old against new: is a new crosstalk correction really better, at the same place?
 
-One run, with the correction toggled old / new during it (David's hot key, ask 2 of 12-08).
+One run, with the correction toggled old / new during it (a hot key in the build under test).
 Comparing two whole runs mixes the correction's effect with where the camera happened to be;
 here every NEW window is paired with the OLD window recorded nearest to it in position, and
 the per-pair differences (new - old, percentage points, per lens) are summarised:
 
-  - the mean difference with a 95 % bootstrap interval (pairs resampled, fixed seed);
+  - the mean difference with a 95 % interval over SWITCH PERIODS, not single pairs: each new
+    period's pairs are averaged first, then a t-interval is taken over those period means.
+    Neighbouring windows overlap by half and drift together, so pairs are not independent;
+    resampling single pairs gave intervals that held 0 in only ~65 % of no-effect runs, a
+    block bootstrap ~75-85 % (few periods), this ~95 %. At least 10 pairs from 2 periods,
+    else "too few pairs";
   - the windows within --settle-s after each switch are left out (the weave and the camera's
     auto exposure need a moment);
   - a noise floor: differences smaller than this are "no change", however tight the interval.
@@ -16,12 +21,18 @@ the per-pair differences (new - old, percentage points, per lens) are summarised
     show (the same correction compared with itself: pure run-to-run noise);
   - the verdict per lens: better (the whole interval below -floor), worse (above +floor),
     no change (inside +-floor) or not sure (the interval crosses the floor);
-  - the same per grey step and colour, so a correction that helps one level and hurts
-    another shows.
+  - the same per grey step and colour, each against its own old-against-old floor, so a
+    correction that helps one level and hurts another shows.
 
 Where the old / new timeline comes from, first found wins:
   --states "0:old,5:new,10:old"   seconds from the start of the analysed recording
-  RUN/state_log.json              {"switches": [[t_s, "old"|"new"], ...]} (what the hot key writes)
+  RUN/state_log.json              {"clock": C, "switches": [[t_s, "old"|"new"], ...]}, where C says
+                                  what t_s counts from (the file is refused without it):
+                                    "analysed"   seconds from the start of the analysed recording
+                                    "recording"  seconds from the recording's first frame (the
+                                                 start gate's wait is taken off)
+                                    "epoch"      Unix seconds (needs a live run, which records when
+                                                 its first frame arrived)
   a --sim run's truth             the simulated correction's per-frame state
 
     python paired.py RUN_DIR [--states ...] [--settle-s 0.5] [--match-mm 25] [--floor-pp 1.0]
@@ -34,10 +45,11 @@ import html
 import json
 import math
 import os
-import random
 import sys
 
 FLAT_LO, FLAT_HI = 30.0, 200.0
+MIN_PAIRS = 10     # fewer pairs than this: no interval ("too few pairs")
+MIN_BLOCKS = 2     # nor from fewer switch periods than this
 
 
 def parse_states(text):
@@ -106,15 +118,47 @@ def pair(new_ws, old_ws, match_mm):
     return out
 
 
-def bootstrap_ci(diffs, n=2000, seed=11, level=0.95):
-    """Mean and its bootstrap interval. -> (mean, lo, hi) or None when fewer than 3 values."""
-    if len(diffs) < 3:
+# two-sided 97.5 % points of Student's t by degrees of freedom (beyond the table: 1.96)
+T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262,
+        10: 2.228, 12: 2.179, 15: 2.131, 20: 2.086, 30: 2.042, 60: 2.000}
+
+
+def _t975(df):
+    for k in sorted(T975):
+        if df <= k:
+            return T975[k]
+    return 1.96
+
+
+def period_ci(diffs, blocks=None, min_n=MIN_PAIRS, min_blocks=MIN_BLOCKS):
+    """Mean and 95 % interval over blocks: blocks[i] names the block of diffs[i] (its switch
+    period). Each block's values are averaged, then a t-interval is taken over the block means,
+    so values that move together count once. Without blocks every value is its own.
+    -> (mean, lo, hi), or None with fewer than min_n values or min_blocks blocks."""
+    if len(diffs) < min_n:
         return None
-    rnd = random.Random(seed)
-    k = len(diffs)
-    means = sorted(sum(diffs[rnd.randrange(k)] for _ in range(k)) / k for _ in range(n))
-    a = (1.0 - level) / 2.0
-    return (sum(diffs) / k, means[int(a * (n - 1))], means[int((1.0 - a) * (n - 1))])
+    if blocks is None:
+        blocks = list(range(len(diffs)))
+    groups = {}
+    for d, b in zip(diffs, blocks):
+        groups.setdefault(b, []).append(d)
+    if len(groups) < min_blocks:
+        return None
+    m = [sum(v) / len(v) for v in groups.values()]
+    k = len(m)
+    mu = sum(m) / k
+    sd = math.sqrt(sum((x - mu) ** 2 for x in m) / (k - 1))
+    h = _t975(k - 1) * sd / math.sqrt(k)
+    return (mu, mu - h, mu + h)
+
+
+def period_of(switches, t):
+    """Index of the switch period a time falls in (None before the first switch)."""
+    k = None
+    for i, (ts, _) in enumerate(switches):
+        if ts <= t:
+            k = i
+    return k
 
 
 def verdict(ci, floor):
@@ -130,28 +174,37 @@ def verdict(ci, floor):
     return "not sure"
 
 
+def _seg_diffs(prs, lens):
+    """{segment: ([diff], [block])} over pairs that both read that segment."""
+    out = {}
+    for n, o, _, blk in prs:
+        sn, so = n.get("seg_" + lens) or {}, o.get("seg_" + lens) or {}
+        for k in sn:
+            if k in so:
+                d, b = out.setdefault(k, ([], []))
+                d.append(sn[k] - so[k])
+                b.append(blk)
+    return out
+
+
 def old_old_noise(old_ws, switches, match_mm):
     """Pairs of OLD windows from DIFFERENT old periods at the same place: the half-width of their
-    mean difference's interval is what noise alone moves the number by. -> {lens: pp} or None."""
-    def period_of(w):
-        k = None
-        for i, (t, s) in enumerate(switches):
-            if t <= w["t0"]:
-                k = i
-        return k
+    mean difference's interval is what noise alone moves the number by.
+    -> {lens: pp, "seg": {lens: {segment: pp}}} or None."""
     groups = {}
     for w in old_ws:
-        groups.setdefault(period_of(w), []).append(w)
+        groups.setdefault(period_of(switches, w["t0"]), []).append(w)
     keys = sorted(k for k in groups if k is not None)
     if len(keys) < 2:
         return None
     a = [w for k in keys[0::2] for w in groups[k]]
     b = [w for k in keys[1::2] for w in groups[k]]
-    prs = pair(a, b, match_mm)
-    out = {}
+    prs = [(x, y, d, period_of(switches, x["t0"])) for x, y, d in pair(a, b, match_mm)]
+    half = lambda ci: None if ci is None else round(max(abs(ci[1]), abs(ci[2])), 2)  # noqa: E731
+    out = {"seg": {}}
     for lens in "LR":
-        ci = bootstrap_ci([x[lens] - y[lens] for x, y, _ in prs])
-        out[lens] = None if ci is None else round(max(abs(ci[1]), abs(ci[2])), 2)
+        out[lens] = half(period_ci([x[lens] - y[lens] for x, y, _, _ in prs], [p[3] for p in prs]))
+        out["seg"][lens] = {k: half(period_ci(d, b)) for k, (d, b) in _seg_diffs(prs, lens).items()}
     return out
 
 
@@ -165,38 +218,39 @@ def analyse(rep, switches, settle_s=0.5, match_mm=25.0, floor_pp=1.0):
             skipped += 1
             continue
         tagged[s].append(w)
-    prs = pair(tagged["new"], tagged["old"], match_mm)
+    # each pair's block is the switch period of its NEW window: a period's windows move together
+    prs = [(n, o, d, period_of(switches, n["t0"])) for n, o, d in pair(tagged["new"], tagged["old"], match_mm)]
     noise = old_old_noise(tagged["old"], switches, match_mm)
     res = {"switches": [[t, s] for t, s in switches], "settle_s": settle_s, "match_mm": match_mm,
            "windows": {"old": len(tagged["old"]), "new": len(tagged["new"]), "near_a_switch": skipped},
-           "pairs": len(prs), "noise_pp": noise, "lens": {}, "by_segment": {}}
+           "pairs": len(prs), "periods": len({p[3] for p in prs}), "noise_pp": noise, "lens": {},
+           "by_segment": {}}
+    blocks = [p[3] for p in prs]
     for lens in "LR":
-        d = [n[lens] - o[lens] for n, o, _ in prs]
+        d = [n[lens] - o[lens] for n, o, _, _ in prs]
         floor = max(floor_pp, (noise or {}).get(lens) or 0.0)
-        ci = bootstrap_ci(d)
+        ci = period_ci(d, blocks)
         res["lens"][lens] = {
-            "old_median": _median([o[lens] for _, o, _ in prs]), "new_median": _median([n[lens] for n, _, _ in prs]),
+            "old_median": _median([o[lens] for _, o, _, _ in prs]),
+            "new_median": _median([n[lens] for n, _, _, _ in prs]),
             "mean_diff_pp": None if ci is None else round(ci[0], 2),
             "ci95_pp": None if ci is None else [round(ci[1], 2), round(ci[2], 2)],
             "floor_pp": round(floor, 2), "verdict": verdict(ci, floor)}
-        segs = {}
-        for n, o, _ in prs:
-            sn, so = n.get("seg_" + lens) or {}, o.get("seg_" + lens) or {}
-            for k in sn:
-                if k in so:
-                    segs.setdefault(k, []).append(sn[k] - so[k])
+        seg_noise = ((noise or {}).get("seg") or {}).get(lens) or {}
         res["by_segment"][lens] = []
-        for k, dd in segs.items():
-            ci = bootstrap_ci(dd)
+        for k, (dd, bb) in _seg_diffs(prs, lens).items():
+            ci = period_ci(dd, bb)
+            sfloor = max(floor_pp, seg_noise.get(k) or 0.0)
             res["by_segment"][lens].append({"segment": k, "pairs": len(dd),
                                             "mean_diff_pp": None if ci is None else round(ci[0], 2),
                                             "ci95_pp": None if ci is None else [round(ci[1], 2), round(ci[2], 2)],
-                                            "verdict": verdict(ci, floor)})
+                                            "floor_pp": round(sfloor, 2), "verdict": verdict(ci, sfloor)})
     res["pair_points"] = [{"x_mm": n["camera_mm"][0], "L": round(n["L"] - o["L"], 2), "R": round(n["R"] - o["R"], 2),
-                           "dist_mm": round(dd, 1)} for n, o, dd in prs]
+                           "dist_mm": round(dd, 1)} for n, o, dd, _ in prs]
     vs = [res["lens"][l]["verdict"] for l in "LR"]
     res["verdict"] = ("worse" if "worse" in vs else "better" if all(v == "better" for v in vs)
-                      else "no change" if all(v == "no change" for v in vs) else "not sure")
+                      else "no change" if all(v == "no change" for v in vs)
+                      else "too few pairs" if "too few pairs" in vs else "not sure")
     return res
 
 
@@ -215,7 +269,7 @@ def find_switches(run, rep, states_arg=None):
     p = os.path.join(run, "state_log.json")
     if os.path.isfile(p):
         with open(p) as f:
-            return sorted((float(t), s) for t, s in json.load(f)["switches"]), "state_log.json"
+            return state_log_switches(json.load(f), rep)
     rj = os.path.join(run, "report.json")
     video = None
     if os.path.isfile(rj):
@@ -235,6 +289,32 @@ def find_switches(run, rep, states_arg=None):
     return None, "no old / new timeline: pass --states, or a state_log.json in the run"
 
 
+def state_log_switches(log, rep):
+    """A state_log.json -> (switches in the analysed recording's seconds, source), or (None, why).
+    The file must say which clock its times are on; the start gate's wait is taken off."""
+    fps = float(rep.get("fps") or 30.0)
+    clk = rep.get("clock") or {}
+    first = int((rep.get("start_gate") or {}).get("first_frame") or clk.get("analysed_from_frame") or 0)
+    kind = log.get("clock")
+    if kind == "analysed":
+        off = 0.0
+    elif kind == "recording":
+        off = first / fps
+    elif kind == "epoch":
+        if clk.get("first_frame_epoch_s") is None:
+            return None, ("state_log.json is on the epoch clock, but the run did not record when its first "
+                          "frame arrived (only live runs do): give --states instead")
+        off = float(clk["first_frame_epoch_s"]) + first / fps
+    else:
+        return None, ('state_log.json does not say which clock its times are on: add "clock": '
+                      '"analysed", "recording" or "epoch" (see paired.py)')
+    sw = sorted((float(t) - off, str(s).lower()) for t, s in log.get("switches") or [])
+    bad = sorted({s for _, s in sw} - {"old", "new"})
+    if bad:
+        return None, f"state_log.json: unknown state(s) {', '.join(bad)} (old or new)"
+    return sw, f"state_log.json ({kind} clock)"
+
+
 def write_html(res, path, title):
     e = html.escape
     cls = {"better": "ok", "worse": "bad"}
@@ -252,6 +332,7 @@ def write_html(res, path, title):
             md = "--" if s["mean_diff_pp"] is None else f"{s['mean_diff_pp']:+.2f}"
             seg_rows += (f"<tr><td>{lens}</td><td>{e(s['segment'])}</td><td class=num>{s['pairs']}</td>"
                          f"<td class=num>{md}</td><td class=num>{ci}</td>"
+                         f"<td class=num>&plusmn;{s.get('floor_pp', 0):.2f}</td>"
                          f"<td class='{cls.get(s['verdict'], '')}'>{e(s['verdict'])}</td></tr>")
     # a small SVG: each pair's difference against where the camera was
     pts = res["pair_points"]
@@ -286,25 +367,35 @@ def write_html(res, path, title):
         ".num{text-align:right;font-variant-numeric:tabular-nums}.ok{color:#0a8f1f;font-weight:600}.bad{color:#c62828;"
         "font-weight:600}.big{font-size:22px;font-weight:700}.note{color:#666}</style></head><body>"
         f"<h1>{e(title)}</h1><p class=big>{e(res['verdict'].upper())}</p>"
-        f"<p>{res['pairs']} pairs of windows at the same place (within {res['match_mm']:.0f} mm); "
+        f"<p>{res['pairs']} pairs of windows at the same place (within {res['match_mm']:.0f} mm), from "
+        f"{res.get('periods', 0)} new periods; "
         f"{w['old']} old and {w['new']} new windows read, {w['near_a_switch']} left out within "
         f"{res['settle_s']} s of a switch or spanning one. Timeline from {e(res.get('switches_from', ''))}.</p>"
         "<table><tr><th>lens</th><th class=num>old (median %)</th><th class=num>new (median %)</th>"
         "<th class=num>new - old (pp)</th><th class=num>95 % interval</th><th class=num>noise floor</th>"
         f"<th>verdict</th></tr>{rows}</table>{svg}"
         "<h2>Per grey step and colour</h2><table><tr><th>lens</th><th>segment</th><th class=num>pairs</th>"
-        f"<th class=num>new - old (pp)</th><th class=num>95 % interval</th><th>verdict</th></tr>{seg_rows}</table>"
-        "<p class=note>Negative = the new correction leaks less. The noise floor is the larger of --floor-pp and "
-        "what old-against-old pairs from different old periods move by. Built by tools/weave_qa/paired.py.</p>"
+        f"<th class=num>new - old (pp)</th><th class=num>95 % interval</th><th class=num>noise floor</th>"
+        f"<th>verdict</th></tr>{seg_rows}</table>"
+        "<p class=note>Negative = the new correction leaks less. Intervals are taken over switch periods (each "
+        "period's pairs averaged first). The noise "
+        "floor is the larger of --floor-pp and what old-against-old pairs from different old periods move by (per "
+        "grey step and colour for its own row). Built by tools/weave_qa/paired.py.</p>"
         "</body></html>")
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
     return path
 
 
+def run_of_report(report_path):
+    """The run folder a sweep_report.json belongs to: its folder, or the one above a sweep/ or live/."""
+    d = os.path.dirname(os.path.abspath(report_path))
+    return os.path.dirname(d) if os.path.basename(d) in ("sweep", "live") else d
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("run", help="the run folder (with sweep_report.json, or live/ under it)")
+    ap.add_argument("run", help="the run folder (with sweep_report.json, or live/ under it), or the report")
     ap.add_argument("--states", help="'0:old,5:new,...' seconds from the analysed recording's start")
     ap.add_argument("--settle-s", type=float, default=0.5)
     ap.add_argument("--match-mm", type=float, default=25.0)
@@ -312,21 +403,26 @@ def main(argv=None):
     a = ap.parse_args(argv)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import export
-    p = export.find_report(a.run)
+    try:
+        p = export.find_report(a.run)
+    except export.Ambiguous as e:
+        print(e, file=sys.stderr)
+        return 2
     if p is None:
         print(f"no sweep_report.json under {a.run}", file=sys.stderr)
         return 2
     with open(p) as f:
         rep = json.load(f)
-    sw, src = find_switches(a.run, rep, a.states)
+    run = a.run if os.path.isdir(a.run) else run_of_report(p)
+    sw, src = find_switches(run, rep, a.states)
     if sw is None:
         print(src, file=sys.stderr)
         return 2
     res = analyse(rep, sw, a.settle_s, a.match_mm, a.floor_pp)
     res["switches_from"] = src
-    with open(os.path.join(a.run, "paired.json"), "w") as f:
+    with open(os.path.join(run, "paired.json"), "w") as f:
         json.dump(res, f, indent=2)
-    page = write_html(res, os.path.join(a.run, "paired.html"), f"Old against new correction: {os.path.basename(os.path.normpath(a.run))}")
+    page = write_html(res, os.path.join(run, "paired.html"), f"Old against new correction: {os.path.basename(os.path.normpath(run))}")
     for l, v in res["lens"].items():
         ci = "--" if v["ci95_pp"] is None else "%+.2f..%+.2f" % tuple(v["ci95_pp"])
         md = "--" if v["mean_diff_pp"] is None else f"{v['mean_diff_pp']:+.2f}"

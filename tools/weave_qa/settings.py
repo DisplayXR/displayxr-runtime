@@ -7,6 +7,8 @@
                 --save-settings desk          (runs, and remembers these flags as "desk")
     weave_qa.py --settings desk               (the same run; any flag typed now still wins)
     weave_qa.py --settings desk --repeat 5
+    weave_qa.py --settings desk --sweep 4     (a typed mode replaces the saved one: this sweeps)
+    weave_qa.py --settings desk --unset guide (leave a saved flag out of this run, e.g. an on/off one)
     python settings.py list | show NAME | delete NAME
 
 Only the flags that differ from weave_qa.py's defaults are saved, and never the ones that are
@@ -24,8 +26,11 @@ DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "D
 
 # Flags about ONE run, or about settings themselves: never saved.
 PER_RUN = {"out", "note", "replay", "save_baseline", "baseline", "check", "calibrate", "settings",
-           "save_settings", "sim", "sim_switch", "no_report"}
+           "save_settings", "unset", "sim", "sim_switch", "no_report"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# What kind of run it is: one typed on the command line replaces every saved one, so a saved
+# --live cannot quietly win over a typed --sweep.
+MODES = {"live", "sweep", "positions"}
 
 
 def path_of(name, directory=DIR):
@@ -90,7 +95,8 @@ def apply(parser, argv, directory=DIR, log=print):
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--settings")
     pre.add_argument("--save-settings")
-    known, _ = pre.parse_known_args(argv)
+    pre.add_argument("--unset", action="append", default=[])
+    known, rest = pre.parse_known_args(argv)
     defaults = {a.dest: a.default for a in parser._actions if a.dest != "help"}
     if known.settings:
         saved = load(known.settings, directory)
@@ -99,8 +105,16 @@ def apply(parser, argv, directory=DIR, log=print):
             log(f"settings {known.settings!r}: ignored {', '.join(unknown)} (no such flag any more)")
         use = {k: (tuple(v) if isinstance(defaults.get(k), tuple) and isinstance(v, list) else v)
                for k, v in saved.items() if k in defaults}
+        dropped = []
+        typed_modes = typed(parser, rest) & MODES
+        if typed_modes:
+            dropped += [k for k in sorted(use) if k in MODES and k not in typed_modes]
+        dropped += [k for k in (u.lstrip("-").replace("-", "_") for u in known.unset) if k in use]
+        for k in dropped:
+            del use[k]
         parser.set_defaults(**use)
-        log(f"settings {known.settings!r}: {as_flags(use) or '(nothing saved)'}")
+        log(f"settings {known.settings!r}: {as_flags(use) or '(nothing saved)'}"
+            + (f" (left out: {', '.join(sorted(set(dropped)))})" if dropped else ""))
     a = parser.parse_args(argv)
     if known.save_settings:
         p = save(known.save_settings, to_save(a, defaults), directory)
@@ -108,9 +122,23 @@ def apply(parser, argv, directory=DIR, log=print):
     return a
 
 
+def typed(parser, argv):
+    """The dests of the options actually typed in argv."""
+    by_opt = {o: act.dest for act in parser._actions for o in act.option_strings}
+    out = set()
+    for tok in argv:
+        opt = tok.split("=", 1)[0]
+        if opt in by_opt:
+            out.add(by_opt[opt])
+    return out
+
+
 def add_args(ap):
     ap.add_argument("--settings", metavar="NAME", help="start from the flags saved as NAME (typed flags still win)")
     ap.add_argument("--save-settings", metavar="NAME", help="remember this run's flags (not the per-run ones) as NAME")
+    ap.add_argument("--unset", metavar="FLAG", action="append", default=[],
+                    help="leave this saved flag out of this run (repeatable), e.g. --unset no-preflight "
+                         "(or --unset=--no-preflight)")
 
 
 def main(argv=None):

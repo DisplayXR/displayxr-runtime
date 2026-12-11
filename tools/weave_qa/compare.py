@@ -13,7 +13,11 @@ run since the pre-flight change), so the page shows which builds are being compa
     python compare.py RUN_A RUN_B [--out DIR] [--limit 15]
 
 RUN_A is the reference ("before"), RUN_B the one judged. Writes compare_<A>_vs_<B>.html / .json
-into --out (default: RUN_B). Exit code 1 when any measure got worse.
+into --out (default: RUN_B).
+
+Exit codes, so `git bisect run` can drive it: 0 no regression, 1 a measure got worse,
+125 could not compare (a run missing or unreadable, or no measure read on both sides): bisect
+skips that commit instead of calling it bad.
 """
 import argparse
 import json
@@ -47,31 +51,31 @@ def side(path, limit):
     return c
 
 
+EXIT_OK, EXIT_WORSE, EXIT_CANNOT = 0, 1, 125   # 125: `git bisect run` skips the commit
+
+
+class CannotCompare(Exception):
+    pass
+
+
 def compare_runs(a_path, b_path, limit=15.0, out=None):
-    a, b = side(a_path, limit), side(b_path, limit)
+    for p in (a_path, b_path):
+        if not os.path.exists(p):
+            raise CannotCompare(f"{p}: no such run")
+    try:
+        a, b = side(a_path, limit), side(b_path, limit)
+    except (OSError, ValueError, KeyError) as e:
+        raise CannotCompare(f"could not read the runs: {e}") from e
     res = baseline.compare(a, b)
     res["baseline"] = f"{a['name']}_vs_{b['name']}"
-    page = baseline.write(out or b_path, res, a, b)
-    # baseline.write names its files baseline_<name>.*; a run-to-run comparison is compare_*
-    final = page.replace(f"baseline_{res['baseline']}", f"compare_{res['baseline']}")
-    for ext in (".html", ".json"):
-        src = os.path.splitext(page)[0] + ext
-        dst = os.path.splitext(final)[0] + ext
-        if os.path.exists(dst):
-            os.remove(dst)
-        os.replace(src, dst)
-    with open(final, encoding="utf-8") as f:
-        html_text = f.read()
-    import html as _h
-    html_text = (html_text.replace(f'Weave QA against baseline "{_h.escape(res["baseline"])}"',
-                                   f"Weave QA: {a['name']} (before) against {b['name']} (after)")
-                 .replace(f"Weave QA vs baseline {res['baseline']}", f"Weave QA {a['name']} vs {b['name']}")
-                 .replace(">baseline (", ">before: " + a["name"] + " (")
-                 .replace(">now (", ">after: " + b["name"] + " (", 1)
-                 .replace("<th>now</th>", "<th>after: " + _h.escape(b["name"]) + "</th>", 1))
-    with open(final, "w", encoding="utf-8") as f:
-        f.write(html_text)
-    return res, final
+    if res["measures"] and all(m["verdict"] == "no reading" for m in res["measures"]):
+        res["verdict"] = "COULD NOT COMPARE"
+        res["notes"] = ["no measure was read on both sides"] + list(res.get("notes") or [])
+    page = baseline.write(out or b_path, res, a, b, labels={
+        "stem": f"compare_{res['baseline']}", "title": f"Weave QA {a['name']} vs {b['name']}",
+        "h1": f"Weave QA: {a['name']} (before) against {b['name']} (after)",
+        "before": f"before: {a['name']}", "after": f"after: {b['name']}"})
+    return res, page
 
 
 def main(argv=None):
@@ -81,7 +85,11 @@ def main(argv=None):
     ap.add_argument("--out", help="where to write (default: B)")
     ap.add_argument("--limit", type=float, default=15.0, help="crosstalk limit, %% (the share-of-time measures)")
     x = ap.parse_args(argv)
-    res, page = compare_runs(x.a, x.b, x.limit, x.out)
+    try:
+        res, page = compare_runs(x.a, x.b, x.limit, x.out)
+    except CannotCompare as e:
+        print(f"COULD NOT COMPARE: {e}", file=sys.stderr)
+        return EXIT_CANNOT
     for m in res["measures"]:
         d = m.get("delta")
         ds = "--" if d is None else (f"{d * 100:+.0f} %" if m["unit"] == "frac" else f"{d:+.1f} pp")
@@ -89,7 +97,9 @@ def main(argv=None):
     for n in res["notes"]:
         print("  note:", n)
     print(f"{res['verdict']}  ({page})")
-    return 1 if res["verdict"] == "WORSE" else 0
+    if res["verdict"] == "COULD NOT COMPARE":
+        return EXIT_CANNOT
+    return EXIT_WORSE if res["verdict"] == "WORSE" else EXIT_OK
 
 
 if __name__ == "__main__":

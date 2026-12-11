@@ -366,7 +366,10 @@ python tools/weave_qa/paired.py RUN [--states "0:old,5:new,10:old"] [--settle-s 
 For one run with the correction toggled old / new while it records (the hot key). Each new
 window is paired with the old window nearest to it in camera position, the windows within
 `--settle-s` of a switch are left out, and the per-pair difference (new - old, per lens and per
-grey step and colour) gets a 95 % bootstrap interval. A noise floor (the larger of
+grey step and colour) gets a 95 % interval taken over switch periods, not single pairs
+(neighbouring windows overlap and drift together; at least 10 pairs from 2 periods). The
+`state_log.json` must say which clock its times are on (`"clock": "analysed" | "recording" |
+"epoch"`). A noise floor (the larger of
 `--floor-pp` and what old-against-old pairs from different old periods move by) separates
 "no change" from a real one: better / worse / no change / not sure. The timeline comes from
 `--states`, a `state_log.json` in the run, or a simulated run's truth. Writes `paired.html` /

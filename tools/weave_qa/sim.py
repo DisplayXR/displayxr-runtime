@@ -78,7 +78,7 @@ SCENARIOS = {
     "still": {"about": "the camera held at one place (for fixed-position runs)",
               "path": {"kind": "still", "at": [0.0, 40.0, 550.0]}, "seconds": 12.0,
               "expect": {"passed": True, "worst_max": 8.0}},
-    # Item 7 (12-09): an old / new correction toggled every 5 s (the hot key David's build will have).
+    # Old / new: a correction toggled every 5 s, as a hot key in the build under test would.
     # "correction" = [period_s, scale]: the leak is multiplied by scale while the NEW correction is on.
     "correction-half": {"about": "a new correction that halves the leak, toggled old / new every 5 s",
                         "base_pct": 8.0, "correction": [5.0, 0.5],

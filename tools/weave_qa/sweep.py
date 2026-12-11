@@ -594,7 +594,9 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
 
 def window_segments(sel, lens):
     """One window, one lens -> {segment: crosstalk %}, each the mean of the A and B frames' medians
-    (as the lens's own number is), from segments whose self-check holds. Missing = not readable."""
+    (as the lens's own number is), from segments whose self-check holds. Frames a filter rejected
+    (blur, or emptied by the reflection mask) and segments the mask left out are not used, as for
+    the lens's own number. Missing = not readable."""
     out = {}
     names = []
     for r in sel:
@@ -605,6 +607,7 @@ def window_segments(sel, lens):
         ab = []
         for p in "AB":
             v = [r["seg"][k]["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r.get("seg")
+                 and not r.get("filtered") and k not in (r.get("masked_segments") or ())
                  and k in r["seg"] and r["seg"][k]["xt"] is not None and r["seg"][k]["check"] is not None
                  and CHECK_LO <= r["seg"][k]["check"] <= CHECK_HI]
             ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)

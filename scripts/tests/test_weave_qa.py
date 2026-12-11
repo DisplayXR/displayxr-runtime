@@ -2255,6 +2255,22 @@ class Export(unittest.TestCase):
             self.assertEqual(export.main([os.path.join(d, "nothing")]), 2)
 
 
+class ExportSeries(unittest.TestCase):
+    def test_a_series_is_not_read_as_its_first_run(self):
+        import json
+        import export
+        with tempfile.TemporaryDirectory() as d:
+            for k in ("run_001", "run_002"):
+                os.makedirs(os.path.join(d, k))
+                with open(os.path.join(d, k, "sweep_report.json"), "w") as f:
+                    json.dump({"windows": [_win(0.0, 0, 4.0, 5.0)]}, f)
+            with self.assertRaises(export.Ambiguous):
+                export.find_report(d)
+            self.assertEqual(export.main([d]), 0)                      # export writes every run's CSVs
+            for k in ("run_001", "run_002"):
+                self.assertTrue(os.path.isfile(os.path.join(d, k, "sweep_windows.csv")))
+
+
 class Settings(unittest.TestCase):
     """settings.py (item 22): saved flags are defaults, typed flags win, per-run flags never saved."""
 
@@ -2283,6 +2299,27 @@ class Settings(unittest.TestCase):
             a = settings.apply(self.parser(), ["--settings", "desk", "--sweep", "8"], d, log.append)
             self.assertEqual(a.sweep, 8.0)                             # typed wins
             self.assertIn("--guide --sweep 4.0", log[1])
+
+    def test_a_typed_mode_replaces_the_saved_one(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            ap = self.parser()
+            ap.add_argument("--live", type=float, default=0)
+            settings.save("desk", {"live": 60.0, "guide": True}, d)
+            log = []
+            a = settings.apply(ap, ["--settings", "desk", "--sweep", "4"], d, log.append)
+            self.assertEqual((a.live, a.sweep, a.guide), (0, 4.0, True))
+            self.assertTrue(any("left out: live" in m for m in log))
+
+    def test_unset_drops_a_saved_on_off_flag(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            settings.save("desk", {"guide": True, "sweep": 4.0}, d)
+            a = settings.apply(self.parser(), ["--settings", "desk", "--unset", "guide"], d, lambda m: None)
+            self.assertEqual((a.guide, a.sweep), (False, 4.0))
+            a = settings.apply(self.parser(), ["--settings", "desk", "--unset=--guide", "--save-settings", "d2"],
+                               d, lambda m: None)
+            self.assertEqual(settings.load("d2", d), {"sweep": 4.0})
 
     def test_unknown_saved_flag_is_ignored_with_a_note(self):
         import settings
@@ -2374,13 +2411,59 @@ class Paired(unittest.TestCase):
             with open(os.path.join(d, "sweep_report.json"), "w") as f:
                 json.dump(self.rep(0.5), f)
             with open(os.path.join(d, "state_log.json"), "w") as f:
-                json.dump({"switches": self.sw()}, f)
+                json.dump({"clock": "analysed", "switches": self.sw()}, f)
             self.assertEqual(paired.main([d]), 0)
             self.assertTrue(os.path.isfile(os.path.join(d, "paired.html")))
             with open(os.path.join(d, "paired.json")) as f:
-                self.assertEqual(json.load(f)["switches_from"], "state_log.json")
+                self.assertEqual(json.load(f)["switches_from"], "state_log.json (analysed clock)")
+            self.assertEqual(paired.main([os.path.join(d, "sweep_report.json")]), 0)   # the report itself
+            with open(os.path.join(d, "state_log.json"), "w") as f:
+                json.dump({"switches": self.sw()}, f)                 # no clock: refused
+            self.assertEqual(paired.main([d]), 2)
             os.remove(os.path.join(d, "state_log.json"))
             self.assertEqual(paired.main([d]), 2)                     # no timeline
+
+    def test_state_log_clocks(self):
+        import paired
+        log = {"switches": [[1.0, "old"], [6.0, "NEW"]]}
+        rep = {"fps": 30.0, "start_gate": {"first_frame": 60}}        # the gate waited 2 s
+        self.assertEqual(paired.state_log_switches(dict(log, clock="analysed"), rep)[0], [(1.0, "old"), (6.0, "new")])
+        self.assertEqual(paired.state_log_switches(dict(log, clock="recording"), rep)[0], [(-1.0, "old"), (4.0, "new")])
+        ep = {"clock": "epoch", "switches": [[1000.5, "old"], [1005.5, "new"]]}
+        self.assertIsNone(paired.state_log_switches(ep, rep)[0])      # the run has no epoch record
+        rep["clock"] = {"first_frame_epoch_s": 998.0}
+        self.assertEqual(paired.state_log_switches(ep, rep)[0], [(0.5, "old"), (5.5, "new")])
+        self.assertIsNone(paired.state_log_switches({"clock": "analysed", "switches": [[0, "on"]]}, rep)[0])
+
+    def test_interval_needs_ten_pairs_from_two_periods(self):
+        import paired
+        self.assertIsNone(paired.period_ci([1.0] * 9))
+        self.assertIsNone(paired.period_ci([1.0] * 20, [0] * 20))      # one period
+        self.assertIsNotNone(paired.period_ci([1.0, 1.2] * 10, [0, 1] * 10))
+
+    def test_too_few_pairs_is_said_overall(self):
+        import paired
+        res = paired.analyse(self.rep(0.5), self.sw(), match_mm=-1.0)
+        self.assertEqual(res["verdict"], "too few pairs")
+
+    def test_interval_holds_zero_under_drift(self):
+        """A no-effect run with slow drift shared by neighbouring, half-overlapping windows: the
+        interval must hold 0 about 95 % of the time (single-pair resampling: ~65 %)."""
+        import math
+        import random
+        import paired
+        sw = [(float(t), "new" if (t // 5) % 2 else "old") for t in range(0, 60, 5)]
+        held, runs = 0, 60
+        for seed in range(runs):
+            rnd = random.Random(seed)
+            ws, t, d, a = [], 0.0, 0.0, math.exp(-0.25 / 3.0)
+            while t + 0.5 <= 60:
+                d = a * d + math.sqrt(1 - a * a) * rnd.gauss(0, 0.8)
+                ws.append(_win(t, 150 * math.sin(2 * math.pi * t / 8.0), 8 + d + rnd.gauss(0, 0.4), 9.0))
+                t += 0.25
+            lo, hi = paired.analyse({"windows": ws}, sw, floor_pp=0.0)["lens"]["L"]["ci95_pp"]
+            held += lo <= 0 <= hi
+        self.assertGreaterEqual(held / runs, 0.88)
 
 
 try:
@@ -2388,6 +2471,20 @@ try:
     HAVE_NP = True
 except ImportError:
     HAVE_NP = False
+
+
+@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+class SegmentFilters(unittest.TestCase):
+    def test_rejected_frames_and_masked_segments_stay_out(self):
+        import sweep
+        def rec(p, g8, g48, **kw):
+            return {"lens": "L", "pattern": p, "seg": {"grey8": {"xt": g8, "check": 1.0},
+                                                       "grey48": {"xt": g48, "check": 1.0}}, **kw}
+        sel = [rec("A", 4.0, 4.0), rec("B", 4.0, 4.0),
+               rec("A", 90.0, 90.0, xt=None, filtered="blur"),        # rejected for blur: not used
+               rec("B", 4.0, 90.0, masked_segments=["grey48"])]       # grey48 masked: only grey8 used
+        got = sweep.window_segments(sel, "L")
+        self.assertEqual(got, {"grey8": 4.0, "grey48": 4.0})
 
 
 @unittest.skipUnless(HAVE_NP, "baseline.py needs numpy")
@@ -2423,6 +2520,30 @@ class CompareRuns(unittest.TestCase):
             self.assertNotIn(">baseline (", html_text)
             self.assertIn("<th>after: sr3708</th>", html_text)
             self.assertEqual(compare.main([a, a, "--out", root]), 0)
+
+    def test_cannot_compare_is_not_worse(self):
+        import json
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "a", 4.0, 5.0, {})
+            self.assertEqual(compare.main([a, os.path.join(root, "missing")]), compare.EXIT_CANNOT)
+            empty = os.path.join(root, "empty")
+            os.makedirs(os.path.join(empty, "sweep"))
+            with open(os.path.join(empty, "sweep", "sweep_report.json"), "w") as f:
+                json.dump({"windows": [], "passed": False}, f)
+            self.assertEqual(compare.main([empty, empty, "--out", root]), compare.EXIT_CANNOT)
+
+    def test_names_are_escaped_and_out_dir_kept(self):
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "r&d 'x'", 4.0, 5.0, {})
+            b = self.run_dir(root, "d", 4.0, 5.0, {})
+            out = os.path.join(root, "baseline_x")
+            res, page = compare.compare_runs(a, b, out=out)
+            self.assertEqual(os.path.dirname(page), out)
+            text = read(page)
+            self.assertIn("r&amp;d &#x27;x&#x27;", text)
+            self.assertNotIn("r&d 'x'", text)
 
 
 if __name__ == "__main__":

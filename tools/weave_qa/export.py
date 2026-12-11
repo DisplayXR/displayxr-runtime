@@ -30,14 +30,28 @@ import sys
 FLAT_LO, FLAT_HI = 30.0, 200.0   # the same 2D / swapped rule as sweep.py and series.py
 
 
-def find_report(path):
-    """A run folder (or the report itself) -> the sweep_report.json path, or None."""
+class Ambiguous(ValueError):
+    """A folder holding several runs' reports (a --repeat series) where one run was needed."""
+
+
+def find_reports(path):
+    """A run folder, a --repeat series or a report -> every sweep_report.json in it (sorted)."""
     if os.path.isfile(path):
-        return path
-    for p in (os.path.join(path, "sweep_report.json"), *sorted(glob.glob(os.path.join(path, "*", "sweep_report.json")))):
-        if os.path.isfile(p):
-            return p
-    return None
+        return [path]
+    own = os.path.join(path, "sweep_report.json")
+    if os.path.isfile(own):
+        return [own]
+    return sorted(p for p in glob.glob(os.path.join(path, "*", "sweep_report.json")) if os.path.isfile(p))
+
+
+def find_report(path):
+    """A run folder (or the report itself) -> its sweep_report.json path, or None. A folder with
+    several runs' reports (a --repeat series) raises Ambiguous rather than quietly taking the first."""
+    ps = find_reports(path)
+    if len(ps) > 1:
+        raise Ambiguous(f"{path} holds {len(ps)} runs' reports ({', '.join(os.path.relpath(p, path) for p in ps)}): "
+                        "point at one run")
+    return ps[0] if ps else None
 
 
 def window_state(w, limit=15.0):
@@ -166,19 +180,25 @@ def main(argv=None):
     ap.add_argument("--z-band-mm", type=float, default=100.0)
     ap.add_argument("--limit", type=float, default=15.0, help="crosstalk limit for the ok / high state (%%)")
     a = ap.parse_args(argv)
-    p = find_report(a.run)
-    if p is None:
+    ps = find_reports(a.run)
+    if not ps:
         print(f"no sweep_report.json under {a.run}", file=sys.stderr)
         return 2
-    with open(p) as f:
-        rep = json.load(f)
-    paths = write_all(rep, a.out or os.path.dirname(p), a.x_band_mm, a.z_band_mm, a.limit)
-    for k, v in paths.items():
-        print(f"{k}: {v}")
-    sp = segment_spread(rep)
-    if sp["L"] is not None or sp["R"] is not None:
-        f = lambda v: "--" if v is None else f"{v:.1f} pp"  # noqa: E731
-        print(f"crosstalk spread across grey steps: L {f(sp['L'])} R {f(sp['R'])}")
+    if len(ps) > 1 and a.out:
+        print("--out with a series would overwrite one run's CSVs with the next: leave it out", file=sys.stderr)
+        return 2
+    for p in ps:                                    # a --repeat series: every run, each beside its report
+        with open(p) as f:
+            rep = json.load(f)
+        if len(ps) > 1:
+            print(f"{os.path.relpath(p, a.run)}:")
+        paths = write_all(rep, a.out or os.path.dirname(p), a.x_band_mm, a.z_band_mm, a.limit)
+        for k, v in paths.items():
+            print(f"{k}: {v}")
+        sp = segment_spread(rep)
+        if sp["L"] is not None or sp["R"] is not None:
+            f = lambda v: "--" if v is None else f"{v:.1f} pp"  # noqa: E731
+            print(f"crosstalk spread across grey steps: L {f(sp['L'])} R {f(sp['R'])}")
     return 0
 
 

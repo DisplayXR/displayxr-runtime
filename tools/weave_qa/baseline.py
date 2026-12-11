@@ -195,9 +195,14 @@ def _fmt(v, unit, signed=False):
     return (f"{v:+.1f} pp" if signed else f"{v:.1f} %") if unit == "%" else f"{v:.0f}"
 
 
-def write(out_dir, res, base, new):
+def write(out_dir, res, base, new, labels=None):
+    """The comparison as <stem>.html / .json. labels (compare.py) renames the page for two runs:
+    stem, title, h1, before, after; by default it reads as "against baseline <name>"."""
+    lab = {"stem": f"baseline_{res['baseline']}", "title": f"Weave QA vs baseline {res['baseline']}",
+           "h1": f'Weave QA against baseline "{res["baseline"]}"', "before": "baseline", "after": "now"}
+    lab.update(labels or {})
     os.makedirs(out_dir, exist_ok=True)
-    stem = f"baseline_{res['baseline']}"
+    stem = lab["stem"]
     with open(os.path.join(out_dir, stem + ".json"), "w") as f:
         json.dump({"comparison": res, "baseline_versions": base.get("versions"), "new_versions": new.get("versions")},
                   f, indent=2)
@@ -216,15 +221,16 @@ def write(out_dir, res, base, new):
     notes = "".join(f"<li>{e(n)}</li>" for n in res["notes"])
     v_cls = "bad" if res["verdict"] == "WORSE" else "ok"
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
-            f'content="width=device-width,initial-scale=1"><title>Weave QA vs baseline {e(res["baseline"])}</title>'
-            f'<style>{series.CSS}</style></head><body><main><h1>Weave QA against baseline "{e(res["baseline"])}"</h1>'
+            f'content="width=device-width,initial-scale=1"><title>{e(lab["title"])}</title>'
+            f'<style>{series.CSS}</style></head><body><main><h1>{e(lab["h1"])}</h1>'
             f'<div class="card"><div class="big {v_cls}">{e(res["verdict"])}</div>'
             + (f'<p>Worse: {e(", ".join(res["worse"]))}.</p>' if res["worse"] else "")
             + (f'<ul class="note">{notes}</ul>' if notes else "")
-            + f'</div><table><tr><th>measure</th><th class=num>baseline ({base.get("n", 1)} run(s))</th>'
-            f'<th class=num>now ({new.get("n", 1)} run(s))</th><th class=num>change</th><th class=num>tolerance</th>'
+            + f'</div><table><tr><th>measure</th><th class=num>{e(lab["before"])} ({base.get("n", 1)} run(s))</th>'
+            f'<th class=num>{e(lab["after"])} ({new.get("n", 1)} run(s))</th><th class=num>change</th><th class=num>tolerance</th>'
             f'<th>verdict</th></tr>{rows}</table>'
-            f'<h2>What made each</h2><table><tr><th></th><th>baseline ({e(str(base.get("saved")))})</th><th>now</th></tr>'
+            f'<h2>What made each</h2><table><tr><th></th><th>{e(lab["before"])} ({e(str(base.get("saved")))})</th>'
+            f'<th>{e(lab["after"])}</th></tr>'
             f'{vrows}</table><p class="note">Values are the median over the runs on each side. The tolerance is the '
             f'larger of the repeatability rule (series.py) and the spread actually seen between runs on either side. '
             f'Built {e(res["created"])} by tools/weave_qa/baseline.py.</p></main></body></html>')
