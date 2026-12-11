@@ -211,7 +211,8 @@ def write(out_dir, res, base, new):
                  f'<td class=num>&plusmn;{tol}</td><td class="{cls}">{e(m["verdict"])}</td></tr>')
     vb, vn = base.get("versions") or {}, new.get("versions") or {}
     vrows = "".join(f"<tr><td>{e(k)}</td><td>{e(str(vb.get(k)))}</td><td>{e(str(vn.get(k)))}</td></tr>"
-                    for k in ("runtime", "leia_plugin", "sr_tracker", "machine"))
+                    for k in ("runtime", "leia_plugin", "sr_tracker", "machine", "panel_id", "note")
+                    if vb.get(k) is not None or vn.get(k) is not None or k in ("runtime", "leia_plugin", "sr_tracker"))
     notes = "".join(f"<li>{e(n)}</li>" for n in res["notes"])
     v_cls = "bad" if res["verdict"] == "WORSE" else "ok"
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '

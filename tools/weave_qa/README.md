@@ -321,6 +321,58 @@ another target, or with calibration on one side only gets a note. The exit code 
 measure got worse. `python tools/weave_qa/baseline.py save|compare|list` works on finished
 runs.
 
+## Compare any two runs (compare.py)
+
+```
+python tools/weave_qa/compare.py RUN_BEFORE RUN_AFTER [--out DIR]
+```
+
+The baseline comparison without saving a baseline first, for bisecting builds: the same
+measures, tolerances and notes, and each side's versions, panel and note from its own run
+record. Either side may be a `--repeat` series. Writes `compare_<A>_vs_<B>.html` / `.json`;
+the exit code is 1 when a measure got worse.
+
+## Raw numbers as CSV (export.py)
+
+Every sweep and live run now also writes, next to `sweep_report.json`:
+
+| File | One row per |
+|---|---|
+| `sweep_windows.csv` | half-second window: time, camera position (display mm), how far it moved, the window's state (ok / high / 2d / swapped / unread), crosstalk per lens, the white's frame-to-frame rms, and crosstalk per grey step and colour for each lens |
+| `sweep_positions.csv` | camera place: X in 50 mm bands by distance in 100 mm bands, median and 90th percentile per lens, windows (crosstalk windows only) |
+| `sweep_segments.csv` | grey step or colour: median and 90th percentile per lens over the run |
+
+The per-step numbers are also in the report as `by_segment`, so a correction tuned at one
+grey level that misses another shows up. `python tools/weave_qa/export.py RUN` rebuilds the
+CSVs for any recorded run.
+
+## Saved settings (settings.py)
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --ffmpeg C:\tools\ffmpeg.exe --panel-id p15-a --save-settings desk
+python tools/weave_qa/weave_qa.py --settings desk            # same flags; anything typed still wins
+python tools/weave_qa/settings.py list | show NAME | delete NAME
+```
+
+Only flags that differ from the defaults are kept, never the per-run ones (`--out`, `--note`,
+`--replay`, `--baseline`, ...). They live in `%LOCALAPPDATA%\DisplayXR\weave_qa\settings\`.
+
+## Old against new correction (paired.py)
+
+```
+python tools/weave_qa/paired.py RUN [--states "0:old,5:new,10:old"] [--settle-s 0.5] [--match-mm 25]
+```
+
+For one run with the correction toggled old / new while it records (the hot key). Each new
+window is paired with the old window nearest to it in camera position, the windows within
+`--settle-s` of a switch are left out, and the per-pair difference (new - old, per lens and per
+grey step and colour) gets a 95 % bootstrap interval. A noise floor (the larger of
+`--floor-pp` and what old-against-old pairs from different old periods move by) separates
+"no change" from a real one: better / worse / no change / not sure. The timeline comes from
+`--states`, a `state_log.json` in the run, or a simulated run's truth. Writes `paired.html` /
+`.json`. The simulator has `correction-half` (the leak halves while "new" is on) and
+`correction-none` (the null check) to try it without the hot key.
+
 ## More measurements (measure.py)
 
 Every run's report ends with five more findings, worked out from the same frames
