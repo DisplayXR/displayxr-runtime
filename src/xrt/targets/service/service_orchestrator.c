@@ -269,6 +269,11 @@ terminate_child(PROCESS_INFORMATION *pi, bool *running_flag)
  *
  */
 
+//! GetTickCount64 at the last controller launch (set before its watcher starts).
+static ULONGLONG s_workspace_spawn_tick = 0;
+//! A controller that exits with a failure code sooner than this failed to start.
+#define WORKSPACE_START_FAILURE_MS 10000
+
 static DWORD WINAPI
 workspace_watch_thread_body(LPVOID param)
 {
@@ -293,11 +298,36 @@ workspace_watch_thread_body(LPVOID param)
 	}
 
 	WaitForSingleObject(h, INFINITE);
+	DWORD exit_code = 0;
+	const bool have_code = GetExitCodeProcess(h, &exit_code) != 0;
 	CloseHandle(h);
+	const ULONGLONG lived_ms = GetTickCount64() - s_workspace_spawn_tick;
 
 	s_workspace_running = false;
 
 	OW("Workspace controller process exited");
+
+	/*
+	 * A controller that fails within seconds of its launch never showed a
+	 * window, so to the user the hotkey did nothing. Say so. The usual cause
+	 * is a controller whose runtime library is a different build from this
+	 * service (the client refuses the connection and the controller exits
+	 * with a failure code). A controller this service stopped itself exits
+	 * with code 0 and stays silent, as does one the user closed.
+	 */
+	if (have_code && exit_code != 0 && lived_ms < WORKSPACE_START_FAILURE_MS) {
+		const char *who = s_workspace_active.display_name[0] != '\0' ? s_workspace_active.display_name
+		                                                             : "The workspace controller";
+		OW("Workspace controller '%s' failed at start (exit code %lu after %llu ms)", who,
+		   (unsigned long)exit_code, (unsigned long long)lived_ms);
+		char body[256];
+		snprintf(body, sizeof(body),
+		         "%s closed as soon as it started (code %lu). If DisplayXR was updated recently, "
+		         "install the DisplayXR bundle again so all parts match. Details are in the logs "
+		         "in %%LOCALAPPDATA%%\\DisplayXR.",
+		         who, (unsigned long)exit_code);
+		service_tray_show_warning("DisplayXR could not open the workspace", body);
+	}
 
 	// #344: in Auto mode the hook is uninstalled while the controller is
 	// running (see spawn_workspace). Re-install it now so the next
@@ -314,6 +344,7 @@ workspace_watch_thread_body(LPVOID param)
 	// In Enable mode, restart the workspace controller
 	if (active_mode() == SERVICE_CHILD_ENABLE && s_workspace_available) {
 		if (launch_child(s_workspace_active.binary, "--service-managed", &s_workspace_pi)) {
+			s_workspace_spawn_tick = GetTickCount64();
 			s_workspace_running = true;
 			OW("Restarted workspace controller (Enable mode)");
 			// Recurse — start watching the new process
@@ -339,6 +370,7 @@ spawn_workspace(void)
 		return;
 	}
 
+	s_workspace_spawn_tick = GetTickCount64();
 	s_workspace_running = true;
 	OW("Launched workspace controller (PID %lu)", (unsigned long)s_workspace_pi.dwProcessId);
 
