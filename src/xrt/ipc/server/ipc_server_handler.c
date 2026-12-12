@@ -863,6 +863,37 @@ ipc_fixed_viewer_eyes(const struct xrt_vec3 *eye_relation, float nominal_z_m, st
 	out->eyes[1] = (struct xrt_eye_position){ipd * 0.5f, 0.0f, z};
 }
 
+/*!
+ * Look-ahead for a present-owner client's view locates, in nanoseconds, from
+ * DXR_WEAVE_LOCATE_HORIZON_US (0 or unset = none, today's behaviour).
+ *
+ * A present-owner weave session (XR_DXR_weave: the browser) runs no frame
+ * loop, so it has no predicted display time and locates its views at "now"
+ * (measured 2026-12-12: target minus now -0.2 ms at the median, against
+ * +33 ms for an app with a frame loop). The page then renders with eyes that
+ * are not predicted at all. This adds a route look-ahead to such a locate. A
+ * knob until a mirror sweep picks the value and its permanent home.
+ */
+static int64_t
+weave_locate_horizon_ns(void)
+{
+	static int64_t s_ns = -1;
+	if (s_ns < 0) {
+		const char *e = getenv("DXR_WEAVE_LOCATE_HORIZON_US");
+		long v = (e != NULL && e[0] != 0) ? atol(e) : 0;
+		if (v < 0 || v > 200000) {
+			v = 0;
+		}
+		s_ns = (int64_t)v * 1000;
+		if (v != 0) {
+			U_LOG_W("#206: present-owner view locates are predicted %ld us ahead of the time asked "
+			        "(DXR_WEAVE_LOCATE_HORIZON_US)",
+			        v);
+		}
+	}
+	return s_ns;
+}
+
 static bool
 ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
                           struct xrt_compositor *xc,
@@ -877,6 +908,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
                           struct xrt_pose *out_poses)
 {
 	struct ipc_server *s = ics->server;
+	if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER) {
+		at_timestamp_ns += weave_locate_horizon_ns();
+	}
 	// Log that we're being called (first call only)
 	static bool first_call = true;
 	if (first_call) {
