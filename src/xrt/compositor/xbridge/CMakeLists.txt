@@ -52,5 +52,5 @@ target_include_directories(comp_xbridge_share_tap PUBLIC ${CMAKE_CURRENT_SOURCE_
 if(WIN32 AND XRT_HAVE_D3D11)
 	target_sources(comp_xbridge_share_tap PRIVATE comp_xbridge_share_tap_win.cpp)
 	target_compile_definitions(comp_xbridge_share_tap PRIVATE COMP_XBRIDGE_SHARE_TAP_WIN)
-	target_link_libraries(comp_xbridge_share_tap PRIVATE aux_os d3d11 dxgi WIL::WIL)
+	target_link_libraries(comp_xbridge_share_tap PRIVATE aux_os comp_cursor_look d3d11 dxgi d3dcompiler user32 shcore WIL::WIL)
 endif()

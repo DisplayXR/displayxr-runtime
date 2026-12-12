@@ -14,9 +14,14 @@
 
 #include "util/u_logging.h"
 #include "util/u_share_link.h"
+#include "util/comp_cursor_look.h"
+#include "util/comp_texture_target_win32.h"
+#include "d3d_shared/comp_cursor_shaders.h"
 
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <shellscalingapi.h>
 
 #include <wil/com.h>
 
@@ -54,6 +59,20 @@ struct comp_xbridge_share_tap
 	bool warned_create;
 	bool warned_format;
 	uint64_t n_frames;
+
+	// The OS pointer in the shared copy, built on the first frame that shows it.
+	struct comp_cursor_look look;
+	uint64_t look_generation;
+	bool cursor_failed;
+	wil::com_ptr<ID3D11VertexShader> cursor_vs;
+	wil::com_ptr<ID3D11PixelShader> cursor_ps;
+	wil::com_ptr<ID3D11Buffer> cursor_cb;
+	wil::com_ptr<ID3D11SamplerState> cursor_sampler;
+	wil::com_ptr<ID3D11BlendState> cursor_blend;
+	wil::com_ptr<ID3D11RasterizerState> cursor_raster;
+	wil::com_ptr<ID3D11Texture2D> cursor_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> cursor_srv, cursor_srv_srgb;
+	wil::com_ptr<ID3D11RenderTargetView> slot_rtv[XRT_SHARE_LINK_RING_SLOTS];
 };
 
 //! The UNORM format of a family: slots hold the atlas's bytes untouched, the
@@ -80,6 +99,7 @@ static void
 ring_release(struct comp_xbridge_share_tap *t)
 {
 	for (uint32_t i = 0; i < XRT_SHARE_LINK_RING_SLOTS; i++) {
+		t->slot_rtv[i].reset();
 		t->slot[i].reset();
 		if (t->slot_handle[i] != nullptr) {
 			CloseHandle(t->slot_handle[i]);
@@ -179,6 +199,258 @@ ring_create(struct comp_xbridge_share_tap *t,
 	return true;
 }
 
+//! The pointer pass, once per tap; a device that cannot build it never draws one.
+static bool
+cursor_pipeline_ensure(struct comp_xbridge_share_tap *t)
+{
+	if (t->cursor_ps) {
+		return true;
+	}
+	if (t->cursor_failed || t->device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
+		t->cursor_failed = true;
+		return false;
+	}
+	t->cursor_failed = true; // cleared on success
+	wil::com_ptr<ID3DBlob> vsb, psb;
+	if (FAILED(D3DCompile(cursor_quad_vs_source, strlen(cursor_quad_vs_source), nullptr, nullptr, nullptr, "main",
+	                      "vs_5_0", 0, 0, vsb.put(), nullptr)) ||
+	    FAILED(D3DCompile(cursor_quad_ps_source, strlen(cursor_quad_ps_source), nullptr, nullptr, nullptr, "main",
+	                      "ps_5_0", 0, 0, psb.put(), nullptr)) ||
+	    FAILED(t->device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr,
+	                                         t->cursor_vs.put())) ||
+	    FAILED(t->device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr,
+	                                        t->cursor_ps.put()))) {
+		U_LOG_W("ADR-061 in-process share tap: the pointer pass will not build; shares carry no OS pointer");
+		t->cursor_ps.reset();
+		return false;
+	}
+	D3D11_BUFFER_DESC bd = {};
+	bd.ByteWidth = sizeof(CursorQuadConstants);
+	bd.Usage = D3D11_USAGE_DEFAULT;
+	bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	D3D11_SAMPLER_DESC sd = {};
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.MaxLOD = D3D11_FLOAT32_MAX;
+	// The default look is premultiplied (comp_cursor_look).
+	D3D11_BLEND_DESC bld = {};
+	bld.RenderTarget[0].BlendEnable = TRUE;
+	bld.RenderTarget[0].SrcBlend = bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+	bld.RenderTarget[0].DestBlend = bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+	bld.RenderTarget[0].BlendOp = bld.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	D3D11_RASTERIZER_DESC rd = {};
+	rd.FillMode = D3D11_FILL_SOLID;
+	rd.CullMode = D3D11_CULL_NONE;
+	rd.DepthClipEnable = TRUE;
+	if (FAILED(t->device->CreateBuffer(&bd, nullptr, t->cursor_cb.put())) ||
+	    FAILED(t->device->CreateSamplerState(&sd, t->cursor_sampler.put())) ||
+	    FAILED(t->device->CreateBlendState(&bld, t->cursor_blend.put())) ||
+	    FAILED(t->device->CreateRasterizerState(&rd, t->cursor_raster.put()))) {
+		t->cursor_ps.reset();
+		return false;
+	}
+	t->cursor_failed = false;
+	return true;
+}
+
+/*!
+ * Where the shown OS pointer sits in @p hwnd's client area, and that monitor's
+ * scale. Call under a per-monitor-v2 pin so every value is in physical pixels,
+ * whatever the host's awareness (docs/reference/dpi-awareness.md).
+ */
+static bool
+cursor_locate(struct comp_xbridge_share_tap *t, HWND hwnd, HCURSOR *cursor, POINT *pt, SIZE *client, float *scale)
+{
+	CURSORINFO ci = {};
+	ci.cbSize = sizeof(ci);
+	if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == nullptr ||
+	    (void *)ci.hCursor == t->look.os_blank) {
+		return false;
+	}
+	HWND under = WindowFromPoint(ci.ptScreenPos);
+	if (under == nullptr || GetAncestor(under, GA_ROOT) != GetAncestor(hwnd, GA_ROOT)) {
+		return false; // another window covers it
+	}
+	POINT org = {};
+	if (!comp_texture_target_client_origin_win32(hwnd, &org, client)) {
+		return false;
+	}
+	pt->x = ci.ptScreenPos.x - org.x;
+	pt->y = ci.ptScreenPos.y - org.y;
+	if (pt->x < 0 || pt->y < 0 || pt->x >= client->cx || pt->y >= client->cy) {
+		return false;
+	}
+	// The pointer's monitor, not the window's DPI: an unaware window reports 96 at
+	// any scale, and a window can span monitors.
+	UINT dpi_x = 0, dpi_y = 0;
+	const HMONITOR mon = MonitorFromPoint(ci.ptScreenPos, MONITOR_DEFAULTTONEAREST);
+	*scale =
+	    SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)) && dpi_y != 0 ? dpi_y / 96.0f : 1.0f;
+	*cursor = ci.hCursor;
+	return true;
+}
+
+/*!
+ * Draw the OS pointer into slot @p n at the screen plane, the same spot in both
+ * halves, while Windows shows it over @p hwnd's client area. A pointer the runtime
+ * draws itself (XR_DXR_cursor_depth) is already in the atlas, and the app hides the
+ * OS one meanwhile, so it is never drawn twice.
+ */
+static void
+cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
+{
+	HCURSOR cursor = nullptr;
+	POINT pt = {};
+	SIZE client = {};
+	float scale = 1.0f;
+	const comp_texture_target_pfn_set_thread_dpi_ctx set_ctx = comp_texture_target_dpi_setter();
+	const DPI_AWARENESS_CONTEXT prev =
+	    set_ctx != nullptr ? set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) : nullptr;
+	const bool shown = cursor_locate(t, hwnd, &cursor, &pt, &client, &scale);
+	if (prev != nullptr) {
+		set_ctx(prev);
+	}
+	if (!shown || !comp_cursor_look_update(&t->look, scale) || t->look.rgba == nullptr ||
+	    (void *)cursor == t->look.os_blank || !cursor_pipeline_ensure(t)) {
+		return;
+	}
+	if (!t->cursor_tex || t->look_generation != t->look.generation) {
+		t->cursor_srv.reset();
+		t->cursor_srv_srgb.reset();
+		t->cursor_tex.reset();
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = t->look.w;
+		td.Height = t->look.h;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init = {t->look.rgba, t->look.w * 4, 0};
+		D3D11_SHADER_RESOURCE_VIEW_DESC vd = {};
+		vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		vd.Texture2D.MipLevels = 1;
+		vd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		D3D11_SHADER_RESOURCE_VIEW_DESC vds = vd;
+		vds.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+		if (FAILED(t->device->CreateTexture2D(&td, &init, t->cursor_tex.put())) ||
+		    FAILED(t->device->CreateShaderResourceView(t->cursor_tex.get(), &vd, t->cursor_srv.put())) ||
+		    FAILED(t->device->CreateShaderResourceView(t->cursor_tex.get(), &vds, t->cursor_srv_srgb.put()))) {
+			t->cursor_tex.reset();
+			return;
+		}
+		t->look_generation = t->look.generation;
+	}
+	if (!t->slot_rtv[n] &&
+	    FAILED(t->device->CreateRenderTargetView(t->slot[n].get(), nullptr, t->slot_rtv[n].put()))) {
+		return;
+	}
+
+	// Tile-normalised corners (comp_cursor_shaders.h): the tile is the client area.
+	// Sized from the look's declared height, not its image: the fallback arrow is
+	// rasterised larger than it shows.
+	const float h_px = t->look.height_pt * scale;
+	const float w = h_px * t->look.aspect / (float)client.cx, h = h_px / (float)client.cy;
+	const float x0 = (float)pt.x / (float)client.cx - t->look.hot_u * w;
+	const float y0 = (float)pt.y / (float)client.cy - t->look.hot_v * h;
+	const float xy[4][2] = {{x0, y0}, {x0, y0 + h}, {x0 + w, y0}, {x0 + w, y0 + h}};
+	const float uv[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+	CursorQuadConstants q = {};
+	for (uint32_t k = 0; k < 4; k++) {
+		q.corners[k][0] = xy[k][0];
+		q.corners[k][1] = t->ring_flip_y ? 1.0f - xy[k][1] : xy[k][1];
+		q.corners[k][2] = uv[k][0];
+		q.corners[k][3] = uv[k][1];
+	}
+
+	ID3D11DeviceContext *ctx = t->context.get();
+
+	// This is the caller's context, and on the non-hub D3D11 path the DP weaves
+	// next into the render target bound on it. Save exactly what the Set calls
+	// below change and put it back after the draw: keep the two lists in step.
+	wil::com_ptr<ID3D11InputLayout> old_layout;
+	D3D11_PRIMITIVE_TOPOLOGY old_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	wil::com_ptr<ID3D11VertexShader> old_vs;
+	wil::com_ptr<ID3D11Buffer> old_vs_cb;
+	wil::com_ptr<ID3D11GeometryShader> old_gs;
+	wil::com_ptr<ID3D11PixelShader> old_ps;
+	wil::com_ptr<ID3D11ShaderResourceView> old_srv;
+	wil::com_ptr<ID3D11SamplerState> old_smp;
+	wil::com_ptr<ID3D11RasterizerState> old_raster;
+	wil::com_ptr<ID3D11BlendState> old_blend;
+	FLOAT old_blend_factor[4] = {};
+	UINT old_sample_mask = 0xffffffff;
+	wil::com_ptr<ID3D11DepthStencilState> old_depth;
+	UINT old_stencil_ref = 0;
+	ID3D11RenderTargetView *old_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+	wil::com_ptr<ID3D11DepthStencilView> old_dsv;
+	D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	UINT old_vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	ctx->IAGetInputLayout(old_layout.put());
+	ctx->IAGetPrimitiveTopology(&old_topology);
+	ctx->VSGetShader(old_vs.put(), nullptr, nullptr);
+	ctx->VSGetConstantBuffers(0, 1, old_vs_cb.put());
+	ctx->GSGetShader(old_gs.put(), nullptr, nullptr);
+	ctx->PSGetShader(old_ps.put(), nullptr, nullptr);
+	ctx->PSGetShaderResources(0, 1, old_srv.put());
+	ctx->PSGetSamplers(0, 1, old_smp.put());
+	ctx->RSGetState(old_raster.put());
+	ctx->RSGetViewports(&old_vp_count, old_vps);
+	ctx->OMGetBlendState(old_blend.put(), old_blend_factor, &old_sample_mask);
+	ctx->OMGetDepthStencilState(old_depth.put(), &old_stencil_ref);
+	ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, old_dsv.put());
+
+	ctx->UpdateSubresource(t->cursor_cb.get(), 0, nullptr, &q, 0, 0);
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+	ctx->VSSetShader(t->cursor_vs.get(), nullptr, 0);
+	ID3D11Buffer *cb = t->cursor_cb.get();
+	ctx->VSSetConstantBuffers(0, 1, &cb);
+	ctx->GSSetShader(nullptr, nullptr, 0);
+	ctx->PSSetShader(t->cursor_ps.get(), nullptr, 0);
+	// A linear ring decodes the sRGB-encoded look; an encoded one takes it as stored.
+	ID3D11ShaderResourceView *srv = t->ring_linear ? t->cursor_srv_srgb.get() : t->cursor_srv.get();
+	ctx->PSSetShaderResources(0, 1, &srv);
+	ID3D11SamplerState *smp = t->cursor_sampler.get();
+	ctx->PSSetSamplers(0, 1, &smp);
+	ctx->RSSetState(t->cursor_raster.get());
+	ctx->OMSetBlendState(t->cursor_blend.get(), nullptr, 0xffffffff);
+	ctx->OMSetDepthStencilState(nullptr, 0);
+	ID3D11RenderTargetView *rtv = t->slot_rtv[n].get();
+	ctx->OMSetRenderTargets(1, &rtv, nullptr);
+	for (uint32_t e = 0; e < 2; e++) {
+		const float x = (float)(e * t->content_w);
+		D3D11_VIEWPORT vp = {x, 0.0f, (float)t->content_w, (float)t->content_h, 0.0f, 1.0f};
+		ctx->RSSetViewports(1, &vp);
+		ctx->Draw(4, 0);
+	}
+
+	// Shader resources before render targets, so no SRV/RTV hazard on the way back.
+	ID3D11ShaderResourceView *srv_back = old_srv.get();
+	ctx->PSSetShaderResources(0, 1, &srv_back);
+	ID3D11SamplerState *smp_back = old_smp.get();
+	ctx->PSSetSamplers(0, 1, &smp_back);
+	ctx->PSSetShader(old_ps.get(), nullptr, 0);
+	ctx->GSSetShader(old_gs.get(), nullptr, 0);
+	ID3D11Buffer *cb_back = old_vs_cb.get();
+	ctx->VSSetConstantBuffers(0, 1, &cb_back);
+	ctx->VSSetShader(old_vs.get(), nullptr, 0);
+	ctx->IASetInputLayout(old_layout.get());
+	ctx->IASetPrimitiveTopology(old_topology);
+	ctx->RSSetState(old_raster.get());
+	ctx->RSSetViewports(old_vp_count, old_vps);
+	ctx->OMSetBlendState(old_blend.get(), old_blend_factor, old_sample_mask);
+	ctx->OMSetDepthStencilState(old_depth.get(), old_stencil_ref);
+	ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, old_dsv.get());
+	for (ID3D11RenderTargetView *v : old_rtvs) {
+		if (v != nullptr) {
+			v->Release();
+		}
+	}
+}
+
 extern "C" xrt_result_t
 xbridge_share_tap_begin(const struct comp_xbridge_share_tap_info *info, struct comp_xbridge_share_tap **out_tap)
 {
@@ -276,6 +548,10 @@ xbridge_share_tap_commit(struct comp_xbridge_share_tap *t, const struct comp_xbr
 		if (!ring_create(t, &poll, frame, format)) {
 			return XRT_ERROR_ALLOCATION;
 		}
+		// Compile as the share starts, not mid-share on the first pointer frame.
+		if (frame->hwnd != nullptr) {
+			cursor_pipeline_ensure(t);
+		}
 	}
 
 	const bool mono = frame->active_view_count == 1 || frame->view_count == 1;
@@ -321,6 +597,9 @@ xbridge_share_tap_commit(struct comp_xbridge_share_tap *t, const struct comp_xbr
 	t->context->CopySubresourceRegion(dst, 0, frame->content_width, 0, 0, atlas, 0, &box[1]);
 	if (km != nullptr) {
 		km->ReleaseSync(0);
+	}
+	if (frame->hwnd != nullptr) {
+		cursor_draw(t, t->next_slot, static_cast<HWND>(frame->hwnd));
 	}
 
 	t->fence_value++;
@@ -376,6 +655,7 @@ xbridge_share_tap_end(struct comp_xbridge_share_tap **tap_ptr)
 	*tap_ptr = nullptr;
 	U_LOG_W("ADR-061 in-process share tap: ended after %llu frames", (unsigned long long)t->n_frames);
 	ring_release(t);
+	comp_cursor_look_fini(&t->look);
 	u_share_link_set_tap(false, XRT_APP_SHARE_UNAVAILABLE_NO_TAP, nullptr, false);
 	delete t;
 }

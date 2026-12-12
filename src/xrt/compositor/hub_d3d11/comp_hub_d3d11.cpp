@@ -3718,6 +3718,7 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		tf.tile_stride_y = view_h;
 		tf.encoding_is_linear = s->atlas_encoding_set && s->atlas_encoding == XRT_ATLAS_ENCODING_LINEAR;
 		tf.commit_ns = (int64_t)os_monotonic_get_ns();
+		tf.hwnd = s->hwnd;
 		// A stable atlas was written on this very context, in order.
 		if (!s->stable_atlas) {
 			tf.wait_fence = handoff->fence;
