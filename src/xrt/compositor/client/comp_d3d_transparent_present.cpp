@@ -11,11 +11,14 @@
 #include "d3d/d3d_d3d11_helpers.hpp"
 
 #include "os/os_time.h" // os_monotonic_get_ns
+#include "xrt/xrt_compositor.h"
+#include "xrt/xrt_display_metrics.h" // xrt_weave_present_feedback
 #include "util/u_logging.h"
 
 #include <d3d11_4.h> // ID3D11Fence / ID3D11DeviceContext4
 #include <dxgi1_2.h> // CreateSwapChainForComposition
 #include <dcomp.h>   // DirectComposition
+#include <dwmapi.h>  // DwmGetCompositionTimingInfo (refresh period)
 
 #include <wil/com.h>
 #include <wil/result_macros.h>
@@ -51,6 +54,22 @@ struct comp_d3d_transparent_presenter
 
 	uint32_t width = 0, height = 0;
 	bool first_present_logged = false;
+
+	/*
+	 * Present feedback: when each fence value this client presented reached the
+	 * screen, for the service's forward scan-out horizon. Only this process can
+	 * see it - the service has no swap chain on this route.
+	 */
+	struct
+	{
+		UINT present_count;
+		uint64_t fence_value;
+	} pf_ring[16] = {};
+	uint32_t pf_head = 0;
+	UINT pf_last_stat_count = 0; //!< last frame-statistics PresentCount reported
+	int pf_enabled = -1;         //!< DXR_CLIENT_PRESENT_FEEDBACK (default on)
+	bool pf_logged = false;
+	struct xrt_weave_present_feedback pf_out = {}; //!< resolved, not yet sent
 };
 
 extern "C" struct comp_d3d_transparent_presenter *
@@ -262,6 +281,82 @@ comp_d3d_transparent_presenter_present(struct comp_d3d_transparent_presenter *p)
 	if (p->dcomp_device) {
 		p->dcomp_device->Commit();
 	}
+
+	if (p->pf_enabled < 0) {
+		const char *e = getenv("DXR_CLIENT_PRESENT_FEEDBACK");
+		p->pf_enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
+	}
+	if (p->pf_enabled == 0 || FAILED(phr)) {
+		return;
+	}
+	// Which present carried this fence value.
+	UINT pc = 0;
+	if (SUCCEEDED(p->swapchain->GetLastPresentCount(&pc))) {
+		p->pf_ring[p->pf_head % 16].present_count = pc;
+		p->pf_ring[p->pf_head % 16].fence_value = completed;
+		p->pf_head++;
+	}
+	/*
+	 * The newest present the system has put on screen: its vblank is the sync
+	 * sample walked back to the refresh that present was shown at. Times are
+	 * QueryPerformanceCounter in nanoseconds, the clock os_monotonic_get_ns
+	 * uses, so the service can subtract its own weave start.
+	 */
+	DXGI_FRAME_STATISTICS st = {};
+	if (FAILED(p->swapchain->GetFrameStatistics(&st)) || st.PresentCount == 0 || st.SyncQPCTime.QuadPart == 0 ||
+	    st.PresentCount == p->pf_last_stat_count) {
+		return;
+	}
+	p->pf_last_stat_count = st.PresentCount;
+	uint64_t fence = 0;
+	for (uint32_t i = 0; i < 16; i++) {
+		if (p->pf_ring[i].fence_value != 0 && p->pf_ring[i].present_count == st.PresentCount) {
+			fence = p->pf_ring[i].fence_value;
+			break;
+		}
+	}
+	DWM_TIMING_INFO ti = {};
+	ti.cbSize = sizeof(ti);
+	LARGE_INTEGER freq = {};
+	QueryPerformanceFrequency(&freq);
+	if (fence == 0 || FAILED(DwmGetCompositionTimingInfo(nullptr, &ti)) || ti.qpcRefreshPeriod == 0 ||
+	    freq.QuadPart == 0) {
+		return;
+	}
+	const int64_t behind = (int64_t)(st.SyncRefreshCount - st.PresentRefreshCount); // refreshes, wraps as int
+	if (behind < 0 || behind > 32) {
+		return; // a stale or disjoint sample
+	}
+	const int64_t flip_qpc = st.SyncQPCTime.QuadPart - behind * (int64_t)ti.qpcRefreshPeriod;
+	const int64_t flip_ns =
+	    (flip_qpc / freq.QuadPart) * 1000000000LL + ((flip_qpc % freq.QuadPart) * 1000000000LL) / freq.QuadPart;
+	if (p->pf_out.entry_count < XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES) {
+		const uint32_t n = p->pf_out.entry_count++;
+		p->pf_out.entries[n].fence_value = fence;
+		p->pf_out.entries[n].actual_present_time_ns = flip_ns;
+	}
+	if (!p->pf_logged) {
+		p->pf_logged = true;
+		U_LOG_W("[ADR-029] present feedback: fence %llu shown at the vblank %.2f ms ago (present %u, sync refresh "
+		        "%u, shown at refresh %u) - reported to the service for its scan-out horizon "
+		        "(DXR_CLIENT_PRESENT_FEEDBACK=0 turns it off)",
+		        (unsigned long long)fence, (double)((int64_t)os_monotonic_get_ns() - flip_ns) / 1e6,
+		        (unsigned)st.PresentCount, (unsigned)st.SyncRefreshCount, (unsigned)st.PresentRefreshCount);
+	}
+}
+
+extern "C" xrt_result_t
+comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
+                                                  const struct xrt_weave_present_feedback *feedback);
+
+extern "C" void
+comp_d3d_transparent_presenter_send_feedback(struct comp_d3d_transparent_presenter *p, struct xrt_compositor *xc)
+{
+	if (p == nullptr || xc == nullptr || p->pf_out.entry_count == 0) {
+		return;
+	}
+	(void)comp_ipc_client_compositor_weave_present_feedback(xc, &p->pf_out);
+	p->pf_out.entry_count = 0;
 }
 
 extern "C" void
