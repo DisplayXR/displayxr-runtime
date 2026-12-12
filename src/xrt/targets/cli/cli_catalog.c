@@ -1209,7 +1209,9 @@ emit_change(struct ctx *c, struct change *ch, bool install)
 	FILE *out = c->ops->out, *err = c->ops->err;
 	const char *label = change_label(ch);
 	const int code = ch->code;
-	const bool did_change = code == 0 && cJSON_GetArraySize(ch->changed) > 0;
+	// 45: installed, only the evidence of the acceptance is missing -- it did change.
+	const bool did_change = (code == 0 || (install && code == CLI_CATALOG_EXIT_TERMS_NOT_RECORDED)) &&
+	                        cJSON_GetArraySize(ch->changed) > 0;
 	// The item was current and only a missing prerequisite was installed
 	// (dxr-get `prerequisites_only`): said as such, never "nothing to do".
 	const bool prereqs_only = install && (code == 0 || code == CLI_CATALOG_EXIT_TERMS_NOT_RECORDED) &&

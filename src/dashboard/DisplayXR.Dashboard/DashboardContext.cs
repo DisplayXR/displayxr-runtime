@@ -113,7 +113,7 @@ public sealed class DashboardContext
             accepted = await AskLicencesAsync(item, need);
             if (accepted is null)
             {
-                CatalogResult = (item.Id, LicenceDeclined(item.Name));
+                CatalogResult = (item.Id, LicenceDeclined(item));
                 CatalogResultVerb = verb;
                 Bump();
                 return;
@@ -140,7 +140,7 @@ public sealed class DashboardContext
                 && outcome.AcceptanceNeeded is { Count: > 0 } more && !op.StopWaiting.IsCancellationRequested)
             {
                 var again = await AskLicencesAsync(item, more);
-                if (again is null) outcome = LicenceDeclined(item.Name);
+                if (again is null) outcome = LicenceDeclined(item);
                 else
                 {
                     var all = (accepted ?? Array.Empty<TermsAcceptance>()).Where(a => !again.Any(b => b.Name == a.Name)).Concat(again).ToArray();
@@ -198,8 +198,12 @@ public sealed class DashboardContext
         }
     }
 
-    private static CatalogOutcome LicenceDeclined(string name) => new(false, Level.Info, "Nothing was changed",
-        $"{name} was not installed: the licence of what it installs with it was not accepted. Start again whenever you like.");
+    /// <summary>The licence dialog was cancelled: nothing ran. Said for what was asked (an installed item
+    /// whose prerequisite was to be added is still installed).</summary>
+    public static CatalogOutcome LicenceDeclined(CatalogItem item) => new(false, Level.Info, "Nothing was changed",
+        item.Action == CatalogAction.InstallPrerequisite && item.MissingPrerequisite is { } p
+            ? $"{p.Name} was not installed: its licence was not accepted. {item.Name} stays installed as it is. Start again whenever you like."
+            : $"{item.Name} was not installed: the licence of what it installs with it was not accepted. Start again whenever you like.");
 
     /// <summary>
     /// The engine run whose wait ended (Stop waiting, or the timeout) while the engine was still at

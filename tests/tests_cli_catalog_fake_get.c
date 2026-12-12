@@ -29,6 +29,7 @@
  *   uninstall browser   43;   uninstall <other>   42
  *   install licensed    its prerequisite "Fixture runtime" names a licence: 44 unless
  *                       --accept-license "Fixture runtime=<FAKE_TERMS_SHA>", then like open-conv
+ *   install unrecorded  installs (elevated), exit 45: the acceptance was not recorded
  *   install licensed-current   the item is current; only its missing prerequisite
  *                       "Fixture runtime" runs (`prerequisites_only`): 44 / accepted like licensed
  *   terms <name> --json the fixture licence text of "Fixture runtime" (verified); with
@@ -281,6 +282,11 @@ install_item(const char *id, char *plan_out, size_t cap, const char **word)
 		}
 		*word = is_admin() ? "prerequisite_installed" : "needs_elevation";
 		return is_admin() ? 0 : 50;
+	}
+	if (strcmp(id, "unrecorded") == 0) {
+		plan(plan_out, cap, id, "install", 0, NULL);
+		*word = is_admin() ? "installed_unrecorded" : "needs_elevation";
+		return is_admin() ? 45 : 50;
 	}
 	if (strcmp(id, "nofetch") == 0) {
 		plan(plan_out, cap, id, "skip", 40, "no signed Windows build");

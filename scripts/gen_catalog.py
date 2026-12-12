@@ -53,6 +53,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tempfile
 import urllib.error
 import urllib.request
@@ -1641,17 +1642,63 @@ def resolve_manifest_asset(name, src, verifier, download_dir):
     return out
 
 
+# A licence text that cannot be DOWNLOADED (a network error, not a mismatch) is retried
+# after these pauses, in seconds. Tests set it to zeros.
+TERMS_RETRY_BACKOFF_S = (5, 20, 60)
+# The licences of the PREVIOUSLY published schema-2 catalog, by prerequisite name:
+# {name: {terms_url, terms_sha256, terms_size}}. Set by `generate --previous-v2`.
+PREVIOUS_TERMS = {}
+# Prerequisites whose licence could not be fetched on this run and were not carried
+# forward: listed declared only, and reported by `pending` so the run is repeated.
+TERMS_PENDING = set()
+
+
+def previous_terms_v2(catalog2):
+    """{external name: {terms_url, terms_sha256, terms_size}} of a schema-2 catalog."""
+    out = {}
+    for item in (catalog2 or {}).get("items", []):
+        for r in item.get("requires", []):
+            if (r.get("kind") == "external" and isinstance(r.get("terms_url"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", str(r.get("terms_sha256", "")))):
+                out.setdefault(r["name"], {"terms_url": r["terms_url"], "terms_sha256": r["terms_sha256"],
+                                           "terms_size": r.get("terms_size")})
+    return out
+
+
 def fetch_terms(name, url, want_sha, want_size, download_dir, tag):
     """Download a licence text and hash it here, at generation. Every client checks the text
     it shows against `terms_sha256` and refuses on a mismatch (dxr-get exit 21), so a stale or
     wrong hash published in the catalog would make the prerequisite uninstallable everywhere:
     it is caught here instead. @p want_sha / @p want_size are the publisher's claims (None =
-    no claim). Returns {terms_url, terms_sha256, terms_size}, or None (logged)."""
+    no claim). Returns {terms_url, terms_sha256, terms_size}, or None (logged).
+
+    Only a REAL mismatch (size or hash) refuses the licence. A download that fails on the
+    network is retried (TERMS_RETRY_BACKOFF_S); if it still fails, the licence is PENDING:
+    the previously published one is kept when it is at the same URL and the publisher's hash
+    and size are unchanged (the text the clients will fetch is the one already published),
+    otherwise the prerequisite is declared only for this run and `pending` reports it. One
+    network error never delists a prerequisite that was listed."""
     dest = os.path.join(download_dir, f"terms-{tag}")
-    try:
-        got_size, got_sha = download(url, dest)
-    except (urllib.error.URLError, OSError) as e:
-        warn(f"{name}: licence {url} could not be downloaded ({e})")
+    err = None
+    for attempt in range(len(TERMS_RETRY_BACKOFF_S) + 1):
+        if attempt:
+            time.sleep(TERMS_RETRY_BACKOFF_S[attempt - 1])
+        try:
+            got_size, got_sha = download(url, dest)
+            err = None
+            break
+        except (urllib.error.URLError, OSError) as e:
+            err = e
+            warn(f"{name}: licence {url} could not be downloaded ({e}); attempt {attempt + 1}")
+    if err is not None:
+        prev = PREVIOUS_TERMS.get(name)
+        if (prev and prev.get("terms_url") == url and want_sha is not None and prev.get("terms_sha256") == want_sha
+                and (want_size is None or prev.get("terms_size") == want_size)):
+            warn(f"{name}: licence pending (network); the publisher's hash and size are unchanged, "
+                 f"so the previously published licence {want_sha} is kept")
+            return dict(prev)
+        warn(f"{name}: licence pending (network) and nothing unchanged to keep; declared only on this run")
+        TERMS_PENDING.add(name)
         return None
     if got_size <= 0:
         warn(f"{name}: licence {url} is empty")
@@ -2517,6 +2564,9 @@ def cmd_generate(args):
     download_dir = args.download_dir or tempfile.mkdtemp(prefix="dxr-catalog-")
     os.makedirs(download_dir, exist_ok=True)
     previous = load_previous(args.previous) if args.previous else None
+    if getattr(args, "previous_v2", None):
+        PREVIOUS_TERMS.clear()
+        PREVIOUS_TERMS.update(previous_terms_v2(load_previous(args.previous_v2)))
     catalog = build_catalog(versions, VERIFIERS[args.verifier], download_dir, previous)
     data = canonical_bytes(catalog)
 
@@ -2652,6 +2702,22 @@ def pending_components(catalog):
             if comp.get("windows", {}).get("version") != comp.get("recommended")]
 
 
+def pending_externals_v2(catalog2):
+    """Items whose external prerequisite has a download source configured (V2_ITEMS) but
+    is listed declared only: its installer or its licence could not be established on that
+    run (a network error, a release not published yet). Re-checked like a pending pin, so a
+    transient failure does not keep it unlisted until the next scheduled publish."""
+    sourced = {e["name"] for meta in V2_ITEMS.values() for e in meta.get("external", [])
+               if e.get("asset_source") and e["asset_source"].get("enabled") is not False}
+    out = []
+    for item in catalog2.get("items", []):
+        for r in item.get("requires", []):
+            if r.get("kind") == "external" and r.get("name") in sourced and not r.get("asset"):
+                out.append(item["id"])
+                break
+    return out
+
+
 def pending_items_v2(catalog2):
     """Schema-2 items whose Windows asset is missing or older than the item's
     version. The schema-2-only components (the demo apps, the conversion and
@@ -2674,7 +2740,8 @@ def cmd_pending(args):
     names = pending_components(cat)
     if getattr(args, "v2", None):
         with open(args.v2, encoding="utf-8") as f:
-            names += [i for i in pending_items_v2(json.load(f)) if i not in names]
+            cat2 = json.load(f)
+        names += [i for i in pending_items_v2(cat2) + pending_externals_v2(cat2) if i not in names]
     for name in names:
         print(name)
     return 0
@@ -2711,6 +2778,9 @@ def main():
     g.add_argument("--previous", metavar="URL|FILE",
                    help=f"published catalog (e.g. {CATALOG_URL}); a component whose new pin is not "
                         "listable keeps that catalog's signed windows block")
+    g.add_argument("--previous-v2", metavar="URL|FILE",
+                   help="published schema-2 catalog: a prerequisite whose licence cannot be downloaded on "
+                        "this run keeps its published licence when the publisher's hash and size are unchanged")
     g.add_argument("--verifier", choices=sorted(VERIFIERS), default="powershell",
                    help="Authenticode check (default powershell; 'none' lists no windows blocks)")
     g.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",

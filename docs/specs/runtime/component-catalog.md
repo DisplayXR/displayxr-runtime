@@ -371,7 +371,12 @@ An `external` entry has two supported forms:
   generator downloads the text and hashes it itself**: the publisher's `digest` (GitHub) or
   `eula.sha256` / `eula.size` (manifest) must agree with the text, or the entry is declared
   only, so a stale hash never reaches clients (who would all refuse the text). The terms shown
-  are those of the build installed.
+  are those of the build installed. **Only a real mismatch delists.** A text that cannot be
+  downloaded (a network error) is retried with backoff; if it still fails, the previously
+  published licence is kept when it is at the same URL and the publisher's hash and size are
+  unchanged (`generate --previous-v2`), otherwise the prerequisite is declared only for that run
+  and `pending` reports it, so the publish is repeated. One network error never takes a listed
+  prerequisite away from every client.
 
 - **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
   Amendment 1). Optional, and only next to an `asset`. It says which copies already on the

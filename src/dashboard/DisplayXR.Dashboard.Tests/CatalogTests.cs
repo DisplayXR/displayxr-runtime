@@ -220,6 +220,12 @@ public class CatalogTests
         Assert.Equal(CatalogAction.None, (item with { Prerequisites = new[] { missing with { Met = true } } }).Action);
         Assert.Equal(CatalogAction.None, (item with { Prerequisites = new[] { missing with { Action = "none" } } }).Action);
         Assert.Equal(CatalogAction.None, (item with { Compatible = false }).Action);
+
+        // Cancelling the dialog: the item stays installed, and is not said to be "not installed".
+        var declined = DashboardContext.LicenceDeclined(item);
+        Assert.Contains("Leia conversion runtime was not installed", declined.Text);
+        Assert.Contains("stays installed", declined.Text);
+        Assert.Contains("was not installed", DashboardContext.LicenceDeclined(lc with { State = "not_installed", Installed = null }).Text);
     }
 
     [Fact]
