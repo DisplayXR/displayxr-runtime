@@ -131,9 +131,11 @@ def _verdict(m):
     ref = m["off_raw"]
     if ref is None or m["on_raw"] is None:
         return "not enough readings"
-    er = m["on_raw_minus_ref"] if m["on_raw_minus_ref"] is not None else m["on_raw"] - ref
-    ec = (m["on_corrected_minus_ref"] if m["on_corrected_minus_ref"] is not None else
-          (m["on_corrected"] - ref if m["on_corrected"] is not None else None))
+    # Only matched positions: crosstalk depends on where the camera is, so medians taken over
+    # different stretches of the screen say nothing about the correction (Copilot on #2987).
+    er, ec = m["on_raw_minus_ref"], m["on_corrected_minus_ref"]
+    if er is None:
+        return "not enough readings at matching positions (the two sweeps covered different parts of the screen)"
     parts = []
     if abs(er) <= SAME_PP:
         parts.append(f"the light makes no real difference here ({er:+.1f} pp)")

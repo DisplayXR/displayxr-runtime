@@ -39,11 +39,12 @@ DIST_SPREAD_WARN_MM = 60.0  # the runs were not at the same distance
 FLAT_LO, FLAT_HI = 30.0, 200.0   # same rule as sweep.py: one lens clean, the other sees the other view
 
 
-def sweep_report_of(run_dir):
-    """The run's sweep_report.json (sweep or live), or None."""
+def sweep_report_of(run_dir, since=None):
+    """The run's sweep_report.json (sweep or live), or None. since (epoch seconds): ignore a report
+    written before then, so a reused folder cannot hand back an earlier invocation's run."""
     for sub in ("sweep", "live"):
         p = os.path.join(run_dir, sub, "sweep_report.json")
-        if os.path.isfile(p):
+        if os.path.isfile(p) and (since is None or os.path.getmtime(p) >= since):
             with open(p) as f:
                 return json.load(f)
     return None
@@ -140,7 +141,13 @@ def summarise(runs, limit=15.0):
     verdict = ("REPEATABLE" if not problems else "NOT REPEATABLE") if len(usable) >= 2 else "NOT ENOUGH RUNS"
     # Repeatability says the runs agree, not that the weave is good: runs that all fail the same
     # way are repeatable and still a fail. None when a run could not be measured and none failed.
-    pv = [r["passed"] for r in usable]
+    # Every run counts: one with nothing readable (or that never finished) is unknown, so it
+    # cannot quietly drop out and leave the others to pass (Copilot on #2987).
+    unread = [r["name"] for r in rows if not r["windows_read"]]
+    if unread:
+        notes.append(f"{len(unread)} of {len(rows)} run(s) could not be measured (nothing readable): "
+                     + ", ".join(unread))
+    pv = [r["passed"] if r["windows_read"] else None for r in rows]
     weave_passed = (False if any(p is False for p in pv) else None if (not pv or any(p is None for p in pv))
                     else True)
     if weave_passed is False:
@@ -226,10 +233,15 @@ def write(out, summ):
     return p
 
 
-def load_runs(dirs):
+def load_runs(dirs, since=None, keep_missing=False):
+    """[(run name, sweep report)]. since: see sweep_report_of. keep_missing: a folder with no report
+    (a run that failed or never started) stays in as a run that could not be measured, instead of
+    dropping out of the series."""
     out = []
     for d in dirs:
-        rep = sweep_report_of(d)
+        rep = sweep_report_of(d, since)
+        if rep is None and keep_missing:
+            rep = {"incomplete": "no sweep report: the run did not finish", "windows": []}
         if rep is not None:
             out.append((os.path.basename(os.path.normpath(d)), rep))
     return out
@@ -250,7 +262,8 @@ def main():
     out = a.out or os.path.commonpath([os.path.abspath(d) for d in dirs])
     if len(dirs) == 1:
         out = a.out or os.path.dirname(os.path.abspath(dirs[0]))
-    print(summ["verdict"] + (", but the weave failed" if summ["weave_passed"] is False else ""))
+    print(summ["verdict"] + (", but the weave failed" if summ["weave_passed"] is False else
+                             ", but not every run could be measured" if summ["weave_passed"] is None else ""))
     for p in summ["problems"] + summ["notes"]:
         print(" -", p)
     print("wrote", write(out, summ))

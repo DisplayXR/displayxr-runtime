@@ -165,6 +165,10 @@ def apply_sim(a, out, seconds, log):
     a.no_switch, a.no_speak = not getattr(a, "sim_switch", False), True
     a.app_start_s = 0.0
     a.settle_s = min(a.settle_s or 0.5, 0.5)
+    if a.positioner not in ("none", "sim"):
+        # hardware-free means it: a GRBL rig must not be opened, unlocked, homed or moved
+        log(f"--sim: positioner {a.positioner} replaced by the simulated one")
+        a.positioner = "sim"
     a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
                                   seed=getattr(a, "sim_seed", None), z_mm=getattr(a, "sim_z_mm", None))
     log(f"SIMULATED camera: {a.camera} (no app, no positioner, "
@@ -236,7 +240,8 @@ def run_sweep(a, out, report, log, release):
     d = os.path.join(out, "sweep")
     cue = ("a voice says right / left, then stop" if not a.beep_cues else
            "high beep = move right, low beep = move left, two beeps = stop")
-    log(f"SWEEP: start at the left, about 50-60 cm from the screen; {cue} ({a.pass_s:.0f} s a pass, "
+    where = f"{a.target_cm:g} cm" if getattr(a, "target_cm", None) else "50-60 cm"   # --distances-cm sets it
+    log(f"SWEEP: start at the left, about {where} from the screen; {cue} ({a.pass_s:.0f} s a pass, "
         f"{a.sweep:.0f} s).")
     spk = None
     if not a.beep_cues and not SILENT:
@@ -395,6 +400,8 @@ def run_repeat(a, log=print):
         import guide
         spk = guide.Speaker()
     runs = []
+    dirs = [os.path.join(root, f"run_{k:02d}") for k in range(1, a.repeat + 1)]
+    t0 = time.time()
     try:
         for k in range(1, a.repeat + 1):
             gap = 0 if getattr(a, "sim", None) else a.repeat_gap
@@ -406,7 +413,7 @@ def run_repeat(a, log=print):
             if k > 1 and gap:
                 time.sleep(gap)
             b = copy.copy(a)
-            b.out = os.path.join(root, f"run_{k:02d}")
+            b.out = dirs[k - 1]
             if getattr(a, "sim", None):
                 b.sim_seed = 100 + k                   # the same scenario, its own camera noise
             try:
@@ -418,7 +425,9 @@ def run_repeat(a, log=print):
     finally:
         if spk:
             spk.close()
-    summ = series.summarise(series.load_runs(sorted(glob.glob(os.path.join(root, "run_*")))), a.max_crosstalk)
+    # Only this invocation's runs, and every one of them: a run that failed is kept as could-not-
+    # measure, and a reused --out cannot lend an earlier run's report (Copilot on #2987).
+    summ = series.summarise(series.load_runs(dirs, since=t0, keep_missing=True), a.max_crosstalk)
     page = series.write(root, summ)
     summ["out"] = root
     log(f"{summ['verdict']}: {page}")
@@ -433,6 +442,7 @@ def run_distances(a, log=print):
     -> the distances summary."""
     import copy
     import distances
+    import series
     cms = distances.parse_cm(a.distances_cm)
     root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "dist_" + time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(root, exist_ok=True)
@@ -441,6 +451,8 @@ def run_distances(a, log=print):
     if not (a.no_speak or sim_):
         import guide
         spk = guide.Speaker()
+    by_distance = []
+    t0 = time.time()
     try:
         for k, cm in enumerate(cms, 1):
             gap = 0 if (sim_ or k == 1) else a.repeat_gap
@@ -462,13 +474,16 @@ def run_distances(a, log=print):
                     run(b, log)
             except (TargetError, RuntimeError) as e:
                 log(f"{cm:g} cm could not run: {e}")
+            # this invocation's result only (as in run_repeat): not an older run_* or report in a reused folder
+            dirs = ([os.path.join(b.out, f"run_{r:02d}") for r in range(1, a.repeat + 1)]
+                    if getattr(a, "repeat", None) else [b.out])
+            by_distance.append((cm, series.load_runs(dirs, since=t0, keep_missing=True)))
         if spk:
             spk.say("All distances done.")
     finally:
         if spk:
             spk.close()
-    # only this run's distances: a reused --out may hold d_*cm folders from an earlier run
-    summ = distances.summarise(distances.load(root, only=cms), a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
+    summ = distances.summarise(by_distance, a.max_crosstalk, getattr(a, "tolerance_cm", 5.0) * 10)
     page = distances.write(root, summ)
     summ["out"] = root
     log(f"{summ['verdict']}: {page}")
@@ -535,7 +550,8 @@ def run_light_pair(a, log=print, ask=input):
 
 
 def baseline_steps(a, path, log=print):
-    """--save-baseline / --baseline after a run or series. -> False when a measure got worse."""
+    """--save-baseline / --baseline after a run or series. -> False when a measure got worse, None
+    when the comparison could not be made (no such baseline, nothing readable, a measure missing)."""
     import baseline
     ok = True
     # simulated runs keep their baselines apart from the real ones
@@ -543,18 +559,18 @@ def baseline_steps(a, path, log=print):
     if getattr(a, "baseline", None):
         try:
             res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk, **where)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError) as e:
             log(f"baseline: {e}")
-            return False
+            return None
         log(f"against baseline {a.baseline}: {res['verdict']}" + (f" ({', '.join(res['worse'])})" if res["worse"] else ""))
         for n in res["notes"]:
             log(f"  - {n}")
         log(f"baseline comparison: {page}")
-        ok = res["verdict"] != "WORSE"
+        ok = False if res["verdict"] == "WORSE" else None if res["verdict"] == "INCOMPLETE" else True
     if getattr(a, "save_baseline", None):
         try:
             log(f"saved baseline {a.save_baseline}: {baseline.save(a.save_baseline, path, a.runtime_json, a.max_crosstalk, **where)}")
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError) as e:
             log(f"baseline not saved: {e}")
     return ok
 
@@ -823,6 +839,9 @@ def pick_runner(a):
             if not res["light_changed"]:
                 return {"passed": False, "incomplete": "the room light did not change between the two runs, so "
                                                        "the reflection correction could not be checked"}
+            if not any(m.get("matched_bins") for m in res["lenses"].values()):
+                return {"passed": False, "incomplete": "the two runs have no readings at matching positions, so "
+                                                       "the reflection correction could not be checked"}
             return {"passed": True}
         return light_pair
     if getattr(a, "distances_cm", None):
@@ -845,16 +864,25 @@ def pick_runner(a):
             if summ["verdict"] == "NOT ENOUGH RUNS" or summ.get("weave_passed") is None:
                 return {"passed": False, "incomplete": "; ".join(summ["problems"]) or
                         "not every run could be measured"}
-            no_regression = baseline_steps(a, summ["out"])
             # repeatable is not enough: five runs that all fail the same way agree, and still fail
-            return {"passed": summ["verdict"] == "REPEATABLE" and summ["weave_passed"] and no_regression}
+            if not (summ["verdict"] == "REPEATABLE" and summ["weave_passed"]):
+                baseline_steps(a, summ["out"])
+                return {"passed": False}
+            no_regression = baseline_steps(a, summ["out"])
+            if no_regression is None:
+                return {"passed": False, "incomplete": "the baseline comparison could not be made (see above)"}
+            return {"passed": no_regression}
         return repeat
     if wants_baseline:
         def with_baseline(a):
             if not (a.sweep or a.live):
                 raise ValueError("--baseline / --save-baseline need --sweep or --live")
             report = run(a)
-            return {**report, "passed": bool(baseline_steps(a, report["out"]) and report["passed"])}
+            no_regression = baseline_steps(a, report["out"])
+            if report["passed"] and no_regression is None:
+                return {**report, "passed": False,
+                        "incomplete": "the baseline comparison could not be made (see above)"}
+            return {**report, "passed": bool(no_regression and report["passed"])}
         return with_baseline
     return run
 

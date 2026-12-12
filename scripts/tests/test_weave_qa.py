@@ -1949,8 +1949,12 @@ class CouldNotMeasure(unittest.TestCase):
         a, wq = self._mode(light_pair=True)
         with mock.patch.object(wq, "run_light_pair", lambda a_: {"light_changed": False}):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 2)
-        with mock.patch.object(wq, "run_light_pair", lambda a_: {"light_changed": True}):
+        lenses = {"L": {"matched_bins": 6}, "R": {"matched_bins": 6}}
+        with mock.patch.object(wq, "run_light_pair", lambda a_: {"light_changed": True, "lenses": lenses}):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 0)
+        none = {"L": {"matched_bins": 0}, "R": {"matched_bins": 0}}       # no common positions
+        with mock.patch.object(wq, "run_light_pair", lambda a_: {"light_changed": True, "lenses": none}):
+            self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 2)
         a, wq = self._mode(distances_cm="35,80")
         for verdict, code in (("INCOMPLETE", 2), ("FAIL", 1), ("PASS", 0)):
             with self.subTest(verdict=verdict), mock.patch.object(
@@ -1978,6 +1982,186 @@ class CouldNotMeasure(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "the calibration checks need numpy and opencv-python")
+class MissingReadings(unittest.TestCase):
+    """Copilot on #2987 (second round): a run, distance or comparison with no reading is unknown,
+    never quietly left out so that what remains can pass."""
+
+    _rep = staticmethod(Repeatability._rep)
+
+    @staticmethod
+    def _unread():
+        return {"windows": [{"t0": i, "L": None, "R": None, "camera_mm": None} for i in range(10)], "passed": True}
+
+    @staticmethod
+    def _write(run_dir, rep, age_s=0.0):
+        import json
+        d = os.path.join(run_dir, "sweep")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "sweep_report.json")
+        with open(p, "w") as f:
+            json.dump(rep, f)
+        if age_s:
+            t = time.time() - age_s
+            os.utime(p, (t, t))
+
+    def test_an_unreadable_run_keeps_a_series_from_passing(self):
+        import series
+        runs = [("run_01", self._rep(seed=1)), ("run_02", self._rep(seed=2)), ("run_03", self._unread())]
+        s = series.summarise(runs)
+        self.assertIsNone(s["weave_passed"])
+        self.assertTrue(any("run_03" in n for n in s["notes"]), s["notes"])
+        # a measured failure still wins over an unknown
+        runs[1] = ("run_02", self._rep(seed=2, passed=False))
+        self.assertIs(series.summarise(runs)["weave_passed"], False)
+
+    def test_repeat_counts_this_invocations_runs_only(self):
+        """run_02 fails this time; a passing run_02 left by an earlier run in the same --out must not stand in."""
+        import types
+        from unittest import mock
+        import weave_qa as wq
+        with tempfile.TemporaryDirectory() as root:
+            self._write(os.path.join(root, "run_02"), self._rep(seed=9), age_s=3600)    # stale
+            self._write(os.path.join(root, "run_03"), self._rep(seed=8), age_s=3600)    # not asked for this time
+
+            def fake_run(b, log):
+                if b.out.endswith("run_02"):
+                    raise RuntimeError("camera unplugged")
+                self._write(b.out, self._rep(seed=1))
+                return {"passed": True, "out": b.out}
+            a = types.SimpleNamespace(out=root, repeat=2, no_speak=True, sim=None, repeat_gap=0, max_crosstalk=15.0)
+            with mock.patch.object(wq, "run", fake_run):
+                s = wq.run_repeat(a, log=lambda *_: None)
+            self.assertEqual([r["name"] for r in s["runs"]], ["run_01", "run_02"])
+            self.assertIsNone(s["weave_passed"])
+            self.assertEqual(s["verdict"], "NOT ENOUGH RUNS")
+
+    def test_distances_count_this_invocations_run_only(self):
+        """A single run at 80 cm that failed to start must not borrow an older --repeat's run_* there."""
+        import types
+        from unittest import mock
+        import weave_qa as wq
+        with tempfile.TemporaryDirectory() as root:
+            self._write(os.path.join(root, "d_80cm", "run_01"), self._rep(dist=800, seed=5), age_s=3600)
+
+            def fake_run(b, log):
+                if b.target_cm == 80:
+                    raise RuntimeError("tracker did not switch")
+                self._write(b.out, self._rep(dist=b.target_cm * 10, seed=1))
+                return {"passed": True, "out": b.out}
+            a = types.SimpleNamespace(out=root, distances_cm="35,80", repeat=None, no_speak=True, sim=None,
+                                      repeat_gap=0, max_crosstalk=15.0, tolerance_cm=5.0)
+            with mock.patch.object(wq, "run", fake_run):
+                s = wq.run_distances(a, log=lambda *_: None)
+            self.assertEqual(s["verdict"], "INCOMPLETE", s["problems"])
+
+    def test_distances_load_takes_the_newer_result_in_a_reused_folder(self):
+        import distances
+        with tempfile.TemporaryDirectory() as root:
+            d = os.path.join(root, "d_80cm")
+            self._write(os.path.join(d, "run_01"), self._rep(dist=800, seed=5), age_s=3600)
+            self._write(d, self._rep(dist=800, seed=6, passed=False))                  # the newer single run
+            (cm, runs), = distances.load(root)
+            self.assertEqual([n for n, _ in runs], ["d_80cm"])
+            self.assertIs(runs[0][1]["passed"], False)
+
+    def test_an_unknown_repeat_keeps_a_distance_from_passing(self):
+        import distances
+        by = [(35, [("run_01", self._rep(dist=350)), ("run_02", self._unread())]),
+              (80, [("run", self._rep(dist=800, seed=1))])]
+        s = distances.summarise(by)
+        self.assertEqual(s["verdict"], "INCOMPLETE", s["problems"])
+        self.assertIsNone(s["distances"][0]["passed"])
+        self.assertTrue(any("35 cm" in p and "run_02" in p for p in s["problems"]), s["problems"])
+
+    def test_a_failure_taken_at_another_distance_is_not_a_fail_there(self):
+        import distances
+        by = [(35, [("run", self._rep(dist=350))]), (80, [("run", self._rep(dist=600, passed=False, seed=1))])]
+        s = distances.summarise(by, tol_mm=50.0)
+        self.assertEqual(s["verdict"], "INCOMPLETE", s["problems"])
+        self.assertIsNone(s["distances"][1]["passed"])
+
+    def test_baseline_refuses_nothing_readable_and_a_missing_measure_is_incomplete(self):
+        from unittest import mock
+        import baseline
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(baseline, "versions", lambda *_: {"runtime": "test"}):
+            good, bad = os.path.join(d, "good"), os.path.join(d, "bad")
+            self._write(os.path.join(good, "run_01"), self._rep(seed=1))
+            self._write(os.path.join(bad, "run_01"), self._unread())
+            with self.assertRaises(ValueError):
+                baseline.save("t", bad, directory=os.path.join(d, "bl"))
+            baseline.save("t", good, directory=os.path.join(d, "bl"))
+            with self.assertRaises(ValueError):
+                baseline.compare_dir("t", bad, directory=os.path.join(d, "bl"))
+            base = baseline.collect(good)
+            new = baseline.collect(good)
+            self.assertEqual(baseline.compare(base, new)["verdict"], "NO REGRESSION")
+            new["value"]["median_L"] = None                                  # a lens with no reading
+            res = baseline.compare(base, new)
+            self.assertEqual(res["verdict"], "INCOMPLETE")
+            new["value"]["high"] = base["value"]["high"] + 50                 # a real regression still wins
+            self.assertEqual(baseline.compare(base, new)["verdict"], "WORSE")
+
+    def test_baseline_steps_that_cannot_compare_are_2(self):
+        from unittest import mock
+        a, wq = CouldNotMeasure._mode(self, baseline="t")
+        with mock.patch.object(wq, "run", lambda a_: {"passed": True, "out": "x"}), \
+                mock.patch.object(wq, "baseline_steps", lambda a_, p: None):
+            self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 2)
+        with mock.patch.object(wq, "run", lambda a_: {"passed": False, "out": "x"}), \
+                mock.patch.object(wq, "baseline_steps", lambda a_, p: None):
+            self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 1)       # the weave failed anyway
+
+    def test_light_pair_with_no_matching_positions_has_no_verdict(self):
+        import lightpair
+        on, off = LightPair._run(2.0, 5.2, 5.0, 5.0, 0.02)
+        for s in ("raw", "corrected"):
+            for w in off[s]["windows"]:
+                w["camera_mm"] = [w["camera_mm"][0] + 400.0, 0.0, 500.0]      # another stretch of the screen
+        res = lightpair.compare(on, off)
+        for lens in "LR":
+            self.assertEqual(res["lenses"][lens]["matched_bins"], 0)
+            self.assertIn("not enough readings at matching positions", res["lenses"][lens]["verdict"])
+
+    def test_sim_never_opens_a_real_positioner(self):
+        import types
+        from unittest import mock
+        import weave_qa as wq
+        fake_sim = types.SimpleNamespace(render_for_run=lambda *a_, **k: "sim.mkv")
+        a = types.SimpleNamespace(sim="good", positioner="grbl:COM5", settle_s=1.0, ffmpeg=None)
+        silent = wq.SILENT
+        try:
+            with mock.patch.dict(sys.modules, {"sim": fake_sim}):
+                wq.apply_sim(a, "out", 10, lambda *_: None)
+        finally:
+            wq.SILENT = silent
+        self.assertEqual(a.positioner, "sim")
+
+    def test_position_pass_steers_before_tracking_lost(self):
+        """A camera far too far away goes 2D; it needs "closer", not "tracking lost" again."""
+        import guide
+        g = guide.Guide(pass_="position", target_mm=550.0)
+        cues = [g.tick(t, 3.0, 900.0, [0, 0, 900]) for t in (0.0, 0.5, 6.0, 12.0)]
+        self.assertNotIn("tracking lost", cues)
+        self.assertIn("closer", cues)
+
+    def test_a_recorded_sweep_is_told_its_distance(self):
+        import types
+        import weave_qa as wq
+
+        class Stop(Exception):
+            pass
+        said = []
+
+        def log(m):
+            said.append(m)
+            raise Stop
+        a = types.SimpleNamespace(beep_cues=True, pass_s=6.0, sweep=30.0, target_cm=80.0)
+        with self.assertRaises(Stop):
+            wq.run_sweep(a, "out", {}, log, lambda: None)
+        self.assertIn("about 80 cm from the screen", said[0])
+
+
 class StaleCalibration(unittest.TestCase):
     """Review on #2987: a calibration has to fit the frames' size AND squeeze, and a lens spacing that
     does not match it makes the run could-not-measure."""
