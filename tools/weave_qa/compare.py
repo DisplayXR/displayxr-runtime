@@ -97,7 +97,7 @@ def main(argv=None):
     for n in res["notes"]:
         print("  note:", n)
     print(f"{res['verdict']}  ({page})")
-    if res["verdict"] == "COULD NOT COMPARE":
+    if res["verdict"] in ("COULD NOT COMPARE", "INCOMPLETE"):   # a measure with no reading: not evidence
         return EXIT_CANNOT
     return EXIT_WORSE if res["verdict"] == "WORSE" else EXIT_OK
 

@@ -3004,6 +3004,21 @@ class CompareRuns(unittest.TestCase):
                 json.dump({"windows": [], "passed": False}, f)
             self.assertEqual(compare.main([empty, empty, "--out", root]), compare.EXIT_CANNOT)
 
+    def test_a_measure_missing_on_one_side_is_not_ok(self):
+        """Copilot on #2987: a measure with no reading is INCOMPLETE, so a bisect skips the commit."""
+        from unittest import mock
+        import baseline
+        import compare
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "a", 4.0, 5.0, {})
+            real = baseline.compare
+
+            def missing_one(base, new):
+                new = dict(new, value=dict(new["value"], median_L=None))
+                return real(base, new)
+            with mock.patch.object(baseline, "compare", missing_one):
+                self.assertEqual(compare.main([a, a, "--out", root]), compare.EXIT_CANNOT)
+
     def test_names_are_escaped_and_out_dir_kept(self):
         import compare
         with tempfile.TemporaryDirectory() as root:
