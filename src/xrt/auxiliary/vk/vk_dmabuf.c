@@ -59,26 +59,33 @@ get_memory_fd_properties_fn(struct vk_bundle *vk)
 	return (PFN_vkGetMemoryFdPropertiesKHR)vk->vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
 }
 
+/*!
+ * Is @p name among the physical device's extensions? Returns false if the
+ * question could not be answered (an enumeration or allocation failure) --
+ * *@p out_found is then meaningless -- so a caller can tell "no" from "did
+ * not get an answer".
+ */
 static bool
-physical_device_has_extension(struct vk_bundle *vk, const char *name)
+physical_device_query_extension(struct vk_bundle *vk, const char *name, bool *out_found)
 {
+	*out_found = false;
 	uint32_t count = 0;
-	if (vk->vkEnumerateDeviceExtensionProperties(vk->physical_device, NULL, &count, NULL) != VK_SUCCESS ||
-	    count == 0) {
+	if (vk->vkEnumerateDeviceExtensionProperties(vk->physical_device, NULL, &count, NULL) != VK_SUCCESS) {
 		return false;
+	}
+	if (count == 0) {
+		return true; // answered: none
 	}
 	VkExtensionProperties *props = U_TYPED_ARRAY_CALLOC(VkExtensionProperties, count);
 	if (props == NULL) {
 		return false;
 	}
-	bool found = false;
-	if (vk->vkEnumerateDeviceExtensionProperties(vk->physical_device, NULL, &count, props) == VK_SUCCESS) {
-		for (uint32_t i = 0; i < count && !found; i++) {
-			found = strcmp(props[i].extensionName, name) == 0;
-		}
+	const bool ok = vk->vkEnumerateDeviceExtensionProperties(vk->physical_device, NULL, &count, props) == VK_SUCCESS;
+	for (uint32_t i = 0; ok && i < count && !*out_found; i++) {
+		*out_found = strcmp(props[i].extensionName, name) == 0;
 	}
 	free(props);
-	return found;
+	return ok;
 }
 
 /*!
@@ -207,7 +214,8 @@ static const VkImageAspectFlagBits memory_plane_aspects[XRT_WEAVE_DMABUF_MAX_PLA
  * desktop-Linux weave asks on every submit, and enumerating the device's
  * extensions through the loader (twice, plus an allocation) cost ~1.5 ms a
  * frame on NVIDIA -- most of a 60 Hz present-owner's slack. A physical
- * device's extension list never changes, so it is asked once. The key is the
+ * device's extension list never changes, so it is asked once (a query that
+ * fails is not cached: the next call asks again). The key is the
  * (instance, physical device) pair, not the device handle alone: a handle can
  * be reused once its instance is destroyed, and then belong to another GPU.
  */
@@ -233,7 +241,10 @@ physical_device_has_queue_family_foreign(struct vk_bundle *vk)
 	}
 	pthread_mutex_unlock(&mtx);
 
-	const bool has = physical_device_has_extension(vk, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+	bool has = false;
+	if (!physical_device_query_extension(vk, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME, &has)) {
+		return false; // no answer this time: not cached, the next submit asks again
+	}
 
 	pthread_mutex_lock(&mtx);
 	if (cache_n < sizeof(cache) / sizeof(cache[0])) {

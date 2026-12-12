@@ -90,6 +90,9 @@ struct conv_stream
 	struct conv_binding bind;
 	struct conv_binding rebind;
 	bool rebind_pending;
+	//! do_rebind is running (it drops streams_mtx for the provider work):
+	//! begin_submit refuses new writes until it is done (#2980).
+	bool rebinding;
 	bool unsatisfied;
 
 	struct u_lift_mailbox mb;

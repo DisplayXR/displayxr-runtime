@@ -1269,6 +1269,60 @@ TEST_CASE("stream: a rebind waits for a write in progress", "[conv_lanes]")
 	conv_fake_fini(&fb);
 }
 
+TEST_CASE("stream: no new write starts while a rebind is in progress", "[conv_lanes]")
+{
+	conv_fake_provider fa, fb;
+	conv_fake_init(&fa, "provider-a");
+	conv_fake_init(&fb, "provider-b");
+	for (conv_fake_provider *f : {&fa, &fb}) {
+		conv_fake_cap *c =
+		    conv_fake_add_cap(f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+		c->state = XRT_CONV_STATE_READY;
+		c->convert_ms = 2;
+	}
+	// A's stream_destroy (the rebind's provider-side release, run with
+	// streams_mtx dropped) takes long enough to try a write during it.
+	fa.stream_destroy_ms = 400;
+	{
+		Core core(false);
+		REQUIRE(core.add(fa, 50) >= 0);
+		REQUIRE(core.add(fb, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+		conv_result r{};
+		REQUIRE(submit(core.c, cr.stream_id)); // A's provider stream exists
+		REQUIRE(wait_until(
+		    [&] { return conv_core_stream_acquire(core.c, cr.stream_id, true, &r) == XRT_SUCCESS; }, 2000));
+		conv_core_stream_release(core.c, cr.stream_id, r.ring_slot);
+
+		conv_fake_find(&fa, 4)->fail_converts = true;
+		REQUIRE(submit(core.c, cr.stream_id));
+		// The rebind starts: A's stream_destroy is now sleeping, unlocked.
+		REQUIRE(wait_until([&] { return core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED); },
+		                   3000));
+		sleep_ms(100); // the lane is in do_rebind, inside A's 400 ms stream_destroy
+		CHECK(stats(core.c, cr.stream_id).rebinds == 0u); // still inside do_rebind
+
+		conv_submit_layout lay{};
+		lay.image_count = 1;
+		lay.width[0] = 64;
+		lay.height[0] = 32;
+		lay.format[0] = XRT_CONV_FMT_RGBA8_UNORM;
+		lay.color_space[0] = XRT_CONV_CS_SRGB;
+		lay.role[0] = XRT_CONV_IMG_COLOR;
+		conv_submit_slot slot{};
+		CHECK(conv_core_stream_begin_submit(core.c, cr.stream_id, &lay, &slot) ==
+		      XRT_ERROR_FEATURE_NOT_SUPPORTED); // refused mid-rebind
+
+		REQUIRE(wait_until([&] { return stats(core.c, cr.stream_id).rebinds == 1u; }, 3000));
+		REQUIRE(submit(core.c, cr.stream_id)); // accepted again once it is done
+		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&fa);
+	conv_fake_fini(&fb);
+}
 
 /*
  *

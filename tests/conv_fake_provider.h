@@ -68,6 +68,7 @@ struct conv_fake_provider
 	struct conv_fake_cap caps[CONV_FAKE_MAX_CAPS];
 	uint64_t generation;
 	uint32_t cancel_poll_ms; //!< job / warm cancel polling period (default 10)
+	uint32_t stream_destroy_ms; //!< stream_destroy() duration (holds a rebind open)
 
 	/* Instrumentation (read under mtx). */
 	uint32_t in_flight;

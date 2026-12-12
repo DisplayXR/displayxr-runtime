@@ -338,6 +338,7 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 	const struct conv_binding to = st->rebind;
 	st->rebind_pending = false;
 	st->converting = true; // keeps the stream ours while unlocked
+	st->rebinding = true;  // and no producer starts a write meanwhile
 	os_mutex_unlock(&core->streams_mtx);
 
 	release_provider_side(core, st);
@@ -361,6 +362,7 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 
 	os_mutex_lock(&core->streams_mtx);
 	st->converting = false;
+	st->rebinding = false;
 	if (ok) {
 		st->bind = to;
 		st->pipe = pipe;
@@ -1643,7 +1645,9 @@ conv_core_stream_begin_submit(struct conv_core *core,
 	os_mutex_lock(&core->streams_mtx);
 	struct conv_stream *st = find_locked(core, stream_id);
 	int32_t slot = -1;
-	if (st == NULL || !u_lift_mailbox_begin_submit(&st->mb, &slot)) {
+	// A rebind in progress owns the slots' registrations and the binding:
+	// refuse, as for two busy slots (the producer's next frame retries).
+	if (st == NULL || st->rebinding || !u_lift_mailbox_begin_submit(&st->mb, &slot)) {
 		os_mutex_unlock(&core->streams_mtx);
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
