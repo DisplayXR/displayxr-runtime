@@ -430,6 +430,30 @@ struct weave_latency_log
 	//! d3d11/d3d12 target destroy (the file-scope in-process logs survive a
 	//! session teardown and are reused by the next chain in the process), so
 	//! a refusal never follows a torn-down chain into the next one.
+	/*!
+	 * Start the offset at a value the chain's owner already knows, instead of
+	 * handing a horizon that is short by it until the first coverage verdict
+	 * (PO_EPOCH_ARMED armed horizons, ~17 s at 60/s). Measured on the service's
+	 * app-window chain at max frame latency 2 (2026-12-11, 40 s cube take):
+	 * the flip came two periods after the weave on 3709 of 3807 presents, the
+	 * horizon handed was one period for the first 17 s (short by 16.7 ms on
+	 * 882 of the first 890 weaves) and exact once the loop had stepped to +1.
+	 *
+	 * Only a start value: it applies while nothing has been learned (no step
+	 * taken, offset still 0), and the loop corrects it in either direction
+	 * under the same coverage rules as any other step. A refusal still
+	 * unlearns to +0.
+	 */
+	void
+	po_seed(int periods)
+	{
+		if (po_changes != 0 || po_applied != 0 || periods <= 0) {
+			return;
+		}
+		po_applied = periods > 4 ? 4 : periods;
+		po_win_n = 0;
+	}
+
 	void
 	po_gate_reset()
 	{
