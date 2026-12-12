@@ -1669,6 +1669,97 @@ def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class LicencePendingOnNetworkError(unittest.TestCase):
+    """fetch_terms: only a real mismatch delists a prerequisite. A network error is retried,
+    then the previously published licence is kept when the publisher's claim is unchanged,
+    else the prerequisite is declared only on this run and reported pending."""
+
+    URL = "https://example.invalid/EULA.txt"
+    SHA = "ab" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dxr-terms-")
+        p1 = mock.patch.object(gen_catalog, "TERMS_RETRY_BACKOFF_S", (0, 0, 0))
+        p2 = mock.patch.object(gen_catalog, "PREVIOUS_TERMS", {})
+        p3 = mock.patch.object(gen_catalog, "TERMS_PENDING", set())
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = 0
+
+    def flaky(self, fails, result=(6575, "ab" * 32)):
+        def dl(url, dest):
+            self.calls += 1
+            if self.calls <= fails:
+                raise urllib.error.URLError("connection reset")
+            return result
+        return dl
+
+    def fetch(self, want_sha=SHA, want_size=6575):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return gen_catalog.fetch_terms("LeiaSR Runtime", self.URL, want_sha, want_size, self.tmp, "t")
+
+    def test_a_transient_failure_is_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(2)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(t, {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575})
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_keeps_the_published_licence_when_the_claim_is_unchanged(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": self.SHA,
+                                                         "terms_size": 6575}
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 4)  # first try + 3 retries
+        self.assertEqual(t["terms_sha256"], self.SHA)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_with_a_changed_claim_is_declared_only_and_pending(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": "cd" * 32,
+                                                         "terms_size": 6575}
+        for kw in ({}, {"want_size": 9999}, {"want_sha": None}):
+            gen_catalog.TERMS_PENDING.clear()
+            with self.subTest(**{k: str(v) for k, v in kw.items()}), \
+                    mock.patch.object(gen_catalog, "download", self.flaky(99)):
+                if kw.get("want_size") == 9999:
+                    gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"]["terms_sha256"] = self.SHA
+                self.assertIsNone(self.fetch(**kw))
+                self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_no_previous_catalog_is_declared_only_and_pending(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_a_real_mismatch_delists_and_is_not_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(0, (6575, "ee" * 32))):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_previous_terms_are_read_from_a_schema2_catalog(self):
+        cat = {"items": [{"id": "leia-sr", "requires": [
+            {"kind": "runtime", "version": ">=2.0.0"},
+            {"kind": "external", "name": "LeiaSR Runtime", "terms_url": self.URL, "terms_sha256": self.SHA,
+             "terms_size": 6575},
+            {"kind": "external", "name": "No hash", "terms_url": self.URL}]}]}
+        self.assertEqual(gen_catalog.previous_terms_v2(cat),
+                         {"LeiaSR Runtime": {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575}})
+        self.assertEqual(gen_catalog.previous_terms_v2(None), {})
+
+    def test_pending_reports_a_sourced_prerequisite_listed_without_its_installer(self):
+        ext = {"name": "LeiaSR Runtime", "asset_source": {"manifest_url": "https://example.invalid/m.json"}}
+        items = {"leia-sr": {"external": [ext]}}
+        cat = {"items": [
+            {"id": "leia-sr", "requires": [{"kind": "external", "name": "LeiaSR Runtime"}]},
+            {"id": "other", "requires": [{"kind": "external", "name": "Something else"}]}]}
+        with mock.patch.object(gen_catalog, "V2_ITEMS", items):
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), ["leia-sr"])
+            cat["items"][0]["requires"][0]["asset"] = {"windows-x64": {}}
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), [])
+
+
 class LinuxAssets(unittest.TestCase):
     """ADR-064 step 5: a linux-x86_64 asset, listed only when its detached signature verifies."""
 

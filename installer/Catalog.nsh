@@ -119,7 +119,8 @@
 ;   A malformed /ACCEPT_LICENSES entry is dropped (so not accepted) and, since
 ;   .onInit has no log, logged when the install step runs and reported in
 ;   catalog-skipped.txt. dxr-get exit 45 (installed, but the acceptance could
-;   not be recorded) is reported the same way.
+;   not be recorded) is reported as installed, under "Installed, with a note",
+;   never as not installed.
 ;
 ; So an unattended install with no switch does exactly what it did before this
 ; file existed, which also means a runtime installer that dxr-get itself runs
@@ -244,6 +245,7 @@ Var DxrCatShown        ; 1 once the components page was shown
 Var DxrCatOffline      ; 1 once dxr-get reported no connection during install
 Var DxrCatRetry        ; 1 once an item failed for a connection reason (offline, a download)
 Var DxrCatSkipped      ; "name: reason" lines of what was not installed
+Var DxrCatNotes        ; "name: note" lines of what WAS installed, with something to say (exit 45)
 Var DxrCatExe          ; the dxr-get.exe the install step runs
 Var DxrCatAccept       ; ' --accept-license "<name>=<sha>"' for each accepted licence
 Var DxrCatLicMiss      ; 1 once an item was refused for a licence not accepted (exit 44)
@@ -418,6 +420,7 @@ Function DxrCatInit
 	StrCpy $DxrCatOffline 0
 	StrCpy $DxrCatRetry 0
 	StrCpy $DxrCatSkipped ""
+	StrCpy $DxrCatNotes ""
 	StrCpy $DxrCatIni ""
 	${GetParameters} $R0
 	ClearErrors
@@ -940,18 +943,19 @@ Function DxrCatLicenceChoose
 	${Loop}
 FunctionEnd
 
-; Get the [licence$R1] text for its page, once per run: catalog-terms.ps1
+; Get the [licence$R1] text for its page (once per run when it succeeds; a failure is
+; tried again each time the page is shown, so Back and Next retry it): catalog-terms.ps1
 ; (shared with the bundle installer) runs `dxr-get terms <name> --json` and
 ; checks the text again itself (hash, strict decoding, no control
 ; characters), then writes it to $PLUGINSDIR\licence<N>.txt. The answer is
-; kept in the INI (shown=ok|error, why=...), so Back and Next reuse it.
+; kept in the INI (shown=ok|error, why=...): a verified text is reused, a failure retried.
 ; in: $R1. Scratch: $R3-$R7.
 Function DxrCatLicenceFetch
 	ClearErrors
 	ReadINIStr $R3 "$DxrCatIni" "licence$R1" "shown"
 	ClearErrors
-	${If} $R3 != ""
-		Return
+	${If} $R3 == "ok"
+		Return ; a verified text is kept for the run; a failure is tried again when the page is shown again
 	${EndIf}
 	ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
 	ReadINIStr $R6 "$DxrCatIni" "licence$R1" "sha256"
@@ -1215,7 +1219,7 @@ Function DxrCatInstallOne
 	${ElseIf} $R3 == 45
 		; Installed. Only the record of the acceptance is missing: said, never silent.
 		DetailPrint "Catalog: $R9 - installed, but the record of the licence acceptance could not be written (dxr-get exit 45); it will be asked for again."
-		StrCpy $DxrCatSkipped "$DxrCatSkipped$R9: installed, but the licence acceptance was not recorded (dxr-get exit 45)$\r$\n"
+		StrCpy $DxrCatNotes "$DxrCatNotes$R9: installed, but the licence acceptance was not recorded (dxr-get exit 45); it will be asked for again$\r$\n"
 		Return
 	${ElseIf} $R3 == 50
 		StrCpy $R4 "dxr-get was not running elevated"
@@ -1277,7 +1281,10 @@ Function DxrCatInstallDefault
 	${ElseIf} $R3 == 30
 		StrCpy $R4 "a component's installer reported an error"
 	${ElseIf} $R3 == 45
-		StrCpy $R4 "installed, but the record of a licence acceptance could not be written; it will be asked for again"
+		; Installed: a note, never "NOT installed".
+		DetailPrint "Catalog: default set - installed, but the record of a licence acceptance could not be written (dxr-get exit 45); it will be asked for again."
+		StrCpy $DxrCatNotes "$DxrCatNotes/COMPONENTS=default: installed, but the record of a licence acceptance could not be written; it will be asked for again$\r$\n"
+		Return
 	${ElseIf} $R3 == 44
 		; The rest of the set was installed; these were not.
 		StrCpy $R4 "some items were skipped: licence not accepted (they install third-party software whose licence must be accepted first); the rest was installed"
@@ -1407,11 +1414,20 @@ Function DxrCatInstallChosen
 	dxr_cat_report:
 	; Report. The file is for an unattended caller; the finish page for a person.
 	${If} $DxrCatSkipped != ""
+	${OrIf} $DxrCatNotes != ""
 		ClearErrors
 		FileOpen $R0 "$INSTDIR\catalog-skipped.txt" w
 		${IfNot} ${Errors}
-			FileWrite $R0 "DisplayXR Setup ${VERSION}: the runtime was installed. These optional components were NOT installed:$\r$\n$\r$\n"
-			FileWrite $R0 "$DxrCatSkipped"
+			FileWrite $R0 "DisplayXR Setup ${VERSION}: the runtime was installed.$\r$\n"
+			${If} $DxrCatSkipped != ""
+				FileWrite $R0 "$\r$\nThese optional components were NOT installed:$\r$\n$\r$\n"
+				FileWrite $R0 "$DxrCatSkipped"
+			${EndIf}
+			${If} $DxrCatNotes != ""
+				; Installed (exit 45): never listed as "not installed".
+				FileWrite $R0 "$\r$\nInstalled, with a note:$\r$\n$\r$\n"
+				FileWrite $R0 "$DxrCatNotes"
+			${EndIf}
 			; Said only when it is true: a refused item (40, 41) is not cured
 			; by a connection.
 			${If} $DxrCatRetry == 1
@@ -1419,12 +1435,18 @@ Function DxrCatInstallChosen
 				FileWrite $R0 "  $\"$INSTDIR\dxr-get.exe$\" install <component>$\r$\n"
 			${EndIf}
 			${If} $DxrCatLicMiss == 1
-				FileWrite $R0 "$\r$\nA component refused for a licence not accepted installs software from another publisher. Run Setup again and accept its licence on the Third-party licences page, or pass /ACCEPT_LICENSES=$\"<name>=<sha256>$\" to an unattended Setup (the name and hash are in `dxr-get plan --for <component> --json`, prerequisites).$\r$\n"
+				FileWrite $R0 "$\r$\nA component refused for a licence not accepted installs software from another publisher. Run Setup again and accept its licence on its Licence page, or accept it later in the DisplayXR Dashboard or with displayxr-cli catalog install <component>, or pass /ACCEPT_LICENSES=$\"<name>=<sha256>$\" to an unattended Setup (the name and hash are in `dxr-get plan --for <component> --json`, prerequisites).$\r$\n"
 			${EndIf}
 			FileClose $R0
 		${EndIf}
 		ClearErrors
-		StrCpy $DxrCatFinishExtra "$\r$\n$\r$\nNot installed:$\r$\n$DxrCatSkipped"
+		StrCpy $DxrCatFinishExtra ""
+		${If} $DxrCatSkipped != ""
+			StrCpy $DxrCatFinishExtra "$\r$\n$\r$\nNot installed:$\r$\n$DxrCatSkipped"
+		${EndIf}
+		${If} $DxrCatNotes != ""
+			StrCpy $DxrCatFinishExtra "$DxrCatFinishExtra$\r$\n$\r$\nInstalled, with a note:$\r$\n$DxrCatNotes"
+		${EndIf}
 		${If} $DxrCatRetry == 1
 			StrCpy $DxrCatFinishExtra "$DxrCatFinishExtra$\r$\nRun Setup again with an internet connection to add what could not be downloaded."
 		${EndIf}

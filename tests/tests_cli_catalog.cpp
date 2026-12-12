@@ -1646,6 +1646,18 @@ TEST_CASE("catalog install of a current item: its declined prerequisite can be a
 	}
 }
 
+TEST_CASE("catalog install: exit 45 is installed, and the JSON says what changed", "[cli][catalog][terms]")
+{
+	Host h;
+	Result r = h.run({"install", "unrecorded", "--elevate", "--json"});
+	CHECK(r.exit == 45);
+	CHECK(h.elevated_runs == 1);
+	const cJSON *changed = r.at({"items", "0", "changed"});
+	REQUIRE(cJSON_IsArray(changed));
+	CHECK(cJSON_GetArraySize(changed) == 1);
+	CHECK(has(r.str({"items", "0", "message"}), "installed, but the evidence of the licence acceptance"));
+}
+
 TEST_CASE("catalog: a licence text is shown only as the exact bytes the accepted hash is of", "[cli][catalog][terms]")
 {
 	std::string text, why;

@@ -1090,7 +1090,10 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   and hashes it itself; the publisher's claim (the download manifest's `eula.sha256` and
   `size`, or GitHub's asset `digest` and `size`) must agree with the text, or the prerequisite
   is listed declared and detected only. A stale hash therefore never reaches clients, where
-  every engine would refuse the text (exit 21) and nothing could be installed.
+  every engine would refuse the text (exit 21) and nothing could be installed. A text that only
+  fails to download (a network error) is retried and, failing that, keeps the published licence
+  when the publisher's claim is unchanged, or is reported pending: only a real mismatch delists
+  (component-catalog.md).
 - **Catalog before engine.** An engine with this rule treats an installable prerequisite whose
   entry has `terms_url` and no `terms_sha256` (what catalogs published before it carry) as not
   installable. The live catalog must be republished with the hashes **before** a runtime
