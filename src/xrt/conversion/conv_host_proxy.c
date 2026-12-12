@@ -1714,8 +1714,9 @@ sup_main(void *ptr)
 			os_mutex_unlock(&p->m);
 			// The status first, as at bring-up: describe_all bumps the
 			// generation the core re-describes on, and the core reads both
-			// then. A provider whose platform came back (NeurD installed,
-			// read by a warm) bumps its generation for exactly this; with the
+			// then. A provider whose platform came back (the provider's
+			// inference runtime installed, read by a warm) bumps its
+			// generation for exactly this; with the
 			// bring-up status kept, the registry dropped it as PLATFORM_ABSENT
 			// while its capabilities read READY.
 			fetch_provider_status(p);

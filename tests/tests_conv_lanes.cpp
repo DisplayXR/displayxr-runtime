@@ -3456,6 +3456,40 @@ TEST_CASE("core: a retried row's warm is not failed again by the failure it is r
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("core: a first warm queued behind a failed sibling fails over at once (#2834)", "[conv_lanes]")
+{
+	// The views-mono and depth-video warms are queued on one provider; the
+	// first finds the module unusable and the provider reports every
+	// capability FAILED. Depth-video's own warm has not run, and it retries
+	// nothing: the row follows the provider within a tick, so selection moves
+	// on, instead of waiting for that warm to run and fail (or the watchdog,
+	// if the warm ahead of it hangs).
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *views =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	conv_fake_cap *depth =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	views->warm_ms = 1500; // the warm ahead, still running when the provider gives up
+	depth->warm_ms = 10;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 1000));
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING); // its warm queued behind views-mono's
+
+		conv_fake_set_state(&f, 4, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 500));
+		CHECK(f.warms == 1u); // depth-video's own warm has not started
+		CHECK(row_state(core, 0, 4) == XRT_CONV_STATE_FAILED);
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("core: a platform-absent provider's cold rows are re-checked while it reads retryable", "[conv_lanes]")
 {
 	// NeurD reinstalled under a running service: the respawned host probed

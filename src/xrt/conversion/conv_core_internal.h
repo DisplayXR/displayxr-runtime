@@ -207,6 +207,9 @@ struct conv_warm_op
 	uint32_t epoch;  //!< host epoch at submit: a crash casualty is not a warm failure
 	bool busy;
 	bool cancel;
+	//! The warm retries a FAILED row (its backoff timer, `conv warm`, a create's
+	//! retry): until it runs, the provider may still answer the failure it retries.
+	bool retry;
 };
 
 //! conv_host::event_ud of a provider's host.
