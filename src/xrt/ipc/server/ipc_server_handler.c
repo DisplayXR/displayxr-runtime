@@ -8301,10 +8301,16 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
                                   const struct xrt_weave_present_feedback *feedback)
 {
 	IPC_TRACE_MARKER();
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	// Also sent by the runtime's own client library for a session that presents
+	// its woven frames itself (ADR-029 client-presents): any class may report,
+	// and a report only ever times the caller's own session.
+#else
 	xrt_result_t auth = require_present_owner(ics, "weave_present_feedback");
 	if (auth != XRT_SUCCESS) {
 		return auth;
 	}
+#endif
 	if (ics->xc == NULL) {
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
 	}

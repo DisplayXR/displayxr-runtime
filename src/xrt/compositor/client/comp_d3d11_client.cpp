@@ -975,6 +975,7 @@ static void
 client_d3d11_transparent_present(struct client_d3d11_compositor *c)
 {
 	comp_d3d_transparent_presenter_present(c->transparent);
+	comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->xcn->base);
 }
 
 static xrt_result_t

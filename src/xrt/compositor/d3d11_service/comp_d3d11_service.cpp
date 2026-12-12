@@ -15278,6 +15278,32 @@ svc_presenter_weave_lat(struct d3d11_multi_compositor *mc,
 	return nullptr;
 }
 
+//! Forward horizon of the weave about to run for a session whose frames are
+//! presented by the CALLER (the browser's weave submit, an IPC client's own
+//! transparent present): from the present times the caller reported
+//! (comp_d3d11_service_weave_present_feedback), on their vsync grid, else the
+//! median interval, else 0 = unknown. Stores the weave start and the stated
+//! scan-out for the fence value this weave will signal.
+static inline uint64_t
+svc_pf_begin_weave(struct d3d11_service_compositor *c)
+{
+	const uint64_t pf_start_ns = (uint64_t)os_monotonic_get_ns();
+	const uint64_t pf_max_ns = 200ULL * U_TIME_1MS_IN_NS; // same bound as the Android engine
+	uint64_t pf_horizon_ns = 0;
+	if (c->render.weave_pf_seen) {
+		pf_horizon_ns = comp_weave_pf_predict_grid(&c->render.weave_pf, pf_start_ns, pf_start_ns);
+		if (pf_horizon_ns == 0 || pf_horizon_ns > pf_max_ns) {
+			pf_horizon_ns = comp_weave_pf_predict(&c->render.weave_pf, pf_start_ns);
+		}
+		if (pf_horizon_ns > pf_max_ns) {
+			pf_horizon_ns = 0; // a wrong fence/present-time correlation, not a horizon
+		}
+	}
+	c->render.weave_pf_start_ns = pf_start_ns;
+	c->render.weave_pf_stated_ns = pf_horizon_ns != 0 ? pf_start_ns + pf_horizon_ns : 0;
+	return pf_horizon_ns;
+}
+
 //! Resolve the flip that carried @p log's last weave. No-op when the presenter
 //! has no chain of its own. The saturation governor stays SHARED: its inputs
 //! (display period, render-tick interval) are properties of the panel and the
@@ -24218,6 +24244,10 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 			xrt_display_processor_d3d11_set_frame_timing(dp, replay_r,
 			                                             (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
 		}
+		// The client presents this frame itself and reports when each fence
+		// value reached the screen (comp_d3d_transparent_present.cpp), so the
+		// forward horizon comes from those reports; 0 = unknown until they flow.
+		xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c));
 		xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), in_srv, c->pipe_content_w,
 		                                          c->pipe_content_h, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM,
 		                                          target_w, target_h, 0, 0, 0, 0);
@@ -24281,6 +24311,8 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 	// wedged the render thread in #1017, bounded here to this client's own thread.
 	if (wove) {
 		c->render.transparent_output_value++;
+		comp_weave_pf_record_stated(&c->render.weave_pf, c->render.transparent_output_value,
+		                            c->render.weave_pf_start_ns, c->render.weave_pf_stated_ns);
 		sys->context->Signal(c->render.transparent_output_fence.get(), c->render.transparent_output_value);
 	}
 }
@@ -33288,23 +33320,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// own default. Before this the DP was told nothing here, and on the shared
 	// panel DP it kept whatever the last compose or direct weave had left.
 	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
-	{
-		const uint64_t pf_start_ns = (uint64_t)os_monotonic_get_ns();
-		const uint64_t pf_max_ns = 200ULL * U_TIME_1MS_IN_NS; // same bound as the Android engine
-		uint64_t pf_horizon_ns = 0;
-		if (c->render.weave_pf_seen) {
-			pf_horizon_ns = comp_weave_pf_predict_grid(&c->render.weave_pf, pf_start_ns, pf_start_ns);
-			if (pf_horizon_ns == 0 || pf_horizon_ns > pf_max_ns) {
-				pf_horizon_ns = comp_weave_pf_predict(&c->render.weave_pf, pf_start_ns);
-			}
-			if (pf_horizon_ns > pf_max_ns) {
-				pf_horizon_ns = 0; // a wrong fence/present-time correlation, not a horizon
-			}
-		}
-		c->render.weave_pf_start_ns = pf_start_ns;
-		c->render.weave_pf_stated_ns = pf_horizon_ns != 0 ? pf_start_ns + pf_horizon_ns : 0;
-		xrt_display_processor_d3d11_set_predicted_scanout(dp, pf_horizon_ns);
-	}
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c));
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
 	// here and the on-change rule still holds.

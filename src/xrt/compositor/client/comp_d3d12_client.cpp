@@ -924,6 +924,7 @@ client_d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_syn
 		    c->timeline_semaphore_value);            //
 		if (xret == XRT_SUCCESS) {
 			comp_d3d_transparent_presenter_present(c->transparent); // #573
+			comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->xcn->base);
 		}
 		return xret;
 	}
@@ -949,6 +950,7 @@ client_d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_syn
 	xret = xrt_comp_layer_commit(&c->xcn->base, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
 	if (xret == XRT_SUCCESS) {
 		comp_d3d_transparent_presenter_present(c->transparent); // #573
+		comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->xcn->base);
 	}
 	return xret;
 }
