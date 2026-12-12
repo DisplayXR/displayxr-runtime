@@ -287,7 +287,7 @@ workspace_watch_thread_body(LPVOID param)
 	if (s_workspace_pi.hProcess != NULL) {
 		if (!DuplicateHandle(GetCurrentProcess(), s_workspace_pi.hProcess,
 		                     GetCurrentProcess(), &h,
-		                     SYNCHRONIZE, FALSE, 0)) {
+		                     SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
 			h = NULL;
 		}
 	}
@@ -300,12 +300,18 @@ workspace_watch_thread_body(LPVOID param)
 	WaitForSingleObject(h, INFINITE);
 	DWORD exit_code = 0;
 	const bool have_code = GetExitCodeProcess(h, &exit_code) != 0;
+	const DWORD code_err = have_code ? 0 : GetLastError();
 	CloseHandle(h);
 	const ULONGLONG lived_ms = GetTickCount64() - s_workspace_spawn_tick;
 
 	s_workspace_running = false;
 
-	OW("Workspace controller process exited");
+	if (have_code) {
+		OW("Workspace controller process exited (code %lu after %llu ms)", (unsigned long)exit_code,
+		   (unsigned long long)lived_ms);
+	} else {
+		OW("Workspace controller process exited (exit code not readable, error %lu)", (unsigned long)code_err);
+	}
 
 	/*
 	 * A controller that fails within seconds of its launch never showed a
