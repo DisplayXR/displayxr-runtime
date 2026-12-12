@@ -431,6 +431,48 @@ struct weave_latency_log
 	//! session teardown and are reused by the next chain in the process), so
 	//! a refusal never follows a torn-down chain into the next one.
 	/*!
+	 * The scan-out (QPC) of a weave that would start at @p weave_qpc: the same
+	 * grid snap and learned offset as predict_weave_to_scanout_ns(), for a
+	 * start time that is not now, and with no effect on the horizon ledger.
+	 * It is what a frame loop needs to tell an app when the frame it is about
+	 * to render will be shown. 0 = no grid yet, or a start time the grid does
+	 * not cover (before the last vblank seen, or more than a second after).
+	 *
+	 * May be called from a thread other than the one that feeds the log: it
+	 * reads a handful of scalars the feeding thread rewrites once per present,
+	 * each one valid by itself.
+	 */
+	uint64_t
+	scanout_qpc_for_weave_at(uint64_t weave_qpc) const
+	{
+		const uint64_t sync = last_sync_qpc;
+		const uint64_t per = refresh_period_qpc;
+		if (sync == 0 || per == 0 || weave_qpc <= sync) {
+			return 0;
+		}
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		if (weave_qpc - sync > (uint64_t)f.QuadPart) {
+			return 0;
+		}
+		uint64_t head = headroom_qpc != 0 ? headroom_qpc : headroom_repaint_qpc;
+		const uint64_t head_min = (uint64_t)f.QuadPart / 1000; // 1 ms
+		if (head < head_min) {
+			head = head_min;
+		}
+		if (head > per) {
+			head = per;
+		}
+		const uint64_t ready = weave_qpc + head;
+		uint64_t target = sync + ((ready - sync) / per + 1) * per;
+		const int po = po_applied;
+		if (po_enabled == PO_ON && po > 0) {
+			target += (uint64_t)po * per;
+		}
+		return target;
+	}
+
+	/*!
 	 * Start the offset at a value the chain's owner already knows, instead of
 	 * handing a horizon that is short by it until the first coverage verdict
 	 * (PO_EPOCH_ARMED armed horizons, ~17 s at 60/s). Measured on the service's
