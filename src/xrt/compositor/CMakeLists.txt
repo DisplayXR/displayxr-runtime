@@ -86,7 +86,7 @@ if(XRT_HAVE_D3D11 OR XRT_HAVE_D3D12)
 		comp_client PRIVATE client/comp_d3d_transparent_present.cpp
 				    client/comp_d3d_transparent_present.h
 		)
-	target_link_libraries(comp_client PRIVATE d3d11 dxgi dcomp)
+	target_link_libraries(comp_client PRIVATE d3d11 dxgi dcomp dwmapi)
 endif()
 
 if(XRT_HAVE_D3D11)
