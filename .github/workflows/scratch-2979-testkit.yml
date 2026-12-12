@@ -16,164 +16,20 @@ env:
   INSTALLER_SHA: 3ff4602181862a08d1ec620d4156223c52d9a8db
 
 jobs:
-  engine:
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ilammy/msvc-dev-cmd@v1
-      - name: Compile dxr-get with the throwaway root key
-        shell: cmd
-        run: |
-          cd src\xrt\targets\get
-          set EXT=..\..\..\external
-          cl /nologo /O2 /MT /W3 /std:c11 /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
-            "/DDXR_GET_PLATFORM=\"windows-x64\"" "/DDXR_GET_TEST_ROOT_KEY_HEX=\"%TEST_ROOT_KEY%\"" ^
-            /I%EXT%\monocypher /I%EXT%\cjson /I..\..\auxiliary ^
-            get_main.c get_core.c get_verify.c get_sig.c get_terms_text.c ^
-            %EXT%\monocypher\monocypher.c %EXT%\monocypher\monocypher-ed25519.c %EXT%\cjson\cjson\cJSON.c ^
-            ..\..\auxiliary\util\u_sha256.c ^
-            get_os_win.c get_http_win.c get_verify_win.c get_detect_win.c get_probe_win.c get_terms_store.c ^
-            /Fe:%GITHUB_WORKSPACE%\dxr-get-TESTKEY.exe ^
-            /link /MANIFEST:EMBED /MANIFESTINPUT:..\common\dpi_aware.manifest ^
-            winhttp.lib wintrust.lib crypt32.lib bcrypt.lib setupapi.lib shell32.lib ole32.lib advapi32.lib wtsapi32.lib
-          if errorlevel 1 exit /b 1
-      - name: It is a test-root build
-        shell: bash
-        run: |
-          set +e
-          ./dxr-get-TESTKEY.exe --catalog 'C:\no\such.json' list > out.txt 2>&1; echo "exit $?"
-          cat out.txt
-          grep -q "TEST ROOT KEY BUILD" out.txt
-      - uses: actions/upload-artifact@v6
-        with: { name: dxr-get-TESTKEY, path: dxr-get-TESTKEY.exe, retention-days: 14, if-no-files-found: error }
-
-  catalog:
-    runs-on: windows-latest
-    defaults: { run: { shell: bash } }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - run: python -m pip install --quiet cryptography
-      - name: Generate the catalogs with this branch's gen_catalog (UNSIGNED)
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          python scripts/gen_catalog.py generate --no-sign --out out --out-v2 out-v2 \
-            --download-dir "$RUNNER_TEMP/catalog-dl" \
-            --previous https://updates.displayxr.org/catalog/v1/stable.json \
-            --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json 2>&1 | tee gen.log
-          python scripts/gen_catalog.py pending out/stable.json --v2 out-v2/stable.json | tee pending.txt
-          python - <<'PY'
-          import json
-          c = json.load(open("out-v2/stable.json", encoding="utf-8"))
-          for i in c["items"]:
-              for r in i.get("requires", []):
-                  if r.get("kind") == "external":
-                      print(i["id"], "|", r["name"], "| asset:", bool(r.get("asset")), "| terms_sha256:", r.get("terms_sha256"))
-          PY
-      - uses: actions/upload-artifact@v6
-        with:
-          name: catalog-unsigned
-          path: |
-            out-v2/stable.json
-            gen.log
-            pending.txt
-          retention-days: 14
-          if-no-files-found: error
-
-  runtime:
-    needs: engine
-    runs-on: windows-2022
-    env: { GH_TOKEN: '${{ github.token }}' }
-    steps:
-      - uses: actions/checkout@v5
-        with: { submodules: recursive, lfs: true, fetch-depth: 0 }
-      - name: Configure vcpkg binary cache
-        id: vcpkg-bincache
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'vcpkg-bincache'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_BINARY_SOURCES=clear;files,$dir,readwrite"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "dir=$dir"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "image=$env:ImageOS-$env:ImageVersion"
-      - uses: actions/cache/restore@v4
-        with:
-          path: ${{ steps.vcpkg-bincache.outputs.dir }}
-          key: vcpkg-bin-x64-windows-5d90b0d5-${{ steps.vcpkg-bincache.outputs.image }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-overlay-ports/**', 'cmake/vcpkg-overlay-triplets/**') }}
-          restore-keys: |
-            vcpkg-bin-x64-windows-5d90b0d5-
-      - uses: lukka/run-vcpkg@v11
-        with:
-          vcpkgDirectory: '${{ github.workspace }}/vcpkg'
-          vcpkgGitCommitId: '5d90b0d5d0317336e65662f2bf0d671b0902c632'
-          vcpkgJsonGlob: 'vcpkg.json'
-      - name: Provision glslangValidator
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows --x-manifest-root="$env:GITHUB_WORKSPACE"
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed ($LASTEXITCODE)" }
-          $tool = Get-ChildItem -Path "$env:GITHUB_WORKSPACE" -Recurse -Include glslangValidator.exe,glslang.exe -ErrorAction SilentlyContinue |
-                  Where-Object { $_.FullName -match '[\\/]tools[\\/]' } | Select-Object -First 1
-          Add-Content -Path $env:GITHUB_PATH -Value $tool.Directory.FullName
-      - uses: ilammy/msvc-dev-cmd@v1
-      - name: Install OpenXR loader
-        run: |
-          $openxrVersion = "1.1.63"
-          Invoke-WebRequest -Uri "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-$openxrVersion/openxr_loader_windows-$openxrVersion.zip" -OutFile openxr_loader.zip
-          Expand-Archive -Path openxr_loader.zip -DestinationPath openxr_sdk -Force
-      - name: Generate
-        run: |
-          cmake -S . -B build -G "Ninja Multi-Config" `
-            -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_MANIFEST_FEATURES=gui -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON `
-            -DCMAKE_INSTALL_PREFIX=_package -DXRT_BUILD_INSTALLER=ON `
-            -DXRT_FEATURE_SERVICE=ON -DXRT_FEATURE_HYBRID_MODE=ON `
-            -DOpenXR_ROOT="${{ github.workspace }}/openxr_sdk" -DBUILD_NUM="${{ github.run_number }}"
-      - name: Build
-        run: cmake --build build --config Release --target install
-      - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: '10.x' }
-      - name: Publish the Dashboard into the package
-        shell: pwsh
-        run: >-
-          dotnet publish src/dashboard/DisplayXR.Dashboard/DisplayXR.Dashboard.csproj
-          -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true -p:PublishTrimmed=false -p:EnableCompressionInSingleFile=true
-          -o _package/bin --nologo
-      - name: Production installer first (the target is untouched)
-        run: cmake --build build --config Release --target installer
-      - uses: actions/download-artifact@v5
-        with: { name: dxr-get-TESTKEY, path: testkey }
-      - name: Swap in the test-root dxr-get and pack again
-        shell: bash
-        run: |
-          set -euo pipefail
-          prod=$(ls _package/DisplayXRSetup-*.exe); base=$(basename "$prod" .exe)
-          mkdir -p kit; mv "$prod" "kit/$base-PRODUCTION-ENGINE.exe.unused"
-          cp _package/bin/dxr-get.exe kit/dxr-get-PRODUCTION.exe
-          cp testkey/dxr-get-TESTKEY.exe _package/bin/dxr-get.exe
-          cmake --build build --config Release --target installer
-          mv "$prod" "kit/$base-TESTKEY.exe"
-          rm -f kit/*.unused
-          cp _package/bin/displayxr-cli.exe kit/
-          cp _package/bin/displayxr-dashboard.exe kit/ || echo "no dashboard exe"
-          # The test installer carries the test engine.
-          mkdir x && 7z x -y -ox "kit/$base-TESTKEY.exe" '$PLUGINSDIR/dxr-get.exe' 'dxr-get.exe' -r > /dev/null || true
-          find x -name dxr-get.exe -exec sha256sum {} \; ; sha256sum testkey/dxr-get-TESTKEY.exe
-          ls -la kit
-      - uses: actions/upload-artifact@v6
-        with: { name: runtime-TESTKEY, path: kit, retention-days: 14, if-no-files-found: error }
-
+  # engine / catalog / runtime were built by run 48959775766 (this file at f03031976);
+  # this second pass builds only the bundle from that run's artifacts.
   bundle:
-    needs: runtime
     runs-on: windows-2022
     env: { GH_TOKEN: '${{ github.token }}' }
     steps:
       - uses: actions/checkout@v5
         with: { repository: DisplayXR/displayxr-installer, ref: '${{ env.INSTALLER_SHA }}' }
-      - uses: actions/download-artifact@v5
-        with: { name: runtime-TESTKEY, path: kit }
+      - name: Artifacts of run 48959775766
+        shell: bash
+        run: |
+          gh run download 48959775766 -R DisplayXR/displayxr-runtime -n runtime-TESTKEY -D kit
+          gh run download 48959775766 -R DisplayXR/displayxr-runtime -n dxr-get-TESTKEY -D kit
+          ls -la kit
       - name: Point build-bundle.bat at the test runtime installer and test dxr-get
         shell: pwsh
         run: |
