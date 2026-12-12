@@ -1613,6 +1613,39 @@ shown(const std::string &answer, const char *want, std::string *text, std::strin
 
 } // namespace
 
+TEST_CASE("catalog install of a current item: its declined prerequisite can be accepted later", "[cli][catalog][terms]")
+{
+	Host h;
+	SECTION("not accepted: 44, and how to accept is said")
+	{
+		Result r = h.run({"install", "licensed-current"});
+		CHECK(r.exit == 44);
+		CHECK(h.elevated_runs == 0);
+		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+	}
+	SECTION("accepted at the terminal: installed, and said as the prerequisite, never \"nothing to do\"")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed-current"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		CHECK(h.elevated_runs == 1);
+		CHECK(has(
+		    r.out,
+		    "licensed-current: already at the catalog's version; installed its prerequisite Fixture runtime"));
+		CHECK_FALSE(has(r.out, "nothing to do, already"));
+	}
+	SECTION("--json says prerequisites_only")
+	{
+		Result r =
+		    h.run({"install", "licensed-current", "--accept-license", FIXTURE_ACCEPT, "--elevate", "--json"});
+		CHECK(r.exit == 0);
+		CHECK(has(r.str({"items", "0", "message"}), "installed its prerequisite Fixture runtime"));
+		CHECK(cJSON_IsTrue(r.at({"items", "0", "prerequisites_only"})));
+	}
+}
+
 TEST_CASE("catalog: a licence text is shown only as the exact bytes the accepted hash is of", "[cli][catalog][terms]")
 {
 	std::string text, why;

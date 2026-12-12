@@ -1985,6 +1985,106 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 	}
 }
 
+// `install <id>` with prereqs_of_current (what dxr-get's install verb sets): accepting a declined
+// licence later must install the prerequisite even though the item itself is current.
+const dxr_plan &
+plan_named(Cat &cat, Machine &m, const char *x, std::vector<std::string> accept, bool prereqs_of_current = true)
+{
+	static dxr_acceptance acc[DXR_MAX_ACCEPT];
+	int n = 0;
+	for (const auto &a : accept) {
+		REQUIRE(dxr_acceptance_parse(a.c_str(), &acc[n]));
+		n++;
+	}
+	dxr_plan &p = fresh_plan();
+	dxr_env e = m.env();
+	dxr_plan_opts opts = {true, acc, n, prereqs_of_current};
+	dxr_make_plan(&cat.c, &e, x, nullptr, DXR_PLAN_INSTALL, &opts, &p);
+	return p;
+}
+
+TEST_CASE("licence acceptance: install <id> of a CURRENT item installs its missing prerequisite (accept later)",
+          "[get][terms]")
+{
+	const std::string body = lc_with_terms(TERMS_URL);
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.2.0"; // current
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+
+	SECTION("without the option (every other caller): nothing to do, as before")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {}, false);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+		CHECK_FALSE(p.prerequisites_only);
+	}
+	SECTION("the prerequisite is missing, its licence not accepted: 44, nothing runs")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {});
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		const dxr_step *own = step(p, "leia-conversion", DXR_STEP_ITEM);
+		REQUIRE(own != nullptr);
+		CHECK_FALSE(dxr_step_needs_work(own)); // the item itself is not reinstalled
+	}
+	SECTION("accepted: only the prerequisite runs, and the result says so (not \"nothing to do\")")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {accept_v1});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prerequisites_only);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PREREQS_ONLY);
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_OK)) ==
+		      "prerequisite_installed");
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_TERMS_NOT_RECORDED)) ==
+		      "prerequisite_installed_unrecorded");
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_DOWNLOAD)) == "failed");
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(dxr_step_needs_work(x));
+		CHECK_FALSE(dxr_step_needs_work(step(p, "leia-conversion", DXR_STEP_ITEM)));
+		cJSON *doc = cJSON_Parse(json(p).c_str());
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(doc, "prerequisites_only")));
+		CHECK(std::string(cJSON_GetObjectItem(prereq_row(doc), "action")->valuestring) == "install");
+		cJSON_Delete(doc);
+	}
+	SECTION("list --json: the current item's row says its missing prerequisite would be installed")
+	{
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *lc = row(all, "leia-conversion");
+		REQUIRE(lc != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(lc, "state")->valuestring) == "current");
+		const cJSON *q = prereq_row(lc);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q, "met")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == "install");
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "needs_acceptance")));
+		cJSON_Delete(all);
+	}
+	SECTION("a present copy the catalog would replace is NOT replaced for a current item")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0+207.36565b7";
+		m.sz[key + "\\"] = "C:\\Program Files\\LeiaInc\\NeurD";
+		m.sz[key + "\\Edition"] = "internal";
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {accept_v1});
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+		CHECK_FALSE(p.prerequisites_only);
+	}
+	SECTION("the prerequisite is present: nothing to do")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.1-v0.5.1-leia1-DEV+214.4278742";
+		m.sz[key + "\\Edition"] = "leia";
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {});
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+	}
+}
+
 TEST_CASE("licence acceptance: unattended passes leave the item out and go on", "[get][terms]")
 {
 	Machine m;

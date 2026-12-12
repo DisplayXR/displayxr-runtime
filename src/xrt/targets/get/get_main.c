@@ -1332,7 +1332,14 @@ install_one(const struct dxr_catalog *c,
 		// skipped in the plan and does not fail the rest.
 		dxr_make_default_plan(c, &k_env, opts, &p);
 	} else {
-		dxr_make_plan(c, &k_env, arg, min_runtime, DXR_PLAN_INSTALL, opts, &p);
+		// A named item: a missing prerequisite is installed even when the item
+		// itself is current (accepting a declined licence later).
+		struct dxr_plan_opts named = {0};
+		if (opts != NULL) {
+			named = *opts;
+		}
+		named.prereqs_of_current = true;
+		dxr_make_plan(c, &k_env, arg, min_runtime, DXR_PLAN_INSTALL, &named, &p);
 	}
 	char *js = json ? dxr_plan_json(&p) : NULL;
 	if (json && !multi) {
@@ -1374,6 +1381,9 @@ install_one(const struct dxr_catalog *c,
 		dxr_log("%s: nothing fetchable in the catalog -- %s\n", what, p.gate_reason);
 		r = DXR_GET_NOT_FETCHABLE;
 		break;
+	case DXR_INSTALL_PREREQS_ONLY:
+		dxr_log("%s: current; installing its missing prerequisite\n", what);
+		/* fall through */
 	default:
 		(void)snprintf(hint, sizeof(hint), "dxr-get install %s", use_default ? "--default" : arg);
 		r = execute_plan(c, &p, no_start, hint);
