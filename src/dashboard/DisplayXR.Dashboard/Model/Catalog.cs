@@ -21,18 +21,31 @@ namespace DisplayXR.Dashboard.Model;
 /// machine is an edition the catalog replaces with its own build as the item installs
 /// (ADR-064 §6 Amendment 1), <c>keep</c> when this machine's setting keeps it. An engine that
 /// predates the field sends none: read as <c>none</c>.
+///
+/// <para>Third-party licence acceptance (dxr-get.md): a prerequisite with its own licence
+/// (<paramref name="TermsUrl"/> + <paramref name="TermsSha256"/>, the hash of exactly that text) is
+/// installed, updated or replaced only once the user accepted that text.
+/// <paramref name="NeedsAcceptance"/>: its installer would run and no acceptance of this
+/// <paramref name="TermsSha256"/> is recorded on the machine. <paramref name="TermsAccepted"/>: one is.</para>
 /// </summary>
-public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none", string? TermsUrl = null)
+public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none", string? TermsUrl = null,
+                                   string? TermsSha256 = null, long TermsSize = 0, bool TermsAccepted = false, bool NeedsAcceptance = false)
 {
     /// <summary>
     /// The licence of the build installed with the item (<c>terms_url</c>), when its installer
     /// will run: absent and included, or replaced. That installer runs silently, so its own
-    /// licence page is never shown; this is where the user reads it. Https only.
+    /// licence page is never shown; the Dashboard shows it, and asks for acceptance, instead. Https only.
     /// </summary>
     public Uri? Terms => (WillUpdate || (!Met && Installable)) && SafeUrl.TryHttps(TermsUrl, out var u) ? u : null;
 
     /// <summary>Installing (or updating) the item also updates the copy on this machine.</summary>
     public bool WillUpdate => Action == "update";
+
+    /// <summary>The line under the licence link: what accepting it means, or that it was accepted.</summary>
+    public string TermsLine(string itemName) => NeedsAcceptance
+        ? $"Requires accepting {Name}'s licence. You are asked to read and accept it before {itemName} installs."
+        : TermsAccepted ? $"Requires accepting {Name}'s licence: this version of it was accepted on this machine."
+        : $"Requires accepting {Name}'s licence.";
 
     /// <summary>The chip of its row in "Works together with".</summary>
     public (string Text, Level Level) Chip => WillUpdate ? ("Update", Level.Info)
@@ -44,10 +57,23 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
         : Installable ? "Installed for you together with this item."
         : SafeUrl.TryHttps(InfoUrl, out var u) ? $"Get it from {u!.Host}, then come back."
         : "Get it from its maker, then come back.";
+
+    /// <summary>One <c>prerequisites[]</c> entry of <c>list --json</c> or of a plan, read tolerantly. Null when it has no name.</summary>
+    public static CatalogPrereq? From(JsonElement p)
+    {
+        if (p.ValueKind != JsonValueKind.Object || p.Str("name").Length == 0) return null;
+        return new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none"),
+                                 p.StrOrNull("terms_url"), p.StrOrNull("terms_sha256"), p.Long("terms_size"), p.Bool("terms_accepted"),
+                                 p.Bool("needs_acceptance"));
+    }
+
+    /// <summary>The <c>prerequisites</c> array of an item or a plan.</summary>
+    public static CatalogPrereq[] ListFrom(JsonElement owner) =>
+        owner.Arr("prerequisites").Select(From).Where(p => p is not null).Select(p => p!).ToArray();
 }
 
 /// <summary>What the main button of an item does.</summary>
-public enum CatalogAction { None, Install, Update, OpenListing }
+public enum CatalogAction { None, Install, Update, OpenListing, InstallPrerequisite }
 
 /// <summary>
 /// One item of <c>dxr-get list --json</c>. Every field is the engine's; a field an older
@@ -96,7 +122,17 @@ public sealed record CatalogItem(
         : HasUpdate && Installable ? CatalogAction.Update
         : !IsInstalled && Installable ? CatalogAction.Install
         : !IsInstalled && SafeUrl.TryHttps(Listing, out _) ? CatalogAction.OpenListing
+        : IsInstalled && Installable && MissingPrerequisite is not null ? CatalogAction.InstallPrerequisite
         : CatalogAction.None;
+
+    /// <summary>
+    /// Installed and current, but a prerequisite it needs is missing and the catalog can install it
+    /// (e.g. its licence was declined in a setup program): <c>install &lt;id&gt;</c> installs just that
+    /// prerequisite, through the licence dialog (dxr-get.md § Third-party licence acceptance). The
+    /// engine says so with the prerequisite's <c>action</c> "install" on the item's row.
+    /// </summary>
+    public CatalogPrereq? MissingPrerequisite =>
+        Prerequisites.FirstOrDefault(p => !p.Met && p.Installable && p.Action == "install");
 
     /// <summary>
     /// Only what the engine installed (a receipt) AND can remove (the engine's <c>can_uninstall</c>:
@@ -117,7 +153,7 @@ public sealed record CatalogItem(
     {
         get
         {
-            long bytes = !IsInstalled || HasUpdate
+            long bytes = !IsInstalled || HasUpdate || Action == CatalogAction.InstallPrerequisite
                 ? (Download > 0 ? Download : InstallSize > 0 ? InstallSize : Size)
                 : Size;
             return bytes > 0 ? CatalogText.Bytes(bytes) : null;
@@ -245,9 +281,7 @@ public sealed record CatalogList(int Schema, IReadOnlyList<CatalogItem> Items)
                     e.Long("size"), e.Long("download"),
                     // An engine that predates the field judges nothing: the install itself will say.
                     e.Has("compatible") ? e.Bool("compatible") : true, e.StrOrNull("incompatible_reason"),
-                    e.Arr("prerequisites").Where(p => p.ValueKind == JsonValueKind.Object && p.Str("name").Length > 0)
-                        .Select(p => new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none"), p.StrOrNull("terms_url")))
-                        .ToArray(),
+                    CatalogPrereq.ListFrom(e),
                     e.Bool("can_uninstall"), e.Bool("research"), e.Long("install_size")))
                 .ToArray();
             list = new CatalogList(root.Int("schema"), items);
@@ -352,6 +386,12 @@ public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string T
     /// </summary>
     public System.Threading.Tasks.Task<int>? StillRunning { get; init; }
 
+    /// <summary>
+    /// Exit 44 (the list was stale, or another machine-wide change): the prerequisites of the item's
+    /// plan whose licence must be accepted first, from the engine's own plan. Null when unknown.
+    /// </summary>
+    public IReadOnlyList<CatalogPrereq>? AcceptanceNeeded { get; init; }
+
     /// <summary>The list may have changed: re-read it.</summary>
     public bool Changed => Ok;
 }
@@ -360,7 +400,8 @@ public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string T
 public static class CatalogExit
 {
     public const int Ok = 0, Usage = 2, Offline = 10, BadSignature = 11, DownloadFailed = 20, VerifyFailed = 21,
-        InstallerFailed = 30, NotFetchable = 40, Incompatible = 41, NoReceipt = 42, CannotUninstall = 43, NeedsAdmin = 50;
+        InstallerFailed = 30, NotFetchable = 40, Incompatible = 41, NoReceipt = 42, CannotUninstall = 43,
+        NeedsAcceptance = 44, TermsNotRecorded = 45, NeedsAdmin = 50;
 
     public static CatalogOutcome Describe(CatalogVerb verb, int code, string name)
     {
@@ -378,7 +419,7 @@ public static class CatalogExit
             DownloadFailed => new(false, Level.Info, "The download didn't finish",
                 $"Nothing was installed. What was downloaded is kept, so trying again picks up where it stopped.", code),
             VerifyFailed => new(false, Level.Warn, "The download couldn't be verified",
-                $"The file for {name} did not match what its publisher signed, so it was not installed. Nothing was changed. Try again later.", code),
+                $"A file for {name} (its installer, or the text of a licence it needs accepted) did not match what the Catalog names, so it was not installed. Nothing was changed. Try again later.", code),
             InstallerFailed => new(false, Level.Warn,
                 removing ? $"{name} could not be removed" : $"{name} did not finish installing",
                 removing ? "Its uninstaller did not finish. Close apps that use it and try again, or remove it from Windows Settings > Apps."
@@ -391,6 +432,12 @@ public static class CatalogExit
                 "Remove it from Windows Settings > Apps > Installed apps.", code),
             CannotUninstall => new(false, Level.Info, $"{name} can't be removed from here",
                 $"Something else you installed still uses it, or it came without an uninstaller. Remove what depends on it first, or: {CatalogText.RemoveFromSettings}", code),
+            NeedsAcceptance => new(false, Level.Info, $"{name} needs a licence accepted first",
+                $"Nothing was installed. {name} comes with software from another maker that is installed under its own licence; read and accept that licence, then {doing} {name} again.", code),
+            // Installed; only the record of the licence acceptance is missing. Ok (the list changed),
+            // but said: the licence will be asked for again next time.
+            TermsNotRecorded => new(true, Level.Warn, $"{name} is installed, but the licence acceptance wasn't saved",
+                "It is ready to use. Windows did not let DisplayXR save the record of the licence you accepted, so you will be asked to accept it again next time.", code),
             NeedsAdmin => new(false, Level.Info, "Administrator permission is needed",
                 $"Windows asks once before DisplayXR can {doing} {name}. Choose Yes when it asks.", code),
             Usage => new(false, Level.Warn, "This Dashboard and the install engine don't match",

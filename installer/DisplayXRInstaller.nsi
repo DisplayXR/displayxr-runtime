@@ -243,6 +243,9 @@ FunctionEnd
 ; above the list saying that they are downloaded and how much.
 !insertmacro DXR_CATALOG_PAGE_DEFINES
 !insertmacro MUI_PAGE_COMPONENTS
+; Third-party licences a ticked component installs (unchecked boxes; skipped
+; when there is none). Catalog.nsh, "THIRD-PARTY LICENCES".
+!insertmacro DXR_CATALOG_LICENCE_PAGE
 !insertmacro MUI_PAGE_INSTFILES
 ; The finish page also names any chosen component that could not be fetched.
 !insertmacro DXR_CATALOG_FINISH_DEFINES

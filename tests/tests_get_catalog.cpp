@@ -27,6 +27,7 @@
 
 #include "get_core.h"
 #include "get_sig.h"
+#include "get_terms_text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -35,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,9 +57,18 @@ struct NoCase
 	}
 };
 
+/*
+ * Every external prerequisite with an asset names its licence (fail closed, dxr-get.md
+ * § Third-party licence acceptance), so the fixture catalogs give each one this FIXTURE
+ * hash. A Machine has accepted it before (prior_terms) unless a test says otherwise, so
+ * tests about something else plan as they would on a machine that already agreed.
+ */
+#define SHA_TERMS_FIXTURE "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f"
+
 struct Machine
 {
 	std::map<std::string, std::string, NoCase> sz; // "HKLM\...\Value" -> data
+	bool prior_terms = true; // AcceptedTerms\<any>\Sha256 = SHA_TERMS_FIXTURE, unless sz says otherwise
 	std::map<std::string, uint32_t, NoCase> dword; // "key|value" -> data
 	std::set<std::string, NoCase> keys, files, services;
 	std::vector<dxr_edid_id> edids;
@@ -82,9 +93,18 @@ struct Machine
 			e.n_assume_abi++;
 		}
 		e.reg_sz = [](void *u, const char *p, char *out, size_t n) {
-			auto &m = static_cast<Machine *>(u)->sz;
+			auto *mm = static_cast<Machine *>(u);
+			auto &m = mm->sz;
 			auto it = m.find(p);
 			if (it == m.end()) {
+				const std::string path = p;
+				const std::string tail = "\\Sha256";
+				if (mm->prior_terms && path.find("\\Catalog\\AcceptedTerms\\") != std::string::npos &&
+				    path.size() > tail.size() &&
+				    path.compare(path.size() - tail.size(), tail.size(), tail) == 0) {
+					snprintf(out, n, "%s", SHA_TERMS_FIXTURE);
+					return true;
+				}
 				return false;
 			}
 			snprintf(out, n, "%s", it->second.c_str());
@@ -239,6 +259,8 @@ const char *V2 = R"json({
      { "kind": "external", "name": "Acme Depth Runtime", "min_version": "3.2",
        "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Version", "min": "3.2" } ],
        "info_url": "https://acme.example/depth-runtime",
+       "terms_url": "https://example.invalid/acme-rt-EULA.txt",
+       "terms_sha256": ")json" SHA_TERMS_FIXTURE R"json(", "terms_size": 1234,
        "asset": { "windows-x64": { "version": "3.2.1", "file": "AcmeDepthRuntimeSetup-3.2.1.exe", "size": 20000000,
          "sha256": ")json" SHA_ACME_RT R"json(", "urls": ["https://example.invalid/acme-rt.exe"],
          "signature": { "kind": "authenticode", "signer": "Acme Displays, Inc." },
@@ -285,21 +307,35 @@ struct Cat
 	std::string error;
 };
 
-dxr_plan
+/*!
+ * A plan on the heap. A dxr_plan is large (tens of KiB), and a test case holds
+ * several: on the stack they overflow the 1 MiB Windows default (MSVC gives
+ * every SECTION's locals their own room in one frame). Kept until the process
+ * ends.
+ */
+dxr_plan &
+fresh_plan()
+{
+	static std::vector<std::unique_ptr<dxr_plan>> pool;
+	pool.push_back(std::make_unique<dxr_plan>());
+	return *pool.back();
+}
+
+dxr_plan &
 plan(
     Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, const char *min_runtime = nullptr, bool no_runtime = false)
 {
-	dxr_plan p;
+	dxr_plan &p = fresh_plan();
 	dxr_env e = m.env();
 	dxr_plan_opts opts = {no_runtime};
 	dxr_make_plan(&cat.c, &e, x, min_runtime, mode, &opts, &p);
 	return p;
 }
 
-dxr_plan
+dxr_plan &
 default_plan(Cat &cat, Machine &m, bool no_runtime = false)
 {
-	dxr_plan p;
+	dxr_plan &p = fresh_plan();
 	dxr_env e = m.env();
 	dxr_plan_opts opts = {no_runtime};
 	dxr_make_default_plan(&cat.c, &e, &opts, &p);
@@ -484,7 +520,7 @@ TEST_CASE("ensure-for browser: same plan from schema 1 and schema 2")
 	for (const char *body : {V1, V2}) {
 		Cat cat(body);
 		Machine m; // nothing installed, no Leia display
-		dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+		dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
 		REQUIRE(p.n == 1);
 		CHECK(std::string(p.steps[0].component) == "runtime");
 		CHECK(p.steps[0].state == DXR_ST_MISSING);
@@ -497,12 +533,12 @@ TEST_CASE("ensure-for browser: same plan from schema 1 and schema 2")
 		// --min-runtime replaces the catalog's floor for X.
 		m.sz[RT_VER] = "2.65.0";
 		CHECK(plan(cat, m, "browser", DXR_PLAN_ENSURE).steps[0].state == DXR_ST_OK);
-		dxr_plan p2 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.68.0");
+		dxr_plan &p2 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.68.0");
 		CHECK(p2.steps[0].state == DXR_ST_TOO_OLD);
 		CHECK(std::string(p2.steps[0].required) == ">=2.68.0");
 
 		// A floor the catalog's runtime cannot satisfy: not fetchable (exit 40), as before.
-		dxr_plan p3 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.99.0");
+		dxr_plan &p3 = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.99.0");
 		CHECK(p3.steps[0].state == DXR_ST_NOT_FETCHABLE);
 		CHECK(p3.gate == DXR_GET_NOT_FETCHABLE);
 		CHECK(p3.todo == 0);
@@ -522,7 +558,7 @@ TEST_CASE("ensure-for: a hardware item installs on high-confidence evidence only
 
 		// High confidence: the plug-in is wanted and its own floor joins the runtime's.
 		m.edids = {{44048, 16711}};
-		dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+		dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
 		REQUIRE(p.n == 2);
 		CHECK(std::string(p.steps[0].component) == "runtime");
 		CHECK(p.steps[0].state == DXR_ST_TOO_OLD); // 2.64.0 < the plug-in's 2.66.8
@@ -564,7 +600,7 @@ TEST_CASE("plan JSON: the flat shape deployed installers scan")
 	Cat cat(V2);
 	Machine m;
 	m.edids = {{44048, 16711}};
-	dxr_plan p = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.62.0");
+	dxr_plan &p = plan(cat, m, "browser", DXR_PLAN_ENSURE, "2.62.0");
 	std::string js = json(p);
 	INFO(js);
 	std::vector<Scanned> s = installer_scan(js);
@@ -604,7 +640,7 @@ TEST_CASE("skip-if-current: an item at the catalog's version is not downloaded")
 	Cat cat(V2);
 	Machine m;
 	m.sz[RT_VER] = "2.70.0";
-	dxr_plan p = plan(cat, m, "runtime", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "runtime", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 1);
 	CHECK(p.steps[0].state == DXR_ST_OK);
 	CHECK(p.steps[0].current);
@@ -657,7 +693,7 @@ TEST_CASE("requires: prerequisites first, an external prerequisite's asset befor
 {
 	Cat cat(V2);
 	Machine m; // bare machine
-	dxr_plan p = plan(cat, m, "acme.depth-pro", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "acme.depth-pro", DXR_PLAN_INSTALL);
 	INFO(text(p));
 	REQUIRE(p.n == 4);
 	CHECK(std::string(p.steps[0].component) == "runtime");
@@ -717,7 +753,7 @@ TEST_CASE("requires: a detection-only external prerequisite is reported, never i
 	Cat cat(V2);
 	Machine m;
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 2);
 	CHECK(p.steps[1].state == DXR_ST_MISSING); // the item still installs
 	CHECK(p.gate == DXR_GET_OK);
@@ -748,7 +784,7 @@ TEST_CASE("requires: an unknown item or a cycle fails the plan instead of loopin
 })json");
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
-	dxr_plan p = plan(cat, m, "a", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "a", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_NOT_FETCHABLE);
 	CHECK(std::string(p.gate_reason).find("cycle") != std::string::npos);
 	p = plan(cat, m, "c", DXR_PLAN_INSTALL);
@@ -775,7 +811,7 @@ TEST_CASE("gating: the runtime range")
 
 	// Inside [2.60.0, 2.69.99]: fine.
 	m.sz[RT_VER] = "2.69.3";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(step(p, "handco.hands")->state == DXR_ST_MISSING);
 
@@ -839,7 +875,7 @@ TEST_CASE("gating: the class ABI")
 	m.sz[RT_VER] = "2.69.0";
 
 	// The installed runtime does not publish its ABI: not checked, not refused, and said so.
-	dxr_plan p = plan(cat, m, "open-conversion", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "open-conversion", DXR_PLAN_INSTALL);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(std::string(step(p, "open-conversion")->reason).find("ABI not checked") != std::string::npos);
 
@@ -983,7 +1019,7 @@ TEST_CASE("trust: an unsigned or undelegated asset is not planned")
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
 	for (const char *id : {"unsigned", "undelegated"}) {
-		dxr_plan p = plan(cat, m, id, DXR_PLAN_INSTALL);
+		dxr_plan &p = plan(cat, m, id, DXR_PLAN_INSTALL);
 		REQUIRE(p.n == 1);
 		CHECK(p.steps[0].state == DXR_ST_NOT_FETCHABLE);
 		CHECK(p.gate == DXR_GET_NOT_FETCHABLE);
@@ -995,7 +1031,7 @@ TEST_CASE("install: a link-out item is reported with its listing, never fetched"
 {
 	Cat cat(V2);
 	Machine m;
-	dxr_plan p = plan(cat, m, "acme.viewer", DXR_PLAN_INSTALL);
+	dxr_plan &p = plan(cat, m, "acme.viewer", DXR_PLAN_INSTALL);
 	REQUIRE(p.n == 1);
 	CHECK(p.steps[0].state == DXR_ST_NOT_FETCHABLE);
 	CHECK(std::string(p.steps[0].reason).find("https://acme.example/viewer") != std::string::npos);
@@ -1336,6 +1372,8 @@ const char *LC = R"json({
      { "kind": "runtime", "version": ">=2.41.0" },
      { "kind": "external", "name": "Leia conversion runtime", "min_version": "0.4.6",
        "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "min": "0.4.6" } ],
+       "terms_url": "https://example.invalid/neurd-EULA.txt",
+       "terms_sha256": ")json" SHA_TERMS_FIXTURE R"json(", "terms_size": 1234,
        "asset": { "windows-x64": { "version": "0.5.1", "file": "NeurD-Runtime-0.5.1+214.4278742-leia-win64.exe",
          "size": 279389632, "sha256": ")json" SHA_LC_RT R"json(", "urls": ["https://example.invalid/neurd.exe"],
          "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
@@ -1374,7 +1412,7 @@ TEST_CASE("list: an external prerequisite's installer counts in download and ins
 			cJSON_Delete(all);
 		}
 		// `plan` agrees: the same bytes, the runtime (current here) contributing nothing.
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(p.total_download == want_download);
 		CHECK(p.total_size == want_install_size);
 	};
@@ -1475,7 +1513,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 		bool replaceable;
 		bool step; // an external step that needs work
 	};
-	auto check = [&](Want w) {
+	auto check = [&](Want w) -> dxr_plan & {
 		dxr_env e = m.env();
 		for (bool fixed : {false, true}) {
 			INFO("fixed_runtime=" << fixed);
@@ -1494,7 +1532,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 			CHECK(cJSON_GetObjectItem(lc, "install_size")->valuedouble == own + (w.step ? LC_RT_SIZE : 0));
 			cJSON_Delete(all);
 		}
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		INFO(text(p));
 		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
 		CHECK((x != nullptr && dxr_step_needs_work(x)) == w.step);
@@ -1506,14 +1544,14 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 
 	SECTION("absent: installed before the item")
 	{
-		dxr_plan p = check({"install", false, true});
+		dxr_plan &p = check({"install", false, true});
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->state == DXR_ST_MISSING);
 		CHECK_FALSE(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->replace);
 	}
 	SECTION("Edition internal: updated before the item, and counted")
 	{
 		present("0.5.0+207.36565b7", "internal");
-		dxr_plan p = check({"update", true, true});
+		dxr_plan &p = check({"update", true, true});
 		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
 		CHECK(x->state == DXR_ST_TOO_OLD);
 		CHECK(x->replace);
@@ -1541,7 +1579,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	SECTION("no Edition, no licensing library, internal QA build at the catalog's number: updated")
 	{
 		present("0.5.1-v0.5.1-rc3-QA+18.abcdef0", nullptr);
-		dxr_plan p = check({"update", true, true});
+		dxr_plan &p = check({"update", true, true});
 		CHECK(std::string(step(p, "leia-conversion", DXR_STEP_EXTERNAL)->installed) ==
 		      "0.5.1-v0.5.1-rc3-QA+18.abcdef0");
 	}
@@ -1551,7 +1589,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 		// legacy group's first two conditions hold; only `-leia` in Version keeps it from
 		// being reinstalled on every install/update of leia-conversion.
 		present("0.5.1-v0.5.1-leia1-DEV+214.4278742", nullptr);
-		dxr_plan p = check({"none", false, false});
+		dxr_plan &p = check({"none", false, false});
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
 		CHECK(p.total_size == LC_SIZE);
 		CHECK(p.total_download == LC_SIZE);
@@ -1587,7 +1625,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 1;
-		dxr_plan p = check({"keep", true, false});
+		dxr_plan &p = check({"keep", true, false});
 		CHECK(text(p).find("kept as it is by this machine's setting") != std::string::npos);
 		// A zero is not an opt-out.
 		m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 0;
@@ -1597,7 +1635,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.sz[item_ver] = "0.2.0";
-		dxr_plan p = check({"none", true, false});
+		dxr_plan &p = check({"none", true, false});
 		CHECK(p.todo == 0);
 		// `ensure-for` (the caller installs the item itself) does replace it.
 		p = plan(cat, m, "leia-conversion", DXR_PLAN_ENSURE, nullptr, true);
@@ -1607,7 +1645,7 @@ TEST_CASE("external prerequisite: an edition the catalog replaces is updated wit
 	{
 		present("0.5.0", "internal");
 		m.sz[item_ver] = "0.1.0";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
 		CHECK(step(p, "leia-conversion")->state == DXR_ST_TOO_OLD);
 		CHECK(p.total_size == LC_RT_SIZE + LC_SIZE);
@@ -1628,7 +1666,7 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
 	SECTION("absent: installed, no notice")
 	{
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("NOTICE-1") == std::string::npos);
 		CHECK(text(p).find("NOTICE-1") == std::string::npos);
 	}
@@ -1637,7 +1675,7 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "internal";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("\"notice\":\"NOTICE-1\"") != std::string::npos);
 		CHECK(text(p).find("Before ") != std::string::npos);
 		CHECK(text(p).find("NOTICE-1") != std::string::npos);
@@ -1654,61 +1692,459 @@ TEST_CASE("external prerequisite: replace.notice is shown only when a present co
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "leia";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+		dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 		CHECK(json(p).find("NOTICE-1") == std::string::npos);
 	}
 }
 
-TEST_CASE("external prerequisite: terms_url is shown when its installer runs, and only https")
+// FIXTURE licence hashes: never the hash of a real licence text. The mechanism is what is
+// tested (a changed hash asks again, a mismatch is refused, a recorded hash is not asked for).
+#define SHA_TERMS_V1 "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+#define SHA_TERMS_V2 "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+const char *TERMS_URL = "https://example.com/r/EULA.txt";
+const char *TERMS_NAME = "Leia conversion runtime";
+const char *TERMS_RECORD = "HKLM\\SOFTWARE\\DisplayXR\\Catalog\\AcceptedTerms\\Leia conversion runtime\\Sha256";
+
+// lc_with_replace() whose prerequisite names its licence: `terms_url`, and the hash of the
+// text unless @p sha is null. @p item_extra is merged into the leia-conversion item
+// (`recommended`, `detect`) for the default and ensure-for passes.
+std::string
+lc_with_terms(const char *url, const char *sha = SHA_TERMS_V1, const char *item_extra = nullptr)
 {
-	std::string body = lc_with_replace();
-	const std::string from = "\"replace\":{\"when\":[";
-	const size_t at = body.find(from);
-	REQUIRE(at != std::string::npos);
-	const std::string url = "https://example.com/r/EULA.txt";
-	body.replace(at, from.size(), "\"terms_url\":\"" + url + "\",\"replace\":{\"when\":[");
+	const std::string base = lc_with_replace();
+	cJSON *doc = cJSON_Parse(base.c_str());
+	REQUIRE(doc != nullptr);
+	cJSON *item = cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1);
+	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(item, "requires"), 1);
+	// Replaces the fixture licence LC carries.
+	cJSON_DeleteItemFromObject(ext, "terms_url");
+	cJSON_DeleteItemFromObject(ext, "terms_sha256");
+	cJSON_DeleteItemFromObject(ext, "terms_size");
+	cJSON_AddStringToObject(ext, "terms_url", url);
+	if (sha != nullptr) {
+		cJSON_AddStringToObject(ext, "terms_sha256", sha);
+		cJSON_AddNumberToObject(ext, "terms_size", 1234);
+	}
+	if (item_extra != nullptr) {
+		cJSON *extra = cJSON_Parse(item_extra);
+		REQUIRE(extra != nullptr);
+		cJSON *x = extra->child;
+		while (x != nullptr) {
+			cJSON *next = x->next;
+			cJSON_AddItemToObject(item, x->string, cJSON_DetachItemViaPointer(extra, x));
+			x = next;
+		}
+		cJSON_Delete(extra);
+	}
+	char *s = cJSON_PrintUnformatted(doc);
+	std::string out = s;
+	cJSON_free(s);
+	cJSON_Delete(doc);
+	return out;
+}
+
+const dxr_plan &
+plan_accepting(Cat &cat, Machine &m, const char *x, dxr_plan_mode mode, std::vector<std::string> accept)
+{
+	static dxr_acceptance acc[DXR_MAX_ACCEPT];
+	int n = 0;
+	for (const auto &a : accept) {
+		REQUIRE(dxr_acceptance_parse(a.c_str(), &acc[n]));
+		n++;
+	}
+	dxr_plan &p = fresh_plan();
+	dxr_env e = m.env();
+	dxr_plan_opts opts = {true, acc, n};
+	dxr_make_plan(&cat.c, &e, x, nullptr, mode, &opts, &p);
+	return p;
+}
+
+const cJSON *
+prereq_row(const cJSON *plan_or_row, int i = 0)
+{
+	return cJSON_GetArrayItem(cJSON_GetObjectItem(plan_or_row, "prerequisites"), i);
+}
+
+TEST_CASE("licence acceptance: --accept-license <name>=<sha256> parses strictly", "[get][terms]")
+{
+	dxr_acceptance a;
+	CHECK(dxr_acceptance_parse("Leia conversion runtime=" SHA_TERMS_V1, &a));
+	CHECK(std::string(a.name) == "Leia conversion runtime");
+	CHECK(std::string(a.sha256) == SHA_TERMS_V1);
+	// Any case in, lowercase kept; the split is at the LAST '='.
+	CHECK(dxr_acceptance_parse("a=b=1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E", &a));
+	CHECK(std::string(a.name) == "a=b");
+	CHECK(std::string(a.sha256) == SHA_TERMS_V1);
+	CHECK_FALSE(dxr_acceptance_parse("no-hash", &a));
+	CHECK_FALSE(dxr_acceptance_parse("=" SHA_TERMS_V1, &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=1e1e", &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=" SHA_TERMS_V1 "00", &a));
+	CHECK_FALSE(dxr_acceptance_parse("x=zz1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e", &a));
+	CHECK_FALSE(dxr_acceptance_parse("a\\b=" SHA_TERMS_V1, &a)); // not a registry key name
+}
+
+TEST_CASE("licence acceptance: a prerequisite that names a licence installs only once that text is accepted",
+          "[get][terms]")
+{
+	const std::string body = lc_with_terms(TERMS_URL);
 	Cat cat(body.c_str());
 	REQUIRE(cat.rc == DXR_GET_OK);
 	Machine m;
 	m.sz[RT_VER] = "2.71.1";
 	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
-	SECTION("absent: installed, the licence is in the plan, its text and the list row")
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+
+	SECTION("absent, nothing accepted: the plan stops before elevation (44), and says how to accept")
 	{
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(json(p).find("\"terms_url\":\"" + url + "\"") != std::string::npos);
-		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 1);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK(p.prereqs[0].needs_acceptance);
+		CHECK_FALSE(p.prereqs[0].terms_accepted);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE); // elevated or not: never runs
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_NEEDS_ACCEPTANCE, 44)) == "needs_acceptance");
+		const std::string t = text(p);
+		CHECK(t.find("requires accepting Leia conversion runtime's licence: " + std::string(TERMS_URL)) !=
+		      std::string::npos);
+		// The hash to accept is never in the plan: only `dxr-get terms` gives it, after the text.
+		CHECK(t.find("dxr-get terms \"" + std::string(TERMS_NAME) + "\"") != std::string::npos);
+		CHECK(t.find(SHA_TERMS_V1) == std::string::npos);
+		CHECK(t.find("installing it accepts") == std::string::npos); // the old wording is gone
+		cJSON *doc = cJSON_Parse(json(p).c_str());
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(doc, "needs_acceptance")));
+		const cJSON *q = prereq_row(doc);
+		CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == "install");
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == TERMS_URL);
+		CHECK(std::string(cJSON_GetObjectItem(q, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(cJSON_GetObjectItem(q, "terms_size")->valuedouble == 1234);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q, "terms_accepted")));
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "needs_acceptance")));
+		cJSON_Delete(doc);
+		// The setup page reads the same fields from `list --json`.
 		dxr_env e = m.env();
 		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
-		const cJSON *q =
-		    cJSON_GetArrayItem(cJSON_GetObjectItem(row(all, "leia-conversion"), "prerequisites"), 0);
-		REQUIRE(cJSON_IsString(cJSON_GetObjectItem(q, "terms_url")));
-		CHECK(std::string(cJSON_GetObjectItem(q, "terms_url")->valuestring) == url);
+		const cJSON *lq = prereq_row(row(all, "leia-conversion"));
+		CHECK(std::string(cJSON_GetObjectItem(lq, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(lq, "needs_acceptance")));
 		cJSON_Delete(all);
+		// ensure-for stops the same way.
+		const dxr_plan &pe = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_ENSURE, {});
+		CHECK(pe.needs_acceptance == 1);
 	}
-	SECTION("a replaceable copy: updated, the licence is shown")
+	SECTION("accepted on this run, for exactly that text: it runs, and the evidence is to be written")
+	{
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prereqs[0].terms_accepted);
+		CHECK(p.prereqs[0].accepted_now);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PROCEED);
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->prereq == 0);
+		CHECK(text(p).find("its licence is accepted") != std::string::npos);
+		// The name is matched without regard to case, the hash likewise.
+		const dxr_plan &p2 =
+		    plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                   {"LEIA CONVERSION RUNTIME=1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E"
+		                    "1E1E1E1E1E1E"});
+		CHECK(p2.needs_acceptance == 0);
+	}
+	SECTION("accepted for another text (a hash that is not the catalog's): refused")
+	{
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                                   {std::string(TERMS_NAME) + "=" + SHA_TERMS_V2});
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		// Another prerequisite's acceptance does not count either.
+		const dxr_plan &p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL,
+		                                    {std::string("LeiaSR Runtime=") + SHA_TERMS_V1});
+		CHECK(p2.needs_acceptance == 1);
+	}
+	SECTION("recorded on this machine for the same text: no new acceptance, nothing new is recorded")
+	{
+		m.sz[TERMS_RECORD] = SHA_TERMS_V1;
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prereqs[0].terms_accepted);
+		CHECK_FALSE(p.prereqs[0].accepted_now);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PROCEED);
+	}
+	SECTION("recorded for an earlier text: revised terms are asked for again")
+	{
+		m.sz[TERMS_RECORD] = SHA_TERMS_V2;
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 1);
+		CHECK_FALSE(p.prereqs[0].terms_accepted);
+		const dxr_plan &p2 = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		CHECK(p2.needs_acceptance == 0);
+		CHECK(p2.prereqs[0].accepted_now);
+	}
+	SECTION("the replace side effect (ADR-064 §6 Amendment 1) needs the acceptance too")
 	{
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "internal";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(text(p).find("installing it accepts: " + url) != std::string::npos);
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.prereqs[0].action == DXR_PRE_UPDATE);
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		CHECK(plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1}).needs_acceptance == 0);
 	}
-	SECTION("a copy that is kept: its installer does not run, no acceptance line")
+	SECTION("a copy that is kept: its installer does not run, nothing to accept")
 	{
 		m.keys.insert(key);
 		m.sz[key + "\\Version"] = "0.5.0";
 		m.sz[key + "\\Edition"] = "leia";
-		dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(text(p).find("installing it accepts") == std::string::npos);
+		const dxr_plan &p = plan_accepting(cat, m, "leia-conversion", DXR_PLAN_INSTALL, {});
+		CHECK(p.needs_acceptance == 0);
+		CHECK_FALSE(p.prereqs[0].needs_acceptance);
+		CHECK(text(p).find("requires accepting") == std::string::npos);
 	}
-	SECTION("not https: dropped")
+	SECTION("the catalog names the licence but not the hash of its text: never installed")
 	{
-		std::string bad = body;
-		bad.replace(bad.find(url), 5, "http");
-		Cat c2(bad.c_str());
+		const std::string nohash = lc_with_terms(TERMS_URL, nullptr);
+		Cat c2(nohash.c_str());
 		REQUIRE(c2.rc == DXR_GET_OK);
-		dxr_plan p = plan(c2, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
-		CHECK(json(p).find("terms_url") == std::string::npos);
+		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(std::string(x->reason).find("not the hash of its text") != std::string::npos);
+	}
+	SECTION("an installable prerequisite that names NO licence fails CLOSED: never installed")
+	{
+		cJSON *doc = cJSON_Parse(lc_with_replace().c_str());
+		REQUIRE(doc != nullptr);
+		cJSON *ext = cJSON_GetArrayItem(
+		    cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1), "requires"), 1);
+		cJSON_DeleteItemFromObject(ext, "terms_url");
+		cJSON_DeleteItemFromObject(ext, "terms_sha256");
+		cJSON_DeleteItemFromObject(ext, "terms_size");
+		char *body = cJSON_PrintUnformatted(doc);
+		Cat c2(body);
+		cJSON_free(body);
+		cJSON_Delete(doc);
+		REQUIRE(c2.rc == DXR_GET_OK);
+		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK_FALSE(dxr_step_needs_work(x));
+		CHECK(std::string(x->reason).find("names no licence") != std::string::npos);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK_FALSE(p.prereqs[0].installable);
+		CHECK(p.needs_acceptance == 0);
+	}
+	SECTION("a terms_url that is not https fails CLOSED: the prerequisite is not installable, accepted or not")
+	{
+		for (const char *url : {"http://example.com/r/EULA.txt", "file:///C:/EULA.txt", "", "ftp://x/EULA"}) {
+			INFO(url);
+			std::string bad = lc_with_terms(url);
+			Cat c2(bad.c_str());
+			REQUIRE(c2.rc == DXR_GET_OK);
+			for (const std::vector<std::string> &acc :
+			     {std::vector<std::string>{}, std::vector<std::string>{accept_v1}}) {
+				const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, acc);
+				const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+				REQUIRE(x != nullptr);
+				CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+				CHECK_FALSE(dxr_step_needs_work(x));
+				CHECK(std::string(x->reason).find("not https") != std::string::npos);
+				// Like a prerequisite of no definite licence text, or an unsigned one: its
+				// installer never runs, whatever was accepted.
+				for (int i = 0; i < p.n; i++) {
+					CHECK_FALSE(
+					    (p.steps[i].kind == DXR_STEP_EXTERNAL && dxr_step_needs_work(&p.steps[i])));
+				}
+				CHECK(p.needs_acceptance == 0); // nothing to accept: it is not offered at all
+				REQUIRE(p.n_prereqs == 1);
+				CHECK_FALSE(p.prereqs[0].installable);
+				CHECK_FALSE(p.prereqs[0].terms_accepted);
+				CHECK(json(p).find("terms_url") == std::string::npos); // never shown as a link
+			}
+		}
+		// Not a string at all: the same.
+		std::string odd = lc_with_terms(TERMS_URL);
+		const std::string from = std::string("\"terms_url\":\"") + TERMS_URL + "\"";
+		odd.replace(odd.find(from), from.size(), "\"terms_url\":42");
+		Cat c3(odd.c_str());
+		REQUIRE(c3.rc == DXR_GET_OK);
+		const dxr_step *y = step(plan_accepting(c3, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1}),
+		                         "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(y != nullptr);
+		CHECK(y->state == DXR_ST_NOT_FETCHABLE);
+	}
+	SECTION("dxr-get terms <name>: found by name, any case")
+	{
+		const cJSON *r = dxr_find_terms(&cat.c, "leia CONVERSION runtime");
+		REQUIRE(r != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(r, "terms_sha256")->valuestring) == SHA_TERMS_V1);
+		CHECK(dxr_find_terms(&cat.c, "Nothing of that name") == nullptr);
+	}
+}
+
+// `install <id>` with prereqs_of_current (what dxr-get's install verb sets): accepting a declined
+// licence later must install the prerequisite even though the item itself is current.
+const dxr_plan &
+plan_named(Cat &cat, Machine &m, const char *x, std::vector<std::string> accept, bool prereqs_of_current = true)
+{
+	static dxr_acceptance acc[DXR_MAX_ACCEPT];
+	int n = 0;
+	for (const auto &a : accept) {
+		REQUIRE(dxr_acceptance_parse(a.c_str(), &acc[n]));
+		n++;
+	}
+	dxr_plan &p = fresh_plan();
+	dxr_env e = m.env();
+	dxr_plan_opts opts = {true, acc, n, prereqs_of_current};
+	dxr_make_plan(&cat.c, &e, x, nullptr, DXR_PLAN_INSTALL, &opts, &p);
+	return p;
+}
+
+TEST_CASE("licence acceptance: install <id> of a CURRENT item installs its missing prerequisite (accept later)",
+          "[get][terms]")
+{
+	const std::string body = lc_with_terms(TERMS_URL);
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.2.0"; // current
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+
+	SECTION("without the option (every other caller): nothing to do, as before")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {}, false);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+		CHECK_FALSE(p.prerequisites_only);
+	}
+	SECTION("the prerequisite is missing, its licence not accepted: 44, nothing runs")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {});
+		CHECK(p.needs_acceptance == 1);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		REQUIRE(step(p, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		const dxr_step *own = step(p, "leia-conversion", DXR_STEP_ITEM);
+		REQUIRE(own != nullptr);
+		CHECK_FALSE(dxr_step_needs_work(own)); // the item itself is not reinstalled
+	}
+	SECTION("accepted: only the prerequisite runs, and the result says so (not \"nothing to do\")")
+	{
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {accept_v1});
+		CHECK(p.needs_acceptance == 0);
+		CHECK(p.prerequisites_only);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PREREQS_ONLY);
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_OK)) ==
+		      "prerequisite_installed");
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_TERMS_NOT_RECORDED)) ==
+		      "prerequisite_installed_unrecorded");
+		CHECK(std::string(dxr_install_result_word(DXR_INSTALL_PREREQS_ONLY, DXR_GET_DOWNLOAD)) == "failed");
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(dxr_step_needs_work(x));
+		CHECK_FALSE(dxr_step_needs_work(step(p, "leia-conversion", DXR_STEP_ITEM)));
+		cJSON *doc = cJSON_Parse(json(p).c_str());
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(doc, "prerequisites_only")));
+		CHECK(std::string(cJSON_GetObjectItem(prereq_row(doc), "action")->valuestring) == "install");
+		cJSON_Delete(doc);
+	}
+	SECTION("list --json: the current item's row says its missing prerequisite would be installed")
+	{
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *lc = row(all, "leia-conversion");
+		REQUIRE(lc != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(lc, "state")->valuestring) == "current");
+		const cJSON *q = prereq_row(lc);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q, "met")));
+		CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == "install");
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(q, "needs_acceptance")));
+		cJSON_Delete(all);
+	}
+	SECTION("a present copy the catalog would replace is NOT replaced for a current item")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.0+207.36565b7";
+		m.sz[key + "\\"] = "C:\\Program Files\\LeiaInc\\NeurD";
+		m.sz[key + "\\Edition"] = "internal";
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {accept_v1});
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+		CHECK_FALSE(p.prerequisites_only);
+	}
+	SECTION("the prerequisite is present: nothing to do")
+	{
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = "0.5.1-v0.5.1-leia1-DEV+214.4278742";
+		m.sz[key + "\\Edition"] = "leia";
+		const dxr_plan &p = plan_named(cat, m, "leia-conversion", {});
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+	}
+}
+
+TEST_CASE("licence acceptance: unattended passes leave the item out and go on", "[get][terms]")
+{
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+	SECTION("install --default: the item is skipped with its reason, the rest of the set is not stopped")
+	{
+		const std::string body = lc_with_terms(TERMS_URL, SHA_TERMS_V1, R"({"recommended": true})");
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		dxr_env e = m.env();
+		dxr_plan &p = fresh_plan();
+		dxr_plan_opts opts = {true, nullptr, 0};
+		dxr_make_default_plan(&cat.c, &e, &opts, &p);
+		CHECK(p.needs_acceptance == 0); // nothing that runs needs it ...
+		CHECK(p.skipped_for_acceptance == 1);
+		const dxr_step *x = step(p, "leia-conversion");
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(std::string(x->reason).find("needs acceptance of Leia conversion runtime's licence") !=
+		      std::string::npos);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr); // ... and the prerequisite never runs
+		REQUIRE(p.n_prereqs >= 1);
+		CHECK(p.prereqs[p.n_prereqs - 1].needs_acceptance);
+		CHECK(json(p).find("\"needs_acceptance\":true") != std::string::npos);
+		CHECK(json(p).find("\"left_out_for_acceptance\":[\"leia-conversion\"]") != std::string::npos);
+		// Accepted: in the set.
+		dxr_acceptance acc;
+		REQUIRE(dxr_acceptance_parse(accept_v1.c_str(), &acc));
+		dxr_plan_opts with = {true, &acc, 1};
+		dxr_make_default_plan(&cat.c, &e, &with, &p);
+		CHECK(p.skipped_for_acceptance == 0);
+		const dxr_step *y = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(y != nullptr);
+		CHECK(dxr_step_needs_work(y));
+	}
+	SECTION("ensure-for: a DETECTED item whose prerequisite's licence is not accepted is left out")
+	{
+		const std::string body = lc_with_terms(
+		    TERMS_URL, SHA_TERMS_V1,
+		    R"({"detect": [{"kind": "edid", "man": 44048, "prod": 16711, "confidence": "high", "note": "PANEL"}]})");
+		Cat cat(body.c_str());
+		REQUIRE(cat.rc == DXR_GET_OK);
+		m.edids = {{44048, 16711}};
+		const dxr_plan &p = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {});
+		CHECK(p.needs_acceptance == 0); // not needed: does not stop the caller's own install
+		const dxr_step *x = step(p, "leia-conversion");
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		// ... but never silently: the caller is told which item was left out, and why.
+		CHECK(x->left_for_acceptance);
+		CHECK(p.skipped_for_acceptance == 1);
+		CHECK(json(p).find("\"left_out_for_acceptance\":[\"leia-conversion\"]") != std::string::npos);
+		CHECK(json(p).find("\"needs_acceptance\":true") != std::string::npos);
+		const dxr_plan &p2 = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {accept_v1});
+		CHECK(p2.skipped_for_acceptance == 0);
+		CHECK(json(p2).find("\"left_out_for_acceptance\":[]") != std::string::npos);
+		REQUIRE(step(p2, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
+		CHECK(dxr_step_needs_work(step(p2, "leia-conversion")));
 	}
 }
 
@@ -1721,7 +2157,7 @@ TEST_CASE("external prerequisite: without a `replace` rule a present copy is nev
 	m.keys.insert("HKLM\\SOFTWARE\\LeiaInc\\NeurD");
 	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"] = "0.5.0";
 	m.sz["HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Edition"] = "internal";
-	dxr_plan p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &p = plan(cat, m, "leia-conversion", DXR_PLAN_INSTALL, nullptr, true);
 	CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
 	REQUIRE(p.n_prereqs == 1);
 	CHECK_FALSE(p.prereqs[0].replaceable);
@@ -1891,7 +2327,7 @@ TEST_CASE("--assume-runtime: compatibility with a runtime that is about to be in
 
 	// `plan` takes it too: the runtime is treated as present at that version.
 	m.assume_runtime = "2.69.0";
-	dxr_plan p = plan(cat, m, "handco.hands", DXR_PLAN_ENSURE);
+	dxr_plan &p = plan(cat, m, "handco.hands", DXR_PLAN_ENSURE);
 	CHECK(std::string(p.steps[0].installed) == "2.69.0");
 	CHECK(p.steps[0].state == DXR_ST_OK);
 	CHECK(p.gate == DXR_GET_OK);
@@ -1904,7 +2340,7 @@ TEST_CASE("--no-runtime: the runtime is never installed or upgraded")
 
 	// The runtime satisfies the item: nothing changes.
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan p = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &p = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	CHECK(p.gate == DXR_GET_OK);
 	CHECK(step(p, "runtime")->state == DXR_ST_OK);
 	CHECK(step(p, "leia-sr")->state == DXR_ST_MISSING);
@@ -1949,7 +2385,7 @@ TEST_CASE("install --default: the recommended set plus high-confidence hardware"
 	m.sz[RT_VER] = "2.70.0";
 
 	// No Leia display: the recommended item only.
-	dxr_plan p = default_plan(cat, m);
+	dxr_plan &p = default_plan(cat, m);
 	INFO(text(p));
 	REQUIRE(p.n == 2);
 	CHECK(std::string(p.steps[0].component) == "runtime");
@@ -2050,7 +2486,7 @@ TEST_CASE("research items (§5.6.6): never pre-ticked, badged, and installing on
 	CHECK(dxr_item_research(it));
 
 	// install --default and the ensure-for hardware pass never pick it.
-	dxr_plan p = default_plan(cat, m);
+	dxr_plan &p = default_plan(cat, m);
 	INFO(text(p));
 	CHECK(step(p, "open-conversion-model-builder") == nullptr);
 	CHECK(step(p, "leia-sr") != nullptr); // the same EDID still selects the real plug-in
@@ -2130,24 +2566,24 @@ TEST_CASE("several items in one install / uninstall: each judged alone, exit = t
 
 	// The verdict of one item's plan, in the single-item verb's order.
 	m.sz[RT_VER] = "2.69.0";
-	dxr_plan work = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &work = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(work.todo == 1);
 	CHECK(dxr_install_judge(&work, true) == DXR_INSTALL_PROCEED);
 	CHECK(dxr_install_judge(&work, false) == DXR_INSTALL_NEEDS_ADMIN);
 
 	m.sz[RT_VER] = "2.60.0"; // needs a newer runtime, and --no-runtime forbids moving it
-	dxr_plan refused = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &refused = plan(cat, m, "leia_plugin", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(refused.gate == DXR_GET_INCOMPATIBLE);
 	// Not compatible is answered before elevation is asked for: elevating would not help.
 	CHECK(dxr_install_judge(&refused, false) == DXR_INSTALL_INCOMPATIBLE);
 	CHECK(dxr_install_judge(&refused, true) == DXR_INSTALL_INCOMPATIBLE);
 
 	m.sz[RT_VER] = "2.70.0";
-	dxr_plan current = plan(cat, m, "runtime", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &current = plan(cat, m, "runtime", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(current.todo == 0);
 	CHECK(dxr_install_judge(&current, false) == DXR_INSTALL_NOTHING); // nothing to do needs no elevation
 
-	dxr_plan unknown = plan(cat, m, "no-such-item", DXR_PLAN_INSTALL, nullptr, true);
+	dxr_plan &unknown = plan(cat, m, "no-such-item", DXR_PLAN_INSTALL, nullptr, true);
 	REQUIRE(unknown.gate == DXR_GET_NOT_FETCHABLE);
 	// The order deployed callers know: elevation first, then "not fetchable".
 	CHECK(dxr_install_judge(&unknown, false) == DXR_INSTALL_NEEDS_ADMIN);
@@ -3524,3 +3960,294 @@ TEST_CASE("probe: only the deciding verbs and detect run it; list only when aske
 	CHECK_FALSE(dxr_detect_item(&cat.c, dxr_item_find(&cat.c, "leia-sr"), &without, false, why, sizeof(why)));
 	CHECK(m.calls == 1);
 }
+
+/*
+ * A licence text as bytes (get_terms_text.h): what every front end shows must be
+ * exactly the bytes whose SHA-256 is accepted. FIXTURE texts only.
+ */
+
+namespace {
+
+struct Decoded
+{
+	dxr_terms_encoding enc;
+	std::string text, why;
+};
+
+Decoded
+decode(const std::string &bytes)
+{
+	char *out = nullptr, why[160];
+	size_t n = 0;
+	Decoded d;
+	d.enc =
+	    dxr_terms_decode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), &out, &n, why, sizeof(why));
+	d.text = out != nullptr ? std::string(out, n) : std::string();
+	d.why = why;
+	if (d.enc == DXR_TERMS_ENC_NONE) {
+		CHECK(out == nullptr);
+	}
+	free(out);
+	return d;
+}
+
+//! UTF-16 code units, little- or big-endian, after a BOM unless @p bom is false.
+std::string
+utf16(const std::u16string &s, bool le, bool bom = true)
+{
+	std::string b;
+	if (bom) {
+		b += le ? std::string("\xFF\xFE", 2) : std::string("\xFE\xFF", 2);
+	}
+	for (char16_t c : s) {
+		const char lo = static_cast<char>(c & 0xFF), hi = static_cast<char>(c >> 8);
+		b += le ? std::string{lo, hi} : std::string{hi, lo};
+	}
+	return b;
+}
+
+} // namespace
+
+TEST_CASE("licence text: only UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM, decoded exactly", "[get][terms]")
+{
+	SECTION("UTF-8, with and without its BOM")
+	{
+		Decoded a = decode("FIXTURE TERMS\r\n\tLine 2 \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80\f\n");
+		CHECK(a.enc == DXR_TERMS_ENC_UTF8);
+		CHECK(a.text == "FIXTURE TERMS\r\n\tLine 2 \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80\f\n");
+		Decoded b = decode(
+		    "\xEF\xBB\xBF"
+		    "FIXTURE TERMS\n");
+		CHECK(b.enc == DXR_TERMS_ENC_UTF8_BOM);
+		CHECK(b.text == "FIXTURE TERMS\n"); // the BOM is not shown
+		CHECK(decode("").enc == DXR_TERMS_ENC_UTF8);
+	}
+	SECTION("UTF-16 with its BOM: every character, not the first one or two a C string would keep")
+	{
+		const std::u16string t = u"FIXTURE TERMS \u00DC \u20AC \U0001F600 end\n";
+		for (bool le : {true, false}) {
+			Decoded d = decode(utf16(t, le));
+			CHECK(d.enc == (le ? DXR_TERMS_ENC_UTF16LE : DXR_TERMS_ENC_UTF16BE));
+			CHECK(d.text == "FIXTURE TERMS \xC3\x9C \xE2\x82\xAC \xF0\x9F\x98\x80 end\n");
+		}
+		CHECK(std::string(dxr_terms_encoding_word(DXR_TERMS_ENC_UTF16LE)) == "utf-16le");
+		CHECK(dxr_terms_encoding_parse("utf-16be") == DXR_TERMS_ENC_UTF16BE);
+		CHECK(dxr_terms_encoding_parse("UTF-8") == DXR_TERMS_ENC_NONE);
+		CHECK(dxr_terms_encoding_parse(nullptr) == DXR_TERMS_ENC_NONE);
+	}
+	SECTION("refused: a text that cannot be shown exactly as it is")
+	{
+		const std::u16string t = u"FIXTURE TERMS";
+		struct Case
+		{
+			std::string bytes;
+			const char *why;
+		};
+		const std::vector<Case> cases = {
+		    {utf16(t, true, false), "NUL"},                                       // UTF-16 without a BOM
+		    {std::string("AB\0CD", 5), "NUL"},                                    // a NUL cuts a C string
+		    {"FIXTURE \xFF TERMS", "not valid UTF-8"},                            // Latin-1, a legacy code page
+		    {"\xC0\xAF", "not valid UTF-8"},                                      // overlong
+		    {"\xE0\x80\xAF", "not valid UTF-8"},                                  // overlong
+		    {"\xED\xA0\x80", "not valid UTF-8"},                                  // a surrogate in UTF-8
+		    {"\xF4\x90\x80\x80", "not valid UTF-8"},                              // above U+10FFFF
+		    {"truncated \xE2\x82", "not valid UTF-8"},                            // cut short
+		    {"\x80 stray", "not valid UTF-8"},                                    // a stray continuation byte
+		    {"FIXTURE \x1B[8mhidden\x1B[0m", "control character"},                // ESC: a terminal acts on it
+		    {"bell\x07", "control character"},                                    //
+		    {"del\x7F", "control character"},                                     //
+		    {"c1 \xC2\x9B", "control character"},                                 // U+009B, CSI
+		    {utf16(t, true) + "A", "odd number of bytes"},                        //
+		    {utf16(u"x", true) + std::string("\x00\xD8", 2), "unpaired"},         // a high surrogate at the end
+		    {utf16(u"x", true) + std::string("\x00\xDC\x61\x00", 4), "unpaired"}, // a low one alone
+		    {utf16(u"x", true) + std::string("\x00\xD8\x61\x00", 4), "unpaired"}, // a high one, then no low
+		    {utf16(u"x", false) + std::string("\x00\x00", 2), "NUL"},             // a NUL in UTF-16
+		};
+		for (const Case &c : cases) {
+			INFO(c.why);
+			Decoded d = decode(c.bytes);
+			CHECK(d.enc == DXR_TERMS_ENC_NONE);
+			CHECK(d.text.empty());
+			CHECK(d.why.find(c.why) != std::string::npos);
+		}
+	}
+}
+
+TEST_CASE("licence text: base64 carries the exact bytes, and only canonical base64 is read", "[get][terms]")
+{
+	const std::string bytes = std::string("\xFF\xFE\x46\x00\x49\x00\x58\x00\x00\xD8\x00", 11);
+	for (size_t n = 0; n <= bytes.size(); n++) {
+		const std::string in = bytes.substr(0, n);
+		char *b64 = dxr_base64_encode(reinterpret_cast<const uint8_t *>(in.data()), in.size());
+		REQUIRE(b64 != nullptr);
+		uint8_t *out = nullptr;
+		size_t len = 0;
+		REQUIRE(dxr_base64_decode(b64, &out, &len));
+		CHECK(std::string(reinterpret_cast<char *>(out), len) == in);
+		free(out);
+		free(b64);
+	}
+	char *b = dxr_base64_encode(reinterpret_cast<const uint8_t *>("FIXTURE"), 7);
+	CHECK(std::string(b) == "RklYVFVSRQ==");
+	free(b);
+	uint8_t *out = nullptr;
+	size_t len = 0;
+	for (const char *bad : {"RklYVFVSRQ=", "RklYVFVSRQ", "RklYVFVSRR==", "Rk=YVFVSRQ==", "RklY VFVSRQ==",
+	                        "RklYVFVSRQ=A", "RklYVFVS\nRQ==", "=AAA"}) {
+		INFO(bad);
+		CHECK_FALSE(dxr_base64_decode(bad, &out, &len));
+		CHECK(out == nullptr);
+	}
+	CHECK_FALSE(dxr_base64_decode(nullptr, &out, &len));
+}
+
+TEST_CASE("licence acceptance: who accepted is the interactive session's user, never the caller's word", "[get][terms]")
+{
+	auto user = [](bool known, uint32_t session, const char *name) {
+		dxr_session_user u;
+		memset(&u, 0, sizeof(u));
+		u.known = known;
+		u.session = session;
+		(void)snprintf(u.user, sizeof(u.user), "%s", name);
+		return u;
+	};
+	char who[300];
+	uint32_t s = 99;
+	SECTION("an engine started elevated from the user's desktop: its own session's user")
+	{
+		// Over-the-shoulder UAC: the process runs as the admin, in the standard user's session.
+		const dxr_session_user own = user(true, 2, "PC\\alice"), console = user(true, 1, "PC\\bob");
+		(void)console;
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "session");
+		CHECK(std::string(who) == "PC\\alice");
+		CHECK(s == 2);
+	}
+	SECTION(
+	    "an engine started by a service or deployment tool (SYSTEM, session 0): the flag, never the console's user")
+	{
+		// carol at the console did nothing: the acceptance came on the command line.
+		const dxr_session_user own = user(true, 0, "");
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "flag");
+		CHECK(who[0] == '\0');
+		CHECK(s == 0);
+	}
+	SECTION("no interactive session at all: the flag, and no name is made up")
+	{
+		const dxr_session_user own = user(true, 0, "NT AUTHORITY\\SYSTEM"), gone = user(true, 0xFFFFFFFFu, "x");
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "flag");
+		CHECK(who[0] == '\0');
+		CHECK(s == 0);
+		CHECK(std::string(dxr_accepter_pick(&gone, who, sizeof(who), &s)) == "flag");
+		const dxr_session_user unread = user(false, 3, "PC\\mallory"), empty = user(true, 1, "");
+		CHECK(std::string(dxr_accepter_pick(&unread, who, sizeof(who), &s)) == "flag");
+		CHECK(std::string(dxr_accepter_pick(&empty, who, sizeof(who), &s)) == "flag");
+		CHECK(std::string(dxr_accepter_pick(nullptr, who, sizeof(who), nullptr)) == "flag");
+	}
+}
+
+TEST_CASE("licence acceptance: the kept copy of a text is named by its hash", "[get][terms]")
+{
+	char name[80];
+	CHECK(dxr_terms_copy_name("1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E1E", name,
+	                          sizeof(name)));
+	CHECK(std::string(name) == SHA_TERMS_V1 ".txt");
+	CHECK_FALSE(dxr_terms_copy_name("..\\..\\evil", name, sizeof(name)));
+	CHECK(name[0] == '\0');
+	CHECK_FALSE(dxr_terms_copy_name(SHA_TERMS_V1, name, 68)); // no room for the NUL
+	CHECK_FALSE(dxr_terms_copy_name(nullptr, name, sizeof(name)));
+}
+
+#ifdef _WIN32
+/*
+ * The kept copy itself (get_terms_store.c), on the Windows CI runner: written
+ * under a temporary root instead of %ProgramData%. Locking the folders to
+ * Administrators needs an elevated process (the CI runner is one); elsewhere
+ * the test says so and stops.
+ */
+#include "get_terms_store.h"
+
+#include <windows.h>
+#include <aclapi.h>
+#include <shlobj.h>
+
+TEST_CASE("licence acceptance: the accepted text is kept, verified, locked to administrators", "[get][terms][win]")
+{
+	if (!IsUserAnAdmin()) {
+		WARN("not elevated: the kept copy cannot be locked to Administrators here; skipped");
+		return;
+	}
+	wchar_t tmp[MAX_PATH], root[MAX_PATH];
+	REQUIRE(GetTempPathW(MAX_PATH, tmp) > 0);
+	(void)_snwprintf(root, MAX_PATH, L"%lsdxr-terms-test-%lu", tmp, (unsigned long)GetCurrentProcessId());
+	REQUIRE(CreateDirectoryW(root, NULL));
+	// FIXTURE text: UTF-16LE with its BOM, "FIXTURE LIZENZ Ü v1\n".
+	const std::string text = utf16(u"FIXTURE LIZENZ \u00DC v1\n", true);
+	const char *sha = "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b";
+	wchar_t path[MAX_PATH];
+	char why[200] = {0};
+	const bool kept = dxr_terms_keep_copy(root, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why));
+	INFO(why);
+	REQUIRE(kept);
+	CHECK(wcsstr(path,
+	             L"\\DisplayXR\\Catalog\\AcceptedTerms\\"
+	             L"afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b.txt") != nullptr);
+	// The bytes as accepted, whole (a NUL every other byte is not the end of it).
+	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+	REQUIRE(f != INVALID_HANDLE_VALUE);
+	char back[256];
+	DWORD got = 0;
+	CHECK(ReadFile(f, back, sizeof(back), &got, NULL));
+	CloseHandle(f);
+	CHECK(std::string(back, got) == text);
+	// Again: kept as it is. A text that is not of the hash: refused, and nothing replaced.
+	CHECK(dxr_terms_keep_copy(root, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why)));
+	CHECK_FALSE(dxr_terms_keep_copy(root, sha, "FIXTURE OTHER TEXT", 18, path, MAX_PATH, why, sizeof(why)));
+	CHECK(std::string(why).find("does not hash") != std::string::npos);
+	CHECK_FALSE(dxr_terms_keep_copy(root, "not a hash", "x", 1, path, MAX_PATH, why, sizeof(why)));
+	// The folder: a protected DACL (nothing inherited), Users may read and not write.
+	wchar_t dir[MAX_PATH];
+	(void)_snwprintf(dir, MAX_PATH, L"%ls\\DisplayXR\\Catalog\\AcceptedTerms", root);
+	PSECURITY_DESCRIPTOR sd = NULL;
+	PACL dacl = NULL;
+	REQUIRE(GetNamedSecurityInfoW(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) ==
+	        ERROR_SUCCESS);
+	SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+	DWORD rev = 0;
+	REQUIRE(GetSecurityDescriptorControl(sd, &ctl, &rev));
+	CHECK((ctl & SE_DACL_PROTECTED) != 0);
+	bool users_write = false;
+	for (DWORD i = 0; dacl != NULL && i < dacl->AceCount; i++) {
+		ACCESS_ALLOWED_ACE *ace = NULL;
+		if (GetAce(dacl, i, (void **)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+		    IsWellKnownSid((PSID)&ace->SidStart, WinBuiltinUsersSid)) {
+			users_write =
+			    users_write || (ace->Mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE)) != 0;
+		}
+	}
+	CHECK_FALSE(users_write);
+	LocalFree(sd);
+	// A junction on the way is refused.
+	wchar_t root2[MAX_PATH];
+	(void)_snwprintf(root2, MAX_PATH, L"%ls-link", root);
+	(void)CreateDirectoryW(root2, NULL);
+	(void)_snwprintf(dir, MAX_PATH, L"%ls\\DisplayXR", root2);
+	REQUIRE(CreateDirectoryW(dir, NULL));
+	wchar_t catalog_dir[MAX_PATH];
+	(void)_snwprintf(catalog_dir, MAX_PATH, L"%ls\\DisplayXR\\Catalog", root2);
+	if (CreateSymbolicLinkW(catalog_dir, tmp, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+		CHECK_FALSE(
+		    dxr_terms_keep_copy(root2, sha, text.data(), text.size(), path, MAX_PATH, why, sizeof(why)));
+		CHECK(std::string(why).find("not a plain folder") != std::string::npos);
+		(void)RemoveDirectoryW(catalog_dir);
+	}
+	// Clean up (the folders are the test's; an elevated process may change their DACL back).
+	SHFILEOPSTRUCTW op = {};
+	wchar_t both[2 * MAX_PATH + 2] = {0};
+	(void)_snwprintf(both, MAX_PATH, L"%ls", root);
+	(void)_snwprintf(both + wcslen(both) + 1, MAX_PATH, L"%ls", root2);
+	op.wFunc = FO_DELETE;
+	op.pFrom = both;
+	op.fFlags = FOF_NO_UI;
+	(void)SHFileOperationW(&op);
+}
+#endif

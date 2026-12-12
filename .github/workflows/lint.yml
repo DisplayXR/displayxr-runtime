@@ -433,6 +433,13 @@ jobs:
         # runtime-range filter, the offline and "no such verb" outcomes.
         run: python3 installer/tests/test_catalog_plan.py
 
+      - name: Runtime installer licence text check
+        # installer/catalog-terms.ps1 (shared with the bundle installer) takes a
+        # prerequisite's licence text only from `dxr-get terms --json` and checks
+        # hash, strict decoding and control characters again before the licence
+        # page shows it. Run under PowerShell against a fake dxr-get.
+        run: python3 installer/tests/test_catalog_terms.py
+
       - name: Runtime installer waits are bounded (#2841)
         # Static: every nsExec call in the installer that runs dxr-get, a
         # model fetch or PowerShell carries /TIMEOUT and its "timeout" answer

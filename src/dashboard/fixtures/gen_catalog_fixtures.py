@@ -4,7 +4,7 @@
 """Writes the Catalog tab's JSON fixtures:  python gen_catalog_fixtures.py ..   (the src/dashboard directory)
 The shapes are written by hand from the emitter, not captured from an engine run. Field names and order follow the engine's emitter
 (src/xrt/targets/get/get_core.c, dxr_list_catalog / dxr_list_receipts / report_offline)."""
-import json, sys, os
+import hashlib, json, sys, os
 
 root = sys.argv[1]  # src/dashboard
 
@@ -109,10 +109,20 @@ write("DisplayXR.Dashboard.Tests/Data/catalog-installed.json", {"installed": [
      "can_uninstall": False, "uninstall_command": ""},
 ]})
 
+# Third-party licence acceptance: a prerequisite installed with an item under its own licence.
+# FIXTURE text and hash only -- never a real licence text or the sha256 of one (those change).
+FIXTURE_TERMS_TEXT = ("FIXTURE LICENCE TEXT. This is not a real licence; it exists to exercise the "
+                      "Dashboard's licence dialog.\n\n1. Read me.\n2. Tick the box.\n")
+FIXTURE_TERMS_SHA = hashlib.sha256(FIXTURE_TERMS_TEXT.encode("utf-8")).hexdigest()
+SR_RUNTIME = {"name": "LeiaSR Runtime", "met": False, "installable": True, "replaceable": False,
+              "action": "install", "terms_url": "https://example.com/fixture/eula.txt",
+              "terms_sha256": FIXTURE_TERMS_SHA, "terms_size": len(FIXTURE_TERMS_TEXT.encode("utf-8")),
+              "terms_accepted": False, "needs_acceptance": True}
+
 # --- the layout fixture (--fixture, beside components.ndjson): every state the tab has to draw.
 # Items with made-up publishers stand for third-party listings; "fixture_*" keys drive the simulated
 # engine's unhappy paths (Feed/FixtureCatalogEngine.cs).
-layout = {"schema": 2, "items": v2["items"][:2] + [
+layout = {"schema": 2, "items": [v2["items"][0], dict(v2["items"][1], prerequisites=[SR_RUNTIME])] + [
     item("acme-xr-panel", "Acme Spatial 27 display plug-in", "display_processor", registered_id="acme-xr-panel",
          publisher="acme", available="1.4.0", summary="The display plug-in for Acme Spatial monitors.",
          size=22020096, compatible=False,
@@ -144,6 +154,7 @@ layout = {"schema": 2, "items": v2["items"][:2] + [
          summary="An interactive 3D atlas for teaching and study."),
     v2["items"][0],
 ]}
+layout["fixture_terms"] = {"LeiaSR Runtime": FIXTURE_TERMS_TEXT}
 write("fixtures/catalog-list.json", layout)
 
 

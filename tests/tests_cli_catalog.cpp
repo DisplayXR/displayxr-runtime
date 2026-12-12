@@ -156,6 +156,27 @@ struct Host
 		return h->owner_trusted == 1;
 	}
 
+	std::vector<std::string> typed; //!< what the person types at each prompt, in order
+	int prompts = 0;
+
+	static bool
+	read_line(void *ud, char *line, size_t cap)
+	{
+		Host *h = static_cast<Host *>(ud);
+		if (h->prompts >= (int)h->typed.size()) {
+			return false; // end of input
+		}
+		(void)snprintf(line, cap, "%s", h->typed[h->prompts++].c_str());
+		return true;
+	}
+
+	static bool
+	user_name(void *, char *name, size_t cap)
+	{
+		(void)snprintf(name, cap, "TESTDOM\\tester");
+		return true;
+	}
+
 	static enum cli_catalog_run_status
 	run_elevated(void *ud, struct cli_catalog_run *r)
 	{
@@ -272,6 +293,8 @@ struct Host
 		ops.engine_owner_trusted = owner_trusted >= 0 ? engine_owner_trusted : nullptr;
 		ops.elevated_output_shown = output_shown;
 		ops.elevation_hint = elevation_hint;
+		ops.read_line = read_line;
+		ops.user_name = user_name;
 		ops.out = out;
 		ops.err = err;
 
@@ -303,7 +326,7 @@ has(const std::string &hay, const char *needle)
 
 TEST_CASE("catalog: every exit code has its own one-line message", "[cli][catalog]")
 {
-	const int codes[] = {0, 2, 10, 11, 20, 21, 30, 40, 41, 42, 43, 50, 60, 61, 62, 63, 64, 65};
+	const int codes[] = {0, 2, 10, 11, 20, 21, 30, 40, 41, 42, 43, 44, 50, 60, 61, 62, 63, 64, 65};
 	const std::string unknown = cli_catalog_exit_message(77);
 	for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
 		const std::string a = cli_catalog_exit_message(codes[i]);
@@ -1415,3 +1438,249 @@ TEST_CASE("catalog: the located engine is a resolved path", "[cli][catalog]")
 	CHECK(std::string(out) == target);
 }
 #endif
+
+// Fixture licence data (tests_cli_catalog_fake_get.c): never a real licence text or its hash.
+// The hashes are the real SHA-256 of the fixture bytes: the CLI hashes what it is given.
+#define FIXTURE_TERMS_SHA "f8f82e30c41bd24ea944f71d688deea791aab9256bafaba683e6a1fdc37e2de1"
+#define FIXTURE_ACCEPT "Fixture runtime=" FIXTURE_TERMS_SHA
+// UTF-16LE with its BOM: "FIXTURE LIZENZ \u00dc v1\n".
+#define FIXTURE_TERMS_SHA_UTF16 "afdc87dc7e883b1203bf6351f6a286da460a7229b563cebcd40eb6c22faf891b"
+#define FIXTURE_TERMS_B64_UTF16 "//5GAEkAWABUAFUAUgBFACAATABJAFoARQBOAFoAIADcACAAdgAxAAoA"
+// "FIXTURE LICENCE TEXT v1\n" and "FIXTURE LICENCE TEXT v2\n" (v2: SHA f271d28b...).
+#define FIXTURE_TERMS_B64 "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjEK"
+#define FIXTURE_TERMS_B64_V2 "RklYVFVSRSBMSUNFTkNFIFRFWFQgdjIK"
+
+TEST_CASE("catalog: --accept-license is checked, and belongs to install and update", "[cli][catalog][terms]")
+{
+	struct cli_catalog_request req;
+	char err[240];
+	auto parse = [&](std::vector<const char *> args) {
+		std::vector<const char *> argv = {"displayxr-cli", "catalog"};
+		argv.insert(argv.end(), args.begin(), args.end());
+		return cli_catalog_parse(static_cast<int>(argv.size()), argv.data(), &req, err, sizeof(err));
+	};
+	CHECK(parse({"install", "licensed", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK(req.n_accept == 1);
+	CHECK(parse({"update", "--all", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK_FALSE(parse({"install", "licensed", "--accept-license", "Fixture runtime"}));
+	CHECK_FALSE(parse({"install", "licensed", "--accept-license", "Fixture runtime=c0c0"}));
+	CHECK_FALSE(parse({"list", "--accept-license", FIXTURE_ACCEPT}));
+	CHECK_FALSE(parse({"uninstall", "x", "--accept-license", FIXTURE_ACCEPT}));
+}
+
+TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behalf", "[cli][catalog][terms]")
+{
+	Host h;
+	SECTION("not at a terminal: refused with 44, how to accept is said, nothing is started elevated")
+	{
+		Result r = h.run({"install", "licensed"});
+		CHECK(r.exit == 44);
+		CHECK(h.elevated_runs == 0);
+		CHECK(h.prompts == 0);
+		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+		CHECK(has(r.err, "dxr-get terms \"Fixture runtime\""));
+		CHECK_FALSE(has(r.err, FIXTURE_TERMS_SHA)); // no copy-paste accept for a text nobody was shown
+		for (const auto &line : r.engine) {
+			CHECK_FALSE(has(line, "terms")); // nothing was shown, so nothing was asked
+		}
+		Result j = h.run({"install", "licensed", "--json", "--elevate"});
+		CHECK(j.exit == 44);
+		CHECK(j.num({"items", "0", "exit"}) == 44);
+		CHECK(h.elevated_runs == 0);
+	}
+	SECTION("--accept-license: passed to every engine call, with who and where, and it installs")
+	{
+		Result r = h.run({"install", "licensed", "--accept-license", FIXTURE_ACCEPT, "--elevate"});
+		CHECK(r.exit == 0);
+		CHECK(h.elevated_runs == 1);
+		REQUIRE(r.engine.size() >= 2);
+		for (const auto &line : r.engine) {
+			INFO(line);
+			if (line.rfind("install|", 0) == 0) {
+				CHECK(has(line, "|--accept-license|" FIXTURE_ACCEPT
+				                "|--front-end|cli|--accepted-by|TESTDOM\\tester"));
+			}
+		}
+	}
+	SECTION("at a terminal: the text is shown, and only 'I agree' accepts it")
+	{
+		h.interactive = true;
+		h.typed = {"  i AGREE "};
+		Result r = h.run({"install", "licensed"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		CHECK(has(r.err, "----- Fixture runtime licence (sha256 " FIXTURE_TERMS_SHA ") -----\n"
+		                 "FIXTURE LICENCE TEXT v1\n----- end of the Fixture runtime licence -----"));
+		CHECK(has(r.err, "Type 'I agree' to accept the Fixture runtime licence"));
+		CHECK(h.elevated_runs == 1);
+		REQUIRE(r.engine.size() >= 3); // plan, terms, plan again with the acceptance (then the elevated run)
+		CHECK(has(r.engine[1], "terms|Fixture runtime|--json"));
+		CHECK(has(r.engine[2], "--accept-license|" FIXTURE_ACCEPT));
+	}
+	SECTION("at a terminal: anything else, or no answer, declines (the default is no)")
+	{
+		h.interactive = true;
+		for (const std::vector<std::string> &typed :
+		     {std::vector<std::string>{"yes"}, std::vector<std::string>{""},
+		      std::vector<std::string>{"I agree."}, std::vector<std::string>{}}) {
+			h.typed = typed;
+			h.prompts = 0;
+			h.elevated_runs = 0;
+			Result r = h.run({"install", "licensed"});
+			CHECK(r.exit == 44);
+			CHECK(h.elevated_runs == 0);
+			CHECK(has(r.err, "Not accepted") == !typed.empty());
+		}
+	}
+	SECTION("a revised text (another hash than the plan names) is not offered for acceptance")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "revised"});
+		CHECK(r.exit == 44);
+		CHECK(h.prompts == 0); // never asked over a text that is not the one the plan names
+		CHECK(h.elevated_runs == 0);
+	}
+	SECTION("a UTF-16 text (with its BOM) is shown whole, decoded, and its hash is what is accepted")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "utf16"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		// Every character, the non-ASCII one too: not the one or two a C string of UTF-16 would show.
+		CHECK(has(r.err, "-----\nFIXTURE LIZENZ \xC3\x9C v1\n----- end of the Fixture runtime licence"));
+		bool forwarded = false;
+		for (const auto &line : r.engine) {
+			forwarded = forwarded || has(line, "--accept-license|Fixture runtime=" FIXTURE_TERMS_SHA_UTF16);
+		}
+		CHECK(forwarded);
+	}
+	SECTION("a text no front end can show exactly (a NUL) is never offered: it fails closed")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed", "--catalog", "nul"});
+		CHECK(r.exit == 44);
+		CHECK(h.prompts == 0);
+		CHECK(h.elevated_runs == 0);
+		CHECK(has(r.err, "cannot be shown here exactly as it is (a NUL character"));
+		CHECK_FALSE(has(r.err, "Type 'I agree'"));
+	}
+	SECTION("bytes in another encoding than declared, or that do not hash to the plan's: never offered")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result lying = h.run({"install", "licensed", "--catalog", "lying"});
+		CHECK(lying.exit == 44);
+		CHECK(has(lying.err, "not in the encoding the engine names"));
+		Result forged = h.run({"install", "licensed", "--catalog", "forged"});
+		CHECK(forged.exit == 44);
+		CHECK(has(forged.err, "does not hash to the one the plan names"));
+		CHECK(h.prompts == 0);
+		CHECK(h.elevated_runs == 0);
+	}
+}
+
+namespace {
+
+//! A `dxr-get terms --json` answer, for cli_catalog_terms_text.
+std::string
+terms_answer(const char *sha, const char *b64, const char *enc, bool verified = true)
+{
+	std::string s = std::string("{\"name\":\"Fixture runtime\",\"sha256\":\"") + sha +
+	                "\",\"verified\":" + (verified ? "true" : "false") + ",\"encoding\":" + enc;
+	if (b64 != nullptr) {
+		s += std::string(",\"bytes_base64\":\"") + b64 + "\"";
+	}
+	return s + "}";
+}
+
+bool
+shown(const std::string &answer, const char *want, std::string *text, std::string *why)
+{
+	cJSON *doc = cJSON_Parse(answer.c_str());
+	REQUIRE(doc != nullptr);
+	char *t = nullptr, w[200];
+	size_t n = 0;
+	const bool ok = cli_catalog_terms_text(doc, want, &t, &n, w, sizeof(w));
+	cJSON_Delete(doc);
+	*text = t != nullptr ? std::string(t, n) : std::string();
+	*why = w;
+	free(t);
+	return ok;
+}
+
+} // namespace
+
+TEST_CASE("catalog install of a current item: its declined prerequisite can be accepted later", "[cli][catalog][terms]")
+{
+	Host h;
+	SECTION("not accepted: 44, and how to accept is said")
+	{
+		Result r = h.run({"install", "licensed-current"});
+		CHECK(r.exit == 44);
+		CHECK(h.elevated_runs == 0);
+		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+	}
+	SECTION("accepted at the terminal: installed, and said as the prerequisite, never \"nothing to do\"")
+	{
+		h.interactive = true;
+		h.typed = {"I agree"};
+		Result r = h.run({"install", "licensed-current"});
+		CHECK(r.exit == 0);
+		CHECK(h.prompts == 1);
+		CHECK(h.elevated_runs == 1);
+		CHECK(has(
+		    r.out,
+		    "licensed-current: already at the catalog's version; installed its prerequisite Fixture runtime"));
+		CHECK_FALSE(has(r.out, "nothing to do, already"));
+	}
+	SECTION("--json says prerequisites_only")
+	{
+		Result r =
+		    h.run({"install", "licensed-current", "--accept-license", FIXTURE_ACCEPT, "--elevate", "--json"});
+		CHECK(r.exit == 0);
+		CHECK(has(r.str({"items", "0", "message"}), "installed its prerequisite Fixture runtime"));
+		CHECK(cJSON_IsTrue(r.at({"items", "0", "prerequisites_only"})));
+	}
+}
+
+TEST_CASE("catalog install: exit 45 is installed, and the JSON says what changed", "[cli][catalog][terms]")
+{
+	Host h;
+	Result r = h.run({"install", "unrecorded", "--elevate", "--json"});
+	CHECK(r.exit == 45);
+	CHECK(h.elevated_runs == 1);
+	const cJSON *changed = r.at({"items", "0", "changed"});
+	REQUIRE(cJSON_IsArray(changed));
+	CHECK(cJSON_GetArraySize(changed) == 1);
+	CHECK(has(r.str({"items", "0", "message"}), "installed, but the evidence of the licence acceptance"));
+}
+
+TEST_CASE("catalog: a licence text is shown only as the exact bytes the accepted hash is of", "[cli][catalog][terms]")
+{
+	std::string text, why;
+	CHECK(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(text == "FIXTURE LICENCE TEXT v1\n");
+	CHECK(shown(terms_answer(FIXTURE_TERMS_SHA_UTF16, FIXTURE_TERMS_B64_UTF16, "\"utf-16le\""),
+	            FIXTURE_TERMS_SHA_UTF16, &text, &why));
+	CHECK(text == "FIXTURE LIZENZ \xC3\x9C v1\n");
+	// Not verified by the engine: no reason of the CLI's (the exit code says it).
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\"", false), FIXTURE_TERMS_SHA,
+	                  &text, &why));
+	CHECK(text.empty());
+	// Another hash than the plan's; bytes that are not of the hash; the wrong encoding; no bytes.
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64, "\"utf-8\""), FIXTURE_TERMS_SHA_UTF16,
+	                  &text, &why));
+	CHECK(why == "the text is not the one the plan names");
+	CHECK_FALSE(
+	    shown(terms_answer(FIXTURE_TERMS_SHA, FIXTURE_TERMS_B64_V2, "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(why == "the text given does not hash to the one the plan names");
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA_UTF16, FIXTURE_TERMS_B64_UTF16, "\"utf-8\""),
+	                  FIXTURE_TERMS_SHA_UTF16, &text, &why));
+	CHECK(why == "the text is not in the encoding the engine names");
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, nullptr, "null"), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK_FALSE(shown(terms_answer(FIXTURE_TERMS_SHA, "not base64!", "\"utf-8\""), FIXTURE_TERMS_SHA, &text, &why));
+	CHECK(text.empty());
+}

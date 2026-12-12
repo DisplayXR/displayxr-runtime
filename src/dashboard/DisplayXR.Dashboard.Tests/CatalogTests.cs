@@ -200,6 +200,35 @@ public class CatalogTests
     }
 
     [Fact]
+    public void AnInstalledItemWhosePrerequisiteIsMissing_OffersToInstallIt_ThroughTheLicenceDialog()
+    {
+        // A licence declined in a setup program: the item is installed and current, its runtime is not.
+        var lc = Parse("catalog-list.json").Find("leia-conversion")!;
+        Assert.Equal(CatalogAction.None, lc.Action); // the fixture's prerequisite is met
+        var missing = new CatalogPrereq("Leia conversion runtime", Met: false, Installable: true, InfoUrl: null, Action: "install",
+                                        TermsUrl: "https://example.invalid/EULA.txt", TermsSha256: new string('1', 64), TermsSize: 10,
+                                        TermsAccepted: false, NeedsAcceptance: true);
+        var item = lc with { Prerequisites = new[] { missing } };
+        Assert.True(item.IsInstalled);
+        Assert.False(item.HasUpdate);
+        Assert.Equal(CatalogAction.InstallPrerequisite, item.Action);
+        Assert.Equal("Leia conversion runtime", item.MissingPrerequisite!.Name);
+        Assert.Equal(new[] { missing }, LicenceGate.Needed(item.Prerequisites)); // asked before anything runs
+
+        // Nothing to offer: one DisplayXR cannot install, one that is there, or an engine that plans nothing for it.
+        Assert.Equal(CatalogAction.None, (item with { Prerequisites = new[] { missing with { Installable = false } } }).Action);
+        Assert.Equal(CatalogAction.None, (item with { Prerequisites = new[] { missing with { Met = true } } }).Action);
+        Assert.Equal(CatalogAction.None, (item with { Prerequisites = new[] { missing with { Action = "none" } } }).Action);
+        Assert.Equal(CatalogAction.None, (item with { Compatible = false }).Action);
+
+        // Cancelling the dialog: the item stays installed, and is not said to be "not installed".
+        var declined = DashboardContext.LicenceDeclined(item);
+        Assert.Contains("Leia conversion runtime was not installed", declined.Text);
+        Assert.Contains("stays installed", declined.Text);
+        Assert.Contains("was not installed", DashboardContext.LicenceDeclined(lc with { State = "not_installed", Installed = null }).Text);
+    }
+
+    [Fact]
     public void AnIncompatibleItem_HasNoAction_AndACalmReason()
     {
         var item = Parse("catalog-list.json").Find("acme-xr-panel")!;
@@ -322,6 +351,18 @@ public class CatalogTests
         // A documented code is never shown as a number; only an unknown one names it.
         Assert.Equal(code == 77, o.Text.Contains("77"));
         Assert.DoesNotContain("exit", o.Title, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Exit45_IsInstalled_ButSaysTheAcceptanceWasNotSaved()
+    {
+        var o = CatalogExit.Describe(CatalogVerb.Install, CatalogExit.TermsNotRecorded, "Acme Depth Studio");
+        Assert.True(o.Ok);
+        Assert.Equal(Level.Warn, o.Level);
+        Assert.Equal(45, o.ExitCode);
+        Assert.Contains("licence acceptance wasn't saved", o.Title);
+        Assert.Contains("accept it again", o.Text);
+        Assert.DoesNotContain("45", o.Text);
     }
 
     [Fact]

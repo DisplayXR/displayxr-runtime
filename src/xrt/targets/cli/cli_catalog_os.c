@@ -1225,3 +1225,72 @@ cli_catalog_os_absolute_path(void *ud, const char *path, char *out, size_t cap)
 }
 
 #endif
+
+/*
+ * Both platforms.
+ */
+
+bool
+cli_catalog_os_read_line(void *ud, char *line, size_t cap)
+{
+	(void)ud;
+	if (cap == 0 || fgets(line, (int)cap, stdin) == NULL) {
+		return false;
+	}
+	size_t n = strlen(line);
+	while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+		line[--n] = '\0';
+	}
+	return true;
+}
+
+bool
+cli_catalog_os_user_name(void *ud, char *name, size_t cap)
+{
+	(void)ud;
+	if (cap == 0) {
+		return false;
+	}
+#ifdef XRT_OS_WINDOWS
+	const char *dom = getenv("USERDOMAIN");
+	const char *user = getenv("USERNAME");
+#else
+	const char *dom = NULL;
+	const char *user = getenv("USER");
+#endif
+	if (user == NULL || user[0] == '\0') {
+		name[0] = '\0';
+		return false;
+	}
+	(void)snprintf(name, cap, "%s%s%s", dom != NULL && dom[0] ? dom : "", dom != NULL && dom[0] ? "\\" : "", user);
+	return true;
+}
+
+void
+cli_catalog_os_write_text(void *ud, FILE *f, const char *text, size_t len)
+{
+	(void)ud;
+#ifdef XRT_OS_WINDOWS
+	// A console shows bytes in its own code page: UTF-8 would be mangled there,
+	// so the text goes to it as UTF-16. A file or a pipe gets the UTF-8 bytes.
+	HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+	DWORD mode = 0;
+	if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode) && len < 0x7FFFFFFF) {
+		const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)len, NULL, 0);
+		wchar_t *w = n > 0 ? malloc((size_t)n * sizeof(wchar_t)) : NULL;
+		if (w != NULL && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)len, w, n) == n) {
+			(void)fflush(f);
+			DWORD put = 0;
+			for (int at = 0; at < n; at += (int)put) {
+				if (!WriteConsoleW(h, w + at, (DWORD)(n - at), &put, NULL) || put == 0) {
+					break;
+				}
+			}
+			free(w);
+			return;
+		}
+		free(w);
+	}
+#endif
+	(void)fwrite(text, 1, len, f);
+}

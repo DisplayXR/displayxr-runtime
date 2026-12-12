@@ -105,6 +105,20 @@ public sealed class DashboardContext
     public async Task RunCatalogAsync(CatalogVerb verb, CatalogItem item)
     {
         if (CatalogBusy) return;
+        // Third-party licence acceptance (dxr-get.md): before anything runs, a prerequisite whose
+        // licence is not accepted on this machine is shown in the licence dialog. Cancel = nothing runs.
+        IReadOnlyList<TermsAcceptance>? accepted = null;
+        if (verb != CatalogVerb.Uninstall && LicenceGate.Needed(item.Prerequisites) is { Count: > 0 } need)
+        {
+            accepted = await AskLicencesAsync(item, need);
+            if (accepted is null)
+            {
+                CatalogResult = (item.Id, LicenceDeclined(item));
+                CatalogResultVerb = verb;
+                Bump();
+                return;
+            }
+        }
         var op = new CatalogOperation(item.Id, item.Name, verb, DateTime.Now);
         CatalogOp = op;
         CatalogResult = null;
@@ -119,7 +133,20 @@ public sealed class DashboardContext
                 op.Phase = p;
                 Bump();
             });
-            outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token));
+            outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token, accepted));
+            // The engine still wants an acceptance (the list was stale, or the terms were revised
+            // since it was read): ask once, from the engine's own plan, and run again.
+            if (outcome.ExitCode == CatalogExit.NeedsAcceptance && verb != CatalogVerb.Uninstall
+                && outcome.AcceptanceNeeded is { Count: > 0 } more && !op.StopWaiting.IsCancellationRequested)
+            {
+                var again = await AskLicencesAsync(item, more);
+                if (again is null) outcome = LicenceDeclined(item);
+                else
+                {
+                    var all = (accepted ?? Array.Empty<TermsAcceptance>()).Where(a => !again.Any(b => b.Name == a.Name)).Concat(again).ToArray();
+                    outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token, all));
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -144,6 +171,39 @@ public sealed class DashboardContext
         await LoadCatalogAsync(force: true);
         if (outcome.Changed && item.PolicyClass is { } cls) await LoadPolicyAsync(cls, force: true);
     }
+
+    /// <summary>
+    /// Shows the licence dialog: set by the page that owns a window (the Components page). It returns
+    /// what the user accepted, or null (Cancel, or no window to ask in): then nothing is installed.
+    /// </summary>
+    public Func<CatalogItem, IReadOnlyList<CatalogPrereq>, Task<IReadOnlyList<TermsAcceptance>?>>? LicencePrompt { get; set; }
+
+    private async Task<IReadOnlyList<TermsAcceptance>?> AskLicencesAsync(CatalogItem item, IReadOnlyList<CatalogPrereq> need)
+    {
+        if (LicencePrompt is not { } ask)
+        {
+            DashboardLog.Warn($"catalog: {item.Id} needs a licence accepted and there is no window to ask in");
+            return null;
+        }
+        try
+        {
+            var got = await ask(item, need);
+            DashboardLog.Info($"catalog: {item.Id}: licence {(got is null ? "not accepted" : "accepted: " + string.Join(", ", got.Select(a => a.Name)))}");
+            return got;
+        }
+        catch (Exception ex)
+        {
+            DashboardLog.Error("licence dialog", ex);
+            return null;
+        }
+    }
+
+    /// <summary>The licence dialog was cancelled: nothing ran. Said for what was asked (an installed item
+    /// whose prerequisite was to be added is still installed).</summary>
+    public static CatalogOutcome LicenceDeclined(CatalogItem item) => new(false, Level.Info, "Nothing was changed",
+        item.Action == CatalogAction.InstallPrerequisite && item.MissingPrerequisite is { } p
+            ? $"{p.Name} was not installed: its licence was not accepted. {item.Name} stays installed as it is. Start again whenever you like."
+            : $"{item.Name} was not installed: the licence of what it installs with it was not accepted. Start again whenever you like.");
 
     /// <summary>
     /// The engine run whose wait ended (Stop waiting, or the timeout) while the engine was still at

@@ -12,6 +12,8 @@
 #include "get.h"
 #include "get_sig.h"
 
+#include "util/u_sha256.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -33,6 +35,17 @@ static const struct
                   0x87, 0x0d, 0x55, 0x51, 0x4a, 0xc2, 0xea, 0x13, 0xbb, 0xc6, 0xf3, 0x50, 0xc1, 0x2e, 0xf4, 0x34}},
 };
 #endif
+
+bool
+dxr_sha256_mem(const void *data, size_t len, char out_hex[65])
+{
+	uint8_t d[32];
+	u_sha256(data, len, d);
+	for (int i = 0; i < 32; i++) {
+		(void)snprintf(out_hex + 2 * i, 3, "%02x", d[i]);
+	}
+	return true;
+}
 
 /*
  * TEST ROOT KEY builds (CMake -DDXR_GET_TEST_ROOT_KEY=<64 hex>, never set for a

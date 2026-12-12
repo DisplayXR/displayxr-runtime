@@ -31,7 +31,9 @@
 #include "get_core.h"
 #include "get_log_channel.h"
 #include "get_os.h"
+#include "get_terms_text.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -567,6 +569,168 @@ write_receipt(const struct dxr_step *s)
 	}
 }
 
+/*
+ * Third-party licence acceptance (dxr-get.md § Third-party licence acceptance).
+ */
+
+//! `--accept-license <name>=<sha256>`: what the caller's user accepted on this run.
+static struct dxr_acceptance g_accept[DXR_MAX_ACCEPT];
+static int g_n_accept = 0;
+//! `--accepted-by <user>`: who accepted, as the front end CLAIMS them. Only a hint, recorded as
+//! `ClaimedBy`: the engine establishes who accepted itself (the interactive session's user).
+static const char *g_accepted_by = NULL;
+//! `--front-end <word>`: where the acceptance was given. Evidence only.
+static const char *g_front_end = NULL;
+
+//! Two hex strings, case ignored.
+static bool
+hex_eq(const char *a, const char *b)
+{
+	for (; *a != '\0' && *b != '\0'; a++, b++) {
+		if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+			return false;
+		}
+	}
+	return *a == *b;
+}
+
+//! The licence text the longest catalog names is a few tens of KB; anything past this is not a licence.
+#define TERMS_MAX_BYTES (1024u * 1024u)
+
+/*!
+ * Fetch the licence text at @p url and check it is the text the catalog names
+ * (@p want_sha). Returns DXR_GET_OK with the text in @p text (malloc'd, the
+ * caller frees), DXR_GET_DOWNLOAD when it cannot be fetched, DXR_GET_VERIFY
+ * when it is another text. @p actual gets the hash of what was fetched.
+ */
+static int
+fetch_terms(const char *name, const char *url, const char *want_sha, char **text, size_t *len, char actual[65])
+{
+	*text = NULL;
+	*len = 0;
+	actual[0] = '\0';
+	char *body = NULL;
+	size_t blen = 0;
+	const int st = dxr_http_get_mem(url, &body, &blen, TERMS_MAX_BYTES);
+	if (st != 200 || body == NULL) {
+		free(body);
+		dxr_log("%s: its licence could not be fetched from %s (%d)\n", name, url, st);
+		return DXR_GET_DOWNLOAD;
+	}
+	if (!dxr_sha256_mem(body, blen, actual) || want_sha == NULL || !hex_eq(actual, want_sha)) {
+		dxr_log(
+		    "%s: the licence text at %s is not the one the catalog names (sha256 %s, the catalog says %s). "
+		    "It cannot be accepted until the catalog is updated; nothing is installed.\n",
+		    name, url, actual[0] ? actual : "?", want_sha != NULL && want_sha[0] ? want_sha : "none");
+		free(body);
+		return DXR_GET_VERIFY;
+	}
+	*text = body;
+	*len = blen;
+	return DXR_GET_OK;
+}
+
+/*!
+ * Is @p text (@p len bytes) a licence text a front end can show exactly
+ * (get_terms_text.h)? Logs why not. A text that is not is never accepted.
+ */
+static bool
+terms_displayable(const char *name, const char *text, size_t len)
+{
+	char why[160];
+	if (dxr_terms_decode((const uint8_t *)text, len, NULL, NULL, why, sizeof(why)) == DXR_TERMS_ENC_NONE) {
+		dxr_log(
+		    "%s: its licence text cannot be shown exactly as it is (%s). Only UTF-8 (with or without a "
+		    "BOM) or UTF-16 with a BOM, without control characters, can be accepted; nothing is "
+		    "installed until the catalog names such a text.\n",
+		    name, why);
+		return false;
+	}
+	return true;
+}
+
+/*!
+ * Record the evidence of an acceptance given on this run, once the
+ * prerequisite it allowed was installed (get_os.h: per machine, Windows only).
+ * @p text_path: the kept copy of the accepted text (dxr_os_terms_keep_copy),
+ * made before anything ran.
+ *
+ * Who accepted is established by the platform, never taken from the caller
+ * (dxr_os_terms_record). What the front end claims (`--accepted-by`) is
+ * recorded beside it, apart.
+ */
+static bool
+record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const char *text_path)
+{
+	char at[32], who[300];
+	if (!dxr_terms_name_ok(q->name)) {
+		dxr_log("%s: the acceptance of its licence could not be recorded (name)\n", q->name);
+		return false;
+	}
+	now_utc(at, sizeof(at));
+	const struct dxr_terms_evidence e = {
+	    .name = q->name,
+	    .sha256 = q->terms_sha256,
+	    .url = q->terms_url,
+	    .text_path = text_path,
+	    .accepted_at = at,
+	    .front_end = g_front_end,
+	    .claimed_by = g_accepted_by,
+	    .for_item = q->for_id,
+	    .version = s->target != NULL ? s->target : "",
+	};
+	const char *source = "none";
+	uint32_t session = 0;
+	const int rec = dxr_os_terms_record(&e, who, sizeof(who), &source, &session);
+	if (rec > 0) {
+		dxr_log(
+		    "%s: acceptance of its licence recorded (sha256 %s, by %s [%s, session %lu], the text kept at "
+		    "%s)\n",
+		    q->name, q->terms_sha256, who[0] ? who : "no interactive user", source, (unsigned long)session,
+		    text_path != NULL && text_path[0] ? text_path : "-");
+		return true;
+	}
+	// Installed, with no (complete) evidence of the acceptance: not a silent
+	// success (exit 45 at the end of the run), and the next run asks again.
+	dxr_log("%s: installed, but the acceptance of its licence could %s (HKLM\\" DXR_ACCEPTED_TERMS_KEY
+	        "\\%s); with no record it will be asked for again\n",
+	        q->name, rec == 0 ? "be recorded only in part" : "not be recorded", q->name);
+	return false;
+}
+
+/*!
+ * Say why a prerequisite that names a licence stops the plan (exit 44). The
+ * hash to accept is never given here, only by `dxr-get terms`, after the text
+ * itself. @p what: the item it was asked for ("" for none).
+ */
+static void
+log_needs_acceptance(const char *what, const struct dxr_prereq *q)
+{
+	const char *sep = what != NULL && what[0] != '\0' ? ": " : "";
+	if (!dxr_os_terms_supported()) {
+		dxr_log(
+		    "%s%s%s requires accepting %s's licence (%s), and dxr-get keeps the evidence of an acceptance "
+		    "on Windows only for now: it cannot be installed on this platform. Nothing was installed.\n",
+		    what != NULL ? what : "", sep, q->name, q->name, q->terms_url);
+		return;
+	}
+	dxr_log(
+	    "%s%s%s requires accepting %s's licence: %s -- nothing was installed. Read it with: dxr-get terms "
+	    "\"%s\" (it prints the text, then the --accept-license value that accepts exactly that text)\n",
+	    what != NULL ? what : "", sep, q->name, q->name, q->terms_url, q->name);
+}
+
+//! The prerequisite row an external step installs, when it names a licence; NULL otherwise.
+static const struct dxr_prereq *
+step_terms(const struct dxr_plan *p, const struct dxr_step *s)
+{
+	if (s->kind != DXR_STEP_EXTERNAL || s->prereq < 0 || s->prereq >= p->n_prereqs) {
+		return NULL;
+	}
+	const struct dxr_prereq *q = &p->prereqs[s->prereq];
+	return q->terms_url[0] != '\0' ? q : NULL;
+}
+
 static bool
 step_stops_service(const struct dxr_step *s)
 {
@@ -582,6 +746,54 @@ static int
 execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, const char *retry_hint)
 {
 	static dxr_pchar paths[DXR_MAX_STEPS][DXR_PATH_MAX];
+	// The kept copy of each text accepted on this run (UTF-8), by prerequisite row.
+	static char text_paths[DXR_MAX_PREREQS][1024];
+	memset(text_paths, 0, sizeof(text_paths));
+	// A prerequisite that names its licence runs only when that exact text was
+	// accepted. The plan was judged on the catalog's hash; here the text the
+	// link serves now must be that text, one a front end can show exactly, and
+	// a text accepted on this run is kept (keyed by its hash) before anything
+	// runs: evidence that cannot be kept is no evidence, so nothing installs.
+	for (int i = 0; i < p->n; i++) {
+		struct dxr_step *s = &p->steps[i];
+		const struct dxr_prereq *q = dxr_step_needs_work(s) ? step_terms(p, s) : NULL;
+		if (q == NULL) {
+			continue;
+		}
+		if (!dxr_os_terms_supported()) {
+			dxr_log(
+			    "%s requires accepting %s's licence (%s), and dxr-get keeps the evidence of an "
+			    "acceptance on Windows only for now: it cannot be installed on this platform. Nothing "
+			    "was installed.\n",
+			    q->name, q->name, q->terms_url);
+			return DXR_GET_NEEDS_ACCEPTANCE;
+		}
+		if (!q->terms_accepted) {
+			dxr_log("%s requires accepting %s's licence: %s. Nothing was installed.\n", q->name, q->name,
+			        q->terms_url);
+			return DXR_GET_NEEDS_ACCEPTANCE;
+		}
+		char *text = NULL, actual[65];
+		size_t len = 0;
+		int tr = fetch_terms(q->name, q->terms_url, q->terms_sha256, &text, &len, actual);
+		if (tr == DXR_GET_OK && !terms_displayable(q->name, text, len)) {
+			tr = DXR_GET_VERIFY;
+		}
+		if (tr == DXR_GET_OK && q->accepted_now) {
+			char why[200];
+			if (!dxr_os_terms_keep_copy(q->terms_sha256, text, len, text_paths[s->prereq],
+			                            sizeof(text_paths[s->prereq]), why, sizeof(why))) {
+				dxr_log("%s: a verified copy of the accepted licence text could not be kept (%s).\n",
+				        q->name, why);
+				tr = DXR_GET_VERIFY;
+			}
+		}
+		free(text);
+		if (tr != DXR_GET_OK) {
+			dxr_log("Nothing was installed.\n");
+			return tr;
+		}
+	}
 	// A network failure halfway must not leave a new runtime next to an
 	// ABI-stale plug-in, or an item without the prerequisite it needs.
 	for (int i = 0; i < p->n; i++) {
@@ -619,6 +831,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 	}
 	bool was_running = touches_service ? dxr_os_stop_service() : false;
 	int r = DXR_GET_OK;
+	bool unrecorded = false;
 	for (int i = 0; i < p->n && r == DXR_GET_OK; i++) {
 		struct dxr_step *s = &p->steps[i];
 		if (!dxr_step_needs_work(s)) {
@@ -628,6 +841,11 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		if (r == DXR_GET_OK && s->kind == DXR_STEP_ITEM) {
 			write_receipt(s);
 		}
+		const struct dxr_prereq *q = r == DXR_GET_OK ? step_terms(p, s) : NULL;
+		if (q != NULL && q->accepted_now &&
+		    !record_acceptance(q, s, text_paths[s->prereq][0] != '\0' ? text_paths[s->prereq] : NULL)) {
+			unrecorded = true; // the rest still installs: what was accepted is installed
+		}
 	}
 	// #2713: a failed child install (exit 6: a program holds the client DLL)
 	// must leave the machine as it was found -- restart the service only if it
@@ -636,6 +854,9 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 	// harmless.
 	if (touches_service && !no_start && (r == DXR_GET_OK || was_running)) {
 		dxr_os_start_service();
+	}
+	if (r == DXR_GET_OK && unrecorded) {
+		r = DXR_GET_TERMS_NOT_RECORDED;
 	}
 	return r;
 }
@@ -689,6 +910,7 @@ usage(void)
 	    "  dxr-get [--catalog <url|file>] ensure-for <item> [--min-runtime X.Y.Z] [--yes] [--no-start-service]\n"
 	    "  dxr-get [--catalog <url|file>] fetch <item> [--out <dir>]\n"
 	    "  dxr-get [--catalog <url|file>] install <item>... | --default [--yes] [--json] [--no-start-service]\n"
+	    "  dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]\n"
 	    "  dxr-get [--catalog <url|file>] detect [--json]\n"
 	    "  dxr-get [--catalog <url|file>] catalog\n"
 	    "  dxr-get [--catalog <url|file>] list [--json]\n"
@@ -704,6 +926,13 @@ usage(void)
 	    "                       itself; an item that would need it is refused with exit 41\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
 	    "  --assume-abi C=N     with --assume-runtime: that runtime implements major N of class C\n"
+	    "  --accept-license <name>=<sha256>\n"
+	    "                       (plan, ensure-for, install; repeatable) the user accepted the licence\n"
+	    "                       of prerequisite <name>, the text with that SHA-256 (`terms` shows it).\n"
+	    "                       A prerequisite that names a licence is never installed without it\n"
+	    "  --front-end <word>   where the acceptance was given: recorded with it\n"
+	    "  --accepted-by <user> the front end's word for who accepted: recorded apart, as ClaimedBy.\n"
+	    "                       Who accepted is the interactive session's user, found by dxr-get itself\n"
 	    "  --log-pipe <token>   also send every message to the named pipe dxr-get-log-<token> (32 hex\n"
 	    "                       digits) that the calling front end created; dxr-get writes to no file\n"
 	    "  several items        install / uninstall: each is judged and run alone, in order; one that\n"
@@ -712,7 +941,95 @@ usage(void)
 	    "items: the ids `dxr-get list` shows (the schema-1 names runtime, leia_plugin, browser still work)\n"
 	    "exit: 0 ok, 2 usage, 10 offline/expired catalog, 11 bad signature, 20 download,\n"
 	    "      21 verification, 30 installer failed, 40 not fetchable, 41 not compatible with the\n"
-	    "      installed runtime, 42 not installed, 43 cannot uninstall, 50 needs elevation\n");
+	    "      installed runtime, 42 not installed, 43 cannot uninstall, 44 a prerequisite's licence\n"
+	    "      is not accepted, 45 installed but the licence acceptance could not be recorded,\n"
+	    "      50 needs elevation\n");
+}
+
+/*!
+ * `terms <name>`: the licence text of an external prerequisite, fetched and
+ * checked against the hash the catalog names, for a front end to show before
+ * it asks its user to accept it. Read-only: never needs elevation.
+ */
+static int
+cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
+{
+	const cJSON *r = dxr_find_terms(c, name);
+	if (r == NULL) {
+		dxr_log("%s: no prerequisite of that name names a licence in the catalog\n", name);
+		return DXR_GET_NOT_FETCHABLE;
+	}
+	const char *pname = jstr(r, "name"), *url = jstr(r, "terms_url"), *sha = jstr(r, "terms_sha256");
+	const cJSON *sz = cJSON_GetObjectItemCaseSensitive(r, "terms_size");
+	const bool accepted = dxr_terms_accepted(&k_env, NULL, 0, pname, sha, NULL);
+	char *text = NULL, actual[65], why[160] = {0};
+	size_t len = 0;
+	const int fetched = fetch_terms(pname, url, sha, &text, &len, actual);
+	// The bytes go out exactly as hashed (base64): JSON strings cannot carry a
+	// NUL or invalid UTF-8, and a UTF-16 text is neither. The encoding found
+	// tells the front end how to decode them; it decodes them itself, with the
+	// same strict rules (get_terms_text.h), and offers acceptance only then.
+	char *shown = NULL;
+	size_t shown_len = 0;
+	const enum dxr_terms_encoding enc =
+	    text != NULL ? dxr_terms_decode((const uint8_t *)text, len, &shown, &shown_len, why, sizeof(why))
+	                 : DXR_TERMS_ENC_NONE;
+	int code = fetched;
+	if (fetched == DXR_GET_OK && enc == DXR_TERMS_ENC_NONE) {
+		(void)terms_displayable(pname, text, len); // logs why
+		code = DXR_GET_VERIFY;
+	}
+	if (json) {
+		cJSON *o = cJSON_CreateObject();
+		cJSON_AddStringToObject(o, "name", pname);
+		cJSON_AddStringToObject(o, "url", url);
+		if (sha != NULL) {
+			cJSON_AddStringToObject(o, "sha256", sha);
+		} else {
+			cJSON_AddNullToObject(o, "sha256");
+		}
+		cJSON_AddNumberToObject(o, "size", cJSON_IsNumber(sz) ? sz->valuedouble : 0);
+		if (actual[0] != '\0') {
+			cJSON_AddStringToObject(o, "actual_sha256", actual);
+		} else {
+			cJSON_AddNullToObject(o, "actual_sha256");
+		}
+		cJSON_AddBoolToObject(o, "verified", fetched == DXR_GET_OK);
+		cJSON_AddBoolToObject(o, "accepted", accepted);
+		if (text != NULL) {
+			char *b64 = dxr_base64_encode((const uint8_t *)text, len);
+			if (b64 != NULL) {
+				cJSON_AddStringToObject(o, "bytes_base64", b64);
+				free(b64);
+			}
+		}
+		if (enc != DXR_TERMS_ENC_NONE) {
+			cJSON_AddStringToObject(o, "encoding", dxr_terms_encoding_word(enc));
+		} else {
+			cJSON_AddNullToObject(o, "encoding");
+		}
+		cJSON_AddBoolToObject(o, "displayable", enc != DXR_TERMS_ENC_NONE);
+		if (text != NULL && enc == DXR_TERMS_ENC_NONE) {
+			cJSON_AddStringToObject(o, "display_error", why);
+		}
+		print_json(o);
+	} else if (shown != NULL) {
+		dxr_log("%s licence (%s, sha256 %s, %s)%s:\n", pname, url, sha, dxr_terms_encoding_word(enc),
+		        accepted ? " -- already accepted on this machine" : "");
+		(void)fwrite(shown, 1, shown_len, stdout);
+		if (shown_len > 0 && shown[shown_len - 1] != '\n') {
+			(void)fputc('\n', stdout);
+		}
+		(void)fflush(stdout);
+		if (!accepted && code == DXR_GET_OK && sha != NULL) {
+			// The hash to accept is given only here, after the text itself, so a
+			// script cannot be told how to accept a text nobody was shown.
+			dxr_log("To accept exactly this text: --accept-license \"%s=%s\"\n", pname, sha);
+		}
+	}
+	free(shown);
+	free(text);
+	return code;
 }
 
 static int
@@ -1015,7 +1332,14 @@ install_one(const struct dxr_catalog *c,
 		// skipped in the plan and does not fail the rest.
 		dxr_make_default_plan(c, &k_env, opts, &p);
 	} else {
-		dxr_make_plan(c, &k_env, arg, min_runtime, DXR_PLAN_INSTALL, opts, &p);
+		// A named item: a missing prerequisite is installed even when the item
+		// itself is current (accepting a declined licence later).
+		struct dxr_plan_opts named = {0};
+		if (opts != NULL) {
+			named = *opts;
+		}
+		named.prereqs_of_current = true;
+		dxr_make_plan(c, &k_env, arg, min_runtime, DXR_PLAN_INSTALL, &named, &p);
 	}
 	char *js = json ? dxr_plan_json(&p) : NULL;
 	if (json && !multi) {
@@ -1041,6 +1365,14 @@ install_one(const struct dxr_catalog *c,
 		}
 		r = DXR_GET_OK;
 		break;
+	case DXR_INSTALL_NEEDS_ACCEPTANCE:
+		for (int i = 0; i < p.n_prereqs; i++) {
+			if (p.prereqs[i].needs_acceptance) {
+				log_needs_acceptance(what, &p.prereqs[i]);
+			}
+		}
+		r = DXR_GET_NEEDS_ACCEPTANCE;
+		break;
 	case DXR_INSTALL_NEEDS_ADMIN:
 		dxr_log("installing needs an elevated process\n");
 		r = DXR_GET_NEEDS_ADMIN;
@@ -1049,10 +1381,26 @@ install_one(const struct dxr_catalog *c,
 		dxr_log("%s: nothing fetchable in the catalog -- %s\n", what, p.gate_reason);
 		r = DXR_GET_NOT_FETCHABLE;
 		break;
+	case DXR_INSTALL_PREREQS_ONLY:
+		dxr_log("%s: current; installing its missing prerequisite\n", what);
+		/* fall through */
 	default:
 		(void)snprintf(hint, sizeof(hint), "dxr-get install %s", use_default ? "--default" : arg);
 		r = execute_plan(c, &p, no_start, hint);
 		break;
+	}
+	// `install --default`: an item left out of the set because a prerequisite's
+	// licence is not accepted is not a silent success.
+	if (use_default && p.skipped_for_acceptance > 0 &&
+	    (r == DXR_GET_OK && (v == DXR_INSTALL_PROCEED || v == DXR_INSTALL_NOTHING))) {
+		for (int i = 0; i < p.n_prereqs; i++) {
+			if (p.prereqs[i].needs_acceptance) {
+				dxr_log("%s: not installed: %s requires accepting %s's licence: %s\n",
+				        p.prereqs[i].for_id, p.prereqs[i].name, p.prereqs[i].name,
+				        p.prereqs[i].terms_url);
+			}
+		}
+		r = DXR_GET_NEEDS_ACCEPTANCE;
 	}
 	if (word != NULL) {
 		*word = dxr_install_result_word(v, r);
@@ -1081,7 +1429,7 @@ dxr_main(int argc, char **argv)
 	int n_ids = 0;
 	bool json = false, yes = false, no_verify = false, no_start = false, installed_only = false;
 	bool use_default = false, no_probe = false, want_probe = false;
-	struct dxr_plan_opts opts = {false};
+	struct dxr_plan_opts opts = {false, g_accept, 0};
 	// Before anything is read from it: no argument may hold a control character.
 	// An item id with a line feed in it would otherwise write a second line into
 	// the log a front end reads results from.
@@ -1138,6 +1486,28 @@ dxr_main(int argc, char **argv)
 			no_probe = true; // detect from the cheap rules only: start no program
 		} else if (strcmp(a, "--probe") == 0) {
 			want_probe = true; // list / outdated: run the probe as well
+		} else if (strcmp(a, "--accept-license") == 0 && i + 1 < argc) {
+			if (g_n_accept >= DXR_MAX_ACCEPT || !dxr_acceptance_parse(argv[++i], &g_accept[g_n_accept])) {
+				dxr_log(
+				    "--accept-license takes <prerequisite name>=<64 hex digits of the licence text's "
+				    "SHA-256>, at most %d times\n",
+				    DXR_MAX_ACCEPT);
+				return DXR_GET_USAGE;
+			}
+			g_n_accept++;
+		} else if (strcmp(a, "--accepted-by") == 0 && i + 1 < argc) {
+			g_accepted_by = argv[++i];
+			if (strlen(g_accepted_by) > 256) {
+				dxr_log("--accepted-by: at most 256 characters\n");
+				return DXR_GET_USAGE;
+			}
+		} else if (strcmp(a, "--front-end") == 0 && i + 1 < argc) {
+			g_front_end = argv[++i];
+			const size_t fl = strlen(g_front_end);
+			if (fl == 0 || fl > 32 || strspn(g_front_end, "abcdefghijklmnopqrstuvwxyz0123456789_-") != fl) {
+				dxr_log("--front-end takes a word of a-z, 0-9, '_' or '-' (at most 32)\n");
+				return DXR_GET_USAGE;
+			}
 		} else if (strcmp(a, "--no-start-service") == 0) {
 			no_start = true;
 		} else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -1155,6 +1525,13 @@ dxr_main(int argc, char **argv)
 			return DXR_GET_USAGE;
 		}
 	}
+	// Where the evidence of an acceptance cannot be kept, an acceptance given
+	// on the command line counts for nothing: a prerequisite that names a
+	// licence stays "needs acceptance" (exit 44, before any elevation).
+	if (g_n_accept > 0 && !dxr_os_terms_supported()) {
+		dxr_log("--accept-license: accepting a licence is supported on Windows only for now; ignored\n");
+	}
+	opts.n_accepted = dxr_os_terms_supported() ? g_n_accept : 0;
 	arg = n_ids > 0 ? ids[0] : NULL;
 	const bool many = n_ids > 1;
 	if (many && (cmd == NULL || (strcmp(cmd, "install") != 0 && strcmp(cmd, "uninstall") != 0))) {
@@ -1226,8 +1603,8 @@ dxr_main(int argc, char **argv)
 	if (strcmp(cmd, "list") == 0 && installed_only) {
 		return cmd_list_installed(json);
 	}
-	static const char *const known[] = {"plan",   "ensure-for", "fetch", "install",
-	                                    "detect", "catalog",    "list",  "outdated"};
+	static const char *const known[] = {"plan",    "ensure-for", "fetch",    "install", "detect",
+	                                    "catalog", "list",       "outdated", "terms"};
 	bool is_known = false;
 	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		is_known = is_known || strcmp(cmd, known[i]) == 0;
@@ -1236,7 +1613,7 @@ dxr_main(int argc, char **argv)
 		k_env.probe = NULL; // the item is detected from its cheap rules only
 	}
 	const bool plan_verb = strcmp(cmd, "plan") == 0 || strcmp(cmd, "ensure-for") == 0;
-	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0;
+	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "terms") == 0;
 	// --default stands in for the item, on `plan` and `install` only.
 	const bool default_ok = strcmp(cmd, "plan") == 0 || strcmp(cmd, "install") == 0;
 	if (!is_known || (use_default && (!default_ok || for_c != NULL || arg != NULL)) ||
@@ -1274,6 +1651,8 @@ dxr_main(int argc, char **argv)
 		r = DXR_GET_OK;
 	} else if (strcmp(cmd, "detect") == 0) {
 		r = cmd_detect(&c, json);
+	} else if (strcmp(cmd, "terms") == 0) {
+		r = cmd_terms(&c, arg, json);
 	} else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
 		// A runtime that is assumed, or must not be touched, is a fixed one.
 		r = cmd_list(&c, strcmp(cmd, "outdated") == 0, json, opts.no_runtime || k_env.assume_runtime != NULL);
@@ -1305,6 +1684,15 @@ dxr_main(int argc, char **argv)
 			r = DXR_GET_INCOMPATIBLE;
 			goto done;
 		}
+		if (p.needs_acceptance > 0) {
+			for (int i = 0; i < p.n_prereqs; i++) {
+				if (p.prereqs[i].needs_acceptance) {
+					log_needs_acceptance(NULL, &p.prereqs[i]);
+				}
+			}
+			r = DXR_GET_NEEDS_ACCEPTANCE;
+			goto done;
+		}
 		if (p.todo > 0 && !is_admin()) {
 			dxr_log("installing needs an elevated process\n");
 			r = DXR_GET_NEEDS_ADMIN;
@@ -1316,6 +1704,15 @@ dxr_main(int argc, char **argv)
 			dxr_log("not fetchable: %s\n", p.gate_reason);
 			r = DXR_GET_NOT_FETCHABLE;
 			goto done;
+		}
+		// Detected items left out for a licence do not fail what the caller
+		// asked for (exit 0), but are never left out silently: said here, and
+		// listed in `plan --json` as `left_out_for_acceptance`.
+		for (int i = 0; i < p.n; i++) {
+			if (p.steps[i].left_for_acceptance) {
+				dxr_log("left out: %s (detected on this machine) -- %s\n", p.steps[i].label,
+				        p.steps[i].reason);
+			}
 		}
 		if (p.todo == 0) {
 			r = DXR_GET_OK;

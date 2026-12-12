@@ -1719,6 +1719,152 @@ dxr_external_replaceable(const cJSON *ext,
  * Plan.
  */
 
+/*
+ * Third-party licence acceptance (dxr-get.md § Third-party licence acceptance).
+ */
+
+static bool
+is_hex64(const char *s)
+{
+	if (s == NULL || strlen(s) != 64) {
+		return false;
+	}
+	for (const char *p = s; *p != '\0'; p++) {
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+dxr_terms_name_ok(const char *name)
+{
+	if (name == NULL || name[0] == '\0' || strlen(name) >= 128 || strchr(name, '\\') != NULL) {
+		return false;
+	}
+	for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; p++) {
+		if (*p < 0x20 || *p == 0x7F) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+dxr_acceptance_parse(const char *arg, struct dxr_acceptance *out)
+{
+	memset(out, 0, sizeof(*out));
+	const char *eq = arg != NULL ? strrchr(arg, '=') : NULL;
+	if (eq == NULL || eq == arg || (size_t)(eq - arg) >= sizeof(out->name) || !is_hex64(eq + 1)) {
+		return false;
+	}
+	memcpy(out->name, arg, (size_t)(eq - arg));
+	out->name[eq - arg] = '\0';
+	if (!dxr_terms_name_ok(out->name)) {
+		return false;
+	}
+	for (int i = 0; i < 64; i++) {
+		char ch = eq[1 + i];
+		out->sha256[i] = (ch >= 'A' && ch <= 'F') ? (char)(ch - 'A' + 'a') : ch;
+	}
+	out->sha256[64] = '\0';
+	return true;
+}
+
+bool
+dxr_terms_accepted(const struct dxr_env *env,
+                   const struct dxr_acceptance *accepted,
+                   int n_accepted,
+                   const char *name,
+                   const char *sha256,
+                   bool *now)
+{
+	if (now != NULL) {
+		*now = false;
+	}
+	if (name == NULL || !is_hex64(sha256)) {
+		return false; // no hash, nothing anyone could have accepted
+	}
+	for (int i = 0; i < n_accepted; i++) {
+		if (eq_nocase(accepted[i].name, name) && eq_nocase(accepted[i].sha256, sha256)) {
+			if (now != NULL) {
+				*now = true;
+			}
+			return true;
+		}
+	}
+	// The evidence of an earlier acceptance of the SAME text: revised terms
+	// carry another hash and are asked for again.
+	char path[512], got[80];
+	if (env == NULL || env->reg_sz == NULL || !dxr_terms_name_ok(name)) {
+		return false;
+	}
+	(void)snprintf(path, sizeof(path), "HKLM\\" DXR_ACCEPTED_TERMS_KEY "\\%s\\Sha256", name);
+	return env->reg_sz(env->user, path, got, sizeof(got)) && eq_nocase(got, sha256);
+}
+
+const char *
+dxr_accepter_pick(const struct dxr_session_user *own, char *out, size_t cap, uint32_t *session)
+{
+	const struct dxr_session_user *u = own;
+	// 0: the services session; 0xFFFFFFFF: no session.
+	if (u != NULL && u->known && u->session != 0 && u->session != 0xFFFFFFFFu && u->user[0] != '\0' &&
+	    u->user[0] != '\\') {
+		copy(out, cap, u->user);
+		if (session != NULL) {
+			*session = u->session;
+		}
+		return "session";
+	}
+	if (cap > 0) {
+		out[0] = '\0';
+	}
+	if (session != NULL) {
+		*session = 0;
+	}
+	return "flag";
+}
+
+bool
+dxr_terms_copy_name(const char *sha256, char *out, size_t cap)
+{
+	if (!is_hex64(sha256) || cap < 69) {
+		if (cap > 0) {
+			out[0] = '\0';
+		}
+		return false;
+	}
+	for (int i = 0; i < 64; i++) {
+		const char ch = sha256[i];
+		out[i] = (ch >= 'A' && ch <= 'F') ? (char)(ch - 'A' + 'a') : ch;
+	}
+	memcpy(out + 64, ".txt", 5);
+	return true;
+}
+
+const cJSON *
+dxr_find_terms(const struct dxr_catalog *c, const char *name)
+{
+	const cJSON *it;
+	if (c == NULL || name == NULL) {
+		return NULL;
+	}
+	cJSON_ArrayForEach(it, c->items)
+	{
+		const cJSON *r;
+		cJSON_ArrayForEach(r, jarr(it, "requires"))
+		{
+			const char *kind = jstr(r, "kind"), *n = jstr(r, "name"), *url = jstr(r, "terms_url");
+			if (kind != NULL && strcmp(kind, "external") == 0 && n != NULL && eq_nocase(n, name) &&
+			    url != NULL && strncmp(url, "https://", 8) == 0) {
+				return r;
+			}
+		}
+	}
+	return NULL;
+}
+
 static const char *const k_state_names[] = {"ok", "missing", "too_old", "not_fetchable", "incompatible"};
 
 struct node
@@ -1737,6 +1883,9 @@ struct build
 	const struct dxr_env *env;
 	struct dxr_plan *p;
 	bool no_runtime;
+	bool prereqs_of_current;
+	const struct dxr_acceptance *accepted;
+	int n_accepted;
 	const cJSON *runtime;
 	struct node nodes[DXR_MAX_STEPS];
 	int n;
@@ -2112,10 +2261,18 @@ refuse_runtime_step(struct build *b, struct dxr_step *s, const char *who)
  * carries its own installer asset and is absent, planned as a step that runs
  * before the item. @p install_assets: the item is going to be installed (by
  * this plan or by the caller), so an absent prerequisite's asset is wanted.
+ *
+ * A prerequisite that names its licence (`terms_url`) is installed, updated
+ * or replaced only when that exact text (`terms_sha256`) is accepted: passed
+ * with `--accept-license`, or recorded on this machine. Otherwise, for a
+ * @p needed item the plan stops (`needs_acceptance`, exit 44); for an item
+ * that is not needed (a detected one) nothing of it is installed, and true is
+ * returned so the caller leaves the item out too.
  */
-static void
-plan_externals(struct build *b, const cJSON *item, bool install_assets)
+static bool
+plan_externals(struct build *b, const cJSON *item, bool install_assets, bool needed, bool missing_only)
 {
+	bool blocked = false;
 	const cJSON *r;
 	cJSON_ArrayForEach(r, jarr(item, "requires"))
 	{
@@ -2133,20 +2290,52 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		    met && asset != NULL &&
 		    dxr_external_replaceable(r, asset, b->env, inst, sizeof(inst), rwhy, sizeof(rwhy));
 		const bool keep = replaceable && dxr_keep_existing_prereqs(b->env);
+		// The licence gate applies to every prerequisite this platform could
+		// install (fail closed): one with no `terms_url`, one that is not https,
+		// or one with no hash of its text names no licence anyone can accept,
+		// so it is not installable. Third-party software is never installed
+		// without its licence being accepted.
+		const cJSON *terms_j = cJSON_GetObjectItemCaseSensitive(r, "terms_url");
+		const bool names_terms = asset != NULL && terms_j != NULL && !cJSON_IsNull(terms_j);
+		const char *terms = jstr(r, "terms_url");
+		const bool has_terms = names_terms && terms != NULL && strncmp(terms, "https://", 8) == 0;
+		const char *terms_sha = jstr(r, "terms_sha256");
+		const char *terms_bad = asset == NULL  ? NULL
+		                        : !names_terms ? "the catalog names no licence for it"
+		                        : !has_terms   ? "the catalog names its licence at an address that is not https"
+		                        : !is_hex64(terms_sha)
+		                            ? "the catalog names its licence but not the hash of its text"
+		                            : NULL;
+		bool accepted_now = false;
+		const bool accepted =
+		    has_terms && terms_bad == NULL &&
+		    dxr_terms_accepted(b->env, b->accepted, b->n_accepted, name, terms_sha, &accepted_now);
 		struct dxr_prereq *q = NULL;
+		int qi = -1;
 		if (b->p->n_prereqs < DXR_MAX_PREREQS) {
+			qi = b->p->n_prereqs;
 			q = &b->p->prereqs[b->p->n_prereqs++];
 			memset(q, 0, sizeof(*q));
 			copy(q->name, sizeof(q->name), name);
 			copy(q->for_id, sizeof(q->for_id), dxr_item_id(item));
 			copy(q->info_url, sizeof(q->info_url), jstr(r, "info_url"));
-			const char *terms = jstr(r, "terms_url");
-			if (asset != NULL && terms != NULL && strncmp(terms, "https://", 8) == 0) {
+			if (has_terms) {
 				copy(q->terms_url, sizeof(q->terms_url), terms);
+				if (is_hex64(terms_sha)) {
+					for (int i = 0; i < 64; i++) {
+						const char ch = terms_sha[i];
+						q->terms_sha256[i] =
+						    (ch >= 'A' && ch <= 'F') ? (char)(ch - 'A' + 'a') : ch;
+					}
+				}
+				const cJSON *tsz = cJSON_GetObjectItemCaseSensitive(r, "terms_size");
+				q->terms_size = cJSON_IsNumber(tsz) && tsz->valuedouble > 0 ? tsz->valuedouble : 0;
+				q->terms_accepted = accepted;
+				q->accepted_now = accepted_now;
 			}
 			copy(q->evidence, sizeof(q->evidence), replaceable ? rwhy : why);
 			q->met = met;
-			q->installable = asset != NULL;
+			q->installable = asset != NULL && terms_bad == NULL;
 			q->replaceable = replaceable;
 			if (replaceable) {
 				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
@@ -2156,7 +2345,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		// Installed when absent. A present one only when the catalog replaces
 		// its edition, and only while the item itself is being installed: the
 		// catalog never reaches for a prerequisite on its own.
-		if (asset == NULL || !install_assets || (met && !replaceable)) {
+		if (asset == NULL || !install_assets || (met && (!replaceable || missing_only))) {
 			continue;
 		}
 		if (keep) {
@@ -2172,6 +2361,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		s.asset = asset;
 		s.hash_match = -1;
 		s.needed = true;
+		s.prereq = qi;
 		copy(s.component, sizeof(s.component), name);
 		copy(s.id, sizeof(s.id), dxr_item_id(item));
 		copy(s.label, sizeof(s.label), name);
@@ -2189,7 +2379,14 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 			              "the copy on this machine is an edition the catalog replaces with its own build");
 		}
 		// Signed by a signer delegated to the same publisher, like any asset.
-		if (dxr_asset_check(b->c, item, asset, NULL, why, sizeof(why)) != DXR_GET_OK) {
+		bool fetchable = dxr_asset_check(b->c, item, asset, NULL, why, sizeof(why)) == DXR_GET_OK;
+		if (fetchable && terms_bad != NULL) {
+			// A licence of no definite text, or at no address it can be checked
+			// at, cannot be accepted: never installed.
+			copy(why, sizeof(why), terms_bad);
+			fetchable = false;
+		}
+		if (!fetchable) {
 			if (met) {
 				continue; // the copy that is there works: it stays, and nothing is reported missing
 			}
@@ -2199,16 +2396,24 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 		if (q != NULL && dxr_step_needs_work(&s)) {
 			q->action = met ? DXR_PRE_UPDATE : DXR_PRE_INSTALL;
 		}
+		if (dxr_step_needs_work(&s) && has_terms && !accepted) {
+			if (q != NULL) {
+				q->needs_acceptance = true;
+			}
+			char note[640];
+			(void)snprintf(note, sizeof(note), "requires accepting %s's licence: %s", name, terms);
+			append_reason(&s, note);
+			if (!needed) {
+				blocked = true; // a detected item: left out, with its prerequisite
+				continue;
+			}
+			b->p->needs_acceptance++;
+		}
 		push_step(b, &s);
 	}
+	return blocked;
 }
 
-/*!
- * Builds a plan. DXR_PLAN_ENSURE: for the one item @p targets[0] (may be NULL:
- * an id the catalog does not know still gets its runtime looked at).
- * DXR_PLAN_INSTALL: for every item of @p targets, each with a reason in
- * @p whys (may be NULL).
- */
 static void
 build_plan(const struct dxr_catalog *c,
            const struct dxr_env *env,
@@ -2232,6 +2437,9 @@ build_plan(const struct dxr_catalog *c,
 	b->env = env;
 	b->p = p;
 	b->no_runtime = opts != NULL && opts->no_runtime;
+	b->accepted = opts != NULL ? opts->accepted : NULL;
+	b->n_accepted = opts != NULL ? opts->n_accepted : 0;
+	b->prereqs_of_current = opts != NULL && opts->prereqs_of_current && mode == DXR_PLAN_INSTALL;
 	b->runtime = dxr_runtime_item(c);
 	const cJSON *x = n_targets == 1 ? targets[0] : NULL;
 	char buf[640], note[160];
@@ -2327,7 +2535,7 @@ build_plan(const struct dxr_catalog *c,
 		if (incompatible(b, x, rt_eff, rt_moves, buf, sizeof(buf), note, sizeof(note))) {
 			set_gate(p, DXR_GET_INCOMPATIBLE, buf);
 		}
-		plan_externals(b, x, true);
+		(void)plan_externals(b, x, true, true, false);
 	}
 
 	for (int i = 0; i < b->n; i++) {
@@ -2362,7 +2570,28 @@ build_plan(const struct dxr_catalog *c,
 			(void)snprintf(buf, sizeof(buf), "%s: %s", s.label, s.reason);
 			set_gate(p, DXR_GET_NOT_FETCHABLE, buf);
 		}
-		plan_externals(b, nd->item, dxr_step_needs_work(&s));
+		// A named item that is current still gets a MISSING prerequisite when the
+		// caller asks (`install <id>`, prereqs_of_current): accepting a licence
+		// later must be able to install what was declined.
+		const bool item_work = dxr_step_needs_work(&s);
+		const bool current_target =
+		    !item_work && b->prereqs_of_current && nd->is_target && s.state == DXR_ST_OK && !is_runtime;
+		const int steps_before = b->p->n;
+		if (plan_externals(b, nd->item, item_work || current_target, nd->needed, current_target)) {
+			// Not needed (detected hardware), and a prerequisite's licence is not
+			// accepted: the item is left out with it, and the rest goes on.
+			s.state = DXR_ST_NOT_FETCHABLE;
+			s.left_for_acceptance = true;
+			append_reason(&s, "a prerequisite's licence is not accepted");
+			p->skipped_for_acceptance++; // the caller is told: plan JSON `left_out_for_acceptance`
+		}
+		if (current_target) {
+			for (int k = steps_before; k < b->p->n; k++) {
+				if (dxr_step_needs_work(&b->p->steps[k])) {
+					p->prerequisites_only = true;
+				}
+			}
+		}
 		push_step(b, &s);
 	}
 	cache_and_totals(env, p);
@@ -2398,6 +2627,8 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 {
 	static struct dxr_plan one;
 	static struct dxr_step skipped[DXR_MAX_STEPS];
+	static struct dxr_prereq pending[DXR_MAX_PREREQS];
+	int n_pending = 0, n_for_acceptance = 0;
 	static char whys[DXR_MAX_STEPS][256];
 	const cJSON *targets[DXR_MAX_STEPS];
 	const char *why_ptrs[DXR_MAX_STEPS];
@@ -2428,6 +2659,41 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 		// Judged alone first, so one item that cannot be installed here does
 		// not raise a floor, or set a refusal, for the rest of the set.
 		dxr_make_plan(c, env, id, NULL, DXR_PLAN_INSTALL, opts, &one);
+		if (one.gate == DXR_GET_OK && one.needs_acceptance > 0) {
+			// A prerequisite's licence is not accepted: this item is left out,
+			// and its prerequisite rows are kept so the caller can say which.
+			struct dxr_step *s = &skipped[n_skipped++];
+			memset(s, 0, sizeof(*s));
+			s->hash_match = -1;
+			for (int i = 0; i < one.n; i++) {
+				if (one.steps[i].is_target) {
+					*s = one.steps[i];
+				}
+			}
+			s->item = it;
+			copy(s->component, sizeof(s->component), dxr_item_legacy_name(it));
+			copy(s->id, sizeof(s->id), id);
+			copy(s->label, sizeof(s->label), dxr_item_label(it));
+			s->state = DXR_ST_NOT_FETCHABLE;
+			s->needed = false;
+			s->is_target = true;
+			s->left_for_acceptance = true;
+			s->reason[0] = '\0';
+			for (int i = 0; i < one.n_prereqs; i++) {
+				if (one.prereqs[i].needs_acceptance) {
+					char note[200];
+					(void)snprintf(note, sizeof(note), "needs acceptance of %s's licence",
+					               one.prereqs[i].name);
+					append_reason(s, note);
+					if (n_pending < DXR_MAX_PREREQS) {
+						pending[n_pending++] = one.prereqs[i];
+					}
+				}
+			}
+			append_reason(s, whys[n]);
+			n_for_acceptance++;
+			continue;
+		}
 		if (one.gate != DXR_GET_OK) {
 			struct dxr_step *s = &skipped[n_skipped++];
 			memset(s, 0, sizeof(*s));
@@ -2456,10 +2722,32 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 	for (int i = 0; i < n_skipped && p->n < DXR_MAX_STEPS; i++) {
 		p->steps[p->n++] = skipped[i];
 	}
+	for (int i = 0; i < n_pending && p->n_prereqs < DXR_MAX_PREREQS; i++) {
+		p->prereqs[p->n_prereqs++] = pending[i];
+	}
+	p->skipped_for_acceptance += n_for_acceptance;
 	cache_and_totals(env, p);
 }
 
 static const char *const k_prereq_actions[] = {"none", "install", "update", "keep"};
+
+//! A prerequisite row's licence fields: `terms_url` and, with it, what accepting it takes.
+static void
+add_terms_json(cJSON *x, const struct dxr_prereq *q)
+{
+	if (q->terms_url[0] == '\0') {
+		return;
+	}
+	cJSON_AddStringToObject(x, "terms_url", q->terms_url);
+	if (q->terms_sha256[0] != '\0') {
+		cJSON_AddStringToObject(x, "terms_sha256", q->terms_sha256);
+	}
+	if (q->terms_size > 0) {
+		cJSON_AddNumberToObject(x, "terms_size", q->terms_size);
+	}
+	cJSON_AddBoolToObject(x, "terms_accepted", q->terms_accepted);
+	cJSON_AddBoolToObject(x, "needs_acceptance", q->needs_acceptance);
+}
 
 static const char *
 action_of(const struct dxr_step *s)
@@ -2485,6 +2773,19 @@ dxr_plan_json(const struct dxr_plan *p)
 	}
 	cJSON_AddNumberToObject(o, "total_size", p->total_size);
 	cJSON_AddNumberToObject(o, "total_download", p->total_download);
+	cJSON_AddBoolToObject(o, "needs_acceptance", p->needs_acceptance > 0 || p->skipped_for_acceptance > 0);
+	// `install <id>` of a current item that only installs a missing prerequisite.
+	cJSON_AddBoolToObject(o, "prerequisites_only", p->prerequisites_only);
+	// The items left out of this plan, not needed by the caller but detected or
+	// recommended, because a prerequisite's licence is not accepted: the plan
+	// still succeeds without them (exit 0 from `ensure-for`), so a caller that
+	// wants to offer them reads this list (dxr-get.md § Third-party licence acceptance).
+	cJSON *left = cJSON_AddArrayToObject(o, "left_out_for_acceptance");
+	for (int i = 0; i < p->n; i++) {
+		if (p->steps[i].left_for_acceptance && p->steps[i].id[0] != '\0') {
+			cJSON_AddItemToArray(left, cJSON_CreateString(p->steps[i].id));
+		}
+	}
 	/*
 	 * One FLAT object per action, `component` first: deployed installers scan
 	 * this with a string search from `"component":"` to the first `}` and
@@ -2539,9 +2840,7 @@ dxr_plan_json(const struct dxr_plan *p)
 		if (q->info_url[0]) {
 			cJSON_AddStringToObject(x, "info_url", q->info_url);
 		}
-		if (q->terms_url[0]) {
-			cJSON_AddStringToObject(x, "terms_url", q->terms_url);
-		}
+		add_terms_json(x, q);
 		cJSON_AddItemToArray(pre, x);
 	}
 	char *s = cJSON_PrintUnformatted(o);
@@ -2586,8 +2885,15 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 			(void)fprintf(out, "Before %s is updated: %s\n", q->name, q->notice);
 		}
 		if ((q->action == DXR_PRE_INSTALL || q->action == DXR_PRE_UPDATE) && q->terms_url[0]) {
-			(void)fprintf(out, "%s is installed under its own licence, which installing it accepts: %s\n",
-			              q->name, q->terms_url);
+			if (q->needs_acceptance) {
+				(void)fprintf(out,
+				              "%s requires accepting %s's licence: %s\n"
+				              "  Read it with: dxr-get terms \"%s\" (it prints the text, then the\n"
+				              "  --accept-license value that accepts exactly that text)\n",
+				              q->name, q->name, q->terms_url, q->name);
+			} else {
+				(void)fprintf(out, "%s: its licence is accepted (%s)\n", q->name, q->terms_url);
+			}
 		}
 		if (q->action == DXR_PRE_KEEP) {
 			(void)fprintf(
@@ -2626,7 +2932,9 @@ cJSON *
 dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool outdated_only, bool fixed_runtime)
 {
 	static struct dxr_plan plan;
-	const struct dxr_plan_opts opts = {fixed_runtime};
+	// As `install <id>` plans it: a current item's MISSING prerequisite is installed too
+	// (prereqs_of_current), so its row says so (action "install") and a front end can offer it.
+	const struct dxr_plan_opts opts = {fixed_runtime, NULL, 0, true};
 	cJSON *arr = cJSON_CreateArray();
 	const cJSON *it;
 	cJSON_ArrayForEach(it, c->items)
@@ -2766,9 +3074,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
 				}
-				if (q->terms_url[0]) {
-					cJSON_AddStringToObject(e, "terms_url", q->terms_url);
-				}
+				add_terms_json(e, q);
 				cJSON_AddItemToArray(pre, e);
 			}
 		}
@@ -2912,13 +3218,16 @@ dxr_install_judge(const struct dxr_plan *p, bool elevated)
 	if (p->todo == 0 && p->gate == DXR_GET_OK) {
 		return DXR_INSTALL_NOTHING;
 	}
+	if (p->needs_acceptance > 0) {
+		return DXR_INSTALL_NEEDS_ACCEPTANCE;
+	}
 	if (!elevated) {
 		return DXR_INSTALL_NEEDS_ADMIN;
 	}
 	if (p->gate == DXR_GET_NOT_FETCHABLE) {
 		return DXR_INSTALL_NOT_FETCHABLE;
 	}
-	return DXR_INSTALL_PROCEED;
+	return p->prerequisites_only ? DXR_INSTALL_PREREQS_ONLY : DXR_INSTALL_PROCEED;
 }
 
 const char *
@@ -2926,10 +3235,18 @@ dxr_install_result_word(enum dxr_install_verdict v, int code)
 {
 	switch (v) {
 	case DXR_INSTALL_NOTHING: return "nothing_to_do";
+	case DXR_INSTALL_PREREQS_ONLY:
+		return code == DXR_GET_OK                   ? "prerequisite_installed"
+		       : code == DXR_GET_TERMS_NOT_RECORDED ? "prerequisite_installed_unrecorded"
+		                                            : "failed";
 	case DXR_INSTALL_INCOMPATIBLE: return "incompatible";
+	case DXR_INSTALL_NEEDS_ACCEPTANCE: return "needs_acceptance";
 	case DXR_INSTALL_NEEDS_ADMIN: return "needs_elevation";
 	case DXR_INSTALL_NOT_FETCHABLE: return "not_fetchable";
-	default: return code == DXR_GET_OK ? "installed" : "failed";
+	default:
+		return code == DXR_GET_OK                   ? "installed"
+		       : code == DXR_GET_TERMS_NOT_RECORDED ? "installed_unrecorded"
+		                                            : "failed";
 	}
 }
 

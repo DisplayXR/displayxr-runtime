@@ -147,7 +147,8 @@ jobs:
             python scripts/gen_catalog.py generate \
               --out out \
               --download-dir "$RUNNER_TEMP/catalog-dl" \
-              --previous https://updates.displayxr.org/catalog/v1/stable.json "$@"
+              --previous https://updates.displayxr.org/catalog/v1/stable.json \
+              --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json "$@"
           }
           v2_generated=false
           if [ "$PUBLISH_V2" = "true" ]; then
