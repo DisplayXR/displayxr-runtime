@@ -53,6 +53,14 @@ service_tray_get_hwnd(void);
 void
 service_tray_set_config(const struct service_config *cfg);
 
+/*!
+ * Show a warning balloon from the tray icon. Any thread: the text is copied
+ * and shown on the tray thread. @p title is cut at 63 characters and @p body
+ * at 255 (UTF-8 in). Does nothing when the tray is not up.
+ */
+void
+service_tray_show_warning(const char *title, const char *body);
+
 #ifdef __cplusplus
 }
 #endif
