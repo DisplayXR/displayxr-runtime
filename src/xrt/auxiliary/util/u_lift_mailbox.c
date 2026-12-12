@@ -666,10 +666,62 @@ lb_line_frac(const uint8_t *lines, uint32_t line_len, uint32_t a, bool bgra)
 	return (float)cnt / (float)U_LIFT_LETTERBOX_LINE_SAMPLES;
 }
 
-//! One axis: @p n buckets over @p len lines (the D3D11 shader's bucket edges).
+/*!
+ * Add each texel's lb_lit of one sampled line to @p cnt. The channel order is
+ * fixed per call (@p ri / @p bi: red and blue) and the test branchless, so
+ * the loop vectorizes; the expression is lb_lit's, so the result is too.
+ */
+static void
+lb_count_line(const uint8_t *line, uint32_t len, uint32_t ri, uint32_t bi, uint8_t *cnt)
+{
+	for (uint32_t a = 0; a < len; a++) {
+		const uint8_t *px = line + (size_t)a * 4u;
+		const float r = (float)px[ri] / 255.0f;
+		const float g = (float)px[1] / 255.0f;
+		const float b = (float)px[bi] / 255.0f;
+		cnt[a] += (uint8_t)(0.2126f * r + 0.7152f * g + 0.0722f * b > U_LIFT_LETTERBOX_LUMA_MIN);
+	}
+}
+
+/*!
+ * One axis: @p n buckets over @p len lines (the D3D11 shader's bucket edges).
+ *
+ * The lit count of every line is taken in ONE sequential pass over each
+ * sampled line, then each bucket reads the counts of its three lines. It is
+ * the same test as lb_line_frac per bucket line, so the same profile: bit
+ * for bit on x86-64, while a target whose compiler fuses the luma's
+ * multiply-adds (aarch64) may round a texel sitting exactly on the threshold
+ * the other way in one of the two -- one sample of 96 in a line's fraction.
+ * lb_line_frac read a 4-byte texel a whole line apart per sample, and three
+ * times over when a bucket is one line wide (n == len, any rect up to 8192
+ * px: the fullscreen case): ~10 ms a frame at 3840x2160 on the weave's lift
+ * completion, ~2 ms this way. Falls back to it if the counts cannot be
+ * allocated.
+ */
 static void
 lb_axis(const uint8_t *lines, uint32_t len, uint32_t n, bool bgra, float *out)
 {
+	uint8_t *cnt = len > 0 ? (uint8_t *)calloc(len, 1) : NULL; // <= LINE_SAMPLES (96) each
+	if (cnt != NULL) {
+		_Static_assert(U_LIFT_LETTERBOX_LINE_SAMPLES <= 255u, "lit counts are 8-bit");
+		for (uint32_t k = 0; k < U_LIFT_LETTERBOX_LINE_SAMPLES; k++) {
+			const uint8_t *line = lines + (size_t)k * len * 4u;
+			lb_count_line(line, len, bgra ? 2u : 0u, bgra ? 0u : 2u, cnt);
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			const uint32_t a0 = (uint32_t)(((uint64_t)i * len) / n);
+			uint32_t a1 = (uint32_t)(((uint64_t)(i + 1u) * len) / n);
+			a1 = a1 > a0 + 1u ? a1 - 1u : a0;
+			const uint32_t am = (a0 + a1) / 2u;
+			float f = (float)cnt[a0] / (float)U_LIFT_LETTERBOX_LINE_SAMPLES;
+			const float fm = (float)cnt[am] / (float)U_LIFT_LETTERBOX_LINE_SAMPLES;
+			const float f1 = (float)cnt[a1] / (float)U_LIFT_LETTERBOX_LINE_SAMPLES;
+			f = fm > f ? fm : f;
+			out[i] = f1 > f ? f1 : f;
+		}
+		free(cnt);
+		return;
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		const uint32_t a0 = (uint32_t)(((uint64_t)i * len) / n);
 		uint32_t a1 = (uint32_t)(((uint64_t)(i + 1u) * len) / n);

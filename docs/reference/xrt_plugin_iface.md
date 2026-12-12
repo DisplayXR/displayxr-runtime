@@ -1185,6 +1185,16 @@ receives PQ through the base's existing `set_atlas_encoding` (slot 14) before `p
 Windows weave-on-scanout split the Vulkan atlas is woven by the D3D11 DP on the output adapter, so there
 the D3D11 slot above is the one asked.
 
+## Shared sessions keep their viewer: `set_keep_tracking` (D3D11)
+
+`void (*set_keep_tracking)(xdp, bool keep)` — an optional slot appended to the D3D11 vtable after
+`set_output_entry` (ADR-020, ABI unchanged, `#ifdef XRT_DP_D3D11_HAS_KEEP_TRACKING`; helper
+`xrt_display_processor_d3d11_set_keep_tracking()`, a no-op for an absent slot or NULL). The D3D11 hub
+passes true while a 3D screen share (ADR-061 arm 2) is fed from the session and false when it stops. The
+shared window is then often covered or in the background, and a vendor that rests the tracking of a weaver
+whose lens it is not showing collapses the eye pair, so the share goes flat. A DP whose tracking never
+rests can leave it NULL.
+
 ## Frame-timing inputs are an offer, never a requirement
 
 The runtime does a lot of work to make each frame reach the panel as late and

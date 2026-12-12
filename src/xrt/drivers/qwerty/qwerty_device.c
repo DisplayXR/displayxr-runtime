@@ -894,6 +894,7 @@ qwerty_system_create(struct qwerty_hmd *qhmd,
 	qs->cam_convergence = 0.5f;      // 0.5 diopters = 2m convergence
 	qs->cam_half_tan_vfov = 0.3249f; // tan(18 deg) -> 36 deg vFOV
 	qs->cam_m2v = 1.0f;              // world unit == meter for the legacy/qwerty camera
+	qs->cam_m2v_invd_hold = 0.0f;
 
 	// Display-centric defaults
 	qs->disp_spread_factor = 1.0f;
@@ -1442,6 +1443,7 @@ qwerty_toggle_camera_mode(struct qwerty_system *qs)
 		qs->cam_convergence = clampf(cam.inv_convergence_distance, 0.0f, 2.0f);
 		qs->cam_half_tan_vfov = cam.half_tan_vfov;
 		qs->cam_m2v = cam.m2v;
+		qs->cam_m2v_invd_hold = 0.0f;
 		qs->cam_spread_factor = cam.ipd_factor;
 		qs->cam_parallax_factor = cam.parallax_factor;
 		pose->position = (struct xrt_vec3){cam.pose.position.x, cam.pose.position.y, cam.pose.position.z};
@@ -1479,10 +1481,11 @@ qwerty_adjust_view_factor(struct qwerty_system *qs, float multiplier)
 		// is defined on its DISPLAY-centric equivalent, not on the camera factor
 		// itself: camera->display rescales by f = m2v*invd*N, so the display
 		// equivalent of cam_spread is cam_spread*f. Clamp to [0.01, M] where M = 1/f
-		// is the camera factor whose display equivalent is exactly 1 — the canonical
-		// dual of qwerty_adjust_convergence's clamp. dxr_rig_max_ipd_factor derives M
-		// from the live cam params (>1 for far convergence, <1 for near, +inf for
-		// convergence→infinity → effectively unbounded; clampf tolerates HUGE_VALF).
+		// is the camera factor whose display equivalent is exactly 1.
+		// dxr_rig_max_ipd_factor derives M from the live cam params; since
+		// qwerty_adjust_convergence holds f = m2v*invd*N, M no longer moves when the
+		// convergence does (+inf at convergence→infinity → effectively unbounded;
+		// clampf tolerates HUGE_VALF).
 		dxr_rig_display_info info = {qs->screen_height_m, 1.0f, qs->nominal_viewer_z};
 		dxr_camera_rig cam = {.inv_convergence_distance = qs->cam_convergence, .m2v = qs->cam_m2v};
 		float ipd_max = dxr_rig_max_ipd_factor(&cam, &info);
@@ -1507,21 +1510,52 @@ qwerty_adjust_convergence(struct qwerty_system *qs, float direction)
 		os_mutex_unlock(&qs->view_lock);
 		return; // No-op in display mode
 	}
-	// Comfort clamp via the SHARED gate (one comfort definition across runtime +
-	// demos): never let the zero-parallax plane come nearer than the comfort
-	// limit, else far content's disparity exceeds the IPD and the eyes DIVERGE
-	// (display-equivalent ipd = ipd*m2v*invd*N > 1). dxr_rig_max_convergence =
-	// 1/(max(1,ipd)*m2v*N); qwerty's spread <= 1 so this is the nominal-distance
-	// cap 1/(m2v*N). Conservative (assumes content at infinity); a depth-aware
-	// caller could pass a scene far plane to relax it.
-	float conv_max = 2.0f;
-	if (qs->cam_m2v > 0.0f && qs->nominal_viewer_z > 0.0f) {
-		dxr_rig_display_info info = {qs->screen_height_m, 1.0f, qs->nominal_viewer_z};
-		dxr_camera_rig cam = {.ipd_factor = qs->cam_spread_factor, .m2v = qs->cam_m2v};
-		conv_max = dxr_rig_max_convergence(&cam, &info, 0.0f);
+	// Reconverge at constant gain f = m2v * invd * N (XR_DXR_view_rig §3): the step
+	// changes the diopters and rescales m2v by old/new, so depth and head-motion
+	// parallax hold as the zero-parallax plane moves. With m2v fixed, f fell as
+	// 1/convergence and the scene went flat at far convergence
+	// (DisplayXR/displayxr-unity#496); same rule as dxr::RigAdjustConvergence in
+	// displayxr-common.
+	//
+	// Comfort: the display-equivalent ipd is spread * f, and f no longer changes
+	// with convergence, so the old comfort clamp on the diopters
+	// (dxr_rig_max_convergence = 1/(max(1,ipd)*m2v*N), a cap that assumed m2v fixed)
+	// would only pin the plane where it is: at f = 1 it equals the current value
+	// and every nearer step is refused. Comfort stays where it is enforced for the
+	// camera rig: the IPD ceiling M = 1/f (qwerty_adjust_view_factor), unchanged here.
+	//
+	// Convergence at infinity (0 diopters) has no gain (f = 0 for any m2v): m2v*invd
+	// is held across it and restored on the way back.
+	//
+	// The step snaps to the 0.05 grid: repeated float adds would otherwise leave a
+	// residue near 0 (~1e-6 after 40 steps down from 2) and dividing by it would
+	// blow m2v up by ~1e5. m2v follows whatever value lands, so the gain holds
+	// even when a profile or a mode toggle left the diopters off the grid.
+	const float step = 0.05f;
+	const float old_conv = qs->cam_convergence;
+	const float new_conv = clampf(roundf((old_conv + direction * step) / step) * step, 0.0f, 2.0f);
+	qs->cam_convergence = new_conv;
+	if (old_conv > 0.0f && new_conv > 0.0f) {
+		qs->cam_m2v *= old_conv / new_conv;
+	} else if (old_conv > 0.0f) {
+		qs->cam_m2v_invd_hold = qs->cam_m2v * old_conv; // entering infinity
+	} else if (new_conv > 0.0f && qs->cam_m2v_invd_hold > 0.0f) {
+		qs->cam_m2v = qs->cam_m2v_invd_hold / new_conv; // leaving infinity
+		qs->cam_m2v_invd_hold = 0.0f;
 	}
-	qs->cam_convergence = clampf(qs->cam_convergence + direction * 0.05f, 0.0f, conv_max);
-	U_LOG_I("Qwerty: Convergence = %.2f diopters (max %.2f = comfort limit)", qs->cam_convergence, conv_max);
+	// The IPD ceiling M = 1/f is unbounded at infinity (f = 0), so the spread may
+	// have grown there; coming back to a finite gain re-applies it. Elsewhere f is
+	// unchanged by the step and this is a no-op.
+	if (new_conv > 0.0f) {
+		dxr_rig_display_info info = {qs->screen_height_m, 1.0f, qs->nominal_viewer_z};
+		dxr_camera_rig cam = {.inv_convergence_distance = new_conv, .m2v = qs->cam_m2v};
+		const float ipd_max = dxr_rig_max_ipd_factor(&cam, &info);
+		if (qs->cam_spread_factor > ipd_max) {
+			qs->cam_spread_factor = ipd_max;
+			qs->cam_parallax_factor = ipd_max;
+		}
+	}
+	U_LOG_I("Qwerty: Convergence = %.2f diopters, m2v = %.3f (gain held)", new_conv, qs->cam_m2v);
 	os_mutex_unlock(&qs->view_lock);
 }
 
@@ -1546,6 +1580,7 @@ set_camera_tuning(struct qwerty_system *qs, const struct u_camera_profile *profi
 	qs->cam_convergence = profile->inv_convergence_distance;
 	qs->cam_half_tan_vfov = profile->half_tan_vfov;
 	qs->cam_m2v = profile->m2v;
+	qs->cam_m2v_invd_hold = 0.0f;
 }
 
 //! Caller holds view_lock. Does not change the voluntary rig pose.

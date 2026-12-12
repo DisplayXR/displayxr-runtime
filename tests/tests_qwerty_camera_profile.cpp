@@ -5,6 +5,7 @@
 #include "qwerty_interface.h"
 #include "util/u_camera_profile.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -70,6 +71,62 @@ TEST_CASE("An instance camera profile seeds once and resets tuning without takin
 	CHECK(fresh.state().m2v == 1);
 	REQUIRE(qwerty_set_camera_profile(fresh.devices, 3, &profile));
 	CHECK(d.state().m2v == .5f);
+}
+
+// DisplayXR/displayxr-unity#496: reconverging must hold the camera-rig gain
+// f = m2v * invd * N (XR_DXR_view_rig §3), or depth fades at far convergence.
+TEST_CASE("Convergence steps hold the camera-rig gain", "[qwerty][camera-profile]")
+{
+	Devices d;
+	auto gain = [&] {
+		const auto s = d.state();
+		return s.m2v * s.inv_convergence_distance;
+	};
+	const float g0 = gain();
+	REQUIRE(g0 > 0);
+
+	// Far: the old comfort clamp is gone, so every step lands and m2v grows.
+	for (int i = 0; i < 4; i++) {
+		qwerty_adjust_convergence(d.system(), -1);
+	}
+	CHECK(d.state().inv_convergence_distance < .5f);
+	CHECK(d.state().m2v > 1);
+	CHECK(gain() == Catch::Approx(g0).epsilon(1e-5));
+
+	// Near, past the old diopter cap 1/(m2v*N): still constant gain.
+	for (int i = 0; i < 40; i++) {
+		qwerty_adjust_convergence(d.system(), +1);
+	}
+	CHECK(d.state().inv_convergence_distance > 1.67f);
+	CHECK(gain() == Catch::Approx(g0).epsilon(1e-4));
+
+	// Through infinity and back: the gain is held across 0 diopters, and m2v
+	// stays sane on every step (no float residue just above 0 to divide by).
+	float max_m2v = 0;
+	for (int i = 0; i < 60; i++) {
+		qwerty_adjust_convergence(d.system(), -1);
+		max_m2v = std::max(max_m2v, d.state().m2v);
+	}
+	CHECK(d.state().inv_convergence_distance == 0);
+	CHECK(max_m2v < 100);
+	CHECK(d.state().m2v < 100);
+
+	// At infinity the IPD ceiling is unbounded; returning re-applies it.
+	for (int i = 0; i < 20; i++) {
+		qwerty_adjust_view_factor(d.system(), 1.1f);
+	}
+	CHECK(d.state().ipd_factor > 1);
+	qwerty_adjust_convergence(d.system(), +1);
+	CHECK(d.state().inv_convergence_distance == Catch::Approx(.05f));
+	CHECK(gain() == Catch::Approx(g0).epsilon(1e-4));
+	const auto back = d.state();
+	CHECK(back.ipd_factor * back.m2v * back.inv_convergence_distance * back.nominal_viewer_z <=
+	      Catch::Approx(1.0f).epsilon(1e-4));
+
+	// Space reset restores the default m2v and convergence.
+	qwerty_reset_view_state(d.system());
+	CHECK(d.state().m2v == 1);
+	CHECK(d.state().inv_convergence_distance == .5f);
 }
 
 TEST_CASE("Profile seeding leaves a display-mode qwerty system alone", "[qwerty][camera-profile]")

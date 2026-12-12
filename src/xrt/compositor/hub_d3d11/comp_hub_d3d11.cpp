@@ -30,6 +30,7 @@
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 #include "util/u_tiling.h"
+#include "util/comp_lazy_transparency.h"
 #include "util/u_image_capture.h"
 
 #include "os/os_time.h"
@@ -203,6 +204,18 @@ struct comp_hub_d3d11
 	//! `Wait` / `Signal` live here; NULL on a stack without the interface.
 	ID3D11DeviceContext4 *app_ctx4;
 	IDXGIAdapter *app_adapter;
+
+	/*!
+	 * Lazy transparency (xrt_display_processor_d3d11::set_transparency_active):
+	 * a transparency-capable session's display processor is told when the
+	 * content actually carries alpha < 1. The probe runs on the atlas this
+	 * device is about to weave (comp_d3d11_outcomp_alpha_probe_*), on app
+	 * frames only. Not engaged means the DP's transparency stays active all
+	 * session, as before.
+	 */
+	struct comp_lazy_transparency lazy;
+	bool lazy_tried;
+	uint32_t lazy_frame; //!< app frames seen while engaged, for the idle probe cadence
 	LUID render_luid;
 	//! @}
 
@@ -582,6 +595,8 @@ struct comp_hub_d3d11
 	struct comp_xbridge_share_tap *share_tap;
 	bool share_tap_begun;
 	uint32_t share_tap_declined; //!< enum xrt_app_share_availability, set by the producer
+	//! ADR-061: the DP was asked to keep tracking because a share is fed; re-sent to a swapped-in DP. Under dp_mutex.
+	bool keep_tracking;
 	/*! @} */
 
 	uint64_t composites, composite_bails;
@@ -1459,6 +1474,9 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 		xrt_display_processor_d3d11_set_shared_texture_present(dp, false);
 		if (s->eye_tracking_mode_set) {
 			xrt_display_processor_d3d11_set_eye_tracking_mode(dp, s->eye_tracking_mode);
+		}
+		if (s->keep_tracking) {
+			xrt_display_processor_d3d11_set_keep_tracking(dp, true);
 		}
 		if (s->atlas_encoding_set) {
 			xrt_display_processor_d3d11_set_atlas_encoding(dp, s->atlas_encoding);
@@ -3700,6 +3718,7 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		tf.tile_stride_y = view_h;
 		tf.encoding_is_linear = s->atlas_encoding_set && s->atlas_encoding == XRT_ATLAS_ENCODING_LINEAR;
 		tf.commit_ns = (int64_t)os_monotonic_get_ns();
+		tf.hwnd = s->hwnd;
 		// A stable atlas was written on this very context, in order.
 		if (!s->stable_atlas) {
 			tf.wait_fence = handoff->fence;
@@ -3707,6 +3726,17 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 			tf.keyed_mutex = handoff->keyed_mutex;
 		}
 		xbridge_share_tap_commit(s->share_tap, &tf);
+		// ADR-061: a covered or background window's viewer tracking may rest,
+		// which collapses the eye pair and flattens what the share sends.
+		const bool sharing = xbridge_share_tap_active(s->share_tap);
+		if (sharing != s->keep_tracking) {
+			os_mutex_lock(&s->dp_mutex);
+			s->keep_tracking = sharing;
+			xrt_display_processor_d3d11_set_keep_tracking(s->dp, sharing);
+			os_mutex_unlock(&s->dp_mutex);
+			U_LOG_W("D3D11 hub: share %s - viewer tracking %s (ADR-061)", sharing ? "started" : "stopped",
+			        sharing ? "kept on while the window is covered" : "back to the vendor's rule");
+		}
 	}
 
 	/*
@@ -5332,6 +5362,68 @@ split_direct_demote_for_planes(struct comp_hub_d3d11 *s)
 	split_direct_to_xbridge(s, COMP_HUB_INGRESS_REASON_PLANES);
 }
 
+/*
+ * Lazy transparency (see struct comp_hub_d3d11::lazy). Once per APP frame,
+ * before the display processor is handed the atlas: consume the oldest
+ * finished probe verdict, forward a transition to the DP, then probe this
+ * frame's atlas. The verdict lags, so the first see-through frames after an
+ * idle stretch are woven with the DP still idle.
+ */
+static void
+lazy_transparency_frame(struct comp_hub_d3d11 *s,
+                        ID3D11ShaderResourceView *atlas_srv,
+                        uint32_t content_w,
+                        uint32_t content_h)
+{
+	if (!s->lazy_tried) {
+		s->lazy_tried = true;
+		const char *e = getenv("DXR_LAZY_TRANSPARENCY");
+		const bool off = e != nullptr && e[0] == '0';
+		if (!s->transparent_background || s->client_presents) {
+			// nothing to idle, or the caller owns the present (the gate is its alpha)
+		} else if (off) {
+			U_LOG_W("lazy transparency (D3D11 hub): disabled (DXR_LAZY_TRANSPARENCY=0) - transparency "
+			        "stays active for the whole session");
+		} else if (!xrt_display_processor_d3d11_supports_transparency_active(s->dp)) {
+			U_LOG_W("lazy transparency (D3D11 hub): display processor has no set_transparency_active "
+			        "slot - transparency stays active for the whole session");
+		} else if (split_ensure_outcomp(s)) {
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, false);
+			comp_lazy_transparency_engage(&s->lazy, 0);
+			U_LOG_W("lazy transparency (D3D11 hub): engaged - the DP idles its transparency work until "
+			        "a frame carries alpha < 1, and again after %u consecutive opaque frames",
+			        s->lazy.idle_after);
+		}
+	}
+	if (!s->lazy.engaged || s->outcomp == nullptr) {
+		return;
+	}
+	uint64_t blocks = 0;
+	if (comp_d3d11_outcomp_alpha_probe_read(s->outcomp, &blocks)) {
+		const enum comp_lazy_transparency_transition t = comp_lazy_transparency_update(&s->lazy, blocks != 0);
+		if (t != COMP_LAZY_TRANSPARENCY_NONE) {
+			const bool active = (t == COMP_LAZY_TRANSPARENCY_TO_ACTIVE);
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, active);
+			// A see-through toggle, debounced: lifecycle-rare.
+			if (active) {
+				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1",
+				        (unsigned long long)blocks);
+			} else {
+				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames",
+				        s->lazy.idle_after);
+			}
+		}
+	}
+	// While IDLE the probe is the only transparency cost left, and it reads the
+	// whole atlas: probe every 4th app frame, so a see-through toggle is seen at
+	// most 3 frames later. While ACTIVE every frame is probed, so the idle
+	// debounce counts consecutive frames.
+	if (!s->lazy.active && (s->lazy_frame++ & 3u) != 0) {
+		return;
+	}
+	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
+}
+
 extern "C" bool
 comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
@@ -5506,6 +5598,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * shiver is unchanged. Kept because the inconsistency is real on its own
 	 * terms: two arms told the same DP different things about the same panel.
 	 */
+	// Lazy transparency: an app frame's atlas, before the DP sees it. A
+	// repaint replays a frame and must not advance the debounce.
+	if (!is_repaint && !seg_split) {
+		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch);
+	}
+
 	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
 	                                             comp_d3d11_target_get_display_period_ns(s->target));
 

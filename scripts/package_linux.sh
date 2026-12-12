@@ -12,6 +12,7 @@
 #       provider's supervised host process, spawned by the service from its own directory)
 #   bin/displayxr-conversion-host  (ADR-053 D5: the conversion-provider satellite,
 #       spawned by the service from its own directory)
+#   bin/dxr-get  (the catalog's install engine, ADR-064 step 5; displayxr-cli finds it here)
 #   bin/displayxr-gnome-extension-enable
 #   bin/displayxr-restart-service  (install.sh stops a running displayxr.service
 #       with it before copying over the binaries it runs from)
@@ -84,6 +85,17 @@ SERVICE_BIN="$(find "$BUILD_DIR/src/xrt/targets/service" -maxdepth 1 -name displ
 HOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-conversion-host -type f 2>/dev/null | head -1 || true)"
 # Tracking-provider-discovery §4a: the viewer-tracking host, same rule.
 TRACKHOST_BIN="$(find "$BUILD_DIR/src/xrt/targets" -maxdepth 2 -name displayxr-tracking-host -type f 2>/dev/null | head -1 || true)"
+# ADR-064 step 5: the catalog's install engine (needs libcurl4-openssl-dev to build).
+DXRGET_BIN="$(find "$BUILD_DIR/src/xrt/targets/get" -maxdepth 1 -name dxr-get -type f 2>/dev/null | head -1 || true)"
+[ -n "$DXRGET_BIN" ] || {
+    echo "error: dxr-get not built under $BUILD_DIR/src/xrt/targets/get — the tarball ships it (ADR-064" >&2
+    echo "       step 5). Install libcurl4-openssl-dev and rebuild (build_linux.sh --clean)." >&2
+    exit 1
+}
+if grep -aq "TEST ROOT KEY BUILD" "$DXRGET_BIN"; then
+    echo "error: $DXRGET_BIN is a TEST ROOT KEY build of dxr-get — it must not ship." >&2
+    exit 1
+fi
 PLUGIN_SO="$(find "$BUILD_DIR/src/xrt/drivers" -name "DisplayXR-SimDisplay.so" -type f | head -1)"
 # ADR-054 §2 clause 3: every component class ships its sim_* reference. Both
 # decline at probe until their ENABLE setting is on, so staging them changes
@@ -192,6 +204,10 @@ fi
 cp "$SERVICE_BIN" "$STAGE/bin/"
 cp "$HOST_BIN" "$STAGE/bin/"
 cp "$TRACKHOST_BIN" "$STAGE/bin/"
+# Beside displayxr-cli, which finds it there. A user-level install leaves it
+# owned by the user, so `displayxr-cli catalog` will not start it as root
+# (--allow-unsigned-engine, or `sudo dxr-get ...`); a --system install is root's.
+cp "$DXRGET_BIN" "$STAGE/bin/"
 cp "$ROOT/scripts/linux/systemd/displayxr.socket" "$ROOT/scripts/linux/systemd/displayxr.service.in" \
     "$STAGE/share/systemd/user/"
 cp "$RUNTIME_SO" "$STAGE/lib/"

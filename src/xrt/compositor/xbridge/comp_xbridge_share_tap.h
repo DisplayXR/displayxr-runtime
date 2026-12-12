@@ -122,6 +122,12 @@ struct comp_xbridge_share_tap_frame
 	void *wait_fence;          //!< `ID3D11Fence *` to wait before reading @ref atlas, or NULL
 	uint64_t wait_fence_value; //!< the value @ref wait_fence reaches once the atlas is written
 	void *keyed_mutex;         //!< `IDXGIKeyedMutex *` guarding @ref atlas (key 0), or NULL
+	/*!
+	 * `HWND` the views fill, or NULL. The OS pointer is drawn over the window,
+	 * never into the atlas, so the tap draws it into the shared copy while it
+	 * shows over this window's client area.
+	 */
+	void *hwnd;
 };
 
 /*!
@@ -137,6 +143,10 @@ xbridge_share_tap_begin(const struct comp_xbridge_share_tap_info *info, struct c
  */
 xrt_result_t
 xbridge_share_tap_commit(struct comp_xbridge_share_tap *tap, const struct comp_xbridge_share_tap_frame *frame);
+
+//! A share is being fed from this tap right now (it holds a ring). False for a NULL tap.
+bool
+xbridge_share_tap_active(const struct comp_xbridge_share_tap *tap);
 
 //! Release the ring, publish "no tap", free. NULL-safe; clears @p *tap_ptr.
 void

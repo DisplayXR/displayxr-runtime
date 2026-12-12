@@ -43,6 +43,13 @@ xbridge_share_tap_commit(struct comp_xbridge_share_tap *tap, const struct comp_x
 	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 }
 
+bool
+xbridge_share_tap_active(const struct comp_xbridge_share_tap *tap)
+{
+	(void)tap;
+	return false;
+}
+
 void
 xbridge_share_tap_end(struct comp_xbridge_share_tap **tap_ptr)
 {

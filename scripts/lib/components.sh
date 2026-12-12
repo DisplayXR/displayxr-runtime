@@ -175,13 +175,12 @@ COMPONENT_INSTALL_MARKER_LINUX_ultraleap=""
 # InputProviders\open-tracking-hands (both ProbeOrder 100). Webcam + open models.
 #
 # OPT-IN (`--with open-tracking`), never part of the default install: it opens
-# a camera. NOT RELEASED YET as far as versions.json is concerned: the field
-# `tracking_open` is added by the first release whose versions-bump dispatch
-# reaches the runtime (versions-json-autobump.md, "A component with no release
-# yet"); until then `--with open-tracking` warns and skips. Its v0.1.x releases
-# carry the macOS .pkg only and dispatched no bump; the Windows installer
-# (silent /S, marker HKLM\Software\DisplayXR\Plugins\OpenTracking) comes with
-# the first release that does. No Linux package yet.
+# a camera. Its v0.1.x releases carried the macOS .pkg only and dispatched no
+# bump; v0.2.0, the first release to carry the Windows installer (silent /S,
+# marker HKLM\Software\DisplayXR\Plugins\OpenTracking), dispatched the
+# versions-bump that added the `tracking_open` field (versions-json-autobump.md,
+# "A component with no release yet"). It is an ordinary pinned field since.
+# No Linux package yet.
 # The macOS marker is the tracking role's manifest the .pkg lays down (its
 # release workflow's payload check names the same path).
 COMPONENT_REPO_tracking_open="DisplayXR/displayxr-tracking-open"
@@ -203,7 +202,8 @@ OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion 
 # and a skip. Remove a name here once its field is in versions.json, so a
 # missing pin becomes an error again (keep in step with FIRST_RELEASE_FIELDS in
 # scripts/apply_versions_bump.py; scripts/tests/test_component_tables.py checks).
-COMPONENTS_AWAITING_FIRST_RELEASE="tracking_open"
+# Empty while none does: `tracking_open` was the last, until v0.2.0.
+COMPONENTS_AWAITING_FIRST_RELEASE=""
 
 # --- mcp_tools ---
 # displayxr-mcp ships a Windows installer (NSIS) and a macOS .pkg

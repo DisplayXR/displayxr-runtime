@@ -24,6 +24,19 @@ nothing else.
         DXR_GET_DEV=1 --no-verify-catalog (a test-root-key build of dxr-get only:
         every other build refuses the option), or to read what the fixture holds.
 
+    make_test_catalog.py keygen --out DIR --name asset
+        A second throwaway key (DIR/asset.seed): the Linux ASSET key, which stands
+        in for the signing provider's key. Never the catalog key.
+
+    make_test_catalog.py build-linux --key DIR/test-root.seed --asset-key DIR/asset.seed
+                                     --deb FILE.deb --out DIR
+        The Linux fixture (ADR-064 step 5): the real model builder package, signed
+        with the asset key, plus a tampered copy, an unsigned copy, and an item
+        whose key belongs to another publisher. Its asset URLs are file:/// paths
+        under DIR, which only a test-root-key build of the Linux dxr-get accepts.
+        The package is hard-linked into DIR when it can be (else copied); the
+        tampered copy is always a full copy.
+
 Why --v1. The fixture's installable assets are the REAL first-party
 installers (runtime, Leia plug-in, browser), taken with their sizes, hashes
 and URLs from a schema-1 catalog: the live one by default. They are really
@@ -40,14 +53,18 @@ key that is not one of the production keys.
 import argparse
 import base64
 import copy
+import datetime
 import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_catalog  # noqa: E402
+import sign_asset  # noqa: E402
 
 LIVE_V1 = "https://updates.displayxr.org/catalog/v1/stable.json"
 PLATFORM = "windows-x64"
@@ -194,7 +211,7 @@ def cmd_keygen(args):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     os.makedirs(args.out, exist_ok=True)
-    path = os.path.join(args.out, "test-root.seed")
+    path = os.path.join(args.out, f"{args.name}.seed")
     if os.path.exists(path):
         sys.exit(f"error: {path} exists; delete it to make a new key")
     priv = Ed25519PrivateKey.generate()
@@ -206,7 +223,10 @@ def cmd_keygen(args):
         f.write(base64.b64encode(seed) + b"\n")
     print(f"wrote {path} (a THROWAWAY private seed: keep it on the test machine, delete it afterwards)")
     print(f"public key: {pub.hex()}")
-    print(f"build dxr-get with: -DDXR_GET_TEST_ROOT_KEY={pub.hex()}")
+    if args.name == "test-root":
+        print(f"build dxr-get with: -DDXR_GET_TEST_ROOT_KEY={pub.hex()}")
+    else:
+        print(f"key id {hashlib.sha256(pub).hexdigest()[:8]}: pass it to build-linux as --asset-key {path}")
     return 0
 
 
@@ -249,11 +269,170 @@ def cmd_build(args):
     return 0
 
 
+LINUX = "linux-x86_64"
+MB_PACKAGE = "displayxr-model-builder"
+
+
+def _seed_key(path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    with open(path, "rb") as f:
+        seed = base64.b64decode(f.read().strip())
+    if len(seed) != 32:
+        sys.exit(f"error: {path} must hold base64 of a 32-byte seed")
+    priv = Ed25519PrivateKey.from_private_bytes(seed)
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if hashlib.sha256(pub).hexdigest()[:8] in gen_catalog.PUBLIC_KEYS:
+        sys.exit("error: that is a PRODUCTION catalog key. Test content is never signed with it.")
+    return priv, pub
+
+
+def _signer(pub):
+    return {"kind": "ed25519", "key_id": hashlib.sha256(pub).hexdigest()[:8],
+            "public_key": base64.b64encode(pub).decode()}
+
+
+def build_linux_fixture(deb_path, version, size, sha, asset_pub, other_pub, layout, now):
+    """The Linux fixture document. Pure: `layout` maps a case to (file URL, size, sha256).
+
+    Items: the real model builder (`good`), and three fixture items standing on the same
+    package: `tampered` (a changed copy whose .sig is the original's), `unsigned` (no .sig
+    beside it), `other-key` (its key is delegated to another publisher only)."""
+    expires = now + 30 * 86400
+    def iso(t):
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    asset_kid = hashlib.sha256(asset_pub).hexdigest()[:8]
+    other_kid = hashlib.sha256(other_pub).hexdigest()[:8]
+
+    def asset(case, kid):
+        url, sz, digest = layout[case]
+        return {"version": version, "file": os.path.basename(deb_path), "size": sz, "sha256": digest,
+                "urls": [url], "signature": {"kind": "ed25519", "key_id": kid},
+                "installer": {"kind": "deb", "scope": "machine", "elevation": "required"},
+                "installed": {"kind": "dpkg", "package": MB_PACKAGE},
+                "uninstall": {"kind": "package", "name": MB_PACKAGE}}
+
+    def item(iid, name, summary, a, publisher=gen_catalog.V2_PUBLISHER, **more):
+        it = {"id": iid, "class": "app", "name": name, "summary": summary, "publisher": publisher,
+              "version": version, "assets": {LINUX: a}}
+        it.update(more)
+        return it
+
+    mb_meta = gen_catalog.V2_ITEMS["model_builder"]
+    items = [
+        {"id": mb_meta["id"], "aliases": ["model_builder"], "class": mb_meta["class"],
+         "registered_id": mb_meta["registered_id"], "name": mb_meta["name"], "summary": mb_meta["summary"],
+         "publisher": gen_catalog.V2_PUBLISHER, "version": version, "assets": {LINUX: asset("good", asset_kid)},
+         "license": dict(mb_meta["license"]), "research": True},
+        item("fixture.linux-tampered", "Fixture: a tampered package",
+             "The package with one byte changed; its .sig is the original's: exit 21 after the download.",
+             asset("tampered", asset_kid)),
+        item("fixture.linux-unsigned", "Fixture: a package with no .sig",
+             "Signed in the catalog, but no .sig was published beside it: exit 21 after the download.",
+             asset("unsigned", asset_kid)),
+        item("fixture.linux-other-key", "Fixture: a key of another publisher",
+             "Names a key delegated to fixture-other only: refused before any download.",
+             asset("good", other_kid)),
+    ]
+    return {
+        "schema": 2,
+        "serial": int(now),
+        "generated": iso(now),
+        "expires": iso(expires),
+        "channel": "stable",
+        "source": {"fixture": "scripts/make_test_catalog.py build-linux"},
+        "publishers": {
+            gen_catalog.V2_PUBLISHER: {"name": "DisplayXR", "url": "https://displayxr.org",
+                                       "signers": {LINUX: [_signer(asset_pub)]}},
+            "fixture-other": {"name": "Fixture: another publisher", "signers": {LINUX: [_signer(other_pub)]}},
+        },
+        "items": items,
+    }
+
+
+def expected_linux_problems(cat):
+    """validate_v2 is right about file:/// URLs (https only) and the other-key item."""
+    return [p for p in gen_catalog.validate_v2(cat)
+            if "https URLs" not in p and "fixture.linux-other-key" not in p]
+
+
+def _place(src, dst):
+    if os.path.exists(dst):
+        os.remove(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def cmd_build_linux(args):
+    import time
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+
+    deb = os.path.abspath(args.deb)
+    m = re.match(r"^displayxr-model-builder_(\d+\.\d+\.\d+)_amd64\.deb$", os.path.basename(deb))
+    if not m:
+        sys.exit("error: --deb must be displayxr-model-builder_<X.Y.Z>_amd64.deb")
+    version = m.group(1)
+    root_priv, _ = _seed_key(args.key)
+    asset_priv, asset_pub = _seed_key(args.asset_key)
+    # The other publisher's key exists only for this document: generated, used, dropped.
+    other_pub = Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.Raw,
+                                                                      serialization.PublicFormat.Raw)
+    out = os.path.abspath(args.out)
+    name = os.path.basename(deb)
+    dirs = {c: os.path.join(out, c) for c in ("good", "tampered", "unsigned")}
+    for d in dirs.values():
+        os.makedirs(d, exist_ok=True)
+    size, sha = gen_catalog.hash_file(deb)
+    with open(deb, "rb") as f:
+        sig = sign_asset.sig_line(asset_priv.sign(f.read()))
+    _place(deb, os.path.join(dirs["good"], name))
+    with open(os.path.join(dirs["good"], name + ".sig"), "wb") as f:
+        f.write(sig)
+    _place(deb, os.path.join(dirs["unsigned"], name))
+    if os.path.exists(os.path.join(dirs["unsigned"], name + ".sig")):
+        os.remove(os.path.join(dirs["unsigned"], name + ".sig"))
+    tampered = os.path.join(dirs["tampered"], name)
+    if os.path.exists(tampered):
+        os.remove(tampered)
+    shutil.copyfile(deb, tampered)
+    with open(tampered, "r+b") as f:  # one byte near the end: still the same size
+        f.seek(-100, os.SEEK_END)
+        b = f.read(1)
+        f.seek(-100, os.SEEK_END)
+        f.write(bytes([b[0] ^ 0xFF]))
+    with open(tampered + ".sig", "wb") as f:
+        f.write(sig)  # the ORIGINAL's signature: the hash matches the catalog, the signature does not
+    tsize, tsha = gen_catalog.hash_file(tampered)
+    layout = {"good": ("file://" + os.path.join(dirs["good"], name), size, sha),
+              "unsigned": ("file://" + os.path.join(dirs["unsigned"], name), size, sha),
+              "tampered": ("file://" + tampered, tsize, tsha)}
+    cat = build_linux_fixture(deb, version, size, sha, asset_pub, other_pub, layout, time.time())
+    problems = expected_linux_problems(cat)
+    if problems:
+        sys.exit("error: the Linux fixture is not a valid schema-2 catalog:\n  " + "\n  ".join(problems))
+    data = gen_catalog.canonical_bytes(cat)
+    out_json = os.path.join(out, "stable.json")
+    with open(out_json, "wb") as f:
+        f.write(data)
+    with open(out_json + ".sig", "wb") as f:
+        f.write(base64.b64encode(root_priv.sign(data)) + b"\n")
+    print(f"wrote {out_json} (+ .sig, test root key), {len(cat['items'])} items, asset key "
+          f"{hashlib.sha256(asset_pub).hexdigest()[:8]}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     k = sub.add_parser("keygen", help="make a throwaway Ed25519 key pair")
     k.add_argument("--out", required=True, metavar="DIR")
+    k.add_argument("--name", default="test-root", choices=("test-root", "asset"),
+                   help="test-root: the catalog test key (default); asset: the Linux asset key")
     k.set_defaults(func=cmd_keygen)
     b = sub.add_parser("build", help="write and sign the fixture catalog")
     b.add_argument("--v1", default=LIVE_V1, metavar="URL|FILE",
@@ -262,6 +441,12 @@ def main():
     b.add_argument("--no-sign", action="store_true")
     b.add_argument("--out", required=True, metavar="DIR")
     b.set_defaults(func=cmd_build)
+    bl = sub.add_parser("build-linux", help="write and sign the Linux fixture (model builder .deb)")
+    bl.add_argument("--key", required=True, metavar="FILE", help="test-root.seed from `keygen`")
+    bl.add_argument("--asset-key", required=True, metavar="FILE", help="asset.seed from `keygen --name asset`")
+    bl.add_argument("--deb", required=True, metavar="FILE", help="displayxr-model-builder_<X.Y.Z>_amd64.deb")
+    bl.add_argument("--out", required=True, metavar="DIR")
+    bl.set_defaults(func=cmd_build_linux)
     args = ap.parse_args()
     return args.func(args)
 

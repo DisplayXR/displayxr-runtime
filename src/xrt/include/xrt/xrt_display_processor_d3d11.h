@@ -896,6 +896,50 @@ struct xrt_display_processor_d3d11
 	 * @param mode_index  The entry to draw, in the plug-in's per-monitor numbering.
 	 */
 	void (*set_output_entry)(struct xrt_display_processor_d3d11 *xdp, uint32_t mode_index);
+
+	/*!
+	 * Keep following the viewer while this DP's own lens is off. The runtime
+	 * passes true while a 3D screen share (ADR-061) sends this session's views
+	 * to other screens, and false when the share stops. The session's window
+	 * may then be covered or in the background, where a vendor that rests the
+	 * tracking of a window it is not showing would collapse the eye pair and
+	 * the share would go flat. A DP whose tracking never rests can
+	 * leave the slot NULL.
+	 *
+	 * Optional — an absent slot (older plug-in `struct_size`) or NULL ⟹ the
+	 * vendor's own tracking rules, as before. Appended after
+	 * @ref set_output_entry per ADR-020, announced by
+	 * XRT_DP_D3D11_HAS_KEEP_TRACKING.
+	 *
+	 * @param xdp   Pointer to self.
+	 * @param keep  True while a share needs the viewer followed.
+	 */
+	void (*set_keep_tracking)(struct xrt_display_processor_d3d11 *xdp, bool keep);
+
+	/*!
+	 * Lazy transparency: whether a transparency-CAPABLE session's content is
+	 * actually transparent right now. The D3D11 twin of
+	 * xrt_display_processor_vk::set_transparency_active.
+	 *
+	 * A session declares the capability once, at xrCreateSession, and most
+	 * apps declare it always so a see-through toggle needs no new session.
+	 * The runtime measures, per app frame, whether the atlas it hands
+	 * process_atlas carries any alpha < 1 and debounces that
+	 * (util/comp_lazy_transparency.h): `false` ⟹ the content is opaque and
+	 * the DP may skip its transparency work (compose-under, alpha gate; it
+	 * may also idle its desktop capture) and must then leave the woven target
+	 * opaque; `true` ⟹ the content is transparent again. The verdict lags
+	 * the pixels by one frame.
+	 *
+	 * Called only after @ref set_transparent_background enabled transparency,
+	 * and only where the runtime owns the present.
+	 *
+	 * Optional — an absent slot (older plug-in `struct_size`) or NULL ⟹ the
+	 * runtime never probes and transparency stays active for the session.
+	 * Appended after @ref set_keep_tracking per ADR-020 (append-only within a
+	 * major; no version bump), announced by XRT_DP_D3D11_HAS_TRANSPARENCY_ACTIVE.
+	 */
+	void (*set_transparency_active)(struct xrt_display_processor_d3d11 *xdp, bool active);
 };
 
 
@@ -983,7 +1027,9 @@ XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, lift_get_depth)  
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, get_eye_positions_at)   == XRT_DP_D3D11_BASE_OFF + 34 * sizeof(void *), XRT_DP_ABI_MSG);
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, accepts_atlas_encoding) == XRT_DP_D3D11_BASE_OFF + 35 * sizeof(void *), XRT_DP_ABI_MSG);
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, set_output_entry)       == XRT_DP_D3D11_BASE_OFF + 36 * sizeof(void *), XRT_DP_ABI_MSG);
-XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_d3d11)                                == XRT_DP_D3D11_BASE_OFF + 37 * sizeof(void *), XRT_DP_ABI_MSG);
+XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, set_keep_tracking)      == XRT_DP_D3D11_BASE_OFF + 37 * sizeof(void *), XRT_DP_ABI_MSG);
+XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_d3d11, set_transparency_active) == XRT_DP_D3D11_BASE_OFF + 38 * sizeof(void *), XRT_DP_ABI_MSG);
+XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_d3d11)                                == XRT_DP_D3D11_BASE_OFF + 39 * sizeof(void *), XRT_DP_ABI_MSG);
 
 /*!
  * Defined when this header carries the five lift slots (lift_get_caps,
@@ -1074,6 +1120,20 @@ XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_d3d11)                    
  * additive (ADR-020).
  */
 #define XRT_DP_D3D11_HAS_OUTPUT_ENTRY 1
+
+/*!
+ * Defined when this header carries the set_keep_tracking slot (ADR-061, a
+ * shared session keeps its viewer tracked), so a plug-in built against an
+ * older runtime can #ifdef-guard its implementation. Purely additive (ADR-020).
+ */
+#define XRT_DP_D3D11_HAS_KEEP_TRACKING 1
+
+/*!
+ * Defined when this header carries the set_transparency_active slot (lazy
+ * transparency on D3D11), so a plug-in built against an older runtime can
+ * #ifdef-guard its implementation. Purely additive (ADR-020).
+ */
+#define XRT_DP_D3D11_HAS_TRANSPARENCY_ACTIVE 1
 
 // clang-format on
 
@@ -1788,6 +1848,49 @@ xrt_display_processor_d3d11_set_output_entry(struct xrt_display_processor_d3d11 
 		return false;
 	}
 	xdp->set_output_entry(xdp, mode_index);
+	return true;
+}
+
+/*!
+ * @copydoc xrt_display_processor_d3d11::set_keep_tracking
+ * No-op when the slot is absent or NULL.
+ * @public @memberof xrt_display_processor_d3d11
+ */
+static inline void
+xrt_display_processor_d3d11_set_keep_tracking(struct xrt_display_processor_d3d11 *xdp, bool keep)
+{
+	if (xdp == NULL || !XRT_DP_HAS_SLOT(xdp, set_keep_tracking) || xdp->set_keep_tracking == NULL) {
+		return;
+	}
+	xdp->set_keep_tracking(xdp, keep);
+}
+
+/*!
+ * @copydoc xrt_display_processor_d3d11::set_transparency_active
+ *
+ * Returns false when the slot is absent (older plug-in `struct_size`) or NULL;
+ * the caller then leaves transparency active for the session.
+ *
+ * @public @memberof xrt_display_processor_d3d11
+ */
+static inline bool
+xrt_display_processor_d3d11_supports_transparency_active(struct xrt_display_processor_d3d11 *xdp)
+{
+	return xdp != NULL && XRT_DP_HAS_SLOT(xdp, set_transparency_active) && xdp->set_transparency_active != NULL;
+}
+
+/*!
+ * @copydoc xrt_display_processor_d3d11::set_transparency_active
+ *
+ * @public @memberof xrt_display_processor_d3d11
+ */
+static inline bool
+xrt_display_processor_d3d11_set_transparency_active(struct xrt_display_processor_d3d11 *xdp, bool active)
+{
+	if (!xrt_display_processor_d3d11_supports_transparency_active(xdp)) {
+		return false;
+	}
+	xdp->set_transparency_active(xdp, active);
 	return true;
 }
 

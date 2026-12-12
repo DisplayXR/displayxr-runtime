@@ -4,7 +4,7 @@
  * @file
  * @brief  sim_tracking — the in-tree reference viewer-tracking provider (ADR-054 §4.1, N6 Part 2).
  *
- * Implements `xrt/xrt_tracking_plugin.h`, with two sources (`SOURCE`):
+ * Implements `xrt/xrt_tracking_plugin.h`, with three sources (`SOURCE`):
  *  - `script` (default): a scripted viewer (`SCRIPT=sweep|offset`) — the
  *    hardware-free source CI uses to prove that `xrLocateViews` follows a
  *    provider on a display that does not track (sim_display, EXTERNAL_OK).
@@ -13,7 +13,12 @@
  *    sim_tracking_webcam.h). Display-space eye samples plus the camera-space
  *    block (camera key, per-eye direction + distance). Needs a face estimator
  *    built in (`-DXRT_SIM_WEBCAM_ESTIMATOR=onnx`); the default build's probe
- *    declines.
+ *    declines;
+ *  - `rig`: a test rig that KNOWS where the viewer is (a camera on a robot
+ *    arm, a stage or a tripod) sends its pose over loopback UDP
+ *    (sim_tracking_rig.h). The reference "known position" source: it drives
+ *    the views and is the ground truth a tracking-accuracy score is measured
+ *    against, for any display.
  * Both camera sources report display eyes through the camera's pose as the
  * RUNTIME answers it (`host->get_camera_pose`: display-declared >
  * user-calibration > placement-hint > default-prior, spec §6) — R * cam + T,
@@ -44,6 +49,7 @@
 #include "os/os_time.h"
 #include "util/u_logging.h"
 
+#include "sim_tracking_rig.h"
 #include "sim_tracking_script.h"
 #include "sim_tracking_webcam.h"
 #include "../sim_common/sim_license.h" // the scripted licence state (ADR-054 N5)
@@ -67,7 +73,8 @@ static const struct xrt_component_setting_desc g_descs[] = {
      "3d / always is served without it, ADR-066 Part B)"},
     {"SOURCE", XRT_COMPONENT_SETTING_TYPE_ENUM, "",
      "unset = script under ENABLE 1, else webcam | script (a scripted test viewer; see SCRIPT, CAMERA) | webcam "
-     "(the webcam eye tracker; needs a face estimator built in, -DXRT_SIM_WEBCAM_ESTIMATOR=onnx; see WEBCAM_*)"},
+     "(the webcam eye tracker; needs a face estimator built in, -DXRT_SIM_WEBCAM_ESTIMATOR=onnx; see WEBCAM_*) | "
+     "rig (a test rig that knows where the viewer is sends it over loopback UDP; see RIG_*)"},
     {"SCRIPT", XRT_COMPONENT_SETTING_TYPE_ENUM, "sweep",
      "sweep (the head sweeps left-right, AMPLITUDE_M over PERIOD_MS) | offset (holds still at nominal + "
      "OFFSET_*_M)"},
@@ -102,6 +109,11 @@ static const struct xrt_component_setting_desc g_descs[] = {
      "DEPRECATED (SOURCE=webcam): when set, the legacy bezel-offset model (camera at the panel's top-centre + "
      "\"x,y,z\" mm) replaces the runtime's default prior; a calibration or placement hint still wins"},
     {"WEBCAM_MIRROR", XRT_COMPONENT_SETTING_TYPE_BOOL, "0", "SOURCE=webcam: the source delivers a mirrored image"},
+    {"RIG_PORT", XRT_COMPONENT_SETTING_TYPE_INT, "6790",
+     "SOURCE=rig: loopback UDP port (127.0.0.1 only) for 'DXRRIG1 <seq> <0|1> lx ly lz rx ry rz [t_ns]' "
+     "datagrams, display space, metres"},
+    {"RIG_TIMEOUT_MS", XRT_COMPONENT_SETTING_TYPE_INT, "250",
+     "SOURCE=rig: a pose older than this is reported as tracking lost (the views hold the last pose)"},
     SIM_LICENSE_SETTING_DESCS, // LICENSE_SIM + LICENSE_KEY (a `secret`): the scripted licence state (ADR-054 N5)
 };
 
@@ -188,10 +200,26 @@ source_is_webcam(void)
 	if (strcmp(v, "webcam") == 0) {
 		return true;
 	}
-	if (strcmp(v, "script") != 0) {
-		U_LOG_W("sim-tracking: SOURCE='%s' is not script|webcam - using script.", v);
+	if (strcmp(v, "script") != 0 && strcmp(v, "rig") != 0) {
+		U_LOG_W("sim-tracking: SOURCE='%s' is not script|webcam|rig - using script.", v);
 	}
 	return false;
+}
+
+//! SOURCE=rig? Only ever by name: a rig is a test setup someone started on purpose.
+static bool
+source_is_rig(void)
+{
+	char v[16];
+	return setting("SOURCE", v, sizeof(v)) && strcmp(v, "rig") == 0;
+}
+
+//! RIG_PORT, clamped to a usable port.
+static uint16_t
+rig_port(void)
+{
+	const int64_t p = setting_ms("RIG_PORT", SIM_TRACKING_RIG_DEFAULT_PORT);
+	return (p >= 1 && p <= 65535) ? (uint16_t)p : (uint16_t)SIM_TRACKING_RIG_DEFAULT_PORT;
 }
 
 //! The scripted licence (ADR-054 N5; ../sim_common/sim_license.h), loaded at negotiate.
@@ -238,6 +266,7 @@ struct sim_tracking
 	bool oth_ready;
 	bool running;
 	struct sim_tracking_webcam *webcam; //!< SOURCE=webcam while started
+	struct sim_tracking_rig *rig;       //!< SOURCE=rig while started
 	const struct xrt_tracking_sink *sink;
 	struct sim_tracking_script script;
 	int64_t interval_ns;
@@ -467,6 +496,11 @@ sim_tracking_get_availability(struct xrt_tracking_availability *out)
 	}
 	out->available = 1;
 	out->reason = XRT_TRACKING_UNAVAILABLE_NONE;
+	if (source_is_rig()) {
+		snprintf(out->detail, sizeof(out->detail), "test rig on udp 127.0.0.1:%u (test source)",
+		         (unsigned)rig_port());
+		return XRT_SUCCESS;
+	}
 	snprintf(out->detail, sizeof(out->detail), "scripted viewer (test source, no camera)");
 	return XRT_SUCCESS;
 }
@@ -499,6 +533,12 @@ sim_tracking_describe(struct xrt_tracking_plugin_instance *inst, struct xrt_trac
 	}
 	if (source_is_webcam()) {
 		sim_tracking_webcam_describe(&g_webcam_settings, out);
+		return XRT_SUCCESS;
+	}
+	if (source_is_rig()) {
+		out->tracks = XRT_TRACKING_TRACKS_EYE_PAIR | XRT_TRACKING_TRACKS_HEAD_POSE;
+		out->typical_latency_ns = 0;
+		snprintf(out->source, sizeof(out->source), "test rig (udp 127.0.0.1:%u)", (unsigned)rig_port());
 		return XRT_SUCCESS;
 	}
 	out->tracks = XRT_TRACKING_TRACKS_EYE_PAIR | XRT_TRACKING_TRACKS_HEAD_POSE;
@@ -605,6 +645,24 @@ sim_tracking_start(struct xrt_tracking_plugin_instance *inst, const struct xrt_t
 		return XRT_SUCCESS;
 	}
 
+	if (source_is_rig()) {
+		const int64_t timeout_ns = setting_ms("RIG_TIMEOUT_MS", 250) * 1000000LL;
+		const float at[3] = {sc->nominal[0] + sc->offset[0], sc->nominal[1] + sc->offset[1],
+		                     sc->nominal[2] + sc->offset[2]};
+		const uint16_t port = rig_port();
+		st->rig = sim_tracking_rig_start(port, st->interval_ns, timeout_ns, at, sc->ipd_m, sink);
+		if (st->rig == NULL) {
+			st->sink = NULL;
+			return XRT_ERROR_PROBER_NOT_SUPPORTED; // the receiver WARNed why
+		}
+		st->running = true;
+		U_LOG_W(
+		    "sim-tracking: started — RIG viewer on udp 127.0.0.1:%u (not tracking until the rig sends; a pose "
+		    "older than %lld ms is tracking lost).",
+		    (unsigned)port, (long long)(timeout_ns / 1000000));
+		return XRT_SUCCESS;
+	}
+
 	load_camera(st, display_height_m);
 
 	// One sample synchronously, so the first locate after start() has data.
@@ -646,6 +704,12 @@ sim_tracking_stop(struct xrt_tracking_plugin_instance *inst)
 		st->sink = NULL;
 		return;
 	}
+	if (st->rig != NULL) {
+		sim_tracking_rig_stop(&st->rig); // returns after the last push; closes the socket
+		st->running = false;
+		st->sink = NULL;
+		return;
+	}
 	os_thread_helper_stop_and_wait(&st->oth);
 	// A stopped helper cannot be restarted: re-init it for the next start().
 	os_thread_helper_destroy(&st->oth);
@@ -660,6 +724,9 @@ sim_tracking_get_status(struct xrt_tracking_plugin_instance *inst)
 	struct sim_tracking *st = (struct sim_tracking *)inst;
 	if (st != NULL && st->running && st->webcam != NULL) {
 		return sim_tracking_webcam_status(st->webcam);
+	}
+	if (st != NULL && st->running && st->rig != NULL) {
+		return sim_tracking_rig_status(st->rig);
 	}
 	return (st != NULL && st->running) ? XRT_TRACKING_PROVIDER_STATUS_RUNNING
 	                                   : XRT_TRACKING_PROVIDER_STATUS_STOPPED;

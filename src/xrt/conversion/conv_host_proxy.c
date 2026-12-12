@@ -35,6 +35,7 @@
 #ifdef XRT_OS_WINDOWS
 #include "xrt/xrt_windows.h"
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -128,14 +129,28 @@ px_shm_create(struct px_shm *s, uint64_t bytes)
 	s->handle = (uint64_t)(uintptr_t)h;
 	s->ptr = (uint8_t *)p;
 #else
-	char name[64];
-	(void)snprintf(name, sizeof(name), "/dxr-conv-%ld-%llu", os_process_current_pid(),
-	               (unsigned long long)now_ns());
-	int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+	/* macOS caps a POSIX shm name at PSHMNAMLEN = 31 characters and fails
+	 * longer ones with ENAMETOOLONG, so the decimal pid + nanoseconds name
+	 * this used ("/dxr-conv-<pid>-<ns>", ~35) never opened there and no
+	 * out-of-process conversion lane could start. Hex pid + the low 32 bits
+	 * of the clock is at most 23 characters; the name is unlinked at once,
+	 * so it only has to be unique for the open, and O_EXCL + a retry on
+	 * EEXIST covers a collision. */
+	int fd = -1;
+	for (int attempt = 0; attempt < 8 && fd < 0; attempt++) {
+		char name[32];
+		(void)snprintf(name, sizeof(name), "/dxrc-%lx-%x", (unsigned long)os_process_current_pid(),
+		               (unsigned)(now_ns() + (uint64_t)attempt));
+		fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+		if (fd >= 0) {
+			(void)shm_unlink(name);
+		} else if (errno != EEXIST) {
+			return false;
+		}
+	}
 	if (fd < 0) {
 		return false;
 	}
-	(void)shm_unlink(name);
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 	if (ftruncate(fd, (off_t)bytes) != 0) {
 		close(fd);

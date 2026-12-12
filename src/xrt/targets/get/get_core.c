@@ -12,12 +12,16 @@
 #endif
 
 #include "get_core.h"
+#include "get_sig.h"
 #include "get_signers.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define RUNTIME_VERSION_PATH "HKLM\\SOFTWARE\\DisplayXR\\Runtime\\Version"
+//! Linux: the runtime's own .deb (scripts/package_deb_linux.sh).
+#define RUNTIME_VERSION_DPKG DXR_DPKG_SOURCE DXR_RUNTIME_DEB_PACKAGE
 #define RUNTIME_ABI_KEY "HKLM\\SOFTWARE\\DisplayXR\\Runtime\\Abi"
 //! The runtime version the Abi values were written by. They count only while it is the installed one.
 #define RUNTIME_ABI_STAMP RUNTIME_ABI_KEY "\\RuntimeVersion"
@@ -74,6 +78,52 @@ static const struct
 };
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+/*
+ * Platform.
+ */
+
+static const char *g_platform = DXR_PLATFORM;
+static bool g_allow_file_urls = false;
+
+const char *
+dxr_platform(void)
+{
+	return g_platform;
+}
+
+void
+dxr_set_platform(const char *platform)
+{
+	g_platform = platform != NULL ? platform : DXR_PLATFORM;
+}
+
+bool
+dxr_platform_is_windows(void)
+{
+	return strcmp(g_platform, DXR_PLATFORM_WINDOWS) == 0;
+}
+
+void
+dxr_core_allow_file_urls(bool allow)
+{
+	g_allow_file_urls = allow;
+}
+
+//! Where the installed runtime's version is read when the catalog does not say.
+static const char *
+runtime_version_source(void)
+{
+	return dxr_platform_is_windows() ? RUNTIME_VERSION_PATH : RUNTIME_VERSION_DPKG;
+}
+
+//! "no signed Windows build in the catalog", for this platform.
+static const char *
+no_build_text(void)
+{
+	return dxr_platform_is_windows() ? "no signed Windows build in the catalog"
+	                                 : "no signed build for this platform in the catalog";
+}
 
 /*
  * Helpers.
@@ -238,7 +288,8 @@ v1_to_model(const cJSON *v1)
 	cJSON *pubs = cJSON_AddObjectToObject(m, "publishers");
 	cJSON *pub = cJSON_AddObjectToObject(pubs, V1_PUBLISHER);
 	cJSON_AddStringToObject(pub, "name", "DisplayXR");
-	cJSON *signers = cJSON_AddArrayToObject(cJSON_AddObjectToObject(pub, "signers"), DXR_PLATFORM);
+	// Schema 1 describes Windows installers only, whatever platform reads it.
+	cJSON *signers = cJSON_AddArrayToObject(cJSON_AddObjectToObject(pub, "signers"), DXR_PLATFORM_WINDOWS);
 	for (size_t i = 0; i < ARRAY_SIZE(k_v1_trusted_signers); i++) {
 		cJSON *s = cJSON_CreateObject();
 		cJSON_AddStringToObject(s, "kind", "authenticode");
@@ -276,7 +327,7 @@ v1_to_model(const cJSON *v1)
 		}
 		const cJSON *win = jobj(comp, "windows");
 		if (win) {
-			cJSON_AddItemToObject(cJSON_AddObjectToObject(it, "assets"), DXR_PLATFORM,
+			cJSON_AddItemToObject(cJSON_AddObjectToObject(it, "assets"), DXR_PLATFORM_WINDOWS,
 			                      v1_asset(win, k_v1_items[i].version_path));
 		}
 		// Today's installers write the version here whether or not the catalog
@@ -411,7 +462,7 @@ dxr_runtime_item(const struct dxr_catalog *c)
 static const cJSON *
 platform_asset(const cJSON *item)
 {
-	return jobj(jobj(item, "assets"), DXR_PLATFORM);
+	return jobj(jobj(item, "assets"), dxr_platform());
 }
 
 const cJSON *
@@ -430,11 +481,13 @@ dxr_installed_path(const cJSON *item, char *out, size_t out_size)
 	const char *cls = dxr_item_class(item);
 	if (kind != NULL && strcmp(kind, "registry_sz") == 0 && jstr(inst, "path") != NULL) {
 		copy(out, out_size, jstr(inst, "path"));
+	} else if (kind != NULL && strcmp(kind, "dpkg") == 0 && dxr_deb_package_ok(jstr(inst, "package"))) {
+		(void)snprintf(out, out_size, DXR_DPKG_SOURCE "%s", jstr(inst, "package"));
 	} else if (jstr(item, "x-installed-path") != NULL) {
 		copy(out, out_size, jstr(item, "x-installed-path"));
 	} else if (cls != NULL && strcmp(cls, "runtime") == 0) {
-		copy(out, out_size, RUNTIME_VERSION_PATH);
-	} else if (class_root(cls) != NULL && jstr(item, "registered_id") != NULL) {
+		copy(out, out_size, runtime_version_source());
+	} else if (dxr_platform_is_windows() && class_root(cls) != NULL && jstr(item, "registered_id") != NULL) {
 		// `registration_row`, and the fallback when the item has no asset here:
 		// the Version value of the item's own class row.
 		(void)snprintf(out, out_size, "HKLM\\Software\\DisplayXR\\%s\\%s\\Version", class_root(cls),
@@ -452,7 +505,105 @@ runtime_installed(const struct dxr_env *env, char *out, size_t out_size)
 		copy(out, out_size, env->assume_runtime);
 		return out[0] != '\0';
 	}
-	return env->reg_sz != NULL && env->reg_sz(env->user, RUNTIME_VERSION_PATH, out, out_size) && out[0] != '\0';
+	return dxr_version_read(env, runtime_version_source(), out, out_size);
+}
+
+bool
+dxr_version_read(const struct dxr_env *env, const char *source, char *out, size_t out_size)
+{
+	out[0] = '\0';
+	if (source == NULL || source[0] == '\0') {
+		return false;
+	}
+	const size_t pl = strlen(DXR_DPKG_SOURCE);
+	if (strncmp(source, DXR_DPKG_SOURCE, pl) == 0) {
+		return dxr_deb_package_ok(source + pl) && env->pkg_version != NULL &&
+		       env->pkg_version(env->user, source + pl, out, out_size) && out[0] != '\0';
+	}
+	return env->reg_sz != NULL && env->reg_sz(env->user, source, out, out_size) && out[0] != '\0';
+}
+
+bool
+dxr_deb_package_ok(const char *name)
+{
+	if (name == NULL || strlen(name) < 2 || strlen(name) > 100) {
+		return false;
+	}
+	for (const char *p = name; *p != '\0'; p++) {
+		const char ch = *p;
+		const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+		if (!alnum && (p == name || (ch != '+' && ch != '.' && ch != '-'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! One "Field: value" line of a dpkg stanza: true when @p line (of @p n bytes) is @p field, value in @p out.
+static bool
+dpkg_field(const char *line, size_t n, const char *field, char *out, size_t out_size)
+{
+	const size_t fl = strlen(field);
+	if (n <= fl || strncmp(line, field, fl) != 0 || line[fl] != ':') {
+		return false;
+	}
+	size_t i = fl + 1;
+	while (i < n && (line[i] == ' ' || line[i] == '\t')) {
+		i++;
+	}
+	size_t e = n;
+	while (e > i && (line[e - 1] == ' ' || line[e - 1] == '\t' || line[e - 1] == '\r')) {
+		e--;
+	}
+	(void)snprintf(out, out_size, "%.*s", (int)(e - i), line + i);
+	return true;
+}
+
+bool
+dxr_dpkg_status_version(const char *status, size_t len, const char *package, char *out, size_t out_size)
+{
+	out[0] = '\0';
+	if (status == NULL || package == NULL) {
+		return false;
+	}
+	char pkg[128] = {0}, st[128] = {0}, ver[128] = {0}, v[128];
+	const char *p = status, *end = status + len;
+	for (;;) {
+		const char *nl = p < end ? memchr(p, '\n', (size_t)(end - p)) : NULL;
+		const char *le = nl != NULL ? nl : end;
+		const size_t n = (size_t)(le - p);
+		// A blank line (or the end) closes a stanza.
+		if (n == 0 || (n == 1 && p[0] == '\r')) {
+			// `<want> ok installed`: installed whatever the selection says
+			// (install, hold, deinstall: still on the machine until removed).
+			const size_t sl = strlen(st), tl = strlen(" ok installed");
+			const bool installed = sl > tl && strcmp(st + sl - tl, " ok installed") == 0;
+			if (strcmp(pkg, package) == 0 && installed && ver[0] != '\0') {
+				const char *colon = strchr(ver, ':');
+				const char *bare = colon != NULL ? colon + 1 : ver; // the epoch is not part of A.B.C
+				copy(out, out_size, bare);
+				return out[0] != '\0';
+			}
+			pkg[0] = st[0] = ver[0] = '\0';
+		} else if (p[0] != ' ' && p[0] != '\t') { // continuation lines belong to multi-line fields
+			if (dpkg_field(p, n, "Package", v, sizeof(v))) {
+				copy(pkg, sizeof(pkg), v);
+			} else if (dpkg_field(p, n, "Status", v, sizeof(v))) {
+				copy(st, sizeof(st), v);
+			} else if (dpkg_field(p, n, "Version", v, sizeof(v))) {
+				copy(ver, sizeof(ver), v);
+			}
+		}
+		if (le >= end) {
+			if (n == 0) {
+				break;
+			}
+			p = end; // one more pass with n == 0 closes the last stanza
+			continue;
+		}
+		p = le + 1;
+	}
+	return false;
 }
 
 bool
@@ -466,7 +617,7 @@ dxr_installed_version(const struct dxr_env *env, const cJSON *item, char *out, s
 		return out[0] != '\0';
 	}
 	if (dxr_installed_path(item, path, sizeof(path))) {
-		return env->reg_sz != NULL && env->reg_sz(env->user, path, out, out_size) && out[0] != '\0';
+		return dxr_version_read(env, path, out, out_size);
 	}
 	// No rule to read: the receipt is all there is to go on.
 	struct dxr_receipt r;
@@ -485,6 +636,123 @@ safe_file_name(const char *f)
 }
 
 int
+dxr_deb_asset_rules(const cJSON *item, const cJSON *asset, const char *file_package, char *reason, size_t reason_size)
+{
+	reason[0] = '\0';
+	const char *file = jstr(asset, "file");
+	const size_t fl = file != NULL ? strlen(file) : 0;
+	if (fl <= 4 || strcmp(file + fl - 4, ".deb") != 0) {
+		(void)snprintf(reason, reason_size, "a deb asset's file must end in .deb (\"%s\")", file ? file : "");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *inst = jobj(asset, "installed");
+	const char *ik = jstr(inst, "kind"), *pkg = jstr(inst, "package");
+	if (ik == NULL || strcmp(ik, "dpkg") != 0 || !dxr_deb_package_ok(pkg)) {
+		copy(reason, reason_size, "a deb asset needs installed: {kind: dpkg, package: <Debian package name>}");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *un = jobj(asset, "uninstall");
+	if (un != NULL) {
+		const char *uk = jstr(un, "kind"), *un_name = jstr(un, "name");
+		if (uk == NULL || strcmp(uk, "package") != 0 || un_name == NULL || strcmp(un_name, pkg) != 0) {
+			(void)snprintf(reason, reason_size,
+			               "its uninstall rule does not remove the package it installs (\"%s\")", pkg);
+			return DXR_GET_VERIFY;
+		}
+	}
+	// The runtime is never installed or replaced through an item that is not
+	// the runtime: a package name must not get around that rule.
+	const char *cls = dxr_item_class(item);
+	if (strcmp(pkg, DXR_RUNTIME_DEB_PACKAGE) == 0 && (cls == NULL || strcmp(cls, "runtime") != 0)) {
+		(void)snprintf(reason, reason_size, "item \"%s\" (class %s) names the runtime's own package %s",
+		               dxr_item_id(item) ? dxr_item_id(item) : "?", cls ? cls : "?", pkg);
+		return DXR_GET_VERIFY;
+	}
+	if (file_package != NULL && strcmp(file_package, pkg) != 0) {
+		(void)snprintf(reason, reason_size, "the downloaded package is \"%s\", not the catalog's \"%s\"",
+		               file_package, pkg);
+		return DXR_GET_VERIFY;
+	}
+	return DXR_GET_OK;
+}
+
+//! Exactly 8 lowercase hex digits.
+static bool
+key_id_ok(const char *k)
+{
+	if (k == NULL || strlen(k) != 8) {
+		return false;
+	}
+	for (int i = 0; i < 8; i++) {
+		if (!((k[i] >= '0' && k[i] <= '9') || (k[i] >= 'a' && k[i] <= 'f'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int
+dxr_asset_ed25519_key(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      uint8_t pub[32],
+                      char key_id[9],
+                      char *reason,
+                      size_t reason_size)
+{
+	reason[0] = '\0';
+	key_id[0] = '\0';
+	const cJSON *sig = jobj(asset, "signature");
+	const char *skind = jstr(sig, "kind"), *want = jstr(sig, "key_id");
+	if (sig == NULL) {
+		copy(reason, reason_size, "the asset is not signed; only signed assets are installed");
+		return DXR_GET_VERIFY;
+	}
+	if (skind == NULL || strcmp(skind, "ed25519") != 0) {
+		(void)snprintf(reason, reason_size, "unknown signature kind \"%s\" for %s", skind ? skind : "(none)",
+		               dxr_platform());
+		return DXR_GET_VERIFY;
+	}
+	if (!key_id_ok(want)) {
+		copy(reason, reason_size, "the asset's signature names no valid key_id (8 lowercase hex digits)");
+		return DXR_GET_VERIFY;
+	}
+	// The key must be one the signed index delegates to THIS item's publisher,
+	// for this platform: another publisher's key cannot vouch for it.
+	const char *pub_id = jstr(item, "publisher");
+	const cJSON *delegated = jarr(jobj(jobj(c->publishers, pub_id ? pub_id : ""), "signers"), dxr_platform());
+	const cJSON *d;
+	cJSON_ArrayForEach(d, delegated)
+	{
+		const char *dk = jstr(d, "kind"), *dkid = jstr(d, "key_id"), *b64 = jstr(d, "public_key");
+		if (dk == NULL || strcmp(dk, "ed25519") != 0 || dkid == NULL || strcmp(dkid, want) != 0) {
+			continue;
+		}
+		uint8_t raw[33];
+		char got[9];
+		if (b64 == NULL || dxr_b64_decode(b64, raw, (int)sizeof(raw)) != 32) {
+			(void)snprintf(reason, reason_size, "publisher \"%s\" lists key %s with no valid public_key",
+			               pub_id ? pub_id : "(none)", want);
+			return DXR_GET_VERIFY;
+		}
+		// Recomputed, never taken from the field.
+		dxr_ed25519_key_id(raw, got);
+		if (strcmp(got, want) != 0) {
+			(void)snprintf(reason, reason_size,
+			               "publisher \"%s\" lists key_id %s for a public key whose id is %s",
+			               pub_id ? pub_id : "(none)", want, got);
+			return DXR_GET_VERIFY;
+		}
+		memcpy(pub, raw, 32);
+		copy(key_id, 9, got);
+		return DXR_GET_OK;
+	}
+	(void)snprintf(reason, reason_size, "catalog names signing key %s, which is not delegated to publisher \"%s\"",
+	               want, pub_id ? pub_id : "(none)");
+	return DXR_GET_VERIFY;
+}
+
+int
 dxr_asset_check(const struct dxr_catalog *c,
                 const cJSON *item,
                 const cJSON *asset,
@@ -494,7 +762,7 @@ dxr_asset_check(const struct dxr_catalog *c,
 {
 	reason[0] = '\0';
 	if (asset == NULL || jobj(asset, "listing") != NULL) {
-		copy(reason, reason_size, "no signed Windows build in the catalog");
+		copy(reason, reason_size, no_build_text());
 		return DXR_GET_NOT_FETCHABLE;
 	}
 	const char *sha = jstr(asset, "sha256");
@@ -504,7 +772,9 @@ dxr_asset_check(const struct dxr_catalog *c,
 	const cJSON *u;
 	cJSON_ArrayForEach(u, urls)
 	{
-		urls_ok = urls_ok && cJSON_IsString(u) && strncmp(u->valuestring, "https://", 8) == 0;
+		urls_ok = urls_ok && cJSON_IsString(u) &&
+		          (strncmp(u->valuestring, "https://", 8) == 0 ||
+		           (g_allow_file_urls && strncmp(u->valuestring, "file:///", 8) == 0));
 	}
 	if (sha == NULL || strlen(sha) != 64 || !safe_file_name(jstr(asset, "file")) || !cJSON_IsNumber(size) ||
 	    size->valuedouble <= 0 || !urls_ok) {
@@ -522,7 +792,9 @@ dxr_asset_check(const struct dxr_catalog *c,
 		}
 	}
 	const char *ikind = jstr(jobj(asset, "installer"), "kind");
-	if (ikind == NULL || strcmp(ikind, "exe") != 0) {
+	// The one installer kind each engine runs: Windows `exe`, Linux `deb`.
+	const char *want_kind = dxr_platform_is_windows() ? "exe" : "deb";
+	if (ikind == NULL || strcmp(ikind, want_kind) != 0) {
 		(void)snprintf(reason, reason_size, "installer kind \"%s\" is not supported by this dxr-get",
 		               ikind ? ikind : "(none)");
 		return DXR_GET_NOT_FETCHABLE;
@@ -534,6 +806,16 @@ dxr_asset_check(const struct dxr_catalog *c,
 		copy(reason, reason_size, "the asset is not signed; only signed assets are installed");
 		return DXR_GET_NOT_FETCHABLE;
 	}
+	if (!dxr_platform_is_windows()) {
+		const int pr = dxr_deb_asset_rules(item, asset, NULL, reason, reason_size);
+		if (pr != DXR_GET_OK) {
+			return pr;
+		}
+		// A detached Ed25519 signature, by a key delegated to this item's publisher.
+		uint8_t pub[32];
+		char kid[9];
+		return dxr_asset_ed25519_key(c, item, asset, pub, kid, reason, reason_size);
+	}
 	const char *skind = jstr(sig, "kind"), *signer = jstr(sig, "signer");
 	if (skind == NULL || strcmp(skind, "authenticode") != 0 || signer == NULL || signer[0] == '\0') {
 		(void)snprintf(reason, reason_size, "unknown signature kind \"%s\"", skind ? skind : "(none)");
@@ -542,7 +824,7 @@ dxr_asset_check(const struct dxr_catalog *c,
 	// The signer must be one the signed index delegates to THIS item's
 	// publisher: another publisher's signer cannot vouch for it.
 	const char *pub_id = jstr(item, "publisher");
-	const cJSON *delegated = jarr(jobj(jobj(c->publishers, pub_id ? pub_id : ""), "signers"), DXR_PLATFORM);
+	const cJSON *delegated = jarr(jobj(jobj(c->publishers, pub_id ? pub_id : ""), "signers"), dxr_platform());
 	bool found = false;
 	const cJSON *d;
 	cJSON_ArrayForEach(d, delegated)
@@ -574,6 +856,25 @@ absolute_windows_path(const char *p)
 {
 	return p != NULL && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
 	       (p[2] == '\\' || p[2] == '/') && strchr(p, '%') == NULL;
+}
+
+//! An absolute POSIX path with nothing to expand and no `..` component.
+static bool
+absolute_posix_path(const char *p)
+{
+	return p != NULL && p[0] == '/' && strchr(p, '%') == NULL && strchr(p, '$') == NULL &&
+	       strstr(p, "/../") == NULL && (strlen(p) < 3 || strcmp(p + strlen(p) - 3, "/..") != 0);
+}
+
+/*!
+ * A `file_exists` path this engine looks at: the rule carries no platform, so
+ * each engine takes the path shape of its own platform and finds no file for
+ * the other (a Windows engine never resolves `/opt/...` against its drive).
+ */
+static bool
+absolute_path_here(const char *p)
+{
+	return dxr_platform_is_windows() ? absolute_windows_path(p) : absolute_posix_path(p);
 }
 
 static bool
@@ -713,8 +1014,7 @@ dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, 
 			const char *path = jstr(r, "path");
 			// An absolute path, no environment expansion: the rule is data
 			// from the catalog and must mean the same file for every user.
-			if (absolute_windows_path(path) && env->file_exists != NULL &&
-			    env->file_exists(env->user, path)) {
+			if (absolute_path_here(path) && env->file_exists != NULL && env->file_exists(env->user, path)) {
 				(void)snprintf(why, why_size, "file %s", path);
 				return true;
 			}
@@ -725,8 +1025,472 @@ dxr_detect_rules(const cJSON *rules, const struct dxr_env *env, bool high_only, 
 				return true;
 			}
 		}
-		// A rule of an unknown kind is not matched.
+		// A rule of an unknown kind is not matched; neither is a `probe` rule
+		// here (dxr_detect_item runs it, after every cheaper rule).
 	}
+	return false;
+}
+
+/*
+ * The `probe` detect kind (get_core.h; dxr-get.md § Detection).
+ */
+
+const char *
+dxr_probe_outcome_name(enum dxr_probe_outcome o)
+{
+	switch (o) {
+	case DXR_PROBE_FOUND: return "found";
+	case DXR_PROBE_NONE: return "none";
+	case DXR_PROBE_BUSY: return "busy";
+	case DXR_PROBE_FAILED: return "failed";
+	case DXR_PROBE_TIMEOUT: return "timeout";
+	case DXR_PROBE_BAD_OUTPUT: return "bad_output";
+	case DXR_PROBE_UNAVAILABLE: return "unavailable";
+	case DXR_PROBE_NOT_RUN:
+	default: return "not_run";
+	}
+}
+
+bool
+dxr_probe_rule_parse(const cJSON *rule, struct dxr_probe_rule *out)
+{
+	memset(out, 0, sizeof(*out));
+	const char *kind = jstr(rule, "kind");
+	if (kind == NULL || strcmp(kind, "probe") != 0) {
+		return false;
+	}
+	out->assets = jobj(rule, "assets");
+	if (out->assets == NULL) {
+		return false;
+	}
+	out->timeout_s = DXR_PROBE_TIMEOUT_DEFAULT_S;
+	const cJSON *t = cJSON_GetObjectItemCaseSensitive(rule, "timeout_s");
+	if (t != NULL) {
+		// An integer within bounds; anything else makes the rule malformed (no match).
+		if (!cJSON_IsNumber(t) || t->valuedouble < DXR_PROBE_TIMEOUT_MIN_S ||
+		    t->valuedouble > DXR_PROBE_TIMEOUT_MAX_S || (double)(unsigned)t->valuedouble != t->valuedouble) {
+			return false;
+		}
+		out->timeout_s = (unsigned)t->valuedouble;
+	}
+	const char *conf = jstr(rule, "confidence");
+	out->high = conf != NULL && strcmp(conf, "high") == 0;
+	out->note = jstr(rule, "note");
+	return true;
+}
+
+int
+dxr_probe_platforms(bool native_arm64, const char **out, int max)
+{
+	int n = 0;
+	if (dxr_platform_is_windows()) {
+		if (native_arm64 && n < max) {
+			out[n++] = DXR_PLATFORM_WINDOWS_ARM64;
+		}
+		if (n < max) {
+			out[n++] = DXR_PLATFORM_WINDOWS;
+		}
+	} else if (strcmp(dxr_platform(), DXR_PLATFORM_LINUX) == 0 && n < max) {
+		out[n++] = DXR_PLATFORM_LINUX;
+	}
+	return n;
+}
+
+static bool
+is_lower_hex64(const char *s)
+{
+	if (s == NULL || strlen(s) != 64) {
+		return false;
+	}
+	for (const char *p = s; *p; p++) {
+		if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int
+dxr_probe_asset_check(const struct dxr_catalog *c,
+                      const cJSON *item,
+                      const cJSON *asset,
+                      const char *platform,
+                      const char *actual_cn,
+                      char *reason,
+                      size_t reason_size)
+{
+	reason[0] = '\0';
+	const char *sha = jstr(asset, "sha256");
+	const cJSON *size = cJSON_GetObjectItemCaseSensitive(asset, "size");
+	const cJSON *urls = jarr(asset, "urls");
+	bool urls_ok = urls != NULL && cJSON_GetArraySize(urls) > 0;
+	const cJSON *u;
+	cJSON_ArrayForEach(u, urls)
+	{
+		urls_ok = urls_ok && cJSON_IsString(u) &&
+		          (strncmp(u->valuestring, "https://", 8) == 0 ||
+		           (g_allow_file_urls && strncmp(u->valuestring, "file:///", 8) == 0));
+	}
+	if (asset == NULL || !is_lower_hex64(sha) || !safe_file_name(jstr(asset, "file")) || !cJSON_IsNumber(size) ||
+	    size->valuedouble <= 0 || size->valuedouble > DXR_PROBE_MAX_SIZE ||
+	    (double)(uint64_t)size->valuedouble != size->valuedouble || !urls_ok) {
+		copy(reason, reason_size, "malformed probe entry in the catalog");
+		return DXR_GET_VERIFY;
+	}
+	const cJSON *rv;
+	cJSON_ArrayForEach(rv, c->revoked)
+	{
+		const char *rsha = jstr(rv, "sha256");
+		if (rsha != NULL && strcmp(rsha, sha) == 0) {
+			copy(reason, reason_size, "this probe build was revoked");
+			return DXR_GET_VERIFY;
+		}
+	}
+	const cJSON *sig = jobj(asset, "signature");
+	const char *skind = jstr(sig, "kind");
+	const char *pub_id = jstr(item, "publisher");
+	if (strncmp(platform, "windows-", 8) == 0 && dxr_platform_is_windows()) {
+		const char *signer = jstr(sig, "signer");
+		if (skind == NULL || strcmp(skind, "authenticode") != 0 || signer == NULL || signer[0] == '\0') {
+			(void)snprintf(reason, reason_size, "probe signature kind \"%s\" is not authenticode",
+			               skind ? skind : "(none)");
+			return DXR_GET_VERIFY;
+		}
+		// Delegated to THIS item's publisher, under the asset's own platform key.
+		const cJSON *delegated = jarr(jobj(jobj(c->publishers, pub_id ? pub_id : ""), "signers"), platform);
+		bool found = false;
+		const cJSON *d;
+		cJSON_ArrayForEach(d, delegated)
+		{
+			const char *dk = jstr(d, "kind"), *cn = jstr(d, "subject_cn");
+			found = found || (dk != NULL && strcmp(dk, "authenticode") == 0 && cn != NULL &&
+			                  strcmp(cn, signer) == 0);
+		}
+		if (!found) {
+			(void)snprintf(reason, reason_size,
+			               "probe signer \"%s\" is not delegated to publisher \"%s\" for %s", signer,
+			               pub_id ? pub_id : "(none)", platform);
+			return DXR_GET_VERIFY;
+		}
+		if (actual_cn != NULL && strcmp(actual_cn, signer) != 0) {
+			(void)snprintf(reason, reason_size, "probe Authenticode signer \"%s\" does not match \"%s\"",
+			               actual_cn, signer);
+			return DXR_GET_VERIFY;
+		}
+		return DXR_GET_OK;
+	}
+	if (strcmp(platform, DXR_PLATFORM_LINUX) == 0 && strcmp(dxr_platform(), DXR_PLATFORM_LINUX) == 0) {
+		// The detached Ed25519 signature, carried inline (the probe's own
+		// release has no `.sig` beside it), by a key delegated to the publisher.
+		const char *inline_sig = jstr(sig, "sig");
+		if (inline_sig == NULL || inline_sig[0] == '\0') {
+			copy(reason, reason_size, "the Linux probe carries no inline signature (signature.sig)");
+			return DXR_GET_VERIFY;
+		}
+		uint8_t pub[32];
+		char kid[9];
+		return dxr_asset_ed25519_key(c, item, asset, pub, kid, reason, reason_size);
+	}
+	(void)snprintf(reason, reason_size, "this dxr-get does not run a %s probe", platform);
+	return DXR_GET_VERIFY;
+}
+
+static void
+probe_str(const cJSON *o, const char *k, char *out, size_t n)
+{
+	copy(out, n, jstr(o, k));
+	// One line of text from another program: no control character at all.
+	for (unsigned char *p = (unsigned char *)out; *p != '\0'; p++) {
+		if (*p < 0x20 || *p == 0x7F) {
+			*p = '?';
+		}
+	}
+}
+
+void
+dxr_probe_parse_output(
+    const char *out, size_t len, bool truncated, bool timed_out, int exit_code, struct dxr_probe_result *r)
+{
+	r->exit_code = timed_out ? -1 : exit_code;
+	r->n_devices = 0;
+	r->version[0] = '\0';
+	if (timed_out) {
+		r->outcome = DXR_PROBE_TIMEOUT;
+		copy(r->reason, sizeof(r->reason), "the probe did not finish in time and was stopped");
+		return;
+	}
+	if (truncated || len > DXR_PROBE_MAX_OUTPUT) {
+		r->outcome = DXR_PROBE_BAD_OUTPUT;
+		(void)snprintf(r->reason, sizeof(r->reason), "the probe printed more than %u bytes",
+		               (unsigned)DXR_PROBE_MAX_OUTPUT);
+		return;
+	}
+	cJSON *doc = out != NULL && len > 0 ? cJSON_ParseWithLength(out, len) : NULL;
+	const cJSON *schema = cJSON_GetObjectItemCaseSensitive(doc, "schema");
+	if (!cJSON_IsObject(doc) || !cJSON_IsNumber(schema) || schema->valuedouble != 1) {
+		cJSON_Delete(doc);
+		// Exit 2 is "busy" even with nothing readable on stdout.
+		if (exit_code == 2) {
+			r->outcome = DXR_PROBE_BUSY;
+			copy(r->reason, sizeof(r->reason), "the vendor's service holds the device (probe exit 2)");
+			return;
+		}
+		r->outcome = DXR_PROBE_BAD_OUTPUT;
+		(void)snprintf(r->reason, sizeof(r->reason),
+		               "the probe's output is not a schema-1 JSON object (exit %d)", exit_code);
+		return;
+	}
+	probe_str(doc, "probe", r->version, sizeof(r->version));
+	const cJSON *leia = cJSON_GetObjectItemCaseSensitive(doc, "leia");
+	const bool leia_true = cJSON_IsTrue(leia), leia_false = cJSON_IsFalse(leia);
+	const bool busy = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(doc, "busy"));
+	const cJSON *dev;
+	cJSON_ArrayForEach(dev, jarr(doc, "devices"))
+	{
+		if (!cJSON_IsObject(dev) || r->n_devices >= DXR_PROBE_MAX_DEVICES) {
+			continue;
+		}
+		struct dxr_probe_device *d = &r->devices[r->n_devices++];
+		probe_str(dev, "vid", d->vid, sizeof(d->vid));
+		probe_str(dev, "pid", d->pid, sizeof(d->pid));
+		probe_str(dev, "port", d->port, sizeof(d->port));
+		probe_str(dev, "serial", d->serial, sizeof(d->serial));
+		probe_str(dev, "product_code", d->product_code, sizeof(d->product_code));
+		probe_str(dev, "fw", d->fw, sizeof(d->fw));
+		d->identified = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dev, "identified"));
+	}
+	cJSON_Delete(doc);
+	if (exit_code == 2 || busy) {
+		r->outcome = DXR_PROBE_BUSY;
+		r->n_devices = 0;
+		copy(r->reason, sizeof(r->reason), "the vendor's service holds the device; nothing was asked");
+	} else if (exit_code == 0 && leia_true) {
+		r->outcome = DXR_PROBE_FOUND;
+		(void)snprintf(r->reason, sizeof(r->reason), "%d device(s) found", r->n_devices);
+	} else if (exit_code == 1 && leia_false) {
+		r->outcome = DXR_PROBE_NONE;
+		r->n_devices = 0;
+		copy(r->reason, sizeof(r->reason), "no display found");
+	} else {
+		// Exit 3, an unknown exit code, or an answer that contradicts its exit code.
+		r->outcome = DXR_PROBE_FAILED;
+		(void)snprintf(r->reason, sizeof(r->reason), "the probe failed (exit %d)", exit_code);
+	}
+}
+
+void
+dxr_probe_evaluate(const struct dxr_catalog *c,
+                   const cJSON *item,
+                   const cJSON *rule,
+                   const struct dxr_probe_ops *ops,
+                   struct dxr_probe_result *r)
+{
+	memset(r, 0, sizeof(*r));
+	r->exit_code = -1;
+	r->outcome = DXR_PROBE_UNAVAILABLE;
+	struct dxr_probe_rule pr;
+	if (!dxr_probe_rule_parse(rule, &pr)) {
+		copy(r->reason, sizeof(r->reason), "malformed probe rule");
+		return;
+	}
+	const char *plats[4];
+	const int np = dxr_probe_platforms(ops->native_arm64, plats, 4);
+	const cJSON *asset = NULL;
+	for (int i = 0; i < np && asset == NULL; i++) {
+		asset = jobj(pr.assets, plats[i]);
+		if (asset != NULL) {
+			copy(r->platform, sizeof(r->platform), plats[i]);
+		}
+	}
+	if (asset == NULL) {
+		(void)snprintf(r->reason, sizeof(r->reason), "the catalog has no probe for %s", dxr_platform());
+		return;
+	}
+	char why[200]; // the reason's prefix fits beside it in r->reason
+	if (dxr_probe_asset_check(c, item, asset, r->platform, NULL, why, sizeof(why)) != DXR_GET_OK) {
+		(void)snprintf(r->reason, sizeof(r->reason), "refused: %s", why);
+		return;
+	}
+	if (ops->fetch == NULL || ops->run == NULL) {
+		copy(r->reason, sizeof(r->reason), "this dxr-get cannot run a probe here");
+		return;
+	}
+	why[0] = '\0';
+	if (ops->fetch(ops->user, c, item, asset, r->platform, why, sizeof(why)) != DXR_GET_OK) {
+		(void)snprintf(r->reason, sizeof(r->reason), "not fetched: %s", why);
+		return;
+	}
+	char *out = (char *)malloc(DXR_PROBE_MAX_OUTPUT + 1);
+	if (out == NULL) {
+		copy(r->reason, sizeof(r->reason), "out of memory");
+		return;
+	}
+	size_t len = 0;
+	bool truncated = false, timed_out = false;
+	int code = -1;
+	const char *signer = jstr(jobj(asset, "signature"), "signer");
+	why[0] = '\0';
+	const int rr = ops->run(ops->user, asset, signer, pr.timeout_s * 1000u, out, DXR_PROBE_MAX_OUTPUT, &len,
+	                        &truncated, &timed_out, &code, why, sizeof(why));
+	if (rr != DXR_GET_OK) {
+		free(out);
+		(void)snprintf(r->reason, sizeof(r->reason), "not run: %s", why);
+		return;
+	}
+	dxr_probe_parse_output(out, len, truncated, timed_out, code, r);
+	free(out);
+}
+
+bool
+dxr_probe_definitive(enum dxr_probe_outcome outcome)
+{
+	return outcome == DXR_PROBE_FOUND || outcome == DXR_PROBE_NONE;
+}
+
+bool
+dxr_probe_cached(struct dxr_probe_cache *cache,
+                 const struct dxr_catalog *c,
+                 const cJSON *item,
+                 const cJSON *rule,
+                 const struct dxr_probe_ops *ops,
+                 struct dxr_probe_result *r)
+{
+	int s = -1;
+	for (int i = 0; i < cache->n; i++) {
+		if (cache->slot[i].rule == rule) {
+			s = i;
+			break;
+		}
+	}
+	if (s >= 0 && (dxr_probe_definitive(cache->slot[s].result.outcome) ||
+	               cache->slot[s].attempts >= DXR_PROBE_MAX_ATTEMPTS)) {
+		*r = cache->slot[s].result;
+		return false;
+	}
+	if (s < 0 && cache->n >= DXR_PROBE_CACHE_SLOTS) {
+		// More probe rules than a catalog has any reason to carry: refuse
+		// rather than run an unbounded number of programs.
+		memset(r, 0, sizeof(*r));
+		r->outcome = DXR_PROBE_UNAVAILABLE;
+		r->exit_code = -1;
+		(void)snprintf(r->reason, sizeof(r->reason), "not run: more than %d probe rules in one run",
+		               DXR_PROBE_CACHE_SLOTS);
+		return false;
+	}
+	dxr_probe_evaluate(c, item, rule, ops, r);
+	if (s < 0) {
+		s = cache->n++;
+		cache->slot[s].rule = rule;
+		cache->slot[s].item_id = dxr_item_id(item);
+		cache->slot[s].attempts = 0;
+	}
+	cache->slot[s].attempts++;
+	cache->slot[s].result = *r;
+	return true;
+}
+
+bool
+dxr_probe_verb_allowed(const char *cmd, bool explicit_probe, bool no_probe)
+{
+	if (no_probe || cmd == NULL) {
+		return false;
+	}
+	if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
+		return explicit_probe;
+	}
+	return true;
+}
+
+void
+dxr_probe_evidence(const struct dxr_probe_result *r, const char *note, bool high, char *why, size_t why_size)
+{
+	int w = snprintf(why, why_size, "probe%s%s:", note ? " " : "", note ? note : "");
+	size_t l = w > 0 ? (size_t)w : 0;
+	for (int i = 0; i < r->n_devices && l < why_size; i++) {
+		const struct dxr_probe_device *d = &r->devices[i];
+		if (d->identified) {
+			w = snprintf(why + l, why_size - l, "%s %s serial %s (%s:%s)", i ? "," : "",
+			             d->product_code[0] ? d->product_code : "?", d->serial[0] ? d->serial : "?", d->vid,
+			             d->pid);
+		} else {
+			w = snprintf(why + l, why_size - l, "%s device %s:%s (identity not read)", i ? "," : "", d->vid,
+			             d->pid);
+		}
+		l += w > 0 ? (size_t)w : 0;
+	}
+	if (r->n_devices == 0 && l < why_size) {
+		w = snprintf(why + l, why_size - l, " display found");
+		l += w > 0 ? (size_t)w : 0;
+	}
+	if (l < why_size) {
+		(void)snprintf(why + l, why_size - l, " (%s confidence)", high ? "high" : "low");
+	}
+}
+
+cJSON *
+dxr_probe_result_json(const struct dxr_probe_result *r)
+{
+	cJSON *o = cJSON_CreateObject();
+	const bool ran = r->outcome == DXR_PROBE_FOUND || r->outcome == DXR_PROBE_NONE ||
+	                 r->outcome == DXR_PROBE_BUSY || r->outcome == DXR_PROBE_FAILED ||
+	                 r->outcome == DXR_PROBE_TIMEOUT || r->outcome == DXR_PROBE_BAD_OUTPUT;
+	cJSON_AddBoolToObject(o, "ran", ran);
+	cJSON_AddStringToObject(o, "outcome", dxr_probe_outcome_name(r->outcome));
+	cJSON_AddStringToObject(o, "reason", r->reason);
+	cJSON_AddStringToObject(o, "platform", r->platform);
+	if (ran) {
+		cJSON_AddNumberToObject(o, "exit_code", r->exit_code);
+		cJSON_AddStringToObject(o, "probe_version", r->version);
+	}
+	cJSON *devs = cJSON_AddArrayToObject(o, "devices");
+	for (int i = 0; i < r->n_devices; i++) {
+		const struct dxr_probe_device *d = &r->devices[i];
+		cJSON *x = cJSON_CreateObject();
+		cJSON_AddStringToObject(x, "vid", d->vid);
+		cJSON_AddStringToObject(x, "pid", d->pid);
+		cJSON_AddStringToObject(x, "port", d->port);
+		cJSON_AddStringToObject(x, "serial", d->serial);
+		cJSON_AddStringToObject(x, "product_code", d->product_code);
+		cJSON_AddStringToObject(x, "fw", d->fw);
+		cJSON_AddBoolToObject(x, "identified", d->identified);
+		cJSON_AddItemToArray(devs, x);
+	}
+	return o;
+}
+
+bool
+dxr_detect_item(const struct dxr_catalog *c,
+                const cJSON *item,
+                const struct dxr_env *env,
+                bool high_only,
+                char *why,
+                size_t why_size)
+{
+	const cJSON *rules = jarr(item, "detect");
+	// Cheap rules first: an EDID, USB or registry match (the SR platform's
+	// connected-device count among them) means no probe is ever started.
+	if (dxr_detect_rules(rules, env, high_only, why, why_size)) {
+		return true;
+	}
+	if (env->probe == NULL) {
+		return false;
+	}
+	const cJSON *r;
+	cJSON_ArrayForEach(r, rules)
+	{
+		struct dxr_probe_rule pr;
+		if (!dxr_probe_rule_parse(r, &pr) || (high_only && !pr.high)) {
+			continue;
+		}
+		struct dxr_probe_result res;
+		memset(&res, 0, sizeof(res));
+		env->probe(env->user, c, item, r, &res);
+		if (res.outcome == DXR_PROBE_FOUND) {
+			dxr_probe_evidence(&res, pr.note, pr.high, why, why_size);
+			return true;
+		}
+	}
+	why[0] = '\0';
 	return false;
 }
 
@@ -1157,7 +1921,7 @@ plan_step(struct build *b, const cJSON *item, const char *floor, bool want_lates
 			(void)snprintf(buf, sizeof(buf), "listed only, get it from %s", jstr(listing, "url"));
 			append_reason(s, buf);
 		} else {
-			append_reason(s, target == NULL ? "no signed Windows build in the catalog"
+			append_reason(s, target == NULL ? no_build_text()
 			                                : "the catalog's version does not satisfy the requirement");
 		}
 		s->state = DXR_ST_NOT_FETCHABLE;
@@ -1360,7 +2124,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets)
 			continue;
 		}
 		const char *name = jstr(r, "name") ? jstr(r, "name") : "(unnamed prerequisite)";
-		const cJSON *asset = jobj(jobj(r, "asset"), DXR_PLATFORM);
+		const cJSON *asset = jobj(jobj(r, "asset"), dxr_platform());
 		char why[256], rwhy[256], inst[64] = {0};
 		const bool met = dxr_detect_rules(jarr(r, "detect"), b->env, false, why, sizeof(why));
 		// A copy that is present may be one the catalog replaces (`replace`):
@@ -1490,8 +2254,7 @@ build_plan(const struct dxr_catalog *c,
 			// A research item is never selected without being asked for by name
 			// (§5.6.6), whatever its catalog entry says about detection.
 			if (it == x || it == b->runtime || dxr_item_find(c, dxr_item_id(it)) != it ||
-			    dxr_item_research(it) ||
-			    !dxr_detect_rules(jarr(it, "detect"), env, true, why, sizeof(why))) {
+			    dxr_item_research(it) || !dxr_detect_item(c, it, env, true, why, sizeof(why))) {
 				continue;
 			}
 			(void)snprintf(buf, sizeof(buf), "detected: %s", why);
@@ -1526,7 +2289,7 @@ build_plan(const struct dxr_catalog *c,
 			const bool have = runtime_installed(env, s.installed, sizeof(s.installed));
 			if (!have || (b->rt_floor != NULL && dxr_vercmp(s.installed, b->rt_floor) < 0)) {
 				s.state = DXR_ST_NOT_FETCHABLE;
-				copy(s.reason, sizeof(s.reason), "no signed Windows build in the catalog");
+				copy(s.reason, sizeof(s.reason), no_build_text());
 			}
 		}
 		s.needed = true;
@@ -1655,7 +2418,7 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 			continue;
 		}
 		// Hardware evidence outranks the recommendation as the stated reason.
-		if (dxr_detect_rules(jarr(it, "detect"), env, true, why, sizeof(why))) {
+		if (dxr_detect_item(c, it, env, true, why, sizeof(why))) {
 			(void)snprintf(whys[n], sizeof(whys[n]), "detected: %s", why);
 		} else if (cJSON_IsTrue(rec)) {
 			copy(whys[n], sizeof(whys[n]), "recommended");
@@ -1943,9 +2706,9 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 			cJSON_AddStringToObject(x, "badge", DXR_RESEARCH_BADGE);
 		}
 		char why[256];
-		const cJSON *rules = research ? NULL : jarr(it, "detect");
-		const bool high = dxr_detect_rules(rules, env, true, why, sizeof(why));
-		const bool any = high || dxr_detect_rules(rules, env, false, why, sizeof(why));
+		why[0] = '\0';
+		const bool high = !research && dxr_detect_item(c, it, env, true, why, sizeof(why));
+		const bool any = high || (!research && dxr_detect_item(c, it, env, false, why, sizeof(why)));
 		cJSON_AddStringToObject(x, "detected", high ? "high" : (any ? "low" : "none"));
 		if (any) {
 			cJSON_AddStringToObject(x, "evidence", why);
@@ -2036,9 +2799,11 @@ dxr_list_receipts(const struct dxr_env *env, const struct dxr_receipt *r, int n)
 		// keeps its version: a receipt outlives a component removed by its own
 		// uninstaller. null = the value is gone; no field = the receipt does not
 		// say where to look (or there is no machine to ask), so nothing was checked.
-		if (env != NULL && env->reg_sz != NULL && r[i].version_path[0] != '\0') {
+		const bool dpkg = strncmp(r[i].version_path, DXR_DPKG_SOURCE, strlen(DXR_DPKG_SOURCE)) == 0;
+		if (env != NULL && (dpkg ? env->pkg_version != NULL : env->reg_sz != NULL) &&
+		    r[i].version_path[0] != '\0') {
 			char now[64];
-			if (env->reg_sz(env->user, r[i].version_path, now, sizeof(now)) && now[0] != '\0') {
+			if (dxr_version_read(env, r[i].version_path, now, sizeof(now))) {
 				cJSON_AddStringToObject(x, "installed", now);
 			} else {
 				cJSON_AddNullToObject(x, "installed");
@@ -2069,12 +2834,18 @@ dxr_uninstall_check(const struct dxr_receipt *r,
 	// would elevate, run again, and only then learn it could never work.
 	if (r == NULL) {
 		*result = "not_installed";
-		copy(
-		    detail, detail_size,
-		    "dxr-get has no install receipt for this id (see `dxr-get list --installed`). A component that was "
-		    "installed by its own installer or by the bundle is removed from Windows Settings > Apps > "
-		    "Installed "
-		    "apps");
+		if (dxr_platform_is_windows()) {
+			copy(detail, detail_size,
+			     "dxr-get has no install receipt for this id (see `dxr-get list --installed`). A component "
+			     "that was installed by its own installer or by the bundle is removed from Windows "
+			     "Settings > "
+			     "Apps > Installed apps");
+		} else {
+			copy(detail, detail_size,
+			     "dxr-get has no install receipt for this id (see `dxr-get list --installed`). A package "
+			     "that was installed some other way is removed with the system's package manager "
+			     "(apt remove <package>)");
+		}
 		return DXR_GET_NOT_INSTALLED;
 	}
 	if (r->uninstall[0] == '\0') {
@@ -2083,9 +2854,10 @@ dxr_uninstall_check(const struct dxr_receipt *r,
 		    detail, detail_size,
 		    "%s was installed from a catalog entry that names no uninstall command, so dxr-get cannot "
 		    "remove it. That is the case for every item of the schema-1 catalog, and for a schema-2 "
-		    "item without an `uninstall` rule. Remove it from Windows Settings > Apps > Installed apps "
-		    "(or run its own uninstaller). Nothing was changed",
-		    r->name[0] ? r->name : r->id);
+		    "item without an `uninstall` rule. Remove it from %s. Nothing was changed",
+		    r->name[0] ? r->name : r->id,
+		    dxr_platform_is_windows() ? "Windows Settings > Apps > Installed apps (or run its own uninstaller)"
+		                              : "the system's package manager (apt remove <package>)");
 		return DXR_GET_CANNOT_UNINSTALL;
 	}
 	if (dxr_receipt_dependents(all, n, r->id, deps, sizeof(deps)) > 0) {
@@ -2264,5 +3036,90 @@ dxr_dev_switches_resolve(bool test_build,
 	}
 	out->no_verify_catalog = arg_no_verify;
 	out->allow_unsigned = env_allow_unsigned;
+	return true;
+}
+
+/*
+ * The POSIX receipt and uninstall rule.
+ */
+
+static const struct
+{
+	const char *key;
+	size_t off;
+	size_t size;
+} k_receipt_fields[] = {
+#define RF(k, f) {k, offsetof(struct dxr_receipt, f), sizeof(((struct dxr_receipt *)0)->f)}
+    RF("Name", name),
+    RF("Class", item_class),
+    RF("Publisher", publisher),
+    RF("Version", version),
+    RF("SourceUrl", source_url),
+    RF("Sha256", sha256),
+    RF("File", file),
+    RF("InstallTime", install_time),
+    RF("UninstallCommand", uninstall),
+    RF("VersionPath", version_path),
+    RF("Requires", requires_ids),
+#undef RF
+};
+
+char *
+dxr_receipt_to_json(const struct dxr_receipt *r)
+{
+	cJSON *o = cJSON_CreateObject();
+	for (size_t i = 0; i < ARRAY_SIZE(k_receipt_fields); i++) {
+		cJSON_AddStringToObject(o, k_receipt_fields[i].key, (const char *)r + k_receipt_fields[i].off);
+	}
+	char *s = cJSON_Print(o);
+	cJSON_Delete(o);
+	return s;
+}
+
+bool
+dxr_receipt_from_json(const char *text, size_t len, const char *id, struct dxr_receipt *r)
+{
+	memset(r, 0, sizeof(*r));
+	cJSON *o = text != NULL ? cJSON_ParseWithLength(text, len) : NULL;
+	if (!cJSON_IsObject(o) || id == NULL) {
+		cJSON_Delete(o);
+		return false;
+	}
+	copy(r->id, sizeof(r->id), id);
+	for (size_t i = 0; i < ARRAY_SIZE(k_receipt_fields); i++) {
+		const char *v = jstr(o, k_receipt_fields[i].key);
+		copy((char *)r + k_receipt_fields[i].off, k_receipt_fields[i].size, v);
+	}
+	cJSON_Delete(o);
+	return r->version[0] != '\0';
+}
+
+#define APT_REMOVE "apt-get remove -y "
+
+bool
+dxr_package_uninstall_command(const cJSON *asset, char *out, size_t out_size)
+{
+	out[0] = '\0';
+	const cJSON *un = jobj(asset, "uninstall");
+	const char *kind = jstr(un, "kind"), *name = jstr(un, "name");
+	const char *installed = jstr(jobj(asset, "installed"), "package");
+	// It removes exactly the package the asset installs (dxr_deb_asset_rules).
+	if (kind == NULL || strcmp(kind, "package") != 0 || !dxr_deb_package_ok(name) || installed == NULL ||
+	    strcmp(installed, name) != 0) {
+		return false;
+	}
+	(void)snprintf(out, out_size, APT_REMOVE "%s", name);
+	return true;
+}
+
+bool
+dxr_package_of_uninstall_command(const char *command, char *package, size_t package_size)
+{
+	package[0] = '\0';
+	const size_t pl = strlen(APT_REMOVE);
+	if (command == NULL || strncmp(command, APT_REMOVE, pl) != 0 || !dxr_deb_package_ok(command + pl)) {
+		return false;
+	}
+	copy(package, package_size, command + pl);
 	return true;
 }

@@ -31,9 +31,21 @@ struct android_glue_pump_result
 	//! Commands kept from the app's handler (see android_glue_pump_once()).
 	uint32_t withheld;
 
-	//! The activity's window or the activity itself is going away: the caller
-	//! should stop waiting and fail, without pumping again.
+	//! The activity itself is stopping or being destroyed: the caller should
+	//! stop waiting and fail, without pumping again.
 	bool teardown;
+
+	//! The activity's window went away (TERM_WINDOW). On its own this is not
+	//! final: an activity that is stopped and started again (the lock screen
+	//! being dismissed over it) loses its window and gets a new one. The
+	//! caller may keep pumping and wait for @ref window_init.
+	bool window_lost;
+
+	//! A new window arrived (INIT_WINDOW; withheld from the app, see
+	//! android_glue_pump_once()) and was not lost again later in the same
+	//! pass. So with both flags set the window was lost and then replaced;
+	//! with only @ref window_lost set there is no window now.
+	bool window_init;
 };
 
 /*!
@@ -57,11 +69,13 @@ android_glue_pump_enabled(void);
  * usual point (between the glue's pre and post step), nested inside the
  * runtime call. Three are NOT forwarded, because handlers commonly create or
  * destroy OpenXR objects on them and the app is in the middle of an OpenXR
- * call: INIT_WINDOW (withheld, the wait continues), and the commands numbered
- * 15 and 16 (STOP or DESTROY depending on the glue flavour; withheld, and
+ * call: INIT_WINDOW (withheld, @ref android_glue_pump_result::window_init is
+ * set and the wait continues), and the commands numbered 15 and 16 (STOP or
+ * DESTROY depending on the glue flavour; withheld, and
  * @ref android_glue_pump_result::teardown is set — the glue still records
  * `destroyRequested`, which is what an app's main loop tests). TERM_WINDOW is
- * forwarded and sets teardown.
+ * forwarded and sets @ref android_glue_pump_result::window_lost, not teardown:
+ * the window can come back (#2982).
  *
  * Safe to call from any thread: a thread with no ALooper, or whose looper
  * carries no glue command source, gets an all-zero result.

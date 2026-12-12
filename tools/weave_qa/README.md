@@ -1,0 +1,166 @@
+# Weave QA
+
+Checks that the 3D weave is right, as a viewer's two eyes would see it, with no person in
+front of the panel. A stereo camera (Acer SpatialLabs Eyes) stands in for the viewer, Leia
+SR's eye tracker is pointed at the camera's lenses instead of a face, and the panel shows
+test patterns through DisplayXR. Each lens should see only its own view. The tool measures
+how much of the other view leaks in (crosstalk), per lens and per colour, and whether the
+eyes are swapped.
+
+```
+python tools/weave_qa/weave_qa.py --ffmpeg C:\path\to\ffmpeg.exe
+python tools/weave_qa/weave_qa.py --positioner grbl:COM5 --grbl-axes x=X --home \
+                                  --positions "x=-150;x=0;x=150"
+```
+
+Exit code 0 = pass, 1 = fail (crosstalk above `--max-crosstalk`, 15 % by default, eyes
+swapped, or no separation), 2 = could not run. Everything is written under
+`%TEMP%\weave_qa\<time>\`: the patterns, the camera frames per position, a `report.json`
+per position and an overall `report.json`.
+
+## What a run does
+
+1. `pattern.py` makes two side-by-side images, A and B. Each eye has ArUco markers in the
+   corners (so the camera can find the screen) and four rows: lit for the left eye, black,
+   lit for the right eye, lit for both (the reference). A swaps which rows are left and
+   right in B.
+2. `leiasr_target.py` sets `[Service] tracking_target = stereo_camera` with a
+   `tracking_target_until` deadline in the device's `config\sr_config.ini`, then waits
+   until `config\tracking_target.status` says the tracker has switched. At the end, even
+   after an error, it puts those two keys back as they were (or removes them) and leaves
+   anything else changed during the run alone. If this process dies, the tracker goes
+   back to faces by itself at the deadline. A status file whose `pid` is not a running
+   `SREyeTracker.exe` is left over from an older tracker and the run stops. With several SR
+   devices it uses the one whose tracker is live; if it cannot tell, pass `--sr-device SERIAL`.
+3. `cube_handle_d3d11_win` shows A and B in turn, full screen, one half per view
+   (`DISPLAYXR_WEAVE_PATTERN`, `test_apps/common/weave_pattern_test.h`).
+4. For each camera position, `positioner.py` moves the camera, then the run waits for the
+   tracker and weave to settle, captures frames (`capture.py`) and analyses them
+   (`analyse.py`). The analysis calibrates the camera from each frame's own reference row,
+   so the camera's exposure and gamma do not matter.
+
+## What the machine needs
+
+- **Leia SR with live tracking-target switching**: LeiaInc/LeiaSR#948, and the system
+  environment variable `LEIASR_LIVE_TRACKING_TARGET=1`, set once, then one restart of the
+  SR Eye Tracker. Without it the tool stops with that message and changes nothing. Setting
+  it up is the only step that needs admin rights; the runs themselves need none.
+- **The stereo camera**, switched on and connected for data (DirectShow name
+  `SpatialLabs Eyes`; `--camera` for another), facing the panel at about viewing distance.
+- **ffmpeg** (`--ffmpeg`, `WEAVE_QA_FFMPEG` or PATH), Python 3 with `opencv-python` (4.7 or
+  newer, for `cv2.aruco`), `numpy`, `matplotlib` and `Pillow`, and `pyserial` for a GRBL
+  positioner.
+- **Optional, for live runs: an NVIDIA GPU** with `pip install cupy-cuda12x
+  nvidia-nvimgcodec-cu12`. The frame analysis then runs on the GPU (JPEG decode, marker
+  tracking, warp and sums), about 10 ms a frame, so `--live` keeps up with the camera's
+  30 fps. Without them, or with `WEAVE_QA_GPU=0`, the same analysis runs on the CPU: fine
+  for `--sweep` (analysed after the recording), too slow for `--live`.
+- **Optional: `native\build.bat`** builds `wqa_native.dll` (MSVC) for the per-frame math
+  that is left on the CPU. Without it a numpy fallback is used (`WEAVE_QA_NATIVE=0` forces
+  the fallback).
+- **The test app**: `scripts\build_windows.bat test-apps`. `--runtime-json` runs it against
+  a dev runtime instead of the installed one.
+
+## Moving the camera
+
+Positions are in millimetres in the display's frame: x to the right, y up, z out of the
+screen, with the origin at the screen centre. `positioner.py` is the Python API:
+`move_to(x=, y=, z=)`, `home()`, `close()`.
+
+| `--positioner` | moves the camera with |
+|---|---|
+| `none` | nothing: one position, wherever the camera is |
+| `manual` | you: it prints where to put the camera and waits for Enter |
+| `sim` | nothing: it logs the moves (dry runs) |
+| `grbl:COM5` | a GRBL 1.1 controller over USB serial (an Arduino with a CNC shield drives most stepper rails and XY gantries). `--grbl-axes x=X,z=Y` maps display axes to machine axes; `--grbl-origin` gives the display position of machine zero; `--home` runs `$H` first |
+
+A robot arm is one more `Positioner` subclass with the same three methods.
+
+## Sweep: move the camera by hand while it records
+
+```
+python tools/weave_qa/weave_qa.py --sweep --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+No positions to hit. After a beep the tool records (4 s by default: one pass right, one back, `--sweep SECONDS` for
+another length) while someone moves the camera in front of the panel, about 50-60 cm away (a
+left-to-right pass in about 2 s, then back); two beeps mean stop, and the panel and the
+tracker are given back at once. The A/B patterns swap 4 times a second, so every 0.5 s window
+has both, and `sweep.py` gives each window its crosstalk per lens. Where the camera was comes
+from the pictures: the corner markers give each lens's pose relative to the screen
+(`solvePnP`; the focal length is estimated from the recording itself), using the panel size
+(`--panel-mm`, default 344.2x193.6) and the side-by-side squeeze (`--squeeze`, 2 for the
+SpatialLabs Eyes). The measured lens separation (about 61 mm on the Eyes) is a free check
+on that geometry.
+
+Output in `<out>\sweep\`: `sweep_report.json` (every window: time, camera x/y/z in mm,
+crosstalk L and R; the worst window; the x range covered) and `sweep.png` (crosstalk over
+time and by camera position). Pass = the worst window is under `--max-crosstalk` and no
+window has the eyes swapped. Moving too fast blurs frames and shows up as crosstalk; so
+does a tracker that cannot keep up, which is the point of testing while moving.
+
+`python tools/weave_qa/sweep.py --selftest` renders a simulated camera on a known path (with a
+bad zone on the right) and checks that the path, the lens separation, the distance and the
+bad zone read back.
+
+## Live runs and the guide
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--live SECONDS` analyses the camera as it records (needs the GPU path above) and prints a
+line every 0.25 s. `--guide` draws a short strip over the QA app, kept clear of the
+pattern: crosstalk per lens for the last half second with bars against the limit, the
+weave's state (3D ok, high crosstalk, 2D, eyes swapped), the camera's distance, the worst
+reading so far, and a coverage grid (2 cm columns across, 5 cm rows near to far) that fills
+in as the camera covers the space in front of the screen. Spoken cues ("closer", "go left",
+"target done"; `--no-speak` to silence) lead the sweep until the target band
+(`--target-cm`, 45 by default, where the SpatialLabs Eyes are sharp) is covered. A missing
+number says why ("no clean read", "A only"), so a gap is never read as a bad weave.
+`--guide-pass height|lag` runs the passes `measure.py` needs (below); `--guide-video` saves
+the strips with the run. `--replay DIR` feeds recorded or simulated frames instead of the
+camera (`--guide-no-windows --guide-dump DIR` for a dry run with no panel).
+
+`--target d3d11|d3d12|vk|d3d11-ipc` picks which cube app shows the pattern (`--app-dir` for
+the build folder, `--app` for any other pattern-mode app).
+
+## Reports and optional filters
+
+Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
+the tracking overlay, the overlay video, crosstalk against time, position and speed, a
+drawing of the screen from above and the front coloured by what the weave did, and the
+camera positions on the same drawing), and an `index.html` across runs. `--no-report`
+skips it.
+
+Two filters are off by default. With either on, the run is reported twice (`report\` and
+`report_filtered\`, plus `compare.html`), so a filter can never hide a result:
+
+- `--reject-blur [0.25]` drops frames whose markers are smeared by fast motion. On the runs
+  so far, blur did not drive crosstalk; it only costs readings.
+- `--mask-reflections` corrects a pattern segment where a room light reflects on the black
+  row (the reflection lifts black and hides crosstalk). The correction depends on how the
+  black level is fitted; a run with the room light off is the check.
+
+## More measurements (measure.py)
+
+Every run's report ends with five more findings, worked out from the same frames
+(`measure.py`, no picture work). Each one says when the run cannot answer it, and which pass
+would:
+
+| # | Finding | What it needs |
+|---|---|---|
+| 1 | **Tracking lag**: how far the weave trails a moving camera (ms), with a resampled range, and the eye error that causes at the run's typical speed. | Quick sideways moves and holds: `--guide --guide-pass lag` (cues "quick move" / "hold", 12 stops). A smooth hand sweep cannot tell lags apart and is reported as not measurable. |
+| 2 | **Sweet spot**: extra crosstalk against eye error (mm), and the crosstalk with the camera still. Unsigned: a two-view weave leaks the same whichever way the eye drifts. | A well-measured lag (pass 1). Which side the weave sits on needs the tracked position nudged on purpose. |
+| 3 | **Where 3D works in space**: a side view (distance x height), and per distance and height band the x range that stayed 3D. | Height: `--guide-pass height` (grid across x height, cues "now higher" / "now lower"). Distance: `--guide-rows all`. |
+| 4 | **2D <-> 3D switches**: each stretch of 2D, how long it lasted, how fast the change was, and how long the camera had been still before 3D came back. | Any run with 2D in it. |
+| 5 | **Across the screen**: crosstalk per grey step (left to right) and per row (upper vs lower middle). | Left/right: `--levels dim-mix` (the same greys in an order unrelated to position; with `dim` they brighten left to right, so position and brightness cannot be told apart). |
+
+## Tests
+
+- `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake
+  tracker, GRBL G-code against a fake serial port, and (when numpy and OpenCV are
+  installed; skipped otherwise, as on the lint runner) sweep geometry, the live guide, the
+  native math, the reflection fit and the measurements.
+- `python tools/weave_qa/analyse.py --selftest [--levels dim|normal]`: a fake camera with
+  known leaks (none, 10 %, 2D, swapped) must be read back correctly.

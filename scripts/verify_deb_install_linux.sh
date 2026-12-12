@@ -94,6 +94,19 @@ for elf in "${ELFS[@]}"; do
     fi
 done
 
+# ADR-064 step 5: the catalog's install engine is installed root-owned, runs,
+# and reads the receipt store without a network (`list --installed`).
+echo "=== dxr-get (catalog install engine) ==="
+for f in /usr/lib/displayxr/bin/dxr-get /usr/bin/dxr-get; do
+    [ -x "$f" ] || { echo "error: $f missing or not executable" >&2; fail=1; }
+done
+if [ "$(stat -L -c '%u %a' /usr/lib/displayxr/bin/dxr-get 2>/dev/null)" != "0 755" ]; then
+    echo "error: /usr/lib/displayxr/bin/dxr-get is not root-owned 0755 (displayxr-cli catalog would not elevate it)" >&2
+    fail=1
+fi
+dxr-get --help >/dev/null 2>&1 || { echo "error: dxr-get --help failed on $PRETTY_NAME" >&2; fail=1; }
+dxr-get list --installed --json || { echo "error: dxr-get list --installed failed on $PRETTY_NAME" >&2; fail=1; }
+
 echo "=== displayxr-cli selftest (env-free, sim-display) ==="
 unset XR_RUNTIME_JSON XRT_PLUGIN_SEARCH_PATH
 displayxr-cli info || fail=1

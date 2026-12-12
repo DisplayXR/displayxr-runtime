@@ -23,6 +23,9 @@
 #define CONV_RING_DISPARITY 3u
 //! Lane wait when nothing is plannable (READY transitions also wake it).
 #define CONV_LANE_IDLE_WAIT_NS (50ull * 1000000ull)
+//! Longest begin_submit waits for a rebind of its stream (a provider-side
+//! stream release); past it the frame is refused, as with two busy slots.
+#define CONV_REBIND_WAIT_NS (250ull * 1000000ull)
 //! Throttle of the per-stream INFO stats line (discovery spec §7.4: 10 s).
 #define CONV_STATS_LOG_NS (10ull * 1000000000ull)
 
@@ -99,9 +102,35 @@ unlink_locked(struct conv_core *core, struct conv_stream *st)
 	st->next = NULL;
 }
 
+/*!
+ * A producer is between begin_submit and commit / abort on one of the input
+ * slots: it writes into that slot's images, and begin_submit (re)allocates
+ * them, with no lock held. The deferred Linux weave completion (#2980) does
+ * this on its own thread, so a destroy, rebind or disconnect from the client
+ * can arrive meanwhile.
+ */
+static bool
+input_writing(const struct conv_stream *st)
+{
+	for (uint32_t i = 0; i < U_LIFT_INPUT_SLOTS; i++) {
+		if (st->mb.in_state[i] == U_LIFT_IN_WRITING) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
+ * Someone outside the lane still holds part of the stream: a consumer a
+ * result (an output pin), or a producer an input slot it is writing. A dead
+ * stream is freed only once neither holds anything.
+ */
 static bool
 pinned(const struct conv_stream *st)
 {
+	if (input_writing(st)) {
+		return true;
+	}
 	for (uint32_t i = 0; i < U_LIFT_RING_SIZE; i++) {
 		if (st->mb.out_pins[i] != 0) {
 			return true;
@@ -312,6 +341,7 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 	const struct conv_binding to = st->rebind;
 	st->rebind_pending = false;
 	st->converting = true; // keeps the stream ours while unlocked
+	st->rebinding = true;  // and no producer starts a write meanwhile (begin_submit waits)
 	os_mutex_unlock(&core->streams_mtx);
 
 	release_provider_side(core, st);
@@ -335,6 +365,8 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 
 	os_mutex_lock(&core->streams_mtx);
 	st->converting = false;
+	st->rebinding = false;
+	os_cond_broadcast(&core->rebind_cond); // writers waiting in begin_submit
 	if (ok) {
 		st->bind = to;
 		st->pipe = pipe;
@@ -1222,7 +1254,10 @@ lane_main(void *ptr)
 				again = true;
 				break;
 			}
-			if (!st->dead && st->rebind_pending) {
+			// A rebind drops the input slots' registrations, which
+			// begin_submit may be redoing unlocked: wait for the write
+			// to commit or abort (both signal the lane).
+			if (!st->dead && st->rebind_pending && !input_writing(st)) {
 				do_rebind(core, st);
 				again = true;
 				break;
@@ -1613,8 +1648,21 @@ conv_core_stream_begin_submit(struct conv_core *core,
 	}
 	os_mutex_lock(&core->streams_mtx);
 	struct conv_stream *st = find_locked(core, stream_id);
+	// A rebind in progress owns the slots' registrations and the binding
+	// while it runs unlocked: wait for it, bounded, rather than refuse. A
+	// refusal reaches an IPC client as FEATURE_NOT_SUPPORTED, which the
+	// OpenXR layer reports as permanent for the mode.
+	const uint64_t give_up_ns = (uint64_t)os_monotonic_get_ns() + CONV_REBIND_WAIT_NS;
+	while (st != NULL && st->rebinding) {
+		const uint64_t now = (uint64_t)os_monotonic_get_ns();
+		if (now >= give_up_ns) {
+			break; // a provider wedged in stream_destroy: refuse this one frame
+		}
+		os_cond_wait_timeout_ns(&core->rebind_cond, &core->streams_mtx, give_up_ns - now);
+		st = find_locked(core, stream_id); // it may have been destroyed meanwhile
+	}
 	int32_t slot = -1;
-	if (st == NULL || !u_lift_mailbox_begin_submit(&st->mb, &slot)) {
+	if (st == NULL || st->rebinding || !u_lift_mailbox_begin_submit(&st->mb, &slot)) {
 		os_mutex_unlock(&core->streams_mtx);
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
@@ -1647,6 +1695,7 @@ conv_core_stream_begin_submit(struct conv_core *core,
 	if (!ok) {
 		os_mutex_lock(&core->streams_mtx);
 		u_lift_mailbox_abort_submit(&st->mb, slot);
+		signal_lane_locked(core, st->bind.provider); // a reap or rebind may wait for it
 		os_mutex_unlock(&core->streams_mtx);
 		return XRT_ERROR_ALLOCATION;
 	}
@@ -1668,8 +1717,21 @@ conv_core_stream_commit_submit(struct conv_core *core,
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	os_mutex_lock(&core->streams_mtx);
-	struct conv_stream *st = find_locked(core, stream_id);
+	// Dead streams included: one destroyed while the producer wrote is kept
+	// alive by that write (pinned), and only this call or an abort ends it.
+	struct conv_stream *st = core->streams;
+	while (st != NULL && st->id != stream_id) {
+		st = st->next;
+	}
 	if (st == NULL || st->mb.in_state[slot] != U_LIFT_IN_WRITING) {
+		os_mutex_unlock(&core->streams_mtx);
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	if (st->dead) {
+		// Destroyed while the producer wrote: drop the frame and give the
+		// slot back, so the lane can reap the stream.
+		u_lift_mailbox_abort_submit(&st->mb, slot);
+		signal_lane_locked(core, st->bind.provider);
 		os_mutex_unlock(&core->streams_mtx);
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
@@ -1713,6 +1775,8 @@ conv_core_stream_abort_submit(struct conv_core *core, uint64_t stream_id, int32_
 		if (st->id == stream_id && slot >= 0 && slot < U_LIFT_INPUT_SLOTS &&
 		    st->mb.in_state[slot] == U_LIFT_IN_WRITING) {
 			u_lift_mailbox_abort_submit(&st->mb, slot);
+			// A reap or rebind may have been waiting for this write.
+			signal_lane_locked(core, st->bind.provider);
 			break;
 		}
 	}
