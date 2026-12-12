@@ -1805,25 +1805,17 @@ dxr_terms_accepted(const struct dxr_env *env,
 }
 
 const char *
-dxr_accepter_pick(const struct dxr_session_user *own,
-                  const struct dxr_session_user *console,
-                  char *out,
-                  size_t cap,
-                  uint32_t *session)
+dxr_accepter_pick(const struct dxr_session_user *own, char *out, size_t cap, uint32_t *session)
 {
-	const struct dxr_session_user *const cand[2] = {own, console};
-	static const char *const words[2] = {"session", "console"};
-	for (int i = 0; i < 2; i++) {
-		const struct dxr_session_user *u = cand[i];
-		// 0: the services session; 0xFFFFFFFF: no session (nobody at the console).
-		if (u != NULL && u->known && u->session != 0 && u->session != 0xFFFFFFFFu && u->user[0] != '\0' &&
-		    u->user[0] != '\\') {
-			copy(out, cap, u->user);
-			if (session != NULL) {
-				*session = u->session;
-			}
-			return words[i];
+	const struct dxr_session_user *u = own;
+	// 0: the services session; 0xFFFFFFFF: no session.
+	if (u != NULL && u->known && u->session != 0 && u->session != 0xFFFFFFFFu && u->user[0] != '\0' &&
+	    u->user[0] != '\\') {
+		copy(out, cap, u->user);
+		if (session != NULL) {
+			*session = u->session;
 		}
+		return "session";
 	}
 	if (cap > 0) {
 		out[0] = '\0';
@@ -1831,7 +1823,7 @@ dxr_accepter_pick(const struct dxr_session_user *own,
 	if (session != NULL) {
 		*session = 0;
 	}
-	return "none";
+	return "flag";
 }
 
 bool
@@ -2297,16 +2289,19 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		    met && asset != NULL &&
 		    dxr_external_replaceable(r, asset, b->env, inst, sizeof(inst), rwhy, sizeof(rwhy));
 		const bool keep = replaceable && dxr_keep_existing_prereqs(b->env);
-		// Any `terms_url` at all makes the licence gate apply (fail closed): one
-		// that is not https, or that has no hash of its text, is not a licence
-		// anyone can accept, so the prerequisite is not installable.
+		// The licence gate applies to every prerequisite this platform could
+		// install (fail closed): one with no `terms_url`, one that is not https,
+		// or one with no hash of its text names no licence anyone can accept,
+		// so it is not installable. Third-party software is never installed
+		// without its licence being accepted.
 		const cJSON *terms_j = cJSON_GetObjectItemCaseSensitive(r, "terms_url");
 		const bool names_terms = asset != NULL && terms_j != NULL && !cJSON_IsNull(terms_j);
 		const char *terms = jstr(r, "terms_url");
 		const bool has_terms = names_terms && terms != NULL && strncmp(terms, "https://", 8) == 0;
 		const char *terms_sha = jstr(r, "terms_sha256");
-		const char *terms_bad = !names_terms ? NULL
-		                        : !has_terms ? "the catalog names its licence at an address that is not https"
+		const char *terms_bad = asset == NULL  ? NULL
+		                        : !names_terms ? "the catalog names no licence for it"
+		                        : !has_terms   ? "the catalog names its licence at an address that is not https"
 		                        : !is_hex64(terms_sha)
 		                            ? "the catalog names its licence but not the hash of its text"
 		                            : NULL;
@@ -2577,7 +2572,9 @@ build_plan(const struct dxr_catalog *c,
 			// Not needed (detected hardware), and a prerequisite's licence is not
 			// accepted: the item is left out with it, and the rest goes on.
 			s.state = DXR_ST_NOT_FETCHABLE;
+			s.left_for_acceptance = true;
 			append_reason(&s, "a prerequisite's licence is not accepted");
+			p->skipped_for_acceptance++; // the caller is told: plan JSON `left_out_for_acceptance`
 		}
 		push_step(b, &s);
 	}
@@ -2664,6 +2661,7 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 			s->state = DXR_ST_NOT_FETCHABLE;
 			s->needed = false;
 			s->is_target = true;
+			s->left_for_acceptance = true;
 			s->reason[0] = '\0';
 			for (int i = 0; i < one.n_prereqs; i++) {
 				if (one.prereqs[i].needs_acceptance) {
@@ -2711,7 +2709,7 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 	for (int i = 0; i < n_pending && p->n_prereqs < DXR_MAX_PREREQS; i++) {
 		p->prereqs[p->n_prereqs++] = pending[i];
 	}
-	p->skipped_for_acceptance = n_for_acceptance;
+	p->skipped_for_acceptance += n_for_acceptance;
 	cache_and_totals(env, p);
 }
 
@@ -2760,6 +2758,16 @@ dxr_plan_json(const struct dxr_plan *p)
 	cJSON_AddNumberToObject(o, "total_size", p->total_size);
 	cJSON_AddNumberToObject(o, "total_download", p->total_download);
 	cJSON_AddBoolToObject(o, "needs_acceptance", p->needs_acceptance > 0 || p->skipped_for_acceptance > 0);
+	// The items left out of this plan, not needed by the caller but detected or
+	// recommended, because a prerequisite's licence is not accepted: the plan
+	// still succeeds without them (exit 0 from `ensure-for`), so a caller that
+	// wants to offer them reads this list (dxr-get.md § Third-party licence acceptance).
+	cJSON *left = cJSON_AddArrayToObject(o, "left_out_for_acceptance");
+	for (int i = 0; i < p->n; i++) {
+		if (p->steps[i].left_for_acceptance && p->steps[i].id[0] != '\0') {
+			cJSON_AddItemToArray(left, cJSON_CreateString(p->steps[i].id));
+		}
+	}
 	/*
 	 * One FLAT object per action, `component` first: deployed installers scan
 	 * this with a string search from `"component":"` to the first `}` and
@@ -3211,7 +3219,10 @@ dxr_install_result_word(enum dxr_install_verdict v, int code)
 	case DXR_INSTALL_NEEDS_ACCEPTANCE: return "needs_acceptance";
 	case DXR_INSTALL_NEEDS_ADMIN: return "needs_elevation";
 	case DXR_INSTALL_NOT_FETCHABLE: return "not_fetchable";
-	default: return code == DXR_GET_OK ? "installed" : "failed";
+	default:
+		return code == DXR_GET_OK                   ? "installed"
+		       : code == DXR_GET_TERMS_NOT_RECORDED ? "installed_unrecorded"
+		                                            : "failed";
 	}
 }
 

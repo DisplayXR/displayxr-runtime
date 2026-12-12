@@ -24,8 +24,12 @@ nothing else.
         AND names a licence (`terms_url` = URL, `terms_sha256` = the hash of
         FILE, a copy of what URL serves). For the licence-acceptance checks:
         refused with 44 until `--accept-license "Fixture licensed
-        prerequisite=<sha>"`, recorded under ...\Catalog\AcceptedTerms
+        prerequisite=<sha>"`, recorded under ...\\Catalog\\AcceptedTerms
         after it installs, asked for again when FILE (and URL) change.
+        The same text is also the licence of `fixture.multi-asset`'s
+        prerequisite ("Fixture prerequisite with an installer"), which is
+        accepted on its own. Without --terms-*, that prerequisite is
+        detection only: an installable prerequisite always names a licence.
         Use a fixture text, never a real licence.
 
     make_test_catalog.py build --no-sign --v1 FILE --out DIR
@@ -156,6 +160,18 @@ def build_fixture(v1, terms=None):
 
     # The browser's installer stands in for "an installer": the fixture items
     # are judged by `plan`, `list` and `fetch`. Installing one installs the browser.
+    # Every installable prerequisite names its licence (validate_v2, dxr-get.md): with no
+    # fixture text, this one is detection only.
+    multi_prereq = external("Fixture prerequisite with an installer",
+                            [{"kind": "registry_sz_min",
+                              "key": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaSR", "value": "Version",
+                              "min": "0.0.1"}],
+                            asset=None if terms is None else
+                            {k: copy.deepcopy(v) for k, v in leia_asset.items()
+                             if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")})
+    if terms is not None:
+        multi_prereq.update({"terms_url": terms["url"], "terms_sha256": terms["sha256"],
+                             "terms_size": terms["size"]})
     extra = [
         item("fixture.detectors-met", "Fixture: every external detector, met",
              "Four external prerequisites, one per detector, all present on any Windows machine.", browser_asset,
@@ -188,14 +204,11 @@ def build_fixture(v1, terms=None):
                 "requires": [{"kind": "runtime", "version": ">=" + rt_version}]}),
         item("fixture.multi-asset", "Fixture: an item with a prerequisite installer",
              "Two downloads: its own asset and an external prerequisite that carries an installer "
-             "(the Leia plug-in's), run first when that plug-in is absent.", browser_asset,
+             "(the Leia plug-in's), run first when that plug-in is absent and its fixture licence is accepted "
+             "(detection only in a catalog built without --terms-url).", browser_asset,
              requires=[
                  {"kind": "runtime", "version": ">=" + rt_version},
-                 external("Fixture prerequisite with an installer",
-                          [{"kind": "registry_sz_min",
-                            "key": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaSR", "value": "Version", "min": "0.0.1"}],
-                          asset={k: copy.deepcopy(v) for k, v in leia_asset.items()
-                                 if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")}),
+                 multi_prereq,
              ]),
         item("fixture.wrong-signer", "Fixture: asset signed by another signer",
              "Declares a signer its publisher IS delegated, but the file is signed by someone else: "

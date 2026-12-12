@@ -1632,49 +1632,65 @@ def resolve_manifest_asset(name, src, verifier, download_dir):
     # licence acceptance). A licence that cannot be named exactly is never guessed: the
     # build is then not listed at all (declared and detected only), because an installable
     # prerequisite with no licence to accept would install with no acceptance.
-    terms = terms_from_manifest(man.get("eula"))
+    terms = terms_from_manifest(name, man.get("eula"), download_dir)
     if terms is None:
-        warn(f"{name}: manifest names no https licence with its sha256 and size (`eula`); "
+        warn(f"{name}: manifest names no https licence whose text matches its sha256 and size (`eula`); "
              "declared only (never installed without its licence)")
         return None
     out.update(terms)
     return out
 
 
-def terms_from_manifest(eula):
+def fetch_terms(name, url, want_sha, want_size, download_dir, tag):
+    """Download a licence text and hash it here, at generation. Every client checks the text
+    it shows against `terms_sha256` and refuses on a mismatch (dxr-get exit 21), so a stale or
+    wrong hash published in the catalog would make the prerequisite uninstallable everywhere:
+    it is caught here instead. @p want_sha / @p want_size are the publisher's claims (None =
+    no claim). Returns {terms_url, terms_sha256, terms_size}, or None (logged)."""
+    dest = os.path.join(download_dir, f"terms-{tag}")
+    try:
+        got_size, got_sha = download(url, dest)
+    except (urllib.error.URLError, OSError) as e:
+        warn(f"{name}: licence {url} could not be downloaded ({e})")
+        return None
+    if got_size <= 0:
+        warn(f"{name}: licence {url} is empty")
+        return None
+    if want_size is not None and got_size != want_size:
+        warn(f"{name}: licence {url} is {got_size} bytes, its publisher says {want_size}")
+        return None
+    if want_sha is not None and got_sha != want_sha:
+        warn(f"{name}: licence {url} hashes to {got_sha}, its publisher says {want_sha}")
+        return None
+    return {"terms_url": url, "terms_sha256": got_sha, "terms_size": got_size}
+
+
+def terms_from_manifest(name, eula, download_dir):
     """The manifest's `eula` {path, sha256, size, url} -> {terms_url, terms_sha256, terms_size},
-    or None when any part is missing or malformed."""
+    the text downloaded and checked against both; None when any part is missing, malformed
+    or does not match the text."""
     if not isinstance(eula, dict):
         return None
     url, sha, size = eula.get("url"), str(eula.get("sha256", "")).lower(), eula.get("size")
     if not (isinstance(url, str) and url.startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", sha)
             and isinstance(size, int) and not isinstance(size, bool) and size > 0):
         return None
-    return {"terms_url": url, "terms_sha256": sha, "terms_size": size}
+    return fetch_terms(name, url, sha, size, download_dir, f"manifest-{sha}")
 
 
 def terms_from_release_asset(name, asset, download_dir):
     """A licence published as a release asset -> {terms_url, terms_sha256, terms_size}. The
-    hash is the release's own digest when GitHub gives one, else the text is downloaded and
-    hashed here. None when it cannot be established."""
+    text is always downloaded and hashed here; when GitHub gives the asset a digest, the two
+    must agree. None when it cannot be established."""
     url = str(asset.get("browser_download_url", ""))
     if not url.startswith("https://"):
         return None
     digest = str(asset.get("digest") or "")
+    want_sha = digest[7:] if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]) else None
     size = asset.get("size")
-    if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]) \
-            and isinstance(size, int) and size > 0:
-        return {"terms_url": url, "terms_sha256": digest[7:], "terms_size": size}
-    dest = os.path.join(download_dir, f"terms-{asset.get('id', 'x')}-{os.path.basename(asset.get('name', 'EULA'))}")
-    try:
-        got_size, sha = download(url, dest)
-    except (urllib.error.URLError, OSError) as e:
-        warn(f"{name}: licence {url} could not be downloaded ({e})")
-        return None
-    if isinstance(size, int) and size != got_size:
-        warn(f"{name}: licence {url} is {got_size} bytes, its release says {size}")
-        return None
-    return {"terms_url": url, "terms_sha256": sha, "terms_size": got_size}
+    want_size = size if isinstance(size, int) and not isinstance(size, bool) else None
+    tag = f"{asset.get('id', 'x')}-{os.path.basename(str(asset.get('name', 'EULA')))}"
+    return fetch_terms(name, url, want_sha, want_size, download_dir, tag)
 
 
 def resolve_external_assets(verifier, download_dir):
@@ -1746,6 +1762,12 @@ def resolve_external_assets(verifier, download_dir):
                 continue
             info(f"{name}: {asset['name']} {size} bytes sha256={sha} signer={signer!r}")
             terms = None
+            if not src.get("terms_re"):
+                # Every installable prerequisite names its licence: it is installed silently,
+                # so a DisplayXR front end is where it is accepted (dxr-get.md).
+                warn(f"{name}: source names no licence (`terms_re`); declared only "
+                     "(never installed without its licence)")
+                continue
             if src.get("terms_re"):
                 # Its licence, on the same release. A source that names one and does not
                 # publish it (or whose text cannot be hashed) is not listed: a prerequisite
@@ -2067,6 +2089,10 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
             ext.pop("asset_source", None)  # generator-only
             gate = ext.pop("replace_from_asset", "always")  # generator-only, see LeiaSR below
             win = (external_assets or {}).get(ext["name"])
+            if win and not win.get("terms_url"):
+                # Never listed installable without its licence (validate_v2 refuses it too).
+                warn(f"{ext.get('name')}: resolved with no licence; declared only")
+                win = None
             if win:
                 ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
                 if win.get("terms_url"):
@@ -2390,6 +2416,11 @@ def validate_v2(cat, forbidden_sha256=None):
                         problems.append(f"{where} requires {req.get('name')!r}: terms_size is not a positive integer")
                 elif "terms_sha256" in req or "terms_size" in req:
                     problems.append(f"{where} requires {req.get('name')!r}: terms_sha256/terms_size without terms_url")
+                if req.get("asset") and "terms_url" not in req:
+                    # Installed silently by its own installer: a DisplayXR front end is where its
+                    # licence is accepted, so an installable prerequisite must name one.
+                    problems.append(f"{where} requires {req.get('name')!r}: an installable prerequisite "
+                                    "(with an asset) needs terms_url and terms_sha256")
                 for platform, ext in (req.get("asset") or {}).items():
                     sha = str((ext or {}).get("sha256", "")).lower()
                     if sha in forbidden:

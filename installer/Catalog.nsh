@@ -92,22 +92,34 @@
 ; the same hash (HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>: Sha256,
 ; Url, TextPath, AcceptedAt, AcceptedBy, AcceptedBySource, SessionId,
 ; ProcessUser, ClaimedBy, FrontEnd, ForItem, Version, written by dxr-get; who
-; accepted is the interactive session's user, which dxr-get finds itself, so a
-; silent run as SYSTEM records the console user or none, never SYSTEM as them).
+; accepted is the interactive session's user, which dxr-get finds itself; a
+; silent run as SYSTEM in session 0 records AcceptedBySource=flag and the
+; account it runs as, never a console user who did nothing).
 ; Without it dxr-get refuses the item with exit 44 before it downloads or runs
 ; anything; revised terms (a new hash) are refused until accepted again.
-;   Interactive: after the components page, a "Third-party licences" page
-;   lists each licence a TICKED item still needs (catalog_plan.ps1's
-;   [licenceN] sections): the prerequisite's name, a link to its licence and an
-;   UNCHECKED "I agree to the <name> licence" box. Install is never blocked:
+;   Interactive: after the components page, one "Licence: <name>" page for
+;   each licence a TICKED item still needs (catalog_plan.ps1's [licenceN]
+;   sections), the design of the bundle installer's licence page: the WHOLE
+;   licence text in a read-only, scrolling, Unicode edit control, and an
+;   UNCHECKED "I agree to the <name> licence" box, enabled only once that text
+;   is in view. The text comes only from `dxr-get terms <name> --json`, which
+;   checks it against the catalog's hash; catalog-terms.ps1 (the same script
+;   as the bundle's) checks hash, strict decoding and control characters
+;   again and writes it to $PLUGINSDIR\licenceN.txt. A text that cannot be
+;   fetched, verified or shown leaves its box disabled, with the reason in
+;   place of the text (fail closed). Install is never blocked:
 ;   only ticked boxes are passed on (with --front-end installer), so an item
 ;   whose licence was left unticked is refused by dxr-get (44) and reported on
 ;   the finish page and in catalog-skipped.txt as "licence not accepted"; every
-;   other item installs. No such licence: the page is skipped. At most
-;   DXR_CAT_LIC_SLOTS licences are shown; one beyond that is never accepted.
+;   other item installs. No such licence: no page. At most
+;   DXR_CAT_LIC_SLOTS licence pages; a licence beyond that is never accepted.
 ;   Unattended: only /ACCEPT_LICENSES accepts. Without it an item that needs
 ;   acceptance is refused (44) and reported; /COMPONENTS=default installs the
 ;   rest of the set and reports the refused part. Never installed silently.
+;   A malformed /ACCEPT_LICENSES entry is dropped (so not accepted) and, since
+;   .onInit has no log, logged when the install step runs and reported in
+;   catalog-skipped.txt. dxr-get exit 45 (installed, but the acceptance could
+;   not be recorded) is reported the same way.
 ;
 ; So an unattended install with no switch does exactly what it did before this
 ; file existed, which also means a runtime installer that dxr-get itself runs
@@ -154,6 +166,7 @@
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 !include "nsDialogs.nsh"
+
 
 ; Slots in the component list. More listed items than slots: the ticked ones
 ; are kept and the page says how many are not shown. 16 since the five demo
@@ -234,13 +247,13 @@ Var DxrCatSkipped      ; "name: reason" lines of what was not installed
 Var DxrCatExe          ; the dxr-get.exe the install step runs
 Var DxrCatAccept       ; ' --accept-license "<name>=<sha>"' for each accepted licence
 Var DxrCatLicMiss      ; 1 once an item was refused for a licence not accepted (exit 44)
-Var DxrCatLicDlg
-Var DxrCatU           ; "u": dialog units after a variable ("$R4$DxrCatU")
-Var DxrCatLicChk1
-Var DxrCatLicChk2
-Var DxrCatLicChk3
-Var DxrCatLicChk4
-Var DxrCatLicIdx1      ; the [licenceN] each box stands for
+Var DxrCatAcceptNote   ; /ACCEPT_LICENSES entries dropped in .onInit (no log there): printed at install time
+Var DxrCatLicChk       ; the licence page's "I agree" box
+Var DxrCatLicAgreed1   ; 1 when licence page N was left ticked
+Var DxrCatLicAgreed2
+Var DxrCatLicAgreed3
+Var DxrCatLicAgreed4
+Var DxrCatLicIdx1      ; the [licenceN] licence page N stands for
 Var DxrCatLicIdx2
 Var DxrCatLicIdx3
 Var DxrCatLicIdx4
@@ -272,11 +285,15 @@ Var DxrCatDesc16
 	!endif
 !macroend
 
-; The third-party licence page: after the components page, before Install.
-; Skipped (its pre function aborts) when no ticked item needs a licence.
+; The third-party licence pages: after the components page, before Install,
+; one per licence a ticked item needs. Each is skipped (its pre function
+; aborts) when there is no such licence for it.
 !macro DXR_CATALOG_LICENCE_PAGE
 	!ifdef DXR_CATALOG_UI
-		Page custom DxrCatLicencePre DxrCatLicenceLeave
+		Page custom DxrCatLicPre1 DxrCatLicLeave1
+		Page custom DxrCatLicPre2 DxrCatLicLeave2
+		Page custom DxrCatLicPre3 DxrCatLicLeave3
+		Page custom DxrCatLicPre4 DxrCatLicLeave4
 	!endif
 !macroend
 
@@ -357,6 +374,36 @@ Var DxrCatDesc16
 !macroend
 
 ;--------------------------------
+; One licence page's pre and leave functions (inserted in DXR_CATALOG_FUNCTIONS).
+!macro DXR_CAT_LIC_PAGE_FUNCS N
+Function DxrCatLicPre${N}
+	!if ${N} == 1
+		Call DxrCatLicenceChoose
+	!endif
+	StrCpy $DxrCatLicAgreed${N} 0
+	Call DxrCatLicenceCompose
+	StrCpy $R1 $DxrCatLicIdx${N}
+	${If} $R1 == ""
+		Abort
+	${EndIf}
+	Call DxrCatLicencePage
+FunctionEnd
+
+Function DxrCatLicLeave${N}
+	StrCpy $R1 $DxrCatLicIdx${N}
+	${NSD_GetState} $DxrCatLicChk $0
+	ReadINIStr $1 "$DxrCatIni" "licence$R1" "shown"
+	ClearErrors
+	${If} $0 == ${BST_CHECKED}
+	${AndIf} $1 == "ok"
+		StrCpy $DxrCatLicAgreed${N} 1
+	${Else}
+		StrCpy $DxrCatLicAgreed${N} 0
+	${EndIf}
+	Call DxrCatLicenceCompose
+FunctionEnd
+!macroend
+
 ; Functions. Inserted after the sections, because they name section indices.
 !macro DXR_CATALOG_FUNCTIONS
 
@@ -385,6 +432,7 @@ Function DxrCatInit
 	${EndIf}
 	ClearErrors
 	StrCpy $DxrCatAccept ""
+	StrCpy $DxrCatAcceptNote ""
 	StrCpy $DxrCatLicMiss 0
 	${GetOptions} $R0 "/ACCEPT_LICENSES=" $R1
 	${If} ${Errors}
@@ -502,7 +550,8 @@ Function DxrCatAddAccept
 	StrCpy $DxrCatAccept '$DxrCatAccept --accept-license "$0=$1"'
 	Goto dxr_cat_aa_done
 	dxr_cat_aa_bad:
-	DetailPrint "Catalog: a licence acceptance was malformed and is ignored: $0"
+	; .onInit has no log window yet: kept, and printed when the install step runs.
+	StrCpy $DxrCatAcceptNote "$DxrCatAcceptNote|a licence acceptance was malformed and is ignored: $0"
 	dxr_cat_aa_done:
 	Pop $3
 	Pop $2
@@ -581,7 +630,7 @@ Function DxrCatParseAccept
 		Call DxrCatAddAccept
 		Goto dxr_cat_pa_next
 		dxr_cat_pa_bad:
-		DetailPrint "Catalog: /ACCEPT_LICENSES entry without <name>=<sha256> is ignored: $1"
+		StrCpy $DxrCatAcceptNote "$DxrCatAcceptNote|an /ACCEPT_LICENSES entry without <name>=<sha256> is ignored: $1"
 		Goto dxr_cat_pa_next
 	dxr_cat_pa_done:
 	Pop $4
@@ -640,6 +689,7 @@ Function DxrCatQuery
 	; the copy of dxr-get this installer carries.
 	File "/oname=$PLUGINSDIR\dxr-get.exe" "${BIN_DIR}\dxr-get.exe"
 	File "/oname=$PLUGINSDIR\catalog_plan.ps1" "${__FILEDIR__}\catalog_plan.ps1"
+	File "/oname=$PLUGINSDIR\catalog-terms.ps1" "${__FILEDIR__}\catalog-terms.ps1"
 	StrCpy $DxrCatIni "$PLUGINSDIR\catalog.ini"
 	Delete "$DxrCatIni"
 
@@ -842,32 +892,23 @@ Function DxrCatLicenceWanted
 	Exch $0
 FunctionEnd
 
-Function DxrCatLicenceLinkClick
-	Exch $0
-	Push $1
-	Push $2
-	${NSD_GetText} $0 $1
-	StrCpy $2 $1 8
-	${If} $2 == "https://"
-		ExecShell "open" "$1"
-	${EndIf}
-	Pop $2
-	Pop $1
-	Pop $0
-FunctionEnd
-
-; The third-party licence page. Shows each licence a ticked item still needs,
-; with an UNCHECKED box; skipped when there is none. Scratch: $R0-$R7.
-Function DxrCatLicencePre
-	StrCpy $DxrCatAccept ""   ; the page decides in an interactive run
-	StrCpy $DxrCatU "u"
+; Which licences the ticked items still need, in order, one page each
+; (DxrCatLicIdx1..N = the [licenceN] each page stands for). Run by the first
+; licence page's pre function, so Back to the components page and Next again
+; re-reads the ticks. Every page starts unticked. Scratch: $R0-$R3.
+Function DxrCatLicenceChoose
+	StrCpy $DxrCatAccept ""   ; the pages decide in an interactive run
 	StrCpy $DxrCatLicIdx1 ""
 	StrCpy $DxrCatLicIdx2 ""
 	StrCpy $DxrCatLicIdx3 ""
 	StrCpy $DxrCatLicIdx4 ""
+	StrCpy $DxrCatLicAgreed1 0
+	StrCpy $DxrCatLicAgreed2 0
+	StrCpy $DxrCatLicAgreed3 0
+	StrCpy $DxrCatLicAgreed4 0
 	${If} $DxrCatState != "ok"
 	${OrIf} $DxrCatCount == 0
-		Abort
+		Return
 	${EndIf}
 	ClearErrors
 	ReadINIStr $R0 "$DxrCatIni" "licences" "count"
@@ -875,9 +916,8 @@ Function DxrCatLicencePre
 	${If} $R0 == ""
 		StrCpy $R0 0
 	${EndIf}
-	; Which licences are wanted, in slot order.
 	StrCpy $R1 0 ; licence index
-	StrCpy $R2 0 ; slots used
+	StrCpy $R2 0 ; pages used
 	${DoWhile} $R1 < $R0
 		IntOp $R1 $R1 + 1
 		Push $R1
@@ -894,110 +934,223 @@ Function DxrCatLicencePre
 			${ElseIf} $R2 == 4
 				StrCpy $DxrCatLicIdx4 $R1
 			${Else}
-				DetailPrint "Catalog: more licences than the page shows; licence $R1 is not accepted"
+				DetailPrint "Catalog: more licences than Setup has pages for; licence $R1 is not accepted"
 			${EndIf}
 		${EndIf}
 	${Loop}
-	${If} $R2 == 0
+FunctionEnd
+
+; Get the [licence$R1] text for its page, once per run: catalog-terms.ps1
+; (shared with the bundle installer) runs `dxr-get terms <name> --json` and
+; checks the text again itself (hash, strict decoding, no control
+; characters), then writes it to $PLUGINSDIR\licence<N>.txt. The answer is
+; kept in the INI (shown=ok|error, why=...), so Back and Next reuse it.
+; in: $R1. Scratch: $R3-$R7.
+Function DxrCatLicenceFetch
+	ClearErrors
+	ReadINIStr $R3 "$DxrCatIni" "licence$R1" "shown"
+	ClearErrors
+	${If} $R3 != ""
+		Return
+	${EndIf}
+	ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
+	ReadINIStr $R6 "$DxrCatIni" "licence$R1" "sha256"
+	ClearErrors
+	${If} $R6 == ""
+		WriteINIStr "$DxrCatIni" "licence$R1" "shown" "error"
+		WriteINIStr "$DxrCatIni" "licence$R1" "why" "the catalog names no hash for this licence"
+		Return
+	${EndIf}
+	StrCpy $R7 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\catalog-terms.ps1" -DxrGet "$PLUGINSDIR\dxr-get.exe" -Name "$R5" -Sha256 "$R6" -Out "$PLUGINSDIR\licence$R1.txt"'
+	${If} $DxrCatUrl != ""
+		StrCpy $R7 '$R7 -Catalog "$DxrCatUrl"'
+	${EndIf}
+	nsExec::ExecToStack /TIMEOUT=120000 $R7
+	Pop $R3 ; exit code
+	Pop $R4 ; "ok|<encoding>|<chars>" or "error|<why>"
+	StrCpy $R7 $R4 3
+	${If} $R3 == 0
+	${AndIf} $R7 == "ok|"
+		WriteINIStr "$DxrCatIni" "licence$R1" "shown" "ok"
+	${Else}
+		StrCpy $R7 $R4 6
+		${If} $R7 == "error|"
+			StrCpy $R4 $R4 "" 6
+		${Else}
+			StrCpy $R4 "the licence text could not be checked (exit $R3)"
+		${EndIf}
+		; one line
+		Push $R4
+		Call DxrCatOneLine
+		Pop $R4
+		WriteINIStr "$DxrCatIni" "licence$R1" "shown" "error"
+		WriteINIStr "$DxrCatIni" "licence$R1" "why" "$R4"
+	${EndIf}
+FunctionEnd
+
+; in: a string on the stack. out: the same with CR / LF as spaces, at most 300 characters.
+Function DxrCatOneLine
+	Exch $0
+	Push $1
+	Push $2
+	Push $3
+	StrCpy $1 0
+	StrCpy $3 ""
+	dxr_cat_ol_loop:
+		StrCpy $2 $0 1 $1
+		StrCmp $2 "" dxr_cat_ol_done
+		StrCmp $2 "$\r" dxr_cat_ol_sp
+		StrCmp $2 "$\n" dxr_cat_ol_sp
+		StrCpy $3 "$3$2"
+		Goto dxr_cat_ol_next
+		dxr_cat_ol_sp:
+		StrCpy $3 "$3 "
+		dxr_cat_ol_next:
+		IntOp $1 $1 + 1
+		IntCmp $1 300 dxr_cat_ol_done
+		Goto dxr_cat_ol_loop
+	dxr_cat_ol_done:
+	StrCpy $0 $3
+	Pop $3
+	Pop $2
+	Pop $1
+	Exch $0
+FunctionEnd
+
+; One licence page (the design of the bundle installer's LicencePage): the
+; licence's whole verified text in a read-only, scrolling, Unicode edit
+; control and an UNTICKED "I agree" box, enabled only when that text is in
+; view. A licence is longer than an NSIS string holds, so the text is read
+; from its file into memory and handed to the control with WM_SETTEXT; the
+; control is created with CreateWindowExW, so it is Unicode whatever this
+; build's character set, and it takes the place of a hidden placeholder sized
+; in dialog units, so it scales with the DPI. A text that cannot be fetched,
+; verified or loaded leaves the box disabled with the reason in its place
+; (fail closed). in: $R1 = the [licenceN] index. Scratch: $0-$9, $R3-$R9.
+Function DxrCatLicencePage
+	Call DxrCatLicenceFetch
+	ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
+	ReadINIStr $R6 "$DxrCatIni" "licence$R1" "url"
+	ReadINIStr $R7 "$DxrCatIni" "licence$R1" "items"
+	ReadINIStr $R3 "$DxrCatIni" "licence$R1" "shown"
+	ReadINIStr $R4 "$DxrCatIni" "licence$R1" "why"
+	ClearErrors
+	!insertmacro MUI_HEADER_TEXT "Licence: $R5" "Software from another publisher that the selected components install."
+	nsDialogs::Create 1018
+	Pop $0
+	${If} $0 == error
 		Abort
+	${EndIf}
+	${NSD_CreateLabel} 0 0 100% 26u "The selected components ($R7) need $R5, from another publisher. Setup installs it without showing that publisher's own licence screen, so its licence is shown below. If you do not accept it, the components that need it are not installed; everything else is."
+	Pop $1
+	${NSD_CreateLabel} 0 28u 100% 86u ""
+	Pop $2
+	ShowWindow $2 0
+	; Placeholder rect, in the page's client coordinates.
+	System::Call '*(i, i, i, i) p.r3'
+	System::Call 'user32::GetWindowRect(p r2, p r3)'
+	System::Call 'user32::MapWindowPoints(p 0, p r0, p r3, i 2)'
+	System::Call '*$3(i .r4, i .r5, i .r6, i .r7)'
+	System::Free $3
+	IntOp $6 $6 - $4
+	IntOp $7 $7 - $5
+	System::Call 'kernel32::GetModuleHandleW(p 0) p .r8'
+	; WS_EX_CLIENTEDGE; WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY
+	System::Call 'user32::CreateWindowExW(i 0x200, w "EDIT", w "", i 0x50210844, i r4, i r5, i r6, i r7, p r0, p 0, p r8, p 0) p .r9'
+	SendMessage $2 ${WM_GETFONT} 0 0 $3
+	SendMessage $9 ${WM_SETFONT} $3 1
+	SendMessage $9 0x00C5 0 0   ; EM_LIMITTEXT 0 = no limit
+
+	StrCpy $R9 0
+	${If} $R3 == "ok"
+	${AndIf} $9 != 0
+		StrCpy $1 "$PLUGINSDIR\licence$R1.txt"
+		System::Call 'kernel32::CreateFileW(w r1, i 0x80000000, i 1, p 0, i 3, i 0, p 0) p .r3'
+		${If} $3 != -1
+		${AndIf} $3 != 0
+			System::Call 'kernel32::GetFileSize(p r3, p 0) i .r4'
+			${If} $4 > 1
+			${AndIf} $4 < 16777216
+				IntOp $5 $4 + 4
+				System::Alloc $5   ; zero-filled: the text ends in a NUL
+				Pop $6
+				System::Call 'kernel32::ReadFile(p r3, p r6, i r4, *i .r7, p 0) i .r8'
+				${If} $8 != 0
+				${AndIf} $7 == $4
+					System::Call 'user32::SendMessageW(p r9, i 0x000C, p 0, p r6) i .r8'
+					${If} $8 != 0
+						StrCpy $R9 1
+					${EndIf}
+				${EndIf}
+				System::Free $6
+			${EndIf}
+			System::Call 'kernel32::CloseHandle(p r3)'
+		${EndIf}
+		${If} $R9 != 1
+			StrCpy $R3 "error"
+			StrCpy $R4 "the verified text could not be loaded into this page"
+			WriteINIStr "$DxrCatIni" "licence$R1" "shown" "error"
+			WriteINIStr "$DxrCatIni" "licence$R1" "why" "$R4"
+		${EndIf}
+	${EndIf}
+	${If} $R3 != "ok"
+		StrCpy $1 "This licence cannot be shown here exactly as published ($R4), so it cannot be accepted here, and the components that need $R5 are not installed. Everything else installs as usual. It can be accepted later in the DisplayXR Dashboard or with displayxr-cli catalog install."
+		System::Call 'user32::SetWindowTextW(p r9, w r1)'
 	${EndIf}
 
-	!insertmacro MUI_HEADER_TEXT "Third-party licences" "Software from other publishers that the selected components install."
-	nsDialogs::Create 1018
-	Pop $DxrCatLicDlg
-	${If} $DxrCatLicDlg == error
-		Abort
+	${NSD_CreateCheckbox} 0 116u 100% 11u "I agree to the $R5 licence"
+	Pop $DxrCatLicChk
+	${NSD_Uncheck} $DxrCatLicChk
+	${If} $R3 != "ok"
+		EnableWindow $DxrCatLicChk 0
 	${EndIf}
-	${NSD_CreateLabel} 0 0 100% 36u "The selected components need the software below, from another publisher. Setup installs it without showing that publisher's own licence screen, so its licence is presented here. Read it, and tick the box to accept it. A component whose licence you do not accept is not installed; everything else is."
-	Pop $R7
-	StrCpy $R4 40 ; y, dialog units
-	StrCpy $R2 0
-	${DoWhile} $R2 < ${DXR_CAT_LIC_SLOTS}
-		IntOp $R2 $R2 + 1
-		${If} $R2 == 1
-			StrCpy $R1 $DxrCatLicIdx1
-		${ElseIf} $R2 == 2
-			StrCpy $R1 $DxrCatLicIdx2
-		${ElseIf} $R2 == 3
-			StrCpy $R1 $DxrCatLicIdx3
-		${Else}
-			StrCpy $R1 $DxrCatLicIdx4
-		${EndIf}
-		${If} $R1 == ""
-			${Continue}
-		${EndIf}
-		ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
-		ReadINIStr $R6 "$DxrCatIni" "licence$R1" "url"
-		ReadINIStr $R3 "$DxrCatIni" "licence$R1" "sha256"
-		ReadINIStr $R7 "$DxrCatIni" "licence$R1" "items"
-		ClearErrors
-		${NSD_CreateLabel} 0 $R4$DxrCatU 100% 10u "$R5 (needed by: $R7)"
-		Pop $R0
-		IntOp $R4 $R4 + 11
-		${If} $R6 != ""
-			${NSD_CreateLink} 8u $R4$DxrCatU 92% 10u "$R6"
-			Pop $R0
-			${NSD_OnClick} $R0 DxrCatLicenceLinkClick
-		${Else}
-			${NSD_CreateLabel} 8u $R4$DxrCatU 92% 10u "(the catalog gives no link to this licence)"
-			Pop $R0
-		${EndIf}
-		IntOp $R4 $R4 + 12
-		${NSD_CreateCheckbox} 8u $R4$DxrCatU 92% 12u "I agree to the $R5 licence"
-		Pop $R0
-		; UNCHECKED, always. A licence the catalog gives no hash for cannot be
-		; accepted: dxr-get could not tell which text was agreed to.
-		${NSD_Uncheck} $R0
-		${If} $R3 == ""
-			EnableWindow $R0 0
-		${EndIf}
-		${If} $R2 == 1
-			StrCpy $DxrCatLicChk1 $R0
-		${ElseIf} $R2 == 2
-			StrCpy $DxrCatLicChk2 $R0
-		${ElseIf} $R2 == 3
-			StrCpy $DxrCatLicChk3 $R0
-		${Else}
-			StrCpy $DxrCatLicChk4 $R0
-		${EndIf}
-		IntOp $R4 $R4 + 18
-	${Loop}
+	${If} $R6 != ""
+		${NSD_CreateLabel} 0 129u 100% 10u "Published at $R6"
+		Pop $1
+	${EndIf}
 	nsDialogs::Show
 FunctionEnd
 
-; Leaving the page: what was ticked becomes --accept-license arguments.
-Function DxrCatLicenceLeave
+; What every page left ticked becomes --accept-license arguments, with the
+; hash of the text that page showed. Scratch: $R0-$R6.
+Function DxrCatLicenceCompose
 	StrCpy $DxrCatAccept ""
 	StrCpy $R2 0
 	${DoWhile} $R2 < ${DXR_CAT_LIC_SLOTS}
 		IntOp $R2 $R2 + 1
 		${If} $R2 == 1
 			StrCpy $R1 $DxrCatLicIdx1
-			StrCpy $R0 $DxrCatLicChk1
+			StrCpy $R0 $DxrCatLicAgreed1
 		${ElseIf} $R2 == 2
 			StrCpy $R1 $DxrCatLicIdx2
-			StrCpy $R0 $DxrCatLicChk2
+			StrCpy $R0 $DxrCatLicAgreed2
 		${ElseIf} $R2 == 3
 			StrCpy $R1 $DxrCatLicIdx3
-			StrCpy $R0 $DxrCatLicChk3
+			StrCpy $R0 $DxrCatLicAgreed3
 		${Else}
 			StrCpy $R1 $DxrCatLicIdx4
-			StrCpy $R0 $DxrCatLicChk4
+			StrCpy $R0 $DxrCatLicAgreed4
 		${EndIf}
 		${If} $R1 == ""
+		${OrIf} $R0 != 1
 			${Continue}
 		${EndIf}
-		${NSD_GetState} $R0 $R3
-		${If} $R3 == ${BST_CHECKED}
-			ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
-			ReadINIStr $R6 "$DxrCatIni" "licence$R1" "sha256"
-			ClearErrors
-			Push $R5
-			Push $R6
-			Call DxrCatAddAccept
-		${EndIf}
+		ReadINIStr $R5 "$DxrCatIni" "licence$R1" "name"
+		ReadINIStr $R6 "$DxrCatIni" "licence$R1" "sha256"
+		ClearErrors
+		Push $R5
+		Push $R6
+		Call DxrCatAddAccept
 	${Loop}
 FunctionEnd
+
+; The licence pages, one per licence a ticked item needs (at most
+; DXR_CAT_LIC_SLOTS; the rest are never accepted). A page with nothing to show
+; is skipped. The box starts unticked every time its page is shown.
+!insertmacro DXR_CAT_LIC_PAGE_FUNCS 1
+!insertmacro DXR_CAT_LIC_PAGE_FUNCS 2
+!insertmacro DXR_CAT_LIC_PAGE_FUNCS 3
+!insertmacro DXR_CAT_LIC_PAGE_FUNCS 4
 
 ; Install one item through dxr-get. in: $R8 = id, $R9 = name shown to the user.
 ; Never aborts: a failure is added to $DxrCatSkipped. Scratch: $R1-$R4.
@@ -1059,6 +1212,11 @@ Function DxrCatInstallOne
 	${ElseIf} $R3 == 44
 		StrCpy $R4 "licence not accepted: it installs third-party software whose licence was not accepted"
 		StrCpy $DxrCatLicMiss 1
+	${ElseIf} $R3 == 45
+		; Installed. Only the record of the acceptance is missing: said, never silent.
+		DetailPrint "Catalog: $R9 - installed, but the record of the licence acceptance could not be written (dxr-get exit 45); it will be asked for again."
+		StrCpy $DxrCatSkipped "$DxrCatSkipped$R9: installed, but the licence acceptance was not recorded (dxr-get exit 45)$\r$\n"
+		Return
 	${ElseIf} $R3 == 50
 		StrCpy $R4 "dxr-get was not running elevated"
 	${EndIf}
@@ -1118,6 +1276,8 @@ Function DxrCatInstallDefault
 		StrCpy $R4 "a download failed verification and was discarded"
 	${ElseIf} $R3 == 30
 		StrCpy $R4 "a component's installer reported an error"
+	${ElseIf} $R3 == 45
+		StrCpy $R4 "installed, but the record of a licence acceptance could not be written; it will be asked for again"
 	${ElseIf} $R3 == 44
 		; The rest of the set was installed; these were not.
 		StrCpy $R4 "some items were skipped: licence not accepted (they install third-party software whose licence must be accepted first); the rest was installed"
@@ -1137,6 +1297,14 @@ Function DxrCatInstallChosen
 	; This run's outcome only: a file left by an earlier run would be read as
 	; this one's. Written again below when something is skipped.
 	Delete "$INSTDIR\catalog-skipped.txt"
+	; /ACCEPT_LICENSES entries dropped in .onInit, where nothing is shown:
+	; logged here, in the details and in install-steps.log, and reported.
+	${If} $DxrCatAcceptNote != ""
+		DetailPrint "Catalog: /ACCEPT_LICENSES: $DxrCatAcceptNote"
+		Push "catalog: /ACCEPT_LICENSES: $DxrCatAcceptNote"
+		Call DxrStepLog
+		StrCpy $DxrCatSkipped "$DxrCatSkipped/ACCEPT_LICENSES: $DxrCatAcceptNote$\r$\n"
+	${EndIf}
 	${If} $DxrCatShown != 1
 		; No page was shown: a silent install. Without /COMPONENTS= this is a
 		; no-op, and so is exactly `none`: nothing can be chosen, so nothing is

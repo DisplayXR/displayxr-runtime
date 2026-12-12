@@ -99,12 +99,22 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.items["runtime"]["abi"]["display_processor"], {"min": 5, "max": 5})
 
     def test_multi_asset_item_has_a_signed_prerequisite_installer(self):
+        # Without a fixture licence text its prerequisite is detection only: an installable
+        # prerequisite always names a licence.
         ext = [q for q in self.items["fixture.multi-asset"]["requires"] if q["kind"] == "external"]
+        self.assertEqual(len(ext), 1)
+        self.assertNotIn("asset", ext[0])
+        self.assertNotIn("terms_url", ext[0])
+        terms = {"url": "https://example.invalid/fixture/licence.txt", "sha256": "3c" * 32, "size": 42}
+        cat = make_test_catalog.build_fixture(v1(), terms)
+        items = {i["id"]: i for i in cat["items"]}
+        ext = [q for q in items["fixture.multi-asset"]["requires"] if q["kind"] == "external"]
         self.assertEqual(len(ext), 1)
         asset = ext[0]["asset"]["windows-x64"]
         self.assertEqual(asset["signature"], {"kind": "authenticode", "signer": "Leia, Inc."})
         self.assertNotIn("installed", asset)
-        self.assertNotEqual(asset["sha256"], self.items["fixture.multi-asset"]["assets"]["windows-x64"]["sha256"])
+        self.assertNotEqual(asset["sha256"], items["fixture.multi-asset"]["assets"]["windows-x64"]["sha256"])
+        self.assertEqual((ext[0]["terms_url"], ext[0]["terms_sha256"]), (terms["url"], terms["sha256"]))
 
     def test_signer_cases(self):
         signers = [s["subject_cn"] for s in self.cat["publishers"]["fixture-other"]["signers"]["windows-x64"]]

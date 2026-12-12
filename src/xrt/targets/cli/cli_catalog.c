@@ -55,6 +55,9 @@ cli_catalog_exit_message(int code)
 	case 42: return "not installed through the catalog: there is no install receipt for it";
 	case 43: return "cannot be uninstalled here: no uninstall command was recorded, or other items require it";
 	case 44: return "a prerequisite's licence must be accepted first; nothing was installed";
+	case 45:
+		return "installed, but the evidence of the licence acceptance could not be recorded; it will be "
+		       "asked for again";
 	case 50: return "needs an elevated process";
 	case CLI_CATALOG_EXIT_NO_ENGINE: return "the install engine (dxr-get) is not available";
 	case CLI_CATALOG_EXIT_SPAWN: return "dxr-get could not be started";
@@ -236,7 +239,7 @@ cli_catalog_print_usage(FILE *f)
 	    "with pkexec, or run the command as root (sudo). Exit codes are\n"
 	    "dxr-get's: 0 ok, 10 offline, 11 catalog signature, 20 download, 21 verification, 30 installer failed,\n"
 	    "40 not available, 41 not compatible, 42 not installed, 43 cannot uninstall, 44 a licence is not\n"
-	    "accepted, 50 needs elevation;\n"
+	    "accepted, 45 installed but the acceptance was not recorded, 50 needs elevation;\n"
 	    "and this CLI's: 60 no engine, 61 engine did not start, 62 timed out, 63 unexpected engine output,\n"
 	    "64 cannot be done from this CLI (the runtime itself), 65 engine not signed for an elevated start.\n");
 }
