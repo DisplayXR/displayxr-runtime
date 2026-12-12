@@ -953,6 +953,7 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 	 * which is all of them off the forced-IPC path.
 	 */
 	comp_d3d_transparent_presenter_present(c->transparent);
+	comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->xcn->base);
 #endif
 
 	return xret;

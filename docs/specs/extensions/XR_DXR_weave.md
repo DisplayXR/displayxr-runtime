@@ -546,13 +546,13 @@ the refresh rate, so a constant is wrong in both directions at once.
 | | |
 |---|---|
 | what an entry says | "the frame for which you returned `fenceValue` F was presented at time T" — F from an **earlier** submit on this session, never the one carrying the report |
-| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report). A caller holding another clock does not send it |
+| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`. Report the vertical blank at which the frame's flip was latched, never the time `Present` was called. A caller holding another clock does not send it |
 | which frames | only frames the platform actually reported a present time for. A dropped or replaced frame is never reported; no estimates |
 | how many, how often | 0..4 entries per submit, each frame at most once, any order, any lag (the runtime remembers the last 64 submits). A caller may stop and resume at any time |
 | failure | none. An unusable entry (unknown or already-reported `fenceValue`, a time not after the weave start, an interval above 500 ms) is counted and dropped. Only `entryCount` > 4 is `XR_ERROR_VALIDATION_FAILURE` |
 | who predicts | **the runtime.** The caller hands over raw timestamps; it never sends a latency, a filtered value or a guess |
-| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` says the reports are used |
-| platforms | acted on by the **Android** engine. Windows, macOS and desktop Linux validate `entryCount` and ignore the entries |
+| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` on Android, `>= 22` on Windows, says the reports are used |
+| platforms | acted on by the **Android** engine and, from v22, the **Windows** D3D11 service. macOS and desktop Linux validate `entryCount` and ignore the entries |
 
 **What the Android engine does** (`comp_multi_weave_android.c`, pure logic in
 `compositor/util/comp_weave_present_feedback.h`):
@@ -1285,6 +1285,10 @@ it keeps such an overlay off the wire there instead.
 | 20 | No new structure: v10's `XrWeaveSubmitSyncDXR` (acquire `sync_file`, in) and `XrWeaveOutputSyncDXR` (per-frame release `sync_file`, out) are **accepted on Android**, on the AHardwareBuffer submit with no dma-buf descriptor (§5b-sync). A caller that chains the release struct gets the release fence and the submit returns without the service's CPU wait for the weave; a caller that chains neither keeps the synchronous contract. Before v20 the Android runtime refused `XrWeaveSubmitSyncDXR` (`XR_ERROR_VALIDATION_FAILURE`) and wrote -1 into the release struct. |
 
 | 21 | `XrWeaveSubmitPresentFeedbackDXR` (in, per submit): a present-owner reports when earlier woven frames were presented (`fenceValue` + `CLOCK_MONOTONIC` present time, up to 4 per submit), so the runtime measures the weave-to-scanout interval and feeds its display processor's eye prediction instead of a fixed guess (§5b-feedback). Optional, best effort, never fails a submit. Acted on by the Android engine; accepted and ignored elsewhere. |
+
+| 22 | No new structure: v21's `XrWeaveSubmitPresentFeedbackDXR` is **acted on by the Windows D3D11 service** (`comp_d3d11_service_weave_present_feedback`), with present times on the `QueryPerformanceCounter` clock in nanoseconds. Each submit stamps its weave start against the `fenceValue` it returns; from the reports the service predicts the vertical blank each weave will hit (the grid of the reported present times, else the median residual) and hands it to the D3D11 display processor's `set_predicted_scanout` slot before `process_atlas`. Without fresh reports it states the horizon as unknown. Before v22 the Windows weave route gave its display processor no scan-out time at all. Kill switch `DXR_WEAVE_PRESENT_FEEDBACK=0` in the service's environment. |
+
+**v22 needs no gate to send**: a v21 Windows runtime accepts the struct and ignores it.
 
 **v21 needs no gate to send**: an older runtime skips the struct and predicts as before.
 `extensionVersion >= 21` only tells a caller that collecting the present times is worth it.

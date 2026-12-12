@@ -109,6 +109,17 @@ comp_d3d_transparent_presenter_create(void *existing_d3d11_device,
 void
 comp_d3d_transparent_presenter_present(struct comp_d3d_transparent_presenter *p);
 
+struct xrt_compositor;
+
+/*!
+ * Send the service the screen times of the frames this presenter has shown
+ * since the last call (XR_DXR_weave present feedback over the session's IPC
+ * connection). Call after @ref comp_d3d_transparent_presenter_present with the
+ * IPC client compositor. No-op when nothing new was resolved.
+ */
+void
+comp_d3d_transparent_presenter_send_feedback(struct comp_d3d_transparent_presenter *p, struct xrt_compositor *xc);
+
 /*!
  * Tear down the presenter and release every owned resource. Sets `*p` to NULL. Safe when
  * `*p` is already NULL.

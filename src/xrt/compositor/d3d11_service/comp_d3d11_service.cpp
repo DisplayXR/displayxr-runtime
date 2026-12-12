@@ -52,6 +52,7 @@
 // #1580: the ONE per-view camera every layer type is projected through.
 #include "util/comp_layer_view_camera.h"
 #include "util/comp_dp_factory.h"
+#include "util/comp_weave_present_feedback.h" // XR_DXR_weave v21 on the Windows present-owner route
 // Multi-screen M6/M3 on the service path: the in-process segment manager and
 // the shared routing / publish helpers.
 #include "util/comp_segments_route.h"
@@ -119,6 +120,7 @@
 #include <atomic>
 #include <memory>
 #include <cassert>
+#include <cinttypes>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -839,6 +841,13 @@ struct d3d11_client_render_resources
 	wil::com_ptr<ID3D11Fence>            weave_fence;
 	HANDLE                                weave_fence_handle;  //!< NT handle for IPC export
 	uint64_t                              weave_fence_value;   //!< signaled once per submit
+	//! XR_DXR_weave v21: the caller's present feedback, turned into the forward
+	//! horizon of each weave. All under render_mutex.
+	struct comp_weave_pf                  weave_pf;
+	bool                                  weave_pf_seen;       //!< at least one report arrived
+	bool                                  weave_pf_logged;     //!< first accepted report logged
+	uint64_t                              weave_pf_start_ns;   //!< this submit's weave start (monotonic)
+	uint64_t                              weave_pf_stated_ns;  //!< scan-out stated to the DP for it, 0 = none
 	uint32_t                              weave_output_w;
 	uint32_t                              weave_output_h;
 
@@ -15269,6 +15278,32 @@ svc_presenter_weave_lat(struct d3d11_multi_compositor *mc,
 	return nullptr;
 }
 
+//! Forward horizon of the weave about to run for a session whose frames are
+//! presented by the CALLER (the browser's weave submit, an IPC client's own
+//! transparent present): from the present times the caller reported
+//! (comp_d3d11_service_weave_present_feedback), on their vsync grid, else the
+//! median interval, else 0 = unknown. Stores the weave start and the stated
+//! scan-out for the fence value this weave will signal.
+static inline uint64_t
+svc_pf_begin_weave(struct d3d11_service_compositor *c)
+{
+	const uint64_t pf_start_ns = (uint64_t)os_monotonic_get_ns();
+	const uint64_t pf_max_ns = 200ULL * U_TIME_1MS_IN_NS; // same bound as the Android engine
+	uint64_t pf_horizon_ns = 0;
+	if (c->render.weave_pf_seen) {
+		pf_horizon_ns = comp_weave_pf_predict_grid(&c->render.weave_pf, pf_start_ns, pf_start_ns);
+		if (pf_horizon_ns == 0 || pf_horizon_ns > pf_max_ns) {
+			pf_horizon_ns = comp_weave_pf_predict(&c->render.weave_pf, pf_start_ns);
+		}
+		if (pf_horizon_ns > pf_max_ns) {
+			pf_horizon_ns = 0; // a wrong fence/present-time correlation, not a horizon
+		}
+	}
+	c->render.weave_pf_start_ns = pf_start_ns;
+	c->render.weave_pf_stated_ns = pf_horizon_ns != 0 ? pf_start_ns + pf_horizon_ns : 0;
+	return pf_horizon_ns;
+}
+
 //! Resolve the flip that carried @p log's last weave. No-op when the presenter
 //! has no chain of its own. The saturation governor stays SHARED: its inputs
 //! (display period, render-tick interval) are properties of the panel and the
@@ -24209,6 +24244,10 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 			xrt_display_processor_d3d11_set_frame_timing(dp, replay_r,
 			                                             (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
 		}
+		// The client presents this frame itself and reports when each fence
+		// value reached the screen (comp_d3d_transparent_present.cpp), so the
+		// forward horizon comes from those reports; 0 = unknown until they flow.
+		xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c));
 		xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), in_srv, c->pipe_content_w,
 		                                          c->pipe_content_h, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM,
 		                                          target_w, target_h, 0, 0, 0, 0);
@@ -24272,6 +24311,8 @@ pipeline_client_texture_weave(struct d3d11_service_system *sys, struct d3d11_ser
 	// wedged the render thread in #1017, bounded here to this client's own thread.
 	if (wove) {
 		c->render.transparent_output_value++;
+		comp_weave_pf_record_stated(&c->render.weave_pf, c->render.transparent_output_value,
+		                            c->render.weave_pf_start_ns, c->render.weave_pf_stated_ns);
 		sys->context->Signal(c->render.transparent_output_fence.get(), c->render.transparent_output_value);
 	}
 }
@@ -31874,6 +31915,47 @@ comp_d3d11_service_weave_set_overlay_filter_strength(struct xrt_compositor *xc, 
 	c->render.weave_overlay_filter_strength_next = (strength >= 0.0f && strength <= 1.0f) ? strength : -1.0f;
 }
 
+void
+comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy || feedback == nullptr || feedback->entry_count == 0) {
+		return;
+	}
+	// DXR_WEAVE_PRESENT_FEEDBACK=0: ignore the reports (the DP's own default horizon).
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("DXR_WEAVE_PRESENT_FEEDBACK");
+		enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
+	}
+	if (enabled == 0) {
+		return;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	if (sys == nullptr) {
+		return;
+	}
+	const uint32_t count = feedback->entry_count < XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES
+	                           ? feedback->entry_count
+	                           : XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES;
+	render_mutex_fair_lock lock(sys);
+	const uint64_t now_ns = (uint64_t)os_monotonic_get_ns();
+	c->render.weave_pf_seen = true;
+	for (uint32_t i = 0; i < count; i++) {
+		const enum comp_weave_pf_verdict v =
+		    comp_weave_pf_report(&c->render.weave_pf, feedback->entries[i].fence_value,
+		                         feedback->entries[i].actual_present_time_ns, now_ns);
+		if (v == COMP_WEAVE_PF_ACCEPTED && !c->render.weave_pf_logged) {
+			c->render.weave_pf_logged = true;
+			U_LOG_W("#206: weave present feedback (v21) -- first report accepted (fence %" PRIu64
+			        "): weave->scanout residual %.2f ms; the DP's predicted scanout now follows the "
+			        "caller's present times (DXR_WEAVE_PRESENT_FEEDBACK=0 ignores them)",
+			        feedback->entries[i].fence_value,
+			        comp_weave_pf_predict(&c->render.weave_pf, now_ns) / 1e6);
+		}
+	}
+}
+
 bool
 comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
                                                  uint32_t rect_count,
@@ -33230,12 +33312,15 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		pipeline_dp_set_encoding(sys->multi_comp, dp, service_single_client_atlas_encoding(c), "weave");
 	}
 	// Timing for a present-owner weave. The service does not present this frame,
-	// so it has no vblank grid to predict from: state the panel period and an
-	// explicit "unknown" horizon on every weave. Before this the DP was told
-	// nothing here, and on the shared panel DP it kept whatever the last
-	// compose or direct weave had left.
+	// so it has no vblank grid of its own: state the panel period on every weave,
+	// and the forward horizon from the caller's present feedback (XR_DXR_weave
+	// v21) once it reports -- the vsync this weave is predicted to hit, on the
+	// grid of the reported present times, else the median residual. Without
+	// fresh feedback the horizon is an explicit "unknown" and the DP keeps its
+	// own default. Before this the DP was told nothing here, and on the shared
+	// panel DP it kept whatever the last compose or direct weave had left.
 	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
-	xrt_display_processor_d3d11_set_predicted_scanout(dp, 0);
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c));
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
 	// here and the on-change rule still holds.
@@ -34198,6 +34283,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// no Present to flush this standalone path), then the caller's Wait completes.
 	gpu_frame.end(timing_path, timing_route, output_cleared);
 	c->render.weave_fence_value++;
+	// v21: the caller's present feedback names this frame by this value.
+	comp_weave_pf_record_stated(&c->render.weave_pf, c->render.weave_fence_value, c->render.weave_pf_start_ns,
+	                            c->render.weave_pf_stated_ns);
 	sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
 	sys->context->Flush();
 
