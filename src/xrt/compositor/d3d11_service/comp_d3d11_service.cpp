@@ -15427,8 +15427,37 @@ svc_presenter_weave_lat(struct d3d11_multi_compositor *mc,
 //! (comp_d3d11_service_weave_present_feedback), on their vsync grid, else the
 //! median interval, else 0 = unknown. Stores the weave start and the stated
 //! scan-out for the fence value this weave will signal.
+/*!
+ * Start value for the present-owner weave route (XR_DXR_weave: the browser)
+ * while its client has sent no present feedback: weave start to scan-out, in
+ * microseconds, from DXR_WEAVE_SUBMIT_HORIZON_US. 0 or unset = unknown, which
+ * leaves the display processor on its own default (two periods on the Leia
+ * plug-in). A knob and not a constant until a mirror sweep picks the value:
+ * the one measurement so far (2026-12-11, full screen, 60 fps page) has the
+ * woven image about 14 ms behind the face at the plug-in's 33.3 ms default.
+ */
 static inline uint64_t
-svc_pf_begin_weave(struct d3d11_service_compositor *c)
+svc_weave_submit_start_horizon_ns(void)
+{
+	static int64_t s_us = -1;
+	if (s_us < 0) {
+		const char *e = getenv("DXR_WEAVE_SUBMIT_HORIZON_US");
+		long v = (e != nullptr && e[0] != 0) ? atol(e) : 0;
+		if (v < 0 || v > 200000) {
+			v = 0;
+		}
+		s_us = v;
+		if (v != 0) {
+			U_LOG_W("#206: present-owner weave route starts at a %ld us horizon until its client reports "
+			        "present times (DXR_WEAVE_SUBMIT_HORIZON_US)",
+			        v);
+		}
+	}
+	return (uint64_t)s_us * 1000ULL;
+}
+
+static inline uint64_t
+svc_pf_begin_weave(struct d3d11_service_compositor *c, uint64_t start_horizon_ns = 0)
 {
 	const uint64_t pf_start_ns = (uint64_t)os_monotonic_get_ns();
 	const uint64_t pf_max_ns = 200ULL * U_TIME_1MS_IN_NS; // same bound as the Android engine
@@ -15441,6 +15470,8 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c)
 		if (pf_horizon_ns > pf_max_ns) {
 			pf_horizon_ns = 0; // a wrong fence/present-time correlation, not a horizon
 		}
+	} else {
+		pf_horizon_ns = start_horizon_ns;
 	}
 	c->render.weave_pf_start_ns = pf_start_ns;
 	c->render.weave_pf_stated_ns = pf_horizon_ns != 0 ? pf_start_ns + pf_horizon_ns : 0;
@@ -33601,7 +33632,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// own default. Before this the DP was told nothing here, and on the shared
 	// panel DP it kept whatever the last compose or direct weave had left.
 	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
-	xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c));
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, svc_pf_begin_weave(c, svc_weave_submit_start_horizon_ns()));
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
 	// here and the on-change rule still holds.
