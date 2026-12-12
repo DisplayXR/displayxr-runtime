@@ -91,7 +91,7 @@ struct conv_stream
 	struct conv_binding rebind;
 	bool rebind_pending;
 	//! do_rebind is running (it drops streams_mtx for the provider work):
-	//! begin_submit refuses new writes until it is done (#2980).
+	//! begin_submit waits (bounded) for it before starting a write (#2980).
 	bool rebinding;
 	bool unsatisfied;
 
@@ -292,6 +292,8 @@ struct conv_core
 
 	/* streams_mtx: the stream table (held between commands only). */
 	struct os_mutex streams_mtx;
+	//! Broadcast (streams_mtx) when a rebind ends: begin_submit waits on it.
+	struct os_cond rebind_cond;
 	struct conv_stream *streams;
 	uint64_t next_stream_id;
 

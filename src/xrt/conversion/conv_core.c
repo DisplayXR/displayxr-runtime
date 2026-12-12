@@ -1818,7 +1818,8 @@ conv_core_create(const struct conv_core_config *cfg, struct conv_core **out_core
 	core->next_stream_id = 1;
 	core->next_job_id = 1;
 	if (os_mutex_init(&core->registry_mtx) != 0 || os_cond_init(&core->ctrl_cond) != 0 ||
-	    os_mutex_init(&core->streams_mtx) != 0 || os_mutex_init(&core->jobs_mtx) != 0 ||
+	    os_mutex_init(&core->streams_mtx) != 0 || os_cond_init(&core->rebind_cond) != 0 ||
+	    os_mutex_init(&core->jobs_mtx) != 0 ||
 	    os_mutex_init(&core->eyes_mtx) != 0 ||
 	    os_mutex_init(&core->evq_mtx) != 0) {
 		free(core);
@@ -1917,6 +1918,7 @@ conv_core_destroy(struct conv_core **core_ptr)
 	os_cond_destroy(&core->ctrl_cond);
 	os_mutex_destroy(&core->evq_mtx);
 	os_mutex_destroy(&core->jobs_mtx);
+	os_cond_destroy(&core->rebind_cond);
 	os_mutex_destroy(&core->streams_mtx);
 	os_mutex_destroy(&core->registry_mtx);
 	free(core);

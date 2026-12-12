@@ -23,6 +23,9 @@
 #define CONV_RING_DISPARITY 3u
 //! Lane wait when nothing is plannable (READY transitions also wake it).
 #define CONV_LANE_IDLE_WAIT_NS (50ull * 1000000ull)
+//! Longest begin_submit waits for a rebind of its stream (a provider-side
+//! stream release); past it the frame is refused, as with two busy slots.
+#define CONV_REBIND_WAIT_NS (250ull * 1000000ull)
 //! Throttle of the per-stream INFO stats line (discovery spec §7.4: 10 s).
 #define CONV_STATS_LOG_NS (10ull * 1000000000ull)
 
@@ -338,7 +341,7 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 	const struct conv_binding to = st->rebind;
 	st->rebind_pending = false;
 	st->converting = true; // keeps the stream ours while unlocked
-	st->rebinding = true;  // and no producer starts a write meanwhile
+	st->rebinding = true;  // and no producer starts a write meanwhile (begin_submit waits)
 	os_mutex_unlock(&core->streams_mtx);
 
 	release_provider_side(core, st);
@@ -363,6 +366,7 @@ do_rebind(struct conv_core *core, struct conv_stream *st)
 	os_mutex_lock(&core->streams_mtx);
 	st->converting = false;
 	st->rebinding = false;
+	os_cond_broadcast(&core->rebind_cond); // writers waiting in begin_submit
 	if (ok) {
 		st->bind = to;
 		st->pipe = pipe;
@@ -1644,9 +1648,20 @@ conv_core_stream_begin_submit(struct conv_core *core,
 	}
 	os_mutex_lock(&core->streams_mtx);
 	struct conv_stream *st = find_locked(core, stream_id);
+	// A rebind in progress owns the slots' registrations and the binding
+	// while it runs unlocked: wait for it, bounded, rather than refuse. A
+	// refusal reaches an IPC client as FEATURE_NOT_SUPPORTED, which the
+	// OpenXR layer reports as permanent for the mode.
+	const uint64_t give_up_ns = (uint64_t)os_monotonic_get_ns() + CONV_REBIND_WAIT_NS;
+	while (st != NULL && st->rebinding) {
+		const uint64_t now = (uint64_t)os_monotonic_get_ns();
+		if (now >= give_up_ns) {
+			break; // a provider wedged in stream_destroy: refuse this one frame
+		}
+		os_cond_wait_timeout_ns(&core->rebind_cond, &core->streams_mtx, give_up_ns - now);
+		st = find_locked(core, stream_id); // it may have been destroyed meanwhile
+	}
 	int32_t slot = -1;
-	// A rebind in progress owns the slots' registrations and the binding:
-	// refuse, as for two busy slots (the producer's next frame retries).
 	if (st == NULL || st->rebinding || !u_lift_mailbox_begin_submit(&st->mb, &slot)) {
 		os_mutex_unlock(&core->streams_mtx);
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
