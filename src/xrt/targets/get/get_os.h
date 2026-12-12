@@ -250,9 +250,10 @@ struct dxr_terms_evidence
  * Record the evidence of an acceptance, once the prerequisite it allowed was
  * installed: Windows `HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`.
  * Who accepted is established here, never taken from the caller: the user of
- * the interactive session the engine runs in, else the user at the console
- * (dxr_accepter_pick). @p who gets that user ("" when none), @p source how it
- * was found ("session", "console", "none"), @p session its session id.
+ * the interactive session the engine runs in (dxr_accepter_pick). @p who gets
+ * that user, @p source how it was found: "session", or "flag" (no interactive
+ * session: the acceptance came on the command line, and @p who is the account
+ * the engine runs as, never a console user), @p session its session id.
  * Returns 1 recorded, 0 recorded in part, -1 not recorded (and always -1
  * where dxr_os_terms_supported() is false).
  */

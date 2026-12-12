@@ -657,6 +657,7 @@ struct dxr_step
 	bool current;    //!< installed at exactly the catalog's version
 	bool rebuild;    //!< same version, different asset hash than the one installed
 	bool replace;    //!< an external step that replaces the copy on the machine (`replace` rule)
+	bool left_for_acceptance; //!< not needed, left out: a prerequisite's licence is not accepted
 	int hash_match;  //!< -1 unknown (no receipt), 0 differs, 1 equal
 	int prereq;      //!< an external step: its index in dxr_plan::prereqs (-1: not recorded). Unused otherwise
 	char reason[320];
@@ -755,17 +756,16 @@ struct dxr_session_user
  * Pick the user an acceptance is recorded for. @p own: the session this
  * process runs in (the front end's, when it started the engine elevated: an
  * over-the-shoulder UAC prompt still runs in the signed-in user's session).
- * @p console: the active console session (the fallback for an engine started
- * by a service or deployment tool, which runs as SYSTEM in session 0).
- * Returns how it was found: "session", "console", or "none" (no interactive
- * user: @p out is empty). @p out gets `DOMAIN\user`, @p session its session.
+ * Returns how it was found: "session" (@p out gets `DOMAIN\user`, @p session
+ * its session), or "flag" when the engine runs in no interactive session (a
+ * service or deployment tool, SYSTEM in session 0): nobody was shown the text
+ * by this engine, the acceptance came on the command line
+ * (`--accept-license`) from whoever started it, and @p out is empty -- the
+ * caller records the account the engine runs as instead. The user at the
+ * console is never named: they did nothing.
  */
 const char *
-dxr_accepter_pick(const struct dxr_session_user *own,
-                  const struct dxr_session_user *console,
-                  char *out,
-                  size_t cap,
-                  uint32_t *session);
+dxr_accepter_pick(const struct dxr_session_user *own, char *out, size_t cap, uint32_t *session);
 
 /*!
  * The file name of the kept copy of an accepted licence text, under

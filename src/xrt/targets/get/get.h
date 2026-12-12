@@ -53,6 +53,8 @@ enum dxr_get_exit
 	DXR_GET_CANNOT_UNINSTALL = 43, //!< uninstall: no uninstall command recorded, or other items require it
 	//! A prerequisite's licence must be accepted first (`--accept-license <name>=<sha256>`), and was not
 	DXR_GET_NEEDS_ACCEPTANCE = 44,
+	//! Installed, but the evidence of a licence acceptance (AcceptedTerms) could not be fully recorded
+	DXR_GET_TERMS_NOT_RECORDED = 45,
 	DXR_GET_NEEDS_ADMIN = 50,
 };
 

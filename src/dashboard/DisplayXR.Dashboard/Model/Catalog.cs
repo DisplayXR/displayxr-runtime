@@ -391,7 +391,7 @@ public static class CatalogExit
 {
     public const int Ok = 0, Usage = 2, Offline = 10, BadSignature = 11, DownloadFailed = 20, VerifyFailed = 21,
         InstallerFailed = 30, NotFetchable = 40, Incompatible = 41, NoReceipt = 42, CannotUninstall = 43,
-        NeedsAcceptance = 44, NeedsAdmin = 50;
+        NeedsAcceptance = 44, TermsNotRecorded = 45, NeedsAdmin = 50;
 
     public static CatalogOutcome Describe(CatalogVerb verb, int code, string name)
     {
@@ -424,6 +424,10 @@ public static class CatalogExit
                 $"Something else you installed still uses it, or it came without an uninstaller. Remove what depends on it first, or: {CatalogText.RemoveFromSettings}", code),
             NeedsAcceptance => new(false, Level.Info, $"{name} needs a licence accepted first",
                 $"Nothing was installed. {name} comes with software from another maker that is installed under its own licence; read and accept that licence, then {doing} {name} again.", code),
+            // Installed; only the record of the licence acceptance is missing. Ok (the list changed),
+            // but said: the licence will be asked for again next time.
+            TermsNotRecorded => new(true, Level.Warn, $"{name} is installed, but the licence acceptance wasn't saved",
+                "It is ready to use. Windows did not let DisplayXR save the record of the licence you accepted, so you will be asked to accept it again next time.", code),
             NeedsAdmin => new(false, Level.Info, "Administrator permission is needed",
                 $"Windows asks once before DisplayXR can {doing} {name}. Choose Yes when it asks.", code),
             Usage => new(false, Level.Warn, "This Dashboard and the install engine don't match",

@@ -591,10 +591,12 @@ reg_set_utf8(HKEY k, const char *name, const char *value)
 /*
  * Who accepted: the user of the interactive session this engine runs in (an
  * elevated engine started through UAC, even over the shoulder, is in that
- * user's session), else the user at the console (an engine started by a
- * service or deployment tool runs as SYSTEM in session 0). The account the
- * engine itself runs as, and what the front end claims (`--accepted-by`), are
- * recorded beside it, apart.
+ * user's session; AcceptedBySource "session"). An engine started by a service
+ * or deployment tool runs as SYSTEM in session 0 and showed nobody the text:
+ * the acceptance came on its command line, so AcceptedBySource is "flag" and
+ * AcceptedBy is the account the engine runs as (whoever deployed it), never a
+ * console user who did nothing. The account the engine runs as, and what the
+ * front end claims (`--accepted-by`), are also recorded apart.
  */
 int
 dxr_os_terms_record(
@@ -605,10 +607,13 @@ dxr_os_terms_record(
 	struct dxr_session_user own, console;
 	dxr_session_users(&own, &console);
 	*session = 0;
-	*source = dxr_accepter_pick(&own, &console, who, who_cap, session);
+	*source = dxr_accepter_pick(&own, who, who_cap, session);
 	(void)snprintf(sid, sizeof(sid), "%lu", (unsigned long)*session);
 	if (!dxr_process_user(proc, sizeof(proc))) {
 		(void)snprintf(proc, sizeof(proc), "%s", "unknown");
+	}
+	if (who[0] == '\0' && who_cap > 0) {
+		(void)snprintf(who, who_cap, "%s", proc); // "flag": the account that ran the engine with it
 	}
 	HKEY k;
 	if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL) !=
@@ -640,6 +645,11 @@ dxr_os_terms_record(
 		ok = reg_set_utf8(k, "ClaimedBy", e->claimed_by) && ok;
 	} else {
 		(void)RegDeleteValueA(k, "ClaimedBy");
+	}
+	if (!ok) {
+		// Evidence in part is no evidence: without its Sha256 the text is asked
+		// for again next time, instead of counting as accepted on a broken record.
+		(void)RegDeleteValueA(k, "Sha256");
 	}
 	RegCloseKey(k);
 	return ok ? 1 : 0;

@@ -564,6 +564,7 @@ those carries no uninstall command, and `uninstall` answers 43 for it.
 | 42 | `uninstall`: `dxr-get` has no receipt for that id |
 | 43 | `uninstall`: no uninstall command was recorded, or other installed items require it |
 | 44 | a prerequisite's installer would run, and its licence is not accepted (§ Third-party licence acceptance). Nothing was installed. Judged before 50, so a front end asks before it asks for elevation |
+| 45 | installed, but the evidence of a licence acceptance (`AcceptedTerms`) could not be fully recorded (§ Third-party licence acceptance). The text will be asked for again |
 | 50 | installing or uninstalling needs an elevated process. For `uninstall` it is given only when nothing else stands in the way: 42 and 43 are answered first, elevated or not |
 
 Codes 0 to 40 and 50 mean what they meant for the schema-1 tool. `dxr-get` does not relaunch
@@ -962,8 +963,14 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   front end passes it only after a person read the text and agreed: `displayxr-cli catalog`
   shows it and asks for "I agree" typed at the terminal, the Dashboard shows it with an
   unticked "I agree" box and keeps Install disabled until it is ticked, the runtime installer
-  shows a licence page with unticked boxes. Nothing accepts on anyone's behalf; a silent
-  installer accepts only what its command line names (`/ACCEPT_LICENSES=`, installer/Catalog.nsh).
+  shows a licence page with the whole text of each licence in a read-only scrolling box and an
+  unticked box that is enabled only once that text is in view, one page per licence
+  (`catalog-terms.ps1`, the same script as the bundle installer's, gets it from
+  `terms <name> --json` and checks hash, strict decoding and control characters again; the
+  page is a Unicode edit control, so the text shown is the text accepted; a text that cannot
+  be fetched, verified or shown leaves the box disabled with the reason in its place). Nothing accepts on anyone's
+  behalf; a silent installer accepts only what its command line names (`/ACCEPT_LICENSES=`,
+  installer/Catalog.nsh).
 - **What a person reads is exactly what is accepted.** The hash is over the bytes served at
   `terms_url`; every front end shows those bytes, decoded without loss, or offers nothing. A
   licence text must be **UTF-8 (with or without a BOM) or UTF-16 LE / BE with its BOM**,
@@ -985,8 +992,8 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   | `Url` | where it was fetched (the link is overwritten in place when the wording changes, so it is not the evidence) |
   | `TextPath` | the kept copy of the accepted text: `%ProgramData%\DisplayXR\Catalog\AcceptedTerms\<sha256>.txt` (below) |
   | `AcceptedAt` | UTC, ISO 8601 |
-  | `AcceptedBy` | **who accepted, as the engine itself establishes it**: the user signed in to the interactive session the engine runs in (`ProcessIdToSessionId`, then `WTSQuerySessionInformation` `WTSUserName` / `WTSDomainName`). An engine started through UAC, over the shoulder too, still runs in the signed-in user's session, so this is that user, not the administrator who typed a password. An engine in session 0 (a service, a deployment tool, SYSTEM) falls back to the user at the active console (`WTSGetActiveConsoleSessionId`). Empty when there is nobody |
-  | `AcceptedBySource` | `session`, `console` or `none`: how `AcceptedBy` was found |
+  | `AcceptedBy` | **who accepted, as the engine itself establishes it**: the user signed in to the interactive session the engine runs in (`ProcessIdToSessionId`, then `WTSQuerySessionInformation` `WTSUserName` / `WTSDomainName`). An engine started through UAC, over the shoulder too, still runs in the signed-in user's session, so this is that user, not the administrator who typed a password. An engine in no interactive session (session 0: a service, a deployment tool, SYSTEM) showed nobody the text; the acceptance came on its command line from whoever started it, so this is **the account the engine runs as** (`ProcessUser`), never the user at the console, who did nothing |
+  | `AcceptedBySource` | `session` (an interactive session's user) or `flag` (no interactive session: accepted by `--accept-license` / `/ACCEPT_LICENSES` from whoever deployed it) |
   | `SessionId` | that session |
   | `ProcessUser` | the account the engine ran as (its token's user): an administrator, or `NT AUTHORITY\SYSTEM` |
   | `ClaimedBy` | what the front end said (`--accepted-by`): **a hint only**, never the evidence. The CLI and the Dashboard pass their user; nothing a caller passes can change `AcceptedBy`. Deleted when a later acceptance passes none |
@@ -998,7 +1005,15 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   again; **a catalog naming another hash (revised terms) is asked for again**, and accepting it
   overwrites the record. The key sits beside the install receipts and is never read as one (it
   has no `Version` at its root). Acceptance is per machine: once one user accepted a text,
-  another user of the same PC is not asked for that text again.
+  another user of the same PC is not asked for that text again. **No history is kept in the
+  registry**: a new acceptance replaces the previous who/when. Each accepted text keeps its own
+  copy (below, named by its hash), so every text ever accepted on the machine stays on disk;
+  only the who/when of an earlier acceptance is lost.
+- **A record that cannot be written is not a silent success.** The prerequisite is installed
+  (what was accepted), the rest of the plan goes on, and the run exits **45** at the end
+  (`installed_unrecorded` in `--json` results). A record written only in part has its `Sha256`
+  removed, so the text is asked for again next time rather than counting as accepted on a
+  broken record.
 - **The kept copy of the accepted text.** The record names a hash; the copy is what the hash
   is of, so what was agreed to can be shown after the link's wording changes. Before any
   installer runs, the engine writes the verified bytes, exactly as fetched (no re-encoding), to
@@ -1022,7 +1037,13 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
 - **Unattended sets.** `install --default` skips a candidate whose prerequisite waits for an
   acceptance, with the reason, installs the rest, and exits 44 when everything else
   succeeded, so the skip is visible. `ensure-for` leaves out a hardware match whose
-  prerequisite waits (the item is reported not fetchable for that reason).
+  prerequisite waits (the item is reported not fetchable for that reason) and still exits 0,
+  since what the caller asked for was installed; it is never silent: it logs `left out: <item>`,
+  and the plan (`plan --json`, which a front end reads before `ensure-for`) carries
+  `needs_acceptance: true` and **`left_out_for_acceptance`**, the ids of the items left out,
+  with their prerequisite rows (`needs_acceptance: true`, `terms_url`, `terms_sha256`). A caller
+  that wants to offer them asks for the licence and runs `ensure-for` (or `install <id>`) again
+  with `--accept-license`.
 - **Windows only, for now.** The record and the kept copy are Windows'
   (`get_os_win.c`). The Linux engine has neither yet, so it **fails closed**: a prerequisite
   that names a licence is never installed there. `--accept-license` is ignored (with a
@@ -1045,9 +1066,20 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   it prints the decoded text (UTF-8).
 - **A catalog entry that names a licence it cannot be held to is not installable** (`not
   fetchable`, the prerequisite row's `installable` false), whatever `--accept-license` says:
-  a `terms_url` without `terms_sha256` (there is no text that could be accepted), and **any
+  **an installable prerequisite (one with an `asset`) that names no licence at all**, a
+  `terms_url` without `terms_sha256` (there is no text that could be accepted), and **any
   `terms_url` that is not an `https://` URL** (or not a string): such an entry fails closed,
-  never open. `gen_catalog.py` already refuses to sign either.
+  never open. `gen_catalog.py` refuses to sign any of them, and lists a prerequisite whose
+  source publishes no licence as declared and detected only.
+- **The hash is checked where it is published.** `gen_catalog.py` downloads every licence text
+  and hashes it itself; the publisher's claim (the download manifest's `eula.sha256` and
+  `size`, or GitHub's asset `digest` and `size`) must agree with the text, or the prerequisite
+  is listed declared and detected only. A stale hash therefore never reaches clients, where
+  every engine would refuse the text (exit 21) and nothing could be installed.
+- **Catalog before engine.** An engine with this rule treats an installable prerequisite whose
+  entry has `terms_url` and no `terms_sha256` (what catalogs published before it carry) as not
+  installable. The live catalog must be republished with the hashes **before** a runtime
+  release that contains this engine ships.
 
 **Linux and macOS will need the same.** There is no engine there yet (ADR-064 step 5); when
 one installs a third-party prerequisite it must apply this rule, record the same evidence

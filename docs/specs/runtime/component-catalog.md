@@ -345,7 +345,7 @@ An `external` entry has two supported forms:
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
 
-  It may carry **`terms_url`** (`https`): the licence of the build the asset installs, with
+  An entry with an `asset` **must** carry **`terms_url`** (`https`): the licence of the build the asset installs, with
   **`terms_sha256`** (64 lowercase hex digits, the SHA-256 of the licence text at that URL,
   **required** with `terms_url`) and **`terms_size`** (its size in bytes, optional, a positive
   integer). A prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own
@@ -358,17 +358,20 @@ An `external` entry has two supported forms:
   with or without a BOM, or UTF-16 with its BOM, without control characters: dxr-get.md);
   another is never offered, and the prerequisite is not installed. A client never asks for a
   copy it leaves alone. A `terms_url` that is not `https` makes the prerequisite **not
-  installable** (fail closed), never a prerequisite without a licence. Validation: `terms_url` without a valid `terms_sha256`, or
-  `terms_sha256` / `terms_size` without `terms_url`, is an error.
+  installable** (fail closed), never a prerequisite without a licence, and so does an `asset`
+  with no `terms_url` at all. Validation: an `asset` without `terms_url`, `terms_url` without a
+  valid `terms_sha256`, or `terms_sha256` / `terms_size` without `terms_url`, is an error.
 
   The generator **fails closed**: a prerequisite whose licence text cannot be established
   (no file, no hash, a size that does not match) is listed declared and detected only,
   without an asset, so it is never installed with terms nobody could be shown. A generator
   that resolves the asset from a release takes the licence from **the same release**
-  (`asset_source.terms_re`) and its hash from the release asset's `digest`, or by downloading
-  and hashing the text; one that resolves it from a manifest takes `eula.url`, `eula.sha256`
-  and `eula.size` from that manifest. Either way the terms shown are those of the build
-  installed.
+  (`asset_source.terms_re`, a full-match regex; a source without one is declared only), one
+  that resolves it from a manifest takes `eula.url` from that manifest. **Either way the
+  generator downloads the text and hashes it itself**: the publisher's `digest` (GitHub) or
+  `eula.sha256` / `eula.size` (manifest) must agree with the text, or the entry is declared
+  only, so a stale hash never reaches clients (who would all refuse the text). The terms shown
+  are those of the build installed.
 
 - **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
   Amendment 1). Optional, and only next to an `asset`. It says which copies already on the

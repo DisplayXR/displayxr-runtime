@@ -659,13 +659,13 @@ terms_displayable(const char *name, const char *text, size_t len)
  * (dxr_os_terms_record). What the front end claims (`--accepted-by`) is
  * recorded beside it, apart.
  */
-static void
+static bool
 record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const char *text_path)
 {
 	char at[32], who[300];
 	if (!dxr_terms_name_ok(q->name)) {
 		dxr_log("%s: the acceptance of its licence could not be recorded (name)\n", q->name);
-		return;
+		return false;
 	}
 	now_utc(at, sizeof(at));
 	const struct dxr_terms_evidence e = {
@@ -688,11 +688,14 @@ record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const ch
 		    "%s)\n",
 		    q->name, q->terms_sha256, who[0] ? who : "no interactive user", source, (unsigned long)session,
 		    text_path != NULL && text_path[0] ? text_path : "-");
-	} else if (rec == 0) {
-		dxr_log("%s: installed, but the acceptance of its licence was recorded only in part\n", q->name);
-	} else {
-		dxr_log("%s: installed, but the acceptance of its licence could not be recorded\n", q->name);
+		return true;
 	}
+	// Installed, with no (complete) evidence of the acceptance: not a silent
+	// success (exit 45 at the end of the run), and the next run asks again.
+	dxr_log("%s: installed, but the acceptance of its licence could %s (HKLM\\" DXR_ACCEPTED_TERMS_KEY
+	        "\\%s); with no record it will be asked for again\n",
+	        q->name, rec == 0 ? "be recorded only in part" : "not be recorded", q->name);
+	return false;
 }
 
 /*!
@@ -828,6 +831,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 	}
 	bool was_running = touches_service ? dxr_os_stop_service() : false;
 	int r = DXR_GET_OK;
+	bool unrecorded = false;
 	for (int i = 0; i < p->n && r == DXR_GET_OK; i++) {
 		struct dxr_step *s = &p->steps[i];
 		if (!dxr_step_needs_work(s)) {
@@ -838,8 +842,9 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 			write_receipt(s);
 		}
 		const struct dxr_prereq *q = r == DXR_GET_OK ? step_terms(p, s) : NULL;
-		if (q != NULL && q->accepted_now) {
-			record_acceptance(q, s, text_paths[s->prereq][0] != '\0' ? text_paths[s->prereq] : NULL);
+		if (q != NULL && q->accepted_now &&
+		    !record_acceptance(q, s, text_paths[s->prereq][0] != '\0' ? text_paths[s->prereq] : NULL)) {
+			unrecorded = true; // the rest still installs: what was accepted is installed
 		}
 	}
 	// #2713: a failed child install (exit 6: a program holds the client DLL)
@@ -849,6 +854,9 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 	// harmless.
 	if (touches_service && !no_start && (r == DXR_GET_OK || was_running)) {
 		dxr_os_start_service();
+	}
+	if (r == DXR_GET_OK && unrecorded) {
+		r = DXR_GET_TERMS_NOT_RECORDED;
 	}
 	return r;
 }
@@ -934,7 +942,8 @@ usage(void)
 	    "exit: 0 ok, 2 usage, 10 offline/expired catalog, 11 bad signature, 20 download,\n"
 	    "      21 verification, 30 installer failed, 40 not fetchable, 41 not compatible with the\n"
 	    "      installed runtime, 42 not installed, 43 cannot uninstall, 44 a prerequisite's licence\n"
-	    "      is not accepted, 50 needs elevation\n");
+	    "      is not accepted, 45 installed but the licence acceptance could not be recorded,\n"
+	    "      50 needs elevation\n");
 }
 
 /*!
@@ -1685,6 +1694,15 @@ dxr_main(int argc, char **argv)
 			dxr_log("not fetchable: %s\n", p.gate_reason);
 			r = DXR_GET_NOT_FETCHABLE;
 			goto done;
+		}
+		// Detected items left out for a licence do not fail what the caller
+		// asked for (exit 0), but are never left out silently: said here, and
+		// listed in `plan --json` as `left_out_for_acceptance`.
+		for (int i = 0; i < p.n; i++) {
+			if (p.steps[i].left_for_acceptance) {
+				dxr_log("left out: %s (detected on this machine) -- %s\n", p.steps[i].label,
+				        p.steps[i].reason);
+			}
 		}
 		if (p.todo == 0) {
 			r = DXR_GET_OK;

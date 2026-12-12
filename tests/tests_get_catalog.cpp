@@ -57,9 +57,18 @@ struct NoCase
 	}
 };
 
+/*
+ * Every external prerequisite with an asset names its licence (fail closed, dxr-get.md
+ * § Third-party licence acceptance), so the fixture catalogs give each one this FIXTURE
+ * hash. A Machine has accepted it before (prior_terms) unless a test says otherwise, so
+ * tests about something else plan as they would on a machine that already agreed.
+ */
+#define SHA_TERMS_FIXTURE "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f"
+
 struct Machine
 {
 	std::map<std::string, std::string, NoCase> sz; // "HKLM\...\Value" -> data
+	bool prior_terms = true; // AcceptedTerms\<any>\Sha256 = SHA_TERMS_FIXTURE, unless sz says otherwise
 	std::map<std::string, uint32_t, NoCase> dword; // "key|value" -> data
 	std::set<std::string, NoCase> keys, files, services;
 	std::vector<dxr_edid_id> edids;
@@ -84,9 +93,18 @@ struct Machine
 			e.n_assume_abi++;
 		}
 		e.reg_sz = [](void *u, const char *p, char *out, size_t n) {
-			auto &m = static_cast<Machine *>(u)->sz;
+			auto *mm = static_cast<Machine *>(u);
+			auto &m = mm->sz;
 			auto it = m.find(p);
 			if (it == m.end()) {
+				const std::string path = p;
+				const std::string tail = "\\Sha256";
+				if (mm->prior_terms && path.find("\\Catalog\\AcceptedTerms\\") != std::string::npos &&
+				    path.size() > tail.size() &&
+				    path.compare(path.size() - tail.size(), tail.size(), tail) == 0) {
+					snprintf(out, n, "%s", SHA_TERMS_FIXTURE);
+					return true;
+				}
 				return false;
 			}
 			snprintf(out, n, "%s", it->second.c_str());
@@ -241,6 +259,8 @@ const char *V2 = R"json({
      { "kind": "external", "name": "Acme Depth Runtime", "min_version": "3.2",
        "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\Acme\\DepthRuntime", "value": "Version", "min": "3.2" } ],
        "info_url": "https://acme.example/depth-runtime",
+       "terms_url": "https://example.invalid/acme-rt-EULA.txt",
+       "terms_sha256": ")json" SHA_TERMS_FIXTURE R"json(", "terms_size": 1234,
        "asset": { "windows-x64": { "version": "3.2.1", "file": "AcmeDepthRuntimeSetup-3.2.1.exe", "size": 20000000,
          "sha256": ")json" SHA_ACME_RT R"json(", "urls": ["https://example.invalid/acme-rt.exe"],
          "signature": { "kind": "authenticode", "signer": "Acme Displays, Inc." },
@@ -1352,6 +1372,8 @@ const char *LC = R"json({
      { "kind": "runtime", "version": ">=2.41.0" },
      { "kind": "external", "name": "Leia conversion runtime", "min_version": "0.4.6",
        "detect": [ { "kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Version", "min": "0.4.6" } ],
+       "terms_url": "https://example.invalid/neurd-EULA.txt",
+       "terms_sha256": ")json" SHA_TERMS_FIXTURE R"json(", "terms_size": 1234,
        "asset": { "windows-x64": { "version": "0.5.1", "file": "NeurD-Runtime-0.5.1+214.4278742-leia-win64.exe",
          "size": 279389632, "sha256": ")json" SHA_LC_RT R"json(", "urls": ["https://example.invalid/neurd.exe"],
          "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
@@ -1694,6 +1716,10 @@ lc_with_terms(const char *url, const char *sha = SHA_TERMS_V1, const char *item_
 	REQUIRE(doc != nullptr);
 	cJSON *item = cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1);
 	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(item, "requires"), 1);
+	// Replaces the fixture licence LC carries.
+	cJSON_DeleteItemFromObject(ext, "terms_url");
+	cJSON_DeleteItemFromObject(ext, "terms_sha256");
+	cJSON_DeleteItemFromObject(ext, "terms_size");
 	cJSON_AddStringToObject(ext, "terms_url", url);
 	if (sha != nullptr) {
 		cJSON_AddStringToObject(ext, "terms_sha256", sha);
@@ -1887,6 +1913,30 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
 		CHECK(std::string(x->reason).find("not the hash of its text") != std::string::npos);
 	}
+	SECTION("an installable prerequisite that names NO licence fails CLOSED: never installed")
+	{
+		cJSON *doc = cJSON_Parse(lc_with_replace().c_str());
+		REQUIRE(doc != nullptr);
+		cJSON *ext = cJSON_GetArrayItem(
+		    cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1), "requires"), 1);
+		cJSON_DeleteItemFromObject(ext, "terms_url");
+		cJSON_DeleteItemFromObject(ext, "terms_sha256");
+		cJSON_DeleteItemFromObject(ext, "terms_size");
+		char *body = cJSON_PrintUnformatted(doc);
+		Cat c2(body);
+		cJSON_free(body);
+		cJSON_Delete(doc);
+		REQUIRE(c2.rc == DXR_GET_OK);
+		const dxr_plan &p = plan_accepting(c2, m, "leia-conversion", DXR_PLAN_INSTALL, {accept_v1});
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
+		CHECK_FALSE(dxr_step_needs_work(x));
+		CHECK(std::string(x->reason).find("names no licence") != std::string::npos);
+		REQUIRE(p.n_prereqs == 1);
+		CHECK_FALSE(p.prereqs[0].installable);
+		CHECK(p.needs_acceptance == 0);
+	}
 	SECTION("a terms_url that is not https fails CLOSED: the prerequisite is not installable, accepted or not")
 	{
 		for (const char *url : {"http://example.com/r/EULA.txt", "file:///C:/EULA.txt", "", "ftp://x/EULA"}) {
@@ -1960,6 +2010,7 @@ TEST_CASE("licence acceptance: unattended passes leave the item out and go on", 
 		REQUIRE(p.n_prereqs >= 1);
 		CHECK(p.prereqs[p.n_prereqs - 1].needs_acceptance);
 		CHECK(json(p).find("\"needs_acceptance\":true") != std::string::npos);
+		CHECK(json(p).find("\"left_out_for_acceptance\":[\"leia-conversion\"]") != std::string::npos);
 		// Accepted: in the set.
 		dxr_acceptance acc;
 		REQUIRE(dxr_acceptance_parse(accept_v1.c_str(), &acc));
@@ -1984,7 +2035,14 @@ TEST_CASE("licence acceptance: unattended passes leave the item out and go on", 
 		REQUIRE(x != nullptr);
 		CHECK(x->state == DXR_ST_NOT_FETCHABLE);
 		CHECK(step(p, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		// ... but never silently: the caller is told which item was left out, and why.
+		CHECK(x->left_for_acceptance);
+		CHECK(p.skipped_for_acceptance == 1);
+		CHECK(json(p).find("\"left_out_for_acceptance\":[\"leia-conversion\"]") != std::string::npos);
+		CHECK(json(p).find("\"needs_acceptance\":true") != std::string::npos);
 		const dxr_plan &p2 = plan_accepting(cat, m, "runtime", DXR_PLAN_ENSURE, {accept_v1});
+		CHECK(p2.skipped_for_acceptance == 0);
+		CHECK(json(p2).find("\"left_out_for_acceptance\":[]") != std::string::npos);
 		REQUIRE(step(p2, "leia-conversion", DXR_STEP_EXTERNAL) != nullptr);
 		CHECK(dxr_step_needs_work(step(p2, "leia-conversion")));
 	}
@@ -3959,27 +4017,31 @@ TEST_CASE("licence acceptance: who accepted is the interactive session's user, n
 	{
 		// Over-the-shoulder UAC: the process runs as the admin, in the standard user's session.
 		const dxr_session_user own = user(true, 2, "PC\\alice"), console = user(true, 1, "PC\\bob");
-		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "session");
+		(void)console;
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "session");
 		CHECK(std::string(who) == "PC\\alice");
 		CHECK(s == 2);
 	}
-	SECTION("an engine started by a service or deployment tool (SYSTEM, session 0): the console's user")
+	SECTION(
+	    "an engine started by a service or deployment tool (SYSTEM, session 0): the flag, never the console's user")
 	{
-		const dxr_session_user own = user(true, 0, ""), console = user(true, 1, "CORP\\carol");
-		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "console");
-		CHECK(std::string(who) == "CORP\\carol");
-		CHECK(s == 1);
-	}
-	SECTION("nobody signed in anywhere: none, and no name is made up")
-	{
-		const dxr_session_user own = user(true, 0, "NT AUTHORITY\\SYSTEM"),
-		                       console = user(true, 0xFFFFFFFFu, "");
-		CHECK(std::string(dxr_accepter_pick(&own, &console, who, sizeof(who), &s)) == "none");
+		// carol at the console did nothing: the acceptance came on the command line.
+		const dxr_session_user own = user(true, 0, "");
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "flag");
 		CHECK(who[0] == '\0');
 		CHECK(s == 0);
+	}
+	SECTION("no interactive session at all: the flag, and no name is made up")
+	{
+		const dxr_session_user own = user(true, 0, "NT AUTHORITY\\SYSTEM"), gone = user(true, 0xFFFFFFFFu, "x");
+		CHECK(std::string(dxr_accepter_pick(&own, who, sizeof(who), &s)) == "flag");
+		CHECK(who[0] == '\0');
+		CHECK(s == 0);
+		CHECK(std::string(dxr_accepter_pick(&gone, who, sizeof(who), &s)) == "flag");
 		const dxr_session_user unread = user(false, 3, "PC\\mallory"), empty = user(true, 1, "");
-		CHECK(std::string(dxr_accepter_pick(&unread, &empty, who, sizeof(who), &s)) == "none");
-		CHECK(std::string(dxr_accepter_pick(nullptr, nullptr, who, sizeof(who), nullptr)) == "none");
+		CHECK(std::string(dxr_accepter_pick(&unread, who, sizeof(who), &s)) == "flag");
+		CHECK(std::string(dxr_accepter_pick(&empty, who, sizeof(who), &s)) == "flag");
+		CHECK(std::string(dxr_accepter_pick(nullptr, who, sizeof(who), nullptr)) == "flag");
 	}
 }
 

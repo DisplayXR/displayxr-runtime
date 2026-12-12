@@ -325,6 +325,18 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Exit45_IsInstalled_ButSaysTheAcceptanceWasNotSaved()
+    {
+        var o = CatalogExit.Describe(CatalogVerb.Install, CatalogExit.TermsNotRecorded, "Acme Depth Studio");
+        Assert.True(o.Ok);
+        Assert.Equal(Level.Warn, o.Level);
+        Assert.Equal(45, o.ExitCode);
+        Assert.Contains("licence acceptance wasn't saved", o.Title);
+        Assert.Contains("accept it again", o.Text);
+        Assert.DoesNotContain("45", o.Text);
+    }
+
+    [Fact]
     public void ExitCodes_SayTheRightThing()
     {
         string n = "Acme Depth Studio";
