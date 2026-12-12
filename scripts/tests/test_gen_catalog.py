@@ -1668,7 +1668,6 @@ def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
     }
 
 
-@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
 class LicencePendingOnNetworkError(unittest.TestCase):
     """fetch_terms: only a real mismatch delists a prerequisite. A network error is retried,
     then the previously published licence is kept when the publisher's claim is unchanged,
@@ -1760,6 +1759,7 @@ class LicencePendingOnNetworkError(unittest.TestCase):
             self.assertEqual(gen_catalog.pending_externals_v2(cat), [])
 
 
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
 class LinuxAssets(unittest.TestCase):
     """ADR-064 step 5: a linux-x86_64 asset, listed only when its detached signature verifies."""
 
