@@ -61,10 +61,12 @@ sleep_ms(uint32_t ms)
 
 /* [C] */
 
+uint32_t conv_fake_platform_state = 0;
+
 static bool
 fake_status(struct xrt_conv_provider_status *out)
 {
-	out->state = 0;
+	out->state = conv_fake_platform_state;
 	out->flags = 0;
 	return true;
 }
@@ -183,6 +185,11 @@ fake_warm(struct xrt_conversion_plugin_instance *inst, uint32_t cap_id, bool (*i
 		os_mutex_unlock(&f->mtx);
 	}
 	os_mutex_lock(&f->mtx);
+	if (c != NULL && r == XRT_SUCCESS && c->state == XRT_CONV_STATE_FAILED && c->warm_recovers) {
+		c->state = XRT_CONV_STATE_WARMING; // then READY, below
+		c->failure_reason = 0;
+		c->retryable = 0;
+	}
 	if (c != NULL && r == XRT_SUCCESS && c->state == XRT_CONV_STATE_WARMING) {
 		c->state = c->warm_end_state != 0 ? c->warm_end_state : XRT_CONV_STATE_READY;
 		c->progress = c->state == XRT_CONV_STATE_READY ? 1.0f : -1.0f;

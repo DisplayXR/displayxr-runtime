@@ -1712,6 +1712,14 @@ sup_main(void *ptr)
 			os_mutex_lock(&p->m);
 			count = p->cap_count;
 			os_mutex_unlock(&p->m);
+			// The status first, as at bring-up: describe_all bumps the
+			// generation the core re-describes on, and the core reads both
+			// then. A provider whose platform came back (the provider's
+			// inference runtime installed, read by a warm) bumps its
+			// generation for exactly this; with the
+			// bring-up status kept, the registry dropped it as PLATFORM_ABSENT
+			// while its capabilities read READY.
+			fetch_provider_status(p);
 			// The count may have changed: ask for one more than we know.
 			(void)describe_all(p, count + 1 > XRT_CONV_MAX_CAPABILITIES ? count : count + 1);
 		}

@@ -207,6 +207,9 @@ struct conv_warm_op
 	uint32_t epoch;  //!< host epoch at submit: a crash casualty is not a warm failure
 	bool busy;
 	bool cancel;
+	//! The warm retries a FAILED row (its backoff timer, `conv warm`, a create's
+	//! retry): until it runs, the provider may still answer the failure it retries.
+	bool retry;
 };
 
 //! conv_host::event_ud of a provider's host.
@@ -276,6 +279,9 @@ struct conv_core
 	uint32_t validated_count;
 	bool interest_seen;
 	bool prewarm_after_describe; //!< a provider change re-described: apply PrewarmOn again (#2005)
+	//! A row went terminal: apply PrewarmOn again, so the candidate selection
+	//! falls through to is warmed like the one that failed.
+	bool prewarm_after_terminal;
 	bool first_create_seen;
 	bool wake_pending; //!< a row became READY: the control thread wakes the lanes
 

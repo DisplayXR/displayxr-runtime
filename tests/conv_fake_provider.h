@@ -57,6 +57,10 @@ struct conv_fake_cap
 	//! State a successful warm ends in (0 = READY); e.g. ABSENT for a provider
 	//! that declares itself unavailable after trying (#2029). retryable 0.
 	uint32_t warm_end_state;
+	//! A warm of a FAILED capability keeps reporting FAILED while it runs (a
+	//! satellite's cached answer moves only when the host reports) and ends
+	//! READY: the cause of the failure went away.
+	bool warm_recovers;
 };
 
 struct conv_fake_provider
@@ -97,6 +101,13 @@ conv_fake_fini(struct conv_fake_provider *f);
 struct conv_fake_cap *
 conv_fake_add_cap(
     struct conv_fake_provider *f, uint32_t cap_id, uint32_t task, uint32_t lanes, uint32_t outputs, uint32_t flags);
+
+/*!
+ * Provider status every fake reports (get_provider_status takes no instance):
+ * 0 = UNKNOWN (default), 2 = PLATFORM_ABSENT, 5 = INCOMPATIBLE. Tests that set
+ * it reset it to 0.
+ */
+extern uint32_t conv_fake_platform_state;
 
 //! Script a state (bumps the generation when @p bump).
 void

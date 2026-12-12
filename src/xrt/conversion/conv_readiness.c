@@ -65,6 +65,21 @@ reason_forced_retryable(uint32_t reason)
 	return reason == XRT_CONV_FAIL_NETWORK || reason == XRT_CONV_FAIL_DEVICE_LOST;
 }
 
+//! Arm the retry timer: 15 s, doubling to 10 min (spec §4.2).
+static void
+arm_backoff(struct conv_readiness *r, uint64_t now_ns)
+{
+	if (r->backoff_ns == 0) {
+		r->backoff_ns = CONV_BACKOFF_FIRST_NS;
+	} else {
+		r->backoff_ns *= 2;
+		if (r->backoff_ns > CONV_BACKOFF_MAX_NS) {
+			r->backoff_ns = CONV_BACKOFF_MAX_NS;
+		}
+	}
+	r->retry_due_ns = now_ns + r->backoff_ns;
+}
+
 static uint32_t
 fail(struct conv_readiness *r, uint32_t reason, bool retryable, uint64_t now_ns)
 {
@@ -85,16 +100,7 @@ fail(struct conv_readiness *r, uint32_t reason, bool retryable, uint64_t now_ns)
 	} else {
 		r->retryable = retryable || reason_forced_retryable(reason);
 		if (r->retryable) {
-			// 15 s, doubling to 10 min (spec §4.2).
-			if (r->backoff_ns == 0) {
-				r->backoff_ns = CONV_BACKOFF_FIRST_NS;
-			} else {
-				r->backoff_ns *= 2;
-				if (r->backoff_ns > CONV_BACKOFF_MAX_NS) {
-					r->backoff_ns = CONV_BACKOFF_MAX_NS;
-				}
-			}
-			r->retry_due_ns = now_ns + r->backoff_ns;
+			arm_backoff(r, now_ns);
 		}
 	}
 	return res;
@@ -300,6 +306,29 @@ conv_readiness_apply(struct conv_readiness *r, const struct conv_readiness_event
 			const uint32_t res = enter(r, XRT_CONV_STATE_WARMING, CONV_REASON_UPDATING, now);
 			r->restarting = false;
 			return res | CONV_RD_ACT_WARM;
+		}
+		// A FAILED row follows too: the update may replace what failed, and a
+		// warm cut short by the closing host replies (a failure) before the
+		// host's exit is seen. RESOURCES waits for a budget change instead.
+		if (s == XRT_CONV_STATE_FAILED && r->reason != XRT_CONV_FAIL_RESOURCES) {
+			if (r->reason == XRT_CONV_FAIL_CRASH_LOOP) {
+				clear_crashes(r);
+			}
+			const uint32_t res = enter(r, XRT_CONV_STATE_WARMING, CONV_REASON_UPDATING, now);
+			r->restarting = false;
+			r->retry_due_ns = 0;
+			r->backoff_ns = 0;
+			return res | CONV_RD_ACT_WARM;
+		}
+		return CONV_RD_IGNORED;
+
+	case CONV_EV_PROVIDER_RETRYABLE:
+		// The failure was recorded without a timer; the provider now says a
+		// retry can succeed. Arm the backoff (the state stays FAILED).
+		if (s == XRT_CONV_STATE_FAILED && r->retry_due_ns == 0 && r->reason != XRT_CONV_FAIL_RESOURCES) {
+			r->retryable = true;
+			arm_backoff(r, now);
+			return CONV_RD_RETRY_ARMED;
 		}
 		return CONV_RD_IGNORED;
 

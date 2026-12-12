@@ -16,6 +16,8 @@
  *   --fake-exit-at-start <code>    exit with <code> before saying hello (10 = ABI reject, ...)
  *   --fake-update-after <n>        exit(20) ("closed for update") when the n-th convert arrives
  *   --fake-update-once <file>      ... only when <file> does not exist (it is created first)
+ *   --fake-platform-absent 1       provider status PLATFORM_ABSENT until the first warm; that warm
+ *                                  finds the platform, and the host bumps its generation
  *   --fake-binary-log <file>       append the provider binary path this process was given
  *   --fake-stderr <text>           print <text> to stderr at start (the proxy's log_path)
  *                                  (CONV_HOST_ARG_BINARY), one line per start
@@ -88,6 +90,7 @@ static unsigned g_hang_after = 0;
 static unsigned g_update_after = 0;
 static const char *g_update_once = NULL;
 static uint32_t g_state = XRT_CONV_STATE_INSTALLED;
+static unsigned g_platform_absent = 0; //!< --fake-platform-absent: cleared by the first warm
 static uint64_t g_luid = 0;
 //! --fake-require-cpu-outputs 1: refuse an ALLOC_OUTPUTS without CONV_HOST_ALLOC_OUTPUTS_CPU (#2153).
 static unsigned g_require_cpu_outputs = 0;
@@ -391,7 +394,7 @@ handle(const struct conv_host_wire_frame *f, const uint8_t *payload, const uint6
 		struct conv_host_wire_provider_status r;
 		conv_host_wire_init(&r, sizeof(r));
 		r.reported = 1;
-		r.state = 1; // XRT_PLUGIN_PLATFORM_STATE_READY
+		r.state = g_platform_absent != 0 ? 2u : 1u; // PLATFORM_ABSENT : READY
 		r.flags = XRT_CONV_PROVIDER_FLAG_FALLBACK;
 		conv_host_wire_set_str(r.hint, sizeof(r.hint), "scripted test host");
 		send_frame(f->type | CONV_HOST_MSG_REPLY_BIT, rid, &r, sizeof(r), NULL, 0);
@@ -401,6 +404,16 @@ handle(const struct conv_host_wire_frame *f, const uint8_t *payload, const uint6
 		sleep_ms(g_warm_ms);
 		g_state = XRT_CONV_STATE_READY;
 		reply_status(f->type, rid, 0);
+		if (g_platform_absent != 0) {
+			// The warm found the platform (leia-conversion refreshes NeurD's
+			// presence on every warm): the describe moved, say so.
+			g_platform_absent = 0;
+			struct conv_host_wire_state_changed sc;
+			conv_host_wire_init(&sc, sizeof(sc));
+			sc.cap_id = 0;
+			sc.generation = 2;
+			send_frame(CONV_HOST_MSG_STATE_CHANGED, 0, &sc, sizeof(sc), NULL, 0);
+		}
 		break;
 	case CONV_HOST_MSG_EVICT:
 		g_state = XRT_CONV_STATE_INSTALLED;
@@ -590,6 +603,8 @@ main(int argc, char **argv)
 			g_update_after = (unsigned)strtoul(v, NULL, 10);
 		} else if (strcmp(k, "--fake-update-once") == 0) {
 			g_update_once = v;
+		} else if (strcmp(k, "--fake-platform-absent") == 0) {
+			g_platform_absent = (unsigned)strtoul(v, NULL, 10);
 		} else if (strcmp(k, "--fake-require-cpu-outputs") == 0) {
 			g_require_cpu_outputs = (unsigned)strtoul(v, NULL, 10);
 		} else if (strcmp(k, "--fake-exit-at-start") == 0) {
