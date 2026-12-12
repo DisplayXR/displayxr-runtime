@@ -168,10 +168,10 @@ class Guide:
         if self._lost_since is not None and t - self._lost_since >= 0.6:
             return self._say(t, "can't see the screen")
         self._flat_since = (self._flat_since if self._flat_since is not None else t) if st == "flat" else None
+        if self.pass_ == "position":           # its distance / height / side checks come before "tracking lost"
+            return self._position_cue(t, st)
         if self._flat_since is not None and t - self._flat_since >= 0.3:
             return self._say(t, "tracking lost")
-        if self.pass_ == "position":
-            return self._position_cue(t, st)
         if reflection >= 0.5 and st != "noscreen":
             return self._say(t, "reflection")
         if self.pass_ == "lag":

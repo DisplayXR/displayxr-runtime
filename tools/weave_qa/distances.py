@@ -70,14 +70,26 @@ def load(root, only=None):
         if only is not None and not any(abs(float(m.group(1)) - c) < 1e-6 for c in only):
             continue
         seen.add(float(m.group(1)))
-        runs = series.load_runs(sorted(glob.glob(os.path.join(d, "run_*"))))
-        if not runs:
+        # A reused folder can hold both an earlier --repeat's run_* folders and a later single run
+        # (or the other way round): the newer of the two is this distance's result.
+        run_dirs = [r for r in sorted(glob.glob(os.path.join(d, "run_*"))) if _report_time(r) is not None]
+        own = _report_time(d)
+        if own is not None and (not run_dirs or own > max(_report_time(r) for r in run_dirs)):
             runs = series.load_runs([d])
+        else:
+            runs = series.load_runs(run_dirs)
         out.append((float(m.group(1)), runs))
     for c in only or ():
         if not any(abs(c - s) < 1e-6 for s in seen):
             out.append((float(c), []))
     return sorted(out)
+
+
+def _report_time(d):
+    """When d's sweep report was written, or None without one."""
+    ts = [os.path.getmtime(p) for p in (os.path.join(d, s, "sweep_report.json") for s in ("sweep", "live"))
+          if os.path.isfile(p)]
+    return max(ts) if ts else None
 
 
 def _mean(rows, key):
@@ -96,12 +108,18 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
         for key, _, _, _ in series.MEASURES:
             row[key] = _mean(read, key)
         row["windows_read"] = int(sum(m["windows_read"] for m in ms))
-        verdicts = [m["passed"] for m in read if m["passed"] is not None]
-        row["passed"] = (all(verdicts) if verdicts else None)
+        off = [m for m in read if m["dist_mm"] is not None and abs(m["dist_mm"] - target) > tol_mm]
+        off_names = {m["name"] for m in off}
+        # Only a measured run at this distance can decide it: a run that read nothing, could not be
+        # measured, or was taken at another distance is unknown, and an unknown run keeps the
+        # distance from passing; a FAIL needs a measured, in-tolerance failure (Copilot on #2987).
+        judged = [m["passed"] for m in read if m["passed"] is not None and m["name"] not in off_names]
+        unmeasured = [m["name"] for m in ms if not m["windows_read"] or m["passed"] is None]
+        row["passed"] = (False if any(p is False for p in judged) else
+                         None if (not judged or len(judged) < len(ms)) else True)
         row["x_range_mm"] = ([min(m["x_range_mm"][0] for m in read if m["x_range_mm"]),
                               max(m["x_range_mm"][1] for m in read if m["x_range_mm"])]
                              if any(m["x_range_mm"] for m in read) else None)
-        off = [m for m in read if m["dist_mm"] is not None and abs(m["dist_mm"] - target) > tol_mm]
         row["off_distance"] = [m["name"] for m in off]
         row["series"] = None
         if len(ms) > 1:
@@ -109,8 +127,9 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
             row["series"] = {"verdict": s["verdict"], "problems": s["problems"]}
         if not read:
             problems.append(f"{cm:g} cm: no readings")
-        elif row["passed"] is None:
-            problems.append(f"{cm:g} cm: the run could not be measured (too little of the sweep was readable)")
+        elif unmeasured:
+            what = f"run(s) {', '.join(unmeasured)}" if len(ms) > 1 else "the run"
+            problems.append(f"{cm:g} cm: {what} could not be measured (too little of the sweep was readable)")
         for m in off:
             what = f"run {m['name']}" if len(ms) > 1 else "the run"
             problems.append(f"{cm:g} cm: {what} was at {m['dist_mm'] / 10:.0f} cm (more than "
