@@ -20,7 +20,7 @@ the comparison sharper.
 
 Baselines live in %LOCALAPPDATA%\\DisplayXR\\weave_qa\\baselines\\NAME.json. The comparison is
 written next to the new run as baseline_<NAME>.html / .json; the exit code is 1 when any
-measure got worse.
+measure got worse, 2 when a measure has no reading on one side (INCOMPLETE) or nothing was readable.
 """
 import argparse
 import glob
@@ -123,13 +123,18 @@ def collect(path, limit=15.0):
                 r = json.load(f)
             info = {"target": r.get("target"), "levels": r.get("levels"), "calibration": r.get("calibration"),
                     "started": r.get("started")}
+    # A run with nothing readable is no evidence either way: it is left out, and a path with no
+    # readable run at all cannot be a baseline or be compared (Copilot on #2987).
+    read = [r for r in rows if r["windows_read"]]
+    if not read:
+        raise ValueError(f"nothing readable under {path}: no window of any run could be read")
     value, spread = {}, {}
     for key, *_ in MEASURES + [(k, None, None) for k, _, _ in CONTEXT]:
-        vals = [r[key] for r in rows if r.get(key) is not None]
+        vals = [r[key] for r in read if r.get(key) is not None]
         value[key] = float(np.median(vals)) if vals else None
         spread[key] = float(max(vals) - min(vals)) if len(vals) > 1 else None
-    return {"runs": rows, "n": len(rows), "value": value, "spread": spread, "info": info,
-            "passed": [r["passed"] for r in rows]}
+    return {"runs": rows, "n": len(read), "value": value, "spread": spread, "info": info,
+            "passed": [r["passed"] for r in rows], "unread": [r["name"] for r in rows if not r["windows_read"]]}
 
 
 def save(name, path, runtime_json=None, limit=15.0, directory=DIR):
@@ -182,8 +187,13 @@ def compare(base, new):
     if base.get("n", 1) < 2 and new.get("n", 1) < 2:
         out["notes"].append("one run on each side: the tolerances are the repeatability rule's, not measured noise; "
                             "a --repeat series on each side compares more sharply")
+    for side, c in (("baseline", base), ("new run", new)):
+        if c.get("unread"):
+            out["notes"].append(f"the {side} has run(s) with nothing readable, left out: {', '.join(c['unread'])}")
     out["worse"] = [m["label"] for m in out["measures"] if m["verdict"] == "WORSE"]
-    out["verdict"] = "WORSE" if out["worse"] else "NO REGRESSION"
+    out["missing"] = [m["label"] for m in out["measures"] if m["verdict"] == "no reading"]
+    # a measure with no reading on one side is not evidence of no regression
+    out["verdict"] = "WORSE" if out["worse"] else "INCOMPLETE" if out["missing"] else "NO REGRESSION"
     return out
 
 
@@ -213,7 +223,7 @@ def write(out_dir, res, base, new):
     vrows = "".join(f"<tr><td>{e(k)}</td><td>{e(str(vb.get(k)))}</td><td>{e(str(vn.get(k)))}</td></tr>"
                     for k in ("runtime", "leia_plugin", "sr_tracker", "machine"))
     notes = "".join(f"<li>{e(n)}</li>" for n in res["notes"])
-    v_cls = "bad" if res["verdict"] == "WORSE" else "ok"
+    v_cls = {"WORSE": "bad", "NO REGRESSION": "ok"}.get(res["verdict"], "")
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><title>Weave QA vs baseline {e(res["baseline"])}</title>'
             f'<style>{series.CSS}</style></head><body><main><h1>Weave QA against baseline "{e(res["baseline"])}"</h1>'
@@ -257,19 +267,27 @@ def main():
     sub.add_parser("list")
     a = ap.parse_args()
     if a.cmd == "save":
-        print("saved", save(a.name, a.path, a.runtime_json))
+        try:
+            print("saved", save(a.name, a.path, a.runtime_json))
+        except (FileNotFoundError, ValueError) as e:
+            print("not saved:", e)
+            return 2
         return 0
     if a.cmd == "list":
         for p in sorted(glob.glob(os.path.join(DIR, "*.json"))):
             b = json.load(open(p))
             print(f"{b['name']}: {b['n']} run(s), saved {b['saved']}, {b.get('versions')}")
         return 0
-    res, page = compare_dir(a.name, a.path, a.runtime_json, out=a.out)
-    print(res["verdict"], "-", ", ".join(res["worse"]) if res["worse"] else "")
+    try:
+        res, page = compare_dir(a.name, a.path, a.runtime_json, out=a.out)
+    except (FileNotFoundError, ValueError) as e:
+        print("could not compare:", e)
+        return 2
+    print(res["verdict"], "-", ", ".join(res["worse"] or res["missing"]))
     for n in res["notes"]:
         print(" -", n)
     print("wrote", page)
-    return 1 if res["verdict"] == "WORSE" else 0
+    return 1 if res["verdict"] == "WORSE" else 2 if res["verdict"] == "INCOMPLETE" else 0
 
 
 if __name__ == "__main__":
