@@ -1,0 +1,2 @@
+Fixture licence v1 for DisplayXR PR 2979 testing. Not a real licence.
+It grants nothing and binds no one.
