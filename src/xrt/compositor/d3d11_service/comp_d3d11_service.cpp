@@ -8441,6 +8441,9 @@ init_client_render_resources(struct d3d11_service_system *sys,
 						// Per CHAIN, never the device (DXR_APP_HWND_LATENCY).
 						sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(sys->split_active));
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+						// A queue of N holds a frame N-1 periods past the first
+						// vblank it could reach: start the forward horizon there.
+						res->weave_lat.po_seed((int)dxr_app_hwnd_latency(sys->split_active) - 1);
 					}
 				}
 				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), svc_out_device(sys),
