@@ -330,6 +330,9 @@ fake_stream_destroy(struct xrt_conversion_plugin_instance *inst, uint64_t stream
 	struct conv_fake_provider *f = fp(inst);
 	(void)stream;
 	enter_s(f);
+	if (f->stream_destroy_ms != 0) {
+		sleep_ms(f->stream_destroy_ms);
+	}
 	os_mutex_lock(&f->mtx);
 	f->streams_destroyed++;
 	os_mutex_unlock(&f->mtx);

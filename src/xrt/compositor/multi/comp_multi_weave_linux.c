@@ -168,6 +168,140 @@ DEBUG_GET_ONCE_BOOL_OPTION(dxr_weave_output_linear, "DXR_WEAVE_OUTPUT_LINEAR", f
 // See the file header (stage B sync_file fences) for why NVIDIA defaults off.
 DEBUG_GET_ONCE_TRISTATE_OPTION(dxr_linux_weave_sync_fd, "DXR_LINUX_WEAVE_SYNC_FD")
 
+// Stage timers for the stage-B (dma-buf) submit: DXR_LINUX_WEAVE_STAGE_LOG=<n>
+// logs the mean and max of each stage every n submits (at most once a second);
+// unset or 0 and not even a clock is read. Wall time on the IPC thread, so a stage that ends in a wait
+// carries that wait -- which is what the present-owner pays before its reply.
+// The state is per thread: a submit begins and ends on its client's IPC
+// thread, and two clients' submits run under different weave mutexes.
+DEBUG_GET_ONCE_NUM_OPTION(dxr_linux_weave_stage_log, "DXR_LINUX_WEAVE_STAGE_LOG", 0)
+
+// Lifted rects complete after the IPC reply of a synchronous weave, on their own
+// thread (default ON). 0 completes them before the reply, as before (the A/B).
+DEBUG_GET_ONCE_BOOL_OPTION(dxr_linux_weave_lift_async, "DXR_LINUX_WEAVE_LIFT_ASYNC", true)
+
+//! The stage log's floor between two lines (it is a U_LOG_W: visible by default).
+#define WEAVE_STAGE_LOG_MIN_INTERVAL_NS 1000000000LL
+
+enum weave_stage
+{
+	WST_JOIN,    //!< waiting for the previous frame's deferred lift completion
+	WST_PREV,    //!< the previous frame's fence (stage-B async completion)
+	WST_IMPORT,  //!< input / overlay dma-buf import (cache)
+	WST_ACQUIRE, //!< the client's acquire sync_file (CPU poll without SYNC_FD)
+	WST_RECORD,  //!< record + vkQueueSubmit of the weave (lift snapshot, DP)
+	WST_GPU,     //!< waiting the weave fence (synchronous completion)
+	WST_LIFT,    //!< comp_multi_weave_lift_complete (snapshot -> conversion)
+	WST_TAIL,    //!< the rest, up to the return
+	WST_COUNT,
+};
+
+static const char *const weave_stage_names[WST_COUNT] = {"join",   "prev", "import", "acquire",
+                                                         "record", "gpu",  "lift",   "tail"};
+
+static _Thread_local struct
+{
+	bool active;
+	int64_t start_ns, mark_ns, last_start_ns, last_log_ns;
+	int64_t cur[WST_COUNT];
+	int64_t sum[WST_COUNT], max[WST_COUNT];
+	int64_t sum_total, max_total, sum_interval, max_interval;
+	uint32_t n, n_interval, n_failed;
+} g_wst;
+
+static void
+weave_stage_begin(void)
+{
+	if (debug_get_num_option_dxr_linux_weave_stage_log() <= 0) {
+		return;
+	}
+	const int64_t now = os_monotonic_get_ns();
+	if (g_wst.last_start_ns != 0) {
+		const int64_t iv = now - g_wst.last_start_ns;
+		g_wst.sum_interval += iv;
+		g_wst.max_interval = iv > g_wst.max_interval ? iv : g_wst.max_interval;
+		g_wst.n_interval++;
+	}
+	g_wst.last_start_ns = now;
+	g_wst.start_ns = now;
+	g_wst.mark_ns = now;
+	memset(g_wst.cur, 0, sizeof(g_wst.cur));
+	g_wst.active = true;
+}
+
+static void
+weave_stage_mark(enum weave_stage s)
+{
+	if (!g_wst.active) {
+		return;
+	}
+	const int64_t now = os_monotonic_get_ns();
+	g_wst.cur[s] += now - g_wst.mark_ns;
+	g_wst.mark_ns = now;
+}
+
+static void
+weave_stage_end(struct multi_compositor *mc, bool ok)
+{
+	if (!g_wst.active) {
+		return;
+	}
+	weave_stage_mark(WST_TAIL);
+	g_wst.active = false;
+	const int64_t total = g_wst.mark_ns - g_wst.start_ns;
+	for (int i = 0; i < WST_COUNT; i++) {
+		g_wst.sum[i] += g_wst.cur[i];
+		g_wst.max[i] = g_wst.cur[i] > g_wst.max[i] ? g_wst.cur[i] : g_wst.max[i];
+	}
+	g_wst.sum_total += total;
+	g_wst.max_total = total > g_wst.max_total ? total : g_wst.max_total;
+	g_wst.n_failed += ok ? 0u : 1u;
+	const int64_t every = debug_get_num_option_dxr_linux_weave_stage_log();
+	if (++g_wst.n < (uint32_t)(every > 0 ? every : 1)) {
+		return;
+	}
+	// At most one line a second, whatever n is (=1 would warn per submit);
+	// the means then cover every submit since the last line.
+	if (g_wst.last_log_ns != 0 && g_wst.mark_ns - g_wst.last_log_ns < WEAVE_STAGE_LOG_MIN_INTERVAL_NS) {
+		return;
+	}
+	char line[512];
+	int at = 0;
+	const double n = (double)g_wst.n;
+	for (int i = 0; i < WST_COUNT && at < (int)sizeof(line); i++) {
+		at += snprintf(line + at, sizeof(line) - (size_t)at, "%s%s %.2f (max %.2f)", i ? ", " : "",
+		               weave_stage_names[i], (double)g_wst.sum[i] / n / 1e6, (double)g_wst.max[i] / 1e6);
+	}
+	const double iv = g_wst.n_interval > 0 ? (double)g_wst.sum_interval / g_wst.n_interval / 1e6 : 0.0;
+	// The deferred lift completions since the last line (lift_oth's own stats).
+	uint32_t an = 0;
+	int64_t asum = 0, amax = 0, jsum = 0;
+	if (mc->weave.lift_oth_initialized) {
+		os_thread_helper_lock(&mc->weave.lift_oth);
+		an = mc->weave.lift_async_n;
+		asum = mc->weave.lift_async_ns_sum;
+		amax = mc->weave.lift_async_ns_max;
+		jsum = mc->weave.lift_join_ns_sum;
+		mc->weave.lift_async_n = 0;
+		mc->weave.lift_async_ns_sum = 0;
+		mc->weave.lift_async_ns_max = 0;
+		mc->weave.lift_join_ns_sum = 0;
+		os_thread_helper_unlock(&mc->weave.lift_oth);
+	}
+	U_LOG_W(
+	    "weave(#1699) stages: %u submits (%u failed), %.1f/s; submit %.2f ms (max %.2f) = %s | "
+	    "between submit starts %.2f ms (max %.2f) | lift after the reply: %u, %.2f ms (max %.2f), "
+	    "joined %.2f ms/submit",
+	    g_wst.n, g_wst.n_failed, iv > 0.0 ? 1000.0 / iv : 0.0, (double)g_wst.sum_total / n / 1e6,
+	    (double)g_wst.max_total / 1e6, line, iv, (double)g_wst.max_interval / 1e6, an,
+	    an > 0 ? (double)asum / an / 1e6 : 0.0, (double)amax / 1e6, (double)jsum / n / 1e6);
+	const int64_t keep_last = g_wst.last_start_ns;
+	const int64_t logged_at = g_wst.mark_ns;
+	memset(&g_wst, 0, sizeof(g_wst));
+	g_wst.last_start_ns = keep_last;
+	g_wst.last_log_ns = logged_at;
+}
+
 #define WEAVE_VENDOR_ID_NVIDIA 0x10de
 
 /*
@@ -1520,6 +1654,124 @@ weave_release_slot(struct vk_bundle *vk,
 	}
 }
 
+/*
+ *
+ * Deferred lift completion (mc->weave.lift_oth; comp_multi_private.h).
+ *
+ * comp_multi_weave_lift_complete hands each lifted rect's snapshot to its
+ * conversion stream: vk_conv_gpu_copy_from_vk, a submit + host wait of its
+ * own under the glue's one-job-at-a-time lock. After a synchronous weave it
+ * ran before the IPC reply, so the present-owner waited for it every frame:
+ * 10-13 ms of a 16-20 ms submit at fullscreen 1080p on an RTX 3090 while the
+ * conversion ran, which pinned the browser at 30 fps on a 60 Hz panel. It
+ * needs only the weave's fence (waited before the reply), never the reply, so
+ * it now runs on lift_oth while the present-owner renders its next frame.
+ *
+ */
+
+static void *
+weave_lift_thread(void *ptr)
+{
+	struct multi_compositor *mc = (struct multi_compositor *)ptr;
+	struct os_thread_helper *oth = &mc->weave.lift_oth;
+	os_thread_helper_name(oth, "weave_lift");
+	os_thread_helper_lock(oth);
+	for (;;) {
+		if (mc->weave.lift_job) {
+			// A job queued before a stop still runs: _begin / _fini must
+			// never find that frame in flight.
+			os_thread_helper_unlock(oth);
+			const int64_t t0 = os_monotonic_get_ns();
+			comp_multi_weave_lift_complete(&mc->weave.lift);
+			const int64_t dt = os_monotonic_get_ns() - t0;
+			os_thread_helper_lock(oth);
+			mc->weave.lift_job = false;
+			mc->weave.lift_async_ns_sum += dt;
+			mc->weave.lift_async_ns_max =
+			    dt > mc->weave.lift_async_ns_max ? dt : mc->weave.lift_async_ns_max;
+			mc->weave.lift_async_n++;
+			os_thread_helper_signal_locked(oth); // the joiner, if one waits
+			continue;
+		}
+		if (!os_thread_helper_is_running_locked(oth)) {
+			break;
+		}
+		os_thread_helper_wait_locked(oth);
+	}
+	os_thread_helper_unlock(oth);
+	return NULL;
+}
+
+//! Wait for a deferred completion still queued or running (weave mutex held).
+static void
+weave_lift_join(struct multi_compositor *mc)
+{
+	if (!mc->weave.lift_oth_initialized) {
+		return;
+	}
+	struct os_thread_helper *oth = &mc->weave.lift_oth;
+	os_thread_helper_lock(oth);
+	if (mc->weave.lift_job) {
+		const int64_t t0 = os_monotonic_get_ns();
+		while (mc->weave.lift_job) {
+			os_thread_helper_wait_locked(oth);
+		}
+		mc->weave.lift_join_ns_sum += os_monotonic_get_ns() - t0;
+	}
+	os_thread_helper_unlock(oth);
+}
+
+/*!
+ * Queue the completion of the weave whose fence just signalled on lift_oth
+ * (weave mutex held, nothing queued: every caller joined first). False = run
+ * it inline (disabled, nothing lifted, or the thread could not start).
+ */
+static bool
+weave_lift_defer(struct multi_compositor *mc)
+{
+	if (!mc->weave.lift.in_flight || !debug_get_bool_option_dxr_linux_weave_lift_async()) {
+		return false;
+	}
+	struct os_thread_helper *oth = &mc->weave.lift_oth;
+	if (!mc->weave.lift_oth_initialized) {
+		if (mc->weave.lift_oth_failed) {
+			return false; // tried once for this compositor: inline from now on
+		}
+		bool started = os_thread_helper_init(oth) == 0;
+		if (started && os_thread_helper_start(oth, weave_lift_thread, mc) != 0) {
+			os_thread_helper_destroy(oth);
+			started = false;
+		}
+		if (!started) {
+			// Latched, like engine_failed: not retried (and logged) per frame.
+			mc->weave.lift_oth_failed = true;
+			U_LOG_W("weave(#1699): lift completion thread did not start — completing inline");
+			return false;
+		}
+		mc->weave.lift_oth_initialized = true;
+		U_LOG_W(
+		    "weave(#1699): lifted rects complete after the reply, on their own thread "
+		    "(DXR_LINUX_WEAVE_LIFT_ASYNC=0 completes them before it)");
+	}
+	os_thread_helper_lock(oth);
+	mc->weave.lift_job = true;
+	os_thread_helper_signal_locked(oth);
+	os_thread_helper_unlock(oth);
+	return true;
+}
+
+//! Teardown: finish a queued completion, then end the thread (weave mutex held).
+static void
+weave_lift_thread_fini(struct multi_compositor *mc)
+{
+	if (!mc->weave.lift_oth_initialized) {
+		return;
+	}
+	weave_lift_join(mc);
+	os_thread_helper_destroy(&mc->weave.lift_oth); // signals stop and joins
+	mc->weave.lift_oth_initialized = false;
+}
+
 /*!
  * Wait the previous frame's final fence if it is still pending (stage B
  * leaves it so; a timed-out stage-A wait does too). Bounded: a wedged GPU must
@@ -1527,17 +1779,24 @@ weave_release_slot(struct vk_bundle *vk,
  * signalled, in which case nothing it guards (command buffers, scratch, cache
  * slots, the output) may be touched, and the submit is refused.
  *
+ * Joins a deferred lift completion first, so completions stay in order. With
+ * @p defer_lift (the synchronous completion right before the IPC reply) this
+ * frame's lift completion is queued on lift_oth instead of run here.
+ *
  * Deliberately NOT under vk_queue_lock: a fence wait is not a queue operation,
  * and holding the service's queue lock for up to a second would stall every
  * other client's submits behind this one.
  */
 static bool
-weave_wait_prev_frame(struct vk_bundle *vk, struct multi_compositor *mc)
+weave_wait_prev_frame(struct vk_bundle *vk, struct multi_compositor *mc, bool defer_lift)
 {
+	weave_lift_join(mc);
+	weave_stage_mark(WST_JOIN);
 	if (!mc->weave.fence_pending) {
 		return true;
 	}
 	VkResult ret = vk->vkWaitForFences(vk->device, 1, &mc->weave.fence, VK_TRUE, WEAVE_FENCE_TIMEOUT_NS);
+	weave_stage_mark(WST_GPU);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): previous weave still not complete after 1 s (%s) — refusing this submit",
 		        vk_result_string(ret));
@@ -1547,7 +1806,10 @@ weave_wait_prev_frame(struct vk_bundle *vk, struct multi_compositor *mc)
 	mc->weave.fence_pending = false;
 	// XR_DXR_lift §6: that weave's lifted rects are done -- snapshots go to
 	// their streams, profiles are read, pins drop (no-op without lifted rects).
-	comp_multi_weave_lift_complete(&mc->weave.lift);
+	if (!defer_lift || !weave_lift_defer(mc)) {
+		comp_multi_weave_lift_complete(&mc->weave.lift);
+	}
+	weave_stage_mark(WST_LIFT);
 	return true;
 }
 
@@ -3777,6 +4039,7 @@ weave_run_frame(struct vk_bundle *vk,
 		(void)xrt_display_processor_vk_weave_submitted(dp_vk, vk->main_queue->queue);
 	}
 	vk_queue_unlock(vk->main_queue);
+	weave_stage_mark(WST_RECORD);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkQueueSubmit failed: %s", vk_result_string(ret));
 		return false;
@@ -3798,7 +4061,9 @@ weave_run_frame(struct vk_bundle *vk,
 		}
 	}
 	if (synchronous) {
-		if (!weave_wait_prev_frame(vk, mc)) {
+		// The reply follows: this frame's lifted rects complete after it, on
+		// lift_oth (the next submit joins them).
+		if (!weave_wait_prev_frame(vk, mc, true)) {
 			return false; // stays pending; the next submit re-waits it
 		}
 		if (signal_release) {
@@ -4019,7 +4284,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 
 	bool ok = false;
 	do {
-		if (!weave_ensure_engine(vk, mc) || !weave_wait_prev_frame(vk, mc)) {
+		if (!weave_ensure_engine(vk, mc) || !weave_wait_prev_frame(vk, mc, false)) {
 			break;
 		}
 
@@ -4185,6 +4450,7 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 
 	weave_ensure_mutex(mc);
 	os_mutex_lock(&mc->weave.mutex);
+	weave_stage_begin();
 
 	// XR_DXR_lift §6: this submit's lifted rects (valid for exactly one submit).
 	struct weave_lift_set lift;
@@ -4207,9 +4473,10 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 		}
 		// Frame N-1 must be complete before its command buffers, scratch and
 		// cache slots are reused (the stage-B completion model).
-		if (!weave_wait_prev_frame(vk, mc)) {
+		if (!weave_wait_prev_frame(vk, mc, false)) {
 			break;
 		}
+		weave_stage_mark(WST_PREV);
 
 		struct comp_multi_weave_linux_slot *in_slot =
 		    weave_cache_acquire(vk, mc, mc->weave.in_slots, in_fd, in, in->width, in->height, "input");
@@ -4239,6 +4506,8 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 			}
 		}
 
+		weave_stage_mark(WST_IMPORT);
+
 		// Last step before recording: the acquire fence (consumed here on
 		// every path, so no refusal below may leave it open).
 		bool wait_acquire = false;
@@ -4247,6 +4516,7 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 		if (!weave_take_acquire_fence(vk, mc, fence, &wait_acquire)) {
 			break;
 		}
+		weave_stage_mark(WST_ACQUIRE);
 
 		const bool want_dmabuf_out = weave_want_dmabuf_output(vk, mc, true);
 		int release_fd = -1;
@@ -4266,6 +4536,7 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 		ok = true;
 	} while (false);
 
+	weave_stage_end(mc, ok);
 	os_mutex_unlock(&mc->weave.mutex);
 
 	weave_close_fd(&in_fd);
@@ -4612,6 +4883,9 @@ comp_multi_weave_fini(struct multi_compositor *mc)
 	}
 	struct vk_bundle *vk = weave_get_vk(mc);
 	os_mutex_lock(&mc->weave.mutex);
+	// A lift completion deferred to lift_oth finishes first, then the thread
+	// ends: nothing below may run under it.
+	weave_lift_thread_fini(mc);
 	if (vk != NULL) {
 		if (mc->weave.engine_initialized) {
 			// Stage B leaves the last frame in flight (and a timed-out stage-A
