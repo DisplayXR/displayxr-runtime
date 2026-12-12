@@ -1883,6 +1883,7 @@ struct build
 	const struct dxr_env *env;
 	struct dxr_plan *p;
 	bool no_runtime;
+	bool prereqs_of_current;
 	const struct dxr_acceptance *accepted;
 	int n_accepted;
 	const cJSON *runtime;
@@ -2269,7 +2270,7 @@ refuse_runtime_step(struct build *b, struct dxr_step *s, const char *who)
  * returned so the caller leaves the item out too.
  */
 static bool
-plan_externals(struct build *b, const cJSON *item, bool install_assets, bool needed)
+plan_externals(struct build *b, const cJSON *item, bool install_assets, bool needed, bool missing_only)
 {
 	bool blocked = false;
 	const cJSON *r;
@@ -2344,7 +2345,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		// Installed when absent. A present one only when the catalog replaces
 		// its edition, and only while the item itself is being installed: the
 		// catalog never reaches for a prerequisite on its own.
-		if (asset == NULL || !install_assets || (met && !replaceable)) {
+		if (asset == NULL || !install_assets || (met && (!replaceable || missing_only))) {
 			continue;
 		}
 		if (keep) {
@@ -2438,6 +2439,7 @@ build_plan(const struct dxr_catalog *c,
 	b->no_runtime = opts != NULL && opts->no_runtime;
 	b->accepted = opts != NULL ? opts->accepted : NULL;
 	b->n_accepted = opts != NULL ? opts->n_accepted : 0;
+	b->prereqs_of_current = opts != NULL && opts->prereqs_of_current && mode == DXR_PLAN_INSTALL;
 	b->runtime = dxr_runtime_item(c);
 	const cJSON *x = n_targets == 1 ? targets[0] : NULL;
 	char buf[640], note[160];
@@ -2533,7 +2535,7 @@ build_plan(const struct dxr_catalog *c,
 		if (incompatible(b, x, rt_eff, rt_moves, buf, sizeof(buf), note, sizeof(note))) {
 			set_gate(p, DXR_GET_INCOMPATIBLE, buf);
 		}
-		(void)plan_externals(b, x, true, true);
+		(void)plan_externals(b, x, true, true, false);
 	}
 
 	for (int i = 0; i < b->n; i++) {
@@ -2568,13 +2570,27 @@ build_plan(const struct dxr_catalog *c,
 			(void)snprintf(buf, sizeof(buf), "%s: %s", s.label, s.reason);
 			set_gate(p, DXR_GET_NOT_FETCHABLE, buf);
 		}
-		if (plan_externals(b, nd->item, dxr_step_needs_work(&s), nd->needed)) {
+		// A named item that is current still gets a MISSING prerequisite when the
+		// caller asks (`install <id>`, prereqs_of_current): accepting a licence
+		// later must be able to install what was declined.
+		const bool item_work = dxr_step_needs_work(&s);
+		const bool current_target =
+		    !item_work && b->prereqs_of_current && nd->is_target && s.state == DXR_ST_OK && !is_runtime;
+		const int steps_before = b->p->n;
+		if (plan_externals(b, nd->item, item_work || current_target, nd->needed, current_target)) {
 			// Not needed (detected hardware), and a prerequisite's licence is not
 			// accepted: the item is left out with it, and the rest goes on.
 			s.state = DXR_ST_NOT_FETCHABLE;
 			s.left_for_acceptance = true;
 			append_reason(&s, "a prerequisite's licence is not accepted");
 			p->skipped_for_acceptance++; // the caller is told: plan JSON `left_out_for_acceptance`
+		}
+		if (current_target) {
+			for (int k = steps_before; k < b->p->n; k++) {
+				if (dxr_step_needs_work(&b->p->steps[k])) {
+					p->prerequisites_only = true;
+				}
+			}
 		}
 		push_step(b, &s);
 	}
@@ -2758,6 +2774,8 @@ dxr_plan_json(const struct dxr_plan *p)
 	cJSON_AddNumberToObject(o, "total_size", p->total_size);
 	cJSON_AddNumberToObject(o, "total_download", p->total_download);
 	cJSON_AddBoolToObject(o, "needs_acceptance", p->needs_acceptance > 0 || p->skipped_for_acceptance > 0);
+	// `install <id>` of a current item that only installs a missing prerequisite.
+	cJSON_AddBoolToObject(o, "prerequisites_only", p->prerequisites_only);
 	// The items left out of this plan, not needed by the caller but detected or
 	// recommended, because a prerequisite's licence is not accepted: the plan
 	// still succeeds without them (exit 0 from `ensure-for`), so a caller that
@@ -2914,7 +2932,9 @@ cJSON *
 dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool outdated_only, bool fixed_runtime)
 {
 	static struct dxr_plan plan;
-	const struct dxr_plan_opts opts = {fixed_runtime, NULL, 0};
+	// As `install <id>` plans it: a current item's MISSING prerequisite is installed too
+	// (prereqs_of_current), so its row says so (action "install") and a front end can offer it.
+	const struct dxr_plan_opts opts = {fixed_runtime, NULL, 0, true};
 	cJSON *arr = cJSON_CreateArray();
 	const cJSON *it;
 	cJSON_ArrayForEach(it, c->items)
@@ -3207,7 +3227,7 @@ dxr_install_judge(const struct dxr_plan *p, bool elevated)
 	if (p->gate == DXR_GET_NOT_FETCHABLE) {
 		return DXR_INSTALL_NOT_FETCHABLE;
 	}
-	return DXR_INSTALL_PROCEED;
+	return p->prerequisites_only ? DXR_INSTALL_PREREQS_ONLY : DXR_INSTALL_PROCEED;
 }
 
 const char *
@@ -3215,6 +3235,10 @@ dxr_install_result_word(enum dxr_install_verdict v, int code)
 {
 	switch (v) {
 	case DXR_INSTALL_NOTHING: return "nothing_to_do";
+	case DXR_INSTALL_PREREQS_ONLY:
+		return code == DXR_GET_OK                   ? "prerequisite_installed"
+		       : code == DXR_GET_TERMS_NOT_RECORDED ? "prerequisite_installed_unrecorded"
+		                                            : "failed";
 	case DXR_INSTALL_INCOMPATIBLE: return "incompatible";
 	case DXR_INSTALL_NEEDS_ACCEPTANCE: return "needs_acceptance";
 	case DXR_INSTALL_NEEDS_ADMIN: return "needs_elevation";

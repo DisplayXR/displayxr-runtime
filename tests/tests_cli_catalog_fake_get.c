@@ -29,6 +29,8 @@
  *   uninstall browser   43;   uninstall <other>   42
  *   install licensed    its prerequisite "Fixture runtime" names a licence: 44 unless
  *                       --accept-license "Fixture runtime=<FAKE_TERMS_SHA>", then like open-conv
+ *   install licensed-current   the item is current; only its missing prerequisite
+ *                       "Fixture runtime" runs (`prerequisites_only`): 44 / accepted like licensed
  *   terms <name> --json the fixture licence text of "Fixture runtime" (verified); with
  *                       --catalog revised, a text of ANOTHER hash (a revised licence)
  *
@@ -255,6 +257,29 @@ install_item(const char *id, char *plan_out, size_t cap, const char **word)
 			return 44;
 		}
 		*word = is_admin() ? "installed" : "needs_elevation";
+		return is_admin() ? 0 : 50;
+	}
+	if (strcmp(id, "licensed-current") == 0) {
+		const bool need = !g_accepted;
+		(void)snprintf(
+		    plan_out, cap,
+		    "{\"for\":\"licensed-current\",\"schema\":2,\"gate\":0,\"total_size\":500,\"total_download\":500,"
+		    "\"needs_acceptance\":%s,\"prerequisites_only\":true,\"actions\":["
+		    "{\"component\":\"Fixture runtime\",\"installed\":null,\"state\":\"missing\",\"target\":\"1.0.0\","
+		    "\"size\":500,\"id\":\"licensed-current\",\"kind\":\"external\",\"action\":\"install\","
+		    "\"download\":500},"
+		    "{\"component\":\"licensed-current\",\"installed\":\"9.9.9\",\"state\":\"ok\",\"target\":\"9.9.9\","
+		    "\"size\":0,\"id\":\"licensed-current\",\"kind\":\"item\",\"action\":\"none\",\"download\":0}],"
+		    "\"prerequisites\":[{\"name\":\"Fixture runtime\",\"for\":\"licensed-current\",\"met\":false,"
+		    "\"installable\":true,\"replaceable\":false,\"action\":\"install\","
+		    "\"terms_url\":\"https://example.invalid/fixture/EULA.txt\",\"terms_sha256\":\"%s\","
+		    "\"terms_size\":24,\"terms_accepted\":%s,\"needs_acceptance\":%s}]}",
+		    need ? "true" : "false", FAKE_TERMS_SHA, need ? "false" : "true", need ? "true" : "false");
+		if (need) {
+			*word = "needs_acceptance";
+			return 44;
+		}
+		*word = is_admin() ? "prerequisite_installed" : "needs_elevation";
 		return is_admin() ? 0 : 50;
 	}
 	if (strcmp(id, "nofetch") == 0) {

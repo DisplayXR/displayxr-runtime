@@ -73,7 +73,7 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
 }
 
 /// <summary>What the main button of an item does.</summary>
-public enum CatalogAction { None, Install, Update, OpenListing }
+public enum CatalogAction { None, Install, Update, OpenListing, InstallPrerequisite }
 
 /// <summary>
 /// One item of <c>dxr-get list --json</c>. Every field is the engine's; a field an older
@@ -122,7 +122,17 @@ public sealed record CatalogItem(
         : HasUpdate && Installable ? CatalogAction.Update
         : !IsInstalled && Installable ? CatalogAction.Install
         : !IsInstalled && SafeUrl.TryHttps(Listing, out _) ? CatalogAction.OpenListing
+        : IsInstalled && Installable && MissingPrerequisite is not null ? CatalogAction.InstallPrerequisite
         : CatalogAction.None;
+
+    /// <summary>
+    /// Installed and current, but a prerequisite it needs is missing and the catalog can install it
+    /// (e.g. its licence was declined in a setup program): <c>install &lt;id&gt;</c> installs just that
+    /// prerequisite, through the licence dialog (dxr-get.md § Third-party licence acceptance). The
+    /// engine says so with the prerequisite's <c>action</c> "install" on the item's row.
+    /// </summary>
+    public CatalogPrereq? MissingPrerequisite =>
+        Prerequisites.FirstOrDefault(p => !p.Met && p.Installable && p.Action == "install");
 
     /// <summary>
     /// Only what the engine installed (a receipt) AND can remove (the engine's <c>can_uninstall</c>:
@@ -143,7 +153,7 @@ public sealed record CatalogItem(
     {
         get
         {
-            long bytes = !IsInstalled || HasUpdate
+            long bytes = !IsInstalled || HasUpdate || Action == CatalogAction.InstallPrerequisite
                 ? (Download > 0 ? Download : InstallSize > 0 ? InstallSize : Size)
                 : Size;
             return bytes > 0 ? CatalogText.Bytes(bytes) : null;

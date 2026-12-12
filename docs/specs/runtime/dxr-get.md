@@ -115,9 +115,22 @@ stops. It does not install `X` itself (the caller is doing that), and it is not 
 ### install
 
 `install X` is `ensure-for X` plus `X` itself: the same prerequisites in the same order, then
-`X`, brought to the catalog's version. It does nothing when `X` is installed at or above the
-catalog's version, and it never downgrades. Hardware detection plays no part: only what `X`
+`X`, brought to the catalog's version. It never reinstalls or downgrades `X` when `X` is
+installed at or above the catalog's version. Hardware detection plays no part: only what `X`
 requires is installed with it.
+
+**A current `X` with a missing prerequisite.** When `X` is current but an external prerequisite
+it needs is **missing** and installable (typically its licence was declined in a setup program,
+which installed `X` without it), `install X` installs **that prerequisite only**, through the
+licence gate like any other run (exit 44 until `--accept-license`). This is what "accept it later
+in the Dashboard or with `displayxr-cli catalog install`" relies on. It never *replaces* a
+present copy on the way (an edition the catalog replaces is replaced only when `X` itself is
+installed or updated), and `install --default`, `ensure-for` and `plan` are unchanged. It is
+told apart from "nothing to do": the plan carries **`prerequisites_only: true`**, the result
+word is **`prerequisite_installed`** (`prerequisite_installed_unrecorded` with exit 45), and
+the exit code is 0 as for any install. `list --json` plans each row the same way, so a current
+item's row shows that prerequisite with `action: "install"` (and `needs_acceptance`), which is
+what the Dashboard's **Install <prerequisite>** button reads.
 
 ### install --default
 
@@ -160,8 +173,10 @@ more are given (at most 32). The other verbs still take one.
   written as each finishes), the trust rules, downloads, and the service being stopped and
   started around each item that needs it.
 - **Messages.** The single-item messages, and one line per item when it ends:
-  `result: <id>: <exit code> <word>`. The word is `installed`, `nothing_to_do`, `incompatible`,
-  `needs_elevation`, `not_fetchable` or `failed` for `install`, and `uninstalled` or
+  `result: <id>: <exit code> <word>`. The word is `installed`, `prerequisite_installed` (the item
+  was current; only a missing prerequisite was installed, § install), `installed_unrecorded` /
+  `prerequisite_installed_unrecorded` (exit 45), `nothing_to_do`, `incompatible`,
+  `needs_acceptance`, `needs_elevation`, `not_fetchable` or `failed` for `install`, and `uninstalled` or
   `not_uninstalled` for `uninstall`. A front end that cannot read the exit code of each item
   (an elevated run) reads these lines from `--log-pipe`.
 - **`--json`.** One document, printed at the end, instead of one per item:

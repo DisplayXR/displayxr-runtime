@@ -794,6 +794,13 @@ struct dxr_plan_opts
 	//! `--accept-license`: the licences the caller's user accepted on this run.
 	const struct dxr_acceptance *accepted;
 	int n_accepted;
+	/*!
+	 * `install <id>`: also install a MISSING external prerequisite of a named
+	 * item that is itself current (an installable one, through the licence gate),
+	 * so "accept the licence later" can install what was declined. A present
+	 * copy is not replaced on the way: that is the item's own install or update.
+	 */
+	bool prereqs_of_current;
 };
 
 struct dxr_plan
@@ -818,6 +825,8 @@ struct dxr_plan
 	int needs_acceptance;
 	//! `install --default`: items left out of the set because a prerequisite's licence is not accepted.
 	int skipped_for_acceptance;
+	//! The named item is current and the plan's work is only its prerequisites (plan JSON `prerequisites_only`).
+	bool prerequisites_only;
 };
 
 void
@@ -911,7 +920,9 @@ dxr_uninstall_check(const struct dxr_receipt *r,
 //! What `install` does with a plan, before any download. The order is the single-item verb's.
 enum dxr_install_verdict
 {
-	DXR_INSTALL_PROCEED,          //!< run the plan
+	DXR_INSTALL_PROCEED, //!< run the plan
+	//! run the plan: the named item is current, only a missing prerequisite is installed
+	DXR_INSTALL_PREREQS_ONLY,
 	DXR_INSTALL_NOTHING,          //!< nothing to do: exit 0
 	DXR_INSTALL_INCOMPATIBLE,     //!< exit 41
 	DXR_INSTALL_NEEDS_ACCEPTANCE, //!< exit 44

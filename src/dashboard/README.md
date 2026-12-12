@@ -164,7 +164,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
 
   | Status | When | Offered |
   |---|---|---|
-  | **Installed** | present, and the catalog has the same build (or no catalog has been read: nothing is claimed) | the row's own controls; Details; Uninstall when the engine can do it |
+  | **Installed** | present, and the catalog has the same build (or no catalog has been read: nothing is claimed) | the row's own controls; Details; Uninstall when the engine can do it. When a prerequisite it needs is missing and the catalog can install it (its row's prerequisite has `met: false`, `installable: true`, `action: "install"`; typically a licence declined in a setup program), **Install &lt;prerequisite&gt;** (`CatalogAction.InstallPrerequisite`): `dxr-get install <id>`, which installs only that prerequisite for a current item, through the licence dialog like any install |
   | **Update available** | present, and the catalog has another build (`outdated` / `rebuilt`) | the same, and **Update** |
   | **Available** | in the catalog, not on this machine | **Install** (or **Get it** for a link-out item); Details |
   | **Installed separately** | present, and the catalog does not list it, or lists it but the engine did not find this copy (a dev registration, another installer, a preinstall) | the row's own controls only, and "Remove with its own uninstaller." (last line of Details) |

@@ -1210,7 +1210,29 @@ emit_change(struct ctx *c, struct change *ch, bool install)
 	const char *label = change_label(ch);
 	const int code = ch->code;
 	const bool did_change = code == 0 && cJSON_GetArraySize(ch->changed) > 0;
+	// The item was current and only a missing prerequisite was installed
+	// (dxr-get `prerequisites_only`): said as such, never "nothing to do".
+	const bool prereqs_only = install && (code == 0 || code == CLI_CATALOG_EXIT_TERMS_NOT_RECORDED) &&
+	                          cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ch->doc, "prerequisites_only"));
+	char prereq_names[400] = {0};
+	if (prereqs_only) {
+		const cJSON *q;
+		cJSON_ArrayForEach(q, cJSON_GetObjectItemCaseSensitive(ch->doc, "prerequisites"))
+		{
+			const char *act = jstr(q, "action");
+			if (jstr(q, "name") != NULL && act != NULL && strcmp(act, "install") == 0) {
+				const size_t l = strlen(prereq_names);
+				(void)snprintf(prereq_names + l, sizeof(prereq_names) - l, "%s%s", l > 0 ? ", " : "",
+				               jstr(q, "name"));
+			}
+		}
+	}
 
+	if (ch->msg[0] == '\0' && prereqs_only && code == 0) {
+		(void)snprintf(ch->msg, sizeof(ch->msg),
+		               "%s: already at the catalog's version; installed its prerequisite %s", label,
+		               prereq_names[0] ? prereq_names : "(see the plan)");
+	}
 	if (ch->msg[0] == '\0') {
 		if (code != 0) {
 			const char *detail = ch->elevated ? NULL : jstr(ch->doc, install ? "gate_reason" : "detail");
@@ -1236,6 +1258,9 @@ emit_change(struct ctx *c, struct change *ch, bool install)
 	cJSON_AddNumberToObject(item, "exit", code);
 	cJSON_AddStringToObject(item, "message", ch->msg);
 	cJSON_AddBoolToObject(item, "elevated", ch->elevated);
+	if (prereqs_only) {
+		cJSON_AddBoolToObject(item, "prerequisites_only", true);
+	}
 	cJSON *expect = cJSON_AddArrayToObject(item, "expect");
 	if (!req->json) {
 		fprintf(code == 0 ? out : err, "%s\n", ch->msg);

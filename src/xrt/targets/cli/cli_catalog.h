@@ -61,6 +61,8 @@ enum cli_catalog_exit
 	CLI_CATALOG_EXIT_NOT_INSTALLED = 42, //!< engine; also `update` of an item that is not installed
 	//! engine: a prerequisite's licence is not accepted (`--accept-license`, or the prompt was declined)
 	CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE = 44,
+	//! engine: installed, but the licence acceptance could not be recorded
+	CLI_CATALOG_EXIT_TERMS_NOT_RECORDED = 45,
 	CLI_CATALOG_EXIT_NEEDS_ELEVATION = 50, //!< engine; also "the elevation prompt was declined"
 	CLI_CATALOG_EXIT_NO_ENGINE = 60,       //!< dxr-get is not installed, or this platform (macOS) has no engine yet
 	//! dxr-get could not be started; also: several items were not started elevated, for want of a log channel
