@@ -1193,9 +1193,12 @@ comp_multi_weave_export_output(struct xrt_compositor *xc,
 	os_mutex_lock(&mc->weave.mutex);
 	bool ok = false;
 	if (mc->weave.out_iosurface != NULL && mc->weave.out_w != 0) {
-		// The IPC send path only reads the IOSurfaceID out of the ref; the
-		// cache keeps ownership (released on resize/teardown).
-		CFRetain((IOSurfaceRef)mc->weave.out_iosurface);
+		// BORROWED ref, no CFRetain: the IPC send path only reads the
+		// IOSurfaceID out of it and nobody releases it, so a retain here
+		// leaked one full-window surface per client and per resize. The
+		// cache keeps ownership (released on resize/teardown), and both run
+		// on this client's own thread, after the reply is sent; the client
+		// holds its own ref from IOSurfaceLookup.
 		*out_handle = (xrt_graphics_buffer_handle_t)mc->weave.out_iosurface;
 		*out_width = mc->weave.out_w;
 		*out_height = mc->weave.out_h;
