@@ -1677,7 +1677,8 @@ def pick_release(rels, src):
     or None. Eligible: published (not a draft), tag matching `tag_re` (never a probe- tag),
     carrying an asset matching `asset_re` AND a licence matching `terms_re` (a release
     without its licence is skipped, never listed). Among those, the highest final release;
-    a prerelease only when no eligible final exists. Highest by version, never by date."""
+    a prerelease only when no eligible final exists. Final = bare vX.Y.Z tag AND GitHub's
+    `prerelease` flag false. Highest by version, never by date."""
     tag_rx, asset_rx = re.compile(src["tag_re"]), re.compile(src["asset_re"])
     terms_rx = re.compile(src["terms_re"]) if src.get("terms_re") else None
     best = {True: None, False: None}  # final?: (key, rel)
@@ -1691,7 +1692,10 @@ def pick_release(rels, src):
             continue
         if terms_rx is None or not any(terms_rx.fullmatch(n) for n in names):
             continue
-        final = key[3] == 1
+        # Final only when BOTH say so: a bare tag AND GitHub's prerelease flag false. A
+        # suffixed tag (-rc2-QA) is a prerelease whatever the flag; a bare tag still flagged
+        # prerelease is one too (a missing flag counts as prerelease).
+        final = key[3] == 1 and rel.get("prerelease") is False
         if best[final] is None or key > best[final][0]:
             best[final] = (key, rel)
     pick = best[True] or best[False]
