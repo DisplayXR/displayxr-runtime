@@ -273,7 +273,7 @@ public class ModelBuildsTests
     [Fact]
     public void TheBuilderSitsWithTheModelsItBuilds()
     {
-        Assert.True(CatalogList.TryParse(CatalogJson, out var list));
+        Assert.True(CatalogList.TryParse(BuilderCatalogJson, out var list));
         var source = new CatalogSource(list, false, true);
         var models = new ComponentSection("conversion_models", "2D-to-3D models", "", 0, 0, "", Array.Empty<ComponentItem>());
         var groups = ComponentRows.Join(new[] { models }, source);
