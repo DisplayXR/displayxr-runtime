@@ -154,3 +154,55 @@ TEST_CASE("view_rig_follow: the result does not depend on the locate space")
 
 	check_pose_eq(lhs, rhs);
 }
+
+TEST_CASE("view_rig_follow: a segmented window follows with the window's m2v on every segment")
+{
+	// A window 0.6 m tall split into two stacked segments of unequal height
+	// (0.2 m + 0.4 m). The per-segment views size each segment with
+	// virtualDisplayHeight * vdh_scale (vdh_scale = h_seg / window_h), so the
+	// follow must use the same product: every segment's k is the window's m2v.
+	const float vdh = 3.0f;
+	const float window_h = 0.6f;
+	const float h_a = 0.2f, h_b = 0.4f;
+	const float k_window = m_view_rig_follow_k_display(vdh, window_h); // 5 app units per metre
+	const float k_a = m_view_rig_follow_k_display_segment(vdh, h_a / window_h, h_a);
+	const float k_b = m_view_rig_follow_k_display_segment(vdh, h_b / window_h, h_b);
+	CHECK(k_a == Catch::Approx(k_window));
+	CHECK(k_b == Catch::Approx(k_window));
+
+	// Not a segment (vdh_scale <= 0): exactly the whole-canvas k, bit for bit.
+	const float k_plain = m_view_rig_follow_k_display(vdh, 0.37f);
+	const float k_seg0 = m_view_rig_follow_k_display_segment(vdh, 0.f, 0.37f);
+	const float k_segn = m_view_rig_follow_k_display_segment(vdh, -1.f, 0.37f);
+	CHECK(memcmp(&k_plain, &k_seg0, sizeof(float)) == 0);
+	CHECK(memcmp(&k_plain, &k_segn, sizeof(float)) == 0);
+
+	// Seam continuity: the point on the seam, framed from either segment
+	// (each segment's canvas sits m2v x its offset from the window centre,
+	// on the FOLLOWED window pose), lands on the same rig-space point.
+	const struct xrt_pose home = pose_yaw_at(0.f, 0.f, 1.6f, 0.f);
+	const struct xrt_pose rig = pose_yaw_at(0.4f, 0.3f, 1.6f, -0.8f); // turned and moved
+	const struct xrt_pose P = pose_yaw_at(0.2f, 1.f, 0.5f, -2.f);
+	const float m2v = vdh / window_h;
+	const float seam_y_m = 0.1f; // window-local, metres from the window centre
+
+	auto seam_point = [&](float k) {
+		const struct xrt_pose Pf = follow(P, home, rig, k);
+		const struct xrt_vec3 local = {0.f, seam_y_m * m2v, 0.f};
+		struct xrt_vec3 out;
+		math_pose_transform_point(&Pf, &local, &out);
+		return out;
+	};
+	const struct xrt_vec3 from_a = seam_point(k_a);
+	const struct xrt_vec3 from_b = seam_point(k_b);
+	CHECK(from_a.x == Catch::Approx(from_b.x).margin(kTol));
+	CHECK(from_a.y == Catch::Approx(from_b.y).margin(kTol));
+	CHECK(from_a.z == Catch::Approx(from_b.z).margin(kTol));
+
+	// The full virtualDisplayHeight over the segment's height would magnify
+	// the travel per segment and tear the seam apart.
+	const struct xrt_vec3 torn_a = seam_point(m_view_rig_follow_k_display(vdh, h_a));
+	const struct xrt_vec3 torn_b = seam_point(m_view_rig_follow_k_display(vdh, h_b));
+	const float dx = torn_a.x - torn_b.x, dz = torn_a.z - torn_b.z;
+	CHECK(std::sqrt(dx * dx + dz * dz) > 0.5f);
+}

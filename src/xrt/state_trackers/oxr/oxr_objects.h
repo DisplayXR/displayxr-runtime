@@ -3423,6 +3423,20 @@ struct oxr_session
 	struct oxr_view_rig_state view_rig;
 
 	/*!
+	 * XR_DXR_view_rig spec 6 over IPC: the service's travelled rig `L(t)` for
+	 * the per-segment locates a service-mode session frames itself (ADR-047
+	 * Amendment 3), fetched once per display time and shared by every segment
+	 * of that locate. App thread only (xrLocateViews).
+	 */
+	struct
+	{
+		bool cached;
+		int64_t at_ns;
+		bool valid;
+		struct xrt_pose travel;
+	} seg_rig_travel;
+
+	/*!
 	 * XR_DXR_view_rig spec 4 (#2189): the canvas and PHYSICAL display plane the
 	 * most recent view locate resolved, for rig-scoped hand joints. Written by
 	 * every view locate that resolves one view set for the whole window (the

@@ -62,6 +62,15 @@ m_view_rig_follow_k_display(float virtual_display_height, float canvas_height_m)
 }
 
 float
+m_view_rig_follow_k_display_segment(float virtual_display_height, float vdh_scale, float canvas_height_m)
+{
+	// The same product the per-segment views take (oxr_session.c, the
+	// display3d tunables), so the follow and the views share one m2v.
+	const float vdh = vdh_scale > 0.0f ? virtual_display_height * vdh_scale : virtual_display_height;
+	return m_view_rig_follow_k_display(vdh, canvas_height_m);
+}
+
+float
 m_view_rig_follow_k_camera(float m2v)
 {
 	return m2v > 0.0f ? m2v : 1.0f;

@@ -61,6 +61,19 @@ float
 m_view_rig_follow_k_display(float virtual_display_height, float canvas_height_m);
 
 /*!
+ * The display rig's length scale for one SEGMENT of a window that spans
+ * screens (ADR-047 M3): the per-segment views size the segment with
+ * `virtual_display_height * vdh_scale` (vdh_scale = the segment's share of the
+ * window's height), so its glass scale is
+ * `virtual_display_height * vdh_scale / canvas_height_m` - the window's m2v,
+ * the SAME for every segment, which keeps the travel continuous across a seam.
+ * A non-positive @p vdh_scale means "not a segment" and gives exactly
+ * @ref m_view_rig_follow_k_display.
+ */
+float
+m_view_rig_follow_k_display_segment(float virtual_display_height, float vdh_scale, float canvas_height_m);
+
+/*!
  * The camera rig's length scale: `metersToVirtual`, 0 (or not positive) = 1.
  */
 float

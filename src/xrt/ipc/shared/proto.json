@@ -1117,6 +1117,16 @@
 		]
 	},
 
+	"session_get_rig_travel": {
+		"in": [
+			{"name": "at_timestamp_ns", "type": "int64_t"}
+		],
+		"out": [
+			{"name": "valid", "type": "uint32_t"},
+			{"name": "travel", "type": "struct xrt_pose"}
+		]
+	},
+
 	"device_compute_distortion": {
 		"in": [
 			{"name": "id", "type": "uint32_t"},

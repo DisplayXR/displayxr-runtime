@@ -321,6 +321,7 @@ P' = P ∘ S_k(L(t))
   | Descriptor | `k` |
   |---|---|
   | `XrDisplayRigDXR` | `virtualDisplayHeight / canvas height` (the glass scale, `m2v`), with the canvas this locate resolved |
+  | `XrDisplayRigDXR`, one segment of a window spanning screens | `virtualDisplayHeight × (segment height / window height) / segment height`: the window's `m2v`, the one the segment's views use. Every segment gets the same `k`, so the travel meets at the seams |
   | `XrCameraRigDXR` | `metersToVirtual` (0 or unset → 1) |
 
 - **Time.** `L` is sampled at the locate's `displayTime`, the same time as the views. No extra
@@ -360,7 +361,11 @@ Everything that already uses "the frame the views were computed with" uses `P'`,
 - **Rig-frame hand joints (§2).** Chain the same `XrViewRigFollowDXR` on the joint locate. The
   runtime places joints at `P'`, using the scaled travelled rig of the session's most recent view
   locate (the same staleness contract as the canvas in §2). In service mode that is the one the
-  service applied, returned in the reply.
+  service applied, returned in the reply. The travel is part of the same snapshot as the canvas
+  and plane: a view locate publishes them together, and a joint locate reads them together, so
+  joints never pair one locate's plane with another locate's travel. A view locate without a
+  descriptor, or without the bit, publishes "not followed", so an older travel does not outlive
+  the views it belonged to.
 - **`RIG_LOCAL` action spaces** are placed on the rig plane recorded at the most recent view
   locate, which becomes the plane of `P'`.
 
@@ -380,6 +385,14 @@ Without this, hands would lag the camera by exactly `L`.
 - Both server paths apply it where the wire pose replaces the head pose:
   `ipc_try_get_sr_view_poses` (the Windows D3D11 service) and `ipc_try_get_oop_view_poses` (the
   POSIX and Android service).
+- **Segmented windows.** A service-mode window split across screens (ADR-047 Amendment 3, the
+  Windows D3D11 service), or a stereo window framed from a non-primary majority screen, is framed
+  by the **client** from each segment's own eyes and canvas, and never takes the rig call. For
+  those locates the client asks the service for its travelled rig with one extra message,
+  `session_get_rig_travel` (once per display time, shared by every segment, and only when the bit
+  is set), then scales and composes it with each segment's `k` (§5.3). The service answers "nothing
+  to follow" when its kill switch is engaged, it has no rig, or a workspace override is in force
+  for that client, so those rules are the service's, as for a whole-window locate.
 - Client and service are already gated on the same git tag, so there is no mixed-version wire.
 
 ### 5.9 Compatibility and version
@@ -417,7 +430,9 @@ the app in-process, the service for IPC clients.
 - `tests_view_rig_follow` (shipped) for the pure helper: identity `L` returns `P` bit for bit; a yaw-only
   `L` turns a camera rig about its own position; translation is scaled by `k` for each descriptor
   type and rotation is not; the result is the same in two locate spaces (`B ∘ (P ∘ L) =
-  (B ∘ P) ∘ L`); `L` at `rig_initial` (after a recenter) returns `P` exactly.
+  (B ∘ P) ∘ L`); `L` at `rig_initial` (after a recenter) returns `P` exactly; the segments of a
+  window spanning screens all get the window's `k`, and a point on the seam lands in the same
+  place from either segment.
 - `tests_rig_composer` (shipped) reads `L` through `t_rig_composer_get_travel` across the fly
   camera, a handover, an invalid hold and a recenter, checking continuity of `L`.
 - A state-tracker test in the `tests_oxr_view_space` style: a locate with no follow struct gives
@@ -445,7 +460,8 @@ the app in-process, the service for IPC clients.
 **Needs Windows.** The D3D11 service path (`ipc_try_get_sr_view_poses`): `cube_handle_d3d11_win`
 with the bit, under `XRT_FORCE_MODE=ipc`, and the in-process D3D11 / D3D12 paths. The DisplayXR
 Browser page with `followNavigation` (the browser is a service client). The workspace override
-case under the shell (the bit must be ignored).
+case under the shell (the bit must be ignored). A service-mode window dragged across two screens
+(`session_get_rig_travel`): both segments must follow, and meet at the seam while navigating.
 
 **Needs hardware.** The spectator setup: video glasses whose head tracker feeds a navigating
 provider, and a real 3D panel's display processor weaving the following app. Check both a

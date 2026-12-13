@@ -9627,6 +9627,49 @@ ipc_handle_device_get_view_poses_2(volatile struct ipc_client_state *ics,
 	    out_info->poses);             //
 }
 
+/*!
+ * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): the service's travelled rig
+ * `L(t)` (unscaled), for a client that frames a SEGMENTED window's views itself
+ * (ADR-047 Amendment 3: per-segment locates never take the rig call, so the
+ * service cannot compose for them). The client scales L with each segment's own
+ * length scale and composes it (math/m_view_rig_follow.h), exactly as
+ * ipc_view_rig_follow does for a whole-window locate. Answers "nothing to
+ * follow" (valid 0, identity) when the service's kill switch is engaged, the
+ * service has no rig, or a workspace override replaces this client's rig (the
+ * controller owns view geometry; the override wins over the follow).
+ */
+xrt_result_t
+ipc_handle_session_get_rig_travel(volatile struct ipc_client_state *ics,
+                                  int64_t at_timestamp_ns,
+                                  uint32_t *out_valid,
+                                  struct xrt_pose *out_travel)
+{
+	struct ipc_server *s = ics->server;
+
+	*out_valid = 0;
+	*out_travel = (struct xrt_pose)XRT_POSE_IDENTITY;
+	if (s == NULL || !debug_get_bool_option_view_rig_follow_nav()) {
+		return XRT_SUCCESS;
+	}
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	{
+		const unsigned long caller_pid = (unsigned long)ics->client_state.pid;
+		const bool is_controller =
+		    s->workspace_controller_pid != 0 && caller_pid == s->workspace_controller_pid;
+		struct xrt_view_rig ws_rig;
+		if (!is_controller && s->xsysc != NULL &&
+		    comp_d3d11_service_get_workspace_view_rig(s->xsysc, &ws_rig) && ws_rig.type != XRT_VIEW_RIG_NONE) {
+			return XRT_SUCCESS;
+		}
+	}
+#endif
+	struct xrt_rig_travel *rt = s->xsysd != NULL ? s->xsysd->rig_travel : NULL;
+	if (xrt_rig_travel_get(rt, at_timestamp_ns, out_travel)) {
+		*out_valid = 1;
+	}
+	return XRT_SUCCESS;
+}
+
 xrt_result_t
 ipc_handle_session_locate_views_rig(volatile struct ipc_client_state *ics,
                                     const struct ipc_view_rig_info *rig,

@@ -839,7 +839,19 @@ an app, and a web page in particular, to say "move my camera with the rig".
    returns the travelled rig it used, so the client places rig-scoped hand joints (#2189) and
    `RIG_LOCAL` planes (Amendment 7) on the same composed pose as the views. One pure helper,
    `auxiliary/math/m_view_rig_follow.{h,c}` (pinned by `tests_view_rig_follow`), does the
-   composition on both sides.
+   composition on both sides. One exception to "the service composes": a service-mode window
+   split across screens (ADR-047 Amendment 3) is framed by the client, segment by segment, and
+   never takes the rig call. For those locates the client fetches the service's `L` with one
+   extra message (`session_get_rig_travel`, once per display time, only with the bit set) and
+   composes it with each segment's own scale, the window's `m2v`, so the travel meets at the
+   seams. The service still decides whether there is anything to follow (its kill switch, its
+   composer, a workspace override). Rejected alternative: leaving segmented service-mode windows
+   unfollowed in v1. The fix is one small message, while the gap would have been a silent
+   per-configuration difference: the same app follows on one screen and stops following when its
+   window is dragged across two.
+   The travel a view locate used is published for hand joints in the same critical section as
+   that locate's canvas and plane, and read with them in one critical section, so joints never
+   mix two locates' geometry.
 5. **The rig stays runtime-wide.** This amendment does not make the rig per client. There is still
    one composer per process (per `xrt_system_devices`), and the navigation role is still
    arbitrated system-wide (Amendment 4; #2181 keeps rig and head runtime-wide). Only the choice
