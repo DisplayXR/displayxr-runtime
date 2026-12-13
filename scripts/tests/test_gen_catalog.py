@@ -323,7 +323,10 @@ class Schema2OnlyComponents(unittest.TestCase):
                "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
                "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/x.exe",
                         "https://api.github.com/repos/LeiaInc/NeurD-Runtime/releases/assets/1"],
-               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"}
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+               # Fixture values: never a real licence text's hash.
+               "terms_url": "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/EULA.txt",
+               "terms_sha256": "5e" * 32, "terms_size": 4321}
         src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
         self.assertEqual((src["org"], src["repo"]), ("LeiaInc", "NeurD-Runtime"))
         self.assertTrue(re.fullmatch(src["asset_re"], win["file"]))
@@ -354,8 +357,21 @@ class Schema2OnlyComponents(unittest.TestCase):
              {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
         ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
-        # No licence on that release: no terms_url (never a guessed link).
+        # A build resolved with no licence is never listed installable: declared only.
+        bare = {k: v for k, v in win.items() if not k.startswith("terms_")}
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": bare})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertNotIn("asset", ext)
         self.assertNotIn("terms_url", ext)
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        # And validate_v2 refuses an installable prerequisite that names no licence.
+        ext["asset"] = {"windows-x64": {}}
+        self.assertTrue(any("needs terms_url and terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_conversion_neurd_terms_url(self):
         # The licence published on the same release as the build travels with it: the
@@ -367,7 +383,8 @@ class Schema2OnlyComponents(unittest.TestCase):
                "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
                "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/x.exe"],
                "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
-               "terms_url": url}
+               # Fixture values: never a real licence text's hash.
+               "terms_url": url, "terms_sha256": "5e" * 32, "terms_size": 4321}
         cat = gen_catalog.build_catalog_v2(
             {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
              "components": {}, "signers": {"windows": ["Leia, Inc."]}},
@@ -376,10 +393,27 @@ class Schema2OnlyComponents(unittest.TestCase):
         item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
         ext = next(r for r in item["requires"] if r["kind"] == "external")
         self.assertEqual(ext["terms_url"], url)
-        self.assertNotIn("terms_url", ext["asset"]["windows-x64"])
+        # The text a user accepts is named by its hash, which dxr-get checks before it installs.
+        self.assertEqual((ext["terms_sha256"], ext["terms_size"]), ("5e" * 32, 4321))
+        for key in ("terms_url", "terms_sha256", "terms_size"):
+            self.assertNotIn(key, ext["asset"]["windows-x64"])
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
         ext["terms_url"] = "http://example.com/EULA.txt"
         self.assertTrue(any("terms_url must be an https URL" in p for p in gen_catalog.validate_v2(cat, set())))
+        ext["terms_url"] = url
+        for bad in (None, "5E" * 32, "5e" * 31, ""):
+            if bad is None:
+                del ext["terms_sha256"]
+            else:
+                ext["terms_sha256"] = bad
+            self.assertTrue(any("terms_url without terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())),
+                            bad)
+        ext["terms_sha256"] = "5e" * 32
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext["terms_size"] = 0
+        self.assertTrue(any("terms_size is not a positive integer" in p for p in gen_catalog.validate_v2(cat, set())))
+        del ext["terms_url"]
+        self.assertTrue(any("without terms_url" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_sr_runtime_prerequisite(self):
         # Declared on the plug-in. With no resolved release it installs nothing; it is met by
@@ -411,7 +445,9 @@ class Schema2OnlyComponents(unittest.TestCase):
                "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.0-rc2-QA/x.exe",
                         "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/1"],
                "args": ["/S"],
-               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+               "terms_url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=EULA",
+               "terms_sha256": "ef" * 32, "terms_size": 6575}
         v1 = v1_fixture()
         cat = gen_catalog.build_catalog_v2(v1, external_assets={"LeiaSR Runtime": win})
         item = next(i for i in cat["items"] if i["id"] == "leia-sr")
@@ -452,22 +488,38 @@ class Schema2OnlyComponents(unittest.TestCase):
                     mock.patch.object(gen_catalog, "api_json", fake_api), \
                     mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
                 return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
-        got = run(self.GH_SRC)["Test Runtime"]
-        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
-        self.assertNotIn("terms_url", got)  # the source names no licence asset
-        # A source that names one: its URL on the same release, or none when it is missing.
+        # A source that names no licence is never listed installable: declared only.
+        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        # A source that names one: its URL on the same release, with the hash of its text. When
+        # it is missing, the build is not listed: never installable without its licence.
         with_terms = copy.deepcopy(self.GH_SRC)
-        with_terms["asset_source"]["terms_re"] = r"EULA\.txt"
-        self.assertNotIn("terms_url", run(with_terms)["Test Runtime"])
-        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 1,
+        with_terms["asset_source"]["terms_re"] = r"^EULA\.txt$"  # anchored works too
+        self.assertNotIn("Test Runtime", run(with_terms))
+        # The text is always downloaded and hashed here (the fake download returns (3, "ef"*32));
+        # the release's digest, when GitHub gives one, must agree (fixture values).
+        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 3, "digest": "sha256:" + "ef" * 32,
                                      "browser_download_url": "https://github.com/x/v1.39.0-rc2/EULA.txt"})
-        self.assertEqual(run(with_terms)["Test Runtime"]["terms_url"], "https://github.com/x/v1.39.0-rc2/EULA.txt")
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         ("https://github.com/x/v1.39.0-rc2/EULA.txt", "ef" * 32, 3))
+        # A digest the text does not hash to: a stale hash never reaches clients.
+        listing[2]["assets"][-1]["digest"] = "sha256:" + "7a" * 32
+        self.assertNotIn("Test Runtime", run(with_terms))
+        # No digest: the downloaded text's hash.
+        del listing[2]["assets"][-1]["digest"]
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["terms_sha256"], got["terms_size"]), ("ef" * 32, 3))
+        # A text whose size is not the release's: not established, not listed.
+        listing[2]["assets"][-1]["size"] = 4
+        self.assertNotIn("Test Runtime", run(with_terms))
+        listing[2]["assets"][-1]["size"] = 3
         self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
         # Drafts only: nothing is listed.
         listing[:] = [rel("v1.39.0-rc2", None, draft=True)]
-        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        self.assertNotIn("Test Runtime", run(with_terms))
         # Switched off: not even asked.
-        off = copy.deepcopy(self.GH_SRC)
+        off = copy.deepcopy(with_terms)
         off["asset_source"]["enabled"] = False
         calls.clear()
         self.assertNotIn("Test Runtime", run(off))
@@ -482,14 +534,18 @@ class Schema2OnlyComponents(unittest.TestCase):
                 "eula": {"path": "LeiaSR-Runtime-EULA.txt", "size": 6575, "sha256": "ef" * 32,
                          "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=EULA"}}
 
-    def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc."):
-        seen = {"fetch": [], "download": []}
+    def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc.", terms_text=(6575, "ef" * 32)):
+        # @p terms_text: (size, sha256) the licence text really has when downloaded.
+        seen = {"fetch": [], "download": [], "terms": []}
 
         def fake_fetch(url):
             seen["fetch"].append(url)
             return manifest
 
         def fake_download(url, dest):
+            if "EULA" in url:
+                seen["terms"].append(url)
+                return terms_text
             seen["download"].append(url)
             return downloads.pop(0)
 
@@ -511,18 +567,35 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
         self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
 
-    def test_leiasr_terms_url_from_manifest_eula(self):
+    def test_leiasr_terms_from_manifest_eula(self):
         got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
-        self.assertEqual(got["terms_url"], self._manifest()["eula"]["url"])
-        for eula in (None, {"url": "http://insecure.example/eula.txt"}, {"path": "x"}, "https://x"):
+        eula = self._manifest()["eula"]
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         (eula["url"], eula["sha256"], eula["size"]))
+        # The manifest's hash is taken in any case, published lowercase.
+        man = self._manifest()
+        man["eula"]["sha256"] = "EF" * 32
+        got, seen = self._resolve_leiasr(man, [(5, "ab" * 32)])
+        self.assertEqual(got["terms_sha256"], "ef" * 32)
+        # The text is downloaded and hashed at generation, never taken on the manifest's word:
+        # a stale hash would make every client refuse the text (exit 21). Not listed instead.
+        self.assertEqual(seen["terms"], [eula["url"]])
+        for text in ((6575, "ee" * 32), (6574, "ef" * 32)):
+            got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)], terms_text=text)
+            self.assertIsNone(got, text)
+        # A licence that cannot be named exactly: the build is not listed at all, because an
+        # installable prerequisite with no licence to accept would install with no acceptance.
+        good = self._manifest()["eula"]
+        for bad in (None, {"url": "http://insecure.example/eula.txt", "sha256": "ef" * 32, "size": 1},
+                    {"path": "x"}, "https://x", dict(good, sha256="ef" * 31), dict(good, sha256=None),
+                    dict(good, size=0), dict(good, size="6575"), {k: v for k, v in good.items() if k != "size"}):
             man = self._manifest()
-            if eula is None:
+            if bad is None:
                 del man["eula"]
             else:
-                man["eula"] = eula
+                man["eula"] = bad
             got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
-            self.assertIsNotNone(got)  # the asset is still listed
-            self.assertNotIn("terms_url", got, eula)
+            self.assertIsNone(got, bad)
 
     def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
         got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])
@@ -562,7 +635,8 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertIsNone(ext["replace_from_asset"])  # off until Leia's ST-6025 build is listed
         win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-win64.exe", "size": 5, "sha256": "ab" * 32,
                "signer": "Leia, Inc.", "urls": ["https://x/y"], "args": ["/S"],
-               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+               "terms_url": "https://x/eula", "terms_sha256": "ef" * 32, "terms_size": 6575}
 
         def emitted(gate, version="1.39.0"):
             items = copy.deepcopy(gen_catalog.V2_ITEMS)
@@ -1592,6 +1666,97 @@ def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
                  "https://api.github.com/repos/DisplayXR/displayxr-conversion-open/releases/assets/7"],
         "package": "displayxr-model-builder",
     }
+
+
+class LicencePendingOnNetworkError(unittest.TestCase):
+    """fetch_terms: only a real mismatch delists a prerequisite. A network error is retried,
+    then the previously published licence is kept when the publisher's claim is unchanged,
+    else the prerequisite is declared only on this run and reported pending."""
+
+    URL = "https://example.invalid/EULA.txt"
+    SHA = "ab" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dxr-terms-")
+        p1 = mock.patch.object(gen_catalog, "TERMS_RETRY_BACKOFF_S", (0, 0, 0))
+        p2 = mock.patch.object(gen_catalog, "PREVIOUS_TERMS", {})
+        p3 = mock.patch.object(gen_catalog, "TERMS_PENDING", set())
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = 0
+
+    def flaky(self, fails, result=(6575, "ab" * 32)):
+        def dl(url, dest):
+            self.calls += 1
+            if self.calls <= fails:
+                raise urllib.error.URLError("connection reset")
+            return result
+        return dl
+
+    def fetch(self, want_sha=SHA, want_size=6575):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return gen_catalog.fetch_terms("LeiaSR Runtime", self.URL, want_sha, want_size, self.tmp, "t")
+
+    def test_a_transient_failure_is_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(2)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(t, {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575})
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_keeps_the_published_licence_when_the_claim_is_unchanged(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": self.SHA,
+                                                         "terms_size": 6575}
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 4)  # first try + 3 retries
+        self.assertEqual(t["terms_sha256"], self.SHA)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_with_a_changed_claim_is_declared_only_and_pending(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": "cd" * 32,
+                                                         "terms_size": 6575}
+        for kw in ({}, {"want_size": 9999}, {"want_sha": None}):
+            gen_catalog.TERMS_PENDING.clear()
+            with self.subTest(**{k: str(v) for k, v in kw.items()}), \
+                    mock.patch.object(gen_catalog, "download", self.flaky(99)):
+                if kw.get("want_size") == 9999:
+                    gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"]["terms_sha256"] = self.SHA
+                self.assertIsNone(self.fetch(**kw))
+                self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_no_previous_catalog_is_declared_only_and_pending(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_a_real_mismatch_delists_and_is_not_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(0, (6575, "ee" * 32))):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_previous_terms_are_read_from_a_schema2_catalog(self):
+        cat = {"items": [{"id": "leia-sr", "requires": [
+            {"kind": "runtime", "version": ">=2.0.0"},
+            {"kind": "external", "name": "LeiaSR Runtime", "terms_url": self.URL, "terms_sha256": self.SHA,
+             "terms_size": 6575},
+            {"kind": "external", "name": "No hash", "terms_url": self.URL}]}]}
+        self.assertEqual(gen_catalog.previous_terms_v2(cat),
+                         {"LeiaSR Runtime": {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575}})
+        self.assertEqual(gen_catalog.previous_terms_v2(None), {})
+
+    def test_pending_reports_a_sourced_prerequisite_listed_without_its_installer(self):
+        ext = {"name": "LeiaSR Runtime", "asset_source": {"manifest_url": "https://example.invalid/m.json"}}
+        items = {"leia-sr": {"external": [ext]}}
+        cat = {"items": [
+            {"id": "leia-sr", "requires": [{"kind": "external", "name": "LeiaSR Runtime"}]},
+            {"id": "other", "requires": [{"kind": "external", "name": "Something else"}]}]}
+        with mock.patch.object(gen_catalog, "V2_ITEMS", items):
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), ["leia-sr"])
+            cat["items"][0]["requires"][0]["asset"] = {"windows-x64": {}}
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), [])
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")

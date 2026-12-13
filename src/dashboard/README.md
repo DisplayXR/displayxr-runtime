@@ -14,7 +14,7 @@ the sibling `displayxr-cli.exe`, rendering its JSON.
 | Displays | the status feed (screens, desktop map); `dp list --json` for the per-screen selector (its options: that screen's `candidates`) | `dp use <id> --screen <key>`, `dp reset --screen <key>`; the camera calibration verbs (below) |
 | Components | the status feed (clients by class; per screen `eye_tracking.viewer_source` / `viewer_reason` / `viewer_policy` for the tracking card); `info --json` (incl. `tracking_providers`: probe results, the primary screen's arbitration); `workspace list --json`; `dp options <id> --json` (a display driver's Options, below); `dp\|input\|conv\|tracking list --json` (ADR-054 N3e: `enabled`, `enabled_source`, `preferred`, `provenance`, conv `built_in`, tracking `first`, `policy.policy_lock`; ADR-054 N5: each row's `licence` object, shown in the row's Details as a *Licence* line — `unlicensed`, `licence expired`, `trial until <date>`, `licensed`, or `included with your display` when the entitlement comes with the hardware; nothing for a component with no licence to report. The Dashboard only shows it: the component decides it) | `workspace set <id> --hotkey <combo>` / `--no-hotkey` / `--mode auto\|disabled`, `workspace reset <id>` (back to the runtime default, Ctrl+Shift+Space / auto), `workspace launch <id>`; `dp set <id> <KEY> <value>` / `dp unset <id> <KEY>` (Options); `dp\|input\|conv enable\|disable <id>`, `dp\|input use <id>` / `reset`, `input use <id> --app <exe>` / `input reset --app <exe>` (the Input card's **Per app** table, ADR-034 Am.5: each pinned or running app's pin per role family and its live holder from `input list --json` `per_app` + `holders`; per user only — no machine-wide per-app pin exists — and disabled under `Policy\Lock`), `conv use <task> <id>` / `conv reset <task>\|all` (per user; `--machine` only from an elevated dashboard, otherwise every control's `--machine` command — Enabled, "Use this one", "Choose automatically" — is shown for an administrator, in the row's Details). No Enabled or "Use this one" on the built-in `dp-lift` row; under `Policy\Lock` the class shows "Managed by your administrator" (the technical `Policy\Lock` line is in each row's Details) and its per-user controls are disabled (for tracking, the per-user "Use this one" / "Choose automatically" too). **Viewer tracking** (tracking providers, ADR-054 N6): `tracking enable\|disable <id>`, `tracking use <id>` / `tracking reset` (then re-reads `tracking list --json` and `info --json`); per screen the viewer source and why (provider; standby: the display tracks; no source; source paused; FIXED / OWN) beside the display's viewer policy, with a link to Displays on provider-served screens, where the display's card has **Calibrate camera…**, which opens the calibration window (below): `tracking calibrate --screen <key> --watch --json` (long-lived), `tracking calibrate solve --in <tmp> --mode b --eye mid --reject-mm 5 --json`, `tracking calibrate apply --screen <key> --camera <key> --pose <setting> --provider <id> --rms-mm <rms> --samples <n> --mode b [--depth-scale <iris>] --json` (writes the runtime-owned camera calibration store, shared by every provider; `--provider` is accepted and ignored; then re-reads `tracking list --json` and `info --json`) |
 | Components (2D-to-3D models built on this PC, conversion-provider-discovery.md §5.6.5) | `conv models list --json` (each model's `local_build`, `license_accepted`; the root's `research` and `machine`); the licence text file it names, shown only when its sha256 matches | `conv research on` then `conv models fetch <pack> --model <name> --accept-license <id> --events` (Build, with the tick; the NDJSON stream drives the progress), `conv models cancel <pack> --model <name>`, `conv models remove <pack> --model <name> --json`, `conv models license withdraw <id> --json`; Get / Update the builder installs its catalog item through `dxr-get` like every other install |
-| Components (catalog side) | the install engine's `dxr-get list --json --no-runtime` (one call: state, versions, detection, sizes, compatibility, prerequisites), `dxr-get list --installed --json` when offline; `dp\|input\|conv\|tracking list --json` for an installed item's `licence` object | `dxr-get install <id> --yes --json --no-runtime`, `dxr-get uninstall <id> --json` (elevated for that one run, see below); `displayxr-cli <class> activate <id> @<key file> --json`; `displayxr-cli <class> activate-begin <id> --json` (Buy) |
+| Components (catalog side) | the install engine's `dxr-get list --json --no-runtime` (one call: state, versions, detection, sizes, compatibility, prerequisites), `dxr-get list --installed --json` when offline; `dp\|input\|conv\|tracking list --json` for an installed item's `licence` object | `dxr-get install <id> --yes --json --no-runtime [--accept-license <name>=<sha256>... --front-end dashboard --accepted-by <DOMAIN\user>]`, `dxr-get uninstall <id> --json` (elevated for that one run, see below); `dxr-get terms <name> --json` (the licence dialog's text, never elevated); `displayxr-cli <class> activate <id> @<key file> --json`; `displayxr-cli <class> activate-begin <id> --json` (Buy) |
 | Settings (`settings`; `performance` opens it) | `perf list --json`, `info --json` (adapters), `workspace list --json` | `perf set` / `perf reset`; the spatial desktop's `workspace set` / `reset` / `launch` (as on Components) |
 | Troubleshooting > Running 3D apps (`windows` opens it) | the status feed (clients; present owners and status readers by role) | — |
 | Troubleshooting > Graphics cards | `info --json` (adapters, the graphics pipeline's verdict and setting) | — |
@@ -164,7 +164,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
 
   | Status | When | Offered |
   |---|---|---|
-  | **Installed** | present, and the catalog has the same build (or no catalog has been read: nothing is claimed) | the row's own controls; Details; Uninstall when the engine can do it |
+  | **Installed** | present, and the catalog has the same build (or no catalog has been read: nothing is claimed) | the row's own controls; Details; Uninstall when the engine can do it. When a prerequisite it needs is missing and the catalog can install it (its row's prerequisite has `met: false`, `installable: true`, `action: "install"`; typically a licence declined in a setup program), **Install &lt;prerequisite&gt;** (`CatalogAction.InstallPrerequisite`): `dxr-get install <id>`, which installs only that prerequisite for a current item, through the licence dialog like any install |
   | **Update available** | present, and the catalog has another build (`outdated` / `rebuilt`) | the same, and **Update** |
   | **Available** | in the catalog, not on this machine | **Install** (or **Get it** for a link-out item); Details |
   | **Installed separately** | present, and the catalog does not list it, or lists it but the engine did not find this copy (a dev registration, another installer, a preinstall) | the row's own controls only, and "Remove with its own uninstaller." (last line of Details) |
@@ -268,6 +268,44 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   engine missing on Windows (a runtime that predates it: update from the Download page); **macOS
   and Linux**, where no engine exists yet: "Installs come from the Download page for now", with
   the link.
+- **Third-party licence acceptance** (`docs/specs/runtime/dxr-get.md` § Third-party licence
+  acceptance). A prerequisite the catalog installs with an item (a vendor runtime) runs its own
+  installer silently, so its licence page never appears; the engine therefore installs, updates or
+  replaces it only for a caller that accepted exactly that text. `list --json` gives each such
+  prerequisite `terms_url`, `terms_sha256`, `terms_size`, `terms_accepted` and `needs_acceptance`.
+  - Details shows "Requires accepting <name>'s licence" and a **Read its licence** link (never the
+    old "which installing it accepts" wording).
+  - **Install / Update of an item with a prerequisite that `needs_acceptance`** first opens the
+    licence dialog (`Ui/LicenceWindow.cs`, modal over the main window), one block per prerequisite:
+    a conspicuous **Open the licence in your browser** link, the full text fetched with
+    `dxr-get terms <name> --json` (the engine fetches it and checks its sha256 against the
+    catalog's; a text that does not match, or that cannot be fetched, is shown as an error and is
+    never shown as the text to accept), and an **unchecked** "I agree to the <name> licence" box.
+    The text arrives as the exact bytes (`bytes_base64`) with the encoding the engine found; the
+    Dashboard hashes them against the plan's `terms_sha256` itself and decodes them with
+    `Model/LicenceAcceptance.cs` `TermsText` (the C# twin of the engine's `get_terms_text.c`:
+    UTF-8, UTF-8 with a BOM, UTF-16 with a BOM; no NUL or control characters). A text that fails
+    is shown as an error ("cannot be shown here exactly as it is") and its box can never be ticked.
+    **Install stays disabled until every box is ticked over a verified text**; Cancel installs
+    nothing ("Nothing was changed"). The box can only be ticked by the user.
+  - Install then passes `--accept-license <name>=<terms_sha256>` (the hash of the text that was
+    shown), `--front-end dashboard` and `--accepted-by <DOMAIN\user>` (the user at the Dashboard: a hint
+    the engine records apart as `ClaimedBy`) to both the unelevated first ask and the elevated
+    run. The engine records the evidence per machine
+    (`HKLM\SOFTWARE\DisplayXR\Catalog\AcceptedTerms\<name>`) once the prerequisite installed,
+    with who accepted as it finds them itself (the interactive session's user) and a kept copy
+    of the accepted text (`TextPath`).
+  - **A recorded acceptance of the same text asks nothing** (`terms_accepted`, no
+    `needs_acceptance`); **revised terms** (a new `terms_sha256`) ask again.
+  - **Exit 44** (`CatalogExit.NeedsAcceptance`): the engine still wants an acceptance (the list was
+    stale, or the terms were revised since it was read). It is answered before any permission
+    prompt; the dialog opens once from the prerequisites of the engine's own plan
+    (`install --json`), and the install is run again with the acceptance. Declining it, or a
+    second 44, ends in a calm outcome; nothing is installed.
+  - The rule is pure and tested (`Model/LicenceAcceptance.cs`: `TermsAcceptance`, `TermsRead`,
+    `LicenceGate`, `LicenceDialogModel`; `LicenceAcceptanceTests`). Fixture licence texts and hashes
+    only: the layout fixture's `leia-sr` has a prerequisite that needs acceptance and the fixture
+    engine answers `terms` from the document's `fixture_terms` (a changed text is the mismatch case).
 - **Licence** (ADR-064 §5), for an installed item whose component reports one. The state, in the
   component's own words plus the date ("Trial — ends 21 Dec 2026"), and "Your other
   2D-to-3D converters keep working".
@@ -305,7 +343,8 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   exists, that file is what changes.
 - **Fixtures.** `--fixture` with a `catalog-list.json` beside the snapshot file simulates the engine
   in memory (`Feed/FixtureCatalogEngine.cs`: the engine's order of answers, a short delay for the
-  elevated run, `fixture_exit` / `fixture_prompt` keys for the unhappy paths; an offline document
+  elevated run, `fixture_exit` / `fixture_prompt` keys for the unhappy paths, `needs_acceptance`
+  prerequisites answered with exit 44 unless accepted and `fixture_terms` for `terms`; an offline document
   shows the offline view), and `conv-list.json` / `tracking-list.json` beside it simulate those
   class lists and `activate` (the key `DXR-SIM-TEST-KEY` is accepted). Generator:
   `fixtures/gen_catalog_fixtures.py`. The shapes are written by hand from the emitter, not captured
@@ -319,7 +358,10 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
 - Tests: `ComponentRowsTests` (the join, the four statuses, no Uninstall without a receipt, the
   filters, the stale and receipts-only lists, the `catalog` route) and `CatalogTests` (both list shapes, grouping and filters, every exit code, the unelevated
   then elevated order, the licence block, the key never in a `ProcessStartInfo`, the key file's
-  permissions and removal, the URL rule, every `activate-begin` result and the runtime without the verb).
+  permissions and removal, the URL rule, every `activate-begin` result and the runtime without the verb)
+  and `LicenceAcceptanceTests` (the acceptance fields, the `--accept-license` command line, `terms --json`,
+  the unchecked box and disabled Install, a mismatched or revised text never accepted, a recorded
+  acceptance asking nothing, exit 44 before any prompt).
 
 ## Components: a display driver's Options
 
@@ -613,7 +655,8 @@ dotnet publish src/dashboard/DisplayXR.Dashboard/DisplayXR.Dashboard.csproj -c R
   and the CLI lines the Components controls run — ADR-054 N3e), `Tracking` (the tracking card:
   info's probe summary, each screen's viewer source / reason / policy — ADR-054 N6),
   `Calibration` / `CalibrationSession` (the camera calibration window's model), `Catalog` (the
-  engine's list, the words of every exit code, the licence block, the URL rule), `Verdict` (Home's
+  engine's list, the words of every exit code, the licence block, the URL rule), `LicenceAcceptance`
+  (third-party licence acceptance: the dialog's rule and the `terms --json` answer), `Verdict` (Home's
   headline, rows and "Needs attention"), `PageRoutes` (the rail and every page id), `ComponentRows`
   (the Components list: installed components joined with catalog items, a row's status and what
   it may offer), `DriverOptions` (a display driver's settings from `dp options --json`, the friendly

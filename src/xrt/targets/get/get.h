@@ -51,6 +51,10 @@ enum dxr_get_exit
 	DXR_GET_INCOMPATIBLE = 41,     //!< the item's runtime range or class ABI excludes this machine's runtime
 	DXR_GET_NOT_INSTALLED = 42,    //!< uninstall: no install receipt for that id
 	DXR_GET_CANNOT_UNINSTALL = 43, //!< uninstall: no uninstall command recorded, or other items require it
+	//! A prerequisite's licence must be accepted first (`--accept-license <name>=<sha256>`), and was not
+	DXR_GET_NEEDS_ACCEPTANCE = 44,
+	//! Installed, but the evidence of a licence acceptance (AcceptedTerms) could not be fully recorded
+	DXR_GET_TERMS_NOT_RECORDED = 45,
 	DXR_GET_NEEDS_ADMIN = 50,
 };
 
@@ -88,6 +92,10 @@ dxr_http_allow_file_urls(bool allow);
 
 bool
 dxr_sha256_file(const dxr_pchar *path, char out_hex[65]);
+
+//! SHA-256 of @p len bytes at @p data, as 64 lowercase hex digits.
+bool
+dxr_sha256_mem(const void *data, size_t len, char out_hex[65]);
 
 #ifdef _WIN32
 //! true when @p path carries a valid Authenticode signature chaining to a trusted root; its leaf

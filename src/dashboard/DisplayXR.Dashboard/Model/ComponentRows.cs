@@ -76,7 +76,7 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
     /// </summary>
     public CatalogAction Action =>
         Catalog is null || Status is RowStatus.NotFromCatalog or RowStatus.PartOfRuntime ? CatalogAction.None
-        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update ? CatalogAction.None
+        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite ? CatalogAction.None
         : Catalog.Action;
 
     /// <summary>
