@@ -706,18 +706,20 @@ record_acceptance(const struct dxr_prereq *q, const struct dxr_step *s, const ch
 static void
 log_needs_acceptance(const char *what, const struct dxr_prereq *q)
 {
-	const char *sep = what != NULL && what[0] != '\0' ? ": " : "";
+	// "leia-sr requires accepting LeiaSR Runtime's licence": the item that needs it, then whose licence.
+	char req[300];
+	dxr_terms_requires(req, sizeof(req), q->for_id[0] != '\0' ? q->for_id : what, q->name);
 	if (!dxr_os_terms_supported()) {
 		dxr_log(
-		    "%s%s%s requires accepting %s's licence (%s), and dxr-get keeps the evidence of an acceptance "
-		    "on Windows only for now: it cannot be installed on this platform. Nothing was installed.\n",
-		    what != NULL ? what : "", sep, q->name, q->name, q->terms_url);
+		    "%s (%s), and dxr-get keeps the evidence of an acceptance on Windows only for now: it cannot "
+		    "be installed on this platform. Nothing was installed.\n",
+		    req, q->terms_url);
 		return;
 	}
 	dxr_log(
-	    "%s%s%s requires accepting %s's licence: %s -- nothing was installed. Read it with: dxr-get terms "
-	    "\"%s\" (it prints the text, then the --accept-license value that accepts exactly that text)\n",
-	    what != NULL ? what : "", sep, q->name, q->name, q->terms_url, q->name);
+	    "%s: %s -- nothing was installed. Read it with: dxr-get terms \"%s\" (it prints the text, then "
+	    "the --accept-license value that accepts exactly that text)\n",
+	    req, q->terms_url, q->name);
 }
 
 //! The prerequisite row an external step installs, when it names a licence; NULL otherwise.
@@ -760,17 +762,17 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		if (q == NULL) {
 			continue;
 		}
+		char req[300];
+		dxr_terms_requires(req, sizeof(req), q->for_id, q->name);
 		if (!dxr_os_terms_supported()) {
 			dxr_log(
-			    "%s requires accepting %s's licence (%s), and dxr-get keeps the evidence of an "
-			    "acceptance on Windows only for now: it cannot be installed on this platform. Nothing "
-			    "was installed.\n",
-			    q->name, q->name, q->terms_url);
+			    "%s (%s), and dxr-get keeps the evidence of an acceptance on Windows only for now: it "
+			    "cannot be installed on this platform. Nothing was installed.\n",
+			    req, q->terms_url);
 			return DXR_GET_NEEDS_ACCEPTANCE;
 		}
 		if (!q->terms_accepted) {
-			dxr_log("%s requires accepting %s's licence: %s. Nothing was installed.\n", q->name, q->name,
-			        q->terms_url);
+			dxr_log("%s: %s. Nothing was installed.\n", req, q->terms_url);
 			return DXR_GET_NEEDS_ACCEPTANCE;
 		}
 		char *text = NULL, actual[65];
@@ -961,7 +963,7 @@ cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
 	}
 	const char *pname = jstr(r, "name"), *url = jstr(r, "terms_url"), *sha = jstr(r, "terms_sha256");
 	const cJSON *sz = cJSON_GetObjectItemCaseSensitive(r, "terms_size");
-	const bool accepted = dxr_terms_accepted(&k_env, NULL, 0, pname, sha, NULL);
+	const bool recorded = dxr_terms_accepted(&k_env, NULL, 0, pname, sha, NULL);
 	char *text = NULL, actual[65], why[160] = {0};
 	size_t len = 0;
 	const int fetched = fetch_terms(pname, url, sha, &text, &len, actual);
@@ -979,39 +981,26 @@ cmd_terms(const struct dxr_catalog *c, const char *name, bool json)
 		(void)terms_displayable(pname, text, len); // logs why
 		code = DXR_GET_VERIFY;
 	}
+	// Shown as accepted only when this exact text was verified here: a record
+	// for the catalog's hash next to bytes that do not match it is not that.
+	const bool accepted = recorded && code == DXR_GET_OK;
 	if (json) {
-		cJSON *o = cJSON_CreateObject();
-		cJSON_AddStringToObject(o, "name", pname);
-		cJSON_AddStringToObject(o, "url", url);
-		if (sha != NULL) {
-			cJSON_AddStringToObject(o, "sha256", sha);
-		} else {
-			cJSON_AddNullToObject(o, "sha256");
-		}
-		cJSON_AddNumberToObject(o, "size", cJSON_IsNumber(sz) ? sz->valuedouble : 0);
-		if (actual[0] != '\0') {
-			cJSON_AddStringToObject(o, "actual_sha256", actual);
-		} else {
-			cJSON_AddNullToObject(o, "actual_sha256");
-		}
-		cJSON_AddBoolToObject(o, "verified", fetched == DXR_GET_OK);
-		cJSON_AddBoolToObject(o, "accepted", accepted);
-		if (text != NULL) {
-			char *b64 = dxr_base64_encode((const uint8_t *)text, len);
-			if (b64 != NULL) {
-				cJSON_AddStringToObject(o, "bytes_base64", b64);
-				free(b64);
-			}
-		}
-		if (enc != DXR_TERMS_ENC_NONE) {
-			cJSON_AddStringToObject(o, "encoding", dxr_terms_encoding_word(enc));
-		} else {
-			cJSON_AddNullToObject(o, "encoding");
-		}
-		cJSON_AddBoolToObject(o, "displayable", enc != DXR_TERMS_ENC_NONE);
-		if (text != NULL && enc == DXR_TERMS_ENC_NONE) {
-			cJSON_AddStringToObject(o, "display_error", why);
-		}
+		char *b64 = text != NULL ? dxr_base64_encode((const uint8_t *)text, len) : NULL;
+		const struct dxr_terms_report rep = {
+		    .name = pname,
+		    .url = url,
+		    .sha256 = sha,
+		    .size = cJSON_IsNumber(sz) ? sz->valuedouble : 0,
+		    .actual_sha256 = actual,
+		    .fetched = fetched,
+		    .code = code,
+		    .recorded = recorded,
+		    .bytes_base64 = b64,
+		    .encoding = enc != DXR_TERMS_ENC_NONE ? dxr_terms_encoding_word(enc) : NULL,
+		    .display_error = (text != NULL && enc == DXR_TERMS_ENC_NONE) ? why : NULL,
+		};
+		cJSON *o = dxr_terms_report_json(&rep);
+		free(b64);
 		print_json(o);
 	} else if (shown != NULL) {
 		dxr_log("%s licence (%s, sha256 %s, %s)%s:\n", pname, url, sha, dxr_terms_encoding_word(enc),
@@ -1395,9 +1384,8 @@ install_one(const struct dxr_catalog *c,
 	    (r == DXR_GET_OK && (v == DXR_INSTALL_PROCEED || v == DXR_INSTALL_NOTHING))) {
 		for (int i = 0; i < p.n_prereqs; i++) {
 			if (p.prereqs[i].needs_acceptance) {
-				dxr_log("%s: not installed: %s requires accepting %s's licence: %s\n",
-				        p.prereqs[i].for_id, p.prereqs[i].name, p.prereqs[i].name,
-				        p.prereqs[i].terms_url);
+				dxr_log("%s: not installed: %s's licence is not accepted: %s\n", p.prereqs[i].for_id,
+				        p.prereqs[i].name, p.prereqs[i].terms_url);
 			}
 		}
 		r = DXR_GET_NEEDS_ACCEPTANCE;

@@ -1477,7 +1477,8 @@ TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behal
 		CHECK(r.exit == 44);
 		CHECK(h.elevated_runs == 0);
 		CHECK(h.prompts == 0);
-		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+		CHECK(has(r.err, "licensed requires accepting Fixture runtime's licence"));
+		CHECK(has(r.err, "run this at a terminal to read it"));
 		CHECK(has(r.err, "dxr-get terms \"Fixture runtime\""));
 		CHECK_FALSE(has(r.err, FIXTURE_TERMS_SHA)); // no copy-paste accept for a text nobody was shown
 		for (const auto &line : r.engine) {
@@ -1530,6 +1531,11 @@ TEST_CASE("catalog: a prerequisite's licence is never accepted on anyone's behal
 			CHECK(r.exit == 44);
 			CHECK(h.elevated_runs == 0);
 			CHECK(has(r.err, "Not accepted") == !typed.empty());
+			// Declined AT a terminal: never told to go and run it at a terminal.
+			CHECK_FALSE(has(r.err, "run this at a terminal"));
+			CHECK(has(r.err, "run the same command again and type 'I agree'"));
+			CHECK(has(r.err,
+			          "\nlicensed requires accepting Fixture runtime's licence before it is installed."));
 		}
 	}
 	SECTION("a revised text (another hash than the plan names) is not offered for acceptance")
@@ -1621,7 +1627,7 @@ TEST_CASE("catalog install of a current item: its declined prerequisite can be a
 		Result r = h.run({"install", "licensed-current"});
 		CHECK(r.exit == 44);
 		CHECK(h.elevated_runs == 0);
-		CHECK(has(r.err, "Fixture runtime requires accepting Fixture runtime's licence"));
+		CHECK(has(r.err, "licensed-current requires accepting Fixture runtime's licence"));
 	}
 	SECTION("accepted at the terminal: installed, and said as the prerequisite, never \"nothing to do\"")
 	{
@@ -1635,6 +1641,9 @@ TEST_CASE("catalog install of a current item: its declined prerequisite can be a
 		    r.out,
 		    "licensed-current: already at the catalog's version; installed its prerequisite Fixture runtime"));
 		CHECK_FALSE(has(r.out, "nothing to do, already"));
+		// The prerequisite's plan row is labelled by its own name, never as the item.
+		CHECK(has(r.out, "  Fixture runtime: install 1.0.0"));
+		CHECK_FALSE(has(r.out, "  licensed-current: install 1.0.0"));
 	}
 	SECTION("--json says prerequisites_only")
 	{

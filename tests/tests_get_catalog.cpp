@@ -1985,6 +1985,62 @@ TEST_CASE("licence acceptance: a prerequisite that names a licence installs only
 	}
 }
 
+// `dxr-get terms <name> --json`: "accepted" never stands next to a text that was not verified.
+TEST_CASE("licence acceptance: terms --json reads accepted only for a verified text", "[get][terms]")
+{
+	auto report = [](int fetched, int code, bool recorded, const char *actual) {
+		dxr_terms_report r = {};
+		r.name = TERMS_NAME;
+		r.url = TERMS_URL;
+		r.sha256 = SHA_TERMS_V1;
+		r.size = 1234;
+		r.actual_sha256 = actual;
+		r.fetched = fetched;
+		r.code = code;
+		r.recorded = recorded;
+		r.encoding = fetched == DXR_GET_OK ? "utf-8" : nullptr;
+		cJSON *o = dxr_terms_report_json(&r);
+		REQUIRE(o != nullptr);
+		return o;
+	};
+	SECTION("published text does not match the catalog's hash, record for that hash exists")
+	{
+		cJSON *o = report(DXR_GET_VERIFY, DXR_GET_VERIFY, true,
+		                  "0000000000000000000000000000000000000000000000000000000000000000");
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "verified")));
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "accepted")));
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(o, "recorded")));
+		cJSON_Delete(o);
+	}
+	SECTION("text could not be fetched")
+	{
+		cJSON *o = report(DXR_GET_DOWNLOAD, DXR_GET_DOWNLOAD, true, "");
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "accepted")));
+		CHECK(cJSON_IsNull(cJSON_GetObjectItem(o, "actual_sha256")));
+		cJSON_Delete(o);
+	}
+	SECTION("verified but not displayable")
+	{
+		cJSON *o = report(DXR_GET_OK, DXR_GET_VERIFY, true, SHA_TERMS_V1);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(o, "verified")));
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "accepted")));
+		cJSON_Delete(o);
+	}
+	SECTION("verified, shown, and recorded: accepted")
+	{
+		cJSON *o = report(DXR_GET_OK, DXR_GET_OK, true, SHA_TERMS_V1);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(o, "accepted")));
+		cJSON_Delete(o);
+	}
+	SECTION("verified, no record: not accepted")
+	{
+		cJSON *o = report(DXR_GET_OK, DXR_GET_OK, false, SHA_TERMS_V1);
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "accepted")));
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(o, "recorded")));
+		cJSON_Delete(o);
+	}
+}
+
 // `install <id>` with prereqs_of_current (what dxr-get's install verb sets): accepting a declined
 // licence later must install the prerequisite even though the item itself is current.
 const dxr_plan &

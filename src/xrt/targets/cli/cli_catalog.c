@@ -538,6 +538,8 @@ struct ctx
 	cJSON *items;    //!< the outcome per item, for the verbs that change the machine
 	cJSON *receipts; //!< `list --installed --json`, read once; NULL until asked
 	bool receipts_read;
+	//! A licence was shown at this terminal and its question asked (install).
+	bool prompted;
 	int exit_code;      //!< the first failure
 	char catalog[2048]; //!< `--catalog <file>` made absolute; empty: as given
 	//! `--accept-license` values: the command line's, then what the person accepted at the prompt.
@@ -1053,7 +1055,12 @@ print_plan(struct ctx *c, const cJSON *plan)
 	cJSON_ArrayForEach(a, cJSON_GetObjectItemCaseSensitive(plan, "actions"))
 	{
 		const char *action = jstr(a, "action");
-		const char *name = jstr(a, "id") != NULL ? jstr(a, "id") : or_dash(jstr(a, "component"));
+		// An external prerequisite's row carries the id of the item that needs it: it is
+		// labelled by its own name ("LeiaSR Runtime"), never as the item.
+		const char *kind = jstr(a, "kind");
+		const bool external = kind != NULL && strcmp(kind, "external") == 0 && jstr(a, "component") != NULL;
+		const char *name = external ? jstr(a, "component")
+		                            : (jstr(a, "id") != NULL ? jstr(a, "id") : or_dash(jstr(a, "component")));
 		const cJSON *dl = cJSON_GetObjectItemCaseSensitive(a, "download");
 		const double mb = cJSON_IsNumber(dl) ? dl->valuedouble / (1024.0 * 1024.0) : 0.0;
 		if (action == NULL || strcmp(action, "none") == 0) {
@@ -1080,8 +1087,9 @@ print_plan(struct ctx *c, const cJSON *plan)
 		if (jstr(a, "terms_url") != NULL && act != NULL &&
 		    (strcmp(act, "install") == 0 || strcmp(act, "update") == 0)) {
 			if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(a, "needs_acceptance"))) {
-				fprintf(f, "  %s requires accepting %s's licence: %s\n", or_dash(jstr(a, "name")),
-				        or_dash(jstr(a, "name")), jstr(a, "terms_url"));
+				char req[300];
+				dxr_terms_requires(req, sizeof(req), jstr(a, "for"), or_dash(jstr(a, "name")));
+				fprintf(f, "  %s: %s\n", req, jstr(a, "terms_url"));
 			} else {
 				fprintf(f, "  %s: its licence is accepted (%s)\n", or_dash(jstr(a, "name")),
 				        jstr(a, "terms_url"));
@@ -1401,7 +1409,7 @@ may_ask(const struct ctx *c)
  * a refusal: nothing is ever accepted on anyone's behalf.
  */
 static bool
-ask_licence(struct ctx *c, const char *name, const char *url, const char *sha)
+ask_licence(struct ctx *c, const char *who, const char *name, const char *url, const char *sha)
 {
 	FILE *err = c->ops->err;
 	const char *args[8];
@@ -1412,7 +1420,9 @@ ask_licence(struct ctx *c, const char *name, const char *url, const char *sha)
 	args[n++] = "--json";
 	const cJSON *doc = NULL;
 	const int code = call_engine(c, args, n, false, false, NULL, &doc, NULL);
-	fprintf(err, "\n%s requires accepting %s's licence before it is installed.\n  %s\n", name, name, url);
+	char req[300];
+	dxr_terms_requires(req, sizeof(req), who, name);
+	fprintf(err, "\n%s before it is installed.\n  %s\n", req, url);
 	char *text = NULL, why[200] = {0};
 	size_t text_len = 0;
 	const bool shown = cli_catalog_terms_text(doc, sha, &text, &text_len, why, sizeof(why));
@@ -1435,6 +1445,7 @@ ask_licence(struct ctx *c, const char *name, const char *url, const char *sha)
 	fprintf(err, "%s----- end of the %s licence -----\n", text_len > 0 && text[text_len - 1] == '\n' ? "" : "\n",
 	        name);
 	free(text);
+	c->prompted = true;
 	fprintf(err, "Type 'I agree' to accept the %s licence (anything else declines): ", name);
 	(void)fflush(err);
 	char line[128];
@@ -1483,7 +1494,7 @@ ask_plan_licences(struct ctx *c, const cJSON *plan, char asked[][200], int *n_as
 			continue;
 		}
 		(void)snprintf(asked[(*n_asked)++], 200, "%s", key);
-		if (ask_licence(c, name, url, sha) && c->n_accept < CLI_CATALOG_MAX_ACCEPT) {
+		if (ask_licence(c, jstr(q, "for"), name, url, sha) && c->n_accept < CLI_CATALOG_MAX_ACCEPT) {
 			(void)snprintf(c->accept[c->n_accept], sizeof(c->accept[0]), "%s", key);
 			c->accept_ptr[c->n_accept] = c->accept[c->n_accept];
 			c->n_accept++;
@@ -1495,7 +1506,7 @@ ask_plan_licences(struct ctx *c, const cJSON *plan, char asked[][200], int *n_as
 
 //! An item refused for a licence that is not accepted: which, and how to accept it.
 static void
-acceptance_message(struct change *ch, const char *label)
+acceptance_message(struct change *ch, const char *label, bool asked_here)
 {
 	size_t n = (size_t)snprintf(ch->msg, sizeof(ch->msg), "%s: nothing was installed", label);
 	const cJSON *q;
@@ -1506,11 +1517,17 @@ acceptance_message(struct change *ch, const char *label)
 		    n >= sizeof(ch->msg)) {
 			continue;
 		}
+		// "leia-sr requires accepting LeiaSR Runtime's licence": the item, then whose licence.
+		char req[300];
+		dxr_terms_requires(req, sizeof(req), jstr(q, "for") != NULL ? jstr(q, "for") : label, name);
+		// Asked at this terminal and declined: "run this at a terminal" would be advice they just took.
 		n += (size_t)snprintf(ch->msg + n, sizeof(ch->msg) - n,
-		                      ". %s requires accepting %s's licence (%s); run this at a terminal to read it "
-		                      "and type 'I agree', or read it with dxr-get terms \"%s\", which then prints "
-		                      "the --accept-license value for exactly that text",
-		                      name, name, url != NULL ? url : "-", name);
+		                      ". %s (%s), and it was not accepted; %s, or read it with dxr-get terms \"%s\", "
+		                      "which then prints the --accept-license value for exactly that text",
+		                      req, url != NULL ? url : "-",
+		                      asked_here ? "to accept it later, run the same command again and type 'I agree'"
+		                                 : "run this at a terminal to read it and type 'I agree'",
+		                      name);
 	}
 	if (n < sizeof(ch->msg) && strstr(ch->msg, "requires accepting") == NULL) {
 		(void)snprintf(ch->msg + n, sizeof(ch->msg) - n, ": %s", cli_catalog_exit_message(44));
@@ -1582,6 +1599,8 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 		}
 	}
 
+	// A person at this terminal was shown a licence (and declined it, where it still stops an item).
+	const bool asked_any = c->prompted;
 	struct change *need[CLI_CATALOG_MAX_IDS];
 	int n_need = 0;
 	for (int i = 0; i < n; i++) {
@@ -1632,7 +1651,7 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 			               "%s: %s. It was not ended: an installer may still be running", label,
 			               cli_catalog_exit_message(x->code));
 		} else if (x->code == CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE && install) {
-			acceptance_message(x, label);
+			acceptance_message(x, label, asked_any);
 		} else if (x->code == CLI_CATALOG_EXIT_INCOMPATIBLE && install) {
 			const char *why = jstr(x->doc, "gate_reason");
 			(void)snprintf(x->msg, sizeof(x->msg),
@@ -1739,7 +1758,7 @@ change_items(struct ctx *c, const char *engine_verb, const char *const *ids, int
 				               "%s: %s. It was not ended: an installer may still be running",
 				               change_label(x), cli_catalog_exit_message(code));
 			} else if (code == CLI_CATALOG_EXIT_NEEDS_ACCEPTANCE && install && n_need == 1) {
-				acceptance_message(x, change_label(x));
+				acceptance_message(x, change_label(x), asked_any);
 			}
 		}
 		// Several items: the exit code is the first failure, and each item's

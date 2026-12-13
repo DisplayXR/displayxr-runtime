@@ -1843,6 +1843,21 @@ dxr_terms_copy_name(const char *sha256, char *out, size_t cap)
 	return true;
 }
 
+/*!
+ * "<who> requires accepting <name>'s licence", or "<name>'s licence must be
+ * accepted" when the item is the prerequisite itself (get_terms_text.c has the
+ * same rule as dxr_terms_requires; this file links without it).
+ */
+static void
+terms_requires(char *out, size_t cap, const char *who, const char *name)
+{
+	if (who == NULL || who[0] == '\0' || eq_nocase(who, name)) {
+		(void)snprintf(out, cap, "%s's licence must be accepted", name);
+	} else {
+		(void)snprintf(out, cap, "%s requires accepting %s's licence", who, name);
+	}
+}
+
 const cJSON *
 dxr_find_terms(const struct dxr_catalog *c, const char *name)
 {
@@ -1863,6 +1878,46 @@ dxr_find_terms(const struct dxr_catalog *c, const char *name)
 		}
 	}
 	return NULL;
+}
+
+cJSON *
+dxr_terms_report_json(const struct dxr_terms_report *r)
+{
+	cJSON *o = cJSON_CreateObject();
+	cJSON_AddStringToObject(o, "name", r->name != NULL ? r->name : "");
+	cJSON_AddStringToObject(o, "url", r->url != NULL ? r->url : "");
+	if (r->sha256 != NULL) {
+		cJSON_AddStringToObject(o, "sha256", r->sha256);
+	} else {
+		cJSON_AddNullToObject(o, "sha256");
+	}
+	cJSON_AddNumberToObject(o, "size", r->size);
+	if (r->actual_sha256 != NULL && r->actual_sha256[0] != '\0') {
+		cJSON_AddStringToObject(o, "actual_sha256", r->actual_sha256);
+	} else {
+		cJSON_AddNullToObject(o, "actual_sha256");
+	}
+	const bool verified = r->fetched == DXR_GET_OK;
+	cJSON_AddBoolToObject(o, "verified", verified);
+	// Accepted means "this exact, verified text was accepted here". A record
+	// for the catalog's hash next to bytes that do not match it (or that could
+	// not be fetched or shown) is not that: the install refuses (21), and the
+	// report must not say otherwise.
+	cJSON_AddBoolToObject(o, "accepted", verified && r->code == DXR_GET_OK && r->recorded);
+	cJSON_AddBoolToObject(o, "recorded", r->recorded);
+	if (r->bytes_base64 != NULL) {
+		cJSON_AddStringToObject(o, "bytes_base64", r->bytes_base64);
+	}
+	if (r->encoding != NULL) {
+		cJSON_AddStringToObject(o, "encoding", r->encoding);
+	} else {
+		cJSON_AddNullToObject(o, "encoding");
+	}
+	cJSON_AddBoolToObject(o, "displayable", r->encoding != NULL);
+	if (r->display_error != NULL) {
+		cJSON_AddStringToObject(o, "display_error", r->display_error);
+	}
+	return o;
 }
 
 static const char *const k_state_names[] = {"ok", "missing", "too_old", "not_fetchable", "incompatible"};
@@ -2886,11 +2941,13 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 		}
 		if ((q->action == DXR_PRE_INSTALL || q->action == DXR_PRE_UPDATE) && q->terms_url[0]) {
 			if (q->needs_acceptance) {
+				char req[300];
+				terms_requires(req, sizeof(req), q->for_id, q->name);
 				(void)fprintf(out,
-				              "%s requires accepting %s's licence: %s\n"
+				              "%s: %s\n"
 				              "  Read it with: dxr-get terms \"%s\" (it prints the text, then the\n"
 				              "  --accept-license value that accepts exactly that text)\n",
-				              q->name, q->name, q->terms_url, q->name);
+				              req, q->terms_url, q->name);
 			} else {
 				(void)fprintf(out, "%s: its licence is accepted (%s)\n", q->name, q->terms_url);
 			}

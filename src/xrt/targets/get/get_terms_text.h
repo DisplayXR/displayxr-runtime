@@ -83,6 +83,15 @@ dxr_base64_encode(const uint8_t *data, size_t len);
 bool
 dxr_base64_decode(const char *text, uint8_t **out, size_t *out_len);
 
+/*!
+ * "<who> requires accepting <name>'s licence" into @p out: @p who is the item
+ * that needs prerequisite @p name (its id). When there is no @p who, or it is
+ * @p name itself (any case), the name is not doubled: "<name>'s licence must
+ * be accepted". Always NUL-terminated (when @p cap > 0).
+ */
+void
+dxr_terms_requires(char *out, size_t cap, const char *who, const char *name);
+
 #ifdef __cplusplus
 }
 #endif

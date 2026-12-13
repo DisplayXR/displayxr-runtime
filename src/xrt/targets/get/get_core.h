@@ -783,6 +783,30 @@ dxr_terms_copy_name(const char *sha256, char *out, size_t cap);
 const cJSON *
 dxr_find_terms(const struct dxr_catalog *c, const char *name);
 
+//! What `dxr-get terms <name> --json` reports about one licence text.
+struct dxr_terms_report
+{
+	const char *name, *url, *sha256; //!< as the catalog names them (sha256 may be NULL)
+	double size;                     //!< `terms_size`, 0 when the catalog gives none
+	const char *actual_sha256;       //!< the hash of the bytes fetched; NULL or "" when none were
+	int fetched;                     //!< fetch + hash check: DXR_GET_OK only when the bytes match
+	int code;                        //!< the command's result: also not OK when the text cannot be shown
+	bool recorded;                   //!< this machine holds an acceptance record for @ref sha256
+	const char *bytes_base64;        //!< the fetched bytes, NULL when none
+	const char *encoding;            //!< the encoding found, NULL when not displayable
+	const char *display_error;       //!< why the bytes cannot be shown, NULL when they can
+};
+
+/*!
+ * The `terms --json` document. `accepted` is true only when the text was
+ * fetched, matches the catalog's hash and can be shown (@ref code is OK) AND a
+ * record of accepting that hash exists: a record never reads as "accepted"
+ * next to a text nobody can verify, so no front end shows it so. `recorded`
+ * carries the bare record for diagnosis.
+ */
+cJSON *
+dxr_terms_report_json(const struct dxr_terms_report *r);
+
 struct dxr_plan_opts
 {
 	/*!

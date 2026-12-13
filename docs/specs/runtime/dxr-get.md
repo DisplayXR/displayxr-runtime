@@ -318,7 +318,7 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `download` | bytes `install <id>` would still fetch **for this item**: its asset plus the installer assets of its external prerequisites that are absent or replaced (`action` `install` / `update`), minus what the download cache holds. `0` when nothing would be installed, **and** when everything is already in the cache. The runtime and other required items are not included; they have rows of their own |
 | `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus the assets of its external prerequisites that are absent or replaced). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
-| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url`, `terms_sha256`, `terms_size` (the licence of the build its installer lays down; https only, only on an entry with an asset), `terms_accepted` (that exact text is accepted on this machine or on this command line) and `needs_acceptance` (its installer would run and its licence is not accepted). The plan text says "<name> requires accepting <name>'s licence: <url>" for such a step |
+| `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url`, `terms_sha256`, `terms_size` (the licence of the build its installer lays down; https only, only on an entry with an asset), `terms_accepted` (that exact text is accepted on this machine or on this command line) and `needs_acceptance` (its installer would run and its licence is not accepted). The plan text says "<item> requires accepting <name>'s licence: <url>" for such a step (or "<name>'s licence must be accepted" when the item and the prerequisite share the name) |
 | `needs_acceptance` | top level: some step of the plan waits for a licence acceptance |
 | `prerequisites[].replaceable` | the copy on this machine is an edition the catalog replaces (§ Replacing an existing prerequisite), whether or not this install would do it |
 | `prerequisites[].action` | what `install <id>` does with it: `install` (absent; its installer runs before the item's), `update` (present and replaceable; its installer runs before the item's), `keep` (present and replaceable, kept by `KeepExistingPrerequisites`), `none` (present and kept, no installer of its own, or the item is current so nothing is installed). An engine from before this field sends none; read it as `none` |
@@ -1066,8 +1066,12 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   saying acceptance is not supported on this platform yet. `terms <name>` still shows the
   text. Items whose prerequisites name no licence are unaffected.
 - **`terms <name> [--json]`** fetches and checks the text for a front end to show:
-  `{name, url, sha256, size, actual_sha256, verified, accepted, bytes_base64, encoding,
-  displayable, display_error}`. **The text travels as bytes, not as a JSON string**: a JSON
+  `{name, url, sha256, size, actual_sha256, verified, accepted, recorded, bytes_base64,
+  encoding, displayable, display_error}`. `accepted` is true only when this exact text was
+  fetched, matches the catalog's hash, is displayable AND an acceptance of that hash is
+  recorded here; `recorded` is the bare record. A record next to a text that does not verify
+  is therefore `accepted: false, recorded: true` (the install refuses it with 21), never
+  "accepted". **The text travels as bytes, not as a JSON string**: a JSON
   string cannot carry a NUL or invalid UTF-8, and a UTF-16 text is both, so the old `text`
   field showed one or two characters of a UTF-16 licence while its full hash was recorded.
   `bytes_base64` is exactly the bytes that were hashed (only when `verified`); `encoding` is

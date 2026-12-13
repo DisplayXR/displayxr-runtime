@@ -308,3 +308,32 @@ dxr_base64_decode(const char *text, uint8_t **out, size_t *out_len)
 	*out_len = j;
 	return true;
 }
+
+void
+dxr_terms_requires(char *out, size_t cap, const char *who, const char *name)
+{
+	if (out == NULL || cap == 0) {
+		return;
+	}
+	if (name == NULL || name[0] == '\0') {
+		name = "a prerequisite";
+	}
+	bool same = who == NULL || who[0] == '\0';
+	if (!same) {
+		size_t i = 0;
+		for (; who[i] != '\0' && name[i] != '\0'; i++) {
+			char a = who[i], b = name[i];
+			a = (a >= 'A' && a <= 'Z') ? (char)(a - 'A' + 'a') : a;
+			b = (b >= 'A' && b <= 'Z') ? (char)(b - 'A' + 'a') : b;
+			if (a != b) {
+				break;
+			}
+		}
+		same = who[i] == '\0' && name[i] == '\0';
+	}
+	if (same) {
+		(void)snprintf(out, cap, "%s's licence must be accepted", name);
+	} else {
+		(void)snprintf(out, cap, "%s requires accepting %s's licence", who, name);
+	}
+}
