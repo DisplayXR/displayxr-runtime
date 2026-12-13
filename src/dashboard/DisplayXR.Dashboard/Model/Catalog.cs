@@ -135,6 +135,13 @@ public sealed record CatalogItem(
         Prerequisites.FirstOrDefault(p => !p.Met && p.Installable && p.Action == "install");
 
     /// <summary>
+    /// What Install installs, in words: the missing prerequisite's name when only it is installed
+    /// (<see cref="CatalogAction.InstallPrerequisite"/>), else the item's own name.
+    /// </summary>
+    public string InstallSubject =>
+        Action == CatalogAction.InstallPrerequisite && MissingPrerequisite is { } p ? p.Name : Name;
+
+    /// <summary>
     /// Only what the engine installed (a receipt) AND can remove (the engine's <c>can_uninstall</c>:
     /// the receipt recorded an uninstall command) is offered for removal. A receipt alone is not
     /// enough: the engine refuses it with exit 43. A list without the field (an older engine)
@@ -402,6 +409,24 @@ public static class CatalogExit
     public const int Ok = 0, Usage = 2, Offline = 10, BadSignature = 11, DownloadFailed = 20, VerifyFailed = 21,
         InstallerFailed = 30, NotFetchable = 40, Incompatible = 41, NoReceipt = 42, CannotUninstall = 43,
         NeedsAcceptance = 44, TermsNotRecorded = 45, NeedsAdmin = 50;
+
+    /// <summary>
+    /// <see cref="Describe(CatalogVerb, int, string)"/> for <paramref name="item"/>. When only its missing
+    /// prerequisite is installed (the item itself is current), a success is said of the prerequisite:
+    /// "LeiaSR Runtime is installed", never "the item is installed".
+    /// </summary>
+    public static CatalogOutcome DescribeFor(CatalogVerb verb, int code, CatalogItem item)
+    {
+        if (verb == CatalogVerb.Install && item.Action == CatalogAction.InstallPrerequisite && item.MissingPrerequisite is { } p)
+        {
+            if (code == Ok)
+                return new(true, Level.Ok, $"{p.Name} is installed", $"{item.Name} can use it now.", code);
+            if (code == TermsNotRecorded)
+                return new(true, Level.Warn, $"{p.Name} is installed, but the licence acceptance wasn't saved",
+                    $"{item.Name} can use it now. Windows did not let DisplayXR save the record of the licence you accepted, so you will be asked to accept it again next time.", code);
+        }
+        return Describe(verb, code, item.Name);
+    }
 
     public static CatalogOutcome Describe(CatalogVerb verb, int code, string name)
     {

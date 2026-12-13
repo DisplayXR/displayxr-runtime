@@ -103,7 +103,8 @@ public sealed record TermsRead(bool Verified, string Name, string? Url, string? 
                     _ => $"The licence could not be read (the install engine stopped with code {exitCode}).",
                 };
         // Never keep a text that is not exactly what the user would be accepting.
-        return new TermsRead(false, name, url, sha, actual, null, accepted, exitCode, error, found);
+        // Nor say it was accepted: a record for the catalog's hash is not an acceptance of these bytes.
+        return new TermsRead(false, name, url, sha, actual, null, false, exitCode, error, found);
     }
 
     private static TermsRead Failed(string name, int code, string why) => new(false, name, null, null, null, null, false, code, why);
@@ -213,18 +214,38 @@ public sealed class LicenceDialogModel
         public Uri? Link => SafeUrl.TryHttps(Prereq.TermsUrl, out var u) ? u : SafeUrl.TryHttps(Read?.Url, out var r) ? r : null;
     }
 
-    public LicenceDialogModel(string itemName, IEnumerable<CatalogPrereq> needed)
+    /// <param name="prerequisitesOnly">The item is installed and current: only its missing
+    /// prerequisites are installed (<see cref="CatalogAction.InstallPrerequisite"/>). Everything the
+    /// dialog says is then said of them, never of installing the item.</param>
+    public LicenceDialogModel(string itemName, IEnumerable<CatalogPrereq> needed, bool prerequisitesOnly = false)
     {
         ItemName = itemName;
         Entries = needed.Select(p => new Entry(p)).ToArray();
+        PrerequisitesOnly = prerequisitesOnly;
     }
 
     public string ItemName { get; }
     public IReadOnlyList<Entry> Entries { get; }
+    public bool PrerequisitesOnly { get; }
 
-    public string Intro => Entries.Count == 1
-        ? $"Installing {ItemName} also installs {Entries[0].Prereq.Name}, which comes under its own licence. Read it and accept it to continue."
-        : $"Installing {ItemName} also installs software that comes under its own licences. Read and accept each one to continue.";
+    /// <summary>What Install installs: the prerequisite (prerequisites only, one of them), else the item.</summary>
+    public string Subject => PrerequisitesOnly && Entries.Count == 1 ? Entries[0].Prereq.Name
+        : PrerequisitesOnly ? $"what {ItemName} needs" : ItemName;
+
+    /// <summary>The window title: "Licence for LeiaSR Runtime" when only it is installed.</summary>
+    public string Title => PrerequisitesOnly && Entries.Count == 1 ? $"Licence for {Entries[0].Prereq.Name}"
+        : PrerequisitesOnly ? $"Licences for what {ItemName} needs" : $"Licence for {ItemName}";
+
+    /// <summary>The accessible name of the Install button.</summary>
+    public string InstallName => $"Accept and install {Subject}";
+
+    public string Intro => PrerequisitesOnly
+        ? Entries.Count == 1
+            ? $"Install {Entries[0].Prereq.Name}, which {ItemName} needs. It comes under its own licence. Read it and accept it to continue."
+            : $"Install what {ItemName} needs. It comes under its own licences. Read and accept each one to continue."
+        : Entries.Count == 1
+            ? $"Installing {ItemName} also installs {Entries[0].Prereq.Name}, which comes under its own licence. Read it and accept it to continue."
+            : $"Installing {ItemName} also installs software that comes under its own licences. Read and accept each one to continue.";
 
     public void SetRead(int i, TermsRead read)
     {

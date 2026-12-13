@@ -264,6 +264,19 @@ public class LicenceAcceptanceTests
         Assert.False(r.CanInstall);
     }
 
+    [Fact]
+    public void TermsRead_AnUnverifiedText_IsNeverReadAsAccepted()
+    {
+        // A record for the catalog's hash next to bytes that do not match it: not accepted, whatever
+        // an engine says (an older one reported "accepted":true here).
+        var read = TermsRead.From(CatalogExit.VerifyFailed,
+            new JsonObject { ["sha256"] = Sha, ["actual_sha256"] = RevisedSha, ["verified"] = false, ["accepted"] = true, ["recorded"] = true }.ToJsonString(),
+            true, false, null, "Fixture Runtime");
+        Assert.False(read.Verified);
+        Assert.False(read.Accepted);
+        Assert.Null(read.Text);
+    }
+
     // ── the service ─────────────────────────────────────────────────────────
 
     [Fact]

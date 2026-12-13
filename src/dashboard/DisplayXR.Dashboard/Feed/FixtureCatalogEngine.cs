@@ -179,7 +179,8 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         {
             ["name"] = name, ["url"] = q["terms_url"]?.GetValue<string>(), ["sha256"] = want,
             ["size"] = bytes.Length, ["actual_sha256"] = got, ["verified"] = ok,
-            ["accepted"] = q["terms_accepted"]?.GetValue<bool>() == true,
+            ["accepted"] = ok && shown && q["terms_accepted"]?.GetValue<bool>() == true,
+            ["recorded"] = q["terms_accepted"]?.GetValue<bool>() == true,
             ["encoding"] = encoding, ["displayable"] = shown,
         };
         if (ok) answer["bytes_base64"] = Convert.ToBase64String(bytes);

@@ -34,8 +34,8 @@ public sealed class LicenceWindow : Window
     private LicenceWindow(CatalogService service, CatalogItem item, IReadOnlyList<CatalogPrereq> need)
     {
         _service = service;
-        _model = new LicenceDialogModel(item.Name, need);
-        Title = $"Licence for {item.Name}";
+        _model = new LicenceDialogModel(item.Name, need, item.Action == CatalogAction.InstallPrerequisite);
+        Title = _model.Title;
         Background = Tokens.Brush("WindowBackgroundBrush");
         Width = 720;
         Height = 640;
@@ -84,7 +84,7 @@ public sealed class LicenceWindow : Window
         _install.IsEnabled = false;
         ToolTip.SetShowOnDisabled(_install, true);
         ToolTip.SetTip(_install, "Tick the box above to accept the licence first.");
-        AutomationProperties.SetName(_install, $"Accept and install {item.Name}");
+        AutomationProperties.SetName(_install, _model.InstallName);
         var cancel = U.Button("Cancel", () => Close(null), "quiet");
         var buttons = U.Flow(10, 6, _install, cancel);
         buttons.HorizontalAlignment = HorizontalAlignment.Right;

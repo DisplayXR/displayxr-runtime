@@ -119,7 +119,8 @@ public sealed class DashboardContext
                 return;
             }
         }
-        var op = new CatalogOperation(item.Id, item.Name, verb, DateTime.Now);
+        // Said of what is installed: the prerequisite, when only it is (the item is current).
+        var op = new CatalogOperation(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb, DateTime.Now);
         CatalogOp = op;
         CatalogResult = null;
         Bump();
@@ -161,7 +162,7 @@ public sealed class DashboardContext
         if (outcome.StillRunning is { IsCompleted: false } running)
         {
             // The wait ended, the engine did not: nothing else may start until it has (it takes no lock).
-            var background = new CatalogBackground(item.Id, item.Name, verb);
+            var background = new CatalogBackground(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb);
             CatalogBackground = background;
             Bump();
             _ = WatchBackgroundAsync(background, running, item);

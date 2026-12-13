@@ -226,6 +226,24 @@ public class CatalogTests
         Assert.Contains("Leia conversion runtime was not installed", declined.Text);
         Assert.Contains("stays installed", declined.Text);
         Assert.Contains("was not installed", DashboardContext.LicenceDeclined(lc with { State = "not_installed", Installed = null }).Text);
+        // Everything the dialog and the result say is said of the prerequisite, not of the item.
+        var m = new LicenceDialogModel(item.Name, LicenceGate.Needed(item.Prerequisites), item.Action == CatalogAction.InstallPrerequisite);
+        Assert.Equal("Licence for Leia conversion runtime", m.Title);
+        Assert.Equal("Accept and install Leia conversion runtime", m.InstallName);
+        Assert.StartsWith("Install Leia conversion runtime, which " + item.Name + " needs.", m.Intro);
+        Assert.DoesNotContain("Installing " + item.Name, m.Intro);
+        Assert.Equal("Leia conversion runtime", item.InstallSubject);
+        var done = CatalogExit.DescribeFor(CatalogVerb.Install, CatalogExit.Ok, item);
+        Assert.Equal("Leia conversion runtime is installed", done.Title);
+        Assert.DoesNotContain(item.Name + " is installed", done.Title);
+        Assert.StartsWith("Leia conversion runtime is installed", CatalogExit.DescribeFor(CatalogVerb.Install, CatalogExit.TermsNotRecorded, item).Title);
+
+        // The ordinary install still speaks of the item.
+        var fresh = new LicenceDialogModel(lc.Name, new[] { missing });
+        Assert.Equal("Licence for " + lc.Name, fresh.Title);
+        Assert.Equal("Accept and install " + lc.Name, fresh.InstallName);
+        Assert.Equal(lc.Name, lc.InstallSubject);
+        Assert.Equal(lc.Name + " is installed", CatalogExit.DescribeFor(CatalogVerb.Install, CatalogExit.Ok, lc).Title);
     }
 
     [Fact]

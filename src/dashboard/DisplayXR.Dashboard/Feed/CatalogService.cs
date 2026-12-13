@@ -311,8 +311,8 @@ public sealed class CatalogService
                                           $"Nothing was changed: {item.Name} is as it was. Check your connection and try again.");
             // Exit 44: a prerequisite's licence must be accepted first. Judged before elevation, so no prompt was shown.
             if (first.ExitCode == CatalogExit.NeedsAcceptance)
-                return CatalogExit.Describe(verb, first.ExitCode, item.Name) with { AcceptanceNeeded = AcceptanceFromPlan(first.Json, item) };
-            if (first.ExitCode != CatalogExit.NeedsAdmin) return CatalogExit.Describe(verb, first.ExitCode, item.Name);
+                return CatalogExit.DescribeFor(verb, first.ExitCode, item) with { AcceptanceNeeded = AcceptanceFromPlan(first.Json, item) };
+            if (first.ExitCode != CatalogExit.NeedsAdmin) return CatalogExit.DescribeFor(verb, first.ExitCode, item);
         }
 
         // Until the process is known to be running, the only true thing to say is that we wait:
@@ -325,8 +325,8 @@ public sealed class CatalogService
         {
             // The elevated run's output cannot be read: the item's own list row says what to accept.
             ElevatedEnd.Exited when r.ExitCode == CatalogExit.NeedsAcceptance =>
-                CatalogExit.Describe(verb, r.ExitCode, item.Name) with { AcceptanceNeeded = AcceptanceFromPlan(null, item) },
-            ElevatedEnd.Exited => CatalogExit.Describe(verb, r.ExitCode, item.Name),
+                CatalogExit.DescribeFor(verb, r.ExitCode, item) with { AcceptanceNeeded = AcceptanceFromPlan(null, item) },
+            ElevatedEnd.Exited => CatalogExit.DescribeFor(verb, r.ExitCode, item),
             ElevatedEnd.Declined => CatalogExit.Declined(item.Name),
             ElevatedEnd.TimedOut => CatalogExit.TimedOut(verb, item.Name) with { StillRunning = r.StillRunning },
             ElevatedEnd.StoppedWaiting => CatalogExit.StoppedWaiting(item.Name) with { StillRunning = r.StillRunning },
