@@ -366,10 +366,9 @@ An `external` entry has two supported forms:
   (no file, no hash, a size that does not match) is listed declared and detected only,
   without an asset, so it is never installed with terms nobody could be shown. A generator
   that resolves the asset from a release takes the licence from **the same release**
-  (`asset_source.terms_re`, a full-match regex; a source without one is declared only), one
-  that resolves it from a manifest takes `eula.url` from that manifest. **Either way the
-  generator downloads the text and hashes it itself**: the publisher's `digest` (GitHub) or
-  `eula.sha256` / `eula.size` (manifest) must agree with the text, or the entry is declared
+  (`asset_source.terms_re`, a full-match regex; a source without one is declared only). **The
+  generator downloads the text and hashes it itself**: the release asset's `digest` and `size`
+  must agree with the text, or the entry is declared
   only, so a stale hash never reaches clients (who would all refuse the text). The terms shown
   are those of the build installed. **Only a real mismatch delists.** A text that cannot be
   downloaded (a network error) is retried with backoff; if it still fails, the previously
@@ -993,19 +992,25 @@ Rules that follow from "never guessed":
   recorded here and in the generator, not in the document.
 
 - The Leia SR display plug-in (`leia-sr`) declares the **LeiaSR runtime** as an external
-  prerequisite, floor 1.34.8. Its Windows `asset` comes from **Leia's official download
-  manifest** (`asset_source.manifest_url`, `LEIASR_MANIFEST_URL` in the generator; schema 1:
-  `platforms.<key>` = `{source_name, version, build, sha256, size, url}`, one fixed-name file
-  per platform overwritten in place on each official release). The generator reads the
-  `windows-x64` entry with no GitHub token, downloads the file, requires the manifest's size
-  and sha256 (retrying once, since a publish can briefly leave the manifest and the file out
-  of step) and an Authenticode signature by Leia, Inc., and lists it. Anything that does not
-  check out leaves the entry declared and detected only. The manifest's `eula` block
-  (`url`, `sha256`, `size`) becomes `terms_url` / `terms_sha256` / `terms_size`; a manifest
-  without a complete `eula` block also leaves the entry declared only. This stands in for GitHub releases
-  of `LeiaInc/LeiaSR-Runtime` until those are public; the generator still supports a GitHub
-  source with `prerelease_ok` (newest published release, never a draft) and an `enabled:
-  false` switch for either kind.
+  prerequisite, floor 1.34.8. Its Windows `asset` comes from the public **GitHub releases of
+  `LeiaInc/LeiaSR-Runtime`** (`asset_source` with `select: highest_version` in the generator,
+  `pick_release()`). The generator lists the repository's releases (never `/releases/latest`,
+  which the repository's `probe-vX.Y.Z` line can hold) and considers only published releases
+  (never a draft) tagged `vX.Y.Z[-pre]` (never a `probe-` tag) that carry both the Windows
+  installer (`LeiaSR-Runtime-*-win64.exe`) and the licence (`LeiaSR-Runtime-EULA.txt`
+  exactly); a release without its licence is not eligible. Of those it takes the highest
+  final release by semver, and a prerelease (`v1.39.1-rc2-QA`) only when no eligible final
+  exists: once a final is published, a later prerelease waits for its own final. Highest
+  means version order, never date; a prerelease sorts below the final of the same X.Y.Z. The
+  listed `version` is X.Y.Z (schema 2), so `v1.39.1-rc2-QA` is listed as `1.39.1`. The
+  installer is downloaded and must match the release's size and digest and carry an
+  Authenticode signature by Leia, Inc.; its two `urls` are the release download and the API
+  asset URL. The licence asset becomes `terms_url`, its downloaded text `terms_sha256` /
+  `terms_size`. Anything that does not check out leaves the entry declared and detected only;
+  there is no other source to fall back to. Leia never replaces a release's assets in place (a
+  fix ships as a new tag), so the pinned size and sha256 stay valid for a tag. The generator
+  also supports a GitHub source with `prerelease_ok` (newest published release, never a
+  draft) and an `enabled: false` switch.
   It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
   the first installer that writes it), by its Add/Remove Programs entry
   (`HKLM\SOFTWARE\WOW6432Node\...\Uninstall\Simulated Reality Platform`, `DisplayVersion`: LeiaSR's installer is 32-bit, so its entry is in the 32-bit view, which dxr-get only reaches by naming WOW6432Node), **or by any SR platform at
