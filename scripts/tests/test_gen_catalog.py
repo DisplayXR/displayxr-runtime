@@ -950,7 +950,6 @@ def builder_item(**over) -> dict:
         "name": "DXR Model Builder",
         "publisher": "displayxr",
         "version": "1.0.0",
-        "research": True,
         "license": {"class": "open", "spdx": "BSL-1.0"},
         "assets": {"windows-x64": gen_catalog.v2_asset(win(
             "DisplayXRModelBuilderSetup-1.0.0.exe", "1.0.0", SHA_C, ["/S"],
@@ -976,15 +975,24 @@ class ModelBuilderItem(unittest.TestCase):
         self.assertIn("class model_builder needs registered_id", self.problems())
 
     def test_research_forbids_recommended_and_detect(self):
+        self.v2["items"][-1]["research"] = True
         self.v2["items"][-1]["recommended"] = True
         self.v2["items"][-1]["detect"] = [{"kind": "edid", "man": 1, "prod": 2, "confidence": "high"}]
         text = self.problems()
         self.assertIn("a research item must not be recommended", text)
         self.assertIn("a research item must not carry detect rules", text)
 
-    def test_model_builder_must_be_research(self):
-        del self.v2["items"][-1]["research"]
-        self.assertIn("a model_builder item must be research: true", self.problems())
+    def test_model_builder_is_not_a_research_item_and_never_a_default(self):
+        # David, 2026-12-12: the badge is on the research-only models, not on the builder.
+        # The builder stays out of every default set by the ordinary rules instead.
+        self.assertNotIn("research", self.v2["items"][-1])
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        self.v2["items"][-1]["recommended"] = True
+        self.assertIn("a model_builder item must not be recommended", self.problems())
+        del self.v2["items"][-1]["recommended"]
+        self.v2["items"][-1]["detect"] = [{"kind": "edid", "man": 1, "prod": 2, "confidence": "high"}]
+        self.assertIn("a model_builder item must not carry detect rules", self.problems())
+        del self.v2["items"][-1]["detect"]
         self.v2["items"][-1]["research"] = "yes"
         self.assertIn("research must be true or false", self.problems())
 
@@ -1012,9 +1020,9 @@ class ModelBuilderItem(unittest.TestCase):
         self.assertIn("sharp file", text)
         self.assertEqual(gen_catalog.validate_v2(self.v2, {"d" * 64: "elsewhere"}), [])
 
-    def test_derivation_writes_research_and_never_recommended(self):
+    def test_derivation_is_not_research_and_never_recommended(self):
         meta = gen_catalog.V2_ITEMS["model_builder"]
-        self.assertTrue(meta["research"])
+        self.assertNotIn("research", meta)
         self.assertNotIn("recommended", meta)
         v1 = v1_fixture()
         extra = {"model_builder": {"recommended": "1.0.0", "windows": win(
@@ -1022,11 +1030,11 @@ class ModelBuilderItem(unittest.TestCase):
             "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version")}}
         v2 = gen_catalog.build_catalog_v2(v1, extra=extra)
         item = [i for i in v2["items"] if i["id"] == "open-conversion-model-builder"][0]
-        self.assertIs(item["research"], True)
+        self.assertNotIn("research", item)
         self.assertNotIn("recommended", item)
         self.assertNotIn("detect", item)
         self.assertEqual(item["class"], "model_builder")
-        # The badge says "research preview"; the name must not say it a second time.
+        # No badge and no "(research preview)": that belongs to the models it builds.
         self.assertEqual(item["name"], "DXR Model Builder")
         self.assertEqual(item["license"], {"class": "open", "spdx": "BSL-1.0"})
         self.assertEqual(gen_catalog.validate_v2(v2), [])
@@ -1049,7 +1057,7 @@ class ModelBuilderItem(unittest.TestCase):
         self.assertIsNone(gen_catalog.pin_version(shell, "model-builder-v2.4.2"))
         self.assertEqual(gen_catalog.release_tag(shell, "2.4.2"), "v2.4.2")
 
-    def test_generate_asks_for_the_prefixed_release_and_lists_a_research_item(self):
+    def test_generate_asks_for_the_prefixed_release_and_lists_the_builder(self):
         saved = {n: getattr(gen_catalog, n) for n in ("api_json", "download", "hash_file", "warn", "info")}
         asked = []
         asset = {"name": "DisplayXRModelBuilderSetup-1.0.0.exe", "size": 4, "id": 7,
@@ -1070,7 +1078,7 @@ class ModelBuilderItem(unittest.TestCase):
         self.assertEqual(out["model_builder"]["windows"]["file"], "DisplayXRModelBuilderSetup-1.0.0.exe")
         v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=out)
         item = [i for i in v2["items"] if i["id"] == "open-conversion-model-builder"][0]
-        self.assertIs(item["research"], True)
+        self.assertNotIn("research", item)
         self.assertNotIn("recommended", item)
         self.assertEqual(item["aliases"], ["model_builder"])
         self.assertEqual(list(item["assets"]), ["windows-x64"])  # no Linux asset is listed yet

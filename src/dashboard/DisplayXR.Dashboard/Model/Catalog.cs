@@ -63,7 +63,7 @@ public sealed record CatalogItem(
     public bool IsRuntime => Class == "runtime";
 
     /// <summary>
-    /// The badge of a research item (§5.6.6: the model builder). It is offered, never suggested:
+    /// The badge of a research item (§5.6.6). It is offered, never suggested:
     /// the engine reports it neither recommended nor detected, and this does not rely on that.
     /// </summary>
     public string? ResearchBadge => Research ? ModelBuildRow.BadgeText : null;

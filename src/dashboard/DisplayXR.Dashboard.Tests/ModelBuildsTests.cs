@@ -225,13 +225,24 @@ public class ModelBuildsTests
         Assert.Null(ModelBuildMessages.For("ok", "C:", 0, null));
     }
 
-    // §5.6.6: dxr-get's row for the model builder.
+    // §5.6.6: dxr-get's row for a research item, with the keys an engine must not send it.
     private const string CatalogJson = """
     {"schema":2,"items":[
-      {"id":"open-conversion-model-builder","name":"Model builder","class":"model_builder","registered_id":"open-model-builder",
+      {"id":"fixture.research","name":"Research fixture","class":"app","registered_id":null,
        "publisher":"displayxr","tier":"listed","installed":null,"available":"1.0.0","state":"not_installed","installable":true,
        "receipt":false,"aliases":[],"recommended":true,"research":true,"badge":"Research preview (non-commercial)",
        "detected":"high","evidence":"x","size":3000000,"download":3000000,"compatible":true,"prerequisites":[]}
+    ]}
+    """;
+
+    // §5.6.6: dxr-get's row for the model builder. Not a research item: the badge is on
+    // the models it builds (ModelBuildRow), never on the tool.
+    private const string BuilderCatalogJson = """
+    {"schema":2,"items":[
+      {"id":"open-conversion-model-builder","name":"DXR Model Builder","class":"model_builder","registered_id":"open-model-builder",
+       "publisher":"displayxr","tier":"listed","installed":null,"available":"1.0.0","state":"not_installed","installable":true,
+       "receipt":false,"aliases":["model_builder"],"recommended":false,"research":false,
+       "detected":"none","size":3000000,"download":3000000,"compatible":true,"prerequisites":[]}
     ]}
     """;
 
@@ -245,6 +256,17 @@ public class ModelBuildsTests
         Assert.False(i.DetectedHere);
         Assert.Null(i.Evidence);
         Assert.Equal("Research preview (non-commercial)", i.ResearchBadge);
+    }
+
+    [Fact]
+    public void ModelBuilderCatalogItemHasNoBadgeAndIsNeverSuggested()
+    {
+        Assert.True(CatalogList.TryParse(BuilderCatalogJson, out var list));
+        var i = Assert.Single(list!.Items);
+        Assert.False(i.Research);
+        Assert.Null(i.ResearchBadge);
+        Assert.False(i.Recommended);
+        Assert.False(i.DetectedHere);
         Assert.Equal("Model builders", CatalogClasses.Label("model_builder"));
     }
 

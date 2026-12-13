@@ -268,8 +268,8 @@ foreach ($r in @($rows)) {
 
     $detected = ([string](Get-Prop $r 'detected')) -eq 'high'
     $recommended = (Get-Prop $r 'recommended') -eq $true
-    # A research item (`research: true`, the model builder; conversion-provider-
-    # discovery.md section 5.6.6) is never pre-ticked: not by `recommended`, not by
+    # A research item (`research: true`; conversion-provider-discovery.md
+    # section 5.6.6) is never pre-ticked: not by `recommended`, not by
     # detection, not by the installed-update rule, not by a keyword. Only its own
     # id in -Select ticks it. dxr-get already reports it neither recommended nor
     # detected; this does not rely on that.
@@ -324,8 +324,8 @@ foreach ($r in @($rows)) {
         if ($updates.Count -gt 0) { $desc = "$($updates -join ', ') will be updated to the commercial build. $desc" }
         if ($detected) { $desc = "Matching hardware was detected. $desc" }
         elseif ($recommended) { $desc = "Recommended. $desc" }
-        # The badge first. Installing the builder builds nothing and downloads no model.
-        if ($research) { $desc = "Research preview (non-commercial). Installs the builder only. $desc" }
+        # The badge first.
+        if ($research) { $desc = "Research preview (non-commercial). $desc" }
         # The row shows the new version only; the one it replaces is here.
         if ($keptForUpdate) { $desc = "Updates the installed $installed. Clear the box to keep that version. $desc" }
         elseif ($status -eq 'outdated') { $desc = "Updates the installed $installed. $desc" }

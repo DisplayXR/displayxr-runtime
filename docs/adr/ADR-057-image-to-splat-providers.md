@@ -339,7 +339,10 @@ without a Python environment and a terminal.
   existing blobs by SHA-256, so the model store's verification is unchanged.
 - **The builder is a catalog item** of a new class `model_builder`, flagged `research`: never in
   the default install, never pre-ticked, never `recommended`. No weights, sources or derived files
-  are ever a catalog asset.
+  are ever a catalog asset. (2026-12-12: the `research` flag and its badge moved off the builder;
+  the badge is shown only on the research-only model rows. The builder stays out of every default
+  set because it is never `recommended` and has no `detect` rule. conversion-provider-discovery.md
+  §5.6.6.)
 - **The licence is shown and accepted before the download.** The pack ships the licence text and
   pins its hash; acceptance is recorded per user, per licence id and per text hash, and the store
   also checks it when it hands a model out, so a build by one user of a PC is not another user's

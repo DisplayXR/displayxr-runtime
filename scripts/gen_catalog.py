@@ -216,8 +216,8 @@ V2_ONLY_COMPONENTS = [
         "floor_required": True,
     },
     {
-        # The model builder (conversion-provider-discovery.md §5.6): a research
-        # item (V2_ITEMS), never recommended. Its own version line in the open
+        # The model builder (conversion-provider-discovery.md §5.6): never
+        # recommended, never detected (V2_ITEMS). Its own version line in the open
         # conversion provider's repo: tags are model-builder-vX.Y.Z. Since
         # model-builder-v1.2.0 the release also carries the Linux package
         # (`linux` below). Its linux-x86_64 asset is listed only when the same
@@ -1264,19 +1264,17 @@ V2_ITEMS = {
     # machine from its official checkpoint. Its release facts (repo, tag shape,
     # asset name, registry_version) are its V2_ONLY_COMPONENTS row, its pin the
     # versions.json field `model_builder` (first release model-builder-v1.0.0).
-    # `research` keeps it out of every default set: never recommended, never
-    # detected.
+    # It is not a research item (no badge: that belongs to the research-only
+    # models it builds, on their own rows). It stays out of every default set
+    # because it is never recommended and never detected (validate_v2 refuses
+    # either on a model_builder), and installing it builds nothing.
     "model_builder": {
         "id": "open-conversion-model-builder",
         "class": "model_builder",
         "registered_id": "open-model-builder",
-        # No "(research preview)" in the name: every front end shows the item's
-        # RESEARCH_BADGE beside it. The installer's Add/Remove Programs name has no
-        # badge, so it keeps the suffix there.
         "name": "DXR Model Builder",
         "summary": "Builds research-only 2D-to-3D models on this PC from their official files. "
                    "Builds nothing by itself.",
-        "research": True,
         "license": {"class": "open", "spdx": "BSL-1.0"},
         "uninstall": {
             "path": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\UninstallString",
@@ -2192,8 +2190,10 @@ def pack_hashes(paths):
 
 
 def _research_problems(where, item):
-    """§5.6.6: `research: true` is a boolean that forbids `recommended` and `detect`;
-    a model_builder is always a research item (it exists only for models we may not ship)."""
+    """§5.6.6: `research: true` is a boolean that forbids `recommended` and `detect`.
+    A model_builder is not a research item, but it is never recommended or detected
+    either: it installs only when named, and builds nothing until a model's licence
+    is accepted on that model's row."""
     out = []
     research = item.get("research")
     if research is not None and not isinstance(research, bool):
@@ -2203,8 +2203,11 @@ def _research_problems(where, item):
             out.append(f"{where}: a research item must not be recommended")
         if item.get("detect"):
             out.append(f"{where}: a research item must not carry detect rules")
-    if item.get("class") == "model_builder" and research is not True:
-        out.append(f"{where}: a model_builder item must be research: true")
+    if item.get("class") == "model_builder":
+        if item.get("recommended"):
+            out.append(f"{where}: a model_builder item must not be recommended")
+        if item.get("detect"):
+            out.append(f"{where}: a model_builder item must not carry detect rules")
     return out
 
 
