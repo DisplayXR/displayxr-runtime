@@ -51,6 +51,12 @@
 ; keeps the installed version). An item already at the catalog version is
 ; shown as installed, ticked and greyed, and is not downloaded. Nothing on this
 ; page removes a component: a cleared box means "do not install or update".
+; One exception to "current = greyed": a current item whose prerequisite is
+; missing and that `dxr-get install <id>` would add (a licence declined in an
+; earlier setup) is offered as "Add, <size> - <item>", unticked unless its id is
+; in /COMPONENTS=. Ticked or named, it gets the same one dxr-get install call,
+; which installs only that prerequisite (licence page and /ACCEPT_LICENSES
+; apply as for any item). With the prerequisite present, nothing runs.
 ;
 ; NO CONNECTION. The core install never depends on any of this. If the catalog
 ; cannot be reached the page says so and offers nothing; if a download fails
@@ -1047,7 +1053,7 @@ Function DxrCatLicencePage
 	${EndIf}
 	${NSD_CreateLabel} 0 0 100% 26u "The selected components ($R7) need $R5, from another publisher. Setup installs it without showing that publisher's own licence screen, so its licence is shown below. If you do not accept it, the components that need it are not installed; everything else is."
 	Pop $1
-	${NSD_CreateLabel} 0 28u 100% 86u ""
+	${NSD_CreateLabel} 0 28u 100% 82u ""
 	Pop $2
 	ShowWindow $2 0
 	; Placeholder rect, in the page's client coordinates.
@@ -1102,15 +1108,21 @@ Function DxrCatLicencePage
 		System::Call 'user32::SetWindowTextW(p r9, w r1)'
 	${EndIf}
 
-	${NSD_CreateCheckbox} 0 116u 100% 11u "I agree to the $R5 licence"
+	${NSD_CreateCheckbox} 0 112u 100% 11u "I agree to the $R5 licence"
 	Pop $DxrCatLicChk
 	${NSD_Uncheck} $DxrCatLicChk
 	${If} $R3 != "ok"
 		EnableWindow $DxrCatLicChk 0
 	${EndIf}
 	${If} $R6 != ""
-		${NSD_CreateLabel} 0 129u 100% 10u "Published at $R6"
+		; The address in full, in a read-only one-line edit: a long address
+		; scrolls inside it (and can be selected and copied) instead of
+		; wrapping onto a line the page cuts off.
+		${NSD_CreateLabel} 0 127u 20% 10u "Published at:"
 		Pop $1
+		${NSD_CreateText} 20% 125u 80% 12u "$R6"
+		Pop $1
+		SendMessage $1 0x00CF 1 0   ; EM_SETREADONLY
 	${EndIf}
 	nsDialogs::Show
 FunctionEnd

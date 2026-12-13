@@ -47,7 +47,10 @@
 #             passthrough=<requested ids the listing lacks or marks unavailable>
 #             message=<one line>
 #   [itemN]   id, name, label, desc, size_kb, selected (0|1), ro (0|1),
-#             installed (0|1), status (missing|outdated|current|unavailable)
+#             installed (0|1), status (missing|outdated|current|prereq|unavailable)
+#             prereq = installed and current, but a prerequisite it needs is
+#             missing and `dxr-get install <id>` adds it; offered, ticked only
+#             when its id is in -Select.
 #             selected = dxr-get is asked to install or update it.
 #             installed = it is on this machine now (current or outdated).
 #   [licences] count=<number of [licenceN] sections>
@@ -304,7 +307,15 @@ foreach ($r in @($rows)) {
     # this item installs (`action` update, ADR-064 section 6 Amendment 1).
     $unmet = @()
     $updates = @()
+    $addPrereq = @()
     foreach ($q in @(Get-Prop $r 'prerequisites')) {
+        # A prerequisite `install <id>` would add although the item itself is
+        # current (dxr-get plans it so: action "install" on a current item's row;
+        # e.g. its licence was declined in an earlier setup).
+        if ($null -ne $q -and (Get-Prop $q 'met') -eq $false -and (Get-Prop $q 'installable') -eq $true -and
+            ([string](Get-Prop $q 'action')) -eq 'install') {
+            $addPrereq += (Clean ([string](Get-Prop $q 'name')) 60)
+        }
         if ($null -ne $q -and (Get-Prop $q 'met') -eq $false -and (Get-Prop $q 'installable') -ne $true) {
             $unmet += [string](Get-Prop $q 'name')
         }
@@ -328,13 +339,26 @@ foreach ($r in @($rows)) {
     $research = (Get-Prop $r 'research') -eq $true
     if ($research) { $recommended = $false; $detected = $false }
 
-    $selectable = ($status -eq 'missing' -or $status -eq 'outdated')
+    # Current, but a prerequisite it needs is missing and `install <id>` adds it:
+    # the row is offered (`prereq`), so a ticked or named item gets one dxr-get
+    # call, which installs only that prerequisite (through the licence gate).
+    # Ticked by its id in -Select only: a licence declined on purpose earlier is
+    # not asked about again by the default pre-ticks. With the prerequisite
+    # present the row stays `current`, and nothing runs.
+    if ($status -eq 'current' -and $addPrereq.Count -gt 0 -and (Get-Prop $r 'installable') -eq $true -and
+        (Get-Prop $r 'compatible') -ne $false) {
+        $status = 'prereq'
+    }
+    $selectable = ($status -eq 'missing' -or $status -eq 'outdated' -or $status -eq 'prereq')
     # On this machine now. An unavailable row can be an installed item whose
     # update cannot be installed here: it stays installed, and is shown so.
     $isInstalled = [bool]$installed
     $keptForUpdate = $false
     $selected = $false
-    if ($selectable) {
+    if ($status -eq 'prereq') {
+        foreach ($n in $names) { if ($wantIds -contains $n) { $selected = $true } }
+    }
+    elseif ($selectable) {
         if ($wantRecommended -and $recommended) { $selected = $true }
         if ($wantDetected -and $detected) { $selected = $true }
         # Already installed => ticked: the update comes with the runtime.
@@ -358,6 +382,7 @@ foreach ($r in @($rows)) {
         'current' { $label = Fit-Label 'Installed - ' $nm " $installed" }
         'outdated' { $label = Fit-Label $(if ($sizeText) { "Update, $sizeText - " } else { 'Update, cached - ' }) $nm " $target" }
         'missing' { $label = Fit-Label $(if ($sizeText) { "$sizeText - " } else { 'Cached - ' }) $nm " $target" }
+        'prereq' { $label = Fit-Label $(if ($sizeText) { "Add, $sizeText - " } else { 'Add, cached - ' }) $nm " $installed" }
         default { $label = Fit-Label 'Not available - ' $nm '' }
     }
 
@@ -371,6 +396,7 @@ foreach ($r in @($rows)) {
         if ($desc.Length -gt $DescMax) { $desc = "$reason." }
     }
     elseif ($status -eq 'current') { $desc = "Already installed; nothing is downloaded. $desc" }
+    elseif ($status -eq 'prereq') { $desc = "Installed. Tick to add $($addPrereq -join ', '), which it needs and is missing." }
     else {
         if ($unmet.Count -gt 0) { $desc = "Also needs, and does not install: $($unmet -join ', ') (not found). $desc" }
         if ($updates.Count -gt 0) { $desc = "$($updates -join ', ') will be updated to the commercial build. $desc" }

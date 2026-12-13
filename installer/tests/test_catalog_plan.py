@@ -484,6 +484,45 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(lic["Fixture Runtime B"]["sha256"], self.SHA_B)
         self.assertEqual(lic["Fixture Runtime B"]["items"], "leia-conversion")
 
+    def current_with_missing_prerequisite(self, **prereq):
+        lst = copy.deepcopy(LIST)
+        sr = next(i for i in lst["items"] if i["id"] == "leia-sr")
+        q = {"name": "Fixture Runtime A", "met": False, "installable": True, "action": "install",
+             "terms_url": "https://example.invalid/a/EULA.txt", "terms_sha256": self.SHA_A,
+             "terms_accepted": False, "needs_acceptance": True}
+        q.update(prereq)
+        sr.update(installed="2.23.0", available="2.23.0", state="current", receipt=True, download=1048576,
+                  prerequisites=[q])
+        return lst
+
+    def test_current_item_named_with_a_missing_prerequisite_is_installed_for_it(self):
+        # /COMPONENTS=leia-sr with the plug-in current and its prerequisite absent: one
+        # dxr-get install leia-sr (which adds only the prerequisite), with its licence page.
+        ini = self.run_shim(self.current_with_missing_prerequisite(), Select="leia-sr")
+        sr = self.items(ini)["leia-sr"]
+        self.assertEqual((sr["status"], sr["selected"], sr["ro"], sr["installed"]), ("prereq", "1", "0", "1"))
+        self.assertIn("Fixture Runtime A", sr["desc"])
+        self.assertTrue(sr["label"].startswith("Add, 1 MB - "), sr["label"])
+        self.assertEqual(self.licences(ini)["Fixture Runtime A"]["items"], "leia-sr")
+        self.assertEqual(ini["catalog"]["passthrough"], "")
+
+    def test_current_item_with_a_missing_prerequisite_is_not_preticked_by_default(self):
+        # Offered (not greyed), but not ticked: a licence declined on purpose is not asked again unasked.
+        sr = self.items(self.run_shim(self.current_with_missing_prerequisite()))["leia-sr"]
+        self.assertEqual((sr["status"], sr["selected"], sr["ro"]), ("prereq", "0", "0"))
+
+    def test_current_item_whose_prerequisite_is_present_runs_nothing(self):
+        lst = self.current_with_missing_prerequisite(met=True, action="none", needs_acceptance=False)
+        ini = self.run_shim(lst, Select="leia-sr")
+        sr = self.items(ini)["leia-sr"]
+        self.assertEqual((sr["status"], sr["selected"], sr["ro"]), ("current", "0", "1"))
+        self.assertEqual(ini["catalog"]["passthrough"], "")
+
+    def test_current_item_with_a_prerequisite_dxr_get_does_not_install_stays_current(self):
+        lst = self.current_with_missing_prerequisite(installable=False, action="none")
+        sr = self.items(self.run_shim(lst, Select="leia-sr"))["leia-sr"]
+        self.assertEqual((sr["status"], sr["selected"]), ("current", "0"))
+
     def test_no_licence_section_entries_without_terms(self):
         self.assertEqual(self.run_shim()["licences"]["count"], "0")
 
