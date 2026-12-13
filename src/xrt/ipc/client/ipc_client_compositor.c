@@ -2326,6 +2326,32 @@ comp_ipc_client_compositor_locate_views_rig(struct xrt_compositor *xc,
 	return ipc_call_session_locate_views_rig(icc->ipc_c, rig, at_timestamp_ns, view_count, out_info);
 }
 
+bool
+comp_ipc_client_compositor_get_rig_travel(struct xrt_compositor *xc,
+                                          int64_t at_timestamp_ns,
+                                          struct xrt_pose *out_travel)
+{
+	if (out_travel == NULL) {
+		return false;
+	}
+	*out_travel = (struct xrt_pose)XRT_POSE_IDENTITY;
+	if (xc == NULL) {
+		return false;
+	}
+	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return false;
+	}
+	uint32_t valid = 0;
+	struct xrt_pose travel = XRT_POSE_IDENTITY;
+	if (ipc_call_session_get_rig_travel(icc->ipc_c, at_timestamp_ns, &valid, &travel) != XRT_SUCCESS ||
+	    valid == 0) {
+		return false;
+	}
+	*out_travel = travel;
+	return true;
+}
+
 xrt_result_t
 comp_ipc_client_system_compositor_locate_views_rig(struct xrt_system_compositor *xsysc,
                                                    const struct ipc_view_rig_info *rig,

@@ -16,6 +16,7 @@
 
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
+#include "xrt/xrt_rig_travel.h"
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_tracking.h"
 
@@ -736,4 +737,64 @@ TEST_CASE("rig_composer: concurrent polls while the rig role flips")
 	b.join();
 
 	CHECK(bad.load() == 0);
+}
+
+
+/*
+ *
+ * 9. The travelled rig (ADR-034 Amendment 9, XR_DXR_view_rig spec 6).
+ *
+ */
+
+TEST_CASE("rig_composer: the travelled rig is inv(rig_initial) o rig(t), identity at home and after a recenter")
+{
+	const struct xrt_pose home = pose_at(0.f, 1.6f, 0.f);
+	composer_fixture f(home);
+
+	struct xrt_rig_travel *rt = t_rig_composer_get_travel(f.composer);
+	REQUIRE(rt != nullptr);
+	CHECK(t_rig_composer_get_travel(nullptr) == nullptr);
+
+	struct xrt_pose L = XRT_POSE_IDENTITY;
+
+	// At home on the qwerty floor: no travel.
+	REQUIRE(xrt_rig_travel_get(rt, 1000, &L));
+	check_pose_eq(L, XRT_POSE_IDENTITY);
+
+	// The fly camera counts as navigation (owner decision 1): qwerty moves,
+	// L follows, in the rig's own starting frame.
+	f.qwerty.pose = pose_yaw_at(0.5f, 0.f, 1.6f, -2.f);
+	REQUIRE(xrt_rig_travel_get(rt, 1001, &L));
+	check_pose_eq(L, pose_yaw_at(0.5f, 0.f, 0.f, -2.f));
+
+	// Handover to the provider is continuous: L does not jump.
+	set_rig_role(&f.sysd, 0);
+	REQUIRE(xrt_rig_travel_get(rt, 1002, &L));
+	check_pose_eq(L, pose_yaw_at(0.5f, 0.f, 0.f, -2.f));
+
+	// Provider-local forward step moves along the rig's (turned) forward.
+	f.nav.n = pose_at(0.f, 0.f, -1.f);
+	REQUIRE(xrt_rig_travel_get(rt, 1003, &L));
+	const struct xrt_pose rig_now = f.poll(1003);
+	struct xrt_pose inv_home, want;
+	math_pose_invert(&home, &inv_home);
+	math_pose_transform(&inv_home, &rig_now, &want);
+	check_pose_eq(L, want);
+
+	// N invalid holds the rig, so L holds: no snap.
+	f.nav.valid = false;
+	struct xrt_pose held = XRT_POSE_IDENTITY;
+	REQUIRE(xrt_rig_travel_get(rt, 1004, &held));
+	check_pose_eq(held, want);
+	f.nav.valid = true;
+
+	// A recenter returns L to the identity.
+	fake_nav_publish_recenter(&f.nav, 2000, pose_at(5.f, 0.f, 5.f));
+	REQUIRE(xrt_rig_travel_get(rt, 2000, &L));
+	check_pose_eq(L, XRT_POSE_IDENTITY);
+
+	// A NULL interface answers false and the identity.
+	struct xrt_pose none = pose_at(9.f, 9.f, 9.f);
+	CHECK_FALSE(xrt_rig_travel_get(nullptr, 1, &none));
+	check_pose_eq(none, XRT_POSE_IDENTITY);
 }

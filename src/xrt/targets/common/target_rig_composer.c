@@ -28,9 +28,11 @@
 #include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
+#include "xrt/xrt_rig_travel.h"
 #include "xrt/xrt_system.h"
 
 #include "math/m_api.h"
+#include "math/m_view_rig_follow.h"
 
 #include "os/os_threading.h"
 #include "os/os_time.h"
@@ -63,6 +65,11 @@
 struct rig_composer
 {
 	struct xrt_device base;
+
+	//! The travelled-rig interface (ADR-034 Amendment 9), handed out by
+	//! @ref t_rig_composer_get_travel. Stateless: it reads @ref rig_initial
+	//! (set once, at creation) and polls the composer like the head does.
+	struct xrt_rig_travel travel;
 
 	struct os_mutex mutex;
 
@@ -341,6 +348,28 @@ rig_composer_get_tracked_pose(struct xrt_device *xdev,
 	return XRT_SUCCESS;
 }
 
+/*!
+ * `L(t) = inv(rig_initial) o rig(t)`. Polls the composer exactly as the head
+ * device does, so it advances the same state machine (roles, alignment,
+ * recenter) and reads the fly camera by elapsed time: an extra poll per locate
+ * moves nothing faster (#962). `rig_initial` never changes after creation, so it
+ * is read without the lock.
+ */
+static bool
+rig_composer_get_travel(struct xrt_rig_travel *rt, int64_t at_timestamp_ns, struct xrt_pose *out_travel)
+{
+	struct rig_composer *rc = container_of(rt, struct rig_composer, travel);
+
+	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+	if (rig_composer_get_tracked_pose(&rc->base, XRT_INPUT_GENERIC_HEAD_POSE, at_timestamp_ns, &rel) !=
+	    XRT_SUCCESS) {
+		*out_travel = (struct xrt_pose)XRT_POSE_IDENTITY;
+		return false;
+	}
+	m_view_rig_follow_travel(&rc->rig_initial, &rel.pose, out_travel);
+	return true;
+}
+
 static void
 rig_composer_destroy(struct xrt_device *xdev)
 {
@@ -380,6 +409,7 @@ t_rig_composer_create(struct xrt_device *qwerty_hmd, struct xrt_system_devices *
 	rc->qwerty_hmd = qwerty_hmd;
 	rc->xsysd = xsysd;
 	rc->head = head;
+	rc->travel.get_travel = rig_composer_get_travel;
 
 	rc->holder = -1;
 	rc->roles_generation = 0;
@@ -429,6 +459,15 @@ t_rig_composer_create(struct xrt_device *qwerty_hmd, struct xrt_system_devices *
 	        (double)seed.position.z);
 
 	return &rc->base;
+}
+
+struct xrt_rig_travel *
+t_rig_composer_get_travel(struct xrt_device *xdev)
+{
+	if (xdev == NULL) {
+		return NULL;
+	}
+	return &rig_composer(xdev)->travel;
 }
 
 void

@@ -60,6 +60,13 @@
  * rig pose is taken in XrHandJointsLocateInfoEXT::baseSpace. A locate that
  * chains nothing returns base-space metres, as before.
  *
+ * Follow navigation (spec 6): an app that declares a rig owns its camera, so
+ * the runtime's navigation (the rig its fly camera or a navigating input
+ * provider moves) does not move it. Chaining an XrViewRigFollowDXR with
+ * XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR next to the descriptor asks the runtime
+ * to add the rig's travel since its home pose to the declared pose, inside the
+ * locate (no extra frame of latency). See XrViewRigFollowDXR.
+ *
  * The app-facing halves are pure next-chain structs on xrLocateViews. The one
  * entry point, xrSetWorkspaceViewRigDXR, is for the workspace controller only:
  * an app's own rig is honored by default (app visual policy within its canvas),
@@ -84,7 +91,11 @@ extern "C" {
 // height / canvas height — as a display rig puts it on its plane. Spec 4
 // runtimes mapped camera-rig joints about the nominal viewer at
 // metersToVirtual scale; display-rig joints are unchanged.
-#define XR_DXR_view_rig_SPEC_VERSION 5
+// Spec 6 (ADR-034 Amendment 9): follow navigation — XrViewRigFollowDXR, chained
+// next to a descriptor, composes the runtime's travelled rig onto its pose. A
+// spec-5 runtime ignores the struct (the camera simply does not follow), so
+// rely on following only when the enabled extension version is >= 6.
+#define XR_DXR_view_rig_SPEC_VERSION 6
 #define XR_DXR_VIEW_RIG_EXTENSION_NAME "XR_DXR_view_rig"
 
 // Reserved 1004999xxx range, next free block after mcp_tools (…130-132).
@@ -92,6 +103,7 @@ extern "C" {
 #define XR_TYPE_DISPLAY_RIG_DXR      ((XrStructureType)1004999140)
 #define XR_TYPE_CAMERA_RIG_DXR       ((XrStructureType)1004999141)
 #define XR_TYPE_VIEW_DISPLAY_RAW_DXR ((XrStructureType)1004999142)
+#define XR_TYPE_VIEW_RIG_FOLLOW_DXR  ((XrStructureType)1004999143) // spec 6
 
 //! Capacity of XrViewDisplayRawDXR::rawEyes (matches the runtime's max views).
 #define XR_VIEW_RIG_MAX_RAW_EYES_DXR 8
@@ -109,6 +121,8 @@ typedef struct XrDisplayRigDXR {
     XrStructureType          type;   //!< Must be XR_TYPE_DISPLAY_RIG_DXR
     const void* XR_MAY_ALIAS next;
     XrPosef pose;                  //!< virtual display plane pose in the locate space
+                                   //!< (spec 6: the runtime may add navigation, see
+                                   //!< XrViewRigFollowDXR)
     float   virtualDisplayHeight;  //!< app units; m2v = this / physical canvas height
     float   ipdFactor;             //!< [0,1] multiplies view-pose spread about the center
     float   parallaxFactor;        //!< [0,1] lerps eye centroid toward nominal viewer
@@ -175,6 +189,8 @@ typedef struct XrCameraRigDXR {
     const void* XR_MAY_ALIAS next;
     XrPosef pose;                  //!< camera pose in the locate space; the canvas-centre eye
                                    //!< (0, 0, N) maps here, NOT the nominal viewer
+                                   //!< (spec 6: the runtime may add navigation, see
+                                   //!< XrViewRigFollowDXR)
     float   ipdFactor;             //!< ABSOLUTE eye-separation scale (>= 0; any positive — a stereo
                                    //!< camera's inter-axial is not bounded to natural IPD). NOT the
                                    //!< display rig's relative [0,1] factor. Divergence comfort is
@@ -187,6 +203,52 @@ typedef struct XrCameraRigDXR {
                                    //!< Gain f = metersToVirtual * convergenceDiopters * N;
                                    //!< 1 / (convergenceDiopters * N) is angle-true (f == 1)
 } XrCameraRigDXR;
+
+// ---- Request modifier (spec 6): chain next to the descriptor. ----
+
+typedef XrFlags64 XrViewRigFollowFlagsDXR;
+
+//! Compose the runtime's travelled rig (navigation) onto the descriptor's pose.
+static const XrViewRigFollowFlagsDXR XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR = 0x00000001;
+// Bits 1-63 are reserved; a runtime ignores bits it does not know.
+
+/*!
+ * @brief Ask the runtime to move a declared rig with the runtime's navigation.
+ *
+ * Optional, and per locate: chain it on the same next chain as an
+ * XrDisplayRigDXR or XrCameraRigDXR (XrViewLocateInfo::next, and
+ * XrHandJointsLocateInfoEXT::next for rig-frame joints). Chained without a
+ * descriptor it is ignored (one runtime WARN per session).
+ *
+ * With XR_VIEW_RIG_FOLLOW_NAVIGATION_BIT_DXR set, the pose the runtime uses is
+ *
+ *     pose' = pose * S_k(L),   L = inverse(rig_initial) * rig(t)
+ *
+ * where rig(t) is the runtime's rig (the pose its fly camera or a navigating
+ * input provider moves) at the locate's displayTime and rig_initial is its home
+ * pose. L multiplies on the RIGHT: the rig's turn turns the plane or camera
+ * about the pose's OWN origin (a display rig: the centre of the glass), and the
+ * rig's forward step moves it along the pose's own forward. The result does not
+ * depend on the locate space. S_k keeps L's rotation and scales its translation
+ * from metres into app units by the rig's own length scale k: a display rig
+ * uses virtualDisplayHeight / the canvas height this locate resolved, a camera
+ * rig metersToVirtual (0 = 1).
+ *
+ * The pose is used unchanged when the process has no rig to follow (no fly
+ * camera and no navigating provider), when the runtime's DXR_VIEW_RIG_FOLLOW_NAV
+ * setting is 0, and while a workspace controller imposes a rig
+ * (xrSetWorkspaceViewRigDXR). A recenter returns L to the identity, so the pose
+ * returns to the declared one. Rig-frame hand joints with the same struct
+ * chained use the travel of the session's most recent xrLocateViews.
+ *
+ * The rig is shared by every app in the process (in service mode, by every
+ * client of the service); only the choice to follow it is per locate.
+ */
+typedef struct XrViewRigFollowDXR {
+    XrStructureType          type;   //!< Must be XR_TYPE_VIEW_RIG_FOLLOW_DXR
+    const void* XR_MAY_ALIAS next;
+    XrViewRigFollowFlagsDXR  flags;  //!< XR_VIEW_RIG_FOLLOW_*_BIT_DXR
+} XrViewRigFollowDXR;
 
 // ---- Result: app chains this on XrViewState::next; runtime fills it. ----
 
