@@ -999,8 +999,9 @@ Rules that follow from "never guessed":
   (never a draft) tagged `vX.Y.Z[-pre]` (never a `probe-` tag) that carry both the Windows
   installer (`LeiaSR-Runtime-*-win64.exe`) and the licence (`LeiaSR-Runtime-EULA.txt`
   exactly); a release without its licence is not eligible. Of those it takes the highest
-  final release by semver, and a prerelease (`v1.39.1-rc2-QA`) only when no eligible final
-  exists: once a final is published, a later prerelease waits for its own final. Highest
+  final release by semver (final = a bare `vX.Y.Z` tag **and** GitHub's `prerelease` flag
+  false; a suffixed tag, or a bare tag still flagged prerelease, is a prerelease), and a
+  prerelease (`v1.39.1-rc2-QA`) only when no eligible final exists: once a final is published, a later prerelease waits for its own final. Highest
   means version order, never date; a prerelease sorts below the final of the same X.Y.Z. The
   listed `version` is X.Y.Z (schema 2), so `v1.39.1-rc2-QA` is listed as `1.39.1`. The
   installer is downloaded and must match the release's size and digest and carry an

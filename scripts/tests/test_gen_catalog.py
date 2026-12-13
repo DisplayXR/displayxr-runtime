@@ -611,6 +611,18 @@ class Schema2OnlyComponents(unittest.TestCase):
         # Once a final exists, a later prerelease waits for its own final.
         self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0-rc1-QA")), "v1.39.1")
         self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.39.2-rc1-QA")), "v1.39.1")
+        # Final = bare tag AND prerelease flag false. A bare tag still flagged prerelease is a
+        # prerelease: it waits behind an existing final, and is used only when none exists.
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0", prerelease=True)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=True), r("v1.39.1", prerelease=False)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=True), r("v1.39.1-rc2-QA")), "v1.40.0")
+        # A suffixed tag stays a prerelease even when the flag says otherwise.
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0-rc1-QA", prerelease=False)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0-rc1-QA", prerelease=False), r("v1.39.1", prerelease=False)), "v1.39.1")
+        # A missing flag is not taken as final.
+        noflag = r("v1.40.0")
+        del noflag["prerelease"]
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), noflag), "v1.39.1")
         # No final at all: the highest prerelease, by version not date or order.
         self.assertEqual(self._pick(r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
         self.assertEqual(self._pick(r("v1.39.1-rc10-QA"), r("v1.39.1-rc2-QA"), r("v1.39.0-rc9-QA")), "v1.39.1-rc10-QA")
