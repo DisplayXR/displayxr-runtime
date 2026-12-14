@@ -1549,7 +1549,15 @@ struct d3d11_service_compositor
 	 */
 	struct
 	{
-		int64_t pred_now_ns;  //!< predict_frame's `now` for the frame being rendered (c->mutex)
+		//! predict_frame's `now` per frame id (c->mutex). A client may wait for
+		//! frame N+1 before it commits N, so one value is not enough.
+		struct
+		{
+			int64_t frame_id;
+			int64_t now_ns;
+		} pred[8];
+		uint32_t pred_head;
+		int64_t begun_frame_id; //!< the frame id of the layer_begin being committed (c->mutex)
 		int64_t last_out_ns;  //!< last promise handed out, for the strictly-increasing rule (c->mutex)
 		std::atomic<int64_t> commit_pred_ns{0}; //!< pred_now_ns of the newest committed frame
 		std::atomic<uint32_t> commit_seq{0};    //!< bumps on every commit
@@ -4718,6 +4726,8 @@ struct d3d11_multi_compositor
 	SRWLOCK ws_presenters_lock;
 	struct svc_ws_presenter *ws_presenters[COMP_WS_MAX_SCREENS];
 	uint32_t ws_presenter_count;
+	//! ws_presenter_count for readers on other threads without the lock.
+	std::atomic<uint32_t> ws_presenters_live{0};
 	//! The screen-set generation the presenters were built for.
 	uint32_t ws_presenters_gen;
 	//! False forces a rebuild on the next frame (first frame, a closed presenter window).
@@ -10025,9 +10035,9 @@ svc_pdt_sample(struct d3d11_service_compositor *c)
  * the render thread's next tick): the median of the last 16 frames. The weave
  * log of the chain that will present it then gives the scan-out of a weave
  * starting then, on the measured vblank grid, including the chain's learned
- * whole-period offset. Off by default, DXR_IPC_PREDICT_GRID=1 switches it on:
- * not yet right for a client that waits for frame N+1 before it commits N, nor
- * for a workspace window on a secondary screen.
+ * whole-period offset. Off by default, DXR_IPC_PREDICT_GRID=1 switches it on,
+ * until it has been checked against light on an engine app. A workspace with a
+ * secondary screen keeps the constant.
  */
 static int64_t
 svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
@@ -10048,7 +10058,12 @@ svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
 	const bool have_mc = c->sys != nullptr && c->sys->multi_comp != nullptr;
 	if (have_mc && c->sys->workspace_mode) {
 		// Under a workspace controller every client is composed into the
-		// service window, whatever presenter it would have by itself.
+		// service window, whatever presenter it would have by itself. With a
+		// secondary screen live, a window may be shown by that screen's own
+		// chain, whose timing is not sampled: keep the constant for everyone.
+		if (c->sys->multi_comp->ws_presenters_live.load(std::memory_order_relaxed) != 0) {
+			return 0;
+		}
 		log = &c->sys->multi_comp->weave_lat;
 	} else if (c->presenter == PRESENTER_APP_HWND) {
 		log = &c->render.weave_lat;
@@ -10058,17 +10073,18 @@ svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
 	if (log == nullptr) {
 		return 0;
 	}
-	LARGE_INTEGER f;
-	QueryPerformanceFrequency(&f);
-	const uint64_t freq = (uint64_t)f.QuadPart;
-	const uint64_t weave_ns = (uint64_t)(now_ns + wait_ns);
-	const uint64_t weave_qpc = (weave_ns / 1000000000ULL) * freq + (weave_ns % 1000000000ULL) * freq / 1000000000ULL;
+	// The same integer scale os_monotonic_get_ns() uses, in both directions:
+	// the exact frequency ratio drifts away from it where QPC is not 10 MHz.
+	const uint64_t tick_ns = (uint64_t)os_ns_per_qpc_tick_get();
+	if (tick_ns == 0) {
+		return 0;
+	}
+	const uint64_t weave_qpc = (uint64_t)(now_ns + wait_ns) / tick_ns;
 	const uint64_t out_qpc = log->scanout_qpc_for_weave_at(weave_qpc);
 	if (out_qpc == 0) {
 		return 0;
 	}
-	const int64_t out_ns =
-	    (int64_t)((out_qpc / freq) * 1000000000ULL + (out_qpc % freq) * 1000000000ULL / freq);
+	const int64_t out_ns = (int64_t)(out_qpc * tick_ns);
 	if (out_ns <= now_ns || out_ns - now_ns > 200 * (int64_t)U_TIME_1MS_IN_NS) {
 		return 0;
 	}
@@ -10121,7 +10137,9 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	int multiplier = compositor_predict_frame_cap_multiplier(c);
 	int64_t adjusted_period_ns = period_ns * multiplier;
 
-	c->pdt.pred_now_ns = now_ns;
+	c->pdt.pred[c->pdt.pred_head].frame_id = c->frame_id;
+	c->pdt.pred[c->pdt.pred_head].now_ns = now_ns;
+	c->pdt.pred_head = (c->pdt.pred_head + 1) % 8;
 	int64_t display_ns = now_ns + adjusted_period_ns * 2;
 	if (multiplier == 1) {
 		// A capped client waits whole periods before it renders; its promise
@@ -10220,6 +10238,7 @@ compositor_layer_begin(struct xrt_compositor *xc, const struct xrt_layer_frame_d
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 
 	std::lock_guard<std::mutex> lock(c->mutex);
+	c->pdt.begun_frame_id = data->frame_id;
 	comp_layer_accum_begin(&c->layer_accum, data);
 
 	return XRT_SUCCESS;
@@ -16860,6 +16879,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		 * to whatever the panel last measured.
 		 */
 		svc_pdt_sample(fc);
+		fc->render.weave_lat.publish_grid();
+		if (sys->multi_comp != nullptr) {
+			sys->multi_comp->weave_lat.publish_grid();
+		}
 		if (weave_lat != nullptr) {
 			weave_lat->mark_weave(weave_lat_site);
 			// Fresh-or-0: a residual the join has not refreshed for 250 ms is
@@ -20879,6 +20902,7 @@ svc_ws_presenters_destroy_all(struct d3d11_service_system *sys, struct d3d11_mul
 		mc->ws_presenters[i] = nullptr;
 	}
 	mc->ws_presenter_count = 0;
+	mc->ws_presenters_live.store(0, std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&mc->ws_presenters_lock);
 	mc->ws_presenters_synced = false;
 	for (uint32_t i = 0; i < n; i++) {
@@ -21171,6 +21195,7 @@ svc_ws_presenters_sync(struct d3d11_service_system *sys, struct d3d11_multi_comp
 		mc->ws_presenters[k] = nullptr;
 	}
 	mc->ws_presenter_count = n;
+	mc->ws_presenters_live.store(n, std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&mc->ws_presenters_lock);
 
 	for (uint32_t k = 0; k < ng; k++) {
@@ -21753,6 +21778,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 				svc_pdt_sample(mc->clients[pdt_s].compositor);
 			}
 		}
+		mc->weave_lat.publish_grid();
 		mc->weave_lat.mark_weave("workspace");
 		mc->panel_r_ns = mc->weave_lat.measured_weave_ns_fresh(); // fresh-or-0, see above
 		{
@@ -24983,10 +25009,6 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 
 	std::lock_guard<std::mutex> lock(c->mutex);
 
-	// For the xrWaitFrame promise: which wait this committed frame belongs to.
-	c->pdt.commit_pred_ns.store(c->pdt.pred_now_ns, std::memory_order_relaxed);
-	c->pdt.commit_seq.fetch_add(1, std::memory_order_relaxed);
-
 	// XR_DXR_cursor_depth v5 over IPC (ADR-046 Phase 4). ZERO COST UNLESS
 	// REQUESTED: one bool test for a client that never asked. This commit
 	// consumes the request sent right before it (a request covers one frame);
@@ -27618,6 +27640,17 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 		// Unconditional (one relaxed increment per painting commit is cheaper
 		// than the env probe that would gate it).
 		c->witness_paint_seq.fetch_add(1, std::memory_order_relaxed);
+		// For the xrWaitFrame promise: the wait this frame came from, published
+		// only now that its pixels are in the atlas, so a weave of the previous
+		// frame cannot take this frame's sample. No entry (an id the ring has
+		// dropped, or a commit without a wait) publishes nothing.
+		for (uint32_t pi = 0; pi < 8; pi++) {
+			if (c->pdt.pred[pi].frame_id == c->pdt.begun_frame_id && c->pdt.pred[pi].now_ns != 0) {
+				c->pdt.commit_pred_ns.store(c->pdt.pred[pi].now_ns, std::memory_order_relaxed);
+				c->pdt.commit_seq.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+		}
 	} else if (c->painted_content_w > 0 && c->painted_content_h > 0) {
 		content_view_w = c->painted_content_w;
 		content_view_h = c->painted_content_h;
