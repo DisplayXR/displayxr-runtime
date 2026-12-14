@@ -3272,6 +3272,200 @@ TEST_CASE("satellite: a v3 lift query re-warms an idle-evicted row, so ACTIVATIN
 	conv_fake_fini(&f);
 }
 
+namespace {
+
+//! A PHOTO view stream, as the browser's "Convert to 3D" on a still image makes.
+uint64_t
+photo_stream(conv_core *c, bool auto_convergence)
+{
+	auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+	d.content_hint = XRT_CONV_CONTENT_PHOTO;
+	conv_stream_options opts{};
+	opts.auto_convergence = auto_convergence;
+	opts.eyes_dp = CONV_EYES_DP_ANY;
+	xrt_conv_wire_stream_created cr{};
+	REQUIRE(conv_core_stream_create(c, 1, &d, &opts, &cr) == XRT_SUCCESS);
+	return cr.stream_id;
+}
+
+uint64_t
+fake_count(conv_fake_provider &f, uint64_t conv_fake_provider::*field)
+{
+	os_mutex_lock(&f.mtx);
+	const uint64_t n = f.*field;
+	os_mutex_unlock(&f.mtx);
+	return n;
+}
+
+//! A new result was acquired (and released).
+bool
+got_result(conv_core *c, uint64_t sid, uint32_t timeout_ms)
+{
+	conv_result r{};
+	if (!wait_until([&] { return conv_core_stream_acquire(c, sid, true, &r) == XRT_SUCCESS; }, timeout_ms)) {
+		return false;
+	}
+	CHECK((r.written & XRT_CONV_OUT_VIEWS) != 0u);
+	conv_core_stream_release(c, sid, r.ring_slot);
+	return true;
+}
+
+} // namespace
+
+TEST_CASE("stream: a refused stream_create is retried, and a PHOTO's only frame is converted", "[conv_lanes][refused]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = 3;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		REQUIRE(submit(core.c, sid)); // the only frame this still image ever sends
+		REQUIRE(got_result(core.c, sid, 5000));
+		CHECK(fake_count(f, &conv_fake_provider::creates_refused) == 3u);
+		CHECK(fake_count(f, &conv_fake_provider::streams_created) == 1u);
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+		CHECK(stats(core.c, sid).converted == 1u);
+
+		// The still-image dedupe works as usual afterwards.
+		REQUIRE(submit(core.c, sid));
+		REQUIRE(got_result(core.c, sid, 3000));
+		CHECK(stats(core.c, sid).deduped == 1u);
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a client that keeps submitting to the same handle recovers without a pause or a new create",
+          "[conv_lanes][refused]")
+{
+	// The browser creates its stream once and never learns of the refusal.
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = 3;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		const uint64_t end = now_ns() + 5000ull * MS;
+		while (stats(core.c, sid).converted == 0u && now_ns() < end) {
+			REQUIRE(submit(core.c, sid));
+			sleep_ms(16);
+		}
+		CHECK(got_result(core.c, sid, 1000));
+		CHECK(fake_count(f, &conv_fake_provider::creates_refused) == 3u);
+		CHECK(fake_count(f, &conv_fake_provider::streams_created) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("satellite: after an idle exit, a describe that loses the observer's depth late does not strand a PHOTO",
+          "[conv_lanes][refused]")
+{
+	// The field failure. A cold provider declares views + depth; once loaded it
+	// may have no depth, and its describe says so only a moment after READY. A
+	// stream created while the row re-warmed asked for the observer's depth in
+	// its one stream_create, was refused, and stayed flat for good.
+	static const conv_observer_ops ops = {
+	    [](void *) {},
+	    [](void *, const xrt_conv_depth_info *, const conv_depth_samples *, const float *, uint64_t) {},
+	    nullptr,
+	    nullptr,
+	};
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c = conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM,
+	                                     XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH, 0);
+	c->warm_ms = 50;
+	f.create_outputs_ok = XRT_CONV_OUT_VIEWS; // what the loaded module can do
+	// Optional output: the stream converts even if the describe never moves.
+	const bool describe_moves = GENERATE(true, false);
+	CAPTURE(describe_moves);
+	{
+		Core core(false);
+		conv_core_destroy(&core.c);
+		conv_core_config cfg{};
+		cfg.alloc.alloc = cpu_alloc;
+		cfg.alloc.free = cpu_free;
+		cfg.create_convergence_observer = [](void *, conv_observer *out) {
+			out->ops = &ops;
+			out->ctx = nullptr;
+			return true;
+		};
+		cfg.prewarm_on = CONV_PREWARM_FIRST_CREATE;
+		cfg.prewarm_task_mask = 1ull << 63;
+		cfg.rear_cap_m = -1.0f;
+		cfg.tick_ms = 10;
+		REQUIRE(conv_core_create(&cfg, &core.c) == XRT_SUCCESS);
+
+		FakeSat *sat = add_satellite(core, f, 100);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_VIEWS_MONO);
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_READY; }, 2000));
+		sat->die(0); // CONV_HOST_EXIT_ORDERLY (idle)
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_EVICTED; }, 2000));
+		sat->unlatch();
+		REQUIRE(conv_core_v3_rewarm_evicted(core.c, CONV_V3_MODE_SBS, true) == 1u);
+
+		const uint64_t sid = photo_stream(core.c, true);
+		REQUIRE(submit(core.c, sid)); // one frame, while WARMING
+		REQUIRE(wait_until([&] { return fake_count(f, &conv_fake_provider::creates_refused) >= 1u; }, 3000));
+		CHECK(views_state(core) == XRT_CONV_STATE_READY);
+
+		if (describe_moves) { // now the describe catches up
+			os_mutex_lock(&f.mtx);
+			c->cap.outputs = XRT_CONV_OUT_VIEWS;
+			f.generation++;
+			os_mutex_unlock(&f.mtx);
+		}
+		REQUIRE(got_result(core.c, sid, 4000));
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a provider that keeps refusing is asked on a backoff; resuming on the same stream recovers",
+          "[conv_lanes][refused]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = UINT32_MAX;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		// A page resubmitting at frame rate for 1.6 s: attempts at about
+		// 0, 0.1, 0.3, 0.7 and 1.5 s, never one per frame.
+		const uint64_t end = now_ns() + 1600ull * MS;
+		while (now_ns() < end) {
+			REQUIRE(submit(core.c, sid));
+			sleep_ms(5);
+		}
+		const uint64_t asked = fake_count(f, &conv_fake_provider::creates_refused);
+		CHECK(asked >= 2u);
+		CHECK(asked <= 6u);
+		CHECK(stats(core.c, sid).converted == 0u);
+
+		// The user leaves and converts again: the client kept its stream, so
+		// the only sign is that submission resumes. It is asked at once, not
+		// when the old series (next step 1.6 s or more) gets there.
+		sleep_ms(1050);
+		os_mutex_lock(&f.mtx);
+		f.refuse_creates = 0;
+		os_mutex_unlock(&f.mtx);
+		REQUIRE(submit(core.c, sid));
+		CHECK(got_result(core.c, sid, 400));
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("v3 lift query leaves a cold INSTALLED row to the prewarm policy", "[conv_lanes]")
 {
 	conv_fake_provider f;
