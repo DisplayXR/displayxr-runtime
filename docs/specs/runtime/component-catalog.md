@@ -321,10 +321,28 @@ not checked and the client says so.
 | `item` | another catalog item, optional `>=X.Y.Z` | installs it first |
 | `external` | something DisplayXR does not ship: a vendor service, a vendor model runtime | **detects** it with the `detect` rules and reports met / unmet before install, with `info_url`. Whether it also installs it depends on the form, below |
 
-An `external` entry has two supported forms:
+An `external` entry has three supported forms:
 
 - **Declared and detected only** (no `asset`). The client installs nothing for it. An unmet
   prerequisite is shown before install with `info_url`; the user may still install the item.
+- **Declared with its vendor's own installer.** The entry carries `vendor_setup` and no `asset`:
+
+  ```json
+  "vendor_setup": { "id": "ultraleap-tracking", "after": "<one line, at most 399 bytes>",
+    "windows-x64": { "version": "6.2.0", "url": "https://…", "size": 629594088, "sha256": "<64 hex>" } }
+  ```
+
+  Nothing installs it as part of an item. A front end offers it, and `dxr-get vendor-setup <id>`
+  opens it in its own window, where the user accepts the vendor's licence
+  ([dxr-get.md](dxr-get.md#a-vendors-own-installer)). `id` names a rule compiled into `dxr-get`,
+  which fixes the item, the prerequisite, the signer and the URL pattern; the catalog cannot add
+  one. `validate_v2` refuses an entry outside its rule, and a test keeps the generator's copy of
+  the rules equal to the compiled ones. `info_url` stays required in practice: a client that does
+  not know the key, or the id, ignores it and shows that link.
+
+  To move to a new version: download the vendor's new file, check its signer, then change
+  `version`, `url`, `size` and `sha256` together in `scripts/gen_catalog.py`. If the vendor
+  replaces the file at an unchanged address, the check fails (21) and the link remains.
 - **Declared with its own installer asset.** The entry carries an `asset` keyed by platform,
   with the fields of an item asset (`version`, `file`, `size`, `sha256`, `urls`, `signature`,
   `installer`), signed by a signer delegated to the item's publisher:

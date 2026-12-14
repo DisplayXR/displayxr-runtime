@@ -180,7 +180,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   below it in the same box. Every section card takes the full width, one per row. Under them, a row the catalog knows has
   **Install** / **Update**, **Details** (what it does, version, size, publisher, category, each
   external prerequisite with *Ready* / *Included* / *Get it first* and a link to its maker for an
-  unmet one, or *Update* ("Will be updated to the commercial build.") when the engine says `action: update`, the licence block, **Uninstall**). *Works with your display* (`detected: high`) is a
+  unmet one, or *Update* ("Will be updated to the commercial build.") when the engine says `action: update`, the licence block, **Uninstall**). An unmet prerequisite with a `vendor_setup` also has **Download and install &lt;vendor&gt;'s software (&lt;size&gt;)** there, reached from the row by **Get &lt;prerequisite&gt;…**: `dxr-get vendor-setup <id>`, started as this user and left running if the Dashboard closes (dxr-get.md § A vendor's own installer). It says *installed* only when the engine found the software and the list read afterwards does not disagree; every other ending is a plain sentence with the link to the vendor's page. *Works with your display* (`detected: high`) is a
   chip on the row; Details says the same in one fixed sentence; the engine's `evidence` string (internal panel codes) is parsed and never shown. An item the engine would refuse
   (`compatible: false`) has no button and one calm line; the engine's own reason is in its detail.
 - **What a row shows, and what is in Details** (`ComponentRow.Face`). On the row: the name, the status
@@ -350,7 +350,7 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   `fixtures/gen_catalog_fixtures.py`. The shapes are written by hand from the emitter, not captured
   from an engine run.
 - **Debug builds only** (`#if DEBUG`, absent from a published dashboard): `--catalog-item <id>`
-  opens that item's row on Components, `--catalog-do install|uninstall|key` runs a verb on it, and
+  opens that item's row on Components, `--catalog-do install|uninstall|key|vendor` runs a verb on it, and
   `--screenshot <png> [--screenshot-delay <s>]` saves the window and exits.
 - Ids are arguments: a catalog `id` and a `registered_id` must be one safe argument (letters,
   digits, `. _ -`, no leading dash); an item whose id is not is dropped, an unsafe `registered_id`

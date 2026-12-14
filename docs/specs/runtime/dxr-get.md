@@ -39,6 +39,7 @@ dxr-get [--catalog <url|file>] outdated [--json]
 dxr-get list --installed [--json]
 dxr-get uninstall <id>... [--json] [--no-start-service]
 dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]
+dxr-get [--catalog <url|file>] vendor-setup <id>
 ```
 
 `ensure-for` and `install` also take `--accept-license <name>=<sha256>` (repeatable),
@@ -82,6 +83,7 @@ path, `detect`, `catalog`, `list`, `outdated` and the `--json` documents.
 | `list --installed` | **no** | no | the install receipts on this machine |
 | `uninstall <id>` | **no** | yes | removes an item that `dxr-get` installed |
 | `terms <name>` | yes | no | fetches the licence text of an external prerequisite, checks it against the catalog's hash, prints it (§ Third-party licence acceptance) |
+| `vendor-setup <id>` | yes | **must not be elevated** | downloads a vendor's own installer from the vendor, checks it and opens it (§ A vendor's own installer). Windows only |
 
 ### ensure-for
 
@@ -319,6 +321,7 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `install_size` | the same installers as `download`, with the cache **not** deducted: the bytes of every installer `install <id>` would run for this item (its asset plus the assets of its external prerequisites that are absent or replaced). `0` when nothing would be installed. It is `plan --for <id>`'s `total_size` less the runtime and other items, and what a front end shows when `download` is `0` but the item is not installed: `size` alone leaves a prerequisite's installer out |
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
 | `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url`, `terms_sha256`, `terms_size` (the licence of the build its installer lays down; https only, only on an entry with an asset), `terms_accepted` (that exact text is accepted on this machine or on this command line) and `needs_acceptance` (its installer would run and its licence is not accepted). The plan text says "<item> requires accepting <name>'s licence: <url>" for such a step (or "<name>'s licence must be accepted" when the item and the prerequisite share the name) |
+| `prerequisites[].vendor_setup` | `{id, vendor, version, size, after}`: the prerequisite is missing and `vendor-setup <id>` can open its vendor's own installer (§ A vendor's own installer). `size` is in bytes; `after` is one line on what the user still does, when there is something. Only present when this engine would run it. `installable` stays `false` and `action` `none`: no install includes it, and its size is in no total |
 | `needs_acceptance` | top level: some step of the plan waits for a licence acceptance |
 | `prerequisites[].replaceable` | the copy on this machine is an edition the catalog replaces (§ Replacing an existing prerequisite), whether or not this install would do it |
 | `prerequisites[].action` | what `install <id>` does with it: `install` (absent; its installer runs before the item's), `update` (present and replaceable; its installer runs before the item's), `keep` (present and replaceable, kept by `KeepExistingPrerequisites`), `none` (present and kept, no installer of its own, or the item is current so nothing is installed). An engine from before this field sends none; read it as `none` |
@@ -456,6 +459,50 @@ schema-1 result, exit 40.
 Detect rules for an external prerequisite are the catalog's `detect` kinds (§ Detection); the
 prerequisite is met when any rule matches.
 
+### A vendor's own installer
+
+ADR-064 §6 Amendment 2. Some prerequisites may not be passed on by us, and their installer has
+to show the vendor's licence. For those the catalog entry carries `vendor_setup`
+(component-catalog.md § Requires) instead of an `asset`, and the user starts it on its own:
+`vendor-setup <id>`. **No other verb runs it**: not `install`, `ensure-for` or `--default`.
+Windows only; elsewhere the answer is 40.
+
+Which installers may be started is **compiled into dxr-get** (`get_vendor_setup.c`): the id, the
+catalog item and prerequisite it belongs to, the signer, and the URL pattern. Adding one takes a
+code review and a release. The catalog supplies only the version, size and SHA-256. The one entry
+today is `ultraleap-tracking`, for the `ultraleap` item.
+
+In order; any failure stops there:
+
+1. An elevated `dxr-get` refuses (51). The vendor's installer asks for permission itself, so the
+   Windows prompt names the vendor, and nothing of ours passes elevation on to it.
+2. Already there by the prerequisite's `detect` rules: nothing to do (0).
+3. The file is downloaded to `%LOCALAPPDATA%\DisplayXR\VendorSetup`, never to the machine's
+   download cache. The catalog's URL must **equal** the compiled pattern filled in with the
+   catalog's version (digits and dots). A redirect is refused, not followed. A broken download is
+   resumed by the next try.
+4. The file is moved to a new empty folder and opened without write or delete sharing. Size,
+   SHA-256 and Authenticode are read through that handle. The signer's common name **and**
+   organisation must each equal the compiled ones in full. A file that fails is deleted (21).
+5. With the handle still held, the file is opened through the shell: window shown, no arguments.
+6. When it ends, the `detect` rules are asked again, for up to ten seconds, and must match twice in
+   a row. **The exit code alone never means installed.** A download that was not used is kept for
+   the next try.
+
+| code | meaning |
+|---|---|
+| 0 | found on this machine afterwards (or before) and the installer ended with 0 |
+| 20, 21 | not downloaded; not the expected file, deleted |
+| 30 | Windows could not start the installer |
+| 40 | the catalog names no such installer that this `dxr-get` runs |
+| 46 | not there afterwards: cancelled, declined or failed |
+| 47 | its installer is still open (four hours at most), or another `vendor-setup` of it is at work |
+| 48 | found afterwards, but the installer ended with another code than 0 |
+| 51 | `dxr-get` is elevated |
+
+A front end starts it as the signed-in user, outside any job that kills its children, shows whose
+software it is and its size, and keeps `info_url` on screen. It shows no licence box of its own.
+
 ### Replacing an existing prerequisite
 
 ADR-064 §6 Amendment 1. A met prerequisite is left as it is, with one exception: the entry
@@ -580,6 +627,7 @@ those carries no uninstall command, and `uninstall` answers 43 for it.
 | 43 | `uninstall`: no uninstall command was recorded, or other installed items require it |
 | 44 | a prerequisite's installer would run, and its licence is not accepted (§ Third-party licence acceptance). Nothing was installed. Judged before 50, so a front end asks before it asks for elevation |
 | 45 | installed, but the evidence of a licence acceptance (`AcceptedTerms`) could not be fully recorded (§ Third-party licence acceptance). The text will be asked for again |
+| 46, 47, 48, 51 | `vendor-setup` only: § A vendor's own installer |
 | 50 | installing or uninstalling needs an elevated process. For `uninstall` it is given only when nothing else stands in the way: 42 and 43 are answered first, elevated or not |
 
 Codes 0 to 40 and 50 mean what they meant for the schema-1 tool. `dxr-get` does not relaunch
@@ -620,6 +668,8 @@ itself elevated; a front end that wants that does it: [`displayxr-cli catalog`](
   not verify, or a key of another publisher: exit 21. A `.sig` that could not be fetched for a
   network reason (no answer from any URL): exit 20. Two keys may be listed at once (a
   rotation); an asset names the one that signed it.
+- **A vendor's own installer** (`vendor-setup`) is the one case where the signer is not a
+  publisher's: it is compiled in and bound to one prerequisite. § A vendor's own installer.
 - **Revoked builds.** An asset whose SHA-256 is in the catalog's `revoked` list is refused.
 - **Every payload is checked:** size and SHA-256 must equal the catalog's, then the signer
   rule above. This holds for an external prerequisite's asset too.
