@@ -433,6 +433,7 @@ host_event_locked(struct conv_core *core, const struct conv_host_evq_entry *e, u
 		// the next warm must be allowed to reach it.
 		hs->down = crash || update;
 		hs->rewarm = false;
+		hs->updated = update;
 		hs->restarts++;
 		// A declined probe (exit 16), a failed negotiate (11) or an ABI reject (10) is not a crash (#2246).
 		const char *how = crash ? conv_host_exit_label(e->detail) : update ? "closed for update" : NULL;
@@ -465,6 +466,20 @@ host_event_locked(struct conv_core *core, const struct conv_host_evq_entry *e, u
 	case CONV_HOST_EV_RESTORED:
 		hs->down = false;
 		hs->rewarm = true;
+		if (hs->updated) {
+			// The host was closed so that a fresh one sees what changed (a
+			// model built meanwhile): an ABSENT answer of the old process
+			// does not count for the new one, whose describe says again.
+			for (uint32_t i = 0; i < core->reg.row_count; i++) {
+				if (core->reg.rows[i].provider == p &&
+				    core->reg.rows[i].rd.state == XRT_CONV_STATE_ABSENT) {
+					struct conv_readiness_event ev = mk_ev(CONV_EV_REGISTRY_CHANGED, t);
+					apply_locked(core, i, &ev);
+					core->prewarm_after_describe = true;
+				}
+			}
+			hs->updated = false;
+		}
 		core->reg.providers[p].host_failed_reason = 0;
 		core->redescribe[p] = true; // the fresh process's describe, then the re-warm
 		U_LOG_W("[conv] provider %s: host process back (epoch %u); re-warming", id,

@@ -1022,7 +1022,18 @@ process, so each ends with the conversion class re-select poke (DIAG
 `system_request_component_reselect`, the one a policy write sends, §3.4): the service rescans and
 retries every provider's `ABSENT` and `FAILED` rows (`conv_core_provider_changed`). A row that went
 terminal `ABSENT(model)` because its model had to be built therefore re-warms once the build lands,
-with no service restart (#2898). The poke is silent (`--json` / `--events` stay one document) and an
+with no service restart (#2898).
+
+A provider may also rank its backend and model once, when its host starts, so a running satellite host
+would not take a model that landed later. When the rescan finds a complete variant in a provider's
+packs that was not there at the last one, the service restarts **that provider's** host as soon as
+nothing uses it: no open stream, no call running or queued, no model download
+(`conv_host_proxy_restart_when_idle`). An idle host restarts at once, a busy one when its last use
+ends. It is the closed-for-update path (exit 20, §3.8): no crash record, no backoff, the respawn is
+owed, warm rows re-warm, and `ABSENT` rows are retried on the new host. Removing a model restarts
+nothing, and a provider hosted inside the service is not restarted.
+
+The poke is silent (`--json` / `--events` stay one document) and an
 unreachable service is not an error.
 
 `--model auto` (unless the pack has a model named `auto`) names the model this machine's provider

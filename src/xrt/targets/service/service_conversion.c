@@ -117,6 +117,10 @@ static struct
 	//! uninstall while the service runs). Watch thread only.
 	bool entry_gone[XRT_CONV_LOADER_MAX_ENTRIES];
 
+	//! Parallel to entries: the models in the store at the last rescan
+	//! (restart_on_new_model). Start, then watch thread only.
+	struct target_conv_store_installed entry_models[XRT_CONV_LOADER_MAX_ENTRIES];
+
 	/*! Registration changes seen while the provider's maintenance mutex was
 	 *  held (discovery spec §3.8.1): the ids wait here, and the wait thread
 	 *  pokes the component watch when a mutex is released. An installer writes
@@ -1291,6 +1295,33 @@ rebind_entry(int k, const struct xrt_conversion_plugin_entry *e, struct conv_hos
  * per-user Enabled of the built-in dp-lift adapter (rows of registered
  * providers are reconciled by rescan). Watch thread; no core lock held.
  */
+/*!
+ * Entry @p k's packs gained a model in the store since the last rescan (`conv
+ * models fetch` built or downloaded one, then poked the service): a provider
+ * may rank its backend once, when its host starts, so its running host would
+ * not take the model. Restart that host, and no other, once it is idle. Call
+ * before conv_core_provider_changed, whose re-warm then reaches the new host.
+ * Watch thread; no lock held.
+ */
+static void
+restart_on_new_model(int k, struct conv_host *sat)
+{
+	static struct target_conv_store_installed now; // watch thread only
+	target_conv_store_installed_read(g.entries[k].id, &now);
+	const bool gained = target_conv_store_installed_gained(&g.entry_models[k], &now);
+	g.entry_models[k] = now;
+#ifdef CONV_HAVE_HOST_PROXY
+	if (gained && sat != NULL) {
+		U_LOG_W("[conv] provider %s: a new model is in the store; its host restarts when idle",
+		        g.entries[k].id);
+		conv_host_proxy_restart_when_idle(sat);
+	}
+#else
+	(void)gained;
+	(void)sat;
+#endif
+}
+
 //! The registry / manifests changed: re-enumerate and reconcile (watch thread).
 static void
 rescan(void)
@@ -1419,6 +1450,7 @@ rescan(void)
 				        : e->enabled                ? "enabled"
 				                                    : "disabled");
 			}
+			restart_on_new_model(k, sat);
 			conv_core_provider_changed(g.core, e->id);
 			continue;
 		}
@@ -1430,8 +1462,10 @@ rescan(void)
 		}
 		add_entry(e); // a newly installed provider (UNAVAILABLE -> READY without a restart)
 		os_mutex_lock(&g.mtx);
+		const int added = g.entry_count;
 		g.entries[g.entry_count++] = *e;
 		os_mutex_unlock(&g.mtx);
+		target_conv_store_installed_read(e->id, &g.entry_models[added]);
 	}
 	// A row gone from the registry / manifests (an uninstall). The core cannot
 	// remove a provider -- an in-service one stays loaded (spec §4.1: leaked
@@ -1729,6 +1763,9 @@ service_conversion_start(void)
 	}
 	cache_save();
 	target_conv_store_configure(g.entries, g.entry_count, &g.policy);
+	for (int i = 0; i < g.entry_count; i++) {
+		target_conv_store_installed_read(g.entries[i].id, &g.entry_models[i]);
+	}
 	U_LOG_W("[conv] conversion core up: %d provider(s) registered, PrewarmOn=%u", g.entry_count, cfg.prewarm_on);
 
 	if (ipc_server_conv_create(g.core, &g.sc) == XRT_SUCCESS) {

@@ -233,6 +233,8 @@ struct conv_host_slot
 	bool rewarm;
 	//! Satellite: a non-crash exit (idle, update) evicted READY rows; RESTORED re-warms them.
 	bool rewarm_evicted;
+	//! Satellite: closed for update (exit 20); RESTORED retries the provider's ABSENT rows.
+	bool updated;
 	uint32_t restarts; //!< LOST events seen (diagnostics)
 	uint64_t generation_seen;
 };

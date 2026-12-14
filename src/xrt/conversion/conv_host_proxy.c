@@ -302,6 +302,7 @@ struct proxy
 	bool want_describe; //!< no cached describe: spawn once to describe (conv_host_proxy_request_describe)
 	bool luid_restart;  //!< the adapter LUID or the bound binary changed under a live host: close + respawn it
 	bool luid_kill_sent; //!< ... and the supervisor thread already ended it (exit 20)
+	bool idle_restart;   //!< conv_host_proxy_restart_when_idle: close + respawn this incarnation once idle
 	uint64_t spawned_luid; //!< --adapter-luid the current / last host was given
 	uint64_t hello_luid;   //!< the adapter the host says it opened
 	bool status_known;
@@ -1180,6 +1181,7 @@ on_host_gone(struct proxy *p, int32_t code, bool orderly, bool had_demand)
 	p->hello_ok = false;
 	p->chan_broken = false;
 	p->breach = false;
+	p->idle_restart = false; // the next host probes afresh
 	for (uint32_t i = 0; i < PX_MAX_PENDING; i++) {
 		if (p->pending[i].used && !p->pending[i].done) {
 			p->pending[i].done = true;
@@ -1557,6 +1559,33 @@ demand_locked(const struct proxy *p)
 	       (!p->described && (p->cfg.spawn_for_describe || p->want_describe));
 }
 
+/*!
+ * A restart asked for with conv_host_proxy_restart_when_idle: start it if the
+ * host is up and nothing uses it (no provider stream, no call running or
+ * queued, no model download). A warmed model is not a use: the core re-warms it
+ * on RESTORED. From here to the exit the host counts as down, so a command that
+ * arrives meanwhile is refused unharmed and waits for the new host, instead of
+ * starting on the one about to end. p->m held.
+ */
+static void
+idle_restart_locked(struct proxy *p)
+{
+	if (!p->idle_restart || !p->running || p->proc == NULL || p->luid_restart || p->stop || p->queued > 0 ||
+	    p->in_flight || p->open_streams > 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < p->cap_count; i++) {
+		if (p->states[i].state == XRT_CONV_STATE_DOWNLOADING) {
+			return;
+		}
+	}
+	p->idle_restart = false;
+	p->luid_restart = true; // the supervisor thread ends it as closed for update; the respawn is owed
+	p->broken_mark = p->epoch + 1u;
+	U_LOG_W("[conv:%s] the host is idle: restarting it so that its provider looks at the model store again",
+	        p->provider_id);
+}
+
 //! Report a terminal supervisor state once (FAILED / crash loop).
 static void
 report_terminal(struct proxy *p)
@@ -1664,6 +1693,7 @@ sup_main(void *ptr)
 		if (broken && broken_proc == NULL) {
 			conv_supervisor_channel_broken(&p->sup, t);
 		}
+		idle_restart_locked(p);
 		if (p->luid_restart && !p->luid_kill_sent && p->proc != NULL) {
 			// Closed for update: no backoff, no crash accounting; respawned on
 			// demand (restart_owed) with the new --adapter-luid.
@@ -3280,6 +3310,19 @@ conv_host_proxy_config_changed(struct conv_host *h)
 		U_LOG_W("[conv:%s] registration changed: the host may respawn (%s gate cleared)", p->provider_id,
 		        conv_supervisor_state_str(st.state));
 	}
+}
+
+void
+conv_host_proxy_restart_when_idle(struct conv_host *h)
+{
+	struct proxy *p = px(h);
+	os_mutex_lock(&p->m);
+	if (p->proc != NULL) {
+		p->idle_restart = true;
+		idle_restart_locked(p); // idle now: nothing sent after this call may reach the old host
+		os_cond_broadcast(&p->cond);
+	}
+	os_mutex_unlock(&p->m);
 }
 
 bool
