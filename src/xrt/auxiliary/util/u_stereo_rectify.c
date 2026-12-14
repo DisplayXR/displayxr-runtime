@@ -355,8 +355,25 @@ bool
 u_stereo_rectify_map_point(
     const struct u_stereo_rectify_result *r, uint32_t eye, double u, double v, double *out_x, double *out_y)
 {
+	return u_stereo_rectify_map_point_motion(r, eye, u, v, NULL, out_x, out_y);
+}
+
+bool
+u_stereo_rectify_map_point_motion(const struct u_stereo_rectify_result *r,
+                                  uint32_t eye,
+                                  double u,
+                                  double v,
+                                  const double early_from_late[9],
+                                  double *out_x,
+                                  double *out_y)
+{
 	double p[3] = {(u - r->cx) / r->f, vcorr_src(r, eye, (v - r->cy) / r->f), 1.0}, q[3];
 	mat3t_vec(M3(r->rot[eye]), p, q); // raw ray = R_e^T * rectified ray
+	if (early_from_late != NULL) {
+		// q is the ray at the EARLY eye's instant; the late frame saw that
+		// direction at d_late = M^T d_early (M = early_from_late, a rotation).
+		mat3t_vec(early_from_late, q, q);
+	}
 	if (q[2] <= 1e-12) {
 		return false;
 	}
@@ -720,9 +737,10 @@ grid_valid_eye(struct u_stereo_rectify_lut *lut, uint32_t e, const float *map)
 	}
 }
 
-//! Eye @p e's grid nodes: the exact map at every grid-th sample, 16.16.
+//! Eye @p e's grid nodes: the exact map at every grid-th sample, 16.16 (@p m:
+//! an optional early_from_late motion rotation, see u_stereo_rectify_map_point_motion).
 static bool
-grid_nodes_eye(struct u_stereo_rectify_lut *lut, const struct u_stereo_rectify_result *r, uint32_t e)
+grid_nodes_eye(struct u_stereo_rectify_lut *lut, const struct u_stereo_rectify_result *r, uint32_t e, const double *m)
 {
 	const uint32_t sub = lut->sub;
 	const double half = (sub - 1) * 0.5;
@@ -731,8 +749,8 @@ grid_nodes_eye(struct u_stereo_rectify_lut *lut, const struct u_stereo_rectify_r
 			// Nodes past the last sample extrapolate the same model, so the
 			// last span interpolates as smoothly as the others.
 			double sx, sy;
-			if (!u_stereo_rectify_map_point(r, e, (double)(i * lut->grid) * sub + half,
-			                                (double)(j * lut->grid) * sub + half, &sx, &sy)) {
+			if (!u_stereo_rectify_map_point_motion(r, e, (double)(i * lut->grid) * sub + half,
+			                                       (double)(j * lut->grid) * sub + half, m, &sx, &sy)) {
 				return false;
 			}
 			sx = (sx - half) / sub * 65536.0;
@@ -881,7 +899,7 @@ grid_build(struct u_stereo_rectify_lut *lut,
 	bool ok = lut->gxy != NULL && rn != NULL && lut->gw <= GRID_NODES_MAX;
 	double err = 0.0;
 	for (uint32_t e = 0; ok && e < 2; e++) {
-		ok = grid_nodes_eye(lut, r, e);
+		ok = grid_nodes_eye(lut, r, e, NULL);
 		if (ok) {
 			double w = grid_finish_eye(lut, e, map + 2 * e * eye_samples, rn);
 			err = w > err ? w : err;
@@ -987,6 +1005,137 @@ u_stereo_rectify_lut_init(struct u_stereo_rectify_lut *lut, const struct u_stere
 		grid = (g == 8 || g == 16 || g == 32) ? (uint32_t)g : U_STEREO_RECTIFY_GRID_AUTO;
 	}
 	return u_stereo_rectify_lut_init_ex(lut, r, sub, grid, debug_get_bool_option_stereo_rectify_neon());
+}
+
+bool
+u_stereo_rectify_lut_clone(struct u_stereo_rectify_lut *dst, const struct u_stereo_rectify_lut *src)
+{
+	memset(dst, 0, sizeof(*dst));
+	if (src->grid == 0 || src->gxy == NULL || src->span == NULL || src->valid_bits == NULL) {
+		return false;
+	}
+	*dst = *src;
+	dst->taps = NULL;
+	const size_t nodes = sizeof(int32_t) * 2 * 2 * (size_t)src->gw * src->gh;
+	const size_t spans = sizeof(uint16_t) * 2 * 2 * (size_t)src->height;
+	const size_t bits = valid_stride(src) * src->height;
+	dst->gxy = malloc(nodes);
+	dst->span = malloc(spans);
+	dst->valid_bits = malloc(bits);
+	if (dst->gxy == NULL || dst->span == NULL || dst->valid_bits == NULL) {
+		u_stereo_rectify_lut_fini(dst);
+		return false;
+	}
+	memcpy(dst->gxy, src->gxy, nodes);
+	memcpy(dst->span, src->span, spans);
+	memcpy(dst->valid_bits, src->valid_bits, bits);
+	return true;
+}
+
+//! Same grid shape (so one eye's nodes, spans and bits can move between them).
+static bool
+grid_same_shape(const struct u_stereo_rectify_lut *a, const struct u_stereo_rectify_lut *b)
+{
+	return a->grid != 0 && a->grid == b->grid && a->gw == b->gw && a->gh == b->gh && a->width == b->width &&
+	       a->height == b->height && a->sub == b->sub && a->gxy != NULL && b->gxy != NULL && a->span != NULL &&
+	       b->span != NULL && a->valid_bits != NULL && b->valid_bits != NULL;
+}
+
+bool
+u_stereo_rectify_lut_copy_eye(struct u_stereo_rectify_lut *dst, const struct u_stereo_rectify_lut *src, uint32_t eye)
+{
+	if (eye > 1 || !grid_same_shape(dst, src)) {
+		return false;
+	}
+	const size_t eye_nodes = 2 * (size_t)src->gw * src->gh;
+	memcpy(dst->gxy + eye * eye_nodes, src->gxy + eye * eye_nodes, sizeof(int32_t) * eye_nodes);
+	const uint32_t ew = src->width / 2;
+	for (uint32_t y = 0; y < src->height; y++) {
+		memcpy(span_of(dst, y, eye), span_of(src, y, eye), sizeof(uint16_t) * 2);
+		const uint8_t *srow = src->valid_bits + (size_t)y * valid_stride(src);
+		uint8_t *drow = dst->valid_bits + (size_t)y * valid_stride(dst);
+		for (uint32_t x = eye * ew; x < (eye + 1) * ew; x++) {
+			const uint8_t bit = (uint8_t)(1u << (x & 7));
+			drow[x >> 3] = (uint8_t)((drow[x >> 3] & ~bit) | (srow[x >> 3] & bit));
+		}
+	}
+	return true;
+}
+
+bool
+u_stereo_rectify_lut_set_eye_motion(struct u_stereo_rectify_lut *lut,
+                                    const struct u_stereo_rectify_result *r,
+                                    uint32_t eye,
+                                    const double early_from_late[9])
+{
+	if (eye > 1 || !grid_same_shape(lut, lut) || r->width / lut->sub != lut->width / 2 ||
+	    r->height / lut->sub != lut->height || lut->gw > GRID_NODES_MAX) {
+		return false;
+	}
+	if (!grid_nodes_eye(lut, r, eye, early_from_late)) {
+		return false;
+	}
+	// Spans + validity from the interpolated positions (positions are linear
+	// along a span, so a span whose two ends sample strictly inside is fast).
+	// The exact per-sample map is NOT evaluated: a sample counts as valid when
+	// its grid position is inside the raw image, which differs from the exact
+	// test only within the grid's interpolation error at the image border.
+	const uint32_t ew = lut->width / 2, eh = lut->height, sh = lut->grid_shift;
+	const int32_t xmax = grid_pos_max(ew), ymax = grid_pos_max(eh);
+	const int32_t xin = (int32_t)((ew - 1) << 16), yin = (int32_t)((eh - 1) << 16);
+	int32_t rn[2 * GRID_NODES_MAX];
+	for (uint32_t y = 0; y < eh; y++) {
+		uint32_t k0 = 0, k1 = 0;
+		bool run_open = false, run_done = false;
+		uint8_t *row = lut->valid_bits + (size_t)y * valid_stride(lut);
+		grid_row_nodes(lut, eye, y, rn);
+		// The kernels read a validity bit only in border spans (outside the
+		// fast run), so the bits are set per sample there and once for the run.
+		for (uint32_t k = 0; (k << sh) < ew; k++) {
+			const int32_t ax = rn[2 * k], ay = rn[2 * k + 1];
+			const int32_t sx = (rn[2 * k + 2] - ax) >> sh, sy = (rn[2 * k + 3] - ay) >> sh;
+			const uint32_t s0 = k << sh;
+			const uint32_t xe = ((k + 1) << sh) < ew ? ((k + 1) << sh) : ew;
+			const bool fast = grid_span_interior(ax, ay, sx, sy, s0, s0, xe, xmax, ymax);
+			const bool in_run = fast && !run_done;
+			for (uint32_t x = s0; !in_run && x < xe; x++) {
+				const int32_t i = (int32_t)(x - s0);
+				const int32_t X = ax + i * sx, Y = ay + i * sy;
+				const bool v = fast || (X >= 0 && Y >= 0 && X <= xin && Y <= yin);
+				const uint32_t b = eye * ew + x;
+				const uint8_t bit = (uint8_t)(1u << (b & 7));
+				row[b >> 3] = v ? (uint8_t)(row[b >> 3] | bit) : (uint8_t)(row[b >> 3] & ~bit);
+			}
+			if (fast && !run_open && !run_done) {
+				k0 = k;
+				run_open = true;
+			}
+			if (run_open && !fast) {
+				run_open = false;
+				run_done = true;
+			}
+			if (run_open) {
+				k1 = k + 1;
+			}
+		}
+		// The fast run [k0, k1): every sample valid.
+		const uint32_t r0 = eye * ew + (k0 << sh);
+		const uint32_t r1 = eye * ew + ((k1 << sh) < ew ? (k1 << sh) : ew);
+		for (uint32_t b = r0; k1 > k0 && b < r1;) {
+			if ((b & 7) == 0 && b + 8 <= r1) {
+				const uint32_t nbytes = (r1 - b) >> 3;
+				memset(row + (b >> 3), 0xFF, nbytes);
+				b += nbytes << 3;
+				continue;
+			}
+			row[b >> 3] |= (uint8_t)(1u << (b & 7));
+			b++;
+		}
+		uint16_t *sp = span_of(lut, y, eye);
+		sp[0] = (uint16_t)k0;
+		sp[1] = (uint16_t)k1;
+	}
+	return true;
 }
 
 void

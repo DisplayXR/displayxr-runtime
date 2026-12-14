@@ -698,7 +698,29 @@ TEST_CASE("plug-in iface: camera slots are appended after lift and platform-stat
 	      offsetof(xrt_plugin_iface, stereo_camera_set_delivery) + sizeof(void *));
 	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) ==
 	      offsetof(xrt_plugin_iface, stereo_camera_take_gpu_frame) + sizeof(void *));
-	CHECK(offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *) == sizeof(xrt_plugin_iface));
+	// Per-frame motion (inter-eye capture gap + rotation): one slot after the v9 set, the new last slot.
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_frame_motion) ==
+	      offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *));
+	CHECK(offsetof(xrt_plugin_iface, stereo_camera_get_frame_motion) + sizeof(void *) == sizeof(xrt_plugin_iface));
+	{
+		// A plug-in built against the v9 set (struct_size ends at release_gpu_frame) has no motion slot.
+		xrt_plugin_iface older{};
+		older.stereo_camera_get_frame_motion = [](xrt_plugin_stereo_camera *,
+		                                          xrt_plugin_stereo_camera_frame_motion *) -> xrt_result_t {
+			return XRT_SUCCESS;
+		};
+		older.struct_size =
+		    (uint32_t)(offsetof(xrt_plugin_iface, stereo_camera_release_gpu_frame) + sizeof(void *));
+		CHECK_FALSE(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_get_frame_motion));
+		older.struct_size = (uint32_t)sizeof(xrt_plugin_iface);
+		CHECK(XRT_PLUGIN_IFACE_SLOT_PRESENT(&older, stereo_camera_get_frame_motion));
+	}
+	// The motion struct: fixed-width members, one layout on every target.
+	CHECK(sizeof(xrt_plugin_stereo_camera_frame_motion) == 48);
+	CHECK(offsetof(xrt_plugin_stereo_camera_frame_motion, gap_ns) == 8);
+	CHECK(offsetof(xrt_plugin_stereo_camera_frame_motion, gap_sigma_ns) == 16);
+	CHECK(offsetof(xrt_plugin_stereo_camera_frame_motion, late_eye) == 24);
+	CHECK(offsetof(xrt_plugin_stereo_camera_frame_motion, late_eye_rotation) == 28);
 	{
 		// A plug-in built against the v8 set alone (struct_size ends at release_still) has no generation slot.
 		xrt_plugin_iface older{};

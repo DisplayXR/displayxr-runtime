@@ -341,6 +341,30 @@ scm_create_v8_plugin(void);
 void
 scm_v8_set_yaw(double deg);
 
+//! Frame motion: the v8 fake's frames become a horizontal ramp per eye (value
+//! = round(0.75 x), both eyes alike) instead of the row code. Not reset by create.
+void
+scm_v8_set_ramp(bool ramp);
+
+//! Frame motion: whether the v8 fake fills stereo_camera_get_frame_motion (read
+//! at scm_create_v8_plugin) and what it reports for every frame (NULL = flags 0).
+//! Not reset by create: set it back to (false, NULL).
+void
+scm_v8_set_motion(bool slot, const struct xrt_plugin_stereo_camera_frame_motion *motion);
+
+//! How often the manager asked the v8 fake for a frame's motion since its create.
+uint32_t
+scm_v8_motion_calls(void);
+
+//! The frame-motion switch the next fixture is created with: > 0 on, < 0 off,
+//! 0 = on (the fixtures never read the environment's switch).
+void
+scm_set_frame_motion_switch(int32_t value);
+
+//! The manager status' frame-motion counters (corrected, rejected).
+bool
+scm_frame_motion_counts(uint64_t *out_corrected, uint64_t *out_rejected);
+
 //! The fake's calibration options, read at camera enumeration, so set them BEFORE
 //! scm_create_v8_plugin(); not reset by create (set them back to false, false):
 //! @p service_rectified drops NATIVELY_RECTIFIED (the service builds a rectifier),
