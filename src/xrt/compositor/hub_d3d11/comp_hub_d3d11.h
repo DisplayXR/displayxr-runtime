@@ -1535,6 +1535,15 @@ void
 comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *split, const struct comp_segments_content *content);
 
 /*!
+ * ADR-061: the 3D zones of the frame about to be submitted, as tile fractions
+ * (comp_layer_accum_zone_tile_rects); count 0 = not a zones frame. Call right
+ * before @ref comp_hub_d3d11_submit_atlas, every frame: the share tap draws the
+ * OS pointer only inside a zone.
+ */
+void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *split, const struct xrt_normalized_rect *zones, uint32_t count);
+
+/*!
  * ADR-047 Amendment 10 (the view size follows the window's screen) under the
  * split: whether the split computes the window's effective rendering-mode
  * table and crops each non-primary segment as its own screen's entry —

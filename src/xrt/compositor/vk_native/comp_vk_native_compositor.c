@@ -14364,6 +14364,11 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 			if (pq_frame_ok) {
 				// #1883: the slot carries this frame's segment partition (by its seq).
 				comp_hub_d3d11_stage_segment_content(c->split, &c->seg_content);
+				struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+				comp_hub_d3d11_stage_share_zones(
+				    c->split, share_zones,
+				    comp_layer_accum_zone_tile_rects(&c->layer_accum, tgt_width, tgt_height,
+				                                     share_zones, XRT_MAX_LAYERS));
 				comp_hub_d3d11_submit_atlas(c->split, &handoff, c->eff_layout.cols, c->eff_layout.rows,
 				                            c->eff_layout.tile_w, c->eff_layout.tile_h);
 				// #2317 P2a review: only a handed-off slot may be advanced past.

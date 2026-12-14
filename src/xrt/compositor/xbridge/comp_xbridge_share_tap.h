@@ -128,6 +128,13 @@ struct comp_xbridge_share_tap_frame
 	 * shows over this window's client area.
 	 */
 	void *hwnd;
+	/*!
+	 * A zones frame's 3D zones as fractions of a tile (comp_layer_accum_zone_tile_rects);
+	 * NULL and 0 when the whole tile is 3D. The rest of a zones tile is clear, so
+	 * the pointer is drawn only inside a zone, clipped to it.
+	 */
+	const struct xrt_normalized_rect *zones;
+	uint32_t zone_count;
 };
 
 /*!

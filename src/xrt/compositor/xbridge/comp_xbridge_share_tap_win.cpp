@@ -25,6 +25,7 @@
 
 #include <wil/com.h>
 
+#include <cmath>
 #include <cstring>
 #include <new>
 
@@ -243,6 +244,7 @@ cursor_pipeline_ensure(struct comp_xbridge_share_tap *t)
 	rd.FillMode = D3D11_FILL_SOLID;
 	rd.CullMode = D3D11_CULL_NONE;
 	rd.DepthClipEnable = TRUE;
+	rd.ScissorEnable = TRUE; // a zones frame clips the pointer to its zone
 	if (FAILED(t->device->CreateBuffer(&bd, nullptr, t->cursor_cb.put())) ||
 	    FAILED(t->device->CreateSamplerState(&sd, t->cursor_sampler.put())) ||
 	    FAILED(t->device->CreateBlendState(&bld, t->cursor_blend.put())) ||
@@ -293,13 +295,15 @@ cursor_locate(struct comp_xbridge_share_tap *t, HWND hwnd, HCURSOR *cursor, POIN
 
 /*!
  * Draw the OS pointer into slot @p n at the screen plane, the same spot in both
- * halves, while Windows shows it over @p hwnd's client area. A pointer the runtime
- * draws itself (XR_DXR_cursor_depth) is already in the atlas, and the app hides the
- * OS one meanwhile, so it is never drawn twice.
+ * halves, while Windows shows it over the frame window's client area, and in a
+ * zones frame only over a 3D zone. A pointer the runtime draws itself
+ * (XR_DXR_cursor_depth) is already in the atlas, and the app hides the OS one
+ * meanwhile, so it is never drawn twice.
  */
 static void
-cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
+cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, const struct comp_xbridge_share_tap_frame *frame)
 {
+	const HWND hwnd = static_cast<HWND>(frame->hwnd);
 	HCURSOR cursor = nullptr;
 	POINT pt = {};
 	SIZE client = {};
@@ -314,6 +318,21 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	if (!shown || !comp_cursor_look_update(&t->look, scale) || t->look.rgba == nullptr ||
 	    (void *)cursor == t->look.os_blank || !cursor_pipeline_ensure(t)) {
 		return;
+	}
+	struct xrt_normalized_rect clip = {0.0f, 0.0f, 1.0f, 1.0f};
+	if (frame->zone_count > 0) {
+		const float u = (float)pt.x / (float)client.cx, v = (float)pt.y / (float)client.cy;
+		const struct xrt_normalized_rect *in = nullptr;
+		for (uint32_t k = 0; k < frame->zone_count; k++) {
+			const struct xrt_normalized_rect *z = &frame->zones[k];
+			if (u >= z->x && u < z->x + z->w && v >= z->y && v < z->y + z->h) {
+				in = z; // the last one is drawn over the others
+			}
+		}
+		if (in == nullptr) {
+			return; // over 2D, which the share does not carry
+		}
+		clip = *in;
 	}
 	if (!t->cursor_tex || t->look_generation != t->look.generation) {
 		t->cursor_srv.reset();
@@ -374,6 +393,8 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	D3D11_PRIMITIVE_TOPOLOGY old_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	wil::com_ptr<ID3D11VertexShader> old_vs;
 	wil::com_ptr<ID3D11Buffer> old_vs_cb;
+	wil::com_ptr<ID3D11HullShader> old_hs;
+	wil::com_ptr<ID3D11DomainShader> old_ds;
 	wil::com_ptr<ID3D11GeometryShader> old_gs;
 	wil::com_ptr<ID3D11PixelShader> old_ps;
 	wil::com_ptr<ID3D11ShaderResourceView> old_srv;
@@ -388,16 +409,21 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	wil::com_ptr<ID3D11DepthStencilView> old_dsv;
 	D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
 	UINT old_vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+	D3D11_RECT old_scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	UINT old_scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 	ctx->IAGetInputLayout(old_layout.put());
 	ctx->IAGetPrimitiveTopology(&old_topology);
 	ctx->VSGetShader(old_vs.put(), nullptr, nullptr);
 	ctx->VSGetConstantBuffers(0, 1, old_vs_cb.put());
+	ctx->HSGetShader(old_hs.put(), nullptr, nullptr);
+	ctx->DSGetShader(old_ds.put(), nullptr, nullptr);
 	ctx->GSGetShader(old_gs.put(), nullptr, nullptr);
 	ctx->PSGetShader(old_ps.put(), nullptr, nullptr);
 	ctx->PSGetShaderResources(0, 1, old_srv.put());
 	ctx->PSGetSamplers(0, 1, old_smp.put());
 	ctx->RSGetState(old_raster.put());
 	ctx->RSGetViewports(&old_vp_count, old_vps);
+	ctx->RSGetScissorRects(&old_scissor_count, old_scissors);
 	ctx->OMGetBlendState(old_blend.put(), old_blend_factor, &old_sample_mask);
 	ctx->OMGetDepthStencilState(old_depth.put(), &old_stencil_ref);
 	ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, old_dsv.put());
@@ -408,6 +434,8 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	ctx->VSSetShader(t->cursor_vs.get(), nullptr, 0);
 	ID3D11Buffer *cb = t->cursor_cb.get();
 	ctx->VSSetConstantBuffers(0, 1, &cb);
+	ctx->HSSetShader(nullptr, nullptr, 0);
+	ctx->DSSetShader(nullptr, nullptr, 0);
 	ctx->GSSetShader(nullptr, nullptr, 0);
 	ctx->PSSetShader(t->cursor_ps.get(), nullptr, 0);
 	// A linear ring decodes the sRGB-encoded look; an encoded one takes it as stored.
@@ -420,10 +448,15 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	ctx->OMSetDepthStencilState(nullptr, 0);
 	ID3D11RenderTargetView *rtv = t->slot_rtv[n].get();
 	ctx->OMSetRenderTargets(1, &rtv, nullptr);
+	const float cw = (float)t->content_w, ch = (float)t->content_h;
+	const float clip_y = t->ring_flip_y ? 1.0f - (clip.y + clip.h) : clip.y;
 	for (uint32_t e = 0; e < 2; e++) {
 		const float x = (float)(e * t->content_w);
-		D3D11_VIEWPORT vp = {x, 0.0f, (float)t->content_w, (float)t->content_h, 0.0f, 1.0f};
+		D3D11_VIEWPORT vp = {x, 0.0f, cw, ch, 0.0f, 1.0f};
 		ctx->RSSetViewports(1, &vp);
+		const D3D11_RECT sr = {(LONG)floorf(x + clip.x * cw), (LONG)floorf(clip_y * ch),
+		                       (LONG)ceilf(x + (clip.x + clip.w) * cw), (LONG)ceilf((clip_y + clip.h) * ch)};
+		ctx->RSSetScissorRects(1, &sr);
 		ctx->Draw(4, 0);
 	}
 
@@ -434,6 +467,8 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	ctx->PSSetSamplers(0, 1, &smp_back);
 	ctx->PSSetShader(old_ps.get(), nullptr, 0);
 	ctx->GSSetShader(old_gs.get(), nullptr, 0);
+	ctx->DSSetShader(old_ds.get(), nullptr, 0);
+	ctx->HSSetShader(old_hs.get(), nullptr, 0);
 	ID3D11Buffer *cb_back = old_vs_cb.get();
 	ctx->VSSetConstantBuffers(0, 1, &cb_back);
 	ctx->VSSetShader(old_vs.get(), nullptr, 0);
@@ -441,6 +476,7 @@ cursor_draw(struct comp_xbridge_share_tap *t, uint32_t n, HWND hwnd)
 	ctx->IASetPrimitiveTopology(old_topology);
 	ctx->RSSetState(old_raster.get());
 	ctx->RSSetViewports(old_vp_count, old_vps);
+	ctx->RSSetScissorRects(old_scissor_count, old_scissors);
 	ctx->OMSetBlendState(old_blend.get(), old_blend_factor, old_sample_mask);
 	ctx->OMSetDepthStencilState(old_depth.get(), old_stencil_ref);
 	ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, old_dsv.get());
@@ -599,7 +635,7 @@ xbridge_share_tap_commit(struct comp_xbridge_share_tap *t, const struct comp_xbr
 		km->ReleaseSync(0);
 	}
 	if (frame->hwnd != nullptr) {
-		cursor_draw(t, t->next_slot, static_cast<HWND>(frame->hwnd));
+		cursor_draw(t, t->next_slot, frame);
 	}
 
 	t->fence_value++;

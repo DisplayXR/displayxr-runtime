@@ -977,6 +977,9 @@ struct comp_d3d11_compositor
 	//! ADR-061 arm 2: the share tap of a session weaving on its own legs (the hub has its own).
 	struct comp_xbridge_share_tap *share_tap;
 	bool share_tap_begun;
+	//! This frame's 3D zones as tile fractions, for the shared pointer; 0 = not a zones frame.
+	struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+	uint32_t share_zone_count;
 
 	/*!
 	 * XR_DXR_cursor_depth v5, the runtime draws the cursor (ADR-046
@@ -3415,6 +3418,8 @@ d3d11_share_tap_commit_texture(struct comp_d3d11_compositor *c,
 	tf.tile_stride_y = view_h;
 	tf.commit_ns = (int64_t)os_monotonic_get_ns();
 	tf.hwnd = c->hwnd != nullptr ? c->hwnd : c->app_hwnd;
+	tf.zones = c->share_zones;
+	tf.zone_count = c->share_zone_count;
 	xbridge_share_tap_commit(c->share_tap, &tf);
 }
 
@@ -5524,6 +5529,7 @@ d3d11_hub_commit(struct comp_d3d11_compositor *c,
 	}
 
 	comp_hub_d3d11_stage_segment_content(c->hub.split, &c->seg_content);
+	comp_hub_d3d11_stage_share_zones(c->hub.split, c->share_zones, c->share_zone_count);
 	comp_hub_d3d11_submit_atlas(c->hub.split, &h, c->eff_layout.cols, c->eff_layout.rows, c->eff_layout.tile_w,
 	                            c->eff_layout.tile_h);
 
@@ -6026,6 +6032,8 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		tgt_width = eff_canvas.w;
 		tgt_height = eff_canvas.h;
 	}
+	c->share_zone_count =
+	    comp_layer_accum_zone_tile_rects(&c->layer_accum, tgt_width, tgt_height, c->share_zones, XRT_MAX_LAYERS);
 
 	// Sync renderer view dims from active mode — set_tile_layout derives
 	// view dims from atlas invariance, but actual mode dims may differ

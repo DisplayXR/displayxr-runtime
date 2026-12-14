@@ -15,6 +15,7 @@
 #include "util/u_logging.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_limits.h"
+#include <math.h>
 
 // Shared implementation of accumulating a layer with only a single swapchain image.
 static xrt_result_t
@@ -153,4 +154,31 @@ comp_layer_accum_zone_3d(struct comp_layer_accum *cla,
 {
 	// Multi-swapchain accumulate, identical to projection.
 	return comp_layer_accum_projection(cla, xsc, data);
+}
+
+uint32_t
+comp_layer_accum_zone_tile_rects(const struct comp_layer_accum *cla,
+                                 uint32_t target_width,
+                                 uint32_t target_height,
+                                 struct xrt_normalized_rect *out,
+                                 uint32_t max)
+{
+	if (target_width == 0 || target_height == 0) {
+		return 0;
+	}
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < cla->layer_count && count < max; i++) {
+		if (cla->layers[i].data.type != XRT_LAYER_ZONE_3D) {
+			continue;
+		}
+		const struct xrt_rect *r = &cla->layers[i].data.zone_3d.rect;
+		const float x0 = fmaxf((float)r->offset.w / (float)target_width, 0.0f);
+		const float y0 = fmaxf((float)r->offset.h / (float)target_height, 0.0f);
+		const float x1 = fminf((float)(r->offset.w + r->extent.w) / (float)target_width, 1.0f);
+		const float y1 = fminf((float)(r->offset.h + r->extent.h) / (float)target_height, 1.0f);
+		if (x1 > x0 && y1 > y0) {
+			out[count++] = (struct xrt_normalized_rect){x0, y0, x1 - x0, y1 - y0};
+		}
+	}
+	return count;
 }

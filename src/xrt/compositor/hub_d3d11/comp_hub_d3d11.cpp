@@ -595,6 +595,9 @@ struct comp_hub_d3d11
 	struct comp_xbridge_share_tap *share_tap;
 	bool share_tap_begun;
 	uint32_t share_tap_declined; //!< enum xrt_app_share_availability, set by the producer
+	//! The submitted frame's 3D zones as tile fractions, set by the producer; 0 = not a zones frame.
+	struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+	uint32_t share_zone_count;
 	//! ADR-061: the DP was asked to keep tracking because a share is fed; re-sent to a swapped-in DP. Under dp_mutex.
 	bool keep_tracking;
 	/*! @} */
@@ -1733,6 +1736,18 @@ comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *s, const struct comp
 		s->seg_content_staged = *content;
 	} else {
 		memset(&s->seg_content_staged, 0, sizeof(s->seg_content_staged));
+	}
+}
+
+extern "C" void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *s, const struct xrt_normalized_rect *zones, uint32_t count)
+{
+	if (s == nullptr) {
+		return;
+	}
+	s->share_zone_count = zones != nullptr && count <= XRT_MAX_LAYERS ? count : 0;
+	if (s->share_zone_count > 0) {
+		memcpy(s->share_zones, zones, count * sizeof(*zones));
 	}
 }
 
@@ -3719,6 +3734,8 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		tf.encoding_is_linear = s->atlas_encoding_set && s->atlas_encoding == XRT_ATLAS_ENCODING_LINEAR;
 		tf.commit_ns = (int64_t)os_monotonic_get_ns();
 		tf.hwnd = s->hwnd;
+		tf.zones = s->share_zones;
+		tf.zone_count = s->share_zone_count;
 		// A stable atlas was written on this very context, in order.
 		if (!s->stable_atlas) {
 			tf.wait_fence = handoff->fence;
@@ -6848,6 +6865,14 @@ comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *split, const struct 
 {
 	(void)split;
 	(void)content;
+}
+
+extern "C" void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *split, const struct xrt_normalized_rect *zones, uint32_t count)
+{
+	(void)split;
+	(void)zones;
+	(void)count;
 }
 
 extern "C" bool
