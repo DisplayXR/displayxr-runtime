@@ -10196,6 +10196,26 @@ comp_gl_compositor_window_hidden(struct xrt_compositor *xc)
 #endif
 }
 
+void
+comp_gl_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+#ifdef XRT_GL_HUB
+	if (xc == NULL) {
+		return;
+	}
+	struct comp_gl_compositor *c = gl_comp(xc);
+	// The hub's lifetime is guarded by it, as in gl_visibility_changed.
+	os_mutex_lock(&c->dp_swap_mutex);
+	if (c->hub.active) {
+		comp_hub_d3d11_set_session_demoted(c->hub.split, demoted);
+	}
+	os_mutex_unlock(&c->dp_swap_mutex);
+#else
+	(void)xc;
+	(void)demoted;
+#endif
+}
+
 const struct u_window_visibility *
 comp_gl_compositor_window_visibility(struct xrt_compositor *xc)
 {

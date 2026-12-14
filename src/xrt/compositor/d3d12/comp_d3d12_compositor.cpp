@@ -9980,6 +9980,25 @@ comp_d3d12_compositor_window_visibility(struct xrt_compositor *xc)
 	return xc != nullptr ? d3d12_comp(xc)->visibility : nullptr;
 }
 
+extern "C" void
+comp_d3d12_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	if (xc == nullptr) {
+		return;
+	}
+	auto *c = d3d12_comp(xc);
+	// The reroute's lifetime is guarded by it, as in d3d12_visibility_changed.
+	std::lock_guard<std::mutex> lock(c->mutex);
+	if (c->reroute.active) {
+		comp_hub_d3d11_set_session_demoted(c->reroute.split, demoted);
+	}
+#else
+	(void)xc;
+	(void)demoted;
+#endif
+}
+
 extern "C" bool
 comp_d3d12_compositor_request_display_mode(struct xrt_compositor *xc, bool enable_3d)
 {

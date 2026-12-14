@@ -12009,6 +12009,18 @@ comp_d3d11_compositor_window_visibility(struct xrt_compositor *xc)
 }
 
 extern "C" void
+comp_d3d11_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+	if (xc == nullptr) {
+		return;
+	}
+	auto *c = d3d11_comp(xc);
+	// The hub's lifetime is guarded by it, as in d3d11_visibility_changed.
+	std::lock_guard<std::mutex> dp_lock(c->dp_swap_mutex);
+	comp_hub_d3d11_set_session_demoted(c->hub.split, demoted);
+}
+
+extern "C" void
 comp_d3d11_compositor_set_screens(struct xrt_compositor *xc,
                                   const struct xrt_screen_list *list,
                                   const struct xrt_system_compositor_info *info,
