@@ -33,6 +33,9 @@ dxr_update_run(const struct dxr_update_ops *ops, const char *name, const char *d
 		return DXR_GET_NOT_UPDATED;
 	}
 	const int r = ops->run(ops->ud);
+	// An app can start the service while the installer runs (it takes minutes). Such a service has the old
+	// files, or half of the new ones: it must not be the one that stays, however the installer ended.
+	ops->quiesce(ops->ud);
 	if (r != DXR_GET_OK) {
 		dxr_log("%s: its update did not finish; `list` offers it again\n", name);
 		return r;

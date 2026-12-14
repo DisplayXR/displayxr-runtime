@@ -478,7 +478,10 @@ public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string T
     public VendorFinish? Finish { get; init; }
 
     /// <summary>The list may have changed: re-read it.</summary>
-    public bool Changed => Ok;
+    public bool Changed => Ok || ListChanged;
+
+    /// <summary>Something was installed although this is not a plain success.</summary>
+    public bool ListChanged { get; init; }
 }
 
 /// <summary>The engine's exit codes (dxr-get.md § Exit codes) and what each means to a person.</summary>
@@ -525,6 +528,22 @@ public static class CatalogExit
             "Nothing was changed. Read and accept its licence, then update it again.", code),
         Offline or BadSignature or VerifyFailed or NotFetchable or Incompatible or NeedsAdmin or Usage => Describe(CatalogVerb.Update, code, p.Name),
         _ => new(false, Level.Warn, $"{p.Name} was not updated", $"The install engine stopped with code {code}. Try again.", code),
+    };
+
+    /// <summary>
+    /// A finished update (<paramref name="o"/>) next to what the service says of the converter. The build is
+    /// installed in every case, so none of these offers the update again; only a converter that works is a plain success.
+    /// </summary>
+    public static CatalogOutcome DescribeUpdateCheck(CatalogOutcome o, Feed.ConverterState state, CatalogPrereq p, CatalogItem item) => state switch
+    {
+        Feed.ConverterState.Works => o,
+        Feed.ConverterState.NotInUse => o with { Text = $"{item.Name} is not the converter in use, so it was not tried. {(o.Level == Level.Ok ? "" : o.Text)}".TrimEnd() },
+        Feed.ConverterState.Failed => new(false, Level.Warn, $"{p.Name} was updated, but {item.Name} isn't working",
+            "The new build is installed, and DisplayXR could not start converting with it. Restart your computer, then try converting again.", o.ExitCode) { ListChanged = true },
+        Feed.ConverterState.NoService => new(false, Level.Warn, $"{p.Name} was updated, but DisplayXR isn't running",
+            "The new build is installed, but DisplayXR did not start again in the background. Restart your computer to use it.", o.ExitCode) { ListChanged = true },
+        _ => new(false, Level.Info, $"{p.Name} was updated, but not checked yet",
+            $"The new build is installed. {item.Name} may still be getting ready; if it doesn't convert in a few minutes, restart your computer.", o.ExitCode) { ListChanged = true },
     };
 
     public static CatalogOutcome Describe(CatalogVerb verb, int code, string name)

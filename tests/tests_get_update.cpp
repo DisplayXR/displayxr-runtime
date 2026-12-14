@@ -207,7 +207,7 @@ TEST_CASE("update: marked before the installer runs, unmarked only when the new 
 {
 	Fake f;
 	CHECK(f.go() == DXR_GET_OK);
-	CHECK(f.order == "look mark run unmark ");
+	CHECK(f.order == "look mark run stop unmark ");
 	CHECK(f.mark.empty());
 	CHECK(g_log.find("updated to " + std::string(RC8)) != std::string::npos);
 }
@@ -226,7 +226,7 @@ TEST_CASE("update: a held file stops it before anything changes", "[get][update]
 	Fake g;
 	g.held = 2;
 	CHECK(g.go() == DXR_GET_OK);
-	CHECK(g.order == "look stop look stop look mark run unmark ");
+	CHECK(g.order == "look stop look stop look mark run stop unmark ");
 }
 
 TEST_CASE("update: one that did not finish is never called done, and stays marked", "[get][update]")
@@ -239,6 +239,7 @@ TEST_CASE("update: one that did not finish is never called done, and stays marke
 			f.after = after;
 			CHECK(f.go() == DXR_GET_CHILD);
 			CHECK(f.mark == RC8);
+			CHECK(f.order == "look mark run stop "); // a service started meanwhile does not stay
 		}
 	}
 	SECTION("it reported success, and something else is recorded")

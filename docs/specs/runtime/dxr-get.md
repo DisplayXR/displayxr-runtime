@@ -598,11 +598,23 @@ order (`-leiaN` against anything else of its `A.B.C`) mean **no offer**. Never a
    installer can skip a file it cannot replace and still report success;
 3. the build is written to `HKLM\SOFTWARE\DisplayXR\Catalog\PendingUpdates` (a REG_SZ named after
    the prerequisite). If that fails, the installer is not started (52);
-4. the installer runs. A failure is **30**;
+4. the installer runs (it can take minutes). A failure is **30**. Either way the service and its hosts
+   are stopped once more: an app can have started them meanwhile, on the old files or a mix;
 5. the installed build is read again. Anything but the release that was asked for is **52**;
 6. the mark is removed, and the licence acceptance recorded.
 
-The service is started again in every case if it was running. The mark is why a half-done update is never
+The service is started again at every ending, a failure too, if one was running before or during the
+update. A service that lives through the installer would keep a dead converter (`warming`, then
+`failed reason=load`) until it is restarted, which is why it is stopped and not left alone.
+
+**What 0 does not say.** It says that the new build is on the machine and the service was started, not
+that it converts. `dxr-get` loads no plug-in, so the front end asks the service: the Dashboard reports
+success only after `conv status --json` from the **service** shows a capability of the item `ready`
+(it warms one first with `conv warm <id> <task>`). When it fails, or cannot be asked, it says so.
+The Dashboard also runs no `displayxr-cli` of its own while the update runs: with the service stopped
+those would load the conversion plug-ins themselves and could hold the files.
+
+The mark is why a half-done update is never
 shown as done: while it is there, `list` keeps offering the build with `incomplete: true`, also when
 the installer had already written the new version, and the same command repairs it. It never widens
 the rules above. An ordinary install or replacement of the prerequisite removes it too.

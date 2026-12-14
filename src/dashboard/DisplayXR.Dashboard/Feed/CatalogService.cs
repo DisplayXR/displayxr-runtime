@@ -369,6 +369,20 @@ public sealed class CatalogService
         };
     }
 
+    /// <summary>
+    /// After an update of a prerequisite that ended well: the new build is on the machine, and it is called
+    /// done only once the running service can convert with it. Anything else is returned as it is.
+    /// </summary>
+    public async Task<CatalogOutcome> ConfirmUpdateAsync(CatalogOutcome o, CatalogPrereq? p, CatalogItem item, Action<string> phase,
+                                                         CancellationToken stopWaiting, ConverterCheck? check = null)
+    {
+        if (p is null || !o.Ok || item.PolicyClass != ComponentClass.Conversion) return o;
+        phase("Checking that it works…");
+        var state = await (check ?? new ConverterCheck(_cli)).RunAsync(item.ComponentId, stopWaiting).ConfigureAwait(false);
+        DashboardLog.Info($"catalog: {item.Id} after the update of what it needs: {state}");
+        return CatalogExit.DescribeUpdateCheck(o, state, p, item);
+    }
+
     /// <summary>A person works through the vendor's installer, after a download that can be large.</summary>
     public static readonly TimeSpan VendorTimeout = TimeSpan.FromHours(6);
 

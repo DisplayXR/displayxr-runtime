@@ -138,9 +138,13 @@ public sealed class DashboardContext
         CatalogResult = null;
         Bump();
         CatalogOutcome outcome;
+        // The service is stopped for minutes while a prerequisite is updated, and a displayxr-cli of ours would
+        // then load the conversion plug-ins itself and hold the files that are being replaced.
+        var updates = item.UpdatesOnly(verb);
         try
         {
             DashboardLog.Info($"catalog: {verb} {item.Id}");
+            if (updates is not null) HoldCli(true);
             void Phase(string p) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 if (!ReferenceEquals(CatalogOp, op)) return;
@@ -161,24 +165,34 @@ public sealed class DashboardContext
                     outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token, all));
                 }
             }
+            if (updates is not null && outcome.StillRunning is null)
+            {
+                HoldCli(false);
+                var done = outcome;
+                outcome = await Task.Run(() => Catalog.ConfirmUpdateAsync(done, updates, item, Phase, op.StopWaiting.Token));
+            }
         }
         catch (Exception ex)
         {
             outcome = CatalogExit.StartFailed(ex.Message);
             DashboardLog.Error("catalog operation", ex);
         }
+        if (updates is not null && outcome.StillRunning is null) HoldCli(false); // else when the engine ends (below)
         DashboardLog.Info($"catalog: {verb} {item.Id} -> {(outcome.Ok ? "ok" : "not done")} (exit {outcome.ExitCode?.ToString() ?? "-"}): {outcome.Title}");
         CatalogOp = null;
         CatalogResult = (item.Id, outcome);
         CatalogResultVerb = verb;
         op.StopWaiting.Dispose();
-        if (outcome.StillRunning is { IsCompleted: false } running)
+        // An update's engine that ended in this very moment goes this way too: its end is judged like any other.
+        if (outcome.StillRunning is { } running && (updates is not null || !running.IsCompleted))
         {
             // The wait ended, the engine did not: nothing else may start until it has (it takes no lock).
             var background = new CatalogBackground(item.Id, item.SubjectOf(verb), verb);
             CatalogBackground = background;
             Bump();
-            _ = WatchBackgroundAsync(background, running, item);
+            if (updates is not null) _ = ReleaseCliAfterAsync(running);
+            _ = WatchBackgroundAsync(background, running, item, updates is null ? null : code =>
+                Catalog.ConfirmUpdateAsync(CatalogExit.DescribeFor(verb, code, item), updates, item, _ => { }, _shutdown.Token));
             return;
         }
         Bump();
@@ -289,6 +303,13 @@ public sealed class DashboardContext
     /// <summary>An install, update or uninstall is in flight or still finishing: no other may start.</summary>
     public bool CatalogBusy => CatalogOp is not null || CatalogBackground is not null;
 
+    private async Task ReleaseCliAfterAsync(Task engine)
+    {
+        try { await engine; }
+        catch (Exception ex) { DashboardLog.Warn($"catalog background: {ex.GetType().Name}"); }
+        finally { HoldCli(false); } // however it ended
+    }
+
     private async Task WatchBackgroundAsync(CatalogBackground background, Task<int> running, CatalogItem item,
                                             Func<int, Task<CatalogOutcome>>? judge = null)
     {
@@ -297,7 +318,6 @@ public sealed class DashboardContext
         {
             int code = await running;
             outcome = judge is not null ? await judge(code)
-                : item.UpdatesOnly(background.Verb) is not null ? CatalogExit.DescribeFor(background.Verb, code, item)
                 : CatalogExit.Describe(background.Verb, code, background.Name);
         }
         catch (Exception ex)

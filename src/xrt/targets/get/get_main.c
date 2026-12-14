@@ -747,6 +747,7 @@ struct update_run
 {
 	const struct dxr_step *s;
 	const dxr_pchar *path;
+	bool *was_running; //!< set when a service was found, at any time during the update
 };
 
 static bool
@@ -759,8 +760,10 @@ upd_in_use(void *ud, const char *dir, char *which, size_t cap)
 static void
 upd_quiesce(void *ud)
 {
-	(void)ud;
-	(void)dxr_os_quiesce_service();
+	const struct update_run *u = (const struct update_run *)ud;
+	if (dxr_os_quiesce_service()) {
+		*u->was_running = true;
+	}
 }
 
 static bool
@@ -793,13 +796,13 @@ upd_sleep(void *ud, unsigned ms)
 }
 
 static int
-run_update(const struct dxr_plan *p, const struct dxr_step *s, const dxr_pchar *path)
+run_update(const struct dxr_plan *p, const struct dxr_step *s, const dxr_pchar *path, bool *was_running)
 {
 	if (s->prereq < 0 || s->prereq >= p->n_prereqs) {
 		dxr_log("%s: nothing to check its update against; not updated\n", s->label);
 		return DXR_GET_NOT_UPDATED;
 	}
-	struct update_run u = {s, path};
+	struct update_run u = {s, path, was_running};
 	const struct dxr_update_ops ops = {&u, upd_in_use, upd_quiesce, upd_mark, upd_run, upd_installed, upd_sleep};
 	const struct dxr_external_offer *o = &p->prereqs[s->prereq].offer;
 	return dxr_update_run(&ops, s->label, o->dir, o->build);
@@ -909,7 +912,7 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		if (!dxr_step_needs_work(s)) {
 			continue;
 		}
-		r = s->update ? run_update(p, s, paths[i])
+		r = s->update ? run_update(p, s, paths[i], &was_running)
 		              : dxr_os_run_installer(s->label, paths[i], s->asset, s->rebuild);
 		if (r == DXR_GET_OK && s->kind == DXR_STEP_EXTERNAL && !s->update) {
 			(void)dxr_os_update_mark(s->label, NULL); // installed anew: no update of it is pending

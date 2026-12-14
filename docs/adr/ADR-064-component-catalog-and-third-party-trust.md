@@ -329,6 +329,10 @@ a present public build stayed as it was for good, because nothing but `replace` 
   with Amendment 1, and `KeepExistingPrerequisites` switches the offer off.
 - **Success is what the machine records afterwards**, not the installer's exit code. An update that
   was started and not verified stays marked, is said to the user, and is offered again.
+- **The service does not live through it.** On a real machine the vendor's installer, run over a live
+  install, left the running service with a converter that failed every frame until a restart. The
+  service is stopped before and after the installer and started at every ending, and the Dashboard
+  reports success only once the running service has the converter ready.
 - **A rule of its own rather than a wider `replace`.** A wider `replace` would have run unattended on
   every client that already knows it. Older clients ignore `update`.
 

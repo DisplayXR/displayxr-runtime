@@ -72,7 +72,8 @@ struct dxr_update_ops
 	void *ud;
 	//! Is a program or library in the prerequisite's directory held open? @p which names one.
 	bool (*in_use)(void *ud, const char *dir, char *which, size_t cap);
-	//! Stop the service first, then the hosts it starts (they respawn the other way round).
+	//! Stop the service first, then the hosts it starts (they respawn the other way round). The caller
+	//! starts the service again, at every ending, when this ever found one.
 	void (*quiesce)(void *ud);
 	//! Remember @p build as started; NULL forgets it. false when that could not be written.
 	bool (*mark)(void *ud, const char *name, const char *build);
@@ -95,6 +96,9 @@ struct dxr_update_ops
  * there on the mark is set, and only an update that is verified takes it away:
  * a failed installer, a killed process or a power cut all leave it, and `list`
  * then says the update did not finish and offers it again.
+ *
+ * Whatever was started while the installer ran is stopped after it, so the
+ * service the caller then starts loads the new files and not a mix.
  *
  * DXR_GET_OK only when the installer reported success and the machine then
  * records @p build's release. Otherwise the installer's code, or
