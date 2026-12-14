@@ -2456,6 +2456,24 @@ class StartGate(unittest.TestCase):
         self.assertEqual(e.kind, "no3d")
         self.assertIn("tracker", e.reason)
 
+    def test_a_tracker_check_that_could_not_look_is_not_a_camera_down(self):
+        # review on #2988: check_tracker's ok None ("not checked": no tracker log found) is no
+        # evidence, so a 2D weave is still recorded and failed, not stopped as could-not-run
+        import preflight
+        from unittest import mock
+        here = (0.0, 0.0, 450.0)
+        for ok, down in ((None, False), (True, False), (False, True)):
+            res = {"name": "SR tracker camera", "ok": ok, "detail": "no SR Eye Tracker log found - not checked"}
+            with mock.patch.object(preflight, "check_tracker", return_value=res):
+                self.assertEqual(preflight._tracker_problem() is not None, down, ok)
+                g = preflight.StartGate(450.0)
+                if down:
+                    self.assertEqual(self._stops(g, [(20, "flat", here, 0, None)]).kind, "no3d")
+                else:
+                    t = self._feed(g, [(20, "flat", here, 0, None)])
+                    self.assertAlmostEqual(t, preflight.StartGate.NO_3D_S, delta=0.15)
+                    self.assertIn("2D", g.reason)
+
     def test_swapped_eyes_in_place_are_recorded_not_timed_out(self):
         # review on #2988: a swapped weave must reach the sweep, which fails it (exit 1)
         import preflight
