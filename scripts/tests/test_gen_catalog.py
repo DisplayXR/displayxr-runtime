@@ -744,7 +744,7 @@ class Schema2OnlyComponents(unittest.TestCase):
         self.assertEqual((win["version"], win["size"]), ("6.2.0", 629594088))
         self.assertEqual(win["sha256"], "e219438dc5031af3dc75e115f277c4e6e33475bad21fee1e90a278e77f5fadf1")
         self.assertIn("online", req["vendor_setup"]["after"])
-        self.assertIn("Desktop", req["vendor_setup"]["after"])
+        self.assertEqual(req["vendor_setup"]["after"], "Connect the camera once while this PC is online.")
         self.assertEqual(gen_catalog.validate_v2(self.v2), [])
         # It is the only one.
         others = [r for i in self.v2["items"] for r in i.get("requires", []) if "vendor_setup" in r]

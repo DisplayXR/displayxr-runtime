@@ -2064,6 +2064,51 @@ plan_named(Cat &cat, Machine &m, const char *x, std::vector<std::string> accept,
 	return p;
 }
 
+TEST_CASE("install <id> --again: the named item's own installer once more, and nothing else", "[get]")
+{
+	Cat cat(lc_with_terms(TERMS_URL).c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.71.1";
+	const std::string ver = "HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version";
+	m.sz[ver] = "0.2.0"; // current
+	const std::string accept_v1 = std::string(TERMS_NAME) + "=" + SHA_TERMS_V1;
+	static dxr_acceptance acc;
+	REQUIRE(dxr_acceptance_parse(accept_v1.c_str(), &acc));
+	dxr_plan_opts opts = {};
+	opts.no_runtime = true;
+	opts.accepted = &acc;
+	opts.n_accepted = 1;
+	auto plan = [&](bool again, enum dxr_plan_mode mode = DXR_PLAN_INSTALL) -> const dxr_plan & {
+		opts.again = again;
+		dxr_plan &p = fresh_plan();
+		dxr_env e = m.env();
+		dxr_make_plan(&cat.c, &e, "leia-conversion", nullptr, mode, &opts, &p);
+		return p;
+	};
+	CHECK(dxr_install_judge(&plan(false), true) == DXR_INSTALL_NOTHING);
+
+	const dxr_plan &p = plan(true);
+	const dxr_step *own = step(p, "leia-conversion", DXR_STEP_ITEM);
+	REQUIRE(own != nullptr);
+	CHECK(own->rebuild);
+	CHECK(dxr_step_needs_work(own));
+	CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+	CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PROCEED);
+	for (int i = 0; i < p.n; i++) {
+		if (p.steps[i].kind == DXR_STEP_ITEM && &p.steps[i] != own) {
+			CHECK_FALSE(dxr_step_needs_work(&p.steps[i])); // not the runtime, not what it requires
+		}
+	}
+	// Only `install <id>`: an installer's own `ensure-for` never reinstalls.
+	const dxr_step *ensured = step(plan(true, DXR_PLAN_ENSURE), "leia-conversion", DXR_STEP_ITEM);
+	CHECK((ensured == nullptr || !dxr_step_needs_work(ensured)));
+
+	// Newer than the catalog: never a downgrade, and said, not passed off as done.
+	m.sz[ver] = "9.0.0";
+	CHECK(dxr_install_judge(&plan(true), true) == DXR_INSTALL_NOT_FETCHABLE);
+}
+
 TEST_CASE("licence acceptance: install <id> of a CURRENT item installs its missing prerequisite (accept later)",
           "[get][terms]")
 {

@@ -711,6 +711,41 @@ TEST_CASE("vendor setup (Windows): one at a time, and what a killed run left is 
 	CHECK(w.left() == 0);
 }
 
+TEST_CASE("vendor setup (Windows): what was still held is removed later, what is in use stays", "[get][vendor][win]")
+{
+	const fs::path base = fs::temp_directory_path() / ("dxr-sweep-" + std::to_string(GetCurrentProcessId()));
+	fs::create_directories(base / "run-done");
+	fs::create_directories(base / "run-held");
+	fs::create_directories(base / "other");
+	std::ofstream(base / "run-done" / "a.exe") << "x";
+	std::ofstream(base / "run-held" / "b.exe") << "x";
+	std::ofstream(base / "other" / "c.exe") << "x";
+	std::ofstream(base / "kept.part") << "x"; // a download to go on with
+	HANDLE held = CreateFileW((base / "run-held" / "b.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+	                          OPEN_EXISTING, 0, nullptr);
+	REQUIRE(held != INVALID_HANDLE_VALUE);
+	dxr_vendor_sweep_win(base.c_str());
+	CHECK_FALSE(fs::exists(base / "run-done"));
+	CHECK(fs::exists(base / "run-held" / "b.exe"));
+	CHECK(fs::exists(base / "other" / "c.exe"));
+	CHECK(fs::exists(base / "kept.part"));
+
+	// A run in progress holds the lock: nothing is touched.
+	CloseHandle(held);
+	std::thread([&] { // a mutex is the thread's own
+		HANDLE m = CreateMutexW(nullptr, TRUE, L"Local\\DisplayXR-vendor-setup-ultraleap-tracking");
+		std::thread([&] { dxr_vendor_sweep_win(base.c_str()); }).join();
+		CHECK(fs::exists(base / "run-held" / "b.exe"));
+		ReleaseMutex(m);
+		CloseHandle(m);
+	})
+	    .join();
+	dxr_vendor_sweep_win(base.c_str());
+	CHECK_FALSE(fs::exists(base / "run-held"));
+	std::error_code ec;
+	fs::remove_all(base, ec);
+}
+
 TEST_CASE("vendor setup (Windows): a service is absent only when Windows says so", "[get][vendor][win]")
 {
 	CHECK_FALSE(dxr_service_absent("EventLog")); // on every Windows

@@ -1982,6 +1982,7 @@ struct build
 	struct dxr_plan *p;
 	bool no_runtime;
 	bool prereqs_of_current;
+	bool again;
 	const struct dxr_acceptance *accepted;
 	int n_accepted;
 	const cJSON *runtime;
@@ -2112,9 +2113,12 @@ append_reason(struct dxr_step *s, const char *text)
 	(void)snprintf(s->reason + l, sizeof(s->reason) - l, "%s%s", l ? "; " : "", text);
 }
 
-//! State of one item against a floor. @p want_latest: also act when the catalog has a newer version.
+/*!
+ * State of one item against a floor. @p want_latest: also act when the catalog has a newer version.
+ * @p again: also act when it is current (dxr_plan_opts::again).
+ */
 static void
-plan_step(struct build *b, const cJSON *item, const char *floor, bool want_latest, struct dxr_step *s)
+plan_step(struct build *b, const cJSON *item, const char *floor, bool want_latest, bool again, struct dxr_step *s)
 {
 	memset(s, 0, sizeof(*s));
 	s->kind = DXR_STEP_ITEM;
@@ -2143,16 +2147,17 @@ plan_step(struct build *b, const cJSON *item, const char *floor, bool want_lates
 		s->hash_match = strcmp(rc.sha256, sha) == 0 ? 1 : 0;
 	}
 	s->current = have && target != NULL && dxr_vercmp(s->installed, target) == 0;
-	s->rebuild = want_latest && s->current && s->hash_match == 0;
+	s->rebuild = s->current && ((want_latest && s->hash_match == 0) || again);
 
 	if (!have) {
 		s->state = DXR_ST_MISSING;
 	} else if (floor != NULL && dxr_vercmp(s->installed, floor) < 0) {
 		s->state = DXR_ST_TOO_OLD;
-	} else if (want_latest && target != NULL && (dxr_vercmp(s->installed, target) < 0 || s->rebuild)) {
+	} else if (again || (want_latest && target != NULL && (dxr_vercmp(s->installed, target) < 0 || s->rebuild))) {
 		s->state = DXR_ST_TOO_OLD;
 		if (s->rebuild) {
-			append_reason(s, "same version, different build than the one installed");
+			append_reason(s, again ? "the same version, installed again"
+			                       : "same version, different build than the one installed");
 		}
 	} else {
 		s->state = DXR_ST_OK;
@@ -2543,6 +2548,7 @@ build_plan(const struct dxr_catalog *c,
 	b->accepted = opts != NULL ? opts->accepted : NULL;
 	b->n_accepted = opts != NULL ? opts->n_accepted : 0;
 	b->prereqs_of_current = opts != NULL && opts->prereqs_of_current && mode == DXR_PLAN_INSTALL;
+	b->again = opts != NULL && opts->again && mode == DXR_PLAN_INSTALL;
 	b->runtime = dxr_runtime_item(c);
 	const cJSON *x = n_targets == 1 ? targets[0] : NULL;
 	char buf[640], note[160];
@@ -2586,7 +2592,7 @@ build_plan(const struct dxr_catalog *c,
 	if (!x_is_runtime && (mode == DXR_PLAN_ENSURE || b->rt_floor != NULL)) {
 		struct dxr_step s;
 		if (b->runtime != NULL) {
-			plan_step(b, b->runtime, b->rt_floor, false, &s);
+			plan_step(b, b->runtime, b->rt_floor, false, false, &s);
 		} else {
 			// No runtime item in the catalog: it can still be present.
 			memset(&s, 0, sizeof(s));
@@ -2648,7 +2654,8 @@ build_plan(const struct dxr_catalog *c,
 		// plug-in ABI-stale, and the catalog's pins are a matched set.
 		// Otherwise it is installed only when absent.
 		const bool is_runtime = nd->item == b->runtime;
-		plan_step(b, nd->item, nd->floor, nd->want_latest || (!nd->needed && rt_moves), &s);
+		plan_step(b, nd->item, nd->floor, nd->want_latest || (!nd->needed && rt_moves),
+		          b->again && nd->is_target && !is_runtime, &s);
 		s.needed = nd->needed;
 		s.is_target = nd->is_target;
 		if (nd->why[0] != '\0') {
@@ -3039,7 +3046,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 	static struct dxr_plan plan;
 	// As `install <id>` plans it: a current item's MISSING prerequisite is installed too
 	// (prereqs_of_current), so its row says so (action "install") and a front end can offer it.
-	const struct dxr_plan_opts opts = {fixed_runtime, NULL, 0, true};
+	const struct dxr_plan_opts opts = {.no_runtime = fixed_runtime, .prereqs_of_current = true};
 	cJSON *arr = cJSON_CreateArray();
 	const cJSON *it;
 	cJSON_ArrayForEach(it, c->items)

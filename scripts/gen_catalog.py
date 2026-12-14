@@ -1505,8 +1505,7 @@ V2_ITEMS = {
                 # "Ultraleap Limited", and change all four values.
                 "vendor_setup": {
                     "id": "ultraleap-tracking",
-                    "after": "Then connect the camera once while this PC is online, and choose Desktop "
-                             "mode in Ultraleap's Control Panel.",
+                    "after": "Connect the camera once while this PC is online.",
                     "windows-x64": {
                         "version": "6.2.0",
                         "url": "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/"

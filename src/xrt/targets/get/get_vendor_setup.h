@@ -71,6 +71,10 @@ dxr_vendor_rule_for(const char *item_id, const char *prereq_name);
 const struct dxr_vendor_rule *
 dxr_vendor_rule_find(const char *id);
 
+//! The rules in order; NULL past the last.
+const struct dxr_vendor_rule *
+dxr_vendor_rule_at(int i);
+
 /*!
  * Read and check the `vendor_setup` of the external requirement @p req of
  * catalog item @p item_id, for platform @p platform. false with @p why when

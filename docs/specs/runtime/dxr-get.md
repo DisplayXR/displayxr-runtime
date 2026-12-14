@@ -56,6 +56,7 @@ Options for callers that are themselves installers:
 
 | Option | Verbs | Meaning |
 |---|---|---|
+| `--again` | `install`, one item | run the item's installer again although it is current: the same verified package over itself, elevated like any install. Never a downgrade (40), never the runtime, nothing but the named item |
 | `--no-runtime` | `plan`, `ensure-for`, `install`, `list` | never install or upgrade the runtime itself. § The runtime installer |
 | `--assume-runtime X.Y.Z` | `list`, `plan` (accepted by `ensure-for` and `install` too) | answer as if runtime `X.Y.Z` were installed, whatever the machine has |
 | `--assume-abi <class>=<major>` | with `--assume-runtime` | the assumed runtime implements that major of that class ABI. Repeatable |
@@ -505,6 +506,18 @@ In order; any failure stops there:
 
 A front end starts it as the signed-in user, outside any job that kills its children, shows whose
 software it is and its size, and keeps `info_url` on screen. It shows no licence box of its own.
+While it runs, the front end ends its own `displayxr-cli` processes and starts none: each loads the
+hands plug-in, and so `LeapC.dll`, which the vendor's installer then cannot replace.
+
+**The last step, for an item that was installed first.** The hands installer turns off Ultraleap's
+OpenXR layer (it swaps the hands of a camera on the desk), but only when that layer is registered
+already. So after a success the front end runs `install ultraleap --again`, with its own permission
+prompt. Declined or failed: the vendor's software counts as installed, the message says what may be
+wrong, and the step can be run again. An item installed afterwards needs no such step.
+
+A vendor installer that some process still held when its run ended stays in `VendorSetup\run-*`. The
+next `list` (the Dashboard runs one at every start) or `vendor-setup` by a process that is not
+elevated removes it, except while a `vendor-setup` is at work.
 
 ### Replacing an existing prerequisite
 

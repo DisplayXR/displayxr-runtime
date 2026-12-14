@@ -123,7 +123,7 @@ op_present(void *user)
 
 //! Remove what a run that was killed left behind. One still in use stays: its file is held.
 static void
-sweep_old_runs(void)
+sweep_old_runs(int tries)
 {
 	wchar_t pattern[MAX_PATH];
 	if (!path_join(pattern, g.base, L"run-*")) {
@@ -146,12 +146,12 @@ sweep_old_runs(void)
 		if (hf != INVALID_HANDLE_VALUE) {
 			do {
 				if (path_join(file, dir, f.cFileName)) {
-					remove_file(file, 5);
+					remove_file(file, tries);
 				}
 			} while (FindNextFileW(hf, &f));
 			FindClose(hf);
 		}
-		remove_dir(dir, 5);
+		remove_dir(dir, tries);
 	} while (FindNextFileW(h, &fd));
 	FindClose(h);
 }
@@ -179,26 +179,35 @@ op_begin(void *user, const struct dxr_vendor_setup *s)
 	return true;
 }
 
+//! Where downloads and runs live: g.base.
+static bool
+find_base(void)
+{
+	if (g.hooks.base_dir != NULL) {
+		(void)_snwprintf(g.base, MAX_PATH, L"%ls", g.hooks.base_dir);
+		g.base[MAX_PATH - 1] = L'\0';
+		return true;
+	}
+	wchar_t *local = NULL;
+	const bool ok = SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local)) &&
+	                path_join(g.base, local, L"DisplayXR\\VendorSetup");
+	CoTaskMemFree(local);
+	if (!ok) {
+		g.base[0] = L'\0';
+	}
+	return ok;
+}
+
 static int
 op_download(void *user, const struct dxr_vendor_setup *s)
 {
 	(void)user;
-	if (g.hooks.base_dir != NULL) {
-		(void)_snwprintf(g.base, MAX_PATH, L"%ls", g.hooks.base_dir);
-		g.base[MAX_PATH - 1] = L'\0';
-	} else {
-		wchar_t *local = NULL;
-		const bool ok = SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &local)) &&
-		                path_join(g.base, local, L"DisplayXR\\VendorSetup");
-		CoTaskMemFree(local);
-		if (!ok) {
-			g.base[0] = L'\0';
-			dxr_log("%s: no folder to download to\n", s->rule->id);
-			return DXR_GET_DOWNLOAD;
-		}
+	if (!find_base()) {
+		dxr_log("%s: no folder to download to\n", s->rule->id);
+		return DXR_GET_DOWNLOAD;
 	}
 	(void)SHCreateDirectoryExW(NULL, g.base, NULL);
-	sweep_old_runs();
+	sweep_old_runs(5);
 	wchar_t leaf[80];
 	(void)_snwprintf(leaf, 80, L"%hs.part", s->sha256);
 	leaf[79] = L'\0';
@@ -383,4 +392,35 @@ dxr_os_vendor_setup(const struct dxr_vendor_setup *s, bool (*present)(void *user
 	struct dxr_vendor_ops ops;
 	dxr_vendor_ops_win(&hooks, &ops);
 	return dxr_vendor_setup_run(s, &ops);
+}
+
+void
+dxr_vendor_sweep_win(const wchar_t *base_dir)
+{
+	const struct dxr_vendor_hooks hooks = {.base_dir = base_dir};
+	struct dxr_vendor_ops ops;
+	dxr_vendor_ops_win(&hooks, &ops);
+	// Holding each setup's own lock: a run in progress keeps its folder.
+	for (int i = 0;; i++) {
+		const struct dxr_vendor_rule *rule = dxr_vendor_rule_at(i);
+		if (rule == NULL) {
+			break;
+		}
+		const struct dxr_vendor_setup s = {.rule = rule};
+		if (!ops.begin(ops.user, &s)) {
+			return;
+		}
+		if (find_base()) {
+			sweep_old_runs(1);
+		}
+		ops.end(ops.user, true);
+	}
+}
+
+void
+dxr_os_vendor_sweep(void)
+{
+	if (!dxr_os_is_admin()) { // the folder is the user's: an elevated process deletes nothing in it
+		dxr_vendor_sweep_win(NULL);
+	}
 }

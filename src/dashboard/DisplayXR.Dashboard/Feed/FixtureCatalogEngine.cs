@@ -98,7 +98,7 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
                 int forced = it["fixture_exit"]?.GetValue<int>() ?? 0;
                 if (forced is CatalogExit.Offline or CatalogExit.BadSignature or CatalogExit.Incompatible) return Task.FromResult(Exit(forced));
                 if (it["compatible"]?.GetValue<bool>() == false) return Task.FromResult(Exit(CatalogExit.Incompatible));
-                if (it["state"]?.GetValue<string>() is "current" or "newer") return Task.FromResult(Exit(0));
+                if (!a.Contains("--again") && it["state"]?.GetValue<string>() is "current" or "newer") return Task.FromResult(Exit(0));
                 // The engine's order: acceptance (44) is judged before elevation (50).
                 if (Unaccepted(it, a) is { Count: > 0 } need)
                     return Task.FromResult(Exit(CatalogExit.NeedsAcceptance, new JsonObject { ["for"] = id, ["prerequisites"] = need }.ToJsonString(),

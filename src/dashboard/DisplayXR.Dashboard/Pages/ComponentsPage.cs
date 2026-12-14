@@ -42,6 +42,8 @@ public sealed class ComponentsPage : Page
     private readonly HashSet<string> _open = new();
     private string? _keyFor;         // the item whose key box is open
     private TextBlock? _elapsed;
+    private TextBlock? _opPhase;
+    private ProgressBar? _opBar;
     private DispatcherTimer? _tick;
     private CatalogOutcome? _resultSeen;
 
@@ -104,6 +106,7 @@ public sealed class ComponentsPage : Page
         Launch.UpdateInPlace();
         if (_elapsed is not null && Ctx.CatalogOp is { } op)
             _elapsed.Text = CatalogText.Elapsed(DateTime.Now - op.Started);
+        ShowDownload();
         // A build's progress moves without a rebuild (a rebuild would scroll the licence text back up).
         if (Ctx.BuildNow is { } bp && _buildText is not null && _buildBar is not null)
         {
@@ -111,6 +114,18 @@ public sealed class ComponentsPage : Page
             _buildBar.IsIndeterminate = bp.Fraction is null;
             if (bp.Fraction is { } f) _buildBar.Value = f * 100;
         }
+    }
+
+    /// <summary>A vendor's download, on the bar and in the line under it: how far, then that its installer is open.</summary>
+    private void ShowDownload()
+    {
+        if (_opBar is null || _opPhase is null || Ctx.CatalogOp is not { Download: { } download } op) return;
+        if (Ctx.CatalogRead?.List?.Find(op.ItemId)?.Prerequisites.FirstOrDefault(p => p.VendorSetup is not null)?.VendorSetup is not { } v) return;
+        var now = download.Look();
+        _opBar.IsIndeterminate = now.Opened || now.Done is null;
+        _opBar.Value = now.Done is { } done ? 100.0 * done / v.Size : 0;
+        op.Phase = now.Opened ? v.OpenPhase : v.Downloading(now.Done);
+        _opPhase.Text = op.Phase;
     }
 
     private IReadOnlyList<ComponentSection> Sections() =>
@@ -260,6 +275,8 @@ public sealed class ComponentsPage : Page
         _driverKeys.Clear();
         Launch.BeginBuild();
         _elapsed = null;
+        _opPhase = null;
+        _opBar = null;
         var page = U.VStack(18);
         if (Ctx.Info is null)
             page.Children.Add(U.Notice(Ctx.InfoError is null ? Level.Info : Level.Warn,
@@ -1314,12 +1331,14 @@ public sealed class ComponentsPage : Page
             _elapsed.VerticalAlignment = VerticalAlignment.Center;
             var title = U.Text(op.Title, "value");
             title.FontWeight = FontWeight.SemiBold;
-            var bar = new ProgressBar { IsIndeterminate = true, Height = 4 };
+            var bar = _opBar = new ProgressBar { IsIndeterminate = true, Minimum = 0, Maximum = 100, Height = 4 };
+            _opPhase = U.Wrapped(op.Phase, "soft");
+            ShowDownload();
             AutomationProperties.SetName(bar, op.Title);
             var stop = U.Button("Stop waiting", Ctx.StopWaitingForCatalog, "quiet", "sm");
             ToolTip.SetTip(stop, "Stops the Dashboard waiting, not the work: once it has started it finishes on its own, even if the Dashboard is closed, so nothing is left half done. Other installs wait until it is.");
             AutomationProperties.SetName(stop, $"Stop waiting for {i.Name}");
-            var col = U.VStack(8, U.Flow(10, 2, title, _elapsed), bar, U.Wrapped(op.Phase, "soft"), stop);
+            var col = U.VStack(8, U.Flow(10, 2, title, _elapsed), bar, _opPhase, stop);
             var box = new Border { Child = col };
             box.Classes.Add("field");
             AutomationProperties.SetLiveSetting(box, AutomationLiveSetting.Polite);
@@ -1346,6 +1365,14 @@ public sealed class ComponentsPage : Page
                 return done;
             }
             var ok = U.Button("OK", Ctx.DismissCatalogResult, "quiet", "sm");
+            if (o.Finish is { } finish)
+            {
+                var again = U.Button(finish.ButtonText, () => _ = Ctx.FinishVendorSetupAsync(finish), "primary", "sm");
+                again.IsEnabled = !Busy;
+                var left = U.Notice(o.Level, o.Title, o.Text, again, ok);
+                AutomationProperties.SetLiveSetting(left, AutomationLiveSetting.Polite);
+                return left;
+            }
             var n = o.Link is { } link ? U.Notice(o.Level, o.Title, o.Text, LinkButton(link.Text, link.Url.AbsoluteUri, "outline", "sm"), ok)
                 : U.Notice(o.Level, o.Title, o.Text, ok);
             AutomationProperties.SetLiveSetting(n, AutomationLiveSetting.Polite);

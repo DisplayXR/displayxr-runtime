@@ -412,6 +412,9 @@ public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string T
     /// <summary>A page that helps when this did not work: a button beside the message.</summary>
     public OutcomeLink? Link { get; init; }
 
+    /// <summary>A vendor's software is installed and this last step is not done: a button beside the message.</summary>
+    public VendorFinish? Finish { get; init; }
+
     /// <summary>The list may have changed: re-read it.</summary>
     public bool Changed => Ok;
 }
@@ -691,6 +694,8 @@ public sealed class CatalogOperation
     public CatalogVerb Verb { get; }
     public DateTime Started { get; }
     public string Phase { get; set; } = "Starting…";
+    /// <summary>Set while a vendor's installer is downloaded and open: where the progress bar reads from.</summary>
+    public DisplayXR.Dashboard.Feed.VendorDownload? Download { get; set; }
     public System.Threading.CancellationTokenSource StopWaiting { get; } = new();
 
     public string Title => Verb switch

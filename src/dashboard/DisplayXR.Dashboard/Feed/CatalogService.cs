@@ -36,6 +36,9 @@ public static class CatalogCommands
     /// <summary>Install and Update are the same verb: <c>install</c> brings an item to the catalog's version.</summary>
     public static CliArgs Install(string id) => new("install", Checked(id), "--yes", "--json", "--no-runtime");
 
+    /// <summary>The item's own installer once more although it is current: the same verified package over itself.</summary>
+    public static CliArgs InstallAgain(string id) => new("install", Checked(id), "--again", "--yes", "--json", "--no-runtime");
+
     /// <summary>
     /// <c>install</c> with the licences the user accepted in the dialog: one
     /// <c>--accept-license &lt;name&gt;=&lt;sha256&gt;</c> each (the exact text, by its hash), then the
@@ -308,12 +311,12 @@ public sealed class CatalogService
     /// same exit codes, and "Stop waiting" or closing the window leaves it running.</para>
     /// </summary>
     public async Task<CatalogOutcome> RunAsync(CatalogVerb verb, CatalogItem item, Action<string> phase, CancellationToken stopWaiting,
-                                               IReadOnlyList<TermsAcceptance>? accepted = null)
+                                               IReadOnlyList<TermsAcceptance>? accepted = null, bool again = false)
     {
         if (_engine.Availability != EngineAvailability.Ready)
             return CatalogExit.StartFailed("The install engine is not available on this system.");
         CliArgs args;
-        try { args = CatalogCommands.For(verb, item.Id, accepted); }
+        try { args = again ? CatalogCommands.InstallAgain(item.Id) : CatalogCommands.For(verb, item.Id, accepted); }
         catch (ArgumentException) { return CatalogExit.StartFailed("That item has an id the install engine would not accept."); }
 
         if (!_engine.AlreadyElevated)
@@ -330,6 +333,8 @@ public sealed class CatalogService
             // Exit 44: a prerequisite's licence must be accepted first. Judged before elevation, so no prompt was shown.
             if (first.ExitCode == CatalogExit.NeedsAcceptance)
                 return CatalogExit.DescribeFor(verb, first.ExitCode, item) with { AcceptanceNeeded = AcceptanceFromPlan(first.Json, item) };
+            // "Again" always has work to do, and work needs elevation: a 0 here means that nothing ran.
+            if (again && first.ExitCode == CatalogExit.Ok) return CatalogExit.StartFailed("The install engine found nothing to do.");
             if (first.ExitCode != CatalogExit.NeedsAdmin) return CatalogExit.DescribeFor(verb, first.ExitCode, item);
         }
 
@@ -358,7 +363,8 @@ public sealed class CatalogService
     /// <summary>
     /// Download, check and open the vendor's own installer of <paramref name="p"/>, as this user. The
     /// end is judged by looking again (the engine does, and so does the list read here), never by an
-    /// exit code alone.
+    /// exit code alone. When the item is installed already, its own installer then runs once more: what it
+    /// sets up next to the vendor's software only takes once that software is there.
     /// </summary>
     public async Task<CatalogOutcome> RunVendorSetupAsync(CatalogItem item, CatalogPrereq p, Action<string> phase, CancellationToken stopWaiting)
     {
@@ -367,21 +373,45 @@ public sealed class CatalogService
         if (_engine.AlreadyElevated) return VendorSetupText.Describe(VendorSetupText.MustNotElevate, p, v, null);
         phase(v.Phase);
         var r = await _engine.RunDetachedAsync(CatalogCommands.VendorSetup(v.Id), VendorTimeout, stopWaiting).ConfigureAwait(false);
+        if (r.End == ElevatedEnd.Exited)
+        {
+            var o = await JudgeVendorSetupAsync(r.ExitCode, item, p, v).ConfigureAwait(false);
+            return o.Finish is { } f && !stopWaiting.IsCancellationRequested
+                ? await FinishVendorSetupAsync(f, phase, stopWaiting).ConfigureAwait(false) : o;
+        }
         return r.End switch
         {
-            ElevatedEnd.Exited => await JudgeVendorSetupAsync(r.ExitCode, item, p, v).ConfigureAwait(false),
             ElevatedEnd.TimedOut or ElevatedEnd.StoppedWaiting => VendorSetupText.StoppedWaiting(v) with { StillRunning = r.StillRunning },
             _ => VendorSetupText.NotStarted(p, v),
         };
     }
 
-    /// <summary>What the exit code means, next to what the machine looks like now.</summary>
+    /// <summary>The item's own installer once more, through the ordinary verified and elevated install.</summary>
+    public async Task<CatalogOutcome> FinishVendorSetupAsync(VendorFinish f, Action<string> phase, CancellationToken stopWaiting)
+    {
+        CatalogOutcome o;
+        try { o = await RunAsync(CatalogVerb.Install, f.Item, t => phase($"{f.Phase} {t}"), stopWaiting, again: true).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            DashboardLog.Error("vendor-setup, last step", ex);
+            return VendorSetupText.Finished(f, null); // the vendor's software is there all the same
+        }
+        return o.StillRunning is null ? VendorSetupText.Finished(f, o.ExitCode) : o with { Finish = f };
+    }
+
+    /// <summary>
+    /// What the exit code means, next to what the machine looks like now. A success with the item
+    /// installed has its last step (<see cref="CatalogOutcome.Finish"/>) still to do, and says so.
+    /// </summary>
     public async Task<CatalogOutcome> JudgeVendorSetupAsync(int exitCode, CatalogItem item, CatalogPrereq p, VendorSetup v)
     {
         var now = await ListAsync().ConfigureAwait(false);
-        bool? present = now.Status != CatalogStatus.Ready ? null
-            : now.List?.Find(item.Id)?.Prerequisites.FirstOrDefault(q => q.Name == p.Name)?.Met;
-        return VendorSetupText.Describe(exitCode, p, v, present);
+        var row = now.Status == CatalogStatus.Ready ? now.List?.Find(item.Id) : null;
+        bool? present = row?.Prerequisites.FirstOrDefault(q => q.Name == p.Name)?.Met;
+        var o = VendorSetupText.Describe(exitCode, p, v, present);
+        if (!o.Ok) return o;
+        return (row ?? item).IsInstalled ? VendorSetupText.Finished(new VendorFinish(row ?? item, p, v), null)
+            : o with { Text = $"Now install {item.Name}. {o.Text}".TrimEnd() };
     }
 
     /// <summary>

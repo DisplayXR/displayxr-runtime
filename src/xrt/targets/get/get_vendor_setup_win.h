@@ -34,6 +34,10 @@ struct dxr_vendor_hooks
 void
 dxr_vendor_ops_win(const struct dxr_vendor_hooks *hooks, struct dxr_vendor_ops *out);
 
+//! dxr_os_vendor_sweep() in @p base_dir (NULL: the real folder), for any process.
+void
+dxr_vendor_sweep_win(const wchar_t *base_dir);
+
 #ifdef __cplusplus
 }
 #endif

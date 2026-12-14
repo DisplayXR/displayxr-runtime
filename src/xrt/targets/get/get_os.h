@@ -274,6 +274,14 @@ dxr_os_terms_record(
 int
 dxr_os_vendor_setup(const struct dxr_vendor_setup *s, bool (*present)(void *user), void *user);
 
+/*!
+ * Remove the vendor installers that earlier runs could not (still held when the
+ * run ended). Quick, says nothing, leaves alone one that is in use or belongs to
+ * a run in progress. Not from an elevated process. Windows; elsewhere nothing.
+ */
+void
+dxr_os_vendor_sweep(void);
+
 /*
  * The service, around an installer that replaces something it loads.
  */

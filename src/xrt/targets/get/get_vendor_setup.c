@@ -55,6 +55,12 @@ dxr_vendor_rule_find(const char *id)
 }
 
 const struct dxr_vendor_rule *
+dxr_vendor_rule_at(int i)
+{
+	return i >= 0 && (size_t)i < sizeof(k_rules) / sizeof(k_rules[0]) ? &k_rules[i] : NULL;
+}
+
+const struct dxr_vendor_rule *
 dxr_vendor_rule_for(const char *item_id, const char *prereq_name)
 {
 	for (size_t i = 0; item_id != NULL && prereq_name != NULL && i < sizeof(k_rules) / sizeof(k_rules[0]); i++) {

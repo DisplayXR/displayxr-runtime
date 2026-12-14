@@ -307,6 +307,9 @@ to download it **from the vendor** and opens the vendor's installer in its own w
   `--default` do not.
 - **Judged by detection**, never by the installer's exit code alone.
 
+Our own item may have to be set up once more afterwards (`install <id> --again`). That is an ordinary
+install of our own signed package: same catalog, same checks, same permission prompt.
+
 Spec: dxr-get.md § A vendor's own installer, component-catalog.md § Requires.
 
 ### 7. Default converter

@@ -929,6 +929,8 @@ usage(void)
 	    "                       install and detect do\n"
 	    "  --no-runtime         (plan, ensure-for, install, list) never install or upgrade the runtime\n"
 	    "                       itself; an item that would need it is refused with exit 41\n"
+	    "  --again              (install, one item) run its installer again although it is current: the\n"
+	    "                       same version over itself. Never a downgrade, never the runtime\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
 	    "  --assume-abi C=N     with --assume-runtime: that runtime implements major N of class C\n"
 	    "  --accept-license <name>=<sha256>\n"
@@ -1455,7 +1457,7 @@ dxr_main(int argc, char **argv)
 	int n_ids = 0;
 	bool json = false, yes = false, no_verify = false, no_start = false, installed_only = false;
 	bool use_default = false, no_probe = false, want_probe = false;
-	struct dxr_plan_opts opts = {false, g_accept, 0};
+	struct dxr_plan_opts opts = {.accepted = g_accept};
 	// Before anything is read from it: no argument may hold a control character.
 	// An item id with a line feed in it would otherwise write a second line into
 	// the log a front end reads results from.
@@ -1487,6 +1489,8 @@ dxr_main(int argc, char **argv)
 			use_default = true;
 		} else if (strcmp(a, "--no-runtime") == 0) {
 			opts.no_runtime = true;
+		} else if (strcmp(a, "--again") == 0) {
+			opts.again = true;
 		} else if (strcmp(a, "--assume-runtime") == 0 && i + 1 < argc) {
 			k_env.assume_runtime = argv[++i];
 		} else if (strcmp(a, "--assume-abi") == 0 && i + 1 < argc) {
@@ -1652,6 +1656,10 @@ dxr_main(int argc, char **argv)
 		dxr_log("--assume-abi needs --assume-runtime\n");
 		return DXR_GET_USAGE;
 	}
+	if (opts.again && (strcmp(cmd, "install") != 0 || use_default || many)) {
+		dxr_log("--again goes with `install` and one item\n");
+		return DXR_GET_USAGE;
+	}
 	const char *target = use_default ? "--default" : (plan_verb ? for_c : arg);
 
 	if (test_banner != NULL && (catalog_where == NULL || ascii_iprefix(catalog_where, "http"))) {
@@ -1683,6 +1691,7 @@ dxr_main(int argc, char **argv)
 	} else if (strcmp(cmd, "vendor-setup") == 0) {
 		r = cmd_vendor_setup(&c, arg);
 	} else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
+		dxr_os_vendor_sweep(); // a vendor's installer that was still held when its run ended
 		// A runtime that is assumed, or must not be touched, is a fixed one.
 		r = cmd_list(&c, strcmp(cmd, "outdated") == 0, json, opts.no_runtime || k_env.assume_runtime != NULL);
 	} else if (plan_verb) {

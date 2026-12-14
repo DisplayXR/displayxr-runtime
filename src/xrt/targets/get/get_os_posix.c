@@ -811,3 +811,7 @@ dxr_os_vendor_setup(const struct dxr_vendor_setup *s, bool (*present)(void *user
 	dxr_log("%s: a vendor's own installer is run on Windows only\n", s->rule->id);
 	return DXR_GET_NOT_FETCHABLE;
 }
+
+void
+dxr_os_vendor_sweep(void)
+{}

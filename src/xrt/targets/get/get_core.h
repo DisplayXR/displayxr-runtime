@@ -853,6 +853,13 @@ struct dxr_plan_opts
 	 * copy is not replaced on the way: that is the item's own install or update.
 	 */
 	bool prereqs_of_current;
+	/*!
+	 * `install <id> --again`: run the named item's own installer once more although
+	 * it is current: the same verified package, over itself. For an installer that
+	 * sets up something another program has put back since. Never a downgrade, never
+	 * the runtime, and nothing but the named item.
+	 */
+	bool again;
 };
 
 struct dxr_plan

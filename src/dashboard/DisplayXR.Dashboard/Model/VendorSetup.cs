@@ -31,11 +31,30 @@ public sealed record VendorSetup(string Id, string Vendor, string Version, long 
     public string About =>
         $"This is {Vendor}'s own software, not part of DisplayXR. It is downloaded from {Vendor} and checked, then {Vendor}'s installer opens in its own window. Windows asks for your permission.";
 
-    public string Phase =>
-        $"Downloading from {Vendor} ({CatalogText.Bytes(Size)}). Then {Vendor}'s installer opens in its own window: accept its licence there and follow its steps. If you don't see it, look for it in the taskbar.";
+    public string Phase => Downloading(null);
+
+    public string Downloading(long? done) =>
+        $"Downloading from {Vendor} ({(done is { } d ? CatalogText.Bytes(d) + " of " : "")}{CatalogText.Bytes(Size)}). Then {Vendor}'s installer opens in its own window.";
+
+    /// <summary>Once the download is complete.</summary>
+    public string OpenPhase =>
+        $"{Vendor}'s installer is open. Follow its steps and accept its licence there. If you don't see it, look for it in the taskbar.";
 
     /// <summary>"Get it from Ultraleap's website": every ending but success points here too.</summary>
     public string LinkText => $"Get it from {Vendor}'s website";
+}
+
+/// <summary>
+/// The last step when the item was installed before the vendor's software: the item's own installer
+/// once more. It turns off Ultraleap's OpenXR layer, which swaps the hands of a camera on the desk, and
+/// can only do that once the layer is there. The Dashboard itself writes nothing of it.
+/// </summary>
+public sealed record VendorFinish(CatalogItem Item, CatalogPrereq Prereq, VendorSetup Setup)
+{
+    public string ButtonText => $"Finish setting up {Item.Name}";
+
+    public string Phase =>
+        $"{Prereq.Name} is installed. One more step: {Item.Name} is set up again so the two work together, and Windows asks for your permission for DisplayXR.";
 }
 
 /// <summary>How a vendor's installer ended, in words.</summary>
@@ -59,7 +78,7 @@ public static class VendorSetupText
         string page = $" You can also get it from {v.Vendor}'s website.";
         if (code == CatalogExit.Ok && present != false)
             return new(true, Level.Ok, $"{prereq} is installed",
-                (v.After.Length > 0 ? v.After + " " : "") + "If it is not picked up, restart this PC.", code);
+                v.After, code);
         // It is there, whatever else happened: said, but never as a plain success.
         if (code == Unsure || (present == true && code is not (StillRunning or CatalogExit.Ok)))
             return new(false, Level.Warn, $"{prereq} is on this PC, but its installer reported a problem",
@@ -85,6 +104,25 @@ public static class VendorSetupText
             _ => new(false, Level.Info, $"{prereq} can't be installed from here right now",
                 "Nothing was installed." + page, code),
         };
+    }
+
+    /// <summary>
+    /// The vendor's software is there; <paramref name="code"/> is how the last step ended (null: not run,
+    /// declined or not started). Anything but 0 is "one step is left", with the way to do it.
+    /// </summary>
+    public static CatalogOutcome Finished(VendorFinish f, int? code)
+    {
+        if (code == CatalogExit.Ok) return new(true, Level.Ok, $"{f.Prereq.Name} is installed", f.Setup.After, code);
+        string why = code switch
+        {
+            null => "",
+            CatalogExit.Offline or CatalogExit.DownloadFailed => "The download didn't finish. ",
+            CatalogExit.InstallerFailed => "Its installer did not finish: close apps that use DisplayXR first. ",
+            _ => "It could not be done just now. ",
+        };
+        return new(false, Level.Warn, $"{f.Prereq.Name} is installed. One step is left",
+            $"{f.Item.Name} has to be set up again, or left and right hands may come out swapped. {why}Press \"{f.ButtonText}\" and choose Yes when Windows asks. Removing {f.Item.Name} and installing it again does the same. {f.Setup.After}".TrimEnd(), code)
+            { Finish = f };
     }
 
     public static CatalogOutcome NotStarted(CatalogPrereq p, VendorSetup v) => new(false, Level.Warn, "The install engine did not start",
