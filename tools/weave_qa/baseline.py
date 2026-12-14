@@ -105,15 +105,22 @@ def run_dirs(path):
     return [d for d in sorted(glob.glob(os.path.join(path, "run_*"))) if series.sweep_report_of(d) is not None]
 
 
-def collect(path, limit=15.0):
-    """-> {"runs": [metrics...], "value": {key: median}, "spread": {key: max - min}, "context": {...}}"""
-    dirs = run_dirs(path)
+def collect(path, limit=15.0, runs=None):
+    """-> {"runs": [metrics...], "value": {key: median}, "spread": {key: max - min}, "context": {...}}
+    runs: (run folders, since) to read only those runs, and only reports written since then (one
+    --repeat call's runs), instead of every run_* under path (review on #2987)."""
+    since = None
+    if runs is not None:
+        dirs, since = runs
+        dirs = [d for d in dirs if series.sweep_report_of(d, since) is not None]
+    else:
+        dirs = run_dirs(path)
     if not dirs:
         raise FileNotFoundError(f"no sweep reports under {path}")
     rows = []
     info = {}
     for d in dirs:
-        rep = series.sweep_report_of(d)
+        rep = series.sweep_report_of(d, since)
         m = series.metrics(rep, limit)
         m["name"] = os.path.basename(os.path.normpath(d))
         rows.append(m)
@@ -137,8 +144,8 @@ def collect(path, limit=15.0):
             "passed": [r["passed"] for r in rows], "unread": [r["name"] for r in rows if not r["windows_read"]]}
 
 
-def save(name, path, runtime_json=None, limit=15.0, directory=DIR):
-    c = collect(path, limit)
+def save(name, path, runtime_json=None, limit=15.0, directory=DIR, runs=None):
+    c = collect(path, limit, runs)
     c.update({"name": name, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "source": os.path.abspath(path),
               "versions": versions(runtime_json)})
     os.makedirs(directory, exist_ok=True)
@@ -250,9 +257,9 @@ def write(out_dir, res, base, new, labels=None):
     return p
 
 
-def compare_dir(name, path, runtime_json=None, limit=15.0, out=None, directory=DIR):
+def compare_dir(name, path, runtime_json=None, limit=15.0, out=None, directory=DIR, runs=None):
     base = load(name, directory)
-    new = collect(path, limit)
+    new = collect(path, limit, runs)
     new["versions"] = versions(runtime_json)
     res = compare(base, new)
     page = write(out or path, res, base, new)
