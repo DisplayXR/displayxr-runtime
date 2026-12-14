@@ -130,6 +130,21 @@ conv_core_row_validated_locked(struct conv_core *core, uint32_t provider, uint32
 static void
 start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id);
 
+//! Room for a capability's backend id as a C string.
+#define CAP_BACKEND_STR_SIZE (sizeof(((struct xrt_conv_capability *)NULL)->backend) + 1)
+
+//! A capability's backend id as a C string (the descriptor's field need not be terminated); "" when none.
+static void
+cap_backend(const struct xrt_conv_capability *cap, char out[CAP_BACKEND_STR_SIZE])
+{
+	size_t n = 0;
+	while (n < sizeof(cap->backend) && cap->backend[n] != '\0') {
+		n++;
+	}
+	memcpy(out, cap->backend, n);
+	out[n] = '\0';
+}
+
 static uint32_t
 apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_event *ev)
 {
@@ -141,8 +156,13 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 
 	if ((r & CONV_RD_CHANGED) != 0) {
 		core->status_gen++;
-		U_LOG_W("[conv] %s cap %u (%s): %s -> %s%s%s", core->reg.providers[provider].id, cap_id,
+		// #2975: name the backend, so a CPU fallback shows in the service log
+		// (`warming -> ready (onnxruntime-cpu)`). One line per state change.
+		char backend[CAP_BACKEND_STR_SIZE];
+		cap_backend(&row->cap, backend);
+		U_LOG_W("[conv] %s cap %u (%s): %s -> %s%s%s%s%s%s", core->reg.providers[provider].id, cap_id,
 		        conv_task_name(row->cap.task), conv_state_name(prev), conv_state_name(row->rd.state),
+		        backend[0] != '\0' ? " (" : "", backend, backend[0] != '\0' ? ")" : "",
 		        row->rd.reason != 0 ? " reason=" : "",
 		        row->rd.reason != 0 ? conv_reason_name(row->rd.reason) : "");
 		emit_simple(core, XRT_CONV_WIRE_EVENT_TASK_STATE_CHANGED, row->cap.task, row->rd.state, prev,
@@ -745,7 +765,46 @@ sync_states_locked(struct conv_core *core, uint32_t provider)
 static void
 describe_locked(struct conv_core *core, uint32_t provider)
 {
+	// #2975: a provider that moves a capability to another backend (a GPU
+	// warm that fell back to the CPU) re-describes it after the row already
+	// read READY, so the state line named the old backend. Say so once here.
+	struct
+	{
+		uint32_t cap_id;
+		char backend[CAP_BACKEND_STR_SIZE];
+	} before[CONV_REGISTRY_MAX_ROWS];
+	uint32_t nbefore = 0;
+	for (uint32_t i = 0; i < core->reg.row_count && nbefore < CONV_REGISTRY_MAX_ROWS; i++) {
+		if (core->reg.rows[i].provider == provider) {
+			before[nbefore].cap_id = core->reg.rows[i].cap.cap_id;
+			cap_backend(&core->reg.rows[i].cap, before[nbefore].backend);
+			nbefore++;
+		}
+	}
+
 	const int32_t n = conv_registry_describe(&core->reg, provider, now_ns());
+
+	for (uint32_t i = 0; i < core->reg.row_count; i++) {
+		const struct conv_cap_row *row = &core->reg.rows[i];
+		if (row->provider != provider) {
+			continue;
+		}
+		for (uint32_t k = 0; k < nbefore; k++) {
+			if (before[k].cap_id != row->cap.cap_id) {
+				continue;
+			}
+			char now_be[CAP_BACKEND_STR_SIZE];
+			cap_backend(&row->cap, now_be);
+			if (strcmp(before[k].backend, now_be) != 0) {
+				U_LOG_W("[conv] %s cap %u (%s): backend %s -> %s (state %s)",
+				        core->reg.providers[provider].id, row->cap.cap_id,
+				        conv_task_name(row->cap.task),
+				        before[k].backend[0] != '\0' ? before[k].backend : "none",
+				        now_be[0] != '\0' ? now_be : "none", conv_state_name(row->rd.state));
+			}
+			break;
+		}
+	}
 	struct conv_host *host = conv_core_host(core, provider);
 	if (host != NULL) {
 		conv_host_refresh_caps(host);

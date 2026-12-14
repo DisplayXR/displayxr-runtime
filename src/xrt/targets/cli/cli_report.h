@@ -79,12 +79,13 @@ cli_report_redact_text(const struct cli_report_redact *r, const char *in, size_t
 
 enum cli_report_log_kind
 {
-	CLI_REPORT_LOG_NONE = 0, //!< not a runtime log
-	CLI_REPORT_LOG_OTHER,    //!< an application using the runtime
-	CLI_REPORT_LOG_SERVICE,  //!< displayxr-service
-	CLI_REPORT_LOG_BROWSER,  //!< the DisplayXR Browser (chrome.exe)
-	CLI_REPORT_LOG_SHELL,    //!< a workspace controller (displayxr-shell)
-	CLI_REPORT_LOG_SELF,     //!< displayxr-cli itself: never reported
+	CLI_REPORT_LOG_NONE = 0,    //!< not a runtime log
+	CLI_REPORT_LOG_OTHER,       //!< an application using the runtime
+	CLI_REPORT_LOG_SERVICE,     //!< displayxr-service
+	CLI_REPORT_LOG_BROWSER,     //!< the DisplayXR Browser (chrome.exe)
+	CLI_REPORT_LOG_SHELL,       //!< a workspace controller (displayxr-shell)
+	CLI_REPORT_LOG_HOST_STDERR, //!< a satellite host's stdout / stderr (`DisplayXR_<host>.stderr.log[.1]`)
+	CLI_REPORT_LOG_SELF,        //!< displayxr-cli itself: never reported
 };
 
 //! Short name of a kind, for the JSON ("service", "browser", "app", ...).
@@ -93,8 +94,11 @@ cli_report_log_kind_str(enum cli_report_log_kind k);
 
 /*!
  * The kind of a runtime log by its file name: `DisplayXR_<exe>.<pid>_<stamp>.log`
- * (Windows, u_file_logging.c), or a POSIX service log (`displayxr-service*.log`).
- * Matching is case-insensitive. @p exe gets the executable part when it parses.
+ * (Windows u_file_logging.c, and the satellite hosts on every platform), a
+ * satellite host's stdout / stderr file `DisplayXR_<host>.stderr.log` or its
+ * rotated `DisplayXR_<host>.stderr.log.1` (CLI_REPORT_LOG_HOST_STDERR, #2975),
+ * or a POSIX service log (`displayxr-service*.log`). Matching is
+ * case-insensitive. @p exe gets the executable (or host) part when it parses.
  * CLI_REPORT_LOG_NONE for any other file.
  */
 enum cli_report_log_kind
@@ -116,8 +120,11 @@ struct cli_report_log
 #define CLI_REPORT_KEEP_BROWSER 3
 #define CLI_REPORT_KEEP_SHELL 1
 #define CLI_REPORT_KEEP_OTHER 4
+//! Room for two providers' current file and its rotated `.1` (the earlier starts of a crash loop).
+#define CLI_REPORT_KEEP_HOST_STDERR 4
 #define CLI_REPORT_MAX_LOGS                                                                                            \
-	(CLI_REPORT_KEEP_SERVICE + CLI_REPORT_KEEP_BROWSER + CLI_REPORT_KEEP_SHELL + CLI_REPORT_KEEP_OTHER)
+	(CLI_REPORT_KEEP_SERVICE + CLI_REPORT_KEEP_BROWSER + CLI_REPORT_KEEP_SHELL + CLI_REPORT_KEEP_OTHER +           \
+	 CLI_REPORT_KEEP_HOST_STDERR)
 
 /*!
  * Sort @p logs newest first, then keep at most CLI_REPORT_KEEP_<kind> of each
@@ -147,6 +154,25 @@ cli_report_plan_budget(const uint64_t *sizes, int n, uint64_t budget, uint64_t *
 
 //! The total size of report.json plus the logs in a `--zip` (5 MB).
 #define CLI_REPORT_ZIP_BUDGET (5u * 1024u * 1024u)
+
+/*!
+ * Of the zip budget, the part the satellite hosts' stdout / stderr files
+ * (CLI_REPORT_LOG_HOST_STDERR) get first (#2975): they are small and say why a
+ * conversion provider fell back or crashed, and newest-first alone lets one
+ * busy service log take the whole budget before them. What they do not use
+ * goes to the other logs.
+ */
+#define CLI_REPORT_ZIP_HOST_STDERR_BUDGET (512u * 1024u)
+
+/*!
+ * cli_report_plan_budget with a reserve: the entries with @p reserved[i] true
+ * share min(@p reserve, @p budget) first (newest first among them), then the
+ * others share what is left of @p budget. @p keep[i] receives the bytes to
+ * keep. Returns the total kept (never more than @p budget).
+ */
+uint64_t
+cli_report_plan_budget_reserved(
+    const uint64_t *sizes, const bool *reserved, int n, uint64_t budget, uint64_t reserve, uint64_t *keep);
 //! Lines of each log embedded in the JSON without `--zip`.
 #define CLI_REPORT_TAIL_LINES 200
 //! ... and at most this many bytes of them.
@@ -240,8 +266,9 @@ cli_report_os_install_markers(void);
 /*!
  * The directories runtime logs are written to, for this platform, into @p dirs
  * (at most @p cap). Windows: `%LOCALAPPDATA%\DisplayXR` and `%TEMP%` (the
- * fallback of sandboxed processes). macOS: `/tmp` (the service LaunchAgent).
- * Linux: `$XDG_STATE_HOME/displayxr` and `/tmp`. Returns the count.
+ * fallback of sandboxed processes). macOS: `~/Library/Logs/DisplayXR` (the
+ * satellite hosts) and `/tmp` (the service LaunchAgent). Linux:
+ * `$XDG_STATE_HOME/displayxr` and `/tmp`. Returns the count.
  */
 int
 cli_report_os_log_dirs(char dirs[][1024], int cap);

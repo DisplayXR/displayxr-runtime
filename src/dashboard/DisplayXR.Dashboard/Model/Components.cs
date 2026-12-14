@@ -385,7 +385,7 @@ public static class Components
             WorkspaceController(s, info),
             InputProviders(info, Of(policies, ComponentClass.Input)),
             // With no converter selected for any task, the module's card says so instead of "Standby".
-            Conversion(info, NoConverterLine(s, Of(policies, ComponentClass.Conversion))),
+            Conversion(info, NoConverterLine(s, Of(policies, ComponentClass.Conversion)), s),
         };
         // ADR-053: only from a CLI whose snapshot carries the conversion rows.
         if (s is { ConvKnown: true }) list.Add(ConversionProviders(s, Of(policies, ComponentClass.Conversion)));
@@ -636,11 +636,32 @@ public static class Components
     public const string ConversionServiceBackend = "conversion";
 
     /// <summary>
+    /// The real backend behind the conversion service's generic <see cref="ConversionServiceBackend"/>
+    /// (#2975): the <c>backend</c> of each task's selected capability in the status snapshot, e.g.
+    /// <c>onnxruntime-cpu</c> after a GPU warm fell back to the CPU. One backend reads as itself; several
+    /// name their tasks (<c>onnxruntime-dml (Depth from a photo), onnxruntime-cpu (Depth from video)</c>).
+    /// Null when the snapshot names none (no task selected, or a CLI that predates the task backend).
+    /// </summary>
+    public static string? SelectedBackends(StatusSnapshot? s)
+    {
+        if (s is null) return null;
+        var groups = s.Tasks.Where(t => t.Selected && t.Backend.Length > 0)
+                      .GroupBy(t => t.Backend, StringComparer.Ordinal)
+                      .ToList();
+        if (groups.Count == 0) return null;
+        if (groups.Count == 1) return groups[0].Key;
+        return string.Join(", ", groups.Select(g =>
+            $"{g.Key} ({string.Join(", ", g.Select(t => StatusText.ConversionTaskLabel(t.Task)).Distinct())})"));
+    }
+
+    /// <summary>
     /// The converter the display driver reports (<c>info --json</c> <c>lift_caps</c>).
     /// <paramref name="noConverter"/> is <see cref="NoConverterLine"/>: when it is set and the display
     /// driver has no converter, the card reads "Off" with that sentence, never "Standby" with "none available".
+    /// <paramref name="s"/> supplies the real backend when the conversion service answers for the
+    /// display driver (<see cref="SelectedBackends"/>); without it the Backend line reads as reported.
     /// </summary>
-    public static ComponentSection Conversion(InfoComponents info, string? noConverter = null)
+    public static ComponentSection Conversion(InfoComponents info, string? noConverter = null, StatusSnapshot? s = null)
     {
         var items = new List<ComponentItem>();
         var l = info.Lift;
@@ -676,8 +697,9 @@ public static class Components
             var state = PlainStates.ConversionModule(l.Malformed, present, l.ModuleStatus);
             bool off = noConverter is not null && state == PlainState.Standby;
             var lineFacts = lines.Select(x => ("Details", x)).ToList();
-            bool named = l.Backend is { Length: > 0 };
-            if (named) lineFacts.Insert(0, ("Backend", l.Backend!));
+            // The service's generic word names no backend: the selected capabilities' own do (#2975).
+            string? backend = service ? SelectedBackends(s) ?? l.Backend : l.Backend;
+            if (backend is { Length: > 0 }) lineFacts.Insert(0, ("Backend", backend));
             items.Add(new ComponentItem(ModuleName,
                 l.Malformed ? Level.Critical : present ? Level.Ok : Level.Plain,
                 chips.Chips, lines, Facts: chips.Facts, State: off ? PlainState.Off : state,

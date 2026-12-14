@@ -334,8 +334,10 @@ struct zip_log
 
 /*!
  * Read and redact the logs newest first until @p budget redacted bytes are in
- * hand, then plan the budget over them (cli_report_plan_budget) and cut each
- * at a line start. Older logs past the budget are not read at all.
+ * hand, the host stderr files first from their own share
+ * (CLI_REPORT_ZIP_HOST_STDERR_BUDGET), then plan the budget over them
+ * (cli_report_plan_budget_reserved) and cut each at a line start. Older logs
+ * past the budget are not read at all.
  */
 static void
 zip_collect(
@@ -343,27 +345,40 @@ zip_collect(
 {
 	uint64_t sizes[CLI_REPORT_MAX_LOGS] = {0};
 	uint64_t keep[CLI_REPORT_MAX_LOGS] = {0};
-	uint64_t have = 0;
+	bool reserved[CLI_REPORT_MAX_LOGS] = {0};
 	for (int i = 0; i < n; i++) {
 		memset(&out[i], 0, sizeof(out[i]));
-		if (have >= budget) {
-			continue;
-		}
-		size_t rn = 0;
-		char *raw = cli_report_os_read_tail(logs[i].path, budget - have + 4096, &rn);
-		if (raw == NULL) {
-			continue;
-		}
-		size_t len = 0;
-		out[i].text = cli_report_redact_text(red, raw, rn, &len);
-		free(raw);
-		out[i].len = out[i].text != NULL ? len : 0;
-		// What was not even read counts as dropped too.
-		out[i].dropped = logs[i].size > rn ? (size_t)(logs[i].size - rn) : 0;
-		sizes[i] = out[i].len;
-		have += out[i].len;
+		reserved[i] = logs[i].kind == CLI_REPORT_LOG_HOST_STDERR;
 	}
-	cli_report_plan_budget(sizes, n, budget, keep);
+	// The host stderr files first, from their own share (#2975), then the rest.
+	const uint64_t reserve =
+	    CLI_REPORT_ZIP_HOST_STDERR_BUDGET < budget ? CLI_REPORT_ZIP_HOST_STDERR_BUDGET : budget;
+	uint64_t have_reserved = 0;
+	uint64_t have = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		const uint64_t used = have_reserved < reserve ? have_reserved : reserve;
+		const uint64_t limit = pass == 0 ? reserve : budget - used;
+		uint64_t *got = pass == 0 ? &have_reserved : &have;
+		for (int i = 0; i < n; i++) {
+			if (reserved[i] != (pass == 0) || *got >= limit) {
+				continue;
+			}
+			size_t rn = 0;
+			char *raw = cli_report_os_read_tail(logs[i].path, limit - *got + 4096, &rn);
+			if (raw == NULL) {
+				continue;
+			}
+			size_t len = 0;
+			out[i].text = cli_report_redact_text(red, raw, rn, &len);
+			free(raw);
+			out[i].len = out[i].text != NULL ? len : 0;
+			// What was not even read counts as dropped too.
+			out[i].dropped = logs[i].size > rn ? (size_t)(logs[i].size - rn) : 0;
+			sizes[i] = out[i].len;
+			*got += out[i].len;
+		}
+	}
+	cli_report_plan_budget_reserved(sizes, reserved, n, budget, reserve, keep);
 	for (int i = 0; i < n; i++) {
 		if (out[i].text == NULL || keep[i] >= out[i].len) {
 			continue;

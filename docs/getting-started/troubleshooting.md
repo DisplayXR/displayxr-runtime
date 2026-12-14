@@ -79,7 +79,11 @@ displayxr-cli.exe report --json > dxr-report.json          :: one document, log 
 displayxr-cli.exe report --zip "%USERPROFILE%\Desktop\dxr-report.zip"   :: + the log files themselves
 ```
 
-`--zip` writes `report.json` plus the newest service, browser and app logs, newest first,
+`--zip` writes `report.json` plus the newest service, browser and app logs, and the
+satellite hosts' stdout / stderr files (`DisplayXR_conversion-host_<id>.stderr.log` and its
+rotated `.stderr.log.1`, kind `host_stderr`: where a conversion provider's own messages,
+such as a fall back to the CPU, land; they are served first from a 512 KB share, so a
+busy service log cannot crowd them out), newest first,
 5 MB in all: the log that crosses the limit keeps its newest lines and older ones are left
 out (`report.json` lists every log with `included_bytes` / `truncated`). Everything is
 redacted before it leaves the process: the profile path becomes `%USERPROFILE%`, the

@@ -146,6 +146,33 @@ TEST_CASE("cli_report_log_classify")
 	CHECK(cli_report_log_classify("displayxr-service.err.log", exe, sizeof(exe)) == CLI_REPORT_LOG_SERVICE);
 	CHECK(cli_report_log_classify("install.log", exe, sizeof(exe)) == CLI_REPORT_LOG_NONE);
 	CHECK(cli_report_log_classify("DisplayXR_x.txt", exe, sizeof(exe)) == CLI_REPORT_LOG_NONE);
+
+	// A satellite host's stdout / stderr file and its rotated .1 (#2975).
+	CHECK(cli_report_log_classify("DisplayXR_conversion-host_open-conversion.stderr.log", exe, sizeof(exe)) ==
+	      CLI_REPORT_LOG_HOST_STDERR);
+	CHECK(std::string(exe) == "conversion-host_open-conversion");
+	CHECK(cli_report_log_classify("DisplayXR_conversion-host_open-conversion.stderr.log.1", exe, sizeof(exe)) ==
+	      CLI_REPORT_LOG_HOST_STDERR);
+	CHECK(std::string(exe) == "conversion-host_open-conversion");
+	CHECK(cli_report_log_classify("displayxr_Conversion-Host_x.STDERR.LOG", exe, sizeof(exe)) ==
+	      CLI_REPORT_LOG_HOST_STDERR);
+	CHECK(std::string(exe) == "Conversion-Host_x");
+	CHECK(std::string(cli_report_log_kind_str(CLI_REPORT_LOG_HOST_STDERR)) == "host_stderr");
+	// The host's own per-incarnation log stays an ordinary per-process log.
+	CHECK(cli_report_log_classify("DisplayXR_conversion-host_open-conversion.4242_2026-12-04_10-11-12.log", exe,
+	                              sizeof(exe)) == CLI_REPORT_LOG_OTHER);
+	CHECK(std::string(exe) == "conversion-host_open-conversion");
+	// Only .1 is a rotation; nothing older exists, and no other suffix is taken.
+	CHECK(cli_report_log_classify("DisplayXR_conversion-host_x.stderr.log.2", exe, sizeof(exe)) ==
+	      CLI_REPORT_LOG_NONE);
+	CHECK(cli_report_log_classify("DisplayXR_x.log.1", exe, sizeof(exe)) == CLI_REPORT_LOG_NONE);
+	CHECK(cli_report_log_classify("DisplayXR_.stderr.log", exe, sizeof(exe)) == CLI_REPORT_LOG_NONE);
+	CHECK(cli_report_log_classify("other.stderr.log", exe, sizeof(exe)) == CLI_REPORT_LOG_NONE);
+	// A long name is cut to the buffer, never past it.
+	char small[8];
+	CHECK(cli_report_log_classify("DisplayXR_conversion-host_x.stderr.log", small, sizeof(small)) ==
+	      CLI_REPORT_LOG_HOST_STDERR);
+	CHECK(std::string(small) == "convers");
 }
 
 TEST_CASE("cli_report_select_logs keeps the newest of each kind")
@@ -176,6 +203,28 @@ TEST_CASE("cli_report_select_logs keeps the newest of each kind")
 	CHECK(service == CLI_REPORT_KEEP_SERVICE);
 }
 
+TEST_CASE("cli_report_select_logs keeps the host stderr files beside the app logs")
+{
+	// Host stderr files have their own allowance: they never push an app log out.
+	std::vector<cli_report_log> logs(12);
+	for (int i = 0; i < 12; i++) {
+		cli_report_log &l = logs[i];
+		snprintf(l.name, sizeof(l.name), "log%02d", i);
+		l.mtime = 1000 + i;
+		l.kind = i < 6 ? CLI_REPORT_LOG_HOST_STDERR : CLI_REPORT_LOG_OTHER;
+	}
+	const int n = cli_report_select_logs(logs.data(), 12);
+	CHECK(n == CLI_REPORT_KEEP_HOST_STDERR + CLI_REPORT_KEEP_OTHER);
+	int host = 0;
+	for (int i = 0; i < n; i++) {
+		if (logs[i].kind == CLI_REPORT_LOG_HOST_STDERR) {
+			host++;
+			CHECK(logs[i].mtime >= 1000 + 6 - CLI_REPORT_KEEP_HOST_STDERR);
+		}
+	}
+	CHECK(host == CLI_REPORT_KEEP_HOST_STDERR);
+}
+
 TEST_CASE("cli_report_tail_offset")
 {
 	const std::string t = "a\nb\nc\nd\n";
@@ -187,6 +236,29 @@ TEST_CASE("cli_report_tail_offset")
 	const std::string v = "aaaaaaaaaa\nbbbb\ncc\n";
 	CHECK(v.substr(cli_report_tail_offset(v.data(), v.size(), 100, 9)) == "bbbb\ncc\n");
 	CHECK(cli_report_tail_offset(nullptr, 0, 5, 0) == 0);
+}
+
+TEST_CASE("cli_report_plan_budget_reserved: host stderr files are served first from their share (#2975)")
+{
+	// A busy service log (newest) would take the whole budget; the reserved files still get theirs.
+	const uint64_t sizes[] = {5000, 300, 200, 400};
+	const bool reserved[] = {false, true, true, false};
+	uint64_t keep[4];
+	CHECK(cli_report_plan_budget_reserved(sizes, reserved, 4, 1000, 400, keep) == 1000);
+	CHECK((keep[1] == 300 && keep[2] == 100)); // the reserve, newest first among them
+	CHECK((keep[0] == 600 && keep[3] == 0));   // the rest of the budget, newest first
+	// A reserve the reserved files do not use goes to the others.
+	CHECK(cli_report_plan_budget_reserved(sizes, reserved, 4, 1000, 900, keep) == 1000);
+	CHECK((keep[1] == 300 && keep[2] == 200 && keep[0] == 500 && keep[3] == 0));
+	// A reserve larger than the budget is capped by it.
+	CHECK(cli_report_plan_budget_reserved(sizes, reserved, 4, 250, 900, keep) == 250);
+	CHECK((keep[1] == 250 && keep[2] == 0 && keep[0] == 0 && keep[3] == 0));
+	// Nothing reserved: the plain plan.
+	const bool none[] = {false, false, false, false};
+	uint64_t plain[4];
+	CHECK(cli_report_plan_budget_reserved(sizes, none, 4, 5500, 400, keep) ==
+	      cli_report_plan_budget(sizes, 4, 5500, plain));
+	CHECK((keep[0] == plain[0] && keep[1] == plain[1] && keep[2] == plain[2] && keep[3] == plain[3]));
 }
 
 TEST_CASE("cli_report_plan_budget: newest whole, the crossing one cut, older out")

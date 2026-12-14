@@ -400,4 +400,58 @@ public class ConverterWordingTests
         var photo = Assert.Single(row.DetailFacts, f => f.Label == "Depth from a photo");
         Assert.DoesNotContain("backend", photo.Text, StringComparison.Ordinal);
     }
+
+    /// <summary>The conversion service answering for the display driver: lift_caps' generic backend word.</summary>
+    private static readonly InfoComponents ServiceAnswers = ModuleInfo("""
+        { "lift_caps": { "probed": true, "malformed": false, "note": "", "modes": 3, "state": 2, "backend": "conversion" } }
+        """);
+
+    [Fact]
+    public void TheServicesAnswer_ShowsTheSelectedCapabilitysBackend_NotTheGenericWord()
+    {
+        // #2975: "Backend: conversion" said nothing; the selected capability's own backend does.
+        var s = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                         new[] { TaskRow(0, "acme", "depth-video", true, backend: "onnxruntime-cpu"),
+                                 TaskRow(0, "acme", "depth-mono", false, verdict: "behind", backend: "onnxruntime-dml") });
+        var row = Assert.Single(Components.Conversion(ServiceAnswers, null, s).Items);
+        Assert.Contains(("Backend", "onnxruntime-cpu"), row.DetailFacts); // only the selected task's
+        Assert.DoesNotContain(("Backend", "conversion"), row.DetailFacts);
+        // Through Build too: the snapshot reaches the card.
+        var built = Components.Build(s, ServiceAnswers).Single(x => x.Id == "conversion");
+        Assert.Contains(("Backend", "onnxruntime-cpu"), Assert.Single(built.Items).DetailFacts);
+        // Still not a converter in the display driver.
+        Assert.Equal("none available", built.ConnectedLine);
+
+        // Two selected tasks on two backends: each names its tasks.
+        var two = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                           new[] { TaskRow(0, "acme", "depth-video", true, backend: "onnxruntime-cpu"),
+                                   TaskRow(0, "acme", "depth-mono", true, backend: "onnxruntime-dml") });
+        Assert.Equal("onnxruntime-cpu (Depth from video), onnxruntime-dml (Depth from a photo)",
+                     Components.SelectedBackends(two));
+        // Two tasks on one backend: the backend alone.
+        var same = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                            new[] { TaskRow(0, "acme", "depth-video", true, backend: "onnxruntime-dml"),
+                                    TaskRow(0, "acme", "depth-mono", true, backend: "onnxruntime-dml") });
+        Assert.Equal("onnxruntime-dml", Components.SelectedBackends(same));
+    }
+
+    [Fact]
+    public void TheServicesAnswer_WithNoBackendInTheSnapshot_ReadsAsBefore()
+    {
+        // No snapshot, or a CLI that predates the task backend: the reported word, unchanged.
+        Assert.Contains(("Backend", "conversion"), Assert.Single(Components.Conversion(ServiceAnswers).Items).DetailFacts);
+        var old = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                           new[] { TaskRow(0, "acme", "depth-video", true) });
+        Assert.Null(Components.SelectedBackends(old));
+        Assert.Contains(("Backend", "conversion"),
+                        Assert.Single(Components.Conversion(ServiceAnswers, null, old).Items).DetailFacts);
+
+        // A display driver's own converter keeps its own backend, whatever the snapshot says.
+        var own = ModuleInfo("""
+            { "lift_caps": { "probed": true, "malformed": false, "note": "", "modes": 3, "state": 2, "backend": "acme-gpu" } }
+            """);
+        var s = Snapshot(new[] { Provider("acme", "Acme Depth", "LOADED") },
+                         new[] { TaskRow(0, "acme", "depth-video", true, backend: "onnxruntime-cpu") });
+        Assert.Contains(("Backend", "acme-gpu"), Assert.Single(Components.Conversion(own, null, s).Items).DetailFacts);
+    }
 }

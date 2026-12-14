@@ -439,6 +439,7 @@ cli_report_log_kind_str(enum cli_report_log_kind k)
 	case CLI_REPORT_LOG_SERVICE: return "service";
 	case CLI_REPORT_LOG_BROWSER: return "browser";
 	case CLI_REPORT_LOG_SHELL: return "workspace_controller";
+	case CLI_REPORT_LOG_HOST_STDERR: return "host_stderr";
 	case CLI_REPORT_LOG_SELF: return "cli";
 	case CLI_REPORT_LOG_OTHER: return "app";
 	default: return "none";
@@ -492,6 +493,31 @@ cli_report_log_classify(const char *file_name, char *exe, size_t exe_cap)
 		return CLI_REPORT_LOG_NONE;
 	}
 	const size_t n = strlen(file_name);
+
+	// A satellite host's stdout / stderr (#2975, conv_host_proxy.c px_prepare_log):
+	// DisplayXR_<host>.stderr.log, rotated past its cap to DisplayXR_<host>.stderr.log.1.
+	// The .1 is kept too: it holds the earlier starts of a crash loop.
+	if (starts_ci(file_name, n, "DisplayXR_", 10)) {
+		size_t suffix = 0;
+		if (ends_with_ci(file_name, n, ".stderr.log")) {
+			suffix = 11;
+		} else if (ends_with_ci(file_name, n, ".stderr.log.1")) {
+			suffix = 13;
+		}
+		if (suffix != 0) {
+			if (n <= 10 + suffix) {
+				return CLI_REPORT_LOG_NONE;
+			}
+			if (exe != NULL && exe_cap > 0) {
+				const size_t len = n - 10 - suffix;
+				const size_t m = len < exe_cap - 1 ? len : exe_cap - 1;
+				memcpy(exe, file_name + 10, m);
+				exe[m] = '\0';
+			}
+			return CLI_REPORT_LOG_HOST_STDERR;
+		}
+	}
+
 	if (n < 5 || !ends_with_ci(file_name, n, ".log")) {
 		return CLI_REPORT_LOG_NONE;
 	}
@@ -565,6 +591,7 @@ cli_report_select_logs(struct cli_report_log *logs, int n)
 	    [CLI_REPORT_LOG_SERVICE] = CLI_REPORT_KEEP_SERVICE,
 	    [CLI_REPORT_LOG_BROWSER] = CLI_REPORT_KEEP_BROWSER,
 	    [CLI_REPORT_LOG_SHELL] = CLI_REPORT_KEEP_SHELL,
+	    [CLI_REPORT_LOG_HOST_STDERR] = CLI_REPORT_KEEP_HOST_STDERR,
 	    [CLI_REPORT_LOG_SELF] = 0,
 	};
 	int out = 0;
@@ -626,6 +653,30 @@ cli_report_plan_budget(const uint64_t *sizes, int n, uint64_t budget, uint64_t *
 		const uint64_t k = sizes[i] < left ? sizes[i] : left;
 		keep[i] = k;
 		left -= k;
+	}
+	return budget - left;
+}
+
+uint64_t
+cli_report_plan_budget_reserved(
+    const uint64_t *sizes, const bool *reserved, int n, uint64_t budget, uint64_t reserve, uint64_t *keep)
+{
+	uint64_t left = reserve < budget ? reserve : budget;
+	const uint64_t first = left;
+	for (int i = 0; i < n; i++) {
+		if (reserved[i]) {
+			const uint64_t k = sizes[i] < left ? sizes[i] : left;
+			keep[i] = k;
+			left -= k;
+		}
+	}
+	left = budget - (first - left);
+	for (int i = 0; i < n; i++) {
+		if (!reserved[i]) {
+			const uint64_t k = sizes[i] < left ? sizes[i] : left;
+			keep[i] = k;
+			left -= k;
+		}
 	}
 	return budget - left;
 }
