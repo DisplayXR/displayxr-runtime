@@ -76,6 +76,49 @@ public class ModelBuildsTests
         Assert.False(ModelBuildList.TryParse("not json", out _));
     }
 
+    // Three buildable models of one pack and task, as the CLI lists them; the marks are the CLI's.
+    private static string ThreeJson(bool marked, bool int4Installed = false)
+    {
+        string Model(string name, bool rec, string note, bool installed = false) => $$"""
+            { "name": "{{name}}", "task": "splats-mono", "installed": {{(installed ? "true" : "false")}}, "size": 1,
+              {{(marked ? $"\"recommended\": {(rec ? "true" : "false")}, \"recommend_note\": \"{note}\"," : "")}}
+              "local_build": { "recipe": "r", "variant": "v", "tool_installed": true, "tool_current": true, "sources": [] } }
+            """;
+        return $$"""
+            { "packs": [ { "pack": "p", "models": [
+              {{Model("m-int4", false, "Slower: runs on the processor", int4Installed)}},
+              {{Model("m-full", false, "Slower: runs on the processor")}},
+              {{Model("m-fp16", true, "Runs on your NVIDIA graphics card")}} ] } ] }
+            """;
+    }
+
+    [Fact]
+    public void TheRecommendedModelIsShownAndTheOthersWait()
+    {
+        var (shown, other) = Parse(ThreeJson(marked: true)).Split();
+        var pick = Assert.Single(shown);
+        Assert.Equal("m-fp16", pick.Name);
+        Assert.True(pick.Recommended);
+        Assert.Equal("Runs on your NVIDIA graphics card", pick.RecommendNote);
+        Assert.Equal(new[] { "m-int4", "m-full" }, other.Select(m => m.Name).ToArray());
+        Assert.All(other, m => Assert.Equal("Slower: runs on the processor", m.RecommendNote));
+        Assert.Equal("Other models (2)", ModelBuildList.OtherLabel(other));
+        var (_, withOne) = Parse(ThreeJson(marked: true, int4Installed: true)).Split();
+        Assert.Equal("Other models (2, 1 installed)", ModelBuildList.OtherLabel(withOne));
+        Assert.Equal("Recommended for this PC", ModelBuildRow.RecommendedText);
+    }
+
+    [Fact]
+    public void WithoutARecommendationEveryModelIsShownAsListed()
+    {
+        // An older CLI, or a PC it could not classify.
+        var (shown, other) = Parse(ThreeJson(marked: false)).Split();
+        Assert.Equal(new[] { "m-int4", "m-full", "m-fp16" }, shown.Select(m => m.Name).ToArray());
+        Assert.Empty(other);
+        Assert.All(shown, m => Assert.False(m.Recommended));
+        Assert.All(shown, m => Assert.Equal("", m.RecommendNote));
+    }
+
     [Fact]
     public void RowSaysWhatTheSpecSays()
     {

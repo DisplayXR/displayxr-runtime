@@ -32,6 +32,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dxgi.h>
 #endif
 
 namespace {
@@ -522,6 +523,40 @@ cli_conv_models_license(int argc, const char **argv, conv_model_store *s, bool j
 		cJSON_Delete(o);
 	}
 	return rc;
+}
+
+cli_conv_machine
+cli_conv_machine_read(conv_model_store *s)
+{
+	cli_conv_machine out = {};
+	conv_build_machine mc;
+	(void)conv_build_machine_read(conv_model_store_root(s), &mc);
+	out.ram_known = mc.phys_known;
+	out.ram_mb = mc.phys_mb;
+#ifdef _WIN32
+	out.windows = true;
+	IDXGIFactory1 *factory = nullptr;
+	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory))) {
+		return out;
+	}
+	IDXGIAdapter1 *adapter = nullptr;
+	HRESULT hr = S_OK;
+	for (UINT i = 0; SUCCEEDED(hr = factory->EnumAdapters1(i, &adapter)); i++) {
+		DXGI_ADAPTER_DESC1 d = {};
+		if (SUCCEEDED(adapter->GetDesc1(&d))) {
+			char name[256] = {0};
+			(void)WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, (int)sizeof(name) - 1, nullptr,
+			                          nullptr);
+			out.gpus.push_back({name, (uint32_t)d.VendorId,
+			                    (uint64_t)(d.DedicatedVideoMemory / (1024u * 1024u)),
+			                    (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0});
+		}
+		adapter->Release();
+	}
+	out.gpus_known = hr == DXGI_ERROR_NOT_FOUND; // the list was read to its end
+	factory->Release();
+#endif
+	return out;
 }
 
 void

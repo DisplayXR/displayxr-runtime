@@ -132,6 +132,7 @@ struct conv_pack_variant
 {
 	char id[48];
 	char backend[48];
+	char ep[64]; //!< the execution providers it runs on, "dml,openvino,cpu" ("" = not stated)
 	uint32_t file_count;
 	struct conv_pack_file files[CONV_STORE_MAX_FILES];
 };

@@ -939,6 +939,16 @@ conv_pack_parse(const char *json, const char *base_dir, struct conv_pack *out, c
 			struct conv_pack_variant *pv = &pm->variants[pm->variant_count];
 			jstr(v, "id", pv->id, sizeof(pv->id));
 			jstr(v, "backend", pv->backend, sizeof(pv->backend));
+			const cJSON *ep = NULL;
+			cJSON_ArrayForEach(ep, cJSON_GetObjectItemCaseSensitive(v, "ep"))
+			{
+				const size_t used = strlen(pv->ep);
+				if (cJSON_IsString(ep) && ep->valuestring[0] != '\0' &&
+				    used + strlen(ep->valuestring) + 2 <= sizeof(pv->ep)) {
+					(void)snprintf(pv->ep + used, sizeof(pv->ep) - used, "%s%s",
+					               used > 0 ? "," : "", ep->valuestring);
+				}
+			}
 			if (pv->id[0] == '\0') {
 				(void)snprintf(pv->id, sizeof(pv->id), "v%u", pm->variant_count);
 			}
