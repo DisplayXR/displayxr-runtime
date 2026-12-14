@@ -510,10 +510,11 @@ field's shape in `versions-bump.yml`.
 
 ## The `play` field
 
-DXR Play: an app that shows the games on a PC in 3D on a DisplayXR display. It has **no
-release yet**, so `versions.json` has no `play` field; its first release's bump adds it
-after `earthview_demo` (next section). Tags are `vX.Y.Z`. The repository and the asset
-name are provisional until that release: they are `COMPONENT_REPO_play` /
+DXR Play: an app that shows the games on a PC in 3D on a DisplayXR display. Its first
+release (v0.1.3) added the field after `earthview_demo` (through `FIRST_RELEASE_FIELDS`,
+next section). It is an ordinary pinned field since, and no longer in that table or in
+`COMPONENTS_AWAITING_FIRST_RELEASE`. Tags are `vX.Y.Z`. The repository and the asset
+name are `COMPONENT_REPO_play` /
 `COMPONENT_EXE_WINDOWS_play` in `scripts/lib/components.sh`, mirrored in
 `setup-displayxr.bat` and in the generator's table, and a test keeps the three equal.
 

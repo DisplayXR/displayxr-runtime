@@ -81,10 +81,9 @@ set "COMPONENT_REPO_tracking_open=DisplayXR/displayxr-tracking-open"
 set "COMPONENT_EXE_tracking_open=DisplayXROpenTrackingSetup-*.exe"
 set "COMPONENT_MARKER_tracking_open=HKLM\Software\DisplayXR\Plugins\OpenTracking"
 
-REM DXR Play: shows the games on this PC in 3D. Opt-in only (--with play). No
-REM release yet: its first release's bump adds the play field to versions.json.
-REM PROVISIONAL until then: the repository and the asset name (keep equal to
-REM scripts\lib\components.sh and scripts\gen_catalog.py).
+REM DXR Play: shows the games on this PC in 3D. Opt-in only (--with play). First
+REM release v0.1.3. Keep the repository and the asset name equal to
+REM scripts\lib\components.sh and scripts\gen_catalog.py.
 set "COMPONENT_REPO_play=DisplayXR/displayxr-play"
 set "COMPONENT_EXE_play=DXRPlaySetup-*.exe"
 set "COMPONENT_MARKER_play=HKLM\Software\DisplayXR\Play"
@@ -93,7 +92,7 @@ REM Components that may have NO pin in versions.json yet (no release). Mirrors
 REM COMPONENTS_AWAITING_FIRST_RELEASE in scripts\lib\components.sh; keep in sync.
 REM Empty while none does. Such a component is read with :read_pin_optional,
 REM everything else with :read_pin.
-set "COMPONENTS_AWAITING_FIRST_RELEASE=play"
+set "COMPONENTS_AWAITING_FIRST_RELEASE="
 
 set "COMPONENT_REPO_mcp_tools=DisplayXR/displayxr-mcp"
 set "COMPONENT_EXE_mcp_tools=DisplayXRMCPSetup-*.exe"
@@ -232,7 +231,7 @@ call :read_pin browser BROWSER_TAG
 call :read_pin leia_conversion LEIACONV_TAG
 call :read_pin ultraleap ULTRALEAP_TAG
 call :read_pin tracking_open OPENTRACKING_TAG
-call :read_pin_optional play PLAY_TAG
+call :read_pin play PLAY_TAG
 
 REM --- Staging dir ---
 set "STAGING=%TEMP%\dxr-setup-%RANDOM%%RANDOM%"
@@ -315,7 +314,7 @@ echo                     Also install the open camera tracking provider: head,
 echo                     eye and hand tracking from a webcam, with open models.
 echo                     ^(Opt-in: it uses the camera.^)
 echo   --with play       Also install DXR Play, which shows the games on this PC
-echo                     in 3D. ^(Opt-in. Skipped until its first release.^)
+echo                     in 3D. ^(Opt-in.^)
 echo   --with-demos      Also install each demo's prebuilt release installer
 echo                     ^(no build needed; demos with no Windows asset skip^).
 echo   --with-demo-sources

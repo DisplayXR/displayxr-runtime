@@ -82,10 +82,10 @@ class FirstRelease(unittest.TestCase):
             self.assertNotIn(field, real, f"{field} is pinned now: remove it from FIRST_RELEASE_FIELDS")
 
     def test_the_real_table_is_what_this_file_assumes(self):
-        # `play` (DXR Play) awaits its first release. The cases here run on
-        # synthetic fields all the same: keep them on fixtures and update this
-        # assertion when the table changes. `synth` is this class's fixture.
-        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {"play": "earthview_demo"})
+        # No component awaits its first release. The cases here run on synthetic
+        # fields: keep them on fixtures and update this assertion when the table
+        # changes. `synth` is this class's fixture.
+        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {})
         self.assertIn("leia_conversion", PINNED)
         self.assertNotIn("synth", PINNED)
 
@@ -194,14 +194,17 @@ class FirstRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             avb.apply(PINNED, "tracking_open", "v0.2.1")
 
-    def test_play_first_release_adds_the_field_then_bumps_it(self):
-        text, what = avb.apply(PINNED.replace(
-            '  "cnsdk_services"', '  "earthview_demo": "v0.1.0",\n  "cnsdk_services"'), "play", "v1.0.0")
-        self.assertEqual(what, "added")
-        self.assertIn('  "earthview_demo": "v0.1.0",\n  "play": "v1.0.0",\n  "cnsdk_services"', text)
-        text2, what = avb.apply(text, "play", "v1.0.1")
+    def test_play_left_the_table_after_v0_1_3(self):
+        # play's first release (v0.1.3) added its field; it now bumps in place on
+        # the real file and is refused where it is absent.
+        self.assertNotIn("play", avb.FIRST_RELEASE_FIELDS)
+        real = (REPO_ROOT / "versions.json").read_text(encoding="utf-8")
+        self.assertIn('"play"', real)
+        text, what = avb.apply(real, "play", "v9.9.9")
         self.assertEqual(what, "bumped")
-        self.assertEqual(text2.count('"play"'), 1)
+        self.assertEqual(len(text.splitlines()), len(real.splitlines()))
+        with self.assertRaises(ValueError):
+            avb.apply(PINNED, "play", "v0.1.4")
 
     def test_real_file_accepts_a_first_release_field(self):
         # The insertion path on the real file, with synthetic fields: one whose
