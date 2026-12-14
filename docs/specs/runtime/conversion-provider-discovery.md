@@ -1188,8 +1188,18 @@ variant's files), `local_build` {`recipe`, `variant`, `tool` {`id`, `catalog_id`
 `os`[]}, `download_size`, `sources`[{`role`, `size`, `url`, `license` {`id`, `name`, `link`,
 `text` (absolute path), `text_sha256`, `text_verified`, `accepted`, `accepted_at`}}]} and
 `license_accepted`; and at the root `research` {`allow_research_only`, `locked_off`} and
-`machine` {`phys_mb`, `free_mb`, `os`, `os_version`}, the store volume's free space).
+`machine` {`phys_mb`, `free_mb`, `os`, `os_version`}, the store volume's free space; on Windows also
+`gpus`[{`name`, `dedicated_mb`, `software`}]).
 
+- **Recommended for this PC.** Where a pack's `defaults` offer a choice between buildable models, the
+  CLI marks one: `recommended` (bool) and `recommend_note` (one plain line: why, or what is different
+  about the others) on each of them. The Dashboard shows that model with its Build button and keeps the
+  others under a closed "Other models"; it decides nothing itself. The mark comes from the pack (the
+  low / medium / high default, each variant's `ep`) and the machine (memory, graphics adapters), never
+  from the provider's current answer, which depends on what is already built. The memory limits mirror
+  the open provider's ranking (`cli_conv_models_recommend.h`, `oc_rank.h` there): change them together.
+  It is a hint: what runs stays the provider's choice. Both fields are absent on a PC the CLI cannot
+  classify and outside Windows, and every model is then listed as before.
 - **Badge:** `Research preview (non-commercial)`. Title: the model name; a line "Built on this PC
   from the official file. DisplayXR does not host this model." and "Model and licence: <source
   licence `name`>" with `license.link` as a link. (The pack names no licence owner as a field,

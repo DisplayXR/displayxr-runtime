@@ -1149,17 +1149,37 @@ public sealed class ComponentsPage : Page
     private TextBlock? _buildText;
     private ProgressBar? _buildBar;
 
-    /// <summary>One row per buildable model: badge, what it is, its facts, the licence text, the tick, the action.</summary>
+    private const string OtherModelsKey = "conversion_models/other";
+
+    /// <summary>
+    /// One row per buildable model: badge, what it is, its facts, the licence text, the tick, the action.
+    /// The one recommended for this PC is shown; the others wait under "Other models" (open while one builds).
+    /// </summary>
     private Control? BuildRows()
     {
         if (Ctx.ModelBuilds is not { Models.Count: > 0 } list) return null;
         var col = U.VStack(18);
-        foreach (var m in list.Models)
+        void Add(BuildableModel m)
         {
             var row = ModelBuildRow.For(m, list, Ctx.BuildTicked(m.Key), Ctx.BuildingKey == m.Key, ModelBuildRow.ReadFile,
                                         ModelBuildRow.DriveOf(list.StoreRoot));
             col.Children.Add(BuildRow(row, list));
         }
+        var (shown, other) = list.Split();
+        foreach (var m in shown) Add(m);
+        if (other.Count == 0) return col;
+        bool building = other.Any(m => m.Key == Ctx.BuildingKey);
+        bool open = building || _expanded.Contains(OtherModelsKey);
+        var label = ModelBuildList.OtherLabel(other);
+        if (building) col.Children.Add(U.Wrapped(label, "value"));
+        else
+        {
+            var toggle = U.Button(open ? $"Hide: {label}" : label, () => Toggle(OtherModelsKey), "link");
+            AutomationProperties.SetName(toggle, open ? $"Hide {label}" : $"Show {label}");
+            col.Children.Add(toggle);
+        }
+        if (open)
+            foreach (var m in other) Add(m);
         return col;
     }
 
@@ -1169,9 +1189,11 @@ public sealed class ComponentsPage : Page
         var name = U.Wrapped(r.Title, "value");
         name.FontWeight = FontWeight.SemiBold;
         var head = U.Flow(8, 4, name);
+        if (m.Recommended) U.AddFlow(head, U.Chip(ModelBuildRow.RecommendedText, Level.Ok), 6, 4);
         U.AddFlow(head, U.Chip(r.Badge, Level.Info), 6, 4);
         if (m.Installed) U.AddFlow(head, U.Chip("Installed", Level.Ok), 6, 4);
         var col = U.VStack(8, head);
+        if (m.RecommendNote.Length > 0) col.Children.Add(U.Wrapped(m.RecommendNote, "value"));
         col.Children.Add(U.Wrapped(r.Lines[0], "soft"));
         foreach (var l in m.Licences)
         {

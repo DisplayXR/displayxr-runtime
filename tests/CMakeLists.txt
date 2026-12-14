@@ -65,6 +65,7 @@ set(tests
     tests_cli_conv_run_math
     tests_cli_conv_warm_plan
     tests_cli_conv_models_pick
+    tests_cli_conv_models_recommend
     tests_cli_lever_catalog
     tests_cli_input_predict
     tests_ipc_macos_keys
@@ -1594,6 +1595,11 @@ target_link_libraries(tests_cli_conv_warm_plan PRIVATE xrt-interfaces)
 target_include_directories(tests_cli_conv_models_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
 target_link_libraries(tests_cli_conv_models_pick PRIVATE xrt-interfaces displayxr::conversion_store)
 set_target_properties(tests_cli_conv_models_pick PROPERTIES CXX_STANDARD 17)
+
+# `conv models list`: the locally built model that suits this PC. Header-only.
+target_include_directories(tests_cli_conv_models_recommend PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
+target_link_libraries(tests_cli_conv_models_recommend PRIVATE xrt-interfaces displayxr::conversion_store)
+set_target_properties(tests_cli_conv_models_recommend PROPERTIES CXX_STANDARD 17)
 
 # perf-settings Phase 2A: the generated Tier 1/2 lever catalog behind
 # `perf list --all` (scripts/gen_lever_catalog.py). Header-only data; aux_util
