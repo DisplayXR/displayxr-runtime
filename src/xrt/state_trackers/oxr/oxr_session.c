@@ -1285,6 +1285,38 @@ oxr_session_window_visibility_init(struct oxr_logger *log, struct oxr_session *s
 	}
 }
 
+//! #3005: a demoted session submits no frames; the hub's keep-tracking hears it here.
+static void
+window_visibility_demoted_to_compositor(struct oxr_session *sess, bool demoted)
+{
+	if (sess->xcn == NULL) {
+		return;
+	}
+	struct xrt_compositor *xc = &sess->xcn->base;
+#ifdef XRT_HAVE_D3D11_NATIVE_COMPOSITOR
+	if (sess->is_d3d11_native_compositor) {
+		comp_d3d11_compositor_set_session_demoted(xc, demoted);
+	}
+#endif
+#ifdef XRT_HAVE_D3D12_NATIVE_COMPOSITOR
+	if (sess->is_d3d12_native_compositor) {
+		comp_d3d12_compositor_set_session_demoted(xc, demoted);
+	}
+#endif
+#ifdef XRT_HAVE_GL_NATIVE_COMPOSITOR
+	if (sess->is_gl_native_compositor) {
+		comp_gl_compositor_set_session_demoted(xc, demoted);
+	}
+#endif
+#ifdef XRT_HAVE_VK_NATIVE_COMPOSITOR
+	if (sess->is_vk_native_compositor) {
+		comp_vk_native_compositor_set_session_demoted(xc, demoted);
+	}
+#endif
+	(void)xc;
+	(void)demoted;
+}
+
 void
 oxr_session_window_visibility_apply(struct oxr_logger *log, struct oxr_session *sess, const struct u_wv_report *r)
 {
@@ -1310,6 +1342,7 @@ oxr_session_window_visibility_apply(struct oxr_logger *log, struct oxr_session *
 	    u_wv_report_should_demote(sess->window_visibility.opted_in, sess->window_visibility.force, r);
 	if (demote != sess->window_visibility.demoted) {
 		sess->window_visibility.demoted = demote;
+		window_visibility_demoted_to_compositor(sess, demote);
 		U_LOG_W("ADR-062: session %s (window %s, %s%s)",
 		        demote ? "demoted: held at SYNCHRONIZED, shouldRender false"
 		               : "released: back to VISIBLE then FOCUSED",

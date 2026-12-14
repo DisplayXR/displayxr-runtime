@@ -19198,6 +19198,24 @@ comp_vk_native_compositor_window_visibility(struct xrt_compositor *xc)
 	return xc != NULL ? vk_comp(xc)->visibility : NULL;
 }
 
+void
+comp_vk_native_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+#ifdef XRT_OS_WINDOWS
+	if (xc == NULL) {
+		return;
+	}
+	struct comp_vk_native_compositor *c = vk_comp(xc);
+	// The split's lifetime is guarded by it, as in vk_visibility_changed.
+	os_mutex_lock(&c->dp_swap_mutex);
+	comp_hub_d3d11_set_session_demoted(c->split, demoted);
+	os_mutex_unlock(&c->dp_swap_mutex);
+#else
+	(void)xc;
+	(void)demoted;
+#endif
+}
+
 bool
 comp_vk_native_compositor_has_weaver(struct xrt_compositor *xc)
 {

@@ -500,6 +500,15 @@ const struct u_window_visibility *
 comp_d3d11_compositor_window_visibility(struct xrt_compositor *xc);
 
 /*!
+ * #3005: the session was demoted for its hidden window (ADR-062 D4) or
+ * released; forwarded to the hub, which owns keep-tracking. App thread.
+ *
+ * @ingroup comp_d3d11
+ */
+void
+comp_d3d11_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted);
+
+/*!
  * Select the eye-tracking control mode (MANAGED=0 / MANUAL=1) on the display
  * processor — the policy counterpart to @ref
  * comp_d3d11_compositor_request_display_mode. No-op if the DP doesn't react.
