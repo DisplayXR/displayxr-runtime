@@ -372,7 +372,9 @@ def _tracker_problem():
         c = check_tracker()
     except Exception:  # noqa: BLE001  a check that cannot run is no evidence either way
         return None
-    return None if c.get("ok") else f"the SR tracker's camera is down ({c.get('detail') or 'see --check'})"
+    # only a check that found the camera down counts: ok None ("not checked", e.g. no tracker log
+    # where the check looks) is no evidence either way (review on #2988)
+    return f"the SR tracker's camera is down ({c.get('detail') or 'see --check'})" if c.get("ok") is False else None
 
 
 def main(argv=None):
