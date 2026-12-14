@@ -29,6 +29,7 @@ static const struct dxr_vendor_rule k_rules[] = {
         .url_dir = "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/tracking-software/",
         .file_prefix = "tracking-software-windows-",
         .file_suffix = ".exe",
+        .service = "UltraleapTracking",
     },
 };
 
@@ -47,6 +48,17 @@ dxr_vendor_rule_find(const char *id)
 {
 	for (size_t i = 0; id != NULL && i < sizeof(k_rules) / sizeof(k_rules[0]); i++) {
 		if (strcmp(k_rules[i].id, id) == 0) {
+			return &k_rules[i];
+		}
+	}
+	return NULL;
+}
+
+const struct dxr_vendor_rule *
+dxr_vendor_rule_for(const char *item_id, const char *prereq_name)
+{
+	for (size_t i = 0; item_id != NULL && prereq_name != NULL && i < sizeof(k_rules) / sizeof(k_rules[0]); i++) {
+		if (strcmp(k_rules[i].item_id, item_id) == 0 && strcmp(k_rules[i].prereq_name, prereq_name) == 0) {
 			return &k_rules[i];
 		}
 	}

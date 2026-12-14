@@ -306,6 +306,13 @@ env_service_exists(void *u, const char *name)
 	return dxr_service_exists(name);
 }
 
+static bool
+env_service_absent(void *u, const char *name)
+{
+	(void)u;
+	return dxr_service_absent(name);
+}
+
 void
 dxr_os_env_init(struct dxr_env *env)
 {
@@ -314,6 +321,7 @@ dxr_os_env_init(struct dxr_env *env)
 	env->reg_key_exists = env_reg_key_exists;
 	env->file_exists = env_file_exists;
 	env->service_exists = env_service_exists;
+	env->service_absent = env_service_absent;
 }
 
 bool

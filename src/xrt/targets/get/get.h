@@ -193,6 +193,10 @@ dxr_reg_key_exists(const char *key);
 //! true when a Windows service of that name is installed (running or not).
 bool
 dxr_service_exists(const char *name);
+
+//! true only when Windows answered that there is no such service; false when it could not be asked.
+bool
+dxr_service_absent(const char *name);
 #endif
 
 #ifdef __cplusplus

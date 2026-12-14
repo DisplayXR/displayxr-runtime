@@ -71,6 +71,7 @@ struct Machine
 	bool prior_terms = true; // AcceptedTerms\<any>\Sha256 = SHA_TERMS_FIXTURE, unless sz says otherwise
 	std::map<std::string, uint32_t, NoCase> dword; // "key|value" -> data
 	std::set<std::string, NoCase> keys, files, services;
+	bool services_readable = true;
 	std::vector<dxr_edid_id> edids;
 	std::vector<dxr_usb_id> usb;
 	std::map<std::string, dxr_receipt> receipts;
@@ -123,6 +124,10 @@ struct Machine
 		e.file_exists = [](void *u, const char *p) { return static_cast<Machine *>(u)->files.count(p) > 0; };
 		e.service_exists = [](void *u, const char *s) {
 			return static_cast<Machine *>(u)->services.count(s) > 0;
+		};
+		e.service_absent = [](void *u, const char *s) {
+			auto *mm = static_cast<Machine *>(u);
+			return mm->services_readable && mm->services.count(s) == 0;
 		};
 		e.edids = [](void *u, dxr_edid_id *out, int max) {
 			auto &v = static_cast<Machine *>(u)->edids;
@@ -4370,8 +4375,24 @@ TEST_CASE("vendor setup: listed for a front end, never planned", "[get][vendor]"
 		}
 	}
 
+	// Its file alone, left behind by an uninstaller: still missing, and still offered.
+	m.files.insert("C:\\UL\\LeapC.dll");
+	{
+		auto q = prereq();
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q.get(), "met")));
+		CHECK(cJSON_GetObjectItem(q.get(), "vendor_setup") != nullptr);
+	}
+	// The services cannot be read: the file decides, as before.
+	m.services_readable = false;
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(prereq().get(), "met")));
+	m.services_readable = true;
+	// The service alone is not enough either.
+	m.services.insert("UltraleapTracking");
+	m.files.clear();
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(prereq().get(), "met")));
 	// Present: nothing to offer.
 	m.files.insert("C:\\UL\\LeapC.dll");
+	CHECK(cJSON_IsTrue(cJSON_GetObjectItem(prereq().get(), "met")));
 	CHECK(cJSON_GetObjectItem(prereq().get(), "vendor_setup") == nullptr);
 
 	// `vendor-setup <id>` finds it by that id only.

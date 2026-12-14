@@ -952,13 +952,19 @@ usage(void)
 	    "      48 installed but its installer reported a problem, 51 must not be elevated\n");
 }
 
-//! The prerequisite `vendor-setup` is about, looked for with the catalog's detect rules.
+struct vendor_ask
+{
+	const char *item_id;
+	const cJSON *req;
+};
+
+//! Whether the prerequisite `vendor-setup` is about is here, as `list` judges it.
 static bool
 vendor_present(void *user)
 {
 	char why[256];
-	return dxr_detect_rules(cJSON_GetObjectItemCaseSensitive((const cJSON *)user, "detect"), &k_env, false, why,
-	                        sizeof(why));
+	const struct vendor_ask *a = user;
+	return dxr_external_present(a->item_id, a->req, &k_env, why, sizeof(why));
 }
 
 /*!
@@ -976,7 +982,8 @@ cmd_vendor_setup(const struct dxr_catalog *c, const char *id)
 		dxr_log("%s: %s\n", id, why);
 		return DXR_GET_NOT_FETCHABLE;
 	}
-	return dxr_os_vendor_setup(&s, vendor_present, (void *)req);
+	struct vendor_ask ask = {s.rule->item_id, req};
+	return dxr_os_vendor_setup(&s, vendor_present, &ask);
 }
 
 /*!

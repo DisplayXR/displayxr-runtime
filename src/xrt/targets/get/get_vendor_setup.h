@@ -43,6 +43,12 @@ struct dxr_vendor_rule
 	const char *url_dir;
 	const char *file_prefix;
 	const char *file_suffix;
+	/*!
+	 * A Windows service the software always registers. Where Windows says there
+	 * is none, the prerequisite is missing whatever the catalog's `detect`
+	 * found: an uninstaller can leave a file in use behind.
+	 */
+	const char *service;
 };
 
 //! A catalog's `vendor_setup`, checked against its rule.
@@ -56,6 +62,10 @@ struct dxr_vendor_setup
 	uint64_t size;
 	char after[400]; //!< what the user does once it is installed (text only), "" when none
 };
+
+//! The rule about prerequisite @p prereq_name of item @p item_id, or NULL.
+const struct dxr_vendor_rule *
+dxr_vendor_rule_for(const char *item_id, const char *prereq_name);
 
 //! The rule of @p id, or NULL: an id that is not compiled in names nothing dxr-get will run.
 const struct dxr_vendor_rule *

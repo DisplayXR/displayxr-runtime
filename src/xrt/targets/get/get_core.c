@@ -1859,6 +1859,21 @@ terms_requires(char *out, size_t cap, const char *who, const char *name)
 }
 
 bool
+dxr_external_present(const char *item_id, const cJSON *req, const struct dxr_env *env, char *why, size_t why_size)
+{
+	if (!dxr_detect_rules(jarr(req, "detect"), env, false, why, why_size)) {
+		return false;
+	}
+	const struct dxr_vendor_rule *rule = dxr_vendor_rule_for(item_id, jstr(req, "name"));
+	if (rule != NULL && rule->service != NULL && env->service_absent != NULL &&
+	    env->service_absent(env->user, rule->service)) {
+		(void)snprintf(why, why_size, "files are there, but not its service %s", rule->service);
+		return false;
+	}
+	return true;
+}
+
+bool
 dxr_find_vendor_setup(const struct dxr_catalog *c,
                       const char *id,
                       struct dxr_vendor_setup *out,
@@ -2366,7 +2381,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		const char *name = jstr(r, "name") ? jstr(r, "name") : "(unnamed prerequisite)";
 		const cJSON *asset = jobj(jobj(r, "asset"), dxr_platform());
 		char why[256], rwhy[256], inst[64] = {0};
-		const bool met = dxr_detect_rules(jarr(r, "detect"), b->env, false, why, sizeof(why));
+		const bool met = dxr_external_present(dxr_item_id(item), r, b->env, why, sizeof(why));
 		// A copy that is present may be one the catalog replaces (`replace`):
 		// an internal or research edition, never one newer than the catalog's.
 		const bool replaceable =

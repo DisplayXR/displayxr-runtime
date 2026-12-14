@@ -476,7 +476,10 @@ In order; any failure stops there:
 
 1. An elevated `dxr-get` refuses (51). The vendor's installer asks for permission itself, so the
    Windows prompt names the vendor, and nothing of ours passes elevation on to it.
-2. Already there by the prerequisite's `detect` rules: nothing to do (0).
+2. Already there: nothing to do (0). "There" means the prerequisite's `detect` rules match **and**
+   Windows does not say the software's service (`UltraleapTracking`, in the compiled rule) is
+   absent: an uninstaller can leave a file in use behind. If Windows cannot be asked, the rules
+   alone decide. `list` judges the same way.
 3. The file is downloaded to `%LOCALAPPDATA%\DisplayXR\VendorSetup`, never to the machine's
    download cache. The catalog's URL must **equal** the compiled pattern filled in with the
    catalog's version (digits and dots). A redirect is refused, not followed. A broken download is
@@ -485,7 +488,7 @@ In order; any failure stops there:
    SHA-256 and Authenticode are read through that handle. The signer's common name **and**
    organisation must each equal the compiled ones in full. A file that fails is deleted (21).
 5. With the handle still held, the file is opened through the shell: window shown, no arguments.
-6. When it ends, the `detect` rules are asked again, for up to ten seconds, and must match twice in
+6. When it ends, the same is asked again, for up to ten seconds, and must match twice in
    a row. **The exit code alone never means installed.** A download that was not used is kept for
    the next try.
 

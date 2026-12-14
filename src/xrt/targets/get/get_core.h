@@ -159,6 +159,8 @@ struct dxr_env
 	bool (*reg_key_exists)(void *user, const char *key);
 	bool (*file_exists)(void *user, const char *path);
 	bool (*service_exists)(void *user, const char *name);
+	//! Windows says there is no such service. false when it could not be asked. Optional.
+	bool (*service_absent)(void *user, const char *name);
 	int (*edids)(void *user, struct dxr_edid_id *out, int max);
 	//! Present USB devices' VID:PIDs (the `usb` detect rule, #2737).
 	int (*usb)(void *user, struct dxr_usb_id *out, int max);
@@ -779,6 +781,14 @@ dxr_accepter_pick(const struct dxr_session_user *own, char *out, size_t cap, uin
  */
 bool
 dxr_terms_copy_name(const char *sha256, char *out, size_t cap);
+
+/*!
+ * Whether external requirement @p req of item @p item_id is on this machine:
+ * its `detect` rules, and for a prerequisite with a compiled vendor rule that
+ * Windows does not say its service is absent (dxr_vendor_rule::service).
+ */
+bool
+dxr_external_present(const char *item_id, const cJSON *req, const struct dxr_env *env, char *why, size_t why_size);
 
 /*!
  * `dxr-get vendor-setup <id>`: the compiled rule's own item and prerequisite
