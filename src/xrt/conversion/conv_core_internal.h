@@ -103,7 +103,21 @@ struct conv_stream
 	/* Provider side (dispatcher thread only). */
 	uint64_t pstream;
 	bool pstream_created;
-	bool pstream_failed;
+	/*!
+	 * The provider refused stream_create (conv_stream.c "Refused creates").
+	 * Never final: the frame stays pending and the create is retried on a
+	 * backoff, then on the next change of the provider or resumed submission.
+	 */
+	struct
+	{
+		uint32_t count;       //!< refusals since the last accepted create; 0 = none standing
+		uint32_t attempts;    //!< refusals in the current backoff series
+		uint64_t last_ns;     //!< when the last one was
+		uint64_t due_ns;      //!< next attempt; UINT64_MAX = series spent, wait for a change
+		uint32_t change_seen; //!< conv_host_slot::change_count the last attempt ran under
+		bool spent_logged;
+	} refused;
+	uint64_t last_commit_ns; //!< the producer's last committed frame
 	struct conv_host *pstream_host;
 	uint32_t pstream_epoch; //!< host epoch the provider stream lives in
 
@@ -235,6 +249,9 @@ struct conv_host_slot
 	bool rewarm_evicted;
 	uint32_t restarts; //!< LOST events seen (diagnostics)
 	uint64_t generation_seen;
+	//! Bumped on every describe and row state change of this provider: a
+	//! refused stream_create is worth asking again.
+	uint32_t change_count;
 };
 
 //! Host lifecycle events, queued by the listener and applied by the control thread.

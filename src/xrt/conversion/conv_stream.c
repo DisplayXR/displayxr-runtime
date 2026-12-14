@@ -29,6 +29,29 @@
 //! Throttle of the per-stream INFO stats line (discovery spec §7.4: 10 s).
 #define CONV_STATS_LOG_NS (10ull * 1000000000ull)
 
+/*!
+ * @name Refused creates
+ *
+ * stream_create answers one code for "not now" and "never", so a refusal is
+ * never taken as final. The usual transient one: a stream composed while its
+ * row was WARMING asks for what the pre-READY describe declared, the row turns
+ * READY, and the describe that takes an output back arrives a moment later.
+ * The frame stays pending (a still image's producer may never send another),
+ * every attempt uses the pipeline refined against the current describe, and
+ * attempts back off: 100 ms doubling, CONV_REFUSED_MAX_ATTEMPTS in a row
+ * (about 50 s), then none until something changes: the provider's describe or
+ * a row state (conv_host_slot::change_count), its host process, or a producer
+ * that resumes after a pause (the user asking for the conversion again).
+ * @{
+ */
+#define CONV_REFUSED_FIRST_NS (100ull * 1000000ull)
+#define CONV_REFUSED_MAX_ATTEMPTS 10u
+//! From this many refusals in a row on, the observer's depth (optional, never
+//! published) is not asked for: it must not cost the stream its views.
+#define CONV_REFUSED_DROP_OPTIONAL 4u
+#define CONV_REFUSED_RESUME_NS (1000ull * 1000000ull)
+/*! @} */
+
 static uint64_t
 now_ns(void)
 {
@@ -274,7 +297,7 @@ release_provider_side(struct conv_core *core, struct conv_stream *st)
 		conv_host_call(host, &cmd);
 	}
 	st->pstream_created = false;
-	st->pstream_failed = false;
+	memset(&st->refused, 0, sizeof(st->refused));
 	st->pstream_host = NULL;
 	for (uint32_t i = 0; i < U_LIFT_INPUT_SLOTS; i++) {
 		if (st->in[i].reg_host != NULL && conv_host_get_epoch(st->in[i].reg_host) != st->in[i].reg_epoch) {
@@ -440,15 +463,78 @@ conv_streams_rebind_check(struct conv_core *core)
  *
  */
 
-static bool
-ensure_pstream(
-    struct conv_core *core, struct conv_stream *st, struct conv_host *host, uint32_t epoch, uint32_t w, uint32_t h)
+//! A refusal is standing: start a new backoff series, at @p due_ns.
+static void
+refused_restart(struct conv_stream *st, uint64_t due_ns)
 {
-	if (st->pstream_created && st->pstream_host == host && st->pstream_epoch == epoch) {
+	st->refused.attempts = 0;
+	st->refused.due_ns = due_ns;
+}
+
+//! The provider refused stream_create (dispatcher thread, streams_mtx not held).
+static void
+note_refused(struct conv_core *core, struct conv_stream *st, uint32_t epoch, uint32_t asked, xrt_result_t r)
+{
+	os_mutex_lock(&core->streams_mtx); // a commit may restart the series
+	const uint64_t t = now_ns();
+	st->pstream_epoch = epoch;
+	st->refused.count++;
+	st->refused.attempts++;
+	st->refused.last_ns = t;
+	const bool spent = st->refused.attempts >= CONV_REFUSED_MAX_ATTEMPTS;
+	st->refused.due_ns = spent ? UINT64_MAX : t + (CONV_REFUSED_FIRST_NS << (st->refused.attempts - 1u));
+	const uint32_t count = st->refused.count;
+	const bool say_spent = spent && !st->refused.spent_logged;
+	st->refused.spent_logged = st->refused.spent_logged || spent;
+	os_mutex_unlock(&core->streams_mtx);
+	// Two lines at most until the provider accepts, whatever restarts the series.
+	if (count == 1) {
+		U_LOG_W(
+		    "[conv] stream %llu: provider refused stream_create (cap %u, result %d, outputs asked 0x%x); the "
+		    "frame is kept, retrying",
+		    (unsigned long long)st->id, st->bind.cap_id, (int)r, asked);
+	} else if (say_spent) {
+		U_LOG_W(
+		    "[conv] stream %llu: provider still refuses stream_create after %u attempts (cap %u, result %d, "
+		    "outputs asked 0x%x); next attempt when the provider changes or submission resumes",
+		    (unsigned long long)st->id, count, st->bind.cap_id, (int)r, asked);
+	}
+}
+
+/*! May a stream whose create was refused be asked for again now? Both
+ *  streams_mtx and registry_mtx held. */
+static bool
+refused_due_locked(struct conv_core *core, struct conv_stream *st)
+{
+	const uint32_t change = core->hosts[st->bind.provider].change_count;
+	if (st->refused.count == 0) {
+		st->refused.change_seen = change;
 		return true;
 	}
-	if (st->pstream_failed) {
-		return false;
+	struct conv_host *host = conv_core_host(core, st->bind.provider);
+	const uint32_t epoch = host != NULL ? conv_host_get_epoch(host) : 0u;
+	if (change != st->refused.change_seen || epoch != st->pstream_epoch) {
+		// Soon, but never faster than the first backoff step: a provider
+		// that changes on every refusal must not be asked in a loop.
+		st->refused.change_seen = change;
+		st->pstream_epoch = epoch;
+		refused_restart(st, st->refused.last_ns + CONV_REFUSED_FIRST_NS);
+	}
+	return now_ns() >= st->refused.due_ns;
+}
+
+static bool
+ensure_pstream(struct conv_core *core,
+               struct conv_stream *st,
+               struct conv_host *host,
+               uint32_t epoch,
+               uint32_t w,
+               uint32_t h,
+               bool *out_refused)
+{
+	*out_refused = false;
+	if (st->pstream_created && st->pstream_host == host && st->pstream_epoch == epoch) {
+		return true;
 	}
 	struct xrt_conv_stream_info info;
 	memset(&info, 0, sizeof(info));
@@ -472,11 +558,17 @@ ensure_pstream(
 		    conv_host_is_down(host)) {
 			return false; // the host died / is down: retried on the next incarnation
 		}
-		st->pstream_failed = true;
-		st->pstream_epoch = epoch;
-		U_LOG_W("[conv] stream %llu: provider refused stream_create (cap %u, result %d)",
-		        (unsigned long long)st->id, st->bind.cap_id, (int)r);
+		note_refused(core, st, epoch, info.outputs, r);
+		*out_refused = true;
 		return false;
+	}
+	if (st->refused.count != 0) {
+		U_LOG_W(
+		    "[conv] stream %llu: provider accepted stream_create after %u refusal(s) (cap %u, outputs 0x%x)",
+		    (unsigned long long)st->id, st->refused.count, st->bind.cap_id, info.outputs);
+		os_mutex_lock(&core->streams_mtx);
+		memset(&st->refused, 0, sizeof(st->refused));
+		os_mutex_unlock(&core->streams_mtx);
 	}
 	st->pstream = cmd.stream;
 	st->pstream_created = true;
@@ -868,9 +960,6 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 		U_LOG_W("[conv] stream %llu: provider stream re-opened on the restarted host (epoch %u)",
 		        (unsigned long long)st->id, epoch);
 	}
-	if (st->pstream_failed && st->pstream_epoch != epoch) {
-		st->pstream_failed = false; // a refusal by a dead incarnation is not final
-	}
 
 	struct convert_snapshot s;
 	memset(&s, 0, sizeof(s));
@@ -906,7 +995,8 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 	struct conv_pipeline_frame *pf = (struct conv_pipeline_frame *)calloc(1, sizeof(*pf));
 	xrt_result_t pr = XRT_SUCCESS;
 	ok = ok && host != NULL && pf != NULL;
-	ok = ok && ensure_pstream(core, st, host, epoch, meta.width, meta.height);
+	bool refused = false;
+	ok = ok && ensure_pstream(core, st, host, epoch, meta.width, meta.height, &refused);
 	ok = ok && register_in(st, &st->in[in_slot], host, epoch, &pf->in);
 	struct conv_ring_slot *o = out_slot >= 0 ? &st->out[out_slot] : NULL;
 	ok = ok && o != NULL && ensure_targets(core, st, o, host, epoch, meta.width, meta.height);
@@ -1074,7 +1164,9 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 
 	// S8: publish.
 	os_mutex_lock(&core->streams_mtx);
-	if (host_down) {
+	// A refused create never saw the frame either: it waits for the next
+	// attempt (gate_locked), unless the producer sends a newer one.
+	if (host_down || refused) {
 		u_lift_mailbox_return_input(&st->mb, in_slot);
 	} else {
 		u_lift_mailbox_finish_input(&st->mb, in_slot);
@@ -1196,11 +1288,16 @@ gate_locked(struct conv_core *core, struct conv_stream *st)
 	// is refined asynchronously (the control thread re-describes when the
 	// host's generation moves), so the first READY pass may still see the
 	// pre-READY capability and the row can gain the output a moment later.
-	// Never latch for the stream's life (#2025, lifted-rect cursor).
-	if (ready && (st->pipe.provisional || st->unsatisfied)) {
+	// Never latch for the stream's life (#2025, lifted-rect cursor). Nor does
+	// the pipeline settle before the provider took the stream: the same late
+	// describe can take back an output the first pass still saw (the observer's
+	// depth), and a create asking for it is refused every time.
+	if (ready && (st->pipe.provisional || st->unsatisfied || !st->pstream_created)) {
 		struct xrt_conv_capability cap;
 		if (conv_core_row_cap_locked(core, st->bind.provider, st->bind.cap_id, &cap)) {
 			const bool was_unsatisfied = st->unsatisfied;
+			st->pipe.observer_depth = st->req.observers && conv_task_produces_views(st->req.task) &&
+			                          st->refused.attempts < CONV_REFUSED_DROP_OPTIONAL;
 			if (conv_pipeline_refine(&st->pipe, st->req.required_outputs, &cap)) {
 				st->unsatisfied = false;
 				if (was_unsatisfied) {
@@ -1222,6 +1319,7 @@ gate_locked(struct conv_core *core, struct conv_stream *st)
 			}
 		}
 	}
+	ready = ready && refused_due_locked(core, st);
 	os_mutex_unlock(&core->registry_mtx);
 	if (st->unsatisfied) {
 		drain_pending_locked(st);
@@ -1745,8 +1843,13 @@ conv_core_stream_commit_submit(struct conv_core *core,
 		st->discontinuity_pending = true;
 	}
 	const struct xrt_conv_image *img = &st->in[slot].images[0];
+	const uint64_t t = now_ns();
+	if (st->refused.count != 0 && t - st->last_commit_ns >= CONV_REFUSED_RESUME_NS) {
+		refused_restart(st, t); // asked for again after a pause (clients keep their stream)
+	}
+	st->last_commit_ns = t;
 	const uint64_t fid =
-	    u_lift_mailbox_commit_submit(&st->mb, slot, frame->source_time, now_ns(), img->width, img->height);
+	    u_lift_mailbox_commit_submit(&st->mb, slot, frame->source_time, t, img->width, img->height);
 	signal_lane_locked(core, st->bind.provider);
 	os_mutex_unlock(&core->streams_mtx);
 	if (out_frame_id != NULL) {

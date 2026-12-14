@@ -141,6 +141,9 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 
 	if ((r & CONV_RD_CHANGED) != 0) {
 		core->status_gen++;
+		if (provider < CONV_REGISTRY_MAX_PROVIDERS) {
+			core->hosts[provider].change_count++;
+		}
 		U_LOG_W("[conv] %s cap %u (%s): %s -> %s%s%s", core->reg.providers[provider].id, cap_id,
 		        conv_task_name(row->cap.task), conv_state_name(prev), conv_state_name(row->rd.state),
 		        row->rd.reason != 0 ? " reason=" : "",
@@ -750,6 +753,9 @@ describe_locked(struct conv_core *core, uint32_t provider)
 	if (host != NULL) {
 		conv_host_refresh_caps(host);
 		core->hosts[provider].generation_seen = conv_host_get_generation(host);
+	}
+	if (provider < CONV_REGISTRY_MAX_PROVIDERS) {
+		core->hosts[provider].change_count++;
 	}
 	core->conv_gen++;
 	core->status_gen++;
