@@ -2516,9 +2516,9 @@ TEST_CASE("install --default: the recommended set plus high-confidence hardware"
 
 TEST_CASE("research items (§5.6.6): never pre-ticked, badged, and installing one builds nothing")
 {
-	// The model builder as the catalog lists it, plus the two keys a catalog
-	// must not give a research item (recommended, a high-confidence detect
-	// rule): dxr-get still never selects it on its own.
+	// A research item (a model_builder-class fixture), plus the two keys a
+	// catalog must not give a research item (recommended, a high-confidence
+	// detect rule): dxr-get still never selects it on its own.
 	std::string body = V2;
 	const size_t end = body.rfind("\n ]\n}");
 	REQUIRE(end != std::string::npos);
@@ -2576,6 +2576,57 @@ TEST_CASE("research items (§5.6.6): never pre-ticked, badged, and installing on
 	CHECK(std::string(path) == "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version");
 	m.sz[path] = "1.0.0";
 	CHECK(plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL).todo == 0);
+}
+
+TEST_CASE("the model builder (§5.6.6) is not a research item, and is never in a default set")
+{
+	// As the catalog lists it: no `research`, no `recommended`, no detect rule.
+	// The badge belongs to the research-only models it builds, not to the tool;
+	// the ordinary rules keep it out of install --default and the ensure-for pass.
+	std::string body = V2;
+	const size_t end = body.rfind("\n ]\n}");
+	REQUIRE(end != std::string::npos);
+	body.insert(end, R"json(,
+  { "id": "open-conversion-model-builder", "class": "model_builder", "registered_id": "open-model-builder",
+    "name": "DXR Model Builder", "publisher": "displayxr", "version": "1.0.0",
+    "license": { "class": "open", "spdx": "BSL-1.0" },
+    "assets": { "windows-x64": { "version": "1.0.0", "file": "DisplayXRModelBuilderSetup-1.0.0.exe", "size": 3000000,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "urls": ["https://example.invalid/mb.exe"],
+      "signature": { "kind": "authenticode", "signer": "Leia, Inc." },
+      "installer": { "kind": "exe", "args": ["/S"], "scope": "machine", "elevation": "required" },
+      "installed": { "kind": "registration_row" } } } })json");
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	m.sz[RT_VER] = "2.70.0";
+	m.edids = {{44048, 16711}};
+	const cJSON *it = dxr_item_find(&cat.c, "open-conversion-model-builder");
+	REQUIRE(it != nullptr);
+	CHECK_FALSE(dxr_item_research(it));
+
+	dxr_plan p = default_plan(cat, m);
+	INFO(text(p));
+	CHECK(step(p, "open-conversion-model-builder") == nullptr);
+	CHECK(step(p, "leia-sr") != nullptr);
+	p = plan(cat, m, "browser", DXR_PLAN_ENSURE);
+	CHECK(step(p, "open-conversion-model-builder") == nullptr);
+
+	// list --json: not recommended, not detected, not research, no badge.
+	dxr_env e = m.env();
+	cJSON *all = dxr_list_catalog(&cat.c, &e, false, false);
+	const cJSON *r = row(all, "open-conversion-model-builder");
+	REQUIRE(r != nullptr);
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(r, "recommended")));
+	CHECK(cJSON_IsFalse(cJSON_GetObjectItem(r, "research")));
+	CHECK(cJSON_GetObjectItem(r, "badge") == nullptr);
+	CHECK(std::string(cJSON_GetObjectItem(r, "detected")->valuestring) == "none");
+	cJSON_Delete(all);
+
+	// Named, it installs: its own installer and nothing else.
+	p = plan(cat, m, "open-conversion-model-builder", DXR_PLAN_INSTALL);
+	INFO(text(p));
+	CHECK(p.gate == DXR_GET_OK);
+	CHECK(p.todo == 1);
 }
 
 TEST_CASE("uninstall: what elevation cannot fix is reported before elevation is asked for")
@@ -2857,7 +2908,7 @@ linux_catalog(const std::string &first_party_signers,
  },
  "items": [
   { "id": "open-conversion-model-builder", "class": "model_builder", "registered_id": "open-model-builder",
-    "name": "DXR Model Builder", "publisher": "displayxr", "version": "1.2.0", "research": true,
+    "name": "DXR Model Builder", "publisher": "displayxr", "version": "1.2.0",
     "assets": {
      "windows-x64": { "version": "1.2.0", "file": "DisplayXRModelBuilderSetup-1.2.0.exe", "size": 100,
       "sha256": "9999999999999999999999999999999999999999999999999999999999999999",

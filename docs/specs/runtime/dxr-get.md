@@ -149,8 +149,8 @@ in the plan as skipped, with the reason, and **does not fail the rest**: the exi
 when everything that could be installed was. Skip-if-current applies to each item, so a
 second run downloads nothing. With no connection the result is the offline one (exit 10, what
 was skipped, the command to run later). A schema-1 catalog has no `recommended` flag, so on
-the fallback only hardware matches are selected. A `research: true` item (the model builder,
-component-catalog.md § Item) is never in the set, nor in an `ensure-for` hardware pass, even
+the fallback only hardware matches are selected. A `research: true` item
+(component-catalog.md § Item) is never in the set, nor in an `ensure-for` hardware pass, even
 if its entry carries `recommended` or a matching `detect` rule: it installs only when named.
 
 `plan --default [--json]` prints the same plan without installing. `install … --json` prints

@@ -501,7 +501,7 @@ its own case arm (`^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$`).
 | | |
 |---|---|
 | Orchestrator / bundle | neither: not in the default install, not in `DisplayXRBundle-*` (listed in `displayxr-installer`'s `$IntentionallyUnbundled`), and `setup-displayxr` does not install it |
-| Catalog | schema 2 only: item `open-conversion-model-builder`, class `model_builder`, `research: true` (never pre-ticked, never detected); Windows asset `DisplayXRModelBuilderSetup-<v>.exe`, installed marker `HKLM\Software\DisplayXR\ModelBuilders\open-model-builder\Version`. `gen_catalog.py` reads the release at `<tag_prefix>v<version>` |
+| Catalog | schema 2 only: item `open-conversion-model-builder`, class `model_builder`, never `recommended`, no `detect` rule (so never pre-ticked), no `research` flag; Windows asset `DisplayXRModelBuilderSetup-<v>.exe`, installed marker `HKLM\Software\DisplayXR\ModelBuilders\open-model-builder\Version`. `gen_catalog.py` reads the release at `<tag_prefix>v<version>` |
 | Bump gate | none: it is a process the runtime runs, not a plug-in, so it negotiates no ABI |
 | First release | `model-builder-v1.0.0` dispatched no bump; the field was added by hand, so it is not in `FIRST_RELEASE_FIELDS` |
 

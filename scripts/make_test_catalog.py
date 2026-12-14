@@ -373,7 +373,7 @@ def build_linux_fixture(deb_path, version, size, sha, asset_pub, other_pub, layo
         {"id": mb_meta["id"], "aliases": ["model_builder"], "class": mb_meta["class"],
          "registered_id": mb_meta["registered_id"], "name": mb_meta["name"], "summary": mb_meta["summary"],
          "publisher": gen_catalog.V2_PUBLISHER, "version": version, "assets": {LINUX: asset("good", asset_kid)},
-         "license": dict(mb_meta["license"]), "research": True},
+         "license": dict(mb_meta["license"])},
         item("fixture.linux-tampered", "Fixture: a tampered package",
              "The package with one byte changed; its .sig is the original's: exit 21 after the download.",
              asset("tampered", asset_kid)),

@@ -63,11 +63,17 @@ LIST = {"schema": 2, "items": [
         listing="https://acme.example/viewer"),
 ]}
 
-# §5.6.6: the model builder, with the two keys a catalog must not give it
+# §5.6.6: a research item, with the two keys a catalog must not give it
 # (dxr-get reports neither; the shim must not rely on that).
-BUILDER = row("open-conversion-model-builder", "Model builder", "model_builder", available="1.0.0",
-              research=True, badge="Research preview (non-commercial)", recommended=True, detected="high",
-              summary="Builds research-only models on this PC.", size=3145728, download=3145728)
+RESEARCH = row("fixture.research", "Research fixture", "app", available="1.0.0",
+               research=True, badge="Research preview (non-commercial)", recommended=True, detected="high",
+               summary="A research-only fixture.", size=3145728, download=3145728)
+
+# §5.6.6: the model builder as dxr-get lists it. Not a research item (the badge is
+# on the models it builds), never recommended, never detected.
+BUILDER = row("open-conversion-model-builder", "DXR Model Builder", "model_builder", available="1.0.0",
+              research=False, summary="Builds research-only 2D-to-3D models on this PC from their official "
+              "files. Builds nothing by itself.", size=3145728, download=3145728)
 
 
 @unittest.skipUnless(PWSH, "no pwsh on PATH (or Windows)")
@@ -408,28 +414,56 @@ class ShimTests(unittest.TestCase):
 
     def test_research_item_is_never_preticked_and_carries_the_badge(self):
         listing = copy.deepcopy(LIST)
+        listing["items"].append(copy.deepcopy(RESEARCH))
+        for select in (None, "default", "recommended", "detected", "installed", "recommended,detected"):
+            ini = self.run_shim(listing, 0, Select=select) if select else self.run_shim(listing, 0)
+            b = self.items(ini)["fixture.research"]
+            self.assertEqual(b["selected"], "0", select)
+            self.assertEqual(b["ro"], "0", select)  # it can still be ticked by hand
+        self.assertIn("(research preview)", b["label"])
+        self.assertTrue(b["desc"].startswith("Research preview (non-commercial). "), b["desc"])
+        self.assertNotIn("Recommended.", b["desc"])
+        self.assertNotIn("Matching hardware", b["desc"])
+        # Only its own id ticks it.
+        ini = self.run_shim(listing, 0, Select="fixture.research")
+        self.assertEqual(self.items(ini)["fixture.research"]["selected"], "1")
+
+    def test_installed_research_item_with_an_update_is_not_ticked(self):
+        listing = copy.deepcopy(LIST)
+        b = copy.deepcopy(RESEARCH)
+        b.update(installed="0.9.0", state="outdated")
+        listing["items"].append(b)
+        ini = self.run_shim(listing, 0)
+        self.assertEqual(self.items(ini)["fixture.research"]["selected"], "0")
+
+    def test_model_builder_is_never_preticked_and_has_no_badge(self):
+        # Not a research item: the ordinary rules keep it unticked (never recommended,
+        # never detected), and only its own id ticks it.
+        listing = copy.deepcopy(LIST)
         listing["items"].append(copy.deepcopy(BUILDER))
         for select in (None, "default", "recommended", "detected", "installed", "recommended,detected"):
             ini = self.run_shim(listing, 0, Select=select) if select else self.run_shim(listing, 0)
             b = self.items(ini)["open-conversion-model-builder"]
             self.assertEqual(b["selected"], "0", select)
-            self.assertEqual(b["ro"], "0", select)  # it can still be ticked by hand
-        self.assertIn("(research preview)", b["label"])
-        self.assertTrue(b["desc"].startswith("Research preview (non-commercial). Installs the builder only."),
-                        b["desc"])
+            self.assertEqual(b["ro"], "0", select)
+        self.assertNotIn("research preview", b["label"].lower())
+        self.assertNotIn("Research preview", b["desc"])
         self.assertNotIn("Recommended.", b["desc"])
         self.assertNotIn("Matching hardware", b["desc"])
-        # Only its own id ticks it.
         ini = self.run_shim(listing, 0, Select="open-conversion-model-builder")
         self.assertEqual(self.items(ini)["open-conversion-model-builder"]["selected"], "1")
 
-    def test_installed_research_item_with_an_update_is_not_ticked(self):
+    def test_installed_model_builder_with_an_update_follows_the_installed_rule(self):
+        # Already on this machine because the user installed it: like every installed
+        # item, its update comes with the runtime (clearing the box keeps the version).
+        # This installs no builder that was not there and builds nothing.
         listing = copy.deepcopy(LIST)
         b = copy.deepcopy(BUILDER)
         b.update(installed="0.9.0", state="outdated")
         listing["items"].append(b)
-        ini = self.run_shim(listing, 0)
-        self.assertEqual(self.items(ini)["open-conversion-model-builder"]["selected"], "0")
+        row_ = self.items(self.run_shim(listing, 0))["open-conversion-model-builder"]
+        self.assertEqual(row_["selected"], "1")
+        self.assertTrue(row_["desc"].startswith("Updates the installed 0.9.0. Clear the box"), row_["desc"])
 
     def test_offline(self):
         ini = self.run_shim('{"offline":true,"reason":"catalog unreachable or expired"}', 10, Select="recommended,leia_plugin")
