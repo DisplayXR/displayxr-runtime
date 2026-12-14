@@ -430,6 +430,7 @@ def run_repeat(a, log=print):
     summ = series.summarise(series.load_runs(dirs, since=t0, keep_missing=True), a.max_crosstalk)
     page = series.write(root, summ)
     summ["out"] = root
+    summ["runs_since"] = (dirs, t0)      # for the baseline step: this call's runs only (review on #2987)
     log(f"{summ['verdict']}: {page}")
     for p_ in summ["problems"] + summ["notes"]:
         log(f"  - {p_}")
@@ -549,13 +550,16 @@ def run_light_pair(a, log=print, ask=input):
     return res
 
 
-def baseline_steps(a, path, log=print):
+def baseline_steps(a, path, log=print, runs=None):
     """--save-baseline / --baseline after a run or series. -> False when a measure got worse, None
-    when the comparison could not be made (no such baseline, nothing readable, a measure missing)."""
+    when the comparison could not be made (no such baseline, nothing readable, a measure missing).
+    runs: (run folders, since) from --repeat, so only this call's runs are compared or saved."""
     import baseline
     ok = True
     # simulated runs keep their baselines apart from the real ones
     where = {"directory": os.path.join(baseline.DIR, "sim")} if getattr(a, "sim", None) else {}
+    if runs is not None:
+        where["runs"] = runs
     if getattr(a, "baseline", None):
         try:
             res, page = baseline.compare_dir(a.baseline, path, a.runtime_json, a.max_crosstalk, **where)
@@ -866,9 +870,9 @@ def pick_runner(a):
                         "not every run could be measured"}
             # repeatable is not enough: five runs that all fail the same way agree, and still fail
             if not (summ["verdict"] == "REPEATABLE" and summ["weave_passed"]):
-                baseline_steps(a, summ["out"])
+                baseline_steps(a, summ["out"], runs=summ.get("runs_since"))
                 return {"passed": False}
-            no_regression = baseline_steps(a, summ["out"])
+            no_regression = baseline_steps(a, summ["out"], runs=summ.get("runs_since"))
             if no_regression is None:
                 return {"passed": False, "incomplete": "the baseline comparison could not be made (see above)"}
             return {"passed": no_regression}

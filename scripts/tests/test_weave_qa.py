@@ -1702,6 +1702,55 @@ class Baseline(unittest.TestCase):
             self.assertTrue(os.path.isfile(page))
             return res
 
+    def test_a_repeat_baseline_reads_only_this_calls_runs(self):
+        """Review on #2987: a failing run_03 left in --out by an earlier --repeat 3 must not end up
+        in the baseline saved (or compared) after this --repeat 2."""
+        import json
+        import time as t
+        import types
+        from unittest import mock
+        import baseline
+        import weave_qa as wq
+        real_save = baseline.save
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(baseline, "versions", lambda *_: {"runtime": "test"}):
+            root = os.path.join(d, "series")
+            stale = os.path.join(root, "run_03", "sweep")
+            os.makedirs(stale)
+            with open(os.path.join(stale, "sweep_report.json"), "w") as f:
+                json.dump(Repeatability._rep(L=30.0, R=30.0, passed=False), f)
+            old = t.time() - 3600
+            os.utime(os.path.join(stale, "sweep_report.json"), (old, old))
+            t0 = t.time() - 1
+            self._series(root, L=(4.0, 4.2))                       # this call: run_01, run_02
+            dirs = [os.path.join(root, f"run_{k:02d}") for k in (1, 2)]
+            a = types.SimpleNamespace(sim=None, baseline=None, save_baseline="b1", runtime_json=None,
+                                      max_crosstalk=15.0)
+            # baseline.save's directory default is bound at definition (review note 4), so name it
+            with mock.patch.object(baseline, "save", lambda *x, **k: real_save(*x, directory=os.path.join(d, "bl"), **k)):
+                wq.baseline_steps(a, root, log=lambda *_: None, runs=(dirs, t0))
+            with open(os.path.join(d, "bl", "b1.json")) as f:
+                saved = json.load(f)
+            self.assertEqual([r["name"] for r in saved["runs"]], ["run_01", "run_02"])
+            self.assertEqual(saved["passed"], [True, True])
+            # without the selection (a plain run folder or series) every run_* is still read
+            self.assertEqual(len(baseline.collect(root)["runs"]), 3)
+
+    def test_repeat_hands_its_runs_to_the_baseline_step(self):
+        import series
+        import types
+        from unittest import mock
+        import weave_qa as wq
+        good = series.summarise([(f"run_{k}", Repeatability._rep(seed=k)) for k in range(2)])
+        sel = (["r1", "r2"], 123.0)
+        seen = []
+        a = types.SimpleNamespace(calibrate=None, sweep=True, live=False, repeat=2, light_pair=False,
+                                  distances_cm=None, baseline=None, save_baseline="b1", out=None)
+        with mock.patch.object(wq, "run_repeat", lambda a_: dict(good, out="x", runs_since=sel)), \
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: seen.append(k.get("runs")) or True):
+            self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 0)
+        self.assertEqual(seen, [sel])
+
     def test_the_same_weave_is_no_regression(self):
         res = self._save_and_compare({"L": (4.0, 4.5, 3.8)}, {"L": (4.2, 3.9, 4.4)})
         self.assertEqual(res["verdict"], "NO REGRESSION", res)
@@ -1888,11 +1937,11 @@ class CouldNotMeasure(unittest.TestCase):
         self.assertIs(s["weave_passed"], False)                          # ... on a fail
         a, wq = self._mode(repeat=5)
         with mock.patch.object(wq, "run_repeat", lambda a_: dict(s, out="x")), \
-                mock.patch.object(wq, "baseline_steps", lambda a_, p: True):
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: True):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 1)
         good = series.summarise([(f"run_{k}", self._rep(seed=k)) for k in range(5)])
         with mock.patch.object(wq, "run_repeat", lambda a_: dict(good, out="x")), \
-                mock.patch.object(wq, "baseline_steps", lambda a_, p: True):
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: True):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 0)
 
     def test_series_cli_exit_codes(self):
@@ -1923,7 +1972,7 @@ class CouldNotMeasure(unittest.TestCase):
         two = series.summarise([("run_1", self._rep()), ("run_2", short)])
         self.assertIsNone(two["weave_passed"])
         with mock.patch.object(wq, "run_repeat", lambda a_: dict(two, out="x")), \
-                mock.patch.object(wq, "baseline_steps", lambda a_, p: True):
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: True):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 2)
 
     def test_a_short_sweep_is_2_not_a_weave_fail(self):
@@ -2106,10 +2155,10 @@ class MissingReadings(unittest.TestCase):
         from unittest import mock
         a, wq = CouldNotMeasure._mode(self, baseline="t")
         with mock.patch.object(wq, "run", lambda a_: {"passed": True, "out": "x"}), \
-                mock.patch.object(wq, "baseline_steps", lambda a_, p: None):
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: None):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 2)
         with mock.patch.object(wq, "run", lambda a_: {"passed": False, "out": "x"}), \
-                mock.patch.object(wq, "baseline_steps", lambda a_, p: None):
+                mock.patch.object(wq, "baseline_steps", lambda a_, p, **k: None):
             self.assertEqual(wq.main_exit_code(a, wq.pick_runner(a)), 1)       # the weave failed anyway
 
     def test_light_pair_with_no_matching_positions_has_no_verdict(self):
