@@ -528,6 +528,87 @@ dxr_os_stop_service(void)
 	return was_running;
 }
 
+static int
+kill_named(const wchar_t *const *names, int n_names)
+{
+	int found = 0;
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snap == INVALID_HANDLE_VALUE) {
+		return 0;
+	}
+	PROCESSENTRY32W pe;
+	pe.dwSize = sizeof(pe);
+	for (BOOL more = Process32FirstW(snap, &pe); more; more = Process32NextW(snap, &pe)) {
+		bool match = false;
+		for (int i = 0; i < n_names; i++) {
+			match = match || _wcsicmp(pe.szExeFile, names[i]) == 0;
+		}
+		if (!match) {
+			continue;
+		}
+		found++;
+		HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+		if (h != NULL) {
+			dxr_log("stopping %ls (pid %lu)\n", pe.szExeFile, pe.th32ProcessID);
+			(void)TerminateProcess(h, 0);
+			(void)WaitForSingleObject(h, 5000);
+			CloseHandle(h);
+		}
+	}
+	CloseHandle(snap);
+	return found;
+}
+
+bool
+dxr_os_quiesce_service(void)
+{
+	static const wchar_t *const service[] = {L"displayxr-service.exe"};
+	static const wchar_t *const hosts[] = {L"displayxr-conversion-host.exe", L"displayxr-tracking-host.exe"};
+	bool was_running = false;
+	for (int i = 0; i < 5; i++) {
+		const int s = kill_named(service, 1);
+		const int h = kill_named(hosts, 2);
+		was_running = was_running || s > 0;
+		if (s == 0 && h == 0) {
+			break;
+		}
+		Sleep(200);
+	}
+	return was_running;
+}
+
+bool
+dxr_os_update_mark(const char *name, const char *build)
+{
+	if (!dxr_terms_name_ok(name)) {
+		return false;
+	}
+	HKEY k;
+	if (build == NULL) {
+		LSTATUS e =
+		    RegOpenKeyExA(HKEY_LOCAL_MACHINE, DXR_PENDING_UPDATES_KEY, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
+		if (e == ERROR_FILE_NOT_FOUND) {
+			return true;
+		}
+		if (e != ERROR_SUCCESS) {
+			return false;
+		}
+		e = RegDeleteValueA(k, name);
+		RegCloseKey(k);
+		return e == ERROR_SUCCESS || e == ERROR_FILE_NOT_FOUND;
+	}
+	if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, DXR_PENDING_UPDATES_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+	                    NULL, &k, NULL) != ERROR_SUCCESS) {
+		return false;
+	}
+	// On disk before the installer starts: a power cut must not lose it.
+	const bool ok =
+	    RegSetValueExA(k, name, 0, REG_SZ, (const BYTE *)build, (DWORD)strlen(build) + 1) == ERROR_SUCCESS &&
+	    RegFlushKey(k) == ERROR_SUCCESS;
+	RegCloseKey(k);
+	return ok;
+}
+
 //! Starts the service the way the runtime installer does (#1478): through the
 //! user's explorer.exe, so it runs at Medium integrity even though dxr-get is
 //! elevated. A High-integrity service would lock every Medium app out of IPC.

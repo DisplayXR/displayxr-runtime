@@ -152,7 +152,7 @@ public sealed class MainWindow : Window
                 _ctx.Changed -= Go;
                 if (verb == "key") _ = _ctx.ActivateAsync(item, item.PolicyClass ?? ComponentClass.Conversion, "not-the-right-key");
                 else if (verb == "vendor") { if (item.Prerequisites.FirstOrDefault(p => p.VendorSetup is not null) is { } p) _ = _ctx.RunVendorSetupAsync(item, p); }
-                else _ = _ctx.RunCatalogAsync(verb == "uninstall" ? CatalogVerb.Uninstall : item.HasUpdate ? CatalogVerb.Update : CatalogVerb.Install, item);
+                else _ = _ctx.RunCatalogAsync(verb == "uninstall" ? CatalogVerb.Uninstall : item.OffersUpdate ? CatalogVerb.Update : CatalogVerb.Install, item);
             }
             _ctx.Changed += Go;
         }

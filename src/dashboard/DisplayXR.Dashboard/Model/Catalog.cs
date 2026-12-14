@@ -16,6 +16,27 @@ namespace DisplayXR.Dashboard.Model;
 // and the URL rule. The page only lays these out; the tests pin them.
 
 /// <summary>
+/// The engine's <c>prerequisites[].update</c> (dxr-get.md § Updating a present prerequisite): the
+/// catalog has a newer public build of a prerequisite that is present. Which build is newer is the
+/// engine's to say; an engine that says nothing offers nothing. <paramref name="Incomplete"/>: an update
+/// of it was started on this machine and never seen to finish, whatever version is recorded.
+/// </summary>
+public sealed record PrereqUpdate(string Installed, string Available, long Size, long Download, bool Incomplete, bool NeedsAcceptance)
+{
+    public string Line => $"{Installed} installed · {Available} available";
+
+    public string? SizeText => (Download > 0 ? Download : Size) is > 0 and var bytes ? CatalogText.Bytes(bytes) : null;
+
+    /// <summary>Null when the entry has none, or one that does not name both builds.</summary>
+    public static PrereqUpdate? From(JsonElement prereq)
+    {
+        if (!prereq.TryGetProperty("update", out var u) || u.ValueKind != JsonValueKind.Object) return null;
+        return u.Str("installed").Length == 0 || u.Str("available").Length == 0 ? null
+            : new PrereqUpdate(u.Str("installed"), u.Str("available"), u.Long("size"), u.Long("download"), u.Bool("incomplete"), u.Bool("needs_acceptance"));
+    }
+}
+
+/// <summary>
 /// An external prerequisite of an item (<c>prerequisites[]</c>): something DisplayXR does not ship.
 /// <paramref name="Action"/> is the engine's <c>action</c>: <c>update</c> when the copy on this
 /// machine is an edition the catalog replaces with its own build as the item installs
@@ -34,33 +55,45 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
     /// <summary>Missing, and the engine can open its vendor's own installer (never part of an item's install). Null otherwise.</summary>
     public VendorSetup? VendorSetup { get; init; }
 
+    /// <summary>Present, and the catalog has a newer build: installed only when the user asks for it. Null otherwise.</summary>
+    public PrereqUpdate? Update { get; init; }
+
     /// <summary>
     /// The licence of the build installed with the item (<c>terms_url</c>), when its installer
     /// will run: absent and included, or replaced. That installer runs silently, so its own
     /// licence page is never shown; the Dashboard shows it, and asks for acceptance, instead. Https only.
     /// </summary>
-    public Uri? Terms => (WillUpdate || (!Met && Installable)) && SafeUrl.TryHttps(TermsUrl, out var u) ? u : null;
+    public Uri? Terms => (WillUpdate || Update is not null || (!Met && Installable)) && SafeUrl.TryHttps(TermsUrl, out var u) ? u : null;
 
     /// <summary>Installing (or updating) the item also updates the copy on this machine.</summary>
     public bool WillUpdate => Action == "update";
 
     /// <summary>The line under the licence link: what accepting it means, or that it was accepted.</summary>
-    public string TermsLine(string itemName) => NeedsAcceptance
+    public string TermsLine(string itemName) => Update is { NeedsAcceptance: true }
+        ? $"Requires accepting {Name}'s licence. You are asked to read and accept it before it is updated."
+        : NeedsAcceptance
         ? $"Requires accepting {Name}'s licence. You are asked to read and accept it before {itemName} installs."
         : TermsAccepted ? $"Requires accepting {Name}'s licence: this version of it was accepted on this machine."
         : $"Requires accepting {Name}'s licence.";
 
     /// <summary>The chip of its row in "Works together with".</summary>
     public (string Text, Level Level) Chip => WillUpdate ? ("Update", Level.Info)
+        : Update is { Incomplete: true } ? ("Update not finished", Level.Warn)
+        : Update is not null ? ("Update available", Level.Info)
         : Met ? ("Ready", Level.Ok) : Installable ? ("Included", Level.Info) : ("Get it first", Level.Info);
 
     /// <summary>What to do about it, in one line. A met one needs nothing.</summary>
     public string NextStep => WillUpdate ? "Will be updated to the commercial build."
+        : Update is { Incomplete: true } ? UnfinishedLine
+        : Update is { } up ? $"{up.Line}{(up.SizeText is { } size ? $" ({size})" : "")}."
         : Met ? "Ready on this machine."
         : Installable ? "Installed for you together with this item."
         : VendorSetup is { } v ? v.About
         : SafeUrl.TryHttps(InfoUrl, out var u) ? $"Get it from {u!.Host}, then come back."
         : "Get it from its maker, then come back.";
+
+    /// <summary>An update that was started and not seen to finish. Never says which build is there: that is not known.</summary>
+    public string UnfinishedLine => $"The last update of {Name} did not finish, so it may not work. Try again to repair it.";
 
     /// <summary>One <c>prerequisites[]</c> entry of <c>list --json</c> or of a plan, read tolerantly. Null when it has no name.</summary>
     public static CatalogPrereq? From(JsonElement p)
@@ -71,6 +104,7 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
                                  p.Bool("needs_acceptance"))
         {
             VendorSetup = p.Bool("met") || p.Bool("installable") ? null : Model.VendorSetup.From(p),
+            Update = p.Bool("met") ? PrereqUpdate.From(p) : null,
         };
     }
 
@@ -80,7 +114,7 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
 }
 
 /// <summary>What the main button of an item does.</summary>
-public enum CatalogAction { None, Install, Update, OpenListing, InstallPrerequisite }
+public enum CatalogAction { None, Install, Update, OpenListing, InstallPrerequisite, UpdatePrerequisite }
 
 /// <summary>
 /// One item of <c>dxr-get list --json</c>. Every field is the engine's; a field an older
@@ -130,6 +164,7 @@ public sealed record CatalogItem(
         : !IsInstalled && Installable ? CatalogAction.Install
         : !IsInstalled && SafeUrl.TryHttps(Listing, out _) ? CatalogAction.OpenListing
         : IsInstalled && Installable && MissingPrerequisite is not null ? CatalogAction.InstallPrerequisite
+        : IsInstalled && Installable && UpdatablePrerequisite is not null ? CatalogAction.UpdatePrerequisite
         : CatalogAction.None;
 
     /// <summary>
@@ -140,6 +175,33 @@ public sealed record CatalogItem(
     /// </summary>
     public CatalogPrereq? MissingPrerequisite =>
         Prerequisites.FirstOrDefault(p => !p.Met && p.Installable && p.Action == "install");
+
+    /// <summary>
+    /// A prerequisite that is present and of which the catalog has a newer build
+    /// (<see cref="CatalogPrereq.Update"/>). Offered once the item itself has nothing to install:
+    /// its own update, and a missing prerequisite, come first.
+    /// </summary>
+    public CatalogPrereq? UpdatablePrerequisite => Prerequisites.FirstOrDefault(p => p.Update is not null);
+
+    /// <summary>There is an update to take from this row: the item's, or its prerequisite's.</summary>
+    public bool OffersUpdate => HasUpdate || Action == CatalogAction.UpdatePrerequisite;
+
+    /// <summary>
+    /// What <paramref name="verb"/> updates when it is the prerequisite alone; null for anything else.
+    /// The one test for passing the engine <c>--update-prerequisites</c>.
+    /// </summary>
+    public CatalogPrereq? UpdatesOnly(CatalogVerb verb) =>
+        verb == CatalogVerb.Update && Action == CatalogAction.UpdatePrerequisite ? UpdatablePrerequisite : null;
+
+    /// <summary>What <paramref name="verb"/> works on, in words.</summary>
+    public string SubjectOf(CatalogVerb verb) =>
+        UpdatesOnly(verb)?.Name ?? (verb == CatalogVerb.Install ? InstallSubject : Name);
+
+    /// <summary>The licences to accept before <paramref name="verb"/> runs.</summary>
+    public IReadOnlyList<CatalogPrereq> LicencesFor(CatalogVerb verb) =>
+        verb == CatalogVerb.Uninstall ? Array.Empty<CatalogPrereq>()
+        : UpdatesOnly(verb) is null ? LicenceGate.Needed(Prerequisites)
+        : Prerequisites.Where(p => p.Update is { NeedsAcceptance: true } && !p.TermsAccepted).ToArray();
 
     /// <summary>
     /// What Install installs, in words: the missing prerequisite's name when only it is installed
@@ -424,7 +486,7 @@ public static class CatalogExit
 {
     public const int Ok = 0, Usage = 2, Offline = 10, BadSignature = 11, DownloadFailed = 20, VerifyFailed = 21,
         InstallerFailed = 30, NotFetchable = 40, Incompatible = 41, NoReceipt = 42, CannotUninstall = 43,
-        NeedsAcceptance = 44, TermsNotRecorded = 45, NeedsAdmin = 50;
+        NeedsAcceptance = 44, TermsNotRecorded = 45, InUse = 49, NeedsAdmin = 50, NotUpdated = 52;
 
     /// <summary>
     /// <see cref="Describe(CatalogVerb, int, string)"/> for <paramref name="item"/>. When only its missing
@@ -441,8 +503,29 @@ public static class CatalogExit
                 return new(true, Level.Warn, $"{p.Name} is installed, but the licence acceptance wasn't saved",
                     $"{item.Name} can use it now. Windows did not let DisplayXR save the record of the licence you accepted, so you will be asked to accept it again next time.", code);
         }
-        return Describe(verb, code, item.Name);
+        return item.UpdatesOnly(verb) is { } u ? DescribeUpdate(code, u, item) : Describe(verb, code, item.Name);
     }
+
+    /// <summary>
+    /// The update of prerequisite <paramref name="p"/> of <paramref name="item"/>. Only the engine's success, which it
+    /// gives after it found the new build on the machine, is called one.
+    /// </summary>
+    private static CatalogOutcome DescribeUpdate(int code, CatalogPrereq p, CatalogItem item) => code switch
+    {
+        Ok => new(true, Level.Ok, $"{p.Name} is up to date", $"{item.Name} uses it from now on.", code),
+        TermsNotRecorded => new(true, Level.Warn, $"{p.Name} is up to date, but the licence acceptance wasn't saved",
+            $"{item.Name} uses it from now on. Windows did not let DisplayXR save the record of the licence you accepted, so you will be asked to accept it again next time.", code),
+        InUse => new(false, Level.Info, $"{p.Name} is in use",
+            "Nothing was changed. Close the apps that show 3D or convert to 3D, then try again.", code),
+        InstallerFailed or NotUpdated => new(false, Level.Warn, $"{p.Name} was not updated",
+            "The update did not finish, so it may not work until it does. Close the apps that show 3D or convert to 3D, then try again.", code),
+        DownloadFailed => new(false, Level.Info, "The download didn't finish",
+            "Nothing was changed. What was downloaded is kept, so trying again picks up where it stopped.", code),
+        NeedsAcceptance => new(false, Level.Info, $"{p.Name} needs its licence accepted first",
+            "Nothing was changed. Read and accept its licence, then update it again.", code),
+        Offline or BadSignature or VerifyFailed or NotFetchable or Incompatible or NeedsAdmin or Usage => Describe(CatalogVerb.Update, code, p.Name),
+        _ => new(false, Level.Warn, $"{p.Name} was not updated", $"The install engine stopped with code {code}. Try again.", code),
+    };
 
     public static CatalogOutcome Describe(CatalogVerb verb, int code, string name)
     {

@@ -204,6 +204,7 @@ public class CatalogTests
     {
         // A licence declined in a setup program: the item is installed and current, its runtime is not.
         var lc = Parse("catalog-list.json").Find("leia-conversion")!;
+        lc = lc with { Prerequisites = lc.Prerequisites.Select(p => p with { Update = null }).ToArray() };
         Assert.Equal(CatalogAction.None, lc.Action); // the fixture's prerequisite is met
         var missing = new CatalogPrereq("Leia conversion runtime", Met: false, Installable: true, InfoUrl: null, Action: "install",
                                         TermsUrl: "https://example.invalid/EULA.txt", TermsSha256: new string('1', 64), TermsSize: 10,

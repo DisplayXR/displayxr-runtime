@@ -121,7 +121,7 @@ public sealed class DashboardContext
         // Third-party licence acceptance (dxr-get.md): before anything runs, a prerequisite whose
         // licence is not accepted on this machine is shown in the licence dialog. Cancel = nothing runs.
         IReadOnlyList<TermsAcceptance>? accepted = null;
-        if (verb != CatalogVerb.Uninstall && LicenceGate.Needed(item.Prerequisites) is { Count: > 0 } need)
+        if (item.LicencesFor(verb) is { Count: > 0 } need)
         {
             accepted = await AskLicencesAsync(item, need);
             if (accepted is null)
@@ -133,7 +133,7 @@ public sealed class DashboardContext
             }
         }
         // Said of what is installed: the prerequisite, when only it is (the item is current).
-        var op = new CatalogOperation(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb, DateTime.Now);
+        var op = new CatalogOperation(item.Id, item.SubjectOf(verb), verb, DateTime.Now);
         CatalogOp = op;
         CatalogResult = null;
         Bump();
@@ -175,7 +175,7 @@ public sealed class DashboardContext
         if (outcome.StillRunning is { IsCompleted: false } running)
         {
             // The wait ended, the engine did not: nothing else may start until it has (it takes no lock).
-            var background = new CatalogBackground(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb);
+            var background = new CatalogBackground(item.Id, item.SubjectOf(verb), verb);
             CatalogBackground = background;
             Bump();
             _ = WatchBackgroundAsync(background, running, item);
@@ -275,6 +275,8 @@ public sealed class DashboardContext
     public static CatalogOutcome LicenceDeclined(CatalogItem item) => new(false, Level.Info, "Nothing was changed",
         item.Action == CatalogAction.InstallPrerequisite && item.MissingPrerequisite is { } p
             ? $"{p.Name} was not installed: its licence was not accepted. {item.Name} stays installed as it is. Start again whenever you like."
+            : item.Action == CatalogAction.UpdatePrerequisite && item.UpdatablePrerequisite is { } u
+            ? $"{u.Name} was not updated: its licence was not accepted. The one you have stays as it is. Start again whenever you like."
             : $"{item.Name} was not installed: the licence of what it installs with it was not accepted. Start again whenever you like.");
 
     /// <summary>
@@ -294,7 +296,9 @@ public sealed class DashboardContext
         try
         {
             int code = await running;
-            outcome = judge is null ? CatalogExit.Describe(background.Verb, code, background.Name) : await judge(code);
+            outcome = judge is not null ? await judge(code)
+                : item.UpdatesOnly(background.Verb) is not null ? CatalogExit.DescribeFor(background.Verb, code, item)
+                : CatalogExit.Describe(background.Verb, code, background.Name);
         }
         catch (Exception ex)
         {

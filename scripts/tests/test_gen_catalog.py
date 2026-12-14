@@ -374,6 +374,51 @@ class Schema2OnlyComponents(unittest.TestCase):
         ext["asset"] = {"windows-x64": {}}
         self.assertTrue(any("needs terms_url and terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())))
 
+    def _leia_conversion_external(self, file, version="0.5.2"):
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        m = re.fullmatch(src["build_re"], file)
+        win = {"version": version, "file": file, "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
+               "urls": ["https://example.com/x.exe"], "args": ["/S"],
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version", "build": m.group(1),
+               "terms_url": "https://example.com/EULA.txt", "terms_sha256": "5e" * 32, "terms_size": 4321}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cat = gen_catalog.build_catalog_v2(
+                {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+                 "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+                extra={"leia_conversion": {"recommended": "0.4.0"}},
+                external_assets={"Leia conversion runtime": win})
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        return next(r for r in item["requires"] if r["kind"] == "external")
+
+    def test_leia_conversion_update_of_a_public_build(self):
+        # ADR-064 §6 Amendment 3: the whole build, as its installer records it; only a
+        # public copy; and `replace` is what it was.
+        key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD"
+        ext = self._leia_conversion_external("NeurD-Runtime-0.5.2-v0.5.2-rc8-QA+231.d5393ea-leia-win64.exe")
+        self.assertEqual(ext["update"], {
+            "build": "0.5.2-v0.5.2-rc8-QA+231.d5393ea",
+            "when": [[{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "leia"}]],
+            "files_in": key + "\\"})
+        self.assertIn("replace", ext)
+        # A build that cannot be ordered, or is not the release's version, is never offered.
+        for file, version in (("NeurD-Runtime-0.5.2-fix/x+230.d5393ea-leia-win64.exe", "0.5.2"),
+                              ("NeurD-Runtime-0.5.2+230.d5393ea-leia-win64.exe", "0.5.2"),
+                              ("NeurD-Runtime-0.5.2-v0.5.2-rc8-QA+231.d5393ea-leia-win64.exe", "0.5.3")):
+            with self.subTest(file=file, version=version):
+                ext = self._leia_conversion_external(file, version)
+                self.assertNotIn("update", ext)
+                self.assertIn("replace", ext)
+                self.assertIn("asset", ext)
+
+    def test_build_re(self):
+        for s in ("0.5.2-v0.5.2-rc6-QA+228.afbeab2", "0.5.2-v0.5.2+240.0123abc", "0.5.1-v0.5.1-leia2-DEV+216.4278742"):
+            self.assertTrue(gen_catalog.BUILD_RE.match(s), s)
+        for s in ("", "0.5.2", "0.5.2+207.36565b7", "0.5.2-fix/x+230.d5393ea", "0.5.2-v0.5.1-rc6-QA+228.afbeab2",
+                  "0.5.2-v0.5.2-rc06-QA+228.afbeab2", "0.5.2-v0.5.2-rc6-QA+228", "0.5.2-v0.5.2-rc6-QA+228.afbeab2\n",
+                  "0.5.2-v0.5.2-rc6-+228.afbeab2", "0.5.2-v0.5.20-rc6-QA+228.afbeab2"):
+            self.assertFalse(gen_catalog.BUILD_RE.fullmatch(s), s)
+
     def test_leia_conversion_neurd_terms_url(self):
         # The licence published on the same release as the build travels with it: the
         # installer runs with /S, which skips its own licence page, so a client shows this.
@@ -1044,6 +1089,30 @@ class Schema2Validation(unittest.TestCase):
         # Wired into validate_v2.
         self.v2["items"][1]["requires"].append({"kind": "external", "name": "v", "replace": {"when": [[]]}})
         self.assertIn("an empty one would hold everywhere", self.problems())
+
+    def test_update_rule(self):
+        key = "HKLM\\SOFTWARE\\V\\R"
+        asset = {"windows-x64": {"version": "1.2.3", "installed": {"kind": "registry_sz", "path": key + "\\Version"}}}
+        good = {"build": "1.2.3-v1.2.3-rc2-QA+9.abcdef0", "files_in": key + "\\",
+                "when": [[{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "pub"}]]}
+
+        def problems(a=asset, **change):
+            up = {k: v for k, v in {**good, **change}.items() if v is not None}
+            return "\n".join(gen_catalog._update_problems("item", {"kind": "external", "asset": a, "update": up}))
+
+        self.assertEqual(problems(), "")
+        for change, want in (({"when": None}, "exactly"), ({"extra": 1}, "exactly"), ({"files_in": None}, "exactly"),
+                             ({"build": "1.2.3"}, "cannot be ordered"), ({"build": 5}, "cannot be ordered"),
+                             ({"build": "1.2.4-v1.2.4+9.abcdef0"}, "not build"),
+                             ({"files_in": "C:\\x"}, "files_in must be"), ({"when": []}, "non-empty array of groups"),
+                             ({"when": [[]]}, "an empty one would hold everywhere")):
+            with self.subTest(change=change):
+                self.assertIn(want, problems(**change))
+        self.assertIn("needs an `asset`", problems(a=None))
+        self.assertIn("installed.path", problems(a={"windows-x64": {"version": "1.2.3"}}))
+        # Wired into validate_v2.
+        self.v2["items"][1]["requires"].append({"kind": "external", "name": "v", "update": {"when": [[]]}})
+        self.assertIn("must be an object with exactly", self.problems())
 
     def test_replace_conditions_are_not_detect_rules(self):
         # Schema 1 and detect arrays are untouched: a vendor manifest cannot carry them.

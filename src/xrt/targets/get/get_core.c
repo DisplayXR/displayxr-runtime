@@ -1637,6 +1637,75 @@ replace_condition(const cJSON *r, const struct dxr_env *env, char *why, size_t w
 	return false; // a condition of an unknown kind never holds
 }
 
+//! One group of `when` holds in full; @p ev gets its evidence.
+static bool
+when_holds(const cJSON *when, const struct dxr_env *env, char *ev, size_t ev_size)
+{
+	const cJSON *group;
+	cJSON_ArrayForEach(group, when)
+	{
+		if (!cJSON_IsArray(group) || cJSON_GetArraySize(group) == 0) {
+			continue; // an empty group would hold for every copy: never
+		}
+		bool all = true;
+		ev[0] = '\0';
+		const cJSON *cond;
+		cJSON_ArrayForEach(cond, group)
+		{
+			char one[256];
+			if (!replace_condition(cond, env, one, sizeof(one))) {
+				all = false;
+				break;
+			}
+			size_t l = strlen(ev);
+			(void)snprintf(ev + l, ev_size - l, "%s%s", l ? ", " : "", one);
+		}
+		if (all) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+dxr_external_update(const cJSON *ext, const cJSON *asset, const struct dxr_env *env, struct dxr_external_offer *o)
+{
+	memset(o, 0, sizeof(*o));
+	const cJSON *up = jobj(ext, "update");
+	const char *build = jstr(up, "build"), *files_in = jstr(up, "files_in"), *name = jstr(ext, "name");
+	const char *version = jstr(asset, "version"), *vpath = jstr(jobj(asset, "installed"), "path");
+	if (build == NULL || files_in == NULL || version == NULL || vpath == NULL || env->reg_sz == NULL ||
+	    !dxr_terms_name_ok(name)) {
+		return false;
+	}
+	char ev[256];
+	struct dxr_build have, want;
+	if (!when_holds(jarr(up, "when"), env, ev, sizeof(ev)) ||
+	    !env->reg_sz(env->user, vpath, o->installed, sizeof(o->installed)) ||
+	    !env->reg_sz(env->user, files_in, o->dir, sizeof(o->dir)) || !absolute_windows_path(o->dir) ||
+	    strlen(o->dir) <= 3 || !dxr_build_parse(o->installed, &have) || !dxr_build_parse(build, &want)) {
+		return false;
+	}
+	// The build named is the asset's own.
+	char base[48];
+	(void)snprintf(base, sizeof(base), "%lu.%lu.%lu", want.base[0], want.base[1], want.base[2]);
+	if (strcmp(base, version) != 0) {
+		return false;
+	}
+	// An update that was started and never verified. The installer may have
+	// written the new version before it failed, so the number alone proves nothing.
+	char path[512], started[128];
+	(void)snprintf(path, sizeof(path), "HKLM\\" DXR_PENDING_UPDATES_KEY "\\%s", name);
+	o->incomplete = env->reg_sz(env->user, path, started, sizeof(started)) && started[0] != '\0';
+	if (!dxr_build_newer(&want, &have) && !(o->incomplete && dxr_build_same(&want, &have))) {
+		return false;
+	}
+	o->build = build;
+	dxr_build_label(&want, o->build_label, sizeof(o->build_label));
+	dxr_build_label(&have, o->installed_label, sizeof(o->installed_label));
+	return true;
+}
+
 bool
 dxr_external_replaceable(const cJSON *ext,
                          const cJSON *asset,
@@ -1688,31 +1757,12 @@ dxr_external_replaceable(const cJSON *ext,
 	if (dxr_vercmp(inst, target) > 0) {
 		return false;
 	}
-	const cJSON *group;
-	cJSON_ArrayForEach(group, when)
-	{
-		if (!cJSON_IsArray(group) || cJSON_GetArraySize(group) == 0) {
-			continue; // an empty group would hold for every copy: never
-		}
-		bool all = true;
-		char ev[256] = {0};
-		const cJSON *cond;
-		cJSON_ArrayForEach(cond, group)
-		{
-			char one[256];
-			if (!replace_condition(cond, env, one, sizeof(one))) {
-				all = false;
-				break;
-			}
-			size_t l = strlen(ev);
-			(void)snprintf(ev + l, sizeof(ev) - l, "%s%s", l ? ", " : "", one);
-		}
-		if (all) {
-			(void)snprintf(why, why_size, "version %s; %s", inst, ev);
-			return true;
-		}
+	char ev[256] = {0};
+	if (!when_holds(when, env, ev, sizeof(ev))) {
+		return false;
 	}
-	return false;
+	(void)snprintf(why, why_size, "version %s; %s", inst, ev);
+	return true;
 }
 
 /*
@@ -1983,6 +2033,7 @@ struct build
 	bool no_runtime;
 	bool prereqs_of_current;
 	bool again;
+	bool update_prereqs;
 	const struct dxr_acceptance *accepted;
 	int n_accepted;
 	const cJSON *runtime;
@@ -2301,6 +2352,25 @@ incompatible(struct build *b,
 	return false;
 }
 
+static double
+number_of(const cJSON *o, const char *k)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+	return cJSON_IsNumber(v) ? v->valuedouble : 0;
+}
+
+//! What the download cache does not hold of @p asset, @p size bytes in all.
+static double
+still_to_fetch(const struct dxr_env *env, const cJSON *asset, double size)
+{
+	const char *sha = jstr(asset, "sha256"), *file = jstr(asset, "file");
+	if (env->cached_bytes == NULL || sha == NULL || file == NULL) {
+		return size;
+	}
+	const double got = (double)env->cached_bytes(env->user, sha, file, (uint64_t)size);
+	return got >= size ? 0 : size - got;
+}
+
 //! What is still to fetch for each step, and the plan's totals. Run once, when the steps are final.
 static void
 cache_and_totals(const struct dxr_env *env, struct dxr_plan *p)
@@ -2314,11 +2384,7 @@ cache_and_totals(const struct dxr_env *env, struct dxr_plan *p)
 		if (!dxr_step_needs_work(s)) {
 			continue;
 		}
-		const char *sha = jstr(s->asset, "sha256"), *file = jstr(s->asset, "file");
-		if (env->cached_bytes != NULL && sha != NULL && file != NULL) {
-			uint64_t got = env->cached_bytes(env->user, sha, file, (uint64_t)s->size);
-			s->download = (double)got >= s->size ? 0 : s->size - (double)got;
-		}
+		s->download = still_to_fetch(env, s->asset, s->size);
 		p->total_size += s->size;
 		p->total_download += s->download;
 		p->todo++;
@@ -2413,6 +2479,16 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		const bool accepted =
 		    has_terms && terms_bad == NULL &&
 		    dxr_terms_accepted(b->env, b->accepted, b->n_accepted, name, terms_sha, &accepted_now);
+		// Or one of which the catalog has a newer public build (`update`). Offered
+		// only when it could be installed, and never on a machine that keeps what
+		// it has. Reported always, done only when asked for (update_prereqs).
+		struct dxr_external_offer offer = {0};
+		char uwhy[256];
+		const bool updatable = met && asset != NULL && !replaceable && terms_bad == NULL &&
+		                       !dxr_keep_existing_prereqs(b->env) &&
+		                       dxr_external_update(r, asset, b->env, &offer) &&
+		                       dxr_asset_check(b->c, item, asset, NULL, uwhy, sizeof(uwhy)) == DXR_GET_OK;
+		const bool update = updatable && b->update_prereqs;
 		struct dxr_prereq *q = NULL;
 		int qi = -1;
 		if (b->p->n_prereqs < DXR_MAX_PREREQS) {
@@ -2443,6 +2519,12 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 			if (replaceable) {
 				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
 			}
+			q->updatable = updatable;
+			if (updatable) {
+				q->offer = offer;
+				q->update_size = number_of(asset, "size");
+				q->update_download = still_to_fetch(b->env, asset, q->update_size);
+			}
 			q->action = DXR_PRE_NONE;
 			if (!met) {
 				char vwhy[200];
@@ -2451,9 +2533,10 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 			}
 		}
 		// Installed when absent. A present one only when the catalog replaces
-		// its edition, and only while the item itself is being installed: the
-		// catalog never reaches for a prerequisite on its own.
-		if (asset == NULL || !install_assets || (met && (!replaceable || missing_only))) {
+		// its edition, and only while the item itself is being installed, or when
+		// the caller asked for its update: the catalog never reaches for a
+		// prerequisite on its own.
+		if (asset == NULL || !install_assets || (met && !update && (!replaceable || missing_only))) {
 			continue;
 		}
 		if (keep) {
@@ -2477,12 +2560,19 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		const cJSON *sz = cJSON_GetObjectItemCaseSensitive(asset, "size");
 		s.size = cJSON_IsNumber(sz) ? sz->valuedouble : 0;
 		s.state = met ? DXR_ST_TOO_OLD : DXR_ST_MISSING;
-		s.replace = met;
+		s.replace = met && !update;
+		s.update = update;
 		if (met) {
-			copy(s.installed, sizeof(s.installed), inst);
+			copy(s.installed, sizeof(s.installed), update ? offer.installed : inst);
+		}
+		if (update) {
+			s.target = offer.build; // whole: both builds can share A.B.C
 		}
 		(void)snprintf(s.reason, sizeof(s.reason), "prerequisite of %s", dxr_item_label(item));
-		if (met) {
+		if (update) {
+			append_reason(&s, offer.incomplete ? "its last update did not finish"
+			                                   : "the catalog has a newer build");
+		} else if (met) {
 			append_reason(&s,
 			              "the copy on this machine is an edition the catalog replaces with its own build");
 		}
@@ -2549,6 +2639,7 @@ build_plan(const struct dxr_catalog *c,
 	b->n_accepted = opts != NULL ? opts->n_accepted : 0;
 	b->prereqs_of_current = opts != NULL && opts->prereqs_of_current && mode == DXR_PLAN_INSTALL;
 	b->again = opts != NULL && opts->again && mode == DXR_PLAN_INSTALL;
+	b->update_prereqs = opts != NULL && opts->update_prereqs && mode == DXR_PLAN_INSTALL;
 	b->runtime = dxr_runtime_item(c);
 	const cJSON *x = n_targets == 1 ? targets[0] : NULL;
 	char buf[640], note[160];
@@ -2859,6 +2950,28 @@ add_terms_json(cJSON *x, const struct dxr_prereq *q)
 	cJSON_AddBoolToObject(x, "needs_acceptance", q->needs_acceptance);
 }
 
+/*!
+ * A prerequisite row's `update`, present only when there is one to offer:
+ * both builds, its size, and what an earlier update left behind. `action`
+ * stays "none" until the plan installs it.
+ */
+static void
+add_update_json(cJSON *x, const struct dxr_prereq *q)
+{
+	if (!q->updatable) {
+		return;
+	}
+	cJSON *u = cJSON_AddObjectToObject(x, "update");
+	cJSON_AddStringToObject(u, "installed", q->offer.installed_label);
+	cJSON_AddStringToObject(u, "available", q->offer.build_label);
+	cJSON_AddStringToObject(u, "installed_build", q->offer.installed);
+	cJSON_AddStringToObject(u, "available_build", q->offer.build);
+	cJSON_AddBoolToObject(u, "incomplete", q->offer.incomplete);
+	cJSON_AddNumberToObject(u, "size", q->update_size);
+	cJSON_AddNumberToObject(u, "download", q->update_download);
+	cJSON_AddBoolToObject(u, "needs_acceptance", !q->terms_accepted);
+}
+
 static const char *
 action_of(const struct dxr_step *s)
 {
@@ -2950,6 +3063,7 @@ dxr_plan_json(const struct dxr_plan *p)
 		if (q->info_url[0]) {
 			cJSON_AddStringToObject(x, "info_url", q->info_url);
 		}
+		add_update_json(x, q);
 		add_terms_json(x, q);
 		cJSON_AddItemToArray(pre, x);
 	}
@@ -2970,6 +3084,9 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 		} else if (s->state == DXR_ST_TOO_OLD && s->replace) {
 			(void)fprintf(out, "%s: %s is an edition the catalog replaces -> update to %s (%.1f MB)\n",
 			              s->label, s->installed, s->target, s->size / 1048576.0);
+		} else if (s->state == DXR_ST_TOO_OLD && s->update) {
+			(void)fprintf(out, "%s: %s -> update to %s (%.1f MB)\n", s->label, s->installed, s->target,
+			              s->size / 1048576.0);
 		} else if (s->state == DXR_ST_TOO_OLD && s->rebuild) {
 			(void)fprintf(out, "%s: %s is a different build -> reinstall %s (%.1f MB)\n", s->label,
 			              s->installed, s->target, s->size / 1048576.0);
@@ -3015,6 +3132,14 @@ dxr_plan_text(const struct dxr_plan *p, FILE *out)
 			    q->name);
 		} else if (q->met) {
 			(void)fprintf(out, "Prerequisite present: %s\n", q->name);
+			if (q->updatable && q->action == DXR_PRE_NONE) {
+				(void)fprintf(out,
+				              "  %s: %s is installed, the catalog has %s (not updated unless asked: "
+				              "--update-prerequisites)\n",
+				              q->offer.incomplete ? "its last update did not finish"
+				                                  : "update available",
+				              q->offer.installed_label, q->offer.build_label);
+			}
 		} else if (!q->installable) {
 			(void)fprintf(out,
 			              "Prerequisite MISSING: %s (needed by %s). DisplayXR does not install it%s%s\n",
@@ -3197,6 +3322,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 						cJSON_AddStringToObject(j, "after", v->after);
 					}
 				}
+				add_update_json(e, q);
 				add_terms_json(e, q);
 				cJSON_AddItemToArray(pre, e);
 			}

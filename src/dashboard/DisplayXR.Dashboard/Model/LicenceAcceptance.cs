@@ -217,16 +217,19 @@ public sealed class LicenceDialogModel
     /// <param name="prerequisitesOnly">The item is installed and current: only its missing
     /// prerequisites are installed (<see cref="CatalogAction.InstallPrerequisite"/>). Everything the
     /// dialog says is then said of them, never of installing the item.</param>
-    public LicenceDialogModel(string itemName, IEnumerable<CatalogPrereq> needed, bool prerequisitesOnly = false)
+    /// <param name="updating">They are present and are updated (<see cref="CatalogAction.UpdatePrerequisite"/>).</param>
+    public LicenceDialogModel(string itemName, IEnumerable<CatalogPrereq> needed, bool prerequisitesOnly = false, bool updating = false)
     {
         ItemName = itemName;
         Entries = needed.Select(p => new Entry(p)).ToArray();
         PrerequisitesOnly = prerequisitesOnly;
+        Updating = updating;
     }
 
     public string ItemName { get; }
     public IReadOnlyList<Entry> Entries { get; }
     public bool PrerequisitesOnly { get; }
+    public bool Updating { get; }
 
     /// <summary>What Install installs: the prerequisite (prerequisites only, one of them), else the item.</summary>
     public string Subject => PrerequisitesOnly && Entries.Count == 1 ? Entries[0].Prereq.Name
@@ -237,12 +240,15 @@ public sealed class LicenceDialogModel
         : PrerequisitesOnly ? $"Licences for what {ItemName} needs" : $"Licence for {ItemName}";
 
     /// <summary>The accessible name of the Install button.</summary>
-    public string InstallName => $"Accept and install {Subject}";
+    public string InstallName => $"Accept and {(Updating ? "update" : "install")} {Subject}";
+
+    /// <summary>The button's text.</summary>
+    public string InstallText => Updating ? "Update" : "Install";
 
     public string Intro => PrerequisitesOnly
         ? Entries.Count == 1
-            ? $"Install {Entries[0].Prereq.Name}, which {ItemName} needs. It comes under its own licence. Read it and accept it to continue."
-            : $"Install what {ItemName} needs. It comes under its own licences. Read and accept each one to continue."
+            ? $"{InstallText} {Entries[0].Prereq.Name}, which {ItemName} needs. It comes under its own licence. Read it and accept it to continue."
+            : $"{InstallText} what {ItemName} needs. It comes under its own licences. Read and accept each one to continue."
         : Entries.Count == 1
             ? $"Installing {ItemName} also installs {Entries[0].Prereq.Name}, which comes under its own licence. Read it and accept it to continue."
             : $"Installing {ItemName} also installs software that comes under its own licences. Read and accept each one to continue.";

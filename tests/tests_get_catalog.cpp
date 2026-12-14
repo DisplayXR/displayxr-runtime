@@ -2191,6 +2191,232 @@ TEST_CASE("licence acceptance: install <id> of a CURRENT item installs its missi
 	}
 }
 
+// The same item with the `update` rule the generator emits: a present PUBLIC copy of which the
+// catalog has a newer build. Reported on the item's row; done only with update_prereqs.
+namespace {
+
+const char *UPD_RC6 = "0.5.2-v0.5.2-rc6-QA+228.afbeab2";
+const char *UPD_RC8 = "0.5.2-v0.5.2-rc8-QA+231.d5393ea";
+const char *UPD_PENDING = "HKLM\\SOFTWARE\\DisplayXR\\Catalog\\PendingUpdates\\Leia conversion runtime";
+
+std::string
+lc_with_update(const char *build = UPD_RC8, const char *version = "0.5.2")
+{
+	cJSON *doc = cJSON_Parse(lc_with_terms(TERMS_URL).c_str());
+	REQUIRE(doc != nullptr);
+	cJSON *item = cJSON_GetArrayItem(cJSON_GetObjectItem(doc, "items"), 1);
+	cJSON *ext = cJSON_GetArrayItem(cJSON_GetObjectItem(item, "requires"), 1);
+	cJSON *asset = cJSON_GetObjectItem(cJSON_GetObjectItem(ext, "asset"), dxr_platform());
+	REQUIRE(asset != nullptr);
+	cJSON_ReplaceItemInObject(asset, "version", cJSON_CreateString(version));
+	cJSON *up = cJSON_Parse(R"json({ "files_in": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\",
+	  "when": [ [ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD", "value": "Edition", "equals": "leia" } ] ] })json");
+	REQUIRE(up != nullptr);
+	cJSON_AddStringToObject(up, "build", build);
+	cJSON_AddItemToObject(ext, "update", up);
+	char *s = cJSON_PrintUnformatted(doc);
+	std::string out = s;
+	cJSON_free(s);
+	cJSON_Delete(doc);
+	return out;
+}
+
+struct UpdateBox
+{
+	Machine m;
+	const std::string key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD";
+
+	explicit UpdateBox(const char *version = UPD_RC6, const char *edition = "leia")
+	{
+		m.sz[RT_VER] = "2.71.1";
+		m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.2.0"; // current
+		m.keys.insert(key);
+		m.sz[key + "\\Version"] = version;
+		m.sz[key + "\\"] = "C:\\Program Files\\LeiaInc\\NeurD";
+		if (edition != nullptr) {
+			m.sz[key + "\\Edition"] = edition;
+		}
+	}
+
+	const dxr_plan &
+	plan(Cat &cat, bool update, bool accept = true, dxr_plan_mode mode = DXR_PLAN_INSTALL)
+	{
+		static dxr_acceptance acc;
+		REQUIRE(dxr_acceptance_parse((std::string(TERMS_NAME) + "=" + SHA_TERMS_V1).c_str(), &acc));
+		dxr_plan &p = fresh_plan();
+		dxr_env e = m.env();
+		dxr_plan_opts opts = {true, &acc, accept ? 1 : 0, true};
+		opts.update_prereqs = update;
+		dxr_make_plan(&cat.c, &e, "leia-conversion", nullptr, mode, &opts, &p);
+		return p;
+	}
+
+	//! Offered on the row, and by the plan. Never one without the other.
+	bool
+	offered(Cat &cat, std::string *installed = nullptr, bool *incomplete = nullptr)
+	{
+		dxr_env e = m.env();
+		cJSON *all = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *lc = row(all, "leia-conversion");
+		REQUIRE(lc != nullptr);
+		const cJSON *q = cJSON_GetArrayItem(cJSON_GetObjectItem(lc, "prerequisites"), 0);
+		const cJSON *u = cJSON_GetObjectItem(q, "update");
+		if (u != nullptr) {
+			// The row says so and nothing else about the item changes: an older
+			// front end, and the runtime installer's page, read it as before.
+			CHECK(std::string(cJSON_GetObjectItem(lc, "state")->valuestring) == "current");
+			CHECK(std::string(cJSON_GetObjectItem(q, "action")->valuestring) == "none");
+			CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q, "needs_acceptance")));
+			CHECK(cJSON_GetObjectItem(lc, "download")->valuedouble == 0);
+			CHECK(cJSON_GetObjectItem(u, "size")->valuedouble == LC_RT_SIZE);
+			if (installed != nullptr) {
+				*installed = cJSON_GetObjectItem(u, "installed")->valuestring;
+			}
+			if (incomplete != nullptr) {
+				*incomplete = cJSON_IsTrue(cJSON_GetObjectItem(u, "incomplete"));
+			}
+		}
+		const bool r = u != nullptr;
+		cJSON_Delete(all);
+		CHECK((plan(cat, true).todo == 1) == r);
+		return r;
+	}
+};
+
+} // namespace
+
+TEST_CASE("prerequisite update: offered for an older public build, done only when asked for", "[get][update]")
+{
+	const std::string body = lc_with_update();
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	UpdateBox b;
+	std::string installed;
+	bool incomplete = true;
+	CHECK(b.offered(cat, &installed, &incomplete));
+	CHECK(installed == "0.5.2-rc6");
+	CHECK_FALSE(incomplete);
+
+	SECTION("asked for: one step, the item itself left alone")
+	{
+		const dxr_plan &p = b.plan(cat, true);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ADMIN);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_PREREQS_ONLY);
+		const dxr_step *x = step(p, "leia-conversion", DXR_STEP_EXTERNAL);
+		REQUIRE(x != nullptr);
+		CHECK(x->update);
+		CHECK_FALSE(x->replace);
+		CHECK(std::string(x->target) == UPD_RC8);
+		CHECK(p.prereqs[0].action == DXR_PRE_UPDATE);
+		CHECK(text(p).find(std::string(UPD_RC6) + " -> update to " + UPD_RC8) != std::string::npos);
+		CHECK(json(p).find("\"prerequisites_only\":true") != std::string::npos);
+	}
+	SECTION("its licence is asked for first")
+	{
+		const dxr_plan &p = b.plan(cat, true, false);
+		CHECK(dxr_install_judge(&p, false) == DXR_INSTALL_NEEDS_ACCEPTANCE);
+		b.m.sz[TERMS_RECORD] = SHA_TERMS_V1;
+		CHECK(dxr_install_judge(&b.plan(cat, true, false), true) == DXR_INSTALL_PREREQS_ONLY);
+	}
+	SECTION("not asked for: every other path leaves it as it is")
+	{
+		const dxr_plan &p = b.plan(cat, false);
+		CHECK(dxr_install_judge(&p, true) == DXR_INSTALL_NOTHING);
+		CHECK(text(p).find("update available: 0.5.2-rc6 is installed, the catalog has 0.5.2-rc8") !=
+		      std::string::npos);
+		// `ensure-for` never, whatever it is given.
+		CHECK(step(b.plan(cat, true, true, DXR_PLAN_ENSURE), "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+		// An install or update of the item itself neither.
+		b.m.sz["HKLM\\Software\\DisplayXR\\Plugins\\LeiaConversion\\Version"] = "0.1.0";
+		const dxr_plan &q = b.plan(cat, false);
+		CHECK(q.todo == 1);
+		CHECK(step(q, "leia-conversion", DXR_STEP_EXTERNAL) == nullptr);
+	}
+	SECTION("an engine or catalog without the rule: as before")
+	{
+		const std::string old = lc_with_terms(TERMS_URL);
+		Cat c(old.c_str());
+		CHECK_FALSE(b.offered(c));
+	}
+}
+
+TEST_CASE("prerequisite update: nothing is offered without an established older public build", "[get][update]")
+{
+	const std::string body = lc_with_update();
+	Cat cat(body.c_str());
+	REQUIRE(cat.rc == DXR_GET_OK);
+	SECTION("the same build, another build of it, a newer one, a branch build, no tag, not readable")
+	{
+		for (const char *v :
+		     {UPD_RC8, "0.5.2-v0.5.2-rc8-QA+1.0000000", "0.5.2-v0.5.2-rc9-QA+1.0000000",
+		      "0.5.2-v0.5.2+240.0123abc", "0.5.3-v0.5.3-rc1-QA+1.0000000",
+		      "0.5.2-fix/gl-offaxis-blur-double+230.d5393ea", "0.5.2+207.36565b7", "0.5.2", "0.5.1"}) {
+			INFO(v);
+			UpdateBox b(v);
+			CHECK_FALSE(b.offered(cat));
+		}
+		UpdateBox b;
+		b.m.sz.erase(b.key + "\\"); // the directory is not known
+		CHECK_FALSE(b.offered(cat));
+		for (const char *dir : {"C:\\", "NeurD", "%ProgramFiles%\\NeurD"}) {
+			b.m.sz[b.key + "\\"] = dir;
+			CHECK_FALSE(b.offered(cat));
+		}
+	}
+	SECTION("another edition")
+	{
+		for (const char *ed : {"L20270908", "oem", "", (const char *)nullptr}) {
+			UpdateBox b(UPD_RC6, ed);
+			b.m.files.insert("C:\\Program Files\\LeiaInc\\NeurD\\LexActivator.dll");
+			CHECK_FALSE(b.offered(cat));
+		}
+		// Internal: `replace` names it. The update rule adds nothing, so a current item plans nothing.
+		UpdateBox b(UPD_RC6, "internal");
+		CHECK_FALSE(b.offered(cat));
+	}
+	SECTION("the machine keeps what it has")
+	{
+		UpdateBox b;
+		b.m.dword["HKLM\\SOFTWARE\\DisplayXR\\Catalog|KeepExistingPrerequisites"] = 1;
+		CHECK_FALSE(b.offered(cat));
+	}
+	SECTION("a catalog that names no build, or another one than its asset")
+	{
+		for (const auto &w :
+		     std::vector<std::pair<const char *, const char *>>{{"0.5.2", "0.5.2"},
+		                                                        {"0.5.2-fix/x+230.d5393ea", "0.5.2"},
+		                                                        {UPD_RC8, "0.5.1"},
+		                                                        {UPD_RC8, "0.5.20"}}) {
+			const std::string odd = lc_with_update(w.first, w.second);
+			Cat c(odd.c_str());
+			UpdateBox b;
+			CHECK_FALSE(b.offered(c));
+		}
+	}
+}
+
+TEST_CASE("prerequisite update: one that did not finish is said, and offered again", "[get][update]")
+{
+	const std::string body = lc_with_update();
+	Cat cat(body.c_str());
+	bool incomplete = false;
+	for (const char *v : {UPD_RC6, UPD_RC8}) { // before or after the installer wrote the version
+		INFO(v);
+		UpdateBox b(v);
+		b.m.sz[UPD_PENDING] = UPD_RC8;
+		CHECK(b.offered(cat, nullptr, &incomplete));
+		CHECK(incomplete);
+		CHECK(text(b.plan(cat, false)).find("did not finish") != std::string::npos);
+	}
+	// Never a way around the other rules.
+	UpdateBox newer("0.5.2-v0.5.2-rc9-QA+1.0000000");
+	newer.m.sz[UPD_PENDING] = UPD_RC8;
+	CHECK_FALSE(newer.offered(cat));
+	UpdateBox oem(UPD_RC8, "L20270908");
+	oem.m.sz[UPD_PENDING] = UPD_RC8;
+	CHECK_FALSE(oem.offered(cat));
+}
+
 TEST_CASE("licence acceptance: unattended passes leave the item out and go on", "[get][terms]")
 {
 	Machine m;

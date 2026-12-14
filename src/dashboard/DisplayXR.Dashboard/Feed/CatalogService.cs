@@ -88,6 +88,17 @@ public static class CatalogCommands
     public static CliArgs For(CatalogVerb verb, string id, IReadOnlyList<TermsAcceptance>? accepted = null) =>
         verb == CatalogVerb.Uninstall ? Uninstall(id) : Install(id, accepted);
 
+    /// <summary>
+    /// <see cref="For(CatalogVerb, string, IReadOnlyList{TermsAcceptance}?)"/> for <paramref name="item"/>:
+    /// with <c>--update-prerequisites</c> only when the user pressed that update. The engine does it for
+    /// nobody who does not ask, and an engine without the switch never offered it.
+    /// </summary>
+    public static CliArgs For(CatalogVerb verb, CatalogItem item, IReadOnlyList<TermsAcceptance>? accepted = null)
+    {
+        var args = For(verb, item.Id, accepted);
+        return item.UpdatesOnly(verb) is null ? args : new CliArgs(args.Args.Append("--update-prerequisites").ToList());
+    }
+
     private static string Checked(string id) =>
         CatalogList.IdIsSafe(id) ? id : throw new ArgumentException("not a catalog id", nameof(id));
 }
@@ -315,8 +326,9 @@ public sealed class CatalogService
     {
         if (_engine.Availability != EngineAvailability.Ready)
             return CatalogExit.StartFailed("The install engine is not available on this system.");
+        string subject = item.UpdatesOnly(verb)?.Name ?? item.Name;
         CliArgs args;
-        try { args = again ? CatalogCommands.InstallAgain(item.Id) : CatalogCommands.For(verb, item.Id, accepted); }
+        try { args = again ? CatalogCommands.InstallAgain(item.Id) : CatalogCommands.For(verb, item, accepted); }
         catch (ArgumentException) { return CatalogExit.StartFailed("That item has an id the install engine would not accept."); }
 
         if (!_engine.AlreadyElevated)
@@ -325,11 +337,11 @@ public sealed class CatalogService
             var first = await _engine.RunAsync(args, ReadTimeout, stopWaiting).ConfigureAwait(false);
             // Unelevated, this run changed nothing, so stopping here is exact.
             if (stopWaiting.IsCancellationRequested)
-                return new CatalogOutcome(false, Level.Info, "Nothing was changed", $"{item.Name} is as it was.");
+                return new CatalogOutcome(false, Level.Info, "Nothing was changed", $"{subject} is as it was.");
             if (!first.Started) return CatalogExit.StartFailed(first.StartError);
             if (first.TimedOut)
                 return new CatalogOutcome(false, Level.Info, "The Catalog is taking too long",
-                                          $"Nothing was changed: {item.Name} is as it was. Check your connection and try again.");
+                                          $"Nothing was changed: {subject} is as it was. Check your connection and try again.");
             // Exit 44: a prerequisite's licence must be accepted first. Judged before elevation, so no prompt was shown.
             if (first.ExitCode == CatalogExit.NeedsAcceptance)
                 return CatalogExit.DescribeFor(verb, first.ExitCode, item) with { AcceptanceNeeded = AcceptanceFromPlan(first.Json, item) };
@@ -350,9 +362,9 @@ public sealed class CatalogService
             ElevatedEnd.Exited when r.ExitCode == CatalogExit.NeedsAcceptance =>
                 CatalogExit.DescribeFor(verb, r.ExitCode, item) with { AcceptanceNeeded = AcceptanceFromPlan(null, item) },
             ElevatedEnd.Exited => CatalogExit.DescribeFor(verb, r.ExitCode, item),
-            ElevatedEnd.Declined => CatalogExit.Declined(item.Name),
-            ElevatedEnd.TimedOut => CatalogExit.TimedOut(verb, item.Name) with { StillRunning = r.StillRunning },
-            ElevatedEnd.StoppedWaiting => CatalogExit.StoppedWaiting(item.Name) with { StillRunning = r.StillRunning },
+            ElevatedEnd.Declined => CatalogExit.Declined(subject),
+            ElevatedEnd.TimedOut => CatalogExit.TimedOut(verb, subject) with { StillRunning = r.StillRunning },
+            ElevatedEnd.StoppedWaiting => CatalogExit.StoppedWaiting(subject) with { StillRunning = r.StillRunning },
             _ => CatalogExit.StartFailed(r.Error),
         };
     }
@@ -430,7 +442,7 @@ public sealed class CatalogService
             }
             catch (JsonException) { }
         }
-        var fromRow = LicenceGate.Needed(item.Prerequisites);
+        var fromRow = item.LicencesFor(item.Action == CatalogAction.UpdatePrerequisite ? CatalogVerb.Update : CatalogVerb.Install);
         return fromRow.Count > 0 ? fromRow
             : item.Prerequisites.Where(p => p.TermsUrl is not null && !p.TermsAccepted && p.Installable).ToArray();
     }

@@ -739,6 +739,72 @@ step_stops_service(const struct dxr_step *s)
 	return s->kind == DXR_STEP_EXTERNAL || dxr_class_is_loaded(dxr_item_class(s->item));
 }
 
+/*
+ * A prerequisite's update on the real machine (get_update.h).
+ */
+
+struct update_run
+{
+	const struct dxr_step *s;
+	const dxr_pchar *path;
+};
+
+static bool
+upd_in_use(void *ud, const char *dir, char *which, size_t cap)
+{
+	(void)ud;
+	return dxr_os_files_in_use(dir, which, cap);
+}
+
+static void
+upd_quiesce(void *ud)
+{
+	(void)ud;
+	(void)dxr_os_quiesce_service();
+}
+
+static bool
+upd_mark(void *ud, const char *name, const char *build)
+{
+	(void)ud;
+	return dxr_os_update_mark(name, build);
+}
+
+static int
+upd_run(void *ud)
+{
+	const struct update_run *u = (const struct update_run *)ud;
+	return dxr_os_run_installer(u->s->label, u->path, u->s->asset, false);
+}
+
+static bool
+upd_installed(void *ud, char *out, size_t cap)
+{
+	const struct update_run *u = (const struct update_run *)ud;
+	const char *path = jstr(cJSON_GetObjectItemCaseSensitive(u->s->asset, "installed"), "path");
+	return path != NULL && k_env.reg_sz != NULL && k_env.reg_sz(k_env.user, path, out, cap);
+}
+
+static void
+upd_sleep(void *ud, unsigned ms)
+{
+	(void)ud;
+	dxr_os_sleep_ms(ms);
+}
+
+static int
+run_update(const struct dxr_plan *p, const struct dxr_step *s, const dxr_pchar *path)
+{
+	if (s->prereq < 0 || s->prereq >= p->n_prereqs) {
+		dxr_log("%s: nothing to check its update against; not updated\n", s->label);
+		return DXR_GET_NOT_UPDATED;
+	}
+	struct update_run u = {s, path};
+	const struct dxr_update_ops ops = {&u, upd_in_use, upd_quiesce, upd_mark, upd_run, upd_installed, upd_sleep};
+	const struct dxr_external_offer *o = &p->prereqs[s->prereq].offer;
+	return dxr_update_run(&ops, s->label, o->dir, o->build);
+}
+
 /*!
  * Runs a plan: download and verify EVERYTHING first, then stop the service
  * once, run the installers in plan order (prerequisites first), write a
@@ -831,7 +897,11 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		touches_service =
 		    touches_service || (dxr_step_needs_work(&p->steps[i]) && step_stops_service(&p->steps[i]));
 	}
-	bool was_running = touches_service ? dxr_os_stop_service() : false;
+	bool updates = false;
+	for (int i = 0; i < p->n; i++) {
+		updates = updates || (dxr_step_needs_work(&p->steps[i]) && p->steps[i].update);
+	}
+	bool was_running = !touches_service ? false : updates ? dxr_os_quiesce_service() : dxr_os_stop_service();
 	int r = DXR_GET_OK;
 	bool unrecorded = false;
 	for (int i = 0; i < p->n && r == DXR_GET_OK; i++) {
@@ -839,7 +909,11 @@ execute_plan(const struct dxr_catalog *c, struct dxr_plan *p, bool no_start, con
 		if (!dxr_step_needs_work(s)) {
 			continue;
 		}
-		r = dxr_os_run_installer(s->label, paths[i], s->asset, s->rebuild);
+		r = s->update ? run_update(p, s, paths[i])
+		              : dxr_os_run_installer(s->label, paths[i], s->asset, s->rebuild);
+		if (r == DXR_GET_OK && s->kind == DXR_STEP_EXTERNAL && !s->update) {
+			(void)dxr_os_update_mark(s->label, NULL); // installed anew: no update of it is pending
+		}
 		if (r == DXR_GET_OK && s->kind == DXR_STEP_ITEM) {
 			write_receipt(s);
 		}
@@ -933,6 +1007,8 @@ usage(void)
 	    "                       same version over itself. Never a downgrade, never the runtime\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
 	    "  --assume-abi C=N     with --assume-runtime: that runtime implements major N of class C\n"
+	    "  --update-prerequisites (install <item>) also update a prerequisite that is present when the\n"
+	    "                       catalog has a newer public build of it. Never done without this switch\n"
 	    "  --accept-license <name>=<sha256>\n"
 	    "                       (plan, ensure-for, install; repeatable) the user accepted the licence\n"
 	    "                       of prerequisite <name>, the text with that SHA-256 (`terms` shows it).\n"
@@ -951,7 +1027,8 @@ usage(void)
 	    "      installed runtime, 42 not installed, 43 cannot uninstall, 44 a prerequisite's licence\n"
 	    "      is not accepted, 45 installed but the licence acceptance could not be recorded,\n"
 	    "      50 needs elevation; vendor-setup: 46 not installed (cancelled or failed), 47 still open,\n"
-	    "      48 installed but its installer reported a problem, 51 must not be elevated\n");
+	    "      48 installed but its installer reported a problem, 51 must not be elevated;\n"
+	    "      --update-prerequisites: 49 a program holds its files (nothing changed), 52 not updated\n");
 }
 
 struct vendor_ask
@@ -1411,7 +1488,7 @@ install_one(const struct dxr_catalog *c,
 		r = DXR_GET_NOT_FETCHABLE;
 		break;
 	case DXR_INSTALL_PREREQS_ONLY:
-		dxr_log("%s: current; installing its missing prerequisite\n", what);
+		dxr_log("%s: current; installing its prerequisite\n", what);
 		/* fall through */
 	default:
 		(void)snprintf(hint, sizeof(hint), "dxr-get install %s", use_default ? "--default" : arg);
@@ -1491,6 +1568,8 @@ dxr_main(int argc, char **argv)
 			opts.no_runtime = true;
 		} else if (strcmp(a, "--again") == 0) {
 			opts.again = true;
+		} else if (strcmp(a, "--update-prerequisites") == 0) {
+			opts.update_prereqs = true;
 		} else if (strcmp(a, "--assume-runtime") == 0 && i + 1 < argc) {
 			k_env.assume_runtime = argv[++i];
 		} else if (strcmp(a, "--assume-abi") == 0 && i + 1 < argc) {
@@ -1650,6 +1729,11 @@ dxr_main(int argc, char **argv)
 	if (!is_known || (use_default && (!default_ok || for_c != NULL || arg != NULL)) ||
 	    (!use_default && ((plan_verb && for_c == NULL) || (item_verb && arg == NULL)))) {
 		usage();
+		return DXR_GET_USAGE;
+	}
+	// Only for an item somebody named: never a set, and never a setup program's verb.
+	if (opts.update_prereqs && (strcmp(cmd, "install") != 0 || use_default || opts.again)) {
+		dxr_log("--update-prerequisites goes with install <item>, and not with --again\n");
 		return DXR_GET_USAGE;
 	}
 	if (k_env.n_assume_abi > 0 && k_env.assume_runtime == NULL) {
