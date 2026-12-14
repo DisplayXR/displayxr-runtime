@@ -90,6 +90,10 @@ def main(argv=None):
     except CannotCompare as e:
         print(f"COULD NOT COMPARE: {e}", file=sys.stderr)
         return EXIT_CANNOT
+    except Exception as e:  # noqa: BLE001  anything else (a report that is not an object, an --out
+        # that cannot be written) is still could-not-compare: exit 1 would tell git bisect "bad"
+        print(f"COULD NOT COMPARE: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_CANNOT
     for m in res["measures"]:
         d = m.get("delta")
         ds = "--" if d is None else (f"{d * 100:+.0f} %" if m["unit"] == "frac" else f"{d:+.1f} pp")

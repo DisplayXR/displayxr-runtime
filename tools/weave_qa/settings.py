@@ -109,7 +109,11 @@ def apply(parser, argv, directory=DIR, log=print):
         typed_modes = typed(parser, rest) & MODES
         if typed_modes:
             dropped += [k for k in sorted(use) if k in MODES and k not in typed_modes]
-        dropped += [k for k in (u.lstrip("-").replace("-", "_") for u in known.unset) if k in use]
+        for k in (u.lstrip("-").replace("-", "_") for u in known.unset):
+            if k in use:
+                dropped.append(k)
+            else:
+                log(f"settings {known.settings!r}: --unset {k.replace('_', '-')} ignored (not a saved flag)")
         for k in dropped:
             del use[k]
         parser.set_defaults(**use)
@@ -123,13 +127,18 @@ def apply(parser, argv, directory=DIR, log=print):
 
 
 def typed(parser, argv):
-    """The dests of the options actually typed in argv."""
+    """The dests of the options actually typed in argv, with argparse's abbreviations resolved
+    (--swe 4 is --sweep 4) the way the parser itself resolves them (review on #3001)."""
     by_opt = {o: act.dest for act in parser._actions for o in act.option_strings}
     out = set()
     for tok in argv:
         opt = tok.split("=", 1)[0]
         if opt in by_opt:
             out.add(by_opt[opt])
+        elif opt.startswith("--") and len(opt) > 2 and getattr(parser, "allow_abbrev", True):
+            hits = {d for o, d in by_opt.items() if o.startswith(opt)}
+            if len(hits) == 1:
+                out |= hits
     return out
 
 

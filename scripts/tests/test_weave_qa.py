@@ -2810,6 +2810,24 @@ class Settings(unittest.TestCase):
                                d, lambda m: None)
             self.assertEqual(settings.load("d2", d), {"sweep": 4.0})
 
+    def test_an_abbreviated_mode_flag_replaces_the_saved_one(self):
+        # review on #3001: --swe 4 is --sweep 4 to argparse, so it must drop the saved --live too
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            ap = self.parser()
+            ap.add_argument("--live", type=float, default=0)
+            settings.save("desk", {"live": 60.0}, d)
+            a = settings.apply(ap, ["--settings", "desk", "--swe", "4"], d, lambda m: None)
+            self.assertEqual((a.live, a.sweep), (0, 4.0))
+
+    def test_unset_of_a_flag_that_is_not_saved_says_so(self):
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            settings.save("desk", {"sweep": 4.0}, d)
+            log = []
+            settings.apply(self.parser(), ["--settings", "desk", "--unset", "guide"], d, log.append)
+            self.assertTrue(any("--unset guide ignored" in m for m in log), log)
+
     def test_unknown_saved_flag_is_ignored_with_a_note(self):
         import settings
         with tempfile.TemporaryDirectory() as d:
@@ -2979,6 +2997,29 @@ class SegmentFilters(unittest.TestCase):
 @unittest.skipUnless(HAVE_NP, "baseline.py needs numpy")
 class CompareRuns(unittest.TestCase):
     """compare.py (item 17): two runs, no saved baseline; versions from each run's record."""
+
+    def test_t_table_never_narrows_the_interval(self):
+        # review on #3001: between table entries take the larger t (the entry at or below df)
+        import paired
+        for df, t in ((5, 2.571), (11, 2.228), (31, 2.042), (61, 2.000), (500, 2.000), (1, 12.706)):
+            self.assertEqual(paired._t975(df), t, df)
+
+    def test_any_failure_to_compare_exits_125_not_1(self):
+        # review on #3001: a report that parses but is not an object, an --out that cannot be written
+        import compare
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as root:
+            a = self.run_dir(root, "a", 4.0, 5.0, {})
+            b = self.run_dir(root, "b", 4.0, 5.0, {})
+            with open(os.path.join(b, "sweep", "sweep_report.json"), "w") as f:
+                f.write("[1, 2]")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(compare.main([a, b]), compare.EXIT_CANNOT)
+                c = self.run_dir(root, "c", 4.0, 5.0, {})
+                blocker = os.path.join(root, "afile")
+                open(blocker, "w").close()
+                self.assertEqual(compare.main([a, c, "--out", os.path.join(blocker, "sub")]), compare.EXIT_CANNOT)
 
     def run_dir(self, root, name, L, R, versions):
         import json

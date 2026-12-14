@@ -124,10 +124,9 @@ T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8
 
 
 def _t975(df):
-    for k in sorted(T975):
-        if df <= k:
-            return T975[k]
-    return 1.96
+    """t(0.975, df) from the table, taking the largest entry at or below df: between entries that is
+    the larger t, so the interval is never narrower than a 95 % one (review on #3001)."""
+    return T975[max(k for k in T975 if k <= max(int(df), 1))]
 
 
 def period_ci(diffs, blocks=None, min_n=MIN_PAIRS, min_blocks=MIN_BLOCKS):
