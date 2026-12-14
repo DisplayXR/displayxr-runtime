@@ -508,6 +508,22 @@ its own case arm (`^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$`).
 `scripts/tests/test_component_tables.py` checks that every pin passes its own
 field's shape in `versions-bump.yml`.
 
+## The `play` field
+
+DXR Play: an app that shows the games on a PC in 3D on a DisplayXR display. It has **no
+release yet**, so `versions.json` has no `play` field; its first release's bump adds it
+after `earthview_demo` (next section). Tags are `vX.Y.Z`. The repository and the asset
+name are provisional until that release: they are `COMPONENT_REPO_play` /
+`COMPONENT_EXE_WINDOWS_play` in `scripts/lib/components.sh`, mirrored in
+`setup-displayxr.bat` and in the generator's table, and a test keeps the three equal.
+
+| | |
+|---|---|
+| Orchestrator | opt-in: `setup-displayxr --with play` (Windows only). `--uninstall` leaves it installed |
+| Bundle | a row that is unticked by default and downloaded when ticked, like Avatar and EarthView |
+| Catalog | schema 2 only: item `dxr-play`, class `app`, never `recommended`, no `detect`. Floor = `min_runtime` in the `kit.json` of the released tag. No `uninstall` rule yet: its silent uninstall is not ready to be run unattended |
+| Bump gate | none (an app, not a plug-in) |
+
 ### A component with no release yet
 
 A pin must name a tag that exists. Three consumers break on one that does not:
@@ -533,7 +549,8 @@ Everything else is put in place first, and the first release adds the field:
    missing pin stays an error.
 3. `gen_catalog.py` does not list a component that has no pin, and does not touch
    the network for it.
-4. `displayxr-installer` lists the field in `$IntentionallyUnbundled` **before** the
+4. `displayxr-installer` lists the field in `$IntentionallyUnbundled` (or, for a
+   download-on-tick row, in `$CatalogOnWindows`) **before** the
    first release (a change in that repository; it accepts a name that is not in
    `versions.json` yet).
 
@@ -544,8 +561,8 @@ After the first release, delete the name from `FIRST_RELEASE_FIELDS` and from bo
 That second failure is on `main` and on every PR from the moment the bump lands,
 so the cleanup is the next change after a first release, not a later one.
 
-No component is in this state today: the tables are empty, and the mechanism is
-tested on synthetic fields. `leia_conversion` (v0.1.0), `ultraleap` (v0.1.0,
+`play` is in this state today (the mechanism itself is tested on synthetic fields).
+`leia_conversion` (v0.1.0), `ultraleap` (v0.1.0,
 inserted after `leia_conversion`, so the two provider pins sit together) and
 `tracking_open` (v0.2.0, inserted after `conversion_open`, the other open
 provider) each went through it: their first release added the field, and the

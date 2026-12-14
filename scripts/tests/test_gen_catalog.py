@@ -1270,6 +1270,83 @@ class DemoAppItems(unittest.TestCase):
                 setattr(gen_catalog, n, f)
 
 
+class DxrPlayItem(unittest.TestCase):
+    """DXR Play (pin `play`): an app item, wired ahead of its first release."""
+
+    PATCHED = ("api_json", "repo_file", "windows_block", "download", "warn", "info")
+
+    def setUp(self):
+        self.comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "play")
+        self.messages = {"warn": [], "info": []}
+        for name in self.PATCHED:
+            self.addCleanup(setattr, gen_catalog, name, getattr(gen_catalog, name))
+        gen_catalog.warn = self.messages["warn"].append
+        gen_catalog.info = self.messages["info"].append
+
+    def test_item(self):
+        extra = {"play": {"recommended": "1.0.0", "requires": {"runtime": ">=2.0.0"},
+                          "windows": win(self.comp["asset"].format(v="1.0.0"), "1.0.0", "1" * 64,
+                                         self.comp["args"], self.comp["registry_version"])}}
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        item = next(i for i in v2["items"] if i["id"] == "dxr-play")
+        self.assertEqual((item["class"], item["name"], item["aliases"]), ("app", "DXR Play", ["play"]))
+        self.assertEqual(item["publisher"], gen_catalog.V2_PUBLISHER)
+        self.assertEqual(item["requires"], [{"kind": "runtime", "version": ">=2.0.0"}])
+        for key in ("recommended", "detect", "research", "registered_id"):
+            self.assertNotIn(key, item)  # the user picks it, nothing else does
+        asset = item["assets"]["windows-x64"]
+        self.assertEqual(asset["file"], "DXRPlaySetup-1.0.0.exe")
+        self.assertEqual(asset["installer"]["args"], ["/S"])
+        self.assertEqual(asset["installed"],
+                         {"kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Play\\Version"})
+        # Left out until its uninstaller may be run silently (V2_ITEMS).
+        self.assertNotIn("uninstall", asset)
+
+    def test_floor_is_read_from_kit_json_at_the_tag(self):
+        gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+        asked = []
+        build = lambda: gen_catalog.build_extra_components({"play": "v1.0.0"}, lambda p: None, ".")
+        gen_catalog.repo_file = lambda *a: asked.append(a) or '{"version": "1.0.0", "min_runtime": "2.1.3"}'
+        self.assertEqual(build(), {"play": {"recommended": "1.0.0", "requires": {"runtime": ">=2.1.3"}}})
+        self.assertEqual(asked, [(self.comp["repo"], "win/kit.json", "v1.0.0")])
+        # Anything else is no floor, never a guess and never an exception.
+        for text in (None, "not json", "[]", "{}", '{"min_runtime": 2}', '{"min_runtime": "2.1"}'):
+            gen_catalog.repo_file = lambda *a, text=text: text
+            self.assertEqual(build(), {"play": {"recommended": "1.0.0"}}, text)
+
+    def test_no_pin_is_skipped_without_a_warning(self):
+        gen_catalog.api_json = gen_catalog.repo_file = lambda *a: self.fail(f"network access: {a}")
+        self.assertEqual(gen_catalog.build_extra_components({}, lambda p: None, "."), {})
+        self.assertEqual(self.messages["warn"], [])
+        self.assertTrue(any(m.startswith("play: no versions.json pin") for m in self.messages["info"]))
+
+    def test_a_missing_repo_never_blocks_the_other_items(self):
+        # A pin whose repository or release cannot be read (both are HTTP 404):
+        # the other items are published as usual. This one offers nothing to
+        # install and is reported by `pending`, so the run is repeated.
+        other = "mediaplayer_demo"
+        block = win("DisplayXRMediaPlayerSetup-1.2.0.exe", "1.2.0", "2" * 64, ["/S"],
+                    "HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer\\Version")
+        real = gen_catalog.windows_block
+        gen_catalog.windows_block = lambda comp, *a: dict(block) if comp["name"] == other else real(comp, *a)
+
+        def gone(path):
+            self.assertIn(f"/{self.comp['repo']}/", path)
+            raise gen_catalog.urllib.error.HTTPError(path, 404, "Not Found", None, None)
+
+        gen_catalog.api_json = gone
+        gen_catalog.repo_file = lambda *a: None  # what it returns on a 404
+        gen_catalog.download = lambda *a: self.fail("nothing to download")
+        extra = gen_catalog.build_extra_components({"play": "v1.0.0", other: "v1.2.0"}, lambda p: None, ".")
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        items = {i["id"]: i for i in v2["items"]}
+        self.assertEqual(items["media-player"]["assets"]["windows-x64"]["file"], block["file"])
+        self.assertNotIn("assets", items["dxr-play"])
+        self.assertIn("dxr-play", gen_catalog.pending_items_v2(v2))
+
+
 class DetectRuleValidation(unittest.TestCase):
     def test_exact_and_range(self):
         r, p = gen_catalog.validate_rule({"kind": "edid", "man": 1, "prod": 2, "confidence": "high"})

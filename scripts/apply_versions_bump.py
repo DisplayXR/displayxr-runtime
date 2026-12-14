@@ -39,7 +39,8 @@ import sys
 # and `tracking_open` (v0.2.0, inserted after `conversion_open`) left this table
 # that way. Empty while no component awaits its first release; the mechanism
 # stays (scripts/tests/test_apply_versions_bump.py covers it on fixtures).
-FIRST_RELEASE_FIELDS: dict[str, str] = {}
+# `play` (DXR Play) goes after the demo apps.
+FIRST_RELEASE_FIELDS: dict[str, str] = {"play": "earthview_demo"}
 
 # Where a first-release field goes when its preferred neighbour is not in the
 # file (another first-release field that has not shipped, or a removed pin).

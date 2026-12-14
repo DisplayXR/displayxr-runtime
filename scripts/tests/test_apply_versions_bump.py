@@ -82,11 +82,10 @@ class FirstRelease(unittest.TestCase):
             self.assertNotIn(field, real, f"{field} is pinned now: remove it from FIRST_RELEASE_FIELDS")
 
     def test_the_real_table_is_what_this_file_assumes(self):
-        # No component awaits its first release today (`tracking_open` was the
-        # last, until v0.2.0 added its field), so every case here runs on
-        # synthetic fields. If a real entry is added, keep these cases on
-        # fixtures and update this assertion. `synth` is this class's fixture.
-        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {})
+        # `play` (DXR Play) awaits its first release. The cases here run on
+        # synthetic fields all the same: keep them on fixtures and update this
+        # assertion when the table changes. `synth` is this class's fixture.
+        self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {"play": "earthview_demo"})
         self.assertIn("leia_conversion", PINNED)
         self.assertNotIn("synth", PINNED)
 
@@ -194,6 +193,15 @@ class FirstRelease(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(real.splitlines()))
         with self.assertRaises(ValueError):
             avb.apply(PINNED, "tracking_open", "v0.2.1")
+
+    def test_play_first_release_adds_the_field_then_bumps_it(self):
+        text, what = avb.apply(PINNED.replace(
+            '  "cnsdk_services"', '  "earthview_demo": "v0.1.0",\n  "cnsdk_services"'), "play", "v1.0.0")
+        self.assertEqual(what, "added")
+        self.assertIn('  "earthview_demo": "v0.1.0",\n  "play": "v1.0.0",\n  "cnsdk_services"', text)
+        text2, what = avb.apply(text, "play", "v1.0.1")
+        self.assertEqual(what, "bumped")
+        self.assertEqual(text2.count('"play"'), 1)
 
     def test_real_file_accepts_a_first_release_field(self):
         # The insertion path on the real file, with synthetic fields: one whose
