@@ -252,7 +252,7 @@ read_research_file(void)
 #endif
 
 void
-target_conv_policy_read(struct target_conv_policy *out)
+target_conv_policy_read_store(struct target_conv_policy *out)
 {
 	memset(out, 0, sizeof(*out));
 	out->allow_downloads = true;
@@ -268,6 +268,21 @@ target_conv_policy_read(struct target_conv_policy *out)
 	out->allow_research_only =
 	    conv_select_resolve_research_only(reg_dword(HKEY_CURRENT_USER, NULL, "AllowResearchOnly"),
 	                                      reg_dword(HKEY_LOCAL_MACHINE, NULL, "AllowResearchOnly"), out->policy_lock);
+#elif !defined(XRT_OS_ANDROID)
+	// Spec §3.5: the per-user opt-in file (no machine tier, no lock on POSIX).
+	out->allow_research_only = read_research_file();
+#endif
+	const char *dl = getenv("DXR_CONV_ALLOW_DOWNLOADS");
+	if (dl != NULL && strcmp(dl, "0") == 0) {
+		out->allow_downloads = false;
+	}
+}
+
+void
+target_conv_policy_read(struct target_conv_policy *out)
+{
+	target_conv_policy_read_store(out);
+#ifdef XRT_OS_WINDOWS
 	for (uint32_t task = 1; task < TARGET_CONV_POLICY_TASKS; task++) {
 		if (!conv_task_is_served(task)) {
 			continue;
@@ -282,14 +297,7 @@ target_conv_policy_read(struct target_conv_policy *out)
 	if (!out->policy_lock) {
 		read_enabled_overrides(out);
 	}
-#elif !defined(XRT_OS_ANDROID)
-	// Spec §3.5: the per-user opt-in file (no machine tier, no lock on POSIX).
-	out->allow_research_only = read_research_file();
 #endif
-	const char *dl = getenv("DXR_CONV_ALLOW_DOWNLOADS");
-	if (dl != NULL && strcmp(dl, "0") == 0) {
-		out->allow_downloads = false;
-	}
 }
 
 int

@@ -773,6 +773,127 @@ TEST_CASE("conv_store: a locally built model (local_build) is never a network fa
 	}
 }
 
+namespace {
+
+//! The policy another process edits; counts how often the store asks for it.
+struct live_policy
+{
+	conv_store_policy now{true, false};
+	int reads = 0;
+	bool readable = true;
+
+	static bool
+	read(void *user, conv_store_policy *out)
+	{
+		auto *self = static_cast<live_policy *>(user);
+		self->reads++;
+		if (!self->readable) {
+			return false;
+		}
+		*out = self->now;
+		return true;
+	}
+};
+
+} // namespace
+
+TEST_CASE("conv_store: a running store follows a live policy, both ways")
+{
+	// A satellite host reads the policy at start and lives on: the user turns
+	// AllowResearchOnly on and builds the model while it runs.
+	fake_pack fp;
+	temp_dir root;
+	const fs::path store_root = root.path / "Models";
+	const fs::path blobs = store_root / "blobs";
+	live_policy pol;
+	store_handle h(store_root);
+	REQUIRE(conv_model_store_add_pack_file(h.s, fp.manifest.u8string().c_str()));
+	conv_model_store_set_policy_source(h.s, &live_policy::read, &pol);
+
+	SECTION("off -> on -> off, the model written by another process")
+	{
+		CHECK_FALSE(conv_model_store_request(h.s, "sim/research"));
+		CHECK(resolve(h.s, "sim/research").failure_reason == XRT_CONV_FAIL_POLICY);
+
+		// The blob alone does not open the gate.
+		fs::create_directories(blobs);
+		write_file(blobs / fp.sha_r, blob_bytes('R'));
+		write_file(blobs / (fp.sha_r + ".ok"), fp.sha_r + " 1024\n");
+		CHECK_FALSE(conv_model_store_request(h.s, "sim/research"));
+		auto loc = resolve(h.s, "sim/research");
+		CHECK(loc.state == XRT_CONV_STATE_ABSENT);
+		CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
+		CHECK(loc.path[0] == '\0');
+
+		pol.now.allow_research_only = true;
+		SECTION("a resolve sees it first")
+		{
+			loc = resolve(h.s, "sim/research");
+			CHECK(loc.state == XRT_CONV_STATE_READY);
+			CHECK(fs::path(loc.path) == blobs / fp.sha_r);
+		}
+		SECTION("a request sees it first")
+		{
+			CHECK(conv_model_store_request(h.s, "sim/research"));
+		}
+		CHECK(resolve(h.s, "sim/research").state == XRT_CONV_STATE_READY);
+
+		// Opted out again: refused at once, by sha too.
+		pol.now.allow_research_only = false;
+		loc = resolve(h.s, "sim/research");
+		CHECK(loc.state == XRT_CONV_STATE_ABSENT);
+		CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
+		CHECK(loc.path[0] == '\0');
+		CHECK(resolve(h.s, fp.sha_r.c_str()).state == XRT_CONV_STATE_ABSENT);
+		CHECK_FALSE(conv_model_store_request(h.s, "sim/research"));
+	}
+	SECTION("AllowDownloads off and on again")
+	{
+		pol.now.allow_downloads = false;
+		CHECK_FALSE(conv_model_store_request(h.s, "sim/fake"));
+		CHECK(resolve(h.s, "sim/fake").failure_reason == XRT_CONV_FAIL_POLICY);
+		CHECK_FALSE(fs::exists(blobs));
+		pol.now.allow_downloads = true;
+		REQUIRE(conv_model_store_request(h.s, "sim/fake"));
+		REQUIRE(conv_model_store_wait_idle(h.s, 5000));
+		CHECK(resolve(h.s, "sim/fake").state == XRT_CONV_STATE_READY);
+	}
+	SECTION("a commercial model that was never refused does not read the policy on a resolve")
+	{
+		REQUIRE(conv_model_store_request(h.s, "sim/fake"));
+		REQUIRE(conv_model_store_wait_idle(h.s, 5000));
+		const int before = pol.reads;
+		for (int i = 0; i < 10; i++) {
+			CHECK(resolve(h.s, "sim/fake").state == XRT_CONV_STATE_READY);
+		}
+		CHECK(pol.reads == before);
+	}
+	SECTION("an unreadable policy keeps the last one")
+	{
+		pol.readable = false;
+		pol.now.allow_research_only = true;
+		CHECK_FALSE(conv_model_store_request(h.s, "sim/research"));
+		CHECK(resolve(h.s, "sim/research").state == XRT_CONV_STATE_ABSENT);
+	}
+}
+
+TEST_CASE("conv_store: downloads off, a model another process put into the store is served")
+{
+	fake_pack fp;
+	temp_dir root;
+	const fs::path blobs = root.path / "Models" / "blobs";
+	store_handle h(root.path / "Models", false);
+	REQUIRE(conv_model_store_add_pack_file(h.s, fp.manifest.u8string().c_str()));
+	CHECK_FALSE(conv_model_store_request(h.s, "sim/fake"));
+	CHECK(resolve(h.s, "sim/fake").failure_reason == XRT_CONV_FAIL_POLICY);
+	CHECK(resolve(h.s, "sim/fake").failure_reason == XRT_CONV_FAIL_POLICY); // the mark holds while it is missing
+	fs::create_directories(blobs);
+	write_file(blobs / fp.sha, blob_bytes());
+	write_file(blobs / (fp.sha + ".ok"), fp.sha + " 1024\n");
+	CHECK(resolve(h.s, "sim/fake").state == XRT_CONV_STATE_READY);
+	CHECK(conv_model_store_request(h.s, "sim/fake"));
+}
+
 TEST_CASE("conv_store: process glue serves the host ops")
 {
 	fake_pack fp;

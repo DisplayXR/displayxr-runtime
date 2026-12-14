@@ -764,6 +764,14 @@ false is fetched **and handed out** only with `AllowResearchOnly`; withdrawing t
 present blob `ABSENT(POLICY)` again. `conv models fetch --installer` never fetches one, whatever
 the opt-in says.
 
+A change reaches a process that is already running, with no restart. The service's store is told by
+the component watch (§4.1). A satellite host gets no message: its store reads the two values itself
+(`conv_store_policy_fn`, installed by `conv_host_provider.c`), on every `model_request` and on a
+`model_resolve` of a non-commercial model or of one a policy refused before. A `model_resolve` of a
+commercial model that was not refused reads nothing. The acceptance record (§5.6.3) is read on every
+hand-out in both. A policy refusal is never sticky: once it no longer holds, the next call answers
+from what is on disk, so a model built or accepted after the host started serves on the next warm.
+
 **Tamper rejection (verified on entry; size-checked on every load; full re-check on demand).**
 Downloaded bytes are hashed while they stream; a part that fails size or hash is deleted and never
 renamed. An unstamped blob is hashed before it is stamped; a mismatch deletes it. Once stamped, a

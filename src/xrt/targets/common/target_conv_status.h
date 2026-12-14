@@ -145,6 +145,14 @@ void
 target_conv_policy_read(struct target_conv_policy *out);
 
 /*!
+ * Only what the model store gates on: `Policy\Lock`, `AllowDownloads` and
+ * `AllowResearchOnly` (the rest of @p out is zero). A few value reads, for the
+ * satellite host's store, which re-reads them when a decision depends on them.
+ */
+void
+target_conv_policy_read_store(struct target_conv_policy *out);
+
+/*!
  * POSIX `AllowResearchOnly` (spec §3.5): a file of this name in the per-user
  * manifest dir (target_component_user_dir), the `force_qwerty` /
  * `emulated_controllers` convention — but opt-IN: on only when its first
