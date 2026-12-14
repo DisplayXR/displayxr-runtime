@@ -3339,6 +3339,31 @@ TEST_CASE("stream: a refused stream_create is retried, and a PHOTO's only frame 
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("stream: a client that keeps submitting to the same handle recovers without a pause or a new create",
+          "[conv_lanes][refused]")
+{
+	// The browser creates its stream once and never learns of the refusal.
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = 3;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		const uint64_t end = now_ns() + 5000ull * MS;
+		while (stats(core.c, sid).converted == 0u && now_ns() < end) {
+			REQUIRE(submit(core.c, sid));
+			sleep_ms(16);
+		}
+		CHECK(got_result(core.c, sid, 1000));
+		CHECK(fake_count(f, &conv_fake_provider::creates_refused) == 3u);
+		CHECK(fake_count(f, &conv_fake_provider::streams_created) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("satellite: after an idle exit, a describe that loses the observer's depth late does not strand a PHOTO",
           "[conv_lanes][refused]")
 {

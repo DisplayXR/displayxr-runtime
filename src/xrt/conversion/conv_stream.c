@@ -38,14 +38,16 @@
  * READY, and the describe that takes an output back arrives a moment later.
  * The frame stays pending (a still image's producer may never send another),
  * every attempt uses the pipeline refined against the current describe, and
- * attempts back off: 100 ms doubling, CONV_REFUSED_MAX_ATTEMPTS in a row
- * (about 50 s), then none until something changes: the provider's describe or
- * a row state (conv_host_slot::change_count), its host process, or a producer
- * that resumes after a pause (the user asking for the conversion again).
+ * attempts back off: 100 ms doubling up to CONV_REFUSED_MAX_NS, then at that
+ * pace for as long as a frame waits: a client keeps its stream handle and never
+ * learns of the refusal, so the stream has to recover by itself. The backoff
+ * starts over when something changes: the provider's describe or a row state
+ * (conv_host_slot::change_count), its host process, or a producer that resumes
+ * after a pause (the user asking for the conversion again).
  * @{
  */
 #define CONV_REFUSED_FIRST_NS (100ull * 1000000ull)
-#define CONV_REFUSED_MAX_ATTEMPTS 10u
+#define CONV_REFUSED_MAX_NS (30ull * 1000000000ull)
 //! From this many refusals in a row on, the observer's depth (optional, never
 //! published) is not asked for: it must not cost the stream its views.
 #define CONV_REFUSED_DROP_OPTIONAL 4u
@@ -481,11 +483,14 @@ note_refused(struct conv_core *core, struct conv_stream *st, uint32_t epoch, uin
 	st->refused.count++;
 	st->refused.attempts++;
 	st->refused.last_ns = t;
-	const bool spent = st->refused.attempts >= CONV_REFUSED_MAX_ATTEMPTS;
-	st->refused.due_ns = spent ? UINT64_MAX : t + (CONV_REFUSED_FIRST_NS << (st->refused.attempts - 1u));
+	const uint32_t doublings = st->refused.attempts - 1u;
+	uint64_t wait = CONV_REFUSED_FIRST_NS << (doublings < 16u ? doublings : 16u);
+	const bool slowest = wait >= CONV_REFUSED_MAX_NS;
+	wait = slowest ? CONV_REFUSED_MAX_NS : wait;
+	st->refused.due_ns = t + wait;
 	const uint32_t count = st->refused.count;
-	const bool say_spent = spent && !st->refused.spent_logged;
-	st->refused.spent_logged = st->refused.spent_logged || spent;
+	const bool say_slowest = slowest && !st->refused.slowest_logged;
+	st->refused.slowest_logged = st->refused.slowest_logged || slowest;
 	os_mutex_unlock(&core->streams_mtx);
 	// Two lines at most until the provider accepts, whatever restarts the series.
 	if (count == 1) {
@@ -493,10 +498,10 @@ note_refused(struct conv_core *core, struct conv_stream *st, uint32_t epoch, uin
 		    "[conv] stream %llu: provider refused stream_create (cap %u, result %d, outputs asked 0x%x); the "
 		    "frame is kept, retrying",
 		    (unsigned long long)st->id, st->bind.cap_id, (int)r, asked);
-	} else if (say_spent) {
+	} else if (say_slowest) {
 		U_LOG_W(
 		    "[conv] stream %llu: provider still refuses stream_create after %u attempts (cap %u, result %d, "
-		    "outputs asked 0x%x); next attempt when the provider changes or submission resumes",
+		    "outputs asked 0x%x); retrying every 30 s, or sooner when the provider changes",
 		    (unsigned long long)st->id, count, st->bind.cap_id, (int)r, asked);
 	}
 }

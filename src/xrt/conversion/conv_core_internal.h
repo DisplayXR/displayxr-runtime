@@ -113,9 +113,9 @@ struct conv_stream
 		uint32_t count;       //!< refusals since the last accepted create; 0 = none standing
 		uint32_t attempts;    //!< refusals in the current backoff series
 		uint64_t last_ns;     //!< when the last one was
-		uint64_t due_ns;      //!< next attempt; UINT64_MAX = series spent, wait for a change
+		uint64_t due_ns;      //!< next attempt
 		uint32_t change_seen; //!< conv_host_slot::change_count the last attempt ran under
-		bool spent_logged;
+		bool slowest_logged;
 	} refused;
 	uint64_t last_commit_ns; //!< the producer's last committed frame
 	struct conv_host *pstream_host;
