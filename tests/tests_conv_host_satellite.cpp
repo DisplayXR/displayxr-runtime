@@ -321,7 +321,7 @@ make_wake(os_wake &mine, uint64_t &for_host)
 }
 
 bool
-handshake(Host &h, uint32_t *out_caps = nullptr)
+handshake(Host &h, uint32_t *out_caps = nullptr, const char *provider_id = "sim-conversion")
 {
 	conv_host_wire_frame f;
 	std::vector<uint8_t> pl;
@@ -332,7 +332,7 @@ handshake(Host &h, uint32_t *out_caps = nullptr)
 	if (!conv_host_wire_receive(&hello, sizeof(hello), pl.data(), f.payload_bytes)) {
 		return false;
 	}
-	CHECK(std::string(hello.provider_id) == "sim-conversion");
+	CHECK(std::string(hello.provider_id) == provider_id);
 	CHECK(hello.provider_api_version == XRT_CONVERSION_PLUGIN_API_VERSION_CURRENT);
 	if (out_caps != nullptr) {
 		*out_caps = hello.capability_count;
@@ -482,7 +482,7 @@ TEST_CASE("conv_host: a per-user setting (conv set) reaches the satellite provid
 	                 h.parent_arg(), "--idle-exit-ms", "1500"}));
 	REQUIRE(h.chan != nullptr);
 	uint32_t caps = 0;
-	REQUIRE(handshake(h, &caps)); // probe() declined (exit 11) before the fix: ENABLE unseen
+	REQUIRE(handshake(h, &caps, "sim-conversion-test")); // probe() declined (exit 11) before the fix: ENABLE unseen
 	CHECK(caps >= 1);
 	// Nothing bound: the host leaves on its own.
 	CHECK(h.wait_exit(15000) == CONV_HOST_EXIT_ORDERLY);
