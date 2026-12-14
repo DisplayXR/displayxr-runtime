@@ -351,6 +351,22 @@ typedef void (*conv_store_progress_fn)(void *user, const char *sha256, uint64_t 
  */
 typedef bool (*conv_store_licence_fn)(void *user, const char *licence_id, const char *text_sha256);
 
+//! What the §5.4 policy says right now (see @ref conv_store_policy_fn).
+struct conv_store_policy
+{
+	bool allow_downloads;
+	bool allow_research_only;
+};
+
+/*!
+ * Read the policy now. A store with a policy source asks it when a decision
+ * depends on the policy: on every request, and on a resolve of a non-commercial
+ * model or of one a policy refused before. A resolve of a commercial model that
+ * was not refused never asks. Called with the store's lock held: it must not
+ * call back into the store. False = unreadable, the last policy stays.
+ */
+typedef bool (*conv_store_policy_fn)(void *user, struct conv_store_policy *out);
+
 struct conv_model_store_config
 {
 	char root[CONV_STORE_PATH_MAX];     //!< "" = conv_store_root_resolve()
@@ -369,6 +385,9 @@ struct conv_model_store_config
 	//! §5.6.3 hand-out rule; NULL = a model with sourced licences is never handed out.
 	conv_store_licence_fn licence_accepted;
 	void *licence_user;
+	//! Live policy; NULL = only conv_model_store_set_policy() changes it.
+	conv_store_policy_fn policy_read;
+	void *policy_user;
 };
 
 //! Defaults: allow_downloads = true, everything else zero.
@@ -388,6 +407,10 @@ conv_model_store_root(const struct conv_model_store *s);
 //! Replace the policy (allow_downloads / allow_research_only); clears ABSENT(policy) marks.
 void
 conv_model_store_set_policy(struct conv_model_store *s, bool allow_downloads, bool allow_research_only);
+
+//! Follow a live policy instead of waiting for conv_model_store_set_policy(); NULL stops.
+void
+conv_model_store_set_policy_source(struct conv_model_store *s, conv_store_policy_fn fn, void *user);
 
 //! Replace the licence checker (§5.6.3); clears ABSENT(policy) marks.
 void
@@ -606,6 +629,15 @@ conv_store_host_configure(const char *const *pack_paths,
  */
 void
 conv_store_host_set_licence_check(conv_store_licence_fn fn, void *user);
+
+/*!
+ * The live policy of the process store; kept across conv_store_host_configure()
+ * calls. For a process nothing tells about a policy change: the satellite host.
+ * The service is told by its component watch; a CLI run keeps the policy it
+ * resolved at start (with its own flags).
+ */
+void
+conv_store_host_set_policy_source(conv_store_policy_fn fn, void *user);
 
 //! The process store (NULL before conv_store_host_configure()).
 struct conv_model_store *

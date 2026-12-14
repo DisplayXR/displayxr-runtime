@@ -798,6 +798,38 @@ TEST_CASE("conv_build: model_request and the hosts never build", "[conv_build]")
 	CHECK_FALSE(fs::exists(w.root / "staging"));
 }
 
+TEST_CASE("conv_build: a licence accepted while the host runs opens the very next request", "[conv_build]")
+{
+	world w("accept-live");
+	w.make_pack(kOne);
+	CHECK_FALSE(conv_model_store_request(w.s, "dxr-test-build/m-a")); // not accepted: refused by policy
+	const std::string bytes = output_bytes("a");
+	const std::string sha = sha_hex(bytes);
+	fs::create_directories(w.root / "blobs");
+	write_file(w.root / "blobs" / sha, bytes);
+	write_file(w.root / "blobs" / (sha + ".ok"), sha + " " + std::to_string(bytes.size()) + "\n");
+	xrt_conv_model_location loc{};
+	loc.struct_size = sizeof(loc);
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_ABSENT); // built, still not accepted
+	CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
+
+	// Accepted by another process: nothing tells the store.
+	w.licences[FAKE_BUILDER_LICENCE] = sha_hex(kLicenceText);
+	SECTION("a request first")
+	{
+		CHECK(conv_model_store_request(w.s, "dxr-test-build/m-a"));
+	}
+	SECTION("a resolve first") {}
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_READY);
+
+	w.licences.clear(); // withdrawn
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_ABSENT);
+	CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
+}
+
 TEST_CASE("conv_build: the acceptance record and the provenance rule (machine half)", "[conv_build]")
 {
 #ifndef _WIN32
