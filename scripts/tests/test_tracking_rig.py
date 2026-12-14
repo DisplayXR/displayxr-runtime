@@ -264,6 +264,17 @@ class TestVerdictAndTiming(unittest.TestCase):
         self.assertIn("not judged (no number to judge): lag", text)
         self.assertNotIn("no limits given", text)
 
+    def test_an_unjudged_limit_exits_2_not_0(self):
+        # review on #3003: UNGATED (or PASS with a limit left unjudged) must not exit 0
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        rep = [ta.Sample(s.t, True, s.left, s.right, s.t + 5 * MS) for s in hold]
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_lag_limit_ms=10)), 2)                # UNGATED
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_lag_limit_ms=10, max_p95_mm=1)), 2)  # PASS, lag unjudged
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_p95_mm=1)), 0)                       # PASS, all judged
+        self.assertEqual(ta.exit_code(ta.score(hold, rep)), 0)                                     # no limits given
+        off = [ta.Sample(s.t, True, *rig_feed.eyes_at([0.03, 0, 0.6], 0.063), s.t + 5 * MS) for s in hold]  # 10 mm off
+        self.assertEqual(ta.exit_code(ta.score(hold, off, max_p95_mm=1, max_lag_limit_ms=10)), 1)  # FAIL wins
+
     def test_a_coverage_limit_with_no_coverage_is_not_judged(self):
         tr = truth_sweep()
         res = ta.score(tr, fake_tracker(tr), min_coverage=0.9)

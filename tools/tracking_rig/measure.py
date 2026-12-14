@@ -27,7 +27,8 @@ give only its timestamp error (see tracking_accuracy.py).
 
 With no --max-* / --min-coverage limit, or none that had a number to judge
 (lag on a still rig), the verdict is UNGATED: measured, not judged. A tracker command that reports an error or exits badly after it
-started fails the run whatever the numbers say.
+started fails the run whatever the numbers say. Exit 1 = FAIL, 2 = a limit given could not be
+judged, 0 = otherwise (tracking_accuracy.exit_code).
 
 Examples:
 
@@ -230,7 +231,7 @@ def main(argv=None):
     except ImportError:
         pass
     print(text)
-    return 1 if res["verdict"] == "FAIL" else 0
+    return ta.exit_code(res)
 
 
 if __name__ == "__main__":

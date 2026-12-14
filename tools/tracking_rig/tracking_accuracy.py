@@ -50,6 +50,10 @@ judge the run: none given, or only limits whose number is missing (lag on a
 still rig, for example). Those are listed as not judged. No overlap is
 always FAIL.
 
+Exit code: 1 = FAIL; 2 = a limit that was given could not be judged (UNGATED,
+or PASS with a limit left unjudged), so a script gating on the exit code does
+not read it as a pass; 0 = PASS, or UNGATED with no limits given.
+
 Pure Python (no numpy), so it runs anywhere the tests run. --chart needs
 matplotlib.
 """
@@ -354,6 +358,17 @@ def score(truth_samples, reported_samples, lag_ns=None, max_lag_ms=300.0, band_m
     return res
 
 
+EXIT_OK, EXIT_FAIL, EXIT_NOT_JUDGED = 0, 1, 2
+
+
+def exit_code(res):
+    """1 on FAIL; 2 when a limit that was given could not be judged (review on #3003: UNGATED in
+    words used to exit 0, a pass to any script); else 0. Same 2 as weave_qa's could-not-measure."""
+    if res["verdict"] == "FAIL":
+        return EXIT_FAIL
+    return EXIT_NOT_JUDGED if res.get("not_judged") else EXIT_OK
+
+
 def summary_text(res, title="tracking accuracy"):
     L = ["%s: %s%s" % (title, res["verdict"], (" (" + "; ".join(res["fail_reasons"]) + ")") if res["fail_reasons"] else "")]
     L.append("  samples: %d rig, %d tracker, %d matched" % (res["truth_samples"], res["reported_samples"], res["matched_samples"]))
@@ -476,7 +491,7 @@ def main(argv=None):
             json.dump(res, f, indent=2)
     if a.chart:
         chart(truth, rep, res, a.chart)
-    return 1 if res["verdict"] == "FAIL" else 0
+    return exit_code(res)
 
 
 if __name__ == "__main__":
