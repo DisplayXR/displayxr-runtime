@@ -28,7 +28,7 @@ end to end yet; when it is, record the outcome on #1523.
 
 - **Windows**, a real display, and a **non-elevated** shell. (Linux: §12.) Elevation is not
   merely unnecessary — the bundled Khronos loader ignores `XR_RUNTIME_JSON` in
-  an elevated process (CLAUDE.md § *Running without installing*), and these runs
+  an elevated process (`docs/reference/running-and-testing-locally.md` § *Running without installing*), and these runs
   need you to be sure which runtime answered.
 - `run_cts.ps1` sidesteps that by pointing `HKLM\Software\Khronos\OpenXR\1\
   ActiveRuntime` at the dev build and restoring it in a `finally` block, so the
@@ -945,7 +945,7 @@ differ when assembling the package:
 | (automated) `cts_<graphics>_<api>.xml` | `automated_<api>.xml` |
 
 **Copy all three out of `%TEMP%` immediately.** `%TEMP%` is swept, and the screenshot
-tooling in CLAUDE.md § *Autonomous capture* writes there too.
+tooling in `docs/reference/capture-and-crash-debugging.md` writes there too.
 
 For each run, record alongside the XML:
 
@@ -1061,7 +1061,7 @@ re-acquire. Two unrelated things on this platform also produce flicker:
 Both are display-processor behaviour, both are invisible in `2d` mode, and both
 are movement-correlated. So: judge in `2d`, keep your head still, and if the
 flicker on the **left** square is still there it is the runtime's. Corroborate
-before filing — CLAUDE.md § *Windows compositor screenshot* describes the
+before filing — `docs/reference/capture-and-crash-debugging.md` § *Windows compositor screenshot* describes the
 post-weave / pre-weave capture pair, and the **pre-weave atlas** capture tells
 you directly whether the content the DP consumed was already flickering, which
 settles compositor-versus-DP without an argument.
