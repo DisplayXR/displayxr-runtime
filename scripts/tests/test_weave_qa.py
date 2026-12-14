@@ -2162,6 +2162,7 @@ class MissingReadings(unittest.TestCase):
         self.assertIn("about 80 cm from the screen", said[0])
 
 
+@unittest.skipUnless(HAVE_CV, "the calibration checks need numpy and opencv-python")
 class StaleCalibration(unittest.TestCase):
     """Review on #2987: a calibration has to fit the frames' size AND squeeze, and a lens spacing that
     does not match it makes the run could-not-measure."""
