@@ -1181,6 +1181,14 @@ to write) are kept on the registration and shown by `displayxr-cli info`,
 `selftest --json` (`plugins[].provenance` / `signer` / `provenance_reason`) and,
 through the N3 CLI passes, the `dp|input|conv list` tables.
 
+**Uninstall.** The Windows runtime uninstaller deletes the whole
+`HKLM\Software\DisplayXR\Trust` key (every allowlist row, whoever wrote it, and the
+`Enforce` opt-out): the gate is the runtime's loader, so with the runtime gone no row admits
+anything, and an admin's opt-out must not carry over silently to the next install. A signed
+component left installed loads again once the runtime is back; an unsigned (dev) one needs
+its row written again (`register_dev_plugin.bat`, or its own installer). An upgrade never runs
+the uninstaller, so rows survive it.
+
 **Signature policy, stated plainly.** Revocation is not checked
 (`WTD_REVOKE_NONE`, cache-only URL retrieval, so a load never waits on the
 network), and any code-signing certificate that chains to a trusted root

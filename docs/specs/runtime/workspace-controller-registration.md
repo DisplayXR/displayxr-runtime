@@ -169,10 +169,15 @@ When the user uninstalls the runtime via Add/Remove Programs:
    (silent uninstall) **before** removing any runtime files.
 3. Each chained workspace app uninstaller removes only the files and
    registry keys it owns — never the runtime's.
-4. The runtime then deletes the `WorkspaceControllers` key **only if it is
+4. An NSIS uninstaller relaunches itself from `%TEMP%` and returns at once,
+   so the runtime then waits, bounded (30 s), for the `<id>` subkeys to go.
+5. The runtime then deletes the `WorkspaceControllers` key **only if it is
    empty** (`DeleteRegKey /ifempty`): a controller whose uninstaller failed
    keeps its files and Add/Remove Programs entry, so it keeps its
    registration too (#1803). It then proceeds with its own cleanup.
+6. After its file sweep, the runtime removes every remaining `<id>` subkey
+   whose `Binary` no longer exists (or names none), then the parent key if
+   it is empty. A registration whose binary is still on disk stays.
 
 This pattern mirrors how OS package managers handle dependent
 products. It is the workspace app's responsibility to:
@@ -187,10 +192,9 @@ products. It is the workspace app's responsibility to:
 - Never touch shared runtime files (e.g.
   `DisplayXRClient.dll`, `displayxr-service.exe`).
 
-If a workspace app's uninstaller fails or never runs, the runtime
-uninstaller's final
-`DeleteRegKey HKLM "Software\DisplayXR\WorkspaceControllers"` removes
-any orphan registration keys.
+If a workspace app's uninstaller fails or never runs, step 6 removes its
+registration once its binary is gone; a controller that is still installed
+keeps it.
 
 ## Launch settings (user-customizable)
 
