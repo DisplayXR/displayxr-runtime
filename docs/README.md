@@ -50,6 +50,10 @@ Build apps for 3D displays using the OpenXR standard.
 Contribute to the DisplayXR runtime — compositors, state tracker, auxiliary code.
 
 - **[Production Components](architecture/production-components.md)** — what ships, what runs, how the pieces connect (service, workspace controller, bridge, runtime DLL)
+- **[Documentation by task](task-index.md)** — one row per question: what to read when you need to do X
+- **[Code map](architecture/code-map.md)** — source tree, app classes, plug-in integration, extension list
+- **[Build commands](getting-started/build-commands.md)** · **[Running and testing locally](reference/running-and-testing-locally.md)** · **[Capture and crash debugging](reference/capture-and-crash-debugging.md)**
+- **[CI, merging, access and code review](reference/ci-and-merging.md)** · **[Releasing](reference/releasing.md)** · **[Repositories and issue routing](reference/repos-and-issue-routing.md)**
 - **[Contributing Guide](guides/contributing.md)** — workflow, code style, CI expectations
 - **[Separation of Concerns](architecture/separation-of-concerns.md)** — layer boundaries (authoritative)
 - **[Project Structure](architecture/project-structure.md)** — source tree organization
