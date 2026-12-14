@@ -711,6 +711,14 @@ TEST_CASE("vendor setup (Windows): one at a time, and what a killed run left is 
 	CHECK(w.left() == 0);
 }
 
+TEST_CASE("vendor setup (Windows): a service is absent only when Windows says so", "[get][vendor][win]")
+{
+	CHECK_FALSE(dxr_service_absent("EventLog")); // on every Windows
+	CHECK(dxr_service_exists("EventLog"));
+	CHECK(dxr_service_absent("DisplayXR-no-such-service"));
+	CHECK_FALSE(dxr_service_exists("DisplayXR-no-such-service"));
+}
+
 TEST_CASE("vendor setup (Windows): a redirect is refused, never followed", "[.][network]")
 {
 	const fs::path out = fs::temp_directory_path() / ("dxr-net-" + std::to_string(GetCurrentProcessId()));

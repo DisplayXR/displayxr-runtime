@@ -1653,9 +1653,9 @@ set_target_properties(tests_get_vendor_setup PROPERTIES CXX_STANDARD 17)
 if(WIN32)
 	target_sources(
 		tests_get_vendor_setup PRIVATE ${_get_dir}/get_vendor_setup_win.c ${_get_dir}/get_verify_win.c
-					       ${_get_dir}/get_http_win.c
+					       ${_get_dir}/get_http_win.c ${_get_dir}/get_detect_win.c
 		)
-	target_link_libraries(tests_get_vendor_setup PRIVATE winhttp wintrust crypt32 bcrypt shell32 ole32 advapi32)
+	target_link_libraries(tests_get_vendor_setup PRIVATE setupapi winhttp wintrust crypt32 bcrypt shell32 ole32 advapi32)
 	target_compile_definitions(
 		tests_get_vendor_setup PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 		)
