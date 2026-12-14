@@ -37,6 +37,12 @@ nothing else.
         DXR_GET_DEV=1 --no-verify-catalog (a test-root-key build of dxr-get only:
         every other build refuses the option), or to read what the fixture holds.
 
+    make_test_catalog.py vendor-setup --key DIR/test-root.seed --out DIR
+        A copy of the LIVE schema-2 catalog with this checkout's `vendor_setup`
+        entries added (gen_catalog.V2_ITEMS): everything else is what users
+        have. For pressing the Dashboard's "Download and install <vendor>'s
+        software" before a catalog that offers it is published.
+
     make_test_catalog.py keygen --out DIR --name asset
         A second throwaway key (DIR/asset.seed): the Linux ASSET key, which stands
         in for the signing provider's key. Never the catalog key.
@@ -79,6 +85,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_catalog  # noqa: E402
 import sign_asset  # noqa: E402
 
+LIVE_V2 = "https://updates.displayxr.org/catalog/v2/stable.json"
 LIVE_V1 = "https://updates.displayxr.org/catalog/v1/stable.json"
 PLATFORM = "windows-x64"
 ARP = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
@@ -265,6 +272,40 @@ def cmd_keygen(args):
         print(f"build dxr-get with: -DDXR_GET_TEST_ROOT_KEY={pub.hex()}")
     else:
         print(f"key id {hashlib.sha256(pub).hexdigest()[:8]}: pass it to build-linux as --asset-key {path}")
+    return 0
+
+
+def cmd_vendor_setup(args):
+    """The live schema-2 catalog, with the generator's current `vendor_setup` entries added, test-signed.
+
+    Serial and expiry stay the live ones, so a test run leaves the machine's serial guard where it was.
+    """
+    cat = load_v1(args.v2)
+    if cat.get("schema") != 2:
+        sys.exit("error: --v2 must be a schema-2 catalog")
+    added = []
+    for comp in gen_catalog.V2_ITEMS.values():
+        for ext in comp.get("external", []):
+            for item in cat["items"] if "vendor_setup" in ext else []:
+                for req in item.get("requires", []):
+                    if req.get("kind") == "external" and req.get("name") == ext["name"]:
+                        req["vendor_setup"] = copy.deepcopy(ext["vendor_setup"])
+                        added.append(f"{item['id']}: {ext['name']}")
+    if not added:
+        sys.exit("error: no item of that catalog has a prerequisite with a vendor_setup")
+    problems = gen_catalog.validate_v2(cat)
+    if problems:
+        sys.exit("error: not a valid schema-2 catalog:\n  " + "\n  ".join(problems))
+    print("vendor_setup added to " + ", ".join(added))
+    os.makedirs(args.out, exist_ok=True)
+    out_json = os.path.join(args.out, "stable.json")
+    data = gen_catalog.canonical_bytes(cat)
+    with open(out_json, "wb") as f:
+        f.write(data)
+    priv, pub = _seed_key(args.key)
+    with open(out_json + ".sig", "wb") as f:
+        f.write(base64.b64encode(priv.sign(data)) + b"\n")
+    print(f"wrote {out_json} and .sig (serial {cat['serial']}), signed with test key {pub.hex()}")
     return 0
 
 
@@ -491,6 +532,11 @@ def main():
     b.add_argument("--terms-file", metavar="FILE", help="a copy of that text, hashed into terms_sha256")
     b.add_argument("--out", required=True, metavar="DIR")
     b.set_defaults(func=cmd_build)
+    vs = sub.add_parser("vendor-setup", help="sign a copy of the live schema-2 catalog with vendor_setup added")
+    vs.add_argument("--key", required=True, metavar="FILE", help="test-root.seed from `keygen`")
+    vs.add_argument("--v2", default=LIVE_V2, metavar="URL|FILE", help="schema-2 catalog to copy (default: the live one)")
+    vs.add_argument("--out", required=True, metavar="DIR")
+    vs.set_defaults(func=cmd_vendor_setup)
     bl = sub.add_parser("build-linux", help="write and sign the Linux fixture (model builder .deb)")
     bl.add_argument("--key", required=True, metavar="FILE", help="test-root.seed from `keygen`")
     bl.add_argument("--asset-key", required=True, metavar="FILE", help="asset.seed from `keygen --name asset`")

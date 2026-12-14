@@ -66,6 +66,32 @@ public class VendorSetupTests
         Assert.Null(Row(List(met: false).Replace("\"installable\":false", "\"installable\":true")).Prereq.VendorSetup);
     }
 
+    private static ComponentRow InstalledRow(string json, PlainState state, bool stale = false) =>
+        new("ultraleap", new ComponentItem("DXR Ultraleap Hands", Level.Ok, Array.Empty<(string, Level)>(), Array.Empty<string>(), State: state),
+            Row(json).Item, RowStatus.Installed, stale);
+
+    [Theory]
+    [InlineData(Offer)]
+    [InlineData("")] // a catalog or engine with no offer: still said, with the link in Details
+    public void AnInstalledItem_SaysOnItsRow_WhatItNeeds(string offer)
+    {
+        var row = InstalledRow(List(met: false, offer), PlainState.Ready);
+        Assert.Equal("Needs Ultraleap tracking software, which is not on this PC yet.", row.MissingLine);
+        Assert.Equal(offer.Length > 0, row.Missing!.VendorSetup is not null); // the row's button
+        Assert.Equal(PlainStates.Chip(PlainState.NeedsAttention), row.Face.State); // not "Ready"
+    }
+
+    [Fact]
+    public void ARowWithNothingMissing_IsAsItWas()
+    {
+        var there = InstalledRow(List(met: true), PlainState.Ready);
+        Assert.Null(there.MissingLine);
+        Assert.Equal(PlainStates.Chip(PlainState.Ready), there.Face.State);
+        // Working anyway: never contradicted. Kept from an earlier read: nothing is claimed.
+        Assert.Equal(PlainStates.Chip(PlainState.InUse), InstalledRow(List(met: false), PlainState.InUse).Face.State);
+        Assert.Null(InstalledRow(List(met: false), PlainState.Ready, stale: true).MissingLine);
+    }
+
     private static async Task<(CatalogOutcome Outcome, Engine Engine)> Run(int exit, string after, Action<Engine>? edit = null)
     {
         var e = new Engine { Exit = exit, After = after };

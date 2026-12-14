@@ -1033,14 +1033,17 @@ public sealed class ComponentsPage : Page
             if (!i.Compatible) col.Children.Add(U.Wrapped(open ? CompatibilityLine(i) : CatalogText.OtherVersion, "meta"));
             else if (i.Unmet.FirstOrDefault(p => !p.Installable) is { } need && !i.IsInstalled)
                 col.Children.Add(U.Wrapped($"Works together with {need.Name}.", "meta"));
+            if (row.MissingLine is { } missing) col.Children.Add(U.Wrapped(missing, "soft"));
             if (Progress(i) is { } progress) col.Children.Add(progress);
         }
         var actions = U.Flow(10, 6);
         foreach (var c in policy?.Controls ?? Array.Empty<Control>()) U.AddFlow(actions, c, 10, 6);
         if (catalog is not null && MainButton(row, catalog) is { } main) U.AddFlow(actions, main, 10, 6);
-        // A missing prerequisite with its vendor's own installer: the offer, and what it says first, is in Details.
+        // A missing prerequisite with its vendor's own installer: offered on the row once the item is
+        // installed; before that the row's own Install comes first and this leads to Details.
         if (!open && catalog?.Unmet.FirstOrDefault(p => p.VendorSetup is not null) is { } vendor)
-            U.AddFlow(actions, U.Button($"Get {vendor.Name}…", () => ToggleRow(row.Key), "outline", "sm"), 10, 6);
+            U.AddFlow(actions, row.Missing == vendor ? VendorButton(catalog, vendor, vendor.VendorSetup!)
+                : U.Button($"Get {vendor.Name}…", () => ToggleRow(row.Key), "outline", "sm"), 10, 6);
         if (catalog is not null || facts.Length > 0 || notes.Count > 0 || row.RemoveNote is not null || driverId is not null)
         {
             // The accessible name keeps the catalog's name where the row has a catalog detail, as before.
