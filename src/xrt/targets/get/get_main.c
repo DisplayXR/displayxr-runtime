@@ -913,6 +913,9 @@ usage(void)
 	    "  dxr-get [--catalog <url|file>] fetch <item> [--out <dir>]\n"
 	    "  dxr-get [--catalog <url|file>] install <item>... | --default [--yes] [--json] [--no-start-service]\n"
 	    "  dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]\n"
+	    "  dxr-get [--catalog <url|file>] vendor-setup <id>\n"
+	    "                       (Windows, NOT elevated) download a vendor's own installer from the vendor,\n"
+	    "                       check it and open it; the user accepts the vendor's licence in it\n"
 	    "  dxr-get [--catalog <url|file>] detect [--json]\n"
 	    "  dxr-get [--catalog <url|file>] catalog\n"
 	    "  dxr-get [--catalog <url|file>] list [--json]\n"
@@ -926,6 +929,8 @@ usage(void)
 	    "                       install and detect do\n"
 	    "  --no-runtime         (plan, ensure-for, install, list) never install or upgrade the runtime\n"
 	    "                       itself; an item that would need it is refused with exit 41\n"
+	    "  --again              (install, one item) run its installer again although it is current: the\n"
+	    "                       same version over itself. Never a downgrade, never the runtime\n"
 	    "  --assume-runtime V   (list, plan) answer as if runtime V were installed\n"
 	    "  --assume-abi C=N     with --assume-runtime: that runtime implements major N of class C\n"
 	    "  --accept-license <name>=<sha256>\n"
@@ -945,7 +950,42 @@ usage(void)
 	    "      21 verification, 30 installer failed, 40 not fetchable, 41 not compatible with the\n"
 	    "      installed runtime, 42 not installed, 43 cannot uninstall, 44 a prerequisite's licence\n"
 	    "      is not accepted, 45 installed but the licence acceptance could not be recorded,\n"
-	    "      50 needs elevation\n");
+	    "      50 needs elevation; vendor-setup: 46 not installed (cancelled or failed), 47 still open,\n"
+	    "      48 installed but its installer reported a problem, 51 must not be elevated\n");
+}
+
+struct vendor_ask
+{
+	const char *item_id;
+	const cJSON *req;
+};
+
+//! Whether the prerequisite `vendor-setup` is about is here, as `list` judges it.
+static bool
+vendor_present(void *user)
+{
+	char why[256];
+	const struct vendor_ask *a = user;
+	return dxr_external_present(a->item_id, a->req, &k_env, why, sizeof(why));
+}
+
+/*!
+ * `vendor-setup <id>`: download a vendor's own installer from the vendor,
+ * check it, and run it with its window shown (get_vendor_setup.h). Only ever
+ * on its own request: no plan, `install` or `ensure-for` does this.
+ */
+static int
+cmd_vendor_setup(const struct dxr_catalog *c, const char *id)
+{
+	static struct dxr_vendor_setup s;
+	const cJSON *req = NULL;
+	char why[256];
+	if (!dxr_find_vendor_setup(c, id, &s, &req, why, sizeof(why))) {
+		dxr_log("%s: %s\n", id, why);
+		return DXR_GET_NOT_FETCHABLE;
+	}
+	struct vendor_ask ask = {s.rule->item_id, req};
+	return dxr_os_vendor_setup(&s, vendor_present, &ask);
 }
 
 /*!
@@ -1417,7 +1457,7 @@ dxr_main(int argc, char **argv)
 	int n_ids = 0;
 	bool json = false, yes = false, no_verify = false, no_start = false, installed_only = false;
 	bool use_default = false, no_probe = false, want_probe = false;
-	struct dxr_plan_opts opts = {false, g_accept, 0};
+	struct dxr_plan_opts opts = {.accepted = g_accept};
 	// Before anything is read from it: no argument may hold a control character.
 	// An item id with a line feed in it would otherwise write a second line into
 	// the log a front end reads results from.
@@ -1449,6 +1489,8 @@ dxr_main(int argc, char **argv)
 			use_default = true;
 		} else if (strcmp(a, "--no-runtime") == 0) {
 			opts.no_runtime = true;
+		} else if (strcmp(a, "--again") == 0) {
+			opts.again = true;
 		} else if (strcmp(a, "--assume-runtime") == 0 && i + 1 < argc) {
 			k_env.assume_runtime = argv[++i];
 		} else if (strcmp(a, "--assume-abi") == 0 && i + 1 < argc) {
@@ -1592,7 +1634,7 @@ dxr_main(int argc, char **argv)
 		return cmd_list_installed(json);
 	}
 	static const char *const known[] = {"plan",    "ensure-for", "fetch",    "install", "detect",
-	                                    "catalog", "list",       "outdated", "terms"};
+	                                    "catalog", "list",       "outdated", "terms",   "vendor-setup"};
 	bool is_known = false;
 	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		is_known = is_known || strcmp(cmd, known[i]) == 0;
@@ -1601,7 +1643,8 @@ dxr_main(int argc, char **argv)
 		k_env.probe = NULL; // the item is detected from its cheap rules only
 	}
 	const bool plan_verb = strcmp(cmd, "plan") == 0 || strcmp(cmd, "ensure-for") == 0;
-	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "terms") == 0;
+	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "terms") == 0 ||
+	                       strcmp(cmd, "vendor-setup") == 0;
 	// --default stands in for the item, on `plan` and `install` only.
 	const bool default_ok = strcmp(cmd, "plan") == 0 || strcmp(cmd, "install") == 0;
 	if (!is_known || (use_default && (!default_ok || for_c != NULL || arg != NULL)) ||
@@ -1611,6 +1654,10 @@ dxr_main(int argc, char **argv)
 	}
 	if (k_env.n_assume_abi > 0 && k_env.assume_runtime == NULL) {
 		dxr_log("--assume-abi needs --assume-runtime\n");
+		return DXR_GET_USAGE;
+	}
+	if (opts.again && (strcmp(cmd, "install") != 0 || use_default || many)) {
+		dxr_log("--again goes with `install` and one item\n");
 		return DXR_GET_USAGE;
 	}
 	const char *target = use_default ? "--default" : (plan_verb ? for_c : arg);
@@ -1641,7 +1688,10 @@ dxr_main(int argc, char **argv)
 		r = cmd_detect(&c, json);
 	} else if (strcmp(cmd, "terms") == 0) {
 		r = cmd_terms(&c, arg, json);
+	} else if (strcmp(cmd, "vendor-setup") == 0) {
+		r = cmd_vendor_setup(&c, arg);
 	} else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
+		dxr_os_vendor_sweep(); // a vendor's installer that was still held when its run ended
 		// A runtime that is assumed, or must not be touched, is a fixed one.
 		r = cmd_list(&c, strcmp(cmd, "outdated") == 0, json, opts.no_runtime || k_env.assume_runtime != NULL);
 	} else if (plan_verb) {

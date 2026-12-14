@@ -20,6 +20,7 @@
 #pragma once
 
 #include "get.h"
+#include "get_vendor_setup.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -158,6 +159,8 @@ struct dxr_env
 	bool (*reg_key_exists)(void *user, const char *key);
 	bool (*file_exists)(void *user, const char *path);
 	bool (*service_exists)(void *user, const char *name);
+	//! Windows says there is no such service. false when it could not be asked. Optional.
+	bool (*service_absent)(void *user, const char *name);
 	int (*edids)(void *user, struct dxr_edid_id *out, int max);
 	//! Present USB devices' VID:PIDs (the `usb` detect rule, #2737).
 	int (*usb)(void *user, struct dxr_usb_id *out, int max);
@@ -691,6 +694,10 @@ struct dxr_prereq
 	bool needs_acceptance;
 	char evidence[256];
 	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
+	//! Missing, and its vendor's own installer can be run here on request (`vendor-setup`). Never part of a
+	//! plan: `installable` stays false and `action` none, so no setup program starts it.
+	bool has_vendor_setup;
+	struct dxr_vendor_setup vendor_setup;
 };
 
 enum dxr_plan_mode
@@ -776,6 +783,27 @@ bool
 dxr_terms_copy_name(const char *sha256, char *out, size_t cap);
 
 /*!
+ * Whether external requirement @p req of item @p item_id is on this machine:
+ * its `detect` rules, and for a prerequisite with a compiled vendor rule that
+ * Windows does not say its service is absent (dxr_vendor_rule::service).
+ */
+bool
+dxr_external_present(const char *item_id, const cJSON *req, const struct dxr_env *env, char *why, size_t why_size);
+
+/*!
+ * `dxr-get vendor-setup <id>`: the compiled rule's own item and prerequisite
+ * in the catalog, checked (dxr_vendor_setup_read). @p req_out gets the
+ * requirement, for its `detect` rules. false with @p why.
+ */
+bool
+dxr_find_vendor_setup(const struct dxr_catalog *c,
+                      const char *id,
+                      struct dxr_vendor_setup *out,
+                      const cJSON **req_out,
+                      char *why,
+                      size_t n);
+
+/*!
  * `dxr-get terms <name>`: the first external prerequisite in the catalog
  * whose `name` is @p name (case-insensitive) and that names its licence
  * (`terms_url`). NULL when none does.
@@ -825,6 +853,13 @@ struct dxr_plan_opts
 	 * copy is not replaced on the way: that is the item's own install or update.
 	 */
 	bool prereqs_of_current;
+	/*!
+	 * `install <id> --again`: run the named item's own installer once more although
+	 * it is current: the same verified package, over itself. For an installer that
+	 * sets up something another program has put back since. Never a downgrade, never
+	 * the runtime, and nothing but the named item.
+	 */
+	bool again;
 };
 
 struct dxr_plan

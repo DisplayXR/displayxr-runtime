@@ -24,6 +24,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -726,6 +727,58 @@ class Schema2OnlyComponents(unittest.TestCase):
         item = next(i for i in v2["items"] if i["id"] == "ultraleap")
         self.assertEqual(item["runtime"], {"min": "2.69.0", "max": "2.70.1"})
         self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.69.0"})
+
+    def vendor_problems(self, edit):
+        """validate_v2 of the generated catalog after `edit(ultraleap's external requirement, the document)`."""
+        v2 = json.loads(json.dumps(self.v2))
+        item = next(i for i in v2["items"] if i["id"] == "ultraleap")
+        edit(item["requires"][1], v2)
+        return gen_catalog.validate_v2(v2)
+
+    def test_ultraleap_names_its_vendors_installer(self):
+        req = self.items["ultraleap"]["requires"][1]
+        self.assertNotIn("asset", req)  # nothing dxr-get installs silently, on any client
+        self.assertNotIn("terms_url", req)
+        self.assertTrue(req["info_url"].startswith("https://www.ultraleap.com/"))  # what an older client shows
+        win = req["vendor_setup"]["windows-x64"]
+        self.assertEqual((win["version"], win["size"]), ("6.2.0", 629594088))
+        self.assertEqual(win["sha256"], "e219438dc5031af3dc75e115f277c4e6e33475bad21fee1e90a278e77f5fadf1")
+        self.assertIn("online", req["vendor_setup"]["after"])
+        self.assertEqual(req["vendor_setup"]["after"], "Connect the camera once while this PC is online.")
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        # It is the only one.
+        others = [r for i in self.v2["items"] for r in i.get("requires", []) if "vendor_setup" in r]
+        self.assertEqual(len(others), 1)
+
+    def test_a_vendor_installer_outside_its_rule_is_refused(self):
+        win = lambda r: r["vendor_setup"]["windows-x64"]
+        bad = {
+            "another bucket on the same host": lambda r, d: win(r).update(
+                url=win(r)["url"].replace("downloads.ultraleap.com", "evil")),
+            "another version's file": lambda r, d: win(r).update(version="6.3.0"),
+            "http": lambda r, d: win(r).update(url=win(r)["url"].replace("https", "http")),
+            "no hash": lambda r, d: win(r).pop("sha256"),
+            "no size": lambda r, d: win(r).pop("size"),
+            "unknown id": lambda r, d: r["vendor_setup"].update(id="other"),
+            "another prerequisite": lambda r, d: r.update(name="Something else"),
+            "arguments": lambda r, d: r["vendor_setup"].update(args=["/VERYSILENT"]),
+            "text of several lines": lambda r, d: r["vendor_setup"].update(after="a\nb"),
+            "an asset beside it": lambda r, d: r.update(asset={}),
+            "another item": lambda r, d: d["items"][0].setdefault("requires", []).append(json.loads(json.dumps(r))),
+        }
+        for what, edit in bad.items():
+            with self.subTest(what):
+                self.assertTrue([p for p in self.vendor_problems(edit) if "vendor_setup" in p])
+
+    def test_vendor_installer_rules_equal_the_compiled_ones(self):
+        src = open(os.path.join(os.path.dirname(gen_catalog.__file__), "..", "src", "xrt", "targets", "get",
+                                "get_vendor_setup.c"), encoding="utf-8").read()
+        table = src[src.index("k_rules[] = {"):src.index("//! No vendor installer is larger")]
+        field = lambda n: re.findall(r'\.%s = "([^"]*)"' % n, table)
+        compiled = {i: (item, name, d + "{v}/" + p + "{v}" + s) for i, item, name, d, p, s in zip(
+            field("id"), field("item_id"), field("prereq_name"), field("url_dir"), field("file_prefix"),
+            field("file_suffix"))}
+        self.assertEqual(compiled, gen_catalog.VENDOR_SETUP_RULES)
 
     def test_open_tracking_is_one_item_with_two_roles_and_a_floor(self):
         item = self.items["open-tracking"]

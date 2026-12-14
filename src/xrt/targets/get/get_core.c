@@ -1858,6 +1858,49 @@ terms_requires(char *out, size_t cap, const char *who, const char *name)
 	}
 }
 
+bool
+dxr_external_present(const char *item_id, const cJSON *req, const struct dxr_env *env, char *why, size_t why_size)
+{
+	if (!dxr_detect_rules(jarr(req, "detect"), env, false, why, why_size)) {
+		return false;
+	}
+	const struct dxr_vendor_rule *rule = dxr_vendor_rule_for(item_id, jstr(req, "name"));
+	if (rule != NULL && rule->service != NULL && env->service_absent != NULL &&
+	    env->service_absent(env->user, rule->service)) {
+		(void)snprintf(why, why_size, "files are there, but not its service %s", rule->service);
+		return false;
+	}
+	return true;
+}
+
+bool
+dxr_find_vendor_setup(const struct dxr_catalog *c,
+                      const char *id,
+                      struct dxr_vendor_setup *out,
+                      const cJSON **req_out,
+                      char *why,
+                      size_t n)
+{
+	*req_out = NULL;
+	(void)snprintf(why, n, "the catalog names no vendor installer of that id that this dxr-get runs");
+	const struct dxr_vendor_rule *rule = dxr_vendor_rule_find(id);
+	const cJSON *item = rule != NULL ? dxr_item_find(c, rule->item_id) : NULL;
+	const cJSON *r;
+	cJSON_ArrayForEach(r, jarr(item, "requires"))
+	{
+		const char *vid = jstr(jobj(r, "vendor_setup"), "id");
+		if (vid == NULL || strcmp(vid, id) != 0) {
+			continue;
+		}
+		if (!dxr_vendor_setup_read(dxr_item_id(item), r, dxr_platform(), out, why, n)) {
+			return false;
+		}
+		*req_out = r;
+		return true;
+	}
+	return false;
+}
+
 const cJSON *
 dxr_find_terms(const struct dxr_catalog *c, const char *name)
 {
@@ -1939,6 +1982,7 @@ struct build
 	struct dxr_plan *p;
 	bool no_runtime;
 	bool prereqs_of_current;
+	bool again;
 	const struct dxr_acceptance *accepted;
 	int n_accepted;
 	const cJSON *runtime;
@@ -2069,9 +2113,12 @@ append_reason(struct dxr_step *s, const char *text)
 	(void)snprintf(s->reason + l, sizeof(s->reason) - l, "%s%s", l ? "; " : "", text);
 }
 
-//! State of one item against a floor. @p want_latest: also act when the catalog has a newer version.
+/*!
+ * State of one item against a floor. @p want_latest: also act when the catalog has a newer version.
+ * @p again: also act when it is current (dxr_plan_opts::again).
+ */
 static void
-plan_step(struct build *b, const cJSON *item, const char *floor, bool want_latest, struct dxr_step *s)
+plan_step(struct build *b, const cJSON *item, const char *floor, bool want_latest, bool again, struct dxr_step *s)
 {
 	memset(s, 0, sizeof(*s));
 	s->kind = DXR_STEP_ITEM;
@@ -2100,16 +2147,17 @@ plan_step(struct build *b, const cJSON *item, const char *floor, bool want_lates
 		s->hash_match = strcmp(rc.sha256, sha) == 0 ? 1 : 0;
 	}
 	s->current = have && target != NULL && dxr_vercmp(s->installed, target) == 0;
-	s->rebuild = want_latest && s->current && s->hash_match == 0;
+	s->rebuild = s->current && ((want_latest && s->hash_match == 0) || again);
 
 	if (!have) {
 		s->state = DXR_ST_MISSING;
 	} else if (floor != NULL && dxr_vercmp(s->installed, floor) < 0) {
 		s->state = DXR_ST_TOO_OLD;
-	} else if (want_latest && target != NULL && (dxr_vercmp(s->installed, target) < 0 || s->rebuild)) {
+	} else if (again || (want_latest && target != NULL && (dxr_vercmp(s->installed, target) < 0 || s->rebuild))) {
 		s->state = DXR_ST_TOO_OLD;
 		if (s->rebuild) {
-			append_reason(s, "same version, different build than the one installed");
+			append_reason(s, again ? "the same version, installed again"
+			                       : "same version, different build than the one installed");
 		}
 	} else {
 		s->state = DXR_ST_OK;
@@ -2338,7 +2386,7 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 		const char *name = jstr(r, "name") ? jstr(r, "name") : "(unnamed prerequisite)";
 		const cJSON *asset = jobj(jobj(r, "asset"), dxr_platform());
 		char why[256], rwhy[256], inst[64] = {0};
-		const bool met = dxr_detect_rules(jarr(r, "detect"), b->env, false, why, sizeof(why));
+		const bool met = dxr_external_present(dxr_item_id(item), r, b->env, why, sizeof(why));
 		// A copy that is present may be one the catalog replaces (`replace`):
 		// an internal or research edition, never one newer than the catalog's.
 		const bool replaceable =
@@ -2396,6 +2444,11 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
 			}
 			q->action = DXR_PRE_NONE;
+			if (!met) {
+				char vwhy[200];
+				q->has_vendor_setup = dxr_vendor_setup_read(dxr_item_id(item), r, dxr_platform(),
+				                                            &q->vendor_setup, vwhy, sizeof(vwhy));
+			}
 		}
 		// Installed when absent. A present one only when the catalog replaces
 		// its edition, and only while the item itself is being installed: the
@@ -2495,6 +2548,7 @@ build_plan(const struct dxr_catalog *c,
 	b->accepted = opts != NULL ? opts->accepted : NULL;
 	b->n_accepted = opts != NULL ? opts->n_accepted : 0;
 	b->prereqs_of_current = opts != NULL && opts->prereqs_of_current && mode == DXR_PLAN_INSTALL;
+	b->again = opts != NULL && opts->again && mode == DXR_PLAN_INSTALL;
 	b->runtime = dxr_runtime_item(c);
 	const cJSON *x = n_targets == 1 ? targets[0] : NULL;
 	char buf[640], note[160];
@@ -2538,7 +2592,7 @@ build_plan(const struct dxr_catalog *c,
 	if (!x_is_runtime && (mode == DXR_PLAN_ENSURE || b->rt_floor != NULL)) {
 		struct dxr_step s;
 		if (b->runtime != NULL) {
-			plan_step(b, b->runtime, b->rt_floor, false, &s);
+			plan_step(b, b->runtime, b->rt_floor, false, false, &s);
 		} else {
 			// No runtime item in the catalog: it can still be present.
 			memset(&s, 0, sizeof(s));
@@ -2600,7 +2654,8 @@ build_plan(const struct dxr_catalog *c,
 		// plug-in ABI-stale, and the catalog's pins are a matched set.
 		// Otherwise it is installed only when absent.
 		const bool is_runtime = nd->item == b->runtime;
-		plan_step(b, nd->item, nd->floor, nd->want_latest || (!nd->needed && rt_moves), &s);
+		plan_step(b, nd->item, nd->floor, nd->want_latest || (!nd->needed && rt_moves),
+		          b->again && nd->is_target && !is_runtime, &s);
 		s.needed = nd->needed;
 		s.is_target = nd->is_target;
 		if (nd->why[0] != '\0') {
@@ -2991,7 +3046,7 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 	static struct dxr_plan plan;
 	// As `install <id>` plans it: a current item's MISSING prerequisite is installed too
 	// (prereqs_of_current), so its row says so (action "install") and a front end can offer it.
-	const struct dxr_plan_opts opts = {fixed_runtime, NULL, 0, true};
+	const struct dxr_plan_opts opts = {.no_runtime = fixed_runtime, .prereqs_of_current = true};
 	cJSON *arr = cJSON_CreateArray();
 	const cJSON *it;
 	cJSON_ArrayForEach(it, c->items)
@@ -3130,6 +3185,17 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				}
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
+				}
+				if (q->has_vendor_setup) {
+					const struct dxr_vendor_setup *v = &q->vendor_setup;
+					cJSON *j = cJSON_AddObjectToObject(e, "vendor_setup");
+					cJSON_AddStringToObject(j, "id", v->rule->id);
+					cJSON_AddStringToObject(j, "vendor", v->rule->vendor);
+					cJSON_AddStringToObject(j, "version", v->version);
+					cJSON_AddNumberToObject(j, "size", (double)v->size);
+					if (v->after[0]) {
+						cJSON_AddStringToObject(j, "after", v->after);
+					}
 				}
 				add_terms_json(e, q);
 				cJSON_AddItemToArray(pre, e);

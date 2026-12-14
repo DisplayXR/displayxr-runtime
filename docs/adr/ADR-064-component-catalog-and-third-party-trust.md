@@ -236,7 +236,7 @@ behaves like any provider that cannot serve.
 ### 6. External prerequisites
 
 `requires` gains kind `external`, for something DisplayXR does not ship: a vendor tracking
-service, a vendor model runtime. Two forms are supported, and the publisher chooses:
+service, a vendor model runtime. Two forms were decided first, and the publisher chooses (a third is Amendment 2):
 
 1. **Declared and detected only.** The manifest names the prerequisite, gives detection
    rules and a link. DisplayXR reports met or unmet before install and installs nothing.
@@ -287,6 +287,30 @@ being internal, and the replacement is the same family, at the same or a newer v
 the build the catalog already installs on a machine that has none. Spec:
 component-catalog.md § Requires (`replace`), dxr-get.md § Replacing an existing
 prerequisite.
+
+#### Amendment 2 (2026-12-14): opening a vendor's own installer
+
+Decided by the product owner for Ultraleap's hand tracking software: a third form, for a
+prerequisite we may not pass on and whose licence its own installer asks for. A front end offers
+to download it **from the vendor** and opens the vendor's installer in its own window.
+
+- **We host and bundle nothing.** The URL is the vendor's. The vendor's licence is accepted in the
+  vendor's installer, so there is no licence box of ours and no acceptance record.
+- **The signer is compiled in, not delegated.** The vendor is not a catalog publisher. Its signer,
+  its URL pattern and the one prerequisite they are for sit in `dxr-get`'s code. Adding the
+  vendor's signer to a publisher in the catalog was rejected: it would let that signer vouch for
+  any asset of the publisher, and let a catalog edit alone widen what runs.
+- **Never elevated by us.** The engine refuses to do this elevated, and the vendor's installer
+  raises its own prompt. Running it from our elevated engine was rejected: the consent prompt would
+  name DisplayXR for another company's program.
+- **Never silent, never in a set.** Only the user's own click starts it. The bundle, `install` and
+  `--default` do not.
+- **Judged by detection**, never by the installer's exit code alone.
+
+Our own item may have to be set up once more afterwards (`install <id> --again`). That is an ordinary
+install of our own signed package: same catalog, same checks, same permission prompt.
+
+Spec: dxr-get.md § A vendor's own installer, component-catalog.md § Requires.
 
 ### 7. Default converter
 

@@ -31,6 +31,9 @@ namespace DisplayXR.Dashboard.Model;
 public sealed record CatalogPrereq(string Name, bool Met, bool Installable, string? InfoUrl, string Action = "none", string? TermsUrl = null,
                                    string? TermsSha256 = null, long TermsSize = 0, bool TermsAccepted = false, bool NeedsAcceptance = false)
 {
+    /// <summary>Missing, and the engine can open its vendor's own installer (never part of an item's install). Null otherwise.</summary>
+    public VendorSetup? VendorSetup { get; init; }
+
     /// <summary>
     /// The licence of the build installed with the item (<c>terms_url</c>), when its installer
     /// will run: absent and included, or replaced. That installer runs silently, so its own
@@ -55,6 +58,7 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
     public string NextStep => WillUpdate ? "Will be updated to the commercial build."
         : Met ? "Ready on this machine."
         : Installable ? "Installed for you together with this item."
+        : VendorSetup is { } v ? v.About
         : SafeUrl.TryHttps(InfoUrl, out var u) ? $"Get it from {u!.Host}, then come back."
         : "Get it from its maker, then come back.";
 
@@ -64,7 +68,10 @@ public sealed record CatalogPrereq(string Name, bool Met, bool Installable, stri
         if (p.ValueKind != JsonValueKind.Object || p.Str("name").Length == 0) return null;
         return new CatalogPrereq(p.Str("name"), p.Bool("met"), p.Bool("installable"), p.StrOrNull("info_url"), p.Str("action", "none"),
                                  p.StrOrNull("terms_url"), p.StrOrNull("terms_sha256"), p.Long("terms_size"), p.Bool("terms_accepted"),
-                                 p.Bool("needs_acceptance"));
+                                 p.Bool("needs_acceptance"))
+        {
+            VendorSetup = p.Bool("met") || p.Bool("installable") ? null : Model.VendorSetup.From(p),
+        };
     }
 
     /// <summary>The <c>prerequisites</c> array of an item or a plan.</summary>
@@ -384,6 +391,9 @@ public sealed record CatalogRead(CatalogStatus Status, CatalogList? List, string
 /// <summary>The verbs the page runs.</summary>
 public enum CatalogVerb { Install, Update, Uninstall }
 
+/// <summary>A link beside an outcome (https only, <see cref="SafeUrl"/>).</summary>
+public sealed record OutcomeLink(string Text, Uri Url);
+
 /// <summary>How an operation ended, in words: never a bare code, never a spinner left behind.</summary>
 public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string Text, int? ExitCode = null)
 {
@@ -398,6 +408,12 @@ public sealed record CatalogOutcome(bool Ok, Level Level, string Title, string T
     /// plan whose licence must be accepted first, from the engine's own plan. Null when unknown.
     /// </summary>
     public IReadOnlyList<CatalogPrereq>? AcceptanceNeeded { get; init; }
+
+    /// <summary>A page that helps when this did not work: a button beside the message.</summary>
+    public OutcomeLink? Link { get; init; }
+
+    /// <summary>A vendor's software is installed and this last step is not done: a button beside the message.</summary>
+    public VendorFinish? Finish { get; init; }
 
     /// <summary>The list may have changed: re-read it.</summary>
     public bool Changed => Ok;
@@ -678,6 +694,8 @@ public sealed class CatalogOperation
     public CatalogVerb Verb { get; }
     public DateTime Started { get; }
     public string Phase { get; set; } = "Starting…";
+    /// <summary>Set while a vendor's installer is downloaded and open: where the progress bar reads from.</summary>
+    public DisplayXR.Dashboard.Feed.VendorDownload? Download { get; set; }
     public System.Threading.CancellationTokenSource StopWaiting { get; } = new();
 
     public string Title => Verb switch
