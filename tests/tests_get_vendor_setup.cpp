@@ -707,7 +707,9 @@ TEST_CASE("vendor setup (Windows): one at a time, and what a killed run left is 
 	fs::create_directories(w.base / "run-dead");
 	std::ofstream(w.base / "run-dead" / "old.exe") << "x";
 	w.present = {false, true};
+	w.looks = 0; // the refused run above looked once already
 	CHECK(w.go() == DXR_GET_OK);
+	CHECK(w.fetched == 1);
 	CHECK(w.left() == 0);
 }
 
