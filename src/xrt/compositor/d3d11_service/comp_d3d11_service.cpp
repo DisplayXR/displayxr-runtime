@@ -10025,7 +10025,9 @@ svc_pdt_sample(struct d3d11_service_compositor *c)
  * the render thread's next tick): the median of the last 16 frames. The weave
  * log of the chain that will present it then gives the scan-out of a weave
  * starting then, on the measured vblank grid, including the chain's learned
- * whole-period offset. DXR_IPC_PREDICT_GRID=0 switches it off.
+ * whole-period offset. Off by default, DXR_IPC_PREDICT_GRID=1 switches it on:
+ * not yet right for a client that waits for frame N+1 before it commits N, nor
+ * for a workspace window on a secondary screen.
  */
 static int64_t
 svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
@@ -10033,7 +10035,7 @@ svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
 	static int enabled = -1;
 	if (enabled < 0) {
 		const char *e = getenv("DXR_IPC_PREDICT_GRID");
-		enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
+		enabled = (e != nullptr && e[0] == '1') ? 1 : 0;
 	}
 	if (enabled == 0) {
 		return 0;

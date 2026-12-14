@@ -1273,13 +1273,13 @@ struct late_weave_governor
 	 * dwell doubling (not a ratchet) is what converges a chronic slipper.
 	 */
 	int slip_cap_enabled = -1;      // DXR_LATE_WEAVE_SLIP_CAP, default 1
-	//! DXR_LATE_WEAVE_SLIP_ESCALATION, default 0: jitter slips no longer buy a
-	//! queue level. Measured on the Leia panel (mirror takes, 2026-12-11): a few
-	//! slow frames at the start of a take put the chain at depth 2 for 60 s; the
-	//! lens was unharmed (the horizon followed) but every xrLocateViews then asked
-	//! the eye predictor for 48 ms ahead and not 32, and look-around error is the
-	//! larger term. Latency first: a jittering app drops the odd frame at depth 1.
-	//! The starvation path (an app whose frame cost needs the depth) is unchanged.
+	//! DXR_LATE_WEAVE_SLIP_ESCALATION, default 1; 0 = jitter slips buy no queue
+	//! level. Measured on the Leia panel (mirror takes, 2026-12-11): a few slow
+	//! frames at the start of a take put the chain at depth 2 for 60 s; the lens was
+	//! unharmed (the horizon followed) but every xrLocateViews then asked the eye
+	//! predictor for 48 ms ahead and not 32. Off costs frame rate in an app that
+	//! truly misses frames, so it stays opt-in until that was judged by eye. The
+	//! starvation path (an app whose frame cost needs the depth) is the same in both.
 	int slip_escalation = -1;
 	int clean_windows = 0;          // consecutive slip windows below the threshold
 	uint32_t depth_changes = 0;
@@ -1314,7 +1314,7 @@ struct late_weave_governor
 			const char *sc = getenv("DXR_LATE_WEAVE_SLIP_CAP");
 			slip_cap_enabled = (sc != nullptr && sc[0] == '0') ? 0 : 1;
 			const char *se = getenv("DXR_LATE_WEAVE_SLIP_ESCALATION");
-			slip_escalation = (se != nullptr && se[0] == '1') ? 1 : 0;
+			slip_escalation = (se != nullptr && se[0] == '0') ? 0 : 1;
 			effective = base;
 		}
 		return base;
