@@ -1324,6 +1324,10 @@ TEST_CASE("conv policy: target_conv_policy_read honours the per-user file on POS
 	const char *old = getenv("XDG_DATA_HOME");
 	const std::string saved = old != nullptr ? old : "";
 	set_env("XDG_DATA_HOME", dir.u8string().c_str());
+	// macOS has no XDG dir: without this the test wrote the user's own opt-in file.
+	const char *old_home = getenv("HOME");
+	const std::string saved_home = old_home != nullptr ? old_home : "";
+	set_env("HOME", dir.u8string().c_str());
 
 	target_conv_policy pol;
 	target_conv_policy_read(&pol);
@@ -1345,6 +1349,7 @@ TEST_CASE("conv policy: target_conv_policy_read honours the per-user file on POS
 	CHECK_FALSE(pol.allow_research_only);
 
 	set_env("XDG_DATA_HOME", old != nullptr ? saved.c_str() : nullptr);
+	set_env("HOME", old_home != nullptr ? saved_home.c_str() : nullptr);
 	std::error_code ec;
 	fs::remove_all(dir, ec);
 }
