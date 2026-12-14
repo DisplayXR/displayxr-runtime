@@ -24490,6 +24490,18 @@ struct svc_share_tap_cb
 
 #define SVC_SHARE_TAP_RING 3
 
+/*!
+ * #3004: the presenter's pointer over a hosted app's window, as fractions of the
+ * tile: the hotspot and the sprite size. The workspace hides the OS pointer and
+ * the controller draws its own into the combined image, never into the app's
+ * atlas, so the share carries none unless the tap draws it.
+ */
+struct svc_share_pointer
+{
+	float u, v, w, h;
+	struct svc_cursor_look_ref look;
+};
+
 struct svc_share_tap
 {
 	//! Guarded by g_svc_share_mutex; nullptr once the compositor is gone.
@@ -24504,6 +24516,8 @@ struct svc_share_tap
 	//! The encode step for a linear atlas: written through `_SRGB`, read as UNORM.
 	wil::com_ptr<ID3D11Texture2D> enc_tex;
 	wil::com_ptr<ID3D11RenderTargetView> enc_rtv;
+	//! The same texture written as stored: an encoded atlas copied there for the pointer.
+	wil::com_ptr<ID3D11RenderTargetView> enc_rtv_raw;
 	wil::com_ptr<ID3D11ShaderResourceView> enc_srv;
 	wil::com_ptr<ID3D11Buffer> cb;
 	wil::com_ptr<ID3D11Texture2D> tex_y, tex_uv;
@@ -24518,6 +24532,7 @@ struct svc_share_tap
 	uint32_t write_idx = 0, read_idx = 0;
 	int64_t next_due_ns = 0;
 	struct xrt_app_share_frame_info last_info = {};
+	bool pointer_logged = false;
 
 	// CPU side: three NV12 buffers. `back` belongs to the commit thread, `front`
 	// to the consumer, `ready` changes hands under @ref mutex.
@@ -24583,6 +24598,10 @@ svc_share_tap_create_gpu(struct d3d11_service_system *sys, struct svc_share_tap 
 	if (FAILED(dev->CreateTexture2D(&et, nullptr, t->enc_tex.put())) ||
 	    FAILED(dev->CreateRenderTargetView(t->enc_tex.get(), &er, t->enc_rtv.put())) ||
 	    FAILED(dev->CreateShaderResourceView(t->enc_tex.get(), &es, t->enc_srv.put()))) {
+		return false;
+	}
+	er.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	if (FAILED(dev->CreateRenderTargetView(t->enc_tex.get(), &er, t->enc_rtv_raw.put()))) {
 		return false;
 	}
 	D3D11_SAMPLER_DESC sd = {};
@@ -24678,7 +24697,55 @@ svc_share_tap_harvest(struct d3d11_service_system *sys, struct svc_share_tap *t)
 	}
 }
 
-//! One eye of the stream from tile @p view of the atlas.
+//! Every piece of pipeline state the tap's draws read: the context is shared and
+//! nothing else may be assumed about what a previous draw left bound.
+static void
+svc_share_tap_bind(struct d3d11_service_system *sys, struct svc_share_tap *t)
+{
+	ID3D11DeviceContext *ctx = sys->context.get();
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->VSSetShader(t->vs.get(), nullptr, 0);
+	ctx->GSSetShader(nullptr, nullptr, 0);
+	ctx->RSSetState(nullptr);
+	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+	ctx->OMSetDepthStencilState(nullptr, 0);
+	ID3D11SamplerState *smp = t->sampler.get();
+	ctx->PSSetSamplers(0, 1, &smp);
+	ID3D11Buffer *cbuf = t->cb.get();
+	ctx->PSSetConstantBuffers(0, 1, &cbuf);
+}
+
+//! #3004: the pointer into one eye's copy in enc_tex (rect @p x, @p y, @p w, @p h), at the screen plane.
+static void
+svc_share_tap_draw_pointer(struct d3d11_service_system *sys,
+                           struct svc_share_tap *t,
+                           const struct svc_share_pointer *p,
+                           ID3D11RenderTargetView *rtv,
+                           bool decode,
+                           float x,
+                           float y,
+                           float w,
+                           float h)
+{
+	struct svc_cursor_quad q = {};
+	q.w = p->w * w;
+	q.h = p->h * h;
+	q.x = x + p->u * w - p->look.hot_u * q.w;
+	q.y = y + p->v * h - p->look.hot_v * q.h;
+	q.clip = {(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)};
+	struct svc_cursor_style style = {};
+	style.premultiplied = true; // comp_cursor_look
+	style.shared_shaders = true;
+	style.alpha = 1.0f;
+	// A linear atlas's copy is written through `_SRGB`, which decodes the look; an encoded one takes it as stored.
+	ID3D11ShaderResourceView *srv = decode ? p->look.srv_srgb.get() : p->look.srv.get();
+	svc_draw_cursor_quads(sys, rtv, (float)(t->eye_w * 2), (float)t->eye_h, srv, p->look.w, p->look.h, &q, 1,
+	                      nullptr, false, &style);
+	svc_share_tap_bind(sys, t);
+}
+
+//! One eye of the stream from tile @p view of the atlas, with @p ptr drawn over it when not NULL.
 static void
 svc_share_tap_draw_eye(struct d3d11_service_system *sys,
                        struct svc_share_tap *t,
@@ -24693,7 +24760,8 @@ svc_share_tap_draw_eye(struct d3d11_service_system *sys,
                        bool flip_y,
                        bool is_linear,
                        ID3D11ShaderResourceView *atlas_srv,
-                       const struct xrt_app_share_frame_info *info)
+                       const struct xrt_app_share_frame_info *info,
+                       const struct svc_share_pointer *ptr)
 {
 	ID3D11DeviceContext *ctx = sys->context.get();
 	const uint32_t col = view % cols, row = view / cols;
@@ -24720,15 +24788,19 @@ svc_share_tap_draw_eye(struct d3d11_service_system *sys,
 	const float w = (float)info->content_width, h = (float)info->content_height;
 	D3D11_VIEWPORT vy = {x, y, w, h, 0.0f, 1.0f};
 	ID3D11ShaderResourceView *src = atlas_srv;
-	if (is_linear) {
-		// Encode this eye through the `_SRGB` target, then convert from the result.
-		ID3D11RenderTargetView *enc = t->enc_rtv.get();
+	if (is_linear || ptr != nullptr) {
+		// Encode this eye through the `_SRGB` target (an encoded atlas is copied as
+		// stored, for the pointer), then convert from the result.
+		ID3D11RenderTargetView *enc = is_linear ? t->enc_rtv.get() : t->enc_rtv_raw.get();
 		ID3D11ShaderResourceView *none = nullptr;
 		ctx->PSSetShaderResources(0, 1, &atlas_srv);
 		ctx->OMSetRenderTargets(1, &enc, nullptr);
 		ctx->RSSetViewports(1, &vy);
 		ctx->PSSetShader(t->ps_copy.get(), nullptr, 0);
 		ctx->Draw(3, 0);
+		if (ptr != nullptr) {
+			svc_share_tap_draw_pointer(sys, t, ptr, enc, is_linear, x, y, w, h);
+		}
 		ID3D11RenderTargetView *null_rtv = nullptr;
 		ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 		ctx->PSSetShaderResources(0, 1, &none);
@@ -24782,7 +24854,8 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
                      bool is_linear,
                      ID3D11ShaderResourceView *srv,
                      int64_t t0,
-                     float shift_frac)
+                     float shift_frac,
+                     const struct svc_share_pointer *ptr)
 {
 	auto &sl = t->slot[t->write_idx];
 	// Fit the view into one eye half, aspect preserved, on chroma-aligned edges.
@@ -24808,15 +24881,7 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	t->last_info = info;
 
 	ID3D11DeviceContext *ctx = sys->context.get();
-	// Every piece of state this pass reads: the context is shared and nothing
-	// else may be assumed about what a previous draw left bound.
-	ctx->IASetInputLayout(nullptr);
-	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	ctx->VSSetShader(t->vs.get(), nullptr, 0);
-	ctx->GSSetShader(nullptr, nullptr, 0);
-	ctx->RSSetState(nullptr);
-	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-	ctx->OMSetDepthStencilState(nullptr, 0);
+	svc_share_tap_bind(sys, t);
 	ID3D11RenderTargetView *null_rtv = nullptr;
 	ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 	const FLOAT black_y[4] = {0, 0, 0, 0};
@@ -24824,10 +24889,6 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	ctx->ClearRenderTargetView(t->rtv_y.get(), black_y);
 	ctx->ClearRenderTargetView(t->rtv_uv.get(), black_uv);
 	ctx->PSSetShaderResources(0, 1, &srv);
-	ID3D11SamplerState *smp = t->sampler.get();
-	ctx->PSSetSamplers(0, 1, &smp);
-	ID3D11Buffer *cbuf = t->cb.get();
-	ctx->PSSetConstantBuffers(0, 1, &cbuf);
 
 	if (t->n_submit == 0) {
 		U_LOG_W("ADR-061 share tap: first frame: atlas %ux%u fmt %d, content %ux%u, cols %u, views %u (pair %u,%u), "
@@ -24835,8 +24896,8 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 		        atlas_w, atlas_h, format, cw, ch, cols, cols * rows, vl, vr, info.content_x, info.content_y, w, h,
 		        (int)flip_y, (int)is_linear);
 	}
-	svc_share_tap_draw_eye(sys, t, 0, vl, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info);
-	svc_share_tap_draw_eye(sys, t, 1, vr, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info);
+	svc_share_tap_draw_eye(sys, t, 0, vl, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info, ptr);
+	svc_share_tap_draw_eye(sys, t, 1, vr, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info, ptr);
 
 	ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 	ID3D11ShaderResourceView *null_srv = nullptr;
@@ -24854,6 +24915,64 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	// Fell behind (the app stalled): restart the schedule, no catching up.
 	t->next_due_ns = t->next_due_ns + t->period_ns < t0 ? t0 + t->period_ns : t->next_due_ns + t->period_ns;
 	t->n_submit++;
+}
+
+/*!
+ * #3004: the workspace pointer over hosted client @p c's window, if it is there:
+ * the focused window, the controller's over-window flag, and the pointer inside
+ * the window's rect, the rule the cursor lift and click forwarding use (an
+ * upright rect, so a tilted window maps approximately). Drawn in the default
+ * look, which over the workspace window (its OS pointer hidden) is the arrow.
+ * Not while another window covers the workspace at the pointer. Takes
+ * render_mutex: the caller holds c->mutex, the legal order.
+ */
+static bool
+svc_share_tap_pointer(struct d3d11_service_system *sys,
+                      struct d3d11_service_compositor *c,
+                      struct svc_share_pointer *out)
+{
+	if (!sys->workspace_mode) {
+		return false;
+	}
+	HWND hwnd = nullptr;
+	float u = 0.0f, v = 0.0f, rw = 0.0f, rh = 0.0f;
+	{
+		render_mutex_fair_lock lock(sys);
+		const struct d3d11_multi_compositor *mc = sys->multi_comp;
+		if (mc == nullptr || mc->hwnd == nullptr || !mc->cursor_over_window || !sys->cursor_visible ||
+		    mc->focused_slot < 0 || mc->focused_slot >= D3D11_MULTI_MAX_CLIENTS) {
+			return false;
+		}
+		const struct d3d11_multi_client_slot *cs = &mc->clients[mc->focused_slot];
+		if (!cs->active || !cs->placed || cs->minimized || cs->compositor != c || cs->window_rect_w <= 0 ||
+		    cs->window_rect_h <= 0) {
+			return false;
+		}
+		rw = (float)cs->window_rect_w;
+		rh = (float)cs->window_rect_h;
+		u = (float)(mc->cursor_panel_x - cs->window_rect_x) / rw;
+		v = (float)(mc->cursor_panel_y - cs->window_rect_y) / rh;
+		hwnd = mc->hwnd;
+	}
+	if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) {
+		return false;
+	}
+	POINT pt;
+	HWND under = GetCursorPos(&pt) ? WindowFromPoint(pt) : nullptr;
+	if (under == nullptr || GetAncestor(under, GA_ROOT) != GetAncestor(hwnd, GA_ROOT)) {
+		return false;
+	}
+	const UINT dpi = GetDpiForWindow(hwnd);
+	const float scale = dpi > 0 ? (float)dpi / 96.0f : 1.0f;
+	if (!svc_cursor_shaders_ensure(sys) || !svc_cursor_look_get(sys, scale, &out->look)) {
+		return false;
+	}
+	const float h_px = out->look.height_pt * scale; // workspace pixels
+	out->u = u;
+	out->v = v;
+	out->w = h_px * out->look.aspect / rw;
+	out->h = h_px / rh;
+	return true;
 }
 
 /*!
@@ -24883,6 +25002,18 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 	struct svc_share_tap *t = tp.get();
 	const int64_t t0 = os_monotonic_get_ns();
 
+	// Half a commit of slack against a schedule rather than the last submit, so
+	// commit jitter does not cost a frame: a 60 Hz app decimated to 30 keeps every
+	// second frame and the average rate holds.
+	const bool due = t0 >= t->next_due_ns - 8 * 1000 * 1000;
+	// Before the atlas and context locks: it takes render_mutex.
+	struct svc_share_pointer ptr = {};
+	const bool has_ptr = due && svc_share_tap_pointer(sys, c, &ptr);
+	if (has_ptr && !t->pointer_logged) {
+		t->pointer_logged = true;
+		U_LOG_W("ADR-061 share tap: drawing the workspace pointer over client pid %ld", c->client_pid);
+	}
+
 	std::lock_guard<std::mutex> atlas_lock(c->atlas_submit_mutex);
 	std::lock_guard<std::mutex> ctx_lock(sys->immediate_ctx_mutex);
 
@@ -24890,10 +25021,6 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 	svc_share_tap_harvest(sys, t);
 	t->ns_harvest_total += os_monotonic_get_ns() - th0;
 
-	// Half a commit of slack against a schedule rather than the last submit, so
-	// commit jitter does not cost a frame: a 60 Hz app decimated to 30 keeps every
-	// second frame and the average rate holds.
-	const bool due = t0 >= t->next_due_ns - 8 * 1000 * 1000;
 	auto &sl = t->slot[t->write_idx];
 	ID3D11ShaderResourceView *srv = c->render.atlas_srv.get();
 	if (due && sl.busy) {
@@ -24914,8 +25041,9 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 		} else if (views == 2) {
 			vr = 1;
 		}
-		svc_share_tap_submit(sys, t, vl, vr, views == 1, cols, rows, cw, ch, ad.Width, ad.Height, (int)ad.Format,
-		                     c->atlas_flip_y, !c->atlas_holds_srgb_bytes, srv, t0, 0.0f);
+		svc_share_tap_submit(sys, t, vl, vr, views == 1, cols, rows, cw, ch, ad.Width, ad.Height,
+		                     (int)ad.Format, c->atlas_flip_y, !c->atlas_holds_srgb_bytes, srv, t0, 0.0f,
+		                     has_ptr ? &ptr : nullptr);
 	}
 
 	const int64_t dt = os_monotonic_get_ns() - t0;
@@ -38840,7 +38968,9 @@ comp_d3d11_service_share_link_convert(void *import,
 			svc_share_tap_submit(sys, t, 0, frame->mono != 0 ? 0 : 1, frame->mono != 0, 2, 1, cw, ch,
 			                     imp->desc.slot_width, imp->desc.slot_height, (int)imp->desc.format,
 			                     imp->desc.flip_y != 0, imp->desc.encoding_is_linear != 0,
-			                     imp->srv[frame->slot].get(), frame->commit_ns, frame->zero_disparity_shift_frac);
+			                     imp->srv[frame->slot].get(), frame->commit_ns,
+			                     frame->zero_disparity_shift_frac,
+			                     nullptr); // the in-process tap already drew the pointer into this ring
 			imp->n_frames++;
 		}
 	}
