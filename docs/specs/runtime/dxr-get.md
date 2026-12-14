@@ -1157,8 +1157,7 @@ until that exact text is accepted.** Merely showing or linking the terms is not 
   never open. `gen_catalog.py` refuses to sign any of them, and lists a prerequisite whose
   source publishes no licence as declared and detected only.
 - **The hash is checked where it is published.** `gen_catalog.py` downloads every licence text
-  and hashes it itself; the publisher's claim (the download manifest's `eula.sha256` and
-  `size`, or GitHub's asset `digest` and `size`) must agree with the text, or the prerequisite
+  and hashes it itself; the publisher's claim (GitHub's asset `digest` and `size`) must agree with the text, or the prerequisite
   is listed declared and detected only. A stale hash therefore never reaches clients, where
   every engine would refuse the text (exit 21) and nothing could be installed. A text that only
   fails to download (a network error) is retried and, failing that, keeps the published licence

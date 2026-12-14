@@ -293,11 +293,6 @@ V2_ONLY_COMPONENTS = [
     },
 ]
 
-# Leia's official LeiaSR runtime downloads: a manifest (schema 1) naming one file per
-# platform. Anyone-with-the-link, no sign-in; no token is ever sent to it.
-LEIASR_MANIFEST_URL = ("https://leiainc.sharepoint.com/sites/Demo_Windows/_layouts/15/download.aspx"
-                       "?share=IQAGNOdyemUjR7Hf5NmaQFPcAeF1JGxRnG16YT7yojJdI5I")
-
 # Fixed P2 detector (contract §6): the SR platform reports a connected SR device.
 SR_REGISTRY_DETECT = {
     "kind": "registry_dword_min",
@@ -1314,7 +1309,7 @@ V2_ITEMS = {
         # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
         # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
         # install-time settings across its uninstall-before-install (Leia ST-6025: the
-        # SpatialLabs variant, skin, notifications, server address). Until the manifest
+        # SpatialLabs variant, skin, notifications, server address). Until the source
         # offers that build, present copies are left alone. To switch it on, set
         # `replace_from_asset` to the first such version: the rule is then emitted only
         # while the listed asset is that build or newer.
@@ -1324,21 +1319,27 @@ V2_ITEMS = {
                 "kind": "external",
                 "name": "LeiaSR Runtime",
                 "min_version": "1.34.8",
-                # Source (David, 2026-12-03): Leia's official download folder, whose
-                # manifest names one fixed-name file per platform, overwritten in place on
-                # every official release (`manifest_url`), plus the runtime's EULA
-                # (top-level `eula.url`, which becomes `terms_url`). It stands in for the GitHub
-                # releases of LeiaInc/LeiaSR-Runtime until those are public. The file is
-                # still downloaded, size- and sha256-checked against the manifest and
-                # Authenticode-checked here; dxr-get re-checks all of it on the machine.
-                "asset_source": {"manifest_url": LEIASR_MANIFEST_URL,
-                                 "manifest_platform": "windows-x64",
-                                 "file_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
+                # Source: the public GitHub releases of LeiaInc/LeiaSR-Runtime. Leia never
+                # replaces a release's assets in place (a fix ships as a new tag), so the
+                # size and sha256 pinned here stay valid for that tag. The release is chosen
+                # by the rules in pick_release(): a published (never draft) `v` tag, never
+                # `/releases/latest` (the repository's probe-vX.Y.Z line can hold it), the
+                # highest version, a final over any prerelease, and only a release that also
+                # publishes the licence. The installer is downloaded, size- and sha256-checked
+                # against the release and Authenticode-checked here; dxr-get re-checks all of
+                # it on the machine.
+                "asset_source": {"org": "LeiaInc", "repo": "LeiaSR-Runtime",
+                                 "select": "highest_version",
+                                 "tag_re": r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$",
+                                 "asset_re": r"^LeiaSR-Runtime-.*-win64\.exe$",
                                  # /SOURCE=displayxr tags installs DisplayXR triggers
                                  # (InstallSource under ...\LeiaSR\Install). A silent
                                  # install keeps a newer runtime: it never downgrades.
                                  "args": ["/S", "/SOURCE=displayxr"],
-                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+                                 # Its licence, on the same release (byte-identical to the text
+                                 # previously published in Leia's download folder).
+                                 "terms_re": r"^LeiaSR-Runtime-EULA\.txt$"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install",
                      "value": "InstalledVersion", "min": "1.34.8",
@@ -1592,76 +1593,6 @@ V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
-def fetch_json_url(url):
-    """A JSON document from a non-GitHub URL: no GitHub token, no API headers."""
-    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())
-
-
-def resolve_manifest_asset(name, src, verifier, download_dir):
-    """An external prerequisite published through a vendor download manifest
-    ({schema: 1, platforms: {<key>: {source_name, version, build, sha256, size, url}}}):
-    the windows block, or None (declared and detected only) when anything does not check
-    out. The manifest's file is overwritten in place on each release, so a size/sha
-    mismatch during a publish is retried once."""
-    try:
-        man = fetch_json_url(src["manifest_url"])
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        warn(f"{name}: download manifest unreadable ({e}); declared only")
-        return None
-    ent = (man.get("platforms") or {}).get(src["manifest_platform"]) if man.get("schema") == 1 else None
-    if not isinstance(ent, dict):
-        warn(f"{name}: manifest has no schema-1 {src['manifest_platform']} entry; declared only")
-        return None
-    fname, url, ver = ent.get("source_name", ""), ent.get("url", ""), ent.get("version", "")
-    want_size, want_sha = ent.get("size"), str(ent.get("sha256", "")).lower()
-    if not (re.fullmatch(src["file_re"], fname) and str(url).startswith("https://")
-            and V2_VERSION_RE.match(ver) and isinstance(want_size, int)
-            and re.fullmatch(r"[0-9a-f]{64}", want_sha)):
-        warn(f"{name}: manifest entry {fname!r} is incomplete or not the expected file; declared only")
-        return None
-    dest = os.path.join(download_dir, fname)
-    size = sha = None
-    for attempt in (1, 2):
-        try:
-            if attempt == 1 and os.path.exists(dest) and os.path.getsize(dest) == want_size:
-                size, sha = hash_file(dest)
-            else:
-                info(f"{name}: downloading {fname}")
-                size, sha = download(url, dest)
-        except (urllib.error.URLError, OSError) as e:
-            warn(f"{name}: download of {fname} failed ({e})")
-            size = sha = None
-        if size == want_size and sha == want_sha:
-            break
-    if size != want_size or sha != want_sha:
-        warn(f"{name}: {fname} does not match the manifest's size/sha256; declared only")
-        return None
-    signer = verifier(dest)
-    if signer not in SIGNERS_WINDOWS:
-        warn(f"{name}: {fname} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
-        return None
-    info(f"{name}: {fname} {size} bytes sha256={sha} signer={signer!r}")
-    out = {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
-           "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
-    # The vendor's licence for the build, published in the same folder and named by the
-    # manifest's top-level `eula` block: its link (stable, overwritten in place when the
-    # wording changes), and the size and SHA-256 of its text. The installer runs silently
-    # and skips its own licence page, so the user accepts THAT text in a DisplayXR front end
-    # and dxr-get installs only against an acceptance of that hash (dxr-get.md, Third-party
-    # licence acceptance). A licence that cannot be named exactly is never guessed: the
-    # build is then not listed at all (declared and detected only), because an installable
-    # prerequisite with no licence to accept would install with no acceptance.
-    terms = terms_from_manifest(name, man.get("eula"), download_dir)
-    if terms is None:
-        warn(f"{name}: manifest names no https licence whose text matches its sha256 and size (`eula`); "
-             "declared only (never installed without its licence)")
-        return None
-    out.update(terms)
-    return out
-
-
 # A licence text that cannot be DOWNLOADED (a network error, not a mismatch) is retried
 # after these pauses, in seconds. Tests set it to zeros.
 TERMS_RETRY_BACKOFF_S = (5, 20, 60)
@@ -1732,19 +1663,6 @@ def fetch_terms(name, url, want_sha, want_size, download_dir, tag):
     return {"terms_url": url, "terms_sha256": got_sha, "terms_size": got_size}
 
 
-def terms_from_manifest(name, eula, download_dir):
-    """The manifest's `eula` {path, sha256, size, url} -> {terms_url, terms_sha256, terms_size},
-    the text downloaded and checked against both; None when any part is missing, malformed
-    or does not match the text."""
-    if not isinstance(eula, dict):
-        return None
-    url, sha, size = eula.get("url"), str(eula.get("sha256", "")).lower(), eula.get("size")
-    if not (isinstance(url, str) and url.startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", sha)
-            and isinstance(size, int) and not isinstance(size, bool) and size > 0):
-        return None
-    return fetch_terms(name, url, sha, size, download_dir, f"manifest-{sha}")
-
-
 def terms_from_release_asset(name, asset, download_dir):
     """A licence published as a release asset -> {terms_url, terms_sha256, terms_size}. The
     text is always downloaded and hashed here; when GitHub gives the asset a digest, the two
@@ -1758,6 +1676,50 @@ def terms_from_release_asset(name, asset, download_dir):
     want_size = size if isinstance(size, int) and not isinstance(size, bool) else None
     tag = f"{asset.get('id', 'x')}-{os.path.basename(str(asset.get('name', 'EULA')))}"
     return fetch_terms(name, url, want_sha, want_size, download_dir, tag)
+
+
+def release_version_key(tag):
+    """Semver order of a `vX.Y.Z[-pre]` tag, or None when it is not one: a prerelease sorts
+    below the final of the same X.Y.Z (v1.39.1-rc2-QA < v1.39.1), and prereleases of one
+    X.Y.Z compare by their runs of letters and digits, numbers numerically (rc2 < rc10)."""
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", tag or "")
+    if not m:
+        return None
+    core = tuple(int(x) for x in m.group(1, 2, 3))
+    if m.group(4) is None:
+        return core + (1, ())
+    ids = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.findall(r"\d+|[A-Za-z]+", m.group(4)))
+    return core + (0, ids)
+
+
+def pick_release(rels, src):
+    """The release a `select: highest_version` source lists, from a GitHub release listing,
+    or None. Eligible: published (not a draft), tag matching `tag_re` (never a probe- tag),
+    carrying an asset matching `asset_re` AND a licence matching `terms_re` (a release
+    without its licence is skipped, never listed). Among those, the highest final release;
+    a prerelease only when no eligible final exists. Final = bare vX.Y.Z tag AND GitHub's
+    `prerelease` flag false. Highest by version, never by date."""
+    tag_rx, asset_rx = re.compile(src["tag_re"]), re.compile(src["asset_re"])
+    terms_rx = re.compile(src["terms_re"]) if src.get("terms_re") else None
+    best = {True: None, False: None}  # final?: (key, rel)
+    for rel in rels or []:
+        tag = str(rel.get("tag_name") or "")
+        if rel.get("draft") or tag.startswith("probe-") or not tag_rx.fullmatch(tag):
+            continue
+        key = release_version_key(tag)
+        names = [str(a.get("name", "")) for a in rel.get("assets", [])]
+        if key is None or not any(asset_rx.fullmatch(n) for n in names):
+            continue
+        if terms_rx is None or not any(terms_rx.fullmatch(n) for n in names):
+            continue
+        # Final only when BOTH say so: a bare tag AND GitHub's prerelease flag false. A
+        # suffixed tag (-rc2-QA) is a prerelease whatever the flag; a bare tag still flagged
+        # prerelease is one too (a missing flag counts as prerelease).
+        final = key[3] == 1 and rel.get("prerelease") is False
+        if best[final] is None or key > best[final][0]:
+            best[final] = (key, rel)
+    pick = best[True] or best[False]
+    return pick[1] if pick else None
 
 
 def resolve_external_assets(verifier, download_dir):
@@ -1777,14 +1739,13 @@ def resolve_external_assets(verifier, download_dir):
             if src.get("enabled") is False:
                 info(f"{ext['name']}: download source switched off; declared and detected only")
                 continue
-            if src.get("manifest_url"):
-                win = resolve_manifest_asset(ext["name"], src, verifier, download_dir)
-                if win:
-                    out[ext["name"]] = win
-                continue
             name, where = ext["name"], f"{src['org']}/{src['repo']}"
             try:
-                if src.get("prerelease_ok"):
+                if src.get("select") == "highest_version":
+                    rel = pick_release(api_json(f"/repos/{where}/releases?per_page=100"), src)
+                    if rel is None:
+                        raise ValueError("no eligible published release")
+                elif src.get("prerelease_ok"):
                     # `/releases/latest` skips pre-releases. A source that publishes only
                     # pre-releases takes its newest published one; a draft never (a token
                     # with access to the repository would see drafts too).
