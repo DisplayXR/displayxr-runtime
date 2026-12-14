@@ -76,7 +76,8 @@ ordinary pinned field and Phase 4 reports `BUMPED` for it. **So has `ultraleap`*
 2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **So has
 `open-tracking`** (v0.2.0, its first release to carry the Windows installer and to dispatch
 a bump; v0.1.x carried the macOS `.pkg` only): `tracking_open` is an ordinary pinned field.
-`play` (DXR Play) awaits its first release. For it and the next one, the first two points below apply
+**So has DXR Play** (v0.1.3): `play` is an
+ordinary pinned field. For the next component with no release, the first two points below apply
 until its first dispatching release; the third holds for every provider on every release:
 - **`versions.json` has no field for it.** That is deliberate: a pin naming a tag that
   does not exist breaks `setup-displayxr` and `displayxr-installer`'s coverage check. The

@@ -35,12 +35,11 @@ import sys
 # field -> the existing field it is inserted after (keeps related pins together).
 # Remove an entry once its field is in versions.json: from then on it is an
 # ordinary field and this table has nothing to say about it. `leia_conversion`
-# (first release v0.1.0), `ultraleap` (v0.1.0, inserted after `leia_conversion`)
-# and `tracking_open` (v0.2.0, inserted after `conversion_open`) left this table
-# that way. Empty while no component awaits its first release; the mechanism
+# (first release v0.1.0), `ultraleap` (v0.1.0, inserted after `leia_conversion`),
+# `tracking_open` (v0.2.0, inserted after `conversion_open`) and `play` (v0.1.3,
+# inserted after `earthview_demo`) left this table that way. Empty while no component awaits its first release; the mechanism
 # stays (scripts/tests/test_apply_versions_bump.py covers it on fixtures).
-# `play` (DXR Play) goes after the demo apps.
-FIRST_RELEASE_FIELDS: dict[str, str] = {"play": "earthview_demo"}
+FIRST_RELEASE_FIELDS: dict[str, str] = {}
 
 # Where a first-release field goes when its preferred neighbour is not in the
 # file (another first-release field that has not shipped, or a removed pin).

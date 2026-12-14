@@ -296,12 +296,9 @@ V2_ONLY_COMPONENTS = [
     {
         # DXR Play: shows the games on a PC in 3D. An app like the demos, but not
         # one of them: its installer writes HKLM\Software\DisplayXR\Play "Version"
-        # (64-bit registry view, the one dxr-get reads). It has no release yet, so
-        # versions.json has no `play` field and the item is not listed; the first
-        # release's bump adds the field (FIRST_RELEASE_FIELDS).
-        # PROVISIONAL until that release: `repo` (also in components.sh and
-        # setup-displayxr.bat, which a test keeps equal), `asset` and the place of
-        # kit.json in the tagged tree.
+        # (64-bit registry view, the one dxr-get reads). First release v0.1.3.
+        # `repo` and `asset` are also in components.sh and setup-displayxr.bat; a
+        # test keeps them equal.
         "name": "play",
         "pin": "play",
         "repo": "displayxr-play",

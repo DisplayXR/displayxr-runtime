@@ -196,10 +196,8 @@ COMPONENT_INSTALL_MARKER_LINUX_tracking_open=""
 # plug-in: nothing in the runtime loads it, so it has no ABI gate.
 #
 # OPT-IN (`--with play`), never part of the default install or of --with-demos.
-# Windows only. No release yet: versions.json gets its `play` field from the first
-# release's versions-bump (versions-json-autobump.md, "A component with no release
-# yet"). PROVISIONAL until then: the repository and the asset name (the same two
-# facts are in setup-displayxr.bat and gen_catalog.py; a test keeps them equal).
+# Windows only. First release v0.1.3. The repository and the asset name are also in
+# setup-displayxr.bat and gen_catalog.py; a test keeps them equal.
 COMPONENT_REPO_play="DisplayXR/displayxr-play"
 COMPONENT_PKG_MACOS_play=""
 COMPONENT_EXE_WINDOWS_play="DXRPlaySetup-*.exe"
@@ -220,7 +218,7 @@ OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion 
 # missing pin becomes an error again (keep in step with FIRST_RELEASE_FIELDS in
 # scripts/apply_versions_bump.py; scripts/tests/test_component_tables.py checks).
 # Empty while none does.
-COMPONENTS_AWAITING_FIRST_RELEASE="play"
+COMPONENTS_AWAITING_FIRST_RELEASE=""
 
 # --- mcp_tools ---
 # displayxr-mcp ships a Windows installer (NSIS) and a macOS .pkg
