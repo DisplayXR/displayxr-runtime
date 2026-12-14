@@ -949,6 +949,7 @@ names.
 | `tracking_open` | `open-tracking` | `tracking_provider`, `also_provides` `input_provider` `open-tracking-hands` | one asset, two registered roles. Not `recommended` and no `detect`: it opens a camera, so the user picks it | floor = `DXR_TRACKING_MIN_RUNTIME_VERSION` in its `CMakeLists.txt` at the released tag; **no** `runtime.max` (below) |
 | `shell` | `displayxr-shell` | `workspace_controller` | nothing schema 1 lacks words for; it was simply never one of the three frozen names. Not `recommended` and no `detect`: a setup UI lists it **unticked** and `install --default` never installs it | floor = `MIN_RUNTIME_VERSION` in its installer at the released tag, located through `downstream-pins.json` `consumer_floors` (`declared_floor`), the literal the drift audit checks |
 | `gauss_demo`, `modelviewer_demo`, `mediaplayer_demo`, `avatar_demo`, `earthview_demo` | `splat-viewer`, `model-viewer`, `media-player`, `avatar`, `earthview` | `app` | nothing; they were never schema-1 names. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Demos\<X>\Version`, `uninstall` = the ARP key `DisplayXR<X>`'s `UninstallString` with `/S`, both written by each demo's own installer, so a demo the bundle installed is recognised. The meta-installer fetches Avatar and EarthView through `dxr-get install` when ticked instead of embedding them | floor = `!define MIN_RUNTIME_VERSION` in the demo's installer script at the released tag (`floor: {file, nsis_define}`); the media player's installer declares none, so none is written |
+| `play` (no pin yet) | `dxr-play` | `app` | nothing; new with its first release. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Play\Version`. **No `uninstall` rule yet**: its silent uninstall is not ready to be run unattended | floor = `min_runtime` in its `kit.json` at the released tag (`json_key`); no floor is written when it cannot be read |
 
 Rules that follow from "never guessed":
 
@@ -968,7 +969,7 @@ Rules that follow from "never guessed":
 - No `license` is written for the Shell: none of the four licence classes says "free for
   non-commercial use", and the generator does not guess.
 - A component with no `versions.json` pin has no release yet and is not listed (and costs
-  no network access). `ultraleap` is in that state today; `leia_conversion` was until v0.1.0
+  no network access). `play` is in that state today
   (versions-json-autobump.md, "A component with no release yet").
 - If the Ultraleap provider's runtime pin cannot be read at its tag, the item is **not
   listed at all**: without the range it would read as "works on any runtime".

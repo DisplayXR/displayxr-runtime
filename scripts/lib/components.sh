@@ -191,19 +191,36 @@ COMPONENT_INSTALL_MARKER_MACOS_tracking_open="/Library/Application Support/Displ
 COMPONENT_INSTALL_MARKER_WINDOWS_tracking_open="HKLM\\Software\\DisplayXR\\Plugins\\OpenTracking"
 COMPONENT_INSTALL_MARKER_LINUX_tracking_open=""
 
+# --- play ---
+# DXR Play: shows the games on a PC in 3D on a DisplayXR display. An app, not a
+# plug-in: nothing in the runtime loads it, so it has no ABI gate.
+#
+# OPT-IN (`--with play`), never part of the default install or of --with-demos.
+# Windows only. No release yet: versions.json gets its `play` field from the first
+# release's versions-bump (versions-json-autobump.md, "A component with no release
+# yet"). PROVISIONAL until then: the repository and the asset name (the same two
+# facts are in setup-displayxr.bat and gen_catalog.py; a test keeps them equal).
+COMPONENT_REPO_play="DisplayXR/displayxr-play"
+COMPONENT_PKG_MACOS_play=""
+COMPONENT_EXE_WINDOWS_play="DXRPlaySetup-*.exe"
+COMPONENT_DEB_LINUX_play=""
+COMPONENT_INSTALL_MARKER_MACOS_play=""
+COMPONENT_INSTALL_MARKER_WINDOWS_play="HKLM\\Software\\DisplayXR\\Play"
+COMPONENT_INSTALL_MARKER_LINUX_play=""
+
 # Opt-in components (`--with <name>`): never installed by default. Space-
 # separated "<flag-name>:<component>" pairs; `setup-displayxr.bat` keeps its
 # own copy. A component whose versions.json pin is absent (not released yet)
 # is warned about and skipped, never an error.
-OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion ultraleap:ultraleap open-tracking:tracking_open"
+OPTIN_COMPONENTS="mcp:mcp_tools browser:browser leia-conversion:leia_conversion ultraleap:ultraleap open-tracking:tracking_open play:play"
 
 # Components that may legitimately have NO pin in versions.json: they have a
 # repo and all their plumbing, but no release yet. Asking for one is a warning
 # and a skip. Remove a name here once its field is in versions.json, so a
 # missing pin becomes an error again (keep in step with FIRST_RELEASE_FIELDS in
 # scripts/apply_versions_bump.py; scripts/tests/test_component_tables.py checks).
-# Empty while none does: `tracking_open` was the last, until v0.2.0.
-COMPONENTS_AWAITING_FIRST_RELEASE=""
+# Empty while none does.
+COMPONENTS_AWAITING_FIRST_RELEASE="play"
 
 # --- mcp_tools ---
 # displayxr-mcp ships a Windows installer (NSIS) and a macOS .pkg

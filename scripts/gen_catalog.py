@@ -131,7 +131,9 @@ COMPONENTS = [
 #   floor          where the component declares its minimum runtime, read at the
 #                  released tag: {"file", "cmake_set": <variable>},
 #                  {"file", "nsis_define": <name>} = its installer's own
-#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION), or
+#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION),
+#                  {"file", "json_key": <name>} = a top-level string of a JSON
+#                  file (DXR Play's kit.json), or
 #                  {"consumer_floor": <repo>} = that repo's `declared_floor` in
 #                  downstream-pins.json (the literal the drift audit checks)
 #   floor_required the component's own installer refuses an older runtime, so
@@ -290,6 +292,24 @@ V2_ONLY_COMPONENTS = [
         "args": ["/S"],
         "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
         "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        # DXR Play: shows the games on a PC in 3D. An app like the demos, but not
+        # one of them: its installer writes HKLM\Software\DisplayXR\Play "Version"
+        # (64-bit registry view, the one dxr-get reads). It has no release yet, so
+        # versions.json has no `play` field and the item is not listed; the first
+        # release's bump adds the field (FIRST_RELEASE_FIELDS).
+        # PROVISIONAL until that release: `repo` (also in components.sh and
+        # setup-displayxr.bat, which a test keeps equal), `asset` and the place of
+        # kit.json in the tagged tree.
+        "name": "play",
+        "pin": "play",
+        "repo": "displayxr-play",
+        "asset": "DXRPlaySetup-{v}.exe",
+        # /S only: without its /RUNTIME switch a silent install never installs a runtime.
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Play\\Version",
+        "floor": {"file": "win/kit.json", "json_key": "min_runtime"},
     },
 ]
 
@@ -1013,6 +1033,22 @@ def nsis_define_value(repo, spec, tag):
     return SEMVER_RE.match(m.group(1)).group(1)
 
 
+def json_key_value(repo, spec, tag):
+    """The X.Y.Z a JSON file gives a top-level key at a tag, or None."""
+    text = repo_file(repo, spec["file"], tag)
+    if text is None:
+        return None
+    try:
+        value = json.loads(text).get(spec["json_key"])
+    except (ValueError, AttributeError):
+        value = None
+    m = SEMVER_RE.match(value) if isinstance(value, str) else None
+    if not m:
+        warn(f"{repo}@{tag}: no usable {spec['json_key']} in {spec['file']}; omitted, not guessed")
+        return None
+    return m.group(1)
+
+
 def pin_version(comp, pin):
     """X.Y.Z of a versions.json pin, or None when the pin is not the component's
     tag shape (<tag_prefix>vX.Y.Z; the prefix is empty for every other component)."""
@@ -1097,6 +1133,8 @@ def build_extra_components(versions, verifier, download_dir):
                 floor = declared_floor(comp["floor"]["consumer_floor"], tag)
             elif "nsis_define" in comp["floor"]:
                 floor = nsis_define_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
+            elif "json_key" in comp["floor"]:
+                floor = json_key_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
             else:
                 floor = cmake_set_value(comp["repo"], comp["floor"], tag)
             if floor:
@@ -1576,6 +1614,17 @@ V2_ITEMS.update({
                                  "Demo app: streams 3D city views. Needs a Google Map Tiles API key.",
                                  "DisplayXREarthView"),
 })
+
+# DXR Play: an app like the demos, not `recommended`. No `uninstall` rule yet, on
+# purpose: its uninstaller's silent mode is not ready to be run unattended, so
+# dxr-get does not offer it (`uninstall` answers 43) and the user removes the app
+# from Windows' installed apps. Add the rule once a release has that fixed.
+V2_ITEMS["play"] = {
+    "id": "dxr-play",
+    "class": "app",
+    "name": "DXR Play",
+    "summary": "Shows the games on this PC in 3D on a DisplayXR display.",
+}
 
 V2_CLASSES = ("runtime", "display_processor", "input_provider", "conversion_provider",
               "tracking_provider", "workspace_controller", "companion", "model_builder", "app", "sdk")
