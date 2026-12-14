@@ -9,6 +9,8 @@
  *
  * Standard arguments (conv_host_wire.h CONV_HOST_ARG_*) plus:
  *   --fake-warm-ms <ms>            warm duration (default 20)
+ *   --fake-absent-until <file>     the capability warms ABSENT(model) unless <file> exists when the
+ *                                  process starts (a provider that ranks its models once)
  *   --fake-describe-ms <ms>        delay every DESCRIBE reply (a slow bring-up)
  *   --fake-crash-after <n>         exit(3) when the n-th convert arrives (never completes it)
  *   --fake-crash-once <file>       ... only when <file> does not exist (it is created first)
@@ -119,6 +121,7 @@ static struct u_shm_ring g_sub, g_com;
 static struct os_wake g_wake_in, g_wake_out;
 static volatile int g_lane_up;
 static unsigned g_converts;
+static bool g_model_missing; //!< --fake-absent-until: decided once, at start
 
 /* --- shm --- */
 
@@ -382,6 +385,7 @@ handle(const struct conv_host_wire_frame *f, const uint8_t *payload, const uint6
 		memset(&st, 0, sizeof(st));
 		st.struct_size = (uint32_t)sizeof(st);
 		st.state = g_state;
+		st.failure_reason = g_state == XRT_CONV_STATE_ABSENT ? XRT_CONV_FAIL_MODEL : 0;
 		st.progress = -1.0f;
 		conv_host_wire_pack_state(&st, &r.state);
 		send_frame(f->type | CONV_HOST_MSG_REPLY_BIT, rid, &r, sizeof(r), NULL, 0);
@@ -399,6 +403,11 @@ handle(const struct conv_host_wire_frame *f, const uint8_t *payload, const uint6
 	}
 	case CONV_HOST_MSG_WARM:
 		sleep_ms(g_warm_ms);
+		if (g_model_missing) {
+			g_state = XRT_CONV_STATE_ABSENT;
+			reply_status(f->type, rid, (int32_t)XRT_ERROR_DEVICE_CREATION_FAILED);
+			break;
+		}
 		g_state = XRT_CONV_STATE_READY;
 		reply_status(f->type, rid, 0);
 		break;
@@ -562,6 +571,12 @@ main(int argc, char **argv)
 			g_luid = strtoull(v, NULL, 16);
 		} else if (strcmp(k, CONV_HOST_ARG_PARENT) == 0) {
 			parent = strtol(v, NULL, 10);
+		} else if (strcmp(k, "--fake-absent-until") == 0) {
+			FILE *f = fopen(v, "rb");
+			g_model_missing = f == NULL;
+			if (f != NULL) {
+				fclose(f);
+			}
 		} else if (strcmp(k, "--fake-describe-ms") == 0) {
 			g_describe_ms = (unsigned)strtoul(v, NULL, 10);
 		} else if (strcmp(k, "--fake-warm-ms") == 0) {

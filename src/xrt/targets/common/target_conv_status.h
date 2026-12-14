@@ -210,6 +210,28 @@ target_conv_store_headless_release(void);
 void
 target_conv_store_fill_snapshot(struct xrt_status_snapshot *snap);
 
+//! Complete model variants target_conv_store_installed_read() keeps per provider.
+#define TARGET_CONV_STORE_MAX_INSTALLED 96
+
+//! Which model variants of one provider's packs are in the store (opaque keys).
+struct target_conv_store_installed
+{
+	uint32_t count;
+	uint64_t keys[TARGET_CONV_STORE_MAX_INSTALLED];
+};
+
+/*!
+ * Read @p provider_id's complete variants (every file stamped, at its size)
+ * from the process store's packs. Sizes and stamps only, no hashing.
+ */
+void
+target_conv_store_installed_read(const char *provider_id, struct target_conv_store_installed *out);
+
+//! Is there a variant in @p now that @p before does not have? (A removal alone is not a gain.)
+bool
+target_conv_store_installed_gained(const struct target_conv_store_installed *before,
+                                   const struct target_conv_store_installed *now);
+
 /*!
  * As target_conv_store_fill_snapshot() with an explicit @p root (its source
  * label @p source) and manifest paths (tests, and `conv models list`).
