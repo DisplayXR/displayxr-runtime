@@ -1096,7 +1096,8 @@ comp_hub_d3d11_set_window_hidden(struct comp_hub_d3d11 *split, bool hidden);
  * #3005: the session was demoted for its hidden window (ADR-062 D4: held at
  * SYNCHRONIZED) or released. A demoted session submits no frames, so the
  * commit that would see a share stop never runs: keep-tracking goes off here,
- * and the next frame turns it back on if the share is still active. Any
+ * and the first frame after the release turns it back on if the share is
+ * still active; frames still in flight while demoted leave it off. Any
  * thread (takes the DP mutex).
  */
 void

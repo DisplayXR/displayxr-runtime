@@ -597,6 +597,8 @@ struct comp_hub_d3d11
 	uint32_t share_tap_declined; //!< enum xrt_app_share_availability, set by the producer
 	//! ADR-061: the DP was asked to keep tracking because a share is fed; re-sent to a swapped-in DP. Under dp_mutex.
 	bool keep_tracking;
+	//! #3005: session demoted (ADR-062 D4); a frame still in flight then leaves tracking off. Under dp_mutex.
+	bool session_demoted;
 	/*! @} */
 
 	uint64_t composites, composite_bails;
@@ -3754,12 +3756,17 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		xbridge_share_tap_commit(s->share_tap, &tf);
 		// ADR-061: a covered or background window's viewer tracking may rest,
 		// which collapses the eye pair and flattens what the share sends.
-		const bool sharing = xbridge_share_tap_active(s->share_tap);
-		if (sharing != s->keep_tracking) {
-			os_mutex_lock(&s->dp_mutex);
+		// The demotion runs on the app's poll thread; a frame begun before it
+		// can still land here from a render thread (#3005).
+		os_mutex_lock(&s->dp_mutex);
+		const bool sharing = xbridge_share_tap_active(s->share_tap) && !s->session_demoted;
+		const bool changed = sharing != s->keep_tracking;
+		if (changed) {
 			s->keep_tracking = sharing;
 			xrt_display_processor_d3d11_set_keep_tracking(s->dp, sharing);
-			os_mutex_unlock(&s->dp_mutex);
+		}
+		os_mutex_unlock(&s->dp_mutex);
+		if (changed) {
 			U_LOG_W("D3D11 hub: share %s - viewer tracking %s (ADR-061)", sharing ? "active" : "stopped",
 			        sharing ? "kept on while the window is covered" : "back to the vendor's rule");
 		}
@@ -6358,11 +6365,13 @@ comp_hub_d3d11_set_session_demoted(struct comp_hub_d3d11 *s, bool demoted)
 		return;
 	}
 	os_mutex_lock(&s->dp_mutex);
+	s->session_demoted = demoted;
 	if (demoted && s->keep_tracking) {
 		s->keep_tracking = false;
 		split_keep_tracking_off(s->dp);
-		U_LOG_W("D3D11 hub: session demoted during a share - viewer tracking back to the vendor's rule until the "
-		        "next frame (#3005)");
+		U_LOG_W(
+		    "D3D11 hub: session demoted during a share - viewer tracking back to the vendor's rule until the "
+		    "first frame after the release (#3005)");
 	}
 	os_mutex_unlock(&s->dp_mutex);
 }
