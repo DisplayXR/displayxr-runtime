@@ -1237,6 +1237,9 @@ public class CatalogTests
             return Task.FromResult(new CliResult(StartError is null ? First : -1, "", "", TimesOut, StartError));
         }
 
+        public Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null) =>
+            throw new NotSupportedException();
+
         public async Task<ElevatedResult> RunElevatedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null)
         {
             ElevatedRuns++;

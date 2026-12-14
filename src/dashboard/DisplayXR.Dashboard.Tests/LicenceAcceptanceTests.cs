@@ -394,6 +394,8 @@ public class LicenceAcceptanceTests
             ElevatedRuns++;
             return Task.FromResult(new ElevatedResult(ElevatedEnd.Exited, 0));
         }
+        public Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null) =>
+            throw new NotSupportedException();
     }
 
     private sealed class NoCli : IProcessSource

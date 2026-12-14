@@ -77,6 +77,9 @@ public static class CatalogCommands
         name.Length is > 0 and <= 128 && !name.Any(char.IsControl) ? new("terms", name, "--json")
             : throw new ArgumentException("not a prerequisite name", nameof(name));
 
+    /// <summary><c>vendor-setup &lt;id&gt;</c>: a vendor's own installer. Never elevated.</summary>
+    public static CliArgs VendorSetup(string setupId) => new("vendor-setup", Checked(setupId));
+
     public static CliArgs Uninstall(string id) => new("uninstall", Checked(id), "--json");
 
     public static CliArgs For(CatalogVerb verb, string id, IReadOnlyList<TermsAcceptance>? accepted = null) =>
@@ -129,6 +132,12 @@ public interface ICatalogEngine
     /// (the prompt, if any, was answered Yes).
     /// </summary>
     Task<ElevatedResult> RunElevatedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null);
+
+    /// <summary>
+    /// As <see cref="RunElevatedAsync"/> (detached, never killed, the exit code when it ends), but as
+    /// this user: no permission prompt, no elevation. For a vendor's own installer, which asks itself.
+    /// </summary>
+    Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null);
 }
 
 /// <summary><c>dxr-get.exe</c>: beside the CLI (the runtime installer puts both there).</summary>
@@ -191,7 +200,16 @@ public sealed class DxrGetEngine : ICatalogEngine
         return psi;
     }
 
-    public async Task<ElevatedResult> RunElevatedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null)
+    public Task<ElevatedResult> RunElevatedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null) =>
+        RunShellAsync(ElevatedStartInfo(Path, args, AlreadyElevated), timeout, stopWaiting, started);
+
+    /// <summary>The shell's default verb: the engine runs as this user. (The engine refuses this verb when that is elevated.)</summary>
+    public Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null) =>
+        RunShellAsync(DetachedStartInfo(Path, args), timeout, stopWaiting, started);
+
+    public static ProcessStartInfo DetachedStartInfo(string enginePath, CliArgs args) => ElevatedStartInfo(enginePath, args, alreadyElevated: true);
+
+    private async Task<ElevatedResult> RunShellAsync(ProcessStartInfo start, TimeSpan timeout, CancellationToken stopWaiting, Action? started)
     {
         if (Availability != EngineAvailability.Ready) return new(ElevatedEnd.StartFailed, Error: $"{ExeName} not found.");
         Process? p;
@@ -199,7 +217,7 @@ public sealed class DxrGetEngine : ICatalogEngine
         {
             // Off the UI thread: ShellExecuteEx blocks until the permission prompt is answered.
             // Deliberately NOT ChildJob.Add: this process must outlive the Dashboard.
-            p = await Task.Run(() => Process.Start(ElevatedStartInfo(Path, args, AlreadyElevated)), CancellationToken.None).ConfigureAwait(false);
+            p = await Task.Run(() => Process.Start(start), CancellationToken.None).ConfigureAwait(false);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223 /* ERROR_CANCELLED: the prompt was declined */)
         {
@@ -332,6 +350,38 @@ public sealed class CatalogService
             ElevatedEnd.StoppedWaiting => CatalogExit.StoppedWaiting(item.Name) with { StillRunning = r.StillRunning },
             _ => CatalogExit.StartFailed(r.Error),
         };
+    }
+
+    /// <summary>A person works through the vendor's installer, after a download that can be large.</summary>
+    public static readonly TimeSpan VendorTimeout = TimeSpan.FromHours(6);
+
+    /// <summary>
+    /// Download, check and open the vendor's own installer of <paramref name="p"/>, as this user. The
+    /// end is judged by looking again (the engine does, and so does the list read here), never by an
+    /// exit code alone.
+    /// </summary>
+    public async Task<CatalogOutcome> RunVendorSetupAsync(CatalogItem item, CatalogPrereq p, Action<string> phase, CancellationToken stopWaiting)
+    {
+        if (p.VendorSetup is not { } v || _engine.Availability != EngineAvailability.Ready)
+            return CatalogExit.StartFailed("The install engine is not available on this system.");
+        if (_engine.AlreadyElevated) return VendorSetupText.Describe(VendorSetupText.MustNotElevate, p, v, null);
+        phase(v.Phase);
+        var r = await _engine.RunDetachedAsync(CatalogCommands.VendorSetup(v.Id), VendorTimeout, stopWaiting).ConfigureAwait(false);
+        return r.End switch
+        {
+            ElevatedEnd.Exited => await JudgeVendorSetupAsync(r.ExitCode, item, p, v).ConfigureAwait(false),
+            ElevatedEnd.TimedOut or ElevatedEnd.StoppedWaiting => VendorSetupText.StoppedWaiting(v) with { StillRunning = r.StillRunning },
+            _ => VendorSetupText.NotStarted(p, v),
+        };
+    }
+
+    /// <summary>What the exit code means, next to what the machine looks like now.</summary>
+    public async Task<CatalogOutcome> JudgeVendorSetupAsync(int exitCode, CatalogItem item, CatalogPrereq p, VendorSetup v)
+    {
+        var now = await ListAsync().ConfigureAwait(false);
+        bool? present = now.Status != CatalogStatus.Ready ? null
+            : now.List?.Find(item.Id)?.Prerequisites.FirstOrDefault(q => q.Name == p.Name)?.Met;
+        return VendorSetupText.Describe(exitCode, p, v, present);
     }
 
     /// <summary>

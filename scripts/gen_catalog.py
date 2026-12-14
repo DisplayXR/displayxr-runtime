@@ -1494,6 +1494,27 @@ V2_ITEMS = {
                      "path": "C:\\Program Files\\Ultraleap\\LeapSDK\\lib\\x64\\LeapC.dll"},
                 ],
                 "info_url": "https://www.ultraleap.com/downloads/",
+                # Ultraleap's own installer, from Ultraleap's own address: their licence
+                # lets others pass the software on only with the camera, so DisplayXR
+                # neither hosts nor bundles it. A front end offers it (`dxr-get
+                # vendor-setup`), its window is shown, and the user accepts Ultraleap's
+                # licence there. Not an `asset`: nothing installs it silently, and a client
+                # that does not know the key shows `info_url` as before. The signer and the
+                # address are compiled into dxr-get (get_vendor_setup.c); this only says
+                # which version. To move it: download the new file, check that it is signed
+                # "Ultraleap Limited", and change all four values.
+                "vendor_setup": {
+                    "id": "ultraleap-tracking",
+                    "after": "Then connect the camera once while this PC is online, and choose Desktop "
+                             "mode in Ultraleap's Control Panel.",
+                    "windows-x64": {
+                        "version": "6.2.0",
+                        "url": "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/"
+                               "tracking-software/6.2.0/tracking-software-windows-6.2.0.exe",
+                        "size": 629594088,
+                        "sha256": "e219438dc5031af3dc75e115f277c4e6e33475bad21fee1e90a278e77f5fadf1",
+                    },
+                },
             },
         ],
     },
@@ -2386,6 +2407,48 @@ def _linux_asset_problems(where, asset, item_class=None):
     return out
 
 
+# What dxr-get's compiled table allows (src/xrt/targets/get/get_vendor_setup.c k_rules): id ->
+# (item id, prerequisite name, URL of version {v}). Repeated here so that an entry no client
+# would run is refused before it is published; a test keeps the two equal.
+VENDOR_SETUP_RULES = {
+    "ultraleap-tracking": (
+        "ultraleap", "Ultraleap tracking software",
+        "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/tracking-software/"
+        "{v}/tracking-software-windows-{v}.exe"),
+}
+
+
+def _vendor_setup_problems(where, item_id, req):
+    """An external requirement's `vendor_setup` (component-catalog.md, "A vendor's own installer")."""
+    vs = req.get("vendor_setup")
+    if vs is None:
+        return []
+    if not isinstance(vs, dict) or vs.get("id") not in VENDOR_SETUP_RULES:
+        return [f"{where}: vendor_setup names no installer dxr-get knows"]
+    item, name, url = VENDOR_SETUP_RULES[vs["id"]]
+    out = []
+    if item_id != item or req.get("name") != name:
+        out.append(f"{where}: vendor_setup {vs['id']!r} belongs to {item!r} / {name!r}")
+    if "asset" in req:
+        out.append(f"{where}: vendor_setup next to an asset (one installer, silent or visible, not both)")
+    if set(vs) - {"id", "after", V2_PLATFORM_WINDOWS}:
+        out.append(f"{where}: vendor_setup has unknown keys {sorted(set(vs) - {'id', 'after', V2_PLATFORM_WINDOWS})}")
+    after = vs.get("after", "")
+    if not isinstance(after, str) or len(after.encode()) > 399 or any(ord(c) < 32 for c in after):
+        out.append(f"{where}: vendor_setup.after must be one line of at most 399 bytes")
+    win = vs.get(V2_PLATFORM_WINDOWS)
+    win = win if isinstance(win, dict) else {}
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", str(win.get("version", ""))):
+        out.append(f"{where}: vendor_setup version {win.get('version')!r}")
+    elif win.get("url") != url.format(v=win["version"]):
+        out.append(f"{where}: vendor_setup url is not the address dxr-get downloads version {win['version']} from")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(win.get("sha256", ""))):
+        out.append(f"{where}: vendor_setup sha256 is not 64 lowercase hex")
+    if not isinstance(win.get("size"), int) or isinstance(win.get("size"), bool) or win["size"] <= 0:
+        out.append(f"{where}: vendor_setup size is not a positive integer")
+    return out
+
+
 def validate_v2(cat, forbidden_sha256=None):
     """Structural problems of a schema-2 catalog, as strings. Empty list = valid.
 
@@ -2463,6 +2526,7 @@ def validate_v2(cat, forbidden_sha256=None):
                         problems.append(f"{where} requires {req.get('name')!r}: terms_size is not a positive integer")
                 elif "terms_sha256" in req or "terms_size" in req:
                     problems.append(f"{where} requires {req.get('name')!r}: terms_sha256/terms_size without terms_url")
+                problems += _vendor_setup_problems(f"{where} requires {req.get('name')!r}", iid, req)
                 if req.get("asset") and "terms_url" not in req:
                     # Installed silently by its own installer: a DisplayXR front end is where its
                     # licence is accepted, so an installable prerequisite must name one.

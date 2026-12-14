@@ -4307,3 +4307,93 @@ TEST_CASE("licence acceptance: the accepted text is kept, verified, locked to ad
 	(void)SHFileOperationW(&op);
 }
 #endif
+
+/*
+ * A vendor's own installer (`vendor_setup`, get_vendor_setup.h): offered on the
+ * item's row, and in no plan, so nothing that installs items ever starts it.
+ */
+TEST_CASE("vendor setup: listed for a front end, never planned", "[get][vendor]")
+{
+	const std::string body = R"json({ "schema": 2, "serial": 100, "generated": "2026-11-10T00:00:00Z",
+	 "expires": "2026-12-10T00:00:00Z", "channel": "stable",
+	 "publishers": { "displayxr": { "name": "DisplayXR", "signers": { "windows-x64": [
+	   { "kind": "authenticode", "subject_cn": "Leia, Inc." } ] } } },
+	 "items": [ { "id": "ultraleap", "class": "input_provider", "registered_id": "ultraleap", "name": "Hands",
+	   "publisher": "displayxr", "version": "0.2.3",
+	   "requires": [ { "kind": "external", "name": "Ultraleap tracking software",
+	     "detect": [ { "kind": "file_exists", "path": "C:\\UL\\LeapC.dll" } ], "info_url": "https://example.invalid/",
+	     "vendor_setup": { "id": "ultraleap-tracking", "after": "Choose Desktop.", "windows-x64": {
+	       "version": "6.2.0", "size": 629594088, "sha256": ")json" SHA_HANDS R"json(",
+	       "url": "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/tracking-software/6.2.0/tracking-software-windows-6.2.0.exe" } } } ],
+	   "assets": { "windows-x64": { "version": "0.2.3", "file": "h.exe", "size": 500000, "sha256": ")json" SHA_ACME
+	                         R"json(", "urls": ["https://example.invalid/h.exe"],
+	     "signature": { "kind": "authenticode", "signer": "Leia, Inc." }, "installer": { "kind": "exe", "args": ["/S"] },
+	     "installed": { "kind": "registry_sz", "path": "HKLM\\Software\\Hands\\Version" } } } } ] })json";
+	Cat cat(body.c_str());
+	INFO(cat.error);
+	REQUIRE(cat.rc == DXR_GET_OK);
+	Machine m;
+	auto prereq = [&] {
+		dxr_env e = m.env();
+		cJSON *arr = dxr_list_catalog(&cat.c, &e, false, true);
+		const cJSON *r = row(arr, "ultraleap");
+		REQUIRE(r != nullptr);
+		cJSON *q = cJSON_Duplicate(cJSON_GetArrayItem(cJSON_GetObjectItem(r, "prerequisites"), 0), 1);
+		// What the item itself downloads does not count the vendor's file.
+		CHECK(cJSON_GetObjectItem(r, "size")->valuedouble == 500000);
+		cJSON_Delete(arr);
+		return std::shared_ptr<cJSON>(q, cJSON_Delete);
+	};
+
+	for (const char *installed : {"", "0.2.3"}) {
+		m.sz["HKLM\\Software\\Hands\\Version"] = installed;
+		if (installed[0] == '\0') {
+			m.sz.clear();
+		}
+		INFO("item installed: " << installed);
+		auto q = prereq();
+		const cJSON *v = cJSON_GetObjectItem(q.get(), "vendor_setup");
+		REQUIRE(v != nullptr);
+		CHECK(std::string(cJSON_GetObjectItem(v, "id")->valuestring) == "ultraleap-tracking");
+		CHECK(std::string(cJSON_GetObjectItem(v, "vendor")->valuestring) == "Ultraleap");
+		CHECK(cJSON_GetObjectItem(v, "size")->valuedouble == 629594088);
+		// What installer/catalog_plan.ps1 decides from: neither says "add it".
+		CHECK(cJSON_IsFalse(cJSON_GetObjectItem(q.get(), "installable")));
+		CHECK(std::string(cJSON_GetObjectItem(q.get(), "action")->valuestring) == "none");
+		// And no verb that installs items has a step for it.
+		for (auto mode : {DXR_PLAN_INSTALL, DXR_PLAN_ENSURE}) {
+			dxr_plan &p = plan(cat, m, "ultraleap", mode);
+			for (int i = 0; i < p.n; i++) {
+				CHECK(p.steps[i].kind != DXR_STEP_EXTERNAL);
+			}
+			CHECK(json(p).find("tracking-software-windows") == std::string::npos);
+		}
+	}
+
+	// Present: nothing to offer.
+	m.files.insert("C:\\UL\\LeapC.dll");
+	CHECK(cJSON_GetObjectItem(prereq().get(), "vendor_setup") == nullptr);
+
+	// `vendor-setup <id>` finds it by that id only.
+	dxr_vendor_setup s;
+	const cJSON *req = nullptr;
+	char why[256];
+	CHECK(dxr_find_vendor_setup(&cat.c, "ultraleap-tracking", &s, &req, why, sizeof(why)));
+	CHECK(req != nullptr);
+	CHECK_FALSE(dxr_find_vendor_setup(&cat.c, "ultraleap", &s, &req, why, sizeof(why)));
+	CHECK_FALSE(dxr_find_vendor_setup(&cat.c, "leia-sr", &s, &req, why, sizeof(why)));
+
+	// A catalog that names another address offers nothing, and the rest of the row is as before.
+	std::string moved = body;
+	moved.replace(moved.find("downloads.ultraleap.com"), 23, "somebody-elses-bucket--");
+	Cat bad(moved.c_str());
+	REQUIRE(bad.rc == DXR_GET_OK);
+	CHECK_FALSE(dxr_find_vendor_setup(&bad.c, "ultraleap-tracking", &s, &req, why, sizeof(why)));
+	m.files.clear();
+	dxr_env e = m.env();
+	cJSON *arr = dxr_list_catalog(&bad.c, &e, false, true);
+	const cJSON *q = cJSON_GetArrayItem(cJSON_GetObjectItem(row(arr, "ultraleap"), "prerequisites"), 0);
+	CHECK(cJSON_GetObjectItem(q, "vendor_setup") == nullptr);
+	CHECK(cJSON_GetObjectItem(q, "info_url") != nullptr);
+	cJSON_Delete(arr);
+}

@@ -1,0 +1,167 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using DisplayXR.Dashboard.Feed;
+using DisplayXR.Dashboard.Model;
+using Xunit;
+
+namespace DisplayXR.Dashboard.Tests;
+
+/// <summary>
+/// A vendor's own installer (dxr-get.md § A vendor's own installer): offered only when the engine
+/// offers it, run as this user and never elevated, and never called installed unless it is there.
+/// </summary>
+public class VendorSetupTests
+{
+    private const string Offer = """
+        ,"vendor_setup":{"id":"ultraleap-tracking","vendor":"Ultraleap","version":"6.2.0","size":629594088,"after":"Choose Desktop mode."}
+        """;
+
+    private static string List(bool met, string offer = Offer) => $$"""
+        {"schema":2,"items":[{"id":"ultraleap","name":"DXR Ultraleap Hands","class":"input_provider","registered_id":"ultraleap",
+          "publisher":"displayxr","installed":"0.2.3","available":"0.2.3","state":"current","installable":true,"receipt":true,
+          "compatible":true,"size":1,"download":0,"prerequisites":[{"name":"Ultraleap tracking software","met":{{(met ? "true" : "false")}},
+          "installable":false,"action":"none","info_url":"https://www.ultraleap.com/downloads/"{{offer}}}]}]}
+        """;
+
+    private static (CatalogItem Item, CatalogPrereq Prereq) Row(string json)
+    {
+        Assert.True(CatalogList.TryParse(json, out var list));
+        var i = Assert.Single(list!.Items);
+        return (i, Assert.Single(i.Prerequisites));
+    }
+
+    [Fact]
+    public void TheOffer_SaysWhoseSoftware_HowBig_AndWhoseLicence()
+    {
+        var (item, p) = Row(List(met: false));
+        var v = p.VendorSetup!;
+        Assert.Equal("Download and install Ultraleap's software (600 MB)\nUltraleap's installer will ask you to accept its licence", v.ButtonText);
+        Assert.Contains("not part of DisplayXR", v.About);
+        // The item's own install is as it was: it neither includes this nor asks for a licence.
+        Assert.Equal(CatalogAction.None, item.Action);
+        Assert.Null(item.MissingPrerequisite);
+        Assert.Empty(LicenceGate.Needed(item.Prerequisites));
+    }
+
+    [Fact]
+    public void NoOffer_FromAnOlderEngine_OrWhenPresent_OrMalformed()
+    {
+        var (_, old) = Row(List(met: false, offer: ""));
+        Assert.Null(old.VendorSetup);
+        Assert.Equal("Get it from www.ultraleap.com, then come back.", old.NextStep);
+        Assert.Null(Row(List(met: true)).Prereq.VendorSetup);
+        foreach (var bad in new[]
+                 {
+                     ",\"vendor_setup\":null", ",\"vendor_setup\":\"x\"", ",\"vendor_setup\":{}", Offer.Replace("ultraleap-tracking", "--catalog"),
+                     Offer.Replace("\"Ultraleap\"", "\"\""), Offer.Replace("629594088", "0"),
+                 })
+            Assert.Null(Row(List(met: false, offer: bad)).Prereq.VendorSetup);
+        // Installed silently with the item: the engine's way, not this one.
+        Assert.Null(Row(List(met: false).Replace("\"installable\":false", "\"installable\":true")).Prereq.VendorSetup);
+    }
+
+    private static async Task<(CatalogOutcome Outcome, Engine Engine)> Run(int exit, string after, Action<Engine>? edit = null)
+    {
+        var e = new Engine { Exit = exit, After = after };
+        edit?.Invoke(e);
+        var (item, p) = Row(List(met: false));
+        var o = await new CatalogService(e, new NoCli()).RunVendorSetupAsync(item, p, _ => { }, CancellationToken.None);
+        return (o, e);
+    }
+
+    [Fact]
+    public async Task Installed_OnlyWhenItIsThere()
+    {
+        var (o, e) = await Run(0, List(met: true));
+        Assert.True(o.Ok);
+        Assert.Equal("Ultraleap tracking software is installed", o.Title);
+        Assert.StartsWith("Choose Desktop mode.", o.Text);
+        Assert.Equal(new[] { "vendor-setup", "ultraleap-tracking" }, Assert.Single(e.Detached).Args);
+
+        // The engine says 0 and the list says it is not there: not installed.
+        (o, _) = await Run(0, List(met: false));
+        Assert.False(o.Ok);
+        Assert.Equal("Ultraleap tracking software was not installed", o.Title);
+    }
+
+    [Theory]
+    [InlineData(2)] [InlineData(10)] [InlineData(11)] [InlineData(20)] [InlineData(21)] [InlineData(30)] [InlineData(40)]
+    [InlineData(46)] [InlineData(47)] [InlineData(48)] [InlineData(51)] [InlineData(-1073741819)]
+    public async Task EveryOtherEnding_IsNotInstalled_AndLinksToTheVendor(int exit)
+    {
+        foreach (var list in new[] { List(met: false), List(met: true), "not json" })
+        {
+            var (o, _) = await Run(exit, list);
+            Assert.False(o.Ok);
+            Assert.DoesNotContain("is installed", o.Title);
+            Assert.Equal("https://www.ultraleap.com/downloads/", o.Link!.Url.AbsoluteUri);
+            Assert.Equal("Get it from Ultraleap's website", o.Link.Text);
+            Assert.DoesNotContain(exit.ToString(), o.Title + o.Text); // words, not codes
+        }
+    }
+
+    [Fact]
+    public async Task Cancelled_IsCalm_AndWrongFileSaysItWasNotOpened()
+    {
+        var (o, _) = await Run(46, List(met: false));
+        Assert.Equal(Level.Info, o.Level);
+        Assert.Contains("closed or did not finish", o.Text);
+        (o, _) = await Run(21, List(met: false));
+        Assert.Contains("not opened", o.Text);
+        Assert.Contains("Nothing was installed", o.Text);
+    }
+
+    [Fact]
+    public async Task NeverElevated()
+    {
+        var (o, e) = await Run(0, List(met: true), x => x.AlreadyElevated = true);
+        Assert.False(o.Ok);
+        Assert.Empty(e.Detached); // not even started
+        Assert.NotNull(o.Link);
+        Assert.NotEqual("runas", DxrGetEngine.DetachedStartInfo("dxr-get.exe", CatalogCommands.VendorSetup("x")).Verb);
+    }
+
+    [Fact]
+    public async Task NotStarted_AndStoppedWaiting()
+    {
+        var (o, _) = await Run(0, List(met: true), x => x.Result = new(ElevatedEnd.StartFailed, Error: "boom"));
+        Assert.False(o.Ok);
+        Assert.NotNull(o.Link);
+        var still = new TaskCompletionSource<int>().Task;
+        (o, _) = await Run(0, List(met: true), x => x.Result = new(ElevatedEnd.StoppedWaiting, StillRunning: still));
+        Assert.False(o.Ok);
+        Assert.Same(still, o.StillRunning);
+    }
+
+    private sealed class Engine : ICatalogEngine
+    {
+        public int Exit;
+        public string After = "";
+        public ElevatedResult? Result;
+        public readonly List<CliArgs> Detached = new();
+        public EngineAvailability Availability => EngineAvailability.Ready;
+        public string Path => "dxr-get.exe";
+        public bool AlreadyElevated { get; set; }
+        public Task<CliResult> RunAsync(CliArgs args, TimeSpan timeout, CancellationToken cancel) =>
+            Task.FromResult(new CliResult(0, After, "", false, null));
+        public Task<ElevatedResult> RunElevatedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null) =>
+            throw new InvalidOperationException("a vendor's installer is never started elevated");
+        public Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null)
+        {
+            Detached.Add(args);
+            return Task.FromResult(Result ?? new ElevatedResult(ElevatedEnd.Exited, Exit));
+        }
+    }
+
+    private sealed class NoCli : IProcessSource
+    {
+        public IWatchProcess StartWatch(Action<string> onLine, Action<int?> onExit, Action<string> onNote) => throw new NotSupportedException();
+        public Task<CliResult> RunAsync(CliArgs args, TimeSpan timeout, CancellationToken cancel = default) => throw new NotSupportedException();
+    }
+}

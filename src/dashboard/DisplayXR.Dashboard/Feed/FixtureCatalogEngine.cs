@@ -138,6 +138,32 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         catch (OperationCanceledException) { return new(ElevatedEnd.StoppedWaiting, StillRunning: work); }
     }
 
+    /// <summary>
+    /// <c>vendor-setup &lt;id&gt;</c>: ends with the prerequisite's <c>"fixture_vendor_exit"</c>; 0 (or none) also
+    /// makes it present, as the vendor's installer would.
+    /// </summary>
+    public async Task<ElevatedResult> RunDetachedAsync(CliArgs args, TimeSpan timeout, CancellationToken stopWaiting, Action? started = null)
+    {
+        if (args.Args.ToArray() is not ["vendor-setup", var setup]) return new(ElevatedEnd.Exited, CatalogExit.Usage);
+        started?.Invoke();
+        var work = Task.Run(async () =>
+        {
+            await Task.Delay(_work).ConfigureAwait(false);
+            lock (_gate)
+            {
+                var q = (_doc["items"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+                    .SelectMany(i => (i["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
+                    .FirstOrDefault(x => x["vendor_setup"]?["id"]?.GetValue<string>() == setup);
+                if (q is null) return CatalogExit.NotFetchable;
+                int code = q["fixture_vendor_exit"]?.GetValue<int>() ?? 0;
+                if (code == 0) q["met"] = true;
+                return code;
+            }
+        });
+        try { return new(ElevatedEnd.Exited, await work.WaitAsync(stopWaiting).ConfigureAwait(false)); }
+        catch (OperationCanceledException) { return new(ElevatedEnd.StoppedWaiting, StillRunning: work); }
+    }
+
     /// <summary>The prerequisites of <paramref name="it"/> that need acceptance and that <paramref name="a"/> does not accept.</summary>
     private static JsonArray Unaccepted(JsonObject it, string[] a)
     {

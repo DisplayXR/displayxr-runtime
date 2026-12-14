@@ -913,6 +913,9 @@ usage(void)
 	    "  dxr-get [--catalog <url|file>] fetch <item> [--out <dir>]\n"
 	    "  dxr-get [--catalog <url|file>] install <item>... | --default [--yes] [--json] [--no-start-service]\n"
 	    "  dxr-get [--catalog <url|file>] terms <prerequisite name> [--json]\n"
+	    "  dxr-get [--catalog <url|file>] vendor-setup <id>\n"
+	    "                       (Windows, NOT elevated) download a vendor's own installer from the vendor,\n"
+	    "                       check it and open it; the user accepts the vendor's licence in it\n"
 	    "  dxr-get [--catalog <url|file>] detect [--json]\n"
 	    "  dxr-get [--catalog <url|file>] catalog\n"
 	    "  dxr-get [--catalog <url|file>] list [--json]\n"
@@ -945,7 +948,35 @@ usage(void)
 	    "      21 verification, 30 installer failed, 40 not fetchable, 41 not compatible with the\n"
 	    "      installed runtime, 42 not installed, 43 cannot uninstall, 44 a prerequisite's licence\n"
 	    "      is not accepted, 45 installed but the licence acceptance could not be recorded,\n"
-	    "      50 needs elevation\n");
+	    "      50 needs elevation; vendor-setup: 46 not installed (cancelled or failed), 47 still open,\n"
+	    "      48 installed but its installer reported a problem, 51 must not be elevated\n");
+}
+
+//! The prerequisite `vendor-setup` is about, looked for with the catalog's detect rules.
+static bool
+vendor_present(void *user)
+{
+	char why[256];
+	return dxr_detect_rules(cJSON_GetObjectItemCaseSensitive((const cJSON *)user, "detect"), &k_env, false, why,
+	                        sizeof(why));
+}
+
+/*!
+ * `vendor-setup <id>`: download a vendor's own installer from the vendor,
+ * check it, and run it with its window shown (get_vendor_setup.h). Only ever
+ * on its own request: no plan, `install` or `ensure-for` does this.
+ */
+static int
+cmd_vendor_setup(const struct dxr_catalog *c, const char *id)
+{
+	static struct dxr_vendor_setup s;
+	const cJSON *req = NULL;
+	char why[256];
+	if (!dxr_find_vendor_setup(c, id, &s, &req, why, sizeof(why))) {
+		dxr_log("%s: %s\n", id, why);
+		return DXR_GET_NOT_FETCHABLE;
+	}
+	return dxr_os_vendor_setup(&s, vendor_present, (void *)req);
 }
 
 /*!
@@ -1592,7 +1623,7 @@ dxr_main(int argc, char **argv)
 		return cmd_list_installed(json);
 	}
 	static const char *const known[] = {"plan",    "ensure-for", "fetch",    "install", "detect",
-	                                    "catalog", "list",       "outdated", "terms"};
+	                                    "catalog", "list",       "outdated", "terms",   "vendor-setup"};
 	bool is_known = false;
 	for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
 		is_known = is_known || strcmp(cmd, known[i]) == 0;
@@ -1601,7 +1632,8 @@ dxr_main(int argc, char **argv)
 		k_env.probe = NULL; // the item is detected from its cheap rules only
 	}
 	const bool plan_verb = strcmp(cmd, "plan") == 0 || strcmp(cmd, "ensure-for") == 0;
-	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "terms") == 0;
+	const bool item_verb = strcmp(cmd, "fetch") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "terms") == 0 ||
+	                       strcmp(cmd, "vendor-setup") == 0;
 	// --default stands in for the item, on `plan` and `install` only.
 	const bool default_ok = strcmp(cmd, "plan") == 0 || strcmp(cmd, "install") == 0;
 	if (!is_known || (use_default && (!default_ok || for_c != NULL || arg != NULL)) ||
@@ -1641,6 +1673,8 @@ dxr_main(int argc, char **argv)
 		r = cmd_detect(&c, json);
 	} else if (strcmp(cmd, "terms") == 0) {
 		r = cmd_terms(&c, arg, json);
+	} else if (strcmp(cmd, "vendor-setup") == 0) {
+		r = cmd_vendor_setup(&c, arg);
 	} else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "outdated") == 0) {
 		// A runtime that is assumed, or must not be touched, is a fixed one.
 		r = cmd_list(&c, strcmp(cmd, "outdated") == 0, json, opts.no_runtime || k_env.assume_runtime != NULL);

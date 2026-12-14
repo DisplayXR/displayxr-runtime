@@ -32,6 +32,7 @@
 
 #include "get.h"
 #include "get_core.h"
+#include "get_vendor_setup.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -260,6 +261,18 @@ struct dxr_terms_evidence
 int
 dxr_os_terms_record(
     const struct dxr_terms_evidence *e, char *who, size_t who_cap, const char **source, uint32_t *session);
+
+/*
+ * A vendor's own installer (get_vendor_setup.h).
+ */
+
+/*!
+ * Download, check and start @p s, and look for what it installs with
+ * @p present (dxr_vendor_setup_run on the real machine). Windows; elsewhere
+ * DXR_GET_NOT_FETCHABLE.
+ */
+int
+dxr_os_vendor_setup(const struct dxr_vendor_setup *s, bool (*present)(void *user), void *user);
 
 /*
  * The service, around an installer that replaces something it loads.

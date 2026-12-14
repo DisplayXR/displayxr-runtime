@@ -1858,6 +1858,34 @@ terms_requires(char *out, size_t cap, const char *who, const char *name)
 	}
 }
 
+bool
+dxr_find_vendor_setup(const struct dxr_catalog *c,
+                      const char *id,
+                      struct dxr_vendor_setup *out,
+                      const cJSON **req_out,
+                      char *why,
+                      size_t n)
+{
+	*req_out = NULL;
+	(void)snprintf(why, n, "the catalog names no vendor installer of that id that this dxr-get runs");
+	const struct dxr_vendor_rule *rule = dxr_vendor_rule_find(id);
+	const cJSON *item = rule != NULL ? dxr_item_find(c, rule->item_id) : NULL;
+	const cJSON *r;
+	cJSON_ArrayForEach(r, jarr(item, "requires"))
+	{
+		const char *vid = jstr(jobj(r, "vendor_setup"), "id");
+		if (vid == NULL || strcmp(vid, id) != 0) {
+			continue;
+		}
+		if (!dxr_vendor_setup_read(dxr_item_id(item), r, dxr_platform(), out, why, n)) {
+			return false;
+		}
+		*req_out = r;
+		return true;
+	}
+	return false;
+}
+
 const cJSON *
 dxr_find_terms(const struct dxr_catalog *c, const char *name)
 {
@@ -2396,6 +2424,11 @@ plan_externals(struct build *b, const cJSON *item, bool install_assets, bool nee
 				copy(q->notice, sizeof(q->notice), jstr(jobj(r, "replace"), "notice"));
 			}
 			q->action = DXR_PRE_NONE;
+			if (!met) {
+				char vwhy[200];
+				q->has_vendor_setup = dxr_vendor_setup_read(dxr_item_id(item), r, dxr_platform(),
+				                                            &q->vendor_setup, vwhy, sizeof(vwhy));
+			}
 		}
 		// Installed when absent. A present one only when the catalog replaces
 		// its edition, and only while the item itself is being installed: the
@@ -3130,6 +3163,17 @@ dxr_list_catalog(const struct dxr_catalog *c, const struct dxr_env *env, bool ou
 				}
 				if (q->info_url[0]) {
 					cJSON_AddStringToObject(e, "info_url", q->info_url);
+				}
+				if (q->has_vendor_setup) {
+					const struct dxr_vendor_setup *v = &q->vendor_setup;
+					cJSON *j = cJSON_AddObjectToObject(e, "vendor_setup");
+					cJSON_AddStringToObject(j, "id", v->rule->id);
+					cJSON_AddStringToObject(j, "vendor", v->rule->vendor);
+					cJSON_AddStringToObject(j, "version", v->version);
+					cJSON_AddNumberToObject(j, "size", (double)v->size);
+					if (v->after[0]) {
+						cJSON_AddStringToObject(j, "after", v->after);
+					}
 				}
 				add_terms_json(e, q);
 				cJSON_AddItemToArray(pre, e);

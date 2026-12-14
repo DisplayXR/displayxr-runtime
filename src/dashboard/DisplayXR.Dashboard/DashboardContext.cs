@@ -174,6 +174,51 @@ public sealed class DashboardContext
     }
 
     /// <summary>
+    /// Open the vendor's own installer of a missing prerequisite (dxr-get.md § A vendor's own
+    /// installer). One at a time with installs, like them always ending in an outcome the page shows.
+    /// </summary>
+    public async Task RunVendorSetupAsync(CatalogItem item, CatalogPrereq p)
+    {
+        if (CatalogBusy || p.VendorSetup is not { } v) return;
+        var op = new CatalogOperation(item.Id, p.Name, CatalogVerb.Install, DateTime.Now);
+        CatalogOp = op;
+        CatalogResult = null;
+        Bump();
+        CatalogOutcome outcome;
+        try
+        {
+            DashboardLog.Info($"catalog: vendor-setup {v.Id}");
+            outcome = await Task.Run(() => Catalog.RunVendorSetupAsync(item, p, t => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!ReferenceEquals(CatalogOp, op)) return;
+                op.Phase = t;
+                Bump();
+            }), op.StopWaiting.Token));
+        }
+        catch (Exception ex)
+        {
+            outcome = VendorSetupText.NotStarted(p, v);
+            DashboardLog.Error("vendor-setup", ex);
+        }
+        DashboardLog.Info($"catalog: vendor-setup {v.Id} -> {(outcome.Ok ? "ok" : "not done")} (exit {outcome.ExitCode?.ToString() ?? "-"}): {outcome.Title}");
+        CatalogOp = null;
+        CatalogResult = (item.Id, outcome);
+        CatalogResultVerb = CatalogVerb.Install;
+        op.StopWaiting.Dispose();
+        if (outcome.StillRunning is { IsCompleted: false } running)
+        {
+            var background = new CatalogBackground(item.Id, p.Name, CatalogVerb.Install);
+            CatalogBackground = background;
+            Bump();
+            _ = WatchBackgroundAsync(background, running, item, code => Catalog.JudgeVendorSetupAsync(code, item, p, v));
+            return;
+        }
+        Bump();
+        await LoadCatalogAsync(force: true);
+        if (outcome.Changed && item.PolicyClass is { } cls) await LoadPolicyAsync(cls, force: true);
+    }
+
+    /// <summary>
     /// Shows the licence dialog: set by the page that owns a window (the Components page). It returns
     /// what the user accepted, or null (Cancel, or no window to ask in): then nothing is installed.
     /// </summary>
@@ -216,10 +261,15 @@ public sealed class DashboardContext
     /// <summary>An install, update or uninstall is in flight or still finishing: no other may start.</summary>
     public bool CatalogBusy => CatalogOp is not null || CatalogBackground is not null;
 
-    private async Task WatchBackgroundAsync(CatalogBackground background, Task<int> running, CatalogItem item)
+    private async Task WatchBackgroundAsync(CatalogBackground background, Task<int> running, CatalogItem item,
+                                            Func<int, Task<CatalogOutcome>>? judge = null)
     {
         CatalogOutcome outcome;
-        try { outcome = CatalogExit.Describe(background.Verb, await running, background.Name); }
+        try
+        {
+            int code = await running;
+            outcome = judge is null ? CatalogExit.Describe(background.Verb, code, background.Name) : await judge(code);
+        }
         catch (Exception ex)
         {
             outcome = CatalogExit.StartFailed(ex.Message);

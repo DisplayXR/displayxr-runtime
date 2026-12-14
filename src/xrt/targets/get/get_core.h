@@ -20,6 +20,7 @@
 #pragma once
 
 #include "get.h"
+#include "get_vendor_setup.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -691,6 +692,10 @@ struct dxr_prereq
 	bool needs_acceptance;
 	char evidence[256];
 	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
+	//! Missing, and its vendor's own installer can be run here on request (`vendor-setup`). Never part of a
+	//! plan: `installable` stays false and `action` none, so no setup program starts it.
+	bool has_vendor_setup;
+	struct dxr_vendor_setup vendor_setup;
 };
 
 enum dxr_plan_mode
@@ -774,6 +779,19 @@ dxr_accepter_pick(const struct dxr_session_user *own, char *out, size_t cap, uin
  */
 bool
 dxr_terms_copy_name(const char *sha256, char *out, size_t cap);
+
+/*!
+ * `dxr-get vendor-setup <id>`: the compiled rule's own item and prerequisite
+ * in the catalog, checked (dxr_vendor_setup_read). @p req_out gets the
+ * requirement, for its `detect` rules. false with @p why.
+ */
+bool
+dxr_find_vendor_setup(const struct dxr_catalog *c,
+                      const char *id,
+                      struct dxr_vendor_setup *out,
+                      const cJSON **req_out,
+                      char *why,
+                      size_t n);
 
 /*!
  * `dxr-get terms <name>`: the first external prerequisite in the catalog

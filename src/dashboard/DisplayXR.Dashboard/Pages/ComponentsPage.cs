@@ -1038,6 +1038,9 @@ public sealed class ComponentsPage : Page
         var actions = U.Flow(10, 6);
         foreach (var c in policy?.Controls ?? Array.Empty<Control>()) U.AddFlow(actions, c, 10, 6);
         if (catalog is not null && MainButton(row, catalog) is { } main) U.AddFlow(actions, main, 10, 6);
+        // A missing prerequisite with its vendor's own installer: the offer, and what it says first, is in Details.
+        if (!open && catalog?.Unmet.FirstOrDefault(p => p.VendorSetup is not null) is { } vendor)
+            U.AddFlow(actions, U.Button($"Get {vendor.Name}…", () => ToggleRow(row.Key), "outline", "sm"), 10, 6);
         if (catalog is not null || facts.Length > 0 || notes.Count > 0 || row.RemoveNote is not null || driverId is not null)
         {
             // The accessible name keeps the catalog's name where the row has a catalog detail, as before.
@@ -1339,7 +1342,9 @@ public sealed class ComponentsPage : Page
                 AutomationProperties.SetLiveSetting(done, AutomationLiveSetting.Polite);
                 return done;
             }
-            var n = U.Notice(o.Level, o.Title, o.Text, U.Button("OK", Ctx.DismissCatalogResult, "quiet", "sm"));
+            var ok = U.Button("OK", Ctx.DismissCatalogResult, "quiet", "sm");
+            var n = o.Link is { } link ? U.Notice(o.Level, o.Title, o.Text, LinkButton(link.Text, link.Url.AbsoluteUri, "outline", "sm"), ok)
+                : U.Notice(o.Level, o.Title, o.Text, ok);
             AutomationProperties.SetLiveSetting(n, AutomationLiveSetting.Polite);
             return n;
         }
@@ -1370,7 +1375,7 @@ public sealed class ComponentsPage : Page
         return col;
     }
 
-    private static Control Prerequisites(CatalogItem i)
+    private Control Prerequisites(CatalogItem i)
     {
         var col = U.VStack(8, U.Text("Works together with", "group"));
         foreach (var p in i.Prerequisites)
@@ -1379,7 +1384,8 @@ public sealed class ComponentsPage : Page
             var block = U.VStack(4, row, U.Wrapped(p.NextStep, "soft"));
             if (!p.Met && !p.Installable && SafeUrl.TryHttps(p.InfoUrl, out var u))
             {
-                var get = U.Button($"Get {p.Name}", () => UrlLauncher.Open(u!.AbsoluteUri), "outline", "sm");
+                if (p.VendorSetup is { } vendor) block.Children.Add(VendorButton(i, p, vendor));
+                var get = U.Button(p.VendorSetup?.LinkText ?? $"Get {p.Name}", () => UrlLauncher.Open(u!.AbsoluteUri), "outline", "sm");
                 ToolTip.SetTip(get, $"Opens {u!.Host} in your browser");
                 block.Children.Add(get);
             }
@@ -1395,6 +1401,17 @@ public sealed class ComponentsPage : Page
             col.Children.Add(box);
         }
         return col;
+    }
+
+    /// <summary>Opens the vendor's own installer. Its licence is asked for there, so no licence box of ours.</summary>
+    private Button VendorButton(CatalogItem i, CatalogPrereq p, VendorSetup v)
+    {
+        var b = U.Button(v.ButtonText, () => _ = Ctx.RunVendorSetupAsync(i, p), "primary", "sm");
+        b.IsEnabled = !Busy;
+        ToolTip.SetShowOnDisabled(b, true);
+        ToolTip.SetTip(b, Ctx.CatalogBackground is { } bg ? bg.Line : Busy ? "One thing at a time: this starts when the current one is done." : v.About);
+        AutomationProperties.SetName(b, v.ButtonText.Replace("\n", ". "));
+        return b;
     }
 
     // ── Licence (ADR-064 §5) ────────────────────────────────────────────────

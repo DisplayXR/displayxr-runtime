@@ -55,7 +55,15 @@ enum dxr_get_exit
 	DXR_GET_NEEDS_ACCEPTANCE = 44,
 	//! Installed, but the evidence of a licence acceptance (AcceptedTerms) could not be fully recorded
 	DXR_GET_TERMS_NOT_RECORDED = 45,
+	//! vendor-setup: the vendor's installer ended and its software is not on this machine (cancelled, or it failed)
+	DXR_GET_STILL_MISSING = 46,
+	//! vendor-setup: the vendor's installer is still open, or another run of it is
+	DXR_GET_STILL_RUNNING = 47,
+	//! vendor-setup: the software is on this machine, but its installer reported a problem
+	DXR_GET_VENDOR_UNSURE = 48,
 	DXR_GET_NEEDS_ADMIN = 50,
+	//! vendor-setup: refused, because this process is elevated and the vendor's installer would inherit it
+	DXR_GET_MUST_NOT_ELEVATE = 51,
 };
 
 /*
@@ -80,6 +88,11 @@ dxr_http_get_mem(const char *url, char **out, size_t *out_len, size_t max_len);
 bool
 dxr_http_get_file(const char *url, const dxr_pchar *path, uint64_t expect_size, bool octet);
 
+#ifdef _WIN32
+//! As @ref dxr_http_get_file, following no redirect at all: the bytes come from the server @p url names, or not.
+bool
+dxr_http_get_file_direct(const char *url, const dxr_pchar *path, uint64_t expect_size);
+#endif
 #ifndef _WIN32
 //! TEST-ROOT-KEY builds only: also read `file:///<path>` URLs (a fixture's local package and its .sig).
 void
@@ -107,6 +120,10 @@ dxr_authenticode_signer(const wchar_t *path, char *cn, size_t cn_size);
 bool
 dxr_authenticode_signer_handle(const wchar_t *path, void *file, char *cn, size_t cn_size);
 
+//! As @ref dxr_authenticode_signer_handle, giving the leaf subject's common name AND organization,
+//! each whole. false when either is missing. For a signer who is not one of the catalog's publishers.
+bool
+dxr_authenticode_names_handle(const wchar_t *path, void *file, char *cn, size_t cn_size, char *org, size_t org_size);
 //! SHA-256 of what the open handle @p file (a HANDLE) reads from its start.
 bool
 dxr_sha256_handle(void *file, char out_hex[65]);
