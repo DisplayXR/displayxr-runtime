@@ -63,6 +63,50 @@ path_join(wchar_t *out, const wchar_t *dir, const wchar_t *tail)
 	return true;
 }
 
+/*
+ * A virus scanner, or Windows itself just after a program ended, can hold a
+ * file for a moment. So each of these tries again, every 100 ms.
+ */
+#define VENDOR_TRIES 100
+
+static bool
+gone(void)
+{
+	const DWORD e = GetLastError();
+	return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+}
+
+static bool
+move_file(const wchar_t *from, const wchar_t *to)
+{
+	for (int i = 0; i < VENDOR_TRIES; i++) {
+		if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING)) {
+			return true;
+		}
+		if (gone()) {
+			return false;
+		}
+		Sleep(100);
+	}
+	return false;
+}
+
+static void
+remove_file(const wchar_t *path, int tries)
+{
+	for (int i = 0; i < tries && !DeleteFileW(path) && !gone(); i++) {
+		Sleep(100);
+	}
+}
+
+static void
+remove_dir(const wchar_t *path, int tries)
+{
+	for (int i = 0; i < tries && !RemoveDirectoryW(path) && !gone(); i++) {
+		Sleep(100);
+	}
+}
+
 static bool
 op_is_elevated(void *user)
 {
@@ -102,12 +146,12 @@ sweep_old_runs(void)
 		if (hf != INVALID_HANDLE_VALUE) {
 			do {
 				if (path_join(file, dir, f.cFileName)) {
-					(void)DeleteFileW(file);
+					remove_file(file, 5);
 				}
 			} while (FindNextFileW(hf, &f));
 			FindClose(hf);
 		}
-		(void)RemoveDirectoryW(dir);
+		remove_dir(dir, 5);
 	} while (FindNextFileW(h, &fd));
 	FindClose(h);
 }
@@ -199,7 +243,7 @@ op_hold(void *user, const struct dxr_vendor_setup *s)
 	if (!path_join(g.exe, g.dir, file)) {
 		return false;
 	}
-	if (!MoveFileExW(g.part, g.exe, 0)) {
+	if (!move_file(g.part, g.exe)) {
 		dxr_log("%s: cannot move the download (error %lu)\n", s->rule->id, GetLastError());
 		g.exe[0] = L'\0';
 		return false;
@@ -293,15 +337,15 @@ op_end(void *user, bool keep)
 	g.file = INVALID_HANDLE_VALUE;
 	// An installer left running keeps its file; the next run's sweep removes it.
 	if (g.exe[0] != L'\0' && !g.running) {
-		if (!keep || !MoveFileExW(g.exe, g.part, MOVEFILE_REPLACE_EXISTING)) {
-			(void)DeleteFileW(g.exe);
+		if (!keep || !move_file(g.exe, g.part)) {
+			remove_file(g.exe, VENDOR_TRIES);
 		}
 	}
 	if (!keep && g.part[0] != L'\0') {
-		(void)DeleteFileW(g.part);
+		remove_file(g.part, VENDOR_TRIES);
 	}
 	if (g.dir[0] != L'\0' && !g.running) {
-		(void)RemoveDirectoryW(g.dir);
+		remove_dir(g.dir, VENDOR_TRIES);
 	}
 	if (g.mutex != NULL) {
 		(void)ReleaseMutex(g.mutex);

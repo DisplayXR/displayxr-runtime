@@ -84,7 +84,7 @@ dxr_vendor_setup_run(const struct dxr_vendor_setup *s, const struct dxr_vendor_o
 	}
 	if (!ops->hold(ops->user, s)) {
 		dxr_log("%s: the downloaded file could not be opened for checking\n", id);
-		ops->end(ops->user, false);
+		ops->end(ops->user, true); // whole, as far as is known; the next try checks it
 		return DXR_GET_DOWNLOAD;
 	}
 	if (!held_file_ok(s, ops)) {

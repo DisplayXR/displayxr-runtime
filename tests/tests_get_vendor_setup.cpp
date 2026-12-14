@@ -359,7 +359,7 @@ TEST_CASE("vendor setup: every other ending starts nothing or says what it is", 
 	Fake hold;
 	hold.hold = false;
 	CHECK(hold.go() == DXR_GET_DOWNLOAD);
-	CHECK(hold.did == "begin download hold end-delete ");
+	CHECK(hold.did == "begin download hold end-keep ");
 
 	Fake no;
 	no.run = DXR_VENDOR_RUN_DECLINED;
@@ -621,8 +621,9 @@ TEST_CASE("vendor setup (Windows): nobody can change the file between the check 
 			HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE,
 			                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
 			                       OPEN_EXISTING, 0, nullptr);
+			const DWORD err = GetLastError(); // before CHECK, which changes it
 			CHECK(h == INVALID_HANDLE_VALUE);
-			CHECK(GetLastError() == ERROR_SHARING_VIOLATION);
+			CHECK(err == ERROR_SHARING_VIOLATION);
 			CHECK_FALSE(DeleteFileW(p.c_str()));
 			CHECK_FALSE(MoveFileExW(p.c_str(), (p + L".x").c_str(), MOVEFILE_REPLACE_EXISTING));
 			// Reading is allowed: the installer opens its own file.
