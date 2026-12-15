@@ -1093,6 +1093,17 @@ void
 comp_hub_d3d11_set_window_hidden(struct comp_hub_d3d11 *split, bool hidden);
 
 /*!
+ * #3005: the session was demoted for its hidden window (ADR-062 D4: held at
+ * SYNCHRONIZED) or released. A demoted session submits no frames, so the
+ * commit that would see a share stop never runs: keep-tracking goes off here,
+ * and the first frame after the release turns it back on if the share is
+ * still active; frames still in flight while demoted leave it off. Any
+ * thread (takes the DP mutex).
+ */
+void
+comp_hub_d3d11_set_session_demoted(struct comp_hub_d3d11 *split, bool demoted);
+
+/*!
  * #2671: the owning compositor's window-visibility tracker, borrowed (NULL =
  * every part visible; it must outlive the hub or be cleared first). The hub's
  * segment DPs on other 3D screens then hold their lens at 2D while the
@@ -1533,6 +1544,15 @@ comp_hub_d3d11_get_segment_metrics(struct comp_hub_d3d11 *split, struct xrt_segm
  */
 void
 comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *split, const struct comp_segments_content *content);
+
+/*!
+ * ADR-061: the 3D zones of the frame about to be submitted, as tile fractions
+ * (comp_layer_accum_zone_tile_rects); count 0 = not a zones frame. Call right
+ * before @ref comp_hub_d3d11_submit_atlas, every frame: the share tap draws the
+ * OS pointer only inside a zone.
+ */
+void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *split, const struct xrt_normalized_rect *zones, uint32_t count);
 
 /*!
  * ADR-047 Amendment 10 (the view size follows the window's screen) under the

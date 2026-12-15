@@ -1543,6 +1543,24 @@ struct d3d11_service_compositor
 	//! Frame ID
 	int64_t frame_id;
 
+	/*!
+	 * What xrWaitFrame promises this client: the vblank its next frame will
+	 * really be shown at, instead of now + 2 periods. See svc_pdt_predict.
+	 */
+	struct
+	{
+		int64_t pred_now_ns;  //!< predict_frame's `now` for the frame being rendered (c->mutex)
+		int64_t last_out_ns;  //!< last promise handed out, for the strictly-increasing rule (c->mutex)
+		std::atomic<int64_t> commit_pred_ns{0}; //!< pred_now_ns of the newest committed frame
+		std::atomic<uint32_t> commit_seq{0};    //!< bumps on every commit
+		uint32_t seen_seq;    //!< render thread: last commit_seq sampled
+		int32_t ring_us[16];  //!< render thread: predict -> first weave of that frame
+		uint32_t ring_n;
+		uint32_t ring_head;
+		std::atomic<int64_t> wait_to_weave_ns{0}; //!< median of the ring; 0 = not measured yet
+		bool logged;
+	} pdt;
+
 	//! Thread safety
 	std::mutex mutex;
 
@@ -8441,6 +8459,9 @@ init_client_render_resources(struct d3d11_service_system *sys,
 						// Per CHAIN, never the device (DXR_APP_HWND_LATENCY).
 						sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(sys->split_active));
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+						// A queue of N holds a frame N-1 periods past the first
+						// vblank it could reach: start the forward horizon there.
+						res->weave_lat.po_seed((int)dxr_app_hwnd_latency(sys->split_active) - 1);
 					}
 				}
 				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), svc_out_device(sys),
@@ -9953,6 +9974,113 @@ compositor_predict_frame_cap_multiplier(struct d3d11_service_compositor *c)
 	return 1;
 }
 
+/*!
+ * Render thread, once per weave that shows @p c: if the client has committed a
+ * new frame since the last weave, record how long after its xrWaitFrame this
+ * weave started. The median feeds svc_pdt_predict.
+ */
+static inline void
+svc_pdt_sample(struct d3d11_service_compositor *c)
+{
+	if (c == nullptr) {
+		return;
+	}
+	const uint32_t seq = c->pdt.commit_seq.load(std::memory_order_relaxed);
+	if (seq == c->pdt.seen_seq) {
+		return; // a repaint of a frame already sampled
+	}
+	c->pdt.seen_seq = seq;
+	const int64_t pred_ns = c->pdt.commit_pred_ns.load(std::memory_order_relaxed);
+	const int64_t d_ns = (int64_t)os_monotonic_get_ns() - pred_ns;
+	if (pred_ns == 0 || d_ns <= 0 || d_ns > 200 * (int64_t)U_TIME_1MS_IN_NS) {
+		return;
+	}
+	c->pdt.ring_us[c->pdt.ring_head] = (int32_t)(d_ns / 1000);
+	c->pdt.ring_head = (c->pdt.ring_head + 1) % 16;
+	if (c->pdt.ring_n < 16) {
+		c->pdt.ring_n++;
+	}
+	if (c->pdt.ring_n < 8) {
+		return;
+	}
+	int32_t v[16];
+	for (uint32_t i = 0; i < c->pdt.ring_n; i++) {
+		v[i] = c->pdt.ring_us[i];
+	}
+	std::sort(v, v + c->pdt.ring_n);
+	c->pdt.wait_to_weave_ns.store((int64_t)v[c->pdt.ring_n / 2] * 1000, std::memory_order_relaxed);
+}
+
+/*!
+ * The display time to promise @p c at xrWaitFrame: the vblank the frame it is
+ * about to render will be scanned out at. 0 = cannot say (caller keeps
+ * now + 2 periods).
+ *
+ * Measured before this existed (2026-12-12, cube over IPC and Model Viewer
+ * under a workspace controller, hybrid laptop): the constant fell 0 to 16.7 ms
+ * short of the real flip, drifting about 1 ms per 6 s as the frame loop's
+ * phase moved against the vblank, and dropping a whole period mid-take.
+ *
+ * The frame's weave starts a measured time after this call (render, commit,
+ * the render thread's next tick): the median of the last 16 frames. The weave
+ * log of the chain that will present it then gives the scan-out of a weave
+ * starting then, on the measured vblank grid, including the chain's learned
+ * whole-period offset. Off by default, DXR_IPC_PREDICT_GRID=1 switches it on:
+ * not yet right for a client that waits for frame N+1 before it commits N, nor
+ * for a workspace window on a secondary screen.
+ */
+static int64_t
+svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		const char *e = getenv("DXR_IPC_PREDICT_GRID");
+		enabled = (e != nullptr && e[0] == '1') ? 1 : 0;
+	}
+	if (enabled == 0) {
+		return 0;
+	}
+	const int64_t wait_ns = c->pdt.wait_to_weave_ns.load(std::memory_order_relaxed);
+	if (wait_ns <= 0) {
+		return 0;
+	}
+	const weave_latency_log *log = nullptr;
+	const bool have_mc = c->sys != nullptr && c->sys->multi_comp != nullptr;
+	if (have_mc && c->sys->workspace_mode) {
+		// Under a workspace controller every client is composed into the
+		// service window, whatever presenter it would have by itself.
+		log = &c->sys->multi_comp->weave_lat;
+	} else if (c->presenter == PRESENTER_APP_HWND) {
+		log = &c->render.weave_lat;
+	} else if (c->presenter == PRESENTER_SERVICE_WINDOW && have_mc) {
+		log = &c->sys->multi_comp->weave_lat;
+	}
+	if (log == nullptr) {
+		return 0;
+	}
+	LARGE_INTEGER f;
+	QueryPerformanceFrequency(&f);
+	const uint64_t freq = (uint64_t)f.QuadPart;
+	const uint64_t weave_ns = (uint64_t)(now_ns + wait_ns);
+	const uint64_t weave_qpc = (weave_ns / 1000000000ULL) * freq + (weave_ns % 1000000000ULL) * freq / 1000000000ULL;
+	const uint64_t out_qpc = log->scanout_qpc_for_weave_at(weave_qpc);
+	if (out_qpc == 0) {
+		return 0;
+	}
+	const int64_t out_ns =
+	    (int64_t)((out_qpc / freq) * 1000000000ULL + (out_qpc % freq) * 1000000000ULL / freq);
+	if (out_ns <= now_ns || out_ns - now_ns > 200 * (int64_t)U_TIME_1MS_IN_NS) {
+		return 0;
+	}
+	if (!c->pdt.logged) {
+		c->pdt.logged = true;
+		U_LOG_W("xrWaitFrame promise: on the vblank grid for this client (%.1f ms ahead; its weave starts %.1f ms "
+		        "after the call) instead of now + 2 periods",
+		        (double)(out_ns - now_ns) / 1e6, (double)wait_ns / 1e6);
+	}
+	return out_ns;
+}
+
 static xrt_result_t
 compositor_predict_frame(struct xrt_compositor *xc,
                           int64_t *out_frame_id,
@@ -9993,7 +10121,22 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	int multiplier = compositor_predict_frame_cap_multiplier(c);
 	int64_t adjusted_period_ns = period_ns * multiplier;
 
-	*out_predicted_display_time_ns = now_ns + adjusted_period_ns * 2;
+	c->pdt.pred_now_ns = now_ns;
+	int64_t display_ns = now_ns + adjusted_period_ns * 2;
+	if (multiplier == 1) {
+		// A capped client waits whole periods before it renders; its promise
+		// stays the constant.
+		const int64_t grid_ns = svc_pdt_predict(c, now_ns);
+		if (grid_ns != 0) {
+			display_ns = grid_ns;
+		}
+	}
+	// predictedDisplayTime must strictly increase (the spec, and CTS).
+	if (display_ns <= c->pdt.last_out_ns) {
+		display_ns = c->pdt.last_out_ns + 1;
+	}
+	c->pdt.last_out_ns = display_ns;
+	*out_predicted_display_time_ns = display_ns;
 	*out_predicted_display_period_ns = adjusted_period_ns;
 	*out_wake_time_ns = now_ns + period_ns * (multiplier - 1);
 	*out_predicted_gpu_time_ns = period_ns;
@@ -16716,6 +16859,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		 * known before the weave; a presenter with no chain of its own falls back
 		 * to whatever the panel last measured.
 		 */
+		svc_pdt_sample(fc);
 		if (weave_lat != nullptr) {
 			weave_lat->mark_weave(weave_lat_site);
 			// Fresh-or-0: a residual the join has not refreshed for 250 ms is
@@ -16735,6 +16879,12 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		                              !(fc->segments != nullptr && comp_d3d11_segments_enabled(fc->segments));
 		const float dp_hz = dp_weaves_window ? svc_client_hz(fc) : sys->refresh_rate;
 		xrt_display_processor_d3d11_set_frame_timing(dp, mc->panel_r_ns, (uint64_t)(U_TIME_1S_IN_NS / dp_hz));
+		// The forward horizon for THIS weave, from the vblank grid of the chain it
+		// is about to present on (the in-process tiers have always passed it; the
+		// service passed none, so the DP fell back to its retrospective guess).
+		// 0 = unknown, stated on every weave so a stale value is never inherited.
+		xrt_display_processor_d3d11_set_predicted_scanout(
+		    dp, weave_lat != nullptr ? weave_lat->predict_weave_to_scanout_ns() : 0);
 		svc_assert_same_device(dp_input_srv, svc_out_device(sys));
 		// Multi-screen M6 (ADR-047 Amendment 3): a window across a seam is
 		// woven per screen; anything else (and every client that never
@@ -21598,6 +21748,11 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 		                         (compose_linear && !mc->combine_encodes_on_write) ? XRT_ATLAS_ENCODING_LINEAR
 		                                                                           : XRT_ATLAS_ENCODING_ENCODED,
 		                         "compose");
+		for (int pdt_s = 0; pdt_s < D3D11_MULTI_MAX_CLIENTS; pdt_s++) {
+			if (mc->clients[pdt_s].active && mc->clients[pdt_s].compositor != nullptr) {
+				svc_pdt_sample(mc->clients[pdt_s].compositor);
+			}
+		}
 		mc->weave_lat.mark_weave("workspace");
 		mc->panel_r_ns = mc->weave_lat.measured_weave_ns_fresh(); // fresh-or-0, see above
 		{
@@ -21610,6 +21765,10 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 		// predictor's exact horizon.
 		xrt_display_processor_d3d11_set_frame_timing(compose_dp, mc->panel_r_ns,
 		                                             (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
+		// And the forward horizon for this weave, from the workspace chain's
+		// vblank grid (0 = unknown), as the in-process tiers pass it.
+		xrt_display_processor_d3d11_set_predicted_scanout(compose_dp,
+		                                                  mc->weave_lat.predict_weave_to_scanout_ns());
 		// #918: `weave_view_*` is `dp_view_*` off the split, and the dims of the
 		// slot actually being woven under it — which through a resize the R2
 		// hysteresis survived can be one frame behind the live box. The DP derives
@@ -24331,6 +24490,18 @@ struct svc_share_tap_cb
 
 #define SVC_SHARE_TAP_RING 3
 
+/*!
+ * #3004: the presenter's pointer over a hosted app's window, as fractions of the
+ * tile: the hotspot and the sprite size. The workspace hides the OS pointer and
+ * the controller draws its own into the combined image, never into the app's
+ * atlas, so the share carries none unless the tap draws it.
+ */
+struct svc_share_pointer
+{
+	float u, v, w, h;
+	struct svc_cursor_look_ref look;
+};
+
 struct svc_share_tap
 {
 	//! Guarded by g_svc_share_mutex; nullptr once the compositor is gone.
@@ -24345,6 +24516,8 @@ struct svc_share_tap
 	//! The encode step for a linear atlas: written through `_SRGB`, read as UNORM.
 	wil::com_ptr<ID3D11Texture2D> enc_tex;
 	wil::com_ptr<ID3D11RenderTargetView> enc_rtv;
+	//! The same texture written as stored: an encoded atlas copied there for the pointer.
+	wil::com_ptr<ID3D11RenderTargetView> enc_rtv_raw;
 	wil::com_ptr<ID3D11ShaderResourceView> enc_srv;
 	wil::com_ptr<ID3D11Buffer> cb;
 	wil::com_ptr<ID3D11Texture2D> tex_y, tex_uv;
@@ -24359,6 +24532,7 @@ struct svc_share_tap
 	uint32_t write_idx = 0, read_idx = 0;
 	int64_t next_due_ns = 0;
 	struct xrt_app_share_frame_info last_info = {};
+	bool pointer_logged = false;
 
 	// CPU side: three NV12 buffers. `back` belongs to the commit thread, `front`
 	// to the consumer, `ready` changes hands under @ref mutex.
@@ -24424,6 +24598,10 @@ svc_share_tap_create_gpu(struct d3d11_service_system *sys, struct svc_share_tap 
 	if (FAILED(dev->CreateTexture2D(&et, nullptr, t->enc_tex.put())) ||
 	    FAILED(dev->CreateRenderTargetView(t->enc_tex.get(), &er, t->enc_rtv.put())) ||
 	    FAILED(dev->CreateShaderResourceView(t->enc_tex.get(), &es, t->enc_srv.put()))) {
+		return false;
+	}
+	er.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	if (FAILED(dev->CreateRenderTargetView(t->enc_tex.get(), &er, t->enc_rtv_raw.put()))) {
 		return false;
 	}
 	D3D11_SAMPLER_DESC sd = {};
@@ -24519,7 +24697,55 @@ svc_share_tap_harvest(struct d3d11_service_system *sys, struct svc_share_tap *t)
 	}
 }
 
-//! One eye of the stream from tile @p view of the atlas.
+//! Every piece of pipeline state the tap's draws read: the context is shared and
+//! nothing else may be assumed about what a previous draw left bound.
+static void
+svc_share_tap_bind(struct d3d11_service_system *sys, struct svc_share_tap *t)
+{
+	ID3D11DeviceContext *ctx = sys->context.get();
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->VSSetShader(t->vs.get(), nullptr, 0);
+	ctx->GSSetShader(nullptr, nullptr, 0);
+	ctx->RSSetState(nullptr);
+	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+	ctx->OMSetDepthStencilState(nullptr, 0);
+	ID3D11SamplerState *smp = t->sampler.get();
+	ctx->PSSetSamplers(0, 1, &smp);
+	ID3D11Buffer *cbuf = t->cb.get();
+	ctx->PSSetConstantBuffers(0, 1, &cbuf);
+}
+
+//! #3004: the pointer into one eye's copy in enc_tex (rect @p x, @p y, @p w, @p h), at the screen plane.
+static void
+svc_share_tap_draw_pointer(struct d3d11_service_system *sys,
+                           struct svc_share_tap *t,
+                           const struct svc_share_pointer *p,
+                           ID3D11RenderTargetView *rtv,
+                           bool decode,
+                           float x,
+                           float y,
+                           float w,
+                           float h)
+{
+	struct svc_cursor_quad q = {};
+	q.w = p->w * w;
+	q.h = p->h * h;
+	q.x = x + p->u * w - p->look.hot_u * q.w;
+	q.y = y + p->v * h - p->look.hot_v * q.h;
+	q.clip = {(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)};
+	struct svc_cursor_style style = {};
+	style.premultiplied = true; // comp_cursor_look
+	style.shared_shaders = true;
+	style.alpha = 1.0f;
+	// A linear atlas's copy is written through `_SRGB`, which decodes the look; an encoded one takes it as stored.
+	ID3D11ShaderResourceView *srv = decode ? p->look.srv_srgb.get() : p->look.srv.get();
+	svc_draw_cursor_quads(sys, rtv, (float)(t->eye_w * 2), (float)t->eye_h, srv, p->look.w, p->look.h, &q, 1,
+	                      nullptr, false, &style);
+	svc_share_tap_bind(sys, t);
+}
+
+//! One eye of the stream from tile @p view of the atlas, with @p ptr drawn over it when not NULL.
 static void
 svc_share_tap_draw_eye(struct d3d11_service_system *sys,
                        struct svc_share_tap *t,
@@ -24534,7 +24760,8 @@ svc_share_tap_draw_eye(struct d3d11_service_system *sys,
                        bool flip_y,
                        bool is_linear,
                        ID3D11ShaderResourceView *atlas_srv,
-                       const struct xrt_app_share_frame_info *info)
+                       const struct xrt_app_share_frame_info *info,
+                       const struct svc_share_pointer *ptr)
 {
 	ID3D11DeviceContext *ctx = sys->context.get();
 	const uint32_t col = view % cols, row = view / cols;
@@ -24561,15 +24788,19 @@ svc_share_tap_draw_eye(struct d3d11_service_system *sys,
 	const float w = (float)info->content_width, h = (float)info->content_height;
 	D3D11_VIEWPORT vy = {x, y, w, h, 0.0f, 1.0f};
 	ID3D11ShaderResourceView *src = atlas_srv;
-	if (is_linear) {
-		// Encode this eye through the `_SRGB` target, then convert from the result.
-		ID3D11RenderTargetView *enc = t->enc_rtv.get();
+	if (is_linear || ptr != nullptr) {
+		// Encode this eye through the `_SRGB` target (an encoded atlas is copied as
+		// stored, for the pointer), then convert from the result.
+		ID3D11RenderTargetView *enc = is_linear ? t->enc_rtv.get() : t->enc_rtv_raw.get();
 		ID3D11ShaderResourceView *none = nullptr;
 		ctx->PSSetShaderResources(0, 1, &atlas_srv);
 		ctx->OMSetRenderTargets(1, &enc, nullptr);
 		ctx->RSSetViewports(1, &vy);
 		ctx->PSSetShader(t->ps_copy.get(), nullptr, 0);
 		ctx->Draw(3, 0);
+		if (ptr != nullptr) {
+			svc_share_tap_draw_pointer(sys, t, ptr, enc, is_linear, x, y, w, h);
+		}
 		ID3D11RenderTargetView *null_rtv = nullptr;
 		ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 		ctx->PSSetShaderResources(0, 1, &none);
@@ -24623,7 +24854,8 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
                      bool is_linear,
                      ID3D11ShaderResourceView *srv,
                      int64_t t0,
-                     float shift_frac)
+                     float shift_frac,
+                     const struct svc_share_pointer *ptr)
 {
 	auto &sl = t->slot[t->write_idx];
 	// Fit the view into one eye half, aspect preserved, on chroma-aligned edges.
@@ -24649,15 +24881,7 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	t->last_info = info;
 
 	ID3D11DeviceContext *ctx = sys->context.get();
-	// Every piece of state this pass reads: the context is shared and nothing
-	// else may be assumed about what a previous draw left bound.
-	ctx->IASetInputLayout(nullptr);
-	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	ctx->VSSetShader(t->vs.get(), nullptr, 0);
-	ctx->GSSetShader(nullptr, nullptr, 0);
-	ctx->RSSetState(nullptr);
-	ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-	ctx->OMSetDepthStencilState(nullptr, 0);
+	svc_share_tap_bind(sys, t);
 	ID3D11RenderTargetView *null_rtv = nullptr;
 	ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 	const FLOAT black_y[4] = {0, 0, 0, 0};
@@ -24665,10 +24889,6 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	ctx->ClearRenderTargetView(t->rtv_y.get(), black_y);
 	ctx->ClearRenderTargetView(t->rtv_uv.get(), black_uv);
 	ctx->PSSetShaderResources(0, 1, &srv);
-	ID3D11SamplerState *smp = t->sampler.get();
-	ctx->PSSetSamplers(0, 1, &smp);
-	ID3D11Buffer *cbuf = t->cb.get();
-	ctx->PSSetConstantBuffers(0, 1, &cbuf);
 
 	if (t->n_submit == 0) {
 		U_LOG_W("ADR-061 share tap: first frame: atlas %ux%u fmt %d, content %ux%u, cols %u, views %u (pair %u,%u), "
@@ -24676,8 +24896,8 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 		        atlas_w, atlas_h, format, cw, ch, cols, cols * rows, vl, vr, info.content_x, info.content_y, w, h,
 		        (int)flip_y, (int)is_linear);
 	}
-	svc_share_tap_draw_eye(sys, t, 0, vl, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info);
-	svc_share_tap_draw_eye(sys, t, 1, vr, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info);
+	svc_share_tap_draw_eye(sys, t, 0, vl, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info, ptr);
+	svc_share_tap_draw_eye(sys, t, 1, vr, cols, rows, cw, ch, atlas_w, atlas_h, flip_y, is_linear, srv, &info, ptr);
 
 	ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 	ID3D11ShaderResourceView *null_srv = nullptr;
@@ -24695,6 +24915,64 @@ svc_share_tap_submit(struct d3d11_service_system *sys,
 	// Fell behind (the app stalled): restart the schedule, no catching up.
 	t->next_due_ns = t->next_due_ns + t->period_ns < t0 ? t0 + t->period_ns : t->next_due_ns + t->period_ns;
 	t->n_submit++;
+}
+
+/*!
+ * #3004: the workspace pointer over hosted client @p c's window, if it is there:
+ * the focused window, the controller's over-window flag, and the pointer inside
+ * the window's rect, the rule the cursor lift and click forwarding use (an
+ * upright rect, so a tilted window maps approximately). Drawn in the default
+ * look, which over the workspace window (its OS pointer hidden) is the arrow.
+ * Not while another window covers the workspace at the pointer. Takes
+ * render_mutex: the caller holds c->mutex, the legal order.
+ */
+static bool
+svc_share_tap_pointer(struct d3d11_service_system *sys,
+                      struct d3d11_service_compositor *c,
+                      struct svc_share_pointer *out)
+{
+	if (!sys->workspace_mode) {
+		return false;
+	}
+	HWND hwnd = nullptr;
+	float u = 0.0f, v = 0.0f, rw = 0.0f, rh = 0.0f;
+	{
+		render_mutex_fair_lock lock(sys);
+		const struct d3d11_multi_compositor *mc = sys->multi_comp;
+		if (mc == nullptr || mc->hwnd == nullptr || !mc->cursor_over_window || !sys->cursor_visible ||
+		    mc->focused_slot < 0 || mc->focused_slot >= D3D11_MULTI_MAX_CLIENTS) {
+			return false;
+		}
+		const struct d3d11_multi_client_slot *cs = &mc->clients[mc->focused_slot];
+		if (!cs->active || !cs->placed || cs->minimized || cs->compositor != c || cs->window_rect_w <= 0 ||
+		    cs->window_rect_h <= 0) {
+			return false;
+		}
+		rw = (float)cs->window_rect_w;
+		rh = (float)cs->window_rect_h;
+		u = (float)(mc->cursor_panel_x - cs->window_rect_x) / rw;
+		v = (float)(mc->cursor_panel_y - cs->window_rect_y) / rh;
+		hwnd = mc->hwnd;
+	}
+	if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f) {
+		return false;
+	}
+	POINT pt;
+	HWND under = GetCursorPos(&pt) ? WindowFromPoint(pt) : nullptr;
+	if (under == nullptr || GetAncestor(under, GA_ROOT) != GetAncestor(hwnd, GA_ROOT)) {
+		return false;
+	}
+	const UINT dpi = GetDpiForWindow(hwnd);
+	const float scale = dpi > 0 ? (float)dpi / 96.0f : 1.0f;
+	if (!svc_cursor_shaders_ensure(sys) || !svc_cursor_look_get(sys, scale, &out->look)) {
+		return false;
+	}
+	const float h_px = out->look.height_pt * scale; // workspace pixels
+	out->u = u;
+	out->v = v;
+	out->w = h_px * out->look.aspect / rw;
+	out->h = h_px / rh;
+	return true;
 }
 
 /*!
@@ -24724,6 +25002,18 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 	struct svc_share_tap *t = tp.get();
 	const int64_t t0 = os_monotonic_get_ns();
 
+	// Half a commit of slack against a schedule rather than the last submit, so
+	// commit jitter does not cost a frame: a 60 Hz app decimated to 30 keeps every
+	// second frame and the average rate holds.
+	const bool due = t0 >= t->next_due_ns - 8 * 1000 * 1000;
+	// Before the atlas and context locks: it takes render_mutex.
+	struct svc_share_pointer ptr = {};
+	const bool has_ptr = due && svc_share_tap_pointer(sys, c, &ptr);
+	if (has_ptr && !t->pointer_logged) {
+		t->pointer_logged = true;
+		U_LOG_W("ADR-061 share tap: drawing the workspace pointer over client pid %ld", c->client_pid);
+	}
+
 	std::lock_guard<std::mutex> atlas_lock(c->atlas_submit_mutex);
 	std::lock_guard<std::mutex> ctx_lock(sys->immediate_ctx_mutex);
 
@@ -24731,10 +25021,6 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 	svc_share_tap_harvest(sys, t);
 	t->ns_harvest_total += os_monotonic_get_ns() - th0;
 
-	// Half a commit of slack against a schedule rather than the last submit, so
-	// commit jitter does not cost a frame: a 60 Hz app decimated to 30 keeps every
-	// second frame and the average rate holds.
-	const bool due = t0 >= t->next_due_ns - 8 * 1000 * 1000;
 	auto &sl = t->slot[t->write_idx];
 	ID3D11ShaderResourceView *srv = c->render.atlas_srv.get();
 	if (due && sl.busy) {
@@ -24755,8 +25041,9 @@ svc_share_tap_commit(struct d3d11_service_system *sys,
 		} else if (views == 2) {
 			vr = 1;
 		}
-		svc_share_tap_submit(sys, t, vl, vr, views == 1, cols, rows, cw, ch, ad.Width, ad.Height, (int)ad.Format,
-		                     c->atlas_flip_y, !c->atlas_holds_srgb_bytes, srv, t0, 0.0f);
+		svc_share_tap_submit(sys, t, vl, vr, views == 1, cols, rows, cw, ch, ad.Width, ad.Height,
+		                     (int)ad.Format, c->atlas_flip_y, !c->atlas_holds_srgb_bytes, srv, t0, 0.0f,
+		                     has_ptr ? &ptr : nullptr);
 	}
 
 	const int64_t dt = os_monotonic_get_ns() - t0;
@@ -24823,6 +25110,10 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	struct d3d11_service_system *sys = c->sys;
 
 	std::lock_guard<std::mutex> lock(c->mutex);
+
+	// For the xrWaitFrame promise: which wait this committed frame belongs to.
+	c->pdt.commit_pred_ns.store(c->pdt.pred_now_ns, std::memory_order_relaxed);
+	c->pdt.commit_seq.fetch_add(1, std::memory_order_relaxed);
 
 	// XR_DXR_cursor_depth v5 over IPC (ADR-046 Phase 4). ZERO COST UNLESS
 	// REQUESTED: one bool test for a client that never asked. This commit
@@ -33219,6 +33510,13 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// single-layer Model A passthrough, exactly like the direct path.
 		pipeline_dp_set_encoding(sys->multi_comp, dp, service_single_client_atlas_encoding(c), "weave");
 	}
+	// Timing for a present-owner weave. The service does not present this frame,
+	// so it has no vblank grid to predict from: state the panel period and an
+	// explicit "unknown" horizon on every weave. Before this the DP was told
+	// nothing here, and on the shared panel DP it kept whatever the last
+	// compose or direct weave had left.
+	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, 0);
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
 	// here and the on-change rule still holds.
@@ -38670,7 +38968,9 @@ comp_d3d11_service_share_link_convert(void *import,
 			svc_share_tap_submit(sys, t, 0, frame->mono != 0 ? 0 : 1, frame->mono != 0, 2, 1, cw, ch,
 			                     imp->desc.slot_width, imp->desc.slot_height, (int)imp->desc.format,
 			                     imp->desc.flip_y != 0, imp->desc.encoding_is_linear != 0,
-			                     imp->srv[frame->slot].get(), frame->commit_ns, frame->zero_disparity_shift_frac);
+			                     imp->srv[frame->slot].get(), frame->commit_ns,
+			                     frame->zero_disparity_shift_frac,
+			                     nullptr); // the in-process tap already drew the pointer into this ring
 			imp->n_frames++;
 		}
 	}

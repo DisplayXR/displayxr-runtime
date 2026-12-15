@@ -95,5 +95,60 @@ class InstallerWaits(unittest.TestCase):
         self.assertIn('Delete "$INSTDIR\\install-steps.log"', text.split('Section "Uninstall"', 1)[1])
 
 
+class InstallerLicences(unittest.TestCase):
+    """Third-party licence acceptance (dxr-get.md, "Third-party licence
+    acceptance"): static checks that the acceptance mechanism stays in the
+    installer. dxr-get is the judge (exit 44); these check the installer hands
+    it only what was accepted and reports its refusal."""
+
+    def body(self, fn: str) -> str:
+        text = CATALOG.read_text(encoding="utf-8")
+        return text.split(f"Function {fn}\n", 1)[1].split("FunctionEnd", 1)[0]
+
+    def test_every_install_call_passes_acceptance_and_front_end(self):
+        for fn in ("DxrCatInstallOne", "DxrCatInstallDefault"):
+            calls = [l for l in self.body(fn).splitlines() if "nsExec::" in l and " install " in l]
+            self.assertEqual(len(calls), 1, fn)
+            self.assertIn("--front-end installer$DxrCatAccept", calls[0], fn)
+
+    def test_exit_44_is_reported_as_licence_not_accepted(self):
+        for fn in ("DxrCatInstallOne", "DxrCatInstallDefault"):
+            b = self.body(fn)
+            self.assertIn("$R3 == 44", b, fn)
+            self.assertIn("licence not accepted", b, fn)
+
+    def test_licence_page_boxes_start_unchecked_and_page_is_wired(self):
+        page = self.body("DxrCatLicencePage")
+        self.assertIn("${NSD_CreateCheckbox}", page)
+        self.assertIn("${NSD_Uncheck}", page)
+        self.assertNotIn("${NSD_Check} ", page)
+        # fail closed: the box is disabled unless the verified text is in view
+        self.assertIn("EnableWindow $DxrCatLicChk 0", page)
+        self.assertIn("user32::SendMessageW(p r9, i 0x000C", page)  # WM_SETTEXT of the whole text
+        self.assertIn('StrCpy $DxrCatAccept ""', self.body("DxrCatLicenceChoose"))  # the pages decide
+        text = CATALOG.read_text(encoding="utf-8")
+        leave = text.split("Function DxrCatLicLeave${N}\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn("${BST_CHECKED}", leave)
+        self.assertIn('$1 == "ok"', leave)  # ticked AND the text was shown
+        for n in range(1, 5):
+            self.assertIn(f"Page custom DxrCatLicPre{n} DxrCatLicLeave{n}", text)
+        nsi = NSI.read_text(encoding="utf-8")
+        comp = nsi.index("!insertmacro MUI_PAGE_COMPONENTS")
+        self.assertLess(comp, nsi.index("!insertmacro DXR_CATALOG_LICENCE_PAGE"))
+        self.assertLess(nsi.index("!insertmacro DXR_CATALOG_LICENCE_PAGE"), nsi.index("!insertmacro MUI_PAGE_INSTFILES"))
+
+    def test_licence_text_comes_only_from_dxr_get_terms_and_is_rechecked(self):
+        fetch = self.body("DxrCatLicenceFetch")
+        self.assertIn("catalog-terms.ps1", fetch)
+        self.assertIn("/TIMEOUT=", fetch)
+        terms = (CATALOG.parent / "catalog-terms.ps1").read_text(encoding="utf-8")
+        self.assertIn("terms', $Name, '--json'", terms)
+        self.assertIn("ComputeHash($bytes)", terms)
+        self.assertIn("$j.verified -ne $true", terms)
+
+    def test_silent_switch_is_read(self):
+        self.assertIn('"/ACCEPT_LICENSES="', self.body("DxrCatInit"))
+
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

@@ -200,6 +200,18 @@ void
 conv_host_proxy_config_changed(struct conv_host *h);
 
 /*!
+ * The model store gained a model this provider can use (discovery spec §5.6.3):
+ * a provider may choose its backend and model once, when its host starts, so
+ * restart the host as soon as nothing uses it -- at once when it is idle, else
+ * when the last stream, call or model download ends. Closed for update: no
+ * backoff, no crash accounting, the respawn is owed, and the core re-warms what
+ * was warm. With no host process there is nothing to do: the next start looks
+ * at the store itself. Only this provider's host is touched.
+ */
+void
+conv_host_proxy_restart_when_idle(struct conv_host *h);
+
+/*!
  * The provider's registration now names another binary (discovery spec
  * §3.8.1): every later spawn passes @p provider_binary as the host's binary
  * argument, the describe the proxy holds (the previous binary's) is dropped

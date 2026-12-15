@@ -39,6 +39,7 @@
 #include "conversion/conv_model_store.h"
 #include "target_component_loader.h"
 #include "target_conv_build.h"
+#include "target_conv_status.h"
 #include "util/u_sha256.h"
 
 #include <atomic>
@@ -581,6 +582,48 @@ TEST_CASE("conv_build: each gate fails closed, in order, and writes nothing", "[
 	CHECK(nothing_written());
 }
 
+TEST_CASE("conv_build: the service sees which provider gained a model", "[conv_build]")
+{
+	// What makes the service restart a provider's idle host: a complete variant
+	// that was not in the store at the last look, for that provider only.
+	world w("gain");
+	w.make_pack({{"m-a", "a"}, {"m-b", "b"}});
+	const std::string manifest = w.manifest.string();
+	const char *packs[] = {manifest.c_str()};
+#ifdef _WIN32
+	_putenv_s("DXR_CONV_MODELS_ROOT", w.root.string().c_str());
+#else
+	setenv("DXR_CONV_MODELS_ROOT", w.root.string().c_str(), 1);
+#endif
+	conv_store_host_configure(packs, 1, true, true);
+
+	target_conv_store_installed before, now;
+	target_conv_store_installed_read("test", &before);
+	CHECK(before.count == 0u);
+
+	conv_build_options o = w.options();
+	const char *acc[] = {FAKE_BUILDER_LICENCE};
+	o.accept_licences = acc;
+	o.accept_count = 1;
+	REQUIRE(w.build({"m-a"}, &o)[0].result == CONV_BUILD_BUILT);
+	target_conv_store_installed_read("test", &now);
+	CHECK(now.count == 1u);
+	CHECK(target_conv_store_installed_gained(&before, &now));
+	CHECK_FALSE(target_conv_store_installed_gained(&now, &now));
+	CHECK_FALSE(target_conv_store_installed_gained(&now, &before)); // a removal is not a gain
+
+	target_conv_store_installed other;
+	target_conv_store_installed_read("another-provider", &other);
+	CHECK(other.count == 0u);
+
+	conv_store_host_shutdown();
+#ifdef _WIN32
+	_putenv_s("DXR_CONV_MODELS_ROOT", "");
+#else
+	unsetenv("DXR_CONV_MODELS_ROOT");
+#endif
+}
+
 TEST_CASE("conv_build: a build downloads, runs, ingests by hash and cleans up", "[conv_build]")
 {
 	world w("ok");
@@ -796,6 +839,38 @@ TEST_CASE("conv_build: model_request and the hosts never build", "[conv_build]")
 	CHECK(conv_model_store_fetch_model(w.s, w.pack.get(), &w.pack->models[0], nullptr, true) ==
 	      CONV_STORE_BLOB_LOCAL_BUILD);
 	CHECK_FALSE(fs::exists(w.root / "staging"));
+}
+
+TEST_CASE("conv_build: a licence accepted while the host runs opens the very next request", "[conv_build]")
+{
+	world w("accept-live");
+	w.make_pack(kOne);
+	CHECK_FALSE(conv_model_store_request(w.s, "dxr-test-build/m-a")); // not accepted: refused by policy
+	const std::string bytes = output_bytes("a");
+	const std::string sha = sha_hex(bytes);
+	fs::create_directories(w.root / "blobs");
+	write_file(w.root / "blobs" / sha, bytes);
+	write_file(w.root / "blobs" / (sha + ".ok"), sha + " " + std::to_string(bytes.size()) + "\n");
+	xrt_conv_model_location loc{};
+	loc.struct_size = sizeof(loc);
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_ABSENT); // built, still not accepted
+	CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
+
+	// Accepted by another process: nothing tells the store.
+	w.licences[FAKE_BUILDER_LICENCE] = sha_hex(kLicenceText);
+	SECTION("a request first")
+	{
+		CHECK(conv_model_store_request(w.s, "dxr-test-build/m-a"));
+	}
+	SECTION("a resolve first") {}
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_READY);
+
+	w.licences.clear(); // withdrawn
+	REQUIRE(conv_model_store_resolve(w.s, "dxr-test-build/m-a", &loc));
+	CHECK(loc.state == XRT_CONV_STATE_ABSENT);
+	CHECK(loc.failure_reason == XRT_CONV_FAIL_POLICY);
 }
 
 TEST_CASE("conv_build: the acceptance record and the provenance rule (machine half)", "[conv_build]")

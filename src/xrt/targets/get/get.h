@@ -51,7 +51,19 @@ enum dxr_get_exit
 	DXR_GET_INCOMPATIBLE = 41,     //!< the item's runtime range or class ABI excludes this machine's runtime
 	DXR_GET_NOT_INSTALLED = 42,    //!< uninstall: no install receipt for that id
 	DXR_GET_CANNOT_UNINSTALL = 43, //!< uninstall: no uninstall command recorded, or other items require it
+	//! A prerequisite's licence must be accepted first (`--accept-license <name>=<sha256>`), and was not
+	DXR_GET_NEEDS_ACCEPTANCE = 44,
+	//! Installed, but the evidence of a licence acceptance (AcceptedTerms) could not be fully recorded
+	DXR_GET_TERMS_NOT_RECORDED = 45,
+	//! vendor-setup: the vendor's installer ended and its software is not on this machine (cancelled, or it failed)
+	DXR_GET_STILL_MISSING = 46,
+	//! vendor-setup: the vendor's installer is still open, or another run of it is
+	DXR_GET_STILL_RUNNING = 47,
+	//! vendor-setup: the software is on this machine, but its installer reported a problem
+	DXR_GET_VENDOR_UNSURE = 48,
 	DXR_GET_NEEDS_ADMIN = 50,
+	//! vendor-setup: refused, because this process is elevated and the vendor's installer would inherit it
+	DXR_GET_MUST_NOT_ELEVATE = 51,
 };
 
 /*
@@ -76,6 +88,11 @@ dxr_http_get_mem(const char *url, char **out, size_t *out_len, size_t max_len);
 bool
 dxr_http_get_file(const char *url, const dxr_pchar *path, uint64_t expect_size, bool octet);
 
+#ifdef _WIN32
+//! As @ref dxr_http_get_file, following no redirect at all: the bytes come from the server @p url names, or not.
+bool
+dxr_http_get_file_direct(const char *url, const dxr_pchar *path, uint64_t expect_size);
+#endif
 #ifndef _WIN32
 //! TEST-ROOT-KEY builds only: also read `file:///<path>` URLs (a fixture's local package and its .sig).
 void
@@ -89,6 +106,10 @@ dxr_http_allow_file_urls(bool allow);
 bool
 dxr_sha256_file(const dxr_pchar *path, char out_hex[65]);
 
+//! SHA-256 of @p len bytes at @p data, as 64 lowercase hex digits.
+bool
+dxr_sha256_mem(const void *data, size_t len, char out_hex[65]);
+
 #ifdef _WIN32
 //! true when @p path carries a valid Authenticode signature chaining to a trusted root; its leaf
 //! signer's simple display name (the CN) goes to @p cn.
@@ -99,6 +120,10 @@ dxr_authenticode_signer(const wchar_t *path, char *cn, size_t cn_size);
 bool
 dxr_authenticode_signer_handle(const wchar_t *path, void *file, char *cn, size_t cn_size);
 
+//! As @ref dxr_authenticode_signer_handle, giving the leaf subject's common name AND organization,
+//! each whole. false when either is missing. For a signer who is not one of the catalog's publishers.
+bool
+dxr_authenticode_names_handle(const wchar_t *path, void *file, char *cn, size_t cn_size, char *org, size_t org_size);
 //! SHA-256 of what the open handle @p file (a HANDLE) reads from its start.
 bool
 dxr_sha256_handle(void *file, char out_hex[65]);
@@ -168,6 +193,10 @@ dxr_reg_key_exists(const char *key);
 //! true when a Windows service of that name is installed (running or not).
 bool
 dxr_service_exists(const char *name);
+
+//! true only when Windows answered that there is no such service; false when it could not be asked.
+bool
+dxr_service_absent(const char *name);
 #endif
 
 #ifdef __cplusplus

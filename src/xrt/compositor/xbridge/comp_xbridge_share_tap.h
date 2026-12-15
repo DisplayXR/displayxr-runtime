@@ -122,6 +122,19 @@ struct comp_xbridge_share_tap_frame
 	void *wait_fence;          //!< `ID3D11Fence *` to wait before reading @ref atlas, or NULL
 	uint64_t wait_fence_value; //!< the value @ref wait_fence reaches once the atlas is written
 	void *keyed_mutex;         //!< `IDXGIKeyedMutex *` guarding @ref atlas (key 0), or NULL
+	/*!
+	 * `HWND` the views fill, or NULL. The OS pointer is drawn over the window,
+	 * never into the atlas, so the tap draws it into the shared copy while it
+	 * shows over this window's client area.
+	 */
+	void *hwnd;
+	/*!
+	 * A zones frame's 3D zones as fractions of a tile (comp_layer_accum_zone_tile_rects);
+	 * NULL and 0 when the whole tile is 3D. The rest of a zones tile is clear, so
+	 * the pointer is drawn only inside a zone, clipped to it.
+	 */
+	const struct xrt_normalized_rect *zones;
+	uint32_t zone_count;
 };
 
 /*!

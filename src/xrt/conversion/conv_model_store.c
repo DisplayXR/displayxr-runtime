@@ -939,6 +939,16 @@ conv_pack_parse(const char *json, const char *base_dir, struct conv_pack *out, c
 			struct conv_pack_variant *pv = &pm->variants[pm->variant_count];
 			jstr(v, "id", pv->id, sizeof(pv->id));
 			jstr(v, "backend", pv->backend, sizeof(pv->backend));
+			const cJSON *ep = NULL;
+			cJSON_ArrayForEach(ep, cJSON_GetObjectItemCaseSensitive(v, "ep"))
+			{
+				const size_t used = strlen(pv->ep);
+				if (cJSON_IsString(ep) && ep->valuestring[0] != '\0' &&
+				    used + strlen(ep->valuestring) + 2 <= sizeof(pv->ep)) {
+					(void)snprintf(pv->ep + used, sizeof(pv->ep) - used, "%s%s",
+					               used > 0 ? "," : "", ep->valuestring);
+				}
+			}
 			if (pv->id[0] == '\0') {
 				(void)snprintf(pv->id, sizeof(pv->id), "v%u", pm->variant_count);
 			}
@@ -2484,13 +2494,10 @@ conv_model_store_destroy(struct conv_model_store **ps)
 	free(s);
 }
 
-void
-conv_model_store_set_policy(struct conv_model_store *s, bool allow_downloads, bool allow_research_only)
+//! Replace the policy; true when it changed (ABSENT(policy) marks are then cleared). mtx held.
+static bool
+set_policy_locked(struct conv_model_store *s, bool allow_downloads, bool allow_research_only)
 {
-	if (s == NULL) {
-		return;
-	}
-	os_mutex_lock(&s->mtx);
 	const bool changed = s->cfg.allow_downloads != allow_downloads ||
 	                     s->cfg.allow_research_only != allow_research_only;
 	s->cfg.allow_downloads = allow_downloads;
@@ -2502,6 +2509,43 @@ conv_model_store_set_policy(struct conv_model_store *s, bool allow_downloads, bo
 			}
 		}
 	}
+	return changed;
+}
+
+//! Ask the policy source, if there is one, and apply what it says. mtx held.
+static void
+refresh_policy_locked(struct conv_model_store *s)
+{
+	struct conv_store_policy now = {s->cfg.allow_downloads, s->cfg.allow_research_only};
+	if (s->cfg.policy_read == NULL || !s->cfg.policy_read(s->cfg.policy_user, &now)) {
+		return;
+	}
+	if (set_policy_locked(s, now.allow_downloads, now.allow_research_only)) {
+		U_LOG_W("[conv-store] policy changed: AllowDownloads %d, AllowResearchOnly %d",
+		        (int)now.allow_downloads, (int)now.allow_research_only);
+	}
+}
+
+void
+conv_model_store_set_policy(struct conv_model_store *s, bool allow_downloads, bool allow_research_only)
+{
+	if (s == NULL) {
+		return;
+	}
+	os_mutex_lock(&s->mtx);
+	(void)set_policy_locked(s, allow_downloads, allow_research_only);
+	os_mutex_unlock(&s->mtx);
+}
+
+void
+conv_model_store_set_policy_source(struct conv_model_store *s, conv_store_policy_fn fn, void *user)
+{
+	if (s == NULL) {
+		return;
+	}
+	os_mutex_lock(&s->mtx);
+	s->cfg.policy_read = fn;
+	s->cfg.policy_user = user;
 	os_mutex_unlock(&s->mtx);
 }
 
@@ -2791,6 +2835,53 @@ policy_refuses_locked(struct conv_model_store *s, const struct ref_files *rf)
 	return licence_refuses_locked(s, rf, NULL);
 }
 
+/*!
+ * Drop the ABSENT(policy) marks of @p rf's blobs that no longer hold. A mark
+ * hides what is on disk, and two things end a refusal without a policy change:
+ * the user accepts the licence (the checker reads the record live), or another
+ * process puts the blob into the store while downloads are off. The refusal
+ * itself stays with policy_refuses_locked(). mtx held.
+ */
+static void
+drop_stale_refusals_locked(struct conv_model_store *s, const struct ref_files *rf)
+{
+	bool marked = false;
+	for (uint32_t i = 0; i < rf->count; i++) {
+		const struct blob *b = blob_get_locked(s, rf->files[i]->sha256, rf->files[i]->size, false);
+		marked |= b != NULL && b->st == B_REFUSED;
+	}
+	if (!marked || policy_refuses_locked(s, rf)) {
+		return;
+	}
+	for (uint32_t i = 0; i < rf->count; i++) {
+		struct blob *b = blob_get_locked(s, rf->files[i]->sha256, rf->files[i]->size, false);
+		if (b == NULL || b->st != B_REFUSED) {
+			continue;
+		}
+		b->st = B_IDLE;
+		uint64_t done = 0;
+		if (!s->cfg.allow_downloads && blob_state_locked(s, b, rf->files[i], &done) == XRT_CONV_STATE_ABSENT) {
+			b->st = B_REFUSED; // still missing, still not allowed to be fetched
+		}
+	}
+}
+
+//! Does the answer for @p rf depend on the policy: non-commercial, or refused before? mtx held.
+static bool
+policy_matters_locked(struct conv_model_store *s, const struct ref_files *rf)
+{
+	if (rf->model != NULL && !rf->model->commercial) {
+		return true;
+	}
+	for (uint32_t i = 0; i < rf->count; i++) {
+		const struct blob *b = blob_get_locked(s, rf->files[i]->sha256, rf->files[i]->size, false);
+		if (b != NULL && b->st == B_REFUSED) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool
 conv_model_store_resolve(struct conv_model_store *s, const char *ref, struct xrt_conv_model_location *out)
 {
@@ -2812,6 +2903,10 @@ conv_model_store_resolve(struct conv_model_store *s, const char *ref, struct xrt
 			out->failure_reason = XRT_CONV_FAIL_MODEL;
 		}
 		return false;
+	}
+	if (policy_matters_locked(s, &rf)) {
+		refresh_policy_locked(s);
+		drop_stale_refusals_locked(s, &rf);
 	}
 	// Aggregate over the files: FAILED > ABSENT(policy) > ABSENT > DOWNLOADING > WARMING > INSTALLED > READY.
 	uint32_t worst = XRT_CONV_STATE_READY, fail = 0;
@@ -2910,6 +3005,8 @@ conv_model_store_request(struct conv_model_store *s, const char *ref)
 		U_LOG_W("[conv-store] model_request('%s'): no registered pack has it", ref != NULL ? ref : "");
 		return false;
 	}
+	refresh_policy_locked(s);
+	drop_stale_refusals_locked(s, &rf);
 	const bool research_refused = policy_refuses_locked(s, &rf);
 	bool ok = !research_refused;
 	bool queued = false, build_locally = false;
@@ -3533,6 +3630,8 @@ static struct
 	struct conv_model_store *store;
 	conv_store_licence_fn licence_fn; //!< §5.6.3 hand-out rule (set before / after configure)
 	void *licence_user;
+	conv_store_policy_fn policy_fn; //!< live policy (the satellite host); NULL = told by configure
+	void *policy_user;
 } g_host_store;
 
 #ifdef XRT_OS_WINDOWS
@@ -3615,6 +3714,8 @@ conv_store_host_configure(const char *const *pack_paths,
 		cfg.allow_research_only = allow_research_only;
 		cfg.licence_accepted = g_host_store.licence_fn;
 		cfg.licence_user = g_host_store.licence_user;
+		cfg.policy_read = g_host_store.policy_fn;
+		cfg.policy_user = g_host_store.policy_user;
 		const char *throttle = getenv("DXR_CONV_STORE_THROTTLE_MS");
 		if (throttle != NULL) {
 			cfg.throttle_ms = (uint32_t)strtoul(throttle, NULL, 10);
@@ -3644,6 +3745,20 @@ conv_store_host_set_licence_check(conv_store_licence_fn fn, void *user)
 	g_host_store.licence_user = user;
 	if (g_host_store.store != NULL) {
 		conv_model_store_set_licence_check(g_host_store.store, fn, user);
+	}
+	os_mutex_unlock(&g_host_store.mtx);
+}
+
+void
+conv_store_host_set_policy_source(conv_store_policy_fn fn, void *user)
+{
+	if (!host_lock()) {
+		return;
+	}
+	g_host_store.policy_fn = fn;
+	g_host_store.policy_user = user;
+	if (g_host_store.store != NULL) {
+		conv_model_store_set_policy_source(g_host_store.store, fn, user);
 	}
 	os_mutex_unlock(&g_host_store.mtx);
 }

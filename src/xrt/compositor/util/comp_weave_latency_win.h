@@ -430,6 +430,72 @@ struct weave_latency_log
 	//! d3d11/d3d12 target destroy (the file-scope in-process logs survive a
 	//! session teardown and are reused by the next chain in the process), so
 	//! a refusal never follows a torn-down chain into the next one.
+	/*!
+	 * The scan-out (QPC) of a weave that would start at @p weave_qpc: the same
+	 * grid snap and learned offset as predict_weave_to_scanout_ns(), for a
+	 * start time that is not now, and with no effect on the horizon ledger.
+	 * It is what a frame loop needs to tell an app when the frame it is about
+	 * to render will be shown. 0 = no grid yet, or a start time the grid does
+	 * not cover (before the last vblank seen, or more than a second after).
+	 *
+	 * May be called from a thread other than the one that feeds the log: it
+	 * reads a handful of scalars the feeding thread rewrites once per present,
+	 * each one valid by itself.
+	 */
+	uint64_t
+	scanout_qpc_for_weave_at(uint64_t weave_qpc) const
+	{
+		const uint64_t sync = last_sync_qpc;
+		const uint64_t per = refresh_period_qpc;
+		if (sync == 0 || per == 0 || weave_qpc <= sync) {
+			return 0;
+		}
+		LARGE_INTEGER f;
+		QueryPerformanceFrequency(&f);
+		if (weave_qpc - sync > (uint64_t)f.QuadPart) {
+			return 0;
+		}
+		uint64_t head = headroom_qpc != 0 ? headroom_qpc : headroom_repaint_qpc;
+		const uint64_t head_min = (uint64_t)f.QuadPart / 1000; // 1 ms
+		if (head < head_min) {
+			head = head_min;
+		}
+		if (head > per) {
+			head = per;
+		}
+		const uint64_t ready = weave_qpc + head;
+		uint64_t target = sync + ((ready - sync) / per + 1) * per;
+		const int po = po_applied;
+		if (po_enabled == PO_ON && po > 0) {
+			target += (uint64_t)po * per;
+		}
+		return target;
+	}
+
+	/*!
+	 * Start the offset at a value the chain's owner already knows, instead of
+	 * handing a horizon that is short by it until the first coverage verdict
+	 * (PO_EPOCH_ARMED armed horizons, ~17 s at 60/s). Measured on the service's
+	 * app-window chain at max frame latency 2 (2026-12-11, 40 s cube take):
+	 * the flip came two periods after the weave on 3709 of 3807 presents, the
+	 * horizon handed was one period for the first 17 s (short by 16.7 ms on
+	 * 882 of the first 890 weaves) and exact once the loop had stepped to +1.
+	 *
+	 * Only a start value: it applies while nothing has been learned (no step
+	 * taken, offset still 0), and the loop corrects it in either direction
+	 * under the same coverage rules as any other step. A refusal still
+	 * unlearns to +0.
+	 */
+	void
+	po_seed(int periods)
+	{
+		if (po_changes != 0 || po_applied != 0 || periods <= 0) {
+			return;
+		}
+		po_applied = periods > 4 ? 4 : periods;
+		po_win_n = 0;
+	}
+
 	void
 	po_gate_reset()
 	{
@@ -1207,6 +1273,14 @@ struct late_weave_governor
 	 * dwell doubling (not a ratchet) is what converges a chronic slipper.
 	 */
 	int slip_cap_enabled = -1;      // DXR_LATE_WEAVE_SLIP_CAP, default 1
+	//! DXR_LATE_WEAVE_SLIP_ESCALATION, default 1; 0 = jitter slips buy no queue
+	//! level. Measured on the Leia panel (mirror takes, 2026-12-11): a few slow
+	//! frames at the start of a take put the chain at depth 2 for 60 s; the lens was
+	//! unharmed (the horizon followed) but every xrLocateViews then asked the eye
+	//! predictor for 48 ms ahead and not 32. Off costs frame rate in an app that
+	//! truly misses frames, so it stays opt-in until that was judged by eye. The
+	//! starvation path (an app whose frame cost needs the depth) is the same in both.
+	int slip_escalation = -1;
 	int clean_windows = 0;          // consecutive slip windows below the threshold
 	uint32_t depth_changes = 0;
 	uint32_t depth_changes_suppressed = 0;
@@ -1239,6 +1313,8 @@ struct late_weave_governor
 			auto_backoff = (a != nullptr && a[0] == '0') ? 0 : 1;
 			const char *sc = getenv("DXR_LATE_WEAVE_SLIP_CAP");
 			slip_cap_enabled = (sc != nullptr && sc[0] == '0') ? 0 : 1;
+			const char *se = getenv("DXR_LATE_WEAVE_SLIP_ESCALATION");
+			slip_escalation = (se != nullptr && se[0] == '0') ? 0 : 1;
 			effective = base;
 		}
 		return base;
@@ -1546,7 +1622,7 @@ struct late_weave_governor
 				// #2402: the start-up window is judged as neither — not an
 				// escalation, not a clean window for the return probe.
 				const bool judged = !slip_warmup;
-				const bool slipping = judged && slip_count >= 10; // ~8%
+				const bool slipping = judged && slip_escalation == 1 && slip_count >= 10; // ~8%
 				slip_warmup = false;
 				slip_marks = 0;
 				slip_count = 0;

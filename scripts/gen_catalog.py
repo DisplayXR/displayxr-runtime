@@ -53,6 +53,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tempfile
 import urllib.error
 import urllib.request
@@ -130,7 +131,9 @@ COMPONENTS = [
 #   floor          where the component declares its minimum runtime, read at the
 #                  released tag: {"file", "cmake_set": <variable>},
 #                  {"file", "nsis_define": <name>} = its installer's own
-#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION), or
+#                  `!define <name> "X.Y.Z"` (the demos' MIN_RUNTIME_VERSION),
+#                  {"file", "json_key": <name>} = a top-level string of a JSON
+#                  file (DXR Play's kit.json), or
 #                  {"consumer_floor": <repo>} = that repo's `declared_floor` in
 #                  downstream-pins.json (the literal the drift audit checks)
 #   floor_required the component's own installer refuses an older runtime, so
@@ -290,12 +293,22 @@ V2_ONLY_COMPONENTS = [
         "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
         "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
     },
+    {
+        # DXR Play: shows the games on a PC in 3D. An app like the demos, but not
+        # one of them: its installer writes HKLM\Software\DisplayXR\Play "Version"
+        # (64-bit registry view, the one dxr-get reads). First release v0.1.3.
+        # `repo` and `asset` are also in components.sh and setup-displayxr.bat; a
+        # test keeps them equal.
+        "name": "play",
+        "pin": "play",
+        "repo": "displayxr-play",
+        "asset": "DXRPlaySetup-{v}.exe",
+        # /S only: without its /RUNTIME switch a silent install never installs a runtime.
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Play\\Version",
+        "floor": {"file": "win/kit.json", "json_key": "min_runtime"},
+    },
 ]
-
-# Leia's official LeiaSR runtime downloads: a manifest (schema 1) naming one file per
-# platform. Anyone-with-the-link, no sign-in; no token is ever sent to it.
-LEIASR_MANIFEST_URL = ("https://leiainc.sharepoint.com/sites/Demo_Windows/_layouts/15/download.aspx"
-                       "?share=IQAGNOdyemUjR7Hf5NmaQFPcAeF1JGxRnG16YT7yojJdI5I")
 
 # Fixed P2 detector (contract §6): the SR platform reports a connected SR device.
 SR_REGISTRY_DETECT = {
@@ -1017,6 +1030,22 @@ def nsis_define_value(repo, spec, tag):
     return SEMVER_RE.match(m.group(1)).group(1)
 
 
+def json_key_value(repo, spec, tag):
+    """The X.Y.Z a JSON file gives a top-level key at a tag, or None."""
+    text = repo_file(repo, spec["file"], tag)
+    if text is None:
+        return None
+    try:
+        value = json.loads(text).get(spec["json_key"])
+    except (ValueError, AttributeError):
+        value = None
+    m = SEMVER_RE.match(value) if isinstance(value, str) else None
+    if not m:
+        warn(f"{repo}@{tag}: no usable {spec['json_key']} in {spec['file']}; omitted, not guessed")
+        return None
+    return m.group(1)
+
+
 def pin_version(comp, pin):
     """X.Y.Z of a versions.json pin, or None when the pin is not the component's
     tag shape (<tag_prefix>vX.Y.Z; the prefix is empty for every other component)."""
@@ -1101,6 +1130,8 @@ def build_extra_components(versions, verifier, download_dir):
                 floor = declared_floor(comp["floor"]["consumer_floor"], tag)
             elif "nsis_define" in comp["floor"]:
                 floor = nsis_define_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
+            elif "json_key" in comp["floor"]:
+                floor = json_key_value(comp.get("source_repo", comp["repo"]), comp["floor"], tag)
             else:
                 floor = cmake_set_value(comp["repo"], comp["floor"], tag)
             if floor:
@@ -1313,7 +1344,7 @@ V2_ITEMS = {
         # `replace` below, which is SWITCHED OFF. Upgrading an older runtime in place
         # (David, 2026-12-03) is allowed once Leia's installer keeps a display maker's
         # install-time settings across its uninstall-before-install (Leia ST-6025: the
-        # SpatialLabs variant, skin, notifications, server address). Until the manifest
+        # SpatialLabs variant, skin, notifications, server address). Until the source
         # offers that build, present copies are left alone. To switch it on, set
         # `replace_from_asset` to the first such version: the rule is then emitted only
         # while the listed asset is that build or newer.
@@ -1323,21 +1354,27 @@ V2_ITEMS = {
                 "kind": "external",
                 "name": "LeiaSR Runtime",
                 "min_version": "1.34.8",
-                # Source (David, 2026-12-03): Leia's official download folder, whose
-                # manifest names one fixed-name file per platform, overwritten in place on
-                # every official release (`manifest_url`), plus the runtime's EULA
-                # (top-level `eula.url`, which becomes `terms_url`). It stands in for the GitHub
-                # releases of LeiaInc/LeiaSR-Runtime until those are public. The file is
-                # still downloaded, size- and sha256-checked against the manifest and
-                # Authenticode-checked here; dxr-get re-checks all of it on the machine.
-                "asset_source": {"manifest_url": LEIASR_MANIFEST_URL,
-                                 "manifest_platform": "windows-x64",
-                                 "file_re": r"LeiaSR-Runtime-[0-9][^/]*-win64\.exe",
+                # Source: the public GitHub releases of LeiaInc/LeiaSR-Runtime. Leia never
+                # replaces a release's assets in place (a fix ships as a new tag), so the
+                # size and sha256 pinned here stay valid for that tag. The release is chosen
+                # by the rules in pick_release(): a published (never draft) `v` tag, never
+                # `/releases/latest` (the repository's probe-vX.Y.Z line can hold it), the
+                # highest version, a final over any prerelease, and only a release that also
+                # publishes the licence. The installer is downloaded, size- and sha256-checked
+                # against the release and Authenticode-checked here; dxr-get re-checks all of
+                # it on the machine.
+                "asset_source": {"org": "LeiaInc", "repo": "LeiaSR-Runtime",
+                                 "select": "highest_version",
+                                 "tag_re": r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$",
+                                 "asset_re": r"^LeiaSR-Runtime-.*-win64\.exe$",
                                  # /SOURCE=displayxr tags installs DisplayXR triggers
                                  # (InstallSource under ...\LeiaSR\Install). A silent
                                  # install keeps a newer runtime: it never downgrades.
                                  "args": ["/S", "/SOURCE=displayxr"],
-                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"},
+                                 "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+                                 # Its licence, on the same release (byte-identical to the text
+                                 # previously published in Leia's download folder).
+                                 "terms_re": r"^LeiaSR-Runtime-EULA\.txt$"},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install",
                      "value": "InstalledVersion", "min": "1.34.8",
@@ -1493,6 +1530,26 @@ V2_ITEMS = {
                      "path": "C:\\Program Files\\Ultraleap\\LeapSDK\\lib\\x64\\LeapC.dll"},
                 ],
                 "info_url": "https://www.ultraleap.com/downloads/",
+                # Ultraleap's own installer, from Ultraleap's own address: their licence
+                # lets others pass the software on only with the camera, so DisplayXR
+                # neither hosts nor bundles it. A front end offers it (`dxr-get
+                # vendor-setup`), its window is shown, and the user accepts Ultraleap's
+                # licence there. Not an `asset`: nothing installs it silently, and a client
+                # that does not know the key shows `info_url` as before. The signer and the
+                # address are compiled into dxr-get (get_vendor_setup.c); this only says
+                # which version. To move it: download the new file, check that it is signed
+                # "Ultraleap Limited", and change all four values.
+                "vendor_setup": {
+                    "id": "ultraleap-tracking",
+                    "after": "Connect the camera once while this PC is online.",
+                    "windows-x64": {
+                        "version": "6.2.0",
+                        "url": "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/"
+                               "tracking-software/6.2.0/tracking-software-windows-6.2.0.exe",
+                        "size": 629594088,
+                        "sha256": "e219438dc5031af3dc75e115f277c4e6e33475bad21fee1e90a278e77f5fadf1",
+                    },
+                },
             },
         ],
     },
@@ -1555,6 +1612,17 @@ V2_ITEMS.update({
                                  "DisplayXREarthView"),
 })
 
+# DXR Play: an app like the demos, not `recommended`. No `uninstall` rule yet, on
+# purpose: its uninstaller's silent mode is not ready to be run unattended, so
+# dxr-get does not offer it (`uninstall` answers 43) and the user removes the app
+# from Windows' installed apps. Add the rule once a release has that fixed.
+V2_ITEMS["play"] = {
+    "id": "dxr-play",
+    "class": "app",
+    "name": "DXR Play",
+    "summary": "Shows the games on this PC in 3D on a DisplayXR display.",
+}
+
 V2_CLASSES = ("runtime", "display_processor", "input_provider", "conversion_provider",
               "tracking_provider", "workspace_controller", "companion", "model_builder", "app", "sdk")
 # Classes that register under an id (the runtime loads or spawns them, or, for a
@@ -1571,69 +1639,133 @@ V2_VERSION_REQ_RE = re.compile(r"^>=\d+\.\d+\.\d+$")
 V2_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
-def fetch_json_url(url):
-    """A JSON document from a non-GitHub URL: no GitHub token, no API headers."""
-    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())
+# A licence text that cannot be DOWNLOADED (a network error, not a mismatch) is retried
+# after these pauses, in seconds. Tests set it to zeros.
+TERMS_RETRY_BACKOFF_S = (5, 20, 60)
+# The licences of the PREVIOUSLY published schema-2 catalog, by prerequisite name:
+# {name: {terms_url, terms_sha256, terms_size}}. Set by `generate --previous-v2`.
+PREVIOUS_TERMS = {}
+# Prerequisites whose licence could not be fetched on this run and were not carried
+# forward: listed declared only, and reported by `pending` so the run is repeated.
+TERMS_PENDING = set()
 
 
-def resolve_manifest_asset(name, src, verifier, download_dir):
-    """An external prerequisite published through a vendor download manifest
-    ({schema: 1, platforms: {<key>: {source_name, version, build, sha256, size, url}}}):
-    the windows block, or None (declared and detected only) when anything does not check
-    out. The manifest's file is overwritten in place on each release, so a size/sha
-    mismatch during a publish is retried once."""
-    try:
-        man = fetch_json_url(src["manifest_url"])
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        warn(f"{name}: download manifest unreadable ({e}); declared only")
-        return None
-    ent = (man.get("platforms") or {}).get(src["manifest_platform"]) if man.get("schema") == 1 else None
-    if not isinstance(ent, dict):
-        warn(f"{name}: manifest has no schema-1 {src['manifest_platform']} entry; declared only")
-        return None
-    fname, url, ver = ent.get("source_name", ""), ent.get("url", ""), ent.get("version", "")
-    want_size, want_sha = ent.get("size"), str(ent.get("sha256", "")).lower()
-    if not (re.fullmatch(src["file_re"], fname) and str(url).startswith("https://")
-            and V2_VERSION_RE.match(ver) and isinstance(want_size, int)
-            and re.fullmatch(r"[0-9a-f]{64}", want_sha)):
-        warn(f"{name}: manifest entry {fname!r} is incomplete or not the expected file; declared only")
-        return None
-    dest = os.path.join(download_dir, fname)
-    size = sha = None
-    for attempt in (1, 2):
-        try:
-            if attempt == 1 and os.path.exists(dest) and os.path.getsize(dest) == want_size:
-                size, sha = hash_file(dest)
-            else:
-                info(f"{name}: downloading {fname}")
-                size, sha = download(url, dest)
-        except (urllib.error.URLError, OSError) as e:
-            warn(f"{name}: download of {fname} failed ({e})")
-            size = sha = None
-        if size == want_size and sha == want_sha:
-            break
-    if size != want_size or sha != want_sha:
-        warn(f"{name}: {fname} does not match the manifest's size/sha256; declared only")
-        return None
-    signer = verifier(dest)
-    if signer not in SIGNERS_WINDOWS:
-        warn(f"{name}: {fname} signer {signer!r} not in {SIGNERS_WINDOWS}; declared only")
-        return None
-    info(f"{name}: {fname} {size} bytes sha256={sha} signer={signer!r}")
-    out = {"version": ver, "file": fname, "size": size, "sha256": sha, "signer": signer,
-           "urls": [url], "args": list(src["args"]), "registry_version": src["registry_version"]}
-    # The vendor's licence for the build, published in the same folder and named by the
-    # manifest's top-level `eula` block. Its link is stable (overwritten in place when the
-    # wording changes). Anything but an https link is left out, never guessed.
-    eula = man.get("eula")
-    terms = eula.get("url") if isinstance(eula, dict) else None
-    if isinstance(terms, str) and terms.startswith("https://"):
-        out["terms_url"] = terms
-    else:
-        warn(f"{name}: manifest names no https licence (`eula.url`); listed with no terms_url")
+def previous_terms_v2(catalog2):
+    """{external name: {terms_url, terms_sha256, terms_size}} of a schema-2 catalog."""
+    out = {}
+    for item in (catalog2 or {}).get("items", []):
+        for r in item.get("requires", []):
+            if (r.get("kind") == "external" and isinstance(r.get("terms_url"), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", str(r.get("terms_sha256", "")))):
+                out.setdefault(r["name"], {"terms_url": r["terms_url"], "terms_sha256": r["terms_sha256"],
+                                           "terms_size": r.get("terms_size")})
     return out
+
+
+def fetch_terms(name, url, want_sha, want_size, download_dir, tag):
+    """Download a licence text and hash it here, at generation. Every client checks the text
+    it shows against `terms_sha256` and refuses on a mismatch (dxr-get exit 21), so a stale or
+    wrong hash published in the catalog would make the prerequisite uninstallable everywhere:
+    it is caught here instead. @p want_sha / @p want_size are the publisher's claims (None =
+    no claim). Returns {terms_url, terms_sha256, terms_size}, or None (logged).
+
+    Only a REAL mismatch (size or hash) refuses the licence. A download that fails on the
+    network is retried (TERMS_RETRY_BACKOFF_S); if it still fails, the licence is PENDING:
+    the previously published one is kept when it is at the same URL and the publisher's hash
+    and size are unchanged (the text the clients will fetch is the one already published),
+    otherwise the prerequisite is declared only for this run and `pending` reports it. One
+    network error never delists a prerequisite that was listed."""
+    dest = os.path.join(download_dir, f"terms-{tag}")
+    err = None
+    for attempt in range(len(TERMS_RETRY_BACKOFF_S) + 1):
+        if attempt:
+            time.sleep(TERMS_RETRY_BACKOFF_S[attempt - 1])
+        try:
+            got_size, got_sha = download(url, dest)
+            err = None
+            break
+        except (urllib.error.URLError, OSError) as e:
+            err = e
+            warn(f"{name}: licence {url} could not be downloaded ({e}); attempt {attempt + 1}")
+    if err is not None:
+        prev = PREVIOUS_TERMS.get(name)
+        if (prev and prev.get("terms_url") == url and want_sha is not None and prev.get("terms_sha256") == want_sha
+                and (want_size is None or prev.get("terms_size") == want_size)):
+            warn(f"{name}: licence pending (network); the publisher's hash and size are unchanged, "
+                 f"so the previously published licence {want_sha} is kept")
+            return dict(prev)
+        warn(f"{name}: licence pending (network) and nothing unchanged to keep; declared only on this run")
+        TERMS_PENDING.add(name)
+        return None
+    if got_size <= 0:
+        warn(f"{name}: licence {url} is empty")
+        return None
+    if want_size is not None and got_size != want_size:
+        warn(f"{name}: licence {url} is {got_size} bytes, its publisher says {want_size}")
+        return None
+    if want_sha is not None and got_sha != want_sha:
+        warn(f"{name}: licence {url} hashes to {got_sha}, its publisher says {want_sha}")
+        return None
+    return {"terms_url": url, "terms_sha256": got_sha, "terms_size": got_size}
+
+
+def terms_from_release_asset(name, asset, download_dir):
+    """A licence published as a release asset -> {terms_url, terms_sha256, terms_size}. The
+    text is always downloaded and hashed here; when GitHub gives the asset a digest, the two
+    must agree. None when it cannot be established."""
+    url = str(asset.get("browser_download_url", ""))
+    if not url.startswith("https://"):
+        return None
+    digest = str(asset.get("digest") or "")
+    want_sha = digest[7:] if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]) else None
+    size = asset.get("size")
+    want_size = size if isinstance(size, int) and not isinstance(size, bool) else None
+    tag = f"{asset.get('id', 'x')}-{os.path.basename(str(asset.get('name', 'EULA')))}"
+    return fetch_terms(name, url, want_sha, want_size, download_dir, tag)
+
+
+def release_version_key(tag):
+    """Semver order of a `vX.Y.Z[-pre]` tag, or None when it is not one: a prerelease sorts
+    below the final of the same X.Y.Z (v1.39.1-rc2-QA < v1.39.1), and prereleases of one
+    X.Y.Z compare by their runs of letters and digits, numbers numerically (rc2 < rc10)."""
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", tag or "")
+    if not m:
+        return None
+    core = tuple(int(x) for x in m.group(1, 2, 3))
+    if m.group(4) is None:
+        return core + (1, ())
+    ids = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.findall(r"\d+|[A-Za-z]+", m.group(4)))
+    return core + (0, ids)
+
+
+def pick_release(rels, src):
+    """The release a `select: highest_version` source lists, from a GitHub release listing,
+    or None. Eligible: published (not a draft), tag matching `tag_re` (never a probe- tag),
+    carrying an asset matching `asset_re` AND a licence matching `terms_re` (a release
+    without its licence is skipped, never listed). Among those, the highest final release;
+    a prerelease only when no eligible final exists. Final = bare vX.Y.Z tag AND GitHub's
+    `prerelease` flag false. Highest by version, never by date."""
+    tag_rx, asset_rx = re.compile(src["tag_re"]), re.compile(src["asset_re"])
+    terms_rx = re.compile(src["terms_re"]) if src.get("terms_re") else None
+    best = {True: None, False: None}  # final?: (key, rel)
+    for rel in rels or []:
+        tag = str(rel.get("tag_name") or "")
+        if rel.get("draft") or tag.startswith("probe-") or not tag_rx.fullmatch(tag):
+            continue
+        key = release_version_key(tag)
+        names = [str(a.get("name", "")) for a in rel.get("assets", [])]
+        if key is None or not any(asset_rx.fullmatch(n) for n in names):
+            continue
+        if terms_rx is None or not any(terms_rx.fullmatch(n) for n in names):
+            continue
+        # Final only when BOTH say so: a bare tag AND GitHub's prerelease flag false. A
+        # suffixed tag (-rc2-QA) is a prerelease whatever the flag; a bare tag still flagged
+        # prerelease is one too (a missing flag counts as prerelease).
+        final = key[3] == 1 and rel.get("prerelease") is False
+        if best[final] is None or key > best[final][0]:
+            best[final] = (key, rel)
+    pick = best[True] or best[False]
+    return pick[1] if pick else None
 
 
 def resolve_external_assets(verifier, download_dir):
@@ -1653,14 +1785,13 @@ def resolve_external_assets(verifier, download_dir):
             if src.get("enabled") is False:
                 info(f"{ext['name']}: download source switched off; declared and detected only")
                 continue
-            if src.get("manifest_url"):
-                win = resolve_manifest_asset(ext["name"], src, verifier, download_dir)
-                if win:
-                    out[ext["name"]] = win
-                continue
             name, where = ext["name"], f"{src['org']}/{src['repo']}"
             try:
-                if src.get("prerelease_ok"):
+                if src.get("select") == "highest_version":
+                    rel = pick_release(api_json(f"/repos/{where}/releases?per_page=100"), src)
+                    if rel is None:
+                        raise ValueError("no eligible published release")
+                elif src.get("prerelease_ok"):
                     # `/releases/latest` skips pre-releases. A source that publishes only
                     # pre-releases takes its newest published one; a draft never (a token
                     # with access to the repository would see drafts too).
@@ -1705,14 +1836,25 @@ def resolve_external_assets(verifier, download_dir):
                 continue
             info(f"{name}: {asset['name']} {size} bytes sha256={sha} signer={signer!r}")
             terms = None
+            if not src.get("terms_re"):
+                # Every installable prerequisite names its licence: it is installed silently,
+                # so a DisplayXR front end is where it is accepted (dxr-get.md).
+                warn(f"{name}: source names no licence (`terms_re`); declared only "
+                     "(never installed without its licence)")
+                continue
             if src.get("terms_re"):
+                # Its licence, on the same release. A source that names one and does not
+                # publish it (or whose text cannot be hashed) is not listed: a prerequisite
+                # that names a licence is never installed without that text being accepted.
                 trx = re.compile(src["terms_re"])
-                terms = next((a["browser_download_url"] for a in rel.get("assets", [])
-                              if trx.fullmatch(a.get("name", ""))
-                              and str(a.get("browser_download_url", "")).startswith("https://")), None)
+                tasset = next((a for a in rel.get("assets", [])
+                               if trx.fullmatch(a.get("name", ""))
+                               and str(a.get("browser_download_url", "")).startswith("https://")), None)
+                terms = terms_from_release_asset(name, tasset, download_dir) if tasset else None
                 if terms is None:
-                    warn(f"{name}: {where}@{rel.get('tag_name')} has no licence matching {src['terms_re']}; "
-                         "listed with no terms_url")
+                    warn(f"{name}: {where}@{rel.get('tag_name')} has no licence matching {src['terms_re']} "
+                         "with a known sha256; declared only (never installed without its licence)")
+                    continue
             out[name] = {
                 "version": version,
                 "file": asset["name"],
@@ -1725,7 +1867,7 @@ def resolve_external_assets(verifier, download_dir):
                 "registry_version": src["registry_version"],
             }
             if terms:
-                out[name]["terms_url"] = terms
+                out[name].update(terms)
     return out
 
 
@@ -2021,10 +2163,18 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
             ext.pop("asset_source", None)  # generator-only
             gate = ext.pop("replace_from_asset", "always")  # generator-only, see LeiaSR below
             win = (external_assets or {}).get(ext["name"])
+            if win and not win.get("terms_url"):
+                # Never listed installable without its licence (validate_v2 refuses it too).
+                warn(f"{ext.get('name')}: resolved with no licence; declared only")
+                win = None
             if win:
                 ext["asset"] = {V2_PLATFORM_WINDOWS: v2_asset(win)}
                 if win.get("terms_url"):
-                    ext["terms_url"] = win["terms_url"]  # the licence of that build
+                    # The licence of that build, and the hash of its text: what a user
+                    # accepts, and what dxr-get checks the text against before it installs.
+                    for key in ("terms_url", "terms_sha256", "terms_size"):
+                        if key in win:
+                            ext[key] = win[key]
                 if "replace" in ext and not replace_enabled(gate, win["version"]):
                     ext.pop("replace")  # switched off, or the asset predates the build it waits for
                 for group in (ext.get("replace") or {}).get("when", []):
@@ -2263,6 +2413,48 @@ def _linux_asset_problems(where, asset, item_class=None):
     return out
 
 
+# What dxr-get's compiled table allows (src/xrt/targets/get/get_vendor_setup.c k_rules): id ->
+# (item id, prerequisite name, URL of version {v}). Repeated here so that an entry no client
+# would run is refused before it is published; a test keeps the two equal.
+VENDOR_SETUP_RULES = {
+    "ultraleap-tracking": (
+        "ultraleap", "Ultraleap tracking software",
+        "https://s3.eu-west-1.amazonaws.com/downloads.ultraleap.com/software/tracking-software/"
+        "{v}/tracking-software-windows-{v}.exe"),
+}
+
+
+def _vendor_setup_problems(where, item_id, req):
+    """An external requirement's `vendor_setup` (component-catalog.md, "A vendor's own installer")."""
+    vs = req.get("vendor_setup")
+    if vs is None:
+        return []
+    if not isinstance(vs, dict) or vs.get("id") not in VENDOR_SETUP_RULES:
+        return [f"{where}: vendor_setup names no installer dxr-get knows"]
+    item, name, url = VENDOR_SETUP_RULES[vs["id"]]
+    out = []
+    if item_id != item or req.get("name") != name:
+        out.append(f"{where}: vendor_setup {vs['id']!r} belongs to {item!r} / {name!r}")
+    if "asset" in req:
+        out.append(f"{where}: vendor_setup next to an asset (one installer, silent or visible, not both)")
+    if set(vs) - {"id", "after", V2_PLATFORM_WINDOWS}:
+        out.append(f"{where}: vendor_setup has unknown keys {sorted(set(vs) - {'id', 'after', V2_PLATFORM_WINDOWS})}")
+    after = vs.get("after", "")
+    if not isinstance(after, str) or len(after.encode()) > 399 or any(ord(c) < 32 for c in after):
+        out.append(f"{where}: vendor_setup.after must be one line of at most 399 bytes")
+    win = vs.get(V2_PLATFORM_WINDOWS)
+    win = win if isinstance(win, dict) else {}
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", str(win.get("version", ""))):
+        out.append(f"{where}: vendor_setup version {win.get('version')!r}")
+    elif win.get("url") != url.format(v=win["version"]):
+        out.append(f"{where}: vendor_setup url is not the address dxr-get downloads version {win['version']} from")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(win.get("sha256", ""))):
+        out.append(f"{where}: vendor_setup sha256 is not 64 lowercase hex")
+    if not isinstance(win.get("size"), int) or isinstance(win.get("size"), bool) or win["size"] <= 0:
+        out.append(f"{where}: vendor_setup size is not a positive integer")
+    return out
+
+
 def validate_v2(cat, forbidden_sha256=None):
     """Structural problems of a schema-2 catalog, as strings. Empty list = valid.
 
@@ -2330,6 +2522,22 @@ def validate_v2(cat, forbidden_sha256=None):
                 for key in ("info_url", "terms_url"):
                     if key in req and not str(req[key]).startswith("https://"):
                         problems.append(f"{where} requires {req.get('name')!r}: {key} must be an https URL")
+                if "terms_url" in req:
+                    # The text a user accepts is named by its hash: no hash, nothing to accept.
+                    if not re.fullmatch(r"[0-9a-f]{64}", str(req.get("terms_sha256", ""))):
+                        problems.append(f"{where} requires {req.get('name')!r}: terms_url without terms_sha256 "
+                                        "(64 lowercase hex of the licence text)")
+                    tsz = req.get("terms_size")
+                    if tsz is not None and (not isinstance(tsz, int) or isinstance(tsz, bool) or tsz <= 0):
+                        problems.append(f"{where} requires {req.get('name')!r}: terms_size is not a positive integer")
+                elif "terms_sha256" in req or "terms_size" in req:
+                    problems.append(f"{where} requires {req.get('name')!r}: terms_sha256/terms_size without terms_url")
+                problems += _vendor_setup_problems(f"{where} requires {req.get('name')!r}", iid, req)
+                if req.get("asset") and "terms_url" not in req:
+                    # Installed silently by its own installer: a DisplayXR front end is where its
+                    # licence is accepted, so an installable prerequisite must name one.
+                    problems.append(f"{where} requires {req.get('name')!r}: an installable prerequisite "
+                                    "(with an asset) needs terms_url and terms_sha256")
                 for platform, ext in (req.get("asset") or {}).items():
                     sha = str((ext or {}).get("sha256", "")).lower()
                     if sha in forbidden:
@@ -2426,6 +2634,9 @@ def cmd_generate(args):
     download_dir = args.download_dir or tempfile.mkdtemp(prefix="dxr-catalog-")
     os.makedirs(download_dir, exist_ok=True)
     previous = load_previous(args.previous) if args.previous else None
+    if getattr(args, "previous_v2", None):
+        PREVIOUS_TERMS.clear()
+        PREVIOUS_TERMS.update(previous_terms_v2(load_previous(args.previous_v2)))
     catalog = build_catalog(versions, VERIFIERS[args.verifier], download_dir, previous)
     data = canonical_bytes(catalog)
 
@@ -2561,6 +2772,22 @@ def pending_components(catalog):
             if comp.get("windows", {}).get("version") != comp.get("recommended")]
 
 
+def pending_externals_v2(catalog2):
+    """Items whose external prerequisite has a download source configured (V2_ITEMS) but
+    is listed declared only: its installer or its licence could not be established on that
+    run (a network error, a release not published yet). Re-checked like a pending pin, so a
+    transient failure does not keep it unlisted until the next scheduled publish."""
+    sourced = {e["name"] for meta in V2_ITEMS.values() for e in meta.get("external", [])
+               if e.get("asset_source") and e["asset_source"].get("enabled") is not False}
+    out = []
+    for item in catalog2.get("items", []):
+        for r in item.get("requires", []):
+            if r.get("kind") == "external" and r.get("name") in sourced and not r.get("asset"):
+                out.append(item["id"])
+                break
+    return out
+
+
 def pending_items_v2(catalog2):
     """Schema-2 items whose Windows asset is missing or older than the item's
     version. The schema-2-only components (the demo apps, the conversion and
@@ -2583,7 +2810,8 @@ def cmd_pending(args):
     names = pending_components(cat)
     if getattr(args, "v2", None):
         with open(args.v2, encoding="utf-8") as f:
-            names += [i for i in pending_items_v2(json.load(f)) if i not in names]
+            cat2 = json.load(f)
+        names += [i for i in pending_items_v2(cat2) + pending_externals_v2(cat2) if i not in names]
     for name in names:
         print(name)
     return 0
@@ -2620,6 +2848,9 @@ def main():
     g.add_argument("--previous", metavar="URL|FILE",
                    help=f"published catalog (e.g. {CATALOG_URL}); a component whose new pin is not "
                         "listable keeps that catalog's signed windows block")
+    g.add_argument("--previous-v2", metavar="URL|FILE",
+                   help="published schema-2 catalog: a prerequisite whose licence cannot be downloaded on "
+                        "this run keeps its published licence when the publisher's hash and size are unchanged")
     g.add_argument("--verifier", choices=sorted(VERIFIERS), default="powershell",
                    help="Authenticode check (default powershell; 'none' lists no windows blocks)")
     g.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",

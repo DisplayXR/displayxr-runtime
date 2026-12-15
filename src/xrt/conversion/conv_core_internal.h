@@ -90,6 +90,9 @@ struct conv_stream
 	struct conv_binding bind;
 	struct conv_binding rebind;
 	bool rebind_pending;
+	//! do_rebind is running (it drops streams_mtx for the provider work):
+	//! begin_submit waits (bounded) for it before starting a write (#2980).
+	bool rebinding;
 	bool unsatisfied;
 
 	struct u_lift_mailbox mb;
@@ -100,7 +103,21 @@ struct conv_stream
 	/* Provider side (dispatcher thread only). */
 	uint64_t pstream;
 	bool pstream_created;
-	bool pstream_failed;
+	/*!
+	 * The provider refused stream_create (conv_stream.c "Refused creates").
+	 * Never final: the frame stays pending and the create is retried on a
+	 * backoff, then on the next change of the provider or resumed submission.
+	 */
+	struct
+	{
+		uint32_t count;       //!< refusals since the last accepted create; 0 = none standing
+		uint32_t attempts;    //!< refusals in the current backoff series
+		uint64_t last_ns;     //!< when the last one was
+		uint64_t due_ns;      //!< next attempt
+		uint32_t change_seen; //!< conv_host_slot::change_count the last attempt ran under
+		bool slowest_logged;
+	} refused;
+	uint64_t last_commit_ns; //!< the producer's last committed frame
 	struct conv_host *pstream_host;
 	uint32_t pstream_epoch; //!< host epoch the provider stream lives in
 
@@ -230,8 +247,13 @@ struct conv_host_slot
 	bool rewarm;
 	//! Satellite: a non-crash exit (idle, update) evicted READY rows; RESTORED re-warms them.
 	bool rewarm_evicted;
+	//! Satellite: closed for update (exit 20); RESTORED retries the provider's ABSENT rows.
+	bool updated;
 	uint32_t restarts; //!< LOST events seen (diagnostics)
 	uint64_t generation_seen;
+	//! Bumped on every describe and row state change of this provider: a
+	//! refused stream_create is worth asking again.
+	uint32_t change_count;
 };
 
 //! Host lifecycle events, queued by the listener and applied by the control thread.
@@ -289,6 +311,8 @@ struct conv_core
 
 	/* streams_mtx: the stream table (held between commands only). */
 	struct os_mutex streams_mtx;
+	//! Broadcast (streams_mtx) when a rebind ends: begin_submit waits on it.
+	struct os_cond rebind_cond;
 	struct conv_stream *streams;
 	uint64_t next_stream_id;
 

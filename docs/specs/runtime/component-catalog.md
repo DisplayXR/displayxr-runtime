@@ -321,10 +321,28 @@ not checked and the client says so.
 | `item` | another catalog item, optional `>=X.Y.Z` | installs it first |
 | `external` | something DisplayXR does not ship: a vendor service, a vendor model runtime | **detects** it with the `detect` rules and reports met / unmet before install, with `info_url`. Whether it also installs it depends on the form, below |
 
-An `external` entry has two supported forms:
+An `external` entry has three supported forms:
 
 - **Declared and detected only** (no `asset`). The client installs nothing for it. An unmet
   prerequisite is shown before install with `info_url`; the user may still install the item.
+- **Declared with its vendor's own installer.** The entry carries `vendor_setup` and no `asset`:
+
+  ```json
+  "vendor_setup": { "id": "ultraleap-tracking", "after": "<one line, at most 399 bytes>",
+    "windows-x64": { "version": "6.2.0", "url": "https://…", "size": 629594088, "sha256": "<64 hex>" } }
+  ```
+
+  Nothing installs it as part of an item. A front end offers it, and `dxr-get vendor-setup <id>`
+  opens it in its own window, where the user accepts the vendor's licence
+  ([dxr-get.md](dxr-get.md#a-vendors-own-installer)). `id` names a rule compiled into `dxr-get`,
+  which fixes the item, the prerequisite, the signer and the URL pattern; the catalog cannot add
+  one. `validate_v2` refuses an entry outside its rule, and a test keeps the generator's copy of
+  the rules equal to the compiled ones. `info_url` stays required in practice: a client that does
+  not know the key, or the id, ignores it and shows that link.
+
+  To move to a new version: download the vendor's new file, check its signer, then change
+  `version`, `url`, `size` and `sha256` together in `scripts/gen_catalog.py`. If the vendor
+  replaces the file at an unchanged address, the check fails (21) and the link remains.
 - **Declared with its own installer asset.** The entry carries an `asset` keyed by platform,
   with the fields of an item asset (`version`, `file`, `size`, `sha256`, `urls`, `signature`,
   `installer`), signed by a signer delegated to the item's publisher:
@@ -345,16 +363,37 @@ An `external` entry has two supported forms:
   total is shown before the user commits. It is fetched and verified like any asset (below).
   Like every asset, it must be signed.
 
-  It may carry **`terms_url`** (`https`): the licence of the build the asset installs. A
-  prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own licence page,
-  so this is the only place the user meets those terms. Whenever the client will run that
-  installer (absent, or replaced below) it shows the link before or as it installs, saying
-  that installing accepts it: `dxr-get`'s plan text, `displayxr-cli catalog show` /
-  `install`, and the Dashboard's "Works together with" row. A client never shows it for a
-  copy it leaves alone, and drops a URL that is not `https`. A generator that resolves the
-  asset from a release takes the licence from **the same release** (`asset_source.terms_re`),
-  so the terms shown are always those of the build installed; a release with no such file is
-  listed without `terms_url`, never with a guessed link.
+  An entry with an `asset` **must** carry **`terms_url`** (`https`): the licence of the build the asset installs, with
+  **`terms_sha256`** (64 lowercase hex digits, the SHA-256 of the licence text at that URL,
+  **required** with `terms_url`) and **`terms_size`** (its size in bytes, optional, a positive
+  integer). A prerequisite's installer runs silently (`/S`, `/quiet`), which skips its own
+  licence page, so the client is where the user meets those terms, and **the client does not
+  run that installer until the user has accepted them** (dxr-get.md § Third-party licence
+  acceptance): it fetches the text, checks it against `terms_sha256`, shows it with an
+  unticked "I agree" box or an "I agree" prompt, and records the acceptance. The hash names
+  the exact text accepted, so revised terms (a new hash) are asked for again, and a text that
+  does not match the hash is refused. The text must be one a client can show exactly (UTF-8,
+  with or without a BOM, or UTF-16 with its BOM, without control characters: dxr-get.md);
+  another is never offered, and the prerequisite is not installed. A client never asks for a
+  copy it leaves alone. A `terms_url` that is not `https` makes the prerequisite **not
+  installable** (fail closed), never a prerequisite without a licence, and so does an `asset`
+  with no `terms_url` at all. Validation: an `asset` without `terms_url`, `terms_url` without a
+  valid `terms_sha256`, or `terms_sha256` / `terms_size` without `terms_url`, is an error.
+
+  The generator **fails closed**: a prerequisite whose licence text cannot be established
+  (no file, no hash, a size that does not match) is listed declared and detected only,
+  without an asset, so it is never installed with terms nobody could be shown. A generator
+  that resolves the asset from a release takes the licence from **the same release**
+  (`asset_source.terms_re`, a full-match regex; a source without one is declared only). **The
+  generator downloads the text and hashes it itself**: the release asset's `digest` and `size`
+  must agree with the text, or the entry is declared
+  only, so a stale hash never reaches clients (who would all refuse the text). The terms shown
+  are those of the build installed. **Only a real mismatch delists.** A text that cannot be
+  downloaded (a network error) is retried with backoff; if it still fails, the previously
+  published licence is kept when it is at the same URL and the publisher's hash and size are
+  unchanged (`generate --previous-v2`), otherwise the prerequisite is declared only for that run
+  and `pending` reports it, so the publish is repeated. One network error never takes a listed
+  prerequisite away from every client.
 
 - **With `replace`: a present copy of a known edition is replaced** (ADR-064 §6
   Amendment 1). Optional, and only next to an `asset`. It says which copies already on the
@@ -910,6 +949,7 @@ names.
 | `tracking_open` | `open-tracking` | `tracking_provider`, `also_provides` `input_provider` `open-tracking-hands` | one asset, two registered roles. Not `recommended` and no `detect`: it opens a camera, so the user picks it | floor = `DXR_TRACKING_MIN_RUNTIME_VERSION` in its `CMakeLists.txt` at the released tag; **no** `runtime.max` (below) |
 | `shell` | `displayxr-shell` | `workspace_controller` | nothing schema 1 lacks words for; it was simply never one of the three frozen names. Not `recommended` and no `detect`: a setup UI lists it **unticked** and `install --default` never installs it | floor = `MIN_RUNTIME_VERSION` in its installer at the released tag, located through `downstream-pins.json` `consumer_floors` (`declared_floor`), the literal the drift audit checks |
 | `gauss_demo`, `modelviewer_demo`, `mediaplayer_demo`, `avatar_demo`, `earthview_demo` | `splat-viewer`, `model-viewer`, `media-player`, `avatar`, `earthview` | `app` | nothing; they were never schema-1 names. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Demos\<X>\Version`, `uninstall` = the ARP key `DisplayXR<X>`'s `UninstallString` with `/S`, both written by each demo's own installer, so a demo the bundle installed is recognised. The meta-installer fetches Avatar and EarthView through `dxr-get install` when ticked instead of embedding them | floor = `!define MIN_RUNTIME_VERSION` in the demo's installer script at the released tag (`floor: {file, nsis_define}`); the media player's installer declares none, so none is written |
+| `play` | `dxr-play` | `app` | nothing; new with its first release (v0.1.3). Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Play\Version`. **No `uninstall` rule yet**: its silent uninstall is not ready to be run unattended | floor = `min_runtime` in its `kit.json` at the released tag (`json_key`); no floor is written when it cannot be read |
 
 Rules that follow from "never guessed":
 
@@ -929,7 +969,7 @@ Rules that follow from "never guessed":
 - No `license` is written for the Shell: none of the four licence classes says "free for
   non-commercial use", and the generator does not guess.
 - A component with no `versions.json` pin has no release yet and is not listed (and costs
-  no network access). `ultraleap` is in that state today; `leia_conversion` was until v0.1.0
+  no network access). `play` is in that state today
   (versions-json-autobump.md, "A component with no release yet").
 - If the Ultraleap provider's runtime pin cannot be read at its tag, the item is **not
   listed at all**: without the range it would read as "works on any runtime".
@@ -946,9 +986,11 @@ Rules that follow from "never guessed":
   downloads, hashes and signer-checks it at each run, like an item asset. If that release
   cannot be read or verified, the entry is published declared and detected only, never with an
   unverified asset. It carries no `info_url`: no page that names the technology is shown to the
-  user. It does carry `terms_url`, the `EULA.txt` published on the same release
-  (`terms_re`), whenever that release has one: the licence is the one link that must be shown,
-  because the installer runs with `/S` and its own licence page never appears. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
+  user. It does carry `terms_url`, `terms_sha256` and `terms_size` for the `EULA.txt`
+  published on the same release (`terms_re`); a release without one is listed without the
+  asset (above). The licence must be accepted before the installer runs, because it runs with
+  `/S` and its own licence page never appears. Replacing an edition already present runs that
+  installer too, so it asks for the same acceptance. It is installed when the detect rule is unmet. Since ADR-064 §6 Amendment 1 a NeurD
   already present is also replaced with it, when leia-conversion is installed or updated, if
   it is an internal or research build: NeurD's installer registers `Edition` (`internal`,
   `leia` = the public build, or an OEM licence name) from the build after 0.5.1 on, and an
@@ -969,17 +1011,26 @@ Rules that follow from "never guessed":
   recorded here and in the generator, not in the document.
 
 - The Leia SR display plug-in (`leia-sr`) declares the **LeiaSR runtime** as an external
-  prerequisite, floor 1.34.8. Its Windows `asset` comes from **Leia's official download
-  manifest** (`asset_source.manifest_url`, `LEIASR_MANIFEST_URL` in the generator; schema 1:
-  `platforms.<key>` = `{source_name, version, build, sha256, size, url}`, one fixed-name file
-  per platform overwritten in place on each official release). The generator reads the
-  `windows-x64` entry with no GitHub token, downloads the file, requires the manifest's size
-  and sha256 (retrying once, since a publish can briefly leave the manifest and the file out
-  of step) and an Authenticode signature by Leia, Inc., and lists it. Anything that does not
-  check out leaves the entry declared and detected only. This stands in for GitHub releases
-  of `LeiaInc/LeiaSR-Runtime` until those are public; the generator still supports a GitHub
-  source with `prerelease_ok` (newest published release, never a draft) and an `enabled:
-  false` switch for either kind.
+  prerequisite, floor 1.34.8. Its Windows `asset` comes from the public **GitHub releases of
+  `LeiaInc/LeiaSR-Runtime`** (`asset_source` with `select: highest_version` in the generator,
+  `pick_release()`). The generator lists the repository's releases (never `/releases/latest`,
+  which the repository's `probe-vX.Y.Z` line can hold) and considers only published releases
+  (never a draft) tagged `vX.Y.Z[-pre]` (never a `probe-` tag) that carry both the Windows
+  installer (`LeiaSR-Runtime-*-win64.exe`) and the licence (`LeiaSR-Runtime-EULA.txt`
+  exactly); a release without its licence is not eligible. Of those it takes the highest
+  final release by semver (final = a bare `vX.Y.Z` tag **and** GitHub's `prerelease` flag
+  false; a suffixed tag, or a bare tag still flagged prerelease, is a prerelease), and a
+  prerelease (`v1.39.1-rc2-QA`) only when no eligible final exists: once a final is published, a later prerelease waits for its own final. Highest
+  means version order, never date; a prerelease sorts below the final of the same X.Y.Z. The
+  listed `version` is X.Y.Z (schema 2), so `v1.39.1-rc2-QA` is listed as `1.39.1`. The
+  installer is downloaded and must match the release's size and digest and carry an
+  Authenticode signature by Leia, Inc.; its two `urls` are the release download and the API
+  asset URL. The licence asset becomes `terms_url`, its downloaded text `terms_sha256` /
+  `terms_size`. Anything that does not check out leaves the entry declared and detected only;
+  there is no other source to fall back to. Leia never replaces a release's assets in place (a
+  fix ships as a new tag), so the pinned size and sha256 stay valid for a tag. The generator
+  also supports a GitHub source with `prerelease_ok` (newest published release, never a
+  draft) and an `enabled: false` switch.
   It is met by a 1.39+ runtime (`HKLM\SOFTWARE\LeiaInc\LeiaSR\Install\InstalledVersion`,
   the first installer that writes it), by its Add/Remove Programs entry
   (`HKLM\SOFTWARE\WOW6432Node\...\Uninstall\Simulated Reality Platform`, `DisplayVersion`: LeiaSR's installer is 32-bit, so its entry is in the 32-bit view, which dxr-get only reaches by naming WOW6432Node), **or by any SR platform at

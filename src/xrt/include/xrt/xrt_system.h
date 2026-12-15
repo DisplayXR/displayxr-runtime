@@ -26,6 +26,7 @@ struct xrt_compositor_native;
 struct xrt_session_info;
 struct xrt_input_selection;
 struct xrt_viewer_tracking;
+struct xrt_rig_travel;
 
 
 /*
@@ -367,6 +368,15 @@ struct xrt_system_devices
 	 * client, headless device-only system) — the DP's answer is used unchanged.
 	 */
 	struct xrt_viewer_tracking *viewer_tracking;
+
+	/*!
+	 * The travelled rig, for an app that declares its own view rig and asks
+	 * it to follow navigation (ADR-034 Amendment 9, XR_DXR_view_rig spec 6,
+	 * `xrt/xrt_rig_travel.h`). Not owned: the rig composer that implements it
+	 * outlives this object. NULL = no rig in this process (IPC client, or no
+	 * fly camera and no navigation device) — a follower follows nothing.
+	 */
+	struct xrt_rig_travel *rig_travel;
 
 
 	/*!

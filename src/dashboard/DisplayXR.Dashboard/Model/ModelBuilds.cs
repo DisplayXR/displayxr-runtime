@@ -32,7 +32,8 @@ public sealed record BuildableModel(
     string Pack, string Manifest, string Name, string Task, bool Installed, long Size,
     string Recipe, string Variant, string ToolId, string ToolCatalogId, string ToolMinVersion,
     bool ToolInstalled, string ToolVersion, bool ToolCurrent,
-    long NeedsRamMb, long NeedsDiskMb, IReadOnlyList<BuildSource> Sources, bool LicenceAccepted)
+    long NeedsRamMb, long NeedsDiskMb, IReadOnlyList<BuildSource> Sources, bool LicenceAccepted,
+    bool Recommended = false, string RecommendNote = "")
 {
     public string Key => Pack + "/" + Name;
     public long DownloadSize => Sources.Sum(s => s.Size);
@@ -46,6 +47,25 @@ public sealed record BuildableModel(
 public sealed record ModelBuildList(IReadOnlyList<BuildableModel> Models, bool AllowResearchOnly, bool ResearchLockedOff,
                                     long? PhysMb, long? FreeMb, string StoreRoot)
 {
+    /// <summary>
+    /// What the section shows, and what it keeps under "Other models". The CLI marks at most one model per
+    /// pack and task as recommended for this PC; only then do that task's other models move away. With no
+    /// mark (the CLI could not tell, or is an older one) every model is shown, in the pack's order.
+    /// </summary>
+    public (IReadOnlyList<BuildableModel> Shown, IReadOnlyList<BuildableModel> Other) Split()
+    {
+        var picks = Models.Where(m => m.Recommended).ToArray();
+        bool Other(BuildableModel m) => !m.Recommended && picks.Any(p => p.Pack == m.Pack && p.Task == m.Task);
+        return (picks.Concat(Models.Where(m => !m.Recommended && !Other(m))).ToArray(), Models.Where(Other).ToArray());
+    }
+
+    /// <summary>The link that opens the other models; it says when one of them is already on this PC.</summary>
+    public static string OtherLabel(IReadOnlyList<BuildableModel> other)
+    {
+        int installed = other.Count(m => m.Installed);
+        return $"Other models ({other.Count}{(installed > 0 ? $", {installed} installed" : "")})";
+    }
+
     public static bool TryParse(string? json, out ModelBuildList? list)
     {
         list = null;
@@ -75,7 +95,8 @@ public sealed record ModelBuildList(IReadOnlyList<BuildableModel> Models, bool A
                         p.Str("pack"), p.Str("manifest"), m.Str("name"), m.Str("task"), m.Bool("installed"), m.Long("size"),
                         lb.Str("recipe"), lb.Str("variant"), tool.Str("id"), tool.Str("catalog_id"), tool.Str("min_version"),
                         lb.Bool("tool_installed"), lb.Str("tool_version"), lb.Bool("tool_current"),
-                        needs.Long("ram_mb"), needs.Long("disk_mb"), sources, m.Bool("license_accepted")));
+                        needs.Long("ram_mb"), needs.Long("disk_mb"), sources, m.Bool("license_accepted"),
+                        m.Bool("recommended"), m.Str("recommend_note")));
                 }
             }
             var research = root.Obj("research");
@@ -225,6 +246,7 @@ public sealed record ModelBuildRow(
     IReadOnlyList<ModelBuildAction> Actions, bool BuildEnabled, string? Blocker, bool Hidden)
 {
     public const string BadgeText = "Research preview (non-commercial)";
+    public const string RecommendedText = "Recommended for this PC";
     public const string TickLabel = "I have read this licence. I will use this model for non-commercial research only, and I allow DisplayXR to use research-only models on this account.";
     public const string LockedText = "Your administrator has turned off research-only models.";
     public const string UnverifiedText = "The licence text could not be verified.";

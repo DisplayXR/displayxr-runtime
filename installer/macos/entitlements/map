@@ -7,6 +7,8 @@
 # plug-ins (other Team IDs). The runtime dylib itself needs nothing: library
 # validation inside a third-party host app is that app's choice, not ours.
 *bin/displayxr-service                  plugin-host.entitlements
+# The conversion host loads a conversion provider plug-in (ADR-053).
+*bin/displayxr-conversion-host          plugin-host.entitlements
 # camera-host = plugin-host + the camera: the tracking host and the CLI run a
 # camera-based tracking provider in-process.
 *bin/displayxr-cli                      camera-host.entitlements

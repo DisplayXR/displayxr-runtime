@@ -76,7 +76,8 @@ ordinary pinned field and Phase 4 reports `BUMPED` for it. **So has `ultraleap`*
 2026-11-29, a signed preview): `ultraleap` is an ordinary pinned field too. **So has
 `open-tracking`** (v0.2.0, its first release to carry the Windows installer and to dispatch
 a bump; v0.1.x carried the macOS `.pkg` only): `tracking_open` is an ordinary pinned field.
-No component awaits a first release today. For the next one, the first two points below apply
+**So has DXR Play** (v0.1.3): `play` is an
+ordinary pinned field. For the next component with no release, the first two points below apply
 until its first dispatching release; the third holds for every provider on every release:
 - **`versions.json` has no field for it.** That is deliberate: a pin naming a tag that
   does not exist breaks `setup-displayxr` and `displayxr-installer`'s coverage check. The
@@ -88,7 +89,8 @@ until its first dispatching release; the third holds for every provider on every
   `scripts/tests/test_apply_versions_bump.py` and `test_component_tables.py` fail on `main`
   and on every PR until that is done.
 - **Before the first tag, `displayxr-installer` must already list the field** in
-  `$IntentionallyUnbundled` (`scripts/check_bundle_coverage.ps1`). Otherwise the mirrored
+  `$IntentionallyUnbundled`, or `$CatalogOnWindows` for a download-on-tick row
+  (`scripts/check_bundle_coverage.ps1`). Otherwise the mirrored
   `versions.json` fails that repo's `build-bundle.yml` on the new key.
 - **The bump is ABI-gated, and a mismatch is a red run with no issue opened**: the
   conversion ABI for `leia-conversion`, the input ABI for `ultraleap`, and BOTH the

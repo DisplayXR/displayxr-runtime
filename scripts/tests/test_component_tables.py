@@ -32,6 +32,10 @@ VERSIONS = json.loads((REPO_ROOT / "versions.json").read_text(encoding="utf-8"))
 # The out-of-tree providers: each has its own repo, a plug-in ABI gate of its own
 # and an opt-in flag, whether or not it has had its first release.
 PROVIDERS = ("leia_conversion", "ultraleap", "tracking_open")
+# Opt-in apps that went (or go) through the first-release table too: the same
+# plumbing, but no plug-in ABI to gate on.
+OPTIN_APPS = ("play",)
+OPTIN_RELEASED = PROVIDERS + OPTIN_APPS
 
 
 def sh_var(name: str) -> str | None:
@@ -54,10 +58,10 @@ class AwaitingFirstRelease(unittest.TestCase):
         for name in avb.FIRST_RELEASE_FIELDS:
             with self.subTest(component=name):
                 self.assertNotIn(name, VERSIONS)
-                self.assertIn(name, PROVIDERS)
+                self.assertIn(name, OPTIN_RELEASED)
 
-    def test_a_provider_is_pinned_or_awaiting_never_both_never_neither(self):
-        for name in PROVIDERS:
+    def test_a_component_is_pinned_or_awaiting_never_both_never_neither(self):
+        for name in OPTIN_RELEASED:
             with self.subTest(component=name):
                 self.assertNotEqual(name in VERSIONS, name in avb.FIRST_RELEASE_FIELDS)
 
@@ -65,7 +69,7 @@ class AwaitingFirstRelease(unittest.TestCase):
         optional = re.findall(r"(?m)call :read_pin_optional (\w+) ", BAT)
         self.assertEqual(sorted(optional), sorted(avb.FIRST_RELEASE_FIELDS))
         strict = re.findall(r"(?m)^call :read_pin (\w+) ", BAT)
-        for name in PROVIDERS:
+        for name in OPTIN_RELEASED:
             if name in VERSIONS:
                 self.assertIn(name, strict)
 
@@ -81,6 +85,19 @@ class AwaitingFirstRelease(unittest.TestCase):
                 self.assertIn(name, abi.COMPONENT_GATES)
                 self.assertEqual("DisplayXR/" + self.catalog(name)["repo"], abi.COMPONENT_GATES[name][0])
                 self.assertEqual(sh_var(f"COMPONENT_REPO_{name}"), abi.COMPONENT_GATES[name][0])
+
+    def test_an_opt_in_app_has_full_plumbing_and_no_abi_gate(self):
+        for name in OPTIN_APPS:
+            with self.subTest(component=name):
+                comp = self.catalog(name)
+                self.assertEqual(sh_var(f"COMPONENT_REPO_{name}"), "DisplayXR/" + comp["repo"])
+                self.assertEqual(bat_var(f"COMPONENT_REPO_{name}"), sh_var(f"COMPONENT_REPO_{name}"))
+                self.assertEqual(sh_var(f"COMPONENT_EXE_WINDOWS_{name}"), comp["asset"].format(v="*"))
+                self.assertEqual(bat_var(f"COMPONENT_EXE_{name}"), sh_var(f"COMPONENT_EXE_WINDOWS_{name}"))
+                self.assertEqual(comp["registry_version"].replace("\\", "\\\\"),
+                                 sh_var(f"COMPONENT_INSTALL_MARKER_WINDOWS_{name}") + "\\\\Version")
+                self.assertNotIn(name, sh_var("DEMO_COMPONENTS").split())
+                self.assertNotIn(name, abi.COMPONENT_GATES)
 
     @staticmethod
     def catalog(name: str) -> dict:
@@ -104,9 +121,9 @@ class OptIn(unittest.TestCase):
 
     def test_awaiting_components_are_opt_in_never_default(self):
         # A first release does not make a provider a default install.
-        self.assertLessEqual(set(avb.FIRST_RELEASE_FIELDS), set(PROVIDERS))
+        self.assertLessEqual(set(avb.FIRST_RELEASE_FIELDS), set(OPTIN_RELEASED))
         optin = {p.split(":")[1] for p in sh_var("OPTIN_COMPONENTS").split()}
-        for name in PROVIDERS:
+        for name in OPTIN_RELEASED:
             self.assertIn(name, optin)
             self.assertIn(f"call :install_component {name} ", BAT)
             # The .bat default chain never names them unconditionally.

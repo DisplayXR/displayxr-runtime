@@ -595,8 +595,13 @@ struct comp_hub_d3d11
 	struct comp_xbridge_share_tap *share_tap;
 	bool share_tap_begun;
 	uint32_t share_tap_declined; //!< enum xrt_app_share_availability, set by the producer
+	//! The submitted frame's 3D zones as tile fractions, set by the producer; 0 = not a zones frame.
+	struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+	uint32_t share_zone_count;
 	//! ADR-061: the DP was asked to keep tracking because a share is fed; re-sent to a swapped-in DP. Under dp_mutex.
 	bool keep_tracking;
+	//! #3005: session demoted (ADR-062 D4); a frame still in flight then leaves tracking off. Under dp_mutex.
+	bool session_demoted;
 	/*! @} */
 
 	uint64_t composites, composite_bails;
@@ -1454,6 +1459,19 @@ split_seg_primary_lens(struct comp_hub_d3d11 *s, bool force)
 }
 
 /*!
+ * #3005: the keep-tracking off edge where no frame follows. The eye read is
+ * there because a DP may apply the request only at its next eye read, which a
+ * minimized window, a handed-off DP or an ended session never makes.
+ */
+static void
+split_keep_tracking_off(struct xrt_display_processor_d3d11 *dp)
+{
+	xrt_display_processor_d3d11_set_keep_tracking(dp, false);
+	struct xrt_eye_positions eyes = {};
+	(void)xrt_display_processor_d3d11_get_predicted_eye_positions(dp, &eyes);
+}
+
+/*!
  * Amendment 2 hook: install @p dp as the split's weaver (weave thread, the
  * compositor lock held) and return the previous one for the segment manager
  * to destroy. Re-sends the session-level state a new DP has not seen; the
@@ -1467,7 +1485,13 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 	os_mutex_lock(&s->dp_mutex);
 	struct xrt_display_processor_d3d11 *old = s->dp;
 	s->dp = dp;
+	const bool kept = s->keep_tracking;
 	os_mutex_unlock(&s->dp_mutex);
+	// A rehome can keep the outgoing DP alive as a secondary.
+	if (kept && old != nullptr) {
+		split_keep_tracking_off(old);
+		U_LOG_W("D3D11 hub: share active - the outgoing DP's viewer tracking back to the vendor's rule (#3005)");
+	}
 	if (dp != nullptr) {
 		xrt_display_processor_d3d11_set_transparent_background(dp, s->transparent_background,
 		                                                       /*client_presents=*/false);
@@ -1733,6 +1757,18 @@ comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *s, const struct comp
 		s->seg_content_staged = *content;
 	} else {
 		memset(&s->seg_content_staged, 0, sizeof(s->seg_content_staged));
+	}
+}
+
+extern "C" void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *s, const struct xrt_normalized_rect *zones, uint32_t count)
+{
+	if (s == nullptr) {
+		return;
+	}
+	s->share_zone_count = zones != nullptr && count <= XRT_MAX_LAYERS ? count : 0;
+	if (s->share_zone_count > 0) {
+		memcpy(s->share_zones, zones, count * sizeof(*zones));
 	}
 }
 
@@ -2469,6 +2505,13 @@ comp_hub_d3d11_destroy(struct comp_hub_d3d11 **split_ptr)
 	    (unsigned long long)s->inflight_weaves, (unsigned long long)s->out_crop, (unsigned long long)s->composites,
 	    (unsigned long long)s->composite_bails);
 	xbridge_share_tap_end(&s->share_tap);
+	os_mutex_lock(&s->dp_mutex);
+	if (s->keep_tracking) {
+		s->keep_tracking = false;
+		split_keep_tracking_off(s->dp);
+		U_LOG_W("D3D11 hub: the session ends during a share - viewer tracking back to the vendor's rule (#3005)");
+	}
+	os_mutex_unlock(&s->dp_mutex);
 	split_overhang_end(s, "the session ends");
 	if (s->clip_episodes > 0) {
 		U_LOG_W("D3D11 hub: %llu frames clipped to the panel over %llu overhang episodes (#1575)",
@@ -3718,6 +3761,9 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		tf.tile_stride_y = view_h;
 		tf.encoding_is_linear = s->atlas_encoding_set && s->atlas_encoding == XRT_ATLAS_ENCODING_LINEAR;
 		tf.commit_ns = (int64_t)os_monotonic_get_ns();
+		tf.hwnd = s->hwnd;
+		tf.zones = s->share_zones;
+		tf.zone_count = s->share_zone_count;
 		// A stable atlas was written on this very context, in order.
 		if (!s->stable_atlas) {
 			tf.wait_fence = handoff->fence;
@@ -3727,13 +3773,18 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 		xbridge_share_tap_commit(s->share_tap, &tf);
 		// ADR-061: a covered or background window's viewer tracking may rest,
 		// which collapses the eye pair and flattens what the share sends.
-		const bool sharing = xbridge_share_tap_active(s->share_tap);
-		if (sharing != s->keep_tracking) {
-			os_mutex_lock(&s->dp_mutex);
+		// The demotion runs on the app's poll thread; a frame begun before it
+		// can still land here from a render thread (#3005).
+		os_mutex_lock(&s->dp_mutex);
+		const bool sharing = xbridge_share_tap_active(s->share_tap) && !s->session_demoted;
+		const bool changed = sharing != s->keep_tracking;
+		if (changed) {
 			s->keep_tracking = sharing;
 			xrt_display_processor_d3d11_set_keep_tracking(s->dp, sharing);
-			os_mutex_unlock(&s->dp_mutex);
-			U_LOG_W("D3D11 hub: share %s - viewer tracking %s (ADR-061)", sharing ? "started" : "stopped",
+		}
+		os_mutex_unlock(&s->dp_mutex);
+		if (changed) {
+			U_LOG_W("D3D11 hub: share %s - viewer tracking %s (ADR-061)", sharing ? "active" : "stopped",
 			        sharing ? "kept on while the window is covered" : "back to the vendor's rule");
 		}
 	}
@@ -6325,6 +6376,24 @@ comp_hub_d3d11_set_window_hidden(struct comp_hub_d3d11 *s, bool hidden)
 }
 
 extern "C" void
+comp_hub_d3d11_set_session_demoted(struct comp_hub_d3d11 *s, bool demoted)
+{
+	if (s == nullptr) {
+		return;
+	}
+	os_mutex_lock(&s->dp_mutex);
+	s->session_demoted = demoted;
+	if (demoted && s->keep_tracking) {
+		s->keep_tracking = false;
+		split_keep_tracking_off(s->dp);
+		U_LOG_W(
+		    "D3D11 hub: session demoted during a share - viewer tracking back to the vendor's rule until the "
+		    "first frame after the release (#3005)");
+	}
+	os_mutex_unlock(&s->dp_mutex);
+}
+
+extern "C" void
 comp_hub_d3d11_set_visibility(struct comp_hub_d3d11 *s, const struct u_window_visibility *vis)
 {
 	if (s != nullptr) {
@@ -6794,6 +6863,13 @@ comp_hub_d3d11_set_window_hidden(struct comp_hub_d3d11 *split, bool hidden)
 }
 
 extern "C" void
+comp_hub_d3d11_set_session_demoted(struct comp_hub_d3d11 *split, bool demoted)
+{
+	(void)split;
+	(void)demoted;
+}
+
+extern "C" void
 comp_hub_d3d11_set_visibility(struct comp_hub_d3d11 *split, const struct u_window_visibility *vis)
 {
 	(void)split;
@@ -6847,6 +6923,14 @@ comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *split, const struct 
 {
 	(void)split;
 	(void)content;
+}
+
+extern "C" void
+comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *split, const struct xrt_normalized_rect *zones, uint32_t count)
+{
+	(void)split;
+	(void)zones;
+	(void)count;
 }
 
 extern "C" bool

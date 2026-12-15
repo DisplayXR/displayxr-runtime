@@ -25,6 +25,7 @@ set(tests
     tests_worker
     tests_pose
     tests_view_rig_point
+    tests_view_rig_follow
     tests_camera_rig_disparity
     tests_mirror_calib
     tests_vec3_angle
@@ -64,6 +65,7 @@ set(tests
     tests_cli_conv_run_math
     tests_cli_conv_warm_plan
     tests_cli_conv_models_pick
+    tests_cli_conv_models_recommend
     tests_cli_lever_catalog
     tests_cli_input_predict
     tests_ipc_macos_keys
@@ -71,6 +73,7 @@ set(tests
     tests_cli_option_parse
     tests_component_setting_status
     tests_get_catalog
+    tests_get_vendor_setup
     tests_comp_vblank_grid
     tests_comp_present_feedback
     tests_comp_late_weave_adapt
@@ -744,6 +747,10 @@ target_link_libraries(tests_pose PRIVATE aux_math)
 # shared core's eye mapping: bit-for-bit against displayxr-common across a sweep,
 # plus the issue's joint cases.
 target_link_libraries(tests_view_rig_point PRIVATE aux_math)
+# XR_DXR_view_rig spec 6 (ADR-034 Amendment 9): follow navigation's composition
+# P' = P o S_k(L) -- identity when unset, translation scaled, rotation about the
+# descriptor's own origin, locate-space independent.
+target_link_libraries(tests_view_rig_follow PRIVATE aux_math)
 # #2451: the legacy camera rig's disparity is canvas-relative, independent of the
 # display's physical size and of the dormant display-rig virtual height.
 target_link_libraries(tests_camera_rig_disparity PRIVATE aux_math)
@@ -1590,6 +1597,11 @@ target_include_directories(tests_cli_conv_models_pick PRIVATE ${PROJECT_SOURCE_D
 target_link_libraries(tests_cli_conv_models_pick PRIVATE xrt-interfaces displayxr::conversion_store)
 set_target_properties(tests_cli_conv_models_pick PROPERTIES CXX_STANDARD 17)
 
+# `conv models list`: the locally built model that suits this PC. Header-only.
+target_include_directories(tests_cli_conv_models_recommend PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/targets/cli)
+target_link_libraries(tests_cli_conv_models_recommend PRIVATE xrt-interfaces displayxr::conversion_store)
+set_target_properties(tests_cli_conv_models_recommend PROPERTIES CXX_STANDARD 17)
+
 # perf-settings Phase 2A: the generated Tier 1/2 lever catalog behind
 # `perf list --all` (scripts/gen_lever_catalog.py). Header-only data; aux_util
 # (linked by the loop) supplies u_setting_is_managed for the managed-lever check.
@@ -1605,7 +1617,7 @@ set(_get_dir ${PROJECT_SOURCE_DIR}/src/xrt/targets/get)
 set(_get_ext ${PROJECT_SOURCE_DIR}/src/external)
 target_sources(
 	tests_get_catalog
-	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_sig.c ${_get_ext}/monocypher/monocypher.c
+	PRIVATE ${_get_dir}/get_core.c ${_get_dir}/get_vendor_setup.c ${_get_dir}/get_sig.c ${_get_dir}/get_terms_text.c ${_get_ext}/monocypher/monocypher.c
 		${_get_ext}/monocypher/monocypher-ed25519.c
 	)
 target_include_directories(
@@ -1620,13 +1632,33 @@ if(NOT WIN32)
 	add_executable(tests_get_posix tests_get_posix.cpp)
 	target_link_libraries(tests_get_posix PRIVATE xrt-external-catch2 xrt-external-cjson aux_util)
 	target_sources(
-		tests_get_posix PRIVATE ${_get_dir}/get_store_posix.c ${_get_dir}/get_core.c ${_get_dir}/get_sig.c
+		tests_get_posix PRIVATE ${_get_dir}/get_store_posix.c ${_get_dir}/get_core.c ${_get_dir}/get_vendor_setup.c ${_get_dir}/get_sig.c
 					${_get_ext}/monocypher/monocypher.c ${_get_ext}/monocypher/monocypher-ed25519.c
 		)
 	target_include_directories(
 		tests_get_posix PRIVATE ${_get_dir} ${_get_ext}/monocypher ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
 		)
 	add_test(NAME tests_get_posix COMMAND tests_get_posix --success)
+else()
+	# The kept copy of an accepted licence text (Windows only; self-contained).
+	target_sources(tests_get_catalog PRIVATE ${_get_dir}/get_terms_store.c)
+	target_link_libraries(tests_get_catalog PRIVATE bcrypt advapi32 wtsapi32 shell32 ole32)
+endif()
+
+# `dxr-get vendor-setup`: which vendor installer may be started. On Windows it
+# also runs the real file, Authenticode and process code (get_vendor_setup_win.c).
+target_sources(tests_get_vendor_setup PRIVATE ${_get_dir}/get_vendor_setup.c ${_get_dir}/get_vendor_run.c)
+target_include_directories(tests_get_vendor_setup PRIVATE ${_get_dir} ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary)
+set_target_properties(tests_get_vendor_setup PROPERTIES CXX_STANDARD 17)
+if(WIN32)
+	target_sources(
+		tests_get_vendor_setup PRIVATE ${_get_dir}/get_vendor_setup_win.c ${_get_dir}/get_verify_win.c
+					       ${_get_dir}/get_http_win.c ${_get_dir}/get_detect_win.c
+		)
+	target_link_libraries(tests_get_vendor_setup PRIVATE setupapi winhttp wintrust crypt32 bcrypt shell32 ole32 advapi32)
+	target_compile_definitions(
+		tests_get_vendor_setup PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+		)
 endif()
 
 # ADR-064 step 4: `displayxr-cli catalog`. The fake engine is a test binary the

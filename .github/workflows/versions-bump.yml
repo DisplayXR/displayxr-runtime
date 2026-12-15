@@ -7,7 +7,7 @@ name: Bump versions.json
 #   {
 #     "field":       "shell" | "leia_plugin" | "conversion_open" | "leia_conversion" |
 #                    "ultraleap" | "tracking_open" | "model_builder" | "mcp_tools" |
-#                    "browser" | "<name>_demo" | "camera_app",
+#                    "browser" | "<name>_demo" | "camera_app" | "play",
 #     "tag":         "v1.2.3"   (the browser field also still accepts the
 #                                retiring "preview-0.1.16" shape; the
 #                                model_builder field takes "model-builder-v1.0.0")
@@ -26,8 +26,8 @@ name: Bump versions.json
 #      Other fields skip the ABI gate.
 #   3. Writes the new tag into versions.json (scripts/apply_versions_bump.py).
 #      A field that is not in the file is refused, except a component that
-#      has no release yet (FIRST_RELEASE_FIELDS in that script;
-#      tracking_open today): its first release's dispatch ADDS the field. See versions-json-autobump.md,
+#      has no release yet (FIRST_RELEASE_FIELDS in that script; none today):
+#      its first release's dispatch ADDS the field. See versions-json-autobump.md,
 #      "A component with no release yet".
 #   4. Direct-commits to main via the displayxr-publish-bot GitHub App.
 #

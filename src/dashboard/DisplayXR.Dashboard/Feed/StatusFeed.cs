@@ -64,6 +64,7 @@ public sealed class StatusFeed : IDisposable
 
     private int _holders;
     private bool _paused;
+    private bool _heldBack;
     private bool _disposed;
 
     private IWatchProcess? _child;
@@ -140,6 +141,19 @@ public sealed class StatusFeed : IDisposable
         Sync();
     }
 
+    /// <summary>
+    /// No CLI child at all until it is called with false again (a vendor's installer is replacing a file
+    /// such a child loads). Apart from <see cref="SetPaused"/>, which follows the window; what was last
+    /// read stays on the pages.
+    /// </summary>
+    public void SetHeldBack(bool heldBack)
+    {
+        if (_heldBack == heldBack) return;
+        _heldBack = heldBack;
+        CancelLinger();
+        Sync();
+    }
+
     /// <summary>The child is still running for a page that was just left (see <see cref="ReleaseLinger"/>).</summary>
     public bool IsLingering => _linger is not null;
 
@@ -160,7 +174,7 @@ public sealed class StatusFeed : IDisposable
         RaiseChanged();
     }
 
-    private bool Wanted => !_disposed && _holders > 0 && !_paused;
+    private bool Wanted => !_disposed && _holders > 0 && !_paused && !_heldBack;
 
     private void Sync()
     {
@@ -175,7 +189,7 @@ public sealed class StatusFeed : IDisposable
         {
             // Released: nothing runs for nobody, and the snapshot is dropped so a
             // badge never shows stale data (ADR-051 D5.4).
-            StopAll(keepSnapshot: false);
+            StopAll(keepSnapshot: _heldBack);
             RaiseChanged();
         }
     }
