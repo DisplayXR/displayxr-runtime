@@ -3934,6 +3934,13 @@ ipc_handle_compositor_get_predicted_eye_positions(volatile struct ipc_client_sta
 		// query would report isTracking=false for it (or another app's state)
 		// even while its own located views are tracked. N6 Part 1 (#2144):
 		// at the client's target time (its frame's displayTime).
+		// A present-owner's locates carry a look-ahead (see
+		// ipc_try_get_sr_view_poses); this ask belongs to the same
+		// xrLocateViews and must name the same time, or the DP's predictor
+		// is asked for two different times back to back.
+		if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER && target_ns > 0) {
+			target_ns += weave_locate_horizon_ns();
+		}
 		const bool have_dp = comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(
 		    ics->server->xsysc, (struct xrt_compositor *)ics->xc, target_ns, &eyes);
 		// ADR-054 N6 Part 2: on a screen routed to the service-hosted
