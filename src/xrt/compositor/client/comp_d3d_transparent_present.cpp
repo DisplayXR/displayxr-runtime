@@ -330,6 +330,15 @@ comp_d3d_transparent_presenter_present(struct comp_d3d_transparent_presenter *p)
 	const int64_t flip_qpc = st.SyncQPCTime.QuadPart - behind * (int64_t)ti.qpcRefreshPeriod;
 	const int64_t flip_ns =
 	    (flip_qpc / freq.QuadPart) * 1000000000LL + ((flip_qpc % freq.QuadPart) * 1000000000LL) / freq.QuadPart;
+	// Statistics can lag far behind on a new chain: the first sample after
+	// creation once described a flip 271 ms old, which the service then paired
+	// with a weave it did not belong to. A present read back right after the
+	// next Present is at most a few refreshes old; anything older is skipped.
+	const int64_t period_ns = (int64_t)((double)ti.qpcRefreshPeriod * 1e9 / (double)freq.QuadPart);
+	const int64_t age_ns = (int64_t)os_monotonic_get_ns() - flip_ns;
+	if (period_ns <= 0 || age_ns > 6 * period_ns) {
+		return;
+	}
 	if (p->pf_out.entry_count < XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES) {
 		const uint32_t n = p->pf_out.entry_count++;
 		p->pf_out.entries[n].fence_value = fence;
