@@ -4299,3 +4299,59 @@ TEST_CASE("core: a composed VIEWS_MONO reports its failed depth row's reason, an
 	conv_fake_fini(&f);
 	conv_fake_fini(&m);
 }
+
+TEST_CASE("core: a retryable FAILED depth row speaks for a composed VIEWS_MONO, and an explicit warm retries that row",
+          "[conv_lanes][composed]")
+{
+	// #3036 review: two depth providers, both FAILED. The one ranked first
+	// (lower ProbeOrder) failed for good (VERSION, retryable 0); the other
+	// failed on the network (retryable 1). The task must report the one a
+	// retry can fix, or the app never asks for the warm; and the warm must
+	// bring that row to READY, not re-warm the one that cannot recover.
+	conv_fake_provider old_p, open_p;
+	conv_fake_init(&old_p, "depth-old");
+	conv_fake_init(&open_p, "depth-open");
+	conv_fake_cap *co =
+	    conv_fake_add_cap(&old_p, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	co->state = XRT_CONV_STATE_FAILED;
+	co->failure_reason = XRT_CONV_FAIL_VERSION;
+	co->retryable = 0;
+	co->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	conv_fake_cap *cn =
+	    conv_fake_add_cap(&open_p, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	cn->state = XRT_CONV_STATE_FAILED;
+	cn->failure_reason = XRT_CONV_FAIL_NETWORK;
+	cn->retryable = 1;
+	cn->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	{
+		Core core(true);
+		const int32_t po = core.add(old_p, 50);
+		const int32_t pn = core.add(open_p, 100);
+		REQUIRE(po >= 0);
+		REQUIRE(pn >= 0);
+		REQUIRE(wait_until(
+		    [&] {
+			    return row_state(core, (uint32_t)po, 1) == XRT_CONV_STATE_FAILED &&
+			           row_state(core, (uint32_t)pn, 1) == XRT_CONV_STATE_FAILED;
+		    },
+		    2000));
+
+		xrt_conv_wire_task_desc d{};
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_FAILED);
+		CHECK(d.failure_reason == XRT_CONV_FAIL_NETWORK);
+		CHECK(d.retryable == 1u);
+
+		// The network is back; the old provider is still the wrong version.
+		conv_fake_set_state(&open_p, 1, XRT_CONV_STATE_INSTALLED, 0, false);
+		uint32_t prev = 0, now = 0;
+		CHECK(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pn, 1) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK(row_state(core, (uint32_t)po, 1) == XRT_CONV_STATE_FAILED);
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_READY);
+		CHECK((d.desc_flags & XRT_CONV_WIRE_DESC_COMPOSED) != 0u);
+	}
+	conv_fake_fini(&old_p);
+	conv_fake_fini(&open_p);
+}
