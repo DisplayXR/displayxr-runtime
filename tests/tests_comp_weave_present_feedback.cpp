@@ -820,6 +820,16 @@ queue_cases()
 		add("30 fps on 60 Hz, 5% slow frames", f, 92);
 	}
 	add("30 fps on 60 Hz", steady_frames(N / 2, 2), 99.9);
+	// A little slower than the panel: nothing queues, and every weave start comes
+	// near the edge between two vsyncs sooner or later. The work after a weave varies.
+	for (double step_ms : {0.0, 2.0}) {
+		std::vector<QFrame> f = steady_frames(N, 1.135, 6, 1);
+		for (size_t i = 0; i < N; i++) {
+			f[i].cost_ms = 17 + 0.8 * gauss() + ((i / 600) % 2 != 0 ? step_ms : 0);
+		}
+		add(step_ms == 0 ? "53 fps on 60 Hz, uneven work" : "the same, work 2 ms longer half the time", f,
+		    step_ms == 0 ? 95.7 : 94.5);
+	}
 	{
 		std::vector<QFrame> f;
 		double t = 6;
@@ -927,6 +937,13 @@ TEST_CASE("weave present feedback queue: the deadline of an unqueued frame")
 	const bool both[2] = {true, true};
 	CHECK(comp_weave_pf_learn_free_deadline(tie, both, 2, P60) == 60 * MS - P60 / 2);
 	CHECK(comp_weave_pf_learn_free_deadline(eit, both, 2, P60) == 60 * MS - P60 / 2);
+	// Equal residuals each count.
+	const uint64_t twice[5] = {60 * MS, 60 * MS, 20 * MS, 20 * MS, 20 * MS};
+	const bool five[5] = {true, true, true, true, true};
+	CHECK(comp_weave_pf_learn_free_deadline(twice, five, 5, P60) == 20 * MS - P60 / 2);
+	// r - P itself is out of the range: that start would have made the vsync before.
+	const uint64_t edge[2] = {10 * MS, 10 * MS + P60};
+	CHECK(comp_weave_pf_learn_free_deadline(edge, both, 2, P60) == 10 * MS + (P60 + 1) / 2);
 	const uint64_t tiny = 1;
 	CHECK(comp_weave_pf_learn_free_deadline(&tiny, none, 1, P60) == 1); // 0 would read "none"
 	CHECK(comp_weave_pf_learn_free_deadline(r, none, 0, P60) == 0);
@@ -1017,8 +1034,8 @@ TEST_CASE("weave present feedback queue: reports out of order keep the newest la
 	CHECK(q.pf.queue.fence_value == b);
 	CHECK(q.pf.queue.landed_ns == q.landed + 2 * P60);
 	// The late one is not "waited for nobody".
-	CHECK_FALSE(
-	    q.pf.queue.r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_DEADLINE_WINDOW - 1) % COMP_WEAVE_PF_DEADLINE_WINDOW]);
+	CHECK_FALSE(q.pf.queue.r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1) %
+	                              COMP_WEAVE_PF_FREE_DEADLINE_WINDOW]);
 	// Times that contradict the order of the frames move nothing either.
 	const uint64_t c = q.weave(P60), d = q.weave(P60), e = q.weave(P60);
 	REQUIRE(comp_weave_pf_report(&q.pf, d, (int64_t)(q.landed + 4 * P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
@@ -1032,8 +1049,8 @@ TEST_CASE("weave present feedback queue: reports out of order keep the newest la
 TEST_CASE("weave present feedback queue: which frames waited for nobody")
 {
 	auto newest_free = [](const Queue &q) {
-		return q.pf.queue
-		    .r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_DEADLINE_WINDOW - 1) % COMP_WEAVE_PF_DEADLINE_WINDOW];
+		return q.pf.queue.r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1) %
+		                         COMP_WEAVE_PF_FREE_DEADLINE_WINDOW];
 	};
 	Queue q;
 	q.steady(40, P60);
@@ -1060,6 +1077,23 @@ TEST_CASE("weave present feedback queue: which frames waited for nobody")
 	q.landed += 2 * P60;
 	comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start);
 	CHECK(newest_free(q));
+}
+
+TEST_CASE("weave present feedback queue: the unqueued deadline outlives a long queued stretch")
+{
+	Queue q;
+	q.steady(40, P60);
+	// One frame that waited for nobody, then only frames that may have waited.
+	q.weave(2 * P60);
+	q.landed += 2 * P60;
+	REQUIRE(comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	const uint64_t r = q.landed - q.start;
+	const uint64_t known = r - P60 + (P60 + 1) / 2, unknown = (r + 1) / 2;
+	CHECK(q.pf.queue.deadline_ns == known);
+	q.steady(COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1, P60);
+	CHECK(q.pf.queue.deadline_ns == known);
+	q.steady(1, P60);
+	CHECK(q.pf.queue.deadline_ns == unknown);
 }
 
 TEST_CASE("weave present feedback queue: unknown when there is nothing to start from")
