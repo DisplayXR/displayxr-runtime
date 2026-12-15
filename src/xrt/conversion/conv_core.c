@@ -266,9 +266,10 @@ warm_done(struct conv_host_cmd *cmd)
 	// bumping its epoch: that is the crash path's (WARMING(restarting), re-warm
 	// on RESTORED), never a warm failure of the capability.
 	// A warm refused because the host is down (CONV_CMD_HOST_DOWN) is the same:
-	// RESTORED re-warms the row.
+	// RESTORED re-warms the row. So is one whose channel broke under it
+	// (CONV_CMD_HOST_LOST): the epoch moves only once the exit is seen, later.
 	const bool casualty = cmd->result != XRT_SUCCESS && host != NULL &&
-	                      (conv_host_get_epoch(host) != op->epoch || (cmd->blocked & CONV_CMD_HOST_DOWN) != 0);
+	                      (conv_host_get_epoch(host) != op->epoch || (cmd->blocked & (CONV_CMD_HOST_DOWN | CONV_CMD_HOST_LOST)) != 0);
 	const bool have_state =
 	    !casualty && host != NULL && conv_host_get_state(host, op->cap_id, &st) == XRT_SUCCESS;
 
@@ -435,7 +436,14 @@ host_event_locked(struct conv_core *core, const struct conv_host_evq_entry *e, u
 		// RESTORED too; an orderly exit is respawned by the next demand, so
 		// the next warm must be allowed to reach it.
 		hs->down = crash || update;
+		// A row an orderly exit leaves WARMING lost its warm to that exit (it
+		// raced it), and nothing else asks again: re-warm it, which respawns
+		// the host. After a crash or an update RESTORED does.
 		hs->rewarm = false;
+		for (uint32_t i = 0; i < core->reg.row_count && !hs->down; i++) {
+			hs->rewarm |= core->reg.rows[i].provider == p &&
+			              core->reg.rows[i].rd.state == XRT_CONV_STATE_WARMING;
+		}
 		hs->updated = update;
 		hs->restarts++;
 		// A declined probe (exit 16), a failed negotiate (11) or an ABI reject (10) is not a crash (#2246).
