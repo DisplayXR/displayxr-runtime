@@ -1021,6 +1021,15 @@ def pick_runner(a):
 def main_exit_code(a, runner=None):
     """0 = passed, 1 = the weave failed, 2 = the test could not run. Anything that stops the run
     itself (a timeout, a serial port, a tool exiting with a message) is 2, never a weave failure."""
+    if getattr(a, "live", None):
+        # --live analyses as the frames arrive, which only the NVIDIA GPU path keeps up with; there
+        # is no CPU fallback for it (a Mac stopped with a bare ModuleNotFoundError, hub #919)
+        import gpu_frames
+        why = gpu_frames.unavailable()
+        if why:
+            print(f"ERROR: --live needs an NVIDIA GPU with cupy and nvImageCodec ({why}); "
+                  "--sweep runs without one", file=sys.stderr)
+            return 2
     try:
         report = (runner or run)(a)
     except KeyboardInterrupt:
