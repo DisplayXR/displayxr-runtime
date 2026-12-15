@@ -80,7 +80,9 @@
  *  - D here is the time a frame needs when nothing is queued before it. A frame
  *    that landed one vsync after its predecessor may have waited for it, so it
  *    only says D <= r; a frame that left a vsync empty before it waited for
- *    nobody, so it says r - P < D <= r (@ref comp_weave_pf_learn_free_deadline);
+ *    nobody, so it says r - P < D <= r (@ref comp_weave_pf_learn_free_deadline).
+ *    It is learned over @ref COMP_WEAVE_PF_FREE_DEADLINE_WINDOW frames, because
+ *    the time is not a sharp edge and few frames waited for nobody;
  *  - a frame that is never reported (a swap left out, a lost report) matters
  *    only until a later one is: the replay never looks behind the newest report;
  *  - several submits can make up one presented frame (a caller that splits its
@@ -133,6 +135,10 @@ extern "C" {
 #define COMP_WEAVE_PF_PERIOD_MIN_DELTAS 6
 //! Frames the deadline offset is learned from.
 #define COMP_WEAVE_PF_DEADLINE_WINDOW 32
+//! Frames the deadline of an UNQUEUED frame is learned from. Longer than the one
+//! above: that one must forget the queue it was learned in, this one leaves the
+//! queue out and describes only the work after a weave, which changes slowly.
+#define COMP_WEAVE_PF_FREE_DEADLINE_WINDOW 128
 //! Slack when placing the deadline on the grid. 0: the per-session route
 //! (#2891) needs half a millisecond because its floor is a smoothed estimate of
 //! an edge; here the deadline offset is already the middle of its feasible
@@ -251,8 +257,8 @@ struct comp_weave_pf
 		uint64_t landed_ns;   //!< where it landed: the replay's anchor
 		uint64_t period_ns;
 		uint64_t odd_ns;                              //!< last spacing that fits no multiple of the period
-		uint64_t r_ns[COMP_WEAVE_PF_DEADLINE_WINDOW]; //!< residuals...
-		bool r_free[COMP_WEAVE_PF_DEADLINE_WINDOW];   //!< ...and whether that frame waited for nobody
+		uint64_t r_ns[COMP_WEAVE_PF_FREE_DEADLINE_WINDOW]; //!< residuals...
+		bool r_free[COMP_WEAVE_PF_FREE_DEADLINE_WINDOW];   //!< ...and whether that frame waited for nobody
 		uint32_t r_count;
 		uint32_t r_next;
 		uint64_t deadline_ns; //!< D of an unqueued frame, 0 = none yet
@@ -594,18 +600,25 @@ comp_weave_pf_learn_free_deadline(const uint64_t *residuals_ns,
 	if (residuals_ns == NULL || waited_for_nobody == NULL || n == 0 || period_ns == 0) {
 		return 0;
 	}
-	uint32_t best_cover = 0;
+	uint64_t best_cover = 0;
 	uint64_t best_lo = 0, best_hi = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		const uint64_t d = residuals_ns[i];
-		uint32_t cover = 0;
+		// Counted without branches: this runs for every report, under the weave lock.
+		uint64_t cover = 0;
+		for (uint32_t j = 0; j < n; j++) {
+			const uint64_t r = residuals_ns[j];
+			// d > r - P, without going below 0.
+			cover += (uint64_t)(d <= r) & ((uint64_t)!waited_for_nobody[j] | (uint64_t)(d + period_ns > r));
+		}
+		if (cover < best_cover) {
+			continue;
+		}
 		uint64_t lo = 0;
 		for (uint32_t j = 0; j < n; j++) {
 			const uint64_t r = residuals_ns[j];
-			const uint64_t r_lo = waited_for_nobody[j] && r > period_ns ? r - period_ns : 0;
-			if (d <= r && d > r_lo) {
-				cover++;
-				lo = r_lo > lo ? r_lo : lo;
+			if (waited_for_nobody[j] && d <= r && d + period_ns > r && r > period_ns + lo) {
+				lo = r - period_ns;
 			}
 		}
 		if (cover > best_cover || (cover == best_cover && d - lo > best_hi - best_lo)) {
@@ -695,8 +708,8 @@ comp_weave_pf_queue_report(struct comp_weave_pf *pf, uint64_t fence_value, uint6
 	}
 	pf->queue.r_ns[pf->queue.r_next] = present_ns - started_ns;
 	pf->queue.r_free[pf->queue.r_next] = waited_for_nobody;
-	pf->queue.r_next = (pf->queue.r_next + 1) % COMP_WEAVE_PF_DEADLINE_WINDOW;
-	if (pf->queue.r_count < COMP_WEAVE_PF_DEADLINE_WINDOW) {
+	pf->queue.r_next = (pf->queue.r_next + 1) % COMP_WEAVE_PF_FREE_DEADLINE_WINDOW;
+	if (pf->queue.r_count < COMP_WEAVE_PF_FREE_DEADLINE_WINDOW) {
 		pf->queue.r_count++;
 	}
 	pf->queue.deadline_ns =

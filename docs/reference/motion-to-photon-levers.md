@@ -860,7 +860,8 @@ follows each such step only about 17 frames later. The queue-aware predictor sta
 refresh after the one before, or on the first vsync at or after its own start + D, whichever is
 later. So it follows a step as soon as a frame from after the step is reported (2 to 4 weaves).
 Its D is the time an unqueued frame needs: only a frame with an empty vsync before it gives a lower
-limit, the others may have waited. Submits that split one frame (`firstChunk` unset) share a vsync.
+limit, the others may have waited. Such frames can be rare and the time varies a little from frame
+to frame, so this D is learned over 128 frames; leaving the queue out, it has no step to follow. Submits that split one frame (`firstChunk` unset) share a vsync.
 While the grid was exact on more of the last 32 reported frames (by at least 2), the replay is held
 back and the grid's target is stated: a queue that changes depth faster than reports return is
 better not followed. It cannot foresee a slow frame or a left-out swap that no report shows yet.
