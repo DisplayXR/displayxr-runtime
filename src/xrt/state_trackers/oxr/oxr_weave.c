@@ -192,9 +192,9 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 xrt_result_t
 comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const struct xrt_weave_cursor_request *req);
 
-#ifdef XRT_OS_ANDROID
-// Spec v21 present feedback, same file + pattern as above. Android only: the
-// one engine that acts on it.
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
+// Spec v21 present feedback, same file + pattern as above. Android and, from
+// spec v22, Windows: the two engines that act on it.
 xrt_result_t
 comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
                                                   const struct xrt_weave_present_feedback *feedback);
@@ -1269,8 +1269,8 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	}
 #endif
 
-#ifdef XRT_OS_ANDROID
-	// Spec v21: hand the present feedback to the engine by its own call right
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
+	// Spec v21 (Windows: v22): hand the present feedback to the engine by its own call right
 	// before the submit (same connection, same order), so this submit's weave
 	// already predicts with it. A submit without entries sends nothing — a
 	// pre-v21 caller's messages are unchanged. Best effort: only a dead
