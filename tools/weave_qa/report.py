@@ -88,6 +88,9 @@ def run_meta(run):
             meta["started"] = r.get("started")
             meta["app"] = r.get("app")
             meta["levels"] = r.get("levels")
+            meta["context"] = r.get("context")
+            meta["start_gate"] = r.get("start_gate")
+            meta["preflight"] = [c for c in (r.get("preflight") or {}).get("checks", [])]
         except (OSError, ValueError):
             pass
     if not meta["started"]:
@@ -1016,6 +1019,30 @@ def explain_state(st):
     return STATES[st][3]
 
 
+def context_text(meta):
+    """One line: the build, the panel and the room the run was on (report.json "context",
+    "preflight", "start_gate"); empty for runs from before they were recorded."""
+    c = meta.get("context") or {}
+    v = c.get("versions") or {}
+    parts = []
+    for key, label in (("runtime", "runtime"), ("leia_plugin", "LeiaSR plug-in"), ("sr_tracker", "SR tracker")):
+        if v.get(key):
+            parts.append(f"{label} {v[key]}")
+    panel = [x for x in (c.get("panel_id"), c.get("sr_device"), c.get("screen")) if x]
+    if panel:
+        parts.append("panel " + " / ".join(panel))
+    g = meta.get("start_gate") or {}
+    if g.get("waited_s") is not None:
+        parts.append(f"in place after {g['waited_s']:g} s, reflection up to {100 * (g.get('reflection_max') or 0):.0f} %")
+    pf = meta.get("preflight") or []
+    if pf:
+        bad = [p["name"] for p in pf if p.get("ok") is False]
+        parts.append("pre-flight " + ("ok" if not bad else "FAILED: " + ", ".join(bad)))
+    if c.get("note"):
+        parts.append(f"note: {c['note']}")
+    return " · ".join(parts)
+
+
 def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     rep, fr = res["rep"], res["fr"]
     lag = lag_finding(res["windows"], limit)
@@ -1027,6 +1054,9 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
          f'<p class="sub">{_esc(meta.get("started") or "")} · target: <b>{_esc(meta["target"])}</b> · {n} camera frames at '
          f'{res["fps"]:g} fps · limit {limit:g} % per lens · analysed in {res["analysis_s"]} s</p>'
          f'<p class="sub">{_esc(sweep.filters_text(res.get("filters")))}</p>']
+    ctx = context_text(meta)
+    if ctx:
+        b.append(f'<p class="sub">{_esc(ctx)}</p>')
     chip = "pass" if res["passed"] else "fail"
     b.append(f'<div class="card verdict"><span class="chip {chip}">{"✓ PASS" if res["passed"] else "✕ FAIL"}</span>'
              f'<span>{_esc(res["summary"])}</span></div>')
@@ -1195,6 +1225,7 @@ def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
             "filters": res.get("filters"), "filters_text": sweep.filters_text(res.get("filters")),
             "lens_separation_mm": res["rep"].get("lens_separation_mm"),
             "levels": res.get("levels"),
+            "context": meta.get("context"), "start_gate": meta.get("start_gate"),
             "measure": {k: v.get("text") for k, v in (res.get("measure") or {}).items() if isinstance(v, dict)},
             "lag_ms": (res.get("measure") or {}).get("lag", {}).get("lag_ms"),
             "lag_confidence": (res.get("measure") or {}).get("lag", {}).get("confidence"),

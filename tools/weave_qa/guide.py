@@ -74,7 +74,9 @@ class Guide:
     LAG_STOPS = 12                # stops the lag pass asks for
     HEIGHT_ROW_CELLS = 3          # cells a height row needs read to count as done
     MOVE_MM_S, STILL_MM_S = 120.0, 30.0
-    POS_HEIGHT_MM, POS_SIDE_MM = 40.0, 50.0   # position pass: how far off centre still counts as good
+    # position pass: how far off centre still counts as good. 60 mm high or low still reads 3D in both
+    # lenses (the simulated camera at +48 mm does); 12-01's unreadable camera was 140 mm too low.
+    POS_HEIGHT_MM, POS_SIDE_MM = 60.0, 50.0
 
     def __init__(self, target_mm=500.0, tol_mm=50.0, half_width_mm=200.0, col_mm=20.0, row_mm=50.0, n_rows=6,
                  limit=15.0, rows="target", pass_="width", height_mm=150.0):
@@ -745,7 +747,9 @@ class LiveGuide:
 
     def __init__(self, limit=15.0, target_mm=500.0, tol_mm=50.0, rows="target", speak=True, windows=True,
                  lens_views=True, dump=None, screen_rect=None, reflections=False, pass_="width"):
-        self.g = Guide(target_mm=target_mm, tol_mm=tol_mm, limit=limit, rows=rows, pass_=pass_)
+        self._g_args = dict(target_mm=target_mm, tol_mm=tol_mm, limit=limit, rows=rows)
+        self.pass_ = pass_
+        self.g = Guide(pass_=pass_, **self._g_args)
         self.limit, self.lens_views, self.dump = limit, lens_views, dump
         self.reflections = reflections                   # the live reflection check + cue: off unless asked
         self.speaker = Speaker() if speak else None
@@ -777,6 +781,18 @@ class LiveGuide:
                 except queue.Empty:
                     pass
         return cue
+
+    def begin_positioning(self):
+        """Before the recording (weave_qa's start gate): position cues only, to a readable spot."""
+        self.g = Guide(pass_="position", **self._g_args)
+        if self.speaker:
+            self.speaker.say("Hold the camera at the centre.")
+
+    def start_recording(self):
+        """The camera is in place: a fresh grid for the run's own pass, and say so."""
+        self.g = Guide(pass_=self.pass_, **self._g_args)
+        if self.speaker:
+            self.speaker.say("Recording.")
 
     def _draw_loop(self):
         while True:
