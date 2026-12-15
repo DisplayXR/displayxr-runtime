@@ -194,7 +194,10 @@ fake_warm(struct xrt_conversion_plugin_instance *inst, uint32_t cap_id, bool (*i
 		c->state = c->warm_end_state != 0 ? c->warm_end_state : XRT_CONV_STATE_READY;
 		c->progress = c->state == XRT_CONV_STATE_READY ? 1.0f : -1.0f;
 		if (c->state != XRT_CONV_STATE_READY) {
-			c->retryable = 0;
+			c->retryable = c->warm_end_retryable;
+			if (c->warm_end_reason != 0) {
+				c->failure_reason = c->warm_end_reason;
+			}
 			r = XRT_ERROR_FEATURE_NOT_SUPPORTED;
 		}
 	}

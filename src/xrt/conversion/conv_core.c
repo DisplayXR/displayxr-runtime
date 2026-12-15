@@ -372,7 +372,13 @@ start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, bo
 			op->cap_id = cap_id;
 		}
 	}
-	if (op == NULL || op->busy) {
+	if (op == NULL) {
+		return;
+	}
+	if (op->busy) {
+		// This request joins the warm already queued or running. A retry keeps
+		// its mark, or the poll fails the row on the answer it is retrying.
+		op->retry |= retry;
 		return;
 	}
 	memset(&op->cmd, 0, sizeof(op->cmd));

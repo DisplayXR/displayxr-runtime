@@ -57,6 +57,8 @@ struct conv_fake_cap
 	//! State a successful warm ends in (0 = READY); e.g. ABSENT for a provider
 	//! that declares itself unavailable after trying (#2029). retryable 0.
 	uint32_t warm_end_state;
+	uint32_t warm_end_reason;    //!< with warm_end_state: XRT_CONV_FAIL_* reported (0 = unchanged)
+	uint32_t warm_end_retryable; //!< with warm_end_state: retryable reported (default 0)
 	//! A warm of a FAILED capability keeps reporting FAILED while it runs (a
 	//! satellite's cached answer moves only when the host reports) and ends
 	//! READY: the cause of the failure went away.

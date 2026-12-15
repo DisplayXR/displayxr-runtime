@@ -3490,6 +3490,97 @@ TEST_CASE("core: a first warm queued behind a failed sibling fails over at once 
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("core: a retryable network failure prewarms the same provider's next capability", "[conv_lanes]")
+{
+	// The video model cannot be downloaded (retryable, its backoff armed), and
+	// the same provider's photo model serves the task too. Selection falls
+	// through to it; it must warm, or a client waiting for READY before its
+	// first create waits forever.
+	conv_core_config cfg{};
+	cfg.alloc.alloc = cpu_alloc;
+	cfg.alloc.free = cpu_free;
+	cfg.prewarm_on = CONV_PREWARM_INTEREST;
+	cfg.prewarm_task_mask = 1ull << XRT_CONV_TASK_VIEWS_MONO;
+	cfg.tick_ms = 10;
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-open");
+	conv_fake_cap *video =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	video->warm_ms = 5;
+	video->warm_end_state = XRT_CONV_STATE_FAILED;
+	video->warm_end_reason = XRT_CONV_FAIL_NETWORK;
+	video->warm_end_retryable = 1;
+	conv_fake_cap *photo =
+	    conv_fake_add_cap(&f, 2, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	photo->warm_ms = 5;
+
+	conv_core *c = nullptr;
+	REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+	conv_provider_desc d{};
+	d.id = f.id;
+	d.probe_order = 200;
+	d.enabled = true;
+	d.iface = &f.iface;
+	d.inst = conv_fake_inst(&f);
+	REQUIRE(conv_core_add_provider(c, &d) == 0);
+	auto row_of = [&](uint32_t cap) {
+		static conv_registry reg; // big; tests run serially
+		conv_core_copy_registry(c, &reg);
+		const int32_t ri = conv_registry_find_row(&reg, 0, cap);
+		REQUIRE(ri >= 0);
+		return reg.rows[ri].rd;
+	};
+
+	conv_core_hint_interest(c, 7, 0);
+	REQUIRE(wait_until([&] { return row_of(2).state == XRT_CONV_STATE_READY; }, 2000));
+	const auto failed = row_of(1);
+	CHECK(failed.state == XRT_CONV_STATE_FAILED);
+	CHECK(failed.reason == XRT_CONV_FAIL_NETWORK);
+	CHECK(failed.retry_due_ns != 0); // still on its backoff
+	CHECK(conv_core_task_state(c, XRT_CONV_TASK_VIEWS_MONO) == XRT_CONV_STATE_READY);
+	CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+	sleep_ms(200); // 20 ticks
+	CHECK(f.warms == 2u); // once each: no loop, no early retry
+	conv_core_destroy(&c);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a retry that joins the row's queued first warm keeps its retry mark", "[conv_lanes]")
+{
+	// As above, then `conv warm` on the failed-over row while its first warm is
+	// still queued. The retry joins that warm; the provider's old FAILED must
+	// not fail the row again, or the warm's READY lands on a FAILED row and is
+	// dropped.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *views =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	conv_fake_cap *depth =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	views->warm_ms = 1500;
+	depth->warm_ms = 10;
+	depth->warm_recovers = true;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 1000));
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 500));
+
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING);
+		sleep_ms(200); // 20 ticks, the provider still answering its old FAILED
+		CHECK(f.warms == 1u); // its warm is still queued
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_WARMING);
+		CHECK(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 4000));
+		CHECK(f.warms == 2u);
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("core: a platform-absent provider's cold rows are re-checked while it reads retryable", "[conv_lanes]")
 {
 	// NeurD reinstalled under a running service: the respawned host probed
