@@ -36394,8 +36394,31 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 				    "(target = now %+.1f ms)",
 				    (double)(target_ns - (int64_t)os_monotonic_get_ns()) / 1e6);
 			}
+			/*
+			 * One xrLocateViews reaches here several times with the same
+			 * target (tracking state, the view pair, the raw eye set). A
+			 * vendor predictor may keep state per call, so three asks are not
+			 * the same as one: answer the repeats from the first. Keyed on the
+			 * DP and the exact target, and only for 8 ms (an app may locate twice
+			 * in a frame, a few ms apart), so a new frame or a
+			 * new target always asks again. Under the render lock.
+			 */
+			static uint64_t memo_key = 0;
+			static int64_t memo_target_ns = 0;
+			static int64_t memo_at_ns = 0;
+			static struct xrt_eye_positions memo_eyes;
+			const int64_t memo_now_ns = (int64_t)os_monotonic_get_ns();
+			if (memo_key == key && memo_target_ns == target_ns &&
+			    memo_now_ns - memo_at_ns < 8 * (int64_t)U_TIME_1MS_IN_NS) {
+				*out_eyes = memo_eyes;
+				return true;
+			}
 			if (xrt_display_processor_d3d11_get_eye_positions_at(dp, target_ns, out_eyes) &&
 			    out_eyes->valid) {
+				memo_key = key;
+				memo_target_ns = target_ns;
+				memo_at_ns = memo_now_ns;
+				memo_eyes = *out_eyes;
 				return true;
 			}
 		}
