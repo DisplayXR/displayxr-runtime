@@ -852,6 +852,26 @@ with the next report, grid inputs included, rather than mixing eras), or when th
 exceed 200 ms (a wrong `fenceValue`/present-time correlation, logged once on the edge). The
 runtime owns the prediction; the caller only reports timestamps.
 
+**Queue-aware target (`debug.dxr.weave_pf_queue=1`, default off).** The grid judges each weave
+alone, but the caller's frames wait in a present queue, one per vsync. When a frame is late every
+later one lands one refresh later, until the caller leaves a swap out; D, shared by 32 frames,
+follows each such step only about 17 frames later. The queue-aware predictor starts at the
+**newest reported frame**, whose landing is known, and replays the weaves after it: each lands one
+refresh after the one before, or on the first vsync at or after its own start + D, whichever is
+later. So it follows a step as soon as a frame from after the step is reported (2 to 4 weaves).
+Its D is the time an unqueued frame needs: only a frame with an empty vsync before it gives a lower
+limit, the others may have waited. Submits that split one frame (`firstChunk` unset) share a vsync.
+While the grid was exact on more of the last 32 reported frames (by at least 2), the replay is held
+back and the grid's target is stated: a queue that changes depth faster than reports return is
+better not followed. It cannot foresee a slow frame or a left-out swap that no report shows yet.
+
+**Comparing them.** Every predictor is evaluated on every weave and scored against the same
+reports, whichever is published, so one run of one build compares all three: read the
+`weave predictors over 5 s` line. For the order of events, `debug.dxr.weave_pf_trace=1` writes one
+line per 32 weaves with each weave's start, what each predictor stated and where the frame landed;
+`scripts/weave_pf_replay.sh <log>` prints the sequence and run lengths and runs the predictors of
+the current checkout on the same weaves.
+
 **What the three Android routes state.** The in-process Vulkan route (`comp_vk_native_target`)
 publishes the **last measured residual**, raw: one past present's weave-to-scan-out time, not a
 forward vsync. The per-session IPC route (`DXR_ANDROID_OOP_SCANOUT_GRID`) and this route state a
@@ -869,8 +889,10 @@ targets exact at 60 Hz and about **83 %** at 90 Hz.
 | Default | on, but inert until the caller reports (a caller that never chains the struct gets the pre-v21 frame) |
 | Kill switch | `debug.dxr.weave_present_feedback=0` (Android system property, read once per process): nothing published |
 | Grid A/B | `debug.dxr.weave_pf_grid=0` publishes the median for every weave (the v21 rule before #2896). Read per weave, so it can be flipped live within one sitting; each change is logged (`#206: weave present feedback horizon = …`) |
-| Where | `compositor/multi/comp_multi_weave_android.c` (`weave_pf_publish`); filter and grid `compositor/util/comp_weave_present_feedback.h`; tests `tests/tests_comp_weave_present_feedback.cpp` |
-| Log | WARN once when the grid takes over: `#206: weave present feedback — horizon now on the panel's vsync grid: period … ms, deadline offset … ms, …`. INFO every 5 s: `#206: weave->scanout residual over 5 s (present feedback) — n=… median … min … max … rejected …`, `#206: weave horizon over 5 s — mode grid\|median, published grid N / median N / none N; landed on vsync #1 … #4+ …`, and `… stated minus actual scan-out of N weaves …: exact …% late …% early …%, median …, \|err\| p50 … p95 … max …; period …, deadline …, period changes N` |
+| Queue-aware A/B | `debug.dxr.weave_pf_queue=1` publishes the queue-aware target, falling back to what `weave_pf_grid` selects. Default off. Read per weave; each change is logged |
+| Per-weave trace | `debug.dxr.weave_pf_trace=1` (default off, read per weave): one INFO line per 32 weaves, `#206: weave-pf-trace v1 …` (format: `compositor/util/comp_weave_pf_trace.h`; replay: `scripts/weave_pf_replay.sh`) |
+| Where | `compositor/multi/comp_multi_weave_android.c` (`weave_pf_publish`); filter, grid and queue `compositor/util/comp_weave_present_feedback.h`; tests `tests/tests_comp_weave_present_feedback.cpp` |
+| Log | WARN once when the grid takes over: `#206: weave present feedback — horizon now on the panel's vsync grid: period … ms, deadline offset … ms, …`. INFO every 5 s: `#206: weave->scanout residual over 5 s (present feedback) — n=… median … min … max … rejected …`, `#206: weave horizon over 5 s — mode queue\|grid\|median, published grid N / median N / none N; landed on vsync #1 … #4+ …`, and `… stated minus actual scan-out of N weaves …: exact …% late …% early …%, median …, \|err\| p50 … p95 … max …; period …, deadline …, period changes N`, and `#206: weave predictors over 5 s — the same N weaves, exact/late/early: median … grid … queue …; published queue N, queue held back N, queue period … ms, unqueued deadline … ms` |
 | Stage trace | `debug.xrt.DXR_ANDROID_WEAVE_STAGE_TRACE=1` (default off; set before the service starts, #2915): one WARN every 5 s while a client weaves, `weave stages (5 s)`, with p50 / p95 / max of each stage of the synchronous submit handler, the client's IPC calls per weave and the handler thread's nice value. The caller's own submit time minus the handler's `total` is the time spent before the handler runs |
 | Platforms | Android. The Windows / macOS / desktop-Linux weave engines accept the struct and ignore it |
 | Spec | `docs/specs/extensions/XR_DXR_weave.md` §5b-feedback |

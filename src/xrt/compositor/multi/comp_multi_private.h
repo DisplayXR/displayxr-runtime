@@ -49,6 +49,7 @@
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_pf_trace.h"
 #include "util/comp_weave_stage_stats.h"
 #include "xrt/xrt_display_metrics.h"
 #endif
@@ -1067,6 +1068,7 @@ struct multi_compositor
 		 * @{
 		 */
 		struct comp_weave_pf pf;
+		struct comp_weave_pf_trace pf_trace; //!< `debug.dxr.weave_pf_trace=1` (default off)
 		bool pf_seen;            //!< a report arrived on this session: publish from now on
 		bool pf_logged_first;    //!< the one-time WARN for the first accepted report
 		uint64_t pf_last_log_ns; //!< throttle of the periodic summary
