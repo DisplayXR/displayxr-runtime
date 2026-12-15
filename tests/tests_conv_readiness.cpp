@@ -16,8 +16,9 @@
  *  - FAILED(VERSION) is never FAILED(MODEL);
  *  - every retry trigger: registry change, explicit warm, a create for an
  *    unserved task failed > 30 s ago, the network backoff (15 s doubling to
- *    10 min), 30 min after a crash loop; FAILED(RESOURCES) waits for a budget
- *    change; nothing latches.
+ *    10 min), 30 min after a crash loop, the provider reading retryable again
+ *    (the same backoff), the host closing for an update; FAILED(RESOURCES)
+ *    waits for a budget change; nothing latches.
  */
 
 #include "catch_amalgamated.hpp"
@@ -271,12 +272,59 @@ TEST_CASE("conv_readiness: host closed for update -> WARMING(updating), never a 
 	SECTION("cold, terminal and disabled rows are untouched")
 	{
 		for (uint32_t s0 : {(uint32_t)XRT_CONV_STATE_INSTALLED, (uint32_t)XRT_CONV_STATE_EVICTED,
-		                    (uint32_t)XRT_CONV_STATE_FAILED, (uint32_t)XRT_CONV_STATE_DISABLED}) {
+		                    (uint32_t)XRT_CONV_STATE_ABSENT, (uint32_t)XRT_CONV_STATE_DISABLED}) {
 			CAPTURE(s0);
 			conv_readiness c = at(s0);
 			CHECK((fire(c, ev(CONV_EV_HOST_UPDATING, t)) & CONV_RD_IGNORED) != 0);
 			CHECK(c.state == s0);
 		}
+	}
+	SECTION("a FAILED row follows the update: the respawn re-warms it")
+	{
+		// The incident: the closing host's warm reply (a non-retryable LOAD
+		// failure) landed before its exit 20. Without this the row stayed
+		// FAILED with no timer and selection fell through for good.
+		conv_readiness c = at(XRT_CONV_STATE_WARMING);
+		fire(c, ev(CONV_EV_WARM_FAILED, t, 0, XRT_CONV_FAIL_LOAD, false));
+		REQUIRE(c.state == XRT_CONV_STATE_FAILED);
+		REQUIRE(conv_readiness_next_deadline(&c) == 0u);
+		const uint32_t bits = fire(c, ev(CONV_EV_HOST_UPDATING, t + S));
+		CHECK(c.state == XRT_CONV_STATE_WARMING);
+		CHECK(c.reason == CONV_REASON_UPDATING);
+		CHECK_FALSE(c.retryable);
+		CHECK((bits & CONV_RD_CHANGED) != 0);
+		CHECK((bits & CONV_RD_ACT_WARM) != 0);
+		CHECK(conv_readiness_next_deadline(&c) == 0u);
+		fire(c, ev(CONV_EV_WARM_OK, t + 2 * S));
+		CHECK(c.state == XRT_CONV_STATE_READY);
+	}
+	SECTION("a FAILED row on its backoff drops the timer and the backoff")
+	{
+		conv_readiness c = at(XRT_CONV_STATE_WARMING);
+		fire(c, ev(CONV_EV_WARM_FAILED, t, 0, XRT_CONV_FAIL_NETWORK, true));
+		REQUIRE(conv_readiness_next_deadline(&c) != 0u);
+		fire(c, ev(CONV_EV_HOST_UPDATING, t + S));
+		CHECK(c.state == XRT_CONV_STATE_WARMING);
+		CHECK(c.retry_due_ns == 0u);
+		CHECK(c.backoff_ns == 0u);
+	}
+	SECTION("a crash-looped row follows the update with a clean crash history")
+	{
+		conv_readiness c = at(XRT_CONV_STATE_READY);
+		fire(c, ev(CONV_EV_CRASH_LOOP, t));
+		REQUIRE(c.reason == XRT_CONV_FAIL_CRASH_LOOP);
+		c.crash_count = CONV_CRASH_LOOP_COUNT;
+		CHECK((fire(c, ev(CONV_EV_HOST_UPDATING, t + S)) & CONV_RD_ACT_WARM) != 0);
+		CHECK(c.state == XRT_CONV_STATE_WARMING);
+		CHECK(c.crash_count == 0u);
+		CHECK(conv_readiness_next_deadline(&c) == 0u);
+	}
+	SECTION("FAILED(RESOURCES) still waits for a budget change")
+	{
+		conv_readiness c = at(XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_RESOURCES);
+		CHECK(fire(c, ev(CONV_EV_HOST_UPDATING, t)) == CONV_RD_IGNORED);
+		CHECK(c.state == XRT_CONV_STATE_FAILED);
+		CHECK(c.reason == XRT_CONV_FAIL_RESOURCES);
 	}
 }
 
@@ -572,6 +620,89 @@ TEST_CASE("conv_readiness: a host failed terminally fails every live or cold row
 	fire(rr, ev(CONV_EV_WARM_OK, 1004 * S));
 	const uint32_t ready[] = {rr.state};
 	CHECK(conv_legacy_v3_state(ready, 1, true) == CONV_V3_STATE_READY);
+}
+
+TEST_CASE("conv_readiness: a FAILED row the provider calls retryable gets the backoff timer")
+{
+	// A failure recorded without a timer (the warm said "not retryable", or
+	// the provider was mid-install) is retried once the provider says so.
+	conv_readiness r = at(XRT_CONV_STATE_WARMING);
+	uint64_t t = 1001 * S;
+	fire(r, ev(CONV_EV_WARM_FAILED, t, 0, XRT_CONV_FAIL_LOAD, false));
+	REQUIRE(r.state == XRT_CONV_STATE_FAILED);
+	REQUIRE(conv_readiness_next_deadline(&r) == 0u);
+
+	const uint64_t gen0 = r.generation;
+	CHECK(fire(r, ev(CONV_EV_PROVIDER_RETRYABLE, t + S)) == CONV_RD_RETRY_ARMED);
+	CHECK(r.state == XRT_CONV_STATE_FAILED);
+	CHECK(r.reason == XRT_CONV_FAIL_LOAD); // the reason it failed is kept
+	CHECK(r.retryable);
+	CHECK(r.generation == gen0); // no transition
+	CHECK(conv_readiness_next_deadline(&r) == t + S + CONV_BACKOFF_FIRST_NS);
+
+	// Armed once: the poll seeing the same answer again changes nothing.
+	CHECK(fire(r, ev(CONV_EV_PROVIDER_RETRYABLE, t + 2 * S)) == CONV_RD_IGNORED);
+	CHECK(conv_readiness_next_deadline(&r) == t + S + CONV_BACKOFF_FIRST_NS);
+
+	// The timer is the retry.
+	CHECK(fire(r, ev(CONV_EV_TIMER, t + S + CONV_BACKOFF_FIRST_NS - 1)) == CONV_RD_IGNORED);
+	CHECK((fire(r, ev(CONV_EV_TIMER, t + S + CONV_BACKOFF_FIRST_NS)) & CONV_RD_ACT_WARM) != 0);
+	CHECK(r.state == XRT_CONV_STATE_INSTALLED);
+
+	// Failing again the same way doubles the wait, up to 10 min.
+	uint64_t want = CONV_BACKOFF_FIRST_NS;
+	for (int i = 0; i < 8; i++) {
+		CAPTURE(i);
+		t += 1000 * S;
+		fire(r, ev(CONV_EV_WARM_REQUESTED, t));
+		fire(r, ev(CONV_EV_WARM_FAILED, t, 0, XRT_CONV_FAIL_LOAD, false));
+		REQUIRE(conv_readiness_next_deadline(&r) == 0u);
+		fire(r, ev(CONV_EV_PROVIDER_RETRYABLE, t));
+		want = want * 2 > CONV_BACKOFF_MAX_NS ? CONV_BACKOFF_MAX_NS : want * 2;
+		CHECK(conv_readiness_next_deadline(&r) == t + want);
+		fire(r, ev(CONV_EV_TIMER, t + want));
+		REQUIRE(r.state == XRT_CONV_STATE_INSTALLED);
+	}
+	CHECK(want == CONV_BACKOFF_MAX_NS);
+
+	// A registry change starts the backoff over.
+	fire(r, ev(CONV_EV_WARM_REQUESTED, t + 2000 * S));
+	fire(r, ev(CONV_EV_WARM_FAILED, t + 2000 * S, 0, XRT_CONV_FAIL_LOAD, false));
+	fire(r, ev(CONV_EV_REGISTRY_CHANGED, t + 2001 * S));
+	fire(r, ev(CONV_EV_WARM_REQUESTED, t + 2002 * S));
+	fire(r, ev(CONV_EV_WARM_FAILED, t + 2002 * S, 0, XRT_CONV_FAIL_LOAD, false));
+	fire(r, ev(CONV_EV_PROVIDER_RETRYABLE, t + 2003 * S));
+	CHECK(conv_readiness_next_deadline(&r) == t + 2003 * S + CONV_BACKOFF_FIRST_NS);
+
+	SECTION("FAILED(RESOURCES) keeps waiting for a budget change")
+	{
+		conv_readiness c = at(XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_RESOURCES);
+		CHECK(fire(c, ev(CONV_EV_PROVIDER_RETRYABLE, 1001 * S)) == CONV_RD_IGNORED);
+		CHECK_FALSE(c.retryable);
+		CHECK(conv_readiness_next_deadline(&c) == 0u);
+	}
+	SECTION("a FAILED row with its own timer keeps it (crash loop: 30 min)")
+	{
+		conv_readiness c = at(XRT_CONV_STATE_READY);
+		fire(c, ev(CONV_EV_CRASH_LOOP, 1001 * S));
+		const uint64_t due = conv_readiness_next_deadline(&c);
+		REQUIRE(due == 1001 * S + CONV_CRASH_LOOP_RETRY_NS);
+		CHECK(fire(c, ev(CONV_EV_PROVIDER_RETRYABLE, 1002 * S)) == CONV_RD_IGNORED);
+		CHECK(conv_readiness_next_deadline(&c) == due);
+	}
+	SECTION("only FAILED rows are armed")
+	{
+		for (uint32_t s0 = 0; s0 <= XRT_CONV_STATE_EVICTED; s0++) {
+			if (s0 == XRT_CONV_STATE_FAILED) {
+				continue;
+			}
+			CAPTURE(s0);
+			conv_readiness c = at(s0);
+			CHECK(fire(c, ev(CONV_EV_PROVIDER_RETRYABLE, 1001 * S)) == CONV_RD_IGNORED);
+			CHECK(c.state == s0);
+			CHECK(c.retry_due_ns == 0u);
+		}
+	}
 }
 
 TEST_CASE("conv_readiness: a disabled row ignores everything but enable")
