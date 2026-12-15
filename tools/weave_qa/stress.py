@@ -377,6 +377,8 @@ def repeat(a):
             return ch, {}
     videos = {s: video_for(s, ffmpeg=a.ffmpeg) for s in scen}
     ch, results = Checks(), []
+    if why:                                              # recorded, so a PASS says what it left out
+        ch.skip("repeat: live runs", why)
     temp_root = os.path.join(tempfile.gettempdir(), "weave_qa")
     before = set(os.listdir(temp_root)) if os.path.isdir(temp_root) else set()
     for i in range(a.runs):
@@ -424,6 +426,11 @@ def repeat(a):
 # ---- faults
 
 def fault_runs(a):
+    why = live_problem()                                 # before any video is rendered (minutes on a CPU)
+    if why:
+        ch = Checks()
+        ch.add("faults: can run here", False, why)
+        return ch, {"cases": []}
     good = video_for(a.scenario, ffmpeg=a.ffmpeg)
     ff = ["--ffmpeg", a.ffmpeg] if a.ffmpeg else []
     work = os.path.join(a.out, "fault_videos")
@@ -513,10 +520,6 @@ def fault_runs(a):
         return dst
 
     ch, out = Checks(), []
-    why = live_problem()
-    if why:
-        ch.add("faults: can run here", False, why)
-        return ch, {"cases": []}
     only = set(a.only.split(",")) if a.only else None
     for name, expect, about, make in cases:
         if only and not any(o in name for o in only):
@@ -578,7 +581,9 @@ def main():
     res = {"cmd": a.cmd, "passed": ch.ok, "minutes": round((time.time() - t0) / 60, 1), "checks": ch.items, **data}
     with open(os.path.join(a.out, "stress.json"), "w") as f:
         json.dump(res, f, indent=1)
-    print(f"\n{'PASSED' if ch.ok else 'FAILED'}: {sum(c['ok'] for c in ch.items)}/{len(ch.items)} checks, "
+    print(f"\n{'PASSED' if ch.ok else 'FAILED'}: {sum(c['ok'] and not c.get('skipped') for c in ch.items)}/"
+          f"{sum(not c.get('skipped') for c in ch.items)} checks"
+          + (f" ({sum(bool(c.get('skipped')) for c in ch.items)} skipped)" if any(c.get('skipped') for c in ch.items) else "") + ", "
           f"{res['minutes']} min -> {os.path.join(a.out, 'stress.json')}")
     return 0 if ch.ok else 1
 
