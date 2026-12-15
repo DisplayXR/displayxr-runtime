@@ -487,6 +487,24 @@ never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first rele
 | Bump gate | none (an app, not a plug-in) |
 | Needs | runtime v2.74.1 or newer, installed first; camera consent is the runtime's dialog |
 
+## The `marble_demo` field
+
+DXR Marble, `DisplayXR/displayxr-demo-marble`: a tilt-controlled marble maze. It is
+**Android-only** today, like `camera_app`: the release carries one asset,
+`DisplayXRMarble-<X.Y.Z>.apk` (package `com.displayxr.demo.marble`), and there is no
+desktop installer, so `setup-displayxr.{sh,bat}`, the catalog and the desktop bundle
+never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first release
+(v0.1.0), which already existed, so it never went through `FIRST_RELEASE_FIELDS`.
+
+| | |
+|---|---|
+| Android installer app | default (not opt-in): `Catalog.kt` component `marble` in `displayxr-installer` |
+| Android tablet bundle | `build-android-bundle.yml` in `displayxr-installer` downloads it into `apks/3-demos/` |
+| `install-android-bundle.sh` | in the default `COMPONENTS` |
+| Desktop | not installable; `displayxr-installer` lists it in `$IntentionallyUnbundled` |
+| Bump gate | none (an app, not a plug-in) |
+| Later releases | its release workflow dispatches no bump yet, so the pin is moved by hand |
+
 ## The `model_builder` field
 
 The model builder (`conversion-provider-discovery.md` §5.6): the signed tool that
