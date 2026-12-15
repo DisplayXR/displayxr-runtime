@@ -54,7 +54,7 @@ conn_close(struct conn *c)
  * transport failure. @p c stays open for reading the body on success.
  */
 static int
-open_get(struct conn *c, const char *url, const wchar_t *extra_headers)
+open_get(struct conn *c, const char *url, const wchar_t *extra_headers, bool follow)
 {
 	memset(c, 0, sizeof(*c));
 	wchar_t wurl[2048];
@@ -107,9 +107,13 @@ open_get(struct conn *c, const char *url, const wchar_t *extra_headers)
 	if (c->req == NULL) {
 		return -1;
 	}
-	// Never follow a redirect to plain HTTP.
-	DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-	(void)WinHttpSetOption(c->req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
+	// Never follow a redirect to plain HTTP; with !follow, none at all (a 3xx
+	// is then the answer, and no caller takes one for a success).
+	DWORD pol =
+	    follow ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+	if (!WinHttpSetOption(c->req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol)) && !follow) {
+		return -1;
+	}
 	if (!WinHttpSendRequest(c->req, extra_headers ? extra_headers : WINHTTP_NO_ADDITIONAL_HEADERS,
 	                        extra_headers ? (DWORD)-1L : 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
 	    !WinHttpReceiveResponse(c->req, NULL)) {
@@ -143,7 +147,7 @@ dxr_http_get_mem(const char *url, char **out, size_t *out_len, size_t max_len)
 			Sleep(k_backoff_ms[attempt - 1]);
 		}
 		struct conn c;
-		status = open_get(&c, url, L"Cache-Control: no-cache\r\n");
+		status = open_get(&c, url, L"Cache-Control: no-cache\r\n", true);
 		if (status != 200) {
 			conn_close(&c);
 			if (!retryable(status)) {
@@ -223,8 +227,8 @@ range_starts_at(struct conn *c, uint64_t have)
 	return start == (unsigned long long)have;
 }
 
-bool
-dxr_http_get_file(const char *url, const wchar_t *path, uint64_t expect_size, bool octet)
+static bool
+get_file(const char *url, const wchar_t *path, uint64_t expect_size, bool octet, bool follow)
 {
 	for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
 		if (attempt > 0) {
@@ -247,7 +251,7 @@ dxr_http_get_file(const char *url, const wchar_t *path, uint64_t expect_size, bo
 			n += _snwprintf(hdr + n, 256 - n, L"Range: bytes=%llu-\r\n", (unsigned long long)have);
 		}
 		struct conn c;
-		int status = open_get(&c, url, n > 0 ? hdr : NULL);
+		int status = open_get(&c, url, n > 0 ? hdr : NULL, follow);
 		if (status == 200 && have > 0) {
 			// Server ignored the Range: start over.
 			have = 0;
@@ -324,4 +328,16 @@ dxr_http_get_file(const char *url, const wchar_t *path, uint64_t expect_size, bo
 		        (unsigned long long)expect_size);
 	}
 	return false;
+}
+
+bool
+dxr_http_get_file(const char *url, const wchar_t *path, uint64_t expect_size, bool octet)
+{
+	return get_file(url, path, expect_size, octet, true);
+}
+
+bool
+dxr_http_get_file_direct(const char *url, const wchar_t *path, uint64_t expect_size)
+{
+	return get_file(url, path, expect_size, false, false);
 }

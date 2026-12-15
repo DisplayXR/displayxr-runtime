@@ -76,7 +76,7 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
     /// </summary>
     public CatalogAction Action =>
         Catalog is null || Status is RowStatus.NotFromCatalog or RowStatus.PartOfRuntime ? CatalogAction.None
-        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update ? CatalogAction.None
+        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite ? CatalogAction.None
         : Catalog.Action;
 
     /// <summary>
@@ -87,6 +87,16 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
 
     /// <summary>The catalog's detail (what it does, version, licence) can be opened.</summary>
     public bool HasDetail => Catalog is not null && Status is not (RowStatus.NotFromCatalog or RowStatus.PartOfRuntime);
+
+    /// <summary>
+    /// Installed, but something it needs, and the engine does not install with it, is not on this PC:
+    /// said on the row itself, with its vendor's own installer when there is one. Null when nothing is
+    /// missing, or on a row kept from an earlier read.
+    /// </summary>
+    public CatalogPrereq? Missing =>
+        HasDetail && !Stale && Catalog!.IsInstalled ? Catalog.Unmet.FirstOrDefault(p => !p.Installable) : null;
+
+    public string? MissingLine => Missing is { } p ? $"Needs {p.Name}, which is not on this PC yet." : null;
 
     /// <summary>
     /// How an installed row that cannot be removed from here is removed; null when Uninstall is
@@ -111,7 +121,10 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
                 details.Add((g.Key, string.Join(", ", g.Select(f => f.Text))));
             // The catalog's own facts that are not already in its detail (version, size, category, licence are).
             if (catalogFacts && Catalog!.Recommended) details.Add(("Catalog", "Recommended"));
-            return new RowFace(status, PlainStates.Chip(Installed?.State ?? PlainState.None),
+            // Never "Ready" while what it needs is missing. (In use is evidence that it works.)
+            var state = Installed?.State ?? PlainState.None;
+            if (Missing is not null && state is (PlainState.Ready or PlainState.Standby)) state = PlainState.NeedsAttention;
+            return new RowFace(status, PlainStates.Chip(state),
                                catalogFacts && Catalog!.DetectedHere, details);
         }
     }

@@ -203,6 +203,22 @@ comp_layer_accum_zone_3d(struct comp_layer_accum *cla,
 
 
 /*!
+ * This frame's 3D display zones as fractions of a view tile, placed the way the
+ * renderers place them: in a zones frame the tile spans the whole target, and a
+ * zone's rect is in the target's pixels. Clipped to the tile; empty ones are left
+ * out. Returns how many were written, 0 when this is not a zones frame.
+ *
+ * @public @memberof comp_layer_accum
+ */
+uint32_t
+comp_layer_accum_zone_tile_rects(const struct comp_layer_accum *cla,
+                                 uint32_t target_width,
+                                 uint32_t target_height,
+                                 struct xrt_normalized_rect *out,
+                                 uint32_t max);
+
+
+/*!
  * Get a (color) swapchain associated with a layer.
  *
  * @param cla self

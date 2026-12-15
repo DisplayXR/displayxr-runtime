@@ -487,6 +487,24 @@ never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first rele
 | Bump gate | none (an app, not a plug-in) |
 | Needs | runtime v2.74.1 or newer, installed first; camera consent is the runtime's dialog |
 
+## The `marble_demo` field
+
+DXR Marble, `DisplayXR/displayxr-demo-marble`: a tilt-controlled marble maze. It is
+**Android-only** today, like `camera_app`: the release carries one asset,
+`DisplayXRMarble-<X.Y.Z>.apk` (package `com.displayxr.demo.marble`), and there is no
+desktop installer, so `setup-displayxr.{sh,bat}`, the catalog and the desktop bundle
+never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first release
+(v0.1.0), which already existed, so it never went through `FIRST_RELEASE_FIELDS`.
+
+| | |
+|---|---|
+| Android installer app | default (not opt-in): `Catalog.kt` component `marble` in `displayxr-installer` |
+| Android tablet bundle | `build-android-bundle.yml` in `displayxr-installer` downloads it into `apks/3-demos/` |
+| `install-android-bundle.sh` | in the default `COMPONENTS` |
+| Desktop | not installable; `displayxr-installer` lists it in `$IntentionallyUnbundled` |
+| Bump gate | none (an app, not a plug-in) |
+| Later releases | its release workflow dispatches no bump yet, so the pin is moved by hand |
+
 ## The `model_builder` field
 
 The model builder (`conversion-provider-discovery.md` §5.6): the signed tool that
@@ -507,6 +525,23 @@ its own case arm (`^model-builder-v[0-9]+\.[0-9]+\.[0-9]+$`).
 
 `scripts/tests/test_component_tables.py` checks that every pin passes its own
 field's shape in `versions-bump.yml`.
+
+## The `play` field
+
+DXR Play: an app that shows the games on a PC in 3D on a DisplayXR display. Its first
+release (v0.1.3) added the field after `earthview_demo` (through `FIRST_RELEASE_FIELDS`,
+next section). It is an ordinary pinned field since, and no longer in that table or in
+`COMPONENTS_AWAITING_FIRST_RELEASE`. Tags are `vX.Y.Z`. The repository and the asset
+name are `COMPONENT_REPO_play` /
+`COMPONENT_EXE_WINDOWS_play` in `scripts/lib/components.sh`, mirrored in
+`setup-displayxr.bat` and in the generator's table, and a test keeps the three equal.
+
+| | |
+|---|---|
+| Orchestrator | opt-in: `setup-displayxr --with play` (Windows only). `--uninstall` leaves it installed |
+| Bundle | a row that is unticked by default and downloaded when ticked, like Avatar and EarthView |
+| Catalog | schema 2 only: item `dxr-play`, class `app`, never `recommended`, no `detect`. Floor = `min_runtime` in the `kit.json` of the released tag. No `uninstall` rule yet: its silent uninstall is not ready to be run unattended |
+| Bump gate | none (an app, not a plug-in) |
 
 ### A component with no release yet
 
@@ -533,7 +568,8 @@ Everything else is put in place first, and the first release adds the field:
    missing pin stays an error.
 3. `gen_catalog.py` does not list a component that has no pin, and does not touch
    the network for it.
-4. `displayxr-installer` lists the field in `$IntentionallyUnbundled` **before** the
+4. `displayxr-installer` lists the field in `$IntentionallyUnbundled` (or, for a
+   download-on-tick row, in `$CatalogOnWindows`) **before** the
    first release (a change in that repository; it accepts a name that is not in
    `versions.json` yet).
 
@@ -544,8 +580,8 @@ After the first release, delete the name from `FIRST_RELEASE_FIELDS` and from bo
 That second failure is on `main` and on every PR from the moment the bump lands,
 so the cleanup is the next change after a first release, not a later one.
 
-No component is in this state today: the tables are empty, and the mechanism is
-tested on synthetic fields. `leia_conversion` (v0.1.0), `ultraleap` (v0.1.0,
+`play` is in this state today (the mechanism itself is tested on synthetic fields).
+`leia_conversion` (v0.1.0), `ultraleap` (v0.1.0,
 inserted after `leia_conversion`, so the two provider pins sit together) and
 `tracking_open` (v0.2.0, inserted after `conversion_open`, the other open
 provider) each went through it: their first release added the field, and the

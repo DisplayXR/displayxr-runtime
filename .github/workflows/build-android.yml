@@ -257,7 +257,14 @@ jobs:
       # missing, and a failed panel-memory read is no longer cached across a
       # config upgrade. Released headers and loader exports are the same as
       # v0.10.108. versions.json cnsdk_services moves with it.
-      CNSDK_TAG: v0.10.112
+      # v0.10.123: matches leia-plugin v2.31.5 (built against
+      # cnsdk-android-0.10.123+230.3db01ad). Per-eye crosstalk model on by
+      # default with a built-in per-model crosstalkProfile from the
+      # display-config service (CNSDK #800, #801), InterlacedSurfaceView pacing
+      # (#793), opt-in NPU landmarks (#798). Released headers add only two
+      # optional interlacer entries; loader exports are the same 183 symbols.
+      # versions.json cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.123
 
     steps:
 

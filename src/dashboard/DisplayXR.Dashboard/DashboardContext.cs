@@ -25,9 +25,22 @@ public sealed class DashboardContext
     {
         Feed = feed;
         CliInfo = cli;
-        Cli = runner ?? cli;
+        Cli = _pausable = new PausableProcessSource(runner ?? cli);
         HotkeySuspend = new HotkeySuspend(Cli);
         Catalog = new CatalogService(engine ?? new DxrGetEngine(cli.CliPath), Cli);
+    }
+
+    private readonly PausableProcessSource _pausable;
+
+    /// <summary>
+    /// No <c>displayxr-cli</c> of ours runs or starts while held: each loads the hands plug-in and with it
+    /// LeapC.dll, which Ultraleap's installer then cannot replace. The service is not touched: that
+    /// installer closes and restarts it itself.
+    /// </summary>
+    private void HoldCli(bool hold)
+    {
+        Feed.SetHeldBack(hold);
+        if (hold) _pausable.Pause(); else _pausable.Resume();
     }
 
     // ── Catalog (ADR-064 step 8) ────────────────────────────────────────────
@@ -105,7 +118,22 @@ public sealed class DashboardContext
     public async Task RunCatalogAsync(CatalogVerb verb, CatalogItem item)
     {
         if (CatalogBusy) return;
-        var op = new CatalogOperation(item.Id, item.Name, verb, DateTime.Now);
+        // Third-party licence acceptance (dxr-get.md): before anything runs, a prerequisite whose
+        // licence is not accepted on this machine is shown in the licence dialog. Cancel = nothing runs.
+        IReadOnlyList<TermsAcceptance>? accepted = null;
+        if (verb != CatalogVerb.Uninstall && LicenceGate.Needed(item.Prerequisites) is { Count: > 0 } need)
+        {
+            accepted = await AskLicencesAsync(item, need);
+            if (accepted is null)
+            {
+                CatalogResult = (item.Id, LicenceDeclined(item));
+                CatalogResultVerb = verb;
+                Bump();
+                return;
+            }
+        }
+        // Said of what is installed: the prerequisite, when only it is (the item is current).
+        var op = new CatalogOperation(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb, DateTime.Now);
         CatalogOp = op;
         CatalogResult = null;
         Bump();
@@ -119,7 +147,20 @@ public sealed class DashboardContext
                 op.Phase = p;
                 Bump();
             });
-            outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token));
+            outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token, accepted));
+            // The engine still wants an acceptance (the list was stale, or the terms were revised
+            // since it was read): ask once, from the engine's own plan, and run again.
+            if (outcome.ExitCode == CatalogExit.NeedsAcceptance && verb != CatalogVerb.Uninstall
+                && outcome.AcceptanceNeeded is { Count: > 0 } more && !op.StopWaiting.IsCancellationRequested)
+            {
+                var again = await AskLicencesAsync(item, more);
+                if (again is null) outcome = LicenceDeclined(item);
+                else
+                {
+                    var all = (accepted ?? Array.Empty<TermsAcceptance>()).Where(a => !again.Any(b => b.Name == a.Name)).Concat(again).ToArray();
+                    outcome = await Task.Run(() => Catalog.RunAsync(verb, item, Phase, op.StopWaiting.Token, all));
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -134,7 +175,7 @@ public sealed class DashboardContext
         if (outcome.StillRunning is { IsCompleted: false } running)
         {
             // The wait ended, the engine did not: nothing else may start until it has (it takes no lock).
-            var background = new CatalogBackground(item.Id, item.Name, verb);
+            var background = new CatalogBackground(item.Id, verb == CatalogVerb.Install ? item.InstallSubject : item.Name, verb);
             CatalogBackground = background;
             Bump();
             _ = WatchBackgroundAsync(background, running, item);
@@ -146,6 +187,97 @@ public sealed class DashboardContext
     }
 
     /// <summary>
+    /// Open the vendor's own installer of a missing prerequisite (dxr-get.md § A vendor's own
+    /// installer). One at a time with installs, like them always ending in an outcome the page shows.
+    /// </summary>
+    public Task RunVendorSetupAsync(CatalogItem item, CatalogPrereq p) =>
+        p.VendorSetup is not { } v ? Task.CompletedTask
+            : VendorOperationAsync(item, p, v, p.Name, new VendorDownload(v.Size, DateTime.UtcNow), (phase, stop) => Catalog.RunVendorSetupAsync(item, p, phase, stop));
+
+    /// <summary>Only the last step, when it was declined or failed (<see cref="VendorFinish"/>).</summary>
+    public Task FinishVendorSetupAsync(VendorFinish f) =>
+        VendorOperationAsync(f.Item, f.Prereq, f.Setup, f.Item.Name, null, (phase, stop) => Catalog.FinishVendorSetupAsync(f, phase, stop));
+
+    private async Task VendorOperationAsync(CatalogItem item, CatalogPrereq p, VendorSetup v, string name, VendorDownload? download,
+                                            Func<Action<string>, System.Threading.CancellationToken, Task<CatalogOutcome>> work)
+    {
+        if (CatalogBusy) return;
+        var op = new CatalogOperation(item.Id, name, CatalogVerb.Install, DateTime.Now) { Download = download };
+        CatalogOp = op;
+        CatalogResult = null;
+        Bump();
+        CatalogOutcome outcome;
+        try
+        {
+            DashboardLog.Info($"catalog: vendor-setup {v.Id}");
+            HoldCli(true);
+            outcome = await Task.Run(() => work(t => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!ReferenceEquals(CatalogOp, op)) return;
+                if (t != v.Phase) op.Download = null; // past the vendor's part
+                op.Phase = t;
+                Bump();
+            }), op.StopWaiting.Token));
+        }
+        catch (Exception ex)
+        {
+            outcome = VendorSetupText.NotStarted(p, v);
+            DashboardLog.Error("vendor-setup", ex);
+        }
+        finally { HoldCli(false); } // whatever the end: done, failed, no longer waited for
+        DashboardLog.Info($"catalog: vendor-setup {v.Id} -> {(outcome.Ok ? "ok" : "not done")} (exit {outcome.ExitCode?.ToString() ?? "-"}): {outcome.Title}");
+        CatalogOp = null;
+        CatalogResult = (item.Id, outcome);
+        CatalogResultVerb = CatalogVerb.Install;
+        op.StopWaiting.Dispose();
+        if (outcome.StillRunning is { IsCompleted: false } running)
+        {
+            var background = new CatalogBackground(item.Id, p.Name, CatalogVerb.Install);
+            CatalogBackground = background;
+            Bump();
+            _ = WatchBackgroundAsync(background, running, item, code => outcome.Finish is { } f
+                ? Task.FromResult(VendorSetupText.Finished(f, code)) : Catalog.JudgeVendorSetupAsync(code, item, p, v));
+            return;
+        }
+        Bump();
+        await LoadCatalogAsync(force: true);
+        if (outcome.Changed && item.PolicyClass is { } cls) await LoadPolicyAsync(cls, force: true);
+    }
+
+    /// <summary>
+    /// Shows the licence dialog: set by the page that owns a window (the Components page). It returns
+    /// what the user accepted, or null (Cancel, or no window to ask in): then nothing is installed.
+    /// </summary>
+    public Func<CatalogItem, IReadOnlyList<CatalogPrereq>, Task<IReadOnlyList<TermsAcceptance>?>>? LicencePrompt { get; set; }
+
+    private async Task<IReadOnlyList<TermsAcceptance>?> AskLicencesAsync(CatalogItem item, IReadOnlyList<CatalogPrereq> need)
+    {
+        if (LicencePrompt is not { } ask)
+        {
+            DashboardLog.Warn($"catalog: {item.Id} needs a licence accepted and there is no window to ask in");
+            return null;
+        }
+        try
+        {
+            var got = await ask(item, need);
+            DashboardLog.Info($"catalog: {item.Id}: licence {(got is null ? "not accepted" : "accepted: " + string.Join(", ", got.Select(a => a.Name)))}");
+            return got;
+        }
+        catch (Exception ex)
+        {
+            DashboardLog.Error("licence dialog", ex);
+            return null;
+        }
+    }
+
+    /// <summary>The licence dialog was cancelled: nothing ran. Said for what was asked (an installed item
+    /// whose prerequisite was to be added is still installed).</summary>
+    public static CatalogOutcome LicenceDeclined(CatalogItem item) => new(false, Level.Info, "Nothing was changed",
+        item.Action == CatalogAction.InstallPrerequisite && item.MissingPrerequisite is { } p
+            ? $"{p.Name} was not installed: its licence was not accepted. {item.Name} stays installed as it is. Start again whenever you like."
+            : $"{item.Name} was not installed: the licence of what it installs with it was not accepted. Start again whenever you like.");
+
+    /// <summary>
     /// The engine run whose wait ended (Stop waiting, or the timeout) while the engine was still at
     /// work. While it is set, Install / Update / Uninstall stay disabled. Cleared when the process is
     /// known to have exited, or by Refresh (the list then shows where things stand).
@@ -155,10 +287,15 @@ public sealed class DashboardContext
     /// <summary>An install, update or uninstall is in flight or still finishing: no other may start.</summary>
     public bool CatalogBusy => CatalogOp is not null || CatalogBackground is not null;
 
-    private async Task WatchBackgroundAsync(CatalogBackground background, Task<int> running, CatalogItem item)
+    private async Task WatchBackgroundAsync(CatalogBackground background, Task<int> running, CatalogItem item,
+                                            Func<int, Task<CatalogOutcome>>? judge = null)
     {
         CatalogOutcome outcome;
-        try { outcome = CatalogExit.Describe(background.Verb, await running, background.Name); }
+        try
+        {
+            int code = await running;
+            outcome = judge is null ? CatalogExit.Describe(background.Verb, code, background.Name) : await judge(code);
+        }
         catch (Exception ex)
         {
             outcome = CatalogExit.StartFailed(ex.Message);

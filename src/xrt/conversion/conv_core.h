@@ -372,7 +372,11 @@ xrt_result_t
 conv_core_stream_set_priority(struct conv_core *core, uint64_t stream_id, uint32_t priority);
 
 /*! Producer, step 1: pick an input slot (latest-wins: may drop a pending
- *  frame) and get runtime-allocated images to snapshot into. */
+ *  frame) and get runtime-allocated images to snapshot into.
+ *  Every successful begin MUST be followed by exactly one commit_submit or
+ *  abort_submit for that slot: until then the slot pins the stream, so a
+ *  destroyed stream is never freed under the writer -- and an unpaired begin
+ *  keeps it forever. Waits (bounded) while the stream is being rebound. */
 xrt_result_t
 conv_core_stream_begin_submit(struct conv_core *core,
                               uint64_t stream_id,

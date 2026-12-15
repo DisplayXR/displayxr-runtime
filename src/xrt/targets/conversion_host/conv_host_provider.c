@@ -160,6 +160,23 @@ host_notify_changed(uint32_t cap_id)
 	cfg_unlock();
 }
 
+/*!
+ * The model store's live policy (conv_store_policy_fn). This process outlives a
+ * policy change: the user accepts a licence, builds the model and turns
+ * `AllowResearchOnly` on -- or off again -- while it runs, and no message tells
+ * it (the service's watch refreshes the service's own store and core).
+ */
+static bool
+host_read_store_policy(void *user, struct conv_store_policy *out)
+{
+	(void)user;
+	struct target_conv_policy policy;
+	target_conv_policy_read_store(&policy);
+	out->allow_downloads = policy.allow_downloads;
+	out->allow_research_only = policy.allow_research_only;
+	return true;
+}
+
 static void
 init_iface(void)
 {
@@ -230,7 +247,9 @@ conv_host_provider_config_from_registration(const char *provider_id, uint64_t ad
 	conv_host_provider_set_config(provider_id, mine != NULL ? mine->settings : NULL,
 	                              mine != NULL ? mine->setting_count : 0, adapter_luid);
 	// Its own packs only, under the policy as this process reads it (the
-	// service's environment: the supervisor spawns the host with it).
+	// service's environment: the supervisor spawns the host with it), now and
+	// whenever the store decides on it.
+	conv_store_host_set_policy_source(host_read_store_policy, NULL);
 	struct target_conv_policy policy;
 	target_conv_policy_read(&policy);
 	target_conv_store_configure(mine, mine != NULL ? 1 : 0, &policy);

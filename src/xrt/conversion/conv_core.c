@@ -144,6 +144,9 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 
 	if ((r & CONV_RD_CHANGED) != 0) {
 		core->status_gen++;
+		if (provider < CONV_REGISTRY_MAX_PROVIDERS) {
+			core->hosts[provider].change_count++;
+		}
 		U_LOG_W("[conv] %s cap %u (%s): %s -> %s%s%s", core->reg.providers[provider].id, cap_id,
 		        conv_task_name(row->cap.task), conv_state_name(prev), conv_state_name(row->rd.state),
 		        row->rd.reason != 0 ? " reason=" : "",
@@ -289,9 +292,10 @@ warm_done(struct conv_host_cmd *cmd)
 	// bumping its epoch: that is the crash path's (WARMING(restarting), re-warm
 	// on RESTORED), never a warm failure of the capability.
 	// A warm refused because the host is down (CONV_CMD_HOST_DOWN) is the same:
-	// RESTORED re-warms the row.
+	// RESTORED re-warms the row. So is one whose channel broke under it
+	// (CONV_CMD_HOST_LOST): the epoch moves only once the exit is seen, later.
 	const bool casualty = cmd->result != XRT_SUCCESS && host != NULL &&
-	                      (conv_host_get_epoch(host) != op->epoch || (cmd->blocked & CONV_CMD_HOST_DOWN) != 0);
+	                      (conv_host_get_epoch(host) != op->epoch || (cmd->blocked & (CONV_CMD_HOST_DOWN | CONV_CMD_HOST_LOST)) != 0);
 	const bool have_state =
 	    !casualty && host != NULL && conv_host_get_state(host, op->cap_id, &st) == XRT_SUCCESS;
 
@@ -465,7 +469,15 @@ host_event_locked(struct conv_core *core, const struct conv_host_evq_entry *e, u
 		// RESTORED too; an orderly exit is respawned by the next demand, so
 		// the next warm must be allowed to reach it.
 		hs->down = crash || update;
+		// A row an orderly exit leaves WARMING lost its warm to that exit (it
+		// raced it), and nothing else asks again: re-warm it, which respawns
+		// the host. After a crash or an update RESTORED does.
 		hs->rewarm = false;
+		for (uint32_t i = 0; i < core->reg.row_count && !hs->down; i++) {
+			hs->rewarm |= core->reg.rows[i].provider == p &&
+			              core->reg.rows[i].rd.state == XRT_CONV_STATE_WARMING;
+		}
+		hs->updated = update;
 		hs->restarts++;
 		// A declined probe (exit 16), a failed negotiate (11) or an ABI reject (10) is not a crash (#2246).
 		const char *how = crash ? conv_host_exit_label(e->detail) : update ? "closed for update" : NULL;
@@ -498,6 +510,20 @@ host_event_locked(struct conv_core *core, const struct conv_host_evq_entry *e, u
 	case CONV_HOST_EV_RESTORED:
 		hs->down = false;
 		hs->rewarm = true;
+		if (hs->updated) {
+			// The host was closed so that a fresh one sees what changed (a
+			// model built meanwhile): an ABSENT answer of the old process
+			// does not count for the new one, whose describe says again.
+			for (uint32_t i = 0; i < core->reg.row_count; i++) {
+				if (core->reg.rows[i].provider == p &&
+				    core->reg.rows[i].rd.state == XRT_CONV_STATE_ABSENT) {
+					struct conv_readiness_event ev = mk_ev(CONV_EV_REGISTRY_CHANGED, t);
+					apply_locked(core, i, &ev);
+					core->prewarm_after_describe = true;
+				}
+			}
+			hs->updated = false;
+		}
 		core->reg.providers[p].host_failed_reason = 0;
 		core->redescribe[p] = true; // the fresh process's describe, then the re-warm
 		U_LOG_W("[conv] provider %s: host process back (epoch %u); re-warming", id,
@@ -783,6 +809,9 @@ describe_locked(struct conv_core *core, uint32_t provider)
 	if (host != NULL) {
 		conv_host_refresh_caps(host);
 		core->hosts[provider].generation_seen = conv_host_get_generation(host);
+	}
+	if (provider < CONV_REGISTRY_MAX_PROVIDERS) {
+		core->hosts[provider].change_count++;
 	}
 	core->conv_gen++;
 	core->status_gen++;
@@ -1971,7 +2000,8 @@ conv_core_create(const struct conv_core_config *cfg, struct conv_core **out_core
 	core->next_stream_id = 1;
 	core->next_job_id = 1;
 	if (os_mutex_init(&core->registry_mtx) != 0 || os_cond_init(&core->ctrl_cond) != 0 ||
-	    os_mutex_init(&core->streams_mtx) != 0 || os_mutex_init(&core->jobs_mtx) != 0 ||
+	    os_mutex_init(&core->streams_mtx) != 0 || os_cond_init(&core->rebind_cond) != 0 ||
+	    os_mutex_init(&core->jobs_mtx) != 0 ||
 	    os_mutex_init(&core->eyes_mtx) != 0 ||
 	    os_mutex_init(&core->evq_mtx) != 0) {
 		free(core);
@@ -2070,6 +2100,7 @@ conv_core_destroy(struct conv_core **core_ptr)
 	os_cond_destroy(&core->ctrl_cond);
 	os_mutex_destroy(&core->evq_mtx);
 	os_mutex_destroy(&core->jobs_mtx);
+	os_cond_destroy(&core->rebind_cond);
 	os_mutex_destroy(&core->streams_mtx);
 	os_mutex_destroy(&core->registry_mtx);
 	free(core);

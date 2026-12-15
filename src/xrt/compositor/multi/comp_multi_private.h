@@ -1442,6 +1442,25 @@ struct multi_compositor
 		//! XR_DXR_lift §6: lifted weave rects (comp_multi_weave_lift.h).
 		struct comp_multi_weave_lift lift;
 
+		/*!
+		 * @name Deferred lift completion (DXR_LINUX_WEAVE_LIFT_ASYNC, default on)
+		 * After a SYNCHRONOUS weave (stage A, or stage B without SYNC_FD — every
+		 * NVIDIA submit) comp_multi_weave_lift_complete runs on lift_oth after
+		 * the IPC reply instead of before it: it hands the snapshot to its
+		 * conversion stream with a submit + host wait of its own, which kept the
+		 * present-owner waiting past its frame. Every submit, and teardown, joins
+		 * it first (weave_lift_join), so _begin never sees a frame still in
+		 * flight. lift_job and the stats are guarded by lift_oth's mutex.
+		 * @{
+		 */
+		struct os_thread_helper lift_oth;
+		bool lift_oth_initialized;
+		bool lift_oth_failed; //!< the thread did not start: complete inline (latched)
+		bool lift_job;        //!< a completion is queued or running on lift_oth
+		int64_t lift_async_ns_sum, lift_async_ns_max, lift_join_ns_sum;
+		uint32_t lift_async_n;
+		//! @}
+
 		//! #2207: file-trigger capture (input / atlas / woven PNGs) —
 		//! comp_multi_weave_capture.h. Guarded by the weave mutex.
 		struct comp_multi_weave_capture capture;

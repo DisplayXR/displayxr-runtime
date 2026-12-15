@@ -82,10 +82,9 @@ class FirstRelease(unittest.TestCase):
             self.assertNotIn(field, real, f"{field} is pinned now: remove it from FIRST_RELEASE_FIELDS")
 
     def test_the_real_table_is_what_this_file_assumes(self):
-        # No component awaits its first release today (`tracking_open` was the
-        # last, until v0.2.0 added its field), so every case here runs on
-        # synthetic fields. If a real entry is added, keep these cases on
-        # fixtures and update this assertion. `synth` is this class's fixture.
+        # No component awaits its first release. The cases here run on synthetic
+        # fields: keep them on fixtures and update this assertion when the table
+        # changes. `synth` is this class's fixture.
         self.assertEqual(REAL_FIRST_RELEASE_FIELDS, {})
         self.assertIn("leia_conversion", PINNED)
         self.assertNotIn("synth", PINNED)
@@ -194,6 +193,18 @@ class FirstRelease(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), len(real.splitlines()))
         with self.assertRaises(ValueError):
             avb.apply(PINNED, "tracking_open", "v0.2.1")
+
+    def test_play_left_the_table_after_v0_1_3(self):
+        # play's first release (v0.1.3) added its field; it now bumps in place on
+        # the real file and is refused where it is absent.
+        self.assertNotIn("play", avb.FIRST_RELEASE_FIELDS)
+        real = (REPO_ROOT / "versions.json").read_text(encoding="utf-8")
+        self.assertIn('"play"', real)
+        text, what = avb.apply(real, "play", "v9.9.9")
+        self.assertEqual(what, "bumped")
+        self.assertEqual(len(text.splitlines()), len(real.splitlines()))
+        with self.assertRaises(ValueError):
+            avb.apply(PINNED, "play", "v0.1.4")
 
     def test_real_file_accepts_a_first_release_field(self):
         # The insertion path on the real file, with synthetic fields: one whose

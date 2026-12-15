@@ -16,6 +16,7 @@
 #   ./scripts/setup-displayxr.sh --with leia-conversion  # also the Leia conversion provider (opt-in; no macOS build)
 #   ./scripts/setup-displayxr.sh --with ultraleap    # also the Ultraleap hands provider (opt-in; no macOS build)
 #   ./scripts/setup-displayxr.sh --with open-tracking  # also the open camera tracking provider (opt-in; uses the camera)
+#   ./scripts/setup-displayxr.sh --with play         # also DXR Play (opt-in; Windows-only)
 #   ./scripts/setup-displayxr.sh --with-demos        # also install each demo's prebuilt release
 #   ./scripts/setup-displayxr.sh --with-demo-sources # also clone each demo's source into demos/
 #   ./scripts/setup-displayxr.sh --dry-run           # print plan, install nothing
@@ -50,6 +51,7 @@ WITH_BROWSER=0
 WITH_LEIA_CONVERSION=0
 WITH_ULTRALEAP=0
 WITH_OPEN_TRACKING=0
+WITH_PLAY=0
 WITH_DEMOS=0
 WITH_DEMO_SOURCES=0
 DRY_RUN=0
@@ -80,6 +82,8 @@ Usage: $0 [flags]
                     Also install the open camera tracking provider: head, eye
                     and hand tracking from the built-in camera, with open
                     models. Opt-in because it uses the camera.
+  --with play       Also install DXR Play, which shows the games on a PC in
+                    3D. Windows-only, so this warn+skips here.
   --with-demos      Also install each demo's prebuilt release asset
                     (no build needed — same install path as the runtime).
                     Demos without a release asset for this OS are skipped.
@@ -109,8 +113,9 @@ while [ $# -gt 0 ]; do
                 leia-conversion) WITH_LEIA_CONVERSION=1 ;;
                 ultraleap) WITH_ULTRALEAP=1 ;;
                 open-tracking) WITH_OPEN_TRACKING=1 ;;
-                "") err "--with requires an argument (one of: mcp, browser, leia-conversion, ultraleap, open-tracking)"; exit 2 ;;
-                *)  err "Unknown --with target: $1 (supported: mcp, browser, leia-conversion, ultraleap, open-tracking)"; exit 2 ;;
+                play) WITH_PLAY=1 ;;
+                "") err "--with requires an argument (one of: mcp, browser, leia-conversion, ultraleap, open-tracking, play)"; exit 2 ;;
+                *)  err "Unknown --with target: $1 (supported: mcp, browser, leia-conversion, ultraleap, open-tracking, play)"; exit 2 ;;
             esac
             ;;
         --with-demos)        WITH_DEMOS=1 ;;
@@ -233,6 +238,7 @@ COMPONENTS=(runtime)
 [ "$WITH_LEIA_CONVERSION" -eq 1 ] && COMPONENTS+=(leia_conversion)
 [ "$WITH_ULTRALEAP" -eq 1 ] && COMPONENTS+=(ultraleap)
 [ "$WITH_OPEN_TRACKING" -eq 1 ] && COMPONENTS+=(tracking_open)
+[ "$WITH_PLAY" -eq 1 ] && COMPONENTS+=(play)
 
 install_component() {
     local name="$1"

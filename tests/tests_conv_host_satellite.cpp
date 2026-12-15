@@ -23,10 +23,13 @@
 
 #include "conv_host_args.h"
 #include "conv_host_chan.h"
+#include "conv_host_provider.h"
 #include "conv_host_shm.h"
 
 #include "conversion/conv_host_wire.h"
+#include "conversion/conv_model_store.h"
 #include "os/os_process.h"
+#include "target_conv_status.h"
 #include "util/u_shm_ring.h"
 #include "xrt/xrt_conversion_plugin.h"
 
@@ -318,7 +321,7 @@ make_wake(os_wake &mine, uint64_t &for_host)
 }
 
 bool
-handshake(Host &h, uint32_t *out_caps = nullptr)
+handshake(Host &h, uint32_t *out_caps = nullptr, const char *provider_id = "sim-conversion")
 {
 	conv_host_wire_frame f;
 	std::vector<uint8_t> pl;
@@ -329,7 +332,7 @@ handshake(Host &h, uint32_t *out_caps = nullptr)
 	if (!conv_host_wire_receive(&hello, sizeof(hello), pl.data(), f.payload_bytes)) {
 		return false;
 	}
-	CHECK(std::string(hello.provider_id) == "sim-conversion");
+	CHECK(std::string(hello.provider_id) == provider_id);
 	CHECK(hello.provider_api_version == XRT_CONVERSION_PLUGIN_API_VERSION_CURRENT);
 	if (out_caps != nullptr) {
 		*out_caps = hello.capability_count;
@@ -349,6 +352,13 @@ sim_args(Host &h)
 
 } // namespace
 
+
+TEST_CASE("conv_host_idle_ns: a call that ends after the clock was read is not an idle host", "[conv_host]")
+{
+	CHECK(conv_host_idle_ns(5000, 2000) == 3000u);
+	CHECK(conv_host_idle_ns(5000, 5000) == 0u);
+	CHECK(conv_host_idle_ns(5000, 5001) == 0u); // wrapped to 584 years: the host exited mid-work
+}
 
 TEST_CASE("conv_host_args: the supervisor's command line", "[conv_host]")
 {
@@ -479,7 +489,7 @@ TEST_CASE("conv_host: a per-user setting (conv set) reaches the satellite provid
 	                 h.parent_arg(), "--idle-exit-ms", "1500"}));
 	REQUIRE(h.chan != nullptr);
 	uint32_t caps = 0;
-	REQUIRE(handshake(h, &caps)); // probe() declined (exit 11) before the fix: ENABLE unseen
+	REQUIRE(handshake(h, &caps, "sim-conversion-test")); // probe() declined (exit 11) before the fix: ENABLE unseen
 	CHECK(caps >= 1);
 	// Nothing bound: the host leaves on its own.
 	CHECK(h.wait_exit(15000) == CONV_HOST_EXIT_ORDERLY);
@@ -689,6 +699,100 @@ TEST_CASE("conv_host: the satellite answers get_path(SCRATCH) with the provider'
 #endif
 	CHECK(h.wait_exit(15000) == CONV_HOST_EXIT_ORDERLY);
 }
+
+#ifndef _WIN32
+TEST_CASE("conv_host: AllowResearchOnly turned on or off while the host runs reaches its model store", "[conv_host]")
+{
+	// The host's own configuration path, in this process: registration row,
+	// policy file, host ops. (POSIX: the registration and the per-user policy are
+	// files under a directory of this test; Windows reads HKLM / HKCU.)
+	namespace fs = std::filesystem;
+	const fs::path dir =
+	    fs::temp_directory_path() /
+	    ("dxr_conv_policy_live_" +
+	     std::to_string((unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count()));
+	struct EnvVar
+	{
+		std::string name, saved;
+		bool had;
+		EnvVar(const char *n, const std::string &v) : name(n)
+		{
+			const char *old = getenv(n);
+			had = old != nullptr;
+			saved = had ? old : "";
+			set_env(n, v.c_str());
+		}
+		~EnvVar()
+		{
+			set_env(name.c_str(), had ? saved.c_str() : nullptr);
+		}
+	};
+	struct Cleanup
+	{
+		fs::path p;
+		~Cleanup()
+		{
+			conv_store_host_set_policy_source(nullptr, nullptr);
+			conv_store_host_shutdown();
+			std::error_code ec;
+			fs::remove_all(p, ec);
+		}
+	} cleanup{dir};
+	fs::create_directories(dir / "plugins");
+	EnvVar e_home("HOME", dir.string()); // the per-user policy dir (macOS)
+	EnvVar e_xdg("XDG_DATA_HOME", (dir / "data").string());
+	EnvVar e_search("XRT_PLUGIN_SEARCH_PATH", (dir / "plugins").string());
+	EnvVar e_only("DXR_PLUGIN_SEARCH_PATH_ONLY", "1");
+	EnvVar e_root("DXR_CONV_MODELS_ROOT", (dir / "Models").string());
+
+	const std::string sha(64, 'a');
+	std::ofstream(dir / "plugins" / "local.models.json")
+	    << R"({ "schema": 2, "pack": "local", "provider": "policy-live", "models": [ { "name": "built",
+	  "version": "1.0.0", "task": "splats-mono",
+	  "local_build": { "script": "scripts/export_model.py", "deterministic": true },
+	  "license": { "spdx": "LicenseRef-research", "commercial": false },
+	  "variants": [ { "id": "int4", "files": [ { "format": "onnx", "sha256": ")"
+	    << sha << R"(", "size": 4 } ] } ] } ] })";
+	std::ofstream(dir / "plugins" / "100-policy-live-conversion-provider.json")
+	    << R"({ "file_format_version": "1.0", "plugin": { "id": "policy-live", "binary_path": ")"
+	    << (dir / "plugins" / "none.so").string() << R"(", "packs": [ "local.models.json" ] } })";
+
+	conv_host_provider_config_from_registration("policy-live", 0);
+	const xrt_conversion_plugin_host_iface *host = conv_host_provider_host_iface();
+	const char *ref = "local/built/int4";
+	auto resolve = [&]() {
+		xrt_conv_model_location loc = {};
+		loc.struct_size = sizeof(loc);
+		REQUIRE(host->model_resolve(ref, &loc));
+		return loc;
+	};
+
+	// Before the opt-in: refused by policy.
+	CHECK_FALSE(host->model_request(ref));
+	CHECK(resolve().failure_reason == XRT_CONV_FAIL_POLICY);
+
+	// What the Dashboard does: the opt-in, then the build, in other processes.
+	char opt_in[1024];
+	REQUIRE(target_conv_research_file_path(opt_in, sizeof(opt_in), true));
+	REQUIRE(std::string(opt_in).rfind(dir.string(), 0) == 0);
+	std::ofstream(opt_in) << "1\n";
+	CHECK_FALSE(host->model_request(ref)); // allowed, but not built yet
+	CHECK(resolve().failure_reason == XRT_CONV_FAIL_MODEL);
+	fs::create_directories(dir / "Models" / "blobs");
+	std::ofstream(dir / "Models" / "blobs" / sha) << "blob";
+	std::ofstream(dir / "Models" / "blobs" / (sha + ".ok")) << sha << " 4\n";
+	CHECK(resolve().state == XRT_CONV_STATE_READY);
+	CHECK(host->model_request(ref));
+
+	// The opt-out reaches the running host as well.
+	fs::remove(opt_in);
+	const xrt_conv_model_location off = resolve();
+	CHECK(off.state == XRT_CONV_STATE_ABSENT);
+	CHECK(off.failure_reason == XRT_CONV_FAIL_POLICY);
+	CHECK(off.path[0] == '\0');
+	CHECK_FALSE(host->model_request(ref));
+}
+#endif
 
 TEST_CASE("conv_host: a warmed capability counts as bound; no idle exit until it is evicted", "[conv_host]")
 {

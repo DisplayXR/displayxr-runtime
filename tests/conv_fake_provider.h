@@ -74,11 +74,15 @@ struct conv_fake_provider
 	struct conv_fake_cap caps[CONV_FAKE_MAX_CAPS];
 	uint64_t generation;
 	uint32_t cancel_poll_ms; //!< job / warm cancel polling period (default 10)
+	uint32_t stream_destroy_ms; //!< stream_destroy() duration (holds a rebind open)
+	uint32_t refuse_creates;    //!< refuse this many stream_create calls (UINT32_MAX = all), then accept
+	uint32_t create_outputs_ok; //!< != 0: refuse a stream_create asking for any other output
 
 	/* Instrumentation (read under mtx). */
 	uint32_t in_flight;
 	uint32_t max_in_flight;
 	uint64_t warms, converts, jobs, streams_created, streams_destroyed;
+	uint64_t creates_refused;
 	uint64_t resets_seen;       //!< converts carrying XRT_CONV_FRAME_RESET
 	uint64_t first_frame_flags; //!< frame_flags of the first convert of the last created stream
 	bool first_frame_pending;

@@ -422,6 +422,18 @@ jobs:
             Write-Host "::error::unit tests failed."
             exit 1
           }
+          # dxr-get vendor-setup: the download must refuse a redirect. A hidden case,
+          # because it needs the network (GitHub's own release host only).
+          $vt = Get-ChildItem $bd -Recurse -Filter tests_get_vendor_setup.exe | Select-Object -First 1
+          if (-not $vt) {
+            Write-Host "::error::tests_get_vendor_setup.exe not found."
+            exit 1
+          }
+          & $vt.FullName "[network]" --success
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::dxr-get's direct download test failed."
+            exit 1
+          }
 
       # First runtime EXECUTION smoke test in CI. Every other job only builds.
       # `displayxr-cli selftest` creates an instance + system devices headlessly

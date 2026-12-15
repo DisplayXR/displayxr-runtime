@@ -129,7 +129,8 @@ conv_pipeline_compose(const struct conv_pipeline_request *req,
 bool
 conv_pipeline_refine(struct conv_pipeline *p, uint32_t required_outputs, const struct xrt_conv_capability *cap)
 {
-	const bool observers = (p->stages & CONV_STAGE_S7_OBSERVERS) != 0;
+	// observer_depth: refined again after a describe that lacked the depth.
+	const bool observers = p->observer_depth || (p->stages & CONV_STAGE_S7_OBSERVERS) != 0;
 	p->provisional = false;
 	p->depth_kind = cap->depth_kind;
 	const uint32_t declared = declared_outputs(cap, p->composed);

@@ -295,7 +295,7 @@ Selection runs per task, at stream / job create (ADR-053 decision 2).
 4. **Readiness never reorders.** The first candidate is selected while it is `INSTALLED`, `DOWNLOADING`, `WARMING` or `EVICTED`, and consumers wait. Every other state — `ABSENT`, `INCOMPATIBLE`, `UNLICENSED`, `DISABLED` and **any** `FAILED`, retryable or not — falls through to the next candidate for new creates, logged as a WARN. The preferred capability is selected again at the next create once it recovers. A READY lower-ranked capability never pre-empts a warming preferred one; that would rebuild the session-long-fallback bug inside the runtime.
 5. **One rebinding rule.** A live stream never moves, except on a terminal failure of its provider or a host binary drain (§4.1). A move is signalled by the result's `discontinuity` flag plus the task-state event; there is no per-stream provider-changed event. A preference change applies to the next create.
    **Live policy change (ADR-054 N3d, #2051).** A `PreferredProvider\<task>`, `AllowResearchOnly` or per-user `Enabled` write reaches the running core without a restart: the service re-reads the policy, hands the preferences to the core (`conv_core_set_policy` — the core keeps its own copy of the policy, so a re-read alone changes nothing) and re-applies every row's effective `Enabled` (HKLM with the HKCU override, the same resolution the headless `conv list` prints). The next stream / job create then selects under the new policy; `conv_gen` moves, so `conv status --watch` prints a line. The trigger is the DIAG call `system_request_component_reselect(conversion)` the CLI makes after `conv use|reset|enable|disable`, or the service's component-policy watch on the root for an edit made without the CLI (§4.1).
-6. **`requiredOutputs`** is checked against the capability's describe-time declared outputs, which may be provisional. A create is refused (`FEATURE_UNSUPPORTED`) only when the capability is READY and still lacks the output; there is no silent re-selection.
+6. **`requiredOutputs`** is checked against the capability's describe-time declared outputs, which may be provisional. A create is refused (`FEATURE_UNSUPPORTED`) only when the capability is READY and still lacks the output; there is no silent re-selection. An **optional** output the runtime adds itself (the depth its observers read) never costs a stream its views: the provider stream is opened with the outputs of the latest describe, and a refused `stream_create` is not final. The runtime keeps the frame, retries on a backoff (100 ms doubling up to 30 s, for as long as a frame waits), drops the optional depth after four refusals in a row, and starts the backoff over when the provider's describe, a row state or its host changes, or when the producer resumes after a pause.
 7. **Visibility.** `displayxr-cli conv list` prints the full ordering with a `selected` column and the reason each row was kept or dropped. An app sees the kept rows, one per provider, through `xrEnumerateLiftTaskCandidatesDXR` (lift spec 5); `displayxr-cli conv candidates <task>` prints exactly that list over the same IPC call.
 
 ### 3.5 POSIX — JSON manifests
@@ -766,6 +766,14 @@ false is fetched **and handed out** only with `AllowResearchOnly`; withdrawing t
 present blob `ABSENT(POLICY)` again. `conv models fetch --installer` never fetches one, whatever
 the opt-in says.
 
+A change reaches a process that is already running, with no restart. The service's store is told by
+the component watch (§4.1). A satellite host gets no message: its store reads the two values itself
+(`conv_store_policy_fn`, installed by `conv_host_provider.c`), on every `model_request` and on a
+`model_resolve` of a non-commercial model or of one a policy refused before. A `model_resolve` of a
+commercial model that was not refused reads nothing. The acceptance record (§5.6.3) is read on every
+hand-out in both. A policy refusal is never sticky: once it no longer holds, the next call answers
+from what is on disk, so a model built or accepted after the host started serves on the next warm.
+
 **Tamper rejection (verified on entry; size-checked on every load; full re-check on demand).**
 Downloaded bytes are hashed while they stream; a part that fails size or hash is deleted and never
 renamed. An unstamped blob is hashed before it is stamped; a mismatch deletes it. Once stamped, a
@@ -1016,7 +1024,18 @@ process, so each ends with the conversion class re-select poke (DIAG
 `system_request_component_reselect`, the one a policy write sends, §3.4): the service rescans and
 retries every provider's `ABSENT` and `FAILED` rows (`conv_core_provider_changed`). A row that went
 terminal `ABSENT(model)` because its model had to be built therefore re-warms once the build lands,
-with no service restart (#2898). The poke is silent (`--json` / `--events` stay one document) and an
+with no service restart (#2898).
+
+A provider may also rank its backend and model once, when its host starts, so a running satellite host
+would not take a model that landed later. When the rescan finds a complete variant in a provider's
+packs that was not there at the last one, the service restarts **that provider's** host as soon as
+nothing uses it: no open stream, no call running or queued, no model download
+(`conv_host_proxy_restart_when_idle`). An idle host restarts at once, a busy one when its last use
+ends. It is the closed-for-update path (exit 20, §3.8): no crash record, no backoff, the respawn is
+owed, warm rows re-warm, and `ABSENT` rows are retried on the new host. Removing a model restarts
+nothing, and a provider hosted inside the service is not restarted.
+
+The poke is silent (`--json` / `--events` stay one document) and an
 unreachable service is not an error.
 
 `--model auto` (unless the pack has a model named `auto`) names the model this machine's provider
@@ -1190,8 +1209,18 @@ variant's files), `local_build` {`recipe`, `variant`, `tool` {`id`, `catalog_id`
 `os`[]}, `download_size`, `sources`[{`role`, `size`, `url`, `license` {`id`, `name`, `link`,
 `text` (absolute path), `text_sha256`, `text_verified`, `accepted`, `accepted_at`}}]} and
 `license_accepted`; and at the root `research` {`allow_research_only`, `locked_off`} and
-`machine` {`phys_mb`, `free_mb`, `os`, `os_version`}, the store volume's free space).
+`machine` {`phys_mb`, `free_mb`, `os`, `os_version`}, the store volume's free space; on Windows also
+`gpus`[{`name`, `dedicated_mb`, `software`}]).
 
+- **Recommended for this PC.** Where a pack's `defaults` offer a choice between buildable models, the
+  CLI marks one: `recommended` (bool) and `recommend_note` (one plain line: why, or what is different
+  about the others) on each of them. The Dashboard shows that model with its Build button and keeps the
+  others under a closed "Other models"; it decides nothing itself. The mark comes from the pack (the
+  low / medium / high default, each variant's `ep`) and the machine (memory, graphics adapters), never
+  from the provider's current answer, which depends on what is already built. The memory limits mirror
+  the open provider's ranking (`cli_conv_models_recommend.h`, `oc_rank.h` there): change them together.
+  It is a hint: what runs stays the provider's choice. Both fields are absent on a PC the CLI cannot
+  classify and outside Windows, and every model is then listed as before.
 - **Badge:** `Research preview (non-commercial)`. Title: the model name; a line "Built on this PC
   from the official file. DisplayXR does not host this model." and "Model and licence: <source
   licence `name`>" with `license.link` as a link. (The pack names no licence owner as a field,

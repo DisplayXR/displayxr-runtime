@@ -7972,6 +7972,11 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			// partition (by its seq), so the arm crops each segment's views
 			// where this atlas painted them.
 			comp_hub_d3d11_stage_segment_content(c->reroute.split, &c->seg_content);
+			struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+			comp_hub_d3d11_stage_share_zones(c->reroute.split, share_zones,
+			                                 comp_layer_accum_zone_tile_rects(&c->layer_accum, tgt_width,
+			                                                                  tgt_height, share_zones,
+			                                                                  XRT_MAX_LAYERS));
 			comp_hub_d3d11_submit_atlas(c->reroute.split, &rr_handoff, c->eff_layout.cols,
 			                            c->eff_layout.rows, c->eff_layout.tile_w, c->eff_layout.tile_h);
 			// #2317 P2a review: only a handed-off slot may be advanced past.
@@ -9978,6 +9983,25 @@ extern "C" const struct u_window_visibility *
 comp_d3d12_compositor_window_visibility(struct xrt_compositor *xc)
 {
 	return xc != nullptr ? d3d12_comp(xc)->visibility : nullptr;
+}
+
+extern "C" void
+comp_d3d12_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	if (xc == nullptr) {
+		return;
+	}
+	auto *c = d3d12_comp(xc);
+	// The reroute's lifetime is guarded by it, as in d3d12_visibility_changed.
+	std::lock_guard<std::mutex> lock(c->mutex);
+	if (c->reroute.active) {
+		comp_hub_d3d11_set_session_demoted(c->reroute.split, demoted);
+	}
+#else
+	(void)xc;
+	(void)demoted;
+#endif
 }
 
 extern "C" bool

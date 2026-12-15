@@ -228,6 +228,16 @@ fake_stream_create(struct xrt_conversion_plugin_instance *inst,
 	struct conv_fake_provider *f = fp(inst);
 	enter_s(f);
 	os_mutex_lock(&f->mtx);
+	const bool bad_outputs = f->create_outputs_ok != 0 && (info->outputs & ~f->create_outputs_ok) != 0;
+	if (f->refuse_creates != 0 || bad_outputs) {
+		if (f->refuse_creates != 0 && f->refuse_creates != UINT32_MAX) {
+			f->refuse_creates--;
+		}
+		f->creates_refused++;
+		os_mutex_unlock(&f->mtx);
+		leave_s(f);
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
 	f->streams_created++;
 	f->first_frame_pending = true;
 	// Encode view count + layout in the handle: output_desc is pure.
@@ -340,6 +350,9 @@ fake_stream_destroy(struct xrt_conversion_plugin_instance *inst, uint64_t stream
 	struct conv_fake_provider *f = fp(inst);
 	(void)stream;
 	enter_s(f);
+	if (f->stream_destroy_ms != 0) {
+		sleep_ms(f->stream_destroy_ms);
+	}
 	os_mutex_lock(&f->mtx);
 	f->streams_destroyed++;
 	os_mutex_unlock(&f->mtx);

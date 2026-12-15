@@ -17,6 +17,7 @@ REM   scripts\setup-displayxr.bat --with browser       :: also DisplayXR Browser
 REM   scripts\setup-displayxr.bat --with leia-conversion :: also the Leia conversion provider (opt-in)
 REM   scripts\setup-displayxr.bat --with ultraleap     :: also the Ultraleap hands provider (opt-in)
 REM   scripts\setup-displayxr.bat --with open-tracking :: also the open camera tracking provider (opt-in)
+REM   scripts\setup-displayxr.bat --with play          :: also DXR Play (opt-in)
 REM   scripts\setup-displayxr.bat --with-demos         :: also install each demo's prebuilt release
 REM   scripts\setup-displayxr.bat --with-demo-sources  :: also clone each demo's source into demos\
 REM   scripts\setup-displayxr.bat --dry-run            :: print plan, install nothing
@@ -80,10 +81,17 @@ set "COMPONENT_REPO_tracking_open=DisplayXR/displayxr-tracking-open"
 set "COMPONENT_EXE_tracking_open=DisplayXROpenTrackingSetup-*.exe"
 set "COMPONENT_MARKER_tracking_open=HKLM\Software\DisplayXR\Plugins\OpenTracking"
 
+REM DXR Play: shows the games on this PC in 3D. Opt-in only (--with play). First
+REM release v0.1.3. Keep the repository and the asset name equal to
+REM scripts\lib\components.sh and scripts\gen_catalog.py.
+set "COMPONENT_REPO_play=DisplayXR/displayxr-play"
+set "COMPONENT_EXE_play=DXRPlaySetup-*.exe"
+set "COMPONENT_MARKER_play=HKLM\Software\DisplayXR\Play"
+
 REM Components that may have NO pin in versions.json yet (no release). Mirrors
 REM COMPONENTS_AWAITING_FIRST_RELEASE in scripts\lib\components.sh; keep in sync.
-REM Empty while none does: tracking_open was the last, until v0.2.0. Such a
-REM component is read with :read_pin_optional, everything else with :read_pin.
+REM Empty while none does. Such a component is read with :read_pin_optional,
+REM everything else with :read_pin.
 set "COMPONENTS_AWAITING_FIRST_RELEASE="
 
 set "COMPONENT_REPO_mcp_tools=DisplayXR/displayxr-mcp"
@@ -137,6 +145,7 @@ set "WITH_BROWSER=0"
 set "WITH_LEIA_CONVERSION=0"
 set "WITH_ULTRALEAP=0"
 set "WITH_OPEN_TRACKING=0"
+set "WITH_PLAY=0"
 set "WITH_DEMOS=0"
 set "WITH_DEMO_SOURCES=0"
 set "DRY_RUN=0"
@@ -159,13 +168,14 @@ exit /b 2
 
 :arg_with
 shift
-if "%~1"=="" echo ERROR: --with requires an argument (one of: mcp, browser, leia-conversion, ultraleap, open-tracking) 1>&2 & exit /b 2
+if "%~1"=="" echo ERROR: --with requires an argument (one of: mcp, browser, leia-conversion, ultraleap, open-tracking, play) 1>&2 & exit /b 2
 if /i "%~1"=="mcp" set "WITH_MCP=1" & shift & goto :argloop
 if /i "%~1"=="browser" set "WITH_BROWSER=1" & shift & goto :argloop
 if /i "%~1"=="leia-conversion" set "WITH_LEIA_CONVERSION=1" & shift & goto :argloop
 if /i "%~1"=="ultraleap" set "WITH_ULTRALEAP=1" & shift & goto :argloop
 if /i "%~1"=="open-tracking" set "WITH_OPEN_TRACKING=1" & shift & goto :argloop
-echo ERROR: Unknown --with target: %~1 (supported: mcp, browser, leia-conversion, ultraleap, open-tracking) 1>&2
+if /i "%~1"=="play" set "WITH_PLAY=1" & shift & goto :argloop
+echo ERROR: Unknown --with target: %~1 (supported: mcp, browser, leia-conversion, ultraleap, open-tracking, play) 1>&2
 exit /b 2
 
 :argdone
@@ -221,6 +231,7 @@ call :read_pin browser BROWSER_TAG
 call :read_pin leia_conversion LEIACONV_TAG
 call :read_pin ultraleap ULTRALEAP_TAG
 call :read_pin tracking_open OPENTRACKING_TAG
+call :read_pin play PLAY_TAG
 
 REM --- Staging dir ---
 set "STAGING=%TEMP%\dxr-setup-%RANDOM%%RANDOM%"
@@ -236,6 +247,7 @@ if "%WITH_BROWSER%"=="1" call :install_component browser "%BROWSER_TAG%"
 if "%WITH_LEIA_CONVERSION%"=="1" call :install_component leia_conversion "%LEIACONV_TAG%"
 if "%WITH_ULTRALEAP%"=="1" call :install_component ultraleap "%ULTRALEAP_TAG%"
 if "%WITH_OPEN_TRACKING%"=="1" call :install_component tracking_open "%OPENTRACKING_TAG%"
+if "%WITH_PLAY%"=="1" call :install_component play "%PLAY_TAG%"
 
 REM --- --with-demos: install each demo's prebuilt release asset ---
 REM After the core components so demo installers that require the runtime
@@ -301,6 +313,8 @@ echo   --with open-tracking
 echo                     Also install the open camera tracking provider: head,
 echo                     eye and hand tracking from a webcam, with open models.
 echo                     ^(Opt-in: it uses the camera.^)
+echo   --with play       Also install DXR Play, which shows the games on this PC
+echo                     in 3D. ^(Opt-in.^)
 echo   --with-demos      Also install each demo's prebuilt release installer
 echo                     ^(no build needed; demos with no Windows asset skip^).
 echo   --with-demo-sources
@@ -311,6 +325,7 @@ echo   --dry-run         Print everything that would be downloaded and
 echo                     installed; perform no privileged operations.
 echo   --uninstall       Silent-uninstall every DisplayXR-published component
 echo                     ^(scans HKLM\...\Uninstall\DisplayXR* ARP keys^).
+echo                     DXR Play is left installed: remove it from Windows.
 echo   -h, --help        Show this message.
 echo.
 echo Pins live in versions.json. Bump that file to upgrade the dev box.
@@ -320,7 +335,7 @@ echo write to HKLM and Program Files.
 exit /b 0
 
 :usage
-echo Usage: scripts\setup-displayxr.bat [--with mcp^|browser^|leia-conversion^|ultraleap^|open-tracking] [--with-demos] [--with-demo-sources] [--dry-run] [--uninstall] [-h^|--help]
+echo Usage: scripts\setup-displayxr.bat [--with mcp^|browser^|leia-conversion^|ultraleap^|open-tracking^|play] [--with-demos] [--with-demo-sources] [--dry-run] [--uninstall] [-h^|--help]
 exit /b 0
 
 REM Read a pinned tag from versions.json into the named env var.
@@ -530,6 +545,8 @@ REM starts with "DisplayXR" (DisplayXR, DisplayXRShell, DisplayXRLeiaSR,
 REM DisplayXRLeiaConversion, DisplayXRUltraleap, DisplayXROpenTracking,
 REM "DisplayXR Browser", DisplayXRUnity<Sample>, ...), in old and new versions
 REM alike, so the key-name match covers installs from before the rename too.
+REM DXR Play (key "DXRPlay") is deliberately not matched: its uninstaller is not
+REM ready to be run silently yet. Remove it from Windows' installed apps.
 REM Publisher=DisplayXR is kept as a second, equally stable key.
 :do_uninstall
 echo ==^> Discovering installed DisplayXR components...

@@ -365,6 +365,11 @@ jobs:
         # never a made-up number.
         run: python3 scripts/tests/test_runtime_version.py
 
+      - name: Tracking rig feeder + accuracy scorer unit tests
+        # Hermetic (loopback UDP + synthetic trackers with known bias / lag /
+        # noise / dropouts that the score must recover). Pure Python, no numpy.
+        run: python3 scripts/tests/test_tracking_rig.py
+
       - name: App-linter INV-4.6 colour-swapchain unit tests
         # Hermetic (synthetic app trees). Pins the per-leg _SRGB-first check that
         # would have caught the gauss demo's Android leg preferring UNORM after
@@ -385,6 +390,12 @@ jobs:
         # .cxx/ holds FetchContent'd displayxr-common tests/ that tripped false
         # INV-3.1 errors.
         run: python3 scripts/tests/test_check_displayxr_app_skip_build_trees.py
+
+      - name: Weave QA unit tests (tools/weave_qa)
+        # Hermetic (standard library only): the sr_config.ini [Service] edit, the switch
+        # against a fake SR Eye Tracker (and that the file is restored after a failure),
+        # and display-mm -> GRBL G-code against a fake serial port.
+        run: python3 scripts/tests/test_weave_qa.py
 
       - name: App-linter INV-2.9 mode-switch easing unit tests
         # Hermetic. Pins the per-leg "requests modes but never uses dxr::ModeSwitch"
@@ -421,6 +432,13 @@ jobs:
         # against a fake dxr-get: default pre-ticks, /COMPONENTS= tokens, the
         # runtime-range filter, the offline and "no such verb" outcomes.
         run: python3 installer/tests/test_catalog_plan.py
+
+      - name: Runtime installer licence text check
+        # installer/catalog-terms.ps1 (shared with the bundle installer) takes a
+        # prerequisite's licence text only from `dxr-get terms --json` and checks
+        # hash, strict decoding and control characters again before the licence
+        # page shows it. Run under PowerShell against a fake dxr-get.
+        run: python3 installer/tests/test_catalog_terms.py
 
       - name: Runtime installer waits are bounded (#2841)
         # Static: every nsExec call in the installer that runs dxr-get, a

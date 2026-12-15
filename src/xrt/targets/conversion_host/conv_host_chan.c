@@ -76,11 +76,15 @@ conv_host_chan_open(const char *token, char *out_reason, uint32_t reason_size)
 static int
 recv_exact(struct conv_host_chan *c, void *buf, size_t len, uint64_t *handles, uint32_t *inout_count, bool allow_idle)
 {
+	// Every slice has the caller's full room for descriptors: an idle slice reports 0 received, and
+	// carrying that over as the next slice's room would drop the descriptors of a message that
+	// arrives after CHAN_POLL_MS of quiet (the count then mismatches its frame: a broken channel).
+	const uint32_t room = inout_count != NULL ? *inout_count : 0;
 	for (;;) {
 		if (c->dead) {
 			return -1;
 		}
-		uint32_t cap = inout_count != NULL ? *inout_count : 0;
+		uint32_t cap = room;
 		const int r = os_channel_recv(c->ch, buf, len, handles, inout_count != NULL ? &cap : NULL,
 		                              allow_idle ? CHAN_POLL_MS : CHAN_FRAME_MS);
 		if (inout_count != NULL) {

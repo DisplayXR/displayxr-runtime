@@ -1159,6 +1159,187 @@ TEST_CASE("stream: rebinding on a terminal FAILED is signalled by discontinuity"
 	conv_fake_fini(&fb);
 }
 
+namespace {
+
+//! begin_submit and hold the slot, as a producer copying its snapshot does.
+conv_submit_slot
+begin_only(conv_core *c, uint64_t sid)
+{
+	conv_submit_layout lay{};
+	lay.image_count = 1;
+	lay.width[0] = 64;
+	lay.height[0] = 32;
+	lay.format[0] = XRT_CONV_FMT_RGBA8_UNORM;
+	lay.color_space[0] = XRT_CONV_CS_SRGB;
+	lay.role[0] = XRT_CONV_IMG_COLOR;
+	conv_submit_slot slot{};
+	REQUIRE(conv_core_stream_begin_submit(c, sid, &lay, &slot) == XRT_SUCCESS);
+	return slot;
+}
+
+} // namespace
+
+// #2980: the Linux weave completes lifted rects on its own thread after the IPC
+// reply, so the client's destroy / disconnect can land between begin_submit and
+// commit. The stream must stay alive for that write.
+TEST_CASE("stream: one destroyed mid-write is freed only after the commit or abort", "[conv_lanes]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_cap *c = conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->state = XRT_CONV_STATE_READY;
+	c->convert_ms = 2;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+
+		for (const bool commit : {true, false}) {
+			CAPTURE(commit);
+			xrt_conv_wire_stream_created cr{};
+			REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+			const conv_submit_slot slot = begin_only(core.c, cr.stream_id);
+			const int live = g_live_images.load();
+			REQUIRE(live > 0);
+
+			// Client destroys the stream (or disconnects) mid-write.
+			if (commit) {
+				REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+			} else {
+				conv_core_client_gone(core.c, 1);
+			}
+			sleep_ms(150); // the lane has had every chance to reap it
+			CHECK(g_live_images.load() == live);
+
+			// The producer's write still lands in live memory (ASan run).
+			std::memset(slot.images[0].cpu_ptr, 0x40, (size_t)slot.images[0].byte_size);
+
+			if (commit) {
+				conv_frame_submit fr{};
+				fr.source_time = (int64_t)now_ns();
+				uint64_t fid = 0;
+				CHECK(conv_core_stream_commit_submit(core.c, cr.stream_id, slot.slot, &fr, &fid) ==
+				      XRT_ERROR_FEATURE_NOT_SUPPORTED);
+			} else {
+				conv_core_stream_abort_submit(core.c, cr.stream_id, slot.slot);
+			}
+			// The write is over: the stream goes.
+			CHECK(wait_until([&] { return g_live_images.load() == 0; }, 2000));
+		}
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a rebind waits for a write in progress", "[conv_lanes]")
+{
+	conv_fake_provider fa, fb;
+	conv_fake_init(&fa, "provider-a");
+	conv_fake_init(&fb, "provider-b");
+	for (conv_fake_provider *f : {&fa, &fb}) {
+		conv_fake_cap *c =
+		    conv_fake_add_cap(f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+		c->state = XRT_CONV_STATE_READY;
+		c->convert_ms = 2;
+	}
+	{
+		Core core(false);
+		REQUIRE(core.add(fa, 50) >= 0);
+		REQUIRE(core.add(fb, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+
+		// One slot held mid-write; a frame in the other fails terminally on A.
+		const conv_submit_slot held = begin_only(core.c, cr.stream_id);
+		conv_fake_find(&fa, 4)->fail_converts = true;
+		REQUIRE(submit(core.c, cr.stream_id));
+		REQUIRE(wait_until([&] { return core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED); },
+		                   3000));
+		sleep_ms(150);
+		CHECK(stats(core.c, cr.stream_id).rebinds == 0u); // the write holds it
+
+		conv_core_stream_abort_submit(core.c, cr.stream_id, held.slot);
+		REQUIRE(wait_until([&] { return stats(core.c, cr.stream_id).rebinds == 1u; }, 3000));
+		CHECK(std::string(stats(core.c, cr.stream_id).provider_id) == "provider-b");
+		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&fa);
+	conv_fake_fini(&fb);
+}
+
+TEST_CASE("stream: a write waits for a rebind in progress (bounded)", "[conv_lanes]")
+{
+	// A's stream_destroy (the rebind's provider-side release, run with
+	// streams_mtx dropped) is slow: 150 ms fits the begin_submit wait, 900 ms
+	// does not (a provider wedged in it).
+	for (const uint32_t destroy_ms : {150u, 900u}) {
+		CAPTURE(destroy_ms);
+		conv_fake_provider fa, fb;
+		conv_fake_init(&fa, "provider-a");
+		conv_fake_init(&fb, "provider-b");
+		for (conv_fake_provider *f : {&fa, &fb}) {
+			conv_fake_cap *c =
+			    conv_fake_add_cap(f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+			c->state = XRT_CONV_STATE_READY;
+			c->convert_ms = 2;
+		}
+		fa.stream_destroy_ms = destroy_ms;
+		{
+			Core core(false);
+			REQUIRE(core.add(fa, 50) >= 0);
+			REQUIRE(core.add(fb, 100) >= 0);
+			auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+			xrt_conv_wire_stream_created cr{};
+			REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+			conv_result r{};
+			REQUIRE(submit(core.c, cr.stream_id)); // A's provider stream exists
+			REQUIRE(wait_until(
+			    [&] { return conv_core_stream_acquire(core.c, cr.stream_id, true, &r) == XRT_SUCCESS; },
+			    2000));
+			conv_core_stream_release(core.c, cr.stream_id, r.ring_slot);
+
+			conv_fake_find(&fa, 4)->fail_converts = true;
+			REQUIRE(submit(core.c, cr.stream_id));
+			REQUIRE(wait_until(
+			    [&] { return core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED); }, 3000));
+			sleep_ms(50); // the lane is in do_rebind, inside A's stream_destroy
+			REQUIRE(stats(core.c, cr.stream_id).rebinds == 0u);
+
+			conv_submit_layout lay{};
+			lay.image_count = 1;
+			lay.width[0] = 64;
+			lay.height[0] = 32;
+			lay.format[0] = XRT_CONV_FMT_RGBA8_UNORM;
+			lay.color_space[0] = XRT_CONV_CS_SRGB;
+			lay.role[0] = XRT_CONV_IMG_COLOR;
+			conv_submit_slot slot{};
+			const uint64_t t0 = now_ns();
+			const xrt_result_t xr = conv_core_stream_begin_submit(core.c, cr.stream_id, &lay, &slot);
+			const double waited_ms = (double)(now_ns() - t0) / 1e6;
+			CAPTURE(waited_ms);
+			if (destroy_ms == 150u) {
+				// Never refused: it waited for the rebind and then started.
+				REQUIRE(xr == XRT_SUCCESS);
+				CHECK(stats(core.c, cr.stream_id).rebinds == 1u);
+				CHECK(waited_ms >= 20.0);
+				conv_core_stream_abort_submit(core.c, cr.stream_id, slot.slot);
+			} else {
+				// Bounded: refused after the wait, not after the provider.
+				CHECK(xr == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+				CHECK(waited_ms >= 200.0);
+				CHECK(waited_ms < 700.0);
+				REQUIRE(wait_until([&] { return stats(core.c, cr.stream_id).rebinds == 1u; }, 3000));
+			}
+			REQUIRE(submit(core.c, cr.stream_id)); // accepted once it is done
+			REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+		}
+		CHECK(g_live_images.load() == 0);
+		conv_fake_fini(&fa);
+		conv_fake_fini(&fb);
+	}
+}
 
 /*
  *
@@ -2631,6 +2812,7 @@ struct FakeSat
 	std::mutex m;
 	uint32_t epoch = 0;
 	bool down = false;
+	bool broken = false; //!< its channel broke; the exit (the epoch bump) is not seen yet
 	std::vector<uint32_t> inner_regs; //!< inner indices registered in this epoch
 	uint32_t registers = 0;           //!< register_image calls (all epochs)
 
@@ -2658,6 +2840,7 @@ struct FakeSat
 			std::lock_guard<std::mutex> lk(m);
 			epoch++;
 			down = true;
+			broken = false;
 			regs.swap(inner_regs);
 		}
 		for (uint32_t r : regs) {
@@ -2670,6 +2853,15 @@ struct FakeSat
 			}
 		}
 		conv_host_raise_event(&base, CONV_HOST_EV_LOST, code);
+	}
+
+	//! The host is on its way out: the channel breaks, so the call in flight
+	//! fails (CONV_CMD_HOST_LOST) and new ones are refused, before die().
+	void
+	break_channel()
+	{
+		std::lock_guard<std::mutex> lk(m);
+		broken = true;
 	}
 
 	void
@@ -2732,6 +2924,9 @@ sat_track_done(conv_host_cmd *cmd)
 		std::lock_guard<std::mutex> lk(s->m);
 		if (t->epoch != s->epoch) {
 			cmd->result = XRT_ERROR_IPC_FAILURE; // the process it ran in is gone
+		} else if (s->broken) {
+			cmd->result = XRT_ERROR_IPC_FAILURE;
+			cmd->blocked |= CONV_CMD_HOST_LOST;
 		}
 	}
 	cmd->on_complete = t->orig;
@@ -2759,7 +2954,15 @@ sat_get_state(conv_host *h, uint32_t cap_id, xrt_conv_state *out)
 	if (s->is_down()) {
 		return XRT_ERROR_IPC_FAILURE;
 	}
-	return conv_host_get_state(s->inner, cap_id, out);
+	const xrt_result_t r = conv_host_get_state(s->inner, cap_id, out);
+	std::lock_guard<std::mutex> lk(s->m);
+	if (r == XRT_SUCCESS && s->broken) {
+		// The proxy's cached answer: what the host last reported.
+		out->state = XRT_CONV_STATE_INSTALLED;
+		out->failure_reason = 0;
+		out->retryable = 0;
+	}
+	return r;
 }
 
 xrt_result_t
@@ -2779,7 +2982,8 @@ sat_submit(conv_host *h, conv_host_cmd *cmd)
 	auto *t = new FakeSat::Track{s, cmd->on_complete, cmd->user, 0};
 	{
 		std::lock_guard<std::mutex> lk(s->m);
-		if (s->down) {
+		if (s->down || s->broken) {
+			cmd->blocked |= CONV_CMD_HOST_DOWN;
 			delete t;
 			return XRT_ERROR_IPC_FAILURE;
 		}
@@ -3057,6 +3261,43 @@ TEST_CASE("satellite: a host crash keeps the stream; WARMING(restarting), re-ope
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("satellite: a warm cut off by its host's orderly exit is re-warmed, never FAILED", "[conv_lanes]")
+{
+	// The host idles out (exit 0) as a warm reaches it. The channel breaks and
+	// fails the warm before the exit is seen and the epoch moves. That read as
+	// FAILED(load), not retryable: nothing warmed the row again.
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->warm_ms = 100;
+	{
+		Core core(false);
+		FakeSat *sat = add_satellite(core, f, 100);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+		sat->break_channel();
+		sleep_ms(250); // the warm has failed; the exit is not seen yet
+		CHECK(row_state(core, 0, 4) == XRT_CONV_STATE_WARMING);
+
+		c->warm_ms = 5;
+		SECTION("the refused re-warm is owed a respawn: RESTORED")
+		{
+			sat->die(0);
+			sat->revive();
+		}
+		SECTION("no respawn is owed: the core's own re-warm is the demand")
+		{
+			sat->die(0);
+			sat->unlatch();
+		}
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK_FALSE(core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED));
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("satellite: crash-loop cutoff -> FAILED(crash_loop) -> the rebind rule, or the stream stays",
           "[conv_lanes]")
 {
@@ -3203,6 +3444,200 @@ TEST_CASE("satellite: a v3 lift query re-warms an idle-evicted row, so ACTIVATIN
 		// READY (or WARMING) is not EVICTED: a repeated poll requests nothing.
 		CHECK(conv_core_v3_rewarm_evicted(core.c, CONV_V3_MODE_SBS, false) == 0u);
 	}
+	conv_fake_fini(&f);
+}
+
+namespace {
+
+//! A PHOTO view stream, as the browser's "Convert to 3D" on a still image makes.
+uint64_t
+photo_stream(conv_core *c, bool auto_convergence)
+{
+	auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS, 2);
+	d.content_hint = XRT_CONV_CONTENT_PHOTO;
+	conv_stream_options opts{};
+	opts.auto_convergence = auto_convergence;
+	opts.eyes_dp = CONV_EYES_DP_ANY;
+	xrt_conv_wire_stream_created cr{};
+	REQUIRE(conv_core_stream_create(c, 1, &d, &opts, &cr) == XRT_SUCCESS);
+	return cr.stream_id;
+}
+
+uint64_t
+fake_count(conv_fake_provider &f, uint64_t conv_fake_provider::*field)
+{
+	os_mutex_lock(&f.mtx);
+	const uint64_t n = f.*field;
+	os_mutex_unlock(&f.mtx);
+	return n;
+}
+
+//! A new result was acquired (and released).
+bool
+got_result(conv_core *c, uint64_t sid, uint32_t timeout_ms)
+{
+	conv_result r{};
+	if (!wait_until([&] { return conv_core_stream_acquire(c, sid, true, &r) == XRT_SUCCESS; }, timeout_ms)) {
+		return false;
+	}
+	CHECK((r.written & XRT_CONV_OUT_VIEWS) != 0u);
+	conv_core_stream_release(c, sid, r.ring_slot);
+	return true;
+}
+
+} // namespace
+
+TEST_CASE("stream: a refused stream_create is retried, and a PHOTO's only frame is converted", "[conv_lanes][refused]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = 3;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		REQUIRE(submit(core.c, sid)); // the only frame this still image ever sends
+		REQUIRE(got_result(core.c, sid, 5000));
+		CHECK(fake_count(f, &conv_fake_provider::creates_refused) == 3u);
+		CHECK(fake_count(f, &conv_fake_provider::streams_created) == 1u);
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+		CHECK(stats(core.c, sid).converted == 1u);
+
+		// The still-image dedupe works as usual afterwards.
+		REQUIRE(submit(core.c, sid));
+		REQUIRE(got_result(core.c, sid, 3000));
+		CHECK(stats(core.c, sid).deduped == 1u);
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a client that keeps submitting to the same handle recovers without a pause or a new create",
+          "[conv_lanes][refused]")
+{
+	// The browser creates its stream once and never learns of the refusal.
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = 3;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		const uint64_t end = now_ns() + 5000ull * MS;
+		while (stats(core.c, sid).converted == 0u && now_ns() < end) {
+			REQUIRE(submit(core.c, sid));
+			sleep_ms(16);
+		}
+		CHECK(got_result(core.c, sid, 1000));
+		CHECK(fake_count(f, &conv_fake_provider::creates_refused) == 3u);
+		CHECK(fake_count(f, &conv_fake_provider::streams_created) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("satellite: after an idle exit, a describe that loses the observer's depth late does not strand a PHOTO",
+          "[conv_lanes][refused]")
+{
+	// The field failure. A cold provider declares views + depth; once loaded it
+	// may have no depth, and its describe says so only a moment after READY. A
+	// stream created while the row re-warmed asked for the observer's depth in
+	// its one stream_create, was refused, and stayed flat for good.
+	static const conv_observer_ops ops = {
+	    [](void *) {},
+	    [](void *, const xrt_conv_depth_info *, const conv_depth_samples *, const float *, uint64_t) {},
+	    nullptr,
+	    nullptr,
+	};
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c = conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM,
+	                                     XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH, 0);
+	c->warm_ms = 50;
+	f.create_outputs_ok = XRT_CONV_OUT_VIEWS; // what the loaded module can do
+	// Optional output: the stream converts even if the describe never moves.
+	const bool describe_moves = GENERATE(true, false);
+	CAPTURE(describe_moves);
+	{
+		Core core(false);
+		conv_core_destroy(&core.c);
+		conv_core_config cfg{};
+		cfg.alloc.alloc = cpu_alloc;
+		cfg.alloc.free = cpu_free;
+		cfg.create_convergence_observer = [](void *, conv_observer *out) {
+			out->ops = &ops;
+			out->ctx = nullptr;
+			return true;
+		};
+		cfg.prewarm_on = CONV_PREWARM_FIRST_CREATE;
+		cfg.prewarm_task_mask = 1ull << 63;
+		cfg.rear_cap_m = -1.0f;
+		cfg.tick_ms = 10;
+		REQUIRE(conv_core_create(&cfg, &core.c) == XRT_SUCCESS);
+
+		FakeSat *sat = add_satellite(core, f, 100);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_VIEWS_MONO);
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_READY; }, 2000));
+		sat->die(0); // CONV_HOST_EXIT_ORDERLY (idle)
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_EVICTED; }, 2000));
+		sat->unlatch();
+		REQUIRE(conv_core_v3_rewarm_evicted(core.c, CONV_V3_MODE_SBS, true) == 1u);
+
+		const uint64_t sid = photo_stream(core.c, true);
+		REQUIRE(submit(core.c, sid)); // one frame, while WARMING
+		REQUIRE(wait_until([&] { return fake_count(f, &conv_fake_provider::creates_refused) >= 1u; }, 3000));
+		CHECK(views_state(core) == XRT_CONV_STATE_READY);
+
+		if (describe_moves) { // now the describe catches up
+			os_mutex_lock(&f.mtx);
+			c->cap.outputs = XRT_CONV_OUT_VIEWS;
+			f.generation++;
+			os_mutex_unlock(&f.mtx);
+		}
+		REQUIRE(got_result(core.c, sid, 4000));
+		CHECK(fake_count(f, &conv_fake_provider::converts) == 1u);
+	}
+	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("stream: a provider that keeps refusing is asked on a backoff; resuming on the same stream recovers",
+          "[conv_lanes][refused]")
+{
+	conv_fake_provider f;
+	conv_fake_init(&f, "fake");
+	conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	f.refuse_creates = UINT32_MAX;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 100) >= 0);
+		const uint64_t sid = photo_stream(core.c, false);
+		// A page resubmitting at frame rate for 1.6 s: attempts at about
+		// 0, 0.1, 0.3, 0.7 and 1.5 s, never one per frame.
+		const uint64_t end = now_ns() + 1600ull * MS;
+		while (now_ns() < end) {
+			REQUIRE(submit(core.c, sid));
+			sleep_ms(5);
+		}
+		const uint64_t asked = fake_count(f, &conv_fake_provider::creates_refused);
+		CHECK(asked >= 2u);
+		CHECK(asked <= 6u);
+		CHECK(stats(core.c, sid).converted == 0u);
+
+		// The user leaves and converts again: the client kept its stream, so
+		// the only sign is that submission resumes. It is asked at once, not
+		// when the old series (next step 1.6 s or more) gets there.
+		sleep_ms(1050);
+		os_mutex_lock(&f.mtx);
+		f.refuse_creates = 0;
+		os_mutex_unlock(&f.mtx);
+		REQUIRE(submit(core.c, sid));
+		CHECK(got_result(core.c, sid, 400));
+	}
+	CHECK(g_live_images.load() == 0);
 	conv_fake_fini(&f);
 }
 

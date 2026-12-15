@@ -1745,10 +1745,24 @@ cmd_models(int argc, const char **argv)
 		}
 	}
 	int bad = 0;
+	const cli_conv_machine machine = cli_conv_machine_read(g.s);
+	cJSON *jmc = cJSON_GetObjectItemCaseSensitive(o, "machine");
+	if (jmc != nullptr && machine.gpus_known) {
+		cJSON *jg = cJSON_AddArrayToObject(jmc, "gpus");
+		for (const cli_conv_gpu &gpu : machine.gpus) {
+			cJSON *x = cJSON_CreateObject();
+			cJSON_AddStringToObject(x, "name", gpu.name.c_str());
+			cJSON_AddNumberToObject(x, "dedicated_mb", (double)gpu.dedicated_mb);
+			cJSON_AddBoolToObject(x, "software", gpu.software);
+			cJSON_AddItemToArray(jg, x);
+		}
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		if (!conv_model_store_get_pack(g.s, i, p.get())) {
 			continue;
 		}
+		// §5.6.5: which buildable model suits this PC, from the pack and the machine.
+		const std::vector<cli_conv_recommendation> recs = cli_conv_models_recommend(p.get(), machine);
 		conv_store_pack_summary sum;
 		(void)conv_model_store_pack_summary(g.s, i, &sum);
 		cJSON *jp = cJSON_CreateObject();
@@ -1772,6 +1786,12 @@ cmd_models(int argc, const char **argv)
 			cJSON_AddBoolToObject(e, "prefetch", pm.prefetch);
 			// §5.6.5: what the Dashboard's buildable-model row shows.
 			cli_conv_models_list_model(e, p.get(), &pm, g.s);
+			bool recommended = false;
+			const char *rec_note = cli_conv_recommend_note(recs, pm.name, &recommended);
+			if (rec_note != nullptr) {
+				cJSON_AddBoolToObject(e, "recommended", recommended);
+				cJSON_AddStringToObject(e, "recommend_note", rec_note);
+			}
 			cJSON *jf = cJSON_AddArrayToObject(e, "files");
 			std::string line;
 			for (uint32_t v = 0; v < pm.variant_count; v++) {
@@ -1800,6 +1820,10 @@ cmd_models(int argc, const char **argv)
 			if (!json) {
 				P("  %-28s %-16s %-14s %s\n", pm.name, pm.task, pm.commercial ? "commercial" : "NON-COMMERCIAL",
 				  line.c_str());
+				if (rec_note != nullptr) {
+					P("  %-28s %s%s\n", "", recommended ? "Recommended for this PC. " : "",
+					  rec_note);
+				}
 			}
 		}
 	}

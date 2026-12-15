@@ -24,6 +24,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -323,7 +324,10 @@ class Schema2OnlyComponents(unittest.TestCase):
                "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
                "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/x.exe",
                         "https://api.github.com/repos/LeiaInc/NeurD-Runtime/releases/assets/1"],
-               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version"}
+               "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+               # Fixture values: never a real licence text's hash.
+               "terms_url": "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.1/EULA.txt",
+               "terms_sha256": "5e" * 32, "terms_size": 4321}
         src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
         self.assertEqual((src["org"], src["repo"]), ("LeiaInc", "NeurD-Runtime"))
         self.assertTrue(re.fullmatch(src["asset_re"], win["file"]))
@@ -354,8 +358,21 @@ class Schema2OnlyComponents(unittest.TestCase):
              {"kind": "registry_sz_lacks", "key": key, "value": "Version", "substring": "-leia"}],
         ]})
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
-        # No licence on that release: no terms_url (never a guessed link).
+        # A build resolved with no licence is never listed installable: declared only.
+        bare = {k: v for k, v in win.items() if not k.startswith("terms_")}
+        cat = gen_catalog.build_catalog_v2(
+            {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+             "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+            extra={"leia_conversion": {"recommended": "0.2.0"}},
+            external_assets={"Leia conversion runtime": bare})
+        item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+        ext = next(r for r in item["requires"] if r["kind"] == "external")
+        self.assertNotIn("asset", ext)
         self.assertNotIn("terms_url", ext)
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        # And validate_v2 refuses an installable prerequisite that names no licence.
+        ext["asset"] = {"windows-x64": {}}
+        self.assertTrue(any("needs terms_url and terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_conversion_neurd_terms_url(self):
         # The licence published on the same release as the build travels with it: the
@@ -367,7 +384,8 @@ class Schema2OnlyComponents(unittest.TestCase):
                "size": 123, "sha256": "ab" * 32, "signer": "Leia, Inc.",
                "urls": ["https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2/x.exe"],
                "args": ["/S"], "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
-               "terms_url": url}
+               # Fixture values: never a real licence text's hash.
+               "terms_url": url, "terms_sha256": "5e" * 32, "terms_size": 4321}
         cat = gen_catalog.build_catalog_v2(
             {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
              "components": {}, "signers": {"windows": ["Leia, Inc."]}},
@@ -376,10 +394,27 @@ class Schema2OnlyComponents(unittest.TestCase):
         item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
         ext = next(r for r in item["requires"] if r["kind"] == "external")
         self.assertEqual(ext["terms_url"], url)
-        self.assertNotIn("terms_url", ext["asset"]["windows-x64"])
+        # The text a user accepts is named by its hash, which dxr-get checks before it installs.
+        self.assertEqual((ext["terms_sha256"], ext["terms_size"]), ("5e" * 32, 4321))
+        for key in ("terms_url", "terms_sha256", "terms_size"):
+            self.assertNotIn(key, ext["asset"]["windows-x64"])
         self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
         ext["terms_url"] = "http://example.com/EULA.txt"
         self.assertTrue(any("terms_url must be an https URL" in p for p in gen_catalog.validate_v2(cat, set())))
+        ext["terms_url"] = url
+        for bad in (None, "5E" * 32, "5e" * 31, ""):
+            if bad is None:
+                del ext["terms_sha256"]
+            else:
+                ext["terms_sha256"] = bad
+            self.assertTrue(any("terms_url without terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())),
+                            bad)
+        ext["terms_sha256"] = "5e" * 32
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext["terms_size"] = 0
+        self.assertTrue(any("terms_size is not a positive integer" in p for p in gen_catalog.validate_v2(cat, set())))
+        del ext["terms_url"]
+        self.assertTrue(any("without terms_url" in p for p in gen_catalog.validate_v2(cat, set())))
 
     def test_leia_sr_runtime_prerequisite(self):
         # Declared on the plug-in. With no resolved release it installs nothing; it is met by
@@ -398,12 +433,16 @@ class Schema2OnlyComponents(unittest.TestCase):
                          ["/S", "/SOURCE=displayxr"])
         self.assertEqual(ext["detect"][0]["min"], ext["min_version"])
         src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
-        self.assertEqual((src["manifest_url"], src["manifest_platform"]),
-                         (gen_catalog.LEIASR_MANIFEST_URL, "windows-x64"))
-        self.assertNotIn("enabled", src)  # live (David, 2026-12-03)
-        self.assertTrue(re.fullmatch(src["file_re"], "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe"))
-        self.assertFalse(re.fullmatch(src["file_re"], "LeiaSR-SRService-1.39.0+3844.d46e76c542-win-arm64.zip"))
-        self.assertFalse(re.fullmatch(src["file_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
+        self.assertEqual((src["org"], src["repo"], src["select"]), ("LeiaInc", "LeiaSR-Runtime", "highest_version"))
+        self.assertNotIn("manifest_url", src)  # no SharePoint source, and no fallback to one
+        self.assertNotIn("enabled", src)
+        self.assertTrue(re.fullmatch(src["asset_re"], "LeiaSR-Runtime-1.39.1-rc2-QA-win64.exe"))
+        self.assertFalse(re.fullmatch(src["asset_re"], "LeiaSR-SRService-1.39.0+3844.d46e76c542-win-arm64.zip"))
+        self.assertFalse(re.fullmatch(src["asset_re"], "leiasr-runtime_1.39.0+3844.d46e76c542_amd64.deb"))
+        self.assertFalse(re.fullmatch(src["asset_re"], "LeiaSR-Runtime-1.39.1-rc2-QA-macos.pkg"))
+        self.assertTrue(re.fullmatch(src["terms_re"], "LeiaSR-Runtime-EULA.txt"))
+        self.assertFalse(re.fullmatch(src["terms_re"], "LeiaSR-Runtime-EULA.txt.sig"))
+        self.assertFalse(re.fullmatch(src["tag_re"], "probe-v1.0.0"))
 
     def test_leia_sr_runtime_asset_when_resolved(self):
         win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe",
@@ -411,7 +450,9 @@ class Schema2OnlyComponents(unittest.TestCase):
                "urls": ["https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.0-rc2-QA/x.exe",
                         "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/1"],
                "args": ["/S"],
-               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+               "terms_url": "https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.0-rc2-QA/LeiaSR-Runtime-EULA.txt",
+               "terms_sha256": "ef" * 32, "terms_size": 6575}
         v1 = v1_fixture()
         cat = gen_catalog.build_catalog_v2(v1, external_assets={"LeiaSR Runtime": win})
         item = next(i for i in cat["items"] if i["id"] == "leia-sr")
@@ -452,117 +493,192 @@ class Schema2OnlyComponents(unittest.TestCase):
                     mock.patch.object(gen_catalog, "api_json", fake_api), \
                     mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
                 return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
-        got = run(self.GH_SRC)["Test Runtime"]
-        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
-        self.assertNotIn("terms_url", got)  # the source names no licence asset
-        # A source that names one: its URL on the same release, or none when it is missing.
+        # A source that names no licence is never listed installable: declared only.
+        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        # A source that names one: its URL on the same release, with the hash of its text. When
+        # it is missing, the build is not listed: never installable without its licence.
         with_terms = copy.deepcopy(self.GH_SRC)
-        with_terms["asset_source"]["terms_re"] = r"EULA\.txt"
-        self.assertNotIn("terms_url", run(with_terms)["Test Runtime"])
-        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 1,
+        with_terms["asset_source"]["terms_re"] = r"^EULA\.txt$"  # anchored works too
+        self.assertNotIn("Test Runtime", run(with_terms))
+        # The text is always downloaded and hashed here (the fake download returns (3, "ef"*32));
+        # the release's digest, when GitHub gives one, must agree (fixture values).
+        listing[2]["assets"].append({"id": 8, "name": "EULA.txt", "size": 3, "digest": "sha256:" + "ef" * 32,
                                      "browser_download_url": "https://github.com/x/v1.39.0-rc2/EULA.txt"})
-        self.assertEqual(run(with_terms)["Test Runtime"]["terms_url"], "https://github.com/x/v1.39.0-rc2/EULA.txt")
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["version"], got["file"]), ("1.39.0", "Runtime-1.39.0-rc2-win64.exe"))
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         ("https://github.com/x/v1.39.0-rc2/EULA.txt", "ef" * 32, 3))
+        # A digest the text does not hash to: a stale hash never reaches clients.
+        listing[2]["assets"][-1]["digest"] = "sha256:" + "7a" * 32
+        self.assertNotIn("Test Runtime", run(with_terms))
+        # No digest: the downloaded text's hash.
+        del listing[2]["assets"][-1]["digest"]
+        got = run(with_terms)["Test Runtime"]
+        self.assertEqual((got["terms_sha256"], got["terms_size"]), ("ef" * 32, 3))
+        # A text whose size is not the release's: not established, not listed.
+        listing[2]["assets"][-1]["size"] = 4
+        self.assertNotIn("Test Runtime", run(with_terms))
+        listing[2]["assets"][-1]["size"] = 3
         self.assertIn("/repos/Acme/Runtime/releases?per_page=30", calls)
         # Drafts only: nothing is listed.
         listing[:] = [rel("v1.39.0-rc2", None, draft=True)]
-        self.assertNotIn("Test Runtime", run(self.GH_SRC))
+        self.assertNotIn("Test Runtime", run(with_terms))
         # Switched off: not even asked.
-        off = copy.deepcopy(self.GH_SRC)
+        off = copy.deepcopy(with_terms)
         off["asset_source"]["enabled"] = False
         calls.clear()
         self.assertNotIn("Test Runtime", run(off))
         self.assertEqual(calls, [])
 
-    def _manifest(self, **over):
-        ent = {"source_name": "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", "version": "1.39.0", "build": "3847",
-               "sha256": "ab" * 32, "size": 5,
-               "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=FILE"}
-        ent.update(over)
-        return {"schema": 1, "version": "1.39.0", "platforms": {"windows-x64": ent, "linux-x64": {}},
-                "eula": {"path": "LeiaSR-Runtime-EULA.txt", "size": 6575, "sha256": "ef" * 32,
-                         "url": "https://leiainc.sharepoint.com/sites/x/_layouts/15/download.aspx?share=EULA"}}
+    # LeiaInc/LeiaSR-Runtime as GitHub lists it: drafts, a probe line, prereleases, finals.
+    SR_EULA = (8524, "51" * 32)  # (size, sha256) the licence text has when downloaded
 
-    def _resolve_leiasr(self, manifest, downloads, signer="Leia, Inc."):
-        seen = {"fetch": [], "download": []}
+    @staticmethod
+    def _sr_rel(tag, draft=False, prerelease=True, eula=True, installer=True, aid=100):
+        v = tag[1:]
+        assets = []
+        if installer:
+            assets.append({"id": aid, "name": f"LeiaSR-Runtime-{v}-win64.exe", "size": 5,
+                           "digest": "sha256:" + "ab" * 32,
+                           "browser_download_url": f"https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/{tag}/LeiaSR-Runtime-{v}-win64.exe"})
+            assets.append({"id": aid + 1, "name": f"LeiaSR-Runtime-{v}-macos.pkg", "size": 9,
+                           "browser_download_url": f"https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/{tag}/x.pkg"})
+        if eula:
+            assets.append({"id": aid + 2, "name": "LeiaSR-Runtime-EULA.txt", "size": 8524,
+                           "digest": "sha256:" + "51" * 32,
+                           "browser_download_url": f"https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/{tag}/LeiaSR-Runtime-EULA.txt"})
+        return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "assets": assets,
+                "published_at": None if draft else "2026-12-01T00:00:00Z"}
 
-        def fake_fetch(url):
-            seen["fetch"].append(url)
-            return manifest
+    def _resolve_leiasr(self, listing, signer="Leia, Inc.", installer=(5, "ab" * 32)):
+        seen = {"api": [], "download": [], "terms": []}
+
+        def fake_api(path):
+            seen["api"].append(path)
+            if "LeiaSR-Runtime" not in path:
+                raise urllib.error.URLError("other sources are not under test")
+            if path.endswith("/releases/latest"):
+                raise AssertionError("never /releases/latest: the probe line can hold it")
+            return listing
 
         def fake_download(url, dest):
+            if url.endswith("EULA.txt"):
+                seen["terms"].append(url)
+                return self.SR_EULA
             seen["download"].append(url)
-            return downloads.pop(0)
-
-        def no_github(path):
-            raise AssertionError("the manifest source must not touch the GitHub API")
+            return installer
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(gen_catalog, "fetch_json_url", fake_fetch), \
-                mock.patch.object(gen_catalog, "api_json", lambda p: (_ for _ in ()).throw(urllib.error.URLError("x"))
-                                  if "NeurD" in p else no_github(p)), \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
                 mock.patch.object(gen_catalog, "download", fake_download):
             out = gen_catalog.resolve_external_assets(lambda path: signer, d)
         return out.get("LeiaSR Runtime"), seen
 
-    def test_leiasr_from_manifest(self):
-        got, seen = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
-        self.assertEqual(seen["fetch"], [gen_catalog.LEIASR_MANIFEST_URL])
+    def _live_like_listing(self):
+        # Today's repository: the one published v release is a prerelease; everything else is
+        # a draft (only visible to a token with access) or the probe line (/releases/latest).
+        return [self._sr_rel("v1.40.0-rc1-QA", draft=True, aid=10),
+                self._sr_rel("v1.39.2", draft=True, prerelease=False, aid=20),
+                {"tag_name": "probe-v1.0.0", "draft": False, "prerelease": False, "assets": [
+                    {"id": 30, "name": "leiasr-probe-win64.exe", "size": 1,
+                     "browser_download_url": "https://github.com/x/probe.exe"}]},
+                self._sr_rel("v1.39.1-rc2-QA", aid=40),
+                self._sr_rel("v1.39.0-rc9-QA", aid=50)]
+
+    def test_leiasr_from_github_releases(self):
+        got, seen = self._resolve_leiasr(self._live_like_listing())
+        self.assertEqual([p for p in seen["api"] if "LeiaSR" in p], ["/repos/LeiaInc/LeiaSR-Runtime/releases?per_page=100"])
         self.assertEqual((got["version"], got["file"], got["size"], got["sha256"], got["signer"]),
-                         ("1.39.0", "LeiaSR-Runtime-1.39.0-rc2-QA-win64.exe", 5, "ab" * 32, "Leia, Inc."))
-        self.assertEqual(got["urls"], [self._manifest()["platforms"]["windows-x64"]["url"]])
+                         ("1.39.1", "LeiaSR-Runtime-1.39.1-rc2-QA-win64.exe", 5, "ab" * 32, "Leia, Inc."))
+        self.assertEqual(got["urls"], [
+            "https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.1-rc2-QA/LeiaSR-Runtime-1.39.1-rc2-QA-win64.exe",
+            "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/40"])
         self.assertEqual(got["args"], ["/S", "/SOURCE=displayxr"])
+        self.assertEqual(got["registry_version"], "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion")
+        self.assertEqual((got["terms_url"], got["terms_sha256"], got["terms_size"]),
+                         ("https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.1-rc2-QA/LeiaSR-Runtime-EULA.txt",
+                          "51" * 32, 8524))
+        self.assertTrue(all("sharepoint" not in u for u in seen["download"] + seen["terms"]))
 
-    def test_leiasr_terms_url_from_manifest_eula(self):
-        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)])
-        self.assertEqual(got["terms_url"], self._manifest()["eula"]["url"])
-        for eula in (None, {"url": "http://insecure.example/eula.txt"}, {"path": "x"}, "https://x"):
-            man = self._manifest()
-            if eula is None:
-                del man["eula"]
-            else:
-                man["eula"] = eula
-            got, _ = self._resolve_leiasr(man, [(5, "ab" * 32)])
-            self.assertIsNotNone(got)  # the asset is still listed
-            self.assertNotIn("terms_url", got, eula)
+    def _pick(self, *rels):
+        src = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]["asset_source"]
+        rel = gen_catalog.pick_release(list(rels), src)
+        return rel and rel["tag_name"]
 
-    def test_leiasr_manifest_mismatch_retries_once_then_declares_only(self):
-        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "ab" * 32)])
-        self.assertIsNotNone(got)  # mid-publish mismatch, second read matches
-        self.assertEqual(len(seen["download"]), 2)
-        got, seen = self._resolve_leiasr(self._manifest(), [(5, "cd" * 32), (5, "cd" * 32)])
+    def test_leiasr_release_selection_rules(self):
+        r = self._sr_rel
+        # A final outranks its own prerelease, whatever the listing order or dates.
+        self.assertEqual(self._pick(r("v1.39.1-rc2-QA"), r("v1.39.1", prerelease=False)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.39.1-rc2-QA")), "v1.39.1")
+        # Once a final exists, a later prerelease waits for its own final.
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0-rc1-QA")), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.39.2-rc1-QA")), "v1.39.1")
+        # Final = bare tag AND prerelease flag false. A bare tag still flagged prerelease is a
+        # prerelease: it waits behind an existing final, and is used only when none exists.
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0", prerelease=True)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=True), r("v1.39.1", prerelease=False)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=True), r("v1.39.1-rc2-QA")), "v1.40.0")
+        # A suffixed tag stays a prerelease even when the flag says otherwise.
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), r("v1.40.0-rc1-QA", prerelease=False)), "v1.39.1")
+        self.assertEqual(self._pick(r("v1.40.0-rc1-QA", prerelease=False), r("v1.39.1", prerelease=False)), "v1.39.1")
+        # A missing flag is not taken as final.
+        noflag = r("v1.40.0")
+        del noflag["prerelease"]
+        self.assertEqual(self._pick(r("v1.39.1", prerelease=False), noflag), "v1.39.1")
+        # No final at all: the highest prerelease, by version not date or order.
+        self.assertEqual(self._pick(r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
+        self.assertEqual(self._pick(r("v1.39.1-rc10-QA"), r("v1.39.1-rc2-QA"), r("v1.39.0-rc9-QA")), "v1.39.1-rc10-QA")
+        self.assertEqual(self._pick(r("v1.9.0", prerelease=False), r("v1.10.0", prerelease=False)), "v1.10.0")
+        # Drafts never; the probe line never; a release without its licence never.
+        self.assertEqual(self._pick(r("v1.40.0", draft=True, prerelease=False), r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=False, eula=False), r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
+        self.assertEqual(self._pick(r("v1.40.0", prerelease=False, installer=False), r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
+        probe = {"tag_name": "probe-v9.0.0", "draft": False, "assets": r("v9.0.0")["assets"]}
+        self.assertEqual(self._pick(probe, r("v1.39.1-rc2-QA")), "v1.39.1-rc2-QA")
+        self.assertIsNone(self._pick(probe, r("v1.40.0", draft=True), r("v1.39.1", eula=False)))
+        self.assertIsNone(self._pick())
+        k = gen_catalog.release_version_key
+        self.assertLess(k("v1.39.1-rc2-QA"), k("v1.39.1"))
+        self.assertLess(k("v1.39.1"), k("v1.40.0-rc1-QA"))
+        self.assertIsNone(k("probe-v1.0.0"))
+
+    def test_leiasr_offered_version_never_downgrades_a_present_copy(self):
+        # The catalog lists 1.39.1 for the rc2 build (schema 2 versions are X.Y.Z; dxr-get also
+        # compares A.B.C only). Whether a copy is present is decided by the detect rules alone,
+        # with a 1.34.8 floor, and the `replace` rule stays off: a machine with 1.40.0 (or any
+        # LeiaSR) is never offered this build, and a machine with none installs it.
+        got, _ = self._resolve_leiasr(self._live_like_listing())
+        cat = gen_catalog.build_catalog_v2(v1_fixture(), external_assets={"LeiaSR Runtime": got})
+        self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+        ext = next(r for r in next(i for i in cat["items"] if i["id"] == "leia-sr")["requires"]
+                   if r["kind"] == "external")
+        self.assertEqual(ext["asset"]["windows-x64"]["version"], "1.39.1")
+        self.assertEqual(ext["asset"]["windows-x64"]["installed"]["path"], got["registry_version"])
+        self.assertNotIn("replace", ext)
+        self.assertEqual([(d["kind"], d.get("min")) for d in ext["detect"]],
+                         [("registry_sz_min", "1.34.8"), ("registry_sz_min", "1.34.8"), ("service_exists", None)])
+        self.assertEqual((ext["terms_sha256"], ext["terms_size"]), ("51" * 32, 8524))
+
+    def test_leiasr_refusals_declare_only(self):
+        # Nothing eligible (drafts, probe, no licence): declared only, no download at all.
+        got, seen = self._resolve_leiasr([self._sr_rel("v1.40.0", draft=True),
+                                          self._sr_rel("v1.39.1-rc2-QA", eula=False)])
         self.assertIsNone(got)
-
-    def test_leiasr_manifest_refusals(self):
-        for bad in (self._manifest(source_name="LeiaSR-SRService-1.39.0-win-arm64.zip"),
-                    self._manifest(url="http://insecure.example/x.exe"),
-                    self._manifest(sha256="nothex"),
-                    {"schema": 2, "platforms": {}}):
-            got, seen = self._resolve_leiasr(bad, [(5, "ab" * 32)])
-            self.assertIsNone(got, bad)
-            self.assertEqual(seen["download"], [])
-        got, _ = self._resolve_leiasr(self._manifest(), [(5, "ab" * 32)], signer="Someone Else")
+        self.assertEqual(seen["download"], [])
+        # Wrong signer, or bytes that do not match the release: declared only.
+        got, _ = self._resolve_leiasr(self._live_like_listing(), signer="Someone Else")
         self.assertIsNone(got)
-
-    def test_fetch_json_url_sends_no_token(self):
-        captured = {}
-
-        class R(io.BytesIO):
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-
-        def fake_urlopen(req, timeout=None):
-            captured["headers"] = dict(req.header_items())
-            return R(b"{}")
-        with mock.patch.object(gen_catalog, "gh_token", lambda: "SECRET"), \
-                mock.patch.object(gen_catalog.urllib.request, "urlopen", fake_urlopen):
-            gen_catalog.fetch_json_url("https://leiainc.sharepoint.com/x")
-        self.assertNotIn("Authorization", captured["headers"])
+        got, _ = self._resolve_leiasr(self._live_like_listing(), installer=(5, "cd" * 32))
+        self.assertIsNone(got)
+        got, _ = self._resolve_leiasr(self._live_like_listing(), installer=(6, "ab" * 32))
+        self.assertIsNone(got)
 
     def test_leiasr_upgrade_rule_is_switched_off(self):
         ext = gen_catalog.V2_ITEMS["leia_plugin"]["external"][0]
         self.assertIsNone(ext["replace_from_asset"])  # off until Leia's ST-6025 build is listed
         win = {"version": "1.39.0", "file": "LeiaSR-Runtime-1.39.0-win64.exe", "size": 5, "sha256": "ab" * 32,
                "signer": "Leia, Inc.", "urls": ["https://x/y"], "args": ["/S"],
-               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion"}
+               "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\LeiaSR\\Install\\InstalledVersion",
+               "terms_url": "https://x/eula", "terms_sha256": "ef" * 32, "terms_size": 6575}
 
         def emitted(gate, version="1.39.0"):
             items = copy.deepcopy(gen_catalog.V2_ITEMS)
@@ -652,6 +768,58 @@ class Schema2OnlyComponents(unittest.TestCase):
         item = next(i for i in v2["items"] if i["id"] == "ultraleap")
         self.assertEqual(item["runtime"], {"min": "2.69.0", "max": "2.70.1"})
         self.assertEqual(item["requires"][0], {"kind": "runtime", "version": ">=2.69.0"})
+
+    def vendor_problems(self, edit):
+        """validate_v2 of the generated catalog after `edit(ultraleap's external requirement, the document)`."""
+        v2 = json.loads(json.dumps(self.v2))
+        item = next(i for i in v2["items"] if i["id"] == "ultraleap")
+        edit(item["requires"][1], v2)
+        return gen_catalog.validate_v2(v2)
+
+    def test_ultraleap_names_its_vendors_installer(self):
+        req = self.items["ultraleap"]["requires"][1]
+        self.assertNotIn("asset", req)  # nothing dxr-get installs silently, on any client
+        self.assertNotIn("terms_url", req)
+        self.assertTrue(req["info_url"].startswith("https://www.ultraleap.com/"))  # what an older client shows
+        win = req["vendor_setup"]["windows-x64"]
+        self.assertEqual((win["version"], win["size"]), ("6.2.0", 629594088))
+        self.assertEqual(win["sha256"], "e219438dc5031af3dc75e115f277c4e6e33475bad21fee1e90a278e77f5fadf1")
+        self.assertIn("online", req["vendor_setup"]["after"])
+        self.assertEqual(req["vendor_setup"]["after"], "Connect the camera once while this PC is online.")
+        self.assertEqual(gen_catalog.validate_v2(self.v2), [])
+        # It is the only one.
+        others = [r for i in self.v2["items"] for r in i.get("requires", []) if "vendor_setup" in r]
+        self.assertEqual(len(others), 1)
+
+    def test_a_vendor_installer_outside_its_rule_is_refused(self):
+        win = lambda r: r["vendor_setup"]["windows-x64"]
+        bad = {
+            "another bucket on the same host": lambda r, d: win(r).update(
+                url=win(r)["url"].replace("downloads.ultraleap.com", "evil")),
+            "another version's file": lambda r, d: win(r).update(version="6.3.0"),
+            "http": lambda r, d: win(r).update(url=win(r)["url"].replace("https", "http")),
+            "no hash": lambda r, d: win(r).pop("sha256"),
+            "no size": lambda r, d: win(r).pop("size"),
+            "unknown id": lambda r, d: r["vendor_setup"].update(id="other"),
+            "another prerequisite": lambda r, d: r.update(name="Something else"),
+            "arguments": lambda r, d: r["vendor_setup"].update(args=["/VERYSILENT"]),
+            "text of several lines": lambda r, d: r["vendor_setup"].update(after="a\nb"),
+            "an asset beside it": lambda r, d: r.update(asset={}),
+            "another item": lambda r, d: d["items"][0].setdefault("requires", []).append(json.loads(json.dumps(r))),
+        }
+        for what, edit in bad.items():
+            with self.subTest(what):
+                self.assertTrue([p for p in self.vendor_problems(edit) if "vendor_setup" in p])
+
+    def test_vendor_installer_rules_equal_the_compiled_ones(self):
+        src = open(os.path.join(os.path.dirname(gen_catalog.__file__), "..", "src", "xrt", "targets", "get",
+                                "get_vendor_setup.c"), encoding="utf-8").read()
+        table = src[src.index("k_rules[] = {"):src.index("//! No vendor installer is larger")]
+        field = lambda n: re.findall(r'\.%s = "([^"]*)"' % n, table)
+        compiled = {i: (item, name, d + "{v}/" + p + "{v}" + s) for i, item, name, d, p, s in zip(
+            field("id"), field("item_id"), field("prereq_name"), field("url_dir"), field("file_prefix"),
+            field("file_suffix"))}
+        self.assertEqual(compiled, gen_catalog.VENDOR_SETUP_RULES)
 
     def test_open_tracking_is_one_item_with_two_roles_and_a_floor(self):
         item = self.items["open-tracking"]
@@ -1196,6 +1364,83 @@ class DemoAppItems(unittest.TestCase):
                 setattr(gen_catalog, n, f)
 
 
+class DxrPlayItem(unittest.TestCase):
+    """DXR Play (pin `play`): an app item, wired ahead of its first release."""
+
+    PATCHED = ("api_json", "repo_file", "windows_block", "download", "warn", "info")
+
+    def setUp(self):
+        self.comp = next(c for c in gen_catalog.V2_ONLY_COMPONENTS if c["name"] == "play")
+        self.messages = {"warn": [], "info": []}
+        for name in self.PATCHED:
+            self.addCleanup(setattr, gen_catalog, name, getattr(gen_catalog, name))
+        gen_catalog.warn = self.messages["warn"].append
+        gen_catalog.info = self.messages["info"].append
+
+    def test_item(self):
+        extra = {"play": {"recommended": "1.0.0", "requires": {"runtime": ">=2.0.0"},
+                          "windows": win(self.comp["asset"].format(v="1.0.0"), "1.0.0", "1" * 64,
+                                         self.comp["args"], self.comp["registry_version"])}}
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        item = next(i for i in v2["items"] if i["id"] == "dxr-play")
+        self.assertEqual((item["class"], item["name"], item["aliases"]), ("app", "DXR Play", ["play"]))
+        self.assertEqual(item["publisher"], gen_catalog.V2_PUBLISHER)
+        self.assertEqual(item["requires"], [{"kind": "runtime", "version": ">=2.0.0"}])
+        for key in ("recommended", "detect", "research", "registered_id"):
+            self.assertNotIn(key, item)  # the user picks it, nothing else does
+        asset = item["assets"]["windows-x64"]
+        self.assertEqual(asset["file"], "DXRPlaySetup-1.0.0.exe")
+        self.assertEqual(asset["installer"]["args"], ["/S"])
+        self.assertEqual(asset["installed"],
+                         {"kind": "registry_sz", "path": "HKLM\\Software\\DisplayXR\\Play\\Version"})
+        # Left out until its uninstaller may be run silently (V2_ITEMS).
+        self.assertNotIn("uninstall", asset)
+
+    def test_floor_is_read_from_kit_json_at_the_tag(self):
+        gen_catalog.windows_block = lambda comp, version, verifier, d, reg=None: None
+        asked = []
+        build = lambda: gen_catalog.build_extra_components({"play": "v1.0.0"}, lambda p: None, ".")
+        gen_catalog.repo_file = lambda *a: asked.append(a) or '{"version": "1.0.0", "min_runtime": "2.1.3"}'
+        self.assertEqual(build(), {"play": {"recommended": "1.0.0", "requires": {"runtime": ">=2.1.3"}}})
+        self.assertEqual(asked, [(self.comp["repo"], "win/kit.json", "v1.0.0")])
+        # Anything else is no floor, never a guess and never an exception.
+        for text in (None, "not json", "[]", "{}", '{"min_runtime": 2}', '{"min_runtime": "2.1"}'):
+            gen_catalog.repo_file = lambda *a, text=text: text
+            self.assertEqual(build(), {"play": {"recommended": "1.0.0"}}, text)
+
+    def test_no_pin_is_skipped_without_a_warning(self):
+        gen_catalog.api_json = gen_catalog.repo_file = lambda *a: self.fail(f"network access: {a}")
+        self.assertEqual(gen_catalog.build_extra_components({}, lambda p: None, "."), {})
+        self.assertEqual(self.messages["warn"], [])
+        self.assertTrue(any(m.startswith("play: no versions.json pin") for m in self.messages["info"]))
+
+    def test_a_missing_repo_never_blocks_the_other_items(self):
+        # A pin whose repository or release cannot be read (both are HTTP 404):
+        # the other items are published as usual. This one offers nothing to
+        # install and is reported by `pending`, so the run is repeated.
+        other = "mediaplayer_demo"
+        block = win("DisplayXRMediaPlayerSetup-1.2.0.exe", "1.2.0", "2" * 64, ["/S"],
+                    "HKLM\\Software\\DisplayXR\\Demos\\MediaPlayer\\Version")
+        real = gen_catalog.windows_block
+        gen_catalog.windows_block = lambda comp, *a: dict(block) if comp["name"] == other else real(comp, *a)
+
+        def gone(path):
+            self.assertIn(f"/{self.comp['repo']}/", path)
+            raise gen_catalog.urllib.error.HTTPError(path, 404, "Not Found", None, None)
+
+        gen_catalog.api_json = gone
+        gen_catalog.repo_file = lambda *a: None  # what it returns on a 404
+        gen_catalog.download = lambda *a: self.fail("nothing to download")
+        extra = gen_catalog.build_extra_components({"play": "v1.0.0", other: "v1.2.0"}, lambda p: None, ".")
+        v2 = gen_catalog.build_catalog_v2(v1_fixture(), extra=extra)
+        self.assertEqual(gen_catalog.validate_v2(v2), [])
+        items = {i["id"]: i for i in v2["items"]}
+        self.assertEqual(items["media-player"]["assets"]["windows-x64"]["file"], block["file"])
+        self.assertNotIn("assets", items["dxr-play"])
+        self.assertIn("dxr-play", gen_catalog.pending_items_v2(v2))
+
+
 class DetectRuleValidation(unittest.TestCase):
     def test_exact_and_range(self):
         r, p = gen_catalog.validate_rule({"kind": "edid", "man": 1, "prod": 2, "confidence": "high"})
@@ -1592,6 +1837,97 @@ def linux_lin(key_id: str, sha: str = "1" * 64) -> dict:
                  "https://api.github.com/repos/DisplayXR/displayxr-conversion-open/releases/assets/7"],
         "package": "displayxr-model-builder",
     }
+
+
+class LicencePendingOnNetworkError(unittest.TestCase):
+    """fetch_terms: only a real mismatch delists a prerequisite. A network error is retried,
+    then the previously published licence is kept when the publisher's claim is unchanged,
+    else the prerequisite is declared only on this run and reported pending."""
+
+    URL = "https://example.invalid/EULA.txt"
+    SHA = "ab" * 32
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dxr-terms-")
+        p1 = mock.patch.object(gen_catalog, "TERMS_RETRY_BACKOFF_S", (0, 0, 0))
+        p2 = mock.patch.object(gen_catalog, "PREVIOUS_TERMS", {})
+        p3 = mock.patch.object(gen_catalog, "TERMS_PENDING", set())
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = 0
+
+    def flaky(self, fails, result=(6575, "ab" * 32)):
+        def dl(url, dest):
+            self.calls += 1
+            if self.calls <= fails:
+                raise urllib.error.URLError("connection reset")
+            return result
+        return dl
+
+    def fetch(self, want_sha=SHA, want_size=6575):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return gen_catalog.fetch_terms("LeiaSR Runtime", self.URL, want_sha, want_size, self.tmp, "t")
+
+    def test_a_transient_failure_is_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(2)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(t, {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575})
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_keeps_the_published_licence_when_the_claim_is_unchanged(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": self.SHA,
+                                                         "terms_size": 6575}
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            t = self.fetch()
+        self.assertEqual(self.calls, 4)  # first try + 3 retries
+        self.assertEqual(t["terms_sha256"], self.SHA)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_still_failing_with_a_changed_claim_is_declared_only_and_pending(self):
+        gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"] = {"terms_url": self.URL, "terms_sha256": "cd" * 32,
+                                                         "terms_size": 6575}
+        for kw in ({}, {"want_size": 9999}, {"want_sha": None}):
+            gen_catalog.TERMS_PENDING.clear()
+            with self.subTest(**{k: str(v) for k, v in kw.items()}), \
+                    mock.patch.object(gen_catalog, "download", self.flaky(99)):
+                if kw.get("want_size") == 9999:
+                    gen_catalog.PREVIOUS_TERMS["LeiaSR Runtime"]["terms_sha256"] = self.SHA
+                self.assertIsNone(self.fetch(**kw))
+                self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_no_previous_catalog_is_declared_only_and_pending(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(99)):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(gen_catalog.TERMS_PENDING, {"LeiaSR Runtime"})
+
+    def test_a_real_mismatch_delists_and_is_not_retried(self):
+        with mock.patch.object(gen_catalog, "download", self.flaky(0, (6575, "ee" * 32))):
+            self.assertIsNone(self.fetch())
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(gen_catalog.TERMS_PENDING, set())
+
+    def test_previous_terms_are_read_from_a_schema2_catalog(self):
+        cat = {"items": [{"id": "leia-sr", "requires": [
+            {"kind": "runtime", "version": ">=2.0.0"},
+            {"kind": "external", "name": "LeiaSR Runtime", "terms_url": self.URL, "terms_sha256": self.SHA,
+             "terms_size": 6575},
+            {"kind": "external", "name": "No hash", "terms_url": self.URL}]}]}
+        self.assertEqual(gen_catalog.previous_terms_v2(cat),
+                         {"LeiaSR Runtime": {"terms_url": self.URL, "terms_sha256": self.SHA, "terms_size": 6575}})
+        self.assertEqual(gen_catalog.previous_terms_v2(None), {})
+
+    def test_pending_reports_a_sourced_prerequisite_listed_without_its_installer(self):
+        ext = {"name": "LeiaSR Runtime", "asset_source": {"manifest_url": "https://example.invalid/m.json"}}
+        items = {"leia-sr": {"external": [ext]}}
+        cat = {"items": [
+            {"id": "leia-sr", "requires": [{"kind": "external", "name": "LeiaSR Runtime"}]},
+            {"id": "other", "requires": [{"kind": "external", "name": "Something else"}]}]}
+        with mock.patch.object(gen_catalog, "V2_ITEMS", items):
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), ["leia-sr"])
+            cat["items"][0]["requires"][0]["asset"] = {"windows-x64": {}}
+            self.assertEqual(gen_catalog.pending_externals_v2(cat), [])
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")

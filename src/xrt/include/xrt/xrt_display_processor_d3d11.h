@@ -904,7 +904,10 @@ struct xrt_display_processor_d3d11
 	 * may then be covered or in the background, where a vendor that rests the
 	 * tracking of a window it is not showing would collapse the eye pair and
 	 * the share would go flat. A DP whose tracking never rests can
-	 * leave the slot NULL.
+	 * leave the slot NULL. A false sent while no frames run (the session
+	 * demoted, a DP handed off, the session ending) is followed by one
+	 * @ref get_predicted_eye_positions, so a DP that applies the request at
+	 * its next eye read still applies it then.
 	 *
 	 * Optional — an absent slot (older plug-in `struct_size`) or NULL ⟹ the
 	 * vendor's own tracking rules, as before. Appended after

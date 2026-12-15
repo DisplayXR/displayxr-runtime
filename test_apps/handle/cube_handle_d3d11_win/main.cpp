@@ -24,6 +24,7 @@
 #include "hud_renderer.h"
 #include "projection_depth.h"
 #include "stereo_photo_test.h" // XR_DXR_cursor_depth v7 test content (ADR-046 Amendment 3)
+#include "weave_pattern_test.h" // tools/weave_qa: side-by-side test patterns, one half per view
 #include "text_overlay.h"
 #include "tracking_loss_director.h" // MANUAL eye-tracking demo (T + L)
 #include "dxr_mode_tracking.h" // does the ACTIVE rendering mode track the viewer?
@@ -754,6 +755,45 @@ static const float HUD_WIDTH_FRACTION = 0.30f;
 
 // Fullscreen state
 static bool g_fullscreen = false;
+// weave QA pattern mode: fullscreen always goes to the 3D panel (its desktop position from
+// xrGetSystemProperties), not to whichever monitor the window happened to open on.
+static bool g_fullscreenOnPanel = false;
+static uint32_t g_panelPxW = 0, g_panelPxH = 0;   // the 3D panel's native mode (display info)
+
+// The 3D panel's monitor. One monitor at the panel's native resolution: that one (the runtime's
+// desktop position can name the wrong monitor when a second screen is on; seen with runtime
+// v2.59.1: the laptop's origin). None or several (a 4K laptop next to a 4K panel): the monitor
+// at the runtime's desktop position, preferring one of the resolution matches. The primary
+// monitor only as a last resort (review on #2906: it put the pattern on the laptop).
+static HMONITOR FindPanelMonitor()
+{
+    struct Ctx { HMONITOR hits[16]; int n; } ctx = {{}, 0};
+    if (g_panelPxW && g_panelPxH) {
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
+            Ctx* c = (Ctx*)lp;
+            MONITORINFOEXW mi = {};
+            mi.cbSize = sizeof(mi);
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (GetMonitorInfoW(m, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth == g_panelPxW && dm.dmPelsHeight == g_panelPxH && c->n < 16) {
+                c->hits[c->n++] = m;
+            }
+            return TRUE;
+        }, (LPARAM)&ctx);
+    }
+    if (ctx.n == 1) return ctx.hits[0];
+    POINT at = {(LONG)g_displayScreenLeft, (LONG)g_displayScreenTop};
+    HMONITOR there = MonitorFromPoint(at, MONITOR_DEFAULTTONULL);
+    if (there) {
+        if (ctx.n == 0) return there;
+        for (int i = 0; i < ctx.n; i++)
+            if (ctx.hits[i] == there) return there;
+    }
+    if (ctx.n > 1) return ctx.hits[0];
+    POINT origin = {0, 0};
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
 static RECT g_savedWindowRect = {};
 static DWORD g_savedWindowStyle = 0;
 
@@ -894,6 +934,7 @@ static void ToggleFullscreen(HWND hwnd) {
         GetWindowRect(hwnd, &g_savedWindowRect);
 
         HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (g_fullscreenOnPanel) hMonitor = FindPanelMonitor();
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfo(hMonitor, &mi);
 
@@ -1453,6 +1494,45 @@ static bool StereoPhotoWriteView(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex,
     return true;
 }
 
+// tools/weave_qa (DISPLAYXR_WEAVE_PATTERN): side-by-side test images, the left half in
+// view 0 and the right half in view 1, full screen, with no cube, HUD or status bar, so a
+// stereo camera in front of the panel can measure the weave (test_apps/common/weave_pattern_test.h).
+static dxr_test::WeavePattern g_weavePattern;
+
+static bool WeavePatternWriteView(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, DXGI_FORMAT fmt, UINT subresource,
+                                  int eye, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    bool bgra;
+    switch (fmt) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: bgra = true; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: bgra = false; break;
+    default: {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LOG_ERROR("weave pattern: swapchain format %d is not 8-bit RGBA/BGRA - cannot show the pattern", (int)fmt);
+        }
+        return false;
+    }
+    }
+    if (w == 0 || h == 0) return false;
+    static int logged = -1;
+    const int shown = g_weavePattern.latch(eye); // one image per frame for every view
+    if (shown != logged && eye == 0) {
+        logged = shown;
+        LOG_INFO("weave pattern: showing %s in %ux%u per view (format %d)",
+                 g_weavePattern.images[shown].path.c_str(), w, h, (int)fmt);
+    }
+    const std::vector<uint8_t>& px = g_weavePattern.view(eye, w, h, bgra);
+    const D3D11_BOX box = {x, y, 0, x + w, y + h, 1};
+    ctx->UpdateSubresource(tex, subresource, &box, px.data(), w * 4, 0);
+    return true;
+}
+
 static void CursorQuatRotate(const XrQuaternionf& q, float vx, float vy, float vz, XrVector3f& out)
 {
     // v' = v + 2w (q x v) + 2 q x (q x v)
@@ -1629,7 +1709,7 @@ static void RenderOneFrame(RenderState& rs) {
 
     // Handle fullscreen toggle (F11)
     if (g_inputState.fullscreenToggleRequested) {
-        ToggleFullscreen(rs.hwnd);
+        if (!g_fullscreenOnPanel) ToggleFullscreen(rs.hwnd);   // weave QA stays fullscreen
         g_inputState.fullscreenToggleRequested = false;
     }
 
@@ -2182,7 +2262,7 @@ static void RenderOneFrame(RenderState& rs) {
                     // ConvergencePlane convPlane = LocateConvergencePlane(rawViews);
 
                     // Render HUD to window-space layer swapchain (once per frame, before eye loop)
-                    if (g_inputState.hudVisible && xr.hasHudSwapchain && rs.hudSwapchainImages && !rs.hudSwapchainImages->empty() && rs.hudOk) {
+                    if (g_inputState.hudVisible && !g_weavePattern.active() && xr.hasHudSwapchain && rs.hudSwapchainImages && !rs.hudSwapchainImages->empty() && rs.hudOk) {
                         uint32_t hudImageIndex;
                         if (AcquireHudSwapchainImage(xr, hudImageIndex)) {
                             std::wstring sessionText(xr.systemName, xr.systemName + strlen(xr.systemName));
@@ -2515,13 +2595,22 @@ static void RenderOneFrame(RenderState& rs) {
 
                             // Amendment 3 test content: the stereo photo in place
                             // of the cube (3D only; 2D keeps the cube).
-                            const bool photoDrawn =
-                                g_stereoPhoto && !monoMode &&
+                            const bool patternDrawn =
+                                // In 2D (mono) too: the pattern always fills the window, so 2D is
+                                // recognisable on the panel instead of looking like a small cube.
+                                g_weavePattern.active() &&
+                                WeavePatternWriteView(renderer.context.Get(), swapchainTexture,
+                                                      static_cast<DXGI_FORMAT>(xr.swapchain.format),
+                                                      arrayLayout ? D3D11CalcSubresource(0, (UINT)eye, 1) : 0, eye,
+                                                      (uint32_t)vp.TopLeftX, (uint32_t)vp.TopLeftY,
+                                                      (uint32_t)vp.Width, (uint32_t)vp.Height);
+                            const bool photoDrawn = patternDrawn ||
+                                (g_stereoPhoto && !monoMode &&
                                 StereoPhotoWriteView(renderer.context.Get(), swapchainTexture,
                                                      static_cast<DXGI_FORMAT>(xr.swapchain.format),
                                                      arrayLayout ? D3D11CalcSubresource(0, (UINT)eye, 1) : 0, eye,
                                                      eyeCount, (uint32_t)vp.TopLeftX, (uint32_t)vp.TopLeftY,
-                                                     (uint32_t)vp.Width, (uint32_t)vp.Height);
+                                                     (uint32_t)vp.Width, (uint32_t)vp.Height));
                             if (!photoDrawn) {
                                 RenderScene(renderer, viewRtv, eyeDSV,
                                     renderW, renderH,
@@ -2536,7 +2625,7 @@ static void RenderOneFrame(RenderState& rs) {
                             // collapsing, red flat; blue/red in MANAGED).
                             // Drawn whenever display_info is there: a display that
                             // does not track gets a grey "NO EYE TRACKING" bar.
-                            if (xr.hasDisplayInfoExt) {
+                            if (xr.hasDisplayInfoExt && !g_weavePattern.active()) {
                                 const bool manualEt =
                                     xr.activeEyeTrackingMode == XR_EYE_TRACKING_MODE_MANUAL_DXR;
                                 g_lossDirector.SetCaps(xr.supportedEyeTrackingModes);
@@ -3130,6 +3219,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         const char* sp = getenv("DISPLAYXR_STEREO_PHOTO");
         g_stereoPhoto = g_cursorMeasured || (sp != nullptr && sp[0] == '1');
     }
+    {
+        std::string bad;
+        if (g_weavePattern.loadFromEnvironment(bad)) {
+            if (!bad.empty()) {
+                LOG_ERROR("weave pattern: cannot load %s", bad.c_str());
+                CleanupOpenXR(xr);
+                ShutdownLogging();
+                return 3;
+            }
+            LOG_INFO("weave pattern: %d image(s), %d ms each, full screen", (int)g_weavePattern.images.size(),
+                     g_weavePattern.periodMs);
+        }
+    }
 
     // INV-1.3: open on the 3D panel (#715) — one-shot move to the panel's
     // desktop position reported by xrGetSystemProperties (virtual-screen
@@ -3138,6 +3240,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // panel from the start.
     SetWindowPos(hwnd, nullptr, g_displayScreenLeft, g_displayScreenTop, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // Weave QA: fill the panel BEFORE the session starts, so the display processor sees the
+    // window on the panel from the first frame (one 3D request, no 2D->3D flip).
+    if (g_weavePattern.active() && !g_fullscreen) {
+        g_fullscreenOnPanel = true;
+        g_panelPxW = xr.displayPixelWidth;
+        g_panelPxH = xr.displayPixelHeight;
+        ToggleFullscreen(hwnd);
+    }
 
     // Check for session target extension
     if (!xr.hasWin32WindowBindingExt) {
@@ -3280,6 +3390,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     // Show window
     ShowWindow(hwnd, nCmdShow);
+    if (g_weavePattern.active() && !g_fullscreen) ToggleFullscreen(hwnd); // the pattern fills the panel
     UpdateWindow(hwnd);
 
     // Create single depth buffer at full swapchain dimensions

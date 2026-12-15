@@ -325,6 +325,19 @@ jobs:
               MISSING=1
             fi
           fi
+          # The conversion host loads a conversion provider plug-in (ADR-053),
+          # which carries another Team ID (or none, for a dev build): without
+          # disable-library-validation the hardened runtime refuses every one
+          # ("different Team IDs"). Signed builds only, as above.
+          (cd "$EXPAND_DIR" && gunzip -c "$PAYLOAD" | cpio -i -d --quiet '*DisplayXR/bin/displayxr-conversion-host' 2>/dev/null) || true
+          CHOST="$EXPAND_DIR/Library/Application Support/DisplayXR/bin/displayxr-conversion-host"
+          if [ ! -f "$CHOST" ]; then
+            echo "::error::could not extract displayxr-conversion-host from the payload to check its signature."
+            MISSING=1
+          elif [ "$SIGNED" = "true" ] && ! codesign -d --entitlements - --xml "$CHOST" 2>/dev/null | grep -q 'com.apple.security.cs.disable-library-validation'; then
+            echo "::error::displayxr-conversion-host lacks com.apple.security.cs.disable-library-validation: it cannot load a conversion provider plug-in."
+            MISSING=1
+          fi
           # The DXR Dashboard app bundle, in the runtime component, to
           # /Applications: its executable and natives, Info.plist and icon.
           # Its pre-rename name must not be shipped, and the runtime component's

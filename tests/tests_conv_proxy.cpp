@@ -687,6 +687,108 @@ TEST_CASE("proxy: the ingest adapter LUID reaches the host; a change restarts it
 	REQUIRE(conv_core_stream_destroy(fx.c, sid) == XRT_SUCCESS);
 }
 
+TEST_CASE("proxy: a restart asked for while a stream is open waits for its end, then re-warms",
+          "[conv_proxy][conv_idle]")
+{
+	// `conv models fetch` built a model: the provider's host must start again to
+	// take it, never under a live conversion.
+	Fixture fx({});
+	Fixture other({}); // another provider's host in the same service
+	const uint64_t other_sid = other.stream();
+	const uint64_t sid = fx.stream();
+	conv_result r{};
+	REQUIRE(other.convert(other_sid, 0x11, &r));
+	conv_core_stream_release(other.c, other_sid, r.ring_slot);
+	REQUIRE(other.row_state() == XRT_CONV_STATE_READY);
+	REQUIRE(fx.convert(sid, 0x31, &r));
+	conv_core_stream_release(fx.c, sid, r.ring_slot);
+	REQUIRE(fx.sup().spawns == 1u);
+
+	conv_host_proxy_restart_when_idle(fx.host);
+	for (int i = 0; i < 10; i++) {
+		REQUIRE(fx.convert(sid, (uint8_t)(0x32 + i), &r));
+		check_views(r, (uint8_t)(0x32 + i));
+		conv_core_stream_release(fx.c, sid, r.ring_slot);
+		sleep_ms(30);
+	}
+	CHECK(fx.sup().spawns == 1u);
+	CHECK(fx.sup().last_exit == INT32_MIN); // still the first host
+	CHECK(fx.stats(sid).reopens == 0u);
+
+	// The stream ends: now it restarts, and what was warm is warm again.
+	REQUIRE(conv_core_stream_destroy(fx.c, sid) == XRT_SUCCESS);
+	REQUIRE(wait_until([&] { return fx.sup().spawns == 2u; }, 40000));
+	REQUIRE(
+	    wait_until([&] { return fx.row_state() == XRT_CONV_STATE_READY && !conv_host_is_down(fx.host); }, 40000));
+	CHECK(fx.sup().last_exit == CONV_HOST_EXIT_UPDATE);
+	CHECK(fx.sup().restarts == 0u); // not a crash
+	CHECK(fx.sup().state == CONV_SUP_RUNNING);
+
+	// Once per request, and only this provider's host.
+	sleep_ms(300);
+	CHECK(fx.sup().spawns == 2u);
+	CHECK(other.sup().spawns == 1u);
+	CHECK(other.sup().last_exit == INT32_MIN);
+	REQUIRE(other.convert(other_sid, 0x12, &r));
+	conv_core_stream_release(other.c, other_sid, r.ring_slot);
+
+	const uint64_t again = fx.stream();
+	REQUIRE(fx.convert(again, 0x41, &r));
+	check_views(r, 0x41);
+	conv_core_stream_release(fx.c, again, r.ring_slot);
+	REQUIRE(conv_core_stream_destroy(fx.c, again) == XRT_SUCCESS);
+	REQUIRE(conv_core_stream_destroy(other.c, other_sid) == XRT_SUCCESS);
+}
+
+TEST_CASE("proxy: a restart asked for while a call runs waits for the call", "[conv_proxy][conv_idle]")
+{
+	Fixture fx({"--fake-warm-ms", "1200"});
+	REQUIRE(wait_until([&] { return fx.row_state() == XRT_CONV_STATE_INSTALLED; }, 40000));
+	std::atomic<int> result{-1};
+	conv_host_cmd cmd{};
+	cmd.op = CONV_OP_WARM;
+	cmd.cap_id = 4;
+	cmd.user = &result;
+	cmd.on_complete = [](conv_host_cmd *c) {
+		((std::atomic<int> *)c->user)->store(c->result == XRT_SUCCESS ? 0 : 1);
+	};
+	REQUIRE(fx.host->ops->submit(fx.host, &cmd) == XRT_SUCCESS);
+	sleep_ms(200);
+	conv_host_proxy_restart_when_idle(fx.host);
+	sleep_ms(300);
+	CHECK(result.load() == -1);
+	CHECK(fx.sup().last_exit == INT32_MIN);
+	REQUIRE(wait_until([&] { return result.load() != -1; }, 10000));
+	CHECK(result.load() == 0); // the call ended on the host it started on
+	REQUIRE(wait_until([&] { return fx.sup().spawns == 2u; }, 40000));
+	CHECK(fx.sup().restarts == 0u);
+}
+
+TEST_CASE("proxy: a restart after a new model lets a provider that decides at start take it", "[conv_proxy][conv_idle]")
+{
+	const std::string model = temp_marker();
+	Fixture fx({"--fake-absent-until", model});
+	REQUIRE(wait_until([&] { return fx.row_state() == XRT_CONV_STATE_INSTALLED; }, 40000));
+	conv_core_warm_task(fx.c, XRT_CONV_TASK_VIEWS_MONO);
+	REQUIRE(wait_until([&] { return fx.row_state() == XRT_CONV_STATE_ABSENT; }, 40000));
+	{
+		FILE *f = std::fopen(model.c_str(), "wb");
+		REQUIRE(f != nullptr);
+		std::fclose(f);
+	}
+	conv_host_proxy_restart_when_idle(fx.host);
+	REQUIRE(wait_until([&] { return fx.sup().spawns == 2u; }, 40000));
+	// The old process's ABSENT does not count for the new one.
+	REQUIRE(wait_until([&] { return fx.row_state() == XRT_CONV_STATE_INSTALLED; }, 40000));
+	const uint64_t sid = fx.stream();
+	conv_result r{};
+	CHECK(fx.convert(sid, 0x51, &r, 20000));
+	conv_core_stream_release(fx.c, sid, r.ring_slot);
+	CHECK(fx.sup().restarts == 0u);
+	REQUIRE(conv_core_stream_destroy(fx.c, sid) == XRT_SUCCESS);
+	std::remove(model.c_str());
+}
+
 namespace {
 
 std::vector<std::string>
