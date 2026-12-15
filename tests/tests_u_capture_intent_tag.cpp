@@ -217,4 +217,62 @@ TEST_CASE("global trigger: u_capture_intent_poll serves the weave engine's fallb
 	rmdir(d.c_str());
 }
 
-#endif // !XRT_OS_WINDOWS
+#else // XRT_OS_WINDOWS
+
+namespace {
+
+void
+touch(const std::string &p)
+{
+	HANDLE h = CreateFileA(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(h != INVALID_HANDLE_VALUE);
+	CloseHandle(h);
+}
+
+bool
+exists(const std::string &p)
+{
+	return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+} // namespace
+
+TEST_CASE("per-instance trigger: names this process only and beats the per-exe one")
+{
+	// u_capture_intent_poll caches its paths on first use, so this is the
+	// only case in this binary that calls it.
+	char temp[MAX_PATH] = {};
+	REQUIRE(GetTempPathA(MAX_PATH, temp) > 0);
+	const std::string d = std::string(temp) + "dxr_capture_tag_" + std::to_string(GetCurrentProcessId());
+	REQUIRE(CreateDirectoryA(d.c_str(), nullptr));
+	REQUIRE(_putenv_s("TEMP", d.c_str()) == 0);
+
+	char path[MAX_PATH] = {};
+	REQUIRE(GetModuleFileNameA(nullptr, path, MAX_PATH) > 0);
+	std::string exe(path);
+	exe = exe.substr(exe.rfind('\\') + 1);
+	exe = exe.substr(0, exe.rfind('.'));
+	const std::string mine = exe + "." + std::to_string(GetCurrentProcessId());
+	const std::string twin = exe + "." + std::to_string(GetCurrentProcessId() + 1);
+	const std::string trigger = d + "\\displayxr_atlas_trigger.";
+
+	struct u_capture_intent in = {};
+	touch(trigger + twin);
+	u_capture_intent_poll(&in, nullptr);
+	CHECK_FALSE(in.pending); // the other copy's trigger is left alone
+	CHECK(exists(trigger + twin));
+	DeleteFileA((trigger + twin).c_str());
+
+	touch(trigger + exe);
+	touch(trigger + mine);
+	u_capture_intent_poll(&in, nullptr);
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "\\displayxr_atlas." + mine + ".png");
+	CHECK_FALSE(exists(trigger + mine));
+	u_capture_intent_poll(&in, nullptr); // then the per-exe one, unchanged
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "\\displayxr_atlas." + exe + ".png");
+	RemoveDirectoryA(d.c_str());
+}
+
+#endif // XRT_OS_WINDOWS
