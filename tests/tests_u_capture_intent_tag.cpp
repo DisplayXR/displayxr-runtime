@@ -98,6 +98,23 @@ exists(const std::string &p)
 	return stat(p.c_str(), &st) == 0;
 }
 
+// The basename u_capture_intent_poll uses for this process.
+std::string
+own_exe_basename()
+{
+#if defined(__APPLE__)
+	return getprogname();
+#else
+	char lnk[256];
+	ssize_t n = readlink("/proc/self/exe", lnk, sizeof(lnk) - 1);
+	if (n <= 0) {
+		return "";
+	}
+	const std::string p(lnk, (size_t)n);
+	return p.substr(p.rfind('/') + 1);
+#endif
+}
+
 } // namespace
 
 TEST_CASE("capture dir: TMPDIR with trailing slashes is trimmed")
@@ -174,6 +191,29 @@ TEST_CASE("global trigger: u_capture_intent_poll serves the weave engine's fallb
 	char woven[600];
 	u_capture_intent_sibling_path(in.path, ".woven", woven, sizeof(woven));
 	CHECK(std::string(woven) == d + "/displayxr_atlas.woven.png");
+
+	// Per-instance (#2351): "<exe>.<pid>" names this process only, and beats
+	// the per-exe pair, which another copy of the program could also consume.
+	const std::string exe = own_exe_basename();
+	REQUIRE_FALSE(exe.empty());
+	const std::string mine = exe + "." + std::to_string((long)getpid());
+	const std::string twin = exe + "." + std::to_string((long)getpid() + 1);
+	touch(d + "/displayxr_atlas_trigger." + twin);
+	u_capture_intent_poll(&in, nullptr);
+	CHECK_FALSE(in.pending); // the other copy's trigger is left alone
+	CHECK(exists(d + "/displayxr_atlas_trigger." + twin));
+	unlink((d + "/displayxr_atlas_trigger." + twin).c_str());
+
+	touch(d + "/displayxr_atlas_trigger." + exe);
+	touch(d + "/displayxr_atlas_trigger." + mine + ".projection");
+	u_capture_intent_poll(&in, nullptr);
+	REQUIRE(in.pending);
+	CHECK(in.mode == MCP_CAPTURE_MODE_PROJECTION_ONLY);
+	CHECK(std::string(in.path) == d + "/displayxr_atlas." + mine + ".projection.png");
+	CHECK_FALSE(exists(d + "/displayxr_atlas_trigger." + mine + ".projection"));
+	u_capture_intent_poll(&in, nullptr); // then the per-exe one, unchanged
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "/displayxr_atlas." + exe + ".png");
 	rmdir(d.c_str());
 }
 

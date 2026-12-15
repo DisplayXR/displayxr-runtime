@@ -54,7 +54,10 @@ sleep 4 && touch "$TMPDIR/displayxr_atlas_trigger" && sleep 2
 pkill -f cube_handle_vk_macos   # then Read "$TMPDIR/displayxr_atlas.png"
 ```
 `vk_native` also honours `…_trigger.projection` (projection-only), the per-exe
-suffixes, and MCP / `xrCaptureAtlasDXR` — see `u_capture_intent.h`. Touching the
+suffixes, and MCP / `xrCaptureAtlasDXR` — see `u_capture_intent.h`. Two copies of
+one program race the per-exe trigger (and every Python-hosted app is `python`): add
+the process id, `…_trigger.<exe>.<pid>[.projection]` → `displayxr_atlas.<exe>.<pid>[.projection].png`
+(#2351; in-process compositors and the IPC client, not the service weave engines). Touching the
 Metal/GL path while running a Vulkan app looks exactly like a broken capture: the
 trigger file simply stays on disk, unconsumed. **Do not unify the two paths
 casually** — the Metal/GL names are baked into existing recipes and notes.
