@@ -2697,6 +2697,7 @@ struct FakeSat
 	std::mutex m;
 	uint32_t epoch = 0;
 	bool down = false;
+	bool broken = false; //!< its channel broke; the exit (the epoch bump) is not seen yet
 	std::vector<uint32_t> inner_regs; //!< inner indices registered in this epoch
 	uint32_t registers = 0;           //!< register_image calls (all epochs)
 
@@ -2724,6 +2725,7 @@ struct FakeSat
 			std::lock_guard<std::mutex> lk(m);
 			epoch++;
 			down = true;
+			broken = false;
 			regs.swap(inner_regs);
 		}
 		for (uint32_t r : regs) {
@@ -2736,6 +2738,15 @@ struct FakeSat
 			}
 		}
 		conv_host_raise_event(&base, CONV_HOST_EV_LOST, code);
+	}
+
+	//! The host is on its way out: the channel breaks, so the call in flight
+	//! fails (CONV_CMD_HOST_LOST) and new ones are refused, before die().
+	void
+	break_channel()
+	{
+		std::lock_guard<std::mutex> lk(m);
+		broken = true;
 	}
 
 	void
@@ -2798,6 +2809,9 @@ sat_track_done(conv_host_cmd *cmd)
 		std::lock_guard<std::mutex> lk(s->m);
 		if (t->epoch != s->epoch) {
 			cmd->result = XRT_ERROR_IPC_FAILURE; // the process it ran in is gone
+		} else if (s->broken) {
+			cmd->result = XRT_ERROR_IPC_FAILURE;
+			cmd->blocked |= CONV_CMD_HOST_LOST;
 		}
 	}
 	cmd->on_complete = t->orig;
@@ -2825,7 +2839,15 @@ sat_get_state(conv_host *h, uint32_t cap_id, xrt_conv_state *out)
 	if (s->is_down()) {
 		return XRT_ERROR_IPC_FAILURE;
 	}
-	return conv_host_get_state(s->inner, cap_id, out);
+	const xrt_result_t r = conv_host_get_state(s->inner, cap_id, out);
+	std::lock_guard<std::mutex> lk(s->m);
+	if (r == XRT_SUCCESS && s->broken) {
+		// The proxy's cached answer: what the host last reported.
+		out->state = XRT_CONV_STATE_INSTALLED;
+		out->failure_reason = 0;
+		out->retryable = 0;
+	}
+	return r;
 }
 
 xrt_result_t
@@ -2845,7 +2867,8 @@ sat_submit(conv_host *h, conv_host_cmd *cmd)
 	auto *t = new FakeSat::Track{s, cmd->on_complete, cmd->user, 0};
 	{
 		std::lock_guard<std::mutex> lk(s->m);
-		if (s->down) {
+		if (s->down || s->broken) {
+			cmd->blocked |= CONV_CMD_HOST_DOWN;
 			delete t;
 			return XRT_ERROR_IPC_FAILURE;
 		}
@@ -3120,6 +3143,43 @@ TEST_CASE("satellite: a host crash keeps the stream; WARMING(restarting), re-ope
 		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
 	}
 	CHECK(g_live_images.load() == 0);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("satellite: a warm cut off by its host's orderly exit is re-warmed, never FAILED", "[conv_lanes]")
+{
+	// The host idles out (exit 0) as a warm reaches it. The channel breaks and
+	// fails the warm before the exit is seen and the epoch moves. That read as
+	// FAILED(load), not retryable: nothing warmed the row again.
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->warm_ms = 100;
+	{
+		Core core(false);
+		FakeSat *sat = add_satellite(core, f, 100);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+		sat->break_channel();
+		sleep_ms(250); // the warm has failed; the exit is not seen yet
+		CHECK(row_state(core, 0, 4) == XRT_CONV_STATE_WARMING);
+
+		c->warm_ms = 5;
+		SECTION("the refused re-warm is owed a respawn: RESTORED")
+		{
+			sat->die(0);
+			sat->revive();
+		}
+		SECTION("no respawn is owed: the core's own re-warm is the demand")
+		{
+			sat->die(0);
+			sat->unlatch();
+		}
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK_FALSE(core.saw_state(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_STATE_FAILED));
+	}
 	conv_fake_fini(&f);
 }
 

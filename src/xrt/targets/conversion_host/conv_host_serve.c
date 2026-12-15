@@ -9,6 +9,7 @@
 #include "xrt/xrt_config_os.h"
 
 #include "conv_host_serve.h"
+#include "conv_host_args.h"
 #include "conv_host_exit.h"
 #include "conv_host_log.h"
 #include "conv_host_os.h"
@@ -1834,7 +1835,7 @@ ticker_thread(void *ptr)
 			if (w.bound_tasks > 0) {
 				s->last_bound_ns = now;
 			}
-			const uint64_t idle_ns = now - s->last_bound_ns;
+			const uint64_t idle_ns = conv_host_idle_ns(now, s->last_bound_ns);
 			os_mutex_unlock(&s->mtx);
 			if (!send_msg(s, CONV_HOST_MSG_HEARTBEAT, 0, &w, sizeof(w))) {
 				conv_host_serve_request_exit(CONV_HOST_EXIT_ORDERLY); // the service is gone

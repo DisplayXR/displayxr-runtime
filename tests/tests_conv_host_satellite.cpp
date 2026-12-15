@@ -353,6 +353,13 @@ sim_args(Host &h)
 } // namespace
 
 
+TEST_CASE("conv_host_idle_ns: a call that ends after the clock was read is not an idle host", "[conv_host]")
+{
+	CHECK(conv_host_idle_ns(5000, 2000) == 3000u);
+	CHECK(conv_host_idle_ns(5000, 5000) == 0u);
+	CHECK(conv_host_idle_ns(5000, 5001) == 0u); // wrapped to 584 years: the host exited mid-work
+}
+
 TEST_CASE("conv_host_args: the supervisor's command line", "[conv_host]")
 {
 	conv_host_args a;

@@ -57,6 +57,17 @@ conv_host_args_parse(int argc, const char *const *argv, struct conv_host_args *o
 bool
 conv_host_parse_luid(const char *s, uint64_t *out);
 
+/*!
+ * How long nothing was bound. A call that ends after the ticker read its clock
+ * stamps @p last_bound_ns later than @p now_ns: that is busy a moment ago, not
+ * an unsigned wrap that reads as idle for centuries and exits the host.
+ */
+static inline uint64_t
+conv_host_idle_ns(uint64_t now_ns, uint64_t last_bound_ns)
+{
+	return now_ns > last_bound_ns ? now_ns - last_bound_ns : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
