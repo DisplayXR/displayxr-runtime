@@ -14,6 +14,7 @@ per-tick lines, GPU ms per frame and dropped frames; and every process it starte
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import random
@@ -246,7 +247,8 @@ def common_checks(ch, r, expect_exit=(0, 1)):
 
 def prune_frames(since, stop, stats):
     """Deletes the live run's saved frames older than KEEP_FRAMES_S, every 30 s, so an hours-long run
-    does not fill the disk. The run folder is the newest weave_qa folder made after `since`."""
+    does not fill the disk. The run folder is the newest weave_qa folder made after `since`; a series
+    (--repeat) keeps each run's frames in run_NN/live under it."""
     root = os.path.join(os.environ.get("TEMP", "."), "weave_qa")
     while not stop.wait(30):
         try:
@@ -254,13 +256,14 @@ def prune_frames(since, stop, stats):
             dirs = [d for d in dirs if os.path.isdir(d) and os.path.getctime(d) >= since - 5]
             if not dirs:
                 continue
-            live_dir = os.path.join(max(dirs, key=os.path.getctime), "live")
+            newest = max(dirs, key=os.path.getctime)
             cut = time.time() - KEEP_FRAMES_S
-            for e in os.scandir(live_dir) if os.path.isdir(live_dir) else []:
-                if e.name.startswith("cam_") and e.stat().st_mtime < cut:
-                    stats["bytes"] += e.stat().st_size
-                    os.remove(e.path)
-                    stats["files"] += 1
+            for live_dir in glob.glob(os.path.join(newest, "live")) + glob.glob(os.path.join(newest, "run_*", "live")):
+                for e in os.scandir(live_dir):
+                    if e.name.startswith("cam_") and e.stat().st_mtime < cut:
+                        stats["bytes"] += e.stat().st_size
+                        os.remove(e.path)
+                        stats["files"] += 1
         except OSError:
             pass
 
@@ -268,9 +271,17 @@ def prune_frames(since, stop, stats):
 def soak(a):
     video = a.video or video_for(a.scenario, ffmpeg=a.ffmpeg)
     seconds = a.hours * 3600.0
-    log(f"soak: {a.hours:g} h live run on {video}; frames older than {KEEP_FRAMES_S:.0f} s are deleted as it goes")
-    args = ["--live", str(seconds), "--sim", video, "--no-report"] + (["--ffmpeg", a.ffmpeg] if a.ffmpeg else [])
-    r = Run(args, seconds + EXIT_GRACE_S + 600, a.sample_s, "soak").start()
+    if a.series_run_s:
+        # the rig's 24/7 shape: one weave_qa process doing run after run (--repeat), each a fresh camera
+        # source, analysis and report; memory must come back after every run
+        n = max(2, int(seconds / (a.series_run_s + 15)))
+        log(f"soak: {a.hours:g} h as a series in ONE process: {n} live runs of {a.series_run_s:g} s on {video}")
+        args = ["--live", str(a.series_run_s), "--repeat", str(n), "--sim", video, "--no-report"]
+    else:
+        log(f"soak: {a.hours:g} h live run on {video}; frames older than {KEEP_FRAMES_S:.0f} s are deleted as it goes")
+        args = ["--live", str(seconds), "--sim", video, "--no-report"]
+    args += ["--ffmpeg", a.ffmpeg] if a.ffmpeg else []
+    r = Run(args, seconds * (1.5 if a.series_run_s else 1) + EXIT_GRACE_S + 600, a.sample_s, "soak").start()
     stop, pruned = threading.Event(), {"bytes": 0, "files": 0}
     threading.Thread(target=prune_frames, args=(r.t0, stop, pruned), daemon=True).start()
     csv_path = os.path.join(a.out, "samples.csv")
@@ -496,6 +507,9 @@ def main():
             p.add_argument("--hours", type=float, default=6.0)
             p.add_argument("--video", help="a rendered sim video instead of --scenario")
             p.add_argument("--sample-s", type=float, default=30.0)
+            p.add_argument("--series-run-s", type=float, default=0, metavar="SECONDS",
+                           help="soak as a series: one weave_qa process, live runs of this length back to back "
+                                "(--repeat), as a rig runs 24/7; 0 = one run as long as --hours")
         if name == "repeat":
             p.add_argument("--runs", type=int, default=30)
             p.add_argument("--seconds", type=float, default=20.0)
