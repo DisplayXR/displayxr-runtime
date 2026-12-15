@@ -45,6 +45,10 @@ per position and an overall `report.json`.
   environment variable `LEIASR_LIVE_TRACKING_TARGET=1`, set once, then one restart of the
   SR Eye Tracker. Without it the tool stops with that message and changes nothing. Setting
   it up is the only step that needs admin rights; the runs themselves need none.
+  On a tracker with independent targets (LeiaSR `feat/independent-tracking-targets`: its
+  status file has `face=` / `stereo_camera=`), a run also sets `face_tracking = off` and
+  `stereo_camera_tracking = on` for its duration, so "Track faces" in the Dashboard cannot
+  make the tracker follow the operator; all of them are put back afterwards.
 - **The stereo camera**, switched on and connected for data (DirectShow name
   `SpatialLabs Eyes`; `--camera` for another), facing the panel at about viewing distance.
 - **ffmpeg** (`--ffmpeg`, `WEAVE_QA_FFMPEG` or PATH), Python 3 with `opencv-python` (4.7 or
@@ -75,6 +79,38 @@ screen, with the origin at the screen centre. `positioner.py` is the Python API:
 | `grbl:COM5` | a GRBL 1.1 controller over USB serial (an Arduino with a CNC shield drives most stepper rails and XY gantries). `--grbl-axes x=X,z=Y` maps display axes to machine axes; `--grbl-origin` gives the display position of machine zero; `--home` runs `$H` first |
 
 A robot arm is one more `Positioner` subclass with the same three methods.
+
+## Calibrating the camera (once per camera)
+
+```
+python tools/weave_qa/weave_qa.py --calibrate --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+Without a calibration, positions come from a focal length guessed from each recording, with
+the principal point assumed in the middle and no lens distortion; the SpatialLabs Eyes' lenses
+then read about 43 mm apart instead of about 63, and distances, heights and the guide's grid
+are off by the same factor. `--calibrate` shows a ChArUco board (a chessboard with markers) in
+both views, so the weave does not matter, and spoken cues give 14 poses (straight on, left,
+right, up, down, closer, further, rolled, and the screen at each edge of the picture: left,
+right, top, bottom). Hold the camera still for a second or two at each: only held-still frames
+are used. `calib.py` fits each lens's focal length, principal point and distortion. A run places
+each lens against the panel by itself, so the spacing it checks is the one those per-view
+placements give: the calibration measures it the same way, view by view. A good fit is saved to
+`%LOCALAPPDATA%\DisplayXR\weave_qa\camera_calib.json` and every later sweep, live run and
+report uses it (`--calib FILE` for another file, `--no-calib` for the old estimate). A fit
+with problems is not saved: fit error over 1 px, too few views, a spacing outside 50-80 mm or
+varying more than 1.5 mm view to view, or lenses disagreeing on distance by more than 4 %.
+
+Two things warn without blocking. A stereo fit error over 1.5 px: the joint two-lens fit, which
+a run never uses. A real SpatialLabs Eyes recording (12-07) gave 4 px there while the per-view
+spacing held at 64.3 +/- 0.5 mm. And a screen that stayed near the middle of the picture (its
+centre moved over less than 35 % of the width or 25 % of the height), which leaves the focal
+length and distortion loosely pinned: record again with the screen right at each edge.
+
+Each report says which it used. With a calibration, the lens spacing measured during the run
+is checked against the calibrated one; a gap over 10 % means another camera or another panel
+size than the one calibrated. `python tools/weave_qa/calib.py --selftest` renders a simulated
+stereo camera with known lenses at the cued poses and checks they read back.
 
 ## Sweep: move the camera by hand while it records
 
@@ -125,6 +161,63 @@ camera (`--guide-no-windows --guide-dump DIR` for a dry run with no panel).
 `--target d3d11|d3d12|vk|d3d11-ipc` picks which cube app shows the pattern (`--app-dir` for
 the build folder, `--app` for any other pattern-mode app).
 
+## Repeatability: the same sweep several times
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--repeat N` (with `--sweep` or `--live`) runs the same thing N times into one series folder,
+with a spoken "run 2 of 5" and a pause between runs (`--repeat-gap`, 10 s) to get the camera
+back to the start. `series.py` then writes `series.html` and `series.json`: every run's median
+crosstalk per lens, a high reading (the 90th percentile of the worse lens over the half-second
+windows, because the single worst window is one moment and jumps from run to run), the share
+of time in 3D ok / high crosstalk / 2D / eyes swapped, pass or fail, and where the camera was.
+The verdict is REPEATABLE when the medians stay within 3 points of each other, the high
+readings within 6, the share of 2D within 15 % of the time, and every run gets the same pass
+or fail. Runs at distances more than 60 mm apart get a note, because a spread may then come
+from the distance and not the weave. `python tools/weave_qa/series.py RUN_DIR ...` summarises
+any runs after the fact.
+
+## Distances: near, design distance and far
+
+```
+python tools/weave_qa/weave_qa.py --live 45 --guide --distances-cm 35,55,80 --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--distances-cm` (with `--sweep` or `--live`) runs the same thing at each distance, near to
+far, each in its own `d_<cm>cm` folder. Before each one it says "distance 2 of 3: 55
+centimetres" and pauses (`--repeat-gap`), and with `--guide` the live guide steers to that
+distance (`--tolerance-cm` as usual). With `--repeat N` each distance gets N runs and its
+own repeatability page. `distances.py` then writes `distances.html` and `distances.json`, with
+one column per distance: median crosstalk per lens, the high reading, the share of time 3D ok,
+too high, 2D or swapped, where the camera really was, and pass or fail. The verdict is PASS
+when every distance passed and every run's median camera distance was within the tolerance;
+FAIL names the distances that failed; INCOMPLETE means a run was off its distance, so its
+numbers belong to another distance. A worse-lens median that changes by more than 3 points
+across distances gets a note. `python tools/weave_qa/distances.py ROOT` summarises after the
+fact. `--baseline` does not combine with it yet.
+
+## Brightness stability: the white from frame to frame
+
+Every sweep also reports how much the white changes from one camera frame to the next, per
+lens: the frame-to-frame rms of the reference row's light (the row lit in both views, so it is
+the white), with its 95th percentile, largest step, and the rms per half second by camera
+position on the run page. It shows a correction that pumps brightness as the head moves.
+
+The camera's response curve is unknown and its exposure cannot be locked, so the number does
+not trust either. Each frame's reference greys and black row calibrate the camera, and the next
+frame's reference row is read through that calibration: under a camera that did not change in
+1/30 s, a panel that got 2 % brighter reads as +2 %. Auto-exposure moves slowly, so it shows as
+drift, not as frame-to-frame steps. Frames more than 1.5 frame times apart are not paired.
+
+It is shown, not judged: no limit is agreed yet. It is in the verdict line (`white frame to
+frame rms L x % R y %`), on the run page, and as a row of the repeatability and distances
+pages. On the simulated camera a steady panel reads 0.13-0.14 % (the noise floor); a 4 % ripple
+with position (`sim.py selftest pump`) reads 0.96 % against a true 0.98 %. A weave that leaks
+also changes the white (the other view adds its copy of the row), so crossing a bad zone shows
+here too.
+
 ## Reports and optional filters
 
 Every `--sweep` and `--live` run ends with `report.html` in its folder (problem frames with
@@ -142,6 +235,48 @@ Two filters are off by default. With either on, the run is reported twice (`repo
   row (the reflection lifts black and hides crosstalk). The correction depends on how the
   black level is fitted; a run with the room light off is the check.
 
+Without `--mask-reflections`, a run where at least 40 % of lens frames show a reflection ends
+its summary with a WARNING (the verdict is unchanged): crosstalk reads low there. On the
+simulated camera a lit room read 0.2 % for a true 2.5 % and passed. Turn the light off, or
+rerun with `--mask-reflections`.
+
+## Room light on / off: checking the reflection correction
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --light-pair --ffmpeg C:\path\to\ffmpeg.exe
+```
+
+`--light-pair` runs the same sweep twice: first with the room light on, then off. It asks for
+the switch, by voice and in the terminal, and waits for Enter. With the light off there is no
+reflection to correct, so that run is the reference. `lightpair.py` reads both runs raw and
+with the reflection correction and writes `light.html` / `light.json`. Per lens it says
+whether the correction lands on the reference (RIGHT), helps but not fully, or makes it worse
+(WRONG), and whether it changes the light-off run, which would mean it corrects reflections
+that are not there. Readings are compared in 40 mm camera-x bins both runs covered. The black
+row's level confirms the light really changed (ON / OFF of at least 1.25); otherwise the
+result says so. `python tools/weave_qa/lightpair.py --selftest` checks a simulated pair with a
+known leak.
+
+## Regression baseline: did a new build make it worse?
+
+```
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --save-baseline sr-1.39 --ffmpeg ...
+python tools/weave_qa/weave_qa.py --live 60 --guide --repeat 5 --baseline sr-1.39 --ffmpeg ...
+```
+
+`--save-baseline NAME` stores a run or a `--repeat` series in
+`%LOCALAPPDATA%\DisplayXR\weave_qa\baselines\NAME.json`. It records the measures from
+`series.py` and what made them: the DisplayXR runtime version (or the dev runtime's JSON), the
+display plug-in's version, the SR eye tracker's version, the test target and the camera
+calibration. `--baseline NAME` compares a new run or series with it and writes
+`baseline_NAME.html` / `.json` next to the run. Each measure (median crosstalk per lens, the
+high reading, time in 3D ok / 2D / eyes swapped) is judged worse, same or better against a
+tolerance that is never below run-to-run noise: the repeatability rule's allowed spread, or the
+spread actually seen on either side when it was a series. A run at another camera distance,
+another target, or with calibration on one side only gets a note. The exit code is 1 when a
+measure got worse. `python tools/weave_qa/baseline.py save|compare|list` works on finished
+runs.
+
 ## More measurements (measure.py)
 
 Every run's report ends with five more findings, worked out from the same frames
@@ -156,11 +291,40 @@ would:
 | 4 | **2D <-> 3D switches**: each stretch of 2D, how long it lasted, how fast the change was, and how long the camera had been still before 3D came back. | Any run with 2D in it. |
 | 5 | **Across the screen**: crosstalk per grey step (left to right) and per row (upper vs lower middle). | Left/right: `--levels dim-mix` (the same greys in an order unrelated to position; with `dim` they brighten left to right, so position and brightness cannot be told apart). |
 
+## No hardware: the simulated camera (sim.py)
+
+```
+python tools/weave_qa/sim.py list
+python tools/weave_qa/sim.py selftest                       # good, bad-right, flat, swapped
+python tools/weave_qa/sim.py selftest good bad-right lag flat swapped still pump calib repeat distances light-pair baseline
+python tools/weave_qa/weave_qa.py --sim bad-right --sweep 16 --no-report    # one run, by hand
+python tools/weave_qa/sim.py check <run folder>
+```
+
+`sim.py` renders what the SpatialLabs Eyes would send (both lenses side by side, 3840x2160
+MJPEG at 30 fps) for a known camera path and a known weave, and writes the truth next to the
+video (`<video>.truth.json`). Scenarios: a clean weave, a bad zone, a weave that lags the
+camera, a stretch of 2D, swapped eyes, panel brightness that pumps with position, room light on / off, a still camera, and the
+calibration board at the cued poses. `weave_qa.py --sim SCENARIO` plays it as the camera
+through the real pipeline: no app, no tracker switch, no sound. `--calibrate`, `--repeat`
+(each run its own camera noise, no wait), `--light-pair` (light-on, then light-off, no Enter)
+and `--save-baseline` / `--baseline` (kept apart, under `baselines\sim\`) all run on it.
+`--sim-switch` keeps the real tracker switch around the simulated capture: the installed
+SR tracker goes to the camera alone for the run and back, which tests a new LeiaSR build's
+switching with no camera (`sim.py selftest tracker-switch` checks the status during the run,
+the return to faces, and that `sr_config.ini` is byte-identical afterwards). The
+`follows-face` scenario shows what a run reports when the tracker follows a face instead of
+the camera (crosstalk rising away from the face). `sim.py check` compares what the run
+reported with the truth. `selftest` runs the list, checks
+each run, and writes `selftest.html` (`sim_report.py`): per case the checks, the key numbers, the
+measured crosstalk against the truth, and a rendered frame.
+
 ## Tests
 
 - `python3 scripts/tests/test_weave_qa.py`: the ini edit, the switch against a fake
   tracker, GRBL G-code against a fake serial port, and (when numpy and OpenCV are
   installed; skipped otherwise, as on the lint runner) sweep geometry, the live guide, the
-  native math, the reflection fit and the measurements.
+  native math, the reflection fit, the measurements, the camera calibration, repeatability,
+  the light on/off check and the baseline comparison.
 - `python tools/weave_qa/analyse.py --selftest [--levels dim|normal]`: a fake camera with
   known leaks (none, 10 %, 2D, swapped) must be read back correctly.

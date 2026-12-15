@@ -93,6 +93,9 @@ def _init():
     _cp = cp
 
 
+from gpu_lock import gpu_lock  # noqa: E402,F401  one GPU analysis at a time (stdlib only)
+
+
 def available():
     """True when CuPy (+ nvImageCodec unless WEAVE_QA_DECODE=cpu) and an NVIDIA GPU are there."""
     try:

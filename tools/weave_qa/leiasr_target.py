@@ -8,6 +8,13 @@ LeiaInc/LeiaSR#948 and the system environment variable LEIASR_LIVE_TRACKING_TARG
     %ProgramData%/Simulated Reality/Devices/<serial>/config/tracking_target.status
 on start and on every switch, which is how this module knows the switch has happened.
 
+LeiaSR's independent targets (feat/independent-tracking-targets, on top of #948) add per-device
+face_tracking / stereo_camera_tracking keys that override their half of tracking_target, and
+a status with face= / stereo_camera= fields. On such a tracker the switch also sets
+face_tracking = off and stereo_camera_tracking = on: otherwise a box with "Track faces" ticked
+in the Dashboard (face_tracking = on) follows faces AND the camera, and the operator's face in
+front of the panel wins the search. tracking_target_until still bounds the camera.
+
     with StereoCameraTarget(minutes=10) as target:   # tracker follows the camera's lenses
         ...capture...
     # back to faces here, even after an exception; and the tracker returns to faces by
@@ -27,6 +34,7 @@ class TargetError(RuntimeError):
 
 
 KEYS = ("tracking_target", "tracking_target_until")
+TARGET_KEYS = ("face_tracking", "stereo_camera_tracking")   # trackers with independent targets
 TRACKER_EXE = "SREyeTracker.exe"
 
 
@@ -226,6 +234,8 @@ class StereoCameraTarget:
         self.timeout_s = timeout_s
         self.log = log
         self._originals = None                # the keys' values before the switch; None = not switched
+        self.independent = False              # the tracker has independent face / camera targets
+        self.status = None                    # the tracker's status once switched
 
     def _read_ini(self):
         try:
@@ -268,8 +278,12 @@ class StereoCameraTarget:
                 "LeiaInc/LeiaSR#948 and LEIASR_LIVE_TRACKING_TARGET=1 on the SR Eye Tracker service, then one "
                 "tracker restart.")
         self._before = st.get("target") or "face"   # what the tracker follows now = what exit goes back to
+        # A status with face= / stereo_camera= comes from a tracker with independent targets:
+        # switch those keys too, so nothing in the ini can leave faces on during the run.
+        self.independent = "face" in st and "stereo_camera" in st
+        keys = KEYS + (TARGET_KEYS if self.independent else ())
         current = self._read_ini()
-        originals = service_values(current)
+        originals = service_values(current, keys)
         self._had_service = _has_service(current)
         until = int(time.time() + self.minutes * 60)
         start = time.time()
@@ -278,13 +292,20 @@ class StereoCameraTarget:
         # back here, or the tracker stays on the camera until the deadline.
         self._originals = originals           # from here on there is something to put back
         try:
-            self._write(_set_service_keys(current, {"tracking_target": "stereo_camera",
-                                                    "tracking_target_until": str(until)}))
+            values = {"tracking_target": "stereo_camera", "tracking_target_until": str(until)}
+            if self.independent:
+                values.update({"face_tracking": "off", "stereo_camera_tracking": "on"})
+            self._write(_set_service_keys(current, values))
             st = self._wait_for("stereo_camera", start)
+            if self.independent and (st.get("face"), st.get("stereo_camera")) != ("off", "on"):
+                raise TargetError(f"the tracker reports face={st.get('face')} stereo_camera="
+                                  f"{st.get('stereo_camera')}, not the camera alone (status: {st})")
         except BaseException:
             self.__exit__(None, None, None)
             raise
-        self.log(f"tracker follows the stereo camera ({st.get('algorithm')}) until "
+        self.status = st
+        self.log(f"tracker follows the stereo camera only ({st.get('algorithm')}"
+                 + (", faces off" if self.independent else "") + ") until "
                  f"{time.strftime('%H:%M:%S', time.localtime(until))}")
         return self
 
@@ -293,7 +314,7 @@ class StereoCameraTarget:
         if self._originals is None:
             return False
         originals, self._originals = self._originals, None   # restore once, even if called twice
-        # Edit the file as it is NOW: only our two keys go back to how they were, so a change the
+        # Edit the file as it is NOW: only our keys go back to how they were, so a change the
         # Dashboard or another tool made during the run is kept (review on #2906).
         self._write(_restore_service_keys(self._read_ini(), originals, self._had_service))
         # Wait for what the tracker followed before the run, not always faces: a box whose ini

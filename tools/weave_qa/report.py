@@ -636,6 +636,39 @@ def chart_map(fr_all, view):
 
 
 # ------------------------------------------------------------------ more measurements (measure.py)
+def brightness_section(rep, bin_mm=20.0):
+    """Brightness stability: how much the white (the reference row, lit in both views) changes from frame to frame,
+    per sweep and by camera position. None when the sweep has no brightness readings."""
+    br = rep.get("brightness") or {}
+    if not any((br.get(l) or {}).get("rms_pct") is not None for l in "LR"):
+        return None
+    bins = {}
+    for w in rep.get("windows") or []:
+        v = [w.get("bright_" + l) for l in "LR"]
+        v = [x for x in v if x is not None]
+        if v and w.get("camera_mm"):
+            bins.setdefault(round(w["camera_mm"][0] / bin_mm) * bin_mm, []).append(max(v))
+    xs = sorted(bins)
+    chart = chart_line(xs, [float(np.mean(bins[x])) for x in xs], "camera x (mm)", "rms %") if len(xs) >= 2 else None
+    rows = "".join(f'<tr><td>{l}</td><td class="num">{_fmt2((br.get(l) or {}).get("rms_pct"))}</td>'
+                   f'<td class="num">{_fmt2((br.get(l) or {}).get("p95_pct"))}</td>'
+                   f'<td class="num">{_fmt2((br.get(l) or {}).get("max_pct"))}</td>'
+                   f'<td class="num">{(br.get(l) or {}).get("pairs", 0)}</td></tr>' for l in "LR")
+    return ('<h2>Brightness stability: the white from frame to frame</h2><p class="sub">The reference row is lit '
+            'in both views, so it is the white. Each frame\'s reference greys calibrate the camera and the next '
+            'frame is read through that calibration: the change between two frames, in panel light, without '
+            'trusting the camera\'s curve. The camera\'s exposure cannot be locked, but it changes slowly, so a '
+            'frame-to-frame number shows fast pumping (with head movement), not slow drift. Shown, not judged: no '
+            'limit is agreed yet.</p><div class="card"><table><tr><th>lens</th><th class="num">rms</th>'
+            '<th class="num">95th percentile</th><th class="num">largest step</th><th class="num">frame pairs</th>'
+            f'</tr>{rows}</table>' + (f'<p class="note">rms per half second, worse lens, by camera x:</p>{chart}'
+                                       if chart else "") + "</div>")
+
+
+def _fmt2(v):
+    return "--" if v is None else f"{v:.2f} %"
+
+
 def chart_line(xs, ys, xlabel, ylabel, mark_x=None, band=None, w=440, h=240):
     """A small line chart; mark_x: a vertical line (e.g. the lag found); band: (x0, x1) shaded."""
     if not xs:
@@ -1001,6 +1034,10 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     stats = [("median crosstalk L", _fmt(med.get("L"))), ("median crosstalk R", _fmt(med.get("R"))),
              ("half-second readings", f'{rep.get("windows_used", 0)}'),
              ("camera covered x", f'{rep["covered_x_mm"][0]:+.0f}..{rep["covered_x_mm"][1]:+.0f} mm' if rep.get("covered_x_mm") else "--")]
+    br = rep.get("brightness") or {}
+    brv = [(br.get(l) or {}).get("rms_pct") for l in "LR"]
+    if any(v is not None for v in brv):
+        stats.append(("white frame to frame rms", " / ".join("--" if v is None else f"{v:.2f} %" for v in brv)))
     if lag and lag["clean_to"] is not None:
         stats.append(("clean up to", f'{lag["clean_to"]:.0f} mm/s'))
     b.append('<div class="card stats">' + "".join(f'<div class="stat"><b>{_esc(v)}</b><span>{_esc(k)}</span></div>'
@@ -1055,6 +1092,9 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     bx = chart_by_x(res, limit)
     if bx:
         b.append('<h2>Crosstalk by camera position</h2><div class="card">' + bx + "</div>")
+    bb = brightness_section(rep)
+    if bb:
+        b.append(bb)
 
     # speed
     sp = [(w["speed"], max(v for v in (w["L"], w["R"]) if v is not None) if (w["L"] is not None or w["R"] is not None) else None,
@@ -1100,9 +1140,25 @@ def run_page(res, meta, picks, best, stills, video, limit, guide_video=None):
     b.append('<h2>All half-second readings</h2><div class="card tbl"><table><tr><th>time (s)</th><th>state</th><th>L</th>'
              f'<th>R</th><th>camera x, y, dist (mm)</th><th>speed (mm/s)</th></tr>{rows}</table></div>')
     b.append(f'<p class="note">Frames: {_esc(res["frames_dir"])}. Built {time.strftime("%Y-%m-%d %H:%M")} by tools/weave_qa/report.py. '
-             f'Camera-space note: the lens separation reads {rep.get("lens_separation_mm", "--")} mm (the real one is 63 mm), '
-             "so positions are approximate until the camera is calibrated.</p>")
+             + _geometry_note(rep) + "</p>")
     return page(title, "".join(b), f"Weave QA run {meta['name']}: {res['summary']}")
+
+
+def _geometry_note(rep):
+    """Where the camera positions come from, and whether the lens spacing confirms them."""
+    sep = rep.get("lens_separation_mm", "--")
+    cal = rep.get("calibration")
+    if not cal:
+        return (f"Camera positions: focal length estimated from this run, no calibration; the lens spacing reads "
+                f"{sep} mm (the real one is about 63 mm), so positions are approximate. "
+                "Run weave_qa.py --calibrate once to fix that.")
+    chk = rep.get("geometry_check") or {}
+    ok = chk.get("ok")
+    return (f"Camera positions: calibrated lenses ({_esc(str(cal.get('created')))}, {_esc(str(cal.get('path')))}). "
+            f"Lens spacing reads {sep} mm against {cal.get('baseline_mm')} mm calibrated"
+            + ("" if ok is None else (" (agrees)." if ok else
+                                      " (DOES NOT AGREE: another camera, or the panel size is not the one calibrated)."))
+            + " ")
 
 
 def build_run(run, out=None, ffmpeg=None, limit=LIMIT, log=print, filters=None):
@@ -1373,7 +1429,13 @@ def main():
                     help="optional filter (see weave_qa.py); with it, each run is reported with and without")
     ap.add_argument("--mask-reflections", action="store_true", help="optional filter (see weave_qa.py)")
     ap.add_argument("--intro", metavar="HTML_FILE", help="a findings snippet to put at the top of compare.html")
+    ap.add_argument("--calib", metavar="FILE", help="camera calibration for positions (default: calib.DEFAULT_PATH "
+                    "if it exists)")
+    ap.add_argument("--no-calib", action="store_true", help="positions from a focal length estimated per run")
     a = ap.parse_args()
+    import calib
+    sweep.set_calibration(None if a.no_calib else calib.load(a.calib))
+    print("camera calibration:", sweep.CALIB["path"] if sweep.CALIB else "none")
     intro = open(a.intro, encoding="utf-8").read() if a.intro else ""
     flt = ({"reject_blur": a.reject_blur, "mask_reflections": a.mask_reflections}
            if a.reject_blur is not None or a.mask_reflections else None)

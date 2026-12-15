@@ -170,7 +170,7 @@ def window_now(per_frame, fps, window_s, panel_mm, focal):
             out[lens + "_why"] = ("screen not seen", None)
     pos = []
     for frs in part:
-        ps = [sweep.lens_position(r["pattern"], r["seen"], r["corners"], focal, r["size"], panel_mm) for r in frs
+        ps = [sweep.lens_position(r["pattern"], r["seen"], r["corners"], focal, r["size"], panel_mm, r["lens"]) for r in frs
               if len(r["corners"]) >= sweep.MIN_POSE_MARKERS]
         ps = [p for p in ps if p is not None]
         if ps:
@@ -303,7 +303,10 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                     last_im, last_recs = im, per_frame[i]
         n_done += len(batch)
         now = time.perf_counter() - t_start
-        if live_guide is not None and now - last_guide >= live_guide.period and per_frame:
+        since = now - last_guide
+        # the guide takes the analysis' spare time: up to 30 updates a second while the analysis keeps
+        # up with the camera, never fewer than 10 (the old fixed rate) while frames are waiting
+        if live_guide is not None and per_frame and since >= live_guide.period and (q.empty() or since >= 0.1):
             last_guide = now
             top = max(per_frame)
             seq = [per_frame.get(i, []) for i in range(top + 1)]

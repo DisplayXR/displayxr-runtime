@@ -20,7 +20,10 @@ def find_ffmpeg(explicit=None):
 
 
 def camera_input(camera="SpatialLabs Eyes", size="3840x2160", fps=30):
-    """ffmpeg input options for the stereo camera's own MJPEG stream."""
+    """ffmpeg input options for the stereo camera's own MJPEG stream. A video file in place of the
+    camera (sim.py) is played at its own rate (-re) and looped, so it behaves like the camera."""
+    if os.path.isfile(camera):
+        return ["-re", "-stream_loop", "-1", "-i", camera]
     return ["-f", "dshow", "-rtbufsize", "512M", "-vcodec", "mjpeg", "-video_size", size,
             "-framerate", str(fps), "-i", f"video={camera}"]
 
@@ -36,8 +39,7 @@ def capture(out_dir, seconds, camera="SpatialLabs Eyes", fps=4, ffmpeg=None, siz
         # (mjpeg2jpeg adds the standard Huffman tables MJPEG may leave out)
         cmd = [find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error", "-y"] + camera_input(camera, size) +               ["-t", str(seconds), "-c:v", "copy", "-bsf:v", "mjpeg2jpeg", os.path.join(out_dir, "cam_%04d.jpg")]
     else:
-        cmd = [find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-f", "dshow", "-rtbufsize", "512M",
-               "-video_size", size, "-framerate", "30", "-i", f"video={camera}",
+        cmd = [find_ffmpeg(ffmpeg), "-hide_banner", "-loglevel", "error", "-y"] + camera_input(camera, size) + [
                "-t", str(seconds), "-vf", f"fps={fps}"] + (["-q:v", "2"] if ext == "jpg" else []) + [os.path.join(out_dir, f"cam_%04d.{ext}")]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
     frames = len(glob.glob(os.path.join(out_dir, f"cam_*.{ext}")))
