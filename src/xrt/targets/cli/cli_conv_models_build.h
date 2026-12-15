@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "cli_conv_models_recommend.h"
 #include "conversion/conv_model_store.h"
 
 #include <string>
@@ -56,6 +57,10 @@ cli_conv_models_remove(int argc, const char **argv, conv_model_store *s, bool js
 //! `conv models license accept|withdraw|status <licence-id> [--pack <pack>] [--json]`.
 int
 cli_conv_models_license(int argc, const char **argv, conv_model_store *s, bool json);
+
+//! This PC's memory and graphics adapters, for cli_conv_models_recommend().
+cli_conv_machine
+cli_conv_machine_read(conv_model_store *s);
 
 //! `list --json`: a buildable model's `local_build` object and `license_accepted`.
 void

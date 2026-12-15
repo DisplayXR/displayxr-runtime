@@ -646,6 +646,19 @@ comp_ipc_client_compositor_locate_views_rig(struct xrt_compositor *xc,
                                             struct ipc_info_locate_views_rig *out_info);
 
 /*!
+ * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9) over IPC: the service's
+ * travelled rig `L(t)` at @p at_timestamp_ns (unscaled), for a client that
+ * frames a segmented window's views itself and composes the follow there.
+ * @return false (and @p out_travel the identity) when there is nothing to
+ * follow: no rig in the service, its kill switch engaged, a workspace override
+ * in force for this client, or the call failed.
+ */
+bool
+comp_ipc_client_compositor_get_rig_travel(struct xrt_compositor *xc,
+                                          int64_t at_timestamp_ns,
+                                          struct xrt_pose *out_travel);
+
+/*!
  * XR_DXR_view_rig over IPC (#396 W7), bridge-relay variant: same per-locate
  * rig/raw fetch as comp_ipc_client_compositor_locate_views_rig, but keyed off
  * the system compositor instead of a per-session native compositor. Headless

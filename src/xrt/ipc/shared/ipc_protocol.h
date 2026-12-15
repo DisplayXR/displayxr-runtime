@@ -1446,6 +1446,13 @@ struct ipc_info_get_view_poses_2
 #define IPC_VIEW_RIG_CAMERA 2
 
 /*!
+ * XR_DXR_view_rig spec 6: ipc_view_rig_info::follow_flags bits. The client
+ * translates each XrViewRigFollowDXR::flags bit it knows into its wire bit
+ * (oxr_session.c); the server never sees the OpenXR header.
+ */
+#define IPC_VIEW_RIG_FOLLOW_NAVIGATION_BIT ((uint64_t)0x1)
+
+/*!
  * XR_DXR_view_rig over IPC (#396 W7): a chained rig descriptor crossing the
  * boundary (oxr client -> service) for ONE xrLocateViews call. POD mirror of
  * the client's already-clamped oxr_view_rig_state. Strictly per-locate —
@@ -1493,7 +1500,21 @@ struct ipc_view_rig_info
 	int32_t zone_y_px; //!< Zone rect top, client-window pixels (y-down)
 	int32_t zone_w_px; //!< Zone rect width in pixels
 	int32_t zone_h_px; //!< Zone rect height in pixels
+
+	/*
+	 * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9) — append-only past this point.
+	 */
+
+	//! The XrViewRigFollowDXR flags the app chained next to the descriptor
+	//! (0 = absent). The SERVICE composes the travelled rig onto @ref pose,
+	//! because the rig composer and its home live there. Inert on a
+	//! workspace-override locate (the controller owns view geometry).
+	uint64_t follow_flags;
 };
+
+// Append-only (spec 6): the follow flags ride after every earlier field.
+static_assert(offsetof(struct ipc_view_rig_info, follow_flags) > offsetof(struct ipc_view_rig_info, zone_h_px),
+              "ipc_view_rig_info::follow_flags must stay appended after zone_h_px");
 
 /*!
  * XR_DXR_view_rig over IPC (#396 W7): the XrViewDisplayRawDXR payload,
@@ -1584,6 +1605,18 @@ struct ipc_info_locate_views_rig
 	 * XR_DXR_view_rig spec 4 (#2189) - append-only past this point.
 	 */
 	struct ipc_view_rig_canvas canvas;
+
+	/*
+	 * XR_DXR_view_rig spec 6 (ADR-034 Amendment 9) - append-only past this point.
+	 */
+
+	//! Nonzero when the service composed the travelled rig onto the
+	//! forwarded pose (raw.display_pose / head_relation are then P').
+	uint32_t follow_applied;
+	//! The scaled travelled rig `S_k(L)` the service composed (identity when
+	//! @ref follow_applied is 0): what the client composes onto a following
+	//! rig-frame hand-joint locate's own pose.
+	struct xrt_pose follow_scaled;
 };
 
 // The rig reply is one message: it must still fit the buffer with the canvas appended.
@@ -1592,6 +1625,10 @@ static_assert(sizeof(struct ipc_info_locate_views_rig) + 16 <= IPC_BUF_SIZE,
 // Append-only (#2189): the canvas rides after every earlier field.
 static_assert(offsetof(struct ipc_info_locate_views_rig, canvas) > offsetof(struct ipc_info_locate_views_rig, rear_cue),
               "ipc_info_locate_views_rig::canvas must stay appended after rear_cue");
+// Append-only (spec 6): the follow result rides after the canvas.
+static_assert(offsetof(struct ipc_info_locate_views_rig, follow_applied) >
+                  offsetof(struct ipc_info_locate_views_rig, canvas),
+              "ipc_info_locate_views_rig::follow_applied must stay appended after canvas");
 
 struct ipc_pcm_haptic_buffer
 {

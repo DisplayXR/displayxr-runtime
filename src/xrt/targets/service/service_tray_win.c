@@ -1525,6 +1525,26 @@ service_tray_get_hwnd(void)
 }
 
 void
+service_tray_show_warning(const char *title, const char *body)
+{
+	if (s_tray_hwnd == NULL || title == NULL || body == NULL) {
+		return;
+	}
+	struct cam_notice *n = (struct cam_notice *)calloc(1, sizeof(*n));
+	if (n == NULL) {
+		return;
+	}
+	// A string cut short by the buffer returns 0 and may leave it unterminated.
+	MultiByteToWideChar(CP_UTF8, 0, title, -1, n->title, ARRAYSIZE(n->title));
+	n->title[ARRAYSIZE(n->title) - 1] = L'\0';
+	MultiByteToWideChar(CP_UTF8, 0, body, -1, n->body, ARRAYSIZE(n->body));
+	n->body[ARRAYSIZE(n->body) - 1] = L'\0';
+	if (!PostMessageW(s_tray_hwnd, WM_CAMERA_NOTICE, 0, (LPARAM)n)) {
+		free(n);
+	}
+}
+
+void
 service_tray_set_config(const struct service_config *cfg)
 {
 	if (cfg != NULL) {

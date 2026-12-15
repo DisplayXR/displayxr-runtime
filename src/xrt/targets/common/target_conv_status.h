@@ -145,6 +145,14 @@ void
 target_conv_policy_read(struct target_conv_policy *out);
 
 /*!
+ * Only what the model store gates on: `Policy\Lock`, `AllowDownloads` and
+ * `AllowResearchOnly` (the rest of @p out is zero). A few value reads, for the
+ * satellite host's store, which re-reads them when a decision depends on them.
+ */
+void
+target_conv_policy_read_store(struct target_conv_policy *out);
+
+/*!
  * POSIX `AllowResearchOnly` (spec §3.5): a file of this name in the per-user
  * manifest dir (target_component_user_dir), the `force_qwerty` /
  * `emulated_controllers` convention — but opt-IN: on only when its first
@@ -209,6 +217,28 @@ target_conv_store_headless_release(void);
  */
 void
 target_conv_store_fill_snapshot(struct xrt_status_snapshot *snap);
+
+//! Complete model variants target_conv_store_installed_read() keeps per provider.
+#define TARGET_CONV_STORE_MAX_INSTALLED 96
+
+//! Which model variants of one provider's packs are in the store (opaque keys).
+struct target_conv_store_installed
+{
+	uint32_t count;
+	uint64_t keys[TARGET_CONV_STORE_MAX_INSTALLED];
+};
+
+/*!
+ * Read @p provider_id's complete variants (every file stamped, at its size)
+ * from the process store's packs. Sizes and stamps only, no hashing.
+ */
+void
+target_conv_store_installed_read(const char *provider_id, struct target_conv_store_installed *out);
+
+//! Is there a variant in @p now that @p before does not have? (A removal alone is not a gain.)
+bool
+target_conv_store_installed_gained(const struct target_conv_store_installed *before,
+                                   const struct target_conv_store_installed *now);
 
 /*!
  * As target_conv_store_fill_snapshot() with an explicit @p root (its source

@@ -19,10 +19,29 @@ nothing else.
     make_test_catalog.py build --key DIR/test-root.seed --v1 URL|FILE --out DIR
         Writes DIR/stable.json + DIR/stable.json.sig.
 
+    make_test_catalog.py build ... --terms-url URL --terms-file FILE
+        Adds `fixture.licence`: an item whose prerequisite carries an installer
+        AND names a licence (`terms_url` = URL, `terms_sha256` = the hash of
+        FILE, a copy of what URL serves). For the licence-acceptance checks:
+        refused with 44 until `--accept-license "Fixture licensed
+        prerequisite=<sha>"`, recorded under ...\\Catalog\\AcceptedTerms
+        after it installs, asked for again when FILE (and URL) change.
+        The same text is also the licence of `fixture.multi-asset`'s
+        prerequisite ("Fixture prerequisite with an installer"), which is
+        accepted on its own. Without --terms-*, that prerequisite is
+        detection only: an installable prerequisite always names a licence.
+        Use a fixture text, never a real licence.
+
     make_test_catalog.py build --no-sign --v1 FILE --out DIR
         The document alone (no `cryptography` needed), for a dxr-get run with
         DXR_GET_DEV=1 --no-verify-catalog (a test-root-key build of dxr-get only:
         every other build refuses the option), or to read what the fixture holds.
+
+    make_test_catalog.py vendor-setup --key DIR/test-root.seed --out DIR
+        A copy of the LIVE schema-2 catalog with this checkout's `vendor_setup`
+        entries added (gen_catalog.V2_ITEMS): everything else is what users
+        have. For pressing the Dashboard's "Download and install <vendor>'s
+        software" before a catalog that offers it is published.
 
     make_test_catalog.py keygen --out DIR --name asset
         A second throwaway key (DIR/asset.seed): the Linux ASSET key, which stands
@@ -66,6 +85,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_catalog  # noqa: E402
 import sign_asset  # noqa: E402
 
+LIVE_V2 = "https://updates.displayxr.org/catalog/v2/stable.json"
 LIVE_V1 = "https://updates.displayxr.org/catalog/v1/stable.json"
 PLATFORM = "windows-x64"
 ARP = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
@@ -95,8 +115,14 @@ def external(name, rules, asset=None):
     return e
 
 
-def build_fixture(v1):
-    """Schema-2 fixture from a schema-1 catalog. Pure: no network, no clock."""
+LICENCE_PREREQ = "Fixture licensed prerequisite"
+
+
+def build_fixture(v1, terms=None):
+    """Schema-2 fixture from a schema-1 catalog. Pure: no network, no clock.
+
+    `terms` (optional): {"url", "sha256", "size"} of a FIXTURE licence text; adds
+    `fixture.licence`, whose prerequisite installs only once that text is accepted."""
     cat = gen_catalog.build_catalog_v2(v1)
     items = {i["id"]: i for i in cat["items"]}
     for need in ("runtime", "leia-sr", "browser"):
@@ -141,6 +167,18 @@ def build_fixture(v1):
 
     # The browser's installer stands in for "an installer": the fixture items
     # are judged by `plan`, `list` and `fetch`. Installing one installs the browser.
+    # Every installable prerequisite names its licence (validate_v2, dxr-get.md): with no
+    # fixture text, this one is detection only.
+    multi_prereq = external("Fixture prerequisite with an installer",
+                            [{"kind": "registry_sz_min",
+                              "key": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaSR", "value": "Version",
+                              "min": "0.0.1"}],
+                            asset=None if terms is None else
+                            {k: copy.deepcopy(v) for k, v in leia_asset.items()
+                             if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")})
+    if terms is not None:
+        multi_prereq.update({"terms_url": terms["url"], "terms_sha256": terms["sha256"],
+                             "terms_size": terms["size"]})
     extra = [
         item("fixture.detectors-met", "Fixture: every external detector, met",
              "Four external prerequisites, one per detector, all present on any Windows machine.", browser_asset,
@@ -173,14 +211,11 @@ def build_fixture(v1):
                 "requires": [{"kind": "runtime", "version": ">=" + rt_version}]}),
         item("fixture.multi-asset", "Fixture: an item with a prerequisite installer",
              "Two downloads: its own asset and an external prerequisite that carries an installer "
-             "(the Leia plug-in's), run first when that plug-in is absent.", browser_asset,
+             "(the Leia plug-in's), run first when that plug-in is absent and its fixture licence is accepted "
+             "(detection only in a catalog built without --terms-url).", browser_asset,
              requires=[
                  {"kind": "runtime", "version": ">=" + rt_version},
-                 external("Fixture prerequisite with an installer",
-                          [{"kind": "registry_sz_min",
-                            "key": "HKLM\\Software\\DisplayXR\\Plugins\\LeiaSR", "value": "Version", "min": "0.0.1"}],
-                          asset={k: copy.deepcopy(v) for k, v in leia_asset.items()
-                                 if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")}),
+                 multi_prereq,
              ]),
         item("fixture.wrong-signer", "Fixture: asset signed by another signer",
              "Declares a signer its publisher IS delegated, but the file is signed by someone else: "
@@ -192,6 +227,16 @@ def build_fixture(v1):
          "summary": "Listing only: shown with its link, never fetched.", "publisher": "fixture-other",
          "version": "1.0.0", "assets": {PLATFORM: {"listing": {"url": "https://example.invalid/fixture/link-out"}}}},
     ]
+    if terms is not None:
+        ext = external(LICENCE_PREREQ,
+                       [{"kind": "registry_key_exists", "key": ABSENT_KEY}],  # never present: always installed
+                       asset={k: copy.deepcopy(v) for k, v in leia_asset.items()
+                              if k in ("version", "file", "size", "sha256", "urls", "signature", "installer")})
+        ext.update({"terms_url": terms["url"], "terms_sha256": terms["sha256"], "terms_size": terms["size"]})
+        extra.append(item("fixture.licence", "Fixture: a prerequisite that names a licence",
+                          "Its prerequisite (the Leia plug-in's installer) installs only once the fixture "
+                          "licence text is accepted: exit 44 without --accept-license.", browser_asset,
+                          requires=[{"kind": "runtime", "version": ">=" + rt_version}, ext]))
     by_id = {i["id"]: i for i in extra}
     by_id["fixture.wrong-signer"]["assets"][PLATFORM]["signature"]["signer"] = "DisplayXR Fixture Signer"
     assert by_id["fixture.undelegated-signer"]["assets"][PLATFORM]["signature"]["signer"] == real_signer
@@ -230,11 +275,55 @@ def cmd_keygen(args):
     return 0
 
 
+def cmd_vendor_setup(args):
+    """The live schema-2 catalog, with the generator's current `vendor_setup` entries added, test-signed.
+
+    Serial and expiry stay the live ones, so a test run leaves the machine's serial guard where it was.
+    """
+    cat = load_v1(args.v2)
+    if cat.get("schema") != 2:
+        sys.exit("error: --v2 must be a schema-2 catalog")
+    added = []
+    for comp in gen_catalog.V2_ITEMS.values():
+        for ext in comp.get("external", []):
+            for item in cat["items"] if "vendor_setup" in ext else []:
+                for req in item.get("requires", []):
+                    if req.get("kind") == "external" and req.get("name") == ext["name"]:
+                        req["vendor_setup"] = copy.deepcopy(ext["vendor_setup"])
+                        added.append(f"{item['id']}: {ext['name']}")
+    if not added:
+        sys.exit("error: no item of that catalog has a prerequisite with a vendor_setup")
+    problems = gen_catalog.validate_v2(cat)
+    if problems:
+        sys.exit("error: not a valid schema-2 catalog:\n  " + "\n  ".join(problems))
+    print("vendor_setup added to " + ", ".join(added))
+    os.makedirs(args.out, exist_ok=True)
+    out_json = os.path.join(args.out, "stable.json")
+    data = gen_catalog.canonical_bytes(cat)
+    with open(out_json, "wb") as f:
+        f.write(data)
+    priv, pub = _seed_key(args.key)
+    with open(out_json + ".sig", "wb") as f:
+        f.write(base64.b64encode(priv.sign(data)) + b"\n")
+    print(f"wrote {out_json} and .sig (serial {cat['serial']}), signed with test key {pub.hex()}")
+    return 0
+
+
 def cmd_build(args):
     v1 = load_v1(args.v1)
     if v1.get("schema") != 1:
         sys.exit("error: --v1 must be a schema-1 catalog")
-    cat = build_fixture(v1)
+    terms = None
+    if bool(args.terms_url) != bool(args.terms_file):
+        sys.exit("error: --terms-url and --terms-file go together")
+    if args.terms_url:
+        if not args.terms_url.startswith("https://"):
+            sys.exit("error: --terms-url must be an https URL")
+        with open(args.terms_file, "rb") as f:
+            body = f.read()
+        terms = {"url": args.terms_url, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body)}
+        print(f"fixture.licence: {LICENCE_PREREQ}={terms['sha256']}")
+    cat = build_fixture(v1, terms)
     problems = expected_problems(cat)
     if problems:
         sys.exit("error: the fixture is not a valid schema-2 catalog:\n  " + "\n  ".join(problems))
@@ -439,8 +528,15 @@ def main():
                    help="schema-1 catalog the real assets come from (default: the live one)")
     b.add_argument("--key", metavar="FILE", help="test-root.seed from `keygen`")
     b.add_argument("--no-sign", action="store_true")
+    b.add_argument("--terms-url", metavar="URL", help="adds fixture.licence: where its FIXTURE licence text is served")
+    b.add_argument("--terms-file", metavar="FILE", help="a copy of that text, hashed into terms_sha256")
     b.add_argument("--out", required=True, metavar="DIR")
     b.set_defaults(func=cmd_build)
+    vs = sub.add_parser("vendor-setup", help="sign a copy of the live schema-2 catalog with vendor_setup added")
+    vs.add_argument("--key", required=True, metavar="FILE", help="test-root.seed from `keygen`")
+    vs.add_argument("--v2", default=LIVE_V2, metavar="URL|FILE", help="schema-2 catalog to copy (default: the live one)")
+    vs.add_argument("--out", required=True, metavar="DIR")
+    vs.set_defaults(func=cmd_vendor_setup)
     bl = sub.add_parser("build-linux", help="write and sign the Linux fixture (model builder .deb)")
     bl.add_argument("--key", required=True, metavar="FILE", help="test-root.seed from `keygen`")
     bl.add_argument("--asset-key", required=True, metavar="FILE", help="asset.seed from `keygen --name asset`")

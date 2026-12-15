@@ -324,6 +324,15 @@ const struct u_window_visibility *
 comp_d3d12_compositor_window_visibility(struct xrt_compositor *xc);
 
 /*!
+ * #3005: the session was demoted for its hidden window (ADR-062 D4) or
+ * released; forwarded to the hub, which owns keep-tracking. App thread.
+ *
+ * @ingroup comp_d3d12
+ */
+void
+comp_d3d12_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted);
+
+/*!
  * #2639: true when the D3D11 hub this session is rerouted through runs a legacy
  * session's automatic 2D. xrLocateViews then keeps the per-eye view set
  * whenever the DP reports a collapsed one. Any thread.

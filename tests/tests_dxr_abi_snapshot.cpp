@@ -340,10 +340,11 @@ static_assert(offsetof(XrViewLocateFixedViewerDXR, fixedViewer) == 16, "XrViewLo
 #endif
 
 // ---- XR_DXR_view_rig.h
-static_assert(XR_DXR_view_rig_SPEC_VERSION == 5, "XR_DXR_view_rig_SPEC_VERSION moved");
+static_assert(XR_DXR_view_rig_SPEC_VERSION == 6, "XR_DXR_view_rig_SPEC_VERSION moved");
 static_assert(XR_TYPE_DISPLAY_RIG_DXR == (XrStructureType)1004999140, "XR_TYPE_DISPLAY_RIG_DXR renumbered");
 static_assert(XR_TYPE_CAMERA_RIG_DXR == (XrStructureType)1004999141, "XR_TYPE_CAMERA_RIG_DXR renumbered");
 static_assert(XR_TYPE_VIEW_DISPLAY_RAW_DXR == (XrStructureType)1004999142, "XR_TYPE_VIEW_DISPLAY_RAW_DXR renumbered");
+static_assert(XR_TYPE_VIEW_RIG_FOLLOW_DXR == (XrStructureType)1004999143, "XR_TYPE_VIEW_RIG_FOLLOW_DXR renumbered");
 #if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(XrDisplayRigDXR) == 64, "XrDisplayRigDXR size changed");
 static_assert(offsetof(XrDisplayRigDXR, type) == 0, "XrDisplayRigDXR::type moved");
@@ -362,6 +363,10 @@ static_assert(offsetof(XrCameraRigDXR, parallaxFactor) == 48, "XrCameraRigDXR::p
 static_assert(offsetof(XrCameraRigDXR, convergenceDiopters) == 52, "XrCameraRigDXR::convergenceDiopters moved");
 static_assert(offsetof(XrCameraRigDXR, verticalFov) == 56, "XrCameraRigDXR::verticalFov moved");
 static_assert(offsetof(XrCameraRigDXR, metersToVirtual) == 60, "XrCameraRigDXR::metersToVirtual moved");
+static_assert(sizeof(XrViewRigFollowDXR) == 24, "XrViewRigFollowDXR size changed");
+static_assert(offsetof(XrViewRigFollowDXR, type) == 0, "XrViewRigFollowDXR::type moved");
+static_assert(offsetof(XrViewRigFollowDXR, next) == 8, "XrViewRigFollowDXR::next moved");
+static_assert(offsetof(XrViewRigFollowDXR, flags) == 16, "XrViewRigFollowDXR::flags moved");
 static_assert(sizeof(XrViewDisplayRawDXR) == 184, "XrViewDisplayRawDXR size changed");
 static_assert(offsetof(XrViewDisplayRawDXR, type) == 0, "XrViewDisplayRawDXR::type moved");
 static_assert(offsetof(XrViewDisplayRawDXR, next) == 8, "XrViewDisplayRawDXR::next moved");

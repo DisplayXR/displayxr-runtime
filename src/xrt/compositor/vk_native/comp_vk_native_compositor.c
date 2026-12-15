@@ -14364,6 +14364,11 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 			if (pq_frame_ok) {
 				// #1883: the slot carries this frame's segment partition (by its seq).
 				comp_hub_d3d11_stage_segment_content(c->split, &c->seg_content);
+				struct xrt_normalized_rect share_zones[XRT_MAX_LAYERS];
+				comp_hub_d3d11_stage_share_zones(
+				    c->split, share_zones,
+				    comp_layer_accum_zone_tile_rects(&c->layer_accum, tgt_width, tgt_height,
+				                                     share_zones, XRT_MAX_LAYERS));
 				comp_hub_d3d11_submit_atlas(c->split, &handoff, c->eff_layout.cols, c->eff_layout.rows,
 				                            c->eff_layout.tile_w, c->eff_layout.tile_h);
 				// #2317 P2a review: only a handed-off slot may be advanced past.
@@ -19191,6 +19196,24 @@ const struct u_window_visibility *
 comp_vk_native_compositor_window_visibility(struct xrt_compositor *xc)
 {
 	return xc != NULL ? vk_comp(xc)->visibility : NULL;
+}
+
+void
+comp_vk_native_compositor_set_session_demoted(struct xrt_compositor *xc, bool demoted)
+{
+#ifdef XRT_OS_WINDOWS
+	if (xc == NULL) {
+		return;
+	}
+	struct comp_vk_native_compositor *c = vk_comp(xc);
+	// The split's lifetime is guarded by it, as in vk_visibility_changed.
+	os_mutex_lock(&c->dp_swap_mutex);
+	comp_hub_d3d11_set_session_demoted(c->split, demoted);
+	os_mutex_unlock(&c->dp_swap_mutex);
+#else
+	(void)xc;
+	(void)demoted;
+#endif
 }
 
 bool

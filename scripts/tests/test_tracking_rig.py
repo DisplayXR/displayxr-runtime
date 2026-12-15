@@ -248,7 +248,44 @@ class TestVerdictAndTiming(unittest.TestCase):
         self.assertIsNone(res["lag_ms"])
         self.assertIsNone(res["timestamp_error_ms"])
         self.assertIn("no timing signal", res["lag_note"])
+        self.assertEqual(res["verdict"], "PASS")        # judged on the p95 limit alone
+        self.assertEqual((res["judged"], res["not_judged"]), (["p95 error"], ["lag"]))
+        self.assertIn("not judged (no number to judge): lag", ta.summary_text(res))
+
+    def test_only_an_unjudgeable_limit_is_ungated_not_pass(self):
+        # #3000 follow-up: a lag limit on a still rig has nothing to judge, so the run is not a PASS
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        rep = [ta.Sample(s.t, True, s.left, s.right, s.t + 5 * MS) for s in hold]
+        res = ta.score(hold, rep, max_lag_limit_ms=10)
+        self.assertIsNone(res["lag_ms"])
+        self.assertEqual(res["verdict"], "UNGATED")
+        self.assertEqual(res["not_judged"], ["lag"])
+        text = ta.summary_text(res)
+        self.assertIn("not judged (no number to judge): lag", text)
+        self.assertNotIn("no limits given", text)
+
+    def test_an_unjudged_limit_exits_2_not_0(self):
+        # review on #3003: UNGATED (or PASS with a limit left unjudged) must not exit 0
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        rep = [ta.Sample(s.t, True, s.left, s.right, s.t + 5 * MS) for s in hold]
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_lag_limit_ms=10)), 2)                # UNGATED
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_lag_limit_ms=10, max_p95_mm=1)), 2)  # PASS, lag unjudged
+        self.assertEqual(ta.exit_code(ta.score(hold, rep, max_p95_mm=1)), 0)                       # PASS, all judged
+        self.assertEqual(ta.exit_code(ta.score(hold, rep)), 0)                                     # no limits given
+        off = [ta.Sample(s.t, True, *rig_feed.eyes_at([0.03, 0, 0.6], 0.063), s.t + 5 * MS) for s in hold]  # 10 mm off
+        self.assertEqual(ta.exit_code(ta.score(hold, off, max_p95_mm=1, max_lag_limit_ms=10)), 1)  # FAIL wins
+
+    def test_a_coverage_limit_with_no_coverage_is_not_judged(self):
+        tr = truth_sweep()
+        res = ta.score(tr, fake_tracker(tr), min_coverage=0.9)
+        self.assertIsNotNone(res["coverage"])
         self.assertEqual(res["verdict"], "PASS")
+        # the same gate on a run whose coverage could not be counted
+        from unittest import mock
+        with mock.patch.object(ta, "coverage_on_grid", lambda *a, **k: (None, None)):
+            res_none = ta.score(tr, fake_tracker(tr), min_coverage=0.9)
+        self.assertEqual(res_none["verdict"], "UNGATED")
+        self.assertEqual(res_none["not_judged"], ["coverage"])
 
     def test_flat_error_resolves_to_zero_shift(self):
         hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0, 0, 0.6], 0.063)) for i in range(300)]

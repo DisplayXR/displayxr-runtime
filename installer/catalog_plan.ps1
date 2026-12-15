@@ -47,9 +47,27 @@
 #             passthrough=<requested ids the listing lacks or marks unavailable>
 #             message=<one line>
 #   [itemN]   id, name, label, desc, size_kb, selected (0|1), ro (0|1),
-#             installed (0|1), status (missing|outdated|current|unavailable)
+#             installed (0|1), status (missing|outdated|current|prereq|unavailable)
+#             prereq = installed and current, but a prerequisite it needs is
+#             missing and `dxr-get install <id>` adds it; offered, ticked only
+#             when its id is in -Select.
 #             selected = dxr-get is asked to install or update it.
 #             installed = it is on this machine now (current or outdated).
+#   [licences] count=<number of [licenceN] sections>
+#   [licenceN] one per third-party prerequisite whose licence must still be
+#             accepted before installing an item installs, updates or replaces
+#             it (`needs_acceptance` in the listing; dxr-get.md, "Third-party
+#             licence acceptance"), whatever is ticked:
+#             name    the prerequisite's name, as dxr-get matches it
+#             url     its licence (https only; "" when the listing gives none)
+#             sha256  the hash of that licence text the catalog names ("" when
+#                     the catalog gives none: it cannot be accepted here then)
+#             items   space-separated ids of the listed items that need it
+#   One licence appears once, however many items need it. The installer shows
+#   it with an UNCHECKED box when a ticked item needs it, and passes only what
+#   was ticked to `dxr-get install` as --accept-license "<name>=<sha256>".
+#   Nothing here accepts anything: dxr-get refuses (exit 44) any item whose
+#   prerequisite's licence was not accepted, and that is what gets reported.
 
 param(
     [Parameter(Mandatory = $true)][string]$DxrGet,
@@ -93,6 +111,7 @@ function Format-Size([long]$bytes) {
 }
 
 $lines = New-Object System.Collections.Generic.List[string]
+$licences = New-Object System.Collections.Generic.List[object]
 function Write-Ini([string]$state, [int]$exit, [string]$message, [object[]]$items, [int]$more, [string[]]$passthrough) {
     $lines.Add("[catalog]")
     $lines.Add("state=$state")
@@ -108,6 +127,15 @@ function Write-Ini([string]$state, [int]$exit, [string]$message, [object[]]$item
         foreach ($k in 'id', 'name', 'label', 'desc', 'size_kb', 'selected', 'ro', 'installed', 'status') {
             $lines.Add("$k=$(Clean $it[$k])")
         }
+    }
+    $lines.Add("[licences]")
+    $lines.Add("count=$($licences.Count)")
+    $n = 0
+    foreach ($l in $licences) {
+        $n++
+        $lines.Add("[licence$n]")
+        foreach ($k in 'name', 'url', 'sha256') { $lines.Add("$k=$(Clean $l[$k] 600)") }
+        $lines.Add("items=$(($l['items'] | Where-Object { $_ }) -join ' ')")
     }
     # ASCII: readable by ANSI and Unicode NSIS alike.
     [System.IO.File]::WriteAllLines($Out, $lines.ToArray(), [System.Text.Encoding]::ASCII)
@@ -207,6 +235,28 @@ function Clip-Desc([string]$text) {
     if ($sp -ge ($DescMax - 3 - 20)) { $cut = $cut.Substring(0, $sp) }
     return $cut.TrimEnd(' ', ',', ';', ':', '.', '-', '(') + '...'
 }
+function Add-Licence([object]$q, [string]$itemId) {
+    # The name goes back to dxr-get inside a double-quoted argument. A name
+    # that cannot be carried unchanged (a quote, a comma, a non-ASCII letter)
+    # is not offered: that licence can then not be accepted here, and dxr-get
+    # refuses its item (fail closed).
+    $name = [string](Get-Prop $q 'name')
+    if (-not $name -or $name.Length -gt 120 -or $name -notmatch '^[\x20-\x7E]+$' -or $name -match '[",]') { return }
+    $url = [string](Get-Prop $q 'terms_url')
+    if ($url -notmatch '^https://[\x21-\x7E]+$' -or $url -match '"') { $url = '' }
+    $sha = ([string](Get-Prop $q 'terms_sha256')).ToLowerInvariant()
+    if ($sha -notmatch '^[0-9a-f]{64}$') { $sha = '' }
+    foreach ($l in $licences) {
+        if ($l['name'] -eq $name -and $l['sha256'] -eq $sha) {
+            if (-not $l['items'].Contains($itemId)) { $l['items'].Add($itemId) }
+            return
+        }
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    $list.Add($itemId)
+    $licences.Add(@{ name = $name; url = $url; sha256 = $sha; items = $list })
+}
+
 $items = New-Object System.Collections.Generic.List[object]
 $known = @{}
 $refused = New-Object System.Collections.Generic.List[string]
@@ -257,12 +307,25 @@ foreach ($r in @($rows)) {
     # this item installs (`action` update, ADR-064 section 6 Amendment 1).
     $unmet = @()
     $updates = @()
+    $addPrereq = @()
     foreach ($q in @(Get-Prop $r 'prerequisites')) {
+        # A prerequisite `install <id>` would add although the item itself is
+        # current (dxr-get plans it so: action "install" on a current item's row;
+        # e.g. its licence was declined in an earlier setup).
+        if ($null -ne $q -and (Get-Prop $q 'met') -eq $false -and (Get-Prop $q 'installable') -eq $true -and
+            ([string](Get-Prop $q 'action')) -eq 'install') {
+            $addPrereq += (Clean ([string](Get-Prop $q 'name')) 60)
+        }
         if ($null -ne $q -and (Get-Prop $q 'met') -eq $false -and (Get-Prop $q 'installable') -ne $true) {
             $unmet += [string](Get-Prop $q 'name')
         }
         if ($null -ne $q -and ([string](Get-Prop $q 'action')) -eq 'update') {
             $updates += (Clean ([string](Get-Prop $q 'name')) 60)
+        }
+        # A third-party licence that installing this item needs accepted first
+        # (its installer runs silently, so its own licence page never shows).
+        if ($null -ne $q -and (Get-Prop $q 'needs_acceptance') -eq $true) {
+            Add-Licence $q $id
         }
     }
 
@@ -276,13 +339,26 @@ foreach ($r in @($rows)) {
     $research = (Get-Prop $r 'research') -eq $true
     if ($research) { $recommended = $false; $detected = $false }
 
-    $selectable = ($status -eq 'missing' -or $status -eq 'outdated')
+    # Current, but a prerequisite it needs is missing and `install <id>` adds it:
+    # the row is offered (`prereq`), so a ticked or named item gets one dxr-get
+    # call, which installs only that prerequisite (through the licence gate).
+    # Ticked by its id in -Select only: a licence declined on purpose earlier is
+    # not asked about again by the default pre-ticks. With the prerequisite
+    # present the row stays `current`, and nothing runs.
+    if ($status -eq 'current' -and $addPrereq.Count -gt 0 -and (Get-Prop $r 'installable') -eq $true -and
+        (Get-Prop $r 'compatible') -ne $false) {
+        $status = 'prereq'
+    }
+    $selectable = ($status -eq 'missing' -or $status -eq 'outdated' -or $status -eq 'prereq')
     # On this machine now. An unavailable row can be an installed item whose
     # update cannot be installed here: it stays installed, and is shown so.
     $isInstalled = [bool]$installed
     $keptForUpdate = $false
     $selected = $false
-    if ($selectable) {
+    if ($status -eq 'prereq') {
+        foreach ($n in $names) { if ($wantIds -contains $n) { $selected = $true } }
+    }
+    elseif ($selectable) {
         if ($wantRecommended -and $recommended) { $selected = $true }
         if ($wantDetected -and $detected) { $selected = $true }
         # Already installed => ticked: the update comes with the runtime.
@@ -306,6 +382,7 @@ foreach ($r in @($rows)) {
         'current' { $label = Fit-Label 'Installed - ' $nm " $installed" }
         'outdated' { $label = Fit-Label $(if ($sizeText) { "Update, $sizeText - " } else { 'Update, cached - ' }) $nm " $target" }
         'missing' { $label = Fit-Label $(if ($sizeText) { "$sizeText - " } else { 'Cached - ' }) $nm " $target" }
+        'prereq' { $label = Fit-Label $(if ($sizeText) { "Add, $sizeText - " } else { 'Add, cached - ' }) $nm " $installed" }
         default { $label = Fit-Label 'Not available - ' $nm '' }
     }
 
@@ -319,6 +396,7 @@ foreach ($r in @($rows)) {
         if ($desc.Length -gt $DescMax) { $desc = "$reason." }
     }
     elseif ($status -eq 'current') { $desc = "Already installed; nothing is downloaded. $desc" }
+    elseif ($status -eq 'prereq') { $desc = "Installed. Tick to add $($addPrereq -join ', '), which it needs and is missing." }
     else {
         if ($unmet.Count -gt 0) { $desc = "Also needs, and does not install: $($unmet -join ', ') (not found). $desc" }
         if ($updates.Count -gt 0) { $desc = "$($updates -join ', ') will be updated to the commercial build. $desc" }

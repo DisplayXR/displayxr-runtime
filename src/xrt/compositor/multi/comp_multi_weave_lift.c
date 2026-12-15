@@ -47,6 +47,18 @@ static pthread_cond_t g_host_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t g_host_frames;
 static bool g_swapping; //!< set_lift_ops is waiting: no new host frames
 
+/*!
+ * Linux: _complete calls the helper OUTSIDE g_lift_mtx (it hands the snapshot
+ * to its conversion stream and takes ~10 ms at 4K), so the client's next
+ * lift_weave_rects -- which takes g_lift_mtx -- is not held up behind it. The
+ * calls in flight are counted here and set_lift_ops waits them out, as it does
+ * host frames, so the table they called through stays valid. Per engine the
+ * call cannot overlap that engine's _begin / _record / _fini (the engine joins
+ * its deferred completion first); across engines the helper locks its own
+ * shared state (vk_conv_weave's w->mtx, the glue's and the core's locks).
+ */
+static uint32_t g_complete_calls;
+
 //! g_lift_mtx held: @p l's host frame (if any) is over.
 static void
 host_frame_end_locked(struct comp_multi_weave_lift *l)
@@ -69,8 +81,11 @@ comp_multi_weave_set_lift_ops(const struct vk_conv_weave_ops *ops)
 {
 	pthread_mutex_lock(&g_lift_mtx);
 	g_swapping = true;
-	while (g_host_frames > 0) {
-		pthread_cond_wait(&g_host_cv, &g_lift_mtx); // bounded: host engines complete synchronously
+	while (g_host_frames > 0 || g_complete_calls > 0) {
+		// Not bounded by itself: a _complete call in flight waits on its
+		// conversion copy's fence (vk_conv_gpu cmd_submit_wait). Timed waits
+		// for the deferred completion are a follow-up (#925).
+		pthread_cond_wait(&g_host_cv, &g_lift_mtx);
 	}
 	g_swapping = false;
 	if (ops != NULL) {
@@ -263,9 +278,25 @@ comp_multi_weave_lift_complete(struct comp_multi_weave_lift *l)
 	}
 	pthread_mutex_lock(&g_lift_mtx);
 	struct vk_conv_weave_client *c = client_locked(l);
+#ifdef XRT_OS_LINUX_DESKTOP
+	const bool call = c != NULL && l->in_flight && g_ops.complete != NULL;
+	const struct vk_conv_weave_ops ops = g_ops;
+	if (call) {
+		g_complete_calls++; // set_lift_ops waits for it (see g_complete_calls)
+	}
+	pthread_mutex_unlock(&g_lift_mtx);
+	if (call) {
+		ops.complete(ops.ud, c); // releases the frame's result pins
+	}
+	pthread_mutex_lock(&g_lift_mtx);
+	if (call && --g_complete_calls == 0) {
+		pthread_cond_broadcast(&g_host_cv);
+	}
+#else
 	if (c != NULL && l->in_flight && g_ops.complete != NULL) {
 		g_ops.complete(g_ops.ud, c); // releases the frame's result pins
 	}
+#endif
 	l->in_flight = false;
 	host_frame_end_locked(l);
 	pthread_mutex_unlock(&g_lift_mtx);

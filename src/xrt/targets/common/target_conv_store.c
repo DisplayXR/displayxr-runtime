@@ -44,6 +44,67 @@ target_conv_store_configure(const struct xrt_conversion_plugin_entry *entries,
 	                          policy != NULL && policy->allow_research_only);
 }
 
+//! FNV-1a over @p s and its terminator.
+static uint64_t
+key_add(uint64_t h, const char *s)
+{
+	do {
+		h = (h ^ (uint8_t)*s) * 0x100000001b3ull;
+	} while (*s++ != '\0');
+	return h;
+}
+
+void
+target_conv_store_installed_read(const char *provider_id, struct target_conv_store_installed *out)
+{
+	memset(out, 0, sizeof(*out));
+	struct conv_model_store *s = conv_store_host_get();
+	struct conv_pack *p = s != NULL ? calloc(1, sizeof(*p)) : NULL;
+	if (p == NULL) {
+		return;
+	}
+	const uint32_t packs = conv_model_store_pack_count(s);
+	for (uint32_t i = 0; i < packs; i++) {
+		if (!conv_model_store_get_pack(s, i, p) || strcmp(p->provider, provider_id) != 0) {
+			continue;
+		}
+		for (uint32_t m = 0; m < p->model_count; m++) {
+			for (uint32_t v = 0; v < p->models[m].variant_count; v++) {
+				const struct conv_pack_variant *pv = &p->models[m].variants[v];
+				uint64_t key = key_add(0xcbf29ce484222325ull, p->pack);
+				key = key_add(key_add(key, p->models[m].name), pv->id);
+				bool complete = pv->file_count > 0;
+				for (uint32_t f = 0; f < pv->file_count && complete; f++) {
+					struct conv_store_blob_disk d;
+					conv_model_store_blob_disk(s, pv->files[f].sha256, &d);
+					complete = d.present && d.stamped && d.size == pv->files[f].size;
+					key = key_add(key, pv->files[f].sha256);
+				}
+				if (complete && out->count < TARGET_CONV_STORE_MAX_INSTALLED) {
+					out->keys[out->count++] = key;
+				}
+			}
+		}
+	}
+	free(p);
+}
+
+bool
+target_conv_store_installed_gained(const struct target_conv_store_installed *before,
+                                   const struct target_conv_store_installed *now)
+{
+	for (uint32_t i = 0; i < now->count; i++) {
+		bool known = false;
+		for (uint32_t k = 0; k < before->count && !known; k++) {
+			known = before->keys[k] == now->keys[i];
+		}
+		if (!known) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static char g_headless_id[64];
 static struct xrt_conversion_plugin_host_iface g_headless_store_host;
 

@@ -241,3 +241,19 @@ dxr_service_exists(const char *name)
 	CloseServiceHandle(scm);
 	return found;
 }
+
+bool
+dxr_service_absent(const char *name)
+{
+	SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+	if (scm == NULL) {
+		return false;
+	}
+	SC_HANDLE svc = OpenServiceA(scm, name, SERVICE_QUERY_STATUS);
+	const bool absent = svc == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+	if (svc != NULL) {
+		CloseServiceHandle(svc);
+	}
+	CloseServiceHandle(scm);
+	return absent;
+}

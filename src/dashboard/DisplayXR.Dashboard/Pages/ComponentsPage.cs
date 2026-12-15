@@ -42,12 +42,24 @@ public sealed class ComponentsPage : Page
     private readonly HashSet<string> _open = new();
     private string? _keyFor;         // the item whose key box is open
     private TextBlock? _elapsed;
+    private TextBlock? _opPhase;
+    private ProgressBar? _opBar;
     private DispatcherTimer? _tick;
     private CatalogOutcome? _resultSeen;
 
     public ComponentsPage() : base("components", "Components") { }
 
     public override string Caption => "What you have, and what you can add.";
+
+    public override void Bind(DashboardContext ctx)
+    {
+        base.Bind(ctx);
+        // The licence dialog of a third-party prerequisite opens over the window this page is in.
+        ctx.LicencePrompt = (item, need) =>
+            TopLevel.GetTopLevel(this) is Window owner
+                ? LicenceWindow.AskAsync(owner, ctx.Catalog, item, need)
+                : System.Threading.Tasks.Task.FromResult<IReadOnlyList<TermsAcceptance>?>(null);
+    }
 
     public override void OnShown()
     {
@@ -94,6 +106,7 @@ public sealed class ComponentsPage : Page
         Launch.UpdateInPlace();
         if (_elapsed is not null && Ctx.CatalogOp is { } op)
             _elapsed.Text = CatalogText.Elapsed(DateTime.Now - op.Started);
+        ShowDownload();
         // A build's progress moves without a rebuild (a rebuild would scroll the licence text back up).
         if (Ctx.BuildNow is { } bp && _buildText is not null && _buildBar is not null)
         {
@@ -101,6 +114,18 @@ public sealed class ComponentsPage : Page
             _buildBar.IsIndeterminate = bp.Fraction is null;
             if (bp.Fraction is { } f) _buildBar.Value = f * 100;
         }
+    }
+
+    /// <summary>A vendor's download, on the bar and in the line under it: how far, then that its installer is open.</summary>
+    private void ShowDownload()
+    {
+        if (_opBar is null || _opPhase is null || Ctx.CatalogOp is not { Download: { } download } op) return;
+        if (Ctx.CatalogRead?.List?.Find(op.ItemId)?.Prerequisites.FirstOrDefault(p => p.VendorSetup is not null)?.VendorSetup is not { } v) return;
+        var now = download.Look();
+        _opBar.IsIndeterminate = now.Opened || now.Done is null;
+        _opBar.Value = now.Done is { } done ? 100.0 * done / v.Size : 0;
+        op.Phase = now.Opened ? v.OpenPhase : v.Downloading(now.Done);
+        _opPhase.Text = op.Phase;
     }
 
     private IReadOnlyList<ComponentSection> Sections() =>
@@ -250,6 +275,8 @@ public sealed class ComponentsPage : Page
         _driverKeys.Clear();
         Launch.BeginBuild();
         _elapsed = null;
+        _opPhase = null;
+        _opBar = null;
         var page = U.VStack(18);
         if (Ctx.Info is null)
             page.Children.Add(U.Notice(Ctx.InfoError is null ? Level.Info : Level.Warn,
@@ -1023,11 +1050,17 @@ public sealed class ComponentsPage : Page
             if (!i.Compatible) col.Children.Add(U.Wrapped(open ? CompatibilityLine(i) : CatalogText.OtherVersion, "meta"));
             else if (i.Unmet.FirstOrDefault(p => !p.Installable) is { } need && !i.IsInstalled)
                 col.Children.Add(U.Wrapped($"Works together with {need.Name}.", "meta"));
+            if (row.MissingLine is { } missing) col.Children.Add(U.Wrapped(missing, "soft"));
             if (Progress(i) is { } progress) col.Children.Add(progress);
         }
         var actions = U.Flow(10, 6);
         foreach (var c in policy?.Controls ?? Array.Empty<Control>()) U.AddFlow(actions, c, 10, 6);
         if (catalog is not null && MainButton(row, catalog) is { } main) U.AddFlow(actions, main, 10, 6);
+        // A missing prerequisite with its vendor's own installer: offered on the row once the item is
+        // installed; before that the row's own Install comes first and this leads to Details.
+        if (!open && catalog?.Unmet.FirstOrDefault(p => p.VendorSetup is not null) is { } vendor)
+            U.AddFlow(actions, row.Missing == vendor ? VendorButton(catalog, vendor, vendor.VendorSetup!)
+                : U.Button($"Get {vendor.Name}…", () => ToggleRow(row.Key), "outline", "sm"), 10, 6);
         if (catalog is not null || facts.Length > 0 || notes.Count > 0 || row.RemoveNote is not null || driverId is not null)
         {
             // The accessible name keeps the catalog's name where the row has a catalog detail, as before.
@@ -1093,10 +1126,12 @@ public sealed class ComponentsPage : Page
             CatalogAction.Install => U.Button("Install", () => _ = Ctx.RunCatalogAsync(CatalogVerb.Install, i), "primary", "sm"),
             CatalogAction.Update => U.Button("Update", () => _ = Ctx.RunCatalogAsync(CatalogVerb.Update, i), "primary", "sm"),
             CatalogAction.OpenListing => LinkButton("Get it", i.Listing!, "primary", "sm"),
+            CatalogAction.InstallPrerequisite => U.Button($"Install {i.MissingPrerequisite!.Name}",
+                () => _ = Ctx.RunCatalogAsync(CatalogVerb.Install, i), "primary", "sm"),
             _ => i.IsRuntime && i.HasUpdate ? LinkButton("Get the update", CatalogText.DownloadPage, "primary", "sm") : null,
         };
         if (b is null) return null;
-        if (action is CatalogAction.Install or CatalogAction.Update)
+        if (action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite)
         {
             b.IsEnabled = !Busy;
             ToolTip.SetShowOnDisabled(b, true);
@@ -1104,7 +1139,9 @@ public sealed class ComponentsPage : Page
             ToolTip.SetTip(b, Ctx.CatalogBackground is { } bg ? bg.Line
                 : Busy ? "One thing at a time: this starts when the current one is done."
                 : $"Downloads{size}, checks the publisher's signature and installs. Windows asks for permission once.");
-            AutomationProperties.SetName(b, $"{(action == CatalogAction.Update ? "Update" : "Install")} {i.Name}");
+            AutomationProperties.SetName(b, action == CatalogAction.InstallPrerequisite
+                ? $"Install {i.MissingPrerequisite!.Name}, which {i.Name} needs"
+                : $"{(action == CatalogAction.Update ? "Update" : "Install")} {i.Name}");
         }
         else AutomationProperties.SetName(b, $"Get {i.Name}: opens its page in your browser");
         return b;
@@ -1135,17 +1172,37 @@ public sealed class ComponentsPage : Page
     private TextBlock? _buildText;
     private ProgressBar? _buildBar;
 
-    /// <summary>One row per buildable model: badge, what it is, its facts, the licence text, the tick, the action.</summary>
+    private const string OtherModelsKey = "conversion_models/other";
+
+    /// <summary>
+    /// One row per buildable model: badge, what it is, its facts, the licence text, the tick, the action.
+    /// The one recommended for this PC is shown; the others wait under "Other models" (open while one builds).
+    /// </summary>
     private Control? BuildRows()
     {
         if (Ctx.ModelBuilds is not { Models.Count: > 0 } list) return null;
         var col = U.VStack(18);
-        foreach (var m in list.Models)
+        void Add(BuildableModel m)
         {
             var row = ModelBuildRow.For(m, list, Ctx.BuildTicked(m.Key), Ctx.BuildingKey == m.Key, ModelBuildRow.ReadFile,
                                         ModelBuildRow.DriveOf(list.StoreRoot));
             col.Children.Add(BuildRow(row, list));
         }
+        var (shown, other) = list.Split();
+        foreach (var m in shown) Add(m);
+        if (other.Count == 0) return col;
+        bool building = other.Any(m => m.Key == Ctx.BuildingKey);
+        bool open = building || _expanded.Contains(OtherModelsKey);
+        var label = ModelBuildList.OtherLabel(other);
+        if (building) col.Children.Add(U.Wrapped(label, "value"));
+        else
+        {
+            var toggle = U.Button(open ? $"Hide: {label}" : label, () => Toggle(OtherModelsKey), "link");
+            AutomationProperties.SetName(toggle, open ? $"Hide {label}" : $"Show {label}");
+            col.Children.Add(toggle);
+        }
+        if (open)
+            foreach (var m in other) Add(m);
         return col;
     }
 
@@ -1155,9 +1212,11 @@ public sealed class ComponentsPage : Page
         var name = U.Wrapped(r.Title, "value");
         name.FontWeight = FontWeight.SemiBold;
         var head = U.Flow(8, 4, name);
+        if (m.Recommended) U.AddFlow(head, U.Chip(ModelBuildRow.RecommendedText, Level.Ok), 6, 4);
         U.AddFlow(head, U.Chip(r.Badge, Level.Info), 6, 4);
         if (m.Installed) U.AddFlow(head, U.Chip("Installed", Level.Ok), 6, 4);
         var col = U.VStack(8, head);
+        if (m.RecommendNote.Length > 0) col.Children.Add(U.Wrapped(m.RecommendNote, "value"));
         col.Children.Add(U.Wrapped(r.Lines[0], "soft"));
         foreach (var l in m.Licences)
         {
@@ -1272,12 +1331,14 @@ public sealed class ComponentsPage : Page
             _elapsed.VerticalAlignment = VerticalAlignment.Center;
             var title = U.Text(op.Title, "value");
             title.FontWeight = FontWeight.SemiBold;
-            var bar = new ProgressBar { IsIndeterminate = true, Height = 4 };
+            var bar = _opBar = new ProgressBar { IsIndeterminate = true, Minimum = 0, Maximum = 100, Height = 4 };
+            _opPhase = U.Wrapped(op.Phase, "soft");
+            ShowDownload();
             AutomationProperties.SetName(bar, op.Title);
             var stop = U.Button("Stop waiting", Ctx.StopWaitingForCatalog, "quiet", "sm");
             ToolTip.SetTip(stop, "Stops the Dashboard waiting, not the work: once it has started it finishes on its own, even if the Dashboard is closed, so nothing is left half done. Other installs wait until it is.");
             AutomationProperties.SetName(stop, $"Stop waiting for {i.Name}");
-            var col = U.VStack(8, U.Flow(10, 2, title, _elapsed), bar, U.Wrapped(op.Phase, "soft"), stop);
+            var col = U.VStack(8, U.Flow(10, 2, title, _elapsed), bar, _opPhase, stop);
             var box = new Border { Child = col };
             box.Classes.Add("field");
             AutomationProperties.SetLiveSetting(box, AutomationLiveSetting.Polite);
@@ -1303,7 +1364,17 @@ public sealed class ComponentsPage : Page
                 AutomationProperties.SetLiveSetting(done, AutomationLiveSetting.Polite);
                 return done;
             }
-            var n = U.Notice(o.Level, o.Title, o.Text, U.Button("OK", Ctx.DismissCatalogResult, "quiet", "sm"));
+            var ok = U.Button("OK", Ctx.DismissCatalogResult, "quiet", "sm");
+            if (o.Finish is { } finish)
+            {
+                var again = U.Button(finish.ButtonText, () => _ = Ctx.FinishVendorSetupAsync(finish), "primary", "sm");
+                again.IsEnabled = !Busy;
+                var left = U.Notice(o.Level, o.Title, o.Text, again, ok);
+                AutomationProperties.SetLiveSetting(left, AutomationLiveSetting.Polite);
+                return left;
+            }
+            var n = o.Link is { } link ? U.Notice(o.Level, o.Title, o.Text, LinkButton(link.Text, link.Url.AbsoluteUri, "outline", "sm"), ok)
+                : U.Notice(o.Level, o.Title, o.Text, ok);
             AutomationProperties.SetLiveSetting(n, AutomationLiveSetting.Polite);
             return n;
         }
@@ -1334,7 +1405,7 @@ public sealed class ComponentsPage : Page
         return col;
     }
 
-    private static Control Prerequisites(CatalogItem i)
+    private Control Prerequisites(CatalogItem i)
     {
         var col = U.VStack(8, U.Text("Works together with", "group"));
         foreach (var p in i.Prerequisites)
@@ -1343,13 +1414,14 @@ public sealed class ComponentsPage : Page
             var block = U.VStack(4, row, U.Wrapped(p.NextStep, "soft"));
             if (!p.Met && !p.Installable && SafeUrl.TryHttps(p.InfoUrl, out var u))
             {
-                var get = U.Button($"Get {p.Name}", () => UrlLauncher.Open(u!.AbsoluteUri), "outline", "sm");
+                if (p.VendorSetup is { } vendor) block.Children.Add(VendorButton(i, p, vendor));
+                var get = U.Button(p.VendorSetup?.LinkText ?? $"Get {p.Name}", () => UrlLauncher.Open(u!.AbsoluteUri), "outline", "sm");
                 ToolTip.SetTip(get, $"Opens {u!.Host} in your browser");
                 block.Children.Add(get);
             }
             if (p.Terms is { } terms)
             {
-                block.Children.Add(U.Wrapped($"Installed under its own licence, which installing {i.Name} accepts.", "soft"));
+                block.Children.Add(U.Wrapped(p.TermsLine(i.Name), "soft"));
                 var read = U.Button("Read its licence", () => UrlLauncher.Open(terms.AbsoluteUri), "outline", "sm");
                 ToolTip.SetTip(read, $"Opens {terms.Host} in your browser");
                 block.Children.Add(read);
@@ -1359,6 +1431,17 @@ public sealed class ComponentsPage : Page
             col.Children.Add(box);
         }
         return col;
+    }
+
+    /// <summary>Opens the vendor's own installer. Its licence is asked for there, so no licence box of ours.</summary>
+    private Button VendorButton(CatalogItem i, CatalogPrereq p, VendorSetup v)
+    {
+        var b = U.Button(v.ButtonText, () => _ = Ctx.RunVendorSetupAsync(i, p), "primary", "sm");
+        b.IsEnabled = !Busy;
+        ToolTip.SetShowOnDisabled(b, true);
+        ToolTip.SetTip(b, Ctx.CatalogBackground is { } bg ? bg.Line : Busy ? "One thing at a time: this starts when the current one is done." : v.About);
+        AutomationProperties.SetName(b, v.ButtonText.Replace("\n", ". "));
+        return b;
     }
 
     // ── Licence (ADR-064 §5) ────────────────────────────────────────────────
