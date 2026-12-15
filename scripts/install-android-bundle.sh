@@ -12,7 +12,7 @@
 #
 # Usage:
 #   ./scripts/install-android-bundle.sh                 # runtime + the default demos
-#                                                       # + DXR Camera
+#                                                       # + DXR Camera + DXR Marble
 #   ./scripts/install-android-bundle.sh --with-browser  # + DisplayXR Browser
 #   ./scripts/install-android-bundle.sh --with-avatar --with-earthview
 #                                                       # + the optional demos
@@ -102,6 +102,8 @@ COMPONENTS=(
   # DXR Camera: default (David, 2026-12-06). Only useful on a device with a
   # stereo camera pair, installed everywhere all the same.
   "camera|DisplayXR/displayxr-camera|camera_app"
+  # DXR Marble: default (David, 2026-12-14).
+  "marble|DisplayXR/displayxr-demo-marble|marble_demo"
 )
 # Opt-in (see the header).
 [ "$WITH_EARTHVIEW" = 1 ] && COMPONENTS+=("earthview|DisplayXR/displayxr-demo-earthview|earthview_demo")
