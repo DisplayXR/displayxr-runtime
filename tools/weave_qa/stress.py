@@ -33,10 +33,15 @@ SIM = os.path.join(HERE, "sim.py")
 CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "DisplayXR", "weave_qa", "stress_videos")
 
 # Limits for the soak. Growth is a straight-line fit after the warm-up, per hour.
-WARMUP_S = 120.0
-MAX_RSS_MB_PER_H = 50.0
-MAX_HANDLES_PER_H = 200.0
-MAX_GPU_MB_PER_H = 100.0
+# The QA rig is meant to run around the clock, so the soak's limits are tight: what a day adds.
+WARMUP_S = 600.0                 # caches, CUDA pools and the first windows settle in the first minutes
+MAX_PY_MB_PER_H = 1.0            # weave_qa's private memory (24 MB a day)
+MAX_RSS_MB_PER_H = 2.0           # the whole tree, ffmpeg included
+MAX_HANDLES_PER_H = 5.0
+MAX_THREADS_PER_H = 0.5
+MAX_GPU_MB_PER_H = 5.0
+KEEP_FRAMES_S = 60.0             # the soak deletes saved camera frames older than this (a live run
+                                 # keeps every frame, ~15 MB/s: a day would fill the disk)
 MAX_GPU_MS_DRIFT = 0.20          # last tenth's median GPU ms/frame against the first tenth's
 MAX_DROP_RATE = 0.10             # dropped frames / camera frames, in the last tenth
 EXIT_GRACE_S = 90.0              # a run must end this long after its length, or it is hung
@@ -110,18 +115,23 @@ class Run:
 
     def sample(self):
         rss = handles = threads = 0
+        py = {}
         procs = self.tree()
         for p in procs:
             try:
                 with p.oneshot():
-                    rss += p.memory_info().rss
+                    mi = p.memory_info()
+                    rss += mi.rss
+                    if p.pid == self.p.pid:              # weave_qa itself: private bytes = what it allocated
+                        py = {"py_private_mb": round(getattr(mi, "private", getattr(mi, "uss", mi.rss)) / 2**20, 1),
+                              "py_rss_mb": round(mi.rss / 2**20, 1), "py_threads": p.num_threads()}
                     handles += p.num_handles() if hasattr(p, "num_handles") else p.num_fds()
                     threads += p.num_threads()
                 self.seen.add((p.pid, p.create_time()))
             except psutil.Error:
                 pass
         self.samples.append({"t": round(time.time() - self.t0, 1), "rss_mb": round(rss / 2**20, 1),
-                             "handles": handles, "threads": threads, "procs": len(procs), "gpu_mb": gpu_used_mb()})
+                             "handles": handles, "threads": threads, "procs": len(procs), "gpu_mb": gpu_used_mb(), **py})
 
     def wait(self, on_tick=None):
         """Samples until the process ends or the deadline passes (then the tree is killed: hung)."""
@@ -234,27 +244,62 @@ def common_checks(ch, r, expect_exit=(0, 1)):
 
 # ---- soak
 
+def prune_frames(since, stop, stats):
+    """Deletes the live run's saved frames older than KEEP_FRAMES_S, every 30 s, so an hours-long run
+    does not fill the disk. The run folder is the newest weave_qa folder made after `since`."""
+    root = os.path.join(os.environ.get("TEMP", "."), "weave_qa")
+    while not stop.wait(30):
+        try:
+            dirs = [os.path.join(root, d) for d in os.listdir(root)]
+            dirs = [d for d in dirs if os.path.isdir(d) and os.path.getctime(d) >= since - 5]
+            if not dirs:
+                continue
+            live_dir = os.path.join(max(dirs, key=os.path.getctime), "live")
+            cut = time.time() - KEEP_FRAMES_S
+            for e in os.scandir(live_dir) if os.path.isdir(live_dir) else []:
+                if e.name.startswith("cam_") and e.stat().st_mtime < cut:
+                    stats["bytes"] += e.stat().st_size
+                    os.remove(e.path)
+                    stats["files"] += 1
+        except OSError:
+            pass
+
+
 def soak(a):
     video = a.video or video_for(a.scenario, ffmpeg=a.ffmpeg)
-    seconds = a.minutes * 60.0
-    log(f"soak: {a.minutes:.0f} min live run on {video}")
+    seconds = a.hours * 3600.0
+    log(f"soak: {a.hours:g} h live run on {video}; frames older than {KEEP_FRAMES_S:.0f} s are deleted as it goes")
     args = ["--live", str(seconds), "--sim", video, "--no-report"] + (["--ffmpeg", a.ffmpeg] if a.ffmpeg else [])
-    r = Run(args, seconds + EXIT_GRACE_S + 60, a.sample_s, "soak").start()
+    r = Run(args, seconds + EXIT_GRACE_S + 600, a.sample_s, "soak").start()
+    stop, pruned = threading.Event(), {"bytes": 0, "files": 0}
+    threading.Thread(target=prune_frames, args=(r.t0, stop, pruned), daemon=True).start()
+    csv_path = os.path.join(a.out, "samples.csv")
+    keys = ["t", "py_private_mb", "py_rss_mb", "py_threads", "rss_mb", "handles", "threads", "procs", "gpu_mb"]
+    with open(csv_path, "w") as f:
+        f.write(",".join(keys + ["dropped", "gpu_ms"]) + "\n")
 
     def progress(run):
         s = run.samples[-1]
-        if len(run.samples) % max(1, int(300 / a.sample_s)) == 1:
-            tk = run.ticks[-1] if run.ticks else (0, 0, 0)
-            log(f"  t {s['t']:.0f} s  rss {s['rss_mb']:.0f} MB  handles {s['handles']}  threads {s['threads']}  "
-                f"gpu {s['gpu_mb']} MB  dropped {tk[1]}  gpu ms/frame {tk[2]}")
+        tk = run.ticks[-1] if run.ticks else (0, "", "")
+        with open(csv_path, "a") as f:                   # hours of data survive a crash of this script
+            f.write(",".join(str(s.get(k, "")) for k in keys) + f",{tk[1]},{tk[2]}\n")
+        if len(run.samples) % max(1, int(600 / a.sample_s)) == 1:
+            sl = slope_per_h(run.samples, "py_private_mb")
+            log(f"  {s['t'] / 3600:.2f} h  weave_qa {s.get('py_private_mb')} MB private  tree {s['rss_mb']:.0f} MB  "
+                f"handles {s['handles']}  threads {s['threads']}  gpu {s['gpu_mb']} MB  dropped {tk[1]}  "
+                f"gpu ms {tk[2]}" + (f"  trend {sl:+.2f} MB/h" if sl is not None else ""))
     r.wait(progress)
+    stop.set()
     ch = Checks()
     common_checks(ch, r)
-    for key, lim, unit in (("rss_mb", MAX_RSS_MB_PER_H, "MB"), ("handles", MAX_HANDLES_PER_H, "handles"),
-                           ("gpu_mb", MAX_GPU_MB_PER_H, "MB GPU")):
+    for key, lim, what in (("py_private_mb", MAX_PY_MB_PER_H, "MB/h weave_qa private memory"),
+                           ("rss_mb", MAX_RSS_MB_PER_H, "MB/h whole tree"),
+                           ("handles", MAX_HANDLES_PER_H, "handles/h"), ("threads", MAX_THREADS_PER_H, "threads/h"),
+                           ("gpu_mb", MAX_GPU_MB_PER_H, "MB/h GPU memory")):
         sl = slope_per_h(r.samples, key)
         ch.add(f"soak: {key} growth", sl is not None and sl <= lim,
-               "not enough samples" if sl is None else f"{sl:+.1f} {unit}/h (limit {lim:g})")
+               "not enough samples after the warm-up" if sl is None else
+               f"{sl:+.2f} {what} (limit {lim:g}) = {sl * 24:+.0f} a day, {sl * 168:+.0f} a week")
     t = tenths(r.ticks)
     if t:
         (ms0, d0), (ms1, d1) = t
@@ -264,10 +309,11 @@ def soak(a):
     else:
         ch.add("soak: per-tick lines", False, f"only {len(r.ticks)} ticks after the warm-up")
     rd = r.run_dir()
-    size = dir_mb(rd)
-    ch.add("soak: disk written", True, f"{size / 1024:.1f} GB in {rd} ({size / max(1, seconds / 3600):.0f} MB/h)")
+    gb = (dir_mb(rd) * 2**20 + pruned["bytes"]) / 2**30
+    ch.add("soak: disk the app writes", True, f"{gb:.0f} GB in {a.hours:g} h ({gb / a.hours:.0f} GB/h, "
+           f"{pruned['files']} frames deleted by the soak): unattended 24/7 use needs a mode that keeps no frames")
     remove_run(rd, a.keep)
-    return ch, {"run": r.summary(), "samples": r.samples, "ticks": r.ticks[::10]}
+    return ch, {"run": r.summary(), "samples": r.samples, "ticks": r.ticks[::10], "samples_csv": csv_path}
 
 
 # ---- repeat
@@ -389,8 +435,8 @@ def fault_runs(a):
          lambda: after_start(live(good, name="camera stalls"), 10, stall_camera))
     case("corrupt video", (0, 1, 2), "10 % of the stream overwritten with random bytes",
          lambda: live(corrupt(good, os.path.join(work, "corrupt.mp4")), 30, "corrupt").start())
-    case("truncated video", (0, 1, 2), "only the first 3 MB of the video (a few frames, looped)",
-         lambda: live(truncate(good, os.path.join(work, "trunc.mp4"), 3 << 20), 20, "truncated").start())
+    case("unreadable video", (2,), "only the first 3 MB of the video: no index, ffmpeg cannot open it",
+         lambda: live(truncate(good, os.path.join(work, "trunc.mp4"), 3 << 20), 20, "unreadable").start())
     case("empty video", (2,), "a 0-byte file as the camera: fails at once with a message",
          lambda: live(empty(os.path.join(work, "empty.mp4")), 20, "empty").start())
     case("app killed", (1, 15, -9, 4294967295, 2), "weave_qa killed 10 s in: its ffmpeg must not keep running",
@@ -422,12 +468,18 @@ def fault_runs(a):
         runs = runs if isinstance(runs, list) else [runs]
         for r in runs:
             r.wait()
+        for r in runs:                                  # all ended before any folder is removed
             common_checks(ch, r, expect)
             if name == "camera dies mid-run":
-                said = any(("stopped" in l.lower() or "camera" in l.lower()) and "partial" in l.lower() for l in r.lines)
+                said = any("partial report" in l.lower() for l in r.lines) and any("camera source stopped" in l.lower() for l in r.lines)
                 ch.add(f"{r.name}: says why", said, "points to the partial report" if said else "no partial-report message")
             out.append({"case": name, "about": about, **r.summary()})
-            remove_run(r.run_dir(), a.keep)
+        if len(runs) > 1:
+            dirs = [r.run_dir() for r in runs]
+            ch.add(f"{name}: each run has its own folder", None not in dirs and len(set(dirs)) == len(dirs),
+                   ", ".join(str(d) for d in dirs))
+        for d in {r.run_dir() for r in runs}:
+            remove_run(d, a.keep)
     return ch, {"cases": out}
 
 
@@ -441,9 +493,9 @@ def main():
         p.add_argument("--keep", action="store_true", help="keep each run's folder (a live run keeps every frame: ~15 MB/s)")
         p.add_argument("--scenario", default="good", help="the simulated camera for soak and faults")
         if name == "soak":
-            p.add_argument("--minutes", type=float, default=60.0)
+            p.add_argument("--hours", type=float, default=6.0)
             p.add_argument("--video", help="a rendered sim video instead of --scenario")
-            p.add_argument("--sample-s", type=float, default=15.0)
+            p.add_argument("--sample-s", type=float, default=30.0)
         if name == "repeat":
             p.add_argument("--runs", type=int, default=30)
             p.add_argument("--seconds", type=float, default=20.0)
