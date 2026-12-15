@@ -578,6 +578,7 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
                 v = [r["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r["xt"] is not None]
                 ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)
             w[lens] = round(float(np.mean(ab)), 1) if None not in ab else None
+            w["seg_" + lens] = window_segments(sel, lens)
             bs = [v for t, v in bsteps[lens] if t0 <= t < t0 + window_s]
             w["bright_" + lens] = round(float(np.sqrt(np.mean(np.square(bs))) * 100), 2) if len(bs) >= 3 else None
         windows.append(w)
@@ -616,8 +617,52 @@ def analyse_records(per_frame, fps=30.0, window_s=0.5, panel_mm=PANEL_MM, hfov_d
     swapped = [w for w in used if min(w["L"], w["R"]) > 200]
     rep["same_view_windows"] = len(flat)
     rep["swapped_windows"] = len(swapped)
+    # item 10 (12-09 list): crosstalk per grey step and colour, over the windows read as crosstalk
+    # (not 2D, not swapped), so a correction tuned at one level that misses another shows.
+    odd = {id(w) for w in flat + swapped}
+    rep["by_segment"] = segment_summary([w for w in used if id(w) not in odd])
     rep["reflection_seen"] = reflection_seen(recs)
     return rep
+
+
+def window_segments(sel, lens):
+    """One window, one lens -> {segment: crosstalk %}, each the mean of the A and B frames' medians
+    (as the lens's own number is), from segments whose self-check holds. Frames a filter rejected
+    (blur, or emptied by the reflection mask) and segments the mask left out are not used, as for
+    the lens's own number. Missing = not readable."""
+    out = {}
+    names = []
+    for r in sel:
+        for k in (r.get("seg") or {}):
+            if k not in names:
+                names.append(k)
+    for k in names:
+        ab = []
+        for p in "AB":
+            v = [r["seg"][k]["xt"] for r in sel if r["lens"] == lens and r["pattern"] == p and r.get("seg")
+                 and not r.get("filtered") and k not in (r.get("masked_segments") or ())
+                 and k in r["seg"] and r["seg"][k]["xt"] is not None and r["seg"][k]["check"] is not None
+                 and CHECK_LO <= r["seg"][k]["check"] <= CHECK_HI]
+            ab.append(float(np.median(v)) if len(v) >= MIN_PER_PATTERN else None)
+        if None not in ab:
+            out[k] = round(float(np.mean(ab)), 2)
+    return out
+
+
+def segment_summary(windows):
+    """Windows -> {lens: [{"segment", "median", "p90", "n"}...]} in the pattern's left-to-right order."""
+    out = {}
+    for lens in "LR":
+        order, vals = [], {}
+        for w in windows:
+            for k, v in (w.get("seg_" + lens) or {}).items():
+                if k not in vals:
+                    order.append(k)
+                    vals[k] = []
+                vals[k].append(v)
+        out[lens] = [{"segment": k, "median": round(float(np.median(vals[k])), 2),
+                      "p90": round(float(np.percentile(vals[k], 90)), 2), "n": len(vals[k])} for k in order]
+    return out
 
 
 def reflection_seen(recs):
