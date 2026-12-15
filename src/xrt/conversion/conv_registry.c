@@ -498,6 +498,27 @@ fill_select_row(const struct conv_registry *reg, uint32_t ri, struct conv_select
 	out->reason = row->rd.reason;
 }
 
+static bool
+row_composes_views(const struct xrt_conv_capability *c)
+{
+	// Composed VIEWS_MONO: a stream-lane depth row + the reference view synthesis.
+	return (c->task == XRT_CONV_TASK_DEPTH_MONO || c->task == XRT_CONV_TASK_DEPTH_VIDEO) &&
+	       (c->lanes & XRT_CONV_LANE_STREAM) != 0;
+}
+
+bool
+conv_registry_row_serves_task(const struct conv_registry *reg, uint32_t row, uint32_t task, bool include_composed)
+{
+	if (row >= reg->row_count) {
+		return false;
+	}
+	const struct xrt_conv_capability *c = &reg->rows[row].cap;
+	if (c->task == task) {
+		return true;
+	}
+	return include_composed && task == XRT_CONV_TASK_VIEWS_MONO && row_composes_views(c);
+}
+
 uint32_t
 conv_registry_build_candidates(const struct conv_registry *reg,
                                uint32_t task,
@@ -520,13 +541,8 @@ conv_registry_build_candidates(const struct conv_registry *reg,
 	if (!include_composed || task != XRT_CONV_TASK_VIEWS_MONO) {
 		return n;
 	}
-	// Composed VIEWS_MONO: a stream-lane depth row + the reference view synthesis.
 	for (uint32_t i = 0; i < reg->row_count && n < max; i++) {
-		const struct xrt_conv_capability *c = &reg->rows[i].cap;
-		if (c->task != XRT_CONV_TASK_DEPTH_MONO && c->task != XRT_CONV_TASK_DEPTH_VIDEO) {
-			continue;
-		}
-		if ((c->lanes & XRT_CONV_LANE_STREAM) == 0) {
+		if (!row_composes_views(&reg->rows[i].cap)) {
 			continue;
 		}
 		fill_select_row(reg, i, &out[n]);
