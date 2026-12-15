@@ -285,6 +285,15 @@ conv_registry_build_candidates(const struct conv_registry *reg,
                                uint32_t *out_cap_row,
                                uint32_t max);
 
+/*!
+ * Does registry row @p row serve @p task, directly or (with
+ * @p include_composed) as the depth source of a composed VIEWS_MONO? The one
+ * rule conv_registry_build_candidates() applies, for the callers that walk rows
+ * themselves (the terminal-reason pick, the explicit warm's retry).
+ */
+bool
+conv_registry_row_serves_task(const struct conv_registry *reg, uint32_t row, uint32_t task, bool include_composed);
+
 /*
  *
  * Persisted describe cache.

@@ -3781,3 +3781,57 @@ TEST_CASE("core: a running core follows a rebound and a removed registration (sp
 	conv_fake_fini(&fa);
 	conv_fake_fini(&fo);
 }
+
+TEST_CASE("core: a composed VIEWS_MONO reports its failed depth row's reason, and an explicit warm retries it",
+          "[conv_lanes][composed]")
+{
+	// The open converter's shape: depth only, VIEWS_MONO composed from it.
+	// With the model store empty and the model host blocked, its depth row is
+	// FAILED(NETWORK). Before the fix VIEWS_MONO read ABSENT with no reason
+	// (the terminal-reason pick only looked at rows whose own task was
+	// VIEWS_MONO), and xrRequestLiftTaskWarmDXR(VIEWS_MONO) retried nothing.
+	conv_fake_provider f, m;
+	conv_fake_init(&f, "depth-open");
+	conv_fake_init(&m, "views-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	conv_fake_add_cap(&m, 3, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	const bool with_disabled = GENERATE(false, true);
+	CAPTURE(with_disabled);
+	{
+		Core core(true);
+		int32_t pf = -1;
+		if (with_disabled) {
+			// A provider with its own VIEWS_MONO row, ranked FIRST (lower
+			// ProbeOrder) but disabled by the user: its "disabled" must not
+			// hide the failure a retry can fix.
+			REQUIRE(core.add(m, 50) >= 0);
+			conv_core_set_provider_enabled(core.c, "views-module", false);
+			pf = core.add(f, 100);
+		} else {
+			pf = core.add(f, 100);
+		}
+		REQUIRE(pf >= 0);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pf, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+
+		xrt_conv_wire_task_desc d{};
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_FAILED);
+		CHECK(d.failure_reason == XRT_CONV_FAIL_NETWORK);
+
+		// The network is back: an explicit warm of VIEWS_MONO retries the depth row.
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_INSTALLED, 0, false);
+		uint32_t prev = 0, now = 0;
+		CHECK(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now != XRT_CONV_STATE_FAILED);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pf, 1) == XRT_CONV_STATE_READY; }, 3000));
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_READY);
+		CHECK((d.desc_flags & XRT_CONV_WIRE_DESC_COMPOSED) != 0u);
+	}
+	conv_fake_fini(&f);
+	conv_fake_fini(&m);
+}
