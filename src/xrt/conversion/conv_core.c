@@ -1157,12 +1157,15 @@ conv_core_get_task_desc_hinted(struct conv_core *core,
 		// ABSENT, which means "nobody can" (spec 4: the reason is app-visible).
 		// A composed task (VIEWS_MONO from a depth row) counts its depth
 		// rows: a depth-only provider whose model failed to download must
-		// read FAILED(NETWORK) here, not ABSENT with no reason. A FAILED row
-		// speaks first -- it is the one an explicit warm can retry, while
-		// DISABLED / UNLICENSED / INCOMPATIBLE are the user's or the vendor's
-		// to change -- then the first-ranked (lowest ProbeOrder) row.
+		// read FAILED(NETWORK) here, not ABSENT with no reason. A retryable
+		// FAILED row speaks first -- the app sees retryable 1 and asks for
+		// the warm that can fix it -- then any other FAILED row, then the
+		// rest (DISABLED / UNLICENSED / INCOMPATIBLE are the user's or the
+		// vendor's to change); the first-ranked (lowest ProbeOrder) row
+		// within a group.
 		const bool composed = include_composed(core);
 		int32_t best = -1;
+		uint32_t best_rank = 0;
 		for (uint32_t i = 0; i < core->reg.row_count; i++) {
 			const struct conv_cap_row *row = &core->reg.rows[i];
 			if (!conv_registry_row_serves_task(&core->reg, i, task, composed) ||
@@ -1170,20 +1173,18 @@ conv_core_get_task_desc_hinted(struct conv_core *core,
 			    row->rd.state == XRT_CONV_STATE_ABSENT) {
 				continue;
 			}
+			const bool failed = row->rd.state == XRT_CONV_STATE_FAILED;
+			const uint32_t rank = failed ? (row->rd.retryable ? 2u : 1u) : 0u;
 			if (best >= 0) {
 				const struct conv_cap_row *b_row = &core->reg.rows[best];
-				const bool row_failed = row->rd.state == XRT_CONV_STATE_FAILED;
-				const bool best_failed = b_row->rd.state == XRT_CONV_STATE_FAILED;
-				if (row_failed != best_failed) {
-					if (!row_failed) {
-						continue;
-					}
-				} else if (core->reg.providers[row->provider].probe_order >=
-				           core->reg.providers[b_row->provider].probe_order) {
+				if (rank < best_rank ||
+				    (rank == best_rank && core->reg.providers[row->provider].probe_order >=
+				                              core->reg.providers[b_row->provider].probe_order)) {
 					continue;
 				}
 			}
 			best = (int32_t)i;
+			best_rank = rank;
 		}
 		if (best >= 0 && out->state == XRT_CONV_STATE_ABSENT) {
 			const struct conv_cap_row *row = &core->reg.rows[best];
@@ -1433,14 +1434,28 @@ conv_core_warm_task_explicit(struct conv_core *core, uint32_t task, uint32_t *ou
 			// registry-change event per row, so FAILED of any reason and
 			// ABSENT(policy) alike go back to INSTALLED; DISABLED stays).
 			// A composed task retries the depth rows it is composed from.
+			// When a retryable FAILED row serves the task, only such rows come
+			// back: a row that cannot recover (FAILED not retryable, ABSENT),
+			// brought back, could rank first (lower ProbeOrder) and take the
+			// warm the retryable row needs.
 			const uint64_t t = now_ns();
 			const bool composed = include_composed(core);
+			bool retryable_failed = false;
+			for (uint32_t i = 0; i < core->reg.row_count; i++) {
+				const struct conv_cap_row *row = &core->reg.rows[i];
+				if (row->rd.state == XRT_CONV_STATE_FAILED && row->rd.retryable &&
+				    conv_registry_row_serves_task(&core->reg, i, task, composed)) {
+					retryable_failed = true;
+					break;
+				}
+			}
 			bool any = false;
 			for (uint32_t i = 0; i < core->reg.row_count; i++) {
 				struct conv_cap_row *row = &core->reg.rows[i];
 				const uint32_t s = row->rd.state;
 				if (!conv_registry_row_serves_task(&core->reg, i, task, composed) ||
-				    (s != XRT_CONV_STATE_FAILED && s != XRT_CONV_STATE_ABSENT)) {
+				    (s != XRT_CONV_STATE_FAILED && s != XRT_CONV_STATE_ABSENT) ||
+				    (retryable_failed && !(s == XRT_CONV_STATE_FAILED && row->rd.retryable))) {
 					continue;
 				}
 				was_failed[i] = s == XRT_CONV_STATE_FAILED;
