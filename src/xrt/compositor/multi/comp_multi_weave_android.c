@@ -1232,7 +1232,9 @@ weave_present_feedback_enabled(void)
  * every weave (the v21 behaviour before the grid) instead of the vsync this
  * weave is predicted to hit. Read per weave (a property lookup, no I/O) so it
  * can be flipped live for an A/B in one sitting; logged on change. Only
- * matters while `debug.dxr.weave_present_feedback` is on.
+ * matters while `debug.dxr.weave_present_feedback` is on, and only for weaves
+ * the queue-aware target does not decide: set `debug.dxr.weave_pf_queue` to 0
+ * as well to publish the grid or the median for every weave.
  */
 static bool
 weave_pf_grid_enabled(void)
@@ -1253,18 +1255,19 @@ weave_pf_grid_enabled(void)
 }
 
 /*!
- * `debug.dxr.weave_pf_queue` (default 0): 1 publishes the vsync this weave is
+ * `debug.dxr.weave_pf_queue` (default 1): publish the vsync this weave is
  * predicted to hit COUNTING THE FRAMES QUEUED BEFORE IT
  * (comp_weave_pf_predict_queue), falling back to what `debug.dxr.weave_pf_grid`
- * selects. Read per weave like that one, logged on change. Every predictor is
- * scored on every weave whatever this says, so it is not needed to compare them.
+ * selects; 0 publishes only what that one selects. Read per weave like that one,
+ * logged on change. Every predictor is scored on every weave whatever this says,
+ * so it is not needed to compare them.
  */
 static bool
 weave_pf_queue_enabled(void)
 {
 	static int last = -1; // only decides when to log, see weave_pf_grid_enabled
 	char value[PROP_VALUE_MAX] = {0};
-	const bool on = __system_property_get("debug.dxr.weave_pf_queue", value) > 0 && value[0] == '1';
+	const bool on = !(__system_property_get("debug.dxr.weave_pf_queue", value) > 0 && value[0] == '0');
 	const int now = on ? 1 : 0;
 	if (now != last) {
 		last = now;
@@ -1307,10 +1310,11 @@ weave_pf_trace_enabled(void)
  * with the weave mutex held, right before process_atlas. A session that never
  * reported touches nothing.
  *
- * The horizon is the vsync this weave is predicted to hit, minus its start
- * (comp_weave_pf_predict_grid), falling back to the median residual while the
- * grid is not established; `debug.dxr.weave_pf_grid=0` uses the median always,
- * `debug.dxr.weave_pf_queue=1` puts the queue-aware target before both.
+ * The horizon is the vsync this weave is predicted to hit, minus its start:
+ * the queue-aware target, else the grid's (comp_weave_pf_predict_grid), else the
+ * median residual while the grid is not established.
+ * `debug.dxr.weave_pf_queue=0` leaves the first out, `debug.dxr.weave_pf_grid=0`
+ * the second.
  *
  * @param      joins_previous this submit belongs to the same presented frame as the last one
  * @param[out] out_all        what every predictor says for this weave, for the scores
