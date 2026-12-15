@@ -1100,6 +1100,52 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertEqual(rep["acquisition"], "failed")
         self.assertIs(rep["passed"], False)
 
+    def test_live_updates_read_only_the_newest_window(self):
+        # An hours-long run rebuilt its whole history on every update (4x a second): the 6 h soak
+        # dropped more frames every 10 min (164, 161, 183, 204, 231). The window must stay window-sized.
+        import live
+        sizes, real = [], live.window_now
+
+        def spy(per_frame, *a, **k):
+            sizes.append(len(per_frame))
+            return real(per_frame, *a, **k)
+
+        def source():
+            for _ in range(240):
+                yield b"not a jpeg"
+                time.sleep(1 / 120)
+
+        live.window_now = spy
+        try:
+            out = self._run_in_thread(source(), timeout=60)
+        finally:
+            live.window_now = real
+        self.assertIn("rep", out, out.get("exc"))
+        self.assertTrue(sizes, "no live update ran")
+        self.assertLessEqual(max(sizes), int(round(0.5 * 30.0)))   # window_s 0.5 at 30 fps
+
+
+@unittest.skipUnless(HAVE_CV, "needs numpy + opencv-python")
+class LiveWindow(unittest.TestCase):
+    """live.newest_frames: the live numbers from the newest window only are the same as from the whole run."""
+
+    def test_same_numbers_as_the_whole_history(self):
+        import random
+        import live
+        rng = random.Random(7)
+        per_frame = {}
+        for i in range(400):
+            if rng.random() < 0.2:
+                continue                                   # a dropped frame: no entry
+            per_frame[i] = [{"lens": lens, "pattern": "AB"[i % 2], "xt": rng.choice([None, rng.uniform(0, 30)]),
+                             "seen": [], "corners": {}, "size": (100, 100)} for lens in "LR"]
+        for top in (0, 3, 14, 15, 16, 250, 399):
+            sub = {i: v for i, v in per_frame.items() if i <= top}
+            whole = live.window_now([sub.get(i, []) for i in range(top + 1)], 30.0, 0.5, (344.2, 193.6), 2600.0)
+            part = live.window_now(live.newest_frames(sub, top, 30.0, 0.5), 30.0, 0.5, (344.2, 193.6), 2600.0)
+            self.assertEqual(whole, part, top)
+            self.assertLessEqual(len(live.newest_frames(sub, top, 30.0, 0.5)), 15)
+
 
 class FakeFfmpeg:
     """subprocess.Popen stand-in: stdout gives the chunks, then ends with the exit code."""
