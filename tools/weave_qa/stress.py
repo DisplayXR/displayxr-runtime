@@ -21,6 +21,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -62,6 +63,21 @@ def gpu_used_mb():
         return float(out.split()[0])
     except Exception:  # noqa: BLE001  no NVIDIA tools: the figure is left out
         return None
+
+
+def live_problem():
+    """None when weave_qa --live can run here, else why not. --live needs the NVIDIA GPU path (cupy +
+    nvImageCodec): without it every live run stops at start-up, and a fault test would then pass on
+    an app that never got as far as the fault (found on a Mac, hub #919)."""
+    probe = ("import os, cupy\n"                     # what gpu_frames._init loads when a live run starts
+             "assert cupy.cuda.runtime.getDeviceCount() > 0, 'no CUDA device'\n"
+             "if os.environ.get('WEAVE_QA_DECODE', 'gpu') != 'cpu':\n"
+             "    from nvidia import nvimgcodec\n")
+    r = subprocess.run([sys.executable, "-c", probe], cwd=HERE, capture_output=True, text=True)
+    if r.returncode == 0:
+        return None
+    last = (r.stderr.strip().splitlines() or ["import gpu_frames failed"])[-1]
+    return f"--live needs an NVIDIA GPU with cupy and nvImageCodec ({last})"
 
 
 def video_for(scenario, seconds=30, ffmpeg=None):
@@ -231,6 +247,10 @@ class Checks:
         self.items.append({"check": name, "ok": bool(ok), "text": text})
         print(f"  {'PASS' if ok else 'FAIL'}  {name}: {text}", flush=True)
 
+    def skip(self, name, text):
+        self.items.append({"check": name, "ok": True, "skipped": True, "text": text})
+        print(f"  SKIP  {name}: {text}", flush=True)
+
     @property
     def ok(self):
         return all(c["ok"] for c in self.items)
@@ -249,7 +269,7 @@ def prune_frames(since, stop, stats):
     """Deletes the live run's saved frames older than KEEP_FRAMES_S, every 30 s, so an hours-long run
     does not fill the disk. The run folder is the newest weave_qa folder made after `since`; a series
     (--repeat) keeps each run's frames in run_NN/live under it."""
-    root = os.path.join(os.environ.get("TEMP", "."), "weave_qa")
+    root = os.path.join(tempfile.gettempdir(), "weave_qa")
     while not stop.wait(30):
         try:
             dirs = [os.path.join(root, d) for d in os.listdir(root)]
@@ -269,6 +289,11 @@ def prune_frames(since, stop, stats):
 
 
 def soak(a):
+    why = live_problem()
+    if why:
+        ch = Checks()
+        ch.add("soak: can run here", False, why)
+        return ch, {}
     video = a.video or video_for(a.scenario, ffmpeg=a.ffmpeg)
     seconds = a.hours * 3600.0
     if a.series_run_s:
@@ -342,9 +367,17 @@ def report_worst(run_dir):
 def repeat(a):
     scen = a.scenarios.split(",")
     modes = a.modes.split(",")
+    why = live_problem() if "live" in modes else None
+    if why:
+        modes = [m for m in modes if m != "live"]
+        log(f"repeat: live runs skipped: {why}")
+        if not modes:
+            ch = Checks()
+            ch.add("repeat: can run here", False, why)
+            return ch, {}
     videos = {s: video_for(s, ffmpeg=a.ffmpeg) for s in scen}
     ch, results = Checks(), []
-    temp_root = os.path.join(os.environ.get("TEMP", "."), "weave_qa")
+    temp_root = os.path.join(tempfile.gettempdir(), "weave_qa")
     before = set(os.listdir(temp_root)) if os.path.isdir(temp_root) else set()
     for i in range(a.runs):
         s, m = scen[i % len(scen)], modes[(i // len(scen)) % len(modes)]
@@ -402,25 +435,34 @@ def fault_runs(a):
     def after(run, seconds, fn):
         def go():
             time.sleep(seconds)
-            fn(run)
+            if run.p.poll() is not None:                 # ended before its fault: proves nothing
+                run.lines.append(f"[stress] the run had ended before the fault at {seconds:g} s")
+                return
+            try:
+                fn(run)
+                run.injected = True
+            except psutil.NoSuchProcess:
+                run.lines.append(f"[stress] the process went away before the fault at {seconds:g} s")
         threading.Thread(target=go, daemon=True).start()
 
     def kill_camera(run):
         c = run.child("ffmpeg")
-        if c:
-            run.lines.append(f"[stress] killed the camera (ffmpeg pid {c.pid})")
-            c.kill()
+        if not c:
+            raise psutil.NoSuchProcess(0, "ffmpeg")
+        run.lines.append(f"[stress] killed the camera (ffmpeg pid {c.pid})")
+        c.kill()
 
     def stall_camera(run, s=20):
         c = run.child("ffmpeg")
-        if c:
-            run.lines.append(f"[stress] camera stalled for {s} s")
-            c.suspend()
-            time.sleep(s)
-            try:
-                c.resume()
-            except psutil.Error:
-                pass
+        if not c:
+            raise psutil.NoSuchProcess(0, "ffmpeg")
+        run.lines.append(f"[stress] camera stalled for {s} s")
+        c.suspend()
+        time.sleep(s)
+        try:
+            c.resume()
+        except psutil.Error:
+            pass
 
     def kill_app(run):
         run.lines.append("[stress] killed weave_qa (not its children)")
@@ -456,6 +498,7 @@ def fault_runs(a):
          lambda: [live(good, 30, "twin A").start(), live(good, 30, "twin B").start()])
 
     def after_start(run, s, fn):
+        run.planned_fault = s
         run.start()
         after(run, s, fn)
         return run
@@ -470,6 +513,10 @@ def fault_runs(a):
         return dst
 
     ch, out = Checks(), []
+    why = live_problem()
+    if why:
+        ch.add("faults: can run here", False, why)
+        return ch, {"cases": []}
     only = set(a.only.split(",")) if a.only else None
     for name, expect, about, make in cases:
         if only and not any(o in name for o in only):
@@ -481,6 +528,12 @@ def fault_runs(a):
             r.wait()
         for r in runs:                                  # all ended before any folder is removed
             common_checks(ch, r, expect)
+            if hasattr(r, "planned_fault"):            # a fault must hit a running app, or it tested nothing
+                ch.add(f"{r.name}: the fault reached the running app", getattr(r, "injected", False),
+                       "yes" if getattr(r, "injected", False) else
+                       next((l for l in r.lines if l.startswith("[stress]")), "no fault was injected"))
+            if name == "corrupt video":                 # the app must have been analysing when the bytes arrived
+                ch.add(f"{r.name}: was analysing", len(r.ticks) > 0, f"{len(r.ticks)} live lines")
             if name == "camera dies mid-run":
                 said = any("partial report" in l.lower() for l in r.lines) and any("camera source stopped" in l.lower() for l in r.lines)
                 ch.add(f"{r.name}: says why", said, "points to the partial report" if said else "no partial-report message")
@@ -518,7 +571,7 @@ def main():
         if name == "faults":
             p.add_argument("--only", help="comma-separated parts of case names")
     a = ap.parse_args()
-    a.out = a.out or os.path.join(os.environ.get("TEMP", "."), "weave_qa_stress", time.strftime("%Y%m%d_%H%M%S_") + a.cmd)
+    a.out = a.out or os.path.join(tempfile.gettempdir(), "weave_qa_stress", time.strftime("%Y%m%d_%H%M%S_") + a.cmd)
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
     ch, data = {"soak": soak, "repeat": repeat, "faults": fault_runs}[a.cmd](a)
