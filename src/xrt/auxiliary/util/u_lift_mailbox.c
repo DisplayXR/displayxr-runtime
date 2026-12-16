@@ -489,11 +489,15 @@ letterbox_axis(const float *prof, uint32_t n, uint32_t len, float thr, uint32_t 
 		}
 	}
 	// A bar ends at a hard edge where the picture starts: a dark run that fades
-	// into the picture is a dark scene's edge.
-	if (lo > 0 && !letterbox_hard_edge(prof, n, lo, 1)) {
+	// into the picture is a dark scene's edge. Only for what the bars may grow
+	// into: at the picture threshold a measured bar already ends at a
+	// picture-level bucket, and a bar the subtitle rule mirrored from the other
+	// side must not be dropped in a dark scene.
+	const bool growing = thr < U_LIFT_LETTERBOX_PICTURE_FRAC;
+	if (growing && lo > 0 && !letterbox_hard_edge(prof, n, lo, 1)) {
 		lo = 0;
 	}
-	if (hi > 0 && !letterbox_hard_edge(prof, n, n - 1 - hi, -1)) {
+	if (growing && hi > 0 && !letterbox_hard_edge(prof, n, n - 1 - hi, -1)) {
 		hi = 0;
 	}
 	// The bars are centred: what one side has beyond the other (a dark region
