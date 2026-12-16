@@ -61,6 +61,7 @@
 #include "util/u_logging.h"
 #include "util/u_snap_grid.h"
 #include "util/u_weave_rect_parts.h"
+#include "util/u_time.h" // XR_DXR_weave v23: monotonic -> XrTime
 
 #include "oxr_api_funcs.h"
 #include "oxr_api_verify.h"
@@ -187,7 +188,8 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         struct xrt_eye_positions *out_eyes,
                                         uint32_t *out_segment_count,
                                         uint32_t *out_lift_cursor_mask,
-                                        struct xrt_weave_woven_origin *out_origin);
+                                        struct xrt_weave_woven_origin *out_origin,
+                                        struct xrt_weave_display_time *out_display_time);
 
 xrt_result_t
 comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const struct xrt_weave_cursor_request *req);
@@ -299,7 +301,8 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
                                              uint64_t *out_fence_value,
                                              struct xrt_eye_positions *out_eyes,
                                              uint32_t *out_segment_count,
-                                             uint32_t *out_lift_cursor_mask);
+                                             uint32_t *out_lift_cursor_mask,
+                                             struct xrt_weave_display_time *out_display_time);
 #endif
 
 xrt_result_t
@@ -1297,6 +1300,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	struct xrt_eye_positions eyes = {0};
 	uint32_t submit_segment_count = 0; // v19: screens this submit was woven on (0 = one DP)
 	uint32_t lift_cursor_mask = 0; // XR_DXR_cursor_depth v6; the dma-buf path never draws one
+	struct xrt_weave_display_time display_time = {0}; // v23; the dma-buf path never has one
 	int release_fd = -1; // v10: per-frame release sync_file, owned by us until handed out
 	xrt_result_t xret;
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -1327,7 +1331,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    submitInfo->firstChunk == XR_TRUE, layout.view_count > 0 ? &layout : NULL, flat_rect_count,
 		    flat_rect_count > 0 ? flat_rects : NULL, mono_in_2d, overlay_unchanged, overlay_filter_strength,
 		    acquire_fd, out_sync != NULL, &release_fd, &have_out, &w, &h, &fence_value, &eyes,
-		    &submit_segment_count, &lift_cursor_mask);
+		    &submit_segment_count, &lift_cursor_mask, &display_time);
 	} else
 #endif
 	{
@@ -1339,7 +1343,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    overlay_rect_count > 0 ? overlay_rects : NULL, submitInfo->firstChunk == XR_TRUE,
 		    layout.view_count > 0 ? &layout : NULL, flat_rect_count, flat_rect_count > 0 ? flat_rects : NULL,
 		    mono_in_2d, overlay_unchanged, overlay_filter_strength, &have_out, &w, &h, &fence_value, &eyes,
-		    &submit_segment_count, &lift_cursor_mask, &woven);
+		    &submit_segment_count, &lift_cursor_mask, &woven, &display_time);
 	}
 	if (xret == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
 		// The service has no weave engine for this platform (desktop Linux
@@ -1411,6 +1415,26 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	// caller sends exactly the pre-v19 messages — and only when the submit's
 	// reply says it was woven per screen (segment count > 0), so a window
 	// on one screen costs a v19 caller nothing either.
+	// Spec v23: the scan-out the service predicted for this submit's woven frame
+	// and for the next submit, from the caller's present feedback. The service
+	// states it on the monotonic clock (os_monotonic_get_ns, the clock the
+	// present-feedback reports are compared on: QPC ns on Windows,
+	// CLOCK_MONOTONIC on Android, one clock for every process on the machine);
+	// XrTime is that minus this instance's offset, the conversion every other
+	// XrTime the runtime hands out goes through. A caller that does not chain
+	// the struct is unaffected.
+	XrWeaveOutputDisplayTimeDXR *out_display =
+	    OXR_GET_OUTPUT_FROM_CHAIN(output, XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR, XrWeaveOutputDisplayTimeDXR);
+	if (out_display != NULL) {
+		const bool dv = display_time.valid != 0 && display_time.display_time_ns > 0;
+		struct time_state *ts = sess->sys->inst->timekeeping;
+		out_display->valid = dv ? XR_TRUE : XR_FALSE;
+		out_display->displayTime = dv ? time_state_monotonic_to_ts_ns(ts, display_time.display_time_ns) : 0;
+		out_display->nextDisplayTime =
+		    dv ? time_state_monotonic_to_ts_ns(ts, display_time.next_display_time_ns) : 0;
+		out_display->refreshPeriod = dv ? display_time.refresh_period_ns : 0;
+	}
+
 	XrWeaveOutputRectPartsDXR *out_parts =
 	    OXR_GET_OUTPUT_FROM_CHAIN(output, XR_TYPE_WEAVE_OUTPUT_RECT_PARTS_DXR, XrWeaveOutputRectPartsDXR);
 	if (out_parts != NULL) {

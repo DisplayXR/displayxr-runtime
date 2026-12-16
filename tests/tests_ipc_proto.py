@@ -571,14 +571,21 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         # after segment_count, by the same rule.
         # ADR-060 R3 then APPENDS origin (XR_DXR_weave v12 §5e on Windows: the
         # origin a windowless weave DP was phased for), after lift_cursor_mask.
+        # XR_DXR_weave v23 then APPENDS display_time (the predicted scan-out of
+        # this submit and the next), after origin, to weave_submit and to the
+        # Android weave_submit_sync (after lift_cursor_mask).
         sub = [a.name for a in self._call("weave_submit").out_args]
         self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "segment_count",
-                               "lift_cursor_mask", "origin"])
+                               "lift_cursor_mask", "origin", "display_time"])
         call = self._call("weave_submit")
+        self.assertEqual(call.out_args[-4].typename, "uint32_t")
         self.assertEqual(call.out_args[-3].typename, "uint32_t")
-        self.assertEqual(call.out_args[-2].typename, "uint32_t")
-        self.assertEqual(call.out_args[-1].typename, "struct ipc_weave_woven_origin")
-        # weave_submit_dmabuf (desktop Linux: never segmented) is untouched.
+        self.assertEqual(call.out_args[-2].typename, "struct ipc_weave_woven_origin")
+        self.assertEqual(call.out_args[-1].typename, "struct xrt_weave_display_time")
+        sub = [a.name for a in self._call("weave_submit_sync").out_args]
+        self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "segment_count",
+                               "lift_cursor_mask", "display_time"])
+        # weave_submit_dmabuf (desktop Linux: never segmented, no prediction) is untouched.
         sub = [a.name for a in self._call("weave_submit_dmabuf").out_args]
         self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "origin"])
 
