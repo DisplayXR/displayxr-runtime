@@ -1002,7 +1002,11 @@ Rules that follow from "never guessed":
   (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not (`0.5.0+207.36565b7`,
   `0.5.1-v0.5.1-rc3-QA+18.abcdef0`), and since equal versions are replaced, without it every
   install or update of leia-conversion would reinstall the same ~279 MB public build under
-  UAC. `Edition` `leia` or any other value is never replaced, nor is a copy
+  UAC. A copy with `Edition` `leia` is replaced only when its `Version` is exactly that of an
+  older public release: `asset_source.superseded` makes the generator add one group per
+  published release older than the listed one, naming the version in that release's file name.
+  It is exact because `dxr-get` compares `A.B.C` only, so `0.5.2-rc6` and `0.5.2-rc8` are equal
+  to it and a looser rule could put a newer build back. Any other `Edition` is never replaced, nor is a copy
   newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
   generator writes `replace` only next to a resolved asset.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's

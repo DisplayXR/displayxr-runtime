@@ -1478,7 +1478,18 @@ V2_ITEMS = {
                                  # entry's `terms_url`, so the terms shown are those of the
                                  # build that is installed. The installer is run with /S,
                                  # which skips its own licence page.
-                                 "terms_re": r"EULA\.txt"},
+                                 "terms_re": r"EULA\.txt",
+                                 # Older releases of this same public build are replaced too:
+                                 # one `replace` group per release, naming the exact Version
+                                 # its installer wrote (= the version part of its file name).
+                                 # Exact, because dxr-get compares A.B.C only: to it
+                                 # 0.5.2-rc6 and 0.5.2-rc8 are equal, so an "older than" or
+                                 # "any other" rule would also put a newer build back.
+                                 "superseded": {
+                                     "version_re": r"NeurD-Runtime-([0-9][^/]*)-leia-win64\.exe",
+                                     "when": {"kind": "registry_sz_equals",
+                                              "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                                              "value": "Edition", "equals": "leia"}}},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                      "value": "Version", "min": "0.4.6",
@@ -1496,7 +1507,8 @@ V2_ITEMS = {
                 # (`0.5.0+207.36565b7`, `0.5.1-v0.5.1-rc3-QA+18.abcdef0`). Without that
                 # third condition an installed leia1 would match, and with equal-version ->
                 # replace every install/update of leia-conversion would reinstall the same
-                # public build under UAC. Never `leia`, never an OEM edition, never a newer copy (dxr-get's
+                # public build under UAC. `leia` only when its Version is
+                # that of an older public release (`superseded` above), never an OEM edition, never a newer copy (dxr-get's
                 # version guard), never on a machine with KeepExistingPrerequisites.
                 # Emitted only with the resolved asset: there is nothing to replace with
                 # otherwise.
@@ -1768,6 +1780,28 @@ def pick_release(rels, src):
     return pick[1] if pick else None
 
 
+def superseded_versions(rels, current_tag, version_re):
+    """The installed-version strings of the published releases OLDER than `current_tag`, from
+    a GitHub release listing: group 1 of `version_re` on each one's Windows installer name.
+    Older by version, never by date; a draft, a newer release and one whose tag is not
+    vX.Y.Z[-pre] are left out, as is the current release's own string."""
+    cur = release_version_key(current_tag)
+    rx, out, own = re.compile(version_re), [], set()
+    if cur is None:
+        return out
+    for rel in rels or []:
+        key = release_version_key(str(rel.get("tag_name") or ""))
+        if key is None or rel.get("draft"):
+            continue
+        for a in rel.get("assets", []):
+            m = rx.fullmatch(str(a.get("name", "")))
+            if m and key < cur:
+                out.append(m.group(1))
+            elif m:
+                own.add(m.group(1))
+    return sorted(set(out) - own)
+
+
 def resolve_external_assets(verifier, download_dir):
     """External prerequisites that name an `asset_source` (V2_ITEMS[...]["external"]):
     the Windows asset of the latest published release of that repository, downloaded,
@@ -1868,6 +1902,20 @@ def resolve_external_assets(verifier, download_dir):
             }
             if terms:
                 out[name].update(terms)
+            old = src.get("superseded")
+            if old:
+                # Not established = no such group: an older copy then stays, as before.
+                try:
+                    rels = api_json(f"/repos/{where}/releases?per_page=100")
+                    versions = superseded_versions(rels, rel.get("tag_name"), old["version_re"])
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    warn(f"{name}: older releases of {where} not readable ({e}); older copies are not replaced")
+                    versions = []
+                vkey, vname = src["registry_version"].rsplit("\\", 1)
+                out[name]["replace_when"] = [
+                    [dict(old["when"]),
+                     {"kind": "registry_sz_equals", "key": vkey, "value": vname, "equals": v}]
+                    for v in versions]
     return out
 
 
@@ -2177,6 +2225,9 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
                             ext[key] = win[key]
                 if "replace" in ext and not replace_enabled(gate, win["version"]):
                     ext.pop("replace")  # switched off, or the asset predates the build it waits for
+                if "replace" in ext:
+                    # Older releases of the same build (asset_source `superseded`).
+                    ext["replace"]["when"].extend(win.get("replace_when", []))
                 for group in (ext.get("replace") or {}).get("when", []):
                     for cond in group:
                         if cond.get("below") == "@asset":
