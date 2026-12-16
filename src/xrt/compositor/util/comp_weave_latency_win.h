@@ -24,6 +24,7 @@
 
 #ifdef _WIN32
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -439,14 +440,28 @@ struct weave_latency_log
 	 * not cover (before the last vblank seen, or more than a second after).
 	 *
 	 * May be called from a thread other than the one that feeds the log: it
-	 * reads a handful of scalars the feeding thread rewrites once per present,
-	 * each one valid by itself.
+	 * reads the snapshot publish_grid() wrote, never the working fields.
 	 */
 	uint64_t
 	scanout_qpc_for_weave_at(uint64_t weave_qpc) const
 	{
-		const uint64_t sync = last_sync_qpc;
-		const uint64_t per = refresh_period_qpc;
+		uint64_t sync = 0, per = 0, head = 0;
+		int po = 0;
+		// Seqlock read of the snapshot publish_grid() wrote: all four values
+		// from one present, or none.
+		for (int tries = 0;; tries++) {
+			const uint32_t s0 = pub_seq.load(std::memory_order_acquire);
+			sync = pub_sync_qpc.load(std::memory_order_relaxed);
+			per = pub_period_qpc.load(std::memory_order_relaxed);
+			head = pub_head_qpc.load(std::memory_order_relaxed);
+			po = pub_po.load(std::memory_order_relaxed);
+			if ((s0 & 1u) == 0 && pub_seq.load(std::memory_order_acquire) == s0) {
+				break;
+			}
+			if (tries >= 8) {
+				return 0; // a writer is mid-publish; the caller keeps its fallback
+			}
+		}
 		if (sync == 0 || per == 0 || weave_qpc <= sync) {
 			return 0;
 		}
@@ -455,7 +470,6 @@ struct weave_latency_log
 		if (weave_qpc - sync > (uint64_t)f.QuadPart) {
 			return 0;
 		}
-		uint64_t head = headroom_qpc != 0 ? headroom_qpc : headroom_repaint_qpc;
 		const uint64_t head_min = (uint64_t)f.QuadPart / 1000; // 1 ms
 		if (head < head_min) {
 			head = head_min;
@@ -465,11 +479,27 @@ struct weave_latency_log
 		}
 		const uint64_t ready = weave_qpc + head;
 		uint64_t target = sync + ((ready - sync) / per + 1) * per;
-		const int po = po_applied;
-		if (po_enabled == PO_ON && po > 0) {
+		if (po > 0) {
 			target += (uint64_t)po * per;
 		}
 		return target;
+	}
+
+	/*!
+	 * Publish the grid, headroom and offset for scanout_qpc_for_weave_at().
+	 * The thread that feeds this log (mark_weave / after_present) calls it once
+	 * per weave; any thread may then read.
+	 */
+	void
+	publish_grid()
+	{
+		const uint32_t s0 = pub_seq.load(std::memory_order_relaxed);
+		pub_seq.store(s0 + 1, std::memory_order_release);
+		pub_sync_qpc.store(last_sync_qpc, std::memory_order_relaxed);
+		pub_period_qpc.store(refresh_period_qpc, std::memory_order_relaxed);
+		pub_head_qpc.store(headroom_qpc != 0 ? headroom_qpc : headroom_repaint_qpc, std::memory_order_relaxed);
+		pub_po.store(po_enabled == PO_ON ? po_applied : 0, std::memory_order_relaxed);
+		pub_seq.store(s0 + 2, std::memory_order_release);
 	}
 
 	/*!
@@ -564,6 +594,12 @@ struct weave_latency_log
 	 * the #1257 partition v3 post-mortem is exactly what happens to a
 	 * grid built from the monotonic clock times a nominal rate instead.
 	 */
+	// What publish_grid() last wrote, for readers on other threads.
+	std::atomic<uint32_t> pub_seq{0};
+	std::atomic<uint64_t> pub_sync_qpc{0};
+	std::atomic<uint64_t> pub_period_qpc{0};
+	std::atomic<uint64_t> pub_head_qpc{0};
+	std::atomic<int> pub_po{0};
 	uint64_t last_sync_qpc = 0;      // newest vblank timestamp seen; monotone
 	uint64_t last_sync_refresh = 0;  // SyncRefreshCount at that vblank
 	uint64_t refresh_period_qpc = 0; // TRUE measured vblank period; 0 = unknown
