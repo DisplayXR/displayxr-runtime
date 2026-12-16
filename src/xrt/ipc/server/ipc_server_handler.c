@@ -8088,6 +8088,7 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
                         uint32_t *out_segment_count,
                         uint32_t *out_lift_cursor_mask,
                         struct ipc_weave_woven_origin *out_origin,
+                        struct xrt_weave_display_time *out_display_time,
                         const xrt_graphics_buffer_handle_t *handles,
                         uint32_t handle_count)
 {
@@ -8096,6 +8097,9 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_have_output = false;
 	// v12 §5e: no woven origin unless the D3D11 service reports one (ADR-060 R3).
 	memset(out_origin, 0, sizeof(*out_origin));
+	// v23: no predicted display time unless the engine published one for this
+	// weave (Windows D3D11 service, Android); macOS / desktop Linux never do.
+	memset(out_display_time, 0, sizeof(*out_display_time));
 	// XR_DXR_weave v19 cheap split signal: 0 = woven by one display processor
 	// (every platform but the D3D11 service, every window on one screen).
 	*out_segment_count = 0;
@@ -8253,6 +8257,8 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 			out_origin->serial = serial;
 		}
 	}
+	// v23: the display time published to the DP for this weave, and the next submit's.
+	comp_d3d11_service_weave_get_display_time(ics->xc, out_display_time);
 	return XRT_SUCCESS;
 #elif defined(COMP_MULTI_HAVE_WEAVE)
 	// handles[0] is the retained IOSurfaceRef (macOS) / acquired AHardwareBuffer
@@ -8370,6 +8376,10 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_height = h;
 	*out_fence_value = fv;
 	*out_eyes = eyes;
+#ifdef XRT_OS_ANDROID
+	// v23: the display time published to the DP for this weave, and the next submit's.
+	comp_multi_weave_android_get_display_time(ics->xc, out_display_time);
+#endif
 	// Stereo camera A2: this uid presents woven 3D (the front-camera gate).
 	ics->last_weave_ns = (int64_t)os_monotonic_get_ns();
 	return XRT_SUCCESS;
@@ -9026,6 +9036,7 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
                              struct xrt_eye_positions *out_eyes,
                              uint32_t *out_segment_count,
                              uint32_t *out_lift_cursor_mask,
+                             struct xrt_weave_display_time *out_display_time,
                              uint32_t max_release_fence_count,
                              xrt_graphics_sync_handle_t *out_release_fences,
                              uint32_t *out_release_fence_count,
@@ -9057,9 +9068,9 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
 	// byte for byte.
 	// weave_submit_sync's reply carries no origin (Android has none to report).
 	struct ipc_weave_woven_origin unused_origin;
-	xrt_result_t xret =
-	    ipc_handle_weave_submit(ics, args, out_have_output, out_width, out_height, out_fence_value, out_eyes,
-	                            out_segment_count, out_lift_cursor_mask, &unused_origin, handles, handle_count);
+	xrt_result_t xret = ipc_handle_weave_submit(ics, args, out_have_output, out_width, out_height, out_fence_value,
+	                                            out_eyes, out_segment_count, out_lift_cursor_mask, &unused_origin,
+	                                            out_display_time, handles, handle_count);
 
 	// Always collect: also drops a sync request a refused submit never reached.
 	int release_fd = ics->xc != NULL ? comp_multi_weave_android_take_sync_result(ics->xc) : -1;
@@ -9085,6 +9096,7 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
 	(void)out_eyes;
 	(void)out_segment_count;
 	(void)out_lift_cursor_mask;
+	memset(out_display_time, 0, sizeof(*out_display_time));
 	(void)max_release_fence_count;
 	(void)out_release_fences;
 	(void)ics;
