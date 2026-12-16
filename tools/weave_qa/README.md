@@ -18,6 +18,14 @@ swapped, or no separation), 2 = could not run. Everything is written under
 `%TEMP%\weave_qa\<time>\`: the patterns, the camera frames per position, a `report.json`
 per position and an overall `report.json`.
 
+A live run writes about 44 GB of camera frames an hour, so for a rig that runs all day:
+- `--keep-frames auto|all|failed|none` (live runs). `auto`, the default, keeps the frames of
+  `--repeat`, `--distances-cm` and live runs of 300 s or more only when the run fails, and keeps
+  them all for a single shorter run. The reports, charts and CSVs are kept in every case.
+- `--keep-runs N` (default 30): at start, all but the newest N folders in `%TEMP%\weave_qa` are
+  deleted, never one another weave_qa is still writing, or one changed in the last hour.
+  `0` keeps everything.
+
 ## What a run does
 
 1. `pattern.py` makes two side-by-side images, A and B. Each eye has ArUco markers in the
