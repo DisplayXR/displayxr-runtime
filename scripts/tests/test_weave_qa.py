@@ -3059,7 +3059,7 @@ except ImportError:
     HAVE_NP = False
 
 
-@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+@unittest.skipUnless(HAVE_CV, "sweep.py imports numpy and OpenCV")
 class SegmentFilters(unittest.TestCase):
     def test_rejected_frames_and_masked_segments_stay_out(self):
         import sweep
