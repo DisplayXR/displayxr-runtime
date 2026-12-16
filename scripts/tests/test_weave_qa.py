@@ -1264,6 +1264,35 @@ class FlowTrackerGeometry(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class RunFolders(unittest.TestCase):
+    """Two runs started in the same second shared one %TEMP%/weave_qa/<time> folder and wrote over
+    each other (stress.py faults, "two runs at once"). Each run must get its own."""
+
+    def test_runs_started_in_the_same_second_get_their_own_folders(self):
+        import multiprocessing.pool
+        import weave_qa
+        with tempfile.TemporaryDirectory() as tmp:
+            old = tempfile.tempdir
+            tempfile.tempdir = tmp
+            real = time.strftime
+            try:
+                time.strftime = lambda fmt, *a: "20261215_130530"     # every run in the same second
+                with multiprocessing.pool.ThreadPool(8) as pool:
+                    paths = pool.map(lambda _: weave_qa.new_run_dir(), range(8))
+                series = weave_qa.new_run_dir("series_")
+            finally:
+                time.strftime = real
+                tempfile.tempdir = old
+            self.assertEqual(len(set(paths)), 8, paths)
+            for p in paths + [series]:
+                self.assertTrue(os.path.isdir(p), p)
+                self.assertEqual(os.path.dirname(p), os.path.join(tmp, "weave_qa"))
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530"), paths)
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530_8"), paths)
+            self.assertEqual(os.path.basename(series), "series_20261215_130530")
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
 class ExitCodes(unittest.TestCase):
     """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""
 
@@ -3085,7 +3114,7 @@ except ImportError:
     HAVE_NP = False
 
 
-@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+@unittest.skipUnless(HAVE_CV, "sweep.py imports numpy and OpenCV")
 class SegmentFilters(unittest.TestCase):
     def test_rejected_frames_and_masked_segments_stay_out(self):
         import sweep
