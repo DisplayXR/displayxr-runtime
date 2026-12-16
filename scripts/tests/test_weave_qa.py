@@ -1337,6 +1337,20 @@ class ExitCodes(unittest.TestCase):
         self.assertIn("--live needs an NVIDIA GPU", err.getvalue())
         self.assertIn("No module named 'cupy'", err.getvalue())
 
+    def test_live_with_the_gpu_turned_off_is_2_with_a_reason(self):
+        # WEAVE_QA_GPU=0 on an NVIDIA PC let --live start, then fall behind the camera on the CPU
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+        import weave_qa
+        ran, err = [], io.StringIO()
+        with mock.patch.dict(os.environ, {"WEAVE_QA_GPU": "0"}), contextlib.redirect_stderr(err):
+            code = weave_qa.main_exit_code(types.SimpleNamespace(live=20.0), lambda a: ran.append(1))
+        self.assertEqual(code, 2)
+        self.assertEqual(ran, [], "the run must not start")
+        self.assertIn("WEAVE_QA_GPU=0 turns it off", err.getvalue())
+
     def test_an_integer_exit_is_kept(self):
         self.assertEqual(self.code(SystemExit(1)), 1)
 
