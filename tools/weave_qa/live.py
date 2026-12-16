@@ -38,6 +38,10 @@ import proc  # noqa: E402
 import sweep  # noqa: E402
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
+# A camera that goes quiet without ending (a USB or driver hang, ffmpeg stuck on a corrupt
+# stream) must end the run, or a rig left running waits forever with no message.
+CAMERA_STALL_S = 10.0                           # no frame for this long after the first one
+FIRST_FRAME_S = 30.0                            # opening the camera can take a while
 FOCAL_PX = 2600.0                               # SpatialLabs Eyes focal length, px (median of the Nov 30 / Dec 1 runs)
 
 
@@ -69,6 +73,10 @@ def _frame_end(buf, a, scan_from=0):
         # in Python cost ~30 ms of CPU per 4K frame and starved the analysis of Python's lock.
         j = buf.find(EOI, max(i + 2 + L, scan_from))
         return -1 if j < 0 else j + 2
+
+
+class CameraStalled(RuntimeError):
+    """The camera source sent nothing for too long without ending."""
 
 
 class SourceStopped(RuntimeError):
@@ -268,18 +276,21 @@ def keep_from(save, first):
 
 
 def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None, every=1,
-        gate=None, record_s=None):
+        gate=None, record_s=None, stall_s=CAMERA_STALL_S, first_frame_s=FIRST_FRAME_S):
     """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None.
     every: analyse every Nth camera frame live (2 = half the GPU work, for headroom next to the QA
     app and the tracker); with save, every frame is still kept for the report.
     gate: a preflight.StartGate: nothing counts until it says the camera is in place (the guide
     steers there meanwhile); then record_s seconds are recorded and the source is stopped. The
     frames before are dropped from the analysis and from save. A gate that gives up raises
-    preflight.CannotRun with its reason."""
+    preflight.CannotRun with its reason.
+    stall_s / first_frame_s: no frame for this long (before the first frame: first_frame_s) stops
+    the source and ends the run as a source failure, with the partial report."""
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze, retry_wait=5)          # lost screen: search 5x a second per lens
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
-    stats = {"in": 0, "dropped": 0, "done": False, "error": None, "stop": False, "stop_idx": None}
+    stats = {"in": 0, "dropped": 0, "done": False, "error": None, "stop": False, "stop_idx": None,
+             "last_frame_t": time.monotonic()}
     if save:
         os.makedirs(save, exist_ok=True)
         for f in glob.glob(os.path.join(save, "cam_*.jpg")):
@@ -314,6 +325,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 break
             if i == 0:
                 stats["first_epoch_s"] = time.time()   # the epoch clock a state_log.json may use
+            stats["last_frame_t"] = time.monotonic()
             stats["in"] += 1
             if save:
                 wq.put((i, data))
@@ -359,6 +371,12 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         try:
             batch = [q.get(timeout=0.2)]
         except queue.Empty:
+            quiet = time.monotonic() - stats["last_frame_t"]
+            limit_s = stall_s if stats["in"] else first_frame_s
+            if not stats["done"] and quiet > limit_s:
+                stats["error"] = CameraStalled(f"no frame from the camera for {limit_s:.0f} s")
+                stop_source()
+                stats["done"] = True             # a reader stuck in a read that never returns
             continue
         while len(batch) < 4:                      # catch up in small batches
             try:

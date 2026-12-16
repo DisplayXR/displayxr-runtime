@@ -1061,13 +1061,13 @@ except Exception:  # noqa: BLE001  no CUDA, no driver, no package
 class LiveSourceFailure(unittest.TestCase):
     """live.run: a camera source that fails must end the run with a message, not hang (review on #2906)."""
 
-    def _run_in_thread(self, source, timeout=60):
+    def _run_in_thread(self, source, timeout=60, **kw):
         import live
         out = {}
 
         def go():
             try:
-                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0)
+                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0, **kw)
             except BaseException as e:  # noqa: BLE001
                 out["exc"] = e
 
@@ -1099,6 +1099,41 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertIn("camera unplugged", rep["source_error"])
         self.assertEqual(rep["acquisition"], "failed")
         self.assertIs(rep["passed"], False)
+
+    class _QuietCamera:
+        """Sends `frames` frames, then nothing, without ending (a USB hang, or ffmpeg stuck on a
+        corrupt stream); kill() is what live.run calls to stop it."""
+
+        def __init__(self, frames):
+            self.frames, self.gone, self.killed = frames, threading.Event(), False
+
+        def __iter__(self):
+            for _ in range(self.frames):
+                yield b"not a jpeg"
+            self.gone.wait(120)                                    # quiet, not ended
+
+        def kill(self):
+            self.killed = True
+            self.gone.set()
+
+    def test_a_camera_that_goes_quiet_ends_the_run(self):
+        # The stress test's corrupt stream left ffmpeg running and silent: the run waited forever.
+        import live
+        cam = self._QuietCamera(3)
+        t0 = time.monotonic()
+        out = self._run_in_thread(cam, timeout=30, stall_s=1.0)
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertIsInstance(out.get("exc"), live.SourceStopped)
+        self.assertIn("no frame from the camera for 1 s", out["exc"].report["source_error"])
+        self.assertIs(out["exc"].report["passed"], False)
+        self.assertTrue(cam.killed, "the quiet source must be stopped (ffmpeg killed)")
+
+    def test_a_camera_that_never_sends_ends_the_run(self):
+        cam = self._QuietCamera(0)
+        out = self._run_in_thread(cam, timeout=30, first_frame_s=1.0)
+        self.assertIsInstance(out.get("exc"), RuntimeError)
+        self.assertIn("before the first frame: no frame from the camera for 1 s", str(out["exc"]))
+        self.assertTrue(cam.killed)
 
     def test_live_updates_read_only_the_newest_window(self):
         # An hours-long run rebuilt its whole history on every update (4x a second): the 6 h soak
@@ -1275,6 +1310,35 @@ class FlowTrackerGeometry(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class RunFolders(unittest.TestCase):
+    """Two runs started in the same second shared one %TEMP%/weave_qa/<time> folder and wrote over
+    each other (stress.py faults, "two runs at once"). Each run must get its own."""
+
+    def test_runs_started_in_the_same_second_get_their_own_folders(self):
+        import multiprocessing.pool
+        import weave_qa
+        with tempfile.TemporaryDirectory() as tmp:
+            old = tempfile.tempdir
+            tempfile.tempdir = tmp
+            real = time.strftime
+            try:
+                time.strftime = lambda fmt, *a: "20261215_130530"     # every run in the same second
+                with multiprocessing.pool.ThreadPool(8) as pool:
+                    paths = pool.map(lambda _: weave_qa.new_run_dir(), range(8))
+                series = weave_qa.new_run_dir("series_")
+            finally:
+                time.strftime = real
+                tempfile.tempdir = old
+            self.assertEqual(len(set(paths)), 8, paths)
+            for p in paths + [series]:
+                self.assertTrue(os.path.isdir(p), p)
+                self.assertEqual(os.path.dirname(p), os.path.join(tmp, "weave_qa"))
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530"), paths)
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530_8"), paths)
+            self.assertEqual(os.path.basename(series), "series_20261215_130530")
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
 class ExitCodes(unittest.TestCase):
     """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""
 
@@ -1298,6 +1362,26 @@ class ExitCodes(unittest.TestCase):
                     RuntimeError("GRBL: no 'ok'"), leiasr_target.TargetError("no status"), KeyError("x")):
             with self.subTest(exc=type(exc).__name__):
                 self.assertEqual(self.code(exc), 2)
+
+    def test_live_without_the_gpu_path_is_2_with_a_reason(self):
+        # A Mac (no cupy) stopped every --live run with a bare ModuleNotFoundError (hub #919)
+        import contextlib
+        import io
+        import types
+        import gpu_frames
+        import weave_qa
+        ran, real = [], gpu_frames.unavailable
+        gpu_frames.unavailable = lambda: "ModuleNotFoundError: No module named 'cupy'"
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                code = weave_qa.main_exit_code(types.SimpleNamespace(live=20.0), lambda a: ran.append(1))
+        finally:
+            gpu_frames.unavailable = real
+        self.assertEqual(code, 2)
+        self.assertEqual(ran, [], "the run must not start")
+        self.assertIn("--live needs an NVIDIA GPU", err.getvalue())
+        self.assertIn("No module named 'cupy'", err.getvalue())
 
     def test_an_integer_exit_is_kept(self):
         self.assertEqual(self.code(SystemExit(1)), 1)
@@ -3076,7 +3160,7 @@ except ImportError:
     HAVE_NP = False
 
 
-@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+@unittest.skipUnless(HAVE_CV, "sweep.py imports numpy and OpenCV")
 class SegmentFilters(unittest.TestCase):
     def test_rejected_frames_and_masked_segments_stay_out(self):
         import sweep

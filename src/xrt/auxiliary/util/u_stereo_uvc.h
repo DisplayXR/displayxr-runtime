@@ -78,6 +78,7 @@
 #include "xrt/xrt_results.h"
 
 #include "util/u_stereo_camera.h"
+#include "util/u_stereo_rectify.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -376,6 +377,22 @@ struct u_stereo_uvc_raw_frame
 	uint32_t pitches[2];
 	int64_t time_ns; //!< os_monotonic_get_ns() domain
 	bool time_is_exposure;
+	//! Non-zero: the backend applied the remap of this generation (@ref u_stereo_uvc_remap).
+	uint64_t remap_generation;
+};
+
+/*!
+ * A rectifying remap the backend applies before it hands a frame over (#3043):
+ * the per-pixel tap LUTs of an NV12 SBS frame, exactly as
+ * u_stereo_rectify_lut_apply reads them (Y: width x height, 1 channel; UV:
+ * width/2 x height/2 samples, 2 channels), so the result is bit-identical to
+ * the CPU remap. Only frames of exactly width x height are remapped.
+ */
+struct u_stereo_uvc_remap
+{
+	uint64_t generation; //!< non-zero, stamped on every remapped frame
+	uint32_t width, height;
+	const struct u_stereo_rectify_tap *taps[2]; //!< [0] Y, [1] UV
 };
 
 /*!
@@ -443,6 +460,12 @@ struct u_stereo_uvc_backend
 	//! Block up to @p timeout_ns for the next decoded frame; valid until the next read / close.
 	uint32_t (*read)(void *handle, int64_t timeout_ns, struct u_stereo_uvc_raw_frame *out);
 	void (*close)(void *handle);
+	/*!
+	 * Optional: remap every later frame with @p remap (NULL = stop). The tables
+	 * are copied. false = this handle cannot (no GPU path, another output
+	 * size): its frames stay unremapped. Called on the reading thread.
+	 */
+	bool (*set_remap)(void *handle, const struct u_stereo_uvc_remap *remap);
 };
 
 /*!
@@ -465,6 +488,10 @@ u_stereo_uvc_fake_backend_init(struct u_stereo_uvc_backend *out, const struct u_
  */
 void
 u_stereo_uvc_fake_set_fault(uint32_t fault);
+
+//! Test hook (#3043): frames the fake handles have remapped so far, process-wide.
+uint32_t
+u_stereo_uvc_fake_remapped_frames(void);
 
 
 /*
@@ -537,6 +564,20 @@ u_stereo_uvc_wait_frame(struct u_stereo_uvc_stream *s, int64_t timeout_ns, struc
 
 void
 u_stereo_uvc_release_frame(struct u_stereo_uvc_stream *s);
+
+/*!
+ * #3043: have the backend remap the stream's frames with the tap LUTs of an
+ * NV12 SBS frame (@p lut [0] Y, 1 channel; [1] UV, 2 channels) at the
+ * stream's frame size, stamping @p generation (non-zero). @p lut NULL = stop.
+ * false = not possible (the backend cannot, the LUTs are not per-pixel taps,
+ * the eyes are swapped or the frame is resampled after the backend).
+ */
+bool
+u_stereo_uvc_set_remap(struct u_stereo_uvc_stream *s, const struct u_stereo_rectify_lut *lut, uint64_t generation);
+
+//! The remap generation of the frame the last OK wait_frame returned (0 = not remapped).
+uint64_t
+u_stereo_uvc_frame_remap_generation(const struct u_stereo_uvc_stream *s);
 
 void
 u_stereo_uvc_close(struct u_stereo_uvc_stream *s);

@@ -580,6 +580,10 @@ re-implementing — see [INV-8.1](#8-app-folder-layout--what-to-include)).
     ```
     (`test_apps/handle/cube_handle_d3d11_win/main.cpp:705-717`; VK `cube_handle_vk_win/main.cpp:368-382`)
     For a `_texture` app, substitute **canvas** size for window size.
+  - **Pre-rendered pairs** (a stereo file, an offline render) follow the same rule: resample each
+    eye to `renderW × renderH`, letterboxing if the aspect differs, and submit that rect. An eye
+    submitted at window size when the active mode's view scale is below 1 makes the runtime log
+    `VIEW SIZE MISMATCH`.
 
 - **INV-4.4 — Lay tiles top-left, report the exact subImage rect.** Tile `(col,row) = (eye %
   tileColumns, eye / tileColumns)`; viewport at `(col*renderW, row*renderH)`; set

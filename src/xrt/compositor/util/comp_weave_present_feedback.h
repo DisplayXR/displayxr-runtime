@@ -64,6 +64,39 @@
  * (exact = within half a period), in either mode, so the median and the grid
  * can be compared on the same numbers (@ref comp_weave_pf_take_grid_stats).
  *
+ * ## The present queue (queue-aware target)
+ *
+ * The grid half judges each weave alone, but the caller's frames go through a
+ * FIFO: one per vsync, in order. When a frame is late every frame behind it
+ * lands one vsync later, until the caller leaves a swap out, and D, learned
+ * over 32 frames, follows each of those steps only when about half its window
+ * is on the new side. The queue half keeps no long memory of the landings:
+ *
+ *  - it starts at the newest REPORTED frame, whose landing is a fact, and
+ *    replays the frames woven after it: each lands one vsync after the frame
+ *    before it, or on the first vsync at or after its own start + D, whichever
+ *    is later. A step is therefore followed as soon as a frame from after the
+ *    step is reported, which is the report lag (2 to 4 frames) and no more;
+ *  - D here is the time a frame needs when nothing is queued before it. A frame
+ *    that landed one vsync after its predecessor may have waited for it, so it
+ *    only says D <= r; a frame that left a vsync empty before it waited for
+ *    nobody, so it says r - P < D <= r (@ref comp_weave_pf_learn_free_deadline).
+ *    It is learned over @ref COMP_WEAVE_PF_FREE_DEADLINE_WINDOW frames, because
+ *    the time is not a sharp edge and few frames waited for nobody;
+ *  - a frame that is never reported (a swap left out, a lost report) matters
+ *    only until a later one is: the replay never looks behind the newest report;
+ *  - several submits can make up one presented frame (a caller that splits its
+ *    rects): the later ones join the first and take no vsync of their own;
+ *  - the period is the grid's, corrected at once when a present spacing shows
+ *    the panel is faster than that (a page back from half rate, a mode change).
+ *
+ * What it cannot know: a slow frame or a swap left out that no report shows yet.
+ * Each costs the frames woven until the report arrives.
+ *
+ * All three predictors can be evaluated for every weave and scored against the
+ * same reports, whichever is published (@ref comp_weave_pf_state_all,
+ * @ref comp_weave_pf_take_scores).
+ *
  * Pure logic, no clock and no platform calls — the caller passes "now". Unit
  * tests: tests/tests_comp_weave_present_feedback.cpp.
  */
@@ -102,11 +135,18 @@ extern "C" {
 #define COMP_WEAVE_PF_PERIOD_MIN_DELTAS 6
 //! Frames the deadline offset is learned from.
 #define COMP_WEAVE_PF_DEADLINE_WINDOW 32
+//! Frames the deadline of an UNQUEUED frame is learned from. Longer than the one
+//! above: that one must forget the queue it was learned in, this one leaves the
+//! queue out and describes only the work after a weave, which changes slowly.
+#define COMP_WEAVE_PF_FREE_DEADLINE_WINDOW 128
 //! Slack when placing the deadline on the grid. 0: the per-session route
 //! (#2891) needs half a millisecond because its floor is a smoothed estimate of
 //! an edge; here the deadline offset is already the middle of its feasible
 //! range, so any slack only moves it toward one edge.
 #define COMP_WEAVE_PF_GRID_TOL_NS 0ULL
+//! The queue replay is held back while the grid was exact on more than this many
+//! frames more than it, out of the last 32.
+#define COMP_WEAVE_PF_HOLD_MARGIN 1
 //! Stated-minus-actual errors kept per summary window (5 s at 60 Hz = 300).
 #define COMP_WEAVE_PF_ERR_MAX 512
 
@@ -116,6 +156,41 @@ enum comp_weave_pf_source
 	COMP_WEAVE_PF_SOURCE_NONE = 0, //!< nothing published (0 = the DP's own default)
 	COMP_WEAVE_PF_SOURCE_MEDIAN,   //!< the median residual
 	COMP_WEAVE_PF_SOURCE_GRID,     //!< the vsync this weave is predicted to hit
+	COMP_WEAVE_PF_SOURCE_QUEUE,    //!< the same, counting the frames queued before it
+};
+#define COMP_WEAVE_PF_SOURCES 4
+
+//! The predictors, each with the fallback it is published with.
+enum comp_weave_pf_predictor
+{
+	COMP_WEAVE_PF_MEDIAN_ONLY = 0, //!< median
+	COMP_WEAVE_PF_GRID,            //!< grid, else median
+	COMP_WEAVE_PF_QUEUE,           //!< queue, else grid, else median
+	COMP_WEAVE_PF_PREDICTORS,
+};
+
+//! What each predictor states for one weave: absolute scan-out, 0 = unknown.
+struct comp_weave_pf_statement
+{
+	uint64_t scanout_ns[COMP_WEAVE_PF_PREDICTORS];
+	uint64_t queue_raw_ns; //!< the queue replay itself, also when it is held back; 0 = none
+	bool queue_used;       //!< scanout_ns[COMP_WEAVE_PF_QUEUE] is the replay, not its fallback
+};
+
+//! One predictor's share of a summary window (see @ref comp_weave_pf_take_scores).
+struct comp_weave_pf_score
+{
+	uint64_t exact; //!< within half a period of the actual scan-out
+	uint64_t late;  //!< the frame landed later than stated
+	uint64_t early; //!< the frame landed earlier than stated
+};
+
+//! Every predictor on the same weaves and the same reports, for one summary window.
+struct comp_weave_pf_scores
+{
+	struct comp_weave_pf_score by[COMP_WEAVE_PF_PREDICTORS];
+	uint64_t frames;    //!< reported frames that every predictor had stated
+	uint64_t held_back; //!< weaves where the queue replay was held back (@ref comp_weave_pf_queue_held_back)
 };
 
 //! What @ref comp_weave_pf_report did with one report.
@@ -136,7 +211,10 @@ struct comp_weave_pf
 		uint64_t fence_value;
 		uint64_t weave_start_ns;
 		uint64_t stated_ns; //!< the scan-out published for this weave (absolute), 0 = none
+		struct comp_weave_pf_statement all; //!< what every predictor said, for the scores
+		bool joins_previous;                //!< same presented frame as the submit before it
 	} ring[COMP_WEAVE_PF_RING];
+	uint64_t last_fence_value; //!< the newest submit recorded
 
 	//! Last accepted residuals, arrival order, circular.
 	uint64_t recent_ns[COMP_WEAVE_PF_MEDIAN];
@@ -170,12 +248,35 @@ struct comp_weave_pf
 	//! @}
 
 	/*!
+	 * @name The present queue (see the file comment)
+	 * @{
+	 */
+	struct
+	{
+		uint64_t fence_value; //!< the newest reported frame, 0 = none
+		uint64_t landed_ns;   //!< where it landed: the replay's anchor
+		uint64_t period_ns;
+		uint64_t odd_ns;                              //!< last spacing that fits no multiple of the period
+		uint64_t r_ns[COMP_WEAVE_PF_FREE_DEADLINE_WINDOW]; //!< residuals...
+		bool r_free[COMP_WEAVE_PF_FREE_DEADLINE_WINDOW];   //!< ...and whether that frame waited for nobody
+		uint32_t r_count;
+		uint32_t r_next;
+		uint64_t deadline_ns; //!< D of an unqueued frame, 0 = none yet
+		uint32_t hits;        //!< last 32 scored frames, newest in bit 0: the replay was exact
+		uint32_t grid_hits;   //!< the same frames: the grid was exact
+	} queue;
+	struct comp_weave_pf_scores scores; //!< summary window
+	bool splits_frames;                 //!< the caller marks the first submit of a frame
+	bool frame_open;                    //!< a submit of the current frame was recorded
+	//! @}
+
+	/*!
 	 * @name Grid summary window, cleared by @ref comp_weave_pf_take_grid_stats
 	 * @{
 	 */
 	uint64_t gwin_landed[4]; //!< landed on the 1st / 2nd / 3rd / 4th-or-later vsync after weave start
 	uint64_t gwin_exact, gwin_late, gwin_early, gwin_unstated;
-	uint64_t gwin_published[3]; //!< by enum comp_weave_pf_source
+	uint64_t gwin_published[COMP_WEAVE_PF_SOURCES]; //!< by enum comp_weave_pf_source
 	int32_t gwin_err_us[COMP_WEAVE_PF_ERR_MAX];
 	uint32_t gwin_err_n;
 	//! @}
@@ -189,7 +290,7 @@ struct comp_weave_pf_grid_stats
 	uint64_t late;         //!< actual more than half a period after the stated one
 	uint64_t early;        //!< actual more than half a period before the stated one
 	uint64_t unstated;     //!< reports for weaves that had nothing published
-	uint64_t published[3]; //!< weaves by the source of their horizon (enum comp_weave_pf_source)
+	uint64_t published[COMP_WEAVE_PF_SOURCES]; //!< weaves by the source of their horizon
 	double err_median_ms;  //!< stated minus actual, signed median (negative = stated too early)
 	double abs_err_p50_ms; //!< |stated - actual|, median
 	double abs_err_p95_ms; //!< |stated - actual|, 95th percentile
@@ -232,6 +333,9 @@ comp_weave_pf_record(struct comp_weave_pf *pf, uint64_t fence_value, uint64_t we
 	pf->ring[slot].fence_value = fence_value;
 	pf->ring[slot].weave_start_ns = weave_start_ns;
 	pf->ring[slot].stated_ns = 0;
+	memset(&pf->ring[slot].all, 0, sizeof(pf->ring[slot].all));
+	pf->ring[slot].joins_previous = false;
+	pf->last_fence_value = fence_value;
 }
 
 /*!
@@ -249,11 +353,56 @@ comp_weave_pf_record_stated(struct comp_weave_pf *pf, uint64_t fence_value, uint
 	pf->ring[(uint32_t)(fence_value % COMP_WEAVE_PF_RING)].stated_ns = stated_ns;
 }
 
+/*!
+ * Call once at the start of every submit. @p first_of_frame: the caller marked it
+ * as the first submit of a frame (XrWeaveSubmitInfoDXR::firstChunk).
+ *
+ * @return whether this submit belongs to the same presented frame as the last
+ *         recorded one; pass it to @ref comp_weave_pf_state_all and
+ *         @ref comp_weave_pf_record_weave. Always false for a caller that never
+ *         marks a first submit, and after a first submit that failed.
+ */
+static inline bool
+comp_weave_pf_begin_submit(struct comp_weave_pf *pf, bool first_of_frame)
+{
+	if (first_of_frame) {
+		pf->splits_frames = true;
+		pf->frame_open = false;
+	}
+	return pf->frame_open;
+}
+
+/*!
+ * @ref comp_weave_pf_record_stated, plus what every predictor said for this
+ * weave (NULL = not scored) and whether the submit belongs to the same presented
+ * frame as the one before it (a caller that splits a frame over several submits).
+ */
+static inline void
+comp_weave_pf_record_weave(struct comp_weave_pf *pf,
+                           uint64_t fence_value,
+                           uint64_t weave_start_ns,
+                           uint64_t stated_ns,
+                           const struct comp_weave_pf_statement *all,
+                           bool joins_previous)
+{
+	comp_weave_pf_record_stated(pf, fence_value, weave_start_ns, stated_ns);
+	if (pf == NULL || fence_value == 0 || weave_start_ns == 0) {
+		return;
+	}
+	const uint32_t slot = (uint32_t)(fence_value % COMP_WEAVE_PF_RING);
+	if (all != NULL) {
+		pf->ring[slot].all = *all;
+		pf->scores.held_back += all->queue_raw_ns != 0 && !all->queue_used ? 1 : 0;
+	}
+	pf->ring[slot].joins_previous = joins_previous;
+	pf->frame_open = pf->splits_frames;
+}
+
 //! Count one weave by where its horizon came from (summary only).
 static inline void
 comp_weave_pf_note_publish(struct comp_weave_pf *pf, enum comp_weave_pf_source source)
 {
-	if (pf != NULL && (unsigned)source < 3) {
+	if (pf != NULL && (unsigned)source < COMP_WEAVE_PF_SOURCES) {
 		pf->gwin_published[source]++;
 	}
 }
@@ -436,6 +585,167 @@ comp_weave_pf_grid_report(struct comp_weave_pf *pf, uint64_t started_ns, uint64_
 	}
 }
 
+/*!
+ * The deadline of a frame nothing is queued before (see the file comment).
+ * @ref comp_weave_pf_learn_deadline with one difference: only a residual with
+ * @p waited_for_nobody set gives the lower limit r - P. The others may hold any
+ * amount of queue wait, so their interval is (0, r].
+ */
+static inline uint64_t
+comp_weave_pf_learn_free_deadline(const uint64_t *residuals_ns,
+                                  const bool *waited_for_nobody,
+                                  uint32_t n,
+                                  uint64_t period_ns)
+{
+	if (residuals_ns == NULL || waited_for_nobody == NULL || n == 0 || period_ns == 0) {
+		return 0;
+	}
+	uint64_t best_cover = 0;
+	uint64_t best_lo = 0, best_hi = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const uint64_t d = residuals_ns[i];
+		// Counted without branches: this runs for every report, under the weave lock.
+		uint64_t cover = 0;
+		for (uint32_t j = 0; j < n; j++) {
+			const uint64_t r = residuals_ns[j];
+			// d > r - P, without going below 0.
+			cover += (uint64_t)(d <= r) & ((uint64_t)!waited_for_nobody[j] | (uint64_t)(d + period_ns > r));
+		}
+		if (cover < best_cover) {
+			continue;
+		}
+		uint64_t lo = 0;
+		for (uint32_t j = 0; j < n; j++) {
+			const uint64_t r = residuals_ns[j];
+			if (waited_for_nobody[j] && d <= r && d + period_ns > r && r > period_ns + lo) {
+				lo = r - period_ns;
+			}
+		}
+		if (cover > best_cover || (cover == best_cover && d - lo > best_hi - best_lo)) {
+			best_cover = cover;
+			best_lo = lo;
+			best_hi = d;
+		}
+	}
+	return best_lo + (best_hi - best_lo + 1) / 2;
+}
+
+/*!
+ * The period the queue is replayed with, from the spacing @p d of two reported
+ * presents. The estimate of @ref comp_weave_pf_estimate_period is right in
+ * steady state and needs half a window to follow a change, and a page at half
+ * rate reads as a panel at half rate. One spacing of a fraction of the period
+ * disproves it (presents are never closer than one refresh), and two equal
+ * spacings that are no multiple of it are another refresh rate.
+ */
+static inline void
+comp_weave_pf_queue_period(struct comp_weave_pf *pf, uint64_t d)
+{
+	const uint64_t p = pf->queue.period_ns;
+	const uint64_t est = pf->grid.period_ns;
+	if (p == 0) {
+		pf->queue.period_ns = est;
+		return;
+	}
+	if (d < COMP_VBLANK_GRID_MIN_PERIOD_NS) {
+		return; // not a refresh
+	}
+	// Nearest p * k or p / k.
+	const uint64_t whole = d >= p ? ((d + p / 2) / p) * p : p / ((p + d / 2) / d);
+	const uint64_t off = d > whole ? d - whole : whole - d;
+	const uint64_t unit = d < p ? d : p;
+	if (off * 8 <= unit) {
+		pf->queue.odd_ns = 0;
+		if (whole < p) {
+			pf->queue.period_ns = d;
+			return;
+		}
+	} else {
+		const uint64_t o = pf->queue.odd_ns;
+		const uint64_t diff = d > o ? d - o : o - d;
+		pf->queue.odd_ns = d;
+		if (diff * 16 <= d && d <= COMP_VBLANK_GRID_MAX_PERIOD_NS) {
+			pf->queue.period_ns = d;
+			// Waits measured in the old period say nothing about the new one.
+			pf->queue.r_count = 0;
+			pf->queue.r_next = 0;
+		}
+		return;
+	}
+	// Steady: the median of the window is the better number. It may also be a
+	// slower rate, but only once no spacing in the window contradicts it.
+	uint64_t shortest = est;
+	for (uint32_t i = 0; i < pf->delta_count; i++) {
+		shortest = pf->deltas_ns[i] < shortest ? pf->deltas_ns[i] : shortest;
+	}
+	if (shortest * 8 >= est * 7 && est * 8 >= p * 7) {
+		pf->queue.period_ns = est;
+	}
+}
+
+//! The queue half of one accepted report. Call after @ref comp_weave_pf_grid_report.
+static inline void
+comp_weave_pf_queue_report(struct comp_weave_pf *pf, uint64_t fence_value, uint64_t started_ns, uint64_t present_ns)
+{
+	const uint64_t before = pf->queue.fence_value;
+	const bool newest = fence_value > before && present_ns > pf->queue.landed_ns;
+	bool waited_for_nobody = false;
+	if (before != 0 && newest) {
+		const uint64_t spacing = present_ns - pf->queue.landed_ns;
+		// Frames since the last report, this one included: each may have
+		// taken a vsync, so only a longer spacing has an empty one in it.
+		uint64_t frames = 0;
+		for (uint64_t f = before + 1; f <= fence_value; f++) {
+			frames += pf->ring[(uint32_t)(f % COMP_WEAVE_PF_RING)].joins_previous ? 0 : 1;
+		}
+		comp_weave_pf_queue_period(pf, spacing);
+		const uint64_t p = pf->queue.period_ns;
+		waited_for_nobody = p != 0 && spacing > frames * p + p / 2;
+	}
+	if (newest) {
+		pf->queue.fence_value = fence_value;
+		pf->queue.landed_ns = present_ns;
+	}
+	pf->queue.r_ns[pf->queue.r_next] = present_ns - started_ns;
+	pf->queue.r_free[pf->queue.r_next] = waited_for_nobody;
+	pf->queue.r_next = (pf->queue.r_next + 1) % COMP_WEAVE_PF_FREE_DEADLINE_WINDOW;
+	if (pf->queue.r_count < COMP_WEAVE_PF_FREE_DEADLINE_WINDOW) {
+		pf->queue.r_count++;
+	}
+	pf->queue.deadline_ns =
+	    comp_weave_pf_learn_free_deadline(pf->queue.r_ns, pf->queue.r_free, pf->queue.r_count, pf->queue.period_ns);
+}
+
+//! Grade what every predictor said for one frame. Only frames they all stated
+//! are counted, so the shares compare.
+static inline void
+comp_weave_pf_score_report(struct comp_weave_pf *pf, const struct comp_weave_pf_statement *all, uint64_t present_ns)
+{
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_PREDICTORS; i++) {
+		if (all->scanout_ns[i] == 0) {
+			return;
+		}
+	}
+	const int64_t half = (int64_t)((pf->queue.period_ns != 0 ? pf->queue.period_ns : 16666667ULL) / 2);
+	if (all->queue_raw_ns != 0) {
+		const int64_t q = (int64_t)all->queue_raw_ns - (int64_t)present_ns;
+		const int64_t g = (int64_t)all->scanout_ns[COMP_WEAVE_PF_GRID] - (int64_t)present_ns;
+		pf->queue.hits = (pf->queue.hits << 1) | (q >= -half && q <= half ? 1u : 0u);
+		pf->queue.grid_hits = (pf->queue.grid_hits << 1) | (g >= -half && g <= half ? 1u : 0u);
+	}
+	pf->scores.frames++;
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_PREDICTORS; i++) {
+		const int64_t err = (int64_t)all->scanout_ns[i] - (int64_t)present_ns;
+		if (err < -half) {
+			pf->scores.by[i].late++;
+		} else if (err > half) {
+			pf->scores.by[i].early++;
+		} else {
+			pf->scores.by[i].exact++;
+		}
+	}
+}
+
 static inline void
 comp_weave_pf_reject(struct comp_weave_pf *pf)
 {
@@ -461,6 +771,7 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 	}
 	const uint64_t started = pf->ring[slot].weave_start_ns;
 	const uint64_t stated = pf->ring[slot].stated_ns;
+	const struct comp_weave_pf_statement all = pf->ring[slot].all;
 	// One report per frame, whatever it says: a repeat is then "unknown".
 	pf->ring[slot].weave_start_ns = 0;
 	pf->ring[slot].stated_ns = 0;
@@ -485,6 +796,7 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 		pf->delta_count = 0;
 		pf->delta_next = 0;
 		pf->deadline_ns = 0;
+		memset(&pf->queue, 0, sizeof(pf->queue));
 	}
 	pf->recent_ns[pf->recent_next] = residual;
 	pf->recent_next = (pf->recent_next + 1) % COMP_WEAVE_PF_MEDIAN;
@@ -502,6 +814,8 @@ comp_weave_pf_report(struct comp_weave_pf *pf, uint64_t fence_value, int64_t act
 	}
 	pf->win_accepted++;
 	comp_weave_pf_grid_report(pf, started, (uint64_t)actual_present_ns, stated);
+	comp_weave_pf_queue_report(pf, fence_value, started, (uint64_t)actual_present_ns);
+	comp_weave_pf_score_report(pf, &all, (uint64_t)actual_present_ns);
 	return COMP_WEAVE_PF_ACCEPTED;
 }
 
@@ -574,6 +888,108 @@ comp_weave_pf_predict_grid(const struct comp_weave_pf *pf, uint64_t weave_start_
 		return 0;
 	}
 	return target - weave_start_ns;
+}
+
+/*!
+ * The predicted weave->scanout interval for a weave starting at @p weave_start_ns,
+ * counting the frames queued before it (see the file comment). Call before the
+ * weave is recorded. @p joins_previous: this submit belongs to the same presented
+ * frame as the last recorded one. 0 = unknown (the same conditions as
+ * @ref comp_weave_pf_predict, no period yet, the newest reported landing too old,
+ * or more submits than the ring holds since it): the caller then falls back to
+ * @ref comp_weave_pf_predict_grid.
+ */
+static inline uint64_t
+comp_weave_pf_predict_queue(const struct comp_weave_pf *pf,
+                            uint64_t weave_start_ns,
+                            uint64_t now_ns,
+                            bool joins_previous)
+{
+	if (comp_weave_pf_predict(pf, now_ns) == 0 || pf->queue.fence_value == 0 || pf->queue.deadline_ns == 0) {
+		return 0;
+	}
+	const uint64_t anchor = pf->queue.landed_ns;
+	if (now_ns > anchor && now_ns - anchor >= COMP_VBLANK_GRID_STALE_NS) {
+		return 0;
+	}
+	if (pf->last_fence_value - pf->queue.fence_value >= COMP_WEAVE_PF_RING) {
+		return 0;
+	}
+	uint64_t vsync = 0; // whole periods after the anchor
+	for (uint64_t f = pf->queue.fence_value + 1; f <= pf->last_fence_value + 1; f++) {
+		const uint32_t slot = (uint32_t)(f % COMP_WEAVE_PF_RING);
+		const bool is_this = f == pf->last_fence_value + 1;
+		const uint64_t start = is_this ? weave_start_ns : pf->ring[slot].weave_start_ns;
+		const bool joins = is_this ? joins_previous : pf->ring[slot].joins_previous;
+		const uint64_t own =
+		    comp_vblank_grid_steps_to(anchor, pf->queue.period_ns, start + pf->queue.deadline_ns, 0);
+		const uint64_t turn = joins ? vsync : vsync + 1;
+		vsync = own > turn ? own : turn;
+	}
+	// Never before weave_start_ns + D: vsync is at least this weave's own.
+	return anchor + vsync * pf->queue.period_ns - weave_start_ns;
+}
+
+/*!
+ * Is the queue replay doing worse than the grid right now? A queue that changes
+ * depth faster than the reports return is always replayed one step behind, which
+ * is worse than not following it at all. Judged on the last 32 scored frames.
+ */
+static inline bool
+comp_weave_pf_queue_held_back(const struct comp_weave_pf *pf)
+{
+	uint32_t queue = 0, grid = 0;
+	for (uint32_t i = 0; i < 32; i++) {
+		queue += (pf->queue.hits >> i) & 1u;
+		grid += (pf->queue.grid_hits >> i) & 1u;
+	}
+	return grid > queue + COMP_WEAVE_PF_HOLD_MARGIN;
+}
+
+/*!
+ * What each predictor, with its fallback, states for a weave starting at
+ * @p weave_start_ns. A horizon above @p max_horizon_ns is not stated. Call
+ * before the weave is recorded and pass the result to
+ * @ref comp_weave_pf_record_weave.
+ */
+static inline struct comp_weave_pf_statement
+comp_weave_pf_state_all(const struct comp_weave_pf *pf,
+                        uint64_t weave_start_ns,
+                        uint64_t now_ns,
+                        bool joins_previous,
+                        uint64_t max_horizon_ns)
+{
+	const uint64_t queue = comp_weave_pf_predict_queue(pf, weave_start_ns, now_ns, joins_previous);
+	const bool use_queue = queue != 0 && queue <= max_horizon_ns && !comp_weave_pf_queue_held_back(pf);
+	const uint64_t h[COMP_WEAVE_PF_PREDICTORS] = {
+	    comp_weave_pf_predict(pf, now_ns),
+	    comp_weave_pf_predict_grid(pf, weave_start_ns, now_ns),
+	    use_queue ? queue : 0,
+	};
+	struct comp_weave_pf_statement st;
+	st.queue_raw_ns = queue != 0 ? weave_start_ns + queue : 0;
+	st.queue_used = use_queue;
+	uint64_t fallback = 0;
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_PREDICTORS; i++) {
+		if (h[i] != 0 && h[i] <= max_horizon_ns) {
+			fallback = weave_start_ns + h[i];
+		}
+		st.scanout_ns[i] = fallback;
+	}
+	return st;
+}
+
+//! Take and clear every predictor's score.
+static inline struct comp_weave_pf_scores
+comp_weave_pf_take_scores(struct comp_weave_pf *pf)
+{
+	struct comp_weave_pf_scores out;
+	memset(&out, 0, sizeof(out));
+	if (pf != NULL) {
+		out = pf->scores;
+		memset(&pf->scores, 0, sizeof(pf->scores));
+	}
+	return out;
 }
 
 static inline void

@@ -997,6 +997,10 @@ struct fake_handle
 	int64_t t0_ns;
 	int64_t period_ns;
 	uint64_t seq;
+	//! #3043: the remap set_remap gave (CPU here, the shape a GPU backend has).
+	struct u_stereo_rectify_lut remap[2];
+	uint64_t remap_gen;
+	uint8_t *remapped;
 };
 
 static uint32_t
@@ -1071,6 +1075,14 @@ void
 u_stereo_uvc_fake_set_fault(uint32_t fault)
 {
 	fake_fault_override = fault;
+}
+
+static xrt_atomic_s32_t fake_remapped;
+
+uint32_t
+u_stereo_uvc_fake_remapped_frames(void)
+{
+	return (uint32_t)fake_remapped; // volatile: a plain read is current enough for a test
 }
 
 static uint32_t
@@ -1189,10 +1201,20 @@ fake_read(void *handle, int64_t timeout_ns, struct u_stereo_uvc_raw_frame *out)
 	out->pixel = f->p.pixel;
 	out->width = f->mode.width;
 	out->height = f->mode.height;
-	out->planes[0] = f->buf + f->offset[0];
+	const uint8_t *base = f->buf;
+	if (f->remap_gen != 0) {
+		u_stereo_rectify_lut_apply(&f->remap[0], 1, f->buf + f->offset[0], f->pitch[0],
+		                           f->remapped + f->offset[0], f->pitch[0]);
+		u_stereo_rectify_lut_apply(&f->remap[1], 2, f->buf + f->offset[1], f->pitch[1],
+		                           f->remapped + f->offset[1], f->pitch[1]);
+		base = f->remapped;
+		out->remap_generation = f->remap_gen;
+		xrt_atomic_s32_inc_return(&fake_remapped);
+	}
+	out->planes[0] = base + f->offset[0];
 	out->pitches[0] = f->pitch[0];
 	if (f->p.pixel == U_STEREO_UVC_PIXEL_NV12) {
-		out->planes[1] = f->buf + f->offset[1];
+		out->planes[1] = base + f->offset[1];
 		out->pitches[1] = f->pitch[1];
 	}
 	out->time_ns = os_monotonic_get_ns();
@@ -1205,9 +1227,45 @@ fake_close(void *handle)
 {
 	struct fake_handle *f = (struct fake_handle *)handle;
 	if (f != NULL) {
+		u_stereo_rectify_lut_fini(&f->remap[0]);
+		u_stereo_rectify_lut_fini(&f->remap[1]);
+		free(f->remapped);
 		free(f->buf);
 		free(f);
 	}
+}
+
+static bool
+fake_set_remap(void *handle, const struct u_stereo_uvc_remap *r)
+{
+	struct fake_handle *f = (struct fake_handle *)handle;
+	f->remap_gen = 0;
+	if (r == NULL) {
+		return true;
+	}
+	if (f->p.pixel != U_STEREO_UVC_PIXEL_NV12 || r->width != f->mode.width || r->height != f->mode.height) {
+		return false;
+	}
+	const size_t size = (size_t)f->mode.width * f->mode.height * 3 / 2;
+	if (f->remapped == NULL && (f->remapped = (uint8_t *)malloc(size)) == NULL) {
+		return false;
+	}
+	for (uint32_t p = 0; p < 2; p++) {
+		const uint32_t w = r->width >> p, h = r->height >> p;
+		const size_t n = (size_t)w * h;
+		struct u_stereo_rectify_tap *t =
+		    (struct u_stereo_rectify_tap *)realloc(f->remap[p].taps, n * sizeof(*t));
+		if (t == NULL) {
+			return false;
+		}
+		memcpy(t, r->taps[p], n * sizeof(*t));
+		f->remap[p].taps = t;
+		f->remap[p].width = w;
+		f->remap[p].height = h;
+		f->remap[p].sub = p + 1;
+	}
+	f->remap_gen = r->generation;
+	return true;
 }
 
 void
@@ -1221,6 +1279,7 @@ u_stereo_uvc_fake_backend_init(struct u_stereo_uvc_backend *out, const struct u_
 	out->open = fake_open;
 	out->read = fake_read;
 	out->close = fake_close;
+	out->set_remap = fake_set_remap;
 }
 
 
@@ -1258,6 +1317,7 @@ struct u_stereo_uvc_stream
 	struct u_stereo_camera_planes layout;
 	uint64_t seq;
 	bool size_warned;
+	uint64_t remap_gen; //!< of the frame the last OK wait_frame returned
 };
 
 static bool
@@ -1627,6 +1687,7 @@ u_stereo_uvc_wait_frame(struct u_stereo_uvc_stream *s, int64_t timeout_ns, struc
 	if (!u_stereo_uvc_split(&raw, c->entry.swap_eyes, c->eye_w, c->eye_h, s->buf, &s->layout)) {
 		return XRT_PLUGIN_STEREO_CAMERA_WAIT_TIMEOUT; // an unsplittable frame is dropped, not fatal
 	}
+	s->remap_gen = raw.remap_generation;
 	memset(out, 0, sizeof(*out));
 	out->sequence = ++s->seq;
 	out->time_ns = raw.time_ns > 0 ? raw.time_ns : os_monotonic_get_ns();
@@ -1645,6 +1706,39 @@ void
 u_stereo_uvc_release_frame(struct u_stereo_uvc_stream *s)
 {
 	(void)s; // the split buffer is reused by the next wait_frame
+}
+
+bool
+u_stereo_uvc_set_remap(struct u_stereo_uvc_stream *s, const struct u_stereo_rectify_lut *lut, uint64_t generation)
+{
+	struct u_stereo_uvc *uvc = s->uvc;
+	const struct uvc_cam *c = &uvc->cams[s->index];
+	if (uvc->backend.set_remap == NULL) {
+		return false;
+	}
+	if (lut == NULL) {
+		return uvc->backend.set_remap(s->handle, NULL);
+	}
+	// The backend's frame must be the source's frame as is: no eye swap, no
+	// resample in u_stereo_uvc_split (the backend refuses another size).
+	const struct u_stereo_rectify_lut *y = &lut[0], *uv = &lut[1];
+	if (c->entry.swap_eyes || y->taps == NULL || uv->taps == NULL || y->width != 2 * c->eye_w ||
+	    y->height != c->eye_h || uv->width != c->eye_w || uv->height != c->eye_h / 2) {
+		return false;
+	}
+	struct u_stereo_uvc_remap r = {
+	    .generation = generation,
+	    .width = y->width,
+	    .height = y->height,
+	    .taps = {y->taps, uv->taps},
+	};
+	return uvc->backend.set_remap(s->handle, &r);
+}
+
+uint64_t
+u_stereo_uvc_frame_remap_generation(const struct u_stereo_uvc_stream *s)
+{
+	return s->remap_gen;
 }
 
 void

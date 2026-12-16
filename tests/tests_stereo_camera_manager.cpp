@@ -42,6 +42,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -4858,4 +4859,98 @@ TEST_CASE("spec v9: the GPU-delivery-off summary counts the streams already dest
 	CHECK(t.given_back == t.taken);
 	scm_destroy(f);
 	CHECK(scm_gpu_buffer_refs() == 0);
+}
+
+TEST_CASE("manager + UVC fake: the source's remap stands in for the CPU remap, never for RAW",
+          "[stereo_camera_manager][gpu_remap]")
+{
+	// #3043: once the refinement replaces the pass-through with real maps, a
+	// UVC source that can remap (the fake does it on the CPU, as the Media
+	// Foundation backend does on the GPU) gets them and its frames are used as
+	// the rectified image. A RAW stream needs the source's own frames: the
+	// remap stops while one is started and resumes after.
+	if (u_stereo_rectify_have_neon() && std::getenv("DXR_STEREO_RECTIFY_GRID") == nullptr) {
+		SKIP("this build's maps are grids (no per-pixel taps): the CPU rectifies");
+	}
+	u_stereo_uvc_config cfg = fake_config();
+	scm_fixture *f = scm_create(&cfg);
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                        XRT_STEREO_CAMERA_FORMAT_NV12,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t rect_id = 0;
+	REQUIRE(scm_stream_create(f, &req, &rect_id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, rect_id) == XRT_SUCCESS);
+
+	// The newest frame of stream @p id within @p ms; its luma dy (right - left).
+	// The fixture maps one stream at a time: this one first.
+	auto newest_dy = [&](uint64_t id, int ms, double *out_dy) {
+		xrt_stereo_camera_stream_layout l;
+		REQUIRE(scm_stream_map(f, id, &l) == XRT_SUCCESS);
+		const int64_t t_end = os_monotonic_get_ns() + (int64_t)ms * 1000 * 1000;
+		bool any = false;
+		while (os_monotonic_get_ns() < t_end) {
+			bool ready = false;
+			xrt_stereo_camera_frame_info fi;
+			const uint8_t *slot = nullptr;
+			REQUIRE(scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS);
+			if (!ready) {
+				os_nanosleep(5 * 1000 * 1000);
+				continue;
+			}
+			size_t blocks = 0;
+			*out_dy = row_offset(slot + fi.plane_offset[0], fi.row_pitch[0], 640, 480, &blocks);
+			any = blocks > 20;
+		}
+		return any;
+	};
+
+	// 1. The correction lands and the source takes the remap over.
+	const uint32_t base = u_stereo_uvc_fake_remapped_frames();
+	xrt_stereo_camera_stream_stats st;
+	std::memset(&st, 0, sizeof(st));
+	wait_until(
+	    [&] {
+		    return scm_stats(f, rect_id, &st) == XRT_SUCCESS &&
+		           st.refine_state == XRT_STEREO_CAMERA_REFINE_APPLIED &&
+		           u_stereo_uvc_fake_remapped_frames() >= base + 10;
+	    },
+	    10000);
+	const uint32_t remapped = u_stereo_uvc_fake_remapped_frames() - base;
+	double dy = 99.0;
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	std::printf("[manager uvc remap] refine state %u, %u frame(s) remapped by the source, delivered dy %+.3f px\n",
+	            st.refine_state, remapped, dy);
+	CHECK(st.refine_state == XRT_STEREO_CAMERA_REFINE_APPLIED);
+	CHECK(remapped >= 10);
+	CHECK(std::fabs(dy) <= 0.3);
+
+	// 2. A RAW stream: the source delivers its own frames again; both streams right.
+	xrt_stereo_camera_stream_request raw_req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW,
+	                                            XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                            XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t raw_id = 0;
+	REQUIRE(scm_stream_create(f, &raw_req, &raw_id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, raw_id) == XRT_SUCCESS);
+	double raw_dy = 0.0;
+	REQUIRE(newest_dy(raw_id, 300, &raw_dy));
+	const uint32_t c1 = u_stereo_uvc_fake_remapped_frames();
+	REQUIRE(newest_dy(raw_id, 300, &raw_dy));
+	CHECK(u_stereo_uvc_fake_remapped_frames() == c1);
+	CHECK(raw_dy == Catch::Approx(2.4).margin(0.35)); // the device's own misalignment
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	CHECK(std::fabs(dy) <= 0.3); // the CPU rectifies meanwhile
+
+	// 3. RAW gone: the source remaps again.
+	REQUIRE(scm_stream_destroy(f, raw_id) == XRT_SUCCESS);
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	const uint32_t c2 = u_stereo_uvc_fake_remapped_frames();
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	CHECK(u_stereo_uvc_fake_remapped_frames() > c2);
+	CHECK(std::fabs(dy) <= 0.3);
+
+	CHECK(scm_stream_destroy(f, rect_id) == XRT_SUCCESS);
+	scm_destroy(f);
 }

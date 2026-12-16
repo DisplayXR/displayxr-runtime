@@ -71,8 +71,10 @@
  * original. The seam is `struct scam_rectifier`: the geometry and the float
  * maps are backend-neutral; `apply` is the backend. CPU today (fixed-point
  * bilinear LUT: ~0.9 ms GRAY8 / ~1.4 ms NV12 per 1280x480 frame on an M1 Pro,
- * -O2). A GPU backend uploads u_stereo_rectify_build_map() as an RG32F texture
- * and remaps straight into the GPU transports' slots below. Rectified
+ * -O2). A UVC source whose backend can remap (#3043: Media Foundation, on its
+ * GPU before the readback) is handed the tap LUTs instead while every started
+ * stream is RECTIFIED (uvc_remap_service_locked); its frames then pass through
+ * `apply`'s pass-through, bit-identical to the CPU remap. Rectified
  * calibration (common f / principal point, rightFromLeft = pure +x baseline)
  * comes from the same geometry, so frames and numbers cannot disagree.
  *
@@ -198,6 +200,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_refine, "DXR_STEREO_CAMERA_REFINE", tru
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_gate, "DXR_STEREO_CAMERA_RECTIFY_GATE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECTIFY_DIRECT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
+//! #3043: let a UVC source's backend remap on the GPU (0 = kill switch: the CPU rectifies).
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_gpu_remap, "DXR_STEREO_CAMERA_GPU_REMAP", true)
 /*
  * Refinement samples of a frame nobody takes RECTIFIED (a RAW-only camera, or
  * a frame the rectify gate skipped) — default on, 0 = kill switch (Android:
@@ -633,9 +637,12 @@ struct scam_rectifier
 	 */
 	bool passthrough;
 	double pass_f, pass_cx, pass_cy;
+	//! #3043: identifies lut[] (process-wide, changes whenever the maps do).
+	uint64_t maps_gen;
 	// stats
 	uint64_t ns_sum;
 	uint64_t count;
+	uint64_t gpu_count; //!< frames the source remapped with these maps (#3043)
 
 	/*
 	 * Online vertical-alignment refinement. Everything below is guarded by the
@@ -821,8 +828,14 @@ struct scam_camera
 		uint64_t copies;  //!< per-stream copies (convert, with any downscale) of a RECTIFIED frame
 		uint64_t copy_ns; //!< time spent in those copies
 		uint64_t frames;  //!< source frames that reached the fan-out
+		uint64_t stale;   //!< #3043: source-remapped frames dropped (other maps, or a RAW stream)
 	} rstat, rstat_last;
-	uint64_t rect_count_last, rect_ns_last;
+	/*
+	 * #3043, camera thread: the maps generation the UVC source remaps with
+	 * (0 = none), one it refused (not retried), and the current frame's.
+	 */
+	uint64_t remap_pushed, remap_refused, frame_remap_gen;
+	uint64_t rect_count_last, rect_ns_last, gpu_count_last;
 	uint64_t raw_jobs_last, raw_remap_ns_last, measure_ns_last;
 	uint32_t measure_count_last;
 	int64_t rect_stats_log_ns;
@@ -2638,6 +2651,14 @@ rectify_apply_passthrough(struct scam_rectifier *r,
 	return true;
 }
 
+//! #3043: a new rectifier maps generation, unique in the process.
+static uint64_t
+next_maps_gen(void)
+{
+	static xrt_atomic_s32_t g;
+	return (uint64_t)(uint32_t)xrt_atomic_s32_inc_return(&g);
+}
+
 /*!
  * Is @p c an exactly parallel, undistorted pair with one pinhole for both
  * eyes at the frame size — i.e. are the frames already rectified, so that
@@ -2773,6 +2794,7 @@ rectifier_create(const struct scam_camera *cam)
 		return NULL;
 	}
 	r->apply = rectify_apply_cpu;
+	r->maps_gen = next_maps_gen();
 	if (cam->calib_nominal && calibration_is_parallel_pinhole(c, in.width, in.height)) {
 		// Amendment 4: an uncalibrated pair modelled as an ideal parallel rig.
 		// Bouguet of that is the identity up to the alpha = 0 border zoom, so
@@ -2992,6 +3014,7 @@ rectifier_swap_pending_locked(struct scam_camera *cam)
 	r->geo = r->pending_geo;
 	r->lut[0] = r->pending_lut[0];
 	r->lut[1] = r->pending_lut[1];
+	r->maps_gen = next_maps_gen();
 	r->pending_ready = false;
 	// A folded-in correction needs real maps: a nominal pass-through ends here.
 	r->passthrough = false;
@@ -3114,21 +3137,68 @@ camera_refines_raw_locked(struct ipc_server_stereo_camera *m, const struct scam_
 	return false;
 }
 
-//! Does any started stream on @p cam want the service's rectified image?
+//! Does any started stream on @p cam want @p output?
 static bool
-camera_wants_rectified_locked(struct ipc_server_stereo_camera *m, const struct scam_camera *cam)
+camera_wants_output_locked(struct ipc_server_stereo_camera *m, const struct scam_camera *cam, uint32_t output)
 {
-	if (cam->rect == NULL) {
-		return false;
-	}
 	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
 		const struct scam_stream *s = &m->streams[i];
-		if (s->used && s->started && s->camera == cam->index &&
-		    s->output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED) {
+		if (s->used && s->started && s->camera == cam->index && s->output == output) {
 			return true;
 		}
 	}
 	return false;
+}
+
+//! Does any started stream on @p cam want the service's rectified image?
+static bool
+camera_wants_rectified_locked(struct ipc_server_stereo_camera *m, const struct scam_camera *cam)
+{
+	return cam->rect != NULL && camera_wants_output_locked(m, cam, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+}
+
+//! Does any started stream on @p cam want the source's own image?
+static bool
+camera_wants_raw_locked(struct ipc_server_stereo_camera *m, const struct scam_camera *cam)
+{
+	return camera_wants_output_locked(m, cam, XRT_STEREO_CAMERA_OUTPUT_RAW);
+}
+
+/*!
+ * #3043, camera thread, lock held, between two waits: have a UVC source's
+ * backend remap with the rectifier's maps (on the GPU, before its readback)
+ * while every started stream wants RECTIFIED, and stop it otherwise. A frame
+ * it remapped then stands in for the CPU remap (cpu_frame_locked). Maps the
+ * worker parked are swapped in here first, so they go to the source at once.
+ */
+static void
+uvc_remap_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, void *src)
+{
+	if (cam->source != XRT_STEREO_CAMERA_SOURCE_UVC || !debug_get_bool_option_stereo_camera_gpu_remap()) {
+		return;
+	}
+	bool want = camera_wants_rectified_locked(m, cam) && !camera_wants_raw_locked(m, cam);
+	if (want) {
+		rectifier_swap_pending_locked(cam);
+		want = !cam->rect->passthrough;
+	}
+	const struct scam_rectifier *r = cam->rect;
+	const uint64_t gen = want ? r->maps_gen : 0;
+	if (gen == cam->remap_pushed || (gen != 0 && gen == cam->remap_refused)) {
+		return;
+	}
+	// Only this thread changes the maps, so they stay put with the lock released.
+	os_mutex_unlock(&m->lock);
+	const bool ok = u_stereo_uvc_set_remap((struct u_stereo_uvc_stream *)src, gen != 0 ? r->lut : NULL, gen);
+	os_mutex_lock(&m->lock);
+	if (ok || gen == 0) {
+		cam->remap_pushed = gen;
+		return;
+	}
+	cam->remap_pushed = 0;
+	cam->remap_refused = gen;
+	U_LOG_I("stereo camera %llu: the source cannot remap these maps, the CPU rectifies",
+	        (unsigned long long)cam->camera_id);
 }
 
 
@@ -3215,6 +3285,7 @@ rectifier_resize_locked(struct ipc_server_stereo_camera *m, struct scam_camera *
 	r->geo = g;
 	r->lut[0] = lut[0];
 	r->lut[1] = lut[1];
+	r->maps_gen = next_maps_gen();
 	r->in = plain; // the worker folds its correction in on top of this
 	if (r->pending_ready) {
 		// Built by the worker for the old size: worthless now.
@@ -3708,6 +3779,7 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		cam->rstat_last = cam->rstat;
 		cam->rect_count_last = cam->rect != NULL ? cam->rect->count : 0;
 		cam->rect_ns_last = cam->rect != NULL ? cam->rect->ns_sum : 0;
+		cam->gpu_count_last = cam->rect != NULL ? cam->rect->gpu_count : 0;
 		cam->raw_jobs_last = cam->rect != NULL ? cam->rect->raw_jobs : 0;
 		cam->raw_remap_ns_last = cam->rect != NULL ? cam->rect->raw_remap_ns : 0;
 		cam->measure_count_last = cam->rect != NULL ? cam->rect->measure_count : 0;
@@ -3721,6 +3793,9 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const uint64_t rc = cam->rect != NULL ? cam->rect->count : 0;
 	const uint64_t rns = cam->rect != NULL ? cam->rect->ns_sum : 0;
 	const uint64_t d_rc = rc - cam->rect_count_last, d_rns = rns - cam->rect_ns_last;
+	const uint64_t gc = cam->rect != NULL ? cam->rect->gpu_count : 0;
+	const uint64_t d_gc = gc >= cam->gpu_count_last ? gc - cam->gpu_count_last : 0;
+	const uint64_t d_stale = cam->rstat.stale - cam->rstat_last.stale;
 	const uint64_t d_frames = cam->rstat.frames - cam->rstat_last.frames;
 	const uint64_t d_gated = cam->rstat.gated - cam->rstat_last.gated;
 	const uint64_t d_direct = cam->rstat.direct - cam->rstat_last.direct;
@@ -3736,7 +3811,7 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const bool same = rj >= cam->raw_jobs_last && mc >= cam->measure_count_last;
 	const uint64_t d_rj = same ? rj - cam->raw_jobs_last : 0, d_rjn = same ? rjn - cam->raw_remap_ns_last : 0;
 	const uint64_t d_mc = same ? mc - cam->measure_count_last : 0, d_mn = same ? mn - cam->measure_ns_last : 0;
-	if (d_frames > 0 && (d_rc > 0 || d_gated > 0 || d_copies > 0 || d_mc > 0)) {
+	if (d_frames > 0 && (d_rc > 0 || d_gc > 0 || d_gated > 0 || d_copies > 0 || d_mc > 0)) {
 		// The remap path (lut/gridN, scalar/neon) per plane, so a device take
 		// can tell which kernel the ms figure belongs to.
 		const char *path_y = "none", *path_uv = "none";
@@ -3746,11 +3821,13 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 			    cam->rect->passthrough ? "passthrough" : u_stereo_rectify_lut_path(&cam->rect->lut[1]);
 		}
 		U_LOG_W(
-		    "stereo camera %llu: rectify %.2f ms x %.1f/s [%s, uv %s], gated %.1f/s, direct %.1f/s; "
+		    "stereo camera %llu: rectify %.2f ms x %.1f/s [%s, uv %s], source gpu remap %.1f/s (stale %.1f/s), "
+		    "gated %.1f/s, direct %.1f/s; "
 		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started; refinement worker: measure %.2f ms x %.1f/s, "
 		    "of which its own luma remap %.2f ms x %.1f/s",
 		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
-		    (double)d_rc / secs, path_y, path_uv, (double)d_gated / secs, (double)d_direct / secs,
+		    (double)d_rc / secs, path_y, path_uv, (double)d_gc / secs, (double)d_stale / secs,
+		    (double)d_gated / secs, (double)d_direct / secs,
 		    d_copies > 0 ? (double)d_copy_ns / (double)d_copies * 1e-6 : 0.0, (double)d_copies / secs,
 		    (double)d_frames / secs, cam->started_count, d_mc > 0 ? (double)d_mn / (double)d_mc * 1e-6 : 0.0,
 		    (double)d_mc / secs, d_rj > 0 ? (double)d_rjn / (double)d_rj * 1e-6 : 0.0, (double)d_rj / secs);
@@ -3759,6 +3836,7 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	cam->rstat_last = cam->rstat;
 	cam->rect_count_last = rc;
 	cam->rect_ns_last = rns;
+	cam->gpu_count_last = gc;
 	cam->raw_jobs_last = rj;
 	cam->raw_remap_ns_last = rjn;
 	cam->measure_count_last = mc;
@@ -6024,6 +6102,14 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 	// with the lock released).
 	struct xrt_plugin_stereo_camera_frame rf;
 	const struct xrt_plugin_stereo_camera_frame *rfp = NULL;
+	// #3043: the source already remapped this frame (uvc_remap_service_locked).
+	// It is no source image any more, so never RAW: with a RAW stream started
+	// since, it is dropped, as it is below when the maps moved on meanwhile.
+	const bool pre = cam->frame_remap_gen != 0;
+	if (pre && (cam->rect == NULL || camera_wants_raw_locked(m, cam))) {
+		cam->rstat.stale++;
+		return;
+	}
 	const bool any_rect = camera_wants_rectified_locked(m, cam);
 	struct u_stereo_camera_rectify_plan plan = {.rectify = any_rect, .due_count = 0, .direct = -1};
 	int32_t direct_stream = -1;
@@ -6036,7 +6122,7 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 	if (any_rect && !want_rect) {
 		cam->rstat.gated++;
 	}
-	const bool raw_refine = !want_rect && camera_refines_raw_locked(m, cam);
+	const bool raw_refine = !pre && !want_rect && camera_refines_raw_locked(m, cam);
 	int32_t direct_slot = -1;
 	// RAW streams only: the frame goes out FIRST. Nothing a RAW consumer
 	// gets depends on the rectifier, and the refinement's work on this
@@ -6053,12 +6139,19 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 		publish_locked(m, cam, f, NULL, res, now, -1, -1, arrived);
 		published = true;
 	}
-	if ((want_rect || raw_refine) &&
+	if ((want_rect || raw_refine || pre) &&
 	    rectifier_resize_locked(m, cam, f->width / 2, f->height)) { // v8: follows the source's mode
 		struct scam_rectifier *rect = cam->rect;
-		rectifier_swap_pending_locked(cam);
+		if (!pre) {
+			// A source-remapped frame keeps the maps it was made with: the next
+			// uvc_remap_service_locked swaps and pushes the parked ones.
+			rectifier_swap_pending_locked(cam);
+		} else if (cam->frame_remap_gen != rect->maps_gen) {
+			cam->rstat.stale++; // the resize above rebuilt them
+			return;
+		}
 		bool sample = rectifier_want_sample_locked(rect, now);
-		if (sample && !want_rect && rectifier_raw_job_ok_locked(rect, f)) {
+		if (sample && !want_rect && !pre && rectifier_raw_job_ok_locked(rect, f)) {
 			// Nobody takes this frame RECTIFIED: the sample is the worker's
 			// to rectify (luma only). This thread pays one luma copy, then
 			// goes back to the source instead of remapping the whole pair.
@@ -6072,14 +6165,15 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 			now = os_monotonic_get_ns();
 		} else if (want_rect || sample) {
 			struct scam_direct d;
-			if (!(want_rect && direct_stream >= 0 &&
-			      direct_reserve_locked(rect, f, &m->streams[direct_stream], &d))) {
+			if (pre || !(want_rect && direct_stream >= 0 &&
+			             direct_reserve_locked(rect, f, &m->streams[direct_stream], &d))) {
 				d.s = NULL;
 			}
 			direct_slot = d.s != NULL ? d.slot : -1;
 			os_mutex_unlock(&m->lock);
-			bool ok =
-			    d.s != NULL ? rectify_cpu_into(rect, f, d.dst, &d.lay, &rf) : rect->apply(rect, f, &rf);
+			bool ok = pre           ? rectify_apply_passthrough(rect, f, &rf)
+			          : d.s != NULL ? rectify_cpu_into(rect, f, d.dst, &d.lay, &rf)
+			                        : rect->apply(rect, f, &rf);
 			bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
 			os_mutex_lock(&m->lock);
 			if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
@@ -6091,6 +6185,7 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 				rect->job_pending = true;
 				os_cond_signal(&rect->worker_cond);
 			}
+			rect->gpu_count += pre ? 1u : 0u;
 			now = os_monotonic_get_ns();
 			rfp = (ok && want_rect) ? &rf : NULL;
 		}
@@ -6360,6 +6455,7 @@ camera_thread(void *ptr)
 			cam->src = src;
 			cam->last_frame_ns = 0;
 			cam->opened_ns = os_monotonic_get_ns();
+			cam->remap_pushed = cam->remap_refused = 0;
 			// Spec v9 §9c: every camera opens in CPU delivery.
 			cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
 			cam->gpu.broken = false;
@@ -6404,12 +6500,17 @@ camera_thread(void *ptr)
 		if (cam->src == NULL || m->shutting_down) {
 			continue;
 		}
+		uvc_remap_service_locked(m, cam, cam->src);
 
 		void *src = cam->src;
 		struct xrt_plugin_stereo_camera_frame f;
 		memset(&f, 0, sizeof(f));
 		os_mutex_unlock(&m->lock);
 		uint32_t w = src_wait_frame(m, cam, src, WAIT_TIMEOUT_NS, &f);
+		cam->frame_remap_gen =
+		    w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK && cam->source == XRT_STEREO_CAMERA_SOURCE_UVC
+		        ? u_stereo_uvc_frame_remap_generation((struct u_stereo_uvc_stream *)src)
+		        : 0;
 		// Spec v8 §5.6: the frame's capture state, before it is released.
 		struct xrt_stereo_camera_capture_result res;
 		memset(&res, 0, sizeof(res));

@@ -86,7 +86,19 @@ struct u_capture_intent
  * e.g. "displayxr_atlas_trigger.cube_texture_d3d12_win.projection".
  * A per-exe trigger always beats the global one; outputs are per-exe so
  * concurrent apps can't clobber each other's PNGs.
+ *
+ * Per-instance variants (#2351) — two copies of one program (or any two
+ * Python-hosted apps: both are "python") still race the per-exe pair and write
+ * the same PNG; append the process id to target one of them:
+ *   - "displayxr_atlas_trigger.<exe>.<pid>"            → POST_COMPOSE
+ *     output: "displayxr_atlas.<exe>.<pid>.png"
+ *   - "displayxr_atlas_trigger.<exe>.<pid>.projection" → PROJECTION_ONLY
+ *     output: "displayxr_atlas.<exe>.<pid>.projection.png"
+ * A per-instance trigger beats the per-exe one.
  */
+static inline bool
+u_capture_intent_poll_tag(struct u_capture_intent *intent, const char *tag);
+
 static inline void
 u_capture_intent_poll(struct u_capture_intent *intent,
                        struct mcp_capture_request *mcp_req)
@@ -120,6 +132,8 @@ u_capture_intent_poll(struct u_capture_intent *intent,
 	static char tg_proj_exe[MCP_CAPTURE_PATH_MAX] = {0};
 	static char out_post_exe[MCP_CAPTURE_PATH_MAX] = {0};
 	static char out_proj_exe[MCP_CAPTURE_PATH_MAX] = {0};
+	// Per-instance tag "<exe>.<pid>" (#2351) — empty under the same condition.
+	static char instance_tag[160] = {0};
 	if (tg_post[0] == '\0') {
 		// Process basename without a trailing ".exe" — matches the
 		// per-app log filename convention so the suffix is guessable
@@ -194,6 +208,19 @@ u_capture_intent_poll(struct u_capture_intent *intent,
 			         tmp_clean, exe);
 		}
 #endif
+		if (exe[0] != '\0') {
+#ifdef XRT_OS_WINDOWS
+			const long pid = (long)GetCurrentProcessId();
+#else
+			const long pid = (long)getpid();
+#endif
+			snprintf(instance_tag, sizeof(instance_tag), "%s.%ld", exe, pid);
+		}
+	}
+
+	// The per-instance trigger names exactly this process, so it goes first.
+	if (u_capture_intent_poll_tag(intent, instance_tag)) {
+		return;
 	}
 
 	// Per-exe triggers beat the global ones (they were aimed at THIS
@@ -321,7 +348,7 @@ u_capture_intent_poll_tag(struct u_capture_intent *intent, const char *tag)
 	if (tag == NULL || tag[0] == '\0' || strchr(tag, '/') != NULL || strchr(tag, '\\') != NULL) {
 		return false;
 	}
-	char t[128];
+	char t[160]; // holds a per-instance "<exe>.<pid>" tag untruncated
 	snprintf(t, sizeof(t), "%s", tag);
 	size_t tl = strlen(t);
 	if (tl > 4 && (strcmp(t + tl - 4, ".exe") == 0 || strcmp(t + tl - 4, ".EXE") == 0)) {
@@ -335,7 +362,7 @@ u_capture_intent_poll_tag(struct u_capture_intent *intent, const char *tag)
 #else
 	const char sep = '/';
 #endif
-	char tg[MCP_CAPTURE_PATH_MAX + 160];
+	char tg[MCP_CAPTURE_PATH_MAX + 224];
 	const char *suffix[2] = {".projection", ""};
 	const uint32_t mode[2] = {MCP_CAPTURE_MODE_PROJECTION_ONLY, MCP_CAPTURE_MODE_POST_COMPOSE};
 	// Projection-only first: the same priority the global pair has.

@@ -1232,7 +1232,9 @@ weave_present_feedback_enabled(void)
  * every weave (the v21 behaviour before the grid) instead of the vsync this
  * weave is predicted to hit. Read per weave (a property lookup, no I/O) so it
  * can be flipped live for an A/B in one sitting; logged on change. Only
- * matters while `debug.dxr.weave_present_feedback` is on.
+ * matters while `debug.dxr.weave_present_feedback` is on, and only for weaves
+ * the queue-aware target does not decide: set `debug.dxr.weave_pf_queue` to 0
+ * as well to publish the grid or the median for every weave.
  */
 static bool
 weave_pf_grid_enabled(void)
@@ -1252,6 +1254,52 @@ weave_pf_grid_enabled(void)
 	return !off;
 }
 
+/*!
+ * `debug.dxr.weave_pf_queue` (default 1): publish the vsync this weave is
+ * predicted to hit COUNTING THE FRAMES QUEUED BEFORE IT
+ * (comp_weave_pf_predict_queue), falling back to what `debug.dxr.weave_pf_grid`
+ * selects; 0 publishes only what that one selects. Read per weave like that one,
+ * logged on change. Every predictor is scored on every weave whatever this says,
+ * so it is not needed to compare them.
+ */
+static bool
+weave_pf_queue_enabled(void)
+{
+	static int last = -1; // only decides when to log, see weave_pf_grid_enabled
+	char value[PROP_VALUE_MAX] = {0};
+	const bool on = !(__system_property_get("debug.dxr.weave_pf_queue", value) > 0 && value[0] == '0');
+	const int now = on ? 1 : 0;
+	if (now != last) {
+		last = now;
+		U_LOG_W(
+		    "#206: weave present feedback horizon counts the frames queued before the weave: %s "
+		    "(debug.dxr.weave_pf_queue=%s)",
+		    on ? "YES" : "no", value[0] != '\0' ? value : "<unset>");
+	}
+	return on;
+}
+
+/*!
+ * `debug.dxr.weave_pf_trace` (default 0): 1 writes one INFO line per 32 weaves
+ * with each weave's start, what every predictor stated and where the frame
+ * landed (comp_weave_pf_trace.h; replay with scripts/weave_pf_replay.sh). Read
+ * per weave, logged on change.
+ */
+static bool
+weave_pf_trace_enabled(void)
+{
+	static int last = 0; // off is the default: say nothing until it is switched on
+	char value[PROP_VALUE_MAX] = {0};
+	const bool on = __system_property_get("debug.dxr.weave_pf_trace", value) > 0 && value[0] == '1';
+	const int now = on ? 1 : 0;
+	if (now != last) {
+		last = now;
+		U_LOG_W("#206: per-weave prediction trace %s (debug.dxr.weave_pf_trace=%s)", on ? "ON" : "off",
+		        value[0] != '\0' ? value : "<unset>");
+	}
+	return on;
+}
+
 //! Same bound, for the same reason, as the in-process route's publish site.
 #define WEAVE_PF_HORIZON_MAX_NS (200ULL * U_TIME_1MS_IN_NS)
 //! Period of the summary line.
@@ -1262,15 +1310,23 @@ weave_pf_grid_enabled(void)
  * with the weave mutex held, right before process_atlas. A session that never
  * reported touches nothing.
  *
- * The horizon is the vsync this weave is predicted to hit, minus its start
- * (comp_weave_pf_predict_grid), falling back to the median residual while the
- * grid is not established; `debug.dxr.weave_pf_grid=0` uses the median always.
+ * The horizon is the vsync this weave is predicted to hit, minus its start:
+ * the queue-aware target, else the grid's (comp_weave_pf_predict_grid), else the
+ * median residual while the grid is not established.
+ * `debug.dxr.weave_pf_queue=0` leaves the first out, `debug.dxr.weave_pf_grid=0`
+ * the second.
+ *
+ * @param      joins_previous this submit belongs to the same presented frame as the last one
+ * @param[out] out_all        what every predictor says for this weave, for the scores
  *
  * @return the scan-out time stated to the DP (absolute), 0 = nothing published;
- *         pass it to comp_weave_pf_record_stated so the report can check it.
+ *         pass it to comp_weave_pf_record_weave so the report can check it.
  */
 static uint64_t
-weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
+weave_pf_publish(struct multi_compositor *mc,
+                 uint64_t weave_start_ns,
+                 bool joins_previous,
+                 struct comp_weave_pf_statement *out_all)
 {
 	if (!mc->weave.pf_seen) {
 		return 0;
@@ -1279,7 +1335,14 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 	// 0 = unknown (no fresh report): the DP keeps its own heuristic.
 	uint64_t horizon_ns = 0;
 	const bool grid_on = weave_pf_grid_enabled();
-	if (grid_on) {
+	const bool queue_on = weave_pf_queue_enabled();
+	*out_all = comp_weave_pf_state_all(&mc->weave.pf, weave_start_ns, weave_start_ns, joins_previous,
+	                                   WEAVE_PF_HORIZON_MAX_NS);
+	if (queue_on && out_all->queue_used) {
+		horizon_ns = out_all->scanout_ns[COMP_WEAVE_PF_QUEUE] - weave_start_ns;
+		source = COMP_WEAVE_PF_SOURCE_QUEUE;
+	}
+	if (horizon_ns == 0 && grid_on) {
 		horizon_ns = comp_weave_pf_predict_grid(&mc->weave.pf, weave_start_ns, weave_start_ns);
 		if (horizon_ns != 0 && horizon_ns <= WEAVE_PF_HORIZON_MAX_NS) {
 			source = COMP_WEAVE_PF_SOURCE_GRID;
@@ -1325,6 +1388,7 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 		mc->weave.pf_last_log_ns = weave_start_ns;
 		const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(&mc->weave.pf, weave_start_ns);
 		const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&mc->weave.pf);
+		const struct comp_weave_pf_scores sc = comp_weave_pf_take_scores(&mc->weave.pf);
 		if (st.accepted != 0 || st.rejected != 0) {
 			U_LOG_I("#206: weave->scanout residual over 5 s (present feedback) — n=%" PRIu64
 			        " median %.2f ms%s, min %.2f ms, max %.2f ms, rejected %" PRIu64,
@@ -1338,9 +1402,10 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 			U_LOG_I("#206: weave horizon over 5 s — mode %s, published grid %" PRIu64 " / median %" PRIu64
 			        " / none %" PRIu64
 			        "; landed on vsync #1 %.0f%% #2 %.0f%% #3 %.0f%% #4+ %.0f%% after weave start",
-			        grid_on ? "grid" : "median", g.published[COMP_WEAVE_PF_SOURCE_GRID],
-			        g.published[COMP_WEAVE_PF_SOURCE_MEDIAN], g.published[COMP_WEAVE_PF_SOURCE_NONE],
-			        g.landed[0] * lp, g.landed[1] * lp, g.landed[2] * lp, g.landed[3] * lp);
+			        queue_on ? "queue" : (grid_on ? "grid" : "median"),
+			        g.published[COMP_WEAVE_PF_SOURCE_GRID], g.published[COMP_WEAVE_PF_SOURCE_MEDIAN],
+			        g.published[COMP_WEAVE_PF_SOURCE_NONE], g.landed[0] * lp, g.landed[1] * lp,
+			        g.landed[2] * lp, g.landed[3] * lp);
 			U_LOG_I(
 			    "#206: weave horizon over 5 s — stated minus actual scan-out of %" PRIu64
 			    " weaves (unstated %" PRIu64
@@ -1350,9 +1415,40 @@ weave_pf_publish(struct multi_compositor *mc, uint64_t weave_start_ns)
 			    stated, g.unstated, g.exact * sp, g.late * sp, g.early * sp, g.err_median_ms,
 			    g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms, g.period_ns / 1e6,
 			    g.deadline_ns / 1e6, g.period_changes);
+			// Whichever of them is published: the same weaves, the same reports.
+			const struct comp_weave_pf_score *m = &sc.by[COMP_WEAVE_PF_MEDIAN_ONLY];
+			const struct comp_weave_pf_score *gr = &sc.by[COMP_WEAVE_PF_GRID];
+			const struct comp_weave_pf_score *q = &sc.by[COMP_WEAVE_PF_QUEUE];
+			const double fp = sc.frames != 0 ? 100.0 / (double)sc.frames : 0.0;
+			U_LOG_I("#206: weave predictors over 5 s — the same %" PRIu64
+			        " weaves, exact/late/early: median %.1f/%.1f/%.1f%% grid %.1f/%.1f/%.1f%% "
+			        "queue %.1f/%.1f/%.1f%%; published queue %" PRIu64 ", queue held back %" PRIu64
+			        ", queue period %.3f ms, unqueued deadline %.2f ms",
+			        sc.frames, m->exact * fp, m->late * fp, m->early * fp, gr->exact * fp, gr->late * fp,
+			        gr->early * fp, q->exact * fp, q->late * fp, q->early * fp,
+			        g.published[COMP_WEAVE_PF_SOURCE_QUEUE], sc.held_back,
+			        mc->weave.pf.queue.period_ns / 1e6, mc->weave.pf.queue.deadline_ns / 1e6);
 		}
 	}
 	return horizon_ns != 0 ? weave_start_ns + horizon_ns : 0;
+}
+
+//! The per-weave trace: remember this weave, write a line when a batch is complete.
+static void
+weave_pf_trace(struct multi_compositor *mc,
+               uint64_t weave_start_ns,
+               const struct comp_weave_pf_statement *all,
+               bool joins_previous)
+{
+	if (!weave_pf_trace_enabled()) {
+		mc->weave.pf_trace.first = 0; // idle: a later switch-on starts a new batch
+		return;
+	}
+	comp_weave_pf_trace_weave(&mc->weave.pf_trace, mc->weave.fence_value, weave_start_ns, all, joins_previous);
+	char line[COMP_WEAVE_PF_TRACE_LINE];
+	if (comp_weave_pf_trace_take_line(&mc->weave.pf_trace, line)) {
+		U_LOG_I("#206: %s", line);
+	}
 }
 
 void
@@ -1376,6 +1472,10 @@ comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struc
 		const enum comp_weave_pf_verdict v =
 		    comp_weave_pf_report(&mc->weave.pf, feedback->entries[i].fence_value,
 		                         feedback->entries[i].actual_present_time_ns, now_ns);
+		if (v == COMP_WEAVE_PF_ACCEPTED) {
+			comp_weave_pf_trace_report(&mc->weave.pf_trace, feedback->entries[i].fence_value,
+			                           (uint64_t)feedback->entries[i].actual_present_time_ns);
+		}
 		if (v == COMP_WEAVE_PF_ACCEPTED && !mc->weave.pf_logged_first) {
 			mc->weave.pf_logged_first = true;
 			U_LOG_W("#206: weave present feedback (v21) — first report accepted (fence %" PRIu64
@@ -2913,6 +3013,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	bool capturing = false;        // #2501: this submit consumed a capture trigger
 	uint64_t weave_start_ns = 0;   // v21: stamped right before process_atlas
 	uint64_t weave_stated_ns = 0;  // v21: the scan-out published for this weave (0 = none)
+	struct comp_weave_pf_statement weave_stated_all; // ... and what every predictor said
+	U_ZERO(&weave_stated_all);
+	const bool weave_joins = comp_weave_pf_begin_submit(&mc->weave.pf, weave_frame_first);
 	struct comp_multi_weave_android_frame *fr = NULL; // this submit's ring slot
 	uint32_t fr_index = 0;
 	// Stage stamps (0 = not reached): previous-slot GPU wait, record start,
@@ -3936,7 +4039,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// earlier frames; 0 = unknown, DP default). See weave_pf_publish.
 		weave_start_ns = os_monotonic_get_ns();
 		t_dp0 = weave_start_ns;
-		weave_stated_ns = weave_pf_publish(mc, weave_start_ns);
+		weave_stated_ns = weave_pf_publish(mc, weave_start_ns, weave_joins, &weave_stated_all);
 
 		// ONE process_atlas per submit. Legacy/batch: 2x1 SBS, per-eye dims = the
 		// window. v6: the caller's grid at content_view dims.
@@ -4185,7 +4288,9 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 
 		mc->weave.fence_value++;
 		// v21: the caller's present feedback names this frame by this value.
-		comp_weave_pf_record_stated(&mc->weave.pf, mc->weave.fence_value, weave_start_ns, weave_stated_ns);
+		comp_weave_pf_record_weave(&mc->weave.pf, mc->weave.fence_value, weave_start_ns, weave_stated_ns,
+		                           &weave_stated_all, weave_joins);
+		weave_pf_trace(mc, weave_start_ns, &weave_stated_all, weave_joins);
 		mc->weave.last_submit_ns = os_monotonic_get_ns(); // #1278 idle tracking
 		if (mc->weave.idle_released) {
 			// #1278: weaving resumed after an idle release. The lens re-binds

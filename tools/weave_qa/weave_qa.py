@@ -332,8 +332,7 @@ def run_calibrate(a, log=print):
     import calib
     import guide
     # Absolute, as in run(): the app reads the board from its own folder as cwd.
-    out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), "weave_qa",
-                                                "calib_" + time.strftime("%Y%m%d_%H%M%S")))
+    out = os.path.abspath(a.out or new_run_dir("calib_"))
     os.makedirs(out, exist_ok=True)
     board = calib.write_board(os.path.join(out, "board.png"))
     app_path, target_label, target_env = resolve_app(a)
@@ -395,12 +394,27 @@ def run_calibrate(a, log=print):
     return True
 
 
+def new_run_dir(prefix=""):
+    """A new folder under %TEMP%/weave_qa named <prefix><date>_<time>, made here so two runs started in
+    the same second cannot share it: the second gets _2, the next _3. -> the path."""
+    base = os.path.join(tempfile.gettempdir(), "weave_qa", prefix + time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    for k in range(1, 1000):
+        path = base if k == 1 else f"{base}_{k}"
+        try:
+            os.mkdir(path)                   # atomic: exactly one process creates each name
+            return path
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"no free run folder next to {base}")
+
+
 def run_repeat(a, log=print):
     """--repeat N: the same sweep (or live run) N times into one series folder, then series.py's
     repeatability page. -> the series summary."""
     import copy
     import series
-    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "series_" + time.strftime("%Y%m%d_%H%M%S"))
+    root = a.out or new_run_dir("series_")
     os.makedirs(root, exist_ok=True)
     spk = None
     if not (a.no_speak or getattr(a, "sim", None)):
@@ -464,7 +478,7 @@ def run_distances(a, log=print):
     import distances
     import series
     cms = distances.parse_cm(a.distances_cm)
-    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "dist_" + time.strftime("%Y%m%d_%H%M%S"))
+    root = a.out or new_run_dir("dist_")
     os.makedirs(root, exist_ok=True)
     sim_ = bool(getattr(a, "sim", None))
     stopped = None
@@ -539,7 +553,7 @@ def run_light_pair(a, log=print, ask=input):
     verdict on the reflection correction. -> the comparison."""
     import copy
     import lightpair
-    root = a.out or os.path.join(tempfile.gettempdir(), "weave_qa", "light_" + time.strftime("%Y%m%d_%H%M%S"))
+    root = a.out or new_run_dir("light_")
     os.makedirs(root, exist_ok=True)
     spk = None
     if not (a.no_speak or getattr(a, "sim", None)):
@@ -619,7 +633,7 @@ def run(a, log=print):
                          "recorded sweeps and --replay")
     # Absolute: the app runs with its own folder as cwd, so a relative --out would point its
     # pattern paths somewhere else (review on #2906).
-    out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), "weave_qa", time.strftime("%Y%m%d_%H%M%S")))
+    out = os.path.abspath(a.out or new_run_dir())
     if getattr(a, "guide_video", False) and not a.guide_dump:
         a.guide_dump = os.path.join(out, "guide_dump")         # the strips, for <run>/guide.mp4
     os.makedirs(out, exist_ok=True)
@@ -1021,6 +1035,15 @@ def pick_runner(a):
 def main_exit_code(a, runner=None):
     """0 = passed, 1 = the weave failed, 2 = the test could not run. Anything that stops the run
     itself (a timeout, a serial port, a tool exiting with a message) is 2, never a weave failure."""
+    if getattr(a, "live", None):
+        # --live analyses as the frames arrive, which only the NVIDIA GPU path keeps up with; there
+        # is no CPU fallback for it (a Mac stopped with a bare ModuleNotFoundError, hub #919)
+        import gpu_frames
+        why = gpu_frames.unavailable()
+        if why:
+            print(f"ERROR: --live needs an NVIDIA GPU with cupy and nvImageCodec ({why}); "
+                  "--sweep runs without one", file=sys.stderr)
+            return 2
     try:
         report = (runner or run)(a)
     except KeyboardInterrupt:

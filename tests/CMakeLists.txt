@@ -2642,6 +2642,16 @@ if(TARGET ipc_server)
 								  "[refine_offthread]" --success
 		)
 	set_tests_properties(tests_stereo_camera_manager_refine_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
+	# #3043: the source remap needs per-pixel taps, so run it on them on every
+	# host, and keep the CPU remap covered where taps are the default.
+	add_test(NAME tests_stereo_camera_manager_gpu_remap_taps COMMAND tests_stereo_camera_manager "[gpu_remap]"
+								       --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_gpu_remap_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
+	add_test(NAME tests_stereo_camera_manager_cpu_remap COMMAND tests_stereo_camera_manager
+								  "manager + UVC fake: RECTIFIED stream converges*" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_cpu_remap PROPERTIES ENVIRONMENT "DXR_STEREO_CAMERA_GPU_REMAP=0")
 endif()
 
 # ADR-043 Amendment 4, Windows: the Media Foundation UVC backend's scaled output

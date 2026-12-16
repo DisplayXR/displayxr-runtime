@@ -516,6 +516,48 @@ TEST_CASE("proxy: the provider's status (FALLBACK, platform state) crosses the w
 	CHECK(std::string(st.hint) == "scripted test host");
 }
 
+TEST_CASE("proxy: a generation bump re-reads the provider status, so a platform that came back lifts PLATFORM_ABSENT",
+          "[conv_proxy]")
+{
+	// leia-conversion on a box where NeurD was installed under a running
+	// host: the bring-up read the platform absent, a warm found it and bumped
+	// the generation. The proxy re-described but kept the bring-up status, so
+	// the registry dropped a provider whose capabilities read READY.
+	Fixture fx({"--fake-platform-absent", "1"});
+	REQUIRE(wait_until([&] { return fx.row_state() != XRT_CONV_STATE_UNKNOWN; }, 40000));
+	static conv_registry reg;
+	REQUIRE(wait_until(
+	    [&] {
+		    conv_core_copy_registry(fx.c, &reg);
+		    return reg.providers[0].platform_state == 2u;
+	    },
+	    5000));
+	CHECK_FALSE(reg.providers[0].usable);
+
+	// The warm a retry timer would start (selection drops the provider, so the
+	// core does not warm it on its own here).
+	std::atomic<bool> done{false};
+	conv_host_cmd warm{};
+	warm.op = CONV_OP_WARM;
+	warm.cap_id = 4;
+	warm.user = &done;
+	warm.on_complete = [](conv_host_cmd *cmd) { static_cast<std::atomic<bool> *>(cmd->user)->store(true); };
+	REQUIRE(fx.host->ops->submit(fx.host, &warm) == XRT_SUCCESS);
+	REQUIRE(wait_until([&] { return done.load(); }, 10000));
+	CHECK(warm.result == XRT_SUCCESS);
+
+	REQUIRE(wait_until(
+	    [&] {
+		    conv_core_copy_registry(fx.c, &reg);
+		    return reg.providers[0].platform_state == 1u;
+	    },
+	    5000));
+	CHECK(reg.providers[0].usable);
+	xrt_conv_provider_status st{};
+	REQUIRE(fx.host->ops->get_provider_status(fx.host, &st));
+	CHECK(st.state == 1u);
+}
+
 namespace {
 
 std::string
