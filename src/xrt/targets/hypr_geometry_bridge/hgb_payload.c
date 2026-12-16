@@ -38,7 +38,7 @@ num(const cJSON *obj, const char *key, double *out)
 	return true;
 }
 
-//! Booleans in Hyprland's JSON; some (fullscreen) became numbers in 0.42.
+//! Booleans in Hyprland's JSON.
 static bool
 truthy(const cJSON *obj, const char *key)
 {
@@ -48,6 +48,21 @@ truthy(const cJSON *obj, const char *key)
 	}
 	if (cJSON_IsNumber(v)) {
 		return v->valuedouble != 0.0;
+	}
+	return false;
+}
+
+//! Hyprland 0.42+ reports ullscreen as a state: 0 none, 1 maximized, 2 fullscreen
+//! (3 both). Only real fullscreen counts; a maximized window is still a tile.
+static bool
+is_fullscreen(const cJSON *obj)
+{
+	const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, "fullscreen");
+	if (cJSON_IsBool(v)) {
+		return cJSON_IsTrue(v);
+	}
+	if (cJSON_IsNumber(v)) {
+		return (((int)v->valuedouble) & 2) != 0;
 	}
 	return false;
 }
@@ -197,7 +212,7 @@ hgb_build_snapshot(const char *clients_json, const char *monitors_json, struct h
 		cJSON_AddBoolToObject(win, "focus", fh == 0);
 		cJSON_AddBoolToObject(win, "hidden", hidden);
 		cJSON_AddBoolToObject(win, "xwayland", truthy(c, "xwayland"));
-		cJSON_AddBoolToObject(win, "fullscreen", truthy(c, "fullscreen"));
+		cJSON_AddBoolToObject(win, "fullscreen", is_fullscreen(c));
 		cJSON_AddBoolToObject(win, "floating", floating);
 
 		cJSON *m = cJSON_AddObjectToObject(win, "monitor");

@@ -11,6 +11,7 @@
 
 #include "os/os_hyprland.h"
 
+#include <clocale>
 #include <cstring>
 
 namespace {
@@ -64,6 +65,31 @@ TEST_CASE("os_hyprland: monitors text")
 	CHECK(m[2].disabled);
 }
 
+TEST_CASE("os_hyprland: a comma-decimal LC_NUMERIC does not change the parse")
+{
+	// The parser runs inside apps that call setlocale(LC_ALL, ""). Try a few
+	// comma-decimal locales; if none is installed the C-locale parse above is
+	// all this host can check.
+	const char *candidates[] = {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8"};
+	bool switched = false;
+	for (const char *name : candidates) {
+		if (std::setlocale(LC_NUMERIC, name) != nullptr) {
+			switched = true;
+			break;
+		}
+	}
+	os_hyprland_monitor m[8];
+	const uint32_t n = os_hyprland_parse_monitors_text(MONITORS_TEXT, m, 8);
+	std::setlocale(LC_NUMERIC, "C");
+	if (!switched) {
+		WARN("no comma-decimal locale installed; ran under the C locale");
+	}
+	REQUIRE(n == 3);
+	CHECK(m[0].refresh_mhz == 60000);
+	CHECK(m[1].scale == 1.5);
+	CHECK(m[2].scale == 1.25);
+	CHECK(m[2].refresh_mhz == 59951);
+}
 TEST_CASE("os_hyprland: monitors text, limits and junk")
 {
 	os_hyprland_monitor m[1];

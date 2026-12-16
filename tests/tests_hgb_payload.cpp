@@ -153,6 +153,19 @@ TEST_CASE("hgb: windows on workspaces nobody is looking at are hidden")
 	CHECK(flag(special, "fullscreen")); // 0.42+ numeric fullscreen state
 }
 
+TEST_CASE("hgb: a maximized window is not reported as fullscreen")
+{
+	// Hyprland 0.42+: fullscreen 1 = maximized, 2 = fullscreen.
+	Snap maximized(fixture("clients_maximized.json"), fixture("monitors_two.json"));
+	const cJSON *w = maximized.window(4242);
+	REQUIRE(w != nullptr);
+	CHECK_FALSE(flag(w, "fullscreen"));
+
+	Snap fs(fixture("clients_two.json"), fixture("monitors_two.json"));
+	const cJSON *x = fs.window(888);
+	REQUIRE(x != nullptr);
+	CHECK(flag(x, "fullscreen"));
+}
 TEST_CASE("hgb: no pid, no window; no titles ever")
 {
 	Snap s(fixture("clients_two.json"), fixture("monitors_two.json"));

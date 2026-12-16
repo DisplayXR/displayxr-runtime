@@ -14,6 +14,38 @@
 #include <string.h>
 
 //! Copy one line (without its newline) into @p buf; returns the next line or NULL.
+//! A non-negative decimal ("60.00000", "1.25") parsed without the C library's
+//! number parsing: sscanf("%lf") follows LC_NUMERIC, and this code runs inside
+//! apps that call setlocale(LC_ALL, ""); under a comma-decimal locale it would
+//! stop at the '.' and every monitor would be dropped.
+static const char *
+parse_decimal(const char *s, double *out)
+{
+	if (!isdigit((unsigned char)s[0])) {
+		return NULL;
+	}
+	double v = 0.0;
+	while (isdigit((unsigned char)*s)) {
+		v = v * 10.0 + (double)(*s - '0');
+		s++;
+	}
+	if (*s == '.') {
+		s++;
+		// Fraction as an integer over a power of ten: one rounding, so "1.25"
+		// is exactly 1.25.
+		double frac = 0.0, div = 1.0;
+		while (isdigit((unsigned char)*s)) {
+			if (div < 1e15) {
+				frac = frac * 10.0 + (double)(*s - '0');
+				div *= 10.0;
+			}
+			s++;
+		}
+		v += frac / div;
+	}
+	*out = v;
+	return s;
+}
 static const char *
 next_line(const char *p, char *buf, size_t size)
 {
@@ -82,7 +114,10 @@ os_hyprland_parse_monitors_text(const char *text, struct os_hyprland_monitor *ou
 		unsigned w = 0, h = 0;
 		double hz = 0.0;
 		int x = 0, y = 0;
-		if (isdigit((unsigned char)s[0]) && sscanf(s, "%ux%u@%lf at %dx%d", &w, &h, &hz, &x, &y) == 5) {
+		int used = 0;
+		const char *hz_end = NULL;
+		if (isdigit((unsigned char)s[0]) && sscanf(s, "%ux%u@%n", &w, &h, &used) == 2 && used > 0 &&
+		    (hz_end = parse_decimal(s + used, &hz)) != NULL && sscanf(hz_end, " at %dx%d", &x, &y) == 2) {
 			cur->mode_w = w;
 			cur->mode_h = h;
 			cur->refresh_mhz = hz > 0.0 ? (uint32_t)(hz * 1000.0 + 0.5) : 0;
@@ -91,7 +126,7 @@ os_hyprland_parse_monitors_text(const char *text, struct os_hyprland_monitor *ou
 			continue;
 		}
 		double scale = 0.0;
-		if (sscanf(s, "scale: %lf", &scale) == 1) {
+		if (strncmp(s, "scale: ", 7) == 0 && parse_decimal(s + 7, &scale) != NULL) {
 			cur->scale = scale > 0.0 ? scale : 0.0;
 			continue;
 		}

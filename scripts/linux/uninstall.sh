@@ -110,6 +110,13 @@ fi
 # Hyprland (user-level): the bridge's unit and the managed window rules.
 if [ "$SYSTEM" = 0 ]; then
     HGB_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/displayxr-hypr-geometry.service"
+    HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+    # Remember whether the Hyprland step ever ran here: the setup script's
+    # --remove edits hyprland.conf, which a box that never had it must keep.
+    HYPR_STEP_RAN=0
+    if [ -f "$HGB_UNIT" ] || [ -f "$HYPR_DIR/displayxr.conf" ] || [ -f "$HYPR_DIR/displayxr.lua" ]; then
+        HYPR_STEP_RAN=1
+    fi
     if [ -f "$HGB_UNIT" ]; then
         if [ -d /run/systemd/system ]; then
             systemctl --user disable --now displayxr-hypr-geometry.service >/dev/null 2>&1 || true
@@ -118,7 +125,7 @@ if [ "$SYSTEM" = 0 ]; then
         [ -d /run/systemd/system ] && systemctl --user daemon-reload >/dev/null 2>&1 || true
         echo "==> Removed the Hyprland window-geometry bridge"
     fi
-    if [ -x "$PREFIX/bin/displayxr-hyprland-setup" ]; then
+    if [ "$HYPR_STEP_RAN" = 1 ] && [ -x "$PREFIX/bin/displayxr-hyprland-setup" ]; then
         "$PREFIX/bin/displayxr-hyprland-setup" --remove || true
     fi
 fi
