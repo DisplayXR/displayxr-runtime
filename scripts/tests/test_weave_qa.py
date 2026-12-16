@@ -1288,6 +1288,26 @@ class ExitCodes(unittest.TestCase):
             with self.subTest(exc=type(exc).__name__):
                 self.assertEqual(self.code(exc), 2)
 
+    def test_live_without_the_gpu_path_is_2_with_a_reason(self):
+        # A Mac (no cupy) stopped every --live run with a bare ModuleNotFoundError (hub #919)
+        import contextlib
+        import io
+        import types
+        import gpu_frames
+        import weave_qa
+        ran, real = [], gpu_frames.unavailable
+        gpu_frames.unavailable = lambda: "ModuleNotFoundError: No module named 'cupy'"
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                code = weave_qa.main_exit_code(types.SimpleNamespace(live=20.0), lambda a: ran.append(1))
+        finally:
+            gpu_frames.unavailable = real
+        self.assertEqual(code, 2)
+        self.assertEqual(ran, [], "the run must not start")
+        self.assertIn("--live needs an NVIDIA GPU", err.getvalue())
+        self.assertIn("No module named 'cupy'", err.getvalue())
+
     def test_an_integer_exit_is_kept(self):
         self.assertEqual(self.code(SystemExit(1)), 1)
 
