@@ -1257,6 +1257,7 @@ class RunFolders(unittest.TestCase):
             self.assertEqual(os.path.basename(series), "series_20261215_130530")
 
 
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
 class ExitCodes(unittest.TestCase):
     """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""
 
