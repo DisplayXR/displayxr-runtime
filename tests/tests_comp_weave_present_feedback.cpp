@@ -9,6 +9,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_next_display.h"
 #include "weave_pf_replay.hpp"
 
 #include <cmath>
@@ -1411,4 +1412,114 @@ TEST_CASE("weave present feedback trace: batches, flags and bounds")
 	rows.clear();
 	CHECK_FALSE(weave_pf_replay::parse_line(std::string(line).substr(0, 200), rows));
 	CHECK_FALSE(weave_pf_replay::parse_line("something else", rows));
+}
+
+/*
+ *
+ * XR_DXR_weave v23: the next submit's display time (comp_weave_next_display.h).
+ *
+ */
+
+TEST_CASE("weave next display time: refreshes per frame rounds to whole periods, at least 1")
+{
+	// Unknown interval or period: one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(0, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, 0) == 1);
+	// At the panel rate, with jitter either side.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 - 3 * MS, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + 5 * MS, P60) == 1);
+	// Faster than the panel is still one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(4 * MS, P60) == 1);
+	// Half rate (30 fps on 60 Hz), a third, and the rounding edge.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60 + 4 * MS, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(3 * P60, P60) == 3);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 + 1, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 - 1, P60) == 1);
+	// 60 fps content on a 120 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60 / 2) == 2);
+	// 45 fps content on a 90 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P90 + MS, P90) == 2);
+}
+
+TEST_CASE("weave next display time: next = display + period x k")
+{
+	const uint64_t d = T0 + 40 * MS;
+	CHECK(comp_weave_ndt_next_display(0, P60, P60) == 0);               // no display time, nothing
+	CHECK(comp_weave_ndt_next_display(d, P60, 0) == d + P60);           // no interval yet: one period
+	CHECK(comp_weave_ndt_next_display(d, P60, P60 + MS) == d + P60);    // panel rate
+	CHECK(comp_weave_ndt_next_display(d, P60, 2 * P60) == d + 2 * P60); // half rate
+	CHECK(comp_weave_ndt_next_display(d, 0, 20 * MS) == d + 20 * MS);   // no period: the interval
+	CHECK(comp_weave_ndt_next_display(d, 0, 0) == d);                   // neither
+}
+
+TEST_CASE("weave next display time: the median frame interval")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// The first frame gives no interval.
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// A steady 60 fps caller, one 3-period hitch: the median ignores it.
+	for (int i = 0; i < 10; i++) {
+		t += (i == 4) ? 3 * P60 : P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 1);
+
+	// A pause is not a rate: dropped, and the next interval counts from it.
+	t += 2000 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(n.count == 10);
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+
+	// The caller drops to half rate: once the window is mostly on the new
+	// rate, k follows.
+	for (int i = 0; i < COMP_WEAVE_NDT_WINDOW; i++) {
+		t += 2 * P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(n.count == COMP_WEAVE_NDT_WINDOW);
+	CHECK(comp_weave_ndt_median_interval(&n) == 2 * P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 2);
+
+	// Times that do not move forward are ignored; 0 is not a time.
+	const uint32_t before = n.count;
+	comp_weave_ndt_note_frame(&n, t);
+	comp_weave_ndt_note_frame(&n, 0);
+	CHECK(n.count == before);
+}
+
+TEST_CASE("weave next display time: an even window takes the mean of the middle two")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 10 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 20 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 15 * MS);
+}
+
+TEST_CASE("weave present feedback: the published period follows the source")
+{
+	comp_weave_pf pf = {};
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == 0);
+	pf.grid.period_ns = P60;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_MEDIAN) == P60);
+	// The queue's own period wins for the queue, else the grid's.
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P60);
+	pf.queue.period_ns = P90;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P90);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(nullptr, COMP_WEAVE_PF_SOURCE_GRID) == 0);
 }

@@ -408,6 +408,23 @@ comp_weave_pf_note_publish(struct comp_weave_pf *pf, enum comp_weave_pf_source s
 	}
 }
 
+/*!
+ * The refresh period behind a horizon published from @p source: the queue's
+ * own period for the queue, else the grid's. 0 = unknown (the median uses no
+ * period; the grid's is returned when it has one). XR_DXR_weave v23 reports it.
+ */
+static inline uint64_t
+comp_weave_pf_published_period(const struct comp_weave_pf *pf, enum comp_weave_pf_source source)
+{
+	if (pf == NULL) {
+		return 0;
+	}
+	if (source == COMP_WEAVE_PF_SOURCE_QUEUE && pf->queue.period_ns != 0) {
+		return pf->queue.period_ns;
+	}
+	return pf->grid.period_ns;
+}
+
 static inline void
 comp_weave_pf_sort_u64(uint64_t *v, uint32_t n)
 {
