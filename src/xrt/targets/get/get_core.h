@@ -20,6 +20,7 @@
 #pragma once
 
 #include "get.h"
+#include "get_update.h"
 #include "get_vendor_setup.h"
 
 #include <stdio.h>
@@ -623,6 +624,33 @@ dxr_external_replaceable(const cJSON *ext,
                          char *why,
                          size_t why_size);
 
+/*!
+ * A newer public build of a present external prerequisite (component-catalog.md
+ * § Requires, `update`; ADR-064 §6 Amendment 3).
+ */
+struct dxr_external_offer
+{
+	const char *build;                         //!< the catalog's build, whole
+	char installed[128];                       //!< the build on this machine, whole
+	char build_label[48], installed_label[48]; //!< `0.5.2-rc8`, for a person
+	char dir[300];                             //!< where its files are
+	bool incomplete;                           //!< an update of it was started on this machine and never verified
+};
+
+/*!
+ * Does the catalog have a newer build of external prerequisite @p ext than the
+ * one on this machine? true only when everything is established: the entry
+ * carries an `update` rule whose `when` holds in full (so an edition it does
+ * not name is never offered one), the directory is readable, both builds
+ * parse, and the catalog's is newer (get_update.h) -- or is the same one and
+ * its last update did not finish. Equal, older, a branch build, anything
+ * without a defined order: false.
+ *
+ * The machine setting (@ref dxr_keep_existing_prereqs) is not looked at here.
+ */
+bool
+dxr_external_update(const cJSON *ext, const cJSON *asset, const struct dxr_env *env, struct dxr_external_offer *o);
+
 /*
  * Plan.
  */
@@ -660,6 +688,7 @@ struct dxr_step
 	bool current;    //!< installed at exactly the catalog's version
 	bool rebuild;    //!< same version, different asset hash than the one installed
 	bool replace;    //!< an external step that replaces the copy on the machine (`replace` rule)
+	bool update;     //!< an external step that updates it (`update` rule): run through dxr_update_run
 	bool left_for_acceptance; //!< not needed, left out: a prerequisite's licence is not accepted
 	int hash_match;  //!< -1 unknown (no receipt), 0 differs, 1 equal
 	int prereq;      //!< an external step: its index in dxr_plan::prereqs (-1: not recorded). Unused otherwise
@@ -671,7 +700,7 @@ enum dxr_prereq_action
 {
 	DXR_PRE_NONE,    //!< nothing: present and kept, or the item is not being installed
 	DXR_PRE_INSTALL, //!< absent: its installer runs before the item's
-	DXR_PRE_UPDATE,  //!< present, and an edition the catalog replaces: its installer runs before the item's
+	DXR_PRE_UPDATE,  //!< present, and replaced or updated: its installer runs before the item's
 	DXR_PRE_KEEP,    //!< present and replaceable, but the machine setting keeps it as it is
 };
 
@@ -694,6 +723,10 @@ struct dxr_prereq
 	bool needs_acceptance;
 	char evidence[256];
 	char notice[512]; //!< the catalog's `replace.notice`, shown before a present copy is replaced
+	//! Present, and the catalog has a newer build (whether or not this plan installs it): @ref offer.
+	bool updatable;
+	struct dxr_external_offer offer;
+	double update_size, update_download;
 	//! Missing, and its vendor's own installer can be run here on request (`vendor-setup`). Never part of a
 	//! plan: `installable` stays false and `action` none, so no setup program starts it.
 	bool has_vendor_setup;
@@ -860,6 +893,12 @@ struct dxr_plan_opts
 	 * the runtime, and nothing but the named item.
 	 */
 	bool again;
+	/*!
+	 * `install <id> --update-prerequisites`: also update a present prerequisite
+	 * of which the catalog has a newer build. Never without being asked: a setup
+	 * program, `--default` and a plain `install` leave it and only report it.
+	 */
+	bool update_prereqs;
 };
 
 struct dxr_plan

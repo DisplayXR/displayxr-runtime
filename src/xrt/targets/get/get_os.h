@@ -293,6 +293,30 @@ dxr_os_stop_service(void);
 void
 dxr_os_start_service(void);
 
+/*
+ * Updating a prerequisite that is present (get_update.h). Windows; elsewhere
+ * no catalog asset is such an update, and these do nothing.
+ */
+
+/*!
+ * Stop the service, then the hosts it starts, and look again until none is
+ * left (bounded). In that order because the service starts a host that ended
+ * again within seconds. true when the service was running.
+ */
+bool
+dxr_os_quiesce_service(void);
+
+/*!
+ * Is a program or library (.exe, .dll) under @p dir (UTF-8) open so that it
+ * cannot be replaced? @p which names the first. Nothing is written.
+ */
+bool
+dxr_os_files_in_use(const char *dir, char *which, size_t cap);
+
+//! Remember that the update of @p name to @p build started (DXR_PENDING_UPDATES_KEY); NULL forgets it.
+bool
+dxr_os_update_mark(const char *name, const char *build);
+
 #ifdef __cplusplus
 }
 #endif

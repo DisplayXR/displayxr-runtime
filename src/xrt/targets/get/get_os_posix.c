@@ -756,6 +756,29 @@ void
 dxr_os_start_service(void)
 {}
 
+bool
+dxr_os_quiesce_service(void)
+{
+	return dxr_os_stop_service();
+}
+
+bool
+dxr_os_files_in_use(const char *dir, char *which, size_t cap)
+{
+	(void)dir;
+	(void)which;
+	(void)cap;
+	return false;
+}
+
+//! No update is ever started here, so none can be remembered; there is nothing to forget either.
+bool
+dxr_os_update_mark(const char *name, const char *build)
+{
+	(void)name;
+	return build == NULL;
+}
+
 /*
  * Third-party licence acceptance: Windows only for now. Nothing here keeps the
  * evidence of an acceptance, so a prerequisite that names a licence is refused

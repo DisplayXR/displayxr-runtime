@@ -98,7 +98,7 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
                 int forced = it["fixture_exit"]?.GetValue<int>() ?? 0;
                 if (forced is CatalogExit.Offline or CatalogExit.BadSignature or CatalogExit.Incompatible) return Task.FromResult(Exit(forced));
                 if (it["compatible"]?.GetValue<bool>() == false) return Task.FromResult(Exit(CatalogExit.Incompatible));
-                if (!a.Contains("--again") && it["state"]?.GetValue<string>() is "current" or "newer") return Task.FromResult(Exit(0));
+                if (!a.Contains("--again") && it["state"]?.GetValue<string>() is "current" or "newer" && !Updates(it, a)) return Task.FromResult(Exit(0));
                 // The engine's order: acceptance (44) is judged before elevation (50).
                 if (Unaccepted(it, a) is { Count: > 0 } need)
                     return Task.FromResult(Exit(CatalogExit.NeedsAcceptance, new JsonObject { ["for"] = id, ["prerequisites"] = need }.ToJsonString(),
@@ -173,9 +173,15 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         var need = new JsonArray();
         foreach (var q in (it["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
         {
-            if (q["needs_acceptance"]?.GetValue<bool>() != true) continue;
+            bool update = a.Contains("--update-prerequisites") && q["update"]?["needs_acceptance"]?.GetValue<bool>() == true;
+            if (q["needs_acceptance"]?.GetValue<bool>() != true && !update) continue;
             string want = $"{q["name"]?.GetValue<string>()}={q["terms_sha256"]?.GetValue<string>()}";
-            if (!accepted.Any(x => string.Equals(x, want, StringComparison.OrdinalIgnoreCase))) need.Add(q.DeepClone());
+            if (!accepted.Any(x => string.Equals(x, want, StringComparison.OrdinalIgnoreCase))) 
+            {
+                var n = q.DeepClone();
+                n["needs_acceptance"] = true; // as in the engine's plan
+                need.Add(n);
+            }
         }
         return need;
     }
@@ -214,13 +220,28 @@ public sealed class FixtureCatalogEngine : ICatalogEngine
         return Exit(ok && shown ? 0 : CatalogExit.VerifyFailed, answer.ToJsonString());
     }
 
+    /// <summary><c>--update-prerequisites</c>, and a prerequisite with an <c>update</c>.</summary>
+    private static bool Updates(JsonObject it, string[] a) =>
+        a.Contains("--update-prerequisites")
+        && (it["prerequisites"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().Any(q => q["update"] is JsonObject);
+
     private int Finish(string[] a, JsonObject it)
     {
         lock (_gate)
         {
             if (a[0] == "install")
             {
-                if (it["fixture_exit"]?.GetValue<int>() is { } forced and not 0) return forced;
+                bool updates = Updates(it, a);
+                if (it["fixture_exit"]?.GetValue<int>() is { } forced and not 0)
+                {
+                    // Like the engine: an update that started and was not verified is offered again as such.
+                    if (updates && forced is CatalogExit.InstallerFailed or CatalogExit.NotUpdated)
+                        foreach (var q in (it["prerequisites"] as JsonArray)!.OfType<JsonObject>())
+                            if (q["update"] is JsonObject u) u["incomplete"] = true;
+                    return forced;
+                }
+                if (updates)
+                    foreach (var q in (it["prerequisites"] as JsonArray)!.OfType<JsonObject>()) q.Remove("update");
                 it["installed"] = it["available"]?.GetValue<string>();
                 it["state"] = "current";
                 // The prerequisites came with it; their accepted licences are recorded.

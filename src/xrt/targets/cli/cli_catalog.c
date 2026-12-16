@@ -58,7 +58,9 @@ cli_catalog_exit_message(int code)
 	case 45:
 		return "installed, but the evidence of the licence acceptance could not be recorded; it will be "
 		       "asked for again";
+	case 49: return "a prerequisite is in use by another program, so it was not updated; nothing was changed";
 	case 50: return "needs an elevated process";
+	case 52: return "a prerequisite was not updated: its installer ended, and the new build is not there";
 	case CLI_CATALOG_EXIT_NO_ENGINE: return "the install engine (dxr-get) is not available";
 	case CLI_CATALOG_EXIT_SPAWN: return "dxr-get could not be started";
 	case CLI_CATALOG_EXIT_TIMEOUT: return "dxr-get was still running when the wait ended";
@@ -883,6 +885,14 @@ print_item(struct ctx *c, const cJSON *x, const char *lic_cell)
 		fprintf(f, "  prerequisite: %s: %s%s%s\n", or_dash(jstr(p, "name")), met ? "present" : "MISSING",
 		        !met && jstr(p, "info_url") != NULL ? "; " : "",
 		        !met && jstr(p, "info_url") != NULL ? jstr(p, "info_url") : "");
+		const cJSON *up = cJSON_GetObjectItemCaseSensitive(p, "update");
+		if (cJSON_IsObject(up)) {
+			fprintf(f, "                %s: %s installed, %s available (from the DisplayXR Dashboard)\n",
+			        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(up, "incomplete"))
+			            ? "its last update did not finish"
+			            : "update",
+			        or_dash(jstr(up, "installed")), or_dash(jstr(up, "available")));
+		}
 		if (jstr(p, "terms_url") != NULL) {
 			fprintf(f, "                its licence: %s%s\n", jstr(p, "terms_url"),
 			        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p, "terms_accepted"))

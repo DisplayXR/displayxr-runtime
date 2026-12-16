@@ -76,7 +76,8 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
     /// </summary>
     public CatalogAction Action =>
         Catalog is null || Status is RowStatus.NotFromCatalog or RowStatus.PartOfRuntime ? CatalogAction.None
-        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite ? CatalogAction.None
+        : Stale && Catalog.Action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite
+            or CatalogAction.UpdatePrerequisite ? CatalogAction.None
         : Catalog.Action;
 
     /// <summary>
@@ -97,6 +98,15 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
         HasDetail && !Stale && Catalog!.IsInstalled ? Catalog.Unmet.FirstOrDefault(p => !p.Installable) : null;
 
     public string? MissingLine => Missing is { } p ? $"Needs {p.Name}, which is not on this PC yet." : null;
+
+    /// <summary>
+    /// A newer build of something an installed item needs, or an update of it that did not finish: said on
+    /// the row itself. Null on a row kept from an earlier read.
+    /// </summary>
+    public string? PrereqUpdateLine =>
+        HasDetail && !Stale && Catalog is { IsInstalled: true, UpdatablePrerequisite: { Update: { } up } p }
+            ? up.Incomplete ? p.UnfinishedLine : $"{p.Name}: {up.Line}."
+            : null;
 
     /// <summary>
     /// How an installed row that cannot be removed from here is removed; null when Uninstall is
@@ -123,7 +133,9 @@ public sealed record ComponentRow(string Key, ComponentItem? Installed, CatalogI
             if (catalogFacts && Catalog!.Recommended) details.Add(("Catalog", "Recommended"));
             // Never "Ready" while what it needs is missing. (In use is evidence that it works.)
             var state = Installed?.State ?? PlainState.None;
-            if (Missing is not null && state is (PlainState.Ready or PlainState.Standby)) state = PlainState.NeedsAttention;
+            // Nor while an update of it stopped half way.
+            bool broken = !Stale && catalogFacts && Catalog!.UpdatablePrerequisite is { Update.Incomplete: true };
+            if ((Missing is not null || broken) && state is (PlainState.Ready or PlainState.Standby)) state = PlainState.NeedsAttention;
             return new RowFace(status, PlainStates.Chip(state),
                                catalogFacts && Catalog!.DetectedHere, details);
         }
@@ -249,7 +261,7 @@ public static class ComponentRows
                     : catalog is null ? RowStatus.Installed
                     : entry is null ? (source.Complete ? RowStatus.NotFromCatalog : RowStatus.Installed)
                     : !entry.IsInstalled ? RowStatus.NotFromCatalog
-                    : entry.HasUpdate ? RowStatus.UpdateAvailable
+                    : entry.OffersUpdate ? RowStatus.UpdateAvailable
                     : RowStatus.Installed;
                 if (status == RowStatus.NotFromCatalog && ShippedByRuntime(item.Policy?.BinaryPath, runtimeDir))
                     status = RowStatus.PartOfRuntime;
@@ -282,7 +294,7 @@ public static class ComponentRows
 
     /// <summary>A catalog item with no installed row beside it: installed (the engine found it), or available.</summary>
     private static ComponentRow CatalogOnly(CatalogItem c, bool stale) =>
-        new(KeyOf(c), null, c, c.HasUpdate ? RowStatus.UpdateAvailable : c.IsInstalled ? RowStatus.Installed : RowStatus.Available, stale);
+        new(KeyOf(c), null, c, c.OffersUpdate ? RowStatus.UpdateAvailable : c.IsInstalled ? RowStatus.Installed : RowStatus.Available, stale);
 
     /// <summary>What matches this machine first, then what the catalog recommends, then by name.</summary>
     private static IEnumerable<CatalogItem> Ordered(IEnumerable<CatalogItem> items) =>
@@ -302,5 +314,5 @@ public static class ComponentRows
 
     /// <summary>The updates the nav badge counts: the ones the Update button can do from here.</summary>
     public static int Updates(CatalogList? live) =>
-        live?.Items.Count(i => i.HasUpdate && i.Action == CatalogAction.Update) ?? 0;
+        live?.Items.Count(i => i.Action is CatalogAction.Update or CatalogAction.UpdatePrerequisite) ?? 0;
 }

@@ -160,7 +160,24 @@
     {
      "name": "Leia conversion runtime",
      "met": true,
-     "installable": false
+     "installable": true,
+     "replaceable": false,
+     "action": "none",
+     "update": {
+      "installed": "0.5.2-rc6",
+      "available": "0.5.2-rc8",
+      "installed_build": "0.5.2-v0.5.2-rc6-QA+228.afbeab2",
+      "available_build": "0.5.2-v0.5.2-rc8-QA+231.d5393ea",
+      "incomplete": false,
+      "size": 293601280,
+      "download": 293601280,
+      "needs_acceptance": true
+     },
+     "terms_url": "https://example.com/fixture/eula.txt",
+     "terms_sha256": "adc4f82c231a7d518f636ab027d83241164dac91eac8b9cbc47307a8d029a2c4",
+     "terms_size": 134,
+     "terms_accepted": false,
+     "needs_acceptance": false
     }
    ]
   },
@@ -361,6 +378,7 @@
   }
  ],
  "fixture_terms": {
-  "LeiaSR Runtime": "FIXTURE LICENCE TEXT. This is not a real licence; it exists to exercise the Dashboard's licence dialog.\n\n1. Read me.\n2. Tick the box.\n"
+  "LeiaSR Runtime": "FIXTURE LICENCE TEXT. This is not a real licence; it exists to exercise the Dashboard's licence dialog.\n\n1. Read me.\n2. Tick the box.\n",
+  "Leia conversion runtime": "FIXTURE LICENCE TEXT. This is not a real licence; it exists to exercise the Dashboard's licence dialog.\n\n1. Read me.\n2. Tick the box.\n"
  }
 }

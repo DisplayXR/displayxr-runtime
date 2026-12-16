@@ -119,6 +119,16 @@ SR_RUNTIME = {"name": "LeiaSR Runtime", "met": False, "installable": True, "repl
               "terms_sha256": FIXTURE_TERMS_SHA, "terms_size": len(FIXTURE_TERMS_TEXT.encode("utf-8")),
               "terms_accepted": False, "needs_acceptance": True}
 
+# A present prerequisite of which the catalog has a newer public build (§ Updating a present prerequisite).
+CONV_RUNTIME_OLD = dict(CONV_RUNTIME, installable=True, replaceable=False, action="none",
+                        update={"installed": "0.5.2-rc6", "available": "0.5.2-rc8",
+                                "installed_build": "0.5.2-v0.5.2-rc6-QA+228.afbeab2",
+                                "available_build": "0.5.2-v0.5.2-rc8-QA+231.d5393ea", "incomplete": False,
+                                "size": 293601280, "download": 293601280, "needs_acceptance": True},
+                        terms_url="https://example.com/fixture/eula.txt", terms_sha256=FIXTURE_TERMS_SHA,
+                        terms_size=len(FIXTURE_TERMS_TEXT.encode("utf-8")), terms_accepted=False,
+                        needs_acceptance=False)
+
 # --- the layout fixture (--fixture, beside components.ndjson): every state the tab has to draw.
 # Items with made-up publishers stand for third-party listings; "fixture_*" keys drive the simulated
 # engine's unhappy paths (Feed/FixtureCatalogEngine.cs).
@@ -129,7 +139,7 @@ layout = {"schema": 2, "items": [v2["items"][0], dict(v2["items"][1], prerequisi
          incompatible_reason="acme-xr-panel needs runtime >= 2.75.0, 2.70.0 is installed"),
     v2["items"][5],
     v2["items"][3],
-    v2["items"][4],
+    dict(v2["items"][4], prerequisites=[CONV_RUNTIME_OLD]),
     item("acme-depth", "Acme Depth Studio", "conversion_provider", registered_id="acme-depth", publisher="acme",
          installed="3.1.0", available="3.1.0", state="current", receipt=True,
          summary="Studio-grade 2D-to-3D conversion for film and photo work.", size=524288000),
@@ -154,7 +164,7 @@ layout = {"schema": 2, "items": [v2["items"][0], dict(v2["items"][1], prerequisi
          summary="An interactive 3D atlas for teaching and study."),
     v2["items"][0],
 ]}
-layout["fixture_terms"] = {"LeiaSR Runtime": FIXTURE_TERMS_TEXT}
+layout["fixture_terms"] = {"LeiaSR Runtime": FIXTURE_TERMS_TEXT, "Leia conversion runtime": FIXTURE_TERMS_TEXT}
 write("fixtures/catalog-list.json", layout)
 
 

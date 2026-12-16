@@ -61,9 +61,13 @@ enum dxr_get_exit
 	DXR_GET_STILL_RUNNING = 47,
 	//! vendor-setup: the software is on this machine, but its installer reported a problem
 	DXR_GET_VENDOR_UNSURE = 48,
+	//! a prerequisite's update: a program holds its files, nothing was changed
+	DXR_GET_IN_USE = 49,
 	DXR_GET_NEEDS_ADMIN = 50,
 	//! vendor-setup: refused, because this process is elevated and the vendor's installer would inherit it
 	DXR_GET_MUST_NOT_ELEVATE = 51,
+	//! a prerequisite's update: its installer reported no error, and the new build is not what is recorded
+	DXR_GET_NOT_UPDATED = 52,
 };
 
 /*

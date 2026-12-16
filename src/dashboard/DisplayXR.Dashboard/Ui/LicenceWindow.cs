@@ -34,7 +34,8 @@ public sealed class LicenceWindow : Window
     private LicenceWindow(CatalogService service, CatalogItem item, IReadOnlyList<CatalogPrereq> need)
     {
         _service = service;
-        _model = new LicenceDialogModel(item.Name, need, item.Action == CatalogAction.InstallPrerequisite);
+        _model = new LicenceDialogModel(item.Name, need, item.Action is CatalogAction.InstallPrerequisite or CatalogAction.UpdatePrerequisite,
+                                        item.Action == CatalogAction.UpdatePrerequisite);
         Title = _model.Title;
         Background = Tokens.Brush("WindowBackgroundBrush");
         Width = 720;
@@ -80,7 +81,7 @@ public sealed class LicenceWindow : Window
             _rows.Add((body, tick));
         }
 
-        _install = U.Button("Install", Accept, "primary");
+        _install = U.Button(_model.InstallText, Accept, "primary");
         _install.IsEnabled = false;
         ToolTip.SetShowOnDisabled(_install, true);
         ToolTip.SetTip(_install, "Tick the box above to accept the licence first.");

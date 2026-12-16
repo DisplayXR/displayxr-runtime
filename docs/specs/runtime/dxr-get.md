@@ -61,6 +61,7 @@ Options for callers that are themselves installers:
 | `--assume-runtime X.Y.Z` | `list`, `plan` (accepted by `ensure-for` and `install` too) | answer as if runtime `X.Y.Z` were installed, whatever the machine has |
 | `--assume-abi <class>=<major>` | with `--assume-runtime` | the assumed runtime implements that major of that class ABI. Repeatable |
 | `--default` | `plan`, `install` | stands in for the item: the catalog's recommended set plus hardware matches. § install --default |
+| `--update-prerequisites` | `install <item>...` | also update a present prerequisite of which the catalog has a newer public build. Usage error (2) with `--default`, `--again` or another verb. § Updating a present prerequisite |
 | `--no-probe` | any | never download or start a catalog `probe` detect program; detection uses the other rules only. § The probe rule |
 | `--probe` | `list`, `outdated` | run the `probe` detect program as well (they do not by default; `plan`, `ensure-for`, `install` and `detect` do). § The probe rule |
 
@@ -323,6 +324,7 @@ a setup page: no second fetch is needed for detection, sizes or compatibility.
 | `compatible` | whether `install <id>` would be allowed by the runtime range and class ABI rules (§ Compatibility gating). `incompatible_reason` is the message when it is not |
 | `prerequisites` | one entry per external prerequisite: `name`, `met`, `installable` (it carries its own installer), `replaceable`, `action`, `info_url`, and `terms_url`, `terms_sha256`, `terms_size` (the licence of the build its installer lays down; https only, only on an entry with an asset), `terms_accepted` (that exact text is accepted on this machine or on this command line) and `needs_acceptance` (its installer would run and its licence is not accepted). The plan text says "<item> requires accepting <name>'s licence: <url>" for such a step (or "<name>'s licence must be accepted" when the item and the prerequisite share the name) |
 | `prerequisites[].vendor_setup` | `{id, vendor, version, size, after}`: the prerequisite is missing and `vendor-setup <id>` can open its vendor's own installer (§ A vendor's own installer). `size` is in bytes; `after` is one line on what the user still does, when there is something. Only present when this engine would run it. `installable` stays `false` and `action` `none`: no install includes it, and its size is in no total |
+| `prerequisites[].update` | `{installed, available, installed_build, available_build, incomplete, size, download, needs_acceptance}`: the prerequisite is present and the catalog has a newer public build (§ Updating a present prerequisite). `installed` and `available` are for a person (`0.5.2-rc6`), the `_build` pair is whole. `incomplete`: an update was started here and never verified. `size` and `download` are its own installer's and in no total; `needs_acceptance` is about this update. Absent when there is nothing to offer. `action` stays `none` and the item's `state` is unchanged |
 | `needs_acceptance` | top level: some step of the plan waits for a licence acceptance |
 | `prerequisites[].replaceable` | the copy on this machine is an edition the catalog replaces (§ Replacing an existing prerequisite), whether or not this install would do it |
 | `prerequisites[].action` | what `install <id>` does with it: `install` (absent; its installer runs before the item's), `update` (present and replaceable; its installer runs before the item's), `keep` (present and replaceable, kept by `KeepExistingPrerequisites`), `none` (present and kept, no installer of its own, or the item is current so nothing is installed). An engine from before this field sends none; read it as `none` |
@@ -563,6 +565,60 @@ is not, nor is a public build from before `Edition` existed (its `Version` reads
 `0.5.1-v0.5.1-leia1-DEV+214.4278742`). Without that last condition such a copy, at the
 catalog's own number, would be reinstalled on every install or update of the item.
 
+### Updating a present prerequisite
+
+ADR-064 §6 Amendment 3. A front end can offer a newer **public** build of a prerequisite that is
+already there, also when the item that needs it is current. `list` reports it
+(`prerequisites[].update`), and **only `install <item> --update-prerequisites` does it**: a plain
+`install`, `install --default`, `ensure-for`, `displayxr-cli catalog`, the runtime installer and
+the bundle never do. The Dashboard passes the switch when its user presses that update.
+
+It is offered only when **all** of this is established:
+
+1. the entry has an `update` rule (component-catalog.md § Requires) and an asset that passes the
+   trust rules and names its licence;
+2. one group of `update.when` holds in full. The one entry that has the rule asks for the public
+   edition, so another edition is never offered one. A copy `replace` covers is left to `replace`;
+3. the installed build (the asset's `installed.path`) and `update.build` both read as
+   `<A.B.C>-v<A.B.C>[-rcN|-leiaN][-CHANNEL]+<counter>.<commit>`, and the catalog's is **newer**;
+4. the directory of its files (`update.files_in`) reads as an absolute path;
+5. `KeepExistingPrerequisites` is not set.
+
+**Which build is newer.** By `A.B.C`; inside one, release candidates by number, then the release.
+The counter, the commit and the channel order nothing: the counter is per platform and not proven to
+rise. Equal, older, a branch build, a build with no release tag, and two builds with no defined
+order (`-leiaN` against anything else of its `A.B.C`) mean **no offer**. Never a downgrade.
+
+**The run.** The licence is accepted first (44), then everything is downloaded and verified, then:
+
+1. the service is stopped, then the hosts it starts, looking again until none is left. The service
+   first: it starts a host that ended again within seconds;
+2. every `.exe` and `.dll` in the directory is opened for writing (nothing is written). One that
+   another program holds, after ten looks half a second apart, ends it with **49** and nothing changed: a silent
+   installer can skip a file it cannot replace and still report success;
+3. the build is written to `HKLM\SOFTWARE\DisplayXR\Catalog\PendingUpdates` (a REG_SZ named after
+   the prerequisite). If that fails, the installer is not started (52);
+4. the installer runs (it can take minutes). A failure is **30**. Either way the service and its hosts
+   are stopped once more: an app can have started them meanwhile, on the old files or a mix;
+5. the installed build is read again. Anything but the release that was asked for is **52**;
+6. the mark is removed, and the licence acceptance recorded.
+
+The service is started again at every ending, a failure too, if one was running before or during the
+update. A service that lives through the installer would keep a dead converter (`warming`, then
+`failed reason=load`) until it is restarted, which is why it is stopped and not left alone.
+
+**What 0 does not say.** It says that the new build is on the machine and the service was started, not
+that it converts. `dxr-get` loads no plug-in, so the front end asks the service: the Dashboard reports
+success only after `conv status --json` from the **service** shows a capability of the item `ready`
+(it warms one first with `conv warm <id> <task>`). When it fails, or cannot be asked, it says so.
+The Dashboard also runs no `displayxr-cli` of its own while the update runs: with the service stopped
+those would load the conversion plug-ins themselves and could hold the files.
+
+The mark is why a half-done update is never
+shown as done: while it is there, `list` keeps offering the build with `incomplete: true`, also when
+the installer had already written the new version, and the same command repairs it. It never widens
+the rules above. An ordinary install or replacement of the prerequisite removes it too.
+
 ## Downloads
 
 Every asset of a plan is fetched and verified **before the first installer runs**: the item's
@@ -644,6 +700,8 @@ those carries no uninstall command, and `uninstall` answers 43 for it.
 | 44 | a prerequisite's installer would run, and its licence is not accepted (§ Third-party licence acceptance). Nothing was installed. Judged before 50, so a front end asks before it asks for elevation |
 | 45 | installed, but the evidence of a licence acceptance (`AcceptedTerms`) could not be fully recorded (§ Third-party licence acceptance). The text will be asked for again |
 | 46, 47, 48, 51 | `vendor-setup` only: § A vendor's own installer |
+| 49 | `--update-prerequisites`: another program holds the prerequisite's files. Nothing was changed |
+| 52 | `--update-prerequisites`: the installer reported no error, and the new build is not what the machine records (or the update could not be tracked). Not updated |
 | 50 | installing or uninstalling needs an elevated process. For `uninstall` it is given only when nothing else stands in the way: 42 and 43 are answered first, elevated or not |
 
 Codes 0 to 40 and 50 mean what they meant for the schema-1 tool. `dxr-get` does not relaunch

@@ -260,6 +260,7 @@ public sealed class ComponentsPage : Page
         {
             sb.Append(i.Id).Append(i.State).Append(i.Installed).Append(i.Available).Append(i.Download).Append(i.Compatible)
               .Append(i.Detected).Append(i.Receipt);
+            foreach (var p in i.Prerequisites) sb.Append(p.Met).Append(p.Action).Append(p.NeedsAcceptance).Append(p.Update);
             if (RowOf(i) is { } row)
                 sb.Append(row.Licence).Append(row.LicenceSource).Append(row.LicenceExpires).Append(row.LicenceMessage)
                   .Append(row.LicencePurchaseUrl).Append(row.LicenceKeyActivation);
@@ -1051,6 +1052,7 @@ public sealed class ComponentsPage : Page
             else if (i.Unmet.FirstOrDefault(p => !p.Installable) is { } need && !i.IsInstalled)
                 col.Children.Add(U.Wrapped($"Works together with {need.Name}.", "meta"));
             if (row.MissingLine is { } missing) col.Children.Add(U.Wrapped(missing, "soft"));
+            if (row.PrereqUpdateLine is { } newer) col.Children.Add(U.Wrapped(newer, "soft"));
             if (Progress(i) is { } progress) col.Children.Add(progress);
         }
         var actions = U.Flow(10, 6);
@@ -1128,19 +1130,23 @@ public sealed class ComponentsPage : Page
             CatalogAction.OpenListing => LinkButton("Get it", i.Listing!, "primary", "sm"),
             CatalogAction.InstallPrerequisite => U.Button($"Install {i.MissingPrerequisite!.Name}",
                 () => _ = Ctx.RunCatalogAsync(CatalogVerb.Install, i), "primary", "sm"),
+            CatalogAction.UpdatePrerequisite => U.Button(
+                i.UpdatablePrerequisite is { Update.Incomplete: true } ? "Try again" : $"Update {i.UpdatablePrerequisite!.Name}",
+                () => _ = Ctx.RunCatalogAsync(CatalogVerb.Update, i), "primary", "sm"),
             _ => i.IsRuntime && i.HasUpdate ? LinkButton("Get the update", CatalogText.DownloadPage, "primary", "sm") : null,
         };
         if (b is null) return null;
-        if (action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite)
+        if (action is CatalogAction.Install or CatalogAction.Update or CatalogAction.InstallPrerequisite or CatalogAction.UpdatePrerequisite)
         {
             b.IsEnabled = !Busy;
             ToolTip.SetShowOnDisabled(b, true);
-            string size = i.SizeText is { } s ? $" ({s})" : "";
+            string size = (action == CatalogAction.UpdatePrerequisite ? i.UpdatablePrerequisite!.Update!.SizeText : i.SizeText) is { } s ? $" ({s})" : "";
             ToolTip.SetTip(b, Ctx.CatalogBackground is { } bg ? bg.Line
                 : Busy ? "One thing at a time: this starts when the current one is done."
                 : $"Downloads{size}, checks the publisher's signature and installs. Windows asks for permission once.");
             AutomationProperties.SetName(b, action == CatalogAction.InstallPrerequisite
                 ? $"Install {i.MissingPrerequisite!.Name}, which {i.Name} needs"
+                : action == CatalogAction.UpdatePrerequisite ? $"Update {i.UpdatablePrerequisite!.Name}, which {i.Name} uses"
                 : $"{(action == CatalogAction.Update ? "Update" : "Install")} {i.Name}");
         }
         else AutomationProperties.SetName(b, $"Get {i.Name}: opens its page in your browser");

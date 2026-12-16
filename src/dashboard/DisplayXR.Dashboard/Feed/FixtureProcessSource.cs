@@ -172,6 +172,11 @@ public sealed class FixtureProcessSource : IProcessSource
         var a = args.Args.ToArray();
         if (a is ["status", "--json"] && _lines.Length > 0)
             return Task.FromResult(new CliResult(0, Apply(_lines[0]), "", false, null));
+        // After a simulated update of what a converter needs: the service is back and the converter loads.
+        if (a is ["conv", "status", "--json"] && _classLists.ContainsKey("conv"))
+            return Task.FromResult(new CliResult(0, ConvStatus(), "", false, null));
+        if (a is ["conv", "warm", ..] && _classLists.ContainsKey("conv"))
+            return Task.FromResult(new CliResult(0, "ready (fixture)", "", false, null));
         if (_workspace is not null && a is ["workspace", ..])
             return Task.FromResult(Workspace(a));
         if (a is [var cv, "activate" or "activate-begin", ..] && _classLists.ContainsKey(cv))
@@ -185,6 +190,18 @@ public sealed class FixtureProcessSource : IProcessSource
         if (_screens.Count > 0 && a is ["dp", ..])
             return Task.FromResult(Dp(a));
         return _real.RunAsync(args, timeout, cancel);
+    }
+
+    private string ConvStatus()
+    {
+        lock (_gate)
+        {
+            var o = (JsonObject)_classLists["conv"].DeepClone();
+            o["source"] = "service";
+            int cap = 0;
+            foreach (var t in o["tasks"]!.AsArray()) { t!["cap_id"] = ++cap; t["state"] = "ready"; }
+            return o.ToJsonString();
+        }
     }
 
     /// <summary>A driver's settings from <c>dp-options-&lt;id&gt;.json</c>, read once and changed in memory by set / unset.</summary>

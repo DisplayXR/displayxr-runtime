@@ -312,6 +312,32 @@ install of our own signed package: same catalog, same checks, same permission pr
 
 Spec: dxr-get.md § A vendor's own installer, component-catalog.md § Requires.
 
+#### Amendment 3 (2026-12-14): offering an update of a present public prerequisite
+
+Asked for by the product owner: the Dashboard should offer the upgrade when there is one. Until now
+a present public build stayed as it was for good, because nothing but `replace` touched it and
+`replace` runs only with the item's own install.
+
+- **Offered, never done on its own.** The engine reports the newer build; only the user's click, as
+  `install <item> --update-prerequisites`, installs it. The "never upgrade" reason above still holds
+  for every unattended path, so setup programs, the bundle and a plain `install` leave it alone. A
+  prompt that comes to the user is left for later.
+- **Only with an established order.** Release candidates share `A.B.C`, so the catalog names the
+  whole build. Equal, older, a branch build or anything unreadable is no offer. The build counter
+  is not used: it is per platform and not proven to rise.
+- **Only the public edition.** Vendor-licensed editions are never offered one, internal ones stay
+  with Amendment 1, and `KeepExistingPrerequisites` switches the offer off.
+- **Success is what the machine records afterwards**, not the installer's exit code. An update that
+  was started and not verified stays marked, is said to the user, and is offered again.
+- **The service does not live through it.** On a real machine the vendor's installer, run over a live
+  install, left the running service with a converter that failed every frame until a restart. The
+  service is stopped before and after the installer and started at every ending, and the Dashboard
+  reports success only once the running service has the converter ready.
+- **A rule of its own rather than a wider `replace`.** A wider `replace` would have run unattended on
+  every client that already knows it. Older clients ignore `update`.
+
+Spec: dxr-get.md § Updating a present prerequisite, component-catalog.md § Requires.
+
 ### 7. Default converter
 
 The runtime installer and the bundle pull the **open conversion provider** by default. "Convert

@@ -595,6 +595,11 @@ REPLACE_KEYS = {
     "registry_sz_below": ("key", "value", "below"),
 }
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+# A build two copies can be ordered by (dxr-get's get_update.c reads the same, and nothing
+# else): `<A.B.C>-v<the same A.B.C>[-rcN|-leiaN][-CHANNEL]+<counter>.<commit>`.
+_NUM = r"(?:0|[1-9]\d{0,8})"
+BUILD_RE = re.compile(rf"^({_NUM}\.{_NUM}\.{_NUM})-v\1(?:-(?:rc|leia){_NUM})?(?:-[A-Z]+)?"
+                      rf"\+{_NUM}\.[0-9a-f]{{7,40}}\Z", re.ASCII)
 FLOOR_RE = re.compile(r"^>=\s*(\d+\.\d+\.\d+)$")
 HKLM_RE = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)\\.+", re.I)
 
@@ -1474,6 +1479,9 @@ V2_ITEMS = {
                                  "asset_re": r"NeurD-Runtime-[0-9][^/]*-leia-win64\.exe",
                                  "args": ["/S"],
                                  "registry_version": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\Version",
+                                 # Group 1 is the whole build, the same string the
+                                 # installer writes to `Version`: the entry's `update.build`.
+                                 "build_re": r"NeurD-Runtime-(.+)-leia-win64\.exe",
                                  # Its licence, published on the same release: becomes the
                                  # entry's `terms_url`, so the terms shown are those of the
                                  # build that is installed. The installer is run with /S,
@@ -1511,6 +1519,19 @@ V2_ITEMS = {
                          {"kind": "registry_sz_lacks", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                           "value": "Version", "substring": "-leia"}],
                     ],
+                },
+                # A public build already on the machine, older than the public build
+                # above: offered by a front end and installed only when its user asks
+                # (ADR-064 §6, Amendment 3). Only Edition `leia`, so never an OEM or
+                # internal edition; dxr-get compares the whole build (release candidates
+                # share their A.B.C) and offers nothing it cannot order. `files_in` is
+                # where the installer records its directory, looked at for held files.
+                # `build` is filled in from the resolved asset; without one the rule is
+                # left out.
+                "update": {
+                    "when": [[{"kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                               "value": "Edition", "equals": "leia"}]],
+                    "files_in": "HKLM\\SOFTWARE\\LeiaInc\\NeurD\\",
                 },
             },
         ],
@@ -1866,6 +1887,9 @@ def resolve_external_assets(verifier, download_dir):
                 "args": list(src["args"]),
                 "registry_version": src["registry_version"],
             }
+            build = re.fullmatch(src["build_re"], asset["name"]) if src.get("build_re") else None
+            if build:
+                out[name]["build"] = build.group(1)
             if terms:
                 out[name].update(terms)
     return out
@@ -2181,8 +2205,18 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
                     for cond in group:
                         if cond.get("below") == "@asset":
                             cond["below"] = win["version"]  # "older than what the catalog ships"
+                if "update" in ext:
+                    build = win.get("build", "")
+                    m = BUILD_RE.match(build)
+                    if m and m.group(1) == win["version"]:
+                        ext["update"]["build"] = build
+                    else:
+                        warn(f"{ext['name']}: build {build!r} of {win['file']} cannot be ordered against "
+                             "another; a present copy is not offered it")
+                        ext.pop("update")
             else:
                 ext.pop("replace", None)  # nothing to replace with: declared and detected only
+                ext.pop("update", None)
             requires.append(ext)
         if requires:
             item["requires"] = requires
@@ -2285,9 +2319,40 @@ def _replace_problems(where, req):
     for platform, a in assets.items():
         if vfrom is None and not str(((a or {}).get("installed") or {}).get("path", "")):
             out.append(f"{where}: {platform} asset has no `installed.path` (the version guard reads it)")
-    when = rep["when"]
+    return out + _when_problems(where, rep["when"])
+
+
+def _update_problems(where, req):
+    """An external requirement's `update` rule (component-catalog.md § Requires): `build`,
+    `when` and `files_in`, all of them, with an asset that is that build."""
+    up = req.get("update")
+    if up is None:
+        return []
+    where = f"{where} update"
+    if not isinstance(up, dict) or set(up) != {"build", "when", "files_in"}:
+        return [f"{where}: must be an object with exactly `build`, `when`, `files_in`"]
+    out = []
+    m = BUILD_RE.match(up["build"]) if isinstance(up["build"], str) else None
+    if not m:
+        out.append(f"{where}: build {up['build']!r} cannot be ordered against another build")
+    if not (_str(up["files_in"]) and HKLM_RE.match(up["files_in"])):
+        out.append(f"{where}: files_in must be an HKLM\\ value path")
+    assets = req.get("asset") or {}
+    if not assets:
+        out.append(f"{where}: needs an `asset` to update the copy with")
+    for platform, a in assets.items():
+        if m and (a or {}).get("version") != m.group(1):
+            out.append(f"{where}: {platform} asset is version {(a or {}).get('version')!r}, not build {up['build']!r}")
+        if not str(((a or {}).get("installed") or {}).get("path", "")):
+            out.append(f"{where}: {platform} asset has no `installed.path` (the installed build is read there)")
+    return out + _when_problems(where, up["when"])
+
+
+def _when_problems(where, when):
+    """The groups of a `replace` or `update` rule."""
+    out = []
     if not isinstance(when, list) or not when:
-        return out + [f"{where}: when must be a non-empty array of groups"]
+        return [f"{where}: when must be a non-empty array of groups"]
     for g, group in enumerate(when):
         if not isinstance(group, list) or not group:
             out.append(f"{where}.when[{g}]: a group is a non-empty array (an empty one would hold everywhere)")
@@ -2519,6 +2584,7 @@ def validate_v2(cat, forbidden_sha256=None):
             elif kind == "external":
                 problems += _detect_problems(f"{where} requires {req.get('name')!r} detect", req.get("detect"))
                 problems += _replace_problems(f"{where} requires {req.get('name')!r}", req)
+                problems += _update_problems(f"{where} requires {req.get('name')!r}", req)
                 for key in ("info_url", "terms_url"):
                     if key in req and not str(req[key]).startswith("https://"):
                         problems.append(f"{where} requires {req.get('name')!r}: {key} must be an https URL")

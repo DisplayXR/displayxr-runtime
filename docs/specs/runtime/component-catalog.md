@@ -434,6 +434,22 @@ An `external` entry has three supported forms:
   manifest) cannot carry them; `validate_v2` checks `replace` on its own: only `when`, no
   empty group, only these kinds with exactly their fields, and an `installed.path` on every
   platform's asset. A client that predates `replace` ignores it and keeps the copy.
+- **With `update`: a newer public build of a present copy can be offered** (ADR-064 §6
+  Amendment 3; dxr-get.md § Updating a present prerequisite). Unlike `replace` it is never done
+  with the item's install, only when a user asks:
+
+  ```json
+  "update": { "build": "0.5.2-v0.5.2-rc8-QA+231.d5393ea",
+              "when": [[ { "kind": "registry_sz_equals", "key": "HKLM\\SOFTWARE\\Vendor\\Runtime",
+                           "value": "Edition", "equals": "public" } ]],
+              "files_in": "HKLM\\SOFTWARE\\Vendor\\Runtime\\" }
+  ```
+
+  `build` is the asset's whole build, the string its installer writes at `installed.path`: release
+  candidates share their `A.B.C`, so `version` cannot tell them apart. `when` is as in `replace`.
+  `files_in` is the REG_SZ (a trailing `\` = a key's default value) that holds its directory. All three are
+  required, and `build` must be one the client can order and of the asset's `version`
+  (`validate_v2`). A client that predates `update` ignores it and offers nothing.
 
 **Every asset is resumed and verified** (the schema-1 tool's rule, applied to every asset of
 a plan since ADR-064 step 2). One item can now mean several downloads: its own asset and the assets of
@@ -1005,6 +1021,9 @@ Rules that follow from "never guessed":
   UAC. `Edition` `leia` or any other value is never replaced, nor is a copy
   newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
   generator writes `replace` only next to a resolved asset.
+  A present copy with `Edition` = `leia` (the public build) has the entry's `update` instead:
+  its `build` is the part of the asset's file name between `NeurD-Runtime-` and `-leia-win64.exe`.
+  A build that cannot be ordered (a branch build) gives a warning and an entry without `update`.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's
   `MinVersion`) and the `Version` value under `HKLM\SOFTWARE\LeiaInc\NeurD`, which NeurD's own
   installer writes. The rule's `note` says what it does not see. The Linux facts (below) are

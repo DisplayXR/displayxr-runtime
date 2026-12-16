@@ -229,6 +229,14 @@ had a tab of its own for one release (v2.69.4); it is now part of **Components**
   ("… is up to date. It is ready to use.") that stays until the next action, with nothing to
   dismiss. A failure (a declined permission prompt, each exit code as a sentence) is a notice on
   that row that stays until it is dismissed.
+- **A newer build of something an item needs** (dxr-get.md § Updating a present prerequisite) is
+  offered on that item's row once the item itself is current: "Update available", both builds, and
+  **Update &lt;its name&gt;**, after its licence. It counts as an update in the filter and the badge.
+  Which build is newer is the engine's to say, and only the engine's success is called one; after an
+  update that did not finish the row says so and offers **Try again**. For a converter's prerequisite
+  "up to date" comes only once the running service has the converter ready (`ConverterCheck`); a
+  converter that fails, or a service that did not come back, is said instead. No `displayxr-cli` of
+  the Dashboard's runs until the engine has ended (`PausableProcessSource`).
 - **When the catalog cannot be read** (offline, refused, the engine missing, a platform with no
   engine) one banner at the top says so, with **Try again** or the Download page. Everything
   installed stays below and works as usual. Rows from the last catalog read in this session are
