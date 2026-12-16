@@ -57,7 +57,8 @@ per position and an overall `report.json`.
 - **Optional, for live runs: an NVIDIA GPU** with `pip install cupy-cuda12x
   nvidia-nvimgcodec-cu12`. The frame analysis then runs on the GPU (JPEG decode, marker
   tracking, warp and sums), about 10 ms a frame, so `--live` keeps up with the camera's
-  30 fps. `--live` needs them: without them it stops at once with a message. `--sweep`
+  30 fps. `--live` needs them: without them, or with `WEAVE_QA_GPU=0`, it stops at once
+  with a message. `--sweep`
   (analysed after the recording) runs without them, or with `WEAVE_QA_GPU=0`, on the CPU.
 - **Optional: `native\build.bat`** builds `wqa_native.dll` (MSVC) for the per-frame math
   that is left on the CPU. Without it a numpy fallback is used (`WEAVE_QA_NATIVE=0` forces
