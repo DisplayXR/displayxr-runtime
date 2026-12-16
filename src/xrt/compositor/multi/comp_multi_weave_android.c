@@ -1328,6 +1328,11 @@ weave_pf_publish(struct multi_compositor *mc,
                  bool joins_previous,
                  struct comp_weave_pf_statement *out_all)
 {
+	// v23: every frame's start counts for the caller's frame interval.
+	if (!joins_previous) {
+		comp_weave_ndt_note_frame(&mc->weave.pf_ndt, weave_start_ns);
+	}
+	U_ZERO(&mc->weave.pf_display);
 	if (!mc->weave.pf_seen) {
 		return 0;
 	}
@@ -1383,6 +1388,17 @@ weave_pf_publish(struct multi_compositor *mc,
 	}
 	comp_weave_pf_note_publish(&mc->weave.pf, source);
 	xrt_display_processor_vk_set_predicted_scanout((struct xrt_display_processor_vk *)mc->weave.dp, horizon_ns);
+	if (source != COMP_WEAVE_PF_SOURCE_NONE && horizon_ns != 0) {
+		// v23: the caller gets back exactly what the DP was told, plus the
+		// next frame's (comp_weave_next_display.h).
+		const uint64_t period_ns = comp_weave_pf_published_period(&mc->weave.pf, source);
+		const uint64_t display_ns = weave_start_ns + horizon_ns;
+		mc->weave.pf_display.valid = 1u;
+		mc->weave.pf_display.display_time_ns = (int64_t)display_ns;
+		mc->weave.pf_display.next_display_time_ns = (int64_t)comp_weave_ndt_next_display(
+		    display_ns, period_ns, comp_weave_ndt_median_interval(&mc->weave.pf_ndt));
+		mc->weave.pf_display.refresh_period_ns = (int64_t)period_ns;
+	}
 
 	if (weave_start_ns - mc->weave.pf_last_log_ns > WEAVE_PF_LOG_PERIOD_NS) {
 		mc->weave.pf_last_log_ns = weave_start_ns;
@@ -1485,6 +1501,29 @@ comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struc
 		}
 	}
 	os_mutex_unlock(&mc->weave.mutex);
+}
+
+bool
+comp_multi_weave_android_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&mc->weave.mutex);
+	// A prediction for an older fence than the one just returned is stale.
+	const bool ok = mc->weave.pf_display_fence != 0 && mc->weave.pf_display_fence == mc->weave.fence_value &&
+	                mc->weave.pf_display.valid != 0;
+	if (ok) {
+		*out = mc->weave.pf_display;
+	}
+	os_mutex_unlock(&mc->weave.mutex);
+	return ok;
 }
 
 //! CPU-wait a sync_file (readable once signalled), bounded, and close it.
@@ -3016,6 +3055,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 	struct comp_weave_pf_statement weave_stated_all; // ... and what every predictor said
 	U_ZERO(&weave_stated_all);
 	const bool weave_joins = comp_weave_pf_begin_submit(&mc->weave.pf, weave_frame_first);
+	U_ZERO(&mc->weave.pf_display);                    // v23: filled by weave_pf_publish when this weave publishes
 	struct comp_multi_weave_android_frame *fr = NULL; // this submit's ring slot
 	uint32_t fr_index = 0;
 	// Stage stamps (0 = not reached): previous-slot GPU wait, record start,
@@ -4290,6 +4330,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		// v21: the caller's present feedback names this frame by this value.
 		comp_weave_pf_record_weave(&mc->weave.pf, mc->weave.fence_value, weave_start_ns, weave_stated_ns,
 		                           &weave_stated_all, weave_joins);
+		mc->weave.pf_display_fence = mc->weave.fence_value; // v23: pf_display is this weave's
 		weave_pf_trace(mc, weave_start_ns, &weave_stated_all, weave_joins);
 		mc->weave.last_submit_ns = os_monotonic_get_ns(); // #1278 idle tracking
 		if (mc->weave.idle_released) {

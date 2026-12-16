@@ -1899,6 +1899,17 @@ uint32_t
 comp_d3d11_service_weave_segment_count(struct xrt_compositor *xc);
 
 /*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR): the display time predicted
+ * for the present-owner weave this session's last weave_submit ran, and for its
+ * next submit — the horizon published to the display processor from the
+ * caller's present feedback (grid by default; DXR_WEAVE_PF_QUEUE /
+ * DXR_WEAVE_PF_GRID choose, DXR_WEAVE_PRESENT_FEEDBACK=0 switches it off).
+ * Monotonic ns. False (and @p out zeroed) when that weave published nothing.
+ */
+bool
+comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
+
+/*!
  * XR_DXR_weave v12 §5e on Windows (ADR-060 R3): the window origin the last
  * ACCEPTED submit of @p xc was phased for, desktop-absolute device px, with its
  * serial (monotonic, >= 1). Known only when the client's weave DP is windowless

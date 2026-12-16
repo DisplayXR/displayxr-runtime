@@ -53,6 +53,7 @@
 #include "util/comp_layer_view_camera.h"
 #include "util/comp_dp_factory.h"
 #include "util/comp_weave_present_feedback.h" // XR_DXR_weave v21 on the Windows present-owner route
+#include "util/comp_weave_next_display.h"     // XR_DXR_weave v23: the next submit's display time
 
 /*!
  * One output route's present-feedback predictor (XR_DXR_weave v21/v22) and the
@@ -72,6 +73,13 @@ struct svc_weave_pf_route
 	uint64_t stated_ns; //!< scan-out stated to the DP for it, 0 = none
 	uint64_t last_log_ns;
 	struct comp_weave_pf_statement all; //!< what every predictor said for this weave
+	//! v23: the caller's frame intervals, for the next submit's display time
+	struct comp_weave_ndt ndt;
+	//! v23: the display time of the weave svc_pf_begin_weave started (monotonic ns)
+	struct xrt_weave_display_time pending;
+	//! v23: the same, once svc_weave_pf_record gave it a fence value
+	struct xrt_weave_display_time published;
+	uint64_t published_fence; //!< the fence value @ref published belongs to, 0 = none
 };
 // Multi-screen M6/M3 on the service path: the in-process segment manager and
 // the shared routing / publish helpers.
@@ -15604,7 +15612,27 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
 	}
 	r->start_ns = pf_start_ns;
 	r->stated_ns = pf_horizon_ns != 0 ? pf_start_ns + pf_horizon_ns : 0;
-	(void)c;
+
+	// v23: the display time the caller gets back is the PUBLISHED prediction,
+	// and only one that came from present feedback (not the fixed start
+	// horizon before the first report). The next submit's is this one plus the
+	// caller's frame interval in whole refresh periods (comp_weave_next_display.h).
+	if (!r->joins) {
+		comp_weave_ndt_note_frame(&r->ndt, pf_start_ns);
+	}
+	U_ZERO(&r->pending);
+	if (r->seen && source != COMP_WEAVE_PF_SOURCE_NONE && pf_horizon_ns != 0) {
+		uint64_t period_ns = comp_weave_pf_published_period(&r->pf, source);
+		if (period_ns == 0 && c != nullptr && c->sys != nullptr && c->sys->refresh_rate > 0.0f) {
+			period_ns = (uint64_t)((double)U_TIME_1S_IN_NS / (double)c->sys->refresh_rate);
+		}
+		const uint64_t display_ns = pf_start_ns + pf_horizon_ns;
+		r->pending.valid = 1u;
+		r->pending.display_time_ns = (int64_t)display_ns;
+		r->pending.next_display_time_ns = (int64_t)comp_weave_ndt_next_display(
+		    display_ns, period_ns, comp_weave_ndt_median_interval(&r->ndt));
+		r->pending.refresh_period_ns = (int64_t)period_ns;
+	}
 	return pf_horizon_ns;
 }
 
@@ -15615,6 +15643,8 @@ svc_weave_pf_record(struct d3d11_service_compositor *c, struct svc_weave_pf_rout
 	comp_weave_pf_record_weave(&r->pf, fence_value, r->start_ns, r->stated_ns, r->seen ? &r->all : nullptr,
 	                           r->joins);
 	c->render.weave_pf_reports = r;
+	r->published = r->pending;
+	r->published_fence = fence_value;
 }
 
 //! Resolve the flip that carried @p log's last weave. No-op when the presenter
@@ -35108,6 +35138,27 @@ comp_d3d11_service_weave_get_segments(struct xrt_compositor *xc, struct xrt_segm
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
 	*out = c->weave_seg_out;
 	return out->count > 0;
+}
+
+extern "C" bool
+comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	// Written by this session's own weave_submit (same IPC thread, before this
+	// call); a prediction for an older fence than the one just returned is stale.
+	const struct svc_weave_pf_route *r = &c->render.weave_pf_weave;
+	if (r->published_fence == 0 || r->published_fence != c->render.weave_fence_value || r->published.valid == 0) {
+		return false;
+	}
+	*out = r->published;
+	return true;
 }
 
 extern "C" uint32_t

@@ -50,6 +50,7 @@
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
 #include "util/comp_weave_pf_trace.h"
+#include "util/comp_weave_next_display.h"
 #include "util/comp_weave_stage_stats.h"
 #include "xrt/xrt_display_metrics.h"
 #endif
@@ -1075,6 +1076,11 @@ struct multi_compositor
 		uint64_t pf_last_bad_ns; //!< last out-of-bounds horizon logged (not published)
 		bool pf_bad;             //!< the residual is out of bounds now (WARN on the good->bad edge only)
 		bool pf_grid_logged;     //!< the one-time WARN for the first grid-snapped horizon
+		struct comp_weave_ndt pf_ndt; //!< v23: the caller's frame intervals
+		//! v23: the display time published for the weave weave_pf_publish last
+		//! ran (monotonic ns), valid 0 = nothing published
+		struct xrt_weave_display_time pf_display;
+		uint64_t pf_display_fence; //!< the fence value @ref pf_display belongs to, 0 = none
 		bool sync_import_warned; //!< the acquire sync_file import failure WARN was logged
 		//! @}
 
@@ -2110,6 +2116,16 @@ comp_multi_weave_android_set_sync(struct xrt_compositor *xc, int acquire_fence_f
  */
 void
 comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
+
+/*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR): the display time published
+ * to the display processor for this session's last submit (the queue-aware
+ * target, else the grid's, else the median's) and the next submit's, in
+ * monotonic ns. False (and @p out zeroed) when that weave published nothing:
+ * no accepted report yet, none recently, or `debug.dxr.weave_present_feedback=0`.
+ */
+bool
+comp_multi_weave_android_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
 
 /*!
  * Collect the release sync_file of the submit that followed
