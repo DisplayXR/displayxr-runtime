@@ -259,6 +259,20 @@
  * the lens was aimed for the processor's default horizon however long the
  * caller held the frame before presenting it.
  *
+ * Predicted display time (SPEC_VERSION 23). XrWeaveOutputDisplayTimeDXR,
+ * chained on XrWeaveOutputDXR::next, returns in the submit's own reply the
+ * scan-out time the runtime predicts for THIS submit's woven frame and for the
+ * session's NEXT submit, as XrTime. A present-owner that hands its content a
+ * time to predict the viewer for (a page asking for eye positions, an engine
+ * extrapolating a pose) can then use the real display time of the frame it
+ * renders next instead of a fixed look-ahead. It is the prediction the runtime
+ * already publishes to its display processor from v21/v22 present feedback, so
+ * @c valid is XR_FALSE until a present report has been accepted, when the
+ * reports stop, and on engines that do not act on present feedback (macOS,
+ * desktop Linux); the caller then keeps its own horizon. Filled by the Windows
+ * D3D11 service and the Android engine. A caller that does not chain the struct
+ * sees no change.
+ *
  * Android sync_file fences (SPEC_VERSION 20). No new structure: from v20 the
  * Android engine accepts v10's XrWeaveSubmitSyncDXR and XrWeaveOutputSyncDXR on
  * an AHardwareBuffer submit (no dma-buf descriptor — the AHardwareBuffer IS the
@@ -382,7 +396,7 @@ extern "C" {
 #endif
 
 #define XR_DXR_weave 1
-#define XR_DXR_weave_SPEC_VERSION 22
+#define XR_DXR_weave_SPEC_VERSION 23
 #define XR_DXR_WEAVE_EXTENSION_NAME "XR_DXR_weave"
 
 // Reserved 1004999190..199. Final values reconcile with the Khronos registry
@@ -427,6 +441,8 @@ extern "C" {
 #define XR_TYPE_WEAVE_OUTPUT_RECT_PARTS_DXR        ((XrStructureType)1004999292)
 // Spec v21: when earlier woven frames were presented (present-owner -> runtime).
 #define XR_TYPE_WEAVE_SUBMIT_PRESENT_FEEDBACK_DXR  ((XrStructureType)1004999293)
+// Spec v23: predicted display time of this submit and the next (runtime -> present-owner).
+#define XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR      ((XrStructureType)1004999294)
 
 //! Upper bound on eye positions carried by XrWeaveSubmitInfoDXR (mirrors the
 //! runtime's XRT_MAX_VIEWS). Phase 1: carried but unused.
@@ -1258,6 +1274,46 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
     uint32_t                       entryCount; //!< 0..XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR
     XrWeavePresentFeedbackEntryDXR entries[XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR];
 } XrWeaveSubmitPresentFeedbackDXR;
+
+/*!
+ * @brief Predicted display time of this submit's frame and of the next (spec v23).
+ *
+ * Chain onto XrWeaveOutputDXR::next of xrWeaveSubmitDXR. The runtime fills it
+ * from the scan-out prediction it learns from the caller's present feedback
+ * (XrWeaveSubmitPresentFeedbackDXR): the vsync this submit's woven frame is
+ * predicted to be presented at, by the same predictor whose horizon the display
+ * processor aims the lens with.
+ *
+ *  - CLOCK. XrTime, the runtime's OpenXR time (the clock of xrWaitFrame's
+ *    predictedDisplayTime and of xrLocateViews), not the present-feedback
+ *    clock. Convert with the platform's time-conversion extension if needed.
+ *  - @c displayTime is the predicted scan-out of THIS submit's woven frame.
+ *  - @c nextDisplayTime is the predicted scan-out of the session's NEXT submit:
+ *    @c displayTime plus @c refreshPeriod times k, where k is the session's
+ *    typical submit interval in refreshes (the median interval between the
+ *    starts of its recent frames, rounded to the nearest whole period, at
+ *    least 1). A caller rendering at the panel rate gets one period; one
+ *    rendering every other refresh gets two. The submits of one frame split
+ *    over several submits (XrWeaveSubmitInfoDXR::firstChunk) count as one.
+ *    When the period is unknown it is @c displayTime plus that median
+ *    interval, or @c displayTime while there is no interval yet.
+ *  - @c refreshPeriod is the panel period the prediction uses, 0 if unknown.
+ *  - @c valid XR_FALSE: no prediction for this submit (no present report
+ *    accepted yet, none recently, present feedback switched off, a prediction
+ *    out of bounds, or an engine that does not act on present feedback). The
+ *    three times are then 0 and the caller falls back to its own horizon.
+ *
+ * A pre-v23 runtime leaves an unknown output struct untouched, so a caller
+ * initialises @c valid to XR_FALSE (or gates on extensionVersion >= 23).
+ */
+typedef struct XrWeaveOutputDisplayTimeDXR {
+    XrStructureType    type;            //!< XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR
+    void* XR_MAY_ALIAS next;
+    XrBool32           valid;           //!< XR_FALSE: no prediction, keep the caller's own horizon
+    XrTime             displayTime;     //!< predicted scan-out of THIS submit's woven frame
+    XrTime             nextDisplayTime; //!< predicted scan-out of the session's NEXT submit
+    XrDuration         refreshPeriod;   //!< the panel period the prediction uses, 0 = unknown
+} XrWeaveOutputDisplayTimeDXR;
 
 /*!
  * @brief One screen's segment of the bound window (spec v19, #1884).
