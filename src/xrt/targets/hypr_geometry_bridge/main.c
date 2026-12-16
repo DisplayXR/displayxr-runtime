@@ -22,8 +22,13 @@
  * - wgeom_bus only signals WindowsChanged when the text changes, so polling
  *   is quiet on the bus.
  *
- * If the compositor goes away (a Hyprland restart), it serves an empty
- * snapshot and reconnects every 2 s, re-resolving the instance. Like every
+ * A request that times out or fails (a hotplug, a modeset, heavy load) keeps
+ * the last snapshot and is retried on the next tick; the geometry is only
+ * blanked if requests keep failing for HGB_STALE_NS.
+ *
+ * If the compositor goes away (a Hyprland restart: the event socket closes),
+ * it serves an empty snapshot and reconnects every 2 s, re-resolving the
+ * instance. Like every
  * bridge it steps aside for a real publisher (NameLost) and refuses to start
  * outside a Hyprland session (DXR_HGB_ANY_DESKTOP=1 overrides).
  *
@@ -52,6 +57,9 @@
 #define HGB_FLOATING_POLL_NS (50 * 1000000LL)
 #define HGB_IDLE_POLL_NS (1000 * 1000000LL)
 #define HGB_RECONNECT_NS (2000 * 1000000LL)
+//! Requests failing for this long, with the event socket still open, count as
+//! a hung compositor: stop serving a snapshot nobody can vouch for.
+#define HGB_STALE_NS (5000 * 1000000LL)
 
 static volatile sig_atomic_t g_quit = 0;
 
@@ -81,6 +89,7 @@ struct hgb
 	bool floating;
 	int64_t last_refresh;
 	int64_t next_reconnect;
+	int64_t request_failing_since; //!< 0 while requests succeed
 	bool warned_build;
 };
 
@@ -95,6 +104,7 @@ disconnect(struct hgb *h, const char *why)
 	h->ev_len = 0;
 	h->dir[0] = '\0';
 	h->floating = false;
+	h->request_failing_since = 0;
 	wgeom_bus_publish(h->bus, WGEOM_EMPTY_SNAPSHOT);
 	h->next_reconnect = now_ns() + HGB_RECONNECT_NS;
 }
@@ -126,9 +136,21 @@ refresh(struct hgb *h)
 	if (clients == NULL || monitors == NULL) {
 		free(clients);
 		free(monitors);
-		disconnect(h, "request socket");
+		// One slow or failed reply is not Hyprland going away (its event socket
+		// would close): keep the last snapshot and try again on the next tick.
+		// Only a run of failures blanks the geometry.
+		const int64_t now = now_ns();
+		if (h->request_failing_since == 0) {
+			h->request_failing_since = now;
+		}
+		if (now - h->request_failing_since >= HGB_STALE_NS) {
+			disconnect(h, "request socket not answering");
+		} else {
+			h->dirty = true; // retry on the next tick
+		}
 		return;
 	}
+	h->request_failing_since = 0;
 	struct hgb_snapshot_info info;
 	char *snap = hgb_build_snapshot(clients, monitors, &info);
 	free(clients);
