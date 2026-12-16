@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -64,9 +65,12 @@ patch32(std::vector<uint8_t> &b, size_t at, uint32_t v)
 	}
 }
 
-//! A minimal uncompressed YUY2 AVI: @p frames frames of a bright texture.
+/*!
+ * A minimal uncompressed YUY2 AVI: @p frames frames of a bright texture, or
+ * with @p still the same frame every time, chroma varying too (#3043).
+ */
 std::vector<uint8_t>
-make_yuy2_avi(uint32_t w, uint32_t h, uint32_t frames, uint32_t fps)
+make_yuy2_avi(uint32_t w, uint32_t h, uint32_t frames, uint32_t fps, bool still = false)
 {
 	const uint32_t frame_bytes = w * h * 2;
 	std::vector<uint8_t> f;
@@ -147,12 +151,13 @@ make_yuy2_avi(uint32_t w, uint32_t h, uint32_t frames, uint32_t fps)
 			for (uint32_t x = 0; x < w; x += 2) {
 				// Bright everywhere (luma 110..210): any black bar is unmistakable.
 				auto lum = [&](uint32_t px) {
-					return (uint8_t)(160 + 50 * std::sin(px * 0.21 + n) * std::cos(y * 0.17));
+					return (uint8_t)(160 + 50 * std::sin(px * 0.21 + (still ? 0 : n)) *
+					                           std::cos(y * 0.17));
 				};
 				f.push_back(lum(x));
-				f.push_back(128);
+				f.push_back(still ? (uint8_t)(128 + 60 * std::sin(x * 0.05 + y * 0.03)) : 128);
 				f.push_back(lum(x + 1));
-				f.push_back(128);
+				f.push_back(still ? (uint8_t)(128 + 60 * std::cos(x * 0.04 - y * 0.06)) : 128);
 			}
 		}
 	}
@@ -248,6 +253,153 @@ TEST_CASE("uvc capture (MF): a scaled output is a plain resize, never letterboxe
 		CHECK(right > 0.8 * centre);
 		b.close(h);
 	}
+	_putenv_s("DXR_STEREO_CAMERA_UVC_DECODER", "");
+	std::remove(path.c_str());
+}
+
+TEST_CASE("uvc capture (MF): the GPU remap matches the CPU remap exactly", "[uvc_capture_mf]")
+{
+	// #3043: the hardware path remaps with the rectifier's tap LUTs before its
+	// readback. A still AVI, so the frame read before the remap is the input
+	// of the remapped one; the CPU remaps that and every byte must agree.
+	const uint32_t W = 1280, H = 720; // SBS: two 640x720 eyes
+	char tmp[MAX_PATH];
+	GetTempPathA(sizeof(tmp), tmp);
+	std::string path = std::string(tmp) + "dxr_tests_uvc_remap.avi";
+	std::vector<uint8_t> avi = make_yuy2_avi(W, H, 90, 30, true);
+	FILE *fp = std::fopen(path.c_str(), "wb");
+	REQUIRE(fp != nullptr);
+	std::fwrite(avi.data(), 1, avi.size(), fp);
+	std::fclose(fp);
+
+	u_stereo_uvc_backend b;
+	REQUIRE(os_uvc_capture_backend(&b));
+	REQUIRE(b.set_remap != nullptr);
+	const std::string id = "file:" + path;
+	u_stereo_uvc_mode modes[8];
+	if (b.list_modes(b.ctx, id.c_str(), modes, 8) == 0) {
+		std::remove(path.c_str());
+		SKIP("Media Foundation cannot read the test AVI here");
+	}
+	_putenv_s("DXR_STEREO_CAMERA_UVC_DECODER", "hardware");
+	void *h = nullptr;
+	if (!b.open(b.ctx, id.c_str(), &modes[0], W, H, &h)) {
+		_putenv_s("DXR_STEREO_CAMERA_UVC_DECODER", "");
+		std::remove(path.c_str());
+		SKIP("no hardware decode path on this machine");
+	}
+
+	// A real rectification: rotated, distorted, a vertical offset, black corners.
+	u_stereo_rectify_input in;
+	std::memset(&in, 0, sizeof(in));
+	in.width = W / 2;
+	in.height = H;
+	for (int e = 0; e < 2; e++) {
+		in.eye[e].fx = in.eye[e].fy = 520.0 + 6.0 * e;
+		in.eye[e].cx = 320.0 + 4.0 * e;
+		in.eye[e].cy = 360.0 - 7.0 * e;
+		in.eye[e].model = U_STEREO_RECTIFY_MODEL_RADTAN5;
+		in.eye[e].d[0] = -0.12 + 0.02 * e;
+		in.eye[e].d[1] = 0.03;
+	}
+	const double rv[3] = {0.01, -0.02, 0.015};
+	u_stereo_rectify_rodrigues(rv, in.R);
+	in.T[0] = -60.0;
+	in.T[1] = 1.0;
+	in.v_offset = 0.004;
+	u_stereo_rectify_result geo;
+	REQUIRE(u_stereo_rectify_compute(&in, &geo));
+	u_stereo_rectify_lut lut[2];
+	std::memset(lut, 0, sizeof(lut));
+	REQUIRE(u_stereo_rectify_lut_init_ex(&lut[0], &geo, 1, 0, false));
+	REQUIRE(u_stereo_rectify_lut_init_ex(&lut[1], &geo, 2, 0, false));
+	REQUIRE(lut[0].taps != nullptr);
+	REQUIRE(lut[1].taps != nullptr);
+	// The alpha = 0 crop leaves no black: blank a corner so the border path is covered too.
+	for (uint32_t p = 0; p < 2; p++) {
+		for (uint32_t y = 0; y < (64u >> p); y++) {
+			for (uint32_t x = 0; x < (64u >> p); x++) {
+				lut[p].taps[(size_t)y * lut[p].width + x].sx = -1;
+			}
+		}
+	}
+
+	auto read = [&](u_stereo_uvc_raw_frame &r) {
+		for (int i = 0; i < 40; i++) {
+			uint32_t rr = b.read(h, 500ll * 1000 * 1000, &r);
+			if (rr == U_STEREO_UVC_READ_OK) {
+				return true;
+			}
+			if (rr == U_STEREO_UVC_READ_ERROR) {
+				return false;
+			}
+		}
+		return false;
+	};
+	u_stereo_uvc_raw_frame r;
+	REQUIRE(read(r));
+	REQUIRE(r.remap_generation == 0);
+	REQUIRE(r.width == W);
+	REQUIRE(r.height == H);
+	std::vector<uint8_t> raw((size_t)W * H * 3 / 2);
+	for (uint32_t y = 0; y < H; y++) {
+		std::memcpy(&raw[(size_t)y * W], r.planes[0] + (size_t)y * r.pitches[0], W);
+	}
+	for (uint32_t y = 0; y < H / 2; y++) {
+		std::memcpy(&raw[(size_t)(H + y) * W], r.planes[1] + (size_t)y * r.pitches[1], W);
+	}
+	std::vector<uint8_t> want(raw.size());
+	u_stereo_rectify_lut_apply(&lut[0], 1, raw.data(), W, want.data(), W);
+	u_stereo_rectify_lut_apply(&lut[1], 2, raw.data() + (size_t)W * H, W, want.data() + (size_t)W * H, W);
+
+	u_stereo_uvc_remap rm = {};
+	rm.generation = 7;
+	rm.width = W;
+	rm.height = H;
+	rm.taps[0] = lut[0].taps;
+	rm.taps[1] = lut[1].taps;
+	if (!b.set_remap(h, &rm)) {
+		b.close(h);
+		u_stereo_rectify_lut_fini(&lut[0]);
+		u_stereo_rectify_lut_fini(&lut[1]);
+		_putenv_s("DXR_STEREO_CAMERA_UVC_DECODER", "");
+		std::remove(path.c_str());
+		SKIP("this device cannot remap (no NV12 shader reads)");
+	}
+	bool got = false;
+	for (int i = 0; i < 10 && !got; i++) {
+		REQUIRE(read(r));
+		got = r.remap_generation == 7;
+	}
+	REQUIRE(got);
+	uint64_t diff = 0, maxd = 0;
+	for (uint32_t p = 0; p < 2; p++) {
+		const uint8_t *w0 = want.data() + (p == 0 ? 0 : (size_t)W * H);
+		for (uint32_t y = 0; y < (H >> p); y++) {
+			for (uint32_t x = 0; x < W; x++) {
+				const int d = std::abs((int)r.planes[p][(size_t)y * r.pitches[p] + x] -
+				                       (int)w0[(size_t)y * W + x]);
+				diff += d != 0 ? 1 : 0;
+				maxd = (uint64_t)d > maxd ? (uint64_t)d : maxd;
+			}
+		}
+	}
+	std::printf("[uvc remap] GPU vs CPU: %llu differing byte(s), max |d| %llu\n", (unsigned long long)diff,
+	            (unsigned long long)maxd);
+	CHECK(diff == 0);
+
+	// Off again: the decoded frames come back.
+	REQUIRE(b.set_remap(h, nullptr));
+	got = false;
+	for (int i = 0; i < 10 && !got; i++) {
+		REQUIRE(read(r));
+		got = r.remap_generation == 0;
+	}
+	CHECK(got);
+
+	b.close(h);
+	u_stereo_rectify_lut_fini(&lut[0]);
+	u_stereo_rectify_lut_fini(&lut[1]);
 	_putenv_s("DXR_STEREO_CAMERA_UVC_DECODER", "");
 	std::remove(path.c_str());
 }

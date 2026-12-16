@@ -154,7 +154,7 @@ if(WIN32)
 	# types; mfreadwrite: the source reader; mfuuid: the MF GUIDs.
 	# d3d11 + dxgi: the hardware MJPEG decode path (IMFDXGIDeviceManager on the
 	# adapter that has a hardware MJPEG decoder MFT; staging readback).
-	target_link_libraries(aux_os_uvc PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi)
+	target_link_libraries(aux_os_uvc PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 	# Desktop Linux: V4L2 (kernel uapi headers only) + an MJPEG decoder that
 	# dlopens libturbojpeg when present and otherwise uses the in-tree
