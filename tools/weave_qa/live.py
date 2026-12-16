@@ -215,6 +215,14 @@ def window_now(per_frame, fps, window_s, panel_mm, focal):
     return out
 
 
+def newest_frames(per_frame, top, fps, window_s):
+    """The newest window_s of frames, oldest first, as window_now needs them: the live loop's work per
+    update stays the same however long the run is (the whole run was rebuilt every update, so an
+    hours-long run slowed down and dropped more frames by the hour)."""
+    n = int(round(window_s * fps))
+    return [per_frame.get(i, []) for i in range(max(0, top - n + 1), top + 1)]
+
+
 def state_of(L, R, limit):
     if L is None or R is None:
         vals = [v for v in (L, R) if v is not None]
@@ -347,6 +355,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     rt.start()
 
     per_frame = {}                              # camera frame index -> records
+    top = -1                                    # newest frame index in per_frame
     refl = {}                                   # camera frame index -> (lens records with a reflection, lens records)
     last_im, last_recs = None, []
     focal = focal_guess                         # fixed: estimates from a few frames scatter 1.7k..4.5k px
@@ -381,6 +390,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         busy += time.perf_counter() - t0
         for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
+            top = max(top, i)
             if (live_guide is not None and live_guide.reflections) or go_idx is None:
                 rs = [r for r in per_frame[i] if r.get("xt") is not None]   # off unless asked for, or the
                 refl[i] = (sum(_reflected(r) for r in rs), len(rs))        # start gate's room check
@@ -390,8 +400,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         now = time.perf_counter() - t_start
         if go_idx is None and now - last_gate >= 0.1:
             last_gate = now
-            top = max(per_frame)
-            gw = window_now([per_frame.get(i, []) for i in range(top + 1)], fps, window_s, panel_mm, focal)
+            gw = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
             n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
             seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
@@ -424,9 +433,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         # up with the camera, never fewer than 10 (the old fixed rate) while frames are waiting
         if live_guide is not None and per_frame and since >= live_guide.period and (q.empty() or since >= 0.1):
             last_guide = now
-            top = max(per_frame)
-            seq = [per_frame.get(i, []) for i in range(top + 1)]
-            gw = window_now(seq, fps, window_s, panel_mm, focal)
+            gw = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
             n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
             seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
@@ -445,12 +452,11 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 print(f"       cue: {cue}", flush=True)
         if now - last_print >= 0.25:
             last_print = now
-            seq = [per_frame.get(i, []) for i in range(max(per_frame) + 1)]
-            w = window_now(seq, fps, window_s, panel_mm, focal)
+            w = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             fmt = lambda v: "   --" if v is None else (">999" if v > 999 else f"{v:6.1f}")  # noqa: E731
             cam = w["camera"]
             cams = "" if cam is None else f"{cam[0]:+5.0f} {cam[1]:+5.0f} {cam[2]:5.0f}"
-            print(f"{max(per_frame) / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
+            print(f"{top / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
                   f"{state_of(w['L'], w['R'], limit):<30} {q.qsize():>6} {stats['dropped']:>7} "
                   f"{1000 * busy / max(1, n_done):12.1f}", flush=True)
     wall = time.perf_counter() - t_start
