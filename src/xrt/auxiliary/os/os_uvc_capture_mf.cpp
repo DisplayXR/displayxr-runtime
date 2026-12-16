@@ -64,6 +64,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d10.h> // ID3D10Multithread
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -667,6 +668,24 @@ struct mf_handle
 	int64_t ring_t[RING] = {};
 	int pend[RING] = {}; //!< slots whose copy is queued, not yet returned (oldest first)
 	int npend = 0;
+	//! #3043: the remap generation of each slot's copy (0 = the decoded frame, in ring[]).
+	uint64_t ring_gen[RING] = {};
+	//! #3043: a remapped slot's planes (staging R8_UINT / R8G8_UINT) instead of ring[].
+	ID3D11Texture2D *ring_y[RING] = {};
+	ID3D11Texture2D *ring_uv[RING] = {};
+
+	// #3043 remap (set_remap): the decoded frame copied into a shader-readable
+	// NV12 texture, remapped by the taps into one texture per plane.
+	uint64_t rm_gen = 0; //!< 0 = off
+	ID3D10Multithread *mt = nullptr;
+	ID3D11ComputeShader *rm_cs[2] = {};
+	ID3D11Texture2D *rm_in = nullptr;
+	ID3D11ShaderResourceView *rm_in_srv[2] = {};
+	ID3D11ShaderResourceView *rm_taps_srv[2] = {};
+	ID3D11Texture2D *rm_out[2] = {};
+	ID3D11UnorderedAccessView *rm_out_uav[2] = {};
+	int rm_state = 0; //!< remap_init: 0 not tried, 1 ready, -1 failed
+	bool rm_warned = false;
 	uint8_t *cpu = nullptr; //!< the read-back frame (tight NV12), valid until the next read
 	size_t cpu_size = 0;
 
@@ -960,6 +979,9 @@ describe_decoder(IMFSourceReader *reader, char *out, size_t cap)
 void
 mf_close(void *handle);
 
+void
+remap_release(mf_handle *h);
+
 /*!
  * Create the D3D11 device + DXGI device manager on @p adapter for the
  * hardware path. Returns false (handle untouched beyond its d3d members) on
@@ -979,7 +1001,7 @@ create_hw_device(mf_handle *h, IDXGIAdapter1 *adapter)
 	ID3D10Multithread *mt = nullptr;
 	if (SUCCEEDED(h->dev->QueryInterface(IID_PPV_ARGS(&mt)))) {
 		mt->SetMultithreadProtected(TRUE); // MF's decoder threads share this device
-		safe_release(mt);
+		h->mt = mt;                        // kept: the remap holds the lock across its passes
 	}
 	UINT token = 0;
 	hr = MFCreateDXGIDeviceManager(&token, &h->dxgi_mgr);
@@ -1137,8 +1159,21 @@ teardown_reader(mf_handle *h)
 	for (int i = 0; i < mf_handle::RING; i++) {
 		safe_release(h->ring_q[i]);
 		safe_release(h->ring[i]);
+		safe_release(h->ring_y[i]);
+		safe_release(h->ring_uv[i]);
+		h->ring_gen[i] = 0;
 	}
 	h->npend = 0;
+	remap_release(h);
+	for (int p = 0; p < 2; p++) {
+		safe_release(h->rm_cs[p]);
+		safe_release(h->rm_in_srv[p]);
+		safe_release(h->rm_out[p]);
+		safe_release(h->rm_out_uav[p]);
+	}
+	safe_release(h->rm_in);
+	safe_release(h->mt);
+	h->rm_state = 0;
 	safe_release(h->dxgi_mgr);
 	safe_release(h->ctx);
 	safe_release(h->dev);
@@ -1206,6 +1241,221 @@ mf_open(void *ctx, const char *id, const u_stereo_uvc_mode *mode, uint32_t out_w
 	}
 	*out_handle = h;
 	return true;
+}
+
+/*
+ * #3043 remap: the CPU taps kernel (u_stereo_rectify_lut_apply_rows), one
+ * thread per output sample, in the same integer arithmetic, so the frames are
+ * bit-identical to the CPU remap. A tap is (sx | sy << 16, wx | wy << 8);
+ * sx < 0 = black (Y 0, UV 128).
+ */
+const char k_remap_cs[] = R"(
+Texture2D<float> src_y : register(t0);
+Texture2D<float2> src_uv : register(t1);
+Texture2D<uint2> taps : register(t2);
+RWTexture2D<uint> dst_y : register(u0);
+RWTexture2D<uint2> dst_uv : register(u1);
+
+uint mix(uint a, uint b, uint c, uint d, uint wx, uint wy)
+{
+	uint top = a * (256 - wx) + b * wx;
+	uint bot = c * (256 - wx) + d * wx;
+	return (top * (256 - wy) + bot * wy + 32768u) >> 16;
+}
+
+bool tap(uint2 p, out int2 s, out uint wx, out uint wy)
+{
+	uint2 t = taps.Load(int3(p, 0));
+	s = int2((int)(t.x << 16) >> 16, (int)t.x >> 16);
+	wx = t.y & 0xffu;
+	wy = (t.y >> 8) & 0xffu;
+	return s.x >= 0;
+}
+
+uint u8(float v) { return (uint)(v * 255.0 + 0.5); }
+
+[numthreads(16, 8, 1)] void cs_y(uint3 id : SV_DispatchThreadID)
+{
+	uint2 size;
+	dst_y.GetDimensions(size.x, size.y);
+	if (any(id.xy >= size)) return;
+	int2 s; uint wx, wy;
+	if (!tap(id.xy, s, wx, wy)) { dst_y[id.xy] = 0; return; }
+	dst_y[id.xy] = mix(u8(src_y.Load(int3(s, 0))), u8(src_y.Load(int3(s + int2(1, 0), 0))),
+	                   u8(src_y.Load(int3(s + int2(0, 1), 0))), u8(src_y.Load(int3(s + int2(1, 1), 0))), wx, wy);
+}
+
+[numthreads(16, 8, 1)] void cs_uv(uint3 id : SV_DispatchThreadID)
+{
+	uint2 size;
+	dst_uv.GetDimensions(size.x, size.y);
+	if (any(id.xy >= size)) return;
+	int2 s; uint wx, wy;
+	if (!tap(id.xy, s, wx, wy)) { dst_uv[id.xy] = uint2(128, 128); return; }
+	float2 a = src_uv.Load(int3(s, 0)), b = src_uv.Load(int3(s + int2(1, 0), 0));
+	float2 c = src_uv.Load(int3(s + int2(0, 1), 0)), d = src_uv.Load(int3(s + int2(1, 1), 0));
+	dst_uv[id.xy] = uint2(mix(u8(a.x), u8(b.x), u8(c.x), u8(d.x), wx, wy),
+	                      mix(u8(a.y), u8(b.y), u8(c.y), u8(d.y), wx, wy));
+}
+)";
+
+//! The per-generation part of the remap: the tap textures.
+void
+remap_release(mf_handle *h)
+{
+	h->rm_gen = 0;
+	for (int p = 0; p < 2; p++) {
+		safe_release(h->rm_taps_srv[p]);
+	}
+}
+
+//! The per-handle part of the remap: shaders, input copy, outputs, staging planes. Once.
+bool
+remap_init(mf_handle *h)
+{
+	if (h->rm_state != 0) {
+		return h->rm_state > 0;
+	}
+	h->rm_state = -1;
+	UINT fs = 0;
+	if (FAILED(h->dev->CheckFormatSupport(DXGI_FORMAT_NV12, &fs)) || (fs & D3D11_FORMAT_SUPPORT_SHADER_LOAD) == 0) {
+		return false;
+	}
+	for (int p = 0; p < 2; p++) {
+		ID3DBlob *b = nullptr;
+		HRESULT hr = D3DCompile(k_remap_cs, sizeof(k_remap_cs) - 1, nullptr, nullptr, nullptr,
+		                        p == 0 ? "cs_y" : "cs_uv", "cs_5_0", 0, 0, &b, nullptr);
+		if (SUCCEEDED(hr)) {
+			hr = h->dev->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr,
+			                                 &h->rm_cs[p]);
+		}
+		safe_release(b);
+		if (FAILED(hr)) {
+			return false;
+		}
+	}
+	D3D11_TEXTURE2D_DESC td = {};
+	td.Width = h->width;
+	td.Height = h->height;
+	td.MipLevels = 1;
+	td.ArraySize = 1;
+	td.Format = DXGI_FORMAT_NV12;
+	td.SampleDesc.Count = 1;
+	td.Usage = D3D11_USAGE_DEFAULT;
+	td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	if (FAILED(h->dev->CreateTexture2D(&td, nullptr, &h->rm_in))) {
+		return false;
+	}
+	static const DXGI_FORMAT in_fmt[2] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM}; // NV12 luma / chroma view
+	static const DXGI_FORMAT out_fmt[2] = {DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8_UINT};
+	for (int p = 0; p < 2; p++) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.Format = in_fmt[p];
+		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		sd.Texture2D.MipLevels = 1;
+		if (FAILED(h->dev->CreateShaderResourceView(h->rm_in, &sd, &h->rm_in_srv[p]))) {
+			return false;
+		}
+		D3D11_TEXTURE2D_DESC od = {};
+		od.Width = h->width >> p;
+		od.Height = h->height >> p;
+		od.MipLevels = 1;
+		od.ArraySize = 1;
+		od.Format = out_fmt[p];
+		od.SampleDesc.Count = 1;
+		od.Usage = D3D11_USAGE_DEFAULT;
+		od.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		if (FAILED(h->dev->CreateTexture2D(&od, nullptr, &h->rm_out[p])) ||
+		    FAILED(h->dev->CreateUnorderedAccessView(h->rm_out[p], nullptr, &h->rm_out_uav[p]))) {
+			return false;
+		}
+		od.Usage = D3D11_USAGE_STAGING;
+		od.BindFlags = 0;
+		od.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		for (int i = 0; i < mf_handle::RING; i++) {
+			if (FAILED(h->dev->CreateTexture2D(&od, nullptr, p == 0 ? &h->ring_y[i] : &h->ring_uv[i]))) {
+				return false;
+			}
+		}
+	}
+	h->rm_state = 1;
+	return true;
+}
+
+bool
+mf_set_remap(void *handle, const u_stereo_uvc_remap *r)
+{
+	mf_handle *h = (mf_handle *)handle;
+	remap_release(h);
+	if (r == nullptr) {
+		return true;
+	}
+	if (!h->hw || h->mt == nullptr || r->width != h->width || r->height != h->height || (h->width & 1u) != 0 ||
+	    (h->height & 1u) != 0) {
+		return false;
+	}
+	bool ok = remap_init(h);
+	for (int p = 0; p < 2 && ok; p++) {
+		const uint32_t w = r->width >> p, ht = r->height >> p;
+		uint32_t *packed = (uint32_t *)std::malloc((size_t)w * ht * 8);
+		ok = packed != nullptr;
+		for (size_t i = 0; ok && i < (size_t)w * ht; i++) {
+			const u_stereo_rectify_tap &t = r->taps[p][i];
+			packed[2 * i] = (uint32_t)(uint16_t)t.sx | ((uint32_t)(uint16_t)t.sy << 16);
+			packed[2 * i + 1] = (uint32_t)t.wx | ((uint32_t)t.wy << 8);
+		}
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = w;
+		td.Height = ht;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R32G32_UINT;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init = {packed, w * 8, 0};
+		ID3D11Texture2D *taps = nullptr; // the view keeps it alive
+		ok = ok && SUCCEEDED(h->dev->CreateTexture2D(&td, &init, &taps)) &&
+		     SUCCEEDED(h->dev->CreateShaderResourceView(taps, nullptr, &h->rm_taps_srv[p]));
+		safe_release(taps);
+		std::free(packed);
+	}
+	if (!ok) {
+		remap_release(h);
+		if (!h->rm_warned) {
+			h->rm_warned = true;
+			U_LOG_W(
+			    "uvc capture (Media Foundation): GPU remap unavailable on this device, the CPU rectifies");
+		}
+		return false;
+	}
+	h->rm_gen = r->generation;
+	return true;
+}
+
+//! Queue the remap of decoded @p tex (subresource @p sub) and its readback into ring slot @p s.
+void
+remap_queue(mf_handle *h, ID3D11Texture2D *tex, UINT sub, int s)
+{
+	h->mt->Enter(); // one uninterrupted pass: MF's threads share the immediate context
+	D3D11_BOX box = {0, 0, 0, h->width, h->height, 1};
+	h->ctx->CopySubresourceRegion(h->rm_in, 0, 0, 0, 0, tex, sub, &box);
+	h->ctx->CSSetShaderResources(0, 2, h->rm_in_srv);
+	h->ctx->CSSetUnorderedAccessViews(0, 2, h->rm_out_uav, nullptr);
+	for (int p = 0; p < 2; p++) {
+		h->ctx->CSSetShader(h->rm_cs[p], nullptr, 0);
+		h->ctx->CSSetShaderResources(2, 1, &h->rm_taps_srv[p]);
+		h->ctx->Dispatch(((h->width >> p) + 15) / 16, ((h->height >> p) + 7) / 8, 1);
+	}
+	ID3D11ShaderResourceView *no_srv[3] = {};
+	ID3D11UnorderedAccessView *no_uav[2] = {};
+	h->ctx->CSSetShaderResources(0, 3, no_srv);
+	h->ctx->CSSetUnorderedAccessViews(0, 2, no_uav, nullptr);
+	h->ctx->CSSetShader(nullptr, nullptr, 0);
+	h->ctx->CopyResource(h->ring_y[s], h->rm_out[0]);
+	h->ctx->CopyResource(h->ring_uv[s], h->rm_out[1]);
+	h->mt->Leave();
+	h->ring_gen[s] = h->rm_gen;
 }
 
 /*!
@@ -1277,8 +1527,13 @@ read_back_texture(mf_handle *h, IMFMediaBuffer *buf, int64_t t_ns, u_stereo_uvc_
 		h->npend = 0;
 		s = 0;
 	}
-	D3D11_BOX box = {0, 0, 0, h->width, h->height, 1};
-	h->ctx->CopySubresourceRegion(h->ring[s], 0, 0, 0, 0, tex, sub, &box);
+	if (h->rm_gen != 0) {
+		remap_queue(h, tex, sub, s);
+	} else {
+		D3D11_BOX box = {0, 0, 0, h->width, h->height, 1};
+		h->ctx->CopySubresourceRegion(h->ring[s], 0, 0, 0, 0, tex, sub, &box);
+		h->ring_gen[s] = 0;
+	}
 	safe_release(tex);
 	h->ctx->End(h->ring_q[s]);
 	h->ctx->Flush();
@@ -1324,10 +1579,6 @@ map_slot(mf_handle *h, int take, int64_t t0, u_stereo_uvc_raw_frame *out, int64_
 	       os_monotonic_get_ns() < give_up) {
 		Sleep(0);
 	}
-	D3D11_MAPPED_SUBRESOURCE m = {};
-	if (FAILED(h->ctx->Map(h->ring[take], 0, D3D11_MAP_READ, 0, &m))) {
-		return -1;
-	}
 	// Copy out and Unmap at once: no staging texture or decoder sample is held
 	// while the frame is consumed.
 	const size_t pitch = h->width;
@@ -1335,20 +1586,27 @@ map_slot(mf_handle *h, int take, int64_t t0, u_stereo_uvc_raw_frame *out, int64_
 	if (h->cpu_size < need) {
 		uint8_t *nb = (uint8_t *)std::realloc(h->cpu, need);
 		if (nb == nullptr) {
-			h->ctx->Unmap(h->ring[take], 0);
 			return -1;
 		}
 		h->cpu = nb;
 		h->cpu_size = need;
 	}
-	const uint8_t *src_uv = (const uint8_t *)m.pData + (size_t)m.RowPitch * h->height; // UV follows Y
-	for (uint32_t y = 0; y < h->height; y++) {
-		std::memcpy(h->cpu + y * pitch, (const uint8_t *)m.pData + (size_t)y * m.RowPitch, pitch);
+	// A decoded slot is one NV12 texture (UV follows Y); a remapped one has a
+	// staging texture per plane. Either way the same tight layout comes out.
+	const uint64_t gen = h->ring_gen[take];
+	for (uint32_t p = 0; p < 2; p++) {
+		ID3D11Texture2D *t = gen == 0 ? h->ring[take] : p == 0 ? h->ring_y[take] : h->ring_uv[take];
+		D3D11_MAPPED_SUBRESOURCE m = {};
+		if (FAILED(h->ctx->Map(t, 0, D3D11_MAP_READ, 0, &m))) {
+			return -1;
+		}
+		const uint8_t *src = (const uint8_t *)m.pData + (gen == 0 ? (size_t)m.RowPitch * h->height * p : 0);
+		uint8_t *dst = h->cpu + pitch * h->height * p;
+		for (uint32_t y = 0; y < h->height >> p; y++) {
+			std::memcpy(dst + y * pitch, src + (size_t)y * m.RowPitch, pitch);
+		}
+		h->ctx->Unmap(t, 0);
 	}
-	for (uint32_t y = 0; y < h->height / 2; y++) {
-		std::memcpy(h->cpu + (h->height + y) * pitch, src_uv + (size_t)y * m.RowPitch, pitch);
-	}
-	h->ctx->Unmap(h->ring[take], 0);
 	h->readback_ns += os_monotonic_get_ns() - t0;
 	out->pixel = U_STEREO_UVC_PIXEL_NV12;
 	out->width = h->width;
@@ -1357,6 +1615,7 @@ map_slot(mf_handle *h, int take, int64_t t0, u_stereo_uvc_raw_frame *out, int64_
 	out->pitches[0] = (uint32_t)pitch;
 	out->planes[1] = h->cpu + pitch * h->height;
 	out->pitches[1] = (uint32_t)pitch;
+	out->remap_generation = gen;
 	*out_t = h->ring_t[take];
 	return 1;
 }
@@ -1531,6 +1790,7 @@ os_uvc_capture_backend(struct u_stereo_uvc_backend *out)
 	out->open = mf_open;
 	out->read = mf_read;
 	out->close = mf_close;
+	out->set_remap = mf_set_remap;
 	return true;
 }
 
