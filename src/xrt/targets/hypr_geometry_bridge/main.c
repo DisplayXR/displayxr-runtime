@@ -39,6 +39,7 @@
 #include "wgeom_bus.h"
 
 #include "os/os_hyprland.h"
+#include "os/os_time.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -70,14 +71,6 @@ on_signal(int sig)
 	g_quit = 1;
 }
 
-static int64_t
-now_ns(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
 struct hgb
 {
 	struct wgeom_bus *bus;
@@ -106,7 +99,7 @@ disconnect(struct hgb *h, const char *why)
 	h->floating = false;
 	h->request_failing_since = 0;
 	wgeom_bus_publish(h->bus, WGEOM_EMPTY_SNAPSHOT);
-	h->next_reconnect = now_ns() + HGB_RECONNECT_NS;
+	h->next_reconnect = os_monotonic_get_ns() + HGB_RECONNECT_NS;
 }
 
 static bool
@@ -129,7 +122,7 @@ try_connect(struct hgb *h)
 static void
 refresh(struct hgb *h)
 {
-	h->last_refresh = now_ns();
+	h->last_refresh = os_monotonic_get_ns();
 	h->dirty = false;
 	char *clients = os_hyprland_request(h->dir, "j/clients", HGB_REQUEST_TIMEOUT_MS);
 	char *monitors = clients != NULL ? os_hyprland_request(h->dir, "j/monitors", HGB_REQUEST_TIMEOUT_MS) : NULL;
@@ -139,7 +132,7 @@ refresh(struct hgb *h)
 		// One slow or failed reply is not Hyprland going away (its event socket
 		// would close): keep the last snapshot and try again on the next tick.
 		// Only a run of failures blanks the geometry.
-		const int64_t now = now_ns();
+		const int64_t now = os_monotonic_get_ns();
 		if (h->request_failing_since == 0) {
 			h->request_failing_since = now;
 		}
@@ -237,19 +230,20 @@ main(int argc, char **argv)
 	struct hgb h;
 	memset(&h, 0, sizeof(h));
 	h.ev_fd = -1;
-	h.bus = wgeom_bus_open(HGB_LOG, NULL, NULL, NULL);
+	int bus_status = 1;
+	h.bus = wgeom_bus_open(HGB_LOG, NULL, NULL, NULL, &bus_status);
 	if (h.bus == NULL) {
-		return 0;
+		return bus_status;
 	}
 	fprintf(stderr, HGB_LOG ": serving " WGEOM_BUS_NAME " (geometry only)\n");
 
 	if (!try_connect(&h)) {
 		fprintf(stderr, HGB_LOG ": no live Hyprland instance yet — retrying every 2 s\n");
-		h.next_reconnect = now_ns() + HGB_RECONNECT_NS;
+		h.next_reconnect = os_monotonic_get_ns() + HGB_RECONNECT_NS;
 	}
 
 	while (!g_quit) {
-		const int64_t now = now_ns();
+		const int64_t now = os_monotonic_get_ns();
 		if (h.ev_fd < 0 && now >= h.next_reconnect) {
 			if (!try_connect(&h)) {
 				h.next_reconnect = now + HGB_RECONNECT_NS;
@@ -293,7 +287,7 @@ main(int argc, char **argv)
 		if (ev_slot >= 0 && pr > 0 && (fds[ev_slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
 			read_events(&h);
 		}
-		if (h.ev_fd >= 0 && now_ns() >= (h.dirty ? h.last_refresh + HGB_MIN_REFRESH_NS : due)) {
+		if (h.ev_fd >= 0 && os_monotonic_get_ns() >= (h.dirty ? h.last_refresh + HGB_MIN_REFRESH_NS : due)) {
 			refresh(&h);
 		}
 	}

@@ -89,8 +89,15 @@ on_filter(DBusConnection *conn, DBusMessage *msg, void *user_data)
 }
 
 struct wgeom_bus *
-wgeom_bus_open(const char *log_name, const char *extra_introspect_xml, wgeom_bus_method_fn extra, void *user)
+wgeom_bus_open(const char *log_name,
+               const char *extra_introspect_xml,
+               wgeom_bus_method_fn extra,
+               void *user,
+               int *exit_status)
 {
+	if (exit_status != NULL) {
+		*exit_status = 1; // no bus, or out of memory; 0 only when the name is taken
+	}
 	struct wgeom_bus *bus = calloc(1, sizeof(*bus));
 	if (bus == NULL) {
 		return NULL;
@@ -122,6 +129,9 @@ wgeom_bus_open(const char *log_name, const char *extra_introspect_xml, wgeom_bus
 	const int rn = dbus_bus_request_name(bus->conn, WGEOM_BUS_NAME,
 	                                     DBUS_NAME_FLAG_DO_NOT_QUEUE | DBUS_NAME_FLAG_ALLOW_REPLACEMENT, &err);
 	if (rn != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
+		if (exit_status != NULL) {
+			*exit_status = 0; // another publisher owns the name: stepping aside is normal
+		}
 		fprintf(stderr, "%s: " WGEOM_BUS_NAME " is %s — exiting\n", bus->log_name,
 		        dbus_error_is_set(&err) ? err.message : "owned by another publisher");
 		dbus_error_free(&err);

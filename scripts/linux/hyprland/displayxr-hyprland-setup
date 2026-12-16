@@ -17,7 +17,8 @@
 # the user's own files. Only touches files carrying the "managed" marker.
 #
 # Test overrides: DXR_HYPR_VERSION=0.54.0 (skip `hyprctl version`),
-# DXR_HYPR_FLAVOR=hyprlang|legacy|lua.
+# DXR_HYPR_FLAVOR=hyprlang|legacy|lua, DXR_HYPR_NO_RELOAD=1 (never `hyprctl
+# reload`; it is also skipped whenever HOME is not the account's own home).
 # See docs/roadmap/omarchy-support.md.
 
 set -euo pipefail
@@ -127,7 +128,16 @@ elif [ "$DO_SOURCE" = 1 ]; then
         printf '\n%s\n%s\n' "$SOURCE_TAG" "$SOURCE_LINE" >>"$MAIN_CONF"
         echo "    sourced from $MAIN_CONF"
     fi
-    if command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1; then
+    # `hyprctl reload` talks to whatever Hyprland instance the environment names,
+    # whatever HOME points at. Only reload when HOME is the account's real home;
+    # with a throwaway HOME (tests, a sandbox) the instance would reload a
+    # config that does not contain this file. DXR_HYPR_NO_RELOAD=1 skips it too.
+    real_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    if [ "${DXR_HYPR_NO_RELOAD:-0}" = 1 ]; then
+        echo "    not reloading Hyprland (DXR_HYPR_NO_RELOAD=1): run hyprctl reload yourself"
+    elif [ -n "$real_home" ] && [ "$HOME" != "$real_home" ]; then
+        echo "    not reloading Hyprland: HOME ($HOME) is not this account's home ($real_home)"
+    elif command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1; then
         echo "    Hyprland reloaded"
     fi
 elif ! { [ -f "$MAIN_CONF" ] && grep -qxF "$SOURCE_LINE" "$MAIN_CONF"; }; then

@@ -8,6 +8,9 @@
 -- animation resamples or covers the interlaced image and breaks the 3D.
 -- DisplayXR = the runtime's own XWayland window (WM_CLASS class),
 -- displayxr-service = its native Wayland window (app_id).
+-- Only those two are covered: a native-Wayland app that weaves into its own
+-- window has its own app_id, so add it to the class pattern below or your
+-- rounding, opacity and animation rules will break its 3D.
 
 hl.window_rule({
 	name = "displayxr-weave",

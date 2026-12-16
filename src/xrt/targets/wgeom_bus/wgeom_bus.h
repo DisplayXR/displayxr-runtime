@@ -47,13 +47,20 @@ typedef bool (*wgeom_bus_method_fn)(struct wgeom_bus *bus, DBusConnection *conn,
 
 /*!
  * Connect to the session bus and take the name. Returns NULL (after logging
- * why, prefixed with @p log_name) when there is no bus or the name is already
- * owned; that is a normal exit (status 0) for a bridge.
+ * why, prefixed with @p log_name) when it cannot serve.
  *
  * @param extra_introspect_xml  extra `<interface>` elements, or NULL.
+ * @param exit_status  When NULL is returned, set to the status the bridge should
+ *                     exit with: 0 when another publisher already owns the name
+ *                     (stepping aside is normal), 1 when there is no session bus
+ *                     or it ran out of memory. May be NULL.
  */
 struct wgeom_bus *
-wgeom_bus_open(const char *log_name, const char *extra_introspect_xml, wgeom_bus_method_fn extra, void *user);
+wgeom_bus_open(const char *log_name,
+               const char *extra_introspect_xml,
+               wgeom_bus_method_fn extra,
+               void *user,
+               int *exit_status);
 
 /*!
  * Make @p snapshot (copied) what GetWindows returns, emitting WindowsChanged

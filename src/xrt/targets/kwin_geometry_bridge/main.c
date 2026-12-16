@@ -173,9 +173,10 @@ main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 
-	struct wgeom_bus *bus = wgeom_bus_open(KWGB_LOG, FEED_INTROSPECT_XML, on_feed, NULL);
+	int bus_status = 1;
+	struct wgeom_bus *bus = wgeom_bus_open(KWGB_LOG, FEED_INTROSPECT_XML, on_feed, NULL, &bus_status);
 	if (bus == NULL) {
-		return 0;
+		return bus_status; // 0 when another publisher owns the name; 1 for no bus / out of memory
 	}
 	fprintf(stderr, KWGB_LOG ": serving " WGEOM_BUS_NAME " (geometry only)\n");
 

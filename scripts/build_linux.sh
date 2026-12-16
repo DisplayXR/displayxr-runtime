@@ -52,7 +52,10 @@
 #
 # Prerequisites (Arch Linux, Omarchy, SteamOS dev images): the same set, as
 # the "SteamOS + Omarchy (Arch)" CI job installs it:
-#   sudo pacman -S --needed git cmake ninja pkgconf python binutils #       vulkan-headers vulkan-icd-loader vulkan-validation-layers glslang #       eigen systemd-libs libxcb libx11 libxrandr libxxf86vm wayland dbus #       mesa libglvnd
+#   sudo pacman -S --needed git cmake ninja pkgconf python binutils \
+#       vulkan-headers vulkan-icd-loader vulkan-validation-layers glslang \
+#       eigen systemd-libs libxcb libx11 libxrandr libxxf86vm wayland dbus \
+#       mesa libglvnd
 #   (dbus here is also what builds the Hyprland and KWin geometry bridges.)
 #
 #   NOTE: install the dependencies BEFORE the first configure. CMake caches a
