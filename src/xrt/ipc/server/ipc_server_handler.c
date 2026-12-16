@@ -873,6 +873,10 @@ ipc_fixed_viewer_eyes(const struct xrt_vec3 *eye_relation, float nominal_z_m, st
  * +33 ms for an app with a frame loop). The page then renders with eyes that
  * are not predicted at all. This adds a route look-ahead to such a locate. A
  * knob until a mirror sweep picks the value and its permanent home.
+ *
+ * Only an ask at about "now" gets it: a caller that passes a real future
+ * display time (XR_DXR_weave v23, XrWeaveOutputDisplayTimeDXR) is already
+ * predicted, and adding the horizon on top would push its eyes past the frame.
  */
 static int64_t
 weave_locate_horizon_ns(void)
@@ -894,6 +898,18 @@ weave_locate_horizon_ns(void)
 	return s_ns;
 }
 
+//! The knob's horizon for an ask at @p at_ns: none once the caller asks for a
+//! time more than 2 ms ahead (it passed its own display time).
+static int64_t
+weave_locate_horizon_for_ns(int64_t at_ns)
+{
+	const int64_t h = weave_locate_horizon_ns();
+	if (h == 0 || at_ns > (int64_t)os_monotonic_get_ns() + (int64_t)2000000) {
+		return 0;
+	}
+	return h;
+}
+
 static bool
 ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
                           struct xrt_compositor *xc,
@@ -909,7 +925,7 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 {
 	struct ipc_server *s = ics->server;
 	if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER) {
-		at_timestamp_ns += weave_locate_horizon_ns();
+		at_timestamp_ns += weave_locate_horizon_for_ns(at_timestamp_ns);
 	}
 	// Log that we're being called (first call only)
 	static bool first_call = true;
@@ -3939,7 +3955,7 @@ ipc_handle_compositor_get_predicted_eye_positions(volatile struct ipc_client_sta
 		// xrLocateViews and must name the same time, or the DP's predictor
 		// is asked for two different times back to back.
 		if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER && target_ns > 0) {
-			target_ns += weave_locate_horizon_ns();
+			target_ns += weave_locate_horizon_for_ns(target_ns);
 		}
 		const bool have_dp = comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(
 		    ics->server->xsysc, (struct xrt_compositor *)ics->xc, target_ns, &eyes);
