@@ -205,6 +205,7 @@ static const struct marker k_markers[] = {
     {"mediaplayer_demo", "Media player demo", L"Software\\DisplayXR\\Demos\\MediaPlayer", L"Version"},
     {"avatar_demo", "Avatar demo", L"Software\\DisplayXR\\Demos\\Avatar", L"Version"},
     {"earthview_demo", "Earth view demo", L"Software\\DisplayXR\\Demos\\EarthView", L"Version"},
+    {"marble_demo", "Marble demo", L"Software\\DisplayXR\\Demos\\Marble", L"Version"},
     {"play", "DXR Play", L"Software\\DisplayXR\\Play", L"Version"},
 };
 

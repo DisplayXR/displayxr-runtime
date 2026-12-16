@@ -489,11 +489,10 @@ never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first rele
 
 ## The `marble_demo` field
 
-DXR Marble, `DisplayXR/displayxr-demo-marble`: a tilt-controlled marble maze. It is
-**Android-only** today, like `camera_app`: the release carries one asset,
-`DisplayXRMarble-<X.Y.Z>.apk` (package `com.displayxr.demo.marble`), and there is no
-desktop installer, so `setup-displayxr.{sh,bat}`, the catalog and the desktop bundle
-never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first release
+DXR Marble, `DisplayXR/displayxr-demo-marble`: a tilt-controlled marble maze for
+**Android and Windows**. A release carries `DisplayXRMarble-<X.Y.Z>.apk` (package
+`com.displayxr.demo.marble`) and, since v0.2.0, the signed Windows installer
+`DisplayXRMarbleSetup-<X.Y.Z>.exe`. There is no macOS or Linux build. Tags are `vX.Y.Z`; the field was added by hand at the first release
 (v0.1.0), which already existed, so it never went through `FIRST_RELEASE_FIELDS`.
 
 | | |
@@ -501,7 +500,9 @@ never fetch it. Tags are `vX.Y.Z`; the field was added by hand at the first rele
 | Android installer app | default (not opt-in): `Catalog.kt` component `marble` in `displayxr-installer` |
 | Android tablet bundle | `build-android-bundle.yml` in `displayxr-installer` downloads it into `apks/3-demos/` |
 | `install-android-bundle.sh` | in the default `COMPONENTS` |
-| Desktop | not installable; `displayxr-installer` lists it in `$IntentionallyUnbundled` |
+| Windows catalog | item `marble`, class `app`, not recommended: listed unticked; floor = `MIN_RUNTIME_VERSION` in `installer/DisplayXRMarbleInstaller.nsi` at the tag |
+| `setup-displayxr.bat` | with `--with-demos` (the `.sh` skips it: no macOS or Linux asset) |
+| Windows bundle | unticked, downloaded from the catalog when ticked, like Avatar and EarthView |
 | Bump gate | none (an app, not a plug-in) |
 | Later releases | its release workflow dispatches no bump yet, so the pin is moved by hand |
 

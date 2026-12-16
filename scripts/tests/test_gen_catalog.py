@@ -1348,9 +1348,9 @@ static const uint16_t leia_edid_table[][2] = {
 
 
 class DemoAppItems(unittest.TestCase):
-    """The five first-party demos are catalog `app` items (schema 2 only), so a front
+    """The six first-party demos are catalog `app` items (schema 2 only), so a front
     end can fetch one on demand instead of embedding it (the meta-installer's
-    unticked Avatar and EarthView)."""
+    unticked Avatar, EarthView and Marble)."""
 
     DEMOS = {
         # versions.json field: (item id, name, ARP key, Demos\<X>, installer floor file)
@@ -1363,6 +1363,8 @@ class DemoAppItems(unittest.TestCase):
                         "installer/DisplayXRAvatarInstaller.nsi"),
         "earthview_demo": ("earthview", "DXR EarthView", "DisplayXREarthView", "EarthView",
                            "installer/windows/DisplayXREarthViewInstaller.nsi"),
+        "marble_demo": ("marble", "DXR Marble", "DisplayXRMarble", "Marble",
+                        "installer/DisplayXRMarbleInstaller.nsi"),
     }
 
     def extra(self):
