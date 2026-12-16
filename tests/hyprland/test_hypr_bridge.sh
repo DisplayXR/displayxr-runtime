@@ -91,7 +91,7 @@ echo "== initial snapshot"
 wait_for 5 '"pid":4242' || fail "window 4242 never appeared"
 OUT="$(get_windows)"
 grep -qF '"frame":[100,200,1280,720]' <<<"$OUT" || fail "wrong frame for 4242"
-grep -qF '"buffer_device":[60,60,2700,1650]' <<<"$OUT" || fail "wrong buffer_device on the 1.5x output"
+if grep -qF 'buffer_device' <<<"$OUT"; then fail "buffer_device is published (the bridge leaves it out)"; fi
 grep -qF '"layout_mode":"logical"' <<<"$OUT" || fail "layout_mode"
 if grep -qF 'title' <<<"$OUT"; then fail "a title was published"; fi
 

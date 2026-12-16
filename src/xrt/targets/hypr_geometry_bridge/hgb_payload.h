@@ -16,8 +16,8 @@
  * - `frame` = `buffer` = `at` + `size` (Hyprland draws its border outside
  *   `at`, and has no client-side shadow to subtract);
  * - `monitor.scale` = `monitor.device_scale` = the fractional output scale;
- * - `buffer_device` = the buffer in device px relative to the monitor;
- * - `focus` = focusHistoryID 0; `hidden` = not mapped, Hyprland-hidden (a
+ * - `buffer_device` is not sent (spec §2: the consumer converts `buffer`);
+ * - `focus` = focusHistoryID 0 and not hidden; `hidden` = not mapped, Hyprland-hidden (a
  *   background tab of a group) or on a workspace the monitor is not showing;
  * - `moving` is not sent: Hyprland reports no interactive move or resize;
  * - no titles.

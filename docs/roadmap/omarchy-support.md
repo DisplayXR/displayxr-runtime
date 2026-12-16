@@ -144,8 +144,10 @@ Do these in order, on Omarchy:
      `hyprctl monitors -j`.
 2. A Vulkan XWayland test app, windowed on the panel at scale 1.
 3. A native-Wayland `weave_present_vk_linux`, then repeat with the panel at
-   scale 1.25. Check for a one-pixel phase error, which would point at
-   `buffer_device` (spec §4.5).
+   scale 1.25. Check for a one-pixel phase error. The bridge sends no
+   `buffer_device`, so the consumer converts `buffer` itself (spec §2); a
+   phase error here is the case for publishing `buffer_device` after all
+   (spec §4.5).
 4. Drag a floating 3D window and check that the weave keeps up. The 50 ms poll
    is the floor.
 5. Upgrade Hyprland across a syntax change, if one is available, and re-run

@@ -107,8 +107,7 @@ TEST_CASE("hgb: panel window at scale 1")
 	CHECK(at(w, "frame", 2) == 1280);
 	CHECK(at(w, "frame", 3) == 720);
 	CHECK(at(w, "buffer", 2) == 1280);
-	CHECK(at(w, "buffer_device", 0) == 100);
-	CHECK(at(w, "buffer_device", 1) == 200);
+	CHECK(cJSON_GetObjectItemCaseSensitive(w, "buffer_device") == nullptr); // spec §2: left out, the consumer converts
 	CHECK(mon(w, "w") == 2560);
 	CHECK(mon(w, "h") == 1600);
 	CHECK(mon(w, "scale") == 1.0);
@@ -130,11 +129,7 @@ TEST_CASE("hgb: second monitor at fractional scale 1.5")
 	CHECK(mon(w, "w") == 1920);
 	CHECK(mon(w, "h") == 1200);
 	CHECK(mon(w, "device_scale") == 1.5);
-	// Device px relative to the monitor: (2600-2560)*1.5, 40*1.5, 1800*1.5, 1100*1.5.
-	CHECK(at(w, "buffer_device", 0) == 60);
-	CHECK(at(w, "buffer_device", 1) == 60);
-	CHECK(at(w, "buffer_device", 2) == 2700);
-	CHECK(at(w, "buffer_device", 3) == 1650);
+	CHECK(cJSON_GetObjectItemCaseSensitive(w, "buffer_device") == nullptr); // spec §2: left out, the consumer converts
 	CHECK_FALSE(flag(w, "focus"));
 }
 
@@ -166,6 +161,16 @@ TEST_CASE("hgb: a maximized window is not reported as fullscreen")
 	REQUIRE(x != nullptr);
 	CHECK(flag(x, "fullscreen"));
 }
+TEST_CASE("hgb: a focused window on a workspace nobody is looking at is not focused")
+{
+	// Hyprland keeps focusHistoryID 0 on the last-focused client after a switch
+	// to an empty workspace; a consumer that reads `focus` alone must not see it.
+	Snap s(fixture("clients_focused_hidden.json"), fixture("monitors_two.json"));
+	const cJSON *w = s.window(4242);
+	REQUIRE(w != nullptr);
+	CHECK(flag(w, "hidden"));
+	CHECK_FALSE(flag(w, "focus"));
+}
 TEST_CASE("hgb: no pid, no window; no titles ever")
 {
 	Snap s(fixture("clients_two.json"), fixture("monitors_two.json"));
@@ -184,11 +189,7 @@ TEST_CASE("hgb: quarter-turned panel transposes the logical size")
 	CHECK(mon(w, "x") == -1280);
 	CHECK(mon(w, "w") == 1280);
 	CHECK(mon(w, "h") == 2048);
-	// (-1200 - -1280)*1.25 = 100, 100*1.25 = 125, 1000*1.25, 800*1.25.
-	CHECK(at(w, "buffer_device", 0) == 100);
-	CHECK(at(w, "buffer_device", 1) == 125);
-	CHECK(at(w, "buffer_device", 2) == 1250);
-	CHECK(at(w, "buffer_device", 3) == 1000);
+	CHECK(cJSON_GetObjectItemCaseSensitive(w, "buffer_device") == nullptr); // spec §2: left out, the consumer converts
 	CHECK_FALSE(s.info.any_floating_visible);
 }
 

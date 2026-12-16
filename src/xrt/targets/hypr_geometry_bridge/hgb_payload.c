@@ -206,10 +206,13 @@ hgb_build_snapshot(const char *clients_json, const char *monitors_json, struct h
 		}
 		cJSON_AddItemToObject(win, "frame", rect(x, y, w, h));
 		cJSON_AddItemToObject(win, "buffer", rect(x, y, w, h));
-		cJSON_AddItemToObject(win, "buffer_device",
-		                      rect((x - mon->x) * mon->scale, (y - mon->y) * mon->scale, w * mon->scale,
-		                           h * mon->scale));
-		cJSON_AddBoolToObject(win, "focus", fh == 0);
+		// `buffer_device` is left out on purpose (spec §2: a publisher that cannot
+		// vouch for the painted rect omits it). It would only repeat the
+		// consumer's own conversion of `buffer`, and is unchecked on fractional
+		// and rotated outputs.
+		// A window on a workspace nobody is looking at keeps focusHistoryID 0 in
+		// Hyprland; it is not focused as far as a consumer is concerned.
+		cJSON_AddBoolToObject(win, "focus", fh == 0 && !hidden);
 		cJSON_AddBoolToObject(win, "hidden", hidden);
 		cJSON_AddBoolToObject(win, "xwayland", truthy(c, "xwayland"));
 		cJSON_AddBoolToObject(win, "fullscreen", is_fullscreen(c));
