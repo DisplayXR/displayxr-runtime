@@ -346,7 +346,8 @@ def soak(a):
         ch.add("soak: per-tick lines", False, f"only {len(r.ticks)} ticks after the warm-up")
     rd = r.run_dir()
     gb = (dir_mb(rd) * 2**20 + pruned["bytes"]) / 2**30
-    ch.add("soak: disk the app writes", True, f"{gb:.0f} GB in {a.hours:g} h ({gb / a.hours:.0f} GB/h, "
+    hours = (r.wall or a.hours * 3600.0) / 3600.0      # the real length: a run can end early or late
+    ch.add("soak: disk the app writes", True, f"{gb:.0f} GB in {hours:.1f} h ({gb / hours:.0f} GB/h, "
            f"{pruned['files']} frames deleted by the soak): unattended 24/7 use needs a mode that keeps no frames")
     remove_run(rd, a.keep)
     return ch, {"run": r.summary(), "samples": r.samples, "ticks": r.ticks[::10], "samples_csv": csv_path}
