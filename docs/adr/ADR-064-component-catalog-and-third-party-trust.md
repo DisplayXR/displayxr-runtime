@@ -270,6 +270,10 @@ installer over such a copy, before the item, when the item is installed or updat
   requires that `Version` carry no `-leia`, which every public build's does
   (`…-leia1-DEV…`). Without it an installed public leia1, at the catalog's own number,
   would be reinstalled on every install or update of the item.
+- **Older releases of the public edition** (product owner, 2026-12-16) are replaced too, so a
+  fix in that runtime reaches machines that already have it. The rule names each older
+  release's exact `Version`; the engine compares `A.B.C` only, so two pre-releases of one
+  number are equal to it and a looser rule could put a newer build back.
 - **When.** Only while the item that requires it is being installed or updated. Listing a
   current item reports the copy as replaceable and does nothing.
 - **Opt-out.** A machine setting (`KeepExistingPrerequisites`, dxr-get.md) keeps every

@@ -374,6 +374,79 @@ class Schema2OnlyComponents(unittest.TestCase):
         ext["asset"] = {"windows-x64": {}}
         self.assertTrue(any("needs terms_url and terms_sha256" in p for p in gen_catalog.validate_v2(cat, set())))
 
+    def test_superseded_versions(self):
+        src = gen_catalog.V2_ITEMS["leia_conversion"]["external"][0]["asset_source"]
+        rx = src["superseded"]["version_re"]
+
+        def rel(tag, ver, draft=False, edition="leia"):
+            return {"tag_name": tag, "draft": draft, "assets": [
+                {"name": "EULA.txt"}, {"name": f"NeurD-Runtime-{ver}-{edition}-win64.exe"},
+                {"name": f"NeurD-Runtime-{ver}-leia-linux-amd64.deb"}]}
+        rels = [rel("v0.5.2-rc10", "0.5.2-v0.5.2-rc10-QA+240.aaaaaaa"),
+                rel("v0.5.2-rc8", "0.5.2-v0.5.2-rc8-QA+231.d5393ea"),
+                rel("v0.5.2-rc7", "0.5.2-v0.5.2-rc7-QA+230.bbbbbbb", draft=True),
+                rel("v0.5.2-rc6", "0.5.2-v0.5.2-rc6-QA+228.afbeab2"),
+                rel("v0.5.2-rc5", "0.5.2-v0.5.2-rc5-QA+227.54c7c47", edition="internal"),
+                rel("v0.5.1-rc4", "0.5.1-v0.5.1-rc4-QA+218.1219b29"),
+                rel("nightly", "0.1.0")]
+        # Older published public builds only: not the current one, not a newer one, not a
+        # draft, not another edition.
+        self.assertEqual(gen_catalog.superseded_versions(rels, "v0.5.2-rc8", rx),
+                         ["0.5.1-v0.5.1-rc4-QA+218.1219b29", "0.5.2-v0.5.2-rc6-QA+228.afbeab2"])
+        # A rollback never names the newer release it rolls back from.
+        self.assertEqual(gen_catalog.superseded_versions(rels, "v0.5.1-rc4", rx), [])
+        # rc10 is newer than rc8 (numbers compare as numbers); a tag that is no version: none.
+        self.assertIn("0.5.2-v0.5.2-rc8-QA+231.d5393ea",
+                      gen_catalog.superseded_versions(rels, "v0.5.2-rc10", rx))
+        self.assertEqual(gen_catalog.superseded_versions(rels, "latest", rx), [])
+
+    def _resolve_neurd(self, listing):
+        """resolve_external_assets() on a NeurD-Runtime whose latest release is v0.5.2-rc8;
+        `listing` is its release listing, or the exception reading it raises."""
+        base = "https://github.com/LeiaInc/NeurD-Runtime/releases/download/v0.5.2-rc8/"
+        exe = "NeurD-Runtime-0.5.2-v0.5.2-rc8-QA+231.d5393ea-leia-win64.exe"
+        latest = {"tag_name": "v0.5.2-rc8", "assets": [
+            {"id": 1, "name": exe, "size": 3, "browser_download_url": base + exe},
+            {"id": 2, "name": "EULA.txt", "size": 3, "browser_download_url": base + "EULA.txt"}]}
+
+        def fake_api(path):
+            if "NeurD-Runtime" not in path:
+                raise urllib.error.URLError("other sources are not under test")
+            if path.endswith("/releases/latest"):
+                return latest
+            if isinstance(listing, Exception):
+                raise listing
+            return [latest] + listing
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(gen_catalog, "api_json", fake_api), \
+                mock.patch.object(gen_catalog, "download", lambda url, dest: (3, "ef" * 32)):
+            return gen_catalog.resolve_external_assets(lambda path: "Leia, Inc.", d)
+
+    def test_older_public_neurd_is_replaced(self):
+        old = "0.5.2-v0.5.2-rc6-QA+228.afbeab2"
+        listing = [{"tag_name": "v0.5.2-rc6", "assets": [{"name": f"NeurD-Runtime-{old}-leia-win64.exe"}]}]
+        key = "HKLM\\SOFTWARE\\LeiaInc\\NeurD"
+        group = [{"kind": "registry_sz_equals", "key": key, "value": "Edition", "equals": "leia"},
+                 {"kind": "registry_sz_equals", "key": key, "value": "Version", "equals": old}]
+
+        def when(listing):
+            got = self._resolve_neurd(listing)
+            cat = gen_catalog.build_catalog_v2(
+                {"serial": 1, "generated": "x", "expires": "y", "channel": "stable", "source": {},
+                 "components": {}, "signers": {"windows": ["Leia, Inc."]}},
+                extra={"leia_conversion": {"recommended": "0.2.0"}}, external_assets=got)
+            self.assertEqual(gen_catalog.validate_v2(cat, set()), [])
+            item = next(i for i in cat["items"] if i["id"] == "leia-conversion")
+            ext = next(r for r in item["requires"] if r["kind"] == "external")
+            self.assertIn("asset", ext)
+            self.assertNotIn("replace_when", json.dumps(cat))
+            return ext["replace"]["when"]
+        self.assertEqual(when(listing)[2:], [group])
+        # Generating twice does not pile up groups on the shared table.
+        self.assertEqual(len(when(listing)), 3)
+        # The listing cannot be read: the build is still listed, older copies stay.
+        self.assertEqual(len(when(urllib.error.URLError("503"))), 2)
+
     def test_leia_conversion_neurd_terms_url(self):
         # The licence published on the same release as the build travels with it: the
         # installer runs with /S, which skips its own licence page, so a client shows this.
