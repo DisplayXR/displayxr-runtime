@@ -1061,13 +1061,13 @@ except Exception:  # noqa: BLE001  no CUDA, no driver, no package
 class LiveSourceFailure(unittest.TestCase):
     """live.run: a camera source that fails must end the run with a message, not hang (review on #2906)."""
 
-    def _run_in_thread(self, source, timeout=60):
+    def _run_in_thread(self, source, timeout=60, **kw):
         import live
         out = {}
 
         def go():
             try:
-                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0)
+                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0, **kw)
             except BaseException as e:  # noqa: BLE001
                 out["exc"] = e
 
@@ -1099,6 +1099,41 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertIn("camera unplugged", rep["source_error"])
         self.assertEqual(rep["acquisition"], "failed")
         self.assertIs(rep["passed"], False)
+
+    class _QuietCamera:
+        """Sends `frames` frames, then nothing, without ending (a USB hang, or ffmpeg stuck on a
+        corrupt stream); kill() is what live.run calls to stop it."""
+
+        def __init__(self, frames):
+            self.frames, self.gone, self.killed = frames, threading.Event(), False
+
+        def __iter__(self):
+            for _ in range(self.frames):
+                yield b"not a jpeg"
+            self.gone.wait(120)                                    # quiet, not ended
+
+        def kill(self):
+            self.killed = True
+            self.gone.set()
+
+    def test_a_camera_that_goes_quiet_ends_the_run(self):
+        # The stress test's corrupt stream left ffmpeg running and silent: the run waited forever.
+        import live
+        cam = self._QuietCamera(3)
+        t0 = time.monotonic()
+        out = self._run_in_thread(cam, timeout=30, stall_s=1.0)
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertIsInstance(out.get("exc"), live.SourceStopped)
+        self.assertIn("no frame from the camera for 1 s", out["exc"].report["source_error"])
+        self.assertIs(out["exc"].report["passed"], False)
+        self.assertTrue(cam.killed, "the quiet source must be stopped (ffmpeg killed)")
+
+    def test_a_camera_that_never_sends_ends_the_run(self):
+        cam = self._QuietCamera(0)
+        out = self._run_in_thread(cam, timeout=30, first_frame_s=1.0)
+        self.assertIsInstance(out.get("exc"), RuntimeError)
+        self.assertIn("before the first frame: no frame from the camera for 1 s", str(out["exc"]))
+        self.assertTrue(cam.killed)
 
 
 class FakeFfmpeg:
