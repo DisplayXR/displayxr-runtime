@@ -181,7 +181,9 @@ conv_policy_depth_range(const struct xrt_conv_depth_info *di, float *out_near, f
  * S6: fill di->range_min / range_max / range_p05 / range_p95 from CPU
  * samples (decoded with value_scale / value_shift; invalid_sample skipped),
  * unless the provider already did. Samples are R32 floats, @p stride_floats
- * per row. Subsamples to ≤ 4096 values for the percentiles.
+ * per row. Reads a regular grid of ≤ 65536 samples (every pixel of a depth
+ * that small; min / max over all of them) and ≤ 4096 of those for the
+ * percentiles: well under a millisecond at any size.
  * @return true when a range is (now) present.
  */
 bool

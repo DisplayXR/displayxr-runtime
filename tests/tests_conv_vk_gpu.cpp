@@ -874,6 +874,61 @@ TEST_CASE("vk glue: S6 readback returns an earlier copy's samples, never stallin
 	CHECK_FALSE(x.rb.read(x.rb.ud, &cpu, &s, &a, &b, &st));
 }
 
+TEST_CASE("vk glue: S6 readback of a large depth is a grid of its cells' centres, <= 256 a side",
+          "[conv_vk_gpu]")
+{
+	Glue x;
+	if (!make_glue(x)) {
+		SKIP("no Vulkan device available");
+	}
+	struct Case
+	{
+		uint32_t fmt, w, h, gw, gh;
+	};
+	// 1080p: every 8th row and column (240 x 135, not 8 MB); a half-float
+	// 600 x 300: every 3rd (200 x 100).
+	for (const Case &k : {Case{XRT_CONV_FMT_R32_FLOAT, 1920, 1080, 240, 135},
+	                      Case{XRT_CONV_FMT_R16_FLOAT, 600, 300, 200, 100}}) {
+		INFO("fmt " << k.fmt << " " << k.w << "x" << k.h);
+		auto r = req_of(k.w, k.h, k.fmt, CONV_IMAGE_USAGE_MIRROR);
+		xrt_conv_image d{};
+		REQUIRE(x.ops.alloc(x.ops.ud, &r, &d));
+		// Every value exact in its format: R32 x + 2048 y; R16 1 + (x % 16 + 16 (y % 16)) / 256.
+		std::vector<float> v((size_t)k.w * k.h);
+		std::vector<uint16_t> hv(v.size());
+		for (uint32_t y = 0; y < k.h; y++) {
+			for (uint32_t c = 0; c < k.w; c++) {
+				const size_t i = (size_t)y * k.w + c;
+				v[i] = k.fmt == XRT_CONV_FMT_R32_FLOAT ? (float)c + 2048.0f * (float)y
+				                                       : 1.0f + (float)(c % 16u + 16u * (y % 16u)) / 256.0f;
+				hv[i] = to_half_bits(v[i]);
+			}
+		}
+		REQUIRE(vk_conv_gpu_write(x.g, &d, k.fmt == XRT_CONV_FMT_R32_FLOAT ? (const void *)v.data() : hv.data(), 0));
+		const float *s = nullptr;
+		uint32_t sw = 0, sh = 0, stride = 0;
+		CHECK_FALSE(x.rb.read(x.rb.ud, &d, &s, &sw, &sh, &stride));
+		REQUIRE(wait_until([&] { return x.rb.read(x.rb.ud, &d, &s, &sw, &sh, &stride); }, 2000));
+		REQUIRE(s != nullptr);
+		CHECK(sw == k.gw);
+		CHECK(sh == k.gh);
+		CHECK(stride == k.gw);
+		auto centre = [](uint32_t i, uint32_t n, uint32_t len) {
+			return (uint32_t)(((uint64_t)(2u * i + 1u) * len) / (2ull * n));
+		};
+		size_t wrong = 0;
+		for (uint32_t gy = 0; gy < sh && gy < k.gh; gy++) {
+			for (uint32_t gx = 0; gx < sw && gx < k.gw; gx++) {
+				const float want = v[(size_t)centre(gy, k.gh, k.h) * k.w + centre(gx, k.gw, k.w)];
+				wrong += s[(size_t)gy * stride + gx] != want ? 1u : 0u;
+			}
+		}
+		CHECK(wrong == 0u);
+		x.rb.release(x.rb.ud, s);
+		x.ops.free(x.ops.ud, &d);
+	}
+}
+
 namespace {
 
 //! A colour (RGBA8, encodes u in R) + a step depth (affine disparity) on the CPU.

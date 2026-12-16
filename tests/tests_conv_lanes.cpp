@@ -1718,6 +1718,67 @@ TEST_CASE("policy: frames without a range never flip the convergence source (ran
 	CHECK_FALSE(conv_policy_depth_carry_range(&none, nullptr));
 }
 
+TEST_CASE("policy: S6 depth stats read a bounded grid: exact on a small depth, close and fast at 1080p",
+          "[conv_lanes]")
+{
+	// A depth within the grid: every sample, the values a full sort gives
+	// (NaN and the provider's invalid sample skipped).
+	{
+		const uint32_t w = 64, h = 40;
+		std::vector<float> d((size_t)w * h);
+		for (size_t i = 0; i < d.size(); i++) {
+			d[i] = 1.0f + (float)((i * 7919u) % 1000u) * 0.001f; // shuffled 1.000 .. 1.999
+		}
+		d[5] = NAN;
+		d[6] = -7.0f;
+		xrt_conv_depth_info di{};
+		di.value_scale = 2.0f;
+		di.value_shift = 0.5f;
+		di.invalid_sample = -7.0f;
+		REQUIRE(conv_policy_depth_stats(&di, d.data(), w, h, w));
+		std::vector<float> v;
+		for (float x : d) {
+			if (std::isfinite(x) && x != -7.0f) {
+				v.push_back(2.0f * x + 0.5f);
+			}
+		}
+		std::sort(v.begin(), v.end());
+		CHECK(close_to(di.range_min, v.front(), 1e-6));
+		CHECK(close_to(di.range_max, v.back(), 1e-6));
+		CHECK(close_to(di.range_p05, v[(size_t)((double)(v.size() - 1) * 0.05 + 0.5)], 1e-6));
+		CHECK(close_to(di.range_p95, v[(size_t)((double)(v.size() - 1) * 0.95 + 0.5)], 1e-6));
+	}
+	// 1080p, a row stride wider than the row: a vertical ramp 1 .. 3 m. The
+	// grid's extremes are within one grid step (6 rows) of the ramp's ends,
+	// its percentiles within 1 % of the range, and it takes well under the
+	// ~12 ms the every-pixel pass took (a generous bound for slow builds).
+	{
+		const uint32_t w = 1920, h = 1080, stride = 2048;
+		std::vector<float> d((size_t)stride * h, NAN);
+		for (uint32_t y = 0; y < h; y++) {
+			for (uint32_t x = 0; x < w; x++) {
+				d[(size_t)y * stride + x] = 1.0f + 2.0f * (float)y / (float)(h - 1);
+			}
+		}
+		double best_ms = 1e9;
+		xrt_conv_depth_info di{};
+		for (int rep = 0; rep < 3; rep++) {
+			di = xrt_conv_depth_info{};
+			di.value_scale = 1.0f;
+			di.invalid_sample = NAN;
+			const uint64_t t0 = os_monotonic_get_ns();
+			REQUIRE(conv_policy_depth_stats(&di, d.data(), w, h, stride));
+			best_ms = std::min(best_ms, (double)(os_monotonic_get_ns() - t0) * 1e-6);
+		}
+		const double row = 2.0 / (double)(h - 1);
+		CHECK(close_to(di.range_min, 1.0, 6.0 * row));
+		CHECK(close_to(di.range_max, 3.0, 6.0 * row));
+		CHECK(close_to(di.range_p05, 1.1, 0.02));
+		CHECK(close_to(di.range_p95, 2.9, 0.02));
+		CHECK(best_ms < 5.0);
+	}
+}
+
 TEST_CASE("policy: budget from the range for METRIC kinds only; affine is strength x default", "[conv_lanes]")
 {
 	auto metric = [](float zn, float zf) {

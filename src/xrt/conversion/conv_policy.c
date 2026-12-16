@@ -323,14 +323,63 @@ conv_policy_provider_owns_auto_convergence(uint32_t cap_flags, bool composed)
 	return !composed && (cap_flags & XRT_CONV_CAP_AUTO_CONVERGENCE) != 0;
 }
 
-static int
-cmp_float(const void *pa, const void *pb)
+//! The k-th smallest of a[0..n) (0-based), partially reordering a: a quickselect.
+static float
+select_kth(float *a, uint32_t n, uint32_t k)
 {
-	const float a = *(const float *)pa, b = *(const float *)pb;
-	return a < b ? -1 : (a > b ? 1 : 0);
+	uint32_t lo = 0, hi = n - 1;
+	while (lo < hi) {
+		// Median of three as the pivot, then a Hoare partition.
+		const uint32_t mid = lo + (hi - lo) / 2;
+		const float x = a[lo], y = a[mid], z = a[hi];
+		const float pivot = x < y ? (y < z ? y : (x < z ? z : x)) : (x < z ? x : (y < z ? z : y));
+		uint32_t i = lo, j = hi;
+		while (i <= j) {
+			while (a[i] < pivot) {
+				i++;
+			}
+			while (a[j] > pivot) {
+				j--;
+			}
+			if (i <= j) {
+				const float t = a[i];
+				a[i] = a[j];
+				a[j] = t;
+				i++;
+				if (j == 0) {
+					break;
+				}
+				j--;
+			}
+		}
+		if (k <= j) {
+			hi = j;
+		} else if (k >= i) {
+			lo = i;
+		} else {
+			return a[k];
+		}
+	}
+	return a[k];
 }
 
+/*!
+ * S6 reads at most this many samples, on a regular grid of rows and columns
+ * (every pixel of a depth this small or smaller). A provider's depth is its
+ * model's output scaled up to the frame, so a pass over every pixel of a 1080p
+ * depth measured nothing more and took ~12 ms on the conversion thread.
+ */
+#define CONV_STATS_GRID_SAMPLES 65536u
+//! The percentiles come from at most this many of the grid's samples.
 #define CONV_STATS_MAX_SAMPLES 4096u
+
+//! Grid coordinate @p i of @p n cells over @p len pixels: the cell's centre pixel.
+static inline uint32_t
+grid_coord(uint32_t i, uint32_t n, uint32_t len)
+{
+	const uint32_t c = (uint32_t)(((uint64_t)(2u * i + 1u) * len) / (2ull * n));
+	return c < len ? c : len - 1u;
+}
 
 bool
 conv_policy_depth_stats(
@@ -351,30 +400,42 @@ conv_policy_depth_stats(
 	const float shift = di->value_shift;
 	const bool has_invalid = !isnan(di->invalid_sample);
 
-	// Every sample for min / max; a regular subsample for the percentiles.
-	const uint64_t total = (uint64_t)w * h;
-	uint64_t step = total / CONV_STATS_MAX_SAMPLES;
-	if (step == 0) {
-		step = 1;
+	// The grid: the same step across and down, so it keeps the depth's aspect.
+	uint32_t step = 1, gw = w, gh = h;
+	while ((uint64_t)gw * gh > CONV_STATS_GRID_SAMPLES) {
+		step++;
+		gw = (w + step - 1) / step;
+		gh = (h + step - 1) / step;
 	}
-	float *pick = (float *)malloc(sizeof(float) * CONV_STATS_MAX_SAMPLES);
+	// Every grid sample for min / max; every pick_every-th for the percentiles.
+	const uint64_t cells = (uint64_t)gw * gh;
+	const uint32_t pick_every = (uint32_t)((cells + CONV_STATS_MAX_SAMPLES - 1) / CONV_STATS_MAX_SAMPLES);
+	// The picks, then the grid's columns (computed once: a division per
+	// sample cost more than the reads).
+	float *pick = (float *)malloc(sizeof(float) * CONV_STATS_MAX_SAMPLES + sizeof(uint32_t) * gw);
 	if (pick == NULL) {
 		return have_pct || have_minmax;
 	}
+	uint32_t *cols = (uint32_t *)(pick + CONV_STATS_MAX_SAMPLES);
+	for (uint32_t gx = 0; gx < gw; gx++) {
+		cols[gx] = grid_coord(gx, gw, w);
+	}
 	uint32_t k = 0;
+	uint32_t until_pick = 0;
 	float lo = FLT_MAX, hi = -FLT_MAX;
-	uint64_t idx = 0;
-	for (uint32_t y = 0; y < h; y++) {
-		const float *row = samples + (size_t)y * stride_floats;
-		for (uint32_t x = 0; x < w; x++, idx++) {
-			const float s = row[x];
+	for (uint32_t gy = 0; gy < gh; gy++) {
+		const float *row = samples + (size_t)grid_coord(gy, gh, h) * stride_floats;
+		for (uint32_t gx = 0; gx < gw; gx++) {
+			const float s = row[cols[gx]];
+			const bool take = until_pick == 0;
+			until_pick = take ? pick_every - 1u : until_pick - 1u;
 			if (!isfinite(s) || (has_invalid && s == di->invalid_sample)) {
 				continue;
 			}
 			const float v = scale * s + shift;
 			lo = v < lo ? v : lo;
 			hi = v > hi ? v : hi;
-			if (idx % step == 0 && k < CONV_STATS_MAX_SAMPLES) {
+			if (take && k < CONV_STATS_MAX_SAMPLES) {
 				pick[k++] = v;
 			}
 		}
@@ -386,9 +447,12 @@ conv_policy_depth_stats(
 			di->range_max = hi;
 		}
 		if (!have_pct) {
-			qsort(pick, k, sizeof(float), cmp_float);
-			di->range_p05 = pick[(uint32_t)((double)(k - 1) * 0.05 + 0.5)];
-			di->range_p95 = pick[(uint32_t)((double)(k - 1) * 0.95 + 0.5)];
+			// Nearest rank, as a sort would give; the 95th is above the 5th, so
+			// it is selected in what the first selection left above it.
+			const uint32_t i05 = (uint32_t)((double)(k - 1) * 0.05 + 0.5);
+			const uint32_t i95 = (uint32_t)((double)(k - 1) * 0.95 + 0.5);
+			di->range_p05 = select_kth(pick, k, i05);
+			di->range_p95 = select_kth(pick + i05, k - i05, i95 - i05);
 		}
 		ok = true;
 	}

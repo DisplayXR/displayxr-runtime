@@ -103,7 +103,8 @@ struct vkc_stream
 	uint64_t rb_issued_ns;
 	uint64_t rb_src_key;
 	uint32_t rb_w, rb_h;
-	uint32_t rb_fmt; //!< XRT_CONV_FMT_*
+	uint32_t rb_fmt;  //!< XRT_CONV_FMT_*
+	uint32_t rb_step; //!< every rb_step-th row / column was copied (VKC_RB_MAX_DIM)
 	float *samples;
 	size_t samples_cap;
 };
@@ -1687,7 +1688,32 @@ glue_viewsyn_render(void *ud, const struct conv_viewsyn_request *req)
  * a later conversion; the samples returned are of an earlier conversion of
  * the same stream (the D3D11 glue's cadence).
  *
+ * The copy is a grid, not the image: every step-th row (one copy region
+ * each), then every step-th column of those on the CPU, at the cells'
+ * centres, so that the longer side has at most VKC_RB_MAX_DIM samples. A
+ * 1080p depth comes back as 240 x 135 floats instead of 8 MB: the full copy
+ * cost ~1 ms of memcpy per read, and S6 measured nothing more from it (the
+ * depth is a model's output scaled up; the observer's grid is half this).
+ *
  */
+
+#define VKC_RB_MAX_DIM 256u
+
+//! The readback's step for a @p w x @p h depth: 1 (every pixel) up to VKC_RB_MAX_DIM a side.
+static uint32_t
+rb_step_for(uint32_t w, uint32_t h)
+{
+	const uint32_t m = w > h ? w : h;
+	return m > VKC_RB_MAX_DIM ? (m + VKC_RB_MAX_DIM - 1u) / VKC_RB_MAX_DIM : 1u;
+}
+
+//! Grid coordinate @p i of @p n cells over @p len pixels: the cell's centre pixel.
+static inline uint32_t
+rb_coord(uint32_t i, uint32_t n, uint32_t len)
+{
+	const uint32_t c = (uint32_t)(((uint64_t)(2u * i + 1u) * len) / (2ull * n));
+	return c < len ? c : len - 1u;
+}
 
 static bool
 glue_rb_read(void *ud,
@@ -1719,30 +1745,51 @@ glue_rb_read(void *ud,
 		s->rb_pending = false;
 		cmd_free(g, s->rb_cmd);
 		s->rb_cmd = VK_NULL_HANDLE;
-		const size_t n = (size_t)s->rb_w * s->rb_h;
+		const uint32_t step = s->rb_step != 0 ? s->rb_step : 1u;
+		const uint32_t gw = (s->rb_w + step - 1u) / step, gh = (s->rb_h + step - 1u) / step;
+		const size_t n = (size_t)gw * gh;
 		if (s->samples_cap < n) {
 			free(s->samples);
 			s->samples = U_TYPED_ARRAY_CALLOC(float, n);
 			s->samples_cap = s->samples != NULL ? n : 0;
 		}
 		if (s->samples != NULL) {
-			if (s->rb_fmt == XRT_CONV_FMT_R32_FLOAT) {
-				memcpy(s->samples, s->rb_map, n * sizeof(float));
-			} else {
-				const uint16_t *h = (const uint16_t *)s->rb_map;
-				for (size_t i = 0; i < n; i++) {
-					s->samples[i] = half_to_float(h[i]);
+			// The buffer holds gh full rows; keep every step-th column of each.
+			const bool f32 = s->rb_fmt == XRT_CONV_FMT_R32_FLOAT;
+			const size_t row_bytes = (size_t)s->rb_w * (f32 ? sizeof(float) : sizeof(uint16_t));
+			uint32_t cols[VKC_RB_MAX_DIM]; // gw <= VKC_RB_MAX_DIM when step > 1
+			for (uint32_t c = 0; step > 1u && c < gw; c++) {
+				cols[c] = rb_coord(c, gw, s->rb_w);
+			}
+			for (uint32_t r = 0; r < gh; r++) {
+				const uint8_t *src = (const uint8_t *)s->rb_map + (size_t)r * row_bytes;
+				float *dst = s->samples + (size_t)r * gw;
+				if (f32 && step == 1u) {
+					memcpy(dst, src, row_bytes);
+				} else if (f32) {
+					const float *sf = (const float *)src;
+					for (uint32_t c = 0; c < gw; c++) {
+						dst[c] = sf[cols[c]];
+					}
+				} else {
+					const uint16_t *sh = (const uint16_t *)src;
+					for (uint32_t c = 0; c < gw; c++) {
+						dst[c] = half_to_float(sh[step == 1u ? c : cols[c]]);
+					}
 				}
 			}
 			fresh = true;
-			fresh_w = s->rb_w;
-			fresh_h = s->rb_h;
+			fresh_w = gw;
+			fresh_h = gh;
 		}
 	}
 	const uint64_t now = os_monotonic_get_ns();
 	if (s != NULL && img != NULL && !s->rb_pending &&
 	    (s->rb_issued_ns == 0 || now - s->rb_issued_ns >= U_LIFT_AUTOCONV_SAMPLE_PERIOD_NS)) {
-		const VkDeviceSize bytes = (VkDeviceSize)img->w * img->h * conv_fmt_bytes(img->conv_fmt);
+		const uint32_t step = rb_step_for(img->w, img->h);
+		const uint32_t gh = (img->h + step - 1u) / step; // <= VKC_RB_MAX_DIM
+		const VkDeviceSize row_bytes = (VkDeviceSize)img->w * conv_fmt_bytes(img->conv_fmt);
+		const VkDeviceSize bytes = row_bytes * gh;
 		bool ready = true;
 		if (s->rb_buf == VK_NULL_HANDLE || s->rb_size < bytes) {
 			buffer_free(vk, &s->rb_buf, &s->rb_mem, &s->rb_map);
@@ -1756,14 +1803,28 @@ glue_rb_read(void *ud,
 		VkCommandBuffer cmd = VK_NULL_HANDLE;
 		ready = ready && vk->vkResetFences(vk->device, 1, &s->rb_fence) == VK_SUCCESS && cmd_begin(g, &cmd);
 		if (ready) {
-			// Only layer 0 (depth is one layer); the buffer is tight.
+			// Only layer 0 (depth is one layer); the buffer is tight: gh whole
+			// rows, the cells' centre rows (every row when step is 1).
 			cmd_global_barrier(vk, cmd);
 			img_acquire_foreign(g, cmd, img);
-			VkBufferImageCopy region = {
-			    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-			    .imageExtent = {img->w, img->h, 1},
-			};
-			vk->vkCmdCopyImageToBuffer(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, s->rb_buf, 1, &region);
+			VkBufferImageCopy regions[VKC_RB_MAX_DIM];
+			const uint32_t nreg = step == 1u ? 1u : gh;
+			if (step == 1u) {
+				regions[0] = (VkBufferImageCopy){
+				    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+				    .imageExtent = {img->w, img->h, 1},
+				};
+			} else {
+				for (uint32_t r = 0; r < gh; r++) {
+					regions[r] = (VkBufferImageCopy){
+					    .bufferOffset = row_bytes * r,
+					    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+					    .imageOffset = {0, (int32_t)rb_coord(r, gh, img->h), 0},
+					    .imageExtent = {img->w, 1, 1},
+					};
+				}
+			}
+			vk->vkCmdCopyImageToBuffer(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, s->rb_buf, nreg, regions);
 			VkMemoryBarrier to_host = {
 			    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1780,6 +1841,7 @@ glue_rb_read(void *ud,
 				s->rb_w = img->w;
 				s->rb_h = img->h;
 				s->rb_fmt = img->conv_fmt;
+				s->rb_step = step;
 			} else {
 				cmd_free(g, cmd);
 			}
