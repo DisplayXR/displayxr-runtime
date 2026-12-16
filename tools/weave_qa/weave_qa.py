@@ -32,7 +32,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +39,7 @@ sys.path.insert(0, HERE)
 import analyse  # noqa: E402
 import capture  # noqa: E402
 import proc  # noqa: E402
+import run_dirs  # noqa: E402
 import pattern  # noqa: E402
 import preflight  # noqa: E402
 from preflight import CannotRun  # noqa: E402
@@ -397,12 +397,13 @@ def run_calibrate(a, log=print):
 def new_run_dir(prefix=""):
     """A new folder under %TEMP%/weave_qa named <prefix><date>_<time>, made here so two runs started in
     the same second cannot share it: the second gets _2, the next _3. -> the path."""
-    base = os.path.join(tempfile.gettempdir(), "weave_qa", prefix + time.strftime("%Y%m%d_%H%M%S"))
+    base = os.path.join(run_dirs.root(), prefix + time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(os.path.dirname(base), exist_ok=True)
     for k in range(1, 1000):
         path = base if k == 1 else f"{base}_{k}"
         try:
             os.mkdir(path)                   # atomic: exactly one process creates each name
+            run_dirs.hold(path)              # in use until this process exits: the clean-up skips it
             return path
         except FileExistsError:
             continue
@@ -625,6 +626,25 @@ def baseline_steps(a, path, log=print, runs=None):
     return ok
 
 
+LONG_LIVE_S = 300.0     # --keep-frames auto: a live run this long or longer keeps frames only if it fails
+
+
+def keep_frames_for(a):
+    """--keep-frames: all | failed | none, with auto resolved. A live run writes ~15 MB of camera
+    frames a second (~44 GB an hour), so long or repeated live runs (--repeat N, --distances-cm, the
+    24/7 rig) keep them only when the run fails; a short single run keeps them all, as before.
+    --sweep always keeps them: it analyses them after the recording."""
+    k = getattr(a, "keep_frames", None) or "auto"
+    if k != "auto":
+        return k
+    live_s = getattr(a, "live", None)
+    if not live_s or getattr(a, "replay", None):
+        return "all"
+    if (getattr(a, "repeat", 0) or 0) > 1 or getattr(a, "distances_cm", None) or live_s >= LONG_LIVE_S:
+        return "failed"
+    return "all"
+
+
 def run(a, log=print):
     if getattr(a, "live", None) and not getattr(a, "replay", None) and a.sweep_fps != CAMERA_FPS:
         # The live camera source always runs at the camera's rate and keeps every frame; timing
@@ -754,7 +774,8 @@ def _run_body(a, log, out, report, ctx, patterns, positions, app_path, target_la
                 with live.gpu_frames.gpu_lock(log=log):   # another analysis on the GPU at once hangs both
                     rep = live.run(src, a.sweep_fps, a.window_s,
                                    os.path.join(out, "live"), a.panel_mm, a.max_crosstalk, sweep.SQUEEZE,
-                                   live.FOCAL_PX, lg, a.live_every, gate=gate, record_s=a.live if gate else None)
+                                   live.FOCAL_PX, lg, a.live_every, gate=gate, record_s=a.live if gate else None,
+                                   keep_frames=keep_frames_for(a))
             except live.SourceStopped:
                 log(f"the partial report is in {os.path.join(out, 'live')}")
                 raise
@@ -913,6 +934,13 @@ def parse_args(argv=None):
     ap.add_argument("--repeat", type=int, default=0, metavar="N",
                     help="repeatability: run the same --sweep / --live N times (5 is the usual), then a page with "
                          "every run's numbers and the spread between them (series.py)")
+    ap.add_argument("--keep-frames", choices=["auto", "all", "failed", "none"], default="auto",
+                    help="--live: keep the camera frames (~44 GB an hour) for every run (all), only for a run "
+                         "that fails (failed), or never (none); the reports are kept in every case. auto (default): "
+                         f"failed for --repeat, --distances-cm and runs of {LONG_LIVE_S:g} s or more, else all")
+    ap.add_argument("--keep-runs", type=int, default=30, metavar="N",
+                    help="at start, delete all but the newest N run folders in %%TEMP%%\\weave_qa (never one "
+                         "in use, or changed in the last hour); 0 keeps everything (default 30)")
     ap.add_argument("--repeat-gap", type=float, default=10.0, metavar="SECONDS",
                     help="--repeat: pause between runs, to get the camera back to the start (default 10)")
     ap.add_argument("--distances-cm", metavar="NEAR,DESIGN,FAR",
@@ -955,6 +983,7 @@ def parse_args(argv=None):
 def main():
     a = parse_args()
     proc.keep_awake()                                  # no sleep / screen-off during a run
+    run_dirs.prune(a.keep_runs)                        # a 24/7 rig makes a folder a minute
     if a.pin:
         print("process:", proc.pin_performance())
     sys.exit(main_exit_code(a, pick_runner(a)))

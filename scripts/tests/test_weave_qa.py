@@ -1100,6 +1100,52 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertEqual(rep["acquisition"], "failed")
         self.assertIs(rep["passed"], False)
 
+    def _run_saving(self, keep_frames, passed):
+        # 30 junk frames through live.run with save; the verdict is forced, the frame handling is real
+        import glob
+        import live
+        from unittest import mock
+
+        def source():
+            for _ in range(30):
+                yield b"not a jpeg"
+                time.sleep(1 / 120)
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        out = {}
+        with mock.patch.object(live.sweep, "analyse_records", lambda *a, **k: {"windows": []}), \
+                mock.patch.object(live.sweep, "judge", lambda rep, limit: (passed, "forced")), \
+                mock.patch.object(live.sweep, "plot", lambda *a, **k: None), \
+                mock.patch.object(live, "write_csv", lambda *a, **k: None):
+            t = threading.Thread(target=lambda: out.update(
+                rep=live.run(source(), 30.0, 0.5, tmp, (344.2, 193.6), 15.0, 2.0, 2600.0,
+                             keep_frames=keep_frames)), daemon=True)
+            t.start()
+            t.join(60)
+        self.assertIn("rep", out, "live.run did not finish")
+        return out["rep"], glob.glob(os.path.join(tmp, "cam_*.jpg")), tmp
+
+    def test_keep_frames_failed_drops_them_after_a_pass(self):
+        rep, frames, tmp = self._run_saving("failed", True)
+        self.assertEqual(frames, [])
+        self.assertIs(rep["live"]["frames_kept"], False)
+        self.assertTrue(os.path.exists(os.path.join(tmp, "sweep_report.json")), "the report stays")
+
+    def test_keep_frames_failed_keeps_them_after_a_fail(self):
+        rep, frames, _ = self._run_saving("failed", False)
+        self.assertEqual(len(frames), 30)
+        self.assertIs(rep["live"]["frames_kept"], True)
+
+    def test_keep_frames_none_never_writes_them(self):
+        _, frames, tmp = self._run_saving("none", False)
+        self.assertEqual(frames, [])
+        self.assertTrue(os.path.exists(os.path.join(tmp, "sweep_report.json")))
+
+    def test_keep_frames_all_keeps_them_after_a_pass(self):
+        _, frames, _ = self._run_saving("all", True)
+        self.assertEqual(len(frames), 30)
+
     class _QuietCamera:
         """Sends `frames` frames, then nothing, without ending (a USB hang, or ffmpeg stuck on a
         corrupt stream); kill() is what live.run calls to stop it."""
@@ -1326,9 +1372,14 @@ class RunFolders(unittest.TestCase):
                 with multiprocessing.pool.ThreadPool(8) as pool:
                     paths = pool.map(lambda _: weave_qa.new_run_dir(), range(8))
                 series = weave_qa.new_run_dir("series_")
+                import run_dirs
+                held = [run_dirs.in_use(p) for p in paths + [series]]
             finally:
                 time.strftime = real
                 tempfile.tempdir = old
+                import run_dirs
+                run_dirs.release_all()
+            self.assertEqual(held, [True] * 9, "a new run folder is marked in use for the clean-up")
             self.assertEqual(len(set(paths)), 8, paths)
             for p in paths + [series]:
                 self.assertTrue(os.path.isdir(p), p)
@@ -1336,6 +1387,76 @@ class RunFolders(unittest.TestCase):
             self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530"), paths)
             self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530_8"), paths)
             self.assertEqual(os.path.basename(series), "series_20261215_130530")
+
+
+class RunFolderCleanup(unittest.TestCase):
+    """run_dirs.prune: %TEMP%/weave_qa was never cleaned (48 GB on one PC, 12-15). Keep the newest N,
+    never a folder in use or one changed in the last hour."""
+
+    def _folders(self, tmp, ages_h, now):
+        paths = []
+        for k, age in enumerate(ages_h):
+            p = os.path.join(tmp, f"run_{k}")
+            os.mkdir(p)
+            with open(os.path.join(p, "report.json"), "w") as f:
+                f.write("{}")
+            os.utime(p, (now - age * 3600, now - age * 3600))
+            paths.append(p)
+        return paths
+
+    def test_keeps_the_newest_n(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._folders(tmp, [5, 4, 3, 2, 1.5], now)
+            gone = run_dirs.prune(2, log=lambda *_: None, base=tmp, now=now)
+            self.assertEqual(sorted(gone), sorted(p[:3]))
+            self.assertEqual(sorted(os.listdir(tmp)), ["run_3", "run_4"])
+
+    def test_never_a_folder_in_use_or_a_young_one(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._folders(tmp, [9, 8, 0.2, 7], now)          # run_2 changed 12 min ago
+            run_dirs.hold(p[0])                                   # run_0: another run still writing it
+            try:
+                self.assertTrue(run_dirs.in_use(p[0]))
+                self.assertFalse(run_dirs.in_use(p[1]))
+                gone = run_dirs.prune(1, log=lambda *_: None, base=tmp, now=now)
+            finally:
+                run_dirs.release_all()
+            self.assertEqual(sorted(gone), sorted([p[1], p[3]]))
+            self.assertFalse(run_dirs.in_use(p[0]), "released when the holder lets go")
+
+    def test_zero_keeps_everything(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._folders(tmp, [9, 8], now)
+            self.assertEqual(run_dirs.prune(0, log=lambda *_: None, base=tmp, now=now), [])
+            self.assertEqual(len(os.listdir(tmp)), 2)
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class KeepFramesDefault(unittest.TestCase):
+    """--keep-frames auto: long or repeated live runs keep frames only when they fail (~44 GB/h)."""
+
+    def _k(self, **kw):
+        import types
+        import weave_qa
+        a = dict(keep_frames="auto", live=None, sweep=None, replay=None, repeat=0, distances_cm=None)
+        a.update(kw)
+        return weave_qa.keep_frames_for(types.SimpleNamespace(**a))
+
+    def test_auto(self):
+        self.assertEqual(self._k(live=60.0), "all")                      # one short run: as before
+        self.assertEqual(self._k(live=300.0), "failed")                  # a long one
+        self.assertEqual(self._k(live=60.0, repeat=5), "failed")         # the 24/7 shape
+        self.assertEqual(self._k(live=60.0, distances_cm="35,55,80"), "failed")
+        self.assertEqual(self._k(live=600.0, replay="C:/rec"), "all")    # frames already on disk
+        self.assertEqual(self._k(sweep=20.0, repeat=5), "all")           # --sweep analyses its frames after
+        self.assertEqual(self._k(live=60.0, repeat=5, keep_frames="all"), "all")
+        self.assertEqual(self._k(live=10.0, keep_frames="none"), "none")
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
