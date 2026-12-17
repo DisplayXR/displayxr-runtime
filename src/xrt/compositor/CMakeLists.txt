@@ -610,6 +610,15 @@ if(XRT_HAVE_VULKAN AND (APPLE OR (XRT_HAVE_LINUX AND NOT ANDROID)))
 endif()
 
 ###
+# Stereo camera rectification in a Vulkan compute pass, on its own device. Linked
+# by the Android service only (ipc_server); built wherever there is Vulkan, so
+# the host tests run it.
+#
+if(XRT_HAVE_VULKAN)
+	add_subdirectory(vk_stereo_remap)
+endif()
+
+###
 # Native OpenGL compositor (bypasses Vulkan entirely)
 #
 # Win32 + macOS only: those are the only platforms that link it (st_oxr's

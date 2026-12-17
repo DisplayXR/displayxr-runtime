@@ -386,6 +386,11 @@ if(TARGET comp_vk_conv_viewsyn)
 	# Vulkan device.
 	list(APPEND tests tests_conv_viewsyn_vk)
 endif()
+if(TARGET comp_vk_stereo_remap)
+	# The Vulkan stereo rectification against the CPU path, byte for byte, and
+	# its failure paths. SKIPs with no Vulkan device.
+	list(APPEND tests tests_stereo_remap_vk)
+endif()
 if(TARGET comp_vk_conv)
 	# ADR-053 P5 -- the Vulkan GPU glue: the allocation rule, exportable memory
 	# (opaque fd / dma-buf on Linux, IOSurface export + import on macOS), CPU <->
@@ -2203,6 +2208,10 @@ if(TARGET comp_d3d11_conv_viewsyn)
 endif()
 if(TARGET tests_conv_viewsyn_vk)
 	target_link_libraries(tests_conv_viewsyn_vk PRIVATE comp_vk_conv_viewsyn comp_util aux_vk)
+endif()
+if(TARGET tests_stereo_remap_vk)
+	target_include_directories(tests_stereo_remap_vk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures)
+	target_link_libraries(tests_stereo_remap_vk PRIVATE comp_vk_stereo_remap)
 endif()
 if(TARGET tests_conv_vk_gpu)
 	target_sources(tests_conv_vk_gpu PRIVATE conv_fake_provider.c)
