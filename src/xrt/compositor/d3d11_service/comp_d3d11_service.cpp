@@ -30872,8 +30872,14 @@ svc_lift_cursor_draw_impl(struct d3d11_service_system *sys,
 		return false;
 	}
 
-	// The cursor's point on the rect, rect-centre metres (+y up).
-	const float sx = (fx - 0.5f) * pin->rect_size[0], sy = (0.5f - fy) * pin->rect_size[1];
+	// The cursor's point on the picture, rect-centre metres (+y up). The echoed
+	// rect (rect_size, and the viewpoints' centre) is the letterbox crop's
+	// active area, the part the result covers, not the whole rect.
+	const float pw = (a2 - a0) * (float)rect.extent.w, ph = (a3 - a1) * (float)rect.extent.h;
+	const float px0 = (float)rect.offset.w + a0 * (float)rect.extent.w;
+	const float py0 = (float)rect.offset.h + a1 * (float)rect.extent.h;
+	const float sx = ((fx - a0) / (a2 - a0) - 0.5f) * pin->rect_size[0];
+	const float sy = (0.5f - (fy - a1) / (a3 - a1)) * pin->rect_size[1];
 	float xy[2 * U_LIFT_CURSOR_MAX_VIEWS];
 	const uint32_t nvp = pin->vp_count > U_LIFT_CURSOR_MAX_VIEWS ? U_LIFT_CURSOR_MAX_VIEWS : pin->vp_count;
 	if (!u_lift_cursor_project(e, sx, sy, d, pin->vps, nvp, xy)) {
@@ -30893,8 +30899,8 @@ svc_lift_cursor_draw_impl(struct d3d11_service_system *sys,
 		const uint32_t k = v->src_view < nvp ? v->src_view : nvp - 1;
 		// Rect metres -> window pixels -> target pixels. The hotspot is the
 		// arrow's tip, its top-left texel.
-		const float wx = (float)rect.offset.w + (0.5f + xy[2 * k + 0] / pin->rect_size[0]) * (float)rect.extent.w;
-		const float wy = (float)rect.offset.h + (0.5f - xy[2 * k + 1] / pin->rect_size[1]) * (float)rect.extent.h;
+		const float wx = px0 + (0.5f + xy[2 * k + 0] / pin->rect_size[0]) * pw;
+		const float wy = py0 + (0.5f - xy[2 * k + 1] / pin->rect_size[1]) * ph;
 		struct svc_cursor_quad *q = &quads[nq++];
 		q->x = v->ox + wx * v->sx;
 		q->y = v->oy + wy * v->sy;
@@ -30908,8 +30914,8 @@ svc_lift_cursor_draw_impl(struct d3d11_service_system *sys,
 	// drawn lift cursor never is, it is off the glass - would be the crisp draw.
 	float ghost_px = 0.0f;
 	for (uint32_t k = 0; k + 1 < nvp; k++) {
-		const float gx = (xy[2 * (k + 1) + 0] - xy[2 * k + 0]) / pin->rect_size[0] * (float)rect.extent.w;
-		const float gy = (xy[2 * (k + 1) + 1] - xy[2 * k + 1]) / pin->rect_size[1] * (float)rect.extent.h;
+		const float gx = (xy[2 * (k + 1) + 0] - xy[2 * k + 0]) / pin->rect_size[0] * pw;
+		const float gy = (xy[2 * (k + 1) + 1] - xy[2 * k + 1]) / pin->rect_size[1] * ph;
 		const float g = sqrtf(gx * gx + gy * gy);
 		if (std::isfinite(g) && g > ghost_px) {
 			ghost_px = g;
