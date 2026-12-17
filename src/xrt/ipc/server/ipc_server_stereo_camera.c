@@ -75,7 +75,7 @@
  * GPU before the readback) is handed the tap LUTs instead while every started
  * stream is RECTIFIED (uvc_remap_service_locked); its frames then pass through
  * `apply`'s pass-through, bit-identical to the CPU remap. On Android
- * DXR_STEREO_CAMERA_VK_REMAP=1 (off by default) has a Vulkan compute pass
+ * DXR_STEREO_CAMERA_VK_REMAP (on by default, 0 = off) has a Vulkan compute pass
  * rectify the RECTIFIED streams' NV12 frames (vk_remap_apply over
  * vk_stereo_remap.h, its own device, bit-identical too); any failure falls back
  * to `apply`, for that frame and until the camera reopens. Rectified
@@ -212,8 +212,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTI
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_gpu_remap, "DXR_STEREO_CAMERA_GPU_REMAP", true)
 /*!
  * Rectify NV12 frames in a Vulkan compute pass instead of on the CPU (builds
- * with XRT_HAVE_STEREO_CAMERA_VK_REMAP: Android). Default OFF. Android:
- * `setprop debug.xrt.DXR_STEREO_CAMERA_VK_REMAP 1`. Read each time a camera
+ * with XRT_HAVE_STEREO_CAMERA_VK_REMAP: Android). Default on, 0 = kill switch:
+ * `setprop debug.xrt.DXR_STEREO_CAMERA_VK_REMAP 0`. Read each time a camera
  * source opens, so it takes effect the next time the camera starts.
  */
 #define VK_REMAP_OPTION "DXR_STEREO_CAMERA_VK_REMAP"
@@ -6679,7 +6679,7 @@ camera_thread(void *ptr)
 			cam->vk.failed = cam->vk.refusal_logged = false;
 			cam->vk.maps_refused = 0;
 #ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
-			cam->vk.enabled = debug_get_bool_option(VK_REMAP_OPTION, false);
+			cam->vk.enabled = debug_get_bool_option(VK_REMAP_OPTION, true);
 			if (cam->vk.enabled && cam->rect != NULL) {
 				U_LOG_W("stereo camera %llu: Vulkan rectify ON (" VK_REMAP_OPTION ")",
 				        (unsigned long long)cam->camera_id);
