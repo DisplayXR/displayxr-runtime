@@ -66,16 +66,12 @@ comp_weave_pf_mode_from_env(const char *queue_env, const char *grid_env)
  * predictor stated (@p all). 0 = nothing (the DP keeps its own default);
  * @p out_source says which predictor it came from.
  *
- * @p grid_stated: the grid predictor itself stated this weave (its horizon was
- * non-zero and in bounds), as opposed to its slot holding the median's
- * fallback. Asked of the caller because the slot alone cannot tell: on a
- * steady panel the grid's vsync and the median residual name the same instant
- * on many weaves, and comparing the two slots (the Windows service's test)
- * then reports a grid weave as a median one.
+ * Whether the grid stated this weave itself comes from @p all->grid_used
+ * (state_all sets it), not from comparing the grid and median slots: on a
+ * steady panel they name the same instant on many weaves.
  */
 static inline uint64_t
 comp_weave_pf_pick(const struct comp_weave_pf_statement *all,
-                   bool grid_stated,
                    uint64_t start_ns,
                    enum comp_weave_pf_mode mode,
                    enum comp_weave_pf_source *out_source)
@@ -93,7 +89,7 @@ comp_weave_pf_pick(const struct comp_weave_pf_statement *all,
 	}
 	if (mode == COMP_WEAVE_PF_MODE_QUEUE && all->queue_used) {
 		*out_source = COMP_WEAVE_PF_SOURCE_QUEUE;
-	} else if (mode != COMP_WEAVE_PF_MODE_MEDIAN && grid_stated) {
+	} else if (mode != COMP_WEAVE_PF_MODE_MEDIAN && all->grid_used) {
 		*out_source = COMP_WEAVE_PF_SOURCE_GRID;
 	} else {
 		*out_source = COMP_WEAVE_PF_SOURCE_MEDIAN;
