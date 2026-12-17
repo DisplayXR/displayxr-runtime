@@ -60,6 +60,10 @@ extern "C" {
  *        (XR_KHR_vulkan_enable v1). Known before the compositor exists, so the
  *        weave-thread ownership decision can key on it (#2393); the later
  *        comp_vk_native_compositor_set_vk_device_origin call only logs.
+ * @param app_present_timing desktop Linux: what the runtime enabled on the app's
+ *        device for true present times (COMP_VK_NATIVE_PRESENT_TIMING_* bits; 0 =
+ *        nothing, the wp_presentation / X11 Present feed only). Only the
+ *        vulkan_enable2 path can say: there the runtime built the device.
  * @param texture_target ADR-060 texture target binding (XR_DXR_win32_window_binding
  *        v9, #2721), or NULL. Windows only, and only meaningful with
  *        @p shared_texture_handle. Its `windowless_dp_entry` is the source of
@@ -90,6 +94,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
                                  bool app_timeline_semaphores,
                                  bool app_keyed_mutex,
                                  bool app_created_device,
+                                 uint32_t app_present_timing,
                                  const struct comp_texture_target_info *texture_target,
                                  struct xrt_compositor_native **out_xc);
 
@@ -607,6 +612,21 @@ comp_vk_native_compositor_wait_swapchain_read(struct comp_vk_native_compositor *
  */
 uint32_t
 comp_vk_native_compositor_get_queue_family(struct comp_vk_native_compositor *c);
+
+//! VK_EXT_present_timing + VK_KHR_present_id2 (features on) and the instance's
+//! VK_KHR_get_surface_capabilities2 are enabled on the app's device.
+#define COMP_VK_NATIVE_PRESENT_TIMING_ENABLED (1u << 0)
+//! VK_KHR_calibrated_timestamps is enabled on the app's device.
+#define COMP_VK_NATIVE_PRESENT_TIMING_CALIBRATED (1u << 1)
+
+/*!
+ * The present-timing bits passed to @ref comp_vk_native_compositor_create
+ * (for the target, which reads them when it creates a swapchain).
+ *
+ * @ingroup comp_vk_native
+ */
+uint32_t
+comp_vk_native_compositor_get_present_timing(struct comp_vk_native_compositor *c);
 
 /*
  * XR_DXR_local_3d_zone — authored 2D/3D mask consumer, VK leg.

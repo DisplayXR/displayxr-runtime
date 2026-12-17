@@ -413,6 +413,10 @@ struct comp_vk_native_compositor
 	//! Read only by the deposit's same-adapter sync rung.
 	bool app_keyed_mutex;
 
+	//! Desktop Linux: COMP_VK_NATIVE_PRESENT_TIMING_* bits — what the runtime
+	//! enabled on the app's device for true present times (enable2 only).
+	uint32_t app_present_timing;
+
 	//! Accumulated layers for the current frame.
 	struct comp_layer_accum layer_accum;
 
@@ -9589,7 +9593,26 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 				 * value: loose enough never to clip a real slow frame,
 				 * tight enough to catch a correlation that has gone wrong.
 				 */
-				const uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+				uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+#ifdef XRT_OS_LINUX_DESKTOP
+				/*
+				 * The residual above describes the PREVIOUS frame: a
+				 * backward-looking horizon, one vsync off whenever this
+				 * weave lands on a different vsync than that one did. On
+				 * desktop Linux the target now predicts the vsync THIS
+				 * weave will hit from its own present times (present
+				 * timing / wp_presentation) — the forward horizon #2998
+				 * publishes on Windows. The measured residual stays the
+				 * fallback until the prediction is learned, and is what
+				 * DXR_WEAVE_PRESENT_FEEDBACK=0 publishes.
+				 */
+				{
+					const uint64_t forward_ns = comp_vk_native_target_forward_scanout_ns(c->target);
+					if (forward_ns != 0) {
+						horizon_ns = forward_ns;
+					}
+				}
+#endif
 				const uint64_t horizon_max_ns = 200 * U_TIME_1MS_IN_NS;
 				if (horizon_ns > horizon_max_ns) {
 					// Lifecycle-rare by construction; never per frame.
@@ -15993,6 +16016,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
                                  bool app_timeline_semaphores,
                                  bool app_keyed_mutex,
                                  bool app_created_device,
+                                 uint32_t app_present_timing,
                                  const struct comp_texture_target_info *texture_target,
                                  struct xrt_compositor_native **out_xc)
 {
@@ -16027,6 +16051,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	// changing it would move behaviour on the flag-off path.
 	c->app_timeline_semaphores = app_timeline_semaphores;
 	c->app_keyed_mutex = app_keyed_mutex;
+	c->app_present_timing = app_present_timing;
 	c->hardware_display_3d = true;
 #ifdef XRT_OS_LINUX_DESKTOP
 	u_display_mode_hold_init(&c->display_mode_hold, true); // sessions begin 3D
@@ -20014,6 +20039,12 @@ uint32_t
 comp_vk_native_compositor_get_queue_family(struct comp_vk_native_compositor *c)
 {
 	return c->queue_family_index;
+}
+
+uint32_t
+comp_vk_native_compositor_get_present_timing(struct comp_vk_native_compositor *c)
+{
+	return c->app_present_timing;
 }
 
 
