@@ -111,7 +111,9 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         # pair at connect), and this keeps any future reader of an older layout
         # from being silently misaligned.
         sub = [a.name for a in self._call("weave_submit_dmabuf").out_args]
-        self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "origin"])
+        self.assertEqual(sub[:6], ["have_output", "width", "height", "fence_value", "eyes", "origin"])
+        # XR_DXR_weave v24 then appends display_time (see the v23 test below).
+        self.assertEqual(sub[6:], ["display_time"])
         geo = [a.name for a in self._call("weave_set_window_geometry").in_args]
         self.assertEqual(geo[:5], ["origin_x", "origin_y", "client_w", "client_h", "display_id"])
         self.assertEqual(geo[5:], ["logical_valid", "logical_x", "logical_y", "logical_scale"])
@@ -585,9 +587,11 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
         sub = [a.name for a in self._call("weave_submit_sync").out_args]
         self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "segment_count",
                                "lift_cursor_mask", "display_time"])
-        # weave_submit_dmabuf (desktop Linux: never segmented, no prediction) is untouched.
+        # weave_submit_dmabuf (desktop Linux: never segmented) gets display_time
+        # in v24, appended after origin by the same rule.
         sub = [a.name for a in self._call("weave_submit_dmabuf").out_args]
-        self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "origin"])
+        self.assertEqual(sub, ["have_output", "width", "height", "fence_value", "eyes", "origin", "display_time"])
+        self.assertEqual(self._call("weave_submit_dmabuf").out_args[-1].typename, "struct xrt_weave_display_time")
 
 
     def test_component_reselect_is_appended(self):

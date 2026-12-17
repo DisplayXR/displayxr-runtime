@@ -194,9 +194,9 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 xrt_result_t
 comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const struct xrt_weave_cursor_request *req);
 
-#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
-// Spec v21 present feedback, same file + pattern as above. Android and, from
-// spec v22, Windows: the two engines that act on it.
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_LINUX_DESKTOP)
+// Spec v21 present feedback, same file + pattern as above. Android, from spec
+// v22 Windows, and from spec v24 desktop Linux: the engines that act on it.
 xrt_result_t
 comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
                                                   const struct xrt_weave_present_feedback *feedback);
@@ -263,7 +263,8 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
                                                uint32_t *out_height,
                                                uint64_t *out_fence_value,
                                                struct xrt_eye_positions *out_eyes,
-                                               struct xrt_weave_woven_origin *out_origin);
+                                               struct xrt_weave_woven_origin *out_origin,
+                                               struct xrt_weave_display_time *out_display_time);
 
 xrt_result_t
 comp_ipc_client_compositor_weave_get_output_dmabuf(struct xrt_compositor *xc,
@@ -1272,12 +1273,12 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	}
 #endif
 
-#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
-	// Spec v21 (Windows: v22): hand the present feedback to the engine by its own call right
-	// before the submit (same connection, same order), so this submit's weave
-	// already predicts with it. A submit without entries sends nothing — a
-	// pre-v21 caller's messages are unchanged. Best effort: only a dead
-	// connection fails the submit.
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_LINUX_DESKTOP)
+	// Spec v21 (Windows: v22, desktop Linux: v24): hand the present feedback to
+	// the engine by its own call right before the submit (same connection, same
+	// order), so this submit's weave already predicts with it. A submit without
+	// entries sends nothing — a pre-v21 caller's messages are unchanged. Best
+	// effort: only a dead connection fails the submit.
 	if (pfb != NULL && pfb->entryCount > 0) {
 		struct xrt_weave_present_feedback xfb;
 		memset(&xfb, 0, sizeof(xfb));
@@ -1300,7 +1301,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	struct xrt_eye_positions eyes = {0};
 	uint32_t submit_segment_count = 0; // v19: screens this submit was woven on (0 = one DP)
 	uint32_t lift_cursor_mask = 0; // XR_DXR_cursor_depth v6; the dma-buf path never draws one
-	struct xrt_weave_display_time display_time = {0}; // v23; the dma-buf path never has one
+	struct xrt_weave_display_time display_time = {0}; // v23 (desktop Linux: v24)
 	int release_fd = -1; // v10: per-frame release sync_file, owned by us until handed out
 	xrt_result_t xret;
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -1313,8 +1314,9 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    submitInfo->rect.offset.x, submitInfo->rect.offset.y, (uint32_t)submitInfo->rect.extent.width,
 		    (uint32_t)submitInfo->rect.extent.height, rect_count, rect_count > 0 ? rects : NULL,
 		    overlay_rect_count, submitInfo->firstChunk == XR_TRUE, layout.view_count > 0 ? &layout : NULL,
-		    flat_rect_count, flat_rect_count > 0 ? flat_rects : NULL, mono_in_2d, overlay_unchanged, overlay_filter_strength, &release_fd, &have_out, &w,
-		    &h, &fence_value, &eyes, &woven);
+		    flat_rect_count, flat_rect_count > 0 ? flat_rects : NULL, mono_in_2d, overlay_unchanged,
+		    overlay_filter_strength, &release_fd, &have_out, &w, &h, &fence_value, &eyes, &woven,
+		    &display_time);
 	} else
 #endif
 #ifdef XRT_OS_ANDROID
@@ -1419,7 +1421,8 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	// and for the next submit, from the caller's present feedback. The service
 	// states it on the monotonic clock (os_monotonic_get_ns, the clock the
 	// present-feedback reports are compared on: QPC ns on Windows,
-	// CLOCK_MONOTONIC on Android, one clock for every process on the machine);
+	// CLOCK_MONOTONIC on Android and desktop Linux, one clock for every
+	// process on the machine);
 	// XrTime is that minus this instance's offset, the conversion every other
 	// XrTime the runtime hands out goes through. A caller that does not chain
 	// the struct is unaffected.
