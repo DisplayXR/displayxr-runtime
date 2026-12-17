@@ -102,6 +102,18 @@ void
 u_lift_viewpoint_rebase(float *xyz, uint32_t count, const float centre[3]);
 
 /*!
+ * The part of a lifted rect a letterbox crop keeps: @p active = x0,y0,x1,y1
+ * in [0,1] of the rect (image rows down; all 0 = the whole rect). Its centre
+ * (display space, +y up) and size are what the cropped picture covers on the
+ * panel: the provider's screen and the rect the viewpoints are resolved
+ * against. Without it a 3:2 picture cropped out of a 16:9 rect was laid on a
+ * 16:9 screen, and its views came out shifted against each other.
+ * @p centre / @p size are updated in place; an empty or invalid area keeps them.
+ */
+void
+u_lift_rect_active(float centre[3], float *width_m, float *height_m, const float active[4]);
+
+/*!
  * Run the policy on @p count eyes (@p in_xyz, 3 floats each, rect-relative).
  *
  * @param vc              sanitized policy
