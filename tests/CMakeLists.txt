@@ -2661,6 +2661,24 @@ if(TARGET ipc_server)
 								  "manager + UVC fake: RECTIFIED stream converges*" --success
 		)
 	set_tests_properties(tests_stereo_camera_manager_cpu_remap PROPERTIES ENVIRONMENT "DXR_STEREO_CAMERA_GPU_REMAP=0")
+	if(TARGET comp_vk_stereo_remap)
+		# The Vulkan rectify path, compiled in as on Android. It needs grid maps.
+		# Without a Vulkan device the cases still prove the fall back to the CPU.
+		target_link_libraries(tests_stereo_camera_manager PRIVATE comp_vk_stereo_remap)
+		target_compile_definitions(tests_stereo_camera_manager PRIVATE XRT_HAVE_STEREO_CAMERA_VK_REMAP)
+		add_test(NAME tests_stereo_camera_manager_vk_remap COMMAND tests_stereo_camera_manager "[vk_remap]" --success
+									   --allow-running-no-tests
+			)
+		set_tests_properties(tests_stereo_camera_manager_vk_remap PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16")
+		# The refinement swaps maps under it: the delivered rows must follow.
+		add_test(NAME tests_stereo_camera_manager_vk_remap_refine
+			 COMMAND tests_stereo_camera_manager "manager + UVC fake: RECTIFIED stream converges*" --success
+			)
+		set_tests_properties(
+			tests_stereo_camera_manager_vk_remap_refine
+			PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16;DXR_STEREO_CAMERA_VK_REMAP=1"
+			)
+	endif()
 endif()
 
 # ADR-043 Amendment 4, Windows: the Media Foundation UVC backend's scaled output

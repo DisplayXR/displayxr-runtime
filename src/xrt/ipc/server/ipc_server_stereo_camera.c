@@ -74,7 +74,11 @@
  * -O2). A UVC source whose backend can remap (#3043: Media Foundation, on its
  * GPU before the readback) is handed the tap LUTs instead while every started
  * stream is RECTIFIED (uvc_remap_service_locked); its frames then pass through
- * `apply`'s pass-through, bit-identical to the CPU remap. Rectified
+ * `apply`'s pass-through, bit-identical to the CPU remap. On Android
+ * DXR_STEREO_CAMERA_VK_REMAP=1 (off by default) has a Vulkan compute pass
+ * rectify the RECTIFIED streams' NV12 frames (vk_remap_apply over
+ * vk_stereo_remap.h, its own device, bit-identical too); any failure falls back
+ * to `apply`, for that frame and until the camera reopens. Rectified
  * calibration (common f / principal point, rightFromLeft = pure +x baseline)
  * comes from the same geometry, so frames and numbers cannot disagree.
  *
@@ -156,6 +160,9 @@
 #include "util/u_app_share_fake.h"
 #include "util/u_handles.h"
 #include "os/os_uvc_capture.h"
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+#include "vk_stereo_remap/vk_stereo_remap.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -168,6 +175,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #ifdef XRT_OS_LINUX
@@ -202,6 +210,13 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECT
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
 //! #3043: let a UVC source's backend remap on the GPU (0 = kill switch: the CPU rectifies).
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_gpu_remap, "DXR_STEREO_CAMERA_GPU_REMAP", true)
+/*!
+ * Rectify NV12 frames in a Vulkan compute pass instead of on the CPU (builds
+ * with XRT_HAVE_STEREO_CAMERA_VK_REMAP: Android). Default OFF. Android:
+ * `setprop debug.xrt.DXR_STEREO_CAMERA_VK_REMAP 1`. Read each time a camera
+ * source opens, so it takes effect the next time the camera starts.
+ */
+#define VK_REMAP_OPTION "DXR_STEREO_CAMERA_VK_REMAP"
 /*
  * Refinement samples of a frame nobody takes RECTIFIED (a RAW-only camera, or
  * a frame the rectify gate skipped) — default on, 0 = kill switch (Android:
@@ -836,6 +851,25 @@ struct scam_camera
 	 */
 	uint64_t remap_pushed, remap_refused, frame_remap_gen;
 	uint64_t rect_count_last, rect_ns_last, gpu_count_last;
+	/*
+	 * DXR_STEREO_CAMERA_VK_REMAP. Camera thread only, except the counters,
+	 * which are written with the lock held (status reads them).
+	 */
+	struct
+	{
+		struct vk_stereo_remap *ctx; //!< created by the first frame that needs it, freed when the source closes
+		bool holds_device;           //!< ctx != NULL, for status (lock held)
+		bool enabled;                //!< the option, as read when the source opened
+		bool failed;                 //!< given up until the source opens again
+		bool refusal_logged;         //!< said once per open that some maps cannot run there
+		uint64_t maps_refused;       //!< a maps generation it cannot run (the CPU does)
+		uint64_t count;              //!< frames it rectified
+		uint64_t failures;           //!< times it was given up
+		uint64_t cpu_ns, submit_ns, gpu_ns;
+		uint64_t count_last, cpu_ns_last, submit_ns_last, gpu_ns_last; //!< at the last cost line
+	} vk;
+	uint64_t rect_cpu_ns, rect_cpu_ns_last; //!< thread CPU time of the CPU kernels (0: no such clock)
+	uint64_t rect_cpu_count, rect_cpu_count_last;
 	uint64_t raw_jobs_last, raw_remap_ns_last, measure_ns_last;
 	uint32_t measure_count_last;
 	int64_t rect_stats_log_ns;
@@ -2564,6 +2598,19 @@ src_close(struct ipc_server_stereo_camera *m, const struct scam_camera *cam, voi
  *
  */
 
+//! The calling thread's CPU time, ns; 0 where this build has no such clock.
+static int64_t
+thread_cpu_ns(void)
+{
+#if !defined(XRT_OS_WINDOWS) && defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec ts;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	}
+#endif
+	return 0;
+}
+
 /*!
  * CPU backend: LUT remap per plane into @p dst laid out as @p lay (the tight
  * layout of the source's format and size: the rectifier's buffer, or a
@@ -2650,6 +2697,101 @@ rectify_apply_passthrough(struct scam_rectifier *r,
 	*out = *in;
 	return true;
 }
+
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+/*!
+ * Will the Vulkan pass be tried for the RECTIFIED frame @p f? (The direct-into-
+ * slot path is the CPU kernels': it steps aside then.)
+ */
+static bool
+vk_remap_wanted(const struct scam_camera *cam, const struct xrt_plugin_stereo_camera_frame *f)
+{
+	const struct scam_rectifier *r = cam->rect;
+	return cam->vk.enabled && !cam->vk.failed && f->format == XRT_PLUGIN_STEREO_CAMERA_FORMAT_NV12 &&
+	       r->apply == rectify_apply_cpu && r->maps_gen != cam->vk.maps_refused;
+}
+
+/*!
+ * Camera thread, lock NOT held (the first call creates the Vulkan device):
+ * rectify @p in on the GPU. @p out then points into cam->vk.ctx's memory, which
+ * stays put until the next frame, as the CPU path's r->buf does. @return false:
+ * not this frame, the caller rectifies it on the CPU.
+ */
+static bool
+vk_remap_apply(struct scam_camera *cam,
+               const struct xrt_plugin_stereo_camera_frame *in,
+               struct xrt_plugin_stereo_camera_frame *out,
+               struct vk_stereo_remap_stats *stats)
+{
+	struct scam_rectifier *r = cam->rect;
+	if (in->width != 2 * r->geo.width || in->height != r->geo.height) {
+		return false;
+	}
+	if (cam->vk.ctx == NULL) {
+		const int64_t t0 = os_monotonic_get_ns();
+		if (!vk_stereo_remap_create(NULL, &cam->vk.ctx)) {
+			cam->vk.failed = true;
+			U_LOG_W("stereo camera %llu: Vulkan rectify: no usable device — the CPU rectifies",
+			        (unsigned long long)cam->camera_id);
+			return false;
+		}
+		struct vk_stereo_remap_info info;
+		vk_stereo_remap_get_info(cam->vk.ctx, &info);
+		U_LOG_W(
+		    "stereo camera %llu: Vulkan rectify ready on \"%s\" — queue family %u, %s priority, memory flags "
+		    "upload 0x%x / readback 0x%x, GPU time %s, created in %.1f ms",
+		    (unsigned long long)cam->camera_id, info.device_name, info.queue_family, info.priority,
+		    info.upload_memory_flags, info.readback_memory_flags, info.timestamps ? "measured" : "unknown",
+		    (double)(os_monotonic_get_ns() - t0) * 1e-6);
+	}
+
+	const int64_t t0 = os_monotonic_get_ns();
+	enum vk_stereo_remap_result res = VK_STEREO_REMAP_OK;
+	if (vk_stereo_remap_maps_generation(cam->vk.ctx) != r->maps_gen) {
+		// Only this thread changes the maps, between two frames.
+		res = vk_stereo_remap_set_maps(cam->vk.ctx, r->lut, r->maps_gen);
+		if (res == VK_STEREO_REMAP_UNSUPPORTED) {
+			cam->vk.maps_refused = r->maps_gen;
+			if (!cam->vk.refusal_logged) {
+				cam->vk.refusal_logged = true;
+				U_LOG_W(
+				    "stereo camera %llu: Vulkan rectify cannot run these maps (%s, %ux%u) — the CPU "
+				    "rectifies",
+				    (unsigned long long)cam->camera_id, u_stereo_rectify_lut_path(&r->lut[0]),
+				    r->lut[0].width, r->lut[0].height);
+			}
+			return false;
+		}
+	}
+	struct vk_stereo_remap_frame vout;
+	if (res == VK_STEREO_REMAP_OK) {
+		const struct vk_stereo_remap_frame vin = {
+		    .width = in->width,
+		    .height = in->height,
+		    .planes = {in->planes[0], in->planes[1]},
+		    .pitches = {in->pitches[0], in->pitches[1]},
+		};
+		res = vk_stereo_remap_run(cam->vk.ctx, r->maps_gen, &vin, &vout, stats);
+	}
+	if (res == VK_STEREO_REMAP_FAILED) {
+		// Its objects stay until the source closes: the GPU may still use them.
+		cam->vk.failed = true;
+		U_LOG_W("stereo camera %llu: Vulkan rectify failed — the CPU rectifies until the camera is reopened",
+		        (unsigned long long)cam->camera_id);
+	}
+	if (res != VK_STEREO_REMAP_OK) {
+		return false;
+	}
+	r->ns_sum += (uint64_t)(os_monotonic_get_ns() - t0);
+	r->count++;
+	*out = *in;
+	for (int p = 0; p < 2; p++) {
+		out->planes[p] = vout.planes[p];
+		out->pitches[p] = vout.pitches[p];
+	}
+	return true;
+}
+#endif // XRT_HAVE_STEREO_CAMERA_VK_REMAP
 
 //! #3043: a new rectifier maps generation, unique in the process.
 static uint64_t
@@ -3770,6 +3912,24 @@ direct_finish_locked(struct scam_camera *cam, struct scam_direct *d, bool *ok)
 	return kept;
 }
 
+static void
+rect_path_stats_snapshot(struct scam_camera *cam)
+{
+	cam->vk.count_last = cam->vk.count;
+	cam->vk.cpu_ns_last = cam->vk.cpu_ns;
+	cam->vk.submit_ns_last = cam->vk.submit_ns;
+	cam->vk.gpu_ns_last = cam->vk.gpu_ns;
+	cam->rect_cpu_count_last = cam->rect_cpu_count;
+	cam->rect_cpu_ns_last = cam->rect_cpu_ns;
+}
+
+//! @p ns per one of @p n, in ms.
+static double
+ms_each(uint64_t ns, uint64_t n)
+{
+	return n > 0 ? (double)ns / (double)n * 1e-6 : 0.0;
+}
+
 //! The rectify-cost WARN (DXR_STEREO_CAMERA_RECTIFY_STATS), once per camera per RECT_STATS_LOG_NS.
 static void
 rect_stats_log_locked(struct scam_camera *cam, int64_t now)
@@ -3780,6 +3940,7 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		cam->rect_count_last = cam->rect != NULL ? cam->rect->count : 0;
 		cam->rect_ns_last = cam->rect != NULL ? cam->rect->ns_sum : 0;
 		cam->gpu_count_last = cam->rect != NULL ? cam->rect->gpu_count : 0;
+		rect_path_stats_snapshot(cam);
 		cam->raw_jobs_last = cam->rect != NULL ? cam->rect->raw_jobs : 0;
 		cam->raw_remap_ns_last = cam->rect != NULL ? cam->rect->raw_remap_ns : 0;
 		cam->measure_count_last = cam->rect != NULL ? cam->rect->measure_count : 0;
@@ -3796,6 +3957,8 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const uint64_t gc = cam->rect != NULL ? cam->rect->gpu_count : 0;
 	const uint64_t d_gc = gc >= cam->gpu_count_last ? gc - cam->gpu_count_last : 0;
 	const uint64_t d_stale = cam->rstat.stale - cam->rstat_last.stale;
+	const uint64_t d_vc = cam->vk.count - cam->vk.count_last;             // rectified by the Vulkan pass
+	const uint64_t d_cc = cam->rect_cpu_count - cam->rect_cpu_count_last; // and by the CPU kernels
 	const uint64_t d_frames = cam->rstat.frames - cam->rstat_last.frames;
 	const uint64_t d_gated = cam->rstat.gated - cam->rstat_last.gated;
 	const uint64_t d_direct = cam->rstat.direct - cam->rstat_last.direct;
@@ -3824,14 +3987,21 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		    "stereo camera %llu: rectify %.2f ms x %.1f/s [%s, uv %s], source gpu remap %.1f/s (stale %.1f/s), "
 		    "gated %.1f/s, direct %.1f/s; "
 		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started; refinement worker: measure %.2f ms x %.1f/s, "
-		    "of which its own luma remap %.2f ms x %.1f/s",
+		    "of which its own luma remap %.2f ms x %.1f/s; rectify path %s: vk %.1f/s (thread cpu %.2f ms, of "
+		    "which upload+submit %.2f ms; gpu %.2f ms), cpu %.1f/s (thread cpu %.2f ms)",
 		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
 		    (double)d_rc / secs, path_y, path_uv, (double)d_gc / secs, (double)d_stale / secs,
 		    (double)d_gated / secs, (double)d_direct / secs,
 		    d_copies > 0 ? (double)d_copy_ns / (double)d_copies * 1e-6 : 0.0, (double)d_copies / secs,
 		    (double)d_frames / secs, cam->started_count, d_mc > 0 ? (double)d_mn / (double)d_mc * 1e-6 : 0.0,
-		    (double)d_mc / secs, d_rj > 0 ? (double)d_rjn / (double)d_rj * 1e-6 : 0.0, (double)d_rj / secs);
+		    (double)d_mc / secs, d_rj > 0 ? (double)d_rjn / (double)d_rj * 1e-6 : 0.0, (double)d_rj / secs,
+		    d_vc == 0 ? (d_cc > 0 ? path_y : "none") : (d_cc > 0 ? "vk+cpu" : "vk"), (double)d_vc / secs,
+		    ms_each(cam->vk.cpu_ns - cam->vk.cpu_ns_last, d_vc),
+		    ms_each(cam->vk.submit_ns - cam->vk.submit_ns_last, d_vc),
+		    ms_each(cam->vk.gpu_ns - cam->vk.gpu_ns_last, d_vc), (double)d_cc / secs,
+		    ms_each(cam->rect_cpu_ns - cam->rect_cpu_ns_last, d_cc));
 	}
+	rect_path_stats_snapshot(cam);
 	cam->rect_stats_log_ns = now;
 	cam->rstat_last = cam->rstat;
 	cam->rect_count_last = rc;
@@ -6165,15 +6335,28 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 			now = os_monotonic_get_ns();
 		} else if (want_rect || sample) {
 			struct scam_direct d;
-			if (pre || !(want_rect && direct_stream >= 0 &&
-			             direct_reserve_locked(rect, f, &m->streams[direct_stream], &d))) {
+			bool vk = false;
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+			vk = !pre && want_rect && vk_remap_wanted(cam, f);
+#endif
+			if (pre || vk ||
+			    !(want_rect && direct_stream >= 0 &&
+			      direct_reserve_locked(rect, f, &m->streams[direct_stream], &d))) {
 				d.s = NULL;
 			}
 			direct_slot = d.s != NULL ? d.slot : -1;
 			os_mutex_unlock(&m->lock);
-			bool ok = pre           ? rectify_apply_passthrough(rect, f, &rf)
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+			struct vk_stereo_remap_stats vs = {0};
+			const bool vk_had_failed = cam->vk.failed;
+			vk = vk && vk_remap_apply(cam, f, &rf, &vs);
+#endif
+			const int64_t c0 = thread_cpu_ns();
+			bool ok = vk            ? true
+			          : pre         ? rectify_apply_passthrough(rect, f, &rf)
 			          : d.s != NULL ? rectify_cpu_into(rect, f, d.dst, &d.lay, &rf)
 			                        : rect->apply(rect, f, &rf);
+			const int64_t c1 = thread_cpu_ns();
 			bool copied = ok && sample && rectifier_copy_luma(rect, &rf);
 			os_mutex_lock(&m->lock);
 			if (d.s != NULL && !direct_finish_locked(cam, &d, &ok)) {
@@ -6186,6 +6369,20 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 				os_cond_signal(&rect->worker_cond);
 			}
 			rect->gpu_count += pre ? 1u : 0u;
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+			cam->vk.failures += cam->vk.failed && !vk_had_failed ? 1u : 0u;
+			cam->vk.holds_device = cam->vk.ctx != NULL;
+			if (vk) {
+				cam->vk.count++;
+				cam->vk.cpu_ns += (uint64_t)vs.cpu_ns;
+				cam->vk.submit_ns += (uint64_t)vs.cpu_submit_ns;
+				cam->vk.gpu_ns += (uint64_t)vs.gpu_ns;
+			}
+#endif
+			if (ok && !vk && rect->apply == rectify_apply_cpu) {
+				cam->rect_cpu_count++;
+				cam->rect_cpu_ns += (uint64_t)(c1 - c0);
+			}
 			now = os_monotonic_get_ns();
 			rfp = (ok && want_rect) ? &rf : NULL;
 		}
@@ -6363,6 +6560,20 @@ gpu_serve_cpu_locked(struct ipc_server_stereo_camera *m,
 	cpu_frame_locked(m, cam, &pf, res, now, true);
 }
 
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+//! Camera thread, lock held (released for the teardown, which may wait for the GPU): free the Vulkan rectify.
+static void
+vk_remap_release_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam)
+{
+	struct vk_stereo_remap *ctx = cam->vk.ctx;
+	cam->vk.ctx = NULL;
+	os_mutex_unlock(&m->lock);
+	vk_stereo_remap_destroy(&ctx);
+	os_mutex_lock(&m->lock);
+	cam->vk.holds_device = false;
+}
+#endif
+
 static void *
 camera_thread(void *ptr)
 {
@@ -6372,6 +6583,14 @@ camera_thread(void *ptr)
 	os_mutex_lock(&m->lock);
 	while (!m->shutting_down) {
 		int64_t now = os_monotonic_get_ns();
+
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+		// However the source was closed: no GPU objects while no camera runs.
+		if (cam->src == NULL && cam->vk.ctx != NULL) {
+			vk_remap_release_locked(m, cam);
+			continue;
+		}
+#endif
 
 		// Idle: close the source once the linger expires, then sleep until a
 		// stream starts (or the manager shuts down). ADR-061: an app entry
@@ -6456,6 +6675,16 @@ camera_thread(void *ptr)
 			cam->last_frame_ns = 0;
 			cam->opened_ns = os_monotonic_get_ns();
 			cam->remap_pushed = cam->remap_refused = 0;
+			cam->vk.enabled = false;
+			cam->vk.failed = cam->vk.refusal_logged = false;
+			cam->vk.maps_refused = 0;
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+			cam->vk.enabled = debug_get_bool_option(VK_REMAP_OPTION, false);
+			if (cam->vk.enabled && cam->rect != NULL) {
+				U_LOG_W("stereo camera %llu: Vulkan rectify ON (" VK_REMAP_OPTION ")",
+				        (unsigned long long)cam->camera_id);
+			}
+#endif
 			// Spec v9 §9c: every camera opens in CPU delivery.
 			cam->gpu.delivery = XRT_PLUGIN_STEREO_CAMERA_DELIVERY_CPU;
 			cam->gpu.broken = false;
@@ -6650,6 +6879,9 @@ camera_thread(void *ptr)
 		src_close(m, cam, src);
 		os_mutex_lock(&m->lock);
 	}
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+	vk_remap_release_locked(m, cam);
+#endif
 	os_mutex_unlock(&m->lock);
 	return NULL;
 }
@@ -10903,6 +11135,10 @@ ipc_server_stereo_camera_get_status(struct ipc_server_stereo_camera_status *out)
 	out->locked = m->locked;
 	for (uint32_t i = 0; i < m->camera_count; i++) {
 		const struct scam_rectifier *r = m->cams[i].rect;
+		out->vk_rectifies += m->cams[i].vk.count;
+		out->cpu_rectifies += m->cams[i].rect_cpu_count;
+		out->vk_failures += m->cams[i].vk.failures;
+		out->vk_contexts += m->cams[i].vk.holds_device ? 1u : 0u;
 		if (r != NULL) {
 			out->frame_rectifies += r->count;
 			out->refine_measures += r->measure_count;
