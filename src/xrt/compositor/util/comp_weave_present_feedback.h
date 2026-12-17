@@ -175,6 +175,7 @@ struct comp_weave_pf_statement
 	uint64_t scanout_ns[COMP_WEAVE_PF_PREDICTORS];
 	uint64_t queue_raw_ns; //!< the queue replay itself, also when it is held back; 0 = none
 	bool queue_used;       //!< scanout_ns[COMP_WEAVE_PF_QUEUE] is the replay, not its fallback
+	bool grid_used;        //!< scanout_ns[COMP_WEAVE_PF_GRID] is the grid's own, not its fallback
 };
 
 //! One predictor's share of a summary window (see @ref comp_weave_pf_take_scores).
@@ -986,6 +987,7 @@ comp_weave_pf_state_all(const struct comp_weave_pf *pf,
 	struct comp_weave_pf_statement st;
 	st.queue_raw_ns = queue != 0 ? weave_start_ns + queue : 0;
 	st.queue_used = use_queue;
+	st.grid_used = h[COMP_WEAVE_PF_GRID] != 0 && h[COMP_WEAVE_PF_GRID] <= max_horizon_ns;
 	uint64_t fallback = 0;
 	for (uint32_t i = 0; i < COMP_WEAVE_PF_PREDICTORS; i++) {
 		if (h[i] != 0 && h[i] <= max_horizon_ns) {

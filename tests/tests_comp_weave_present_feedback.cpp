@@ -1238,6 +1238,7 @@ TEST_CASE("weave present feedback queue: held back while the grid is doing bette
 	CHECK(st.queue_raw_ns == q.landed + P60);
 	CHECK(st.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY] == s + comp_weave_pf_predict(&q.pf, s));
 	CHECK(st.scanout_ns[COMP_WEAVE_PF_GRID] == s + comp_weave_pf_predict_grid(&q.pf, s, s));
+	CHECK(st.grid_used); // the grid's own time, whether or not it equals the median's
 
 	// Held back: it states what the grid states, and the weave is counted.
 	q.weave(P60);
@@ -1267,6 +1268,23 @@ TEST_CASE("weave present feedback queue: held back while the grid is doing bette
 	for (uint64_t t : st.scanout_ns) {
 		CHECK(t == 0);
 	}
+}
+
+TEST_CASE("weave present feedback: grid_used says whether the grid stated its own time")
+{
+	static comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	const uint64_t s = 1000 * MS;
+	comp_weave_pf_statement st = comp_weave_pf_state_all(&pf, s, s, false, 200 * MS);
+	CHECK_FALSE(st.grid_used); // no reports, no grid
+
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t s2 = q.start + P60;
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 200 * MS);
+	CHECK(st.grid_used);
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 1); // every horizon out of bounds
+	CHECK_FALSE(st.grid_used);
 }
 
 TEST_CASE("weave present feedback: every predictor is scored on the same frames")

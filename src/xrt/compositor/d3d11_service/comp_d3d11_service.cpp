@@ -15577,8 +15577,9 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
 			pf_horizon_ns = stated - pf_start_ns;
 			if (mode == 2 && r->all.queue_used) {
 				source = COMP_WEAVE_PF_SOURCE_QUEUE;
-			} else if (mode >= 1 && r->all.scanout_ns[COMP_WEAVE_PF_GRID] !=
-			                            r->all.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY]) {
+			} else if (mode >= 1 && r->all.grid_used) {
+				// The grid's own time, even when it equals the median's (a steady
+				// panel): comparing the two values counted those weaves as median.
 				source = COMP_WEAVE_PF_SOURCE_GRID;
 			} else {
 				source = COMP_WEAVE_PF_SOURCE_MEDIAN;
