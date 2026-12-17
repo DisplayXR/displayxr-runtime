@@ -654,6 +654,48 @@ TEST_CASE("lift letterbox: dark picture edges never grow a bar", "[lift][letterb
 	CHECK_FALSE(u_lift_crop_active(&lb.committed));
 }
 
+TEST_CASE("lift letterbox: a dark side is not a bar (bars are centred, end at a hard edge)", "[lift][letterbox]")
+{
+	// YouTube in a 2573x1447 window: a 2.2:1 film with bars of 139 rows top and
+	// bottom, and a night scene whose left 970 columns are black: the left side
+	// is picture, not a pillarbox bar (the right one has none).
+	const uint32_t w = 2573, h = 1447, nr = 512, nc = 512;
+	const std::vector<float> rows = lb_rows(h, nr, 139, h - 139);
+	const std::vector<float> one_side = lb_rows(w, nc, 970, w);
+	u_lift_letterbox lb = {};
+	for (uint32_t f = 0; f < 3 * U_LIFT_LETTERBOX_SETTLE_FRAMES; f++) {
+		(void)u_lift_letterbox_update(&lb, w, h, rows.data(), nr, one_side.data(), nc);
+	}
+	CHECK(lb.committed.top >= 132); // the real bars still crop
+	CHECK(lb.committed.bottom >= 132);
+	CHECK(lb.committed.left == 0);
+	CHECK(lb.committed.right == 0);
+
+	// Both sides dark, but fading into the picture (no hard edge): not bars either.
+	std::vector<float> ramp(nc, 0.9f);
+	for (uint32_t i = 0; i < 140; i++) {
+		const float v = i < 100 ? 0.0f : 0.04f + 0.004f * (float)(i - 100); // ..0.2 at the picture
+		ramp[i] = v;
+		ramp[nc - 1 - i] = v;
+	}
+	u_lift_letterbox lb2 = {};
+	for (uint32_t f = 0; f < 3 * U_LIFT_LETTERBOX_SETTLE_FRAMES; f++) {
+		(void)u_lift_letterbox_update(&lb2, w, h, rows.data(), nr, ramp.data(), nc);
+	}
+	CHECK(lb2.committed.left == 0);
+	CHECK(lb2.committed.right == 0);
+
+	// Bars a little uneven (YouTube: 139 above, 112 below) are still bars, both cropped.
+	const std::vector<float> uneven = lb_rows(h, nr, 139, h - 112);
+	const std::vector<float> cols(nc, 0.9f);
+	u_lift_letterbox lb3 = {};
+	for (uint32_t f = 0; f < U_LIFT_LETTERBOX_SETTLE_FRAMES; f++) {
+		(void)u_lift_letterbox_update(&lb3, w, h, uneven.data(), nr, cols.data(), nc);
+	}
+	CHECK(lb3.committed.top >= 100);
+	CHECK(lb3.committed.bottom >= 100);
+}
+
 TEST_CASE("lift letterbox: flickering captions keep the bottom bar", "[lift][letterbox]")
 {
 	// YouTube-style: top bar 184 of 1440, captions come and go in the bottom bar
@@ -895,4 +937,44 @@ TEST_CASE("lift letterbox: one still frame is cropped to its picture", "[lift][l
 		CHECK(c.left == 80);
 		CHECK(c.right == 80);
 	}
+}
+
+TEST_CASE("lift letterbox: real bars hold in a dark, subtitled scene", "[lift][letterbox]")
+{
+	// Settled on real bars of 66 buckets at both ends (139 / 140 rows of 1080).
+	const uint32_t w = 1920, h = 1080, nr = 512;
+	const uint32_t bar = 66;
+	std::vector<float> film(nr, 0.9f);
+	for (uint32_t i = 0; i < bar; i++) {
+		film[i] = 0.0f;
+		film[nr - 1 - i] = 0.0f;
+	}
+	const std::vector<float> cols(512, 0.9f);
+	u_lift_letterbox lb = {};
+	for (uint32_t f = 0; f < U_LIFT_LETTERBOX_SETTLE_FRAMES; f++) {
+		(void)u_lift_letterbox_update(&lb, w, h, film.data(), nr, cols.data(), 512);
+	}
+	REQUIRE(lb.committed.top >= 132);
+	REQUIRE(lb.committed.bottom >= 132);
+
+	// A dark scene: the picture next to the bars is dim (0.15) up to bucket 120
+	// from the top and 160 from the bottom, and dense subtitles (0.4) fill buckets
+	// 30..50 from the bottom, inside the bottom bar. The symmetry rule mirrors the
+	// top bar to the bottom; with no hard edge there in the dark picture, the bars
+	// must not be released (the crop would drop, then come back on bright frames).
+	std::vector<float> dark = film;
+	for (uint32_t i = bar; i < 120; i++) {
+		dark[i] = 0.15f;
+	}
+	for (uint32_t i = bar; i < 160; i++) {
+		dark[nr - 1 - i] = 0.15f;
+	}
+	for (uint32_t i = 30; i < 50; i++) {
+		dark[nr - 1 - i] = 0.4f;
+	}
+	for (uint32_t f = 0; f < 4 * U_LIFT_LETTERBOX_SHRINK_FRAMES; f++) {
+		(void)u_lift_letterbox_update(&lb, w, h, dark.data(), nr, cols.data(), 512);
+	}
+	CHECK(lb.committed.top >= 132);
+	CHECK(lb.committed.bottom >= 132);
 }
