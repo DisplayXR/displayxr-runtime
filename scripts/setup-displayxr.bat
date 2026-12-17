@@ -121,7 +121,7 @@ REM versions.json) — no COMPONENT_PINKEY override needed for the flat schema.
 
 REM Demo components installed by --with-demos (prebuilt release assets only).
 REM Mirrors DEMO_COMPONENTS in scripts\lib\components.sh; keep in sync.
-set "DEMO_COMPONENTS=gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthview_demo"
+set "DEMO_COMPONENTS=gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthview_demo marble_demo"
 
 set "COMPONENT_REPO_modelviewer_demo=DisplayXR/displayxr-demo-modelviewer"
 set "COMPONENT_EXE_modelviewer_demo=DisplayXRModelViewerSetup-*.exe"
@@ -138,6 +138,10 @@ set "COMPONENT_MARKER_avatar_demo=HKLM\Software\DisplayXR\Demos\Avatar"
 set "COMPONENT_REPO_earthview_demo=DisplayXR/displayxr-demo-earthview"
 set "COMPONENT_EXE_earthview_demo=DisplayXREarthViewSetup-*.exe"
 set "COMPONENT_MARKER_earthview_demo=HKLM\Software\DisplayXR\Demos\EarthView"
+
+set "COMPONENT_REPO_marble_demo=DisplayXR/displayxr-demo-marble"
+set "COMPONENT_EXE_marble_demo=DisplayXRMarbleSetup-*.exe"
+set "COMPONENT_MARKER_marble_demo=HKLM\Software\DisplayXR\Demos\Marble"
 
 REM --- Default flag state ---
 set "WITH_MCP=0"

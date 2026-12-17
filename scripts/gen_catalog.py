@@ -238,14 +238,14 @@ V2_ONLY_COMPONENTS = [
         # the value's presence is the installed marker (§5.6.3).
         "registry_version": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version",
     },
-    # The five first-party demo apps (class `app`, like the browser). Each
+    # The six first-party demo apps (class `app`, like the browser). Each
     # installer writes HKLM\Software\DisplayXR\Demos\<X> "Version" (the
     # installed marker; the bundle and setup-displayxr read the same key) and
     # an Add/Remove Programs key DisplayXR<X> whose UninstallString honours /S
     # (V2_ITEMS `uninstall`). Listed so the Dashboard, `displayxr-cli catalog`
     # and the meta-installer can fetch a demo on demand instead of embedding it
-    # (Avatar and EarthView are unticked in the bundle and downloaded when
-    # ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
+    # (Avatar, EarthView and Marble are unticked in the bundle and downloaded
+    # when ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
     # enforces; the media player's installer declares none, so none is listed.
     {
         "name": "gauss_demo",
@@ -292,6 +292,18 @@ V2_ONLY_COMPONENTS = [
         "args": ["/S"],
         "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
         "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        # Windows and Android. The APK is not a catalog asset (the Android bundle
+        # and the Android installer app fetch it); v0.2.0 is the first release
+        # with a Windows installer.
+        "name": "marble_demo",
+        "pin": "marble_demo",
+        "repo": "displayxr-demo-marble",
+        "asset": "DisplayXRMarbleSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\Marble\\Version",
+        "floor": {"file": "installer/DisplayXRMarbleInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
     },
     {
         # DXR Play: shows the games on a PC in 3D. An app like the demos, but not
@@ -1622,6 +1634,9 @@ V2_ITEMS.update({
     "earthview_demo": _demo_item("earthview", "DXR EarthView",
                                  "Demo app: streams 3D city views. Needs a Google Map Tiles API key.",
                                  "DisplayXREarthView"),
+    "marble_demo": _demo_item("marble", "DXR Marble",
+                              "Demo app: a marble maze that you tilt with the mouse or a gamepad.",
+                              "DisplayXRMarble"),
 })
 
 # DXR Play: an app like the demos, not `recommended`. No `uninstall` rule yet, on
