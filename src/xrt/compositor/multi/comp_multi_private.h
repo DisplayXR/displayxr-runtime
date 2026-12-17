@@ -46,6 +46,10 @@
 #include "multi/comp_multi_weave_capture.h"
 #include "multi/comp_multi_weave_cursor.h"    // XR_DXR_cursor_depth v10: the weave-rect cursor
 #include "multi/comp_multi_weave_cursor_vk.h" // ... and its Vulkan pass
+#ifdef XRT_OS_LINUX_DESKTOP
+#include "util/comp_weave_pf_publish.h" // XR_DXR_weave v21-v23 on the present-owner route
+#include "xrt/xrt_display_metrics.h"
+#endif
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
@@ -1494,6 +1498,33 @@ struct multi_compositor
 		uint32_t cursor_tex_w, cursor_tex_h;
 		struct comp_multi_weave_linux_slot cursor_slot; //!< the imported carrier
 		                                                //! @}
+
+		/*!
+		 * @name XR_DXR_weave v21-v23: present feedback on the desktop-Linux route
+		 * The caller presents the woven output itself and reports when each
+		 * fence value reached the screen (comp_multi_weave_linux_present_feedback);
+		 * comp_weave_pf turns that into the weave->scanout horizon published to
+		 * the DP before each process_atlas, and into the display times handed
+		 * back with the submit (comp_multi_weave_linux_get_display_time).
+		 * Zeroed, and untouched, for a caller that never reports. Guarded by
+		 * the weave mutex.
+		 * @{
+		 */
+		struct comp_weave_pf pf;
+		bool pf_seen;                          //!< a report arrived on this session: publish from now on
+		bool pf_logged_first;                  //!< the one-time WARN for the first accepted report
+		bool pf_bad;                           //!< nothing in bounds now (WARN on the good->bad edge only)
+		bool pf_grid_logged;                   //!< the one-time WARN for the first grid-snapped horizon
+		bool pf_joins;                         //!< this submit joins the previous one's presented frame
+		uint64_t pf_last_log_ns;               //!< throttle of the periodic summary
+		uint64_t pf_start_ns;                  //!< this weave's start (monotonic ns), 0 = not reached
+		uint64_t pf_stated_ns;                 //!< the scan-out published for it, 0 = none
+		struct comp_weave_pf_statement pf_all; //!< what every predictor said for it
+		struct comp_weave_ndt pf_ndt;          //!< v23: the caller's frame intervals
+		//! v23: the display time published for the last weave, valid 0 = none
+		struct xrt_weave_display_time pf_display;
+		uint64_t pf_display_fence; //!< the fence value @ref pf_display belongs to, 0 = none
+		                           //! @}
 	} weave;
 #endif
 };
@@ -2354,6 +2385,28 @@ void
 comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc,
                                       const struct xrt_rendering_mode *modes,
                                       uint32_t count);
+
+/*!
+ * XR_DXR_weave v21 on desktop Linux: the caller reports when earlier woven
+ * frames of this session were presented (fence value -> first-pixel time on
+ * CLOCK_MONOTONIC, os_monotonic_get_ns). From then on every weave publishes
+ * the forward horizon to the DP's set_predicted_scanout slot (the Android
+ * engine's route, with the Windows knobs: grid by default, DXR_WEAVE_PF_QUEUE=1
+ * queue, DXR_WEAVE_PF_GRID=0 median, DXR_WEAVE_PRESENT_FEEDBACK=0 ignores the
+ * reports). Unusable entries are counted and dropped.
+ */
+void
+comp_multi_weave_linux_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
+
+/*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR) on desktop Linux: the display
+ * time published to the DP for this session's last submit and the next
+ * submit's, in monotonic ns. False (and @p out zeroed) when that weave
+ * published nothing: no accepted report yet, none recently, or
+ * DXR_WEAVE_PRESENT_FEEDBACK=0. Call right after a successful submit.
+ */
+bool
+comp_multi_weave_linux_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
 /*! @} */
 #endif // XRT_OS_LINUX_DESKTOP
 

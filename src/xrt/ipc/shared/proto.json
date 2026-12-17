@@ -850,7 +850,8 @@
 			{"name": "height", "type": "uint32_t"},
 			{"name": "fence_value", "type": "uint64_t"},
 			{"name": "eyes", "type": "struct xrt_eye_positions"},
-			{"name": "origin", "type": "struct ipc_weave_woven_origin"}
+			{"name": "origin", "type": "struct ipc_weave_woven_origin"},
+			{"name": "display_time", "type": "struct xrt_weave_display_time"}
 		],
 		"in_handles": {"type": "xrt_graphics_buffer_handle_t"},
 		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "release_fences"}
