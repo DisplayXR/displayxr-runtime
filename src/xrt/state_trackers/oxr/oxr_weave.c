@@ -196,7 +196,7 @@ comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const
 
 #if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_LINUX_DESKTOP)
 // Spec v21 present feedback, same file + pattern as above. Android, from spec
-// v22 Windows, and from spec v24 desktop Linux: the engines that act on it.
+// v22 Windows, and from spec v23 desktop Linux: the engines that act on it.
 xrt_result_t
 comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
                                                   const struct xrt_weave_present_feedback *feedback);
@@ -1274,7 +1274,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 #endif
 
 #if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_LINUX_DESKTOP)
-	// Spec v21 (Windows: v22, desktop Linux: v24): hand the present feedback to
+	// Spec v21 (Windows: v22, desktop Linux: v23): hand the present feedback to
 	// the engine by its own call right before the submit (same connection, same
 	// order), so this submit's weave already predicts with it. A submit without
 	// entries sends nothing — a pre-v21 caller's messages are unchanged. Best
@@ -1301,7 +1301,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	struct xrt_eye_positions eyes = {0};
 	uint32_t submit_segment_count = 0; // v19: screens this submit was woven on (0 = one DP)
 	uint32_t lift_cursor_mask = 0; // XR_DXR_cursor_depth v6; the dma-buf path never draws one
-	struct xrt_weave_display_time display_time = {0}; // v23 (desktop Linux: v24)
+	struct xrt_weave_display_time display_time = {0}; // v23
 	int release_fd = -1; // v10: per-frame release sync_file, owned by us until handed out
 	xrt_result_t xret;
 #ifdef XRT_OS_LINUX_DESKTOP
