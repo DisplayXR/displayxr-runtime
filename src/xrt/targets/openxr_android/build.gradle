@@ -362,7 +362,11 @@ android {
         // suffix is now a historical name, not a deployment mode.
         applicationId 'org.freedesktop.monado.openxr_runtime.out_of_process'
         minSdkVersion project.sharedMinSdk
-        targetSdkVersion project.sharedTargetSdk
+        // 32 for the runtime APK only, not sharedTargetSdk (31): Android puts an app
+        // at target SDK 31 or lower in an older SELinux domain, which vendors' DSP
+        // services do not admit. An in-process tracker that wants to run its model
+        // on the DSP needs the newer domain.
+        targetSdkVersion 32
 
         resValue "string", "app_name", "DisplayXR"
 

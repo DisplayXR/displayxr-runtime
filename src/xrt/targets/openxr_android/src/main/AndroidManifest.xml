@@ -96,6 +96,15 @@
         android:theme="@style/AppTheme">
 
         <!--
+            The vendor's DSP client library, for a display plug-in whose tracker can
+            run its model on the DSP. Not required: where it is missing or refused,
+            the model runs on the CPU.
+        -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
+        <!--
             Which CNSDK loader this APK bundles, stamped at build time from the
             CNSDK drop's VERSION.txt (build.gradle). The loader exact-matches the
             Leia plug-in's apiVersion and silently falls back to 2D on mismatch
