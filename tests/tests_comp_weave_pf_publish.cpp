@@ -4,7 +4,7 @@
  * @file
  * @brief  Unit tests for the published present-feedback prediction and the
  *         display times handed back with it (util/comp_weave_pf_publish.h),
- *         as the desktop-Linux weave engine runs them (XR_DXR_weave v24).
+ *         as the desktop-Linux weave engine runs them (XR_DXR_weave v23).
  */
 
 #include "catch_amalgamated.hpp"
@@ -79,8 +79,7 @@ struct Route
 		uint64_t stated = 0;
 		if (seen) {
 			all = comp_weave_pf_state_all(&pf, start, start, joins, 200 * MS);
-			const uint64_t g = comp_weave_pf_predict_grid(&pf, start, start);
-			o.horizon = comp_weave_pf_pick(&all, g != 0 && g <= 200 * MS, start, mode, &o.source);
+			o.horizon = comp_weave_pf_pick(&all, start, mode, &o.source);
 			comp_weave_pf_note_publish(&pf, o.source);
 			stated = o.horizon != 0 ? start + o.horizon : 0;
 			o.display = comp_weave_pf_display_for(&pf, o.source, start, o.horizon, &ndt, 0);
@@ -108,44 +107,45 @@ TEST_CASE("weave pf publish: the knobs pick the mode")
 TEST_CASE("weave pf publish: the pick follows each slot and its fallbacks")
 {
 	comp_weave_pf_source src = COMP_WEAVE_PF_SOURCE_GRID;
-	CHECK(comp_weave_pf_pick(nullptr, false, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 0);
+	CHECK(comp_weave_pf_pick(nullptr, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 0);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_NONE);
 
 	comp_weave_pf_statement st = {};
 	// Nothing stated: nothing published.
-	CHECK(comp_weave_pf_pick(&st, false, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 0);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 0);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_NONE);
 
 	// Only the median (state_all copies it into the later slots).
 	st.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY] = T0 + 30 * MS;
 	st.scanout_ns[COMP_WEAVE_PF_GRID] = T0 + 30 * MS;
 	st.scanout_ns[COMP_WEAVE_PF_QUEUE] = T0 + 30 * MS;
-	CHECK(comp_weave_pf_pick(&st, false, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 30 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 30 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_MEDIAN);
-	CHECK(comp_weave_pf_pick(&st, false, T0, COMP_WEAVE_PF_MODE_QUEUE, &src) == 30 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_QUEUE, &src) == 30 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_MEDIAN);
 	// The grid stated the same instant as the median: it is still the grid's.
-	CHECK(comp_weave_pf_pick(&st, true, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 30 * MS);
+	st.grid_used = true;
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 30 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_GRID);
 
 	// The grid differs from the median.
 	st.scanout_ns[COMP_WEAVE_PF_GRID] = T0 + 33 * MS;
 	st.scanout_ns[COMP_WEAVE_PF_QUEUE] = T0 + 33 * MS;
-	CHECK(comp_weave_pf_pick(&st, true, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 33 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 33 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_GRID);
-	CHECK(comp_weave_pf_pick(&st, true, T0, COMP_WEAVE_PF_MODE_MEDIAN, &src) == 30 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_MEDIAN, &src) == 30 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_MEDIAN);
 
 	// The queue's own target.
 	st.scanout_ns[COMP_WEAVE_PF_QUEUE] = T0 + 50 * MS;
 	st.queue_used = true;
-	CHECK(comp_weave_pf_pick(&st, true, T0, COMP_WEAVE_PF_MODE_QUEUE, &src) == 50 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_QUEUE, &src) == 50 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_QUEUE);
-	CHECK(comp_weave_pf_pick(&st, true, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 33 * MS);
+	CHECK(comp_weave_pf_pick(&st, T0, COMP_WEAVE_PF_MODE_GRID, &src) == 33 * MS);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_GRID);
 
 	// A scan-out at or before the weave start is never published.
-	CHECK(comp_weave_pf_pick(&st, true, T0 + 50 * MS, COMP_WEAVE_PF_MODE_QUEUE, &src) == 0);
+	CHECK(comp_weave_pf_pick(&st, T0 + 50 * MS, COMP_WEAVE_PF_MODE_QUEUE, &src) == 0);
 	CHECK(src == COMP_WEAVE_PF_SOURCE_NONE);
 }
 

@@ -3230,10 +3230,8 @@ weave_pf_publish(struct multi_compositor *mc, bool weave_frame_first)
 	const enum comp_weave_pf_mode mode = weave_pf_mode();
 	mc->weave.pf_all =
 	    comp_weave_pf_state_all(&mc->weave.pf, start_ns, start_ns, mc->weave.pf_joins, WEAVE_PF_HORIZON_MAX_NS);
-	const uint64_t grid_ns = comp_weave_pf_predict_grid(&mc->weave.pf, start_ns, start_ns);
-	const bool grid_stated = grid_ns != 0 && grid_ns <= WEAVE_PF_HORIZON_MAX_NS;
 	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
-	const uint64_t horizon_ns = comp_weave_pf_pick(&mc->weave.pf_all, grid_stated, start_ns, mode, &source);
+	const uint64_t horizon_ns = comp_weave_pf_pick(&mc->weave.pf_all, start_ns, mode, &source);
 	if (horizon_ns == 0) {
 		// Nothing in bounds: WARN on the good->bad edge only.
 		if (!mc->weave.pf_bad && comp_weave_pf_predict(&mc->weave.pf, start_ns) > WEAVE_PF_HORIZON_MAX_NS) {
