@@ -213,3 +213,60 @@ comp_split_gate_evaluate(const struct comp_split_gate_inputs *inputs, struct com
 	out_result->reason = NULL;
 	out_result->short_reason = NULL;
 }
+
+bool
+comp_split_gate_env_follow_screen(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		// Same parser as DXR_WEAVE_ON_SCANOUT, so "off" means off here too.
+		char buf[64];
+		const char *v = u_setting_get_raw("DXR_WEAVE_FOLLOW_SCREEN", buf, sizeof(buf), NULL);
+		on = comp_split_gate_parse_requested(v) ? 1 : 0;
+	}
+	return on == 1;
+}
+
+void
+comp_placement_evaluate(const struct comp_placement_inputs *in, struct comp_placement_result *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->verdict = COMP_PLACEMENT_KEEP;
+	out->reason = COMP_SPLIT_REASON_KILLED_BY_ENV;
+
+	if (in == NULL || !in->follow || !in->split_requested) {
+		// Either kill switch: the placement decided at create stands.
+		return;
+	}
+	if (!in->adapters_distinct) {
+		out->reason = COMP_SPLIT_REASON_SAME_ADAPTER;
+		return;
+	}
+	if (in->majority_luid == 0 || in->current_out_luid == 0) {
+		// Unknown means today (rule 6).
+		out->reason = COMP_SPLIT_REASON_SCANOUT_UNRESOLVABLE;
+		return;
+	}
+	if (in->render_luid == 0) {
+		out->reason = COMP_SPLIT_REASON_RENDER_UNRESOLVABLE;
+		return;
+	}
+	if (in->majority_luid == in->current_out_luid) {
+		out->reason = COMP_SPLIT_REASON_HANDLED;
+		return;
+	}
+	if (in->min_interval_ns != 0 && in->last_change_ns != 0 && in->now_ns >= in->last_change_ns &&
+	    in->now_ns - in->last_change_ns < in->min_interval_ns) {
+		out->reason = COMP_PLACEMENT_REASON_PINNED;
+		out->deferred = true;
+		return;
+	}
+	out->target_luid = in->majority_luid;
+	if (in->majority_luid == in->render_luid) {
+		out->verdict = COMP_PLACEMENT_MOVE_TO_RENDER;
+		out->reason = COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER;
+	} else {
+		out->verdict = COMP_PLACEMENT_MOVE_TO_ADAPTER;
+		out->reason = COMP_PLACEMENT_REASON_WINDOW_SCREEN_ADAPTER;
+	}
+}

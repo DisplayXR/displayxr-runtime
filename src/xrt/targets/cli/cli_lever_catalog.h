@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 86 levers: 66 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 87 levers: 67 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -91,6 +91,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_VK_QUEUE_LOCK", 1, "App (its env)", "unset (implicit layer inert)", "#886: =1 puts VK_LAYER_DXR_queue_lock into a vulkan_enable1 app's chain so the #868 repaint can share its queue; _DISABLE=1 vetoes the implicit layer"},
 	{"DXR_VK_QUEUE_LOCK_DISABLE", 1, "App (its env)", "unset (implicit layer inert)", "#886: =1 puts VK_LAYER_DXR_queue_lock into a vulkan_enable1 app's chain so the #868 repaint can share its queue; _DISABLE=1 vetoes the implicit layer"},
 	{"DXR_VK_QUEUE_MODE", 1, "App", "auto", "#902 repaint queue tier. The oxr_vulkan read decides layer injection at VkInstance create - irreversible for that instance"},
+	{"DXR_WEAVE_FOLLOW_SCREEN", 1, "App", "on (kill switch)", "ADR-047 Amendment 11: the adapter that weaves and presents an in-process window is chosen from the screen the window is on, at session create and again when the window settles on a screen scanned..."},
 	{"DXR_WEAVE_ON_SCANOUT", 1, "App", "on (kill switch)", "Kill switch for the ADR-037 output-device split."},
 	{"DXR_WEAVE_REPAINT", 1, "App", "on", "Master switch for #868 repaint. Decides whether the repaint thread is spawned"},
 	{"DXR_WEAVE_SINGLE_THREAD", 1, "App", "on (Android; and vulkan_enable1 apps whose repaint shares the app's queue, #2393), off elsewhere", "#1196 pins the DP weave to one thread where the DP is proven thread-affine"},

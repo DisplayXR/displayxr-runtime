@@ -57,6 +57,11 @@ static const char *const managed_names[] = {
     // Mode: Balanced / Compatibility. Both change what the DISPLAY PROCESSOR is
     // asked to do, which is where compatibility problems actually live.
     "DXR_WEAVE_ON_SCANOUT",
+    // ADR-047 Amendment 11: the output adapter follows the window's screen;
+    // =0 decides once from the session panel. Read once per process in the app,
+    // with the split gate's parser. Next to the split's own kill switch because
+    // it is the same support question: where does this app weave.
+    "DXR_WEAVE_FOLLOW_SCREEN",
     "DXR_WEAVE_REPAINT",
     // Diagnostics. Pure observers — they change no behaviour, which is what
     // makes them safe to expose to a user at all.
