@@ -8231,6 +8231,8 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	comp_d3d11_service_weave_set_overlay_unchanged(ics->xc, args->overlay_unchanged != 0);
 	// v15: per submit — negative = not set by the app, the DP's own default applies.
 	comp_d3d11_service_weave_set_overlay_filter_strength(ics->xc, args->overlay_filter_strength);
+	// v24: per submit, 0 = the keyed-mutex contract.
+	comp_d3d11_service_weave_set_input_fence_value(ics->xc, args->input_fence_value);
 	// #2289: the client's exe basename tags its per-client capture trigger (the #2207 twin).
 	comp_d3d11_service_weave_set_capture_tag(ics->xc, (const char *)ics->input_exe_basename);
 	bool ok = comp_d3d11_service_weave_submit(                  //
@@ -8680,6 +8682,40 @@ ipc_handle_weave_get_output(volatile struct ipc_client_state *ics,
 		*out_have_output = true;
 		*out_width = w;
 		*out_height = ht;
+	}
+#else
+	(void)out_handles;
+#endif
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_weave_get_input_fence(volatile struct ipc_client_state *ics,
+                                 bool *out_have_fence,
+                                 uint32_t max_handle_count,
+                                 xrt_graphics_sync_handle_t *out_handles,
+                                 uint32_t *out_handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	*out_have_fence = false;
+	xrt_result_t auth = require_present_owner(ics, "weave_get_input_fence");
+	if (auth != XRT_SUCCESS) {
+		return auth;
+	}
+	*out_handle_count = 0;
+
+	if (ics->xc == NULL || max_handle_count < 1) {
+		return XRT_SUCCESS;
+	}
+
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	if (comp_d3d11_service_weave_export_input_fence(ics->xc, &h)) {
+		out_handles[0] = h;
+		*out_handle_count = 1;
+		*out_have_fence = true;
 	}
 #else
 	(void)out_handles;

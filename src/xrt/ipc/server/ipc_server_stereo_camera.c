@@ -126,10 +126,14 @@
  * release fence that the reclaim thread waits on before the buffer returns to
  * the plug-in (release_gpu_frame). See the "GPU-buffer delivery" section below
  * for the grant / fallback rules, the budget and reclaim.
- *  - D3D11_TEXTURE (Windows): TODO(L1/B1). Three D3D11 textures on the
- *    service's lift/weave device with one ID3D11Fence; the publish step becomes
- *    an UpdateSubresource into the free slot + Signal(fence, seq), handed out
- *    like the XR_DXR_weave output export.
+ *  - D3D11_TEXTURE (Windows, spec v10, DXR_STEREO_CAMERA_D3D11 kill switch,
+ *    default on): the ring above stays (the conversion writes it), and each
+ *    published slot is also copied with UpdateSubresource into the same-index
+ *    texture of three shared textures on the client's adapter, then a ready
+ *    fence is signalled (ipc_server_stereo_camera_d3d11.cpp). The client
+ *    signals a release fence after its last read; a slot whose last acquired
+ *    frame is not released yet is skipped for that stream (never waited on).
+ *    Granted at start; a ring that cannot be made falls back to SHARED_MEMORY.
  *
  * @ingroup ipc_server
  */
@@ -162,6 +166,9 @@
 #include "os/os_uvc_capture.h"
 #ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
 #include "vk_stereo_remap/vk_stereo_remap.h"
+#endif
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+#include "server/ipc_server_stereo_camera_d3d11.h"
 #endif
 
 #include <math.h>
@@ -210,6 +217,11 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_direct, "DXR_STEREO_CAMERA_RECT
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTIFY_STATS", true)
 //! #3043: let a UVC source's backend remap on the GPU (0 = kill switch: the CPU rectifies).
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_gpu_remap, "DXR_STEREO_CAMERA_GPU_REMAP", true)
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+//! Spec v10: grant D3D11_TEXTURE streams (0 = kill switch: they run on shared memory).
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_d3d11, "DXR_STEREO_CAMERA_D3D11", true)
+_Static_assert(SCAM_D3D11_RING_SLOTS == U_STEREO_CAMERA_RING_SLOTS, "a texture per ring slot");
+#endif
 /*!
  * Rectify NV12 frames in a Vulkan compute pass instead of on the CPU (builds
  * with XRT_HAVE_STEREO_CAMERA_VK_REMAP: Android). Default on, 0 = kill switch:
@@ -623,6 +635,15 @@ struct scam_stream
 	struct xrt_stereo_camera_capture_result slot_result[U_STEREO_CAMERA_RING_SLOTS];
 	struct scam_still still;
 	struct scam_stream_gpu gpu; //!< spec v9 §5.10
+
+	// Spec v10: D3D11_TEXTURE.
+	bool d3d_asked;
+	uint32_t d3d_fallback; //!< enum xrt_stereo_camera_hwbuf_fallback of the last start
+	//! The same-GPU draw is not available to this stream: it needs CPU frames.
+	bool d3d_cpu;
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	struct scam_d3d11_ring *d3d; //!< while started and granted
+#endif
 };
 
 /*!
@@ -844,12 +865,21 @@ struct scam_camera
 		uint64_t copy_ns; //!< time spent in those copies
 		uint64_t frames;  //!< source frames that reached the fan-out
 		uint64_t stale;   //!< #3043: source-remapped frames dropped (other maps, or a RAW stream)
+		//! Spec v10: D3D11 stream frames drawn on the GPU / uploaded from the CPU, draw failures.
+		uint64_t d3d_gpu, d3d_cpu, d3d_fail;
+		//! Source-remapped frames whose readback was skipped / taken, by reason (enum scam_cpu_why).
+		uint64_t rb_skip, rb_why[5];
 	} rstat, rstat_last;
+	//! enum scam_cpu_why of the last two uvc_cpu_frames_wanted_locked decisions.
+	uint8_t cpu_why, cpu_why_prev;
 	/*
 	 * #3043, camera thread: the maps generation the UVC source remaps with
 	 * (0 = none), one it refused (not retried), and the current frame's.
 	 */
 	uint64_t remap_pushed, remap_refused, frame_remap_gen;
+	//! Spec v10: the current remapped frame's planes on the capture device (NULL = CPU only).
+	void *frame_d3d11_dev;
+	void *frame_d3d11_planes[2];
 	uint64_t rect_count_last, rect_ns_last, gpu_count_last;
 	/*
 	 * DXR_STEREO_CAMERA_VK_REMAP. Camera thread only, except the counters,
@@ -3343,6 +3373,55 @@ uvc_remap_service_locked(struct ipc_server_stereo_camera *m, struct scam_camera 
 	        (unsigned long long)cam->camera_id);
 }
 
+/*!
+ * Spec v10, camera thread, lock held, before a wait: does anything need the
+ * next remapped frame on the CPU? Not when every started stream is a D3D11
+ * stream drawn on the capture GPU, no still is pending and the refinement is
+ * not due. Decided a frame ahead (the backend's readback is pipelined): a
+ * stream or sample that starts meanwhile misses one frame.
+ */
+enum scam_cpu_why
+{
+	SCAM_CPU_NONE = 0,
+	SCAM_CPU_REFINE = 1,
+	SCAM_CPU_STILL = 2,
+	SCAM_CPU_STREAM = 3,
+	SCAM_CPU_FALLBACK = 4,
+};
+
+static enum scam_cpu_why
+uvc_cpu_frames_wanted_locked(struct ipc_server_stereo_camera *m, struct scam_camera *cam, int64_t now)
+{
+	struct scam_rectifier *r = cam->rect;
+	if (r == NULL) {
+		return SCAM_CPU_STREAM;
+	}
+	if (cam->still_stream != 0) {
+		return SCAM_CPU_STILL;
+	}
+	if (r->refine && !r->job_pending && !r->pending_ready && u_stereo_vrefine_due(&r->ref, now)) {
+		return SCAM_CPU_REFINE;
+	}
+	for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+		const struct scam_stream *s = &m->streams[i];
+		if (!s->used || !s->started || s->camera != cam->index) {
+			continue;
+		}
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+		if (s->d3d != NULL && !s->d3d_cpu && s->output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED &&
+		    s->req.format == XRT_STEREO_CAMERA_FORMAT_NV12 && s->eye_w == r->in.width &&
+		    s->eye_h == r->in.height) {
+			continue;
+		}
+		if (s->d3d != NULL && s->d3d_cpu) {
+			return SCAM_CPU_FALLBACK;
+		}
+#endif
+		return SCAM_CPU_STREAM;
+	}
+	return SCAM_CPU_NONE;
+}
+
 
 /*!
  * Spec v8 §5.5: the rectifier input for frames of @p w x @p h per eye, derived
@@ -3678,6 +3757,10 @@ stream_free_storage(struct scam_stream *s)
 	}
 	ipc_shmem_close_handle(&s->section_ro);
 	wake_destroy(&s->wake);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	scam_d3d11_ring_destroy(s->d3d);
+	s->d3d = NULL;
+#endif
 #ifdef XRT_OS_WINDOWS
 	if (s->sent_wake_dup != NULL) {
 		CloseHandle(s->sent_wake_dup);
@@ -3974,7 +4057,16 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 	const bool same = rj >= cam->raw_jobs_last && mc >= cam->measure_count_last;
 	const uint64_t d_rj = same ? rj - cam->raw_jobs_last : 0, d_rjn = same ? rjn - cam->raw_remap_ns_last : 0;
 	const uint64_t d_mc = same ? mc - cam->measure_count_last : 0, d_mn = same ? mn - cam->measure_ns_last : 0;
-	if (d_frames > 0 && (d_rc > 0 || d_gc > 0 || d_gated > 0 || d_copies > 0 || d_mc > 0)) {
+	const uint64_t d_dg = cam->rstat.d3d_gpu - cam->rstat_last.d3d_gpu;
+	const uint64_t d_dc = cam->rstat.d3d_cpu - cam->rstat_last.d3d_cpu;
+	const uint64_t d_df = cam->rstat.d3d_fail - cam->rstat_last.d3d_fail;
+	const uint64_t d_skip = cam->rstat.rb_skip - cam->rstat_last.rb_skip;
+	uint64_t d_why[5], d_rb = 0;
+	for (int i = 0; i < 5; i++) {
+		d_why[i] = cam->rstat.rb_why[i] - cam->rstat_last.rb_why[i];
+		d_rb += d_why[i];
+	}
+	if (d_frames > 0 && (d_rc > 0 || d_gc > 0 || d_gated > 0 || d_copies > 0 || d_mc > 0 || d_dg > 0 || d_dc > 0)) {
 		// The remap path (lut/gridN, scalar/neon) per plane, so a device take
 		// can tell which kernel the ms figure belongs to.
 		const char *path_y = "none", *path_uv = "none";
@@ -3988,7 +4080,9 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		    "gated %.1f/s, direct %.1f/s; "
 		    "copy %.2f ms x %.1f/s; source %.1f/s, %u started; refinement worker: measure %.2f ms x %.1f/s, "
 		    "of which its own luma remap %.2f ms x %.1f/s; rectify path %s: vk %.1f/s (thread cpu %.2f ms, of "
-		    "which upload+submit %.2f ms; gpu %.2f ms), cpu %.1f/s (thread cpu %.2f ms)",
+		    "which upload+submit %.2f ms; gpu %.2f ms), cpu %.1f/s (thread cpu %.2f ms); d3d11: gpu %.1f/s cpu "
+		    "%.1f/s fail %llu; readback %.1f/s (refine %.1f, still %.1f, cpu-stream %.1f, fallback %.1f), "
+		    "skipped %.1f/s",
 		    (unsigned long long)cam->camera_id, d_rc > 0 ? (double)d_rns / (double)d_rc * 1e-6 : 0.0,
 		    (double)d_rc / secs, path_y, path_uv, (double)d_gc / secs, (double)d_stale / secs,
 		    (double)d_gated / secs, (double)d_direct / secs,
@@ -3999,7 +4093,10 @@ rect_stats_log_locked(struct scam_camera *cam, int64_t now)
 		    ms_each(cam->vk.cpu_ns - cam->vk.cpu_ns_last, d_vc),
 		    ms_each(cam->vk.submit_ns - cam->vk.submit_ns_last, d_vc),
 		    ms_each(cam->vk.gpu_ns - cam->vk.gpu_ns_last, d_vc), (double)d_cc / secs,
-		    ms_each(cam->rect_cpu_ns - cam->rect_cpu_ns_last, d_cc));
+		    ms_each(cam->rect_cpu_ns - cam->rect_cpu_ns_last, d_cc), (double)d_dg / secs, (double)d_dc / secs,
+		    (unsigned long long)d_df, (double)d_rb / secs, (double)d_why[SCAM_CPU_REFINE] / secs,
+		    (double)d_why[SCAM_CPU_STILL] / secs, (double)d_why[SCAM_CPU_STREAM] / secs,
+		    (double)d_why[SCAM_CPU_FALLBACK] / secs, (double)d_skip / secs);
 	}
 	rect_path_stats_snapshot(cam);
 	cam->rect_stats_log_ns = now;
@@ -4141,6 +4238,11 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			continue;
 		}
 		const bool scale = s->eye_w != few || s->eye_h != rows;
+		const bool gpu_only = src->planes[0] == NULL;
+		if (gpu_only && (src != rf || scale || y0 != 0 || rows != feh || cam->frame_d3d11_dev == NULL ||
+		                 s->req.format != XRT_STEREO_CAMERA_FORMAT_NV12)) {
+			continue; // a CPU consumer started since the frame was asked for without CPU planes
+		}
 		if (!u_stereo_camera_decimator_accept(&s->dec, f->time_ns)) {
 			continue;
 		}
@@ -4173,7 +4275,10 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			cpitches[1] = sl.plane_count > 1 ? sl.pitch[1] : 0;
 		}
 		int32_t slot;
-		if ((int32_t)i == direct_stream && !scale && src == rf) {
+		uint64_t d3d_value = 0;
+		bool d3d_drawn = false;
+		const bool direct = (int32_t)i == direct_stream && !scale && src == rf;
+		if (direct) {
 			// Already rectified into this slot, which nobody can pin: it was
 			// neither latest nor pinned at begin_write and has not been
 			// published since (the proof: direct_reserve_locked).
@@ -4184,11 +4289,32 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			if (slot < 0) {
 				continue;
 			}
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+			// Spec v10 same-GPU path: the capture device's remapped planes are drawn
+			// into the stream's texture; its shared-memory slot is not written.
+			if (s->d3d != NULL && src == rf && !scale && y0 == 0 && rows == feh &&
+			    cam->frame_d3d11_dev != NULL && s->req.format == XRT_STEREO_CAMERA_FORMAT_NV12) {
+				const int g = scam_d3d11_ring_draw_planes(s->d3d, (uint32_t)slot, cam->frame_d3d11_dev,
+				                                          cam->frame_d3d11_planes, &d3d_value);
+				cam->rstat.d3d_fail += g < 0 && !s->d3d_cpu ? 1u : 0u;
+				s->d3d_cpu = g < 0;
+				cam->rstat.d3d_gpu += g > 0 ? 1u : 0u;
+				if (g == 0 || (g < 0 && gpu_only)) {
+					u_stereo_camera_ring_abort_write(&s->ring);
+					continue;
+				}
+				d3d_drawn = g > 0;
+			}
+#endif
+			if (gpu_only && !d3d_drawn) {
+				u_stereo_camera_ring_abort_write(&s->ring);
+				continue;
+			}
 			uint8_t *dst = s->map + (uint64_t)slot * s->slot_stride;
-			const bool rect_copy = src == rf;
+			const bool rect_copy = src == rf && !d3d_drawn;
 			const int64_t c0 = rect_copy ? os_monotonic_get_ns() : 0;
-			if (!u_stereo_camera_convert(src->format, cplanes, cpitches, s->req.format, dst, &s->layout,
-			                             s->width, s->height)) {
+			if (!d3d_drawn && !u_stereo_camera_convert(src->format, cplanes, cpitches, s->req.format, dst,
+			                                           &s->layout, s->width, s->height)) {
 				u_stereo_camera_ring_abort_write(&s->ring);
 				continue;
 			}
@@ -4198,9 +4324,26 @@ publish_locked(struct ipc_server_stereo_camera *m,
 				cam->rstat.copy_ns += (uint64_t)(os_monotonic_get_ns() - c0);
 			}
 		}
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+		if (s->d3d != NULL && !d3d_drawn) {
+			d3d_value = scam_d3d11_ring_upload(
+			    s->d3d, (uint32_t)slot, s->map + (uint64_t)slot * s->slot_stride, s->layout.pitch[0]);
+			if (d3d_value == 0) {
+				// The client has not released this texture yet: this stream skips the frame.
+				if (direct) {
+					direct_published = false;
+				} else {
+					u_stereo_camera_ring_abort_write(&s->ring);
+				}
+				continue;
+			}
+			cam->rstat.d3d_cpu++;
+		}
+#endif
 		struct xrt_stereo_camera_frame_info *fi = &s->slot_info[slot];
 		U_ZERO(fi);
 		fi->frame_index = f->sequence;
+		fi->d3d11_ready_value = d3d_value;
 		fi->slot = (uint32_t)slot;
 		fi->width = s->width;
 		fi->height = s->height;
@@ -6280,6 +6423,26 @@ cpu_frame_locked(struct ipc_server_stereo_camera *m,
 		cam->rstat.stale++;
 		return;
 	}
+	// Spec v10: a GPU-only frame (uvc_cpu_frames_wanted_locked) goes to the
+	// streams drawn on the capture GPU only; no rectifier or refinement work.
+	if (pre) {
+		// The decision is a frame ahead of the frame: a CPU frame after a NONE
+		// decision was asked for by the one before.
+		if (f->planes[0] == NULL) {
+			cam->rstat.rb_skip++;
+		} else {
+			cam->rstat.rb_why[cam->cpu_why != SCAM_CPU_NONE ? cam->cpu_why : cam->cpu_why_prev]++;
+		}
+	}
+	if (f->planes[0] == NULL) {
+		if (!pre || cam->frame_remap_gen != cam->rect->maps_gen) {
+			cam->rstat.stale++;
+			return;
+		}
+		cam->rect->gpu_count++;
+		publish_locked(m, cam, f, f, res, now, -1, -1, arrived);
+		return;
+	}
 	const bool any_rect = camera_wants_rectified_locked(m, cam);
 	struct u_stereo_camera_rectify_plan plan = {.rectify = any_rect, .due_count = 0, .direct = -1};
 	int32_t direct_stream = -1;
@@ -6730,6 +6893,12 @@ camera_thread(void *ptr)
 			continue;
 		}
 		uvc_remap_service_locked(m, cam, cam->src);
+		if (cam->source == XRT_STEREO_CAMERA_SOURCE_UVC) {
+			cam->cpu_why_prev = cam->cpu_why;
+			cam->cpu_why = (uint8_t)uvc_cpu_frames_wanted_locked(m, cam, os_monotonic_get_ns());
+			u_stereo_uvc_set_cpu_frames((struct u_stereo_uvc_stream *)cam->src,
+			                            cam->cpu_why != SCAM_CPU_NONE);
+		}
 
 		void *src = cam->src;
 		struct xrt_plugin_stereo_camera_frame f;
@@ -6740,6 +6909,11 @@ camera_thread(void *ptr)
 		    w == XRT_PLUGIN_STEREO_CAMERA_WAIT_OK && cam->source == XRT_STEREO_CAMERA_SOURCE_UVC
 		        ? u_stereo_uvc_frame_remap_generation((struct u_stereo_uvc_stream *)src)
 		        : 0;
+		if (cam->frame_remap_gen == 0 ||
+		    !u_stereo_uvc_frame_d3d11((struct u_stereo_uvc_stream *)src, &cam->frame_d3d11_dev,
+		                              cam->frame_d3d11_planes)) {
+			cam->frame_d3d11_dev = NULL;
+		}
 		// Spec v8 §5.6: the frame's capture state, before it is released.
 		struct xrt_stereo_camera_capture_result res;
 		memset(&res, 0, sizeof(res));
@@ -9099,6 +9273,11 @@ stream_stop_locked(struct scam_stream *s, struct scam_camera *cam)
 	}
 	s->started = false;
 	u_stereo_camera_ring_clear(&s->ring);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	// The client's handles keep its own references; a new start makes a new ring.
+	scam_d3d11_ring_destroy(s->d3d);
+	s->d3d = NULL;
+#endif
 	// Spec v9 §5.10.3: a stopping (ending, destroyed, disconnected) stream's frames go back.
 	if (s->gpu.granted) {
 		gpu_reclaim_stream_locked(cam->mgr, cam, s);
@@ -9661,6 +9840,11 @@ fill_properties_locked(struct ipc_server_stereo_camera *m,
 	                               XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_FORMAT_NV12) |
 	                               XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_FORMAT_BGRA8);
 	out_props->supported_transports = XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	if (debug_get_bool_option_stereo_camera_d3d11()) {
+		out_props->supported_transports |= XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE);
+	}
+#endif
 	if (cam->gpu.capable) {
 		// Spec v9 §5.10.1 point 1 (stage 1: RAW only).
 		out_props->supported_transports |= XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER);
@@ -9982,6 +10166,11 @@ stream_layout_locked(struct ipc_server_stereo_camera *m,
 	// Spec v9 §5.10.1 point 3: the transport the stream really has.
 	out_layout->transport =
 	    s->gpu.granted ? XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER : XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY;
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	if (s->d3d != NULL) {
+		out_layout->transport = XRT_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE;
+	}
+#endif
 	out_layout->hwbuf_info = s->gpu.asked ? XRT_STEREO_CAMERA_HWBUF_INFO(s->gpu.fallback, s->gpu.max_held) : 0u;
 	out_layout->max_frame_rate =
 	    s->dec.period_ns > 0 ? (float)(1e9 / (double)s->dec.period_ns) : source_rate_hz(slot_cam(m, s->camera));
@@ -10005,8 +10194,9 @@ ipc_handle_stereo_camera_stream_create(volatile struct ipc_client_state *ics,
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	const bool want_hwbuf = req->transport == XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER;
-	if (req->transport != XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY && !want_hwbuf) {
-		return XRT_ERROR_FEATURE_NOT_SUPPORTED; // D3D11 textures: see the file comment
+	const bool want_d3d = req->transport == XRT_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE;
+	if (req->transport != XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY && !want_hwbuf && !want_d3d) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	if (req->format < XRT_STEREO_CAMERA_FORMAT_GRAY8 || req->format > XRT_STEREO_CAMERA_FORMAT_BGRA8 ||
 	    (req->output != XRT_STEREO_CAMERA_OUTPUT_RAW && req->output != XRT_STEREO_CAMERA_OUTPUT_RECTIFIED)) {
@@ -10106,6 +10296,10 @@ ipc_handle_stereo_camera_stream_create(volatile struct ipc_client_state *ics,
 	slot->client_class = ics->client_state.client_class;
 	slot->delegating = delegating;
 	slot->gpu.asked = want_hwbuf && !cam_is_app(cam);
+	// Spec v10: decided at start; an app share stays on shared memory (its own start path).
+	slot->d3d_asked = want_d3d;
+	slot->d3d_fallback =
+	    cam_is_app(cam) ? XRT_STEREO_CAMERA_HWBUF_FALLBACK_OUTPUT : XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED;
 	*out_stream_id = slot->id;
 	os_mutex_unlock(&m->lock);
 	return XRT_SUCCESS;
@@ -10352,6 +10546,22 @@ ipc_handle_stereo_camera_stream_start(volatile struct ipc_client_state *ics, uin
 		gpu_cpu_consumer_starting_locked(m, cam); // §5.10.5 stage 1: a ring stream arrives
 	}
 	xret = stream_start_locked(m, s, cam);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	// Spec v10: under the lock so no frame is published before the ring exists;
+	// device creation is a one-off per start.
+	if (xret == XRT_SUCCESS && s->d3d_asked) {
+		if (!debug_get_bool_option_stereo_camera_d3d11()) {
+			s->d3d_fallback = XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED;
+		} else {
+			s->d3d = scam_d3d11_ring_create(s->req.adapter_luid, s->req.format, s->width, s->height);
+			s->d3d_cpu = false;
+			s->d3d_fallback = s->d3d != NULL ? XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE
+			                                 : XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE;
+		}
+		U_LOG_W("stereo camera %llu: stream %llu D3D11 textures %s", (unsigned long long)cam->camera_id,
+		        (unsigned long long)s->id, s->d3d != NULL ? "granted" : "refused: shared memory");
+	}
+#endif
 	os_mutex_unlock(&m->lock);
 	if (xret != XRT_SUCCESS) {
 		return xret;
@@ -10452,6 +10662,47 @@ ipc_handle_stereo_camera_stream_get_wake(volatile struct ipc_client_state *ics,
 }
 
 xrt_result_t
+ipc_handle_stereo_camera_stream_get_d3d11(volatile struct ipc_client_state *ics,
+                                          uint64_t stream_id,
+                                          struct xrt_stereo_camera_d3d11_info *out_info,
+                                          uint32_t max_handle_count,
+                                          xrt_graphics_buffer_handle_t *out_handles,
+                                          uint32_t *out_handle_count)
+{
+	U_ZERO(out_info);
+	*out_handle_count = 0;
+	struct ipc_server_stereo_camera *m = mgr_of(ics);
+	if (m == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	os_mutex_lock(&m->lock);
+	struct scam_stream *s = stream_by_id_locked(m, ics, stream_id);
+	if (s == NULL || !s->started || !s->d3d_asked) {
+		os_mutex_unlock(&m->lock);
+		return XRT_ERROR_INPUT_UNSUPPORTED;
+	}
+	out_info->fallback = s->d3d_fallback;
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	if (s->d3d != NULL && max_handle_count >= SCAM_D3D11_RING_SLOTS + 2) {
+		void *h[SCAM_D3D11_RING_SLOTS + 2];
+		scam_d3d11_ring_describe(s->d3d, &out_info->adapter_luid, &out_info->dxgi_format, h);
+		for (uint32_t i = 0; i < SCAM_D3D11_RING_SLOTS + 2; i++) {
+			out_handles[i] = h[i]; // the dispatch duplicates them into the peer; ours stay open
+		}
+		*out_handle_count = SCAM_D3D11_RING_SLOTS + 2;
+		out_info->granted = 1;
+		out_info->texture_count = SCAM_D3D11_RING_SLOTS;
+		ics->handles_sent = true;
+	}
+#else
+	(void)max_handle_count;
+	(void)out_handles;
+#endif
+	os_mutex_unlock(&m->lock);
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
 ipc_handle_stereo_camera_acquire(volatile struct ipc_client_state *ics,
                                  uint64_t stream_id,
                                  bool *out_ready,
@@ -10486,6 +10737,11 @@ ipc_handle_stereo_camera_acquire(volatile struct ipc_client_state *ics,
 	int32_t slot = -1;
 	uint64_t seq = 0;
 	if (s->started && s->allocated && u_stereo_camera_ring_acquire(&s->ring, &slot, &seq)) {
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+		if (s->d3d != NULL) {
+			scam_d3d11_ring_acquired(s->d3d, (uint32_t)slot, s->slot_info[slot].d3d11_ready_value);
+		}
+#endif
 		*out_frame = s->slot_info[slot];
 		*out_app = s->slot_app[slot];
 		*out_result = s->slot_result[slot];

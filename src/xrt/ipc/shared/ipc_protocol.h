@@ -1141,6 +1141,12 @@ struct ipc_arg_weave_submit
 	//! strength for the overlay, [0,1]; NEGATIVE = not set (the DP's own default).
 	//! Appended: 832 + 4 = 836 B; the dma-buf call is 4 + 836 + 136 = 976 of 1024.
 	float overlay_filter_strength;
+
+	//! XR_DXR_weave v24 (XrWeaveSubmitInputFenceDXR): > 0 = the input has no keyed
+	//! mutex and is ready once the session's input fence reaches this value; 0 =
+	//! the keyed-mutex contract. Appended: 4 B padding + 8 = 848 B; the dma-buf
+	//! call stays within IPC_BUF_SIZE (static_assert in ipc_server_handler.c).
+	uint64_t input_fence_value;
 };
 
 /*!

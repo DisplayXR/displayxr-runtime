@@ -471,6 +471,9 @@ struct d3d11_service_swapchain
 //! (harmless) output clear mid-frame instead of an unbounded trail.
 #define WEAVE_OUTPUT_GEN_MAX_INPUTS 32
 
+//! XR_DXR_weave v24: fenced inputs kept imported at once (= XR_WEAVE_INPUT_RING_MAX_DXR).
+#define WEAVE_IN_RING_MAX 3
+
 /*!
  * XR_DXR_weave v8 (browser#88): capacity of the merged FLAT rect list — the
  * per-submit list (XrWeaveSubmitFlatRegionsDXR) plus the sticky screen-space
@@ -1037,6 +1040,20 @@ struct d3d11_client_render_resources
 	//! negative = the DP's default. Consumed (reset to -1) by the submit.
 	float                                  weave_overlay_filter_strength_next;
 
+	//! XR_DXR_weave v24: the caller-signalled input fence (created on its first
+	//! export, kept for the session) and the value the next submit's input is
+	//! ready at (0 = keyed mutex; consumed by the submit).
+	wil::com_ptr<ID3D11Fence> weave_in_fence;
+	HANDLE weave_in_fence_handle;
+	uint64_t weave_in_fence_value_next;
+	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
+	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
+	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
+	bool weave_in_ring_is_dxgi[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
+	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
+
 	//! DXR_WEAVE_GPU_TIMING=1 diagnostic (ADR-027 Amendment perf A/B; "2D under
 	//! the lens" P0 instrumentation). Per weave_submit: a disjoint + kWeaveTs
 	//! timestamp queries bracketing each GPU stage (WEAVE_TS_*), read back
@@ -1065,6 +1082,7 @@ struct d3d11_client_render_resources
 	weave_timing_stat                      weave_cpu_stage[5];   //!< ms, by WEAVE_CPU_*
 	uint32_t                               weave_cpu_n;          //!< accepted submits
 	uint32_t                               weave_cpu_refused;    //!< refused after render_mutex
+	uint32_t weave_cpu_stale;                                    //!< v24 inputs not ready: previous output reused
 	uint32_t                               weave_cpu_path_n[4];  //!< accepted submits by WEAVE_PATH_*
 	uint32_t                               weave_cpu_route_n[3]; //!< accepted submits by WEAVE_OV_*
 	uint32_t                               weave_cpu_ov_unchanged; //!< overlay declared unchanged (v14)
@@ -8040,6 +8058,18 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	res->weave_input_km.reset();
 	res->weave_input_srv.reset();
 	res->weave_input_tex.reset();
+	for (uint32_t i = 0; i < WEAVE_IN_RING_MAX; i++) {
+		weave_close_cached(res->weave_in_ring_handle[i], res->weave_in_ring_is_dxgi[i]);
+		res->weave_in_ring_handle[i] = nullptr;
+		res->weave_in_ring_srv[i].reset();
+		res->weave_in_ring_tex[i].reset();
+	}
+	if (res->weave_in_fence_handle != nullptr) {
+		CloseHandle(res->weave_in_fence_handle);
+		res->weave_in_fence_handle = nullptr;
+	}
+	res->weave_in_fence.reset();
+	res->weave_in_fence_value_next = 0;
 	// #1058: the frame-boundary state keys off handle VALUES, which the OS
 	// recycles — never let a reconnecting client inherit a dead client's set.
 	res->weave_saw_frame_first = false;
@@ -32441,6 +32471,15 @@ comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struc
 	}
 }
 
+void
+comp_d3d11_service_weave_set_input_fence_value(struct xrt_compositor *xc, uint64_t value)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return;
+	}
+	d3d11_service_compositor_from_xrt(xc)->render.weave_in_fence_value_next = value;
+}
+
 bool
 comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
                                                  uint32_t rect_count,
@@ -32997,14 +33036,15 @@ weave_timing_account(struct d3d11_service_system *sys,
 	const auto &cs = r->weave_cpu_stage;
 	const auto &gs = r->weave_gpu_stage;
 	U_LOG_W(
-	    "weave timing [%ls] %ux%u %.1fs: submits=%u refused=%u paths(v6zc=%u v6crop=%u batch=%u legacy=%u) "
+	    "weave timing [%ls] %ux%u %.1fs: submits=%u refused=%u stale=%u paths(v6zc=%u v6crop=%u batch=%u "
+	    "legacy=%u) "
 	    "overlay(dp=%u fallback=%u none=%u unchanged=%u) | CPU ms avg/max: submit %.3f/%.3f "
 	    "render_mutex %.3f/%.3f ctx_mutex %.3f/%.3f in_acquire %.3f/%.3f ov_acquire %.3f/%.3f | "
 	    "GPU ms avg/max n=%u disjoint=%u: clear1058 %.3f/%.3f (n=%u) input_copy %.3f/%.3f (n=%u) "
 	    "sbs_clear_blit %.3f/%.3f (n=%u) weave %.3f/%.3f fallback_blit %.3f/%.3f (n=%u) "
 	    "epilogue %.3f/%.3f total %.3f/%.3f",
 	    ad.Description, win_w, win_h, (double)window_ns / 1e9, r->weave_cpu_n, r->weave_cpu_refused,
-	    r->weave_cpu_path_n[WEAVE_PATH_V6_ZERO_COPY], r->weave_cpu_path_n[WEAVE_PATH_V6_CROP],
+	    r->weave_cpu_stale, r->weave_cpu_path_n[WEAVE_PATH_V6_ZERO_COPY], r->weave_cpu_path_n[WEAVE_PATH_V6_CROP],
 	    r->weave_cpu_path_n[WEAVE_PATH_BATCH], r->weave_cpu_path_n[WEAVE_PATH_LEGACY],
 	    r->weave_cpu_route_n[WEAVE_OV_DP], r->weave_cpu_route_n[WEAVE_OV_FALLBACK],
 	    r->weave_cpu_route_n[WEAVE_OV_NONE], r->weave_cpu_ov_unchanged, weave_timing_stat_avg(cs[WEAVE_CPU_SUBMIT]),
@@ -33028,6 +33068,7 @@ weave_timing_account(struct d3d11_service_system *sys,
 	r->weave_gpu_n_disjoint = 0;
 	r->weave_cpu_n = 0;
 	r->weave_cpu_refused = 0;
+	r->weave_cpu_stale = 0;
 	r->weave_cpu_ov_unchanged = 0;
 }
 
@@ -33594,6 +33635,8 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	c->render.weave_overlay_unchanged_next = false;
 	const float ov_filter_strength = c->render.weave_overlay_filter_strength_next;
 	c->render.weave_overlay_filter_strength_next = -1.0f;
+	const uint64_t in_fence_value = c->render.weave_in_fence_value_next;
+	c->render.weave_in_fence_value_next = 0;
 	struct d3d11_service_system *sys = c->sys;
 	if (sys == nullptr) {
 		return false;
@@ -33687,6 +33730,12 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	 * the ingest DP on every box, not only when the split is active.
 	 */
 	svc_ensure_client_weave_dp(sys, c);
+
+	// XR_DXR_weave v24: never waits for the caller's input fence (#922: no GPU
+	// Wait on the shared immediate context, no CPU wait in the caller's call).
+	if (in_fence_value != 0 && c->render.weave_in_fence == nullptr) {
+		return false;
+	}
 
 	// Serialize with the render thread — sys->context is the (non-thread-safe)
 	// immediate context shared with multi_compositor_render.
@@ -33889,6 +33938,36 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	uint8_t timing_path = WEAVE_PATH_LEGACY;
 	double ov_acquire_ms = -1.0; // < 0: no overlay this submit
 
+	// XR_DXR_weave v24, as late as the input can be checked without having
+	// touched the output: a fenced input whose value has not completed is not
+	// read. Like #922's stale-frame reuse, the previous woven output stands for
+	// this submit (the caller may present it again); a newer submit supersedes
+	// the input. The output fence is still advanced, with no read of it queued.
+	if (in_fence_value != 0 && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
+		if (c->render.weave_output_texture == nullptr || c->render.weave_output_w != win_w ||
+		    c->render.weave_output_h != win_h) {
+			return false; // nothing woven at this size to stand in
+		}
+		c->render.weave_cpu_stale++;
+		refused_counter.accepted = true;
+		c->render.weave_fence_value++;
+		sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
+		sys->context->Flush();
+		if (out_width != nullptr) {
+			*out_width = win_w;
+		}
+		if (out_height != nullptr) {
+			*out_height = win_h;
+		}
+		if (out_fence_value != nullptr) {
+			*out_fence_value = c->render.weave_fence_value;
+		}
+		if (out_eyes != nullptr && dp != nullptr) {
+			xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes);
+		}
+		return true;
+	}
+
 	if (!weave_ensure_output(c, win_w, win_h)) {
 		return false;
 	}
@@ -33898,9 +33977,73 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// caller reuses ONE shared input across frames, so open + SRV happen only
 	// when the texture changes (input re-created on resize), not per submit.
 	HRESULT hr;
-	if (c->render.weave_input_tex && c->render.weave_input_srv &&
-	    weave_import_matches(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi, in,
-	                         in_is_dxgi)) {
+	ID3D11Texture2D *in_tex = nullptr;
+	ID3D11ShaderResourceView *in_srv = nullptr;
+	IDXGIKeyedMutex *in_km = nullptr;
+	if (in_fence_value != 0) {
+		// v24: one of the caller's rotating inputs, cached by texture identity.
+		uint32_t k = 0;
+		while (k < WEAVE_IN_RING_MAX &&
+		       !(c->render.weave_in_ring_srv[k] &&
+		         weave_import_matches(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k], in,
+		                              in_is_dxgi))) {
+			k++;
+		}
+		if (k < WEAVE_IN_RING_MAX) {
+			if (in != c->render.weave_in_ring_handle[k]) {
+				weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
+			}
+		} else {
+			k = c->render.weave_in_ring_next;
+			c->render.weave_in_ring_next = (k + 1) % WEAVE_IN_RING_MAX;
+			weave_close_cached(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k]);
+			c->render.weave_in_ring_handle[k] = nullptr;
+			c->render.weave_in_ring_srv[k].reset();
+			c->render.weave_in_ring_tex[k].reset();
+
+			wil::com_ptr<ID3D11Texture2D> t;
+			hr = in_is_dxgi ? sys->device->OpenSharedResource(in, IID_PPV_ARGS(t.put()))
+			                : sys->device->OpenSharedResource1(in, IID_PPV_ARGS(t.put()));
+			if (FAILED(hr) || !t) {
+				U_LOG_E("weave v24: OpenSharedResource(%s) failed: 0x%08lx", in_is_dxgi ? "DXGI" : "NT",
+				        hr);
+				return false;
+			}
+			// Nobody would ever release its key: a fenced input has none.
+			if (t.try_query<IDXGIKeyedMutex>()) {
+				static std::atomic_flag s_km_warned = ATOMIC_FLAG_INIT;
+				if (!s_km_warned.test_and_set()) {
+					U_LOG_E(
+					    "weave v24: a fenced input has a keyed mutex - submit refused (logged "
+					    "once)");
+				}
+				return false;
+			}
+			D3D11_TEXTURE2D_DESC fdesc = {};
+			t->GetDesc(&fdesc);
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+			sd.Format = fdesc.Format;
+			sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			sd.Texture2D.MipLevels = 1;
+			hr = sys->device->CreateShaderResourceView(t.get(), &sd, c->render.weave_in_ring_srv[k].put());
+			if (FAILED(hr)) {
+				U_LOG_E("weave v24: CreateShaderResourceView failed: 0x%08lx", hr);
+				c->render.weave_in_ring_srv[k].reset();
+				return false;
+			}
+			c->render.weave_in_ring_tex[k] = t;
+			c->render.weave_in_ring_handle[k] = in;
+			c->render.weave_in_ring_is_dxgi[k] = in_is_dxgi;
+			U_LOG_W("weave v24: fenced input %u import cached (handle=%p %s, %ux%u)", k, in,
+			        in_is_dxgi ? "DXGI" : "NT", fdesc.Width, fdesc.Height);
+		}
+		in_owner.disarm(); // closed above, or owned by the ring cache
+		in = c->render.weave_in_ring_handle[k];
+		in_tex = c->render.weave_in_ring_tex[k].get();
+		in_srv = c->render.weave_in_ring_srv[k].get();
+	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&
+	           weave_import_matches(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi, in,
+	                                in_is_dxgi)) {
 		if (in != c->render.weave_input_handle_cached) {
 			weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
 		}
@@ -33948,9 +34091,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		U_LOG_W("#625 weave: input import cached (handle=%p %s, %ux%u)", in, in_is_dxgi ? "DXGI" : "NT",
 		        cdesc.Width, cdesc.Height);
 	}
-	ID3D11Texture2D *in_tex = c->render.weave_input_tex.get();
-	ID3D11ShaderResourceView *in_srv = c->render.weave_input_srv.get();
-	IDXGIKeyedMutex *in_km = c->render.weave_input_km.get();
+	if (in_fence_value == 0) {
+		in_tex = c->render.weave_input_tex.get();
+		in_srv = c->render.weave_input_srv.get();
+		in_km = c->render.weave_input_km.get();
+	}
 
 	D3D11_TEXTURE2D_DESC idesc = {};
 	in_tex->GetDesc(&idesc);
@@ -34927,6 +35072,40 @@ comp_d3d11_service_weave_export_fence(struct xrt_compositor *xc, xrt_graphics_sy
 		return false;
 	}
 	*out_handle = (xrt_graphics_sync_handle_t)c->render.weave_fence_handle;
+	return true;
+}
+
+extern "C" bool
+comp_d3d11_service_weave_export_input_fence(struct xrt_compositor *xc, xrt_graphics_sync_handle_t *out_handle)
+{
+	if (out_handle == nullptr) {
+		return false;
+	}
+	*out_handle = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	if (c->render.weave_in_fence == nullptr) {
+		HRESULT hr = c->sys->device->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
+		                                         IID_PPV_ARGS(c->render.weave_in_fence.put()));
+		if (SUCCEEDED(hr)) {
+			hr = c->render.weave_in_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+			                                                  &c->render.weave_in_fence_handle);
+		}
+		if (FAILED(hr)) {
+			U_LOG_E("weave v24: input fence create failed: 0x%08lx", hr);
+			if (c->render.weave_in_fence_handle != nullptr) {
+				CloseHandle(c->render.weave_in_fence_handle);
+				c->render.weave_in_fence_handle = nullptr;
+			}
+			c->render.weave_in_fence.reset();
+			return false;
+		}
+		U_LOG_W("weave v24: '%s' asked for the input fence: fenced input ring, no keyed mutex",
+		        c->slot_app_name);
+	}
+	*out_handle = (xrt_graphics_sync_handle_t)c->render.weave_in_fence_handle;
 	return true;
 }
 

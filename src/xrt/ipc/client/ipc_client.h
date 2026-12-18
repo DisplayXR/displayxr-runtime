@@ -380,6 +380,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -406,6 +407,12 @@ xrt_result_t
 comp_ipc_client_compositor_weave_get_fence(struct xrt_compositor *xc,
                                            bool *out_have_fence,
                                            xrt_graphics_sync_handle_t *out_handle);
+
+//! XR_DXR_weave v24: the session's caller-signalled input fence (a NEW handle).
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle);
 
 /*!
  * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): stage the weave-rect cursor

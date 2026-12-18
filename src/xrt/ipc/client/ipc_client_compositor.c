@@ -981,6 +981,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -1030,6 +1031,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 	weave_pack_submit_args(&args, rect_x, rect_y, rect_w, rect_h, rect_count, rects, have_overlay,
 	                       overlay_rect_count, overlay_rects, weave_frame_first, layout, flat_rect_count,
 	                       flat_rects, mono_in_2d, overlay_unchanged, overlay_filter_strength);
+	args.input_fence_value = input_fence_value;
 
 	xrt_graphics_buffer_handle_t handles[2] = {in_handle, overlay_handle};
 	uint32_t handle_count = have_overlay ? 2u : 1u;
@@ -1155,6 +1157,24 @@ comp_ipc_client_compositor_weave_get_output(struct xrt_compositor *xc,
 	*out_height = h;
 	*out_handle = handle;
 	return XRT_SUCCESS;
+}
+
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle)
+{
+	if (xc == NULL || out_have_fence == NULL || out_handle == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	*out_have_fence = false;
+	*out_handle = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+
+	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_call_weave_get_input_fence(icc->ipc_c, out_have_fence, out_handle, 1);
 }
 
 xrt_result_t
