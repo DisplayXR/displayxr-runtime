@@ -899,3 +899,363 @@ mode. Both are how a screen renders the app's mode; neither is a mode change.
    and is it per user or per machine?
 5. **Rotation** (decision 2): does every DP flatten a non-`CAN_ROTATE` mode on a rotated screen, or
    do some weave in the rotated orientation correctly? Stage 1b's rotated-screen runs answer it.
+
+## Amendment 11 (2026-12-17): the weave and present adapter follows the window's screen
+
+**Status: proposed (design only; nothing here is implemented).** Replaces Amendment 9's phases B and C
+for the adapter half and corrects its rule 2. Amendment 9's rules 1, 3, 4 and 5 and its phase A stand.
+Issues: #2245, #2409, #2218 (items 17/18), #918, #1000, #2317 (ADR-059).
+
+### What was measured
+
+A hybrid laptop with a second 3D display on the discrete GPU. The laptop's 3D panel is scanned out by
+the integrated adapter; the second 3D display by the discrete adapter, which is also the render
+adapter. In-process apps, window 2400 x 1350, started on the laptop panel and moved wholly onto the
+second display about 13 s later. Presented frames per second and present mode from PresentMon:
+
+| app | on the laptop panel | on the second display, default | on the second display, `DXR_WEAVE_ON_SCANOUT=0` |
+|---|---|---|---|
+| D3D11 cube (opaque) | 57.9, Independent Flip | 16.0, Composed: Flip, present watchdog at 559 ms | 59.5, Independent Flip |
+| Vulkan cube (opaque) | not measured | not measured | 59.2 |
+| D3D12 cube (opaque) | not measured | not measured | 53.5 to 58.8 |
+| Vulkan model viewer (transparent window) | 59.0, Composed: Flip | 7.6, Composed: Flip | 3.4 (6.5 with the plug-in's background capture off) |
+
+With the window on the second display the log still says the output device is the integrated adapter:
+the scanout adapter was resolved once, from the session panel, not from the screen the window is on.
+
+### Where the code decides today (origin/main `8527fa260`)
+
+Amendment 9's line numbers have drifted and its hub path (`vk_native/hub_d3d11/`) is now
+`compositor/hub_d3d11/`. The current anchors:
+
+- **The one input.** Every in-process compositor is created with the session panel's origin,
+  `sys->xsysc->info.display_screen_left/top`
+  (`state_trackers/oxr/oxr_session_gfx_d3d11_native.c:146`, `..._d3d12_native.c:118`,
+  `..._vk_native.c:405`, `..._gl_native.c:104`). Nothing about the window's screen is passed.
+- **Stage A resolves the scanout adapter from that rect, once.**
+  `getScanoutAdapter(panel rect)` (`auxiliary/d3d/d3d_scanout_helpers.cpp:152`) is called by the hub
+  (`hub_d3d11/comp_hub_d3d11.cpp:2090`, in `comp_hub_d3d11_stage_a`, `:2029`), by the D3D11 tier's own
+  split (`d3d11/comp_d3d11_compositor.cpp:7605`), by the D3D12 tier (`d3d12/comp_d3d12_compositor.cpp:3263`,
+  in `d3d12_split_stage_a`, `:3202`) and by the service (`d3d11_service/comp_d3d11_service.cpp:2954`, in
+  `service_split_stage_a`, `:2904`). The verdict is `comp_split_gate_evaluate`
+  (`xbridge/comp_split_gate.h:347`); its `scanout_luid` input is the only thing this amendment changes.
+- **Which route each tier takes on a hybrid box.** D3D11: the hub by default
+  (`d3d11_hub_stage_a`, `comp_d3d11_compositor.cpp:5177`), except a hosted window, a transparent session
+  or a PQ atlas, which the hub refuses by name (`:5225-5233`) and which then take the tier's own split
+  (`:7556`). D3D12: the hub through the hybrid reroute (`:3348-3366`), else the tier's own split.
+  Vulkan: always the hub (`vk_native/comp_vk_native_compositor.c:16467`), transparent sessions included.
+  OpenGL: its own legs; the hub only with `DXR_HUB=1` (`gl/comp_gl_compositor.cpp:1408`).
+- **A live move to the render adapter already exists, one way.** `comp_hub_d3d11_retire`
+  (`comp_hub_d3d11.cpp:2543`) and the tier halves that rebuild the single-device legs:
+  `d3d11_hub_retire` (`comp_d3d11_compositor.cpp:5388`, run from `layer_commit` at `:5973-5977`),
+  `vk_split_retire_locked` (`comp_vk_native_compositor.c:15877`), `d3d12_split_retire`
+  (`comp_d3d12_compositor.cpp:2320`), `gl_hub_retire` (`comp_gl_compositor.cpp:6214`). Two gaps: the
+  D3D12 **reroute** has no mid-session retire (only `d3d12_reroute_abandon` during Stage A, `:2585`, and
+  the destroy at `:8831`), and the D3D11 tier's **own** split has none either. No tier can engage or
+  move a split after create.
+- **The frame period** is read once per compositor from the window's monitor at create
+  (`comp_d3d11_compositor.cpp:8009`, `comp_d3d12_compositor.cpp:9362`,
+  `comp_vk_native_compositor.c:16566`, `comp_gl_compositor.cpp:6140`).
+- **The service** latches one output device per process (`svc_out_device`,
+  `comp_d3d11_service.cpp:2678`); its segment managers are made on it (`:16008`, `:32807`); the
+  workspace's per-screen presenters make their chain and their DP on the **render** device
+  (`svc_ws_presenter_create`, `:20894`, chain at about `:20944`), whatever adapter scans the screen out.
+  #2409's premise is partly out of date: Stage A now reads the origin the plug-in reported
+  (`sys->create_panel_left`, `:2925-2935`), so the create-time origin is no longer always (0,0). The
+  latch and the per-screen problem remain.
+
+### Correction to Amendment 9, rule 2
+
+Rule 2 says a segment DP is created on its own screen's scanout adapter and a straddling window "pays
+a crossing only for the segment whose screen is on the other adapter". For a window with one swap
+chain that cannot be built: a swap chain belongs to one device, and every segment DP weaves into that
+one back buffer. A segment DP on another adapter would weave into a texture there and copy it back to
+the presenting device, which adds a crossing. Amendment 1's rule ("a segment DP lives on the device
+that presents") is the right one for a single presenter. So:
+
+- **One presenter per window, one output adapter per presenter.** The adapter is chosen for the whole
+  window. All of that window's segment DPs are on it.
+- **Per-screen adapters need per-screen presenters.** That exists only in the workspace
+  (`svc_ws_presenter`). For an app window it would mean one child surface per screen, each with its own
+  chain; see *Straddling windows*.
+
+### Rule
+
+1. **A window's output adapter is the adapter that scans out the screen holding most of the window.**
+   "Most" is `comp_segments_majority`'s rule (`util/comp_segments.c:697`: largest area, an exact tie
+   to the primary), with the hand-off hysteresis of Amendment 2 (`comp_segments_owner_update`,
+   `comp_segments.c:810`: a clear margin held for 0.5 s).
+2. **The gate is unchanged; its scanout input changes.** `comp_split_gate_evaluate` gets the majority
+   screen's adapter LUID where it gets the session panel's today. Render adapter equal to that LUID
+   means what it means on a single-GPU machine today (the ADR-039 same-adapter engage, or no split
+   where a tier declines it). Different means the split, to that adapter.
+3. **The decision is re-evaluated**, never from a per-frame OS query, when:
+   the majority screen changes (after the hysteresis); the screen list is re-pushed (hot-plug, a mode
+   or topology change: Amendment 8's `set_screens`, for example `comp_d3d11_compositor_set_screens`,
+   `comp_d3d11_compositor.cpp:12032`, and `comp_hub_d3d11_set_screens`, `comp_hub_d3d11.cpp:1697`); the
+   window first gets a usable rect after being created minimized or hidden.
+4. **A window on the session panel's screen is unchanged byte for byte.** When the window's majority
+   screen is the screen the session panel rect resolves to, Stage A runs exactly today's call with
+   today's rect, and no new line is logged.
+5. **A machine with one scanout adapter is unchanged byte for byte.** When every active display path
+   reports the same adapter LUID, the tracker is off: no query per frame, no new line. It is re-armed
+   only by a screen-list re-push that shows a second adapter (a dock).
+6. **Unknown means today.** A screen whose adapter cannot be resolved, a window with no rect, a
+   minimized window: the current placement stays.
+
+### The decision function
+
+Pure, in `compositor/xbridge/comp_split_gate.{h,c}` next to the gate, unit-tested in
+`tests/tests_comp_split_gate.cpp`:
+
+```
+struct comp_placement_inputs {
+    uint64_t render_luid;        // the app device's adapter
+    uint64_t panel_screen_id;    // the session panel's screen
+    uint64_t majority_screen_id; // after hysteresis; 0 = unknown
+    uint64_t majority_luid;      // that screen's scanout adapter; 0 = unknown
+    uint64_t current_out_luid;   // the adapter the output side is on now; render_luid when not split
+    bool     adapters_distinct;  // more than one scanout adapter on the desktop
+    enum comp_placement_override override; // from DXR_WEAVE_ON_SCANOUT / DXR_WEAVE_ADAPTER
+    uint64_t now_ns, last_change_ns;
+};
+enum comp_placement_verdict { KEEP, MOVE_TO_RENDER, MOVE_TO_ADAPTER };
+struct comp_placement_result { enum comp_placement_verdict verdict; uint64_t target_luid; const char *reason; };
+```
+
+- `!adapters_distinct`, or an unknown majority screen or LUID: `KEEP`.
+- `override` off (`DXR_WEAVE_ON_SCANOUT=0`): `KEEP`. The split is never engaged, as today.
+- `majority_luid == current_out_luid`: `KEEP`.
+- Less than 2 s since the last change: `KEEP` (bounds the cost of a window dragged back and forth; the
+  decision is taken on the next evaluation after the interval).
+- `majority_luid == render_luid`: `MOVE_TO_RENDER`.
+- Otherwise: `MOVE_TO_ADAPTER(majority_luid)`.
+
+The screen's LUID comes from the existing `d3d_scanout_adapter_luid(left, top, w, h, &luid)`
+(`d3d_scanout_helpers.cpp:227`) called with the screen's desktop rect from the screen list
+(`xrt_screen::desktop_*`, `xrt/xrt_screen.h`), cached per screen id and dropped on a screen-list
+re-push. It is the same call and the same coordinate space Stage A uses for the panel, so the DPI
+rules of `docs/reference/dpi-awareness.md` are already met. The majority screen comes from the
+segment manager's owner (every in-process tier and the hub run one: `comp_d3d11_segments.cpp:1310`,
+`comp_vk_native_segments.c:1434`, `comp_gl_segments.cpp:1044`); a session without a screen list uses
+`MonitorFromWindow(MONITOR_DEFAULTTONEAREST)` with its own 0.5 s dwell.
+
+At create the same function runs once with `current_out_luid = 0`, so an app that opens its window on
+the second display is placed correctly from the first frame.
+
+### A live re-decision
+
+Where it runs: on the app thread, inside `layer_commit`, under the compositor mutex, before anything
+of the frame reads the output side. That is where the existing retire runs
+(`comp_d3d11_compositor.cpp:5973-5977`; `vk_split_retire_locked` requires the same). Never from the
+window tracker thread or a window procedure: a wedged weave can hold the compositor mutex for good
+(#1394). The tracker only sets a pending flag.
+
+Steps, in this order (the order is the existing retire's, and each constraint is already written
+there):
+
+1. **Skip if the present is wedged** (`comp_d3d11_target_is_present_wedged`, `comp_hub_d3d11.cpp:2520`):
+   nothing on that device can be released.
+2. **Order the producer after the consumer's last read.** D3D11: `comp_hub_d3d11_pre_render` and a
+   flush (`comp_d3d11_compositor.cpp:5403-5404`). Vulkan: retire the deferred compose and unbind the
+   consumer fence (`comp_vk_native_compositor.c:15884-15901`). D3D12: the deposit's release wait.
+3. **Stop the repaint loop's use of the output side** (`c->repaint.armed = false` on D3D11) and take
+   the DP swap mutex around the pointer change, as the retires do.
+4. **Tear down the output side**: bridge quiesce, segment DPs, the weaver, then its device, then the
+   swap chain. The weaver goes before its device and before the chain because the vendor bind key is
+   (window, device) and one weaver per window is a hard rule (`comp_vk_native_compositor.c:15862-15868`).
+5. **Build the new output side.** `MOVE_TO_ADAPTER`: Stage A again with the target adapter (device,
+   the ADR-037 3a DP negotiation `split_make_dp`, swap chain, `comp_hub_d3d11.cpp:2180-2215`), then the
+   tier's wiring (`comp_hub_d3d11_wire_bridge`, `:2392`). `MOVE_TO_RENDER`: the same with the render
+   adapter where the tier engages on one adapter (the hub's DIRECT ingress), else the single-device
+   legs the retire builds. A swap chain on a window whose old chain the driver is still releasing can
+   be refused for a frame; `d3d11_hub_ensure_native_target` (`comp_d3d11_compositor.cpp:5358`) already
+   retries per frame and that retry is kept for both directions.
+6. **Replay the DP state**: display mode, frame timing with the new screen's period, eye-tracking mode,
+   window visibility, the zone wish and mask, the backdrop and transparency flag, the HUD, the share
+   tracking latch, the screen list (the D3D12 reroute already replays it after Stage A).
+7. **Seed the new segment manager's owner** with the current majority screen so the window is not
+   woven by the session DP for another 0.5 s dwell. This needs a small addition next to
+   `comp_segments_owner_init` (`comp_segments.c:790`).
+8. **Re-read the frame period** from the new majority screen (see *Frame period*).
+9. **Log one WARN** (see *Logging*).
+
+What survives: the app's swap chains and their images, the renderer atlas and the deposit ring (all
+on the app device; only their opens on the output device are remade), the session, the view size
+(Amendment 10 runs on its own edge), the window. What the user can see: one or two repeated frames.
+
+Failures: if the plug-in declines a weaver on the target adapter, or any step of 5 fails, the session
+falls to the single-device legs on the render adapter, exactly as a failed Stage A does today, and
+that adapter is remembered as refused for the session so the decision does not repeat every 2 s.
+
+### Per API and mode
+
+| route | today | change | has the teardown half | has the engage half |
+|---|---|---|---|---|
+| D3D11 in-process, hub (opaque app window) | hub on the panel's adapter | re-place the hub | yes (`d3d11_hub_retire`) | create only; needs a re-run of `d3d11_hub_stage_a` |
+| D3D11 in-process, own split (hosted, transparent, PQ, `DXR_HUB=0`) | own split on the panel's adapter | create-time input; live move later | no | create only |
+| D3D12 in-process, hub reroute | hub on the panel's adapter | re-place the hub | **no** (to write: reroute retire to the single-device legs) | create only |
+| D3D12 in-process, own split | own split | create-time input; live to render | yes (`d3d12_split_retire`) | create only |
+| Vulkan in-process, hub (opaque and transparent) | hub on the panel's adapter | re-place the hub | yes (`vk_split_retire_locked`) | create only (A1 before the DP, A2 after the deposit) |
+| OpenGL in-process, own legs | the driver picks the adapter; the runtime cannot | none; the placement line reports it | n/a | n/a |
+| OpenGL in-process, hub (`DXR_HUB=1`) | hub on the panel's adapter | as D3D11 hub | yes (`gl_hub_retire`) | create only |
+| Texture class (the app presents) | weave on the caller's adapter (#2370) | none: the runtime does not present | n/a | n/a |
+| Service, one client, app window presenter | process-latched output device | output device per presenter | no | no |
+| Service under a workspace controller | per-screen presenter, chain and DP on the render device | chain and DP on the screen's adapter | no | no |
+
+Hosted windows are created on the session panel, so rule 4 keeps them unchanged until the user moves
+one.
+
+### Straddling windows
+
+Policy: the majority screen's adapter presents the whole window (rules 1 and 3). The part on the
+other adapter's screen is copied across by the desktop compositor. A straddling window is composed by
+the desktop compositor whatever the runtime does, so the copy is not a new cost; whether it is as slow
+as the measured whole-window case is not known and is in the test plan.
+
+The full solution is one presenter per screen for an app window: a child surface per covered screen,
+each with a chain and a segment DP on that screen's adapter, the app frame shared to each adapter
+through one egress per adapter in use (Amendment 9 phase B's per-adapter output side). It is not
+planned until a measurement shows the majority policy is not enough, because it doubles the bridge
+memory, needs the zone mask, backdrop, Local2D and flat-2D sources on every adapter, and changes
+Amendment 2's hand-off from "swap one DP" to "two presenters, always".
+
+### Transparent windows
+
+Facts from the code:
+
+- A transparent session presents through a composition swap chain bound to the window by a
+  composition visual (`d3d11/comp_d3d11_target.cpp:750`, used by the hub too; the Vulkan tier's own
+  bridge in `vk_native/comp_vk_native_target.cpp`). Such a chain is always "Composed: Flip"
+  (`comp_vk_native_target.cpp:161-163`); it never flips independently on any screen.
+- With the split killed, the Vulkan tier's own bridge matches its D3D11 device to the Vulkan device's
+  adapter (`comp_vk_native_target.cpp:2031-2069`) and falls back to a CPU read-back route when the
+  import is unavailable (#2708, `:1642-1669`).
+- `DXR_PRESENT_OPAQUE=1` (#833, `comp_d3d11_target.cpp:693-706`, `comp_vk_native_target.cpp:156-164`)
+  presents an opaque flip chain while the DP keeps composing the captured desktop under the content.
+
+What the measurement shows: the transparent window is slow on the second display with the output
+side on either adapter, and fast on the laptop panel with the same composed present. So adapter
+placement alone does not fix it, and this amendment does not claim to. Not yet separated:
+
+1. the desktop compositor blending a per-pixel-alpha visual for an output on the other adapter (the
+   desktop compositor's process was seen using most of the integrated adapter's 3D engine);
+2. the plug-in's capture of the desktop behind the window arriving on a different adapter from the
+   weaver (plug-in side, in the vendor plug-in's repository; turning it off moved 3.4 to 6.5);
+3. the Vulkan bridge having taken the CPU read-back route in the kill-switch run (the session log
+   says which route; not checked).
+
+What the runtime can do, in order: place the output side on the window's screen's adapter (this
+amendment; removes one of the two crossings); then, if the test plan confirms it, make the opaque
+present the default for a transparent window whose DP composes the background itself, on a screen
+where the composed present measures slow. The capture adapter is the plug-in's to fix; the runtime
+side is to hand the plug-in the output device's adapter LUID, which it already has from the device it
+is given.
+
+### Hot-plug and a 3D display that is the only one, on the discrete adapter
+
+- **Display added or removed while an app runs.** The screen-list re-push (Amendment 8) drops the
+  per-screen LUID cache, re-arms or disarms the tracker (rule 5), and sets the pending flag. If the
+  window's screen is gone the OS moves the window; the next owner change re-decides. If the removed
+  display was the only one on the output adapter, the output device stays valid (the adapter is still
+  there) and the next decision moves off it. A removed adapter (a dock) shows as device loss on the
+  output device and takes the existing loss path.
+- **Only one 3D display, on the discrete adapter.** The session panel rect is on that adapter, Stage A
+  already resolves it, the gate says same adapter, and nothing changes. A window dragged from it to
+  the laptop's plain screen now moves to the integrated adapter (split) after the dwell, and back.
+- **Service.** The process-latched verdict (`sys->split_available`, `comp_d3d11_service.cpp:3078`)
+  becomes per presenter in the service phase; until then a re-probe that moves the panel to another
+  adapter logs one WARN that the output device is latched (#2409's interim ask).
+
+### Frame period
+
+Once the output adapter is the majority screen's, Amendment 9 rule 4's gate passes for that screen by
+construction, so rule 1 applies in process: at each re-decision (and only then, plus the screen-list
+re-push) the compositor re-reads the majority screen's current rate with `comp_display_refresh_hz_win`
+and hands it to the target (`comp_d3d11_target_set_display_period`), the DP's `set_frame_timing` and
+the frame predictor. On the session panel's screen the value read at create is kept, not re-read
+(rule 3 of Amendment 9). A window that keeps a cross-adapter placement (override, refused adapter,
+OpenGL) keeps the panel's period, which is rule 4 as written. Segment DPs get their own screen's
+period as in phase A.
+
+### Logging
+
+One WARN per placement change, from the shared formatter in `auxiliary/d3d/d3d_weave_placement.cpp`
+so every tier prints the same string, and so the last `weave placement:` line in a log stays the
+truth:
+
+`weave placement: CHANGED: window screen 0x<id> is scanned out by '<adapter>' <luid>; weave/present
+move from '<old>' to '<new>' (split=<0|1> reason=<token>; took <ms> ms)`
+
+New tokens: `window_screen_adapter` (moved because the screen's adapter differs),
+`window_screen_is_render` (moved to the render adapter), `placement_pinned` (an override kept it),
+`placement_refused` (the plug-in or Stage A refused the target; the legs it fell to are named). The
+create-time line is unchanged when rule 4 or 5 applies. No per-frame line.
+
+### Kill switches
+
+- `DXR_WEAVE_ON_SCANOUT=0` keeps its meaning: no split, ever, weave and present on the render
+  adapter. Any other value keeps today's default-on meaning.
+- New, `DXR_WEAVE_FOLLOW_SCREEN=0`: the placement is decided once at create from the session panel,
+  exactly as before this amendment. This is the A/B control and the field escape hatch. Registered in
+  `auxiliary/util/u_setting.c` and `targets/cli/cli_lever_catalog.h` beside `DXR_WEAVE_ON_SCANOUT`.
+- `DXR_HUB`, `DXR_SPLIT_SAME_ADAPTER`, `DXR_SPLIT_D3D12_HYBRID_REROUTE`, `DXR_HUB_INGRESS` are read as
+  today; they select the route on whichever adapter the rule picked.
+
+### Phases
+
+1. **Create-time input plus the move to the render adapter (in-process D3D11 hub, Vulkan hub, D3D12
+   own split).** The decision function and its tests; the per-screen LUID cache; Stage A takes the
+   window's screen when it is not the panel's; on `MOVE_TO_RENDER` the tier runs its **existing**
+   retire, with the new placement line and the period re-read. This lands the measured D3D11 and Vulkan
+   cases in the configuration that measured 59 fps by hand. Known limit, logged: a window moved back to
+   the laptop panel stays on the render adapter (the pre-#918 state) until phase 2.
+   *Risk: low to medium.* The teardown and rebuild are shipped code; new are the trigger and the
+   create-time input. Rules 4 and 5 keep every existing configuration out of the new path.
+2. **The engage half (same three routes) and the D3D12 reroute's teardown.** `MOVE_TO_ADAPTER` and a
+   `MOVE_TO_RENDER` that lands on the hub's same-adapter DIRECT ingress; owner seeding; the 2 s
+   interval; the refused-adapter latch. *Risk: medium to high.* Re-running Stage A mid-session is new
+   in every tier; Vulkan's A1/A2 split and the one-weaver-per-window rule are the hard part.
+3. **The remaining in-process routes.** The D3D11 tier's own split (hosted, transparent, PQ), the
+   OpenGL hub. *Risk: medium.* The D3D11 own split has no retire today.
+4. **Transparent windows.** Measurements first (below), then the opaque-present default if they
+   support it; the capture adapter with the plug-in. *Risk: medium; visual.*
+5. **Service.** Output device per presenter for the one-client pipeline; workspace presenters on
+   their screen's adapter; `split_available` per adapter; #2409's latch WARN first. This is Amendment 9
+   phase B, scoped to presenters. *Risk: high.* Every `svc_out_device(sys)` site has to name its
+   presenter's device.
+6. **Per-screen presenters for a straddling app window.** Only if measured necessary. *Risk: high.*
+
+### Test plan (a hybrid laptop with a second 3D display on the discrete GPU)
+
+For each case: PresentMon presented fps and present mode over 8 s after a 15 s settle, the last
+`weave placement:` and `hub placement:` lines, and the present watchdog count. Apps: the D3D11, D3D12,
+Vulkan and OpenGL cubes and a transparent Vulkan app. Each with the default settings, with
+`DXR_WEAVE_FOLLOW_SCREEN=0` (must equal today's numbers) and with `DXR_WEAVE_ON_SCANOUT=0`.
+
+1. Window started on the laptop panel and left there: identical log and numbers to today (rule 4).
+2. Started on the laptop panel, moved wholly to the second display: about 59 fps, Independent Flip,
+   one CHANGED line, no watchdog line.
+3. Started on the second display: correct from the first frame, no CHANGED line.
+4. Moved back to the laptop panel: phase 1 stays on the render adapter (record the fps; it is the
+   pre-#918 number); phase 2 returns to today's laptop numbers.
+5. Straddling 70/30 and 30/70, held; then dragged across the seam faster than 0.5 s: no change; then
+   back and forth every 3 s for a minute: bounded changes, no leak in the bridge counters.
+6. Transparent app on the second display: default, `DXR_PRESENT_OPAQUE=1`, plug-in capture off, and
+   the log's bridge route, to separate the three causes above.
+7. Unplug the second display with the window on it; plug it back; change its refresh rate.
+8. Forced IPC (`XRT_FORCE_MODE=ipc`) and under a workspace controller: unchanged until phase 5, then
+   cases 1 to 5 again.
+9. A single-GPU desktop and the laptop with no second display: byte-identical logs (rule 5).
+10. Late in each run: resize, 2D/3D switch, a zones app and a Local2D app, to check the DP state replay.
+
+### Open questions
+
+1. On the second display, is the hub's same-adapter DIRECT route as fast as the single-device legs
+   that were measured (59 fps)? Phase 1 lands on the measured one; phase 2 would prefer the hub.
+2. What does a window presented from the discrete adapter get on the laptop panel today (phase 1's
+   round-trip limit)? It decides how urgent phase 2 is.
+3. Is a 70/30 straddle as slow as the whole-window crossing?
+4. Which of the three transparent causes dominates, and is the opaque present acceptable there?
+5. Is 2 s the right minimum interval, and should an adapter change wait longer than the 0.5 s hand-off?
+6. May composition visuals in one window carry chains from two adapters (phase 6)?
