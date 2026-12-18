@@ -164,6 +164,13 @@ DEBUG_GET_ONCE_LOG_OPTION(app_frame_lag_level, "XRT_APP_FRAME_LAG_LOG_AS_LEVEL",
 // before the service starts.
 DEBUG_GET_ONCE_BOOL_OPTION(multi_mode_wish_keep, "DXR_MULTI_MODE_WISH_KEEP", true)
 
+// A client's rendering-mode request is answered by the service: the hardware
+// follows the mode and the client hears XRT_SESSION_EVENT_RENDERING_MODE_CHANGE
+// (multi_compositor_client_request_rendering_mode). Kill switch, default on. 0
+// restores the old rule: the mode is recorded and the client is told nothing.
+// On Android: setprop debug.xrt.DXR_MULTI_MODE_REQUEST_EVENT 0
+DEBUG_GET_ONCE_BOOL_OPTION(multi_mode_request_event, "DXR_MULTI_MODE_REQUEST_EVENT", true)
+
 // Global bridge-relay flag: true when a headless+display_info session is
 // connected. Read by d3d11_service compositor to switch legacy sessions
 // to mode-native tile layout instead of compromise rescaling.
@@ -2816,6 +2823,43 @@ multi_compositor_set_rendering_mode(struct multi_compositor *mc,
 	mc->mode_tile_columns = tile_columns > 0 ? tile_columns : 1;
 	mc->mode_tile_rows = tile_rows > 0 ? tile_rows : 1;
 	mc->active_mode_valid = true;
+}
+
+void
+multi_compositor_client_request_rendering_mode(
+    struct multi_compositor *mc, uint32_t mode_index, uint32_t tile_columns, uint32_t tile_rows, bool hardware_3d)
+{
+	if (mc == NULL) {
+		return;
+	}
+
+	// The first request of a client is the seed xrBeginSession sends: there is
+	// no earlier mode to report a change from, and the client sent its own
+	// hardware request with it.
+	const bool had_mode = mc->active_mode_valid;
+	const uint32_t prev_index = mc->active_mode_index;
+
+	multi_compositor_set_rendering_mode(mc, mode_index, tile_columns, tile_rows);
+
+	if (!had_mode || prev_index == mode_index || !debug_get_bool_option_multi_mode_request_event()) {
+		return;
+	}
+
+	// The hardware follows the mode, as on the Windows service: the client
+	// takes its hardware state from the mode named in the event, so the two
+	// must not be left to disagree. The request is the client's standing wish
+	// either way (it is recorded even while the render path is down).
+	(void)multi_compositor_request_display_mode(mc, hardware_3d);
+
+	union xrt_session_event xse = XRT_STRUCT_INIT;
+	xse.rendering_mode_change.type = XRT_SESSION_EVENT_RENDERING_MODE_CHANGE;
+	xse.rendering_mode_change.previous_mode_index = prev_index;
+	xse.rendering_mode_change.current_mode_index = mode_index;
+	const xrt_result_t xret = multi_compositor_push_event(mc, &xse);
+
+	// A person's 2D/3D switch: one line per change.
+	U_LOG_W("client rendering mode %u -> %u (hardware %s): mode-changed event %s", prev_index, mode_index,
+	        hardware_3d ? "3D" : "2D", xret == XRT_SUCCESS ? "sent" : "NOT sent (push failed)");
 }
 
 //! @copydoc xrt_compositor::request_display_mode
