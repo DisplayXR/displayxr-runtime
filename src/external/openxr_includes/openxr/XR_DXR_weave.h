@@ -1309,8 +1309,9 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
  *    (XrWeaveSubmitOverlaysDXR) without a keyed mutex is covered by the same
  *    fence value; an overlay with one is still acquired as before.
  *  - ACQUIRE. After queueing its writes the caller queues
- *    Signal(inputFence, @c inputFenceValue), values strictly increasing and
- *    never 0, and flushes it. xrWeaveSubmitDXR never waits for it, on the CPU
+ *    Signal(inputFence, @c inputFenceValue), values strictly increasing per
+ *    submit (each chunk of a split frame its own value) and never 0, and
+ *    flushes it. xrWeaveSubmitDXR never waits for it, on the CPU
  *    or on the runtime's GPU queue: when the runtime is about to read the input
  *    it checks the fence once. Reached: this input is woven. Not reached: the
  *    input is not read, and the submit succeeds with the PREVIOUS woven output

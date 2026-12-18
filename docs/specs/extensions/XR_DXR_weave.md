@@ -655,8 +655,8 @@ previous one is woven, and neither side waits for the other.
 2. Create 2 or 3 input textures without a keyed mutex (`D3D11_RESOURCE_MISC_SHARED` or
    `SHARED_NTHANDLE`). The runtime keeps up to `XR_WEAVE_INPUT_RING_MAX_DXR` of them imported;
    a further texture evicts the oldest import (a re-open, not an error).
-3. Per frame: write the input, queue `Signal(inputFence, v)` with `v` strictly increasing and
-   never 0, flush, and submit with `XrWeaveSubmitInputFenceDXR{inputFenceValue = v}` chained.
+3. Per submit (each chunk of a split frame its own value): write the input, queue
+   `Signal(inputFence, v)` with `v` strictly increasing and never 0, flush, and submit with `XrWeaveSubmitInputFenceDXR{inputFenceValue = v}` chained.
    A submit whose `v` is not above the session's last one is refused.
    An overlay without a keyed mutex is covered by the same value; an overlay with one is still
    acquired as before.
