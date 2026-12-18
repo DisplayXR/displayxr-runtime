@@ -4355,3 +4355,111 @@ TEST_CASE("core: a retryable FAILED depth row speaks for a composed VIEWS_MONO, 
 	conv_fake_fini(&old_p);
 	conv_fake_fini(&open_p);
 }
+
+TEST_CASE("core: an app's warm retries a retryable FAILED row now and only once", "[conv_lanes]")
+{
+	// The DisplayXR Browser with no model downloaded and the model host
+	// blocked: the task reads FAILED(NETWORK), retryable. Once the network is
+	// back the user presses Convert again and the browser calls
+	// xrRequestLiftTaskWarmDXR. The app's warm used to warm only a selectable
+	// row, so it did nothing and the task stayed FAILED until the backoff
+	// timer (15 s to 10 min). Spec §4.3: `retryable` says a later warm may
+	// succeed.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-open");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->retryable = 1;
+	c->warm_ms = 300;
+	c->warm_recovers = true; // the network is back
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		REQUIRE(row_state(core, 0, 1) == XRT_CONV_STATE_FAILED);
+		REQUIRE(row_rd(core, 0, 1).retryable);
+		REQUIRE(f.warms == 0u);
+
+		// (1) The app's warm retries it now, not at the timer.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		CHECK(row_state(core, 0, 1) != XRT_CONV_STATE_FAILED);
+
+		// (3) Pressed again while the retry runs: no second warm.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		sleep_ms(100);
+		CHECK(f.warms == 1u);
+
+		// READY: another app warm is a no-op.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		sleep_ms(50);
+		CHECK(f.warms == 1u);
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.backoff_ns == 0u);
+		CHECK(rd.retry_due_ns == 0u);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a composed task's app warm retries the retryable FAILED depth row", "[conv_lanes][composed]")
+{
+	// The open converter's shape: depth only, VIEWS_MONO composed from it.
+	conv_fake_provider f;
+	conv_fake_init(&f, "depth-open");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->retryable = 1;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	c->warm_ms = 20;
+	c->warm_recovers = true;
+	{
+		Core core(true);
+		REQUIRE(core.add(f, 100) == 0);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_VIEWS_MONO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK(f.warms == 1u);
+		CHECK(views_state(core) == XRT_CONV_STATE_READY);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: an app's warm leaves a non-retryable FAILED or ABSENT row that conv warm still retries",
+          "[conv_lanes]")
+{
+	// (2) Only `retryable` invites an app's retry. (4) The explicit `conv warm`
+	// keeps its wider rule: any FAILED or ABSENT row comes back.
+	const bool absent = GENERATE(false, true);
+	CAPTURE(absent);
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-old");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = absent ? XRT_CONV_STATE_ABSENT : XRT_CONV_STATE_FAILED;
+	c->failure_reason = absent ? XRT_CONV_FAIL_MODEL : XRT_CONV_FAIL_VERSION;
+	c->retryable = 0;
+	c->warm_ms = 20;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		const uint32_t terminal = absent ? XRT_CONV_STATE_ABSENT : XRT_CONV_STATE_FAILED;
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == terminal; }, 2000));
+
+		CHECK(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+		sleep_ms(100);
+		CHECK(row_state(core, 0, 1) == terminal);
+		CHECK(f.warms == 0u);
+
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now != terminal);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+	}
+	conv_fake_fini(&f);
+}

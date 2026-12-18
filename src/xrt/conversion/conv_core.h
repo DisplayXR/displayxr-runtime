@@ -310,9 +310,27 @@ conv_core_row_activity(struct conv_core *core,
 void
 conv_core_hint_interest(struct conv_core *core, uint64_t client_id, uint64_t task_mask);
 
-/*! conv_warm / conv_evict for a task's selected capability. */
+/*! conv_warm / conv_evict for a task's selected capability. Warms only a
+ *  selectable row: the runtime's own warms (a prewarm) leave a FAILED row to
+ *  its backoff timer. */
 xrt_result_t
 conv_core_warm_task(struct conv_core *core, uint32_t task);
+
+/*!
+ * An app's warm (xrRequestLiftTaskWarmDXR, conv_request_warm): as
+ * conv_core_warm_task, and when no selectable row serves @p task it is a retry
+ * trigger for the rows that serve it in FAILED with `retryable` set (spec
+ * §4.3; a composed task: the depth rows it is composed from). Those rows go
+ * back to INSTALLED and the selected one warms now, as the explicit `conv warm`
+ * does. A non-retryable FAILED row, a crash loop and an ABSENT row stay (the
+ * explicit `conv warm` retries those). A row whose retry is in flight
+ * (INSTALLED, WARMING, DOWNLOADING) is not warmed a second time. Never blocks.
+ *
+ * @return XRT_SUCCESS when a row was warmed or is warm already;
+ *         XRT_ERROR_FEATURE_NOT_SUPPORTED when nothing can serve the task.
+ */
+xrt_result_t
+conv_core_warm_task_app(struct conv_core *core, uint32_t task);
 
 /*!
  * The explicit `conv warm` (DIAG, #2029): warm @p task's selected capability.

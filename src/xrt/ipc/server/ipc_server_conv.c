@@ -2225,7 +2225,8 @@ ipc_server_conv_v4_warm(struct ipc_server_conv *sc, uint64_t client_id, uint32_t
 	if (!v4_task_is_spec4(task)) {
 		return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
-	return conv_core_warm_task(sc->core, task);
+	// An app's warm retries a retryable FAILED row now (spec §4.3), not at the backoff.
+	return conv_core_warm_task_app(sc->core, task);
 }
 
 //! XR_LIFT_OUTPUT_* bits a task desc offers (the app's requiredOutputs vocabulary).
