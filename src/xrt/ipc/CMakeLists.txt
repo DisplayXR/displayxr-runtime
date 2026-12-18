@@ -167,7 +167,7 @@ target_link_libraries(ipc_server PUBLIC ipc_server_conv)
 # ADR-043 Amendment 4: the UVC side-by-side stereo camera source's capture backend.
 target_link_libraries(ipc_server PRIVATE aux_os_uvc)
 
-# DXR_STEREO_CAMERA_VK_REMAP (off by default): the stereo camera's rectification
+# DXR_STEREO_CAMERA_VK_REMAP (on by default): the stereo camera's rectification
 # in a Vulkan compute pass. Android only for now.
 if(ANDROID AND TARGET comp_vk_stereo_remap)
 	target_link_libraries(ipc_server PRIVATE comp_vk_stereo_remap)
