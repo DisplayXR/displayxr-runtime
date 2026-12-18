@@ -902,7 +902,7 @@ mode. Both are how a screen renders the app's mode; neither is a mode change.
 
 ## Amendment 11 (2026-12-17): the weave and present adapter follows the window's screen
 
-**Status: proposed (design only; nothing here is implemented).** Replaces Amendment 9's phases B and C
+**Status: phase 1 implemented, not yet built or run on hardware; phases 2 to 6 proposed.** Replaces Amendment 9's phases B and C
 for the adapter half and corrects its rule 2. Amendment 9's rules 1, 3, 4 and 5 and its phase A stand.
 Issues: #2245, #2409, #2218 (items 17/18), #918, #1000, #2317 (ADR-059).
 
@@ -1225,6 +1225,34 @@ create-time line is unchanged when rule 4 or 5 applies. No per-frame line.
    phase B, scoped to presenters. *Risk: high.* Every `svc_out_device(sys)` site has to name its
    presenter's device.
 6. **Per-screen presenters for a straddling app window.** Only if measured necessary. *Risk: high.*
+
+### Phase 1 as implemented
+
+- **Decision**: `comp_placement_evaluate` (`compositor/xbridge/comp_split_gate.{h,c}`), tests in
+  `tests/tests_comp_split_gate.cpp`. Kill switch `comp_split_gate_env_follow_screen`
+  (`DXR_WEAVE_FOLLOW_SCREEN`, a managed setting).
+- **Screens and adapters**: `auxiliary/d3d/d3d_weave_placement.{h,cpp}`. A quiet process-wide cache
+  maps each monitor to its scanout adapter; `d3d_placement_scanout_rect` answers the create-time
+  rect; `d3d_placement_tracker` follows the window. Phase 1 reads the window's screen with
+  `MonitorFromWindow` and its own 0.5 s dwell instead of the segment manager's owner (no 20 % margin
+  yet), because under the hub the segment manager belongs to the hub, not to the tier.
+- **Create**: `comp_hub_d3d11_stage_a` and `d3d12_split_stage_a` resolve the scanout adapter from the
+  window's screen. The D3D11 tier's own split (hosted, transparent, PQ, `DXR_HUB=0`) still uses the
+  session panel.
+- **Live**: `d3d11_placement_poll`, `vk_placement_poll_locked` and `d3d12_placement_poll`, each in
+  `layer_commit` under the compositor mutex, run the tier's existing retire on `MOVE_TO_RENDER`.
+- **Left out on purpose**: transparent sessions, at create and live. The one measurement of a
+  transparent window on the render adapter (3.4 fps) is lower than with the split (7.6 fps), so
+  moving it would make it worse until phase 4.
+- **Logged once as `weave placement: UNCHANGED ... reason=placement_pinned`**: a window that settles
+  on a screen scanned out by an adapter other than the render adapter (the engage half is phase 2),
+  and any move on the D3D12 hub reroute, which has no mid-session retire. On a hybrid box the reroute
+  is the D3D12 default, so a D3D12 window moved after create is fixed only at create time in phase 1.
+- **The OpenGL placement line** still names the session panel when `DXR_HUB=1` puts a GL session on
+  the hub, although the hub then decides for the window's screen.
+- **After the retire** the tier's own segment manager starts from the session DP and hands the window
+  over after its own 0.5 s dwell, so the second screen can show the session DP's weave for up to
+  about a second after the move. Owner seeding (step 7) removes this in phase 2.
 
 ### Test plan (a hybrid laptop with a second 3D display on the discrete GPU)
 
