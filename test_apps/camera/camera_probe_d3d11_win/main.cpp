@@ -49,7 +49,7 @@ luid64(LUID l)
 int
 main(int argc, char **argv)
 {
-	int adapter_idx = -1, cam_idx = 0, secs = 10;
+	int adapter_idx = 0, cam_idx = 0, secs = 10;
 	bool release_never = false;
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--adapter=", 10) == 0) {
@@ -66,11 +66,10 @@ main(int argc, char **argv)
 		}
 	}
 
-	// Adapters: print all, default to the first NVIDIA one, else adapter 0.
+	// Adapters: print all, default to adapter 0.
 	ComPtr<IDXGIFactory1> factory;
 	CreateDXGIFactory1(IID_PPV_ARGS(&factory));
 	ComPtr<IDXGIAdapter1> adapter;
-	int nvidia = -1;
 	std::vector<ComPtr<IDXGIAdapter1>> adapters;
 	for (UINT i = 0;; i++) {
 		ComPtr<IDXGIAdapter1> a;
@@ -81,15 +80,9 @@ main(int argc, char **argv)
 		a->GetDesc1(&d);
 		printf("adapter %u: %ls vendor 0x%04x LUID 0x%016llx\n", i, d.Description, d.VendorId,
 		       (unsigned long long)luid64(d.AdapterLuid));
-		if (nvidia < 0 && d.VendorId == 0x10DE) {
-			nvidia = (int)i;
-		}
 		adapters.push_back(a);
 	}
-	if (adapter_idx < 0) {
-		adapter_idx = nvidia >= 0 ? nvidia : 0;
-	}
-	if (adapter_idx >= (int)adapters.size()) {
+	if (adapter_idx < 0 || adapter_idx >= (int)adapters.size()) {
 		printf("FAIL no adapter %d\n", adapter_idx);
 		return 1;
 	}

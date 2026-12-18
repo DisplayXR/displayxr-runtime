@@ -165,20 +165,24 @@ extern "C" struct scam_d3d11_device *
 scam_d3d11_device_get(uint64_t adapter_luid)
 {
 	compile_blobs_once();
-	std::lock_guard<std::mutex> lk(g_devices_mutex);
-	for (uint32_t i = 0; i < g_device_count; i++) {
-		struct scam_d3d11_device *d = &g_devices[i];
-		if (d->luid == adapter_luid && d->device != nullptr) {
-			if (SUCCEEDED(d->device->GetDeviceRemovedReason())) {
-				return d;
+	{
+		std::lock_guard<std::mutex> lk(g_devices_mutex);
+		for (uint32_t i = 0; i < g_device_count; i++) {
+			struct scam_d3d11_device *d = &g_devices[i];
+			if (d->luid == adapter_luid && d->device != nullptr) {
+				if (SUCCEEDED(d->device->GetDeviceRemovedReason())) {
+					return d;
+				}
+				// Lost: its rings keep their own references; this slot gets a new device.
+				U_LOG_W("stereo camera d3d11: device on LUID 0x%016llx was removed, creating a new one",
+				        (unsigned long long)adapter_luid);
+				release_com(d->context);
+				release_com(d->device);
 			}
-			// Lost: its rings keep their own references; this slot gets a new device.
-			U_LOG_W("stereo camera d3d11: device on LUID 0x%016llx was removed, creating a new one",
-			        (unsigned long long)adapter_luid);
-			release_com(d->context);
-			release_com(d->device);
 		}
 	}
+
+	// Created without the cache lock: ring_create takes it under the camera manager lock.
 
 	IDXGIAdapter1 *adapter = find_adapter(adapter_luid);
 	if (adapter == nullptr) {
@@ -208,9 +212,16 @@ scam_d3d11_device_get(uint64_t adapter_luid)
 		        (unsigned long long)adapter_luid, hr);
 		return nullptr;
 	}
+	std::lock_guard<std::mutex> lk(g_devices_mutex);
 	struct scam_d3d11_device *d = nullptr;
 	for (uint32_t i = 0; i < g_device_count && d == nullptr; i++) {
 		d = g_devices[i].luid == adapter_luid ? &g_devices[i] : nullptr;
+	}
+	if (d != nullptr && d->device != nullptr && SUCCEEDED(d->device->GetDeviceRemovedReason())) {
+		// Another start created one meanwhile: keep it.
+		release_com(dev5);
+		release_com(ctx4);
+		return d;
 	}
 	if (d == nullptr && g_device_count < sizeof(g_devices) / sizeof(g_devices[0])) {
 		d = &g_devices[g_device_count++];
@@ -220,6 +231,8 @@ scam_d3d11_device_get(uint64_t adapter_luid)
 		release_com(ctx4);
 		return nullptr;
 	}
+	release_com(d->context);
+	release_com(d->device);
 	d->luid = adapter_luid;
 	d->device = dev5;
 	d->context = ctx4;
@@ -329,12 +342,13 @@ scam_d3d11_ring_upload(struct scam_d3d11_ring *r, uint32_t slot, const uint8_t *
 	// NV12: the UV plane follows the Y plane at row_pitch * height, the layout
 	// UpdateSubresource expects for a planar texture's subresource 0.
 	ID3D11DeviceContext4 *ctx = r->context;
-	ctx->UpdateSubresource(r->tex[slot], 0, nullptr, data, row_pitch, 0);
 	if (r->seq_on_cam) {
-		// The camera's device signalled last: a lower value must not complete after a higher one.
+		// The camera's device wrote and signalled last: wait before writing, so this write and its
+		// value land after that one.
 		ctx->Wait(r->ready, r->seq);
 		r->seq_on_cam = false;
 	}
+	ctx->UpdateSubresource(r->tex[slot], 0, nullptr, data, row_pitch, 0);
 	const uint64_t value = ++r->seq;
 	ctx->Signal(r->ready, value);
 	ctx->Flush();
@@ -438,6 +452,9 @@ scam_d3d11_ring_draw_planes(
 	ID3D11DeviceContext4 *ctx = r->cam.ctx;
 	// The capture backend's decoder threads share this immediate context.
 	r->cam.mt->Enter();
+	if (!r->seq_on_cam && r->seq > 0) {
+		ctx->Wait(r->cam.ready, r->seq); // the service's upload wrote and signalled last
+	}
 	ctx->IASetInputLayout(nullptr);
 	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ctx->VSSetShader(r->cam.vs, nullptr, 0);
@@ -455,9 +472,6 @@ scam_d3d11_ring_draw_planes(
 	ID3D11ShaderResourceView *no_srv[2] = {};
 	ctx->PSSetShaderResources(0, 2, no_srv);
 	ctx->OMSetRenderTargets(0, nullptr, nullptr);
-	if (!r->seq_on_cam && r->seq > 0) {
-		ctx->Wait(r->cam.ready, r->seq); // the service's upload signalled last
-	}
 	r->seq_on_cam = true;
 	*out_value = ++r->seq;
 	ctx->Signal(r->cam.ready, *out_value);

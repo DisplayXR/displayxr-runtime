@@ -1053,6 +1053,7 @@ struct d3d11_client_render_resources
 	wil::com_ptr<ID3D11Fence> weave_in_fence;
 	HANDLE weave_in_fence_handle;
 	uint64_t weave_in_fence_value_next;
+	uint64_t weave_in_fence_value_last; //!< values must strictly increase
 	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
 	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
 	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
@@ -8079,6 +8080,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	}
 	res->weave_in_fence.reset();
 	res->weave_in_fence_value_next = 0;
+	res->weave_in_fence_value_last = 0;
 	// #1058: the frame-boundary state keys off handle VALUES, which the OS
 	// recycles — never let a reconnecting client inherit a dead client's set.
 	res->weave_saw_frame_first = false;
@@ -33670,6 +33672,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		memcpy(lift_rects, c->render.lift_rects, lift_count * sizeof(lift_rects[0]));
 	}
 	c->render.lift_rect_count = 0;
+	const uint32_t prev_lift_cursor_mask = c->render.lift_cursor_mask;
 	c->render.lift_cursor_mask = 0;
 	struct d3d11_lift *lift = lift_count > 0 ? sys->lift : nullptr;
 
@@ -33748,6 +33751,19 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// Wait on the shared immediate context, no CPU wait in the caller's call).
 	if (in_fence_value != 0 && c->render.weave_in_fence == nullptr) {
 		return false;
+	}
+	// A value that goes back would read every later input as ready.
+	if (in_fence_value != 0 && in_fence_value <= c->render.weave_in_fence_value_last) {
+		static std::atomic_flag s_logged = ATOMIC_FLAG_INIT;
+		if (!s_logged.test_and_set()) {
+			U_LOG_E("weave v24: input fence value %llu not above the last (%llu) - refused (logged once)",
+			        (unsigned long long)in_fence_value,
+			        (unsigned long long)c->render.weave_in_fence_value_last);
+		}
+		return false;
+	}
+	if (in_fence_value != 0) {
+		c->render.weave_in_fence_value_last = in_fence_value;
 	}
 
 	// Serialize with the render thread — sys->context is the (non-thread-safe)
@@ -33986,6 +34002,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			c->render.weave_frame_skip = true;
 		}
 		c->render.weave_cpu_stale++;
+		c->render.lift_cursor_mask = prev_lift_cursor_mask; // the standing output's cursor
 		refused_counter.accepted = true;
 		c->render.weave_fence_value++;
 		// The caller presents the standing output under this value, so present
@@ -34006,6 +34023,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes);
 		}
 		return true;
+	}
+	if (skip_rest) {
+		return false; // this frame's first chunk was refused: no chunk of it is woven
 	}
 
 	if (!weave_ensure_output(c, win_w, win_h)) {
@@ -34095,6 +34115,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// keeps showing what it has).
 		if (!in_ready && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
 			c->render.weave_cpu_unready++;
+			if (weave_frame_first) {
+				c->render.weave_frame_skip = true;
+			}
 			return false;
 		}
 	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&

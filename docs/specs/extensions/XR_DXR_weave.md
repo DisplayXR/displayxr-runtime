@@ -657,6 +657,7 @@ previous one is woven, and neither side waits for the other.
    a further texture evicts the oldest import (a re-open, not an error).
 3. Per frame: write the input, queue `Signal(inputFence, v)` with `v` strictly increasing and
    never 0, flush, and submit with `XrWeaveSubmitInputFenceDXR{inputFenceValue = v}` chained.
+   A submit whose `v` is not above the session's last one is refused.
    An overlay without a keyed mutex is covered by the same value; an overlay with one is still
    acquired as before.
 4. Reuse a texture once `XrWeaveOutputDXR::fence` reaches the `fenceValue` of the submit it was
@@ -673,7 +674,7 @@ checks the fence once, just before it reads the input:
 
 A frame split over several submits is skipped whole once its first submit (`firstChunk`) is:
 its later chunks are skipped too, even when their inputs are ready, so the previous complete frame
-stands. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
+stands. When its first submit is refused (no output at this size), its later chunks are refused too. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
 boundary by the first repeat of an input texture, which rotating inputs break, so a fenced caller
 there sets `firstChunk` on each frame's first submit; a fenced single-rect submit from a session
 that never set it is refused. A submit whose input has a keyed mutex is refused. With `DXR_WEAVE_GPU_TIMING=1` in the

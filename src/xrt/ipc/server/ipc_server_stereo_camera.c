@@ -6916,8 +6916,13 @@ camera_thread(void *ptr)
 		if (cam->source == XRT_STEREO_CAMERA_SOURCE_UVC) {
 			cam->cpu_why_prev = cam->cpu_why;
 			cam->cpu_why = (uint8_t)uvc_cpu_frames_wanted_locked(m, cam, os_monotonic_get_ns());
+			// With the D3D11 transport off, every frame is read back as before.
+			bool transport_off = true;
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+			transport_off = !debug_get_bool_option_stereo_camera_d3d11();
+#endif
 			u_stereo_uvc_set_cpu_frames((struct u_stereo_uvc_stream *)cam->src,
-			                            cam->cpu_why != SCAM_CPU_NONE);
+			                            cam->cpu_why != SCAM_CPU_NONE || transport_off);
 		}
 
 		void *src = cam->src;
