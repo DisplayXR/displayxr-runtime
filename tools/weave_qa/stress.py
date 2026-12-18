@@ -34,9 +34,14 @@ WEAVE_QA = os.path.join(HERE, "weave_qa.py")
 SIM = os.path.join(HERE, "sim.py")
 CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "DisplayXR", "weave_qa", "stress_videos")
 
-# Limits for the soak. Growth is a straight-line fit after the warm-up, per hour.
-# The QA rig is meant to run around the clock, so the soak's limits are tight: what a day adds.
+# Limits for the soak, per hour. The QA rig is meant to run around the clock, so the limits are tight:
+# what a day adds. Growth is judged on each hour's LOWEST value, from the end of the first hour on:
+# a series run swings by ~200 MB as each run loads and frees its frames, and memory is still settling
+# in the first hour, so a straight-line fit through every sample reads the swing and the settling as a
+# leak (the 12-17 soak: fit after 10 min +6.8 MB/h, hourly lows +1.6 MB/h).
 WARMUP_S = 600.0                 # caches, CUDA pools and the first windows settle in the first minutes
+SETTLE_S = 3600.0                # growth checks start here
+MIN_HOURS = 3                    # hourly lows needed for the growth checks; fewer = straight-line fit
 MAX_PY_MB_PER_H = 1.0            # weave_qa's private memory (24 MB a day)
 MAX_RSS_MB_PER_H = 2.0           # the whole tree, ffmpeg included
 MAX_HANDLES_PER_H = 5.0
@@ -225,6 +230,32 @@ def slope_per_h(samples, key):
     return float(np.polyfit(t / 3600.0, v, 1)[0])
 
 
+def hourly_lows(samples, key, start=SETTLE_S):
+    """[(t, lowest value)] for each full hour from `start` on: the floor memory comes back to."""
+    pts = [(s["t"], s[key]) for s in samples if s["t"] >= start and s.get(key) is not None]
+    if not pts:
+        return []
+    end = pts[-1][0]
+    lows = []
+    for h in range(int((end - start) // 3600)):
+        hour = [p for p in pts if start + h * 3600 <= p[0] < start + (h + 1) * 3600]
+        if hour:
+            lows.append(min(hour, key=lambda p: p[1]))
+    return lows
+
+
+def growth_per_h(samples, key):
+    """(slope per hour, how it was measured). The slope of the hourly lows after the first hour when the
+    run has MIN_HOURS of them; a shorter run falls back to a straight-line fit after the warm-up, and
+    says so, because that fit over-reads a series run's swing."""
+    lows = hourly_lows(samples, key)
+    if len(lows) >= MIN_HOURS:
+        t, v = np.array(lows, dtype=float).T
+        return float(np.polyfit(t / 3600.0, v, 1)[0]), f"{len(lows)} hourly lows after hour 1"
+    sl = slope_per_h(samples, key)
+    return sl, f"straight-line fit after {WARMUP_S / 60:.0f} min: run too short for {MIN_HOURS} hourly lows"
+
+
 def tenths(ticks):
     """(first tenth, last tenth) of the ticks after the warm-up: (median GPU ms, drop rate)."""
     tk = [x for x in ticks if x[0] >= WARMUP_S]
@@ -332,10 +363,10 @@ def soak(a):
                            ("rss_mb", MAX_RSS_MB_PER_H, "MB/h whole tree"),
                            ("handles", MAX_HANDLES_PER_H, "handles/h"), ("threads", MAX_THREADS_PER_H, "threads/h"),
                            ("gpu_mb", MAX_GPU_MB_PER_H, "MB/h GPU memory")):
-        sl = slope_per_h(r.samples, key)
+        sl, how = growth_per_h(r.samples, key)
         ch.add(f"soak: {key} growth", sl is not None and sl <= lim,
                "not enough samples after the warm-up" if sl is None else
-               f"{sl:+.2f} {what} (limit {lim:g}) = {sl * 24:+.0f} a day, {sl * 168:+.0f} a week")
+               f"{sl:+.2f} {what} (limit {lim:g}) = {sl * 24:+.0f} a day, {sl * 168:+.0f} a week; {how}")
     t = tenths(r.ticks)
     if t:
         (ms0, d0), (ms1, d1) = t
