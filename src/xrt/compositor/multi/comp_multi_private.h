@@ -2659,6 +2659,27 @@ multi_compositor_set_rendering_mode(struct multi_compositor *mc,
                                     uint32_t tile_rows);
 
 /*!
+ * A client asked for a rendering mode over IPC
+ * (xrRequestDisplayRenderingModeDXR in a service-mode session, which decides
+ * nothing locally and waits for the service's answer). Records the mode as
+ * @ref multi_compositor_set_rendering_mode does and, when it differs from the
+ * client's previous one, moves the hardware 2D/3D state to the mode's and
+ * tells the client with XRT_SESSION_EVENT_RENDERING_MODE_CHANGE. The first
+ * request of a client (the xrBeginSession seed) is recorded only.
+ *
+ * Not for the render thread's per-frame sync from the head device: that one
+ * calls @ref multi_compositor_set_rendering_mode.
+ *
+ * @param hardware_3d The mode's hardware_display_3d.
+ *
+ * @ingroup comp_multi
+ * @private @memberof multi_compositor
+ */
+void
+multi_compositor_client_request_rendering_mode(
+    struct multi_compositor *mc, uint32_t mode_index, uint32_t tile_columns, uint32_t tile_rows, bool hardware_3d);
+
+/*!
  * Select the eye-tracking control mode (MANAGED=0 / MANUAL=1) on the
  * out-of-process display processor — the policy counterpart to @ref
  * multi_compositor_request_display_mode. No-op if the DP doesn't react.

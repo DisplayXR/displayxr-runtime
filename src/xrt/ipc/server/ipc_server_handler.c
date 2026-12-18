@@ -4353,7 +4353,17 @@ ipc_handle_compositor_request_rendering_mode(volatile struct ipc_client_state *i
 	// Dispatch the CONTENT mode through the compositor vtable (#575) so each
 	// per-client compositor backend records it (multi_compositor on Android,
 	// comp_d3d11_service on Windows) and clamps its per-session atlas to the grid.
+#ifdef XRT_OS_ANDROID
+	// The Android service answers the request itself: a service-mode session
+	// writes nothing locally and waits for the mode-changed event (#961), and
+	// only the Windows service sent one. Without it the app never learned that
+	// its own 2D/3D switch took, so it asked for the same mode again.
+	multi_compositor_client_request_rendering_mode(multi_compositor((struct xrt_compositor *)ics->xc), mode_index,
+	                                               tile_columns, tile_rows,
+	                                               head->rendering_modes[mode_index].hardware_display_3d);
+#else
 	xrt_comp_request_rendering_mode((struct xrt_compositor *)ics->xc, mode_index, tile_columns, tile_rows);
+#endif
 
 #if defined(XRT_OS_MACOS)
 	// macOS single-process service (#48): the per-session render path
