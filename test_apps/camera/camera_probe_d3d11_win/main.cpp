@@ -5,7 +5,9 @@
  *
  * Streams RECTIFIED NV12 frames into three shared textures on a chosen adapter,
  * GPU-waits the ready fence, checks every 30th frame's luma on the CPU and
- * signals the release fence. Needs the service (camera streams are service-only).
+ * signals the release fence. Needs the service (camera streams are service-only)
+ * with the transport on, which is off by default: `displayxr-cli perf set
+ * DXR_STEREO_CAMERA_D3D11 1`, then a service start (it is read once).
  *
  *   camera_probe_d3d11_win [--adapter=N] [--camera=N] [--seconds=N] [--release-never]
  *

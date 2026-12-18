@@ -1053,6 +1053,7 @@ struct d3d11_client_render_resources
 	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
 	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
 	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
+	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
 
 	//! DXR_WEAVE_GPU_TIMING=1 diagnostic (ADR-027 Amendment perf A/B; "2D under
 	//! the lens" P0 instrumentation). Per weave_submit: a disjoint + kWeaveTs
@@ -1083,6 +1084,7 @@ struct d3d11_client_render_resources
 	uint32_t                               weave_cpu_n;          //!< accepted submits
 	uint32_t                               weave_cpu_refused;    //!< refused after render_mutex
 	uint32_t weave_cpu_stale;                                    //!< v24 inputs not ready: previous output reused
+	uint32_t weave_cpu_unready; //!< v24 inputs not ready, nothing woven at this size: refused
 	uint32_t                               weave_cpu_path_n[4];  //!< accepted submits by WEAVE_PATH_*
 	uint32_t                               weave_cpu_route_n[3]; //!< accepted submits by WEAVE_OV_*
 	uint32_t                               weave_cpu_ov_unchanged; //!< overlay declared unchanged (v14)
@@ -33036,7 +33038,7 @@ weave_timing_account(struct d3d11_service_system *sys,
 	const auto &cs = r->weave_cpu_stage;
 	const auto &gs = r->weave_gpu_stage;
 	U_LOG_W(
-	    "weave timing [%ls] %ux%u %.1fs: submits=%u refused=%u stale=%u paths(v6zc=%u v6crop=%u batch=%u "
+	    "weave timing [%ls] %ux%u %.1fs: submits=%u refused=%u stale=%u unready=%u paths(v6zc=%u v6crop=%u batch=%u "
 	    "legacy=%u) "
 	    "overlay(dp=%u fallback=%u none=%u unchanged=%u) | CPU ms avg/max: submit %.3f/%.3f "
 	    "render_mutex %.3f/%.3f ctx_mutex %.3f/%.3f in_acquire %.3f/%.3f ov_acquire %.3f/%.3f | "
@@ -33044,11 +33046,12 @@ weave_timing_account(struct d3d11_service_system *sys,
 	    "sbs_clear_blit %.3f/%.3f (n=%u) weave %.3f/%.3f fallback_blit %.3f/%.3f (n=%u) "
 	    "epilogue %.3f/%.3f total %.3f/%.3f",
 	    ad.Description, win_w, win_h, (double)window_ns / 1e9, r->weave_cpu_n, r->weave_cpu_refused,
-	    r->weave_cpu_stale, r->weave_cpu_path_n[WEAVE_PATH_V6_ZERO_COPY], r->weave_cpu_path_n[WEAVE_PATH_V6_CROP],
-	    r->weave_cpu_path_n[WEAVE_PATH_BATCH], r->weave_cpu_path_n[WEAVE_PATH_LEGACY],
-	    r->weave_cpu_route_n[WEAVE_OV_DP], r->weave_cpu_route_n[WEAVE_OV_FALLBACK],
-	    r->weave_cpu_route_n[WEAVE_OV_NONE], r->weave_cpu_ov_unchanged, weave_timing_stat_avg(cs[WEAVE_CPU_SUBMIT]),
-	    cs[WEAVE_CPU_SUBMIT].max, weave_timing_stat_avg(cs[WEAVE_CPU_RENDER_MUTEX]), cs[WEAVE_CPU_RENDER_MUTEX].max,
+	    r->weave_cpu_stale, r->weave_cpu_unready, r->weave_cpu_path_n[WEAVE_PATH_V6_ZERO_COPY],
+	    r->weave_cpu_path_n[WEAVE_PATH_V6_CROP], r->weave_cpu_path_n[WEAVE_PATH_BATCH],
+	    r->weave_cpu_path_n[WEAVE_PATH_LEGACY], r->weave_cpu_route_n[WEAVE_OV_DP],
+	    r->weave_cpu_route_n[WEAVE_OV_FALLBACK], r->weave_cpu_route_n[WEAVE_OV_NONE], r->weave_cpu_ov_unchanged,
+	    weave_timing_stat_avg(cs[WEAVE_CPU_SUBMIT]), cs[WEAVE_CPU_SUBMIT].max,
+	    weave_timing_stat_avg(cs[WEAVE_CPU_RENDER_MUTEX]), cs[WEAVE_CPU_RENDER_MUTEX].max,
 	    weave_timing_stat_avg(cs[WEAVE_CPU_CTX_MUTEX]), cs[WEAVE_CPU_CTX_MUTEX].max,
 	    weave_timing_stat_avg(cs[WEAVE_CPU_IN_ACQUIRE]), cs[WEAVE_CPU_IN_ACQUIRE].max,
 	    weave_timing_stat_avg(cs[WEAVE_CPU_OV_ACQUIRE]), cs[WEAVE_CPU_OV_ACQUIRE].max, r->weave_gpu_n,
@@ -33069,6 +33072,7 @@ weave_timing_account(struct d3d11_service_system *sys,
 	r->weave_cpu_n = 0;
 	r->weave_cpu_refused = 0;
 	r->weave_cpu_stale = 0;
+	r->weave_cpu_unready = 0;
 	r->weave_cpu_ov_unchanged = 0;
 }
 
@@ -33943,14 +33947,18 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// read. Like #922's stale-frame reuse, the previous woven output stands for
 	// this submit (the caller may present it again); a newer submit supersedes
 	// the input. The output fence is still advanced, with no read of it queued.
-	if (in_fence_value != 0 && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
-		if (c->render.weave_output_texture == nullptr || c->render.weave_output_w != win_w ||
-		    c->render.weave_output_h != win_h) {
-			return false; // nothing woven at this size to stand in
-		}
+	// With nothing woven at this size (first submit, or after a resize) nothing
+	// can stand in: the fence is checked again after the output and the import.
+	const bool in_ready = in_fence_value == 0 || c->render.weave_in_fence->GetCompletedValue() >= in_fence_value;
+	const bool have_output_at_size = c->render.weave_output_texture != nullptr &&
+	                                 c->render.weave_output_w == win_w && c->render.weave_output_h == win_h;
+	if (!in_ready && have_output_at_size) {
 		c->render.weave_cpu_stale++;
 		refused_counter.accepted = true;
 		c->render.weave_fence_value++;
+		// The caller presents the standing output under this value, so present
+		// feedback and the v23 display time key on it like on a woven one.
+		svc_weave_pf_record(c, &c->render.weave_pf_weave, c->render.weave_fence_value);
 		sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
 		sys->context->Flush();
 		if (out_width != nullptr) {
@@ -34034,13 +34042,37 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			c->render.weave_in_ring_tex[k] = t;
 			c->render.weave_in_ring_handle[k] = in;
 			c->render.weave_in_ring_is_dxgi[k] = in_is_dxgi;
-			U_LOG_W("weave v24: fenced input %u import cached (handle=%p %s, %ux%u)", k, in,
-			        in_is_dxgi ? "DXGI" : "NT", fdesc.Width, fdesc.Height);
+			// A caller rotating more textures than the ring keeps re-imports every
+			// frame: WARN for the ring's first fill and once when that starts.
+			const uint32_t n = ++c->render.weave_in_ring_imports;
+			if (n <= WEAVE_IN_RING_MAX) {
+				U_LOG_W("weave v24: fenced input %u import cached (handle=%p %s, %ux%u)", k, in,
+				        in_is_dxgi ? "DXGI" : "NT", fdesc.Width, fdesc.Height);
+			} else if (n == 4 * WEAVE_IN_RING_MAX) {
+				U_LOG_W("weave v24: %u fenced input imports so far; a caller rotating more than %u "
+				        "textures re-imports one per frame (no more import logs for this session)",
+				        n, WEAVE_IN_RING_MAX);
+			}
 		}
 		in_owner.disarm(); // closed above, or owned by the ring cache
 		in = c->render.weave_in_ring_handle[k];
 		in_tex = c->render.weave_in_ring_tex[k].get();
 		in_srv = c->render.weave_in_ring_srv[k].get();
+
+		// The late check: still not ready, so the submit is refused (the caller
+		// keeps showing what it has). The output just made at this size is
+		// dropped: it was never woven, so a later skipped submit must not stand
+		// it in.
+		if (!in_ready && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
+			c->render.weave_cpu_unready++;
+			if (c->render.weave_output_handle != nullptr) {
+				CloseHandle(c->render.weave_output_handle);
+				c->render.weave_output_handle = nullptr;
+			}
+			c->render.weave_output_rtv.reset();
+			c->render.weave_output_texture.reset();
+			return false;
+		}
 	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&
 	           weave_import_matches(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi, in,
 	                                in_is_dxgi)) {

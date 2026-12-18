@@ -126,11 +126,12 @@
  * release fence that the reclaim thread waits on before the buffer returns to
  * the plug-in (release_gpu_frame). See the "GPU-buffer delivery" section below
  * for the grant / fallback rules, the budget and reclaim.
- *  - D3D11_TEXTURE (Windows, spec v10, DXR_STEREO_CAMERA_D3D11 kill switch,
- *    default on): the ring above stays (the conversion writes it), and each
- *    published slot is also copied with UpdateSubresource into the same-index
- *    texture of three shared textures on the client's adapter, then a ready
- *    fence is signalled (ipc_server_stereo_camera_d3d11.cpp). The client
+ *  - D3D11_TEXTURE (Windows, spec v10, DXR_STEREO_CAMERA_D3D11=1 turns it on,
+ *    default off; a managed setting, so settings.json or HKLM can persist it):
+ *    the ring above stays (the conversion writes it), and each published slot
+ *    is also copied with UpdateSubresource into the same-index texture of three
+ *    shared textures on the client's adapter, then a ready fence is signalled
+ *    (ipc_server_stereo_camera_d3d11.cpp). The client
  *    signals a release fence after its last read; a slot whose last acquired
  *    frame is not released yet is skipped for that stream (never waited on).
  *    Granted at start; a ring that cannot be made falls back to SHARED_MEMORY.
@@ -218,8 +219,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_rectify_stats, "DXR_STEREO_CAMERA_RECTI
 //! #3043: let a UVC source's backend remap on the GPU (0 = kill switch: the CPU rectifies).
 DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_gpu_remap, "DXR_STEREO_CAMERA_GPU_REMAP", true)
 #ifdef XRT_HAVE_STEREO_CAMERA_D3D11
-//! Spec v10: grant D3D11_TEXTURE streams (0 = kill switch: they run on shared memory).
-DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_d3d11, "DXR_STEREO_CAMERA_D3D11", true)
+//! Spec v10: grant D3D11_TEXTURE streams (default off: they run on shared memory).
+DEBUG_GET_ONCE_BOOL_OPTION(stereo_camera_d3d11, "DXR_STEREO_CAMERA_D3D11", false)
 _Static_assert(SCAM_D3D11_RING_SLOTS == U_STEREO_CAMERA_RING_SLOTS, "a texture per ring slot");
 #endif
 /*!
@@ -10426,6 +10427,10 @@ ipc_handle_stereo_camera_stream_start(volatile struct ipc_client_state *ics, uin
 		return XRT_SUCCESS;
 	}
 	snprintf(exe, sizeof(exe), "%s", s->exe);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	const bool d3d_asked = s->d3d_asked;
+	const uint64_t d3d_luid = s->req.adapter_luid;
+#endif
 	const bool needs_presenting = s->needs_presenting;
 	const long peer_uid = s->peer_uid;
 	struct scam_camera *cam0 = slot_cam(m, s->camera);
@@ -10478,6 +10483,13 @@ ipc_handle_stereo_camera_stream_start(volatile struct ipc_client_state *ics, uin
 		    "(PERMISSION_INSUFFICIENT); grant it from the DisplayXR app");
 		return XRT_ERROR_NOT_AUTHORIZED;
 	}
+
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	// Spec v10: the adapter's device is made (or found) here, unlocked, so the
+	// camera thread and other clients' calls never wait for it.
+	struct scam_d3d11_device *d3d_dev =
+	    d3d_asked && debug_get_bool_option_stereo_camera_d3d11() ? scam_d3d11_device_get(d3d_luid) : NULL;
+#endif
 
 	// Pass 2 (locked): the stream may have gone away while we asked.
 	os_mutex_lock(&m->lock);
@@ -10547,13 +10559,13 @@ ipc_handle_stereo_camera_stream_start(volatile struct ipc_client_state *ics, uin
 	}
 	xret = stream_start_locked(m, s, cam);
 #ifdef XRT_HAVE_STEREO_CAMERA_D3D11
-	// Spec v10: under the lock so no frame is published before the ring exists;
-	// device creation is a one-off per start.
+	// Spec v10: the ring's textures are made under the lock so no frame is
+	// published before they exist; the device was made before it.
 	if (xret == XRT_SUCCESS && s->d3d_asked) {
 		if (!debug_get_bool_option_stereo_camera_d3d11()) {
 			s->d3d_fallback = XRT_STEREO_CAMERA_HWBUF_FALLBACK_DISABLED;
 		} else {
-			s->d3d = scam_d3d11_ring_create(s->req.adapter_luid, s->req.format, s->width, s->height);
+			s->d3d = scam_d3d11_ring_create(d3d_dev, s->req.format, s->width, s->height);
 			s->d3d_cpu = false;
 			s->d3d_fallback = s->d3d != NULL ? XRT_STEREO_CAMERA_HWBUF_FALLBACK_NONE
 			                                 : XRT_STEREO_CAMERA_HWBUF_FALLBACK_SOURCE;

@@ -7,8 +7,9 @@
  * Three shared textures on the client's adapter, a ready fence the service
  * signals after each upload and a release fence the client signals after its
  * last read. The service never waits on the release fence: a slot whose last
- * acquired frame is not released yet is skipped. Not thread-safe: the caller
- * serialises (the stereo camera manager lock).
+ * acquired frame is not released yet is skipped. A ring is not thread-safe: the
+ * caller serialises (the stereo camera manager lock). @ref scam_d3d11_device_get
+ * is thread-safe and is the slow part: call it without that lock.
  * @ingroup ipc_server
  */
 
@@ -23,11 +24,20 @@ extern "C" {
 
 #define SCAM_D3D11_RING_SLOTS 3
 
+struct scam_d3d11_device;
 struct scam_d3d11_ring;
 
-//! @p format: enum xrt_stereo_camera_format. @p adapter_luid 0 = the default adapter. NULL on failure.
+/*!
+ * The service's device on @p adapter_luid (0 = the default adapter), made on
+ * first use and kept for the process's life; also compiles the same-GPU
+ * path's shaders once. NULL on failure.
+ */
+struct scam_d3d11_device *
+scam_d3d11_device_get(uint64_t adapter_luid);
+
+//! @p format: enum xrt_stereo_camera_format. NULL on failure (or a NULL @p device).
 struct scam_d3d11_ring *
-scam_d3d11_ring_create(uint64_t adapter_luid, uint32_t format, uint32_t width, uint32_t height);
+scam_d3d11_ring_create(struct scam_d3d11_device *device, uint32_t format, uint32_t width, uint32_t height);
 
 void
 scam_d3d11_ring_destroy(struct scam_d3d11_ring *r);

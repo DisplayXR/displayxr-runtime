@@ -1316,7 +1316,12 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
  *    input is not read, and the submit succeeds with the PREVIOUS woven output
  *    standing (same weavedTexture contents; present it again, or skip that
  *    frame); a later submit brings the newer input. With no previous output at
- *    this size the submit is refused (XR_ERROR_RUNTIME_FAILURE, non-fatal).
+ *    this size (the first submit, or the first after a resize) the runtime
+ *    checks again just before it would read the input; still not reached, the
+ *    submit is refused (XR_ERROR_RUNTIME_FAILURE, non-fatal) and the caller
+ *    keeps showing what it has until a later submit is woven. A skipped
+ *    submit's fenceValue names the standing output for present feedback (v21)
+ *    and the display time (v23), like a woven one.
  *  - RELEASE. Every submit returns a new @c fenceValue, read or not. Once
  *    XrWeaveOutputDXR::fence completes it, the runtime is done with that
  *    submit's input and overlay (an input it did not read included), so the

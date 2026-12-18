@@ -16,10 +16,20 @@
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 
+#include <mutex>
 #include <new>
+
+//! One per adapter, kept for the service's life (several streams share it).
+struct scam_d3d11_device
+{
+	uint64_t luid;
+	ID3D11Device5 *device;
+	ID3D11DeviceContext4 *context;
+};
 
 struct scam_d3d11_ring
 {
+	//! The adapter's shared device, referenced: a replaced cache slot does not move it.
 	ID3D11Device5 *device;
 	ID3D11DeviceContext4 *context;
 	ID3D11Texture2D *tex[SCAM_D3D11_RING_SLOTS];
@@ -30,6 +40,8 @@ struct scam_d3d11_ring
 	uint64_t luid;
 	DXGI_FORMAT format;
 	uint64_t seq;
+	//! Which device signalled @ref seq (true = the camera's): a switch waits for it first.
+	bool seq_on_cam;
 	uint64_t acquired[SCAM_D3D11_RING_SLOTS];
 
 	//! Same-GPU path: the textures and ready fence opened on the camera's device.
@@ -117,8 +129,105 @@ find_adapter(uint64_t luid)
 	return adapter;
 }
 
+static std::mutex g_devices_mutex;
+static struct scam_d3d11_device g_devices[4];
+static uint32_t g_device_count;
+
+static const char k_planes_hlsl[] = R"(
+Texture2D<uint> y_in : register(t0);
+Texture2D<uint2> uv_in : register(t1);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+	float2 t = float2((id << 1) & 2, id & 2);
+	return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+uint ps_y(float4 p : SV_Position) : SV_Target { return y_in.Load(int3(p.xy, 0)); }
+uint2 ps_uv(float4 p : SV_Position) : SV_Target { return uv_in.Load(int3(p.xy, 0)); }
+)";
+
+//! The same-GPU path's bytecode, compiled once per process ([0] vs, [1] ps_y, [2] ps_uv).
+static ID3DBlob *g_blobs[3];
+
+static void
+compile_blobs_once(void)
+{
+	static std::once_flag once;
+	std::call_once(once, [] {
+		static const char *const entry[3] = {"vs", "ps_y", "ps_uv"};
+		for (int i = 0; i < 3; i++) {
+			D3DCompile(k_planes_hlsl, sizeof(k_planes_hlsl) - 1, nullptr, nullptr, nullptr, entry[i],
+			           i == 0 ? "vs_5_0" : "ps_5_0", 0, 0, &g_blobs[i], nullptr);
+		}
+	});
+}
+
+extern "C" struct scam_d3d11_device *
+scam_d3d11_device_get(uint64_t adapter_luid)
+{
+	compile_blobs_once();
+	std::lock_guard<std::mutex> lk(g_devices_mutex);
+	for (uint32_t i = 0; i < g_device_count; i++) {
+		struct scam_d3d11_device *d = &g_devices[i];
+		if (d->luid == adapter_luid && d->device != nullptr) {
+			if (SUCCEEDED(d->device->GetDeviceRemovedReason())) {
+				return d;
+			}
+			// Lost: its rings keep their own references; this slot gets a new device.
+			U_LOG_W("stereo camera d3d11: device on LUID 0x%016llx was removed, creating a new one",
+			        (unsigned long long)adapter_luid);
+			release_com(d->context);
+			release_com(d->device);
+		}
+	}
+
+	IDXGIAdapter1 *adapter = find_adapter(adapter_luid);
+	if (adapter == nullptr) {
+		U_LOG_W("stereo camera d3d11: no adapter for LUID 0x%016llx", (unsigned long long)adapter_luid);
+		return nullptr;
+	}
+	ID3D11Device *dev = nullptr;
+	ID3D11DeviceContext *ctx = nullptr;
+	ID3D11Device5 *dev5 = nullptr;
+	ID3D11DeviceContext4 *ctx4 = nullptr;
+	const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+	HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &dev,
+	                               nullptr, &ctx);
+	adapter->Release();
+	if (SUCCEEDED(hr)) {
+		hr = dev->QueryInterface(IID_PPV_ARGS(&dev5));
+	}
+	if (SUCCEEDED(hr)) {
+		hr = ctx->QueryInterface(IID_PPV_ARGS(&ctx4));
+	}
+	release_com(dev);
+	release_com(ctx);
+	if (FAILED(hr)) {
+		release_com(dev5);
+		release_com(ctx4);
+		U_LOG_W("stereo camera d3d11: device on LUID 0x%016llx failed: 0x%08lx",
+		        (unsigned long long)adapter_luid, hr);
+		return nullptr;
+	}
+	struct scam_d3d11_device *d = nullptr;
+	for (uint32_t i = 0; i < g_device_count && d == nullptr; i++) {
+		d = g_devices[i].luid == adapter_luid ? &g_devices[i] : nullptr;
+	}
+	if (d == nullptr && g_device_count < sizeof(g_devices) / sizeof(g_devices[0])) {
+		d = &g_devices[g_device_count++];
+	}
+	if (d == nullptr) {
+		release_com(dev5);
+		release_com(ctx4);
+		return nullptr;
+	}
+	d->luid = adapter_luid;
+	d->device = dev5;
+	d->context = ctx4;
+	return d;
+}
+
 extern "C" struct scam_d3d11_ring *
-scam_d3d11_ring_create(uint64_t adapter_luid, uint32_t format, uint32_t width, uint32_t height)
+scam_d3d11_ring_create(struct scam_d3d11_device *d, uint32_t format, uint32_t width, uint32_t height)
 {
 	DXGI_FORMAT f;
 	switch (format) {
@@ -128,36 +237,32 @@ scam_d3d11_ring_create(uint64_t adapter_luid, uint32_t format, uint32_t width, u
 	default: return nullptr;
 	}
 
-	IDXGIAdapter1 *adapter = find_adapter(adapter_luid);
-	if (adapter == nullptr) {
-		U_LOG_W("stereo camera d3d11: no adapter for LUID 0x%016llx", (unsigned long long)adapter_luid);
+	if (d == nullptr || d->device == nullptr) {
 		return nullptr;
 	}
-	DXGI_ADAPTER_DESC1 ad = {};
-	adapter->GetDesc1(&ad);
-
 	struct scam_d3d11_ring *r = new (std::nothrow) scam_d3d11_ring();
 	if (r == nullptr) {
-		adapter->Release();
 		return nullptr;
 	}
-	r->luid = ((uint64_t)(uint32_t)ad.AdapterLuid.HighPart << 32) | ad.AdapterLuid.LowPart;
+	r->device = d->device;
+	r->device->AddRef();
+	r->context = d->context;
+	r->context->AddRef();
 	r->format = f;
-
-	ID3D11Device *dev = nullptr;
-	ID3D11DeviceContext *ctx = nullptr;
-	const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-	HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &dev,
-	                               nullptr, &ctx);
-	adapter->Release();
+	// The adapter the device is really on (LUID 0 asked for the default one).
+	IDXGIDevice *dd = nullptr;
+	IDXGIAdapter *ad = nullptr;
+	DXGI_ADAPTER_DESC desc = {};
+	HRESULT hr = r->device->QueryInterface(IID_PPV_ARGS(&dd));
 	if (SUCCEEDED(hr)) {
-		hr = dev->QueryInterface(IID_PPV_ARGS(&r->device));
+		hr = dd->GetAdapter(&ad);
 	}
 	if (SUCCEEDED(hr)) {
-		hr = ctx->QueryInterface(IID_PPV_ARGS(&r->context));
+		hr = ad->GetDesc(&desc);
 	}
-	release_com(dev);
-	release_com(ctx);
+	release_com(ad);
+	release_com(dd);
+	r->luid = ((uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32) | desc.AdapterLuid.LowPart;
 
 	D3D11_TEXTURE2D_DESC td = {};
 	td.Width = width;
@@ -215,30 +320,17 @@ scam_d3d11_ring_upload(struct scam_d3d11_ring *r, uint32_t slot, const uint8_t *
 	}
 	// NV12: the UV plane follows the Y plane at row_pitch * height, the layout
 	// UpdateSubresource expects for a planar texture's subresource 0.
-	r->context->UpdateSubresource(r->tex[slot], 0, nullptr, data, row_pitch, 0);
+	ID3D11DeviceContext4 *ctx = r->context;
+	ctx->UpdateSubresource(r->tex[slot], 0, nullptr, data, row_pitch, 0);
+	if (r->seq_on_cam) {
+		// The camera's device signalled last: a lower value must not complete after a higher one.
+		ctx->Wait(r->ready, r->seq);
+		r->seq_on_cam = false;
+	}
 	const uint64_t value = ++r->seq;
-	r->context->Signal(r->ready, value);
-	r->context->Flush();
+	ctx->Signal(r->ready, value);
+	ctx->Flush();
 	return value;
-}
-
-static const char k_planes_hlsl[] = R"(
-Texture2D<uint> y_in : register(t0);
-Texture2D<uint2> uv_in : register(t1);
-float4 vs(uint id : SV_VertexID) : SV_Position
-{
-	float2 t = float2((id << 1) & 2, id & 2);
-	return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-uint ps_y(float4 p : SV_Position) : SV_Target { return y_in.Load(int3(p.xy, 0)); }
-uint2 ps_uv(float4 p : SV_Position) : SV_Target { return uv_in.Load(int3(p.xy, 0)); }
-)";
-
-static bool
-compile(const char *entry, const char *target, ID3DBlob **out)
-{
-	return SUCCEEDED(D3DCompile(k_planes_hlsl, sizeof(k_planes_hlsl) - 1, nullptr, nullptr, nullptr, entry, target,
-	                            0, 0, out, nullptr));
 }
 
 //! Open the ring on @p dev. false = not on this device's adapter, or no NV12 plane render targets.
@@ -288,18 +380,16 @@ cam_bind(struct scam_d3d11_ring *r, ID3D11Device *dev)
 			r->cam.rtv[i][p] = v;
 		}
 	}
-	ID3DBlob *b = nullptr;
+	if (SUCCEEDED(hr) && (g_blobs[0] == nullptr || g_blobs[1] == nullptr || g_blobs[2] == nullptr)) {
+		hr = E_FAIL; // the one-off compile failed
+	}
 	if (SUCCEEDED(hr)) {
-		hr = compile("vs", "vs_5_0", &b)
-		         ? dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &r->cam.vs)
-		         : E_FAIL;
-		release_com(b);
+		hr = dev->CreateVertexShader(g_blobs[0]->GetBufferPointer(), g_blobs[0]->GetBufferSize(), nullptr,
+		                             &r->cam.vs);
 	}
 	for (int p = 0; p < 2 && SUCCEEDED(hr); p++) {
-		hr = compile(p == 0 ? "ps_y" : "ps_uv", "ps_5_0", &b)
-		         ? dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &r->cam.ps[p])
-		         : E_FAIL;
-		release_com(b);
+		hr = dev->CreatePixelShader(g_blobs[1 + p]->GetBufferPointer(), g_blobs[1 + p]->GetBufferSize(),
+		                            nullptr, &r->cam.ps[p]);
 	}
 	release_com(d5);
 	if (FAILED(hr)) {
@@ -357,6 +447,10 @@ scam_d3d11_ring_draw_planes(
 	ID3D11ShaderResourceView *no_srv[2] = {};
 	ctx->PSSetShaderResources(0, 2, no_srv);
 	ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	if (!r->seq_on_cam && r->seq > 0) {
+		ctx->Wait(r->cam.ready, r->seq); // the service's upload signalled last
+	}
+	r->seq_on_cam = true;
 	*out_value = ++r->seq;
 	ctx->Signal(r->cam.ready, *out_value);
 	ctx->Flush();

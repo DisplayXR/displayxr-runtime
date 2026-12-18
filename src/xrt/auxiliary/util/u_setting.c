@@ -98,6 +98,10 @@ static const char *const managed_names[] = {
     // the service for IPC clients. Default on; the bit only acts when an app
     // sets it.
     "DXR_VIEW_RIG_FOLLOW_NAV",
+    // XR_DXR_stereo_camera spec v10: D3D11 texture delivery, default off for
+    // its first release. Read once by the service, which starts with the logon
+    // environment, so a persisted store is the only reliable way to set it.
+    "DXR_STEREO_CAMERA_D3D11",
 };
 
 #define MANAGED_COUNT ((uint32_t)(sizeof(managed_names) / sizeof(managed_names[0])))
