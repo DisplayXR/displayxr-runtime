@@ -232,6 +232,19 @@ struct comp_d3d12_compositor
 	const char *split_off_reason;
 	//! The scanout adapter, for the one canonical placement line.
 	LUID out_luid;
+	/*!
+	 * ADR-047 Amendment 11: the rect Stage A resolved the scanout adapter from.
+	 * The session panel's, unless @ref place_window: then the screen the
+	 * window was on at create. The canonical placement line reads the same rect.
+	 */
+	int32_t place_left;
+	int32_t place_top;
+	uint32_t place_w;
+	uint32_t place_h;
+	bool place_window;
+	//! ADR-047 Amendment 11: follows the window's screen after create
+	//! (@ref d3d12_placement_poll, under `mutex`).
+	struct d3d_placement_tracker placement;
 	//! Panel extent Stage A resolved. A window can never exceed it, so it is
 	//! the once-and-for-all bound the bridge's plane transports would be sized
 	//! from — recorded here now, used by D12-4.
@@ -2453,6 +2466,81 @@ d3d12_fill_arm_active(struct comp_d3d12_compositor *c)
 #endif
 }
 
+//! ADR-047 Amendment 11: may this session's output adapter follow its window?
+//! Both kill switches, and not a transparent session (its own phase).
+static bool
+d3d12_placement_follow(const struct comp_d3d12_compositor *c)
+{
+	return comp_split_gate_env_follow_screen() && comp_split_gate_env_requested() && !c->transparent_background;
+}
+
+/*!
+ * ADR-047 Amendment 11, phase 1: the window settled on another screen. When
+ * that screen is scanned out by the render adapter and this tier's own split is
+ * up, the split is retired (the existing recovery: target and display
+ * processor back on the app device), so the weave and present no longer cross
+ * adapters. Every other move is phase 2 and says so once.
+ *
+ * Caller holds c->mutex, before anything of the frame is recorded: the retire
+ * quiesces both devices and rebuilds the target.
+ */
+static void
+d3d12_placement_poll(struct comp_d3d12_compositor *c)
+{
+	if (!c->placement.enabled || (!c->split_active && !d3d12_fill_arm_active(c))) {
+		return;
+	}
+	struct d3d_placement_screen scr = {};
+	if (!d3d_placement_tracker_poll(&c->placement, (void *)c->hwnd, os_monotonic_get_ns(), &scr)) {
+		return;
+	}
+
+	const LUID rl = c->device->GetAdapterLuid();
+	struct comp_placement_inputs in = {};
+	in.follow = true;
+	in.split_requested = true;
+	in.adapters_distinct = true;
+	memcpy(&in.render_luid, &rl, sizeof(in.render_luid));
+	in.majority_luid = scr.adapter_luid;
+	if (c->split_active) {
+		memcpy(&in.current_out_luid, &c->out_luid, sizeof(in.current_out_luid));
+	}
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	else {
+		in.current_out_luid = comp_hub_d3d11_get_hub_luid(c->reroute.split);
+	}
+#endif
+	struct comp_placement_result res = {};
+	comp_placement_evaluate(&in, &res);
+	if (res.verdict == COMP_PLACEMENT_KEEP) {
+		return;
+	}
+
+	char where[256];
+	d3d_placement_describe(&scr, where, sizeof(where));
+	if (res.verdict == COMP_PLACEMENT_MOVE_TO_RENDER && c->split_active) {
+		// The frame period is the new screen's from here (Amendment 9 rule 1);
+		// the retire hands it to the rebuilt target.
+		const float hz = comp_display_refresh_hz_win((HWND)c->hwnd);
+		if (hz > 0.0f) {
+			c->display_refresh_rate = hz;
+		}
+		char why[400];
+		snprintf(why, sizeof(why), "%s, the render adapter; frame period %.2f ms (ADR-047 Amendment 11)", where,
+		         1000.0 / c->display_refresh_rate);
+		d3d12_split_retire(c, why, COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER);
+		return;
+	}
+	if (!c->placement.pinned_logged) {
+		c->placement.pinned_logged = true;
+		U_LOG_W(
+		    "weave placement: UNCHANGED — %s, but this route cannot move its output adapter mid-session yet; "
+		    "weave/present stay where they are until the session is recreated (reason=%s; ADR-047 "
+		    "Amendment 11 phase 2)",
+		    where, COMP_PLACEMENT_REASON_PINNED);
+	}
+}
+
 #ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
 /*!
  * #1264 heavy-d3d12: which arm does a SAME-ADAPTER engage run on? Default is
@@ -3204,6 +3292,13 @@ d3d12_split_stage_a(struct comp_d3d12_compositor *c,
                     int32_t display_screen_left,
                     int32_t display_screen_top)
 {
+	// ADR-047 Amendment 11: the session panel's rect until the gate below
+	// finds the window on another screen.
+	c->place_left = display_screen_left;
+	c->place_top = display_screen_top;
+	c->place_w = (xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0;
+	c->place_h = (xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0;
+	c->place_window = false;
 #ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
 	/*
 	 * #2370: a texture session with `DXR_HUB=1` tries the hub's client-presents
@@ -3260,9 +3355,13 @@ d3d12_split_stage_a(struct comp_d3d12_compositor *c,
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(display_screen_left, display_screen_top,
-		                                                 xdev->hmd->screens[0].w_pixels,
-		                                                 xdev->hmd->screens[0].h_pixels, U_LOGGING_INFO);
+		// ADR-047 Amendment 11: the screen the WINDOW is on, when that is not
+		// the session panel's (else every byte as before). The hub's Stage A
+		// applies the same rule, so the reroute below agrees with this gate.
+		c->place_window = d3d_placement_scanout_rect(d3d12_placement_follow(c), (void *)c->hwnd,
+		                                             &c->place_left, &c->place_top, &c->place_w, &c->place_h);
+		scanout = xrt::auxiliary::d3d::getScanoutAdapter(c->place_left, c->place_top, c->place_w, c->place_h,
+		                                                 U_LOGGING_INFO);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid.low = app_luid.LowPart;
 		gin.render_luid.high = app_luid.HighPart;
@@ -3718,6 +3817,12 @@ d3d12_log_weave_placement(struct comp_d3d12_compositor *c,
 
 	const uint32_t pw = (xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0;
 	const uint32_t ph = (xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0;
+	if (c->place_window) {
+		// ADR-047 Amendment 11: Stage A decided for the window's screen.
+		d3d_log_weave_placement_for_window(render_packed_luid, c->place_left, c->place_top, c->place_w,
+		                                   c->place_h, true, c->split_active, c->split_off_reason);
+		return;
+	}
 	d3d_log_weave_placement(render_packed_luid, display_screen_left, display_screen_top, pw, ph, c->split_active,
 	                        c->split_off_reason);
 }
@@ -7385,6 +7490,10 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 	 * the middle of a recorded frame. Binding records nothing; the frame's staging
 	 * happens later, in the deposit half (@ref d3d12_stage_mask_plane).
 	 */
+	// ADR-047 Amendment 11: the window settled on another screen. Here for the
+	// same reason as the bind below: its recovery is the same retire.
+	d3d12_placement_poll(c);
+
 	struct comp_d3d12_zone_mask *const authored_mask = d3d12_frame_authored_mask(c);
 	// #1264 reroute: the bind forks inside — a reroute bind failure degrades
 	// the mask feature (returns true), never the session, so this retire is
@@ -9293,6 +9402,10 @@ comp_d3d12_compositor_create(struct xrt_device *xdev,
 	 */
 	d3d12_split_stage_a(c, xdev, display_screen_left, display_screen_top);
 	d3d12_log_weave_placement(c, xdev, display_screen_left, display_screen_top);
+	// ADR-047 Amendment 11: follow the window from the screen Stage A decided for.
+	d3d_placement_tracker_init(&c->placement, d3d12_placement_follow(c), (void *)c->hwnd, display_screen_left,
+	                           display_screen_top, (xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0,
+	                           (xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0);
 	/*
 	 * #2362: off the hub route an app-published release fence is reported but
 	 * NOT consumed. This tier's own paths CPU-wait the app queue mid-frame
@@ -10057,6 +10170,9 @@ comp_d3d12_compositor_set_screens(struct xrt_compositor *xc,
 		return;
 	}
 	struct comp_d3d12_compositor *c = d3d12_comp(xc);
+	// ADR-047 Amendment 11: the screens changed; which adapter scans each one
+	// out is read again on next use.
+	d3d_placement_invalidate();
 	// #2671: the 3D screen the visibility check clips the window to, and every
 	// screen a segment DP may weave (each judged on the window's part there).
 	u_window_visibility_set_panel(c->visibility, info->display_device_name);
