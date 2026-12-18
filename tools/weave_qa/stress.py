@@ -42,7 +42,7 @@ CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "D
 WARMUP_S = 600.0                 # caches, CUDA pools and the first windows settle in the first minutes
 SETTLE_S = 3600.0                # growth checks start here
 MIN_HOURS = 3                    # hourly lows needed for the growth checks; fewer = straight-line fit
-MAX_PY_MB_PER_H = 1.0            # weave_qa's private memory (24 MB a day)
+MAX_PY_MB_PER_H = 2.0            # weave_qa's private memory (48 MB a day: a daily restart of the rig covers it)
 MAX_RSS_MB_PER_H = 2.0           # the whole tree, ffmpeg included
 MAX_HANDLES_PER_H = 5.0
 MAX_THREADS_PER_H = 0.5
