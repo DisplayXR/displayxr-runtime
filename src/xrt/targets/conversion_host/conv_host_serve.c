@@ -21,6 +21,9 @@
 #ifdef CONV_HOST_HAVE_VK
 #include "conv_host_vk.h"
 #endif
+#ifdef CONV_HOST_HAVE_IOSURFACE
+#include "conv_host_iosurface.h"
+#endif
 
 #include "util/u_shm_ring.h"
 #include "os/os_process.h"
@@ -64,7 +67,26 @@ struct out_image
 #ifdef CONV_HOST_HAVE_VK
 	struct conv_host_vk_buffer vkbuf; //!< POSIX GPU lane output (fd = img.handle)
 #endif
+	uint32_t iosurface_id; //!< macOS GPU lane output: what OUTPUT_IMAGE carries (img.handle = the IOSurfaceRef)
 };
+
+/*!
+ * Release an image handle this host holds: a descriptor / NT handle, or (the
+ * macOS lane, conv_host_wire.h) an IOSurfaceRef it looked up or created.
+ */
+static void
+image_handle_release(uint32_t memory_kind, uint64_t handle)
+{
+#ifdef CONV_HOST_HAVE_IOSURFACE
+	if (conv_host_wire_image_by_id(memory_kind)) {
+		conv_host_iosurface_release((void *)(uintptr_t)handle);
+		return;
+	}
+#else
+	(void)memory_kind;
+#endif
+	conv_host_handle_close(handle);
+}
 
 struct stream
 {
@@ -362,6 +384,11 @@ output_free_locked(struct conv_host_serve *s, uint32_t idx)
 		conv_host_vk_free(s->cfg->vk, &o->vkbuf); // closes the fd img.handle names
 	}
 #endif
+#ifdef CONV_HOST_HAVE_IOSURFACE
+	if (o->img.memory_kind == XRT_CONV_MEM_IOSURFACE) {
+		conv_host_iosurface_release((void *)(uintptr_t)o->img.handle);
+	}
+#endif
 	memset(o, 0, sizeof(*o));
 }
 
@@ -446,6 +473,26 @@ output_alloc_locked(struct conv_host_serve *s,
 		o->role = role;
 		return idx;
 	}
+#elif defined(CONV_HOST_HAVE_IOSURFACE)
+	if (gpu && s->cfg->iosurface && layers <= 1) {
+		// The macOS lane: a global IOSurface the service opens by ID (conv_host_wire.h).
+		uint32_t id = 0;
+		uint64_t bytes = 0;
+		void *surf = conv_host_iosurface_create(fmt, w, h, &id, &bytes);
+		if (surf == NULL) {
+			memset(o, 0, sizeof(*o));
+			return CONV_HOST_WIRE_NO_INDEX;
+		}
+		o->img.memory_kind = XRT_CONV_MEM_IOSURFACE;
+		o->img.handle = (uint64_t)(uintptr_t)surf;
+		o->img.byte_size = bytes;
+		o->img.adapter_luid = s->cfg->adapter_luid;
+		o->iosurface_id = id;
+		o->used = true;
+		o->stream = stream;
+		o->role = role;
+		return idx;
+	}
 #else
 	(void)gpu;
 #endif
@@ -506,10 +553,12 @@ handle_alloc_outputs(struct conv_host_serve *s, uint32_t rid, const void *payloa
 	// GPU outputs only when the service can take them: a CPU-target stream
 	// (CONV_HOST_ALLOC_OUTPUTS_CPU) gets shm outputs whatever the capability imports.
 	const uint32_t kinds = cap_import_kinds(s, cap_id);
+	const uint32_t layers = info.views_layout == XRT_CONV_VIEWS_ARRAY && info.view_count > 0 ? info.view_count : 1;
+	// The macOS lane's IOSurfaces are single images: an array-views stream stays on CPU outputs.
 	const bool gpu = (a.flags & CONV_HOST_ALLOC_OUTPUTS_CPU) == 0 &&
 	                 ((s->cfg->d3d11 != NULL && (kinds & XRT_CONV_MEM_WIN32_NT_HANDLE) != 0) ||
-	                  (s->cfg->vk != NULL && (kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0));
-	const uint32_t layers = info.views_layout == XRT_CONV_VIEWS_ARRAY && info.view_count > 0 ? info.view_count : 1;
+	                  (s->cfg->vk != NULL && (kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0) ||
+	                  (s->cfg->iosurface && (kinds & XRT_CONV_MEM_IOSURFACE) != 0 && layers == 1));
 
 	// Allocate the new sets; the previous ones go after the reply (§ wire).
 	uint32_t newsets[MAX_SETS][CONV_HOST_WIRE_OUT_COUNT];
@@ -603,6 +652,12 @@ handle_alloc_outputs(struct conv_host_serve *s, uint32_t rid, const void *payloa
 			oi.stream = a.stream;
 			oi.index = idx;
 			oi.role = role;
+			if (conv_host_wire_image_by_id(o.img.memory_kind)) {
+				// The macOS lane: the ID rides the record, no handle the frame.
+				xrt_conv_wire_pack_image(&o.img, role, o.iosurface_id, &oi.image);
+				(void)conv_host_chan_send(s->chan, CONV_HOST_MSG_OUTPUT_IMAGE, rid, &oi, sizeof(oi), NULL, 0);
+				continue;
+			}
 			xrt_conv_wire_pack_image(&o.img, role, 0, &oi.image);
 			const uint64_t h = o.img.memory_kind == XRT_CONV_MEM_CPU ? o.shm_handle : o.img.handle;
 			(void)conv_host_chan_send(s->chan, CONV_HOST_MSG_OUTPUT_IMAGE, rid, &oi, sizeof(oi), &h, 1);
@@ -1505,22 +1560,39 @@ dispatch(struct conv_host_serve *s, const struct conv_host_wire_frame *f, const 
 			return true;
 		}
 		const bool cpu = q.image.memory_kind == XRT_CONV_MEM_CPU;
-		if (!cpu && f->handle_count < 1) {
+		// The macOS lane: no handle rides the frame; shm_offset carries the ID (conv_host_wire.h).
+		const bool by_id = !cpu && conv_host_wire_image_by_id(q.image.memory_kind);
+		uint64_t by_id_handle = 0;
+		if (by_id) {
+#ifdef CONV_HOST_HAVE_IOSURFACE
+			if (s->cfg->iosurface) {
+				by_id_handle = (uint64_t)(uintptr_t)conv_host_iosurface_lookup(
+				    q.image.shm_offset, q.image.format, q.image.width, q.image.height);
+			}
+#endif
+			if (by_id_handle == 0) {
+				U_LOG_W("conversion host: image slot %u: IOSurface %llu not found or not as described",
+				        q.index, (unsigned long long)q.image.shm_offset);
+				r = XRT_ERROR_IPC_FAILURE;
+			}
+		} else if (!cpu && f->handle_count < 1) {
 			r = XRT_ERROR_IPC_FAILURE;
 		}
 		os_mutex_lock(&s->mtx);
 		struct in_image *in = &s->inputs[q.index];
 		if (r == XRT_SUCCESS) {
 			if (in->used) {
-				conv_host_handle_close(in->img.handle);
+				image_handle_release(in->img.memory_kind, in->img.handle);
 				conv_host_handle_close(in->sync_handle);
 			}
 			memset(in, 0, sizeof(*in));
 			uint64_t off = 0;
 			xrt_conv_wire_unpack_image(&q.image, &in->img, NULL, &off);
-			in->shm_offset = off;
+			in->shm_offset = by_id ? 0 : off;
 			uint32_t hi = 0;
-			if (!cpu) {
+			if (by_id) {
+				in->img.handle = by_id_handle; // the IOSurfaceRef: XRT_CONV_MEM_IOSURFACE in-process
+			} else if (!cpu) {
 				in->img.handle = f->handles[hi++];
 			}
 			if (hi < f->handle_count) {
@@ -1555,7 +1627,7 @@ dispatch(struct conv_host_serve *s, const struct conv_host_wire_frame *f, const 
 			os_mutex_lock(&s->mtx);
 			struct in_image *in = &s->inputs[q.index];
 			if (in->used) {
-				conv_host_handle_close(in->img.handle);
+				image_handle_release(in->img.memory_kind, in->img.handle);
 				conv_host_handle_close(in->sync_handle);
 				memset(in, 0, sizeof(*in));
 				r = XRT_SUCCESS;
@@ -2000,7 +2072,7 @@ out:
 	}
 	for (uint32_t i = 0; i < MAX_INPUTS; i++) {
 		if (s->inputs[i].used) {
-			conv_host_handle_close(s->inputs[i].img.handle);
+			image_handle_release(s->inputs[i].img.memory_kind, s->inputs[i].img.handle);
 			conv_host_handle_close(s->inputs[i].sync_handle);
 		}
 	}

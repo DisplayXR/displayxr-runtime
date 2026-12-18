@@ -135,6 +135,24 @@ conv_host_wire_adapter_id_from_uuid(const uint8_t uuid[16])
  */
 #define CONV_HOST_WIRE_VK_BUFFER_USAGE 0x3u
 
+/*!
+ * macOS GPU lane memory (XRT_CONV_MEM_IOSURFACE across the satellite boundary,
+ * both directions). An IOSurface cannot ride a Unix-socket frame (it is a Mach
+ * object, not a descriptor), so the image is a GLOBAL IOSurface
+ * (kIOSurfaceIsGlobal, the same rule as XR_DXR_lift's client IOSurfaces) and NO
+ * handle rides the frame: the wire image's shm_offset carries its IOSurfaceID,
+ * which the receiver resolves with IOSurfaceLookup and owns (CFRelease) from
+ * then on. Input slots (REGISTER_IMAGE) are the service's; outputs
+ * (OUTPUT_IMAGE) the host's, created with the pixel format of their
+ * XRT_CONV_FMT_* (a reader may check it). Sync: XRT_CONV_SYNC_NONE both ways,
+ * as the OPAQUE_FD lane: the writer's GPU work is finished at hand-over.
+ */
+static inline bool
+conv_host_wire_image_by_id(uint32_t memory_kind)
+{
+	return memory_kind == XRT_CONV_MEM_IOSURFACE;
+}
+
 //! Bytes of a forwarded log line, NUL-terminated.
 #define CONV_HOST_WIRE_LOG_MAX 480u
 
