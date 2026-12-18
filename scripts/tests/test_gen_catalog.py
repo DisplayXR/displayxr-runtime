@@ -2538,5 +2538,55 @@ class ProbeResolution(unittest.TestCase):
             self.assertEqual(leia["detect"][-1], rule)
 
 
+class MirrorUrlTest(unittest.TestCase):
+    """--mirror-base: a size-checked mirror copy is listed first, for signed GitHub assets only."""
+
+    BASE = "https://dl.example.test/gh"
+    GH = "https://github.com/LeiaInc/LeiaSR-Runtime/releases/download/v1.39.2/LeiaSR-Runtime-1.39.2-win64.exe"
+    API = "https://api.github.com/repos/LeiaInc/LeiaSR-Runtime/releases/assets/1"
+    MIRROR = BASE + "/LeiaInc/LeiaSR-Runtime/v1.39.2/LeiaSR-Runtime-1.39.2-win64.exe"
+
+    def asset(self, kind="authenticode", size=100):
+        return {"file": "LeiaSR-Runtime-1.39.2-win64.exe", "size": size, "sha256": "0" * 64,
+                "urls": [self.GH, self.API], "signature": {"kind": kind, "signer": "Leia, Inc."}}
+
+    def run_add(self, cat, sizes):
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return gen_catalog.add_mirror_urls(cat, self.BASE, head=lambda u: sizes.get(u))
+
+    def test_mirror_first_when_size_matches_in_items_and_externals(self):
+        item = self.asset()
+        ext = self.asset()
+        cat = {"items": [{"id": "a", "assets": {"windows-x64": item}},
+                         {"id": "b", "requires": [{"kind": "external", "asset": {"windows-x64": ext}}]}]}
+        listed = self.run_add(cat, {self.MIRROR: 100})
+        self.assertEqual(item["urls"], [self.MIRROR, self.GH, self.API])
+        self.assertEqual(ext["urls"], [self.MIRROR, self.GH, self.API])
+        self.assertEqual(len(listed), 2)
+
+    def test_not_listed_when_missing_or_wrong_size(self):
+        for sizes in ({}, {self.MIRROR: 99}):
+            a = self.asset()
+            self.run_add({"items": [{"assets": {"windows-x64": a}}]}, sizes)
+            self.assertEqual(a["urls"], [self.GH, self.API])
+
+    def test_ed25519_assets_are_left_alone(self):
+        a = self.asset(kind="ed25519")
+        self.run_add({"items": [{"assets": {"linux-x86_64": a}}]}, {self.MIRROR: 100})
+        self.assertEqual(a["urls"], [self.GH, self.API])
+
+    def test_idempotent_and_https_only(self):
+        a = self.asset()
+        cat = {"items": [{"assets": {"windows-x64": a}}]}
+        self.run_add(cat, {self.MIRROR: 100})
+        self.run_add(cat, {self.MIRROR: 100})
+        self.assertEqual(a["urls"].count(self.MIRROR), 1)
+        with self.assertRaises(ValueError):
+            gen_catalog.add_mirror_urls(cat, "http://dl.example.test/gh", head=lambda u: 100)
+
+    def test_mirror_url_for_ignores_non_release_urls(self):
+        self.assertIsNone(gen_catalog.mirror_url_for([self.API, "https://example.test/x.exe"], self.BASE))
+
+
 if __name__ == "__main__":
     unittest.main()

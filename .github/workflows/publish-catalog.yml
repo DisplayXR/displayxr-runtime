@@ -148,7 +148,8 @@ jobs:
               --out out \
               --download-dir "$RUNNER_TEMP/catalog-dl" \
               --previous https://updates.displayxr.org/catalog/v1/stable.json \
-              --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json "$@"
+              --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json \
+              --mirror-base https://dl.displayxr.org/gh "$@"
           }
           v2_generated=false
           if [ "$PUBLISH_V2" = "true" ]; then
