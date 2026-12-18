@@ -1977,8 +1977,8 @@ def parse_sha256sums(text):
 # copy of https://github.com/<o>/<r>/releases/download/<tag>/<file> lives at
 # <base>/<o>/<r>/<tag>/<file>. dxr-get tries `urls` in order and moves on only when a
 # host fails, never when it is merely slow, so a mirror is listed FIRST. It is listed
-# only when it answers with exactly the asset's size; the asset's sha256 and signature
-# are checked by the client whichever URL served it. Only Authenticode assets: an
+# only when it serves exactly the asset's bytes (size and sha256, checked here: dxr-get
+# stops at a hash mismatch rather than trying the next URL). Only Authenticode assets: an
 # ed25519 asset's `.sig` beside each URL is not mirrored.
 GITHUB_RELEASE_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/download/([^/?#]+)/([^/?#]+)$")
@@ -1993,39 +1993,50 @@ def mirror_url_for(urls, base):
     return None
 
 
-def head_size(url, timeout=20):
-    """Content-Length of a HEAD on url, or None when it does not answer 200."""
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "displayxr-gen-catalog"})
+def mirror_matches(url, size, sha256, timeout=120):
+    """True when url serves exactly `size` bytes hashing to `sha256`. The copy is
+    downloaded and hashed here, because dxr-get stops at a hash mismatch instead of
+    trying its next URL: a damaged mirror copy must never be listed first."""
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    h, n = hashlib.sha256(), 0
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            if r.status != 200:
-                return None
-            n = r.headers.get("Content-Length")
-            return int(n) if n is not None and n.isdigit() else None
+            if r.status != 200 or r.headers.get("Content-Length") != str(size):
+                return False
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > size:
+                    return False
+                h.update(chunk)
     except (urllib.error.URLError, OSError, ValueError):
-        return None
+        return False
+    return n == size and h.hexdigest() == sha256
 
 
-def add_mirror_urls(catalog2, base, head=head_size):
+def add_mirror_urls(catalog2, base, check=mirror_matches):
     """Put the mirror copy first in every Authenticode asset's `urls` (items and external
-    prerequisites) when the mirror holds a file of the asset's size. Returns the files listed."""
+    prerequisites) when the mirror serves the asset's exact bytes (size and sha256).
+    Returns (listed, missing): file names."""
     if not base.startswith("https://"):
         raise ValueError("--mirror-base must be an https URL")
-    listed = []
+    listed, missing = [], []
 
     def visit(o):
         if isinstance(o, dict):
             sig = o.get("signature")
             if (isinstance(o.get("urls"), list) and isinstance(o.get("size"), int)
+                    and isinstance(o.get("sha256"), str)
                     and isinstance(sig, dict) and sig.get("kind") == "authenticode"):
                 url = mirror_url_for(o["urls"], base)
                 if url and url not in o["urls"]:
-                    got = head(url)
-                    if got == o["size"]:
+                    if check(url, o["size"], o["sha256"]):
                         o["urls"] = [url] + o["urls"]
                         listed.append(o.get("file") or url)
-                    elif got is not None:
-                        warn(f"mirror: {url} is {got} bytes, not {o['size']}; not listed")
+                    else:
+                        missing.append(o.get("file") or url)
             for v in o.values():
                 visit(v)
         elif isinstance(o, list):
@@ -2033,8 +2044,10 @@ def add_mirror_urls(catalog2, base, head=head_size):
                 visit(v)
 
     visit(catalog2)
-    info(f"mirror {base}: {', '.join(listed) or 'no files'}")
-    return listed
+    info(f"mirror {base}: listed {', '.join(listed) or 'no files'}")
+    if missing:
+        info(f"mirror {base}: not (yet) there or not matching: {', '.join(missing)}")
+    return listed, missing
 
 
 def fetch_text_url(url, limit=1 << 20):
@@ -2791,7 +2804,11 @@ def cmd_generate(args):
         catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
                                     external_assets=external_assets, probe=probe)
         if getattr(args, "mirror_base", None):
-            add_mirror_urls(catalog2, args.mirror_base)
+            _, missing = add_mirror_urls(catalog2, args.mirror_base)
+            # The publish workflow re-runs while copies are still on their way.
+            os.makedirs(args.out_v2, exist_ok=True)
+            with open(os.path.join(args.out_v2, "mirror-pending.txt"), "w", encoding="utf-8") as f:
+                f.write("".join(f"mirror:{m}\n" for m in missing))
         problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))
