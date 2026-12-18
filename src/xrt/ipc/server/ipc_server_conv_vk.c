@@ -195,22 +195,33 @@ ipc_server_conv_attach_vk(struct xrt_system_compositor *xsysc)
 	gpu.nominal_z_m = xsysc->info.nominal_viewer_z_m;
 	struct vk_conv_gpu_caps caps;
 	vk_conv_gpu_get_caps(g_conv_vk.glue, &caps);
-	// The satellite GPU lane (OPAQUE_FD both ways, linear): providers that
-	// import OPAQUE_FD get GPU inputs / targets; the host is spawned on this
-	// device (--adapter-luid = the folded deviceUUID) and allocates its outputs
-	// there. Off: every satellite on the CPU lane, as before.
-	const bool sat_gpu = satellite_gpu_enabled() && (caps.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) != 0;
+	// The satellite GPU lane: providers that import the lane's kind get GPU
+	// inputs / targets; the host is spawned with --adapter-luid = the folded
+	// deviceUUID and allocates its outputs in that kind. Linux: OPAQUE_FD both
+	// ways, linear, on this device. macOS: GLOBAL IOSurfaces both ways, sent by
+	// ID (conv_host_wire.h; MoltenVK exports no OPAQUE_FD). Off: every
+	// satellite on the CPU lane, as before.
+#ifdef XRT_OS_MACOS
+	const uint32_t lane_kind = XRT_CONV_MEM_IOSURFACE;
+	const char *lane_desc = "IOSurface, global, by ID";
+#else
+	const uint32_t lane_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+	const char *lane_desc = "OPAQUE_FD, linear";
+#endif
+	const bool sat_gpu = satellite_gpu_enabled() && (caps.memory_kinds & lane_kind) != 0;
 	gpu.adapter_luid = sat_gpu ? vk_conv_gpu_adapter_id(g_conv_vk.glue) : 0;
 	if (sat_gpu && gpu.adapter_luid != 0) {
-		vk_conv_gpu_set_provider_kinds(g_conv_vk.glue, XRT_CONV_MEM_VK_OPAQUE_FD);
+		vk_conv_gpu_set_provider_kinds(g_conv_vk.glue, lane_kind);
 		gpu.host_lane_create = host_lane_create;
 		gpu.host_lane_ud = g_conv_vk.glue;
-		U_LOG_W("[conv] Vulkan glue: satellite GPU lane on (OPAQUE_FD, linear; adapter id %016llx)",
+		U_LOG_W("[conv] Vulkan glue: satellite GPU lane on (%s; adapter id %016llx)", lane_desc,
 		        (unsigned long long)gpu.adapter_luid);
 	} else {
 		gpu.adapter_luid = 0;
 		U_LOG_W("[conv] Vulkan glue: satellite GPU lane off (%s): satellites on the CPU lane",
-		        !satellite_gpu_enabled() ? "DXR_CONV_SATELLITE_GPU=0" : "no OPAQUE_FD export");
+		        !satellite_gpu_enabled() ? "DXR_CONV_SATELLITE_GPU=0"
+		                                 : (lane_kind == XRT_CONV_MEM_IOSURFACE ? "no IOSurface export"
+		                                                                        : "no OPAQUE_FD export"));
 	}
 
 	U_LOG_W(
