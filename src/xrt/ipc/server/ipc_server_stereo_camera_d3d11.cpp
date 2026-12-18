@@ -237,17 +237,25 @@ scam_d3d11_ring_create(struct scam_d3d11_device *d, uint32_t format, uint32_t wi
 	default: return nullptr;
 	}
 
-	if (d == nullptr || d->device == nullptr) {
+	if (d == nullptr) {
 		return nullptr;
 	}
 	struct scam_d3d11_ring *r = new (std::nothrow) scam_d3d11_ring();
 	if (r == nullptr) {
 		return nullptr;
 	}
-	r->device = d->device;
-	r->device->AddRef();
-	r->context = d->context;
-	r->context->AddRef();
+	{
+		// device_get may replace a removed device in this slot meanwhile.
+		std::lock_guard<std::mutex> lk(g_devices_mutex);
+		if (d->device == nullptr) {
+			delete r;
+			return nullptr;
+		}
+		r->device = d->device;
+		r->device->AddRef();
+		r->context = d->context;
+		r->context->AddRef();
+	}
 	r->format = f;
 	// The adapter the device is really on (LUID 0 asked for the default one).
 	IDXGIDevice *dd = nullptr;
@@ -458,6 +466,12 @@ scam_d3d11_ring_draw_planes(
 	release_com(srv[0]);
 	release_com(srv[1]);
 	return 1;
+}
+
+extern "C" bool
+scam_d3d11_ring_lost(const struct scam_d3d11_ring *r)
+{
+	return FAILED(r->device->GetDeviceRemovedReason());
 }
 
 extern "C" void

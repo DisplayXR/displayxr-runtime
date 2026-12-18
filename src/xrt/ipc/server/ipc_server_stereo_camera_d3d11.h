@@ -62,6 +62,10 @@ int
 scam_d3d11_ring_draw_planes(
     struct scam_d3d11_ring *r, uint32_t slot, void *device, void *planes[2], uint64_t *out_value);
 
+//! The ring's device was removed (a GPU reset): nothing it writes reaches the client.
+bool
+scam_d3d11_ring_lost(const struct scam_d3d11_ring *r);
+
 //! The client acquired the frame of @p value from @p slot: not rewritten until released.
 void
 scam_d3d11_ring_acquired(struct scam_d3d11_ring *r, uint32_t slot, uint64_t value);

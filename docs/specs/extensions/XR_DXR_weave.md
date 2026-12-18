@@ -671,7 +671,12 @@ checks the fence once, just before it reads the input:
 | not reached, an output exists at this size | the input is not read; the submit succeeds and the previous woven output stands (present it again, or skip that frame). The submit still gets a new `fenceValue`, and present feedback (v21) and the display time (v23) key on it like on a woven submit |
 | not reached, no output at this size (the first submit, or the first after a resize) | checked again after the output is made and the input imported, just before the input would be read. Reached: woven. Still not reached: the submit is refused (`XR_ERROR_RUNTIME_FAILURE`, non-fatal). The runtime never reads an input whose fence is not reached, so it never weaves an unfinished frame. The caller keeps showing what it has (for example its last woven output, stretched to the new size) until a later submit is woven |
 
-A submit whose input has a keyed mutex is refused. With `DXR_WEAVE_GPU_TIMING=1` in the
+A frame split over several submits is skipped whole once its first submit (`firstChunk`) is:
+its later chunks are skipped too, even when their inputs are ready, so the previous complete frame
+stands. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
+boundary by the first repeat of an input texture, which rotating inputs break, so a fenced caller
+there sets `firstChunk` on each frame's first submit; a fenced single-rect submit from a session
+that never set it is refused. A submit whose input has a keyed mutex is refused. With `DXR_WEAVE_GPU_TIMING=1` in the
 service's environment the 5-second timing line counts `stale` (inputs not ready, previous output
 reused) and `unready` (inputs not ready with nothing woven at this size, refused; also counted
 in `refused`).

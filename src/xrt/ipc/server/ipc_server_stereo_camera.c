@@ -613,6 +613,12 @@ struct scam_stream
 	//! returns, so it is closed on the next call / stream destroy.
 	HANDLE sent_wake_dup;
 #endif
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	//! Duplicates of the ring's handles handed to the last get_d3d11 reply, for
+	//! the same reason: the ring may be destroyed by the camera thread before
+	//! the dispatch sends them. Closed on the next call / stream destroy.
+	HANDLE sent_d3d11_dup[SCAM_D3D11_RING_SLOTS + 2];
+#endif
 
 	// stats
 	float delivered_rate;
@@ -4177,6 +4183,9 @@ frame_arrived_locked(struct ipc_server_stereo_camera *m,
 	return true;
 }
 
+static void
+stream_end_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, uint32_t reason);
+
 /*!
  * Fan a source frame out to every started ring stream of @p cam (a granted
  * GPU-buffer stream takes GPU frames only, gpu_frame_locked).
@@ -4275,6 +4284,16 @@ publish_locked(struct ipc_server_stereo_camera *m,
 			cpitches[0] = sl.pitch[0];
 			cpitches[1] = sl.plane_count > 1 ? sl.pitch[1] : 0;
 		}
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+		// A reset GPU writes nothing: end the stream rather than hand out ready
+		// values for textures that never change.
+		if (s->d3d != NULL && scam_d3d11_ring_lost(s->d3d)) {
+			U_LOG_W("stereo camera %llu: stream %llu D3D11 device removed - stream ended (TRANSPORT_LOST)",
+			        (unsigned long long)cam->camera_id, (unsigned long long)s->id);
+			stream_end_locked(m, s, XRT_STEREO_CAMERA_END_TRANSPORT_LOST);
+			continue;
+		}
+#endif
 		int32_t slot;
 		uint64_t d3d_value = 0;
 		bool d3d_drawn = false;
@@ -9322,6 +9341,19 @@ stream_end_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s, uin
 	}
 }
 
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+static void
+sent_d3d11_close(struct scam_stream *s)
+{
+	for (uint32_t i = 0; i < SCAM_D3D11_RING_SLOTS + 2; i++) {
+		if (s->sent_d3d11_dup[i] != NULL) {
+			CloseHandle(s->sent_d3d11_dup[i]);
+			s->sent_d3d11_dup[i] = NULL;
+		}
+	}
+}
+#endif
+
 static void
 stream_destroy_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s)
 {
@@ -9340,6 +9372,9 @@ stream_destroy_locked(struct ipc_server_stereo_camera *m, struct scam_stream *s)
 		s->map = NULL;
 	}
 	stream_free_storage(s);
+#ifdef XRT_HAVE_STEREO_CAMERA_D3D11
+	sent_d3d11_close(s);
+#endif
 	memset(s, 0, sizeof(*s));
 	s->section = XRT_SHMEM_HANDLE_INVALID;
 	s->section_ro = XRT_SHMEM_HANDLE_INVALID;
@@ -10698,8 +10733,15 @@ ipc_handle_stereo_camera_stream_get_d3d11(volatile struct ipc_client_state *ics,
 	if (s->d3d != NULL && max_handle_count >= SCAM_D3D11_RING_SLOTS + 2) {
 		void *h[SCAM_D3D11_RING_SLOTS + 2];
 		scam_d3d11_ring_describe(s->d3d, &out_info->adapter_luid, &out_info->dxgi_format, h);
+		sent_d3d11_close(s);
 		for (uint32_t i = 0; i < SCAM_D3D11_RING_SLOTS + 2; i++) {
-			out_handles[i] = h[i]; // the dispatch duplicates them into the peer; ours stay open
+			if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)h[i], GetCurrentProcess(),
+			                     &s->sent_d3d11_dup[i], 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+				sent_d3d11_close(s);
+				os_mutex_unlock(&m->lock);
+				return XRT_ERROR_IPC_FAILURE;
+			}
+			out_handles[i] = s->sent_d3d11_dup[i]; // the dispatch duplicates them into the peer
 		}
 		*out_handle_count = SCAM_D3D11_RING_SLOTS + 2;
 		out_info->granted = 1;

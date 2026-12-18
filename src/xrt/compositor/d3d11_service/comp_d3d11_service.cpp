@@ -882,6 +882,13 @@ struct d3d11_client_render_resources
 	struct svc_weave_pf_route            *weave_pf_reports;
 	uint32_t                              weave_output_w;
 	uint32_t                              weave_output_h;
+	//! v24: the output holds a weave at its size (a skipped submit may stand it in).
+	bool weave_output_woven;
+	//! v24: a frame's first submit was skipped: its later submits are skipped too.
+	bool weave_frame_skip;
+	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
+	//! so the next woven submit cannot be "unchanged" against it.
+	bool weave_overlay_dirty;
 
 	//! Spec-v3 batched weave (#625): ONE window-sized 2x1 SBS atlas the batch
 	//! rects are stretch-blitted into (each rect's L|R halves land at the
@@ -31925,6 +31932,7 @@ weave_ensure_output(struct d3d11_service_compositor *c, uint32_t w, uint32_t h)
 	}
 	c->render.weave_output_w = w;
 	c->render.weave_output_h = h;
+	c->render.weave_output_woven = false;
 	U_LOG_W("#625 weave: server output %ux%u shared texture + service→caller fence ready", w, h);
 	return true;
 }
@@ -33635,7 +33643,8 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// XR_DXR_weave v14: consumed FIRST, so no exit path below can leave a stale
 	// "unchanged" for the next submit (per submit, no latch).
-	const bool ov_unchanged = c->render.weave_overlay_unchanged_next;
+	const bool ov_unchanged = c->render.weave_overlay_unchanged_next && !c->render.weave_overlay_dirty;
+	c->render.weave_overlay_dirty = true; // until this submit is woven
 	c->render.weave_overlay_unchanged_next = false;
 	const float ov_filter_strength = c->render.weave_overlay_filter_strength_next;
 	c->render.weave_overlay_filter_strength_next = -1.0f;
@@ -33949,10 +33958,33 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// the input. The output fence is still advanced, with no read of it queued.
 	// With nothing woven at this size (first submit, or after a resize) nothing
 	// can stand in: the fence is checked again after the output and the import.
+	//
+	// A frame split over several submits (firstChunk) is skipped whole once its
+	// first submit is: weaving its later chunks alone would leave the previous
+	// frame's content around them, as the first chunk carries the clear.
+	//
+	// The legacy single-rect path finds the frame boundary by the first repeat
+	// of an input texture, which a rotating fenced input breaks: such a caller
+	// must mark each frame's first submit.
+	if (in_fence_value != 0 && (layout == nullptr || layout->view_count == 0) && rect_count == 0 &&
+	    !weave_frame_first && !c->render.weave_saw_frame_first) {
+		static std::atomic_flag s_logged = ATOMIC_FLAG_INIT;
+		if (!s_logged.test_and_set()) {
+			U_LOG_E("weave v24: a fenced single-rect submit without firstChunk - refused (logged once)");
+		}
+		return false;
+	}
 	const bool in_ready = in_fence_value == 0 || c->render.weave_in_fence->GetCompletedValue() >= in_fence_value;
-	const bool have_output_at_size = c->render.weave_output_texture != nullptr &&
+	const bool have_output_at_size = c->render.weave_output_texture != nullptr && c->render.weave_output_woven &&
 	                                 c->render.weave_output_w == win_w && c->render.weave_output_h == win_h;
-	if (!in_ready && have_output_at_size) {
+	if (weave_frame_first) {
+		c->render.weave_frame_skip = false;
+	}
+	const bool skip_rest = in_fence_value != 0 && !weave_frame_first && c->render.weave_frame_skip;
+	if ((!in_ready || skip_rest) && have_output_at_size) {
+		if (weave_frame_first) {
+			c->render.weave_frame_skip = true;
+		}
 		c->render.weave_cpu_stale++;
 		refused_counter.accepted = true;
 		c->render.weave_fence_value++;
@@ -34060,17 +34092,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		in_srv = c->render.weave_in_ring_srv[k].get();
 
 		// The late check: still not ready, so the submit is refused (the caller
-		// keeps showing what it has). The output just made at this size is
-		// dropped: it was never woven, so a later skipped submit must not stand
-		// it in.
+		// keeps showing what it has).
 		if (!in_ready && c->render.weave_in_fence->GetCompletedValue() < in_fence_value) {
 			c->render.weave_cpu_unready++;
-			if (c->render.weave_output_handle != nullptr) {
-				CloseHandle(c->render.weave_output_handle);
-				c->render.weave_output_handle = nullptr;
-			}
-			c->render.weave_output_rtv.reset();
-			c->render.weave_output_texture.reset();
 			return false;
 		}
 	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&
@@ -34949,6 +34973,8 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	c->render.weave_fence_value++;
 	// v21: the caller's present feedback names this frame by this value.
 	svc_weave_pf_record(c, &c->render.weave_pf_weave, c->render.weave_fence_value);
+	c->render.weave_output_woven = true;
+	c->render.weave_overlay_dirty = false;
 	sys->context->Signal(c->render.weave_fence.get(), c->render.weave_fence_value);
 	sys->context->Flush();
 

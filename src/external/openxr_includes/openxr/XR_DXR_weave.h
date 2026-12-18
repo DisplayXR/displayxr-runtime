@@ -1319,7 +1319,12 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
  *    this size (the first submit, or the first after a resize) the runtime
  *    checks again just before it would read the input; still not reached, the
  *    submit is refused (XR_ERROR_RUNTIME_FAILURE, non-fatal) and the caller
- *    keeps showing what it has until a later submit is woven. A skipped
+ *    keeps showing what it has until a later submit is woven. A frame split
+ *    over several submits is skipped whole once its first submit
+ *    (XrWeaveSubmitInfoDXR::firstChunk) is. On the single-rect path (no atlas
+ *    layout, no rects) the caller sets firstChunk on each frame's first
+ *    submit, or a fenced submit is refused: rotating inputs hide the frame
+ *    boundary the runtime otherwise infers there. A skipped
  *    submit's fenceValue names the standing output for present feedback (v21)
  *    and the display time (v23), like a woven one.
  *  - RELEASE. Every submit returns a new @c fenceValue, read or not. Once
