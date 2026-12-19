@@ -126,3 +126,64 @@ TEST_CASE("metal present timing: predictor horizon from host-clock presents")
 	CHECK(pf.grid.period_ns + 1000 >= P);
 	CHECK(pf.grid.period_ns <= P + 1000);
 }
+
+/*
+ * #3074 review point 3: drawables that are never reported (presentedTime 0,
+ * or a handler that never runs) must not hold the predictor. Their sequence
+ * numbers are overwritten in the ring (comp_weave_pf_record, slot = seq % 64),
+ * a report for an overwritten one is rejected as unknown, and with no accepted
+ * report for COMP_WEAVE_PF_STALE_NS every predictor answers 0 (the DP's own
+ * default), after which the window restarts rather than mixing in the old period.
+ */
+TEST_CASE("metal present timing: unreported drawables age out")
+{
+	const uint64_t P60 = 16666667ULL;
+	const uint64_t P120 = 8333333ULL;
+	const uint64_t t0 = 1000ULL * S;
+	comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	uint64_t seq = 0;
+	uint64_t now = t0;
+
+	auto weave = [&](uint64_t period) {
+		now += period;
+		const comp_weave_pf_statement all = comp_weave_pf_state_all(&pf, now, now, false, 200 * MS);
+		seq++;
+		comp_weave_pf_record_weave(&pf, seq, now, all.scanout_ns[COMP_WEAVE_PF_GRID], &all, false);
+		return all;
+	};
+
+	// Steady 60 Hz, every frame reported two periods after its weave.
+	for (int i = 0; i < 100; i++) {
+		weave(P60);
+		REQUIRE(comp_weave_pf_report(&pf, seq, (int64_t)(now + 2 * P60), now) == COMP_WEAVE_PF_ACCEPTED);
+	}
+	const uint64_t first_unreported = seq + 1;
+	REQUIRE(pf.grid.period_ns + 1000 >= P60);
+	REQUIRE(comp_weave_pf_predict(&pf, now) != 0);
+
+	// 200 weaves whose drawables never report (more than the 64-entry ring,
+	// and > 1 s of 60 Hz frames).
+	for (int i = 0; i < 200; i++) {
+		weave(P60);
+	}
+	// Nothing published: every predictor is unknown, the DP keeps its default.
+	const comp_weave_pf_statement stale = weave(P60);
+	for (uint32_t k = 0; k < COMP_WEAVE_PF_PREDICTORS; k++) {
+		CHECK(stale.scanout_ns[k] == 0);
+	}
+	CHECK(comp_weave_pf_predict(&pf, now) == 0);
+	// A late report for an unreported sequence that has wrapped out of the ring
+	// is rejected, not matched to the weave that reuses its slot.
+	CHECK(comp_weave_pf_report(&pf, first_unreported, (int64_t)(now + P60), now) == COMP_WEAVE_PF_REJECTED_UNKNOWN);
+
+	// Reports resume at another rate (120 Hz): the old 60 Hz era does not hold
+	// the prediction; the new period and residual take over.
+	for (int i = 0; i < 60; i++) {
+		weave(P120);
+		REQUIRE(comp_weave_pf_report(&pf, seq, (int64_t)(now + 2 * P120), now) == COMP_WEAVE_PF_ACCEPTED);
+	}
+	CHECK(comp_weave_pf_predict(&pf, now) == 2 * P120);
+	CHECK(pf.grid.period_ns + 1000 >= P120);
+	CHECK(pf.grid.period_ns <= P120 + 1000);
+}

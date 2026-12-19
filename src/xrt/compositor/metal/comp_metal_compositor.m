@@ -166,6 +166,23 @@ struct metal_present_feedback
 	bool bad_logged;           //!< "every horizon out of bounds" written for this episode
 };
 
+/*!
+ * The screen the window is on, as the commit thread may read it. AppKit
+ * (NSView.window, NSWindow.screen, NSScreen.deviceDescription) is main-thread
+ * only, so a block queued on the main queue at most once a second fills these
+ * atomics; the commit thread only calls the thread-safe CGDisplay* functions on
+ * the cached display ID. Reference-counted like @ref metal_present_feedback: a
+ * queued block holds its own reference and may run after the compositor is
+ * gone (it then touches only this box and the view / window it retained).
+ */
+struct metal_screen_cache
+{
+	atomic_int refs;
+	_Atomic uint32_t display_id; //!< CGDirectDisplayID of the window's screen, 0 = unknown
+	_Atomic uint32_t max_fps;    //!< NSScreen.maximumFramesPerSecond, 0 = unknown
+	atomic_bool in_flight;       //!< a refresh block is queued on main
+};
+
 /*
  *
  * Metal compositor structure
@@ -366,6 +383,8 @@ struct comp_metal_compositor
 	float display_refresh_rate;
 	//! Last time the refresh rate was read (commit thread).
 	uint64_t refresh_checked_ns;
+	//! The window's screen, read on the main thread (metal_update_refresh_rate).
+	struct metal_screen_cache *screen_cache;
 
 	//! #206 on macOS: present feedback -> the DP's predicted scanout. NULL when
 	//! switched off (DXR_WEAVE_PRESENT_FEEDBACK=0) or not applicable
@@ -2298,6 +2317,11 @@ metal_compositor_predict_frame(struct xrt_compositor *xc,
 	int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
+	// SCOPE NOTE (#206 on macOS): the app's predicted display time is still a
+	// fixed two-period guess (now with the screen's real period). The present
+	// feedback (metal_pf_*) only sets the DP's weave->scanout horizon; it does
+	// NOT feed this value, so xrLocateViews at the app's display time is not
+	// measured-accurate. Deliberately out of scope; see PR #3074.
 	*out_predicted_display_time_ns = now_ns + period_ns * 2;
 	*out_predicted_display_period_ns = period_ns;
 	*out_wake_time_ns = now_ns;
@@ -2327,6 +2351,7 @@ metal_compositor_wait_frame(struct xrt_compositor *xc,
 	*out_frame_id = c->frame_id;
 
 	int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	// Same fixed two-period guess as predict_frame; see the scope note there.
 	*out_predicted_display_time_ns = now_ns + period_ns * 2;
 	*out_predicted_display_period_ns = period_ns;
 
@@ -5240,11 +5265,26 @@ metal_apply_mode_key(struct comp_metal_compositor *c, bool toggle, int selected,
 //! Period of the debug summary line.
 #define METAL_PF_LOG_PERIOD_NS ((uint64_t)U_TIME_1S_IN_NS)
 
+static void
+metal_screen_cache_release(struct metal_screen_cache *sc)
+{
+	if (sc != NULL && atomic_fetch_sub(&sc->refs, 1) == 1) {
+		free(sc);
+	}
+}
+
 /*!
  * The refresh rate of the screen the window is on, re-read at most once a
- * second. No AppKit notification reaches the commit thread cheaply, so a mode
- * change or a move to another screen is picked up within a second. Without a
- * window on a screen (headless, hosted) the last value (60 at start) stays.
+ * second (no AppKit notification reaches the commit thread cheaply, so a mode
+ * change or a move to another screen is picked up within a second or two).
+ *
+ * Threading: the screen is looked up ON THE MAIN THREAD by a block queued here
+ * (at most one in flight), which stores the CGDirectDisplayID and
+ * maximumFramesPerSecond in @ref metal_screen_cache atomics. This thread reads
+ * only those and the thread-safe CGDisplayCopyDisplayMode. The first second
+ * therefore uses the previous value (60 at start); if the app never runs the
+ * main queue, it stays at 60. Without a window on a screen (headless, hosted)
+ * the last value stays too.
  */
 static void
 metal_update_refresh_rate(struct comp_metal_compositor *c, uint64_t now_ns)
@@ -5253,27 +5293,46 @@ metal_update_refresh_rate(struct comp_metal_compositor *c, uint64_t now_ns)
 		return;
 	}
 	c->refresh_checked_ns = now_ns;
-
-	NSWindow *win = c->view != nil ? c->view.window : c->window;
-	NSScreen *screen = win != nil ? win.screen : nil;
-	if (screen == nil) {
+	struct metal_screen_cache *sc = c->screen_cache;
+	if (sc == NULL) {
 		return;
 	}
-	CGDirectDisplayID did = 0;
+
+	// Ask the main thread for the screen (for the NEXT check). The block
+	// retains the view and window it captures (block copy), and the box.
+	NSView *view = c->view;
+	NSWindow *window = c->window;
+	if ((view != nil || window != nil) && !atomic_exchange(&sc->in_flight, true)) {
+		atomic_fetch_add(&sc->refs, 1);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSWindow *win = view != nil ? view.window : window;
+			NSScreen *screen = win != nil ? win.screen : nil;
+			if (screen != nil) {
+				NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+				atomic_store(&sc->display_id, num != nil ? (uint32_t)num.unsignedIntValue : 0u);
+				uint32_t fps = 0;
+				if (@available(macOS 12.0, *)) {
+					const NSInteger m = screen.maximumFramesPerSecond;
+					fps = m > 0 ? (uint32_t)m : 0u;
+				}
+				atomic_store(&sc->max_fps, fps);
+			}
+			atomic_store(&sc->in_flight, false);
+			metal_screen_cache_release(sc);
+		});
+	}
+
+	const CGDirectDisplayID did = (CGDirectDisplayID)atomic_load(&sc->display_id);
+	if (did == 0) {
+		return; // not looked up yet, or no screen: keep the last value
+	}
 	double mode_hz = 0.0;
-	NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
-	if (num != nil) {
-		did = (CGDirectDisplayID)num.unsignedIntValue;
-		CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
-		if (mode != NULL) {
-			mode_hz = CGDisplayModeGetRefreshRate(mode); // 0 on many built-in panels
-			CGDisplayModeRelease(mode);
-		}
+	CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+	if (mode != NULL) {
+		mode_hz = CGDisplayModeGetRefreshRate(mode); // 0 on many built-in panels
+		CGDisplayModeRelease(mode);
 	}
-	double max_fps = 0.0;
-	if (@available(macOS 12.0, *)) {
-		max_fps = (double)screen.maximumFramesPerSecond;
-	}
+	const double max_fps = (double)atomic_load(&sc->max_fps);
 	const float hz = (float)comp_metal_pick_refresh_hz(mode_hz, max_fps);
 
 	os_mutex_lock(&c->mutex);
@@ -7353,6 +7412,9 @@ metal_compositor_destroy(struct xrt_compositor *xc)
 	// flight holds its own and frees the box when it runs.
 	metal_pf_release(c->present_fb);
 	c->present_fb = NULL;
+	// A refresh block still queued on main holds its own reference.
+	metal_screen_cache_release(c->screen_cache);
+	c->screen_cache = NULL;
 
 	free(c);
 }
@@ -7912,6 +7974,11 @@ comp_metal_compositor_create(struct xrt_device *xdev,
 	// session); after the last failure return, which frees c without it.
 	if (c->shared_texture == nil && c->metal_layer != nil) {
 		c->present_fb = metal_pf_create(); // NULL = off (DXR_WEAVE_PRESENT_FEEDBACK=0)
+	}
+	// The window's screen for the refresh rate (main-thread lookups, refcounted).
+	c->screen_cache = U_TYPED_CALLOC(struct metal_screen_cache);
+	if (c->screen_cache != NULL) {
+		atomic_init(&c->screen_cache->refs, 1);
 	}
 
 	*out_xc = &c->base;
