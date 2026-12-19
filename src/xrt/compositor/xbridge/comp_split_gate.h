@@ -464,6 +464,99 @@ comp_split_gate_env_test_fail_stage_a(void);
 enum comp_split_ingress_policy
 comp_split_gate_env_ingress_policy(void);
 
+/*
+ *
+ * Placement: which adapter weaves and presents a window (ADR-047 Amendment 11).
+ *
+ */
+
+/*!
+ * @name Placement tokens (ADR-047 Amendment 11)
+ *
+ * Short reasons for a placement that follows the window's screen. They ride the
+ * same `reason=` field as the COMP_SPLIT_REASON_* tokens.
+ * @{
+ */
+//! The window's screen is scanned out by the render adapter: weave and present there.
+#define COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER "window_screen_is_render"
+//! The window's screen is scanned out by another adapter than the output side is on.
+#define COMP_PLACEMENT_REASON_WINDOW_SCREEN_ADAPTER "window_screen_adapter"
+//! A move was due but this route cannot make it mid-session; the placement stays.
+#define COMP_PLACEMENT_REASON_PINNED "placement_pinned"
+/*! @} */
+
+//! What @ref comp_placement_evaluate decided.
+enum comp_placement_verdict
+{
+	//! Nothing to do: the output side is where the rule wants it, or the rule is off.
+	COMP_PLACEMENT_KEEP = 0,
+	//! Move weave and present to the render adapter (no adapter crossing).
+	COMP_PLACEMENT_MOVE_TO_RENDER,
+	//! Move weave and present to @ref comp_placement_result::target_luid.
+	COMP_PLACEMENT_MOVE_TO_ADAPTER,
+};
+
+/*!
+ * Inputs of the placement decision. LUIDs are packed the way
+ * `d3d_scanout_adapter_luid` and `VkPhysicalDeviceIDProperties::deviceLUID`
+ * pack them; 0 = unknown.
+ */
+struct comp_placement_inputs
+{
+	//! `DXR_WEAVE_FOLLOW_SCREEN` is not a false spelling (@ref comp_split_gate_env_follow_screen).
+	bool follow;
+	//! `DXR_WEAVE_ON_SCANOUT` is not a false spelling (@ref comp_split_gate_env_requested).
+	bool split_requested;
+	//! The desktop's screens are scanned out by more than one adapter.
+	bool adapters_distinct;
+	//! The adapter the app renders on.
+	uint64_t render_luid;
+	//! The adapter that scans out the screen holding most of the window.
+	uint64_t majority_luid;
+	//! The adapter the output side (weaver + presenter) is on now; the render
+	//! adapter's LUID when the session is not split.
+	uint64_t current_out_luid;
+	//! Monotonic now, and the time of the last placement change (0 = never).
+	uint64_t now_ns;
+	uint64_t last_change_ns;
+	//! Shortest time between two changes; 0 = no limit.
+	uint64_t min_interval_ns;
+};
+
+//! The placement verdict: pure data.
+struct comp_placement_result
+{
+	enum comp_placement_verdict verdict;
+	//! The adapter to move to (MOVE_TO_RENDER: the render adapter); 0 on KEEP.
+	uint64_t target_luid;
+	//! A placement or split token for the log; never NULL.
+	const char *reason;
+	//! KEEP only because @ref comp_placement_inputs::min_interval_ns has not
+	//! passed: the caller asks again later with the same inputs.
+	bool deferred;
+};
+
+/*!
+ * ADR-047 Amendment 11: where should the output side of a window be?
+ *
+ * The rule is "the adapter that scans out the screen holding most of the
+ * window". This function only compares; the caller resolves the screen, its
+ * adapter and the hysteresis. Unknown inputs, a single scanout adapter and
+ * either kill switch all answer KEEP, which is the behaviour before the
+ * amendment.
+ */
+void
+comp_placement_evaluate(const struct comp_placement_inputs *inputs, struct comp_placement_result *out_result);
+
+/*!
+ * `DXR_WEAVE_FOLLOW_SCREEN` through the settings chain: false only for a false
+ * spelling (@ref comp_split_gate_parse_requested). Default ON. `=0` decides the
+ * output adapter once, at session create, from the session panel, exactly as
+ * before ADR-047 Amendment 11. Latched on first call.
+ */
+bool
+comp_split_gate_env_follow_screen(void);
+
 #ifdef __cplusplus
 }
 #endif

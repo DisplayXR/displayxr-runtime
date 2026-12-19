@@ -407,6 +407,17 @@ struct comp_d3d11_compositor
 		 */
 		const char *retire_pending;
 		/*!
+		 * ADR-047 Amendment 11: the prose of a retire the placement poll
+		 * asked for (the window settled on a screen the render adapter scans
+		 * out). Empty for a plane retire, whose WARN is unchanged.
+		 */
+		char retire_why[400];
+		//! ADR-047 Amendment 11: follows the window's screen while the hub
+		//! presents (@ref d3d11_placement_poll, under `mutex`).
+		struct d3d_placement_tracker placement;
+		//! The app device's adapter (packed LUID, 0 = unknown), for that poll.
+		uint64_t render_luid;
+		/*!
 		 * #2317 P2b: the authored mask's PLANE SURFACE — an NT-shared R8 copy of
 		 * the frame's authored mask, refreshed inside layer_commit only when the
 		 * mask's content changes. The mask's own staged texture is rewritten
@@ -5248,6 +5259,8 @@ d3d11_hub_stage_a(struct comp_d3d11_compositor *c,
 		}
 	}
 
+	c->hub.render_luid = render_packed_luid;
+
 	struct comp_hub_d3d11_info si = {};
 	si.xdev = xdev;
 	si.hwnd = c->hwnd;
@@ -5384,13 +5397,90 @@ d3d11_hub_ensure_native_target(struct comp_d3d11_compositor *c)
 static bool
 d3d11_make_windowless_texture_dp(struct comp_d3d11_compositor *c, ID3D11Device *device, ID3D11DeviceContext *context);
 
-static void
-d3d11_hub_retire(struct comp_d3d11_compositor *c, const char *token)
+//! ADR-047 Amendment 11: may this session's output adapter follow its window?
+//! Both kill switches, and not a transparent session (its own phase).
+static bool
+d3d11_placement_follow(bool transparent_background)
 {
-	U_LOG_W(
-	    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub could not carry this session's content; "
-	    "the tier's single-device legs take over for the rest of the session (#2317)",
-	    token);
+	return comp_split_gate_env_follow_screen() && comp_split_gate_env_requested() && !transparent_background;
+}
+
+/*!
+ * ADR-047 Amendment 11, phase 1: the window settled on another screen. When
+ * that screen is scanned out by the render adapter while the hub presents on
+ * another one, the hub is retired at the top of this frame (the existing
+ * recovery: target and display processor on the app device), so the weave and
+ * present no longer cross adapters. Every other move is phase 2 and says so
+ * once. Caller holds c->mutex with the hub active.
+ */
+static void
+d3d11_placement_poll(struct comp_d3d11_compositor *c)
+{
+	if (!c->hub.placement.enabled) {
+		return;
+	}
+	struct d3d_placement_screen scr = {};
+	if (!d3d_placement_tracker_poll(&c->hub.placement, (void *)c->hwnd, os_monotonic_get_ns(), &scr)) {
+		return;
+	}
+
+	struct comp_placement_inputs in = {};
+	in.follow = true;
+	in.split_requested = true;
+	in.adapters_distinct = true;
+	in.render_luid = c->hub.render_luid;
+	in.majority_luid = scr.adapter_luid;
+	in.current_out_luid = comp_hub_d3d11_get_hub_luid(c->hub.split);
+	struct comp_placement_result res = {};
+	comp_placement_evaluate(&in, &res);
+	if (res.verdict == COMP_PLACEMENT_KEEP) {
+		return;
+	}
+
+	char where[256];
+	d3d_placement_describe(&scr, where, sizeof(where));
+	if (res.verdict == COMP_PLACEMENT_MOVE_TO_RENDER) {
+		// The frame period is the new screen's from here (Amendment 9 rule 1);
+		// the retire hands it to the rebuilt target and display processor.
+		const float hz = comp_display_refresh_hz_win(c->hwnd);
+		if (hz > 0.0f) {
+			c->display_refresh_rate = hz;
+		}
+		snprintf(c->hub.retire_why, sizeof(c->hub.retire_why),
+		         "%s, the render adapter; frame period %.2f ms (ADR-047 Amendment 11)", where,
+		         1000.0 / c->display_refresh_rate);
+		c->hub.retire_pending = COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER;
+		return;
+	}
+	if (!c->hub.placement.pinned_logged) {
+		c->hub.placement.pinned_logged = true;
+		U_LOG_W(
+		    "weave placement: UNCHANGED — %s, but this route cannot move its output adapter mid-session yet; "
+		    "weave/present stay where they are until the session is recreated (reason=%s; ADR-047 "
+		    "Amendment 11 phase 2)",
+		    where, COMP_PLACEMENT_REASON_PINNED);
+	}
+}
+
+/*!
+ * @param why Prose for a retire that is not about content (ADR-047 Amendment
+ *            11: the window's screen); NULL or empty for the plane retire.
+ */
+static void
+d3d11_hub_retire(struct comp_d3d11_compositor *c, const char *token, const char *why)
+{
+	const bool placed = why != nullptr && why[0] != '\0';
+	if (placed) {
+		U_LOG_W(
+		    "hub placement: CHANGED hub=0 reason=%s — %s; the tier's single-device legs take over for the "
+		    "rest of the session (#2317)",
+		    token, why);
+	} else {
+		U_LOG_W(
+		    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub could not carry this session's content; "
+		    "the tier's single-device legs take over for the rest of the session (#2317)",
+		    token);
+	}
 
 	/*
 	 * #2317 review: order THIS frame's atlas writes after the hub's last read of
@@ -5403,7 +5493,8 @@ d3d11_hub_retire(struct comp_d3d11_compositor *c, const char *token)
 
 	{
 		std::lock_guard<std::mutex> dp_lock(c->dp_swap_mutex);
-		comp_hub_d3d11_retire(&c->hub.split, "the session needs content the D3D11 hub could not carry", token);
+		comp_hub_d3d11_retire(&c->hub.split,
+		                      placed ? why : "the session needs content the D3D11 hub could not carry", token);
 		c->hub.split = nullptr;
 		c->hub.active = false;
 	}
@@ -5970,10 +6061,16 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 	 * the zone mask to every segment DP cropped to its screen, and clears them,
 	 * exactly as this tier natively does (#2218 #4).
 	 */
+	// ADR-047 Amendment 11: the window settled on a screen the render adapter
+	// scans out. Same recovery, so it is asked for here and runs just below.
+	if (c->hub.active && c->hub.retire_pending == NULL) {
+		d3d11_placement_poll(c);
+	}
 	if (c->hub.active && c->hub.retire_pending != NULL) {
 		const char *why = c->hub.retire_pending;
 		c->hub.retire_pending = NULL;
-		d3d11_hub_retire(c, why);
+		d3d11_hub_retire(c, why, c->hub.retire_why);
+		c->hub.retire_why[0] = '\0';
 	}
 
 	// #2342 P2c: the hub is this frame's POST-compose capture site (after the
@@ -7511,6 +7608,14 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 	{
 		const char *hub_reason = d3d11_hub_stage_a(c, xdev, dp_factory_d3d11, transparent_background,
 		                                           display_screen_left, display_screen_top);
+		// ADR-047 Amendment 11: follow the window from the screen the hub's
+		// Stage A decided for. Only while the hub presents into the window.
+		d3d_placement_tracker_init(&c->hub.placement,
+		                           hub_reason == nullptr && !c->hub.client_presents &&
+		                               d3d11_placement_follow(transparent_background),
+		                           (void *)c->hwnd, display_screen_left, display_screen_top,
+		                           (xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0,
+		                           (xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0);
 		if (hub_reason == nullptr) {
 			const uint64_t hl = comp_hub_d3d11_get_hub_luid(c->hub.split);
 			IDXGIAdapter *ra = c->hub.adapter;
@@ -7970,11 +8075,26 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 		// #2370: client-presents weaves on the APP's adapter (the app presents),
 		// so its line is the native texture session's, token and all.
 		const bool hub_on_scanout = c->hub.active && !c->hub.client_presents;
-		d3d_log_weave_placement(render_packed_luid, display_screen_left, display_screen_top, pw, ph,
-		                        c->split_active || hub_on_scanout,
-		                        hub_on_scanout ? nullptr
-		                                       : (c->hub.client_presents ? COMP_SPLIT_REASON_SHARED_TEXTURE
-		                                                                 : split_off_reason));
+		// ADR-047 Amendment 11: the hub's Stage A decides for the screen the
+		// window is on; the line names the same screen. Off the hub this
+		// tier's own split still decides for the session panel.
+		int32_t place_left = display_screen_left;
+		int32_t place_top = display_screen_top;
+		uint32_t place_w = pw;
+		uint32_t place_h = ph;
+		if (hub_on_scanout &&
+		    d3d_placement_scanout_rect(d3d11_placement_follow(transparent_background), (void *)c->hwnd,
+		                               &place_left, &place_top, &place_w, &place_h)) {
+			d3d_log_weave_placement_for_window(render_packed_luid, place_left, place_top, place_w, place_h,
+			                                   true, true, nullptr);
+		} else {
+			d3d_log_weave_placement(render_packed_luid, display_screen_left, display_screen_top, pw, ph,
+			                        c->split_active || hub_on_scanout,
+			                        hub_on_scanout
+			                            ? nullptr
+			                            : (c->hub.client_presents ? COMP_SPLIT_REASON_SHARED_TEXTURE
+			                                                      : split_off_reason));
+		}
 	}
 
 	// Create output target (DXGI swapchain) — skip if offscreen (no HWND).
@@ -12038,6 +12158,9 @@ comp_d3d11_compositor_set_screens(struct xrt_compositor *xc,
 		return;
 	}
 	struct comp_d3d11_compositor *c = d3d11_comp(xc);
+	// ADR-047 Amendment 11: the screens changed; which adapter scans each one
+	// out is read again on next use.
+	d3d_placement_invalidate();
 	// #2671: the 3D screen the visibility check clips the window to, and every
 	// screen a segment DP may weave (each judged on the window's part there).
 	u_window_visibility_set_panel(c->visibility, info->display_device_name);

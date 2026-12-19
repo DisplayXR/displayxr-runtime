@@ -460,6 +460,10 @@ struct comp_vk_native_compositor
 	//! `weave placement:` line both need it, resolved once.
 	uint64_t render_packed_luid;
 
+	//! ADR-047 Amendment 11: follows the window's screen while the split
+	//! presents (@ref vk_placement_poll_locked, under `mutex`).
+	struct d3d_placement_tracker placement;
+
 	/*!
 	 * The canonical short reason the ONE `weave placement:` line prints when
 	 * the split is not running, and what `[RENDER] split=0 reason=` names.
@@ -5755,6 +5759,76 @@ vk_wl_move_fill_due(const struct comp_vk_native_compositor *c, uint64_t period_n
 //! the frame path far above them.
 static void
 vk_split_retire_locked(struct comp_vk_native_compositor *c, const char *why, const char *short_reason);
+
+//! ADR-047 Amendment 11: may this session's output adapter follow its window?
+//! Both kill switches, and not a transparent session (its own phase: its
+//! composed present measured slower on the render adapter).
+static bool
+vk_placement_follow(bool transparent_background)
+{
+	return comp_split_gate_env_follow_screen() && comp_split_gate_env_requested() && !transparent_background;
+}
+
+/*!
+ * ADR-047 Amendment 11, phase 1: the window settled on another screen. When
+ * that screen is scanned out by the render adapter while the split presents on
+ * another one, the split is retired (the existing recovery: the Vulkan weaver
+ * and target on the app device), so the weave and present no longer cross
+ * adapters. Every other move is phase 2 and says so once.
+ *
+ * Caller holds c->mutex, before a command of the frame is recorded.
+ */
+static void
+vk_placement_poll_locked(struct comp_vk_native_compositor *c)
+{
+	if (!c->placement.enabled || c->split == NULL) {
+		return;
+	}
+	struct d3d_placement_screen scr;
+	memset(&scr, 0, sizeof(scr));
+	if (!d3d_placement_tracker_poll(&c->placement, c->hwnd, os_monotonic_get_ns(), &scr)) {
+		return;
+	}
+
+	struct comp_placement_inputs in;
+	memset(&in, 0, sizeof(in));
+	in.follow = true;
+	in.split_requested = true;
+	in.adapters_distinct = true;
+	in.render_luid = c->render_packed_luid;
+	in.majority_luid = scr.adapter_luid;
+	in.current_out_luid = comp_hub_d3d11_get_hub_luid(c->split);
+	struct comp_placement_result res;
+	comp_placement_evaluate(&in, &res);
+	if (res.verdict == COMP_PLACEMENT_KEEP) {
+		return;
+	}
+
+	char where[256];
+	d3d_placement_describe(&scr, where, sizeof(where));
+	if (res.verdict == COMP_PLACEMENT_MOVE_TO_RENDER) {
+		// The frame period is the new screen's from here (Amendment 9 rule 1);
+		// the retire hands it to the rebuilt target.
+		const float hz = comp_display_refresh_hz_win((HWND)c->hwnd);
+		if (hz > 0.0f) {
+			c->display_refresh_rate = hz;
+		}
+		char why[400];
+		snprintf(why, sizeof(why), "%s, the render adapter; frame period %.2f ms (ADR-047 Amendment 11)", where,
+		         1000.0 / c->display_refresh_rate);
+		vk_split_retire_locked(c, why, COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER);
+		return;
+	}
+	if (!c->placement.pinned_logged) {
+		c->placement.pinned_logged = true;
+		U_LOG_W(
+		    "weave placement: UNCHANGED — %s, but this route cannot move its output adapter mid-session yet; "
+		    "weave/present stay where they are until the session is recreated (reason=%s; ADR-047 "
+		    "Amendment 11 phase 2)",
+		    where, COMP_PLACEMENT_REASON_PINNED);
+	}
+}
+
 //! VK-1b (#1178) — flatten this frame's 2D planes into their deposit-backed
 //! surfaces and publish them to the bridge. Defined beside the flatten it drives.
 static void
@@ -13408,6 +13482,10 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 	 * Window-space layers were never in this test: the Vulkan compositor
 	 * composites them INTO the atlas pre-weave, on the app device, so they cross
 	 * the bridge with the pixels they were merged into.	 */
+	// ADR-047 Amendment 11: the window settled on a screen the render adapter
+	// scans out. Here for the reason given above: its recovery is the same
+	// retire, and nothing of the frame is recorded yet.
+	vk_placement_poll_locked(c);
 	if (c->split != NULL && !vk_split_ensure_mask_plane(c, vk_frame_authored_mask(c))) {
 		vk_split_retire_locked(c, "the app-authored zone mask could not be transported to the scanout adapter",
 		                       COMP_SPLIT_REASON_AUTHORED_MASK);
@@ -16466,6 +16544,12 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 		};
 		comp_hub_d3d11_stage_a(&si, &c->split, &c->split_off_reason);
 	}
+	// ADR-047 Amendment 11: follow the window from the screen Stage A decided
+	// for. Only while the split presents into the window.
+	d3d_placement_tracker_init(&c->placement, c->split != NULL && vk_placement_follow(transparent_background),
+	                           c->hwnd, display_screen_left, display_screen_top,
+	                           (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0,
+	                           (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0);
 	/*
 	 * What a RETIRE needs to rebuild the Vulkan half this session may never
 	 * create. Saved unconditionally: a retire can fire on any frame, from a
@@ -16491,8 +16575,20 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	{
 		const uint32_t pw = (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].w_pixels : 0;
 		const uint32_t ph = (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0;
-		d3d_log_weave_placement(c->render_packed_luid, display_screen_left, display_screen_top, pw, ph,
-		                        c->split != NULL, c->split_off_reason);
+		// ADR-047 Amendment 11: Stage A decides for the screen the window is
+		// on; the line names the same screen (the panel's: every byte as before).
+		int32_t place_left = display_screen_left;
+		int32_t place_top = display_screen_top;
+		uint32_t place_w = pw;
+		uint32_t place_h = ph;
+		if (d3d_placement_scanout_rect(vk_placement_follow(transparent_background), c->hwnd, &place_left,
+		                               &place_top, &place_w, &place_h)) {
+			d3d_log_weave_placement_for_window(c->render_packed_luid, place_left, place_top, place_w, place_h,
+			                                   true, c->split != NULL, c->split_off_reason);
+		} else {
+			d3d_log_weave_placement(c->render_packed_luid, display_screen_left, display_screen_top, pw, ph,
+			                        c->split != NULL, c->split_off_reason);
+		}
 	}
 #endif
 
@@ -19421,6 +19517,9 @@ comp_vk_native_compositor_set_screens(struct xrt_compositor *xc,
 	}
 	struct comp_vk_native_compositor *c = vk_comp(xc);
 #ifdef XRT_OS_WINDOWS
+	// ADR-047 Amendment 11: the screens changed; which adapter scans each one
+	// out is read again on next use.
+	d3d_placement_invalidate();
 	// #2671: the 3D screen the visibility check clips the window to, and every
 	// screen a segment DP may weave (each judged on the window's part there).
 	u_window_visibility_set_panel(c->visibility, info->display_device_name);

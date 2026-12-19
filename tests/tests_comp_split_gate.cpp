@@ -225,3 +225,141 @@ TEST_CASE("#2375: the tri-state setting policy shared by DXR_HUB and the D3D12 h
 		CHECK(comp_split_gate_parse_setting_policy(v) == COMP_SPLIT_GATE_SETTING_FORCED);
 	}
 }
+
+/*
+ * ADR-047 Amendment 11: the output adapter follows the window's screen.
+ */
+
+static struct comp_placement_inputs
+placement_base(void)
+{
+	struct comp_placement_inputs in = {};
+	in.follow = true;
+	in.split_requested = true;
+	in.adapters_distinct = true;
+	in.render_luid = 0x12f97; // discrete
+	in.current_out_luid = 0x123b7; // integrated: split engaged for the panel
+	in.majority_luid = 0x123b7;
+	return in;
+}
+
+TEST_CASE("ADR-047 A11: a window on the screen its output adapter scans out stays put")
+{
+	struct comp_placement_inputs in = placement_base();
+	struct comp_placement_result out = {};
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+	CHECK(out.target_luid == 0);
+	CHECK_FALSE(out.deferred);
+	REQUIRE(out.reason != nullptr);
+}
+
+TEST_CASE("ADR-047 A11: a window moved to a screen on the render adapter moves home")
+{
+	struct comp_placement_inputs in = placement_base();
+	in.majority_luid = in.render_luid;
+	struct comp_placement_result out = {};
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_MOVE_TO_RENDER);
+	CHECK(out.target_luid == in.render_luid);
+	CHECK(strcmp(out.reason, COMP_PLACEMENT_REASON_WINDOW_SCREEN_IS_RENDER) == 0);
+}
+
+TEST_CASE("ADR-047 A11: a window moved to a screen on another adapter asks for that adapter")
+{
+	struct comp_placement_inputs in = placement_base();
+	// Not split (output side on the render adapter), window now on the integrated screen.
+	in.current_out_luid = in.render_luid;
+	in.majority_luid = 0x123b7;
+	struct comp_placement_result out = {};
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_MOVE_TO_ADAPTER);
+	CHECK(out.target_luid == 0x123b7);
+	CHECK(strcmp(out.reason, COMP_PLACEMENT_REASON_WINDOW_SCREEN_ADAPTER) == 0);
+
+	// A third adapter is neither the render adapter nor the current one.
+	in.current_out_luid = 0x123b7;
+	in.majority_luid = 0x55555;
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_MOVE_TO_ADAPTER);
+	CHECK(out.target_luid == 0x55555);
+}
+
+TEST_CASE("ADR-047 A11: everything that means 'as before' answers KEEP")
+{
+	struct comp_placement_result out = {};
+
+	comp_placement_evaluate(nullptr, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+	REQUIRE(out.reason != nullptr);
+
+	SECTION("DXR_WEAVE_FOLLOW_SCREEN=0")
+	{
+		struct comp_placement_inputs in = placement_base();
+		in.majority_luid = in.render_luid;
+		in.follow = false;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+		CHECK(strcmp(out.reason, COMP_SPLIT_REASON_KILLED_BY_ENV) == 0);
+	}
+	SECTION("DXR_WEAVE_ON_SCANOUT=0 stays an override")
+	{
+		struct comp_placement_inputs in = placement_base();
+		in.current_out_luid = in.render_luid;
+		in.split_requested = false;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+	}
+	SECTION("one scanout adapter on the desktop")
+	{
+		struct comp_placement_inputs in = placement_base();
+		in.majority_luid = in.render_luid;
+		in.adapters_distinct = false;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+		CHECK(strcmp(out.reason, COMP_SPLIT_REASON_SAME_ADAPTER) == 0);
+	}
+	SECTION("an unknown screen adapter, output adapter or render adapter")
+	{
+		struct comp_placement_inputs in = placement_base();
+		in.majority_luid = 0;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+
+		in = placement_base();
+		in.majority_luid = in.render_luid;
+		in.current_out_luid = 0;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+
+		in = placement_base();
+		in.majority_luid = in.render_luid;
+		in.render_luid = 0;
+		comp_placement_evaluate(&in, &out);
+		CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+	}
+}
+
+TEST_CASE("ADR-047 A11: the minimum interval defers a second move, it does not drop it")
+{
+	struct comp_placement_inputs in = placement_base();
+	in.majority_luid = in.render_luid;
+	in.min_interval_ns = 2000000000ull;
+	in.last_change_ns = 10000000000ull;
+	in.now_ns = in.last_change_ns + 500000000ull;
+	struct comp_placement_result out = {};
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_KEEP);
+	CHECK(out.deferred);
+
+	in.now_ns = in.last_change_ns + in.min_interval_ns;
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_MOVE_TO_RENDER);
+	CHECK_FALSE(out.deferred);
+
+	// Never changed before: no interval to wait out.
+	in.last_change_ns = 0;
+	in.now_ns = 1;
+	comp_placement_evaluate(&in, &out);
+	CHECK(out.verdict == COMP_PLACEMENT_MOVE_TO_RENDER);
+}

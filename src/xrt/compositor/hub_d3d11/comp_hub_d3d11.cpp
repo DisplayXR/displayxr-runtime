@@ -67,6 +67,7 @@
 #include "d3d11/comp_d3d11_segments.h"
 #include "d3d11/comp_d3d11_target.h"
 #include "d3d/d3d_scanout_helpers.hpp"
+#include "d3d/d3d_weave_placement.h" // ADR-047 Amendment 11: the window's screen
 
 #include "os/os_threading.h"
 #include "util/comp_segments.h"
@@ -2087,8 +2088,22 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(info->display_screen_left, info->display_screen_top,
-		                                                 panel_w, panel_h, U_LOGGING_INFO);
+		/*
+		 * ADR-047 Amendment 11: the output adapter is the one that scans out
+		 * the screen the WINDOW is on. The rect below is the session panel's
+		 * (every byte as before) unless the window is on another screen of a
+		 * desktop with more than one scanout adapter; then it is that
+		 * screen's. A transparent session keeps the panel's until its own
+		 * phase: its composed present measured slower on the render adapter.
+		 * DXR_WEAVE_FOLLOW_SCREEN=0 keeps the panel's for every session.
+		 */
+		int32_t scan_left = info->display_screen_left;
+		int32_t scan_top = info->display_screen_top;
+		uint32_t scan_w = panel_w;
+		uint32_t scan_h = panel_h;
+		(void)d3d_placement_scanout_rect(comp_split_gate_env_follow_screen() && !info->transparent_background,
+		                                 info->hwnd, &scan_left, &scan_top, &scan_w, &scan_h);
+		scanout = xrt::auxiliary::d3d::getScanoutAdapter(scan_left, scan_top, scan_w, scan_h, U_LOGGING_INFO);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid = split_luid(render_luid);
 		gin.scanout_luid = split_luid(sdesc.AdapterLuid);
