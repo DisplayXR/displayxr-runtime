@@ -181,6 +181,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -235,6 +236,12 @@ xrt_result_t
 comp_ipc_client_compositor_weave_get_fence(struct xrt_compositor *xc,
                                            bool *out_have_fence,
                                            xrt_graphics_sync_handle_t *out_handle);
+
+//! XR_DXR_weave v24: the session's caller-signalled input fence (a NEW handle).
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle);
 
 #ifdef XRT_OS_LINUX_DESKTOP
 // Spec v10 (#1699) desktop-Linux dma-buf bridges, same file + pattern as above.
@@ -837,6 +844,22 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		                 pfb->entryCount, (uint32_t)XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR);
 	}
 
+	// Spec v24: a fenced input (no keyed mutex). Windows only; elsewhere the
+	// struct is ignored, as by a pre-v24 runtime.
+	uint64_t input_fence_value = 0;
+#if defined(XR_USE_PLATFORM_WIN32)
+	const XrWeaveSubmitInputFenceDXR *inf =
+	    OXR_GET_INPUT_FROM_CHAIN(submitInfo, XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR, XrWeaveSubmitInputFenceDXR);
+	if (inf != NULL) {
+		if (inf->inputFenceValue == 0 || !sess->weave.input_fence_exported) {
+			return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE,
+			                 "xrWeaveSubmitDXR: XrWeaveSubmitInputFenceDXR needs inputFenceValue > 0 and a "
+			                 "successful xrWeaveGetInputFenceDXR on this session");
+		}
+		input_fence_value = inf->inputFenceValue;
+	}
+#endif
+
 	// Spec v6 (#774): a chained XrWeaveSubmitLayoutDXR declares that the input
 	// is a worst-case-sized N-view atlas (tiles packed contiguously from the
 	// top-left at contentViewWidth/Height) instead of per-rect squeezed SBS.
@@ -1342,8 +1365,8 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    rect_count > 0 ? rects : NULL, overlay_handle, overlay_is_dxgi, overlay_rect_count,
 		    overlay_rect_count > 0 ? overlay_rects : NULL, submitInfo->firstChunk == XR_TRUE,
 		    layout.view_count > 0 ? &layout : NULL, flat_rect_count, flat_rect_count > 0 ? flat_rects : NULL,
-		    mono_in_2d, overlay_unchanged, overlay_filter_strength, &have_out, &w, &h, &fence_value, &eyes,
-		    &submit_segment_count, &lift_cursor_mask, &woven, &display_time);
+		    mono_in_2d, overlay_unchanged, overlay_filter_strength, input_fence_value, &have_out, &w, &h,
+		    &fence_value, &eyes, &submit_segment_count, &lift_cursor_mask, &woven, &display_time);
 	}
 	if (xret == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
 		// The service has no weave engine for this platform (desktop Linux
@@ -1826,6 +1849,40 @@ oxr_xrWeaveSnapWindowGridDXR(XrSession session,
 		*declined = dec ? XR_TRUE : XR_FALSE;
 	}
 	return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveGetInputFenceDXR(XrSession session, void **inputFence)
+{
+	OXR_TRACE_MARKER();
+
+	struct oxr_session *sess = NULL;
+	struct oxr_logger log;
+	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrWeaveGetInputFenceDXR");
+	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
+	OXR_VERIFY_EXTENSION(&log, sess->sys->inst, DXR_weave);
+	OXR_VERIFY_ARG_NOT_NULL(&log, inputFence);
+	*inputFence = NULL;
+
+#if defined(XR_USE_PLATFORM_WIN32)
+	if (!session_is_ipc(sess)) {
+		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
+		                 "xrWeaveGetInputFenceDXR: the weave service is only available on the "
+		                 "out-of-process (service) path");
+	}
+	bool have = false;
+	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	xrt_result_t xret = comp_ipc_client_compositor_weave_get_input_fence(&sess->xcn->base, &have, &h);
+	OXR_CHECK_XRET_MSG(&log, sess, xret, "xrWeaveGetInputFenceDXR: export failed (xrt_result=%d)", (int)xret);
+	if (!have || h == XRT_GRAPHICS_SYNC_HANDLE_INVALID) {
+		return oxr_error(&log, XR_ERROR_RUNTIME_FAILURE, "xrWeaveGetInputFenceDXR: no input fence");
+	}
+	sess->weave.input_fence_exported = true;
+	*inputFence = (void *)h; // a NEW handle, the caller's to close
+	return XR_SUCCESS;
+#else
+	return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED, "xrWeaveGetInputFenceDXR: Windows only (spec v24)");
+#endif
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
