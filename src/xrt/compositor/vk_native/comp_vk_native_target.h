@@ -121,6 +121,20 @@ uint64_t
 comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target);
 
 /*!
+ * #206: the FORWARD weave->scanout horizon of the weave about to run — the
+ * vsync it is predicted to hit (comp_weave_present_feedback.h grid predictor,
+ * learned from this target's own present times: VK_EXT_present_timing when
+ * live, else wp_presentation), minus now. Call once per weave, right before
+ * the DP's set_predicted_scanout; the statement is recorded at the next
+ * counted present and scored when its present time returns.
+ *
+ * 0 = no prediction yet (or DXR_WEAVE_PRESENT_FEEDBACK=0, or not desktop
+ * Linux): the caller publishes the measured residual instead.
+ */
+uint64_t
+comp_vk_native_target_forward_scanout_ns(struct comp_vk_native_target *target);
+
+/*!
  * Acquire the next swapchain image for rendering.
  *
  * @param target The target.

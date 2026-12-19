@@ -395,6 +395,34 @@ dxr_acquire_timeout_ns(void)
 #include "util/comp_late_weave_adapt.h"
 #include "util/comp_feedback_pace.h"
 #include "util/comp_late_weave_depth.h"
+// #206 forward horizon from this target's own present times (shared with the
+// present-owner routes; reused unchanged).
+#include "util/comp_weave_present_feedback.h"
+
+/*
+ * True present times: VK_EXT_present_timing + VK_KHR_present_id2. Only against
+ * Vulkan headers that carry them (not Ubuntu 22.04's); the runtime then also
+ * needs the device features, which only the vulkan_enable2 path enables
+ * (oxr_vulkan.c, COMP_VK_NATIVE_PRESENT_TIMING_*).
+ */
+#if defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2) && defined(VK_KHR_calibrated_timestamps) &&          \
+    defined(VK_KHR_get_surface_capabilities2)
+#define VK_NATIVE_HAVE_PRESENT_TIMING 1
+#endif
+
+//! Same bound the compositor applies to the measured residual.
+#define TARGET_FWD_HORIZON_MAX_NS (200ULL * 1000ULL * 1000ULL)
+#define TARGET_FWD_LOG_PERIOD_NS (5ULL * 1000ULL * 1000ULL * 1000ULL)
+
+// #206 forward horizon helpers (defined beside the present feedback feeder).
+static bool
+dxr_weave_present_feedback_enabled();
+static int
+target_fwd_mode();
+static bool
+target_pt_live(const struct comp_vk_native_target *target);
+static void
+target_fwd_log_summary(struct comp_vk_native_target *target, uint64_t now_ns, int mode);
 
 //! vkCreateXcbSurfaceKHR on this instance, or NULL when VK_KHR_xcb_surface is
 //! not enabled on it (the instance is the app's, vk_init_from_given).
@@ -829,7 +857,63 @@ struct comp_vk_native_target
 		uint64_t commit_ns;
 		//! #2119: our own presents still outstanding when this one was committed.
 		uint32_t queued_ahead;
+		//! #206 forward: the comp_weave_pf key of this present (0 = not recorded).
+		uint64_t fwd_seq;
 	} pf_ring[16];
+
+	/*!
+	 * #206 FORWARD horizon (comp_weave_present_feedback.h): the vsync each
+	 * weave is predicted to hit, from this target's own present times, handed
+	 * to the DP's set_predicted_scanout instead of the last MEASURED residual
+	 * (which is backward-looking: it describes the previous frame). Keyed by
+	 * fwd_seq, one per counted present whose weave stated a horizon. Fed by
+	 * present timing when it is live on the swapchain, else by the
+	 * wp_presentation feedback. DXR_WEAVE_PRESENT_FEEDBACK=0 turns it off (the
+	 * measured residual is published, as before).
+	 */
+	struct comp_weave_pf fwd;
+	struct comp_weave_pf_statement fwd_all; //!< what every predictor said for the pending weave
+	uint64_t fwd_start_ns;                  //!< the pending weave's start (when its horizon was stated)
+	uint64_t fwd_stated_ns;                 //!< its stated scan-out (absolute), 0 = none
+	bool fwd_pending;                       //!< a horizon was stated and the present has not been recorded yet
+	uint64_t fwd_seq;
+	uint64_t fwd_last_log_ns;
+	bool fwd_first_logged;
+	bool fwd_grid_logged;
+	bool fwd_bad;
+
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	/*!
+	 * True present times (VK_EXT_present_timing): each counted present asks
+	 * for IMAGE_FIRST_PIXEL_OUT, vkGetPastPresentationTimingEXT drains them
+	 * each frame. Measured on Mesa/Intel under GNOME Wayland: equal to
+	 * wp_presentation's presented time to the ns, in the PRESENT_STAGE_LOCAL
+	 * domain, which vkGetCalibratedTimestampsKHR maps to CLOCK_MONOTONIC
+	 * within ~60 ns. While live it is the timestamp source of the #206
+	 * residual and of the forward predictor; the vblank grid keeps its
+	 * wp_presentation / X11 Present feed (vsync flag, vblank counter).
+	 */
+	uint32_t pt_bits;     //!< COMP_VK_NATIVE_PRESENT_TIMING_* from the compositor
+	bool pt_active;       //!< this swapchain carries PRESENT_TIMING + PRESENT_ID_2 and times convert
+	int pt_logged_reason; //!< last state logged (one line per change)
+	VkTimeDomainKHR pt_domain;
+	uint64_t pt_domain_id;
+	int64_t pt_offset_ns; //!< CLOCK_MONOTONIC minus pt_domain (calibrated domains)
+	bool pt_offset_valid;
+	uint64_t pt_calib_ns; //!< when pt_offset_ns was last measured
+	uint64_t pt_samples;  //!< FIRST_PIXEL_OUT times taken
+	uint64_t pt_unconverted;
+	struct
+	{
+		uint64_t id;
+		uint64_t weave_start_ns;
+		uint64_t fwd_seq;
+	} pt_ring[16];
+	PFN_vkSetSwapchainPresentTimingQueueSizeEXT pt_set_queue_size;
+	PFN_vkGetSwapchainTimeDomainPropertiesEXT pt_get_domains;
+	PFN_vkGetPastPresentationTimingEXT pt_get_past;
+	PFN_vkGetCalibratedTimestampsKHR pt_calibrate;
+#endif
 	//! Set by the grid gate when it aims a weave, consumed by the request.
 	uint64_t lw_aimed_vblank_ns;
 	//! #2068: the compositor lead the grid gate learned (comp_late_weave_adapt.h).
@@ -1142,6 +1226,215 @@ create_swapchain_views(struct comp_vk_native_target *target)
 	return XRT_SUCCESS;
 }
 
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+/*
+ * True present times (VK_EXT_present_timing) — see the pt_* fields. Desktop
+ * Linux only; every failure leaves pt_active false, which is exactly the
+ * pre-existing behaviour (wp_presentation / X11 Present feed).
+ */
+enum target_pt_reason
+{
+	TARGET_PT_UNLOGGED = 0,
+	TARGET_PT_NOT_ENABLED,
+	TARGET_PT_ENV_OFF,
+	TARGET_PT_NO_QUERY,
+	TARGET_PT_SURFACE,
+	TARGET_PT_NO_ENTRY_POINTS,
+	TARGET_PT_NO_DOMAIN,
+	TARGET_PT_ON,
+};
+
+//! DXR_VK_PRESENT_TIMING=0 keeps present timing off (wp_presentation / X11 Present only).
+static bool
+dxr_vk_present_timing_enabled()
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("DXR_VK_PRESENT_TIMING");
+		v = (e != nullptr && e[0] == '0') ? 0 : 1;
+	}
+	return v == 1;
+}
+
+//! One WARN per state change (sessions recreate swapchains on every resize).
+static void
+target_pt_log(struct comp_vk_native_target *target, enum target_pt_reason reason, const char *what)
+{
+	if (target->pt_logged_reason == (int)reason) {
+		return;
+	}
+	target->pt_logged_reason = (int)reason;
+	U_LOG_W("#206: present timing (VK_EXT_present_timing) — %s", what);
+}
+
+/*!
+ * Before vkCreateSwapchainKHR: may this swapchain ask for present timing?
+ * Needs the device features (compositor bits), the instance's surface query,
+ * and a surface that reports IMAGE_FIRST_PIXEL_OUT (a Wayland surface on Mesa
+ * does; an X11 one does not).
+ */
+static bool
+target_pt_surface_ok(struct comp_vk_native_target *target)
+{
+	struct vk_bundle *vk = target->vk;
+	if ((target->pt_bits & COMP_VK_NATIVE_PRESENT_TIMING_ENABLED) == 0) {
+		target_pt_log(target, TARGET_PT_NOT_ENABLED,
+		              "not enabled on this device (a vulkan_enable1 app, or a driver without it) — "
+		              "present times come from wp_presentation / X11 Present");
+		return false;
+	}
+	if (!dxr_vk_present_timing_enabled()) {
+		target_pt_log(target, TARGET_PT_ENV_OFF,
+		              "DXR_VK_PRESENT_TIMING=0, off — present times come from wp_presentation / X11 Present");
+		return false;
+	}
+	PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR caps2 =
+	    (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)vk->vkGetInstanceProcAddr(
+	        vk->instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+	if (caps2 == nullptr) {
+		target_pt_log(target, TARGET_PT_NO_QUERY, "no vkGetPhysicalDeviceSurfaceCapabilities2KHR — off");
+		return false;
+	}
+	VkSurfaceCapabilitiesPresentId2KHR id2_caps = {};
+	id2_caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
+	VkPresentTimingSurfaceCapabilitiesEXT pt_caps = {};
+	pt_caps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT;
+	pt_caps.pNext = &id2_caps;
+	VkSurfaceCapabilities2KHR c2 = {};
+	c2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+	c2.pNext = &pt_caps;
+	VkPhysicalDeviceSurfaceInfo2KHR si = {};
+	si.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+	si.surface = target->surface;
+	if (caps2(vk->physical_device, &si, &c2) != VK_SUCCESS || !pt_caps.presentTimingSupported ||
+	    (pt_caps.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) == 0 ||
+	    !id2_caps.presentId2Supported) {
+		target_pt_log(target, TARGET_PT_SURFACE,
+		              "this surface reports no IMAGE_FIRST_PIXEL_OUT (X11 surfaces do not) — present "
+		              "times come from wp_presentation / X11 Present");
+		return false;
+	}
+	target->pt_set_queue_size = (PFN_vkSetSwapchainPresentTimingQueueSizeEXT)vk->vkGetDeviceProcAddr(
+	    vk->device, "vkSetSwapchainPresentTimingQueueSizeEXT");
+	target->pt_get_domains = (PFN_vkGetSwapchainTimeDomainPropertiesEXT)vk->vkGetDeviceProcAddr(
+	    vk->device, "vkGetSwapchainTimeDomainPropertiesEXT");
+	target->pt_get_past =
+	    (PFN_vkGetPastPresentationTimingEXT)vk->vkGetDeviceProcAddr(vk->device, "vkGetPastPresentationTimingEXT");
+	target->pt_calibrate =
+	    (target->pt_bits & COMP_VK_NATIVE_PRESENT_TIMING_CALIBRATED) != 0
+	        ? (PFN_vkGetCalibratedTimestampsKHR)vk->vkGetDeviceProcAddr(vk->device, "vkGetCalibratedTimestampsKHR")
+	        : nullptr;
+	if (target->pt_set_queue_size == nullptr || target->pt_get_domains == nullptr ||
+	    target->pt_get_past == nullptr) {
+		target_pt_log(target, TARGET_PT_NO_ENTRY_POINTS, "the device does not resolve its entry points — off");
+		return false;
+	}
+	return true;
+}
+
+/*!
+ * Measure CLOCK_MONOTONIC minus the swapchain's present-stage clock. False when
+ * the device cannot calibrate it or the reading is too uncertain (> 1 ms).
+ */
+static bool
+target_pt_calibrate(struct comp_vk_native_target *target)
+{
+	if (target->pt_domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
+		target->pt_offset_ns = 0;
+		target->pt_offset_valid = true;
+		return true;
+	}
+	if (target->pt_calibrate == nullptr) {
+		return false;
+	}
+	VkSwapchainCalibratedTimestampInfoEXT sci = {};
+	sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT;
+	sci.swapchain = target->swapchain;
+	sci.presentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+	sci.timeDomainId = target->pt_domain_id;
+	VkCalibratedTimestampInfoKHR ci[2] = {};
+	ci[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+	ci[0].pNext = &sci;
+	ci[0].timeDomain = target->pt_domain;
+	ci[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+	ci[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+	uint64_t ts[2] = {0, 0};
+	uint64_t max_dev = 0;
+	if (target->pt_calibrate(target->vk->device, 2, ci, ts, &max_dev) != VK_SUCCESS || max_dev > 1000000ULL) {
+		return false;
+	}
+	target->pt_offset_ns = (int64_t)(ts[1] - ts[0]);
+	target->pt_offset_valid = true;
+	target->pt_calib_ns = os_monotonic_get_ns();
+	return true;
+}
+
+/*!
+ * After vkCreateSwapchainKHR with the present-timing flags: size the result
+ * queue, pick the time domain (CLOCK_MONOTONIC if offered, else the
+ * present-stage-local clock, calibrated), and go live.
+ */
+static void
+target_pt_swapchain_created(struct comp_vk_native_target *target)
+{
+	struct vk_bundle *vk = target->vk;
+	if (target->pt_set_queue_size(vk->device, target->swapchain, 64) != VK_SUCCESS) {
+		target_pt_log(target, TARGET_PT_NO_ENTRY_POINTS,
+		              "vkSetSwapchainPresentTimingQueueSizeEXT failed — off");
+		return;
+	}
+	VkTimeDomainKHR domains[8];
+	uint64_t ids[8];
+	VkSwapchainTimeDomainPropertiesEXT tdp = {};
+	tdp.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT;
+	tdp.timeDomainCount = 8;
+	tdp.pTimeDomains = domains;
+	tdp.pTimeDomainIds = ids;
+	uint64_t counter = 0;
+	const VkResult r = target->pt_get_domains(vk->device, target->swapchain, &tdp, &counter);
+	if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+		tdp.timeDomainCount = 0;
+	}
+	int pick = -1;
+	for (uint32_t i = 0; i < tdp.timeDomainCount && i < 8; i++) {
+		if (domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
+			pick = (int)i;
+			break;
+		}
+		if (pick < 0 && (domains[i] == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT ||
+		                 domains[i] == VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT)) {
+			pick = (int)i;
+		}
+	}
+	if (pick < 0) {
+		target_pt_log(target, TARGET_PT_NO_DOMAIN, "no usable time domain on this swapchain — off");
+		return;
+	}
+	target->pt_domain = domains[pick];
+	target->pt_domain_id = ids[pick];
+	target->pt_offset_valid = false;
+	if (!target_pt_calibrate(target)) {
+		target_pt_log(target, TARGET_PT_NO_DOMAIN,
+		              "the swapchain reports times in its own clock and it cannot be calibrated to "
+		              "CLOCK_MONOTONIC (no VK_KHR_calibrated_timestamps, or > 1 ms uncertain) — off");
+		return;
+	}
+	target->pt_active = true;
+	if (target->pt_logged_reason != (int)TARGET_PT_ON) {
+		target->pt_logged_reason = (int)TARGET_PT_ON;
+		U_LOG_W(
+		    "#206: present timing (VK_EXT_present_timing) — LIVE: every present asks for "
+		    "IMAGE_FIRST_PIXEL_OUT, time domain %s (id %llu, offset to CLOCK_MONOTONIC %+lld ns); it is the "
+		    "timestamp of the weave->scanout residual and the forward horizon from now on "
+		    "(DXR_VK_PRESENT_TIMING=0 turns it off)",
+		    target->pt_domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR       ? "CLOCK_MONOTONIC"
+		    : target->pt_domain == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT ? "PRESENT_STAGE_LOCAL"
+		                                                                  : "SWAPCHAIN_LOCAL",
+		    (unsigned long long)target->pt_domain_id, (long long)target->pt_offset_ns);
+	}
+}
+#endif // VK_NATIVE_HAVE_PRESENT_TIMING
+
 static xrt_result_t
 create_swapchain(struct comp_vk_native_target *target)
 {
@@ -1322,7 +1615,28 @@ create_swapchain(struct comp_vk_native_target *target)
 	    .oldSwapchain = VK_NULL_HANDLE,
 	};
 
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	// Present ids and present-timing state are per swapchain.
+	target->pt_active = false;
+	memset(target->pt_ring, 0, sizeof(target->pt_ring));
+	const bool pt_flags = target->surface != VK_NULL_HANDLE && target_pt_surface_ok(target);
+	if (pt_flags) {
+		ci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+	}
+#endif
+
 	res = vk->vkCreateSwapchainKHR(vk->device, &ci, NULL, &target->swapchain);
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	if (res != VK_SUCCESS && pt_flags) {
+		// Never lose the window over a diagnostic: retry without the flags.
+		U_LOG_W("#206: present timing — swapchain creation with it failed (%d); retrying without", res);
+		ci.flags &= ~(VkSwapchainCreateFlagsKHR)(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT |
+		                                         VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR);
+		res = vk->vkCreateSwapchainKHR(vk->device, &ci, NULL, &target->swapchain);
+	} else if (res == VK_SUCCESS && pt_flags) {
+		target_pt_swapchain_created(target);
+	}
+#endif
 	if (res != VK_SUCCESS) {
 		U_LOG_E("Failed to create swapchain: %d", res);
 		return XRT_ERROR_VULKAN;
@@ -2695,6 +3009,9 @@ comp_vk_native_target_create(struct comp_vk_native_compositor *c,
 #endif
 	target->queue_family_index = queue_family_index;
 	target->transparent_background = transparent_background;
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	target->pt_bits = comp_vk_native_compositor_get_present_timing(c);
+#endif
 	os_mutex_init(&target->swapchain_mutex);
 
 #ifdef XRT_OS_ANDROID
@@ -3444,6 +3761,62 @@ comp_vk_native_target_weave_to_scanout_ns(struct comp_vk_native_target *target)
 }
 
 extern "C" uint64_t
+comp_vk_native_target_forward_scanout_ns(struct comp_vk_native_target *target)
+{
+#ifdef XRT_OS_LINUX_DESKTOP
+	if (target == NULL || !dxr_weave_present_feedback_enabled()) {
+		return 0;
+	}
+	const uint64_t now_ns = os_monotonic_get_ns();
+	const int mode = target_fwd_mode();
+	target->fwd_all = comp_weave_pf_state_all(&target->fwd, now_ns, now_ns, false, TARGET_FWD_HORIZON_MAX_NS);
+	// state_all fills each slot with its own predictor, else the earlier ones'.
+	const uint32_t slot =
+	    mode == 2 ? COMP_WEAVE_PF_QUEUE : (mode == 1 ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
+	const uint64_t stated = target->fwd_all.scanout_ns[slot];
+	const uint64_t horizon_ns = stated > now_ns ? stated - now_ns : 0;
+	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
+	if (horizon_ns != 0) {
+		if (mode == 2 && target->fwd_all.queue_used) {
+			source = COMP_WEAVE_PF_SOURCE_QUEUE;
+		} else if (mode >= 1 && target->fwd_all.scanout_ns[COMP_WEAVE_PF_GRID] !=
+		                            target->fwd_all.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY]) {
+			source = COMP_WEAVE_PF_SOURCE_GRID;
+		} else {
+			source = COMP_WEAVE_PF_SOURCE_MEDIAN;
+		}
+		target->fwd_bad = false;
+	} else if (!target->fwd_bad && comp_weave_pf_predict(&target->fwd, now_ns) > TARGET_FWD_HORIZON_MAX_NS) {
+		target->fwd_bad = true; // good->bad edge only
+		U_LOG_W(
+		    "#206: forward horizon — every prediction is outside [0, 200] ms; NOT published, the "
+		    "measured residual is (a wrong present-time correlation)");
+	}
+	if (source == COMP_WEAVE_PF_SOURCE_GRID && !target->fwd_grid_logged) {
+		target->fwd_grid_logged = true;
+		U_LOG_W(
+		    "#206: forward horizon — now on the panel's vsync grid (%s): period %.3f ms, deadline offset "
+		    "%.2f ms, this weave's target %.2f ms out",
+		    target_pt_live(target) ? "present timing" : "wp_presentation", target->fwd.grid.period_ns / 1e6,
+		    target->fwd.deadline_ns / 1e6, horizon_ns / 1e6);
+	}
+	comp_weave_pf_note_publish(&target->fwd, source);
+	if (now_ns - target->fwd_last_log_ns > TARGET_FWD_LOG_PERIOD_NS) {
+		target->fwd_last_log_ns = now_ns;
+		target_fwd_log_summary(target, now_ns, mode);
+	}
+	// Recorded at the present whatever was stated: the reports need the weave.
+	target->fwd_start_ns = now_ns;
+	target->fwd_stated_ns = horizon_ns != 0 ? now_ns + horizon_ns : 0;
+	target->fwd_pending = true;
+	return horizon_ns;
+#else
+	(void)target;
+	return 0;
+#endif
+}
+
+extern "C" uint64_t
 comp_vk_native_target_vblank_period_ns(struct comp_vk_native_target *target)
 {
 	if (target == NULL) {
@@ -3639,6 +4012,186 @@ target_pw_note_lag(struct comp_vk_native_target *target, uint64_t lag_ns, uint32
 	}
 }
 
+/*
+ * #206 FORWARD horizon on desktop Linux (comp_weave_present_feedback.h, reused
+ * unchanged from the present-owner routes): every weave states the vsync it is
+ * predicted to hit; each present time that comes back (present timing, else
+ * wp_presentation) is reported against it.
+ */
+//! DXR_WEAVE_PRESENT_FEEDBACK=0: publish the measured residual, as before (Windows' kill switch name).
+static bool
+dxr_weave_present_feedback_enabled()
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("DXR_WEAVE_PRESENT_FEEDBACK");
+		v = (e != nullptr && e[0] == '0') ? 0 : 1;
+		if (v == 0) {
+			U_LOG_W(
+			    "#206: DXR_WEAVE_PRESENT_FEEDBACK=0 — the VK target publishes the measured "
+			    "weave->scanout residual of the last frame, not the forward prediction");
+		}
+	}
+	return v == 1;
+}
+
+//! Published predictor: grid unless DXR_WEAVE_PF_QUEUE=1 (queue) or DXR_WEAVE_PF_GRID=0 (median), as on Windows.
+static int
+target_fwd_mode()
+{
+	static int s_mode = -1; // 0 median, 1 grid, 2 queue
+	if (s_mode < 0) {
+		const char *q = getenv("DXR_WEAVE_PF_QUEUE");
+		const char *g = getenv("DXR_WEAVE_PF_GRID");
+		s_mode = (q != nullptr && q[0] == '1') ? 2 : ((g != nullptr && g[0] == '0') ? 0 : 1);
+	}
+	return s_mode;
+}
+
+static bool
+target_pt_live(const struct comp_vk_native_target *target)
+{
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	return target->pt_active;
+#else
+	(void)target;
+	return false;
+#endif
+}
+
+//! One present time for the forward predictor.
+static void
+target_fwd_report(struct comp_vk_native_target *target, uint64_t fwd_seq, uint64_t present_ns, uint64_t now_ns)
+{
+	if (fwd_seq == 0 || present_ns == 0 || !dxr_weave_present_feedback_enabled()) {
+		return;
+	}
+	// Read before the report: an accepted report consumes the ring slot.
+	const uint64_t started = target->fwd.ring[fwd_seq % COMP_WEAVE_PF_RING].weave_start_ns;
+	const enum comp_weave_pf_verdict v = comp_weave_pf_report(&target->fwd, fwd_seq, (int64_t)present_ns, now_ns);
+	if (v == COMP_WEAVE_PF_ACCEPTED && !target->fwd_first_logged) {
+		target->fwd_first_logged = true;
+		U_LOG_W(
+		    "#206: forward horizon — first present time accepted (%s): weave->scanout %.2f ms; the DP's "
+		    "predicted scanout follows the vsync each weave will hit once the grid is learned "
+		    "(DXR_WEAVE_PRESENT_FEEDBACK=0 publishes the measured residual instead)",
+		    target_pt_live(target) ? "VK_EXT_present_timing IMAGE_FIRST_PIXEL_OUT"
+		                           : comp_vk_native_present_feedback_kind(target->present_fb),
+		    (double)(present_ns - started) / 1e6);
+	}
+}
+
+static void
+target_fwd_log_summary(struct comp_vk_native_target *target, uint64_t now_ns, int mode)
+{
+	const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(&target->fwd, now_ns);
+	const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&target->fwd);
+	const struct comp_weave_pf_scores sc = comp_weave_pf_take_scores(&target->fwd);
+	if (st.accepted == 0 && st.rejected == 0) {
+		return;
+	}
+	const uint64_t stated = g.exact + g.late + g.early;
+	const double sp = stated != 0 ? 100.0 / (double)stated : 0.0;
+	U_LOG_I(
+	    "#206: [vk_native] forward horizon over 5 s (%s) - residual n=%llu median %.2f ms (min %.2f, max "
+	    "%.2f, rejected %llu); published (%s) stated minus actual of %llu weaves: exact %.0f%% late %.0f%% "
+	    "early %.0f%%, median %+.2f ms, |err| p50 %.2f p95 %.2f max %.2f ms; period %.3f ms, deadline %.2f ms",
+	    target_pt_live(target) ? "present timing" : "wp_presentation", (unsigned long long)st.accepted,
+	    st.median_ns / 1e6, st.min_ns / 1e6, st.max_ns / 1e6, (unsigned long long)st.rejected,
+	    mode == 2 ? "queue" : (mode == 1 ? "grid" : "median"), (unsigned long long)stated, g.exact * sp,
+	    g.late * sp, g.early * sp, g.err_median_ms, g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms,
+	    g.period_ns / 1e6, g.deadline_ns / 1e6);
+	const struct comp_weave_pf_score *m = &sc.by[COMP_WEAVE_PF_MEDIAN_ONLY];
+	const struct comp_weave_pf_score *gr = &sc.by[COMP_WEAVE_PF_GRID];
+	const struct comp_weave_pf_score *q = &sc.by[COMP_WEAVE_PF_QUEUE];
+	const double fp = sc.frames != 0 ? 100.0 / (double)sc.frames : 0.0;
+	U_LOG_I(
+	    "#206: [vk_native] predictors over the same %llu weaves, exact/late/early: median %.1f/%.1f/%.1f%% "
+	    "grid %.1f/%.1f/%.1f%% queue %.1f/%.1f/%.1f%%",
+	    (unsigned long long)sc.frames, m->exact * fp, m->late * fp, m->early * fp, gr->exact * fp, gr->late * fp,
+	    gr->early * fp, q->exact * fp, q->late * fp, q->early * fp);
+}
+
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+/*!
+ * Drain VK_EXT_present_timing results: IMAGE_FIRST_PIXEL_OUT per present,
+ * converted to CLOCK_MONOTONIC, into the #206 residual and the forward
+ * predictor. Non-blocking (results the driver already has).
+ */
+static void
+target_feed_present_timing(struct comp_vk_native_target *target)
+{
+	if (!target->pt_active || target->swapchain == VK_NULL_HANDLE) {
+		return;
+	}
+	const uint64_t now_ns = os_monotonic_get_ns();
+	if (target->pt_domain != VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR && now_ns - target->pt_calib_ns > 1000000000ULL) {
+		(void)target_pt_calibrate(target); // keeps the previous offset on failure
+	}
+	VkPresentStageTimeEXT stages[16][2];
+	VkPastPresentationTimingEXT recs[16];
+	for (int round = 0; round < 4; round++) {
+		for (uint32_t i = 0; i < 16; i++) {
+			recs[i] = {};
+			recs[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+			recs[i].presentStageCount = 2;
+			recs[i].pPresentStages = stages[i];
+		}
+		VkPastPresentationTimingInfoEXT info = {};
+		info.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT;
+		info.flags = VK_PAST_PRESENTATION_TIMING_ALLOW_OUT_OF_ORDER_RESULTS_BIT_EXT;
+		info.swapchain = target->swapchain;
+		VkPastPresentationTimingPropertiesEXT props = {};
+		props.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT;
+		props.presentationTimingCount = 16;
+		props.pPresentationTimings = recs;
+		const VkResult r = target->pt_get_past(target->vk->device, &info, &props);
+		if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+			return;
+		}
+		for (uint32_t i = 0; i < props.presentationTimingCount && i < 16; i++) {
+			const VkPastPresentationTimingEXT *rec = &recs[i];
+			uint64_t t = 0;
+			for (uint32_t k = 0; k < rec->presentStageCount && k < 2; k++) {
+				if (rec->pPresentStages[k].stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) {
+					t = rec->pPresentStages[k].time;
+				}
+			}
+			if (t == 0) {
+				continue; // never reached the panel
+			}
+			uint64_t present_ns = 0;
+			if (rec->timeDomain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
+				present_ns = t;
+			} else if (rec->timeDomain == target->pt_domain && rec->timeDomainId == target->pt_domain_id &&
+			           target->pt_offset_valid) {
+				present_ns = (uint64_t)((int64_t)t + target->pt_offset_ns);
+			} else {
+				target->pt_unconverted++;
+				continue;
+			}
+			const uint32_t slot = (uint32_t)(rec->presentId % 16);
+			if (rec->presentId == 0 || target->pt_ring[slot].id != rec->presentId) {
+				continue;
+			}
+			target->pt_samples++;
+			const uint64_t started = target->pt_ring[slot].weave_start_ns;
+			// #206: the weave->scanout residual, now from the driver's own time.
+			if (started != 0 && present_ns > started && present_ns - started < 200ULL * 1000 * 1000) {
+				target->residual_ns = present_ns - started;
+				target->residual_samples++;
+				comp_residual_window_add(&target->residual_win, present_ns - started);
+			}
+			target_fwd_report(target, target->pt_ring[slot].fwd_seq, present_ns, now_ns);
+			target->pt_ring[slot].id = 0; // one report per present
+		}
+		if (r == VK_SUCCESS && props.presentationTimingCount < 16) {
+			break;
+		}
+	}
+}
+#endif // VK_NATIVE_HAVE_PRESENT_TIMING
+
 /*!
  * #902 desktop Linux: drain the window system's presentation feedback into the
  * vblank grid. Non-blocking (see comp_vk_native_present_feedback_poll); the
@@ -3716,14 +4269,19 @@ target_feed_present_feedback(struct comp_vk_native_target *target)
 			const uint64_t started = target->pf_ring[tag % 16].weave_start_ns;
 			const uint64_t aimed = target->pf_ring[tag % 16].aimed_vblank_ns;
 
-			// #206: the weave->scanout residual.
-			if (r.anchored && started != 0 && s->present_ns > started) {
+			// #206: the weave->scanout residual. While present timing is live
+			// it supplies this (and the forward reports) from the driver's own
+			// IMAGE_FIRST_PIXEL_OUT; wp_presentation keeps feeding the grid.
+			if (!target_pt_live(target) && r.anchored && started != 0 && s->present_ns > started) {
 				const uint64_t res = s->present_ns - started;
 				if (res < 200ULL * 1000 * 1000) { // a stalled frame is not a latency
 					target->residual_ns = res;
 					target->residual_samples++;
 					comp_residual_window_add(&target->residual_win, res);
 				}
+			}
+			if (!target_pt_live(target) && !s->discarded && s->vsync && s->present_ns != 0) {
+				target_fwd_report(target, target->pf_ring[tag % 16].fwd_seq, s->present_ns, now_ns);
 			}
 
 			// #2068: commit-to-glass in vblanks, against the desktop's own
@@ -3924,6 +4482,11 @@ target_feed_vblank_grid(struct comp_vk_native_target *target)
 		}
 	}
 #ifdef XRT_OS_LINUX_DESKTOP
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	// True present times first: the residual and forward reports it supplies
+	// are read below by nobody else, and the grid feed is unaffected.
+	target_feed_present_timing(target);
+#endif
 	// Created only where the driver has no display timing, so it is the
 	// grid's sole source whenever it exists.
 	if (target->present_fb != NULL) {
@@ -4521,6 +5084,11 @@ comp_vk_native_target_get_measured_weave_ns(struct comp_vk_native_target *target
 {
 #ifdef XRT_OS_WINDOWS
 	return target->measured_r_ns;
+#elif defined(XRT_OS_LINUX_DESKTOP)
+	// The last MEASURED weave->scanout residual (present timing, else
+	// wp_presentation / present_wait) — what set_frame_timing describes. The
+	// forward prediction goes through set_predicted_scanout.
+	return target != NULL ? target->residual_ns : 0;
 #else
 	(void)target;
 	return 0;
@@ -5821,9 +6389,19 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 	// wp_presentation.feedback on the commit the WSI makes inside
 	// vkQueuePresentKHR below; X11 reports every present without asking).
 	// Uncounted presents are not tagged, for the same reason as above.
+	// #206 forward: remember this weave's statement under its own key, for the
+	// present time that will come back (present timing or wp_presentation).
+	uint64_t fwd_seq = 0;
+	if (counted && target->fwd_pending) {
+		fwd_seq = ++target->fwd_seq;
+		comp_weave_pf_record_weave(&target->fwd, fwd_seq, target->fwd_start_ns, target->fwd_stated_ns,
+		                           &target->fwd_all, false);
+	}
+	target->fwd_pending = false;
 	uint64_t pf_req_seq = 0;
 	if (counted && target->present_fb != NULL) {
 		pf_req_seq = ++target->pf_seq;
+		target->pf_ring[pf_req_seq % 16].fwd_seq = fwd_seq;
 		target->pf_ring[pf_req_seq % 16].seq = pf_req_seq;
 		target->pf_ring[pf_req_seq % 16].weave_start_ns = target->weave_start_ns;
 		target->pf_ring[pf_req_seq % 16].aimed_vblank_ns = target->lw_aimed_vblank_ns;
@@ -5842,6 +6420,35 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 		comp_vk_native_present_feedback_request(target->present_fb, pf_req_seq);
 	}
 	target->lw_aimed_vblank_ns = 0;
+
+#ifdef VK_NATIVE_HAVE_PRESENT_TIMING
+	// True present times: ask THIS present for IMAGE_FIRST_PIXEL_OUT, under a
+	// VkPresentId2KHR. When the present_wait tier already tagged it, the same
+	// id goes in both structs, so the two can never disagree about the frame.
+	uint64_t pt_id = 0;
+	VkPresentTimingInfoEXT pt_info = {};
+	VkPresentTimingsInfoEXT pt_infos = {};
+	VkPresentId2KHR pt_id2 = {};
+	if (counted && target->pt_active) {
+		pt_id = pw_id != 0 ? pw_id : ++target->present_id_counter;
+		pt_info.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT;
+		pt_info.timeDomainId = target->pt_domain_id;
+		pt_info.presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+		pt_infos.sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT;
+		pt_infos.pNext = present_info.pNext;
+		pt_infos.swapchainCount = 1;
+		pt_infos.pTimingInfos = &pt_info;
+		pt_id2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+		pt_id2.pNext = &pt_infos;
+		pt_id2.swapchainCount = 1;
+		pt_id2.pPresentIds = &pt_id;
+		present_info.pNext = &pt_id2;
+		const uint32_t slot = (uint32_t)(pt_id % 16);
+		target->pt_ring[slot].id = pt_id;
+		target->pt_ring[slot].weave_start_ns = target->weave_start_ns;
+		target->pt_ring[slot].fwd_seq = fwd_seq;
+	}
+#endif
 #endif
 
 	VkResult res = vk->vkQueuePresentKHR(queue, &present_info);

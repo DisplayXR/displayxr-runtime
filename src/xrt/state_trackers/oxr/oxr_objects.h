@@ -2673,6 +2673,12 @@ struct oxr_system
 		bool win32_keyed_mutex_enabled;
 		bool debug_utils_enabled;
 		bool image_format_list_enabled;
+		//! VK_KHR_get_surface_capabilities2 on the enable2 instance (desktop Linux present timing).
+		bool surface_caps2_enabled;
+		//! presentId2 + presentTiming enabled on the enable2 device, and the instance can query surfaces.
+		bool present_timing_enabled;
+		//! VK_KHR_calibrated_timestamps enabled on the enable2 device.
+		bool calibrated_timestamps_enabled;
 	} vk;
 
 #endif
