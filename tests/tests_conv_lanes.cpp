@@ -257,7 +257,10 @@ submit(conv_core *c,
        uint32_t h = 32,
        uint32_t flags = 0,
        bool conv_set = false,
-       float conv = 0.0f)
+       float conv = 0.0f,
+       const float *active = nullptr,
+       float rect_w_m = 0.30f,
+       float rect_h_m = 0.20f)
 {
 	conv_submit_layout lay{};
 	lay.image_count = 1;
@@ -275,8 +278,11 @@ submit(conv_core *c,
 	fr.source_time = (int64_t)now_ns();
 	fr.frame_flags = flags;
 	fr.rect_valid = true;
-	fr.rect_w_m = 0.30f;
-	fr.rect_h_m = 0.20f;
+	fr.rect_w_m = rect_w_m;
+	fr.rect_h_m = rect_h_m;
+	if (active != nullptr) {
+		std::memcpy(fr.active, active, sizeof(fr.active));
+	}
 	fr.convergence_set = conv_set;
 	fr.convergence_rel01 = conv;
 	uint64_t fid = 0;
@@ -1406,6 +1412,72 @@ TEST_CASE("pipeline: compose golden (stages, outputs, provisional, view limits)"
 	CHECK_FALSE(p.provisional);
 	req.view_count = 5; // above this row's max_views (G2)
 	CHECK(conv_pipeline_compose(&req, &views, false, true, &p) == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+}
+
+TEST_CASE("pipeline: a letterbox crop is the provider's screen, and the echoed rect", "[conv_lanes]")
+{
+	// A 3:2 picture pillarboxed in a 16:9 rect (0.344 x 0.1935 m), with an
+	// uneven crop: columns 150..1770 of 1920, rows 0..1000 of 1080. The
+	// provider converts only that area, so its screen and the rect the
+	// viewpoints are resolved against must be that area, not the whole rect.
+	conv_fake_provider f;
+	conv_fake_init(&f, "depth-only");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 2, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_READY;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	const float W = 0.344f, H = 0.1935f;
+	const float active[4] = {150.0f / 1920.0f, 0.0f, 1770.0f / 1920.0f, 1000.0f / 1080.0f};
+	const double aw = W * (1620.0 / 1920.0), ah = H * (1000.0 / 1080.0);
+	const double cx = ((active[0] + active[2]) * 0.5 - 0.5) * W; // 0: centred horizontally
+	const double cy = -((active[1] + active[3]) * 0.5 - 0.5) * H; // bottom cut: centre moves up
+	{
+		Core core(true);
+		REQUIRE(core.add(f, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH, 2);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+
+		REQUIRE(submit(core.c, cr.stream_id, 64, 32, 0, false, 0.0f, active, W, H));
+		conv_result r{};
+		REQUIRE(wait_until(
+		    [&] { return conv_core_stream_acquire(core.c, cr.stream_id, true, &r) == XRT_SUCCESS; }, 2000));
+		// What the provider was told.
+		CHECK(close_to(f.last_params.rect_width_m, aw, 1e-6));
+		CHECK(close_to(f.last_params.rect_height_m, ah, 1e-6));
+		{
+			std::lock_guard<std::mutex> lk(core.vs.m);
+			REQUIRE(core.vs.calls >= 1);
+			CHECK(close_to(core.vs.last.rect_width_m, aw, 1e-6));
+			CHECK(close_to(core.vs.last.rect_height_m, ah, 1e-6));
+		}
+		// The echo: the active area, and the crop itself unchanged.
+		CHECK(close_to(r.rect_size[0], aw, 1e-6));
+		CHECK(close_to(r.rect_size[1], ah, 1e-6));
+		CHECK(close_to(r.rect_center[0], cx, 1e-6));
+		CHECK(close_to(r.rect_center[1], cy, 1e-6));
+		CHECK(cy > 0.0);
+		CHECK(close_to(r.active[0], active[0], 1e-7));
+		CHECK(close_to(r.active[3], active[3], 1e-7));
+		conv_core_stream_release(core.c, cr.stream_id, r.ring_slot);
+
+		// No crop: the whole rect, as before.
+		REQUIRE(submit(core.c, cr.stream_id, 64, 32, 0, false, 0.0f, nullptr, W, H));
+		conv_result r2{};
+		REQUIRE(wait_until(
+		    [&] {
+			    return conv_core_stream_acquire(core.c, cr.stream_id, true, &r2) == XRT_SUCCESS &&
+			           r2.frame_id != r.frame_id;
+		    },
+		    2000));
+		CHECK(close_to(f.last_params.rect_width_m, W, 1e-6));
+		CHECK(close_to(r2.rect_size[0], W, 1e-6));
+		CHECK(close_to(r2.rect_size[1], H, 1e-6));
+		CHECK(close_to(r2.rect_center[1], 0.0, 1e-7));
+		conv_core_stream_release(core.c, cr.stream_id, r2.ring_slot);
+		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+	}
+	conv_fake_fini(&f);
 }
 
 TEST_CASE("pipeline: DEPTH provider + reference view synthesis serves VIEWS_MONO", "[conv_lanes]")

@@ -70,6 +70,27 @@ u_lift_viewpoint_rebase(float *xyz, uint32_t count, const float centre[3])
 	}
 }
 
+void
+u_lift_rect_active(float centre[3], float *width_m, float *height_m, const float active[4])
+{
+	if (active == NULL || (active[0] == 0.0f && active[1] == 0.0f && active[2] == 0.0f && active[3] == 0.0f)) {
+		return; // the whole rect
+	}
+	for (int i = 0; i < 4; i++) {
+		if (!(active[i] >= 0.0f && active[i] <= 1.0f)) {
+			return; // not finite or out of range
+		}
+	}
+	if (!(active[2] > active[0]) || !(active[3] > active[1])) {
+		return; // empty
+	}
+	const float w = *width_m, h = *height_m;
+	centre[0] += ((active[0] + active[2]) * 0.5f - 0.5f) * w;
+	centre[1] -= ((active[1] + active[3]) * 0.5f - 0.5f) * h; // rows go down, +y is up
+	*width_m = (active[2] - active[0]) * w;
+	*height_m = (active[3] - active[1]) * h;
+}
+
 //! Length of @p d over the axes @p axis_mode lets through.
 static float
 live_len(const float d[3], uint32_t axis_mode)
