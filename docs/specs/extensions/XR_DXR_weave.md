@@ -674,7 +674,10 @@ checks the fence once, just before it reads the input:
 
 A frame split over several submits is skipped whole once its first submit (`firstChunk`) is:
 its later chunks are skipped too, even when their inputs are ready, so the previous complete frame
-stands. When its first submit is refused (no output at this size), its later chunks are refused too. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
+stands. When its first submit is refused (no output at this size), its later chunks are refused too. When its first submit was woven and a later chunk's input is not ready, that chunk is refused
+rather than reusing the output, which is already cleared and partly redrawn; the rest of that
+frame is refused too, and until a frame is woven whole there is no output to stand in, as after a
+resize. On the single-rect path (no atlas layout, no rects) the runtime normally finds the frame
 boundary by the first repeat of an input texture, which rotating inputs break, so a fenced caller
 there sets `firstChunk` on each frame's first submit; a fenced single-rect submit from a session
 that never set it is refused. A submit whose input has a keyed mutex is refused. With `DXR_WEAVE_GPU_TIMING=1` in the

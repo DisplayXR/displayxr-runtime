@@ -886,6 +886,9 @@ struct d3d11_client_render_resources
 	bool weave_output_woven;
 	//! v24: a frame's first submit was skipped: its later submits are skipped too.
 	bool weave_frame_skip;
+	//! v24: a frame's first submit went on to weave, so the output no longer
+	//! holds a complete frame until its last chunk is woven.
+	bool weave_frame_woven;
 	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
 	//! so the next woven submit cannot be "unchanged" against it.
 	bool weave_overlay_dirty;
@@ -33995,8 +33998,17 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	                                 c->render.weave_output_w == win_w && c->render.weave_output_h == win_h;
 	if (weave_frame_first) {
 		c->render.weave_frame_skip = false;
+		c->render.weave_frame_woven = false;
 	}
 	const bool skip_rest = in_fence_value != 0 && !weave_frame_first && c->render.weave_frame_skip;
+	if (!in_ready && !skip_rest && !weave_frame_first && c->render.weave_frame_woven) {
+		// The output is cleared and partly redrawn: it cannot stand in, and the
+		// rest of this frame is refused with it.
+		c->render.weave_frame_skip = true;
+		c->render.weave_output_woven = false;
+		c->render.weave_cpu_unready++;
+		return false;
+	}
 	if ((!in_ready || skip_rest) && have_output_at_size) {
 		if (weave_frame_first) {
 			c->render.weave_frame_skip = true;
@@ -34026,6 +34038,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	}
 	if (skip_rest) {
 		return false; // this frame's first chunk was refused: no chunk of it is woven
+	}
+	if (weave_frame_first) {
+		c->render.weave_frame_woven = true;
 	}
 
 	if (!weave_ensure_output(c, win_w, win_h)) {
