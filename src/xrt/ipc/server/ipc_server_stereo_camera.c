@@ -9854,7 +9854,10 @@ fill_properties_locked(struct ipc_server_stereo_camera *m,
 	out_props->view_count = 2;
 	out_props->eye_width = cam->info.eye_width;
 	out_props->eye_height = cam->info.eye_height;
-	out_props->max_frame_rate = source_rate_hz(cam);
+	// A ceiling, not a reading: a window measured under load (start-up, a busy CPU
+	// path) must not cap a consumer below what the source can do. Browsers cap the
+	// track at this rate and discard every faster frame.
+	out_props->max_frame_rate = fmaxf(source_rate_hz(cam), cam->info.max_frame_rate);
 	out_props->source = cam->source;
 	out_props->display_id = cam->info.monitor_id;
 	out_props->frame_orientation_deg = frame_orientation_deg(cam->info.frame_orientation);

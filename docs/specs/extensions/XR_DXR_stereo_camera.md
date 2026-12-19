@@ -135,8 +135,9 @@ typedef struct XrStereoCameraPropertiesDXR {
     XrStereoCameraFlagsDXR     flags;
     XrStereoCameraStateDXR     state;
     XrExtent2Di                eyeExtent;         // native per-eye size (e.g. 640x480)
-    float                      maxFrameRate;      // Hz the source delivers: MEASURED by the service after its
-                                                  // first open, else the vendor's value; 0 = not known yet
+    float                      maxFrameRate;      // highest Hz the source delivers: the higher of the vendor's
+                                                  // value and the rate MEASURED by the service after its first
+                                                  // open; 0 = not known yet
     float                      baselineMm;        // |T| of the pair; 0 if uncalibrated (a §9a UVC camera: the
                                                   // CONFIGURED nominal value, else 0)
     float                      horizontalFovDeg;  // per eye, rectified; 0 if uncalibrated (§9a: as baselineMm)
