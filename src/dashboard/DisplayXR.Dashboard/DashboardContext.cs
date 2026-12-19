@@ -67,6 +67,15 @@ public sealed class DashboardContext
     public CatalogList? CatalogLastGood { get; private set; }
     public DateTime? CatalogLastGoodWhen { get; private set; }
 
+    /// <summary>
+    /// Ultraleap's OpenXR layer, which DXR Ultraleap Hands turned off, is on again (<see cref="UltraleapLayer.IsBackOn"/>).
+    /// Read from the registry with every catalog read; the Dashboard never writes it.
+    /// </summary>
+    public bool UltraleapLayerBackOn { get; private set; }
+
+    /// <summary>Where <see cref="UltraleapLayerBackOn"/> is read from (HKLM, read-only).</summary>
+    public IHklmReader Registry { get; init; } = HklmReader.Instance;
+
     /// <summary>The key activation in flight, and how the last one ended. Neither ever holds the key.</summary>
     public string? ActivatingItem { get; private set; }
     public (string ItemId, ActivationOutcome Outcome)? ActivationResult { get; private set; }
@@ -85,7 +94,11 @@ public sealed class DashboardContext
         if (!force && CatalogRead is not null && _catalogWhen is { } t && DateTime.Now - t < TimeSpan.FromMinutes(5)) return;
         CatalogLoading = true;
         Bump();
-        try { CatalogRead = await Task.Run(() => Catalog.ListAsync()); }
+        try
+        {
+            CatalogRead = await Task.Run(() => Catalog.ListAsync());
+            UltraleapLayerBackOn = await Task.Run(() => UltraleapLayer.IsBackOn(OperatingSystem.IsWindows(), Registry));
+        }
         catch (Exception ex)
         {
             CatalogRead = Model.CatalogRead.From(-1, "", false, false, ex.Message);
