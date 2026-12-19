@@ -79,6 +79,8 @@ static_assert(offsetof(xrt_display_processor_metal, get_eye_positions_at) ==
 static_assert(offsetof(xrt_display_processor_metal, get_eye_positions_at) + sizeof(void *) ==
               offsetof(xrt_display_processor_metal, set_output_entry)); // ADR-047 Amendment 10 appended it
 static_assert(offsetof(xrt_display_processor_metal, set_output_entry) + sizeof(void *) ==
+              offsetof(xrt_display_processor_metal, set_predicted_scanout)); // #206 on macOS appended it
+static_assert(offsetof(xrt_display_processor_metal, set_predicted_scanout) + sizeof(void *) ==
               sizeof(xrt_display_processor_metal));
 // Vulkan: on the VARIANT (the base is embedded by value; a base append would
 // move every variant slot), after set_weave_sync.

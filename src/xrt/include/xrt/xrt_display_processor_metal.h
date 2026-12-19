@@ -526,6 +526,34 @@ struct xrt_display_processor_metal
 	 * @param mode_index  The entry to draw, in the plug-in's per-monitor numbering.
 	 */
 	void (*set_output_entry)(struct xrt_display_processor_metal *xdp, uint32_t mode_index);
+
+	/*!
+	 * #206 on macOS: the FORWARD-computed weave→scanout time of THIS weave —
+	 * the Metal twin of xrt_display_processor_d3d11::set_predicted_scanout
+	 * (full contract there). The in-process Metal compositor derives it from
+	 * the drawables' measured present times (`-[MTLDrawable
+	 * addPresentedHandler:]`), converted to the runtime's monotonic clock.
+	 * It is a DURATION from "now" (the call), never an absolute time: the
+	 * vendor's clock and the runtime's differ on macOS, so a DP that wants an
+	 * instant must add it to its own clock's "now".
+	 *
+	 * Called at most once per weave, before
+	 * @ref process_atlas, on the thread that calls @ref process_atlas.
+	 * 0 = no trusted prediction this frame (no present feedback yet, or it
+	 * went stale, or `DXR_WEAVE_PRESENT_FEEDBACK=0`) — the DP keeps its own
+	 * default horizon.
+	 *
+	 * Optional — an absent slot (older plug-in `struct_size`) or NULL ⟹ the
+	 * DP keeps its default. Appended after @ref set_output_entry per ADR-020
+	 * (append-only within a major; no version bump — gated by
+	 * @ref XRT_DP_HAS_SLOT), announced by XRT_DP_METAL_HAS_PREDICTED_SCANOUT.
+	 *
+	 * @param xdp                            Pointer to self.
+	 * @param predicted_weave_to_scanout_ns  Forward horizon for this weave;
+	 *                                       0 = unknown.
+	 */
+	void (*set_predicted_scanout)(struct xrt_display_processor_metal *xdp,
+	                              uint64_t predicted_weave_to_scanout_ns);
 };
 
 
@@ -588,7 +616,8 @@ XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_metal, set_present_origi
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_metal, snap_window_rect)       == XRT_DP_METAL_BASE_OFF + 19 * sizeof(void *), XRT_DP_ABI_MSG);
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_metal, get_eye_positions_at)   == XRT_DP_METAL_BASE_OFF + 20 * sizeof(void *), XRT_DP_ABI_MSG);
 XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_metal, set_output_entry)       == XRT_DP_METAL_BASE_OFF + 21 * sizeof(void *), XRT_DP_ABI_MSG);
-XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_metal)                                == XRT_DP_METAL_BASE_OFF + 22 * sizeof(void *), XRT_DP_ABI_MSG);
+XRT_DP_ABI_ASSERT(offsetof(struct xrt_display_processor_metal, set_predicted_scanout)  == XRT_DP_METAL_BASE_OFF + 22 * sizeof(void *), XRT_DP_ABI_MSG);
+XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_metal)                                == XRT_DP_METAL_BASE_OFF + 23 * sizeof(void *), XRT_DP_ABI_MSG);
 
 /*!
  * Defined when this header carries the set_present_origin slot (multi-screen
@@ -627,6 +656,15 @@ XRT_DP_ABI_ASSERT(sizeof(struct xrt_display_processor_metal)                    
  * additive (ADR-020).
  */
 #define XRT_DP_METAL_HAS_OUTPUT_ENTRY 1
+
+/*!
+ * Defined when this header carries the set_predicted_scanout slot (#206 on
+ * macOS, the per-weave forward horizon from present feedback), so a plug-in
+ * built against an older runtime can #ifdef-guard its implementation — same
+ * coupled-ABI-addition pattern as XRT_DP_D3D11_HAS_PREDICTED_SCANOUT /
+ * XRT_DP_VK_HAS_PREDICTED_SCANOUT. Purely additive (ADR-020).
+ */
+#define XRT_DP_METAL_HAS_PREDICTED_SCANOUT 1
 // clang-format on
 
 /*!
@@ -1082,6 +1120,22 @@ xrt_display_processor_metal_set_output_entry(struct xrt_display_processor_metal 
 	}
 	xdp->set_output_entry(xdp, mode_index);
 	return true;
+}
+
+/*!
+ * @copydoc xrt_display_processor_metal::set_predicted_scanout
+ * No-op if not supported (slot absent or NULL) — the DP then keeps its own
+ * default horizon.
+ * @public @memberof xrt_display_processor_metal
+ */
+static inline void
+xrt_display_processor_metal_set_predicted_scanout(struct xrt_display_processor_metal *xdp,
+                                                  uint64_t predicted_weave_to_scanout_ns)
+{
+	if (xdp == NULL || !XRT_DP_HAS_SLOT(xdp, set_predicted_scanout) || xdp->set_predicted_scanout == NULL) {
+		return;
+	}
+	xdp->set_predicted_scanout(xdp, predicted_weave_to_scanout_ns);
 }
 
 /*!
