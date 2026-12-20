@@ -42,7 +42,7 @@ TEMP = r"C:\Users\tester\AppData\Local\Temp"
 # in a child scope of this one, so it sees them. $SELF stands for the sweep's
 # own PowerShell process, whose real PID is only known in there.
 HARNESS = r"""
-param([string]$Table, [string]$Script, [string]$InstDir, [string]$BrowserRoot)
+param([string]$Table, [string]$Script, [string]$InstDir, [string]$BrowserRoot, [string]$StepLog)
 $rows = Get-Content -Raw $Table | ConvertFrom-Json
 $global:FakeProcs = @(foreach ($r in $rows) {
 	$id = if ($r.pid -eq 'SELF') { $PID } else { [uint32]$r.pid }
@@ -62,6 +62,7 @@ function Stop-Process {
 }
 $a = @{ InstDir = $InstDir }
 if ($BrowserRoot) { $a.BrowserRoot = $BrowserRoot }
+if ($StepLog) { $a.StepLog = $StepLog }
 $out = @(& $Script @a)
 [pscustomobject]@{ ended = @($global:Ended); out = $out } | ConvertTo-Json -Compress
 """
@@ -88,24 +89,31 @@ def chain_to_self(installer_parent):
 
 @unittest.skipUnless(PWSH, "no pwsh on PATH (or Windows)")
 class Sweep(unittest.TestCase):
-    def run_sweep(self, table, instdir=RT, browser=BROWSER):
+    def run_sweep(self, table, instdir=RT, browser=BROWSER, steplog=None):
+        """steplog: a pre-existing step-log text, or None to pass no -StepLog.
+        With one, returns the file's lines after the sweep as a third value."""
         with tempfile.TemporaryDirectory() as d:
             tab = Path(d) / "procs.json"
             tab.write_text(json.dumps(table), encoding="utf-8")
             harness = Path(d) / "harness.ps1"
             harness.write_text(HARNESS, encoding="utf-8")
-            r = subprocess.run(
-                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness),
-                 "-Table", str(tab), "-Script", str(SCRIPT), "-InstDir", instdir,
-                 "-BrowserRoot", browser],
-                capture_output=True, text=True, timeout=120,
-            )
+            args = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                    "-Table", str(tab), "-Script", str(SCRIPT), "-InstDir", instdir,
+                    "-BrowserRoot", browser]
+            log = Path(d) / "install-steps.log"
+            if steplog is not None:
+                log.write_bytes(steplog.encode("ascii"))
+                args += ["-StepLog", str(log)]
+            r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+            log_lines = log.read_bytes().decode("ascii").split("\r\n") if steplog is not None else None
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout.strip().splitlines()[-1])
         ended = res["ended"]
         ended = sorted(ended if isinstance(ended, list) else [ended])
         out = res["out"]
         out = out if isinstance(out, list) else [out]
+        if steplog is not None:
+            return ended, out, log_lines
         return ended, out
 
     def common(self):
@@ -164,6 +172,30 @@ class Sweep(unittest.TestCase):
         ended, _ = self.run_sweep(table, instdir=RT + "\\")
         self.assertEqual(ended, [30, 50, 60, 70])
 
+    def test_decisions_reach_the_step_log(self):
+        # A silent install (/S, as dxr-get runs it) keeps no install.log
+        # details, so each kept / ended line is appended to install-steps.log
+        # too: timestamped like DxrStepLog, one CRLF line per process, after
+        # what the installer had already written.
+        table = self.common() + [
+            proc(20, 10, r"C:\Windows\System32\cmd.exe", 20),
+            proc(30, 20, RT + r"\dxr-get.exe", 30),
+        ] + chain_to_self(30)
+        before = "2026-12-20 10:00:00 runtime: closing DisplayXR clients\r\n"
+        ended, out, lines = self.run_sweep(table, steplog=before)
+        self.assertEqual(ended, [50, 60, 70])
+        self.assertEqual(lines[0], before[:-2])
+        self.assertEqual(lines[-1], "")  # ends with CRLF
+        body = lines[1:-1]
+        self.assertEqual(len(body), len(out))  # one per process, nothing else
+        for line, printed in zip(body, out):
+            self.assertRegex(line, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d runtime: ")
+            self.assertEqual(line[20:], printed)
+        self.assertTrue(any(l.endswith(r"\dxr-get.exe (pid 30): it started this installer")
+                            and "runtime: kept " in l for l in body), body)
+        self.assertEqual(sorted(l.split("(pid ")[1] for l in body if "runtime: ended " in l),
+                         ["50)", "60)", "70)"])
+
     def test_without_browser_root(self):
         table = self.common() + chain_to_self(10)
         ended, _ = self.run_sweep(table, browser="")
@@ -183,6 +215,7 @@ class InstallerWiring(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("/TIMEOUT=", calls[0])
         self.assertIn('-InstDir "$INSTDIR"', calls[0])
+        self.assertIn(r'-StepLog "$INSTDIR\install-steps.log"', calls[0])
         code = [l for l in body.splitlines() if not l.lstrip().startswith(";")]
         self.assertFalse([l for l in code if "Stop-Process" in l], "the sweep belongs in close-clients.ps1")
 
@@ -193,6 +226,10 @@ class InstallerWiring(unittest.TestCase):
             aside = text.index(f'!insertmacro DXR_MOVE_ASIDE_RUNNING "{exe}"')
             write = text.index(f'File /nonfatal "${{BIN_DIR}}\\{exe}"')
             self.assertLess(aside, write, exe)
+        # A silent install keeps no details: the decision goes to the step log.
+        body = text.split("Function DxrMoveAsideRunning", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn('Push "runtime: $0 is running; moved it to $0.old so the new one can be written."', body)
+        self.assertGreaterEqual(body.count("Call DxrStepLog"), 2)
         uninstall = text.split('Section "Uninstall"', 1)[1]
         self.assertIn(r'Delete "$INSTDIR\*.exe.old"', uninstall)
 

@@ -972,7 +972,12 @@ Function CloseRuntimeClients
 		${EndIf}
 		StrCpy $0 ' -BrowserRoot "$1"'
 	${EndIf}
-	nsExec::ExecToLog /TIMEOUT=120000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-clients.ps1" -InstDir "$INSTDIR"$0'
+	; -StepLog: the script appends its kept / ended lines to install-steps.log
+	; itself, because a silent install (dxr-get runs it /S) keeps no details
+	; list and so no install.log lines. Appended there and not read back with
+	; ExecToStack: that returns at most NSIS_MAX_STRLEN characters of output,
+	; and the sweep can print more.
+	nsExec::ExecToLog /TIMEOUT=120000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-clients.ps1" -InstDir "$INSTDIR" -StepLog "$INSTDIR\install-steps.log"$0'
 	Pop $0
 
 	; Process exit and image unmap are not instantaneous even after
@@ -1068,8 +1073,12 @@ Function DxrMoveAsideRunning
 	Rename "$INSTDIR\$0" "$INSTDIR\$0.old"
 	${If} ${Errors}
 		DetailPrint "runtime: $0 is running and could not be moved aside; it keeps its old version."
+		Push "runtime: $0 is running and could not be moved aside; it keeps its old version."
+		Call DxrStepLog
 	${Else}
 		DetailPrint "runtime: $0 is running; moved it to $0.old so the new one can be written."
+		Push "runtime: $0 is running; moved it to $0.old so the new one can be written."
+		Call DxrStepLog
 	${EndIf}
 
 dma_done:

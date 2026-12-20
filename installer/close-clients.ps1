@@ -4,6 +4,7 @@
 #
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File close-clients.ps1
 #              -InstDir <runtime dir> [-BrowserRoot <browser dir>]
+#              [-StepLog <path of install-steps.log>]
 #
 # Ends every process that could hold DisplayXRClient.dll mapped:
 #   - a process whose executable is under one of the roots (the runtime's
@@ -31,14 +32,31 @@
 # list of a 64-bit one, so .Path is empty for every 64-bit process and the
 # sweep would end nothing. WMI is bitness-agnostic.
 #
-# Prints one line per process it ends or spares, for install.log.
+# Prints one line per process it ends or spares, for install.log, and appends
+# the same line, timestamped like DxrStepLog's, to -StepLog when it is given.
+# install.log is the installer's details list, and a silent install (/S, the
+# way dxr-get runs it) keeps no details, so install-steps.log is the only
+# record of which process was spared or ended in exactly the case this sweep
+# was changed for. One line per process, so the file stays bounded.
 
 param(
 	[string]$InstDir = '',
-	[string]$BrowserRoot = ''
+	[string]$BrowserRoot = '',
+	[string]$StepLog = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
+
+# ANSI, like the installer's own FileWrite (the installer is not Unicode NSIS).
+function Out-Line([string]$text) {
+	Write-Output $text
+	if ($StepLog) {
+		try {
+			$stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+			[System.IO.File]::AppendAllText($StepLog, "$stamp $text`r`n", [System.Text.Encoding]::Default)
+		} catch {}
+	}
+}
 
 $roots = @($InstDir, $BrowserRoot) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
 $procs = @(Get-CimInstance Win32_Process)
@@ -81,12 +99,12 @@ foreach ($p in $procs) {
 	if (-not ($underRoot -or $xrService)) { continue }
 	$pidOf = [uint32]$p.ProcessId
 	if ($keep.ContainsKey($pidOf)) {
-		Write-Output "runtime: kept $e (pid $pidOf): it started this installer"
+		Out-Line "runtime: kept $e (pid $pidOf): it started this installer"
 		continue
 	}
 	if (Stop-Process -Id $pidOf -Force -PassThru) {
-		Write-Output "runtime: ended $($p.Name) (pid $pidOf)"
+		Out-Line "runtime: ended $($p.Name) (pid $pidOf)"
 	} else {
-		Write-Output "runtime: could not end $($p.Name) (pid $pidOf)"
+		Out-Line "runtime: could not end $($p.Name) (pid $pidOf)"
 	}
 }
