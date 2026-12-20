@@ -176,6 +176,9 @@ verify_encodings(void)
 	       // Spec v9.
 	       XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR ==
 	           XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER) &&
+	       // Spec v10.
+	       XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_BIT_DXR ==
+	           XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE) &&
 	       XR_STEREO_CAMERA_OUTPUT_RAW_BIT_DXR == XRT_STEREO_CAMERA_BIT(XRT_STEREO_CAMERA_OUTPUT_RAW) &&
 	       // Spec v8.
 	       XR_STEREO_CAMERA_MODE_DEFAULT_BIT_DXR == XRT_STEREO_CAMERA_MODE_DEFAULT &&
@@ -554,9 +557,11 @@ oxr_xrCreateStereoCameraStreamDXR(XrInstance instance,
 		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "createInfo->output");
 	}
 	if (createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR &&
-	    createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR) {
+	    createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR &&
+	    createInfo->transport != XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR) {
 		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
-		                 "createInfo->transport: SHARED_MEMORY or (spec v9) AHARDWAREBUFFER");
+		                 "createInfo->transport: SHARED_MEMORY, (spec v9) AHARDWAREBUFFER or (spec v10) "
+		                 "D3D11_TEXTURE");
 	}
 	// Spec v9 §5.10.1 point 2: hardware buffers are NV12. Whether the camera can
 	// serve them is decided at start, which falls back to shared memory instead
@@ -590,6 +595,12 @@ oxr_xrCreateStereoCameraStreamDXR(XrInstance instance,
 		req.eye_width = (uint32_t)mode->eyeExtent.width;
 		req.eye_height = (uint32_t)mode->eyeExtent.height;
 	}
+	// Spec v10: the adapter a D3D11_TEXTURE stream's textures live on; absent = default.
+	const XrStereoCameraStreamD3D11InfoDXR *d3d = OXR_GET_INPUT_FROM_CHAIN(
+	    createInfo, XR_TYPE_STEREO_CAMERA_STREAM_D3D11_INFO_DXR, XrStereoCameraStreamD3D11InfoDXR);
+	if (d3d != NULL) {
+		req.adapter_luid = d3d->adapterLuid;
+	}
 	uint64_t id = 0;
 	xrt_result_t xret = c->stream_create(c, &req, &id);
 	if (xret != XRT_SUCCESS) {
@@ -606,6 +617,7 @@ oxr_xrCreateStereoCameraStreamDXR(XrInstance instance,
 	s->id = id;
 	s->camera_id = createInfo->cameraId;
 	s->asked_hwbuf = createInfo->transport == XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR;
+	s->asked_d3d11 = createInfo->transport == XR_STEREO_CAMERA_TRANSPORT_D3D11_TEXTURE_DXR;
 	*stream = XRT_CAST_PTR_TO_OXR_HANDLE(XrStereoCameraStreamDXR, s);
 	return XR_SUCCESS;
 }
@@ -685,6 +697,34 @@ oxr_xrGetStereoCameraStreamInfoDXR(XrStereoCameraStreamDXR stream, XrStereoCamer
 		hbi->fallbackReason =
 		    (XrStereoCameraHardwareBufferFallbackDXR)XRT_STEREO_CAMERA_HWBUF_INFO_FALLBACK(lay.hwbuf_info);
 		hbi->maxHeldFrames = XRT_STEREO_CAMERA_HWBUF_INFO_MAX_HELD(lay.hwbuf_info);
+	}
+	// Spec v10: a D3D11_TEXTURE stream's textures and fences (NEW handles, the caller's).
+	XrStereoCameraStreamD3D11TexturesDXR *dt = OXR_GET_OUTPUT_FROM_CHAIN(
+	    info, XR_TYPE_STEREO_CAMERA_STREAM_D3D11_TEXTURES_DXR, XrStereoCameraStreamD3D11TexturesDXR);
+	if (dt != NULL) {
+		dt->fallbackReason = XR_STEREO_CAMERA_HARDWARE_BUFFER_FALLBACK_DISABLED_DXR;
+		dt->dxgiFormat = 0;
+		dt->adapterLuid = 0;
+		dt->textureCount = 0;
+		memset(dt->textures, 0, sizeof(dt->textures));
+		dt->readyFence = 0;
+		dt->releaseFence = 0;
+		struct xrt_stereo_camera_d3d11_info di = {0};
+		xrt_graphics_buffer_handle_t h[5];
+		if (s->asked_d3d11 && c->stream_get_d3d11 != NULL &&
+		    c->stream_get_d3d11(c, s->id, &di, h) == XRT_SUCCESS) {
+			dt->fallbackReason = (XrStereoCameraHardwareBufferFallbackDXR)di.fallback;
+			if (di.granted != 0) {
+				dt->dxgiFormat = di.dxgi_format;
+				dt->adapterLuid = di.adapter_luid;
+				dt->textureCount = di.texture_count;
+				for (uint32_t i = 0; i < XR_STEREO_CAMERA_RING_SLOTS_DXR; i++) {
+					dt->textures[i] = (uint64_t)(uintptr_t)h[i];
+				}
+				dt->readyFence = (uint64_t)(uintptr_t)h[3];
+				dt->releaseFence = (uint64_t)(uintptr_t)h[4];
+			}
+		}
 	}
 
 	XrStereoCameraStreamTransportDXR *t = OXR_GET_OUTPUT_FROM_CHAIN(
@@ -793,6 +833,12 @@ oxr_xrAcquireStereoCameraFrameDXR(XrStereoCameraStreamDXR stream, XrStereoCamera
 	frame->captureTimeIsExposure = fi.time_is_exposure ? XR_TRUE : XR_FALSE;
 	frame->output = (XrStereoCameraOutputDXR)fi.output;
 	frame->calibrationGeneration = fi.calibration_generation;
+	// Spec v10: the ready-fence value of a D3D11_TEXTURE frame (0 on shared memory).
+	XrStereoCameraFrameD3D11TextureDXR *ft = OXR_GET_OUTPUT_FROM_CHAIN(
+	    frame, XR_TYPE_STEREO_CAMERA_FRAME_D3D11_TEXTURE_DXR, XrStereoCameraFrameD3D11TextureDXR);
+	if (ft != NULL) {
+		ft->readyValue = fi.d3d11_ready_value;
+	}
 	// Spec v8 §5.6: the frame's capture state, when the app chained it.
 	XrStereoCameraCaptureResultDXR *cr =
 	    OXR_GET_OUTPUT_FROM_CHAIN(frame, XR_TYPE_STEREO_CAMERA_CAPTURE_RESULT_DXR, XrStereoCameraCaptureResultDXR);

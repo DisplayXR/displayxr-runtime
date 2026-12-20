@@ -379,6 +379,12 @@ struct u_stereo_uvc_raw_frame
 	bool time_is_exposure;
 	//! Non-zero: the backend applied the remap of this generation (@ref u_stereo_uvc_remap).
 	uint64_t remap_generation;
+	//! Optional, remapped frames only: the same planes still on the backend's
+	//! ID3D11Device (ID3D11Texture2D, R8_UINT Y / R8G8_UINT UV, SRV-bindable),
+	//! valid until the next read. NULL = CPU only. With @ref planes NULL the
+	//! frame is on the GPU only (set_cpu_frames).
+	void *d3d11_device;
+	void *d3d11_planes[2];
 };
 
 /*!
@@ -466,6 +472,12 @@ struct u_stereo_uvc_backend
 	 * size): its frames stay unremapped. Called on the reading thread.
 	 */
 	bool (*set_remap)(void *handle, const struct u_stereo_uvc_remap *remap);
+	/*!
+	 * Optional: false = remapped frames whose copy is queued from now on may come
+	 * without CPU planes (planes NULL, d3d11_planes set): no GPU-to-CPU readback.
+	 * Default true. Called on the reading thread.
+	 */
+	void (*set_cpu_frames)(void *handle, bool wanted);
 };
 
 /*!
@@ -578,6 +590,21 @@ u_stereo_uvc_set_remap(struct u_stereo_uvc_stream *s, const struct u_stereo_rect
 //! The remap generation of the frame the last OK wait_frame returned (0 = not remapped).
 uint64_t
 u_stereo_uvc_frame_remap_generation(const struct u_stereo_uvc_stream *s);
+
+/*!
+ * The last OK wait_frame's planes on the GPU (u_stereo_uvc_raw_frame::d3d11_*),
+ * valid until the next wait_frame. false = none (not remapped, or CPU only).
+ */
+bool
+u_stereo_uvc_frame_d3d11(const struct u_stereo_uvc_stream *s, void **out_device, void *out_planes[2]);
+
+/*!
+ * false = the source may deliver remapped frames without CPU planes (the
+ * frame's planes NULL, its GPU planes from u_stereo_uvc_frame_d3d11), taking
+ * effect a frame or two later. Default true; a no-op for a backend that cannot.
+ */
+void
+u_stereo_uvc_set_cpu_frames(struct u_stereo_uvc_stream *s, bool wanted);
 
 void
 u_stereo_uvc_close(struct u_stereo_uvc_stream *s);

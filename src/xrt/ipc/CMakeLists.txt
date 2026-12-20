@@ -188,6 +188,14 @@ if(WIN32 AND XRT_FEATURE_HYBRID_MODE)
 	target_sources(ipc_server PRIVATE server/ipc_server_conv_d3d11.c)
 endif()
 
+# XR_DXR_stereo_camera v10: D3D11_TEXTURE streams.
+if(WIN32)
+	target_sources(ipc_server PRIVATE server/ipc_server_stereo_camera_d3d11.cpp
+	                                  server/ipc_server_stereo_camera_d3d11.h)
+	target_link_libraries(ipc_server PRIVATE d3d11 dxgi d3dcompiler)
+	target_compile_definitions(ipc_server PRIVATE XRT_HAVE_STEREO_CAMERA_D3D11)
+endif()
+
 # ADR-053 P5: the POSIX counterpart -- the conversion core's Vulkan glue
 # (vk_conv: image allocation, S5 view synthesis, S6 readback) attached to the
 # system compositor's Vulkan device on macOS and desktop Linux.

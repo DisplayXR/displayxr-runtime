@@ -241,6 +241,20 @@
  * elsewhere. xrWeaveSnapWindowRectDXR snaps against the lattice of the screen
  * holding the majority of the window (same hysteresis as ADR-047 Amendment 2).
  *
+ * Fenced input ring (SPEC_VERSION 24, Windows D3D11 service). The keyed-mutex
+ * hand-off makes the caller and the runtime take turns on ONE input texture: the
+ * caller's GPU thread waits for key 0 before every frame, and the runtime waits
+ * for it again under its locks. A caller that asks instead gets a fence: it
+ * calls xrWeaveGetInputFenceDXR once per session for a shared fence the runtime
+ * created, rotates 2 or 3 input textures without keyed mutexes, and chains an
+ * XrWeaveSubmitInputFenceDXR on each submit naming the value it signalled after
+ * writing that submit's input. Neither side waits for the other: an input not
+ * ready when the runtime reads it is skipped (the previous output stands), and
+ * the caller reuses a texture once the woven output's fence (XrWeaveOutputDXR::
+ * fence) reaches the fenceValue of the submit it was given in. A caller that does
+ * not chain the struct keeps the keyed-mutex contract, unchanged. Details on
+ * the struct.
+ *
  * Present feedback (SPEC_VERSION 21). XrWeaveSubmitPresentFeedbackDXR, chained on
  * the submit, tells the runtime WHEN earlier woven frames reached the screen. A
  * present-owner presents the woven output itself, so the runtime cannot observe
@@ -396,7 +410,7 @@ extern "C" {
 #endif
 
 #define XR_DXR_weave 1
-#define XR_DXR_weave_SPEC_VERSION 23
+#define XR_DXR_weave_SPEC_VERSION 24
 #define XR_DXR_WEAVE_EXTENSION_NAME "XR_DXR_weave"
 
 // Reserved 1004999190..199. Final values reconcile with the Khronos registry
@@ -443,6 +457,8 @@ extern "C" {
 #define XR_TYPE_WEAVE_SUBMIT_PRESENT_FEEDBACK_DXR  ((XrStructureType)1004999293)
 // Spec v23: predicted display time of this submit and the next (runtime -> present-owner).
 #define XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR      ((XrStructureType)1004999294)
+// Spec v24: the caller's input is ready at a value of the runtime's input fence (no keyed mutex).
+#define XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR       ((XrStructureType)1004999295)
 
 //! Upper bound on eye positions carried by XrWeaveSubmitInfoDXR (mirrors the
 //! runtime's XRT_MAX_VIEWS). Phase 1: carried but unused.
@@ -1275,6 +1291,60 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
     XrWeavePresentFeedbackEntryDXR entries[XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR];
 } XrWeaveSubmitPresentFeedbackDXR;
 
+//! Fenced inputs (spec v24) the runtime keeps imported at once per session; a
+//! further texture evicts the oldest import (a re-open, not an error).
+#define XR_WEAVE_INPUT_RING_MAX_DXR 3
+
+/*!
+ * @brief The submit's input is ready at a value of the runtime's input fence (spec v24).
+ *
+ * Chain onto XrWeaveSubmitInfoDXR::next. Windows (D3D11 service) only; the
+ * fence comes from xrWeaveGetInputFenceDXR, which must have succeeded on this
+ * session first (else XR_ERROR_VALIDATION_FAILURE).
+ *
+ *  - INPUT. @c inputTexture is created WITHOUT a keyed mutex
+ *    (D3D11_RESOURCE_MISC_SHARED or SHARED_NTHANDLE, never SHARED_KEYEDMUTEX;
+ *    legacy DXGI and NT handles both work). The runtime acquires no key on this
+ *    path and refuses a submit whose input has one. An overlay
+ *    (XrWeaveSubmitOverlaysDXR) without a keyed mutex is covered by the same
+ *    fence value; an overlay with one is still acquired as before.
+ *  - ACQUIRE. After queueing its writes the caller queues
+ *    Signal(inputFence, @c inputFenceValue), values strictly increasing per
+ *    submit (each chunk of a split frame its own value) and never 0, and
+ *    flushes it. xrWeaveSubmitDXR never waits for it, on the CPU
+ *    or on the runtime's GPU queue: when the runtime is about to read the input
+ *    it checks the fence once. Reached: this input is woven. Not reached: the
+ *    input is not read, and the submit succeeds with the PREVIOUS woven output
+ *    standing (same weavedTexture contents; present it again, or skip that
+ *    frame); a later submit brings the newer input. With no previous output at
+ *    this size (the first submit, or the first after a resize) the runtime
+ *    checks again just before it would read the input; still not reached, the
+ *    submit is refused (XR_ERROR_RUNTIME_FAILURE, non-fatal) and the caller
+ *    keeps showing what it has until a later submit is woven. A frame split
+ *    over several submits is skipped whole once its first submit
+ *    (XrWeaveSubmitInfoDXR::firstChunk) is. On the single-rect path (no atlas
+ *    layout, no rects) the caller sets firstChunk on each frame's first
+ *    submit, or a fenced submit is refused: rotating inputs hide the frame
+ *    boundary the runtime otherwise infers there. A skipped
+ *    submit's fenceValue names the standing output for present feedback (v21)
+ *    and the display time (v23), like a woven one.
+ *  - RELEASE. Every submit returns a new @c fenceValue, read or not. Once
+ *    XrWeaveOutputDXR::fence completes it, the runtime is done with that
+ *    submit's input and overlay (an input it did not read included), so the
+ *    caller may write them again (a GPU wait on the caller's side is enough).
+ *    Rotate 2 or 3 input textures so the next frame is drawn while the previous
+ *    one is woven. A refused submit never read its input.
+ *
+ * Absent (or on another platform): the keyed-mutex contract, unchanged. A runtime
+ * older than v24 ignores the struct and acquires key 0, which a texture
+ * without a keyed mutex does not have: gate on extensionVersion >= 24.
+ */
+typedef struct XrWeaveSubmitInputFenceDXR {
+    XrStructureType          type;            //!< XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR
+    const void* XR_MAY_ALIAS next;
+    uint64_t                 inputFenceValue; //!< > 0: the input is ready when the input fence reaches it
+} XrWeaveSubmitInputFenceDXR;
+
 /*!
  * @brief Predicted display time of this submit's frame and of the next (spec v23).
  *
@@ -1411,6 +1481,8 @@ typedef XrResult (XRAPI_PTR *PFN_xrWeaveBindWindow2DXR)(
 typedef XrResult (XRAPI_PTR *PFN_xrWeaveSubmitDXR)(
     XrSession session, const XrWeaveSubmitInfoDXR* submitInfo, XrWeaveOutputDXR* output);
 
+typedef XrResult (XRAPI_PTR *PFN_xrWeaveGetInputFenceDXR)(XrSession session, void** inputFence);
+
 typedef XrResult (XRAPI_PTR *PFN_xrWeaveSnapWindowRectDXR)(
     XrSession session, const XrRect2Di* originRect, const XrRect2Di* targetRect, XrRect2Di* snappedRect);
 
@@ -1446,6 +1518,13 @@ XRAPI_ATTR XrResult XRAPI_CALL xrWeaveBindWindow2DXR(
 //! presenting. Reports XR_ERROR_FEATURE_UNSUPPORTED on an in-process session.
 XRAPI_ATTR XrResult XRAPI_CALL xrWeaveSubmitDXR(
     XrSession session, const XrWeaveSubmitInfoDXR* submitInfo, XrWeaveOutputDXR* output);
+
+//! Spec v24: the session's input fence for XrWeaveSubmitInputFenceDXR, as a NEW
+//! NT handle the caller closes (open it with ID3D11Device5::OpenSharedFence;
+//! the caller signals it, the runtime only reads it). The same fence on every
+//! call for the session's life. XR_ERROR_FEATURE_UNSUPPORTED off Windows or on
+//! an in-process session.
+XRAPI_ATTR XrResult XRAPI_CALL xrWeaveGetInputFenceDXR(XrSession session, void** inputFence);
 
 //! Snap a proposed window rect to the nearest interlace-phase-aligned screen
 //! position so the woven 3D stays locked while the present-owner drags its
