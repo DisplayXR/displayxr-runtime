@@ -1236,17 +1236,18 @@ leaves it. `--allow-runtime` is accepted and answers 64: it is reserved for when
 
 The reason is where the engine runs from. `dxr-get.exe` and `displayxr-cli.exe` are files of
 the runtime's own directory, and both are running while the runtime installer would replace
-them. The installer (`installer/DisplayXRInstaller.nsi`) writes them with a plain `File`
-command. It stops the service and its two satellites, and it probes `DisplayXRClient.dll` for
-being in use before it writes anything (#2713), but it takes no step for a running
-`dxr-get.exe` or `displayxr-cli.exe`: no process check, no rename, no replace-on-reboot. The
-write of a file that is being executed fails, and in a silent install (the mode `dxr-get`
-starts installers in) that failure ends the installer after `DisplayXRClient.dll` and other
-files were already replaced. *This is read from the script; it was not run.* Other installers
-that call `dxr-get` do not have the problem, because they run their own copy from a temporary
-directory. The follow-up is in ADR-064's step table (step 4b): the engine relaunching itself
-from a protected temporary location, or the runtime installer handling its own running tools.
-Until then the runtime is updated with its installer or the bundle.
+them. The installer (`installer/DisplayXRInstaller.nsi`) stops the service and its two
+satellites and ends every process under its directory (`installer/close-clients.ps1`) before
+it probes `DisplayXRClient.dll` for being in use (#2713). That sweep **spares the chain of
+processes that started the installer** (its parent, grandparent, ...): before it did, a
+`dxr-get install runtime` run from the installed runtime was ended with exit -1 halfway, and
+since `dxr-get` runs the installer with `/S /NOSTART` and starts the service itself afterwards,
+the update finished with the service stopped. A spared program's file is still running, so
+the installer renames it to `<name>.old` before it writes the new one (`DxrMoveAsideRunning`;
+the `.old` copy is removed by the next install or the uninstaller). `dxr-get install runtime`
+run directly therefore works; the CLI's refusal stays until it is lifted on purpose, the
+follow-up in ADR-064's step table (step 4b). Other installers that call `dxr-get` run their own
+copy from a temporary directory and never had the problem.
 
 **Elevation.** The CLI itself is never elevated. A verb that changes the machine first runs the
 engine with the rights the CLI has, with every item on one command line. The engine answers
@@ -1405,9 +1406,9 @@ engine on every platform.
 - A second, standby catalog root key (ADR-064 §4): it needs a key pair generated offline.
 - Installer kinds other than `exe` on Windows and `deb` on Linux (`msi`, `pkg`): such an asset
   is `not_fetchable`.
-- Updating the runtime from the installed tools: `displayxr-cli catalog` refuses it (exit 64),
-  because `dxr-get.exe` runs from the directory the runtime installer has to replace
-  (§ displayxr-cli catalog; ADR-064 step 4b).
+- Updating the runtime from `displayxr-cli catalog`: it refuses it (exit 64). `dxr-get install
+  runtime` run directly works since the runtime installer spares the program that started it
+  and moves a running tool aside (§ displayxr-cli catalog; ADR-064 step 4b).
 - One stop and start of the service for a several-item run: it is stopped and started around
   each item that needs it, so N such items mean N restarts (ADR-064 step 4c).
 - macOS (step 5). Linux landed; still open there: the Dashboard's Components tab, EDID / USB
