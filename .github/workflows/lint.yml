@@ -448,6 +448,15 @@ jobs:
         # every button disabled.
         run: python3 installer/tests/test_installer_waits.py
 
+      - name: Runtime installer client sweep spares its own starter
+        # installer/close-clients.ps1 under PowerShell with a fake process
+        # table: it ends what runs from the runtime's (or the browser's)
+        # directory and the Chromium WebXR device service, but not the chain
+        # of processes that started the installer -- `dxr-get install runtime`
+        # was ended with exit -1 and left the service stopped. Plus static
+        # checks that a running dxr-get.exe is moved aside before it is written.
+        run: python3 installer/tests/test_close_clients.py
+
       - name: Component-catalog generator unit tests (ADR-064)
         # Hermetic (no network, no signing key). Pins the schema-1 catalog bytes
         # that deployed dxr-get builds verify a signature over, that asking for

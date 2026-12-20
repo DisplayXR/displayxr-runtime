@@ -937,39 +937,42 @@ Function CloseRuntimeClients
 	; and the empty entry is filtered out below.
 	ReadRegStr $1 HKLM "Software\DisplayXR\Browser" "InstallPath"
 
-	; One sweep over both roots. `$$` is a literal '$' for PowerShell.
+	; One sweep over both roots, in installer/close-clients.ps1 (its header
+	; says what it ends and why: the path-scoped match, the CIM process list a
+	; 32-bit installer needs, the Chromium WebXR device service of #1733).
 	;
-	; Win32_Process.ExecutablePath, NOT Get-Process().Path, on purpose: an NSIS
-	; installer is a 32-bit process, and a 32-bit process cannot read the module
-	; list of a 64-bit one. Get-Process().Path therefore throws for every 64-bit
-	; process -- which, swallowed by SilentlyContinue, yields an EMPTY match set
-	; and kills nothing at all, silently. Measured on 8k-box: the .Path form
-	; matched 0 of 10 live browser processes under SysWOW64 PowerShell while the
-	; CIM form matched all 10. WMI is bitness-agnostic, so this works whether the
-	; installer stays 32-bit or is ever built 64-bit.
+	; It spares the chain of processes that started this installer. Before,
+	; it ended every process under $INSTDIR, and that includes dxr-get.exe when
+	; `dxr-get install runtime` runs this installer from the installed runtime:
+	; dxr-get died with exit -1 (Stop-Process's exit code) while the installer
+	; went on, and because dxr-get passes /NOSTART and starts the service
+	; itself when the installer returns, nothing started it. Seen updating
+	; 2.76.8 -> 2.76.9 through dxr-get. The running dxr-get.exe is replaced by
+	; DxrMoveAsideRunning before the File command that writes it.
 	;
-	; #1733: the same sweep also ends any Chromium browser's WebXR device
-	; service -- a sandboxed utility process started as
-	; `chrome.exe --type=utility --utility-sub-type=device.mojom.XRDeviceService`
-	; (Edge and other Chromium browsers use the same token). It loads the active
-	; OpenXR runtime through the loader, so it keeps DisplayXRClient.dll mapped
-	; long after the WebXR page that started it is gone. It is NOT the browser:
-	; the browser respawns it on demand, and ending it costs at most a live
-	; WebXR session, never a tab. Matched on that exact command-line token, so
-	; the user's browser windows are never touched. A live WebXR page could
-	; respawn it inside the install window; the ClientDllWritable recheck in
-	; the section still catches that.
+	; A script file, not an inline -Command: the sweep with the ancestor walk
+	; does not fit in an NSIS string (NSIS_MAX_STRLEN, 1024 by default), and a
+	; longer one is cut short without an error.
 	;
-	; The token is split ('...mojom.' + 'XRDeviceService') and our own $$PID is
-	; excluded because THIS PowerShell's command line contains the pattern:
-	; spelled whole, the sweep matches itself, kills itself mid-pipeline and
-	; can stop before reaching the browser's process.
 	; #2841: bounded. A WMI query can block on a broken WMI repository, and
-	; this sweep prints nothing, so two minutes of silence ends it; the
-	; ClientDllWritable check that follows still decides whether to go on.
+	; two minutes of silence ends it; the ClientDllWritable check that follows
+	; still decides whether to go on.
 	Push "runtime: closing DisplayXR clients"
 	Call DxrStepLog
-	nsExec::ExecToLog /TIMEOUT=120000 `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ErrorActionPreference='SilentlyContinue'; $$roots=@('$INSTDIR','$1') | Where-Object { $$_ }; Get-CimInstance Win32_Process | Where-Object { $$e=$$_.ExecutablePath; $$c=$$_.CommandLine; ($$e -and ($$roots | Where-Object { $$e.StartsWith($$_ + '\', 'OrdinalIgnoreCase') })) -or ($$c -and $$_.ProcessId -ne $$PID -and $$c.Contains('--utility-sub-type=device.mojom.' + 'XRDeviceService')) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+	InitPluginsDir
+	File "/oname=$PLUGINSDIR\close-clients.ps1" "${__FILEDIR__}\close-clients.ps1"
+	; -BrowserRoot only when there is one: Windows PowerShell drops an empty
+	; "" argument under -File, and the parameter would then have no value. A
+	; trailing backslash is cut, or it would escape the closing quote.
+	StrCpy $0 ""
+	${If} $1 != ""
+		StrCpy $0 $1 1 -1
+		${If} $0 == "\"
+			StrCpy $1 $1 -1
+		${EndIf}
+		StrCpy $0 ' -BrowserRoot "$1"'
+	${EndIf}
+	nsExec::ExecToLog /TIMEOUT=120000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-clients.ps1" -InstDir "$INSTDIR"$0'
 	Pop $0
 
 	; Process exit and image unmap are not instantaneous even after
@@ -1029,6 +1032,56 @@ cds_loop:
 cds_done:
 	Pop $0
 FunctionEnd
+
+
+; Make room for a program of $INSTDIR that is running, so the File command
+; that follows can write its new version. Stack in: the file name.
+;
+; CloseRuntimeClients spares the processes that started this installer, and
+; one of them can be a program of this very directory: dxr-get.exe, when
+; `dxr-get install runtime` updates the runtime from the installed tools. A
+; running program's file cannot be written -- a silent File skips it and an
+; interactive one asks Abort/Retry/Ignore -- but it can be renamed: the
+; running copy goes on from <name>.old, and File writes <name> afresh.
+;
+; The .old copy is removed the next time this runs (an install or update) or
+; by the uninstaller, not with /REBOOTOK: that would raise the reboot flag,
+; and the finish page would offer a restart for a leftover file.
+Function DxrMoveAsideRunning
+	Exch $0 ; file name
+	Push $1
+
+	; A copy left aside by an earlier run, if nothing runs it any more.
+	Delete "$INSTDIR\$0.old"
+
+	IfFileExists "$INSTDIR\$0" 0 dma_done
+	; Opening for append needs FILE_SHARE_WRITE, which a running image never
+	; grants (the ClientDllWritable test).
+	ClearErrors
+	FileOpen $1 "$INSTDIR\$0" a
+	${IfNot} ${Errors}
+		FileClose $1
+		Goto dma_done
+	${EndIf}
+
+	ClearErrors
+	Rename "$INSTDIR\$0" "$INSTDIR\$0.old"
+	${If} ${Errors}
+		DetailPrint "runtime: $0 is running and could not be moved aside; it keeps its old version."
+	${Else}
+		DetailPrint "runtime: $0 is running; moved it to $0.old so the new one can be written."
+	${EndIf}
+
+dma_done:
+	ClearErrors
+	Pop $1
+	Pop $0
+FunctionEnd
+
+!macro DXR_MOVE_ASIDE_RUNNING NAME
+	Push "${NAME}"
+	Call DxrMoveAsideRunning
+!macroend
 
 
 ;--------------------------------
@@ -1232,10 +1285,23 @@ client_dll_ok:
 	; The Dashboard (src/dashboard, Avalonia/.NET, ADR-051 D4) is a
 	; self-contained single-file exe. /nonfatal: a build without the .NET SDK
 	; has no dashboard, and the installer still builds.
+	;
+	; These three can be running and spared by CloseRuntimeClients: the program
+	; that started this installer (`dxr-get install runtime`) is one of them.
+	; Each is moved aside only when this build has a new copy to write.
+	!if /FileExists "${BIN_DIR}\displayxr-cli.exe"
+		!insertmacro DXR_MOVE_ASIDE_RUNNING "displayxr-cli.exe"
+	!endif
 	File /nonfatal "${BIN_DIR}\displayxr-cli.exe"
 	; #2704: dxr-get fetches/verifies/installs components from the signed catalog
 	; (docs/specs/runtime/dxr-get.md). Standalone; nothing in the runtime loads it.
+	!if /FileExists "${BIN_DIR}\dxr-get.exe"
+		!insertmacro DXR_MOVE_ASIDE_RUNNING "dxr-get.exe"
+	!endif
 	File /nonfatal "${BIN_DIR}\dxr-get.exe"
+	!if /FileExists "${BIN_DIR}\displayxr-dashboard.exe"
+		!insertmacro DXR_MOVE_ASIDE_RUNNING "displayxr-dashboard.exe"
+	!endif
 	File /nonfatal "${BIN_DIR}\displayxr-dashboard.exe"
 
 	; Sweep a STRAY vulkan-1.dll left by any pre-#105 install (#1229).
@@ -2049,6 +2115,8 @@ Section "Uninstall"
 
 	; Sweep remaining executables, DLLs, and manifests so RMDir can succeed
 	Delete "$INSTDIR\*.exe"
+	; Programs DxrMoveAsideRunning moved aside while they ran.
+	Delete "$INSTDIR\*.exe.old"
 	Delete "$INSTDIR\*.dll"
 	Delete "$INSTDIR\*.json"
 
