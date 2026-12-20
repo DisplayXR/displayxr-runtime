@@ -1244,7 +1244,11 @@ processes that started the installer** (its parent, grandparent, ...): before it
 since `dxr-get` runs the installer with `/S /NOSTART` and starts the service itself afterwards,
 the update finished with the service stopped. A spared program's file is still running, so
 the installer renames it to `<name>.old` before it writes the new one (`DxrMoveAsideRunning`;
-the `.old` copy is removed by the next install or the uninstaller). `dxr-get install runtime`
+the `.old` copy is removed by the next install or the uninstaller). Each of those decisions is
+one line in `<runtime dir>\install-steps.log`, because `dxr-get` runs the installer with `/S` and
+a silent install writes no `install.log` details: `runtime: kept <path> (pid N): it started this
+installer`, `runtime: ended <exe> (pid N)` and `runtime: <exe> is running; moved it to
+<exe>.old so the new one can be written.` `dxr-get install runtime`
 run directly therefore works; the CLI's refusal stays until it is lifted on purpose, the
 follow-up in ADR-064's step table (step 4b). Other installers that call `dxr-get` run their own
 copy from a temporary directory and never had the problem.
