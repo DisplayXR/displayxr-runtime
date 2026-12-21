@@ -2405,6 +2405,27 @@ class MissingReadings(unittest.TestCase):
         s = distances.summarise([(35, [("run_01", failing), ("run_02", no_pos)])])
         self.assertEqual(s["verdict"], "FAIL", s["problems"])
 
+    def test_a_failure_without_positions_still_fails_the_distance(self):
+        # review on #3084: missing positions keep a distance from PASSING, but a failure measured
+        # in such a run is still a failure (main reported FAIL for both cases)
+        import distances
+
+        def no_pos(**kw):
+            r = self._rep(dist=350, **kw)
+            for w in r["windows"]:
+                w["camera_mm"] = None
+            return r
+        alone = distances.summarise([(35, [("run", no_pos(passed=False, seed=4))])])
+        self.assertEqual(alone["verdict"], "FAIL", alone["problems"])
+        self.assertIs(alone["distances"][0]["passed"], False)
+        mixed = distances.summarise([(35, [("run_01", self._rep(dist=350)),
+                                           ("run_02", no_pos(passed=False, seed=5))])])
+        self.assertEqual(mixed["verdict"], "FAIL", mixed["problems"])
+        self.assertIs(mixed["distances"][0]["passed"], False)
+        passing = distances.summarise([(35, [("run", no_pos(seed=6))])])     # unchanged: incomplete
+        self.assertEqual(passing["verdict"], "INCOMPLETE", passing["problems"])
+        self.assertIsNone(passing["distances"][0]["passed"])
+
     def test_a_failure_taken_at_another_distance_is_not_a_fail_there(self):
         import distances
         by = [(35, [("run", self._rep(dist=350))]), (80, [("run", self._rep(dist=600, passed=False, seed=1))])]
