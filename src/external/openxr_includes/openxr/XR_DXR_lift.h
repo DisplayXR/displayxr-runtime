@@ -476,6 +476,13 @@ typedef struct XrLiftViewControlDXR {
  * it; a submit with no options keeps the stream's last one. Ignored for
  * EXPLICIT viewpoints and for DEPTH / GAUSSIANS streams.
  */
+/*
+ * With a letterbox crop in effect for this result (service-side, see the spec's
+ * "Letterbox crop"), rectCenter / rectSize describe the ACTIVE area that was
+ * converted, not the submitted rect, and the viewpoints are relative to the
+ * active area's centre. An app mapping the viewpoints back onto its own rect
+ * must use these values, not the rect it submitted.
+ */
 typedef struct XrLiftResultViewpointsDXR {
     XrStructureType    type;                 //!< XR_TYPE_LIFT_RESULT_VIEWPOINTS_DXR
     void* XR_MAY_ALIAS next;
