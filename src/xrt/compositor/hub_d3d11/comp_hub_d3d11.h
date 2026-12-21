@@ -1047,19 +1047,42 @@ comp_hub_d3d11_repaint(struct comp_hub_d3d11 *split, bool partition_engaged, con
  * @{
  */
 
-//! What @ref comp_hub_d3d11_fill did.
+//! What @ref comp_hub_d3d11_fill did. Each "no" is its own value, so the
+//! tier's trace row can say which condition held the fill back.
 enum comp_hub_d3d11_fill_result
 {
 	//! Not a fill session or frame (fill off, a plane / mask / zones frame,
 	//! DIRECT ingress, client-presents): use the tier's ordinary repaint.
 	COMP_HUB_D3D11_FILL_INELIGIBLE = 0,
-	//! The app thread is inside the hub (its block, or a single entry point).
+	//! The app thread holds the hub (its block, or a single entry point).
 	COMP_HUB_D3D11_FILL_BUSY,
-	//! The present-paced rule, the hub's admission (#1339 token, hidden
-	//! window, #2635), or nothing to replay said no.
+	//! The present-paced rule or the yield said no (reason in *out_why).
 	COMP_HUB_D3D11_FILL_GATED,
-	//! Woven and presented (or a #918 F7 not-woven, counted as a fire).
+	//! Woven and presented.
 	COMP_HUB_D3D11_FILL_FIRED,
+	//! Nothing to replay: no published slot, its #918 F7 copy not landed,
+	//! or a slot of a layout the DP has left. Checked BEFORE the token.
+	COMP_HUB_D3D11_FILL_NO_SLOT,
+	//! Window hidden everywhere (ADR-062) or a hooked Present (#2635).
+	COMP_HUB_D3D11_FILL_REFUSED,
+	//! No frame-latency token free without waiting (#1339).
+	COMP_HUB_D3D11_FILL_TOKEN,
+	//! Admitted but the weave did not present (acquire / view failure). Its
+	//! token stays held and the next fill reuses it.
+	COMP_HUB_D3D11_FILL_NOT_WOVEN,
+};
+
+//! Why the fill's gate is closed (@ref comp_hub_d3d11_fill_gate).
+enum comp_hub_d3d11_fill_why
+{
+	COMP_HUB_D3D11_FILL_WHY_OPEN = 0,
+	COMP_HUB_D3D11_FILL_WHY_OFF,         //!< fill off, or no hub
+	COMP_HUB_D3D11_FILL_WHY_YIELD,       //!< the app thread is at / in its hub block
+	COMP_HUB_D3D11_FILL_WHY_UNWOVEN,     //!< the last app frame did not weave (nothing armed)
+	COMP_HUB_D3D11_FILL_WHY_NOTHING,     //!< nothing presented yet
+	COMP_HUB_D3D11_FILL_WHY_PRESENT,     //!< under half a period since the last present ended
+	COMP_HUB_D3D11_FILL_WHY_SPACING,     //!< under 0.9 periods since the last weave started
+	COMP_HUB_D3D11_FILL_WHY_IN_PROGRESS, //!< a weave is in progress (stamp later than now)
 };
 
 /*!
@@ -1072,20 +1095,12 @@ bool
 comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *split, bool on);
 
 /*!
- * The app thread is about to enter its hub block: from now until
- * @ref comp_hub_d3d11_app_unlock a fill yields. No lock; call at the top of the
- * block, before the producer-side passes that precede the first hub call.
- */
-void
-comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *split);
-
-/*!
- * Hold the hub's mutex across the app's whole hub block (plane staging,
- * submit, weave + present, capture, diag), so a fill can never land between
- * two of its calls. Recursive: every entry point inside re-takes it. Take it
- * after the compositor mutex and AFTER any CPU wait for the producer's GPU
- * work; never across the compose. @ref comp_hub_d3d11_app_unlock also ends the
- * @ref comp_hub_d3d11_app_enter window.
+ * Hold the hub's mutex across the app's hub block (plane staging, submit,
+ * weave + present, capture, diag), so a fill can never land between two of its
+ * calls. From the call until @ref comp_hub_d3d11_app_unlock a fill yields.
+ * Recursive: every entry point inside re-takes it. Take it after the
+ * compositor mutex and AFTER every CPU wait for the producer's GPU work; never
+ * across the compose. No-op without the fill (the entry points lock anyway).
  */
 void
 comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *split);
@@ -1097,13 +1112,12 @@ bool
 comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *split);
 
 /*!
- * Unlocked pre-check of the present-paced rule (u_repaint_present_paced_open)
- * over the hub's stamps: half a period since the last present ended, 0.9 of a
- * period since the last weave of either kind started, an armed replay, and no
- * app block in progress. Re-checked under the lock by @ref comp_hub_d3d11_fill.
+ * Unlocked pre-check: the yield (app at its hub block), an armed replay, and
+ * the present-paced rule (u_repaint_present_paced_why) over the hub's stamps.
+ * Re-checked under the lock by @ref comp_hub_d3d11_fill.
  */
-bool
-comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns);
+enum comp_hub_d3d11_fill_why
+comp_hub_d3d11_fill_gate(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns);
 
 /*!
  * @ref comp_hub_d3d11_repaint_pace_hold under a TRY-lock. false = the app holds
@@ -1114,12 +1128,32 @@ bool
 comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *split, void **out_hold);
 
 /*!
- * One fill: try-lock, re-run the present-paced rule, then
- * @ref comp_hub_d3d11_repaint (its admission included) on the last app frame's
- * canvas. Never blocks on the app.
+ * One fill: try-lock, re-run the gate, check there is a weavable published
+ * slot and that the window may be presented to, THEN take the #1339 token
+ * (never a token for a fill that cannot present), then re-weave the last app
+ * frame's slot on its canvas. Never blocks on the app. @p out_why (optional)
+ * gets the gate reason for COMP_HUB_D3D11_FILL_GATED.
  */
 enum comp_hub_d3d11_fill_result
-comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns);
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns, enum comp_hub_d3d11_fill_why *out_why);
+
+//! Per-window app-side numbers for the tier's trace row (destructive read).
+struct comp_hub_d3d11_fill_stats
+{
+	uint32_t app_frames;           //!< app hub blocks in the window
+	uint64_t app_hold_sum_ns;      //!< sum of app_lock..app_unlock spans (the yield window)
+	uint64_t app_hold_max_ns;      //!< peak of those spans
+	uint64_t app_weave_sum_ns;     //!< sum of the app's weave_and_present calls (incl. late-weave waits)
+	uint64_t app_weave_max_ns;     //!< peak of those
+	uint64_t app_lock_wait_max_ns; //!< peak wait for the hub mutex in app_lock (a fill held it)
+	//! The target's stage-1 / stage-2 numbers (comp_d3d11_target_app_*):
+	uint64_t s1_max_ns, s2_max_ns;
+	uint32_t s1_timeouts, s1_instant;
+};
+
+//! Read and reset the per-window numbers. Call with the hub alive.
+void
+comp_hub_d3d11_fill_take_stats(struct comp_hub_d3d11 *split, struct comp_hub_d3d11_fill_stats *out);
 /*! @} */
 
 /*!

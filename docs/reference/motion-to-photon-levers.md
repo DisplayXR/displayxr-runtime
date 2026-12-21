@@ -390,8 +390,21 @@ presents cover >= 90 % of refreshes as filled, not saturated (`comp_fill_coverag
 base depth and walks an escalation back without the probe dwell. Scope: VK in-process sessions on the
 hub with plain projection frames; planes / masks / zones, DIRECT ingress, client-presents, an
 engaged #1257 partition and the FORCE probe keep the compositor-locked repaint, as do the D3D11 and
-D3D12 tiers' hub arms. `DXR_HUB_FILL=0` restores the old behaviour everywhere. Unmeasured on the
-panel at the time of writing.
+D3D12 tiers' hub arms. `DXR_HUB_FILL=0` restores the old behaviour everywhere.
+
+First panel run (splat viewer, full screen, 15-56 app frames/s): the armed bail was gone as intended,
+but the fill fired 0.2/s, with `bail{armed=0 gate=1106 race=5}` per 5 s. The `gate` bucket lumped
+together everything that held a fill back, so with `DXR_WEAVE_REPAINT_TRACE=1` the row now carries a
+`fill{...}` segment that splits it: before the pacer `yield` (the app is at or in its hub block),
+`unwoven`, `present` (under half a period since the last present), `spacing` (under 0.9 periods
+since the last weave), `hold` (lost the try-lock to the app); after it `busy`, `yield`, `paced`,
+`noslot`, `refused`, `token` (#1339) and `fired`; plus the app side: hub-block hold time
+(average/peak), the app's weave-and-present time (which contains the late-weave stage-1 token wait
+and the stage-2 scanout wait), the peak wait for the hub mutex, and the target's stage-1/stage-2
+peaks and stage-1 timeouts. The same review fixed one real defect: a fill took its frame-latency
+token before checking that the published slot was weavable, and a fill refused after that kept the
+token for the next fill; with fills rare, the app's stage-1 wait could then run to its 100 ms bound. The
+slot is now checked first. Second panel run pending.
 
 ### `DXR_APP_FRAME_DIVISOR` — **default off** (#1257 slot partition)
 

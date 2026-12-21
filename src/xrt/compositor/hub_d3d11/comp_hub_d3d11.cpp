@@ -666,12 +666,17 @@ struct comp_hub_d3d11
 	bool fill_on;                        //!< comp_hub_d3d11_set_fill_mode
 	volatile LONG fill_eligible;         //!< the last app frame was a plain projection frame on xbridge
 	volatile LONG fill_app_wove;         //!< the last app weave_and_present wove (the replay is armed)
-	volatile LONG fill_app_incoming;     //!< the app thread is in its hub block (comp_hub_d3d11_app_enter)
+	volatile LONG fill_app_incoming;     //!< the app thread is at / in its hub block (app_lock..app_unlock)
 	volatile LONG64 fill_weave_start_ns; //!< START of the last successful weave, app or fill
 	volatile LONG64 fill_present_end_ns; //!< END of the last successful weave + present, app or fill
 	struct xrt_rect fill_canvas;         //!< the last app frame's canvas; under api_mutex
 	uint64_t fill_fires, fill_gated;     //!< under api_mutex, for the session-end line
-	                                     //! @}
+	//! Per-window app-side numbers (comp_hub_d3d11_fill_take_stats); written
+	//! by the app thread, exchanged to zero by the reader.
+	volatile LONG fill_st_frames;
+	volatile LONG64 fill_st_hold_sum, fill_st_hold_max, fill_st_weave_sum, fill_st_weave_max, fill_st_lockw_max;
+	uint64_t fill_app_lock_t0; //!< app thread only
+	                           //! @}
 };
 
 
@@ -2586,7 +2591,7 @@ comp_hub_d3d11_destroy(struct comp_hub_d3d11 **split_ptr)
 	    (unsigned long long)s->inflight_weaves, (unsigned long long)s->out_crop, (unsigned long long)s->composites,
 	    (unsigned long long)s->composite_bails);
 	if (s->fill_on) {
-		U_LOG_W("D3D11 hub fill (DXR_HUB_FILL): %llu fills presented, %llu gated under the hub lock",
+		U_LOG_W("D3D11 hub fill (DXR_HUB_FILL): %llu fills presented, %llu refused under the hub lock",
 		        (unsigned long long)s->fill_fires, (unsigned long long)s->fill_gated);
 	}
 	xbridge_share_tap_end(&s->share_tap);
@@ -5942,6 +5947,15 @@ split_fill_eligible_locked(const struct comp_hub_d3d11 *s)
 	       !s->bd_plane_live && !s->l2d_plane_live && !s->mask_plane_live && s->repaint_mask_srv == nullptr;
 }
 
+//! Raise a per-window peak (single writer: the app thread).
+static inline void
+hub_st_peak(volatile LONG64 *p, uint64_t v)
+{
+	if ((int64_t)v > InterlockedCompareExchange64(p, 0, 0)) {
+		InterlockedExchange64(p, (LONG64)v);
+	}
+}
+
 extern "C" bool
 comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
@@ -5951,11 +5965,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	if (s == nullptr || !s->fill_on) {
 		return wove;
 	}
+	const uint64_t end_ns = os_monotonic_get_ns();
 	// DXR_HUB_FILL bookkeeping: what the present-paced rule spaces off (both
 	// kinds), and what a fill may replay (the app's own frames only).
 	if (wove) {
 		hub_store64(&s->fill_weave_start_ns, start_ns);
-		hub_store64(&s->fill_present_end_ns, os_monotonic_get_ns());
+		hub_store64(&s->fill_present_end_ns, end_ns);
 	}
 	if (!is_repaint) {
 		InterlockedExchange(&s->fill_app_wove, wove ? 1 : 0);
@@ -5963,6 +5978,8 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		if (canvas != nullptr) {
 			s->fill_canvas = *canvas;
 		}
+		InterlockedExchangeAdd64(&s->fill_st_weave_sum, (LONG64)(end_ns - start_ns));
+		hub_st_peak(&s->fill_st_weave_max, end_ns - start_ns);
 	}
 	return wove;
 }
@@ -5980,28 +5997,38 @@ comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *s, bool on)
 }
 
 extern "C" void
-comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *s)
-{
-	if (s != nullptr && s->fill_on) {
-		InterlockedExchange(&s->fill_app_incoming, 1);
-	}
-}
-
-extern "C" void
 comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *s)
 {
-	if (s != nullptr && s->mutexes_init) {
-		os_mutex_lock(&s->api_mutex);
+	if (s == nullptr || !s->mutexes_init) {
+		return;
+	}
+	// The yield starts when the app is ready for the hub, not earlier: the
+	// producer-side passes before this (window-space, PQ) are GPU recording.
+	if (s->fill_on) {
+		InterlockedExchange(&s->fill_app_incoming, 1);
+	}
+	const uint64_t t0 = os_monotonic_get_ns();
+	os_mutex_lock(&s->api_mutex);
+	s->fill_app_lock_t0 = os_monotonic_get_ns();
+	if (s->fill_on) {
+		hub_st_peak(&s->fill_st_lockw_max, s->fill_app_lock_t0 - t0);
 	}
 }
 
 extern "C" void
 comp_hub_d3d11_app_unlock(struct comp_hub_d3d11 *s)
 {
-	if (s != nullptr && s->mutexes_init) {
-		InterlockedExchange(&s->fill_app_incoming, 0);
-		os_mutex_unlock(&s->api_mutex);
+	if (s == nullptr || !s->mutexes_init) {
+		return;
 	}
+	if (s->fill_on) {
+		const uint64_t held = os_monotonic_get_ns() - s->fill_app_lock_t0;
+		InterlockedIncrement(&s->fill_st_frames);
+		InterlockedExchangeAdd64(&s->fill_st_hold_sum, (LONG64)held);
+		hub_st_peak(&s->fill_st_hold_max, held);
+		InterlockedExchange(&s->fill_app_incoming, 0);
+	}
+	os_mutex_unlock(&s->api_mutex);
 }
 
 extern "C" bool
@@ -6010,22 +6037,34 @@ comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *s)
 	return s != nullptr && s->fill_on && InterlockedCompareExchange(&s->fill_eligible, 0, 0) != 0;
 }
 
-//! The present-paced rule over the hub's stamps (unlocked pre-check, or under api_mutex).
-static bool
-split_fill_gate_open(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
+//! The yield + the present-paced rule over the hub's stamps (unlocked pre-check, or under api_mutex).
+static enum comp_hub_d3d11_fill_why
+split_fill_gate(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
 {
-	if (InterlockedCompareExchange(&s->fill_app_incoming, 0, 0) != 0 ||
-	    InterlockedCompareExchange(&s->fill_app_wove, 0, 0) == 0) {
-		return false;
+	if (InterlockedCompareExchange(&s->fill_app_incoming, 0, 0) != 0) {
+		return COMP_HUB_D3D11_FILL_WHY_YIELD;
 	}
-	return u_repaint_present_paced_open(now_ns, period_ns, hub_load64(&s->fill_present_end_ns),
-	                                    hub_load64(&s->fill_weave_start_ns));
+	if (InterlockedCompareExchange(&s->fill_app_wove, 0, 0) == 0) {
+		return COMP_HUB_D3D11_FILL_WHY_UNWOVEN;
+	}
+	switch (u_repaint_present_paced_why(now_ns, period_ns, hub_load64(&s->fill_present_end_ns),
+	                                    hub_load64(&s->fill_weave_start_ns))) {
+	case U_REPAINT_PACED_OPEN: return COMP_HUB_D3D11_FILL_WHY_OPEN;
+	case U_REPAINT_PACED_NOTHING: return COMP_HUB_D3D11_FILL_WHY_NOTHING;
+	case U_REPAINT_PACED_PRESENT: return COMP_HUB_D3D11_FILL_WHY_PRESENT;
+	case U_REPAINT_PACED_SPACING: return COMP_HUB_D3D11_FILL_WHY_SPACING;
+	case U_REPAINT_PACED_IN_PROGRESS:
+	default: return COMP_HUB_D3D11_FILL_WHY_IN_PROGRESS;
+	}
 }
 
-extern "C" bool
-comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
+extern "C" enum comp_hub_d3d11_fill_why
+comp_hub_d3d11_fill_gate(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
 {
-	return s != nullptr && s->fill_on && split_fill_gate_open(s, now_ns, period_ns);
+	if (s == nullptr || !s->fill_on) {
+		return COMP_HUB_D3D11_FILL_WHY_OFF;
+	}
+	return split_fill_gate(s, now_ns, period_ns);
 }
 
 extern "C" bool
@@ -6040,9 +6079,30 @@ comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *s, void **out_hold)
 	return true;
 }
 
-extern "C" enum comp_hub_d3d11_fill_result
-comp_hub_d3d11_fill(struct comp_hub_d3d11 *s, uint64_t period_ns)
+/*!
+ * Is the published slot weavable right now? The same three refusals the weave
+ * itself makes for a repaint (no slot, a layout the DP has left, #918 F7 copy
+ * not landed), asked BEFORE a token is taken: a fill admitted and then refused
+ * would park its token (g_repaint_holds_token) until the next fill, and while
+ * fills are rare that parks the app's stage-1 wait at its 100 ms bound.
+ * Caller holds api_mutex.
+ */
+static bool
+split_fill_slot_ready_locked(struct comp_hub_d3d11 *s)
 {
+	const int32_t slot = comp_xbridge_get_weave_slot(s->xbridge);
+	uint64_t gen = 0;
+	uint32_t cw = 0, ch = 0;
+	return slot >= 0 && comp_xbridge_slot_layout(s->xbridge, slot, &gen, &cw, &ch) && cw != 0 && ch != 0 &&
+	       gen == s->layout_gen && comp_xbridge_slot_ready(s->xbridge, slot);
+}
+
+extern "C" enum comp_hub_d3d11_fill_result
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *s, uint64_t period_ns, enum comp_hub_d3d11_fill_why *out_why)
+{
+	if (out_why != nullptr) {
+		*out_why = COMP_HUB_D3D11_FILL_WHY_OPEN;
+	}
 	if (s == nullptr || !s->fill_on || !s->mutexes_init) {
 		return COMP_HUB_D3D11_FILL_INELIGIBLE;
 	}
@@ -6051,35 +6111,68 @@ comp_hub_d3d11_fill(struct comp_hub_d3d11 *s, uint64_t period_ns)
 		return COMP_HUB_D3D11_FILL_BUSY;
 	}
 	enum comp_hub_d3d11_fill_result out = COMP_HUB_D3D11_FILL_GATED;
+	const enum comp_hub_d3d11_fill_why why = split_fill_gate(s, os_monotonic_get_ns(), period_ns);
 	// The stored verdict is the last app frame's; the live one also catches a
 	// plane the app staged for its NEXT frame since (comp_hub_d3d11_bind_mask_plane
 	// runs before the app's hub block).
 	if (InterlockedCompareExchange(&s->fill_eligible, 0, 0) == 0 || !split_fill_eligible_locked(s)) {
 		out = COMP_HUB_D3D11_FILL_INELIGIBLE;
-	} else if (split_fill_gate_open(s, os_monotonic_get_ns(), period_ns)) {
-		// The frame-latency token admission inside is the hard cap: a fill
-		// that cannot take a token without waiting is refused (#1339).
+	} else if (why != COMP_HUB_D3D11_FILL_WHY_OPEN) {
+		out = COMP_HUB_D3D11_FILL_GATED;
+		if (out_why != nullptr) {
+			*out_why = why;
+		}
+	} else if (!comp_hub_d3d11_has_weave_slot(s) || !split_fill_slot_ready_locked(s)) {
+		out = COMP_HUB_D3D11_FILL_NO_SLOT;
+	} else if (u_window_visibility_hidden_everywhere(s->vis) || comp_d3d11_target_repaint_forbidden(s->target)) {
+		out = COMP_HUB_D3D11_FILL_REFUSED;
+	} else if (!comp_hub_d3d11_repaint_admit(s)) {
+		// The hard cap (#1339): no token free without waiting, no fill.
+		out = COMP_HUB_D3D11_FILL_TOKEN;
+	} else {
+		// Admitted: comp_hub_d3d11_repaint re-runs its checks and reuses the
+		// token just taken (comp_d3d11_target_repaint_admit's held-token path).
 		const struct xrt_rect canvas = s->fill_canvas;
 		const uint64_t fill_start_ns = os_monotonic_get_ns();
 		const enum comp_hub_d3d11_repaint_result rr = comp_hub_d3d11_repaint(s, false, &canvas);
-		if (rr == COMP_HUB_D3D11_REPAINT_FIRED || rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
-			// NOT_WOVEN (#918 F7 slot not ready) counts as a fire, as the
-			// compositor-locked repaint has always counted it. It stamps no
-			// weave, so stamp its start here: the 0.9-period spacing still
-			// holds and a failing weave is not retried every tick.
-			if (rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
-				hub_store64(&s->fill_weave_start_ns, fill_start_ns);
-			}
+		if (rr == COMP_HUB_D3D11_REPAINT_FIRED) {
 			out = COMP_HUB_D3D11_FILL_FIRED;
-			s->fill_fires++;
+		} else if (rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
+			// It stamps no weave, so stamp its start here: the 0.9-period
+			// spacing still holds and a failing weave is not retried every tick.
+			hub_store64(&s->fill_weave_start_ns, fill_start_ns);
+			out = COMP_HUB_D3D11_FILL_NOT_WOVEN;
 		} else {
-			s->fill_gated++;
+			out = COMP_HUB_D3D11_FILL_REFUSED;
 		}
-	} else {
+	}
+	if (out == COMP_HUB_D3D11_FILL_FIRED) {
+		s->fill_fires++;
+	} else if (out != COMP_HUB_D3D11_FILL_INELIGIBLE) {
 		s->fill_gated++;
 	}
 	os_mutex_unlock(&s->api_mutex);
 	return out;
+}
+
+extern "C" void
+comp_hub_d3d11_fill_take_stats(struct comp_hub_d3d11 *s, struct comp_hub_d3d11_fill_stats *out)
+{
+	*out = {};
+	if (s == nullptr || !s->fill_on) {
+		return;
+	}
+	out->app_frames = (uint32_t)InterlockedExchange(&s->fill_st_frames, 0);
+	out->app_hold_sum_ns = (uint64_t)InterlockedExchange64(&s->fill_st_hold_sum, 0);
+	out->app_hold_max_ns = (uint64_t)InterlockedExchange64(&s->fill_st_hold_max, 0);
+	out->app_weave_sum_ns = (uint64_t)InterlockedExchange64(&s->fill_st_weave_sum, 0);
+	out->app_weave_max_ns = (uint64_t)InterlockedExchange64(&s->fill_st_weave_max, 0);
+	out->app_lock_wait_max_ns = (uint64_t)InterlockedExchange64(&s->fill_st_lockw_max, 0);
+	// Process-wide destructive reads; on a VK session nobody else reads them.
+	out->s1_max_ns = comp_d3d11_target_app_wait_take_max_ns();
+	out->s2_max_ns = comp_d3d11_target_app_stage2_take_max_ns();
+	out->s1_timeouts = comp_d3d11_target_app_take_wait_timeouts();
+	out->s1_instant = comp_d3d11_target_app_take_wait_instant();
 }
 
 extern "C" bool
@@ -7427,12 +7520,6 @@ comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *split, bool on)
 }
 
 extern "C" void
-comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *split)
-{
-	(void)split;
-}
-
-extern "C" void
 comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *split)
 {
 	(void)split;
@@ -7451,13 +7538,13 @@ comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *split)
 	return false;
 }
 
-extern "C" bool
-comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns)
+extern "C" enum comp_hub_d3d11_fill_why
+comp_hub_d3d11_fill_gate(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns)
 {
 	(void)split;
 	(void)now_ns;
 	(void)period_ns;
-	return false;
+	return COMP_HUB_D3D11_FILL_WHY_OFF;
 }
 
 extern "C" bool
@@ -7469,11 +7556,21 @@ comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *split, void **out_hold)
 }
 
 extern "C" enum comp_hub_d3d11_fill_result
-comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns)
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns, enum comp_hub_d3d11_fill_why *out_why)
 {
 	(void)split;
 	(void)period_ns;
+	if (out_why != nullptr) {
+		*out_why = COMP_HUB_D3D11_FILL_WHY_OFF;
+	}
 	return COMP_HUB_D3D11_FILL_INELIGIBLE;
+}
+
+extern "C" void
+comp_hub_d3d11_fill_take_stats(struct comp_hub_d3d11 *split, struct comp_hub_d3d11_fill_stats *out)
+{
+	(void)split;
+	*out = {};
 }
 
 #endif /* XRT_OS_WINDOWS && XRT_HAVE_D3D11 */

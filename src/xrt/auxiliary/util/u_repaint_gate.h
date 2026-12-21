@@ -854,7 +854,22 @@ struct u_repaint_trace
 	uint32_t app_drained, app_wait_timeouts, app_wait_instant;
 	int app_have;
 	/*! @} */
+
+	/*!
+	 * A backend's own segment, appended to the next row verbatim and then
+	 * cleared (DXR_HUB_FILL: the fill's per-reason bails). Filled only when a
+	 * row is due (@ref u_repaint_trace_due), so it costs nothing per tick.
+	 */
+	char extra[384];
 };
+
+//! Will the next @ref u_repaint_trace_report call emit a row?
+static inline bool
+u_repaint_trace_due(const struct u_repaint_trace *t, uint64_t now_ns)
+{
+	return t->enabled == 1 && t->last_report_ns != 0 && now_ns > t->last_report_ns &&
+	       now_ns - t->last_report_ns >= 5ull * 1000 * 1000 * 1000;
+}
 
 static inline bool
 u_repaint_trace_enabled(struct u_repaint_trace *t)
@@ -1043,7 +1058,7 @@ u_repaint_trace_report(struct u_repaint_trace *t,
 	// the existing fields keep their order and names). Printed only for a
 	// backend that pushed numbers AND only under an engaged partition,
 	// where "the app missed its slot" is a defined event at all.
-	char app_seg[256];
+	char app_seg[256 + sizeof(t->extra)];
 	app_seg[0] = '\0';
 	if (part_on && t->app_have) {
 		// #1482 appended the last four, again without reordering what was
@@ -1056,6 +1071,12 @@ u_repaint_trace_report(struct u_repaint_trace *t,
 		         t->app_releases, t->app_forfeited, (double)t->app_lock_max_ns / 1e6,
 		         (double)t->app_wait_max_ns / 1e6, (double)t->app_stage2_max_ns / 1e6,
 		         t->app_drained, t->app_wait_timeouts, t->app_wait_instant);
+	}
+	// A backend's own segment (DXR_HUB_FILL's fill{}), after app{}.
+	if (t->extra[0] != '\0') {
+		const size_t used = strlen(app_seg);
+		snprintf(app_seg + used, sizeof(app_seg) - used, "%s", t->extra);
+		t->extra[0] = '\0';
 	}
 	U_LOG_W("#1257 trace site=%s: ticks/s=%.1f fires/s=%.1f tick_iv=%.2fms fire=%.2fms "
 	        "pace=%.2fms bail{armed=%u gate=%u race=%u} gate{mode=%s N=%u votes=%u/%u "
@@ -1204,6 +1225,38 @@ u_fill_shed_note_fire(struct u_fill_shed *s, uint64_t start_ns, uint64_t end_ns,
  *
  */
 
+//! Why @ref u_repaint_present_paced_why said no (0 = open).
+enum u_repaint_paced_why
+{
+	U_REPAINT_PACED_OPEN = 0,
+	U_REPAINT_PACED_NOTHING,     //!< no period, or nothing presented yet
+	U_REPAINT_PACED_PRESENT,     //!< rule 1: under half a period since the last present ended
+	U_REPAINT_PACED_SPACING,     //!< rule 2: under 0.9 periods since the last weave started
+	U_REPAINT_PACED_IN_PROGRESS, //!< a stamp later than now: a weave is in progress
+};
+
+//! @ref u_repaint_present_paced_open with the reason it is closed.
+static inline enum u_repaint_paced_why
+u_repaint_present_paced_why(uint64_t now_ns,
+                            uint64_t period_ns,
+                            uint64_t last_present_end_ns,
+                            uint64_t last_weave_start_ns)
+{
+	if (period_ns == 0 || last_present_end_ns == 0) {
+		return U_REPAINT_PACED_NOTHING;
+	}
+	if (now_ns < last_present_end_ns || (last_weave_start_ns != 0 && now_ns < last_weave_start_ns)) {
+		return U_REPAINT_PACED_IN_PROGRESS;
+	}
+	if (now_ns - last_present_end_ns < period_ns / 2) {
+		return U_REPAINT_PACED_PRESENT;
+	}
+	if (last_weave_start_ns != 0 && now_ns - last_weave_start_ns < (period_ns * 9) / 10) {
+		return U_REPAINT_PACED_SPACING;
+	}
+	return U_REPAINT_PACED_OPEN;
+}
+
 /*!
  * May a fill (a re-weave of the last atlas with fresh eyes) START at @p now_ns?
  *
@@ -1234,21 +1287,8 @@ u_repaint_present_paced_open(uint64_t now_ns,
                              uint64_t last_present_end_ns,
                              uint64_t last_weave_start_ns)
 {
-	if (period_ns == 0 || last_present_end_ns == 0 || now_ns < last_present_end_ns) {
-		return false;
-	}
-	if (now_ns - last_present_end_ns < period_ns / 2) {
-		return false;
-	}
-	if (last_weave_start_ns != 0) {
-		if (now_ns < last_weave_start_ns) {
-			return false;
-		}
-		if (now_ns - last_weave_start_ns < (period_ns * 9) / 10) {
-			return false;
-		}
-	}
-	return true;
+	return u_repaint_present_paced_why(now_ns, period_ns, last_present_end_ns, last_weave_start_ns) ==
+	       U_REPAINT_PACED_OPEN;
 }
 
 #ifdef __cplusplus

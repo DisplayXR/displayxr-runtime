@@ -385,6 +385,36 @@ struct vk_weave_sync_ring
 /*!
  * The Vulkan native compositor structure.
  */
+#ifdef XRT_OS_WINDOWS
+//! DXR_HUB_FILL trace tallies: where a repaint-loop tick on the fill path ended.
+enum vk_hub_fill_n
+{
+	// Before the pacer (unlocked pre-checks).
+	VK_HUB_FILL_N_PRE_LIFE,    //!< hub_fill.life busy (a retire)
+	VK_HUB_FILL_N_PRE_ELIG,    //!< last app frame not eligible: the ordinary repaint ran instead
+	VK_HUB_FILL_N_PRE_ARMED,   //!< not armed / #1394 submit window
+	VK_HUB_FILL_N_PRE_YIELD,   //!< the app is at / in its hub block
+	VK_HUB_FILL_N_PRE_UNWOVEN, //!< the last app frame did not weave
+	VK_HUB_FILL_N_PRE_NOTHING, //!< nothing presented yet
+	VK_HUB_FILL_N_PRE_PRESENT, //!< under P/2 since the last present ended
+	VK_HUB_FILL_N_PRE_SPACING, //!< under 0.9 P since the last weave started
+	VK_HUB_FILL_N_PRE_INPROG,  //!< a weave stamp later than now
+	VK_HUB_FILL_N_PRE_HOLD,    //!< pace-hold try-lock lost to the app
+	                           // After the pacer (under the hub lock).
+	VK_HUB_FILL_N_POST_LIFE,
+	VK_HUB_FILL_N_POST_BUSY,  //!< hub try-lock lost to the app
+	VK_HUB_FILL_N_POST_YIELD, //!< the app reached its hub block during the pace wait
+	VK_HUB_FILL_N_POST_PACED, //!< the paced rule closed during the pace wait (an app weave landed)
+	VK_HUB_FILL_N_POST_INELIG,
+	VK_HUB_FILL_N_POST_NOSLOT,
+	VK_HUB_FILL_N_POST_REFUSED, //!< hidden / #2635
+	VK_HUB_FILL_N_POST_TOKEN,   //!< #1339: no frame-latency token
+	VK_HUB_FILL_N_POST_NOTWOVEN,
+	VK_HUB_FILL_N_POST_FIRED,
+	VK_HUB_FILL_N__COUNT,
+};
+#endif
+
 struct comp_vk_native_compositor
 {
 	//! Base type - must be first!
@@ -472,6 +502,9 @@ struct comp_vk_native_compositor
 		volatile LONG on; //!< set once at create, after the hub is wired
 		struct os_mutex life;
 		bool fire_logged;
+		//! Per-reason tallies for the #1257 trace row's fill{} segment
+		//! (repaint thread only; reset when the row goes out).
+		uint32_t n[VK_HUB_FILL_N__COUNT];
 	} hub_fill;
 #endif
 
@@ -11772,28 +11805,109 @@ vk_hub_fill_engage(struct comp_vk_native_compositor *c)
  * that runs with no lock held. The present is capped by the hub's
  * frame-latency token admission (#1339): no token without waiting, no fill.
  */
+static enum vk_hub_fill_n
+vk_hub_fill_pre_why(enum comp_hub_d3d11_fill_why why)
+{
+	switch (why) {
+	case COMP_HUB_D3D11_FILL_WHY_YIELD: return VK_HUB_FILL_N_PRE_YIELD;
+	case COMP_HUB_D3D11_FILL_WHY_UNWOVEN: return VK_HUB_FILL_N_PRE_UNWOVEN;
+	case COMP_HUB_D3D11_FILL_WHY_NOTHING: return VK_HUB_FILL_N_PRE_NOTHING;
+	case COMP_HUB_D3D11_FILL_WHY_PRESENT: return VK_HUB_FILL_N_PRE_PRESENT;
+	case COMP_HUB_D3D11_FILL_WHY_SPACING: return VK_HUB_FILL_N_PRE_SPACING;
+	default: return VK_HUB_FILL_N_PRE_INPROG;
+	}
+}
+
+/*!
+ * DXR_HUB_FILL: the fill{} segment of the #1257 trace row — per-reason tallies
+ * plus the app's hub-side spans, so a panel run says which condition held the
+ * fill back. Built only when a row is due.
+ */
+static void
+vk_hub_fill_trace_segment(struct comp_vk_native_compositor *c)
+{
+	uint32_t *n = c->hub_fill.n;
+	struct comp_hub_d3d11_fill_stats st = {0};
+	if (os_mutex_trylock(&c->hub_fill.life) == 0) {
+		comp_hub_d3d11_fill_take_stats(c->split, &st);
+		os_mutex_unlock(&c->hub_fill.life);
+	}
+	const double fr = st.app_frames > 0 ? (double)st.app_frames : 1.0;
+	snprintf(c->repaint.trace.extra, sizeof(c->repaint.trace.extra),
+	         " fill{pre:life=%u elig=%u armed=%u yield=%u unwoven=%u none=%u present=%u spacing=%u inprog=%u "
+	         "hold=%u post:life=%u busy=%u yield=%u paced=%u inelig=%u noslot=%u refused=%u token=%u "
+	         "notwoven=%u fired=%u app:frames=%u hold=%.1f/%.1fms weave=%.1f/%.1fms lockwait=%.1fms "
+	         "s1=%.1fms s1_to=%u s1_inst=%u s2=%.1fms}",
+	         n[VK_HUB_FILL_N_PRE_LIFE], n[VK_HUB_FILL_N_PRE_ELIG], n[VK_HUB_FILL_N_PRE_ARMED],
+	         n[VK_HUB_FILL_N_PRE_YIELD], n[VK_HUB_FILL_N_PRE_UNWOVEN], n[VK_HUB_FILL_N_PRE_NOTHING],
+	         n[VK_HUB_FILL_N_PRE_PRESENT], n[VK_HUB_FILL_N_PRE_SPACING], n[VK_HUB_FILL_N_PRE_INPROG],
+	         n[VK_HUB_FILL_N_PRE_HOLD], n[VK_HUB_FILL_N_POST_LIFE], n[VK_HUB_FILL_N_POST_BUSY],
+	         n[VK_HUB_FILL_N_POST_YIELD], n[VK_HUB_FILL_N_POST_PACED], n[VK_HUB_FILL_N_POST_INELIG],
+	         n[VK_HUB_FILL_N_POST_NOSLOT], n[VK_HUB_FILL_N_POST_REFUSED], n[VK_HUB_FILL_N_POST_TOKEN],
+	         n[VK_HUB_FILL_N_POST_NOTWOVEN], n[VK_HUB_FILL_N_POST_FIRED], st.app_frames,
+	         (double)st.app_hold_sum_ns / fr / 1e6, (double)st.app_hold_max_ns / 1e6,
+	         (double)st.app_weave_sum_ns / fr / 1e6, (double)st.app_weave_max_ns / 1e6,
+	         (double)st.app_lock_wait_max_ns / 1e6, (double)st.s1_max_ns / 1e6, st.s1_timeouts, st.s1_instant,
+	         (double)st.s2_max_ns / 1e6);
+	memset(c->hub_fill.n, 0, sizeof(c->hub_fill.n));
+}
+
+/*!
+ * DXR_HUB_FILL: one repaint-loop tick on the hub route. Returns false when this
+ * is not a fill tick (fill off, the #1257 partition engaged, the force probe,
+ * or a frame the hub will not fill — planes / masks / zones / DIRECT ingress):
+ * the caller then takes the ordinary, compositor-locked path, unchanged.
+ *
+ * Why no c->mutex and no app_frame_in_progress bail here: the replay re-weaves
+ * the egress slot the last app frame already transported, on the hub's own
+ * device. It reads no layer_accum, records no Vulkan work and touches no
+ * VkSwapchain — the three things that bail protects. What it does touch (the
+ * hub's immediate context, its frame state, its target's frame-latency token
+ * accounting) is serialised by the hub's own mutex, which the app thread holds
+ * across its hub block (comp_hub_d3d11_app_lock) and this only ever TRY-locks.
+ * c->split's lifetime is held by hub_fill.life (also try-locked).
+ *
+ * What it reads of the tier: hub_fill.on, repaint.force, repaint.partition,
+ * repaint.armed and the opt-in #1394 submit-window stamps — all read unlocked,
+ * as the ordinary path's own pre-checks already read them; armed is re-checked
+ * by the hub (fill_app_wove) under its lock. The canvas is the hub's copy of
+ * the last app frame's. Repaint-thread-only: the trace and repaint.count.
+ *
+ * Never blocks except in the hub's pacer (scanout wait + #884 late sleep), and
+ * that runs with no lock held. The present is capped by the hub's
+ * frame-latency token admission (#1339): no token without waiting, no fill.
+ *
+ * The #1257 row's bail{} keeps its three buckets (armed / gate / race); the
+ * fill{} segment splits them by reason.
+ */
 static bool
 vk_hub_fill_tick(struct comp_vk_native_compositor *c, uint64_t period_ns, double hz)
 {
 	if (c->hub_fill.on == 0 || c->repaint.force == 1 || c->repaint.partition.next_release_ns != 0) {
 		return false;
 	}
+	uint32_t *n = c->hub_fill.n;
 	if (os_mutex_trylock(&c->hub_fill.life) != 0) {
+		n[VK_HUB_FILL_N_PRE_LIFE]++;
 		u_repaint_trace_bail_race(&c->repaint.trace); // a retire is in progress
 		return true;
 	}
 	struct comp_hub_d3d11 *hub = c->split;
 	if (hub == NULL || !comp_hub_d3d11_fill_eligible(hub)) {
 		os_mutex_unlock(&c->hub_fill.life);
+		n[VK_HUB_FILL_N_PRE_ELIG]++;
 		return false;
 	}
 	if (!c->repaint.armed || vk_app_submit_window_open(c)) {
 		os_mutex_unlock(&c->hub_fill.life);
+		n[VK_HUB_FILL_N_PRE_ARMED]++;
 		u_repaint_trace_bail_armed(&c->repaint.trace);
 		return true;
 	}
-	if (!comp_hub_d3d11_fill_gate_open(hub, os_monotonic_get_ns(), period_ns)) {
+	const enum comp_hub_d3d11_fill_why why = comp_hub_d3d11_fill_gate(hub, os_monotonic_get_ns(), period_ns);
+	if (why != COMP_HUB_D3D11_FILL_WHY_OPEN) {
 		os_mutex_unlock(&c->hub_fill.life);
+		n[vk_hub_fill_pre_why(why)]++;
 		u_repaint_trace_bail_gate(&c->repaint.trace);
 		return true;
 	}
@@ -11801,6 +11915,7 @@ vk_hub_fill_tick(struct comp_vk_native_compositor *c, uint64_t period_ns, double
 	const bool got_hold = comp_hub_d3d11_fill_pace_hold(hub, &hold);
 	os_mutex_unlock(&c->hub_fill.life);
 	if (!got_hold) {
+		n[VK_HUB_FILL_N_PRE_HOLD]++;
 		u_repaint_trace_bail_race(&c->repaint.trace); // the app is in the hub
 		return true;
 	}
@@ -11811,15 +11926,18 @@ vk_hub_fill_tick(struct comp_vk_native_compositor *c, uint64_t period_ns, double
 
 	const uint64_t fire_t0 = os_monotonic_get_ns();
 	if (os_mutex_trylock(&c->hub_fill.life) != 0) {
+		n[VK_HUB_FILL_N_POST_LIFE]++;
 		u_repaint_trace_bail_race(&c->repaint.trace);
 		return true;
 	}
 	hub = c->split;
+	enum comp_hub_d3d11_fill_why post_why = COMP_HUB_D3D11_FILL_WHY_OPEN;
 	const enum comp_hub_d3d11_fill_result r =
-	    hub != NULL ? comp_hub_d3d11_fill(hub, period_ns) : COMP_HUB_D3D11_FILL_GATED;
+	    hub != NULL ? comp_hub_d3d11_fill(hub, period_ns, &post_why) : COMP_HUB_D3D11_FILL_INELIGIBLE;
 	os_mutex_unlock(&c->hub_fill.life);
 	switch (r) {
 	case COMP_HUB_D3D11_FILL_FIRED:
+		n[VK_HUB_FILL_N_POST_FIRED]++;
 		c->repaint.count++;
 		u_repaint_trace_fire(&c->repaint.trace, fire_t0, os_monotonic_get_ns());
 		if (!c->hub_fill.fire_logged) {
@@ -11830,10 +11948,38 @@ vk_hub_fill_tick(struct comp_vk_native_compositor *c, uint64_t period_ns, double
 			    hz);
 		}
 		break;
-	case COMP_HUB_D3D11_FILL_BUSY: u_repaint_trace_bail_race(&c->repaint.trace); break;
+	case COMP_HUB_D3D11_FILL_BUSY:
+		n[VK_HUB_FILL_N_POST_BUSY]++;
+		u_repaint_trace_bail_race(&c->repaint.trace);
+		break;
 	case COMP_HUB_D3D11_FILL_GATED:
+		n[post_why == COMP_HUB_D3D11_FILL_WHY_YIELD ? VK_HUB_FILL_N_POST_YIELD : VK_HUB_FILL_N_POST_PACED]++;
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		break;
+	case COMP_HUB_D3D11_FILL_NO_SLOT:
+		n[VK_HUB_FILL_N_POST_NOSLOT]++;
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		break;
+	case COMP_HUB_D3D11_FILL_REFUSED:
+		n[VK_HUB_FILL_N_POST_REFUSED]++;
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		break;
+	case COMP_HUB_D3D11_FILL_TOKEN:
+		n[VK_HUB_FILL_N_POST_TOKEN]++;
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		break;
+	case COMP_HUB_D3D11_FILL_NOT_WOVEN:
+		// Counted as a fire, as the compositor-locked repaint has always
+		// counted a #918 F7 not-woven; its own tally says how many.
+		n[VK_HUB_FILL_N_POST_NOTWOVEN]++;
+		c->repaint.count++;
+		u_repaint_trace_fire(&c->repaint.trace, fire_t0, os_monotonic_get_ns());
+		break;
 	case COMP_HUB_D3D11_FILL_INELIGIBLE:
-	default: u_repaint_trace_bail_gate(&c->repaint.trace); break;
+	default:
+		n[VK_HUB_FILL_N_POST_INELIG]++;
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		break;
 	}
 	return true;
 }
@@ -12102,6 +12248,12 @@ vk_repaint_thread(void *ptr)
 			u_repaint_trace_tick(&c->repaint.trace, tn);
 #ifdef VK_MIDFRAME_FILL
 			const uint64_t mf_row_before = c->repaint.trace.last_report_ns;
+#endif
+#ifdef XRT_OS_WINDOWS
+			// DXR_HUB_FILL: the per-reason fill{} segment rides on the row.
+			if (c->hub_fill.on != 0 && u_repaint_trace_due(&c->repaint.trace, tn)) {
+				vk_hub_fill_trace_segment(c);
+			}
 #endif
 			u_repaint_trace_report(&c->repaint.trace, tn, "vk", &c->repaint.gate, period_ns,
 			                       &c->repaint.partition);
@@ -14460,16 +14612,13 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 	 */
 	if (c->split != NULL) {
 		/*
-		 * DXR_HUB_FILL: from here to the end of this block a fill yields
-		 * (app_enter), and from the plane pass on the app holds the hub's own
-		 * mutex across every hub call of the frame (app_lock), so a fill can
-		 * never land between two of them. The compose and its CPU wait for the
-		 * app's GPU work are above this line, outside both.
+		 * DXR_HUB_FILL: from the plane pass to the end of this block the app
+		 * holds the hub's own mutex across every hub call of the frame
+		 * (app_lock), and a fill yields, so a fill can never land between two
+		 * of them. The compose and its CPU wait for the app's GPU work are
+		 * above this line, outside it.
 		 */
 		const bool hub_fill_frame = c->hub_fill.on != 0;
-		if (hub_fill_frame) {
-			comp_hub_d3d11_app_enter(c->split);
-		}
 		c->repaint.view_w = c->eff_layout.tile_w;
 		c->repaint.view_h = c->eff_layout.tile_h;
 		c->repaint.cols = c->eff_layout.cols;

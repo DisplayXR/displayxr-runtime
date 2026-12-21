@@ -69,3 +69,25 @@ TEST_CASE("present_paced: no weave stamp yet only needs the half period", "[repa
 {
 	CHECK(u_repaint_present_paced_open(T0 + P60 / 2, P60, T0, 0));
 }
+
+TEST_CASE("present_paced: the reason matches the rule that closed it", "[repaint][hub_fill]")
+{
+	const uint64_t end = T0, start = T0 - 2 * MS;
+	CHECK(u_repaint_present_paced_why(T0, 0, end, start) == U_REPAINT_PACED_NOTHING);
+	CHECK(u_repaint_present_paced_why(T0, P60, 0, 0) == U_REPAINT_PACED_NOTHING);
+	CHECK(u_repaint_present_paced_why(T0 - 1, P60, end, start) == U_REPAINT_PACED_IN_PROGRESS);
+	CHECK(u_repaint_present_paced_why(T0 + 1 * MS, P60, end, T0 + 2 * MS) == U_REPAINT_PACED_IN_PROGRESS);
+	CHECK(u_repaint_present_paced_why(T0 + 1 * MS, P60, end, start) == U_REPAINT_PACED_PRESENT);
+	// Half a period after the present but under 0.9 P after a late weave start.
+	CHECK(u_repaint_present_paced_why(T0 + P60 / 2, P60, end, T0) == U_REPAINT_PACED_SPACING);
+	CHECK(u_repaint_present_paced_why(T0 + P60, P60, end, start) == U_REPAINT_PACED_OPEN);
+}
+
+TEST_CASE("present_paced: open() is why() == OPEN", "[repaint][hub_fill]")
+{
+	for (uint64_t now = T0 - 5 * MS; now < T0 + 40 * MS; now += MS / 2) {
+		const bool a = u_repaint_present_paced_open(now, P60, T0, T0 - 3 * MS);
+		const bool b = u_repaint_present_paced_why(now, P60, T0, T0 - 3 * MS) == U_REPAINT_PACED_OPEN;
+		CHECK(a == b);
+	}
+}
