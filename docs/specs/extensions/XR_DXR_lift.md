@@ -949,6 +949,9 @@ What the service does, inside the same `xrWeaveSubmitDXR`:
    is only sparsely lit (< 60 %). Frames without picture (a cut to black) change nothing; a
    rect resize resets the crop. One WARN per stream per crop change. Like the cap, never
    applied to an app's own `xrSubmitLiftFrameDXR` frame.
+   While a crop is in effect, a result's `XrLiftResultViewpointsDXR::rectCenter` / `rectSize`
+   (and the depth-to-display transform built from them) describe the **active** area, not the
+   submitted rect, and its viewpoints are relative to the active area's centre (#3072).
 2. **Weave the latest result at the CURRENT rect.** The stream's newest result (from an earlier
    frame) is stretched into the rect's current position — into its **active** part when the
    letterbox crop was in effect for that result; the bars (subtitles included) are then the 2D
