@@ -1033,7 +1033,11 @@ def context_text(meta):
         parts.append("panel " + " / ".join(panel))
     g = meta.get("start_gate") or {}
     if g.get("waited_s") is not None:
-        parts.append(f"in place after {g['waited_s']:g} s, reflection up to {100 * (g.get('reflection_max') or 0):.0f} %")
+        from preflight import start_label
+        parts.append(f"{start_label(g)} after {g['waited_s']:g} s, reflection up to {100 * (g.get('reflection_max') or 0):.0f} %")
+        t = g.get("tracker")
+        if t is not None:
+            parts.append("SR tracker's camera at the 2D start: " + (t["problem"] if t.get("problem") else "no sign of a problem"))
     pf = meta.get("preflight") or []
     if pf:
         bad = [p["name"] for p in pf if p.get("ok") is False]

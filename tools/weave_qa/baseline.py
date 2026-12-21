@@ -27,6 +27,7 @@ import glob
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -86,11 +87,32 @@ def _tracker_exe():
     return p if os.path.isfile(p) else None
 
 
+GIT_TAG = re.compile(r"git-tag:\s*'([^']+)'")
+
+
+def _dev_tag(runtime_json, runner=subprocess.run):
+    """The build tag of a dev runtime: `displayxr-cli info` beside its manifest prints the runtime's
+    git-tag (the DLL carries no version resource). None when there is no CLI there or it does not say."""
+    folder = os.path.dirname(os.path.abspath(runtime_json))
+    cli = next((c for c in (os.path.join(folder, n) for n in ("displayxr-cli.exe", "displayxr-cli"))
+                if os.path.isfile(c)), None)
+    if not cli:
+        return None
+    try:
+        out = runner([cli, "info"], capture_output=True, text=True, timeout=30,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = GIT_TAG.search(out.stdout or "")
+    return m.group(1) if m else None
+
+
 def versions(runtime_json=None):
     """What made the run: best effort, never fails."""
     plugin = r"C:\Program Files\DisplayXR\Plugins\LeiaSR\DisplayXR-LeiaSR.dll"
     return {
-        "runtime": (f"dev: {runtime_json}" if runtime_json else _reg(r"SOFTWARE\DisplayXR\Runtime", "Version")),
+        "runtime": (f"dev {_dev_tag(runtime_json) or '(no build tag)'}: {runtime_json}" if runtime_json
+                    else _reg(r"SOFTWARE\DisplayXR\Runtime", "Version")),
         "leia_plugin": _file_version(plugin),
         "sr_tracker": _file_version(_tracker_exe()),
         "machine": os.environ.get("COMPUTERNAME"),
@@ -144,7 +166,8 @@ def collect(path, limit=15.0, runs=None):
             "passed": [r["passed"] for r in rows], "unread": [r["name"] for r in rows if not r["windows_read"]]}
 
 
-def save(name, path, runtime_json=None, limit=15.0, directory=DIR, runs=None):
+def save(name, path, runtime_json=None, limit=15.0, directory=None, runs=None):
+    directory = directory or DIR    # read at call time, so a patched DIR (tests) applies
     c = collect(path, limit, runs)
     c.update({"name": name, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "source": os.path.abspath(path),
               "versions": versions(runtime_json)})
@@ -155,7 +178,8 @@ def save(name, path, runtime_json=None, limit=15.0, directory=DIR, runs=None):
     return p
 
 
-def load(name, directory=DIR):
+def load(name, directory=None):
+    directory = directory or DIR    # read at call time, so a patched DIR (tests) applies
     p = name if os.path.isfile(name) else os.path.join(directory, f"{name}.json")
     if not os.path.isfile(p):
         raise FileNotFoundError(f"no baseline {name} (in {directory}); save one with --save-baseline")
@@ -257,7 +281,7 @@ def write(out_dir, res, base, new, labels=None):
     return p
 
 
-def compare_dir(name, path, runtime_json=None, limit=15.0, out=None, directory=DIR, runs=None):
+def compare_dir(name, path, runtime_json=None, limit=15.0, out=None, directory=None, runs=None):
     base = load(name, directory)
     new = collect(path, limit, runs)
     new["versions"] = versions(runtime_json)

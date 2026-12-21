@@ -110,6 +110,10 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
         row["windows_read"] = int(sum(m["windows_read"] for m in ms))
         off = [m for m in read if m["dist_mm"] is not None and abs(m["dist_mm"] - target) > tol_mm]
         off_names = {m["name"] for m in off}
+        # A run that read windows but has no camera positions was taken at an unchecked distance:
+        # it cannot decide this distance either, even next to runs that have positions.
+        unplaced = [m for m in read if m["dist_mm"] is None]
+        off_names |= {m["name"] for m in unplaced}
         # Only a measured run at this distance can decide it: a run that read nothing, could not be
         # measured, or was taken at another distance is unknown, and an unknown run keeps the
         # distance from passing; a FAIL needs a measured, in-tolerance failure (Copilot on #2987).
@@ -134,8 +138,12 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
             what = f"run {m['name']}" if len(ms) > 1 else "the run"
             problems.append(f"{cm:g} cm: {what} was at {m['dist_mm'] / 10:.0f} cm (more than "
                             f"{tol_mm / 10:g} cm off): its numbers belong to another distance")
-        if row["dist_mm"] is None and read:      # a pass here would be unverified: incomplete
+        if read and len(unplaced) == len(read):  # a pass here would be unverified: incomplete
             problems.append(f"{cm:g} cm: no camera positions, so the distance could not be checked")
+        elif unplaced:
+            names = ", ".join(m["name"] for m in unplaced)
+            problems.append(f"{cm:g} cm: run(s) {names} had no camera positions, so their distance "
+                            f"could not be checked")
         if row["series"] and row["series"]["verdict"] != "REPEATABLE":
             notes.append(f"{cm:g} cm: {row['series']['verdict'].lower()} over {len(ms)} runs")
         rows.append(row)

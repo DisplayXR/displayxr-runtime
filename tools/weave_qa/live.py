@@ -442,7 +442,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 go_idx = top + 1
                 if record_s:
                     stats["stop_idx"] = go_idx + int(round(record_s * fps))
-                print(f"       IN PLACE after {gate.summary()['waited_s']} s: RECORDING {record_s or 0:g} s "
+                from preflight import start_label
+                g = gate.summary()
+                print(f"       {start_label(g).upper()} after {g['waited_s']} s: RECORDING {record_s or 0:g} s "
                       f"from frame {go_idx}", flush=True)
                 if live_guide is not None:
                     live_guide.start_recording()
