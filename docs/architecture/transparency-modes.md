@@ -151,16 +151,23 @@ On the D3D11 hub the chain follows the hub's lazy-transparency verdict:
   and watchdog; new swapchain, waitable and token ledger; the late-weave governor
   restarts at its base depth). A Local2D composite on that chain is flattened, as under
   `DXR_PRESENT_OPAQUE`, because nothing blends its alpha.
-- On the first app frame after the verdict goes ACTIVE, it rebuilds as the composed
-  chain again. Between the content turning transparent and the switch, the frames that
-  the probe has not yet judged present on the opaque chain with the DP still idle, so
-  their transparent areas show the app's own background colour (normally black) instead
-  of the desktop; the frame on which the verdict arrives is woven with the DP active,
-  which composes the captured desktop under it, as `DXR_PRESENT_OPAQUE` does.
+- On the app frame on which the verdict goes ACTIVE, the DP goes active and the target
+  rebuilds as the composed chain, before that frame is woven: the verdict is read before
+  the chain is chosen. Between the content turning transparent and that frame, the
+  frames the probe has not yet judged present on the opaque chain with the DP still
+  idle, so their transparent areas show the app's own background colour (normally
+  black) instead of the desktop.
+- A repaint may switch back to the composed chain too (never to the opaque one), so a
+  switch the chain deferred or that failed does not wait for an app frame: an app that
+  stops submitting is repainted on the right chain.
 - A frame woven per segment (a window spanning screens) is not probed, and counts as
-  carrying alpha.
-- A switch that fails restores the previous chain and stops trying for the session; if
-  even the restore fails, the target is reported lost rather than presenting nothing.
+  carrying alpha; the split is decided before the chain, so the first such frame is
+  already on the composed chain.
+- A switch to the opaque chain that fails restores the composed chain and stops trying
+  for the session. A switch back to the composed chain that fails restores the opaque
+  chain and is retried about once a second (`COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES`,
+  one WARN at the first failure and one when a retry succeeds). If even the restore
+  fails, the target is reported lost rather than presenting nothing.
 - Not engaged, so unchanged: sessions that did not ask for a transparent background,
   client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
   `set_transparency_active`, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11

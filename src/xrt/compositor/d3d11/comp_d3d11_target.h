@@ -413,10 +413,12 @@ enum comp_d3d11_target_chain_result
 	//! The target presents on the requested chain (also: it already did).
 	COMP_D3D11_TARGET_CHAIN_SWITCHED = 0,
 	//! A repaint is pacing on the current chain outside the lock; nothing
-	//! was touched. Ask again on the next app frame.
+	//! was touched. Ask again on the next frame.
 	COMP_D3D11_TARGET_CHAIN_BUSY,
-	//! Not switched, and never will be for this target: the previous chain
-	//! is kept (restored), or, if even that failed, the target is LOST.
+	//! Not switched: the previous chain is kept (restored), or, if even that
+	//! failed, the target is LOST. A failed switch to the opaque chain is
+	//! final for this target; a failed switch to the composed chain that
+	//! restored the opaque one may be asked for again.
 	COMP_D3D11_TARGET_CHAIN_FAILED,
 };
 
@@ -429,12 +431,16 @@ enum comp_d3d11_target_chain_result
  * governor restarts at its base depth.
  *
  * Same exclusion as @ref comp_d3d11_target_resize: the caller holds the
- * compositor lock every Present on this target runs under, on an app frame,
- * before the frame's acquire and weave mark. Waits up to 50 ms for a repaint
- * pacing on the old chain outside that lock, else returns BUSY.
+ * compositor lock every Present on this target runs under, before the
+ * frame's acquire and weave mark (an app frame, or a repaint returning to the
+ * composed chain: neither holds a frame-latency token there). Waits up to
+ * 50 ms for a repaint pacing on the old chain outside that lock, else returns
+ * BUSY.
  *
- * A failed build restores the previous chain and latches: no further switch
- * is attempted. Logs only on failure (once); the caller logs a switch.
+ * A failed build restores the previous chain. Restored COMPOSED, it latches:
+ * no further switch is attempted (WARN once). Restored OPAQUE, it does not
+ * latch, so the caller can retry the composed chain at a low rate (INFO per
+ * failure; the caller warns). The caller logs a switch.
  *
  * @ingroup comp_d3d11
  */

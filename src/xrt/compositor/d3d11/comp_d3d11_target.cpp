@@ -1930,9 +1930,9 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 		return COMP_D3D11_TARGET_CHAIN_SWITCHED;
 	}
 
-	target->chain_switch_failed = true;
 	const HRESULT hr_back = target_rebuild_chain(target, from);
 	if (FAILED(hr_back)) {
+		target->chain_switch_failed = true;
 		// Nothing to present on. Latch lost: acquire/present fail fast and
 		// the session is reported lost, never a call on a NULL chain.
 		target->device_lost = true;
@@ -1946,9 +1946,22 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 	}
 	g_lw_gov_d3d11.effective = g_lw_gov_d3d11.base_latency();
 	g_lw_gov_d3d11.on_wait_timeout();
-	U_LOG_W(
-	    "d3d11 target: lazy present chain - building the %s chain failed (hr=0x%08x); the %s chain is "
-	    "restored and kept for the rest of the session",
-	    composed ? "composed" : "opaque", (unsigned)hr, from ? "composed" : "opaque");
+	if (from) {
+		// Back on the composed chain, which presents any content correctly:
+		// keep it for the session.
+		target->chain_switch_failed = true;
+		U_LOG_W(
+		    "d3d11 target: lazy present chain - building the opaque chain failed (hr=0x%08x); the composed "
+		    "chain is restored and kept for the rest of the session",
+		    (unsigned)hr);
+	} else {
+		// Back on the opaque chain while the content wants the composed one:
+		// no latch, the caller retries at a low rate and warns once (INFO
+		// here: a retry fails at most about once a second).
+		U_LOG_I(
+		    "d3d11 target: lazy present chain - building the composed chain failed (hr=0x%08x); the opaque "
+		    "chain is restored",
+		    (unsigned)hr);
+	}
 	return COMP_D3D11_TARGET_CHAIN_FAILED;
 }

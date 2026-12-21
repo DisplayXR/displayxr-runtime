@@ -172,7 +172,8 @@ TEST_CASE("lazy_transparency: rapid toggling costs one transition per state chan
 /*
  * The present chain (the lazy present chain policy). Starts composed; opaque
  * content moves it to the opaque chain only after a full dwell; content with
- * alpha moves it back on the first frame; a failed switch latches.
+ * alpha moves it back on the first frame (on a repaint too); a failed switch
+ * to opaque latches, a failed switch back is retried at a low rate.
  */
 
 namespace {
@@ -288,16 +289,101 @@ TEST_CASE("lazy_present_chain: a failed switch to opaque latches on the composed
 	CHECK(s.composed);
 }
 
-TEST_CASE("lazy_present_chain: a failed switch back latches on the opaque chain")
+TEST_CASE("lazy_present_chain: a failed switch back is retried at a low rate, never given up")
 {
+	const uint32_t R = COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES;
 	struct comp_lazy_present_chain s = {};
 	comp_lazy_present_chain_engage(&s, 120);
 	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
 	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
-	CHECK(s.failed);
+	CHECK_FALSE(s.failed); // no give-up latch on the opaque chain
 	CHECK_FALSE(s.composed);
-	CHECK(feed(s, false, 100, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
-	CHECK(feed(s, true, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(s.composed_failures == 1);
+
+	// Exactly one attempt per retry interval while it keeps failing.
+	CHECK(feed(s, false, (int)R, COMP_LAZY_PRESENT_CHAIN_FAILED) == 0);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
+	CHECK(s.composed_failures == 2);
+	CHECK(feed(s, false, (int)(10 * (R + 1)), COMP_LAZY_PRESENT_CHAIN_FAILED) == 10);
+	CHECK(s.composed_failures == 12);
+	CHECK_FALSE(s.composed);
+
+	// A retry that succeeds lands composed and clears the failure count.
+	CHECK(feed(s, false, (int)R, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK(s.composed);
+	CHECK(s.composed_failures == 0);
+	CHECK(s.retry_wait == 0);
+}
+
+TEST_CASE("lazy_present_chain: opaque frames count down the retry interval too")
+{
+	const uint32_t R = COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES;
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
+	CHECK(feed(s, true, (int)R, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0); // opaque: stays, interval runs
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: a repaint only ever asks to return to the composed chain")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	// Composed: a repaint never advances the dwell nor asks for opaque.
+	for (int i = 0; i < 1000; i++) {
+		REQUIRE(comp_lazy_present_chain_repaint(&s, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	}
+	CHECK(s.opaque_run == 0);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK_FALSE(s.composed);
+	// Opaque chain, opaque content: stay.
+	CHECK(comp_lazy_present_chain_repaint(&s, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	// Opaque chain, content with alpha (the app stopped after the frame that
+	// turned the DP active): the repaint switches.
+	const enum comp_lazy_present_chain_action a = comp_lazy_present_chain_repaint(&s, false);
+	CHECK(a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+	CHECK(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: a deferred or failed switch back is retried on repaints")
+{
+	const uint32_t R = COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES;
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	// The app frame asks, the chain is busy, and the app stops submitting.
+	enum comp_lazy_present_chain_action a = comp_lazy_present_chain_update(&s, false);
+	REQUIRE(a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_DEFERRED);
+	// The very next repaint asks again; it fails.
+	a = comp_lazy_present_chain_repaint(&s, false);
+	REQUIRE(a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_FAILED);
+	CHECK(s.composed_failures == 1);
+	// Repaints wait out the interval, then retry.
+	for (uint32_t i = 0; i < R; i++) {
+		REQUIRE(comp_lazy_present_chain_repaint(&s, false) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	}
+	a = comp_lazy_present_chain_repaint(&s, false);
+	REQUIRE(a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+	CHECK(s.composed);
+	CHECK(s.composed_failures == 0);
+}
+
+TEST_CASE("lazy_present_chain: a repaint does nothing after the give-up latch or when disengaged")
+{
+	struct comp_lazy_present_chain s = {};
+	CHECK(comp_lazy_present_chain_repaint(&s, false) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
+	CHECK(s.failed);
+	CHECK(comp_lazy_present_chain_repaint(&s, false) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	CHECK(comp_lazy_present_chain_repaint(&s, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
 }
 
 TEST_CASE("lazy_present_chain: toggling every 10 frames switches once per real change at most")

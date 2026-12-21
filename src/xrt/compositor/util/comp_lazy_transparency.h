@@ -129,16 +129,34 @@ enum comp_lazy_present_chain_result
 	COMP_LAZY_PRESENT_CHAIN_SWITCHED = 0,
 	//! Nothing was touched (the chain was busy); ask again next frame.
 	COMP_LAZY_PRESENT_CHAIN_DEFERRED,
-	//! The switch failed; the previous chain is kept. Never try again.
+	/*!
+	 * The switch failed; the previous chain is kept. A failed switch to the
+	 * opaque chain is never tried again; a failed switch back to the composed
+	 * chain is retried every @ref COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES frames,
+	 * because the session then sits on the opaque chain with see-through
+	 * content.
+	 */
 	COMP_LAZY_PRESENT_CHAIN_FAILED,
 };
+
+/*!
+ * Frames (app frames and repaints) between two attempts to return to the
+ * composed chain after such an attempt failed: about once a second at 60 Hz.
+ * A rebuild is a swapchain teardown, so a chain that cannot be built must not
+ * be retried every frame; but giving up would leave transparent content woven
+ * onto an opaque chain for the rest of the session.
+ */
+#define COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES 60u
 
 /*!
  * The chain policy. A session that asked for a transparent background starts
  * on the composed chain, so content that is see-through from its first frame
  * never flashes opaque. Content opaque for @ref dwell consecutive app frames
  * moves it to the opaque chain; the first frame that is not opaque moves it
- * back at once. A failed switch latches: the session keeps the chain it has.
+ * back at once. A failed switch to the opaque chain latches: the session keeps
+ * the composed chain. A failed switch back to the composed chain does not: it is
+ * retried at a low rate (@ref COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES), on app
+ * frames and on repaints alike, until it succeeds.
  */
 struct comp_lazy_present_chain
 {
@@ -146,8 +164,14 @@ struct comp_lazy_present_chain
 	bool engaged;
 	//! The chain the target presents on now: true = composed.
 	bool composed;
-	//! A switch failed; stay on @ref composed for the rest of the session.
+	//! A switch to the opaque chain failed; stay composed for the rest of the session.
 	bool failed;
+	//! Frames left before the next attempt to return to the composed chain
+	//! (0 = none pending: ask at once). Set by a failed switch to composed.
+	uint32_t retry_wait;
+	//! Consecutive failed switches to the composed chain (0 = none). The caller
+	//! warns when it becomes 1 and when a switch succeeds with it non-zero.
+	uint32_t composed_failures;
 	//! Consecutive opaque app frames while composed (capped at @ref dwell).
 	uint32_t opaque_run;
 	//! Opaque frames required; 0 at engage ⟹ COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES.
@@ -161,8 +185,25 @@ comp_lazy_present_chain_engage(struct comp_lazy_present_chain *s, uint32_t dwell
 	s->engaged = true;
 	s->composed = true;
 	s->failed = false;
+	s->retry_wait = 0;
+	s->composed_failures = 0;
 	s->opaque_run = 0;
 	s->dwell = dwell != 0 ? dwell : COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES;
+}
+
+/*!
+ * On the opaque chain with content that needs the composed one: ask for the
+ * switch now, unless a failed attempt is still waiting out its retry interval.
+ * Counts the interval down by one frame.
+ */
+static inline enum comp_lazy_present_chain_action
+comp_lazy_present_chain_back_to_composed(struct comp_lazy_present_chain *s)
+{
+	if (s->retry_wait > 0) {
+		s->retry_wait--;
+		return COMP_LAZY_PRESENT_CHAIN_STAY;
+	}
+	return COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED;
 }
 
 /*!
@@ -171,7 +212,7 @@ comp_lazy_present_chain_engage(struct comp_lazy_present_chain *s, uint32_t dwell
  * attempt before presenting, then report with
  * @ref comp_lazy_present_chain_done. The state changes only there, so a
  * deferred switch is asked for again on the next frame. Never call on a
- * repaint.
+ * repaint: use @ref comp_lazy_present_chain_repaint there.
  */
 static inline enum comp_lazy_present_chain_action
 comp_lazy_present_chain_update(struct comp_lazy_present_chain *s, bool content_opaque)
@@ -180,7 +221,13 @@ comp_lazy_present_chain_update(struct comp_lazy_present_chain *s, bool content_o
 		return COMP_LAZY_PRESENT_CHAIN_STAY;
 	}
 	if (!s->composed) {
-		return content_opaque ? COMP_LAZY_PRESENT_CHAIN_STAY : COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED;
+		if (content_opaque) {
+			if (s->retry_wait > 0) {
+				s->retry_wait--;
+			}
+			return COMP_LAZY_PRESENT_CHAIN_STAY;
+		}
+		return comp_lazy_present_chain_back_to_composed(s);
 	}
 	if (!content_opaque) {
 		s->opaque_run = 0;
@@ -192,7 +239,30 @@ comp_lazy_present_chain_update(struct comp_lazy_present_chain *s, bool content_o
 	return s->opaque_run >= s->dwell ? COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE : COMP_LAZY_PRESENT_CHAIN_STAY;
 }
 
-//! Record how the switch @p action asked for by the last update went.
+/*!
+ * Feed one repaint. A repaint replays a frame rather than producing one, so it
+ * never advances the opaque dwell and never asks for the opaque chain; it only
+ * asks to return to the composed chain, so a pending, deferred or retried
+ * switch back does not wait for an app frame that may never come (an app that
+ * stopped submitting is repainted from its last frame). Report the result with
+ * @ref comp_lazy_present_chain_done as for an app frame.
+ */
+static inline enum comp_lazy_present_chain_action
+comp_lazy_present_chain_repaint(struct comp_lazy_present_chain *s, bool content_opaque)
+{
+	if (!s->engaged || s->failed || s->composed) {
+		return COMP_LAZY_PRESENT_CHAIN_STAY;
+	}
+	if (content_opaque) {
+		if (s->retry_wait > 0) {
+			s->retry_wait--;
+		}
+		return COMP_LAZY_PRESENT_CHAIN_STAY;
+	}
+	return comp_lazy_present_chain_back_to_composed(s);
+}
+
+//! Record how the switch @p action asked for by the last update or repaint went.
 static inline void
 comp_lazy_present_chain_done(struct comp_lazy_present_chain *s,
                              enum comp_lazy_present_chain_action action,
@@ -205,11 +275,22 @@ comp_lazy_present_chain_done(struct comp_lazy_present_chain *s,
 	case COMP_LAZY_PRESENT_CHAIN_SWITCHED:
 		s->composed = (action == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
 		s->opaque_run = 0;
+		s->retry_wait = 0;
+		if (s->composed) {
+			s->composed_failures = 0;
+		}
 		break;
 	case COMP_LAZY_PRESENT_CHAIN_DEFERRED: break;
 	case COMP_LAZY_PRESENT_CHAIN_FAILED:
-		s->failed = true;
 		s->opaque_run = 0;
+		if (action == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED) {
+			// Still on the opaque chain with see-through content: retry later.
+			s->composed_failures++;
+			s->retry_wait = COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES;
+		} else {
+			// Still on the composed chain, which is correct for any content.
+			s->failed = true;
+		}
 		break;
 	}
 }
