@@ -97,5 +97,85 @@ class EmitIssue(unittest.TestCase):
         self.assertEqual(calls[1][:3], ["issue", "edit", "2600"])
 
 
+class SpecFloor(unittest.TestCase):
+    """``drift_audit.py spec-floor`` (browser-pvt#491) against a fake runtime.
+
+    Fake history: weave reaches spec 8 at v2.8.0 and 24 only on HEAD (unreleased);
+    app_share appears at v2.62.0.
+    """
+
+    TAGS = ["v2.0.0", "v2.7.2", "v2.8.0", "v2.61.0", "v2.62.0", "v2.70.0"]
+    SPECS = {
+        "weave": {"v2.0.0": 3, "v2.7.2": 6, "v2.8.0": 8, "v2.61.0": 20, "v2.62.0": 21, "v2.70.0": 22, "HEAD": 24},
+        "app_share": {"v2.62.0": 1, "v2.70.0": 1, "HEAD": 1},
+    }
+
+    def run_cmd(self, header: str | None, *extra: str) -> tuple[int, str]:
+        import io
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+
+        def fake_spec(ext, ref="HEAD"):
+            return self.SPECS.get(ext, {}).get(ref)
+
+        argv = list(extra)
+        with tempfile.TemporaryDirectory() as d:
+            if header is not None:
+                p = Path(d) / "req.h"
+                p.write_text(header)
+                argv = ["--scan", str(p), *argv]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(da, "list_tags", return_value=list(reversed(self.TAGS))), \
+                 mock.patch.object(da, "runtime_spec", side_effect=fake_spec), \
+                 redirect_stdout(out), redirect_stderr(err):
+                try:
+                    rc = da.spec_floor_main(argv)
+                except SystemExit as e:  # argparse
+                    rc = e.code
+        return rc, out.getvalue() + err.getvalue()
+
+    REQ = "#define XR_DXR_weave_SPEC_VERSION 8\n#define XR_DXR_app_share_SPEC_VERSION 1\n"
+
+    def test_floor_is_the_latest_requirement(self):
+        rc, out = self.run_cmd(self.REQ)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("XR_DXR_weave spec 8: first released in v2.8.0", out)
+        self.assertIn("spec floor: v2.62.0 (XR_DXR_app_share spec 1)", out)
+
+    def test_declared_equal_passes(self):
+        self.assertEqual(self.run_cmd(self.REQ, "--declared", "2.62.0")[0], 0)
+
+    def test_declared_higher_passes(self):
+        # A behaviour floor above the spec floor is legitimate.
+        self.assertEqual(self.run_cmd(self.REQ, "--declared", "2.70.0")[0], 0)
+
+    def test_declared_lower_fails(self):
+        rc, out = self.run_cmd(self.REQ, "--declared", "2.61.0")
+        self.assertEqual(rc, 1)
+        self.assertIn("is below the spec floor v2.62.0", out)
+
+    def test_unreleased_requirement_fails(self):
+        rc, out = self.run_cmd("#define XR_DXR_weave_SPEC_VERSION 24\n", "--declared", "9.0.0")
+        self.assertEqual(rc, 1)
+        self.assertIn("no release does yet", out)
+
+    def test_above_head_and_gone_fail(self):
+        self.assertEqual(self.run_cmd(None, "--require", "weave=25")[0], 1)
+        self.assertEqual(self.run_cmd(None, "--require", "nonesuch=1")[0], 1)
+
+    def test_cannot_decide_is_exit_2(self):
+        self.assertEqual(self.run_cmd("no defines here\n")[0], 2)
+        self.assertEqual(self.run_cmd(None)[0], 2)
+        self.assertEqual(self.run_cmd(self.REQ, "--declared", "2.62")[0], 2)
+        with mock.patch.object(da, "list_tags", return_value=[]):
+            self.assertEqual(da.spec_floor_main(["--require", "weave=8"]), 2)
+
+    def test_audit_and_gate_share_the_derivation(self):
+        with mock.patch.object(da, "runtime_spec", side_effect=lambda e, r="HEAD": self.SPECS.get(e, {}).get(r)):
+            self.assertEqual(da.spec_floor_for("weave", 8, self.TAGS), ("ok", "v2.8.0"))
+            self.assertEqual(da.spec_floor_for("weave", 24, self.TAGS), ("unreleased", ""))
+            self.assertEqual(da.spec_floor_for("weave", 25, self.TAGS), ("unsatisfiable", "24"))
+            self.assertEqual(da.spec_floor_for("nonesuch", 1, self.TAGS), ("gone", ""))
+
 if __name__ == "__main__":
     unittest.main()
