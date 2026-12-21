@@ -1445,7 +1445,7 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
 		out_origin->serial = origin.serial;
 	}
 	if (out_display_time != NULL) {
-		*out_display_time = display_time; // v23 (desktop Linux: v24), monotonic ns
+		*out_display_time = display_time; // v23 (desktop Linux: v25), monotonic ns
 	}
 	return XRT_SUCCESS;
 }
