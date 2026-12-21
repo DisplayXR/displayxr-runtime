@@ -131,6 +131,56 @@ silhouette intersection until the restarted capture's first trusted frame, then
 compose-under-capture. Windows has the same always-on capture for capable-but-opaque
 apps and is not covered yet (#1690). `DXR_LAZY_TRANSPARENCY=0` restores always-on.
 
+## Opaque content presents on the opaque chain: the lazy present chain (Windows, D3D11 hub)
+
+The rule: **a transparency-capable session presents on the composed chain (DComp +
+`PREMULTIPLIED`) only while its content carries alpha; opaque content presents on the
+opaque HWND flip chain** (the chain `DXR_PRESENT_OPAQUE=1` builds). The objection to
+`DXR_PRESENT_OPAQUE` below is that the opaque chain bakes the captured desktop wherever
+the window covers. That only holds while the content is transparent; while it is
+opaque there is nothing to bake, and the display processor's transparency work is
+already idle (lazy transparency).
+
+On the D3D11 hub the chain follows the hub's lazy-transparency verdict:
+
+- The session starts on the composed chain, as before, so content that is see-through
+  from its first frame never shows an opaque frame.
+- After 120 consecutive opaque app frames (`COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES`, 2 s
+  at 60 Hz) with lazy transparency IDLE, the target rebuilds itself as the opaque chain
+  in place (`comp_d3d11_target_set_composed`: same window, device, size, present worker
+  and watchdog; new swapchain, waitable and token ledger; the late-weave governor
+  restarts at its base depth). A Local2D composite on that chain is flattened, as under
+  `DXR_PRESENT_OPAQUE`, because nothing blends its alpha.
+- On the first app frame after the verdict goes ACTIVE, it rebuilds as the composed
+  chain again. Between the content turning transparent and the switch, the frames that
+  the probe has not yet judged present on the opaque chain with the DP still idle, so
+  their transparent areas show the app's own background colour (normally black) instead
+  of the desktop; the frame on which the verdict arrives is woven with the DP active,
+  which composes the captured desktop under it, as `DXR_PRESENT_OPAQUE` does.
+- A frame woven per segment (a window spanning screens) is not probed, and counts as
+  carrying alpha.
+- A switch that fails restores the previous chain and stops trying for the session; if
+  even the restore fails, the target is reported lost rather than presenting nothing.
+- Not engaged, so unchanged: sessions that did not ask for a transparent background,
+  client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
+  `set_transparency_active`, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
+  compositor's own legs (they run no alpha probe). `DXR_LAZY_PRESENT_CHAIN=0` keeps the
+  composed chain for the whole session.
+
+Why it matters, measured on the hybrid laptop (RTX renders, Intel iGPU scans out a 4K
+60 Hz Leia panel; the Vulkan model viewer in-process, woven on the D3D11 hub, full
+screen 3840x2160, 40 s runs, same build). The app asks for a transparent background
+and its frames are opaque almost all the time:
+
+| chain | frames/s | queue depth | flip refresh predictable |
+|---|---|---|---|
+| composed, depth pinned to 1 | 30.6-31 | 1 | - |
+| composed, default governor | - | 2-3 for 30 s | flips land on irregular refreshes; the weave-to-scanout horizon handed to the eye predictor is wrong by 2-3 refreshes for tens of seconds |
+| opaque (`DXR_PRESENT_OPAQUE=1`) | 60.0-60.1 | 1, half a second after going full screen | 99.6 % of frames, from the start |
+
+So the start-up lag on that box was opaque content presented through the composed
+chain, and the lazy present chain moves it to the opaque chain after the 2 s dwell.
+
 ## Vulkan on a GPU without D3D↔VK interop: the CPU-readback route (#2708)
 
 The live VK path on Windows presents through the **DComp bridge**

@@ -216,6 +216,19 @@ struct comp_hub_d3d11
 	struct comp_lazy_transparency lazy;
 	bool lazy_tried;
 	uint32_t lazy_frame; //!< app frames seen while engaged, for the idle probe cadence
+
+	/*!
+	 * Lazy present chain: the target presents on the composed (DComp) chain
+	 * only while the content carries alpha. Engaged when @ref lazy is and the
+	 * target was created composed; opaque content for
+	 * COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES app frames moves it to the opaque
+	 * HWND flip chain (the DXR_PRESENT_OPAQUE chain), the first frame with
+	 * alpha moves it back. `DXR_LAZY_PRESENT_CHAIN=0` keeps it composed.
+	 */
+	struct comp_lazy_present_chain chain;
+	bool chain_tried;
+	//! The last app frame was woven per segment (no alpha probe ran).
+	bool last_seg_split;
 	LUID render_luid;
 	//! @}
 
@@ -4051,7 +4064,10 @@ split_composite(struct comp_hub_d3d11 *s, int32_t slot, bool is_repaint, ID3D11T
 
 	const xrt_result_t xret = comp_d3d11_outcomp_composite_2d_masked(
 	    s->outcomp, dst, twod_srv, mask_srv, weave_srv, region_w, region_h, (int32_t)cx_u, (int32_t)cy_u,
-	    cright - cx_u, cbottom - cy_u, rec.composite_mode, rec.opaque_present);
+	    cright - cx_u, cbottom - cy_u, rec.composite_mode,
+	    // Lazy present chain: on the opaque chain nobody blends the 2D's
+	    // alpha, so the composite flattens exactly as under DXR_PRESENT_OPAQUE.
+	    rec.opaque_present || (s->chain.engaged && !s->chain.composed));
 	if (xret != XRT_SUCCESS) {
 		s->composite_bails++;
 		return false;
@@ -5474,6 +5490,84 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s,
 	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
 }
 
+/*
+ * Lazy present chain (see struct comp_hub_d3d11::chain). Once per APP frame
+ * that has a slot to weave, BEFORE it acquires the target and takes its
+ * frame-latency token: the chain is rebuilt between frames, never under one. It follows the lazy
+ * transparency verdict of the frames before this one, so a frame that turns
+ * the DP active (lazy_transparency_frame, later in the same frame) still
+ * presents on the chain it started on; the next app frame is composed.
+ */
+static void
+lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known)
+{
+	if (!s->chain_tried) {
+		if (!s->lazy_tried) {
+			return; // lazy transparency decides on its first frame; follow it from the next
+		}
+		s->chain_tried = true;
+		if (!s->lazy.engaged) {
+			// Not transparent, client presents, DXR_LAZY_TRANSPARENCY=0, a DP
+			// without the slot: no verdict to follow, the chain stays as created.
+			return;
+		}
+		const char *e = getenv("DXR_LAZY_PRESENT_CHAIN");
+		if (e != nullptr && e[0] == '0') {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): disabled (DXR_LAZY_PRESENT_CHAIN=0) - the composed chain "
+			    "presents for the whole session");
+			return;
+		}
+		if (!comp_d3d11_target_is_composed(s->target)) {
+			// DXR_PRESENT_OPAQUE=1 (or no window): already opaque, nothing to follow.
+			return;
+		}
+		comp_lazy_present_chain_engage(&s->chain, 0);
+		U_LOG_W(
+		    "lazy present chain (D3D11 hub): engaged - the session presents on the opaque chain after %u "
+		    "consecutive opaque app frames, and on the composed chain again on the first frame that "
+		    "carries alpha",
+		    s->chain.dwell);
+	}
+	if (!s->chain.engaged) {
+		return;
+	}
+	// A frame woven per segment, or on the DIRECT ingress, skips the alpha
+	// probe, so its content is unknown: treat it as carrying alpha.
+	const bool content_opaque = content_known && !s->lazy.active && !s->last_seg_split;
+	const enum comp_lazy_present_chain_action a = comp_lazy_present_chain_update(&s->chain, content_opaque);
+	if (a == COMP_LAZY_PRESENT_CHAIN_STAY) {
+		return;
+	}
+	const bool to_composed = (a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	const uint64_t t0 = os_monotonic_get_ns();
+	const enum comp_d3d11_target_chain_result r = comp_d3d11_target_set_composed(s->target, to_composed);
+	const double ms = (double)(os_monotonic_get_ns() - t0) / 1.0e6;
+	enum comp_lazy_present_chain_result res = COMP_LAZY_PRESENT_CHAIN_FAILED;
+	switch (r) {
+	case COMP_D3D11_TARGET_CHAIN_SWITCHED: res = COMP_LAZY_PRESENT_CHAIN_SWITCHED; break;
+	case COMP_D3D11_TARGET_CHAIN_BUSY: res = COMP_LAZY_PRESENT_CHAIN_DEFERRED; break;
+	case COMP_D3D11_TARGET_CHAIN_FAILED: res = COMP_LAZY_PRESENT_CHAIN_FAILED; break;
+	}
+	comp_lazy_present_chain_done(&s->chain, a, res);
+	if (res == COMP_LAZY_PRESENT_CHAIN_SWITCHED) {
+		// A see-through toggle, debounced: lifecycle-rare.
+		if (to_composed) {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): opaque -> COMPOSED chain - the content carries alpha "
+			    "(switch took %.1f ms)",
+			    ms);
+		} else {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): composed -> OPAQUE chain - content opaque for %u app "
+			    "frames (switch took %.1f ms)",
+			    s->chain.dwell, ms);
+		}
+	}
+	// BUSY: asked again next frame, silently. FAILED: the target logged it
+	// once, and the policy has latched.
+}
+
 extern "C" bool
 comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
@@ -5495,6 +5589,11 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		(void)comp_d3d11_target_acquire(s->target, &lost_index);
 		s->no_slot++;
 		return false;
+	}
+	// Lazy present chain: the DIRECT ingress runs no alpha probe, so an app
+	// frame there counts as carrying alpha (back to composed, if ever opaque).
+	if (s != nullptr && !is_repaint && s->direct.active && s->target != nullptr) {
+		lazy_chain_frame(s, /*content_known=*/false);
 	}
 	if (s != nullptr && s->direct.active) {
 		return split_weave_direct(s, is_repaint, canvas);
@@ -5595,6 +5694,17 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		atlas_srv = split_crop_for_dp(s, atlas_srv, slot_cw, slot_ch);
 	}
 
+	/*
+	 * Lazy present chain: an app frame with a slot to weave, before the
+	 * target's acquire and the weave mark's frame-latency token — the chain is
+	 * rebuilt between frames, never under one, and only on a frame that will
+	 * present on the new chain. Under the caller's compositor lock, the
+	 * exclusion comp_hub_d3d11_resize_target relies on.
+	 */
+	if (!is_repaint) {
+		lazy_chain_frame(s, /*content_known=*/true);
+	}
+
 	uint32_t target_index = 0;
 	if (comp_d3d11_target_acquire(s->target, &target_index) != XRT_SUCCESS) {
 		s->no_slot++;
@@ -5652,6 +5762,9 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	// repaint replays a frame and must not advance the debounce.
 	if (!is_repaint && !seg_split) {
 		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch);
+	}
+	if (!is_repaint) {
+		s->last_seg_split = seg_split;
 	}
 
 	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),

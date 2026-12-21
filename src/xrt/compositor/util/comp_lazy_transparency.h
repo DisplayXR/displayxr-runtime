@@ -98,6 +98,122 @@ comp_lazy_transparency_update(struct comp_lazy_transparency *s, bool transparent
 	return COMP_LAZY_TRANSPARENCY_NONE;
 }
 
+
+/*
+ *
+ * Lazy present chain: which swapchain a transparency-capable session presents
+ * on, following the verdict above.
+ *
+ */
+
+/*!
+ * App frames the content must stay opaque, continuously, before the session
+ * moves from the composed (DComp, premultiplied) chain to the opaque HWND flip
+ * chain: 2 s at 60 Hz. Much longer than @ref COMP_LAZY_TRANSPARENCY_IDLE_FRAMES
+ * because a chain switch is a swapchain teardown and rebuild, not a flag.
+ */
+#define COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES 120u
+
+enum comp_lazy_present_chain_action
+{
+	COMP_LAZY_PRESENT_CHAIN_STAY = 0,
+	//! Rebuild the target as the opaque HWND flip chain.
+	COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE,
+	//! Rebuild the target as the composed chain.
+	COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED,
+};
+
+enum comp_lazy_present_chain_result
+{
+	//! The target now presents on the requested chain.
+	COMP_LAZY_PRESENT_CHAIN_SWITCHED = 0,
+	//! Nothing was touched (the chain was busy); ask again next frame.
+	COMP_LAZY_PRESENT_CHAIN_DEFERRED,
+	//! The switch failed; the previous chain is kept. Never try again.
+	COMP_LAZY_PRESENT_CHAIN_FAILED,
+};
+
+/*!
+ * The chain policy. A session that asked for a transparent background starts
+ * on the composed chain, so content that is see-through from its first frame
+ * never flashes opaque. Content opaque for @ref dwell consecutive app frames
+ * moves it to the opaque chain; the first frame that is not opaque moves it
+ * back at once. A failed switch latches: the session keeps the chain it has.
+ */
+struct comp_lazy_present_chain
+{
+	//! The policy runs. False ⟹ never switch (the chain stays as created).
+	bool engaged;
+	//! The chain the target presents on now: true = composed.
+	bool composed;
+	//! A switch failed; stay on @ref composed for the rest of the session.
+	bool failed;
+	//! Consecutive opaque app frames while composed (capped at @ref dwell).
+	uint32_t opaque_run;
+	//! Opaque frames required; 0 at engage ⟹ COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES.
+	uint32_t dwell;
+};
+
+//! Start the policy on the composed chain (the target was created composed).
+static inline void
+comp_lazy_present_chain_engage(struct comp_lazy_present_chain *s, uint32_t dwell)
+{
+	s->engaged = true;
+	s->composed = true;
+	s->failed = false;
+	s->opaque_run = 0;
+	s->dwell = dwell != 0 ? dwell : COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES;
+}
+
+/*!
+ * Feed one app frame: is its content opaque (the lazy verdict is IDLE and
+ * nothing else on the frame carries alpha)? Returns the switch the caller must
+ * attempt before presenting, then report with
+ * @ref comp_lazy_present_chain_done. The state changes only there, so a
+ * deferred switch is asked for again on the next frame. Never call on a
+ * repaint.
+ */
+static inline enum comp_lazy_present_chain_action
+comp_lazy_present_chain_update(struct comp_lazy_present_chain *s, bool content_opaque)
+{
+	if (!s->engaged || s->failed) {
+		return COMP_LAZY_PRESENT_CHAIN_STAY;
+	}
+	if (!s->composed) {
+		return content_opaque ? COMP_LAZY_PRESENT_CHAIN_STAY : COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED;
+	}
+	if (!content_opaque) {
+		s->opaque_run = 0;
+		return COMP_LAZY_PRESENT_CHAIN_STAY;
+	}
+	if (s->opaque_run < s->dwell) {
+		s->opaque_run++;
+	}
+	return s->opaque_run >= s->dwell ? COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE : COMP_LAZY_PRESENT_CHAIN_STAY;
+}
+
+//! Record how the switch @p action asked for by the last update went.
+static inline void
+comp_lazy_present_chain_done(struct comp_lazy_present_chain *s,
+                             enum comp_lazy_present_chain_action action,
+                             enum comp_lazy_present_chain_result result)
+{
+	if (action == COMP_LAZY_PRESENT_CHAIN_STAY) {
+		return;
+	}
+	switch (result) {
+	case COMP_LAZY_PRESENT_CHAIN_SWITCHED:
+		s->composed = (action == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+		s->opaque_run = 0;
+		break;
+	case COMP_LAZY_PRESENT_CHAIN_DEFERRED: break;
+	case COMP_LAZY_PRESENT_CHAIN_FAILED:
+		s->failed = true;
+		s->opaque_run = 0;
+		break;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

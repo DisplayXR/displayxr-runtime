@@ -170,6 +170,15 @@ static int g_repaint_queue_cap = -1; // DXR_WEAVE_REPAINT_QUEUE_CAP, default 1
 // auto-backoff (mirrors comp_d3d12_target.cpp).
 static late_weave_governor g_lw_gov_d3d11;
 
+/*!
+ * Lazy present chain: repaint pace holds outstanding. A hold AddRefs the
+ * swapchain under the compositor lock and paces on it OUTSIDE the lock
+ * (comp_d3d11_target_repaint_pace_hold / _held), reading the pacing statics
+ * below as it goes. A chain switch rebuilds both, so it waits for this to be
+ * zero; no new hold can start while the switching thread holds the lock.
+ */
+static std::atomic<int> g_pace_holds{0};
+
 /*
  * Present watchdog (#1000).
  *
@@ -315,6 +324,12 @@ struct comp_d3d11_target
 	IDCompositionDevice *dcomp_device;
 	IDCompositionTarget *dcomp_target;
 	IDCompositionVisual *dcomp_visual;
+
+	//! The chain is the composed one (DComp + PREMULTIPLIED); false = the
+	//! opaque HWND flip chain. Changes only in @ref comp_d3d11_target_set_composed.
+	bool composed;
+	//! A lazy chain switch failed: never attempt another (one WARN).
+	bool chain_switch_failed;
 
 	//! The device was removed/reset under this chain (see
 	//! @ref comp_d3d11_target_is_device_lost). Latched, never cleared.
@@ -657,6 +672,225 @@ create_rtv(struct comp_d3d11_target *target)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Build the presentation chain on @ref comp_d3d11_target::hwnd: the swapchain
+ * and, on the composed chain, its DComp device/target/visual. Everything it
+ * made is released again on failure (target->swapchain stays NULL). The
+ * frame-latency waitable and the back buffer are separate steps
+ * (@ref target_arm_waitable, @ref create_rtv), so a failure here leaves no
+ * pacing state behind.
+ *
+ * @p allow_child: the E_ACCESSDENIED child-window fallback, for creation
+ * only. A lazy chain switch never takes it: there the HWND is ours, and a
+ * refusal is a failed switch.
+ * @p quiet: no creation logs (a lazy switch logs its own one line).
+ */
+static HRESULT
+target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_child, bool quiet)
+{
+	DXGI_SWAP_CHAIN_DESC1 desc = {};
+	desc.Width = target->width;
+	desc.Height = target->height;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.SampleDesc.Quality = 0;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.BufferCount = 2;
+	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	if (composed) {
+		desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+	} else {
+		// IGNORE so DWM doesn't composite the desktop through the bound HWND (#163).
+		desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+	}
+	desc.Flags = 0;
+	// Live-path late-weave: the waitable now goes on the COMPOSITION swapchain
+	// too — live+shaped is the product default and it must be paceable. On the
+	// composed chain the waitable releases at DWM *pickup* (≈1 interval before
+	// scanout); the scanout-proximate second stage there is the DComp
+	// compositor clock (see weave_mark), since GetFrameStatistics is
+	// unreliable on composition swapchains.
+	if (dxr_late_weave_enabled()) {
+		desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+		// A waitable chain needs one buffer more than the deepest governor
+		// level it must realize. With bc=2 any depth above 1 is a lie: the
+		// waitable hands out a second token, the second Present finds no free
+		// buffer, and the #925 bound below turns Present(DO_NOT_WAIT) into a
+		// Present + Sleep(1) retry loop for a whole period on EVERY frame —
+		// ~85 % of a core on the app's main thread and R one frame late,
+		// until the governor's probe dwell (30 s) returns it to depth 1
+		// (#2402: 3 of 33 single-GPU runs, latched by start-up jitter on the
+		// first slip window). The composition chain carried this fix since
+		// the live-path late-weave landed; the opaque HWND chain did not.
+		desc.BufferCount = 3;
+	}
+
+	HRESULT hr;
+	if (composed) {
+		hr = target->factory->CreateSwapChainForComposition(target->dev, &desc, nullptr, &target->swapchain);
+		if (!quiet) {
+			U_LOG_W(
+			    "Transparent HWND opt-in: DComp + flip-model swapchain "
+			    "(FLIP_DISCARD + PREMULTIPLIED, bc=%u)",
+			    desc.BufferCount);
+		}
+	} else {
+		DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
+		fsDesc.Windowed = TRUE;
+		// #2564: DXGI_SCALING_NONE, not the default STRETCH. During a resize
+		// drag DWM keeps showing the last presented buffer until a frame of
+		// the new size arrives, and STRETCH rescales it to the new window,
+		// which rescales the interlace pattern: the 3D breaks up on every
+		// drag step, at a steady 60 fps and constant weave timing. NONE shows
+		// the stale frame 1:1 from the top-left, still correctly woven.
+		// Found on Leia SR's own D3D12 sample (LeiaSR#854) and A/B'd on the
+		// panel. HWND chains only: CreateSwapChainForComposition requires
+		// STRETCH.
+		desc.Scaling = DXGI_SCALING_NONE;
+		hr = target->factory->CreateSwapChainForHwnd(target->dev, target->hwnd, &desc, &fsDesc, nullptr,
+		                                             &target->swapchain);
+
+		// The window already has a flip-model swapchain (DXGI allows one per
+		// HWND): the app renders into its own window and also bound it, for
+		// example through an injector that calls xrEndFrame from inside the
+		// window's own Present. Present into a WS_CHILD over the window's
+		// client area instead, as the D3D12 target does. The child sits at
+		// the client origin with the client size, so the display processor's
+		// position/phase anchor (the app's window, handed to it separately)
+		// still describes exactly the pixels this chain presents. The app's
+		// window itself is not moved, resized or restyled.
+		if (hr == E_ACCESSDENIED && target->hwnd != nullptr && allow_child) {
+			U_LOG_W(
+			    "d3d11 target: HWND %p already has a swapchain (E_ACCESSDENIED): presenting into a "
+			    "child window on a dedicated thread instead",
+			    (void *)target->hwnd);
+			target->child_ctx = comp_child_window_win_create(target->hwnd, target->width, target->height);
+			if (target->child_ctx != nullptr) {
+				hr = target->factory->CreateSwapChainForHwnd(
+				    target->dev, static_cast<HWND>(comp_child_window_win_hwnd(target->child_ctx)),
+				    &desc, &fsDesc, nullptr, &target->swapchain);
+			}
+		}
+	}
+	if (FAILED(hr) || target->swapchain == nullptr) {
+		if (!quiet) {
+			U_LOG_E("Failed to create swapchain: 0x%08x", hr);
+		}
+		if (target->swapchain != nullptr) {
+			target->swapchain->Release();
+			target->swapchain = nullptr;
+		}
+		comp_child_window_win_destroy(&target->child_ctx);
+		return FAILED(hr) ? hr : E_FAIL;
+	}
+
+	// Disable Alt-Enter fullscreen toggle (HWND-bound only — composition swapchains
+	// have no HWND association).
+	if (!composed) {
+		HWND assoc_hwnd = (target->child_ctx != nullptr)
+		                      ? static_cast<HWND>(comp_child_window_win_hwnd(target->child_ctx))
+		                      : target->hwnd;
+		target->factory->MakeWindowAssociation(assoc_hwnd, DXGI_MWA_NO_ALT_ENTER);
+	}
+
+	// Transparent path: bind the composition swapchain to the HWND through DComp.
+	if (composed) {
+		const char *step = "DCompositionCreateDevice2";
+		hr = DCompositionCreateDevice2(
+		    /*renderingDevice*/ nullptr, __uuidof(IDCompositionDevice),
+		    reinterpret_cast<void **>(&target->dcomp_device));
+		if (SUCCEEDED(hr) && target->dcomp_device == nullptr) {
+			hr = E_FAIL;
+		}
+		if (SUCCEEDED(hr)) {
+			step = "IDCompositionDevice::CreateTargetForHwnd";
+			hr = target->dcomp_device->CreateTargetForHwnd(target->hwnd, /*topmost*/ TRUE,
+			                                               &target->dcomp_target);
+			if (SUCCEEDED(hr) && target->dcomp_target == nullptr) {
+				hr = E_FAIL;
+			}
+		}
+		if (SUCCEEDED(hr)) {
+			step = "IDCompositionDevice::CreateVisual";
+			hr = target->dcomp_device->CreateVisual(&target->dcomp_visual);
+			if (SUCCEEDED(hr) && target->dcomp_visual == nullptr) {
+				hr = E_FAIL;
+			}
+		}
+		if (SUCCEEDED(hr)) {
+			step = "DComp visual setup";
+			hr = target->dcomp_visual->SetContent(target->swapchain);
+			if (SUCCEEDED(hr)) {
+				hr = target->dcomp_target->SetRoot(target->dcomp_visual);
+			}
+			if (SUCCEEDED(hr)) {
+				hr = target->dcomp_device->Commit();
+			}
+		}
+		if (FAILED(hr)) {
+			if (!quiet) {
+				U_LOG_E("%s failed: 0x%08x", step, hr);
+			}
+			if (target->dcomp_visual != nullptr) {
+				target->dcomp_visual->Release();
+				target->dcomp_visual = nullptr;
+			}
+			if (target->dcomp_target != nullptr) {
+				target->dcomp_target->Release();
+				target->dcomp_target = nullptr;
+			}
+			if (target->dcomp_device != nullptr) {
+				target->dcomp_device->Release();
+				target->dcomp_device = nullptr;
+			}
+			target->swapchain->Release();
+			target->swapchain = nullptr;
+			return hr;
+		}
+	}
+
+	target->composed = composed;
+	target->swapchain_flags = desc.Flags;
+	return S_OK;
+}
+
+/*!
+ * The chain's pacing state, armed on a freshly built chain: the late-weave
+ * flags (compositor-clock vs scanout pacing) and, on a waitable chain, the
+ * frame-latency waitable at the governor's base depth.
+ */
+static void
+target_arm_waitable(struct comp_d3d11_target *target, bool quiet)
+{
+	g_target_is_composed = target->composed;
+	g_scanout_stats_strikes = 0;
+	if ((target->swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
+		return;
+	}
+	IDXGISwapChain2 *sc2 = nullptr;
+	if (FAILED(target->swapchain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void **>(&sc2)))) {
+		return;
+	}
+	const int lat = g_lw_gov_d3d11.base_latency();
+	// #2564: a fresh chain owes no tokens and has no presentation mode yet.
+	g_lw_ledger_d3d11.reset();
+	g_lw_stage2_d3d11.reset();
+	g_lw_ledger_d3d11.apply(sc2, lat);
+	g_frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+	// #1571: a fresh semaphore owes nobody anything. These statics
+	// outlive a session (one target per process on this path), so a
+	// carry left over from the previous chain would make this
+	// chain's first frame skip a wait it has not paid for.
+	g_app_holds_token = false;
+	g_repaint_holds_token = false;
+	sc2->Release();
+	if (!quiet) {
+		U_LOG_W("Late-weave: D3D11 in-process swapchain waitable, max latency %d%s (waitable=%p)", lat,
+		        (lat == 1 && g_lw_gov_d3d11.auto_backoff == 1) ? " + saturation auto-backoff" : "",
+		        g_frame_latency_waitable);
+	}
+}
+
 extern "C" xrt_result_t
 comp_d3d11_target_create(struct comp_d3d11_compositor *c,
                          void *hwnd,
@@ -697,189 +931,22 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 	// swapchain on the app's WS_EX_NOREDIRECTIONBITMAP window is eligible for
 	// Hardware Independent Flip (dwm ~1 % instead of ~32 % measured on Intel
 	// iGPUs; DComp visuals stay at full Composed: Flip cost regardless of
-	// their alpha mode).
+	// their alpha mode). The lazy present chain (comp_d3d11_target_set_composed)
+	// moves a composed target to that same opaque chain while its content is
+	// opaque, and back when it is not.
 	const bool present_opaque = debug_get_bool_option_present_opaque();
 	const bool use_transparent = transparent && hwnd != nullptr && !present_opaque;
-	g_target_is_composed = use_transparent;
-	g_scanout_stats_strikes = 0;
 	if (transparent && hwnd != nullptr && present_opaque) {
-		U_LOG_W("DXR_PRESENT_OPAQUE: HWND flip-model opaque present; DP compose-under-bg keeps "
-		        "the transparent look (#833)");
+		U_LOG_W(
+		    "DXR_PRESENT_OPAQUE: HWND flip-model opaque present; DP compose-under-bg keeps "
+		    "the transparent look (#833)");
 	}
 
-	DXGI_SWAP_CHAIN_DESC1 desc = {};
-	desc.Width = width;
-	desc.Height = height;
-	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	desc.SampleDesc.Count = 1;
-	desc.SampleDesc.Quality = 0;
-	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	desc.BufferCount = 2;
-	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-	if (use_transparent) {
-		desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-	} else {
-		// IGNORE so DWM doesn't composite the desktop through the bound HWND (#163).
-		desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-	}
-	desc.Flags = 0;
-	// Live-path late-weave: the waitable now goes on the COMPOSITION swapchain
-	// too — live+shaped is the product default and it must be paceable. On the
-	// composed chain the waitable releases at DWM *pickup* (≈1 interval before
-	// scanout); the scanout-proximate second stage there is the DComp
-	// compositor clock (see weave_mark), since GetFrameStatistics is
-	// unreliable on composition swapchains.
-	if (dxr_late_weave_enabled()) {
-		desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-		// A waitable chain needs one buffer more than the deepest governor
-		// level it must realize. With bc=2 any depth above 1 is a lie: the
-		// waitable hands out a second token, the second Present finds no free
-		// buffer, and the #925 bound below turns Present(DO_NOT_WAIT) into a
-		// Present + Sleep(1) retry loop for a whole period on EVERY frame —
-		// ~85 % of a core on the app's main thread and R one frame late,
-		// until the governor's probe dwell (30 s) returns it to depth 1
-		// (#2402: 3 of 33 single-GPU runs, latched by start-up jitter on the
-		// first slip window). The composition chain carried this fix since
-		// the live-path late-weave landed; the opaque HWND chain did not.
-		desc.BufferCount = 3;
-	}
-	target->swapchain_flags = desc.Flags;
-
-	HRESULT hr;
-	if (use_transparent) {
-		hr = target->factory->CreateSwapChainForComposition(target->dev, &desc, nullptr, &target->swapchain);
-		U_LOG_W("Transparent HWND opt-in: DComp + flip-model swapchain "
-		        "(FLIP_DISCARD + PREMULTIPLIED, bc=%u)",
-		        desc.BufferCount);
-	} else {
-		DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
-		fsDesc.Windowed = TRUE;
-		// #2564: DXGI_SCALING_NONE, not the default STRETCH. During a resize
-		// drag DWM keeps showing the last presented buffer until a frame of
-		// the new size arrives, and STRETCH rescales it to the new window,
-		// which rescales the interlace pattern: the 3D breaks up on every
-		// drag step, at a steady 60 fps and constant weave timing. NONE shows
-		// the stale frame 1:1 from the top-left, still correctly woven.
-		// Found on Leia SR's own D3D12 sample (LeiaSR#854) and A/B'd on the
-		// panel. HWND chains only: CreateSwapChainForComposition requires
-		// STRETCH.
-		desc.Scaling = DXGI_SCALING_NONE;
-		hr = target->factory->CreateSwapChainForHwnd(target->dev, target->hwnd, &desc, &fsDesc, nullptr,
-		                                             &target->swapchain);
-
-		// The window already has a flip-model swapchain (DXGI allows one per
-		// HWND): the app renders into its own window and also bound it, for
-		// example through an injector that calls xrEndFrame from inside the
-		// window's own Present. Present into a WS_CHILD over the window's
-		// client area instead, as the D3D12 target does. The child sits at
-		// the client origin with the client size, so the display processor's
-		// position/phase anchor (the app's window, handed to it separately)
-		// still describes exactly the pixels this chain presents. The app's
-		// window itself is not moved, resized or restyled.
-		if (hr == E_ACCESSDENIED && target->hwnd != nullptr) {
-			U_LOG_W(
-			    "d3d11 target: HWND %p already has a swapchain (E_ACCESSDENIED): presenting into a "
-			    "child window on a dedicated thread instead",
-			    (void *)target->hwnd);
-			target->child_ctx = comp_child_window_win_create(target->hwnd, width, height);
-			if (target->child_ctx != nullptr) {
-				hr = target->factory->CreateSwapChainForHwnd(
-				    target->dev, static_cast<HWND>(comp_child_window_win_hwnd(target->child_ctx)),
-				    &desc, &fsDesc, nullptr, &target->swapchain);
-			}
-		}
-	}
-	if (FAILED(hr)) {
-		U_LOG_E("Failed to create swapchain: 0x%08x", hr);
-		comp_child_window_win_destroy(&target->child_ctx);
+	if (FAILED(target_build_chain(target, use_transparent, /*allow_child=*/true, /*quiet=*/false))) {
 		delete target;
 		return XRT_ERROR_D3D;
 	}
-
-	if ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
-		IDXGISwapChain2 *sc2 = nullptr;
-		if (SUCCEEDED(target->swapchain->QueryInterface(__uuidof(IDXGISwapChain2),
-		                                                reinterpret_cast<void **>(&sc2)))) {
-			const int lat = g_lw_gov_d3d11.base_latency();
-			// #2564: a fresh chain owes no tokens and has no presentation mode yet.
-			g_lw_ledger_d3d11.reset();
-			g_lw_stage2_d3d11.reset();
-			g_lw_ledger_d3d11.apply(sc2, lat);
-			g_frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
-			// #1571: a fresh semaphore owes nobody anything. These statics
-			// outlive a session (one target per process on this path), so a
-			// carry left over from the previous chain would make this
-			// chain's first frame skip a wait it has not paid for.
-			g_app_holds_token = false;
-			g_repaint_holds_token = false;
-			sc2->Release();
-			U_LOG_W("Late-weave: D3D11 in-process swapchain waitable, max latency %d%s (waitable=%p)",
-			        lat,
-			        (lat == 1 && g_lw_gov_d3d11.auto_backoff == 1) ? " + saturation auto-backoff"
-			                                                       : "",
-			        g_frame_latency_waitable);
-		}
-	}
-
-	// Disable Alt-Enter fullscreen toggle (HWND-bound only — composition swapchains
-	// have no HWND association).
-	if (!use_transparent) {
-		HWND assoc_hwnd = (target->child_ctx != nullptr)
-		                      ? static_cast<HWND>(comp_child_window_win_hwnd(target->child_ctx))
-		                      : target->hwnd;
-		target->factory->MakeWindowAssociation(assoc_hwnd, DXGI_MWA_NO_ALT_ENTER);
-	}
-
-	// Transparent path: bind the composition swapchain to the HWND through DComp.
-	if (use_transparent) {
-		hr = DCompositionCreateDevice2(
-		    /*renderingDevice*/ nullptr,
-		    __uuidof(IDCompositionDevice),
-		    reinterpret_cast<void **>(&target->dcomp_device));
-		if (FAILED(hr) || target->dcomp_device == nullptr) {
-			U_LOG_E("DCompositionCreateDevice2 failed: 0x%08x", hr);
-			target->swapchain->Release();
-			delete target;
-			return XRT_ERROR_D3D;
-		}
-
-		hr = target->dcomp_device->CreateTargetForHwnd(
-		    target->hwnd, /*topmost*/ TRUE, &target->dcomp_target);
-		if (FAILED(hr) || target->dcomp_target == nullptr) {
-			U_LOG_E("IDCompositionDevice::CreateTargetForHwnd failed: 0x%08x", hr);
-			target->dcomp_device->Release();
-			target->swapchain->Release();
-			delete target;
-			return XRT_ERROR_D3D;
-		}
-
-		hr = target->dcomp_device->CreateVisual(&target->dcomp_visual);
-		if (FAILED(hr) || target->dcomp_visual == nullptr) {
-			U_LOG_E("IDCompositionDevice::CreateVisual failed: 0x%08x", hr);
-			target->dcomp_target->Release();
-			target->dcomp_device->Release();
-			target->swapchain->Release();
-			delete target;
-			return XRT_ERROR_D3D;
-		}
-
-		hr = target->dcomp_visual->SetContent(target->swapchain);
-		if (SUCCEEDED(hr)) {
-			hr = target->dcomp_target->SetRoot(target->dcomp_visual);
-		}
-		if (SUCCEEDED(hr)) {
-			hr = target->dcomp_device->Commit();
-		}
-		if (FAILED(hr)) {
-			U_LOG_E("DComp visual setup failed: 0x%08x", hr);
-			target->dcomp_visual->Release();
-			target->dcomp_target->Release();
-			target->dcomp_device->Release();
-			target->swapchain->Release();
-			delete target;
-			return XRT_ERROR_D3D;
-		}
-	}
+	target_arm_waitable(target, /*quiet=*/false);
 
 	// Create initial RTV
 	xrt_result_t xret = create_rtv(target);
@@ -1094,6 +1161,7 @@ comp_d3d11_target_repaint_pace_hold(struct comp_d3d11_target *target)
 		return nullptr;
 	}
 	target->swapchain->AddRef();
+	g_pace_holds.fetch_add(1, std::memory_order_acq_rel);
 	return target->swapchain;
 }
 
@@ -1106,6 +1174,7 @@ comp_d3d11_target_repaint_pace_held(void *hold)
 	auto *sc = static_cast<IDXGISwapChain1 *>(hold);
 	d3d11_target_repaint_pace_on(sc);
 	sc->Release();
+	g_pace_holds.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 static void
@@ -1720,4 +1789,166 @@ comp_d3d11_target_resize(struct comp_d3d11_target *target,
 
 	// Recreate RTV
 	return create_rtv(target);
+}
+
+/*
+ *
+ * Lazy present chain.
+ *
+ */
+
+/*!
+ * Release the chain (not the target): back buffer + RTV, the DComp
+ * visual/target/device, the swapchain, and its frame-latency waitable with
+ * every piece of pacing state keyed to that waitable. Then flush, so the
+ * deferred destruction of a flip-model chain does not keep the HWND bound
+ * when the next chain is created on it. Never on a wedged target.
+ */
+static void
+target_release_chain(struct comp_d3d11_target *target)
+{
+	target->ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	if (target->rtv != nullptr) {
+		target->rtv->Release();
+		target->rtv = nullptr;
+	}
+	if (target->back_buffer != nullptr) {
+		target->back_buffer->Release();
+		target->back_buffer = nullptr;
+	}
+	// DComp before the swapchain, as in destroy: the visual holds the chain.
+	if (target->dcomp_visual != nullptr) {
+		target->dcomp_visual->Release();
+		target->dcomp_visual = nullptr;
+	}
+	if (target->dcomp_target != nullptr) {
+		target->dcomp_target->Release();
+		target->dcomp_target = nullptr;
+	}
+	if (target->dcomp_device != nullptr) {
+		target->dcomp_device->Release();
+		target->dcomp_device = nullptr;
+	}
+	if (target->swapchain != nullptr) {
+		target->swapchain->Release();
+		target->swapchain = nullptr;
+	}
+
+	// The waitable dies with its chain; nothing is owed against it any more
+	// (#1339 / #1571 / #2564, the same resets destroy does).
+	if (g_frame_latency_waitable != nullptr) {
+		CloseHandle(g_frame_latency_waitable);
+		g_frame_latency_waitable = nullptr;
+	}
+	g_last_present_count = 0;
+	g_app_holds_token = false;
+	g_repaint_holds_token = false;
+	g_repaint_present_pending = false;
+	g_repaint_presents_since_app.store(0, std::memory_order_relaxed);
+	g_lw_ledger_d3d11.reset();
+	g_lw_stage2_d3d11.reset();
+	// #1456: the join-coverage verdict belongs to the chain; and the
+	// weave->scanout ring holds the old chain's present counts.
+	g_weave_latency_d3d11.po_gate_reset();
+	g_weave_latency_d3d11.ring_count = 0;
+	g_weave_latency_d3d11.ring_head = 0;
+
+	target->ctx->Flush();
+}
+
+/*!
+ * Build, arm and bind a chain of the given kind on the released target. One
+ * retry when the window still refuses (E_ACCESSDENIED: a flip-model chain
+ * whose deferred destruction is still pending): clear the context state and
+ * flush, as DXGI asks before re-creating a chain on the same HWND. On failure
+ * nothing of the new chain is left.
+ */
+static HRESULT
+target_rebuild_chain(struct comp_d3d11_target *target, bool composed)
+{
+	HRESULT hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true);
+	if (hr == E_ACCESSDENIED) {
+		target->ctx->ClearState();
+		target->ctx->Flush();
+		hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true);
+	}
+	if (FAILED(hr)) {
+		return hr;
+	}
+	target_arm_waitable(target, /*quiet=*/true);
+	if (create_rtv(target) != XRT_SUCCESS) {
+		target_release_chain(target);
+		return E_FAIL;
+	}
+	return S_OK;
+}
+
+extern "C" bool
+comp_d3d11_target_is_composed(struct comp_d3d11_target *target)
+{
+	return target != nullptr && target->composed;
+}
+
+extern "C" enum comp_d3d11_target_chain_result
+comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
+{
+	if (target == nullptr || target->device_lost || target->present_wedged || target->chain_switch_failed) {
+		return COMP_D3D11_TARGET_CHAIN_FAILED;
+	}
+	if (target->composed == composed) {
+		return COMP_D3D11_TARGET_CHAIN_SWITCHED;
+	}
+	if (target->hwnd == nullptr || target->child_ctx != nullptr) {
+		// The child-window fallback presents into a window that is not the
+		// one a DComp target would bind; not a case this switch handles.
+		target->chain_switch_failed = true;
+		U_LOG_W("d3d11 target: lazy present chain - no switch on a %s; the chain stays %s for the session",
+		        target->hwnd == nullptr ? "window-less target" : "child-window (E_ACCESSDENIED) target",
+		        target->composed ? "composed" : "opaque");
+		return COMP_D3D11_TARGET_CHAIN_FAILED;
+	}
+
+	// A repaint pacing on the old chain outside the lock: let it finish
+	// (it is bounded to about three periods), or try again next frame.
+	const uint64_t wait_start_ns = os_monotonic_get_ns();
+	while (g_pace_holds.load(std::memory_order_acquire) > 0) {
+		if (os_monotonic_get_ns() - wait_start_ns > 50ULL * U_TIME_1MS_IN_NS) {
+			return COMP_D3D11_TARGET_CHAIN_BUSY;
+		}
+		os_nanosleep(U_TIME_1MS_IN_NS);
+	}
+
+	const bool from = target->composed;
+	target_release_chain(target);
+	const HRESULT hr = target_rebuild_chain(target, composed);
+	if (SUCCEEDED(hr)) {
+		// The new chain starts at the governor's base depth (its waitable
+		// was just set to it), with no saturation history: the old chain's
+		// cadence says nothing about this one.
+		g_lw_gov_d3d11.effective = g_lw_gov_d3d11.base_latency();
+		g_lw_gov_d3d11.on_wait_timeout();
+		return COMP_D3D11_TARGET_CHAIN_SWITCHED;
+	}
+
+	target->chain_switch_failed = true;
+	const HRESULT hr_back = target_rebuild_chain(target, from);
+	if (FAILED(hr_back)) {
+		// Nothing to present on. Latch lost: acquire/present fail fast and
+		// the session is reported lost, never a call on a NULL chain.
+		target->device_lost = true;
+		target->lost_last_log_ns = os_monotonic_get_ns();
+		target->lost_frames_skipped = 0;
+		U_LOG_E(
+		    "d3d11 target: lazy present chain - building the %s chain failed (hr=0x%08x) and restoring "
+		    "the %s chain failed too (hr=0x%08x); the target is treated as LOST and the session ends",
+		    composed ? "composed" : "opaque", (unsigned)hr, from ? "composed" : "opaque", (unsigned)hr_back);
+		return COMP_D3D11_TARGET_CHAIN_FAILED;
+	}
+	g_lw_gov_d3d11.effective = g_lw_gov_d3d11.base_latency();
+	g_lw_gov_d3d11.on_wait_timeout();
+	U_LOG_W(
+	    "d3d11 target: lazy present chain - building the %s chain failed (hr=0x%08x); the %s chain is "
+	    "restored and kept for the rest of the session",
+	    composed ? "composed" : "opaque", (unsigned)hr, from ? "composed" : "opaque");
+	return COMP_D3D11_TARGET_CHAIN_FAILED;
 }

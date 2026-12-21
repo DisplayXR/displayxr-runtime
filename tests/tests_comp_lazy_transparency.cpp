@@ -168,3 +168,146 @@ TEST_CASE("lazy_transparency: rapid toggling costs one transition per state chan
 	CHECK(to_active == 1);
 	CHECK(to_idle == 0);
 }
+
+/*
+ * The present chain (the lazy present chain policy). Starts composed; opaque
+ * content moves it to the opaque chain only after a full dwell; content with
+ * alpha moves it back on the first frame; a failed switch latches.
+ */
+
+namespace {
+
+//! Feed @p n frames, applying every requested switch as @p result; returns the
+//! number of switches asked for.
+int
+feed(struct comp_lazy_present_chain &s, bool opaque, int n, enum comp_lazy_present_chain_result result)
+{
+	int asked = 0;
+	for (int i = 0; i < n; i++) {
+		const enum comp_lazy_present_chain_action a = comp_lazy_present_chain_update(&s, opaque);
+		if (a != COMP_LAZY_PRESENT_CHAIN_STAY) {
+			asked++;
+			comp_lazy_present_chain_done(&s, a, result);
+		}
+	}
+	return asked;
+}
+
+} // namespace
+
+TEST_CASE("lazy_present_chain: disengaged policy never switches")
+{
+	struct comp_lazy_present_chain s = {};
+	CHECK(feed(s, true, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, false, 10, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+}
+
+TEST_CASE("lazy_present_chain: starts composed; opaque only after exactly the dwell")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 0);
+	CHECK(s.dwell == COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES);
+	CHECK(s.composed);
+
+	for (uint32_t i = 0; i + 1 < s.dwell; i++) {
+		REQUIRE(comp_lazy_present_chain_update(&s, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	}
+	const enum comp_lazy_present_chain_action a = comp_lazy_present_chain_update(&s, true);
+	CHECK(a == COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE);
+	CHECK(s.composed); // nothing changes until the caller reports
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+	CHECK_FALSE(s.composed);
+	CHECK(feed(s, true, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+}
+
+TEST_CASE("lazy_present_chain: see-through from the first frame never leaves the composed chain")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, false, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: one transparent frame restarts the dwell")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 119, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, true, 119, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(s.composed);
+	CHECK(feed(s, true, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK_FALSE(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: back to composed on the first transparent frame")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK_FALSE(s.composed);
+	const enum comp_lazy_present_chain_action a = comp_lazy_present_chain_update(&s, false);
+	CHECK(a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	comp_lazy_present_chain_done(&s, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+	CHECK(s.composed);
+	// And the next opaque stretch needs a whole dwell again.
+	CHECK(feed(s, true, 119, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, true, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+}
+
+TEST_CASE("lazy_present_chain: a deferred switch is asked for again on the next frame")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_DEFERRED) == 1);
+	CHECK(s.composed);
+	CHECK(feed(s, true, 3, COMP_LAZY_PRESENT_CHAIN_DEFERRED) == 3);
+	CHECK(s.composed);
+	// Content turning transparent while deferred cancels the request.
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_DEFERRED) == 0);
+	CHECK(feed(s, true, 119, COMP_LAZY_PRESENT_CHAIN_DEFERRED) == 0);
+	CHECK(feed(s, true, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK_FALSE(s.composed);
+
+	// Deferred on the way back: still composed-wanted every frame.
+	CHECK(feed(s, false, 2, COMP_LAZY_PRESENT_CHAIN_DEFERRED) == 2);
+	CHECK_FALSE(s.composed);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: a failed switch to opaque latches on the composed chain")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
+	CHECK(s.failed);
+	CHECK(s.composed);
+	CHECK(feed(s, true, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, false, 10, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(s.composed);
+}
+
+TEST_CASE("lazy_present_chain: a failed switch back latches on the opaque chain")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	CHECK(feed(s, true, 120, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 1);
+	CHECK(feed(s, false, 1, COMP_LAZY_PRESENT_CHAIN_FAILED) == 1);
+	CHECK(s.failed);
+	CHECK_FALSE(s.composed);
+	CHECK(feed(s, false, 100, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+	CHECK(feed(s, true, 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) == 0);
+}
+
+TEST_CASE("lazy_present_chain: toggling every 10 frames switches once per real change at most")
+{
+	struct comp_lazy_present_chain s = {};
+	comp_lazy_present_chain_engage(&s, 120);
+	int switches = 0;
+	for (int f = 0; f < 600; f++) {
+		switches += feed(s, ((f / 10) % 2) == 0, 1, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+	}
+	CHECK(switches == 0);
+	CHECK(s.composed);
+}

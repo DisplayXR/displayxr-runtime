@@ -398,6 +398,49 @@ comp_d3d11_target_is_present_wedged(struct comp_d3d11_target *target);
 bool
 comp_d3d11_target_repaint_forbidden(struct comp_d3d11_target *target);
 
+/*!
+ * Lazy present chain: is the target presenting on the composed chain (DComp +
+ * PREMULTIPLIED)? False for the opaque HWND flip chain. NULL-safe (false).
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_target_is_composed(struct comp_d3d11_target *target);
+
+//! Outcome of @ref comp_d3d11_target_set_composed.
+enum comp_d3d11_target_chain_result
+{
+	//! The target presents on the requested chain (also: it already did).
+	COMP_D3D11_TARGET_CHAIN_SWITCHED = 0,
+	//! A repaint is pacing on the current chain outside the lock; nothing
+	//! was touched. Ask again on the next app frame.
+	COMP_D3D11_TARGET_CHAIN_BUSY,
+	//! Not switched, and never will be for this target: the previous chain
+	//! is kept (restored), or, if even that failed, the target is LOST.
+	COMP_D3D11_TARGET_CHAIN_FAILED,
+};
+
+/*!
+ * Lazy present chain: rebuild the target's chain in place as the composed one
+ * (@p composed) or the opaque HWND flip chain, on the same HWND and device,
+ * keeping its size, its #2603 present worker and its watchdog. Everything
+ * keyed to the old chain goes with it (back buffer, RTV, DComp objects,
+ * frame-latency waitable, token ledger, weave-latency ring); the late-weave
+ * governor restarts at its base depth.
+ *
+ * Same exclusion as @ref comp_d3d11_target_resize: the caller holds the
+ * compositor lock every Present on this target runs under, on an app frame,
+ * before the frame's acquire and weave mark. Waits up to 50 ms for a repaint
+ * pacing on the old chain outside that lock, else returns BUSY.
+ *
+ * A failed build restores the previous chain and latches: no further switch
+ * is attempted. Logs only on failure (once); the caller logs a switch.
+ *
+ * @ingroup comp_d3d11
+ */
+enum comp_d3d11_target_chain_result
+comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed);
+
 #ifdef __cplusplus
 }
 #endif
