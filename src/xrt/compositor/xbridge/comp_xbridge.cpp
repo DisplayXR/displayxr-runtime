@@ -492,6 +492,9 @@ struct comp_xbridge
 		bool dmg_engaged_warned;
 		//! Window counters, drained by comp_xbridge_take_plane_damage_stats.
 		uint64_t dmg_probes, dmg_identical, dmg_timeouts, dmg_waits, dmg_wait_ns_sum, dmg_wait_ns_max;
+		//! Probe back-off after repeated timeouts (xb_probe_backoff_*). While
+		//! suspended the plane takes the kill-switch path exactly.
+		struct xb_probe_backoff dmg_backoff;
 	} plane[COMP_XBRIDGE_PLANE_COUNT];
 
 	/*!
@@ -1955,7 +1958,9 @@ xb_plane_apply_change(struct comp_xbridge *xb,
 		 * The slots that hold the previous generation hold this one. Relabel
 		 * them, and the recipe each was stamped with, so the change-skip and the
 		 * F3 tests see the caller's new seq. slot_prev_seq is written first (in
-		 * the policy) so a reader with the old recipe is still served.
+		 * the policy, behind a release fence; readers load in the mirror order
+		 * through xb_plane_slot_holds_at) so a reader with the old recipe is
+		 * still served.
 		 */
 		const uint64_t prev = pl.chg_prev_seq;
 		const uint32_t mask =
@@ -2005,8 +2010,14 @@ xb_plane_apply_change(struct comp_xbridge *xb,
 	}
 	// No pixel answer this frame: (re)fill the whole reference from this
 	// generation so the next change can be probed. Invalid until recorded.
+	// Only from a source that holds this generation: a change staged, then left
+	// pending by a submit that returned early, then un-staged (seq 0) by the
+	// next frame, resolves here with the source holding whatever the app wrote
+	// since, not stage_seq. And not while the plane's probing is suspended
+	// (the kill-switch path, no refill).
 	pl.dmg_ref_valid = false;
-	if (!xb->dmg_on || !pl.live || !pl.src_bound || lim_w == 0 || lim_h == 0 || !xb_damage_ensure_plane(xb, p)) {
+	if (!xb->dmg_on || !pl.live || !pl.src_bound || !pl.staged || xb_probe_backoff_suspended(&pl.dmg_backoff) ||
+	    lim_w == 0 || lim_h == 0 || !xb_damage_ensure_plane(xb, p)) {
 		return;
 	}
 	const struct xb_plane_box full = {0, 0, lim_w, lim_h};
@@ -2034,8 +2045,16 @@ xb_damage_probe(struct comp_xbridge *xb,
 {
 	const int a = (int)(xb->dmg_n % XB_DMG_ALLOC_RING);
 	// Only reachable behind a timed-out probe: never wait for an allocator.
-	if (xb->dmg_alloc_val[a] != 0 && xb->dmg_fence->GetCompletedValue() < xb->dmg_alloc_val[a]) {
-		return;
+	if (xb->dmg_alloc_val[a] != 0) {
+		const uint64_t completed = xb->dmg_fence->GetCompletedValue();
+		if (completed == UINT64_MAX) {
+			// A removed device reports every fence complete: nothing it says is true.
+			xb_damage_disable(xb, "probe fence (device removed)", xb->prod_dev->GetDeviceRemovedReason());
+			return;
+		}
+		if (completed < xb->dmg_alloc_val[a]) {
+			return;
+		}
 	}
 	HRESULT hr = xb->dmg_alloc[a]->Reset();
 	if (SUCCEEDED(hr)) {
@@ -2129,7 +2148,8 @@ xb_damage_probe(struct comp_xbridge *xb,
 
 	const uint64_t t0 = os_monotonic_get_ns();
 	const uint64_t deadline = t0 + (uint64_t)XB_DAMAGE_WAIT_MS * 1000ull * 1000ull;
-	bool done = xb->dmg_fence->GetCompletedValue() >= val;
+	uint64_t completed = xb->dmg_fence->GetCompletedValue();
+	bool done = completed >= val;
 	if (!done) {
 		hr = xb->dmg_fence->SetEventOnCompletion(val, xb->dmg_event);
 		if (FAILED(hr)) {
@@ -2145,11 +2165,18 @@ xb_damage_probe(struct comp_xbridge *xb,
 			}
 			const DWORD ms = (DWORD)((deadline - now + 999999ull) / 1000000ull);
 			WaitForSingleObject(xb->dmg_event, ms);
-			done = xb->dmg_fence->GetCompletedValue() >= val;
+			completed = xb->dmg_fence->GetCompletedValue();
+			done = completed >= val;
 			if (done) {
 				break;
 			}
 		}
+	}
+	if (completed == UINT64_MAX) {
+		// Device removed: the fence reads complete but no compare ran. No
+		// answer for any plane, and no probe for the rest of the session.
+		xb_damage_disable(xb, "probe fence (device removed)", xb->prod_dev->GetDeviceRemovedReason());
+		return;
 	}
 	const uint64_t waited = os_monotonic_get_ns() - t0;
 	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
@@ -2162,8 +2189,18 @@ xb_damage_probe(struct comp_xbridge *xb,
 		if (waited > pl.dmg_wait_ns_max) {
 			pl.dmg_wait_ns_max = waited;
 		}
-		if (!done) {
-			pl.dmg_timeouts++;
+		if (done) {
+			continue; // answered: reported to the back-off once its flags are read, below
+		}
+		pl.dmg_timeouts++;
+		if (xb_probe_backoff_result(&pl.dmg_backoff, /*timed_out=*/true) == XB_PROBE_BACKOFF_SUSPENDED) {
+			// Rate-limited by the back-off itself (2 s, doubling to ~32 s).
+			U_LOG_W(
+			    "%s: %s plane damage probe SUSPENDED for %u frames — %u probes in a row timed out at %d ms "
+			    "(the app's GPU runs that far behind); the plane is transported by the caller's box, "
+			    "without the probe's reference refill, until then",
+			    XB_TAG(xb), xb_plane_name(p), pl.dmg_backoff.suspend_left, XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS,
+			    XB_DAMAGE_WAIT_MS);
 		}
 	}
 	if (!done) {
@@ -2189,6 +2226,11 @@ xb_damage_probe(struct comp_xbridge *xb,
 		pl.dmg_readback->Unmap(0, &wr);
 		ok[p] = true;
 		pl.dmg_probes++;
+		if (xb_probe_backoff_result(&pl.dmg_backoff, false) == XB_PROBE_BACKOFF_RESUMED) {
+			U_LOG_W(
+			    "%s: %s plane damage probe RESUMED — a probe answered within %d ms again (waited %llu us)",
+			    XB_TAG(xb), xb_plane_name(p), XB_DAMAGE_WAIT_MS, (unsigned long long)(waited / 1000u));
+		}
 		if (xb_plane_box_empty(&damage[p])) {
 			pl.dmg_identical++;
 		}
@@ -2222,14 +2264,17 @@ xb_damage_resolve(struct comp_xbridge *xb, uint64_t seq)
 	bool any_want = false;
 	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
 		auto &pl = xb->plane[p];
+		// One frame of any probe suspension passes, pending change or not.
+		xb_probe_backoff_tick(&pl.dmg_backoff);
 		if (!pl.chg_pending) {
 			continue;
 		}
 		any_pending = true;
 		xb_plane_limits(pl.src_w, pl.src_h, pl.alloc_w, pl.alloc_h, &lw[p], &lh[p]);
 		want[p] =
-		    pl.live && pl.src_bound && pl.src12 != nullptr && !pl.dmg_failed && pl.dmg_ref != nullptr &&
-		    pl.dmg_flags != nullptr && pl.dmg_readback != nullptr &&
+		    pl.live && pl.src_bound && pl.src12 != nullptr && !pl.dmg_failed &&
+		    !xb_probe_backoff_suspended(&pl.dmg_backoff) && pl.dmg_ref != nullptr && pl.dmg_flags != nullptr &&
+		    pl.dmg_readback != nullptr &&
 		    xb_plane_probe_eligible(xb->dmg_on, xb->luid_same, pl.staged, pl.dmg_ref_valid, pl.dmg_ref_seq,
 		                            pl.chg_prev_seq, pl.stage_seq, pl.dmg_ref_w, pl.dmg_ref_h, lw[p], lh[p]) &&
 		    xb_damage_tiles(lw[p]) * xb_damage_tiles(lh[p]) <= pl.dmg_tiles_cap &&
@@ -2298,7 +2343,9 @@ comp_xbridge_stage_plane(
 	if (changed && pl.chg_pending) {
 		xb_plane_apply_change(xb, plane, XB_CHANGE_FALLBACK, nullptr, /*recording=*/false);
 	}
-	if (changed && xb->dmg_on && !pl.dmg_failed) {
+	// A plane whose probing is suspended (repeated timeouts) takes the
+	// kill-switch path below, exactly as with DXR_XB_PLANE_DAMAGE=0.
+	if (changed && xb->dmg_on && !pl.dmg_failed && !xb_probe_backoff_suspended(&pl.dmg_backoff)) {
 		/*
 		 * DXR_XB_PLANE_DAMAGE: do not fold the caller's box into the slots yet.
 		 * The next submit compares the new pixels with the last accepted ones
@@ -2407,7 +2454,7 @@ comp_xbridge_get_plane_srv(struct comp_xbridge *xb, int32_t slot, uint32_t plane
 	 * back to the previous publish, or skips); compositing anyway puts one
 	 * frame's 2D over another frame's 3D.
 	 */
-	if (!xb_plane_slot_holds(pl.slot_seq[slot], pl.slot_prev_seq[slot], want_seq)) {
+	if (!xb_plane_slot_holds_at(pl.slot_seq, pl.slot_prev_seq, slot, want_seq)) {
 		return nullptr;
 	}
 	return pl.eg_srv[slot];
@@ -2427,7 +2474,7 @@ comp_xbridge_get_plane_resource(struct comp_xbridge *xb, int32_t slot, uint32_t 
 	// The same #918 review F3 stale-plane test the SRV twin runs, and for the
 	// same reason — a later submit rewriting the plane under this weave would
 	// otherwise put one frame's 2D over another frame's 3D.
-	if (!xb_plane_slot_holds(pl.slot_seq[slot], pl.slot_prev_seq[slot], want_seq)) {
+	if (!xb_plane_slot_holds_at(pl.slot_seq, pl.slot_prev_seq, slot, want_seq)) {
 		return nullptr;
 	}
 	return pl.eg_12[slot];
@@ -2573,8 +2620,10 @@ xb_record_plane(struct comp_xbridge *xb, uint32_t p, uint64_t seq, int xa, int e
 			D3D12_TEXTURE_COPY_LOCATION dst = sub_loc(pl.eg_12[eg]);
 			D3D12_TEXTURE_COPY_LOCATION from = sub_loc(pl.eg_12[src]);
 			xb->cons_list->CopyTextureRegion(&dst, (UINT)b.x, (UINT)b.y, 0, &from, &box);
-			pl.slot_seq[eg] = pl.slot_seq[src];
+			// Alias before label, as xb_plane_relabel_slots orders them.
 			pl.slot_prev_seq[eg] = pl.slot_prev_seq[src];
+			XB_PLANE_RELEASE_FENCE();
+			pl.slot_seq[eg] = pl.slot_seq[src];
 			pl.slot_copy_n[eg] = pl.slot_copy_n[src];
 			pl.pend_x[eg] = pl.pend_x[src];
 			pl.pend_y[eg] = pl.pend_y[src];
@@ -2633,9 +2682,12 @@ xb_record_plane(struct comp_xbridge *xb, uint32_t p, uint64_t seq, int xa, int e
 		xb->cons_list->CopyTextureRegion(&dst, (UINT)b.x, (UINT)b.y, 0, &src, &box);
 	}
 
-	pl.slot_seq[eg] = pl.stage_seq;
 	// New pixels: whatever this slot was relabelled from no longer describes it.
+	// Alias cleared before the new label, as xb_plane_relabel_slots orders them,
+	// so a reader that sees the new label never pairs it with the old alias.
 	pl.slot_prev_seq[eg] = 0;
+	XB_PLANE_RELEASE_FENCE();
+	pl.slot_seq[eg] = pl.stage_seq;
 	pl.slot_copy_n[eg] = ++pl.copy_n;
 	pl.pend_w[eg] = 0;
 	pl.pend_h[eg] = 0;

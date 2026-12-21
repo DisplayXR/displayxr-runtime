@@ -200,7 +200,10 @@ cross-adapter bridge a changed seq is now checked against the pixels before anyt
 with a reference copy of the last accepted pixels in 32 px tiles. Identical pixels are relabelled
 to the new seq and cost no transport; different pixels make every slot owe the bounding box of
 the differing tiles only. The CPU waits for that pass, bounded at 8 ms; with no answer the change
-falls back to the old rule above. The rules are in `comp_xbridge_plane_policy.h`, and the
+falls back to the old rule above. Four timeouts in a row suspend that plane's probe for 120
+frames (doubling per suspension up to 1920), during which it is exactly the `=0` path, with no
+reference refill; a removed device turns the probe off for the session. The rules are in
+`comp_xbridge_plane_policy.h`, and the
 `[RENDER] plane=` line carries `probes`, `identical`, `probe_timeouts` and the wait.
 
 A bandwidth **gate** sums every leg over a rolling second and, above 2.0 GB/s, latches the

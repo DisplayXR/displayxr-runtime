@@ -29,6 +29,32 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/*
+ * Store/load ordering for the slot labels (`slot_seq` / `slot_prev_seq`), which
+ * the submit thread writes while the weave thread reads them. They are plain
+ * uint64_t, like the recipe stamps next to them, published under the fence
+ * discipline the bridge already uses for those: a release fence between the
+ * writer's stores, an acquire fence between the reader's loads. Each field is
+ * a naturally aligned 64-bit word, so a load sees either the old or the new
+ * value, never a torn one (x64 and ARM64); the fences add the ORDER, which is
+ * the part a plain store lacks: without them the compiler may sink the alias
+ * store below the label store, or hoist the reader's alias load above its
+ * label load, and a reader could then see the new label without its alias.
+ */
+#ifdef __cplusplus
+#include <atomic>
+#define XB_PLANE_RELEASE_FENCE() std::atomic_thread_fence(std::memory_order_release)
+#define XB_PLANE_ACQUIRE_FENCE() std::atomic_thread_fence(std::memory_order_acquire)
+#elif defined(_MSC_VER)
+#include <intrin.h>
+// x86/x64 (TSO): the hardware keeps store and load order; stop the compiler.
+#define XB_PLANE_RELEASE_FENCE() _ReadWriteBarrier()
+#define XB_PLANE_ACQUIRE_FENCE() _ReadWriteBarrier()
+#else
+#define XB_PLANE_RELEASE_FENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define XB_PLANE_ACQUIRE_FENCE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -505,7 +531,10 @@ xb_plane_resolve_change(enum xb_plane_change_outcome o,
  *
  * @p slot_prev_seq receives the label each relabelled slot had, so a reader
  * that took the slot's recipe just before the relabel still finds the pixels it
- * asked for (@ref xb_plane_slot_holds).
+ * asked for (@ref xb_plane_slot_holds). The alias is stored FIRST, then a
+ * release fence, then the new label, so a reader that loads the label and then
+ * (after an acquire fence) the alias, as @ref xb_plane_slot_holds_at does, can
+ * never see the new label without its alias.
  *
  * @return a bit per relabelled slot.
  */
@@ -519,6 +548,7 @@ xb_plane_relabel_slots(uint64_t *slot_seq, uint64_t *slot_prev_seq, int ring, ui
 	for (int i = 0; i < ring; i++) {
 		if (slot_seq[i] == prev_seq) {
 			slot_prev_seq[i] = prev_seq;
+			XB_PLANE_RELEASE_FENCE();
 			slot_seq[i] = new_seq;
 			mask |= 1u << (uint32_t)i;
 		}
@@ -540,6 +570,119 @@ xb_plane_slot_holds(uint64_t slot_seq, uint64_t slot_prev_seq, uint64_t want_seq
 		return false;
 	}
 	return want_seq == 0 || want_seq == slot_seq || (slot_prev_seq != 0 && want_seq == slot_prev_seq);
+}
+
+/*!
+ * @ref xb_plane_slot_holds for slot @p slot, read the way another thread must
+ * read the labels: the label first, an acquire fence, then the alias (the
+ * mirror of @ref xb_plane_relabel_slots' store order).
+ */
+static inline bool
+xb_plane_slot_holds_at(const uint64_t *slot_seq, const uint64_t *slot_prev_seq, int slot, uint64_t want_seq)
+{
+	const uint64_t label = slot_seq[slot];
+	XB_PLANE_ACQUIRE_FENCE();
+	const uint64_t alias = slot_prev_seq[slot];
+	return xb_plane_slot_holds(label, alias, want_seq);
+}
+
+/*
+ *
+ * Damage-probe back-off: a plane whose probes keep timing out (the app's GPU
+ * runs more than the CPU wait behind) stops probing for a while.
+ *
+ */
+
+//! Consecutive probe timeouts on one plane that suspend its probing.
+#define XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS 4u
+//! Frames (submits) the first suspension lasts: 2 s at 60 Hz.
+#define XB_DAMAGE_SUSPEND_FRAMES 120u
+//! Each further suspension doubles, up to this (about 32 s at 60 Hz).
+#define XB_DAMAGE_SUSPEND_FRAMES_MAX 1920u
+//! Consecutive answered probes after which the suspension length starts over.
+#define XB_DAMAGE_SUSPEND_RESET_PROBES 600u
+
+/*!
+ * Per-plane back-off state. Zero-initialised = probing, no history.
+ *
+ * Every timed-out probe costs the CPU wait AND a full-extent reference refill
+ * (no answer, so the next change has to be probed against fresh pixels), which
+ * is worse than not probing at all (`DXR_XB_PLANE_DAMAGE=0`). So after
+ * @ref XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS consecutive timeouts the plane is
+ * suspended for @ref XB_DAMAGE_SUSPEND_FRAMES frames, doubling per suspension
+ * up to @ref XB_DAMAGE_SUSPEND_FRAMES_MAX; while suspended the plane takes the
+ * kill-switch path exactly (no probe, no pending change, no reference refill).
+ * The length starts over only after @ref XB_DAMAGE_SUSPEND_RESET_PROBES answered
+ * probes in a row, so a GPU that is late every few seconds is not re-probed at
+ * the base rate.
+ */
+struct xb_probe_backoff
+{
+	//! Consecutive timed-out probes.
+	uint32_t timeouts;
+	//! Frames of suspension left (0 = probing).
+	uint32_t suspend_left;
+	//! Length of the next suspension (0 = XB_DAMAGE_SUSPEND_FRAMES).
+	uint32_t next_suspend;
+	//! Consecutive answered probes (saturates).
+	uint32_t ok_run;
+	//! Suspended at least once and no probe answered since.
+	bool awaiting_resume;
+};
+
+enum xb_probe_backoff_event
+{
+	XB_PROBE_BACKOFF_NONE = 0,
+	//! This timeout suspended the plane's probing (warn once).
+	XB_PROBE_BACKOFF_SUSPENDED,
+	//! The first answered probe after a suspension (warn once).
+	XB_PROBE_BACKOFF_RESUMED,
+};
+
+//! The plane must not probe this frame: take the kill-switch path.
+static inline bool
+xb_probe_backoff_suspended(const struct xb_probe_backoff *b)
+{
+	return b->suspend_left > 0;
+}
+
+//! Once per frame (submit), per plane: count a suspension down.
+static inline void
+xb_probe_backoff_tick(struct xb_probe_backoff *b)
+{
+	if (b->suspend_left > 0) {
+		b->suspend_left--;
+	}
+}
+
+//! Report one probe of the plane: answered, or timed out.
+static inline enum xb_probe_backoff_event
+xb_probe_backoff_result(struct xb_probe_backoff *b, bool timed_out)
+{
+	if (!timed_out) {
+		b->timeouts = 0;
+		if (b->ok_run < XB_DAMAGE_SUSPEND_RESET_PROBES) {
+			b->ok_run++;
+		}
+		if (b->ok_run >= XB_DAMAGE_SUSPEND_RESET_PROBES) {
+			b->next_suspend = 0;
+		}
+		if (b->awaiting_resume) {
+			b->awaiting_resume = false;
+			return XB_PROBE_BACKOFF_RESUMED;
+		}
+		return XB_PROBE_BACKOFF_NONE;
+	}
+	b->ok_run = 0;
+	if (++b->timeouts < XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS) {
+		return XB_PROBE_BACKOFF_NONE;
+	}
+	const uint32_t len = b->next_suspend != 0 ? b->next_suspend : XB_DAMAGE_SUSPEND_FRAMES;
+	b->suspend_left = len;
+	b->next_suspend = len >= XB_DAMAGE_SUSPEND_FRAMES_MAX / 2u ? XB_DAMAGE_SUSPEND_FRAMES_MAX : len * 2u;
+	b->timeouts = 0;
+	b->awaiting_resume = true;
+	return XB_PROBE_BACKOFF_SUSPENDED;
 }
 
 #ifdef __cplusplus

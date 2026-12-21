@@ -1066,3 +1066,118 @@ TEST_CASE("pixel-true damage over a ring: a scripted mix keeps every current slo
 	CHECK(s.damaged > 0);
 	CHECK(s.fallbacks > 0);
 }
+
+TEST_CASE("xb_plane_slot_holds_at reads a relabelled slot like xb_plane_slot_holds")
+{
+	uint64_t seq[3] = {7, 7, 5};
+	uint64_t prev[3] = {0, 0, 0};
+	const uint32_t mask = xb_plane_relabel_slots(seq, prev, 3, 7, 9);
+	CHECK(mask == 0x3u);
+	for (int i = 0; i < 3; i++) {
+		for (uint64_t want : {0ull, 5ull, 7ull, 9ull, 11ull}) {
+			CHECK(xb_plane_slot_holds_at(seq, prev, i, want) == xb_plane_slot_holds(seq[i], prev[i], want));
+		}
+	}
+	CHECK(xb_plane_slot_holds_at(seq, prev, 0, 7)); // old recipe, served by the alias
+	CHECK(xb_plane_slot_holds_at(seq, prev, 0, 9)); // new label
+	CHECK_FALSE(xb_plane_slot_holds_at(seq, prev, 2, 7));
+}
+
+namespace {
+
+//! Feed @p n probe results; returns how many SUSPENDED and RESUMED events came back.
+void
+backoff_feed(struct xb_probe_backoff &b, bool timed_out, int n, int &suspended, int &resumed)
+{
+	for (int i = 0; i < n; i++) {
+		const enum xb_probe_backoff_event e = xb_probe_backoff_result(&b, timed_out);
+		suspended += e == XB_PROBE_BACKOFF_SUSPENDED ? 1 : 0;
+		resumed += e == XB_PROBE_BACKOFF_RESUMED ? 1 : 0;
+	}
+}
+
+//! Tick until the suspension ends; returns the number of suspended frames.
+uint32_t
+backoff_drain(struct xb_probe_backoff &b)
+{
+	uint32_t frames = 0;
+	while (xb_probe_backoff_suspended(&b)) {
+		xb_probe_backoff_tick(&b);
+		frames++;
+		REQUIRE(frames <= XB_DAMAGE_SUSPEND_FRAMES_MAX);
+	}
+	return frames;
+}
+
+} // namespace
+
+TEST_CASE("xb_probe_backoff: answered probes never suspend")
+{
+	struct xb_probe_backoff b = {};
+	int s = 0, r = 0;
+	backoff_feed(b, false, 10000, s, r);
+	CHECK(s == 0);
+	CHECK(r == 0);
+	CHECK_FALSE(xb_probe_backoff_suspended(&b));
+}
+
+TEST_CASE("xb_probe_backoff: suspends after exactly N consecutive timeouts")
+{
+	struct xb_probe_backoff b = {};
+	int s = 0, r = 0;
+	backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS - 1, s, r);
+	CHECK(s == 0);
+	CHECK_FALSE(xb_probe_backoff_suspended(&b));
+	// An answer in between restarts the count.
+	backoff_feed(b, false, 1, s, r);
+	backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS - 1, s, r);
+	CHECK(s == 0);
+	backoff_feed(b, true, 1, s, r);
+	CHECK(s == 1);
+	CHECK(xb_probe_backoff_suspended(&b));
+	CHECK(backoff_drain(b) == XB_DAMAGE_SUSPEND_FRAMES);
+	// The first answered probe afterwards reports the resume, once.
+	backoff_feed(b, false, 5, s, r);
+	CHECK(r == 1);
+}
+
+TEST_CASE("xb_probe_backoff: each further suspension doubles, up to the cap")
+{
+	struct xb_probe_backoff b = {};
+	int s = 0, r = 0;
+	uint32_t expect = XB_DAMAGE_SUSPEND_FRAMES;
+	for (int k = 0; k < 10; k++) {
+		backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS, s, r);
+		CHECK(s == k + 1);
+		CHECK(backoff_drain(b) == expect);
+		// A few answers in between do not reset the length...
+		backoff_feed(b, false, 3, s, r);
+		expect = expect * 2u > XB_DAMAGE_SUSPEND_FRAMES_MAX ? XB_DAMAGE_SUSPEND_FRAMES_MAX : expect * 2u;
+	}
+	CHECK(r == 10);
+	CHECK(expect == XB_DAMAGE_SUSPEND_FRAMES_MAX);
+}
+
+TEST_CASE("xb_probe_backoff: a long healthy run starts the length over")
+{
+	struct xb_probe_backoff b = {};
+	int s = 0, r = 0;
+	backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS, s, r);
+	CHECK(backoff_drain(b) == XB_DAMAGE_SUSPEND_FRAMES);
+	backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS, s, r);
+	CHECK(backoff_drain(b) == 2u * XB_DAMAGE_SUSPEND_FRAMES);
+	backoff_feed(b, false, (int)XB_DAMAGE_SUSPEND_RESET_PROBES, s, r);
+	backoff_feed(b, true, (int)XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS, s, r);
+	CHECK(backoff_drain(b) == XB_DAMAGE_SUSPEND_FRAMES);
+	CHECK(s == 3);
+}
+
+TEST_CASE("xb_probe_backoff: ticking while probing is harmless")
+{
+	struct xb_probe_backoff b = {};
+	for (int i = 0; i < 100; i++) {
+		xb_probe_backoff_tick(&b);
+	}
+	CHECK_FALSE(xb_probe_backoff_suspended(&b));
+	CHECK(b.suspend_left == 0);
+}
