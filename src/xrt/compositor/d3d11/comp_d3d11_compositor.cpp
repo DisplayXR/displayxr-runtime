@@ -3885,21 +3885,28 @@ d3d11_dp_weave(struct comp_d3d11_compositor *c, bool is_repaint)
 				 * thing that drains a plane's rolling byte window, an unvisited
 				 * index would never drain it either.
 				 */
-				char planes[512];
+				char planes[1024];
 				size_t off = 0;
 				double total_gbs = atlas_gbs;
 				for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
 					uint64_t pb = 0, pc = 0, ps = 0;
 					bool half = false;
 					comp_xbridge_take_plane_stats(c->xbridge, p, &pb, &pc, &ps, &half);
+					// DXR_XB_PLANE_DAMAGE probe window, appended to the segment.
+					struct comp_xbridge_plane_damage_stats dmg = {};
+					comp_xbridge_take_plane_damage_stats(c->xbridge, p, &dmg);
 					const double gbs = (double)pb / secs / 1.0e9;
 					total_gbs += gbs;
-					const int n = snprintf(planes + off, sizeof(planes) - off,
-					                       "%s %.3f GB/s (%llu copies, %llu skips%s) |",
-					                       comp_xbridge_plane_label(p), gbs,
-					                       (unsigned long long)(pc - c->split_plane_copies_prev[p]),
-					                       (unsigned long long)(ps - c->split_plane_skips_prev[p]),
-					                       half ? " HALF-RATE" : "");
+					const int n = snprintf(
+					    planes + off, sizeof(planes) - off,
+					    "%s %.3f GB/s (%llu copies, %llu skips%s, %llu probes, %llu identical, "
+					    "%llu probe timeouts, probe wait %llu/%llu us mean/max) |",
+					    comp_xbridge_plane_label(p), gbs,
+					    (unsigned long long)(pc - c->split_plane_copies_prev[p]),
+					    (unsigned long long)(ps - c->split_plane_skips_prev[p]),
+					    half ? " HALF-RATE" : "", (unsigned long long)dmg.probes,
+					    (unsigned long long)dmg.identical, (unsigned long long)dmg.timeouts,
+					    (unsigned long long)dmg.wait_us_mean, (unsigned long long)dmg.wait_us_max);
 					if (n > 0 && (size_t)n < sizeof(planes) - off) {
 						off += (size_t)n;
 					}

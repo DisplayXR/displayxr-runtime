@@ -609,3 +609,460 @@ TEST_CASE("xb_typeless_family is closed over its own representatives")
 	}
 	CHECK(xb_typeless_family(DXGI_FORMAT_BC7_UNORM) == DXGI_FORMAT_UNKNOWN);
 }
+
+
+/*
+ *
+ * Pixel-true damage (DXR_XB_PLANE_DAMAGE).
+ *
+ */
+
+TEST_CASE("xb_plane_damage_from_tiles: bounding box of the differing tiles, clamped")
+{
+	// 100 x 70 -> 4 x 3 tiles of 32 px, the last column and row partial.
+	const uint32_t tx = xb_damage_tiles(100);
+	REQUIRE(tx == 4);
+	REQUIRE(xb_damage_tiles(70) == 3);
+	uint32_t flags[12] = {};
+
+	SECTION("no tile differs: empty, so the change is IDENTICAL")
+	{
+		const struct xb_plane_box b = xb_plane_damage_from_tiles(flags, tx, 100, 70);
+		CHECK(xb_plane_box_empty(&b));
+	}
+
+	SECTION("one interior tile")
+	{
+		flags[1 * 4 + 1] = 1;
+		const struct xb_plane_box b = xb_plane_damage_from_tiles(flags, tx, 100, 70);
+		CHECK(b.x == 32);
+		CHECK(b.y == 32);
+		CHECK(b.w == 32);
+		CHECK(b.h == 32);
+	}
+
+	SECTION("two far tiles give their bounding box, and the partial edge tile is clamped")
+	{
+		flags[0] = 1;         // top-left
+		flags[2 * 4 + 3] = 7; // bottom-right, partial in both axes; any non-zero counts
+		const struct xb_plane_box b = xb_plane_damage_from_tiles(flags, tx, 100, 70);
+		CHECK(b.x == 0);
+		CHECK(b.y == 0);
+		CHECK(b.w == 100);
+		CHECK(b.h == 70);
+	}
+
+	SECTION("a flag outside the transportable extent is ignored (stale buffer tail)")
+	{
+		// Stride 4, but the extent now covers only 2 x 2 tiles.
+		flags[3] = 1;
+		flags[2 * 4] = 1;
+		const struct xb_plane_box b = xb_plane_damage_from_tiles(flags, tx, 64, 64);
+		CHECK(xb_plane_box_empty(&b));
+	}
+
+	SECTION("degenerate inputs are empty, never a crash")
+	{
+		flags[0] = 1;
+		struct xb_plane_box b = xb_plane_damage_from_tiles(nullptr, tx, 100, 70);
+		CHECK(xb_plane_box_empty(&b));
+		b = xb_plane_damage_from_tiles(flags, tx, 0, 70);
+		CHECK(xb_plane_box_empty(&b));
+	}
+}
+
+TEST_CASE("xb_plane_probe_eligible: the reference must hold exactly the previous generation")
+{
+	// enabled, same_adapter, staged, ref_valid, ref_seq, prev, new, ref_w, ref_h, lim_w, lim_h
+	CHECK(xb_plane_probe_eligible(true, false, true, true, 5, 5, 6, 640, 480, 640, 480));
+
+	CHECK_FALSE(xb_plane_probe_eligible(false, false, true, true, 5, 5, 6, 640, 480, 640, 480)); // kill switch
+	CHECK_FALSE(xb_plane_probe_eligible(true, true, true, true, 5, 5, 6, 640, 480, 640, 480));   // same adapter
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, false, true, 5, 5, 6, 640, 480, 640, 480)); // not staged
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, false, 5, 5, 6, 640, 480, 640, 480)); // invalidated
+	// The reference holds an OLDER generation than the one being replaced.
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 4, 5, 6, 640, 480, 640, 480));
+	// First stage of a plane: nothing to compare with.
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 0, 0, 6, 640, 480, 640, 480));
+	// Not a change.
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 5, 5, 5, 640, 480, 640, 480));
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 5, 5, 0, 640, 480, 640, 480));
+	// The transportable extent moved since the fill (source re-sized).
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 5, 5, 6, 640, 480, 800, 480));
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 5, 5, 6, 640, 480, 640, 400));
+	CHECK_FALSE(xb_plane_probe_eligible(true, false, true, true, 5, 5, 6, 0, 0, 0, 0));
+}
+
+TEST_CASE("xb_plane_resolve_change")
+{
+	const struct xb_plane_box last = box(100, 100, 50, 50);
+	const struct xb_plane_box caller = box(0, 0, 400, 300);
+	const struct xb_plane_box damage = box(32, 64, 64, 32);
+	const struct xb_plane_box prev_staged = box(8, 8, 16, 16);
+	const struct xb_plane_box cur_staged = box(0, 0, 400, 300);
+	struct xb_plane_box owe = box(1, 1, 1, 1), staged = box(1, 1, 1, 1), nl = box(1, 1, 1, 1);
+
+	SECTION("FALLBACK is the F4 rule unchanged: owe last ∪ caller, stage the caller's box")
+	{
+		const struct xb_plane_box old_last = box(500, 500, 10, 10);
+		xb_plane_resolve_change(XB_CHANGE_FALLBACK, &old_last, &caller, &damage, &prev_staged, &cur_staged,
+		                        &owe, &staged, &nl);
+		CHECK(owe.x == 0);
+		CHECK(owe.y == 0);
+		CHECK(owe.w == 510);
+		CHECK(owe.h == 510);
+		CHECK(staged.w == 400);
+		CHECK(staged.h == 300);
+		CHECK(nl.w == 400);
+		CHECK(nl.h == 300);
+	}
+
+	SECTION("DAMAGED owes and stages the damage only; last stays the caller's box")
+	{
+		xb_plane_resolve_change(XB_CHANGE_DAMAGED, &last, &caller, &damage, &prev_staged, &cur_staged, &owe,
+		                        &staged, &nl);
+		CHECK(owe.x == 32);
+		CHECK(owe.y == 64);
+		CHECK(owe.w == 64);
+		CHECK(owe.h == 32);
+		CHECK(staged.x == 32);
+		CHECK(staged.w == 64);
+		CHECK(nl.x == 0);
+		CHECK(nl.w == 400);
+		CHECK(nl.h == 300);
+	}
+
+	SECTION("IDENTICAL owes nothing, keeps the previous staged box, and last covers both boxes")
+	{
+		xb_plane_resolve_change(XB_CHANGE_IDENTICAL, &last, &caller, &damage, &prev_staged, &cur_staged, &owe,
+		                        &staged, &nl);
+		CHECK(xb_plane_box_empty(&owe));
+		CHECK(staged.x == 8);
+		CHECK(staged.w == 16);
+		CHECK(nl.x == 0);
+		CHECK(nl.y == 0);
+		CHECK(nl.w == 400);
+		CHECK(nl.h == 300);
+	}
+}
+
+TEST_CASE("xb_plane_relabel_slots relabels exactly the slots holding the previous generation")
+{
+	uint64_t seq[3] = {7, 9, 7};
+	uint64_t prev[3] = {0, 0, 0};
+
+	SECTION("the two slots on generation 7 become 8; the slot on 9 is untouched")
+	{
+		const uint32_t mask = xb_plane_relabel_slots(seq, prev, 3, 7, 8);
+		CHECK(mask == 0x5u);
+		CHECK(seq[0] == 8);
+		CHECK(seq[1] == 9);
+		CHECK(seq[2] == 8);
+		CHECK(prev[0] == 7);
+		CHECK(prev[1] == 0);
+		CHECK(prev[2] == 7);
+	}
+
+	SECTION("an unwritten slot (0) is never relabelled, even from a 0 previous generation")
+	{
+		uint64_t s2[3] = {0, 0, 0};
+		uint64_t p2[3] = {0, 0, 0};
+		CHECK(xb_plane_relabel_slots(s2, p2, 3, 0, 8) == 0u);
+		CHECK(s2[0] == 0);
+	}
+
+	SECTION("no change of label is no relabel")
+	{
+		CHECK(xb_plane_relabel_slots(seq, prev, 3, 7, 7) == 0u);
+		CHECK(xb_plane_relabel_slots(seq, prev, 3, 7, 0) == 0u);
+		CHECK(seq[0] == 7);
+	}
+}
+
+/*
+ * #918 review F3 must still hold with relabelling: a recipe that names pixels a
+ * later COPY replaced is refused; a recipe taken just before a relabel (same
+ * pixels, proven) is served.
+ */
+TEST_CASE("xb_plane_slot_holds: F3 with relabelled slots")
+{
+	CHECK(xb_plane_slot_holds(8, 0, 8));
+	CHECK(xb_plane_slot_holds(8, 0, 0));       // test skipped by the caller
+	CHECK_FALSE(xb_plane_slot_holds(0, 0, 0)); // never written
+	CHECK_FALSE(xb_plane_slot_holds(8, 0, 7)); // rewritten under the weave: F3
+	CHECK(xb_plane_slot_holds(8, 7, 7));       // relabelled 7 -> 8: same pixels
+	CHECK_FALSE(xb_plane_slot_holds(8, 7, 6)); // older than the relabel
+	// A copy into the slot clears the previous label (comp_xbridge.cpp), after
+	// which the old recipe is refused again.
+	CHECK_FALSE(xb_plane_slot_holds(9, 0, 7));
+}
+
+/*
+ * The whole rule set, over a ring, against PIXELS. A tiny plane, a ring of three
+ * egress slots, a reference, and a scripted mix of: identical redraws under a
+ * new seq (the measured case), small real edits, shrinking content (F4's
+ * vacated pixels), unchanged frames, and invalidations. After every submit,
+ * every slot whose label equals the staged generation must hold exactly the
+ * source's pixels over the transportable extent — the F3 promise the consume
+ * half relies on.
+ */
+namespace {
+
+constexpr uint32_t kW = 100; // 4 x 3 tiles, partial last column and row
+constexpr uint32_t kH = 70;
+constexpr int kRing = 3;
+
+struct img
+{
+	uint8_t px[kH][kW];
+};
+
+void
+copy_box(img &dst, const img &src, const struct xb_plane_box &b)
+{
+	for (uint32_t y = 0; y < b.h; y++) {
+		for (uint32_t x = 0; x < b.w; x++) {
+			dst.px[b.y + y][b.x + x] = src.px[b.y + y][b.x + x];
+		}
+	}
+}
+
+bool
+same(const img &a, const img &b)
+{
+	for (uint32_t y = 0; y < kH; y++) {
+		for (uint32_t x = 0; x < kW; x++) {
+			if (a.px[y][x] != b.px[y][x]) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+struct ring_sim
+{
+	img src{}, ref{}, slot[kRing]{};
+	uint64_t slot_seq[kRing] = {};
+	uint64_t slot_prev[kRing] = {};
+	struct xb_plane_box pend[kRing] = {};
+	struct xb_plane_box last = {0, 0, 0, 0};
+	struct xb_plane_box stage = {0, 0, 0, 0};
+	uint64_t stage_seq = 0;
+	bool ref_valid = false;
+	uint64_t ref_seq = 0;
+	uint64_t copies = 0, bytes = 0, identical = 0, damaged = 0, fallbacks = 0;
+
+	ring_sim()
+	{
+		invalidate();
+	}
+
+	void
+	invalidate()
+	{
+		for (int i = 0; i < kRing; i++) {
+			pend[i] = box(0, 0, kW, kH);
+		}
+		last = box(0, 0, 0, 0);
+		ref_valid = false;
+	}
+
+	// One frame: stage `seq` with the caller's box, resolve, submit to `eg`.
+	void
+	frame(uint64_t seq, const struct xb_plane_box &caller, int eg, bool probe_on)
+	{
+		const uint64_t prev = stage_seq;
+		const struct xb_plane_box prev_staged = stage;
+		stage = caller;
+		if (seq != prev) {
+			enum xb_plane_change_outcome o = XB_CHANGE_FALLBACK;
+			struct xb_plane_box dmg = {0, 0, 0, 0};
+			if (xb_plane_probe_eligible(probe_on, false, true, ref_valid, ref_seq, prev, seq, kW, kH, kW,
+			                            kH)) {
+				uint32_t flags[12] = {};
+				const uint32_t tx = xb_damage_tiles(kW);
+				for (uint32_t y = 0; y < kH; y++) {
+					for (uint32_t x = 0; x < kW; x++) {
+						if (src.px[y][x] != ref.px[y][x]) {
+							flags[(y / XB_DAMAGE_TILE) * tx + x / XB_DAMAGE_TILE] = 1;
+						}
+					}
+				}
+				dmg = xb_plane_damage_from_tiles(flags, tx, kW, kH);
+				o = xb_plane_box_empty(&dmg) ? XB_CHANGE_IDENTICAL : XB_CHANGE_DAMAGED;
+			}
+			struct xb_plane_box owe, staged, nl;
+			xb_plane_resolve_change(o, &last, &caller, &dmg, &prev_staged, &caller, &owe, &staged, &nl);
+			if (o == XB_CHANGE_IDENTICAL) {
+				xb_plane_relabel_slots(slot_seq, slot_prev, kRing, prev, seq);
+				identical++;
+			} else {
+				for (int i = 0; i < kRing; i++) {
+					xb_plane_box_union(&pend[i], &owe);
+				}
+			}
+			stage = staged;
+			last = nl;
+			if (o == XB_CHANGE_DAMAGED) {
+				const struct xb_plane_box b = xb_plane_box_snap_clamp(&dmg, kW, kH);
+				copy_box(ref, src, b);
+				damaged++;
+			} else if (o == XB_CHANGE_FALLBACK) {
+				fallbacks++;
+				ref_valid = false;
+				if (probe_on) {
+					copy_box(ref, src, box(0, 0, kW, kH));
+					ref_valid = true;
+				}
+			}
+			ref_seq = seq;
+		}
+		stage_seq = seq;
+
+		// Submit (xb_record_plane, full-rate).
+		const enum xb_plane_action act =
+		    xb_plane_decide(slot_seq[eg], stage_seq, &pend[eg], &stage, false, 0, 0);
+		if (act == XB_PLANE_COPY) {
+			xb_plane_box_union(&pend[eg], &stage);
+			const struct xb_plane_box b = xb_plane_box_snap_clamp(&pend[eg], kW, kH);
+			copy_box(slot[eg], src, b);
+			slot_seq[eg] = stage_seq;
+			slot_prev[eg] = 0;
+			pend[eg] = box(0, 0, 0, 0);
+			copies++;
+			bytes += (uint64_t)b.w * b.h;
+		}
+	}
+
+	bool
+	every_current_slot_is_true() const
+	{
+		for (int i = 0; i < kRing; i++) {
+			if (slot_seq[i] == stage_seq && slot_seq[i] != 0 && !same(slot[i], src)) {
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
+} // namespace
+
+TEST_CASE("pixel-true damage over a ring: identical redraws stop transporting, slots stay true")
+{
+	ring_sim s;
+	const struct xb_plane_box full = box(0, 0, kW, kH);
+	for (uint32_t y = 0; y < kH; y++) {
+		for (uint32_t x = 0; x < kW; x++) {
+			s.src.px[y][x] = (uint8_t)(x * 3 + y);
+		}
+	}
+	// 30 frames of the same pixels under a new seq every frame (round-robin
+	// image index): the measured model-viewer chrome.
+	for (uint64_t f = 1; f <= 30; f++) {
+		s.frame(1000 + f, full, (int)(f % kRing), /*probe_on=*/true);
+		REQUIRE(s.every_current_slot_is_true());
+	}
+	// The ring fills once (each slot owes the invalidate's full refresh), then
+	// every identical generation is a relabel and a change-skip.
+	CHECK(s.copies == (uint64_t)kRing);
+	CHECK(s.fallbacks == 1);
+	CHECK(s.identical == 29);
+
+	// Without the probe, every one of those frames is a full-window copy.
+	ring_sim off;
+	off.src = s.src;
+	for (uint64_t f = 1; f <= 30; f++) {
+		off.frame(1000 + f, full, (int)(f % kRing), /*probe_on=*/false);
+		REQUIRE(off.every_current_slot_is_true());
+	}
+	CHECK(off.copies == 30);
+}
+
+TEST_CASE("pixel-true damage over a ring: a small edit transports its tiles, never the caller's union")
+{
+	ring_sim s;
+	const struct xb_plane_box full = box(0, 0, kW, kH);
+	for (uint64_t f = 1; f <= 6; f++) {
+		s.frame(f, full, (int)(f % kRing), true);
+	}
+	const uint64_t bytes_before = s.bytes;
+	const uint64_t copies_before = s.copies;
+	// One pixel changes, the caller still reports the whole window.
+	s.src.px[40][50] = 255;
+	s.frame(7, full, 7 % kRing, true);
+	REQUIRE(s.every_current_slot_is_true());
+	CHECK(s.damaged == 1);
+	CHECK(s.copies == copies_before + 1);
+	// One 32 x 32 tile, not 100 x 70.
+	CHECK(s.bytes - bytes_before == 32u * 32u);
+}
+
+TEST_CASE("pixel-true damage over a ring: shrinking content leaves no ghost (F4 still holds)")
+{
+	ring_sim s;
+	// A big overlay, then a small one: the vacated pixels must be refreshed in
+	// every slot, including slots that sat the change out.
+	auto paint = [&](uint32_t w, uint32_t h, uint8_t v) {
+		for (uint32_t y = 0; y < kH; y++) {
+			for (uint32_t x = 0; x < kW; x++) {
+				s.src.px[y][x] = (x < w && y < h) ? v : 0;
+			}
+		}
+	};
+	paint(90, 60, 200);
+	for (uint64_t f = 1; f <= 4; f++) {
+		s.frame(f, box(0, 0, 90, 60), (int)(f % kRing), true);
+	}
+	paint(10, 10, 200);
+	s.frame(5, box(0, 0, 10, 10), 5 % kRing, true);
+	REQUIRE(s.every_current_slot_is_true());
+	// The slots that sat it out catch up on their own write turn.
+	s.frame(5, box(0, 0, 10, 10), 6 % kRing, true);
+	s.frame(5, box(0, 0, 10, 10), 7 % kRing, true);
+	for (int i = 0; i < kRing; i++) {
+		INFO("slot " << i);
+		CHECK(s.slot_seq[i] == 5);
+		CHECK(same(s.slot[i], s.src));
+	}
+}
+
+TEST_CASE("pixel-true damage over a ring: a scripted mix keeps every current slot true")
+{
+	ring_sim s;
+	uint32_t rng = 12345u;
+	auto next = [&]() {
+		rng = rng * 1664525u + 1013904223u;
+		return rng >> 8;
+	};
+	uint64_t seq = 1;
+	for (int f = 1; f <= 2000; f++) {
+		const uint32_t r = next() % 100;
+		if (r < 40) {
+			seq++; // identical redraw under a new seq
+		} else if (r < 70) {
+			// A real edit inside the window.
+			const uint32_t x = next() % kW, y = next() % kH;
+			const uint32_t w = 1 + next() % (kW - x), h = 1 + next() % (kH - y);
+			const uint8_t v = (uint8_t)next();
+			for (uint32_t j = 0; j < h; j++) {
+				for (uint32_t i = 0; i < w; i++) {
+					s.src.px[y + j][x + i] = v;
+				}
+			}
+			seq++;
+		} else if (r < 95) {
+			// No change: same seq.
+		} else {
+			s.invalidate();
+		}
+		// The ring's write slot: oldest-first like xb_egress_write_slot.
+		s.frame(seq, box(0, 0, kW, kH), f % kRing, true);
+		INFO("frame " << f);
+		REQUIRE(s.every_current_slot_is_true());
+	}
+	CHECK(s.identical > 0);
+	CHECK(s.damaged > 0);
+	CHECK(s.fallbacks > 0);
+}

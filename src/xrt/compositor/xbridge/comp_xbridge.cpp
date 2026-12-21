@@ -23,9 +23,11 @@
 #include <windows.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 
 #include <atomic>
+#include <string.h>
 #include <thread>
 
 //! Cross-adapter placed-texture ring. Two is enough: the producer for seq+2
@@ -40,6 +42,20 @@
 #define XB_ALLOC_RING 3
 //! Option II ingress staging ring on the app device.
 #define XB_INGRESS_RING 2
+
+/*!
+ * Pixel-true damage probe (DXR_XB_PLANE_DAMAGE): command allocators on the
+ * producer's COMPUTE queue. One per in-flight probe; a busy one means "no probe
+ * this frame", never a wait.
+ */
+#define XB_DMG_ALLOC_RING 3
+/*!
+ * The probe's CPU wait bound. The compare pass runs after the frame's app work
+ * (it must see the pixels the producer copy will read), so the wait covers
+ * whatever of that work is still on the GPU. Past this the change resolves as it
+ * did before the probe existed, which costs bandwidth, never correctness.
+ */
+#define XB_DAMAGE_WAIT_MS 8
 
 /*!
  * #1178 — the atlas format a caller that names none gets. It is a DEFAULT, not
@@ -408,6 +424,11 @@ struct comp_xbridge
 		//! that wrote them) — the half-rate catch-up's notion of "newest", since
 		//! `slot_seq` is a content hash and has no order.
 		uint64_t slot_copy_n[XB_EGRESS_RING];
+		//! The label each slot carried before its latest damage-probe RELABEL, 0
+		//! once a copy has written it since. Same pixels, so a reader holding a
+		//! recipe taken just before the relabel is still served
+		//! (xb_plane_slot_holds).
+		uint64_t slot_prev_seq[XB_EGRESS_RING];
 		uint64_t copy_n;
 		//! One WARN the first time a half-rate skip catches up locally.
 		bool catchup_warned;
@@ -435,7 +456,68 @@ struct comp_xbridge
 		//! Bandwidth gate: latched to submit every other frame.
 		bool half_rate;
 		uint64_t half_rate_parity;
+
+		// --- pixel-true damage (DXR_XB_PLANE_DAMAGE) ------------------------
+		/*!
+		 * A content change staged but not yet resolved. comp_xbridge_stage_plane
+		 * records it here instead of folding the caller's box into every slot;
+		 * the next submit resolves it (probe, or the old rule). @ref chg_prev_seq
+		 * is the generation it replaces, `chg_*` the caller's box and `chg_ps_*`
+		 * the staged box before it.
+		 */
+		bool chg_pending;
+		uint64_t chg_prev_seq;
+		int32_t chg_x, chg_y;
+		uint32_t chg_w, chg_h;
+		int32_t chg_ps_x, chg_ps_y;
+		uint32_t chg_ps_w, chg_ps_h;
+		/*!
+		 * Producer-local reference: the pixels of generation @ref dmg_ref_seq over
+		 * `dmg_ref_w x dmg_ref_h` (the transportable extent when it was filled).
+		 * Allocated at the plane's extent in the source's format. `dmg_ref_valid`
+		 * is cleared by everything that could make it describe other pixels
+		 * (invalidate, re-bind, release) and set only when a fill or damage
+		 * update has been RECORDED onto the producer queue.
+		 */
+		ID3D12Resource *dmg_ref;
+		bool dmg_ref_valid;
+		uint64_t dmg_ref_seq;
+		uint32_t dmg_ref_w, dmg_ref_h;
+		//! One uint per tile (default heap, UAV) and its CPU-readable copy.
+		ID3D12Resource *dmg_flags;
+		ID3D12Resource *dmg_readback;
+		uint32_t dmg_tiles_cap;
+		//! This plane cannot be probed (format, flags or allocation): old rule.
+		bool dmg_failed;
+		bool dmg_engaged_warned;
+		//! Window counters, drained by comp_xbridge_take_plane_damage_stats.
+		uint64_t dmg_probes, dmg_identical, dmg_timeouts, dmg_waits, dmg_wait_ns_sum, dmg_wait_ns_max;
 	} plane[COMP_XBRIDGE_PLANE_COUNT];
+
+	/*!
+	 * Pixel-true damage probe, bridge-wide: a compute queue on the PRODUCER
+	 * device (the copy queue cannot dispatch), its allocators and list, a fence,
+	 * the compare pipeline and a shader-visible heap for the two SRVs each plane
+	 * needs per probe. `dmg_on` is false on a same-adapter bridge, with
+	 * DXR_XB_PLANE_DAMAGE=0, and after any setup or runtime failure.
+	 */
+	bool dmg_on;
+	bool dmg_disabled_warned;
+	ID3D12CommandQueue *dmg_q;
+	ID3D12CommandAllocator *dmg_alloc[XB_DMG_ALLOC_RING];
+	uint64_t dmg_alloc_val[XB_DMG_ALLOC_RING];
+	ID3D12GraphicsCommandList *dmg_list;
+	ID3D12Fence *dmg_fence;
+	//! Last value signalled on `dmg_fence`, and the last one the producer
+	//! queue was told to wait for.
+	uint64_t dmg_val;
+	uint64_t dmg_prod_waited;
+	uint64_t dmg_n;
+	ID3D12RootSignature *dmg_rs;
+	ID3D12PipelineState *dmg_pso;
+	ID3D12DescriptorHeap *dmg_heap;
+	UINT dmg_desc_inc;
+	HANDLE dmg_event;
 	uint64_t atlas_bytes;
 	/*!
 	 * Rolling one-second window for the bandwidth gate (independent of the
@@ -1151,6 +1233,87 @@ xb_check_copy_extent(struct comp_xbridge *xb,
 	return false;
 }
 
+/*
+ *
+ * Pixel-true damage probe (DXR_XB_PLANE_DAMAGE) — resource helpers.
+ *
+ */
+
+/*!
+ * The SRV format the compare shader reads @p src through, or UNKNOWN when the
+ * probe does not serve it. Every format here loads as float and the compare is
+ * on the loaded bits (`asuint`), so distinct texels never compare equal: UNORM
+ * and the sRGB decode are injective on 8 bits, and FLOAT keeps the bits. A
+ * typeless source gets its UNORM (or FLOAT) member; the reference is created in
+ * the source's own format, so the same view fits both.
+ */
+static DXGI_FORMAT
+xb_damage_view_format(DXGI_FORMAT src)
+{
+	switch (src) {
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R8_UNORM: return src;
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+	case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+	default: return DXGI_FORMAT_UNKNOWN;
+	}
+}
+
+/*!
+ * Release one plane's probe resources. The reference is read by the compute
+ * queue and written by the producer copy queue, so the caller states whether
+ * both have drained; when they have not, the pointers are dropped WITHOUT
+ * releasing, exactly as the rest of the plane is (#918 F1).
+ */
+static void
+xb_damage_release_plane(struct comp_xbridge::xb_plane &pl, bool drained)
+{
+	if (drained) {
+		safe_release(pl.dmg_ref);
+		safe_release(pl.dmg_flags);
+		safe_release(pl.dmg_readback);
+	} else {
+		pl.dmg_ref = nullptr;
+		pl.dmg_flags = nullptr;
+		pl.dmg_readback = nullptr;
+	}
+	pl.dmg_tiles_cap = 0;
+	pl.dmg_ref_valid = false;
+	pl.dmg_ref_seq = 0;
+	pl.dmg_ref_w = 0;
+	pl.dmg_ref_h = 0;
+}
+
+/*!
+ * Turn the probe off for the rest of the session after a failure: one WARN with
+ * the HRESULT, then every change resolves by the old rule. Nothing is released
+ * here — work may be in flight; teardown releases it behind the drains.
+ */
+static void
+xb_damage_disable(struct comp_xbridge *xb, const char *what, HRESULT hr)
+{
+	char b[32];
+	xb->dmg_on = false;
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		xb->plane[p].dmg_ref_valid = false;
+	}
+	if (!xb->dmg_disabled_warned) {
+		xb->dmg_disabled_warned = true;
+		U_LOG_W(
+		    "%s: plane damage probe DISABLED for this session — %s failed %s; plane changes are "
+		    "transported by the caller's box as before (DXR_XB_PLANE_DAMAGE)",
+		    XB_TAG(xb), what, xb_hr(hr, b, sizeof(b)));
+	}
+}
+
 /*!
  * Invalidate every slot's pixels for @p pl, and make each slot OWE A FULL
  * REFRESH.
@@ -1211,6 +1374,10 @@ xb_plane_invalidate_slots(struct comp_xbridge *xb, struct comp_xbridge::xb_plane
 	}
 	pl.last_w = 0;
 	pl.last_h = 0;
+	// The damage reference no longer describes what the slots are owed against:
+	// whatever made this call (a new source, a region change, a fresh chain) is
+	// exactly what a stale reference would misjudge. The next change refills it.
+	pl.dmg_ref_valid = false;
 }
 
 /*!
@@ -1237,9 +1404,12 @@ xb_release_plane(struct comp_xbridge *xb, uint32_t p, bool drained)
 		}
 		pl.slot_seq[i] = 0;
 		pl.slot_copy_n[i] = 0;
+		pl.slot_prev_seq[i] = 0;
 		pl.pend_w[i] = 0;
 		pl.pend_h[i] = 0;
 	}
+	xb_damage_release_plane(pl, drained);
+	pl.chg_pending = false;
 	for (int i = 0; i < XB_XA_RING; i++) {
 		if (drained) {
 			safe_release(pl.xa_cons[i]);
@@ -1316,8 +1486,12 @@ xb_plane_alloc(struct comp_xbridge *xb, uint32_t p, uint32_t fmt, uint32_t w, ui
 		 * be copying into the old egress; drain before releasing, and leak on
 		 * timeout exactly as every other structural transition does.
 		 */
-		const bool drained = xb_drain_fence(
-		    xb, xb->f_out_cons, xb->last_submit_seq.load(std::memory_order_acquire), "plane re-size");
+		// The damage probe reads the plane's reference on its own queue; drain it
+		// too before the reference goes with the rest of the chain.
+		const bool drained =
+		    xb_drain_fence(xb, xb->f_out_cons, xb->last_submit_seq.load(std::memory_order_acquire),
+		                   "plane re-size") &&
+		    xb_drain_fence(xb, xb->dmg_fence, xb->dmg_val, "plane re-size (damage probe)");
 		xb_release_plane(xb, p, drained);
 	}
 	if (w == 0 || h == 0) {
@@ -1621,6 +1795,464 @@ xb_plane_pend(struct comp_xbridge::xb_plane &pl, int i, int32_t x, int32_t y, ui
 	pl.pend_h[i] = acc.h;
 }
 
+/*
+ *
+ * Pixel-true damage probe (DXR_XB_PLANE_DAMAGE) — the frame path.
+ *
+ */
+
+/*!
+ * Make sure @p p has its reference, tile-flag buffer and readback, matching the
+ * plane's allocation and the source's format. False when the plane cannot be
+ * probed; that is latched per plane with one WARN, and the plane keeps the old
+ * rule.
+ */
+static bool
+xb_damage_ensure_plane(struct comp_xbridge *xb, uint32_t p)
+{
+	char b[32];
+	auto &pl = xb->plane[p];
+	if (pl.dmg_failed || pl.src12 == nullptr || pl.alloc_w == 0 || pl.alloc_h == 0) {
+		return false;
+	}
+	const D3D12_RESOURCE_DESC sd = pl.src12->GetDesc();
+	if (xb_damage_view_format(sd.Format) == DXGI_FORMAT_UNKNOWN ||
+	    (sd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 || sd.SampleDesc.Count != 1) {
+		pl.dmg_failed = true;
+		U_LOG_W(
+		    "%s: the %s plane's source (%s, flags 0x%x) cannot be read by the damage probe — that plane is "
+		    "transported by the caller's box as before (DXR_XB_PLANE_DAMAGE)",
+		    XB_TAG(xb), xb_plane_name(p), xb_fmt_name(sd.Format), (unsigned)sd.Flags);
+		return false;
+	}
+	if (pl.dmg_ref != nullptr) {
+		const D3D12_RESOURCE_DESC rd = pl.dmg_ref->GetDesc();
+		if (rd.Format == sd.Format && rd.Width == pl.alloc_w && rd.Height == pl.alloc_h) {
+			return true;
+		}
+		// A re-bound source in another format of the same family. Rare and
+		// structural: the reference may still be read by a probe or written by
+		// a producer copy, so drain both, and leak on a timeout.
+		const bool drained =
+		    xb_drain_fence(xb, xb->dmg_fence, xb->dmg_val, "damage reference re-format") &&
+		    xb_drain_fence(xb, xb->f_xa_prod, xb->prod_submit_seq.load(std::memory_order_acquire),
+		                   "damage reference re-format");
+		xb_damage_release_plane(pl, drained);
+	}
+
+	const uint32_t tiles = xb_damage_tiles(pl.alloc_w) * xb_damage_tiles(pl.alloc_h);
+	HRESULT hr = S_OK;
+	const char *what = "reference texture";
+	{
+		D3D12_HEAP_PROPERTIES hp{};
+		hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+		D3D12_RESOURCE_DESC td{};
+		td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		td.Width = pl.alloc_w;
+		td.Height = pl.alloc_h;
+		td.DepthOrArraySize = 1;
+		td.MipLevels = 1;
+		td.Format = sd.Format;
+		td.SampleDesc.Count = 1;
+		td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		hr = xb->prod_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON,
+		                                           nullptr, __uuidof(ID3D12Resource),
+		                                           reinterpret_cast<void **>(&pl.dmg_ref));
+	}
+	if (SUCCEEDED(hr)) {
+		what = "tile-flag buffer";
+		D3D12_HEAP_PROPERTIES hp{};
+		hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = (UINT64)tiles * 4u;
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		hr = xb->prod_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON,
+		                                           nullptr, __uuidof(ID3D12Resource),
+		                                           reinterpret_cast<void **>(&pl.dmg_flags));
+		if (SUCCEEDED(hr)) {
+			what = "readback buffer";
+			hp.Type = D3D12_HEAP_TYPE_READBACK;
+			bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+			hr = xb->prod_dev->CreateCommittedResource(
+			    &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+			    __uuidof(ID3D12Resource), reinterpret_cast<void **>(&pl.dmg_readback));
+		}
+	}
+	if (FAILED(hr)) {
+		U_LOG_W(
+		    "%s: the %s plane's damage probe could not allocate its %s (%ux%u %s) %s — that plane is "
+		    "transported by the caller's box as before (DXR_XB_PLANE_DAMAGE)",
+		    XB_TAG(xb), xb_plane_name(p), what, pl.alloc_w, pl.alloc_h, xb_fmt_name(sd.Format),
+		    xb_hr(hr, b, sizeof(b)));
+		// Nothing has been recorded against these yet.
+		xb_damage_release_plane(pl, /*drained=*/true);
+		pl.dmg_failed = true;
+		return false;
+	}
+	pl.dmg_tiles_cap = tiles;
+	return true;
+}
+
+//! Record a producer-local copy of @p b from the plane's source into its
+//! reference, on the producer COPY list this submit is recording. @p b must be
+//! inside the transportable extent (it fits both the source and the reference).
+static void
+xb_damage_record_ref(struct comp_xbridge *xb, struct comp_xbridge::xb_plane &pl, const struct xb_plane_box &b)
+{
+	D3D12_BOX box{};
+	box.left = (UINT)b.x;
+	box.top = (UINT)b.y;
+	box.front = 0;
+	box.right = (UINT)b.x + b.w;
+	box.bottom = (UINT)b.y + b.h;
+	box.back = 1;
+	D3D12_TEXTURE_COPY_LOCATION dst = sub_loc(pl.dmg_ref);
+	D3D12_TEXTURE_COPY_LOCATION src = sub_loc(pl.src12);
+	xb->prod_list->CopyTextureRegion(&dst, (UINT)b.x, (UINT)b.y, 0, &src, &box);
+}
+
+/*!
+ * Resolve @p p's pending content change as @p o (rules:
+ * xb_plane_resolve_change). @p damage is the probe's box for DAMAGED.
+ *
+ * @p recording is true only inside a submit, with the producer list open and
+ * the frame's leg 1 certain to execute after it: that is the one place a
+ * reference fill or update can be recorded so that it lands, in queue order,
+ * after the app's write of this generation (the producer queue waits on the
+ * app fence for this seq) and before the next probe (which waits on the
+ * producer fence). Anywhere else the reference is simply declared invalid.
+ */
+static void
+xb_plane_apply_change(struct comp_xbridge *xb,
+                      uint32_t p,
+                      enum xb_plane_change_outcome o,
+                      const struct xb_plane_box *damage,
+                      bool recording)
+{
+	auto &pl = xb->plane[p];
+	if (!pl.chg_pending) {
+		return;
+	}
+	pl.chg_pending = false;
+
+	const struct xb_plane_box none = {0, 0, 0, 0};
+	const struct xb_plane_box last = {pl.last_x, pl.last_y, pl.last_w, pl.last_h};
+	const struct xb_plane_box caller = {pl.chg_x, pl.chg_y, pl.chg_w, pl.chg_h};
+	const struct xb_plane_box prev_staged = {pl.chg_ps_x, pl.chg_ps_y, pl.chg_ps_w, pl.chg_ps_h};
+	const struct xb_plane_box cur_staged = {pl.stage_x, pl.stage_y, pl.stage_w, pl.stage_h};
+	struct xb_plane_box owe = none, staged = none, new_last = none;
+	xb_plane_resolve_change(o, &last, &caller, damage != nullptr ? damage : &none, &prev_staged, &cur_staged, &owe,
+	                        &staged, &new_last);
+
+	if (o == XB_CHANGE_IDENTICAL) {
+		/*
+		 * The slots that hold the previous generation hold this one. Relabel
+		 * them, and the recipe each was stamped with, so the change-skip and the
+		 * F3 tests see the caller's new seq. slot_prev_seq is written first (in
+		 * the policy) so a reader with the old recipe is still served.
+		 */
+		const uint64_t prev = pl.chg_prev_seq;
+		const uint32_t mask =
+		    xb_plane_relabel_slots(pl.slot_seq, pl.slot_prev_seq, XB_EGRESS_RING, prev, pl.stage_seq);
+		std::atomic_thread_fence(std::memory_order_release);
+		for (int i = 0; i < XB_EGRESS_RING; i++) {
+			if ((mask & (1u << (uint32_t)i)) != 0 && xb->eg_recipe[i].plane_seq[p] == prev) {
+				xb->eg_recipe[i].plane_seq[p] = pl.stage_seq;
+			}
+		}
+	} else {
+		for (int i = 0; i < XB_EGRESS_RING; i++) {
+			xb_plane_pend(pl, i, owe.x, owe.y, owe.w, owe.h);
+		}
+	}
+	pl.stage_x = staged.x;
+	pl.stage_y = staged.y;
+	pl.stage_w = staged.w;
+	pl.stage_h = staged.h;
+	pl.last_x = new_last.x;
+	pl.last_y = new_last.y;
+	pl.last_w = new_last.w;
+	pl.last_h = new_last.h;
+
+	if (!recording) {
+		pl.dmg_ref_valid = false;
+		return;
+	}
+	uint32_t lim_w = 0, lim_h = 0;
+	xb_plane_limits(pl.src_w, pl.src_h, pl.alloc_w, pl.alloc_h, &lim_w, &lim_h);
+	switch (o) {
+	case XB_CHANGE_IDENTICAL:
+		// The reference already holds these pixels.
+		pl.dmg_ref_seq = pl.stage_seq;
+		return;
+	case XB_CHANGE_DAMAGED: {
+		// Outside the damage the reference already equals the source.
+		const struct xb_plane_box b = xb_plane_box_snap_clamp(damage, lim_w, lim_h);
+		if (!xb_plane_box_empty(&b)) {
+			xb_damage_record_ref(xb, pl, b);
+		}
+		pl.dmg_ref_seq = pl.stage_seq;
+		return;
+	}
+	case XB_CHANGE_FALLBACK:
+	default: break;
+	}
+	// No pixel answer this frame: (re)fill the whole reference from this
+	// generation so the next change can be probed. Invalid until recorded.
+	pl.dmg_ref_valid = false;
+	if (!xb->dmg_on || !pl.live || !pl.src_bound || lim_w == 0 || lim_h == 0 || !xb_damage_ensure_plane(xb, p)) {
+		return;
+	}
+	const struct xb_plane_box full = {0, 0, lim_w, lim_h};
+	xb_damage_record_ref(xb, pl, full);
+	pl.dmg_ref_valid = true;
+	pl.dmg_ref_seq = pl.stage_seq;
+	pl.dmg_ref_w = lim_w;
+	pl.dmg_ref_h = lim_h;
+}
+
+/*!
+ * Run the compare pass for every plane in @p want on the producer's compute
+ * queue, after the app's work for @p seq and after the producer's previous
+ * reference writes, then wait for it on the CPU, bounded at XB_DAMAGE_WAIT_MS.
+ * Sets @p ok and @p damage for each plane that got an answer.
+ */
+static void
+xb_damage_probe(struct comp_xbridge *xb,
+                uint64_t seq,
+                const bool *want,
+                const uint32_t *lim_w,
+                const uint32_t *lim_h,
+                bool *ok,
+                struct xb_plane_box *damage)
+{
+	const int a = (int)(xb->dmg_n % XB_DMG_ALLOC_RING);
+	// Only reachable behind a timed-out probe: never wait for an allocator.
+	if (xb->dmg_alloc_val[a] != 0 && xb->dmg_fence->GetCompletedValue() < xb->dmg_alloc_val[a]) {
+		return;
+	}
+	HRESULT hr = xb->dmg_alloc[a]->Reset();
+	if (SUCCEEDED(hr)) {
+		hr = xb->dmg_list->Reset(xb->dmg_alloc[a], xb->dmg_pso);
+	}
+	if (FAILED(hr)) {
+		xb_damage_disable(xb, "probe command list reset", hr);
+		return;
+	}
+	ID3D12GraphicsCommandList *l = xb->dmg_list;
+	l->SetComputeRootSignature(xb->dmg_rs);
+	ID3D12DescriptorHeap *heaps[] = {xb->dmg_heap};
+	l->SetDescriptorHeaps(1, heaps);
+	const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = xb->dmg_heap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = xb->dmg_heap->GetGPUDescriptorHandleForHeapStart();
+
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		if (!want[p]) {
+			continue;
+		}
+		auto &pl = xb->plane[p];
+		// This allocator's descriptor pair for this plane: the allocator is
+		// free, so no probe in flight reads these two descriptors.
+		const UINT idx = (UINT)(((uint32_t)a * COMP_XBRIDGE_PLANE_COUNT + p) * 2u);
+		D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+		sv.Format = xb_damage_view_format(pl.src12->GetDesc().Format);
+		sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		sv.Texture2D.MipLevels = 1;
+		D3D12_CPU_DESCRIPTOR_HANDLE h = cpu0;
+		h.ptr += (SIZE_T)idx * xb->dmg_desc_inc;
+		xb->prod_dev->CreateShaderResourceView(pl.src12, &sv, h);
+		h.ptr += xb->dmg_desc_inc;
+		xb->prod_dev->CreateShaderResourceView(pl.dmg_ref, &sv, h);
+
+		const uint32_t tx = xb_damage_tiles(lim_w[p]);
+		const uint32_t ty = xb_damage_tiles(lim_h[p]);
+		const UINT consts[4] = {lim_w[p], lim_h[p], tx, 0};
+		l->SetComputeRoot32BitConstants(0, 4, consts, 0);
+		D3D12_GPU_DESCRIPTOR_HANDLE g = gpu0;
+		g.ptr += (UINT64)idx * xb->dmg_desc_inc;
+		l->SetComputeRootDescriptorTable(1, g);
+		l->SetComputeRootUnorderedAccessView(2, pl.dmg_flags->GetGPUVirtualAddress());
+		l->Dispatch(tx, ty, 1);
+
+		// The flag buffer was promoted to UNORDERED_ACCESS by the dispatch; a
+		// buffer decays back to COMMON when the list completes.
+		D3D12_RESOURCE_BARRIER rb{};
+		rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		rb.Transition.pResource = pl.dmg_flags;
+		rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		rb.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		rb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		l->ResourceBarrier(1, &rb);
+		l->CopyBufferRegion(pl.dmg_readback, 0, pl.dmg_flags, 0, (UINT64)tx * ty * 4u);
+	}
+	hr = l->Close();
+	if (FAILED(hr)) {
+		xb_damage_disable(xb, "probe command list close", hr);
+		return;
+	}
+
+	/*
+	 * Ordering. The compare must see the pixels the producer copy of this seq
+	 * will read: the app (or the caller on the app queue) signalled f_app for
+	 * seq before this, exactly what leg 1 waits on. And it must see the
+	 * reference after the producer's last update of it, which rides the
+	 * producer copy queue: hence the second wait. The producer queue in turn
+	 * waits on this probe before its own copies (comp_xbridge_submit), so the
+	 * reference is never written under a compare and the app's back-fence on
+	 * f_xa_prod covers the compare's read of the source too.
+	 */
+	xb->dmg_q->Wait(xb->f_app_prod, seq);
+	const uint64_t prod_seq = xb->prod_submit_seq.load(std::memory_order_acquire);
+	if (prod_seq != 0) {
+		xb->dmg_q->Wait(xb->f_xa_prod, prod_seq);
+	}
+	{
+		ID3D12CommandList *ls[] = {l};
+		xb->dmg_q->ExecuteCommandLists(1, ls);
+	}
+	const uint64_t val = xb->dmg_val + 1;
+	hr = xb->dmg_q->Signal(xb->dmg_fence, val);
+	if (FAILED(hr)) {
+		xb_damage_disable(xb, "probe fence signal", hr);
+		return;
+	}
+	xb->dmg_val = val;
+	xb->dmg_alloc_val[a] = val;
+	xb->dmg_n++;
+
+	const uint64_t t0 = os_monotonic_get_ns();
+	const uint64_t deadline = t0 + (uint64_t)XB_DAMAGE_WAIT_MS * 1000ull * 1000ull;
+	bool done = xb->dmg_fence->GetCompletedValue() >= val;
+	if (!done) {
+		hr = xb->dmg_fence->SetEventOnCompletion(val, xb->dmg_event);
+		if (FAILED(hr)) {
+			xb_damage_disable(xb, "probe fence event", hr);
+			return;
+		}
+		// An auto-reset event a timed-out probe armed earlier can wake this
+		// early; the loop re-checks the fence and keeps the same deadline.
+		for (;;) {
+			const uint64_t now = os_monotonic_get_ns();
+			if (now >= deadline) {
+				break;
+			}
+			const DWORD ms = (DWORD)((deadline - now + 999999ull) / 1000000ull);
+			WaitForSingleObject(xb->dmg_event, ms);
+			done = xb->dmg_fence->GetCompletedValue() >= val;
+			if (done) {
+				break;
+			}
+		}
+	}
+	const uint64_t waited = os_monotonic_get_ns() - t0;
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		if (!want[p]) {
+			continue;
+		}
+		auto &pl = xb->plane[p];
+		pl.dmg_waits++;
+		pl.dmg_wait_ns_sum += waited;
+		if (waited > pl.dmg_wait_ns_max) {
+			pl.dmg_wait_ns_max = waited;
+		}
+		if (!done) {
+			pl.dmg_timeouts++;
+		}
+	}
+	if (!done) {
+		return;
+	}
+
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		if (!want[p]) {
+			continue;
+		}
+		auto &pl = xb->plane[p];
+		const uint32_t tx = xb_damage_tiles(lim_w[p]);
+		const uint32_t ty = xb_damage_tiles(lim_h[p]);
+		D3D12_RANGE rr{0, (SIZE_T)tx * ty * 4u};
+		void *ptr = nullptr;
+		hr = pl.dmg_readback->Map(0, &rr, &ptr);
+		if (FAILED(hr) || ptr == nullptr) {
+			xb_damage_disable(xb, "probe readback map", FAILED(hr) ? hr : E_POINTER);
+			return;
+		}
+		damage[p] = xb_plane_damage_from_tiles(static_cast<const uint32_t *>(ptr), tx, lim_w[p], lim_h[p]);
+		D3D12_RANGE wr{0, 0};
+		pl.dmg_readback->Unmap(0, &wr);
+		ok[p] = true;
+		pl.dmg_probes++;
+		if (xb_plane_box_empty(&damage[p])) {
+			pl.dmg_identical++;
+		}
+		if (!pl.dmg_engaged_warned) {
+			pl.dmg_engaged_warned = true;
+			U_LOG_W(
+			    "%s: %s plane damage probe engaged — content changes are judged by pixels over %ux%u in "
+			    "%u px tiles before transport, CPU wait bounded at %d ms (DXR_XB_PLANE_DAMAGE=0 turns "
+			    "it off); first probe waited %llu us",
+			    XB_TAG(xb), xb_plane_name(p), lim_w[p], lim_h[p], XB_DAMAGE_TILE, XB_DAMAGE_WAIT_MS,
+			    (unsigned long long)(waited / 1000u));
+		}
+	}
+}
+
+/*!
+ * Resolve every plane's pending content change for this submit: probe the ones
+ * that can be probed, then apply each outcome (recording reference updates onto
+ * the producer list). Called with both copy lists open, before any plane's
+ * copy legs are recorded.
+ */
+static void
+xb_damage_resolve(struct comp_xbridge *xb, uint64_t seq)
+{
+	bool want[COMP_XBRIDGE_PLANE_COUNT] = {};
+	bool ok[COMP_XBRIDGE_PLANE_COUNT] = {};
+	uint32_t lw[COMP_XBRIDGE_PLANE_COUNT] = {};
+	uint32_t lh[COMP_XBRIDGE_PLANE_COUNT] = {};
+	struct xb_plane_box damage[COMP_XBRIDGE_PLANE_COUNT] = {};
+	bool any_pending = false;
+	bool any_want = false;
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		auto &pl = xb->plane[p];
+		if (!pl.chg_pending) {
+			continue;
+		}
+		any_pending = true;
+		xb_plane_limits(pl.src_w, pl.src_h, pl.alloc_w, pl.alloc_h, &lw[p], &lh[p]);
+		want[p] =
+		    pl.live && pl.src_bound && pl.src12 != nullptr && !pl.dmg_failed && pl.dmg_ref != nullptr &&
+		    pl.dmg_flags != nullptr && pl.dmg_readback != nullptr &&
+		    xb_plane_probe_eligible(xb->dmg_on, xb->luid_same, pl.staged, pl.dmg_ref_valid, pl.dmg_ref_seq,
+		                            pl.chg_prev_seq, pl.stage_seq, pl.dmg_ref_w, pl.dmg_ref_h, lw[p], lh[p]) &&
+		    xb_damage_tiles(lw[p]) * xb_damage_tiles(lh[p]) <= pl.dmg_tiles_cap &&
+		    pl.dmg_ref->GetDesc().Format == pl.src12->GetDesc().Format;
+		any_want = any_want || want[p];
+	}
+	if (!any_pending) {
+		return;
+	}
+	if (any_want && xb->dmg_on) {
+		xb_damage_probe(xb, seq, want, lw, lh, ok, damage);
+	}
+	for (uint32_t p = 0; p < COMP_XBRIDGE_PLANE_COUNT; p++) {
+		if (!xb->plane[p].chg_pending) {
+			continue;
+		}
+		const enum xb_plane_change_outcome o =
+		    !ok[p] ? XB_CHANGE_FALLBACK
+		           : (xb_plane_box_empty(&damage[p]) ? XB_CHANGE_IDENTICAL : XB_CHANGE_DAMAGED);
+		xb_plane_apply_change(xb, p, o, &damage[p], /*recording=*/true);
+	}
+}
+
 extern "C" void
 comp_xbridge_stage_plane(
     struct comp_xbridge *xb, uint32_t plane, uint64_t content_seq, int32_t x, int32_t y, uint32_t w, uint32_t h)
@@ -1659,7 +2291,31 @@ comp_xbridge_stage_plane(
 	 * lets a slot that sat out several changes catch up in one copy instead of
 	 * being left partially updated.
 	 */
-	if (content_seq != pl.stage_seq || !pl.staged) {
+	const bool changed = content_seq != pl.stage_seq;
+	// A change no submit resolved before this one replaced it: resolve it by the
+	// old rule now. No reference update can be recorded here, so the reference
+	// is invalid until the next submit refills it.
+	if (changed && pl.chg_pending) {
+		xb_plane_apply_change(xb, plane, XB_CHANGE_FALLBACK, nullptr, /*recording=*/false);
+	}
+	if (changed && xb->dmg_on && !pl.dmg_failed) {
+		/*
+		 * DXR_XB_PLANE_DAMAGE: do not fold the caller's box into the slots yet.
+		 * The next submit compares the new pixels with the last accepted ones
+		 * and resolves the change from that (xb_damage_resolve), or by the rule
+		 * below when it cannot.
+		 */
+		pl.chg_pending = true;
+		pl.chg_prev_seq = pl.stage_seq;
+		pl.chg_x = x;
+		pl.chg_y = y;
+		pl.chg_w = w;
+		pl.chg_h = h;
+		pl.chg_ps_x = pl.stage_x;
+		pl.chg_ps_y = pl.stage_y;
+		pl.chg_ps_w = pl.stage_w;
+		pl.chg_ps_h = pl.stage_h;
+	} else if ((changed || !pl.staged) && !pl.chg_pending) {
 		for (int i = 0; i < XB_EGRESS_RING; i++) {
 			xb_plane_pend(pl, i, pl.last_x, pl.last_y, pl.last_w, pl.last_h);
 			xb_plane_pend(pl, i, x, y, w, h);
@@ -1751,7 +2407,7 @@ comp_xbridge_get_plane_srv(struct comp_xbridge *xb, int32_t slot, uint32_t plane
 	 * back to the previous publish, or skips); compositing anyway puts one
 	 * frame's 2D over another frame's 3D.
 	 */
-	if (want_seq != 0 && pl.slot_seq[slot] != want_seq) {
+	if (!xb_plane_slot_holds(pl.slot_seq[slot], pl.slot_prev_seq[slot], want_seq)) {
 		return nullptr;
 	}
 	return pl.eg_srv[slot];
@@ -1771,7 +2427,7 @@ comp_xbridge_get_plane_resource(struct comp_xbridge *xb, int32_t slot, uint32_t 
 	// The same #918 review F3 stale-plane test the SRV twin runs, and for the
 	// same reason — a later submit rewriting the plane under this weave would
 	// otherwise put one frame's 2D over another frame's 3D.
-	if (want_seq != 0 && pl.slot_seq[slot] != want_seq) {
+	if (!xb_plane_slot_holds(pl.slot_seq[slot], pl.slot_prev_seq[slot], want_seq)) {
 		return nullptr;
 	}
 	return pl.eg_12[slot];
@@ -1822,6 +2478,32 @@ comp_xbridge_take_plane_stats(struct comp_xbridge *xb,
 	if (out_half_rate != nullptr) {
 		*out_half_rate = half;
 	}
+}
+
+extern "C" void
+comp_xbridge_take_plane_damage_stats(struct comp_xbridge *xb,
+                                     uint32_t plane,
+                                     struct comp_xbridge_plane_damage_stats *out)
+{
+	if (out == nullptr) {
+		return;
+	}
+	*out = {};
+	if (xb == nullptr || plane >= COMP_XBRIDGE_PLANE_COUNT) {
+		return;
+	}
+	auto &pl = xb->plane[plane];
+	out->probes = pl.dmg_probes;
+	out->identical = pl.dmg_identical;
+	out->timeouts = pl.dmg_timeouts;
+	out->wait_us_mean = pl.dmg_waits != 0 ? pl.dmg_wait_ns_sum / pl.dmg_waits / 1000u : 0;
+	out->wait_us_max = pl.dmg_wait_ns_max / 1000u;
+	pl.dmg_probes = 0;
+	pl.dmg_identical = 0;
+	pl.dmg_timeouts = 0;
+	pl.dmg_waits = 0;
+	pl.dmg_wait_ns_sum = 0;
+	pl.dmg_wait_ns_max = 0;
 }
 
 extern "C" uint64_t
@@ -1892,6 +2574,7 @@ xb_record_plane(struct comp_xbridge *xb, uint32_t p, uint64_t seq, int xa, int e
 			D3D12_TEXTURE_COPY_LOCATION from = sub_loc(pl.eg_12[src]);
 			xb->cons_list->CopyTextureRegion(&dst, (UINT)b.x, (UINT)b.y, 0, &from, &box);
 			pl.slot_seq[eg] = pl.slot_seq[src];
+			pl.slot_prev_seq[eg] = pl.slot_prev_seq[src];
 			pl.slot_copy_n[eg] = pl.slot_copy_n[src];
 			pl.pend_x[eg] = pl.pend_x[src];
 			pl.pend_y[eg] = pl.pend_y[src];
@@ -1951,6 +2634,8 @@ xb_record_plane(struct comp_xbridge *xb, uint32_t p, uint64_t seq, int xa, int e
 	}
 
 	pl.slot_seq[eg] = pl.stage_seq;
+	// New pixels: whatever this slot was relabelled from no longer describes it.
+	pl.slot_prev_seq[eg] = 0;
 	pl.slot_copy_n[eg] = ++pl.copy_n;
 	pl.pend_w[eg] = 0;
 	pl.pend_h[eg] = 0;
@@ -2192,6 +2877,194 @@ xb_watchdog_entry(void *arg)
 	return nullptr;
 }
 
+
+/*
+ *
+ * Pixel-true damage probe (DXR_XB_PLANE_DAMAGE) — setup.
+ *
+ */
+
+/*!
+ * The compare pass: one 32x8 group per 32x32 tile, four rows per thread, an
+ * exact compare of the loaded bits, one uint per tile (1 = differs). Every
+ * tile's flag is written, so the buffer needs no clear. The tile edge is
+ * XB_DAMAGE_TILE; the numthreads and the strides below must match it.
+ */
+static const char *const XB_DAMAGE_HLSL = R"(
+cbuffer C : register(b0) { uint g_w; uint g_h; uint g_tiles_x; uint g_pad; };
+Texture2D<float4> g_src : register(t0);
+Texture2D<float4> g_ref : register(t1);
+RWByteAddressBuffer g_flags : register(u0);
+groupshared uint s_diff;
+[numthreads(32, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+	if (gi == 0) { s_diff = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	uint x = gid.x * 32 + gtid.x;
+	uint d = 0;
+	if (x < g_w) {
+		[unroll] for (uint r = 0; r < 4; r++) {
+			uint y = gid.y * 32 + gtid.y + r * 8;
+			if (y < g_h) {
+				uint4 a = asuint(g_src.Load(int3(x, y, 0)));
+				uint4 b = asuint(g_ref.Load(int3(x, y, 0)));
+				if (any(a != b)) { d = 1; }
+			}
+		}
+	}
+	if (d != 0) { InterlockedOr(s_diff, 1u); }
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0) { g_flags.Store((gid.y * g_tiles_x + gid.x) * 4, s_diff); }
+}
+)";
+static_assert(XB_DAMAGE_TILE == 32u, "XB_DAMAGE_HLSL is written for 32 px tiles");
+
+//! Release the bridge-wide probe objects (never the per-plane ones, and never
+//! the event). Only on a path where nothing of them can still be in flight.
+static void
+xb_damage_release(struct comp_xbridge *xb)
+{
+	safe_release(xb->dmg_heap);
+	safe_release(xb->dmg_pso);
+	safe_release(xb->dmg_rs);
+	safe_release(xb->dmg_list);
+	for (int i = 0; i < XB_DMG_ALLOC_RING; i++) {
+		safe_release(xb->dmg_alloc[i]);
+	}
+	safe_release(xb->dmg_fence);
+	safe_release(xb->dmg_q);
+}
+
+/*!
+ * Stand the probe up on the producer device: compute queue, allocators, list,
+ * fence, event, root signature, the compare shader (compiled once, here) and its
+ * PSO, and a shader-visible heap with two SRVs per plane per allocator. Any
+ * failure leaves the probe off for this bridge, with one WARN carrying the
+ * HRESULT; the bridge itself is unaffected. Not called for a same-adapter
+ * bridge or with DXR_XB_PLANE_DAMAGE=0.
+ */
+static void
+xb_damage_init(struct comp_xbridge *xb)
+{
+	HRESULT hr = S_OK;
+	const char *what = "compute queue";
+	ID3DBlob *cs = nullptr;
+	ID3DBlob *err = nullptr;
+	ID3DBlob *sig = nullptr;
+
+	{
+		D3D12_COMMAND_QUEUE_DESC qd{};
+		qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+		hr = xb->prod_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue),
+		                                      reinterpret_cast<void **>(&xb->dmg_q));
+	}
+	for (int i = 0; SUCCEEDED(hr) && i < XB_DMG_ALLOC_RING; i++) {
+		what = "compute allocator";
+		hr = xb->prod_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
+		                                          __uuidof(ID3D12CommandAllocator),
+		                                          reinterpret_cast<void **>(&xb->dmg_alloc[i]));
+	}
+	if (SUCCEEDED(hr)) {
+		what = "compute list";
+		hr = xb->prod_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, xb->dmg_alloc[0], nullptr,
+		                                     __uuidof(ID3D12GraphicsCommandList),
+		                                     reinterpret_cast<void **>(&xb->dmg_list));
+		if (SUCCEEDED(hr)) {
+			xb->dmg_list->Close();
+		}
+	}
+	if (SUCCEEDED(hr)) {
+		what = "fence";
+		hr = xb->prod_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+		                               reinterpret_cast<void **>(&xb->dmg_fence));
+	}
+	if (SUCCEEDED(hr)) {
+		what = "event";
+		xb->dmg_event = CreateEventEx(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
+		if (xb->dmg_event == nullptr) {
+			hr = HRESULT_FROM_WIN32(GetLastError());
+		}
+	}
+	if (SUCCEEDED(hr)) {
+		what = "shader compile";
+		hr = D3DCompile(XB_DAMAGE_HLSL, strlen(XB_DAMAGE_HLSL), "xb_damage", nullptr, nullptr, "main", "cs_5_0",
+		                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
+		if (FAILED(hr) && err != nullptr) {
+			U_LOG_W("%s: damage probe shader: %.*s", XB_TAG(xb), (int)err->GetBufferSize(),
+			        static_cast<const char *>(err->GetBufferPointer()));
+		}
+	}
+	if (SUCCEEDED(hr)) {
+		what = "root signature";
+		D3D12_DESCRIPTOR_RANGE range{};
+		range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		range.NumDescriptors = 2;
+		range.BaseShaderRegister = 0;
+		range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+		D3D12_ROOT_PARAMETER rp[3] = {};
+		rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		rp[0].Constants.ShaderRegister = 0;
+		rp[0].Constants.Num32BitValues = 4;
+		rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		rp[1].DescriptorTable.NumDescriptorRanges = 1;
+		rp[1].DescriptorTable.pDescriptorRanges = &range;
+		rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		rp[2].Descriptor.ShaderRegister = 0;
+		rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		D3D12_ROOT_SIGNATURE_DESC rs{};
+		rs.NumParameters = 3;
+		rs.pParameters = rp;
+		safe_release(err);
+		hr = D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+		if (SUCCEEDED(hr)) {
+			hr = xb->prod_dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+			                                       __uuidof(ID3D12RootSignature),
+			                                       reinterpret_cast<void **>(&xb->dmg_rs));
+		}
+	}
+	if (SUCCEEDED(hr)) {
+		what = "pipeline state";
+		D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = xb->dmg_rs;
+		pd.CS.pShaderBytecode = cs->GetBufferPointer();
+		pd.CS.BytecodeLength = cs->GetBufferSize();
+		hr = xb->prod_dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState),
+		                                              reinterpret_cast<void **>(&xb->dmg_pso));
+	}
+	if (SUCCEEDED(hr)) {
+		what = "descriptor heap";
+		D3D12_DESCRIPTOR_HEAP_DESC hd{};
+		hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		hd.NumDescriptors = XB_DMG_ALLOC_RING * COMP_XBRIDGE_PLANE_COUNT * 2;
+		hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		hr = xb->prod_dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+		                                        reinterpret_cast<void **>(&xb->dmg_heap));
+		if (SUCCEEDED(hr)) {
+			xb->dmg_desc_inc =
+			    xb->prod_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		}
+	}
+	safe_release(cs);
+	safe_release(err);
+	safe_release(sig);
+
+	if (FAILED(hr)) {
+		char b[32];
+		U_LOG_W(
+		    "%s: plane damage probe unavailable — its %s failed %s; plane changes are transported by the "
+		    "caller's box as before (DXR_XB_PLANE_DAMAGE)",
+		    XB_TAG(xb), what, xb_hr(hr, b, sizeof(b)));
+		// Nothing has been submitted on any of these.
+		xb_damage_release(xb);
+		safe_close(xb->dmg_event);
+		xb->dmg_on = false;
+		return;
+	}
+	xb->dmg_on = true;
+}
 
 /*
  *
@@ -2631,6 +3504,24 @@ comp_xbridge_create(const struct comp_xbridge_info *info, struct comp_xbridge **
 		    "and both GPU-side waits are direct queue waits. Planes are refused on this path "
 		    "(#918 D12-3a)",
 		    XB_TAG(xb));
+	}
+
+	/*
+	 * DXR_XB_PLANE_DAMAGE (default on, read once): judge a plane's content
+	 * change by its pixels before transporting it. Only where there is a link
+	 * to save.
+	 */
+	{
+		const char *e = getenv("DXR_XB_PLANE_DAMAGE");
+		const bool off = e != nullptr && e[0] == '0';
+		if (off) {
+			U_LOG_W(
+			    "%s: plane damage probe off (DXR_XB_PLANE_DAMAGE=0) — plane changes are transported by "
+			    "the caller's box",
+			    XB_TAG(xb));
+		} else if (!xb->luid_same) {
+			xb_damage_init(xb);
+		}
 	}
 
 	xb->quit.store(false);
@@ -3670,6 +4561,17 @@ comp_xbridge_submit(struct comp_xbridge *xb,
 		return;
 	}
 
+	/*
+	 * DXR_XB_PLANE_DAMAGE — resolve the planes' content changes BEFORE any plane
+	 * copy is recorded, and only now: past every early-out above, so a probe
+	 * that is submitted is always followed by this frame's leg 1, whose producer
+	 * queue waits on it (below). That one wait is what keeps the reference
+	 * ordered (written on the producer queue only after the compare read it) and
+	 * puts the compare's read of the source under the app's back-fence on
+	 * f_xa_prod. Planes with no pending change cost nothing here.
+	 */
+	xb_damage_resolve(xb, seq);
+
 	// Every resource here is COMMON and implicitly promotes to
 	// COPY_SOURCE/COPY_DEST on a copy queue — no barriers, and D3D11-shared
 	// resources must stay in COMMON anyway.
@@ -3721,6 +4623,12 @@ comp_xbridge_submit(struct comp_xbridge *xb,
 
 	// --- leg 1: app adapter -> cross-adapter ring -------------------------
 	xb->prod_q->Wait(xb->f_app_prod, seq);
+	// The damage probe's compare must finish before this queue rewrites the
+	// reference it read (see xb_damage_resolve above).
+	if (xb->dmg_val > xb->dmg_prod_waited) {
+		xb->prod_q->Wait(xb->dmg_fence, xb->dmg_val);
+		xb->dmg_prod_waited = xb->dmg_val;
+	}
 	{
 		ID3D12CommandList *l[] = {xb->prod_list};
 		xb->prod_q->ExecuteCommandLists(1, l);
@@ -4208,7 +5116,8 @@ comp_xbridge_quiesce(struct comp_xbridge *xb)
 	if (!xb_drain_fence(xb, xb->f_xa_prod, xb->prod_submit_seq.load(std::memory_order_acquire),
 	                    "teardown producer") ||
 	    !xb_drain_fence(xb, xb->f_out_cons, xb->last_submit_seq.load(std::memory_order_acquire),
-	                    "teardown consumer")) {
+	                    "teardown consumer") ||
+	    !xb_drain_fence(xb, xb->dmg_fence, xb->dmg_val, "teardown damage probe")) {
 		xb->drain_failed = true;
 	}
 
@@ -4373,6 +5282,11 @@ comp_xbridge_destroy(struct comp_xbridge **xb_ptr)
 	safe_release(xb->f_app_prod);
 	safe_release(xb->f_app);
 	safe_close(xb->f_app_h);
+
+	xb_damage_release(xb);
+	// Closed only here: the drain in quiesce reached the probe fence, so no
+	// SetEventOnCompletion can still target it. The leak path above keeps it.
+	safe_close(xb->dmg_event);
 
 	safe_release(xb->cons_list);
 	safe_release(xb->prod_list);

@@ -330,6 +330,218 @@ xb_plane_catchup_source(const uint64_t *slot_seq, const uint64_t *slot_copy_n, i
 	return best;
 }
 
+
+/*
+ *
+ * Pixel-true damage (DXR_XB_PLANE_DAMAGE).
+ *
+ * The caller's content seq is a hash of swapchain image indices and layer rects,
+ * never of pixels, and its box is the union of the layer rects. An app that
+ * re-acquires and redraws an identical full-window UI layer every frame therefore
+ * looks like a full-window change on every frame: 33 MB per hop per frame at 4K.
+ * The bridge compares the new source with a producer-local reference of the last
+ * accepted generation, tile by tile, and resolves the change from that instead.
+ * The rules below are what it does with the answer.
+ *
+ */
+
+//! Edge of one damage tile, in plane pixels. The compare shader's group covers
+//! exactly one tile, so the two must agree.
+#define XB_DAMAGE_TILE 32u
+
+//! Tiles needed to cover @p extent pixels along one axis.
+static inline uint32_t
+xb_damage_tiles(uint32_t extent)
+{
+	return (extent + XB_DAMAGE_TILE - 1u) / XB_DAMAGE_TILE;
+}
+
+//! How a staged content change was resolved.
+enum xb_plane_change_outcome
+{
+	/*!
+	 * No pixel answer (no reference, probe unavailable, timed out or failed):
+	 * exactly the pre-probe rule, every slot owes the old box plus the caller's.
+	 */
+	XB_CHANGE_FALLBACK,
+	//! The new generation is pixel-identical to the previous one: relabel.
+	XB_CHANGE_IDENTICAL,
+	//! Some tiles differ: every slot owes their bounding box, nothing else.
+	XB_CHANGE_DAMAGED,
+};
+
+/*!
+ * Whether a content change may be answered by the pixel probe.
+ *
+ * The reference must hold exactly the previous generation (@p ref_seq ==
+ * @p prev_seq) over exactly the extent the probe will compare (@p ref_w x
+ * @p ref_h == the plane's transportable extent): a reference filled before a
+ * resize, a re-bind or an invalidate describes other pixels, and comparing
+ * against it would declare damage, or worse identity, about pixels it never
+ * held. A same-adapter bridge has no link to save, so it never probes.
+ */
+static inline bool
+xb_plane_probe_eligible(bool enabled,
+                        bool same_adapter,
+                        bool staged,
+                        bool ref_valid,
+                        uint64_t ref_seq,
+                        uint64_t prev_seq,
+                        uint64_t new_seq,
+                        uint32_t ref_w,
+                        uint32_t ref_h,
+                        uint32_t lim_w,
+                        uint32_t lim_h)
+{
+	return enabled && !same_adapter && staged && ref_valid && prev_seq != 0 && new_seq != 0 &&
+	       new_seq != prev_seq && ref_seq == prev_seq && lim_w != 0 && lim_h != 0 && ref_w == lim_w &&
+	       ref_h == lim_h;
+}
+
+/*!
+ * The damage box from the probe's per-tile flags: the bounding box of every
+ * tile whose flag is non-zero, clamped to the transportable extent
+ * @p lim_w x @p lim_h. Empty when no tile differs.
+ *
+ * @p flags is row-major, @p tiles_x per row, and must cover
+ * `xb_damage_tiles(lim_w) x xb_damage_tiles(lim_h)` tiles. One box rather than a
+ * list because the slots owe one box each (F4's accumulator); a top bar plus a
+ * bottom dock that both change still gives the whole window, which is today's
+ * cost, never more.
+ */
+static inline struct xb_plane_box
+xb_plane_damage_from_tiles(const uint32_t *flags, uint32_t tiles_x, uint32_t lim_w, uint32_t lim_h)
+{
+	struct xb_plane_box out = {0, 0, 0, 0};
+	if (flags == 0 || tiles_x == 0 || lim_w == 0 || lim_h == 0) {
+		return out;
+	}
+	const uint32_t tx = xb_damage_tiles(lim_w);
+	const uint32_t ty = xb_damage_tiles(lim_h);
+	const uint32_t nx = tx < tiles_x ? tx : tiles_x;
+	uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+	bool any = false;
+	for (uint32_t y = 0; y < ty; y++) {
+		for (uint32_t x = 0; x < nx; x++) {
+			if (flags[y * tiles_x + x] != 0) {
+				any = true;
+				x0 = x < x0 ? x : x0;
+				y0 = y < y0 ? y : y0;
+				x1 = x + 1 > x1 ? x + 1 : x1;
+				y1 = y + 1 > y1 ? y + 1 : y1;
+			}
+		}
+	}
+	if (!any) {
+		return out;
+	}
+	const struct xb_plane_box raw = {(int32_t)(x0 * XB_DAMAGE_TILE), (int32_t)(y0 * XB_DAMAGE_TILE),
+	                                 (x1 - x0) * XB_DAMAGE_TILE, (y1 - y0) * XB_DAMAGE_TILE};
+	return xb_plane_box_clamp(&raw, lim_w, lim_h);
+}
+
+/*!
+ * What a resolved content change does to the plane's boxes.
+ *
+ * @param last The box the previous generation's content occupied (the caller's).
+ * @param caller The caller's box for the new generation.
+ * @param damage The probe's damage box (DAMAGED only).
+ * @param prev_staged The staged box before this change.
+ * @param cur_staged The staged box the caller set with this change.
+ * @param[out] owe_add What EVERY slot's owed box grows by.
+ * @param[out] staged The staged box the submit folds into the write slot.
+ * @param[out] new_last What the plane records as the content's box.
+ *
+ * - FALLBACK is the F4 rule unchanged: owe `last ∪ caller`, stage the caller's.
+ * - DAMAGED owes the damage ONLY, and that is not a weakening of F4: the probe
+ *   compared the whole transportable extent, so pixels the content vacated are
+ *   in the damage like any other changed pixel. `last` stays the CALLER's box,
+ *   so a later frame that falls back is still covered.
+ * - IDENTICAL owes nothing and keeps the previous staged box (the slots that
+ *   are behind still owe what they owed; a stage box is folded only into a slot
+ *   being copied anyway). `last` grows to cover both boxes, because the same
+ *   pixels were described by both.
+ */
+static inline void
+xb_plane_resolve_change(enum xb_plane_change_outcome o,
+                        const struct xb_plane_box *last,
+                        const struct xb_plane_box *caller,
+                        const struct xb_plane_box *damage,
+                        const struct xb_plane_box *prev_staged,
+                        const struct xb_plane_box *cur_staged,
+                        struct xb_plane_box *owe_add,
+                        struct xb_plane_box *staged,
+                        struct xb_plane_box *new_last)
+{
+	const struct xb_plane_box empty = {0, 0, 0, 0};
+	switch (o) {
+	case XB_CHANGE_IDENTICAL:
+		*owe_add = empty;
+		*staged = *prev_staged;
+		*new_last = *last;
+		xb_plane_box_union(new_last, caller);
+		return;
+	case XB_CHANGE_DAMAGED:
+		*owe_add = *damage;
+		*staged = *damage;
+		*new_last = *caller;
+		return;
+	case XB_CHANGE_FALLBACK:
+	default:
+		*owe_add = *last;
+		xb_plane_box_union(owe_add, caller);
+		*staged = *cur_staged;
+		*new_last = *caller;
+		return;
+	}
+}
+
+/*!
+ * IDENTICAL — relabel every slot that holds exactly the previous generation
+ * @p prev_seq with @p new_seq. Its pixels ARE the new generation; what it owes,
+ * if anything, it still owes. A slot on any other generation is left alone: its
+ * pixels are not the previous generation's, so they are not the new one's
+ * either, and its owed box already covers the difference.
+ *
+ * @p slot_prev_seq receives the label each relabelled slot had, so a reader
+ * that took the slot's recipe just before the relabel still finds the pixels it
+ * asked for (@ref xb_plane_slot_holds).
+ *
+ * @return a bit per relabelled slot.
+ */
+static inline uint32_t
+xb_plane_relabel_slots(uint64_t *slot_seq, uint64_t *slot_prev_seq, int ring, uint64_t prev_seq, uint64_t new_seq)
+{
+	uint32_t mask = 0;
+	if (prev_seq == 0 || new_seq == 0 || prev_seq == new_seq) {
+		return 0;
+	}
+	for (int i = 0; i < ring; i++) {
+		if (slot_seq[i] == prev_seq) {
+			slot_prev_seq[i] = prev_seq;
+			slot_seq[i] = new_seq;
+			mask |= 1u << (uint32_t)i;
+		}
+	}
+	return mask;
+}
+
+/*!
+ * #918 review F3 with relabelling — whether a slot holds the pixels a reader's
+ * recipe asked for. @p want_seq 0 skips the test. Otherwise the slot must carry
+ * @p want_seq, or carry it as the label it had before its latest relabel (the
+ * same pixels, proven by the probe). A slot that was COPIED into since has its
+ * @p slot_prev_seq cleared, so a stale recipe is still refused.
+ */
+static inline bool
+xb_plane_slot_holds(uint64_t slot_seq, uint64_t slot_prev_seq, uint64_t want_seq)
+{
+	if (slot_seq == 0) {
+		return false;
+	}
+	return want_seq == 0 || want_seq == slot_seq || (slot_prev_seq != 0 && want_seq == slot_prev_seq);
+}
+
 #ifdef __cplusplus
 }
 #endif
