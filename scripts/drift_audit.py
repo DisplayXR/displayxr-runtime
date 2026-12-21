@@ -31,6 +31,10 @@ authenticated.
     python3 scripts/drift_audit.py --emit-issues  # open/update a de-duped
                                                   # issue on each offending repo
 
+    python3 scripts/drift_audit.py spec-floor --scan FILE [--declared X.Y.Z]
+                                                  # one consumer's spec floor:
+                                                  # see spec_floor_main()
+
 ``--dry-run`` is the default-safe mode for local runs; the weekly workflow uses
 ``--emit-issues``. Network access is isolated behind ``gh_raw`` / ``list_tags``
 so the check functions are pure and unit-testable.
@@ -647,6 +651,39 @@ def first_release_with_spec(ext: str, want: int, tags: list[str]) -> str | None:
     return best
 
 
+def spec_floor_for(ext: str, want: int, tags: list[str]) -> tuple[str, str]:
+    """The first runtime release serving ``XR_DXR_<ext>`` spec ``want``.
+
+    Returns ``(status, value)``. ``status`` is one of:
+
+    * ``"ok"``            -- ``value`` is that release tag.
+    * ``"gone"``          -- runtime HEAD no longer ships the extension header.
+    * ``"unsatisfiable"`` -- runtime HEAD is below ``want``; ``value`` is HEAD's spec.
+    * ``"unreleased"``    -- HEAD serves it but no release tag does yet.
+
+    The single place both the weekly audit (check_consumer_floors) and the
+    one-consumer ``spec-floor`` command turn a requirement into a floor, so a
+    release gate and the audit cannot disagree about the same header.
+    """
+    have = runtime_spec(ext)
+    if have is None:
+        return "gone", ""
+    if have < want:
+        return "unsatisfiable", str(have)
+    tag = first_release_with_spec(ext, want, tags)
+    if tag is None:
+        return "unreleased", ""
+    return "ok", tag
+
+
+def release_tags() -> list[str]:
+    """The runtime's vX.Y.Z release tags, oldest first."""
+    return sorted(
+        (t for t in list_tags("displayxr-runtime") if SEMVER_TAG.match(t)),
+        key=semver_key,
+    )
+
+
 def check_unregistered_pins(report: Report) -> None:
     """Runtime pins that exist downstream but no downstream-pins.json track claims (#1247).
 
@@ -711,10 +748,7 @@ def check_consumer_floors(report: Report) -> None:
     manifest = json.loads((REPO_ROOT / "downstream-pins.json").read_text())
     floors = manifest.get("consumer_floors", {})
 
-    tags = sorted(
-        (t for t in list_tags("displayxr-runtime") if SEMVER_TAG.match(t)),
-        key=semver_key,
-    )
+    tags = release_tags()
     if not tags:
         report.note("consumer-floors: could not list runtime release tags — skipped")
         return
@@ -785,26 +819,25 @@ def check_consumer_floors(report: Report) -> None:
         # 2. Can the runtime still serve it?
         derived: list[tuple[str, str]] = []
         for ext, want in sorted(requires.items()):
-            have = runtime_spec(ext)
-            if have is None:
+            status, value = spec_floor_for(ext, want, tags)
+            if status == "gone":
                 report.add(
                     repo,
                     "consumer-floor-extension-gone",
                     f"requires XR_DXR_{ext} spec {want} but the runtime no longer "
                     f"ships that extension header",
                 )
-                continue
-            if have < want:
+            elif status == "unsatisfiable":
                 report.add(
                     repo,
                     "consumer-floor-unsatisfiable",
                     f"requires XR_DXR_{ext} spec {want} but runtime HEAD is at "
-                    f"spec {have} — the runtime cannot serve this consumer",
+                    f"spec {value} — the runtime cannot serve this consumer",
                 )
-                continue
-            tag = first_release_with_spec(ext, want, tags)
-            if tag:
-                derived.append((tag, f"XR_DXR_{ext} spec {want}"))
+            elif status == "ok":
+                derived.append((value, f"XR_DXR_{ext} spec {want}"))
+            # "unreleased": HEAD serves it, no release yet -- nothing to compare
+            # a declared floor against until the next release (same as before).
 
         # A behavioural floor is one the spec derivation above CANNOT reach: a runtime
         # change that bumped no SPEC_VERSION but that the shipped consumer still needs.
@@ -1054,7 +1087,112 @@ def emit_aggregate_issue(by_repo: dict[str, list[Finding]]) -> bool:
 # --------------------------------------------------------------------------
 
 
+def spec_floor_main(argv: list[str]) -> int:
+    """``drift_audit.py spec-floor``: one consumer's spec floor, for a release gate.
+
+    The weekly audit only REPORTS an understated floor, after the consumer has
+    shipped. A consumer's own release lane can refuse to ship one instead, with
+    the same derivation (spec_floor_for), by running this file directly: it is
+    stdlib-only and needs nothing but ``gh`` with a token that can read the
+    public runtime repo.
+
+        drift_audit.py spec-floor --scan installer/runtime-required-specs.h --declared 2.62.0
+
+    ``--scan`` reads ``#define XR_DXR_<ext>_SPEC_VERSION <n>`` lines from local
+    files (the highest wins per extension); ``--require ext=n`` adds one by hand.
+    Prints one line per requirement and the floor (the latest of them).
+
+    Exit 0: every requirement is in a release and ``--declared`` (if given) is
+    at or above the floor. A HIGHER declared floor passes -- a consumer may
+    depend on runtime behaviour no spec version records.
+    Exit 1: ``--declared`` is below the floor, or a requirement is in no runtime
+    release (gone, above HEAD, or on HEAD but not released yet).
+    Exit 2: usage error, an unreadable file, no requirements, or the runtime's
+    tags could not be listed -- a gate that cannot decide must not pass.
+    """
+    ap = argparse.ArgumentParser(prog="drift_audit.py spec-floor", description=spec_floor_main.__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--scan", action="append", default=[], metavar="FILE",
+                    help="file to read XR_DXR_<ext>_SPEC_VERSION #defines from (repeatable)")
+    ap.add_argument("--require", action="append", default=[], metavar="EXT=N",
+                    help="one requirement by hand, e.g. weave=8 (repeatable)")
+    ap.add_argument("--declared", metavar="X.Y.Z",
+                    help="the consumer's advertised minimum runtime; fail if below the floor")
+    args = ap.parse_args(argv)
+
+    requires: dict[str, int] = {}
+    for path in args.scan:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"spec-floor: cannot read {path}: {e}", file=sys.stderr)
+            return 2
+        found = _dxr_specs(text)
+        if not found:
+            print(f"spec-floor: {path} has no XR_DXR_<ext>_SPEC_VERSION #define", file=sys.stderr)
+            return 2
+        for ext, ver in found.items():
+            requires[ext] = max(requires.get(ext, 0), ver)
+    for item in args.require:
+        m = re.fullmatch(r"([A-Za-z0-9_]+)=(\d+)", item)
+        if not m:
+            print(f"spec-floor: --require wants EXT=N, got {item!r}", file=sys.stderr)
+            return 2
+        ext = m.group(1).lower()
+        requires[ext] = max(requires.get(ext, 0), int(m.group(2)))
+    if not requires:
+        print("spec-floor: no requirements (give --scan or --require)", file=sys.stderr)
+        return 2
+    declared = None
+    if args.declared is not None:
+        declared = semver_key("v" + args.declared.lstrip("v"))
+        if declared is None:
+            print(f"spec-floor: --declared must be X.Y.Z, got {args.declared!r}", file=sys.stderr)
+            return 2
+
+    tags = release_tags()
+    if not tags:
+        print("spec-floor: could not list displayxr-runtime release tags", file=sys.stderr)
+        return 2
+
+    bad = False
+    derived: list[tuple[str, str]] = []
+    for ext, want in sorted(requires.items()):
+        what = f"XR_DXR_{ext} spec {want}"
+        status, value = spec_floor_for(ext, want, tags)
+        if status == "ok":
+            print(f"  {what}: first released in {value}")
+            derived.append((value, what))
+        else:
+            bad = True
+            reason = {
+                "gone": "the runtime no longer ships this extension",
+                "unsatisfiable": f"runtime HEAD is only at spec {value}",
+                "unreleased": "runtime HEAD has it, but no release does yet",
+            }[status]
+            print(f"  {what}: NOT IN ANY RELEASE -- {reason}")
+    if derived:
+        floor_tag, floor_why = max(derived, key=lambda dv: semver_key(dv[0]))
+        print(f"spec floor: {floor_tag} ({floor_why})")
+        if declared is not None:
+            shown = args.declared.lstrip("v")
+            if declared < semver_key(floor_tag):
+                print(f"FAIL: declared minimum runtime {shown} is below the spec floor {floor_tag} "
+                      f"({floor_why}) -- users between the two are told the prerequisite is met "
+                      f"and get a broken install")
+                bad = True
+            else:
+                print(f"OK: declared minimum runtime {shown} >= spec floor {floor_tag}")
+    if bad and not derived:
+        print("FAIL: no requirement resolves to a runtime release")
+    elif bad and declared is None:
+        print("FAIL: a requirement is in no runtime release")
+    return 1 if bad else 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["spec-floor"]:
+        return spec_floor_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="print only, never emit issues")
     ap.add_argument("--emit-issues", action="store_true", help="open/update issues on offenders")
