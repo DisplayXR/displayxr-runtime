@@ -1934,6 +1934,121 @@ TEST_CASE("core: conv_hint_interest prewarms the default tasks; nothing register
 	conv_fake_fini(&f);
 }
 
+TEST_CASE("core: the prewarmed provider fails, so the next candidate is prewarmed and v3 reads READY", "[conv_lanes]")
+{
+	// The DisplayXR Browser waits for READY before its first create. The hint
+	// prewarmed the first candidate; it failed (NeurD without its models), so
+	// selection fell through to the next one -- which nobody warmed: v3 read
+	// ACTIVATING forever and no stream was ever created to rebind.
+	conv_core_config cfg{};
+	cfg.alloc.alloc = cpu_alloc;
+	cfg.alloc.free = cpu_free;
+	cfg.prewarm_on = CONV_PREWARM_INTEREST;
+	cfg.tick_ms = 10;
+
+	conv_fake_provider l, o;
+	conv_fake_init(&l, "prov-module");
+	conv_fake_init(&o, "prov-open");
+	conv_fake_cap *lc =
+	    conv_fake_add_cap(&l, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	lc->warm_ms = 5;
+	lc->warm_end_state = XRT_CONV_STATE_FAILED; // fails, retryable 0
+	conv_fake_cap *oc =
+	    conv_fake_add_cap(&o, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	oc->warm_ms = 5;
+
+	auto add = [](conv_core *c, conv_fake_provider &f, uint32_t order) {
+		conv_provider_desc d{};
+		d.id = f.id;
+		d.probe_order = order;
+		d.enabled = true;
+		d.iface = &f.iface;
+		d.inst = conv_fake_inst(&f);
+		return conv_core_add_provider(c, &d);
+	};
+	auto state_of = [](conv_core *c, uint32_t provider) {
+		static conv_registry reg; // big; tests run serially
+		conv_core_copy_registry(c, &reg);
+		const int32_t ri = conv_registry_find_row(&reg, provider, 4);
+		return ri < 0 ? XRT_CONV_STATE_UNKNOWN : reg.rows[ri].rd.state;
+	};
+	auto warms = [](conv_fake_provider &f) {
+		os_mutex_lock(&f.mtx);
+		const uint64_t n = f.warms;
+		os_mutex_unlock(&f.mtx);
+		return n;
+	};
+
+	SECTION("the next candidate warms to READY")
+	{
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_ACTIVATING);
+
+		conv_core_hint_interest(c, 7, 0);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_READY; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		CHECK(conv_core_task_state(c, XRT_CONV_TASK_VIEWS_MONO) == XRT_CONV_STATE_READY);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		conv_core_destroy(&c);
+	}
+	SECTION("every candidate failing warms each once, never a loop")
+	{
+		oc->warm_end_state = XRT_CONV_STATE_FAILED;
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+
+		conv_core_hint_interest(c, 7, 0);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		sleep_ms(200); // 20 ticks
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_UNAVAILABLE);
+		conv_core_destroy(&c);
+	}
+	SECTION("PrewarmOn first-create: nothing before the first create, the fallback after it")
+	{
+		// The first create (another task) prewarms views-mono; its first
+		// candidate fails with no stream of that task to rebind.
+		cfg.prewarm_on = CONV_PREWARM_FIRST_CREATE;
+		cfg.prewarm_task_mask = 1ull << XRT_CONV_TASK_VIEWS_MONO;
+		conv_fake_provider d;
+		conv_fake_init(&d, "prov-depth");
+		conv_fake_cap *dc =
+		    conv_fake_add_cap(&d, 4, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+		dc->warm_ms = 5;
+		conv_core *c = nullptr;
+		REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+		REQUIRE(add(c, l, 50) == 0);
+		REQUIRE(add(c, o, 200) == 1);
+		REQUIRE(add(c, d, 300) == 2);
+		sleep_ms(100);
+		CHECK(warms(l) == 0u);
+		CHECK(warms(o) == 0u);
+
+		auto sd = stream_desc(XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_OUT_DEPTH, 0);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(c, 1, &sd, nullptr, &cr) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return state_of(c, 1) == XRT_CONV_STATE_READY; }, 2000));
+		CHECK(state_of(c, 0) == XRT_CONV_STATE_FAILED);
+		CHECK(warms(l) == 1u);
+		CHECK(warms(o) == 1u);
+		CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+		REQUIRE(conv_core_stream_destroy(c, cr.stream_id) == XRT_SUCCESS);
+		conv_core_destroy(&c);
+		conv_fake_fini(&d);
+	}
+	conv_fake_fini(&l);
+	conv_fake_fini(&o);
+}
+
 
 /*
  *
@@ -3629,6 +3744,355 @@ TEST_CASE("satellite: a failed host leaves tasks another live provider backs alo
 	conv_fake_fini(&fb);
 }
 
+namespace {
+
+//! The row's readiness record, copied out of the running core.
+conv_readiness
+row_rd(Core &core, uint32_t provider, uint32_t cap_id)
+{
+	static conv_registry reg; // big; tests run serially
+	conv_core_copy_registry(core.c, &reg);
+	const int32_t ri = conv_registry_find_row(&reg, provider, cap_id);
+	REQUIRE(ri >= 0);
+	return reg.rows[ri].rd;
+}
+
+uint64_t
+row_deadline(Core &core, uint32_t provider, uint32_t cap_id)
+{
+	const conv_readiness rd = row_rd(core, provider, cap_id);
+	return conv_readiness_next_deadline(&rd);
+}
+
+} // namespace
+
+TEST_CASE("satellite: a FAILED row follows its host's close for update; the respawn re-warms it", "[conv_lanes]")
+{
+	// The NeurD install that left the service on open-conversion: Restart
+	// Manager closed the host mid-warm, the cut-short warm replied first (a
+	// non-retryable failure), then the exit 20 arrived. The row used to stay
+	// FAILED with no timer, and selection fell through for good.
+	conv_fake_provider f;
+	conv_fake_init(&f, "sat");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	c->warm_ms = 5;
+	c->warm_end_state = XRT_CONV_STATE_FAILED; // the warm reply of the closing host
+	{
+		Core core(false);
+		FakeSat *sat = add_satellite(core, f, 100);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_VIEWS_MONO);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_FAILED; }, 2000));
+		{
+			const conv_readiness rd = row_rd(core, 0, 4);
+			REQUIRE_FALSE(rd.retryable);
+			REQUIRE(conv_readiness_next_deadline(&rd) == 0u);
+		}
+
+		// The updated binary warms fine.
+		os_mutex_lock(&f.mtx);
+		c->warm_end_state = 0;
+		os_mutex_unlock(&f.mtx);
+
+		sat->die(20); // CONV_HOST_EXIT_UPDATE
+		REQUIRE(wait_until([&] { return row_state(core, 0, 4) == XRT_CONV_STATE_WARMING; }, 2000));
+		CHECK(row_rd(core, 0, 4).reason == CONV_REASON_UPDATING);
+		CHECK(row_rd(core, 0, 4).crash_count == 0u);
+
+		sat->revive(); // the installer released the maintenance mutex
+		REQUIRE(wait_until([&] { return views_state(core) == XRT_CONV_STATE_READY; }, 2000));
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a FAILED row is retried once its provider reads retryable again", "[conv_lanes]")
+{
+	// The other half of the same incident: the respawned host probed while
+	// NeurD was being installed and read it absent (retryable). A failure
+	// recorded as not retryable must not outlive the provider saying so.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->warm_ms = 5;
+	c->warm_end_state = XRT_CONV_STATE_FAILED; // fails, retryable 0
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) >= 0);
+		conv_core_warm_task(core.c, XRT_CONV_TASK_DEPTH_MONO);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+
+		// Not retryable, and the provider agrees: no timer, however long.
+		sleep_ms(300);
+		{
+			const conv_readiness rd = row_rd(core, 0, 1);
+			CHECK(rd.state == XRT_CONV_STATE_FAILED);
+			CHECK_FALSE(rd.retryable);
+			CHECK(conv_readiness_next_deadline(&rd) == 0u);
+		}
+
+		// The provider now reads its module absent, retryable (the Leia
+		// provider's answer while NeurD is not found).
+		os_mutex_lock(&f.mtx);
+		c->state = XRT_CONV_STATE_ABSENT;
+		c->failure_reason = XRT_CONV_FAIL_MODEL;
+		c->retryable = 1;
+		os_mutex_unlock(&f.mtx);
+
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.state == XRT_CONV_STATE_FAILED); // still failed until the timer retries it
+		CHECK(rd.retryable);
+		CHECK(rd.backoff_ns == CONV_BACKOFF_FIRST_NS);
+		const uint64_t due = conv_readiness_next_deadline(&rd);
+		CHECK(due >= rd.failed_ns + CONV_BACKOFF_FIRST_NS);
+		CHECK(due <= rd.failed_ns + CONV_BACKOFF_FIRST_NS + 5 * CONV_NS_PER_S);
+
+		// Armed once: the poll keeps seeing the same answer and changes nothing.
+		sleep_ms(300);
+		CHECK(row_deadline(core, 0, 1) == due);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a retried row's warm is not failed again by the failure it is retrying", "[conv_lanes]")
+{
+	// A satellite's cached state moves only when its host reports: right
+	// after a retry submits the warm, it still reads the FAILED being
+	// retried. The poll took that for the warm's answer, failed the row again
+	// and doubled its backoff, then ignored the warm's READY (the row was
+	// FAILED): recovery waited for the next timer, up to 10 minutes.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_LOAD;
+	c->retryable = 1;
+	c->warm_ms = 400; // 40 ticks reading the stale FAILED
+	c->warm_recovers = true;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		REQUIRE(row_deadline(core, 0, 1) != 0u);
+
+		// The retry (`conv warm`: the timer's path without its 15 s).
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING);
+		sleep_ms(200); // mid-warm: the provider still reads FAILED
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_WARMING);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.backoff_ns == 0u);
+		CHECK(rd.retry_due_ns == 0u);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a first warm queued behind a failed sibling fails over at once (#2834)", "[conv_lanes]")
+{
+	// The views-mono and depth-video warms are queued on one provider; the
+	// first finds the module unusable and the provider reports every
+	// capability FAILED. Depth-video's own warm has not run, and it retries
+	// nothing: the row follows the provider within a tick, so selection moves
+	// on, instead of waiting for that warm to run and fail (or the watchdog,
+	// if the warm ahead of it hangs).
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *views =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	conv_fake_cap *depth =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	views->warm_ms = 1500; // the warm ahead, still running when the provider gives up
+	depth->warm_ms = 10;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 1000));
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING); // its warm queued behind views-mono's
+
+		conv_fake_set_state(&f, 4, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 500));
+		CHECK(f.warms == 1u); // depth-video's own warm has not started
+		CHECK(row_state(core, 0, 4) == XRT_CONV_STATE_FAILED);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a retryable network failure prewarms the same provider's next capability", "[conv_lanes]")
+{
+	// The video model cannot be downloaded (retryable, its backoff armed), and
+	// the same provider's photo model serves the task too. Selection falls
+	// through to it; it must warm, or a client waiting for READY before its
+	// first create waits forever.
+	conv_core_config cfg{};
+	cfg.alloc.alloc = cpu_alloc;
+	cfg.alloc.free = cpu_free;
+	cfg.prewarm_on = CONV_PREWARM_INTEREST;
+	cfg.prewarm_task_mask = 1ull << XRT_CONV_TASK_VIEWS_MONO;
+	cfg.tick_ms = 10;
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-open");
+	conv_fake_cap *video =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	video->warm_ms = 5;
+	video->warm_end_state = XRT_CONV_STATE_FAILED;
+	video->warm_end_reason = XRT_CONV_FAIL_NETWORK;
+	video->warm_end_retryable = 1;
+	conv_fake_cap *photo =
+	    conv_fake_add_cap(&f, 2, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	photo->warm_ms = 5;
+
+	conv_core *c = nullptr;
+	REQUIRE(conv_core_create(&cfg, &c) == XRT_SUCCESS);
+	conv_provider_desc d{};
+	d.id = f.id;
+	d.probe_order = 200;
+	d.enabled = true;
+	d.iface = &f.iface;
+	d.inst = conv_fake_inst(&f);
+	REQUIRE(conv_core_add_provider(c, &d) == 0);
+	auto row_of = [&](uint32_t cap) {
+		static conv_registry reg; // big; tests run serially
+		conv_core_copy_registry(c, &reg);
+		const int32_t ri = conv_registry_find_row(&reg, 0, cap);
+		REQUIRE(ri >= 0);
+		return reg.rows[ri].rd;
+	};
+
+	conv_core_hint_interest(c, 7, 0);
+	REQUIRE(wait_until([&] { return row_of(2).state == XRT_CONV_STATE_READY; }, 2000));
+	const auto failed = row_of(1);
+	CHECK(failed.state == XRT_CONV_STATE_FAILED);
+	CHECK(failed.reason == XRT_CONV_FAIL_NETWORK);
+	CHECK(failed.retry_due_ns != 0); // still on its backoff
+	CHECK(conv_core_task_state(c, XRT_CONV_TASK_VIEWS_MONO) == XRT_CONV_STATE_READY);
+	CHECK(conv_core_v3_state(c, CONV_V3_MODE_SBS, false) == CONV_V3_STATE_READY);
+	sleep_ms(200); // 20 ticks
+	CHECK(f.warms == 2u); // once each: no loop, no early retry
+	conv_core_destroy(&c);
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a retry that joins the row's queued first warm keeps its retry mark", "[conv_lanes]")
+{
+	// As above, then `conv warm` on the failed-over row while its first warm is
+	// still queued. The retry joins that warm; the provider's old FAILED must
+	// not fail the row again, or the warm's READY lands on a FAILED row and is
+	// dropped.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *views =
+	    conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	conv_fake_cap *depth =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	views->warm_ms = 1500;
+	depth->warm_ms = 10;
+	depth->warm_recovers = true;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 1000));
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_FAILED, XRT_CONV_FAIL_LOAD, false);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 500));
+
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now == XRT_CONV_STATE_WARMING);
+		sleep_ms(200); // 20 ticks, the provider still answering its old FAILED
+		CHECK(f.warms == 1u); // its warm is still queued
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_WARMING);
+		CHECK(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 4000));
+		CHECK(f.warms == 2u);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a platform-absent provider's cold rows are re-checked while it reads retryable", "[conv_lanes]")
+{
+	// NeurD reinstalled under a running service: the respawned host probed
+	// mid-install (module not found: describe PLATFORM_ABSENT, every
+	// capability ABSENT(MODEL) retryable), then a registry change brought the
+	// FAILED rows back to INSTALLED, which drops their retry timer. Selection
+	// drops an unusable provider, so nothing warmed them, and only a warm
+	// re-checks the platform: the provider stayed off until a service restart.
+	struct PlatformGuard
+	{
+		PlatformGuard(uint32_t st)
+		{
+			conv_fake_platform_state = st;
+		}
+		~PlatformGuard()
+		{
+			conv_fake_platform_state = 0;
+		}
+	};
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_ABSENT;
+	c->failure_reason = XRT_CONV_FAIL_MODEL;
+	c->retryable = 1;
+
+	SECTION("platform absent, capability retryable: FAILED + the backoff timer")
+	{
+		PlatformGuard g(2); // PLATFORM_ABSENT
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		{
+			static conv_registry reg;
+			conv_core_copy_registry(core.c, &reg);
+			REQUIRE(reg.providers[0].platform_unusable);
+		}
+		// The describe found the module absent: ABSENT, lifted by a re-describe.
+		REQUIRE(row_state(core, 0, 1) == XRT_CONV_STATE_ABSENT);
+		// The registry change (the reinstall's own write): INSTALLED, and the
+		// re-describe through the same host still reads the platform absent.
+		conv_core_provider_changed(core.c, "prov-module");
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.state == XRT_CONV_STATE_FAILED);
+		CHECK(rd.reason == XRT_CONV_FAIL_MODEL);
+		CHECK(rd.retryable);
+		CHECK(rd.backoff_ns == CONV_BACKOFF_FIRST_NS);
+		// Armed once.
+		const uint64_t due = row_deadline(core, 0, 1);
+		sleep_ms(200);
+		CHECK(row_deadline(core, 0, 1) == due);
+	}
+	SECTION("platform absent, capability not retryable: left alone")
+	{
+		c->retryable = 0;
+		PlatformGuard g(2);
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		conv_core_provider_changed(core.c, "prov-module");
+		sleep_ms(300);
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_INSTALLED);
+		CHECK(row_deadline(core, 0, 1) == 0u);
+	}
+	SECTION("platform fine: a cold ABSENT row is a model to fetch at warm, never failed")
+	{
+		PlatformGuard g(0);
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		conv_core_provider_changed(core.c, "prov-module");
+		sleep_ms(300);
+		CHECK(row_state(core, 0, 1) == XRT_CONV_STATE_INSTALLED);
+		CHECK(row_deadline(core, 0, 1) == 0u);
+	}
+	conv_fake_fini(&f);
+}
+
 TEST_CASE("stream: a discontinuity latest-wins skipped rides on the next result acquired", "[conv_lanes]")
 {
 	// #2054: the result right after a reset may be superseded before the
@@ -3780,4 +4244,222 @@ TEST_CASE("core: a running core follows a rebound and a removed registration (sp
 	}
 	conv_fake_fini(&fa);
 	conv_fake_fini(&fo);
+}
+
+TEST_CASE("core: a composed VIEWS_MONO reports its failed depth row's reason, and an explicit warm retries it",
+          "[conv_lanes][composed]")
+{
+	// The open converter's shape: depth only, VIEWS_MONO composed from it.
+	// With the model store empty and the model host blocked, its depth row is
+	// FAILED(NETWORK). Before the fix VIEWS_MONO read ABSENT with no reason
+	// (the terminal-reason pick only looked at rows whose own task was
+	// VIEWS_MONO), and xrRequestLiftTaskWarmDXR(VIEWS_MONO) retried nothing.
+	conv_fake_provider f, m;
+	conv_fake_init(&f, "depth-open");
+	conv_fake_init(&m, "views-module");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	conv_fake_add_cap(&m, 3, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_VIEWS, 0);
+	const bool with_disabled = GENERATE(false, true);
+	CAPTURE(with_disabled);
+	{
+		Core core(true);
+		int32_t pf = -1;
+		if (with_disabled) {
+			// A provider with its own VIEWS_MONO row, ranked FIRST (lower
+			// ProbeOrder) but disabled by the user: its "disabled" must not
+			// hide the failure a retry can fix.
+			REQUIRE(core.add(m, 50) >= 0);
+			conv_core_set_provider_enabled(core.c, "views-module", false);
+			pf = core.add(f, 100);
+		} else {
+			pf = core.add(f, 100);
+		}
+		REQUIRE(pf >= 0);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pf, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+
+		xrt_conv_wire_task_desc d{};
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_FAILED);
+		CHECK(d.failure_reason == XRT_CONV_FAIL_NETWORK);
+
+		// The network is back: an explicit warm of VIEWS_MONO retries the depth row.
+		conv_fake_set_state(&f, 1, XRT_CONV_STATE_INSTALLED, 0, false);
+		uint32_t prev = 0, now = 0;
+		CHECK(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now != XRT_CONV_STATE_FAILED);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pf, 1) == XRT_CONV_STATE_READY; }, 3000));
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_READY);
+		CHECK((d.desc_flags & XRT_CONV_WIRE_DESC_COMPOSED) != 0u);
+	}
+	conv_fake_fini(&f);
+	conv_fake_fini(&m);
+}
+
+TEST_CASE("core: a retryable FAILED depth row speaks for a composed VIEWS_MONO, and an explicit warm retries that row",
+          "[conv_lanes][composed]")
+{
+	// #3036 review: two depth providers, both FAILED. The one ranked first
+	// (lower ProbeOrder) failed for good (VERSION, retryable 0); the other
+	// failed on the network (retryable 1). The task must report the one a
+	// retry can fix, or the app never asks for the warm; and the warm must
+	// bring that row to READY, not re-warm the one that cannot recover.
+	conv_fake_provider old_p, open_p;
+	conv_fake_init(&old_p, "depth-old");
+	conv_fake_init(&open_p, "depth-open");
+	conv_fake_cap *co =
+	    conv_fake_add_cap(&old_p, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	co->state = XRT_CONV_STATE_FAILED;
+	co->failure_reason = XRT_CONV_FAIL_VERSION;
+	co->retryable = 0;
+	co->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	conv_fake_cap *cn =
+	    conv_fake_add_cap(&open_p, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	cn->state = XRT_CONV_STATE_FAILED;
+	cn->failure_reason = XRT_CONV_FAIL_NETWORK;
+	cn->retryable = 1;
+	cn->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	{
+		Core core(true);
+		const int32_t po = core.add(old_p, 50);
+		const int32_t pn = core.add(open_p, 100);
+		REQUIRE(po >= 0);
+		REQUIRE(pn >= 0);
+		REQUIRE(wait_until(
+		    [&] {
+			    return row_state(core, (uint32_t)po, 1) == XRT_CONV_STATE_FAILED &&
+			           row_state(core, (uint32_t)pn, 1) == XRT_CONV_STATE_FAILED;
+		    },
+		    2000));
+
+		xrt_conv_wire_task_desc d{};
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_FAILED);
+		CHECK(d.failure_reason == XRT_CONV_FAIL_NETWORK);
+		CHECK(d.retryable == 1u);
+
+		// The network is back; the old provider is still the wrong version.
+		conv_fake_set_state(&open_p, 1, XRT_CONV_STATE_INSTALLED, 0, false);
+		uint32_t prev = 0, now = 0;
+		CHECK(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_VIEWS_MONO, &prev, &now) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, (uint32_t)pn, 1) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK(row_state(core, (uint32_t)po, 1) == XRT_CONV_STATE_FAILED);
+		REQUIRE(conv_core_get_task_desc(core.c, XRT_CONV_TASK_VIEWS_MONO, &d));
+		CHECK(d.state == XRT_CONV_STATE_READY);
+		CHECK((d.desc_flags & XRT_CONV_WIRE_DESC_COMPOSED) != 0u);
+	}
+	conv_fake_fini(&old_p);
+	conv_fake_fini(&open_p);
+}
+
+TEST_CASE("core: an app's warm retries a retryable FAILED row now and only once", "[conv_lanes]")
+{
+	// The DisplayXR Browser with no model downloaded and the model host
+	// blocked: the task reads FAILED(NETWORK), retryable. Once the network is
+	// back the user presses Convert again and the browser calls
+	// xrRequestLiftTaskWarmDXR. The app's warm used to warm only a selectable
+	// row, so it did nothing and the task stayed FAILED until the backoff
+	// timer (15 s to 10 min). Spec §4.3: `retryable` says a later warm may
+	// succeed.
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-open");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->retryable = 1;
+	c->warm_ms = 300;
+	c->warm_recovers = true; // the network is back
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		REQUIRE(wait_until([&] { return row_deadline(core, 0, 1) != 0u; }, 2000));
+		REQUIRE(row_state(core, 0, 1) == XRT_CONV_STATE_FAILED);
+		REQUIRE(row_rd(core, 0, 1).retryable);
+		REQUIRE(f.warms == 0u);
+
+		// (1) The app's warm retries it now, not at the timer.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		CHECK(row_state(core, 0, 1) != XRT_CONV_STATE_FAILED);
+
+		// (3) Pressed again while the retry runs: no second warm.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		sleep_ms(100);
+		CHECK(f.warms == 1u);
+
+		// READY: another app warm is a no-op.
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		sleep_ms(50);
+		CHECK(f.warms == 1u);
+		const conv_readiness rd = row_rd(core, 0, 1);
+		CHECK(rd.backoff_ns == 0u);
+		CHECK(rd.retry_due_ns == 0u);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: a composed task's app warm retries the retryable FAILED depth row", "[conv_lanes][composed]")
+{
+	// The open converter's shape: depth only, VIEWS_MONO composed from it.
+	conv_fake_provider f;
+	conv_fake_init(&f, "depth-open");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->retryable = 1;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	c->warm_ms = 20;
+	c->warm_recovers = true;
+	{
+		Core core(true);
+		REQUIRE(core.add(f, 100) == 0);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_FAILED; }, 2000));
+		REQUIRE(conv_core_warm_task_app(core.c, XRT_CONV_TASK_VIEWS_MONO) == XRT_SUCCESS);
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == XRT_CONV_STATE_READY; }, 3000));
+		CHECK(f.warms == 1u);
+		CHECK(views_state(core) == XRT_CONV_STATE_READY);
+	}
+	conv_fake_fini(&f);
+}
+
+TEST_CASE("core: an app's warm leaves a non-retryable FAILED or ABSENT row that conv warm still retries",
+          "[conv_lanes]")
+{
+	// (2) Only `retryable` invites an app's retry. (4) The explicit `conv warm`
+	// keeps its wider rule: any FAILED or ABSENT row comes back.
+	const bool absent = GENERATE(false, true);
+	CAPTURE(absent);
+	conv_fake_provider f;
+	conv_fake_init(&f, "prov-old");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = absent ? XRT_CONV_STATE_ABSENT : XRT_CONV_STATE_FAILED;
+	c->failure_reason = absent ? XRT_CONV_FAIL_MODEL : XRT_CONV_FAIL_VERSION;
+	c->retryable = 0;
+	c->warm_ms = 20;
+	{
+		Core core(false);
+		REQUIRE(core.add(f, 50) == 0);
+		const uint32_t terminal = absent ? XRT_CONV_STATE_ABSENT : XRT_CONV_STATE_FAILED;
+		REQUIRE(wait_until([&] { return row_state(core, 0, 1) == terminal; }, 2000));
+
+		CHECK(conv_core_warm_task_app(core.c, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+		sleep_ms(100);
+		CHECK(row_state(core, 0, 1) == terminal);
+		CHECK(f.warms == 0u);
+
+		uint32_t prev = 0, now = 0;
+		REQUIRE(conv_core_warm_task_explicit(core.c, XRT_CONV_TASK_DEPTH_VIDEO, &prev, &now) == XRT_SUCCESS);
+		CHECK(now != terminal);
+		REQUIRE(wait_until([&] { return f.warms == 1u; }, 2000));
+	}
+	conv_fake_fini(&f);
 }

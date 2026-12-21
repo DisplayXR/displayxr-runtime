@@ -109,6 +109,7 @@ client_gl_win32_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_
 	xrt_result_t xret = c->base_layer_commit(xc, sync_handle);
 	if (xret == XRT_SUCCESS) {
 		comp_d3d_transparent_presenter_present(c->transparent);
+		comp_d3d_transparent_presenter_send_feedback(c->transparent, &c->base.xcn->base);
 	}
 	return xret;
 }

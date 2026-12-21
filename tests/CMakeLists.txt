@@ -386,6 +386,11 @@ if(TARGET comp_vk_conv_viewsyn)
 	# Vulkan device.
 	list(APPEND tests tests_conv_viewsyn_vk)
 endif()
+if(TARGET comp_vk_stereo_remap)
+	# The Vulkan stereo rectification against the CPU path, byte for byte, and
+	# its failure paths. SKIPs with no Vulkan device.
+	list(APPEND tests tests_stereo_remap_vk)
+endif()
 if(TARGET comp_vk_conv)
 	# ADR-053 P5 -- the Vulkan GPU glue: the allocation rule, exportable memory
 	# (opaque fd / dma-buf on Linux, IOSurface export + import on macOS), CPU <->
@@ -2204,6 +2209,10 @@ endif()
 if(TARGET tests_conv_viewsyn_vk)
 	target_link_libraries(tests_conv_viewsyn_vk PRIVATE comp_vk_conv_viewsyn comp_util aux_vk)
 endif()
+if(TARGET tests_stereo_remap_vk)
+	target_include_directories(tests_stereo_remap_vk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures)
+	target_link_libraries(tests_stereo_remap_vk PRIVATE comp_vk_stereo_remap)
+endif()
 if(TARGET tests_conv_vk_gpu)
 	target_sources(tests_conv_vk_gpu PRIVATE conv_fake_provider.c)
 	target_include_directories(tests_conv_vk_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -2642,6 +2651,34 @@ if(TARGET ipc_server)
 								  "[refine_offthread]" --success
 		)
 	set_tests_properties(tests_stereo_camera_manager_refine_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
+	# #3043: the source remap needs per-pixel taps, so run it on them on every
+	# host, and keep the CPU remap covered where taps are the default.
+	add_test(NAME tests_stereo_camera_manager_gpu_remap_taps COMMAND tests_stereo_camera_manager "[gpu_remap]"
+								       --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_gpu_remap_taps PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=0")
+	add_test(NAME tests_stereo_camera_manager_cpu_remap COMMAND tests_stereo_camera_manager
+								  "manager + UVC fake: RECTIFIED stream converges*" --success
+		)
+	set_tests_properties(tests_stereo_camera_manager_cpu_remap PROPERTIES ENVIRONMENT "DXR_STEREO_CAMERA_GPU_REMAP=0")
+	if(TARGET comp_vk_stereo_remap)
+		# The Vulkan rectify path, compiled in as on Android. It needs grid maps.
+		# Without a Vulkan device the cases still prove the fall back to the CPU.
+		target_link_libraries(tests_stereo_camera_manager PRIVATE comp_vk_stereo_remap)
+		target_compile_definitions(tests_stereo_camera_manager PRIVATE XRT_HAVE_STEREO_CAMERA_VK_REMAP)
+		add_test(NAME tests_stereo_camera_manager_vk_remap COMMAND tests_stereo_camera_manager "[vk_remap]" --success
+									   --allow-running-no-tests
+			)
+		set_tests_properties(tests_stereo_camera_manager_vk_remap PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16")
+		# The refinement swaps maps under it: the delivered rows must follow.
+		add_test(NAME tests_stereo_camera_manager_vk_remap_refine
+			 COMMAND tests_stereo_camera_manager "manager + UVC fake: RECTIFIED stream converges*" --success
+			)
+		set_tests_properties(
+			tests_stereo_camera_manager_vk_remap_refine
+			PROPERTIES ENVIRONMENT "DXR_STEREO_RECTIFY_GRID=16;DXR_STEREO_CAMERA_VK_REMAP=1"
+			)
+	endif()
 endif()
 
 # ADR-043 Amendment 4, Windows: the Media Foundation UVC backend's scaled output

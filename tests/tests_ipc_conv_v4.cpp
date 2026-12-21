@@ -757,3 +757,32 @@ TEST_CASE("a live lift stream warms the splats capability", "[ipc_conv_v4]")
 	}
 	prewarm_set_env("DXR_CONV_PREWARM_SPLATS", nullptr);
 }
+
+TEST_CASE("v4 conv_request_warm retries a task that reads FAILED and retryable", "[ipc_conv_v4]")
+{
+	// xrRequestLiftTaskWarmDXR's route (conv_request_warm). With the model
+	// host blocked the task reads FAILED(NETWORK), retryable; once it is back,
+	// the app's warm must retry now, not leave the task FAILED until the
+	// runtime's own backoff timer.
+	conv_fake_provider f;
+	conv_fake_init(&f, "open");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 1, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_FAILED;
+	c->failure_reason = XRT_CONV_FAIL_NETWORK;
+	c->retryable = 1;
+	c->warm_ms = 20;
+	c->warm_recovers = true;
+	{
+		Fixture fx;
+		REQUIRE(fx.add(f) >= 0);
+		REQUIRE(wait_until([&] { return fx.task(7, XRT_CONV_TASK_DEPTH_VIDEO).state == XRT_CONV_STATE_FAILED; },
+		                   2000));
+		CHECK(fx.task(7, XRT_CONV_TASK_DEPTH_VIDEO).retryable == 1u);
+		REQUIRE(ipc_server_conv_v4_warm(fx.sc, 7, XRT_CONV_TASK_DEPTH_VIDEO) == XRT_SUCCESS);
+		CHECK(wait_until([&] { return fx.task(7, XRT_CONV_TASK_DEPTH_VIDEO).state == XRT_CONV_STATE_READY; },
+		                 3000));
+		CHECK(f.warms == 1u);
+	}
+	conv_fake_fini(&f);
+}

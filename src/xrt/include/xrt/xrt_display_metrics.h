@@ -150,6 +150,24 @@ struct xrt_weave_present_feedback
 };
 
 /*!
+ * The scan-out the runtime predicts for a weave submit and for the session's
+ * next one (XrWeaveOutputDisplayTimeDXR, XR_DXR_weave spec v23), on the
+ * monotonic clock (os_monotonic_get_ns: QPC ns on Windows, CLOCK_MONOTONIC
+ * elsewhere); the state tracker converts it to XrTime. valid 0 = no prediction
+ * (every time 0). POD for the IPC wire.
+ *
+ * @ingroup xrt_iface
+ */
+struct xrt_weave_display_time
+{
+	uint32_t valid; //!< 1 = the times below are a prediction
+	uint32_t reserved;
+	int64_t display_time_ns;      //!< predicted scan-out of this submit's woven frame
+	int64_t next_display_time_ns; //!< predicted scan-out of the session's next submit
+	int64_t refresh_period_ns;    //!< the panel period the prediction uses, 0 = unknown
+};
+
+/*!
  * The texture carrier's description (XrCursorDepthWeaveSpriteDXR with kind
  * TEXTURE); the shared handle travels beside it. Sent only on a sprite change.
  *

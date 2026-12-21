@@ -3785,6 +3785,8 @@ struct oxr_session
 		//! XR_DXR_cursor_depth v8: the texture-carrier generation last handed
 		//! to the service (sent again only when it changes).
 		uint64_t cursor_tex_generation_sent;
+		//! XR_DXR_weave v24: xrWeaveGetInputFenceDXR succeeded on this session.
+		bool input_fence_exported;
 	} weave;
 #endif
 
@@ -5353,6 +5355,8 @@ struct oxr_stereo_camera_stream_dxr
 	bool asked_hwbuf;
 	//! Spec v9: what the last start got, learnt on the first acquire: 0 unknown, 1 granted, 2 shared memory.
 	uint8_t hwbuf_state;
+	//! Spec v10: created with transport D3D11_TEXTURE.
+	bool asked_d3d11;
 };
 
 //! R3: drain the service's queued camera events into the instance queue (xrPollEvent).

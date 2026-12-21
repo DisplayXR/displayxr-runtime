@@ -1061,13 +1061,13 @@ except Exception:  # noqa: BLE001  no CUDA, no driver, no package
 class LiveSourceFailure(unittest.TestCase):
     """live.run: a camera source that fails must end the run with a message, not hang (review on #2906)."""
 
-    def _run_in_thread(self, source, timeout=60):
+    def _run_in_thread(self, source, timeout=60, **kw):
         import live
         out = {}
 
         def go():
             try:
-                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0)
+                out["rep"] = live.run(source, 30.0, 0.5, None, (344.2, 193.6), 15.0, 2.0, 2600.0, **kw)
             except BaseException as e:  # noqa: BLE001
                 out["exc"] = e
 
@@ -1099,6 +1099,133 @@ class LiveSourceFailure(unittest.TestCase):
         self.assertIn("camera unplugged", rep["source_error"])
         self.assertEqual(rep["acquisition"], "failed")
         self.assertIs(rep["passed"], False)
+
+    def _run_saving(self, keep_frames, passed):
+        # 30 junk frames through live.run with save; the verdict is forced, the frame handling is real
+        import glob
+        import live
+        from unittest import mock
+
+        def source():
+            for _ in range(30):
+                yield b"not a jpeg"
+                time.sleep(1 / 120)
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        out = {}
+        with mock.patch.object(live.sweep, "analyse_records", lambda *a, **k: {"windows": []}), \
+                mock.patch.object(live.sweep, "judge", lambda rep, limit: (passed, "forced")), \
+                mock.patch.object(live.sweep, "plot", lambda *a, **k: None), \
+                mock.patch.object(live, "write_csv", lambda *a, **k: None):
+            t = threading.Thread(target=lambda: out.update(
+                rep=live.run(source(), 30.0, 0.5, tmp, (344.2, 193.6), 15.0, 2.0, 2600.0,
+                             keep_frames=keep_frames)), daemon=True)
+            t.start()
+            t.join(60)
+        self.assertIn("rep", out, "live.run did not finish")
+        return out["rep"], glob.glob(os.path.join(tmp, "cam_*.jpg")), tmp
+
+    def test_keep_frames_failed_drops_them_after_a_pass(self):
+        rep, frames, tmp = self._run_saving("failed", True)
+        self.assertEqual(frames, [])
+        self.assertIs(rep["live"]["frames_kept"], False)
+        self.assertTrue(os.path.exists(os.path.join(tmp, "sweep_report.json")), "the report stays")
+
+    def test_keep_frames_failed_keeps_them_after_a_fail(self):
+        rep, frames, _ = self._run_saving("failed", False)
+        self.assertEqual(len(frames), 30)
+        self.assertIs(rep["live"]["frames_kept"], True)
+
+    def test_keep_frames_none_never_writes_them(self):
+        _, frames, tmp = self._run_saving("none", False)
+        self.assertEqual(frames, [])
+        self.assertTrue(os.path.exists(os.path.join(tmp, "sweep_report.json")))
+
+    def test_keep_frames_all_keeps_them_after_a_pass(self):
+        _, frames, _ = self._run_saving("all", True)
+        self.assertEqual(len(frames), 30)
+
+    class _QuietCamera:
+        """Sends `frames` frames, then nothing, without ending (a USB hang, or ffmpeg stuck on a
+        corrupt stream); kill() is what live.run calls to stop it."""
+
+        def __init__(self, frames):
+            self.frames, self.gone, self.killed = frames, threading.Event(), False
+
+        def __iter__(self):
+            for _ in range(self.frames):
+                yield b"not a jpeg"
+            self.gone.wait(120)                                    # quiet, not ended
+
+        def kill(self):
+            self.killed = True
+            self.gone.set()
+
+    def test_a_camera_that_goes_quiet_ends_the_run(self):
+        # The stress test's corrupt stream left ffmpeg running and silent: the run waited forever.
+        import live
+        cam = self._QuietCamera(3)
+        t0 = time.monotonic()
+        out = self._run_in_thread(cam, timeout=30, stall_s=1.0)
+        self.assertLess(time.monotonic() - t0, 15)
+        self.assertIsInstance(out.get("exc"), live.SourceStopped)
+        self.assertIn("no frame from the camera for 1 s", out["exc"].report["source_error"])
+        self.assertIs(out["exc"].report["passed"], False)
+        self.assertTrue(cam.killed, "the quiet source must be stopped (ffmpeg killed)")
+
+    def test_a_camera_that_never_sends_ends_the_run(self):
+        cam = self._QuietCamera(0)
+        out = self._run_in_thread(cam, timeout=30, first_frame_s=1.0)
+        self.assertIsInstance(out.get("exc"), RuntimeError)
+        self.assertIn("before the first frame: no frame from the camera for 1 s", str(out["exc"]))
+        self.assertTrue(cam.killed)
+
+    def test_live_updates_read_only_the_newest_window(self):
+        # An hours-long run rebuilt its whole history on every update (4x a second): the 6 h soak
+        # dropped more frames every 10 min (164, 161, 183, 204, 231). The window must stay window-sized.
+        import live
+        sizes, real = [], live.window_now
+
+        def spy(per_frame, *a, **k):
+            sizes.append(len(per_frame))
+            return real(per_frame, *a, **k)
+
+        def source():
+            for _ in range(240):
+                yield b"not a jpeg"
+                time.sleep(1 / 120)
+
+        live.window_now = spy
+        try:
+            out = self._run_in_thread(source(), timeout=60)
+        finally:
+            live.window_now = real
+        self.assertIn("rep", out, out.get("exc"))
+        self.assertTrue(sizes, "no live update ran")
+        self.assertLessEqual(max(sizes), int(round(0.5 * 30.0)))   # window_s 0.5 at 30 fps
+
+
+@unittest.skipUnless(HAVE_CV, "needs numpy + opencv-python")
+class LiveWindow(unittest.TestCase):
+    """live.newest_frames: the live numbers from the newest window only are the same as from the whole run."""
+
+    def test_same_numbers_as_the_whole_history(self):
+        import random
+        import live
+        rng = random.Random(7)
+        per_frame = {}
+        for i in range(400):
+            if rng.random() < 0.2:
+                continue                                   # a dropped frame: no entry
+            per_frame[i] = [{"lens": lens, "pattern": "AB"[i % 2], "xt": rng.choice([None, rng.uniform(0, 30)]),
+                             "seen": [], "corners": {}, "size": (100, 100)} for lens in "LR"]
+        for top in (0, 3, 14, 15, 16, 250, 399):
+            sub = {i: v for i, v in per_frame.items() if i <= top}
+            whole = live.window_now([sub.get(i, []) for i in range(top + 1)], 30.0, 0.5, (344.2, 193.6), 2600.0)
+            part = live.window_now(live.newest_frames(sub, top, 30.0, 0.5), 30.0, 0.5, (344.2, 193.6), 2600.0)
+            self.assertEqual(whole, part, top)
+            self.assertLessEqual(len(live.newest_frames(sub, top, 30.0, 0.5)), 15)
 
 
 class FakeFfmpeg:
@@ -1229,6 +1356,110 @@ class FlowTrackerGeometry(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class RunFolders(unittest.TestCase):
+    """Two runs started in the same second shared one %TEMP%/weave_qa/<time> folder and wrote over
+    each other (stress.py faults, "two runs at once"). Each run must get its own."""
+
+    def test_runs_started_in_the_same_second_get_their_own_folders(self):
+        import multiprocessing.pool
+        import weave_qa
+        with tempfile.TemporaryDirectory() as tmp:
+            old = tempfile.tempdir
+            tempfile.tempdir = tmp
+            real = time.strftime
+            try:
+                time.strftime = lambda fmt, *a: "20261215_130530"     # every run in the same second
+                with multiprocessing.pool.ThreadPool(8) as pool:
+                    paths = pool.map(lambda _: weave_qa.new_run_dir(), range(8))
+                series = weave_qa.new_run_dir("series_")
+                import run_dirs
+                held = [run_dirs.in_use(p) for p in paths + [series]]
+            finally:
+                time.strftime = real
+                tempfile.tempdir = old
+                import run_dirs
+                run_dirs.release_all()
+            self.assertEqual(held, [True] * 9, "a new run folder is marked in use for the clean-up")
+            self.assertEqual(len(set(paths)), 8, paths)
+            for p in paths + [series]:
+                self.assertTrue(os.path.isdir(p), p)
+                self.assertEqual(os.path.dirname(p), os.path.join(tmp, "weave_qa"))
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530"), paths)
+            self.assertIn(os.path.join(tmp, "weave_qa", "20261215_130530_8"), paths)
+            self.assertEqual(os.path.basename(series), "series_20261215_130530")
+
+
+class RunFolderCleanup(unittest.TestCase):
+    """run_dirs.prune: %TEMP%/weave_qa was never cleaned (48 GB on one PC, 12-15). Keep the newest N,
+    never a folder in use or one changed in the last hour."""
+
+    def _folders(self, tmp, ages_h, now):
+        paths = []
+        for k, age in enumerate(ages_h):
+            p = os.path.join(tmp, f"run_{k}")
+            os.mkdir(p)
+            with open(os.path.join(p, "report.json"), "w") as f:
+                f.write("{}")
+            os.utime(p, (now - age * 3600, now - age * 3600))
+            paths.append(p)
+        return paths
+
+    def test_keeps_the_newest_n(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._folders(tmp, [5, 4, 3, 2, 1.5], now)
+            gone = run_dirs.prune(2, log=lambda *_: None, base=tmp, now=now)
+            self.assertEqual(sorted(gone), sorted(p[:3]))
+            self.assertEqual(sorted(os.listdir(tmp)), ["run_3", "run_4"])
+
+    def test_never_a_folder_in_use_or_a_young_one(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._folders(tmp, [9, 8, 0.2, 7], now)          # run_2 changed 12 min ago
+            run_dirs.hold(p[0])                                   # run_0: another run still writing it
+            try:
+                self.assertTrue(run_dirs.in_use(p[0]))
+                self.assertFalse(run_dirs.in_use(p[1]))
+                gone = run_dirs.prune(1, log=lambda *_: None, base=tmp, now=now)
+            finally:
+                run_dirs.release_all()
+            self.assertEqual(sorted(gone), sorted([p[1], p[3]]))
+            self.assertFalse(run_dirs.in_use(p[0]), "released when the holder lets go")
+
+    def test_zero_keeps_everything(self):
+        import run_dirs
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._folders(tmp, [9, 8], now)
+            self.assertEqual(run_dirs.prune(0, log=lambda *_: None, base=tmp, now=now), [])
+            self.assertEqual(len(os.listdir(tmp)), 2)
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
+class KeepFramesDefault(unittest.TestCase):
+    """--keep-frames auto: long or repeated live runs keep frames only when they fail (~44 GB/h)."""
+
+    def _k(self, **kw):
+        import types
+        import weave_qa
+        a = dict(keep_frames="auto", live=None, sweep=None, replay=None, repeat=0, distances_cm=None)
+        a.update(kw)
+        return weave_qa.keep_frames_for(types.SimpleNamespace(**a))
+
+    def test_auto(self):
+        self.assertEqual(self._k(live=60.0), "all")                      # one short run: as before
+        self.assertEqual(self._k(live=300.0), "failed")                  # a long one
+        self.assertEqual(self._k(live=60.0, repeat=5), "failed")         # the 24/7 shape
+        self.assertEqual(self._k(live=60.0, distances_cm="35,55,80"), "failed")
+        self.assertEqual(self._k(live=600.0, replay="C:/rec"), "all")    # frames already on disk
+        self.assertEqual(self._k(sweep=20.0, repeat=5), "all")           # --sweep analyses its frames after
+        self.assertEqual(self._k(live=60.0, repeat=5, keep_frames="all"), "all")
+        self.assertEqual(self._k(live=10.0, keep_frames="none"), "none")
+
+
+@unittest.skipUnless(HAVE_CV, "weave_qa.py imports the OpenCV analysis")
 class ExitCodes(unittest.TestCase):
     """weave_qa.main_exit_code: 2 = could not run, for every way a run can stop (review on #2906)."""
 
@@ -1252,6 +1483,40 @@ class ExitCodes(unittest.TestCase):
                     RuntimeError("GRBL: no 'ok'"), leiasr_target.TargetError("no status"), KeyError("x")):
             with self.subTest(exc=type(exc).__name__):
                 self.assertEqual(self.code(exc), 2)
+
+    def test_live_without_the_gpu_path_is_2_with_a_reason(self):
+        # A Mac (no cupy) stopped every --live run with a bare ModuleNotFoundError (hub #919)
+        import contextlib
+        import io
+        import types
+        import gpu_frames
+        import weave_qa
+        ran, real = [], gpu_frames.unavailable
+        gpu_frames.unavailable = lambda: "ModuleNotFoundError: No module named 'cupy'"
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                code = weave_qa.main_exit_code(types.SimpleNamespace(live=20.0), lambda a: ran.append(1))
+        finally:
+            gpu_frames.unavailable = real
+        self.assertEqual(code, 2)
+        self.assertEqual(ran, [], "the run must not start")
+        self.assertIn("--live needs an NVIDIA GPU", err.getvalue())
+        self.assertIn("No module named 'cupy'", err.getvalue())
+
+    def test_live_with_the_gpu_turned_off_is_2_with_a_reason(self):
+        # WEAVE_QA_GPU=0 on an NVIDIA PC let --live start, then fall behind the camera on the CPU
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+        import weave_qa
+        ran, err = [], io.StringIO()
+        with mock.patch.dict(os.environ, {"WEAVE_QA_GPU": "0"}), contextlib.redirect_stderr(err):
+            code = weave_qa.main_exit_code(types.SimpleNamespace(live=20.0), lambda a: ran.append(1))
+        self.assertEqual(code, 2)
+        self.assertEqual(ran, [], "the run must not start")
+        self.assertIn("WEAVE_QA_GPU=0 turns it off", err.getvalue())
 
     def test_an_integer_exit_is_kept(self):
         self.assertEqual(self.code(SystemExit(1)), 1)
@@ -3030,7 +3295,7 @@ except ImportError:
     HAVE_NP = False
 
 
-@unittest.skipUnless(HAVE_NP, "sweep.py needs numpy")
+@unittest.skipUnless(HAVE_CV, "sweep.py imports numpy and OpenCV")
 class SegmentFilters(unittest.TestCase):
     def test_rejected_frames_and_masked_segments_stay_out(self):
         import sweep

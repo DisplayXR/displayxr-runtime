@@ -128,7 +128,10 @@ conv_core_row_validated_locked(struct conv_core *core, uint32_t provider, uint32
  */
 
 static void
-start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id);
+start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, bool retry);
+
+static void
+request_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, uint32_t ev_type, bool retry);
 
 static uint32_t
 apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_event *ev)
@@ -152,6 +155,11 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 		            row->rd.reason, row->rd.progress);
 		if (conv_state_is_terminal(row->rd.state)) {
 			core->rebind_check = true;
+			// New creates fall through to the next candidate; warm it under
+			// PrewarmOn like the one that failed. The rebind above moves only
+			// live streams, and a client that waits for READY before its
+			// first create (the browser) would otherwise wait on a cold row.
+			core->prewarm_after_terminal = true;
 		}
 		if (row->rd.state == XRT_CONV_STATE_READY) {
 			core->wake_pending = true;
@@ -160,13 +168,22 @@ apply_locked(struct conv_core *core, uint32_t ri, const struct conv_readiness_ev
 	} else if ((r & CONV_RD_PROGRESS_DUE) != 0) {
 		// Rate-limited (2 Hz / 5 %): `status --watch` and the dashboard print on a bump.
 		core->status_gen++;
+	} else if ((r & CONV_RD_RETRY_ARMED) != 0) {
+		// Once per failure: the timer is armed, so the poll stops asking.
+		core->status_gen++;
+		U_LOG_W("[conv] %s cap %u (%s): failed%s%s, the provider reads retryable: retrying in %.0f s",
+		        core->reg.providers[provider].id, cap_id, conv_task_name(row->cap.task),
+		        row->rd.reason != 0 ? " reason=" : "",
+		        row->rd.reason != 0 ? conv_reason_name(row->rd.reason) : "", (double)row->rd.backoff_ns / 1e9);
+		os_cond_signal(&core->ctrl_cond);
 	}
 	if ((r & CONV_RD_ACT_REDESCRIBE) != 0 && provider < CONV_REGISTRY_MAX_PROVIDERS) {
 		core->redescribe[provider] = true;
 		os_cond_signal(&core->ctrl_cond);
 	}
 	if ((r & CONV_RD_ACT_WARM) != 0) {
-		conv_core_request_warm_locked(core, provider, cap_id, CONV_EV_WARM_REQUESTED);
+		// From FAILED (the backoff timer, a host update), the warm is a retry.
+		request_warm_locked(core, provider, cap_id, CONV_EV_WARM_REQUESTED, prev == XRT_CONV_STATE_FAILED);
 	}
 	return r;
 }
@@ -185,6 +202,14 @@ apply_by_cap_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, 
 void
 conv_core_request_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, uint32_t ev_type)
 {
+	request_warm_locked(core, provider, cap_id, ev_type, false);
+}
+
+/*! @p retry: the row left FAILED to get here (see conv_warm_op::retry). A row
+ *  this event takes out of FAILED (a create's retry, #2279) is one too. */
+static void
+request_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, uint32_t ev_type, bool retry)
+{
 	const int32_t ri = row_index_locked(core, provider, cap_id);
 	if (ri < 0) {
 		return;
@@ -197,11 +222,12 @@ conv_core_request_warm_locked(struct conv_core *core, uint32_t provider, uint32_
 		// the v3 state would read ACTIVATING again.
 		return;
 	}
+	const uint32_t prev = core->reg.rows[ri].rd.state;
 	struct conv_readiness_event ev = mk_ev(ev_type, now_ns());
 	apply_locked(core, (uint32_t)ri, &ev);
 	const uint32_t s = core->reg.rows[ri].rd.state;
 	if (s == XRT_CONV_STATE_WARMING || s == XRT_CONV_STATE_DOWNLOADING) {
-		start_warm_locked(core, provider, cap_id);
+		start_warm_locked(core, provider, cap_id, retry || prev == XRT_CONV_STATE_FAILED);
 	}
 }
 
@@ -321,7 +347,7 @@ warm_done(struct conv_host_cmd *cmd)
 }
 
 static void
-start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id)
+start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id, bool retry)
 {
 	if (provider >= CONV_REGISTRY_MAX_PROVIDERS) {
 		return;
@@ -350,7 +376,13 @@ start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id)
 			op->cap_id = cap_id;
 		}
 	}
-	if (op == NULL || op->busy) {
+	if (op == NULL) {
+		return;
+	}
+	if (op->busy) {
+		// This request joins the warm already queued or running. A retry keeps
+		// its mark, or the poll fails the row on the answer it is retrying.
+		op->retry |= retry;
 		return;
 	}
 	memset(&op->cmd, 0, sizeof(op->cmd));
@@ -358,6 +390,7 @@ start_warm_locked(struct conv_core *core, uint32_t provider, uint32_t cap_id)
 	op->provider = provider;
 	op->busy = true;
 	op->cancel = false;
+	op->retry = retry;
 	op->epoch = conv_host_get_epoch(hs->host);
 	op->cmd.op = CONV_OP_WARM;
 	op->cmd.cap_id = cap_id;
@@ -564,7 +597,7 @@ rewarm_locked(struct conv_core *core, uint32_t p)
 			continue;
 		}
 		if (row->rd.state == XRT_CONV_STATE_WARMING) {
-			start_warm_locked(core, p, row->cap.cap_id);
+			start_warm_locked(core, p, row->cap.cap_id, false);
 		} else if (evicted && row->rd.state == XRT_CONV_STATE_EVICTED) {
 			conv_core_request_warm_locked(core, p, row->cap.cap_id, CONV_EV_WARM_REQUESTED);
 		}
@@ -819,6 +852,23 @@ prewarm_mask(const struct conv_core *core)
 	return core->cfg.prewarm_task_mask != 0 ? core->cfg.prewarm_task_mask : CONV_PREWARM_DEFAULT_MASK;
 }
 
+/*!
+ * PrewarmOn's trigger has fired (registry_mtx held): a provider added later, the
+ * rows a change brought back, and the candidate a terminal row falls through to
+ * follow it as the first prewarm did. FIRST_CREATE counts once the first create
+ * prewarmed (conv_stream.c), never before: no warm ahead of that create.
+ */
+static bool
+prewarm_armed_locked(const struct conv_core *core)
+{
+	switch (core->cfg.prewarm_on) {
+	case CONV_PREWARM_START: return true;
+	case CONV_PREWARM_INTEREST: return core->interest_seen;
+	case CONV_PREWARM_FIRST_CREATE: return core->first_create_seen;
+	default: return false;
+	}
+}
+
 int32_t
 conv_core_add_provider(struct conv_core *core, const struct conv_provider_desc *desc)
 {
@@ -868,8 +918,7 @@ conv_core_add_provider(struct conv_core *core, const struct conv_provider_desc *
 	}
 
 	os_mutex_lock(&core->registry_mtx);
-	if (core->cfg.prewarm_on == CONV_PREWARM_START ||
-	    (core->cfg.prewarm_on == CONV_PREWARM_INTEREST && core->interest_seen)) {
+	if (prewarm_armed_locked(core)) {
 		prewarm_locked(core, prewarm_mask(core));
 	}
 	os_mutex_unlock(&core->registry_mtx);
@@ -1106,18 +1155,36 @@ conv_core_get_task_desc_hinted(struct conv_core *core,
 		// No candidate, but a provider declares the task: report why it cannot
 		// serve (FAILED(VERSION), UNLICENSED, DISABLED, ...) rather than
 		// ABSENT, which means "nobody can" (spec 4: the reason is app-visible).
-		// The first-ranked such row (lowest ProbeOrder) speaks for the task.
+		// A composed task (VIEWS_MONO from a depth row) counts its depth
+		// rows: a depth-only provider whose model failed to download must
+		// read FAILED(NETWORK) here, not ABSENT with no reason. A retryable
+		// FAILED row speaks first -- the app sees retryable 1 and asks for
+		// the warm that can fix it -- then any other FAILED row, then the
+		// rest (DISABLED / UNLICENSED / INCOMPATIBLE are the user's or the
+		// vendor's to change); the first-ranked (lowest ProbeOrder) row
+		// within a group.
+		const bool composed = include_composed(core);
 		int32_t best = -1;
+		uint32_t best_rank = 0;
 		for (uint32_t i = 0; i < core->reg.row_count; i++) {
 			const struct conv_cap_row *row = &core->reg.rows[i];
-			if (row->cap.task != task || row->provider >= core->reg.provider_count ||
-			    !conv_state_is_terminal(row->rd.state) || row->rd.state == XRT_CONV_STATE_ABSENT) {
+			if (!conv_registry_row_serves_task(&core->reg, i, task, composed) ||
+			    row->provider >= core->reg.provider_count || !conv_state_is_terminal(row->rd.state) ||
+			    row->rd.state == XRT_CONV_STATE_ABSENT) {
 				continue;
 			}
-			if (best < 0 || core->reg.providers[row->provider].probe_order <
-			                    core->reg.providers[core->reg.rows[best].provider].probe_order) {
-				best = (int32_t)i;
+			const bool failed = row->rd.state == XRT_CONV_STATE_FAILED;
+			const uint32_t rank = failed ? (row->rd.retryable ? 2u : 1u) : 0u;
+			if (best >= 0) {
+				const struct conv_cap_row *b_row = &core->reg.rows[best];
+				if (rank < best_rank ||
+				    (rank == best_rank && core->reg.providers[row->provider].probe_order >=
+				                              core->reg.providers[b_row->provider].probe_order)) {
+					continue;
+				}
 			}
+			best = (int32_t)i;
+			best_rank = rank;
 		}
 		if (best >= 0 && out->state == XRT_CONV_STATE_ABSENT) {
 			const struct conv_cap_row *row = &core->reg.rows[best];
@@ -1334,6 +1401,68 @@ conv_core_hint_interest(struct conv_core *core, uint64_t client_id, uint64_t tas
 	}
 }
 
+/*!
+ * Bring the terminal rows that serve @p task back to INSTALLED, for a warm to
+ * retry them (registry_mtx held): a registry-change event per row, so the row
+ * leaves FAILED or ABSENT, its backoff restarts and its provider re-describes.
+ * A composed task retries the depth rows it is composed from.
+ *
+ * @p app: an app's warm (xrRequestLiftTaskWarmDXR). It brings back only FAILED
+ * rows the provider reads retryable (`retryable` says a later warm may
+ * succeed), never a crash loop (its own 30 min timer, as for an app's create);
+ * non-retryable FAILED and ABSENT rows stay, the explicit `conv warm` retries
+ * those. Without @p app, when a retryable FAILED row serves the task only such
+ * rows come back too: a row that cannot recover (FAILED not retryable, ABSENT),
+ * brought back, could rank first (lower ProbeOrder) and take the warm the
+ * retryable row needs.
+ *
+ * A row already retried is INSTALLED, WARMING or DOWNLOADING, so a second call
+ * while its warm is in flight finds nothing to bring back.
+ *
+ * @param was_failed set for each row this takes out of FAILED (its warm is a retry)
+ * @return true when a row came back.
+ */
+static bool
+retry_terminal_rows_locked(struct conv_core *core, uint32_t task, bool app, bool *was_failed)
+{
+	const uint64_t t = now_ns();
+	const bool composed = include_composed(core);
+	bool retryable_failed = false;
+	for (uint32_t i = 0; i < core->reg.row_count; i++) {
+		const struct conv_cap_row *row = &core->reg.rows[i];
+		if (row->rd.state == XRT_CONV_STATE_FAILED && row->rd.retryable &&
+		    !(app && row->rd.reason == XRT_CONV_FAIL_CRASH_LOOP) &&
+		    conv_registry_row_serves_task(&core->reg, i, task, composed)) {
+			retryable_failed = true;
+			break;
+		}
+	}
+	if (app && !retryable_failed) {
+		return false;
+	}
+	bool any = false;
+	for (uint32_t i = 0; i < core->reg.row_count; i++) {
+		struct conv_cap_row *row = &core->reg.rows[i];
+		const uint32_t s = row->rd.state;
+		if (!conv_registry_row_serves_task(&core->reg, i, task, composed) ||
+		    (s != XRT_CONV_STATE_FAILED && s != XRT_CONV_STATE_ABSENT) ||
+		    (retryable_failed && !(s == XRT_CONV_STATE_FAILED && row->rd.retryable)) ||
+		    (app && row->rd.reason == XRT_CONV_FAIL_CRASH_LOOP)) {
+			continue;
+		}
+		was_failed[i] = s == XRT_CONV_STATE_FAILED;
+		struct conv_readiness_event ev = mk_ev(CONV_EV_REGISTRY_CHANGED, t);
+		apply_locked(core, i, &ev);
+		if (row->provider < CONV_REGISTRY_MAX_PROVIDERS) {
+			// The re-describe this queues must not demote the row
+			// before its warm answered (conv_core_provider_changed's rule).
+			core->retrying[row->provider] = true;
+		}
+		any = true;
+	}
+	return any;
+}
+
 xrt_result_t
 conv_core_warm_task(struct conv_core *core, uint32_t task)
 {
@@ -1348,6 +1477,38 @@ conv_core_warm_task(struct conv_core *core, uint32_t task)
 }
 
 xrt_result_t
+conv_core_warm_task_app(struct conv_core *core, uint32_t task)
+{
+	if (core == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	os_mutex_lock(&core->registry_mtx);
+	struct conv_binding b;
+	uint32_t state = 0;
+	bool have = select_simple_locked(core, task, NULL, &b, &state);
+	const uint32_t prev = have ? state : XRT_CONV_STATE_FAILED;
+	bool retried = false;
+	bool was_failed[CONV_REGISTRY_MAX_ROWS] = {false};
+	if ((!have || conv_state_is_terminal(state)) && conv_task_is_served(task) &&
+	    retry_terminal_rows_locked(core, task, true, was_failed)) {
+		retried = true;
+		have = select_simple_locked(core, task, NULL, &b, &state);
+	}
+	if (have) {
+		const int32_t bri = row_index_locked(core, b.provider, b.cap_id);
+		request_warm_locked(core, b.provider, b.cap_id, CONV_EV_WARM_REQUESTED, bri >= 0 && was_failed[bri]);
+		if (retried) {
+			U_LOG_W("[conv] app warm %s: retrying a retryable failure: %s cap %u %s -> %s",
+			        conv_task_name(task), core->reg.providers[b.provider].id, b.cap_id,
+			        conv_state_name(prev),
+			        conv_state_name(conv_core_row_state_locked(core, b.provider, b.cap_id)));
+		}
+	}
+	os_mutex_unlock(&core->registry_mtx);
+	return have ? XRT_SUCCESS : XRT_ERROR_FEATURE_NOT_SUPPORTED;
+}
+
+xrt_result_t
 conv_core_warm_task_explicit(struct conv_core *core, uint32_t task, uint32_t *out_prev, uint32_t *out_state)
 {
 	uint32_t prev = XRT_CONV_STATE_UNKNOWN, now = XRT_CONV_STATE_UNKNOWN;
@@ -1356,40 +1517,25 @@ conv_core_warm_task_explicit(struct conv_core *core, uint32_t task, uint32_t *ou
 		os_mutex_lock(&core->registry_mtx);
 		struct conv_binding b;
 		uint32_t state = 0;
+		// Rows this call takes out of FAILED: the warm of one is a retry.
+		bool was_failed[CONV_REGISTRY_MAX_ROWS] = {false};
 		bool have = select_simple_locked(core, task, NULL, &b, &state);
 		prev = have ? state
 		            : (conv_registry_discovery_settled(&core->reg) ? XRT_CONV_STATE_ABSENT
 		                                                           : XRT_CONV_STATE_UNKNOWN);
-		if (!have || conv_state_is_terminal(state)) {
-			// Every candidate is terminal: the explicit warm retries them (a
-			// registry-change event per row, so FAILED of any reason and
-			// ABSENT(policy) alike go back to INSTALLED; DISABLED stays).
-			const uint64_t t = now_ns();
-			bool any = false;
-			for (uint32_t i = 0; i < core->reg.row_count; i++) {
-				struct conv_cap_row *row = &core->reg.rows[i];
-				const uint32_t s = row->rd.state;
-				if (row->cap.task != task ||
-				    (s != XRT_CONV_STATE_FAILED && s != XRT_CONV_STATE_ABSENT)) {
-					continue;
-				}
-				struct conv_readiness_event ev = mk_ev(CONV_EV_REGISTRY_CHANGED, t);
-				apply_locked(core, i, &ev);
-				if (row->provider < CONV_REGISTRY_MAX_PROVIDERS) {
-					// The re-describe this queues must not demote the row
-					// before its warm answered (conv_core_provider_changed's rule).
-					core->retrying[row->provider] = true;
-				}
-				any = true;
-			}
-			if (any) {
-				have = select_simple_locked(core, task, NULL, &b, &state);
-			}
+		// Every candidate is terminal: the explicit warm retries them (FAILED
+		// of any reason and ABSENT(policy) alike go back to INSTALLED;
+		// DISABLED stays).
+		if ((!have || conv_state_is_terminal(state)) &&
+		    retry_terminal_rows_locked(core, task, false, was_failed)) {
+			have = select_simple_locked(core, task, NULL, &b, &state);
 		}
 		if (have) {
 			r = XRT_SUCCESS;
 			if (state != XRT_CONV_STATE_READY) {
-				conv_core_request_warm_locked(core, b.provider, b.cap_id, CONV_EV_WARM_REQUESTED);
+				const int32_t bri = row_index_locked(core, b.provider, b.cap_id);
+				request_warm_locked(core, b.provider, b.cap_id, CONV_EV_WARM_REQUESTED,
+				                    bri >= 0 && was_failed[bri]);
 			}
 			now = conv_core_row_state_locked(core, b.provider, b.cap_id);
 			U_LOG_W("[conv] conv warm %s: %s cap %u %s -> %s", conv_task_name(task),
@@ -1674,6 +1820,83 @@ watchdog_locked(struct conv_core *core, uint64_t t)
 	}
 }
 
+/*!
+ * A FAILED row with no retry timer: ask the provider again (registry_mtx held).
+ *
+ * A failure recorded as not retryable stays FAILED until something retries it,
+ * and selection meanwhile falls through to the next provider. When the
+ * provider itself now answers FAILED or ABSENT with retryable = 1 (a fresh
+ * host after the one that failed, a module that was being installed), arm the
+ * ordinary backoff: the timer re-warms the row, and the warm re-reads what the
+ * provider can find. A host that failed for good, a host that is down (its
+ * cached answer is the old one's) and FAILED(RESOURCES) are left alone.
+ */
+static void
+poll_failed_row_locked(struct conv_core *core, uint32_t ri, struct conv_host *host, uint64_t t)
+{
+	struct conv_cap_row *row = &core->reg.rows[ri];
+	const uint32_t p = row->provider;
+	if (row->rd.retry_due_ns != 0 || row->rd.reason == XRT_CONV_FAIL_RESOURCES ||
+	    p >= CONV_REGISTRY_MAX_PROVIDERS || p >= core->reg.provider_count) {
+		return;
+	}
+	if (core->hosts[p].down || core->retrying[p] || core->reg.providers[p].host_failed_reason != 0) {
+		return;
+	}
+	struct xrt_conv_state st;
+	memset(&st, 0, sizeof(st));
+	st.struct_size = (uint32_t)sizeof(st);
+	if (conv_host_get_state(host, row->cap.cap_id, &st) != XRT_SUCCESS) {
+		return;
+	}
+	if ((st.state != XRT_CONV_STATE_FAILED && st.state != XRT_CONV_STATE_ABSENT) || st.retryable == 0 ||
+	    st.failure_reason == XRT_CONV_FAIL_POLICY || st.failure_reason == XRT_CONV_FAIL_RESOURCES) {
+		return;
+	}
+	struct conv_readiness_event ev = mk_ev(CONV_EV_PROVIDER_RETRYABLE, t);
+	ev.reason = st.failure_reason;
+	ev.retryable = true;
+	apply_locked(core, ri, &ev);
+}
+
+/*! This row's own warm retries a failure and is submitted, not completed yet
+ *  (registry_mtx held). A first warm is not one: #2834 fails it over at once. */
+static bool
+retry_warm_in_flight_locked(const struct conv_core *core, uint32_t provider, uint32_t cap_id)
+{
+	if (provider >= CONV_REGISTRY_MAX_PROVIDERS) {
+		return false;
+	}
+	const struct conv_host_slot *hs = &core->hosts[provider];
+	for (uint32_t i = 0; i < XRT_CONV_MAX_CAPABILITIES; i++) {
+		if (hs->warms[i].cap_id == cap_id) {
+			return hs->warms[i].busy && hs->warms[i].retry;
+		}
+	}
+	return false;
+}
+
+/*!
+ * A cold row of a provider its platform made unusable (#2828: describe read
+ * PLATFORM_ABSENT / INCOMPATIBLE) whose capability reads ABSENT, retryable
+ * (registry_mtx held). Selection drops the provider, so nothing would warm the
+ * row, and only a warm re-checks the platform: a registry change that brought
+ * the row back to INSTALLED (dropping its retry timer) re-described through a
+ * host still holding the old probe, and the provider stayed off for good.
+ */
+static bool
+platform_recheck_due_locked(const struct conv_core *core, uint32_t p, const struct xrt_conv_state *st)
+{
+	if (p >= core->reg.provider_count || p >= CONV_REGISTRY_MAX_PROVIDERS) {
+		return false;
+	}
+	const struct conv_provider *pv = &core->reg.providers[p];
+	if (!pv->platform_unusable || pv->host_failed_reason != 0 || core->hosts[p].down || core->retrying[p]) {
+		return false;
+	}
+	return st->state == XRT_CONV_STATE_ABSENT && st->retryable != 0 && st->failure_reason != XRT_CONV_FAIL_POLICY;
+}
+
 static void
 poll_providers_locked(struct conv_core *core, uint64_t t)
 {
@@ -1687,6 +1910,10 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 			continue;
 		}
 		const uint32_t s = row->rd.state;
+		if (s == XRT_CONV_STATE_FAILED) {
+			poll_failed_row_locked(core, i, host, t);
+			continue;
+		}
 		// Cold rows too (leia-conversion#11): a provider failing a sibling's warm
 		// fails this row with it, and get_state is a [C] slot (a cached answer
 		// for a satellite host), so polling it costs nothing.
@@ -1712,10 +1939,15 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 				struct conv_readiness_event ev = mk_ev(CONV_EV_MODEL_ABSENT, t);
 				ev.reason = CONV_REASON_POLICY;
 				apply_locked(core, i, &ev);
-			} else if (provider_failed(&st)) {
+			} else if (provider_failed(&st) &&
+			           !retry_warm_in_flight_locked(core, row->provider, row->cap.cap_id)) {
 				// The warm's own completion normally reports this; a WARMING row
 				// whose warm is queued behind another (or lost) must not wait on
-				// a provider that already gave up.
+				// a provider that already gave up (#2834). The exception is a
+				// warm that retries a failure: until it runs, the answer may be
+				// the failure it is retrying (a satellite's cache moves only when
+				// the host reports, the in-service provider's state only when the
+				// warm starts), so its completion reads the state and reports it.
 				struct conv_readiness_event ev = mk_ev(CONV_EV_RUNTIME_FAILED, t);
 				ev.reason = provider_failed_reason(&st);
 				ev.retryable = st.retryable != 0;
@@ -1754,6 +1986,17 @@ poll_providers_locked(struct conv_core *core, uint64_t t)
 			ev.reason = provider_failed_reason(&st);
 			ev.retryable = st.retryable != 0;
 			apply_locked(core, i, &ev);
+		} else if (s != XRT_CONV_STATE_READY && platform_recheck_due_locked(core, row->provider, &st)) {
+			// Cold, and nothing selects it: FAILED + the backoff timer, whose
+			// warm re-checks the platform (15 s, doubling to 10 min).
+			struct conv_readiness_event ev = mk_ev(CONV_EV_RUNTIME_FAILED, t);
+			ev.reason = st.failure_reason != 0 ? st.failure_reason : XRT_CONV_FAIL_MODEL;
+			ev.retryable = true;
+			apply_locked(core, i, &ev);
+			U_LOG_W("[conv] %s cap %u (%s): platform unavailable, the provider reads retryable: "
+			        "re-checking with a warm in %.0f s",
+			        core->reg.providers[row->provider].id, row->cap.cap_id, conv_task_name(row->cap.task),
+			        (double)row->rd.backoff_ns / 1e9);
 		}
 	}
 	// A changed generation means describe_cap would answer differently.
@@ -1791,11 +2034,13 @@ ctrl_main(void *ptr)
 			rewarm_locked(core, p);
 		}
 		// #2005: rows a change brought back follow PrewarmOn like rows of a
-		// provider added after the first hint (conv_core_add_provider).
-		if (core->prewarm_after_describe) {
+		// provider added after the first hint (conv_core_add_provider). So
+		// does the candidate a terminal row falls through to. No loop: once
+		// every candidate is terminal, selection binds nothing to warm.
+		if (core->prewarm_after_describe || core->prewarm_after_terminal) {
 			core->prewarm_after_describe = false;
-			if (core->cfg.prewarm_on == CONV_PREWARM_START ||
-			    (core->cfg.prewarm_on == CONV_PREWARM_INTEREST && core->interest_seen)) {
+			core->prewarm_after_terminal = false;
+			if (prewarm_armed_locked(core)) {
 				prewarm_locked(core, prewarm_mask(core));
 			}
 		}

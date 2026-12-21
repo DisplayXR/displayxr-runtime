@@ -49,6 +49,8 @@
 #elif defined(XRT_OS_ANDROID)
 #include "multi/comp_multi_weave_capture.h"
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_pf_trace.h"
+#include "util/comp_weave_next_display.h"
 #include "util/comp_weave_stage_stats.h"
 #include "xrt/xrt_display_metrics.h"
 #endif
@@ -1067,12 +1069,18 @@ struct multi_compositor
 		 * @{
 		 */
 		struct comp_weave_pf pf;
+		struct comp_weave_pf_trace pf_trace; //!< `debug.dxr.weave_pf_trace=1` (default off)
 		bool pf_seen;            //!< a report arrived on this session: publish from now on
 		bool pf_logged_first;    //!< the one-time WARN for the first accepted report
 		uint64_t pf_last_log_ns; //!< throttle of the periodic summary
 		uint64_t pf_last_bad_ns; //!< last out-of-bounds horizon logged (not published)
 		bool pf_bad;             //!< the residual is out of bounds now (WARN on the good->bad edge only)
 		bool pf_grid_logged;     //!< the one-time WARN for the first grid-snapped horizon
+		struct comp_weave_ndt pf_ndt; //!< v23: the caller's frame intervals
+		//! v23: the display time published for the weave weave_pf_publish last
+		//! ran (monotonic ns), valid 0 = nothing published
+		struct xrt_weave_display_time pf_display;
+		uint64_t pf_display_fence; //!< the fence value @ref pf_display belongs to, 0 = none
 		bool sync_import_warned; //!< the acquire sync_file import failure WARN was logged
 		//! @}
 
@@ -2110,6 +2118,16 @@ void
 comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
 
 /*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR): the display time published
+ * to the display processor for this session's last submit (the queue-aware
+ * target, else the grid's, else the median's) and the next submit's, in
+ * monotonic ns. False (and @p out zeroed) when that weave published nothing:
+ * no accepted report yet, none recently, or `debug.dxr.weave_present_feedback=0`.
+ */
+bool
+comp_multi_weave_android_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
+
+/*!
  * Collect the release sync_file of the submit that followed
  * @ref comp_multi_weave_android_set_sync (caller-owned; -1 = the weave completed
  * synchronously, or the submit was refused) and drop whatever of the request
@@ -2639,6 +2657,27 @@ multi_compositor_set_rendering_mode(struct multi_compositor *mc,
                                     uint32_t mode_index,
                                     uint32_t tile_columns,
                                     uint32_t tile_rows);
+
+/*!
+ * A client asked for a rendering mode over IPC
+ * (xrRequestDisplayRenderingModeDXR in a service-mode session, which decides
+ * nothing locally and waits for the service's answer). Records the mode as
+ * @ref multi_compositor_set_rendering_mode does and, when it differs from the
+ * client's previous one, moves the hardware 2D/3D state to the mode's and
+ * tells the client with XRT_SESSION_EVENT_RENDERING_MODE_CHANGE. The first
+ * request of a client (the xrBeginSession seed) is recorded only.
+ *
+ * Not for the render thread's per-frame sync from the head device: that one
+ * calls @ref multi_compositor_set_rendering_mode.
+ *
+ * @param hardware_3d The mode's hardware_display_3d.
+ *
+ * @ingroup comp_multi
+ * @private @memberof multi_compositor
+ */
+void
+multi_compositor_client_request_rendering_mode(
+    struct multi_compositor *mc, uint32_t mode_index, uint32_t tile_columns, uint32_t tile_rows, bool hardware_3d);
 
 /*!
  * Select the eye-tracking control mode (MANAGED=0 / MANUAL=1) on the

@@ -10,7 +10,7 @@ https://updates.displayxr.org/catalog/v1/stable.json (+ .sig) by
 
     gen_catalog.py generate --out DIR [--no-sign] [--versions versions.json]
                             [--download-dir DIR] [--verifier powershell|none]
-                            [--previous URL|FILE] [--out-v2 DIR2]
+                            [--previous URL|FILE] [--out-v2 DIR2] [--mirror-base URL]
     gen_catalog.py verify   DIR/stable.json [--sig DIR/stable.json.sig] [--assets DIR]
     gen_catalog.py validate-detect displayxr-detect.json
     gen_catalog.py pending  DIR/stable.json [--v2 DIR2/stable.json]
@@ -238,14 +238,14 @@ V2_ONLY_COMPONENTS = [
         # the value's presence is the installed marker (§5.6.3).
         "registry_version": "HKLM\\Software\\DisplayXR\\ModelBuilders\\open-model-builder\\Version",
     },
-    # The five first-party demo apps (class `app`, like the browser). Each
+    # The six first-party demo apps (class `app`, like the browser). Each
     # installer writes HKLM\Software\DisplayXR\Demos\<X> "Version" (the
     # installed marker; the bundle and setup-displayxr read the same key) and
     # an Add/Remove Programs key DisplayXR<X> whose UninstallString honours /S
     # (V2_ITEMS `uninstall`). Listed so the Dashboard, `displayxr-cli catalog`
     # and the meta-installer can fetch a demo on demand instead of embedding it
-    # (Avatar and EarthView are unticked in the bundle and downloaded when
-    # ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
+    # (Avatar, EarthView and Marble are unticked in the bundle and downloaded
+    # when ticked). The floor is the installer's own MIN_RUNTIME_VERSION, which it
     # enforces; the media player's installer declares none, so none is listed.
     {
         "name": "gauss_demo",
@@ -292,6 +292,18 @@ V2_ONLY_COMPONENTS = [
         "args": ["/S"],
         "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\EarthView\\Version",
         "floor": {"file": "installer/windows/DisplayXREarthViewInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
+    },
+    {
+        # Windows and Android. The APK is not a catalog asset (the Android bundle
+        # and the Android installer app fetch it); v0.2.0 is the first release
+        # with a Windows installer.
+        "name": "marble_demo",
+        "pin": "marble_demo",
+        "repo": "displayxr-demo-marble",
+        "asset": "DisplayXRMarbleSetup-{v}.exe",
+        "args": ["/S"],
+        "registry_version": "HKLM\\Software\\DisplayXR\\Demos\\Marble\\Version",
+        "floor": {"file": "installer/DisplayXRMarbleInstaller.nsi", "nsis_define": "MIN_RUNTIME_VERSION"},
     },
     {
         # DXR Play: shows the games on a PC in 3D. An app like the demos, but not
@@ -1478,7 +1490,18 @@ V2_ITEMS = {
                                  # entry's `terms_url`, so the terms shown are those of the
                                  # build that is installed. The installer is run with /S,
                                  # which skips its own licence page.
-                                 "terms_re": r"EULA\.txt"},
+                                 "terms_re": r"EULA\.txt",
+                                 # Older releases of this same public build are replaced too:
+                                 # one `replace` group per release, naming the exact Version
+                                 # its installer wrote (= the version part of its file name).
+                                 # Exact, because dxr-get compares A.B.C only: to it
+                                 # 0.5.2-rc6 and 0.5.2-rc8 are equal, so an "older than" or
+                                 # "any other" rule would also put a newer build back.
+                                 "superseded": {
+                                     "version_re": r"NeurD-Runtime-([0-9][^/]*)-leia-win64\.exe",
+                                     "when": {"kind": "registry_sz_equals",
+                                              "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
+                                              "value": "Edition", "equals": "leia"}}},
                 "detect": [
                     {"kind": "registry_sz_min", "key": "HKLM\\SOFTWARE\\LeiaInc\\NeurD",
                      "value": "Version", "min": "0.4.6",
@@ -1496,7 +1519,8 @@ V2_ITEMS = {
                 # (`0.5.0+207.36565b7`, `0.5.1-v0.5.1-rc3-QA+18.abcdef0`). Without that
                 # third condition an installed leia1 would match, and with equal-version ->
                 # replace every install/update of leia-conversion would reinstall the same
-                # public build under UAC. Never `leia`, never an OEM edition, never a newer copy (dxr-get's
+                # public build under UAC. `leia` only when its Version is
+                # that of an older public release (`superseded` above), never an OEM edition, never a newer copy (dxr-get's
                 # version guard), never on a machine with KeepExistingPrerequisites.
                 # Emitted only with the resolved asset: there is nothing to replace with
                 # otherwise.
@@ -1610,6 +1634,9 @@ V2_ITEMS.update({
     "earthview_demo": _demo_item("earthview", "DXR EarthView",
                                  "Demo app: streams 3D city views. Needs a Google Map Tiles API key.",
                                  "DisplayXREarthView"),
+    "marble_demo": _demo_item("marble", "DXR Marble",
+                              "Demo app: a marble maze that you tilt with the mouse or a gamepad.",
+                              "DisplayXRMarble"),
 })
 
 # DXR Play: an app like the demos, not `recommended`. No `uninstall` rule yet, on
@@ -1768,6 +1795,28 @@ def pick_release(rels, src):
     return pick[1] if pick else None
 
 
+def superseded_versions(rels, current_tag, version_re):
+    """The installed-version strings of the published releases OLDER than `current_tag`, from
+    a GitHub release listing: group 1 of `version_re` on each one's Windows installer name.
+    Older by version, never by date; a draft, a newer release and one whose tag is not
+    vX.Y.Z[-pre] are left out, as is the current release's own string."""
+    cur = release_version_key(current_tag)
+    rx, out, own = re.compile(version_re), [], set()
+    if cur is None:
+        return out
+    for rel in rels or []:
+        key = release_version_key(str(rel.get("tag_name") or ""))
+        if key is None or rel.get("draft"):
+            continue
+        for a in rel.get("assets", []):
+            m = rx.fullmatch(str(a.get("name", "")))
+            if m and key < cur:
+                out.append(m.group(1))
+            elif m:
+                own.add(m.group(1))
+    return sorted(set(out) - own)
+
+
 def resolve_external_assets(verifier, download_dir):
     """External prerequisites that name an `asset_source` (V2_ITEMS[...]["external"]):
     the Windows asset of the latest published release of that repository, downloaded,
@@ -1868,6 +1917,20 @@ def resolve_external_assets(verifier, download_dir):
             }
             if terms:
                 out[name].update(terms)
+            old = src.get("superseded")
+            if old:
+                # Not established = no such group: an older copy then stays, as before.
+                try:
+                    rels = api_json(f"/repos/{where}/releases?per_page=100")
+                    versions = superseded_versions(rels, rel.get("tag_name"), old["version_re"])
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    warn(f"{name}: older releases of {where} not readable ({e}); older copies are not replaced")
+                    versions = []
+                vkey, vname = src["registry_version"].rsplit("\\", 1)
+                out[name]["replace_when"] = [
+                    [dict(old["when"]),
+                     {"kind": "registry_sz_equals", "key": vkey, "value": vname, "equals": v}]
+                    for v in versions]
     return out
 
 
@@ -1907,6 +1970,84 @@ def parse_sha256sums(text):
         if m:
             out[os.path.basename(m.group(2))] = m.group(1).lower()
     return out
+
+
+# A second copy of release assets, for networks where GitHub is slow or blocked (on
+# some networks in China it delivers about 10 KB/s). `--mirror-base` names it; the
+# copy of https://github.com/<o>/<r>/releases/download/<tag>/<file> lives at
+# <base>/<o>/<r>/<tag>/<file>. dxr-get tries `urls` in order and moves on only when a
+# host fails, never when it is merely slow, so a mirror is listed FIRST. It is listed
+# only when it serves exactly the asset's bytes (size and sha256, checked here: dxr-get
+# stops at a hash mismatch rather than trying the next URL). Only Authenticode assets: an
+# ed25519 asset's `.sig` beside each URL is not mirrored.
+GITHUB_RELEASE_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/download/([^/?#]+)/([^/?#]+)$")
+
+
+def mirror_url_for(urls, base):
+    """The mirror URL of an asset whose `urls` hold a GitHub release download URL, else None."""
+    for u in urls or []:
+        m = GITHUB_RELEASE_URL_RE.match(str(u))
+        if m:
+            return base.rstrip("/") + "/" + "/".join(m.groups())
+    return None
+
+
+def mirror_matches(url, size, sha256, timeout=120):
+    """True when url serves exactly `size` bytes hashing to `sha256`. The copy is
+    downloaded and hashed here, because dxr-get stops at a hash mismatch instead of
+    trying its next URL: a damaged mirror copy must never be listed first."""
+    req = urllib.request.Request(url, headers={"User-Agent": "displayxr-gen-catalog"})
+    h, n = hashlib.sha256(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status != 200 or r.headers.get("Content-Length") != str(size):
+                return False
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > size:
+                    return False
+                h.update(chunk)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return n == size and h.hexdigest() == sha256
+
+
+def add_mirror_urls(catalog2, base, check=mirror_matches):
+    """Put the mirror copy first in every Authenticode asset's `urls` (items and external
+    prerequisites) when the mirror serves the asset's exact bytes (size and sha256).
+    Returns (listed, missing): file names."""
+    if not base.startswith("https://"):
+        raise ValueError("--mirror-base must be an https URL")
+    listed, missing = [], []
+
+    def visit(o):
+        if isinstance(o, dict):
+            sig = o.get("signature")
+            if (isinstance(o.get("urls"), list) and isinstance(o.get("size"), int)
+                    and isinstance(o.get("sha256"), str)
+                    and isinstance(sig, dict) and sig.get("kind") == "authenticode"):
+                url = mirror_url_for(o["urls"], base)
+                if url and url not in o["urls"]:
+                    if check(url, o["size"], o["sha256"]):
+                        o["urls"] = [url] + o["urls"]
+                        listed.append(o.get("file") or url)
+                    else:
+                        missing.append(o.get("file") or url)
+            for v in o.values():
+                visit(v)
+        elif isinstance(o, list):
+            for v in o:
+                visit(v)
+
+    visit(catalog2)
+    info(f"mirror {base}: listed {', '.join(listed) or 'no files'}")
+    if missing:
+        info(f"mirror {base}: not (yet) there or not matching: {', '.join(missing)}")
+    return listed, missing
 
 
 def fetch_text_url(url, limit=1 << 20):
@@ -2177,6 +2318,9 @@ def build_catalog_v2(v1, *, manifests=None, extra=None, external_assets=None, li
                             ext[key] = win[key]
                 if "replace" in ext and not replace_enabled(gate, win["version"]):
                     ext.pop("replace")  # switched off, or the asset predates the build it waits for
+                if "replace" in ext:
+                    # Older releases of the same build (asset_source `superseded`).
+                    ext["replace"]["when"].extend(win.get("replace_when", []))
                 for group in (ext.get("replace") or {}).get("when", []):
                     for cond in group:
                         if cond.get("below") == "@asset":
@@ -2659,6 +2803,12 @@ def cmd_generate(args):
         probe = resolve_probe(VERIFIERS[args.verifier], download_dir)
         catalog2 = build_catalog_v2(catalog, manifests=MANIFESTS, extra=extra,
                                     external_assets=external_assets, probe=probe)
+        if getattr(args, "mirror_base", None):
+            _, missing = add_mirror_urls(catalog2, args.mirror_base)
+            # The publish workflow re-runs while copies are still on their way.
+            os.makedirs(args.out_v2, exist_ok=True)
+            with open(os.path.join(args.out_v2, "mirror-pending.txt"), "w", encoding="utf-8") as f:
+                f.write("".join(f"mirror:{m}\n" for m in missing))
         problems = validate_v2(catalog2, pack_hashes(getattr(args, "pack", None)))
         if problems:
             sys.exit("error: generated schema-2 catalog is invalid: " + "; ".join(problems))
@@ -2856,6 +3006,9 @@ def main():
     g.add_argument("--pack", action="append", default=[], metavar="FILE|DIR",
                    help="a model pack manifest (or a directory of *.models.json): no schema-2 asset may "
                         "hash to one of its files or build sources (§5.6.6); repeatable")
+    g.add_argument("--mirror-base", metavar="URL",
+                   help="schema 2 only: list a mirror copy of each signed GitHub release asset first, "
+                        "at URL/<org>/<repo>/<tag>/<file>, when the mirror holds a file of the asset's size")
     g.set_defaults(func=cmd_generate)
 
     v = sub.add_parser("verify", help="check a catalog's signature and basic invariants")

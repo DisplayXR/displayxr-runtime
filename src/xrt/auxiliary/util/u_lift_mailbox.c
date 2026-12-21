@@ -417,6 +417,26 @@ u_lift_crop_active(const struct u_lift_crop *c)
 
 
 /*!
+ * Whether the picture starts at a hard edge from bucket @p start on, stepping
+ * @p step: one of the next U_LIFT_LETTERBOX_EDGE_BUCKETS buckets reaches the
+ * picture level.
+ */
+static bool
+letterbox_hard_edge(const float *prof, uint32_t n, uint32_t start, int step)
+{
+	for (uint32_t k = 0; k < U_LIFT_LETTERBOX_EDGE_BUCKETS; k++) {
+		const int64_t i = (int64_t)start + (int64_t)step * (int64_t)k;
+		if (i < 0 || i >= (int64_t)n) {
+			break;
+		}
+		if (prof[i] >= U_LIFT_LETTERBOX_PICTURE_FRAC) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
  * Bar sizes (pixels) at both ends of one axis of length @p len profiled in
  * @p n buckets. A bar is the run from an edge of buckets below @p thr.
  *
@@ -424,6 +444,11 @@ u_lift_crop_active(const struct u_lift_crop *c)
  * one exists, and the extra band on its side is either separated from the
  * picture by a black gap (a subtitle line, however dense) or only sparsely lit
  * throughout, the shorter bar is really as long as the other.
+ *
+ * A bar ends at a hard edge (letterbox_hard_edge), and what the two bars of
+ * the axis still differ by beyond U_LIFT_LETTERBOX_ASYM_FRAC is picture: a
+ * dark scene's side, fading into the picture or dark on one side only, is not
+ * a bar.
  */
 static void
 letterbox_axis(const float *prof, uint32_t n, uint32_t len, float thr, uint32_t *out_lo, uint32_t *out_hi)
@@ -461,6 +486,32 @@ letterbox_axis(const float *prof, uint32_t n, uint32_t len, float thr, uint32_t 
 #undef LB_IDX
 		if (gap || sparse) {
 			*shrt = lng;
+		}
+	}
+	// A bar ends at a hard edge where the picture starts: a dark run that fades
+	// into the picture is a dark scene's edge. Only for what the bars may grow
+	// into: at the picture threshold a measured bar already ends at a
+	// picture-level bucket, and a bar the subtitle rule mirrored from the other
+	// side must not be dropped in a dark scene.
+	const bool growing = thr < U_LIFT_LETTERBOX_PICTURE_FRAC;
+	if (growing && lo > 0 && !letterbox_hard_edge(prof, n, lo, 1)) {
+		lo = 0;
+	}
+	if (growing && hi > 0 && !letterbox_hard_edge(prof, n, n - 1 - hi, -1)) {
+		hi = 0;
+	}
+	// The bars are centred: what one side has beyond the other (a dark region
+	// there, not explained by the subtitle rule) is picture.
+	{
+		const uint32_t lng = lo > hi ? lo : hi;
+		const uint32_t sht = lo > hi ? hi : lo;
+		uint32_t tol = (uint32_t)(U_LIFT_LETTERBOX_ASYM_FRAC * (float)lng);
+		if (tol < n / 64u) {
+			tol = n / 64u;
+		}
+		if (lng - sht > tol) {
+			lo = sht;
+			hi = sht;
 		}
 	}
 	// Bucket k starts at pixel k*len/n: the bars end where the first picture

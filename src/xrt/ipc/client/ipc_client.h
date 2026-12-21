@@ -357,6 +357,7 @@ xrt_result_t
 comp_ipc_client_compositor_weave_bind_window(struct xrt_compositor *xc, uint64_t hwnd);
 
 struct xrt_weave_woven_origin; // xrt/xrt_weave_dmabuf.h
+struct xrt_weave_display_time; // xrt/xrt_display_metrics.h
 
 xrt_result_t
 comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
@@ -379,6 +380,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -386,7 +388,8 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         struct xrt_eye_positions *out_eyes,
                                         uint32_t *out_segment_count,
                                         uint32_t *out_lift_cursor_mask,
-                                        struct xrt_weave_woven_origin *out_origin);
+                                        struct xrt_weave_woven_origin *out_origin,
+                                        struct xrt_weave_display_time *out_display_time);
 
 xrt_result_t
 comp_ipc_client_compositor_weave_set_screen_flat_regions(struct xrt_compositor *xc,
@@ -404,6 +407,12 @@ xrt_result_t
 comp_ipc_client_compositor_weave_get_fence(struct xrt_compositor *xc,
                                            bool *out_have_fence,
                                            xrt_graphics_sync_handle_t *out_handle);
+
+//! XR_DXR_weave v24: the session's caller-signalled input fence (a NEW handle).
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle);
 
 /*!
  * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): stage the weave-rect cursor

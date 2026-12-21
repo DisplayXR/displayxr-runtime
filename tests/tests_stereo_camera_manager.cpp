@@ -37,11 +37,15 @@
 #include "util/u_camera_consent.h"
 #include "util/u_stereo_camera.h"
 #include "xrt/xrt_instance.h"
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+#include "vk_stereo_remap/vk_stereo_remap.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -4858,4 +4862,277 @@ TEST_CASE("spec v9: the GPU-delivery-off summary counts the streams already dest
 	CHECK(t.given_back == t.taken);
 	scm_destroy(f);
 	CHECK(scm_gpu_buffer_refs() == 0);
+}
+
+#ifdef XRT_HAVE_STEREO_CAMERA_VK_REMAP
+namespace {
+
+void
+set_vk_option(const char *value)
+{
+#ifdef _WIN32
+	_putenv_s("DXR_STEREO_CAMERA_VK_REMAP", value);
+#else
+	setenv("DXR_STEREO_CAMERA_VK_REMAP", value, 1);
+#endif
+}
+
+struct vk_run
+{
+	std::vector<uint8_t> first, last;  //!< delivered NV12 frames
+	std::vector<uint8_t> recalibrated; //!< the last one after a calibration change, if asked for
+	uint32_t odd_frames = 0;           //!< before that change: frames unlike the first
+	uint64_t frames = 0, cpu_frames = 0, failures = 0;
+	uint32_t devices = 0;        //!< while streaming
+	uint32_t devices_closed = 0; //!< once the source is closed again
+};
+
+/*!
+ * A service-rectified NV12 camera (a yawed pair, so the maps are no identity)
+ * with the switch at @p option ("0" / "1") and @p fault from its third frame
+ * on (CREATE: from the start). The source delivers one fixed picture.
+ */
+vk_run
+run_vk_camera(const char *option, vk_stereo_remap_fault fault, bool wait_close, bool recalibrate = false)
+{
+	vk_run r;
+	set_vk_option(option);
+	if (fault == VK_STEREO_REMAP_FAULT_CREATE) {
+		vk_stereo_remap_test_set_fault(fault);
+	}
+	scm_v8_set_calib_options(true, recalibrate);
+	scm_v8_set_yaw(3.0);
+	scm_v8_set_nv12_noise(true);
+	scm_fixture *f = scm_create_v8_plugin();
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                        XRT_STEREO_CAMERA_FORMAT_NV12,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t id = 0;
+	REQUIRE(scm_stream_create(f, &req, &id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, id) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_layout lay;
+	REQUIRE(scm_stream_map(f, id, &lay) == XRT_SUCCESS);
+	const int64_t t_end = os_monotonic_get_ns() + 10ll * 1000 * 1000 * 1000;
+	const uint32_t want = recalibrate ? 24 : 12;
+	uint32_t got = 0, gen0 = 0;
+	while (got < want && os_monotonic_get_ns() < t_end) {
+		bool ready = false;
+		xrt_stereo_camera_frame_info fi;
+		const uint8_t *slot = nullptr;
+		REQUIRE(scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS);
+		if (!ready) {
+			os_nanosleep(2 * 1000 * 1000);
+			continue;
+		}
+		CHECK(fi.output == XRT_STEREO_CAMERA_OUTPUT_RECTIFIED);
+		if (got >= 12 && fi.calibration_generation == gen0) {
+			continue; // not built yet
+		}
+		gen0 = got < 12 ? fi.calibration_generation : gen0;
+		std::vector<uint8_t> &dst = got == 0 ? r.first : got < 12 ? r.last : r.recalibrated;
+		dst.clear();
+		for (int pl = 0; pl < 2; pl++) {
+			for (uint32_t y = 0; y < 240u >> pl; y++) {
+				const uint8_t *row = slot + fi.plane_offset[pl] + (size_t)y * fi.row_pitch[pl];
+				dst.insert(dst.end(), row, row + 640);
+			}
+		}
+		r.odd_frames += got < 12 && got > 0 && r.last != r.first;
+		if (++got == 3) {
+			vk_stereo_remap_test_set_fault(fault);
+		}
+		if (got == 12 && recalibrate) {
+			scm_v8_set_yaw(5.0);
+			scm_v8_set_calibration(50.0, true);
+		}
+	}
+	CHECK(got == want);
+	CHECK(r.odd_frames == 0);
+	REQUIRE(scm_vk_remap_counts(&r.frames, &r.cpu_frames, &r.failures, &r.devices));
+	CHECK(scm_stream_destroy(f, id) == XRT_SUCCESS);
+	if (wait_close) {
+		// The source lingers 2 s after its last stream, then everything goes.
+		uint64_t a = 0, b = 0, c = 0;
+		r.devices_closed = r.devices;
+		const int64_t t_close = os_monotonic_get_ns() + 6ll * 1000 * 1000 * 1000;
+		while (r.devices_closed != 0 && os_monotonic_get_ns() < t_close) {
+			os_nanosleep(50 * 1000 * 1000);
+			REQUIRE(scm_vk_remap_counts(&a, &b, &c, &r.devices_closed));
+		}
+	}
+	vk_stereo_remap_test_set_fault(VK_STEREO_REMAP_FAULT_NONE);
+	scm_destroy(f);
+	scm_v8_set_calib_options(false, false);
+	scm_v8_set_yaw(0.0);
+	scm_v8_set_nv12_noise(false);
+	set_vk_option("0");
+	return r;
+}
+
+} // namespace
+
+TEST_CASE("manager: the Vulkan rectify delivers the CPU's pixels, and falls back to it",
+          "[stereo_camera_manager][vk_remap]")
+{
+	if (!u_stereo_rectify_have_neon() && std::getenv("DXR_STEREO_RECTIFY_GRID") == nullptr) {
+		SKIP("this build's maps are per-pixel taps: the Vulkan path needs a grid");
+	}
+	// Switch off: the old path, nothing of Vulkan is touched.
+	const vk_run off = run_vk_camera("0", VK_STEREO_REMAP_FAULT_NONE, false);
+	CHECK(off.frames == 0);
+	CHECK(off.failures == 0);
+	CHECK(off.devices == 0);
+	CHECK(off.cpu_frames >= 12);
+	REQUIRE(off.first.size() == 640u * 240u * 3u / 2u);
+	REQUIRE((off.first == off.last)); // one fixed picture: frames can be compared across runs
+
+	// Creation fails: the CPU from the first frame on.
+	const vk_run none = run_vk_camera("1", VK_STEREO_REMAP_FAULT_CREATE, false);
+	CHECK(none.frames == 0);
+	CHECK(none.failures == 1); // tried once, not per frame
+	CHECK(none.devices == 0);
+	CHECK((none.first == off.first));
+	CHECK((none.last == off.first));
+
+	vk_stereo_remap *probe = nullptr;
+	if (!vk_stereo_remap_create(nullptr, &probe)) {
+		const vk_run no_device = run_vk_camera("1", VK_STEREO_REMAP_FAULT_NONE, false);
+		CHECK(no_device.frames == 0);
+		CHECK((no_device.last == off.first));
+		SKIP("no Vulkan device: only the fall back was tested");
+	}
+	vk_stereo_remap_destroy(&probe);
+
+	const vk_run on = run_vk_camera("1", VK_STEREO_REMAP_FAULT_NONE, true);
+	std::printf("[manager vk remap] %llu frames rectified by Vulkan, %llu by the CPU\n",
+	            (unsigned long long)on.frames, (unsigned long long)on.cpu_frames);
+	CHECK(on.frames >= 12);
+	CHECK(on.cpu_frames == 0);
+	CHECK(on.failures == 0);
+	CHECK(on.devices == 1);
+	CHECK(on.devices_closed == 0);
+	CHECK((on.first == off.first));
+	CHECK((on.last == off.first));
+
+	// The calibration changes under it: the new maps' pixels, still from Vulkan.
+	const vk_run recal_off = run_vk_camera("0", VK_STEREO_REMAP_FAULT_NONE, false, true);
+	const vk_run recal_on = run_vk_camera("1", VK_STEREO_REMAP_FAULT_NONE, false, true);
+	CHECK(recal_off.frames == 0);
+	CHECK(recal_on.frames >= 24);
+	CHECK(recal_on.cpu_frames == 0);
+	CHECK(recal_on.failures == 0);
+	REQUIRE((recal_off.recalibrated != recal_off.first));
+	CHECK((recal_on.first == recal_off.first));
+	CHECK((recal_on.recalibrated == recal_off.recalibrated));
+
+	// It breaks mid-stream: the failing frame and all later ones come from the CPU.
+	for (vk_stereo_remap_fault fault :
+	     {VK_STEREO_REMAP_FAULT_SUBMIT, VK_STEREO_REMAP_FAULT_TIMEOUT, VK_STEREO_REMAP_FAULT_DEVICE_LOST}) {
+		INFO("fault " << (int)fault);
+		const vk_run broken = run_vk_camera("1", fault, fault == VK_STEREO_REMAP_FAULT_TIMEOUT);
+		CHECK(broken.frames >= 1);
+		CHECK(broken.cpu_frames >= 1);
+		CHECK(broken.failures == 1);
+		CHECK((broken.first == off.first));
+		CHECK((broken.last == off.first));
+		CHECK(broken.devices_closed == 0);
+	}
+}
+#endif // XRT_HAVE_STEREO_CAMERA_VK_REMAP
+
+TEST_CASE("manager + UVC fake: the source's remap stands in for the CPU remap, never for RAW",
+          "[stereo_camera_manager][gpu_remap]")
+{
+	// #3043: once the refinement replaces the pass-through with real maps, a
+	// UVC source that can remap (the fake does it on the CPU, as the Media
+	// Foundation backend does on the GPU) gets them and its frames are used as
+	// the rectified image. A RAW stream needs the source's own frames: the
+	// remap stops while one is started and resumes after.
+	if (u_stereo_rectify_have_neon() && std::getenv("DXR_STEREO_RECTIFY_GRID") == nullptr) {
+		SKIP("this build's maps are grids (no per-pixel taps): the CPU rectifies");
+	}
+	u_stereo_uvc_config cfg = fake_config();
+	scm_fixture *f = scm_create(&cfg);
+	REQUIRE(f != nullptr);
+	xrt_stereo_camera_properties p;
+	REQUIRE(scm_properties(f, 0, &p) == XRT_SUCCESS);
+	xrt_stereo_camera_stream_request req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RECTIFIED,
+	                                        XRT_STEREO_CAMERA_FORMAT_NV12,
+	                                        XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t rect_id = 0;
+	REQUIRE(scm_stream_create(f, &req, &rect_id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, rect_id) == XRT_SUCCESS);
+
+	// The newest frame of stream @p id within @p ms; its luma dy (right - left).
+	// The fixture maps one stream at a time: this one first.
+	auto newest_dy = [&](uint64_t id, int ms, double *out_dy) {
+		xrt_stereo_camera_stream_layout l;
+		REQUIRE(scm_stream_map(f, id, &l) == XRT_SUCCESS);
+		const int64_t t_end = os_monotonic_get_ns() + (int64_t)ms * 1000 * 1000;
+		bool any = false;
+		while (os_monotonic_get_ns() < t_end) {
+			bool ready = false;
+			xrt_stereo_camera_frame_info fi;
+			const uint8_t *slot = nullptr;
+			REQUIRE(scm_acquire(f, id, &ready, &fi, &slot) == XRT_SUCCESS);
+			if (!ready) {
+				os_nanosleep(5 * 1000 * 1000);
+				continue;
+			}
+			size_t blocks = 0;
+			*out_dy = row_offset(slot + fi.plane_offset[0], fi.row_pitch[0], 640, 480, &blocks);
+			any = blocks > 20;
+		}
+		return any;
+	};
+
+	// 1. The correction lands and the source takes the remap over.
+	const uint32_t base = u_stereo_uvc_fake_remapped_frames();
+	xrt_stereo_camera_stream_stats st;
+	std::memset(&st, 0, sizeof(st));
+	wait_until(
+	    [&] {
+		    return scm_stats(f, rect_id, &st) == XRT_SUCCESS &&
+		           st.refine_state == XRT_STEREO_CAMERA_REFINE_APPLIED &&
+		           u_stereo_uvc_fake_remapped_frames() >= base + 10;
+	    },
+	    10000);
+	const uint32_t remapped = u_stereo_uvc_fake_remapped_frames() - base;
+	double dy = 99.0;
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	std::printf("[manager uvc remap] refine state %u, %u frame(s) remapped by the source, delivered dy %+.3f px\n",
+	            st.refine_state, remapped, dy);
+	CHECK(st.refine_state == XRT_STEREO_CAMERA_REFINE_APPLIED);
+	CHECK(remapped >= 10);
+	CHECK(std::fabs(dy) <= 0.3);
+
+	// 2. A RAW stream: the source delivers its own frames again; both streams right.
+	xrt_stereo_camera_stream_request raw_req = {p.camera_id, XRT_STEREO_CAMERA_OUTPUT_RAW,
+	                                            XRT_STEREO_CAMERA_FORMAT_GRAY8,
+	                                            XRT_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY, 0.0f};
+	uint64_t raw_id = 0;
+	REQUIRE(scm_stream_create(f, &raw_req, &raw_id) == XRT_SUCCESS);
+	REQUIRE(scm_stream_start(f, raw_id) == XRT_SUCCESS);
+	double raw_dy = 0.0;
+	REQUIRE(newest_dy(raw_id, 300, &raw_dy));
+	const uint32_t c1 = u_stereo_uvc_fake_remapped_frames();
+	REQUIRE(newest_dy(raw_id, 300, &raw_dy));
+	CHECK(u_stereo_uvc_fake_remapped_frames() == c1);
+	CHECK(raw_dy == Catch::Approx(2.4).margin(0.35)); // the device's own misalignment
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	CHECK(std::fabs(dy) <= 0.3); // the CPU rectifies meanwhile
+
+	// 3. RAW gone: the source remaps again.
+	REQUIRE(scm_stream_destroy(f, raw_id) == XRT_SUCCESS);
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	const uint32_t c2 = u_stereo_uvc_fake_remapped_frames();
+	REQUIRE(newest_dy(rect_id, 300, &dy));
+	CHECK(u_stereo_uvc_fake_remapped_frames() > c2);
+	CHECK(std::fabs(dy) <= 0.3);
+
+	CHECK(scm_stream_destroy(f, rect_id) == XRT_SUCCESS);
+	scm_destroy(f);
 }

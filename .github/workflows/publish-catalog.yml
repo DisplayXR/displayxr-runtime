@@ -148,7 +148,8 @@ jobs:
               --out out \
               --download-dir "$RUNNER_TEMP/catalog-dl" \
               --previous https://updates.displayxr.org/catalog/v1/stable.json \
-              --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json "$@"
+              --previous-v2 https://updates.displayxr.org/catalog/v2/stable.json \
+              --mirror-base https://dl.displayxr.org/gh "$@"
           }
           v2_generated=false
           if [ "$PUBLISH_V2" = "true" ]; then
@@ -182,6 +183,11 @@ jobs:
           # without --v2 an unsigned app was listed with no Windows asset and never re-checked.
           v2=(); [ -f out-v2/stable.json ] && v2=(--v2 out-v2/stable.json)
           names=$(python scripts/gen_catalog.py pending out/stable.json "${v2[@]}" | tr -d '\r' | paste -sd' ' -)
+          # Files the download mirror (dl.displayxr.org) does not hold yet: its Worker copies
+          # them within about 10 minutes, and a re-run then lists the mirror first.
+          if [ -s out-v2/mirror-pending.txt ]; then
+            names=$(printf '%s %s' "$names" "$(tr -d '\r' < out-v2/mirror-pending.txt | paste -sd' ' -)" | sed 's/^ *//')
+          fi
           echo "names=$names" >> "$GITHUB_OUTPUT"
           if [ -n "$names" ]; then
             echo "::notice::not listed at their pin yet (unsigned or missing asset): $names"

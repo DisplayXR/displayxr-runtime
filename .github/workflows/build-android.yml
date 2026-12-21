@@ -264,7 +264,20 @@ jobs:
       # (#793), opt-in NPU landmarks (#798). Released headers add only two
       # optional interlacer entries; loader exports are the same 183 symbols.
       # versions.json cnsdk_services moves with it.
-      CNSDK_TAG: v0.10.123
+      # v0.10.126: matches leia-plugin v2.31.7 (built against
+      # cnsdk-android-0.10.126+232.e4458ec). One built-in default crosstalk
+      # profile is retuned, the pose-refinement step is on by default, and a
+      # start-up jump of the viewer position is fixed. Headers apart from
+      # version.h and the loader's exports are those of v0.10.123.
+      # versions.json cnsdk_services moves with it.
+      # v0.10.129: matches leia-plugin v2.31.9 (built against
+      # cnsdk-android-0.10.129+235.5a2a2d6). The landmark model runs on the
+      # NPU by default in every process, with the CPU as fallback (CNSDK #808;
+      # debug.cnsdk.npu=0 forces the CPU). Headers apart from version.h and the
+      # loader's exports (the same 183 symbols) are those of v0.10.126.
+      # (v0.10.127 and v0.10.128 have not been pinned.) versions.json
+      # cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.129
 
     steps:
 

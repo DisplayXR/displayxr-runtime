@@ -332,8 +332,12 @@ u_lift_cap_dims(uint32_t w, uint32_t h, uint32_t cap, uint32_t *out_w, uint32_t 
  * a bar does not end it, high enough that picture rows do. Bars GROW only after
  * the same measurement has held for U_LIFT_LETTERBOX_SETTLE_FRAMES frames that
  * carry content (a fade or cut to black is not a letterbox), and SHRINK at once
- * when picture appears in them. A wrong crop in a dark scene costs little: the
- * cropped rows are dark and are simply woven flat.
+ * when picture appears in them. A bar ends at a hard edge, the picture level
+ * within U_LIFT_LETTERBOX_EDGE_BUCKETS buckets of it, and the two bars of an
+ * axis are centred (U_LIFT_LETTERBOX_ASYM_FRAC): a dark scene's side, fading
+ * into the picture or on one side only, is not a bar. Cropping it would cost
+ * more than flat dark rows: the module would convert part of the picture only
+ * (its depth and convergence from what is left), the rest woven flat.
  *
  */
 
@@ -362,6 +366,21 @@ u_lift_cap_dims(uint32_t w, uint32_t h, uint32_t cap, uint32_t *out_w, uint32_t 
  * U_LIFT_LETTERBOX_PICTURE_FRAC; a picture edge row stays above this.
  */
 #define U_LIFT_LETTERBOX_SPARSE_FRAC 0.6f
+
+/*!
+ * A bar ends at a hard edge: within this many buckets past its last one, a
+ * bucket reaches U_LIFT_LETTERBOX_PICTURE_FRAC. A run of dark buckets that
+ * fades into the picture is a dark scene's edge, not a bar.
+ */
+#define U_LIFT_LETTERBOX_EDGE_BUCKETS 3u
+
+/*!
+ * Letterbox and pillarbox bars are centred: when the two bars of an axis
+ * (after the subtitle rule) differ by more than this share of the longer one,
+ * and by more than 1/64 of the axis, both are cut to the shorter one. A dark
+ * region on one side only (a night scene's dark side) is never cropped.
+ */
+#define U_LIFT_LETTERBOX_ASYM_FRAC 0.25f
 
 //! Frames a larger bar must hold before the crop grows into it.
 #define U_LIFT_LETTERBOX_SETTLE_FRAMES 45u

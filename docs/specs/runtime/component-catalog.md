@@ -303,6 +303,9 @@ not checked and the client says so.
 | `uninstall` | no | how to remove it. `{ "kind": "registry_command", "path", "args" }` reads a command line from the registry (the class row's `UninstallString`) and runs it with `args`; `{ "kind": "package", "name" }` on Linux: the receipt records `apt-get remove -y <name>`, and the engine runs exactly that as a fixed argv (it accepts no other recorded form). Absent = the client offers no uninstall and says so *(planned, step 3)* Without it the engine can install the item but not remove it: its receipt records no uninstall command, `dxr-get uninstall` refuses with exit 43, and `dxr-get list --json` reports the installed item with `can_uninstall: false` (dxr-get.md § list), so a front end does not offer the removal |
 | `listing` | no | `{ "url": "https://…" }`: a **listing-only** asset. Nothing is downloaded or run; the client shows the link. All Android assets are listing-only (ADR-038), and so are `app` and `sdk` items from third parties |
 
+
+**Mirror (schema 2).** `publish-catalog.yml` runs the generator with `--mirror-base https://dl.displayxr.org/gh`. For every Authenticode-signed asset whose `urls` hold a GitHub release download URL `https://github.com/<o>/<r>/releases/download/<tag>/<file>`, the generator checks `<base>/<o>/<r>/<tag>/<file>` with a HEAD request and, when it answers 200 with exactly the asset's `size`, lists it **first**: `dxr-get` moves to the next URL only when one fails, not when it is slow, and GitHub is very slow on some networks. The client checks `sha256` and the signature whichever URL served the file. A file that is not on the mirror simply keeps its GitHub URLs. Copies are put on the mirror by hand for now (`wrangler r2 object put displayxr-downloads/gh/<o>/<r>/<tag>/<file>`); ed25519 assets are not mirrored, because their `.sig` sits beside each URL.
+
 #### Requires
 
 ```json
@@ -948,7 +951,7 @@ names.
 | `ultraleap` | `ultraleap` | `input_provider` | an **exact** runtime range and an external prerequisite (the Ultraleap tracking software) | `runtime.min == runtime.max` = `DXR_RUNTIME_GIT_TAG` in its `CMakeLists.txt` at the released tag |
 | `tracking_open` | `open-tracking` | `tracking_provider`, `also_provides` `input_provider` `open-tracking-hands` | one asset, two registered roles. Not `recommended` and no `detect`: it opens a camera, so the user picks it | floor = `DXR_TRACKING_MIN_RUNTIME_VERSION` in its `CMakeLists.txt` at the released tag; **no** `runtime.max` (below) |
 | `shell` | `displayxr-shell` | `workspace_controller` | nothing schema 1 lacks words for; it was simply never one of the three frozen names. Not `recommended` and no `detect`: a setup UI lists it **unticked** and `install --default` never installs it | floor = `MIN_RUNTIME_VERSION` in its installer at the released tag, located through `downstream-pins.json` `consumer_floors` (`declared_floor`), the literal the drift audit checks |
-| `gauss_demo`, `modelviewer_demo`, `mediaplayer_demo`, `avatar_demo`, `earthview_demo` | `splat-viewer`, `model-viewer`, `media-player`, `avatar`, `earthview` | `app` | nothing; they were never schema-1 names. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Demos\<X>\Version`, `uninstall` = the ARP key `DisplayXR<X>`'s `UninstallString` with `/S`, both written by each demo's own installer, so a demo the bundle installed is recognised. The meta-installer fetches Avatar and EarthView through `dxr-get install` when ticked instead of embedding them | floor = `!define MIN_RUNTIME_VERSION` in the demo's installer script at the released tag (`floor: {file, nsis_define}`); the media player's installer declares none, so none is written |
+| `gauss_demo`, `modelviewer_demo`, `mediaplayer_demo`, `avatar_demo`, `earthview_demo`, `marble_demo` | `splat-viewer`, `model-viewer`, `media-player`, `avatar`, `earthview`, `marble` | `app` | nothing; they were never schema-1 names. Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Demos\<X>\Version`, `uninstall` = the ARP key `DisplayXR<X>`'s `UninstallString` with `/S`, both written by each demo's own installer, so a demo the bundle installed is recognised. The meta-installer fetches Avatar, EarthView and Marble through `dxr-get install` when ticked instead of embedding them | floor = `!define MIN_RUNTIME_VERSION` in the demo's installer script at the released tag (`floor: {file, nsis_define}`); the media player's installer declares none, so none is written |
 | `play` | `dxr-play` | `app` | nothing; new with its first release (v0.1.3). Not `recommended`, no `detect`: listed unticked. `installed` = `HKLM\Software\DisplayXR\Play\Version`. **No `uninstall` rule yet**: its silent uninstall is not ready to be run unattended | floor = `min_runtime` in its `kit.json` at the released tag (`json_key`); no floor is written when it cannot be read |
 
 Rules that follow from "never guessed":
@@ -1002,7 +1005,11 @@ Rules that follow from "never guessed":
   (`0.5.1-v0.5.1-leia1-DEV+214.4278742`), internal ones do not (`0.5.0+207.36565b7`,
   `0.5.1-v0.5.1-rc3-QA+18.abcdef0`), and since equal versions are replaced, without it every
   install or update of leia-conversion would reinstall the same ~279 MB public build under
-  UAC. `Edition` `leia` or any other value is never replaced, nor is a copy
+  UAC. A copy with `Edition` `leia` is replaced only when its `Version` is exactly that of an
+  older public release: `asset_source.superseded` makes the generator add one group per
+  published release older than the listed one, naming the version in that release's file name.
+  It is exact because `dxr-get` compares `A.B.C` only, so `0.5.2-rc6` and `0.5.2-rc8` are equal
+  to it and a looser rule could put a newer build back. Any other `Edition` is never replaced, nor is a copy
   newer than the catalog's, nor anything on a machine with `KeepExistingPrerequisites`. The
   generator writes `replace` only next to a resolved asset.
 - Its floor and its one detect rule are the **Windows** facts: 0.4.6 (the provider's

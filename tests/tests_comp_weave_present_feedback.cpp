@@ -9,9 +9,14 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/comp_weave_present_feedback.h"
+#include "util/comp_weave_next_display.h"
+#include "weave_pf_replay.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 static constexpr uint64_t MS = 1000ULL * 1000ULL;
 static constexpr uint64_t P90 = 11111111ULL;
@@ -608,4 +613,913 @@ TEST_CASE("weave present feedback grid: a silence drops the learned grid inputs"
 	s.run(1, true, &t);
 	CHECK(s.pf.recent_r_count == 1);
 	CHECK(s.pf.delta_count == 0); // the spacing across the silence is not a period
+}
+
+/*
+ * The present queue (queue-aware target).
+ */
+
+namespace {
+
+constexpr double PMS = 16.707; // the refresh period of the cases below, ms
+
+struct QFrame
+{
+	double start_ms;       //!< weave start
+	double cost_ms = 11;   //!< weave start -> ready to be latched, nothing queued
+	bool left_out = false; //!< woven, never presented (the caller dropped the swap)
+	bool lost = false;     //!< presented, the report never arrives
+	bool joins = false;    //!< same presented frame as the submit before
+};
+
+struct QResult
+{
+	comp_weave_pf_scores s;
+	std::vector<std::string> trace;
+
+	double
+	exact(int k) const
+	{
+		return 100.0 * (double)s.by[k].exact / (double)s.frames;
+	}
+};
+
+/*!
+ * The caller's present queue: a frame lands on the first vsync at or after it is
+ * ready AND after the frame before it landed. Its report reaches the runtime
+ * with the first weave that starts @p report_ms after the landing (2 to 4 weaves
+ * after its own).
+ */
+QResult
+run_queue(const std::vector<QFrame> &frames, const std::vector<double> &vsyncs, double report_ms = 22)
+{
+	static comp_weave_pf pf;
+	static comp_weave_pf_trace tr;
+	comp_weave_pf_reset(&pf);
+	comp_weave_pf_trace_reset(&tr);
+	struct Report
+	{
+		double at_ms;
+		uint64_t fence;
+		uint64_t landed_ns;
+	};
+	std::vector<Report> reports;
+	size_t next_report = 0, v = 0;
+	QResult out = {};
+	// Whole microseconds: what a trace line holds.
+	auto ns = [](double ms) { return 1000000ULL * MS + (uint64_t)(ms * 1e3) * 1000; };
+	double last_ms = -1;
+	for (size_t i = 0; i < frames.size(); i++) {
+		const QFrame &f = frames[i];
+		const uint64_t fence = i + 1, s = ns(f.start_ms);
+		for (; next_report < reports.size() && reports[next_report].at_ms <= f.start_ms; next_report++) {
+			const Report &r = reports[next_report];
+			if (comp_weave_pf_report(&pf, r.fence, (int64_t)r.landed_ns, s) == COMP_WEAVE_PF_ACCEPTED) {
+				comp_weave_pf_trace_report(&tr, r.fence, r.landed_ns);
+			}
+		}
+		const bool joins = comp_weave_pf_begin_submit(&pf, !f.joins);
+		const comp_weave_pf_statement st = comp_weave_pf_state_all(&pf, s, s, joins, 200 * MS);
+		comp_weave_pf_record_weave(&pf, fence, s, st.scanout_ns[COMP_WEAVE_PF_GRID], &st, joins);
+		comp_weave_pf_trace_weave(&tr, fence, s, &st, joins);
+		char line[COMP_WEAVE_PF_TRACE_LINE];
+		if (comp_weave_pf_trace_take_line(&tr, line)) {
+			out.trace.push_back(line);
+		}
+		if (f.left_out || (i + 1 < frames.size() && frames[i + 1].joins)) {
+			continue;
+		}
+		while (v < vsyncs.size() && (vsyncs[v] < f.start_ms + f.cost_ms || vsyncs[v] <= last_ms)) {
+			v++;
+		}
+		REQUIRE(v < vsyncs.size());
+		last_ms = vsyncs[v];
+		if (!f.lost) {
+			reports.push_back({last_ms + report_ms, fence, ns(last_ms)});
+		}
+	}
+	out.s = comp_weave_pf_take_scores(&pf);
+	return out;
+}
+
+std::vector<double>
+steady_vsyncs(size_t frames)
+{
+	std::vector<double> v;
+	for (double t = 3; t < (double)frames * 2.2 * PMS; t += PMS) {
+		v.push_back(t);
+	}
+	return v;
+}
+
+//! One weave per @p every vsyncs, 3 ms after one, with a little jitter.
+std::vector<QFrame>
+steady_frames(size_t n, double every = 1, double phase_ms = 6, double sigma_ms = 0.5)
+{
+	std::vector<QFrame> f(n);
+	for (size_t i = 0; i < n; i++) {
+		f[i].start_ms = (double)i * every * PMS + phase_ms + sigma_ms * gauss();
+	}
+	return f;
+}
+
+//! A slow frame makes the queue one deeper, @p deep frames later a swap left out
+//! makes it one shallower for @p shallow frames. Landings switch between the 2nd
+//! and the 3rd vsync in runs of those lengths.
+std::vector<QFrame>
+switching_frames(size_t n, size_t deep, size_t shallow)
+{
+	// 5 ms after a vsync, 13 ms of work: the next vsync but one when unqueued.
+	std::vector<QFrame> f = steady_frames(n, 1, 8);
+	for (QFrame &x : f) {
+		x.cost_ms = 13;
+	}
+	for (size_t t = 60; t + deep + shallow < n; t += deep + shallow) {
+		f[t].cost_ms += PMS;
+		f[t + deep].left_out = true;
+	}
+	return f;
+}
+
+struct QCase
+{
+	std::string name;
+	QResult r;
+	double queue_min; //!< floor for the queue predictor, %
+	double slack;     //!< how far below the grid it may be, points
+};
+
+std::vector<QCase>
+queue_cases()
+{
+	constexpr size_t N = 6000;
+	g_rng = 88172645463325252ULL;
+	const std::vector<double> vs = steady_vsyncs(N);
+	std::vector<QCase> c;
+	auto add = [&](const std::string &name, const std::vector<QFrame> &f, double queue_min, double slack = 0.2) {
+		c.push_back({name, run_queue(f, vs), queue_min, slack});
+	};
+
+	add("steady, nothing queued", steady_frames(N), 99.9);
+	{
+		std::vector<QFrame> f = steady_frames(N);
+		f[0].cost_ms += 2 * PMS;
+		add("steady, 2 queued", f, 99.9);
+	}
+	{
+		// One queued, weaves starting 2.5 ms before and after a vsync in turn:
+		// the landing alternates between the 2nd and the 3rd vsync after the
+		// start, but the queue does not change.
+		std::vector<QFrame> f = steady_frames(N, 1, 3, 0.3);
+		for (size_t i = 0; i < N; i++) {
+			f[i].start_ms += (i & 1) != 0 ? 2.5 : -2.5;
+		}
+		f[0].cost_ms += PMS;
+		add("2nd/3rd vsync every other frame, by weave start", f, 99.9);
+	}
+	const struct
+	{
+		size_t run;
+		double queue_min, slack;
+	} runs[] = {{1, 96, 1},  {2, 60, 1},  {3, 50, 4},  {4, 45, 4},  {5, 30, 5},   {6, 40, 5},    {8, 40, 5},
+	            {12, 60, 0}, {16, 70, 0}, {32, 85, 0}, {64, 92, 0}, {150, 97, 0}, {300, 98.5, 0}};
+	for (const auto &r : runs) {
+		add("2nd/3rd vsync, runs of " + std::to_string(r.run), switching_frames(N, r.run, r.run), r.queue_min,
+		    r.slack);
+	}
+	// What the device showed: the old rule's misses come only with left-out swaps.
+	add("1 left-out swap per 300 weaves, 33 deep", switching_frames(N, 33, 267), 97);
+	add("2 left-out swaps per 300 weaves", switching_frames(N, 38, 112), 94);
+	add("4 left-out swaps per 300 weaves", switching_frames(N, 41, 34), 87);
+	{
+		std::vector<QFrame> f = switching_frames(N, 41, 34);
+		for (size_t i = 0; i < N; i++) {
+			f[i].start_ms += 2 * gauss() + 3 * std::sin((double)i / 50);
+		}
+		add("the same, weave start wandering +-5 ms", f, 85);
+	}
+	{
+		std::vector<QFrame> f = steady_frames(N);
+		f[0].cost_ms += 5 * PMS;
+		for (size_t i = 1500; i < N; i += 1500) {
+			f[i].left_out = true;
+		}
+		add("a left-out swap now and then, deep queue", f, 99.5);
+	}
+	{
+		std::vector<QFrame> f = steady_frames(N);
+		for (size_t i = 100; i < N; i += 60) {
+			f[i].start_ms += PMS * 0.9;
+		}
+		add("a weave that starts late, every 60", f, 99);
+	}
+	{
+		std::vector<QFrame> f = steady_frames(N / 2, 2);
+		for (QFrame &x : f) {
+			x.cost_ms += urand() < 0.05 ? PMS : 0;
+		}
+		add("30 fps on 60 Hz, 5% slow frames", f, 92);
+	}
+	add("30 fps on 60 Hz", steady_frames(N / 2, 2), 99.9);
+	// A little slower than the panel: nothing queues, and every weave start comes
+	// near the edge between two vsyncs sooner or later. The work after a weave varies.
+	for (double step_ms : {0.0, 2.0}) {
+		std::vector<QFrame> f = steady_frames(N, 1.135, 6, 1);
+		for (size_t i = 0; i < N; i++) {
+			f[i].cost_ms = 17 + 0.8 * gauss() + ((i / 600) % 2 != 0 ? step_ms : 0);
+		}
+		add(step_ms == 0 ? "53 fps on 60 Hz, uneven work" : "the same, work 2 ms longer half the time", f,
+		    step_ms == 0 ? 95.7 : 94.5);
+	}
+	{
+		std::vector<QFrame> f;
+		double t = 6;
+		for (size_t i = 0; i < N; i++) {
+			f.push_back({t + 0.5 * gauss()});
+			t += (i / 120) % 2 != 0 ? 2 * PMS : PMS;
+		}
+		add("60 <-> 30 fps every 120 weaves", f, 98);
+	}
+	auto mode_change = [&](const char *name, double other_ms, size_t every, double queue_min) {
+		std::vector<QFrame> f;
+		std::vector<double> v;
+		double t = 3;
+		for (size_t i = 0; i < N + 50; i++) {
+			v.push_back(t);
+			if (i < N) {
+				f.push_back({t + 4 + 0.5 * gauss()});
+			}
+			t += (i / every) % 2 != 0 ? other_ms : PMS;
+		}
+		c.push_back({name, run_queue(f, v), queue_min, 0.2});
+	};
+	mode_change("60 -> 90 Hz, once", 11.111, N / 2, 99.7);
+	mode_change("60 <-> 90 Hz every 200 weaves", 11.111, 200, 97);
+	mode_change("60 <-> 120 Hz every 200 weaves", 8.3535, 200, 93);
+	for (double loss : {0.1, 0.3, 0.6}) {
+		const std::string pct = std::to_string((int)(loss * 100)) + "% of the reports lost";
+		std::vector<QFrame> f = steady_frames(N);
+		for (QFrame &x : f) {
+			x.lost = urand() < loss;
+		}
+		add("steady, " + pct, f, 99.5);
+		f = switching_frames(N, 40, 40);
+		for (QFrame &x : f) {
+			x.lost = urand() < loss;
+		}
+		add("runs of 40, " + pct, f, 90 - 10 * loss);
+	}
+	{
+		std::vector<QFrame> f = switching_frames(N, 40, 40);
+		for (size_t i = 0; i < N; i++) {
+			f[i].lost = i % 100 < 25;
+		}
+		add("runs of 40, 25 reports in a row lost", f, 80);
+	}
+	{
+		std::vector<QFrame> f;
+		for (const QFrame &x : switching_frames(N / 2, 40, 40)) {
+			f.push_back(x);
+			QFrame second = x;
+			second.start_ms += 2;
+			second.joins = true;
+			f.push_back(second);
+		}
+		add("two submits per frame, runs of 40", f, 88);
+	}
+	return c;
+}
+
+} // namespace
+
+TEST_CASE("weave present feedback queue: against the grid, in every scenario")
+{
+	for (const QCase &c : queue_cases()) {
+		const double g = c.r.exact(COMP_WEAVE_PF_GRID), q = c.r.exact(COMP_WEAVE_PF_QUEUE);
+		INFO(c.name << ": exact, grid " << g << "% queue " << q << "%");
+		CHECK(c.r.s.frames > 2000);
+		CHECK(q >= g - c.slack);
+		CHECK(q >= c.queue_min);
+	}
+}
+
+// The table of the pull request: run with "[table]".
+TEST_CASE("weave present feedback queue: the table", "[.][table]")
+{
+	printf("| case | median | grid | queue | queue late / early | held back |\n|---|---|---|---|---|---|\n");
+	for (const QCase &c : queue_cases()) {
+		const comp_weave_pf_score &q = c.r.s.by[COMP_WEAVE_PF_QUEUE];
+		printf("| %s | %.1f | %.1f | %.1f | %.1f / %.1f | %llu |\n", c.name.c_str(),
+		       c.r.exact(COMP_WEAVE_PF_MEDIAN_ONLY), c.r.exact(COMP_WEAVE_PF_GRID),
+		       c.r.exact(COMP_WEAVE_PF_QUEUE), 100.0 * (double)q.late / (double)c.r.s.frames,
+		       100.0 * (double)q.early / (double)c.r.s.frames, (unsigned long long)c.r.s.held_back);
+	}
+}
+
+TEST_CASE("weave present feedback queue: the deadline of an unqueued frame")
+{
+	const uint64_t r[4] = {40 * MS, 38 * MS, 42 * MS, 39 * MS};
+	const bool none[4] = {false, false, false, false};
+	// Every frame may have waited: anything up to the shortest is possible.
+	CHECK(comp_weave_pf_learn_free_deadline(r, none, 4, P60) == 19 * MS);
+	// One waited for nobody: the range gets a lower end.
+	const bool one[4] = {false, true, false, false};
+	CHECK(comp_weave_pf_learn_free_deadline(r, one, 4, P60) == 38 * MS - P60 / 2);
+	// A slow frame waited for nobody either; it contradicts the others and is outvoted.
+	const uint64_t slow[4] = {20 * MS, 21 * MS, 45 * MS, 22 * MS};
+	const bool third[4] = {false, false, true, false};
+	CHECK(comp_weave_pf_learn_free_deadline(slow, third, 4, P60) == 10 * MS);
+	// All of them: the grid's rule.
+	const bool all[4] = {true, true, true, true};
+	CHECK(comp_weave_pf_learn_free_deadline(r, all, 4, P60) == comp_weave_pf_learn_deadline(r, 4, P60));
+	// Equal support: the wider range wins, in either order.
+	const uint64_t tie[2] = {10 * MS, 60 * MS};
+	const uint64_t eit[2] = {60 * MS, 10 * MS};
+	const bool both[2] = {true, true};
+	CHECK(comp_weave_pf_learn_free_deadline(tie, both, 2, P60) == 60 * MS - P60 / 2);
+	CHECK(comp_weave_pf_learn_free_deadline(eit, both, 2, P60) == 60 * MS - P60 / 2);
+	// Equal residuals each count.
+	const uint64_t twice[5] = {60 * MS, 60 * MS, 20 * MS, 20 * MS, 20 * MS};
+	const bool five[5] = {true, true, true, true, true};
+	CHECK(comp_weave_pf_learn_free_deadline(twice, five, 5, P60) == 20 * MS - P60 / 2);
+	// r - P itself is out of the range: that start would have made the vsync before.
+	const uint64_t edge[2] = {10 * MS, 10 * MS + P60};
+	CHECK(comp_weave_pf_learn_free_deadline(edge, both, 2, P60) == 10 * MS + (P60 + 1) / 2);
+	const uint64_t tiny = 1;
+	CHECK(comp_weave_pf_learn_free_deadline(&tiny, none, 1, P60) == 1); // 0 would read "none"
+	CHECK(comp_weave_pf_learn_free_deadline(r, none, 0, P60) == 0);
+	CHECK(comp_weave_pf_learn_free_deadline(r, none, 4, 0) == 0);
+	CHECK(comp_weave_pf_learn_free_deadline(nullptr, none, 4, P60) == 0);
+	CHECK(comp_weave_pf_learn_free_deadline(r, nullptr, 4, P60) == 0);
+}
+
+namespace {
+
+//! Drives comp_weave_pf one frame at a time with chosen landings.
+struct Queue
+{
+	comp_weave_pf pf = {};
+	uint64_t fence = 500; // the first one need not be 1
+	uint64_t start = T0;
+	uint64_t landed = T0 + 20 * MS;
+
+	//! Record a weave at @ref start + @p step, not reported.
+	uint64_t
+	weave(uint64_t step, bool joins = false)
+	{
+		start += step;
+		comp_weave_pf_record_weave(&pf, ++fence, start, 0, nullptr, joins);
+		return fence;
+	}
+
+	//! One frame per @p step, each landing @p step after the last, reported at once.
+	void
+	steady(int n, uint64_t step)
+	{
+		for (int i = 0; i < n; i++) {
+			weave(step);
+			landed += step;
+			REQUIRE(comp_weave_pf_report(&pf, fence, (int64_t)landed, start) == COMP_WEAVE_PF_ACCEPTED);
+		}
+	}
+
+	//! The vsync the next weave is stated to hit, in periods after the last landing.
+	double
+	ahead(uint64_t step, bool joins = false)
+	{
+		const uint64_t s = start + step;
+		const uint64_t h = comp_weave_pf_predict_queue(&pf, s, s, joins);
+		return h == 0 ? -1 : (double)(int64_t)(s + h - landed) / (double)pf.queue.period_ns;
+	}
+};
+
+} // namespace
+
+TEST_CASE("weave present feedback queue: the replay starts at the newest reported frame")
+{
+	Queue q;
+	q.steady(40, P60);
+	REQUIRE(q.pf.queue.period_ns == P60);
+	CHECK(q.ahead(P60) == 1);
+	// Two frames woven and not reported: the next one is third in line.
+	q.weave(P60);
+	q.weave(P60);
+	CHECK(q.ahead(P60) == 3);
+	// A second submit for the same frame takes no vsync of its own.
+	CHECK(q.ahead(MS, true) == 2);
+	q.weave(MS, true);
+	CHECK(q.ahead(P60 - MS) == 3);
+	// The first of them landed one vsync late: everything behind it moves at once.
+	q.landed += 2 * P60;
+	REQUIRE(comp_weave_pf_report(&q.pf, q.fence - 2, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.ahead(P60 - MS) == 2);
+	// A report for an older frame than that changes nothing.
+	CHECK(q.pf.queue.fence_value == q.fence - 2);
+	// The second (its first submit) never is reported, a later frame is.
+	q.landed += P60;
+	REQUIRE(comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.ahead(P60 - MS) == 1);
+	// A weave after a pause hits the vsync its own start allows, not its turn.
+	CHECK(q.ahead(5 * P60) ==
+	      std::ceil((double)(q.start + 5 * P60 + q.pf.queue.deadline_ns - q.landed) / (double)P60));
+	CHECK(q.ahead(5 * P60) >= 4);
+}
+
+TEST_CASE("weave present feedback queue: reports out of order keep the newest landing")
+{
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t a = q.weave(P60), b = q.weave(P60);
+	REQUIRE(comp_weave_pf_report(&q.pf, b, (int64_t)(q.landed + 2 * P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	REQUIRE(comp_weave_pf_report(&q.pf, a, (int64_t)(q.landed + P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.pf.queue.fence_value == b);
+	CHECK(q.pf.queue.landed_ns == q.landed + 2 * P60);
+	// The late one is not "waited for nobody".
+	CHECK_FALSE(q.pf.queue.r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1) %
+	                              COMP_WEAVE_PF_FREE_DEADLINE_WINDOW]);
+	// Times that contradict the order of the frames move nothing either.
+	const uint64_t c = q.weave(P60), d = q.weave(P60), e = q.weave(P60);
+	REQUIRE(comp_weave_pf_report(&q.pf, d, (int64_t)(q.landed + 4 * P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	REQUIRE(comp_weave_pf_report(&q.pf, c, (int64_t)(q.landed + 5 * P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.pf.queue.fence_value == d);
+	CHECK(q.pf.queue.landed_ns == q.landed + 4 * P60);
+	REQUIRE(comp_weave_pf_report(&q.pf, e, (int64_t)(q.landed + 4 * P60), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.pf.queue.fence_value == d);
+}
+
+TEST_CASE("weave present feedback queue: which frames waited for nobody")
+{
+	auto newest_free = [](const Queue &q) {
+		return q.pf.queue.r_free[(q.pf.queue.r_next + COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1) %
+		                         COMP_WEAVE_PF_FREE_DEADLINE_WINDOW];
+	};
+	Queue q;
+	q.steady(40, P60);
+	CHECK_FALSE(newest_free(q));
+	// A present time a little late is not an empty vsync.
+	q.weave(P60);
+	comp_weave_pf_report(&q.pf, q.fence, (int64_t)(q.landed + P60 + MS), q.start);
+	q.landed += P60;
+	CHECK_FALSE(newest_free(q));
+	// An empty vsync before it.
+	q.weave(2 * P60);
+	q.landed += 2 * P60;
+	comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start);
+	CHECK(newest_free(q));
+	// A frame in between is not reported: it may have had that vsync.
+	q.weave(P60);
+	q.weave(P60);
+	q.landed += 2 * P60;
+	comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start);
+	CHECK_FALSE(newest_free(q));
+	// Unless that was another submit of the same frame.
+	q.weave(2 * P60 - MS);
+	q.weave(MS, true);
+	q.landed += 2 * P60;
+	comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start);
+	CHECK(newest_free(q));
+}
+
+TEST_CASE("weave present feedback queue: the unqueued deadline outlives a long queued stretch")
+{
+	Queue q;
+	q.steady(40, P60);
+	// One frame that waited for nobody, then only frames that may have waited.
+	q.weave(2 * P60);
+	q.landed += 2 * P60;
+	REQUIRE(comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	const uint64_t r = q.landed - q.start;
+	const uint64_t known = r - P60 + (P60 + 1) / 2, unknown = (r + 1) / 2;
+	CHECK(q.pf.queue.deadline_ns == known);
+	q.steady(COMP_WEAVE_PF_FREE_DEADLINE_WINDOW - 1, P60);
+	CHECK(q.pf.queue.deadline_ns == known);
+	q.steady(1, P60);
+	CHECK(q.pf.queue.deadline_ns == unknown);
+}
+
+TEST_CASE("weave present feedback queue: unknown when there is nothing to start from")
+{
+	Queue q;
+	CHECK(q.ahead(P60) == -1);
+	q.steady(COMP_WEAVE_PF_PERIOD_MIN_DELTAS, P60); // one spacing short of a period
+	CHECK(q.ahead(P60) == -1);
+	q.steady(40, P60);
+	CHECK(q.ahead(P60) == 1);
+	// The newest landing is too old to count periods from.
+	CHECK(q.ahead(COMP_VBLANK_GRID_STALE_NS - 10 * MS) > 0);
+	CHECK(q.ahead(COMP_VBLANK_GRID_STALE_NS + 30 * MS) == -1);
+	// More unreported submits than the ring remembers.
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_RING - 1; i++) {
+		q.weave(MS, true);
+	}
+	CHECK(q.ahead(MS, true) != -1);
+	q.weave(MS, true);
+	CHECK(q.ahead(MS, true) == -1);
+
+	// A silence drops everything learned.
+	q.start += 2 * COMP_WEAVE_PF_STALE_NS;
+	q.weave(P60);
+	q.landed = q.start + 20 * MS;
+	REQUIRE(comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(q.pf.queue.r_count == 1);
+	CHECK_FALSE(q.pf.queue.r_free[0]); // nothing before it to measure from
+	CHECK(q.pf.queue.fence_value == q.fence);
+	// As for the median: nothing is stated before the third report.
+	q.steady(1, P60);
+	CHECK(q.ahead(P60) == -1);
+	q.steady(1, P60);
+	CHECK(q.ahead(P60) == 1);
+}
+
+TEST_CASE("weave present feedback queue: the period follows the panel at once")
+{
+	// Half rate for longer than the window: reads as a slower panel...
+	Queue q;
+	q.steady(40, 2 * P60);
+	REQUIRE(q.pf.queue.period_ns == 2 * P60);
+	// ...until one spacing shows presents can be closer than that.
+	q.steady(1, P60);
+	CHECK(q.pf.queue.period_ns == P60);
+	CHECK(q.pf.grid.period_ns == 2 * P60); // the grid's estimate still has to come round
+	q.steady(1, 2 * P60);
+	CHECK(q.pf.queue.period_ns == P60); // and the stale estimate does not undo it
+	q.steady(40, P60);
+	// Half rate again: the shorter period stays until no spacing in the window shows it.
+	q.steady(COMP_WEAVE_PF_DELTAS - 1, 2 * P60);
+	CHECK(q.pf.queue.period_ns == P60);
+	q.steady(1, 2 * P60);
+	CHECK(q.pf.queue.period_ns == 2 * P60);
+
+	// Another refresh rate: two equal spacings that fit no multiple.
+	Queue m;
+	m.steady(40, P60);
+	m.steady(1, P90);
+	CHECK(m.pf.queue.period_ns == P60);
+	m.steady(1, P90);
+	CHECK(m.pf.queue.period_ns == P90);
+	CHECK(m.pf.queue.r_count == 1); // residuals of the old rate are gone
+	m.steady(40, P90);
+	m.steady(2, P60);
+	CHECK(m.pf.queue.period_ns == P60);
+	m.steady(1, P60);
+	CHECK(m.pf.queue.period_ns == P60); // the grid's window is still at 90 Hz
+
+	// Two odd spacings that do not agree, or with a normal one between them, are noise.
+	Queue n;
+	n.steady(40, P60);
+	n.steady(1, P90);
+	n.steady(1, P90 + 2 * MS);
+	CHECK(n.pf.queue.period_ns == P60);
+	n.steady(1, P60);
+	n.steady(1, P90);
+	n.steady(1, P60);
+	n.steady(1, P90);
+	CHECK(n.pf.queue.period_ns == P60);
+	// Nor is a spacing near no fraction of the period, or below any refresh.
+	n.steady(1, 9800 * 1000);
+	CHECK(n.pf.queue.period_ns == P60);
+	n.steady(2, MS);
+	CHECK(n.pf.queue.period_ns == P60);
+	// Nor is a pause of some refreshes and a half, twice, a refresh rate.
+	Queue w;
+	w.steady(40, P60);
+	w.steady(2, 3 * P60 + P60 / 2);
+	CHECK(w.pf.queue.period_ns == P60);
+}
+
+TEST_CASE("weave present feedback queue: which submits share a frame")
+{
+	static comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	auto submit = [&](uint64_t fence, bool first) {
+		const bool joins = comp_weave_pf_begin_submit(&pf, first);
+		if (fence != 0) { // 0: the submit failed, nothing is recorded
+			comp_weave_pf_record_weave(&pf, fence, T0 + fence * MS, 0, nullptr, joins);
+		}
+		return joins;
+	};
+	// A caller that never marks a first submit: every submit is a frame.
+	CHECK_FALSE(submit(1, false));
+	CHECK_FALSE(submit(2, false));
+	CHECK_FALSE(submit(3, true));
+	CHECK(submit(4, false));
+	CHECK(pf.ring[4].joins_previous);
+	CHECK(submit(5, false));
+	CHECK_FALSE(submit(6, true));
+	// The first submit of a frame failed: the second one stands for it.
+	CHECK_FALSE(submit(0, true));
+	CHECK_FALSE(submit(7, false));
+	CHECK(submit(8, false));
+	// The ring slot is reused: nothing of the old submit stays.
+	pf.ring[8].all.scanout_ns[0] = 1;
+	comp_weave_pf_record(&pf, 8 + COMP_WEAVE_PF_RING, T0 + 100 * MS);
+	CHECK_FALSE(pf.ring[8].joins_previous);
+	CHECK(pf.ring[8].all.scanout_ns[0] == 0);
+}
+
+TEST_CASE("weave present feedback queue: held back while the grid is doing better")
+{
+	static comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	CHECK_FALSE(comp_weave_pf_queue_held_back(&pf));
+	pf.queue.grid_hits = 1u;
+	CHECK_FALSE(comp_weave_pf_queue_held_back(&pf)); // one frame is no evidence
+	pf.queue.grid_hits = 0x80000001u;
+	CHECK(comp_weave_pf_queue_held_back(&pf));
+	pf.queue.hits = 2u;
+	CHECK_FALSE(comp_weave_pf_queue_held_back(&pf));
+
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t s = q.start + P60;
+	comp_weave_pf_statement st = comp_weave_pf_state_all(&q.pf, s, s, false, 200 * MS);
+	CHECK(st.queue_used);
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_QUEUE] == st.queue_raw_ns);
+	CHECK(st.queue_raw_ns == q.landed + P60);
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY] == s + comp_weave_pf_predict(&q.pf, s));
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_GRID] == s + comp_weave_pf_predict_grid(&q.pf, s, s));
+	CHECK(st.grid_used); // the grid's own time, whether or not it equals the median's
+
+	// Held back: it states what the grid states, and the weave is counted.
+	q.weave(P60);
+	q.weave(P60);
+	q.pf.queue.grid_hits = 0xffu;
+	const uint64_t s2 = q.start + MS; // early, so the replay and the grid differ
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 200 * MS);
+	CHECK_FALSE(st.queue_used);
+	CHECK(st.queue_raw_ns == q.landed + 3 * P60);
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_QUEUE] == st.scanout_ns[COMP_WEAVE_PF_GRID]);
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_QUEUE] != st.queue_raw_ns);
+	(void)comp_weave_pf_take_scores(&q.pf);
+	comp_weave_pf_record_weave(&q.pf, ++q.fence, s2, 0, &st, false);
+	CHECK(comp_weave_pf_take_scores(&q.pf).held_back == 1);
+	CHECK(comp_weave_pf_take_scores(&q.pf).held_back == 0);
+	// Published, or nothing to hold back: not counted.
+	st.queue_used = true;
+	comp_weave_pf_record_weave(&q.pf, ++q.fence, s2, 0, &st, false);
+	const comp_weave_pf_statement nothing = {};
+	comp_weave_pf_record_weave(&q.pf, ++q.fence, s2, 0, &nothing, false);
+	CHECK(comp_weave_pf_take_scores(&q.pf).held_back == 0);
+
+	// Above the bound nothing is stated, and that is not "held back by the grid".
+	q.pf.queue.grid_hits = 0;
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, MS);
+	CHECK_FALSE(st.queue_used);
+	for (uint64_t t : st.scanout_ns) {
+		CHECK(t == 0);
+	}
+}
+
+TEST_CASE("weave present feedback: grid_used says whether the grid stated its own time")
+{
+	static comp_weave_pf pf;
+	comp_weave_pf_reset(&pf);
+	const uint64_t s = 1000 * MS;
+	comp_weave_pf_statement st = comp_weave_pf_state_all(&pf, s, s, false, 200 * MS);
+	CHECK_FALSE(st.grid_used); // no reports, no grid
+
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t s2 = q.start + P60;
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 200 * MS);
+	CHECK(st.grid_used);
+	st = comp_weave_pf_state_all(&q.pf, s2, s2, false, 1); // every horizon out of bounds
+	CHECK_FALSE(st.grid_used);
+}
+
+TEST_CASE("weave present feedback: every predictor is scored on the same frames")
+{
+	Queue q;
+	q.steady(40, P60);
+	(void)comp_weave_pf_take_scores(&q.pf);
+	auto frame = [&](int64_t median_off, int64_t grid_off, int64_t queue_off, bool unknown = false) {
+		q.start += P60;
+		q.landed += P60;
+		comp_weave_pf_statement st = {};
+		st.scanout_ns[COMP_WEAVE_PF_MEDIAN_ONLY] = unknown ? 0 : q.landed + (uint64_t)median_off;
+		st.scanout_ns[COMP_WEAVE_PF_GRID] = q.landed + (uint64_t)grid_off;
+		st.scanout_ns[COMP_WEAVE_PF_QUEUE] = st.queue_raw_ns = q.landed + (uint64_t)queue_off;
+		st.queue_used = true;
+		comp_weave_pf_record_weave(&q.pf, ++q.fence, q.start, 0, &st, false);
+		REQUIRE(comp_weave_pf_report(&q.pf, q.fence, (int64_t)q.landed, q.start) == COMP_WEAVE_PF_ACCEPTED);
+	};
+	const int64_t p = (int64_t)P60;
+	frame(p, -p, 0);
+	CHECK(q.pf.queue.hits == 1u);
+	CHECK(q.pf.queue.grid_hits == 0u);
+	frame(-p, 0, p);
+	CHECK(q.pf.queue.hits == 2u);
+	CHECK(q.pf.queue.grid_hits == 1u);
+	frame(p / 2 - 1000, -p / 2 + 1000, 0); // within half a period is exact
+	frame(0, 0, 0, true);                  // one of them had nothing: not counted
+	const comp_weave_pf_scores s = comp_weave_pf_take_scores(&q.pf);
+	CHECK(s.frames == 3);
+	CHECK(s.by[COMP_WEAVE_PF_MEDIAN_ONLY].early == 1); // landed before the stated vsync
+	CHECK(s.by[COMP_WEAVE_PF_MEDIAN_ONLY].late == 1);
+	CHECK(s.by[COMP_WEAVE_PF_MEDIAN_ONLY].exact == 1);
+	CHECK(s.by[COMP_WEAVE_PF_GRID].late == 1);
+	CHECK(s.by[COMP_WEAVE_PF_GRID].exact == 2);
+	CHECK(s.by[COMP_WEAVE_PF_QUEUE].early == 1);
+	CHECK(s.by[COMP_WEAVE_PF_QUEUE].exact == 2);
+	CHECK(comp_weave_pf_take_scores(&q.pf).frames == 0);
+}
+
+/*
+ * The per-weave trace and its replay.
+ */
+
+TEST_CASE("weave present feedback trace: a replay of the lines states what the run stated")
+{
+	g_rng = 88172645463325252ULL;
+	std::vector<QFrame> f = switching_frames(3000, 41, 34);
+	for (QFrame &x : f) {
+		x.lost = urand() < 0.02;
+	}
+	const QResult r = run_queue(f, steady_vsyncs(3000));
+	REQUIRE(r.trace.size() == (3000 - COMP_WEAVE_PF_TRACE_WAIT) / COMP_WEAVE_PF_TRACE_BATCH);
+	std::vector<weave_pf_replay::Row> rows;
+	for (const std::string &line : r.trace) {
+		CHECK(line.size() < 1500);
+		REQUIRE(weave_pf_replay::parse_line("12-15 03:35:38 I runtime: #206: " + line, rows));
+	}
+	REQUIRE(rows.size() == r.trace.size() * COMP_WEAVE_PF_TRACE_BATCH);
+	for (size_t i = 0; i < rows.size(); i++) {
+		REQUIRE(rows[i].fence == i + 1);
+		REQUIRE((rows[i].landed_ns == 0) == (f[i].left_out || f[i].lost));
+	}
+	const weave_pf_replay::Result res = weave_pf_replay::replay(rows);
+	CHECK(res.same == res.compared);
+	CHECK(res.compared == rows.size() - 64);
+	CHECK(res.recorded.frames == res.replayed.frames);
+	for (int k = 0; k < COMP_WEAVE_PF_PREDICTORS; k++) {
+		CHECK(res.recorded.by[k].exact == res.replayed.by[k].exact);
+		CHECK(res.recorded.by[k].late == res.replayed.by[k].late);
+	}
+	CHECK(res.replayed.by[COMP_WEAVE_PF_QUEUE].exact > res.replayed.by[COMP_WEAVE_PF_GRID].exact);
+}
+
+TEST_CASE("weave present feedback trace: batches, flags and bounds")
+{
+	static comp_weave_pf_trace t;
+	comp_weave_pf_trace_reset(&t);
+	char line[COMP_WEAVE_PF_TRACE_LINE];
+	comp_weave_pf_statement st = {};
+	// The largest numbers a row can hold still fit one line.
+	for (uint64_t &x : st.scanout_ns) {
+		x = 200 * MS;
+	}
+	const uint64_t first = 1000000007ULL;
+	const uint32_t need = COMP_WEAVE_PF_TRACE_BATCH + COMP_WEAVE_PF_TRACE_WAIT;
+	const uint64_t hour = 3600ULL * 1000 * MS;
+	for (uint32_t i = 0; i < need; i++) {
+		CHECK_FALSE(comp_weave_pf_trace_take_line(&t, line));
+		const uint64_t start = T0 + i * hour;
+		comp_weave_pf_statement at = st;
+		for (uint64_t &x : at.scanout_ns) {
+			x += start;
+		}
+		at.queue_raw_ns = start + 1;
+		at.queue_used = i == 2;
+		comp_weave_pf_trace_weave(&t, first + i, start, &at, i % 2 != 0);
+		if (i >= 3) {
+			comp_weave_pf_trace_report(&t, first + i - 3, start - 3 * hour + 499 * MS);
+		}
+	}
+	// Not in the trace, but in the slot of a row that is: ignored.
+	comp_weave_pf_trace_report(&t, first + 5 - COMP_WEAVE_PF_TRACE_ROWS, T0);
+	REQUIRE(comp_weave_pf_trace_take_line(&t, line));
+	CHECK_FALSE(comp_weave_pf_trace_take_line(&t, line + 0));
+	std::vector<weave_pf_replay::Row> rows;
+	REQUIRE(weave_pf_replay::parse_line(line, rows));
+	REQUIRE(rows.size() == COMP_WEAVE_PF_TRACE_BATCH);
+	for (uint32_t i = 0; i < rows.size(); i++) {
+		CHECK(rows[i].fence == first + i);
+		CHECK(rows[i].start_ns == T0 + i * hour);
+		CHECK(rows[i].landed_ns == rows[i].start_ns + 499 * MS);
+		CHECK(rows[i].lag == 3);
+		CHECK(rows[i].stated_ns[COMP_WEAVE_PF_QUEUE] == rows[i].start_ns + 200 * MS);
+		CHECK(rows[i].joins == (i % 2 != 0));
+		CHECK(rows[i].held_back == (i != 2));
+	}
+	// The next batch goes on where this one ended.
+	CHECK(t.first == first + COMP_WEAVE_PF_TRACE_BATCH);
+
+	// A jump in the fence values starts over: rows are consecutive.
+	comp_weave_pf_trace_weave(&t, first + 500, T0, &st, false);
+	CHECK(t.first == first + 500);
+	CHECK_FALSE(comp_weave_pf_trace_take_line(&t, line));
+	// Damaged lines are refused.
+	rows.clear();
+	CHECK_FALSE(weave_pf_replay::parse_line(std::string(line).substr(0, 200), rows));
+	CHECK_FALSE(weave_pf_replay::parse_line("something else", rows));
+}
+
+/*
+ *
+ * XR_DXR_weave v23: the next submit's display time (comp_weave_next_display.h).
+ *
+ */
+
+TEST_CASE("weave next display time: refreshes per frame rounds to whole periods, at least 1")
+{
+	// Unknown interval or period: one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(0, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, 0) == 1);
+	// At the panel rate, with jitter either side.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 - 3 * MS, P60) == 1);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + 5 * MS, P60) == 1);
+	// Faster than the panel is still one refresh.
+	CHECK(comp_weave_ndt_refreshes_per_frame(4 * MS, P60) == 1);
+	// Half rate (30 fps on 60 Hz), a third, and the rounding edge.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P60 + 4 * MS, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(3 * P60, P60) == 3);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 + 1, P60) == 2);
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60 + P60 / 2 - 1, P60) == 1);
+	// 60 fps content on a 120 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(P60, P60 / 2) == 2);
+	// 45 fps content on a 90 Hz panel: two periods.
+	CHECK(comp_weave_ndt_refreshes_per_frame(2 * P90 + MS, P90) == 2);
+}
+
+TEST_CASE("weave next display time: next = display + period x k")
+{
+	const uint64_t d = T0 + 40 * MS;
+	CHECK(comp_weave_ndt_next_display(0, P60, P60) == 0);               // no display time, nothing
+	CHECK(comp_weave_ndt_next_display(d, P60, 0) == d + P60);           // no interval yet: one period
+	CHECK(comp_weave_ndt_next_display(d, P60, P60 + MS) == d + P60);    // panel rate
+	CHECK(comp_weave_ndt_next_display(d, P60, 2 * P60) == d + 2 * P60); // half rate
+	CHECK(comp_weave_ndt_next_display(d, 0, 20 * MS) == d + 20 * MS);   // no period: the interval
+	CHECK(comp_weave_ndt_next_display(d, 0, 0) == d);                   // neither
+}
+
+TEST_CASE("weave next display time: the median frame interval")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// The first frame gives no interval.
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 0);
+
+	// A steady 60 fps caller, one 3-period hitch: the median ignores it.
+	for (int i = 0; i < 10; i++) {
+		t += (i == 4) ? 3 * P60 : P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 1);
+
+	// A pause is not a rate: dropped, and the next interval counts from it.
+	t += 2000 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(n.count == 10);
+	CHECK(comp_weave_ndt_median_interval(&n) == P60);
+
+	// The caller drops to half rate: once the window is mostly on the new
+	// rate, k follows.
+	for (int i = 0; i < COMP_WEAVE_NDT_WINDOW; i++) {
+		t += 2 * P60;
+		comp_weave_ndt_note_frame(&n, t);
+	}
+	CHECK(n.count == COMP_WEAVE_NDT_WINDOW);
+	CHECK(comp_weave_ndt_median_interval(&n) == 2 * P60);
+	CHECK(comp_weave_ndt_refreshes_per_frame(comp_weave_ndt_median_interval(&n), P60) == 2);
+
+	// Times that do not move forward are ignored; 0 is not a time.
+	const uint32_t before = n.count;
+	comp_weave_ndt_note_frame(&n, t);
+	comp_weave_ndt_note_frame(&n, 0);
+	CHECK(n.count == before);
+}
+
+TEST_CASE("weave next display time: an even window takes the mean of the middle two")
+{
+	comp_weave_ndt n;
+	comp_weave_ndt_reset(&n);
+	uint64_t t = T0;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 10 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	t += 20 * MS;
+	comp_weave_ndt_note_frame(&n, t);
+	CHECK(comp_weave_ndt_median_interval(&n) == 15 * MS);
+}
+
+TEST_CASE("weave present feedback: the published period follows the source")
+{
+	comp_weave_pf pf = {};
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == 0);
+	pf.grid.period_ns = P60;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_MEDIAN) == P60);
+	// The queue's own period wins for the queue, else the grid's.
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P60);
+	pf.queue.period_ns = P90;
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_QUEUE) == P90);
+	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
+	CHECK(comp_weave_pf_published_period(nullptr, COMP_WEAVE_PF_SOURCE_GRID) == 0);
 }

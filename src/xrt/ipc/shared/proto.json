@@ -775,7 +775,8 @@
 			{"name": "eyes", "type": "struct xrt_eye_positions"},
 			{"name": "segment_count", "type": "uint32_t"},
 			{"name": "lift_cursor_mask", "type": "uint32_t"},
-			{"name": "origin", "type": "struct ipc_weave_woven_origin"}
+			{"name": "origin", "type": "struct ipc_weave_woven_origin"},
+			{"name": "display_time", "type": "struct xrt_weave_display_time"}
 		],
 		"in_handles": {"type": "xrt_graphics_buffer_handle_t"}
 	},
@@ -830,6 +831,13 @@
 		"out_handles": {"type": "xrt_graphics_sync_handle_t"}
 	},
 
+	"weave_get_input_fence": {
+		"out": [
+			{"name": "have_fence", "type": "bool"}
+		],
+		"out_handles": {"type": "xrt_graphics_sync_handle_t"}
+	},
+
 	"weave_submit_dmabuf": {
 		"record_failure": true,
 		"in": [
@@ -865,7 +873,8 @@
 			{"name": "fence_value", "type": "uint64_t"},
 			{"name": "eyes", "type": "struct xrt_eye_positions"},
 			{"name": "segment_count", "type": "uint32_t"},
-			{"name": "lift_cursor_mask", "type": "uint32_t"}
+			{"name": "lift_cursor_mask", "type": "uint32_t"},
+			{"name": "display_time", "type": "struct xrt_weave_display_time"}
 		],
 		"in_handles": {"type": "xrt_graphics_buffer_handle_t"},
 		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "release_fences"}
@@ -1399,6 +1408,16 @@
 			{"name": "stream_id", "type": "uint64_t"}
 		],
 		"out_handles": {"type": "xrt_graphics_sync_handle_t"}
+	},
+
+	"stereo_camera_stream_get_d3d11": {
+		"in": [
+			{"name": "stream_id", "type": "uint64_t"}
+		],
+		"out": [
+			{"name": "info", "type": "struct xrt_stereo_camera_d3d11_info"}
+		],
+		"out_handles": {"type": "xrt_graphics_buffer_handle_t"}
 	},
 
 	"stereo_camera_acquire": {

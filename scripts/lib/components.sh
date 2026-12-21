@@ -288,7 +288,7 @@ COMPONENT_INSTALL_MARKER_LINUX_gauss_demo="/usr/bin/displayxr-gaussiansplat"
 # Space-separated; add a demo here once it ships a release installer that CI
 # attaches on a v* tag. The `setup-displayxr.bat` mirror keeps its own copy of
 # this list — keep both in sync.
-DEMO_COMPONENTS="gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthview_demo"
+DEMO_COMPONENTS="gauss_demo modelviewer_demo mediaplayer_demo avatar_demo earthview_demo marble_demo"
 
 # --- modelviewer_demo ---
 # glTF 2.0 PBR model viewer demo (displayxr-demo-modelviewer). Dual-platform:
@@ -349,6 +349,18 @@ COMPONENT_INSTALL_MARKER_MACOS_earthview_demo="/Applications/DXR EarthView.app"
 COMPONENT_INSTALL_MARKER_MACOS_LEGACY_earthview_demo="/Applications/EarthView.app"
 COMPONENT_INSTALL_MARKER_WINDOWS_earthview_demo="HKLM\\Software\\DisplayXR\\Demos\\EarthView"
 COMPONENT_INSTALL_MARKER_LINUX_earthview_demo="/usr/bin/displayxr-earthview"
+
+# --- marble_demo ---
+# DXR Marble (displayxr-demo-marble): a tilt-controlled marble maze. Windows
+# installer since v0.2.0, plus an Android APK that this orchestrator does not
+# fetch. No macOS or Linux build, so --with-demos skips it there.
+COMPONENT_REPO_marble_demo="DisplayXR/displayxr-demo-marble"
+COMPONENT_PKG_MACOS_marble_demo=""
+COMPONENT_EXE_WINDOWS_marble_demo="DisplayXRMarbleSetup-*.exe"
+COMPONENT_DEB_LINUX_marble_demo=""
+COMPONENT_INSTALL_MARKER_MACOS_marble_demo=""
+COMPONENT_INSTALL_MARKER_WINDOWS_marble_demo="HKLM\\Software\\DisplayXR\\Demos\\Marble"
+COMPONENT_INSTALL_MARKER_LINUX_marble_demo=""
 
 # Helper: look up a per-component field for the current platform.
 #   $1 = component name (runtime, shell, leia_plugin, mcp_tools, gauss_demo)

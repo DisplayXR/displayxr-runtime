@@ -783,6 +783,22 @@ c_release_gpu(struct xrt_stereo_camera_client *c, uint64_t stream_id, uint64_t f
 	return xret;
 }
 
+static xrt_result_t
+c_stream_get_d3d11(struct xrt_stereo_camera_client *c,
+                   uint64_t stream_id,
+                   struct xrt_stereo_camera_d3d11_info *out_info,
+                   xrt_graphics_buffer_handle_t out_handles[5])
+{
+	struct ipc_stereo_camera_client *ic = (struct ipc_stereo_camera_client *)c;
+	for (uint32_t i = 0; i < 5; i++) {
+		out_handles[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+	}
+	if (ic->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_call_stereo_camera_stream_get_d3d11(ic->ipc_c, stream_id, out_info, out_handles, 5);
+}
+
 void
 ipc_client_stereo_camera_client_destroy(struct xrt_stereo_camera_client **cp)
 {
@@ -828,5 +844,6 @@ ipc_client_stereo_camera_client_create(struct ipc_connection *ipc_c)
 	c->base.release_still = c_release_still;
 	c->base.acquire_gpu = c_acquire_gpu;
 	c->base.release_gpu = c_release_gpu;
+	c->base.stream_get_d3d11 = c_stream_get_d3d11;
 	return &c->base;
 }

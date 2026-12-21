@@ -1092,6 +1092,10 @@ oxr_xrWeaveBindWindow2DXR(XrSession session, const XrWeaveBindWindowInfoDXR *bin
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, XrWeaveOutputDXR *output);
 
+//! OpenXR API function @ep{xrWeaveGetInputFenceDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveGetInputFenceDXR(XrSession session, void **inputFence);
+
 //! OpenXR API function @ep{xrWeaveSnapWindowRectDXR}
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrWeaveSnapWindowRectDXR(XrSession session,

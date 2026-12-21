@@ -136,7 +136,10 @@ candidate is left (§3.2).
 
 **`xrRequestLiftTaskWarmDXR(session, task)`** asks the runtime to warm the selected provider of
 `task` now (for example when a page shows a "3D" control). It returns at once and is
-idempotent; progress arrives through the state and the events.
+idempotent; progress arrives through the state and the events. On a task that reads `FAILED`
+with `retryable` set (a model download the network blocked), it is a retry: the failed
+provider warms again now, not at the runtime's next scheduled retry. A failure that is not
+retryable, a crash loop and `ABSENT` stay as they are; a warm while a retry runs adds nothing.
 
 **Events** (opt-in per session: sent only to a session that has made a spec-4 call, so a
 spec-3 app never receives an event type it does not know):

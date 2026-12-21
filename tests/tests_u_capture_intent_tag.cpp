@@ -98,6 +98,23 @@ exists(const std::string &p)
 	return stat(p.c_str(), &st) == 0;
 }
 
+// The basename u_capture_intent_poll uses for this process.
+std::string
+own_exe_basename()
+{
+#if defined(__APPLE__)
+	return getprogname();
+#else
+	char lnk[256];
+	ssize_t n = readlink("/proc/self/exe", lnk, sizeof(lnk) - 1);
+	if (n <= 0) {
+		return "";
+	}
+	const std::string p(lnk, (size_t)n);
+	return p.substr(p.rfind('/') + 1);
+#endif
+}
+
 } // namespace
 
 TEST_CASE("capture dir: TMPDIR with trailing slashes is trimmed")
@@ -174,7 +191,88 @@ TEST_CASE("global trigger: u_capture_intent_poll serves the weave engine's fallb
 	char woven[600];
 	u_capture_intent_sibling_path(in.path, ".woven", woven, sizeof(woven));
 	CHECK(std::string(woven) == d + "/displayxr_atlas.woven.png");
+
+	// Per-instance (#2351): "<exe>.<pid>" names this process only, and beats
+	// the per-exe pair, which another copy of the program could also consume.
+	const std::string exe = own_exe_basename();
+	REQUIRE_FALSE(exe.empty());
+	const std::string mine = exe + "." + std::to_string((long)getpid());
+	const std::string twin = exe + "." + std::to_string((long)getpid() + 1);
+	touch(d + "/displayxr_atlas_trigger." + twin);
+	u_capture_intent_poll(&in, nullptr);
+	CHECK_FALSE(in.pending); // the other copy's trigger is left alone
+	CHECK(exists(d + "/displayxr_atlas_trigger." + twin));
+	unlink((d + "/displayxr_atlas_trigger." + twin).c_str());
+
+	touch(d + "/displayxr_atlas_trigger." + exe);
+	touch(d + "/displayxr_atlas_trigger." + mine + ".projection");
+	u_capture_intent_poll(&in, nullptr);
+	REQUIRE(in.pending);
+	CHECK(in.mode == MCP_CAPTURE_MODE_PROJECTION_ONLY);
+	CHECK(std::string(in.path) == d + "/displayxr_atlas." + mine + ".projection.png");
+	CHECK_FALSE(exists(d + "/displayxr_atlas_trigger." + mine + ".projection"));
+	u_capture_intent_poll(&in, nullptr); // then the per-exe one, unchanged
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "/displayxr_atlas." + exe + ".png");
 	rmdir(d.c_str());
 }
 
-#endif // !XRT_OS_WINDOWS
+#else // XRT_OS_WINDOWS
+
+namespace {
+
+void
+touch(const std::string &p)
+{
+	HANDLE h = CreateFileA(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(h != INVALID_HANDLE_VALUE);
+	CloseHandle(h);
+}
+
+bool
+exists(const std::string &p)
+{
+	return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+} // namespace
+
+TEST_CASE("per-instance trigger: names this process only and beats the per-exe one")
+{
+	// u_capture_intent_poll caches its paths on first use, so this is the
+	// only case in this binary that calls it.
+	char temp[MAX_PATH] = {};
+	REQUIRE(GetTempPathA(MAX_PATH, temp) > 0);
+	const std::string d = std::string(temp) + "dxr_capture_tag_" + std::to_string(GetCurrentProcessId());
+	REQUIRE(CreateDirectoryA(d.c_str(), nullptr));
+	REQUIRE(_putenv_s("TEMP", d.c_str()) == 0);
+
+	char path[MAX_PATH] = {};
+	REQUIRE(GetModuleFileNameA(nullptr, path, MAX_PATH) > 0);
+	std::string exe(path);
+	exe = exe.substr(exe.rfind('\\') + 1);
+	exe = exe.substr(0, exe.rfind('.'));
+	const std::string mine = exe + "." + std::to_string(GetCurrentProcessId());
+	const std::string twin = exe + "." + std::to_string(GetCurrentProcessId() + 1);
+	const std::string trigger = d + "\\displayxr_atlas_trigger.";
+
+	struct u_capture_intent in = {};
+	touch(trigger + twin);
+	u_capture_intent_poll(&in, nullptr);
+	CHECK_FALSE(in.pending); // the other copy's trigger is left alone
+	CHECK(exists(trigger + twin));
+	DeleteFileA((trigger + twin).c_str());
+
+	touch(trigger + exe);
+	touch(trigger + mine);
+	u_capture_intent_poll(&in, nullptr);
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "\\displayxr_atlas." + mine + ".png");
+	CHECK_FALSE(exists(trigger + mine));
+	u_capture_intent_poll(&in, nullptr); // then the per-exe one, unchanged
+	REQUIRE(in.pending);
+	CHECK(std::string(in.path) == d + "\\displayxr_atlas." + exe + ".png");
+	RemoveDirectoryA(d.c_str());
+}
+
+#endif // XRT_OS_WINDOWS

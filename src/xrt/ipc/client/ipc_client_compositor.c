@@ -981,6 +981,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -988,10 +989,14 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         struct xrt_eye_positions *out_eyes,
                                         uint32_t *out_segment_count,
                                         uint32_t *out_lift_cursor_mask,
-                                        struct xrt_weave_woven_origin *out_origin)
+                                        struct xrt_weave_woven_origin *out_origin,
+                                        struct xrt_weave_display_time *out_display_time)
 {
 	if (out_origin != NULL) {
 		memset(out_origin, 0, sizeof(*out_origin));
+	}
+	if (out_display_time != NULL) {
+		memset(out_display_time, 0, sizeof(*out_display_time));
 	}
 	if (xc == NULL || out_have_output == NULL || out_width == NULL || out_height == NULL ||
 	    out_fence_value == NULL || out_eyes == NULL || out_lift_cursor_mask == NULL) {
@@ -1026,6 +1031,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 	weave_pack_submit_args(&args, rect_x, rect_y, rect_w, rect_h, rect_count, rects, have_overlay,
 	                       overlay_rect_count, overlay_rects, weave_frame_first, layout, flat_rect_count,
 	                       flat_rects, mono_in_2d, overlay_unchanged, overlay_filter_strength);
+	args.input_fence_value = input_fence_value;
 
 	xrt_graphics_buffer_handle_t handles[2] = {in_handle, overlay_handle};
 	uint32_t handle_count = have_overlay ? 2u : 1u;
@@ -1050,10 +1056,11 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 	uint32_t segs = 0;
 	uint32_t lift_cursor_mask = 0;
 	struct ipc_weave_woven_origin origin = {0};
+	struct xrt_weave_display_time display_time = {0};
 	// Generated arg order: in args, then in_handles (handles, count), then out
 	// args. This copies the handles, it does not consume them.
 	xrt_result_t xret = ipc_call_weave_submit(icc->ipc_c, &args, handles, handle_count, &have, &w, &h, &fv, &eyes,
-	                                          &segs, &lift_cursor_mask, &origin);
+	                                          &segs, &lift_cursor_mask, &origin, &display_time);
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}
@@ -1076,6 +1083,10 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 		out_origin->logical_y = origin.logical_y;
 		out_origin->logical_scale = origin.logical_scale;
 		out_origin->serial = origin.serial;
+	}
+	// v23: monotonic ns as the service published it; XrTime conversion is the state tracker's.
+	if (out_display_time != NULL) {
+		*out_display_time = display_time;
 	}
 	return XRT_SUCCESS;
 }
@@ -1146,6 +1157,24 @@ comp_ipc_client_compositor_weave_get_output(struct xrt_compositor *xc,
 	*out_height = h;
 	*out_handle = handle;
 	return XRT_SUCCESS;
+}
+
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle)
+{
+	if (xc == NULL || out_have_fence == NULL || out_handle == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	*out_have_fence = false;
+	*out_handle = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+
+	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_call_weave_get_input_fence(icc->ipc_c, out_have_fence, out_handle, 1);
 }
 
 xrt_result_t
@@ -1513,8 +1542,12 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
                                              uint64_t *out_fence_value,
                                              struct xrt_eye_positions *out_eyes,
                                              uint32_t *out_segment_count,
-                                             uint32_t *out_lift_cursor_mask)
+                                             uint32_t *out_lift_cursor_mask,
+                                             struct xrt_weave_display_time *out_display_time)
 {
+	if (out_display_time != NULL) {
+		memset(out_display_time, 0, sizeof(*out_display_time));
+	}
 	if (xc == NULL || out_release_fence_fd == NULL || out_have_output == NULL || out_width == NULL ||
 	    out_height == NULL || out_fence_value == NULL || out_eyes == NULL || out_lift_cursor_mask == NULL) {
 		return XRT_ERROR_IPC_FAILURE;
@@ -1569,9 +1602,10 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
 	struct xrt_eye_positions eyes = {0};
 	uint32_t segs = 0;
 	uint32_t lift_cursor_mask = 0;
+	struct xrt_weave_display_time display_time = {0};
 	xrt_graphics_sync_handle_t release[1] = {XRT_GRAPHICS_SYNC_HANDLE_INVALID};
 	xret = ipc_call_weave_submit_sync(icc->ipc_c, &args, want_release_fence ? 1u : 0u, handles, handle_count, &have,
-	                                  &w, &h, &fv, &eyes, &segs, &lift_cursor_mask, release, 1);
+	                                  &w, &h, &fv, &eyes, &segs, &lift_cursor_mask, &display_time, release, 1);
 	if (xret != XRT_SUCCESS) {
 		// A refused submit sends no fence, but never leak one if a service did.
 		if (release[0] >= 0) {
@@ -1589,6 +1623,9 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
 		*out_segment_count = segs;
 	}
 	*out_lift_cursor_mask = lift_cursor_mask;
+	if (out_display_time != NULL) {
+		*out_display_time = display_time; // v23, monotonic ns
+	}
 	return XRT_SUCCESS;
 }
 #endif // XRT_OS_ANDROID

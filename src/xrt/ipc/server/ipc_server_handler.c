@@ -863,6 +863,53 @@ ipc_fixed_viewer_eyes(const struct xrt_vec3 *eye_relation, float nominal_z_m, st
 	out->eyes[1] = (struct xrt_eye_position){ipd * 0.5f, 0.0f, z};
 }
 
+/*!
+ * Look-ahead for a present-owner client's view locates, in nanoseconds, from
+ * DXR_WEAVE_LOCATE_HORIZON_US (0 or unset = none, today's behaviour).
+ *
+ * A present-owner weave session (XR_DXR_weave: the browser) runs no frame
+ * loop, so it has no predicted display time and locates its views at "now"
+ * (measured 2026-12-12: target minus now -0.2 ms at the median, against
+ * +33 ms for an app with a frame loop). The page then renders with eyes that
+ * are not predicted at all. This adds a route look-ahead to such a locate. A
+ * knob until a mirror sweep picks the value and its permanent home.
+ *
+ * Only an ask at about "now" gets it: a caller that passes a real future
+ * display time (XR_DXR_weave v23, XrWeaveOutputDisplayTimeDXR) is already
+ * predicted, and adding the horizon on top would push its eyes past the frame.
+ */
+static int64_t
+weave_locate_horizon_ns(void)
+{
+	static int64_t s_ns = -1;
+	if (s_ns < 0) {
+		const char *e = getenv("DXR_WEAVE_LOCATE_HORIZON_US");
+		long v = (e != NULL && e[0] != 0) ? atol(e) : 0;
+		if (v < 0 || v > 200000) {
+			v = 0;
+		}
+		s_ns = (int64_t)v * 1000;
+		if (v != 0) {
+			U_LOG_W("#206: present-owner view locates are predicted %ld us ahead of the time asked "
+			        "(DXR_WEAVE_LOCATE_HORIZON_US)",
+			        v);
+		}
+	}
+	return s_ns;
+}
+
+//! The knob's horizon for an ask at @p at_ns: none once the caller asks for a
+//! time more than 2 ms ahead (it passed its own display time).
+static int64_t
+weave_locate_horizon_for_ns(int64_t at_ns)
+{
+	const int64_t h = weave_locate_horizon_ns();
+	if (h == 0 || at_ns > (int64_t)os_monotonic_get_ns() + (int64_t)2000000) {
+		return 0;
+	}
+	return h;
+}
+
 static bool
 ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
                           struct xrt_compositor *xc,
@@ -877,6 +924,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
                           struct xrt_pose *out_poses)
 {
 	struct ipc_server *s = ics->server;
+	if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER) {
+		at_timestamp_ns += weave_locate_horizon_for_ns(at_timestamp_ns);
+	}
 	// Log that we're being called (first call only)
 	static bool first_call = true;
 	if (first_call) {
@@ -3900,6 +3950,13 @@ ipc_handle_compositor_get_predicted_eye_positions(volatile struct ipc_client_sta
 		// query would report isTracking=false for it (or another app's state)
 		// even while its own located views are tracked. N6 Part 1 (#2144):
 		// at the client's target time (its frame's displayTime).
+		// A present-owner's locates carry a look-ahead (see
+		// ipc_try_get_sr_view_poses); this ask belongs to the same
+		// xrLocateViews and must name the same time, or the DP's predictor
+		// is asked for two different times back to back.
+		if (ics->client_state.client_class == XRT_CLIENT_CLASS_PRESENT_OWNER && target_ns > 0) {
+			target_ns += weave_locate_horizon_for_ns(target_ns);
+		}
 		const bool have_dp = comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(
 		    ics->server->xsysc, (struct xrt_compositor *)ics->xc, target_ns, &eyes);
 		// ADR-054 N6 Part 2: on a screen routed to the service-hosted
@@ -4296,7 +4353,17 @@ ipc_handle_compositor_request_rendering_mode(volatile struct ipc_client_state *i
 	// Dispatch the CONTENT mode through the compositor vtable (#575) so each
 	// per-client compositor backend records it (multi_compositor on Android,
 	// comp_d3d11_service on Windows) and clamps its per-session atlas to the grid.
+#ifdef XRT_OS_ANDROID
+	// The Android service answers the request itself: a service-mode session
+	// writes nothing locally and waits for the mode-changed event (#961), and
+	// only the Windows service sent one. Without it the app never learned that
+	// its own 2D/3D switch took, so it asked for the same mode again.
+	multi_compositor_client_request_rendering_mode(multi_compositor((struct xrt_compositor *)ics->xc), mode_index,
+	                                               tile_columns, tile_rows,
+	                                               head->rendering_modes[mode_index].hardware_display_3d);
+#else
 	xrt_comp_request_rendering_mode((struct xrt_compositor *)ics->xc, mode_index, tile_columns, tile_rows);
+#endif
 
 #if defined(XRT_OS_MACOS)
 	// macOS single-process service (#48): the per-session render path
@@ -8047,6 +8114,7 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
                         uint32_t *out_segment_count,
                         uint32_t *out_lift_cursor_mask,
                         struct ipc_weave_woven_origin *out_origin,
+                        struct xrt_weave_display_time *out_display_time,
                         const xrt_graphics_buffer_handle_t *handles,
                         uint32_t handle_count)
 {
@@ -8055,6 +8123,9 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_have_output = false;
 	// v12 §5e: no woven origin unless the D3D11 service reports one (ADR-060 R3).
 	memset(out_origin, 0, sizeof(*out_origin));
+	// v23: no predicted display time unless the engine published one for this
+	// weave (Windows D3D11 service, Android); macOS / desktop Linux never do.
+	memset(out_display_time, 0, sizeof(*out_display_time));
 	// XR_DXR_weave v19 cheap split signal: 0 = woven by one display processor
 	// (every platform but the D3D11 service, every window on one screen).
 	*out_segment_count = 0;
@@ -8160,6 +8231,8 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	comp_d3d11_service_weave_set_overlay_unchanged(ics->xc, args->overlay_unchanged != 0);
 	// v15: per submit — negative = not set by the app, the DP's own default applies.
 	comp_d3d11_service_weave_set_overlay_filter_strength(ics->xc, args->overlay_filter_strength);
+	// v24: per submit, 0 = the keyed-mutex contract.
+	comp_d3d11_service_weave_set_input_fence_value(ics->xc, args->input_fence_value);
 	// #2289: the client's exe basename tags its per-client capture trigger (the #2207 twin).
 	comp_d3d11_service_weave_set_capture_tag(ics->xc, (const char *)ics->input_exe_basename);
 	bool ok = comp_d3d11_service_weave_submit(                  //
@@ -8212,6 +8285,8 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 			out_origin->serial = serial;
 		}
 	}
+	// v23: the display time published to the DP for this weave, and the next submit's.
+	comp_d3d11_service_weave_get_display_time(ics->xc, out_display_time);
 	return XRT_SUCCESS;
 #elif defined(COMP_MULTI_HAVE_WEAVE)
 	// handles[0] is the retained IOSurfaceRef (macOS) / acquired AHardwareBuffer
@@ -8329,6 +8404,10 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_height = h;
 	*out_fence_value = fv;
 	*out_eyes = eyes;
+#ifdef XRT_OS_ANDROID
+	// v23: the display time published to the DP for this weave, and the next submit's.
+	comp_multi_weave_android_get_display_time(ics->xc, out_display_time);
+#endif
 	// Stereo camera A2: this uid presents woven 3D (the front-camera gate).
 	ics->last_weave_ns = (int64_t)os_monotonic_get_ns();
 	return XRT_SUCCESS;
@@ -8402,10 +8481,16 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
                                   const struct xrt_weave_present_feedback *feedback)
 {
 	IPC_TRACE_MARKER();
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	// Also sent by the runtime's own client library for a session that presents
+	// its woven frames itself (ADR-029 client-presents): any class may report,
+	// and a report only ever times the caller's own session.
+#else
 	xrt_result_t auth = require_present_owner(ics, "weave_present_feedback");
 	if (auth != XRT_SUCCESS) {
 		return auth;
 	}
+#endif
 	if (ics->xc == NULL) {
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
 	}
@@ -8415,6 +8500,10 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 #if defined(XRT_OS_ANDROID) && defined(COMP_MULTI_HAVE_WEAVE)
 	comp_multi_weave_android_note_ipc(ics->xc, COMP_WEAVE_IPC_PRESENT_FEEDBACK); // stage trace
 	comp_multi_weave_android_present_feedback(ics->xc, feedback);
+#elif defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	if (ics->server != NULL && comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
+		comp_d3d11_service_weave_present_feedback(ics->xc, feedback);
+	}
 #endif
 	return XRT_SUCCESS;
 }
@@ -8593,6 +8682,40 @@ ipc_handle_weave_get_output(volatile struct ipc_client_state *ics,
 		*out_have_output = true;
 		*out_width = w;
 		*out_height = ht;
+	}
+#else
+	(void)out_handles;
+#endif
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_weave_get_input_fence(volatile struct ipc_client_state *ics,
+                                 bool *out_have_fence,
+                                 uint32_t max_handle_count,
+                                 xrt_graphics_sync_handle_t *out_handles,
+                                 uint32_t *out_handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	*out_have_fence = false;
+	xrt_result_t auth = require_present_owner(ics, "weave_get_input_fence");
+	if (auth != XRT_SUCCESS) {
+		return auth;
+	}
+	*out_handle_count = 0;
+
+	if (ics->xc == NULL || max_handle_count < 1) {
+		return XRT_SUCCESS;
+	}
+
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	if (comp_d3d11_service_weave_export_input_fence(ics->xc, &h)) {
+		out_handles[0] = h;
+		*out_handle_count = 1;
+		*out_have_fence = true;
 	}
 #else
 	(void)out_handles;
@@ -8975,6 +9098,7 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
                              struct xrt_eye_positions *out_eyes,
                              uint32_t *out_segment_count,
                              uint32_t *out_lift_cursor_mask,
+                             struct xrt_weave_display_time *out_display_time,
                              uint32_t max_release_fence_count,
                              xrt_graphics_sync_handle_t *out_release_fences,
                              uint32_t *out_release_fence_count,
@@ -9006,9 +9130,9 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
 	// byte for byte.
 	// weave_submit_sync's reply carries no origin (Android has none to report).
 	struct ipc_weave_woven_origin unused_origin;
-	xrt_result_t xret =
-	    ipc_handle_weave_submit(ics, args, out_have_output, out_width, out_height, out_fence_value, out_eyes,
-	                            out_segment_count, out_lift_cursor_mask, &unused_origin, handles, handle_count);
+	xrt_result_t xret = ipc_handle_weave_submit(ics, args, out_have_output, out_width, out_height, out_fence_value,
+	                                            out_eyes, out_segment_count, out_lift_cursor_mask, &unused_origin,
+	                                            out_display_time, handles, handle_count);
 
 	// Always collect: also drops a sync request a refused submit never reached.
 	int release_fd = ics->xc != NULL ? comp_multi_weave_android_take_sync_result(ics->xc) : -1;
@@ -9034,6 +9158,7 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
 	(void)out_eyes;
 	(void)out_segment_count;
 	(void)out_lift_cursor_mask;
+	memset(out_display_time, 0, sizeof(*out_display_time));
 	(void)max_release_fence_count;
 	(void)out_release_fences;
 	(void)ics;

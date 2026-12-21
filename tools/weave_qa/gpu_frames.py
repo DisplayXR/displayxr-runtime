@@ -77,6 +77,23 @@ extern "C" __global__ void grey(const unsigned char* img, int W2, int H, int bgr
 }'''
 
 
+def unavailable():
+    """None when the GPU path can run here, else why not (for a message before a --live run starts).
+    Loads what _init loads, without making a CUDA context. WEAVE_QA_GPU=0 turns the GPU path off,
+    so it is a reason too: a --live run started anyway would fall behind the camera on the CPU."""
+    if os.environ.get("WEAVE_QA_GPU", "1") == "0":
+        return "WEAVE_QA_GPU=0 turns it off"
+    try:
+        import cupy as cp
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            return "no CUDA device"
+        if os.environ.get("WEAVE_QA_DECODE", "gpu") != "cpu":
+            from nvidia import nvimgcodec  # noqa: F401
+    except Exception as e:  # noqa: BLE001  not installed, no driver, no device
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 def _init():
     global _cp, _codec, _kern
     if _cp is not None:

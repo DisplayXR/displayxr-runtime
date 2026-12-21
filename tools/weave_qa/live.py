@@ -38,6 +38,10 @@ import proc  # noqa: E402
 import sweep  # noqa: E402
 
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
+# A camera that goes quiet without ending (a USB or driver hang, ffmpeg stuck on a corrupt
+# stream) must end the run, or a rig left running waits forever with no message.
+CAMERA_STALL_S = 10.0                           # no frame for this long after the first one
+FIRST_FRAME_S = 30.0                            # opening the camera can take a while
 FOCAL_PX = 2600.0                               # SpatialLabs Eyes focal length, px (median of the Nov 30 / Dec 1 runs)
 
 
@@ -69,6 +73,10 @@ def _frame_end(buf, a, scan_from=0):
         # in Python cost ~30 ms of CPU per 4K frame and starved the analysis of Python's lock.
         j = buf.find(EOI, max(i + 2 + L, scan_from))
         return -1 if j < 0 else j + 2
+
+
+class CameraStalled(RuntimeError):
+    """The camera source sent nothing for too long without ending."""
 
 
 class SourceStopped(RuntimeError):
@@ -207,6 +215,14 @@ def window_now(per_frame, fps, window_s, panel_mm, focal):
     return out
 
 
+def newest_frames(per_frame, top, fps, window_s):
+    """The newest window_s of frames, oldest first, as window_now needs them: the live loop's work per
+    update stays the same however long the run is (the whole run was rebuilt every update, so an
+    hours-long run slowed down and dropped more frames by the hour)."""
+    n = int(round(window_s * fps))
+    return [per_frame.get(i, []) for i in range(max(0, top - n + 1), top + 1)]
+
+
 def state_of(L, R, limit):
     if L is None or R is None:
         vals = [v for v in (L, R) if v is not None]
@@ -247,6 +263,18 @@ def write_csv(rep, folder, limit):
         print(f"CSV export skipped: {e}")
 
 
+KEEP_FRAMES = ("all", "failed", "none")
+
+
+def drop_frames(save):
+    """Delete a run's saved camera frames (cam_*.jpg); the report, chart and CSV stay."""
+    for f in glob.glob(os.path.join(save, "cam_*.jpg")):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
 def keep_from(save, first):
     """Drop the saved frames before the recording started and number the rest from 1, as if the
     recording had started there (the report reads cam_0001.jpg as the first window's frame)."""
@@ -260,18 +288,27 @@ def keep_from(save, first):
 
 
 def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live_guide=None, every=1,
-        gate=None, record_s=None):
+        gate=None, record_s=None, stall_s=CAMERA_STALL_S, first_frame_s=FIRST_FRAME_S, keep_frames="all"):
     """live_guide: a guide.LiveGuide (the strip, lens views and spoken cues), or None.
     every: analyse every Nth camera frame live (2 = half the GPU work, for headroom next to the QA
     app and the tracker); with save, every frame is still kept for the report.
     gate: a preflight.StartGate: nothing counts until it says the camera is in place (the guide
     steers there meanwhile); then record_s seconds are recorded and the source is stopped. The
     frames before are dropped from the analysis and from save. A gate that gives up raises
-    preflight.CannotRun with its reason."""
+    preflight.CannotRun with its reason.
+    stall_s / first_frame_s: no frame for this long (before the first frame: first_frame_s) stops
+    the source and ends the run as a source failure, with the partial report.
+    keep_frames (with save): "all" keeps every camera frame; "failed" keeps them only when the run
+    did not pass (a 24/7 rig writes ~44 GB of frames an hour); "none" never writes them. The
+    report, chart and CSV are written in every case."""
+    if keep_frames not in KEEP_FRAMES:
+        raise ValueError(f"keep_frames must be one of {', '.join(KEEP_FRAMES)}")
+    frames_on = bool(save) and keep_frames != "none"
     gpu_frames.warm()
     st = gpu_flow.Stream(squeeze, retry_wait=5)          # lost screen: search 5x a second per lens
     q = queue.Queue(maxsize=2)                 # frames waiting for the GPU; full = we are behind
-    stats = {"in": 0, "dropped": 0, "done": False, "error": None, "stop": False, "stop_idx": None}
+    stats = {"in": 0, "dropped": 0, "done": False, "error": None, "stop": False, "stop_idx": None,
+             "last_frame_t": time.monotonic()}
     if save:
         os.makedirs(save, exist_ok=True)
         for f in glob.glob(os.path.join(save, "cam_*.jpg")):
@@ -306,8 +343,9 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 break
             if i == 0:
                 stats["first_epoch_s"] = time.time()   # the epoch clock a state_log.json may use
+            stats["last_frame_t"] = time.monotonic()
             stats["in"] += 1
-            if save:
+            if frames_on:
                 wq.put((i, data))
             if i % every:
                 continue
@@ -328,13 +366,14 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             source.kill()                       # a camera that sends nothing more must not keep ffmpeg
         rt.join(5)                              # otherwise the reader closes the source on its next frame
 
-    wt = threading.Thread(target=writer, daemon=True) if save else None
+    wt = threading.Thread(target=writer, daemon=True) if frames_on else None
     if wt:
         wt.start()
     rt = threading.Thread(target=reader, daemon=True)
     rt.start()
 
     per_frame = {}                              # camera frame index -> records
+    top = -1                                    # newest frame index in per_frame
     refl = {}                                   # camera frame index -> (lens records with a reflection, lens records)
     last_im, last_recs = None, []
     focal = focal_guess                         # fixed: estimates from a few frames scatter 1.7k..4.5k px
@@ -350,6 +389,12 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         try:
             batch = [q.get(timeout=0.2)]
         except queue.Empty:
+            quiet = time.monotonic() - stats["last_frame_t"]
+            limit_s = stall_s if stats["in"] else first_frame_s
+            if not stats["done"] and quiet > limit_s:
+                stats["error"] = CameraStalled(f"no frame from the camera for {limit_s:.0f} s")
+                stop_source()
+                stats["done"] = True             # a reader stuck in a read that never returns
             continue
         while len(batch) < 4:                      # catch up in small batches
             try:
@@ -363,6 +408,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         busy += time.perf_counter() - t0
         for (i, _), j, im in zip(batch, slots, ims):
             per_frame[i] = [] if j is None else got[j]
+            top = max(top, i)
             if (live_guide is not None and live_guide.reflections) or go_idx is None:
                 rs = [r for r in per_frame[i] if r.get("xt") is not None]   # off unless asked for, or the
                 refl[i] = (sum(_reflected(r) for r in rs), len(rs))        # start gate's room check
@@ -372,8 +418,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         now = time.perf_counter() - t_start
         if go_idx is None and now - last_gate >= 0.1:
             last_gate = now
-            top = max(per_frame)
-            gw = window_now([per_frame.get(i, []) for i in range(top + 1)], fps, window_s, panel_mm, focal)
+            gw = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
             n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
             seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
@@ -406,9 +451,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
         # up with the camera, never fewer than 10 (the old fixed rate) while frames are waiting
         if live_guide is not None and per_frame and since >= live_guide.period and (q.empty() or since >= 0.1):
             last_guide = now
-            top = max(per_frame)
-            seq = [per_frame.get(i, []) for i in range(top + 1)]
-            gw = window_now(seq, fps, window_s, panel_mm, focal)
+            gw = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             recent = [refl.get(k, (0, 0)) for k in range(max(0, top - int(fps) + 1), top + 1)]
             n_ref, n_all = sum(a for a, _ in recent), sum(b for _, b in recent)
             seen = any(per_frame.get(k) for k in range(max(0, top - int(fps / 2) + 1), top + 1))
@@ -427,12 +470,11 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                 print(f"       cue: {cue}", flush=True)
         if now - last_print >= 0.25:
             last_print = now
-            seq = [per_frame.get(i, []) for i in range(max(per_frame) + 1)]
-            w = window_now(seq, fps, window_s, panel_mm, focal)
+            w = window_now(newest_frames(per_frame, top, fps, window_s), fps, window_s, panel_mm, focal)
             fmt = lambda v: "   --" if v is None else (">999" if v > 999 else f"{v:6.1f}")  # noqa: E731
             cam = w["camera"]
             cams = "" if cam is None else f"{cam[0]:+5.0f} {cam[1]:+5.0f} {cam[2]:5.0f}"
-            print(f"{max(per_frame) / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
+            print(f"{top / fps:6.2f} {fmt(w['L']):>7} {fmt(w['R']):>7}  {cams:<22} "
                   f"{state_of(w['L'], w['R'], limit):<30} {q.qsize():>6} {stats['dropped']:>7} "
                   f"{1000 * busy / max(1, n_done):12.1f}", flush=True)
     wall = time.perf_counter() - t_start
@@ -451,7 +493,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
                                   f"({gate.where(None, 'unknown')})" if stats["error"] is None else
                                   f"the camera source stopped while waiting: {stats['error']}",
                                   "hold the camera at the target distance, at the screen's centre")
-    if save and go_idx:
+    if frames_on and go_idx:
         keep_from(save, go_idx)
     n = max(per_frame) + 1 if per_frame else 0
     seq = [per_frame.get(i, []) for i in range(go_idx, n)]
@@ -464,7 +506,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     # analysed part starts (the start gate's wait is cut off before it)
     rep["clock"] = {"first_frame_epoch_s": stats.get("first_epoch_s"), "analysed_from_frame": go_idx or 0,
                     "fps": fps}
-    rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"],
+    rep["live"] = {"frames_in": stats["in"], "frames_analysed": n_done, "dropped": stats["dropped"], "keep_frames": keep_frames,
                    "gpu_ms_per_frame": round(1000 * busy / max(1, n_done), 2), "wall_s": round(wall, 2),
                    "screen_searches": st.acquisitions}
     if stats["error"] is not None:                  # failed part-way: keep what was read, say why it stopped
@@ -474,6 +516,7 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
     elif "error" not in rep:
         ok, why = sweep.judge(rep, limit)
         rep["passed"], rep["summary"] = ok, why
+    rep["live"]["frames_kept"] = frames_on and not (keep_frames == "failed" and rep.get("passed"))
     print(f"\n{stats['in']} frames in {wall:.1f} s, {n_done} analysed, {stats['dropped']} dropped, "
           f"{1000 * busy / max(1, n_done):.1f} ms GPU work per frame (camera gives one every {1000 / fps:.1f} ms)")
     print(("PASS " if rep.get("passed") else "FAIL ") + rep.get("summary", rep.get("error", "")))
@@ -482,6 +525,8 @@ def run(source, fps, window_s, save, panel_mm, limit, squeeze, focal_guess, live
             json.dump(rep, f, indent=2, default=float)
         sweep.plot(rep, os.path.join(save, "sweep.png"), limit)
         write_csv(rep, save, limit)
+        if frames_on and not rep["live"]["frames_kept"]:
+            drop_frames(save)
     if stats["error"] is not None:
         # An incomplete run is never a verdict (review on #2906): the partial report is saved and
         # carried on the error, and the caller exits "could not run".

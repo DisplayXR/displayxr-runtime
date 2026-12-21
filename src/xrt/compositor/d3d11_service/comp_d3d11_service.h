@@ -1736,12 +1736,35 @@ void
 comp_d3d11_service_weave_set_overlay_filter_strength(struct xrt_compositor *xc, float strength);
 
 /*!
+ * XR_DXR_weave v24 (XrWeaveSubmitInputFenceDXR): the NEXT
+ * @ref comp_d3d11_service_weave_submit's input has no keyed mutex and is ready
+ * once the session's input fence (@ref comp_d3d11_service_weave_export_input_fence)
+ * reaches @p value; 0 = the keyed-mutex contract. Per submit, consumed and reset
+ * by the submit like the v14 / v15 setters.
+ */
+void
+comp_d3d11_service_weave_set_input_fence_value(struct xrt_compositor *xc, uint64_t value);
+
+/*!
  * XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift rects of the last
  * @ref comp_d3d11_service_weave_submit got the depth cursor — bit i = the
  * submit's i-th lift binding (XrWeaveSubmitLiftRectsDXR::lifts[i]).
  */
 uint32_t
 comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc);
+
+/*!
+ * XR_DXR_weave v21 (XrWeaveSubmitPresentFeedbackDXR): when earlier woven frames
+ * of this present-owner session reached the screen. The service pairs each
+ * report with the weave start it recorded for that fenceValue and from then on
+ * hands the display processor the forward horizon of every weave
+ * (set_predicted_scanout). Present times are nanoseconds on the runtime's
+ * monotonic clock (QueryPerformanceCounter scaled to ns), which is what DXGI's
+ * frame statistics report. No report, or none for a second: horizon unknown.
+ * Ignored with DXR_WEAVE_PRESENT_FEEDBACK=0.
+ */
+void
+comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
 
 /*!
  * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): stage the weave-rect cursor
@@ -1784,6 +1807,14 @@ comp_d3d11_service_weave_export_output(struct xrt_compositor *xc,
  */
 bool
 comp_d3d11_service_weave_export_fence(struct xrt_compositor *xc, xrt_graphics_sync_handle_t *out_handle);
+
+/*!
+ * XR_DXR_weave v24: the caller-to-service input fence (the caller signals it after
+ * writing a submit's input, the service only reads it). Created on the first
+ * call and kept for the session; the handle stays owned by the compositor.
+ */
+bool
+comp_d3d11_service_weave_export_input_fence(struct xrt_compositor *xc, xrt_graphics_sync_handle_t *out_handle);
 
 /*!
  * XR_DXR_display_info xrRequestEyeTrackingModeDXR from an IPC session client
@@ -1884,6 +1915,17 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
  */
 uint32_t
 comp_d3d11_service_weave_segment_count(struct xrt_compositor *xc);
+
+/*!
+ * XR_DXR_weave v23 (XrWeaveOutputDisplayTimeDXR): the display time predicted
+ * for the present-owner weave this session's last weave_submit ran, and for its
+ * next submit — the horizon published to the display processor from the
+ * caller's present feedback (grid by default; DXR_WEAVE_PF_QUEUE /
+ * DXR_WEAVE_PF_GRID choose, DXR_WEAVE_PRESENT_FEEDBACK=0 switches it off).
+ * Monotonic ns. False (and @p out zeroed) when that weave published nothing.
+ */
+bool
+comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_weave_display_time *out);
 
 /*!
  * XR_DXR_weave v12 §5e on Windows (ADR-060 R3): the window origin the last

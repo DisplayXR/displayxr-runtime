@@ -167,6 +167,13 @@ target_link_libraries(ipc_server PUBLIC ipc_server_conv)
 # ADR-043 Amendment 4: the UVC side-by-side stereo camera source's capture backend.
 target_link_libraries(ipc_server PRIVATE aux_os_uvc)
 
+# DXR_STEREO_CAMERA_VK_REMAP (on by default): the stereo camera's rectification
+# in a Vulkan compute pass. Android only for now.
+if(ANDROID AND TARGET comp_vk_stereo_remap)
+	target_link_libraries(ipc_server PRIVATE comp_vk_stereo_remap)
+	target_compile_definitions(ipc_server PRIVATE XRT_HAVE_STEREO_CAMERA_VK_REMAP)
+endif()
+
 # Link the D3D11 service compositor — the IPC handlers call its
 # vendor-agnostic helpers for predicted eye positions, per-client window
 # metrics, and Kooima view-pose compute. The compositor's helpers dispatch
@@ -179,6 +186,14 @@ if(WIN32 AND XRT_FEATURE_HYBRID_MODE)
 	# ADR-053 P1a (#2003): the compositor's GPU glue + the dp-lift backend,
 	# attached to the conversion core once the device exists.
 	target_sources(ipc_server PRIVATE server/ipc_server_conv_d3d11.c)
+endif()
+
+# XR_DXR_stereo_camera v10: D3D11_TEXTURE streams.
+if(WIN32)
+	target_sources(ipc_server PRIVATE server/ipc_server_stereo_camera_d3d11.cpp
+	                                  server/ipc_server_stereo_camera_d3d11.h)
+	target_link_libraries(ipc_server PRIVATE d3d11 dxgi d3dcompiler)
+	target_compile_definitions(ipc_server PRIVATE XRT_HAVE_STEREO_CAMERA_D3D11)
 endif()
 
 # ADR-053 P5: the POSIX counterpart -- the conversion core's Vulkan glue

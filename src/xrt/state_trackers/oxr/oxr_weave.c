@@ -61,6 +61,7 @@
 #include "util/u_logging.h"
 #include "util/u_snap_grid.h"
 #include "util/u_weave_rect_parts.h"
+#include "util/u_time.h" // XR_DXR_weave v23: monotonic -> XrTime
 
 #include "oxr_api_funcs.h"
 #include "oxr_api_verify.h"
@@ -180,6 +181,7 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         bool mono_in_2d,
                                         bool overlay_unchanged,
                                         float overlay_filter_strength,
+                                        uint64_t input_fence_value,
                                         bool *out_have_output,
                                         uint32_t *out_width,
                                         uint32_t *out_height,
@@ -187,14 +189,15 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
                                         struct xrt_eye_positions *out_eyes,
                                         uint32_t *out_segment_count,
                                         uint32_t *out_lift_cursor_mask,
-                                        struct xrt_weave_woven_origin *out_origin);
+                                        struct xrt_weave_woven_origin *out_origin,
+                                        struct xrt_weave_display_time *out_display_time);
 
 xrt_result_t
 comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const struct xrt_weave_cursor_request *req);
 
-#ifdef XRT_OS_ANDROID
-// Spec v21 present feedback, same file + pattern as above. Android only: the
-// one engine that acts on it.
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
+// Spec v21 present feedback, same file + pattern as above. Android and, from
+// spec v22, Windows: the two engines that act on it.
 xrt_result_t
 comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
                                                   const struct xrt_weave_present_feedback *feedback);
@@ -233,6 +236,12 @@ xrt_result_t
 comp_ipc_client_compositor_weave_get_fence(struct xrt_compositor *xc,
                                            bool *out_have_fence,
                                            xrt_graphics_sync_handle_t *out_handle);
+
+//! XR_DXR_weave v24: the session's caller-signalled input fence (a NEW handle).
+xrt_result_t
+comp_ipc_client_compositor_weave_get_input_fence(struct xrt_compositor *xc,
+                                                 bool *out_have_fence,
+                                                 xrt_graphics_sync_handle_t *out_handle);
 
 #ifdef XRT_OS_LINUX_DESKTOP
 // Spec v10 (#1699) desktop-Linux dma-buf bridges, same file + pattern as above.
@@ -299,7 +308,8 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
                                              uint64_t *out_fence_value,
                                              struct xrt_eye_positions *out_eyes,
                                              uint32_t *out_segment_count,
-                                             uint32_t *out_lift_cursor_mask);
+                                             uint32_t *out_lift_cursor_mask,
+                                             struct xrt_weave_display_time *out_display_time);
 #endif
 
 xrt_result_t
@@ -834,6 +844,22 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		                 pfb->entryCount, (uint32_t)XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR);
 	}
 
+	// Spec v24: a fenced input (no keyed mutex). Windows only; elsewhere the
+	// struct is ignored, as by a pre-v24 runtime.
+	uint64_t input_fence_value = 0;
+#if defined(XR_USE_PLATFORM_WIN32)
+	const XrWeaveSubmitInputFenceDXR *inf =
+	    OXR_GET_INPUT_FROM_CHAIN(submitInfo, XR_TYPE_WEAVE_SUBMIT_INPUT_FENCE_DXR, XrWeaveSubmitInputFenceDXR);
+	if (inf != NULL) {
+		if (inf->inputFenceValue == 0 || !sess->weave.input_fence_exported) {
+			return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE,
+			                 "xrWeaveSubmitDXR: XrWeaveSubmitInputFenceDXR needs inputFenceValue > 0 and a "
+			                 "successful xrWeaveGetInputFenceDXR on this session");
+		}
+		input_fence_value = inf->inputFenceValue;
+	}
+#endif
+
 	// Spec v6 (#774): a chained XrWeaveSubmitLayoutDXR declares that the input
 	// is a worst-case-sized N-view atlas (tiles packed contiguously from the
 	// top-left at contentViewWidth/Height) instead of per-rect squeezed SBS.
@@ -1269,8 +1295,8 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	}
 #endif
 
-#ifdef XRT_OS_ANDROID
-	// Spec v21: hand the present feedback to the engine by its own call right
+#if defined(XRT_OS_ANDROID) || defined(XRT_OS_WINDOWS)
+	// Spec v21 (Windows: v22): hand the present feedback to the engine by its own call right
 	// before the submit (same connection, same order), so this submit's weave
 	// already predicts with it. A submit without entries sends nothing — a
 	// pre-v21 caller's messages are unchanged. Best effort: only a dead
@@ -1297,6 +1323,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	struct xrt_eye_positions eyes = {0};
 	uint32_t submit_segment_count = 0; // v19: screens this submit was woven on (0 = one DP)
 	uint32_t lift_cursor_mask = 0; // XR_DXR_cursor_depth v6; the dma-buf path never draws one
+	struct xrt_weave_display_time display_time = {0}; // v23; the dma-buf path never has one
 	int release_fd = -1; // v10: per-frame release sync_file, owned by us until handed out
 	xrt_result_t xret;
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -1327,7 +1354,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    submitInfo->firstChunk == XR_TRUE, layout.view_count > 0 ? &layout : NULL, flat_rect_count,
 		    flat_rect_count > 0 ? flat_rects : NULL, mono_in_2d, overlay_unchanged, overlay_filter_strength,
 		    acquire_fd, out_sync != NULL, &release_fd, &have_out, &w, &h, &fence_value, &eyes,
-		    &submit_segment_count, &lift_cursor_mask);
+		    &submit_segment_count, &lift_cursor_mask, &display_time);
 	} else
 #endif
 	{
@@ -1338,8 +1365,8 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		    rect_count > 0 ? rects : NULL, overlay_handle, overlay_is_dxgi, overlay_rect_count,
 		    overlay_rect_count > 0 ? overlay_rects : NULL, submitInfo->firstChunk == XR_TRUE,
 		    layout.view_count > 0 ? &layout : NULL, flat_rect_count, flat_rect_count > 0 ? flat_rects : NULL,
-		    mono_in_2d, overlay_unchanged, overlay_filter_strength, &have_out, &w, &h, &fence_value, &eyes,
-		    &submit_segment_count, &lift_cursor_mask, &woven);
+		    mono_in_2d, overlay_unchanged, overlay_filter_strength, input_fence_value, &have_out, &w, &h,
+		    &fence_value, &eyes, &submit_segment_count, &lift_cursor_mask, &woven, &display_time);
 	}
 	if (xret == XRT_ERROR_FEATURE_NOT_SUPPORTED) {
 		// The service has no weave engine for this platform (desktop Linux
@@ -1411,6 +1438,26 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 	// caller sends exactly the pre-v19 messages — and only when the submit's
 	// reply says it was woven per screen (segment count > 0), so a window
 	// on one screen costs a v19 caller nothing either.
+	// Spec v23: the scan-out the service predicted for this submit's woven frame
+	// and for the next submit, from the caller's present feedback. The service
+	// states it on the monotonic clock (os_monotonic_get_ns, the clock the
+	// present-feedback reports are compared on: QPC ns on Windows,
+	// CLOCK_MONOTONIC on Android, one clock for every process on the machine);
+	// XrTime is that minus this instance's offset, the conversion every other
+	// XrTime the runtime hands out goes through. A caller that does not chain
+	// the struct is unaffected.
+	XrWeaveOutputDisplayTimeDXR *out_display =
+	    OXR_GET_OUTPUT_FROM_CHAIN(output, XR_TYPE_WEAVE_OUTPUT_DISPLAY_TIME_DXR, XrWeaveOutputDisplayTimeDXR);
+	if (out_display != NULL) {
+		const bool dv = display_time.valid != 0 && display_time.display_time_ns > 0;
+		struct time_state *ts = sess->sys->inst->timekeeping;
+		out_display->valid = dv ? XR_TRUE : XR_FALSE;
+		out_display->displayTime = dv ? time_state_monotonic_to_ts_ns(ts, display_time.display_time_ns) : 0;
+		out_display->nextDisplayTime =
+		    dv ? time_state_monotonic_to_ts_ns(ts, display_time.next_display_time_ns) : 0;
+		out_display->refreshPeriod = dv ? display_time.refresh_period_ns : 0;
+	}
+
 	XrWeaveOutputRectPartsDXR *out_parts =
 	    OXR_GET_OUTPUT_FROM_CHAIN(output, XR_TYPE_WEAVE_OUTPUT_RECT_PARTS_DXR, XrWeaveOutputRectPartsDXR);
 	if (out_parts != NULL) {
@@ -1802,6 +1849,40 @@ oxr_xrWeaveSnapWindowGridDXR(XrSession session,
 		*declined = dec ? XR_TRUE : XR_FALSE;
 	}
 	return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrWeaveGetInputFenceDXR(XrSession session, void **inputFence)
+{
+	OXR_TRACE_MARKER();
+
+	struct oxr_session *sess = NULL;
+	struct oxr_logger log;
+	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrWeaveGetInputFenceDXR");
+	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
+	OXR_VERIFY_EXTENSION(&log, sess->sys->inst, DXR_weave);
+	OXR_VERIFY_ARG_NOT_NULL(&log, inputFence);
+	*inputFence = NULL;
+
+#if defined(XR_USE_PLATFORM_WIN32)
+	if (!session_is_ipc(sess)) {
+		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
+		                 "xrWeaveGetInputFenceDXR: the weave service is only available on the "
+		                 "out-of-process (service) path");
+	}
+	bool have = false;
+	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	xrt_result_t xret = comp_ipc_client_compositor_weave_get_input_fence(&sess->xcn->base, &have, &h);
+	OXR_CHECK_XRET_MSG(&log, sess, xret, "xrWeaveGetInputFenceDXR: export failed (xrt_result=%d)", (int)xret);
+	if (!have || h == XRT_GRAPHICS_SYNC_HANDLE_INVALID) {
+		return oxr_error(&log, XR_ERROR_RUNTIME_FAILURE, "xrWeaveGetInputFenceDXR: no input fence");
+	}
+	sess->weave.input_fence_exported = true;
+	*inputFence = (void *)h; // a NEW handle, the caller's to close
+	return XR_SUCCESS;
+#else
+	return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED, "xrWeaveGetInputFenceDXR: Windows only (spec v24)");
+#endif
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
