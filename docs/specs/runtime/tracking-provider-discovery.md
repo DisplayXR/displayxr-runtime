@@ -683,6 +683,193 @@ displayxr-cli tracking calibrate apply --screen <key> --camera <key> --pose tx,t
   On failure `ok` is false, `failed` is `camera_pose` or `iris_scale`, and `reason` says why
   (`denied: the machine layer needs an elevated terminal / root`, `store write failed`, ...).
 
+### Mirror pattern calibration
+
+**Status: design, for an upcoming verb. Nothing below is shipped behaviour.** No solver, CLI verb,
+store field or ABI slot exists for it yet. What this section fixes now is the geometry, the gates
+and the **observation file** a future solver reads; `tools/tracking_rig/mirror_sim.py` (developer
+tool, not shipped) writes such files from a ray-traced simulation. The reflected-eye method above
+stays as the fallback for a user without a mirror.
+
+**Why a second method.** The reflected-eye method uses the face tracker, cannot observe `T_z`, and
+yields a pose and one focal scale only. Here the camera sees the **screen itself** in a real
+mirror, showing a known pattern: no face, no judgement by eye, and the result is the full camera
+pose (6 DoF, `T_z` included) plus the camera's intrinsics for one stream mode.
+
+**Set-ups.** *Hand mirror* (desktop monitor or laptop): the user holds a flat mirror about 15 cm or
+larger, 20 to 35 cm in front of the camera, facing the screen, and tilts it as asked. *Wall mirror*
+(laptop): the laptop faces a wall mirror at 30 to 50 cm and the user turns and tilts the laptop.
+The screen is in **2D mode** (on a 3D panel: lens off, nothing interlaced) and draws, 1:1 in device
+pixels, mid-grey square markers on black, each carrying its own ID, so a view that shows only part
+of the screen is still usable. The marker set and its detector are a later stage; the file below
+only needs IDs and corners.
+
+#### Frames
+
+| Frame | Definition |
+|---|---|
+| Display | As everywhere in this spec: metres, origin at the centre of the active area, +X right, +Y up, +Z out of the glass toward the viewer. A marker corner at display pixel `(px, py)` (x right, y down, `(0, 0)` = the top-left corner of the active area) is at `x = (px − W_px/2) · width_m / W_px`, `y = (H_px/2 − py) · height_m / H_px`, `z = 0`. |
+| Camera | As in §6 above: origin at the optical centre, +X right **as the user sees it**, +Y up, +Z out of the lens toward the viewer. `display point = T + R · camera point`. |
+| Pixel | The frame **as the sensor delivers it**, never a selfie-mirrored preview (a provider whose stream is mirrored un-mirrors the corners before writing them). `u` right, `v` down, `(0, 0)` = the top-left corner of the top-left pixel (pixel centres at `+0.5`). |
+| Mirror `j` | The plane `n_j · p = d_j` in the camera frame, `n_j` the unit normal pointing **from the camera toward the mirror**, `d_j > 0` its distance. |
+
+The camera frame is the usual vision frame (x right in the picture, y down, z forward) turned
+180° about z, so a point in front of the camera at `p = (X, Y, Z)` has normalized picture
+coordinates `x = −X / Z`, `y = −Y / Z`.
+
+#### Observation model
+
+A display point `X` is `p = Rᵀ (X − T)` in the camera frame. Mirror `j` shows it at
+
+```
+p' = (I − 2 n_j n_jᵀ) p + 2 d_j n_j
+```
+
+projected by the solver's camera model (`radial2`):
+
+```
+x = −p'_x / p'_z,  y = −p'_y / p'_z,  r² = x² + y²,  s = 1 + k1 r² + k2 r⁴
+u = cx + fx · x · s,  v = cy + fy · y · s            (fx = fy = f until the data frees them)
+```
+
+Residual = detected corner − `(u, v)`, in pixels. The inverse a provider uses for a pixel without
+distortion is `dir ∝ (−(u − cx)/fx, −(v − cy)/fy, 1)`.
+
+**Sign invariant (the first test of any implementation).** The map `X → p'` has determinant −1: the
+screen is seen mirrored once. Concretely:
+
+- Camera on the top bezel, `R = I`, mirror square on (`n = (0, 0, 1)`): a display point right of
+  the camera (+X) lands **left** of `cx` in the raw picture, a point above the camera **above**
+  `cy`, and the provider's pixel → direction of that pixel points at `p'`.
+- Take a marker's corners in the pattern's order (top-left, top-right, bottom-right, bottom-left as
+  drawn; clockwise on the screen). In every **mirror** view their signed area
+  `½ Σ (u_i v_{i+1} − u_{i+1} v_i)` is **negative**; in a direct view (the camera looking at the
+  screen, or at a print-out) it is positive. A view whose markers decode as direct is not a mirror
+  view (a print-out, or a second reflection) and is refused. A detector therefore expects mirrored
+  codes on the frame as captured.
+
+**Glass.** A household mirror is silvered on the back of a few millimetres of glass. Each view's
+plane is a free unknown, so the constant shift (about thickness / index behind the front surface
+near normal incidence) is absorbed; what remains changes with the angle of incidence.
+`mirror_sim.py --glass-report` measures that residual on the simulated rig instead of assuming it.
+The faint front-surface reflection is below the marker threshold and is not modelled.
+
+#### Unknowns
+
+| Shared by all views | Per view `j` |
+|---|---|
+| Camera pose `R`, `T` (6) | Mirror plane `n_j`, `d_j` (3) |
+| Intrinsics for one stream mode: `f`, `cx`, `cy`, `k1`, `k2` (5); `fx ≠ fy` only if the data asks | |
+
+11 + 3N values; each visible marker gives 8 numbers. Minimum 3 views whose normals are not
+parallel; target 8 to 12, with real tilt about both axes and two mirror distances. Unlike the
+reflected-eye method **`T_z` is observable**: the tilted mirror planes bring the camera's distance
+from the panel plane into the equations. It is still the weakest component and is reported on its
+own line (below). A wrong panel size scales `T` and the planes and leaves the intrinsics alone.
+
+**Freeing order.** Pose + planes with the intrinsics fixed (focal length from a planar calibration
+of the virtual views, or the provider's field of view) → `f` → `k1` → `cx, cy` → `k2`. Each step is
+kept only if the leave-one-view-out error improves, not merely the residual. `cx, cy` stay at the
+image centre unless leave-one-out improves clearly **and** their subset spread is under about 1 % of
+the image width. `k2` is freed only for a wide lens (above about 80° horizontal) with markers
+reaching the picture's corners. Distortion terms are stored only if two runs agree within their
+spread; otherwise they are stored as zero and the fit is redone without them.
+
+#### Quality gates
+
+Per view, at capture: at least 6 markers decoded covering at least 15 % of the picture's width or
+height; every marker decodes mirrored; sharp, with motion bounded per frame (a hand-held mirror
+wobbles: the gate is edge sharpness plus a per-frame motion bound that covers rolling-shutter skew,
+taking the sharpest frame of a short window; a still bound over several frames applies to the
+wall-mirror set-up only); new information (refused when its normal is within 5° and its distance
+within 15 % of a view already taken); no clipped marker whites.
+
+For the set, before a solve is offered: at least 8 views; a measured virtual-screen tilt of 20° or
+more in at least 3 views, in two directions that are not opposite (a mirror tilt of θ tilts the
+virtual screen by 2θ, so 10° of real mirror tilt; people tilt less than they are asked, so the tilt
+is measured, never trusted); two distances, the far one at least 1.4 × the near one.
+
+After the solve, the **gates are computed from the data**:
+
+1. **Leave-one-view-out:** each view predicted from a solve without it, against the in-sample RMS.
+2. **Subset spread:** re-solve on view subsets (each view dropped; random halves) and take the
+   spread of every component of `T`, of `f` and of the three angles.
+
+The formal covariance (`σ² (JᵀJ)⁻¹`) is **reported, never gated on**: it is known to be optimistic
+for this problem, and the simulator reports its ratio to the subset spread. Starting values, to be
+tuned on simulated sets (`mirror_sim.py`), at 640 × 480 (scale the pixel values with the image):
+
+| Measure | Reject | Warn |
+|---|---|---|
+| Reprojection RMS | > 0.6 px | > 0.3 px |
+| Leave-one-out RMS / in-sample RMS | > 2 × | > 1.5 × |
+| Subset spread of `T_x`, `T_y` | > 3 mm | > 1.5 mm |
+| Subset spread of **`T_z`** (own line: expected several times worse than `T_x`, `T_y`) | set from simulation | set from simulation |
+| Subset spread of `f` / `f` | > 1.5 % | > 0.7 % |
+| Subset spread of any angle | > 0.5° | > 0.25° |
+| Views dropped as outliers | more than a quarter | any |
+| Correlation of `f` with `T_z`, and of `f` with the mean mirror distance | > 0.98 | > 0.95 |
+
+A small residual alone never passes. **Reported, never used as inputs:** for a built-in camera, `R`
+within 3° of identity, `|T_z|` under 10 mm, `T` within 20 mm of the bezel prior; outside these the
+result says "this does not look like a built-in camera — check the panel size" and is still shown.
+
+#### Capture conditions (stated on screen or checked)
+
+- **A glass mirror.** Acrylic is not flat and can give a clean residual with a wrong pose. The file
+  records the material; a solver refuses `acrylic`.
+- **Focus locked** where the OS allows it (refocusing changes the focal length). On an autofocus
+  camera that cannot be locked, a two-distance set is refused, or near and far are solved with two
+  `f` values and compared.
+- **No automatic framing, digital zoom or electronic stabilisation.** The stream mode is recorded at
+  capture and checked again at solve; every view must carry the same mode.
+- **Intrinsics belong to one stream mode** (width, height, crop). Prefer the camera's largest mode
+  during calibration (at least about 10 px per marker cell at the far distance); converting to
+  another mode by a known crop and scale is an explicit, tested path, never implicit.
+- **Ruler check.** The reported panel size is often rounded. The result page shows the size one
+  marker should have ("one square should measure 30.0 mm") and records what the user measured.
+
+#### Observation file (`displayxr-mirror-observations`, version 1)
+
+One JSON object. Corners only: **no camera frames, ever.** Lengths in metres unless the name says
+otherwise. A reader refuses an unknown `format` or `version` and ignores unknown keys.
+
+```json
+{"format":"displayxr-mirror-observations","version":1,
+ "synthetic":true,"generator":"tools/tracking_rig/mirror_sim.py seed=1",
+ "camera_key":"sim:mirror-webcam","screen":"SIM-0000-MIRROR","setup":"hand-mirror",
+ "display":{"pixel_width":2560,"pixel_height":1600,"width_m":0.3016,"height_m":0.1885,"size_source":"reported"},
+ "stream":{"width":1280,"height":720,"crop":null,"mode":"1280x720","line_ns":30000.0,
+           "focus":"locked","auto_framing":"off"},
+ "conditions":{"mirror":"glass","ruler_check":{"marker_id":0,"expected_mm":42.4,"measured_mm":null}},
+ "pattern":{"cells":6,"markers":[{"id":0,"corners_px":[[140,140],[500,140],[500,500],[140,500]]}]},
+ "views":[{"index":0,"capture_ns":1000000000000,"mode":"1280x720",
+           "markers":[{"id":0,"corners_px":[[700.1,512.3],[641.9,512.8],[642.4,571.0],[700.6,570.4]]}]}],
+ "truth":{"note":"simulation truth; a solver must not read this block"}}
+```
+
+(Values made up for illustration.)
+
+| Key | Meaning |
+|---|---|
+| `synthetic`, `generator` | Optional. `true` + the tool for simulated sets |
+| `camera_key`, `screen` | The calibration store's key pair (§6 store below) |
+| `setup` | `hand-mirror` or `wall-mirror` (picks the stillness gate) |
+| `display` | Panel pixels and metres as used for the pattern; `size_source` `reported` (the display's own answer) or `ruler` (corrected by the user) |
+| `stream` | The stream mode the intrinsics belong to: `width`, `height`, `crop` (`[x, y, w, h]` in sensor pixels, or `null`), `mode` (the provider's name for it), `line_ns` (row readout time if known, else `null`), `focus` (`locked` / `fixed` / `auto` / `unknown`), `auto_framing` (`off` / `on` / `unknown`) |
+| `conditions` | `mirror` (`glass` / `acrylic` / `unknown`); `ruler_check` `null` or `{marker_id, expected_mm, measured_mm}` (`measured_mm` `null` until the user enters it) |
+| `pattern` | `cells` (marker side in cells, border included) and every marker shown: `id` (unique), `corners_px` = 4 corners in **display pixels**, in the order top-left, top-right, bottom-right, bottom-left as drawn (clockwise on the screen; a reader refuses another winding) |
+| `views[]` | `index` (unique), `capture_ns` (the provider's capture time, or `null`), `mode` (must equal `stream.mode`), `markers[]` = `{id, corners_px}` with the 4 detected corners in **raw-picture pixels**, in the pattern's corner order (corner `k` of a view is the same physical corner as corner `k` of the pattern) |
+| `truth` | Simulation only: the hidden values a scorer compares against. **A solver never reads it** |
+
+The last real run's file would live, overwritten each time, beside the reflected-eye method's at
+`<LocalApplicationData>/DisplayXR/calibration-last-mirror.json`, so a run can be re-solved. Files
+from real machines stay local; files in this repo's tests are synthetic.
+
+**Not in this design stage:** the solver and its tests, the CLI verb, the marker set and detector,
+how camera frames reach the detector, the store and `xrt_camera_pose` fields for intrinsics and
+their uncertainty, and the timing measurement for look-around. Each comes with its own change.
+
 ### Camera calibration store (runtime-owned, shared by every class)
 
 A camera's pose relative to a screen is a property of the **camera and the screen**, not of a
@@ -976,6 +1163,9 @@ apps beside a service reading the page instead of opening the camera again.
    provider),
    `_SCREEN` matching once providers are passed their screen key (item 3), and replacing the
    coplanar desktop-layout assumption of §4b with a per-screen pose.
+   **Mirror pattern calibration** (§6): designed, with the observation file format and a
+   ray-traced simulator (`tools/tracking_rig/mirror_sim.py`); open: the solver, the CLI verb, the
+   marker set and detector, and the intrinsics in the store and `xrt_camera_pose`.
 5. **Service live re-selection**: today a tracking policy change applies at the next service start
    (the scan is one-shot, the advertisement static per instance).
 6. **Per-screen composed `xrEnumerateDisplaysDXR` caps** for a non-primary screen a provider serves
