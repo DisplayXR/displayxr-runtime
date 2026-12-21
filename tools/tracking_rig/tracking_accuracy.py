@@ -46,13 +46,17 @@ Both lags are left out (None) when the rig moved less than --min-motion-mm:
 a still rig carries no timing signal.
 
 Verdict: PASS or FAIL against the limits given; UNGATED when no limit could
-judge the run: none given, or only limits whose number is missing (lag on a
-still rig, for example). Those are listed as not judged. No overlap is
-always FAIL.
+judge the run: none given, or only limits whose number is missing or not a
+finite number (lag on a still rig, a NaN from the tracker's samples). Those
+are listed as not judged, and the headline names them: "PASS (lag not
+judged)". No overlap is always FAIL. A limit that is not a finite number
+(--max-p95-mm nan) is refused.
 
 Exit code: 1 = FAIL; 2 = a limit that was given could not be judged (UNGATED,
 or PASS with a limit left unjudged), so a script gating on the exit code does
-not read it as a pass; 0 = PASS, or UNGATED with no limits given.
+not read it as a pass; 0 = PASS, or UNGATED with no limits given. argparse
+also exits 2 on a bad command line; it prints a usage line, so the log tells
+the two apart.
 
 Pure Python (no numpy), so it runs anywhere the tests run. --chart needs
 matplotlib.
@@ -330,13 +334,18 @@ def score(truth_samples, reported_samples, lag_ns=None, max_lag_ms=300.0, band_m
         "by_x": [{"x_from_m": k, "x_to_m": round(k + band_m, 4), **_stats(v)} for k, v in sorted(by_x.items())],
     }
 
+    for name, limit in (("max_p95_mm", max_p95_mm), ("max_lag_limit_ms", max_lag_limit_ms),
+                        ("min_coverage", min_coverage)):
+        if limit is not None and not math.isfinite(limit):
+            raise ValueError("%s must be a finite number, not %r" % (name, limit))
     fails, judged, unjudged = [], [], []
     b = res["error"]["both"]
     if b is None:
         fails.append("no overlapping tracked samples")
     # A limit only judges the run when its number exists: a limit whose number is None (no
-    # matched samples, no timing signal, no grid) is listed as not judged, and a run where no
-    # limit could be judged is UNGATED, not PASS.
+    # matched samples, no timing signal, no grid) or not finite (a NaN eye in the tracker's
+    # samples: NaN > limit is False, so it used to pass) is listed as not judged, and a run
+    # where no limit could be judged is UNGATED, not PASS.
     for name, limit, value, bad, why in (
             ("p95 error", max_p95_mm, None if b is None else b["p95_mm"],
              lambda v: v > max_p95_mm, lambda v: "p95 error %.1f mm > %.1f mm" % (v, max_p95_mm)),
@@ -346,7 +355,7 @@ def score(truth_samples, reported_samples, lag_ns=None, max_lag_ms=300.0, band_m
              lambda v: v < min_coverage, lambda v: "coverage %.1f %% < %.1f %%" % (100 * v, 100 * min_coverage))):
         if limit is None:
             continue
-        if value is None:
+        if value is None or not math.isfinite(value):
             unjudged.append(name)
             continue
         judged.append(name)
@@ -369,8 +378,26 @@ def exit_code(res):
     return EXIT_NOT_JUDGED if res.get("not_judged") else EXIT_OK
 
 
+def headline(res):
+    """The verdict with what it rests on: FAIL with its reasons; PASS with any limit left
+    unjudged, so a reader of the first line alone sees why the exit code is 2."""
+    if res["fail_reasons"]:
+        return "%s (%s)" % (res["verdict"], "; ".join(res["fail_reasons"]))
+    if res["verdict"] == "PASS" and res.get("not_judged"):
+        return "PASS (%s not judged)" % ", ".join(res["not_judged"])
+    return res["verdict"]
+
+
+def finite_float(text):
+    """argparse type for a limit: a number, never nan or inf (a NaN limit judged every run a pass)."""
+    v = float(text)
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError("must be a finite number, not %s" % text)
+    return v
+
+
 def summary_text(res, title="tracking accuracy"):
-    L = ["%s: %s%s" % (title, res["verdict"], (" (" + "; ".join(res["fail_reasons"]) + ")") if res["fail_reasons"] else "")]
+    L = ["%s: %s" % (title, headline(res))]
     L.append("  samples: %d rig, %d tracker, %d matched" % (res["truth_samples"], res["reported_samples"], res["matched_samples"]))
     if res["not_judged"]:
         L.append("  limit%s not judged (no number to judge): %s" % ("s" if len(res["not_judged"]) > 1 else "",
@@ -471,9 +498,9 @@ def main(argv=None):
     ap.add_argument("reported", help="tracker NDJSON (e.g. displayxr-cli tracking calibrate --watch --json)")
     ap.add_argument("--lag-ms", type=float, help="use this lag instead of estimating it")
     ap.add_argument("--max-lag-search-ms", type=float, default=300.0)
-    ap.add_argument("--max-p95-mm", type=float, help="FAIL above this p95 error (at the tracker's own time stamps)")
-    ap.add_argument("--max-lag-ms", type=float, help="FAIL when the tracker trails by more")
-    ap.add_argument("--min-coverage", type=float, help="FAIL below this share of rig-tracking time (0..1)")
+    ap.add_argument("--max-p95-mm", type=finite_float, help="FAIL above this p95 error (at the tracker's own time stamps)")
+    ap.add_argument("--max-lag-ms", type=finite_float, help="FAIL when the tracker trails by more")
+    ap.add_argument("--min-coverage", type=finite_float, help="FAIL below this share of rig-tracking time (0..1)")
     ap.add_argument("--fresh-ms", type=float, default=150.0,
                     help="a tracker sample older than this counts as not tracking (coverage)")
     ap.add_argument("--min-motion-mm", type=float, default=20.0, help="below this rig motion, lag is not measured")
