@@ -33,6 +33,7 @@
 
 #include "comp_late_weave_lookahead.h"
 #include "util/u_app_partition.h" // #1339: u_app_partition_divisor()
+#include "comp_fill_coverage.h"   // DXR_HUB_FILL: refresh coverage for the #1339 hold
 
 struct weave_latency_log
 {
@@ -1175,6 +1176,42 @@ struct late_weave_governor
 	note_repaint(uint64_t now_qpc)
 	{
 		last_repaint_qpc = now_qpc;
+		if (fill_mode) {
+			fill_cov_note(now_qpc, true);
+		}
+	}
+
+	/*!
+	 * DXR_HUB_FILL: the hub's present-paced fill is engaged on this chain (set
+	 * once by the hub at session start; false everywhere else, which keeps
+	 * every other user of this governor exactly as it was). While app weaves
+	 * plus fill weaves cover >= 90 % of the refreshes (comp_fill_coverage.h),
+	 * the #1339 hold below applies even in a second with no fill in it: a slow
+	 * app whose missed refreshes are being filled is not queue saturation.
+	 * Counted at the weave MARK of each kind, which is one-to-one with its
+	 * present on this chain (a dropped present is rare and bounded).
+	 */
+	bool fill_mode = false;
+	bool fill_hold_logged = false;
+	struct comp_fill_coverage fill_cov = {};
+	uint64_t fill_qpc_freq = 0;
+
+	uint64_t
+	fill_qpc_to_ns(uint64_t qpc)
+	{
+		if (fill_qpc_freq == 0) {
+			LARGE_INTEGER f;
+			QueryPerformanceFrequency(&f);
+			fill_qpc_freq = (uint64_t)f.QuadPart;
+		}
+		return fill_qpc_freq != 0 ? (uint64_t)((double)qpc * 1e9 / (double)fill_qpc_freq) : 0;
+	}
+
+	void
+	fill_cov_note(uint64_t now_qpc, bool is_fill)
+	{
+		comp_fill_coverage_note(&fill_cov, fill_qpc_to_ns(now_qpc), is_fill,
+		                        period_ns > 0.0 ? (uint64_t)period_ns : 0);
 	}
 	int effective = 1;
 	bool paced_logged = false; // #1339 one-shot
@@ -1527,6 +1564,9 @@ struct late_weave_governor
 			interval_ema_ns =
 			    (interval_ema_ns == 0.0) ? dt_ns : interval_ema_ns * 0.9 + dt_ns * 0.1;
 		}
+		if (fill_mode) {
+			fill_cov_note(now, false); // DXR_HUB_FILL: this app weave counts toward coverage
+		}
 
 		/*
 		 * #1339: a PACED app is not a saturated one. Under DXR_APP_FRAME_DIVISOR=D
@@ -1587,8 +1627,27 @@ struct late_weave_governor
 			const char *e = getenv("DXR_LATE_WEAVE_REPAINT_HOLD");
 			repaint_hold = (e != nullptr && e[0] == '0') ? 0 : 1;
 		}
-		const bool repainting = repaint_hold == 1 && last_repaint_qpc != 0 && now > last_repaint_qpc &&
-		                        (double)(now - last_repaint_qpc) < 1.0 * (double)freq_hz;
+		bool repainting = repaint_hold == 1 && last_repaint_qpc != 0 && now > last_repaint_qpc &&
+		                  (double)(now - last_repaint_qpc) < 1.0 * (double)freq_hz;
+		// DXR_HUB_FILL: the refreshes are covered by app + fill presents, so the
+		// app's long interval is the app's own pace, not a queue that cannot
+		// keep up. Same hold, same walk back to base (one level per mark, no
+		// probe dwell).
+		if (!repainting && fill_mode && repaint_hold == 1 &&
+		    comp_fill_coverage_healthy(&fill_cov, fill_qpc_to_ns(now))) {
+			repainting = true;
+			if (!fill_hold_logged) {
+				fill_hold_logged = true;
+				U_LOG_W(
+				    "Late-weave: hub fill covers %u of %u refreshes (app %u + fill %u) -- governor "
+				    "holds "
+				    "max latency %d; a slow app whose missed refreshes are filled is not queue "
+				    "saturation "
+				    "(DXR_HUB_FILL; logged once)",
+				    fill_cov.last_app + fill_cov.last_fill, fill_cov.last_refreshes, fill_cov.last_app,
+				    fill_cov.last_fill, base);
+			}
+		}
 		if (repainting) {
 			if (!repaint_hold_logged) {
 				repaint_hold_logged = true;

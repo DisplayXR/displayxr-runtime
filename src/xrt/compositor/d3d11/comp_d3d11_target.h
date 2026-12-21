@@ -253,6 +253,16 @@ void
 comp_d3d11_target_set_app_paced(struct comp_d3d11_target *target, bool paced);
 
 /*!
+ * DXR_HUB_FILL: the D3D11 hub's present-paced fill is engaged on this chain.
+ * Turns on the late-weave governor's refresh-coverage hold
+ * (comp_fill_coverage.h): while app + fill presents cover the refreshes, a slow
+ * app's long frame interval does not raise the frame-latency depth. Set once by
+ * the hub; never set on any other route.
+ */
+void
+comp_d3d11_target_set_fill_mode(struct comp_d3d11_target *target, bool on);
+
+/*!
  * The display refresh period this target is pacing against, or 0 if it has not
  * been established yet (the DP contract's "unknown").
  */

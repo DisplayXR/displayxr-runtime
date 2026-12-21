@@ -456,6 +456,25 @@ struct comp_vk_native_compositor
 	 */
 	struct comp_hub_d3d11 *split;
 
+#ifdef XRT_OS_WINDOWS
+	/*!
+	 * DXR_HUB_FILL — the present-paced fill on the hub, run by the repaint
+	 * thread WITHOUT c->mutex (see vk_hub_fill_tick).
+	 *
+	 * @ref life guards the lifetime of @ref split against that fill: the fill
+	 * holds it (try-lock) while it uses the hub; vk_split_retire_locked takes it
+	 * around comp_hub_d3d11_retire. Lock order: c->mutex -> dp_swap_mutex ->
+	 * life -> the hub's own mutex. The fill never takes c->mutex or
+	 * dp_swap_mutex while it holds @ref life.
+	 */
+	struct
+	{
+		volatile LONG on; //!< set once at create, after the hub is wired
+		struct os_mutex life;
+		bool fire_logged;
+	} hub_fill;
+#endif
+
 	//! Packed LUID of the VkPhysicalDevice — the split's gate and the
 	//! `weave placement:` line both need it, resolved once.
 	uint64_t render_packed_luid;
@@ -11688,6 +11707,138 @@ dxr_vblank_grid_pacing_enabled(void)
 	return on == 1;
 }
 
+#ifdef XRT_OS_WINDOWS
+/*!
+ * DXR_HUB_FILL (default on; "0" = the compositor-locked repaint exactly as
+ * before). Read once.
+ */
+static bool
+dxr_hub_fill_enabled(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("DXR_HUB_FILL");
+		on = (e != NULL && e[0] == '0') ? 0 : 1;
+	}
+	return on == 1;
+}
+
+/*!
+ * DXR_HUB_FILL: engage the fill once the hub is wired (create). One WARN
+ * stating the mode. The repaint thread may already be running; it reads
+ * hub_fill.on per tick and takes the ordinary path until this lands.
+ */
+static void
+vk_hub_fill_engage(struct comp_vk_native_compositor *c)
+{
+	const bool want = dxr_hub_fill_enabled();
+	const bool on = want && comp_hub_d3d11_set_fill_mode(c->split, true);
+	InterlockedExchange(&c->hub_fill.on, on ? 1 : 0);
+	if (on) {
+		U_LOG_W(
+		    "VK hub fill: ON (DXR_HUB_FILL) — between app frames the repaint thread re-weaves the last "
+		    "atlas with fresh eyes on the hub, at most once per refresh (half a period after the last "
+		    "present, 0.9 of a period after the last weave), WITHOUT the compositor lock; plain "
+		    "projection frames on xbridge ingress only, not under the #1257 partition. "
+		    "DXR_HUB_FILL=0 restores the compositor-locked repaint.");
+	} else {
+		U_LOG_W("VK hub fill: OFF (%s) — the compositor-locked repaint, as before",
+		        want ? "the hub refused it: client-presents or no scanout target" : "DXR_HUB_FILL=0");
+	}
+}
+
+/*!
+ * DXR_HUB_FILL: one repaint-loop tick on the hub route. Returns false when this
+ * is not a fill tick (fill off, the #1257 partition engaged, the force probe,
+ * or a frame the hub will not fill — planes / masks / zones / DIRECT ingress):
+ * the caller then takes the ordinary, compositor-locked path, unchanged.
+ *
+ * Why no c->mutex and no app_frame_in_progress bail here: the replay re-weaves
+ * the egress slot the last app frame already transported, on the hub's own
+ * device. It reads no layer_accum, records no Vulkan work and touches no
+ * VkSwapchain — the three things that bail protects. What it does touch (the
+ * hub's immediate context, its frame state, its target's frame-latency token
+ * accounting) is serialised by the hub's own mutex, which the app thread holds
+ * across its hub block (comp_hub_d3d11_app_lock) and this only ever TRY-locks.
+ * c->split's lifetime is held by hub_fill.life (also try-locked).
+ *
+ * What it reads of the tier: hub_fill.on, repaint.force, repaint.partition,
+ * repaint.armed and the opt-in #1394 submit-window stamps — all read unlocked,
+ * as the ordinary path's own pre-checks already read them; armed is re-checked
+ * by the hub (fill_app_wove) under its lock. The canvas is the hub's copy of
+ * the last app frame's. Repaint-thread-only: the trace and repaint.count.
+ *
+ * Never blocks except in the hub's pacer (scanout wait + #884 late sleep), and
+ * that runs with no lock held. The present is capped by the hub's
+ * frame-latency token admission (#1339): no token without waiting, no fill.
+ */
+static bool
+vk_hub_fill_tick(struct comp_vk_native_compositor *c, uint64_t period_ns, double hz)
+{
+	if (c->hub_fill.on == 0 || c->repaint.force == 1 || c->repaint.partition.next_release_ns != 0) {
+		return false;
+	}
+	if (os_mutex_trylock(&c->hub_fill.life) != 0) {
+		u_repaint_trace_bail_race(&c->repaint.trace); // a retire is in progress
+		return true;
+	}
+	struct comp_hub_d3d11 *hub = c->split;
+	if (hub == NULL || !comp_hub_d3d11_fill_eligible(hub)) {
+		os_mutex_unlock(&c->hub_fill.life);
+		return false;
+	}
+	if (!c->repaint.armed || vk_app_submit_window_open(c)) {
+		os_mutex_unlock(&c->hub_fill.life);
+		u_repaint_trace_bail_armed(&c->repaint.trace);
+		return true;
+	}
+	if (!comp_hub_d3d11_fill_gate_open(hub, os_monotonic_get_ns(), period_ns)) {
+		os_mutex_unlock(&c->hub_fill.life);
+		u_repaint_trace_bail_gate(&c->repaint.trace);
+		return true;
+	}
+	void *hold = NULL;
+	const bool got_hold = comp_hub_d3d11_fill_pace_hold(hub, &hold);
+	os_mutex_unlock(&c->hub_fill.life);
+	if (!got_hold) {
+		u_repaint_trace_bail_race(&c->repaint.trace); // the app is in the hub
+		return true;
+	}
+	// #2342 P2c / #884: the hub's pacer, unlocked (the hold is AddRef'd).
+	const uint64_t pace_t0 = os_monotonic_get_ns();
+	comp_hub_d3d11_repaint_pace_wait(hold);
+	u_repaint_trace_pace(&c->repaint.trace, pace_t0, os_monotonic_get_ns());
+
+	const uint64_t fire_t0 = os_monotonic_get_ns();
+	if (os_mutex_trylock(&c->hub_fill.life) != 0) {
+		u_repaint_trace_bail_race(&c->repaint.trace);
+		return true;
+	}
+	hub = c->split;
+	const enum comp_hub_d3d11_fill_result r =
+	    hub != NULL ? comp_hub_d3d11_fill(hub, period_ns) : COMP_HUB_D3D11_FILL_GATED;
+	os_mutex_unlock(&c->hub_fill.life);
+	switch (r) {
+	case COMP_HUB_D3D11_FILL_FIRED:
+		c->repaint.count++;
+		u_repaint_trace_fire(&c->repaint.trace, fire_t0, os_monotonic_get_ns());
+		if (!c->hub_fill.fire_logged) {
+			c->hub_fill.fire_logged = true;
+			U_LOG_W(
+			    "VK hub fill: first fill presented (panel %.1f Hz) — re-weaving the published egress "
+			    "slot on the scanout adapter without the compositor lock",
+			    hz);
+		}
+		break;
+	case COMP_HUB_D3D11_FILL_BUSY: u_repaint_trace_bail_race(&c->repaint.trace); break;
+	case COMP_HUB_D3D11_FILL_GATED:
+	case COMP_HUB_D3D11_FILL_INELIGIBLE:
+	default: u_repaint_trace_bail_gate(&c->repaint.trace); break;
+	}
+	return true;
+}
+#endif // XRT_OS_WINDOWS
+
 static void *
 vk_repaint_thread(void *ptr)
 {
@@ -12049,6 +12200,14 @@ vk_repaint_thread(void *ptr)
 			        (unsigned long long)(os_monotonic_get_ns() - c->repaint.last_app_frame_ns));
 		}
 
+#ifdef XRT_OS_WINDOWS
+		// DXR_HUB_FILL: on the hub route a fill is hub-only work; it runs here,
+		// without c->mutex and without the app_frame_in_progress bail below.
+		// false = not a fill tick; take the ordinary path.
+		if (vk_hub_fill_tick(c, period_ns, hz)) {
+			continue;
+		}
+#endif
 #ifdef VK_MIDFRAME_FILL
 		// #1905: under the mid-frame schedule the app being inside xrEndFrame
 		// is not a reason to skip — layer_accum is only written under the
@@ -14300,6 +14459,17 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 	 * output half is D3D on the other adapter.
 	 */
 	if (c->split != NULL) {
+		/*
+		 * DXR_HUB_FILL: from here to the end of this block a fill yields
+		 * (app_enter), and from the plane pass on the app holds the hub's own
+		 * mutex across every hub call of the frame (app_lock), so a fill can
+		 * never land between two of them. The compose and its CPU wait for the
+		 * app's GPU work are above this line, outside both.
+		 */
+		const bool hub_fill_frame = c->hub_fill.on != 0;
+		if (hub_fill_frame) {
+			comp_hub_d3d11_app_enter(c->split);
+		}
 		c->repaint.view_w = c->eff_layout.tile_w;
 		c->repaint.view_h = c->eff_layout.tile_h;
 		c->repaint.cols = c->eff_layout.cols;
@@ -14329,6 +14499,9 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 		 * backdrop extent that comp_hub_d3d11_submit_atlas then stamps onto the
 		 * slot's recipe.
 		 */
+		if (hub_fill_frame) {
+			comp_hub_d3d11_app_lock(c->split);
+		}
 		vk_split_stage_planes(c, tgt_width, tgt_height);
 
 		/*
@@ -14500,6 +14673,9 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 			u_repaint_gate_on_app_frame(&c->repaint.gate, c->repaint.last_app_frame_ns);
 		}
 		comp_hub_d3d11_render_diag(c->split);
+		if (hub_fill_frame) {
+			comp_hub_d3d11_app_unlock(c->split);
+		}
 
 		if (c->owns_window && c->own_window != NULL) {
 			comp_d3d11_window_signal_paint_done(c->own_window);
@@ -15274,6 +15450,7 @@ vk_compositor_destroy(struct xrt_compositor *xc)
 #ifdef XRT_OS_WINDOWS
 	os_mutex_destroy(&c->dp_swap_mutex);
 	os_mutex_destroy(&c->tt.mutex);
+	os_mutex_destroy(&c->hub_fill.life);
 #endif
 	u_eye_history_destroy(&c->eye_hist); // N6 Part 1 (#2144)
 
@@ -15887,8 +16064,13 @@ vk_split_retire_locked(struct comp_vk_native_compositor *c, const char *why, con
 		comp_vk_native_renderer_finish_deferred(c->renderer);
 	}
 	// #2671: the visibility callback reaches c->split under dp_swap_mutex.
+	// DXR_HUB_FILL: and the fill reaches it under hub_fill.life (no c->mutex),
+	// so a running fill finishes before the hub is freed.
 	os_mutex_lock(&c->dp_swap_mutex);
+	os_mutex_lock(&c->hub_fill.life);
+	InterlockedExchange(&c->hub_fill.on, 0);
 	comp_hub_d3d11_retire(&c->split, why, short_reason);
+	os_mutex_unlock(&c->hub_fill.life);
 	os_mutex_unlock(&c->dp_swap_mutex);
 	c->split_off_reason = short_reason;
 	// #2317 P2a: the hub (and the consumer fence it owned) is gone; nothing
@@ -16056,6 +16238,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 #ifdef XRT_OS_WINDOWS
 	os_mutex_init(&c->dp_swap_mutex); // ADR-047 Amendment 2
 	os_mutex_init(&c->tt.mutex);      // ADR-060 texture target slots (#2721)
+	os_mutex_init(&c->hub_fill.life); // DXR_HUB_FILL: c->split lifetime vs the fill
 #endif
 	u_eye_history_init(&c->eye_hist); // N6 Part 1 (#2144)
 	os_thread_helper_init(&c->repaint_thread);
@@ -17161,6 +17344,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 				    c->split, (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
 			}
 			comp_hub_d3d11_log_placement(c->split, "vk");
+			vk_hub_fill_engage(c);
 		}
 		if (!ok) {
 			vk_split_retire_locked(c,

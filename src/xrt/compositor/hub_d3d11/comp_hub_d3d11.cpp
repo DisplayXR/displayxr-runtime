@@ -36,6 +36,7 @@
 #include "os/os_time.h"
 #include "util/u_time.h"
 #include "util/u_window_visibility.h"
+#include "util/u_repaint_gate.h" // DXR_HUB_FILL: u_repaint_present_paced_open
 
 #include <string.h>
 
@@ -641,7 +642,78 @@ struct comp_hub_d3d11
 	uint64_t tgt_drift_log_ns;
 	uint64_t tgt_drift_frames;
 	//! @}
+
+	/*!
+	 * @name The hub's own lock, and the present-paced fill (DXR_HUB_FILL).
+	 *
+	 * @ref api_mutex serialises every entry point that uses the output device's
+	 * immediate context or the hub's mutable frame state (see HUB_API_LOCK and
+	 * the list in comp_hub_d3d11.h). Recursive, because entry points call one
+	 * another (comp_hub_d3d11_repaint -> comp_hub_d3d11_weave_and_present).
+	 * Lock order: the caller's compositor mutex, then this, then @ref seg_mutex,
+	 * then @ref dp_mutex. Nothing that holds it takes a compositor-tier lock.
+	 *
+	 * Before DXR_HUB_FILL every caller already serialised the hub under its own
+	 * compositor mutex, so this lock is uncontended there. The fill repaint
+	 * (comp_hub_d3d11_fill) is the one caller that does not hold the compositor
+	 * mutex: it TRY-locks this, so it never waits for the app.
+	 *
+	 * The fill stamps are written under the lock and read unlocked for the
+	 * pre-check (Interlocked, x64), then re-read under it before a fill fires.
+	 * @{
+	 */
+	struct os_mutex api_mutex;
+	bool fill_on;                        //!< comp_hub_d3d11_set_fill_mode
+	volatile LONG fill_eligible;         //!< the last app frame was a plain projection frame on xbridge
+	volatile LONG fill_app_wove;         //!< the last app weave_and_present wove (the replay is armed)
+	volatile LONG fill_app_incoming;     //!< the app thread is in its hub block (comp_hub_d3d11_app_enter)
+	volatile LONG64 fill_weave_start_ns; //!< START of the last successful weave, app or fill
+	volatile LONG64 fill_present_end_ns; //!< END of the last successful weave + present, app or fill
+	struct xrt_rect fill_canvas;         //!< the last app frame's canvas; under api_mutex
+	uint64_t fill_fires, fill_gated;     //!< under api_mutex, for the session-end line
+	                                     //! @}
 };
+
+
+/*!
+ * DXR_HUB_FILL: scoped @ref comp_hub_d3d11::api_mutex. A NULL hub, or one whose
+ * mutexes are not up yet (stage A's failure paths), locks nothing.
+ */
+namespace {
+struct hub_api_guard
+{
+	struct comp_hub_d3d11 *s;
+	explicit hub_api_guard(struct comp_hub_d3d11 *hub) : s(hub != nullptr && hub->mutexes_init ? hub : nullptr)
+	{
+		if (s != nullptr) {
+			os_mutex_lock(&s->api_mutex);
+		}
+	}
+	~hub_api_guard()
+	{
+		if (s != nullptr) {
+			os_mutex_unlock(&s->api_mutex);
+		}
+	}
+	hub_api_guard(const hub_api_guard &) = delete;
+	hub_api_guard &
+	operator=(const hub_api_guard &) = delete;
+};
+} // namespace
+
+#define HUB_API_LOCK(hub) hub_api_guard hub_api_guard_scope_(hub)
+
+static inline uint64_t
+hub_load64(volatile LONG64 *p)
+{
+	return (uint64_t)InterlockedCompareExchange64(p, 0, 0);
+}
+
+static inline void
+hub_store64(volatile LONG64 *p, uint64_t v)
+{
+	InterlockedExchange64(p, (LONG64)v);
+}
 
 
 /*
@@ -1405,6 +1477,7 @@ split_destroy_mutexes(struct comp_hub_d3d11 *s)
 	if (s->mutexes_init) {
 		os_mutex_destroy(&s->seg_mutex);
 		os_mutex_destroy(&s->dp_mutex);
+		os_mutex_recursive_destroy(&s->api_mutex);
 		s->mutexes_init = false;
 	}
 }
@@ -1699,6 +1772,7 @@ comp_hub_d3d11_set_screens(struct comp_hub_d3d11 *s,
                            const struct xrt_system_compositor_info *info,
                            uint64_t pinned_display_id)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || list == nullptr || info == nullptr) {
 		return;
 	}
@@ -1750,6 +1824,7 @@ comp_hub_d3d11_set_screens(struct comp_hub_d3d11 *s,
 extern "C" void
 comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *s, const struct comp_segments_content *content)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -1763,6 +1838,7 @@ comp_hub_d3d11_stage_segment_content(struct comp_hub_d3d11 *s, const struct comp
 extern "C" void
 comp_hub_d3d11_stage_share_zones(struct comp_hub_d3d11 *s, const struct xrt_normalized_rect *zones, uint32_t count)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -1808,6 +1884,7 @@ comp_hub_d3d11_get_segment_metrics(struct comp_hub_d3d11 *s, struct xrt_segment_
 extern "C" void
 comp_hub_d3d11_set_view_size_policy(struct comp_hub_d3d11 *s, bool on, uint32_t max_views)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -1818,6 +1895,7 @@ comp_hub_d3d11_set_view_size_policy(struct comp_hub_d3d11 *s, bool on, uint32_t 
 extern "C" bool
 comp_hub_d3d11_get_effective_table(struct comp_hub_d3d11 *s, struct xrt_effective_mode_table *out)
 {
+	HUB_API_LOCK(s);
 	if (out == nullptr) {
 		return false;
 	}
@@ -1960,6 +2038,7 @@ split_stage_a_client(const struct comp_hub_d3d11_info *info,
 	}
 	os_mutex_init(&s->seg_mutex);
 	os_mutex_init(&s->dp_mutex);
+	os_mutex_recursive_init(&s->api_mutex);
 	s->mutexes_init = true;
 	s->xdev = info->xdev;
 	s->hwnd = NULL; // nothing is ever bound to a window
@@ -2139,6 +2218,7 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	// Multi-screen M6 (segments + the window-handle hand-off).
 	os_mutex_init(&s->seg_mutex);
 	os_mutex_init(&s->dp_mutex);
+	os_mutex_recursive_init(&s->api_mutex);
 	s->mutexes_init = true;
 	s->xdev = info->xdev;
 	s->hwnd = (HWND)info->hwnd;
@@ -2391,6 +2471,7 @@ split_wire_xbridge(struct comp_hub_d3d11 *s, uint32_t dxgi_format, uint32_t widt
 extern "C" bool
 comp_hub_d3d11_wire_bridge(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_handoff *handoff)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || handoff == nullptr || handoff->d3d11_device == nullptr) {
 		U_LOG_W("VK output-device split: no deposit to bridge from (#1178)");
 		return false;
@@ -2504,6 +2585,10 @@ comp_hub_d3d11_destroy(struct comp_hub_d3d11 **split_ptr)
 	    (unsigned long long)s->seq, (unsigned long long)s->no_slot, (unsigned long long)s->stale_refusals,
 	    (unsigned long long)s->inflight_weaves, (unsigned long long)s->out_crop, (unsigned long long)s->composites,
 	    (unsigned long long)s->composite_bails);
+	if (s->fill_on) {
+		U_LOG_W("D3D11 hub fill (DXR_HUB_FILL): %llu fills presented, %llu gated under the hub lock",
+		        (unsigned long long)s->fill_fires, (unsigned long long)s->fill_gated);
+	}
 	xbridge_share_tap_end(&s->share_tap);
 	os_mutex_lock(&s->dp_mutex);
 	if (s->keep_tracking) {
@@ -2584,6 +2669,7 @@ split_plane_fmt(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_set_plane_format(struct comp_hub_d3d11 *s, uint32_t dxgi_format)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -2848,6 +2934,7 @@ comp_hub_d3d11_stage_backdrop(struct comp_hub_d3d11 *s,
                               uint32_t bd_w,
                               uint32_t bd_h)
 {
+	HUB_API_LOCK(s);
 	// #2317 P2a: real backdrop content on a RING producer that did not declare
 	// the plane contract needs the xbridge ingress (P2c: one that did keeps it).
 	if (s != nullptr && nt_handle != nullptr && content_seq != 0 && bd_w != 0 && bd_h != 0) {
@@ -2901,6 +2988,7 @@ comp_hub_d3d11_stage_backdrop(struct comp_hub_d3d11 *s,
 extern "C" void
 comp_hub_d3d11_invalidate_plane(struct comp_hub_d3d11 *s, uint32_t plane)
 {
+	HUB_API_LOCK(s);
 	// DIRECT has no slots holding older copies of a plane: the one surface IS
 	// the producer's, so there is nothing to invalidate.
 	if (s == nullptr || s->xbridge == nullptr) {
@@ -3044,6 +3132,7 @@ comp_hub_d3d11_raster_mask(struct comp_hub_d3d11 *s,
                            uint32_t region_w,
                            uint32_t region_h)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || s->out_dev == nullptr || region_w == 0 || region_h == 0) {
 		return false;
 	}
@@ -3103,6 +3192,7 @@ split_ensure_outcomp(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_stage_no_composite(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || !split_has_plane_transport(s)) {
 		return;
 	}
@@ -3131,6 +3221,7 @@ comp_hub_d3d11_stage_local2d(struct comp_hub_d3d11 *s,
                              bool opaque_present,
                              bool mask_is_plane)
 {
+	HUB_API_LOCK(s);
 	// #2317 P2a: a real Local2D composite on a RING producer that did not
 	// declare the plane contract needs the xbridge ingress (P2c).
 	if (s != nullptr && nt_handle != nullptr && content_seq != 0 && region_w != 0 && region_h != 0) {
@@ -3194,6 +3285,7 @@ comp_hub_d3d11_stage_local2d(struct comp_hub_d3d11 *s,
 extern "C" bool
 comp_hub_d3d11_bind_mask_plane(struct comp_hub_d3d11 *s, void *nt_handle, uint64_t generation, uint32_t w, uint32_t h)
 {
+	HUB_API_LOCK(s);
 	// #2317 P2a: an authored mask plane on a RING producer that did not
 	// declare the plane contract needs the xbridge ingress (P2c).
 	if (s != nullptr && nt_handle != nullptr && w != 0 && h != 0) {
@@ -3223,6 +3315,7 @@ comp_hub_d3d11_bind_mask_plane(struct comp_hub_d3d11 *s, void *nt_handle, uint64
 extern "C" void
 comp_hub_d3d11_stage_mask_plane(struct comp_hub_d3d11 *s, uint64_t content_seq, uint32_t w, uint32_t h)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || !split_has_plane_transport(s)) {
 		return;
 	}
@@ -3237,6 +3330,7 @@ comp_hub_d3d11_stage_mask_plane(struct comp_hub_d3d11 *s, uint64_t content_seq, 
 extern "C" bool
 comp_hub_d3d11_zone_dp_supported(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || s->dp == nullptr) {
 		return false;
 	}
@@ -3377,6 +3471,7 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 extern "C" bool
 comp_hub_d3d11_get_zone_grid(struct comp_hub_d3d11 *s, uint32_t *out_grid_w, uint32_t *out_grid_h)
 {
+	HUB_API_LOCK(s);
 	if (!comp_hub_d3d11_zone_dp_supported(s)) {
 		return false;
 	}
@@ -3392,6 +3487,7 @@ comp_hub_d3d11_get_zone_grid(struct comp_hub_d3d11 *s, uint32_t *out_grid_w, uin
 extern "C" void
 comp_hub_d3d11_publish_zone_wish(struct comp_hub_d3d11 *s, uint64_t seq)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -3414,6 +3510,7 @@ comp_hub_d3d11_publish_zone_wish(struct comp_hub_d3d11 *s, uint64_t seq)
 extern "C" void
 comp_hub_d3d11_clear_zone_wish(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -3446,6 +3543,7 @@ comp_hub_d3d11_clear_zone_wish(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_set_hud(struct comp_hub_d3d11 *s, const void *pixels, uint32_t w, uint32_t h, bool dirty)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || s->out_dev == nullptr) {
 		return;
 	}
@@ -3697,6 +3795,7 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
                             uint32_t view_w,
                             uint32_t view_h)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || (s->xbridge == nullptr && !s->direct.active) || handoff == nullptr ||
 	    handoff->texture == nullptr) {
 		return;
@@ -4330,6 +4429,7 @@ split_crop_for_dp(struct comp_hub_d3d11 *s, ID3D11ShaderResourceView *src_srv, u
 extern "C" bool
 comp_hub_d3d11_resize_target(struct comp_hub_d3d11 *s, uint32_t width, uint32_t height)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || s->target == nullptr || width == 0 || height == 0) {
 		return false;
 	}
@@ -5474,8 +5574,9 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s,
 	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
 }
 
-extern "C" bool
-comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
+//! The body of @ref comp_hub_d3d11_weave_and_present; caller holds api_mutex.
+static bool
+split_weave_and_present_locked(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
 	if (s != nullptr && s->client_presents) {
 		// #2370: the canvas is the caller's target (comp_hub_d3d11_set_client_target).
@@ -5824,6 +5925,157 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	return comp_d3d11_target_present(s->target, 1) == XRT_SUCCESS;
 }
 
+/*!
+ * DXR_HUB_FILL: may a FILL replay the last app frame? Only a plain projection
+ * frame on the xbridge ingress. Everything a plane / mask / zones frame stages
+ * for its NEXT submit (backdrop, Local2D, the out-device mask raster, the zone
+ * wish) is staged by separate entry points between the app's compose and its
+ * submit, so a fill landing between those calls would composite the previous
+ * slot with the next frame's planes. Those sessions keep the compositor-locked
+ * repaint. DIRECT ingress keeps it too: not measured, and its slot-release
+ * bookkeeping runs on the app thread. Caller holds api_mutex.
+ */
+static bool
+split_fill_eligible_locked(const struct comp_hub_d3d11 *s)
+{
+	return !s->client_presents && !s->direct.active && s->xbridge != nullptr && s->target != nullptr &&
+	       !s->bd_plane_live && !s->l2d_plane_live && !s->mask_plane_live && s->repaint_mask_srv == nullptr;
+}
+
+extern "C" bool
+comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
+{
+	HUB_API_LOCK(s);
+	const uint64_t start_ns = os_monotonic_get_ns();
+	const bool wove = split_weave_and_present_locked(s, is_repaint, canvas);
+	if (s == nullptr || !s->fill_on) {
+		return wove;
+	}
+	// DXR_HUB_FILL bookkeeping: what the present-paced rule spaces off (both
+	// kinds), and what a fill may replay (the app's own frames only).
+	if (wove) {
+		hub_store64(&s->fill_weave_start_ns, start_ns);
+		hub_store64(&s->fill_present_end_ns, os_monotonic_get_ns());
+	}
+	if (!is_repaint) {
+		InterlockedExchange(&s->fill_app_wove, wove ? 1 : 0);
+		InterlockedExchange(&s->fill_eligible, split_fill_eligible_locked(s) ? 1 : 0);
+		if (canvas != nullptr) {
+			s->fill_canvas = *canvas;
+		}
+	}
+	return wove;
+}
+
+extern "C" bool
+comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *s, bool on)
+{
+	HUB_API_LOCK(s);
+	if (s == nullptr || s->client_presents || s->target == nullptr) {
+		return false;
+	}
+	s->fill_on = on;
+	comp_d3d11_target_set_fill_mode(s->target, on);
+	return on;
+}
+
+extern "C" void
+comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *s)
+{
+	if (s != nullptr && s->fill_on) {
+		InterlockedExchange(&s->fill_app_incoming, 1);
+	}
+}
+
+extern "C" void
+comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *s)
+{
+	if (s != nullptr && s->mutexes_init) {
+		os_mutex_lock(&s->api_mutex);
+	}
+}
+
+extern "C" void
+comp_hub_d3d11_app_unlock(struct comp_hub_d3d11 *s)
+{
+	if (s != nullptr && s->mutexes_init) {
+		InterlockedExchange(&s->fill_app_incoming, 0);
+		os_mutex_unlock(&s->api_mutex);
+	}
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr && s->fill_on && InterlockedCompareExchange(&s->fill_eligible, 0, 0) != 0;
+}
+
+//! The present-paced rule over the hub's stamps (unlocked pre-check, or under api_mutex).
+static bool
+split_fill_gate_open(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
+{
+	if (InterlockedCompareExchange(&s->fill_app_incoming, 0, 0) != 0 ||
+	    InterlockedCompareExchange(&s->fill_app_wove, 0, 0) == 0) {
+		return false;
+	}
+	return u_repaint_present_paced_open(now_ns, period_ns, hub_load64(&s->fill_present_end_ns),
+	                                    hub_load64(&s->fill_weave_start_ns));
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *s, uint64_t now_ns, uint64_t period_ns)
+{
+	return s != nullptr && s->fill_on && split_fill_gate_open(s, now_ns, period_ns);
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *s, void **out_hold)
+{
+	*out_hold = nullptr;
+	if (s == nullptr || !s->mutexes_init || os_mutex_trylock(&s->api_mutex) != 0) {
+		return false;
+	}
+	*out_hold = (s->target != nullptr) ? comp_d3d11_target_repaint_pace_hold(s->target) : nullptr;
+	os_mutex_unlock(&s->api_mutex);
+	return true;
+}
+
+extern "C" enum comp_hub_d3d11_fill_result
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *s, uint64_t period_ns)
+{
+	if (s == nullptr || !s->fill_on || !s->mutexes_init) {
+		return COMP_HUB_D3D11_FILL_INELIGIBLE;
+	}
+	// Never wait for the app: it holds this for the whole of its hub block.
+	if (os_mutex_trylock(&s->api_mutex) != 0) {
+		return COMP_HUB_D3D11_FILL_BUSY;
+	}
+	enum comp_hub_d3d11_fill_result out = COMP_HUB_D3D11_FILL_GATED;
+	// The stored verdict is the last app frame's; the live one also catches a
+	// plane the app staged for its NEXT frame since (comp_hub_d3d11_bind_mask_plane
+	// runs before the app's hub block).
+	if (InterlockedCompareExchange(&s->fill_eligible, 0, 0) == 0 || !split_fill_eligible_locked(s)) {
+		out = COMP_HUB_D3D11_FILL_INELIGIBLE;
+	} else if (split_fill_gate_open(s, os_monotonic_get_ns(), period_ns)) {
+		// The frame-latency token admission inside is the hard cap: a fill
+		// that cannot take a token without waiting is refused (#1339).
+		const struct xrt_rect canvas = s->fill_canvas;
+		const enum comp_hub_d3d11_repaint_result rr = comp_hub_d3d11_repaint(s, false, &canvas);
+		if (rr == COMP_HUB_D3D11_REPAINT_FIRED || rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
+			// NOT_WOVEN (#918 F7 slot not ready) counts as a fire, as the
+			// compositor-locked repaint has always counted it.
+			out = COMP_HUB_D3D11_FILL_FIRED;
+			s->fill_fires++;
+		} else {
+			s->fill_gated++;
+		}
+	} else {
+		s->fill_gated++;
+	}
+	os_mutex_unlock(&s->api_mutex);
+	return out;
+}
+
 extern "C" bool
 comp_hub_d3d11_is_device_lost(struct comp_hub_d3d11 *s)
 {
@@ -5839,6 +6091,7 @@ comp_hub_d3d11_is_client_presents(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_set_client_target(struct comp_hub_d3d11 *s, bool valid, int32_t x, int32_t y, uint32_t w, uint32_t h)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || !s->client_presents) {
 		return;
 	}
@@ -5874,6 +6127,7 @@ comp_hub_d3d11_is_direct(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_pre_render(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || !s->stable_atlas) {
 		return;
 	}
@@ -5892,6 +6146,7 @@ comp_hub_d3d11_pre_render(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_set_predicted_display_time(struct comp_hub_d3d11 *s, uint64_t predicted_display_time_ns)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr) {
 		s->predicted_display_time_ns = predicted_display_time_ns;
 		// #2327: keyed by the frame just submitted (callers set this after
@@ -5907,6 +6162,7 @@ comp_hub_d3d11_set_predicted_display_time(struct comp_hub_d3d11 *s, uint64_t pre
 extern "C" void
 comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *s, uint64_t period_ns)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr && s->client_presents && period_ns != 0) {
 		s->client.period_ns = period_ns; // #2370: no target to hold it
 		return;
@@ -5934,6 +6190,7 @@ comp_hub_d3d11_mark_wait_frame(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_set_post_weave_hook(struct comp_hub_d3d11 *s, comp_hub_d3d11_post_weave_fn fn, void *userdata)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr) {
 		s->post_weave_fn = fn;
 		s->post_weave_userdata = userdata;
@@ -5943,6 +6200,7 @@ comp_hub_d3d11_set_post_weave_hook(struct comp_hub_d3d11 *s, comp_hub_d3d11_post
 extern "C" void
 comp_hub_d3d11_capture_arm(struct comp_hub_d3d11 *s, bool projection_only, const char *path, const char *woven_path)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -5961,6 +6219,7 @@ comp_hub_d3d11_capture_arm(struct comp_hub_d3d11 *s, bool projection_only, const
 extern "C" bool
 comp_hub_d3d11_capture_take(struct comp_hub_d3d11 *s, bool *out_ok)
 {
+	HUB_API_LOCK(s);
 	if (out_ok != nullptr) {
 		*out_ok = false;
 	}
@@ -5991,6 +6250,7 @@ comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *s)
 extern "C" void *
 comp_hub_d3d11_get_consumer_fence_handle(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || !s->direct.ring) {
 		return nullptr;
 	}
@@ -6000,6 +6260,7 @@ comp_hub_d3d11_get_consumer_fence_handle(struct comp_hub_d3d11 *s)
 extern "C" uint64_t
 comp_hub_d3d11_get_plane_release_value(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	// Fence-mode ring sessions only; survives a move to xbridge (the fence and
 	// its last value outlive the DIRECT era, see split_direct_to_xbridge).
 	if (s == nullptr || !s->direct.ring || s->direct.km || s->direct.cons_fence == nullptr) {
@@ -6011,6 +6272,7 @@ comp_hub_d3d11_get_plane_release_value(struct comp_hub_d3d11 *s)
 extern "C" bool
 comp_hub_d3d11_take_slot_release(struct comp_hub_d3d11 *s, uint32_t *out_slot, uint64_t *out_value)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return false;
 	}
@@ -6028,6 +6290,7 @@ comp_hub_d3d11_take_slot_release(struct comp_hub_d3d11 *s, uint32_t *out_slot, u
 extern "C" void
 comp_hub_d3d11_leave_direct(struct comp_hub_d3d11 *s, const char *reason)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr) {
 		split_direct_to_xbridge(s, reason != nullptr ? reason : COMP_HUB_INGRESS_REASON_DIRECT_FAILED);
 	}
@@ -6036,6 +6299,7 @@ comp_hub_d3d11_leave_direct(struct comp_hub_d3d11 *s, const char *reason)
 extern "C" const char *
 comp_hub_d3d11_ingress_reason(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return nullptr;
 	}
@@ -6045,6 +6309,7 @@ comp_hub_d3d11_ingress_reason(struct comp_hub_d3d11 *s)
 extern "C" void
 comp_hub_d3d11_log_placement(struct comp_hub_d3d11 *s, const char *producer)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr) {
 		return;
 	}
@@ -6076,6 +6341,7 @@ comp_hub_d3d11_log_placement(struct comp_hub_d3d11 *s, const char *producer)
 extern "C" void
 comp_hub_d3d11_set_route_reason(struct comp_hub_d3d11 *s, const char *reason)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr) {
 		s->route_reason = reason;
 	}
@@ -6084,12 +6350,14 @@ comp_hub_d3d11_set_route_reason(struct comp_hub_d3d11 *s, const char *reason)
 extern "C" bool
 comp_hub_d3d11_repaint_admit(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	return s == nullptr || s->target == nullptr || comp_d3d11_target_repaint_admit(s->target);
 }
 
 extern "C" void *
 comp_hub_d3d11_repaint_pace_hold(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	return (s != nullptr && s->target != nullptr) ? comp_d3d11_target_repaint_pace_hold(s->target) : nullptr;
 }
 
@@ -6102,6 +6370,7 @@ comp_hub_d3d11_repaint_pace_wait(void *hold)
 extern "C" enum comp_hub_d3d11_repaint_result
 comp_hub_d3d11_repaint(struct comp_hub_d3d11 *s, bool partition_engaged, const struct xrt_rect *canvas)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr && s->client_presents) {
 		// #2370: suppressed — see the header. Counted, one lifecycle WARN.
 		s->client.repaints_refused++;
@@ -6153,6 +6422,7 @@ comp_hub_d3d11_set_app_paced(struct comp_hub_d3d11 *s, bool paced)
 extern "C" void
 comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 {
+	HUB_API_LOCK(s);
 	if (s != nullptr && s->direct.active) {
 		const uint64_t dnow = os_monotonic_get_ns();
 		if (dnow - s->diag_window_ns < 10ULL * U_TIME_1S_IN_NS) {
@@ -6404,6 +6674,7 @@ comp_hub_d3d11_set_visibility(struct comp_hub_d3d11 *s, const struct u_window_vi
 extern "C" bool
 comp_hub_d3d11_hidden_skip(struct comp_hub_d3d11 *s, bool pace)
 {
+	HUB_API_LOCK(s);
 	// The caller presents a client-presents texture itself: skipping the
 	// weave would leave it presenting stale content (ADR-062 D3 exemption).
 	if (s == nullptr || s->client_presents) {
@@ -6491,6 +6762,7 @@ comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *s,
                                       const struct u_legacy_stereo_auto *cfg,
                                       const char *source)
 {
+	HUB_API_LOCK(s);
 	if (s == nullptr || cfg == nullptr || s->auto_stereo != nullptr || s->client_presents) {
 		return;
 	}
@@ -7138,6 +7410,64 @@ comp_hub_d3d11_repaint(struct comp_hub_d3d11 *split, bool partition_engaged, con
 	(void)partition_engaged;
 	(void)canvas;
 	return COMP_HUB_D3D11_REPAINT_NO_FRAME;
+}
+
+extern "C" bool
+comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *split, bool on)
+{
+	(void)split;
+	(void)on;
+	return false;
+}
+
+extern "C" void
+comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+}
+
+extern "C" void
+comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+}
+
+extern "C" void
+comp_hub_d3d11_app_unlock(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return false;
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns)
+{
+	(void)split;
+	(void)now_ns;
+	(void)period_ns;
+	return false;
+}
+
+extern "C" bool
+comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *split, void **out_hold)
+{
+	(void)split;
+	*out_hold = nullptr;
+	return false;
+}
+
+extern "C" enum comp_hub_d3d11_fill_result
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns)
+{
+	(void)split;
+	(void)period_ns;
+	return COMP_HUB_D3D11_FILL_INELIGIBLE;
 }
 
 #endif /* XRT_OS_WINDOWS && XRT_HAVE_D3D11 */

@@ -358,6 +358,41 @@ is entitled to assume a weave cadence tied to app frames, and one that does may 
 silently — when repaint drives extra weaves. That is a per-vendor contract question, not a runtime
 one; if you change repaint's cadence, re-check it against each vendor's documented constraints.
 
+**Hub fill on the VK split (`DXR_HUB_FILL`, default on).** Measured on a hybrid laptop (Vulkan app
+in-process, dGPU renders, iGPU scans out, the session weaving on the D3D11 hub, xbridge ingress): a
+GPU-bound app at a 25-50 ms frame interval on a 60 Hz panel got 9-12 repaints in 30 s, with
+`DXR_WEAVE_REPAINT_TRACE=1` reading `ticks/s=225 fires/s=0.0 bail{armed=1075 gate=52 race=0}`. The
+woven image sat on glass for 2-3 refreshes with stale eyes, and the late-weave governor read the
+slow app as queue saturation and escalated the frame-latency depth 1 -> 2 -> 3. The cause is the
+first bail of the repaint loop: `app_frame_in_progress` is set from `xrEndFrame`'s layer_begin until
+the commit returns, and the commit holds the compositor lock while it CPU-waits for the compose
+submit, which on an in-order queue also covers the app's own GPU work. For a GPU-bound app the flag
+and the lock are held for most of every frame, so a fill almost never finds a window. On this
+route that protection guards nothing a repaint uses: the replay re-weaves the egress slot the last
+app frame already transported, on the hub's own D3D11 device, and reads no layer state, records no
+Vulkan work and touches no VkSwapchain. So the fill now runs without the compositor lock and without
+that bail; the hub's own mutex serialises its immediate context and frame state (the app holds it
+across its hub block, the fill only try-locks it), and the fill fires at most once per refresh by
+the present-paced rule Android's mid-frame fill uses (`u_repaint_present_paced_open`: half a period
+after the last present ended, 0.9 of a period after the last weave of either kind started), with
+the #1339 frame-latency token as the hard cap. Why this is not a repeat of the failed schedules
+above: those were cadence models (ms-domain prediction, adaptive N = 2, N >= 3 gap filling) on
+routes where a repaint competed with the app for the same GPU queue and for the compositor lock,
+so each ~5 ms lock hold became a 16.7 ms app slip. Here there is no cadence model, no shared GPU
+queue (the fill runs on the scanout adapter's device, the app on the render adapter's) and no
+compositor lock; the only shared object is the hub, which the app holds for its own hub calls
+only, never across its compose. A fill presented in a refresh still takes the one frame-latency
+token at depth 1, so an app frame that reaches the hub right after a fill waits for that present to
+retire: with the #884 late-weave pacer placing the fill at period - R the app frame could not have
+made that refresh anyway, and the bound is one refresh when the pacer is unmeasured (R = 0) plus one
+fill's hub time (weave + present call, a few ms). The governor treats a pipeline whose app + fill
+presents cover >= 90 % of refreshes as filled, not saturated (`comp_fill_coverage.h`): it holds the
+base depth and walks an escalation back without the probe dwell. Scope: VK in-process sessions on the
+hub with plain projection frames; planes / masks / zones, DIRECT ingress, client-presents, an
+engaged #1257 partition and the FORCE probe keep the compositor-locked repaint, as do the D3D11 and
+D3D12 tiers' hub arms. `DXR_HUB_FILL=0` restores the old behaviour everywhere. Unmeasured on the
+panel at the time of writing.
+
 ### `DXR_APP_FRAME_DIVISOR` — **default off** (#1257 slot partition)
 
 The productized form of what five gap-filling repaint schedules could not do: a SLOW app

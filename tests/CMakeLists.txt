@@ -86,6 +86,8 @@ set(tests
     tests_comp_adopt_window_policy
     tests_comp_queue_drain
     tests_comp_grid_rate_cap
+    tests_comp_weave_fill_coverage
+    tests_aux_repaint_present_paced
     tests_comp_grid_pace_mode
     tests_comp_zone_tier1
     tests_comp_swapchain_ring
@@ -1751,6 +1753,8 @@ target_include_directories(tests_comp_adopt_window_policy PRIVATE ${PROJECT_SOUR
 target_include_directories(tests_comp_queue_drain PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2629: grid late-weave one-weave-per-vblank target. Header-only.
 target_include_directories(tests_comp_grid_rate_cap PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+# DXR_HUB_FILL: the late-weave governor's refresh-coverage hold. Header-only.
+target_include_directories(tests_comp_weave_fill_coverage PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2629: grid late-weave AIM/THROUGHPUT pacing + weave budget. Header-only.
 target_include_directories(tests_comp_grid_pace_mode PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #1748 -- the move-sync tag encode is a header-only function in vk_native.

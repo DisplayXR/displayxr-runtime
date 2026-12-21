@@ -1026,6 +1026,103 @@ comp_hub_d3d11_repaint(struct comp_hub_d3d11 *split, bool partition_engaged, con
 /*! @} */
 
 /*!
+ * @name DXR_HUB_FILL — the present-paced fill, run WITHOUT the compositor mutex.
+ *
+ * On this route a repaint is hub-only work: it re-weaves the egress slot the
+ * last app frame already transported, on the hub's own device. It reads no
+ * compositor layer state, touches no producer queue and no producer swapchain.
+ * What it must be serialised against is the hub itself (its immediate context,
+ * its frame state, its target's frame-latency token accounting), and the hub
+ * does that with its own recursive mutex: every entry point below this header
+ * that uses the output context or mutable frame state takes it, EXCEPT the ones
+ * documented as callable off the compositor lock (the dp_mutex / seg_mutex
+ * forwarders, the eye-position and display-info getters, the xrWaitFrame
+ * lookahead pair, comp_hub_d3d11_set_app_paced, comp_hub_d3d11_has_weave_slot
+ * and comp_hub_d3d11_is_direct as unlocked hints, and the lifecycle calls).
+ *
+ * Lock order: the tier's compositor mutex, then the hub's, then its seg_mutex,
+ * then its dp_mutex. The fill only TRY-locks the hub's, so it never waits for
+ * the app. Lifetime is the tier's job: the tier must stop the fill from using a
+ * hub that comp_hub_d3d11_retire / _destroy is freeing (VK: hub_fill.life).
+ * @{
+ */
+
+//! What @ref comp_hub_d3d11_fill did.
+enum comp_hub_d3d11_fill_result
+{
+	//! Not a fill session or frame (fill off, a plane / mask / zones frame,
+	//! DIRECT ingress, client-presents): use the tier's ordinary repaint.
+	COMP_HUB_D3D11_FILL_INELIGIBLE = 0,
+	//! The app thread is inside the hub (its block, or a single entry point).
+	COMP_HUB_D3D11_FILL_BUSY,
+	//! The present-paced rule, the hub's admission (#1339 token, hidden
+	//! window, #2635), or nothing to replay said no.
+	COMP_HUB_D3D11_FILL_GATED,
+	//! Woven and presented (or a #918 F7 not-woven, counted as a fire).
+	COMP_HUB_D3D11_FILL_FIRED,
+};
+
+/*!
+ * Engage the fill on this hub (once, at session start, from the creating
+ * thread). Also turns on the target's late-weave governor coverage hold
+ * (comp_d3d11_target_set_fill_mode). Returns whether it is on: refused (off)
+ * for client-presents and for a hub with no scanout target.
+ */
+bool
+comp_hub_d3d11_set_fill_mode(struct comp_hub_d3d11 *split, bool on);
+
+/*!
+ * The app thread is about to enter its hub block: from now until
+ * @ref comp_hub_d3d11_app_unlock a fill yields. No lock; call at the top of the
+ * block, before the producer-side passes that precede the first hub call.
+ */
+void
+comp_hub_d3d11_app_enter(struct comp_hub_d3d11 *split);
+
+/*!
+ * Hold the hub's mutex across the app's whole hub block (plane staging,
+ * submit, weave + present, capture, diag), so a fill can never land between
+ * two of its calls. Recursive: every entry point inside re-takes it. Take it
+ * after the compositor mutex and AFTER any CPU wait for the producer's GPU
+ * work; never across the compose. @ref comp_hub_d3d11_app_unlock also ends the
+ * @ref comp_hub_d3d11_app_enter window.
+ */
+void
+comp_hub_d3d11_app_lock(struct comp_hub_d3d11 *split);
+void
+comp_hub_d3d11_app_unlock(struct comp_hub_d3d11 *split);
+
+//! Unlocked hint: is the fill on and was the last app frame eligible?
+bool
+comp_hub_d3d11_fill_eligible(struct comp_hub_d3d11 *split);
+
+/*!
+ * Unlocked pre-check of the present-paced rule (u_repaint_present_paced_open)
+ * over the hub's stamps: half a period since the last present ended, 0.9 of a
+ * period since the last weave of either kind started, an armed replay, and no
+ * app block in progress. Re-checked under the lock by @ref comp_hub_d3d11_fill.
+ */
+bool
+comp_hub_d3d11_fill_gate_open(struct comp_hub_d3d11 *split, uint64_t now_ns, uint64_t period_ns);
+
+/*!
+ * @ref comp_hub_d3d11_repaint_pace_hold under a TRY-lock. false = the app holds
+ * the hub (skip this tick). On true, *out_hold (possibly NULL) goes to
+ * @ref comp_hub_d3d11_repaint_pace_wait, called with no lock held.
+ */
+bool
+comp_hub_d3d11_fill_pace_hold(struct comp_hub_d3d11 *split, void **out_hold);
+
+/*!
+ * One fill: try-lock, re-run the present-paced rule, then
+ * @ref comp_hub_d3d11_repaint (its admission included) on the last app frame's
+ * canvas. Never blocks on the app.
+ */
+enum comp_hub_d3d11_fill_result
+comp_hub_d3d11_fill(struct comp_hub_d3d11 *split, uint64_t period_ns);
+/*! @} */
+
+/*!
  * #1482: @ref comp_d3d11_target_set_app_paced on the arm's own target — the
  * fill arm's app frames block on THAT chain's frame-latency waitable, so it is
  * that target which must stop draining surplus tokens while the #1257 grid is

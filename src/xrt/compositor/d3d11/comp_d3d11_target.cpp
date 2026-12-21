@@ -1485,6 +1485,13 @@ comp_d3d11_target_set_app_paced(struct comp_d3d11_target *target, bool paced)
 	g_app_paced = paced;
 }
 
+extern "C" void
+comp_d3d11_target_set_fill_mode(struct comp_d3d11_target *target, bool on)
+{
+	(void)target;
+	g_lw_gov_d3d11.fill_mode = on;
+}
+
 extern "C" uint64_t
 comp_d3d11_target_get_display_period_ns(struct comp_d3d11_target *target)
 {

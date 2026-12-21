@@ -1197,6 +1197,60 @@ u_fill_shed_note_fire(struct u_fill_shed *s, uint64_t start_ns, uint64_t end_ns,
 	}
 }
 
+
+/*
+ *
+ * Present-paced fill rule (hub fill, DXR_HUB_FILL).
+ *
+ */
+
+/*!
+ * May a fill (a re-weave of the last atlas with fresh eyes) START at @p now_ns?
+ *
+ * The rule the Android mid-frame schedule (#1905, vk_midframe_gate_open) uses,
+ * without its duty term, and with the spacing keyed on the last weave of EITHER
+ * kind rather than the last fill only:
+ *
+ *  1. At least HALF A PERIOD since the last present ended (app or fill), so the
+ *     fill aims at the NEXT vblank, not the one that present already took.
+ *  2. At least 0.9 periods since the last weave STARTED (app or fill): at most
+ *     one weave per refresh, and never a fill in a refresh an app frame has
+ *     already been woven for.
+ *
+ * No prediction of the app's next frame and no cadence model: the earlier
+ * Windows attempts that assumed one (docs/reference/motion-to-photon-levers.md)
+ * are exactly what this does not do. Whether the fill may then QUEUE a present
+ * is not this rule's question; the swap chain's frame-latency token admission
+ * is the hard cap (comp_d3d11_target_repaint_admit).
+ *
+ * @p last_present_end_ns 0 = nothing presented yet: closed (there is nothing to
+ * replay). @p last_weave_start_ns 0 = no weave yet. A stamp later than
+ * @p now_ns (another thread stamped it after the caller read its clock) means a
+ * weave is in progress: closed.
+ */
+static inline bool
+u_repaint_present_paced_open(uint64_t now_ns,
+                             uint64_t period_ns,
+                             uint64_t last_present_end_ns,
+                             uint64_t last_weave_start_ns)
+{
+	if (period_ns == 0 || last_present_end_ns == 0 || now_ns < last_present_end_ns) {
+		return false;
+	}
+	if (now_ns - last_present_end_ns < period_ns / 2) {
+		return false;
+	}
+	if (last_weave_start_ns != 0) {
+		if (now_ns < last_weave_start_ns) {
+			return false;
+		}
+		if (now_ns - last_weave_start_ns < (period_ns * 9) / 10) {
+			return false;
+		}
+	}
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
