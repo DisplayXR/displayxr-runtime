@@ -49,6 +49,8 @@ MAX_THREADS_PER_H = 0.5
 MAX_GPU_MB_PER_H = 5.0
 KEEP_FRAMES_S = 60.0             # the soak deletes saved camera frames older than this (a live run
                                  # keeps every frame, ~15 MB/s: a day would fill the disk)
+MAX_DISK_GB_PER_H = 1.0          # what a soak may leave on disk: a series keeps frames only of failed
+                                 # runs (--keep-frames auto, #3049), so passed runs leave reports only
 MAX_GPU_MS_DRIFT = 0.20          # last tenth's median GPU ms/frame against the first tenth's
 MAX_DROP_RATE = 0.10             # dropped frames / camera frames, in the last tenth
 EXIT_GRACE_S = 90.0              # a run must end this long after its length, or it is hung
@@ -217,6 +219,22 @@ def dir_mb(path):
     return total / 2**20
 
 
+def series_root(run_dir):
+    """The folder a run's output lives in: for a --repeat run the series_* folder that holds every
+    run_NN (the app's last line names only the last run's report), else the run folder itself."""
+    if not run_dir:
+        return run_dir
+    parent = os.path.dirname(os.path.normpath(run_dir))
+    return parent if os.path.basename(parent).startswith("series_") else run_dir
+
+
+def disk_check(left_mb, hours, pruned_files):
+    """(ok, text) for what a soak left on disk, against MAX_DISK_GB_PER_H."""
+    gb, rate = left_mb / 1024.0, left_mb / 1024.0 / max(hours, 1e-6)
+    return rate <= MAX_DISK_GB_PER_H, (f"{gb:.2f} GB left in {hours:.1f} h ({rate:.2f} GB/h, limit "
+                                       f"{MAX_DISK_GB_PER_H:g}); {pruned_files} frames deleted by the soak as it went")
+
+
 def remove_run(run_dir, keep):
     if run_dir and not keep and os.path.isdir(run_dir):
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -375,11 +393,9 @@ def soak(a):
         ch.add("soak: dropped frames", d1 <= MAX_DROP_RATE, f"first tenth {d0:.1%}, last tenth {d1:.1%} (limit {MAX_DROP_RATE:.0%})")
     else:
         ch.add("soak: per-tick lines", False, f"only {len(r.ticks)} ticks after the warm-up")
-    rd = r.run_dir()
-    gb = (dir_mb(rd) * 2**20 + pruned["bytes"]) / 2**30
+    rd = series_root(r.run_dir())                      # a series: the whole series_* folder, not its last run
     hours = (r.wall or a.hours * 3600.0) / 3600.0      # the real length: a run can end early or late
-    ch.add("soak: disk the app writes", True, f"{gb:.0f} GB in {hours:.1f} h ({gb / hours:.0f} GB/h, "
-           f"{pruned['files']} frames deleted by the soak): unattended 24/7 use needs a mode that keeps no frames")
+    ch.add("soak: disk left behind", *disk_check(dir_mb(rd), hours, pruned["files"]))
     remove_run(rd, a.keep)
     return ch, {"run": r.summary(), "samples": r.samples, "ticks": r.ticks[::10], "samples_csv": csv_path}
 
