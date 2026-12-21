@@ -1639,11 +1639,9 @@ struct late_weave_governor
 			if (!fill_hold_logged) {
 				fill_hold_logged = true;
 				U_LOG_W(
-				    "Late-weave: hub fill covers %u of %u refreshes (app %u + fill %u) -- governor "
-				    "holds "
-				    "max latency %d; a slow app whose missed refreshes are filled is not queue "
-				    "saturation "
-				    "(DXR_HUB_FILL; logged once)",
+				    "Late-weave: hub fill covers %u of %u refreshes (app %u + fill %u) -- "
+				    "governor holds max latency %d; a slow app whose missed refreshes are "
+				    "filled is not queue saturation (DXR_HUB_FILL; logged once)",
 				    fill_cov.last_app + fill_cov.last_fill, fill_cov.last_refreshes, fill_cov.last_app,
 				    fill_cov.last_fill, base);
 			}

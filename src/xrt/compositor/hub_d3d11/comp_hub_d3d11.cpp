@@ -6060,10 +6060,16 @@ comp_hub_d3d11_fill(struct comp_hub_d3d11 *s, uint64_t period_ns)
 		// The frame-latency token admission inside is the hard cap: a fill
 		// that cannot take a token without waiting is refused (#1339).
 		const struct xrt_rect canvas = s->fill_canvas;
+		const uint64_t fill_start_ns = os_monotonic_get_ns();
 		const enum comp_hub_d3d11_repaint_result rr = comp_hub_d3d11_repaint(s, false, &canvas);
 		if (rr == COMP_HUB_D3D11_REPAINT_FIRED || rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
 			// NOT_WOVEN (#918 F7 slot not ready) counts as a fire, as the
-			// compositor-locked repaint has always counted it.
+			// compositor-locked repaint has always counted it. It stamps no
+			// weave, so stamp its start here: the 0.9-period spacing still
+			// holds and a failing weave is not retried every tick.
+			if (rr == COMP_HUB_D3D11_REPAINT_NOT_WOVEN) {
+				hub_store64(&s->fill_weave_start_ns, fill_start_ns);
+			}
 			out = COMP_HUB_D3D11_FILL_FIRED;
 			s->fill_fires++;
 		} else {
