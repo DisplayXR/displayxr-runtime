@@ -2885,22 +2885,36 @@ class StartGate(unittest.TestCase):
                         [(20, "swapped", (0.0, 0.0, 700.0), 0, None)])
         self.assertEqual(e.kind, "place")
 
-    def test_the_run_record_says_why_the_recording_started(self):
-        # review on #2988: a 2D or swapped start read "in place" in report.json, on the run page
-        # and on the console
+    START_CASES = (("in_place", [(5, "ok", (0.0, 0.0, 450.0), 0, None)], None),
+                   ("flat", [(20, "flat", (0.0, 0.0, 450.0), 0, None)], {"problem": None}),
+                   ("swapped", [(20, "swapped", (0.0, 0.0, 450.0), 0, None)], None))
+
+    def _started(self, states):
         import preflight
-        import report
-        here = (0.0, 0.0, 450.0)
-        cases = (("in_place", [(5, "ok", here, 0, None)], None),
-                 ("flat", [(20, "flat", here, 0, None)], {"problem": None}),
-                 ("swapped", [(20, "swapped", here, 0, None)], None))
-        for start, states, tracker in cases:
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        self.assertIsNotNone(self._feed(g, states))
+        return g
+
+    def test_the_run_record_says_why_the_recording_started(self):
+        # review on #2988: a 2D or swapped start read "in place" in report.json and on the console
+        import preflight
+        for start, states, tracker in self.START_CASES:
             with self.subTest(start=start):
-                g = preflight.StartGate(450.0, tracker_check=lambda: None)
-                self.assertIsNotNone(self._feed(g, states))
+                g = self._started(states)
                 summ = g.summary()
                 self.assertEqual((summ["start"], summ["tracker"]), (start, tracker))
                 self.assertEqual(summ["reason"], g.reason)
+                self.assertEqual(preflight.start_label(summ) == "in place", start == "in_place")
+        self.assertEqual(preflight.start_label({"waited_s": 2.1}), "in place")   # runs from before
+
+    @unittest.skipUnless(HAVE_CV, "report.py needs opencv-python")
+    def test_the_run_page_says_why_the_recording_started(self):
+        # review on #2988: the run page read "in place after ..." for a 2D or swapped start
+        import preflight
+        import report
+        for start, states, _ in self.START_CASES:
+            with self.subTest(start=start):
+                summ = self._started(states).summary()
                 line = report.context_text({"start_gate": summ})
                 self.assertIn(preflight.start_label(summ), line)
                 if start != "in_place":
