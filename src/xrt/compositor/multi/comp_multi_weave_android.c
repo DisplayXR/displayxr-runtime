@@ -1333,6 +1333,11 @@ weave_pf_publish(struct multi_compositor *mc,
 		comp_weave_ndt_note_frame(&mc->weave.pf_ndt, weave_start_ns);
 	}
 	U_ZERO(&mc->weave.pf_display);
+	// The display's refresh as the platform reports it: a hint that divides a
+	// period read at a caller's sub-rate back to the panel's (0 = unknown).
+	comp_weave_pf_set_panel_period(&mc->weave.pf, mc->current_refresh_rate_hz > 0.0f
+	                                                  ? (uint64_t)(1e9 / (double)mc->current_refresh_rate_hz)
+	                                                  : 0);
 	if (!mc->weave.pf_seen) {
 		return 0;
 	}
@@ -1385,6 +1390,10 @@ weave_pf_publish(struct multi_compositor *mc,
 		    "from the reported present times), deadline offset %.2f ms, this weave's target %.2f ms out",
 		    mc->weave.pf.grid.period_ns / 1e6, 1e9 / (double)mc->weave.pf.grid.period_ns,
 		    mc->weave.pf.deadline_ns / 1e6, horizon_ns / 1e6);
+	}
+	char note[256];
+	if (comp_weave_pf_take_period_note(&mc->weave.pf, note, sizeof(note))) {
+		U_LOG_W("#206: weave present feedback — %s", note);
 	}
 	comp_weave_pf_note_publish(&mc->weave.pf, source);
 	xrt_display_processor_vk_set_predicted_scanout((struct xrt_display_processor_vk *)mc->weave.dp, horizon_ns);

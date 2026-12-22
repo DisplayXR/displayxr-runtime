@@ -15605,6 +15605,12 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
                    bool first_of_frame = false)
 {
 	const uint64_t pf_start_ns = (uint64_t)os_monotonic_get_ns();
+	// The panel's period, the one the DP is told on both routes: a hint that
+	// divides a period read at a caller's sub-rate back to the panel's.
+	if (c != nullptr && c->sys != nullptr && c->sys->refresh_rate > 0.0f) {
+		comp_weave_pf_set_panel_period(&r->pf,
+		                               (uint64_t)((double)U_TIME_1S_IN_NS / (double)c->sys->refresh_rate));
+	}
 	r->joins = comp_weave_pf_begin_submit(&r->pf, first_of_frame);
 	U_ZERO(&r->all);
 	uint64_t pf_horizon_ns = 0;
@@ -15646,6 +15652,10 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
 			U_LOG_W("#206: [%s] weave present feedback - horizon now on the panel's vsync grid: period "
 			        "%.3f ms, deadline offset %.2f ms, this weave's target %.2f ms out",
 			        route, r->pf.grid.period_ns / 1e6, r->pf.deadline_ns / 1e6, pf_horizon_ns / 1e6);
+		}
+		char note[256];
+		if (comp_weave_pf_take_period_note(&r->pf, note, sizeof(note))) {
+			U_LOG_W("#206: [%s] weave present feedback - %s", route, note);
 		}
 		comp_weave_pf_note_publish(&r->pf, source);
 		if (pf_start_ns - r->last_log_ns > SVC_WEAVE_PF_LOG_PERIOD_NS) {
