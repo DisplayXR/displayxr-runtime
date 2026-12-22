@@ -596,9 +596,6 @@ typedef struct XrWeaveSubmitPresentFeedbackKindDXR { // chain on XrWeaveSubmitIn
 } XrWeaveSubmitPresentFeedbackKindDXR;
 ```
 
-The values are those of `XR_DXR_win32_window_binding`'s texture-target present report
-(`XrWin32TextureTargetPresentKindDXR`), in meaning and number.
-
 **Why.** Until v25 a report had to be the vertical blank at which the flip was latched, and the
 runtime uses that: reported times are vsyncs, so their spacings give the refresh period and each
 weave is aimed at the vsync it is predicted to hit (the grid and the queue predictors). A

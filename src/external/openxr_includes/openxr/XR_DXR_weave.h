@@ -289,8 +289,7 @@
  *
  * Present time kind (SPEC_VERSION 25). XrWeaveSubmitPresentFeedbackKindDXR,
  * chained on the submit next to XrWeaveSubmitPresentFeedbackDXR, says WHAT the
- * reported present times are (XrWeavePresentTimeKindDXR, the same values as
- * XR_DXR_win32_window_binding's texture target report). Until v25 a report had
+ * reported present times are (XrWeavePresentTimeKindDXR). Until v25 a report had
  * to be the vertical blank at which the flip was latched, and the runtime places
  * those on the panel's vsync grid. A present-owner whose platform reports no
  * such time (one that presents a Vulkan MAILBOX swapchain, whose presents are
@@ -1318,8 +1317,7 @@ typedef struct XrWeaveSubmitPresentFeedbackDXR {
 } XrWeaveSubmitPresentFeedbackDXR;
 
 //! What XrWeavePresentFeedbackEntryDXR::actualPresentTimeNs is (spec v25),
-//! best first. Same values and meaning as XR_DXR_win32_window_binding's
-//! XrWin32TextureTargetPresentKindDXR.
+//! best first.
 typedef enum XrWeavePresentTimeKindDXR {
     //! The vertical blank at which the frame's flip was latched, as the
     //! platform reported it (DXGI_FRAME_STATISTICS::SyncQPCTime and the like).
