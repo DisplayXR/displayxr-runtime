@@ -7,7 +7,7 @@
   "tracking_open": "v0.2.0",
   "model_builder": "model-builder-v1.2.0",
   "leia_conversion": "v0.4.0",
-  "ultraleap": "v0.2.4",
+  "ultraleap": "v0.2.5",
   "mcp_tools":   "v0.6.1",
   "browser":     "v1.15.1",
   "gauss_demo":  "v1.32.1",
