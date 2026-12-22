@@ -205,7 +205,7 @@ struct m_mirror_pose_options
 	bool no_distortion;    //!< Keep k1 = k2 = 0 (the "fit redone without them" path)
 	int max_iterations;    //!< LM iterations per fit; <= 0 = 60
 	double huber_px;       //!< Huber threshold at 640 wide; <= 0 = 1.0
-	int half_subsets;      //!< Random half-sets for the subset spread; < 0 = 12
+	int half_subsets;      //!< Random half-sets for the subset spread; < 0 = 12, 0 = none, 1 or 2 = too few (rejects)
 
 	// Per view.
 	int min_markers;                //!< 6

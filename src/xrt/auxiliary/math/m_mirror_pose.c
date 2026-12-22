@@ -1299,8 +1299,9 @@ half_spread(struct work *w, const struct problem *pb, const struct state *s, int
 	}
 	*count = n;
 	if (n < 3) {
+		// Too few half solves to measure a spread: not measured, so the gates must reject.
 		for (int k = 0; k < NQ; k++) {
-			sd[k] = n == 0 && halves > 0 ? INFINITY : 0.0;
+			sd[k] = halves > 0 ? INFINITY : 0.0;
 		}
 		return;
 	}

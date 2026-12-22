@@ -1136,6 +1136,23 @@ TEST_CASE("mirror pose: result gates", "[mirror_pose]")
 		CHECK(r->warn_flags == ref->warn_flags);
 		CHECK(r->status == M_MIRROR_POSE_OK);
 	}
+	SECTION("a spread that too few half-sets support rejects")
+	{
+		// One or two half solves are no spread: "not measured" must not read as zero.
+		for (int halves : {1, 2}) {
+			m_mirror_pose_options o = opt;
+			o.half_subsets = halves;
+			Result r = solve(*in, &o);
+			INFO("halves " << halves << ": " << describe(*r));
+			CHECK(r->status == M_MIRROR_POSE_REJECTED_QUALITY);
+			CHECK((r->reject_flags & M_MIRROR_POSE_GATE_SPREAD_TZ) != 0u);
+			CHECK((r->reject_flags & M_MIRROR_POSE_GATE_SPREAD_TXY) != 0u);
+		}
+		// Zero turns the half-sets off: the jackknife alone.
+		m_mirror_pose_options o = opt;
+		o.half_subsets = 0;
+		CHECK(solve(*in, &o)->status == M_MIRROR_POSE_OK);
+	}
 	SECTION("a large residual rejects")
 	{
 		Make loud = mk;
