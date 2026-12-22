@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: BSL-1.0
 #
 # Developer tool, macOS only: captures a mirror pattern calibration set with the
-# built-in camera. Built with the tests so that CI compiles it and runs it on
-# rendered pictures. No install() rule on purpose: it is not shipped.
+# built-in camera. Built with the tests so that CI compiles it. The two tests below
+# run it on rendered pictures; macOS CI does not run ctest, so run them locally.
+# No install() rule on purpose: it is not shipped.
 
 add_executable(mirror_capture main.m ../mirror_render.c)
 target_include_directories(mirror_capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
