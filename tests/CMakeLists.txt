@@ -80,6 +80,7 @@ set(tests
     tests_comp_late_weave_adapt
     tests_comp_residual_window
     tests_comp_weave_present_feedback
+    tests_comp_texture_present_report
     tests_comp_weave_stage_stats
     tests_comp_feedback_pace
     tests_comp_late_weave_depth
@@ -1769,6 +1770,12 @@ target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_D
 target_include_directories(
 	tests_comp_weave_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 )
+# XR_DXR_win32_window_binding v10: a texture session's present report -> the
+# same predictor. The join is header-only; the session layer is its library.
+target_include_directories(
+	tests_comp_texture_present_report PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+)
+target_link_libraries(tests_comp_texture_present_report PRIVATE comp_tex_present_report aux_util aux_os)
 # Android weave route: per-stage timing window + handler-thread nice ladder. Header-only.
 target_include_directories(tests_comp_weave_stage_stats PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: feedback pacing (wait / slip / backoff). Header-only.
