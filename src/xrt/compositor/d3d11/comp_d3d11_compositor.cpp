@@ -86,6 +86,7 @@
 #include "util/u_capture_dims.h"
 #include "util/u_repaint_gate.h"
 #include "util/u_fill_thread_win.h"
+#include "util/comp_texture_present_report_session.h" // XR_DXR_win32_window_binding v10
 #include "util/u_image_capture.h"
 #include "util/u_rear_budget.h"
 #include "util/u_cursor_depth.h"
@@ -469,6 +470,20 @@ struct comp_d3d11_compositor
 
 	//! True if shared texture mode is active.
 	bool has_shared_texture;
+
+	/*!
+	 * XR_DXR_win32_window_binding v10: the app's present reports -> the DP's
+	 * weave->scanout horizon for a shared-texture session (the app presents,
+	 * so this tier has no swapchain to measure it). Created with the shared
+	 * texture, NULL otherwise or under DXR_TEXTURE_PRESENT_REPORT=0. Own
+	 * lock inside; handed to the hub's client-presents arm too.
+	 */
+	struct comp_tpr_session *tpr;
+	//! What the last own-legs shared-texture weave handed the DP (the swap
+	//! callback replays it), and whether it called the slots at all.
+	uint64_t tpr_residual_ns;
+	uint64_t tpr_horizon_ns;
+	bool tpr_called;
 
 	/*!
 	 * ADR-060 texture target binding (XR_DXR_win32_window_binding v9): the
@@ -1418,10 +1433,18 @@ d3d11_segments_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d1
 		}
 		// This weave's per-frame inputs, already sent to the old DP. (Under
 		// the #918 split the backdrop rides the slot: the next weave has it.)
-		xrt_display_processor_d3d11_set_frame_timing(dp, comp_d3d11_target_get_measured_weave_ns(c->target),
-		                                             (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
-		xrt_display_processor_d3d11_set_predicted_scanout(
-		    dp, comp_d3d11_target_predict_weave_to_scanout_ns(c->target));
+		if (c->has_shared_texture && c->tpr_called) {
+			// v10: a shared-texture session's horizon is the present report's.
+			xrt_display_processor_d3d11_set_frame_timing(
+			    dp, c->tpr_residual_ns, (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+			xrt_display_processor_d3d11_set_predicted_scanout(dp, c->tpr_horizon_ns);
+		} else {
+			xrt_display_processor_d3d11_set_frame_timing(
+			    dp, comp_d3d11_target_get_measured_weave_ns(c->target),
+			    (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+			xrt_display_processor_d3d11_set_predicted_scanout(
+			    dp, comp_d3d11_target_predict_weave_to_scanout_ns(c->target));
+		}
 		if (!c->split_active) {
 			xrt_display_processor_d3d11_set_background_2d(dp, c->repaint.backdrop_srv,
 			                                              c->repaint.backdrop_w, c->repaint.backdrop_h);
@@ -2042,6 +2065,30 @@ d3d11_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * XR_DXR_win32_window_binding v10: a shared-texture session has no swapchain,
+ * so the target ledger above never measures it (and the client-presents hub
+ * reports 0). When nothing else measured the lookahead, take it from the app's
+ * present reports: the same #867 formula (wait -> weave span + measured
+ * weave -> screen), 0 = keep the fallback. Under c->mutex.
+ */
+static void
+d3d11_tpr_wait_frame(struct comp_d3d11_compositor *c, int64_t period_ns, int64_t *inout_lookahead_ns)
+{
+	if (c->tpr == nullptr) {
+		return;
+	}
+	// Only a session with no swapchain of its own, and only when nothing above
+	// measured (the hub's client-presents arm reports 0).
+	if (c->target == nullptr && *inout_lookahead_ns == period_ns * 2) {
+		const uint64_t measured = comp_tpr_session_lookahead_ns(c->tpr, (uint64_t)period_ns);
+		if (measured != 0) {
+			*inout_lookahead_ns = (int64_t)measured;
+		}
+	}
+	comp_tpr_session_mark_wait_frame(c->tpr);
+}
+
 static xrt_result_t
 d3d11_compositor_predict_frame(struct xrt_compositor *xc,
                                 int64_t *out_frame_id,
@@ -2079,6 +2126,7 @@ d3d11_compositor_predict_frame(struct xrt_compositor *xc,
 		}
 		comp_hub_d3d11_mark_wait_frame(c->hub.split);
 	}
+	d3d11_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: panel period on purpose — see wait_frame's note on
 	// the double-pacing failure.
@@ -2214,6 +2262,7 @@ d3d11_compositor_wait_frame(struct xrt_compositor *xc,
 		}
 		comp_hub_d3d11_mark_wait_frame(c->hub.split);
 	}
+	d3d11_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: deliberately still the PANEL period, never D x period
 	// — the stretched period made well-behaved apps pace themselves on top
@@ -5264,6 +5313,7 @@ d3d11_hub_stage_a(struct comp_d3d11_compositor *c,
 	si.client_presents = client_presents;
 	si.client_texture_handle = client_presents ? c->shared_texture_handle : nullptr;
 	si.windowless_dp_entry = client_presents ? (const void *)c->tt.entry : nullptr;
+	si.present_report = client_presents ? c->tpr : nullptr;
 	si.transparent_background = transparent_background;
 	// The gate this bool exists for is Vulkan's; D3D11 fences always interop.
 	si.app_timeline_semaphores = true;
@@ -6603,6 +6653,22 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 
 			c->context->OMSetRenderTargets(1, &c->shared_rtv, nullptr);
 
+			/*
+			 * XR_DXR_win32_window_binding v10: this weave's timing from the app's
+			 * present reports. Before them (and under the kill switch) this branch
+			 * calls neither slot, exactly as it always did; once a horizon was
+			 * published it calls both every weave, so a stale stretch hands the DP
+			 * an explicit 0 instead of the last value.
+			 */
+			c->tpr_called = comp_tpr_session_begin_weave(c->tpr, &c->tpr_residual_ns, &c->tpr_horizon_ns);
+			if (c->tpr_called) {
+				xrt_display_processor_d3d11_set_frame_timing(
+				    c->display_processor, c->tpr_residual_ns,
+				    (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+				xrt_display_processor_d3d11_set_predicted_scanout(c->display_processor,
+				                                                  c->tpr_horizon_ns);
+			}
+
 			if (d3d11_tt_bound(c)) {
 				// ADR-060: phase, segments and canvas from the target resolved now.
 				d3d11_tt_weave(c, atlas_srv, zero_copy, view_width, view_height, tile_columns, tile_rows,
@@ -6664,6 +6730,10 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		// answers the intent, as the window path does (failed, never stranded).
 		d3d11_compositor_dispatch_capture(c, MCP_CAPTURE_MODE_POST_COMPOSE);
 		c->context->Flush();
+		if (weaving_done) {
+			// v10: submitted (the flush above) - the app's copy joins to it from here.
+			comp_tpr_session_end_weave(c->tpr);
+		}
 		return XRT_SUCCESS;
 	}
 
@@ -6952,6 +7022,9 @@ d3d11_compositor_destroy(struct xrt_compositor *xc)
 	comp_hub_d3d11_destroy(&c->hub.split);
 	c->hub.active = false;
 	d3d11_hub_release_producer(c);
+	// v10: after the hub, which borrows it. A report racing this is the app's
+	// error (the spec: not after xrDestroySession has begun).
+	comp_tpr_session_destroy(&c->tpr);
 
 	// Destroy display processor (handles all vendor cleanup internally)
 	xrt_display_processor_d3d11_destroy(&c->display_processor);
@@ -7487,6 +7560,8 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 		}
 		c->has_shared_texture = true;
 		c->shared_texture_handle = shared_texture_handle;
+		// v10: before Stage A, so the hub's client-presents arm can borrow it.
+		c->tpr = comp_tpr_session_create("d3d11");
 	}
 
 	/*
@@ -11833,6 +11908,15 @@ comp_d3d11_compositor_end_texture_target_locate(struct xrt_compositor *xc)
 	struct comp_d3d11_compositor *c = d3d11_comp(xc);
 	std::lock_guard<std::mutex> lock(c->tt.mutex);
 	c->tt.locate_valid = false;
+}
+
+extern "C" struct comp_tpr_session *
+comp_d3d11_compositor_get_texture_present_report(struct xrt_compositor *xc)
+{
+	if (xc == nullptr) {
+		return nullptr;
+	}
+	return d3d11_comp(xc)->tpr;
 }
 
 extern "C" bool

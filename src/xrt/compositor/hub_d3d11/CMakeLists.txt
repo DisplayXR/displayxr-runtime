@@ -45,6 +45,7 @@ if(WIN32 AND XRT_HAVE_D3D11)
 			comp_xbridge_share_tap
 			comp_d3d11
 			comp_d3d11_segs
+			comp_tex_present_report
 			d3d11
 			dxgi
 		)

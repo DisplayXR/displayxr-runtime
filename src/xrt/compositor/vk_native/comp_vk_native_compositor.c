@@ -82,6 +82,7 @@
 #include "util/u_repaint_gate.h"
 #include "util/u_fill_thread_win.h"
 #include "util/u_image_capture.h"
+#include "util/comp_texture_present_report_session.h" // XR_DXR_win32_window_binding v10
 #include <displayxr_mcp/mcp_capture.h>
 
 /*
@@ -645,6 +646,14 @@ struct comp_vk_native_compositor
 
 	//! Shared texture HANDLE (Win32).
 	void *shared_texture_handle;
+
+	/*!
+	 * XR_DXR_win32_window_binding v10: the app's present reports -> the DP's
+	 * weave->scanout horizon for a Windows shared-texture session (no
+	 * swapchain to measure it). Created with the imported D3D11 texture, NULL
+	 * otherwise or under DXR_TEXTURE_PRESENT_REPORT=0. Own lock inside.
+	 */
+	struct comp_tpr_session *tpr;
 
 #ifdef XRT_OS_WINDOWS
 	/*!
@@ -2484,6 +2493,9 @@ import_shared_d3d11_texture(struct comp_vk_native_compositor *c, void *shared_ha
 	c->has_shared_texture = true;
 	c->tt.tex_w = width; // ADR-060: the clamp of every texture target resolve
 	c->tt.tex_h = height;
+	if (c->tpr == NULL) {
+		c->tpr = comp_tpr_session_create("vk"); // v10
+	}
 
 	U_LOG_W("Shared D3D11 texture imported: %ux%u, VkImage=%p, VkImageView=%p",
 	        width, height, (void *)(uintptr_t)c->shared_image,
@@ -2751,6 +2763,27 @@ vk_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * XR_DXR_win32_window_binding v10: a shared-texture session has no swapchain,
+ * so no target ledger measures its lookahead. When nothing above measured it,
+ * take it from the app's present reports: the #867 formula (wait -> weave span
+ * + measured weave -> screen), 0 = keep the fallback.
+ */
+static void
+vk_tpr_wait_frame(struct comp_vk_native_compositor *c, int64_t period_ns, int64_t *inout_lookahead_ns)
+{
+	if (c->tpr == NULL) {
+		return;
+	}
+	if (c->target == NULL && *inout_lookahead_ns == period_ns * 2) {
+		const uint64_t measured = comp_tpr_session_lookahead_ns(c->tpr, (uint64_t)period_ns);
+		if (measured != 0) {
+			*inout_lookahead_ns = (int64_t)measured;
+		}
+	}
+	comp_tpr_session_mark_wait_frame(c->tpr);
+}
+
 static xrt_result_t
 vk_compositor_predict_frame(struct xrt_compositor *xc,
                              int64_t *out_frame_id,
@@ -2789,6 +2822,7 @@ vk_compositor_predict_frame(struct xrt_compositor *xc,
 		comp_hub_d3d11_mark_wait_frame(c->split);
 	}
 #endif
+	vk_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: panel period on purpose — see wait_frame's note on
 	// the double-pacing failure.
@@ -2940,6 +2974,7 @@ vk_compositor_wait_frame(struct xrt_compositor *xc,
 		comp_hub_d3d11_mark_wait_frame(c->split);
 	}
 #endif
+	vk_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: deliberately still the PANEL period, never D x period.
 	// Reporting the stretched period made well-behaved apps pace themselves
@@ -14159,6 +14194,24 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 			// Same single canvas authority as the window path (#1101).
 			const struct xrt_rect dp_canvas = vk_dp_canvas_rect(c);
 
+			/*
+			 * XR_DXR_win32_window_binding v10: this weave's timing from the app's
+			 * present reports. Before them (and under the kill switch, or off
+			 * Windows) this branch calls neither slot, as it always did; once a
+			 * horizon was published it calls both every weave.
+			 */
+			{
+				uint64_t pr_residual_ns = 0;
+				uint64_t pr_horizon_ns = 0;
+				if (comp_tpr_session_begin_weave(c->tpr, &pr_residual_ns, &pr_horizon_ns)) {
+					xrt_display_processor_vk_set_frame_timing(
+					    (struct xrt_display_processor_vk *)c->display_processor, pr_residual_ns,
+					    (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+					xrt_display_processor_vk_set_predicted_scanout(
+					    (struct xrt_display_processor_vk *)c->display_processor, pr_horizon_ns);
+				}
+			}
+
 			// #1484 / ADR-021 — same declaration as the window path. The
 			// shared-texture branch weaves into the app's texture rather
 			// than a swapchain, but the atlas the DP reads came through the
@@ -14223,6 +14276,11 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 				if (res == VK_SUCCESS) {
 					weaving_done = true;
 				}
+			}
+			if (weaving_done) {
+				// v10: GPU-complete (the wait above; a self-submitting DP's own
+				// submit has returned) - the app's copy joins to it from here.
+				comp_tpr_session_end_weave(c->tpr);
 			}
 
 			if (shared_fb != VK_NULL_HANDLE) {
@@ -15120,6 +15178,8 @@ vk_compositor_destroy(struct xrt_compositor *xc)
 	 * joined at the top of this function, which is what makes that safe.
 	 */
 	comp_hub_d3d11_destroy(&c->split);
+	// v10: a report racing this is the app's error (not after xrDestroySession).
+	comp_tpr_session_destroy(&c->tpr);
 
 	/*
 	 * VK-1b — the plane pass's own objects. The framebuffer is built over the
@@ -17553,6 +17613,15 @@ comp_vk_native_compositor_end_texture_target_locate(struct xrt_compositor *xc)
 #else
 	(void)xc;
 #endif
+}
+
+struct comp_tpr_session *
+comp_vk_native_compositor_get_texture_present_report(struct xrt_compositor *xc)
+{
+	if (xc == NULL) {
+		return NULL;
+	}
+	return vk_comp(xc)->tpr;
 }
 
 bool

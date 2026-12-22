@@ -108,6 +108,8 @@ if((WIN32 OR APPLE OR ANDROID OR (XRT_HAVE_LINUX AND XRT_HAVE_XCB)) AND XRT_HAVE
 			xrt-external-stb
 			# XR_DXR_cursor_depth v5: the runtime-drawn cursor's default look.
 			comp_cursor_look
+			# XR_DXR_win32_window_binding v10: the shared-texture present report.
+			comp_tex_present_report
 		)
 
 	target_include_directories(comp_vk_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)

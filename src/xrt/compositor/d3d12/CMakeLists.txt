@@ -44,6 +44,7 @@ if(WIN32 AND XRT_HAVE_D3D12)
 			comp_xbridge
 			# XR_DXR_cursor_depth v5: the runtime-drawn cursor's default look
 			comp_cursor_look
+			comp_tex_present_report
 			xrt-external-stb
 			d3d12
 			dxgi
