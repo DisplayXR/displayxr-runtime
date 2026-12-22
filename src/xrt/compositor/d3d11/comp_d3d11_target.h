@@ -412,23 +412,29 @@ enum comp_d3d11_target_chain_result
 {
 	//! The target presents on the requested chain (also: it already did).
 	COMP_D3D11_TARGET_CHAIN_SWITCHED = 0,
-	//! A repaint is pacing on the current chain outside the lock; nothing
-	//! was touched. Ask again on the next frame.
+	//! A repaint is pacing on the current chain outside the lock, or the
+	//! chain the previous switch replaced is still on screen (it retires a
+	//! few presents after that switch); nothing was touched. Ask again on the
+	//! next frame.
 	COMP_D3D11_TARGET_CHAIN_BUSY,
-	//! Not switched: the previous chain is kept (restored), or, if even that
-	//! failed, the target is LOST. A failed switch to the opaque chain is
-	//! final for this target; a failed switch to the composed chain that
-	//! restored the opaque one may be asked for again.
+	//! Not switched: the current chain was never released and is kept. A
+	//! failed switch to the opaque chain is final for this target; a failed
+	//! switch to the composed chain may be asked for again.
 	COMP_D3D11_TARGET_CHAIN_FAILED,
 };
 
 /*!
- * Lazy present chain: rebuild the target's chain in place as the composed one
- * (@p composed) or the opaque HWND flip chain, on the same HWND and device,
- * keeping its size, its #2603 present worker and its watchdog. Everything
- * keyed to the old chain goes with it (back buffer, RTV, DComp objects,
- * frame-latency waitable, token ledger, weave-latency ring); the late-weave
- * governor restarts at its base depth.
+ * Lazy present chain: move the target to the composed chain (@p composed) or
+ * the opaque HWND flip chain, on the same HWND and device, keeping its size,
+ * its #2603 present worker and its watchdog. Make before break: the new chain
+ * is built while the old one stays on screen; the next presents go to the new
+ * chain, and the old one is retired from inside a later
+ * @ref comp_d3d11_target_present once the new chain's first frame is on
+ * screen (one WARN: "old ... chain retired after N presents / X ms"), or at a
+ * resize or destroy before that. From the switch on, everything keyed to a
+ * chain belongs to the new one (back buffer, RTV, frame-latency waitable,
+ * token ledger, weave-latency ring); the late-weave governor restarts at its
+ * base depth. The old chain takes no further present, wait or statistics call.
  *
  * Same exclusion as @ref comp_d3d11_target_resize: the caller holds the
  * compositor lock every Present on this target runs under, before the
@@ -437,10 +443,10 @@ enum comp_d3d11_target_chain_result
  * 50 ms for a repaint pacing on the old chain outside that lock, else returns
  * BUSY.
  *
- * A failed build restores the previous chain. Restored COMPOSED, it latches:
- * no further switch is attempted (WARN once). Restored OPAQUE, it does not
- * latch, so the caller can retry the composed chain at a low rate (INFO per
- * failure; the caller warns). The caller logs a switch.
+ * A failed build leaves the current chain as it was (it was never released).
+ * Kept COMPOSED, it latches: no further switch is attempted (WARN once). Kept
+ * OPAQUE, it does not latch, so the caller can retry the composed chain at a
+ * low rate (INFO per failure; the caller warns). The caller logs a switch.
  *
  * @ingroup comp_d3d11
  */

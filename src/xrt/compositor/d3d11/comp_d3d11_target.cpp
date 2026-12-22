@@ -46,6 +46,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(repaint_under_present_hook, "DXR_REPAINT_UNDER_PRESEN
 #include "util/comp_frame_witness.h"
 #include "util/comp_present_hook_win.h"
 #include "util/comp_child_window_win.h"
+#include "util/comp_lazy_transparency.h"
 
 // One in-process D3D11 target per compositor per app process — file-scope
 // harness + late-weave state (mirrors comp_d3d12_target.cpp; the target
@@ -272,6 +273,43 @@ present_watchdog_thread_proc(LPVOID param)
 
 
 /*!
+ * One presentation chain's objects, as the lazy present chain moves them
+ * between the target and its retiring holder. Moving them changes no
+ * reference count.
+ */
+struct target_chain_objs
+{
+	IDXGISwapChain1 *swapchain;
+	IDCompositionDevice *dcomp_device;
+	IDCompositionTarget *dcomp_target;
+	IDCompositionVisual *dcomp_visual;
+	ID3D11Texture2D *back_buffer;
+	ID3D11RenderTargetView *rtv;
+	bool composed;
+	UINT swapchain_flags;
+};
+
+/*!
+ * Lazy present chain, make before break: the chain a switch replaced. It
+ * stays on screen, untouched (no present, wait or statistics call), until the
+ * new chain's first frame is (see target_retire_step); then it is retired.
+ */
+struct target_retiring
+{
+	bool active;
+	//! The old chain (no back buffer or RTV: those are released at the switch).
+	struct target_chain_objs objs;
+	uint64_t switch_ns;
+	uint64_t first_present_ns;
+	//! Successful presents on the new chain since it is on screen.
+	uint32_t presents;
+	//! @ref comp_lazy_present_chain_retire_presents for the new chain.
+	uint32_t presents_needed;
+	//! The new chain's GetLastPresentCount after its first present.
+	UINT first_present_id;
+};
+
+/*!
  * D3D11 target structure.
  */
 struct comp_d3d11_target
@@ -330,6 +368,11 @@ struct comp_d3d11_target
 	bool composed;
 	//! A lazy chain switch failed: never attempt another (one WARN).
 	bool chain_switch_failed;
+	//! The chain a lazy switch replaced, until the new one is on screen.
+	struct target_retiring retiring;
+	//! A composed chain built by a lazy switch: its visual becomes the DComp
+	//! root at its first successful present, so the old chain shows until then.
+	bool dcomp_root_pending;
 
 	//! The device was removed/reset under this chain (see
 	//! @ref comp_d3d11_target_is_device_lost). Latched, never cleared.
@@ -684,9 +727,13 @@ create_rtv(struct comp_d3d11_target *target)
  * only. A lazy chain switch never takes it: there the HWND is ours, and a
  * refusal is a failed switch.
  * @p quiet: no creation logs (a lazy switch logs its own one line).
+ * @p defer_root: composed only: build the visual with its content but do not
+ * make it the DComp root yet. A lazy switch sets the root at the new chain's
+ * first successful present (@ref comp_d3d11_target::dcomp_root_pending), so
+ * the old chain stays visible until the new one has a frame to show.
  */
 static HRESULT
-target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_child, bool quiet)
+target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_child, bool quiet, bool defer_root)
 {
 	DXGI_SWAP_CHAIN_DESC1 desc = {};
 	desc.Width = target->width;
@@ -820,10 +867,10 @@ target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_c
 		if (SUCCEEDED(hr)) {
 			step = "DComp visual setup";
 			hr = target->dcomp_visual->SetContent(target->swapchain);
-			if (SUCCEEDED(hr)) {
+			if (SUCCEEDED(hr) && !defer_root) {
 				hr = target->dcomp_target->SetRoot(target->dcomp_visual);
 			}
-			if (SUCCEEDED(hr)) {
+			if (SUCCEEDED(hr) && !defer_root) {
 				hr = target->dcomp_device->Commit();
 			}
 		}
@@ -891,6 +938,156 @@ target_arm_waitable(struct comp_d3d11_target *target, bool quiet)
 	}
 }
 
+/*
+ *
+ * Lazy present chain, make before break: the chain objects, moved and released.
+ *
+ */
+
+//! Move the target's chain objects out (the target's fields become NULL).
+static struct target_chain_objs
+target_take_chain(struct comp_d3d11_target *target)
+{
+	struct target_chain_objs o = {};
+	o.swapchain = target->swapchain;
+	o.dcomp_device = target->dcomp_device;
+	o.dcomp_target = target->dcomp_target;
+	o.dcomp_visual = target->dcomp_visual;
+	o.back_buffer = target->back_buffer;
+	o.rtv = target->rtv;
+	o.composed = target->composed;
+	o.swapchain_flags = target->swapchain_flags;
+	target->swapchain = nullptr;
+	target->dcomp_device = nullptr;
+	target->dcomp_target = nullptr;
+	target->dcomp_visual = nullptr;
+	target->back_buffer = nullptr;
+	target->rtv = nullptr;
+	return o;
+}
+
+//! Move chain objects back into the target (its fields must be NULL).
+static void
+target_put_chain(struct comp_d3d11_target *target, const struct target_chain_objs *o)
+{
+	target->swapchain = o->swapchain;
+	target->dcomp_device = o->dcomp_device;
+	target->dcomp_target = o->dcomp_target;
+	target->dcomp_visual = o->dcomp_visual;
+	target->back_buffer = o->back_buffer;
+	target->rtv = o->rtv;
+	target->composed = o->composed;
+	target->swapchain_flags = o->swapchain_flags;
+}
+
+//! Release chain objects: RTV and back buffer, then DComp before the
+//! swapchain, as in destroy (the visual holds the chain).
+static void
+target_chain_objs_release(struct target_chain_objs *o)
+{
+	if (o->rtv != nullptr) {
+		o->rtv->Release();
+	}
+	if (o->back_buffer != nullptr) {
+		o->back_buffer->Release();
+	}
+	if (o->dcomp_visual != nullptr) {
+		o->dcomp_visual->Release();
+	}
+	if (o->dcomp_target != nullptr) {
+		o->dcomp_target->Release();
+	}
+	if (o->dcomp_device != nullptr) {
+		o->dcomp_device->Release();
+	}
+	if (o->swapchain != nullptr) {
+		o->swapchain->Release();
+	}
+	*o = {};
+}
+
+/*!
+ * Retire the chain a lazy switch replaced, now. Composed: remove it from the
+ * window first (SetRoot(NULL) + Commit, on a window that still exists), so the
+ * HWND chain under it shows in the same composition. Opaque: release the HWND
+ * flip chain and flush, so its deferred destruction does not keep the window
+ * bound when a later switch creates the next HWND chain on it. If the new
+ * composed chain has not become the root yet (an early retire: resize), it
+ * becomes it here, or the window would show neither chain.
+ *
+ * Caller: the presenting thread, under the compositor lock (present, resize),
+ * or destroy. Never on a wedged target.
+ */
+static void
+target_retire_now(struct comp_d3d11_target *target, const char *why)
+{
+	struct target_retiring *r = &target->retiring;
+	if (!r->active) {
+		return;
+	}
+	const bool window_alive = target->hwnd != nullptr && IsWindow(target->hwnd);
+	if (target->dcomp_root_pending && target->dcomp_target != nullptr && window_alive) {
+		if (SUCCEEDED(target->dcomp_target->SetRoot(target->dcomp_visual))) {
+			target->dcomp_root_pending = false;
+			target->dcomp_device->Commit();
+		}
+	}
+	const bool old_composed = r->objs.composed;
+	if (old_composed && r->objs.dcomp_target != nullptr && window_alive) {
+		r->objs.dcomp_target->SetRoot(nullptr);
+		r->objs.dcomp_device->Commit();
+	}
+	target_chain_objs_release(&r->objs);
+	if (!old_composed) {
+		target->ctx->Flush();
+	}
+	const double ms = (double)(os_monotonic_get_ns() - r->switch_ns) / 1.0e6;
+	U_LOG_W(
+	    "d3d11 target: lazy present chain - old %s chain retired after %u presents / %.1f ms on the new %s "
+	    "chain (%s)",
+	    old_composed ? "composed" : "opaque", r->presents, ms, target->composed ? "composed" : "opaque", why);
+	*r = {};
+}
+
+/*!
+ * After a successful present (and its Commit) on the new chain: count it, and
+ * retire the old chain once the new one's first frame is on screen. Proof on
+ * the opaque HWND chain: its frame statistics show the first present displayed.
+ * Otherwise (composed chain: DComp swapchain statistics are unreliable, see
+ * weave_mark; or statistics not ready) the present count and time floor of
+ * @ref comp_lazy_present_chain_retire_ready. Only the NEW chain is asked.
+ */
+static void
+target_retire_step(struct comp_d3d11_target *target)
+{
+	struct target_retiring *r = &target->retiring;
+	if (!r->active || target->dcomp_root_pending) {
+		return; // the new composed chain is not on screen yet: keep the old one
+	}
+	const uint64_t now_ns = os_monotonic_get_ns();
+	r->presents++;
+	if (r->presents == 1) {
+		r->first_present_ns = now_ns;
+		if (FAILED(target->swapchain->GetLastPresentCount(&r->first_present_id))) {
+			r->first_present_id = 0;
+		}
+	}
+	bool displayed = false;
+	if (!target->composed && r->first_present_id != 0) {
+		DXGI_FRAME_STATISTICS st = {};
+		displayed =
+		    SUCCEEDED(target->swapchain->GetFrameStatistics(&st)) && st.PresentCount >= r->first_present_id;
+	}
+	const double p = g_lw_gov_d3d11.period_ns;
+	const uint64_t period_ns = (p > 1e6 && p < 1e9) ? (uint64_t)p : 0;
+	if (!comp_lazy_present_chain_retire_ready(r->presents, r->presents_needed, displayed,
+	                                          now_ns - r->first_present_ns, period_ns)) {
+		return;
+	}
+	target_retire_now(target, displayed ? "its first frame is on screen (frame statistics)"
+	                                    : "its first frame is latched (present count)");
+}
+
 extern "C" xrt_result_t
 comp_d3d11_target_create(struct comp_d3d11_compositor *c,
                          void *hwnd,
@@ -942,7 +1139,8 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 		    "the transparent look (#833)");
 	}
 
-	if (FAILED(target_build_chain(target, use_transparent, /*allow_child=*/true, /*quiet=*/false))) {
+	if (FAILED(target_build_chain(target, use_transparent, /*allow_child=*/true, /*quiet=*/false,
+	                              /*defer_root=*/false))) {
 		delete target;
 		return XRT_ERROR_D3D;
 	}
@@ -1048,6 +1246,14 @@ comp_d3d11_target_destroy(struct comp_d3d11_target **target_ptr)
 			return;
 		}
 		target_close_present_worker_handles(target);
+	}
+
+	// Lazy present chain: a chain a switch replaced and not yet retired goes
+	// first, without a WARN (teardown). The wedged returns above leave it
+	// allocated with everything else.
+	if (target->retiring.active) {
+		target_chain_objs_release(&target->retiring.objs);
+		target->retiring = {};
 	}
 
 	if (target->rtv != nullptr) {
@@ -1699,9 +1905,22 @@ comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interv
 		return XRT_ERROR_D3D;
 	}
 
+	// Lazy present chain: a composed chain built by a switch goes on screen
+	// with its first frame, in the Commit below (the old chain shows until then).
+	if (target->dcomp_root_pending && target->dcomp_target != nullptr) {
+		if (SUCCEEDED(target->dcomp_target->SetRoot(target->dcomp_visual))) {
+			target->dcomp_root_pending = false;
+		}
+	}
+
 	// DComp path: publish the new frame to dwm.exe. Cheap — IPC of delta state, no GPU work.
 	if (target->dcomp_device != nullptr) {
 		target->dcomp_device->Commit();
+	}
+
+	// Lazy present chain: retire the replaced chain once this one is on screen.
+	if (target->retiring.active) {
+		target_retire_step(target);
 	}
 
 	return XRT_SUCCESS;
@@ -1751,6 +1970,11 @@ comp_d3d11_target_resize(struct comp_d3d11_target *target,
 		return XRT_SUCCESS;
 	}
 
+	// Lazy present chain: a chain a switch replaced is still at the old size.
+	// Drop it before the new one changes size, so no frame of either chain
+	// shows at a size the window no longer has.
+	target_retire_now(target, "resize");
+
 	// #2564: a resize drag's frame cadence must not drive the late-weave
 	// governor (see late_weave_governor::on_resize).
 	if (g_frame_latency_waitable != nullptr) {
@@ -1798,44 +2022,17 @@ comp_d3d11_target_resize(struct comp_d3d11_target *target,
  */
 
 /*!
- * Release the chain (not the target): back buffer + RTV, the DComp
- * visual/target/device, the swapchain, and its frame-latency waitable with
- * every piece of pacing state keyed to that waitable. Then flush, so the
- * deferred destruction of a flip-model chain does not keep the HWND bound
- * when the next chain is created on it. Never on a wedged target.
+ * Everything keyed to the chain the target presented on until now: its
+ * frame-latency waitable and every piece of pacing state tied to that waitable
+ * (#1339 / #1571 / #2564, the same resets destroy does), the join-coverage
+ * verdict (#1456) and the weave->scanout ring, which holds the old chain's
+ * present counts. Run once a lazy switch has built the new chain, before it is
+ * armed: from then on all pacing belongs to the new chain. The old chain's own
+ * semaphore is not touched again (closing our handle to it does not affect it).
  */
 static void
-target_release_chain(struct comp_d3d11_target *target)
+target_reset_chain_pacing(void)
 {
-	target->ctx->OMSetRenderTargets(0, nullptr, nullptr);
-	if (target->rtv != nullptr) {
-		target->rtv->Release();
-		target->rtv = nullptr;
-	}
-	if (target->back_buffer != nullptr) {
-		target->back_buffer->Release();
-		target->back_buffer = nullptr;
-	}
-	// DComp before the swapchain, as in destroy: the visual holds the chain.
-	if (target->dcomp_visual != nullptr) {
-		target->dcomp_visual->Release();
-		target->dcomp_visual = nullptr;
-	}
-	if (target->dcomp_target != nullptr) {
-		target->dcomp_target->Release();
-		target->dcomp_target = nullptr;
-	}
-	if (target->dcomp_device != nullptr) {
-		target->dcomp_device->Release();
-		target->dcomp_device = nullptr;
-	}
-	if (target->swapchain != nullptr) {
-		target->swapchain->Release();
-		target->swapchain = nullptr;
-	}
-
-	// The waitable dies with its chain; nothing is owed against it any more
-	// (#1339 / #1571 / #2564, the same resets destroy does).
 	if (g_frame_latency_waitable != nullptr) {
 		CloseHandle(g_frame_latency_waitable);
 		g_frame_latency_waitable = nullptr;
@@ -1847,40 +2044,9 @@ target_release_chain(struct comp_d3d11_target *target)
 	g_repaint_presents_since_app.store(0, std::memory_order_relaxed);
 	g_lw_ledger_d3d11.reset();
 	g_lw_stage2_d3d11.reset();
-	// #1456: the join-coverage verdict belongs to the chain; and the
-	// weave->scanout ring holds the old chain's present counts.
 	g_weave_latency_d3d11.po_gate_reset();
 	g_weave_latency_d3d11.ring_count = 0;
 	g_weave_latency_d3d11.ring_head = 0;
-
-	target->ctx->Flush();
-}
-
-/*!
- * Build, arm and bind a chain of the given kind on the released target. One
- * retry when the window still refuses (E_ACCESSDENIED: a flip-model chain
- * whose deferred destruction is still pending): clear the context state and
- * flush, as DXGI asks before re-creating a chain on the same HWND. On failure
- * nothing of the new chain is left.
- */
-static HRESULT
-target_rebuild_chain(struct comp_d3d11_target *target, bool composed)
-{
-	HRESULT hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true);
-	if (hr == E_ACCESSDENIED) {
-		target->ctx->ClearState();
-		target->ctx->Flush();
-		hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true);
-	}
-	if (FAILED(hr)) {
-		return hr;
-	}
-	target_arm_waitable(target, /*quiet=*/true);
-	if (create_rtv(target) != XRT_SUCCESS) {
-		target_release_chain(target);
-		return E_FAIL;
-	}
-	return S_OK;
 }
 
 extern "C" bool
@@ -1907,9 +2073,18 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 		        target->composed ? "composed" : "opaque");
 		return COMP_D3D11_TARGET_CHAIN_FAILED;
 	}
+	// The previous switch's old chain is still on screen. A switch back now
+	// would need a second chain of that kind on the window, which the window
+	// refuses (a second topmost DComp target fails with
+	// DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED, a second HWND flip chain with
+	// E_ACCESSDENIED). It retires within a few presents: ask again then.
+	if (target->retiring.active) {
+		return COMP_D3D11_TARGET_CHAIN_BUSY;
+	}
 
-	// A repaint pacing on the old chain outside the lock: let it finish
-	// (it is bounded to about three periods), or try again next frame.
+	// A repaint pacing on the current chain outside the lock: let it finish
+	// (it is bounded to about three periods), or try again next frame. The
+	// pacing state moves to the new chain below.
 	const uint64_t wait_start_ns = os_monotonic_get_ns();
 	while (g_pace_holds.load(std::memory_order_acquire) > 0) {
 		if (os_monotonic_get_ns() - wait_start_ns > 50ULL * U_TIME_1MS_IN_NS) {
@@ -1918,50 +2093,82 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 		os_nanosleep(U_TIME_1MS_IN_NS);
 	}
 
+	/*
+	 * Make before break. The current chain stays alive and on screen while the
+	 * new one is built next to it on the same window: an HWND flip chain and a
+	 * topmost DComp target coexist on one HWND, in either order. A new composed
+	 * chain becomes the DComp root only at its first present; a new HWND chain
+	 * sits under the old composed visual, which covers it (its content is
+	 * opaque, that is why we switch) until it is retired.
+	 */
 	const bool from = target->composed;
-	target_release_chain(target);
-	const HRESULT hr = target_rebuild_chain(target, composed);
-	if (SUCCEEDED(hr)) {
-		// The new chain starts at the governor's base depth (its waitable
-		// was just set to it), with no saturation history: the old chain's
-		// cadence says nothing about this one.
-		g_lw_gov_d3d11.effective = g_lw_gov_d3d11.base_latency();
-		g_lw_gov_d3d11.on_wait_timeout();
-		return COMP_D3D11_TARGET_CHAIN_SWITCHED;
+	target->ctx->OMSetRenderTargets(0, nullptr, nullptr);
+	struct target_chain_objs old = target_take_chain(target);
+	HRESULT hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true, /*defer_root=*/true);
+	if (hr == E_ACCESSDENIED) {
+		// The window still holds an HWND flip chain retired by an earlier
+		// switch (deferred destruction): clear the context state and flush,
+		// as DXGI asks before re-creating a chain on the same HWND, and retry.
+		target->ctx->ClearState();
+		target->ctx->Flush();
+		hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true, /*defer_root=*/true);
 	}
-
-	const HRESULT hr_back = target_rebuild_chain(target, from);
-	if (FAILED(hr_back)) {
-		target->chain_switch_failed = true;
-		// Nothing to present on. Latch lost: acquire/present fail fast and
-		// the session is reported lost, never a call on a NULL chain.
-		target->device_lost = true;
-		target->lost_last_log_ns = os_monotonic_get_ns();
-		target->lost_frames_skipped = 0;
-		U_LOG_E(
-		    "d3d11 target: lazy present chain - building the %s chain failed (hr=0x%08x) and restoring "
-		    "the %s chain failed too (hr=0x%08x); the target is treated as LOST and the session ends",
-		    composed ? "composed" : "opaque", (unsigned)hr, from ? "composed" : "opaque", (unsigned)hr_back);
+	if (SUCCEEDED(hr) && create_rtv(target) != XRT_SUCCESS) {
+		struct target_chain_objs failed_new = target_take_chain(target);
+		target_chain_objs_release(&failed_new);
+		hr = E_FAIL;
+	}
+	if (FAILED(hr)) {
+		// Nothing of the new chain is left, and the old one was never
+		// released: it stays, with its pacing state untouched.
+		target_put_chain(target, &old);
+		if (from) {
+			// Still on the composed chain, which presents any content
+			// correctly: keep it for the session.
+			target->chain_switch_failed = true;
+			U_LOG_W(
+			    "d3d11 target: lazy present chain - building the opaque chain failed (hr=0x%08x); the "
+			    "composed chain is kept for the rest of the session",
+			    (unsigned)hr);
+		} else {
+			// Still on the opaque chain while the content wants the composed
+			// one: no latch, the caller retries at a low rate and warns once
+			// (INFO here: a retry fails at most about once a second).
+			U_LOG_I(
+			    "d3d11 target: lazy present chain - building the composed chain failed (hr=0x%08x); the "
+			    "opaque chain is kept",
+			    (unsigned)hr);
+		}
 		return COMP_D3D11_TARGET_CHAIN_FAILED;
 	}
+
+	// From here every present, wait and statistics call is on the new chain.
+	target_reset_chain_pacing();
+	target_arm_waitable(target, /*quiet=*/true);
+	// The new chain starts at the governor's base depth (its waitable was
+	// just set to it), with no saturation history: the old chain's cadence
+	// says nothing about this one.
 	g_lw_gov_d3d11.effective = g_lw_gov_d3d11.base_latency();
 	g_lw_gov_d3d11.on_wait_timeout();
-	if (from) {
-		// Back on the composed chain, which presents any content correctly:
-		// keep it for the session.
-		target->chain_switch_failed = true;
-		U_LOG_W(
-		    "d3d11 target: lazy present chain - building the opaque chain failed (hr=0x%08x); the composed "
-		    "chain is restored and kept for the rest of the session",
-		    (unsigned)hr);
-	} else {
-		// Back on the opaque chain while the content wants the composed one:
-		// no latch, the caller retries at a low rate and warns once (INFO
-		// here: a retry fails at most about once a second).
-		U_LOG_I(
-		    "d3d11 target: lazy present chain - building the composed chain failed (hr=0x%08x); the opaque "
-		    "chain is restored",
-		    (unsigned)hr);
+
+	// The old chain's back buffer and RTV are never drawn again; the chain
+	// itself keeps showing its last frame until it is retired.
+	if (old.rtv != nullptr) {
+		old.rtv->Release();
+		old.rtv = nullptr;
 	}
-	return COMP_D3D11_TARGET_CHAIN_FAILED;
+	if (old.back_buffer != nullptr) {
+		old.back_buffer->Release();
+		old.back_buffer = nullptr;
+	}
+	struct target_retiring *r = &target->retiring;
+	*r = {};
+	r->active = true;
+	r->objs = old;
+	r->switch_ns = os_monotonic_get_ns();
+	const bool waitable = (target->swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+	const int lat = g_lw_gov_d3d11.effective;
+	r->presents_needed = comp_lazy_present_chain_retire_presents(waitable, lat > 0 ? (uint32_t)lat : 1u);
+	target->dcomp_root_pending = composed;
+	return COMP_D3D11_TARGET_CHAIN_SWITCHED;
 }
