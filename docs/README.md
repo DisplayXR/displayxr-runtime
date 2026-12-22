@@ -25,6 +25,7 @@ Build apps for 3D displays using the OpenXR standard.
 - **[App Classes](getting-started/app-classes.md)** — handle, texture, hosted, IPC — which one to use
 - **[Your First Handle App](getting-started/first-handle-app.md)** — tutorial walkthrough
 - **[Ship a Manifest](getting-started/ship-a-manifest.md)** — make your app discoverable on every workspace controller, OEM shell, and showcase in the ecosystem with a 30-second JSON file + optional 3D logo
+- **[Depth and convergence](guides/depth-and-convergence.md)** — what to put on the screen plane and how much depth to use, for apps, engines, web pages and 2D-to-3D conversion
 - **[Troubleshooting](getting-started/troubleshooting.md)** — symptom → cause → fix for the field-confirmed pitfalls (app hangs at startup / VPN Winsock LSP, "Failed to initialize OpenXR", Vulkan crashes, eye-tracking/camera, wrong runtime loads); start with `displayxr-cli selftest`
 - **[FAQ](getting-started/faq.md)** — conceptual questions: what DisplayXR is, supported displays/OSes/graphics APIs, do I need hardware to develop, multiview vs stereo, engines, license, relation to Monado
 
