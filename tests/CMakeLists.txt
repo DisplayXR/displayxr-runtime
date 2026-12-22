@@ -28,6 +28,7 @@ set(tests
     tests_view_rig_follow
     tests_camera_rig_disparity
     tests_mirror_calib
+    tests_mirror_pose
     tests_vec3_angle
     tests_u_multi_display
     tests_dp_weave_scope
@@ -761,6 +762,13 @@ target_link_libraries(tests_view_rig_follow PRIVATE aux_math)
 target_link_libraries(tests_camera_rig_disparity PRIVATE aux_math)
 # Mirror-alignment camera-pose calibration solver (tracking-provider-discovery.md, "Camera pose calibration").
 target_link_libraries(tests_mirror_calib PRIVATE aux_math)
+# Mirror pattern camera calibration (tracking-provider-discovery.md, "Mirror pattern calibration"):
+# the solver (math/m_mirror_pose.h) and the observation file reader, on synthetic sets and on files
+# from tools/tracking_rig/mirror_sim.py (tests/fixtures/gen_mirror_pose_fixtures.py writes them).
+target_link_libraries(tests_mirror_pose PRIVATE aux_math aux_util)
+target_compile_definitions(
+	tests_mirror_pose PRIVATE "MIRROR_POSE_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mirror_pose\""
+	)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)
@@ -1274,6 +1282,30 @@ if(TARGET tests_oxr_view_space)
 				)
 		endif()
 	endif()
+	# Mirror pattern calibration: the solve verb on simulator files (no camera, nothing stored).
+	if(TARGET cli)
+		set(_mirror_fixtures "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mirror_pose")
+		add_test(NAME tracking_calibrate_mirror_cli_solve
+		         COMMAND $<TARGET_FILE:cli> tracking calibrate mirror solve --in
+		                 ${_mirror_fixtures}/default_seed1.json --json
+		         )
+		set_tests_properties(
+			tracking_calibrate_mirror_cli_solve
+			PROPERTIES PASS_REGULAR_EXPRESSION
+			           "\"ok\":[ \t]*true.*\"solver_mode\":[ \t]*\"m\".*\"intrinsics\":.*\"pose_sigma\":"
+			)
+		# Too little tilt: refused (exit code 2), and the intrinsics are null.
+		add_test(NAME tracking_calibrate_mirror_cli_refused
+		         COMMAND $<TARGET_FILE:cli> tracking calibrate mirror solve --in ${_mirror_fixtures}/low_tilt.json
+		                 --json
+		         )
+		set_tests_properties(
+			tracking_calibrate_mirror_cli_refused
+			PROPERTIES PASS_REGULAR_EXPRESSION "\"ok\":[ \t]*false.*\"status\":[ \t]*\"rejected_set\""
+			           FAIL_REGULAR_EXPRESSION "\"intrinsics\":[ \t]*{"
+			)
+	endif()
+
 	add_test(NAME tests_oxr_view_space_no_input_providers
 		 COMMAND tests_oxr_view_space "[tracking_props_noproviders]" --success --allow-running-no-tests
 		)

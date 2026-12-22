@@ -774,6 +774,8 @@ print_usage(void)
 	P("                               Clear one / every per-screen viewer-tracking setting.\n");
 	P("  calibrate --screen <key> --watch --json | solve --in <f> | apply --screen <k> --camera <k> --pose <p>\n");
 	P("                               Camera-pose calibration (mirror alignment); 'tracking calibrate help'.\n");
+	P("  calibrate mirror solve --in <f>\n");
+	P("                               Mirror pattern calibration: solve an observation file (stores nothing).\n");
 	cli_component_options_usage(&(const struct cli_component_class){.verb = "tracking",
 	                                                                .noun = "viewer-tracking provider",
 	                                                                .cls = target_tracking_plugin_component_class(),
