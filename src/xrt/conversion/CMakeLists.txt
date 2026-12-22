@@ -94,3 +94,37 @@ else()
 	# #2195: libcurl is dlopen()ed at run time, never linked.
 	target_link_libraries(conv_store PRIVATE ${CMAKE_DL_LIBS})
 endif()
+
+# ADR-053 P5 (Android): the conversion link -- the wire between a client
+# (`:dxrN`, an in-process session) and the process that owns the core (the
+# runtime APK's `:conversion` service), its server over conv_core and its
+# client. POSIX sockets: built on Android, Linux and macOS (the host tests run
+# the whole link over a socketpair with the SHM buffer kind). The buffer kind
+# is AHardwareBuffer on Android, shared memory elsewhere. Docs:
+# docs/roadmap/android-lift.md.
+if(NOT WIN32)
+	add_library(
+		conv_link STATIC
+		conv_link_buffer.h
+		conv_link_client.c
+		conv_link_client.h
+		conv_link_server.c
+		conv_link_server.h
+		conv_link_wire.c
+		conv_link_wire.h
+		)
+	add_library(displayxr::conversion_link ALIAS conv_link)
+	target_link_libraries(conv_link PUBLIC conv_runtime aux_util)
+	if(ANDROID)
+		target_sources(conv_link PRIVATE conv_link_buffer_ahb.c)
+		# AHardwareBuffer_* (incl. the unix-socket transfer) live in libnativewindow (API 26+).
+		target_link_libraries(conv_link PUBLIC ${ANDROID_LIBRARY} nativewindow)
+	else()
+		target_sources(conv_link PRIVATE conv_link_buffer_shm.c)
+		find_package(Threads REQUIRED)
+		target_link_libraries(conv_link PUBLIC Threads::Threads)
+		if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_link_libraries(conv_link PUBLIC rt) # shm_open on older glibc
+		endif()
+	endif()
+endif()
