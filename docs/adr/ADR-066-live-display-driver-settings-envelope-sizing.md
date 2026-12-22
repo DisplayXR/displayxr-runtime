@@ -10,8 +10,8 @@ related: [ADR-010, ADR-020, ADR-022, ADR-028, ADR-030, ADR-041, ADR-047, ADR-051
 **Status:** Accepted (2026-11-23); C1 (per-screen 3D modes, applied live) and Part B (per-screen
 viewer tracking) implemented 2026-11-24, after runtime v2.70.5 (the QA build) was tagged; C2/C3
 (swapchain recreation) are **not planned**, see [Amendment 2](#amendment-2-2026-11-28-no-swapchain-recreation-c2c3-not-planned). [Amendment 1](#amendment-1-2026-11-25-leiasr-multi-viewer-is-a-declared-3d-entry) (2026-11-25) reverses C1.5's
-"multi-viewer stays a driver setting": the vendor plug-in declares "LeiaSR multi-viewer" as a
-second 3D entry where the installed SR runtime can weave it.
+"multi-viewer stays a driver setting": the vendor plug-in declares "LeiaSR multi-viewer" (named
+"Multi-viewer" since 2026-12-21) as a second 3D entry where the installed SR runtime can weave it.
 
 **What it changes in other ADRs:**
 
@@ -916,6 +916,16 @@ them.
    for an IPC client) or on a live remap (C1.9). Nothing is woven before that, so nothing is drawn
    wrong today. Until then the driver must not assume that slot 1 is its own configured default:
    any state it keeps per entry starts from that default and is corrected by the first `OUTPUT_MODE`.
+
+**Entry names (2026-12-21).** The two 3D entries of the three-entry list are now named
+`Default (primary viewer)` (choice name `default_primary_viewer`, was `LeiaSR` / `leiasr`) and
+`Multi-viewer` (`multi_viewer`, was `LeiaSR multi-viewer` / `leiasr_multi_viewer`)
+([displayxr-leia-plugin#700](https://github.com/DisplayXR/displayxr-leia-plugin/pull/700)). What
+each weaves is unchanged. The two-entry list keeps `LeiaSR`. The runtime matches a stored choice by
+the entry's name only (`u_rendering_mode_matches_choice`), so a choice stored under an old name names
+no entry of the three-entry list: the runtime logs one WARN and maps slot 1 to the plug-in's default
+entry, and a user who had chosen multi-viewer for a screen chooses `Multi-viewer` again. The text
+above keeps the names this amendment was written with.
 
 ## Amendment 2 (2026-11-28): no swapchain recreation (C2/C3 not planned)
 

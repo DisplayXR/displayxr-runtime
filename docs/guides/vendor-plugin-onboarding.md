@@ -352,7 +352,7 @@ slot 1 is the entry your `get_property(CONFIGURED_3D_MODE)` answers from your cu
 (sim-display's `OUTPUT`). Which entry slot 1 maps to reaches you through `set_property(OUTPUT_MODE)`
 in your own numbering; mark an entry that needs a restart with `XRT_RENDERING_MODE_FLAG_START_UP_ONLY`
 and put it last. A weaver variant that changes no geometry belongs in the list too when the user
-should pick it per screen: the Leia plug-in's "LeiaSR multi-viewer" entry is one (ADR-066
+should pick it per screen: the Leia plug-in's "Multi-viewer" entry is one (ADR-066
 Amendment 1). A setting that is not a mode (a tuning value) stays a setting. A kind with more
 than two views is an *inspection* kind: stereo apps cannot fill it and fall back to 2D.
 
