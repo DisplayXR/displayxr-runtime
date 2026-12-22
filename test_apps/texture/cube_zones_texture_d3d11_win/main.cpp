@@ -32,6 +32,12 @@
  *    declared output rect is superseded by zones → full window), so NO
  *    xrSetSharedTextureOutputRectDXR / 2D-surround is needed for the zones
  *    path. The app simply binds the shared texture, submits zones, presents.
+ *  - CUBE_TEXTURE_PRESENT_REPORT=vsync|swap (default off): after each Present
+ *    it reports the frame to the runtime with xrReportTextureTargetPresentDXR
+ *    (XR_DXR_win32_window_binding v10) — the time it took the woven pixels
+ *    (the blit that reads the shared texture) and when they reached the
+ *    screen: the vblank DXGI latched the flip at (IDXGISwapChain::
+ *    GetFrameStatistics, `vsync`) or the time Present returned (`swap`).
  *  - Autonomous verification: it reads the shared texture back to a PNG via
  *    stbi_write_png after a warmup gate (~frame 150) so the captured texture
  *    reflects what the texture app actually received (see DXR_TEXDUMP below).
@@ -182,6 +188,130 @@ static int PresentInterval() {
         v = (e != nullptr && e[0] == '0') ? 0 : 1;
     }
     return v;
+}
+
+// ---------------------------------------------------------------------------
+// XR_DXR_win32_window_binding v10: the texture target present report
+// ---------------------------------------------------------------------------
+//
+// CUBE_TEXTURE_PRESENT_REPORT=vsync|swap (anything else, or unset: off). The
+// runtime measures weave->screen from these reports and hands the display
+// processor a horizon; without them it gets none. Times are raw QPC in ns
+// (ticks * (1e9 / frequency), integer ratio, like the runtime), NOT XrTime.
+
+enum class PresentReportMode { Off, Vsync, Swap };
+
+static PresentReportMode GetPresentReportMode() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("CUBE_TEXTURE_PRESENT_REPORT");
+        if (e != nullptr && _stricmp(e, "vsync") == 0) {
+            v = (int)PresentReportMode::Vsync;
+        } else if (e != nullptr && _stricmp(e, "swap") == 0) {
+            v = (int)PresentReportMode::Swap;
+        } else {
+            v = (int)PresentReportMode::Off;
+        }
+    }
+    return (PresentReportMode)v;
+}
+
+static int64_t NsPerQpcTick() {
+    static int64_t v = 0;
+    if (v == 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        v = 1000000000LL / f.QuadPart;
+        if (v == 0) v = 1;
+    }
+    return v;
+}
+
+static int64_t QpcNs() {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return c.QuadPart * NsPerQpcTick();
+}
+
+struct PresentReportState {
+    PFN_xrReportTextureTargetPresentDXR report = nullptr;
+    bool resolved = false;
+    bool loggedFirst = false;
+    // vsync: the last presents still waiting for their statistics,
+    // keyed by the swapchain's present count.
+    struct Pending { UINT presentCount; int64_t sampleNs; };
+    Pending pending[16] = {};
+    uint32_t pendingNext = 0;
+    UINT lastReportedCount = 0;
+    uint64_t reported = 0, statsFailed = 0;
+};
+static PresentReportState g_presentReport;
+
+static void ReportPresentEntry(XrSession session, int64_t sampleNs, int64_t presentNs,
+                               XrWin32TextureTargetPresentKindDXR kind) {
+    PresentReportState& pr = g_presentReport;
+    XrWin32TextureTargetPresentReportDXR rep = {XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR};
+    rep.entryCount = 1;
+    rep.entries[0].sampleTimeNs = sampleNs;
+    rep.entries[0].presentTimeNs = presentNs;
+    rep.entries[0].kind = kind;
+    XrResult r = pr.report(session, &rep);
+    pr.reported++;
+    if (!pr.loggedFirst) {
+        pr.loggedFirst = true;
+        LOG_INFO("present report: first entry sent (%s, sample->present %.2f ms), result %d",
+                 kind == XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_VSYNC_LATCHED_DXR ? "vsync" : "swap",
+                 (double)(presentNs - sampleNs) / 1e6, (int)r);
+    }
+}
+
+// After Present: report this frame (swap) or the newest present whose latched
+// vblank DXGI now knows (vsync). @p sampleNs is when the blit that read the
+// shared texture was issued.
+static void ReportPresent(XrSessionManager& xr, IDXGISwapChain1* swapchain, int64_t sampleNs) {
+    const PresentReportMode mode = GetPresentReportMode();
+    if (mode == PresentReportMode::Off || swapchain == nullptr || xr.session == XR_NULL_HANDLE) return;
+    PresentReportState& pr = g_presentReport;
+    if (!pr.resolved) {
+        pr.resolved = true;
+        XrResult r = xrGetInstanceProcAddr(xr.instance, "xrReportTextureTargetPresentDXR",
+                                           (PFN_xrVoidFunction*)&pr.report);
+        if (XR_FAILED(r) || pr.report == nullptr) {
+            pr.report = nullptr;
+            LOG_WARN("present report: xrReportTextureTargetPresentDXR not available (%d) - "
+                     "CUBE_TEXTURE_PRESENT_REPORT ignored (runtime older than win32_window_binding v10)",
+                     (int)r);
+        } else {
+            LOG_INFO("present report: on (%s)", mode == PresentReportMode::Vsync ? "vsync" : "swap");
+        }
+    }
+    if (pr.report == nullptr) return;
+
+    if (mode == PresentReportMode::Swap) {
+        ReportPresentEntry(xr.session, sampleNs, QpcNs(), XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_SWAP_RETURNED_DXR);
+        return;
+    }
+
+    UINT count = 0;
+    if (SUCCEEDED(swapchain->GetLastPresentCount(&count))) {
+        pr.pending[pr.pendingNext % 16] = {count, sampleNs};
+        pr.pendingNext++;
+    }
+    DXGI_FRAME_STATISTICS st = {};
+    if (FAILED(swapchain->GetFrameStatistics(&st)) || st.SyncQPCTime.QuadPart == 0) {
+        // Not yet known, or disjoint (a mode change): try again after the next present.
+        pr.statsFailed++;
+        return;
+    }
+    if (st.PresentCount == pr.lastReportedCount) return;
+    for (const auto& p : pr.pending) {
+        if (p.presentCount == st.PresentCount && p.sampleNs != 0) {
+            pr.lastReportedCount = st.PresentCount;
+            ReportPresentEntry(xr.session, p.sampleNs, st.SyncQPCTime.QuadPart * NsPerQpcTick(),
+                               XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_VSYNC_LATCHED_DXR);
+            return;
+        }
+    }
 }
 
 // Autonomous-verification dump (DXR_TEXDUMP). "1" or empty-but-present →
@@ -797,9 +927,14 @@ static void PresentAndMaybeDump(RenderState& rs) {
         // process-wide dxr::RenderSceneLinear() flag, not on this view's format, so
         // it would DARKEN a UNORM target.
         renderer.context->ClearRenderTargetView(rs.appBackBufferRTV.Get(), clearColor);
+        // v10 present report: the woven pixels are taken by the blit below.
+        const int64_t sampleNs = QpcNs();
         BlitSharedTextureToBackBuffer(renderer, rs.appBackBufferRTV.Get(),
                                       g_windowWidth, g_windowHeight);
-        if (rs.appSwapchain) rs.appSwapchain->Present(PresentInterval(), 0);
+        if (rs.appSwapchain) {
+            rs.appSwapchain->Present(PresentInterval(), 0);
+            ReportPresent(*rs.xr, rs.appSwapchain.Get(), sampleNs);
+        }
     }
 
     // One-shot DXR_TEXDUMP at the warmup gate (HUD/zones are active by then).
