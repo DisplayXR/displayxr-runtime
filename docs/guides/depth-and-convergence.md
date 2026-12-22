@@ -90,6 +90,9 @@ the rule needs no metric scale. Two consequences:
   not metres.
 - **Metric depth is not a comfort limit.** A real scene is metres deep; shown at full scale in a
   small window it exceeds the comfort zone. Fit it like any other content.
+- **Metric depth can also give too little.** A mapping that keeps real proportions gives depth in
+  proportion to the scene's range in diopters (`1/nearest - 1/farthest`). A room has about one
+  diopter; a street seen from 5 m has under 0.2, and comes out nearly flat. Check both ends.
 
 A provider must declare what its depth is (`XRT_CONV_DEPTH_*`). A relative depth that is not nearness
 cannot be converted, and must not be passed off as nearness.
@@ -139,8 +142,15 @@ runs them to show it still agrees.
 
 1. **Object placement.** One third of the depth range (§2) and the 75th area percentile are both in
    use, and both were accepted on panels, on different objects. They need one side-by-side test.
-2. **Amount for metric conversion.** Providers may give a metric model several times the depth of a
-   relative one for the same picture. The default for both should come from §5.
+   Measured with the checker on 14 models: on compact models the two differ by 1 to 3 mm of
+   disparity; on a model with a large flat face toward the viewer (a watch) the percentile puts
+   that face on the glass. A plane read once at load drifts as the object turns, and this moves the
+   share in front more than the choice between the two rules does.
+2. **Amount for metric conversion.** With a provider's metric mapping the amount follows the scene,
+   where a relative model gives every picture the same. Measured on 7 photographs: somewhat more
+   than relative indoors (1.3 to 1.5 times), much less for distant outdoor scenes (0.15 to 0.35
+   times, nearly flat). These numbers come from public depth models run through the provider's
+   mapping, not from the shipped converter. The default for both should come from §5.
 3. **Default amount for conversion.** The runtime's view synthesis defaults to a total of 2.5 % of
    the width, whatever the screen. It should follow the viewing distance and the user's preference.
 
