@@ -15,6 +15,12 @@ if(XRT_MODULE_CLI)
 	add_subdirectory(cli)
 endif()
 
+# displayxr-depth-check: the checker for docs/guides/depth-and-convergence.md
+# (pure C over the runtime's own placement code; a developer tool, not installed).
+if(NOT ANDROID AND TARGET conv_runtime)
+	add_subdirectory(depth_check)
+endif()
+
 # VK_LAYER_DXR_queue_lock (#902): per-queue submit serialization for the #868
 # late-weave repaint on single-graphics-queue GPUs (Intel iGPUs, AMD). On
 # Android (#1905) it builds as libVkLayer_DXR_queue_lock.so — same per-queue

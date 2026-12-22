@@ -165,3 +165,6 @@ _apkchk/
 
 # Results of tools/tracking_rig/mirror_capture: measurements of a real machine
 mirror-runs/
+
+# scripts/build_depth_check.sh output
+build-depth-check/
