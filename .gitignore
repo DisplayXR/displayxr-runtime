@@ -162,3 +162,6 @@ _apkchk/
 
 # ADR-060 first-run snapshots (scripts/adr060_r2_first_run.sh)
 /_adr060_snapshot_*/
+
+# Results of tools/tracking_rig/mirror_capture: measurements of a real machine
+mirror-runs/

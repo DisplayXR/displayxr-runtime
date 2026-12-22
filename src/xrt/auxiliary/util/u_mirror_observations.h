@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  Reader for the mirror pattern calibration's observation file
+ * @brief  Reader and writer for the mirror pattern calibration's observation file
  *         (`displayxr-mirror-observations`, version 1): marker corners per
  *         view, never camera frames.
  *
@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +66,20 @@ struct u_mirror_observations
  */
 bool
 u_mirror_observations_parse(const char *json_text, struct u_mirror_observations *out, char *why, size_t why_size);
+
+/*!
+ * The file text for @p obs: what @ref u_mirror_observations_parse reads back.
+ * Everything comes from @p obs, the pattern and the views from its `input`
+ * (the ruler check names `ruler_marker_id`; its expected size is worked out
+ * from the pattern). @p capture_ns holds one time per view, or NULL;
+ * @p line_ns is the row time, 0 = unknown; @p generator may be NULL. NULL when
+ * out of memory or when the parser would refuse the result. Free with free().
+ */
+char *
+u_mirror_observations_format(const struct u_mirror_observations *obs,
+                             const int64_t *capture_ns,
+                             double line_ns,
+                             const char *generator);
 
 #ifdef __cplusplus
 }
