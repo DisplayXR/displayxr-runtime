@@ -38,6 +38,7 @@ Moved here from `CLAUDE.md`. Add a row when a new document answers a question th
 | Let a transparent app render behind the display plane / rear depth budget (plain-language explainer first) | `docs/architecture/rear-depth-budget.md` → `docs/adr/ADR-040-rear-depth-budget.md` → `docs/specs/extensions/XR_DXR_depth_budget.md` |
 | `PRIMARY_STEREO` vs `PRIMARY_MULTIVIEW_DXR` — which view configuration an app should begin, what each reports at `xrEnumerateViewConfigurationViews` / `xrLocateViews` / `xrEndFrame`, the under-submit contract, and the `DXR_VIEW_CONFIG_LEGACY` switch | `docs/reference/view-configuration-model.md` |
 | Decide what sits on the screen plane and how much depth to use: convergence for objects, worlds, stereo pairs and 2D-to-3D conversion (metric or relative depth) | `docs/guides/depth-and-convergence.md` |
+| Check a depth map, a stereo pair or a model against those rules (what lands on the glass, mm and diopters in front and behind); test vectors for ports of the rules | `src/xrt/targets/depth_check/README.md` |
 | Kooima projection math | `docs/architecture/kooima-projection.md` |
 | Compositor pipeline | `docs/architecture/compositor-pipeline.md` |
 | Swapchain model / canvas | `docs/specs/runtime/swapchain-model.md` |
