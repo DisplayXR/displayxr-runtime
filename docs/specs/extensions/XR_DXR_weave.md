@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | **Extension Name** | `XR_DXR_weave` |
-| **Spec Version** | 17 |
+| **Spec Version** | 25 |
 | **Extension Type** | Instance extension (service path — Windows/D3D11, macOS/comp_multi-Vulkan #759, Android/comp_multi-Vulkan #1036, desktop Linux/comp_multi-Vulkan dma-buf #1699 when the service carries its engine; the snap and its bulk grid form also work in-process on desktop Linux, §5c / #1588 / #1723) |
 | **Header** | `src/external/openxr_includes/openxr/XR_DXR_weave.h` (canonical; auto-syncs to `displayxr-extensions`) |
 | **Status** | Provisional (`1004999190–198` type block, pending Khronos registry; `199` reserved, see §2c; v9+ additions in a fresh `1004999240–249` decade — 240 v9, 241–245 v10, 246 v11, 247–248 v12) |
@@ -546,8 +546,9 @@ the refresh rate, so a constant is wrong in both directions at once.
 | | |
 |---|---|
 | what an entry says | "the frame for which you returned `fenceValue` F was presented at time T" — F from an **earlier** submit on this session, never the one carrying the report |
-| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`. Report the vertical blank at which the frame's flip was latched, never the time `Present` was called. A caller holding another clock does not send it |
-| which frames | only frames the platform actually reported a present time for. A dropped or replaced frame is never reported; no estimates |
+| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`. A caller holding another clock does not send it |
+| which time | the vertical blank at which the frame's flip was latched, when the platform reports one (kind `VSYNC_LATCHED`, the default). A present-owner whose platform reports none may report its own measured time that the present completed, and says so with `XrWeaveSubmitPresentFeedbackKindDXR` (v25, §5b-feedback-kind). Never a default constant, a filtered value or a latency |
+| which frames | only frames whose time was actually measured. A dropped or replaced frame is never reported |
 | how many, how often | 0..4 entries per submit, each frame at most once, any order, any lag (the runtime remembers the last 64 submits). A caller may stop and resume at any time |
 | failure | none. An unusable entry (unknown or already-reported `fenceValue`, a time not after the weave start, an interval above 500 ms) is counted and dropped. Only `entryCount` > 4 is `XR_ERROR_VALIDATION_FAILURE` |
 | who predicts | **the runtime.** The caller hands over raw timestamps; it never sends a latency, a filtered value or a guess |
@@ -575,6 +576,59 @@ the refresh rate, so a constant is wrong in both directions at once.
   ignored and nothing is published. Logs, all tagged `#206`: one WARN for the switch, one WARN for
   a session's first accepted report, and an INFO summary every 5 s (count, median, min, max,
   rejected).
+
+### 5b-feedback-kind. Present time kind (v25)
+
+```c
+#define XR_TYPE_WEAVE_SUBMIT_PRESENT_FEEDBACK_KIND_DXR ((XrStructureType)1004999296)
+
+typedef enum XrWeavePresentTimeKindDXR {
+    XR_WEAVE_PRESENT_TIME_KIND_VSYNC_LATCHED_DXR = 1, // the latched vblank (the pre-v25 contract)
+    XR_WEAVE_PRESENT_TIME_KIND_SWAP_RETURNED_DXR = 2, // the present returned, or the GPU finished it
+    XR_WEAVE_PRESENT_TIME_KIND_DRAW_ISSUED_DXR   = 3, // only the draw that shows it was issued
+    XR_WEAVE_PRESENT_TIME_KIND_MAX_ENUM_DXR      = 0x7FFFFFFF
+} XrWeavePresentTimeKindDXR;
+
+typedef struct XrWeaveSubmitPresentFeedbackKindDXR { // chain on XrWeaveSubmitInfoDXR::next
+    XrStructureType           type;
+    const void*               next;
+    XrWeavePresentTimeKindDXR kind; // what the entries' actualPresentTimeNs are
+} XrWeaveSubmitPresentFeedbackKindDXR;
+```
+
+The values are those of `XR_DXR_win32_window_binding`'s texture-target present report
+(`XrWin32TextureTargetPresentKindDXR`), in meaning and number.
+
+**Why.** Until v25 a report had to be the vertical blank at which the flip was latched, and the
+runtime uses that: reported times are vsyncs, so their spacings give the refresh period and each
+weave is aimed at the vsync it is predicted to hit (the grid and the queue predictors). A
+present-owner whose presents are immediate flips (a Vulkan `MAILBOX` swapchain) gets no such
+time from its platform; it can only measure when its present returned or its GPU finished it.
+Those times are spread over the refresh period. Measured on a 60 Hz panel, the service locked a
+grid of a false period (22.5 ms) from them, and the grid's per-weave target was wrong on 23-43 %
+of weaves while the median interval was exact.
+
+**Contract.**
+
+| | |
+|---|---|
+| absent | `VSYNC_LATCHED`: exactly the pre-v25 behaviour |
+| `VSYNC_LATCHED` | the configured predictor (Windows: the grid by default, `DXR_WEAVE_PF_QUEUE` / `DXR_WEAVE_PF_GRID` as before; Android: queue, else grid, else median) |
+| `SWAP_RETURNED`, `DRAW_ISSUED` | the **median** weave-to-present interval of the session's recent frames, whatever `DXR_WEAVE_PF_*` / `debug.dxr.weave_pf_*` say. No refresh period is taken from the reports. The grid and the queue are still computed and scored in the 5 s summary lines, never published, and the "horizon now on the panel's vsync grid" WARN is not logged |
+| v23 display time | `displayTime` = weave start + that median; `refreshPeriod` = the panel's own refresh period on Windows, 0 on Android; `nextDisplayTime` as §5b-display-time with that period |
+| a change of kind | restarts the estimate: everything learned is dropped, the weaves not reported yet stay and their reports resolve, and nothing is published until three reports of the new kind are in. Keep one kind per session |
+| validation | `kind` outside the three values: `XR_ERROR_VALIDATION_FAILURE`. Without feedback entries the struct has no effect |
+| logs | one WARN when a route first receives a kind that is not `VSYNC_LATCHED`; the Windows summary line names the kind and counts the restarts |
+| platforms | acted on by the Windows D3D11 service and the Android engine; validated and ignored on macOS and desktop Linux (which ignore present feedback) |
+
+**Wire.** The kind rides the existing `weave_present_feedback` call in `struct
+xrt_weave_present_feedback`, in the word that was `reserved` (every sender zeroed it). 0 there
+means "not said" and is read as `VSYNC_LATCHED`, so the message layout and size are unchanged;
+the client and the service are of one build anyway (the `u_git_tag` gate at connect).
+
+**Compatibility.** A pre-v25 runtime skips the unknown struct and treats every entry as
+`VSYNC_LATCHED`, which is the false-grid behaviour above: a caller whose times are not latched
+vblanks sends present feedback only on `extensionVersion >= 25`.
 
 ### 5b-display-time. Predicted display time (v23)
 
@@ -1409,6 +1463,9 @@ it keeps such an overlay off the wire there instead.
 | 23 | `XrWeaveOutputDisplayTimeDXR` (out, per submit): the predicted scan-out of this submit's woven frame and of the session's next submit, as XrTime, plus the refresh period behind it (§5b-display-time). It is the prediction already published to the display processor from present feedback, so a caller can give its content the real display time of its next frame instead of a fixed look-ahead. Windows D3D11 service and Android; `valid = XR_FALSE` elsewhere and before any present report is accepted. |
 
 | 24 | `XrWeaveSubmitInputFenceDXR` (in, per submit) and `xrWeaveGetInputFenceDXR`: a fenced input ring on the Windows D3D11 service (§5b-input-fence). The caller rotates 2 or 3 inputs without keyed mutexes and signals a runtime-created shared fence after writing each; the runtime checks it once and never waits, reusing the previous output for an input that is not ready. Windows only. |
+| 25 | `XrWeaveSubmitPresentFeedbackKindDXR` (in, per submit, next to the v21 feedback): what the present times are, `XrWeavePresentTimeKindDXR` = `VSYNC_LATCHED` / `SWAP_RETURNED` / `DRAW_ISSUED` (§5b-feedback-kind). For a kind that is not `VSYNC_LATCHED` the Windows D3D11 service and the Android engine publish only the median weave-to-present interval and take no refresh period from the reports; a change of kind restarts the estimate. Absent = `VSYNC_LATCHED`, unchanged. |
+
+**v25 is a gate for a caller whose times are not latched vblanks**: send present feedback only on `extensionVersion >= 25`, with the kind struct; an older runtime reads such times as vsyncs.
 
 **v24 is a gate to send**: chain `XrWeaveSubmitInputFenceDXR` only on `extensionVersion >= 24` and after `xrWeaveGetInputFenceDXR` succeeded; an older runtime would try to acquire a keyed mutex the input does not have.
 
