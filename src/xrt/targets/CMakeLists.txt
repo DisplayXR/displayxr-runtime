@@ -51,6 +51,12 @@ if(XRT_FEATURE_SERVICE AND NOT ANDROID)
 	add_subdirectory(tracking_host)
 endif()
 
+# ADR-053 P5: the runtime APK's `:conversion` process (conversion core +
+# providers + the conversion link server). Android only.
+if(ANDROID AND TARGET conv_link)
+	add_subdirectory(conversion-lib)
+endif()
+
 # Android diagnostics dashboard JNI bridge (#558) — reuses the CLI's
 # query core, so it needs targets/cli configured.
 if(ANDROID AND XRT_MODULE_CLI)

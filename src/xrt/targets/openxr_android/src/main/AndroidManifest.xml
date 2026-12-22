@@ -42,6 +42,14 @@
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS"
         tools:ignore="HighSamplingRate" />
 
+    <!-- ADR-053 P5: who may bind the `:conversion` service below. Signature
+         level: the runtime APK's own processes (`:dxrN`) hold it; another
+         package holds it only when signed with the runtime's key. -->
+    <permission
+        android:name="org.displayxr.permission.CONVERSION"
+        android:label="DisplayXR 2D-to-3D conversion"
+        android:protectionLevel="signature" />
+
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- XR_DXR_stereo_camera (ADR-043) on Android: a display plug-in that sources
          a stereo camera (the tablet's own pair) opens it with Camera2 inside the
@@ -173,6 +181,20 @@
             android:name=".DiagQueryService"
             android:exported="false"
             android:process=":diag" />
+
+        <!--
+            ADR-053 decision 5 / P5: the conversion core and every conversion
+            provider (libdxrc<NNN>_<id>.so in this APK) live in ONE process,
+            `:conversion`, so a device runs one model, not one per app. Bound
+            (IConversion: a socketpair bootstrap; docs/roadmap/android-lift.md),
+            exported for the satellites and in-process sessions, and guarded by
+            the signature permission above. No other process loads a provider.
+        -->
+        <service
+            android:name=".ConversionService"
+            android:exported="true"
+            android:permission="org.displayxr.permission.CONVERSION"
+            android:process=":conversion" />
 
         <!-- VR Listener service, for interop with Android VR mode. -->
         <service
