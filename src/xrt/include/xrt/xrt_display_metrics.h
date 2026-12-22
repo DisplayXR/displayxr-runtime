@@ -131,17 +131,34 @@ struct xrt_weave_cursor_request
 #define XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES 4
 
 /*!
+ * What the present times of an @ref xrt_weave_present_feedback are
+ * (XrWeavePresentTimeKindDXR, XR_DXR_weave spec v25; same values).
+ *
+ * @ingroup xrt_iface
+ */
+enum xrt_weave_present_kind
+{
+	XRT_WEAVE_PRESENT_KIND_UNSET = 0,         //!< not said: VSYNC_LATCHED (a pre-v25 sender)
+	XRT_WEAVE_PRESENT_KIND_VSYNC_LATCHED = 1, //!< the vblank at which the flip was latched
+	XRT_WEAVE_PRESENT_KIND_SWAP_RETURNED = 2, //!< the present returned, or the GPU finished it
+	XRT_WEAVE_PRESENT_KIND_DRAW_ISSUED = 3,   //!< only the draw that shows it was issued
+};
+
+/*!
  * Present feedback for earlier woven frames of a present-owner session
  * (XrWeaveSubmitPresentFeedbackDXR, XR_DXR_weave spec v21): which submit (the
- * fence value it returned) and when its pixels were presented (monotonic ns).
- * POD for the IPC wire.
+ * fence value it returned) and when its pixels were presented (monotonic ns),
+ * and from spec v25 what those times are. POD for the IPC wire.
  *
  * @ingroup xrt_iface
  */
 struct xrt_weave_present_feedback
 {
 	uint32_t entry_count; //!< 0..XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES
-	uint32_t reserved;
+	//! enum xrt_weave_present_kind of every entry (v25). Took the slot of the
+	//! former reserved word, which every sender zeroed: 0 = VSYNC_LATCHED, the
+	//! layout is unchanged.
+	uint32_t kind;
 	struct
 	{
 		uint64_t fence_value;

@@ -1339,8 +1339,13 @@ weave_pf_publish(struct multi_compositor *mc,
 	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
 	// 0 = unknown (no fresh report): the DP keeps its own heuristic.
 	uint64_t horizon_ns = 0;
-	const bool grid_on = weave_pf_grid_enabled();
-	const bool queue_on = weave_pf_queue_enabled();
+	// v25: times that are not vsync-latched are never placed on the vsync grid
+	// (comp_weave_pf_predictor_for_kind): the median only. Every predictor is
+	// still stated and scored below.
+	const uint32_t kind = comp_weave_pf_kind_or_default(mc->weave.pf_kind);
+	const bool on_grid = comp_weave_pf_kind_on_grid(kind);
+	const bool grid_on = weave_pf_grid_enabled() && on_grid;
+	const bool queue_on = weave_pf_queue_enabled() && on_grid;
 	*out_all = comp_weave_pf_state_all(&mc->weave.pf, weave_start_ns, weave_start_ns, joins_previous,
 	                                   WEAVE_PF_HORIZON_MAX_NS);
 	if (queue_on && out_all->queue_used) {
@@ -1391,7 +1396,8 @@ weave_pf_publish(struct multi_compositor *mc,
 	if (source != COMP_WEAVE_PF_SOURCE_NONE && horizon_ns != 0) {
 		// v23: the caller gets back exactly what the DP was told, plus the
 		// next frame's (comp_weave_next_display.h).
-		const uint64_t period_ns = comp_weave_pf_published_period(&mc->weave.pf, source);
+		// v25: 0 (unknown) for times that are not vsync-latched: no period from them.
+		const uint64_t period_ns = comp_weave_pf_published_period_for_kind(&mc->weave.pf, source, kind);
 		const uint64_t display_ns = weave_start_ns + horizon_ns;
 		mc->weave.pf_display.valid = 1u;
 		mc->weave.pf_display.display_time_ns = (int64_t)display_ns;
@@ -1483,6 +1489,24 @@ comp_multi_weave_android_present_feedback(struct xrt_compositor *xc, const struc
 	weave_ensure_mutex(mc);
 	os_mutex_lock(&mc->weave.mutex);
 	const uint64_t now_ns = os_monotonic_get_ns();
+	// v25: what these times are; 0 (no kind struct) = VSYNC_LATCHED. A change
+	// restarts the estimate, keeping the weaves not reported yet.
+	const uint32_t kind = comp_weave_pf_kind_or_default(feedback->kind);
+	if (!comp_weave_pf_kind_valid(kind)) {
+		os_mutex_unlock(&mc->weave.mutex);
+		return;
+	}
+	if (mc->weave.pf_kind != 0 && mc->weave.pf_kind != kind) {
+		comp_weave_pf_restart(&mc->weave.pf);
+	}
+	if (!comp_weave_pf_kind_on_grid(kind) && !mc->weave.pf_kind_logged) {
+		mc->weave.pf_kind_logged = true;
+		U_LOG_W(
+		    "#206: weave present feedback (v25) — the caller's present times are %s, not vsync-latched: "
+		    "only the MEDIAN weave->present interval is published (grid and queue still scored)",
+		    comp_weave_pf_kind_str(kind));
+	}
+	mc->weave.pf_kind = kind;
 	mc->weave.pf_seen = true;
 	for (uint32_t i = 0; i < count; i++) {
 		const enum comp_weave_pf_verdict v =
