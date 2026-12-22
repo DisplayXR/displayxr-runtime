@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copyright 2026, The DisplayXR Project. SPDX-License-Identifier: BSL-1.0 -->
+<!-- Linked into the tool itself (it is not an app bundle). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>org.displayxr.tools.mirror-capture</string>
+	<key>CFBundleName</key>
+	<string>mirror_capture</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Looks at this screen in a mirror to find where the built-in camera sits. Pictures are not kept.</string>
+	<!-- Without this key macOS reports an iPhone used as a camera as "built-in". -->
+	<key>NSCameraUseContinuityCameraDeviceType</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
