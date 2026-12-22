@@ -5495,6 +5495,9 @@ oxr_texture_target_wait(struct oxr_session *sess, XrFrameState *frameState);
 //! xrGetSystemProperties: fill a chained XrSystemWin32TextureTargetPropertiesDXR.
 void
 oxr_texture_target_system_properties(struct oxr_system *sys, XrSystemProperties *properties);
+//! xrWaitFrame returned (v10): fill a chained XrWin32TextureTargetWeaveTimeDXR.
+void
+oxr_texture_target_wait_done(struct oxr_session *sess, XrFrameState *frameState);
 #endif
 
 #ifdef OXR_HAVE_EXT_user_presence

@@ -7659,6 +7659,12 @@ oxr_session_frame_wait(struct oxr_logger *log, struct oxr_session *sess, XrFrame
 		os_precise_sleeper_nanosleep(&sess->sleeper, sleep_ns);
 	}
 
+#ifdef OXR_HAVE_DXR_win32_window_binding
+	// v10: the newest complete weave into the shared texture (lastWovenTimeNs),
+	// read after the wait so it is as fresh as the frame the app starts now.
+	oxr_texture_target_wait_done(sess, frameState);
+#endif
+
 	return oxr_session_success_result(sess);
 }
 

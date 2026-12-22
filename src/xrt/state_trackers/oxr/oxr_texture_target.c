@@ -14,6 +14,12 @@
  * (compositor/util/comp_texture_target*.h). Honoured by the in-process native
  * D3D11, D3D12 (#2382), Vulkan and GL (#2721) compositors; the GL tier needs
  * the windowHandle as well (its WGL device context).
+ *
+ * v10 adds the present report (xrReportTextureTargetPresentDXR) and the
+ * lastWovenTimeNs reply (XrWin32TextureTargetWeaveTimeDXR) for any in-process
+ * shared-texture session on the D3D11, D3D12 and Vulkan compositors; the state
+ * behind both is the tier's comp_tpr_session (compositor/util/
+ * comp_texture_present_report_session.h).
  */
 
 #include "xrt/xrt_compiler.h"
@@ -23,6 +29,8 @@
 #include "oxr_objects.h"
 #include "oxr_logger.h"
 #include "oxr_chain.h"
+#include "oxr_api_funcs.h"
+#include "oxr_api_verify.h"
 
 #ifdef OXR_HAVE_DXR_win32_window_binding
 
@@ -47,6 +55,7 @@
 #include "util/comp_texture_target.h"
 #include "util/comp_dp_factory.h"
 #include "xrt/xrt_plugin.h" // XRT_DP_API_BIT_HINT_WINDOWLESS_PHASE
+#include "util/comp_texture_present_report_session.h" // v10 present report
 #endif
 
 const XrWin32TextureTargetBindingDXR *
@@ -340,6 +349,92 @@ oxr_texture_target_system_properties(struct oxr_system *sys, XrSystemProperties 
 #else
 	(void)sys;
 #endif
+}
+
+/*
+ * SPEC_VERSION 10 — the present report.
+ */
+
+#ifdef OXR_TEXTURE_TARGET_HAVE_COMPOSITOR
+//! The session's present-report state; NULL = not an in-process shared-texture
+//! session of a tier that weaves with it (or the kill switch is set).
+static struct comp_tpr_session *
+texture_present_report_session(struct oxr_session *sess)
+{
+	if (sess->xcn == NULL) {
+		return NULL;
+	}
+#ifdef XRT_HAVE_D3D11_NATIVE_COMPOSITOR
+	if (sess->is_d3d11_native_compositor) {
+		return comp_d3d11_compositor_get_texture_present_report(&sess->xcn->base);
+	}
+#endif
+#ifdef XRT_HAVE_D3D12_NATIVE_COMPOSITOR
+	if (sess->is_d3d12_native_compositor) {
+		return comp_d3d12_compositor_get_texture_present_report(&sess->xcn->base);
+	}
+#endif
+#ifdef XRT_HAVE_VK_NATIVE_COMPOSITOR
+	if (sess->is_vk_native_compositor) {
+		return comp_vk_native_compositor_get_texture_present_report(&sess->xcn->base);
+	}
+#endif
+	return NULL;
+}
+#endif
+
+void
+oxr_texture_target_wait_done(struct oxr_session *sess, XrFrameState *frameState)
+{
+	XrWin32TextureTargetWeaveTimeDXR *wt = OXR_GET_OUTPUT_FROM_CHAIN(
+	    frameState, XR_TYPE_WIN32_TEXTURE_TARGET_WEAVE_TIME_DXR, XrWin32TextureTargetWeaveTimeDXR);
+	if (wt == NULL) {
+		return;
+	}
+	wt->lastWovenTimeNs = 0;
+#ifdef OXR_TEXTURE_TARGET_HAVE_COMPOSITOR
+	wt->lastWovenTimeNs = (int64_t)comp_tpr_session_last_woven_ns(texture_present_report_session(sess));
+#else
+	(void)sess;
+#endif
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrReportTextureTargetPresentDXR(XrSession session, const XrWin32TextureTargetPresentReportDXR *report)
+{
+	struct oxr_session *sess = NULL;
+	struct oxr_logger log;
+	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrReportTextureTargetPresentDXR");
+	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
+	OXR_VERIFY_EXTENSION(&log, sess->sys->inst, DXR_win32_window_binding);
+	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, report, XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR);
+	if (report->entryCount == 0 || report->entryCount > XR_WIN32_TEXTURE_TARGET_PRESENT_REPORT_MAX_ENTRIES_DXR) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "(report->entryCount == %u) must be 1..%d",
+		                 report->entryCount, XR_WIN32_TEXTURE_TARGET_PRESENT_REPORT_MAX_ENTRIES_DXR);
+	}
+
+#ifdef OXR_TEXTURE_TARGET_HAVE_COMPOSITOR
+	struct comp_tpr_session *s = texture_present_report_session(sess);
+	if (s != NULL) {
+		struct comp_tpr_entry e[COMP_TPR_MAX_ENTRIES];
+		for (uint32_t i = 0; i < report->entryCount; i++) {
+			e[i].sample_ns = report->entries[i].sampleTimeNs;
+			e[i].present_ns = report->entries[i].presentTimeNs;
+			e[i].kind = (uint32_t)report->entries[i].kind;
+		}
+		comp_tpr_session_report(s, e, report->entryCount);
+		return oxr_session_success_result(sess);
+	}
+#endif
+	// Spec: never an error. Said once, so an app that expected an effect can tell.
+	static bool s_logged = false;
+	if (!s_logged) {
+		s_logged = true;
+		U_LOG_W(
+		    "xrReportTextureTargetPresentDXR: entries IGNORED - only an in-process shared-texture session on "
+		    "the D3D11, D3D12 or Vulkan compositor acts on them (or DXR_TEXTURE_PRESENT_REPORT=0)");
+	}
+	return oxr_session_success_result(sess);
 }
 
 #endif // OXR_HAVE_DXR_win32_window_binding
