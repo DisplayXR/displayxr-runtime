@@ -48,7 +48,11 @@
  *
  *  - the reported present times ARE vsyncs, so they anchor a
  *    @ref comp_vblank_grid, and their spacings (whole multiples of the refresh
- *    period) give the period (@ref comp_weave_pf_estimate_period);
+ *    period) give the period (@ref comp_weave_pf_estimate_period). A caller
+ *    that presents below the panel rate makes most spacings a multiple, and
+ *    the estimate that multiple: the panel's own period, when its owner knows
+ *    it (@ref comp_weave_pf_set_panel_period), or spacings at odd multiples of
+ *    a finer grid divide it down again (@ref comp_weave_pf_estimate_period_ex);
  *  - the deadline offset D: a weave starting at s makes the first vsync at or
  *    after s + D. A frame that landed r after its weave start made the vsync at
  *    r and missed the one a period earlier, so D is in (r - period, r]. Over
@@ -88,7 +92,8 @@
  *  - several submits can make up one presented frame (a caller that splits its
  *    rects): the later ones join the first and take no vsync of their own;
  *  - the period is the grid's, corrected at once when a present spacing shows
- *    the panel is faster than that (a page back from half rate, a mode change).
+ *    the panel is faster than that (a page back from half rate, a mode change),
+ *    or when the grid's estimate was divided down to the panel's period.
  *
  * What it cannot know: a slow frame or a swap left out that no report shows yet.
  * Each costs the frames woven until the report arrives.
@@ -106,6 +111,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "util/comp_vblank_grid.h"
@@ -246,6 +252,16 @@ struct comp_weave_pf
 	uint32_t recent_r_count;
 	uint32_t recent_r_next;
 	uint64_t deadline_ns; //!< learned deadline offset D, 0 = none yet
+	//! The panel's refresh period as the owner knows it, 0 = unknown
+	//! (@ref comp_weave_pf_set_panel_period).
+	uint64_t panel_period_ns;
+	//! The newest estimate's division (@ref comp_weave_pf_period_est): 0 = the
+	//! estimate was used as measured.
+	uint32_t div_k;
+	uint32_t div_logged_k; //!< the division last handed out by @ref comp_weave_pf_take_period_note
+	uint64_t div_measured_ns;
+	uint64_t div_unit_ns;
+	bool div_by_panel;
 	//! @}
 
 	/*!
@@ -317,6 +333,25 @@ comp_weave_pf_reset(struct comp_weave_pf *pf)
 	if (pf != NULL) {
 		memset(pf, 0, sizeof(*pf));
 	}
+}
+
+/*!
+ * The panel's refresh period as the route's owner knows it (the display mode,
+ * the platform's refresh rate), 0 = unknown. Cheap: call it where the route is
+ * made or on every weave. Only a hint: the period stays the one measured from
+ * the reported presents, divided by a whole number when it reads as 2 to 4
+ * panel periods (a caller presenting below the panel rate). A value outside
+ * the plausible refresh range is taken as unknown.
+ */
+static inline void
+comp_weave_pf_set_panel_period(struct comp_weave_pf *pf, uint64_t period_ns)
+{
+	if (pf == NULL) {
+		return;
+	}
+	const bool plausible =
+	    period_ns >= COMP_VBLANK_GRID_MIN_PERIOD_NS && period_ns <= COMP_VBLANK_GRID_MAX_PERIOD_NS;
+	pf->panel_period_ns = plausible ? period_ns : 0;
 }
 
 /*!
@@ -447,9 +482,11 @@ comp_weave_pf_sort_u64(uint64_t *v, uint32_t n)
  * 0 while fewer than @ref COMP_WEAVE_PF_PERIOD_MIN_DELTAS spacings exist or
  * fewer than half of them agree.
  *
- * Limit: a caller that presents only every other vsync for the whole window
- * reads as half the refresh rate. That still predicts its own presents
- * (they land on that coarser grid); the check counts it if it does not.
+ * Limit: a caller that presents below the panel rate makes most spacings a
+ * multiple of the refresh, and this reads as that multiple. A caller at about
+ * 25 frames/s on a 60 Hz panel (spacings of 1, 2 and 3 refreshes, mostly 2)
+ * read as 33.3 ms, and the grid stated exactly one refresh late on every frame
+ * that took 3. @ref comp_weave_pf_estimate_period_ex divides it down again.
  */
 static inline uint64_t
 comp_weave_pf_estimate_period(const uint64_t *deltas_ns, uint32_t n)
@@ -482,6 +519,205 @@ comp_weave_pf_estimate_period(const uint64_t *deltas_ns, uint32_t n)
 	}
 	comp_weave_pf_sort_u64(per, m);
 	return per[m / 2];
+}
+
+//! How @ref comp_weave_pf_estimate_period_ex arrived at its period.
+struct comp_weave_pf_period_est
+{
+	uint64_t measured_ns; //!< what was read before the division
+	uint64_t unit_ns;     //!< the period it was divided to a multiple of (the panel's, or the finer grid's)
+	uint32_t k;           //!< measured / k is the period; 0 = not divided
+	bool by_panel;        //!< divided by the panel's period, not by the finer grid
+};
+
+//! How many of the @p n spacings @p s are a whole multiple (1..16) of @p unit_ns,
+//! within 1/8 of it.
+static inline uint32_t
+comp_weave_pf_count_on(const uint64_t *s, uint32_t n, uint64_t unit_ns)
+{
+	uint32_t on = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const uint64_t k = (s[i] + unit_ns / 2) / unit_ns;
+		const uint64_t want = k * unit_ns;
+		const uint64_t err = s[i] > want ? s[i] - want : want - s[i];
+		on += (k >= 1 && k <= 16 && err * 8 <= unit_ns) ? 1u : 0u;
+	}
+	return on;
+}
+
+/*!
+ * Hint-free: is @p unit_ns (a period read from the @p n spacings @p d, a ring
+ * whose oldest entry is at @p oldest) j times the real one, j = 2 or 3?
+ *
+ * A spacing is "odd" when it is a whole multiple (1..4j) of unit / j, within
+ * 1/8 of unit / j, but no multiple (1..4) of the unit itself, within 1/8 of it.
+ * Yes, the first time, when at least 7/8 of the spacings fit unit / j, at
+ * least a quarter of them are odd, and odd ones are among both the oldest and
+ * the newest quarter of the window. Yes, while @p keep_ns (the finer period
+ * this rule gave last, 0 = none) is still unit / j, when 7/8 fit and at least
+ * two are odd. Returns the median of the fitting spacings divided down,
+ * 0 = no.
+ *
+ * Why it cannot fire on a panel that really runs at the unit: every spacing
+ * there is a whole number of units, so a spacing is odd only when it is more
+ * than unit / 8 off every multiple of it yet within unit / 8j of a multiple of
+ * unit / j, which for j = 2 puts it at least 3/8 of a unit from the nearest
+ * multiple of the unit: about 12.5 ms at 30 Hz. Vsync-latched times scatter by
+ * microseconds; a quarter of the window that far off is a finer grid, not
+ * jitter. One or two odd spacings (a pause of 3.5 refreshes) are below the
+ * quarter and change nothing.
+ *
+ * Why both ends of the window: a mode change can make the same multiset. A
+ * window across 90 -> 60 Hz holds 11.1 ms spacings, then 16.7 ms ones, 2 and
+ * 3 times 5.6 ms, as a caller at 2 and 3 refreshes of a 180 Hz panel would.
+ * But one side of the change is explained by the unit, so its odd spacings
+ * are all on the other side, never at both ends; a caller whose frames take 2
+ * or 3 refreshes mixes them all through the window. The quarter-ends check
+ * fails now and then on such a caller by chance (a run of 4 frames at 2
+ * refreshes), which is why, once it held, the weaker test keeps it.
+ */
+static inline uint64_t
+comp_weave_pf_finer_period(
+    const uint64_t *d, uint32_t n, uint32_t oldest, uint64_t unit_ns, uint64_t keep_ns, uint32_t *out_j)
+{
+	*out_j = 0;
+	const uint32_t quarter = n / 4 != 0 ? n / 4 : 1;
+	for (uint32_t j = 2; j <= 3; j++) {
+		const uint64_t q = unit_ns / j;
+		if (q < COMP_VBLANK_GRID_MIN_PERIOD_NS) {
+			break;
+		}
+		uint64_t per[COMP_WEAVE_PF_DELTAS];
+		uint32_t fit = 0, odd = 0, odd_oldest = 0, odd_newest = 0;
+		for (uint32_t i = 0; i < n; i++) {
+			const uint64_t kq = (d[i] + q / 2) / q;
+			const uint64_t wq = kq * q;
+			const uint64_t eq = d[i] > wq ? d[i] - wq : wq - d[i];
+			if (kq < 1 || kq > 4 * j || eq * 8 > q) {
+				continue;
+			}
+			per[fit++] = d[i] / kq;
+			const uint64_t ku = (d[i] + unit_ns / 2) / unit_ns;
+			const uint64_t wu = ku * unit_ns;
+			const uint64_t eu = d[i] > wu ? d[i] - wu : wu - d[i];
+			if (ku < 1 || ku > 4 || eu * 8 > unit_ns) {
+				const uint32_t age = (i + n - oldest % n) % n; // 0 = oldest
+				odd++;
+				odd_oldest += age < quarter ? 1u : 0u;
+				odd_newest += age >= n - quarter ? 1u : 0u;
+			}
+		}
+		const uint64_t kerr = keep_ns > q ? keep_ns - q : q - keep_ns;
+		const bool keep = keep_ns != 0 && kerr * 8 <= q && odd >= 2;
+		const bool onset = odd * 4 >= n && odd_oldest != 0 && odd_newest != 0;
+		if (fit * 8 >= n * 7 && (onset || keep)) {
+			comp_weave_pf_sort_u64(per, fit);
+			*out_j = j;
+			return per[fit / 2];
+		}
+	}
+	return 0;
+}
+
+/*!
+ * @ref comp_weave_pf_estimate_period, corrected for a caller that presents
+ * below the panel rate (see its limit). @p deltas_ns is a ring with its oldest
+ * entry at @p oldest. @p panel_ns is the panel's period as the owner knows it,
+ * 0 = unknown; @p keep_ns the period step 1 gave last time, 0 = none. @p out
+ * (may be NULL) says what was done.
+ *
+ *  1. The spacings themselves can show the finer grid, with or without a
+ *     panel period (@ref comp_weave_pf_finer_period): 33.3 / 50 / 16.7 ms all
+ *     fit 16.7, and the 50s fit no multiple of 33.3.
+ *  2. With a panel period: an estimate within panel / 8 of k x panel,
+ *     k = 2..4, is divided by k. The MEASURED value is divided, not replaced
+ *     by the panel's, so the grid keeps following the real clock (59.94 vs
+ *     60 Hz). The tolerance is the estimator's own: a spacing within 1/8 of a
+ *     period of a multiple IS that multiple. It is wide enough for a nominal
+ *     rate (60 vs 59.94 Hz is 0.4 % at k = 4) and narrow enough that no other
+ *     refresh rate's period falls in it unless it is an exact multiple (a
+ *     30 Hz panel under a stale 60 Hz hint cannot be told from a caller at
+ *     30 frames/s). And at least 7/8 of the spacings must be whole multiples
+ *     of the panel's period too, so a hint left stale by a mode change cannot
+ *     put a grid of the wrong pitch under spacings that do not fit it. Within
+ *     panel / 8 of the panel itself (k = 1), or near no multiple of it
+ *     (another rate): the measurement is used as it is.
+ */
+static inline uint64_t
+comp_weave_pf_estimate_period_ex(const uint64_t *deltas_ns,
+                                 uint32_t n,
+                                 uint32_t oldest,
+                                 uint64_t panel_ns,
+                                 uint64_t keep_ns,
+                                 struct comp_weave_pf_period_est *out)
+{
+	struct comp_weave_pf_period_est est = {0, 0, 0, false};
+	uint64_t p = comp_weave_pf_estimate_period(deltas_ns, n);
+	const bool have = deltas_ns != NULL && n >= COMP_WEAVE_PF_PERIOD_MIN_DELTAS && n <= COMP_WEAVE_PF_DELTAS;
+	uint64_t s[COMP_WEAVE_PF_DELTAS];
+	if (have) {
+		memcpy(s, deltas_ns, n * sizeof(uint64_t));
+		comp_weave_pf_sort_u64(s, n);
+		// Sorted only for the quartile. No agreement at all (more than half the spacings off the lower
+		// quartile's multiples) may be the finer grid too: try that quartile.
+		const uint64_t unit = p != 0 ? p : s[n / 4];
+		uint32_t j = 0;
+		const uint64_t f = unit != 0 ? comp_weave_pf_finer_period(deltas_ns, n, oldest, unit, keep_ns, &j) : 0;
+		if (f != 0) {
+			est.measured_ns = unit;
+			est.unit_ns = f;
+			est.k = j;
+			p = f;
+		}
+	}
+	if (have && p != 0 && panel_ns != 0) {
+		for (uint32_t k = 1; k <= 4; k++) {
+			const uint64_t want = k * panel_ns;
+			const uint64_t err = p > want ? p - want : want - p;
+			if (err * 8 > panel_ns) {
+				continue;
+			}
+			if (k >= 2 && comp_weave_pf_count_on(s, n, panel_ns) * 8 >= n * 7) {
+				est.measured_ns = p;
+				est.unit_ns = panel_ns;
+				est.k = k;
+				est.by_panel = true;
+				p /= k;
+			}
+			break;
+		}
+	}
+	if (out != NULL) {
+		*out = est;
+	}
+	return p;
+}
+
+/*!
+ * Once per new division of the grid's period (@ref comp_weave_pf_estimate_period_ex),
+ * a line for the owner's WARN log in @p buf; false = nothing new. A division
+ * already handed out is not repeated when the estimate leaves it and returns.
+ */
+static inline bool
+comp_weave_pf_take_period_note(struct comp_weave_pf *pf, char *buf, size_t size)
+{
+	if (pf == NULL || buf == NULL || size == 0 || pf->div_k == 0 || pf->div_k == pf->div_logged_k) {
+		return false;
+	}
+	pf->div_logged_k = pf->div_k;
+	const double x = (double)pf->div_measured_ns / 1e6;
+	const double y = (double)pf->div_unit_ns / 1e6;
+	if (pf->div_by_panel) {
+		snprintf(buf, size,
+		         "period %.3f ms is %u x the panel's %.3f ms; using %.3f ms (a presenter below the panel rate)",
+		         x, pf->div_k, y, x / pf->div_k);
+	} else {
+		snprintf(buf, size,
+		         "period %.3f ms is %u x %.3f ms: present spacings at odd multiples of it show the finer vsync "
+		         "grid (a presenter below the panel rate); using %.3f ms",
+		         x, pf->div_k, y, y);
+	}
+	return true;
 }
 
 /*!
@@ -553,9 +789,16 @@ comp_weave_pf_grid_report(struct comp_weave_pf *pf, uint64_t started_ns, uint64_
 			if (pf->delta_count < COMP_WEAVE_PF_DELTAS) {
 				pf->delta_count++;
 			}
-			const uint64_t p = comp_weave_pf_estimate_period(pf->deltas_ns, pf->delta_count);
-			if (p != 0) {
-				comp_vblank_grid_set_period(&pf->grid, p);
+			struct comp_weave_pf_period_est est;
+			const uint32_t oldest = pf->delta_count < COMP_WEAVE_PF_DELTAS ? 0 : pf->delta_next;
+			const uint64_t keep = pf->div_k != 0 && !pf->div_by_panel ? pf->grid.period_ns : 0;
+			const uint64_t p = comp_weave_pf_estimate_period_ex(pf->deltas_ns, pf->delta_count, oldest,
+			                                                    pf->panel_period_ns, keep, &est);
+			if (p != 0 && comp_vblank_grid_set_period(&pf->grid, p)) {
+				pf->div_k = est.k;
+				pf->div_measured_ns = est.measured_ns;
+				pf->div_unit_ns = est.unit_ns;
+				pf->div_by_panel = est.by_panel;
 			}
 		}
 	}
@@ -701,6 +944,31 @@ comp_weave_pf_queue_period(struct comp_weave_pf *pf, uint64_t d)
 	}
 }
 
+/*!
+ * The queue's period when the grid's was divided down (a caller below the panel
+ * rate): a queue period that is a whole multiple (2..4, within 1/8) of it is the
+ * same sub-rate reading, and @ref comp_weave_pf_queue_period would keep it until
+ * a spacing of one refresh came by, which at a steady sub-rate it may never do.
+ */
+static inline void
+comp_weave_pf_queue_period_divided(struct comp_weave_pf *pf)
+{
+	const uint64_t p = pf->queue.period_ns;
+	const uint64_t est = pf->grid.period_ns;
+	if (pf->div_k == 0 || est == 0 || p < est + est / 2) {
+		return;
+	}
+	const uint64_t m = (p + est / 2) / est;
+	const uint64_t want = m * est;
+	const uint64_t err = p > want ? p - want : want - p;
+	if (m >= 2 && m <= 4 && err * 8 <= est) {
+		pf->queue.period_ns = est;
+		// Waits measured in the old period say nothing about the new one.
+		pf->queue.r_count = 0;
+		pf->queue.r_next = 0;
+	}
+}
+
 //! The queue half of one accepted report. Call after @ref comp_weave_pf_grid_report.
 static inline void
 comp_weave_pf_queue_report(struct comp_weave_pf *pf, uint64_t fence_value, uint64_t started_ns, uint64_t present_ns)
@@ -717,6 +985,7 @@ comp_weave_pf_queue_report(struct comp_weave_pf *pf, uint64_t fence_value, uint6
 			frames += pf->ring[(uint32_t)(f % COMP_WEAVE_PF_RING)].joins_previous ? 0 : 1;
 		}
 		comp_weave_pf_queue_period(pf, spacing);
+		comp_weave_pf_queue_period_divided(pf);
 		const uint64_t p = pf->queue.period_ns;
 		waited_for_nobody = p != 0 && spacing > frames * p + p / 2;
 	}
