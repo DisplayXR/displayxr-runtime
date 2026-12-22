@@ -171,7 +171,7 @@ On the D3D11 hub the chain follows the hub's lazy-transparency verdict:
 - Not engaged, so unchanged: sessions that did not ask for a transparent background,
   client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
   `set_transparency_active`, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
-  compositor's own legs (they run no alpha probe). `DXR_LAZY_PRESENT_CHAIN=0` keeps the
+  compositor's own legs (they run no alpha probe). It is off by default (`DXR_LAZY_PRESENT_CHAIN=1` turns it on); off keeps the
   composed chain for the whole session.
 
 Why it matters, measured on the hybrid laptop (RTX renders, Intel iGPU scans out a 4K
