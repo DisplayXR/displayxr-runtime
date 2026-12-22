@@ -718,8 +718,11 @@ jobs:
               exit 1
             fi
             echo "  ok: libdxrc250_sim_conversion.so exports only xrtConversionPluginNegotiate"
+            # Read once into a variable: a `readelf | grep -q` pipe fails under
+            # pipefail when grep exits early and readelf takes SIGPIPE.
+            jni_syms=$("$READELF" --dyn-syms --wide "$tmpd/lib/arm64-v8a/libdisplayxr-conversion.so")
             for sym in nativeStart nativeServe nativeSummary; do
-              if ! "$READELF" --dyn-syms --wide "$tmpd/lib/arm64-v8a/libdisplayxr-conversion.so" | grep -q "Java_org_freedesktop_monado_openxr_1runtime_ConversionNative_${sym}"; then
+              if ! grep -q "Java_org_freedesktop_monado_openxr_1runtime_ConversionNative_${sym}" <<<"$jni_syms"; then
                 echo "::error::libdisplayxr-conversion.so does not export the JNI entry ConversionNative.${sym} (ConversionNative.kt would throw UnsatisfiedLinkError)"
                 exit 1
               fi
