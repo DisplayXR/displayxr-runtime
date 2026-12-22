@@ -295,6 +295,65 @@ comp_lazy_present_chain_done(struct comp_lazy_present_chain *s,
 	}
 }
 
+/*
+ *
+ * Lazy present chain, make before break: when the chain a switch replaced
+ * may be retired.
+ *
+ */
+
+/*!
+ * Successful presents the new chain must make before the old one is retired,
+ * when there is no frame-statistics proof that its first frame is on screen.
+ *
+ * Waitable chain at max frame latency @p max_latency (L): the new chain's
+ * semaphore starts with L tokens and gets one back when DWM picks a present
+ * up, and every app frame waits for a token before it is woven. Present L+1
+ * therefore cannot be made before present 1 has been picked up; by the time
+ * it returns, the first frame is latched for a composition that comes before
+ * the retire can take effect. Never fewer than 2.
+ *
+ * No waitable (DXR_LATE_WEAVE=0, two buffers): present 3 renders into the
+ * buffer present 1 used, which DXGI hands back only once DWM has moved off it,
+ * so present 1 has been shown.
+ */
+static inline uint32_t
+comp_lazy_present_chain_retire_presents(bool waitable, uint32_t max_latency)
+{
+	if (!waitable) {
+		return 3u;
+	}
+	const uint32_t n = max_latency + 1u;
+	return n < 2u ? 2u : n;
+}
+
+/*!
+ * May the old chain be retired after this successful present on the new one?
+ *
+ * @param presents       Successful presents on the new chain so far (this one included).
+ * @param needed         @ref comp_lazy_present_chain_retire_presents.
+ * @param displayed      The new chain's frame statistics show its first present on screen.
+ * @param since_first_ns Time from the new chain's first successful present to this one.
+ * @param period_ns      Display period; 0 = unknown (60 Hz is assumed).
+ *
+ * Without the statistics proof, the present count must be reached AND two
+ * display periods must have passed since the first present, so that repaints
+ * (which do not always wait for a token) cannot reach the count early.
+ */
+static inline bool
+comp_lazy_present_chain_retire_ready(
+    uint32_t presents, uint32_t needed, bool displayed, uint64_t since_first_ns, uint64_t period_ns)
+{
+	if (presents == 0) {
+		return false;
+	}
+	if (displayed) {
+		return true;
+	}
+	const uint64_t p = period_ns != 0 ? period_ns : 16666667ull;
+	return presents >= needed && since_first_ns >= 2u * p;
+}
+
 #ifdef __cplusplus
 }
 #endif

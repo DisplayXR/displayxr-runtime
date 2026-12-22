@@ -397,3 +397,67 @@ TEST_CASE("lazy_present_chain: toggling every 10 frames switches once per real c
 	CHECK(switches == 0);
 	CHECK(s.composed);
 }
+
+TEST_CASE("lazy_present_chain retire: presents needed follow the new chain's waitable depth")
+{
+	// Waitable at depth L: present L+1 waits for present 1's pickup; never fewer than 2.
+	CHECK(comp_lazy_present_chain_retire_presents(true, 0) == 2);
+	CHECK(comp_lazy_present_chain_retire_presents(true, 1) == 2);
+	CHECK(comp_lazy_present_chain_retire_presents(true, 2) == 3);
+	CHECK(comp_lazy_present_chain_retire_presents(true, 3) == 4);
+	// No waitable, two buffers: present 3 reuses present 1's buffer.
+	CHECK(comp_lazy_present_chain_retire_presents(false, 1) == 3);
+	CHECK(comp_lazy_present_chain_retire_presents(false, 3) == 3);
+}
+
+TEST_CASE("lazy_present_chain retire: never before the new chain has presented")
+{
+	const uint64_t p = 16666667ull;
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(0, 2, false, 10 * p, p));
+	// Not even with a (bogus) displayed flag.
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(0, 2, true, 10 * p, p));
+}
+
+TEST_CASE("lazy_present_chain retire: frame statistics proof retires at once")
+{
+	const uint64_t p = 16666667ull;
+	CHECK(comp_lazy_present_chain_retire_ready(1, 2, true, 0, p));
+	CHECK(comp_lazy_present_chain_retire_ready(1, 4, true, 0, 0));
+}
+
+TEST_CASE("lazy_present_chain retire: without proof, the count AND two periods are both needed")
+{
+	const uint64_t p = 16666667ull;
+	// Count reached, too soon (a repaint burst right after the first present).
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(2, 2, false, p, p));
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(5, 2, false, 2 * p - 1, p));
+	// Time passed, count not reached (app stalls between presents).
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(1, 2, false, 100 * p, p));
+	// Both.
+	CHECK(comp_lazy_present_chain_retire_ready(2, 2, false, 2 * p, p));
+	CHECK(comp_lazy_present_chain_retire_ready(3, 3, false, 3 * p, p));
+	// The 120 Hz period shortens the floor.
+	const uint64_t p120 = 8333333ull;
+	CHECK(comp_lazy_present_chain_retire_ready(2, 2, false, 2 * p120, p120));
+}
+
+TEST_CASE("lazy_present_chain retire: unknown period assumes 60 Hz")
+{
+	CHECK_FALSE(comp_lazy_present_chain_retire_ready(2, 2, false, 33000000ull, 0));
+	CHECK(comp_lazy_present_chain_retire_ready(2, 2, false, 33400000ull, 0));
+}
+
+TEST_CASE("lazy_present_chain retire: a paced 60 Hz switch retires on the second or third present")
+{
+	// Presents one period apart, depth 1 waitable: the old chain goes at the
+	// first present that is both the 2nd and >= 2 periods after the 1st.
+	const uint64_t p = 16666667ull;
+	const uint32_t needed = comp_lazy_present_chain_retire_presents(true, 1);
+	uint32_t retired_at = 0;
+	for (uint32_t n = 1; n <= 10 && retired_at == 0; n++) {
+		if (comp_lazy_present_chain_retire_ready(n, needed, false, (uint64_t)(n - 1) * p, p)) {
+			retired_at = n;
+		}
+	}
+	CHECK(retired_at == 3);
+}
