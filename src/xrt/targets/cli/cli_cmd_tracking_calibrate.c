@@ -29,6 +29,9 @@
  *       iris scale: a per-USER value, stored apart. --provider / --slot (the
  *       #2303 shape) are accepted and ignored.
  *
+ *   tracking calibrate mirror solve --in <file|-> ...
+ *       The mirror PATTERN calibration's solver: cli_cmd_tracking_calibrate_mirror.c.
+ *
  * Contract: docs/specs/runtime/tracking-provider-discovery.md, "Camera pose calibration".
  */
 
@@ -960,6 +963,9 @@ usage(void)
 	P("        [--focal-scale X] [--rms-mm X] [--samples N] [--mode a|b|c] [--machine] [--json]\n");
 	P("        Commit into the runtime's camera calibration store (per camera + screen, shared by every\n");
 	P("        provider; 'displayxr-cli camera calibration list'). --depth-scale = the per-user iris scale.\n");
+	P("  mirror solve --in <file|-> [--hfov-deg X] [--no-distortion] [--json]\n");
+	P("        Mirror PATTERN calibration: pose and intrinsics from an observation file\n");
+	P("        ('tracking calibrate mirror help').\n");
 	return 1;
 }
 
@@ -972,6 +978,9 @@ cli_cmd_tracking_calibrate(int argc, const char **argv)
 	}
 	if (argc >= 4 && strcmp(argv[3], "apply") == 0) {
 		return cmd_apply(argc, argv);
+	}
+	if (argc >= 4 && strcmp(argv[3], "mirror") == 0) {
+		return cli_cmd_tracking_calibrate_mirror(argc, argv);
 	}
 	if (argc >= 4 && (strcmp(argv[3], "help") == 0 || strcmp(argv[3], "--help") == 0)) {
 		return usage();

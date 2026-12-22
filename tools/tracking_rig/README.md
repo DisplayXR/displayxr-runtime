@@ -5,13 +5,13 @@ Developer tools for viewer-tracking providers. Not shipped, not built by CMake.
 | File | What it does |
 |---|---|
 | `rig_feed.py`, `provider_host.py`, `measure.py`, `tracking_accuracy.py` | A simulated viewer with known positions, and the accuracy score of a tracker against it (`scripts/tests/test_tracking_rig.py`) |
-| `mirror_sim.py` | Simulated **mirror pattern calibration**: writes observation files for a solver to be tested against |
+| `mirror_sim.py` | Simulated **mirror pattern calibration**: writes the observation files the solver (`displayxr-cli tracking calibrate mirror solve`) is tested against |
 
 ## mirror_sim.py
 
 The mirror pattern calibration is specified in
 [`docs/specs/runtime/tracking-provider-discovery.md`](../../docs/specs/runtime/tracking-provider-discovery.md)
-§6, *Mirror pattern calibration* (a design: the solver and the CLI verb do not exist yet). This
+§6, *Mirror pattern calibration*. This
 tool writes observation files in the format that section defines, from a model that is
 deliberately **not** the solver's:
 
@@ -41,6 +41,16 @@ Other switches: `--near-m`, `--far-m` (mirror distances), `--glass-mm`, `--no-tr
 
 The file's `truth` block (camera pose, the full lens, the true panel size, each view's mirror
 planes, the rolling-shutter motion per view) is for scoring only; a solver must never read it.
+
+Solve a file (the solver opens no camera and stores nothing):
+
+```bash
+displayxr-cli tracking calibrate mirror solve --in obs.json          # exit 0 passed, 2 refused
+displayxr-cli tracking calibrate mirror solve --in obs.json --json   # pose, intrinsics, every gate
+```
+
+The observation files of the solver's tests (`tests/fixtures/mirror_pose/`) come from this tool:
+`python3 tests/fixtures/gen_mirror_pose_fixtures.py` rewrites them, byte for byte.
 
 `--self-test` checks, without writing anything outside a temporary directory:
 

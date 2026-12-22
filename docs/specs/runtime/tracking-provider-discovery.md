@@ -685,11 +685,13 @@ displayxr-cli tracking calibrate apply --screen <key> --camera <key> --pose tx,t
 
 ### Mirror pattern calibration
 
-**Status: design, for an upcoming verb. Nothing below is shipped behaviour.** No solver, CLI verb,
-store field or ABI slot exists for it yet. What this section fixes now is the geometry, the gates
-and the **observation file** a future solver reads; `tools/tracking_rig/mirror_sim.py` (developer
-tool, not shipped) writes such files from a ray-traced simulation. The reflected-eye method above
-stays as the fallback for a user without a mirror.
+**Status: the solver exists, the capture does not.** `displayxr-cli tracking calibrate mirror solve
+--in <file>` solves an **observation file** (format below) and prints the pose, the intrinsics and
+every gate; it opens no camera and **stores nothing** (the store has no intrinsics fields yet).
+There is no marker set, no detector, no live capture and no ABI slot: today the only source of
+observation files is `tools/tracking_rig/mirror_sim.py` (developer tool, not shipped), a ray-traced
+simulation. The reflected-eye method above stays the method a user can run, and the fallback for a
+user without a mirror.
 
 **Why a second method.** The reflected-eye method uses the face tracker, cannot observe `T_z`, and
 yields a pose and one focal scale only. Here the camera sees the **screen itself** in a real
@@ -804,11 +806,12 @@ tuned on simulated sets (`mirror_sim.py`), at 640 × 480 (scale the pixel values
 | Reprojection RMS | > 0.6 px | > 0.3 px |
 | Leave-one-out RMS / in-sample RMS | > 2 × | > 1.5 × |
 | Subset spread of `T_x`, `T_y` | > 3 mm | > 1.5 mm |
-| Subset spread of **`T_z`** (own line: expected several times worse than `T_x`, `T_y`) | set from simulation | set from simulation |
+| Subset spread of **`T_z`** (own line: several times worse than `T_x`, `T_y`) | > 12 mm | > 6 mm |
 | Subset spread of `f` / `f` | > 1.5 % | > 0.7 % |
 | Subset spread of any angle | > 0.5° | > 0.25° |
 | Views dropped as outliers | more than a quarter | any |
 | Correlation of `f` with `T_z`, and of `f` with the mean mirror distance | > 0.98 | > 0.95 |
+| Refocus check: focal length of the far views against the near views (one more fit) | > 1.5 % | > 1 % |
 
 A small residual alone never passes. **Reported, never used as inputs:** for a built-in camera, `R`
 within 3° of identity, `|T_z|` under 10 mm, `T` within 20 mm of the bezel prior; outside these the
@@ -866,9 +869,65 @@ The last real run's file would live, overwritten each time, beside the reflected
 `<LocalApplicationData>/DisplayXR/calibration-last-mirror.json`, so a run can be re-solved. Files
 from real machines stay local; files in this repo's tests are synthetic.
 
-**Not in this design stage:** the solver and its tests, the CLI verb, the marker set and detector,
-how camera frames reach the detector, the store and `xrt_camera_pose` fields for intrinsics and
-their uncertainty, and the timing measurement for look-around. Each comes with its own change.
+#### The solver as built (`mirror solve`)
+
+`math/m_mirror_pose.{h,c}` (pure C11) and the file reader `util/u_mirror_observations.{h,c}`;
+tests in `tests/tests_mirror_pose.cpp` on synthetic sets and on simulator files
+(`tests/fixtures/mirror_pose/`).
+
+```
+displayxr-cli tracking calibrate mirror solve --in <file | -> [--hfov-deg <deg>] [--no-distortion] [--json]
+```
+
+Exit code 0 when every gate passed, 2 when the set or the result was refused, 1 for usage. With
+`--json`: `ok`, `status`, `reason`, `gates` (`reject[]`, `warn[]`), and for a passed result `pose`
+(`t_m`, `q`, angles), `intrinsics` (`width`, `height`, `crop`, `mode`, `fx`, `fy`, `cx`, `cy`,
+`model: "radial2"`, `k`, `sigma`, which values were refined), `pose_sigma`, `rms_px`, `view_count`,
+`solver_mode: "m"`, then the evidence: `leave_one_out`, `spread`, `correlation`, `focus_check`,
+`built_in_check`, `set`, `ruler_check` and one row per view. A result that was solved and then
+rejected is printed under `estimate`, never under the names a store would read.
+
+How it reads the rules above, where they left room:
+
+- **Start.** A homography per view gives a focal length from the planar constraints and each
+  view's virtual pose; the mirror normals come from the pairwise rotations between views, then one
+  linear solve for `T` and the distances. No pose prior of any kind: a set whose normals do not
+  span two directions is refused as degenerate.
+- **`fx = fy`.** One focal length; the aspect is not freed.
+- **"Improves"** means the leave-one-out error drops by 0.5 %; for `cx, cy`, "clearly" means 10 %.
+  A step that was refused is tried again after a later step is kept (a focal length cannot improve
+  the prediction while the distortion is still unmodelled).
+- **Subset spread** is the larger of the jackknife standard error over the drop-one solves and the
+  standard deviation over 12 random halves (fixed seed: the same file gives the same result).
+- **Coverage** asks for 15 % of the width **and** of the height. A view that repeats an earlier one
+  is left out of the solve; a view is an outlier when a solve without it misses it by more than
+  2.5 × the median view and by more than the RMS warn line.
+- **Set gates** are measured from a first pose-only fit: tilt is the angle of the virtual screen to
+  the display plane; "two distances" compares the second farthest with the second nearest view.
+- **Pixel thresholds** scale with `width / 640`. The leave-one-out ratio is taken against a floor
+  of 0.05 px so that a noise-free set is not rejected for a ratio of two tiny numbers.
+- **Focal length.** A result whose focal length is still the field-of-view guess is rejected; one
+  that kept the planar start is flagged.
+- **Autofocus.** `focus: "auto"` is refused outright. The refocus check runs on every set that has
+  two distances, whatever the file says: it is the only gate that sees a camera that refocused,
+  because the common-`f` fit hides that in `T_z` and `f` and leaves the residual clean.
+- **Distortion.** "Two runs agree" needs two captures and is not checked here; `--no-distortion`
+  is the redo without the radial terms.
+- **Not checked from a file:** sharpness, motion, exposure, and "the sharpest frame of a short
+  window" belong to the capture.
+
+What the simulator says about it (synthetic rig, lens richer than the model): `T_x`, `T_y`, the
+angles and `f` land inside their spread. **`T_z` carries a bias the gates do not see**: a lens
+whose principal point is off-centre by less than the data can resolve, or whose `fx` and `fy`
+differ slightly, moves `T_z` by more than its subset spread while every view agrees. The `T_z` of a
+passed result is therefore good to the `T_z` reject line, not to its reported spread; a later
+stage that needs it tighter has to bring more information (more views, a larger tilt, or known
+intrinsics), not a tighter threshold.
+
+**Not here yet:** the marker set and detector, how camera frames reach the detector, the guided
+capture, the store and `xrt_camera_pose` fields for intrinsics and their uncertainty (the solver
+prints, nothing is written), converting intrinsics to another stream mode, and the timing
+measurement for look-around. Each comes with its own change.
 
 ### Camera calibration store (runtime-owned, shared by every class)
 
@@ -1163,9 +1222,10 @@ apps beside a service reading the page instead of opening the camera again.
    provider),
    `_SCREEN` matching once providers are passed their screen key (item 3), and replacing the
    coplanar desktop-layout assumption of §4b with a per-screen pose.
-   **Mirror pattern calibration** (§6): designed, with the observation file format and a
-   ray-traced simulator (`tools/tracking_rig/mirror_sim.py`); open: the solver, the CLI verb, the
-   marker set and detector, and the intrinsics in the store and `xrt_camera_pose`.
+   **Mirror pattern calibration** (§6): the solver and `tracking calibrate mirror solve` exist,
+   fed by observation files from a ray-traced simulator (`tools/tracking_rig/mirror_sim.py`);
+   open: the marker set and detector, the guided capture, and the intrinsics in the store and
+   `xrt_camera_pose`.
 5. **Service live re-selection**: today a tracking policy change applies at the next service start
    (the scan is one-shot, the advertisement static per instance).
 6. **Per-screen composed `xrEnumerateDisplaysDXR` caps** for a non-primary screen a provider serves

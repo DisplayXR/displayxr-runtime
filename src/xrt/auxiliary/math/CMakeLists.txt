@@ -54,6 +54,8 @@ add_library(
 	m_matrix_projection.cpp
 	m_mirror_calib.c
 	m_mirror_calib.h
+	m_mirror_pose.c
+	m_mirror_pose.h
 	m_optics.c
 	m_permutation.c
 	m_permutation.h
