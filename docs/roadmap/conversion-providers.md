@@ -592,6 +592,12 @@ one model per app. Instead:
   latest-wins.
 - Providers in a separate vendor APK are deferred.
 
+Status, port plan, device checks and risks: [android-lift.md](android-lift.md). Slice 1 (the
+`:conversion` skeleton, the conversion link with its AHardwareBuffer transport, the sim provider in
+the APK) is in review; the `:dxrN` client and weave-rect lifting follow. Open question: an in-process
+app (another package) cannot hold a signature permission, so either in-process sessions reach
+conversion through a runtime process or the protection level changes (decided in slice 2).
+
 ---
 
 ## 5. Policy ownership, threading, watchdog
