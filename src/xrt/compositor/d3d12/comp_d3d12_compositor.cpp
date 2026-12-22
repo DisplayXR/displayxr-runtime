@@ -3771,12 +3771,19 @@ d3d12_split_render_diag(struct comp_d3d12_compositor *c)
 		uint64_t pb = 0, pc = 0, ps = 0;
 		bool half = false;
 		comp_xbridge_take_plane_stats(c->xbridge, p, &pb, &pc, &ps, &half);
+		// DXR_XB_PLANE_DAMAGE — drained every window, emitted or not.
+		struct comp_xbridge_plane_damage_stats dmg = {};
+		comp_xbridge_take_plane_damage_stats(c->xbridge, p, &dmg);
 		if (pc == 0 && ps == 0) {
 			continue;
 		}
-		U_LOG_W("[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10",
-		        comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
-		        (unsigned long long)ps, (int)half);
+		U_LOG_W(
+		    "[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10 probes=%llu "
+		    "identical=%llu probe_timeouts=%llu probe_wait_us_mean=%llu probe_wait_us_max=%llu",
+		    comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
+		    (unsigned long long)ps, (int)half, (unsigned long long)dmg.probes,
+		    (unsigned long long)dmg.identical, (unsigned long long)dmg.timeouts,
+		    (unsigned long long)dmg.wait_us_mean, (unsigned long long)dmg.wait_us_max);
 	}
 }
 

@@ -26,6 +26,8 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		comp_xbridge_plane_policy.h
 		)
 
+	# d3dcompiler: the plane damage probe compiles its one compute shader at
+	# bridge creation (DXR_XB_PLANE_DAMAGE); the runtime already imports it.
 	target_link_libraries(
 		comp_xbridge
 		PUBLIC xrt-interfaces
@@ -34,6 +36,7 @@ if(WIN32 AND XRT_HAVE_D3D11)
 			aux_os
 			d3d11
 			d3d12
+			d3dcompiler
 			dxgi
 		)
 

@@ -191,6 +191,21 @@ flags}` per layer; `image_index` is what makes it safe rather than optimistic, b
 `d3d11_swapchain_acquire_image` hands indices out round-robin, so an app that redraws hashes
 differently every frame and an app that stops acquiring genuinely has not changed.
 
+The hash is safe but not tight: an app that re-acquires and redraws an identical layer every
+frame changes it every frame, and the box it comes with is the union of the layers' rects, not
+what changed. A full-window 4K UI layer redrawn like that costs 33 MB per hop per frame, and on
+the hybrid laptop that saturated the link (about 2.3 GB/s) and halved the frame rate. So on a
+cross-adapter bridge a changed seq is now checked against the pixels before anything is copied
+(`DXR_XB_PLANE_DAMAGE`, on by default): a compute pass on the render GPU compares the new source
+with a reference copy of the last accepted pixels in 32 px tiles. Identical pixels are relabelled
+to the new seq and cost no transport; different pixels make every slot owe the bounding box of
+the differing tiles only. The CPU waits for that pass, bounded at 8 ms; with no answer the change
+falls back to the old rule above. Four timeouts in a row suspend that plane's probe for 120
+frames (doubling per suspension up to 1920), during which it is exactly the `=0` path, with no
+reference refill; a removed device turns the probe off for the session. The rules are in
+`comp_xbridge_plane_policy.h`, and the
+`[RENDER] plane=` line carries `probes`, `identical`, `probe_timeouts` and the wait.
+
 A bandwidth **gate** sums every leg over a rolling second and, above 2.0 GB/s, latches the
 largest plane to half rate with one WARN — never the split, whose win is the repaint arm and
 the iGPU-local present, neither of which a plane's rate affects. It did not fire in any

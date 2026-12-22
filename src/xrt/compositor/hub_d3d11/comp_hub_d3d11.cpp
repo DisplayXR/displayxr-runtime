@@ -6215,12 +6215,19 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 		uint64_t pb = 0, pc = 0, ps = 0;
 		bool half = false;
 		comp_xbridge_take_plane_stats(s->xbridge, p, &pb, &pc, &ps, &half);
+		// DXR_XB_PLANE_DAMAGE — drained every window, emitted or not.
+		struct comp_xbridge_plane_damage_stats dmg = {};
+		comp_xbridge_take_plane_damage_stats(s->xbridge, p, &dmg);
 		if (pc == 0 && ps == 0) {
 			continue;
 		}
-		U_LOG_W("[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10",
-		        comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
-		        (unsigned long long)ps, (int)half);
+		U_LOG_W(
+		    "[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10 probes=%llu "
+		    "identical=%llu probe_timeouts=%llu probe_wait_us_mean=%llu probe_wait_us_max=%llu",
+		    comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
+		    (unsigned long long)ps, (int)half, (unsigned long long)dmg.probes,
+		    (unsigned long long)dmg.identical, (unsigned long long)dmg.timeouts,
+		    (unsigned long long)dmg.wait_us_mean, (unsigned long long)dmg.wait_us_max);
 	}
 	if (s->sideband_copies != 0 || s->sideband_skips != 0) {
 		U_LOG_W("[RENDER] sideband copies=%llu skips=%llu kb=%llu window_s=10",

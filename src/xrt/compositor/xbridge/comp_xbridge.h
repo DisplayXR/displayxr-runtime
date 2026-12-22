@@ -638,6 +638,16 @@ comp_xbridge_bind_plane_resource(struct comp_xbridge *xb,
  * @param x,y,w,h The DIRTY BOX in source pixels. The bridge accumulates it per
  *        slot, so a slot that missed several changes is refreshed with the union
  *        of all of them and never sees a partially-updated image.
+ *
+ * **Pixel-true damage (`DXR_XB_PLANE_DAMAGE`, default on, cross-adapter only).**
+ * A changed @p content_seq is not acted on here: the next submit compares the
+ * source with a producer-local reference of the last accepted generation, tile
+ * by tile, before it records the copy legs. A pixel-identical generation is
+ * RELABELLED (no slot owes anything new, the slots that held the previous
+ * generation now carry @p content_seq); a partly different one makes every slot
+ * owe only the bounding box of the differing tiles. With no usable answer the
+ * change resolves exactly as described above. See
+ * `comp_xbridge_plane_policy.h` for the rules.
  */
 void
 comp_xbridge_stage_plane(
@@ -751,7 +761,9 @@ comp_xbridge_get_egress_rebuilds(struct comp_xbridge *xb);
  *        carries (`comp_xbridge_recipe::plane_seq[plane]`), or 0 to skip
  *        the test. A mismatch means a later submit has rewritten the plane under
  *        this weave and returns NULL rather than mismatched pixels (#918 review
- *        F3).
+ *        F3). A slot RELABELLED by the damage probe (its pixels proven identical
+ *        to a newer generation) also answers to the label it had before the
+ *        relabel, so a recipe read just before it stays valid.
  */
 void *
 comp_xbridge_get_plane_srv(struct comp_xbridge *xb, int32_t slot, uint32_t plane, uint64_t want_seq);
@@ -793,6 +805,27 @@ comp_xbridge_take_plane_stats(struct comp_xbridge *xb,
                               uint64_t *out_skips,
                               bool *out_half_rate);
 
+/*!
+ * Per-plane counters of the pixel-true damage probe (`DXR_XB_PLANE_DAMAGE`),
+ * for the same 10 s `[RENDER] plane=` line and the `#918 DIAG` line. All are a
+ * WINDOW: @ref comp_xbridge_take_plane_damage_stats resets them.
+ */
+struct comp_xbridge_plane_damage_stats
+{
+	uint64_t probes;       //!< probes that returned tile flags
+	uint64_t identical;    //!< of those, pixel-identical generations (relabels)
+	uint64_t timeouts;     //!< probes abandoned at the wait bound (resolved as before)
+	uint64_t wait_us_mean; //!< mean CPU wait per probe (timeouts included)
+	uint64_t wait_us_max;  //!< longest CPU wait per probe
+};
+
+//! Take (and reset) @p plane's damage-probe window. All zero for a NULL bridge,
+//! a bad index or a bridge that never probes.
+void
+comp_xbridge_take_plane_damage_stats(struct comp_xbridge *xb,
+                                     uint32_t plane,
+                                     struct comp_xbridge_plane_damage_stats *out);
+
 //! Atlas bytes copied since the last call — the DIAG line's denominator.
 uint64_t
 comp_xbridge_take_atlas_bytes(struct comp_xbridge *xb);
@@ -803,8 +836,12 @@ const char *
 comp_xbridge_plane_label(uint32_t plane);
 
 /*!
- * Record and execute the three legs for one app frame. Returns immediately —
- * nothing on this thread ever waits.
+ * Record and execute the three legs for one app frame. Returns without waiting
+ * on any copy — with one exception: when a plane's content seq changed on a
+ * cross-adapter bridge, the pixel-true damage probe (`DXR_XB_PLANE_DAMAGE`)
+ * waits on the CPU for its compare pass, bounded at a few milliseconds. That
+ * pass runs after this frame's app work, so the wait covers whatever of it is
+ * still on the GPU. A timeout resolves the change exactly as without the probe.
  *
  * @param seq Monotonic app frame counter; the one sequence every fence uses.
  * @param layout_gen The caller's layout generation — bumped whenever the

@@ -29,6 +29,32 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/*
+ * Store/load ordering for the slot labels (`slot_seq` / `slot_prev_seq`), which
+ * the submit thread writes while the weave thread reads them. They are plain
+ * uint64_t, like the recipe stamps next to them, published under the fence
+ * discipline the bridge already uses for those: a release fence between the
+ * writer's stores, an acquire fence between the reader's loads. Each field is
+ * a naturally aligned 64-bit word, so a load sees either the old or the new
+ * value, never a torn one (x64 and ARM64); the fences add the ORDER, which is
+ * the part a plain store lacks: without them the compiler may sink the alias
+ * store below the label store, or hoist the reader's alias load above its
+ * label load, and a reader could then see the new label without its alias.
+ */
+#ifdef __cplusplus
+#include <atomic>
+#define XB_PLANE_RELEASE_FENCE() std::atomic_thread_fence(std::memory_order_release)
+#define XB_PLANE_ACQUIRE_FENCE() std::atomic_thread_fence(std::memory_order_acquire)
+#elif defined(_MSC_VER)
+#include <intrin.h>
+// x86/x64 (TSO): the hardware keeps store and load order; stop the compiler.
+#define XB_PLANE_RELEASE_FENCE() _ReadWriteBarrier()
+#define XB_PLANE_ACQUIRE_FENCE() _ReadWriteBarrier()
+#else
+#define XB_PLANE_RELEASE_FENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define XB_PLANE_ACQUIRE_FENCE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -328,6 +354,335 @@ xb_plane_catchup_source(const uint64_t *slot_seq, const uint64_t *slot_copy_n, i
 		}
 	}
 	return best;
+}
+
+
+/*
+ *
+ * Pixel-true damage (DXR_XB_PLANE_DAMAGE).
+ *
+ * The caller's content seq is a hash of swapchain image indices and layer rects,
+ * never of pixels, and its box is the union of the layer rects. An app that
+ * re-acquires and redraws an identical full-window UI layer every frame therefore
+ * looks like a full-window change on every frame: 33 MB per hop per frame at 4K.
+ * The bridge compares the new source with a producer-local reference of the last
+ * accepted generation, tile by tile, and resolves the change from that instead.
+ * The rules below are what it does with the answer.
+ *
+ */
+
+//! Edge of one damage tile, in plane pixels. The compare shader's group covers
+//! exactly one tile, so the two must agree.
+#define XB_DAMAGE_TILE 32u
+
+//! Tiles needed to cover @p extent pixels along one axis.
+static inline uint32_t
+xb_damage_tiles(uint32_t extent)
+{
+	return (extent + XB_DAMAGE_TILE - 1u) / XB_DAMAGE_TILE;
+}
+
+//! How a staged content change was resolved.
+enum xb_plane_change_outcome
+{
+	/*!
+	 * No pixel answer (no reference, probe unavailable, timed out or failed):
+	 * exactly the pre-probe rule, every slot owes the old box plus the caller's.
+	 */
+	XB_CHANGE_FALLBACK,
+	//! The new generation is pixel-identical to the previous one: relabel.
+	XB_CHANGE_IDENTICAL,
+	//! Some tiles differ: every slot owes their bounding box, nothing else.
+	XB_CHANGE_DAMAGED,
+};
+
+/*!
+ * Whether a content change may be answered by the pixel probe.
+ *
+ * The reference must hold exactly the previous generation (@p ref_seq ==
+ * @p prev_seq) over exactly the extent the probe will compare (@p ref_w x
+ * @p ref_h == the plane's transportable extent): a reference filled before a
+ * resize, a re-bind or an invalidate describes other pixels, and comparing
+ * against it would declare damage, or worse identity, about pixels it never
+ * held. A same-adapter bridge has no link to save, so it never probes.
+ */
+static inline bool
+xb_plane_probe_eligible(bool enabled,
+                        bool same_adapter,
+                        bool staged,
+                        bool ref_valid,
+                        uint64_t ref_seq,
+                        uint64_t prev_seq,
+                        uint64_t new_seq,
+                        uint32_t ref_w,
+                        uint32_t ref_h,
+                        uint32_t lim_w,
+                        uint32_t lim_h)
+{
+	return enabled && !same_adapter && staged && ref_valid && prev_seq != 0 && new_seq != 0 &&
+	       new_seq != prev_seq && ref_seq == prev_seq && lim_w != 0 && lim_h != 0 && ref_w == lim_w &&
+	       ref_h == lim_h;
+}
+
+/*!
+ * The damage box from the probe's per-tile flags: the bounding box of every
+ * tile whose flag is non-zero, clamped to the transportable extent
+ * @p lim_w x @p lim_h. Empty when no tile differs.
+ *
+ * @p flags is row-major, @p tiles_x per row, and must cover
+ * `xb_damage_tiles(lim_w) x xb_damage_tiles(lim_h)` tiles. One box rather than a
+ * list because the slots owe one box each (F4's accumulator); a top bar plus a
+ * bottom dock that both change still gives the whole window, which is today's
+ * cost, never more.
+ */
+static inline struct xb_plane_box
+xb_plane_damage_from_tiles(const uint32_t *flags, uint32_t tiles_x, uint32_t lim_w, uint32_t lim_h)
+{
+	struct xb_plane_box out = {0, 0, 0, 0};
+	if (flags == 0 || tiles_x == 0 || lim_w == 0 || lim_h == 0) {
+		return out;
+	}
+	const uint32_t tx = xb_damage_tiles(lim_w);
+	const uint32_t ty = xb_damage_tiles(lim_h);
+	const uint32_t nx = tx < tiles_x ? tx : tiles_x;
+	uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+	bool any = false;
+	for (uint32_t y = 0; y < ty; y++) {
+		for (uint32_t x = 0; x < nx; x++) {
+			if (flags[y * tiles_x + x] != 0) {
+				any = true;
+				x0 = x < x0 ? x : x0;
+				y0 = y < y0 ? y : y0;
+				x1 = x + 1 > x1 ? x + 1 : x1;
+				y1 = y + 1 > y1 ? y + 1 : y1;
+			}
+		}
+	}
+	if (!any) {
+		return out;
+	}
+	const struct xb_plane_box raw = {(int32_t)(x0 * XB_DAMAGE_TILE), (int32_t)(y0 * XB_DAMAGE_TILE),
+	                                 (x1 - x0) * XB_DAMAGE_TILE, (y1 - y0) * XB_DAMAGE_TILE};
+	return xb_plane_box_clamp(&raw, lim_w, lim_h);
+}
+
+/*!
+ * What a resolved content change does to the plane's boxes.
+ *
+ * @param last The box the previous generation's content occupied (the caller's).
+ * @param caller The caller's box for the new generation.
+ * @param damage The probe's damage box (DAMAGED only).
+ * @param prev_staged The staged box before this change.
+ * @param cur_staged The staged box the caller set with this change.
+ * @param[out] owe_add What EVERY slot's owed box grows by.
+ * @param[out] staged The staged box the submit folds into the write slot.
+ * @param[out] new_last What the plane records as the content's box.
+ *
+ * - FALLBACK is the F4 rule unchanged: owe `last ∪ caller`, stage the caller's.
+ * - DAMAGED owes the damage ONLY, and that is not a weakening of F4: the probe
+ *   compared the whole transportable extent, so pixels the content vacated are
+ *   in the damage like any other changed pixel. `last` stays the CALLER's box,
+ *   so a later frame that falls back is still covered.
+ * - IDENTICAL owes nothing and keeps the previous staged box (the slots that
+ *   are behind still owe what they owed; a stage box is folded only into a slot
+ *   being copied anyway). `last` grows to cover both boxes, because the same
+ *   pixels were described by both.
+ */
+static inline void
+xb_plane_resolve_change(enum xb_plane_change_outcome o,
+                        const struct xb_plane_box *last,
+                        const struct xb_plane_box *caller,
+                        const struct xb_plane_box *damage,
+                        const struct xb_plane_box *prev_staged,
+                        const struct xb_plane_box *cur_staged,
+                        struct xb_plane_box *owe_add,
+                        struct xb_plane_box *staged,
+                        struct xb_plane_box *new_last)
+{
+	const struct xb_plane_box empty = {0, 0, 0, 0};
+	switch (o) {
+	case XB_CHANGE_IDENTICAL:
+		*owe_add = empty;
+		*staged = *prev_staged;
+		*new_last = *last;
+		xb_plane_box_union(new_last, caller);
+		return;
+	case XB_CHANGE_DAMAGED:
+		*owe_add = *damage;
+		*staged = *damage;
+		*new_last = *caller;
+		return;
+	case XB_CHANGE_FALLBACK:
+	default:
+		*owe_add = *last;
+		xb_plane_box_union(owe_add, caller);
+		*staged = *cur_staged;
+		*new_last = *caller;
+		return;
+	}
+}
+
+/*!
+ * IDENTICAL — relabel every slot that holds exactly the previous generation
+ * @p prev_seq with @p new_seq. Its pixels ARE the new generation; what it owes,
+ * if anything, it still owes. A slot on any other generation is left alone: its
+ * pixels are not the previous generation's, so they are not the new one's
+ * either, and its owed box already covers the difference.
+ *
+ * @p slot_prev_seq receives the label each relabelled slot had, so a reader
+ * that took the slot's recipe just before the relabel still finds the pixels it
+ * asked for (@ref xb_plane_slot_holds). The alias is stored FIRST, then a
+ * release fence, then the new label, so a reader that loads the label and then
+ * (after an acquire fence) the alias, as @ref xb_plane_slot_holds_at does, can
+ * never see the new label without its alias.
+ *
+ * @return a bit per relabelled slot.
+ */
+static inline uint32_t
+xb_plane_relabel_slots(uint64_t *slot_seq, uint64_t *slot_prev_seq, int ring, uint64_t prev_seq, uint64_t new_seq)
+{
+	uint32_t mask = 0;
+	if (prev_seq == 0 || new_seq == 0 || prev_seq == new_seq) {
+		return 0;
+	}
+	for (int i = 0; i < ring; i++) {
+		if (slot_seq[i] == prev_seq) {
+			slot_prev_seq[i] = prev_seq;
+			XB_PLANE_RELEASE_FENCE();
+			slot_seq[i] = new_seq;
+			mask |= 1u << (uint32_t)i;
+		}
+	}
+	return mask;
+}
+
+/*!
+ * #918 review F3 with relabelling — whether a slot holds the pixels a reader's
+ * recipe asked for. @p want_seq 0 skips the test. Otherwise the slot must carry
+ * @p want_seq, or carry it as the label it had before its latest relabel (the
+ * same pixels, proven by the probe). A slot that was COPIED into since has its
+ * @p slot_prev_seq cleared, so a stale recipe is still refused.
+ */
+static inline bool
+xb_plane_slot_holds(uint64_t slot_seq, uint64_t slot_prev_seq, uint64_t want_seq)
+{
+	if (slot_seq == 0) {
+		return false;
+	}
+	return want_seq == 0 || want_seq == slot_seq || (slot_prev_seq != 0 && want_seq == slot_prev_seq);
+}
+
+/*!
+ * @ref xb_plane_slot_holds for slot @p slot, read the way another thread must
+ * read the labels: the label first, an acquire fence, then the alias (the
+ * mirror of @ref xb_plane_relabel_slots' store order).
+ */
+static inline bool
+xb_plane_slot_holds_at(const uint64_t *slot_seq, const uint64_t *slot_prev_seq, int slot, uint64_t want_seq)
+{
+	const uint64_t label = slot_seq[slot];
+	XB_PLANE_ACQUIRE_FENCE();
+	const uint64_t alias = slot_prev_seq[slot];
+	return xb_plane_slot_holds(label, alias, want_seq);
+}
+
+/*
+ *
+ * Damage-probe back-off: a plane whose probes keep timing out (the app's GPU
+ * runs more than the CPU wait behind) stops probing for a while.
+ *
+ */
+
+//! Consecutive probe timeouts on one plane that suspend its probing.
+#define XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS 4u
+//! Frames (submits) the first suspension lasts: 2 s at 60 Hz.
+#define XB_DAMAGE_SUSPEND_FRAMES 120u
+//! Each further suspension doubles, up to this (about 32 s at 60 Hz).
+#define XB_DAMAGE_SUSPEND_FRAMES_MAX 1920u
+//! Consecutive answered probes after which the suspension length starts over.
+#define XB_DAMAGE_SUSPEND_RESET_PROBES 600u
+
+/*!
+ * Per-plane back-off state. Zero-initialised = probing, no history.
+ *
+ * Every timed-out probe costs the CPU wait AND a full-extent reference refill
+ * (no answer, so the next change has to be probed against fresh pixels), which
+ * is worse than not probing at all (`DXR_XB_PLANE_DAMAGE=0`). So after
+ * @ref XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS consecutive timeouts the plane is
+ * suspended for @ref XB_DAMAGE_SUSPEND_FRAMES frames, doubling per suspension
+ * up to @ref XB_DAMAGE_SUSPEND_FRAMES_MAX; while suspended the plane takes the
+ * kill-switch path exactly (no probe, no pending change, no reference refill).
+ * The length starts over only after @ref XB_DAMAGE_SUSPEND_RESET_PROBES answered
+ * probes in a row, so a GPU that is late every few seconds is not re-probed at
+ * the base rate.
+ */
+struct xb_probe_backoff
+{
+	//! Consecutive timed-out probes.
+	uint32_t timeouts;
+	//! Frames of suspension left (0 = probing).
+	uint32_t suspend_left;
+	//! Length of the next suspension (0 = XB_DAMAGE_SUSPEND_FRAMES).
+	uint32_t next_suspend;
+	//! Consecutive answered probes (saturates).
+	uint32_t ok_run;
+	//! Suspended at least once and no probe answered since.
+	bool awaiting_resume;
+};
+
+enum xb_probe_backoff_event
+{
+	XB_PROBE_BACKOFF_NONE = 0,
+	//! This timeout suspended the plane's probing (warn once).
+	XB_PROBE_BACKOFF_SUSPENDED,
+	//! The first answered probe after a suspension (warn once).
+	XB_PROBE_BACKOFF_RESUMED,
+};
+
+//! The plane must not probe this frame: take the kill-switch path.
+static inline bool
+xb_probe_backoff_suspended(const struct xb_probe_backoff *b)
+{
+	return b->suspend_left > 0;
+}
+
+//! Once per frame (submit), per plane: count a suspension down.
+static inline void
+xb_probe_backoff_tick(struct xb_probe_backoff *b)
+{
+	if (b->suspend_left > 0) {
+		b->suspend_left--;
+	}
+}
+
+//! Report one probe of the plane: answered, or timed out.
+static inline enum xb_probe_backoff_event
+xb_probe_backoff_result(struct xb_probe_backoff *b, bool timed_out)
+{
+	if (!timed_out) {
+		b->timeouts = 0;
+		if (b->ok_run < XB_DAMAGE_SUSPEND_RESET_PROBES) {
+			b->ok_run++;
+		}
+		if (b->ok_run >= XB_DAMAGE_SUSPEND_RESET_PROBES) {
+			b->next_suspend = 0;
+		}
+		if (b->awaiting_resume) {
+			b->awaiting_resume = false;
+			return XB_PROBE_BACKOFF_RESUMED;
+		}
+		return XB_PROBE_BACKOFF_NONE;
+	}
+	b->ok_run = 0;
+	if (++b->timeouts < XB_DAMAGE_SUSPEND_AFTER_TIMEOUTS) {
+		return XB_PROBE_BACKOFF_NONE;
+	}
+	const uint32_t len = b->next_suspend != 0 ? b->next_suspend : XB_DAMAGE_SUSPEND_FRAMES;
+	b->suspend_left = len;
+	b->next_suspend = len >= XB_DAMAGE_SUSPEND_FRAMES_MAX / 2u ? XB_DAMAGE_SUSPEND_FRAMES_MAX : len * 2u;
+	b->timeouts = 0;
+	b->awaiting_resume = true;
+	return XB_PROBE_BACKOFF_SUSPENDED;
 }
 
 #ifdef __cplusplus
