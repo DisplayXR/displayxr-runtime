@@ -67,13 +67,14 @@ extern "C" {
 //! A horizon above this is never handed to the DP (the service route's bound).
 #define COMP_TPR_HORIZON_MAX_NS (200ULL * 1000ULL * 1000ULL)
 
-//! What a present time is (XrWin32TextureTargetPresentKindDXR, same values).
+//! What a present time is (XrWin32TextureTargetPresentKindDXR, same values as
+//! XR_DXR_weave's XrWeavePresentTimeKindDXR: the shared @ref comp_weave_pf_kind).
 enum comp_tpr_kind
 {
-	COMP_TPR_KIND_NONE = 0,
-	COMP_TPR_KIND_VSYNC_LATCHED = 1, //!< the platform's vblank at which the flip was latched
-	COMP_TPR_KIND_SWAP_RETURNED = 2, //!< the swap / present call returned, or the GPU finished it
-	COMP_TPR_KIND_DRAW_ISSUED = 3,   //!< only the draw that shows it was issued
+	COMP_TPR_KIND_NONE = COMP_WEAVE_PF_KIND_NONE,
+	COMP_TPR_KIND_VSYNC_LATCHED = COMP_WEAVE_PF_KIND_VSYNC_LATCHED,
+	COMP_TPR_KIND_SWAP_RETURNED = COMP_WEAVE_PF_KIND_SWAP_RETURNED,
+	COMP_TPR_KIND_DRAW_ISSUED = COMP_WEAVE_PF_KIND_DRAW_ISSUED,
 };
 
 //! Published predictor modes (the service route's DXR_WEAVE_PF_GRID / _QUEUE).
@@ -159,16 +160,26 @@ comp_tpr_reset(struct comp_tpr *t)
 	}
 }
 
+//! The shared predictor slot of a @ref comp_tpr_mode.
+static inline enum comp_weave_pf_predictor
+comp_tpr_mode_predictor(enum comp_tpr_mode mode)
+{
+	return mode == COMP_TPR_MODE_QUEUE
+	           ? COMP_WEAVE_PF_QUEUE
+	           : (mode == COMP_TPR_MODE_GRID ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
+}
+
 /*!
  * The published predictor for the kind of the newest accepted report.
  * VSYNC_LATCHED follows @p env_mode (grid by default); every other kind is
  * the median: those times are not on the panel's vsync grid, and the grid and
- * the queue would place them on it.
+ * the queue would place them on it (@ref comp_weave_pf_predictor_for_kind, the
+ * same rule as the XR_DXR_weave route).
  */
 static inline enum comp_tpr_mode
 comp_tpr_predictor_for_kind(uint32_t kind, enum comp_tpr_mode env_mode)
 {
-	return kind == COMP_TPR_KIND_VSYNC_LATCHED ? env_mode : COMP_TPR_MODE_MEDIAN;
+	return comp_weave_pf_kind_on_grid(kind) ? env_mode : COMP_TPR_MODE_MEDIAN;
 }
 
 /*!
@@ -230,20 +241,9 @@ comp_tpr_begin_weave(struct comp_tpr *t, uint64_t start_ns, enum comp_tpr_mode e
 	}
 	const enum comp_tpr_mode mode = comp_tpr_predictor_for_kind(t->kind, env_mode);
 	t->pending.all = comp_weave_pf_state_all(&t->pf, start_ns, start_ns, false, COMP_TPR_HORIZON_MAX_NS);
-	const uint32_t slot = mode == COMP_TPR_MODE_QUEUE
-	                          ? COMP_WEAVE_PF_QUEUE
-	                          : (mode == COMP_TPR_MODE_GRID ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
-	const uint64_t stated = t->pending.all.scanout_ns[slot];
-	if (stated > start_ns) {
-		out.horizon_ns = stated - start_ns;
-		if (mode == COMP_TPR_MODE_QUEUE && t->pending.all.queue_used) {
-			out.source = COMP_WEAVE_PF_SOURCE_QUEUE;
-		} else if (mode != COMP_TPR_MODE_MEDIAN && t->pending.all.grid_used) {
-			out.source = COMP_WEAVE_PF_SOURCE_GRID;
-		} else {
-			out.source = COMP_WEAVE_PF_SOURCE_MEDIAN;
-		}
-		t->pending.stated_ns = stated;
+	out.source = comp_weave_pf_pick(&t->pending.all, comp_tpr_mode_predictor(mode), start_ns, &out.horizon_ns);
+	if (out.horizon_ns != 0) {
+		t->pending.stated_ns = start_ns + out.horizon_ns;
 	}
 	const uint64_t median = comp_weave_pf_predict(&t->pf, start_ns);
 	out.residual_ns = median <= COMP_TPR_HORIZON_MAX_NS ? median : 0;
@@ -282,20 +282,14 @@ comp_tpr_end_weave(struct comp_tpr *t, uint64_t done_ns)
 
 /*!
  * The kind changed: the residuals of the old kind describe another quantity.
- * The predictor starts over; the weaves not yet reported are put back so their
- * reports still resolve.
+ * The predictor starts over; the weaves not yet reported stay, so their
+ * reports still resolve (@ref comp_weave_pf_restart, shared with the
+ * XR_DXR_weave route).
  */
 static inline void
 comp_tpr_restart_for_kind(struct comp_tpr *t)
 {
-	comp_weave_pf_reset(&t->pf);
-	const uint64_t first = t->last_id >= COMP_TPR_RING ? t->last_id - COMP_TPR_RING + 1 : 1;
-	for (uint64_t id = first; id <= t->last_id; id++) {
-		const struct comp_tpr_weave *w = &t->ring[id % COMP_TPR_RING];
-		if (w->id == id && !w->reported) {
-			comp_weave_pf_record(&t->pf, id, w->start_ns);
-		}
-	}
+	comp_weave_pf_restart(&t->pf);
 	t->kind_resets++;
 }
 
