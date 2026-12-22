@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  Reader for the mirror pattern calibration's observation file.
+ * @brief  Reader and writer for the mirror pattern calibration's observation file.
  * @ingroup aux_util
  */
 
 #include "util/u_mirror_observations.h"
+
+#include "math/m_mirror_marker.h"
 
 #include <cjson/cJSON.h>
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool
@@ -363,4 +366,160 @@ u_mirror_observations_parse(const char *json_text, struct u_mirror_observations 
 	const bool ok = parse(root, out, why, why_size);
 	cJSON_Delete(root);
 	return ok;
+}
+
+/*
+ * Writing.
+ */
+
+//! Corners in pixels, to a ten-thousandth.
+static cJSON *
+corners_json(const double c[4][2])
+{
+	cJSON *a = cJSON_CreateArray();
+	for (int k = 0; k < 4; k++) {
+		cJSON *p = cJSON_CreateArray();
+		cJSON_AddItemToArray(p, cJSON_CreateNumber(round(c[k][0] * 1e4) / 1e4));
+		cJSON_AddItemToArray(p, cJSON_CreateNumber(round(c[k][1] * 1e4) / 1e4));
+		cJSON_AddItemToArray(a, p);
+	}
+	return a;
+}
+
+static cJSON *
+marker_json(int id, const double c[4][2])
+{
+	cJSON *o = cJSON_CreateObject();
+	cJSON_AddNumberToObject(o, "id", id);
+	cJSON_AddItemToObject(o, "corners_px", corners_json(c));
+	return o;
+}
+
+char *
+u_mirror_observations_format(const struct u_mirror_observations *obs,
+                             const int64_t *capture_ns,
+                             double line_ns,
+                             const char *generator)
+{
+	static const char *const focus[] = {"locked", "fixed", "auto", "unknown"};
+	static const char *const framing[] = {"off", "on", "unknown"};
+	static const char *const mirrors[] = {"glass", "acrylic", "unknown"};
+	const struct m_mirror_pose_input *in = obs != NULL ? &obs->input : NULL;
+	if (in == NULL || (unsigned)in->focus > 3 || (unsigned)in->framing > 2 || (unsigned)in->mirror > 2 ||
+	    in->marker_count < 1 || in->marker_count > M_MIRROR_POSE_MAX_MARKERS || in->view_count < 0 ||
+	    in->view_count > M_MIRROR_POSE_MAX_VIEWS || !(obs->width_m > 0) || !(obs->height_m > 0)) {
+		return NULL;
+	}
+	cJSON *root = cJSON_CreateObject();
+	cJSON_AddStringToObject(root, "format", U_MIRROR_OBSERVATIONS_FORMAT);
+	cJSON_AddNumberToObject(root, "version", U_MIRROR_OBSERVATIONS_VERSION);
+	cJSON_AddBoolToObject(root, "synthetic", obs->synthetic);
+	if (generator != NULL) {
+		cJSON_AddStringToObject(root, "generator", generator);
+	}
+	cJSON_AddStringToObject(root, "camera_key", obs->camera_key);
+	cJSON_AddStringToObject(root, "screen", obs->screen);
+	cJSON_AddStringToObject(root, "setup", obs->setup);
+
+	cJSON *d = cJSON_AddObjectToObject(root, "display");
+	cJSON_AddNumberToObject(d, "pixel_width", obs->pixel_width);
+	cJSON_AddNumberToObject(d, "pixel_height", obs->pixel_height);
+	cJSON_AddNumberToObject(d, "width_m", obs->width_m);
+	cJSON_AddNumberToObject(d, "height_m", obs->height_m);
+	cJSON_AddStringToObject(d, "size_source", obs->size_source);
+
+	cJSON *st = cJSON_AddObjectToObject(root, "stream");
+	cJSON_AddNumberToObject(st, "width", obs->stream_width);
+	cJSON_AddNumberToObject(st, "height", obs->stream_height);
+	if (obs->has_crop) {
+		cJSON_AddItemToObject(st, "crop", cJSON_CreateIntArray(obs->crop, 4));
+	} else {
+		cJSON_AddNullToObject(st, "crop");
+	}
+	cJSON_AddStringToObject(st, "mode", obs->mode);
+	if (line_ns > 0) {
+		cJSON_AddNumberToObject(st, "line_ns", line_ns);
+	} else {
+		cJSON_AddNullToObject(st, "line_ns");
+	}
+	cJSON_AddStringToObject(st, "focus", focus[in->focus]);
+	cJSON_AddStringToObject(st, "auto_framing", framing[in->framing]);
+
+	// Pattern, back from metres to display pixels.
+	cJSON *pat = cJSON_CreateObject();
+	cJSON_AddNumberToObject(pat, "cells", M_MIRROR_MARKER_CELLS);
+	cJSON *markers = cJSON_AddArrayToObject(pat, "markers");
+	double expected_mm = 0.0;
+	for (int i = 0; i < in->marker_count; i++) {
+		const struct m_mirror_pose_marker *m = &in->pattern[i];
+		double px[4][2];
+		for (int k = 0; k < 4; k++) {
+			px[k][0] = m->corners_m[k][0] * obs->pixel_width / obs->width_m + obs->pixel_width / 2.0;
+			px[k][1] = obs->pixel_height / 2.0 - m->corners_m[k][1] * obs->pixel_height / obs->height_m;
+		}
+		cJSON_AddItemToArray(markers, marker_json(m->id, (const double(*)[2])px));
+		if (m->id == obs->ruler_marker_id) {
+			expected_mm = 1000.0 * hypot(m->corners_m[1][0] - m->corners_m[0][0],
+			                             m->corners_m[1][1] - m->corners_m[0][1]);
+		}
+	}
+
+	cJSON *co = cJSON_AddObjectToObject(root, "conditions");
+	cJSON_AddStringToObject(co, "mirror", mirrors[in->mirror]);
+	cJSON *rc = cJSON_AddObjectToObject(co, "ruler_check");
+	cJSON_AddNumberToObject(rc, "marker_id", obs->ruler_marker_id);
+	cJSON_AddNumberToObject(rc, "expected_mm", round(expected_mm * 100.0) / 100.0);
+	if (obs->has_ruler_measured) {
+		cJSON_AddNumberToObject(rc, "measured_mm", obs->ruler_measured_mm);
+	} else {
+		cJSON_AddNullToObject(rc, "measured_mm");
+	}
+	cJSON_AddItemToObject(root, "pattern", pat);
+
+	cJSON *views = cJSON_AddArrayToObject(root, "views");
+	bool ok = true;
+	for (int j = 0; j < in->view_count; j++) {
+		const struct m_mirror_pose_view *v = &in->views[j];
+		cJSON *o = cJSON_CreateObject();
+		cJSON_AddItemToArray(views, o);
+		cJSON_AddNumberToObject(o, "index", v->index);
+		if (capture_ns != NULL) {
+			cJSON_AddNumberToObject(o, "capture_ns", (double)capture_ns[j]);
+		} else {
+			cJSON_AddNullToObject(o, "capture_ns");
+		}
+		cJSON_AddStringToObject(o, "mode", obs->mode);
+		cJSON *ms = cJSON_AddArrayToObject(o, "markers");
+		for (int i = 0; i < v->marker_count && i < M_MIRROR_POSE_MAX_MARKERS; i++) {
+			const int at = v->markers[i].marker;
+			if (at < 0 || at >= in->marker_count) {
+				ok = false;
+				break;
+			}
+			cJSON_AddItemToArray(
+			    ms, marker_json(in->pattern[at].id, (const double(*)[2])v->markers[i].corners_px));
+		}
+	}
+	char *text = ok ? cJSON_PrintUnformatted(root) : NULL;
+	cJSON_Delete(root);
+
+	// Never hand out a file the reader would refuse.
+	struct u_mirror_observations *back = text != NULL ? calloc(1, sizeof(*back)) : NULL;
+	char why[128];
+	if (back == NULL || !u_mirror_observations_parse(text, back, why, sizeof(why))) {
+		cJSON_free(text);
+		text = NULL;
+	}
+	free(back);
+	if (text == NULL) {
+		return NULL;
+	}
+	// The caller frees it with free(), whatever allocator cJSON uses.
+	const size_t size = strlen(text) + 1;
+	char *out = malloc(size);
+	if (out != NULL) {
+		memcpy(out, text, size);
+	}
+	cJSON_free(text);
+	return out;
 }

@@ -28,6 +28,7 @@ set(tests
     tests_view_rig_follow
     tests_camera_rig_disparity
     tests_mirror_calib
+    tests_mirror_marker
     tests_mirror_pose
     tests_vec3_angle
     tests_u_multi_display
@@ -762,6 +763,11 @@ target_link_libraries(tests_view_rig_follow PRIVATE aux_math)
 target_link_libraries(tests_camera_rig_disparity PRIVATE aux_math)
 # Mirror-alignment camera-pose calibration solver (tracking-provider-discovery.md, "Camera pose calibration").
 target_link_libraries(tests_mirror_calib PRIVATE aux_math)
+# The same calibration's marker set, detector and guided capture, on pictures rendered by the
+# developer tool's own ray tracer (tools/tracking_rig/mirror_render.c, plain C).
+target_sources(tests_mirror_marker PRIVATE ${PROJECT_SOURCE_DIR}/tools/tracking_rig/mirror_render.c)
+target_include_directories(tests_mirror_marker PRIVATE ${PROJECT_SOURCE_DIR}/tools/tracking_rig)
+target_link_libraries(tests_mirror_marker PRIVATE aux_math aux_util)
 # Mirror pattern camera calibration (tracking-provider-discovery.md, "Mirror pattern calibration"):
 # the solver (math/m_mirror_pose.h) and the observation file reader, on synthetic sets and on files
 # from tools/tracking_rig/mirror_sim.py (tests/fixtures/gen_mirror_pose_fixtures.py writes them).
