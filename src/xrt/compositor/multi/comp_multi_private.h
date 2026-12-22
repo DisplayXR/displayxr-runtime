@@ -1076,6 +1076,10 @@ struct multi_compositor
 		uint64_t pf_last_bad_ns; //!< last out-of-bounds horizon logged (not published)
 		bool pf_bad;             //!< the residual is out of bounds now (WARN on the good->bad edge only)
 		bool pf_grid_logged;     //!< the one-time WARN for the first grid-snapped horizon
+		//! v25: enum comp_weave_pf_kind of the reports, 0 = none yet. Not
+		//! VSYNC_LATCHED: only the median is published, no grid period.
+		uint32_t pf_kind;
+		bool pf_kind_logged;          //!< the one-time WARN for a kind that is not vsync-latched
 		struct comp_weave_ndt pf_ndt; //!< v23: the caller's frame intervals
 		//! v23: the display time published for the weave weave_pf_publish last
 		//! ran (monotonic ns), valid 0 = nothing published

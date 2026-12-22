@@ -8497,6 +8497,9 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 	if (feedback->entry_count > XRT_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES) {
 		return XRT_ERROR_IPC_FAILURE; // untrusted wire
 	}
+	if (feedback->kind > XRT_WEAVE_PRESENT_KIND_DRAW_ISSUED) {
+		return XRT_ERROR_IPC_FAILURE; // v25: 0 (unset) or a kind the state tracker validated
+	}
 #if defined(XRT_OS_ANDROID) && defined(COMP_MULTI_HAVE_WEAVE)
 	comp_multi_weave_android_note_ipc(ics->xc, COMP_WEAVE_IPC_PRESENT_FEEDBACK); // stage trace
 	comp_multi_weave_android_present_feedback(ics->xc, feedback);
