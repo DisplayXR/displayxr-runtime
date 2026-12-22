@@ -6,6 +6,9 @@ Developer tools for viewer-tracking providers. Not shipped, not built by CMake.
 |---|---|
 | `rig_feed.py`, `provider_host.py`, `measure.py`, `tracking_accuracy.py` | A simulated viewer with known positions, and the accuracy score of a tracker against it (`scripts/tests/test_tracking_rig.py`) |
 | `mirror_sim.py` | Simulated **mirror pattern calibration**: writes the observation files the solver (`displayxr-cli tracking calibrate mirror solve`) is tested against |
+| `mirror_capture/` | macOS: one guided **mirror pattern calibration** run with the computer's own screen and built-in camera |
+| `gen_mirror_markers.py` | Generates the marker set (`src/xrt/auxiliary/math/m_mirror_marker_table.h`); `--check` compares |
+| `mirror_render.c`, `.h` | Ray-traced camera pictures of the pattern in a mirror, for the tests and `mirror_capture --dry-run` |
 
 ## mirror_sim.py
 
@@ -66,5 +69,37 @@ The observation files of the solver's tests (`tests/fixtures/mirror_pose/`) come
 - a file round-trips through write → read, and the validator refuses a view in another stream mode
   and a pattern marker wound the wrong way.
 
-Not here yet: the solver (stage 2) and with it the σ / subset-spread ratio the simulator is meant to
-report.
+## mirror_capture (macOS)
+
+Shows the marker pattern full screen, watches it in a mirror you hold, says how to turn the mirror,
+writes an observation file and solves it. It is built with the tests (`BUILD_TESTING`) and never
+installed.
+
+```bash
+cmake --build build --target mirror_capture cli
+build/tools/tracking_rig/mirror_capture/mirror_capture --out <dir>          # the real run
+build/tools/tracking_rig/mirror_capture/mirror_capture --dry-run            # rendered pictures, no camera
+build/tools/tracking_rig/mirror_capture/mirror_capture --dry-run --no-window
+build/tools/tracking_rig/mirror_capture/mirror_capture --self-test
+```
+
+What you need: a flat **glass** mirror, 15 cm or larger. Press Space to start and hold the mirror 20
+to 35 cm from the camera so that the camera sees the screen. Views are taken by themselves when you
+hold still. Esc stops at any time.
+
+The camera:
+
+- only the one built into the computer; a phone, an external or a virtual camera is refused, and the
+  microphone is never used;
+- only for a display that does not track its viewer itself. The tool asks `displayxr-cli status`
+  (`--cli <path>` names another one); without an answer it does not run;
+- on only after you press Space, with "CAMERA ON" on the screen, and off on Esc, at the end, on any
+  error, when another program comes to the front, and after `--max-seconds` (default 300);
+- pictures stay in memory. Only marker corners are written, and there is no option to keep a picture.
+
+The tool turns Center Stage off for itself. If that fails, or with Portrait, Studio Light or a video
+background on, it refuses to run: they change the picture. If macOS does not say whether the focus is fixed, the file says `unknown`.
+
+The tool also prints how large one square should be. Measure one with a ruler; if it differs, run
+again with `--square-mm <measured>`. An observation file of a real run is a measurement of your
+computer: do not commit it.
