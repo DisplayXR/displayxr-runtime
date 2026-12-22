@@ -33,7 +33,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MODES = {"live", "sweep", "positions"}
 
 
-def path_of(name, directory=DIR):
+def path_of(name, directory=None):
+    directory = directory or DIR    # read at call time, so a patched DIR (tests) applies
     if not NAME_RE.match(name or ""):
         raise ValueError(f"settings name {name!r}: letters, digits, '-', '_' and '.' only")
     return os.path.join(directory, f"{name}.json")
@@ -49,7 +50,8 @@ def to_save(args, defaults):
     return out
 
 
-def save(name, values, directory=DIR):
+def save(name, values, directory=None):
+    directory = directory or DIR    # read at call time, so a patched DIR (tests) applies
     os.makedirs(directory, exist_ok=True)
     p = path_of(name, directory)
     with open(p, "w", encoding="utf-8") as f:
@@ -57,7 +59,7 @@ def save(name, values, directory=DIR):
     return p
 
 
-def load(name, directory=DIR):
+def load(name, directory=None):
     p = path_of(name, directory)
     if not os.path.isfile(p):
         have = ", ".join(names(directory)) or "none saved yet"
@@ -66,7 +68,8 @@ def load(name, directory=DIR):
         return json.load(f).get("flags", {})
 
 
-def names(directory=DIR):
+def names(directory=None):
+    directory = directory or DIR    # read at call time, so a patched DIR (tests) applies
     if not os.path.isdir(directory):
         return []
     return sorted(os.path.splitext(n)[0] for n in os.listdir(directory) if n.endswith(".json"))
@@ -89,7 +92,7 @@ def as_flags(values):
     return " ".join(parts)
 
 
-def apply(parser, argv, directory=DIR, log=print):
+def apply(parser, argv, directory=None, log=print):
     """Parse argv with saved settings as the defaults: --settings NAME loads them, anything typed
     still wins, --save-settings NAME stores what this run used. -> the parsed namespace."""
     pre = argparse.ArgumentParser(add_help=False)

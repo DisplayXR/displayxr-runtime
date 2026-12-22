@@ -173,7 +173,8 @@ def apply_sim(a, out, seconds, log):
         a.positioner = "sim"
     a.camera = sim.render_for_run(a.sim, out, seconds, ffmpeg=a.ffmpeg, log=log,
                                   seed=getattr(a, "sim_seed", None), z_mm=getattr(a, "sim_z_mm", None))
-    log(f"SIMULATED camera: {a.camera} (no app, no positioner, "
+    pos = "simulated positioner" if a.positioner == "sim" else "no positioner"
+    log(f"SIMULATED camera: {a.camera} (no app, {pos}, "
         + ("the installed tracker IS switched: --sim-switch)" if not a.no_switch else "no tracker switch)"))
     return a.camera
 

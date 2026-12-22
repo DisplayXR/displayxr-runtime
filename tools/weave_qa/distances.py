@@ -110,12 +110,21 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
         row["windows_read"] = int(sum(m["windows_read"] for m in ms))
         off = [m for m in read if m["dist_mm"] is not None and abs(m["dist_mm"] - target) > tol_mm]
         off_names = {m["name"] for m in off}
-        # Only a measured run at this distance can decide it: a run that read nothing, could not be
-        # measured, or was taken at another distance is unknown, and an unknown run keeps the
-        # distance from passing; a FAIL needs a measured, in-tolerance failure (Copilot on #2987).
-        judged = [m["passed"] for m in read if m["passed"] is not None and m["name"] not in off_names]
+        # A run that read windows but has no camera positions was taken at an unchecked distance:
+        # it cannot PASS this distance, even next to runs that have positions. Unlike an
+        # off-distance run, nothing says its numbers belong elsewhere, and missing positions often
+        # come with a bad weave, so a measured failure in it still FAILs (review on #3084).
+        unplaced = [m for m in read if m["dist_mm"] is None]
+        unplaced_names = {m["name"] for m in unplaced}
+        unplaced_failed = any(m["passed"] is False for m in unplaced)
+        # Only a measured run at this distance can pass it: a run that read nothing, could not be
+        # measured, was taken at another distance or has no positions keeps the distance from
+        # passing; a FAIL needs a measured failure not known to be from another distance
+        # (Copilot on #2987).
+        judged = [m["passed"] for m in read if m["passed"] is not None
+                  and m["name"] not in off_names and m["name"] not in unplaced_names]
         unmeasured = [m["name"] for m in ms if not m["windows_read"] or m["passed"] is None]
-        row["passed"] = (False if any(p is False for p in judged) else
+        row["passed"] = (False if unplaced_failed or any(p is False for p in judged) else
                          None if (not judged or len(judged) < len(ms)) else True)
         row["x_range_mm"] = ([min(m["x_range_mm"][0] for m in read if m["x_range_mm"]),
                               max(m["x_range_mm"][1] for m in read if m["x_range_mm"])]
@@ -134,8 +143,12 @@ def summarise(by_distance, limit=15.0, tol_mm=50.0):
             what = f"run {m['name']}" if len(ms) > 1 else "the run"
             problems.append(f"{cm:g} cm: {what} was at {m['dist_mm'] / 10:.0f} cm (more than "
                             f"{tol_mm / 10:g} cm off): its numbers belong to another distance")
-        if row["dist_mm"] is None and read:      # a pass here would be unverified: incomplete
+        if read and len(unplaced) == len(read):  # a pass here would be unverified: incomplete
             problems.append(f"{cm:g} cm: no camera positions, so the distance could not be checked")
+        elif unplaced:
+            names = ", ".join(m["name"] for m in unplaced)
+            problems.append(f"{cm:g} cm: run(s) {names} had no camera positions, so their distance "
+                            f"could not be checked")
         if row["series"] and row["series"]["verdict"] != "REPEATABLE":
             notes.append(f"{cm:g} cm: {row['series']['verdict'].lower()} over {len(ms)} runs")
         rows.append(row)

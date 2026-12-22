@@ -2387,6 +2387,45 @@ class MissingReadings(unittest.TestCase):
         self.assertIsNone(s["distances"][0]["passed"])
         self.assertTrue(any("35 cm" in p and "run_02" in p for p in s["problems"]), s["problems"])
 
+    def test_a_repeat_without_positions_keeps_a_distance_from_passing(self):
+        # review on #2987: a run that read windows but has no camera positions, next to one that
+        # has them, used to PASS the distance without its own distance ever being checked
+        import distances
+        no_pos = self._rep(dist=350, seed=2)
+        for w in no_pos["windows"]:
+            w["camera_mm"] = None
+        by = [(35, [("run_01", self._rep(dist=350)), ("run_02", no_pos)]),
+              (80, [("run", self._rep(dist=800, seed=1))])]
+        s = distances.summarise(by)
+        self.assertEqual(s["verdict"], "INCOMPLETE", s["problems"])
+        self.assertIsNone(s["distances"][0]["passed"])
+        self.assertTrue(any("35 cm" in p and "run_02" in p and "no camera positions" in p
+                            for p in s["problems"]), s["problems"])
+        failing = self._rep(dist=350, passed=False, seed=3)     # a measured failure still fails
+        s = distances.summarise([(35, [("run_01", failing), ("run_02", no_pos)])])
+        self.assertEqual(s["verdict"], "FAIL", s["problems"])
+
+    def test_a_failure_without_positions_still_fails_the_distance(self):
+        # review on #3084: missing positions keep a distance from PASSING, but a failure measured
+        # in such a run is still a failure (main reported FAIL for both cases)
+        import distances
+
+        def no_pos(**kw):
+            r = self._rep(dist=350, **kw)
+            for w in r["windows"]:
+                w["camera_mm"] = None
+            return r
+        alone = distances.summarise([(35, [("run", no_pos(passed=False, seed=4))])])
+        self.assertEqual(alone["verdict"], "FAIL", alone["problems"])
+        self.assertIs(alone["distances"][0]["passed"], False)
+        mixed = distances.summarise([(35, [("run_01", self._rep(dist=350)),
+                                           ("run_02", no_pos(passed=False, seed=5))])])
+        self.assertEqual(mixed["verdict"], "FAIL", mixed["problems"])
+        self.assertIs(mixed["distances"][0]["passed"], False)
+        passing = distances.summarise([(35, [("run", no_pos(seed=6))])])     # unchanged: incomplete
+        self.assertEqual(passing["verdict"], "INCOMPLETE", passing["problems"])
+        self.assertIsNone(passing["distances"][0]["passed"])
+
     def test_a_failure_taken_at_another_distance_is_not_a_fail_there(self):
         import distances
         by = [(35, [("run", self._rep(dist=350))]), (80, [("run", self._rep(dist=600, passed=False, seed=1))])]
@@ -2446,10 +2485,50 @@ class MissingReadings(unittest.TestCase):
         silent = wq.SILENT
         try:
             with mock.patch.dict(sys.modules, {"sim": fake_sim}):
-                wq.apply_sim(a, "out", 10, lambda *_: None)
+                said = []
+                wq.apply_sim(a, "out", 10, said.append)
         finally:
             wq.SILENT = silent
         self.assertEqual(a.positioner, "sim")
+        # review on #2987: the log line said "no positioner" after the simulated one replaced it
+        line = next(x for x in said if x.startswith("SIMULATED camera"))
+        self.assertIn("simulated positioner", line)
+        self.assertNotIn("no positioner", line)
+
+    def test_default_folders_are_read_at_call_time(self):
+        # review on #2987: directory=DIR was bound when the function was defined, so a patched
+        # baseline.DIR / settings.DIR did not redirect --save-baseline or saved settings
+        from unittest import mock
+        import baseline
+        import settings
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(settings, "DIR", d):
+                p = settings.save("desk", {"live": 60})
+                self.assertEqual(os.path.dirname(p), d)
+                self.assertEqual(settings.names(), ["desk"])
+                self.assertEqual(settings.load("desk"), {"live": 60})
+            with mock.patch.object(baseline, "DIR", d), \
+                    mock.patch.object(baseline, "collect", lambda *a_, **k: {"runs": []}), \
+                    mock.patch.object(baseline, "versions", lambda *a_: {}):
+                p = baseline.save("b1", d)
+                self.assertEqual(os.path.dirname(p), d)
+                self.assertEqual(baseline.load("b1")["name"], "b1")
+
+    def test_a_dev_runtime_records_its_build_tag(self):
+        # review on #2988: context.versions.runtime was only "dev: <path>" for a dev runtime
+        import types
+        import baseline
+        with tempfile.TemporaryDirectory() as d:
+            rj = os.path.join(d, "DisplayXR_win64.json")
+            open(rj, "w").close()
+            self.assertIsNone(baseline._dev_tag(rj))                    # no CLI beside it
+            open(os.path.join(d, "displayxr-cli.exe"), "w").close()
+            out = " :: Runtime\n\tversion:     2.75.4\n\tgit-tag:     'v2.75.4-9-g08459d4c7'\n"
+            ran = []
+            run = lambda cmd, **k: ran.append(cmd) or types.SimpleNamespace(stdout=out)  # noqa: E731
+            self.assertEqual(baseline._dev_tag(rj, runner=run), "v2.75.4-9-g08459d4c7")
+            self.assertEqual(ran[0][1:], ["info"])
+            self.assertIsNone(baseline._dev_tag(rj, runner=lambda cmd, **k: types.SimpleNamespace(stdout="")))
 
     def test_position_pass_steers_before_tracking_lost(self):
         """A camera far too far away goes 2D; it needs "closer", not "tracking lost" again."""
@@ -2700,6 +2779,26 @@ class Preflight(unittest.TestCase):
             self.assertIs(r["ok"], True, r)
             self.assertIn("MEDIAFOUNDATION", r["detail"])
 
+    def test_an_empty_or_unreadable_tracker_log_is_not_checked(self):
+        # review on #2988: an unreadable log crashed pre-flight (the start gate already called it
+        # no evidence), and an empty one read as ok ("camera ?")
+        from unittest import mock
+        import preflight
+        with tempfile.TemporaryDirectory() as d:
+            ini = os.path.join(d, "ft_user.ini")
+            with open(ini, "w") as f:
+                f.write("[Camera]\ncameraName=MEDIAFOUNDATION\n")
+            open(os.path.join(d, "EyeTracker20261208-123433.2.txt"), "w").close()
+            r = preflight.check_tracker(log_dir=d, ini=ini)
+            self.assertIsNone(r["ok"], r)
+            self.assertIn("empty", r["detail"])
+            with open(os.path.join(d, "EyeTracker20261208-123433.2.txt"), "w") as f:
+                f.write("main.cpp:1421] Camera name: MEDIAFOUNDATION\n")
+            with mock.patch.object(preflight, "read_tail", side_effect=PermissionError("locked")):
+                r = preflight.check_tracker(log_dir=d, ini=ini)
+            self.assertIsNone(r["ok"], r)
+            self.assertIn("could not read", r["detail"])
+
     def test_require_raises_with_the_first_failure(self):
         from unittest import mock
         import preflight
@@ -2806,6 +2905,45 @@ class StartGate(unittest.TestCase):
         e = self._stops(preflight.StartGate(450.0, timeout_s=10, tracker_check=lambda: None),
                         [(20, "swapped", (0.0, 0.0, 700.0), 0, None)])
         self.assertEqual(e.kind, "place")
+
+    START_CASES = (("in_place", [(5, "ok", (0.0, 0.0, 450.0), 0, None)], None),
+                   ("flat", [(20, "flat", (0.0, 0.0, 450.0), 0, None)], {"problem": None}),
+                   ("swapped", [(20, "swapped", (0.0, 0.0, 450.0), 0, None)], None))
+
+    def _started(self, states):
+        import preflight
+        g = preflight.StartGate(450.0, tracker_check=lambda: None)
+        self.assertIsNotNone(self._feed(g, states))
+        return g
+
+    def test_the_run_record_says_why_the_recording_started(self):
+        # review on #2988: a 2D or swapped start read "in place" in report.json and on the console
+        import preflight
+        for start, states, tracker in self.START_CASES:
+            with self.subTest(start=start):
+                g = self._started(states)
+                summ = g.summary()
+                self.assertEqual((summ["start"], summ["tracker"]), (start, tracker))
+                self.assertEqual(summ["reason"], g.reason)
+                self.assertEqual(preflight.start_label(summ) == "in place", start == "in_place")
+        self.assertEqual(preflight.start_label({"waited_s": 2.1}), "in place")   # runs from before
+
+    @unittest.skipUnless(HAVE_CV, "report.py needs opencv-python")
+    def test_the_run_page_says_why_the_recording_started(self):
+        # review on #2988: the run page read "in place after ..." for a 2D or swapped start
+        import preflight
+        import report
+        for start, states, _ in self.START_CASES:
+            with self.subTest(start=start):
+                summ = self._started(states).summary()
+                line = report.context_text({"start_gate": summ})
+                self.assertIn(preflight.start_label(summ), line)
+                if start != "in_place":
+                    self.assertNotIn("in place after", line)
+                if start == "flat":
+                    self.assertIn("SR tracker's camera at the 2D start: no sign of a problem", line)
+        # a run from before the reason was recorded started only when in place
+        self.assertIn("in place after 2.1 s", report.context_text({"start_gate": {"waited_s": 2.1}}))
 
     def test_glare_stops_unless_reflections_are_corrected(self):
         import preflight
