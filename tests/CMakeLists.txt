@@ -555,6 +555,19 @@ foreach(testname ${tests})
 	add_test(NAME ${testname} COMMAND ${testname} --success --allow-running-no-tests)
 endforeach()
 
+# The committed depth vectors are what every port of the depth and convergence
+# rules is tested against (docs/guides/depth-and-convergence.md). This fails as
+# soon as the reference code stops giving those answers: the moment to
+# regenerate the file and tell the ports
+# (displayxr-depth-check vectors > tests/vectors/depth_vectors.json).
+if(TARGET displayxr-depth-check)
+	add_test(
+		NAME depth_check_vectors
+		COMMAND displayxr-depth-check vectors --check
+		        ${CMAKE_CURRENT_SOURCE_DIR}/vectors/depth_vectors.json
+		)
+endif()
+
 # For tests that require more than just aux_util, link those other libs down here.
 
 # ADR-061 arm 2: the compositor share tap's hook surface over util/u_share_link,
