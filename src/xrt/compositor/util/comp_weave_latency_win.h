@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <windows.h>
 #include <dxgi.h>
+#include <atomic>
 #include <dxgi1_3.h> // #2564: IDXGISwapChainMedia (late_weave_stage2_gate)
 
 #include "comp_late_weave_lookahead.h"
@@ -167,7 +168,7 @@ struct weave_latency_log
 		PO_ON = 2,
 	};
 	int po_enabled = PO_UNPROBED;
-	int po_applied = 0;   // whole periods currently added to the forward horizon, [0, cap]
+	int po_applied = 0;   // learned whole periods on top of po_mode; the total handed stays in [0, cap]
 	int8_t po_win[32] = {0};
 	uint32_t po_win_n = 0;
 	uint32_t po_win_head = 0;
@@ -388,11 +389,12 @@ struct weave_latency_log
 		if (cap > 4) {
 			cap = 4;
 		}
-		if (next < 0) {
-			next = 0;
+		// Both bounds are on the TOTAL handed (mode term + learned offset).
+		if (next + po_mode < 0) {
+			next = -po_mode;
 		}
-		if (next > cap) {
-			next = cap;
+		if (next + po_mode > cap) {
+			next = cap - po_mode;
 		}
 		if (next == po_applied) {
 			// Clamped. Drop the window rather than re-fire every frame, and
@@ -465,11 +467,75 @@ struct weave_latency_log
 		}
 		const uint64_t ready = weave_qpc + head;
 		uint64_t target = sync + ((ready - sync) / per + 1) * per;
-		const int po = po_applied;
-		if (po_enabled == PO_ON && po > 0) {
+		const int po = po_total();
+		if (po > 0) {
 			target += (uint64_t)po * per;
 		}
 		return target;
+	}
+
+	/*!
+	 * Whole periods the chain's PRESENTATION MODE adds between the vblank the
+	 * grid snap names and the one the frame is really shown at: 1 while DWM
+	 * composes the chain, 0 while it scans out directly (OVERLAY / independent
+	 * flip). Known, not learned: the chain's owner reads the mode from
+	 * IDXGISwapChainMedia (late_weave_stage2_gate) and passes it here on every
+	 * present, so the horizon is right from the first composed frame and
+	 * follows the window when the mode changes (full screen <-> windowed, a
+	 * chain switch, something drawn over the window).
+	 *
+	 * Without it the offset loop had to learn this period like any other, and
+	 * its first decision waits for its first coverage verdict (PO_EPOCH_ARMED
+	 * armed horizons, ~17 s at 60/s): measured on a composed chain
+	 * (2026-12-22, in-process hub, 4K 60 Hz), the flip came 33.2 ms after the
+	 * weave while the horizon handed was 16.5 ms, on every frame until the
+	 * loop stepped. Every window DWM composes started that way, and went
+	 * through it again in the other direction on every mode change.
+	 *
+	 * The loop still runs on top and scores what was handed, so it learns only
+	 * what is left (queue depth). It may also take this term back
+	 * (`po_applied` down to -po_mode, never a total below 0) on a system where
+	 * a composed chain does not cost the period.
+	 * DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns the term off.
+	 */
+	int po_mode = 0;
+	bool po_mode_logged = false;
+
+	void
+	po_set_mode_periods(int periods)
+	{
+		static int enabled = -1;
+		if (enabled < 0) {
+			const char *e = getenv("DXR_DP_FORWARD_HORIZON_COMPOSED");
+			enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
+		}
+		if (enabled == 0) {
+			periods = 0;
+		}
+		periods = periods > 0 ? 1 : 0;
+		if (periods == po_mode) {
+			return;
+		}
+		po_mode = periods;
+		if (po_applied + po_mode < 0) {
+			po_applied = -po_mode; // the take-back belonged to the other mode
+		}
+		po_win_n = 0; // residuals scored under the other mode say nothing here
+		if (!po_mode_logged) {
+			po_mode_logged = true;
+			U_LOG_W("#1435 forward horizon: presentation-mode term %+d period(s) (the chain is %s; known "
+			        "from the chain, not learned; follows mode changes, logged once; "
+			        "DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns it off)",
+			        po_mode, po_mode != 0 ? "composed by DWM" : "scanned out directly");
+		}
+	}
+
+	//! Whole periods added to the grid snap: the known mode term plus the learned offset.
+	int
+	po_total() const
+	{
+		const int t = po_mode + (po_enabled == PO_ON ? po_applied : 0);
+		return t > 0 ? t : 0;
 	}
 
 	/*!
@@ -723,9 +789,9 @@ struct weave_latency_log
 		uint64_t horizon_ns = (uint64_t)((double)(target - nowq) * 1000000000.0 / (double)f2);
 		const uint64_t period_ns = (uint64_t)((double)refresh_period_qpc * 1000000000.0 / (double)f2);
 		// #1435: the learned whole-period pipeline offset (0 until locked).
-		if (po_enabled == PO_ON && po_applied != 0) {
-			const int64_t adj = (int64_t)horizon_ns + (int64_t)po_applied * (int64_t)period_ns;
-			horizon_ns = adj > 0 ? (uint64_t)adj : horizon_ns;
+		// ... plus the presentation-mode term, which is known (po_set_mode_periods).
+		if (po_total() != 0) {
+			horizon_ns += (uint64_t)po_total() * period_ns;
 		}
 		note_horizon(horizon_ns, period_ns);
 		// #1432: remember what we told the DP, so after_present can check it
@@ -874,7 +940,7 @@ struct weave_latency_log
 			U_LOG_W(
 			    "#206 horizon trace: n=%u  min %.2f  mean %.2f  max %.2f ms  "
 			    "spread %.2f ms (%.2f periods)  boundary flips %u (%.1f/s)  "
-			    "| join %u/%u (%.0f%%)  residual %+d periods  applied %+d  refused %d (bad %u, good %u)  "
+			    "| join %u/%u (%.0f%%)  residual %+d periods  applied %+d (mode term %+d)  refused %d (bad %u, good %u)  "
 			    "wrong-slot %u (%.1f%%)  mean |err| %.2f ms  bias %+.2f ms  sync-flip lag %.2f refr  "
 			    "| by kind: app %u/%u |err| %.2f bias %+.2f ms  repaint %u/%u |err| %.2f bias %+.2f ms  "
 			    "(refused %u)  "
@@ -882,7 +948,7 @@ struct weave_latency_log
 			    hz_n, (double)hz_min_ns / 1e6, (double)hz_sum_ns / (double)hz_n / 1e6, (double)hz_max_ns / 1e6,
 			    (double)(hz_max_ns - hz_min_ns) / 1e6, (double)(hz_max_ns - hz_min_ns) / (double)period_ns,
 			    hz_jumps, (double)hz_jumps / secs, hz_resolved, hz_n, 100.0 * (double)hz_resolved / (double)hz_n,
-			    mode_i - 2, po_applied, (int)po_refused, po_bad_verdicts, po_good_verdicts, hz_wrong_slot,
+			    mode_i - 2, po_applied, po_mode, (int)po_refused, po_bad_verdicts, po_good_verdicts, hz_wrong_slot,
 			    100.0 * (double)hz_wrong_slot / (double)hz_resolved,
 			    (double)hz_abs_err_sum_ns / (double)hz_resolved / 1e6, (double)hz_err_sum_ns / (double)hz_resolved / 1e6,
 			    (double)hz_sync_lag_sum / (double)hz_resolved, app_res, app_n, app_abs, app_bias, hz_rp_resolved,
@@ -1056,7 +1122,11 @@ struct late_weave_token_ledger
  */
 struct late_weave_stage2_gate
 {
-	int composed = -1; //!< -1 unknown, 0 direct scanout, 1 composed by DWM
+	//! -1 unknown, 0 direct scanout, 1 composed by DWM. Atomic because probe()
+	//! runs on whichever thread presents (app or repaint) as well as on the
+	//! app thread's weave mark; `probing` keeps the two from interleaving.
+	std::atomic<int> composed{-1};
+	std::atomic_flag probing = ATOMIC_FLAG_INIT;
 	uint64_t probe_qpc = 0;
 	uint32_t direct_streak = 0;
 	UINT last_pc = 0;
@@ -1095,16 +1165,37 @@ struct late_weave_stage2_gate
 		if (ov != 2) {
 			return ov == 1;
 		}
-		if (sc == nullptr) {
-			return false;
+		return probe(sc, site) == 0;
+	}
+
+	/*!
+	 * Read the chain's presentation mode (rate-limited as described above) and
+	 * return it: -1 unknown, 0 direct scanout, 1 composed by DWM. Independent
+	 * of the stage-2 override, so the forward horizon's mode term
+	 * (weave_latency::po_set_mode_periods) can follow the chain on every
+	 * present, also when stage 2 is forced or not in use.
+	 */
+	int
+	probe(IDXGISwapChain *sc, const char *site)
+	{
+		if (sc == nullptr || probing.test_and_set(std::memory_order_acquire)) {
+			return composed; // another thread is reading the mode right now
 		}
+		const int mode = probe_locked(sc, site);
+		probing.clear(std::memory_order_release);
+		return mode;
+	}
+
+	int
+	probe_locked(IDXGISwapChain *sc, const char *site)
+	{
 		LARGE_INTEGER now_li, f_li;
 		QueryPerformanceCounter(&now_li);
 		QueryPerformanceFrequency(&f_li);
 		const uint64_t now = (uint64_t)now_li.QuadPart;
 		const bool settling = composed < 0 || (direct_streak > 0 && composed != 0);
 		if (!settling && probe_qpc != 0 && now - probe_qpc < (uint64_t)f_li.QuadPart) {
-			return composed == 0;
+			return composed;
 		}
 		probe_qpc = now;
 		IDXGISwapChainMedia *media = nullptr;
@@ -1117,7 +1208,7 @@ struct late_weave_stage2_gate
 				        "forces it)",
 				        site, (unsigned)qhr);
 			}
-			return composed == 0;
+			return composed;
 		}
 		DXGI_FRAME_STATISTICS_MEDIA st = {};
 		const HRESULT mhr = media->GetFrameStatisticsMedia(&st);
@@ -1151,7 +1242,7 @@ struct late_weave_stage2_gate
 			}
 		}
 		media->Release();
-		return composed == 0;
+		return composed;
 	}
 };
 
