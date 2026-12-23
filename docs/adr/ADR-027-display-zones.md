@@ -359,7 +359,16 @@ is already a no-op for workspace clients). Consistently: **a workspace
 client's wish is ignored in v1** — zone *rendering* (per-zone rigs and rects)
 still works inside the client's tile; only the hardware wish is inert.
 Clipping each client's wish to its tile and merging across clients is reserved
-for v2. `xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
+for v2.
+
+One exception on the Windows D3D11 service (runtime #3100): a weave
+present-owner that holds the controller's **foreground override** (its own
+window is the foreground window, so it is shown instead of the workspace) may
+publish its wish, and only to its own display processor, never to the shared
+panel one. The service withdraws that wish when the override ends, moves to
+another client, or a controller starts over a wish from before it. Every other
+client under a controller stays as above. The rule is
+`comp_override_wish_policy.h`. `xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
 substitutes rig tunables on every zone-scoped locate; zone rects stay app-owned
 (controllers own visual policy; apps own their internal layout).
 
