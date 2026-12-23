@@ -109,6 +109,10 @@ those of a model shown at its default size. `--mm-per-unit` replaces the fit.
 | `front-heavy` | more in front than behind |
 | `nothing-in-front` | under 2 % of the content is in front of the glass |
 
+A metric depth map is never called `flat`. A metric model keeps real proportions, so a distant
+scene has less depth than a near one, by design; the report then carries
+`info=low-depth-distant-scene` and no warning.
+
 A capture or a number proves placement and amount. Comfort and ghosting need a person at a panel.
 
 ## Test vectors for ports

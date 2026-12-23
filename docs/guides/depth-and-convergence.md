@@ -80,19 +80,23 @@ A time constant of 0.6 s visibly pumped on a panel.
 | Output | nearness with unknown scale and shift | distance in metres |
 | Before the rule | use as is | convert to `1 / z` |
 | What goes on the glass | **the same rule, the same place** | **the same rule, the same place** |
-| How much depth | unknown: choose an amount (§5) | known shape and size, but still fit it to §5 |
+| How much depth | unknown: choose a fixed amount (§5) | follows the scene: near scenes get more than distant ones |
 
 Shift and scale do not change a percentile or a histogram peak taken over the frame's own range, so
-the rule needs no metric scale. Two consequences:
+the rule needs no metric scale. Consequences:
 
 - **A metric model should not change where the glass goes** for the same picture, apart from
   differences between the models themselves. If it clearly does, check that nearness was used and
   not metres.
-- **Metric depth is not a comfort limit.** A real scene is metres deep; shown at full scale in a
-  small window it exceeds the comfort zone. Fit it like any other content.
-- **Metric depth can also give too little.** A mapping that keeps real proportions gives depth in
-  proportion to the scene's range in diopters (`1/nearest - 1/farthest`). A room has about one
-  diopter; a street seen from 5 m has under 0.2, and comes out nearly flat. Check both ends.
+- **A metric model's amount follows the scene, by design.** Near objects get more depth than
+  distant ones: a room has about one diopter between its nearest and farthest point, a street seen
+  from 5 m under 0.2, and so less depth. Do not renormalise each picture's disparity to a fixed
+  amount; that removes what a metric model is for. A relative model has no scale, so there a fixed
+  amount is right. Measured on 7 photographs with public depth models run through a provider's
+  mapping (not the shipped converter): 1.3 to 1.5 times the relative amount indoors, 0.15 to 0.35
+  times for distant outdoor scenes.
+- **The comfort zone is only the upper limit for metric depth** (§5), never an amount to stretch
+  to. Reduce a scene that exceeds it; leave a distant one as it is.
 
 A provider must declare what its depth is (`XRT_CONV_DEPTH_*`). A relative depth that is not nearness
 cannot be converted, and must not be passed off as nearness.
@@ -116,7 +120,8 @@ percentage is a different depth on another screen. With `V` the viewing distance
 - **It is a limit, not a target.** Bright objects on dark ghost well inside it, and moving content
   tolerates less.
 - **Keep the front smaller than the back**, about 1 to 2, as in §2.
-- **Too little is also a defect.** Near-zero disparity reads as a flat picture.
+- **Too little is also a defect.** Near-zero disparity reads as a flat picture. This does not apply
+  to a distant scene from a metric model (§4): its small depth is intended.
 - **The user's depth preference scales everything.** Read it from `XR_DXR_stereo_comfort`.
 - If content exceeds the limit, reduce its depth (eye separation or relief). Do not push it all
   behind the glass.
@@ -146,12 +151,7 @@ runs them to show it still agrees.
    disparity; on a model with a large flat face toward the viewer (a watch) the percentile puts
    that face on the glass. A plane read once at load drifts as the object turns, and this moves the
    share in front more than the choice between the two rules does.
-2. **Amount for metric conversion.** With a provider's metric mapping the amount follows the scene,
-   where a relative model gives every picture the same. Measured on 7 photographs: somewhat more
-   than relative indoors (1.3 to 1.5 times), much less for distant outdoor scenes (0.15 to 0.35
-   times, nearly flat). These numbers come from public depth models run through the provider's
-   mapping, not from the shipped converter. The default for both should come from §5.
-3. **Default amount for conversion.** The runtime's view synthesis defaults to a total of 2.5 % of
+2. **Default amount for relative conversion.** The runtime's view synthesis defaults to a total of 2.5 % of
    the width, whatever the screen. It should follow the viewing distance and the user's preference.
 
 ## Where each project implements this
