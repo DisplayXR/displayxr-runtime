@@ -148,7 +148,11 @@ dc_judge(const struct dc_amount *a, const struct dc_geom *g, struct dc_verdict *
 		v->codes[v->count++] = "diverges";
 	}
 	if (a->total_mm < flat) {
-		v->codes[v->count++] = "flat";
+		if (g->metric_amount) {
+			v->info = "low-depth-distant-scene";
+		} else {
+			v->codes[v->count++] = "flat";
+		}
 	} else {
 		if (a->front_mm > a->behind_mm) {
 			v->codes[v->count++] = "front-heavy";
@@ -357,6 +361,9 @@ dc_out_amount(struct dc_out *o, const char *group, const struct dc_amount *a, co
 	if (v.count > 0) {
 		dc_out_str(o, "codes", codes);
 		o->warned++;
+	}
+	if (v.info != NULL) {
+		dc_out_str(o, "info", v.info);
 	}
 }
 
@@ -635,7 +642,11 @@ dc_depth_report(struct dc_out *o,
 
 	struct dc_amount a;
 	dc_amount_from_z(z, n, &g, &a);
-	dc_out_amount(o, "amount", &a, &g);
+	// A metric model keeps real proportions: near scenes get more depth than
+	// distant ones, and nothing renormalises a picture to a fixed amount.
+	struct dc_geom gj = g;
+	gj.metric_amount = opts->kind == XRT_CONV_DEPTH_METRIC || opts->kind == XRT_CONV_DEPTH_METRIC_INVERSE;
+	dc_out_amount(o, "amount", &a, &gj);
 	dc_out_result_end(o);
 	free(z);
 	return true;

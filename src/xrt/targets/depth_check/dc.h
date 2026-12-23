@@ -46,6 +46,9 @@ struct dc_geom
 	enum u_stereo_comfort_zone zone;
 	float zone_custom_diopters;
 	double flat_fraction; //!< "flat" below this fraction of the zone's total disparity
+	//! Metric depth at real proportions: a distant scene has little depth by
+	//! design, so a small amount is reported as information and not as "flat".
+	bool metric_amount;
 };
 
 void
@@ -89,6 +92,7 @@ struct dc_verdict
 {
 	uint32_t count;
 	const char *codes[DC_MAX_WARNINGS];
+	const char *info; //!< not a warning; NULL when there is none
 };
 
 //! Warnings of @p a against the comfort zone of @p g (see the README for the codes).
