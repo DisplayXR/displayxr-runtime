@@ -26,7 +26,12 @@
  *    processor. The shared panel display processor is the controller's; a
  *    client with no display processor of its own stays blocked.
  *
- * 2. Withdraw. A wish that stands while a controller is attached and its client
+ * 2. Ask whole. A display processor that takes no per-region wish, or rejected
+ *    one, is asked for 3D whole instead. Without a controller another path does
+ *    that; under one it is off, so the override client asks here, once per
+ *    override.
+ *
+ * 3. Withdraw. A 3D request (a wish, or a whole-panel one) that stands while a controller is attached and its client
  *    does not hold the override must be taken back, on the display processor
  *    that received it. That covers the override ending, the override moving to
  *    another client, and a controller starting while a wish from before it is
@@ -80,19 +85,35 @@ comp_override_wish_may_publish(const struct comp_override_wish_state *s)
 }
 
 /*!
- * Must a wish this client published from the weave path be withdrawn now?
+ * This client may publish, but its display processor takes no per-region wish.
+ * Must it be asked for 3D whole, now?
+ *
+ * @param s      Same state as for @ref comp_override_wish_may_publish.
+ * @param asked  That display processor was already asked for 3D for this client,
+ *               and not told 2D since.
+ */
+static inline bool
+comp_override_wish_must_ask_whole_panel(const struct comp_override_wish_state *s, bool asked)
+{
+	return comp_override_wish_may_publish(s) && s->workspace_mode && !asked;
+}
+
+/*!
+ * Must the 3D request this client made from the weave path be withdrawn now?
  *
  * Only ever true under a controller: without one the default policy keeps its
  * existing behaviour, which this rule does not touch.
  *
- * @param wish_standing   A wish published from the weave path is still live.
+ * @param asked_3d        A display processor was asked for 3D for this client and
+ *                        not told 2D since. NOT "a mask is published": the
+ *                        whole-panel fallbacks ask without one.
  * @param workspace_mode  A workspace controller is attached.
  * @param holds_override  This client holds the foreground override right now.
  */
 static inline bool
-comp_override_wish_must_withdraw(bool wish_standing, bool workspace_mode, bool holds_override)
+comp_override_wish_must_withdraw(bool asked_3d, bool workspace_mode, bool holds_override)
 {
-	return wish_standing && workspace_mode && !holds_override;
+	return asked_3d && workspace_mode && !holds_override;
 }
 
 #ifdef __cplusplus

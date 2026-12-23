@@ -1841,16 +1841,20 @@ struct d3d11_service_compositor
 	uint64_t zone_publish_seq;  //!< mask content generation (bumped per re-raster)
 	bool zone_published;        //!< a mask is live at the DP (clear on non-zones frames / teardown)
 	bool zone_mask_dp_rejected; //!< DP rejected the publish — tier-1 hardware request owns the panel
-	//! #3100: the display processor that received this client's standing wish
-	//! from the WEAVE path (service_weave_publish_wish), NULL when none stands.
-	//! Compared by address only, never called through: the render thread uses
-	//! it to withdraw the wish on the display processor that received it
-	//! (service_override_wish_reconcile). Written and read under render_mutex.
-	struct xrt_display_processor_d3d11 *weave_wish_dp = nullptr;
-	//! #3100: that wish was published while this client held a workspace
-	//! controller's foreground override. Edge latch for the two WARN lines
-	//! (published / withdrawn). Under render_mutex.
-	bool weave_wish_under_override = false;
+	//! #3100: the display processor the WEAVE path last asked for 3D for this
+	//! client, by a published wish or by one of its two whole-panel fallbacks.
+	//! NULL once it was told 2D, or when it is gone. Deliberately NOT tied to
+	//! `zone_published`: the fallbacks withdraw the mask and then ask for 3D, and
+	//! a vendor mask clear alone leaves the lens to the mode, which is 3D. The
+	//! render thread takes the request back (service_override_wish_reconcile).
+	//! Compared by address only, never called through. Written under
+	//! render_mutex or, where the display processor is destroyed, under
+	//! weave_dp_mutex, so a new one at the same address starts without a request.
+	std::atomic<struct xrt_display_processor_d3d11 *> weave_asked_3d_dp{nullptr};
+	//! #3100: that request was made while this client held a workspace
+	//! controller's foreground override. Edge latch for the WARN lines. Under
+	//! render_mutex.
+	bool weave_ask_under_override = false;
 
 	/*
 	 * ── XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
@@ -6267,6 +6271,7 @@ svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_servic
 		U_LOG_W("#1172 weave DP: client window moved %p -> %p — recreating its ingest DP",
 		        (void *)c->render.weave_dp_hwnd, (void *)hwnd);
 		xrt_display_processor_d3d11_destroy(&c->render.weave_dp);
+		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
 		c->render.weave_dp_hwnd = nullptr;
 		c->render.weave_dp_refused = false;
 		c->render.weave_dp_windowless = false;
@@ -13295,6 +13300,7 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		(void)DP_REQUEST_DISPLAY_MODE(fc->render.weave_dp, false);
 		xrt_display_processor_d3d11_destroy(&fc->render.weave_dp);
 		fc->render.weave_dp = nullptr;
+		fc->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
 		fc->render.weave_dp_hwnd = nullptr;
 		fc->render.weave_dp_refused = false;
 		fc->render.weave_dp_windowless = false;
@@ -24311,6 +24317,7 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 		if (wdp != nullptr) {
 			(void)DP_REQUEST_DISPLAY_MODE(wdp, false);
 		}
+		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: told 2D
 	}
 
 	// #776 blocker 4 lives inside apply_mode_transition: it drives the head
@@ -32102,25 +32109,40 @@ service_weave_wish_withdraw(struct d3d11_service_system *sys,
 		xrt_display_processor_d3d11_clear_local_zone_mask(dp);
 	}
 	c->zone_published = false;
-	c->weave_wish_dp = nullptr; // #3100: nothing left for the reconcile to take back
-	c->weave_wish_under_override = false;
+	// #3100: weave_asked_3d_dp stays. A mask clear does not tell the display
+	// processor 2D; whoever does that resets it.
 	c->wish_watchdog_submits = 0;
 	c->wish_watchdog_armed = false;
 	U_LOG_W("[weave_wish] withdrawn from the %s DP (%s)", pipeline_always_on(sys) ? "panel" : "per-client", reason);
 }
 
 /*!
- * #3100: take back weave-path wishes that may no longer stand under a workspace
- * controller (@ref comp_override_wish_must_withdraw).
+ * #3100: record that the weave path just asked @p dp for 3D on behalf of @p c.
+ * Call it next to every such request, or the reconcile below cannot take it back.
+ * Caller MUST hold sys->render_mutex.
+ */
+static void
+service_weave_note_asked_3d(struct d3d11_service_system *sys,
+                            struct d3d11_service_compositor *c,
+                            struct xrt_display_processor_d3d11 *dp)
+{
+	c->weave_asked_3d_dp.store(dp, std::memory_order_release);
+	c->weave_ask_under_override = sys->workspace_mode;
+}
+
+/*!
+ * #3100: take back weave-path 3D requests that may no longer stand under a
+ * workspace controller (@ref comp_override_wish_must_withdraw).
  *
- * The client holding the foreground override publishes its wish to its own
- * display processor (service_weave_publish_wish). When the override ends, moves
- * to another client, or a controller starts while a wish from before it still
- * stands, nothing else speaks for that client: it has stopped submitting. So
- * the render thread withdraws the wish here, on the display processor that
- * received it, and tells that display processor to go flat, the same two steps
- * as the #815 retraction in service_apply_pending_mode (a vendor clear alone
- * hands the lens back to the mode the weave implies, which is 3D).
+ * The client holding the foreground override asks its own display processor for
+ * 3D (service_weave_publish_wish: the published wish, or a whole-panel fallback).
+ * When the override ends, moves to another client, or a controller starts while a
+ * request from before it still stands, nothing else speaks for that client: it has
+ * stopped submitting. So the render thread clears the mask, if one stands, and
+ * tells that display processor to go flat. Same two steps and same order as the
+ * #815 retraction in service_apply_pending_mode, and the order matters: a vendor
+ * mask clear hands the lens back to the mode the weave implies, which is 3D, so 2D
+ * has to be the last word.
  *
  * Decided from state, not from the override edge, because the override slot is
  * also reset outside the render tick (the client leaves, a controller starts or
@@ -32142,41 +32164,38 @@ service_override_wish_reconcile(struct d3d11_service_system *sys, struct d3d11_m
 	const int32_t ov = mc->foreground_override_slot.load(std::memory_order_acquire);
 	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
 		struct d3d11_service_compositor *c = mc->clients[s].compositor;
-		if (c == nullptr || c->weave_wish_dp == nullptr) {
+		if (c == nullptr) {
 			continue;
 		}
-		if (!c->zone_published) {
-			// Another site already took the wish back (a hardware-2D request, a
-			// zero-rect submit, the visibility re-evaluation): nothing stands.
-			c->weave_wish_dp = nullptr;
-			c->weave_wish_under_override = false;
-			continue;
-		}
-		if (!comp_override_wish_must_withdraw(true, sys->workspace_mode, s == ov)) {
+		const bool asked = c->weave_asked_3d_dp.load(std::memory_order_acquire) != nullptr;
+		if (!comp_override_wish_must_withdraw(asked, sys->workspace_mode, s == ov)) {
 			continue;
 		}
 		std::unique_lock<std::mutex> dp_guard(c->weave_dp_mutex, std::try_to_lock);
 		if (!dp_guard.owns_lock()) {
 			continue; // its display processor is being created; next tick
 		}
-		const bool was_override = c->weave_wish_under_override;
+		// Re-read under the lock: a rebind may just have destroyed it.
+		struct xrt_display_processor_d3d11 *asked_dp = c->weave_asked_3d_dp.load(std::memory_order_acquire);
+		const bool was_override = c->weave_ask_under_override;
 		const char *where = "a display processor that is gone";
 		struct xrt_display_processor_d3d11 *dp = nullptr;
-		if (!service_device_removed(sys)) {
-			if (c->render.weave_dp != nullptr && c->render.weave_dp == c->weave_wish_dp) {
-				dp = c->render.weave_dp;
+		if (asked_dp != nullptr && !service_device_removed(sys)) {
+			if (c->render.weave_dp == asked_dp) {
+				dp = asked_dp;
 				where = "its own display processor";
-			} else if (mc->display_processor != nullptr && mc->display_processor == c->weave_wish_dp) {
-				dp = mc->display_processor;
+			} else if (mc->display_processor == asked_dp) {
+				dp = asked_dp;
 				where = "the panel display processor";
 			}
 		}
-		// Clears the mask on @p dp when there is one, and resets the wish state
-		// (weave_wish_dp included) either way.
+		// Clears the mask on @p dp when one stands, and resets the wish state.
 		service_weave_wish_withdraw(sys, c, dp, "a workspace controller owns the panel");
 		if (dp != nullptr && dp == c->render.weave_dp) {
 			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
 		}
+		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release);
+		c->weave_ask_under_override = false;
 		dp_guard.unlock();
 		if (ov >= 0) {
 			U_LOG_W(
@@ -32315,6 +32334,7 @@ service_weave_wish_watchdog(struct d3d11_service_system *sys,
 	        "falling back to the whole-panel 3D request (browser#88 R6)",
 	        (uint32_t)WEAVE_WISH_WATCHDOG_SUBMITS);
 	DP_REQUEST_DISPLAY_MODE(dp, true);
+	service_weave_note_asked_3d(sys, c, dp); // #3100
 }
 
 /*!
@@ -32389,7 +32409,19 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 		return;
 	}
 	if (!service_dp_accepts_zone_mask(dp) || c->zone_mask_dp_rejected) {
-		return; // whole-panel force-3D owns the panel
+		// Whole-panel force-3D owns the panel: weave_force_3d_if_needed. Under a
+		// controller that one is off, so the override client has to ask its own
+		// display processor here, once each time it gets the override (#3100).
+		const bool asked = c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp;
+		if (comp_override_wish_must_ask_whole_panel(&wish_st, asked)) {
+			(void)DP_REQUEST_DISPLAY_MODE(dp, true);
+			service_weave_note_asked_3d(sys, c, dp);
+			U_LOG_W(
+			    "[weave_wish] #3100: '%s' holds the foreground override and its display processor takes no "
+			    "per-region wish — asked it for whole-panel 3D",
+			    c->slot_app_name);
+		}
+		return;
 	}
 	// #918 PR 5: the raster follows the panel DP's device. @p dp was resolved by
 	// the caller under the render_mutex this function is already inside, so this
@@ -32460,15 +32492,14 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 			        pipeline_always_on(sys) ? "panel" : "per-client", mask_w, mask_h, origin.x, origin.y,
 			        cr.right, cr.bottom, rect_count, merged_count);
 		}
-		// #3100: remember which display processor holds the wish, so the render
-		// thread can take it back there (service_override_wish_reconcile). The
-		// WARN is on the edge only: the first publish of a wish under the
-		// override, never per submit.
+		// #3100: remember which display processor was asked, so the render thread
+		// can take it back there (service_override_wish_reconcile). The WARN is on
+		// the edge only: the first request under this override, never per submit.
 		const bool override_edge =
-		    wish_st.workspace_mode && (!c->zone_published || !c->weave_wish_under_override);
+		    wish_st.workspace_mode &&
+		    !(c->weave_ask_under_override && c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp);
 		c->zone_published = true;
-		c->weave_wish_dp = dp;
-		c->weave_wish_under_override = wish_st.workspace_mode;
+		service_weave_note_asked_3d(sys, c, dp);
 		if (override_edge) {
 			U_LOG_W(
 			    "[weave_wish] #3100: '%s' holds the foreground override — its 3D wish is published to "
@@ -32486,6 +32517,7 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 		service_weave_wish_withdraw(sys, c, dp, "publish rejected");
 		U_LOG_W("[weave_wish] DP rejected the wish publish — falling back to the whole-panel 3D request");
 		DP_REQUEST_DISPLAY_MODE(dp, true);
+		service_weave_note_asked_3d(sys, c, dp); // #3100
 	}
 }
 

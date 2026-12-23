@@ -189,3 +189,46 @@ TEST_CASE("override_wish: nothing standing — nothing to withdraw")
 	CHECK_FALSE(comp_override_wish_must_withdraw(false, true, true));
 	CHECK_FALSE(comp_override_wish_must_withdraw(false, false, false));
 }
+
+TEST_CASE("override_wish: a display processor without a per-region wish is asked whole, once per override")
+{
+	comp_override_wish_state s{};
+	s.workspace_mode = true;
+	s.holds_override = true;
+	s.have_dp = true;
+	s.dp_is_own = true;
+	bool asked = false;
+	int asks = 0;
+	for (int round = 0; round < 3; round++) {
+		for (int submit = 0; submit < 5; submit++) {
+			if (comp_override_wish_must_ask_whole_panel(&s, asked)) {
+				asked = true;
+				asks++;
+			}
+			CHECK_FALSE(comp_override_wish_must_withdraw(asked, true, true));
+		}
+		// The workspace is in front again: this request is taken back too,
+		// although no mask was ever published.
+		CHECK(comp_override_wish_must_withdraw(asked, true, false));
+		asked = false;
+	}
+	CHECK(asks == 3);
+}
+
+TEST_CASE("override_wish: whole-panel ask is for the override client on its own display processor only")
+{
+	comp_override_wish_state s{};
+	s.workspace_mode = true;
+	s.holds_override = true;
+	s.have_dp = true;
+	s.dp_is_own = false; // the shared panel one is the controller's
+	CHECK_FALSE(comp_override_wish_must_ask_whole_panel(&s, false));
+	s.dp_is_own = true;
+	s.holds_override = false;
+	s.focused = true;
+	CHECK_FALSE(comp_override_wish_must_ask_whole_panel(&s, false));
+	// Without a controller weave_force_3d_if_needed does it.
+	s.workspace_mode = false;
+	CHECK_FALSE(comp_override_wish_must_ask_whole_panel(&s, false));
+	CHECK_FALSE(comp_override_wish_must_ask_whole_panel(nullptr, false));
+}

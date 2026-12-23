@@ -368,7 +368,9 @@ publish its wish, and only to its own display processor, never to the shared
 panel one. The service withdraws that wish when the override ends, moves to
 another client, or a controller starts over a wish from before it. Every other
 client under a controller stays as above. The rule is
-`comp_override_wish_policy.h`. `xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
+`comp_override_wish_policy.h`.
+
+`xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
 substitutes rig tunables on every zone-scoped locate; zone rects stay app-owned
 (controllers own visual policy; apps own their internal layout).
 
