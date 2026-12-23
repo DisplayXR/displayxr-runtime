@@ -505,15 +505,22 @@ struct weave_latency_log
 	int po_mode = 0;
 	bool po_mode_logged = false;
 
-	void
-	po_set_mode_periods(int periods)
+	//! False only under DXR_DP_FORWARD_HORIZON_COMPOSED=0.
+	static bool
+	po_mode_term_enabled()
 	{
 		static int enabled = -1;
 		if (enabled < 0) {
 			const char *e = getenv("DXR_DP_FORWARD_HORIZON_COMPOSED");
 			enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
 		}
-		if (enabled == 0) {
+		return enabled != 0;
+	}
+
+	void
+	po_set_mode_periods(int periods)
+	{
+		if (!po_mode_term_enabled()) {
 			periods = 0;
 		}
 		periods = periods > 0 ? 1 : 0;
@@ -1352,6 +1359,45 @@ struct late_weave_stage2_gate
 		}
 		media->Release();
 		return composed;
+	}
+};
+
+/*!
+ * One chain's presentation mode, fed to that chain's forward horizon.
+ *
+ * A presenter that owns a swap chain calls update() after each successful
+ * Present. The horizon then carries the composed-chain period and the present
+ * queue as known terms (see weave_latency_log::po_set_mode_periods and
+ * q_set_direct) instead of learning them over ~17 s.
+ *
+ * Safe inside a struct that is zero-filled at creation: the gate is reset on
+ * first use, because a zero-filled gate would read "direct scanout".
+ */
+struct weave_chain_mode_probe
+{
+	late_weave_stage2_gate gate;
+	bool inited = false;
+
+	void
+	update(weave_latency_log *log, IDXGISwapChain *sc, const char *site, bool vsynced)
+	{
+		if (log == nullptr || sc == nullptr) {
+			return;
+		}
+		if (!inited) {
+			gate.reset();
+			inited = true;
+		}
+		const int mode = gate.probe(sc, site);
+		log->po_set_mode_periods(mode == 1 ? 1 : 0);
+		log->q_set_direct(mode == 0 && vsynced);
+	}
+
+	//! The chain went away; the next one starts unknown.
+	void
+	close()
+	{
+		inited = false;
 	}
 };
 
