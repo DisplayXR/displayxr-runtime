@@ -444,11 +444,14 @@ comp_d3d12_target_create(void *hwnd,
 		return XRT_ERROR_D3D;
 	}
 
+	// A fresh chain, waitable or not, has no presentation mode and no present
+	// queue yet: the horizon's known terms start from "unknown" (#2564, #1435).
+	g_lw_stage2_d3d12.reset();
+	g_weave_latency_d3d12.chain_terms_reset();
 	if ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
 		const int lat = g_lw_gov_d3d12.base_latency();
-		// #2564: a fresh chain owes no tokens and has no presentation mode yet.
+		// #2564: a fresh chain owes no tokens.
 		g_lw_ledger_d3d12.reset();
-		g_lw_stage2_d3d12.reset();
 		g_lw_ledger_d3d12.apply(target->swapchain, lat);
 		target->frame_latency_waitable = target->swapchain->GetFrameLatencyWaitableObject();
 		U_LOG_W("Late-weave: D3D12 swapchain waitable, max latency %d%s (waitable=%p)", lat,
@@ -947,12 +950,14 @@ comp_d3d12_target_present(struct comp_d3d12_target *target, uint32_t sync_interv
 	}
 	g_weave_latency_d3d12.after_present("d3d12", target->swapchain, &g_lw_gov_d3d12);
 	// The forward horizon carries the chain's presentation mode as a known term
-	// (one period while DWM composes it), read here on every present so it
-	// follows the window instead of being learned ~17 s late.
-	const int chain_mode = g_lw_stage2_d3d12.probe(target->swapchain, "d3d12");
-	g_weave_latency_d3d12.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
-	// ... and, on a chain that scans out directly, the present queue as a known bound.
-	g_weave_latency_d3d12.q_set_direct(chain_mode == 0 && sync_interval != 0);
+	// (one period while DWM composes it), read here after every present so it
+	// follows the window instead of being learned ~17 s late; and, on a chain
+	// that scans out directly, the present queue as a known bound.
+	if (SUCCEEDED(hr)) {
+		const int chain_mode = g_lw_stage2_d3d12.probe(target->swapchain, "d3d12");
+		g_weave_latency_d3d12.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
+		g_weave_latency_d3d12.q_set_direct(chain_mode == 0 && sync_interval != 0);
+	}
 	if (SUCCEEDED(hr) && target->frame_latency_waitable != nullptr) {
 		target->swapchain->GetLastPresentCount(&target->last_present_count);
 	}

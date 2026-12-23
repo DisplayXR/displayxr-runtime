@@ -837,6 +837,8 @@ struct d3d11_client_render_resources
 	 * chain-independent.
 	 */
 	weave_latency_log weave_lat;
+	//! Presentation mode of the chain @ref weave_lat describes, by @ref chain_gen.
+	weave_chain_mode_probe weave_mode;
 	//! CSV site name for @ref weave_lat — `apphwnd.sN`, so per-client CSVs do
 	//! not collide. Fixed at register time; mark and present must pass the same
 	//! string, so it is stored rather than rebuilt.
@@ -5066,6 +5068,8 @@ struct d3d11_multi_compositor
 	 * one log — but no app window's chain feeds it any more.
 	 */
 	weave_latency_log weave_lat;
+	//! Presentation mode of the chain @ref weave_lat describes, by @ref service_chain_gen.
+	weave_chain_mode_probe weave_mode;
 	/*!
 	 * The panel's best-known weave→scanout residual: whatever the chain that
 	 * LAST ACTUALLY WOVE AND PRESENTED measured. It is what the DP's
@@ -9188,9 +9192,14 @@ init_client_render_resources(struct d3d11_service_system *sys,
 						    dxr_app_hwnd_latency(svc_client_split(sys, c, kind));
 						sc2->SetMaximumFrameLatency(res->chain_latency);
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
-						// A queue of N holds a frame N-1 periods past the first
-						// vblank it could reach: start the forward horizon there.
-						res->weave_lat.po_seed((int)res->chain_latency - 1);
+						// The chain's presentation mode and its present queue are
+						// read from the chain itself (weave_mode). The fixed start
+						// value (a queue of N holds a frame N-1 periods past the
+						// first vblank it could reach) is only for when that is
+						// off: it assumed an extra period whatever the mode.
+						if (!weave_latency_log::po_mode_term_enabled()) {
+							res->weave_lat.po_seed((int)res->chain_latency - 1);
+						}
 					}
 				}
 				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), chain_dev, res->back_buffer_rtv,
@@ -12881,6 +12890,8 @@ multi_compositor_create_service_chain(struct d3d11_service_system *sys,
 	if (FAILED(hr)) {
 		return hr;
 	}
+	// Waitable or not: the horizon's known terms go by it too (weave_mode).
+	mc->service_chain_gen = svc_chain_next_gen();
 
 	if (dxr_late_weave_enabled()) {
 		wil::com_ptr<IDXGISwapChain2> sc2;
@@ -12891,7 +12902,6 @@ multi_compositor_create_service_chain(struct d3d11_service_system *sys,
 			g_lw_ledger_workspace.apply(sc2.get(), lat);
 			mc->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
 			if (mc->frame_latency_waitable != nullptr) {
-				mc->service_chain_gen = svc_chain_next_gen();
 				svc_pace_note_newest(&mc->service_pace, mc->service_chain_gen, mc->swap_chain.get());
 				svc_pace_publish(&mc->service_pace, mc->service_chain_gen, mc->frame_latency_waitable,
 				                 mc->swap_chain.get());
@@ -16237,16 +16247,25 @@ pipeline_split_crop_on_out_device(struct d3d11_service_system *sys,
  * decided. Returns NULL for a presenter with no runtime-owned chain
  * (CLIENT_TEXTURE, SELF) — those weave but do not present, and take their
  * residual from `mc->panel_r_ns` instead.
+ *
+ * @p out_mode and @p out_gen: that chain's presentation-mode probe and its
+ * generation (NULL and 0 with a NULL ledger).
  */
 static weave_latency_log *
 svc_presenter_weave_lat(struct d3d11_multi_compositor *mc,
                         struct d3d11_service_compositor *fc,
                         enum d3d11_presenter_kind kind,
                         int32_t slot,
-                        const char **out_site)
+                        const char **out_site,
+                        weave_chain_mode_probe **out_mode,
+                        uint64_t *out_gen)
 {
+	*out_mode = nullptr;
+	*out_gen = 0;
 	if (kind == PRESENTER_SERVICE_WINDOW) {
 		*out_site = "workspace";
+		*out_mode = &mc->weave_mode;
+		*out_gen = mc->service_chain_gen;
 		return &mc->weave_lat;
 	}
 	if (kind == PRESENTER_APP_HWND && fc != nullptr) {
@@ -16255,6 +16274,8 @@ svc_presenter_weave_lat(struct d3d11_multi_compositor *mc,
 			         (int)slot);
 		}
 		*out_site = fc->render.weave_lat_site;
+		*out_mode = &fc->render.weave_mode;
+		*out_gen = fc->render.chain_gen;
 		return &fc->render.weave_lat;
 	}
 	*out_site = "none";
@@ -16475,11 +16496,21 @@ svc_weave_pf_record(struct d3d11_service_compositor *c, struct svc_weave_pf_rout
 //! has no chain of its own. The saturation governor stays SHARED: its inputs
 //! (display period, render-tick interval) are properties of the panel and the
 //! loop, not of a chain, and it only ever re-latches the service window's depth.
+//! Render thread, render_mutex held from the weave to here: the chain cannot be
+//! replaced in between, and @p gen names it.
 static inline void
-svc_after_present(weave_latency_log *log, const char *site, IDXGISwapChain1 *sc)
+svc_after_present(weave_latency_log *log,
+                  weave_chain_mode_probe *mode,
+                  uint64_t gen,
+                  const char *site,
+                  IDXGISwapChain1 *sc,
+                  bool vsynced)
 {
 	if (log != nullptr && sc != nullptr) {
 		log->after_present(site, sc, &g_lw_gov_workspace);
+		if (mode != nullptr) {
+			mode->update(log, sc, gen, site, vsynced);
+		}
 	}
 }
 
@@ -17998,7 +18029,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	// #918 PR 6: the ledger of the chain this frame will present — resolved from
 	// the presenter kind, never shared across chains (PresentCount is per chain).
 	const char *weave_lat_site = "none";
-	weave_latency_log *weave_lat = svc_presenter_weave_lat(mc, fc, kind, focused, &weave_lat_site);
+	weave_chain_mode_probe *weave_mode = nullptr;
+	uint64_t weave_chain_gen = 0;
+	weave_latency_log *weave_lat =
+	    svc_presenter_weave_lat(mc, fc, kind, focused, &weave_lat_site, &weave_mode, &weave_chain_gen);
 
 	// #3118: the device THIS presenter's chain is on. The split's output device,
 	// or the render device for a window on a render-adapter screen; everything
@@ -18187,6 +18221,9 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		 */
 		svc_pdt_sample(fc);
 		if (weave_lat != nullptr) {
+			// Before the horizon below: the known terms of a chain that is
+			// gone say nothing about this one.
+			weave_mode->follow_chain(weave_lat, weave_chain_gen);
 			weave_lat->mark_weave(weave_lat_site);
 			// Fresh-or-0: a residual the join has not refreshed for 250 ms is
 			// "unknown" to the DP, not a live measurement (Arc-box leg).
@@ -18416,7 +18453,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			(void)service_note_device_lost(sys, phr, "pipeline/service_window_present"); // #1002
 			sys->render_diag_pipe_active_present.fetch_add(1, std::memory_order_relaxed);
 			if (SUCCEEDED(phr)) {
-				svc_after_present(weave_lat, weave_lat_site, present_sc);
+				svc_after_present(weave_lat, weave_mode, weave_chain_gen, weave_lat_site, present_sc, true);
 				g_frame_witness_service.count_present();
 			}
 		} else {
@@ -18439,7 +18476,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			// Not an error — but also not a flip. No count_present().
 			phr = S_OK; // frame skipped / window not on screen — not an error
 		} else if (SUCCEEDED(phr)) {
-			svc_after_present(weave_lat, weave_lat_site, present_sc);
+			svc_after_present(weave_lat, weave_mode, weave_chain_gen, weave_lat_site, present_sc, paced);
 			g_frame_witness_service.count_present();
 		}
 	}
@@ -23136,6 +23173,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 				svc_pdt_sample(mc->clients[pdt_s].compositor);
 			}
 		}
+		mc->weave_mode.follow_chain(&mc->weave_lat, mc->service_chain_gen);
 		mc->weave_lat.mark_weave("workspace");
 		mc->panel_r_ns = mc->weave_lat.measured_weave_ns_fresh(); // fresh-or-0, see above
 		{
@@ -23371,7 +23409,8 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 			HRESULT phr = mc->swap_chain->Present(1, 0);
 			phr = dxr_test_fake_device_removed(phr);
 			if (!service_note_device_lost(sys, phr, "compose/service_window_present")) {
-				svc_after_present(&mc->weave_lat, "workspace", mc->swap_chain.get());
+				svc_after_present(&mc->weave_lat, &mc->weave_mode, mc->service_chain_gen, "workspace",
+				                  mc->swap_chain.get(), true);
 				if (SUCCEEDED(phr)) {
 					g_frame_witness_service.count_present();
 				}
@@ -26660,10 +26699,11 @@ svc_app_chain_create(struct d3d11_service_system *sys,
 	svc_app_chain_note_created(sys, res);
 
 	// The new chain is on another output: a new vblank grid and a new present
-	// count. The learned queue offset (po_applied) moves by the difference in
-	// queue depth, or the forward horizon would be a period off until the loop
-	// has relearned it (~17 s). Nothing the render thread believed about the old
-	// chain's free buffers holds.
+	// count. Its presentation mode and queue are read from the new chain. A
+	// learned queue offset (po_applied) moves by the difference in queue depth
+	// (see po_shift for when), or the forward horizon would be a period off
+	// until the loop has relearned it (~17 s). Nothing the render thread
+	// believed about the old chain's free buffers holds.
 	res->weave_lat.grid_forget();
 	if (old_latency != 0 && res->chain_latency != 0) {
 		res->weave_lat.po_shift((int)res->chain_latency - (int)old_latency);

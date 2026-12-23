@@ -622,6 +622,15 @@ vblank DXGI reports for the same present (`DXR_DP_FORWARD_HORIZON_TRACE=1`, exac
   11 quiet windows; under CPU starvation it tracked the governor to `+2` and back, wrong-slot
   1–9% locked versus 6–58% before.
 
+**Two of those periods are now known, not learned.** The loop's first decision comes about
+17 s after a chain starts (one 1024-weave coverage epoch), so every chain used to begin a
+period short. The composition frame is read from the chain (`IDXGISwapChainMedia`, after each
+present) and the present queue from the present counters, on the in-process D3D11 and D3D12
+targets and the D3D11 service's chains (`DXR_DP_FORWARD_HORIZON_COMPOSED`,
+`DXR_DP_FORWARD_HORIZON_QUEUE`; `0` turns each off). Both belong to one chain: a new chain, by
+its generation and never by its address, starts from "unknown". The loop scores the sum and
+learns only what is left.
+
 **The join is the instrument, and it does not reach every arm (Arc-box leg, 2026-09-11).** Both
 feedback loops — the always-on `measured_r_ns` residual behind `set_frame_timing`, and the
 #1437 learned offset — join a weave to its flip by exact `PresentCount` into an 8-entry ring.

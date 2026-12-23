@@ -321,6 +321,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_client_present_policy
 	     tests_comp_present_owner_policy
 	     tests_comp_present_pace
+	     tests_comp_horizon_terms
 		)
 endif()
 if(XRT_HAVE_D3D12)
@@ -2198,6 +2199,9 @@ if(XRT_HAVE_D3D11)
 	target_include_directories(
 		tests_comp_present_pace PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
+	# The forward horizon's known terms (presentation mode, present queue) and the
+	# chain generation they belong to. No device, no window.
+	target_include_directories(tests_comp_horizon_terms PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 	# IPC handle drag snap -- when the service may snap a client's window.
 	# Pure header, no device.
 	target_include_directories(

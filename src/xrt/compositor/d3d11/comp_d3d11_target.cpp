@@ -924,6 +924,10 @@ target_arm_waitable(struct comp_d3d11_target *target, bool quiet)
 {
 	g_target_is_composed = target->composed;
 	g_scanout_stats_strikes = 0;
+	// A fresh chain, waitable or not, has no presentation mode and no present
+	// queue yet: the horizon's known terms start from "unknown" (#2564, #1435).
+	g_lw_stage2_d3d11.reset();
+	g_weave_latency_d3d11.chain_terms_reset();
 	if ((target->swapchain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
 		return;
 	}
@@ -932,9 +936,8 @@ target_arm_waitable(struct comp_d3d11_target *target, bool quiet)
 		return;
 	}
 	const int lat = g_lw_gov_d3d11.base_latency();
-	// #2564: a fresh chain owes no tokens and has no presentation mode yet.
+	// #2564: a fresh chain owes no tokens.
 	g_lw_ledger_d3d11.reset();
-	g_lw_stage2_d3d11.reset();
 	g_lw_ledger_d3d11.apply(sc2, lat);
 	g_frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
 	// #1571: a fresh semaphore owes nobody anything. These statics
@@ -1990,12 +1993,14 @@ comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interv
 	}
 	g_weave_latency_d3d11.after_present("d3d11", target->swapchain, &g_lw_gov_d3d11);
 	// The forward horizon carries the chain's presentation mode as a known term
-	// (one period while DWM composes it), read here on every present so it
-	// follows the window instead of being learned ~17 s late.
-	const int chain_mode = g_lw_stage2_d3d11.probe(target->swapchain, "d3d11");
-	g_weave_latency_d3d11.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
-	// ... and, on a chain that scans out directly, the present queue as a known bound.
-	g_weave_latency_d3d11.q_set_direct(chain_mode == 0 && sync_interval != 0);
+	// (one period while DWM composes it), read here after every present so it
+	// follows the window instead of being learned ~17 s late; and, on a chain
+	// that scans out directly, the present queue as a known bound.
+	if (SUCCEEDED(hr)) {
+		const int chain_mode = g_lw_stage2_d3d11.probe(target->swapchain, "d3d11");
+		g_weave_latency_d3d11.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
+		g_weave_latency_d3d11.q_set_direct(chain_mode == 0 && sync_interval != 0);
+	}
 	if (SUCCEEDED(hr) && g_frame_latency_waitable != nullptr) {
 		target->swapchain->GetLastPresentCount(&g_last_present_count);
 	}
