@@ -471,6 +471,10 @@ struct weave_latency_log
 		if (po > 0) {
 			target += (uint64_t)po * per;
 		}
+		const uint64_t qb = q_bound_qpc();
+		if (qb > target) {
+			target = qb;
+		}
 		return target;
 	}
 
@@ -528,6 +532,87 @@ struct weave_latency_log
 			        "DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns it off)",
 			        po_mode, po_mode != 0 ? "composed by DWM" : "scanned out directly");
 		}
+	}
+
+	/*!
+	 * The present QUEUE as a known bound. Frame statistics say present
+	 * `last_sync_pc` was shown at vblank `last_sync_qpc`; this weave's frame
+	 * will be present `issued_pc + 1`. On a chain that scans out directly at
+	 * sync interval >= 1 no present is dropped and each takes its own vblank,
+	 * so this frame cannot be shown before
+	 *
+	 *     last_sync_qpc + (issued_pc + 1 - last_sync_pc) periods
+	 *
+	 * whatever the age of the statistics (old statistics only weaken the
+	 * bound). The horizon is the later of that and the grid snap with its
+	 * offsets, so a frame queued behind another one is aimed at its own vblank
+	 * on the weave that queues it, instead of after the offset loop has
+	 * learned the depth (9 s late when the governor went 1 -> 2 in the
+	 * 2026-12-22 run; replayed against that recording the bound names the
+	 * realised vblank on 840 of 840 weaves, the grid snap alone on none).
+	 *
+	 * Used only while all of this holds:
+	 *  - the chain is known to scan out directly (a composed chain drops
+	 *    presents DWM did not pick up, so the count is no bound there: the
+	 *    replay over-predicted 12% of composed weaves);
+	 *  - the last present was vsynced;
+	 *  - the count gap has been 1..4 for 30 weaves in a row. An arm whose
+	 *    present counter runs 10-14 ahead of the statistics (the Arc-box legs
+	 *    the coverage gate above was built for) never qualifies, and a
+	 *    momentary dip into range there cannot move the horizon.
+	 * DXR_DP_FORWARD_HORIZON_QUEUE=0 turns it off.
+	 */
+	uint32_t issued_pc = 0;    // GetLastPresentCount after the newest present
+	uint32_t last_sync_pc = 0; // stats.PresentCount paired with last_sync_qpc
+	int q_direct = 0;          // 1 while the chain is known to scan out directly, vsynced
+	uint32_t q_streak = 0;     // consecutive weaves with a plausible gap
+	bool q_logged = false;
+	static constexpr uint32_t Q_GAP_MAX = 4;
+	static constexpr uint32_t Q_STREAK_MIN = 30;
+
+	static bool
+	q_enabled()
+	{
+		static int enabled = -1;
+		if (enabled < 0) {
+			const char *e = getenv("DXR_DP_FORWARD_HORIZON_QUEUE");
+			enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
+		}
+		return enabled == 1;
+	}
+
+	//! Tell the queue bound what the chain is doing; called with po_set_mode_periods.
+	void
+	q_set_direct(bool direct_and_vsynced)
+	{
+		const int d = (direct_and_vsynced && q_enabled()) ? 1 : 0;
+		if (d != q_direct) {
+			q_direct = d;
+			q_streak = 0;
+		}
+	}
+
+	//! The gap for the NEXT present, or 0 when it is not usable.
+	uint32_t
+	q_gap() const
+	{
+		const uint32_t issued = issued_pc, shown = last_sync_pc;
+		if (q_direct != 1 || issued == 0 || shown == 0 || issued + 1 <= shown) {
+			return 0;
+		}
+		const uint32_t gap = issued + 1 - shown;
+		return gap <= Q_GAP_MAX ? gap : 0;
+	}
+
+	//! Earliest vblank (QPC) this weave's frame can be shown at, or 0 = no bound.
+	uint64_t
+	q_bound_qpc() const
+	{
+		const uint32_t gap = q_gap();
+		if (gap == 0 || q_streak < Q_STREAK_MIN || last_sync_qpc == 0 || refresh_period_qpc == 0) {
+			return 0;
+		}
+		return last_sync_qpc + (uint64_t)gap * refresh_period_qpc;
 	}
 
 	//! Whole periods added to the grid snap: the known mode term plus the learned offset.
@@ -787,11 +872,35 @@ struct weave_latency_log
 		const uint64_t target =
 		    last_sync_qpc + ((ready - last_sync_qpc) / refresh_period_qpc + 1) * refresh_period_qpc;
 		uint64_t horizon_ns = (uint64_t)((double)(target - nowq) * 1000000000.0 / (double)f2);
+		// The queue bound qualifies on a run of plausible gaps (see q_bound_qpc).
+		if (q_gap() != 0) {
+			if (q_streak < Q_STREAK_MIN) {
+				q_streak++;
+			}
+		} else {
+			q_streak = 0;
+		}
 		const uint64_t period_ns = (uint64_t)((double)refresh_period_qpc * 1000000000.0 / (double)f2);
 		// #1435: the learned whole-period pipeline offset (0 until locked).
 		// ... plus the presentation-mode term, which is known (po_set_mode_periods).
 		if (po_total() != 0) {
 			horizon_ns += (uint64_t)po_total() * period_ns;
+		}
+		// ... and never before the vblank the present queue leaves for this frame.
+		const uint64_t qb = q_bound_qpc();
+		if (qb > nowq) {
+			const uint64_t q_ns = (uint64_t)((double)(qb - nowq) * 1000000000.0 / (double)f2);
+			if (q_ns > horizon_ns + period_ns / 2) {
+				horizon_ns = q_ns;
+				if (!q_logged) {
+					q_logged = true;
+					U_LOG_W("#206 forward horizon: present-queue bound in use (this frame is present %u, "
+					        "present %u was shown at the last vblank read: %.1f ms; known from the "
+					        "counters, not learned; logged once; DXR_DP_FORWARD_HORIZON_QUEUE=0 turns "
+					        "it off)",
+					        issued_pc + 1, last_sync_pc, (double)q_ns / 1e6);
+				}
+			}
 		}
 		note_horizon(horizon_ns, period_ns);
 		// #1432: remember what we told the DP, so after_present can check it
@@ -1964,6 +2073,7 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 
 		UINT present_count = 0;
 		sc->GetLastPresentCount(&present_count);
+		issued_pc = present_count;
 
 		if (qpc_weave != 0) {
 			// #206: the mark→present-return cost of the frame just pushed —
@@ -2040,6 +2150,7 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 				}
 				last_sync_qpc = sync;
 				last_sync_refresh = refresh;
+				last_sync_pc = stats.PresentCount;
 			}
 			// Resolve the newest ring entry whose present has flipped.
 			for (int i = 0; i < ring_count; i++) {

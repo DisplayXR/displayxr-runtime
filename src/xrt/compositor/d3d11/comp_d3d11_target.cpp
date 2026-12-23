@@ -1684,7 +1684,10 @@ comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interv
 	// The forward horizon carries the chain's presentation mode as a known term
 	// (one period while DWM composes it), read here on every present so it
 	// follows the window instead of being learned ~17 s late.
-	g_weave_latency_d3d11.po_set_mode_periods(g_lw_stage2_d3d11.probe(target->swapchain, "d3d11") == 1 ? 1 : 0);
+	const int chain_mode = g_lw_stage2_d3d11.probe(target->swapchain, "d3d11");
+	g_weave_latency_d3d11.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
+	// ... and, on a chain that scans out directly, the present queue as a known bound.
+	g_weave_latency_d3d11.q_set_direct(chain_mode == 0 && sync_interval != 0);
 	if (SUCCEEDED(hr) && g_frame_latency_waitable != nullptr) {
 		target->swapchain->GetLastPresentCount(&g_last_present_count);
 	}
