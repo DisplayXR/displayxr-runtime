@@ -531,15 +531,22 @@ struct weave_latency_log
 	int po_mode = 0;
 	bool po_mode_logged = false;
 
-	void
-	po_set_mode_periods(int periods)
+	//! False only under DXR_DP_FORWARD_HORIZON_COMPOSED=0.
+	static bool
+	po_mode_term_enabled()
 	{
 		static int enabled = -1;
 		if (enabled < 0) {
 			const char *e = getenv("DXR_DP_FORWARD_HORIZON_COMPOSED");
 			enabled = (e != nullptr && e[0] == '0') ? 0 : 1;
 		}
-		if (enabled == 0) {
+		return enabled != 0;
+	}
+
+	void
+	po_set_mode_periods(int periods)
+	{
+		if (!po_mode_term_enabled()) {
 			periods = 0;
 		}
 		periods = periods > 0 ? 1 : 0;
@@ -554,7 +561,7 @@ struct weave_latency_log
 		if (!po_mode_logged) {
 			po_mode_logged = true;
 			U_LOG_W("#1435 forward horizon: presentation-mode term %+d period(s) (the chain is %s; known "
-			        "from the chain, not learned; follows mode changes, logged once; "
+			        "from the chain, not learned; follows mode changes, logged once per chain; "
 			        "DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns it off)",
 			        po_mode, po_mode != 0 ? "composed by DWM" : "scanned out directly");
 		}
@@ -641,12 +648,41 @@ struct weave_latency_log
 		return last_sync_qpc + (uint64_t)gap * refresh_period_qpc;
 	}
 
-	//! Whole periods added to the grid snap: the known mode term plus the learned offset.
+	/*!
+	 * Whole periods added to the grid snap: the known mode term plus the learned
+	 * offset. Capped like the offset itself: a chain that becomes composed can
+	 * lift the sum over the cap until the loop has stepped down.
+	 */
 	int
 	po_total() const
 	{
 		const int t = po_mode + (po_enabled == PO_ON ? po_applied : 0);
-		return t > 0 ? t : 0;
+		return t < 0 ? 0 : (t > 4 ? 4 : t);
+	}
+
+	/*!
+	 * This log is about to describe ANOTHER chain (a lazy present chain switch,
+	 * an app window's chain re-created for its new screen, a new session).
+	 * Everything the known terms hold was read from the old one: its
+	 * presentation mode, whether it scans out directly, and its present counts,
+	 * which start again on the new chain. Back to "unknown" (no term, no
+	 * bound) until the new chain has answered. A take-back of the mode term
+	 * goes with it; a learned offset >= 0 stays (@ref po_shift moves it).
+	 */
+	void
+	chain_terms_reset()
+	{
+		po_mode = 0;
+		po_mode_logged = false;
+		if (po_applied < 0) {
+			po_applied = 0;
+		}
+		po_win_n = 0;
+		issued_pc = 0;
+		last_sync_pc = 0;
+		q_direct = 0;
+		q_streak = 0;
+		q_logged = false;
 	}
 
 	/*!
@@ -678,10 +714,18 @@ struct weave_latency_log
 	 * shallower). Each queued frame holds a flip one period, so the offset
 	 * moves by the difference, seeded or learned; whatever else was learned
 	 * (a composition frame) stays. The loop corrects it from there.
+	 *
+	 * Never deeper while the mode term is on, for the reason po_seed() is not
+	 * used then: the extra period of a deeper queue is read from the chain
+	 * (composed: the mode term, direct: the queue bound), and adding it here
+	 * too would hand it twice until the loop took it back, ~17 s later.
 	 */
 	void
 	po_shift(int periods)
 	{
+		if (periods > 0 && po_mode_term_enabled()) {
+			return;
+		}
 		const int next = po_applied + periods;
 		po_applied = next < 0 ? 0 : (next > 4 ? 4 : next);
 		po_win_n = 0;
@@ -699,6 +743,7 @@ struct weave_latency_log
 	grid_forget()
 	{
 		po_gate_reset();
+		chain_terms_reset();
 		ring_count = 0;
 		ring_head = 0;
 		measured_r_ns = 0;
@@ -1002,8 +1047,8 @@ struct weave_latency_log
 					q_logged = true;
 					U_LOG_W("#206 forward horizon: present-queue bound in use (this frame is present %u, "
 					        "present %u was shown at the last vblank read: %.1f ms; known from the "
-					        "counters, not learned; logged once; DXR_DP_FORWARD_HORIZON_QUEUE=0 turns "
-					        "it off)",
+					        "counters, not learned; logged once per chain; "
+					        "DXR_DP_FORWARD_HORIZON_QUEUE=0 turns it off)",
 					        issued_pc + 1, last_sync_pc, (double)q_ns / 1e6);
 				}
 			}
@@ -1458,6 +1503,59 @@ struct late_weave_stage2_gate
 		}
 		media->Release();
 		return composed;
+	}
+};
+
+/*!
+ * One chain's presentation mode, fed to that chain's forward horizon.
+ *
+ * A presenter that owns a swap chain calls update() after each successful
+ * Present. The horizon then carries the composed-chain period and the present
+ * queue as known terms (see weave_latency_log::po_set_mode_periods and
+ * q_set_direct) instead of learning them over ~17 s.
+ *
+ * What it knows belongs to ONE chain, named by the generation its owner gave it
+ * (never 0, never the same twice). Not by the chain's address: DXGI hands the
+ * same address out again. A new generation starts from "unknown", for the gate
+ * and for the log's terms. Call follow_chain() before the horizon of a weave is
+ * read, so that the first weave on a new chain is not handed the old one's terms.
+ *
+ * update() makes DXGI calls on the swap chain only (QueryInterface,
+ * GetFrameStatisticsMedia), like weave_latency_log::after_present: nothing on a
+ * device context, so it needs no context lock. The caller must keep the chain
+ * alive for the call, with the same lock that covers the Present.
+ *
+ * Safe inside a struct that is zero-filled at creation: generation 0 is "no
+ * chain", and the gate is reset before its first use, because a zero-filled gate
+ * would read "direct scanout".
+ */
+struct weave_chain_mode_probe
+{
+	late_weave_stage2_gate gate;
+	uint64_t gen = 0; //!< the chain the gate and the log's terms describe, 0 = none
+
+	//! The weave or present at hand is on chain @p chain_gen (0 = not known).
+	void
+	follow_chain(weave_latency_log *log, uint64_t chain_gen)
+	{
+		if (log == nullptr || (chain_gen != 0 && chain_gen == gen)) {
+			return;
+		}
+		gate.reset();
+		log->chain_terms_reset();
+		gen = chain_gen;
+	}
+
+	void
+	update(weave_latency_log *log, IDXGISwapChain *sc, uint64_t chain_gen, const char *site, bool vsynced)
+	{
+		if (log == nullptr || sc == nullptr || chain_gen == 0) {
+			return;
+		}
+		follow_chain(log, chain_gen);
+		const int mode = gate.probe(sc, site);
+		log->po_set_mode_periods(mode == 1 ? 1 : 0);
+		log->q_set_direct(mode == 0 && vsynced);
 	}
 };
 
