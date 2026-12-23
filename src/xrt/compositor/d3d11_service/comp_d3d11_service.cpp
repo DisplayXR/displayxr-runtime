@@ -12,6 +12,7 @@
 #include "comp_failsafe_2d_policy.h"
 #include "comp_app_snap_policy.h"
 #include "comp_eye_mode_policy.h"
+#include "comp_present_owner_policy.h"
 #include "comp_d3d11_service_formats.h"
 #include "d3d11_service_shaders.h"
 #include "d3d11_bitmap_font.h"
@@ -1236,6 +1237,13 @@ struct d3d11_service_compositor
 	//! of bridge-specific code paths stay disabled even after the bridge is
 	//! gone, breaking subsequent legacy/non-bridge WebXR sessions.
 	bool is_bridge_relay;
+
+	//! The service admitted this client as a weave PRESENT-OWNER
+	//! (`xrt_session_info::is_present_owner`). Set once at creation, before the
+	//! client takes a slot, so it is known 0.3 to 0.6 s earlier than
+	//! `render.weave_hwnd`, which only the window bind sets (#3100). Ask
+	//! client_is_present_owner(), not either of them alone.
+	bool declared_present_owner;
 
 	//! App's HWND from XR_DXR_win32_window_binding (for lazy standalone init)
 	HWND app_hwnd;
@@ -5713,6 +5721,17 @@ apply_mode_transition(struct d3d11_service_system *sys,
 	}
 	stamp_flip_cooldown(sys, want_3d && !held_2d);
 	return true;
+}
+
+/*!
+ * Is this client a weave PRESENT-OWNER, one that draws its own window (the
+ * DisplayXR Browser)? True from its creation on, not only from the window bind
+ * (#3100). The rule is comp_present_owner_policy.h.
+ */
+static inline bool
+client_is_present_owner(const struct d3d11_service_compositor *c)
+{
+	return comp_client_is_present_owner(c->declared_present_owner, c->render.weave_hwnd != nullptr);
 }
 
 /*!
@@ -14788,7 +14807,7 @@ pipeline_unpark_app_hwnd(struct d3d11_multi_compositor *mc, int32_t slot)
  * OS foreground is the user's Alt-Tab / taskbar click - the #964 Phase A
  * override, which the caller has already sampled (debounced) this frame - and
  * is left alone; the demos' swap passes SWP_NOACTIVATE, so it never takes the
- * foreground on its own. Present-owners (`weave_hwnd`, #1323) and
+ * foreground on its own. Present-owners (#1323, #3100) and
  * runtime-owned hosted windows (#1014) are not composed clients and are
  * skipped. SW_HIDE puts the window back in its launched-under-the-shell state;
  * async, because the window's thread is the app's (#925).
@@ -14813,7 +14832,9 @@ pipeline_repark_stray_client_windows(struct d3d11_multi_compositor *mc)
 			continue;
 		}
 		const struct d3d11_service_compositor *sc = slot->compositor;
-		if (sc->render.weave_hwnd != nullptr || sc->render.owns_window) {
+		// #3100: by class, not only by the bound window. A browser that has
+		// connected but not bound yet was hidden here and never shown again.
+		if (client_is_present_owner(sc) || sc->render.owns_window) {
 			continue;
 		}
 		HWND h = slot->app_hwnd;
@@ -15309,9 +15330,9 @@ pipeline_park_app_hwnd(struct d3d11_multi_compositor *mc, int32_t slot)
  * into its own top-level window (the DisplayXR Browser), rather than one whose
  * pixels the pipeline composes?
  *
- * Predicate kept IDENTICAL to `enrol_standalone_clients_locked`'s and to the
- * activate sweep's (#1323). All three ask the same question — "is this client a
- * desktop peer?" — and must never drift apart.
+ * The re-park, the enroller and the activate sweep (#1323) ask the same question
+ * ("is this client a desktop peer?"). All four call client_is_present_owner(), so
+ * they cannot drift apart.
  */
 static inline bool
 pipeline_slot_is_present_owner(struct d3d11_multi_compositor *mc, int32_t slot)
@@ -15319,7 +15340,7 @@ pipeline_slot_is_present_owner(struct d3d11_multi_compositor *mc, int32_t slot)
 	if (slot < 0 || slot >= D3D11_MULTI_MAX_CLIENTS) {
 		return false;
 	}
-	return mc->clients[slot].compositor != nullptr && mc->clients[slot].compositor->render.weave_hwnd != nullptr;
+	return mc->clients[slot].compositor != nullptr && client_is_present_owner(mc->clients[slot].compositor);
 }
 
 /*!
@@ -32626,10 +32647,10 @@ comp_d3d11_service_weave_bind_window(struct xrt_compositor *xc, uint64_t hwnd)
 		return false;
 	}
 	c->render.weave_hwnd = (HWND)(uintptr_t)hwnd;
-	// #964: binding a window IS the declaration "I am a present-owner". There
-	// is no earlier signal the compositor can see (the session info carries no
-	// present-owner bit), so this is the switch. From here the pipeline never
-	// draws or presents for this client — it only hands it the panel.
+	// #964: the bind is where the PRESENTER switches: from here the pipeline
+	// never draws or presents for this client, it only hands it the panel. That
+	// the client IS a present-owner is known earlier, from its class
+	// (declared_present_owner, #3100); window parking must use that.
 	if (pipeline_always_on(c->sys) && c->render.weave_hwnd != nullptr) {
 		c->presenter = PRESENTER_SELF;
 		U_LOG_W("[pipeline] presenter=SELF (present-owner) hwnd=%p", (void *)c->render.weave_hwnd);
@@ -35699,6 +35720,8 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 	if (xsi != nullptr && xsi->application_name[0] != '\0') {
 		snprintf(c->slot_app_name, sizeof(c->slot_app_name), "%s", xsi->application_name);
 	}
+	// #3100: before the client is visible to the enroller or takes a slot.
+	c->declared_present_owner = xsi != nullptr && xsi->is_present_owner;
 	{
 		std::lock_guard<std::mutex> reg(sys->clients_mutex); // #963
 		sys->all_clients.push_back(c);
@@ -41781,7 +41804,7 @@ enrol_standalone_clients_locked(struct d3d11_service_system *sys)
 	}
 	std::lock_guard<std::mutex> reg(sys->clients_mutex);
 	for (struct d3d11_service_compositor *c : sys->all_clients) {
-		if (c->is_bridge_relay || c->render.weave_hwnd != nullptr) {
+		if (c->is_bridge_relay || client_is_present_owner(c)) {
 			continue;
 		}
 		bool standalone_live = c->render.display_processor != nullptr || c->render.swap_chain != nullptr;
@@ -41899,8 +41922,9 @@ comp_d3d11_service_ensure_workspace_window(struct xrt_system_compositor *xsysc)
 			// and it presents its own pixels into this HWND, so minimising it
 			// is minimising the only thing that draws it. Leave it on the
 			// desktop; focus-follows-foreground decides who holds the panel.
-			// Keep this predicate identical to enrol_standalone_clients_locked's.
-			if (slot->compositor != nullptr && slot->compositor->render.weave_hwnd != nullptr) {
+			// Same predicate as the enroller above. The weave hwnd in the line
+			// below is null for one that has not bound its window yet (#3100).
+			if (slot->compositor != nullptr && client_is_present_owner(slot->compositor)) {
 				U_LOG_W(
 				    "[pipeline] activate: slot %d is a present-owner (weave hwnd=%p) — left on the "
 				    "desktop, not a workspace window (#1323)",
