@@ -312,6 +312,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_eye_dp_policy
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
 	     tests_comp_override_wish_policy
+	     tests_comp_present_owner_policy
 		)
 endif()
 if(XRT_HAVE_D3D12)
@@ -2116,6 +2117,11 @@ if(XRT_HAVE_D3D11)
 	# no device.
 	target_include_directories(
 		tests_comp_override_wish_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3100 -- which clients are weave present-owners, whose windows the
+	# service never parks. Pure header, no device.
+	target_include_directories(
+		tests_comp_present_owner_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# IPC handle drag snap -- when the service may snap a client's window.
 	# Pure header, no device.
