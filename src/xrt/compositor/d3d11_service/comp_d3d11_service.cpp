@@ -19171,6 +19171,17 @@ multi_compositor_render(struct d3d11_service_system *sys)
 	// Deferred HWND resize: resize app windows to their assigned sub-rects.
 	// Uses SWP_ASYNCWINDOWPOS to avoid cross-process deadlock.
 	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		// #3100: never a present-owner's window. It is the user's own desktop
+		// window (#1323), not the hidden source of a workspace tile: moving it to
+		// HWND_BOTTOM puts it behind the full-screen workspace window even while
+		// it has the foreground, and a browser that is fully covered stops drawing.
+		// The register sentinel (30 % of the panel) queues this for every client.
+		if (mc->clients[s].active && mc->clients[s].hwnd_resize_pending &&
+		    mc->clients[s].client_type != CLIENT_TYPE_CAPTURE && mc->clients[s].compositor != nullptr &&
+		    client_is_present_owner(mc->clients[s].compositor)) {
+			mc->clients[s].hwnd_resize_pending = false;
+			continue;
+		}
 		if (mc->clients[s].active && mc->clients[s].hwnd_resize_pending &&
 		    mc->clients[s].app_hwnd != NULL &&
 		    mc->clients[s].client_type != CLIENT_TYPE_CAPTURE) {
