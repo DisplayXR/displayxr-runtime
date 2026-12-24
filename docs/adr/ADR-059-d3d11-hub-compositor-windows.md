@@ -23,8 +23,10 @@ flipped per API, each behind the acceptance gates below:
   on it wherever the split engages. The VK tier does not read `DXR_HUB`; its kill switch is the
   split's, `DXR_WEAVE_ON_SCANOUT=0`. On a single adapter its ingress is DIRECT by default since
   #2563 (runtime v2.66.1); `DXR_HUB_INGRESS=xbridge` forces the staged bridge.
-- **OpenGL:** an opt-in shim (P3, PR #2366), exactly `DXR_HUB=1` on every topology; otherwise
-  `hub placement: hub=0 reason=not_requested`.
+- **OpenGL:** the P3 shim (PR #2366) follows the D3D11 tier's policy: the default on a cross-adapter
+  box and on a single adapter, `DXR_HUB=0` the kill switch (`reason=disabled_by_env`). Until this
+  flip it was opt-in, exactly `DXR_HUB=1` (`reason=not_requested` otherwise). The GL hub validation
+  (hybrid-laptop measurement and eye check, one-GPU run) is owed before a release ships it.
 - **Texture-class sessions:** the client-presents strategy (Amendment 3, PR #2380), only with
   `DXR_HUB=1` (`reason=shared_texture_session` for every texture session it does not take).
 
@@ -257,7 +259,8 @@ See #2317 for the checklist. Status per phase:
   through the hub, PR #2335; P2c the hub as the one implementation, PR #2345 and Amendment 2):
   planes through the hub, DIRECT ingress for every shim, one late-weave gate/repaint/presenter/
   placement/mask/capture, colour at the boundary.
-- **P3 — landed** (PR #2366): the GL shim, opt-in (`DXR_HUB=1`).
+- **P3 — landed** (PR #2366): the GL shim, opt-in (`DXR_HUB=1`); since flipped to the D3D11 tier's
+  default.
 - **P4 — partial:** Unity engine repeats ran for the D3D12 flip (#2375); the Unreal check is
   deferred (see the table below).
 - **P5 — in progress:** the hybrid defaults flipped for D3D11 (PR #2363) and D3D12 (#2375,
@@ -292,7 +295,7 @@ report. Track the unblocked defaults here:
 | single-dGPU desktop run (#2371, accepted 2026-11-02) | D3D12 reroute DIRECT ingress on one adapter | #2523 (v2.62.0) |
 | | VK deposit DIRECT ingress on one adapter | #2563 (v2.66.1) |
 | | D3D11 hub on one adapter (`same_adapter_needs_opt_in` off) | Amendment 4 |
-| GL hub validation (open) | GL hub default (today exactly `DXR_HUB=1`) | — |
+| GL hub validation (open) | GL hub default | flipped ahead of the gate; the validation is owed before release |
 | #2337 (GPU-wait the in-flight slot) | cross-adapter DIRECT-equivalent freshness | — |
 
 ## Amendment 1 (2026-10-24) — bridge ingress is one frame stale; direct ingress is a frame fresher
