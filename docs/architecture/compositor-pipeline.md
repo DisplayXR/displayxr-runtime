@@ -45,14 +45,15 @@ sessions take the hub:
 | D3D11 (`_handle`) | hub on a cross-adapter box and on a single adapter (DIRECT ingress there; ADR-059 Amendment 4) | `DXR_HUB=0` kills (back to the tier's own legs) |
 | D3D12 | hub on a hybrid box (`hybrid_reroute_default_on`); the same fill arm on a single adapter (ADR-039) | `DXR_SPLIT_D3D12_HYBRID_REROUTE=0` (route kill switch); `DXR_HUB=0` while that is unset; `DXR_SPLIT_D3D12_ROUTE=own` keeps the own-legs arm |
 | Vulkan | the tier's output-device split *is* the hub, wherever the split engages | does not read `DXR_HUB`; `DXR_WEAVE_ON_SCANOUT=0` kills the split |
-| OpenGL | own legs | exactly `DXR_HUB=1` opts in |
+| OpenGL | hub for a window-bound session, as D3D11 (both topologies); a Local2D / zones / mask frame retires it (`planes_unsupported_gl`) | `DXR_HUB=0` kills (back to the GL compositor's own legs) |
 
 A D3D11 or OpenGL session, and a D3D12 session on a hybrid box, logs one placement line, `hub placement: hub=1 …` or
 `hub placement: hub=0 reason=<token>`. Tokens a reader meets most often: `hosted_window` (a
 runtime-owned `_hosted` window stays on the tier's own legs), `transparent_background`,
 `shared_texture_session` (a texture-class session not taken by client-presents),
-`no_shared_fence` (the producer could not share the fence the hub waits on), `not_requested`
-(OpenGL without `DXR_HUB=1`) and `disabled_by_env` (`DXR_HUB=0`). `killed_by_env` is the
+`no_shared_fence` (the producer could not share the fence the hub waits on) and
+`disabled_by_env` (`DXR_HUB=0`). `not_requested` is retired: OpenGL printed it without `DXR_HUB=1`
+while it was opt-in. `killed_by_env` is the
 output-device split's own token for `DXR_WEAVE_ON_SCANOUT=0`. The full closed set is documented
 beside the `COMP_HUB_REASON_*` defines in `comp_hub_d3d11.h`. A refused session runs the
 pipeline above on its own compositor, unchanged. macOS, Linux and Android have no hub.

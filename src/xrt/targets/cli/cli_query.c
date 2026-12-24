@@ -3002,7 +3002,7 @@ cli_query_print_info_text(const struct cli_query_result *r)
 		PT("%s\n", r->gpu_verdict);
 		PT("DXR_WEAVE_ON_SCANOUT=%s (kill switch; the split is ON by default)\n",
 		   r->gpu_weave_env_set ? r->gpu_weave_env : "<unset>");
-		PT("DXR_HUB=%s [%s] (kill switch; in-process D3D11 apps weave through the D3D11 hub by default, "
+		PT("DXR_HUB=%s [%s] (kill switch; in-process D3D11 and OpenGL apps weave through the D3D11 hub by default, "
 		   "cross-adapter and on one adapter, where VK/D3D12/D3D11 read frames in place, ADR-059 Am. 4 -- "
 		   "each app's log 'hub placement:' line says what it did)\n",
 		   r->gpu_hub_env_set ? r->gpu_hub_env : "<unset>",
