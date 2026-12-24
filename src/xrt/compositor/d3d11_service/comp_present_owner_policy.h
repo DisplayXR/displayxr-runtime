@@ -7,8 +7,8 @@
  * @ingroup comp_d3d11_service
  *
  * A present-owner (XR_DXR_weave, the DisplayXR Browser) draws its own top-level
- * window. The service must never hide, minimise or enrol that window as a
- * workspace tile: it is the only thing that shows the client's pixels (#1323).
+ * window. The service must never hide, minimise, move or enrol that window as
+ * a workspace tile: it is the only thing that shows the client's pixels (#1323).
  *
  * The service learns it in two steps. The verified client class is known when
  * the compositor is created; the window is bound by a later call, 0.3 to 0.6 s

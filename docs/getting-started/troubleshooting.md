@@ -578,7 +578,10 @@ Chromium and other multi-window apps have several top-level windows, and
 `MainWindowHandle` returns whichever one Windows considers "main" — on one box
 that was a normal, visible window while the runtime's presenter window
 (`0x72041A`) was minimised. Reading `IsIconic = FALSE` off the wrong window
-sent an investigation looking for a nonexistent move-and-resize (#1323).
+sent an investigation looking for a move-and-resize that was not the cause
+there (#1323). The service does have one: it sizes a workspace app's own window
+to its tile, centres it and sends it to the bottom of the window order. Up to
+v2.77.1 it did that to a browser window too (#3100).
 
 Two related traps:
 - A minimised window reports its rect as roughly `(-32000,-32000)`, 160×28
