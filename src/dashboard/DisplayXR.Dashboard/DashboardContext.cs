@@ -467,10 +467,11 @@ public sealed class DashboardContext
         _policies.TryGetValue(pending.Class, out var pl);
         var row = pl?.Row(pending.ComponentId);
         if (row is null || LicenceKey(row) == pending.LicenceWas) return;
-        BuyPending = null;
         BuyNote = null;
         if (row.Licence == "licensed")
             ActivationResult = (pending.ItemId, new ActivationOutcome(true, $"{pending.Name} is activated", "Thank you. It is ready to use."));
+        // Last: whoever sees the Buy as over must find its result (#3107).
+        BuyPending = null;
         DashboardLog.Info($"catalog: licence of {pending.ItemId} is now '{row.Licence}'");
         Bump();
     }
