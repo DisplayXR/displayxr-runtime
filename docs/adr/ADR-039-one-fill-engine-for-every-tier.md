@@ -33,7 +33,8 @@ Vulkan tree into `compositor/hub_d3d11/` (`comp_hub_d3d11`, PR #2321) and is now
 - The own-legs arm is no longer the D3D12 *hybrid* path. A hybrid D3D12 session rides the hub by
   default since #2375 (PR #2381). `DXR_SPLIT_D3D12_HYBRID_REROUTE=0` or `DXR_SPLIT_D3D12_ROUTE=own`
   keeps the own-legs arm, and so does `DXR_HUB=0` while the route knob is unset.
-- The gl tier is no longer only proposed. It has an opt-in hub shim (exactly `DXR_HUB=1`, PR #2366).
+- The gl tier is no longer only proposed. It has a hub shim (PR #2366), on by default under the D3D11
+  tier's `DXR_HUB` policy (`DXR_HUB=0` kills it); it was opt-in (exactly `DXR_HUB=1`) at first.
 
 `DXR_SPLIT_SAME_ADAPTER` keeps its meaning for every tier.
 

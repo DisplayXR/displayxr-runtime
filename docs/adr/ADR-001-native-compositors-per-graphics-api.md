@@ -50,7 +50,7 @@ D3D11 weaver.
 
 **When it applies.** See ADR-059's status: the in-process D3D11 and D3D12 tiers on a hybrid
 (cross-adapter) box by default, the Vulkan tier wherever its output-device split engages, OpenGL
-only with `DXR_HUB=1`. A D3D11 or GL session, and a D3D12 session on a hybrid box, logs one
+under the D3D11 tier's rule (`DXR_HUB=0` kills it). A D3D11 or GL session, and a D3D12 session on a hybrid box, logs one
 `hub placement: hub=1 … | hub=0 reason=<token>` line. A session the hub refuses (for example
 `hosted_window`, `transparent_background`, `shared_texture_session`, `no_shared_fence`), and
 every D3D11/D3D12 session under the `DXR_HUB=0` kill switch, keeps the native path this ADR
