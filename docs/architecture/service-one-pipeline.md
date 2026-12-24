@@ -177,7 +177,9 @@ client (foreground override: panel + lease follow it; workspace state untouched,
 deactivate); foregrounding the workspace window resumes the compose. The workspace empty
 state keys on *placed* slots. Window metrics/Kooima: a PLACED slot uses its slot rect; every
 unplaced client uses its presenter's rect (the browser under a shell previously got a phantom
-centered sentinel box — wrong point of view).
+centered sentinel box — wrong point of view). A weave present-owner holding the override also
+publishes its per-region 3D wish to its own display processor, withdrawn when it loses the
+override (#3100, `comp_override_wish_policy.h`).
 
 ## 3. What changes, by site (grep by name — lines drift)
 

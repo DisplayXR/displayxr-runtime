@@ -311,6 +311,7 @@ if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_aux_d3d_render_adapter tests_comp_client_d3d11
 	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_eye_dp_policy
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
+	     tests_comp_override_wish_policy
 	     tests_comp_present_owner_policy
 		)
 endif()
@@ -2110,6 +2111,12 @@ if(XRT_HAVE_D3D11)
 	# holders. Pure header, no device.
 	target_include_directories(
 		tests_comp_eye_mode_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3100 -- who may publish a weave wish under a workspace controller (the
+	# foreground-override client only) and when it is withdrawn. Pure header,
+	# no device.
+	target_include_directories(
+		tests_comp_override_wish_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# #3100 -- which clients are weave present-owners, whose windows the
 	# service never parks. Pure header, no device.
