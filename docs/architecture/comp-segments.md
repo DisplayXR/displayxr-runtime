@@ -348,8 +348,8 @@ adapter"*). The hub's primary DP is still the head panel's (screen 0) DP; with
 the window wholly on another screen it is the windowless primary and that
 screen's segment DP holds the window, as Amendment 2 already arranged.
 
-A re-home (any hub tier: Vulkan, D3D11, the D3D12 reroute, GL under
-`DXR_HUB=1`; after a 500 ms dwell off a move/size loop)
+A re-home (any hub tier: Vulkan, D3D11, the D3D12 reroute, OpenGL;
+after a 500 ms dwell off a move/size loop)
 tears the manager down with no hand-back (segment DPs first, then the primary
 DP, then the chain), keeps the screen list, and builds a fresh manager on the
 new device at the next weave. So the segment DPs are recreated, the primary
