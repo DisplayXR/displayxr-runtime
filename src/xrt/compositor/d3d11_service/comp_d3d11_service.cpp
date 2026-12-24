@@ -14,6 +14,7 @@
 #include "comp_eye_mode_policy.h"
 #include "comp_override_wish_policy.h"
 #include "comp_wish_replay_policy.h"
+#include "comp_panel_vote_policy.h"
 #include "comp_present_owner_policy.h"
 #include "comp_d3d11_service_formats.h"
 #include "d3d11_service_shaders.h"
@@ -1868,6 +1869,9 @@ struct d3d11_service_compositor
 	//! once the client stopped submitting (service_wish_replay_tick). Under
 	//! render_mutex.
 	struct comp_wish_replay wish_replay = {};
+	//! #3105: the last accepted weave wish certainly asks for no 3D. Only
+	//! meaningful with `zone_published`. Under render_mutex.
+	bool wish_flat = false;
 
 	/*
 	 * ── XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
@@ -4847,6 +4851,9 @@ struct d3d11_multi_compositor
 	struct u_window_visibility *lens_vis; //!< NULL until the first trackable presenter
 	HWND lens_vis_hwnd;                   //!< the window lens_vis tracks (NULL = none)
 	bool lens_hidden_applied;             //!< the hidden gate is engaged
+	//! #3105: the panel DP asks for 2D because the present-owner on the panel
+	//! is flat (pipeline_panel_vote_tick). Render thread, under render_mutex.
+	bool panel_vote_yielded;
 	//! ADR-062 D3 (tier 2): the default policy's skipped-weave ledger (render thread).
 	struct u_window_visibility_skip t2;
 	//! ADR-062 D4 (tier 3): the client last told about its window, and what
@@ -5619,11 +5626,25 @@ static std::atomic<bool> g_svc_presenter_hidden{false};
  */
 static std::atomic<bool> g_svc_zone_reeval_owed{false};
 
+/*!
+ * #3105: the panel DP while its 3D request is withheld, else NULL. A weave
+ * present-owner switches the lens through its OWN DP; the panel DP next to it
+ * must not keep asking for 3D while that client is flat, because the vendor SDK
+ * ORs the requests of all live DPs. While set, a 3D request to THIS DP is sent as
+ * 2D, whichever writer makes it; the session's choice stays recorded in
+ * sys->hardware_display_3d and is re-sent when the DP may ask again. Compared by
+ * address only. Written under render_mutex.
+ */
+static std::atomic<struct xrt_display_processor_d3d11 *> g_svc_panel_vote_yielded_dp{nullptr};
+
 static bool
 dp_request_display_mode_checked(struct xrt_display_processor_d3d11 *xdp, bool enable_3d, const char *func, int line)
 {
 	if (enable_3d && g_svc_presenter_hidden.load(std::memory_order_acquire)) {
 		enable_3d = false;
+	}
+	if (enable_3d && xdp != nullptr && xdp == g_svc_panel_vote_yielded_dp.load(std::memory_order_acquire)) {
+		enable_3d = false; // #3105
 	}
 	bool ok = xrt_display_processor_d3d11_request_display_mode(xdp, enable_3d);
 	if (!ok) {
@@ -5841,6 +5862,8 @@ pipeline_dp_forget_beliefs(struct d3d11_multi_compositor *mc)
 	mc->panel_dp_encoding = -1;                 // #1016: a fresh DP starts unknown
 	mc->panel_dp_eye_mode_plus1 = 0;            // and so does its eye-tracking mode
 	mc->panel_dp_client_presents_valid = false; // #1319: and so does its transparency
+	// #3105: the address may be reused; the vote tick marks the next DP itself.
+	g_svc_panel_vote_yielded_dp.store(nullptr, std::memory_order_release);
 }
 
 static inline struct xrt_display_processor_d3d11 *
@@ -13759,7 +13782,8 @@ pipeline_bind_panel_dp(struct d3d11_service_system *sys,
 
 	// Re-assert the CURRENT hardware state on the new DP — a rebind must not
 	// silently drop the panel out of 3D.
-	const bool want_3d = sys->hardware_display_3d;
+	// #3105: ...unless the present-owner on the panel is flat.
+	const bool want_3d = sys->hardware_display_3d && !mc->panel_vote_yielded;
 
 	/*
 	 * CREATE FIRST, PUBLISH, THEN RETIRE. The old DP is never destroyed
@@ -13819,6 +13843,7 @@ pipeline_bind_panel_dp(struct d3d11_service_system *sys,
 	// asserts its own encoding rather than trusting that default.
 	mc->panel_dp_encoding = -1;
 	mc->panel_dp_eye_mode_plus1 = 0; // and pipeline_eye_mode_sync re-asserts the holder's mode
+	g_svc_panel_vote_yielded_dp.store(nullptr, std::memory_order_release); // #3105: marked by the next tick
 
 	if (mc->window != nullptr && hwnd == mc->hwnd) {
 		comp_d3d11_window_set_workspace_dp(mc->window, fresh);
@@ -16523,6 +16548,65 @@ pipeline_lens_visibility_tick(struct d3d11_service_system *sys,
 	                    : (sys->hardware_display_3d ? "the session's 3D" : "the session's 2D"));
 }
 
+static bool
+service_dp_accepts_zone_mask(struct xrt_display_processor_d3d11 *xdp);
+
+/*!
+ * #3105: the panel DP asks for 3D only while the client on the panel may be 3D.
+ *
+ * @p holder is the weave present-owner on the panel, or NULL for anything else
+ * (another presenter, nobody, or a workspace being composed): those need the
+ * panel request, so it comes back. The rule is comp_panel_vote_must_yield.
+ *
+ * Neither the session's recorded hardware state nor any app event changes: the
+ * session is still in its 3D mode, only this one request to the vendor is held.
+ *
+ * Render thread, under render_mutex, once per tick. The holder's DP is read under
+ * the try-lock, as in service_override_wish_reconcile.
+ */
+static void
+pipeline_panel_vote_tick(struct d3d11_service_system *sys,
+                         struct d3d11_multi_compositor *mc,
+                         struct d3d11_service_compositor *holder)
+{
+	struct comp_panel_vote_state st = {};
+	if (holder != nullptr) {
+		std::unique_lock<std::mutex> dp_guard(holder->weave_dp_mutex, std::try_to_lock);
+		if (!dp_guard.owns_lock()) {
+			return; // its DP is being created; decide on the next tick
+		}
+		struct xrt_display_processor_d3d11 *own = holder->render.weave_dp;
+		st.has_own_dp = own != nullptr && own != mc->display_processor;
+		st.own_dp_takes_wish =
+		    st.has_own_dp && service_dp_accepts_zone_mask(own) && !holder->zone_mask_dp_rejected;
+		st.wish_standing = holder->zone_published;
+		st.wish_flat = holder->wish_flat;
+		st.last_submit_ns = holder->weave_last_submit_ns.load(std::memory_order_acquire);
+	}
+	const bool yield = comp_panel_vote_must_yield(&st, (int64_t)os_monotonic_get_ns());
+	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
+
+	if (yield) {
+		if (dp != nullptr && g_svc_panel_vote_yielded_dp.load(std::memory_order_acquire) != dp) {
+			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
+			g_svc_panel_vote_yielded_dp.store(dp, std::memory_order_release);
+		}
+	} else if (mc->panel_vote_yielded) {
+		g_svc_panel_vote_yielded_dp.store(nullptr, std::memory_order_release);
+		if (dp != nullptr && sys->hardware_display_3d) {
+			(void)DP_REQUEST_DISPLAY_MODE(dp, true);
+		}
+		// The vendor lags the command: keep the poll from counter-correcting.
+		stamp_flip_cooldown(sys, sys->hardware_display_3d);
+	}
+	if (yield != mc->panel_vote_yielded) {
+		mc->panel_vote_yielded = yield;
+		U_LOG_W("[pipeline] #3105: panel DP %s",
+		        yield ? "asks for 2D: the present-owner on the panel is flat"
+		              : (sys->hardware_display_3d ? "may ask for 3D again" : "follows the session again (2D)"));
+	}
+}
+
 //! ADR-062 D4: one window-visibility event to @p c's session.
 static void
 push_window_visibility(struct d3d11_service_compositor *c, const struct u_wv_report *r)
@@ -16778,6 +16862,9 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// ADR-062 D4: tell the presenter's session (XR_DXR_window_visibility).
 		pipeline_window_visibility_event_tick(sys, mc, fc, policy ? present_hwnd : nullptr);
 	}
+
+	// #3105: a flat present-owner must not be seen through a lens the panel DP holds.
+	pipeline_panel_vote_tick(sys, mc, kind == PRESENTER_SELF ? fc : nullptr);
 
 	/* (d) The service window is visible only while it IS the presenter — under
 	 * the DEFAULT policy. Under a controller (foreground override) it stays
@@ -18831,6 +18918,9 @@ multi_compositor_render(struct d3d11_service_system *sys)
 			                       "foreground override");
 			return;
 		}
+
+		// #3105: the workspace is composed again, so the panel DP speaks for it.
+		pipeline_panel_vote_tick(sys, mc, nullptr);
 
 		if (mc->foreground_override_restore) {
 			// One DP per panel, back on the service window (D-4). The rebind
@@ -26198,6 +26288,10 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 		if (got_state && g_svc_presenter_hidden.load(std::memory_order_acquire)) {
 			got_state = false;
 		}
+		// #3105: the same while the present-owner on the panel is flat.
+		if (got_state && g_svc_panel_vote_yielded_dp.load(std::memory_order_acquire) != nullptr) {
+			got_state = false;
+		}
 
 		if (got_state) {
 			// Suppress vendor-poll detection while an acked-flip is in progress
@@ -32611,6 +32705,7 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 		    wish_st.workspace_mode &&
 		    !(c->weave_ask_under_override && c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp);
 		c->zone_published = true;
+		c->wish_flat = comp_panel_vote_wish_is_flat(rects, rect_count, merged, merged_count); // #3105
 		service_weave_note_asked_3d(sys, c, dp);
 		comp_wish_replay_arm(&c->wish_replay, (int64_t)os_monotonic_get_ns()); // #3105
 		if (override_edge) {
