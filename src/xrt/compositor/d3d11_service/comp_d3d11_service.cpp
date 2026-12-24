@@ -16588,8 +16588,9 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 
 	if (yield) {
 		if (dp != nullptr && g_svc_panel_vote_yielded_dp.load(std::memory_order_acquire) != dp) {
-			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
+			// Marked first, so no 3D request can follow the 2D one.
 			g_svc_panel_vote_yielded_dp.store(dp, std::memory_order_release);
+			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
 		}
 	} else if (mc->panel_vote_yielded) {
 		g_svc_panel_vote_yielded_dp.store(nullptr, std::memory_order_release);
