@@ -56,6 +56,10 @@ struct seg_screen_state
 	int encoding_latched;                   //!< last atlas encoding declared, -1 = none.
 	int transparent_latched;                //!< last transparency (bit 0 bg, bit 1 client presents), -1 = none.
 	int mode_sent;                          //!< last 2D/3D mode sent, -1 = none.
+	//! #3118: what @ref dp was last told through set_transparency_active
+	//! (comp_lazy_transparency_dp_latch; 0 = nothing, i.e. active by contract).
+	int transparency_active_sent;
+	bool transparency_slot_logged;          //!< the "no set_transparency_active slot" WARN was written for @ref dp
 	bool uncovered;                         //!< #2247: the window had wholly left this screen.
 	//! #2671: the window's part on this screen was hidden at the last set_display_mode.
 	bool vis_hidden;
@@ -244,6 +248,8 @@ dp_release(struct comp_d3d11_segments *segs, uint32_t i)
 	st->encoding_latched = -1;
 	st->transparent_latched = -1;
 	st->mode_sent = -1;
+	st->transparency_active_sent = 0;
+	st->transparency_slot_logged = false;
 	st->uncovered = false;
 	st->tolerates_resample = false;
 	st->has_hwnd = false;
@@ -312,6 +318,8 @@ dp_install(struct comp_d3d11_segments *segs, uint32_t i, struct xrt_display_proc
 	st->encoding_latched = -1;
 	st->transparent_latched = -1;
 	st->mode_sent = -1;
+	st->transparency_active_sent = 0;
+	st->transparency_slot_logged = false;
 	st->uncovered = false;
 	if (dp == nullptr) {
 		crop_destroy(&st->crop);
@@ -1609,6 +1617,27 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 					st->transparent_latched = transparency;
 					xrt_display_processor_d3d11_set_transparent_background(
 					    dp, f->transparent_background, f->client_presents);
+					// A re-declared background is followed by the verdict again.
+					st->transparency_active_sent = 0;
+				}
+				// #3118: lazy transparency, the session's verdict (the
+				// content's, not this DP's): on change, and before the
+				// first weave of a DP that has just been installed.
+				{
+					const enum comp_lazy_transparency_verdict v =
+					    f->client_presents ? COMP_LAZY_TRANSPARENCY_UNMANAGED
+					                       : f->transparency_active;
+					bool active = true;
+					if (comp_lazy_transparency_dp_latch(&st->transparency_active_sent, v,
+					                                    &active) &&
+					    !xrt_display_processor_d3d11_set_transparency_active(dp, active) &&
+					    !st->transparency_slot_logged) {
+						st->transparency_slot_logged = true;
+						U_LOG_W(
+						    "segments: screen 0x%016llx's DP has no set_transparency_active "
+						    "slot - its transparency work stays active",
+						    (unsigned long long)g->screen_id);
+					}
 				}
 				if (st->mode_sent != (int)segs->mode_3d) {
 					st->mode_sent = (int)segs->mode_3d;

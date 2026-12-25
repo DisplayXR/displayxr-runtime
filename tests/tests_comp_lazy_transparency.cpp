@@ -461,3 +461,154 @@ TEST_CASE("lazy_present_chain retire: a paced 60 Hz switch retires on the second
 	}
 	CHECK(retired_at == 3);
 }
+
+/*
+ *
+ * #3118: every DP that weaves the window follows the one verdict — the
+ * session DP and each per-screen segment DP (ADR-047). The latch below is what
+ * the D3D11 segment manager keeps per DP.
+ *
+ */
+
+TEST_CASE("lazy_transparency engage_as: starts in the state it is given")
+{
+	struct comp_lazy_transparency s = {};
+	comp_lazy_transparency_engage_as(&s, 3, true);
+	CHECK(s.engaged);
+	CHECK(s.active);
+	CHECK(s.idle_after == 3);
+	// ACTIVE: opaque frames count down to IDLE as usual.
+	CHECK(comp_lazy_transparency_update(&s, false) == COMP_LAZY_TRANSPARENCY_NONE);
+	CHECK(comp_lazy_transparency_update(&s, false) == COMP_LAZY_TRANSPARENCY_NONE);
+	CHECK(comp_lazy_transparency_update(&s, false) == COMP_LAZY_TRANSPARENCY_TO_IDLE);
+
+	struct comp_lazy_transparency t = {};
+	comp_lazy_transparency_engage_as(&t, 0, false);
+	CHECK_FALSE(t.active);
+	CHECK(t.idle_after == COMP_LAZY_TRANSPARENCY_IDLE_FRAMES);
+	CHECK(comp_lazy_transparency_update(&t, true) == COMP_LAZY_TRANSPARENCY_TO_ACTIVE);
+}
+
+TEST_CASE("lazy_transparency dp latch: a new DP is brought to the verdict before its first weave")
+{
+	// IDLE verdict, DP just installed (sent = 0, active by contract): send false.
+	int sent = 0;
+	bool active = true;
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE, &active));
+	CHECK_FALSE(active);
+	CHECK(sent == (int)COMP_LAZY_TRANSPARENCY_VERDICT_IDLE);
+
+	// ACTIVE verdict on a fresh DP: told explicitly too (once).
+	int sent2 = 0;
+	bool active2 = false;
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent2, COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE, &active2));
+	CHECK(active2);
+}
+
+TEST_CASE("lazy_transparency dp latch: sends only on a change")
+{
+	int sent = 0;
+	bool active = true;
+	int sends = 0;
+	const enum comp_lazy_transparency_verdict seq[] = {
+	    COMP_LAZY_TRANSPARENCY_VERDICT_IDLE,   COMP_LAZY_TRANSPARENCY_VERDICT_IDLE,
+	    COMP_LAZY_TRANSPARENCY_VERDICT_IDLE,   COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE,
+	    COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE,
+	};
+	const bool expect_send[] = {true, false, false, true, false, true};
+	const bool expect_active[] = {false, false, false, true, true, false};
+	for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		const bool send = comp_lazy_transparency_dp_latch(&sent, seq[i], &active);
+		CHECK(send == expect_send[i]);
+		if (send) {
+			sends++;
+			CHECK(active == expect_active[i]);
+		}
+	}
+	CHECK(sends == 3);
+}
+
+TEST_CASE("lazy_transparency dp latch: a DP replaced mid-session is told again")
+{
+	int sent = 0;
+	bool active = true;
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE, &active));
+	CHECK_FALSE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE, &active));
+	// The manager installs another DP in the slot (hand-off, re-home, re-create): latch reset.
+	sent = 0;
+	active = true;
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE, &active));
+	CHECK_FALSE(active);
+}
+
+TEST_CASE("lazy_transparency dp latch: unmanaged sends nothing, but never leaves a DP idle")
+{
+	// A caller that runs no lazy transparency (zero-init frame): today's behaviour.
+	int sent = 0;
+	bool active = false;
+	for (int i = 0; i < 5; i++) {
+		CHECK_FALSE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_UNMANAGED, &active));
+	}
+	CHECK(sent == 0);
+	CHECK((int)COMP_LAZY_TRANSPARENCY_UNMANAGED == 0);
+
+	// A DP last told IDLE, then nobody judges the content any more: back to ACTIVE, once.
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_IDLE, &active));
+	CHECK_FALSE(active);
+	REQUIRE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_UNMANAGED, &active));
+	CHECK(active);
+	CHECK_FALSE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_UNMANAGED, &active));
+	// Managed again: an ACTIVE verdict is already what it was told.
+	CHECK_FALSE(comp_lazy_transparency_dp_latch(&sent, COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE, &active));
+}
+
+TEST_CASE("lazy_present_chain carry_opaque: a re-created chain confirms in a few frames")
+{
+	struct comp_lazy_present_chain c = {};
+	comp_lazy_present_chain_engage(&c, 0);
+	comp_lazy_present_chain_carry_opaque(&c, 0);
+	uint32_t n = 0;
+	enum comp_lazy_present_chain_action a = COMP_LAZY_PRESENT_CHAIN_STAY;
+	while (a == COMP_LAZY_PRESENT_CHAIN_STAY && n < 1000) {
+		a = comp_lazy_present_chain_update(&c, true);
+		n++;
+	}
+	CHECK(a == COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE);
+	CHECK(n == COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES);
+}
+
+TEST_CASE("lazy_present_chain carry_opaque: see-through content falls back to the full dwell")
+{
+	struct comp_lazy_present_chain c = {};
+	comp_lazy_present_chain_engage(&c, 0);
+	comp_lazy_present_chain_carry_opaque(&c, 4);
+	CHECK(comp_lazy_present_chain_update(&c, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	// The new probe sees alpha: the count restarts from zero.
+	CHECK(comp_lazy_present_chain_update(&c, false) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	uint32_t n = 0;
+	enum comp_lazy_present_chain_action a = COMP_LAZY_PRESENT_CHAIN_STAY;
+	while (a == COMP_LAZY_PRESENT_CHAIN_STAY && n < 1000) {
+		a = comp_lazy_present_chain_update(&c, true);
+		n++;
+	}
+	CHECK(n == COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES);
+}
+
+TEST_CASE("lazy_present_chain carry_opaque: no-op off the composed chain, clamped to the dwell")
+{
+	struct comp_lazy_present_chain off = {};
+	comp_lazy_present_chain_carry_opaque(&off, 4); // not engaged
+	CHECK(off.opaque_run == 0);
+
+	struct comp_lazy_present_chain c = {};
+	comp_lazy_present_chain_engage(&c, 10);
+	comp_lazy_present_chain_carry_opaque(&c, 50); // longer than the dwell: the dwell
+	CHECK(c.opaque_run == 0);
+
+	struct comp_lazy_present_chain f = {};
+	comp_lazy_present_chain_engage(&f, 0);
+	comp_lazy_present_chain_done(&f, COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE, COMP_LAZY_PRESENT_CHAIN_FAILED);
+	comp_lazy_present_chain_carry_opaque(&f, 4); // latched composed
+	CHECK(f.opaque_run == 0);
+	CHECK(comp_lazy_present_chain_update(&f, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
+}

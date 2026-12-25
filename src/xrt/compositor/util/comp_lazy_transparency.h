@@ -69,6 +69,22 @@ comp_lazy_transparency_engage(struct comp_lazy_transparency *s, uint32_t idle_af
 }
 
 /*!
+ * Start the policy in a known state: IDLE (@p active false, as
+ * @ref comp_lazy_transparency_engage) or ACTIVE. For a policy that is
+ * re-created while the content it judges stays the same — the hub moving the
+ * window's output to another adapter: whether the content is opaque does not
+ * depend on which output shows it, so the new display processor is told the
+ * verdict the old one had, and see-through content is not woven idle while
+ * the new probe catches up. The caller has just told the DP @p active.
+ */
+static inline void
+comp_lazy_transparency_engage_as(struct comp_lazy_transparency *s, uint32_t idle_after, bool active)
+{
+	comp_lazy_transparency_engage(s, idle_after);
+	s->active = active;
+}
+
+/*!
  * Feed one app frame's verdict. Returns the transition the caller must forward
  * to the DP, if any. Call once per APP frame — never on a repaint, which
  * replays a frame rather than producing one.
@@ -96,6 +112,65 @@ comp_lazy_transparency_update(struct comp_lazy_transparency *s, bool transparent
 		return COMP_LAZY_TRANSPARENCY_TO_IDLE;
 	}
 	return COMP_LAZY_TRANSPARENCY_NONE;
+}
+
+
+/*
+ *
+ * The verdict for every display processor that weaves the window: the
+ * session's DP and, on a window woven per screen segment (ADR-047), each
+ * segment DP. Whether the content is opaque is a property of the content, not
+ * of the DP that weaves a part of it, so all of them follow one verdict.
+ *
+ */
+
+//! What a caller hands a segment manager about lazy transparency this frame.
+enum comp_lazy_transparency_verdict
+{
+	//! The caller does not run lazy transparency: segment DPs keep their
+	//! transparency active (the contract's default). Zero, so a zero-
+	//! initialised frame description means "not managed".
+	COMP_LAZY_TRANSPARENCY_UNMANAGED = 0,
+	//! The content is opaque: the DP may idle its transparency work.
+	COMP_LAZY_TRANSPARENCY_VERDICT_IDLE = 1,
+	//! The content carries alpha < 1: the DP runs its transparency work.
+	COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE = 2,
+};
+
+/*!
+ * One display processor's latch: should @p verdict be sent to it now?
+ *
+ * @param[in,out] sent What the DP was last told: 0 = nothing yet (a DP just
+ *                     created or installed — active by the slot's contract),
+ *                     else the @ref comp_lazy_transparency_verdict sent.
+ *                     Reset it to 0 whenever the DP behind it changes.
+ * @param verdict      This frame's verdict (UNMANAGED when the caller runs no
+ *                     lazy transparency, or the client presents).
+ * @param[out] out_active The value to send, when this returns true.
+ * @return true when the caller must call set_transparency_active(out_active)
+ *         before the DP's next weave: on the first managed frame a DP sees
+ *         (it is brought to the verdict before it weaves anything) and on
+ *         every change, never twice for the same verdict. An UNMANAGED frame
+ *         sends nothing, except that a DP last told IDLE is told ACTIVE again,
+ *         so it never stays idle once nobody judges its content.
+ */
+static inline bool
+comp_lazy_transparency_dp_latch(int *sent, enum comp_lazy_transparency_verdict verdict, bool *out_active)
+{
+	if (verdict == COMP_LAZY_TRANSPARENCY_UNMANAGED) {
+		if (*sent == (int)COMP_LAZY_TRANSPARENCY_VERDICT_IDLE) {
+			*sent = (int)COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE;
+			*out_active = true;
+			return true;
+		}
+		return false;
+	}
+	if (*sent == (int)verdict) {
+		return false;
+	}
+	*sent = (int)verdict;
+	*out_active = (verdict == COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE);
+	return true;
 }
 
 
@@ -189,6 +264,38 @@ comp_lazy_present_chain_engage(struct comp_lazy_present_chain *s, uint32_t dwell
 	s->composed_failures = 0;
 	s->opaque_run = 0;
 	s->dwell = dwell != 0 ? dwell : COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES;
+}
+
+/*!
+ * App frames a carried "opaque" state must be confirmed on a re-created
+ * chain before it moves to the opaque chain again (see
+ * @ref comp_lazy_present_chain_carry_opaque): long enough for the new alpha
+ * probe to have returned verdicts (it probes every 4th frame while idle and a
+ * verdict is about one frame old), far shorter than the full dwell.
+ */
+#define COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES 12u
+
+/*!
+ * The chain was re-created on another output (the hub moved to the adapter of
+ * the window's new screen) while the session presented on the opaque chain
+ * with opaque content: the content did not change with the output, so the new
+ * chain, created composed, goes opaque after @p confirm consecutive opaque app
+ * frames (0 = @ref COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES) instead of the full
+ * dwell. The confirmation is the ordinary rule: one frame with alpha resets
+ * the count to a full dwell. Call right after
+ * @ref comp_lazy_present_chain_engage; a no-op unless engaged and composed.
+ */
+static inline void
+comp_lazy_present_chain_carry_opaque(struct comp_lazy_present_chain *s, uint32_t confirm)
+{
+	if (!s->engaged || !s->composed || s->failed) {
+		return;
+	}
+	uint32_t c = confirm != 0 ? confirm : COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES;
+	if (c > s->dwell) {
+		c = s->dwell;
+	}
+	s->opaque_run = s->dwell - c;
 }
 
 /*!
