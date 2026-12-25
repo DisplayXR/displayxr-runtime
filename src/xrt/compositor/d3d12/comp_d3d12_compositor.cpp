@@ -26,6 +26,7 @@
 // cross-adapter transport, both shared with the D3D11 legs.
 #include "comp_xbridge.h"
 #include "comp_split_gate.h"
+#include "comp_hub_follow.h"
 #include "comp_d3d12_deposit.h"
 #include "comp_d3d12_app_release_fence.h" // #2362
 #ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
@@ -2573,6 +2574,14 @@ d3d12_test_hub_stage_a_fail(void)
 	return on == 1;
 }
 
+//! #3118: resolve the hub's adapter from the window's screen (not for a
+//! runtime-owned window or a texture session, which stay on the head panel).
+static bool
+d3d12_follow_window_screen(const struct comp_d3d12_compositor *c)
+{
+	return c->hwnd != nullptr && !c->owns_window && !c->has_shared_texture && comp_hub_follow_enabled();
+}
+
 /*!
  * Tear down a reroute whose Stage A failed after the hub was created. A
  * same-adapter session keeps the stock path, so the hub's RETIRED WARN and its
@@ -2793,6 +2802,11 @@ d3d12_reroute_stage_a(struct comp_d3d12_compositor *c,
 	si.display_screen_top = display_screen_top;
 	si.preferred_width = c->settings.preferred.width;
 	si.preferred_height = c->settings.preferred.height;
+	// #3118 step 2: created on the adapter of the window's screen, the same one
+	// d3d12_split_stage_a decided the route from. This tier does not re-home
+	// yet (the hub's re-home flag is not acted on): a window dragged to a
+	// screen on another adapter keeps the hub where it was created.
+	si.follow_window_screen = d3d12_follow_window_screen(c);
 
 	const char *short_reason = NULL;
 	if (comp_hub_d3d11_stage_a(&si, &c->reroute.split, &short_reason) != XRT_SUCCESS || c->reroute.split == NULL) {
@@ -3260,9 +3274,16 @@ d3d12_split_stage_a(struct comp_d3d12_compositor *c,
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(display_screen_left, display_screen_top,
-		                                                 xdev->hmd->screens[0].w_pixels,
-		                                                 xdev->hmd->screens[0].h_pixels, U_LOGGING_INFO);
+		/*
+		 * #3118: the adapter of the screen holding most of the WINDOW (an
+		 * exact tie goes to the head panel), so the hybrid / same-adapter
+		 * decision below is the one the hub's Stage A makes; the head
+		 * panel's (exactly the pre-#3118 call) for a runtime-owned window,
+		 * a window on the head panel, or DXR_HUB_FOLLOW_WINDOW_SCREEN=0.
+		 */
+		scanout = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+		    c->hwnd, display_screen_left, display_screen_top, xdev->hmd->screens[0].w_pixels,
+		    xdev->hmd->screens[0].h_pixels, d3d12_follow_window_screen(c), U_LOGGING_INFO, nullptr);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid.low = app_luid.LowPart;
 		gin.render_luid.high = app_luid.HighPart;
