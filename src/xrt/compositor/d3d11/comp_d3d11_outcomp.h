@@ -209,6 +209,19 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
                              uint32_t dst_h);
 
 /*!
+ * Lazy transparency probe, up front: create the probe's shaders and queries
+ * now rather than on the first record. A failure is latched (one error line)
+ * and every later record is a no-op, so a caller that would act on the
+ * probe's verdicts checks this first: with no probe there is no verdict.
+ *
+ * @return true when the probe can record.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_alpha_probe_init(struct comp_d3d11_outcomp *outcomp);
+
+/*!
  * Lazy transparency probe, record half: count, on the unit's device, the
  * 4x4-texel blocks of the @p content_w × @p content_h top-left region of
  * @p srv that hold any alpha < 1. One quarter-resolution draw into a private
