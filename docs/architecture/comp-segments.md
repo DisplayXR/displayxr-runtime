@@ -348,7 +348,8 @@ adapter"*). The hub's primary DP is still the head panel's (screen 0) DP; with
 the window wholly on another screen it is the windowless primary and that
 screen's segment DP holds the window, as Amendment 2 already arranged.
 
-A re-home (Vulkan and D3D11 tiers, after a 500 ms dwell off a move/size loop)
+A re-home (any hub tier: Vulkan, D3D11, the D3D12 reroute, GL under
+`DXR_HUB=1`; after a 500 ms dwell off a move/size loop)
 tears the manager down with no hand-back (segment DPs first, then the primary
 DP, then the chain), keeps the screen list, and builds a fresh manager on the
 new device at the next weave. So the segment DPs are recreated, the primary
@@ -356,6 +357,22 @@ starts out holding the window again, and the Amendment 2 hand-off to the
 window's screen runs once more (another 0.5 s): during that window the panel's
 lens follows the new manager's start-up coverage, and the window's own screen
 weaves from its segment DP once the hand-off lands.
+
+While the window is wholly off the head panel (the #2247 coverage gate), the
+hub withholds its zone publish to the primary DP, the windowless head-panel DP
+after the hand-off, so the vendor's first-publish edge cannot turn the head
+panel's lens back to 3D. When the window returns, the wish is re-published from
+scratch (the same owed flag a hidden window's return uses, #2671). The coverage
+WARN says so: `segments: the window left the primary screen — its lens wish
+2D, its zone wish withheld (#3118) …` and `segments: the window is back on the
+primary screen — …` followed by `#2671/#3118 hub: the window is seen again or
+back on the primary screen - the zone wish is re-published from scratch`.
+
+The frame period follows the window's screen too (ADR-047 Amendment 9, rules
+1, 3, 4): the hub's target, and through it every DP's frame timing, take the
+home screen's rate when the hub's device scans that screen out, the head
+panel's create-time rate otherwise. Segment DPs are handed the hub's period,
+not each their own screen's.
 
 ## Windows / Vulkan (M6)
 

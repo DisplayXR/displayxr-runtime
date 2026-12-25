@@ -564,7 +564,7 @@ cube vanished"; no window-relative Kooima line for the whole unplug). Decision:
 
 ## Amendment 9 (2026-10-20): a screen's frame period and scanout adapter are its own
 
-**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C's adapter half implemented through the in-process D3D11 hub (#3118, see "Phase C, adapter half, as built" below), not yet hardware-validated.**
+**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C implemented through the in-process D3D11 hub (#3118): the adapter half for all four hub tiers, the period half for the hub's own readers and the tiers' predicted display period (see "Phase C, as built" below). Not yet hardware-validated.**
 
 Decision 2 gave every segment its own DP, eyes and frustum, but two values are still decided once,
 from the OS primary screen, and handed to every window and every segment: the **frame period** and
@@ -685,7 +685,7 @@ primary's period until B. The render loop and the egress ring are untouched — 
   frame predictor), high for the adapter (each compositor's split owns its own bridge and repaint
   path).
 
-### Phase C, adapter half, as built (#3118, through the hub)
+### Phase C, as built (#3118, through the hub)
 
 The in-process tiers that weave through the D3D11 hub (`comp_hub_d3d11`, ADR-059) get rule 2
 for the WHOLE window, not per segment: the hub has one device, and it lives on the adapter that
@@ -703,7 +703,7 @@ not built.
   All four hub tiers (Vulkan, D3D11, the D3D12 reroute, GL) take the create-time rule; the D3D12
   tier's own split gate resolves the same adapter so its route (hybrid vs same-adapter) agrees
   with the hub's. The `hub placement:` line names `home=window_screen` or `home=head_panel`.
-- **On a move (Vulkan and D3D11 tiers).** Every app-frame weave observes the window at ~10 Hz;
+- **On a move (all four hub tiers).** Every app-frame weave observes the window at ~10 Hz;
   when its home screen has been on another adapter for 500 ms, not during a move/size loop
   (`comp_hub_follow.c`, unit-tested in `tests_comp_hub_follow`), the hub raises a re-home flag.
   The tier, at its next frame boundary and under its frame lock, re-homes the hub IN PLACE
@@ -714,6 +714,23 @@ not built.
   hub_dev=<old> -> <new> home=... reason=window_screen_adapter` WARN, then the normal placement
   line. A failed move falls back to the previous adapter and latches the target (one WARN, never
   retried); failing that too, the tier retires the hub to its own legs.
+  - *D3D12 reroute.* At the top of `layer_commit` under the tier's mutex: the deferred frame exit
+    is drained and the app queue goes idle (every Wait it holds on the hub's consumer fence has
+    run), the hub moves, the deposit ring forgets the old consumer fence, and the create's wiring
+    (`d3d12_reroute_wire_hub`) runs again. The ring, its planes and the app's release fence are the
+    tier's and stay. The route reason is re-decided: a move onto the render adapter prints the
+    one-GPU line (no `reason=`), a move onto another adapter the hybrid token
+    (`hybrid_reroute_default_on` / `_opt_in`). A cross-adapter target the hybrid policy refuses
+    (`DXR_SPLIT_D3D12_HYBRID_REROUTE=0`, `DXR_HUB=0`, the divisor control, `DXR_SPLIT_D3D12_ROUTE=own`)
+    is not moved to (one WARN). This route chooses its own legs at create only, so a move that
+    fails on both adapters reports the session lost (`xrWaitFrame` returns
+    `XR_ERROR_SESSION_LOST`), as a hub that lost its device already does. Client-presents (#2370)
+    never moves.
+  - *GL (`DXR_HUB=1`).* In `layer_commit` with the GL context current, after the retire check and
+    before the atlas pass: the GPU-side wait for the old hub's last read is queued on the deposit's
+    context, the hub moves under `dp_swap_mutex`, and the create's wiring (`gl_hub_wire`) runs
+    again. The deposit (on the GL context's adapter, imported into this context) is not rebuilt.
+    A move that fails on both adapters retires to the GL legs.
 - **Lazy transparency on segments.** A window on a screen other than the head panel is woven by
   that screen's segment DP (the frame is split even when the window is wholly there), and on such
   a frame the hub used to skip the alpha probe, count the content as carrying alpha, and never
@@ -725,11 +742,34 @@ not built.
   first weave), alongside encoding, transparent background, mode, phase and timing. A re-home keeps
   the verdict and, when the session was on the opaque chain, confirms it in 12 frames on the new
   chain instead of the 2 s dwell (`docs/architecture/transparency-modes.md`).
-- **Not done.** The D3D12 reroute and GL do not re-home (a window moved after create keeps the hub
-  where it was created, which is the pre-#3118 behaviour for every session). The service (B) is
-  untouched. The frame period is not re-read on a move (this amendment's period half): the
-  governor's period is refined from the new chain's present statistics, but the DP's
-  `set_frame_timing` period and the tier's `display_refresh_rate` stay the create-time screen's.
+- **The period half (rules 1, 3, 4, 5).** The same ~10 Hz observation reads the home monitor's
+  current rate (`comp_display_refresh_hz_monitor_win`; again when the monitor changes, after a
+  re-home, and every 2 s for a rate-only mode change) and feeds the pure rule
+  `comp_segments_period_follow_update` (`util/comp_segments.c`, unit-tested in
+  `tests_comp_segments`): on the head panel, the head panel's rate read at create (rule 3); on
+  another screen, its own rate when the hub's device is on that screen's adapter, else the head
+  panel's (rule 4, `comp_segments_gated_refresh_hz`); an unknown rate or adapter falls back to the
+  head panel's. On a change the hub replaces its target's period (the DPs' frame timing, the
+  forward horizon, the late-weave governor and the hub's repaint pacer read it), forgets the old
+  screen's weave-latency grid, logs `frame period: <old> Hz -> <new> Hz (screen <device>…)`, and
+  publishes the period (`comp_hub_d3d11_get_frame_period_ns`), which each tier's predict / wait
+  frame takes into `display_refresh_rate` (the predicted display period handed to the app and the
+  tier's repaint pacer; GL, which keeps no such field, at its three readers). Under
+  `DXR_HUB_FOLLOW_WINDOW_SCREEN=0` the period does not follow either.
+- **The head panel's lens while the window is elsewhere.** After the Amendment 2 hand-off the
+  hub's primary DP is the head panel's windowless DP. The #2247 coverage gate already asked it for
+  2D, but the next zone publish reached it as a first publish, and the vendor's first-publish edge
+  asked for 3D again. The zone publish to the primary is now withheld (not cleared: a clear would
+  hand the lens back to the rendering mode, which is 3D) while the window is wholly off the head
+  panel, as it already was for a hidden window (#2671), and the wish is re-published from scratch
+  when the window returns. The same gate is in the D3D11, D3D12, GL and Vulkan tiers' own legs.
+  The segment manager's per-screen publish never fed the primary and has no such hole. The D3D11
+  service has no #2247 primary gate and is unchanged.
+- **Not done.** The service (B) is untouched. The tiers' own legs (no hub) keep the period read at
+  create. A per-screen period for segment DPs on the hub (each segment DP's own screen's rate) is
+  not built: they are handed the hub's period. The owner screen's DP after a hand-off gets no zone
+  wish (the segment manager skips the screen holding the window, and the hub publishes to its
+  primary only).
 
 ### Out of scope
 

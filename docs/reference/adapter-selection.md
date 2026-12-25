@@ -229,7 +229,8 @@ render, so it engages like a one-GPU PC (`ingress=direct`, no `reason=`), and
 the line names it `home=window_screen`. A window on the head panel is exactly
 as before (`home=head_panel`).
 
-On the Vulkan and D3D11 tiers the hub also **follows the window**: once the
+On every hub tier (Vulkan, D3D11, the D3D12 reroute, GL under `DXR_HUB=1`)
+the hub also **follows the window**: once the
 window's home screen has been on another adapter for 500 ms (not during a
 drag), the hub moves there at the next frame boundary and logs
 
@@ -241,7 +242,24 @@ hub placement: hub=1 render=... hub_dev=<new luid> ingress=... home=<...> — ..
 The move costs a device, weaver and swapchain build (a short gap on screen; the
 lens may drop to 2D and come back). A move that fails falls back to the
 previous adapter with one WARN and is not retried toward that adapter for the
-session. The D3D12 reroute and GL take only the create-time rule.
+session. If the previous adapter fails too, the D3D11, Vulkan and GL tiers
+retire to their own legs; the D3D12 reroute, whose own legs are chosen at
+create only, reports the session lost instead.
+
+On the D3D12 reroute the placement line after a move carries the route as it
+now is: onto the render adapter it is the one-GPU line (no `reason=`), onto
+another adapter `reason=hybrid_reroute_default_on` (or `_opt_in` when
+`DXR_SPLIT_D3D12_HYBRID_REROUTE` is set). A cross-adapter target that the
+hybrid policy refuses (`DXR_SPLIT_D3D12_HYBRID_REROUTE=0`, `DXR_HUB=0`, the
+divisor control, `DXR_SPLIT_D3D12_ROUTE=own`) is not moved to, with one WARN
+`hub placement: the window's screen is scanned out by another adapter, but the
+d3d12 reroute stays where it is (reason=<token>…)`.
+
+The frame period follows the window's screen with the hub (ADR-047 Amendment 9
+rules 1, 3, 4): `frame period: 60 Hz -> 165 Hz (screen \\.\DISPLAY2; #3118)` when
+the window settles on a 165 Hz screen that the hub's adapter scans out, and
+back to the head panel's create-time rate on return. A screen on another
+adapter keeps the head panel's rate until the hub moves there.
 
 `DXR_HUB_FOLLOW_WINDOW_SCREEN=0` (settings chain; `off` / `f...` / `n...` too)
 is the kill switch: the head panel's screen decides the hub's adapter for the
