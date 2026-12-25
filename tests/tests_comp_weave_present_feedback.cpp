@@ -1760,3 +1760,106 @@ TEST_CASE("weave present feedback: the published period follows the source")
 	CHECK(comp_weave_pf_published_period(&pf, COMP_WEAVE_PF_SOURCE_GRID) == P60);
 	CHECK(comp_weave_pf_published_period(nullptr, COMP_WEAVE_PF_SOURCE_GRID) == 0);
 }
+
+/*
+ * XR_DXR_weave v25: what the reported times are.
+ */
+
+TEST_CASE("weave present kind: absent is VSYNC_LATCHED, and VSYNC_LATCHED keeps the configured predictor")
+{
+	CHECK(comp_weave_pf_kind_or_default(COMP_WEAVE_PF_KIND_NONE) == COMP_WEAVE_PF_KIND_VSYNC_LATCHED);
+	CHECK(comp_weave_pf_kind_or_default(COMP_WEAVE_PF_KIND_SWAP_RETURNED) == COMP_WEAVE_PF_KIND_SWAP_RETURNED);
+	CHECK_FALSE(comp_weave_pf_kind_valid(0));
+	CHECK(comp_weave_pf_kind_valid(1));
+	CHECK(comp_weave_pf_kind_valid(3));
+	CHECK_FALSE(comp_weave_pf_kind_valid(4));
+	const uint32_t absent = comp_weave_pf_kind_or_default(0);
+	for (comp_weave_pf_predictor p : {COMP_WEAVE_PF_MEDIAN_ONLY, COMP_WEAVE_PF_GRID, COMP_WEAVE_PF_QUEUE}) {
+		CHECK(comp_weave_pf_predictor_for_kind(absent, p) == p);
+		CHECK(comp_weave_pf_predictor_for_kind(COMP_WEAVE_PF_KIND_SWAP_RETURNED, p) ==
+		      COMP_WEAVE_PF_MEDIAN_ONLY);
+		CHECK(comp_weave_pf_predictor_for_kind(COMP_WEAVE_PF_KIND_DRAW_ISSUED, p) == COMP_WEAVE_PF_MEDIAN_ONLY);
+	}
+
+	// What the routes published before v25, for an absent kind: the grid, named as such.
+	Queue q;
+	q.steady(40, P60);
+	const uint64_t s = q.start + P60;
+	const comp_weave_pf_statement st = comp_weave_pf_state_all(&q.pf, s, s, false, 200 * MS);
+	REQUIRE(st.grid_used);
+	uint64_t h = 0;
+	CHECK(comp_weave_pf_pick(&st, comp_weave_pf_predictor_for_kind(absent, COMP_WEAVE_PF_GRID), s, &h) ==
+	      COMP_WEAVE_PF_SOURCE_GRID);
+	CHECK(h == st.scanout_ns[COMP_WEAVE_PF_GRID] - s);
+	CHECK(comp_weave_pf_published_period_for_kind(&q.pf, COMP_WEAVE_PF_SOURCE_GRID, absent) == P60);
+}
+
+TEST_CASE("weave present kind: a kind that is not vsync-latched publishes the median even when a grid locks")
+{
+	// Present-returned times of immediate flips: one weave per 60 Hz period,
+	// each "presented" 20..28 ms later, nowhere near a vsync grid.
+	g_rng = 2463534242ULL;
+	comp_weave_pf pf = {};
+	uint64_t start = T0;
+	uint64_t fence = 0;
+	for (int i = 0; i < 200; i++) {
+		start += P60;
+		comp_weave_pf_record_weave(&pf, ++fence, start, 0, nullptr, false);
+		const uint64_t r = 20 * MS + (uint64_t)(urand() * 8e6);
+		REQUIRE(comp_weave_pf_report(&pf, fence, (int64_t)(start + r), start) == COMP_WEAVE_PF_ACCEPTED);
+	}
+	const uint64_t s = start + P60;
+	const comp_weave_pf_statement st = comp_weave_pf_state_all(&pf, s, s, false, 200 * MS);
+	REQUIRE(pf.grid.period_ns != 0); // the grid half did lock a period on these times...
+	REQUIRE(st.grid_used);
+	const uint64_t median = comp_weave_pf_predict(&pf, s);
+	REQUIRE(median != 0);
+	for (uint32_t kind : {(uint32_t)COMP_WEAVE_PF_KIND_SWAP_RETURNED, (uint32_t)COMP_WEAVE_PF_KIND_DRAW_ISSUED}) {
+		for (comp_weave_pf_predictor env : {COMP_WEAVE_PF_GRID, COMP_WEAVE_PF_QUEUE}) {
+			uint64_t h = 0;
+			// ...and it is never what is published for them.
+			CHECK(comp_weave_pf_pick(&st, comp_weave_pf_predictor_for_kind(kind, env), s, &h) ==
+			      COMP_WEAVE_PF_SOURCE_MEDIAN);
+			CHECK(h == median);
+		}
+		CHECK(comp_weave_pf_published_period_for_kind(&pf, COMP_WEAVE_PF_SOURCE_MEDIAN, kind) == 0);
+	}
+	// The other predictors are still stated, so they are still scored.
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_GRID] != 0);
+	CHECK(st.scanout_ns[COMP_WEAVE_PF_QUEUE] != 0);
+}
+
+TEST_CASE("weave present kind: a kind change restarts the estimate, pending weaves still resolve")
+{
+	Queue q;
+	q.steady(40, P60);
+	REQUIRE(comp_weave_pf_predict(&q.pf, q.start) != 0);
+	REQUIRE(q.pf.grid.period_ns == P60);
+	const uint64_t reported = q.fence;
+	const uint64_t a = q.weave(P60); // woven, not reported yet
+	const uint64_t a_start = q.start;
+	const uint64_t b = q.weave(P60);
+	const uint64_t b_start = q.start;
+	const uint64_t accepted = q.pf.accepted_total;
+
+	comp_weave_pf_restart(&q.pf);
+	// Everything learned is gone: unknown again, no grid, no queue anchor.
+	CHECK(comp_weave_pf_predict(&q.pf, q.start) == 0);
+	CHECK(q.pf.grid.period_ns == 0);
+	CHECK(q.pf.deadline_ns == 0);
+	CHECK(q.pf.queue.fence_value == 0);
+	CHECK(q.pf.last_fence_value == b);
+	CHECK(q.pf.accepted_total == accepted); // lifetime
+	// What the old estimate stated is not scored against the new one.
+	CHECK(q.pf.ring[a % COMP_WEAVE_PF_RING].stated_ns == 0);
+
+	// A frame reported before the restart stays reported; the pending ones resolve.
+	CHECK(comp_weave_pf_report(&q.pf, reported, (int64_t)(q.start + 20 * MS), q.start) ==
+	      COMP_WEAVE_PF_REJECTED_UNKNOWN);
+	CHECK(comp_weave_pf_report(&q.pf, a, (int64_t)(a_start + 25 * MS), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(comp_weave_pf_report(&q.pf, b, (int64_t)(b_start + 25 * MS), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(comp_weave_pf_predict(&q.pf, q.start) == 0); // two of the minimum three
+	const uint64_t c = q.weave(P60);
+	CHECK(comp_weave_pf_report(&q.pf, c, (int64_t)(q.start + 25 * MS), q.start) == COMP_WEAVE_PF_ACCEPTED);
+	CHECK(comp_weave_pf_predict(&q.pf, q.start) == 25 * MS);
+}

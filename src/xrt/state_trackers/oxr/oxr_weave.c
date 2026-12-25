@@ -843,6 +843,23 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		                 "0..XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR (%u)",
 		                 pfb->entryCount, (uint32_t)XR_WEAVE_PRESENT_FEEDBACK_MAX_ENTRIES_DXR);
 	}
+	// Spec v25: what the feedback's times are. Validated on every platform;
+	// absent = VSYNC_LATCHED (sent as 0, the pre-v25 wire value).
+	uint32_t pf_kind = XRT_WEAVE_PRESENT_KIND_UNSET;
+	const XrWeaveSubmitPresentFeedbackKindDXR *pfk = OXR_GET_INPUT_FROM_CHAIN(
+	    submitInfo, XR_TYPE_WEAVE_SUBMIT_PRESENT_FEEDBACK_KIND_DXR, XrWeaveSubmitPresentFeedbackKindDXR);
+	if (pfk != NULL) {
+		if (pfk->kind != XR_WEAVE_PRESENT_TIME_KIND_VSYNC_LATCHED_DXR &&
+		    pfk->kind != XR_WEAVE_PRESENT_TIME_KIND_SWAP_RETURNED_DXR &&
+		    pfk->kind != XR_WEAVE_PRESENT_TIME_KIND_DRAW_ISSUED_DXR) {
+			return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE,
+			                 "xrWeaveSubmitDXR: XrWeaveSubmitPresentFeedbackKindDXR::kind (%d) must be "
+			                 "VSYNC_LATCHED, SWAP_RETURNED or DRAW_ISSUED",
+			                 (int)pfk->kind);
+		}
+		pf_kind = (uint32_t)pfk->kind; // XrWeavePresentTimeKindDXR == enum xrt_weave_present_kind
+	}
+	(void)pf_kind; // sent only where present feedback is (below)
 
 	// Spec v24: a fenced input (no keyed mutex). Windows only; elsewhere the
 	// struct is ignored, as by a pre-v24 runtime.
@@ -1305,6 +1322,7 @@ oxr_xrWeaveSubmitDXR(XrSession session, const XrWeaveSubmitInfoDXR *submitInfo, 
 		struct xrt_weave_present_feedback xfb;
 		memset(&xfb, 0, sizeof(xfb));
 		xfb.entry_count = pfb->entryCount;
+		xfb.kind = pf_kind;
 		for (uint32_t i = 0; i < pfb->entryCount; i++) {
 			xfb.entries[i].fence_value = pfb->entries[i].fenceValue;
 			xfb.entries[i].actual_present_time_ns = pfb->entries[i].actualPresentTimeNs;

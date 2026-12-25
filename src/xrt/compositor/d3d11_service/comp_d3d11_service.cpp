@@ -63,7 +63,8 @@
  * One output route's present-feedback predictor (XR_DXR_weave v21/v22) and the
  * bookkeeping around it. Every predictor (median, grid, queue) is stated and
  * scored on every weave; which one is PUBLISHED to the DP is chosen per weave
- * by svc_pf_begin_weave (grid by default on Windows).
+ * by svc_pf_begin_weave (grid by default on Windows, the median for reports
+ * that are not vsync-latched, v25).
  */
 struct svc_weave_pf_route
 {
@@ -84,6 +85,11 @@ struct svc_weave_pf_route
 	//! v23: the same, once svc_weave_pf_record gave it a fence value
 	struct xrt_weave_display_time published;
 	uint64_t published_fence; //!< the fence value @ref published belongs to, 0 = none
+	//! v25: enum comp_weave_pf_kind of the reports, 0 = none yet (an absent kind
+	//! struct is VSYNC_LATCHED)
+	uint32_t kind;
+	bool kind_logged;     //!< "reports are not vsync-latched" logged
+	uint64_t kind_resets; //!< the kind changed and the estimate started over
 };
 // Multi-screen M6/M3 on the service path: the in-process segment manager and
 // the shared routing / publish helpers.
@@ -15635,6 +15641,7 @@ svc_weave_pf_mode(void)
 static void
 svc_weave_pf_log_summary(struct svc_weave_pf_route *r, const char *route, uint64_t now_ns, int mode)
 {
+	// mode: the predictor published for this route's reports (median for a kind not on the grid).
 	const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(&r->pf, now_ns);
 	const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&r->pf);
 	const struct comp_weave_pf_scores sc = comp_weave_pf_take_scores(&r->pf);
@@ -15646,15 +15653,16 @@ svc_weave_pf_log_summary(struct svc_weave_pf_route *r, const char *route, uint64
 	        route, st.accepted, st.median_ns / 1e6, st.min_ns / 1e6, st.max_ns / 1e6, st.rejected);
 	const uint64_t stated = g.exact + g.late + g.early;
 	const double sp = stated != 0 ? 100.0 / (double)stated : 0.0;
-	U_LOG_I("#206: [%s] published (%s) stated minus actual scan-out of %" PRIu64 " weaves (unstated %" PRIu64
+	U_LOG_I("#206: [%s] published (%s, %s reports, kind restarts %" PRIu64
+	        ") stated minus actual scan-out of %" PRIu64 " weaves (unstated %" PRIu64
 	        "): exact %.0f%% late %.0f%% early %.0f%%, median %+.2f ms, |err| p50 %.2f p95 %.2f max %.2f ms; "
 	        "period %.3f ms, deadline %.2f ms; published grid %" PRIu64 " / median %" PRIu64 " / queue %" PRIu64
 	        " / none %" PRIu64,
-	        route, mode == 2 ? "queue" : (mode == 1 ? "grid" : "median"), stated, g.unstated, g.exact * sp,
-	        g.late * sp, g.early * sp, g.err_median_ms, g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms,
-	        g.period_ns / 1e6, g.deadline_ns / 1e6, g.published[COMP_WEAVE_PF_SOURCE_GRID],
-	        g.published[COMP_WEAVE_PF_SOURCE_MEDIAN], g.published[COMP_WEAVE_PF_SOURCE_QUEUE],
-	        g.published[COMP_WEAVE_PF_SOURCE_NONE]);
+	        route, mode == 2 ? "queue" : (mode == 1 ? "grid" : "median"), comp_weave_pf_kind_str(r->kind),
+	        r->kind_resets, stated, g.unstated, g.exact * sp, g.late * sp, g.early * sp, g.err_median_ms,
+	        g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms, g.period_ns / 1e6, g.deadline_ns / 1e6,
+	        g.published[COMP_WEAVE_PF_SOURCE_GRID], g.published[COMP_WEAVE_PF_SOURCE_MEDIAN],
+	        g.published[COMP_WEAVE_PF_SOURCE_QUEUE], g.published[COMP_WEAVE_PF_SOURCE_NONE]);
 	const struct comp_weave_pf_score *m = &sc.by[COMP_WEAVE_PF_MEDIAN_ONLY];
 	const struct comp_weave_pf_score *gr = &sc.by[COMP_WEAVE_PF_GRID];
 	const struct comp_weave_pf_score *q = &sc.by[COMP_WEAVE_PF_QUEUE];
@@ -15669,8 +15677,10 @@ svc_weave_pf_log_summary(struct svc_weave_pf_route *r, const char *route, uint64
 
 /*!
  * Forward horizon of the weave about to run on @p r's route. Every predictor
- * is stated (for the scores); the published one is svc_weave_pf_mode()'s, with
- * the fallbacks of comp_weave_pf_state_all. 0 = unknown (the DP keeps its own
+ * is stated (for the scores); the published one is svc_weave_pf_mode()'s for
+ * vsync-latched reports and the median for any other kind (XR_DXR_weave v25,
+ * comp_weave_pf_predictor_for_kind), with the fallbacks of
+ * comp_weave_pf_state_all. 0 = unknown (the DP keeps its own
  * default). Stores the weave start, the stated scan-out and the statement for
  * the fence value this weave will signal (svc_weave_pf_record).
  *
@@ -15696,26 +15706,18 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
 	U_ZERO(&r->all);
 	uint64_t pf_horizon_ns = 0;
 	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
+	const uint32_t kind = comp_weave_pf_kind_or_default(r->kind);
 	if (r->seen) {
-		const int mode = svc_weave_pf_mode();
+		const int env = svc_weave_pf_mode();
+		const enum comp_weave_pf_predictor env_mode =
+		    env == 2 ? COMP_WEAVE_PF_QUEUE : (env == 1 ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
+		// v25: a time that is not a vsync is never placed on the grid.
+		const enum comp_weave_pf_predictor pred = comp_weave_pf_predictor_for_kind(kind, env_mode);
+		const int mode = (int)pred;
 		r->all =
 		    comp_weave_pf_state_all(&r->pf, pf_start_ns, pf_start_ns, r->joins, SVC_WEAVE_PF_HORIZON_MAX_NS);
 		// state_all fills each slot with its own predictor, else the earlier ones'.
-		const uint32_t slot =
-		    mode == 2 ? COMP_WEAVE_PF_QUEUE : (mode == 1 ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
-		const uint64_t stated = r->all.scanout_ns[slot];
-		if (stated > pf_start_ns) {
-			pf_horizon_ns = stated - pf_start_ns;
-			if (mode == 2 && r->all.queue_used) {
-				source = COMP_WEAVE_PF_SOURCE_QUEUE;
-			} else if (mode >= 1 && r->all.grid_used) {
-				// The grid's own time, even when it equals the median's (a steady
-				// panel): comparing the two values counted those weaves as median.
-				source = COMP_WEAVE_PF_SOURCE_GRID;
-			} else {
-				source = COMP_WEAVE_PF_SOURCE_MEDIAN;
-			}
-		}
+		source = comp_weave_pf_pick(&r->all, pred, pf_start_ns, &pf_horizon_ns);
 		if (pf_horizon_ns == 0) {
 			// Nothing in bounds: WARN on the good->bad edge only.
 			if (!r->bad && comp_weave_pf_predict(&r->pf, pf_start_ns) > SVC_WEAVE_PF_HORIZON_MAX_NS) {
@@ -15758,7 +15760,8 @@ svc_pf_begin_weave(struct d3d11_service_compositor *c,
 	}
 	U_ZERO(&r->pending);
 	if (r->seen && source != COMP_WEAVE_PF_SOURCE_NONE && pf_horizon_ns != 0) {
-		uint64_t period_ns = comp_weave_pf_published_period(&r->pf, source);
+		// v25: reports that are not vsync-latched give no period; the panel's own then.
+		uint64_t period_ns = comp_weave_pf_published_period_for_kind(&r->pf, source, kind);
 		if (period_ns == 0 && c != nullptr && c->sys != nullptr && c->sys->refresh_rate > 0.0f) {
 			period_ns = (uint64_t)((double)U_TIME_1S_IN_NS / (double)c->sys->refresh_rate);
 		}
@@ -32868,6 +32871,27 @@ comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struc
 	// The route that recorded last owns the fences being reported.
 	struct svc_weave_pf_route *r = c->render.weave_pf_reports != nullptr ? c->render.weave_pf_reports
 	                                                                     : &c->render.weave_pf_weave;
+	// v25: what these times are. 0 (no kind struct, a pre-v25 sender) = VSYNC_LATCHED.
+	const uint32_t kind = comp_weave_pf_kind_or_default(feedback->kind);
+	if (!comp_weave_pf_kind_valid(kind)) {
+		return; // the IPC handler refuses it already; never trust the wire twice removed
+	}
+	if (r->kind != 0 && r->kind != kind) {
+		// The intervals learned so far describe another quantity: start over.
+		// The weaves not reported yet are kept, so these reports still resolve.
+		comp_weave_pf_restart(&r->pf);
+		r->kind_resets++;
+	}
+	if (!comp_weave_pf_kind_on_grid(kind) && !r->kind_logged) {
+		r->kind_logged = true;
+		U_LOG_W(
+		    "#206: weave present feedback (v25) -- the caller's present times are %s, not vsync-latched: "
+		    "this route publishes only the MEDIAN weave->present interval (the grid and the queue are "
+		    "still scored, never published) and reports the panel's own refresh period%s",
+		    comp_weave_pf_kind_str(kind),
+		    r->kind != 0 && r->kind != kind ? " (kind changed: the estimate starts over)" : "");
+	}
+	r->kind = kind;
 	r->seen = true;
 	for (uint32_t i = 0; i < count; i++) {
 		const enum comp_weave_pf_verdict v =

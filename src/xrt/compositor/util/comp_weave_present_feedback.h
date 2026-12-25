@@ -102,6 +102,20 @@
  * same reports, whichever is published (@ref comp_weave_pf_state_all,
  * @ref comp_weave_pf_take_scores).
  *
+ * ## What the reported times are
+ *
+ * The grid and the queue assume a reported time IS a vsync. A caller whose
+ * platform reports no latched vblank (a present-owner presenting a Vulkan
+ * MAILBOX swapchain: immediate flips) can only report when its present
+ * returned or its GPU finished it, and says so with a kind
+ * (@ref comp_weave_pf_kind, XR_DXR_weave v25). Such times are spread over
+ * the period rather than on the grid: fed to the grid they locked a false
+ * period (22.5 ms on a 60 Hz panel) and the grid's target was wrong on 23-43 %
+ * of weaves while the median was exact. So only a VSYNC_LATCHED kind may
+ * publish the grid or the queue (@ref comp_weave_pf_predictor_for_kind); every other
+ * kind publishes the median and reports no period. Both are still computed and
+ * scored. A change of kind restarts the estimate (@ref comp_weave_pf_restart).
+ *
  * Pure logic, no clock and no platform calls — the caller passes "now". Unit
  * tests: tests/tests_comp_weave_present_feedback.cpp.
  */
@@ -1265,6 +1279,147 @@ comp_weave_pf_state_all(const struct comp_weave_pf *pf,
 		st.scanout_ns[i] = fallback;
 	}
 	return st;
+}
+
+//! What a reported present time is: XrWeavePresentTimeKindDXR (XR_DXR_weave
+//! v25), same values.
+enum comp_weave_pf_kind
+{
+	COMP_WEAVE_PF_KIND_NONE = 0,          //!< not said / none yet
+	COMP_WEAVE_PF_KIND_VSYNC_LATCHED = 1, //!< the platform's vblank at which the flip was latched
+	COMP_WEAVE_PF_KIND_SWAP_RETURNED = 2, //!< the present call returned, or the GPU finished it
+	COMP_WEAVE_PF_KIND_DRAW_ISSUED = 3,   //!< only the draw that shows it was issued
+};
+
+//! @p kind is one of the three reportable kinds.
+static inline bool
+comp_weave_pf_kind_valid(uint32_t kind)
+{
+	return kind >= COMP_WEAVE_PF_KIND_VSYNC_LATCHED && kind <= COMP_WEAVE_PF_KIND_DRAW_ISSUED;
+}
+
+//! The kind of a report as received: 0 (not said, a pre-v25 sender or no kind
+//! struct chained) is VSYNC_LATCHED, the pre-v25 contract.
+static inline uint32_t
+comp_weave_pf_kind_or_default(uint32_t kind)
+{
+	return kind != COMP_WEAVE_PF_KIND_NONE ? kind : (uint32_t)COMP_WEAVE_PF_KIND_VSYNC_LATCHED;
+}
+
+//! Times of @p kind are on the panel's vsync grid (only VSYNC_LATCHED).
+static inline bool
+comp_weave_pf_kind_on_grid(uint32_t kind)
+{
+	return kind == COMP_WEAVE_PF_KIND_VSYNC_LATCHED;
+}
+
+//! Short name for logs.
+static inline const char *
+comp_weave_pf_kind_str(uint32_t kind)
+{
+	switch (kind) {
+	case COMP_WEAVE_PF_KIND_VSYNC_LATCHED: return "vsync-latched";
+	case COMP_WEAVE_PF_KIND_SWAP_RETURNED: return "swap-returned";
+	case COMP_WEAVE_PF_KIND_DRAW_ISSUED: return "draw-issued";
+	default: return "none";
+	}
+}
+
+/*!
+ * The predictor to PUBLISH for reports of @p kind: @p env_predictor (the
+ * route's configured one) for VSYNC_LATCHED, the median for every other kind.
+ * A time that is not a vsync must never be placed on the vsync grid.
+ */
+static inline enum comp_weave_pf_predictor
+comp_weave_pf_predictor_for_kind(uint32_t kind, enum comp_weave_pf_predictor env_predictor)
+{
+	return comp_weave_pf_kind_on_grid(kind) ? env_predictor : COMP_WEAVE_PF_MEDIAN_ONLY;
+}
+
+/*!
+ * What to publish from @p all for a weave starting at @p start_ns with
+ * @p predictor: the horizon (stated scan-out minus start, 0 = nothing in
+ * bounds) in @p out_horizon_ns, and where it came from. The grid is named the
+ * source whenever it stated its own time, even when that equals the median's.
+ */
+static inline enum comp_weave_pf_source
+comp_weave_pf_pick(const struct comp_weave_pf_statement *all,
+                   enum comp_weave_pf_predictor predictor,
+                   uint64_t start_ns,
+                   uint64_t *out_horizon_ns)
+{
+	*out_horizon_ns = 0;
+	if (all == NULL || (unsigned)predictor >= COMP_WEAVE_PF_PREDICTORS) {
+		return COMP_WEAVE_PF_SOURCE_NONE;
+	}
+	const uint64_t stated = all->scanout_ns[predictor];
+	if (stated <= start_ns) {
+		return COMP_WEAVE_PF_SOURCE_NONE;
+	}
+	*out_horizon_ns = stated - start_ns;
+	if (predictor == COMP_WEAVE_PF_QUEUE && all->queue_used) {
+		return COMP_WEAVE_PF_SOURCE_QUEUE;
+	}
+	if (predictor != COMP_WEAVE_PF_MEDIAN_ONLY && all->grid_used) {
+		return COMP_WEAVE_PF_SOURCE_GRID;
+	}
+	return COMP_WEAVE_PF_SOURCE_MEDIAN;
+}
+
+/*!
+ * @ref comp_weave_pf_published_period for reports of @p kind: 0 for a kind
+ * that is not on the vsync grid, whose reports give no period (the grid learned
+ * from them is not the panel's). The caller then uses the panel's own period.
+ */
+static inline uint64_t
+comp_weave_pf_published_period_for_kind(const struct comp_weave_pf *pf, enum comp_weave_pf_source source, uint32_t kind)
+{
+	return comp_weave_pf_kind_on_grid(kind) ? comp_weave_pf_published_period(pf, source) : 0;
+}
+
+/*!
+ * Start the estimate over (the kind of the reports changed: the residuals
+ * learned so far describe another quantity). Everything learned is dropped;
+ * the submits not yet reported are kept, so their reports still resolve, but
+ * without what was stated for them (a statement from the old estimate is not
+ * scored against the new). The lifetime totals and the caller's frame-split
+ * state are kept.
+ */
+static inline void
+comp_weave_pf_restart(struct comp_weave_pf *pf)
+{
+	if (pf == NULL) {
+		return;
+	}
+	struct
+	{
+		uint64_t fence_value;
+		uint64_t weave_start_ns;
+		bool joins_previous;
+	} keep[COMP_WEAVE_PF_RING];
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_RING; i++) {
+		keep[i].fence_value = pf->ring[i].fence_value;
+		keep[i].weave_start_ns = pf->ring[i].weave_start_ns;
+		keep[i].joins_previous = pf->ring[i].joins_previous;
+	}
+	const uint64_t last_fence_value = pf->last_fence_value;
+	const uint64_t accepted_total = pf->accepted_total;
+	const uint64_t rejected_total = pf->rejected_total;
+	const bool splits_frames = pf->splits_frames;
+	const bool frame_open = pf->frame_open;
+	comp_weave_pf_reset(pf);
+	for (uint32_t i = 0; i < COMP_WEAVE_PF_RING; i++) {
+		if (keep[i].fence_value != 0 && keep[i].weave_start_ns != 0) {
+			pf->ring[i].fence_value = keep[i].fence_value;
+			pf->ring[i].weave_start_ns = keep[i].weave_start_ns;
+			pf->ring[i].joins_previous = keep[i].joins_previous;
+		}
+	}
+	pf->last_fence_value = last_fence_value;
+	pf->accepted_total = accepted_total;
+	pf->rejected_total = rejected_total;
+	pf->splits_frames = splits_frames;
+	pf->frame_open = frame_open;
 }
 
 //! Take and clear every predictor's score.

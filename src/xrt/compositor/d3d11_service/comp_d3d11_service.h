@@ -1760,8 +1760,11 @@ comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc);
  * hands the display processor the forward horizon of every weave
  * (set_predicted_scanout). Present times are nanoseconds on the runtime's
  * monotonic clock (QueryPerformanceCounter scaled to ns), which is what DXGI's
- * frame statistics report. No report, or none for a second: horizon unknown.
- * Ignored with DXR_WEAVE_PRESENT_FEEDBACK=0.
+ * frame statistics report. From v25 @c feedback->kind says what the times
+ * are: for a kind that is not vsync-latched only the median is published and
+ * no grid period is used; a change of kind restarts the estimate. No report,
+ * or none for a second: horizon unknown. Ignored with
+ * DXR_WEAVE_PRESENT_FEEDBACK=0.
  */
 void
 comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struct xrt_weave_present_feedback *feedback);
