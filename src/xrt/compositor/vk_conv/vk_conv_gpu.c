@@ -34,8 +34,8 @@
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 
-#ifdef XRT_OS_LINUX_DESKTOP
-#include "conversion/conv_host_proxy.h"
+#if defined(XRT_OS_LINUX_DESKTOP) || defined(XRT_OS_MACOS)
+#include "conversion/conv_host_proxy.h" // the satellite GPU lanes (OPAQUE_FD / IOSurface)
 #include "conversion/conv_host_wire.h"
 #endif
 
@@ -1123,6 +1123,11 @@ pick_kind(struct vk_conv_gpu *g,
 static void
 img_publish(struct vk_conv_gpu *g, struct vkc_img *img, uint64_t stream_id, uint32_t cs, struct xrt_conv_image *out);
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects)
+static struct vkc_img *
+img_create_iosurface(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h);
+#endif
+
 static bool
 glue_alloc(void *ud, const struct conv_image_request *req, struct xrt_conv_image *out)
 {
@@ -1137,8 +1142,17 @@ glue_alloc(void *ud, const struct conv_image_request *req, struct xrt_conv_image
 	work_lock(g);
 	// A provider imports it (private_ok false): OPAQUE_FD is shared linear (img_create).
 	const bool linear = !private_ok && kind == XRT_CONV_MEM_VK_OPAQUE_FD;
-	struct vkc_img *img =
-	    kind != 0 ? img_create(g, req->format, req->width, req->height, layers, kind, linear) : NULL;
+	struct vkc_img *img = NULL;
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects)
+	// ... and an IOSurface one is GLOBAL, with its pixel format: a satellite
+	// provider opens it by ID (the macOS conversion-host lane, conv_host_wire.h).
+	if (!private_ok && kind == XRT_CONV_MEM_IOSURFACE) {
+		img = img_create_iosurface(g, req->format, req->width, req->height);
+	} else
+#endif
+	{
+		img = kind != 0 ? img_create(g, req->format, req->width, req->height, layers, kind, linear) : NULL;
+	}
 	if (img == NULL && private_ok) {
 		img = img_create(g, req->format, req->width, req->height, layers, 0, false);
 	}
@@ -2021,6 +2035,37 @@ iosurface_create_global(uint32_t conv_fmt, uint32_t w, uint32_t h)
 	CFRelease(props);
 	return s;
 }
+
+/*!
+ * A glue image over a fresh GLOBAL IOSurface of @p conv_fmt (work_mtx held):
+ * what another process opens by ID -- a client's export (XR_DXR_lift), or a
+ * satellite provider's input / output on the macOS conversion-host lane
+ * (conv_host_wire.h). An IOSurface MoltenVK exports (img_create) is neither
+ * global nor tagged with a pixel format, so it serves neither.
+ */
+static struct vkc_img *
+img_create_iosurface(struct vk_conv_gpu *g, uint32_t conv_fmt, uint32_t w, uint32_t h)
+{
+	IOSurfaceRef surf = iosurface_create_global(conv_fmt, w, h);
+	if (surf == NULL) {
+		return NULL;
+	}
+	struct vkc_img *img = U_TYPED_CALLOC(struct vkc_img);
+	img->conv_fmt = conv_fmt;
+	img->w = w;
+	img->h = h;
+	img->layers = 1;
+	img->kind = XRT_CONV_MEM_IOSURFACE;
+	img->format = conv_to_vk(conv_fmt);
+	img->view_format = unorm_alias(img->format);
+	img->handle = (uint64_t)(uintptr_t)surf; // the glue's reference, released at img_destroy
+	const VkImageCreateFlags flags = img->view_format != img->format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+	if (!iosurface_image(g, surf, img->format, w, h, flags, &img->image, &img->mem, &img->byte_size)) {
+		img_destroy(g, img);
+		return NULL;
+	}
+	return img;
+}
 #endif
 
 /*!
@@ -2621,25 +2666,7 @@ vk_conv_gpu_export_alloc(struct vk_conv_gpu *g,
 	struct vkc_img *img = NULL;
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects)
 	if (kind == XRT_CONV_MEM_IOSURFACE) {
-		IOSurfaceRef surf = iosurface_create_global(conv_fmt, w, h);
-		if (surf != NULL) {
-			img = U_TYPED_CALLOC(struct vkc_img);
-			img->conv_fmt = conv_fmt;
-			img->w = w;
-			img->h = h;
-			img->layers = 1;
-			img->kind = XRT_CONV_MEM_IOSURFACE;
-			img->format = conv_to_vk(conv_fmt);
-			img->view_format = unorm_alias(img->format);
-			img->handle = (uint64_t)(uintptr_t)surf; // the glue's reference, released at img_destroy
-			const VkImageCreateFlags flags =
-			    img->view_format != img->format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
-			if (!iosurface_image(g, surf, img->format, w, h, flags, &img->image, &img->mem,
-			                     &img->byte_size)) {
-				img_destroy(g, img);
-				img = NULL;
-			}
-		}
+		img = img_create_iosurface(g, conv_fmt, w, h);
 	}
 #endif
 	if (kind == XRT_CONV_MEM_VK_OPAQUE_FD) {
@@ -3257,13 +3284,247 @@ lane_destroy(void *ud)
 	os_mutex_destroy(&l->mtx);
 	free(l);
 }
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects)
+/*!
+ * The macOS lane (conv_host_wire.h's IOSurface lane memory): the Linux lane's
+ * lifetime rules above, unchanged; only the transport differs. Inputs are the
+ * glue's GLOBAL IOSurfaces (img_create_iosurface), sent by ID
+ * (lane_input_wire_id); host outputs are the host's GLOBAL IOSurfaces, opened
+ * by ID, imported as VkImages and copied image to image into the targets.
+ */
+struct vkc_lane
+{
+	struct os_mutex mtx;
+	struct vk_conv_gpu *g; //!< NULL once the glue is gone
+	struct vkc_lane *next; //!< g->lanes (lanes_mtx)
+};
+
+//! A host output imported as a VkImage over its IOSurface (open_output .. close_output).
+struct vkc_lane_out
+{
+	IOSurfaceRef surf; //!< owned (IOSurfaceLookup's reference)
+	VkImage image;
+	VkDeviceMemory mem;
+	uint32_t w, h, fmt;
+	bool primed; //!< copied from before: left in GENERAL
+};
+
+/*!
+ * The host's description of its output (the less-trusted process) against the
+ * surface the ID resolved to: an IOSurface of the described size, one plane,
+ * as many bytes per texel as the format. Nothing else of the description is used.
+ */
+static bool
+lane_output_desc_valid_iosurface(const struct xrt_conv_image *desc, IOSurfaceRef surf)
+{
+	const uint32_t bpt = desc != NULL ? conv_fmt_bytes(desc->format) : 0;
+	return desc != NULL && surf != NULL && desc->memory_kind == XRT_CONV_MEM_IOSURFACE && bpt != 0 &&
+	       conv_to_vk(desc->format) != VK_FORMAT_UNDEFINED && desc->width != 0 && desc->height != 0 &&
+	       IOSurfaceGetWidth(surf) == desc->width && IOSurfaceGetHeight(surf) == desc->height &&
+	       IOSurfaceGetBytesPerElement(surf) == bpt && IOSurfaceGetPlaneCount(surf) == 0;
+}
+
+static bool
+lane_open_output(void *ud, uint64_t handle, const struct xrt_conv_image *desc, void **out_ctx)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	*out_ctx = NULL;
+	// handle is the output's IOSurfaceID (conv_host_wire.h), not a descriptor.
+	IOSurfaceRef surf = handle != 0 && handle <= UINT32_MAX ? IOSurfaceLookup((IOSurfaceID)handle) : NULL;
+	if (!lane_output_desc_valid_iosurface(desc, surf)) {
+		U_LOG_W("[conv] satellite GPU lane: host output IOSurface %llu %s", (unsigned long long)handle,
+		        surf == NULL ? "not found (not global?)" : "does not match its description");
+		if (surf != NULL) {
+			CFRelease(surf);
+		}
+		return false;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g == NULL || !gate_enter(g)) {
+		os_mutex_unlock(&l->mtx);
+		CFRelease(surf);
+		return false;
+	}
+	struct vkc_lane_out *o = U_TYPED_CALLOC(struct vkc_lane_out);
+	o->surf = surf;
+	o->w = desc->width;
+	o->h = desc->height;
+	o->fmt = desc->format;
+	work_lock(g);
+	// The bytes are copied raw: an _SRGB output is imported as its UNORM alias.
+	const bool ok =
+	    iosurface_image(g, surf, unorm_alias(conv_to_vk(o->fmt)), o->w, o->h, 0, &o->image, &o->mem, NULL);
+	os_mutex_unlock(&g->work_mtx);
+	gate_leave(g);
+	os_mutex_unlock(&l->mtx);
+	if (!ok) {
+		U_LOG_W("[conv] satellite GPU lane: host output IOSurface %llu (%ux%u fmt %u) could not be imported",
+		        (unsigned long long)handle, o->w, o->h, o->fmt);
+		CFRelease(surf);
+		free(o);
+		return false;
+	}
+	*out_ctx = o;
+	return true;
+}
+
+static bool
+lane_open_fence(void *ud, uint64_t handle, void **out_fence)
+{
+	// No fences on this lane: the host hands outputs over complete. Never announced.
+	(void)ud;
+	(void)handle;
+	*out_fence = NULL;
+	return false;
+}
+
+static bool
+lane_observe_fence(void *ud, void *fence, uint64_t value, uint32_t timeout_ms)
+{
+	(void)ud;
+	(void)fence;
+	(void)value;
+	(void)timeout_ms;
+	return false;
+}
+
+/*!
+ * Copy a host output into the target. NO FENCE, as on Linux: correct only
+ * because the provider's convert returns with its GPU writes finished (NeurD's
+ * _mtl first version waits for its command buffers). A provider that ever
+ * finishes asynchronously must come with a fence on this lane.
+ */
+static bool
+lane_copy_output(void *ud, void *src_ctx, const struct xrt_conv_image *dst)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	struct vkc_lane_out *o = (struct vkc_lane_out *)src_ctx;
+	if (o == NULL || dst == NULL || !is_glue_image(dst)) {
+		return false;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g == NULL || !gate_enter(g)) {
+		os_mutex_unlock(&l->mtx);
+		return false;
+	}
+	struct vk_bundle *vk = g->vk;
+	bool ok = false;
+	work_lock(g);
+	struct vkc_img *img = img_find(g, dst->import_key);
+	VkCommandBuffer cmd;
+	if (img != NULL && img->w == o->w && img->h == o->h && img->layers == 1 &&
+	    conv_fmt_bytes(img->conv_fmt) == conv_fmt_bytes(o->fmt) && cmd_begin(g, &cmd)) {
+		// Written through Metal in the host. The first use takes the image from
+		// UNDEFINED, which MoltenVK leaves as it is (ext_import's primed rule).
+		const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		vk_cmd_image_barrier_locked(vk, cmd, o->image, 0, VK_ACCESS_TRANSFER_READ_BIT,
+		                            o->primed ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+		                            VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		                            VK_PIPELINE_STAGE_TRANSFER_BIT, range);
+		cmd_global_barrier(vk, cmd);
+		img_acquire_foreign(g, cmd, img);
+		VkImageCopy c = {
+		    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		    .extent = {img->w, img->h, 1},
+		};
+		vk->vkCmdCopyImage(cmd, o->image, VK_IMAGE_LAYOUT_GENERAL, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+		cmd_global_barrier(vk, cmd);
+		img_release_foreign(g, cmd, img);
+		g->stats.gpu_copies++;
+		ok = cmd_submit_wait(g, cmd, NULL);
+		o->primed = o->primed || ok;
+	}
+	os_mutex_unlock(&g->work_mtx);
+	gate_leave(g);
+	os_mutex_unlock(&l->mtx);
+	return ok;
+}
+
+static void
+lane_close_output(void *ud, void *ctx)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	struct vkc_lane_out *o = (struct vkc_lane_out *)ctx;
+	if (o == NULL) {
+		return;
+	}
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	if (g != NULL && gate_enter(g)) {
+		struct vk_bundle *vk = g->vk;
+		vk->vkDestroyImage(vk->device, o->image, NULL);
+		vk->vkFreeMemory(vk->device, o->mem, NULL);
+		gate_leave(g);
+	}
+	os_mutex_unlock(&l->mtx);
+	CFRelease(o->surf);
+	free(o);
+}
+
+static void
+lane_close_fence(void *ud, void *fence)
+{
+	(void)ud;
+	(void)fence;
+}
+
+//! A glue input's IOSurfaceID: what the wire carries for it (conv_host_wire.h).
+static uint64_t
+lane_input_wire_id(void *ud, const struct xrt_conv_image *img)
+{
+	(void)ud;
+	if (img == NULL || img->memory_kind != XRT_CONV_MEM_IOSURFACE || img->handle == 0 ||
+	    img->handle == VK_CONV_GPU_NO_HANDLE) {
+		return 0;
+	}
+	IOSurfaceRef surf = (IOSurfaceRef)(uintptr_t)img->handle;
+	return CFGetTypeID(surf) == IOSurfaceGetTypeID() ? (uint64_t)IOSurfaceGetID(surf) : 0;
+}
+
+//! As the Linux lane_destroy (the same race argument).
+static void
+lane_destroy(void *ud)
+{
+	struct vkc_lane *l = (struct vkc_lane *)ud;
+	os_mutex_lock(&l->mtx);
+	struct vk_conv_gpu *g = l->g;
+	const bool in_gate = g != NULL && gate_enter(g); // g is alive while l->g names it
+	os_mutex_unlock(&l->mtx);
+	if (in_gate) {
+		os_mutex_lock(&g->lanes_mtx);
+		for (struct vkc_lane **pp = &g->lanes; *pp != NULL; pp = &(*pp)->next) {
+			if (*pp == l) {
+				*pp = l->next;
+				break;
+			}
+		}
+		os_mutex_lock(&l->mtx);
+		l->g = NULL;
+		os_mutex_unlock(&l->mtx);
+		os_mutex_unlock(&g->lanes_mtx);
+		gate_leave(g);
+	}
+	os_mutex_destroy(&l->mtx);
+	free(l);
+}
 #endif
 
 bool
 vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_ops *out)
 {
+#if defined(XRT_OS_LINUX_DESKTOP) || (defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects))
 #ifdef XRT_OS_LINUX_DESKTOP
-	if (g == NULL || out == NULL || (g->caps.memory_kinds & XRT_CONV_MEM_VK_OPAQUE_FD) == 0) {
+	const uint32_t lane_kind = XRT_CONV_MEM_VK_OPAQUE_FD;
+#else
+	const uint32_t lane_kind = XRT_CONV_MEM_IOSURFACE;
+	if (g != NULL && !g->vk->has_EXT_metal_objects) {
+		return false;
+	}
+#endif
+	if (g == NULL || out == NULL || (g->caps.memory_kinds & lane_kind) == 0) {
 		return false;
 	}
 	struct vkc_lane *l = U_TYPED_CALLOC(struct vkc_lane);
@@ -3285,6 +3546,9 @@ vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_o
 	out->close_output = lane_close_output;
 	out->close_fence = lane_close_fence;
 	out->destroy = lane_destroy;
+#ifndef XRT_OS_LINUX_DESKTOP
+	out->input_wire_id = lane_input_wire_id;
+#endif
 	return true;
 #else
 	(void)g;
@@ -3296,7 +3560,7 @@ vk_conv_gpu_host_lane_create(struct vk_conv_gpu *g, struct conv_host_proxy_gpu_o
 uint64_t
 vk_conv_gpu_adapter_id(const struct vk_conv_gpu *g)
 {
-#ifdef XRT_OS_LINUX_DESKTOP
+#if defined(XRT_OS_LINUX_DESKTOP) || defined(XRT_OS_MACOS)
 	if (g == NULL || g->vk == NULL || g->vk->vkGetPhysicalDeviceProperties2 == NULL) {
 		return 0;
 	}
@@ -3318,7 +3582,7 @@ vk_conv_gpu_destroy(struct vk_conv_gpu **g_ptr)
 	}
 	struct vk_conv_gpu *g = *g_ptr;
 	struct vk_bundle *vk = g->vk;
-#ifdef XRT_OS_LINUX_DESKTOP
+#if defined(XRT_OS_LINUX_DESKTOP) || (defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) && defined(VK_EXT_metal_objects))
 	// Satellite lanes first: each op holds its lane's lock, so once g is
 	// cleared under it no lane call is inside the glue. The walk holds
 	// lanes_mtx throughout, so a lane_destroy cannot free a lane under it, and

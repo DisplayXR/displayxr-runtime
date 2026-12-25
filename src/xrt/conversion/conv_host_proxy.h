@@ -77,6 +77,13 @@ struct conv_host_proxy_gpu_ops
 
 	//! Free @p ud (the proxy owns the ops once created; NULL = nothing to free).
 	void (*destroy)(void *ud);
+
+	/*! macOS lane (conv_host_wire_image_by_id kinds): the ID the wire image
+	 *  carries for a service input @p img, whose handle cannot ride the frame
+	 *  (a global IOSurface's IOSurfaceID). 0 = cannot send it. NULL on lanes
+	 *  whose handles are descriptors. For such kinds open_output's @p handle
+	 *  is that ID too (nothing to close). */
+	uint64_t (*input_wire_id)(void *ud, const struct xrt_conv_image *img);
 };
 
 enum conv_host_trust_mode
