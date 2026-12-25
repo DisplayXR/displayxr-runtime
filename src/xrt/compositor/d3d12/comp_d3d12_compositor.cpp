@@ -4109,6 +4109,27 @@ d3d12_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): on the reroute, the period this tier hands the
+ * app (the predicted display period) and its repaint pacer reads follows the
+ * screen the hub's chain presents on. Off the hub, the value read at create.
+ */
+static void
+d3d12_follow_hub_period(struct comp_d3d12_compositor *c)
+{
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+	if (!c->reroute.active || c->reroute.split == nullptr) {
+		return;
+	}
+	const uint64_t ns = comp_hub_d3d11_get_frame_period_ns(c->reroute.split);
+	if (ns != 0) {
+		c->display_refresh_rate = (float)((double)U_TIME_1S_IN_NS / (double)ns);
+	}
+#else
+	(void)c;
+#endif
+}
+
 static xrt_result_t
 d3d12_compositor_predict_frame(struct xrt_compositor *xc,
                                 int64_t *out_frame_id,
@@ -4125,6 +4146,7 @@ d3d12_compositor_predict_frame(struct xrt_compositor *xc,
 	*out_frame_id = c->frame_id;
 
 	int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
+	d3d12_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #867: measured wait_frame->scanout lookahead when available; the
@@ -4201,6 +4223,7 @@ d3d12_compositor_wait_frame(struct xrt_compositor *xc,
 		return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
 	}
 
+	d3d12_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #1257 partition: block until the app's next slot BEFORE the lock —

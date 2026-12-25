@@ -1141,6 +1141,56 @@ comp_segments_gated_refresh_hz(float screen_hz,
                                bool *out_other_adapter);
 
 /*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3 and 4, after a move): the frame
+ * period of a window whose presenting chain can follow it to another screen.
+ * One value in force, @ref hz, updated from each observation of the window's
+ * majority screen:
+ *   - on the head panel: the head panel's rate read at create (rule 3, never
+ *     a re-read of the same monitor);
+ *   - on another screen: that screen's own rate when it is scanned out by the
+ *     adapter the chain lives on, else the head panel's rate (rule 4, through
+ *     @ref comp_segments_gated_refresh_hz; an unknown rate or adapter counts
+ *     as "another").
+ * Pure: the caller reads the OS (rates, adapters) and acts on a change.
+ */
+struct comp_segments_period_follow
+{
+	//! The rate in force, Hz (0 = not seeded yet).
+	float hz;
+	//! The last answer was rule 4's fallback (the screen is on another adapter).
+	bool other_adapter;
+};
+
+/*!
+ * Seed the rate in force without reporting a change (the value the session
+ * was created with). @p hz <= 0 leaves it unseeded.
+ */
+void
+comp_segments_period_follow_seed(struct comp_segments_period_follow *f, float hz);
+
+/*!
+ * One observation. Returns true when the rate in force changed by at least
+ * half a hertz (EnumDisplaySettings reads whole hertz; the caller logs, and
+ * hands the new period to the DPs, the predictor and the tier). Nothing
+ * changes, and false is returned, while the head panel's rate is unknown.
+ *
+ * @param on_head_panel    The window's majority screen is the head panel.
+ * @param head_hz          The head panel's rate read at create (0 = unknown).
+ * @param screen_hz        The majority screen's current rate (0 = unknown).
+ * @param screen_luid      The adapter scanning that screen out (packed, 0 = unknown).
+ * @param chain_luid       The adapter the presenting chain lives on (packed, 0 = unknown).
+ * @param[out] out_old_hz  Optional: the rate in force before this call.
+ */
+bool
+comp_segments_period_follow_update(struct comp_segments_period_follow *f,
+                                   bool on_head_panel,
+                                   float head_hz,
+                                   float screen_hz,
+                                   uint64_t screen_luid,
+                                   uint64_t chain_luid,
+                                   float *out_old_hz);
+
+/*!
  * #2245: the refresh rate of the screen in @p screens whose desktop rect holds
  * the centre of @p screen_desktop — how a registry screen (a segment's) finds
  * its OS monitor's rate. 0 when none holds it or its rate is unknown.

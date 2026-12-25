@@ -2050,6 +2050,23 @@ d3d11_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): under the hub, the period this tier hands the
+ * app (the predicted display period) and its repaint pacer reads follows the
+ * screen the hub's chain presents on. Off the hub, the value read at create.
+ */
+static void
+d3d11_follow_hub_period(struct comp_d3d11_compositor *c)
+{
+	if (!c->hub.active || c->hub.split == nullptr) {
+		return;
+	}
+	const uint64_t ns = comp_hub_d3d11_get_frame_period_ns(c->hub.split);
+	if (ns != 0) {
+		c->display_refresh_rate = (float)((double)U_TIME_1S_IN_NS / (double)ns);
+	}
+}
+
 static xrt_result_t
 d3d11_compositor_predict_frame(struct xrt_compositor *xc,
                                 int64_t *out_frame_id,
@@ -2068,6 +2085,7 @@ d3d11_compositor_predict_frame(struct xrt_compositor *xc,
 
 	// Use queried display refresh rate
 	int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
+	d3d11_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #867: measured wait_frame->scanout lookahead when available; the
@@ -2145,6 +2163,7 @@ d3d11_compositor_wait_frame(struct xrt_compositor *xc,
 	}
 
 	// Use queried display refresh rate
+	d3d11_follow_hub_period(c); // #3118
 	int64_t period_ns = static_cast<int64_t>(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #2386: the note below holds only for a frame that presented. A frame

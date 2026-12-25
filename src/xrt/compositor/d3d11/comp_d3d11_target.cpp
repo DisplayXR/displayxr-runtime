@@ -1774,6 +1774,15 @@ comp_d3d11_target_set_display_period(struct comp_d3d11_target *target, uint64_t 
 }
 
 extern "C" void
+comp_d3d11_target_reseed_display_period(struct comp_d3d11_target *target, uint64_t period_ns)
+{
+	(void)target;
+	if (period_ns > 0) {
+		g_lw_gov_d3d11.period_ns = (double)period_ns;
+	}
+}
+
+extern "C" void
 comp_d3d11_target_set_app_paced(struct comp_d3d11_target *target, bool paced)
 {
 	(void)target;

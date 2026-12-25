@@ -1604,6 +1604,69 @@ TEST_CASE("comp_segments: a window is paced at its majority screen's refresh rat
 	}
 }
 
+TEST_CASE("comp_segments: the frame period follows the chain's screen after a move (#3118 refresh)", "[comp_segments]")
+{
+	const uint64_t IGPU = 0x1111, DGPU = 0x2222;
+	comp_segments_period_follow f = {};
+	comp_segments_period_follow_seed(&f, 60.0f);
+	float old_hz = 0.0f;
+
+	SECTION("60 -> 165 -> 60: a 165 Hz screen on the chain's adapter, then the head panel again")
+	{
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(old_hz == 60.0f);
+		CHECK(f.hz == 165.0f);
+		CHECK_FALSE(f.other_adapter);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(comp_segments_period_follow_update(&f, true, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(old_hz == 165.0f);
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("the head panel keeps its create value, not a re-read (rule 3)")
+	{
+		// The head panel's monitor now reads 59 Hz: the create value stays.
+		CHECK_FALSE(comp_segments_period_follow_update(&f, true, 60.0f, 59.0f, IGPU, IGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("a screen on another adapter keeps the head panel's rate (rule 4)")
+	{
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, IGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK(f.other_adapter);
+		// The chain follows the window to that adapter: now its own rate.
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 165.0f);
+		CHECK_FALSE(f.other_adapter);
+	}
+	SECTION("an unknown rate or adapter falls back to the head panel's rate")
+	{
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(comp_segments_period_follow_update(&f, false, 60.0f, 0.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, 0, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 60.0f, 165.0f, DGPU, 0, &old_hz));
+		CHECK(f.hz == 60.0f);
+	}
+	SECTION("an unknown head panel rate changes nothing")
+	{
+		CHECK_FALSE(comp_segments_period_follow_update(&f, false, 0.0f, 165.0f, DGPU, DGPU, &old_hz));
+		CHECK(f.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(nullptr, false, 60.0f, 165.0f, DGPU, DGPU, &old_hz));
+	}
+	SECTION("an unseeded follow takes the first answer, and half a hertz is no change")
+	{
+		comp_segments_period_follow g = {};
+		comp_segments_period_follow_seed(&g, 0.0f);
+		CHECK(g.hz == 0.0f);
+		CHECK(comp_segments_period_follow_update(&g, true, 60.0f, 0.0f, 0, 0, &old_hz));
+		CHECK(old_hz == 0.0f);
+		CHECK(g.hz == 60.0f);
+		CHECK_FALSE(comp_segments_period_follow_update(&g, false, 60.0f, 60.4f, DGPU, DGPU, &old_hz));
+		CHECK(g.hz == 60.0f);
+	}
+}
+
 TEST_CASE("comp_segments: a registry screen finds its monitor's refresh rate by its centre (#2245)", "[comp_segments]")
 {
 	comp_segments_screen mon[2] = {
