@@ -162,14 +162,36 @@ adapters); before #3114 the DIRECT ingress ran no probe and stayed composed:
 - A repaint may switch back to the composed chain too (never to the opaque one), so a
   switch the chain deferred or that failed does not wait for an app frame: an app that
   stops submitting is repainted on the right chain.
-- A frame woven per segment (a window spanning screens) is not probed, and counts as
-  carrying alpha; the split is decided before the chain, so the first such frame is
-  already on the composed chain.
-- A switch to the opaque chain that fails restores the composed chain and stops trying
-  for the session. A switch back to the composed chain that fails restores the opaque
-  chain and is retried about once a second (`COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES`,
-  one WARN at the first failure and one when a retry succeeds). If even the restore
-  fails, the target is reported lost rather than presenting nothing.
+- A frame woven per screen segment (a window that spans screens, or that is wholly on
+  a screen other than the head panel, ADR-047) is probed and judged like any other
+  (#3118). Whether the content is opaque is a property of the atlas, not of which
+  display processor weaves a part of it, so the probe reads the whole content rect,
+  before any segment's crop, and every DP that weaves the window follows the one
+  verdict: the session's DP as before, and each segment DP, which the segment manager
+  tells `set_transparency_active` on a change only and brings to the verdict before
+  its first weave (lifecycle create, window-handle hand-off, the hub moving to another
+  adapter). A segment DP without the slot keeps its transparency active (one WARN).
+  The verdict reaches every DP in the same app frame, so see-through content is woven
+  idle on a split frame for exactly as long as on a whole one (the probe's lag), never
+  longer. The chain is one per window, also for a window that straddles two screens.
+  Before #3118 such frames were not probed, counted as carrying alpha, and the segment
+  DPs never got the verdict, so a transparency-capable window on a second display
+  stayed on the composed chain with its segment DP's capture running all session.
+- When the hub moves to the adapter of the window's new screen (re-home, #3118), the
+  verdict is kept: the new DP starts ACTIVE or IDLE as the old one was, not IDLE by
+  default, so see-through content is not woven idle while the new probe catches up;
+  the new target is created on the composed chain, and if the session was on the
+  opaque chain with opaque content it goes back to it after 12 opaque frames
+  (`COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES`, enough for the new probe to have judged
+  the content) instead of the full dwell. A frame with alpha in between resets that to
+  the full dwell, as always.
+- A switch builds the new chain while the old one still shows and retires the old one
+  only once the new chain's first frame is on screen (make before break, #3096), so
+  the window is never empty between them. A switch to the opaque chain that fails
+  leaves the composed chain untouched and stops trying for the session. A switch back
+  to the composed chain that fails leaves the opaque chain in place and is retried
+  about once a second (`COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES`, one WARN at the first
+  failure and one when a retry succeeds).
 - Not engaged, so unchanged: sessions that did not ask for a transparent background,
   client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
   `set_transparency_active`, a hub whose alpha probe cannot be created, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
