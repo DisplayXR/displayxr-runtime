@@ -447,6 +447,32 @@ enum comp_d3d11_target_chain_result
 enum comp_d3d11_target_chain_result
 comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed);
 
+/*!
+ * #3118 (hub re-home): wait, up to @p max_wait_ms, for every repaint pacing
+ * on a chain outside the compositor lock (comp_d3d11_target_repaint_pace_hold)
+ * to let go of it. The hold keeps a reference on its swapchain, and a
+ * flip-model chain alive on a window refuses the next chain on that window.
+ * Call with the compositor lock held (no new hold can start).
+ *
+ * @return true when no hold is outstanding; false = busy, try next frame.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_target_wait_pace_holds(uint32_t max_wait_ms);
+
+/*!
+ * #3118 (hub re-home): forget the weave-latency state that describes the OLD
+ * output's vblanks (the forward-horizon grid, the realised residual, the
+ * present-count ring, the governor's sync sample). Process-wide, like the
+ * state itself; call after the old target is destroyed and before the new
+ * one presents. The new chain's statistics re-learn it.
+ *
+ * @ingroup comp_d3d11
+ */
+void
+comp_d3d11_target_forget_output_grid(void);
+
 #ifdef __cplusplus
 }
 #endif

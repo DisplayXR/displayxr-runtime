@@ -61,6 +61,7 @@
 
 #include "comp_hub_d3d11_auto_stereo.h"
 #include "comp_split_gate.h"
+#include "comp_hub_follow.h"
 #include "comp_xbridge.h"
 #include "comp_xbridge_share_tap.h"
 #include "d3d11/comp_d3d11_outcomp.h"
@@ -196,6 +197,44 @@ struct comp_hub_d3d11
 	LUID out_luid;
 	WCHAR out_desc[128];
 	//! @}
+
+	/*!
+	 * @name #3118: the hub follows the window's screen
+	 *
+	 * @ref home names which screen decided @ref out_luid (COMP_HUB_HOME_*, the
+	 * placement line's `home=`). @ref follow is the re-home decision
+	 * (comp_hub_follow.h), fed by every app-frame weave from a ~100 ms
+	 * observation of the window (@ref follow_obs_ns) through a small
+	 * HMONITOR -> adapter cache (QueryDisplayConfig runs once per monitor,
+	 * not per frame; cleared by a new screen list). The head panel is located
+	 * from Stage A's origin, as Stage A located it.
+	 * @{
+	 */
+	const char *home;
+	int32_t head_left, head_top;
+	bool follow_on;
+	struct comp_hub_follow follow;
+	uint64_t follow_obs_ns;
+	struct
+	{
+		HMONITOR mon;
+		uint64_t luid;
+	} follow_cache[4];
+	uint32_t follow_cache_n;
+	//! Set by comp_hub_d3d11_set_screens (any thread), consumed by the observer.
+	volatile LONG follow_cache_stale;
+	//! The target of the re-home in progress (between rehome and finish).
+	uint64_t rehome_target;
+	uint64_t rehome_prev;
+	const char *rehome_prev_home;
+	bool rehome_on_target;
+	uint32_t rehomes;
+	//! #2639 / #2640: the legacy auto-stereo request, kept so a re-home can
+	//! re-create its unit (its GPU objects live on the output device).
+	bool auto_cfg_set;
+	struct u_legacy_stereo_auto auto_cfg;
+	const char *auto_source;
+	/*! @} */
 
 	//! @name The RENDER adapter — the deposit's own D3D11 device, borrowed.
 	//! @{
@@ -682,6 +721,13 @@ split_luid_from_packed(uint64_t packed)
 	LUID l = {};
 	memcpy(&l, &packed, sizeof(l));
 	return l;
+}
+
+//! The inverse: HighPart<<32 | LowPart, the packing comp_hub_d3d11_get_hub_luid reports.
+static uint64_t
+split_packed(LUID l)
+{
+	return ((uint64_t)(uint32_t)l.HighPart << 32) | (uint64_t)(uint32_t)l.LowPart;
 }
 
 /*!
@@ -1761,6 +1807,9 @@ comp_hub_d3d11_set_screens(struct comp_hub_d3d11 *s,
 	s->seg_sys_info = ic;
 	s->seg_pinned_display_id = pinned_display_id;
 	s->seg_rebuild = true;
+	// #3118: a new screen list (a hotplug, a re-arranged desktop): every
+	// monitor's adapter is resolved again.
+	InterlockedExchange(&s->follow_cache_stale, 1);
 
 	/*
 	 * #1575: the panel the overhang clip cuts to — the pinned screen, else the
@@ -2069,6 +2118,74 @@ split_stage_a_client(const struct comp_hub_d3d11_info *info,
 	return XRT_SUCCESS;
 }
 
+/*!
+ * The output side of Stage A1 on @p adapter: the runtime-owned device, the
+ * plug-in's weaver (asked BEFORE anything commits, ADR-037 §3a) and the DXGI
+ * swapchain on the window. Shared by Stage A1 and the #3118 re-home, which
+ * stands the same three up again on the adapter of the window's new screen.
+ *
+ * @return NULL on success, else the phrase for the DISABLED WARN (and
+ *         @p out_token, when the weaver refused, its token); the caller
+ *         releases whatever was made.
+ */
+static const char *
+split_stand_up_out(struct comp_hub_d3d11 *s,
+                   IDXGIAdapter *adapter,
+                   uint32_t width,
+                   uint32_t height,
+                   const char **out_token)
+{
+	const char *reason = nullptr;
+	// Runtime-owned D3D11 device on the scanout adapter (#2370 review: the one
+	// bring-up both presenter strategies share).
+	reason = split_create_out_device(s, adapter);
+
+	/*
+	 * ADR-037 §3a — ASK THE PLUG-IN BEFORE THE SPLIT COMMITS (the D3D11 leg's
+	 * #1169 design, taken over D3D12's after-the-fact retire).
+	 *
+	 * The runtime picks the adapters; it does not get to assume the vendor
+	 * plug-in can weave on the one it picked. Asking here — before the target
+	 * exists and before the caller has skipped its Vulkan weaver — means a
+	 * refusal is just another Stage-A failure, and the teardown below is the
+	 * whole recovery. No retire path, no half-built state to unwind.
+	 *
+	 * Cost is zero: this is the display-processor create the session was going
+	 * to pay for regardless. It is MOVED, not added.
+	 */
+	if (reason == nullptr && !split_make_dp(s)) {
+		reason = "the display processor declined a weaver on the scanout adapter";
+		*out_token = COMP_SPLIT_REASON_DP_REFUSED_SCANOUT;
+	}
+
+	// The DXGI swapchain, on the scanout adapter. This is what removes the
+	// cross-adapter present the whole epic is about.
+	if (reason == nullptr) {
+		xrt_result_t xret = comp_d3d11_target_create(/*c=*/nullptr, s->hwnd, s->out_dev, s->out_ctx,
+		                                             s->out_factory, width,
+		                                             height, s->transparent_background,
+		                                             &s->target);
+		if (xret != XRT_SUCCESS || s->target == nullptr) {
+			U_LOG_W("VK output-device split: could not create the scanout-adapter swapchain (%d)",
+			        (int)xret);
+			reason = "scanout swapchain creation failed";
+		} else {
+			/*
+			 * #2603: on two adapters, a GPU timeout/reset can leave this
+			 * chain's Present blocked inside the scanout driver forever, with
+			 * the app thread holding the compositor lock inside xrEndFrame.
+			 * Bound it: past 5 s the target latches lost, and the session is
+			 * reported lost instead of the app hanging. One adapter returns
+			 * the loss as an error, which #2588 already handles, so the
+			 * default there is no worker; DXR_PRESENT_WEDGE_MS=N opts it in.
+			 */
+			comp_d3d11_target_set_present_bound(s->target, s->same_adapter ? 0 : 5000);
+		}
+	}
+
+	return reason;
+}
+
 extern "C" xrt_result_t
 comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
                        struct comp_hub_d3d11 **out_split,
@@ -2130,9 +2247,14 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
+	// #3118: the adapter that scans out the window's majority screen; the head
+	// panel (exactly the pre-#3118 call and log lines) when the window is on
+	// it, is on no monitor, or the follow switch is off.
+	bool window_screen = false;
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(info->display_screen_left, info->display_screen_top,
-		                                                 panel_w, panel_h, U_LOGGING_INFO);
+		scanout = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+		    (HWND)info->hwnd, info->display_screen_left, info->display_screen_top, panel_w, panel_h,
+		    info->follow_window_screen && comp_hub_follow_enabled(), U_LOGGING_INFO, &window_screen);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid = split_luid(render_luid);
 		gin.scanout_luid = split_luid(sdesc.AdapterLuid);
@@ -2201,6 +2323,12 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	s->panel_desk.y = info->display_screen_top;
 	s->panel_desk.w = panel_w;
 	s->panel_desk.h = panel_h;
+	// #3118: which screen decided, and the re-home decision from here on.
+	s->home = window_screen ? COMP_HUB_HOME_WINDOW_SCREEN : COMP_HUB_HOME_HEAD_PANEL;
+	s->head_left = info->display_screen_left;
+	s->head_top = info->display_screen_top;
+	s->follow_on = info->follow_window_screen && comp_hub_follow_enabled();
+	comp_hub_follow_init(&s->follow, split_packed(sdesc.AdapterLuid), 0);
 	s->same_adapter = gate.same_adapter;
 	s->stable_atlas = info->stable_atlas;
 	s->ring_direct = info->ring_direct;
@@ -2212,52 +2340,7 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	const char *reason = nullptr;
 	const char *stage_a_token = nullptr;
 
-	// Runtime-owned D3D11 device on the scanout adapter (#2370 review: the one
-	// bring-up both presenter strategies share).
-	reason = split_create_out_device(s, scanout.get());
-
-	/*
-	 * ADR-037 §3a — ASK THE PLUG-IN BEFORE THE SPLIT COMMITS (the D3D11 leg's
-	 * #1169 design, taken over D3D12's after-the-fact retire).
-	 *
-	 * The runtime picks the adapters; it does not get to assume the vendor
-	 * plug-in can weave on the one it picked. Asking here — before the target
-	 * exists and before the caller has skipped its Vulkan weaver — means a
-	 * refusal is just another Stage-A failure, and the teardown below is the
-	 * whole recovery. No retire path, no half-built state to unwind.
-	 *
-	 * Cost is zero: this is the display-processor create the session was going
-	 * to pay for regardless. It is MOVED, not added.
-	 */
-	if (reason == nullptr && !split_make_dp(s)) {
-		reason = "the display processor declined a weaver on the scanout adapter";
-		stage_a_token = COMP_SPLIT_REASON_DP_REFUSED_SCANOUT;
-	}
-
-	// The DXGI swapchain, on the scanout adapter. This is what removes the
-	// cross-adapter present the whole epic is about.
-	if (reason == nullptr) {
-		xrt_result_t xret = comp_d3d11_target_create(/*c=*/nullptr, s->hwnd, s->out_dev, s->out_ctx,
-		                                             s->out_factory, info->preferred_width,
-		                                             info->preferred_height, info->transparent_background,
-		                                             &s->target);
-		if (xret != XRT_SUCCESS || s->target == nullptr) {
-			U_LOG_W("VK output-device split: could not create the scanout-adapter swapchain (%d)",
-			        (int)xret);
-			reason = "scanout swapchain creation failed";
-		} else {
-			/*
-			 * #2603: on two adapters, a GPU timeout/reset can leave this
-			 * chain's Present blocked inside the scanout driver forever, with
-			 * the app thread holding the compositor lock inside xrEndFrame.
-			 * Bound it: past 5 s the target latches lost, and the session is
-			 * reported lost instead of the app hanging. One adapter returns
-			 * the loss as an error, which #2588 already handles, so the
-			 * default there is no worker; DXR_PRESENT_WEDGE_MS=N opts it in.
-			 */
-			comp_d3d11_target_set_present_bound(s->target, s->same_adapter ? 0 : 5000);
-		}
-	}
+	reason = split_stand_up_out(s, scanout.get(), info->preferred_width, info->preferred_height, &stage_a_token);
 
 	if (reason != nullptr) {
 		split_release_out(s);
@@ -2608,6 +2691,485 @@ comp_hub_d3d11_retire(struct comp_hub_d3d11 **split_ptr, const char *why, const 
 	        short_reason != nullptr ? short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED);
 
 	comp_hub_d3d11_destroy(split_ptr);
+}
+
+
+/*
+ *
+ * #3118: the hub follows the window's screen.
+ *
+ */
+
+//! How often the weave looks at which screen the window is on.
+#define SPLIT_FOLLOW_OBSERVE_NS (100ull * 1000ull * 1000ull)
+
+//! The window (or its top-level) is in a move/size modal loop: a drag or an
+//! edge resize in progress. The dwell restarts while it is.
+static bool
+split_window_in_move_size(HWND hwnd)
+{
+	const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+	if (tid == 0) {
+		return false;
+	}
+	GUITHREADINFO gti = {};
+	gti.cbSize = sizeof(gti);
+	if (!GetGUIThreadInfo(tid, &gti) || (gti.flags & GUI_INMOVESIZE) == 0) {
+		return false;
+	}
+	return gti.hwndMoveSize == hwnd || gti.hwndMoveSize == GetAncestor(hwnd, GA_ROOT);
+}
+
+//! The adapter that scans out @p mon, through the per-hub cache (0 = unresolvable).
+static uint64_t
+split_follow_luid(struct comp_hub_d3d11 *s, HMONITOR mon)
+{
+	if (InterlockedExchange(&s->follow_cache_stale, 0) != 0) {
+		s->follow_cache_n = 0; // a new screen list: monitors may have moved adapters
+	}
+	const uint32_t n = s->follow_cache_n < ARRAYSIZE(s->follow_cache) ? s->follow_cache_n
+	                                                                   : (uint32_t)ARRAYSIZE(s->follow_cache);
+	for (uint32_t i = 0; i < n; i++) {
+		if (s->follow_cache[i].mon == mon) {
+			return s->follow_cache[i].luid;
+		}
+	}
+	wil::com_ptr<IDXGIAdapter> a = xrt::auxiliary::d3d::getScanoutAdapterForMonitor(mon, U_LOGGING_WARN);
+	const uint64_t luid = xrt::auxiliary::d3d::adapterPackedLuid(a.get());
+	const uint32_t slot = s->follow_cache_n % (uint32_t)ARRAYSIZE(s->follow_cache);
+	s->follow_cache[slot].mon = mon;
+	s->follow_cache[slot].luid = luid;
+	s->follow_cache_n++;
+	return luid;
+}
+
+/*!
+ * One observation for the re-home decision, from the app-frame weave (the
+ * thread that already reads the window's rect for the segments). At most every
+ * @ref SPLIT_FOLLOW_OBSERVE_NS: MonitorFromWindow, the head panel's monitor and
+ * a GetGUIThreadInfo; QueryDisplayConfig only for a monitor not seen before.
+ */
+static void
+split_follow_observe(struct comp_hub_d3d11 *s)
+{
+	if (!s->follow_on || s->client_presents || s->hwnd == nullptr) {
+		return;
+	}
+	const uint64_t now = os_monotonic_get_ns();
+	if (s->follow_obs_ns != 0 && now - s->follow_obs_ns < SPLIT_FOLLOW_OBSERVE_NS) {
+		return;
+	}
+	s->follow_obs_ns = now;
+	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(s->head_left, s->head_top, s->panel_w, s->panel_h);
+	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
+	const uint64_t luid = home != nullptr ? split_follow_luid(s, home) : 0;
+	(void)comp_hub_follow_update(&s->follow, luid, split_window_in_move_size(s->hwnd), now);
+}
+
+/*!
+ * The output side, released IN PLACE for a re-home: everything Stage A1 and A2
+ * made on the old adapter, and nothing the session owns. The same order and
+ * the same reasons as split_release_out (zone wish withdrawn before its weaver,
+ * segment DPs before the session DP, the weaver before its device, the context
+ * cleared before the chain so the window is free for the next chain), with
+ * two differences: the screen list is KEPT (the next segment manager is built
+ * from it), and the weaver and the chain are unpublished before they are
+ * destroyed, so the app thread's locked readers see NULL, never freed memory.
+ */
+static void
+split_rehome_release_out(struct comp_hub_d3d11 *s)
+{
+	/*
+	 * The last weave's reads of the producer's ring are still in flight on
+	 * the old device, and the producer forgets every owed release when its
+	 * consumer fence is unbound. Let them land first (bounded: a device that
+	 * does not answer in 100 ms is torn down anyway; the worst case is one
+	 * torn frame, never a fault — the textures are reference-counted).
+	 */
+	if (s->out_dev != NULL && s->out_ctx != NULL) {
+		D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+		ID3D11Query *q = nullptr;
+		if (SUCCEEDED(s->out_dev->CreateQuery(&qd, &q)) && q != nullptr) {
+			s->out_ctx->End(q);
+			s->out_ctx->Flush();
+			const uint64_t t0 = os_monotonic_get_ns();
+			BOOL done = FALSE;
+			while (s->out_ctx->GetData(q, &done, sizeof(done), 0) != S_OK || !done) {
+				if (os_monotonic_get_ns() - t0 > 100ull * U_TIME_1MS_IN_NS) {
+					break;
+				}
+				os_nanosleep(U_TIME_1MS_IN_NS / 2);
+			}
+			q->Release();
+		}
+	}
+	xbridge_share_tap_end(&s->share_tap);
+	s->share_tap_begun = false;
+	os_mutex_lock(&s->dp_mutex);
+	if (s->keep_tracking) {
+		s->keep_tracking = false;
+		split_keep_tracking_off(s->dp);
+	}
+	os_mutex_unlock(&s->dp_mutex);
+	split_overhang_end(s, "the hub moves to another adapter");
+
+	comp_hub_auto_stereo_destroy(&s->auto_stereo);
+	s->auto_held = false;
+	split_release_direct(s);
+	if (s->xbridge != NULL) {
+		comp_xbridge_quiesce(s->xbridge);
+		comp_xbridge_destroy(&s->xbridge);
+	}
+	comp_hub_d3d11_clear_zone_wish(s);
+	comp_d3d11_outcomp_destroy(&s->outcomp);
+	split_release_mask(&s->mask);
+	split_release_mask(&s->wish);
+	s->repaint_mask_srv = NULL;
+	if (s->hud_tex != NULL) {
+		s->hud_tex->Release();
+		s->hud_tex = NULL;
+	}
+	s->hud_live = false;
+	split_release_plane_view(&s->dp_bd_view);
+	split_release_plane_view(&s->dp_mask_view);
+	if (s->dp_input_srv != NULL) {
+		s->dp_input_srv->Release();
+		s->dp_input_srv = NULL;
+	}
+	if (s->dp_input_tex != NULL) {
+		s->dp_input_tex->Release();
+		s->dp_input_tex = NULL;
+	}
+	s->dp_input_w = 0;
+	s->dp_input_h = 0;
+
+	// The segment DPs (one of them may hold the window: a window wholly on
+	// another screen), with no hand-back; the session DP goes right after.
+	if (s->mutexes_init) {
+		os_mutex_lock(&s->seg_mutex);
+		comp_d3d11_segments_set_hwnd_hooks(s->segments, nullptr);
+		comp_d3d11_segments_destroy(&s->segments);
+		memset(&s->seg_pub, 0, sizeof(s->seg_pub));
+		os_mutex_unlock(&s->seg_mutex);
+	}
+
+	os_mutex_lock(&s->dp_mutex);
+	struct xrt_display_processor_d3d11 *dp = s->dp;
+	s->dp = nullptr;
+	os_mutex_unlock(&s->dp_mutex);
+	xrt_display_processor_d3d11_destroy(&dp);
+
+	if (s->out_ctx != NULL) {
+		s->out_ctx->ClearState();
+		s->out_ctx->Flush();
+	}
+	struct comp_d3d11_target *t = s->target;
+	s->target = nullptr;
+	comp_d3d11_target_destroy(&t);
+	if (s->out_factory != NULL) {
+		s->out_factory->Release();
+		s->out_factory = NULL;
+	}
+	if (s->out_ctx != NULL) {
+		s->out_ctx->Release();
+		s->out_ctx = NULL;
+	}
+	if (s->out_dev != NULL) {
+		s->out_dev->Release();
+		s->out_dev = NULL;
+	}
+	if (s->app_ctx4 != NULL) {
+		s->app_ctx4->Release();
+		s->app_ctx4 = NULL;
+	}
+	s->app_dev = NULL;
+	s->app_ctx = NULL;
+	s->app_adapter = NULL;
+
+	// The forward-horizon grid, the residual and the present-count ring
+	// described the old output's vblanks: the new chain re-learns them.
+	comp_d3d11_target_forget_output_grid();
+}
+
+//! Per-output state back to what a fresh Stage A1 leaves (the session's own state is untouched).
+static void
+split_rehome_reset_out_state(struct comp_hub_d3d11 *s)
+{
+	memset(&s->direct, 0, sizeof(s->direct));
+	s->direct.cur = -1;
+	s->ingress_reason = nullptr;
+	s->direct_to_xbridge_failed = false;
+	s->placement_logged = false;
+	s->wire_fmt = 0;
+	s->wire_w = 0;
+	s->wire_h = 0;
+	// A new transport has no slots: the next submit mints a layout generation.
+	s->layout_sig = 0;
+	s->dp_input_fmt = DXGI_FORMAT_UNKNOWN;
+	memset(&s->dp_bd_view, 0, sizeof(s->dp_bd_view));
+	memset(&s->dp_mask_view, 0, sizeof(s->dp_mask_view));
+	memset(&s->mask, 0, sizeof(s->mask));
+	memset(&s->wish, 0, sizeof(s->wish));
+	s->bd_plane_live = false;
+	s->bd_w = 0;
+	s->bd_h = 0;
+	s->bd_handed_w = 0;
+	s->bd_handed_h = 0;
+	s->bd_handed_logged = false;
+	s->outcomp_failed = false;
+	s->l2d_plane_live = false;
+	s->mask_plane_live = false;
+	s->mask_plane_gen = 0;
+	// The new weaver is probed for zones afresh, and gets the wish from scratch.
+	s->zone_dp_state = 0;
+	memset(&s->zone_caps, 0, sizeof(s->zone_caps));
+	s->zone_published = false;
+	InterlockedExchange(&s->zone_reeval_owed, 1);
+	// The segment manager is rebuilt from the kept screen list on the next weave.
+	s->seg_rebuild = false;
+	memset(&s->seg_content_ring, 0, sizeof(s->seg_content_ring));
+	s->keep_tracking = false;
+	memset(&s->cap, 0, sizeof(s->cap));
+	// Lazy transparency / lazy chain: probed again against the new chain.
+	memset(&s->lazy, 0, sizeof(s->lazy));
+	s->lazy_tried = false;
+	s->lazy_frame = 0;
+	memset(&s->chain, 0, sizeof(s->chain));
+	s->chain_tried = false;
+	s->tgt_drift_since_ns = 0;
+	s->tgt_drift_frames = 0;
+}
+
+//! The split gate on (render, @p scanout) with this session's inputs.
+static void
+split_rehome_gate(const struct comp_hub_d3d11 *s,
+                  const struct comp_hub_d3d11_info *info,
+                  const DXGI_ADAPTER_DESC *scanout,
+                  struct comp_split_gate_result *out)
+{
+	struct comp_split_gate_inputs gin = {};
+	gin.requested = comp_split_gate_env_requested();
+	gin.scanout_resolved = true;
+	gin.render_luid = split_luid(s->render_luid);
+	gin.scanout_luid = split_luid(scanout->AdapterLuid);
+	gin.allow_same_adapter = comp_split_gate_env_same_adapter();
+	comp_split_gate_evaluate(&gin, out);
+	if (out->same_adapter && out->split_active && info != nullptr && info->same_adapter_needs_opt_in) {
+		out->split_active = false;
+		out->short_reason = COMP_HUB_REASON_SAME_ADAPTER_OPT_IN;
+	}
+}
+
+/*!
+ * Stand the output side up on @p adapter, in place. On failure everything it
+ * made is released again and the phrase is returned.
+ */
+static const char *
+split_rehome_stand_up(struct comp_hub_d3d11 *s,
+                      const struct comp_hub_d3d11_info *info,
+                      IDXGIAdapter *adapter,
+                      const DXGI_ADAPTER_DESC *desc,
+                      bool same_adapter,
+                      const char *home)
+{
+	split_rehome_reset_out_state(s);
+	s->out_luid = desc->AdapterLuid;
+	wcsncpy_s(s->out_desc, desc->Description, _TRUNCATE);
+	s->same_adapter = same_adapter;
+	s->home = home;
+	// The chain is made at the window's size now (the caller's preferred size
+	// is the session's first one); the drift follow-up keeps it in step after.
+	uint32_t w = info->preferred_width;
+	uint32_t h = info->preferred_height;
+	RECT rc = {};
+	if (s->hwnd != nullptr && GetClientRect(s->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+		w = (uint32_t)(rc.right - rc.left);
+		h = (uint32_t)(rc.bottom - rc.top);
+	}
+	const char *token = nullptr;
+	const char *why = split_stand_up_out(s, adapter, w, h, &token);
+	if (why != nullptr) {
+		split_rehome_release_out(s);
+	}
+	return why;
+}
+
+//! Back to the adapter the hub lived on before this re-home (the target is latched).
+static enum comp_hub_d3d11_rehome_result
+split_rehome_to_previous(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info)
+{
+	comp_hub_follow_done(&s->follow, s->rehome_target, /*reached=*/false, s->rehome_prev);
+	s->rehome_on_target = false;
+	IDXGIAdapter *adapter = nullptr;
+	IDXGIFactory4 *f4 = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void **)&f4)) && f4 != nullptr) {
+		(void)f4->EnumAdapterByLuid(split_luid_from_packed(s->rehome_prev), __uuidof(IDXGIAdapter),
+		                            (void **)&adapter);
+		f4->Release();
+	}
+	DXGI_ADAPTER_DESC desc{};
+	const char *why = "the previous adapter could not be found by LUID";
+	if (adapter != nullptr && SUCCEEDED(adapter->GetDesc(&desc))) {
+		struct comp_split_gate_result gate = {};
+		split_rehome_gate(s, info, &desc, &gate);
+		why = gate.split_active ? split_rehome_stand_up(s, info, adapter, &desc, gate.same_adapter,
+		                                                s->rehome_prev_home)
+		                        : "the placement policy refuses the previous adapter";
+	}
+	if (adapter != nullptr) {
+		adapter->Release();
+	}
+	if (why != nullptr) {
+		U_LOG_W(
+		    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub could not stand up on either adapter "
+		    "(%s); the tier's own legs take the session (#3118)",
+		    COMP_SPLIT_REASON_STAGE_A_FAILED, why);
+		return COMP_HUB_D3D11_REHOME_LOST;
+	}
+	return COMP_HUB_D3D11_REHOME_PREVIOUS;
+}
+
+extern "C" bool
+comp_hub_d3d11_rehome_wanted(struct comp_hub_d3d11 *s, uint64_t *out_target_luid)
+{
+	if (s == nullptr || s->client_presents || s->follow.wanted_luid == 0) {
+		return false;
+	}
+	if (out_target_luid != nullptr) {
+		*out_target_luid = s->follow.wanted_luid;
+	}
+	return true;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info, uint64_t target_luid)
+{
+	if (s == nullptr || info == nullptr || s->client_presents || target_luid == 0) {
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+	if (comp_d3d11_target_is_device_lost(s->target) || comp_d3d11_target_is_present_wedged(s->target)) {
+		// The session is being lost; the device must not be touched.
+		comp_hub_follow_cancel(&s->follow);
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// Resolve again, now: the window may have moved on since the flag rose.
+	bool window_screen = false;
+	wil::com_ptr<IDXGIAdapter> adapter = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+	    s->hwnd, s->head_left, s->head_top, s->panel_w, s->panel_h, /*follow_window=*/true, U_LOGGING_INFO,
+	    &window_screen);
+	DXGI_ADAPTER_DESC desc{};
+	if (!adapter || FAILED(adapter->GetDesc(&desc)) || split_packed(desc.AdapterLuid) != target_luid) {
+		comp_hub_follow_cancel(&s->follow);
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// The same policy as Stage A: DXR_SPLIT_SAME_ADAPTER=0 (or a caller that
+	// needs the same-adapter opt-in) keeps its meaning on the new adapter.
+	struct comp_split_gate_result gate = {};
+	split_rehome_gate(s, info, &desc, &gate);
+	if (!gate.split_active) {
+		U_LOG_W(
+		    "hub placement: the window's screen is scanned out by %08lx:%08lx, but the hub stays on %08lx:%08lx "
+		    "(reason=%s) — not asked again this session (#3118)",
+		    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart,
+		    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+		    gate.short_reason != nullptr ? gate.short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED);
+		comp_hub_follow_done(&s->follow, target_luid, /*reached=*/false, split_packed(s->out_luid));
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// A repaint pacing on the chain outside the lock holds a reference on it,
+	// and a live flip-model chain refuses the next one on this window.
+	if (!comp_d3d11_target_wait_pace_holds(50)) {
+		return COMP_HUB_D3D11_REHOME_BUSY;
+	}
+
+	const char *home = window_screen ? COMP_HUB_HOME_WINDOW_SCREEN : COMP_HUB_HOME_HEAD_PANEL;
+	U_LOG_W(
+	    "hub placement: CHANGED hub=1 hub_dev=%08lx:%08lx -> %08lx:%08lx home=%s reason=%s — the window's screen "
+	    "is scanned out by '%ls'; the hub moves there (#3118)",
+	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+	    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart, home,
+	    COMP_HUB_REASON_WINDOW_SCREEN_ADAPTER, desc.Description);
+
+	const uint64_t t0 = os_monotonic_get_ns();
+	s->rehome_target = target_luid;
+	s->rehome_prev = split_packed(s->out_luid);
+	s->rehome_prev_home = s->home;
+	s->rehome_on_target = true;
+	split_rehome_release_out(s);
+	const char *why = split_rehome_stand_up(s, info, adapter.get(), &desc, gate.same_adapter, home);
+	if (why != nullptr) {
+		U_LOG_W(
+		    "D3D11 hub: the re-home to %08lx:%08lx failed (%s) — back to the previous adapter %08lx:%08lx, "
+		    "not retried this session (#3118)",
+		    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart, why,
+		    (unsigned long)split_luid_from_packed(s->rehome_prev).HighPart,
+		    (unsigned long)split_luid_from_packed(s->rehome_prev).LowPart);
+		return split_rehome_to_previous(s, info);
+	}
+	U_LOG_I("#3118 hub re-home: stage A1 on the new adapter took %.1f ms",
+	        (double)(os_monotonic_get_ns() - t0) / 1.0e6);
+	return COMP_HUB_D3D11_REHOME_TARGET;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome_fallback(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info)
+{
+	if (s == nullptr || info == nullptr || s->rehome_target == 0) {
+		return COMP_HUB_D3D11_REHOME_LOST;
+	}
+	U_LOG_W(
+	    "D3D11 hub: the re-home to %08lx:%08lx stood up but could not be wired — back to the previous adapter "
+	    "%08lx:%08lx, not retried this session (#3118)",
+	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+	    (unsigned long)split_luid_from_packed(s->rehome_prev).HighPart,
+	    (unsigned long)split_luid_from_packed(s->rehome_prev).LowPart);
+	split_rehome_release_out(s);
+	return split_rehome_to_previous(s, info);
+}
+
+extern "C" void
+comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *s)
+{
+	if (s == nullptr) {
+		return;
+	}
+	// The new weaver has seen nothing of the session: its state, as a
+	// swapped-in DP gets it (split_seg_swap_primary_cb), and the lens under
+	// the same gates as every other request.
+	os_mutex_lock(&s->dp_mutex);
+	if (s->dp != nullptr) {
+		if (s->eye_tracking_mode_set) {
+			xrt_display_processor_d3d11_set_eye_tracking_mode(s->dp, s->eye_tracking_mode);
+		}
+		if (s->atlas_encoding_set) {
+			xrt_display_processor_d3d11_set_atlas_encoding(s->dp, s->atlas_encoding);
+		}
+		xrt_display_processor_d3d11_request_display_mode(s->dp, split_lens_3d(s) && !split_primary_gate_2d(s));
+	}
+	os_mutex_unlock(&s->dp_mutex);
+	if (s->auto_cfg_set && s->auto_stereo == nullptr) {
+		s->auto_stereo = comp_hub_auto_stereo_create(&s->auto_cfg);
+		s->auto_2d_on = s->auto_stereo != nullptr && s->auto_cfg.auto_2d;
+	}
+	if (s->rehome_on_target) {
+		comp_hub_follow_done(&s->follow, s->rehome_target, /*reached=*/true, split_packed(s->out_luid));
+		s->rehomes++;
+	} else {
+		comp_hub_follow_cancel(&s->follow);
+		s->follow.home_luid = split_packed(s->out_luid);
+	}
+	s->rehome_target = 0;
+	s->follow_obs_ns = 0;
+	s->diag_window_ns = os_monotonic_get_ns();
+}
+
+extern "C" uint32_t
+comp_hub_d3d11_rehome_count(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? s->rehomes : 0;
 }
 
 
@@ -5658,6 +6220,10 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		s->no_slot++;
 		return false;
 	}
+	// #3118: which screen is the window on now (app frames; ~10 Hz).
+	if (s != nullptr && !is_repaint) {
+		split_follow_observe(s);
+	}
 	// Lazy present chain: the DIRECT ingress runs no alpha probe, so a frame
 	// there counts as carrying alpha (back to composed, if ever opaque; a
 	// repaint may do that too).
@@ -6171,6 +6737,18 @@ comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *s)
 	return ((uint64_t)(uint32_t)s->out_luid.HighPart << 32) | (uint64_t)(uint32_t)s->out_luid.LowPart;
 }
 
+extern "C" uint64_t
+comp_hub_d3d11_get_render_luid(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? split_packed(s->render_luid) : 0;
+}
+
+extern "C" const char *
+comp_hub_d3d11_get_home(struct comp_hub_d3d11 *s)
+{
+	return (s != nullptr && s->home != nullptr) ? s->home : COMP_HUB_HOME_HEAD_PANEL;
+}
+
 extern "C" void *
 comp_hub_d3d11_get_consumer_fence_handle(struct comp_hub_d3d11 *s)
 {
@@ -6245,13 +6823,14 @@ comp_hub_d3d11_log_placement(struct comp_hub_d3d11 *s, const char *producer)
 		return;
 	}
 	U_LOG_W(
-	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s%s%s — weave/present on "
-	    "the D3D11 hub's own device (#2317 P2a; %s ring deposit%s)",
+	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s%s%s home=%s — weave/present "
+	    "on the D3D11 hub's own device (#2317 P2a; %s ring deposit%s)",
 	    (unsigned long)s->render_luid.HighPart, (unsigned long)s->render_luid.LowPart,
 	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
 	    s->direct.active ? "direct" : "xbridge", why != nullptr ? " ingress_reason=" : "",
 	    why != nullptr ? why : "", s->route_reason != nullptr ? " reason=" : "",
-	    s->route_reason != nullptr ? s->route_reason : "", producer != nullptr ? producer : "?",
+	    s->route_reason != nullptr ? s->route_reason : "",
+	    s->home != nullptr ? s->home : COMP_HUB_HOME_HEAD_PANEL, producer != nullptr ? producer : "?",
 	    s->direct.active ? (s->direct.km ? ", keyed-mutex mode" : ", fence mode")
 	                     : "; DXR_HUB_INGRESS=direct opts in to DIRECT on one adapter");
 }
@@ -6689,6 +7268,10 @@ comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *s,
 		return;
 	}
 	s->auto_2d_on = cfg->auto_2d;
+	// #3118: kept, so a re-home can re-create the unit on its new device.
+	s->auto_cfg = *cfg;
+	s->auto_cfg_set = true;
+	s->auto_source = source;
 	U_LOG_W(
 	    "legacy auto-stereo: ON for this legacy session (%s) — automatic 2D %s, automatic re-convergence %s "
 	    "(max shift %.3f, far content <= %.3f behind, near content <= %.3f in front, fractions of the eye "
@@ -6698,6 +7281,44 @@ comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *s,
 }
 
 #else /* !(XRT_OS_WINDOWS && XRT_HAVE_D3D11) */
+
+extern "C" bool
+comp_hub_d3d11_rehome_wanted(struct comp_hub_d3d11 *split, uint64_t *out_target_luid)
+{
+	(void)split;
+	(void)out_target_luid;
+	return false;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info, uint64_t target_luid)
+{
+	(void)split;
+	(void)info;
+	(void)target_luid;
+	return COMP_HUB_D3D11_REHOME_DECLINED;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome_fallback(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info)
+{
+	(void)split;
+	(void)info;
+	return COMP_HUB_D3D11_REHOME_LOST;
+}
+
+extern "C" void
+comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+}
+
+extern "C" uint32_t
+comp_hub_d3d11_rehome_count(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
+}
 
 extern "C" void
 comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *split,
@@ -7228,6 +7849,20 @@ comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *split)
 {
 	(void)split;
 	return 0;
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_render_luid(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
+}
+
+extern "C" const char *
+comp_hub_d3d11_get_home(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return "head_panel";
 }
 
 extern "C" void *

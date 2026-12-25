@@ -21,6 +21,8 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		comp_xbridge STATIC
 		comp_split_gate.c
 		comp_split_gate.h
+		comp_hub_follow.c
+		comp_hub_follow.h
 		comp_xbridge.cpp
 		comp_xbridge.h
 		comp_xbridge_plane_policy.h

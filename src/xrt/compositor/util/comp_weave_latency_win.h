@@ -496,6 +496,31 @@ struct weave_latency_log
 		po_win_n = 0;
 	}
 
+	/*!
+	 * #3118: the window's chain moved to another OUTPUT (the hub re-homed to
+	 * the adapter of the window's new screen). The vblank grid, the realised
+	 * residual and the present-count ring all describe the old output's
+	 * vblanks, and SyncRefreshCount is per output, so the next statistics
+	 * must start a new grid rather than difference against the old one.
+	 * Re-learned from the new chain's first statistics.
+	 */
+	void
+	grid_forget()
+	{
+		po_gate_reset();
+		ring_count = 0;
+		ring_head = 0;
+		measured_r_ns = 0;
+		measured_r_qpc = 0;
+		last_sync_qpc = 0;
+		last_sync_refresh = 0;
+		refresh_period_qpc = 0;
+		headroom_qpc = 0;
+		headroom_repaint_qpc = 0;
+		pending_horizon_ns = 0;
+		pending_horizon_base_qpc = 0;
+	}
+
 	void
 	po_gate_reset()
 	{
@@ -1318,6 +1343,15 @@ struct late_weave_governor
 			effective = base;
 		}
 		return base;
+	}
+
+	//! #3118: the chain moved to another output; its SyncRefreshCount is
+	//! not this one's. The period keeps adapting from the new statistics.
+	void
+	grid_forget()
+	{
+		last_sync_qpc = 0;
+		last_sync_refresh = 0;
 	}
 
 	void
