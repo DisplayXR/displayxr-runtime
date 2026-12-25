@@ -923,6 +923,12 @@ outcomp_probe_init(struct comp_d3d11_outcomp *oc)
 	return true;
 }
 
+extern "C" bool
+comp_d3d11_outcomp_alpha_probe_init(struct comp_d3d11_outcomp *oc)
+{
+	return oc != nullptr && outcomp_probe_init(oc);
+}
+
 extern "C" void
 comp_d3d11_outcomp_alpha_probe_record(struct comp_d3d11_outcomp *oc, void *srv_ptr, uint32_t content_w, uint32_t content_h)
 {
