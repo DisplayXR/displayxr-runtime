@@ -81,6 +81,7 @@ set(tests
     tests_comp_late_weave_adapt
     tests_comp_residual_window
     tests_comp_weave_present_feedback
+    tests_comp_weave_pf_publish
     tests_comp_weave_stage_stats
     tests_comp_feedback_pace
     tests_comp_late_weave_depth
@@ -1792,6 +1793,8 @@ target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_D
 target_include_directories(
 	tests_comp_weave_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 )
+# XR_DXR_weave v24: the published prediction + display times (desktop-Linux route). Header-only.
+target_include_directories(tests_comp_weave_pf_publish PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # Android weave route: per-stage timing window + handler-thread nice ladder. Header-only.
 target_include_directories(tests_comp_weave_stage_stats PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: feedback pacing (wait / slip / backoff). Header-only.

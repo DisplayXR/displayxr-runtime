@@ -546,13 +546,13 @@ the refresh rate, so a constant is wrong in both directions at once.
 | | |
 |---|---|
 | what an entry says | "the frame for which you returned `fenceValue` F was presented at time T" — F from an **earlier** submit on this session, never the one carrying the report |
-| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`. Report the vertical blank at which the frame's flip was latched, never the time `Present` was called. A caller holding another clock does not send it |
+| clock | the platform monotonic clock, nanoseconds: `CLOCK_MONOTONIC` on Android (what the platform's frame-timing callbacks report); on Windows (v22) `QueryPerformanceCounter` scaled to nanoseconds (`ticks * 1e9 / QueryPerformanceFrequency`), the clock of `DXGI_FRAME_STATISTICS::SyncQPCTime`; on desktop Linux (v25) `CLOCK_MONOTONIC` (the runtime's `os_monotonic_get_ns`). Report the vertical blank at which the frame's flip was latched, never the time `Present` was called. On desktop Linux that is the time the first pixel left for the panel: Wayland `wp_presentation_feedback.presented` (with the compositor's presentation clock `CLOCK_MONOTONIC`, `wp_presentation.clock_id`), or `VK_EXT_present_timing` `VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT` in the `CLOCK_MONOTONIC` time domain or calibrated to it; never a CPU wake-up, a frame callback or a swap-return time. A caller holding another clock does not send it |
 | which frames | only frames the platform actually reported a present time for. A dropped or replaced frame is never reported; no estimates |
 | how many, how often | 0..4 entries per submit, each frame at most once, any order, any lag (the runtime remembers the last 64 submits). A caller may stop and resume at any time |
 | failure | none. An unusable entry (unknown or already-reported `fenceValue`, a time not after the weave start, an interval above 500 ms) is counted and dropped. Only `entryCount` > 4 is `XR_ERROR_VALIDATION_FAILURE` |
 | who predicts | **the runtime.** The caller hands over raw timestamps; it never sends a latency, a filtered value or a guess |
-| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` on Android, `>= 22` on Windows, says the reports are used |
-| platforms | acted on by the **Android** engine and, from v22, the **Windows** D3D11 service. macOS and desktop Linux validate `entryCount` and ignore the entries |
+| capability | no gate to send (an older runtime skips the unknown struct). `extensionVersion >= 21` on Android, `>= 22` on Windows, `>= 25` on desktop Linux, says the reports are used |
+| platforms | acted on by the **Android** engine, from v22 the **Windows** D3D11 service, and from v25 the **desktop-Linux** engine (the service's `comp_multi` dma-buf / `OPAQUE_FD` route). macOS validates `entryCount` and ignores the entries |
 
 **What the Android engine does** (`comp_multi_weave_android.c`, pure logic in
 `compositor/util/comp_weave_present_feedback.h`):
@@ -607,20 +607,21 @@ initialised to `XR_FALSE`. After the call:
 | field | meaning |
 |---|---|
 | `valid` | `XR_TRUE`: the three values below are this submit's prediction. `XR_FALSE`: no prediction; all three are 0 and the caller keeps its own horizon |
-| `displayTime` | predicted scan-out of THIS submit's woven frame: the same predicted vertical blank the display processor was given for this weave (Windows: the grid predictor by default; Android: the queue-aware target, else the grid's, else the median) |
+| `displayTime` | predicted scan-out of THIS submit's woven frame: the same predicted vertical blank the display processor was given for this weave (Windows and desktop Linux: the grid predictor by default; Android: the queue-aware target, else the grid's, else the median) |
 | `nextDisplayTime` | predicted scan-out of the session's NEXT submit: `displayTime + refreshPeriod * k`, where `k` is the session's typical frame interval in refreshes: the median of the last 15 intervals between the starts of its frames, rounded to the nearest whole period, at least 1. The submits of one frame split over several submits (`firstChunk`) count once; an interval above 250 ms is a pause and is not counted. With no period it is `displayTime` plus that median interval (or `displayTime` while there is none) |
 | `refreshPeriod` | the panel period behind the prediction (the vsync grid's, or the queue-aware target's own; on Windows the panel's nominal period when the grid has none yet), 0 = unknown |
 | clock | **XrTime**, the runtime's OpenXR time (the clock of `xrWaitFrame`'s `predictedDisplayTime` and `xrLocateViews`), *not* the present-feedback clock. The service predicts on the platform monotonic clock (the clock the reports are compared on); the runtime converts it to XrTime exactly as it converts every other time it hands out |
 
 **When `valid` is `XR_FALSE`.** Until a present report has been accepted (and again after the
 reports stop for a second); when the prediction is out of the runtime's bounds and so not
-published; with present feedback switched off (`DXR_WEAVE_PRESENT_FEEDBACK=0` on Windows,
-`debug.dxr.weave_present_feedback=0` on Android); on a refused submit; and always on the macOS
-and desktop-Linux engines, which do not act on present feedback. The caller then falls back to
-its own horizon, which is the pre-v23 behaviour.
+published; with present feedback switched off (`DXR_WEAVE_PRESENT_FEEDBACK=0` on Windows and
+desktop Linux, `debug.dxr.weave_present_feedback=0` on Android); on a refused submit; always on
+the macOS engine, which does not act on present feedback; and on desktop-Linux runtimes before
+v25. The caller then falls back to its own horizon, which is the pre-v23 behaviour.
 
-**Platforms.** Filled by the **Windows** D3D11 service and the **Android** engine (both the
-plain submit and the v20 `sync_file` submit). macOS and desktop Linux: `valid = XR_FALSE`.
+**Platforms.** Filled by the **Windows** D3D11 service, the **Android** engine (both the
+plain submit and the v20 `sync_file` submit) and, from v25, the **desktop-Linux** engine (the
+dma-buf submit and the `OPAQUE_FD` submit). macOS: `valid = XR_FALSE`.
 
 **Compatibility.** A caller that does not chain the struct sends and receives the same
 information as before. A pre-v23 runtime leaves the unknown output struct untouched, which is
@@ -1409,8 +1410,11 @@ it keeps such an overlay off the wire there instead.
 | 23 | `XrWeaveOutputDisplayTimeDXR` (out, per submit): the predicted scan-out of this submit's woven frame and of the session's next submit, as XrTime, plus the refresh period behind it (§5b-display-time). It is the prediction already published to the display processor from present feedback, so a caller can give its content the real display time of its next frame instead of a fixed look-ahead. Windows D3D11 service and Android; `valid = XR_FALSE` elsewhere and before any present report is accepted. |
 
 | 24 | `XrWeaveSubmitInputFenceDXR` (in, per submit) and `xrWeaveGetInputFenceDXR`: a fenced input ring on the Windows D3D11 service (§5b-input-fence). The caller rotates 2 or 3 inputs without keyed mutexes and signals a runtime-created shared fence after writing each; the runtime checks it once and never waits, reusing the previous output for an input that is not ready. Windows only. |
+| 25 | No new structure: v21's `XrWeaveSubmitPresentFeedbackDXR` is **acted on by the desktop-Linux engine** (`comp_multi_weave_linux_present_feedback`), with present times on `CLOCK_MONOTONIC` in nanoseconds (the first-pixel time: `wp_presentation` `presented`, or `VK_EXT_present_timing` `IMAGE_FIRST_PIXEL_OUT`). Each submit stamps its weave start against the `fenceValue` it returns; before `process_atlas` the engine hands the Vulkan display processor's `set_predicted_scanout` slot the vertical blank the weave is predicted to hit (the grid by default, `DXR_WEAVE_PF_QUEUE=1` the queue-aware target, `DXR_WEAVE_PF_GRID=0` the median), and v23's `XrWeaveOutputDisplayTimeDXR` is filled on the dma-buf and `OPAQUE_FD` submits. Kill switch `DXR_WEAVE_PRESENT_FEEDBACK=0` in the service's environment. Before v25 the desktop-Linux engine accepted the reports and ignored them, and returned `valid = XR_FALSE`. |
 
 **v24 is a gate to send**: chain `XrWeaveSubmitInputFenceDXR` only on `extensionVersion >= 24` and after `xrWeaveGetInputFenceDXR` succeeded; an older runtime would try to acquire a keyed mutex the input does not have.
+
+**v25 needs no gate to send**: an older desktop-Linux runtime accepts the struct and ignores it.
 
 **v23 needs no gate to send**: initialise `valid` to `XR_FALSE`; a pre-v23 runtime leaves it so.
 

@@ -8124,7 +8124,7 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	// v12 §5e: no woven origin unless the D3D11 service reports one (ADR-060 R3).
 	memset(out_origin, 0, sizeof(*out_origin));
 	// v23: no predicted display time unless the engine published one for this
-	// weave (Windows D3D11 service, Android); macOS / desktop Linux never do.
+	// weave (Windows D3D11 service, Android, desktop Linux); macOS never does.
 	memset(out_display_time, 0, sizeof(*out_display_time));
 	// XR_DXR_weave v19 cheap split signal: 0 = woven by one display processor
 	// (every platform but the D3D11 service, every window on one screen).
@@ -8404,9 +8404,12 @@ ipc_handle_weave_submit(volatile struct ipc_client_state *ics,
 	*out_height = h;
 	*out_fence_value = fv;
 	*out_eyes = eyes;
-#ifdef XRT_OS_ANDROID
+#if defined(XRT_OS_ANDROID)
 	// v23: the display time published to the DP for this weave, and the next submit's.
 	comp_multi_weave_android_get_display_time(ics->xc, out_display_time);
+#elif defined(XRT_OS_LINUX_DESKTOP)
+	// v23: the same on the desktop-Linux engine (the OPAQUE_FD stage-A submit).
+	comp_multi_weave_linux_get_display_time(ics->xc, out_display_time);
 #endif
 	// Stereo camera A2: this uid presents woven 3D (the front-camera gate).
 	ics->last_weave_ns = (int64_t)os_monotonic_get_ns();
@@ -8467,12 +8470,12 @@ ipc_handle_weave_cursor_request(volatile struct ipc_client_state *ics, const str
 /*
  *
  * XR_DXR_weave v21: present feedback. A present-owner reports when earlier
- * woven frames of this session were presented; the Android weave engine turns
- * that into the #206 weave->scanout horizon it publishes to its display
- * processor. Applied at once (it describes EARLIER submits, so there is
- * nothing to stage). Only a caller that chained
- * XrWeaveSubmitPresentFeedbackDXR sends it. Every other platform's engine
- * has no use for it: accepted, ignored.
+ * woven frames of this session were presented; the Android, Windows D3D11
+ * service (v22) and desktop-Linux weave engines turn that into the #206
+ * weave->scanout horizon they publish to their display processor. Applied at
+ * once (it describes EARLIER submits, so there is nothing to stage). Only a
+ * caller that chained XrWeaveSubmitPresentFeedbackDXR sends it. Every other
+ * platform's engine (macOS) has no use for it: accepted, ignored.
  *
  */
 
@@ -8504,6 +8507,11 @@ ipc_handle_weave_present_feedback(volatile struct ipc_client_state *ics,
 	if (ics->server != NULL && comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
 		comp_d3d11_service_weave_present_feedback(ics->xc, feedback);
 	}
+#elif defined(XRT_OS_LINUX_DESKTOP) && defined(COMP_MULTI_HAVE_WEAVE)
+	// Desktop Linux (the browser presents the woven dma-buf itself): present
+	// times are CLOCK_MONOTONIC ns of the first pixel (wp_presentation
+	// `presented`, VK_EXT_present_timing IMAGE_FIRST_PIXEL_OUT).
+	comp_multi_weave_linux_present_feedback(ics->xc, feedback);
 #endif
 	return XRT_SUCCESS;
 }
@@ -8866,6 +8874,7 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
                                uint64_t *out_fence_value,
                                struct xrt_eye_positions *out_eyes,
                                struct ipc_weave_woven_origin *out_origin,
+                               struct xrt_weave_display_time *out_display_time,
                                uint32_t max_release_fence_count,
                                xrt_graphics_sync_handle_t *out_release_fences,
                                uint32_t *out_release_fence_count,
@@ -8880,6 +8889,8 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
 	*out_fence_value = 0;
 	U_ZERO(out_eyes);
 	U_ZERO(out_origin);
+	// v23: no predicted display time unless the engine published one for this weave.
+	U_ZERO(out_display_time);
 	*out_release_fence_count = 0;
 
 #ifdef XRT_OS_LINUX_DESKTOP
@@ -9006,6 +9017,9 @@ ipc_handle_weave_submit_dmabuf(volatile struct ipc_client_state *ics,
 	out_origin->logical_x = woven.logical_x;
 	out_origin->logical_y = woven.logical_y;
 	out_origin->logical_scale = woven.logical_scale;
+	// v23: the display time published to the DP for this weave, and the next
+	// submit's (from the caller's present feedback; valid 0 until it reports).
+	comp_multi_weave_linux_get_display_time(ics->xc, out_display_time);
 	return XRT_SUCCESS;
 #else
 	// No desktop-Linux weave engine in this build (every other platform, and
