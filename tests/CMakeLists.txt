@@ -552,6 +552,14 @@ if(TARGET cli_report)
 	list(APPEND tests tests_cli_report)
 endif()
 
+# ADR-053 P5 (Android `:conversion`): the conversion link -- wire framing +
+# descriptor passing, and client -> server -> core -> sim provider -> back over
+# a socketpair (SHM buffers). POSIX desktop; the Android build compiles the same
+# link with AHardwareBuffers.
+if(TARGET conv_link AND TARGET sim_conversion_static)
+	list(APPEND tests tests_conv_link)
+endif()
+
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
 	target_link_libraries(${testname} PRIVATE xrt-external-catch2)
@@ -2448,6 +2456,11 @@ target_include_directories(tests_lift_mailbox PRIVATE ${PROJECT_SOURCE_DIR}/src/
 # its own entry point (sim_conversion_static): no dlopen, no registry, no GPU.
 target_link_libraries(tests_sim_conversion PRIVATE sim_conversion_static displayxr::conversion_store)
 set_target_properties(tests_sim_conversion PROPERTIES CXX_STANDARD 17)
+
+if(TARGET tests_conv_link)
+	target_link_libraries(tests_conv_link PRIVATE displayxr::conversion_link sim_conversion_static)
+	set_target_properties(tests_conv_link PROPERTIES CXX_STANDARD 17)
+endif()
 
 # ADR-057 S1 + S2: the remote conversion provider (remote_conversion_static)
 # against tests/conv_remote_test_server.py, a stdlib-only contract-v1 endpoint

@@ -558,6 +558,8 @@ jobs:
 
       - name: Inspect APK contents (${{ matrix.variant }})
         if: steps.build.outcome == 'success'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
           APK=$(find src/xrt/targets/openxr_android/build/outputs/apk/release -name '*.apk' | head -1)
@@ -699,6 +701,45 @@ jobs:
           # finds it by file name on its layer search path, so the exact name
           # is the contract (libVkLayer*.so).
           need libVkLayer_DXR_queue_lock.so "VkLayer_DXR_queue_lock dropped out of the CMake target list"
+          # ADR-053 P5 (docs/roadmap/android-lift.md): the `:conversion`
+          # process's core + link server, and the reference conversion provider
+          # the loader finds by its libdxrc<NNN>_ name.
+          need libdisplayxr-conversion.so "the :conversion service (ConversionService) loads it"
+          need libdxrc250_sim_conversion.so "drv_sim_conversion_plugin dropped out of the CMake target list"
+          # Both must export exactly what their loaders look for, and the
+          # provider must not export the runtime's aux symbols (#496).
+          READELF=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | head -1)
+          if [ -n "$READELF" ]; then
+            tmpd=$(mktemp -d)
+            unzip -q -o "$APK" 'lib/arm64-v8a/libdxrc250_sim_conversion.so' 'lib/arm64-v8a/libdisplayxr-conversion.so' -d "$tmpd"
+            exports=$("$READELF" --dyn-syms --wide "$tmpd/lib/arm64-v8a/libdxrc250_sim_conversion.so" | awk '$5=="GLOBAL" && $7!="UND" {print $8}' | sed 's/@.*//' | sort -u)
+            if [ "$exports" != "xrtConversionPluginNegotiate" ]; then
+              echo "::error::libdxrc250_sim_conversion.so must export exactly xrtConversionPluginNegotiate, got: $(echo $exports)"
+              exit 1
+            fi
+            echo "  ok: libdxrc250_sim_conversion.so exports only xrtConversionPluginNegotiate"
+            # Read once into a variable: a `readelf | grep -q` pipe fails under
+            # pipefail when grep exits early and readelf takes SIGPIPE.
+            jni_syms=$("$READELF" --dyn-syms --wide "$tmpd/lib/arm64-v8a/libdisplayxr-conversion.so")
+            for sym in nativeStart nativeServe nativeSummary; do
+              if ! grep -q "Java_org_freedesktop_monado_openxr_1runtime_ConversionNative_${sym}" <<<"$jni_syms"; then
+                echo "::error::libdisplayxr-conversion.so does not export the JNI entry ConversionNative.${sym} (ConversionNative.kt would throw UnsatisfiedLinkError)"
+                exit 1
+              fi
+            done
+            echo "  ok: libdisplayxr-conversion.so exports the ConversionNative JNI entries"
+            rm -rf "$tmpd"
+          else
+            echo "::warning::no llvm-readelf under \$ANDROID_NDK_HOME: export checks skipped"
+          fi
+          # The service must run in its own process behind the signature permission.
+          manifest_tree=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
+          if ! grep -q 'ConversionService' <<<"$manifest_tree" || ! grep -q '":conversion"' <<<"$manifest_tree" ||
+             ! grep -q 'org.displayxr.permission.CONVERSION' <<<"$manifest_tree"; then
+            echo "::error::the manifest does not declare ConversionService in :conversion behind org.displayxr.permission.CONVERSION"
+            exit 1
+          fi
+          echo "  ok: ConversionService declared (:conversion, signature permission)"
 
           if [ "${{ matrix.variant }}" = "neutral" ]; then
             # ADR-019 guard for the vendor-neutral APK. Note this is the EXACT

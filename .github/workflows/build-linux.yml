@@ -145,6 +145,14 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ctest --test-dir build -R "^tests_(get_catalog|get_posix|cli_catalog)$" --output-on-failure
 
+      - name: Conversion link unit tests (ADR-053 P5, Android `:conversion`)
+        # The wire Android's `:conversion` service speaks, run end to end on the
+        # host: client -> socketpair -> link server -> conversion core -> the
+        # sim provider -> back, with shared-memory buffers standing in for
+        # AHardwareBuffers (docs/roadmap/android-lift.md).
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: ctest --test-dir build -R "^tests_conv_link$" --output-on-failure
+
       - name: dxr-get is not a test-root-key build, and runs
         # Same assertion as build-windows.yml: a dxr-get compiled with
         # DXR_GET_TEST_ROOT_KEY trusts a throwaway catalog key and must never

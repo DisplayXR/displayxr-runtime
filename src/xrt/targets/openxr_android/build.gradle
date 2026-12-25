@@ -429,9 +429,14 @@ android {
             // ADR-034). CMake emits libdxri100_touch_input.so and the input
             // loader scans this APK's lib dir for the libdxri<NNN>_ prefix,
             // exactly as the DP loader does for libdxrp.
+            // displayxr-conversion + drv_sim_conversion_plugin (ADR-053 P5): the
+            // `:conversion` process's core and the reference conversion provider
+            // (libdxrc250_sim_conversion.so, inert unless
+            // debug.xrt.DXR_CONV_SIM_CONVERSION_ENABLE=1). Only ConversionService
+            // loads either; docs/roadmap/android-lift.md.
             cmake.targets "openxr_displayxr", "displayxr-service",
                 "drv_sim_display_plugin", "drv_touch_input_plugin", "displayxr-diag",
-                "VkLayer_DXR_queue_lock"
+                "VkLayer_DXR_queue_lock", "displayxr-conversion", "drv_sim_conversion_plugin"
 
             // Cross-building Android on a host that has a system cJSON
             // (e.g. macOS `brew install cjson`, Linux `libcjson-dev`) leaks the

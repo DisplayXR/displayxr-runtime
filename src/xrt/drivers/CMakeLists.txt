@@ -812,6 +812,11 @@ if(XRT_HAVE_LINUX AND NOT ANDROID)
 	endif()
 endif()
 
+# The sim-conversion provider below also builds for Android, so it sits
+# outside the desktop-only input-provider blocks: close them here and reopen
+# them after it.
+endif() # XRT_FEATURE_OPENXR AND NOT ANDROID — input-provider plug-in blocks (part 1)
+
 ####
 # DisplayXR-SimConversion conversion-provider plug-in (ADR-053; discovery
 # spec §6.1). The hardware-free reference provider: every task of the v1
@@ -820,13 +825,15 @@ endif()
 # ProbeOrder 250; probe() declines unless setting ENABLE=1, so staging its
 # manifest is harmless. Same build model as sim-input: XRT_USING_RUNTIME_DLL +
 # runtime import lib on Windows/macOS, self-contained static aux + a
-# single-symbol version script on ELF. Android (libdxrc250_sim_conversion.so)
-# lands with the Android conversion loader.
+# single-symbol version script on ELF. Android: libdxrc250_sim_conversion.so in
+# the runtime APK, loaded only by the `:conversion` process (ADR-053 P5,
+# docs/roadmap/android-lift.md); ENABLE comes from the
+# debug.xrt.DXR_CONV_SIM_CONVERSION_ENABLE property there, so shipping it is
+# inert until a tester sets it.
 #
 # sim_conversion_static: the same sources as an OBJECT library WITHOUT
 # XRT_USING_RUNTIME_DLL, so tests link the provider's own entry point
 # statically (no dlopen, no registry) — tests/tests_sim_conversion.cpp.
-if(NOT ANDROID)
 set(SIM_CONVERSION_SOURCES
 	sim_conversion/sim_conv_plugin.c
 	sim_conversion/sim_conv_synth.c
@@ -849,7 +856,7 @@ endif()
 
 if(XRT_FEATURE_OPENXR)
 add_library(drv_sim_conversion_plugin SHARED ${SIM_CONVERSION_SOURCES})
-if(XRT_HAVE_LINUX)
+if(XRT_HAVE_LINUX OR ANDROID)
 	target_link_libraries(drv_sim_conversion_plugin PRIVATE xrt-interfaces aux_util aux_os)
 else()
 	target_compile_definitions(drv_sim_conversion_plugin PRIVATE XRT_USING_RUNTIME_DLL)
@@ -868,14 +875,26 @@ if(WIN32)
 	target_link_libraries(drv_sim_conversion_plugin PRIVATE d3d11 dxgi)
 endif()
 # LINKER_LANGUAGE CXX: the D3D11 import path and parts of aux are C++.
-set_target_properties(drv_sim_conversion_plugin PROPERTIES
-	OUTPUT_NAME "DisplayXR-SimConversion"
-	PREFIX ""
-	LINKER_LANGUAGE CXX
-	C_VISIBILITY_PRESET hidden
-	CXX_VISIBILITY_PRESET hidden
-	VISIBILITY_INLINES_HIDDEN ON
-	)
+if(ANDROID)
+	# Convention-driven discovery: the conversion loader scans the runtime
+	# APK's lib dir for libdxrc<NNN>_<id>.so, NNN = ProbeOrder (250: FALLBACK).
+	set_target_properties(drv_sim_conversion_plugin PROPERTIES
+		OUTPUT_NAME "dxrc250_sim_conversion"
+		LINKER_LANGUAGE CXX
+		C_VISIBILITY_PRESET hidden
+		CXX_VISIBILITY_PRESET hidden
+		VISIBILITY_INLINES_HIDDEN ON
+		)
+else()
+	set_target_properties(drv_sim_conversion_plugin PROPERTIES
+		OUTPUT_NAME "DisplayXR-SimConversion"
+		PREFIX ""
+		LINKER_LANGUAGE CXX
+		C_VISIBILITY_PRESET hidden
+		CXX_VISIBILITY_PRESET hidden
+		VISIBILITY_INLINES_HIDDEN ON
+		)
+endif()
 
 # Single-symbol export filter: xrtConversionPluginNegotiate only.
 if(APPLE)
@@ -892,13 +911,17 @@ if(WIN32)
 		RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}/plugins COMPONENT Runtime
 		LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}/plugins COMPONENT Runtime
 		)
-else()
+elseif(NOT ANDROID)
 	install(
 		TARGETS drv_sim_conversion_plugin
 		LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/displayxr/plugins COMPONENT Runtime
 		)
 endif()
 
+# The model pack and dev staging below are desktop-only: Android has no model
+# store yet (conversion-provider-discovery.md §5), and the sim's default
+# outputs need no pack.
+if(NOT ANDROID)
 # ADR-053 P4 (#2108): the fake model pack the sim's DOWNLOAD_MS knob fetches
 # through the host's model store ("sim/fake": one 1 KiB blob served from a
 # relative file:// base next to the DLL). Generated, so its sha256 is computed
@@ -955,8 +978,11 @@ if(XRT_HAVE_LINUX)
 		VERBATIM
 		)
 endif()
-endif() # XRT_FEATURE_OPENXR
-endif() # NOT ANDROID — DisplayXR-SimConversion block
+endif() # NOT ANDROID — model pack + dev staging
+endif() # XRT_FEATURE_OPENXR — DisplayXR-SimConversion block
+
+# Back inside the desktop-only input-provider blocks (opened above sim-input).
+if(XRT_FEATURE_OPENXR AND NOT ANDROID)
 
 ####
 # DisplayXR-RemoteConversion conversion-provider plug-in (ADR-057 S2): the
