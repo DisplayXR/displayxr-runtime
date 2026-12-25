@@ -714,6 +714,17 @@ not built.
   hub_dev=<old> -> <new> home=... reason=window_screen_adapter` WARN, then the normal placement
   line. A failed move falls back to the previous adapter and latches the target (one WARN, never
   retried); failing that too, the tier retires the hub to its own legs.
+- **Lazy transparency on segments.** A window on a screen other than the head panel is woven by
+  that screen's segment DP (the frame is split even when the window is wholly there), and on such
+  a frame the hub used to skip the alpha probe, count the content as carrying alpha, and never
+  tell a segment DP `set_transparency_active`: a transparency-capable window there kept the
+  composed chain and its segment DP's transparency work all session. Now the hub probes and judges
+  split frames like whole ones (the probe reads the whole content rect, before any segment's
+  crop), and the verdict reaches every DP that weaves: segment DPs are fed it through
+  `comp_d3d11_segments_frame::transparency_active` (change-only, a new DP brought to it before its
+  first weave), alongside encoding, transparent background, mode, phase and timing. A re-home keeps
+  the verdict and, when the session was on the opaque chain, confirms it in 12 frames on the new
+  chain instead of the 2 s dwell (`docs/architecture/transparency-modes.md`).
 - **Not done.** The D3D12 reroute and GL do not re-home (a window moved after create keeps the hub
   where it was created, which is the pre-#3118 behaviour for every session). The service (B) is
   untouched. The frame period is not re-read on a move (this amendment's period half): the

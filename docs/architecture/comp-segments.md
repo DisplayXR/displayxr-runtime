@@ -293,6 +293,18 @@ deferred-release list because the immediate context executes in order). What dif
   Only sessions with a real window hand off (not the shared-texture path). The vendor weaver reads
   the current D3D11 viewport **and scissor** and writes only inside them, so the segment path sets
   both to the segment before every `process_atlas`, and the back buffer is re-bound before every DP.
+- **Lazy transparency (#3118).** A caller that runs lazy transparency (the D3D11 hub, both
+  ingresses) hands the frame's verdict in `comp_d3d11_segments_frame::transparency_active`
+  (`COMP_LAZY_TRANSPARENCY_VERDICT_IDLE` / `_ACTIVE`; zero-init `COMP_LAZY_TRANSPARENCY_UNMANAGED`
+  = not managed, segment DPs stay active as before). The manager latches what it told each segment
+  DP (`comp_lazy_transparency_dp_latch`, unit-tested), calls `set_transparency_active` only on a
+  change, resets the latch whenever the DP in a slot changes (lifecycle create, hand-off, the
+  Amendment 8 re-home of the window) so a new DP is brought to the verdict before its first
+  `process_atlas`, and re-sends it after a re-declared transparent background. Ignored under
+  `client_presents`. The primary's DP is the caller's: the hub tells it in its consume step and
+  in its `swap_primary` hook. A segment DP without the slot is left active, one WARN per DP. The
+  in-process D3D11 compositor's own legs and the D3D11 service pass UNMANAGED: they run no alpha
+  probe; either could adopt the field once it has one.
 - **Units.** The window rect comes from `ClientToScreen` in a per-monitor-DPI-aware process, i.e.
   device px — the same space as the registry's monitor rects. A DPI-virtualised origin would weave on
   the wrong lattice and look plausible (`docs/reference/dpi-awareness.md`).
