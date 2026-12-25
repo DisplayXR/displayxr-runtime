@@ -847,8 +847,9 @@ comp_segments_period_follow_update(struct comp_segments_period_follow *f,
 		return false;
 	}
 	bool other = false;
-	const float want =
-	    on_head_panel ? head_hz : comp_segments_gated_refresh_hz(screen_hz, screen_luid, chain_luid, head_hz, &other);
+	const float want = on_head_panel
+	                       ? head_hz
+	                       : comp_segments_gated_refresh_hz(screen_hz, screen_luid, chain_luid, head_hz, &other);
 	f->other_adapter = !on_head_panel && other;
 	const float d = want - f->hz;
 	if (f->hz > 0.0f && d < 0.5f && d > -0.5f) {

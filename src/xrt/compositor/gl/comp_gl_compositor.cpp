@@ -5458,9 +5458,8 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 	}
 
 	bool ok = !primary_gated && xrt_display_processor_gl_publish_local_zone_mask(
-	                                c->display_processor, tex, mask_w, mask_h, (int32_t)origin.x,
-	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
-	                                c->zone_publish_seq);
+	                                c->display_processor, tex, mask_w, mask_h, (int32_t)origin.x, (int32_t)origin.y,
+	                                (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}

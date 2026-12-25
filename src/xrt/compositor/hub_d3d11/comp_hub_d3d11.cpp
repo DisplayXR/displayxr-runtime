@@ -72,7 +72,7 @@
 #include "os/os_threading.h"
 #include "util/comp_segments.h"
 #include "util/comp_segments_view_size.h"
-#include "util/comp_display_refresh_win.h" // #3118: the frame period follows the screen
+#include "util/comp_display_refresh_win.h"  // #3118: the frame period follows the screen
 #include "util/comp_texture_target_win32.h" // #1575: the window read under a per-monitor-v2 pin
 #include "util/comp_dp_windowless_d3d11.h" // #2370 client-presents: the windowless DP rule
 #include "util/comp_frame_witness.h"       // #2370 client-presents: no target, so its own witness
@@ -4097,10 +4097,9 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (!GetClientRect(s->hwnd, &r) || r.right <= 0 || r.bottom <= 0 || !ClientToScreen(s->hwnd, &origin)) {
 		return;
 	}
-	if (!primary_gated &&
-	    xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
-	                                                        (int32_t)origin.y, (uint32_t)r.right,
-	                                                        (uint32_t)r.bottom, seq)) {
+	if (!primary_gated && xrt_display_processor_d3d11_publish_local_zone_mask(
+	                          s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x, (int32_t)origin.y,
+	                          (uint32_t)r.right, (uint32_t)r.bottom, seq)) {
 		s->zone_published = true;
 	}
 	/*

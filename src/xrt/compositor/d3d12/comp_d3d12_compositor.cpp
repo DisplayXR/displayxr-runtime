@@ -2601,7 +2601,7 @@ d3d12_reroute_route_reason(bool hybrid)
 		return nullptr;
 	}
 	return d3d12_reroute_hybrid_policy() == D3D12_HYBRID_REROUTE_FORCED ? COMP_HUB_REASON_HYBRID_REROUTE_OPT_IN
-	                                                                     : COMP_HUB_REASON_HYBRID_REROUTE_DEFAULT_ON;
+	                                                                    : COMP_HUB_REASON_HYBRID_REROUTE_DEFAULT_ON;
 }
 
 /*!
@@ -2862,8 +2862,7 @@ d3d12_reroute_fill_info(struct comp_d3d12_compositor *c,
 	// the staged ring's per-frame app-queue copy stalled the #2362 drain on a
 	// same-adapter hybrid laptop. DXR_HUB_INGRESS=xbridge forces the bridge.
 	out->ring_direct_default = true;
-	out->render_packed_luid =
-	    ((uint64_t)(uint32_t)app_luid.HighPart << 32) | (uint64_t)(uint32_t)app_luid.LowPart;
+	out->render_packed_luid = ((uint64_t)(uint32_t)app_luid.HighPart << 32) | (uint64_t)(uint32_t)app_luid.LowPart;
 	out->display_screen_left = display_screen_left;
 	out->display_screen_top = display_screen_top;
 	out->preferred_width = c->settings.preferred.width;
@@ -2952,8 +2951,8 @@ d3d12_reroute_rehome_locked(struct comp_d3d12_compositor *c)
 			if (!c->reroute.rehome_refused_logged) {
 				c->reroute.rehome_refused_logged = true;
 				U_LOG_W(
-				    "hub placement: the window's screen is scanned out by another adapter, but the d3d12 "
-				    "reroute stays where it is (reason=%s%s; #3118)",
+				    "hub placement: the window's screen is scanned out by another adapter, but "
+				    "the d3d12 reroute stays where it is (reason=%s%s; #3118)",
 				    refused, hint);
 			}
 			return;
@@ -3000,7 +2999,8 @@ d3d12_reroute_rehome_locked(struct comp_d3d12_compositor *c)
 		return;
 	}
 	if (c->display_refresh_rate > 1.0f) {
-		comp_hub_d3d11_set_display_period(c->reroute.split, (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+		comp_hub_d3d11_set_display_period(c->reroute.split,
+		                                  (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
 	}
 	comp_hub_d3d11_rehome_finish(c->reroute.split);
 }
@@ -11046,9 +11046,8 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 	}
 
 	bool ok = !primary_gated && xrt_display_processor_d3d12_publish_local_zone_mask(
-	                                c->display_processor, res, mask_w, mask_h, (int32_t)origin.x,
-	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
-	                                c->zone_publish_seq);
+	                                c->display_processor, res, mask_w, mask_h, (int32_t)origin.x, (int32_t)origin.y,
+	                                (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}

@@ -6728,7 +6728,8 @@ vk_seg_primary_lens(struct comp_vk_native_compositor *c, struct xrt_display_proc
 	if (edge) {
 		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)%s",
 		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
-		        uncovered ? ", its zone wish withheld (#3118)" : "", held ? " — held 2D (NOT_1TO1) for now" : "");
+		        uncovered ? ", its zone wish withheld (#3118)" : "",
+		        held ? " — held 2D (NOT_1TO1) for now" : "");
 	}
 }
 
@@ -23009,8 +23010,7 @@ vk_sync_zone_mask_to_dp(struct comp_vk_native_compositor *c)
 
 	bool ok = !primary_gated && xrt_display_processor_publish_local_zone_mask(
 	                                c->display_processor, view, mask_w, mask_h, (int32_t)origin.x,
-	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
-	                                c->zone_publish_seq);
+	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}
