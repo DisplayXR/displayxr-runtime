@@ -254,6 +254,18 @@ struct comp_d3d11_segments_frame
 	const struct comp_segments_screen *rate_screens;
 	const float *rate_hz;
 	uint32_t rate_count;
+	/*!
+	 * #3118: this weave's timing on the window's chain — the values the
+	 * caller handed (or would hand) the session DP, with the horizon read
+	 * ONCE for the weave (the predictor is stateful). Every non-primary
+	 * segment DP gets set_frame_timing + set_predicted_scanout from it
+	 * (comp_segments_weave_timing_for): the forward horizon only on the
+	 * screen the chain's vblank grid belongs to
+	 * (comp_segments_grid_segment), 0 elsewhere, with that screen's own
+	 * period from @ref rate_screens when known. The primary's DP is the
+	 * caller's to feed. Zero-init = as before (#2245 period only).
+	 */
+	struct comp_segments_weave_timing weave_timing;
 	//! ADR-060: optional out — set true when any part of the canvas was written
 	//! flat 2D (a segment that could not weave, or canvas off every screen).
 	bool *out_any_flat;
@@ -290,6 +302,18 @@ struct comp_d3d11_segments_frame
  */
 bool
 comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f);
+
+/*!
+ * #3118: the timing the session's PRIMARY DP should get on a split weave,
+ * from the last @ref comp_d3d11_segments_update: @p in unchanged when the
+ * window's vblank grid is the primary screen's (comp_segments_grid_segment),
+ * else the residual and the forward horizon zeroed (they were measured on
+ * another screen's vblanks) and @p in's period kept, for want of the primary
+ * screen's own. Call only for a weave that takes the split path; the caller
+ * hands the result to the primary DP, once, before comp_d3d11_segments_record.
+ */
+struct comp_segments_weave_timing
+comp_d3d11_segments_primary_timing(const struct comp_d3d11_segments *segs, const struct comp_segments_weave_timing *in);
 
 /*!
  * The session-wide hardware 2D/3D mode. Each segment DP's lens wish follows

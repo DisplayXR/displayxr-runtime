@@ -714,6 +714,64 @@ comp_segments_majority(const struct comp_segment_table *t)
 	return best;
 }
 
+uint32_t
+comp_segments_grid_segment(const struct comp_segment_table *t, uint32_t window_w, uint32_t window_h)
+{
+	const uint32_t m = comp_segments_majority(t);
+	if (m == UINT32_MAX) {
+		return UINT32_MAX;
+	}
+	const uint64_t window_area = (uint64_t)window_w * (uint64_t)window_h;
+	// Strictly more than half: no other output can then hold a larger part.
+	return (window_area > 0 && seg_area(&t->seg[m]) * 2 > window_area) ? m : UINT32_MAX;
+}
+
+void
+comp_segments_timing_format(const struct comp_segment_table *t,
+                            uint32_t grid_k,
+                            const bool *woven,
+                            const bool *own_period_known,
+                            char *buf,
+                            size_t size)
+{
+	if (buf == NULL || size == 0) {
+		return;
+	}
+	buf[0] = '\0';
+	if (t == NULL || woven == NULL) {
+		return;
+	}
+	size_t n = 0;
+	for (uint32_t k = 0; k < t->count && k < COMP_SEGMENTS_MAX && n < size; k++) {
+		const struct comp_segment *g = &t->seg[k];
+		const bool own = own_period_known != NULL && own_period_known[k];
+		const char *what;
+		const char *period;
+		if (g->is_primary) {
+			what = "the session DP (the compositor feeds it)";
+			period = "the compositor's";
+		} else if (!woven[k]) {
+			what = "not woven";
+			period = "-";
+		} else if (k == grid_k) {
+			what = "forward horizon (the window's chain presents on this screen's vblank grid)";
+			period = "the chain's";
+		} else if (grid_k == UINT32_MAX) {
+			what = "horizon 0 (no screen holds more than half of the window: the grid's screen is unknown)";
+			period = own ? "its own" : "unknown (0)";
+		} else {
+			what = "horizon 0 (the chain's vblank grid is another screen's)";
+			period = own ? "its own" : "unknown (0)";
+		}
+		const int w = snprintf(buf + n, size - n, "%s screen 0x%016llx: %s, period %s", k > 0 ? ";" : "",
+		                       (unsigned long long)g->screen_id, what, period);
+		if (w < 0) {
+			break;
+		}
+		n += (size_t)w;
+	}
+}
+
 float
 comp_segments_window_refresh_hz(const struct comp_seg_rect *window_desktop,
                                 const struct comp_segments_screen *screens,

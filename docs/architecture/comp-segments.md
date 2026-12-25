@@ -76,6 +76,38 @@ was:
 It leaves the target in `PRESENT_SRC_KHR`, exactly as the single-DP path does, so
 the Local2D composite, the HUD and the present after it are unchanged.
 
+### Per-weave timing for segment DPs (#3118)
+
+The window has ONE swapchain, so the compositor has one vblank grid: the one
+DXGI reports that swapchain's frame statistics against, which is the output
+holding the greatest part of the window. The measured weave→scanout residual
+and the #206 forward horizon (`set_frame_timing`, `set_predicted_scanout`) are
+measured on that grid and are right for that screen only. On D3D11 (in-process,
+the hub, the service's APP_HWND presenter) and D3D12 the caller reads them once
+per weave into `comp_segments_weave_timing` and the segment manager hands every
+non-primary segment DP its share before its `process_atlas`
+(`comp_segments_weave_timing_for`):
+
+- the segment holding **more than half** of the window
+  (`comp_segments_grid_segment`) gets the chain's residual, period and forward
+  horizon;
+- every other segment gets residual 0 and horizon 0 ("no trusted grid": the DP
+  keeps its own estimate) and its own screen's period where the caller knows it
+  (#2245: the service), else 0. Below half (an even split, or the larger part on
+  an unclaimed monitor) no screen is named and every segment gets 0.
+
+The hub also applies the rule to the session DP on a split weave
+(`comp_d3d11_segments_primary_timing`): it keeps the horizon only when the grid
+is the primary screen's. The in-process D3D11 and D3D12 tiers still give the
+session DP the chain's values on a split weave (their segment update runs after
+that call). One WARN per segment manager names each screen's answer; an INFO
+line follows when the grid moves to another screen. GL (its DP has no
+`set_predicted_scanout` slot, and its compositor sends no timing), Vulkan and
+Metal segments are not covered. A true per-screen horizon would need each
+screen's own vblank grid (its `IDXGIOutput` frame statistics or
+`WaitForVBlank` timestamps, per output) and a per-screen headroom, rather than
+the one chain's statistics.
+
 ## Who sets viewport and scissor
 
 The **DP**, from the canvas. A Vulkan DP records its own render pass, so the

@@ -6146,15 +6146,20 @@ d3d12_dp_weave_and_present(struct comp_d3d12_compositor *c, bool is_repaint, ID3
 	// Timing feedback: hand the DP last frame's MEASURED weave→scanout residual
 	// so the vendor eye predictor runs with an exact horizon (0 = unknown ⟹ DP
 	// heuristic).
-	xrt_display_processor_d3d12_set_frame_timing(c->display_processor,
-	                                             comp_d3d12_target_get_measured_weave_ns(c->target),
-	                                             (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+	// #3118: kept for the segment DPs of a split weave below.
+	struct comp_segments_weave_timing weave_timing = {};
+	weave_timing.valid = true;
+	weave_timing.measured_weave_ns = comp_d3d12_target_get_measured_weave_ns(c->target);
+	weave_timing.display_period_ns = (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
+	xrt_display_processor_d3d12_set_frame_timing(c->display_processor, weave_timing.measured_weave_ns,
+	                                             weave_timing.display_period_ns);
 
 	// #206: forward-computed horizon for THIS weave, from the vsync-locked
 	// vblank grid — exact per weave, no estimator lag under variable
 	// cadence. 0 = no trusted grid ⟹ DP keeps the retrospective value.
-	xrt_display_processor_d3d12_set_predicted_scanout(
-	    c->display_processor, comp_d3d12_target_predict_weave_to_scanout_ns(c->target));
+	// Read once (the predictor is stateful); #3118 hands it on below.
+	weave_timing.predicted_scanout_ns = comp_d3d12_target_predict_weave_to_scanout_ns(c->target);
+	xrt_display_processor_d3d12_set_predicted_scanout(c->display_processor, weave_timing.predicted_scanout_ns);
 
 	// Multi-screen M6 (ADR-047 D2): one DP per screen a spanning window covers.
 	// Only on the runtime's own atlas — never the app's swapchain image
@@ -6193,6 +6198,7 @@ d3d12_dp_weave_and_present(struct comp_d3d12_compositor *c, bool is_repaint, ID3
 		sf.screen_entries = d3d12_view_size_on(c);
 		sf.active_slot =
 		    c->xdev != nullptr && c->xdev->hmd != nullptr ? c->xdev->hmd->active_rendering_mode_index : 0;
+		sf.weave_timing = weave_timing; // #3118: the grid's screen gets the horizon
 		comp_d3d12_segments_record(c->segments, &sf);
 	} else {
 		// Pass actual backbuffer dimensions to the DP. Canvas offset and size are

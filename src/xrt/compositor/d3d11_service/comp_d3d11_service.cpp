@@ -16359,7 +16359,8 @@ pipeline_segments_weave(struct d3d11_service_system *sys,
                         uint32_t rows,
                         uint32_t target_w,
                         uint32_t target_h,
-                        const struct comp_segments_content *content)
+                        const struct comp_segments_content *content,
+                        const struct comp_segments_weave_timing *weave_timing)
 {
 	ID3D11Device *dev = svc_out_device(sys);
 	ID3D11DeviceContext *ctx = svc_out_context(sys);
@@ -16477,6 +16478,11 @@ pipeline_segments_weave(struct d3d11_service_system *sys,
 	sf.rate_count = svc_screen_rates_copy(dev, sys->refresh_rate, rate_screens, rate_hz);
 	sf.rate_screens = rate_screens;
 	sf.rate_hz = rate_hz;
+	// #3118: the presenter chain's residual + forward horizon, to the DP of
+	// the screen whose vblank grid that chain follows (0 on the others).
+	if (weave_timing != nullptr) {
+		sf.weave_timing = *weave_timing;
+	}
 	comp_d3d11_segments_record(fc->segments, &sf);
 
 	// Leave exactly the state the single-DP path leaves: the back buffer
@@ -17317,14 +17323,23 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// is about to present on (the in-process tiers have always passed it; the
 		// service passed none, so the DP fell back to its retrospective guess).
 		// 0 = unknown, stated on every weave so a stale value is never inherited.
-		xrt_display_processor_d3d11_set_predicted_scanout(
-		    dp, weave_lat != nullptr ? weave_lat->predict_weave_to_scanout_ns() : 0);
+		// Read once (the predictor is stateful); #3118 hands it on to the
+		// segment DPs of a split weave.
+		struct comp_segments_weave_timing seg_timing = {};
+		seg_timing.valid = true;
+		seg_timing.measured_weave_ns = mc->panel_r_ns;
+		// The period above is the primary's for a segmenting client: each
+		// segment DP takes its own screen's (#2245) instead.
+		seg_timing.display_period_ns = 0;
+		seg_timing.predicted_scanout_ns = weave_lat != nullptr ? weave_lat->predict_weave_to_scanout_ns() : 0;
+		xrt_display_processor_d3d11_set_predicted_scanout(dp, seg_timing.predicted_scanout_ns);
 		svc_assert_same_device(dp_input_srv, svc_out_device(sys));
 		// Multi-screen M6 (ADR-047 Amendment 3): a window across a seam is
 		// woven per screen; anything else (and every client that never
 		// enabled segments) takes the single weave below, unchanged.
 		if (!pipeline_segments_weave(sys, fc, kind, present_hwnd, present_rtv, dp, dp_input_srv, weave_view_w,
-		                             weave_view_h, weave_cols, weave_rows, target_w, target_h, &seg_content)) {
+		                             weave_view_h, weave_cols, weave_rows, target_w, target_h, &seg_content,
+		                             &seg_timing)) {
 			xrt_display_processor_d3d11_process_atlas(
 			    dp, svc_out_context(sys), dp_input_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
 			    DXGI_FORMAT_R8G8B8A8_UNORM, target_w, target_h, 0, 0, 0, 0);

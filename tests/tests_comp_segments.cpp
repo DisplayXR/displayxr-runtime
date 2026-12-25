@@ -743,6 +743,89 @@ TEST_CASE("comp_segments: majority rule", "[comp_segments]")
 	CHECK(comp_segments_majority(nullptr) == UINT32_MAX);
 }
 
+TEST_CASE("comp_segments: the window's vblank grid belongs to the screen holding more than half (#3118)",
+          "[comp_segments]")
+{
+	comp_segment_table t = window_at(3840 - 300); // 300 laptop / 700 Acer
+	REQUIRE(t.count == 2);
+	uint32_t k = comp_segments_grid_segment(&t, 1000, 500);
+	REQUIRE(k != UINT32_MAX);
+	CHECK(t.seg[k].screen_id == ACER);
+	t = window_at(3840 - 700);
+	k = comp_segments_grid_segment(&t, 1000, 500);
+	REQUIRE(k != UINT32_MAX);
+	CHECK(t.seg[k].screen_id == LAPTOP);
+
+	// An exact half is not a grid: the majority's tie rule says nothing
+	// about which output DXGI follows.
+	t = window_at(3840 - 500);
+	CHECK(comp_segments_grid_segment(&t, 1000, 500) == UINT32_MAX);
+
+	// 700 px of a 1000 px window on the Acer, but the window is 2000 px wide
+	// (the rest on a monitor no plug-in claimed): no claimed screen holds
+	// more than half, so no screen is named.
+	t = window_at(3840 - 300);
+	CHECK(comp_segments_grid_segment(&t, 2000, 500) == UINT32_MAX);
+
+	comp_segment_table empty{};
+	CHECK(comp_segments_grid_segment(&empty, 1000, 500) == UINT32_MAX);
+	CHECK(comp_segments_grid_segment(nullptr, 1000, 500) == UINT32_MAX);
+	t = window_at(3840 - 300);
+	CHECK(comp_segments_grid_segment(&t, 0, 0) == UINT32_MAX);
+}
+
+TEST_CASE("comp_segments: per-segment weave timing (#3118)", "[comp_segments]")
+{
+	comp_segments_weave_timing in{};
+	in.valid = true;
+	in.measured_weave_ns = 9000000;
+	in.display_period_ns = 16666667;
+	in.predicted_scanout_ns = 12000000;
+
+	// The grid's screen: the chain's values, unchanged.
+	comp_segments_weave_timing out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK(out.valid);
+	CHECK(out.measured_weave_ns == in.measured_weave_ns);
+	CHECK(out.display_period_ns == in.display_period_ns);
+	CHECK(out.predicted_scanout_ns == in.predicted_scanout_ns);
+
+	// Another screen: never the chain's residual or horizon; its own period.
+	out = comp_segments_weave_timing_for(&in, false, 6060606);
+	CHECK(out.valid);
+	CHECK(out.measured_weave_ns == 0);
+	CHECK(out.predicted_scanout_ns == 0);
+	CHECK(out.display_period_ns == 6060606);
+	out = comp_segments_weave_timing_for(&in, false, 0);
+	CHECK(out.display_period_ns == 0);
+
+	// The grid's screen with no chain period: its own.
+	in.display_period_ns = 0;
+	out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK(out.display_period_ns == 6060606);
+	CHECK(out.predicted_scanout_ns == 12000000);
+
+	// No timing handed: nothing.
+	in.valid = false;
+	out = comp_segments_weave_timing_for(&in, true, 6060606);
+	CHECK_FALSE(out.valid);
+	CHECK(out.predicted_scanout_ns == 0);
+	out = comp_segments_weave_timing_for(nullptr, true, 6060606);
+	CHECK_FALSE(out.valid);
+
+	// The log line names each screen's answer.
+	comp_segment_table t = window_at(3840 - 300);
+	const bool woven[2] = {true, true};
+	char buf[512];
+	comp_segments_timing_format(&t, comp_segments_grid_segment(&t, 1000, 500), woven, nullptr, buf, sizeof(buf));
+	CHECK(strstr(buf, "the session DP") != nullptr);
+	CHECK(strstr(buf, "forward horizon") != nullptr);
+	comp_segments_timing_format(&t, UINT32_MAX, woven, nullptr, buf, sizeof(buf));
+	CHECK(strstr(buf, "grid's screen is unknown") != nullptr);
+	char tiny[8];
+	comp_segments_timing_format(&t, 1, woven, nullptr, tiny, sizeof(tiny)); // truncates, never overruns
+	CHECK(strlen(tiny) < sizeof(tiny));
+}
+
 TEST_CASE("comp_segments: HWND owner hysteresis", "[comp_segments]")
 {
 	comp_segments_owner o;
