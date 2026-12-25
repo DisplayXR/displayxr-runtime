@@ -30,6 +30,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -150,6 +151,27 @@ comp_eye_dp_use_own(struct comp_eye_dp_answer own, struct comp_eye_dp_answer pan
 		return true;
 	}
 	return !(panel.valid && panel.tracking);
+}
+
+/*!
+ * How long the own DP's last answer may stand in for a new one. Far above the
+ * time a weave submit holds the DP's lock, far below what a viewer notices.
+ */
+#define COMP_EYE_DP_REUSE_NS (100LL * 1000000LL)
+
+/*!
+ * The own DP cannot be asked right now, because its client's thread holds its
+ * lock (it does so for a moment in every weave submit). Repeat its last answer?
+ * If not, the panel DP answers, which may be the one that rests: one flat frame.
+ *
+ * @param same_holder  The last answer came from the client that holds the
+ *                     override now, and was used.
+ * @param answered_ns  When.
+ */
+static inline bool
+comp_eye_dp_reuse_own(bool same_holder, int64_t answered_ns, int64_t now_ns)
+{
+	return same_holder && now_ns >= answered_ns && now_ns - answered_ns <= COMP_EYE_DP_REUSE_NS;
 }
 
 #ifdef __cplusplus
