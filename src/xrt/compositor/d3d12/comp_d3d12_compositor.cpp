@@ -5508,10 +5508,15 @@ d3d12_tt_lens_follow(struct comp_d3d12_compositor *c, enum comp_texture_target_c
 	// The same latch the request_display_mode entry points read, so a mode
 	// request while the target is away keeps the screen at 2D.
 	c->seg_primary_uncovered = uncovered;
+	if (uncovered) {
+		// #3118: the zone wish is withheld from now on; back, it starts from scratch.
+		c->zone_reeval_owed = true;
+	}
 	const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden.load();
 	xrt_display_processor_d3d12_request_display_mode(c->display_processor, want);
-	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s (#2382)",
-	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s%s (#2382)",
+	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+	        uncovered ? ", its zone wish withheld (#3118)" : "");
 }
 
 /*!
@@ -5835,14 +5840,19 @@ d3d12_segments_tick(struct comp_d3d12_compositor *c,
 		const bool uncovered = !comp_d3d12_segments_primary_covered(c->segments);
 		if (uncovered != c->seg_primary_uncovered.load()) {
 			c->seg_primary_uncovered = uncovered;
+			if (uncovered) {
+				// #3118: the primary's zone wish is withheld from now on
+				// (d3d12_sync_zone_mask_to_dp); back, it starts from scratch.
+				c->zone_reeval_owed = true;
+			}
 			const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden.load();
 			// A mode switch perturbs the display: drain the present first, as
 			// the request_display_mode entry point does (an edge, not per frame).
 			gpu_wait_idle_out(c);
 			xrt_display_processor_d3d12_request_display_mode(c->display_processor, want);
-			U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247)",
+			U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)",
 			        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "",
-			        want ? "3D" : "2D");
+			        want ? "3D" : "2D", uncovered ? ", its zone wish withheld (#3118)" : "");
 		}
 	}
 
@@ -10776,8 +10786,9 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 			xrt_display_processor_d3d12_clear_local_zone_mask(c->display_processor);
 			c->zone_published = false;
 			// #2671: a clear hands the lens back to the mode authority; while
-			// the window is hidden that stays 2D.
-			if (c->window_hidden.load()) {
+			// the window is hidden (or, #3118, off the primary screen) that
+			// stays 2D.
+			if (c->window_hidden.load() || c->seg_primary_uncovered.load()) {
 				xrt_display_processor_d3d12_request_display_mode(c->display_processor, false);
 			}
 		}
@@ -10797,11 +10808,19 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 	if (c->window_hidden.load()) {
 		return;
 	}
-	if (c->zone_reeval_owed.exchange(false) && c->zone_published) {
+	/*
+	 * #3118: likewise for the session's own DP while the window (or the
+	 * texture target) has wholly left the primary screen (#2247, #2382). Only
+	 * its publish is withheld: the segment DPs still get their crops below.
+	 */
+	const bool primary_gated = c->seg_primary_uncovered.load();
+	if (!primary_gated && c->zone_reeval_owed.exchange(false) && c->zone_published) {
 		xrt_display_processor_d3d12_clear_local_zone_mask(c->display_processor);
 		c->zone_published = false;
 		comp_d3d12_segments_clear_zone_mask(c->segments);
-		U_LOG_W("#2671 d3d12: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 d3d12: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 
 	// Screen-anchor the mask: client-area origin in physical screen pixels
@@ -10818,10 +10837,10 @@ d3d12_sync_zone_mask_to_dp(struct comp_d3d12_compositor *c)
 		r.bottom = (LONG)ch;
 	}
 
-	bool ok = xrt_display_processor_d3d12_publish_local_zone_mask(c->display_processor, res, mask_w, mask_h,
-	                                                              (int32_t)origin.x, (int32_t)origin.y,
-	                                                              (uint32_t)r.right, (uint32_t)r.bottom,
-	                                                              c->zone_publish_seq);
+	bool ok = !primary_gated && xrt_display_processor_d3d12_publish_local_zone_mask(
+	                                c->display_processor, res, mask_w, mask_h, (int32_t)origin.x,
+	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
+	                                c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}

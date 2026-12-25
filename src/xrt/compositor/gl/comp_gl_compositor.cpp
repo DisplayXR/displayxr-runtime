@@ -1540,10 +1540,15 @@ gl_tt_lens_follow(struct comp_gl_compositor *c, enum comp_texture_target_coverag
 	}
 	// The same latch the request_display_mode entry point reads.
 	c->seg_primary_uncovered = uncovered;
+	if (uncovered) {
+		// #3118: the zone wish is withheld from now on; back, it starts from scratch.
+		InterlockedExchange(&c->zone_reeval_owed, 1);
+	}
 	const bool want = c->hardware_display_3d && !uncovered && !c->window_hidden;
 	(void)xrt_display_processor_gl_request_display_mode(c->display_processor, want);
-	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s (gl, #2721)",
-	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+	U_LOG_W("ADR-060: the texture target %s the 3D screen%s — its lens wish %s%s (gl, #2721)",
+	        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+	        uncovered ? ", its zone wish withheld (#3118)" : "");
 }
 
 /*!
@@ -5373,8 +5378,9 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 			c->zone_published = false;
 #ifdef XRT_OS_WINDOWS
 			// #2671: a clear hands the lens back to the mode authority; while
-			// the window is hidden that stays 2D.
-			if (c->window_hidden) {
+			// the window is hidden (or, #3118, off the primary screen) that
+			// stays 2D.
+			if (c->window_hidden || c->seg_primary_uncovered) {
 				xrt_display_processor_gl_request_display_mode(c->display_processor, false);
 			}
 #endif
@@ -5393,10 +5399,19 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 	if (c->window_hidden) {
 		return;
 	}
-	if (InterlockedExchange(&c->zone_reeval_owed, 0) != 0 && c->zone_published) {
+	/*
+	 * #3118: likewise while the window (or the texture target) has wholly left
+	 * the primary screen (#2247): off it, the session's DP is a windowless one
+	 * for that screen after the hand-off, and the wish would turn its lens 3D
+	 * over the coverage gate's 2D.
+	 */
+	const bool primary_gated = c->seg_primary_uncovered;
+	if (!primary_gated && InterlockedExchange(&c->zone_reeval_owed, 0) != 0 && c->zone_published) {
 		xrt_display_processor_gl_clear_local_zone_mask(c->display_processor);
 		c->zone_published = false;
-		U_LOG_W("#2671 gl: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 gl: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 
 	// Screen-anchor the mask: client-area origin in physical screen pixels
@@ -5413,10 +5428,10 @@ gl_sync_zone_mask_to_dp(struct comp_gl_compositor *c)
 		r.bottom = (LONG)ch;
 	}
 
-	bool ok = xrt_display_processor_gl_publish_local_zone_mask(c->display_processor, tex, mask_w, mask_h,
-	                                                           (int32_t)origin.x, (int32_t)origin.y,
-	                                                           (uint32_t)r.right, (uint32_t)r.bottom,
-	                                                           c->zone_publish_seq);
+	bool ok = !primary_gated && xrt_display_processor_gl_publish_local_zone_mask(
+	                                c->display_processor, tex, mask_w, mask_h, (int32_t)origin.x,
+	                                (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
+	                                c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}
@@ -5624,9 +5639,15 @@ gl_seg_primary_lens(struct comp_gl_compositor *c, struct xrt_display_processor_g
 	if (dp != NULL) {
 		xrt_display_processor_gl_request_display_mode(dp, want);
 	}
+	if (edge && uncovered) {
+		// #3118: the primary's zone wish is withheld from now on
+		// (gl_sync_zone_mask_to_dp); covered again, it starts from scratch.
+		InterlockedExchange(&c->zone_reeval_owed, 1);
+	}
 	if (edge) {
-		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247)",
-		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)",
+		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+		        uncovered ? ", its zone wish withheld (#3118)" : "");
 	}
 }
 
