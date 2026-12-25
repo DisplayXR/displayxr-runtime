@@ -483,6 +483,9 @@ struct comp_vk_native_compositor
 	bool transparent_background_saved;
 	uint32_t queue_index_saved;
 	void *app_hwnd_saved;
+	//! #3118: what a hub RE-HOME needs to fill Stage A's input again.
+	void *dp_factory_d3d11_saved;
+	int32_t display_screen_left_saved, display_screen_top_saved;
 
 	/*!
 	 * @name VK-1b (#1178) — the bridge PLANES.
@@ -5755,6 +5758,8 @@ vk_wl_move_fill_due(const struct comp_vk_native_compositor *c, uint64_t period_n
 //! the frame path far above them.
 static void
 vk_split_retire_locked(struct comp_vk_native_compositor *c, const char *why, const char *short_reason);
+static void
+vk_split_rehome_locked(struct comp_vk_native_compositor *c);
 //! VK-1b (#1178) — flatten this frame's 2D planes into their deposit-backed
 //! surfaces and publish them to the bridge. Defined beside the flatten it drives.
 static void
@@ -13408,6 +13413,9 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 	 * Window-space layers were never in this test: the Vulkan compositor
 	 * composites them INTO the atlas pre-weave, on the app device, so they cross
 	 * the bridge with the pixels they were merged into.	 */
+	// #3118: the window's screen moved to another adapter — move the hub
+	// first, so this frame's planes and atlas go to the new one.
+	vk_split_rehome_locked(c);
 	if (c->split != NULL && !vk_split_ensure_mask_plane(c, vk_frame_authored_mask(c))) {
 		vk_split_retire_locked(c, "the app-authored zone mask could not be transported to the scanout adapter",
 		                       COMP_SPLIT_REASON_AUTHORED_MASK);
@@ -15848,6 +15856,107 @@ vk_make_target_vk(struct comp_vk_native_compositor *c, void *hwnd, bool transpar
 
 #ifdef XRT_OS_WINDOWS
 /*!
+ * Stage A's input, from the compositor's own state: the one builder the
+ * session create and the #3118 hub re-home share, so the two can never ask
+ * for different hubs.
+ */
+static void
+vk_split_fill_info(struct comp_vk_native_compositor *c,
+                   bool transparent_background,
+                   struct comp_hub_d3d11_info *out)
+{
+	const struct comp_hub_d3d11_info si = {
+	    .xdev = c->xdev,
+	    .hwnd = c->hwnd,
+	    .dp_factory_d3d11 = c->dp_factory_d3d11_saved,
+	    .has_shared_texture = c->has_shared_texture,
+	    .transparent_background = transparent_background,
+	    .app_timeline_semaphores = c->app_timeline_semaphores,
+	    // #2317 P2a: this caller honours the DIRECT release contract.
+	    .ring_direct = true,
+	    // #2317 P2c: ...and its plane twin: the plane pass signals the
+	    // deposit timeline before the handoff and waits out the hub's last
+	    // plane read (vk_split_stage_planes).
+	    .ring_direct_planes = true,
+	    // ...and takes DIRECT by default on one adapter, as the D3D12
+	    // reroute has since #2518. The opt-in waited for a single-dGPU
+	    // desktop to run VK fence-mode DIRECT, which #2371 accepted
+	    // (2026-11-02); re-checked on an RTX 3080 at 8K (Media Player Pro,
+	    // panels up, 60 fps, km=0): the staged ring's copies took ~43 % of
+	    // the copy engine and ~6 % without them.
+	    // DXR_HUB_INGRESS=xbridge still forces the bridge.
+	    .ring_direct_default = true,
+	    .render_packed_luid = c->render_packed_luid,
+	    .display_screen_left = c->display_screen_left_saved,
+	    .display_screen_top = c->display_screen_top_saved,
+	    .preferred_width = c->settings.preferred.width,
+	    .preferred_height = c->settings.preferred.height,
+	    // #3118: the hub lives on the adapter of the window's screen and follows
+	    // the window (vk_split_rehome_locked). A runtime-created window stays
+	    // on the head panel by construction.
+	    .follow_window_screen = !c->owns_window,
+	};
+	*out = si;
+}
+
+/*!
+ * VK-1b: drop the framebuffers built over the deposit planes' imported images
+ * for the hub's plane pass. A retire and a #3118 re-home both end the
+ * transport they fed; the next plane pass builds them again if it needs them.
+ */
+static void
+vk_split_drop_plane_fbs(struct comp_vk_native_compositor *c)
+{
+	if (c->plane_bd_fb != VK_NULL_HANDLE) {
+		c->vk.vkDestroyFramebuffer(c->vk.device, c->plane_bd_fb, NULL);
+		c->plane_bd_fb = VK_NULL_HANDLE;
+		c->plane_bd_fb_view = VK_NULL_HANDLE;
+	}
+	if (c->plane_l2d_fb != VK_NULL_HANDLE) {
+		c->vk.vkDestroyFramebuffer(c->vk.device, c->plane_l2d_fb, NULL);
+		c->plane_l2d_fb = VK_NULL_HANDLE;
+		c->plane_l2d_fb_view = VK_NULL_HANDLE;
+	}
+	c->plane_region_w = 0;
+	c->plane_region_h = 0;
+}
+
+/*!
+ * Stage A2: wire the hub to the renderer's deposit (DIRECT on one adapter,
+ * the cross-adapter bridge otherwise), bind its consumer fence, hand it the
+ * display period and print the placement line. The one sequence the session
+ * create and the #3118 re-home share. False: the transport could not be wired.
+ */
+static bool
+vk_split_wire_locked(struct comp_vk_native_compositor *c)
+{
+	struct comp_hub_d3d11_handoff handoff = {0};
+	struct comp_vk_deposit *a2_dep = comp_vk_native_renderer_get_deposit(c->renderer);
+	bool ok = comp_vk_deposit_get_handoff(a2_dep, &handoff) && comp_hub_d3d11_wire_bridge(c->split, &handoff);
+	if (ok) {
+		/*
+		 * #2317 P2a: on ONE adapter the hub reads the ring DIRECT. In
+		 * fence mode its reads are released on its own consumer fence,
+		 * which Vulkan must import to order a slot rewrite after them —
+		 * no import, no DIRECT (the hub moves to xbridge, one-time, before
+		 * any frame). Keyed-mutex deposits need no fence at all.
+		 */
+		void *cons = comp_hub_d3d11_get_consumer_fence_handle(c->split);
+		if (cons != NULL && !comp_vk_deposit_bind_consumer_fence(a2_dep, cons)) {
+			comp_hub_d3d11_leave_direct(c->split, COMP_HUB_INGRESS_REASON_DIRECT_FAILED);
+		}
+		if (c->display_refresh_rate > 0.0f) {
+			// #2327: the hub target's governor drives the #867 lookahead
+			// wait_frame now reads under the split.
+			comp_hub_d3d11_set_display_period(c->split,
+			                                  (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+		}
+		comp_hub_d3d11_log_placement(c->split, "vk");
+	}
+	return ok;
+}
+
+/*!
  * #918 VK-1 (#1178) — give the scanout adapter back and move the weave home for
  * the rest of the session.
  *
@@ -15907,18 +16016,7 @@ vk_split_retire_locked(struct comp_vk_native_compositor *c, const char *why, con
 	 * gave it its attachment. `comp_hub_d3d11_retire` has already quiesced the
 	 * bridge, so nothing is still reading it.
 	 */
-	if (c->plane_bd_fb != VK_NULL_HANDLE) {
-		c->vk.vkDestroyFramebuffer(c->vk.device, c->plane_bd_fb, NULL);
-		c->plane_bd_fb = VK_NULL_HANDLE;
-		c->plane_bd_fb_view = VK_NULL_HANDLE;
-	}
-	if (c->plane_l2d_fb != VK_NULL_HANDLE) {
-		c->vk.vkDestroyFramebuffer(c->vk.device, c->plane_l2d_fb, NULL);
-		c->plane_l2d_fb = VK_NULL_HANDLE;
-		c->plane_l2d_fb_view = VK_NULL_HANDLE;
-	}
-	c->plane_region_w = 0;
-	c->plane_region_h = 0;
+	vk_split_drop_plane_fbs(c);
 
 	(void)vk_make_dp_vk(c, c->dp_factory_vk_saved, c->queue_family_index, c->queue_index_saved,
 	                    c->transparent_background_saved);
@@ -15930,6 +16028,60 @@ vk_split_retire_locked(struct comp_vk_native_compositor *c, const char *why, con
 	if (vk_make_target_vk(c, c->app_hwnd_saved, c->transparent_background_saved) != XRT_SUCCESS) {
 		U_LOG_E("#918: could not rebuild the VK target on the app device after retiring the split");
 	}
+}
+
+/*!
+ * #3118: move the hub to the adapter that scans out the window's screen, when
+ * the hub asks for it (comp_hub_d3d11_rehome_wanted: the window's majority
+ * screen has been on another adapter for the dwell, not mid-drag).
+ *
+ * At the frame boundary, under `c->mutex` (the repaint loop takes it too),
+ * before anything of this frame reaches the hub. The deferred compose is
+ * retired first, as in the retire, because it waits on the old hub's consumer
+ * fence. The hub moves IN PLACE (its pointer, read without the lock by the
+ * app thread's eye / metrics / mode accessors, never changes), then the same
+ * A2 wiring the create runs binds the new transport and fence. A failed move
+ * falls back to the previous adapter (latched: never asked again), and if
+ * that fails too, to this compositor's own Vulkan legs through the retire.
+ */
+static void
+vk_split_rehome_locked(struct comp_vk_native_compositor *c)
+{
+	uint64_t to = 0;
+	if (c->split == NULL || c->renderer == NULL || !comp_hub_d3d11_rehome_wanted(c->split, &to)) {
+		return;
+	}
+	struct comp_hub_d3d11_info si;
+	vk_split_fill_info(c, c->transparent_background_saved, &si);
+
+	comp_vk_native_renderer_finish_deferred(c->renderer);
+	os_mutex_lock(&c->dp_swap_mutex);
+	enum comp_hub_d3d11_rehome_result r = comp_hub_d3d11_rehome(c->split, &si, to);
+	os_mutex_unlock(&c->dp_swap_mutex);
+	if (r == COMP_HUB_D3D11_REHOME_BUSY || r == COMP_HUB_D3D11_REHOME_DECLINED) {
+		return; // nothing changed
+	}
+
+	// The old hub's consumer fence is gone with its device: nothing more is
+	// owed on it (every submit that waited on it completed above), and the
+	// planes' framebuffers fed its transport.
+	(void)comp_vk_deposit_bind_consumer_fence(comp_vk_native_renderer_get_deposit(c->renderer), NULL);
+	vk_split_drop_plane_fbs(c);
+
+	bool ok = r != COMP_HUB_D3D11_REHOME_LOST && vk_split_wire_locked(c);
+	if (!ok && r == COMP_HUB_D3D11_REHOME_TARGET) {
+		os_mutex_lock(&c->dp_swap_mutex);
+		r = comp_hub_d3d11_rehome_fallback(c->split, &si);
+		os_mutex_unlock(&c->dp_swap_mutex);
+		(void)comp_vk_deposit_bind_consumer_fence(comp_vk_native_renderer_get_deposit(c->renderer), NULL);
+		ok = r == COMP_HUB_D3D11_REHOME_PREVIOUS && vk_split_wire_locked(c);
+	}
+	if (!ok) {
+		vk_split_retire_locked(c, "the hub could not be stood up again after the window moved screens",
+		                       COMP_SPLIT_REASON_STAGE_A_FAILED);
+		return;
+	}
+	comp_hub_d3d11_rehome_finish(c->split);
 }
 #endif
 
@@ -16436,34 +16588,12 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	 * ANY failure the reason is logged once and the session runs the stock
 	 * single-device Vulkan path it always did.
 	 */
+	c->dp_factory_d3d11_saved = dp_factory_d3d11;
+	c->display_screen_left_saved = display_screen_left;
+	c->display_screen_top_saved = display_screen_top;
 	{
-		struct comp_hub_d3d11_info si = {
-		    .xdev = xdev,
-		    .hwnd = c->hwnd,
-		    .dp_factory_d3d11 = dp_factory_d3d11,
-		    .has_shared_texture = c->has_shared_texture,
-		    .transparent_background = transparent_background,
-		    .app_timeline_semaphores = app_timeline_semaphores,
-		    // #2317 P2a: this caller honours the DIRECT release contract.
-		    .ring_direct = true,
-		    // #2317 P2c: ...and its plane twin: the plane pass signals the
-		    // deposit timeline before the handoff and waits out the hub's last
-		    // plane read (vk_split_stage_planes).
-		    .ring_direct_planes = true,
-		    // ...and takes DIRECT by default on one adapter, as the D3D12
-		    // reroute has since #2518. The opt-in waited for a single-dGPU
-		    // desktop to run VK fence-mode DIRECT, which #2371 accepted
-		    // (2026-11-02); re-checked on an RTX 3080 at 8K (Media Player Pro,
-		    // panels up, 60 fps, km=0): the staged ring's copies took ~43 % of
-		    // the copy engine and ~6 % without them.
-		    // DXR_HUB_INGRESS=xbridge still forces the bridge.
-		    .ring_direct_default = true,
-		    .render_packed_luid = c->render_packed_luid,
-		    .display_screen_left = display_screen_left,
-		    .display_screen_top = display_screen_top,
-		    .preferred_width = c->settings.preferred.width,
-		    .preferred_height = c->settings.preferred.height,
-		};
+		struct comp_hub_d3d11_info si;
+		vk_split_fill_info(c, transparent_background, &si);
 		comp_hub_d3d11_stage_a(&si, &c->split, &c->split_off_reason);
 	}
 	/*
@@ -17138,30 +17268,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	 */
 #ifdef XRT_OS_WINDOWS
 	if (c->split != NULL) {
-		struct comp_hub_d3d11_handoff handoff = {0};
-		struct comp_vk_deposit *a2_dep = comp_vk_native_renderer_get_deposit(c->renderer);
-		bool ok =
-		    comp_vk_deposit_get_handoff(a2_dep, &handoff) && comp_hub_d3d11_wire_bridge(c->split, &handoff);
-		if (ok) {
-			/*
-			 * #2317 P2a: on ONE adapter the hub reads the ring DIRECT. In
-			 * fence mode its reads are released on its own consumer fence,
-			 * which Vulkan must import to order a slot rewrite after them —
-			 * no import, no DIRECT (the hub moves to xbridge, one-time, before
-			 * any frame). Keyed-mutex deposits need no fence at all.
-			 */
-			void *cons = comp_hub_d3d11_get_consumer_fence_handle(c->split);
-			if (cons != NULL && !comp_vk_deposit_bind_consumer_fence(a2_dep, cons)) {
-				comp_hub_d3d11_leave_direct(c->split, COMP_HUB_INGRESS_REASON_DIRECT_FAILED);
-			}
-			if (c->display_refresh_rate > 0.0f) {
-				// #2327: the hub target's governor drives the #867 lookahead
-				// wait_frame now reads under the split.
-				comp_hub_d3d11_set_display_period(
-				    c->split, (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
-			}
-			comp_hub_d3d11_log_placement(c->split, "vk");
-		}
+		const bool ok = vk_split_wire_locked(c);
 		if (!ok) {
 			vk_split_retire_locked(c,
 			                       "the cross-adapter transport could not be wired to the "

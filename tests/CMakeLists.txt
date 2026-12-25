@@ -309,7 +309,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 endif()
 if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_aux_d3d_render_adapter tests_comp_client_d3d11
-	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_eye_dp_policy
+	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_hub_follow tests_comp_eye_dp_policy
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
 	     tests_comp_override_wish_policy
 	     tests_comp_wish_replay_policy
@@ -2092,6 +2092,15 @@ if(XRT_HAVE_D3D11)
 		)
 	if(TARGET comp_xbridge)
 		target_link_libraries(tests_comp_split_gate PRIVATE comp_xbridge)
+	endif()
+	# #3118 — the hub follows the window's screen: the tie rule, the dwell, the
+	# drag rule and the failure latch. Pure C, the same shape as the gate's unit.
+	target_include_directories(
+		tests_comp_hub_follow PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/xbridge
+		${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+		)
+	if(TARGET comp_xbridge)
+		target_link_libraries(tests_comp_hub_follow PRIVATE comp_xbridge)
 	endif()
 	# #1414 — which DP answers a client's eye query (and therefore whether an
 	# IPC rig locate reports rig_applied != 0). Pure decisions, extracted out of

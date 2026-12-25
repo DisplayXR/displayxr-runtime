@@ -1165,6 +1165,26 @@ comp_d3d11_target_repaint_pace_hold(struct comp_d3d11_target *target)
 	return target->swapchain;
 }
 
+extern "C" bool
+comp_d3d11_target_wait_pace_holds(uint32_t max_wait_ms)
+{
+	const uint64_t start_ns = os_monotonic_get_ns();
+	while (g_pace_holds.load(std::memory_order_acquire) > 0) {
+		if (os_monotonic_get_ns() - start_ns > (uint64_t)max_wait_ms * U_TIME_1MS_IN_NS) {
+			return false;
+		}
+		os_nanosleep(U_TIME_1MS_IN_NS);
+	}
+	return true;
+}
+
+extern "C" void
+comp_d3d11_target_forget_output_grid(void)
+{
+	g_weave_latency_d3d11.grid_forget();
+	g_lw_gov_d3d11.grid_forget();
+}
+
 extern "C" void
 comp_d3d11_target_repaint_pace_held(void *hold)
 {

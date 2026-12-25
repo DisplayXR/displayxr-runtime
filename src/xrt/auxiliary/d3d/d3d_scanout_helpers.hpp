@@ -52,4 +52,62 @@ getScanoutAdapter(int32_t panel_screen_left,
                   uint32_t panel_pixel_height,
                   u_logging_level log_level = U_LOGGING_INFO);
 
+/*!
+ * #3118: the adapter that scans out @p monitor — the same display-config
+ * lookup (and output-walk fallback) as @ref getScanoutAdapter, for a monitor
+ * the caller already holds (the window's, from `MonitorFromWindow`), so no
+ * coordinate is compared across DPI spaces (docs/reference/dpi-awareness.md).
+ *
+ * @return the adapter, or nullptr when unresolvable or @p monitor is NULL.
+ */
+wil::com_ptr<IDXGIAdapter>
+getScanoutAdapterForMonitor(HMONITOR monitor, u_logging_level log_level = U_LOGGING_INFO);
+
+/*!
+ * #3118: the head panel's monitor, located exactly as @ref getScanoutAdapter
+ * locates it (rect centre, nearest monitor). NULL when the panel has no size.
+ */
+HMONITOR
+headPanelMonitor(int32_t panel_screen_left,
+                 int32_t panel_screen_top,
+                 uint32_t panel_pixel_width,
+                 uint32_t panel_pixel_height);
+
+/*!
+ * #3118 (ADR-047 Amendment 2's majority rule): the monitor holding the
+ * greatest part of @p hwnd — `MonitorFromWindow` — except that an exact tie
+ * with @p head_monitor goes to the head panel (both areas read in one DPI
+ * space, under a per-thread per-monitor-v2 pin).
+ *
+ * @return the window's home monitor (possibly @p head_monitor), or NULL when
+ *         the window is on no monitor or is not a window.
+ */
+HMONITOR
+windowHomeMonitor(HWND hwnd, HMONITOR head_monitor);
+
+/*!
+ * #3118: the adapter that scans out the screen holding most of @p hwnd, or —
+ * when @p follow_window is false, there is no window, the window is on no
+ * monitor, or that monitor's adapter cannot be resolved — the head panel's,
+ * by exactly the @ref getScanoutAdapter call every session made before.
+ * A window on the head panel's monitor takes that same call, so its log
+ * lines are unchanged.
+ *
+ * @param[out] out_window_screen  Optional: true when the window's screen
+ *             (not the head panel) decided.
+ */
+wil::com_ptr<IDXGIAdapter>
+getScanoutAdapterForWindow(HWND hwnd,
+                           int32_t panel_screen_left,
+                           int32_t panel_screen_top,
+                           uint32_t panel_pixel_width,
+                           uint32_t panel_pixel_height,
+                           bool follow_window,
+                           u_logging_level log_level,
+                           bool *out_window_screen);
+
+//! The adapter's LUID packed HighPart<<32 | LowPart (0 when unknown).
+uint64_t
+adapterPackedLuid(IDXGIAdapter *adapter);
+
 } // namespace xrt::auxiliary::d3d
