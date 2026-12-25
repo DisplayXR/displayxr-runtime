@@ -206,10 +206,21 @@ comp_segments_cover_dwell_update(struct comp_segments_cover_dwell *d,
 	if (screen_count > COMP_SEGMENTS_MAX_SCREENS) {
 		screen_count = COMP_SEGMENTS_MAX_SCREENS;
 	}
+	// A table with a segment carries coverage; an empty one does not (the
+	// session's own wish, and no screen counts as evaluated).
+	const bool have_coverage = t != NULL && t->count > 0;
 	uint32_t changed = 0;
 	for (uint32_t i = 0; i < screen_count; i++) {
 		const bool was_uncovered = d->uncovered[i];
-		if (comp_segments_screen_covered(t, screens[i].id)) {
+		const bool covered = comp_segments_screen_covered(t, screens[i].id);
+		if (have_coverage && !d->seen[i]) {
+			// #3118: the first evaluation takes the geometric truth at once.
+			// The dwell guards a leave of a screen the window covered under
+			// this state; a screen it never covered has nothing to keep.
+			d->seen[i] = true;
+			d->pending[i] = false;
+			d->uncovered[i] = !covered;
+		} else if (covered) {
 			// Covered: at once, cancelling any pending 2D.
 			d->pending[i] = false;
 			d->uncovered[i] = false;

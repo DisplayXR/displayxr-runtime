@@ -302,18 +302,24 @@ comp_segments_lens_wish(const struct comp_segment_table *t, uint64_t screen_id, 
  * continuously for @ref hold_ns — the window-handle hand-off's dwell,
  * @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS (coverage is binary, so the
  * hand-off's majority margin does not apply) — and counts as covered again
- * the moment the window returns (a pending 2D is cancelled). Indexed like the
- * manager's screen list. Pure state: the caller owns the clock and the DPs.
+ * the moment the window returns (a pending 2D is cancelled). The dwell is for
+ * a LEAVE only: a screen's first update that carries coverage (a table with a
+ * segment) takes the geometric truth at once, so a new manager (session
+ * create, a screen-list rebuild, the hub's re-home to another adapter) never
+ * reports a screen as covered that the window does not touch (#3118).
+ * Indexed like the manager's screen list. Pure state: the caller owns the
+ * clock and the DPs.
  */
 struct comp_segments_cover_dwell
 {
 	uint64_t hold_ns;
+	bool seen[COMP_SEGMENTS_MAX_SCREENS];         //!< a table with coverage has been evaluated
 	bool pending[COMP_SEGMENTS_MAX_SCREENS];      //!< uncovered, dwell running
 	uint64_t since_ns[COMP_SEGMENTS_MAX_SCREENS]; //!< when the dwell started
-	bool uncovered[COMP_SEGMENTS_MAX_SCREENS];    //!< dwell elapsed: the wish is 2D
+	bool uncovered[COMP_SEGMENTS_MAX_SCREENS];    //!< dwell elapsed (or first seen uncovered): the wish is 2D
 };
 
-//! Every screen covered; @p hold_ns 0 = @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS.
+//! Covered until a first look; @p hold_ns 0 = @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS.
 void
 comp_segments_cover_dwell_init(struct comp_segments_cover_dwell *d, uint64_t hold_ns);
 
