@@ -69,6 +69,8 @@ if(WIN32 AND XRT_HAVE_D3D11)
 			comp_hub_d3d11
 			# XR_DXR_cursor_depth v5: the runtime-drawn cursor's default look
 			comp_cursor_look
+			# XR_DXR_win32_window_binding v10: the shared-texture present report
+			comp_tex_present_report
 			xrt-external-stb
 			d3d11
 			d3d12

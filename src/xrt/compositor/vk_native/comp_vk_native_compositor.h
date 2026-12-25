@@ -132,6 +132,12 @@ comp_vk_native_compositor_end_texture_target_locate(struct xrt_compositor *xc);
 bool
 comp_vk_native_compositor_get_texture_target_state(struct xrt_compositor *xc, struct comp_texture_target_state *out);
 
+struct comp_tpr_session;
+//! XR_DXR_win32_window_binding v10: the session's present-report state, NULL
+//! when it is not a Windows shared-texture session (or DXR_TEXTURE_PRESENT_REPORT=0).
+struct comp_tpr_session *
+comp_vk_native_compositor_get_texture_present_report(struct xrt_compositor *xc);
+
 /*!
  * Get the predicted eye positions from the display processor.
  *

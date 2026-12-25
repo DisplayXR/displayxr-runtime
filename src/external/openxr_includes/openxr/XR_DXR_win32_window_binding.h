@@ -40,7 +40,7 @@ extern "C" {
 #endif
 
 #define XR_DXR_win32_window_binding 1
-#define XR_DXR_win32_window_binding_SPEC_VERSION 9
+#define XR_DXR_win32_window_binding_SPEC_VERSION 10
 #define XR_DXR_WIN32_WINDOW_BINDING_EXTENSION_NAME "XR_DXR_win32_window_binding"
 
 // Use a value in the vendor extension range (1000000000+)
@@ -51,6 +51,7 @@ extern "C" {
 #define XR_TYPE_WIN32_TEXTURE_TARGET_FRAME_DXR ((XrStructureType)1004999016)
 #define XR_TYPE_SYSTEM_WIN32_TEXTURE_TARGET_PROPERTIES_DXR ((XrStructureType)1004999017)
 #define XR_TYPE_WIN32_TEXTURE_TARGET_STATE_DXR ((XrStructureType)1004999018)
+// SPEC_VERSION 10: texture target present report (see below; 1004999480-481).
 
 /*!
  * @brief Callback for offscreen readback mode (CPU fallback).
@@ -232,6 +233,127 @@ typedef struct XrWin32TextureTargetStateDXR {
     XrRect2Di                         wovenTargetRect;   //!< The rect that frame was woven for
     XrTime                            wovenDisplayTime;  //!< That frame's predictedDisplayTime
 } XrWin32TextureTargetStateDXR;
+
+/*
+ * SPEC_VERSION 10 — texture target present report.
+ *
+ * A shared-texture session's app presents the woven texture itself, so only
+ * the app can learn when a woven frame reached the screen. With this report
+ * it tells the runtime, and the runtime measures the weave-to-screen interval
+ * its display processor predicts the viewer's eyes across (without it the
+ * display processor falls back to a rough default of its own).
+ *
+ * The app cannot name which weave it showed (one texture, no frame id, and it
+ * copies out of it at its own rate), so each entry carries TIMES and the
+ * runtime does the join:
+ *
+ *  - sampleTimeNs: when the app took the woven pixels from the shared texture
+ *    (the copy or the draw that reads it). The runtime resolves it to the weave
+ *    whose completion time EQUALS it (an app that passes back
+ *    XrWin32TextureTargetWeaveTimeDXR::lastWovenTimeNs), else to the newest
+ *    weave completed at or before it;
+ *  - presentTimeNs: the app's best measured time that frame was on screen;
+ *  - kind: what presentTimeNs is (XrWin32TextureTargetPresentKindDXR). Report
+ *    the best kind the platform gives and keep it for the session; a change of
+ *    kind restarts the runtime's estimate.
+ *
+ * THE RUNTIME OWNS THE PREDICTION: report raw timestamps, never a latency, a
+ * filtered value or a guess.
+ *
+ *  - CLOCK. Every time in this API is the raw QueryPerformanceCounter value
+ *    scaled to nanoseconds: ticks * (1000000000 / QueryPerformanceFrequency),
+ *    the ratio taken in integers (exact for the 10 MHz counter of current
+ *    Windows). It is the clock of DXGI_FRAME_STATISTICS::SyncQPCTime and of
+ *    XR_DXR_weave's present feedback (spec v22). These values are NOT XrTime: this runtime's XrTime
+ *    is the same QPC-ns clock minus a per-instance offset (the instance's
+ *    creation time), so the two differ by a constant. Do not convert either
+ *    through xrConvertWin32PerformanceCounterToTimeKHR; pass QPC-ns as is.
+ *  - WHICH FRAMES. Only frames whose time the app actually measured. Gaps are
+ *    fine (the runtime needs a few per second); each shown frame at most once;
+ *    order does not matter; a report may lag its frame (the runtime remembers
+ *    the last 64 weaves).
+ *  - NEVER AN ERROR. An entry the runtime cannot use (no weave done at its
+ *    sample time, present before sample, more than 200 ms after the weave, a
+ *    weave already reported, a time <= 0) is counted and ignored.
+ *  - THREADS. Callable from any thread, also concurrently with the frame loop
+ *    (xrWaitFrame / xrEndFrame): the runtime keeps the session's report state
+ *    behind its own lock. Not after xrDestroySession has begun.
+ *  - SCOPE. Acted on for an in-process shared-texture session
+ *    (sharedTextureHandle set; the texture target binding is not required) on
+ *    the D3D11, D3D12 and Vulkan compositors. On any other session the call
+ *    succeeds and the entries are ignored.
+ *
+ * KNOWN OPEN ITEM (torn reads). The shared texture carries no keyed mutex or
+ * fence, so an app copying it on another thread can catch a weave in
+ * progress. lastWovenTimeNs tells the app which weave was the newest COMPLETE
+ * one when xrWaitFrame returned; it does not lock the texture.
+ */
+
+#define XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR ((XrStructureType)1004999480)
+#define XR_TYPE_WIN32_TEXTURE_TARGET_WEAVE_TIME_DXR ((XrStructureType)1004999481)
+
+//! Entries one xrReportTextureTargetPresentDXR call carries at most.
+#define XR_WIN32_TEXTURE_TARGET_PRESENT_REPORT_MAX_ENTRIES_DXR 8
+
+//! What XrWin32TextureTargetPresentEntryDXR::presentTimeNs is, best first.
+typedef enum XrWin32TextureTargetPresentKindDXR {
+    //! The vertical blank at which the frame's flip was latched, as the
+    //! platform reported it (DXGI_FRAME_STATISTICS::SyncQPCTime and the like).
+    XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_VSYNC_LATCHED_DXR = 1,
+    //! The swap / present call returned, or the GPU finished the present.
+    XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_SWAP_RETURNED_DXR = 2,
+    //! Only the draw that shows the frame was issued (an engine that cannot
+    //! read present statistics).
+    XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_DRAW_ISSUED_DXR = 3,
+    XR_WIN32_TEXTURE_TARGET_PRESENT_KIND_MAX_ENUM_DXR = 0x7FFFFFFF
+} XrWin32TextureTargetPresentKindDXR;
+
+//! One shown frame. Times in QPC-ns (see SPEC_VERSION 10 above), not XrTime.
+typedef struct XrWin32TextureTargetPresentEntryDXR {
+    int64_t                             sampleTimeNs;  //!< the app took the woven pixels from the shared texture
+    int64_t                             presentTimeNs; //!< that frame was on screen
+    XrWin32TextureTargetPresentKindDXR  kind;          //!< what presentTimeNs is
+} XrWin32TextureTargetPresentEntryDXR;
+
+/*!
+ * @brief Input of xrReportTextureTargetPresentDXR: 1..8 shown frames.
+ */
+typedef struct XrWin32TextureTargetPresentReportDXR {
+    XrStructureType                       type;       //!< Must be XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR
+    const void* XR_MAY_ALIAS              next;
+    uint32_t                              entryCount; //!< 1..XR_WIN32_TEXTURE_TARGET_PRESENT_REPORT_MAX_ENTRIES_DXR
+    XrWin32TextureTargetPresentEntryDXR   entries[XR_WIN32_TEXTURE_TARGET_PRESENT_REPORT_MAX_ENTRIES_DXR];
+} XrWin32TextureTargetPresentReportDXR;
+
+/*!
+ * @brief Chained on XrFrameState::next at xrWaitFrame, on its own or next to
+ *        XrWin32TextureTargetStateDXR: when the newest COMPLETE weave into
+ *        the shared texture finished.
+ *
+ * lastWovenTimeNs is QPC-ns (not XrTime), 0 = no weave yet (or not a
+ * shared-texture session). D3D11 sessions report the time the weave's GPU
+ * work was submitted (flushed); D3D12 and Vulkan sessions the time it was
+ * complete on the GPU (their shared-texture path waits for it). An app may
+ * pass the value back unchanged as sampleTimeNs for the frame it copies after
+ * this xrWaitFrame; the runtime then resolves it to exactly that weave.
+ *
+ * @extends XrFrameState
+ */
+typedef struct XrWin32TextureTargetWeaveTimeDXR {
+    XrStructureType     type;            //!< Must be XR_TYPE_WIN32_TEXTURE_TARGET_WEAVE_TIME_DXR
+    void* XR_MAY_ALIAS  next;
+    int64_t             lastWovenTimeNs; //!< QPC-ns; 0 = none yet
+} XrWin32TextureTargetWeaveTimeDXR;
+
+typedef XrResult (XRAPI_PTR *PFN_xrReportTextureTargetPresentDXR)(
+    XrSession session, const XrWin32TextureTargetPresentReportDXR *report);
+
+#ifndef XR_NO_PROTOTYPES
+#ifdef XR_EXTENSION_PROTOTYPES
+XRAPI_ATTR XrResult XRAPI_CALL xrReportTextureTargetPresentDXR(
+    XrSession session, const XrWin32TextureTargetPresentReportDXR *report);
+#endif
+#endif
 
 #ifdef __cplusplus
 }

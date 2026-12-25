@@ -79,6 +79,7 @@ struct comp_hub_d3d11; // the reroute fields exist either way; the code does not
 #include "util/u_hud.h"
 #include "util/u_cursor_depth.h"
 #include "util/comp_cursor_look.h"
+#include "util/comp_texture_present_report_session.h" // XR_DXR_win32_window_binding v10
 #include <displayxr_mcp/mcp_capture.h>
 
 // STB_IMAGE_WRITE_STATIC scopes all stbi_write_* to this TU.
@@ -526,6 +527,15 @@ struct comp_d3d12_compositor
 
 	//! True if shared texture mode is active (offscreen rendering).
 	bool has_shared_texture;
+
+	/*!
+	 * XR_DXR_win32_window_binding v10: the app's present reports -> the DP's
+	 * weave->scanout horizon for this shared-texture session (no swapchain to
+	 * measure it). Created with the shared texture, NULL otherwise or under
+	 * DXR_TEXTURE_PRESENT_REPORT=0; own lock inside; lent to the hub's
+	 * client-presents arm.
+	 */
+	struct comp_tpr_session *tpr;
 
 	//! #2370: the app's shared-texture HANDLE (borrowed), for the hub's client-presents open.
 	void *shared_texture_handle;
@@ -3175,6 +3185,7 @@ d3d12_reroute_stage_a_client(struct comp_d3d12_compositor *c, struct xrt_device 
 	si.client_presents = true;
 	si.client_texture_handle = c->shared_texture_handle;
 	si.windowless_dp_entry = (const void *)c->client_entry;
+	si.present_report = c->tpr; // v10
 	si.transparent_background = c->transparent_background;
 	si.app_timeline_semaphores = true;
 	si.ring_direct = true;
@@ -3917,6 +3928,28 @@ d3d12_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * XR_DXR_win32_window_binding v10: a shared-texture session has no swapchain,
+ * so no target ledger measures its lookahead (and the client-presents hub
+ * reports 0). When nothing above measured it, take it from the app's present
+ * reports: the #867 formula (wait -> weave span + measured weave -> screen),
+ * 0 = keep the fallback. Under c->mutex.
+ */
+static void
+d3d12_tpr_wait_frame(struct comp_d3d12_compositor *c, int64_t period_ns, int64_t *inout_lookahead_ns)
+{
+	if (c->tpr == nullptr) {
+		return;
+	}
+	if (c->target == nullptr && *inout_lookahead_ns == period_ns * 2) {
+		const uint64_t measured = comp_tpr_session_lookahead_ns(c->tpr, (uint64_t)period_ns);
+		if (measured != 0) {
+			*inout_lookahead_ns = (int64_t)measured;
+		}
+	}
+	comp_tpr_session_mark_wait_frame(c->tpr);
+}
+
 static xrt_result_t
 d3d12_compositor_predict_frame(struct xrt_compositor *xc,
                                 int64_t *out_frame_id,
@@ -3957,6 +3990,7 @@ d3d12_compositor_predict_frame(struct xrt_compositor *xc,
 		comp_hub_d3d11_mark_wait_frame(c->reroute.split);
 	}
 #endif
+	d3d12_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: panel period on purpose — see wait_frame's note on
 	// the double-pacing failure.
@@ -4046,6 +4080,7 @@ d3d12_compositor_wait_frame(struct xrt_compositor *xc,
 		comp_hub_d3d11_mark_wait_frame(c->reroute.split);
 	}
 #endif
+	d3d12_tpr_wait_frame(c, period_ns, &lookahead_ns);
 	*out_predicted_display_time_ns = now_ns + lookahead_ns;
 	// #1257 partition: deliberately still the PANEL period, never D x period
 	// — the stretched period made well-behaved apps pace themselves on top
@@ -8160,6 +8195,7 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 
 	// Shared texture mode: weave (or copy) atlas into shared texture, skip window present
 	if (c->has_shared_texture && c->shared_texture != nullptr) {
+		bool tpr_woven = false; // v10: a DP weave was recorded into the shared texture
 		ID3D12Resource *atlas_resource = zero_copy
 		    ? static_cast<ID3D12Resource *>(zc_resource)
 		    : static_cast<ID3D12Resource *>(comp_d3d12_renderer_get_atlas_resource(c->renderer));
@@ -8253,6 +8289,25 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			xrt_display_processor_d3d12_set_background_2d(c->display_processor, bd_res, bd_w, bd_h);
 
 			d3d12_phase_debug_dump(c, "process_atlas_shared_tex");
+
+			/*
+			 * XR_DXR_win32_window_binding v10: this weave's timing from the app's
+			 * present reports. Before them (and under the kill switch) this branch
+			 * calls neither slot, as it always did; once a horizon was published it
+			 * calls both every weave (a stale stretch hands the DP an explicit 0).
+			 */
+			{
+				uint64_t pr_residual_ns = 0;
+				uint64_t pr_horizon_ns = 0;
+				if (comp_tpr_session_begin_weave(c->tpr, &pr_residual_ns, &pr_horizon_ns)) {
+					xrt_display_processor_d3d12_set_frame_timing(
+					    c->display_processor, pr_residual_ns,
+					    (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+					xrt_display_processor_d3d12_set_predicted_scanout(c->display_processor,
+					                                                  pr_horizon_ns);
+				}
+				tpr_woven = true;
+			}
 
 			if (d3d12_tt_bound(c)) {
 				// ADR-060 (#2382): phase and canvas from the target resolved now.
@@ -8372,6 +8427,10 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		// texture and the list that wrote it are both on the app device, and
 		// this path has no swapchain at all.
 		gpu_wait_idle_app(c);
+		if (tpr_woven) {
+			// v10: GPU-complete (the wait above) - the app's copy joins to it from here.
+			comp_tpr_session_end_weave(c->tpr);
+		}
 
 		// #727 dual tap, second point: composite is GPU-complete here.
 		if (c->tap_postcomposite_pending) {
@@ -8950,6 +9009,9 @@ d3d12_compositor_destroy(struct xrt_compositor *xc)
 		c->shared_texture->Release();
 		c->shared_texture = nullptr;
 	}
+	// v10: the hub that borrows it is gone (above). A report racing this is
+	// the app's error (the spec: not after xrDestroySession has begun).
+	comp_tpr_session_destroy(&c->tpr);
 
 	if (c->renderer != nullptr) {
 		comp_d3d12_renderer_destroy(&c->renderer);
@@ -9214,6 +9276,8 @@ comp_d3d12_compositor_create(struct xrt_device *xdev,
 		}
 		c->has_shared_texture = true;
 		c->shared_texture_handle = shared_texture_handle;
+		// v10: before Stage A, so the hub's client-presents arm can borrow it.
+		c->tpr = comp_tpr_session_create("d3d12");
 		{
 			const D3D12_RESOURCE_DESC std = c->shared_texture->GetDesc();
 			c->shared_texture_w = (uint32_t)std.Width;
@@ -9814,7 +9878,16 @@ comp_d3d12_compositor_end_texture_target_locate(struct xrt_compositor *xc)
 	c->tt.locate_valid = false;
 }
 
-extern "C" bool
+extern "C" struct comp_tpr_session *
+comp_d3d12_compositor_get_texture_present_report(struct xrt_compositor *xc)
+{
+	if (xc == nullptr) {
+		return nullptr;
+	}
+	return d3d12_comp(xc)->tpr;
+}
+
+bool
 comp_d3d12_compositor_get_texture_target_state(struct xrt_compositor *xc, struct comp_texture_target_state *out)
 {
 	if (xc == nullptr || out == nullptr) {

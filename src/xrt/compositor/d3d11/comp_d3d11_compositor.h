@@ -104,6 +104,12 @@ bool
 comp_d3d11_compositor_get_texture_target_state(struct xrt_compositor *xc,
                                                struct comp_texture_target_state *out);
 
+struct comp_tpr_session;
+//! XR_DXR_win32_window_binding v10: the session's present-report state, NULL
+//! when it is not a shared-texture session (or DXR_TEXTURE_PRESENT_REPORT=0).
+struct comp_tpr_session *
+comp_d3d11_compositor_get_texture_present_report(struct xrt_compositor *xc);
+
 /*
  * XR_DXR_local_3d_zone — authored 2D/3D mask consumer (Phase 1 of unified
  * 2D/3D compositing, docs/roadmap/unified-2d-3d-phase1-impl.md §3–§5).

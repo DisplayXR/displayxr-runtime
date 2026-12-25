@@ -57,12 +57,14 @@ static_assert(offsetof(XrCocoaWindowPlacementInfoDXR, flags) == 16, "XrCocoaWind
 #endif
 
 // ---- XR_DXR_win32_window_binding.h
-static_assert(XR_DXR_win32_window_binding_SPEC_VERSION == 9, "XR_DXR_win32_window_binding_SPEC_VERSION moved");
+static_assert(XR_DXR_win32_window_binding_SPEC_VERSION == 10, "XR_DXR_win32_window_binding_SPEC_VERSION moved");
 static_assert(XR_TYPE_WIN32_WINDOW_BINDING_CREATE_INFO_DXR == (XrStructureType)1004999001, "XR_TYPE_WIN32_WINDOW_BINDING_CREATE_INFO_DXR renumbered");
 static_assert(XR_TYPE_WIN32_TEXTURE_TARGET_BINDING_DXR == (XrStructureType)1004999015, "XR_TYPE_WIN32_TEXTURE_TARGET_BINDING_DXR renumbered");
 static_assert(XR_TYPE_WIN32_TEXTURE_TARGET_FRAME_DXR == (XrStructureType)1004999016, "XR_TYPE_WIN32_TEXTURE_TARGET_FRAME_DXR renumbered");
 static_assert(XR_TYPE_SYSTEM_WIN32_TEXTURE_TARGET_PROPERTIES_DXR == (XrStructureType)1004999017, "XR_TYPE_SYSTEM_WIN32_TEXTURE_TARGET_PROPERTIES_DXR renumbered");
 static_assert(XR_TYPE_WIN32_TEXTURE_TARGET_STATE_DXR == (XrStructureType)1004999018, "XR_TYPE_WIN32_TEXTURE_TARGET_STATE_DXR renumbered");
+static_assert(XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR == (XrStructureType)1004999480, "XR_TYPE_WIN32_TEXTURE_TARGET_PRESENT_REPORT_DXR renumbered");
+static_assert(XR_TYPE_WIN32_TEXTURE_TARGET_WEAVE_TIME_DXR == (XrStructureType)1004999481, "XR_TYPE_WIN32_TEXTURE_TARGET_WEAVE_TIME_DXR renumbered");
 #if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(XrWin32WindowBindingCreateInfoDXR) == 56, "XrWin32WindowBindingCreateInfoDXR size changed");
 static_assert(offsetof(XrWin32WindowBindingCreateInfoDXR, type) == 0, "XrWin32WindowBindingCreateInfoDXR::type moved");
@@ -95,6 +97,19 @@ static_assert(offsetof(XrWin32TextureTargetStateDXR, flags) == 16, "XrWin32Textu
 static_assert(offsetof(XrWin32TextureTargetStateDXR, wovenScreenOrigin) == 24, "XrWin32TextureTargetStateDXR::wovenScreenOrigin moved");
 static_assert(offsetof(XrWin32TextureTargetStateDXR, wovenTargetRect) == 32, "XrWin32TextureTargetStateDXR::wovenTargetRect moved");
 static_assert(offsetof(XrWin32TextureTargetStateDXR, wovenDisplayTime) == 48, "XrWin32TextureTargetStateDXR::wovenDisplayTime moved");
+static_assert(sizeof(XrWin32TextureTargetPresentEntryDXR) == 24, "XrWin32TextureTargetPresentEntryDXR size changed");
+static_assert(offsetof(XrWin32TextureTargetPresentEntryDXR, sampleTimeNs) == 0, "XrWin32TextureTargetPresentEntryDXR::sampleTimeNs moved");
+static_assert(offsetof(XrWin32TextureTargetPresentEntryDXR, presentTimeNs) == 8, "XrWin32TextureTargetPresentEntryDXR::presentTimeNs moved");
+static_assert(offsetof(XrWin32TextureTargetPresentEntryDXR, kind) == 16, "XrWin32TextureTargetPresentEntryDXR::kind moved");
+static_assert(sizeof(XrWin32TextureTargetPresentReportDXR) == 216, "XrWin32TextureTargetPresentReportDXR size changed");
+static_assert(offsetof(XrWin32TextureTargetPresentReportDXR, type) == 0, "XrWin32TextureTargetPresentReportDXR::type moved");
+static_assert(offsetof(XrWin32TextureTargetPresentReportDXR, next) == 8, "XrWin32TextureTargetPresentReportDXR::next moved");
+static_assert(offsetof(XrWin32TextureTargetPresentReportDXR, entryCount) == 16, "XrWin32TextureTargetPresentReportDXR::entryCount moved");
+static_assert(offsetof(XrWin32TextureTargetPresentReportDXR, entries) == 24, "XrWin32TextureTargetPresentReportDXR::entries moved");
+static_assert(sizeof(XrWin32TextureTargetWeaveTimeDXR) == 24, "XrWin32TextureTargetWeaveTimeDXR size changed");
+static_assert(offsetof(XrWin32TextureTargetWeaveTimeDXR, type) == 0, "XrWin32TextureTargetWeaveTimeDXR::type moved");
+static_assert(offsetof(XrWin32TextureTargetWeaveTimeDXR, next) == 8, "XrWin32TextureTargetWeaveTimeDXR::next moved");
+static_assert(offsetof(XrWin32TextureTargetWeaveTimeDXR, lastWovenTimeNs) == 16, "XrWin32TextureTargetWeaveTimeDXR::lastWovenTimeNs moved");
 #endif
 
 // ---- XR_DXR_xlib_window_binding.h

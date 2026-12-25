@@ -125,7 +125,7 @@ The two concepts are inseparable: window-space layers only make sense when there
 
 ```c
 #define XR_DXR_win32_window_binding                          1
-#define XR_DXR_win32_window_binding_SPEC_VERSION             9
+#define XR_DXR_win32_window_binding_SPEC_VERSION             10
 #define XR_DXR_WIN32_WINDOW_BINDING_EXTENSION_NAME           "XR_DXR_win32_window_binding"
 #define XR_TYPE_WIN32_WINDOW_BINDING_CREATE_INFO_DXR         ((XrStructureType)1004999001)
 #define XR_TYPE_COMPOSITION_LAYER_WINDOW_SPACE_DXR     ((XrStructureType)1004999002)
@@ -142,6 +142,7 @@ The two concepts are inseparable: window-space layers only make sense when there
 | 7 | `xrSetSharedTextureSurround2DFenceEXT` — D3D12 variant of §3.6 that uses `ID3D12Fence` for producer→consumer sync. D3D12-native shared resources do not reliably expose `IDXGIKeyedMutex`, so the spec-v6 API does not work for D3D12 apps. *(Removed in v8.)* |
 | 8 | Removed `xrSetSharedTextureOutputRectDXR` + `xrSetSharedTextureSurround2DEXT` + `xrSetSharedTextureSurround2DFenceEXT` — superseded by [`XR_DXR_display_zones`](XR_DXR_display_zones.md) (ADR-031). See [`docs/roadmap/surround-zones-deprecation.md`](../../roadmap/surround-zones-deprecation.md). **Also removed `chromaKeyColor`** (#573) — transparency is carried end-to-end by per-pixel alpha and a transparent present; the `set_chroma_key` slot is gone from all five display-processor vtables. |
 | 9 | Texture target binding (ADR-060): a shared-texture session names where its texture is drawn (a reference window + a rect, device px) instead of handing the runtime an HWND to bind a weaver to. Four additive structs; see [§3.6](#36-texture-target-binding-v9). Existing v8 apps are unaffected. |
+| 10 | Texture target present report: `xrReportTextureTargetPresentDXR` lets a shared-texture app tell the runtime when the woven frames it presented reached the screen, and `XrWin32TextureTargetWeaveTimeDXR` (chained on `XrFrameState`) tells the app which weave was the newest complete one. The runtime turns the reports into the display processor's weave-to-screen horizon. Two additive structs and one function; see [§3.7](#37-texture-target-present-report-v10). Existing v9 apps are unaffected. |
 
 ### 3.2 XrWin32WindowBindingCreateInfoDXR
 
@@ -457,6 +458,24 @@ above still holds: worst-case size, allocated once. Two differences: the read-ba
 `rect / shared size` from the origin, and the "submit a zones frame every frame" rule does not apply.
 
 ---
+
+### 3.7 Texture target present report (v10)
+
+A shared-texture app presents the woven texture itself, so only it can learn
+when a woven frame reached the screen. Without that the display processor is
+handed no weave-to-screen interval and predicts the viewer's eyes across a
+rough default of its own. The app reports raw timestamps; the runtime joins
+them to its weaves and runs the same predictor the service uses for
+`XR_DXR_weave` present feedback.
+
+```c
+XrResult xrReportTextureTargetPresentDXR(XrSession, const XrWin32TextureTargetPresentReportDXR *);
+// XrWin32TextureTargetPresentReportDXR { type, next, entryCount (1..8), entries[8] }
+// XrWin32TextureTargetPresentEntryDXR  { sampleTimeNs, presentTimeNs, kind }
+// XrWin32TextureTargetWeaveTimeDXR     { type, next, lastWovenTimeNs }  // on XrFrameState
+```
+
+Full contract: [`XR_DXR_win32_window_binding_v10_present_report.md`](XR_DXR_win32_window_binding_v10_present_report.md).
 
 ## 4. Usage Examples
 

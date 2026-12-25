@@ -129,6 +129,7 @@
 
 struct xrt_device;
 struct comp_hub_d3d11;
+struct comp_tpr_session;
 struct xrt_screen_list;
 struct xrt_segment_metrics;
 struct xrt_effective_mode_table;
@@ -221,6 +222,12 @@ struct comp_hub_d3d11_info
 	//! #2370: the session screen's `const struct xrt_dp_registry_entry *` (owned
 	//! by the system compositor info, outlives the session) — the windowless DP's source.
 	const void *windowless_dp_entry;
+
+	//! XR_DXR_win32_window_binding v10: the producing tier's present-report
+	//! state (`struct comp_tpr_session *`, borrowed: the tier owns it and
+	//! outlives the hub). The client-presents weave takes its timing slots from
+	//! it and stamps each weave in it. NULL = explicit zeros, as before.
+	struct comp_tpr_session *present_report;
 
 	//! Forwarded to the out-device DP and the out-device swapchain.
 	bool transparent_background;

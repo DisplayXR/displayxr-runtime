@@ -151,6 +151,9 @@ if(WIN32)
 	# winmm: timeBeginPeriod/timeEndPeriod — 1ms timer resolution for in-process
 	# frame pacing (see oxr_instance.c, #589).
 	target_link_libraries(st_oxr PRIVATE kernel32 winmm)
+	# XR_DXR_win32_window_binding v10: xrReportTextureTargetPresentDXR hands
+	# the entries to the tier's present-report state (oxr_texture_target.c).
+	target_link_libraries(st_oxr PRIVATE comp_tex_present_report)
 
 	# VK native compositor support (direct Vulkan, no multi-compositor)
 	if(XRT_HAVE_VULKAN AND TARGET comp_vk_native)

@@ -487,6 +487,10 @@ handle_non_null(struct oxr_instance *inst, struct oxr_logger *log, const char *n
 	ENTRY_IF_EXT(xrGetWorkspaceClientWindowPlacementDXR, DXR_spatial_workspace);
 #endif
 
+#ifdef OXR_HAVE_DXR_win32_window_binding
+	ENTRY_IF_EXT(xrReportTextureTargetPresentDXR, DXR_win32_window_binding);
+#endif
+
 #ifdef OXR_HAVE_DXR_atlas_capture
 	ENTRY_IF_EXT(xrCaptureAtlasDXR, DXR_atlas_capture);
 #endif

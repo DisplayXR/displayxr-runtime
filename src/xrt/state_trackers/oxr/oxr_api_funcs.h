@@ -1079,6 +1079,12 @@ XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrGetWorkspaceTileSizeDXR(XrSession session, XrExtent2Di *tileSize);
 #endif
 
+#ifdef OXR_HAVE_DXR_win32_window_binding
+//! OpenXR API function @ep{xrReportTextureTargetPresentDXR}
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrReportTextureTargetPresentDXR(XrSession session, const XrWin32TextureTargetPresentReportDXR *report);
+#endif
+
 #ifdef OXR_HAVE_DXR_weave
 //! OpenXR API function @ep{xrWeaveBindWindowDXR}
 XRAPI_ATTR XrResult XRAPI_CALL

@@ -74,6 +74,7 @@
 #include "util/comp_texture_target_win32.h" // #1575: the window read under a per-monitor-v2 pin
 #include "util/comp_dp_windowless_d3d11.h" // #2370 client-presents: the windowless DP rule
 #include "util/comp_frame_witness.h"       // #2370 client-presents: no target, so its own witness
+#include "util/comp_texture_present_report_session.h" // v10: the caller's present report
 
 // #2342 P2c: the hub's capture site encodes its own PNGs. STB_IMAGE_WRITE_STATIC
 // scopes the symbols to this TU (the tiers that link the hub carry their own).
@@ -116,6 +117,8 @@ struct comp_hub_d3d11
 		int32_t origin_x, origin_y;
 		//! Display period for the DP's frame timing (no target to ask).
 		uint64_t period_ns;
+		//! v10: the tier's present-report state (borrowed), NULL = none.
+		struct comp_tpr_session *present_report;
 		//! What the last weave did (comp_hub_d3d11_get_client_weave_state).
 		bool segmented;
 		bool any_flat;
@@ -1977,6 +1980,7 @@ split_stage_a_client(const struct comp_hub_d3d11_info *info,
 	s->dp_factory_d3d11 = info->dp_factory_d3d11;
 	s->transparent_background = info->transparent_background;
 	s->client_presents = true;
+	s->client.present_report = info->present_report;
 	s->mode_3d = true;
 	s->render_luid = split_luid_from_packed(info->render_packed_luid);
 	s->out_luid = s->render_luid;
@@ -5202,10 +5206,15 @@ split_weave_client(struct comp_hub_d3d11 *s, bool is_repaint)
 	// both the single-DP and the segmented canvas come from cv_w x cv_h above.
 	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, nullptr);
 
-	// No swapchain, so no measured weave->scanout and no vblank grid: the
-	// period only (0 measured = the DP's own heuristic, as on a cold target).
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, 0, cl.period_ns);
-	xrt_display_processor_d3d11_set_predicted_scanout(s->dp, 0);
+	// No swapchain, so no measured weave->scanout and no vblank grid of its
+	// own: the horizon comes from the caller's present reports
+	// (XR_DXR_win32_window_binding v10), 0 = unknown (the DP's own heuristic,
+	// as on a cold target) until they flow.
+	uint64_t pr_residual_ns = 0;
+	uint64_t pr_horizon_ns = 0;
+	(void)comp_tpr_session_begin_weave(cl.present_report, &pr_residual_ns, &pr_horizon_ns);
+	xrt_display_processor_d3d11_set_frame_timing(s->dp, pr_residual_ns, cl.period_ns);
+	xrt_display_processor_d3d11_set_predicted_scanout(s->dp, pr_horizon_ns);
 
 	// #2317 P2b: the frame's zone-wish publish, ordered after the producer wait.
 	if (d.publish_pending) {
@@ -5297,6 +5306,8 @@ split_weave_client(struct comp_hub_d3d11 *s, bool is_repaint)
 		d.out_ctx4->Signal(d.cons_fence, d.cons_value);
 	}
 	s->out_ctx->Flush();
+	// v10: the weave is submitted; the caller's copy joins to it from here.
+	comp_tpr_session_end_weave(cl.present_report);
 	cl.handoffs++;
 	g_frame_witness_hub_client.count_present();
 	return true;

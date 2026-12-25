@@ -283,6 +283,21 @@ elseif(XRT_HAVE_LINUX AND NOT ANDROID)
 endif()
 
 ###
+# XR_DXR_win32_window_binding v10: the present report of a client-presents
+# texture session -> the display processor's weave->scanout horizon. Shared by
+# the in-process D3D11 (own legs and the hub's client-presents arm), D3D12 and
+# Vulkan compositors; its own tiny library for the same reason as
+# comp_cursor_look (not every tier links comp_util, which is Vulkan-gated).
+#
+add_library(
+	comp_tex_present_report STATIC util/comp_texture_present_report.h
+				       util/comp_texture_present_report_session.c
+				       util/comp_texture_present_report_session.h
+	)
+target_link_libraries(comp_tex_present_report PUBLIC xrt-interfaces PRIVATE aux_util aux_os)
+target_include_directories(comp_tex_present_report PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+###
 # ADR-060 texture target drag phase-snap (#2725): subclasses the app's
 # reference window so user drags of it snap through the windowless display
 # processor's snap_window_rect slot. Shared by the in-process D3D11, D3D12, GL
