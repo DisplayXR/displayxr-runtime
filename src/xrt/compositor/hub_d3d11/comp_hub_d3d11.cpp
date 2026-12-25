@@ -266,6 +266,17 @@ struct comp_hub_d3d11
 	 */
 	struct comp_lazy_present_chain chain;
 	bool chain_tried;
+	/*!
+	 * #3118: the verdict and the chain kept across a re-home (the output side
+	 * is rebuilt on another adapter, the content is the same). @ref
+	 * lazy_carry: 0 = nothing kept, 1 = IDLE, 2 = ACTIVE — the new DP starts
+	 * in that state instead of IDLE. @ref chain_carry_opaque: the session was
+	 * on the opaque chain with opaque content — the new chain, created
+	 * composed, goes opaque after COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES opaque
+	 * frames instead of the full dwell. Both consumed at the next engage.
+	 */
+	uint8_t lazy_carry;
+	bool chain_carry_opaque;
 	LUID render_luid;
 	//! @}
 
@@ -1552,6 +1563,12 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 	if (dp != nullptr) {
 		xrt_display_processor_d3d11_set_transparent_background(dp, s->transparent_background,
 		                                                       /*client_presents=*/false);
+		// #3118: and the lazy-transparency verdict, before its first weave (a
+		// new DP is active by contract; an idle session must not wait for
+		// the next transition to idle it).
+		if (s->lazy.engaged) {
+			(void)xrt_display_processor_d3d11_set_transparency_active(dp, s->lazy.active);
+		}
 		xrt_display_processor_d3d11_set_shared_texture_present(dp, false);
 		if (s->eye_tracking_mode_set) {
 			xrt_display_processor_d3d11_set_eye_tracking_mode(dp, s->eye_tracking_mode);
@@ -1588,6 +1605,9 @@ split_segments_release(struct comp_hub_d3d11 *s)
 	free(s->seg_sys_info);
 	s->seg_sys_info = nullptr;
 }
+
+static enum comp_lazy_transparency_verdict
+split_lazy_verdict(const struct comp_hub_d3d11 *s);
 
 /*!
  * ADR-047 Amendment 10: each non-primary segment is cropped and drawn as its
@@ -1954,7 +1974,7 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
                          uint32_t content_w,
                          uint32_t content_h);
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool seg_split, bool is_repaint);
+lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint);
 static void
 split_direct_to_xbridge(struct comp_hub_d3d11 *s, const char *reason);
 static void
@@ -2939,7 +2959,19 @@ split_rehome_reset_out_state(struct comp_hub_d3d11 *s)
 	memset(&s->seg_content_ring, 0, sizeof(s->seg_content_ring));
 	s->keep_tracking = false;
 	memset(&s->cap, 0, sizeof(s->cap));
-	// Lazy transparency / lazy chain: probed again against the new chain.
+	/*
+	 * Lazy transparency / lazy chain: probed again against the new chain, but
+	 * the verdict is about the content, which the move does not change
+	 * (#3118): the new DP starts in the state the old one was in, and a
+	 * session that was on the opaque chain confirms it in a few frames on
+	 * the new one (created composed: never opaque before a verdict) instead
+	 * of the full dwell. Captured only from live state: a stand-up that
+	 * failed and is retried on the previous adapter keeps the first capture.
+	 */
+	if (s->lazy_tried) {
+		s->lazy_carry = !s->lazy.engaged ? 0 : s->lazy.active ? 2 : 1;
+		s->chain_carry_opaque = s->lazy.engaged && !s->lazy.active && s->chain.engaged && !s->chain.composed;
+	}
 	memset(&s->lazy, 0, sizeof(s->lazy));
 	s->lazy_tried = false;
 	s->lazy_frame = 0;
@@ -5568,14 +5600,16 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 	 * app frame, the chain is rebuilt between frames (before the acquire, and
 	 * before a keyed-mutex slot is held), under the caller's compositor lock
 	 * comp_hub_d3d11_resize_target relies on. A repaint never advances the
-	 * debounce; a frame woven per segment is not probed (content unknown).
-	 * The probe that feeds the verdict is recorded below, on the frame the DP
-	 * is handed (lazy_transparency_record).
+	 * debounce. A frame woven per segment is probed and judged like any
+	 * other (#3118): the verdict is about the atlas, and the segment DPs get
+	 * it too (comp_d3d11_segments_frame::transparency_active). The probe that
+	 * feeds the verdict is recorded below, on the frame the DP is handed
+	 * (lazy_transparency_record).
 	 */
-	if (!is_repaint && !seg_split) {
+	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, /*content_known=*/true, seg_split, is_repaint);
+	lazy_chain_frame(s, /*content_known=*/true, is_repaint);
 
 	// A repaint of the frame the crop scratch already holds re-reads the crop,
 	// not the atlas: one crop per PRODUCER frame, never one per weave.
@@ -5654,10 +5688,11 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 	 * context, after the producer-fence wait above and before the consumer
 	 * signal below (or inside the slot's keyed-mutex bracket), so it is ordered
 	 * against the producer's writes exactly as the weave's own reads are. Same
-	 * frames as the consume above. It changes bound state; the target bind
-	 * below restores it.
+	 * frames as the consume above, split per segment or not (#3118): the
+	 * whole content rect, before any segment's crop. It changes bound state;
+	 * the target bind below restores it.
 	 */
-	if (!is_repaint && !seg_split) {
+	if (!is_repaint) {
 		lazy_transparency_record(s, atlas_srv, d.content_w, d.content_h);
 	}
 
@@ -5713,6 +5748,7 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
 		sf.weave_timing = wt;            // #3118
+		sf.transparency_active = split_lazy_verdict(s); // #3118: segment DPs follow it
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		comp_d3d11_target_bind(s->target);
 	} else {
@@ -6066,13 +6102,36 @@ split_direct_demote_for_planes(struct comp_hub_d3d11 *s)
 }
 
 /*
+ * #3118: the verdict every segment DP follows (comp_d3d11_segments_frame::
+ * transparency_active) — the one lazy_transparency_consume forwarded to the
+ * session DP. Unmanaged while lazy transparency is not engaged.
+ */
+static enum comp_lazy_transparency_verdict
+split_lazy_verdict(const struct comp_hub_d3d11 *s)
+{
+	if (!s->lazy.engaged || s->client_presents) {
+		return COMP_LAZY_TRANSPARENCY_UNMANAGED;
+	}
+	return s->lazy.active ? COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE : COMP_LAZY_TRANSPARENCY_VERDICT_IDLE;
+}
+
+//! " (and every segment DP)" when this session's window can be woven per segment.
+static const char *
+split_lazy_segments_note(const struct comp_hub_d3d11 *s)
+{
+	return comp_d3d11_segments_enabled(s->segments) ? " (and every segment DP, ADR-047)" : "";
+}
+
+/*
  * Lazy transparency (see struct comp_hub_d3d11::lazy), first half. Once per
- * APP frame woven whole, BEFORE the lazy present chain decides this frame's
+ * APP frame, woven whole or per screen segment (#3118), BEFORE the lazy present chain decides this frame's
  * chain (lazy_chain_frame) and before the target's acquire: consume the oldest
  * finished probe verdict and forward a transition to the DP. Running it ahead
  * of the chain decision makes "DP active" and "chain composed" land on the
- * same app frame. The verdict lags, so the first see-through frames after an
- * idle stretch are woven with the DP still idle.
+ * same app frame. On a frame woven per segment the segment DPs get the same
+ * verdict in the same frame (split_lazy_verdict, at their weave). The verdict
+ * lags, so the first see-through frames after an idle stretch are woven with
+ * the DP still idle — every DP alike.
  */
 static void
 lazy_transparency_consume(struct comp_hub_d3d11 *s)
@@ -6096,13 +6155,21 @@ lazy_transparency_consume(struct comp_hub_d3d11 *s)
 			        "transparency stays active for the whole session",
 			        s->direct.active ? "direct" : "xbridge");
 		} else {
-			xrt_display_processor_d3d11_set_transparency_active(s->dp, false);
-			comp_lazy_transparency_engage(&s->lazy, 0);
-			U_LOG_W("lazy transparency (D3D11 hub): engaged on the %s ingress - the DP idles its "
-			        "transparency work until a frame carries alpha < 1, and again after %u consecutive "
-			        "opaque frames",
-			        s->direct.active ? "direct" : "xbridge", s->lazy.idle_after);
+			// #3118: after a re-home, the verdict the previous output's DP had.
+			const bool start_active = s->lazy_carry == 2;
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, start_active);
+			comp_lazy_transparency_engage_as(&s->lazy, 0, start_active);
+			U_LOG_W(
+			    "lazy transparency (D3D11 hub): engaged on the %s ingress%s - the DP%s idles its "
+			    "transparency work until a frame carries alpha < 1, and again after %u consecutive "
+			    "opaque frames; frames woven per screen segment are judged too",
+			    s->direct.active ? "direct" : "xbridge",
+			    s->lazy_carry == 0 ? ""
+			    : start_active     ? ", starting ACTIVE (kept across the re-home)"
+			                       : ", starting IDLE (kept across the re-home)",
+			    split_lazy_segments_note(s), s->lazy.idle_after);
 		}
+		s->lazy_carry = 0;
 	}
 	if (!s->lazy.engaged || s->outcomp == nullptr) {
 		return;
@@ -6115,11 +6182,11 @@ lazy_transparency_consume(struct comp_hub_d3d11 *s)
 			xrt_display_processor_d3d11_set_transparency_active(s->dp, active);
 			// A see-through toggle, debounced: lifecycle-rare.
 			if (active) {
-				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1",
-				        (unsigned long long)blocks);
+				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1%s",
+				        (unsigned long long)blocks, split_lazy_segments_note(s));
 			} else {
-				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames",
-				        s->lazy.idle_after);
+				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames%s",
+				        s->lazy.idle_after, split_lazy_segments_note(s));
 			}
 		}
 	}
@@ -6158,19 +6225,26 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
  * return to the composed chain, so a pending, deferred or retried switch back
  * never waits for an app frame that may not come.
  *
+ * One chain per window, also when the window is woven per screen segment and
+ * straddles two screens (#3118): its content is probed whole, so the verdict,
+ * and the chain that follows it, hold for every segment.
+ *
  * @param content_known The frame went through the alpha probe path (both
- *                      ingresses run it since #3114; false makes the frame
- *                      count as carrying alpha).
- * @param seg_split     This weave is per segment (its frames are not probed).
+ *                      ingresses run it since #3114, split per segment or
+ *                      not since #3118; false makes the frame count as
+ *                      carrying alpha).
  */
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool seg_split, bool is_repaint)
+lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint)
 {
 	if (!s->chain_tried) {
 		if (!s->lazy_tried) {
 			return; // lazy transparency decides on its first frame; follow it from the next
 		}
 		s->chain_tried = true;
+		// #3118: consumed here whatever the outcome below.
+		const bool carry_opaque = s->chain_carry_opaque && s->lazy.engaged && !s->lazy.active;
+		s->chain_carry_opaque = false;
 		if (!s->lazy.engaged) {
 			// Not transparent, client presents, DXR_LAZY_TRANSPARENCY=0, a DP
 			// without the slot: no verdict to follow, the chain stays as created.
@@ -6191,18 +6265,22 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool seg_split, b
 			return;
 		}
 		comp_lazy_present_chain_engage(&s->chain, 0);
+		if (carry_opaque) {
+			comp_lazy_present_chain_carry_opaque(&s->chain, 0);
+		}
 		U_LOG_W(
 		    "lazy present chain (D3D11 hub): engaged on the %s ingress - the session presents on the "
-		    "opaque chain after %u consecutive opaque app frames, and on the composed chain again on the "
-		    "first frame that carries alpha",
-		    s->direct.active ? "direct" : "xbridge", s->chain.dwell);
+		    "opaque chain after %u consecutive opaque app frames%s, and on the composed chain again on the "
+		    "first frame that carries alpha; one chain per window, also when it is woven per screen "
+		    "segment",
+		    s->direct.active ? "direct" : "xbridge",
+		    carry_opaque ? COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES : s->chain.dwell,
+		    carry_opaque ? " (it was on the opaque chain before the re-home)" : "");
 	}
 	if (!s->chain.engaged) {
 		return;
 	}
-	// A frame woven per segment skips the alpha probe, so its content is
-	// unknown: treat it as carrying alpha.
-	const bool content_opaque = content_known && !s->lazy.active && !seg_split;
+	const bool content_opaque = content_known && !s->lazy.active;
 	const enum comp_lazy_present_chain_action a = is_repaint
 	                                                  ? comp_lazy_present_chain_repaint(&s->chain, content_opaque)
 	                                                  : comp_lazy_present_chain_update(&s->chain, content_opaque);
@@ -6398,12 +6476,13 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * the DP and the chain in the same app frame, and the chain is rebuilt
 	 * between frames, never under one. Under the caller's compositor lock, the
 	 * exclusion comp_hub_d3d11_resize_target relies on. A repaint replays a
-	 * frame and must not advance the debounce.
+	 * frame and must not advance the debounce. A frame woven per segment is
+	 * judged like any other (#3118): the segment DPs follow the same verdict.
 	 */
-	if (!is_repaint && !seg_split) {
+	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, /*content_known=*/true, seg_split, is_repaint);
+	lazy_chain_frame(s, /*content_known=*/true, is_repaint);
 
 	uint32_t target_index = 0;
 	if (comp_d3d11_target_acquire(s->target, &target_index) != XRT_SUCCESS) {
@@ -6448,8 +6527,9 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * shiver is unchanged. Kept because the inconsistency is real on its own
 	 * terms: two arms told the same DP different things about the same panel.
 	 */
-	// Lazy transparency: probe an app frame's atlas, before the DP sees it.
-	if (!is_repaint && !seg_split) {
+	// Lazy transparency: probe an app frame's atlas, before the DP sees it —
+	// the slot's whole content box, also on a frame woven per segment (#3118).
+	if (!is_repaint) {
 		lazy_transparency_record(s, atlas_srv, slot_cw, slot_ch);
 	}
 
@@ -6576,6 +6656,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
 		sf.weave_timing = wt;            // #3118
+		sf.transparency_active = split_lazy_verdict(s); // #3118: segment DPs follow it
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		// Everything after sees the state the single-DP path leaves.
 		comp_d3d11_target_bind(s->target);

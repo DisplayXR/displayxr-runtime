@@ -36,6 +36,7 @@
 #include "xrt/xrt_display_processor_d3d11.h"
 #include "xrt/xrt_screen.h"
 #include "util/comp_segments.h"
+#include "util/comp_lazy_transparency.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -243,6 +244,21 @@ struct comp_d3d11_segments_frame
 	//! set_transparent_background's `client_presents`, like the session DP's.
 	//! False (zero-init) for a compositor that presents its own back buffer.
 	bool client_presents;
+	/*!
+	 * #3118: the lazy-transparency verdict on this frame's content, for every
+	 * segment DP but the primary's (the caller tells its own DP). Whether the
+	 * content is opaque is a property of the atlas, not of the DP weaving a
+	 * part of it, so each segment DP follows the session's verdict: the
+	 * manager latches what it told each DP and calls set_transparency_active
+	 * only on a change, and brings a DP it has just created or installed
+	 * (lifecycle create, window hand-off, re-home of the window) to the
+	 * verdict before that DP's first weave. A DP without the slot is left
+	 * active (one WARN). Ignored under @ref client_presents.
+	 * COMP_LAZY_TRANSPARENCY_UNMANAGED (zero-init) = the caller runs no lazy
+	 * transparency: segment DPs stay active, as before; a DP the manager had
+	 * told IDLE is told ACTIVE again.
+	 */
+	enum comp_lazy_transparency_verdict transparency_active;
 	/*!
 	 * #2245 (ADR-047 Amendment 9): the OS monitors and their current refresh
 	 * rates (parallel arrays, 0 Hz = unknown). When set, every segment DP but
