@@ -30,6 +30,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -110,6 +111,67 @@ comp_eye_dp_select(const struct comp_eye_dp_state *s)
 	}
 
 	return COMP_EYE_DP_ACTIVE;
+}
+
+/*!
+ * Two display processors can answer while a workspace controller runs and a
+ * weave present-owner's window holds the panel (the foreground override): the
+ * shared panel DP, and the present-owner's own weave DP.
+ *
+ * The panel DP draws nothing then. A vendor may rest the eye tracking of a
+ * weaver that shows no 3D; it then answers one point for both eyes. The page is
+ * still woven in 3D, but both of its views are rendered from that one point:
+ * flat, and no longer following the viewer (#3100). So the DP that weaves what
+ * is on the panel is asked first.
+ */
+struct comp_eye_dp_answer
+{
+	bool valid;    //!< The DP answered with a usable pair.
+	bool tracking; //!< ...and says that it follows a viewer.
+};
+
+/*!
+ * Use the weaving present-owner's own DP, and not the panel DP?
+ *
+ * The own DP wins whenever it follows a viewer, and also when neither does: its
+ * pair is the one the weave uses. It loses while it cannot answer (its weaver is
+ * still being created, it is in 2D), and while only the panel DP follows a
+ * viewer (its own weaver rested because the page was flat for long).
+ *
+ * @param own    The weaving present-owner's DP; all false when there is none.
+ * @param panel  The shared panel DP; all false when there is none.
+ */
+static inline bool
+comp_eye_dp_use_own(struct comp_eye_dp_answer own, struct comp_eye_dp_answer panel)
+{
+	if (!own.valid) {
+		return false;
+	}
+	if (own.tracking) {
+		return true;
+	}
+	return !(panel.valid && panel.tracking);
+}
+
+/*!
+ * How long the own DP's last answer may stand in for a new one. Far above the
+ * time a weave submit holds the DP's lock, far below what a viewer notices.
+ */
+#define COMP_EYE_DP_REUSE_NS (100LL * 1000000LL)
+
+/*!
+ * The own DP cannot be asked right now, because its client's thread holds its
+ * lock (it does so for a moment in every weave submit). Repeat its last answer?
+ * If not, the panel DP answers, which may be the one that rests: one flat frame.
+ *
+ * @param same_holder  The last answer came from the client that holds the
+ *                     override now, and was used.
+ * @param answered_ns  When.
+ */
+static inline bool
+comp_eye_dp_reuse_own(bool same_holder, int64_t answered_ns, int64_t now_ns)
+{
+	return same_holder && now_ns >= answered_ns && now_ns - answered_ns <= COMP_EYE_DP_REUSE_NS;
 }
 
 #ifdef __cplusplus
