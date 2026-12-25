@@ -179,7 +179,10 @@ state keys on *placed* slots. Window metrics/Kooima: a PLACED slot uses its slot
 unplaced client uses its presenter's rect (the browser under a shell previously got a phantom
 centered sentinel box — wrong point of view). A weave present-owner holding the override also
 publishes its per-region 3D wish to its own display processor, withdrawn when it loses the
-override (#3100, `comp_override_wish_policy.h`).
+override (#3100, `comp_override_wish_policy.h`). While that present-owner is flat, with or
+without a shell, the panel DP asks for 2D: the vendor keeps the lens on as long as any live DP
+asks for 3D, so its standing request would hold the lens over a flat page (#3105,
+`comp_panel_vote_policy.h`). The session's recorded 3D state does not change.
 
 ## 3. What changes, by site (grep by name — lines drift)
 
