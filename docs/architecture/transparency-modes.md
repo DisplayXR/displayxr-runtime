@@ -141,7 +141,9 @@ the window covers. That only holds while the content is transparent; while it is
 opaque there is nothing to bake, and the display processor's transparency work is
 already idle (lazy transparency).
 
-On the D3D11 hub the chain follows the hub's lazy-transparency verdict:
+On the D3D11 hub the chain follows the hub's lazy-transparency verdict, on both of its
+ingresses: DIRECT (one adapter, the app's atlas sampled in place) and xbridge (across
+adapters); before #3114 the DIRECT ingress ran no probe and stayed composed:
 
 - The session starts on the composed chain, as before, so content that is see-through
   from its first frame never shows an opaque frame.
@@ -170,7 +172,7 @@ On the D3D11 hub the chain follows the hub's lazy-transparency verdict:
   fails, the target is reported lost rather than presenting nothing.
 - Not engaged, so unchanged: sessions that did not ask for a transparent background,
   client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
-  `set_transparency_active`, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
+  `set_transparency_active`, a hub whose alpha probe cannot be created, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
   compositor's own legs (they run no alpha probe). It is off by default (`DXR_LAZY_PRESENT_CHAIN=1` turns it on); off keeps the
   composed chain for the whole session.
 
