@@ -3037,6 +3037,10 @@ split_rehome_reset_out_state(struct comp_hub_d3d11 *s)
 	s->zone_published = false;
 	InterlockedExchange(&s->zone_reeval_owed, 1);
 	// The segment manager is rebuilt from the kept screen list on the next weave.
+	// seg_primary_uncovered is kept: the new manager's first update takes the
+	// window's coverage at once (comp_segments_cover_dwell), so it agrees with
+	// the kept flag when the window is still off the primary, and the primary's
+	// lens and zone wish see no false 'back on the primary' edge (#3118).
 	s->seg_rebuild = false;
 	memset(&s->seg_content_ring, 0, sizeof(s->seg_content_ring));
 	s->keep_tracking = false;

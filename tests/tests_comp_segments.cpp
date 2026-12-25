@@ -1509,6 +1509,77 @@ TEST_CASE("comp_segments: the lens dead band — 2D after the hand-off dwell, 3D
 	}
 }
 
+TEST_CASE("comp_segments: a new dead band takes the geometric truth at once (#3118)")
+{
+	// A new segment manager (session create, a screen-list rebuild, the hub's
+	// re-home to another adapter) must not report a screen as covered that the
+	// window does not touch: the dwell guards a leave, not a first look.
+	comp_segments_screen scr[2] = {
+	    screen(EDP, 0, 0, 3456, 2160, 3456, 2160, false),
+	    screen(DS1, 3456, 0, 3840, 2160, 3840, 2160, true),
+	};
+	const uint64_t ms = 1000ull * 1000ull;
+	comp_segments_cover_dwell d;
+	comp_segments_cover_dwell_init(&d, 0);
+
+	comp_segment_table on_primary{}, on_edp{}, straddle{}, empty{};
+	comp_seg_rect w1{4000, 100, 1280, 720};
+	comp_seg_rect w2{100, 100, 1280, 720};
+	comp_seg_rect w3{3000, 200, 1280, 720};
+	REQUIRE(comp_segments_compute(&w1, nullptr, scr, 2, &on_primary) == 1);
+	REQUIRE(comp_segments_compute(&w2, nullptr, scr, 2, &on_edp) == 1);
+	REQUIRE(comp_segments_compute(&w3, nullptr, scr, 2, &straddle) == 2);
+
+	// Before any update: every screen counts as covered (the session's wish).
+	CHECK(comp_segments_cover_dwell_covered(&d, 0));
+	CHECK(comp_segments_cover_dwell_covered(&d, 1));
+
+	SECTION("first update with the window wholly on a non-primary screen: the primary is uncovered at once")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1000 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_covered(&d, 0));
+		// Steady: no edge while the window stays there.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1600 * ms) == 0);
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+
+		// The return is immediate.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_primary, scr, 2, 2000 * ms) == (1u << 1));
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+
+		// A real leave of the now-covered primary still waits the dwell.
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3000 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3499 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 3500 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("first update with the window on the primary: the other screen is uncovered at once")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &on_primary, scr, 2, 1000 * ms) == (1u << 0));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 0));
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("an empty table is no first look: the next table with coverage is")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &empty, scr, 2, 1000 * ms) == 0);
+		CHECK(comp_segments_cover_dwell_covered(&d, 1));
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1100 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+
+	SECTION("a re-init (a new manager) starts over with a first look")
+	{
+		CHECK(comp_segments_cover_dwell_update(&d, &straddle, scr, 2, 1000 * ms) == 0);
+		comp_segments_cover_dwell_init(&d, 0);
+		CHECK(comp_segments_cover_dwell_update(&d, &on_edp, scr, 2, 1010 * ms) == (1u << 1));
+		CHECK_FALSE(comp_segments_cover_dwell_covered(&d, 1));
+	}
+}
+
 TEST_CASE("comp_segments: mask_crop_rect — a segment's share of the zone mask (#2218 #4)", "[comp_segments]")
 {
 	comp_seg_rect out{};
