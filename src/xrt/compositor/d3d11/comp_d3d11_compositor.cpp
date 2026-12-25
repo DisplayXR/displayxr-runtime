@@ -394,6 +394,8 @@ struct comp_d3d11_compositor
 		IDXGIAdapter *adapter;
 		//! For the retire rebuild of the tier's own display processor.
 		void *dp_factory_d3d11;
+		//! #3118: the head panel's origin, for the re-home's Stage A input.
+		int32_t screen_left, screen_top;
 		//! The DP canvas the last app frame wove at; a repaint replays it.
 		struct xrt_rect canvas;
 		//! A retire owes this tier a target the create did not yet deliver;
@@ -5179,6 +5181,72 @@ d3d11_hub_release_producer(struct comp_d3d11_compositor *c)
 }
 
 /*!
+ * Stage A's input: the one builder the session create and the #3118 re-home
+ * share, so the two can never ask for different hubs.
+ */
+static void
+d3d11_hub_fill_info(struct comp_d3d11_compositor *c,
+                    struct xrt_device *xdev,
+                    void *dp_factory_d3d11,
+                    bool transparent_background,
+                    int32_t display_screen_left,
+                    int32_t display_screen_top,
+                    bool client_presents,
+                    uint64_t render_packed_luid,
+                    struct comp_hub_d3d11_info *out)
+{
+	out->xdev = xdev;
+	out->hwnd = c->hwnd;
+	out->dp_factory_d3d11 = dp_factory_d3d11;
+	out->has_shared_texture = c->has_shared_texture;
+	// #2370: the client-presents strategy's three inputs.
+	out->client_presents = client_presents;
+	out->client_texture_handle = client_presents ? c->shared_texture_handle : nullptr;
+	out->windowless_dp_entry = client_presents ? (const void *)c->tt.entry : nullptr;
+	out->transparent_background = transparent_background;
+	// The gate this bool exists for is Vulkan's; D3D11 fences always interop.
+	out->app_timeline_semaphores = true;
+	out->render_packed_luid = render_packed_luid;
+	out->display_screen_left = display_screen_left;
+	out->display_screen_top = display_screen_top;
+	out->preferred_width = c->settings.preferred.width;
+	out->preferred_height = c->settings.preferred.height;
+	out->stable_atlas = true;
+	// #2317 step 2 review scoped the default to cross-adapter until the
+	// single-dGPU desktop run; #2371 accepted that run, so a single adapter
+	// engages by default too (see @ref d3d11_hub_policy). The client-presents
+	// strategy keeps its own explicit DXR_HUB=1 gate above.
+	out->same_adapter_needs_opt_in = false;
+	// #3118: the hub lives on the adapter of the window's screen and follows the
+	// window (d3d11_hub_rehome_locked). The client-presents strategy has no
+	// window to follow; a runtime-owned window never reaches here.
+	out->follow_window_screen = !client_presents && !c->owns_window;
+}
+
+/*!
+ * Stage A2 of the shim: wire the ingress (DIRECT on one adapter, the bridge
+ * otherwise) to this tier's renderer atlas and producer fence, and name the
+ * planes' family. The one sequence the create and the #3118 re-home share.
+ *
+ * #2317 P2b: the flatten scratches are panel-sized under the hub (the same
+ * rule this tier's own split follows, and for the same reason: a plane
+ * surface that never resizes never re-opens), and their family is RGBA — the
+ * target's — which the hub's plane chains must match or the bind refuses on
+ * the typeless-family check (the D3D12 reroute's call).
+ */
+static bool
+d3d11_hub_wire(struct comp_d3d11_compositor *c)
+{
+	struct comp_hub_d3d11_handoff h = {};
+	d3d11_hub_fill_handoff(c, &h);
+	if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
+		return false;
+	}
+	comp_hub_d3d11_set_plane_format(c->hub.split, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM);
+	return true;
+}
+
+/*!
  * Stage A of the shim: decide, stand the hub up (device + DP + swapchain on the
  * scanout adapter, the gate's own ladder), create the producer fence, wire the
  * ingress. Runs BEFORE this tier's own split Stage A, target and DP, so a
@@ -5262,28 +5330,8 @@ d3d11_hub_stage_a(struct comp_d3d11_compositor *c,
 	}
 
 	struct comp_hub_d3d11_info si = {};
-	si.xdev = xdev;
-	si.hwnd = c->hwnd;
-	si.dp_factory_d3d11 = dp_factory_d3d11;
-	si.has_shared_texture = c->has_shared_texture;
-	// #2370: the client-presents strategy's three inputs.
-	si.client_presents = client_presents;
-	si.client_texture_handle = client_presents ? c->shared_texture_handle : nullptr;
-	si.windowless_dp_entry = client_presents ? (const void *)c->tt.entry : nullptr;
-	si.transparent_background = transparent_background;
-	// The gate this bool exists for is Vulkan's; D3D11 fences always interop.
-	si.app_timeline_semaphores = true;
-	si.render_packed_luid = render_packed_luid;
-	si.display_screen_left = display_screen_left;
-	si.display_screen_top = display_screen_top;
-	si.preferred_width = c->settings.preferred.width;
-	si.preferred_height = c->settings.preferred.height;
-	si.stable_atlas = true;
-	// #2317 step 2 review scoped the default to cross-adapter until the
-	// single-dGPU desktop run; #2371 accepted that run, so a single adapter
-	// engages by default too (see @ref d3d11_hub_policy). The client-presents
-	// strategy keeps its own explicit DXR_HUB=1 gate above.
-	si.same_adapter_needs_opt_in = false;
+	d3d11_hub_fill_info(c, xdev, dp_factory_d3d11, transparent_background, display_screen_left, display_screen_top,
+	                    client_presents, render_packed_luid, &si);
 
 	const char *short_reason = nullptr;
 	if (comp_hub_d3d11_stage_a(&si, &c->hub.split, &short_reason) != XRT_SUCCESS || c->hub.split == nullptr) {
@@ -5323,9 +5371,7 @@ d3d11_hub_stage_a(struct comp_d3d11_compositor *c,
 		}
 	}
 
-	struct comp_hub_d3d11_handoff h = {};
-	d3d11_hub_fill_handoff(c, &h);
-	if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
+	if (!d3d11_hub_wire(c)) {
 		comp_hub_d3d11_destroy(&c->hub.split);
 		d3d11_hub_release_producer(c);
 		return client_presents ? COMP_SPLIT_REASON_SHARED_TEXTURE : COMP_HUB_REASON_WIRE_FAILED;
@@ -5342,11 +5388,12 @@ d3d11_hub_stage_a(struct comp_d3d11_compositor *c,
 		c->split_panel_w = xdev->hmd->screens[0].w_pixels;
 		c->split_panel_h = xdev->hmd->screens[0].h_pixels;
 	}
-	comp_hub_d3d11_set_plane_format(c->hub.split, (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM);
 
 	c->hub.active = true;
 	c->hub.client_presents = client_presents;
 	c->hub.dp_factory_d3d11 = dp_factory_d3d11;
+	c->hub.screen_left = display_screen_left;
+	c->hub.screen_top = display_screen_top;
 	if (client_presents) {
 		// The windowless DP is the hub's; the native target-state reply reports it.
 		c->tt.windowless = true;
@@ -5465,6 +5512,106 @@ d3d11_hub_retire(struct comp_d3d11_compositor *c, const char *token)
 	xrt_display_processor_d3d11_set_predicted_scanout(
 	    dp, c->target != nullptr ? comp_d3d11_target_predict_weave_to_scanout_ns(c->target) : 0);
 }
+
+/*!
+ * The session's `hub placement:` line, while the hub is active: at create, and
+ * again after a #3118 re-home (whose CHANGED line the hub prints).
+ */
+static void
+d3d11_hub_log_placement(struct comp_d3d11_compositor *c)
+{
+	const uint64_t hl = comp_hub_d3d11_get_hub_luid(c->hub.split);
+	IDXGIAdapter *ra = c->hub.adapter;
+	DXGI_ADAPTER_DESC rdesc = {};
+	if (ra != nullptr) {
+		ra->GetDesc(&rdesc);
+	}
+	if (c->hub.client_presents) {
+		// #2370: a separate line shape so the swapchain strategy's
+		// stays byte-identical; `presenter=client` is the parse target.
+		U_LOG_W(
+		    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s presenter=client "
+		    "— weave on the D3D11 hub's own device into the app's shared texture; the app presents "
+		    "(#2370; forced by the DXR_HUB env var)",
+		    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
+		    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
+		    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge");
+	} else {
+		U_LOG_W(
+		    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s home=%s — "
+		    "weave/present on the D3D11 hub's own device (#2317; %s)",
+		    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
+		    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
+		    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge", comp_hub_d3d11_get_home(c->hub.split),
+		    // No other `hub=<digit>` in this line: the leading field is a
+		    // parse target, and log greps are case-insensitive.
+		    d3d11_hub_policy() == D3D11_HUB_POLICY_FORCED
+		        ? "forced by the DXR_HUB env var"
+		        : "the default; the DXR_HUB env var at 0 kills it");
+	}
+}
+
+/*!
+ * #3118: move the hub to the adapter that scans out the window's screen, when
+ * the hub asks for it (comp_hub_d3d11_rehome_wanted: the window's majority
+ * screen has been on another adapter for the dwell, not mid-drag).
+ *
+ * At the top of layer_commit, under c->mutex (the repaint loop takes it too)
+ * and before anything of this frame reaches the hub, like the retire. The hub
+ * moves IN PLACE: its pointer, which the app-thread forwarders read under
+ * dp_swap_mutex, never changes, and the move itself runs under that mutex too.
+ * The producer fence and the renderer atlas are this tier's and stay; the
+ * same A2 wiring the create runs opens them on the new hub device. A failed
+ * move falls back to the previous adapter (latched: never asked again), and
+ * if that fails too, to this tier's single-device legs through the retire.
+ */
+static void
+d3d11_hub_rehome_locked(struct comp_d3d11_compositor *c)
+{
+	uint64_t to = 0;
+	if (!c->hub.active || c->hub.split == nullptr || c->hub.client_presents ||
+	    !comp_hub_d3d11_rehome_wanted(c->hub.split, &to)) {
+		return;
+	}
+	struct comp_hub_d3d11_info si = {};
+	const uint64_t render_packed_luid = comp_hub_d3d11_get_render_luid(c->hub.split);
+	d3d11_hub_fill_info(c, c->xdev, c->hub.dp_factory_d3d11, c->transparent_background, c->hub.screen_left,
+	                    c->hub.screen_top, false, render_packed_luid, &si);
+
+	// Order this frame's atlas writes after the old hub's last read of it, and
+	// submit that wait while the fence it waits on is alive (as the retire).
+	comp_hub_d3d11_pre_render(c->hub.split);
+	c->context->Flush();
+
+	enum comp_hub_d3d11_rehome_result r;
+	{
+		std::lock_guard<std::mutex> dp_lock(c->dp_swap_mutex);
+		r = comp_hub_d3d11_rehome(c->hub.split, &si, to);
+	}
+	if (r == COMP_HUB_D3D11_REHOME_BUSY || r == COMP_HUB_D3D11_REHOME_DECLINED) {
+		return; // nothing changed
+	}
+	c->repaint.armed = false; // the new chain has no frame to replay yet
+	bool ok = r != COMP_HUB_D3D11_REHOME_LOST && d3d11_hub_wire(c);
+	if (!ok && r == COMP_HUB_D3D11_REHOME_TARGET) {
+		std::lock_guard<std::mutex> dp_lock(c->dp_swap_mutex);
+		r = comp_hub_d3d11_rehome_fallback(c->hub.split, &si);
+		ok = r == COMP_HUB_D3D11_REHOME_PREVIOUS;
+	}
+	if (ok && r == COMP_HUB_D3D11_REHOME_PREVIOUS) {
+		ok = d3d11_hub_wire(c);
+	}
+	if (!ok) {
+		d3d11_hub_retire(c, COMP_SPLIT_REASON_STAGE_A_FAILED);
+		return;
+	}
+	if (c->display_refresh_rate > 0.0) {
+		comp_hub_d3d11_set_display_period(c->hub.split, (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+	}
+	comp_hub_d3d11_rehome_finish(c->hub.split);
+	d3d11_hub_log_placement(c);
+}
+
 
 /*!
  * #2317 P1b: the post-weave capture under the hub — the same
@@ -5988,6 +6135,9 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		c->hub.retire_pending = NULL;
 		d3d11_hub_retire(c, why);
 	}
+	// #3118: the window's screen moved to another adapter — move the hub first,
+	// so this frame goes to the new one.
+	d3d11_hub_rehome_locked(c);
 
 	// #2342 P2c: the hub is this frame's POST-compose capture site (after the
 	// retire above: a frame composed natively keeps the native dispatch points).
@@ -7525,35 +7675,7 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 		const char *hub_reason = d3d11_hub_stage_a(c, xdev, dp_factory_d3d11, transparent_background,
 		                                           display_screen_left, display_screen_top);
 		if (hub_reason == nullptr) {
-			const uint64_t hl = comp_hub_d3d11_get_hub_luid(c->hub.split);
-			IDXGIAdapter *ra = c->hub.adapter;
-			DXGI_ADAPTER_DESC rdesc = {};
-			if (ra != nullptr) {
-				ra->GetDesc(&rdesc);
-			}
-			if (c->hub.client_presents) {
-				// #2370: a separate line shape so the swapchain strategy's
-				// stays byte-identical; `presenter=client` is the parse target.
-				U_LOG_W(
-				    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s presenter=client "
-				    "— weave on the D3D11 hub's own device into the app's shared texture; the app presents "
-				    "(#2370; forced by the DXR_HUB env var)",
-				    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
-				    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
-				    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge");
-			} else {
-				U_LOG_W(
-				    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s — weave/present "
-				    "on the D3D11 hub's own device (#2317; %s)",
-				    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
-				    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
-				    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge",
-				    // No other `hub=<digit>` in this line: the leading field is a
-				    // parse target, and log greps are case-insensitive.
-				    d3d11_hub_policy() == D3D11_HUB_POLICY_FORCED
-				        ? "forced by the DXR_HUB env var"
-				        : "the default; the DXR_HUB env var at 0 kills it");
-			}
+			d3d11_hub_log_placement(c);
 		} else if (strcmp(hub_reason, COMP_HUB_REASON_DISABLED_BY_ENV) == 0) {
 			U_LOG_W(
 			    "hub placement: hub=0 reason=%s — the DXR_HUB kill switch: this tier's own legs weave "
