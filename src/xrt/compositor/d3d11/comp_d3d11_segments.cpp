@@ -139,6 +139,17 @@ struct comp_d3d11_segments
 	bool have_logged_table;
 	bool logged_split;
 	struct comp_segment_table logged_table;
+
+	/*!
+	 * #3118: the segment of @ref table whose screen the window's vblank grid
+	 * belongs to (comp_segments_grid_segment), UINT32_MAX = none. Set by
+	 * every update, read by the record that follows on the same thread.
+	 */
+	uint32_t grid_k;
+	//! #3118: the per-screen timing WARN was written (once per manager).
+	bool timing_logged;
+	//! #3118: the grid's screen at the last log (0 = none), for change-only INFO.
+	uint64_t timing_grid_screen;
 };
 
 
@@ -847,6 +858,7 @@ comp_d3d11_segments_create(void *d3d11_device)
 		return nullptr;
 	}
 	segs->device = static_cast<ID3D11Device *>(d3d11_device);
+	segs->grid_k = UINT32_MAX; // #3118: no table yet, no grid screen
 	os_mutex_init(&segs->dp_mutex);
 	comp_segments_lifecycle_init(&segs->lc, 0, 0);
 	comp_segments_cover_dwell_init(&segs->cover, 0);
@@ -1280,6 +1292,7 @@ comp_d3d11_segments_update(struct comp_d3d11_segments *segs,
 	}
 
 	comp_segments_compute(window_desktop, canvas, segs->screens, segs->screen_count, &segs->table);
+	segs->grid_k = comp_segments_grid_segment(&segs->table, window_desktop->w, window_desktop->h); // #3118
 	// #2247: advance each screen's lens dead band (the hand-off's dwell).
 	(void)comp_segments_cover_dwell_update(&segs->cover, &segs->table, segs->screens, segs->screen_count,
 	                                       os_monotonic_get_ns());
@@ -1351,6 +1364,96 @@ comp_d3d11_segments_update(struct comp_d3d11_segments *segs,
 	// path sends: keep it while another screen (or nobody) holds the window,
 	// even with the window back on the primary alone (until the hand-back).
 	return split || segs->primary_windowless;
+}
+
+/*
+ * #3118: segment k's own refresh period (#2245: its OS monitor's rate, matched
+ * by the screen's centre), 0 = unknown or not handed.
+ */
+static uint64_t
+seg_own_period_ns(const struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f, uint32_t k)
+{
+	const struct comp_segment *g = &segs->table.seg[k];
+	if (f->rate_screens == nullptr || f->rate_hz == nullptr || g->screen_index >= segs->screen_count) {
+		return 0;
+	}
+	const float hz = comp_segments_screen_refresh_hz(&segs->screens[g->screen_index].desktop, f->rate_screens,
+	                                                 f->rate_hz, f->rate_count);
+	return hz > 0.0f ? (uint64_t)((double)U_TIME_1S_IN_NS / (double)hz) : 0;
+}
+
+/*
+ * #2245 + #3118: hand a NON-primary segment's DP its timing for this weave,
+ * right before its process_atlas. With the caller's weave timing: the chain's
+ * residual and forward horizon on the grid's screen, 0 on every other one
+ * (measured on another screen's vblanks), each with its own period. Without
+ * it: the screen's own period only, as #2245 shipped.
+ */
+static void
+seg_feed_timing(const struct comp_d3d11_segments *segs,
+                const struct comp_d3d11_segments_frame *f,
+                uint32_t k,
+                struct xrt_display_processor_d3d11 *dp)
+{
+	const uint64_t own = seg_own_period_ns(segs, f, k);
+	if (!f->weave_timing.valid) {
+		if (own > 0) {
+			xrt_display_processor_d3d11_set_frame_timing(dp, 0, own);
+		}
+		return;
+	}
+	const struct comp_segments_weave_timing tm =
+	    comp_segments_weave_timing_for(&f->weave_timing, k == segs->grid_k, own);
+	xrt_display_processor_d3d11_set_frame_timing(dp, tm.measured_weave_ns, tm.display_period_ns);
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, tm.predicted_scanout_ns);
+}
+
+/*
+ * #3118: say, once per manager, what each woven segment DP is told, and at
+ * INFO whenever the grid's screen changes (a drag across a seam). Never per
+ * frame.
+ */
+static void
+seg_log_timing(struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f, const bool *weave)
+{
+	if (!f->weave_timing.valid) {
+		return;
+	}
+	const struct comp_segment_table *t = &segs->table;
+	bool any_segment_dp = false;
+	for (uint32_t k = 0; k < t->count; k++) {
+		any_segment_dp = any_segment_dp || (weave[k] && !t->seg[k].is_primary);
+	}
+	if (!any_segment_dp) {
+		return;
+	}
+	const uint64_t grid_screen = segs->grid_k < t->count ? t->seg[segs->grid_k].screen_id : 0;
+	if (segs->timing_logged && grid_screen == segs->timing_grid_screen) {
+		return;
+	}
+	bool own_known[COMP_SEGMENTS_MAX] = {};
+	for (uint32_t k = 0; k < t->count && k < COMP_SEGMENTS_MAX; k++) {
+		own_known[k] = seg_own_period_ns(segs, f, k) > 0;
+	}
+	char buf[1024];
+	comp_segments_timing_format(t, segs->grid_k, weave, own_known, buf, sizeof(buf));
+	if (!segs->timing_logged) {
+		segs->timing_logged = true;
+		U_LOG_W("segments: per-screen DPs receive the runtime's weave timing (#3118) -%s", buf);
+	} else {
+		U_LOG_I("segments: the window's vblank grid moved (#3118) -%s", buf);
+	}
+	segs->timing_grid_screen = grid_screen;
+}
+
+extern "C" struct comp_segments_weave_timing
+comp_d3d11_segments_primary_timing(const struct comp_d3d11_segments *segs, const struct comp_segments_weave_timing *in)
+{
+	if (segs == nullptr || in == nullptr) {
+		return in != nullptr ? *in : comp_segments_weave_timing{};
+	}
+	const bool on_grid = segs->grid_k < segs->table.count && segs->table.seg[segs->grid_k].is_primary;
+	return comp_segments_weave_timing_for(in, on_grid, in->display_period_ns);
 }
 
 extern "C" bool
@@ -1472,6 +1575,7 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 	 * inside them); the back buffer is re-bound before every DP because a DP
 	 * may leave another target bound.
 	 */
+	seg_log_timing(segs, f, weave);
 	bool any_woven = false;
 	for (uint32_t pass = 0; pass < 2; pass++) {
 		for (uint32_t k = 0; k < t->count; k++) {
@@ -1523,17 +1627,10 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 						    (unsigned long long)g->screen_id, grid[k].cols, grid[k].rows);
 					}
 				}
-				// #2245: this screen's frame period, not the primary's.
-				if (f->rate_screens != nullptr && f->rate_hz != nullptr &&
-				    g->screen_index < segs->screen_count) {
-					const float hz =
-					    comp_segments_screen_refresh_hz(&segs->screens[g->screen_index].desktop,
-					                                    f->rate_screens, f->rate_hz, f->rate_count);
-					if (hz > 0.0f) {
-						xrt_display_processor_d3d11_set_frame_timing(
-						    dp, 0, (uint64_t)((double)U_TIME_1S_IN_NS / (double)hz));
-					}
-				}
+				// #2245: this screen's frame period, not the primary's; #3118:
+				// and the chain's residual + forward horizon on the grid's
+				// screen only.
+				seg_feed_timing(segs, f, k, dp);
 				// Phase only where window px ARE device px; a resampled
 				// screen's origin is in the wrong units (and only a
 				// resample-tolerant DP weaves there, which has no phase).

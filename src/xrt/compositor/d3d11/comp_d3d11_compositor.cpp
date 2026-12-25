@@ -3943,7 +3943,10 @@ d3d11_dp_weave(struct comp_d3d11_compositor *c, bool is_repaint)
 
 	// Timing feedback: hand the DP last frame's MEASURED weave→scanout
 	// residual so the vendor eye predictor runs with an exact horizon
-	// (0 = unknown ⟹ DP falls back to its heuristic).
+	// (0 = unknown ⟹ DP falls back to its heuristic). #3118: kept for the
+	// segment DPs of a split weave below.
+	struct comp_segments_weave_timing weave_timing = {};
+	weave_timing.valid = true;
 	{
 		const uint64_t wl_measured = comp_d3d11_target_get_measured_weave_ns(c->target);
 		static bool wl_logged = false;
@@ -3953,16 +3956,18 @@ d3d11_dp_weave(struct comp_d3d11_compositor *c, bool is_repaint)
 			        (unsigned long long)(wl_measured / 1000),
 			        (unsigned long long)((uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate) / 1000));
 		}
-		xrt_display_processor_d3d11_set_frame_timing(
-		    c->display_processor, wl_measured,
-		    (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate));
+		weave_timing.measured_weave_ns = wl_measured;
+		weave_timing.display_period_ns = (uint64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
+		xrt_display_processor_d3d11_set_frame_timing(c->display_processor, weave_timing.measured_weave_ns,
+		                                             weave_timing.display_period_ns);
 	}
 
 	// #206: forward-computed horizon for THIS weave, from the vsync-locked
 	// vblank grid — exact per weave, no estimator lag under variable
 	// cadence. 0 = no trusted grid ⟹ DP keeps the retrospective value.
-	xrt_display_processor_d3d11_set_predicted_scanout(
-	    c->display_processor, comp_d3d11_target_predict_weave_to_scanout_ns(c->target));
+	// Read once (the predictor is stateful); #3118 hands it on below.
+	weave_timing.predicted_scanout_ns = comp_d3d11_target_predict_weave_to_scanout_ns(c->target);
+	xrt_display_processor_d3d11_set_predicted_scanout(c->display_processor, weave_timing.predicted_scanout_ns);
 
 	/*
 	 * Multi-screen M6 (ADR-047 D2): does this window span monitors? Only off
@@ -4046,6 +4051,7 @@ d3d11_dp_weave(struct comp_d3d11_compositor *c, bool is_repaint)
 		sf.primary_dp = c->display_processor;
 		sf.outcomp = c->outcomp; // on the output device, like the target
 		d3d11_seg_frame_entries(c, &sf); // ADR-047 Amendment 10
+		sf.weave_timing = weave_timing;  // #3118: the grid's screen gets the horizon
 		comp_d3d11_segments_record(c->segments, &sf);
 		// The segment path leaves the back buffer bound at full viewport;
 		// re-bind through the target so everything after sees exactly the

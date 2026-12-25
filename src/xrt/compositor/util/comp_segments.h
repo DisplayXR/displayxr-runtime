@@ -1002,6 +1002,92 @@ uint32_t
 comp_segments_majority(const struct comp_segment_table *t);
 
 /*!
+ * #3118: the runtime's timing for one weave, as the compositor measured and
+ * predicted it on the ONE chain the whole window presents through (DXGI frame
+ * statistics of that swapchain). Handed to the segment manager so every
+ * segment DP gets it before its process_atlas, the way the single-DP path
+ * gives the session DP its set_frame_timing + set_predicted_scanout.
+ */
+struct comp_segments_weave_timing
+{
+	//! The caller filled this in; false (zero-init) = no timing, as before.
+	bool valid;
+	//! Measured weave->scanout residual of the last frame (0 = unknown).
+	uint64_t measured_weave_ns;
+	//! The refresh period of the chain's vblank grid (0 = unknown).
+	uint64_t display_period_ns;
+	//! #206: forward weave->scanout horizon for THIS weave (0 = no trusted grid).
+	uint64_t predicted_scanout_ns;
+};
+
+/*!
+ * #3118: the segment whose screen the window's vblank grid belongs to, or
+ * UINT32_MAX when no segment can be named.
+ *
+ * A window has one swapchain, so the compositor's vblank grid (and the
+ * horizon predicted from it) is the grid of the one output DXGI reports the
+ * swapchain's frame statistics against: the output holding the greatest part
+ * of the window. Only the screens claimed by a plug-in are in @p t, so the
+ * table's largest segment is that output only when it holds MORE THAN HALF of
+ * the window — then no other monitor, claimed or not, can hold more. Below
+ * that (a window split evenly, or with its larger part on an unclaimed
+ * monitor or off every screen) the answer is "none": every segment DP is then
+ * told 0 ("no trusted grid") rather than another screen's horizon.
+ *
+ * @param window_w/h  The window's client size (the area the table was cut from).
+ */
+uint32_t
+comp_segments_grid_segment(const struct comp_segment_table *t, uint32_t window_w, uint32_t window_h);
+
+/*!
+ * #3118: the timing one segment's DP is handed.
+ *
+ * On the grid's screen (@p on_grid) it is @p in unchanged — the residual,
+ * the period and the forward horizon are all measured on that screen's
+ * vblanks; a missing period falls back to @p own_period_ns. On any other
+ * screen the residual and the horizon are 0 (they were measured on another
+ * screen's vblanks: the DP keeps its own heuristic) and the period is that
+ * screen's own, @p own_period_ns (0 = unknown).
+ *
+ * @param own_period_ns  The segment screen's own refresh period, 0 = unknown.
+ */
+/*!
+ * #3118: format, for the lifecycle log, what each segment's DP is told: the
+ * session DP (the compositor feeds it), not woven, the forward horizon (the
+ * grid's screen), or horizon 0 and why; and where its period comes from.
+ *
+ * @param grid_k            comp_segments_grid_segment's answer.
+ * @param woven             Parallel to @p t: the segment is woven this frame.
+ * @param own_period_known  Parallel to @p t, or NULL: the screen's own period is known.
+ */
+void
+comp_segments_timing_format(const struct comp_segment_table *t,
+                            uint32_t grid_k,
+                            const bool *woven,
+                            const bool *own_period_known,
+                            char *buf,
+                            size_t size);
+
+static inline struct comp_segments_weave_timing
+comp_segments_weave_timing_for(const struct comp_segments_weave_timing *in, bool on_grid, uint64_t own_period_ns)
+{
+	struct comp_segments_weave_timing out = {0};
+	out.valid = in != NULL && in->valid;
+	if (!out.valid) {
+		return out;
+	}
+	if (on_grid) {
+		out = *in;
+		if (out.display_period_ns == 0) {
+			out.display_period_ns = own_period_ns;
+		}
+		return out;
+	}
+	out.display_period_ns = own_period_ns;
+	return out;
+}
+
+/*!
  * #2245 (ADR-047 Amendment 9): the refresh rate a window is paced at — that of
  * the screen holding most of it (@ref comp_segments_majority over
  * @ref comp_segments_compute, so the same screen a single view set is framed

@@ -1556,6 +1556,39 @@ split_seg_frame_entries(const struct comp_hub_d3d11 *s, struct comp_d3d11_segmen
 	    (s->xdev != nullptr && s->xdev->hmd != nullptr) ? s->xdev->hmd->active_rendering_mode_index : 0;
 }
 
+/*
+ * #3118: this weave's timing on the window's chain, read ONCE per weave (the
+ * forward-horizon predictor arms a check of the vblank it names, so a second
+ * read would disturb it): the measured residual, the chain's period and the
+ * #206 forward horizon. The session DP gets it here; a split weave hands the
+ * same values on to its segment DPs (comp_d3d11_segments_frame::weave_timing).
+ */
+static struct comp_segments_weave_timing
+split_weave_timing(struct comp_hub_d3d11 *s)
+{
+	struct comp_segments_weave_timing wt = {};
+	wt.valid = true;
+	wt.measured_weave_ns = comp_d3d11_target_get_measured_weave_ns(s->target);
+	wt.display_period_ns = comp_d3d11_target_get_display_period_ns(s->target);
+	wt.predicted_scanout_ns = comp_d3d11_target_predict_weave_to_scanout_ns(s->target);
+	return wt;
+}
+
+/*
+ * #3118: hand the session DP its timing for this weave. On a split weave it
+ * weaves only the primary screen's segment, so it gets the chain's residual
+ * and horizon only when the chain's vblank grid is the primary screen's
+ * (comp_d3d11_segments_primary_timing); 0 otherwise, never another screen's.
+ */
+static void
+split_feed_primary_timing(struct comp_hub_d3d11 *s, bool seg_split, const struct comp_segments_weave_timing *wt)
+{
+	const struct comp_segments_weave_timing pt =
+	    seg_split ? comp_d3d11_segments_primary_timing(s->segments, wt) : *wt;
+	xrt_display_processor_d3d11_set_frame_timing(s->dp, pt.measured_weave_ns, pt.display_period_ns);
+	xrt_display_processor_d3d11_set_predicted_scanout(s->dp, pt.predicted_scanout_ns);
+}
+
 /*!
  * One metric update for the segment manager, run on the weave thread before
  * any per-frame DP input is sent (a window-handle hand-off may swap @ref dp).
@@ -5022,10 +5055,9 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		comp_d3d11_target_weave_mark(s->target, split_pdt_get(s, d.frame_seq), split_lens_3d(s));
 	}
 
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
-	                                             comp_d3d11_target_get_display_period_ns(s->target));
-	xrt_display_processor_d3d11_set_predicted_scanout(s->dp,
-	                                                  comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+	// Read once: a split weave hands the same values to its segment DPs (#3118).
+	const struct comp_segments_weave_timing wt = split_weave_timing(s);
+	split_feed_primary_timing(s, seg_split, &wt);
 
 	// #2317 P2b: the frame's zone-wish publish, now that the producer wait above
 	// orders this context after the mask plane's write (app frames only: a
@@ -5074,6 +5106,7 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		sf.primary_dp = s->dp;
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
+		sf.weave_timing = wt;            // #3118
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		comp_d3d11_target_bind(s->target);
 	} else {
@@ -5805,15 +5838,13 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		lazy_transparency_record(s, atlas_srv, slot_cw, slot_ch);
 	}
 
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
-	                                             comp_d3d11_target_get_display_period_ns(s->target));
-
 	// #206: and the FORWARD-computed horizon for THIS weave, from the
 	// vsync-locked vblank grid — exact per weave, no estimator lag under
-	// variable cadence. 0 = no trusted grid; the DP then keeps the
-	// retrospective value above.
-	xrt_display_processor_d3d11_set_predicted_scanout(
-	    s->dp, comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+	// variable cadence. 0 = no trusted grid; the DP then keeps its
+	// retrospective estimate. Read once: a split weave hands the same
+	// values to its segment DPs (#3118).
+	const struct comp_segments_weave_timing wt = split_weave_timing(s);
+	split_feed_primary_timing(s, seg_split, &wt);
 
 	comp_d3d11_target_bind(s->target);
 
@@ -5929,6 +5960,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		sf.primary_dp = s->dp;
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
+		sf.weave_timing = wt;            // #3118
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		// Everything after sees the state the single-DP path leaves.
 		comp_d3d11_target_bind(s->target);
