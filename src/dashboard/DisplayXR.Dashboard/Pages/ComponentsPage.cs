@@ -700,7 +700,7 @@ public sealed class ComponentsPage : Page
         if (face.Status is { } st) U.AddFlow(head, U.Chip(st.Text, st.Level), 6, 4);
         if (face.State is { } state) U.AddFlow(head, U.Chip(state.Text, state.Level), 6, 4);
         if (face.WorksWithDisplay) U.AddFlow(head, U.Chip("Works with your display", Level.Ok), 6, 4);
-        // §5.6.6: "Research preview (non-commercial)" on a research item (the model builder).
+        // §5.6.6: "Research preview (non-commercial)" on a research item.
         if (item.Badge is { Length: > 0 } badge) U.AddFlow(head, U.Chip(badge, Level.Info), 6, 4);
         var col = U.VStack(2, head);
         if (item.Summary is { Length: > 0 } summary) col.Children.Add(U.Wrapped(summary, "soft"));

@@ -2752,7 +2752,7 @@ dxr_make_default_plan(const struct dxr_catalog *c,
 		if (id == NULL || dxr_item_find(c, id) != it || it == dxr_runtime_item(c) || n >= DXR_MAX_STEPS) {
 			continue;
 		}
-		// §5.6.6: a research item (`research: true`, the model builder) is never
+		// §5.6.6: a research item (`research: true`) is never
 		// in the default set: not recommended, not by detection, even if a
 		// catalog says so. It installs only when the user names it.
 		if (dxr_item_research(it)) {

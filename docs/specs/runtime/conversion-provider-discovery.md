@@ -1275,9 +1275,15 @@ variant's files), `local_build` {`recipe`, `variant`, `tool` {`id`, `catalog_id`
   a new class **`model_builder`** (an older client skips it, as it skips any unknown class), id
   `open-conversion-model-builder`, `registered_id` `open-model-builder` (the `ModelBuilders\<id>`
   row / POSIX manifest of §5.6.3), publisher DisplayXR, `license` `{ "class": "open", "spdx":
-  "BSL-1.0" }` (the builder's own code) and a new item key **`research: true`**, which a client
-  shows as the badge `Research preview (non-commercial)` and which forbids `recommended` and
-  `detect` on the item. So it is **never pre-ticked** and `install --default` never installs it.
+  "BSL-1.0" }` (the builder's own code). It carries **no** `research` flag and so no badge: the
+  badge `Research preview (non-commercial)` belongs to the research-only models it builds, on
+  their own rows (the Dashboard's 2D-to-3D model rows, §5.6.5), not to the tool. The builder is
+  **never `recommended` and has no `detect` rule** (the generator's `validate_v2` refuses either on
+  a `model_builder`), so it is **never pre-ticked** and `install --default` never installs it; it
+  installs only when named. An installer that pre-ticks updates of installed items treats an
+  installed builder like any other (decided 2026-12-12; until then the builder was a
+  `research: true` item). The generic `research` item key (component-catalog.md § Item) is
+  unchanged.
 - **Assets:** signed like every asset (Authenticode by a first-party signer on Windows; a `.deb` /
   `.pkg` installing into the platform-trusted paths of §5.6.3 on Linux / macOS, `provenance.mode`
   `platform-trusted`). The installer writes the builder and its row; it downloads nothing, builds
