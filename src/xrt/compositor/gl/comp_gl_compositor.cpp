@@ -48,7 +48,7 @@
 #include "util/comp_segments_route.h"
 #include "util/comp_segments_view_size.h"
 #ifdef XRT_GL_HUB
-// #2317 P3: the GL shim onto the D3D11 hub (DXR_HUB=1). The atlas renders into
+// #2317 P3: the GL shim onto the D3D11 hub (default; DXR_HUB=0 kills). The atlas renders into
 // a D3D11 deposit on the GL context's adapter; the hub weaves and presents it.
 #include "comp_gl_deposit.h"
 #include "hub_d3d11/comp_hub_d3d11.h"
@@ -1318,7 +1318,7 @@ struct comp_gl_compositor
 
 #ifdef XRT_GL_HUB
 	/*!
-	 * @name #2317 P3: the D3D11 hub (DXR_HUB=1)
+	 * @name #2317 P3: the D3D11 hub (default; DXR_HUB=0 kills)
 	 *
 	 * While @ref hub.active the GL atlas IS the deposit's texture (zero copies),
 	 * painted top-down; the hub weaves it with the D3D11 display processor and
@@ -1329,6 +1329,9 @@ struct comp_gl_compositor
 	struct
 	{
 		bool active;
+		//! Stage A1 stood the hub up at create; never cleared. Only such a
+		//! session takes c->mutex in predict_frame (a refused one never did).
+		bool engaged;
 		struct comp_hub_d3d11 *split;
 		struct comp_gl_deposit *dep;
 		//! The GL atlas the native legs paint, swapped back in on a retire.
@@ -1397,23 +1400,39 @@ gl_hub_active(const struct comp_gl_compositor *c)
 #endif
 }
 
+#ifdef XRT_GL_HUB
 /*!
- * #2317 P3: the GL shim's OWN gate — `DXR_HUB=1` exactly, read once; unset (or
- * any other value) is OFF. Deliberately not the D3D11 tier's hub policy, whose
- * default may engage the hub on its own (#2363): GL stays opt-in on every
- * topology until the Intel interop transit cost and a single-dGPU desktop run
- * are settled (the flip is tracked in #2317).
+ * #2317 P3: what `DXR_HUB` asks of the GL shim — the D3D11 tier's policy
+ * (`d3d11_hub_policy`), read the same way: once, through the settings chain
+ * (env > per-user > machine), parsed by the split gate's shared tri-state
+ * parser, so both tiers agree on every spelling.
+ *
+ * - unset / empty: DEFAULT — the hub engages for a session that passes
+ *   @ref gl_hub_stage_a1's checks, on a cross-adapter box and on one adapter,
+ *   as for D3D11 (ADR-059 Amendment 4). GL was opt-in (exactly `=1`) until
+ *   this flip.
+ * - a false spelling (`0`, `f…`, `n…`, `off`): the KILL SWITCH — the GL
+ *   compositor's own legs (`reason=disabled_by_env`).
+ * - anything else (`1`): FORCED — today the same engage as the default; it
+ *   forces nothing past a refusal.
  */
-static inline bool
-gl_hub_requested(void)
+static enum comp_split_gate_setting_policy
+gl_hub_policy(void)
 {
-	static int on = -1;
-	if (on < 0) {
-		const char *e = getenv("DXR_HUB");
-		on = (e != NULL && e[0] == '1') ? 1 : 0;
+	static int policy = -1;
+	if (policy < 0) {
+		policy = (int)comp_split_gate_setting_policy("DXR_HUB");
 	}
-	return on == 1;
+	return (enum comp_split_gate_setting_policy)policy;
 }
+
+//! The hub may carry this process's GL sessions (not kill-switched).
+static inline bool
+gl_hub_allowed(void)
+{
+	return gl_hub_policy() != COMP_SPLIT_GATE_SETTING_DISABLED;
+}
+#endif
 
 static inline struct comp_gl_compositor *
 gl_comp(struct xrt_compositor *xc)
@@ -3298,7 +3317,7 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 		 * the D3D11 tier's monotonic clamp. Off the hub: unchanged.
 		 */
 		struct comp_gl_compositor *c = gl_comp(xc);
-		const bool hub_on = gl_hub_requested();
+		const bool hub_on = c->hub.engaged;
 		if (hub_on) {
 			os_mutex_lock(&c->mutex);
 		}
@@ -6002,7 +6021,8 @@ gl_log_weave_placement_native(struct comp_gl_compositor *c,
 #ifdef XRT_GL_HUB
 /*
  *
- * #2317 P3: the OpenGL shim onto the D3D11 hub (DXR_HUB=1, default OFF).
+ * #2317 P3: the OpenGL shim onto the D3D11 hub — the default, under the D3D11
+ * tier's DXR_HUB policy (@ref gl_hub_policy; `DXR_HUB=0` is the kill switch).
  *
  * The D3D11 tier's P1b shim with a GL producer. Stage A1 (at create, before the
  * GL display processor would exist) decides and stands the hub up on the
@@ -6029,8 +6049,8 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
                 int32_t display_screen_top,
                 struct gl_interop_adapter *out_adapter)
 {
-	if (!gl_hub_requested()) {
-		return COMP_HUB_REASON_NOT_REQUESTED;
+	if (!gl_hub_allowed()) {
+		return COMP_HUB_REASON_DISABLED_BY_ENV;
 	}
 	if (c->hwnd == NULL) {
 		return COMP_SPLIT_REASON_NO_HWND;
@@ -6096,6 +6116,7 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 		return short_reason != NULL ? short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED;
 	}
 	c->hub.active = true;
+	c->hub.engaged = true;
 	c->hub.want_3d = true;
 	// ADR-061 arm 2: no share tap for GL (its atlas orientation is not the hub's to know).
 	comp_hub_d3d11_decline_share_tap(c->hub.split, XRT_APP_SHARE_UNAVAILABLE_UNSUPPORTED_API);
@@ -6263,12 +6284,16 @@ gl_hub_log_placement(struct comp_gl_compositor *c,
 	U_LOG_W(
 	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s import=%s%s%s sync=%s luid=%s "
 	    "— weave/present on the D3D11 hub's own device, the GL atlas in a D3D11 deposit on the GL adapter "
-	    "(#2317 P3; DXR_HUB=1)",
+	    "(#2317 P3; %s)",
 	    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
 	    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
 	    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge", ir != NULL ? " ingress_reason=" : "",
 	    ir != NULL ? ir : "", comp_gl_deposit_import_name(c->hub.dep), mr != NULL ? " import_reason=" : "",
-	    mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep), c->hub.luid_exact ? "exact" : "heuristic");
+	    mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep), c->hub.luid_exact ? "exact" : "heuristic",
+	    // No other `hub=<digit>` in this line: the leading field is a parse
+	    // target (the D3D11 tier's wording).
+	    gl_hub_policy() == COMP_SPLIT_GATE_SETTING_FORCED ? "forced by the DXR_HUB env var"
+	                                                      : "the default; the DXR_HUB env var at 0 kills it");
 
 	uint64_t render_packed_luid = 0;
 	memcpy(&render_packed_luid, &rdesc.AdapterLuid, sizeof(render_packed_luid));
@@ -10786,7 +10811,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	struct comp_gl_compositor *c = U_TYPED_CALLOC(struct comp_gl_compositor);
 	c->xdev = xdev;
 	c->transparent_background = transparent_background;
-	(void)dp_factory_d3d11; // #2317 P3: the D3D11 hub's weaver (Windows, DXR_HUB=1 only)
+	(void)dp_factory_d3d11; // #2317 P3: the D3D11 hub's weaver (Windows; unused under DXR_HUB=0)
 
 	// #868: before ANY path that can reach gl_compositor_destroy — it joins the
 	// repaint thread and destroys this mutex, so both must be valid even on the
@@ -10851,7 +10876,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	 * half-engaged state to reach: nothing in this compositor consults a scanout
 	 * adapter or creates a second device for the weave.
 	 *
-	 * #2317 P3: the exception is the D3D11 HUB (DXR_HUB=1), which needs no
+	 * #2317 P3: the exception is the D3D11 HUB (the default; DXR_HUB=0 kills it), which needs no
 	 * choice either — it READS the GL adapter, puts a D3D11 deposit there, and
 	 * moves the weave and present to the hub's device on the scanout adapter.
 	 * Stage A1 runs first; while it is up the line below is printed after Stage
@@ -10859,13 +10884,19 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	 */
 #ifdef XRT_GL_HUB
 	struct gl_interop_adapter hub_adapter = {};
-	const char *hub_reason = !gl_hub_requested() ? COMP_HUB_REASON_NOT_REQUESTED
+	const char *hub_reason = !gl_hub_allowed() ? COMP_HUB_REASON_DISABLED_BY_ENV
 	                         : shared_texture_handle != NULL
 	                             ? COMP_SPLIT_REASON_SHARED_TEXTURE
 	                             : gl_hub_stage_a1(c, xdev, dp_factory_d3d11, transparent_background,
 	                                               display_screen_left, display_screen_top, &hub_adapter);
-	if (hub_reason != NULL) {
-		U_LOG_W("hub placement: hub=0 reason=%s (#2317 P3)", hub_reason);
+	if (hub_reason != NULL && strcmp(hub_reason, COMP_HUB_REASON_DISABLED_BY_ENV) == 0) {
+		U_LOG_W(
+		    "hub placement: hub=0 reason=%s — the DXR_HUB kill switch: the GL compositor's own legs weave "
+		    "(#2317 P3)",
+		    hub_reason);
+	} else if (hub_reason != NULL) {
+		U_LOG_W("hub placement: hub=0 reason=%s — the GL compositor's own legs weave this session (#2317 P3)",
+		        hub_reason);
 	}
 #endif
 	if (!gl_hub_active(c)) {
