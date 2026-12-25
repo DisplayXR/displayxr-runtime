@@ -2759,6 +2759,27 @@ vk_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): under the split, the period this tier hands the
+ * app (the predicted display period) and its repaint pacer reads follows the
+ * screen the hub's chain presents on. Otherwise the value read at create.
+ */
+static void
+vk_follow_hub_period(struct comp_vk_native_compositor *c)
+{
+#ifdef XRT_OS_WINDOWS
+	if (c->split == NULL) {
+		return;
+	}
+	const uint64_t ns = comp_hub_d3d11_get_frame_period_ns(c->split);
+	if (ns != 0) {
+		c->display_refresh_rate = (float)((double)U_TIME_1S_IN_NS / (double)ns);
+	}
+#else
+	(void)c;
+#endif
+}
+
 static xrt_result_t
 vk_compositor_predict_frame(struct xrt_compositor *xc,
                              int64_t *out_frame_id,
@@ -2773,6 +2794,7 @@ vk_compositor_predict_frame(struct xrt_compositor *xc,
 	*out_frame_id = c->frame_id;
 
 	int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	vk_follow_hub_period(c); // #3118
 	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #867: measured wait_frame->scanout lookahead when available; the
@@ -2871,6 +2893,7 @@ vk_compositor_wait_frame(struct xrt_compositor *xc,
 	}
 #endif
 
+	vk_follow_hub_period(c); // #3118
 	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	// #1257 partition: block until the app's next slot BEFORE taking any

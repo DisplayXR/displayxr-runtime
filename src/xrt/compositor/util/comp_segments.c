@@ -822,6 +822,42 @@ comp_segments_gated_refresh_hz(float screen_hz,
 	return screen_hz;
 }
 
+void
+comp_segments_period_follow_seed(struct comp_segments_period_follow *f, float hz)
+{
+	if (f != NULL && hz > 0.0f) {
+		f->hz = hz;
+		f->other_adapter = false;
+	}
+}
+
+bool
+comp_segments_period_follow_update(struct comp_segments_period_follow *f,
+                                   bool on_head_panel,
+                                   float head_hz,
+                                   float screen_hz,
+                                   uint64_t screen_luid,
+                                   uint64_t chain_luid,
+                                   float *out_old_hz)
+{
+	if (out_old_hz != NULL) {
+		*out_old_hz = f != NULL ? f->hz : 0.0f;
+	}
+	if (f == NULL || head_hz <= 0.0f) {
+		return false;
+	}
+	bool other = false;
+	const float want =
+	    on_head_panel ? head_hz : comp_segments_gated_refresh_hz(screen_hz, screen_luid, chain_luid, head_hz, &other);
+	f->other_adapter = !on_head_panel && other;
+	const float d = want - f->hz;
+	if (f->hz > 0.0f && d < 0.5f && d > -0.5f) {
+		return false;
+	}
+	f->hz = want;
+	return true;
+}
+
 float
 comp_segments_screen_refresh_hz(const struct comp_seg_rect *screen_desktop,
                                 const struct comp_segments_screen *screens,

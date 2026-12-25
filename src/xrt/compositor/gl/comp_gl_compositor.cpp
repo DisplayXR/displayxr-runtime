@@ -3249,6 +3249,22 @@ gl_compositor_end_session(struct xrt_compositor *xc)
 	return XRT_SUCCESS;
 }
 
+/*!
+ * #3118 (ADR-047 Amendment 9): under the hub, the period the hub follows from
+ * the screen its chain presents on; 0 off the hub or before it first differs
+ * from the create value (the caller keeps its own reading).
+ */
+static uint64_t
+gl_hub_period_ns(const struct comp_gl_compositor *c)
+{
+#ifdef XRT_GL_HUB
+	return (c->hub.active && c->hub.split != NULL) ? comp_hub_d3d11_get_frame_period_ns(c->hub.split) : 0;
+#else
+	(void)c;
+	return 0;
+#endif
+}
+
 static xrt_result_t
 gl_compositor_predict_frame(struct xrt_compositor *xc,
                              int64_t *out_frame_id,
@@ -3291,6 +3307,11 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 			        1000.0 / cached_hz);
 		}
 		period_ns = (int64_t)(1000000000.0 / cached_hz);
+		// #3118: under the hub, the screen its chain presents on.
+		const uint64_t hub_ns = gl_hub_period_ns(gl_comp(xc));
+		if (hub_ns != 0) {
+			period_ns = (int64_t)hub_ns;
+		}
 	}
 #endif
 
@@ -3365,6 +3386,9 @@ gl_compositor_wait_frame(struct xrt_compositor *xc,
 		const float hz = comp_display_refresh_hz_win(c->hwnd);
 		if (hz > 1.0f) {
 			period_ns = (int64_t)(1000000000.0 / hz);
+		}
+		if (gl_hub_period_ns(c) != 0) {
+			period_ns = (int64_t)gl_hub_period_ns(c); // #3118: the hub's followed period
 		}
 #endif
 		// This in-process tier is UNSUPPORTED (see u_app_partition.h) —
@@ -6747,6 +6771,11 @@ gl_repaint_thread(void *ptr)
 		const float win_hz = comp_display_refresh_hz_win(c->hwnd);
 		if (win_hz > 1.0f) {
 			hz = (double)win_hz;
+		}
+		// #3118: under the hub, the period it follows (gated by the adapter).
+		const uint64_t hub_ns = gl_hub_period_ns(c);
+		if (hub_ns != 0) {
+			hz = (double)U_TIME_1S_IN_NS / (double)hub_ns;
 		}
 #endif
 		const uint64_t period_ns = (uint64_t)(U_TIME_1S_IN_NS / hz);

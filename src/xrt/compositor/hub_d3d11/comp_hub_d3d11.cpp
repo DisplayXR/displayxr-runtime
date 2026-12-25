@@ -72,6 +72,7 @@
 #include "os/os_threading.h"
 #include "util/comp_segments.h"
 #include "util/comp_segments_view_size.h"
+#include "util/comp_display_refresh_win.h" // #3118: the frame period follows the screen
 #include "util/comp_texture_target_win32.h" // #1575: the window read under a per-monitor-v2 pin
 #include "util/comp_dp_windowless_d3d11.h" // #2370 client-presents: the windowless DP rule
 #include "util/comp_frame_witness.h"       // #2370 client-presents: no target, so its own witness
@@ -223,6 +224,21 @@ struct comp_hub_d3d11
 	uint32_t follow_cache_n;
 	//! Set by comp_hub_d3d11_set_screens (any thread), consumed by the observer.
 	volatile LONG follow_cache_stale;
+	/*!
+	 * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period follows the
+	 * screen the chain presents on. @ref period_head_hz is the head panel's
+	 * rate read at create (rule 3); @ref period holds the rate in force
+	 * (seeded by the tier's create value); the observer re-reads the home
+	 * monitor's rate when the monitor changes, after a re-home, and every
+	 * @ref SPLIT_PERIOD_REREAD_NS otherwise (a rate-only mode change).
+	 * @ref period_pub_ns is what the tier reads (0 = keep its own).
+	 */
+	float period_head_hz;
+	struct comp_segments_period_follow period;
+	HMONITOR period_mon;
+	float period_mon_hz;
+	uint64_t period_read_ns;
+	volatile LONG64 period_pub_ns;
 	//! The target of the re-home in progress (between rehome and finish).
 	uint64_t rehome_target;
 	uint64_t rehome_prev;
@@ -2373,6 +2389,9 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	s->head_top = info->display_screen_top;
 	s->follow_on = info->follow_window_screen && comp_hub_follow_enabled();
 	comp_hub_follow_init(&s->follow, split_packed(sdesc.AdapterLuid), 0);
+	// #3118 rule 3: the head panel's rate, once; never re-read.
+	s->period_head_hz = comp_display_refresh_hz_monitor_win(xrt::auxiliary::d3d::headPanelMonitor(
+	    info->display_screen_left, info->display_screen_top, panel_w, panel_h));
 	s->same_adapter = gate.same_adapter;
 	s->stable_atlas = info->stable_atlas;
 	s->ring_direct = info->ring_direct;
@@ -2787,6 +2806,53 @@ split_follow_luid(struct comp_hub_d3d11 *s, HMONITOR mon)
 	return luid;
 }
 
+//! #3118: how often the home monitor's rate is re-read while it stays the same.
+#define SPLIT_PERIOD_REREAD_NS (2000ull * 1000ull * 1000ull)
+
+/*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period from the screen
+ * the window is on, at the observer's cadence. The rate in force changes only
+ * through comp_segments_period_follow_update (the pure rule: the head panel's
+ * create value on the head panel, a screen's own rate only on the chain's own
+ * adapter). On a change: the target's period is replaced (the DPs' frame
+ * timing, the forward horizon, the late-weave governor and the hub's repaint
+ * pacer all read it), the weave-latency grid of the old screen is forgotten,
+ * the tier is told (@ref comp_hub_d3d11_get_frame_period_ns), and one WARN.
+ */
+static void
+split_period_observe(struct comp_hub_d3d11 *s, HMONITOR home, HMONITOR head, uint64_t home_luid, uint64_t now)
+{
+	if (home == nullptr || s->target == nullptr) {
+		return;
+	}
+	if (home != s->period_mon || s->period_read_ns == 0 || now - s->period_read_ns >= SPLIT_PERIOD_REREAD_NS) {
+		s->period_mon = home;
+		s->period_mon_hz = comp_display_refresh_hz_monitor_win(home);
+		s->period_read_ns = now;
+	}
+	const float head_hz = s->period_head_hz > 0.0f ? s->period_head_hz : s->period.hz;
+	float old_hz = 0.0f;
+	if (!comp_segments_period_follow_update(&s->period, home == head, head_hz, s->period_mon_hz, home_luid,
+	                                        split_packed(s->out_luid), &old_hz)) {
+		return;
+	}
+	const uint64_t period_ns = (uint64_t)((double)U_TIME_1S_IN_NS / (double)s->period.hz);
+	comp_d3d11_target_reseed_display_period(s->target, period_ns);
+	comp_d3d11_target_forget_output_grid();
+	InterlockedExchange64(&s->period_pub_ns, (LONG64)period_ns);
+
+	MONITORINFOEXW mi = {};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW(home, (MONITORINFO *)&mi)) {
+		mi.szDevice[0] = L'\0';
+	}
+	U_LOG_W("frame period: %.0f Hz -> %.0f Hz (screen %ls%s; #3118)", old_hz, s->period.hz, mi.szDevice,
+	        home == head ? ", the head panel: its rate at create"
+	        : s->period.other_adapter
+	            ? ", scanned out by another adapter: paced at the head panel's rate (ADR-047 Am. 9 rule 4)"
+	            : "");
+}
+
 /*!
  * One observation for the re-home decision, from the app-frame weave (the
  * thread that already reads the window's rect for the segments). At most every
@@ -2808,6 +2874,7 @@ split_follow_observe(struct comp_hub_d3d11 *s)
 	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
 	const uint64_t luid = home != nullptr ? split_follow_luid(s, home) : 0;
 	(void)comp_hub_follow_update(&s->follow, luid, split_window_in_move_size(s->hwnd), now);
+	split_period_observe(s, home, head, luid, now);
 }
 
 /*!
@@ -3223,6 +3290,7 @@ comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *s)
 	}
 	s->rehome_target = 0;
 	s->follow_obs_ns = 0;
+	s->period_read_ns = 0; // #3118: re-read the rate, and re-gate it on the new adapter
 	s->diag_window_ns = os_monotonic_get_ns();
 }
 
@@ -6827,6 +6895,17 @@ comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *s, uint64_t period_ns)
 		return;
 	}
 	comp_d3d11_target_set_display_period(s->target, period_ns);
+	// #3118: the tier's create value is the rate in force until the window's
+	// screen says otherwise (a re-home's re-wire does not reseed it).
+	if (s->period.hz <= 0.0f) {
+		comp_segments_period_follow_seed(&s->period, (float)((double)U_TIME_1S_IN_NS / (double)period_ns));
+	}
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? (uint64_t)InterlockedCompareExchange64(&s->period_pub_ns, 0, 0) : 0;
 }
 
 extern "C" uint64_t
@@ -7986,6 +8065,13 @@ comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *split, uint64_t period_
 {
 	(void)split;
 	(void)period_ns;
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
 }
 
 extern "C" void

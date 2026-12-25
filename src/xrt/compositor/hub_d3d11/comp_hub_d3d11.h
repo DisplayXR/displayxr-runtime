@@ -1345,6 +1345,16 @@ void
 comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *split, uint64_t period_ns);
 
 /*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period the hub follows
+ * from the screen its chain presents on, for the tier's own readers (the
+ * predicted display period xrWaitFrame returns, its repaint pacer). 0 until
+ * the followed period first differs from the one the tier set at create:
+ * keep that one. Any thread.
+ */
+uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *split);
+
+/*!
  * #867 forwarders on the hub's target, so a tier whose wait_frame used its own
  * target's measured lookahead keeps doing so under the hub. 0 = no measurement.
  */

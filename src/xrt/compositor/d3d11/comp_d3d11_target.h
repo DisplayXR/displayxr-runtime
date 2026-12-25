@@ -238,6 +238,15 @@ void
 comp_d3d11_target_set_display_period(struct comp_d3d11_target *target, uint64_t period_ns);
 
 /*!
+ * #3118: the chain now presents on a screen at another rate. Unlike
+ * @ref comp_d3d11_target_set_display_period (a seed, taken only while nothing
+ * is known), this replaces the period at once; the frame statistics keep
+ * refining it from there. 0 is ignored.
+ */
+void
+comp_d3d11_target_reseed_display_period(struct comp_d3d11_target *target, uint64_t period_ns);
+
+/*!
  * #1482: tell the target whether a #1257 partition grid is pacing the app's
  * frame releases. Pushed by the compositor at its `u_app_partition_throttle`
  * call and keyed on that compositor's OWN grid (`next_release_ns != 0`), which
