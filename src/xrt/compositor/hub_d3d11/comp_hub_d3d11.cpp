@@ -262,7 +262,7 @@ struct comp_hub_d3d11
 	 * target was created composed; opaque content for
 	 * COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES app frames moves it to the opaque
 	 * HWND flip chain (the DXR_PRESENT_OPAQUE chain), the first frame with
-	 * alpha moves it back. Off by default; `DXR_LAZY_PRESENT_CHAIN=1` turns it on.
+	 * alpha moves it back. On by default; `DXR_LAZY_PRESENT_CHAIN=0` keeps it composed.
 	 */
 	struct comp_lazy_present_chain chain;
 	bool chain_tried;
@@ -6177,12 +6177,13 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool seg_split, b
 			return;
 		}
 		const char *e = getenv("DXR_LAZY_PRESENT_CHAIN");
-		// Off unless asked for: the switch releases the old chain before the
-		// new one presents, which can show as a black flash on the panel.
-		if (e == nullptr || e[0] != '1') {
+		// On by default again since the switch makes the new chain before it
+		// breaks the old one (no empty window between them); =0 is the kill
+		// switch.
+		if (e != nullptr && e[0] == '0') {
 			U_LOG_W(
-			    "lazy present chain (D3D11 hub): off (default; DXR_LAZY_PRESENT_CHAIN=1 turns it on) - the "
-			    "composed chain presents for the whole session");
+			    "lazy present chain (D3D11 hub): disabled (DXR_LAZY_PRESENT_CHAIN=0) - the composed chain "
+			    "presents for the whole session");
 			return;
 		}
 		if (!comp_d3d11_target_is_composed(s->target)) {
