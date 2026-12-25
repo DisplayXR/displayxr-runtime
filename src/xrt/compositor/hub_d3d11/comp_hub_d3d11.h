@@ -435,6 +435,12 @@ struct comp_hub_d3d11_info
  */
 #define COMP_HUB_REASON_PLANES_UNSUPPORTED_GL "planes_unsupported_gl"
 /*!
+ * #3118: mid-session RETIRE after a failed live re-home of a GL session's hub:
+ * the hub could not stand up and be wired on the window's screen's adapter nor
+ * on the one it came from, so the GL compositor's own legs take the session.
+ */
+#define COMP_HUB_REASON_GL_REHOME_FAILED "gl_rehome_failed"
+/*!
  * #2317: the D3D12 tier on a HYBRID (cross-adapter) box. The #1264 reroute
  * onto the hub engaged because `DXR_SPLIT_D3D12_HYBRID_REROUTE` was set to a
  * non-false value (the pre-#2375 opt-in spelling; it also overrides

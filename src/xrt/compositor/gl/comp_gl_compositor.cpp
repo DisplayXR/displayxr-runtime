@@ -6289,22 +6289,24 @@ gl_hub_hold_frame(struct comp_gl_compositor *c)
 }
 
 /*!
- * Mid-session RETIRE (@ref COMP_HUB_REASON_PLANES_UNSUPPORTED_GL): the hub's
- * RETIRED + `weave placement: CHANGED` lines, the deposit freed, the GL atlas
- * and the GL display processor back. Caller holds c->mutex with the GL context
- * current; the frame that triggered it is then composed natively.
+ * Mid-session RETIRE: the hub's RETIRED + `weave placement: CHANGED` lines,
+ * the deposit freed, the GL atlas and the GL display processor back. Caller
+ * holds c->mutex with the GL context current; the frame that triggered it is
+ * then composed natively. @p token is the reason
+ * (@ref COMP_HUB_REASON_PLANES_UNSUPPORTED_GL: a frame carried 2D planes;
+ * @ref COMP_HUB_REASON_GL_REHOME_FAILED: a live re-home failed on both
+ * adapters, #3118) and @p why its prose.
  */
 static void
-gl_hub_retire(struct comp_gl_compositor *c, const char *token)
+gl_hub_retire(struct comp_gl_compositor *c, const char *token, const char *why)
 {
 	U_LOG_W(
-	    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub cannot carry this session's 2D planes "
-	    "(the GL flatten scratches are not D3D11-shareable); the GL compositor's own legs take over for the "
-	    "rest of the session (#2317 P3)",
-	    token);
+	    "hub placement: CHANGED hub=0 reason=%s — %s; the GL compositor's own legs take over for the rest of "
+	    "the session (#2317 P3)",
+	    token, why);
 
 	os_mutex_lock(&c->dp_swap_mutex);
-	comp_hub_d3d11_retire(&c->hub.split, "the GL session needs planes the D3D11 hub cannot carry", token);
+	comp_hub_d3d11_retire(&c->hub.split, why, token);
 	c->hub.split = NULL;
 	c->hub.active = false;
 	os_mutex_unlock(&c->dp_swap_mutex);
@@ -6411,7 +6413,9 @@ gl_hub_rehome_locked(struct comp_gl_compositor *c)
 		ok = r == COMP_HUB_D3D11_REHOME_PREVIOUS && gl_hub_wire(c) == NULL;
 	}
 	if (!ok) {
-		gl_hub_retire(c, COMP_SPLIT_REASON_STAGE_A_FAILED);
+		gl_hub_retire(c, COMP_HUB_REASON_GL_REHOME_FAILED,
+		              "the D3D11 hub could not move to the window's screen's adapter, nor come back on "
+		              "the one it came from (#3118)");
 		return;
 	}
 	os_mutex_lock(&c->dp_swap_mutex);
@@ -8216,7 +8220,9 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 	 */
 	if (c->hub.active && (c->local_2d_last_frame || c->zones_frame ||
 	                      (c->active_zone_mask != NULL && c->active_zone_mask->submitted))) {
-		gl_hub_retire(c, COMP_HUB_REASON_PLANES_UNSUPPORTED_GL);
+		gl_hub_retire(c, COMP_HUB_REASON_PLANES_UNSUPPORTED_GL,
+		              "the D3D11 hub cannot carry this session's 2D planes (the GL flatten scratches are not "
+		              "D3D11-shareable)");
 	} else if (c->hub.dp_owed) {
 		gl_hub_retry_dp(c);
 	} else {

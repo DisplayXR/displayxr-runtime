@@ -285,7 +285,8 @@ weaves and presents on the scanout adapter: DIRECT when GL is already there,
 comp_xbridge across adapters. A create-time round-trip probe verifies the
 import (`gl_deposit_unverified`). Other refusals: `gl_no_interop`,
 `gl_no_clip_control`, `gl_deposit_failed`; a Local2D / zones / authored-mask
-frame retires the hub (`planes_unsupported_gl`). To put a GL app on one
+frame retires the hub (`planes_unsupported_gl`), and so does a live re-home
+to another adapter that fails on both adapters (`gl_rehome_failed`). To put a GL app on one
 adapter, pin the exe with `UserGpuPreferences` — `DXR_D3D_FORCE_GPU` does not
 move GL. Vulkan (Windows) has a split as of #1178 — see ADR-037 §3; the
 `DXR_VK_DEPOSIT` section below documents its first rung (VK-0) and predates the
