@@ -6243,6 +6243,10 @@ svc_weave_push_present_origin(struct d3d11_service_compositor *c, struct xrt_dis
 	c->render.weave_dp_origin_y = y;
 }
 
+//! Defined with the eye queries.
+static void
+svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp);
+
 /*!
  * #1172 — build @p c's own INGEST-device display processor, once.
  *
@@ -6294,6 +6298,7 @@ svc_ensure_client_weave_dp(struct d3d11_service_system *sys, struct d3d11_servic
 		// before recreate, never two live against the same client.
 		U_LOG_W("#1172 weave DP: client window moved %p -> %p — recreating its ingest DP",
 		        (void *)c->render.weave_dp_hwnd, (void *)hwnd);
+		svc_conv_eyes_retire(c->render.weave_dp); // it may have answered eye queries (#3100)
 		xrt_display_processor_d3d11_destroy(&c->render.weave_dp);
 		c->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
 		c->render.weave_dp_hwnd = nullptr;
@@ -8035,6 +8040,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	 * is not a Stage A input, which is the whole point of putting the DP here
 	 * instead of refusing the split.
 	 */
+	svc_conv_eyes_retire(res->weave_dp);
 	xrt_display_processor_d3d11_destroy(&res->weave_dp);
 	res->weave_dp_hwnd = nullptr;
 	res->weave_dp_refused = false;
@@ -13322,6 +13328,7 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 	}
 	if (fc->render.weave_dp != nullptr) {
 		(void)DP_REQUEST_DISPLAY_MODE(fc->render.weave_dp, false);
+		svc_conv_eyes_retire(fc->render.weave_dp);
 		xrt_display_processor_d3d11_destroy(&fc->render.weave_dp);
 		fc->render.weave_dp = nullptr;
 		fc->weave_asked_3d_dp.store(nullptr, std::memory_order_release); // #3100: gone with it
@@ -37165,6 +37172,127 @@ svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp)
 	}
 }
 
+//! One DP's eyes: at @p target_ns when it has the target-time slot, else its latest.
+static struct comp_eye_dp_answer
+svc_dp_eyes(struct xrt_display_processor_d3d11 *dp, int64_t target_ns, struct xrt_eye_positions *out_eyes)
+{
+	struct comp_eye_dp_answer a = {};
+	if (dp == nullptr) {
+		return a;
+	}
+	U_ZERO(out_eyes);
+	if (target_ns > 0 && xrt_display_processor_d3d11_has_eye_positions_at(dp)) {
+		a.valid = xrt_display_processor_d3d11_get_eye_positions_at(dp, target_ns, out_eyes) && out_eyes->valid;
+	}
+	if (!a.valid) {
+		U_ZERO(out_eyes);
+		a.valid = xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes) && out_eyes->valid;
+	}
+	a.tracking = a.valid && out_eyes->is_tracking;
+	return a;
+}
+
+//! For the log only: do both eyes sit at (nearly) one point?
+static bool
+svc_eyes_at_one_point(const struct xrt_eye_positions *e)
+{
+	const float dx = e->eyes[1].x - e->eyes[0].x;
+	const float dy = e->eyes[1].y - e->eyes[0].y;
+	const float dz = e->eyes[1].z - e->eyes[0].z;
+	return dx * dx + dy * dy + dz * dz < 1e-6f; // 1 mm
+}
+
+static const char *
+svc_eyes_word(struct comp_eye_dp_answer a, const struct xrt_eye_positions *e)
+{
+	if (!a.valid) {
+		return "no answer";
+	}
+	if (svc_eyes_at_one_point(e)) {
+		return a.tracking ? "both eyes at one point (tracking)" : "both eyes at one point (no viewer)";
+	}
+	return a.tracking ? "a viewer" : "a pair (no viewer)";
+}
+
+/*!
+ * #3100: the eyes while a weave present-owner holds the foreground override.
+ *
+ * The answer is the same whichever session asks: the one that locates views need
+ * not be the one that weaves (a browser does the two in different processes).
+ * The own DP is made for the primary screen, so both DPs answer in one frame.
+ *
+ * Returns false when the usual resolution applies: no override, no own weave DP,
+ * or the panel DP has the better answer (comp_eye_dp_use_own).
+ *
+ * Caller holds render_mutex. The DP is used under weave_dp_mutex, which its
+ * client's thread holds while it replaces the DP; only tried, so this never waits
+ * for a vendor create (#925).
+ */
+static bool
+svc_override_holder_eyes(struct d3d11_service_system *sys,
+                         struct xrt_compositor *xc,
+                         int64_t target_ns,
+                         struct xrt_eye_positions *out_eyes)
+{
+	// The state logged last; under render_mutex.
+	static const char *s_own_word = nullptr;
+	static const char *s_panel_word = nullptr;
+	static bool s_use_own = false;
+	static int64_t s_panel_ns = 0;
+	static struct comp_eye_dp_answer s_panel = {};
+	static struct xrt_eye_positions s_panel_eyes = {};
+
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	const int32_t ov = mc != nullptr ? mc->foreground_override_slot.load(std::memory_order_acquire) : -1;
+	struct d3d11_service_compositor *holder =
+	    ov >= 0 && ov < D3D11_MULTI_MAX_CLIENTS ? mc->clients[ov].compositor : nullptr;
+	if (!client_holds_foreground_override(sys, holder) || service_device_removed(sys)) {
+		s_own_word = nullptr; // the next override logs its first state
+		s_panel_ns = 0;
+		return false;
+	}
+	std::unique_lock<std::mutex> dp_guard(holder->weave_dp_mutex, std::try_to_lock);
+	if (!dp_guard.owns_lock()) {
+		return false; // its DP is being created
+	}
+	struct xrt_display_processor_d3d11 *own_dp = holder->render.weave_dp;
+	if (own_dp == nullptr || own_dp == mc->display_processor) {
+		return false;
+	}
+
+	struct xrt_eye_positions own_eyes = {};
+	const struct comp_eye_dp_answer own = svc_dp_eyes(own_dp, target_ns, &own_eyes);
+	// The panel DP decides only while the own DP follows nobody. Otherwise it is
+	// read once a second, for the log line below.
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	if (!own.tracking || s_panel_ns == 0 || now_ns - s_panel_ns >= 1000000000LL) {
+		s_panel_ns = now_ns;
+		s_panel = svc_dp_eyes(mc->display_processor, target_ns, &s_panel_eyes);
+	}
+	const bool use_own = comp_eye_dp_use_own(own, s_panel);
+
+	const char *own_word = svc_eyes_word(own, &own_eyes);
+	const char *panel_word = svc_eyes_word(s_panel, &s_panel_eyes);
+	if (own_word != s_own_word || panel_word != s_panel_word || use_own != s_use_own) {
+		U_LOG_W("[eyes] #3100: '%s' holds the foreground override, eyes from %s - its own DP: %s, panel DP: %s",
+		        holder->slot_app_name, use_own ? "its own DP" : "the panel DP", own_word, panel_word);
+		s_own_word = own_word;
+		s_panel_word = panel_word;
+		s_use_own = use_own;
+	}
+	if (!use_own) {
+		return false;
+	}
+
+	*out_eyes = own_eyes;
+	if (xc != nullptr && xc->destroy == compositor_destroy) {
+		d3d11_service_compositor_from_xrt(xc)->conv_eyes_key.store(svc_conv_eyes_key(own_dp),
+		                                                           std::memory_order_relaxed);
+	}
+	svc_publish_eyes(sys, own_dp, out_eyes);
+	return true;
+}
+
 bool
 comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system_compositor *xsysc,
                                                                 struct xrt_compositor *xc,
@@ -37185,6 +37313,10 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system
 	// (total->0) churn. render_mutex is recursive, so callers that already
 	// hold it (multi_compositor_render, capture_frame) are unaffected.
 	render_mutex_fair_lock render_lock(sys);
+
+	if (svc_override_holder_eyes(sys, xc, /*target_ns=*/0, out_eyes)) { // #3100
+		return true;
+	}
 
 	// Caching now lives inside the DP itself (vendor-internal, populated
 	// by SR's EyePairStream listener). This is just a thin pass-through.
@@ -37263,6 +37395,9 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 	{
 		// Same lock + DP resolution as the "latest" query (#363, #625).
 		render_mutex_fair_lock render_lock(sys);
+		if (svc_override_holder_eyes(sys, xc, target_ns, out_eyes)) { // #3100
+			return true;
+		}
 		struct xrt_display_processor_d3d11 *dp = resolve_eye_display_processor(sys, xc);
 		has = dp != nullptr && xrt_display_processor_d3d11_has_eye_positions_at(dp);
 		if (has) {

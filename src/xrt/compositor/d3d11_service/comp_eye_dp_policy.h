@@ -112,6 +112,46 @@ comp_eye_dp_select(const struct comp_eye_dp_state *s)
 	return COMP_EYE_DP_ACTIVE;
 }
 
+/*!
+ * Two display processors can answer while a workspace controller runs and a
+ * weave present-owner's window holds the panel (the foreground override): the
+ * shared panel DP, and the present-owner's own weave DP.
+ *
+ * The panel DP draws nothing then. A vendor may rest the eye tracking of a
+ * weaver that shows no 3D; it then answers one point for both eyes. The page is
+ * still woven in 3D, but both of its views are rendered from that one point:
+ * flat, and no longer following the viewer (#3100). So the DP that weaves what
+ * is on the panel is asked first.
+ */
+struct comp_eye_dp_answer
+{
+	bool valid;    //!< The DP answered with a usable pair.
+	bool tracking; //!< ...and says that it follows a viewer.
+};
+
+/*!
+ * Use the weaving present-owner's own DP, and not the panel DP?
+ *
+ * The own DP wins whenever it follows a viewer, and also when neither does: its
+ * pair is the one the weave uses. It loses while it cannot answer (its weaver is
+ * still being created, it is in 2D), and while only the panel DP follows a
+ * viewer (its own weaver rested because the page was flat for long).
+ *
+ * @param own    The weaving present-owner's DP; all false when there is none.
+ * @param panel  The shared panel DP; all false when there is none.
+ */
+static inline bool
+comp_eye_dp_use_own(struct comp_eye_dp_answer own, struct comp_eye_dp_answer panel)
+{
+	if (!own.valid) {
+		return false;
+	}
+	if (own.tracking) {
+		return true;
+	}
+	return !(panel.valid && panel.tracking);
+}
+
 #ifdef __cplusplus
 }
 #endif
