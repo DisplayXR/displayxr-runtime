@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 88 levers: 68 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 89 levers: 69 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -57,6 +57,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_HIDDEN_DEMOTE_FORCE", 1, "App", "minimize", "ADR-062 D4: a session that did not opt in (or out) through XR_DXR_window_visibility moves to SYNCHRONIZED (shouldRender false) while its window is minimized: minimize (default) / off (kill switch)..."},
 	{"DXR_HIDDEN_SKIP_PRESENT", 1, "App + Svc", "on (kill switch)", "ADR-062 D3 (tier 2): a window hidden on every screen is neither woven nor presented (the weaver, swapchains and target stay alive; the app's pacing is unchanged); 0 keeps weaving and presenting..."},
 	{"DXR_HUB", 1, "App", "on (cross-adapter and single adapter; =0 kills)", "#2317 step 2 (ADR-059 decision 4): the in-process D3D11 leg weaves and presents through the D3D11 hub (comp_hub_d3d11) for every session that passes its create-time checks, on the cross-adapter..."},
+	{"DXR_HUB_FOLLOW_WINDOW_SCREEN", 1, "App", "on (a false spelling kills)", "#3118: the in-process D3D11 hub lives on the adapter that scans out the screen holding most of the window (ADR-047 Amendment 2's majority rule; an exact tie goes to the head panel), at create and..."},
 	{"DXR_L2D_CLIP", 1, "App", "on", "#862 clips the Local2D composite to non-identity pixels"},
 	{"DXR_LATE_WEAVE", 1, "App + Svc", "on", "Weave as late as possible before scanout."},
 	{"DXR_LATE_WEAVE_SCANOUT_WAIT", 1, "App", "auto: stage 2 on only for a chain DXGI reports scanning out directly (OVERLAY/independent flip, 30 consecutive frames), off while COMPOSED or unknown; 0 forces off, 1 forces on", "#2564: the stage-2 scanout wait cannot help a DWM-composed window (the present after scanout always misses DWM's vblank pickup) and was the source of depth-1 30 fps, governor churn and resize-drag..."},

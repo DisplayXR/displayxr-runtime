@@ -216,6 +216,41 @@ the iGPU; otherwise leave it alone and let the split keep the dGPU rendering.
 | In-process **OpenGL** | **no** by default; **yes under `DXR_HUB=1`** (#2317 P3, the D3D11 hub) | `api_unsupported` — and ADR-037 §5: OpenGL exposes no device-*selection* API at all (it does usually expose the adapter's *identity* — see below) |
 | Metal / Android | n/a | single-adapter; the rule degenerates |
 
+### Which adapter is "the scanout adapter" under the D3D11 hub (#3118)
+
+For the in-process tiers that weave through the D3D11 hub (Vulkan, D3D11, the
+D3D12 reroute, and GL under `DXR_HUB=1`), "the scanout adapter" is the one that
+scans out the screen holding **most of the session's window** (ADR-047
+Amendment 2's majority rule; an exact tie goes to the head panel), not
+necessarily the head panel's. On a hybrid laptop whose head panel is on the
+iGPU and whose second 3D display is on the dGPU, a window opened on the second
+display therefore gets the hub on the dGPU: the same adapter as the app's
+render, so it engages like a one-GPU PC (`ingress=direct`, no `reason=`), and
+the line names it `home=window_screen`. A window on the head panel is exactly
+as before (`home=head_panel`).
+
+On the Vulkan and D3D11 tiers the hub also **follows the window**: once the
+window's home screen has been on another adapter for 500 ms (not during a
+drag), the hub moves there at the next frame boundary and logs
+
+```
+hub placement: CHANGED hub=1 hub_dev=<old luid> -> <new luid> home=<...> reason=window_screen_adapter — ...
+hub placement: hub=1 render=... hub_dev=<new luid> ingress=... home=<...> — ...
+```
+
+The move costs a device, weaver and swapchain build (a short gap on screen; the
+lens may drop to 2D and come back). A move that fails falls back to the
+previous adapter with one WARN and is not retried toward that adapter for the
+session. The D3D12 reroute and GL take only the create-time rule.
+
+`DXR_HUB_FOLLOW_WINDOW_SCREEN=0` (settings chain; `off` / `f...` / `n...` too)
+is the kill switch: the head panel's screen decides the hub's adapter for the
+whole session and the hub never moves. It does not affect `DXR_D3D_FORCE_GPU`
+(which picks the RENDER adapter) or `DXR_HUB` / `DXR_SPLIT_SAME_ADAPTER`, which
+keep their meaning on whichever adapter the window's screen names
+(`DXR_SPLIT_SAME_ADAPTER=0` with the window on the render adapter's screen gives
+`hub=0 reason=same_adapter` at create, and declines a move there, latched).
+
 By default OpenGL takes rung 2 and cannot reach a half-engaged state: nothing
 in the GL compositor consults a scanout adapter, allocates a bridge, or creates
 a second device. It logs the placement line and renders exactly as before.

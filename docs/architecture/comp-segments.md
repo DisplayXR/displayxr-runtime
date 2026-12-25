@@ -326,6 +326,25 @@ deferred-release list because the immediate context executes in order). What dif
   with that segment's camera). A routed frame is never zero-copy. This is what makes an untracked
   second panel render from its own viewer instead of the tracked panel's.
 
+### The hub's adapter follows the window (#3118)
+
+Under the D3D11 hub (the Vulkan tier's split, the D3D11 tier's default) the
+segment manager and every segment DP live on the hub's output device, and that
+device now lives on the adapter that scans out the window's majority screen
+(`docs/reference/adapter-selection.md`, *Which adapter is "the scanout
+adapter"*). The hub's primary DP is still the head panel's (screen 0) DP; with
+the window wholly on another screen it is the windowless primary and that
+screen's segment DP holds the window, as Amendment 2 already arranged.
+
+A re-home (Vulkan and D3D11 tiers, after a 500 ms dwell off a move/size loop)
+tears the manager down with no hand-back (segment DPs first, then the primary
+DP, then the chain), keeps the screen list, and builds a fresh manager on the
+new device at the next weave. So the segment DPs are recreated, the primary
+starts out holding the window again, and the Amendment 2 hand-off to the
+window's screen runs once more (another 0.5 s): during that window the panel's
+lens follows the new manager's start-up coverage, and the window's own screen
+weaves from its segment DP once the hand-off lands.
+
 ## Windows / Vulkan (M6)
 
 The in-process Vulkan compositor (`cube_handle_vk_win`, the Vulkan `displayxr-demo-*` apps)
