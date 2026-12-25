@@ -1147,9 +1147,10 @@ and it is what `tools/tracking_rig/tracking_accuracy.py` scores any tracker's re
 against: error in mm at the tracker's own time stamps and as served at arrival; end-to-end lag from
 when samples reached the host, kept apart from the tracker's timestamp error; coverage and false
 tracking on a fixed time grid, where silence counts as lost; error per screen zone. With no limit
-given, or none with a number to judge (a lag limit on a still rig, which reports no lag), the
-verdict is `UNGATED`, not `PASS`; a limit left without a number is listed as not judged, and
-the tools then exit 2 (1 = `FAIL`, 0 = judged and passed, or no limit given), so a script that
+given, or none with a finite number to judge (a lag limit on a still rig, which reports no lag; a
+NaN from the tracker's samples), the verdict is `UNGATED`, not `PASS`; a limit left without a
+number is listed as not judged (also in the headline: `PASS (lag not judged)`), a limit that is
+not a finite number is refused, and the tools then exit 2 (1 = `FAIL`, 0 = judged and passed, or no limit given), so a script that
 gates on the exit code never reads an unjudged limit as a pass. `tools/tracking_rig/rig_feed.py` sends sweeps / steps / holds and logs the truth;
 `measure.py` runs a rig trajectory against a tracker command and scores it;
 `provider_host.py` hosts a provider binary straight from a path (no HKLM registration) and prints

@@ -28,7 +28,8 @@ give only its timestamp error (see tracking_accuracy.py).
 With no --max-* / --min-coverage limit, or none that had a number to judge
 (lag on a still rig), the verdict is UNGATED: measured, not judged. A tracker command that reports an error or exits badly after it
 started fails the run whatever the numbers say. Exit 1 = FAIL, 2 = a limit given could not be
-judged, 0 = otherwise (tracking_accuracy.exit_code).
+judged (or a bad command line: argparse prints a usage line), 3 = the tracker never started (no
+sample within 15 s, or it reported an error first), 0 = otherwise (tracking_accuracy.exit_code).
 
 Examples:
 
@@ -145,9 +146,9 @@ def main(argv=None):
     ap.add_argument("--rate", type=float, default=60.0)
     ap.add_argument("--not-tracking", default="", help="windows 'a:b' (s) where the rig reports loss")
     ap.add_argument("--silent", default="", help="windows 'a:b' (s) where the rig sends nothing")
-    ap.add_argument("--max-p95-mm", type=float, default=None)
-    ap.add_argument("--max-lag-ms", type=float, default=None)
-    ap.add_argument("--min-coverage", type=float, default=None)
+    ap.add_argument("--max-p95-mm", type=ta.finite_float, default=None)
+    ap.add_argument("--max-lag-ms", type=ta.finite_float, default=None)
+    ap.add_argument("--min-coverage", type=ta.finite_float, default=None)
     ap.add_argument("--fresh-ms", type=float, default=150.0)
     ap.add_argument("--min-motion-mm", type=float, default=20.0)
     ap.add_argument("--title", default=None)

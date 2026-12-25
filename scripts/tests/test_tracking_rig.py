@@ -276,6 +276,45 @@ class TestVerdictAndTiming(unittest.TestCase):
         off = [ta.Sample(s.t, True, *rig_feed.eyes_at([0.03, 0, 0.6], 0.063), s.t + 5 * MS) for s in hold]  # 10 mm off
         self.assertEqual(ta.exit_code(ta.score(hold, off, max_p95_mm=1, max_lag_limit_ms=10)), 1)  # FAIL wins
 
+    def test_a_nan_number_is_not_judged_not_a_pass(self):
+        # review on #3003: NaN > limit is False, so a NaN p95 (a NaN eye in the tracker's
+        # samples; Python's json reads NaN) used to judge the run a PASS, exit 0
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        nan = (float("nan"),) * 3
+        rep = [ta.Sample(s.t, True, nan, nan, s.t + 5 * MS) for s in hold]
+        res = ta.score(hold, rep, max_p95_mm=1)
+        self.assertTrue(math.isnan(res["error"]["both"]["p95_mm"]))
+        self.assertEqual(res["verdict"], "UNGATED")
+        self.assertEqual(res["not_judged"], ["p95 error"])
+        self.assertEqual(ta.exit_code(res), 2)
+
+    def test_a_non_finite_limit_is_refused(self):
+        # review on #3003: --max-p95-mm nan passed a run that was 10 mm off
+        tr = truth_sweep()
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                ta.score(tr, fake_tracker(tr), max_p95_mm=bad)
+        for argv in (["--max-p95-mm", "nan"], ["--max-lag-ms", "inf"], ["--min-coverage", "-inf"]):
+            with self.assertRaises(SystemExit) as cm, open(os.devnull, "w") as null:
+                old, sys.stderr = sys.stderr, null
+                try:
+                    ta.main(["truth.ndjson", "reported.ndjson"] + argv)
+                finally:
+                    sys.stderr = old
+            self.assertEqual(cm.exception.code, 2)          # argparse refuses it before any file is read
+        self.assertEqual(ta.finite_float("1.5"), 1.5)
+
+    def test_the_headline_says_which_limit_was_not_judged(self):
+        # review on #3003: with exit 2, the first line alone should say why
+        hold = [ta.Sample(10**12 + i * 16 * MS, True, *rig_feed.eyes_at([0.02, 0, 0.6], 0.063)) for i in range(300)]
+        rep = [ta.Sample(s.t, True, s.left, s.right, s.t + 5 * MS) for s in hold]
+        first = ta.summary_text(ta.score(hold, rep, max_lag_limit_ms=10, max_p95_mm=1)).splitlines()[0]
+        self.assertEqual(first, "tracking accuracy: PASS (lag not judged)")
+        first = ta.summary_text(ta.score(hold, rep, max_p95_mm=1)).splitlines()[0]
+        self.assertEqual(first, "tracking accuracy: PASS")
+        first = ta.summary_text(ta.score(hold, rep, max_lag_limit_ms=10)).splitlines()[0]
+        self.assertEqual(first, "tracking accuracy: UNGATED")      # the not-judged line follows
+
     def test_a_coverage_limit_with_no_coverage_is_not_judged(self):
         tr = truth_sweep()
         res = ta.score(tr, fake_tracker(tr), min_coverage=0.9)
