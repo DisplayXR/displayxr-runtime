@@ -6087,6 +6087,10 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 	// One texture for the deposit's life, rewritten only after the hub's
 	// back-fence: the D3D11 tier's stable-atlas shape.
 	si.stable_atlas = true;
+	// #3118 step 2: created on the adapter of the window's screen (the head
+	// panel's when the window is on it). This tier does not re-home yet: a
+	// window dragged to a screen on another adapter keeps the hub there.
+	si.follow_window_screen = true;
 
 	const char *short_reason = NULL;
 	if (comp_hub_d3d11_stage_a(&si, &c->hub.split, &short_reason) != XRT_SUCCESS || c->hub.split == NULL) {
