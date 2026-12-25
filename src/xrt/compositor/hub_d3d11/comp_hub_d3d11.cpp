@@ -228,6 +228,14 @@ struct comp_hub_d3d11
 	uint64_t rehome_prev;
 	const char *rehome_prev_home;
 	bool rehome_on_target;
+	/*!
+	 * #3118: a re-home is between its release and its finish, so @ref dp is
+	 * NULL for a reason that goes away. A 2D/3D request then is recorded in
+	 * @ref mode_3d and enacted by the finish (for a tier whose app-thread
+	 * entry points are not serialised with the move by a lock of its own).
+	 * Under dp_mutex.
+	 */
+	bool rehoming;
 	uint32_t rehomes;
 	//! #2639 / #2640: the legacy auto-stereo request, kept so a re-home can
 	//! re-create its unit (its GPU objects live on the output device).
@@ -3146,6 +3154,9 @@ comp_hub_d3d11_rehome(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info
 	s->rehome_prev = split_packed(s->out_luid);
 	s->rehome_prev_home = s->home;
 	s->rehome_on_target = true;
+	os_mutex_lock(&s->dp_mutex);
+	s->rehoming = true;
+	os_mutex_unlock(&s->dp_mutex);
 	split_rehome_release_out(s);
 	const char *why = split_rehome_stand_up(s, info, adapter.get(), &desc, gate.same_adapter, home);
 	if (why != nullptr) {
@@ -3197,6 +3208,7 @@ comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *s)
 		}
 		xrt_display_processor_d3d11_request_display_mode(s->dp, split_lens_3d(s) && !split_primary_gate_2d(s));
 	}
+	s->rehoming = false;
 	os_mutex_unlock(&s->dp_mutex);
 	if (s->auto_cfg_set && s->auto_stereo == nullptr) {
 		s->auto_stereo = comp_hub_auto_stereo_create(&s->auto_cfg);
@@ -7251,9 +7263,10 @@ comp_hub_d3d11_request_display_mode(struct comp_hub_d3d11 *s, bool enable_3d)
 		return false;
 	}
 	os_mutex_lock(&s->dp_mutex);
-	if (s->auto_held) {
+	if (s->auto_held || (s->rehoming && s->dp == nullptr)) {
 		// #2639: automatic 2D holds the lens — record the session's choice
 		// now, enact it when the hold clears (u_display_mode_hold.h rule).
+		// #3118: likewise mid re-home; comp_hub_d3d11_rehome_finish enacts it.
 		s->mode_3d = enable_3d;
 		os_mutex_unlock(&s->dp_mutex);
 		return true;

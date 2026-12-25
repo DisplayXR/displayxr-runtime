@@ -1352,6 +1352,11 @@ struct comp_gl_compositor
 		uint64_t last_display_time_ns;
 		//! The POST_COMPOSE capture intent handed to the hub this frame.
 		struct u_capture_intent capture;
+		//! #3118: Stage A's inputs, kept so a re-home (gl_hub_rehome_locked)
+		//! asks the hub exactly as the create did.
+		void *dp_factory_d3d11;
+		int32_t screen_left;
+		int32_t screen_top;
 	} hub;
 	/*! @} */
 #endif
@@ -6037,6 +6042,46 @@ gl_log_weave_placement_native(struct comp_gl_compositor *c,
  */
 
 /*!
+ * Stage A's input: the one builder the session create (gl_hub_stage_a1) and
+ * the #3118 re-home (gl_hub_rehome_locked) share, so the two can never ask
+ * for different hubs. Reads the inputs Stage A1 kept in @ref comp_gl_compositor::hub.
+ */
+static void
+gl_hub_fill_info(struct comp_gl_compositor *c,
+                 struct xrt_device *xdev,
+                 uint64_t render_packed_luid,
+                 struct comp_hub_d3d11_info *out)
+{
+	*out = {};
+	out->xdev = xdev;
+	out->hwnd = c->hwnd;
+	out->dp_factory_d3d11 = c->hub.dp_factory_d3d11;
+	out->has_shared_texture = false;
+	out->transparent_background = false;
+	// The gate this bool exists for is Vulkan's; the GL deposit's sync is a
+	// shared D3D11 fence (memory_object) or the interop lock.
+	out->app_timeline_semaphores = true;
+	out->render_packed_luid = render_packed_luid;
+	out->display_screen_left = c->hub.screen_left;
+	out->display_screen_top = c->hub.screen_top;
+	out->preferred_width = GL_DEFAULT_WIDTH;
+	out->preferred_height = GL_DEFAULT_HEIGHT;
+	{
+		RECT rc;
+		if (GetClientRect(c->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+			out->preferred_width = (uint32_t)(rc.right - rc.left);
+			out->preferred_height = (uint32_t)(rc.bottom - rc.top);
+		}
+	}
+	// One texture for the deposit's life, rewritten only after the hub's
+	// back-fence: the D3D11 tier's stable-atlas shape.
+	out->stable_atlas = true;
+	// #3118: created on the adapter of the window's screen (the head panel's
+	// when the window is on it), and moved with the window (gl_hub_rehome_locked).
+	out->follow_window_screen = true;
+}
+
+/*!
  * Stage A1. GL context current. NULL = the hub is up (Stage A2 still owed),
  * else the reason token for `hub placement: hub=0 reason=`. On NULL,
  * @p out_adapter holds an AddRef'd adapter the caller hands to Stage A2.
@@ -6084,34 +6129,11 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 	const uint64_t render_packed_luid =
 	    ((uint64_t)(uint32_t)out_adapter->luid.HighPart << 32) | (uint64_t)(uint32_t)out_adapter->luid.LowPart;
 
+	c->hub.dp_factory_d3d11 = dp_factory_d3d11;
+	c->hub.screen_left = display_screen_left;
+	c->hub.screen_top = display_screen_top;
 	struct comp_hub_d3d11_info si = {};
-	si.xdev = xdev;
-	si.hwnd = c->hwnd;
-	si.dp_factory_d3d11 = dp_factory_d3d11;
-	si.has_shared_texture = false;
-	si.transparent_background = false;
-	// The gate this bool exists for is Vulkan's; the GL deposit's sync is a
-	// shared D3D11 fence (memory_object) or the interop lock.
-	si.app_timeline_semaphores = true;
-	si.render_packed_luid = render_packed_luid;
-	si.display_screen_left = display_screen_left;
-	si.display_screen_top = display_screen_top;
-	si.preferred_width = GL_DEFAULT_WIDTH;
-	si.preferred_height = GL_DEFAULT_HEIGHT;
-	{
-		RECT rc;
-		if (GetClientRect(c->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-			si.preferred_width = (uint32_t)(rc.right - rc.left);
-			si.preferred_height = (uint32_t)(rc.bottom - rc.top);
-		}
-	}
-	// One texture for the deposit's life, rewritten only after the hub's
-	// back-fence: the D3D11 tier's stable-atlas shape.
-	si.stable_atlas = true;
-	// #3118 step 2: created on the adapter of the window's screen (the head
-	// panel's when the window is on it). This tier does not re-home yet: a
-	// window dragged to a screen on another adapter keeps the hub there.
-	si.follow_window_screen = true;
+	gl_hub_fill_info(c, xdev, render_packed_luid, &si);
 
 	const char *short_reason = NULL;
 	if (comp_hub_d3d11_stage_a(&si, &c->hub.split, &short_reason) != XRT_SUCCESS || c->hub.split == NULL) {
@@ -6124,6 +6146,26 @@ gl_hub_stage_a1(struct comp_gl_compositor *c,
 	c->hub.want_3d = true;
 	// ADR-061 arm 2: no share tap for GL (its atlas orientation is not the hub's to know).
 	comp_hub_d3d11_decline_share_tap(c->hub.split, XRT_APP_SHARE_UNAVAILABLE_UNSUPPORTED_API);
+	return NULL;
+}
+
+/*!
+ * Wire the hub to the deposit (DIRECT on one adapter, comp_xbridge across
+ * adapters) and hand it the display period. The one sequence the session
+ * create (gl_hub_stage_a2) and the #3118 re-home (gl_hub_rehome_locked)
+ * share. The deposit is this tier's (on the GL context's adapter, bound to
+ * the GL context) and is never rebuilt by either. NULL, else the reason token.
+ */
+static const char *
+gl_hub_wire(struct comp_gl_compositor *c)
+{
+	struct comp_hub_d3d11_handoff h = {};
+	comp_gl_deposit_fill_handoff(c->hub.dep, &h);
+	if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
+		return COMP_HUB_REASON_WIRE_FAILED;
+	}
+	const float hz = comp_display_refresh_hz_win(c->hwnd);
+	comp_hub_d3d11_set_display_period(c->hub.split, (uint64_t)(U_TIME_1S_IN_NS / (hz > 1.0f ? hz : 60.0f)));
 	return NULL;
 }
 
@@ -6146,11 +6188,7 @@ gl_hub_stage_a2(struct comp_gl_compositor *c, struct gl_interop_adapter *adapter
 	adapter->adapter->Release();
 	adapter->adapter = NULL;
 	if (why == NULL) {
-		struct comp_hub_d3d11_handoff h = {};
-		comp_gl_deposit_fill_handoff(c->hub.dep, &h);
-		if (!comp_hub_d3d11_wire_bridge(c->hub.split, &h)) {
-			why = COMP_HUB_REASON_WIRE_FAILED;
-		}
+		why = gl_hub_wire(c);
 	}
 	if (why != NULL) {
 		comp_hub_d3d11_destroy(&c->hub.split);
@@ -6162,8 +6200,6 @@ gl_hub_stage_a2(struct comp_gl_compositor *c, struct gl_interop_adapter *adapter
 	// The atlas IS the deposit from here on (zero copies).
 	c->hub.native_atlas = c->atlas_texture;
 	c->atlas_texture = comp_gl_deposit_gl_texture(c->hub.dep);
-	const float hz = comp_display_refresh_hz_win(c->hwnd);
-	comp_hub_d3d11_set_display_period(c->hub.split, (uint64_t)(U_TIME_1S_IN_NS / (hz > 1.0f ? hz : 60.0f)));
 	return NULL;
 }
 
@@ -6301,6 +6337,64 @@ gl_hub_log_placement(struct comp_gl_compositor *c,
 	const uint32_t ph = (xdev != NULL && xdev->hmd != NULL) ? xdev->hmd->screens[0].h_pixels : 0;
 	d3d_log_weave_placement(render_packed_luid, display_screen_left, display_screen_top, pw, ph,
 	                        /* split_active */ true, NULL);
+}
+
+/*!
+ * #3118: move the hub to the adapter that scans out the window's screen, when
+ * the hub asks for it (comp_hub_d3d11_rehome_wanted: the window's majority
+ * screen has been on another adapter for the dwell, not mid-drag).
+ *
+ * In layer_commit, under c->mutex (the repaint loop takes it for its replay)
+ * with this compositor's GL context current, after the retire check and
+ * before the atlas pass writes the deposit. The deposit is NOT rebuilt: it is
+ * a D3D11 texture on the GL context's own adapter, imported into this GL
+ * context, and it has no tie to the hub's device beyond the handoff the
+ * wiring re-reads. So the move is the D3D11 tier's: queue and submit the
+ * GPU-side wait for the old hub's last read on the deposit's context (the next
+ * atlas write is ordered behind it in that stream), move the hub in place under
+ * dp_swap_mutex (the app-thread entry points take it), re-run the create's
+ * wiring, print the placement line. A failed move falls back to the previous
+ * adapter (latched: never asked again), and if that fails too, to the GL
+ * compositor's own legs through the retire.
+ */
+static void
+gl_hub_rehome_locked(struct comp_gl_compositor *c)
+{
+	uint64_t to = 0;
+	if (!c->hub.active || c->hub.split == NULL || c->hub.dep == NULL ||
+	    !comp_hub_d3d11_rehome_wanted(c->hub.split, &to)) {
+		return;
+	}
+	struct comp_hub_d3d11_info si = {};
+	gl_hub_fill_info(c, c->xdev, comp_hub_d3d11_get_render_luid(c->hub.split), &si);
+
+	// Order the next atlas write after the old hub's last read, and submit
+	// that wait while the fence it waits on is alive (as the D3D11 tier).
+	comp_hub_d3d11_pre_render(c->hub.split);
+	comp_gl_deposit_flush(c->hub.dep);
+
+	os_mutex_lock(&c->dp_swap_mutex);
+	enum comp_hub_d3d11_rehome_result r = comp_hub_d3d11_rehome(c->hub.split, &si, to);
+	os_mutex_unlock(&c->dp_swap_mutex);
+	if (r == COMP_HUB_D3D11_REHOME_BUSY || r == COMP_HUB_D3D11_REHOME_DECLINED) {
+		return; // nothing changed
+	}
+	c->repaint.armed = false; // the new chain has no frame to replay yet
+	bool ok = r != COMP_HUB_D3D11_REHOME_LOST && gl_hub_wire(c) == NULL;
+	if (!ok && r == COMP_HUB_D3D11_REHOME_TARGET) {
+		os_mutex_lock(&c->dp_swap_mutex);
+		r = comp_hub_d3d11_rehome_fallback(c->hub.split, &si);
+		os_mutex_unlock(&c->dp_swap_mutex);
+		ok = r == COMP_HUB_D3D11_REHOME_PREVIOUS && gl_hub_wire(c) == NULL;
+	}
+	if (!ok) {
+		gl_hub_retire(c, COMP_SPLIT_REASON_STAGE_A_FAILED);
+		return;
+	}
+	os_mutex_lock(&c->dp_swap_mutex);
+	comp_hub_d3d11_rehome_finish(c->hub.split);
+	os_mutex_unlock(&c->dp_swap_mutex);
+	gl_hub_log_placement(c, c->xdev, c->hub.screen_left, c->hub.screen_top);
 }
 
 //! The atlas pass is about to paint the deposit: order it after the hub's last
@@ -8097,6 +8191,9 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 		gl_hub_retire(c, COMP_HUB_REASON_PLANES_UNSUPPORTED_GL);
 	} else if (c->hub.dp_owed) {
 		gl_hub_retry_dp(c);
+	} else {
+		// #3118: the hub follows the window's screen, at this frame boundary.
+		gl_hub_rehome_locked(c);
 	}
 	// #2342 P2c: the hub is this frame's POST-compose capture site; a
 	// projection-only intent stays with the native projection-done point.
