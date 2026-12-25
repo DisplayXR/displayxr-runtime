@@ -134,6 +134,7 @@ set(tests
     tests_comp_rear_budget
     tests_comp_segments
     tests_comp_metal_segments_geom
+    tests_comp_metal_present_timing
     tests_comp_texture_target
     tests_comp_texture_target_screens
     tests_comp_weave_screens
@@ -1873,6 +1874,10 @@ target_link_libraries(tests_comp_segments PRIVATE xrt-interfaces aux_util)
 target_sources(tests_comp_metal_segments_geom PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_segments.c)
 target_include_directories(tests_comp_metal_segments_geom PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 target_link_libraries(tests_comp_metal_segments_geom PRIVATE xrt-interfaces aux_util)
+# #206 on macOS: the Metal compositor's present feedback arithmetic (host time ->
+# monotonic, refresh rate) and the shared predictor fed the way it feeds it.
+# Header-only, no Metal.
+target_include_directories(tests_comp_metal_present_timing PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 
 # #2370: the windowless D3D11 DP rule shared by the native texture tier and the
 # hub's client-presents strategy (header-only).
