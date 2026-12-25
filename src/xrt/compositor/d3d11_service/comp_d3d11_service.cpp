@@ -702,6 +702,8 @@ struct d3d11_client_render_resources
 	 * chain-independent.
 	 */
 	weave_latency_log weave_lat;
+	//! Presentation mode of the chain @ref weave_lat describes.
+	weave_chain_mode_probe weave_mode;
 	//! CSV site name for @ref weave_lat — `apphwnd.sN`, so per-client CSVs do
 	//! not collide. Fixed at register time; mark and present must pass the same
 	//! string, so it is stored rather than rebuilt.
@@ -4780,6 +4782,8 @@ struct d3d11_multi_compositor
 	 * one log — but no app window's chain feeds it any more.
 	 */
 	weave_latency_log weave_lat;
+	//! Presentation mode of the chain @ref weave_lat describes.
+	weave_chain_mode_probe weave_mode;
 	/*!
 	 * The panel's best-known weave→scanout residual: whatever the chain that
 	 * LAST ACTUALLY WOVE AND PRESENTED measured. It is what the DP's
@@ -8085,6 +8089,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	// #918 PR 6: close this client's per-chain weave-latency CSV, if one was
 	// opened. Its chain is going away with it.
 	res->weave_lat.close();
+	res->weave_mode.close();
 	// #918 PR 6: retire this client's ingress identity with its texture. The
 	// bridge's own D3D12 open (if this was the bound source) is retired behind
 	// the producer fence by `comp_xbridge_set_source` the next time a
@@ -8616,9 +8621,14 @@ init_client_render_resources(struct d3d11_service_system *sys,
 						// Per CHAIN, never the device (DXR_APP_HWND_LATENCY).
 						sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(sys->split_active));
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
-						// A queue of N holds a frame N-1 periods past the first
-						// vblank it could reach: start the forward horizon there.
-						res->weave_lat.po_seed((int)dxr_app_hwnd_latency(sys->split_active) - 1);
+						// The chain's presentation mode and its present queue are
+						// read from the chain after each Present (weave_mode). The
+						// fixed start value is kept only for when that is off: it
+						// assumed one extra period whatever the mode.
+						res->weave_mode.close();
+						if (!weave_latency_log::po_mode_term_enabled()) {
+							res->weave_lat.po_seed((int)dxr_app_hwnd_latency(sys->split_active) - 1);
+						}
 					}
 				}
 				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), svc_out_device(sys),
@@ -15788,10 +15798,14 @@ svc_weave_pf_record(struct d3d11_service_compositor *c, struct svc_weave_pf_rout
 //! (display period, render-tick interval) are properties of the panel and the
 //! loop, not of a chain, and it only ever re-latches the service window's depth.
 static inline void
-svc_after_present(weave_latency_log *log, const char *site, IDXGISwapChain1 *sc)
+svc_after_present(
+    weave_latency_log *log, weave_chain_mode_probe *mode, const char *site, IDXGISwapChain1 *sc, bool vsynced)
 {
 	if (log != nullptr && sc != nullptr) {
 		log->after_present(site, sc, &g_lw_gov_workspace);
+		if (mode != nullptr) {
+			mode->update(log, sc, site, vsynced);
+		}
 	}
 }
 
@@ -17515,7 +17529,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			(void)service_note_device_lost(sys, phr, "pipeline/service_window_present"); // #1002
 			sys->render_diag_pipe_active_present.fetch_add(1, std::memory_order_relaxed);
 			if (SUCCEEDED(phr)) {
-				svc_after_present(weave_lat, weave_lat_site, present_sc);
+				svc_after_present(weave_lat, &mc->weave_mode, weave_lat_site, present_sc, true);
 				g_frame_witness_service.count_present();
 			}
 		} else {
@@ -17538,7 +17552,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			// Not an error — but also not a flip. No count_present().
 			phr = S_OK; // frame skipped / window not on screen — not an error
 		} else if (SUCCEEDED(phr)) {
-			svc_after_present(weave_lat, weave_lat_site, present_sc);
+			svc_after_present(weave_lat, &fc->render.weave_mode, weave_lat_site, present_sc, paced);
 			g_frame_witness_service.count_present();
 		}
 	}
@@ -22448,7 +22462,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 			HRESULT phr = mc->swap_chain->Present(1, 0);
 			phr = dxr_test_fake_device_removed(phr);
 			if (!service_note_device_lost(sys, phr, "compose/service_window_present")) {
-				svc_after_present(&mc->weave_lat, "workspace", mc->swap_chain.get());
+				svc_after_present(&mc->weave_lat, &mc->weave_mode, "workspace", mc->swap_chain.get(), true);
 				if (SUCCEEDED(phr)) {
 					g_frame_witness_service.count_present();
 				}

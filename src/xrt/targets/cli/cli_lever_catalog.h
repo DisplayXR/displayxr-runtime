@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 88 levers: 68 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 90 levers: 70 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -52,7 +52,9 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_D3D_FORCE_GPU", 1, "Both", "unset", "Supported contract (#845). scanout / igpu / dgpu / index."},
 	{"DXR_DISPLAY_HOTPLUG", 1, "App", "on in-process on macOS, Windows and desktop Linux (#2305); off on Android and in the Windows / desktop-Linux service, which re-probes on its own OS events", "Opt-out (0) / force-on (1) for the in-process display-hotplug sweep (ADR-047 Amendment 8): a monitor or panel plugged, unplugged, moved or re-moded while the app runs re-resolves the per-screen..."},
 	{"DXR_DP_FORWARD_HORIZON", 1, "App", "on (kill switch)", "#206: per-weave FORWARD horizon for the vendor eye predictor, computed from the vsync-locked vblank grid (DXGI frame statistics - measured period, not nominal)."},
+	{"DXR_DP_FORWARD_HORIZON_COMPOSED", 1, "App", "on (kill switch)", "Adds the composition frame to the forward horizon as a known term: one period while DWM composes the chain, none while it scans out directly, read from the chain on every present."},
 	{"DXR_DP_FORWARD_HORIZON_LOOP", 1, "App", "on (kill switch)", "#1435: learns the pipeline's whole-period offset (composition frame on DComp chains, queued frame at governor depth >= 2) from realised flips - mode of the last 32 resolved weaves, >= 24 agreeing..."},
+	{"DXR_DP_FORWARD_HORIZON_QUEUE", 1, "App", "on (kill switch)", "On a chain that scans out directly and presents vsynced, the forward horizon is never earlier than the vblank the present queue leaves for this frame (last shown present plus one period per..."},
 	{"DXR_FILL_FENCE_PARK", 1, "App", "on (kill switch)", "#1264 S1: a fill's GPU fence wait releases the compositor lock (re-validated on retake; superseded fills are dropped)."},
 	{"DXR_HIDDEN_DEMOTE_FORCE", 1, "App", "minimize", "ADR-062 D4: a session that did not opt in (or out) through XR_DXR_window_visibility moves to SYNCHRONIZED (shouldRender false) while its window is minimized: minimize (default) / off (kill switch)..."},
 	{"DXR_HIDDEN_SKIP_PRESENT", 1, "App + Svc", "on (kill switch)", "ADR-062 D3 (tier 2): a window hidden on every screen is neither woven nor presented (the weaver, swapchains and target stay alive; the app's pacing is unchanged); 0 keeps weaving and presenting..."},
