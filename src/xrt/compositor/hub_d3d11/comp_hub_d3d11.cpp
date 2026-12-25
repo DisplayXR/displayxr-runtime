@@ -1519,10 +1519,17 @@ split_seg_primary_lens(struct comp_hub_d3d11 *s, bool force)
 			xrt_display_processor_d3d11_request_display_mode(s->dp, want);
 		}
 	}
+	if (edge && uncovered) {
+		// #3118: the primary's zone wish is withheld from now on
+		// (split_publish_zone_wish_now); covered again, it is re-published
+		// from scratch so the DP sends its own verdict again.
+		InterlockedExchange(&s->zone_reeval_owed, 1);
+	}
 	os_mutex_unlock(&s->dp_mutex);
 	if (edge) {
-		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247, VK split)",
-		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247, VK split)",
+		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+		        uncovered ? ", its zone wish withheld (#3118)" : "");
 	}
 }
 
@@ -3919,7 +3926,18 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (s->window_hidden) {
 		return;
 	}
-	if (InterlockedExchange(&s->zone_reeval_owed, 0) != 0 && s->zone_published) {
+	/*
+	 * #3118: likewise for the primary DP while the window has wholly left the
+	 * primary screen (#2247). After the window-handle hand-off that DP is a
+	 * windowless one for the head panel, and the session's wish (a mask with a
+	 * 3D zone) would turn its lens 3D over the 2D the coverage gate asked for.
+	 * Only the primary's publish is withheld: the segment DPs still get their
+	 * crops below (a screen the window left is cleared there).
+	 */
+	os_mutex_lock(&s->dp_mutex);
+	const bool primary_gated = s->seg_primary_uncovered;
+	os_mutex_unlock(&s->dp_mutex);
+	if (!primary_gated && InterlockedExchange(&s->zone_reeval_owed, 0) != 0 && s->zone_published) {
 		if (s->mutexes_init) {
 			os_mutex_lock(&s->seg_mutex);
 			comp_d3d11_segments_clear_zone_mask(s->segments);
@@ -3927,7 +3945,9 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 		}
 		xrt_display_processor_d3d11_clear_local_zone_mask(s->dp);
 		s->zone_published = false;
-		U_LOG_W("#2671 hub: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 hub: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 	/*
 	 * The BINARY raster and nothing else. A feather ramp is a cosmetic composite
@@ -3997,7 +4017,8 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (!GetClientRect(s->hwnd, &r) || r.right <= 0 || r.bottom <= 0 || !ClientToScreen(s->hwnd, &origin)) {
 		return;
 	}
-	if (xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
+	if (!primary_gated &&
+	    xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
 	                                                        (int32_t)origin.y, (uint32_t)r.right,
 	                                                        (uint32_t)r.bottom, seq)) {
 		s->zone_published = true;
@@ -4082,9 +4103,9 @@ comp_hub_d3d11_clear_zone_wish(struct comp_hub_d3d11 *s)
 	xrt_display_processor_d3d11_clear_local_zone_mask(s->dp);
 	s->zone_published = false;
 	// #2671: a clear hands the lens back to the mode authority; while the
-	// window is hidden that must stay 2D.
+	// window is hidden (or, #3118, off the primary screen) that must stay 2D.
 	os_mutex_lock(&s->dp_mutex);
-	if (s->window_hidden) {
+	if (split_primary_gate_2d(s)) {
 		xrt_display_processor_d3d11_request_display_mode(s->dp, false);
 	}
 	os_mutex_unlock(&s->dp_mutex);

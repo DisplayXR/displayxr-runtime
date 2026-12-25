@@ -1235,9 +1235,15 @@ d3d11_seg_primary_lens(struct comp_d3d11_compositor *c, struct xrt_display_proce
 	if (dp != nullptr) {
 		xrt_display_processor_d3d11_request_display_mode(dp, want);
 	}
+	if (edge && uncovered) {
+		// #3118: the primary's zone wish is withheld from now on
+		// (d3d11_sync_zone_mask_to_dp); covered again, it starts from scratch.
+		c->zone_reeval_owed = true;
+	}
 	if (edge) {
-		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247)",
-		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247)",
+		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+		        uncovered ? ", its zone wish withheld (#3118)" : "");
 	}
 }
 
@@ -9175,8 +9181,9 @@ d3d11_sync_zone_mask_to_dp(struct comp_d3d11_compositor *c)
 			// #2218 (#4): every segment DP too.
 			comp_d3d11_segments_clear_zone_mask(c->segments);
 			// #2671: a clear hands the lens back to the mode authority; while
-			// the window is hidden that stays 2D.
-			if (c->window_hidden.load()) {
+			// the window is hidden (or, #3118, off the primary screen) that
+			// stays 2D.
+			if (c->window_hidden.load() || c->seg_primary_uncovered.load()) {
 				xrt_display_processor_d3d11_request_display_mode(c->display_processor, false);
 			}
 		}
@@ -9195,11 +9202,20 @@ d3d11_sync_zone_mask_to_dp(struct comp_d3d11_compositor *c)
 	if (c->window_hidden.load()) {
 		return;
 	}
-	if (c->zone_reeval_owed.exchange(false) && c->zone_published) {
+	/*
+	 * #3118: likewise for the session's own DP while the window has wholly
+	 * left the primary screen (#2247; off the primary it is a windowless DP for
+	 * that screen after the hand-off). Only its publish is withheld: the
+	 * segment DPs still get their crops below.
+	 */
+	const bool primary_gated = c->seg_primary_uncovered.load();
+	if (!primary_gated && c->zone_reeval_owed.exchange(false) && c->zone_published) {
 		xrt_display_processor_d3d11_clear_local_zone_mask(c->display_processor);
 		c->zone_published = false;
 		comp_d3d11_segments_clear_zone_mask(c->segments);
-		U_LOG_W("#2671 d3d11: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 d3d11: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 
 	// Screen-anchor the mask: client-area origin in physical screen pixels
@@ -9221,9 +9237,10 @@ d3d11_sync_zone_mask_to_dp(struct comp_d3d11_compositor *c)
 	// same-seq publishes differ only in the screen anchor, so a vendor's
 	// content evaluation (e.g. the 1×1 any-nonzero check) runs once per
 	// generation instead of once per frame.
-	bool ok = xrt_display_processor_d3d11_publish_local_zone_mask(
-	    c->display_processor, d3d11_out_context(c), srv, mask_w, mask_h, (int32_t)origin.x, (int32_t)origin.y,
-	    (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
+	bool ok = !primary_gated && xrt_display_processor_d3d11_publish_local_zone_mask(
+	                                c->display_processor, d3d11_out_context(c), srv, mask_w, mask_h,
+	                                (int32_t)origin.x, (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
+	                                c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}
