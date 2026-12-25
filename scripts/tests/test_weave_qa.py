@@ -3544,5 +3544,39 @@ class CompareRuns(unittest.TestCase):
             self.assertNotIn("r&d 'x'", text)
 
 
+try:
+    import stress  # noqa: E402  (needs numpy and psutil; the lint runner has neither)
+    HAVE_STRESS = True
+except ImportError:
+    HAVE_STRESS = False
+
+
+@unittest.skipUnless(HAVE_STRESS, "stress.py needs numpy and psutil")
+class SoakSeriesFolder(unittest.TestCase):
+    """The 12-19 series soak measured and deleted only run_408 (the app's last line names the last
+    run's report), so 407 runs' reports, 414 MB, stayed in %TEMP%\\weave_qa and the disk line read
+    one run out of 408."""
+
+    def test_series_run_maps_to_the_series_folder(self):
+        root = os.path.join("C:\\t", "weave_qa", "series_20261219_091747")
+        self.assertEqual(stress.series_root(os.path.join(root, "run_408")), root)
+
+    def test_single_run_stays_itself(self):
+        rd = os.path.join("C:\\t", "weave_qa", "20261219_091747")
+        self.assertEqual(stress.series_root(rd), rd)
+        self.assertIsNone(stress.series_root(None))
+
+    def test_trailing_separator(self):
+        root = os.path.join("C:\\t", "weave_qa", "series_1")
+        self.assertEqual(stress.series_root(os.path.join(root, "run_02") + os.sep), root)
+
+    def test_disk_check_judges_against_the_limit(self):
+        ok, text = stress.disk_check(414.0, 7.2, 1486)            # the 12-19 series: 0.06 GB/h
+        self.assertTrue(ok)
+        self.assertIn("1486 frames", text)
+        ok, _ = stress.disk_check(44 * 1024.0, 1.0, 0)             # every frame kept: 44 GB/h
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main()
