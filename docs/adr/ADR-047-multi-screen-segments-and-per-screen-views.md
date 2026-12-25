@@ -564,7 +564,7 @@ cube vanished"; no window-relative Kooima line for the whole unplug). Decision:
 
 ## Amendment 9 (2026-10-20): a screen's frame period and scanout adapter are its own
 
-**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18).**
+**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C's adapter half implemented through the in-process D3D11 hub (#3118, see "Phase C, adapter half, as built" below), not yet hardware-validated.**
 
 Decision 2 gave every segment its own DP, eyes and frustum, but two values are still decided once,
 from the OS primary screen, and handed to every window and every segment: the **frame period** and
@@ -684,6 +684,41 @@ primary's period until B. The render loop and the egress ring are untouched — 
   *Risk:* medium for the period (one value per compositor today, read in the DP handoff and the
   frame predictor), high for the adapter (each compositor's split owns its own bridge and repaint
   path).
+
+### Phase C, adapter half, as built (#3118, through the hub)
+
+The in-process tiers that weave through the D3D11 hub (`comp_hub_d3d11`, ADR-059) get rule 2
+for the WHOLE window, not per segment: the hub has one device, and it lives on the adapter that
+scans out the window's majority screen. Per-segment output adapters (B's shape, in process) are
+not built.
+
+- **At create.** Stage A1 (`comp_hub_d3d11_stage_a`) resolves the scanout adapter from the
+  window's monitor (`MonitorFromWindow`; an exact tie with the head panel's monitor goes to the
+  head panel, `d3d_scanout_home_majority_wins`) instead of the head panel's rect
+  (`getScanoutAdapterForWindow`, `auxiliary/d3d/d3d_scanout_helpers.cpp`). The split gate then
+  decides as before: the render adapter's screen is a same-adapter engage (DIRECT ingress, no
+  `reason=`, as on a one-GPU PC), another adapter's screen is the cross-adapter bridge. No window,
+  a window on no monitor, a runtime-owned (hosted) window, a texture-class / client-presents
+  session, or `DXR_HUB_FOLLOW_WINDOW_SCREEN=0`: the head panel's rect decides, exactly as before.
+  All four hub tiers (Vulkan, D3D11, the D3D12 reroute, GL) take the create-time rule; the D3D12
+  tier's own split gate resolves the same adapter so its route (hybrid vs same-adapter) agrees
+  with the hub's. The `hub placement:` line names `home=window_screen` or `home=head_panel`.
+- **On a move (Vulkan and D3D11 tiers).** Every app-frame weave observes the window at ~10 Hz;
+  when its home screen has been on another adapter for 500 ms, not during a move/size loop
+  (`comp_hub_follow.c`, unit-tested in `tests_comp_hub_follow`), the hub raises a re-home flag.
+  The tier, at its next frame boundary and under its frame lock, re-homes the hub IN PLACE
+  (`comp_hub_d3d11_rehome`): it waits out a repaint pacing on the chain, drains the old device,
+  releases the output side (segment DPs, then the session DP, then the chain, then the device),
+  forgets the weave-latency grid, stands device + DP + chain up on the new adapter by the same
+  function Stage A1 uses, and re-runs the tier's own A2 wiring. One `hub placement: CHANGED hub=1
+  hub_dev=<old> -> <new> home=... reason=window_screen_adapter` WARN, then the normal placement
+  line. A failed move falls back to the previous adapter and latches the target (one WARN, never
+  retried); failing that too, the tier retires the hub to its own legs.
+- **Not done.** The D3D12 reroute and GL do not re-home (a window moved after create keeps the hub
+  where it was created, which is the pre-#3118 behaviour for every session). The service (B) is
+  untouched. The frame period is not re-read on a move (this amendment's period half): the
+  governor's period is refined from the new chain's present statistics, but the DP's
+  `set_frame_timing` period and the tier's `display_refresh_rate` stay the create-time screen's.
 
 ### Out of scope
 
