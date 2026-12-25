@@ -37337,7 +37337,12 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 	static int64_t s_panel_ns = 0;
 	static struct comp_eye_dp_answer s_panel = {};
 	static struct xrt_eye_positions s_panel_eyes = {};
+	// The own DP's last used answer, and whose it was (compared only).
+	static const struct d3d11_service_compositor *s_last_holder = nullptr;
+	static struct xrt_eye_positions s_last_eyes = {};
+	static int64_t s_last_ns = 0;
 
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	struct d3d11_multi_compositor *mc = sys->multi_comp;
 	const int32_t ov = mc != nullptr ? mc->foreground_override_slot.load(std::memory_order_acquire) : -1;
 	struct d3d11_service_compositor *holder =
@@ -37345,11 +37350,17 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 	if (!client_holds_foreground_override(sys, holder) || service_device_removed(sys)) {
 		s_own_word = nullptr; // the next override logs its first state
 		s_panel_ns = 0;
+		s_last_holder = nullptr;
 		return false;
 	}
 	std::unique_lock<std::mutex> dp_guard(holder->weave_dp_mutex, std::try_to_lock);
 	if (!dp_guard.owns_lock()) {
-		return false; // its DP is being created
+		// A weave submit has it for a moment, a DP create for longer.
+		if (!comp_eye_dp_reuse_own(s_last_holder == holder, s_last_ns, now_ns)) {
+			return false;
+		}
+		*out_eyes = s_last_eyes;
+		return true;
 	}
 	struct xrt_display_processor_d3d11 *own_dp = holder->render.weave_dp;
 	if (own_dp == nullptr || own_dp == mc->display_processor) {
@@ -37360,7 +37371,6 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 	const struct comp_eye_dp_answer own = svc_dp_eyes(own_dp, target_ns, &own_eyes);
 	// The panel DP decides only while the own DP follows nobody. Otherwise it is
 	// read once a second, for the log line below.
-	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	if (!own.tracking || s_panel_ns == 0 || now_ns - s_panel_ns >= 1000000000LL) {
 		s_panel_ns = now_ns;
 		s_panel = svc_dp_eyes(mc->display_processor, target_ns, &s_panel_eyes);
@@ -37377,9 +37387,13 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 		s_use_own = use_own;
 	}
 	if (!use_own) {
+		s_last_holder = nullptr;
 		return false;
 	}
 
+	s_last_holder = holder;
+	s_last_eyes = own_eyes;
+	s_last_ns = now_ns;
 	*out_eyes = own_eyes;
 	if (xc != nullptr && xc->destroy == compositor_destroy) {
 		d3d11_service_compositor_from_xrt(xc)->conv_eyes_key.store(svc_conv_eyes_key(own_dp),

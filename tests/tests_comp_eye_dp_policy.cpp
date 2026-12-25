@@ -203,3 +203,16 @@ TEST_CASE("eye_dp_policy: with nobody there the weaving dp's pair is used")
 	CHECK(comp_eye_dp_use_own(NO_VIEWER, NO_VIEWER));
 	CHECK(comp_eye_dp_use_own(NO_VIEWER, NO_ANSWER));
 }
+
+TEST_CASE("eye_dp_policy: a busy own dp repeats its last answer, but not for long (#3100)")
+{
+	const int64_t t0 = 5000000000LL;
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0));
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0 + 20000000LL));
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0 + COMP_EYE_DP_REUSE_NS));
+	// Its DP is being created, or its client hangs.
+	CHECK_FALSE(comp_eye_dp_reuse_own(true, t0, t0 + COMP_EYE_DP_REUSE_NS + 1));
+	CHECK_FALSE(comp_eye_dp_reuse_own(true, t0, t0 - 1));
+	// Another client holds the override now, or its last answer was not used.
+	CHECK_FALSE(comp_eye_dp_reuse_own(false, t0, t0));
+}
