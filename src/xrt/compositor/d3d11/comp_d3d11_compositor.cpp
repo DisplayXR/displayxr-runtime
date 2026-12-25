@@ -9256,10 +9256,10 @@ d3d11_sync_zone_mask_to_dp(struct comp_d3d11_compositor *c)
 	// same-seq publishes differ only in the screen anchor, so a vendor's
 	// content evaluation (e.g. the 1×1 any-nonzero check) runs once per
 	// generation instead of once per frame.
-	bool ok = !primary_gated && xrt_display_processor_d3d11_publish_local_zone_mask(
-	                                c->display_processor, d3d11_out_context(c), srv, mask_w, mask_h,
-	                                (int32_t)origin.x, (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom,
-	                                c->zone_publish_seq);
+	bool ok =
+	    !primary_gated && xrt_display_processor_d3d11_publish_local_zone_mask(
+	                          c->display_processor, d3d11_out_context(c), srv, mask_w, mask_h, (int32_t)origin.x,
+	                          (int32_t)origin.y, (uint32_t)r.right, (uint32_t)r.bottom, c->zone_publish_seq);
 	if (ok) {
 		c->zone_published = true;
 	}
