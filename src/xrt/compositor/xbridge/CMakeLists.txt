@@ -23,6 +23,8 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		comp_split_gate.h
 		comp_hub_follow.c
 		comp_hub_follow.h
+		comp_service_placement.c
+		comp_service_placement.h
 		comp_xbridge.cpp
 		comp_xbridge.h
 		comp_xbridge_plane_policy.h
