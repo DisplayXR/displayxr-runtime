@@ -347,6 +347,9 @@ if(WIN32 AND XRT_HAVE_D3D11)
 	# depth image created the production way shares across devices (NT handle,
 	# keyed mutex, D3D11 + D3D12 open). SKIPs if no WARP device exists.
 	list(APPEND tests tests_comp_d3d11_service_formats)
+	# #3129 — the lazy present chain's opaque chain in its child window, on the
+	# real D3D11 target: WARP device, an app window that is never shown.
+	list(APPEND tests tests_comp_d3d11_lazy_chain_child)
 endif()
 # #1956 — depth swapchains for GL clients over IPC (WGL_NV_DX_interop2 path):
 # the GL depth recipe / format filter / transfer layout, cross-checked against
@@ -2185,6 +2188,29 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		tests_comp_layer_equirect2_warp PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 		)
 	target_link_libraries(tests_comp_layer_equirect2_warp PRIVATE d3dcompiler d3d11)
+
+	# #3129 — the target and the two Win32 helpers it uses, compiled straight
+	# in: linking comp_d3d11 would pull in the whole in-process compositor.
+	target_sources(
+		tests_comp_d3d11_lazy_chain_child
+		PRIVATE
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11/comp_d3d11_target.cpp
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_child_window_win.cpp
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_present_hook_win.cpp
+		)
+	target_include_directories(
+		tests_comp_d3d11_lazy_chain_child PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+		)
+	target_link_libraries(
+		tests_comp_d3d11_lazy_chain_child
+		PRIVATE
+			xrt-interfaces
+			aux_os
+			d3d11
+			dxgi
+			dcomp
+		)
+	set_tests_properties(tests_comp_d3d11_lazy_chain_child PROPERTIES TIMEOUT 120)
 
 	# #1956 — header-only policy from the service directory; aux_d3d for
 	# d3d_dxgi_formats.h (+ its Vulkan format constants), xrt-interfaces for the

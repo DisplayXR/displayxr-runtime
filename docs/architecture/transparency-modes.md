@@ -192,6 +192,20 @@ adapters); before #3114 the DIRECT ingress ran no probe and stayed composed:
   to the composed chain that fails leaves the opaque chain in place and is retried
   about once a second (`COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES`, one WARN at the first
   failure and one when a retry succeeds).
+- The opaque chain is never bound to the app's own window. It is bound to a child window
+  that covers the client area, made for that chain and destroyed when the chain is
+  retired (#3129, `util/comp_child_window_win.h`). DWM keeps showing the last frame of a
+  released HWND flip chain for as long as its window lives, and the composed chain above
+  showed it wherever alpha is 0: a dark outline around a see-through model. Nothing done
+  to the app's window clears it (redraw, resize, cloak, hide and show, a new DComp
+  target). The session starts on the composed chain and every opaque chain a switch
+  builds is on a child, so no sequence of switches leaves a frame behind. The child is
+  disabled, so mouse and keyboard input reach the app's window as before; it lives on its
+  own thread, which the compositor never waits for (while it is being created the
+  composed chain keeps presenting); and the display processor keeps the app's window as
+  its anchor. An opaque second composition swapchain on the same visual would also leave
+  no frame, but it is never promoted to independent flip, which is why the opaque chain
+  exists.
 - Not engaged, so unchanged: sessions that did not ask for a transparent background,
   client-presents sessions, `DXR_LAZY_TRANSPARENCY=0`, a DP without
   `set_transparency_active`, a hub whose alpha probe cannot be created, `DXR_PRESENT_OPAQUE=1`, and the in-process D3D11
