@@ -342,6 +342,9 @@ if(WIN32 AND XRT_HAVE_D3D11)
 	# part of the sphere, and does a layer stay inside its angular extent.
 	# WARP, same as above; SKIPs if no D3D11 device exists at all.
 	list(APPEND tests tests_comp_layer_equirect2_warp)
+	# The 2D plane's alpha probe (lazy present chain) against the masked
+	# composite it predicts, pixels read back. WARP, same as above.
+	list(APPEND tests tests_comp_outcomp_plane_probe_warp)
 	# #1956 — the D3D11 service's swapchain format policy (VkFormat wire map,
 	# typeless depth, bind flags, advertised depth set) plus a WARP check that a
 	# depth image created the production way shares across devices (NT handle,
@@ -2185,6 +2188,18 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		tests_comp_layer_equirect2_warp PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 		)
 	target_link_libraries(tests_comp_layer_equirect2_warp PRIVATE d3dcompiler d3d11)
+
+	# The output composite unit alone, compiled straight in: it borrows its
+	# device and needs nothing else of the compositor.
+	target_sources(
+		tests_comp_outcomp_plane_probe_warp
+		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11/comp_d3d11_outcomp.cpp
+		)
+	target_include_directories(
+		tests_comp_outcomp_plane_probe_warp PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+							    ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11
+		)
+	target_link_libraries(tests_comp_outcomp_plane_probe_warp PRIVATE xrt-interfaces d3dcompiler d3d11)
 
 	# #1956 — header-only policy from the service directory; aux_d3d for
 	# d3d_dxgi_formats.h (+ its Vulkan format constants), xrt-interfaces for the

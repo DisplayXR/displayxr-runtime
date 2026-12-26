@@ -159,6 +159,19 @@ adapters); before #3114 the DIRECT ingress ran no probe and stayed composed:
   frames the probe has not yet judged present on the opaque chain with the DP still
   idle, so their transparent areas show the app's own background colour (normally
   black) instead of the desktop.
+- The atlas is not all the window presents, so the chain also asks about the **Local2D
+  plane** composited over the weave. In the `LERP` and `ZONES` composites a window pixel is
+  see-through where the mask shows the 2D and the 2D is not opaque there, `(1 - mask) *
+  (1 - alpha)`; in `ALPHA_OVER` a translucent 2D reveals the 3D, so the window stays opaque
+  and the plane does not count. A second alpha probe measures exactly that, from the
+  composite's own inputs, on both ingresses, and only when the plane, its mask or the
+  region changed (at most every 4th frame for a plane that changes all the time). Until
+  the first verdict the plane counts as see-through; an opaque HUD therefore still
+  reaches the opaque chain after the dwell, and a plane that turns see-through brings
+  the composed chain back on the frame its verdict is read, also on a repaint. The
+  display processor does **not** follow this verdict: its transparency work puts the
+  desktop behind see-through atlas pixels, and the 2D plane is composited after it, with
+  its alpha blended by DWM on the composed chain.
 - A repaint may switch back to the composed chain too (never to the opaque one), so a
   switch the chain deferred or that failed does not wait for an app frame: an app that
   stops submitting is repainted on the right chain.
