@@ -725,6 +725,69 @@ comp_segments_majority(const struct comp_segment_table *t)
 	return best;
 }
 
+enum comp_segments_preview_src
+comp_segments_preview_pick(const struct comp_segment_table *t, const bool *woven, uint32_t *out_k)
+{
+	const uint32_t m = comp_segments_majority(t);
+	if (out_k != NULL) {
+		*out_k = m;
+	}
+	if (m == UINT32_MAX || t->seg[m].is_primary) {
+		return COMP_SEGMENTS_PREVIEW_SESSION_DP;
+	}
+	return woven != NULL && woven[m] ? COMP_SEGMENTS_PREVIEW_SEGMENT_DP : COMP_SEGMENTS_PREVIEW_NONE;
+}
+
+void
+comp_segments_preview_to_window(const struct comp_seg_rect *seg, uint32_t window_w, uint32_t window_h, float uv[4])
+{
+	if (seg == NULL || uv == NULL || window_w == 0 || window_h == 0) {
+		return;
+	}
+	if (!(uv[2] > uv[0]) || !(uv[3] > uv[1])) {
+		uv[0] = 0.0f;
+		uv[1] = 0.0f;
+		uv[2] = 1.0f;
+		uv[3] = 1.0f;
+	}
+	const float w = (float)window_w;
+	const float h = (float)window_h;
+	uv[0] = ((float)seg->x + uv[0] * (float)seg->w) / w;
+	uv[1] = ((float)seg->y + uv[1] * (float)seg->h) / h;
+	uv[2] = ((float)seg->x + uv[2] * (float)seg->w) / w;
+	uv[3] = ((float)seg->y + uv[3] * (float)seg->h) / h;
+}
+
+void
+comp_segments_preview_gen_ask(struct comp_segments_preview_gen *g, uint64_t screen_id, const void *dp)
+{
+	if (g->asked && (g->screen_id != screen_id || g->dp != dp)) {
+		g->rebase = true;
+	}
+	g->asked = true;
+	g->screen_id = screen_id;
+	g->dp = dp;
+}
+
+void
+comp_segments_preview_gen_replaced(struct comp_segments_preview_gen *g)
+{
+	g->rebase = true;
+}
+
+uint32_t
+comp_segments_preview_gen_map(struct comp_segments_preview_gen *g, uint32_t generation)
+{
+	if (g->rebase && g->have_out) {
+		// Modular on purpose: the first answer of the new DP is always news.
+		g->offset = g->last_out + 1u - generation;
+	}
+	g->rebase = false;
+	g->have_out = true;
+	g->last_out = generation + g->offset;
+	return g->last_out;
+}
+
 uint32_t
 comp_segments_grid_segment(const struct comp_segment_table *t, uint32_t window_w, uint32_t window_h)
 {

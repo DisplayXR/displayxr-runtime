@@ -645,6 +645,10 @@ struct comp_hub_d3d11
 	//! ADR-047 Amendment 8 (#2305): the screen whose DP @ref dp is while the
 	//! home screen is gone (screen_id 0 = the home's); kept across rebuilds.
 	struct comp_segments_away seg_away;
+	//! #3130: one generation over the DPs the background preview comes from,
+	//! and the segment screen it last came from (0 = @ref dp). Weave thread.
+	struct comp_segments_preview_gen preview_gen;
+	uint64_t preview_screen;
 	//! Guards @ref segments (create / destroy) and @ref seg_pub against the
 	//! app thread's xrLocateViews. Taken before @ref dp_mutex, never after.
 	struct os_mutex seg_mutex;
@@ -1584,6 +1588,7 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 	os_mutex_lock(&s->dp_mutex);
 	struct xrt_display_processor_d3d11 *old = s->dp;
 	s->dp = dp;
+	comp_segments_preview_gen_replaced(&s->preview_gen);
 	const bool kept = s->keep_tracking;
 	os_mutex_unlock(&s->dp_mutex);
 	// A rehome can keep the outgoing DP alive as a secondary.
@@ -1737,6 +1742,7 @@ split_segments_update(struct comp_hub_d3d11 *s, uint32_t tgt_w, uint32_t tgt_h, 
 				// The home gone from the new list, the window stays
 				// with a ready screen instead (ADR-047 A8, #2305).
 				comp_d3d11_segments_destroy_for_rebuild(&s->segments, s->seg_screens);
+				comp_segments_preview_gen_replaced(&s->preview_gen);
 				s->seg_rebuild = false;
 			}
 			if (s->segments == nullptr) {
@@ -2967,6 +2973,7 @@ split_rehome_release_out(struct comp_hub_d3d11 *s)
 	os_mutex_lock(&s->dp_mutex);
 	struct xrt_display_processor_d3d11 *dp = s->dp;
 	s->dp = nullptr;
+	comp_segments_preview_gen_replaced(&s->preview_gen);
 	os_mutex_unlock(&s->dp_mutex);
 	xrt_display_processor_d3d11_destroy(&dp);
 
@@ -7493,12 +7500,67 @@ comp_hub_d3d11_get_background_preview(struct comp_hub_d3d11 *s, struct xrt_dp_ba
 	if (comp_d3d11_target_is_device_lost(s->target)) {
 		return false;
 	}
-	// Pixels only. The inline wrapper already answers false for a plug-in whose
-	// vtable predates the slot, so an older weaver is "no source", not a crash.
-	os_mutex_lock(&s->dp_mutex);
-	const bool ok = s->dp != nullptr && xrt_display_processor_d3d11_get_background_preview(s->dp, out_preview);
-	os_mutex_unlock(&s->dp_mutex);
-	return ok;
+	/*
+	 * #3130: ask the DP that weaves the screen the window is on. @ref dp stays
+	 * the head panel's DP whatever the window does, also after a re-home (#3118):
+	 * with the window on another screen it is windowless and captures nothing, and
+	 * that screen's segment DP holds the window and the capture.
+	 *
+	 * A straddling window is judged over its larger part only (one window has
+	 * one budget). Until the window handle has followed the majority (0.5 s),
+	 * the new screen's DP is still windowless, so the answer is "no source":
+	 * never the old screen's desktop.
+	 *
+	 * Locks: seg_mutex keeps the manager alive (its own dp_mutex, inside the
+	 * call, the segment DP); dp_mutex guards the session's DP. The caller holds
+	 * the tier's weave lock, under which alone DPs are replaced, so the borrowed
+	 * pixels outlive both.
+	 */
+	struct comp_d3d11_segments_preview pick;
+	bool ok = false;
+	os_mutex_lock(&s->seg_mutex);
+	comp_d3d11_segments_preview_pick(s->segments, &pick);
+	if (pick.src == COMP_SEGMENTS_PREVIEW_SEGMENT_DP) {
+		ok = comp_d3d11_segments_get_background_preview(s->segments, &pick, &s->preview_gen, out_preview);
+	}
+	os_mutex_unlock(&s->seg_mutex);
+	if (pick.src == COMP_SEGMENTS_PREVIEW_SESSION_DP) {
+		// Pixels only. The inline wrapper already answers false for a plug-in whose
+		// vtable predates the slot, so an older weaver is "no source", not a crash.
+		os_mutex_lock(&s->dp_mutex);
+		if (s->dp != nullptr) {
+			comp_segments_preview_gen_ask(&s->preview_gen, 0, s->dp);
+			ok = xrt_display_processor_d3d11_get_background_preview(s->dp, out_preview);
+		}
+		os_mutex_unlock(&s->dp_mutex);
+	}
+	if (!ok) {
+		return false;
+	}
+
+	out_preview->generation = comp_segments_preview_gen_map(&s->preview_gen, out_preview->generation);
+	if (pick.segment_canvas) {
+		float uv[4] = {out_preview->canvas_u0, out_preview->canvas_v0, out_preview->canvas_u1,
+		               out_preview->canvas_v1};
+		comp_segments_preview_to_window(&pick.segment, pick.window_w, pick.window_h, uv);
+		out_preview->canvas_u0 = uv[0];
+		out_preview->canvas_v0 = uv[1];
+		out_preview->canvas_u1 = uv[2];
+		out_preview->canvas_v1 = uv[3];
+	}
+
+	const uint64_t screen = pick.src == COMP_SEGMENTS_PREVIEW_SEGMENT_DP ? pick.screen_id : 0;
+	if (screen != s->preview_screen) {
+		// An answer from another screen: at most one per window move.
+		s->preview_screen = screen;
+		U_LOG_W(
+		    "REAR_BUDGET: background preview now from screen 0x%016llx (%s, covers %.2f,%.2f-%.2f,%.2f of the "
+		    "window) (#3130)",
+		    (unsigned long long)pick.screen_id, screen != 0 ? "segment DP" : "the session's own DP",
+		    (double)out_preview->canvas_u0, (double)out_preview->canvas_v0, (double)out_preview->canvas_u1,
+		    (double)out_preview->canvas_v1);
+	}
+	return true;
 }
 
 extern "C" void
