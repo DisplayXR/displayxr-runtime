@@ -421,10 +421,11 @@ enum comp_d3d11_target_chain_result
 {
 	//! The target presents on the requested chain (also: it already did).
 	COMP_D3D11_TARGET_CHAIN_SWITCHED = 0,
-	//! A repaint is pacing on the current chain outside the lock, or the
-	//! chain the previous switch replaced is still on screen (it retires a
-	//! few presents after that switch); nothing was touched. Ask again on the
-	//! next frame.
+	//! A repaint is pacing on the current chain outside the lock, the chain
+	//! the previous switch replaced is still on screen (it retires a few
+	//! presents after that switch), or the opaque chain's child window is
+	//! still being created; the current chain was not touched. Ask again on
+	//! the next frame.
 	COMP_D3D11_TARGET_CHAIN_BUSY,
 	//! Not switched: the current chain was never released and is kept. A
 	//! failed switch to the opaque chain is final for this target; a failed
@@ -434,7 +435,7 @@ enum comp_d3d11_target_chain_result
 
 /*!
  * Lazy present chain: move the target to the composed chain (@p composed) or
- * the opaque HWND flip chain, on the same HWND and device, keeping its size,
+ * the opaque HWND flip chain, over the same HWND and device, keeping its size,
  * its #2603 present worker and its watchdog. Make before break: the new chain
  * is built while the old one stays on screen; the next presents go to the new
  * chain, and the old one is retired from inside a later
@@ -444,6 +445,13 @@ enum comp_d3d11_target_chain_result
  * chain belongs to the new one (back buffer, RTV, frame-latency waitable,
  * token ledger, weave-latency ring); the late-weave governor restarts at its
  * base depth. The old chain takes no further present, wait or statistics call.
+ *
+ * The opaque chain is bound to a disabled child window over the app window's
+ * client area, created for it (on its own thread, so the first requests return
+ * BUSY) and destroyed when it is retired. Bound to the app's window itself, its
+ * last frame would stay there after its release and show through the composed
+ * chain's transparent pixels until the window is gone (#3129). For the same
+ * reason only a target created on the composed chain can switch.
  *
  * Same exclusion as @ref comp_d3d11_target_resize: the caller holds the
  * compositor lock every Present on this target runs under, before the

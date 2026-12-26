@@ -285,6 +285,8 @@ struct target_chain_objs
 	IDCompositionVisual *dcomp_visual;
 	ID3D11Texture2D *back_buffer;
 	ID3D11RenderTargetView *rtv;
+	//! The window the chain is bound to when that is not the app's own.
+	struct comp_child_window_win *child_ctx;
 	bool composed;
 	UINT swapchain_flags;
 };
@@ -333,15 +335,20 @@ struct comp_d3d11_target
 	ID3D11Texture2D *back_buffer;
 
 	//! Window handle: the app's window (or the runtime's own), as handed in.
-	//! The swapchain is bound to it, or to @ref child_ctx's window when this
-	//! one already had a swapchain. Everything outside the target anchors on
-	//! this window, never on the child.
+	//! The swapchain is bound to it, or to @ref child_ctx's window. Everything
+	//! outside the target anchors on this window, never on the child.
 	HWND hwnd;
 
-	//! The E_ACCESSDENIED fallback: a WS_CHILD over @ref hwnd's whole client
-	//! area that the swapchain is bound to (see util/comp_child_window_win.h).
+	//! A WS_CHILD over @ref hwnd's whole client area that the swapchain is
+	//! bound to (see util/comp_child_window_win.h), in two cases: the
+	//! E_ACCESSDENIED fallback at creation, and every opaque chain a lazy
+	//! switch builds (#3129; it moves with its chain, see target_chain_objs).
 	//! NULL on every other path.
 	struct comp_child_window_win *child_ctx;
+	//! The child for the next opaque chain, from the first request for that
+	//! chain until it is built. It shows nothing, so it is simply kept when the
+	//! switch is no longer wanted meanwhile.
+	struct comp_child_window_win *pending_child;
 
 	//! Current dimensions.
 	uint32_t width;
@@ -366,6 +373,8 @@ struct comp_d3d11_target
 	//! The chain is the composed one (DComp + PREMULTIPLIED); false = the
 	//! opaque HWND flip chain. Changes only in @ref comp_d3d11_target_set_composed.
 	bool composed;
+	//! Created on the composed chain: the only targets a lazy switch accepts.
+	bool created_composed;
 	//! A lazy chain switch failed: never attempt another (one WARN).
 	bool chain_switch_failed;
 	//! The chain a lazy switch replaced, until the new one is on screen.
@@ -723,9 +732,10 @@ create_rtv(struct comp_d3d11_target *target)
  * (@ref target_arm_waitable, @ref create_rtv), so a failure here leaves no
  * pacing state behind.
  *
- * @p allow_child: the E_ACCESSDENIED child-window fallback, for creation
- * only. A lazy chain switch never takes it: there the HWND is ours, and a
- * refusal is a failed switch.
+ * An opaque chain is bound to @ref comp_d3d11_target::child_ctx when the caller
+ * has set it (a lazy switch always does, #3129), else to the app's window. The
+ * child is destroyed on failure.
+ * @p allow_child: the E_ACCESSDENIED child-window fallback, for creation only.
  * @p quiet: no creation logs (a lazy switch logs its own one line).
  * @p defer_root: composed only: build the visual with its content but do not
  * make it the DComp root yet. A lazy switch sets the root at the new chain's
@@ -794,7 +804,10 @@ target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_c
 		// panel. HWND chains only: CreateSwapChainForComposition requires
 		// STRETCH.
 		desc.Scaling = DXGI_SCALING_NONE;
-		hr = target->factory->CreateSwapChainForHwnd(target->dev, target->hwnd, &desc, &fsDesc, nullptr,
+		HWND chain_hwnd = (target->child_ctx != nullptr)
+		                      ? static_cast<HWND>(comp_child_window_win_hwnd(target->child_ctx))
+		                      : target->hwnd;
+		hr = target->factory->CreateSwapChainForHwnd(target->dev, chain_hwnd, &desc, &fsDesc, nullptr,
 		                                             &target->swapchain);
 
 		// The window already has a flip-model swapchain (DXGI allows one per
@@ -827,7 +840,7 @@ target_build_chain(struct comp_d3d11_target *target, bool composed, bool allow_c
 			target->swapchain->Release();
 			target->swapchain = nullptr;
 		}
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "its swapchain could not be created");
 		return FAILED(hr) ? hr : E_FAIL;
 	}
 
@@ -955,6 +968,7 @@ target_take_chain(struct comp_d3d11_target *target)
 	o.dcomp_visual = target->dcomp_visual;
 	o.back_buffer = target->back_buffer;
 	o.rtv = target->rtv;
+	o.child_ctx = target->child_ctx;
 	o.composed = target->composed;
 	o.swapchain_flags = target->swapchain_flags;
 	target->swapchain = nullptr;
@@ -963,6 +977,7 @@ target_take_chain(struct comp_d3d11_target *target)
 	target->dcomp_visual = nullptr;
 	target->back_buffer = nullptr;
 	target->rtv = nullptr;
+	target->child_ctx = nullptr;
 	return o;
 }
 
@@ -976,14 +991,17 @@ target_put_chain(struct comp_d3d11_target *target, const struct target_chain_obj
 	target->dcomp_visual = o->dcomp_visual;
 	target->back_buffer = o->back_buffer;
 	target->rtv = o->rtv;
+	target->child_ctx = o->child_ctx;
 	target->composed = o->composed;
 	target->swapchain_flags = o->swapchain_flags;
 }
 
 //! Release chain objects: RTV and back buffer, then DComp before the
-//! swapchain, as in destroy (the visual holds the chain).
+//! swapchain, as in destroy (the visual holds the chain), then the opaque
+//! chain's child window, which must outlive its chain: the flush completes the
+//! chain's deferred destruction first. Never waits on a window thread.
 static void
-target_chain_objs_release(struct target_chain_objs *o)
+target_chain_objs_release(struct comp_d3d11_target *target, struct target_chain_objs *o, const char *why)
 {
 	if (o->rtv != nullptr) {
 		o->rtv->Release();
@@ -1003,6 +1021,10 @@ target_chain_objs_release(struct target_chain_objs *o)
 	if (o->swapchain != nullptr) {
 		o->swapchain->Release();
 	}
+	if (!o->composed) {
+		target->ctx->Flush();
+	}
+	comp_child_window_win_destroy(&o->child_ctx, why);
 	*o = {};
 }
 
@@ -1010,8 +1032,10 @@ target_chain_objs_release(struct target_chain_objs *o)
  * Retire the chain a lazy switch replaced, now. Composed: remove it from the
  * window first (SetRoot(NULL) + Commit, on a window that still exists), so the
  * HWND chain under it shows in the same composition. Opaque: release the HWND
- * flip chain and flush, so its deferred destruction does not keep the window
- * bound when a later switch creates the next HWND chain on it. If the new
+ * flip chain, flush, then destroy the child window it was bound to. That last
+ * step is what takes its last frame off the screen: DWM keeps showing the last
+ * frame of a released HWND flip chain for as long as its window lives, under
+ * every transparent pixel of the composed chain (#3129). If the new
  * composed chain has not become the root yet (an early retire: resize), it
  * becomes it here, or the window would show neither chain.
  *
@@ -1037,10 +1061,7 @@ target_retire_now(struct comp_d3d11_target *target, const char *why)
 		r->objs.dcomp_target->SetRoot(nullptr);
 		r->objs.dcomp_device->Commit();
 	}
-	target_chain_objs_release(&r->objs);
-	if (!old_composed) {
-		target->ctx->Flush();
-	}
+	target_chain_objs_release(target, &r->objs, "the opaque chain was retired");
 	const double ms = (double)(os_monotonic_get_ns() - r->switch_ns) / 1.0e6;
 	U_LOG_W(
 	    "d3d11 target: lazy present chain - old %s chain retired after %u presents / %.1f ms on the new %s "
@@ -1144,6 +1165,7 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 		delete target;
 		return XRT_ERROR_D3D;
 	}
+	target->created_composed = target->composed;
 	target_arm_waitable(target, /*quiet=*/false);
 
 	// Create initial RTV
@@ -1153,7 +1175,7 @@ comp_d3d11_target_create(struct comp_d3d11_compositor *c,
 		if (target->dcomp_target != nullptr) target->dcomp_target->Release();
 		if (target->dcomp_device != nullptr) target->dcomp_device->Release();
 		target->swapchain->Release();
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target creation failed");
 		delete target;
 		return xret;
 	}
@@ -1252,7 +1274,7 @@ comp_d3d11_target_destroy(struct comp_d3d11_target **target_ptr)
 	// first, without a WARN (teardown). The wedged returns above leave it
 	// allocated with everything else.
 	if (target->retiring.active) {
-		target_chain_objs_release(&target->retiring.objs);
+		target_chain_objs_release(target, &target->retiring.objs, "target destroyed");
 		target->retiring = {};
 	}
 
@@ -1280,7 +1302,8 @@ comp_d3d11_target_destroy(struct comp_d3d11_target **target_ptr)
 	}
 
 	// After the swapchain: a chain must not outlive the window it is bound to.
-	comp_child_window_win_destroy(&target->child_ctx);
+	comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
+	comp_child_window_win_destroy(&target->pending_child, "target destroyed");
 
 	delete target;
 	*target_ptr = nullptr;
@@ -2021,8 +2044,9 @@ comp_d3d11_target_resize(struct comp_d3d11_target *target,
 		target->back_buffer = nullptr;
 	}
 
-	// The E_ACCESSDENIED fallback's child follows first, so the chain and
-	// the window it presents into agree on the size (no-op without one).
+	// The child window follows first, so the chain and the window it presents
+	// into agree on the size (no-op without one). The lazy opaque chain's child
+	// does it on its own thread, within about a frame.
 	comp_child_window_win_resize(target->child_ctx, width, height);
 
 	// Resize swapchain. Must pass the creation flags — DXGI returns
@@ -2093,22 +2117,45 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 	if (target->composed == composed) {
 		return COMP_D3D11_TARGET_CHAIN_SWITCHED;
 	}
-	if (target->hwnd == nullptr || target->child_ctx != nullptr) {
-		// The child-window fallback presents into a window that is not the
-		// one a DComp target would bind; not a case this switch handles.
+	if (!target->created_composed) {
+		// Its opaque chain is on the app's own window (or on the
+		// E_ACCESSDENIED fallback's child, over a window whose own chain would
+		// show instead): a composed chain over that window would show the last
+		// opaque frame through its transparent pixels (#3129). The hub never
+		// asks: its policy only engages on a target created composed.
 		target->chain_switch_failed = true;
-		U_LOG_W("d3d11 target: lazy present chain - no switch on a %s; the chain stays %s for the session",
-		        target->hwnd == nullptr ? "window-less target" : "child-window (E_ACCESSDENIED) target",
-		        target->composed ? "composed" : "opaque");
+		U_LOG_W(
+		    "d3d11 target: lazy present chain - no switch on a target created opaque; the chain stays "
+		    "opaque for the session");
 		return COMP_D3D11_TARGET_CHAIN_FAILED;
 	}
 	// The previous switch's old chain is still on screen. A switch back now
-	// would need a second chain of that kind on the window, which the window
-	// refuses (a second topmost DComp target fails with
-	// DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED, a second HWND flip chain with
-	// E_ACCESSDENIED). It retires within a few presents: ask again then.
+	// would need a second chain of that kind on the window; it refuses a second
+	// topmost DComp target (DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED). The old
+	// chain retires within a few presents: ask again then.
 	if (target->retiring.active) {
 		return COMP_D3D11_TARGET_CHAIN_BUSY;
+	}
+
+	// The opaque chain needs its child window (#3129). Its thread creates it
+	// while the composed chain keeps presenting: this thread holds the
+	// compositor lock and must not wait for a window.
+	if (!composed) {
+		if (target->pending_child == nullptr) {
+			target->pending_child =
+			    comp_child_window_win_create_present_only(target->hwnd, target->width, target->height);
+		}
+		switch (comp_child_window_win_poll(target->pending_child)) {
+		case COMP_CHILD_WINDOW_WIN_READY: break;
+		case COMP_CHILD_WINDOW_WIN_PENDING: return COMP_D3D11_TARGET_CHAIN_BUSY;
+		case COMP_CHILD_WINDOW_WIN_FAILED:
+			comp_child_window_win_destroy(&target->pending_child, "it was not created in time");
+			target->chain_switch_failed = true;
+			U_LOG_W(
+			    "d3d11 target: lazy present chain - the opaque chain's child window could not be created; "
+			    "the composed chain is kept for the rest of the session");
+			return COMP_D3D11_TARGET_CHAIN_FAILED;
+		}
 	}
 
 	// A repaint pacing on the current chain outside the lock: let it finish
@@ -2125,26 +2172,30 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 	/*
 	 * Make before break. The current chain stays alive and on screen while the
 	 * new one is built next to it on the same window: an HWND flip chain and a
-	 * topmost DComp target coexist on one HWND, in either order. A new composed
+	 * topmost DComp target coexist on one window, in either order. A new composed
 	 * chain becomes the DComp root only at its first present; a new HWND chain
 	 * sits under the old composed visual, which covers it (its content is
 	 * opaque, that is why we switch) until it is retired.
+	 *
+	 * The HWND chain is never bound to the app's window but to a child of it,
+	 * which dies with the chain: otherwise its last frame would stay on the
+	 * app's window for good, visible through the composed chain (#3129). Not a
+	 * second composition swapchain instead: that one never reaches independent
+	 * flip, which is what the opaque chain is for.
 	 */
 	const bool from = target->composed;
 	target->ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	struct target_chain_objs old = target_take_chain(target);
-	HRESULT hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true, /*defer_root=*/true);
-	if (hr == E_ACCESSDENIED) {
-		// The window still holds an HWND flip chain retired by an earlier
-		// switch (deferred destruction): clear the context state and flush,
-		// as DXGI asks before re-creating a chain on the same HWND, and retry.
-		target->ctx->ClearState();
-		target->ctx->Flush();
-		hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true, /*defer_root=*/true);
+	if (!composed) {
+		target->child_ctx = target->pending_child;
+		target->pending_child = nullptr;
+		// The window may have changed size since the child was made.
+		comp_child_window_win_resize(target->child_ctx, target->width, target->height);
 	}
+	HRESULT hr = target_build_chain(target, composed, /*allow_child=*/false, /*quiet=*/true, /*defer_root=*/true);
 	if (SUCCEEDED(hr) && create_rtv(target) != XRT_SUCCESS) {
 		struct target_chain_objs failed_new = target_take_chain(target);
-		target_chain_objs_release(&failed_new);
+		target_chain_objs_release(target, &failed_new, "its back buffer could not be opened");
 		hr = E_FAIL;
 	}
 	if (FAILED(hr)) {
@@ -2199,5 +2250,10 @@ comp_d3d11_target_set_composed(struct comp_d3d11_target *target, bool composed)
 	const int lat = g_lw_gov_d3d11.effective;
 	r->presents_needed = comp_lazy_present_chain_retire_presents(waitable, lat > 0 ? (uint32_t)lat : 1u);
 	target->dcomp_root_pending = composed;
+	if (!composed) {
+		U_LOG_W(
+		    "d3d11 target: lazy present chain - the opaque chain (%ux%u) presents into child window %p of %p",
+		    target->width, target->height, comp_child_window_win_hwnd(target->child_ctx), (void *)target->hwnd);
+	}
 	return COMP_D3D11_TARGET_CHAIN_SWITCHED;
 }
