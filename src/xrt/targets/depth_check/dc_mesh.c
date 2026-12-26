@@ -128,6 +128,36 @@ shape_ellipsoid(struct dc_mesh *m, double rx, double ry, double rz)
 	}
 }
 
+/*
+ * The mesh displayxr-common and the web SDK pin their sampler on: a bumpy
+ * 16x16 grid, a thin tail to z = -3 and one zero-area triangle.
+ */
+static void
+shape_parity(struct dc_mesh *m)
+{
+	float p[17 * 17][3];
+	for (int i = 0; i <= 16; i++) {
+		for (int j = 0; j <= 16; j++) {
+			float *v = p[i * 17 + j];
+			v[0] = (float)(i / 16.0 - 0.5);
+			v[1] = (float)(j / 16.0 - 0.5);
+			v[2] = (float)(((i * 7 + j * 3) % 11) / 32.0);
+		}
+	}
+	for (int i = 0; i < 16; i++) {
+		for (int j = 0; j < 16; j++) {
+			const int a = i * 17 + j, b = a + 1, c = a + 17, e = c + 1;
+			dc_mesh_push(m, p[a], p[c], p[b]);
+			dc_mesh_push(m, p[b], p[c], p[e]);
+		}
+	}
+	const float t[6][3] = {
+	    {0, 0, 0},         {0.0078125f, 0, 0}, {0, 0, -3}, {0.25f, 0.25f, 0.25f}, {0.25f, 0.25f, 0.25f},
+	    {0.5f, 0.5f, 0.5f}};
+	dc_mesh_push(m, t[0], t[1], t[2]);
+	dc_mesh_push(m, t[3], t[4], t[5]);
+}
+
 bool
 dc_mesh_shape(const char *spec, struct dc_mesh *out, char *err, size_t err_len)
 {
@@ -137,6 +167,8 @@ dc_mesh_shape(const char *spec, struct dc_mesh *out, char *err, size_t err_len)
 		shape_ellipsoid(out, 0.5, 0.5, 0.5);
 	} else if (strcmp(spec, "cube") == 0) {
 		shape_box(out, 1, 1, 1);
+	} else if (strcmp(spec, "parity") == 0) {
+		shape_parity(out);
 	} else if (strcmp(spec, "slab") == 0) {
 		shape_box(out, 1, 1, 0.02);
 	} else if (sscanf(spec, "ellipsoid:%lf,%lf,%lf", &a, &b, &c) == 3 && a > 0 && b > 0 && c > 0) {
@@ -758,6 +790,16 @@ double
 dc_mesh_frame_scale(const struct dc_mesh_frame *f)
 {
 	return f->scale;
+}
+
+double
+dc_mesh_frame_glass_from_origin(struct dc_mesh_frame *f, double yaw_deg)
+{
+	struct dc_mesh_eval e;
+	dc_mesh_frame_eval(f, DC_MESH_RULE_THIRD_SAMPLED, yaw_deg, &e);
+	const double a = yaw_deg * DC_PI / 180.0;
+	// eval measures about the pivot; the ports measure about the model's origin.
+	return e.glass - f->pivot_z - sin(a) * f->pivot_x + cos(a) * f->pivot_z;
 }
 
 double

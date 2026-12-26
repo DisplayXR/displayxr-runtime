@@ -132,6 +132,10 @@ The `depth_check_vectors` test runs the second line. It fails when the reference
 gives the committed answers. Then regenerate the file in the same change, and tell the projects
 listed at the end of the guide.
 
+`sampled_object_rule` pins the rule as renderers compute it (first 2048 samples in draw order) on
+one small mesh the file describes. displayxr-common and the web SDK pin the same mesh and values,
+so passing it means the port draws the same points in the same order.
+
 A shape in `object_rule` is `sphere` (diameter 1), `cube` (side 1), `slab` (1 x 1 x 0.02, its
 face toward the viewer), `ellipsoid:<rx>,<ry>,<rz>` (radii) or `box:<x>,<y>,<z>` (sizes); `yaw_deg`
 turns it about the vertical axis.
