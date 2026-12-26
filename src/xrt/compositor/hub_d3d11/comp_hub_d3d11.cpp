@@ -291,6 +291,13 @@ struct comp_hub_d3d11
 	struct comp_lazy_present_chain chain;
 	bool chain_tried;
 	/*!
+	 * The other half of the chain's question: does the 2D plane composited over
+	 * the weave leave the window see-through? Probed where it is composited
+	 * (@ref split_composite), only when it changed. The DP does not follow it:
+	 * see @ref lazy_chain_frame.
+	 */
+	struct comp_lazy_plane lazy_plane;
+	/*!
 	 * #3118: the verdict and the chain kept across a re-home (the output side
 	 * is rebuilt on another adapter, the content is the same). @ref
 	 * lazy_carry: 0 = nothing kept, 1 = IDLE, 2 = ACTIVE — the new DP starts
@@ -574,8 +581,12 @@ struct comp_hub_d3d11
 		struct xrt_rect rects[XRT_MAX_LAYERS];
 		float feather[XRT_MAX_LAYERS];
 		bool warned;
+		//! Content generation: the value of @ref raster_gen at the last raster.
+		uint64_t gen;
 	};
 	struct split_mask_raster mask;
+	//! Rasters made this session. Never reset, so a generation names one raster.
+	uint64_t raster_gen;
 	/*!
 	 * #2317 P2b review: the BINARY zone wish of a FEATHERED zones frame. The
 	 * composite samples the feather ramp (@ref mask); the published wish must
@@ -2005,7 +2016,7 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
                          uint32_t content_w,
                          uint32_t content_h);
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint);
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, bool is_repaint);
 static void
 split_direct_to_xbridge(struct comp_hub_d3d11 *s, const char *reason);
 static void
@@ -3063,6 +3074,7 @@ split_rehome_reset_out_state(struct comp_hub_d3d11 *s)
 	s->lazy_frame = 0;
 	memset(&s->chain, 0, sizeof(s->chain));
 	s->chain_tried = false;
+	comp_lazy_plane_reprobe(&s->lazy_plane); // the verdict is kept, like the atlas's
 	s->tgt_drift_since_ns = 0;
 	s->tgt_drift_frames = 0;
 }
@@ -3759,6 +3771,7 @@ split_raster_into(struct comp_hub_d3d11 *s,
 	// Stage the snapshot the composite samples (RT is not an SRV).
 	s->out_ctx->CopyResource(m->staged, m->tex);
 
+	m->gen = ++s->raster_gen;
 	m->kind = kind;
 	m->rect_count = rect_count;
 	memcpy(m->rects, rects, sizeof(rects[0]) * rect_count);
@@ -4685,6 +4698,48 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 }
 
 /*!
+ * Can this frame's composite leave the window see-through over an opaque weave?
+ * Not in ALPHA_OVER, where a translucent 2D reveals the 3D and the result is
+ * as opaque as the weave, and not when the producer asked for the flatten.
+ */
+static bool
+split_composite_blends(const struct comp_xbridge_recipe *rec)
+{
+	return rec->composite && !rec->opaque_present && rec->composite_mode != COMP_D3D11_COMPOSITE_MODE_ALPHA_OVER;
+}
+
+/*!
+ * Probe the 2D plane for the lazy present chain, from the very inputs the
+ * composite is about to read, so it holds for both ingresses, for a frame woven
+ * per screen segment, and inside the same ordering against the producer. Costs
+ * a compare unless the plane or its mask changed since the last probe. Skipped
+ * while the atlas itself carries alpha: that alone keeps the chain composed.
+ */
+static void
+split_plane_probe(struct comp_hub_d3d11 *s,
+                  const struct comp_xbridge_recipe *rec,
+                  ID3D11ShaderResourceView *twod_srv,
+                  ID3D11ShaderResourceView *mask_srv,
+                  uint32_t region_w,
+                  uint32_t region_h)
+{
+	if (!s->chain.engaged || s->chain.failed || s->lazy.active || !split_composite_blends(rec)) {
+		return;
+	}
+	struct comp_lazy_plane_key key = {};
+	key.plane_seq = rec->plane_seq[COMP_XBRIDGE_PLANE_LOCAL2D];
+	key.mask_seq =
+	    rec->mask_kind == COMP_XBRIDGE_MASK_PLANE ? rec->plane_seq[COMP_XBRIDGE_PLANE_MASK] : s->mask.gen;
+	key.mask_kind = rec->mask_kind;
+	key.region_w = region_w;
+	key.region_h = region_h;
+	if (comp_lazy_plane_probe_due(&s->lazy_plane, &key) &&
+	    comp_d3d11_outcomp_plane_probe_record(s->outcomp, twod_srv, mask_srv, region_w, region_h)) {
+		comp_lazy_plane_probe_recorded(&s->lazy_plane, &key);
+	}
+}
+
+/*!
  * VK-1b-2 — the masked 2D-over-3D composite, on the OUT device, over the frame
  * the display processor has just woven into @p dst.
  *
@@ -4774,6 +4829,8 @@ split_composite(struct comp_hub_d3d11 *s, int32_t slot, bool is_repaint, ID3D11T
 		return false;
 	}
 
+	split_plane_probe(s, &rec, twod_srv, mask_srv, region_w, region_h);
+
 	const DXGI_FORMAT unorm_fmt = (dd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)   ? DXGI_FORMAT_B8G8R8A8_UNORM
 	                              : (dd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? DXGI_FORMAT_R8G8B8A8_UNORM
 	                                                                               : dd.Format;
@@ -4805,6 +4862,7 @@ split_composite(struct comp_hub_d3d11 *s, int32_t slot, bool is_repaint, ID3D11T
 	    cright - cx_u, cbottom - cy_u, rec.composite_mode,
 	    // Lazy present chain: on the opaque chain nobody blends the 2D's
 	    // alpha, so the composite flattens exactly as under DXR_PRESENT_OPAQUE.
+	    // See-through 2D is there only until its probe is read (lazy_chain_frame).
 	    rec.opaque_present || (s->chain.engaged && !s->chain.composed));
 	if (xret != XRT_SUCCESS) {
 		s->composite_bails++;
@@ -5713,7 +5771,7 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, /*content_known=*/true, is_repaint);
+	lazy_chain_frame(s, -1, /*content_known=*/true, is_repaint);
 
 	// A repaint of the frame the crop scratch already holds re-reads the crop,
 	// not the atlas: one crop per PRODUCER frame, never one per weave.
@@ -6333,13 +6391,23 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
  * straddles two screens (#3118): its content is probed whole, so the verdict,
  * and the chain that follows it, hold for every segment.
  *
+ * The atlas is not all the window presents: a 2D plane composited over it can
+ * be see-through where the atlas is opaque, so the chain asks for both
+ * (comp_lazy_present_chain_content_opaque). The plane is probed where it is
+ * composited (split_plane_probe); its verdict is read here on repaints too, so
+ * an app that submits one see-through plane and stops still gets the composed
+ * chain back. The DP keeps following the atlas alone: its transparency work
+ * puts the desktop behind see-through ATLAS pixels. The 2D plane is composited
+ * after the DP, and on the composed chain DWM blends its alpha with the desktop.
+ *
+ * @param slot          The egress slot being woven (-1 on the DIRECT ingress).
  * @param content_known The frame went through the alpha probe path (both
  *                      ingresses run it since #3114, split per segment or
  *                      not since #3118; false makes the frame count as
  *                      carrying alpha).
  */
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint)
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, bool is_repaint)
 {
 	if (!s->chain_tried) {
 		if (!s->lazy_tried) {
@@ -6384,7 +6452,14 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint)
 	if (!s->chain.engaged) {
 		return;
 	}
-	const bool content_opaque = content_known && !s->lazy.active;
+	uint64_t plane_blocks = 0;
+	while (s->outcomp != nullptr && comp_d3d11_outcomp_plane_probe_read(s->outcomp, &plane_blocks)) {
+		comp_lazy_plane_result(&s->lazy_plane, plane_blocks != 0);
+	}
+	struct comp_xbridge_recipe rec = {};
+	const bool plane_blends = split_frame_recipe(s, slot, &rec) && split_composite_blends(&rec);
+	const bool atlas_opaque = content_known && !s->lazy.active;
+	const bool content_opaque = comp_lazy_present_chain_content_opaque(atlas_opaque, plane_blends, &s->lazy_plane);
 	const enum comp_lazy_present_chain_action a = is_repaint
 	                                                  ? comp_lazy_present_chain_repaint(&s->chain, content_opaque)
 	                                                  : comp_lazy_present_chain_update(&s->chain, content_opaque);
@@ -6419,8 +6494,12 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, bool content_known, bool is_repaint)
 			    failures_before, ms);
 		} else if (to_composed) {
 			U_LOG_W(
-			    "lazy present chain (D3D11 hub): opaque -> COMPOSED chain - the content carries alpha "
+			    "lazy present chain (D3D11 hub): opaque -> COMPOSED chain - %s carries alpha "
 			    "(switch took %.1f ms%s)",
+			    !atlas_opaque ? "the content"
+			    : s->lazy_plane.verdict == COMP_LAZY_PLANE_VERDICT_NONE
+			        ? "a 2D plane not judged yet possibly"
+			        : "the 2D plane",
 			    ms, is_repaint ? ", on a repaint" : "");
 		} else {
 			U_LOG_W(
@@ -6586,7 +6665,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, /*content_known=*/true, is_repaint);
+	lazy_chain_frame(s, slot, /*content_known=*/true, is_repaint);
 
 	uint32_t target_index = 0;
 	if (comp_d3d11_target_acquire(s->target, &target_index) != XRT_SUCCESS) {

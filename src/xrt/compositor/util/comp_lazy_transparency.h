@@ -314,8 +314,8 @@ comp_lazy_present_chain_back_to_composed(struct comp_lazy_present_chain *s)
 }
 
 /*!
- * Feed one app frame: is its content opaque (the lazy verdict is IDLE and
- * nothing else on the frame carries alpha)? Returns the switch the caller must
+ * Feed one app frame: is its content opaque
+ * (@ref comp_lazy_present_chain_content_opaque)? Returns the switch the caller must
  * attempt before presenting, then report with
  * @ref comp_lazy_present_chain_done. The state changes only there, so a
  * deferred switch is asked for again on the next frame. Never call on a
@@ -400,6 +400,121 @@ comp_lazy_present_chain_done(struct comp_lazy_present_chain *s,
 		}
 		break;
 	}
+}
+
+/*
+ *
+ * Lazy present chain: is the WINDOW's content opaque? The atlas is not all a
+ * window presents: a 2D plane composited over the weave can leave the window
+ * see-through where the atlas is opaque.
+ *
+ */
+
+//! What the 2D plane's probe last said.
+enum comp_lazy_plane_verdict
+{
+	//! No plane of this session has been judged yet. Zero, so a zero-
+	//! initialised state starts here.
+	COMP_LAZY_PLANE_VERDICT_NONE = 0,
+	//! The composited plane leaves no pixel see-through.
+	COMP_LAZY_PLANE_VERDICT_OPAQUE,
+	//! It leaves at least one pixel see-through.
+	COMP_LAZY_PLANE_VERDICT_SEE_THROUGH,
+};
+
+//! Everything the plane's verdict is a function of. The seqs are content
+//! generations: equal means the same pixels.
+struct comp_lazy_plane_key
+{
+	uint64_t plane_seq;
+	uint64_t mask_seq;
+	uint32_t mask_kind;
+	uint32_t region_w;
+	uint32_t region_h;
+};
+
+/*!
+ * Composited frames between two probes of a plane that already has a verdict.
+ * A plane that changes on every frame (a video, an animated HUD) is probed at
+ * the atlas probe's idle cadence, one that was still is probed on the frame it
+ * changes.
+ */
+#define COMP_LAZY_PLANE_PROBE_INTERVAL 4u
+
+/*!
+ * When to probe the 2D plane, and what the last probe said. Zero-initialise.
+ * A plane is probed when its key changes, never while it stays the same. The
+ * verdict lags the plane by the probe's readback, like the atlas's; until the
+ * new one arrives the last one stands, also across frames without a plane, so
+ * a plane that changes or comes back without its opacity changing costs no
+ * chain switch.
+ */
+struct comp_lazy_plane
+{
+	enum comp_lazy_plane_verdict verdict;
+	bool have_key;                  //!< @ref key was probed
+	struct comp_lazy_plane_key key; //!< the last probed plane
+	uint32_t wait;                  //!< frames before the next probe may run
+};
+
+//! Once per composited plane (app frames and repaints): should it be probed?
+static inline bool
+comp_lazy_plane_probe_due(struct comp_lazy_plane *p, const struct comp_lazy_plane_key *key)
+{
+	if (p->wait > 0) {
+		p->wait--;
+	}
+	if (p->have_key && p->key.plane_seq == key->plane_seq && p->key.mask_seq == key->mask_seq &&
+	    p->key.mask_kind == key->mask_kind && p->key.region_w == key->region_w &&
+	    p->key.region_h == key->region_h) {
+		return false;
+	}
+	return p->verdict == COMP_LAZY_PLANE_VERDICT_NONE || p->wait == 0;
+}
+
+//! The probe @ref comp_lazy_plane_probe_due asked for was recorded. Not called
+//! when it could not be, so it is asked for again.
+static inline void
+comp_lazy_plane_probe_recorded(struct comp_lazy_plane *p, const struct comp_lazy_plane_key *key)
+{
+	p->have_key = true;
+	p->key = *key;
+	p->wait = COMP_LAZY_PLANE_PROBE_INTERVAL;
+}
+
+//! A probe's verdict arrived.
+static inline void
+comp_lazy_plane_result(struct comp_lazy_plane *p, bool see_through)
+{
+	p->verdict = see_through ? COMP_LAZY_PLANE_VERDICT_SEE_THROUGH : COMP_LAZY_PLANE_VERDICT_OPAQUE;
+}
+
+/*!
+ * The probe was re-created (the hub moved to another adapter) and its unread
+ * verdicts are lost. The content did not change, so the last verdict stands;
+ * the plane is probed again at once.
+ */
+static inline void
+comp_lazy_plane_reprobe(struct comp_lazy_plane *p)
+{
+	p->have_key = false;
+	p->wait = 0;
+}
+
+/*!
+ * The input of @ref comp_lazy_present_chain_update and
+ * @ref comp_lazy_present_chain_repaint: nothing the window presents carries
+ * alpha < 1.
+ *
+ * @param atlas_opaque The atlas is known to be opaque (lazy transparency IDLE).
+ * @param plane_blends This frame composites a 2D plane that can leave an
+ *                     opaque weave see-through.
+ * @param plane        The plane's verdict; none yet counts as see-through.
+ */
+static inline bool
+comp_lazy_present_chain_content_opaque(bool atlas_opaque, bool plane_blends, const struct comp_lazy_plane *plane)
+{
+	return atlas_opaque && (!plane_blends || plane->verdict == COMP_LAZY_PLANE_VERDICT_OPAQUE);
 }
 
 /*
