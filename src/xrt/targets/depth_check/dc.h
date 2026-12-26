@@ -236,6 +236,10 @@ dc_mesh_frame_destroy(struct dc_mesh_frame *f);
 //! Model units -> metres.
 double
 dc_mesh_frame_scale(const struct dc_mesh_frame *f);
+//! The sampled rule's glass at @p yaw_deg as a depth toward the viewer from the
+//! model's origin, model units: the number the ports of the rule pin.
+double
+dc_mesh_frame_glass_from_origin(struct dc_mesh_frame *f, double yaw_deg);
 //! The trimmed (5-95 %) depth range along the view axis at @p yaw_deg, model units.
 double
 dc_mesh_frame_depth_range(struct dc_mesh_frame *f, double yaw_deg);

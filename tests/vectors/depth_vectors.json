@@ -45,6 +45,17 @@
 {"shape": "box:1,1,3", "yaw_deg": 0, "expect": {"third_of_range": {"range_share_front": 0.333, "area_share_front": 0.354}, "area_percentile": {"range_share_front": 0.213, "area_share_front": 0.250}}},
 {"shape": "box:1,1,3", "yaw_deg": 45, "expect": {"third_of_range": {"range_share_front": 0.333, "area_share_front": 0.335}, "area_percentile": {"range_share_front": 0.245, "area_share_front": 0.250}}}
 ],
+"sampled_object_rule": {
+"mesh": "grid of 17 x 17 points P(i,j) = (i/16 - 0.5, j/16 - 0.5, ((7i + 3j) mod 11)/32), index i*17 + j; for each cell a = i*17 + j, b = a + 1, c = a + 17, d = c + 1: triangles (a, c, b) and (b, c, d), i outer and j inner; then the triangles (0,0,0) (0.0078125,0,0) (0,0,-3) and (0.25,0.25,0.25) (0.25,0.25,0.25) (0.5,0.5,0.5), the last with no area",
+"rule": "first 2048 area-weighted samples in draw order; depth toward the viewer from the origin after turning the mesh by yaw about the vertical axis = -sin(yaw) x + cos(yaw) z; glass = p95 - (p95 - p05) / 3",
+"tolerance": 1e-6,
+"cases": [
+{"yaw_deg": 0, "glass_depth": 0.186131174},
+{"yaw_deg": 45, "glass_depth": 0.221564293},
+{"yaw_deg": 90, "glass_depth": 0.155544043},
+{"yaw_deg": 180, "glass_depth": -0.125361731},
+{"yaw_deg": 270, "glass_depth": 0.141390264}
+]},
 "comfort_zone": [
 {"zone": "shibata", "distance_m": 0.4, "front_diopters": 0.5415, "behind_diopters": 0.7277, "front_mm": 13.64, "behind_mm": 18.34},
 {"zone": "shibata", "distance_m": 0.6, "front_diopters": 0.5696, "behind_diopters": 0.6324, "front_mm": 21.53, "behind_mm": 23.91},

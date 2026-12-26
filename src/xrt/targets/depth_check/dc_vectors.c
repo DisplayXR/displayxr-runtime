@@ -141,6 +141,32 @@ shape_eval(const char *shape, double yaw, struct dc_mesh_eval out[2])
 	return f != NULL;
 }
 
+static const double k_parity_yaws[] = {0.0, 45.0, 90.0, 180.0, 270.0};
+#define TOL_GLASS 1e-6
+
+//! The sampled rule's glass on the parity mesh, as a depth from its origin.
+static bool
+parity_glass(double yaw, double *out)
+{
+	struct dc_geom g;
+	dc_geom_default(&g);
+	g.height_m = g.width_m * 9.0 / 16.0;
+	struct dc_mesh_opts o;
+	dc_mesh_opts_default(&o);
+	struct dc_mesh m;
+	char err[128];
+	if (!dc_mesh_shape("parity", &m, err, sizeof(err))) {
+		return false;
+	}
+	struct dc_mesh_frame *f = dc_mesh_frame_create(&m, &g, &o);
+	if (f != NULL) {
+		*out = dc_mesh_frame_glass_from_origin(f, yaw);
+	}
+	dc_mesh_frame_destroy(f);
+	dc_mesh_free(&m);
+	return f != NULL;
+}
+
 bool
 dc_vectors_emit(FILE *f)
 {
@@ -207,8 +233,30 @@ dc_vectors_emit(FILE *f)
 		}
 	}
 
-	// Comfort zone and the disparity of a point (guide section 5).
-	fputs("],\n\"comfort_zone\": [\n", f);
+	// The rule as renderers compute it: the first 2048 samples in draw order.
+	// The mesh and these values are also pinned in displayxr-common and the web
+	// SDK, so a port that passes here draws the same points in the same order.
+	fputs(
+	    "],\n\"sampled_object_rule\": {\n"
+	    "\"mesh\": \"grid of 17 x 17 points P(i,j) = (i/16 - 0.5, j/16 - 0.5, ((7i + 3j) mod 11)/32), "
+	    "index i*17 + j; for each cell a = i*17 + j, b = a + 1, c = a + 17, d = c + 1: triangles "
+	    "(a, c, b) and (b, c, d), i outer and j inner; then the triangles (0,0,0) (0.0078125,0,0) "
+	    "(0,0,-3) and (0.25,0.25,0.25) (0.25,0.25,0.25) (0.5,0.5,0.5), the last with no area\",\n"
+	    "\"rule\": \"first 2048 area-weighted samples in draw order; depth toward the viewer from "
+	    "the origin after turning the mesh by yaw about the vertical axis = -sin(yaw) x + cos(yaw) z; "
+	    "glass = p95 - (p95 - p05) / 3\",\n"
+	    "\"tolerance\": 1e-6,\n\"cases\": [\n",
+	    f);
+	const size_t npy = sizeof(k_parity_yaws) / sizeof(k_parity_yaws[0]);
+	for (size_t y = 0; y < npy; y++) {
+		double glass = 0.0;
+		if (!parity_glass(k_parity_yaws[y], &glass)) {
+			return false;
+		}
+		fprintf(f, "{\"yaw_deg\": %.0f, \"glass_depth\": %.9f}%s\n", k_parity_yaws[y], glass,
+		        y + 1 < npy ? "," : "");
+	}
+	fputs("]},\n\"comfort_zone\": [\n", f);
 	const size_t nd = sizeof(k_distances) / sizeof(k_distances[0]);
 	for (size_t i = 0; i < nd; i++) {
 		struct u_stereo_comfort z;
@@ -335,6 +383,18 @@ dc_vectors_check(const char *path)
 			failed += expect_near(shape, "area_share_front", ev[r].area_share, num(jr, "area_share_front"),
 			                      tol_share);
 		}
+		checked++;
+	}
+
+	cJSON_ArrayForEach(
+	    c, cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "sampled_object_rule"), "cases"))
+	{
+		double glass = 0.0;
+		if (!parity_glass(num(c, "yaw_deg"), &glass)) {
+			failed++;
+			continue;
+		}
+		failed += expect_near("sampled_object_rule", "glass_depth", glass, num(c, "glass_depth"), TOL_GLASS);
 		checked++;
 	}
 
