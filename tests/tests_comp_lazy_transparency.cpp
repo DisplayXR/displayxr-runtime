@@ -612,3 +612,201 @@ TEST_CASE("lazy_present_chain carry_opaque: no-op off the composed chain, clampe
 	CHECK(f.opaque_run == 0);
 	CHECK(comp_lazy_present_chain_update(&f, true) == COMP_LAZY_PRESENT_CHAIN_STAY);
 }
+
+/*
+ * The window's content is the atlas AND the 2D plane composited over it. The
+ * cases below drive the two policies as the hub does: read the plane's verdict,
+ * decide the chain, then probe the plane if it changed.
+ */
+
+namespace {
+
+struct Window
+{
+	struct comp_lazy_present_chain chain = {};
+	struct comp_lazy_plane plane = {};
+	int probes = 0;
+	bool in_flight = false; //!< a probe is recorded, its verdict not read
+	bool in_flight_see_through = false;
+
+	Window()
+	{
+		comp_lazy_present_chain_engage(&chain, 10);
+	}
+
+	//! One woven frame; returns the switch it made. @p seq 0 = no 2D plane.
+	enum comp_lazy_present_chain_action
+	frame(bool atlas_opaque, uint64_t seq, bool plane_see_through, bool repaint = false)
+	{
+		if (in_flight) {
+			in_flight = false;
+			comp_lazy_plane_result(&plane, in_flight_see_through);
+		}
+		const bool opaque = comp_lazy_present_chain_content_opaque(atlas_opaque, seq != 0, &plane);
+		const enum comp_lazy_present_chain_action a = repaint ? comp_lazy_present_chain_repaint(&chain, opaque)
+		                                                      : comp_lazy_present_chain_update(&chain, opaque);
+		comp_lazy_present_chain_done(&chain, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+		const struct comp_lazy_plane_key key = {seq, 1, 1, 640, 480};
+		if (seq != 0 && comp_lazy_plane_probe_due(&plane, &key)) {
+			comp_lazy_plane_probe_recorded(&plane, &key);
+			probes++;
+			in_flight = true;
+			in_flight_see_through = plane_see_through;
+		}
+		return a;
+	}
+
+	void
+	run(int n, bool atlas_opaque, uint64_t seq, bool plane_see_through)
+	{
+		for (int i = 0; i < n; i++) {
+			frame(atlas_opaque, seq, plane_see_through);
+		}
+	}
+};
+
+} // namespace
+
+TEST_CASE("lazy_present_chain plane: opaque atlas with a see-through plane stays composed")
+{
+	Window w;
+	w.run(1000, true, 7, true);
+	CHECK(w.chain.composed);
+	CHECK(w.probes == 1); // an unchanged plane is probed once
+}
+
+TEST_CASE("lazy_present_chain plane: opaque atlas with an opaque plane goes opaque")
+{
+	Window w;
+	// One frame waits for the first verdict, then the normal dwell.
+	w.run(10, true, 7, false);
+	CHECK(w.chain.composed);
+	CHECK(w.frame(true, 7, false) == COMP_LAZY_PRESENT_CHAIN_TO_OPAQUE);
+	CHECK(w.probes == 1);
+}
+
+TEST_CASE("lazy_present_chain plane: the atlas still decides on its own")
+{
+	Window w;
+	w.run(100, false, 7, false);
+	CHECK(w.chain.composed);
+	w.run(100, false, 0, false);
+	CHECK(w.chain.composed);
+}
+
+TEST_CASE("lazy_present_chain plane: no verdict yet stays composed")
+{
+	struct comp_lazy_plane p = {};
+	CHECK_FALSE(comp_lazy_present_chain_content_opaque(true, true, &p));
+	CHECK(comp_lazy_present_chain_content_opaque(true, false, &p)); // no plane to judge
+	struct comp_lazy_present_chain c = {};
+	comp_lazy_present_chain_engage(&c, 10);
+	CHECK(feed(c, comp_lazy_present_chain_content_opaque(true, true, &p), 1000, COMP_LAZY_PRESENT_CHAIN_SWITCHED) ==
+	      0);
+	CHECK(c.composed);
+}
+
+TEST_CASE("lazy_present_chain plane: turning see-through returns to composed on the verdict's frame")
+{
+	Window w;
+	w.run(50, true, 7, false);
+	REQUIRE_FALSE(w.chain.composed);
+
+	SECTION("on an app frame")
+	{
+		w.frame(true, 8, true); // probed on the frame it changed
+		CHECK(w.probes == 2);
+		CHECK(w.frame(true, 8, true) == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	}
+	SECTION("on a repaint, when the app stopped submitting")
+	{
+		w.frame(true, 8, true);
+		CHECK(w.frame(true, 8, true, true) == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	}
+	SECTION("opaque again, or gone: the opaque chain after a full dwell")
+	{
+		w.run(20, true, 8, true);
+		REQUIRE(w.chain.composed);
+		const uint64_t next = GENERATE(uint64_t(0), uint64_t(9));
+		w.run(9, true, next, false);
+		CHECK(w.chain.composed);
+		w.run(3, true, next, false);
+		CHECK_FALSE(w.chain.composed);
+	}
+}
+
+TEST_CASE("lazy_present_chain plane: a plane first seen on the opaque chain goes composed until judged")
+{
+	Window w;
+	w.run(50, true, 0, false);
+	REQUIRE_FALSE(w.chain.composed);
+	CHECK(w.frame(true, 7, false) == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	w.run(20, true, 7, false);
+	CHECK_FALSE(w.chain.composed);
+	// It comes and goes, still opaque: no more switches.
+	for (uint64_t i = 0; i < 100; i++) {
+		CHECK(w.frame(true, i % 10 < 5 ? 0 : 100 + i, false) == COMP_LAZY_PRESENT_CHAIN_STAY);
+	}
+}
+
+TEST_CASE("lazy_plane: an opaque plane that changes every frame is probed at the interval, and its last change too")
+{
+	// It turns see-through on its last change, at any phase of the interval.
+	for (int frames = 100; frames < 100 + (int)COMP_LAZY_PLANE_PROBE_INTERVAL; frames++) {
+		Window w;
+		uint64_t seq = 1;
+		for (int i = 0; i < frames; i++) {
+			w.frame(true, seq++, false);
+		}
+		CHECK_FALSE(w.chain.composed);
+		CHECK(w.probes <= frames / (int)COMP_LAZY_PLANE_PROBE_INTERVAL + 2);
+		w.run((int)COMP_LAZY_PLANE_PROBE_INTERVAL + 1, true, seq, true);
+		CHECK(w.chain.composed);
+	}
+}
+
+TEST_CASE("lazy_plane: every input of the verdict asks for a new probe")
+{
+	const struct comp_lazy_plane_key k = {1, 2, 1, 640, 480};
+	struct comp_lazy_plane p = {};
+	CHECK(comp_lazy_plane_probe_due(&p, &k));
+	CHECK(comp_lazy_plane_probe_due(&p, &k)); // not recorded: asked for again
+	comp_lazy_plane_probe_recorded(&p, &k);
+	CHECK_FALSE(comp_lazy_plane_probe_due(&p, &k));
+
+	struct comp_lazy_plane_key n = k;
+	SECTION("plane")
+	{
+		n.plane_seq++;
+	}
+	SECTION("mask")
+	{
+		n.mask_seq++;
+	}
+	SECTION("mask kind")
+	{
+		n.mask_kind++;
+	}
+	SECTION("width")
+	{
+		n.region_w++;
+	}
+	SECTION("height")
+	{
+		n.region_h++;
+	}
+	CHECK((n.plane_seq != k.plane_seq || n.mask_seq != k.mask_seq || n.mask_kind != k.mask_kind ||
+	       n.region_w != k.region_w || n.region_h != k.region_h));
+	CHECK(comp_lazy_plane_probe_due(&p, &n));
+}
+
+TEST_CASE("lazy_plane: a re-created probe keeps the verdict and probes again at once")
+{
+	const struct comp_lazy_plane_key k = {1, 2, 1, 640, 480};
+	struct comp_lazy_plane p = {};
+	comp_lazy_plane_probe_recorded(&p, &k);
+	comp_lazy_plane_result(&p, false);
+	comp_lazy_plane_reprobe(&p);
+	CHECK(comp_lazy_present_chain_content_opaque(true, true, &p));
+	CHECK(comp_lazy_plane_probe_due(&p, &k));
+}
