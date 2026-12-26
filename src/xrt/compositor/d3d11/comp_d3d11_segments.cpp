@@ -91,6 +91,7 @@ struct comp_d3d11_segments
 	struct seg_screen_state st[COMP_SEGMENTS_MAX_SCREENS];
 
 	struct comp_segment_table table;
+	uint32_t window_w, window_h; //!< the client size @ref table was cut from
 	struct comp_segments_lifecycle lc;
 	//! #2247: a screen's lens wish goes 2D only after it has been uncovered for the hand-off dwell.
 	struct comp_segments_cover_dwell cover;
@@ -1300,6 +1301,8 @@ comp_d3d11_segments_update(struct comp_d3d11_segments *segs,
 	}
 
 	comp_segments_compute(window_desktop, canvas, segs->screens, segs->screen_count, &segs->table);
+	segs->window_w = window_desktop->w;
+	segs->window_h = window_desktop->h;
 	segs->grid_k = comp_segments_grid_segment(&segs->table, window_desktop->w, window_desktop->h); // #3118
 	// #2247: advance each screen's lens dead band (the hand-off's dwell).
 	(void)comp_segments_cover_dwell_update(&segs->cover, &segs->table, segs->screens, segs->screen_count,
@@ -1962,6 +1965,62 @@ comp_d3d11_segments_snap_dp(struct comp_d3d11_segments *segs,
 		return nullptr; // the primary: the session's own DP snaps
 	}
 	return segs->st[oi].dp; // NULL if retired meanwhile: the caller falls back
+}
+
+extern "C" void
+comp_d3d11_segments_preview_pick(const struct comp_d3d11_segments *segs, struct comp_d3d11_segments_preview *out)
+{
+	memset(out, 0, sizeof(*out)); // COMP_SEGMENTS_PREVIEW_SESSION_DP
+	if (segs == nullptr || !segs->enabled) {
+		return;
+	}
+	const struct comp_segment_table *t = &segs->table;
+	bool woven[COMP_SEGMENTS_MAX] = {};
+	for (uint32_t k = 0; k < t->count; k++) {
+		const struct comp_segment *g = &t->seg[k];
+		if (g->screen_index < segs->screen_count) {
+			const struct seg_screen_state *st = &segs->st[g->screen_index];
+			woven[k] = comp_segments_decide(st->dp != nullptr, st->tolerates_resample, g->screen_1to1) ==
+			           COMP_SEG_RENDER_WEAVE;
+		}
+	}
+	uint32_t k = UINT32_MAX;
+	out->src = comp_segments_preview_pick(t, woven, &k);
+	if (k == UINT32_MAX) {
+		return;
+	}
+	const struct comp_segment *g = &t->seg[k];
+	out->screen_id = g->screen_id;
+	out->segment = g->window_rect;
+	out->window_w = segs->window_w;
+	out->window_h = segs->window_h;
+	if (g->is_primary) {
+		// Off the split path the session DP's canvas is the whole window.
+		out->segment_canvas = segs->primary_windowless || (segs->primary_origin_fed && segs->logged_split);
+	} else if (g->screen_index < segs->screen_count) {
+		out->segment_canvas = !segs->st[g->screen_index].has_hwnd;
+	}
+}
+
+extern "C" bool
+comp_d3d11_segments_get_background_preview(struct comp_d3d11_segments *segs,
+                                           const struct comp_d3d11_segments_preview *pick,
+                                           struct comp_segments_preview_gen *gen,
+                                           struct xrt_dp_background_preview *out_preview)
+{
+	if (segs == nullptr || pick->src != COMP_SEGMENTS_PREVIEW_SEGMENT_DP) {
+		return false;
+	}
+	bool ok = false;
+	os_mutex_lock(&segs->dp_mutex);
+	const int i = screen_index_of(segs, pick->screen_id);
+	if (i >= 0 && segs->st[i].dp != nullptr) {
+		comp_segments_preview_gen_ask(gen, pick->screen_id, segs->st[i].dp);
+		// False for a plug-in without the slot.
+		ok = xrt_display_processor_d3d11_get_background_preview(segs->st[i].dp, out_preview);
+	}
+	os_mutex_unlock(&segs->dp_mutex);
+	return ok;
 }
 
 extern "C" bool

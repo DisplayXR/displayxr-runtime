@@ -2399,6 +2399,129 @@ TEST_CASE("tile rects: a segment that starts outside the canvas maps the part in
 	CHECK_FALSE(comp_segments_tile_rect(&beside, &canvas, 1920, 1000, &t));
 }
 
+TEST_CASE("background preview: the DP of the window's screen is asked (#3130)", "[comp_segments][preview]")
+{
+	comp_segments_screen scr[2] = {
+	    screen(EDP, 0, 0, 3840, 2160, 3840, 2160, true),
+	    screen(DS1, 3840, 0, 3840, 2160, 3840, 2160, false),
+	};
+	comp_segment_table t{};
+	uint32_t k = 0;
+	bool woven[COMP_SEGMENTS_MAX] = {};
+
+	SECTION("no table: the session DP")
+	{
+		CHECK(comp_segments_preview_pick(nullptr, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == UINT32_MAX);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == UINT32_MAX);
+	}
+
+	SECTION("wholly on the head panel: the session DP, whatever the segment DPs do")
+	{
+		const comp_seg_rect win{100, 100, 1920, 1080};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
+	}
+
+	SECTION("wholly on the other screen: its segment DP, or no source, never the session DP")
+	{
+		const comp_seg_rect win{4000, 100, 1920, 1080};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		CHECK(comp_segments_preview_pick(&t, nullptr, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		woven[0] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		REQUIRE(k == 0);
+		CHECK(t.seg[k].screen_id == DS1);
+	}
+
+	SECTION("straddling: the larger part decides, a tie goes to the head panel")
+	{
+		woven[1] = true;
+		comp_seg_rect win{3840 - 1000, 100, 1920, 1080}; // 1000 px head, 920 px other
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		win.x = 3840 - 960;
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		win.x = 3840 - 900;
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		REQUIRE(k == 1);
+		CHECK(t.seg[k].screen_id == DS1);
+	}
+}
+
+TEST_CASE("background preview: a segment canvas maps onto the window (#3130)", "[comp_segments][preview]")
+{
+	// The right 1440 px of a 1920 px window.
+	const comp_seg_rect seg{480, 0, 1440, 1080};
+	float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+	comp_segments_preview_to_window(&seg, 1920, 1080, uv);
+	CHECK(uv[0] == Catch::Approx(0.25f));
+	CHECK(uv[1] == Catch::Approx(0.0f));
+	CHECK(uv[2] == Catch::Approx(1.0f));
+	CHECK(uv[3] == Catch::Approx(1.0f));
+
+	// A DP that leaves the range empty means its whole canvas.
+	float zero[4] = {};
+	comp_segments_preview_to_window(&seg, 1920, 1080, zero);
+	CHECK(zero[0] == Catch::Approx(0.25f));
+	CHECK(zero[2] == Catch::Approx(1.0f));
+
+	// A margin around the segment, and a segment that is the whole window.
+	float margin[4] = {-0.1f, 0.0f, 0.5f, 0.5f};
+	comp_segments_preview_to_window(&seg, 1920, 1080, margin);
+	CHECK(margin[0] == Catch::Approx(0.175f));
+	CHECK(margin[2] == Catch::Approx(0.625f));
+	CHECK(margin[3] == Catch::Approx(0.5f));
+	const comp_seg_rect whole{0, 0, 1920, 1080};
+	float same[4] = {0.2f, 0.3f, 0.7f, 0.9f};
+	comp_segments_preview_to_window(&whole, 1920, 1080, same);
+	CHECK(same[0] == Catch::Approx(0.2f));
+	CHECK(same[3] == Catch::Approx(0.9f));
+}
+
+TEST_CASE("background preview: another DP's equal generation is a new one (#3130)", "[comp_segments][preview]")
+{
+	const int a = 0, b = 0; // two DPs, by address
+	comp_segments_preview_gen g{};
+
+	// One DP: its own numbers, unchanged.
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 7) == 7);
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 7) == 7);
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 9);
+
+	// Another screen's DP that happens to be at 9 too, asked once in vain first.
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 10);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 10);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 10) == 11);
+
+	// A new DP at the same address.
+	comp_segments_preview_gen_replaced(&g);
+	comp_segments_preview_gen_ask(&g, DS1, &b);
+	CHECK(comp_segments_preview_gen_map(&g, 10) == 12);
+
+	// Back on the first DP, which stood still meanwhile.
+	comp_segments_preview_gen_ask(&g, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&g, 9) == 13);
+
+	// A replacement before the first answer changes nothing.
+	comp_segments_preview_gen first{};
+	comp_segments_preview_gen_replaced(&first);
+	comp_segments_preview_gen_ask(&first, 0, &a);
+	CHECK(comp_segments_preview_gen_map(&first, 3) == 3);
+}
+
 TEST_CASE("rect intersect (#1575)", "[comp_segments][overhang]")
 {
 	comp_seg_rect r{};

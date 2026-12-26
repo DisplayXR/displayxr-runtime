@@ -93,6 +93,21 @@ the thumbnail.
 - `DXR_REAR_BUDGET_ROI=0` ignores the content bounds and measures the whole window.
 - The dwell, close and slide times can be tuned with `DXR_REAR_BUDGET_*_MS`.
 
+## More than one 3D screen
+
+The thumbnail comes from the display processor that weaves the screen the window is on. When you
+move a see-through app to another 3D screen, the budget first closes (no thumbnail for about half a
+second, until that screen's display processor has taken over the window) and is then judged against
+that screen's desktop. The log says `REAR_BUDGET: background preview now from screen 0x…`.
+
+A window lying across two screens is judged over its larger part only: there is one budget per
+window, and what is behind the smaller part is not looked at.
+
+This holds for Vulkan sessions that present through the D3D11 hub. A tier weaving on its own legs
+still asks only its head panel's display processor, so on a second screen it stays clipped. D3D11
+and D3D12 sessions that present through the hub do not run the budget policy at all yet, so they
+stay clipped on every screen.
+
 ## What it doesn't do yet
 
 - The threshold that separates "neutral" from "busy" is a fixed number, tuned by

@@ -142,6 +142,11 @@ struct xrt_dp_background_preview
 	 * coordinates: (0,0) = canvas top-left, (1,1) = canvas bottom-right.
 	 * Normally 0,0,1,1 (the desktop region directly under the app canvas);
 	 * a DP that includes a margin says so here.
+	 *
+	 * A DP made with the app's window measures against that window's client
+	 * area, also while it weaves only a part of it (a window spanning
+	 * screens): a preview cut at its screen's edge covers less than 0,0,1,1.
+	 * A windowless DP measures against the canvas process_atlas() gave it.
 	 */
 	float canvas_u0, canvas_v0, canvas_u1, canvas_v1;
 	//! XRT_DP_BG_PREVIEW_* bits.

@@ -378,6 +378,42 @@ comp_d3d11_segments_primary_covered(const struct comp_d3d11_segments *segs);
 bool
 comp_d3d11_segments_get_eyes(struct comp_d3d11_segments *segs, uint64_t screen_id, struct xrt_eye_positions *out);
 
+//! #3130: where the background preview behind the window comes from.
+struct comp_d3d11_segments_preview
+{
+	enum comp_segments_preview_src src;
+	//! The screen holding most of the window (0 = no segment table).
+	uint64_t screen_id;
+	/*!
+	 * The DP has no window handle and was given only @ref segment as its canvas,
+	 * so its coverage needs comp_segments_preview_to_window. False for the DP
+	 * holding the handle: it measures the window itself.
+	 */
+	bool segment_canvas;
+	struct comp_seg_rect segment;
+	uint32_t window_w, window_h;
+};
+
+/*!
+ * #3130: which DP to ask for the rear depth budget's background preview, by the
+ * last @ref comp_d3d11_segments_update (comp_segments_preview_pick). Weave
+ * thread. NULL, disabled, or an empty table: the session's own DP.
+ */
+void
+comp_d3d11_segments_preview_pick(const struct comp_d3d11_segments *segs, struct comp_d3d11_segments_preview *out);
+
+/*!
+ * #3130: the background preview of the segment DP @p pick named
+ * (COMP_SEGMENTS_PREVIEW_SEGMENT_DP), exactly as the DP reports it. @p gen is
+ * told which DP was asked. False = no source (no DP, no slot, no capture). The
+ * pixels are the DP's own: weave thread, valid until the next update or record.
+ */
+bool
+comp_d3d11_segments_get_background_preview(struct comp_d3d11_segments *segs,
+                                           const struct comp_d3d11_segments_preview *pick,
+                                           struct comp_segments_preview_gen *gen,
+                                           struct xrt_dp_background_preview *out_preview);
+
 /*!
  * Which display processor a drag snap of the window should use (#1884, the
  * XR_DXR_weave present-owner's `xrWeaveSnapWindowRectDXR`): the screen holding
