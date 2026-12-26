@@ -26,16 +26,21 @@ they look at would land on the glass and go flat.
 - **One third in front, two thirds behind.** Measure the object's depth along the view axis, between
   the 5th and 95th percentile of its surface **by area**, so a thin tail or antenna does not count.
   The glass goes one third of the way in from the near end.
-- **At every angle.** If the object or the camera turns, the split should still hold.
+- **At every angle.** If the object or the camera turns, measure again, so the split still holds.
+  A plane read once at load drifts as the object turns: a watch goes from 6 % to 72 % in front.
+- **How to measure it each frame.** Take the first 2048 points of the shared area sampler
+  (`dxr::RobustFrameSampler` in displayxr-common, and its copy in the web SDK), in the order it
+  draws them. Project them on the view axis, take the 5th and 95th percentile, and put the glass at
+  `near end - (near end - far end) / 3`. Against the full sample set this keeps 0.31 to 0.35 of the
+  depth in front at every angle.
 - **Everything behind the glass is a choice, not a default**, for example under flat 2D controls.
 - **Use a display rig** (`XrDisplayRigDXR`) at natural eye separation. Fit the object with room for
   its turning width.
 
-*Shortcut:* the 75th percentile of surface depth **by area** on the glass (a quarter of the surface
-in front) needs no view-dependent work. It leaves less in front than the rule: about 22 % of the
-depth range for a sphere, 12 % for a cube, and near 0 % for a thin slab or an object whose area is
-concentrated at the front. Only the web SDK's `addModel` still uses it, and it is being replaced by
-the rule above. See [open points](#7-open-points).
+Do not take the plane from the fit box or from an area percentile. A share of the box's depth
+about the pivot is right only for a model centred on its pivot, and leaves almost nothing in front
+of a lopsided one (a long tail). The 75th percentile of surface depth by area puts a large flat
+face on the glass (a watch: 6 % in front).
 
 ## 3. A world with a camera
 
@@ -146,18 +151,9 @@ runs them to show it still agrees.
 
 ## 7. Open points
 
-1. **Object placement.** Three versions are in use: the rule of §2 measured at every angle
-   (browser automatic 3D), the 75th area percentile read once at load (web SDK `addModel`), and one
-   third of the fit box's half depth in front of the pivot, at every angle (Model Viewer, since
-   v0.42.1). Measured with the checker on 14 models: on compact models the rule and the percentile
-   differ by 1 to 3 mm of disparity; on a model with a large flat face toward the viewer (a watch)
-   the percentile puts that face on the glass; and a plane read once at load drifts as the object
-   turns, which moves the share in front more than the choice of rule does. The box version depends
-   on the model being centred on its pivot, so a lopsided model (a long tail) can open with almost
-   nothing in front. The plan is one implementation of the §2 rule, measured at each orientation and
-   shared by all three. It needs a tester's look on a panel before the others are retired.
-2. **Default amount for relative conversion.** The runtime's view synthesis defaults to a total of 2.5 % of
-   the width, whatever the screen. It should follow the viewing distance and the user's preference.
+1. **Default amount for relative conversion.** The runtime's view synthesis defaults to a total of
+   2.5 % of the width, whatever the screen. It should follow the viewing distance and the user's
+   preference.
 
 ## Where each project implements this
 
@@ -165,9 +161,9 @@ runs them to show it still agrees.
 |---|---|---|
 | Runtime | `u_lift_autoconv`, `u_stereo_auto`, `u_stereo_comfort`, `u_conv_viewsyn` (`src/xrt/auxiliary/util/`) | §4, §5 |
 | Checker | `src/xrt/targets/depth_check/` (`dc_mesh.c` is the reference for §2), `tests/vectors/depth_vectors.json` | §2, §4, §5 |
-| [Web SDK](https://github.com/DisplayXR/displayxr-web/blob/main/docs/making-3d-look-right.md) | `js/inline3d-model-frame.js` (§2 shortcut), `js/inline3d-depth-budget.js` (§5), `./depth` `glassDistance()` (§2 rule) | §2, §3, §5 |
+| [Web SDK](https://github.com/DisplayXR/displayxr-web/blob/main/docs/making-3d-look-right.md) | `js/inline3d-model-frame.js` (`GlassFollower`, §2), `js/inline3d-depth-budget.js` (§5), `./depth` `glassDistance()` (§2) | §2, §3, §5 |
 | Browser automatic 3D | `tools/auto3d-shim/core.js` in the web SDK repository | §2 rule, §3 |
-| Model Viewer | `common/model_orbit.h` (the plane follows the turn: one third of the fit box's half depth in front of the pivot), `common/model_fit.h`, `robust_frame.h` from displayxr-common | §2, approximated from the fit box |
+| Model Viewer | `common/model_orbit.h`, with the shared rule and `robust_frame.h` from displayxr-common | §2 |
 | [Unity plug-in](https://github.com/DisplayXR/displayxr-unity/blob/main/docs~/architecture/auto-convergence.md) | `Runtime/DisplayXRAutoConvergence.cs` | §4 on scene depth, §5 |
 
 When you change a number here, change the implementations too, and name the panel test that supports it.
