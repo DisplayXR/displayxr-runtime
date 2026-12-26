@@ -1007,6 +1007,83 @@ comp_segments_lifecycle_drain(struct comp_segments_lifecycle *lc, struct comp_se
 uint32_t
 comp_segments_majority(const struct comp_segment_table *t);
 
+/*
+ * #3130: the rear depth budget's background preview (ADR-040), from the screen
+ * that weaves the window.
+ */
+
+//! Which display processor answers for the desktop behind the window.
+enum comp_segments_preview_src
+{
+	//! The session's own DP: the window is mostly on the primary screen, or
+	//! there is no segment table to say otherwise.
+	COMP_SEGMENTS_PREVIEW_SESSION_DP = 0,
+	//! The segment DP of the screen holding most of the window.
+	COMP_SEGMENTS_PREVIEW_SEGMENT_DP,
+	//! That screen's segment is not woven (no DP, or flat 2D): no source.
+	COMP_SEGMENTS_PREVIEW_NONE,
+};
+
+/*!
+ * Pick the DP to ask for the background preview: the one that weaves the
+ * window's majority segment (@ref comp_segments_majority, the screen the window
+ * handle and the hub's adapter follow too).
+ *
+ * One window has one rear budget, so a window straddling two screens is judged
+ * over its larger part only; what lies behind the smaller part is not looked at.
+ *
+ * @param      t      The window's segment table (NULL / empty = the session DP).
+ * @param      woven  Per segment of @p t: is a segment DP weaving it? Not read
+ *                    for the primary's segment.
+ * @param[out] out_k  The picked segment's index, UINT32_MAX for an empty table.
+ */
+enum comp_segments_preview_src
+comp_segments_preview_pick(const struct comp_segment_table *t, const bool *woven, uint32_t *out_k);
+
+/*!
+ * Rebase a preview's coverage onto the whole window. A DP states it relative to
+ * its canvas (xrt_dp_background_preview::canvas_u0..canvas_v1). The DP holding
+ * the window handle measures the window itself, so its answer already is
+ * window-normalised and must NOT come through here; a windowless DP on a split
+ * weave knows only the segment it was given as its canvas, @p seg.
+ *
+ * @param         seg          The segment in window px.
+ * @param         window_w/h   The window's client size.
+ * @param[in,out] uv           {u0, v0, u1, v1}; an empty range means the whole
+ *                             canvas (a DP that predates the fields).
+ */
+void
+comp_segments_preview_to_window(const struct comp_seg_rect *seg, uint32_t window_w, uint32_t window_h, float uv[4]);
+
+/*!
+ * One generation counter over previews from several DPs. Every DP counts its
+ * own, so after a change of DP an equal number would read as "the capture did
+ * not change" and keep the previous screen's verdict. As long as one DP answers
+ * the numbers pass through unchanged. Zero-init is valid.
+ */
+struct comp_segments_preview_gen
+{
+	bool asked;         //!< @ref screen_id and @ref dp are set
+	uint64_t screen_id; //!< the screen last asked (0 = the session DP's)
+	const void *dp;     //!< the DP last asked, compared and never dereferenced
+	bool rebase;        //!< another DP answers from here on
+	bool have_out;
+	uint32_t offset;
+	uint32_t last_out;
+};
+
+//! About to ask @p dp of screen @p screen_id (also when it then has no preview).
+void
+comp_segments_preview_gen_ask(struct comp_segments_preview_gen *g, uint64_t screen_id, const void *dp);
+
+//! DPs were replaced: an equal pointer is not the same DP any more.
+void
+comp_segments_preview_gen_replaced(struct comp_segments_preview_gen *g);
+
+//! The generation to report for the asked DP's own @p generation.
+uint32_t
+comp_segments_preview_gen_map(struct comp_segments_preview_gen *g, uint32_t generation);
+
 /*!
  * #3118: the runtime's timing for one weave, as the compositor measured and
  * predicted it on the ONE chain the whole window presents through (DXGI frame
