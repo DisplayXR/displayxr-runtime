@@ -115,6 +115,7 @@ struct svc_weave_pf_route
 // compositor (PR 1/6 made it a standalone static lib for exactly this).
 #include "comp_xbridge.h"
 #include "comp_split_gate.h"
+#include "comp_service_placement.h"
 #include "d3d11_lift.h" // XR_DXR_lift (ADR-042)
 #include "comp_d3d11_service_conv.h" // ADR-053 P1a (#2003): the conversion core's D3D11 side
 
@@ -1293,6 +1294,23 @@ struct d3d11_service_compositor
 	//! #2245 gate: the monitor last held at the primary's rate because another
 	//! adapter scans it out (0 = none) — change-only logging, the IPC thread.
 	uint64_t screen_gated_monitor;
+
+	/*!
+	 * #3118 (ADR-047 Amendment 9, phase B): which device this client's
+	 * APP_HWND presenter lives on, the split's output device or the render
+	 * device when the render adapter scans out its window's screen. All-zero
+	 * (every other presenter, a one-adapter machine) = the split decides.
+	 * `placement.on_render` and the chain change together, on the client's IPC
+	 * thread under render_mutex; the render thread reads it under that lock.
+	 * Ask @ref svc_client_split, not the field.
+	 */
+	struct comp_service_placement placement;
+	//! When the window's screen was last looked at (monotonic ns; IPC thread).
+	int64_t placement_obs_ns;
+	//! No chain could be made on either device: try again at this time with
+	//! @ref app_chain_retry_desc (0 = nothing owed; IPC thread).
+	int64_t app_chain_retry_ns;
+	DXGI_SWAP_CHAIN_DESC1 app_chain_retry_desc;
 
 	//! #1018: the client process's OS-DERIVED pid (#954 identity — never the
 	//! client's own claim). Set by the IPC server right after session create.
@@ -2629,6 +2647,8 @@ struct d3d11_service_system
 
 	//! #918: the scanout adapter's LUID, for the diagnostics line.
 	LUID out_luid{};
+	//! #3118: the render adapter's, latched with it (@ref comp_service_placement).
+	LUID render_luid{};
 	//! #918: the panel extent Stage A resolved (bridge plane sizing / logging).
 	uint32_t split_panel_w{0};
 	uint32_t split_panel_h{0};
@@ -2973,6 +2993,13 @@ svc_assert_same_device(ID3D11View *resource, ID3D11Device *expected_dev)
  */
 #define DXR_SPLIT_DEV_REBIND_DWELL_NS (1000LL * 1000000LL)
 
+//! A LUID as the follow state machines take it: HighPart<<32 | LowPart.
+static inline uint64_t
+svc_pack_luid(LUID l)
+{
+	return ((uint64_t)(uint32_t)l.HighPart << 32) | (uint64_t)l.LowPart;
+}
+
 //! Fill the gate's `<windows.h>`-free LUID mirror.
 static inline struct comp_split_luid
 svc_split_luid(LUID l)
@@ -3180,6 +3207,7 @@ service_split_stage_a(struct d3d11_service_system *sys,
 			sys->split_active = true;
 			sys->out_luid.LowPart = gate.out_adapter_luid.low;
 			sys->out_luid.HighPart = gate.out_adapter_luid.high;
+			sys->render_luid = app_luid;
 			sys->split_panel_w = panel_w;
 			sys->split_panel_h = panel_h;
 			U_LOG_W(
@@ -4247,6 +4275,63 @@ svc_panel_dp_context(struct d3d11_service_system *sys, enum d3d11_presenter_kind
 }
 
 /*!
+ * #3118 (ADR-047 Amendment 9, phase B): is THIS client's presenter on the
+ * output device? The process-wide split, except for an app window whose screen
+ * the RENDER adapter scans out: its chain, its weaver and its segment DPs are on
+ * the render device and its atlas crosses no adapter. Everything that touches
+ * the direct pipeline's presenter asks this family, never `svc_out_*`, which
+ * stays the answer for the service window and the compose path. The caller
+ * holds render_mutex, or is the client's own IPC thread.
+ * @{
+ */
+static inline bool
+svc_client_split(struct d3d11_service_system *sys,
+                 const struct d3d11_service_compositor *c,
+                 enum d3d11_presenter_kind kind)
+{
+	return sys->split_active && svc_kind_eligible_for_split(kind) &&
+	       !(kind == PRESENTER_APP_HWND && c != nullptr && c->placement.on_render);
+}
+
+static inline ID3D11Device *
+svc_client_present_device(struct d3d11_service_system *sys,
+                          const struct d3d11_service_compositor *c,
+                          enum d3d11_presenter_kind kind)
+{
+	return svc_client_split(sys, c, kind) ? sys->out_dev : sys->device.get();
+}
+
+static inline ID3D11DeviceContext *
+svc_client_present_context(struct d3d11_service_system *sys,
+                           const struct d3d11_service_compositor *c,
+                           enum d3d11_presenter_kind kind)
+{
+	return svc_client_split(sys, c, kind) ? sys->out_ctx : sys->context.get();
+}
+
+static inline IDXGIFactory4 *
+svc_client_present_factory(struct d3d11_service_system *sys,
+                           const struct d3d11_service_compositor *c,
+                           enum d3d11_presenter_kind kind)
+{
+	return svc_client_split(sys, c, kind) ? sys->out_factory : sys->dxgi_factory.get();
+}
+/*! @} */
+
+//! @ref COMP_SERVICE_FOLLOW_ENV, latched for the process lifetime.
+static bool
+svc_follow_window_screen_enabled(void)
+{
+	static const bool on = comp_hub_follow_parse_enabled(getenv(COMP_SERVICE_FOLLOW_ENV));
+	return on;
+}
+
+//! The adapter scanning out the screen that holds most of @p hwnd (packed LUID,
+//! 0 = unknown). Defined with the screen rates, whose per-monitor cache it reads.
+static uint64_t
+svc_window_home_luid(struct d3d11_service_system *sys, HWND hwnd);
+
+/*!
  * Acked-flip + curtain state machine for workspace display-mode transitions
  * (issue #234). Replaces the historical "flip DP + sync_tile_layout
  * immediately, hope apps catch up" pattern that exposed a raw-atlas glitch
@@ -4688,6 +4773,9 @@ struct d3d11_multi_compositor
 	 * which is what keeps the comparison inert while the split is off.
 	 */
 	ID3D11Device *panel_dp_device;
+	//! #3118: the compose path found the panel DP on another device than the
+	//! service window's and keeps asking for it back until this time (0 = no).
+	int64_t compose_dp_rebind_until_ns;
 
 	//! #918: monotonic ns of the last DEVICE-CROSSING rebind, for the dwell
 	//! hysteresis (DXR_SPLIT_DEV_REBIND_DWELL_NS). Same-device rebinds do not
@@ -8571,8 +8659,47 @@ init_client_render_resources(struct d3d11_service_system *sys,
 			// STRETCH.
 			sc_desc.Scaling = DXGI_SCALING_NONE;
 
-			hr = svc_out_factory(sys)->CreateSwapChainForHwnd(svc_out_device(sys), res->hwnd, &sc_desc,
-			                                                  nullptr, nullptr, res->swap_chain.put());
+			/*
+			 * #3118 (ADR-047 Amendment 9, phase B): a window that starts on a
+			 * screen the RENDER adapter scans out gets its chain there. Under a
+			 * workspace controller the service window presents, so the home
+			 * screen is "unknown" and the presenter starts on the split.
+			 */
+			if (c != nullptr) {
+				struct comp_service_placement_inputs pin = {};
+				pin.split_available = sys->split_active;
+				pin.app_window = true;
+				pin.enabled = svc_follow_window_screen_enabled();
+				pin.render_luid = svc_pack_luid(sys->render_luid);
+				pin.output_luid = svc_pack_luid(sys->out_luid);
+				if (pin.split_available && pin.enabled && !sys->workspace_mode) {
+					pin.home_luid = svc_window_home_luid(sys, res->hwnd);
+				}
+				(void)comp_service_placement_init(&c->placement, &pin);
+			}
+
+			if (c != nullptr && c->placement.on_render) {
+				hr = sys->dxgi_factory->CreateSwapChainForHwnd(sys->device.get(), res->hwnd, &sc_desc,
+				                                               nullptr, nullptr, res->swap_chain.put());
+				if (FAILED(hr)) {
+					U_LOG_W(
+					    "[pipeline] swap chain for app HWND %p on the render device refused "
+					    "(0x%08lx) — staying on the output device",
+					    (void *)res->hwnd, (unsigned long)hr);
+					res->swap_chain.reset();
+					comp_service_placement_done(&c->placement, COMP_SERVICE_PLACEMENT_TO_RENDER,
+					                            false);
+				}
+			}
+			// The presenter's own device: the split's output device, or the
+			// render device for a window on a render-adapter screen.
+			ID3D11Device *chain_dev = svc_client_present_device(sys, c, kind);
+			IDXGIFactory4 *chain_factory = svc_client_present_factory(sys, c, kind);
+
+			if (!res->swap_chain) {
+				hr = chain_factory->CreateSwapChainForHwnd(chain_dev, res->hwnd, &sc_desc, nullptr,
+				                                           nullptr, res->swap_chain.put());
+			}
 			if (FAILED(hr)) {
 				// Some cross-process / legacy HWNDs refuse the waitable flag.
 				// Retry unpaced; the render thread then falls back to
@@ -8583,8 +8710,8 @@ init_client_render_resources(struct d3d11_service_system *sys,
 				    res->hwnd, hr);
 				res->swap_chain.reset();
 				sc_desc.Flags = 0;
-				hr = svc_out_factory(sys)->CreateSwapChainForHwnd(
-				    svc_out_device(sys), res->hwnd, &sc_desc, nullptr, nullptr, res->swap_chain.put());
+				hr = chain_factory->CreateSwapChainForHwnd(chain_dev, res->hwnd, &sc_desc, nullptr,
+				                                           nullptr, res->swap_chain.put());
 			}
 			if (FAILED(hr)) {
 				// Cross-process CreateSwapChainForHwnd is not categorically
@@ -8600,6 +8727,9 @@ init_client_render_resources(struct d3d11_service_system *sys,
 				                         "init_client_render_resources/app_hwnd_swapchain"); // #1002
 				res->swap_chain.reset();
 				kind = PRESENTER_SERVICE_WINDOW;
+				if (c != nullptr) {
+					c->placement = {}; // no chain of its own any more
+				}
 				// #1014: if that was OUR window, it has no purpose now — the
 				// shared service window presents this client instead. Leaving
 				// it up would put a dead fullscreen window on the panel.
@@ -8614,26 +8744,29 @@ init_client_render_resources(struct d3d11_service_system *sys,
 					wil::com_ptr<IDXGISwapChain2> sc2;
 					if (SUCCEEDED(res->swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
 						// Per CHAIN, never the device (DXR_APP_HWND_LATENCY).
-						sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(sys->split_active));
+						sc2->SetMaximumFrameLatency(
+						    dxr_app_hwnd_latency(svc_client_split(sys, c, kind)));
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
 						// A queue of N holds a frame N-1 periods past the first
 						// vblank it could reach: start the forward horizon there.
-						res->weave_lat.po_seed((int)dxr_app_hwnd_latency(sys->split_active) - 1);
+						res->weave_lat.po_seed(
+						    (int)dxr_app_hwnd_latency(svc_client_split(sys, c, kind)) - 1);
 					}
 				}
-				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), svc_out_device(sys),
-				                          res->back_buffer_rtv, "app_hwnd_chain_create"); // #1002
-				svc_assert_same_device(res->back_buffer_rtv.get(), svc_out_device(sys));
+				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), chain_dev, res->back_buffer_rtv,
+				                          "app_hwnd_chain_create"); // #1002
+				svc_assert_same_device(res->back_buffer_rtv.get(), chain_dev);
 				// #918: record WHICH device, so the wrong-device tripwires can
 				// tell (a chain's device cannot be changed — not even by
 				// ResizeBuffers, so the answer is always "recreate").
-				res->chain_device = svc_out_device(sys);
+				res->chain_device = chain_dev;
 				svc_note_out_device_chain(sys, res, true); // #918 PR 6
 				if (res->frame_latency_waitable != nullptr) {
 					U_LOG_W(
 					    "[pipeline] presenter=APP_HWND hwnd=%p %ux%u (waitable, max "
 					    "latency %u)",
-					    res->hwnd, canvas_w, canvas_h, dxr_app_hwnd_latency(sys->split_active));
+					    res->hwnd, canvas_w, canvas_h,
+					    dxr_app_hwnd_latency(svc_client_split(sys, c, kind)));
 				} else {
 					U_LOG_W(
 					    "[pipeline] presenter=APP_HWND hwnd=%p %ux%u (UNPACED — "
@@ -8670,6 +8803,14 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		if (sys->split_available && !svc_kind_eligible_for_split(kind)) {
 			U_LOG_W("[pipeline] this presenter weaves on the RENDER adapter (split=0 reason=%s,%s)",
 			        COMP_SPLIT_REASON_PRESENTER_INELIGIBLE, COMP_SPLIT_REASON_WEAVE_ON_INGEST);
+		}
+		// #3118: the third reason, a property of WHERE the window is, not of the
+		// presenter's kind; a later move prints `presenter placement: CHANGED`.
+		if (kind == PRESENTER_APP_HWND && c != nullptr && c->placement.on_render) {
+			U_LOG_W(
+			    "[pipeline] this presenter weaves on the RENDER adapter (split=0 reason=%s) — its window's "
+			    "screen is scanned out by the render adapter",
+			    COMP_SERVICE_REASON_WINDOW_SCREEN_ADAPTER);
 		}
 
 		if (c != nullptr) {
@@ -9844,9 +9985,11 @@ compositor_end_session(struct xrt_compositor *xc)
  * The adapter gate (comp_segments_gated_refresh_hz): a screen's own rate is
  * used only when the adapter that scans it out (QueryDisplayConfig's path
  * adapterId) is the adapter the presenting chain and the segment DPs live on
- * (`svc_out_device`). Until phase B gives each screen its own output adapter,
- * a screen on the other adapter is reached through a cross-adapter copy and a
- * DWM composition, and pacing it faster than the primary is wasted work.
+ * (the client's own `chain_device`: an app window on a render-adapter screen
+ * presents from the render device, comp_service_placement, and then runs at that
+ * screen's rate). A screen on another adapter than the chain's is reached
+ * through a cross-adapter copy and a DWM composition, and pacing it faster than
+ * the primary is wasted work.
  *
  */
 
@@ -9862,9 +10005,10 @@ struct svc_screen_rates
 	//! Each monitor's GDI device name (MONITORINFOEXW::szDevice), to join
 	//! QueryDisplayConfig's paths.
 	wchar_t device[COMP_SEGMENTS_MAX_SCREENS][CCHDEVICENAME] = {};
-	//! The output device whose adapter LUID is cached below (process-latched).
-	ID3D11Device *luid_device = nullptr;
-	uint64_t device_luid = 0;
+	//! The devices whose adapter LUIDs are cached below: a presenter's chain
+	//! is on the output device or on the render device (both process-latched).
+	ID3D11Device *luid_device[2] = {nullptr, nullptr};
+	uint64_t device_luid[2] = {0, 0};
 };
 
 static svc_screen_rates g_svc_screen_rates;
@@ -9952,7 +10096,7 @@ svc_screen_rates_ensure_locked(void)
 }
 
 //! The adapter @p dev lives on (packed LUID, 0 = unknown). Caller holds the
-//! rates mutex; cached per device (the output device is process-latched).
+//! rates mutex; cached per device (there are two, process-latched).
 static uint64_t
 svc_screen_rates_device_luid_locked(ID3D11Device *dev)
 {
@@ -9960,8 +10104,10 @@ svc_screen_rates_device_luid_locked(ID3D11Device *dev)
 	if (dev == nullptr) {
 		return 0;
 	}
-	if (r.luid_device == dev) {
-		return r.device_luid;
+	for (uint32_t i = 0; i < 2; i++) {
+		if (r.luid_device[i] == dev) {
+			return r.device_luid[i];
+		}
 	}
 	uint64_t packed = 0;
 	wil::com_ptr<IDXGIDevice> dxgi_dev;
@@ -9971,8 +10117,9 @@ svc_screen_rates_device_luid_locked(ID3D11Device *dev)
 	    SUCCEEDED(dxgi_dev->GetAdapter(adapter.put())) && SUCCEEDED(adapter->GetDesc(&desc))) {
 		packed = ((uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32) | (uint64_t)desc.AdapterLuid.LowPart;
 	}
-	r.luid_device = dev;
-	r.device_luid = packed;
+	const uint32_t slot = r.luid_device[0] == nullptr ? 0 : 1;
+	r.luid_device[slot] = dev;
+	r.device_luid[slot] = packed;
 	return packed;
 }
 
@@ -10002,14 +10149,42 @@ svc_screen_rates_copy(ID3D11Device *dev, float primary_hz, struct comp_segments_
 	return n;
 }
 
+static uint64_t
+svc_window_home_luid(struct d3d11_service_system *sys, HWND hwnd)
+{
+	if (hwnd == nullptr || !IsWindow(hwnd) || IsIconic(hwnd)) {
+		return 0; // a minimized window (a parked presenter) is on no screen: nothing moves
+	}
+	// The hub's rule and helper: most of the window, an exact tie to the head panel.
+	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(sys->create_panel_left, sys->create_panel_top,
+	                                                      sys->split_panel_w, sys->split_panel_h);
+	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(hwnd, head);
+	if (home == nullptr) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> lk(g_svc_screen_rates.mutex);
+	svc_screen_rates_ensure_locked();
+	for (uint32_t i = 0; i < g_svc_screen_rates.count; i++) {
+		if (g_svc_screen_rates.screens[i].id == (uint64_t)(uintptr_t)home) {
+			return g_svc_screen_rates.luid[i];
+		}
+	}
+	return 0;
+}
+
 // Defined with the segment path.
 static bool
 svc_seg_window_rect(HWND hwnd, struct comp_seg_rect *out);
 
 //! The rate a window is paced at: its majority screen's; `sys->refresh_rate`
 //! when that is the primary, unknown, or the window cannot be read.
+//! @p chain_dev is the device the window's chain is on.
 static float
-svc_window_refresh_hz(struct d3d11_service_system *sys, HWND hwnd, uint64_t *out_monitor, bool *out_other_adapter)
+svc_window_refresh_hz(struct d3d11_service_system *sys,
+                      HWND hwnd,
+                      ID3D11Device *chain_dev,
+                      uint64_t *out_monitor,
+                      bool *out_other_adapter)
 {
 	*out_monitor = 0;
 	*out_other_adapter = false;
@@ -10025,10 +10200,9 @@ svc_window_refresh_hz(struct d3d11_service_system *sys, HWND hwnd, uint64_t *out
 	if (idx != UINT32_MAX) {
 		*out_monitor = g_svc_screen_rates.screens[idx].id;
 		if (!g_svc_screen_rates.screens[idx].is_primary) {
-			// The gate: the chain lives on the output device (APP_HWND chains
-			// are made on svc_out_device).
+			// The gate: against the adapter this window's OWN chain is on.
 			hz = comp_segments_gated_refresh_hz(hz, g_svc_screen_rates.luid[idx],
-			                                    svc_screen_rates_device_luid_locked(svc_out_device(sys)),
+			                                    svc_screen_rates_device_luid_locked(chain_dev),
 			                                    sys->refresh_rate, out_other_adapter);
 		}
 	}
@@ -10057,7 +10231,10 @@ svc_client_update_screen_hz(struct d3d11_service_system *sys, struct d3d11_servi
 	uint64_t mon = 0;
 	bool other_adapter = false;
 	if (!sys->workspace_mode && c->presenter == PRESENTER_APP_HWND) {
-		hz = svc_window_refresh_hz(sys, c->render.hwnd, &mon, &other_adapter);
+		ID3D11Device *chain_dev = c->render.chain_device != nullptr
+		                              ? c->render.chain_device
+		                              : svc_client_present_device(sys, c, c->presenter);
+		hz = svc_window_refresh_hz(sys, c->render.hwnd, chain_dev, &mon, &other_adapter);
 	}
 	const uint64_t gated = other_adapter ? mon : 0;
 	if (gated != c->screen_gated_monitor) {
@@ -14000,8 +14177,10 @@ dxr_split_cover_diag_mode(void)
 //! Sample five points of @p rtv's resource into @p out_rgba[5]. Returns false if
 //! anything about the copy/map failed (the caller then simply records nothing).
 //! Pass @p srv instead of @p rtv to sample the DP's INPUT (the egress slot).
+//! @p on_out: the resource is the output device's (false: the render device's).
 static bool
 dxr_split_cover_sample(struct d3d11_service_system *sys,
+                       bool on_out,
                        ID3D11RenderTargetView *rtv,
                        ID3D11ShaderResourceView *srv,
                        uint32_t w,
@@ -14011,8 +14190,8 @@ dxr_split_cover_sample(struct d3d11_service_system *sys,
 	if (sys == nullptr || (rtv == nullptr && srv == nullptr) || w < 8 || h < 8) {
 		return false;
 	}
-	ID3D11Device *dev = svc_out_device(sys);
-	ID3D11DeviceContext *ctx = svc_out_context(sys);
+	ID3D11Device *dev = on_out ? svc_out_device(sys) : sys->device.get();
+	ID3D11DeviceContext *ctx = on_out ? svc_out_context(sys) : sys->context.get();
 	if (dev == nullptr || ctx == nullptr) {
 		return false;
 	}
@@ -14248,7 +14427,7 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 	 * per the DXGI/WM deadlock rule) and the frame after that lands normally.
 	 */
 	if (c->sys != nullptr && c->render.chain_device != nullptr &&
-	    c->render.chain_device != svc_out_device(c->sys)) {
+	    c->render.chain_device != svc_client_present_device(c->sys, c, PRESENTER_APP_HWND)) {
 		return false;
 	}
 
@@ -14598,8 +14777,11 @@ pipeline_flat_present(struct d3d11_service_system *sys, struct d3d11_service_com
 	 * (`pipeline_park_app_hwnd`), so the case is rare by construction. Counted
 	 * so "rare" stays a measurement rather than an assumption; one WARN names
 	 * the trade-off once per process.
+	 *
+	 * #3118: a presenter on the render device has its atlas and its back buffer
+	 * on one device, so it keeps the repaint, as with the split off.
 	 */
-	if (sys->split_active) {
+	if (svc_client_split(sys, c, PRESENTER_APP_HWND)) {
 		sys->render_diag_flat_skip_split.fetch_add(1, std::memory_order_relaxed);
 		static std::atomic<bool> s_logged{false};
 		bool expected = false;
@@ -14636,7 +14818,8 @@ pipeline_flat_present(struct d3d11_service_system *sys, struct d3d11_service_com
 	if (!bb) {
 		return;
 	}
-	if (!svc_flat_blit_view0(sys, c, svc_out_context(sys), bb.get(), 0, bb_w, bb_h, /*clear_rtv*/ nullptr)) {
+	if (!svc_flat_blit_view0(sys, c, svc_client_present_context(sys, c, PRESENTER_APP_HWND), bb.get(), 0, bb_w,
+	                         bb_h, /*clear_rtv*/ nullptr)) {
 		sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -16323,8 +16506,9 @@ pipeline_segments_keepalive(struct d3d11_service_compositor *fc)
  * the primary screen's segment, a windowless per-screen DP from the registry
  * (`create_dp_d3d11_for_screen`, phase from `set_present_origin`) on every
  * other, flat 2D where no DP can weave. The in-process D3D11 compositor's own
- * manager (comp_d3d11_segments), made on the OUTPUT device so it is right
- * under the #918 split too; the atlas it crops is the one the single-DP path
+ * manager (comp_d3d11_segments), made on the device this client PRESENTS from
+ * (svc_client_present_device) so it is right under the #918 split, and for a
+ * window on a render-adapter screen (#3118); the atlas it crops is the one the single-DP path
  * would have woven (the client's crop, or the egress slot under the split).
  *
  * Scope: an APP_HWND presenter (a window the app owns, which is what can sit
@@ -16362,8 +16546,8 @@ pipeline_segments_weave(struct d3d11_service_system *sys,
                         const struct comp_segments_content *content,
                         const struct comp_segments_weave_timing *weave_timing)
 {
-	ID3D11Device *dev = svc_out_device(sys);
-	ID3D11DeviceContext *ctx = svc_out_context(sys);
+	ID3D11Device *dev = svc_client_present_device(sys, fc, kind);
+	ID3D11DeviceContext *ctx = svc_client_present_context(sys, fc, kind);
 	bool rebuild = false;
 	{
 		std::lock_guard<std::mutex> lk(fc->seg_mutex);
@@ -16374,8 +16558,8 @@ pipeline_segments_weave(struct d3d11_service_system *sys,
 	}
 
 	if (rebuild) {
-		// A new screen list, or the output device moved (#918 split engaged
-		// or released): the segment DPs and crops belong to the old device.
+		// A new screen list, or this presenter moved to the other device
+		// (#3118): the segment DPs and crops belong to the old device.
 		svc_seg_release(fc);
 		struct comp_d3d11_segments *ns = comp_d3d11_segments_create(dev);
 		bool enabled = false;
@@ -16401,7 +16585,8 @@ pipeline_segments_weave(struct d3d11_service_system *sys,
 			    "segments: IPC client %p (pid %ld) — a window spanning monitors is woven per screen by the "
 			    "service's direct pipeline; segment DPs on the %s device %p (multi-screen M6, service "
 			    "path)",
-			    (void *)fc, fc->client_pid, sys->split_active ? "OUTPUT" : "app", (void *)dev);
+			    (void *)fc, fc->client_pid, svc_client_split(sys, fc, kind) ? "OUTPUT" : "app",
+			    (void *)dev);
 		}
 	}
 
@@ -17127,9 +17312,16 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	const char *weave_lat_site = "none";
 	weave_latency_log *weave_lat = svc_presenter_weave_lat(mc, fc, kind, focused, &weave_lat_site);
 
+	// #3118: the device THIS presenter's chain is on. The split's output device,
+	// or the render device for a window on a render-adapter screen; everything
+	// below that touches the back buffer, the DP or the DP's input uses it.
+	const bool fc_split = svc_client_split(sys, fc, kind);
+	ID3D11Device *const pres_dev = svc_client_present_device(sys, fc, kind);
+	ID3D11DeviceContext *const pres_ctx = svc_client_present_context(sys, fc, kind);
+
 	/* (c) One DP per panel, bound to the active presenter's window. */
 	pipeline_bind_panel_dp(sys, mc, present_hwnd, kind == PRESENTER_CLIENT_TEXTURE, /*force_recreate*/ false,
-	                       svc_panel_dp_device(sys, kind));
+	                       pres_dev);
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
 
 	/* (e) Direct path: crop the focused client's atlas (ADR-030) and weave it
@@ -17194,7 +17386,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	// all four recipe terms describe the same image (see the helper).
 	uint32_t weave_cols = cols;
 	uint32_t weave_rows = rows;
-	if (sys->split_active) {
+	if (fc_split) {
 		/*
 		 * #918 PR 6 — this frame's ingress source, and the ONE rule that decides
 		 * it: the producer may read a texture in place only if the render thread
@@ -17227,17 +17419,22 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			pipeline_return_app_grant(mc, fc, kind);
 			return;
 		}
+	} else if (sys->split_active) {
+		// #3118: nothing crosses for this presenter. The slots the bridge
+		// still holds are from before; the next frame that does cross opens a
+		// new layout generation, so none of them can be woven then.
+		sys->split_layout_sig = 0;
 	}
 
 	/*
 	 * #918 — the load-bearing form of PR 2's tripwire. A DP on the wrong device
-	 * would drive `svc_out_context` resources that do not belong to it: in D3D11
+	 * would drive the presenter's resources, which do not belong to it: in D3D11
 	 * that is not an error, it is silence. The dwell hysteresis in
 	 * `pipeline_bind_panel_dp` can legitimately leave the DP one rebind behind
 	 * for up to a second, so this is a real state, not a should-never-happen —
 	 * degrade to the raw copy below rather than hand the vendor a foreign SRV.
 	 */
-	if (dp != nullptr && mc->panel_dp_device != svc_out_device(sys)) {
+	if (dp != nullptr && mc->panel_dp_device != pres_dev) {
 		static std::atomic<int64_t> s_last_devlog_ns{0};
 		int64_t now_ns = (int64_t)os_monotonic_get_ns();
 		int64_t prev_ns = s_last_devlog_ns.load(std::memory_order_relaxed);
@@ -17245,7 +17442,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			U_LOG_W(
 			    "[pipeline] panel DP is on device %p but the presenter's surface is on %p — not weaving "
 			    "(device rebind pending; #918, throttled)",
-			    (void *)mc->panel_dp_device, (void *)svc_out_device(sys));
+			    (void *)mc->panel_dp_device, (void *)pres_dev);
 		}
 		dp = nullptr;
 	}
@@ -17257,17 +17454,18 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	uint32_t cover_pre[5] = {};
 	bool cover_pre_ok = false;
 	if (cover_mode > 0) {
-		cover_pre_ok = dxr_split_cover_sample(sys, present_rtv, nullptr, target_w, target_h, cover_pre);
+		cover_pre_ok =
+		    dxr_split_cover_sample(sys, fc_split, present_rtv, nullptr, target_w, target_h, cover_pre);
 		if (cover_mode >= 2) {
 			const float sentinel[4] = {1.0f, 0.0f, 1.0f, 1.0f};
-			svc_out_context(sys)->ClearRenderTargetView(present_rtv, sentinel);
+			pres_ctx->ClearRenderTargetView(present_rtv, sentinel);
 		}
 	}
 
 	if (dp != nullptr && dp_input_srv != nullptr) {
-		svc_assert_same_device(present_rtv, svc_out_device(sys));
+		svc_assert_same_device(present_rtv, pres_dev);
 		ID3D11RenderTargetView *rtvs[] = {present_rtv};
-		svc_out_context(sys)->OMSetRenderTargets(1, rtvs, nullptr);
+		pres_ctx->OMSetRenderTargets(1, rtvs, nullptr);
 		// Reset viewport AND scissor to the full target. The compose path does
 		// this every frame in its blit helpers; the direct path skipped it, so
 		// a canvas-sub-rect scissor latched on the shared immediate context by
@@ -17280,9 +17478,9 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		full_vp.Width = (float)target_w;
 		full_vp.Height = (float)target_h;
 		full_vp.MaxDepth = 1.0f;
-		svc_out_context(sys)->RSSetViewports(1, &full_vp);
+		pres_ctx->RSSetViewports(1, &full_vp);
 		D3D11_RECT full_scissor = {0, 0, (LONG)target_w, (LONG)target_h};
-		svc_out_context(sys)->RSSetScissorRects(1, &full_scissor);
+		pres_ctx->RSSetScissorRects(1, &full_scissor);
 		// #1016: this call site owns the DP's state. Three writers share one
 		// panel DP — the workspace compose, this path, and a present-owner's
 		// weave_submit — so neither the encoding nor the transparency mode may
@@ -17333,7 +17531,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		seg_timing.display_period_ns = 0;
 		seg_timing.predicted_scanout_ns = weave_lat != nullptr ? weave_lat->predict_weave_to_scanout_ns() : 0;
 		xrt_display_processor_d3d11_set_predicted_scanout(dp, seg_timing.predicted_scanout_ns);
-		svc_assert_same_device(dp_input_srv, svc_out_device(sys));
+		svc_assert_same_device(dp_input_srv, pres_dev);
 		// Multi-screen M6 (ADR-047 Amendment 3): a window across a seam is
 		// woven per screen; anything else (and every client that never
 		// enabled segments) takes the single weave below, unchanged.
@@ -17341,11 +17539,11 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		                             weave_view_h, weave_cols, weave_rows, target_w, target_h, &seg_content,
 		                             &seg_timing)) {
 			xrt_display_processor_d3d11_process_atlas(
-			    dp, svc_out_context(sys), dp_input_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
+			    dp, pres_ctx, dp_input_srv, weave_view_w, weave_view_h, weave_cols, weave_rows,
 			    DXGI_FORMAT_R8G8B8A8_UNORM, target_w, target_h, 0, 0, 0, 0);
 		}
 		g_frame_witness_service.count_weave(!witness_take_fresh_paint(fc), sys->hardware_display_3d);
-	} else if (sys->split_active && dp_input_srv != nullptr) {
+	} else if (fc_split && dp_input_srv != nullptr) {
 		/*
 		 * #918 — the no-DP fallback UNDER THE SPLIT. The back buffer is on the
 		 * output device and the client's atlas is on the app device, so the
@@ -17361,11 +17559,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			uint32_t chh = (weave_rows * weave_view_h) < target_h ? (weave_rows * weave_view_h) : target_h;
 			if (cw > 0 && chh > 0) {
 				D3D11_BOX box = {0, 0, 0, cw, chh, 1};
-				svc_out_context(sys)->CopySubresourceRegion(bb.get(), 0, 0, 0, 0, egress.get(), 0,
-				                                            &box);
+				pres_ctx->CopySubresourceRegion(bb.get(), 0, 0, 0, 0, egress.get(), 0, &box);
 			}
 		}
-	} else if (fc->render.atlas_texture && !sys->split_active) {
+	} else if (fc->render.atlas_texture && !fc_split) {
 		// No DP (no vendor plug-in, or mid-rebind): raw copy so the presenter
 		// shows content rather than freezing.
 		wil::com_ptr<ID3D11Resource> bb;
@@ -17385,7 +17582,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 
 	if (cover_mode > 0) {
 		uint32_t cover_post[5] = {};
-		if (dxr_split_cover_sample(sys, present_rtv, nullptr, target_w, target_h, cover_post)) {
+		if (dxr_split_cover_sample(sys, fc_split, present_rtv, nullptr, target_w, target_h, cover_post)) {
 			const int pre_black = cover_pre_ok && dxr_split_cover_all_black(cover_pre);
 			const int post_black = dxr_split_cover_all_black(cover_post);
 			// What the DP was HANDED. Black here means the black arrived from
@@ -17393,7 +17590,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			int in_black = 0;
 			if (dp_input_srv != nullptr) {
 				uint32_t cover_in[5] = {};
-				if (dxr_split_cover_sample(sys, nullptr, dp_input_srv, 0, 0, cover_in)) {
+				if (dxr_split_cover_sample(sys, fc_split, nullptr, dp_input_srv, 0, 0, cover_in)) {
 					in_black = dxr_split_cover_all_black(cover_in);
 				}
 			}
@@ -17422,12 +17619,13 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 				present_rtv->GetResource(ores.put());
 				wil::com_ptr<ID3D11Texture2D> otex, itex;
 				if (ores && SUCCEEDED(ores->QueryInterface(IID_PPV_ARGS(otex.put())))) {
-					dxr_diag_dump_tex(sys, otex.get(), "cover_black_out", /*from_out*/ true);
+					dxr_diag_dump_tex(sys, otex.get(), "cover_black_out", /*from_out*/ fc_split);
 				}
 				if (dp_input_srv != nullptr) {
 					dp_input_srv->GetResource(ires.put());
 					if (ires && SUCCEEDED(ires->QueryInterface(IID_PPV_ARGS(itex.put())))) {
-						dxr_diag_dump_tex(sys, itex.get(), "cover_black_in", /*from_out*/ true);
+						dxr_diag_dump_tex(sys, itex.get(), "cover_black_in",
+						                  /*from_out*/ fc_split);
 					}
 				}
 			}
@@ -17474,7 +17672,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 					wil::com_ptr<ID3D11Texture2D> ptex;
 					if (pres && SUCCEEDED(pres->QueryInterface(IID_PPV_ARGS(ptex.put())))) {
 						dxr_diag_dump_tex(sys, ptex.get(), "workspace_screenshot",
-						                  /*from_out*/ true);
+						                  /*from_out*/ fc_split);
 					} else {
 						// Was the one silent exit in the feature: trigger consumed,
 						// no PNG, no log. Say so, once, on the explicit trigger.
@@ -22160,6 +22358,24 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 				    (void *)mc->panel_dp_device, (void *)svc_out_device(sys));
 			}
 			compose_dp = nullptr;
+			if (mc->compose_dp_rebind_until_ns == 0) {
+				mc->compose_dp_rebind_until_ns = now_ns + 3LL * 1000000000LL;
+			}
+		}
+		// #3118: an app window can hold the panel DP on the render device, and a
+		// controller that attaches inside the rebind dwell had its one bind
+		// refused. Ask again until the DP is back: the bind keeps its own dwell,
+		// and can defer once more behind the DP it just retired, so this is a
+		// latch with a deadline, not one more try. The next frame weaves with it.
+		if (mc->compose_dp_rebind_until_ns != 0) {
+			if ((mc->display_processor != nullptr && mc->panel_dp_device == svc_out_device(sys)) ||
+			    (int64_t)os_monotonic_get_ns() >= mc->compose_dp_rebind_until_ns) {
+				mc->compose_dp_rebind_until_ns = 0;
+			} else {
+				pipeline_bind_panel_dp(sys, mc, mc->hwnd, /*client_presents*/ false,
+				                       /*force_recreate*/ false,
+				                       svc_panel_dp_device(sys, PRESENTER_SERVICE_WINDOW));
+			}
 		}
 	}
 
@@ -22173,8 +22389,8 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 	uint32_t compose_bb_w = 0, compose_bb_h = 0;
 	if (compose_cover_mode > 0 && mc->back_buffer_rtv) {
 		pipeline_rtv_dims(mc->back_buffer_rtv.get(), &compose_bb_w, &compose_bb_h);
-		compose_cover_pre_ok = dxr_split_cover_sample(sys, mc->back_buffer_rtv.get(), nullptr, compose_bb_w,
-		                                              compose_bb_h, compose_cover_pre);
+		compose_cover_pre_ok = dxr_split_cover_sample(sys, true, mc->back_buffer_rtv.get(), nullptr,
+		                                              compose_bb_w, compose_bb_h, compose_cover_pre);
 		if (compose_cover_mode >= 2) {
 			const float sentinel[4] = {1.0f, 0.0f, 1.0f, 1.0f};
 			svc_out_context(sys)->ClearRenderTargetView(mc->back_buffer_rtv.get(), sentinel);
@@ -22286,7 +22502,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 
 	if (compose_cover_mode > 0 && mc->back_buffer_rtv) {
 		uint32_t cover_post[5] = {};
-		if (dxr_split_cover_sample(sys, mc->back_buffer_rtv.get(), nullptr, compose_bb_w, compose_bb_h,
+		if (dxr_split_cover_sample(sys, true, mc->back_buffer_rtv.get(), nullptr, compose_bb_w, compose_bb_h,
 		                           cover_post)) {
 			const int pre_black = compose_cover_pre_ok && dxr_split_cover_all_black(compose_cover_pre);
 			const int post_black = dxr_split_cover_all_black(cover_post);
@@ -22296,7 +22512,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 			int in_black = 0;
 			if (dp_input_srv != nullptr) {
 				uint32_t cover_in[5] = {};
-				if (dxr_split_cover_sample(sys, nullptr, dp_input_srv, 0, 0, cover_in)) {
+				if (dxr_split_cover_sample(sys, true, nullptr, dp_input_srv, 0, 0, cover_in)) {
 					in_black = dxr_split_cover_all_black(cover_in);
 				}
 			}
@@ -25585,6 +25801,221 @@ service_apply_mode_key(struct d3d11_service_system *sys,
 }
 #endif
 
+/*!
+ * #3118: how often a commit looks at which screen its window is on, and how
+ * long a client whose chain could be made on neither device waits to try again.
+ */
+static constexpr int64_t SVC_PLACEMENT_OBSERVE_NS = 100LL * 1000 * 1000;
+static constexpr int64_t SVC_APP_CHAIN_RETRY_NS = 500LL * 1000 * 1000;
+
+//! The window (or its top-level) is in a move/size modal loop. The dwell
+//! restarts while it is, as for the in-process hub.
+static bool
+svc_window_in_move_size(HWND hwnd)
+{
+	const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+	GUITHREADINFO gti = {};
+	gti.cbSize = sizeof(gti);
+	if (tid == 0 || !GetGUIThreadInfo(tid, &gti) || (gti.flags & GUI_INMOVESIZE) == 0) {
+		return false;
+	}
+	return gti.hwndMoveSize == hwnd || gti.hwndMoveSize == GetAncestor(hwnd, GA_ROOT);
+}
+
+/*!
+ * Take an app window's chain down so that a chain on ANOTHER device can be made
+ * for the same window: a flip-model window takes one chain at a time, and D3D11
+ * frees one only once nothing references it and the context has been flushed.
+ * The caller holds render_mutex; the client's own IPC thread.
+ */
+static void
+svc_app_chain_release(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+{
+	struct d3d11_client_render_resources *res = &c->render;
+	const bool on_out = sys->out_dev != nullptr && res->chain_device == sys->out_dev;
+	ID3D11DeviceContext *ctx = on_out ? sys->out_ctx : sys->context.get();
+
+	// The pacer may be waiting on this chain's handle, and its token names this
+	// chain: drop both, as when a client leaves (#964).
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (mc != nullptr && res->swap_chain &&
+	    (mc->pace_app_sc == res->swap_chain.get() || mc->app_present_token_sc == res->swap_chain.get())) {
+		mc->pace_app_waitable = nullptr;
+		mc->pace_app_sc = nullptr;
+		mc->app_present_token_sc = nullptr;
+		mc->app_present_token.store(false, std::memory_order_release);
+	}
+
+	// The segment DPs belong to the old device; the next weave rebuilds them on
+	// the new one from the client's screen list. Until then the client locates
+	// one view set, which is what the flat frames in between show.
+	svc_seg_release(c);
+
+	{
+		// The app device's context is shared with every client's IPC thread
+		// (#939): change only a binding that is this back buffer, in one
+		// locked sequence. The output device's is the render thread's alone,
+		// which render_mutex keeps out; the lock costs it nothing.
+		std::lock_guard<std::mutex> ctx_lock(sys->immediate_ctx_mutex);
+		if (res->back_buffer_rtv) {
+			wil::com_ptr<ID3D11RenderTargetView> bound;
+			ctx->OMGetRenderTargets(1, bound.put(), nullptr);
+			if (bound) {
+				wil::com_ptr<ID3D11Resource> bound_res, bb_res;
+				bound->GetResource(bound_res.put());
+				res->back_buffer_rtv->GetResource(bb_res.put());
+				if (bound_res.get() == bb_res.get()) {
+					ctx->OMSetRenderTargets(0, nullptr, nullptr);
+				}
+			}
+		}
+		res->back_buffer_rtv.reset();
+		if (res->frame_latency_waitable != nullptr) {
+			CloseHandle(res->frame_latency_waitable);
+			res->frame_latency_waitable = nullptr;
+		}
+		res->swap_chain.reset();
+		ctx->Flush();
+	}
+	res->chain_device = nullptr;
+	svc_note_out_device_chain(sys, res, false);
+}
+
+/*!
+ * Make an app window's chain on the device its placement names
+ * (@ref svc_client_present_device), with the old chain's description. Same call
+ * shape as init_client_render_resources. The caller holds render_mutex and has
+ * released the old chain; the client's own IPC thread (only it may touch DXGI
+ * for the app's window).
+ */
+static HRESULT
+svc_app_chain_create(struct d3d11_service_system *sys,
+                     struct d3d11_service_compositor *c,
+                     const DXGI_SWAP_CHAIN_DESC1 *desc)
+{
+	struct d3d11_client_render_resources *res = &c->render;
+	ID3D11Device *dev = svc_client_present_device(sys, c, PRESENTER_APP_HWND);
+	const bool split = svc_client_split(sys, c, PRESENTER_APP_HWND);
+	HRESULT hr = svc_client_present_factory(sys, c, PRESENTER_APP_HWND)
+	                 ->CreateSwapChainForHwnd(dev, res->hwnd, desc, nullptr, nullptr, res->swap_chain.put());
+	if (FAILED(hr)) {
+		res->swap_chain.reset();
+		(void)service_note_device_lost(sys, hr, "app_hwnd_chain_rebuild");
+		return hr;
+	}
+	if (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+		wil::com_ptr<IDXGISwapChain2> sc2;
+		if (SUCCEEDED(res->swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
+			sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(split));
+			res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+		}
+	}
+	svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), dev, res->back_buffer_rtv,
+	                          "app_hwnd_chain_rebuild"); // #1002
+	svc_assert_same_device(res->back_buffer_rtv.get(), dev);
+	res->chain_device = dev;
+	svc_note_out_device_chain(sys, res, true); // #918 PR 6
+
+	// The new chain is on another output: a new vblank grid and a new present
+	// count. The learned queue offset (po_applied) is kept: the queue depth is
+	// the same on both devices. Nothing the render thread believed about the
+	// old chain's free buffers holds.
+	res->weave_lat.grid_forget();
+	c->probe_miss_since_ns = 0;
+	c->present_backoff_until_ns = 0;
+	c->force_unpaced_present = false;
+	return S_OK;
+}
+
+/*!
+ * #3118 (ADR-047 Amendment 9, phase B, direct pipeline): keep an app window's
+ * presenter on the device that scans its screen out. Per commit, on the client's
+ * IPC thread, ahead of the resize pass: a monitor lookup every 100 ms, and the
+ * move itself, at this frame boundary, once the window's new home screen has
+ * held for the dwell (comp_service_placement). The render thread sees the
+ * placement and the chain change together, under render_mutex; its next tick
+ * re-binds the panel DP to the presenter's new device (retire first, then the
+ * rebind's own dwell and grace; view 0 is copied flat in between).
+ *
+ * Not under a workspace controller: there the service window presents.
+ */
+static void
+svc_client_follow_window_screen(struct d3d11_service_system *sys, struct d3d11_service_compositor *c)
+{
+	if (!c->placement.armed || c->presenter != PRESENTER_APP_HWND || c->render.hwnd == nullptr) {
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+
+	if (!c->render.swap_chain) {
+		// The last move left no chain on either device.
+		if (c->app_chain_retry_ns == 0 || now_ns < c->app_chain_retry_ns) {
+			return;
+		}
+		render_mutex_fair_lock lock(sys);
+		if (service_device_removed(sys)) {
+			return;
+		}
+		const bool ok = SUCCEEDED(svc_app_chain_create(sys, c, &c->app_chain_retry_desc));
+		c->app_chain_retry_ns = ok ? 0 : now_ns + SVC_APP_CHAIN_RETRY_NS;
+		if (ok) {
+			U_LOG_W("[pipeline] presenter placement: the app window's chain is back on the %s device",
+			        c->placement.on_render ? "render" : "output");
+		}
+		return;
+	}
+
+	if (sys->workspace_mode) {
+		comp_service_placement_cancel(&c->placement);
+		return;
+	}
+	if (c->placement_obs_ns != 0 && now_ns - c->placement_obs_ns < SVC_PLACEMENT_OBSERVE_NS) {
+		return;
+	}
+	c->placement_obs_ns = now_ns;
+	const enum comp_service_placement_move move =
+	    comp_service_placement_update(&c->placement, svc_window_home_luid(sys, c->render.hwnd),
+	                                  svc_window_in_move_size(c->render.hwnd), (uint64_t)now_ns);
+	RECT cr = {};
+	if (move == COMP_SERVICE_PLACEMENT_STAY || !GetClientRect(c->render.hwnd, &cr) || cr.right <= 0 ||
+	    cr.bottom <= 0) {
+		return; // nothing to do, or no size to make a chain at: the move stays wanted
+	}
+
+	render_mutex_fair_lock lock(sys);
+	if (service_device_removed(sys)) {
+		return;
+	}
+	DXGI_SWAP_CHAIN_DESC1 desc = {};
+	c->render.swap_chain->GetDesc1(&desc);
+	desc.Width = (UINT)cr.right;
+	desc.Height = (UINT)cr.bottom;
+
+	const int was_split = c->placement.on_render ? 0 : 1;
+	svc_app_chain_release(sys, c);
+	comp_service_placement_done(&c->placement, move, true);
+	HRESULT hr = svc_app_chain_create(sys, c, &desc);
+	if (SUCCEEDED(hr)) {
+		U_LOG_W("[pipeline] presenter placement: CHANGED split=%d -> split=%d reason=%s", was_split,
+		        was_split ? 0 : 1,
+		        was_split ? COMP_SERVICE_REASON_WINDOW_SCREEN_ADAPTER
+		                  : COMP_SERVICE_REASON_WINDOW_SCREEN_ON_OUTPUT);
+		return;
+	}
+	// Back to the device it came from, and never again toward this one.
+	comp_service_placement_done(&c->placement, move, false);
+	const HRESULT back_hr = svc_app_chain_create(sys, c, &desc);
+	U_LOG_W(
+	    "[pipeline] presenter placement: the chain could not be made on the %s device (0x%08lx) — staying at "
+	    "split=%d for this session%s",
+	    was_split ? "render" : "output", (unsigned long)hr, was_split,
+	    SUCCEEDED(back_hr) ? "" : "; its old device refused one too, trying again");
+	if (FAILED(back_hr)) {
+		c->app_chain_retry_desc = desc;
+		c->app_chain_retry_ns = now_ns + SVC_APP_CHAIN_RETRY_NS;
+	}
+}
+
 static xrt_result_t
 compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
 {
@@ -25821,10 +26252,17 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	 * changed, only recreated, and only THIS thread (the client's own IPC thread)
 	 * may do that for the app's HWND. Flagged here and handled inside the resize
 	 * pass, which already takes render_mutex in the right order.
+	 *
+	 * #3118: a presenter that follows its window to a screen on the other adapter
+	 * changes device on purpose, chain and placement together, just above; the
+	 * comparison is against the client's own device, so it stays a tripwire.
 	 */
+	if (pipeline_always_on(sys)) {
+		svc_client_follow_window_screen(sys, c);
+	}
 	const bool chain_device_stale = c->render.hwnd != nullptr && c->render.swap_chain &&
 	                                c->presenter == PRESENTER_APP_HWND && pipeline_always_on(sys) &&
-	                                c->render.chain_device != svc_out_device(sys);
+	                                c->render.chain_device != svc_client_present_device(sys, c, c->presenter);
 
 	bool want_resize_pass = c->render.hwnd != nullptr && c->render.swap_chain;
 	if (want_resize_pass && pipeline_always_on(sys)) {
@@ -25898,48 +26336,18 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 				U_LOG_W(
 				    "[pipeline] rebuilding slot's app-HWND swap chain on device %p (was %p) — the "
 				    "output-device split changed state under a live session (#918)",
-				    (void *)svc_out_device(sys), (void *)c->render.chain_device);
-				c->render.back_buffer_rtv.reset();
-				if (c->render.frame_latency_waitable != nullptr) {
-					CloseHandle(c->render.frame_latency_waitable);
-					c->render.frame_latency_waitable = nullptr;
-				}
-				c->render.swap_chain.reset();
-				c->render.chain_device = nullptr;
-
+				    (void *)svc_client_present_device(sys, c, c->presenter),
+				    (void *)c->render.chain_device);
 				DXGI_SWAP_CHAIN_DESC1 nd = sc_desc;
 				nd.Width = client_width;
 				nd.Height = client_height;
-				HRESULT nhr = svc_out_factory(sys)->CreateSwapChainForHwnd(
-				    svc_out_device(sys), c->render.hwnd, &nd, nullptr, nullptr,
-				    c->render.swap_chain.put());
+				svc_app_chain_release(sys, c); // also stops the pacer waiting on it (#1014 Bug B)
+				HRESULT nhr = svc_app_chain_create(sys, c, &nd);
 				if (SUCCEEDED(nhr)) {
-					if (nd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-						wil::com_ptr<IDXGISwapChain2> nsc2;
-						if (SUCCEEDED(c->render.swap_chain->QueryInterface(
-						        IID_PPV_ARGS(nsc2.put())))) {
-							nsc2->SetMaximumFrameLatency(
-							    dxr_app_hwnd_latency(sys->split_active));
-							c->render.frame_latency_waitable =
-							    nsc2->GetFrameLatencyWaitableObject();
-						}
-					}
-					svc_out_chain_refresh_rtv(sys, c->render.swap_chain.get(), svc_out_device(sys),
-					                          c->render.back_buffer_rtv,
-					                          "app_hwnd_chain_rebuild"); // #1002
-					svc_assert_same_device(c->render.back_buffer_rtv.get(), svc_out_device(sys));
-					c->render.chain_device = svc_out_device(sys);
-					svc_note_out_device_chain(sys, &c->render, true); // #918 PR 6
 					c->render.swap_chain->GetDesc1(&sc_desc);
 				} else {
 					U_LOG_E("[pipeline] app-HWND swap chain rebuild failed (0x%08lx)",
 					        (unsigned long)nhr);
-					// #1014 Bug B: the pacer must not keep waiting on a chain
-					// that no longer exists.
-					struct d3d11_multi_compositor *rmc = sys->multi_comp;
-					if (rmc != nullptr && rmc->pace_app_sc == nullptr) {
-						rmc->pace_app_waitable = nullptr;
-					}
 				}
 			}
 
