@@ -31,7 +31,7 @@
 #define DC_PI 3.14159265358979323846
 
 const char *const dc_mesh_rule_names[DC_MESH_RULE_COUNT] = {"third-of-range", "area-percentile-live",
-                                                            "area-percentile-at-load"};
+                                                            "area-percentile-at-load", "third-of-range-sampled"};
 
 static void
 set_err(char *err, size_t n, const char *msg)
@@ -778,6 +778,21 @@ dc_mesh_frame_eval(struct dc_mesh_frame *f, enum dc_mesh_rule rule, double yaw_d
 	switch (rule) {
 	case DC_MESH_RULE_THIRD: glass = hi - (hi - lo) * f->opts.front; break;
 	case DC_MESH_RULE_AREA_LIVE: glass = pct_sorted(f->zr, f->n, f->opts.shortcut); break;
+	case DC_MESH_RULE_THIRD_SAMPLED: {
+		// The same rule from the first samples drawn, unsorted as drawn.
+		const uint32_t k = f->n < DC_MESH_SAMPLED_COUNT ? f->n : DC_MESH_SAMPLED_COUNT;
+		double sub[DC_MESH_SAMPLED_COUNT];
+		const double ang = yaw_deg * DC_PI / 180.0;
+		const double c = cos(ang), s = sin(ang);
+		for (uint32_t i = 0; i < k; i++) {
+			sub[i] = f->pivot_z - s * (f->x[i] - f->pivot_x) + c * (f->z[i] - f->pivot_z);
+		}
+		qsort(sub, k, sizeof(double), cmp_double);
+		const double slo = pct_sorted(sub, k, f->opts.trim);
+		const double shi = pct_sorted(sub, k, 1.0 - f->opts.trim);
+		glass = shi - (shi - slo) * f->opts.front;
+		break;
+	}
 	default: glass = f->glass_load; break;
 	}
 	out->glass = glass;
