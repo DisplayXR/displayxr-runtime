@@ -269,6 +269,31 @@ keep their meaning on whichever adapter the window's screen names
 (`DXR_SPLIT_SAME_ADAPTER=0` with the window on the render adapter's screen gives
 `hub=0 reason=same_adapter` at create, and declines a move there, latched).
 
+### The D3D11 service: an app window follows its screen too (#3118)
+
+For an IPC client with its own window (no workspace controller), the service
+normally weaves and presents on its output device, the adapter that scans out the
+head panel. When the screen holding most of the window is scanned out by the
+**render** adapter, that client's swapchain and weaver live on the render device
+instead and its frames cross no adapter. The service log says so once:
+
+```
+[pipeline] this presenter weaves on the RENDER adapter (split=0 reason=window_screen_adapter) — ...
+```
+
+and, when the window moves (500 ms on the new screen, not during a drag):
+
+```
+[pipeline] presenter placement: CHANGED split=1 -> split=0 reason=window_screen_adapter
+[pipeline] presenter placement: CHANGED split=0 -> split=1 reason=window_screen_on_output_adapter
+```
+
+The client is then paced at that screen's own refresh rate. `[RENDER] split=` stays
+the state of the process, not of one client; `xb_kb=0` on that line is the sign
+that nothing crosses. `DXR_SERVICE_FOLLOW_WINDOW_SCREEN=0` in the **service's**
+environment turns it off. A window on the head panel, a one-adapter machine and
+workspace mode are unchanged.
+
 By default OpenGL takes rung 2 and cannot reach a half-engaged state: nothing
 in the GL compositor consults a scanout adapter, allocates a bridge, or creates
 a second device. It logs the placement line and renders exactly as before.

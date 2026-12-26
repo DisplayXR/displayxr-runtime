@@ -564,7 +564,7 @@ cube vanished"; no window-relative Kooima line for the whole unplug). Decision:
 
 ## Amendment 9 (2026-10-20): a screen's frame period and scanout adapter are its own
 
-**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C implemented through the in-process D3D11 hub (#3118): the adapter half for all four hub tiers, the period half for the hub's own readers and the tiers' predicted display period (see "Phase C, as built" below). Not yet hardware-validated.**
+**Status: plan; phase A implemented for the D3D11 service (#2245; #2218 audit items 17 and 18); phase C implemented through the in-process D3D11 hub (#3118): the adapter half for all four hub tiers, the period half for the hub's own readers and the tiers' predicted display period (see "Phase C, as built" below); phase B implemented for the D3D11 service's direct pipeline, whole window only (#3118, see "Phase B, as built" below). Not yet hardware-validated.**
 
 Decision 2 gave every segment its own DP, eyes and frustum, but two values are still decided once,
 from the OS primary screen, and handed to every window and every segment: the **frame period** and
@@ -685,6 +685,36 @@ primary's period until B. The render loop and the egress ring are untouched — 
   frame predictor), high for the adapter (each compositor's split owns its own bridge and repaint
   path).
 
+### Phase B, as built (#3118, direct pipeline)
+
+The D3D11 service places each app window's presenter (`APP_HWND`: an IPC client with its own window,
+no workspace controller) on one of the two devices it already has, instead of building an output side
+per adapter. The service had both placements before this: the split (weave and present on the output
+device) and "weaves on the RENDER adapter" for presenters the split cannot serve. A window whose home
+screen (most of the window; an exact tie goes to the head panel, the hub's rule and helper) is
+scanned out by the render adapter now takes the second one: chain, session DP and segment DPs on the
+render device, nothing through the egress ring.
+
+- **At create** the placement follows the window at once. **On a move** the client's own commit
+  observes the window at ~10 Hz; after 500 ms on the new screen, not during a move/size loop
+  (`comp_service_placement.c` over `comp_hub_follow.c`, unit-tested in
+  `tests_comp_service_placement`), it rebuilds the chain on the other device at that frame boundary.
+  The panel DP follows on the render thread's next tick, retire first. A move that fails goes back
+  and is not tried again for the session. Log: `presenter placement: CHANGED split=1 -> split=0
+  reason=window_screen_adapter`, and back with `reason=window_screen_on_output_adapter`.
+- **Rule 4's gate** compares a screen's adapter with the client's own chain, so such a client is
+  paced at that screen's rate. The weave-latency grid is forgotten with the old chain; the learned
+  present-queue offset stays.
+- **Two clients** on different screens each keep their own placement. The one panel DP follows the
+  focused client; a focus change between them is a device crossing, at most one per second.
+- **Unchanged.** A window on a screen of the output adapter (the head panel), a one-adapter machine,
+  and `DXR_SERVICE_FOLLOW_WINDOW_SCREEN=0`. Under a workspace controller the placement is held:
+  its presenters were already per screen. The present-owner weave route (`XR_DXR_weave`) already
+  weaves on the render device.
+- **Not done.** The full per-adapter output side: a window straddling two adapters' screens has all
+  its segments on one device, and one of them still crosses. A screen on a third adapter moves
+  nothing.
+
 ### Phase C, as built (#3118, through the hub)
 
 The in-process tiers that weave through the D3D11 hub (`comp_hub_d3d11`, ADR-059) get rule 2
@@ -765,7 +795,7 @@ not built.
   when the window returns. The same gate is in the D3D11, D3D12, GL and Vulkan tiers' own legs.
   The segment manager's per-screen publish never fed the primary and has no such hole. The D3D11
   service has no #2247 primary gate and is unchanged.
-- **Not done.** The service (B) is untouched. The tiers' own legs (no hub) keep the period read at
+- **Not done.** The tiers' own legs (no hub) keep the period read at
   create. A per-screen period for segment DPs on the hub (each segment DP's own screen's rate) is
   not built: they are handed the hub's period. The owner screen's DP after a hand-off gets no zone
   wish (the segment manager skips the screen holding the window, and the hub publishes to its
