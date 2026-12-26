@@ -89,6 +89,7 @@ disparity is on the glass.
 | `third-of-range` | guide §2: one third of the 5-95 % depth range in front, read at every angle |
 | `area-percentile-live` | the shortcut (75th area percentile), read at every angle |
 | `area-percentile-at-load` | the shortcut read once, and kept as the object turns about its pivot |
+| `third-of-range-sampled` | the §2 rule from the first 2048 samples in draw order, as a renderer computes it each frame; the shares are judged against all 65536 |
 
 - `range_share_front`: the share of the 5-95 % depth range in front of the glass (the rule's own
   measure: 0.333 by construction for the first rule).

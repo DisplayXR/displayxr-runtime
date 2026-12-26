@@ -216,8 +216,13 @@ enum dc_mesh_rule
 	DC_MESH_RULE_THIRD = 0,     //!< §2: one third of the 5-95 % range in front, read at every angle
 	DC_MESH_RULE_AREA_LIVE = 1, //!< the shortcut, re-read at every angle
 	DC_MESH_RULE_AREA_LOAD = 2, //!< the shortcut, read once at load (yaw_deg) and kept as the object turns
-	DC_MESH_RULE_COUNT = 3,
+	//! The §2 rule as a renderer can afford it each frame: the glass from the
+	//! first DC_MESH_SAMPLED_COUNT samples in draw order, judged against all of them.
+	DC_MESH_RULE_THIRD_SAMPLED = 3,
+	DC_MESH_RULE_COUNT = 4,
 };
+
+#define DC_MESH_SAMPLED_COUNT 2048u
 
 extern const char *const dc_mesh_rule_names[DC_MESH_RULE_COUNT];
 
