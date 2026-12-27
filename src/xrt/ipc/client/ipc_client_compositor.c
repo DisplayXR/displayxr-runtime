@@ -791,6 +791,35 @@ comp_ipc_client_compositor_get_transparent_output(struct xrt_compositor *xc,
 }
 
 xrt_result_t
+comp_ipc_client_compositor_follow_transparent_output(struct xrt_compositor *xc,
+                                                     uint32_t have_width,
+                                                     uint32_t have_height,
+                                                     bool *out_have_output,
+                                                     uint32_t *out_width,
+                                                     uint32_t *out_height,
+                                                     uint64_t *out_first_fence_value,
+                                                     xrt_graphics_buffer_handle_t *out_handle)
+{
+	if (xc == NULL || out_have_output == NULL || out_width == NULL || out_height == NULL ||
+	    out_first_fence_value == NULL || out_handle == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	*out_have_output = false;
+	*out_width = 0;
+	*out_height = 0;
+	*out_first_fence_value = 0;
+	*out_handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+
+	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_call_compositor_follow_transparent_output(icc->ipc_c, have_width, have_height, out_have_output,
+	                                                     out_width, out_height, out_first_fence_value, out_handle,
+	                                                     1);
+}
+
+xrt_result_t
 comp_ipc_client_compositor_get_transparent_output_fence(struct xrt_compositor *xc,
                                                         bool *out_have_fence,
                                                         xrt_graphics_sync_handle_t *out_handle)
