@@ -33,6 +33,8 @@ they look at would land on the glass and go flat.
   draws them. Project them on the view axis, take the 5th and 95th percentile, and put the glass at
   `near end - (near end - far end) / 3`. Against the full sample set this keeps 0.31 to 0.35 of the
   depth in front at every angle.
+- **A lopsided object may slide slightly as it turns**, because its glass follows the turn. That
+  is accepted: the split in depth matters more than a fixed position.
 - **Everything behind the glass is a choice, not a default**, for example under flat 2D controls.
 - **Use a display rig** (`XrDisplayRigDXR`) at natural eye separation. Fit the object with room for
   its turning width.
@@ -129,8 +131,12 @@ percentage is a different depth on another screen. With `V` the viewing distance
 - **Too little is also a defect.** Near-zero disparity reads as a flat picture. This does not apply
   to a distant scene from a metric model (§4): its small depth is intended.
 - **The user's depth preference scales everything.** Read it from `XR_DXR_stereo_comfort`.
-- If content exceeds the limit, reduce its depth (eye separation or relief). Do not push it all
+- **Order: glass first, then the limit.** Place the glass by §2, §3 or §4. Measure the depth from
+  that glass. Only if it exceeds the zone, reduce the depth: eye separation and parallax together,
+  or the relief. The limit never moves the glass and never adds depth. Do not push everything
   behind the glass.
+- **Decide the reduction when a view is framed**, not every frame, so the depth does not pump as
+  the content moves.
 
 ## 6. Checks
 
@@ -163,7 +169,8 @@ runs them to show it still agrees.
 | Checker | `src/xrt/targets/depth_check/` (`dc_mesh.c` is the reference for §2), `tests/vectors/depth_vectors.json` | §2, §4, §5 |
 | [Web SDK](https://github.com/DisplayXR/displayxr-web/blob/main/docs/making-3d-look-right.md) | `js/inline3d-model-frame.js` (`GlassFollower`, §2), `js/inline3d-depth-budget.js` (§5), `./depth` `glassDistance()` (§2) | §2, §3, §5 |
 | Browser automatic 3D | `tools/auto3d-shim/core.js` in the web SDK repository | §2 rule, §3 |
-| Model Viewer | `common/model_orbit.h`, with the shared rule and `robust_frame.h` from displayxr-common | §2 |
+| Model Viewer | `common/model_orbit.h`, with `RobustScreenPlaneShiftForView()` in `robust_frame.h` from displayxr-common | §2 |
+| Gaussian splat viewer | `3dgs_common/gs_scene_fit.h` (centre of the subject on the glass), `3dgs_common/gs_comfort.h` (§5 on the display rig) | §3, §5 |
 | [Unity plug-in](https://github.com/DisplayXR/displayxr-unity/blob/main/docs~/architecture/auto-convergence.md) | `Runtime/DisplayXRAutoConvergence.cs` | §4 on scene depth, §5 |
 
 When you change a number here, change the implementations too, and name the panel test that supports it.
