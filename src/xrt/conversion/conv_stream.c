@@ -1107,13 +1107,15 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 			bin.corpus_validated = s.validated;
 			struct conv_policy_budget_out bout;
 			conv_policy_budget(&bin, &bout);
-			pa->strength = bout.strength;
 			pf->budget = bout.budget;
 			pf->rear_cap_m = bout.rear_cap_m;
-			if (s.legacy_units) {
-				// "1 = the module's calibrated budget": the app's strength as is.
-				pa->strength = s.frame.strength > 0.0f ? s.frame.strength : 1.0f;
-			}
+			// The budget's strength, unless the provider applies its own
+			// amount: legacy units ("1 = the module's calibrated budget"), or
+			// OWN_METRIC_BUDGET on metric depth, whose natural / default
+			// already holds the scene's range (applied twice otherwise,
+			// leia-conversion#66). Those get the app's strength as is.
+			pa->strength = conv_policy_provider_strength(&bout, s.frame.strength, bin.depth_kind,
+			                                             s.legacy_units, s.cap_flags);
 		}
 
 		still_params_key(pa, &still_params);
