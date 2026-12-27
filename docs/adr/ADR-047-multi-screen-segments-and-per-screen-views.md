@@ -1055,8 +1055,11 @@ had enabled segments, but no segment manager was ever built and no table was pub
   not change (`comp_primary_lens_policy.h`).
 - **A client that loses the panel** is drawn flat, so its segment DPs drop their lens wishes.
 
-**Not done.** A client texture has the size its window had at session creation, and the client does
-not resize it. A per-screen weave uses the live window as its canvas, so a window that grew (also
-through a DPI change on the move) is woven only up to the texture's size. The IPC drag snap still
+**The output follows the window's size.** A client texture used to keep the size its window had at
+session creation, so a move between screens of different scaling cropped the picture, as did a plain
+resize or maximise on one screen. It is now replaced at the window's size: ADR-029, "The shared
+output follows the window's client size".
+
+**Not done.** The IPC drag snap still
 declines client-texture windows. The primary's DPs stay alive while the window is elsewhere, so its
 eye tracker may keep running; whether it does is the vendor's rule for a DP that asks for 2D.
