@@ -75,8 +75,9 @@ which can sit on any screen or across a seam. Once the client has enabled segmen
 either goes through the client's segment manager (`pipeline_segments_weave`, ADR-047 Amendments 3
 and 11): the DP of each screen the window is on weaves its part and drives that screen's lens, and
 the client frames its views from that screen's eyes. The DPs of the primary screen (the panel DP,
-and a `CLIENT_TEXTURE` client's own weave DP) ask for 2D and get no zone wish while the window is
-wholly elsewhere (`pipeline_primary_lens_tick`, `comp_primary_lens_policy.h`, #3134).
+and the own weave DP of a `CLIENT_TEXTURE` client or a present-owner) ask for 2D and get no zone wish
+while the window is wholly elsewhere (`pipeline_primary_lens_tick`, `comp_primary_lens_policy.h`,
+#3134, #2579).
 
 `PRESENT_OWNER` (#625) keeps its own synchronous submit path (#965); the pipeline only binds the
 panel DP to its window while it is focused.
