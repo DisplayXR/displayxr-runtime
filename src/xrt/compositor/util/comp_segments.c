@@ -726,9 +726,20 @@ comp_segments_majority(const struct comp_segment_table *t)
 }
 
 enum comp_segments_preview_src
-comp_segments_preview_pick(const struct comp_segment_table *t, const bool *woven, uint32_t *out_k)
+comp_segments_preview_pick(const struct comp_segment_table *t,
+                           const bool *woven,
+                           const bool *holds_window,
+                           uint32_t *out_k)
 {
-	const uint32_t m = comp_segments_majority(t);
+	uint32_t m = comp_segments_majority(t);
+	// The window's holder first: its capture follows the window, and inside the
+	// hand-off's dead band it is not the majority screen's DP.
+	for (uint32_t k = 0; holds_window != NULL && t != NULL && k < t->count && k < COMP_SEGMENTS_MAX; k++) {
+		if (holds_window[k] && (t->seg[k].is_primary || (woven != NULL && woven[k]))) {
+			m = k;
+			break;
+		}
+	}
 	if (out_k != NULL) {
 		*out_k = m;
 	}

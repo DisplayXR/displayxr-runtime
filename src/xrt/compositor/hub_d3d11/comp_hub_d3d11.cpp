@@ -7794,6 +7794,28 @@ comp_hub_d3d11_set_atlas_encoding(struct comp_hub_d3d11 *s, enum xrt_atlas_encod
 	os_mutex_unlock(&s->dp_mutex);
 }
 
+/*!
+ * #3130: is the window mostly on a screen (not the head panel) that another
+ * adapter than the hub's scans out? A capture made on the hub's device then
+ * delivers black, which would read as a perfectly neutral background. True until
+ * the hub has re-homed there (#3118; not during a drag), for good when it cannot.
+ * Weave thread: MonitorFromWindow and a cached adapter lookup.
+ */
+static bool
+split_preview_other_adapter(struct comp_hub_d3d11 *s)
+{
+	if (s->hwnd == nullptr) {
+		return false;
+	}
+	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(s->head_left, s->head_top, s->panel_w, s->panel_h);
+	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
+	if (home == nullptr || home == head) {
+		return false;
+	}
+	const uint64_t luid = split_follow_luid(s, home);
+	return luid != 0 && luid != split_packed(s->out_luid);
+}
+
 extern "C" bool
 comp_hub_d3d11_get_background_preview(struct comp_hub_d3d11 *s, struct xrt_dp_background_preview *out_preview)
 {
@@ -7806,21 +7828,25 @@ comp_hub_d3d11_get_background_preview(struct comp_hub_d3d11 *s, struct xrt_dp_ba
 		return false;
 	}
 	/*
-	 * #3130: ask the DP that weaves the screen the window is on. @ref dp stays
-	 * the head panel's DP whatever the window does, also after a re-home (#3118):
-	 * with the window on another screen it is windowless and captures nothing, and
-	 * that screen's segment DP holds the window and the capture.
+	 * #3130: ask the DP that holds the window handle, the only one with a
+	 * capture. @ref dp stays the head panel's DP whatever the window does, also
+	 * after a re-home (#3118): with the window on another screen it is windowless
+	 * and captures nothing, and that screen's segment DP holds the window.
 	 *
 	 * A straddling window is judged over its larger part only (one window has
-	 * one budget). Until the window handle has followed the majority (0.5 s),
-	 * the new screen's DP is still windowless, so the answer is "no source":
-	 * never the old screen's desktop.
+	 * one budget): the holder's capture follows the window's majority monitor,
+	 * also while a small majority leaves the handle where it is (the hand-off's
+	 * dead band). A window gone from the holder's screen has no source until the
+	 * handle has followed (0.5 s): never the old screen's desktop.
 	 *
 	 * Locks: seg_mutex keeps the manager alive (its own dp_mutex, inside the
 	 * call, the segment DP); dp_mutex guards the session's DP. The caller holds
 	 * the tier's weave lock, under which alone DPs are replaced, so the borrowed
 	 * pixels outlive both.
 	 */
+	if (split_preview_other_adapter(s)) {
+		return false;
+	}
 	struct comp_d3d11_segments_preview pick;
 	bool ok = false;
 	os_mutex_lock(&s->seg_mutex);
