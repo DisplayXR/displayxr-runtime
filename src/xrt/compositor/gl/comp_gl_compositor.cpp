@@ -1330,7 +1330,8 @@ struct comp_gl_compositor
 	{
 		bool active;
 		//! Stage A1 stood the hub up at create; never cleared. Only such a
-		//! session takes c->mutex in predict_frame (a refused one never did).
+		//! session takes c->mutex and dp_swap_mutex in predict_frame (a
+		//! refused one never did).
 		bool engaged;
 		struct comp_hub_d3d11 *split;
 		struct comp_gl_deposit *dep;
@@ -3271,13 +3272,22 @@ gl_compositor_end_session(struct xrt_compositor *xc)
 /*!
  * #3118 (ADR-047 Amendment 9): under the hub, the period the hub follows from
  * the screen its chain presents on; 0 off the hub or before it first differs
- * from the create value (the caller keeps its own reading).
+ * from the create value (the caller keeps its own reading). Takes
+ * dp_swap_mutex: the app's wait thread and the repaint thread call it while a
+ * commit on another thread may retire (free) the hub.
  */
 static uint64_t
-gl_hub_period_ns(const struct comp_gl_compositor *c)
+gl_hub_period_ns(struct comp_gl_compositor *c)
 {
 #ifdef XRT_GL_HUB
-	return (c->hub.active && c->hub.split != NULL) ? comp_hub_d3d11_get_frame_period_ns(c->hub.split) : 0;
+	if (!c->hub.engaged) {
+		return 0;
+	}
+	os_mutex_lock(&c->dp_swap_mutex); // hub.split's lifetime
+	const uint64_t ns =
+	    (c->hub.active && c->hub.split != NULL) ? comp_hub_d3d11_get_frame_period_ns(c->hub.split) : 0;
+	os_mutex_unlock(&c->dp_swap_mutex);
+	return ns;
 #else
 	(void)c;
 	return 0;
@@ -3305,8 +3315,13 @@ gl_compositor_predict_frame(struct xrt_compositor *xc,
 #ifdef XRT_GL_HUB
 		// The hub's output device was removed/reset: report the session
 		// lost instead of committing frames that can never present.
-		if (c->hub.split != NULL && comp_hub_d3d11_is_device_lost(c->hub.split)) {
-			return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+		if (c->hub.engaged) {
+			os_mutex_lock(&c->dp_swap_mutex); // hub.split's lifetime
+			const bool lost = c->hub.split != NULL && comp_hub_d3d11_is_device_lost(c->hub.split);
+			os_mutex_unlock(&c->dp_swap_mutex);
+			if (lost) {
+				return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+			}
 		}
 #endif
 	}
@@ -3406,8 +3421,9 @@ gl_compositor_wait_frame(struct xrt_compositor *xc,
 		if (hz > 1.0f) {
 			period_ns = (int64_t)(1000000000.0 / hz);
 		}
-		if (gl_hub_period_ns(c) != 0) {
-			period_ns = (int64_t)gl_hub_period_ns(c); // #3118: the hub's followed period
+		const uint64_t hub_ns = gl_hub_period_ns(c);
+		if (hub_ns != 0) {
+			period_ns = (int64_t)hub_ns; // #3118: the hub's followed period
 		}
 #endif
 		// This in-process tier is UNSUPPORTED (see u_app_partition.h) —
@@ -6368,14 +6384,16 @@ gl_hub_log_placement(struct comp_gl_compositor *c,
 	const char *ir = comp_hub_d3d11_ingress_reason(c->hub.split);
 	const char *mr = comp_gl_deposit_import_reason(c->hub.dep);
 	U_LOG_W(
-	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s import=%s%s%s sync=%s luid=%s "
+	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s home=%s import=%s%s%s sync=%s "
+	    "luid=%s "
 	    "— weave/present on the D3D11 hub's own device, the GL atlas in a D3D11 deposit on the GL adapter "
 	    "(#2317 P3; %s)",
 	    (unsigned long)rdesc.AdapterLuid.HighPart, (unsigned long)rdesc.AdapterLuid.LowPart,
 	    (unsigned long)(uint32_t)(hl >> 32), (unsigned long)(uint32_t)hl,
 	    comp_hub_d3d11_is_direct(c->hub.split) ? "direct" : "xbridge", ir != NULL ? " ingress_reason=" : "",
-	    ir != NULL ? ir : "", comp_gl_deposit_import_name(c->hub.dep), mr != NULL ? " import_reason=" : "",
-	    mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep), c->hub.luid_exact ? "exact" : "heuristic",
+	    ir != NULL ? ir : "", comp_hub_d3d11_get_home(c->hub.split), comp_gl_deposit_import_name(c->hub.dep),
+	    mr != NULL ? " import_reason=" : "", mr != NULL ? mr : "", comp_gl_deposit_sync_name(c->hub.dep),
+	    c->hub.luid_exact ? "exact" : "heuristic",
 	    // No other `hub=<digit>` in this line: the leading field is a parse
 	    // target (the D3D11 tier's wording).
 	    gl_hub_policy() == COMP_SPLIT_GATE_SETTING_FORCED ? "forced by the DXR_HUB env var"
