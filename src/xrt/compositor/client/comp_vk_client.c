@@ -923,6 +923,10 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 		}
 	}
 
+#if defined(XRT_OS_WINDOWS) && (defined(XRT_HAVE_D3D11) || defined(XRT_HAVE_D3D12))
+	comp_d3d_transparent_presenter_follow_window(c->transparent, &c->xcn->base); // #3134
+#endif
+
 	xrt_result_t xret = XRT_SUCCESS;
 	if (submit_handle(c, sync_handle, &xret)) {
 		// Landed. Fall through to the transparent present below.
