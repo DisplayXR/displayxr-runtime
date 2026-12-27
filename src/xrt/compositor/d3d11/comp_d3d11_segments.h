@@ -382,7 +382,7 @@ comp_d3d11_segments_get_eyes(struct comp_d3d11_segments *segs, uint64_t screen_i
 struct comp_d3d11_segments_preview
 {
 	enum comp_segments_preview_src src;
-	//! The screen holding most of the window (0 = no segment table).
+	//! The screen whose DP is asked (0 = no segment table).
 	uint64_t screen_id;
 	/*!
 	 * The DP has no window handle and was given only @ref segment as its canvas,

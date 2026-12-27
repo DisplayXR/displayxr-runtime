@@ -169,10 +169,12 @@ when the runtime lacks the extension.
   asked and nothing else.
 - **It also follows the window's screen (#3130).** With several 3D screens
   ([ADR-047](ADR-047-multi-screen-segments-and-per-screen-views.md)) the D3D11 hub asks the display
-  processor of the screen holding most of the window: the session's own on the head panel, that
-  screen's segment DP elsewhere, also after the hub has re-homed to that screen's adapter. If that
-  segment is not woven or its DP has no capture, the answer is "no source". A straddling window is
-  judged over its larger part only. The D3D11, D3D12 and Vulkan tiers' own legs (no hub) still ask
+  processor that holds the window handle, the only one with a capture: the session's own, or a
+  segment DP, also after the hub has re-homed to that screen's adapter. Its capture is of the
+  monitor holding most of the window, so a straddling window is judged over its larger part only,
+  also when that lead is too small (under 20 %) to move the handle. No source while the window is off
+  the holder's screen and the hand-off is still to come, or while its screen is scanned out by an
+  adapter the hub is not on (a capture across adapters is black, which would read as neutral). The D3D11, D3D12 and Vulkan tiers' own legs (no hub) still ask
   only the session's own DP, and the D3D11 and D3D12 tiers do not tick the policy on their hub path.
 - **The app owns WHERE, the runtime still owns WHETHER (v2).** The canvas-wide ROI turned out to be
   the feature's biggest false negative in practice — the first panel run read a busy verdict off an

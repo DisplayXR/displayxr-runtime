@@ -1296,9 +1296,10 @@ comp_hub_d3d11_decline_share_tap(struct comp_hub_d3d11 *split, uint32_t reason);
  * compose-under transparency. The Vulkan display processor - if a session even
  * still has one - is not weaving and is not capturing.
  *
- * #3130: with several 3D screens the preview comes from the DP that weaves the
- * window's majority screen: the session's own DP on the head panel, that
- * screen's segment DP elsewhere (also after a re-home). Its coverage is
+ * #3130: with several 3D screens the preview comes from the DP that holds the
+ * window handle and weaves a part of the window (comp_segments_preview_pick):
+ * the session's own DP, or a segment DP (also after a re-home). No answer while
+ * the window is mostly on a screen another adapter scans out. Its coverage is
  * normalised to the window whichever DP answered, and its generation is one
  * counter across them. Call under the lock that serialises the weave.
  *

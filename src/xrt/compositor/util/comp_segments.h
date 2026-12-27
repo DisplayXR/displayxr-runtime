@@ -1015,19 +1015,28 @@ comp_segments_majority(const struct comp_segment_table *t);
 //! Which display processor answers for the desktop behind the window.
 enum comp_segments_preview_src
 {
-	//! The session's own DP: the window is mostly on the primary screen, or
-	//! there is no segment table to say otherwise.
+	//! The session's own DP: it holds the window and weaves a part of it, or
+	//! the window is mostly on the primary screen, or there is no segment table.
 	COMP_SEGMENTS_PREVIEW_SESSION_DP = 0,
-	//! The segment DP of the screen holding most of the window.
+	//! A segment DP: the one holding the window, else the majority screen's.
 	COMP_SEGMENTS_PREVIEW_SEGMENT_DP,
 	//! That screen's segment is not woven (no DP, or flat 2D): no source.
 	COMP_SEGMENTS_PREVIEW_NONE,
 };
 
 /*!
- * Pick the DP to ask for the background preview: the one that weaves the
- * window's majority segment (@ref comp_segments_majority, the screen the window
- * handle and the hub's adapter follow too).
+ * Pick the DP to ask for the background preview: the one that HOLDS the window
+ * handle, if it weaves a part of the window. Only that DP can capture, and its
+ * capture is of the monitor the OS says holds most of the window, whichever
+ * screen the DP itself weaves. That matters in the dead band of
+ * @ref comp_segments_owner_update: a small majority on another screen does not
+ * move the handle, and that screen's DP stays windowless, without a capture,
+ * for as long as the window stays there.
+ *
+ * With no such DP (the window left the holder's screen and the hand-off is
+ * still to come, or nobody holds it), the DP of the majority segment
+ * (@ref comp_segments_majority). A holder that weaves nothing is never asked:
+ * its capture is not polled and may be old.
  *
  * One window has one rear budget, so a window straddling two screens is judged
  * over its larger part only; what lies behind the smaller part is not looked at.
@@ -1035,10 +1044,15 @@ enum comp_segments_preview_src
  * @param      t      The window's segment table (NULL / empty = the session DP).
  * @param      woven  Per segment of @p t: is a segment DP weaving it? Not read
  *                    for the primary's segment.
+ * @param      holds_window  Per segment of @p t: does its screen's DP hold the
+ *                    window handle? NULL = none does.
  * @param[out] out_k  The picked segment's index, UINT32_MAX for an empty table.
  */
 enum comp_segments_preview_src
-comp_segments_preview_pick(const struct comp_segment_table *t, const bool *woven, uint32_t *out_k);
+comp_segments_preview_pick(const struct comp_segment_table *t,
+                           const bool *woven,
+                           const bool *holds_window,
+                           uint32_t *out_k);
 
 /*!
  * Rebase a preview's coverage onto the whole window. A DP states it relative to
