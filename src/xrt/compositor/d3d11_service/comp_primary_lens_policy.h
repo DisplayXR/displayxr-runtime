@@ -7,8 +7,9 @@
  *         which screen weaves the window. Pure, and therefore testable (#3134).
  * @ingroup comp_d3d11_service
  *
- * The service's panel display processor, and the weave display processor of a
- * client-presents session, belong to the PRIMARY screen. When the presenter's
+ * The service's panel display processor, and the own weave display processor of a
+ * client-presents session or a weave present-owner (#2579), belong to the PRIMARY
+ * screen. When the presenter's
  * window moves to another 3D screen, the segment manager's display processor of
  * that screen weaves it and drives that screen's lens. The primary's must then
  * stop asking for 3D, or the primary screen shows the desktop through its lens.
@@ -35,8 +36,9 @@ extern "C" {
 //! The presenter, for one render tick.
 struct comp_primary_lens_state
 {
-	//! It shows an app-owned window (APP_HWND or CLIENT_TEXTURE). False: there
-	//! is no presenter, or its window never leaves the primary screen.
+	//! It shows an app-owned window (APP_HWND, CLIENT_TEXTURE or a present-owner,
+	//! SELF). False: there is no presenter, or its window never leaves the
+	//! primary screen.
 	bool shows_app_window;
 	//! Its window is woven per screen (segments enabled, the manager built).
 	bool has_segments;
