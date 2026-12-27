@@ -63,7 +63,7 @@ TEST_CASE("primary_lens: 2D only for a segmented app window that left the primar
 	CHECK_FALSE(comp_primary_lens_must_stay_2d(&s));
 
 	s.has_segments = true;
-	s.shows_app_window = false; // the service window, a present-owner, nobody
+	s.shows_app_window = false; // the service window, nobody
 	CHECK_FALSE(comp_primary_lens_must_stay_2d(&s));
 }
 

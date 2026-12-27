@@ -1053,6 +1053,9 @@ had enabled segments, but no segment manager was ever built and no table was pub
   of the wish. Back on the primary: the session's mode at once, then the wish from scratch. Same
   dwell and same rule as the hub's (#2247, #3118). The session's recorded 3D state and its events do
   not change (`comp_primary_lens_policy.h`).
+- **The same for a weave present-owner (#2579).** Its window's coverage is that of its last submit.
+  Its own weave DP and the panel DP ask for 2D while the window is wholly elsewhere, and its zone
+  wish is withheld; the first submit that touches the primary again publishes it from scratch.
 - **A client that loses the panel** is drawn flat, so its segment DPs drop their lens wishes.
 
 **The output follows the window's size.** A client texture used to keep the size its window had at
@@ -1061,5 +1064,11 @@ resize or maximise on one screen. It is now replaced at the window's size: ADR-0
 output follows the window's client size".
 
 **Not done.** The IPC drag snap still
-declines client-texture windows. The primary's DPs stay alive while the window is elsewhere, so its
-eye tracker may keep running; whether it does is the vendor's rule for a DP that asks for 2D.
+declines client-texture windows.
+
+**The primary's eye tracker.** The primary's DPs stay alive while the window is elsewhere. The runtime
+tells them 2D and no more: the DP interface has no slot that says "release the tracker now". When the
+tracker rests is the vendor's rule for a DP that asks for 2D (the Leia SR runtime: 20 s after the lens
+wish went off, and awake again on the 3D request). The 3D request goes out as soon as any part of the
+window touches the primary, with no dwell; until the tracker follows a viewer again, that screen's part
+shows what its DP shows without one. The in-process compositors and the hub do the same.
