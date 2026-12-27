@@ -102,6 +102,17 @@ comp_service_placement_cancel(struct comp_service_placement *p);
 void
 comp_service_placement_done(struct comp_service_placement *p, enum comp_service_placement_move move, bool reached);
 
+/*!
+ * The frame-latency depth of an app window's chain: 2 on the output-device
+ * split, 1 on the render device. @p override_value is `DXR_APP_HWND_LATENCY`
+ * (NULL or "" = not set) and wins for both, clamped to 1..3. The measurements
+ * are at the service's `dxr_app_hwnd_latency`.
+ *
+ * @param split The chain's REAL device is the split's output device.
+ */
+uint32_t
+comp_service_app_chain_depth(bool split, const char *override_value);
+
 #ifdef __cplusplus
 }
 #endif
