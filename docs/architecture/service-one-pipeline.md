@@ -67,8 +67,16 @@ the mode writers correct as written.
 |---|---|---|---|---|
 | `SERVICE_WINDOW` | hosted (NULL HWND), WebXR/Chrome, workspace | `mc->swap_chain` on `mc->hwnd` (fullscreen, native res) | pipeline start | render thread |
 | `APP_HWND` | `_handle` forced-IPC (real HWND) | per-client `CreateSwapChainForHwnd(app_hwnd)` sized to the client area | the client's IPC thread (DXGI/WM-deadlock rule) | render thread |
-| `CLIENT_TEXTURE` | ADR-029 client-presents (`transparent + HWND`) | the client's shared NT texture + fence, no swap chain | the client's IPC thread | render thread weaves + signals; app presents |
+| `CLIENT_TEXTURE` | ADR-029 client-presents (`transparent + HWND`) | the client's shared NT texture + fence, no swap chain | the client's IPC thread | the client's IPC thread weaves + signals (#1017); app presents |
 | `SELF` | present-owner (`XR_DXR_weave`, displayxr-browser) | none — the client weaves synchronously through the panel DP and presents itself | `weave_bind_window` | nobody; counts as *presenting* from its first weave so it can hold focus/lease |
+
+**A window on another 3D screen.** `APP_HWND` and `CLIENT_TEXTURE` both show an app-owned window,
+which can sit on any screen or across a seam. Once the client has enabled segments, each weave of
+either goes through the client's segment manager (`pipeline_segments_weave`, ADR-047 Amendments 3
+and 11): the DP of each screen the window is on weaves its part and drives that screen's lens, and
+the client frames its views from that screen's eyes. The DPs of the primary screen (the panel DP,
+and a `CLIENT_TEXTURE` client's own weave DP) ask for 2D and get no zone wish while the window is
+wholly elsewhere (`pipeline_primary_lens_tick`, `comp_primary_lens_policy.h`, #3134).
 
 `PRESENT_OWNER` (#625) keeps its own synchronous submit path (#965); the pipeline only binds the
 panel DP to its window while it is focused.
