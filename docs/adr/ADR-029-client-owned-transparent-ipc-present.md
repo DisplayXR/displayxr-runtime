@@ -104,6 +104,18 @@ it works with no WGC capture ever created.
   window-owning **app** process — the runtime requests it client-side via the
   `transparentBackgroundEnabled` parse in `oxr_session`. The DP (out-of-process)
   only reads affinity and tolerates a cross-process `ERROR_ACCESS_DENIED`.
+- **The shared output follows the window's client size (#3134).** A woven picture is never scaled, so
+  a resize, a maximise or a DPI change needs an output and a swap chain of the new size. Right before
+  its layer-commit RPC the client compares the window with the output it holds and, if they differ,
+  sends `compositor_follow_transparent_output`. The service measures the window (it is per-monitor DPI
+  aware), builds a complete new ring and scratch, swaps them in and returns the texture with the first
+  fence value that will be woven into it. Both run on the thread that weaves this client's commits, so
+  no weave sees half an output. The **fence is not replaced**: values below that first one are in the
+  old ring, the others in the new one. The client keeps showing the last picture, unscaled from the
+  top-left corner, until the new ring's first frame is finished, then resizes its swap chain and
+  presents from the new ring. Neither side waits for the other. One new ring is in flight at a time,
+  at most one per 33 ms; if creating or opening one fails, the old size stays and it is asked again
+  after a second (`comp_client_present_policy.h`).
 - **App-side HWND requirements are unchanged** (`WS_EX_NOREDIRECTIONBITMAP` +
   null background brush; see `XR_DXR_win32_window_binding` §3.2). They apply
   identically whether the runtime or the client owns the present.

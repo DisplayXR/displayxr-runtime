@@ -873,6 +873,9 @@ struct d3d11_client_render_resources
 	uint64_t                              transparent_output_value;          //!< signaled once per commit
 	uint32_t                              transparent_output_w;
 	uint32_t                              transparent_output_h;
+	//! #3134: the first fence value woven into the CURRENT output texture. The
+	//! texture is replaced when the window changes size, the fence is not.
+	uint64_t transparent_output_first_value;
 
 	//! XR_DXR_weave (#625) — ADDITIVE window-bound synchronous weave service.
 	//! Distinct from the steady swap-chain path above: a present-owner hands a
@@ -8374,8 +8377,17 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
  * vendor display processor calling `GetResource()` on the bound RTV — sees a plain
  * ArraySize=1 texture exactly as before.
  */
+struct svc_transparent_output
+{
+	wil::com_ptr<ID3D11Texture2D> texture; //!< the shared ring
+	wil::com_ptr<ID3D11RenderTargetView> rtvs[COMP_TRANSPARENT_OUTPUT_RING];
+	wil::com_ptr<ID3D11Texture2D> scratch;
+	wil::com_ptr<ID3D11RenderTargetView> scratch_rtv;
+};
+
+//! Everything but the ring texture itself, which the caller created.
 static HRESULT
-svc_transparent_output_make_rtvs(struct d3d11_service_system *sys, struct d3d11_client_render_resources *res)
+svc_transparent_output_make_views(struct d3d11_service_system *sys, struct svc_transparent_output *out)
 {
 	D3D11_RENDER_TARGET_VIEW_DESC rd = {};
 	rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -8384,8 +8396,7 @@ svc_transparent_output_make_rtvs(struct d3d11_service_system *sys, struct d3d11_
 	rd.Texture2DArray.ArraySize = 1;
 	for (uint32_t i = 0; i < COMP_TRANSPARENT_OUTPUT_RING; i++) {
 		rd.Texture2DArray.FirstArraySlice = i;
-		HRESULT hr = sys->device->CreateRenderTargetView(res->transparent_output_texture.get(), &rd,
-		                                                 res->transparent_output_rtvs[i].put());
+		HRESULT hr = sys->device->CreateRenderTargetView(out->texture.get(), &rd, out->rtvs[i].put());
 		if (FAILED(hr)) {
 			return hr;
 		}
@@ -8393,23 +8404,128 @@ svc_transparent_output_make_rtvs(struct d3d11_service_system *sys, struct d3d11_
 	// The private weave target. Same dims/format as one ring slice, but ArraySize=1
 	// and NOT shared - this is the only thing a display processor ever sees.
 	D3D11_TEXTURE2D_DESC rd_src = {};
-	res->transparent_output_texture->GetDesc(&rd_src);
+	out->texture->GetDesc(&rd_src);
 	D3D11_TEXTURE2D_DESC sd = rd_src;
 	sd.ArraySize = 1;
 	sd.MiscFlags = 0;
-	HRESULT shr = sys->device->CreateTexture2D(&sd, nullptr, res->transparent_weave_scratch.put());
+	HRESULT shr = sys->device->CreateTexture2D(&sd, nullptr, out->scratch.put());
 	if (SUCCEEDED(shr)) {
-		shr = sys->device->CreateRenderTargetView(res->transparent_weave_scratch.get(), nullptr,
-		                                          res->transparent_weave_scratch_rtv.put());
+		shr = sys->device->CreateRenderTargetView(out->scratch.get(), nullptr, out->scratch_rtv.put());
 	}
-	if (FAILED(shr)) {
-		return shr;
+	return shr;
+}
+
+//! Swap @p next in as the session's output; @p next then holds the previous one.
+static void
+svc_transparent_output_adopt(struct d3d11_client_render_resources *res, struct svc_transparent_output *next)
+{
+	std::swap(res->transparent_output_texture, next->texture);
+	for (uint32_t i = 0; i < COMP_TRANSPARENT_OUTPUT_RING; i++) {
+		std::swap(res->transparent_output_rtvs[i], next->rtvs[i]);
 	}
+	std::swap(res->transparent_weave_scratch, next->scratch);
+	std::swap(res->transparent_weave_scratch_rtv, next->scratch_rtv);
 	// Everything generic (pipeline_rtv_dims, the presenter switch, the legacy
 	// path's weave + HUD) targets the scratch, so none of it has to know the ring
 	// exists. Only the ring-slice copy below does.
 	res->back_buffer_rtv = res->transparent_weave_scratch_rtv;
-	return S_OK;
+}
+
+static HRESULT
+svc_transparent_output_make_rtvs(struct d3d11_service_system *sys, struct d3d11_client_render_resources *res)
+{
+	struct svc_transparent_output out;
+	out.texture = res->transparent_output_texture;
+	HRESULT hr = svc_transparent_output_make_views(sys, &out);
+	if (SUCCEEDED(hr)) {
+		svc_transparent_output_adopt(res, &out);
+	}
+	return hr;
+}
+
+//! #3134: the client area of @p wnd in physical pixels (this process is
+//! per-monitor DPI aware). False when it has none (minimised, gone).
+static bool
+svc_window_client_size(HWND wnd, uint32_t *out_w, uint32_t *out_h)
+{
+	RECT r = {};
+	if (wnd == nullptr || !GetClientRect(wnd, &r) || r.right <= r.left || r.bottom <= r.top) {
+		return false;
+	}
+	*out_w = (uint32_t)(r.right - r.left);
+	*out_h = (uint32_t)(r.bottom - r.top);
+	return true;
+}
+
+/*!
+ * #3134: replace a client-presents session's output (ring, RTVs, weave scratch)
+ * by one of @p w x @p h. The fence and its value stay: the next weave writes
+ * value + 1, the first one in the new ring.
+ *
+ * Built completely before anything is replaced, and outside render_mutex, so a
+ * failure leaves the session weaving into the output it has. The old ring lives
+ * on while the client still holds it and its GPU work is in flight.
+ *
+ * The client's own IPC thread, holding c->mutex (then render_mutex: the render
+ * thread reads back_buffer_rtv under it).
+ */
+static bool
+svc_transparent_output_resize(struct d3d11_service_system *sys,
+                              struct d3d11_service_compositor *c,
+                              uint32_t w,
+                              uint32_t h)
+{
+	struct d3d11_client_render_resources *res = &c->render;
+	D3D11_TEXTURE2D_DESC od = {};
+	res->transparent_output_texture->GetDesc(&od);
+	const uint32_t old_w = od.Width;
+	const uint32_t old_h = od.Height;
+	od.Width = w;
+	od.Height = h;
+
+	struct svc_transparent_output next;
+	HANDLE handle = nullptr;
+	HRESULT hr = sys->device->CreateTexture2D(&od, nullptr, next.texture.put());
+	if (SUCCEEDED(hr)) {
+		hr = svc_transparent_output_make_views(sys, &next);
+	}
+	wil::com_ptr<IDXGIResource1> dxgi_res1;
+	if (SUCCEEDED(hr)) {
+		hr = next.texture->QueryInterface(IID_PPV_ARGS(dxgi_res1.put()));
+	}
+	if (SUCCEEDED(hr)) {
+		hr = dxgi_res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+		                                   nullptr, &handle);
+	}
+	if (FAILED(hr)) {
+		(void)service_note_device_lost(sys, hr, "client_texture_resize"); // #1002
+		U_LOG_E(
+		    "[client_texture] '%s' output %ux%u -> %ux%u failed (0x%08lx) - staying at the old size (#3134)",
+		    c->slot_app_name, old_w, old_h, w, h, (unsigned long)hr);
+		return false;
+	}
+
+	HANDLE old_handle = nullptr;
+	uint64_t first = 0;
+	{
+		render_mutex_fair_lock lock(sys);
+		svc_transparent_output_adopt(res, &next); // `next` now holds the old one
+		old_handle = res->transparent_output_texture_handle;
+		res->transparent_output_texture_handle = handle;
+		res->transparent_output_w = w;
+		res->transparent_output_h = h;
+		first = res->transparent_output_value + 1;
+		res->transparent_output_first_value = first;
+		c->canvas_w = w;
+		c->canvas_h = h;
+	}
+	if (old_handle != nullptr) {
+		CloseHandle(old_handle);
+	}
+	// A user-driven event, at most one per COMP_CLIENT_PRESENT_FOLLOW_INTERVAL_NS.
+	U_LOG_W("[client_texture] '%s' output follows its window: %ux%u -> %ux%u, from fence_v=%llu (#3134)",
+	        c->slot_app_name, old_w, old_h, w, h, (unsigned long long)first);
+	return true;
 }
 
 /*!
@@ -31280,6 +31396,44 @@ comp_d3d11_service_compositor_export_transparent_output(struct xrt_compositor *x
 		HWND wnd = c->render.hwnd != nullptr ? c->render.hwnd : c->app_hwnd;
 		*out_hwnd = (uint64_t)(uintptr_t)wnd;
 	}
+	return true;
+}
+
+// #3134 — see the header.
+extern "C" bool
+comp_d3d11_service_compositor_follow_transparent_output(struct xrt_compositor *xc,
+                                                        uint32_t have_width,
+                                                        uint32_t have_height,
+                                                        xrt_graphics_buffer_handle_t *out_handle,
+                                                        uint32_t *out_width,
+                                                        uint32_t *out_height,
+                                                        uint64_t *out_first_fence_value)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	std::lock_guard<std::mutex> lock(c->mutex);
+	struct d3d11_client_render_resources *res = &c->render;
+	if (res->transparent_output_texture_handle == nullptr || res->transparent_output_fence == nullptr ||
+	    service_device_removed(sys)) {
+		return false;
+	}
+	uint32_t w = 0, h = 0;
+	if (svc_window_client_size(res->hwnd != nullptr ? res->hwnd : c->app_hwnd, &w, &h) &&
+	    (w != res->transparent_output_w || h != res->transparent_output_h)) {
+		(void)svc_transparent_output_resize(sys, c, w, h);
+	}
+	// Compared with what the CLIENT holds, not with what changed just now: a
+	// client that failed to import an output gets it again.
+	if (res->transparent_output_w == have_width && res->transparent_output_h == have_height) {
+		return false;
+	}
+	*out_handle = (xrt_graphics_buffer_handle_t)res->transparent_output_texture_handle;
+	*out_width = res->transparent_output_w;
+	*out_height = res->transparent_output_h;
+	*out_first_fence_value = res->transparent_output_first_value;
 	return true;
 }
 
