@@ -2408,12 +2408,13 @@ TEST_CASE("background preview: the DP of the window's screen is asked (#3130)", 
 	comp_segment_table t{};
 	uint32_t k = 0;
 	bool woven[COMP_SEGMENTS_MAX] = {};
+	bool holds[COMP_SEGMENTS_MAX] = {}; // nobody, unless a section says so
 
 	SECTION("no table: the session DP")
 	{
-		CHECK(comp_segments_preview_pick(nullptr, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(comp_segments_preview_pick(nullptr, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
 		CHECK(k == UINT32_MAX);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
 		CHECK(k == UINT32_MAX);
 	}
 
@@ -2421,7 +2422,7 @@ TEST_CASE("background preview: the DP of the window's screen is asked (#3130)", 
 	{
 		const comp_seg_rect win{100, 100, 1920, 1080};
 		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
 		CHECK(k == 0);
 	}
 
@@ -2429,28 +2430,61 @@ TEST_CASE("background preview: the DP of the window's screen is asked (#3130)", 
 	{
 		const comp_seg_rect win{4000, 100, 1920, 1080};
 		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 1);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_NONE);
-		CHECK(comp_segments_preview_pick(&t, nullptr, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_NONE);
+		CHECK(comp_segments_preview_pick(&t, nullptr, holds, &k) == COMP_SEGMENTS_PREVIEW_NONE);
 		woven[0] = true;
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
 		REQUIRE(k == 0);
 		CHECK(t.seg[k].screen_id == DS1);
 	}
 
-	SECTION("straddling: the larger part decides, a tie goes to the head panel")
+	SECTION("straddling, nobody holds the window: the larger part decides, a tie goes to the head panel")
 	{
 		woven[1] = true;
 		comp_seg_rect win{3840 - 1000, 100, 1920, 1080}; // 1000 px head, 920 px other
 		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
 		win.x = 3840 - 960;
 		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
 		win.x = 3840 - 900;
 		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
-		CHECK(comp_segments_preview_pick(&t, woven, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
 		REQUIRE(k == 1);
 		CHECK(t.seg[k].screen_id == DS1);
+	}
+
+	SECTION("the hand-off's dead band: the DP still holding the window is asked, not the majority's")
+	{
+		// 522 px on the head panel, 748 px on the other: a lead of 17.8 %, under
+		// the 20 % the handle needs, so it stays with the session DP for good.
+		const comp_seg_rect win{3840 - 522, 235, 1270, 688};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		REQUIRE(comp_segments_majority(&t) == 1);
+		struct comp_segments_owner o;
+		comp_segments_owner_init(&o, EDP, 500ull * 1000ull * 1000ull, 20);
+		CHECK(comp_segments_owner_update(&o, &t, 1) == 0);
+		CHECK(comp_segments_owner_update(&o, &t, 1 + 10ull * 1000ull * 1000ull * 1000ull) == 0);
+
+		woven[1] = true; // the other screen's DP weaves its part, windowless
+		holds[0] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
+	}
+
+	SECTION("the same dead band the other way round: the segment DP keeps answering")
+	{
+		const comp_seg_rect win{3840 - 748, 235, 1270, 688};
+		REQUIRE(comp_segments_compute(&win, nullptr, scr, 2, &t) == 2);
+		REQUIRE(comp_segments_majority(&t) == 0);
+		holds[1] = true;
+		woven[1] = true;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SEGMENT_DP);
+		CHECK(k == 1);
+		// A holder that is not woven has a stale capture: back to the majority.
+		woven[1] = false;
+		CHECK(comp_segments_preview_pick(&t, woven, holds, &k) == COMP_SEGMENTS_PREVIEW_SESSION_DP);
+		CHECK(k == 0);
 	}
 }
 
