@@ -100,8 +100,9 @@ dc_comfort_limits_m(const struct dc_geom *g, double *out_front_m, double *out_be
 	u_stereo_comfort_compute(g->zone, g->zone_custom_diopters, (float)g->viewer_m, (float)g->user_scale, &z);
 	const double v = g->viewer_m, inv = 1.0 / v;
 	*out_front_m = v - 1.0 / (inv + (double)z.front_diopters);
-	const double far = inv - (double)z.behind_diopters;
-	*out_behind_m = (isinf(z.behind_diopters) || far <= 0.0) ? INFINITY : 1.0 / far - v;
+	// (Not named "far": the Windows headers define that word.)
+	const double inv_behind = inv - (double)z.behind_diopters;
+	*out_behind_m = (isinf(z.behind_diopters) || inv_behind <= 0.0) ? INFINITY : 1.0 / inv_behind - v;
 }
 
 double
