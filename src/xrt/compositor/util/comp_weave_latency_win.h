@@ -497,6 +497,20 @@ struct weave_latency_log
 	}
 
 	/*!
+	 * #3118: the chain was remade with a queue @p periods deeper (negative:
+	 * shallower). Each queued frame holds a flip one period, so the offset
+	 * moves by the difference, seeded or learned; whatever else was learned
+	 * (a composition frame) stays. The loop corrects it from there.
+	 */
+	void
+	po_shift(int periods)
+	{
+		const int next = po_applied + periods;
+		po_applied = next < 0 ? 0 : (next > 4 ? 4 : next);
+		po_win_n = 0;
+	}
+
+	/*!
 	 * #3118: the window's chain moved to another OUTPUT (the hub re-homed to
 	 * the adapter of the window's new screen). The vblank grid, the realised
 	 * residual and the present-count ring all describe the old output's
