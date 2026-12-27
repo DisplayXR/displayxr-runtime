@@ -6713,7 +6713,17 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			d3d11_split_note_skipped_present(c, "a frame whose planes the hub could not carry");
 			return XRT_SUCCESS;
 		}
-		return d3d11_hub_commit(c, &eff_canvas, &eye_pos, tgt_width, tgt_height);
+		const xrt_result_t hub_xret = d3d11_hub_commit(c, &eff_canvas, &eye_pos, tgt_width, tgt_height);
+		/*
+		 * XR_DXR_depth_budget (#3132): the hub has this app frame, woven or
+		 * not; its replays never come here. Under c->mutex, which every hub
+		 * weave, replay and re-home of this session runs under, so the borrowed
+		 * preview pixels stay valid. A no-op today: the budget runs for
+		 * transparent sessions only, and d3d11_hub_stage_a refuses those
+		 * (COMP_HUB_REASON_TRANSPARENT), so they tick in d3d11_dp_weave.
+		 */
+		d3d11_rear_budget_tick(c);
+		return hub_xret;
 	}
 
 #ifdef XRT_FEATURE_DEBUG_GUI

@@ -5339,15 +5339,20 @@ d3d12_bind_dp_atlas_srv(struct comp_d3d12_compositor *c, ID3D12Resource *dp_reso
  *
  * Everything that is NOT the typed vtable call lives in comp_rear_budget, so
  * this backend runs the SAME policy as D3D11 and VK rather than a third that
- * looks alike. Ticked from exactly ONE place per app frame: the windowed site
- * inside d3d12_dp_weave_and_present (skipped on `is_repaint` - a replay is not
- * an app frame) or the shared-texture site, which are mutually exclusive arms
- * of the same commit.
+ * looks alike. Ticked from exactly ONE place per app frame, never on a replay:
+ * the windowed site inside d3d12_dp_weave_and_present (skipped on
+ * `is_repaint`), the shared-texture site, or the hub site in layer_commit
+ * (#3132), which are mutually exclusive arms of the same commit.
+ *
+ * On the hub (`c->reroute`) the hub's D3D11 display processor weaves and
+ * captures and this tier has none, so the hub alone is asked. Caller holds
+ * c->mutex, which every hub weave, replay and re-home of this session runs
+ * under: the borrowed preview pixels stay valid for the call.
  */
 static void
 d3d12_rear_budget_tick(struct comp_d3d12_compositor *c)
 {
-	if (c->display_processor == nullptr || !comp_rear_budget_is_running(&c->rear_budget)) {
+	if (!comp_rear_budget_is_running(&c->rear_budget)) {
 		return;
 	}
 
@@ -5356,8 +5361,17 @@ d3d12_rear_budget_tick(struct comp_d3d12_compositor *c)
 	struct xrt_dp_background_preview pv;
 	xrt_dp_background_preview_init(&pv);
 	const bool polled = comp_rear_budget_should_poll(&c->rear_budget, now_ns);
-	const bool got =
-	    polled && xrt_display_processor_d3d12_get_background_preview(c->display_processor, &pv);
+	bool got = false;
+	if (polled) {
+#ifdef COMP_D3D12_HAVE_D3D11_FILL_ARM
+		if (c->reroute.active) {
+			got = comp_hub_d3d11_get_background_preview(c->reroute.split, &pv);
+		} else
+#endif
+		    if (c->display_processor != nullptr) {
+			got = xrt_display_processor_d3d12_get_background_preview(c->display_processor, &pv);
+		}
+	}
 
 	comp_rear_budget_tick(&c->rear_budget, got ? &pv : nullptr, polled, c->transparent_background, now_ns);
 }
@@ -8292,6 +8306,8 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 			c->repaint.cols = c->eff_layout.cols;
 			c->repaint.rows = c->eff_layout.rows;
 			c->repaint.armed = true;
+			// XR_DXR_depth_budget: still an app frame (as on the Vulkan tier).
+			d3d12_rear_budget_tick(c);
 			d3d12_capture_while_hidden(c);
 			return XRT_SUCCESS;
 		}
@@ -8342,6 +8358,11 @@ d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 				u_capture_intent_complete(&c->reroute.capture, &c->mcp_capture, cap_ok);
 			}
 		}
+
+		// XR_DXR_depth_budget (#3132): the hub's weaver has this frame, so its
+		// capture is settled. NOT gated on `rr_wove`: a frame that wove nothing
+		// is still an app frame, and the ramp is time-based.
+		d3d12_rear_budget_tick(c);
 
 		// #868: arm the repaint replay exactly as the VK tier does — a frame
 		// that wove nothing keeps the panel's last woven frame and stays

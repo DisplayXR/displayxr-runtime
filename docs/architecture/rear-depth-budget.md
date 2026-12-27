@@ -103,10 +103,9 @@ that screen's desktop. The log says `REAR_BUDGET: background preview now from sc
 A window lying across two screens is judged over its larger part only: there is one budget per
 window, and what is behind the smaller part is not looked at.
 
-This holds for Vulkan sessions that present through the D3D11 hub. A tier weaving on its own legs
-still asks only its head panel's display processor, so on a second screen it stays clipped. D3D11
-and D3D12 sessions that present through the hub do not run the budget policy at all yet, so they
-stay clipped on every screen.
+This holds for Vulkan and D3D12 sessions that present through the D3D11 hub. A tier weaving on its
+own legs still asks only its head panel's display processor, so on a second screen it stays clipped.
+See-through D3D11 sessions are always in that second group: the hub does not take them.
 
 ## What it doesn't do yet
 
