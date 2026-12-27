@@ -1576,6 +1576,32 @@ comp_d3d11_service_compositor_export_transparent_output(struct xrt_compositor *x
                                                         uint64_t *out_hwnd);
 
 /*!
+ * #3134 — a client-presents session's window may have changed size (a user
+ * resize, maximise, or a DPI change on a move to another screen). Measures the
+ * window and, when the output has another size, replaces it. The fence stays and
+ * keeps counting.
+ *
+ * Call on the client's own IPC thread between two commits (its RPCs are
+ * serialised, and the weave runs inside the commit).
+ *
+ * @param have_width,have_height The size of the output the client holds, 0x0 when
+ *                               it holds none that is still woven into.
+ * @param out_first_fence_value  The first fence value woven into the returned
+ *                               output; earlier values are in the previous one.
+ * @return true with a handle (still owned by the service) when the client must
+ *         import an output; false when the one it holds is right, the window
+ *         has no client area, or no new output could be made.
+ */
+bool
+comp_d3d11_service_compositor_follow_transparent_output(struct xrt_compositor *xc,
+                                                        uint32_t have_width,
+                                                        uint32_t have_height,
+                                                        xrt_graphics_buffer_handle_t *out_handle,
+                                                        uint32_t *out_width,
+                                                        uint32_t *out_height,
+                                                        uint64_t *out_first_fence_value);
+
+/*!
  * #551 — export the service→client transparent-output fence handle (the service
  * signals it after each weave; the client GPU-waits before presenting).
  */

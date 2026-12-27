@@ -318,6 +318,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_wish_replay_policy
 	     tests_comp_panel_vote_policy
 	     tests_comp_primary_lens_policy
+	     tests_comp_client_present_policy
 	     tests_comp_present_owner_policy
 	     tests_comp_present_pace
 		)
@@ -2179,6 +2180,10 @@ if(XRT_HAVE_D3D11)
 	target_include_directories(
 		tests_comp_primary_lens_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		                                       ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+		)
+	# #3134 -- a client-presents session's output ring follows its window's size.
+	target_include_directories(
+		tests_comp_client_present_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/client
 		)
 	# #3100 -- which clients are weave present-owners, whose windows the
 	# service never parks. Pure header, no device.
