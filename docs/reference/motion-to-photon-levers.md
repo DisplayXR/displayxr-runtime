@@ -959,7 +959,10 @@ presenter is still the app device.
 chain no longer needs depth 2's slack, and the 2x2 said the opposite — off the split depth makes no
 difference (16.56 / 16.57 ms p50), on the split depth 1 costs a whole extra refresh (32.70 ms p50)
 because the weave consumes a slot the bridge landed a frame ago and a single buffer serialises the
-present against the copy legs.
+present against the copy legs. A chain on the **render device** defaults to **1** since #3118: on a
+60 Hz second screen of the render adapter, full screen at 4K, present-to-display was 15.8 ms at
+depth 1 and 31.8 ms at depth 2, both at 60 presents per second without a gap. That covers a window
+that followed its screen to the render adapter and every one-adapter PC.
 
 `DXR_SPLIT_INGRESS` (PR 6) is the split's own second lever, and the only one that changes what it
 COSTS rather than where it runs. Default `adaptive`: a source texture that has held still is read in

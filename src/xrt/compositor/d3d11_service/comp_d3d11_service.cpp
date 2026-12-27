@@ -280,7 +280,8 @@ dxr_late_weave_enabled()
  */
 /*
  * #964: per-CHAIN max frame latency for an APP_HWND presenter's swap chain
- * (DXR_APP_HWND_LATENCY, default 2, clamped 1..3).
+ * (DXR_APP_HWND_LATENCY, clamped 1..3; default 2 on the output-device split and
+ * 1 on the render device, see the second comment below).
  *
  * 1 gives the tightest motion-to-photon but leaves zero slack: the render
  * thread's zero-timeout probe fires on a fixed cadence and DWM releases the
@@ -289,7 +290,7 @@ dxr_late_weave_enabled()
  * us, so the render thread can never block — at the cost of ~one refresh of
  * latency.
  *
- * #1019: 2 is now the DEFAULT, because on this class of machine 1 does not
+ * #1019: 2 became the DEFAULT (since #3118 on the split only), because on this class of machine 1 does not
  * hold 60 fps at all. The panel hangs off the iGPU, so every present on an
  * app-HWND chain crosses adapters, and at depth 1 the flip slot does not come
  * back within a display period — the probe misses, the frame is skipped, and
@@ -308,9 +309,9 @@ dxr_late_weave_enabled()
  * without a rebuild.
  */
 /*
- * #918: the default STAYS 2 under the output-device split — measured, and the
- * measurement went the other way from the design's expectation, so this is worth
- * stating precisely.
+ * The default by the chain's device: 2 on the output-device split (#918), 1 on
+ * the render device (#3118). Both are measured, and the split's went the other
+ * way from the design's expectation.
  *
  * The expectation was that depth 2 exists only to hide a flip slot that did not
  * come back within a display period, that it did not come back because the
@@ -323,31 +324,38 @@ dxr_late_weave_enabled()
  *   | split off  | 16.57 / 16.62  | 16.56 / 16.62  |
  *   | split on   | 32.70 / 32.86  | 16.15 / 32.62  |
  *
- * Off the split, depth does not matter at all. ON the split, depth 1 costs a
- * whole extra refresh: the weave consumes a slot the bridge landed a frame ago,
- * and with a single buffer the present serialises against the copy legs instead
- * of overlapping them. Depth 2 buys that overlap back (p50 16.15) at the cost of
- * a bimodal tail (p95 32.62).
+ * ON the split, depth 1 costs a whole extra refresh: the weave consumes a slot
+ * the bridge landed a frame ago, and with a single buffer the present serialises
+ * against the copy legs instead of overlapping them. Depth 2 buys that overlap
+ * back (p50 16.15) at the cost of a bimodal tail (p95 32.62).
  *
- * So `split` is taken and deliberately NOT used to change the default; it stays
- * a parameter because the moment PR 4/5 change what the split costs per frame,
- * this is the decision that has to be re-measured, and a bool nobody passes is a
- * decision nobody revisits. `DXR_APP_HWND_LATENCY=1` remains available for the
- * A/B without a rebuild.
+ * #3118 then put a window on a render-adapter screen on the render device, and
+ * there the second buffer is one refresh of latency and nothing else. Same app
+ * full screen at 3840x2160 on a 60 Hz second screen of the render adapter,
+ * PresentMon on the service, 18 s; present-to-display p50, presents per second,
+ * display gaps over 25 ms:
+ *
+ *   |                          | depth 1             | depth 2            |
+ *   |--------------------------|---------------------|--------------------|
+ *   | render device            | 15.8 ms / 60 / 0    | 31.8 ms / 60 / 0   |
+ *   | split (follow off)       | 15.5 ms / 48 / 219  | 31.4 ms / 60 / 3   |
+ *
+ * On the head panel (split) one run each gave 14.9 ms / 60 / 6 at depth 1 and
+ * 14.5 ms / 50.7 / 165 at depth 2: not enough to change the split's default.
+ *
+ * A one-adapter PC has no split, so its chain is on the render device too: depth
+ * 1 since #3118, on the first table's word that depth does not matter there.
+ * Nothing backs this chain off to 2 when the GPU cannot keep up (the latency
+ * governor drives the workspace chain only); `DXR_APP_HWND_LATENCY=2` does.
+ *
+ * @param split The chain's REAL device is the split's output device: ask
+ *              @ref svc_client_split when making it, @ref svc_app_chain_latency
+ *              once it exists.
  */
 static UINT
 dxr_app_hwnd_latency(bool split)
 {
-	(void)split; // see the 2×2 above — measured, not assumed
-	const char *e = getenv("DXR_APP_HWND_LATENCY");
-	int v = (e != nullptr && e[0] != '\0') ? atoi(e) : 2;
-	if (v < 1) {
-		v = 1;
-	}
-	if (v > 3) {
-		v = 3;
-	}
-	return (UINT)v;
+	return comp_service_app_chain_depth(split, getenv("DXR_APP_HWND_LATENCY"));
 }
 
 //! #1014 Bug B: how long the ACTIVE presenter's frame-latency waitable may stay
@@ -572,7 +580,8 @@ struct d3d11_client_render_resources
 	ID3D11Device *chain_device;
 
 	//! #964: frame-latency waitable of an APP_HWND presenter's swap chain
-	//! (created with FRAME_LATENCY_WAITABLE_OBJECT + per-CHAIN max latency 1).
+	//! (created with FRAME_LATENCY_WAITABLE_OBJECT + a per-CHAIN max latency,
+	//! @ref chain_latency).
 	//! The render thread probes it with a ZERO timeout before touching that
 	//! back buffer and skips the presenter entirely when it is not signaled —
 	//! the #924 model, applied to a cross-process window. Without it,
@@ -583,6 +592,10 @@ struct d3d11_client_render_resources
 	//! Owned here; closed in fini_client_render_resources. Survives
 	//! ResizeBuffers as long as the creation flag is preserved.
 	HANDLE frame_latency_waitable;
+
+	//! The max frame latency that chain was made with (dxr_app_hwnd_latency),
+	//! 0 = not waitable. Outlives the chain, for the offset of the next one.
+	UINT chain_latency;
 
 	//! Back buffer render target view
 	wil::com_ptr<ID3D11RenderTargetView> back_buffer_rtv;
@@ -1576,6 +1589,12 @@ struct d3d11_service_compositor
 	//! holder's pacing wait most likely spent, so it is re-primed up front
 	//! rather than after the desync watchdog has let a stale frame sit.
 	bool was_active_presenter;
+	//! A slot of this chain's waitable was consumed and nothing was presented
+	//! with it: the pacer won it and another presenter took over, or a repaint
+	//! gave up. DXGI signals a slot only once, so it is kept for the next frame
+	//! of this chain. At depth 1 it is the only one: losing it would freeze the
+	//! window until the desync watchdog. Under render_mutex.
+	bool app_grant_held;
 
 	//! #925 S4 tier 2: this client may hold a multi-comp slot (i.e. it is
 	//! neither a bridge relay nor a workspace controller). Gates the commit-
@@ -8744,13 +8763,13 @@ init_client_render_resources(struct d3d11_service_system *sys,
 					wil::com_ptr<IDXGISwapChain2> sc2;
 					if (SUCCEEDED(res->swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
 						// Per CHAIN, never the device (DXR_APP_HWND_LATENCY).
-						sc2->SetMaximumFrameLatency(
-						    dxr_app_hwnd_latency(svc_client_split(sys, c, kind)));
+						res->chain_latency =
+						    dxr_app_hwnd_latency(svc_client_split(sys, c, kind));
+						sc2->SetMaximumFrameLatency(res->chain_latency);
 						res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
 						// A queue of N holds a frame N-1 periods past the first
 						// vblank it could reach: start the forward horizon there.
-						res->weave_lat.po_seed(
-						    (int)dxr_app_hwnd_latency(svc_client_split(sys, c, kind)) - 1);
+						res->weave_lat.po_seed((int)res->chain_latency - 1);
 					}
 				}
 				svc_out_chain_refresh_rtv(sys, res->swap_chain.get(), chain_dev, res->back_buffer_rtv,
@@ -8765,8 +8784,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 					U_LOG_W(
 					    "[pipeline] presenter=APP_HWND hwnd=%p %ux%u (waitable, max "
 					    "latency %u)",
-					    res->hwnd, canvas_w, canvas_h,
-					    dxr_app_hwnd_latency(svc_client_split(sys, c, kind)));
+					    res->hwnd, canvas_w, canvas_h, res->chain_latency);
 				} else {
 					U_LOG_W(
 					    "[pipeline] presenter=APP_HWND hwnd=%p %ux%u (UNPACED — "
@@ -11720,7 +11738,8 @@ emit_render_diag_if_window_elapsed(struct d3d11_service_system *sys)
 	// #964: pipeline presenter counters on the same window. The ratio
 	// pipe_active_present : pipe_active_skip is the diagnostic for the
 	// probe-then-skip app-HWND path — a few percent of skips is probe/vblank
-	// jitter (try DXR_APP_HWND_LATENCY=2 for a buffer of slack), skips
+	// jitter (on a depth 1 chain, try DXR_APP_HWND_LATENCY=2 for a buffer of
+	// slack), skips
 	// dominating means DWM is not consuming that window's flips at all.
 	// pipe_active_backoff counts only the watchdog/occlusion parking.
 	// presenter = enum d3d11_presenter_kind of the active presenter at emit.
@@ -14396,6 +14415,15 @@ dxr_split_cover_note(struct d3d11_service_system *sys,
 	r_n = 0;
 }
 
+//! The depth @p c's existing app-window chain runs at, from the device the chain
+//! is really on (#918): neither the live split nor the placement can disagree.
+static UINT
+svc_app_chain_latency(const struct d3d11_service_compositor *c)
+{
+	return dxr_app_hwnd_latency(c->sys != nullptr && c->sys->out_dev != nullptr &&
+	                            c->render.chain_device == c->sys->out_dev);
+}
+
 /*!
  * #964: may the render thread touch this APP_HWND presenter's back buffer this
  * frame?
@@ -14477,13 +14505,7 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 			wil::com_ptr<IDXGISwapChain2> sc2;
 			if (c->render.swap_chain &&
 			    SUCCEEDED(c->render.swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
-				// #918: the depth this chain was CREATED at, derived from its
-				// own device rather than the live split state — they agree
-				// since PR 4, and deriving it from the chain keeps the two
-				// facts from ever having to.
-				sc2->SetMaximumFrameLatency(
-				    dxr_app_hwnd_latency(c->sys != nullptr && c->sys->out_dev != nullptr &&
-				                         c->render.chain_device == c->sys->out_dev));
+				sc2->SetMaximumFrameLatency(svc_app_chain_latency(c));
 			}
 			c->probe_miss_since_ns = 0;
 		}
@@ -14497,6 +14519,11 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 		struct d3d11_multi_compositor *tmc = c->sys != nullptr ? c->sys->multi_comp : nullptr;
 		if (tmc != nullptr && tmc->app_present_token_sc == c->render.swap_chain.get() &&
 		    tmc->app_present_token.exchange(false, std::memory_order_acq_rel)) {
+			c->probe_miss_since_ns = 0;
+			return true;
+		}
+		if (c->app_grant_held) {
+			c->app_grant_held = false; // consumed earlier, never presented with
 			c->probe_miss_since_ns = 0;
 			return true;
 		}
@@ -14529,9 +14556,7 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 		// and must not be allowed to block on a full queue.
 		wil::com_ptr<IDXGISwapChain2> sc2;
 		if (c->render.swap_chain && SUCCEEDED(c->render.swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
-			sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(c->sys != nullptr &&
-			                                                 c->sys->out_dev != nullptr &&
-			                                                 c->render.chain_device == c->sys->out_dev));
+			sc2->SetMaximumFrameLatency(svc_app_chain_latency(c));
 		}
 		c->force_unpaced_present = true;
 		c->probe_miss_since_ns = now_ns; // re-arm; recovery is rate-limited
@@ -14810,17 +14835,22 @@ pipeline_flat_present(struct d3d11_service_system *sys, struct d3d11_service_com
 
 	uint32_t bb_w = 0, bb_h = 0;
 	pipeline_rtv_dims(c->render.back_buffer_rtv.get(), &bb_w, &bb_h);
+	// Every way out before the present keeps the slot the probe consumed.
+	const bool granted = c->render.frame_latency_waitable != nullptr;
 	if (bb_w == 0 || bb_h == 0) {
+		c->app_grant_held = granted;
 		return;
 	}
 	wil::com_ptr<ID3D11Resource> bb;
 	c->render.back_buffer_rtv->GetResource(bb.put());
 	if (!bb) {
+		c->app_grant_held = granted;
 		return;
 	}
 	if (!svc_flat_blit_view0(sys, c, svc_client_present_context(sys, c, PRESENTER_APP_HWND), bb.get(), 0, bb_w,
 	                         bb_h, /*clear_rtv*/ nullptr)) {
 		sys->render_diag_pipe_flat_skip.fetch_add(1, std::memory_order_relaxed);
+		c->app_grant_held = granted;
 		return;
 	}
 	// Never vsync-pace an unfocused window: sync interval 0 either way.
@@ -16216,8 +16246,8 @@ pipeline_split_bridge_atlas(struct d3d11_service_system *sys,
  * pays that slot back. Every early return between the probe and the Present —
  * a zero-sized target, an atlas the owner is mid-write into, and above all the
  * split's "nothing weavable this frame" (the bridge's egress slot not ready) —
- * therefore leaked one slot. At max latency 2, two such frames left the
- * waitable at zero for good; the 500 ms desync watchdog re-primed one slot,
+ * therefore leaked one slot. At max latency 2, two such frames (at 1, a single
+ * one) left the waitable at zero for good; the 500 ms desync watchdog re-primed one slot,
  * the same frames ate it again, and the hosted chain sat at ~9 presents/s
  * (plain-Chrome WebXR under the output-device split, "sluggish"; the cube
  * stand-in never hits that return and never showed it). Same fixture with the
@@ -17770,14 +17800,23 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	} else {
 		mc->pace_app_waitable = nullptr;
 	}
-	// #1014 Bug B: when the chain we pace on CHANGES, any outstanding token is
-	// dead weight — it was won on the old chain, whose slot is already spent,
-	// and holding it lets a much later frame present that chain on a grant that
-	// no longer corresponds to a free buffer. Drop it; the desync watchdog in
-	// pipeline_app_hwnd_ready is what recovers the lost slot. (Within ONE chain
-	// the token stays sticky — that fix is still load-bearing.)
+	// #1014 Bug B: when the chain we pace on CHANGES, any outstanding token was
+	// won on the old chain. Take it off the pacer, and leave the slot with the
+	// client that owns that chain (#3118: at depth 1 it is the chain's only one,
+	// and dropping it froze the window until the desync watchdog of
+	// pipeline_app_hwnd_ready once it was focused again). (Within ONE chain the
+	// token stays sticky — that fix is still load-bearing.)
 	if (next_pace_sc != mc->pace_app_sc) {
-		mc->app_present_token.store(false, std::memory_order_release);
+		if (mc->app_present_token.exchange(false, std::memory_order_acq_rel) &&
+		    mc->app_present_token_sc != nullptr) {
+			for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+				struct d3d11_service_compositor *oc =
+				    mc->clients[s].active ? mc->clients[s].compositor : nullptr;
+				if (oc != nullptr && oc->render.swap_chain.get() == mc->app_present_token_sc) {
+					oc->app_grant_held = true;
+				}
+			}
+		}
 		mc->app_present_token_sc = nullptr;
 	}
 	mc->pace_app_sc = next_pace_sc;
@@ -25846,6 +25885,8 @@ svc_app_chain_release(struct d3d11_service_system *sys, struct d3d11_service_com
 		mc->app_present_token.store(false, std::memory_order_release);
 	}
 
+	c->app_grant_held = false; // a slot of the chain that goes away now
+
 	// The segment DPs belong to the old device; the next weave rebuilds them on
 	// the new one from the client's screen list. Until then the client locates
 	// one view set, which is what the flat frames in between show.
@@ -25903,10 +25944,13 @@ svc_app_chain_create(struct d3d11_service_system *sys,
 		(void)service_note_device_lost(sys, hr, "app_hwnd_chain_rebuild");
 		return hr;
 	}
+	const UINT old_latency = res->chain_latency;
+	res->chain_latency = 0;
 	if (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
 		wil::com_ptr<IDXGISwapChain2> sc2;
 		if (SUCCEEDED(res->swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
-			sc2->SetMaximumFrameLatency(dxr_app_hwnd_latency(split));
+			res->chain_latency = dxr_app_hwnd_latency(split);
+			sc2->SetMaximumFrameLatency(res->chain_latency);
 			res->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
 		}
 	}
@@ -25917,10 +25961,14 @@ svc_app_chain_create(struct d3d11_service_system *sys,
 	svc_note_out_device_chain(sys, res, true); // #918 PR 6
 
 	// The new chain is on another output: a new vblank grid and a new present
-	// count. The learned queue offset (po_applied) is kept: the queue depth is
-	// the same on both devices. Nothing the render thread believed about the
-	// old chain's free buffers holds.
+	// count. The learned queue offset (po_applied) moves by the difference in
+	// queue depth, or the forward horizon would be a period off until the loop
+	// has relearned it (~17 s). Nothing the render thread believed about the old
+	// chain's free buffers holds.
 	res->weave_lat.grid_forget();
+	if (old_latency != 0 && res->chain_latency != 0) {
+		res->weave_lat.po_shift((int)res->chain_latency - (int)old_latency);
+	}
 	c->probe_miss_since_ns = 0;
 	c->present_backoff_until_ns = 0;
 	c->force_unpaced_present = false;
@@ -25959,8 +26007,9 @@ svc_client_follow_window_screen(struct d3d11_service_system *sys, struct d3d11_s
 		const bool ok = SUCCEEDED(svc_app_chain_create(sys, c, &c->app_chain_retry_desc));
 		c->app_chain_retry_ns = ok ? 0 : now_ns + SVC_APP_CHAIN_RETRY_NS;
 		if (ok) {
-			U_LOG_W("[pipeline] presenter placement: the app window's chain is back on the %s device",
-			        c->placement.on_render ? "render" : "output");
+			U_LOG_W("[pipeline] presenter placement: the app window's chain is back on the %s device "
+			        "(max latency %u)",
+			        c->placement.on_render ? "render" : "output", c->render.chain_latency);
 		}
 		return;
 	}
@@ -25992,14 +26041,16 @@ svc_client_follow_window_screen(struct d3d11_service_system *sys, struct d3d11_s
 	desc.Height = (UINT)cr.bottom;
 
 	const int was_split = c->placement.on_render ? 0 : 1;
+	const UINT was_latency = c->render.chain_latency;
 	svc_app_chain_release(sys, c);
 	comp_service_placement_done(&c->placement, move, true);
 	HRESULT hr = svc_app_chain_create(sys, c, &desc);
 	if (SUCCEEDED(hr)) {
-		U_LOG_W("[pipeline] presenter placement: CHANGED split=%d -> split=%d reason=%s", was_split,
-		        was_split ? 0 : 1,
+		U_LOG_W("[pipeline] presenter placement: CHANGED split=%d -> split=%d reason=%s (max latency %u -> %u)",
+		        was_split, was_split ? 0 : 1,
 		        was_split ? COMP_SERVICE_REASON_WINDOW_SCREEN_ADAPTER
-		                  : COMP_SERVICE_REASON_WINDOW_SCREEN_ON_OUTPUT);
+		                  : COMP_SERVICE_REASON_WINDOW_SCREEN_ON_OUTPUT,
+		        was_latency, c->render.chain_latency);
 		return;
 	}
 	// Back to the device it came from, and never again toward this one.

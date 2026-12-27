@@ -704,7 +704,9 @@ render device, nothing through the egress ring.
   reason=window_screen_adapter`, and back with `reason=window_screen_on_output_adapter`.
 - **Rule 4's gate** compares a screen's adapter with the client's own chain, so such a client is
   paced at that screen's rate. The weave-latency grid is forgotten with the old chain; the learned
-  present-queue offset stays.
+  present-queue offset moves by the difference in queue depth.
+- **Queue depth.** A chain on the render device has a frame-latency depth of 1, one on the split 2
+  (`DXR_APP_HWND_LATENCY` overrides both; measurements at `dxr_app_hwnd_latency`).
 - **Two clients** on different screens each keep their own placement. The one panel DP follows the
   focused client; a focus change between them is a device crossing, at most one per second.
 - **Unchanged.** A window on a screen of the output adapter (the head panel), a one-adapter machine,
