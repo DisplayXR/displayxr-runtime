@@ -75,7 +75,23 @@ struct dc_amount
 	double front_depth_mm, behind_depth_mm; //!< distance from the glass, robust
 	double share_front;                     //!< fraction of the samples in front of the glass
 	double total_mm;                        //!< front_mm + behind_mm
+	//! The 5th / 95th percentile extent from the glass, metres: what the
+	//! comfort ceiling judges (dc_ceiling_k).
+	double front_extent_m, behind_extent_m;
 };
+
+//! The comfort zone as distances from the glass, metres, both positive
+//! (behind may be +inf): the limits a converter is given.
+void
+dc_comfort_limits_m(const struct dc_geom *g, double *out_front_m, double *out_behind_m);
+
+/*!
+ * The comfort ceiling: the factor to scale depth by, about the glass, so that
+ * the measured extent fits the zone. Never above 1 (a ceiling, not a target),
+ * and 1 when nothing exceeds.
+ */
+double
+dc_ceiling_k(const struct dc_geom *g, double front_extent_m, double behind_extent_m);
 
 //! From positions (metres in front of the glass). Sorts @p z in place.
 void

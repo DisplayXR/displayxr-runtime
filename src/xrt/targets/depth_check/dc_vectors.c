@@ -50,6 +50,25 @@ static const char *const k_shapes[] = {"sphere",   "cube", "slab", "ellipsoid:0.
                                        "box:1,1,3"};
 static const double k_shape_yaws[] = {0.0, 45.0};
 static const double k_distances[] = {0.4, 0.6, 1.0};
+
+struct ceiling_case
+{
+	const char *name;
+	double distance_m, user_scale, front_m, behind_m;
+};
+
+// Extents are what a converter measures in a shot, from the glass.
+static const struct ceiling_case k_ceiling[] = {
+    {"relative relief 8 cm, laptop: inside, unchanged", 0.6, 1.0, 0.032, 0.048},
+    {"relative relief 8 cm, phone: front at the limit", 0.3, 1.0, 0.040, 0.040},
+    {"relative relief 8 cm, phone, glass far back: front exceeds", 0.3, 1.0, 0.064, 0.016},
+    {"metric room at the 30 cm cap: front binds", 0.6, 1.0, 0.200, 0.100},
+    {"metric room, deep behind: behind binds", 0.6, 1.0, 0.050, 0.500},
+    {"distant metric scene: little depth, never stretched up", 0.6, 1.0, 0.004, 0.008},
+    {"nothing in front", 0.6, 1.0, 0.000, 0.300},
+    {"user prefers half depth", 0.6, 0.5, 0.100, 0.100},
+    {"wall display", 1.0, 1.0, 0.300, 0.600},
+};
 static const double k_points_mm[] = {-300.0, -50.0, 20.0, 150.0};
 
 static double
@@ -268,7 +287,33 @@ dc_vectors_emit(FILE *f)
 		        k_distances[i], (double)z.front_diopters, (double)z.behind_diopters,
 		        (double)z.front_disparity_m * 1e3, (double)z.behind_disparity_m * 1e3, i + 1 < nd ? "," : "");
 	}
-	fputs("],\n\"disparity\": [\n", f);
+	// The comfort ceiling for converted depth (guide section 5): the zone as
+	// distances from the glass, and the factor that fits a measured extent.
+	fputs(
+	    "],\n\"comfort_ceiling\": {\n"
+	    "\"rule\": \"front_limit_m = V - 1/(1/V + front_diopters), behind_limit_m = 1/(1/V - "
+	    "behind_diopters) - V, the zone scaled by user_scale; k = min(1, front_limit_m/front_extent_m, "
+	    "behind_limit_m/behind_extent_m), an extent of 0 is ignored; extents are the 5th and 95th "
+	    "percentile of the content from the glass; scale depth by k about the glass; k is never above "
+	    "1\",\n\"tolerance\": {\"m\": 0.0005, \"k\": 0.002},\n\"cases\": [\n",
+	    f);
+	const size_t nc = sizeof(k_ceiling) / sizeof(k_ceiling[0]);
+	for (size_t i = 0; i < nc; i++) {
+		const struct ceiling_case *cc = &k_ceiling[i];
+		struct dc_geom cg;
+		dc_geom_default(&cg);
+		cg.viewer_m = cc->distance_m;
+		cg.user_scale = cc->user_scale;
+		double lf, lb;
+		dc_comfort_limits_m(&cg, &lf, &lb);
+		fprintf(f,
+		        "{\"name\": \"%s\", \"distance_m\": %.1f, \"user_scale\": %.1f, \"front_extent_m\": %.3f, "
+		        "\"behind_extent_m\": %.3f, \"expect\": {\"front_limit_m\": %.4f, \"behind_limit_m\": %.4f, "
+		        "\"k\": %.4f}}%s\n",
+		        cc->name, cc->distance_m, cc->user_scale, cc->front_m, cc->behind_m, lf, lb,
+		        dc_ceiling_k(&cg, cc->front_m, cc->behind_m), i + 1 < nc ? "," : "");
+	}
+	fputs("]},\n\"disparity\": [\n", f);
 	const size_t npt = sizeof(k_points_mm) / sizeof(k_points_mm[0]);
 	struct dc_geom g;
 	dc_geom_default(&g);
@@ -406,6 +451,24 @@ dc_vectors_check(const char *path)
 		                      tol_mm);
 		failed += expect_near("comfort_zone", "behind_mm", (double)z.behind_disparity_m * 1e3,
 		                      num(c, "behind_mm"), tol_mm);
+		checked++;
+	}
+
+	cJSON_ArrayForEach(
+	    c, cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "comfort_ceiling"), "cases"))
+	{
+		struct dc_geom cg;
+		dc_geom_default(&cg);
+		cg.viewer_m = num(c, "distance_m");
+		cg.user_scale = num(c, "user_scale");
+		double lf, lb;
+		dc_comfort_limits_m(&cg, &lf, &lb);
+		const cJSON *ex = cJSON_GetObjectItemCaseSensitive(c, "expect");
+		failed += expect_near("comfort_ceiling", "front_limit_m", lf, num(ex, "front_limit_m"), 0.0005);
+		failed += expect_near("comfort_ceiling", "behind_limit_m", lb, num(ex, "behind_limit_m"), 0.0005);
+		failed += expect_near("comfort_ceiling", "k",
+		                      dc_ceiling_k(&cg, num(c, "front_extent_m"), num(c, "behind_extent_m")),
+		                      num(ex, "k"), 0.002);
 		checked++;
 	}
 

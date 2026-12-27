@@ -94,6 +94,33 @@ amount_from_extremes(
 }
 
 void
+dc_comfort_limits_m(const struct dc_geom *g, double *out_front_m, double *out_behind_m)
+{
+	struct u_stereo_comfort z;
+	u_stereo_comfort_compute(g->zone, g->zone_custom_diopters, (float)g->viewer_m, (float)g->user_scale, &z);
+	const double v = g->viewer_m, inv = 1.0 / v;
+	*out_front_m = v - 1.0 / (inv + (double)z.front_diopters);
+	// (Not named "far": the Windows headers define that word.)
+	const double inv_behind = inv - (double)z.behind_diopters;
+	*out_behind_m = (isinf(z.behind_diopters) || inv_behind <= 0.0) ? INFINITY : 1.0 / inv_behind - v;
+}
+
+double
+dc_ceiling_k(const struct dc_geom *g, double front_extent_m, double behind_extent_m)
+{
+	double front, behind;
+	dc_comfort_limits_m(g, &front, &behind);
+	double k = 1.0;
+	if (front_extent_m > 0.0 && front / front_extent_m < k) {
+		k = front / front_extent_m;
+	}
+	if (behind_extent_m > 0.0 && behind / behind_extent_m < k) {
+		k = behind / behind_extent_m;
+	}
+	return k;
+}
+
+void
 dc_amount_from_z(double *z, size_t n, const struct dc_geom *g, struct dc_amount *out)
 {
 	memset(out, 0, sizeof(*out));
@@ -104,6 +131,9 @@ dc_amount_from_z(double *z, size_t n, const struct dc_geom *g, struct dc_amount 
 	const size_t i01 = (size_t)((double)(n - 1) * 0.01 + 0.5);
 	const size_t i99 = (size_t)((double)(n - 1) * 0.99 + 0.5);
 	amount_from_extremes(z[i99], z[i01], z[n - 1], z[0], g, out);
+	const double z95 = z[(size_t)((double)(n - 1) * 0.95 + 0.5)], z05 = z[(size_t)((double)(n - 1) * 0.05 + 0.5)];
+	out->front_extent_m = z95 > 0.0 ? z95 : 0.0;
+	out->behind_extent_m = z05 < 0.0 ? -z05 : 0.0;
 	size_t a = 0, b = n; // first index with z > 0
 	while (a < b) {
 		const size_t mid = (a + b) / 2;
@@ -123,6 +153,8 @@ dc_amount_from_disparity(
 	memset(out, 0, sizeof(*out));
 	const double zf = dc_z_from_disparity_m(g, near_m), zb = dc_z_from_disparity_m(g, far_m);
 	amount_from_extremes(zf, zb, zf, zb, g, out);
+	out->front_extent_m = zf > 0.0 ? zf : 0.0;
+	out->behind_extent_m = zb < 0.0 ? -zb : 0.0;
 	out->share_front = share_front;
 }
 
@@ -344,6 +376,7 @@ dc_out_amount(struct dc_out *o, const char *group, const struct dc_amount *a, co
 	dc_out_num(o, "front_max_mm", a->front_max_mm, 2);
 	dc_out_num(o, "behind_max_mm", a->behind_max_mm, 2);
 	dc_out_num(o, "share_front", a->share_front, 3);
+	dc_out_num(o, "ceiling_k", dc_ceiling_k(g, a->front_extent_m, a->behind_extent_m), 3);
 
 	struct dc_verdict v;
 	dc_judge(a, g, &v);
