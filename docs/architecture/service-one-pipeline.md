@@ -74,7 +74,8 @@ the mode writers correct as written.
 panel DP to its window while it is focused.
 
 **Never block the render thread on a foreign window.** `APP_HWND` swap chains are created with
-`FRAME_LATENCY_WAITABLE_OBJECT` + per-chain `SetMaximumFrameLatency(1)` (`DXR_APP_HWND_LATENCY`;
+`FRAME_LATENCY_WAITABLE_OBJECT` + a per-chain `SetMaximumFrameLatency` (2 on the output-device split, 1 on the render device;
+`DXR_APP_HWND_LATENCY` overrides both;
 never the device-wide call) and are presented only after a zero-timeout probe of the waitable (the
 #924 token model; the loop paces on the active presenter's waitable). Measured: `Present(1)` on an
 occluded cross-process flip chain throttles to DWM's drain rate for that window — 138–626 ms per
