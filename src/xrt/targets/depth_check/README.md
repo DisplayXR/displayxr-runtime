@@ -65,6 +65,9 @@ disparity is on the glass.
 - `amount`: disparity in front and behind (1st and 99th percentile of the picture; `_max` are the
   extremes), the same in diopters and as a distance from the glass, and `share_front`, the part
   of the picture in front.
+- `ceiling_k` (in every amount): the factor a converter would scale the depth by, about the glass,
+  to fit the comfort zone. It judges the 5th and 95th percentile of the content, is 1 when nothing
+  exceeds, and is never above 1: the zone is a ceiling, not an amount to stretch to.
 
 `--amount` selects how nearness becomes depth:
 
@@ -135,6 +138,9 @@ listed at the end of the guide.
 `sampled_object_rule` pins the rule as renderers compute it (first 2048 samples in draw order) on
 one small mesh the file describes. displayxr-common and the web SDK pin the same mesh and values,
 so passing it means the port draws the same points in the same order.
+
+`comfort_ceiling` holds the zone as distances from the glass in metres and that factor, for a
+converter that reduces its depth to fit the zone (runtime issue #3136).
 
 A shape in `object_rule` is `sphere` (diameter 1), `cube` (side 1), `slab` (1 x 1 x 0.02, its
 face toward the viewer), `ellipsoid:<rx>,<ry>,<rz>` (radii) or `box:<x>,<y>,<z>` (sizes); `yaw_deg`

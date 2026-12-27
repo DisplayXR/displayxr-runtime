@@ -61,6 +61,20 @@
 {"zone": "shibata", "distance_m": 0.6, "front_diopters": 0.5696, "behind_diopters": 0.6324, "front_mm": 21.53, "behind_mm": 23.91},
 {"zone": "shibata", "distance_m": 1.0, "front_diopters": 0.5922, "behind_diopters": 0.5563, "front_mm": 37.31, "behind_mm": 35.04}
 ],
+"comfort_ceiling": {
+"rule": "front_limit_m = V - 1/(1/V + front_diopters), behind_limit_m = 1/(1/V - behind_diopters) - V, the zone scaled by user_scale; k = min(1, front_limit_m/front_extent_m, behind_limit_m/behind_extent_m), an extent of 0 is ignored; extents are the 5th and 95th percentile of the content from the glass; scale depth by k about the glass; k is never above 1",
+"tolerance": {"m": 0.0005, "k": 0.002},
+"cases": [
+{"name": "relative relief 8 cm, laptop: inside, unchanged", "distance_m": 0.6, "user_scale": 1.0, "front_extent_m": 0.032, "behind_extent_m": 0.048, "expect": {"front_limit_m": 0.1528, "behind_limit_m": 0.3669, "k": 1.0000}},
+{"name": "relative relief 8 cm, phone: front at the limit", "distance_m": 0.3, "user_scale": 1.0, "front_extent_m": 0.040, "behind_extent_m": 0.040, "expect": {"front_limit_m": 0.0400, "behind_limit_m": 0.0983, "k": 1.0000}},
+{"name": "relative relief 8 cm, phone, glass far back: front exceeds", "distance_m": 0.3, "user_scale": 1.0, "front_extent_m": 0.064, "behind_extent_m": 0.016, "expect": {"front_limit_m": 0.0400, "behind_limit_m": 0.0983, "k": 0.6255}},
+{"name": "metric room at the 30 cm cap: front binds", "distance_m": 0.6, "user_scale": 1.0, "front_extent_m": 0.200, "behind_extent_m": 0.100, "expect": {"front_limit_m": 0.1528, "behind_limit_m": 0.3669, "k": 0.7642}},
+{"name": "metric room, deep behind: behind binds", "distance_m": 0.6, "user_scale": 1.0, "front_extent_m": 0.050, "behind_extent_m": 0.500, "expect": {"front_limit_m": 0.1528, "behind_limit_m": 0.3669, "k": 0.7338}},
+{"name": "distant metric scene: little depth, never stretched up", "distance_m": 0.6, "user_scale": 1.0, "front_extent_m": 0.004, "behind_extent_m": 0.008, "expect": {"front_limit_m": 0.1528, "behind_limit_m": 0.3669, "k": 1.0000}},
+{"name": "nothing in front", "distance_m": 0.6, "user_scale": 1.0, "front_extent_m": 0.000, "behind_extent_m": 0.300, "expect": {"front_limit_m": 0.1528, "behind_limit_m": 0.3669, "k": 1.0000}},
+{"name": "user prefers half depth", "distance_m": 0.6, "user_scale": 0.5, "front_extent_m": 0.100, "behind_extent_m": 0.100, "expect": {"front_limit_m": 0.0876, "behind_limit_m": 0.1405, "k": 0.8757}},
+{"name": "wall display", "distance_m": 1.0, "user_scale": 1.0, "front_extent_m": 0.300, "behind_extent_m": 0.600, "expect": {"front_limit_m": 0.3719, "behind_limit_m": 1.2536, "k": 1.0000}}
+]},
 "disparity": [
 {"distance_m": 0.4, "ipd_mm": 63, "z_front_mm": -300, "disparity_mm": 27.000},
 {"distance_m": 0.4, "ipd_mm": 63, "z_front_mm": -50, "disparity_mm": 7.000},
