@@ -1565,8 +1565,8 @@ comp_d3d11_target_app_take_wait_instant(void)
 }
 
 
-extern "C" void
-comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool mode_3d)
+extern "C" bool
+comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d)
 {
 	g_frame_witness_d3d11.count_weave(false, mode_3d);
 	// Late-weave pacing, two stages. Stage 1: the waitable caps the queue.
@@ -1717,8 +1717,14 @@ comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicte
 			g_app_stage2_max_ns.store(stage2_ns, std::memory_order_relaxed);
 		}
 	}
+	return !wait_timed_out;
+}
+
+extern "C" void
+comp_d3d11_target_weave_stamp(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool wait_ok)
+{
 	g_weave_latency_d3d11.mark_weave("d3d11", predicted_display_time_ns);
-	if (wait_timed_out) {
+	if (!wait_ok) {
 		// DWM stopped pickup (occlusion/minimize) — not saturation. Without
 		// this the ~100 ms timeout is below the governor's 250 ms pause
 		// threshold and reads as a saturated pipeline, pinning max depth.
@@ -1745,6 +1751,13 @@ comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicte
 			}
 		}
 	}
+}
+
+extern "C" void
+comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool mode_3d)
+{
+	const bool wait_ok = comp_d3d11_target_weave_wait(target, mode_3d);
+	comp_d3d11_target_weave_stamp(target, predicted_display_time_ns, wait_ok);
 }
 
 extern "C" void
