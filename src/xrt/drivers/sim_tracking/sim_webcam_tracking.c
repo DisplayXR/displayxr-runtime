@@ -30,6 +30,8 @@ sim_webcam_config_defaults(struct sim_webcam_config *cfg)
 	cfg->collapse_ns = SIM_WEBCAM_DEFAULT_COLLAPSE_NS;
 	cfg->revive_ns = SIM_WEBCAM_DEFAULT_REVIVE_NS;
 	cfg->euro_min_cutoff_hz = 1.0f;
+	cfg->euro_depth_min_cutoff_hz = 0.5f;
+	cfg->euro_separation_min_cutoff_hz = 0.5f;
 	cfg->euro_beta = 1.5f;
 	cfg->euro_d_cutoff_hz = 1.0f;
 }
@@ -280,23 +282,28 @@ sim_webcam_track_update(struct sim_webcam_track_state *s,
 			sim_webcam_track_sample(s, cfg, dummy, t_ns, &now);
 			w = now.weight;
 		}
-		for (int i = 0; i < 6; i++) {
-			sim_one_euro_reset(&s->filters[i]);
+		for (int c = 0; c < 3; c++) {
+			sim_one_euro_reset(&s->mid[c]);
+			sim_one_euro_reset(&s->sep[c]);
 		}
 		s->acquire_ns = t_ns;
 		s->revive_from = w;
 		s->acquisitions++;
 		s->have_face = true;
 	}
-	for (int e = 0; e < 2; e++) {
-		const float in[3] = {eyes[e].x, eyes[e].y, eyes[e].z};
-		float o[3];
-		for (int c = 0; c < 3; c++) {
-			o[c] = sim_one_euro_filter(&s->filters[e * 3 + c], cfg->euro_min_cutoff_hz, cfg->euro_beta,
-			                           cfg->euro_d_cutoff_hz, in[c], t_ns);
-		}
-		s->eyes[e] = (struct xrt_vec3){o[0], o[1], o[2]};
+	const float l[3] = {eyes[0].x, eyes[0].y, eyes[0].z};
+	const float r[3] = {eyes[1].x, eyes[1].y, eyes[1].z};
+	float mid[3], half[3];
+	for (int c = 0; c < 3; c++) {
+		const float mid_hz = c == 2 ? cfg->euro_depth_min_cutoff_hz : cfg->euro_min_cutoff_hz;
+		mid[c] = sim_one_euro_filter(&s->mid[c], mid_hz, cfg->euro_beta, cfg->euro_d_cutoff_hz,
+		                             (l[c] + r[c]) * 0.5f, t_ns);
+		half[c] = sim_one_euro_filter(&s->sep[c], cfg->euro_separation_min_cutoff_hz, cfg->euro_beta,
+		                              cfg->euro_d_cutoff_hz, r[c] - l[c], t_ns) *
+		          0.5f;
 	}
+	s->eyes[0] = (struct xrt_vec3){mid[0] - half[0], mid[1] - half[1], mid[2] - half[2]};
+	s->eyes[1] = (struct xrt_vec3){mid[0] + half[0], mid[1] + half[1], mid[2] + half[2]};
 	if (t_ns > s->last_face_ns) {
 		s->last_face_ns = t_ns;
 	}

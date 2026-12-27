@@ -1116,8 +1116,9 @@ ProbeOrder 200. Two sources, picked by `SOURCE`:
 - `script` (default) — a scripted viewer with **no camera**, the hardware-free CI source; with
   `CAMERA=1` it also simulates a webcam for the §6 calibration (the test bed);
 - `webcam` — the #1855 webcam eye tracker (moved here from `sim_display`): a plain colour webcam,
-  a face estimator for the two pupils, a pinhole + IPD-prior depth model, one-euro smoothing and
-  the MANAGED loss collapse. It pushes display-space eye samples **and** the camera-space block
+  a face estimator for the two pupils, a pinhole + IPD-prior depth model, one-euro smoothing
+  (the eyes' midpoint and the vector between them separately, depth and that vector more heavily than
+  x and y, by capture time) and the MANAGED loss collapse. It pushes display-space eye samples **and** the camera-space block
   (`XRT_TRACKING_SAMPLE_CAMERA_VALID`: camera key — USB `vvvv:pppp`, else the OS device id —
   per-eye unit direction and distance from the optical centre, the raw unsmoothed measurement of
   the newest face frame), so it is the reference input for the §6 calibration. `describe()`
