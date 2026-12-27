@@ -191,3 +191,18 @@ TEST_CASE("#3118 service placement: a failed move is not tried again")
 		CHECK(never_moves(&p, OUTPUT));
 	}
 }
+
+TEST_CASE("#3118 service placement: the chain's depth follows its device")
+{
+	CHECK(comp_service_app_chain_depth(/*split*/ true, nullptr) == 2);
+	CHECK(comp_service_app_chain_depth(/*split*/ false, nullptr) == 1);
+	CHECK(comp_service_app_chain_depth(true, "") == 2);
+	CHECK(comp_service_app_chain_depth(false, "") == 1);
+	// DXR_APP_HWND_LATENCY wins on both, clamped to 1..3.
+	for (bool split : {false, true}) {
+		CHECK(comp_service_app_chain_depth(split, "1") == 1);
+		CHECK(comp_service_app_chain_depth(split, "2") == 2);
+		CHECK(comp_service_app_chain_depth(split, "0") == 1);
+		CHECK(comp_service_app_chain_depth(split, "9") == 3);
+	}
+}

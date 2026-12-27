@@ -8,6 +8,7 @@
 
 #include "comp_service_placement.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 bool
@@ -57,4 +58,14 @@ comp_service_placement_done(struct comp_service_placement *p, enum comp_service_
 	p->on_render = to_render == reached;
 	comp_hub_follow_done(&p->follow, to_render ? p->render_luid : p->output_luid, reached,
 	                     p->on_render ? p->render_luid : p->output_luid);
+}
+
+uint32_t
+comp_service_app_chain_depth(bool split, const char *override_value)
+{
+	if (override_value == NULL || override_value[0] == '\0') {
+		return split ? 2u : 1u;
+	}
+	const int v = atoi(override_value);
+	return v < 1 ? 1u : (v > 3 ? 3u : (uint32_t)v);
 }
