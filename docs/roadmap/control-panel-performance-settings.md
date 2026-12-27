@@ -629,6 +629,7 @@ environment still wins):
 | Var | Read site | Mechanism | Default | Proc | Tier | What it does |
 |---|---|---|---|---|---|---|
 | `DXR_VIEW_RIG_FOLLOW_NAV` | `state_trackers/oxr/oxr_session.c` (`session_view_rig_follow`, in-process) and `ipc/server/ipc_server_handler.c` (`ipc_view_rig_follow`, the service for IPC clients) | `DEBUG_GET_ONCE_BOOL` (settings chain, managed) | **on** (kill switch) | App + Svc | 1 | ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): an app that chains `XrViewRigFollowDXR` with the NAVIGATION bit next to its view-rig descriptor has the rig's travel (fly camera or navigating input provider) composed onto its declared pose. `0` ignores the bit (one WARN per process); the bit does nothing unless an app sets it. For IPC clients only the service's value counts. `displayxr-cli perf set DXR_VIEW_RIG_FOLLOW_NAV 0` |
+| `DXR_VIEWER_PREDICT_FIT` | `targets/common/target_viewer_tracking.c` (`sample_ring`: the app in-process, the service for IPC clients) | `DEBUG_GET_ONCE_BOOL` (settings chain, managed) | **on** (kill switch) | App + Svc | 1 | A viewer-tracking provider's eyes past its newest sample are predicted from a line fitted over a short window of samples (`u_eye_history_get_fit`). `0` restores the velocity of the newest two samples (one WARN per process). It never touches a display processor's own eyes. For IPC clients only the service's value counts. `displayxr-cli perf set DXR_VIEWER_PREDICT_FIT 0` |
 
 ### Diagnostics / observers
 

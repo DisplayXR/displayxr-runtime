@@ -106,6 +106,11 @@ static const char *const managed_names[] = {
     // its first release. Read once by the service, which starts with the logon
     // environment, so a persisted store is the only reliable way to set it.
     "DXR_STEREO_CAMERA_D3D11",
+    // The viewer-tracking provider's fitted prediction (=0 restores the
+    // two-sample velocity). Read once per process where the views are computed:
+    // the app in-process, the service (logon environment) for IPC clients, so
+    // only a persisted value reaches both.
+    "DXR_VIEWER_PREDICT_FIT",
 };
 
 #define MANAGED_COUNT ((uint32_t)(sizeof(managed_names) / sizeof(managed_names[0])))

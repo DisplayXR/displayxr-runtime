@@ -22,8 +22,8 @@ the second job, and only on a screen whose display does not track the viewer its
 - **Publishes samples, not a latest value.** Each sample carries its *capture* time. The trunk
   keeps them in an eye-pair ring (`util/u_eye_history.h`, the same ring the DP eye query uses,
   N6 Part 1) and samples it at the caller's target time — the frame's `displayTime` for
-  `xrLocateViews`: interpolated between samples, extrapolated a bounded distance past the newest
-  (50 ms), "last known, not tracking" when the newest is older than 500 ms.
+  `xrLocateViews`: interpolated between samples, predicted a bounded distance past the newest
+  (§4d), "last known, not tracking" when the newest is older than 500 ms.
 - **Never pushes into a display processor.** There is no `set_viewer_eyes` slot on the DP; the
   trunk decides whose eyes the *views* follow, the DP keeps weaving from its own.
 
@@ -460,6 +460,39 @@ here, keep the display's own per-mode flags". The composed advertisement marks H
 slot, `current_mode` / `active` the state in the screen's current mode (null without a session on
 it), `reason` why it is not offered (null when it is), `detail` what the provider tracks from.
 `null` for the whole object where the snapshot's builder did not evaluate it.
+### 4d. Prediction past the newest sample
+
+A camera's samples are always older than the frame they are used for, so a view's target time is
+nearly always past the newest one. The trunk then predicts (`u_eye_history_get_fit`), in the process
+that computes the views, from the samples alone: the same samples and target give the same answer in
+every process, however often it is asked.
+
+- **Speed** is the slope of a least-squares line over the newest samples, by *capture* time, per
+  axis: 110 ms for x and y (at least 3 samples), 220 ms for depth (at least 4), at most 14 samples.
+  The window restarts at a tracking loss, a layout change, or a gap over 150 ms. After a restart the
+  first sample is held and the second counts half. A slope that the newest motion contradicts, since
+  the head just stopped or turned, is cut back to it.
+- **Position** is the newest sample plus that speed, applied to the midpoint of the eyes. The eye
+  separation is the newest sample's, unchanged.
+- **Reach.** The motion is carried in full for 40 ms, levels off below 70 ms, and from 150 ms returns
+  to the newest sample, which it reaches at 500 ms, when the answer turns "not tracking". Speed is
+  limited to 1.5 m/s and the distance to 60 mm. The answer is continuous in the target time.
+- **The price.** On a still or slowly moving head this is steadier than a speed from two samples; on
+  a fast oscillation (about 1 Hz and up at 15 or 30 samples per second) and just after a stop or a
+  reversal it is somewhat further off. `tests_u_eye_history "[report]"` prints both, case by case.
+
+**What a provider should send.** Each sample is a *measurement* at its capture time. A provider that
+already predicts must stamp the sample with the time it predicted *for*, or the runtime predicts
+again on top.
+
+**Kill switch.** `DXR_VIEWER_PREDICT_FIT=0` restores the velocity of the newest two samples, carried
+at most 50 ms. It is a persisted setting (`displayxr-cli perf set DXR_VIEWER_PREDICT_FIT 0`, next
+launch), because the app reads it in-process and the service reads it for IPC clients.
+
+A display processor's own eyes are never predicted by this: its answers are already predicted, and
+the compositors read their ring without extrapolation (`u_eye_history_get_clamped`). sim_display's
+deprecated webcam alias keeps the two-sample prediction.
+
 ## 5. The composed `XR_DXR_display_info` advertisement
 
 The display plug-in reports only what **it** does; `sim_display` stays honest (0 modes, no

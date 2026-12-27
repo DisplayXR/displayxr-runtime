@@ -1240,6 +1240,20 @@ if(TARGET tests_oxr_view_space)
 		                 DXR_VIEWER_POSE_PAGE=none
 		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[script],[script_default]" --success
 		         )
+		# The viewer prediction and its kill switch (DXR_VIEWER_PREDICT_FIT, read
+		# once per process, so one arm each).
+		add_test(NAME tests_viewer_tracking_per_screen_predict_fit
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=script DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_VIEWER_POSE_PAGE=none DXR_VIEWER_PREDICT_FIT=1
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[predict_fit]" --success
+		         )
+		add_test(NAME tests_viewer_tracking_per_screen_predict_two
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=script DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_VIEWER_POSE_PAGE=none DXR_VIEWER_PREDICT_FIT=0
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[predict_two]" --success
+		         )
 		add_test(NAME tests_viewer_tracking_per_screen_stub
 		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
 		                 DXR_TRACKING_SIM_TRACKING_SOURCE=webcam DXR_TRACKING_SIM_TRACKING_ENABLE=0

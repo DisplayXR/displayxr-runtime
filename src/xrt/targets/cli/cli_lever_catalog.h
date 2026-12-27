@@ -9,7 +9,7 @@
  * Edit the census and re-run the script; the lint workflow runs it with
  * --check, which also fails when a name here no longer occurs in src/xrt.
  *
- * 89 levers: 69 Tier 1 (next launch), 20 Tier 2 (service-scoped).
+ * 90 levers: 70 Tier 1 (next launch), 20 Tier 2 (service-scoped).
  *
  * This is a DESCRIPTION of the levers, not a way to set them: only the names
  * u_setting_is_managed() accepts resolve from the per-user / machine stores.
@@ -85,6 +85,7 @@ static const struct cli_lever cli_lever_catalog[] = {
 	{"DXR_STEREO_CAMERA_UVC_DECODER", 1, "Svc", "auto", "ADR-043 Amendment 4: MJPEG decode path of the UVC stereo webcam source - auto (hardware MJPEG decoder MFT on a GPU, else software, one WARN), hardware (never fall back: the open fails), software."},
 	{"DXR_STEREO_CAMERA_VK_REMAP", 1, "Svc", "on (Android)", "The service rectifies the NV12 frames of RECTIFIED streams in a Vulkan compute pass on its own low-priority device instead of on the CPU; the output is bit-identical."},
 	{"DXR_ULTRALEAP_SETTLE_MS", 1, "Both", "UL_SETTLE_DEFAULT_MS", "How long to wait for a definitive Leap \"attached\" answer before role arbitration"},
+	{"DXR_VIEWER_PREDICT_FIT", 1, "App + Svc", "on (kill switch)", "A viewer-tracking provider's eyes past its newest sample are predicted from a line fitted over a short window of samples (u_eye_history_get_fit)."},
 	{"DXR_VIEWS_CHANGE_EVENT", 1, "App", "on", "#1488 kill switch. 0 never emits XrEventDataViewConfigurationViewsChangedEXT."},
 	{"DXR_VIEWS_CHANGE_LIVE", 1, "App", "on", "#1488 kill switch. 0 makes xrEnumerateViewConfigurationViews always answer from the frozen xrCreateInstance-time snapshot, i.e. exactly the pre-#1488 behaviour, regardless of enablement - and..."},
 	{"DXR_VIEW_RIG_FOLLOW_NAV", 1, "App + Svc", "on (kill switch)", "ADR-034 Amendment 9 (XR_DXR_view_rig spec 6): an app that chains XrViewRigFollowDXR with the NAVIGATION bit next to its view-rig descriptor has the rig's travel (fly camera or navigating input..."},
