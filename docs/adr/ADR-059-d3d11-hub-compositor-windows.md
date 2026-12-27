@@ -293,7 +293,7 @@ report. Track the unblocked defaults here:
 | | VK deposit DIRECT ingress on one adapter | #2563 (v2.66.1) |
 | | D3D11 hub on one adapter (`same_adapter_needs_opt_in` off) | Amendment 4 |
 | GL hub validation (open) | GL hub default (today exactly `DXR_HUB=1`) | — |
-| #2337 (GPU-wait the in-flight slot) | cross-adapter DIRECT-equivalent freshness | — |
+| #2337 (pick the slot after the weave wait) | cross-adapter DIRECT-equivalent freshness | Amendment 5 (hardware run open) |
 
 ## Amendment 1 (2026-10-24) — bridge ingress is one frame stale; direct ingress is a frame fresher
 
@@ -424,6 +424,33 @@ staged against 6 % DIRECT — the cost was there, just absorbed. Turning the spl
 switch, a refusal, a texture-class session) is visible in the log instead of only on a GPU counter.
 `scripts/measure_hub_ingress.ps1` measures fps plus the app's GPU 3D and COPY engine load per
 environment arm, with the route lines from the log; use it for any change to these defaults.
+
+## Amendment 5 (2026-12-27) — the bridge slot is picked after the weave wait, when that is steady (#2337)
+
+**Cause, corrected.** Amendment 1 blamed the CPU completion check. The check is only half of it: the
+hub ran it right after the submit and *then* waited up to most of a refresh for its weave moment, so a
+copy that landed during the wait was not looked at. The D3D11 tier's own split has always picked after
+that wait.
+
+**Decision.** `comp_hub_d3d11_weave_and_present` keeps its pick before the wait, which decides whether
+the frame presents at all, and looks again after the wait. It swaps to the newest landed slot of the
+same layout generation if that is newer. The check stays non-blocking, and everything that belongs to a
+slot is read from the final one: SRV, content box and residual crop, tile clip, predicted display time,
+segment partition, plane recipe with its backdrop / Local2D / mask planes, the lazy-transparency probe
+and a capture. A repaint keeps the retained slot. GPU-waiting the in-flight slot, the experiment
+Amendment 1 proposed, is not done: a late copy would then delay the present.
+
+**The judder guard** (`util/comp_late_pick.h`). A copy that sometimes misses the end of the wait would
+show one frame twice and skip the next. The late pick therefore engages after 30 consecutive frames
+whose own copy had landed by the end of the wait, and disengages on the first miss, when that frame is
+repeated anyway. After a miss it needs 120 such frames, doubled up to 3840 while it keeps failing within
+600 frames of engaging.
+
+**Scope.** Cross-adapter bridges of the hub only. DIRECT ingress and a same-adapter staged bridge are
+unchanged. Not changed either: the D3D12 tier's own split, which also picks before its wait (it is the
+hub's fallback), and the D3D11 service, which paces *before* it submits, so there is no wait between its
+submit and its pick to move the pick past. `DXR_HUB_PICK_AFTER_WAIT=0` is the kill switch. Expected on a
+cross-adapter PC: D from about +16.7 ms to about 0. **Not measured on hardware yet.**
 
 ## References
 

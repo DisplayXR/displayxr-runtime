@@ -102,6 +102,19 @@ void
 comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool mode_3d);
 
 /*!
+ * #2337: the two halves of @ref comp_d3d11_target_weave_mark, for a caller that
+ * settles WHICH frame it weaves (and so the predicted display time) only after
+ * the wait. Always call both, in this order, with no early-out in between.
+ *
+ * @return false when the frame-latency wait timed out; hand it to the stamp.
+ */
+bool
+comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d);
+
+void
+comp_d3d11_target_weave_stamp(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool wait_ok);
+
+/*!
  * #868: pace a repaint to the panel. Runs WITHOUT the compositor lock, and never
  * waits on the frame-latency waitable (a semaphore — see the implementation).
  */

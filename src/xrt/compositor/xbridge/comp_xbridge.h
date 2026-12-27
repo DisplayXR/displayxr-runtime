@@ -877,6 +877,38 @@ int32_t
 comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen);
 
 /*!
+ * #2337: may this bridge's slot be picked again after the weave wait? Only
+ * across adapters (one adapter's staged bridge keeps the pre-wait pick), and
+ * not under `DXR_WEAVE_ON_SCANOUT_DEPTH=1`, which asks for the seq-1 slot.
+ * Fixed for the life of the bridge.
+ */
+bool
+comp_xbridge_late_pick_possible(struct comp_xbridge *xb);
+
+/*!
+ * #2337: the newest LANDED slot of layout generation @p want_gen that is newer
+ * than @p than_seq, or -1. The second look @ref comp_xbridge_pick_slot's caller
+ * takes after its weave wait: the same non-blocking completion check, no
+ * statistics and no state change. A slot it returns needs its own
+ * @ref comp_xbridge_gpu_wait_slot.
+ *
+ * @param[out] out_submitted_seq The newest frame the bridge really copied.
+ */
+int32_t
+comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
+                             uint64_t want_gen,
+                             uint64_t than_seq,
+                             uint64_t *out_submitted_seq);
+
+/*!
+ * #2337: count what the second look led to, for the pick-distribution lines.
+ * @p woven: the newer slot was woven. Otherwise @p landed says whether there
+ * was one (held back by the judder guard) or none.
+ */
+void
+comp_xbridge_note_late_pick(struct comp_xbridge *xb, bool landed, bool woven);
+
+/*!
  * #918 R1 — the TRANSITION pick. The newest slot carrying @p want_gen content
  * whether or not its consumer copy has landed yet; -1 when there is none, or
  * when the output device could not open the consumer fence.

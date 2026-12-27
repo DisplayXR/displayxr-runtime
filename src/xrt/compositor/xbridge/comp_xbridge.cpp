@@ -665,6 +665,9 @@ struct comp_xbridge
 	//! in flight, ordered by the GPU-side wait. One per mode switch — the
 	//! alternative is a presented frame woven for the PREVIOUS optical mode.
 	uint64_t pick_inflight;
+	//! #2337: second looks after the weave wait: woven from the newer slot,
+	//! newer slot landed but held back by the caller's judder guard, none newer.
+	uint64_t late_woven, late_held, late_none;
 	uint64_t skip_alloc_busy;
 	uint64_t frames;
 };
@@ -4838,13 +4841,56 @@ comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen)
 	if (total > 0 && (total % 1000) == 0) {
 		U_LOG_I(
 		    "%s: pick distribution over %llu weaves — seq=%llu seq-1=%llu older=%llu "
-		    "none=%llu (of which stale-layout refusals %llu; alloc-busy skips %llu)",
+		    "none=%llu (of which stale-layout refusals %llu; alloc-busy skips %llu); after the weave "
+		    "wait: re-picked=%llu held=%llu none-newer=%llu",
 		    XB_TAG(xb), (unsigned long long)total, (unsigned long long)xb->pick_now,
 		    (unsigned long long)xb->pick_prev, (unsigned long long)xb->pick_older,
 		    (unsigned long long)xb->pick_none, (unsigned long long)xb->pick_stale_gen,
-		    (unsigned long long)xb->skip_alloc_busy);
+		    (unsigned long long)xb->skip_alloc_busy, (unsigned long long)xb->late_woven,
+		    (unsigned long long)xb->late_held, (unsigned long long)xb->late_none);
 	}
 	return pick;
+}
+
+extern "C" bool
+comp_xbridge_late_pick_possible(struct comp_xbridge *xb)
+{
+	return xb != nullptr && !xb->luid_same && xb->force_depth != 1;
+}
+
+extern "C" int32_t
+comp_xbridge_peek_newer_slot(struct comp_xbridge *xb, uint64_t want_gen, uint64_t than_seq, uint64_t *out_submitted_seq)
+{
+	*out_submitted_seq = 0;
+	if (!comp_xbridge_late_pick_possible(xb) || xb->eg_w == 0) {
+		return -1;
+	}
+	*out_submitted_seq = xb->last_submit_seq.load(std::memory_order_acquire);
+	const uint64_t done = xb->f_out_cons->GetCompletedValue();
+	int32_t pick = -1;
+	uint64_t best = than_seq;
+	for (int32_t i = 0; i < XB_EGRESS_RING; i++) {
+		if (xb->eg_seq[i] > best && xb->eg_seq[i] <= done && xb->eg_gen[i] == want_gen) {
+			best = xb->eg_seq[i];
+			pick = i;
+		}
+	}
+	return pick;
+}
+
+extern "C" void
+comp_xbridge_note_late_pick(struct comp_xbridge *xb, bool landed, bool woven)
+{
+	if (xb == nullptr) {
+		return;
+	}
+	if (woven) {
+		xb->late_woven++;
+	} else if (landed) {
+		xb->late_held++;
+	} else {
+		xb->late_none++;
+	}
 }
 
 extern "C" int32_t
@@ -5177,14 +5223,17 @@ comp_xbridge_quiesce(struct comp_xbridge *xb)
 	if (total > 0) {
 		U_LOG_W(
 		    "%s: %llu frames bridged; picks seq=%llu seq-1=%llu older=%llu none=%llu "
-		    "in-flight=%llu (stale-layout refusals %llu; alloc-busy skips %llu); egress rebuilds %llu "
+		    "in-flight=%llu (stale-layout refusals %llu; alloc-busy skips %llu); after the weave wait "
+		    "re-picked=%llu held=%llu none-newer=%llu; egress rebuilds %llu "
 		    "(resize-churn entries %llu, settles %llu%s)",
 		    XB_TAG(xb), (unsigned long long)xb->frames, (unsigned long long)xb->pick_now,
 		    (unsigned long long)xb->pick_prev, (unsigned long long)xb->pick_older,
 		    (unsigned long long)xb->pick_none, (unsigned long long)xb->pick_inflight,
 		    (unsigned long long)xb->pick_stale_gen, (unsigned long long)xb->skip_alloc_busy,
-		    (unsigned long long)xb->eg_reallocs, (unsigned long long)xb->churn_entries,
-		    (unsigned long long)xb->churn_settles, xb->churn_latched ? ", LATCHED worst-case" : "");
+		    (unsigned long long)xb->late_woven, (unsigned long long)xb->late_held,
+		    (unsigned long long)xb->late_none, (unsigned long long)xb->eg_reallocs,
+		    (unsigned long long)xb->churn_entries, (unsigned long long)xb->churn_settles,
+		    xb->churn_latched ? ", LATCHED worst-case" : "");
 	}
 	// #1178 — a session that refused anything ends by saying so. A refusal means
 	// frames were NOT transported, and that must not be recoverable only from a
