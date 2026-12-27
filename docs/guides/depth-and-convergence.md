@@ -157,9 +157,10 @@ runs them to show it still agrees.
 
 ## 7. Open points
 
-1. **Default amount for relative conversion.** The runtime's view synthesis defaults to a total of
-   2.5 % of the width, whatever the screen. It should follow the viewing distance and the user's
-   preference.
+1. **Default amount for relative conversion.** The runtime's conversion gives a total of 2.4 % of
+   the width (`CONV_POLICY_BUDGET_DEFAULT`), whatever the screen, and does not consult the comfort
+   zone. A ceiling at the zone is planned (#3136). Whether the default itself should follow the
+   viewing distance and the user's preference is a separate decision that needs a panel test.
 
 ## Where each project implements this
 
@@ -167,7 +168,7 @@ runs them to show it still agrees.
 |---|---|---|
 | Runtime | `u_lift_autoconv`, `u_stereo_auto`, `u_stereo_comfort`, `u_conv_viewsyn` (`src/xrt/auxiliary/util/`) | §4, §5 |
 | Checker | `src/xrt/targets/depth_check/` (`dc_mesh.c` is the reference for §2), `tests/vectors/depth_vectors.json` | §2, §4, §5 |
-| [Web SDK](https://github.com/DisplayXR/displayxr-web/blob/main/docs/making-3d-look-right.md) | `js/inline3d-model-frame.js` (`GlassFollower`, §2), `js/inline3d-depth-budget.js` (§5), `./depth` `glassDistance()` (§2) | §2, §3, §5 |
+| [Web SDK](https://github.com/DisplayXR/displayxr-web/blob/main/docs/making-3d-look-right.md) | `js/inline3d-model-frame.js` (`GlassFollower`, §2, the default of `addModel` since 1.73.0), `js/inline3d-depth-budget.js` (§5), `./depth` `glassDistance()` (§2) | §2, §3, §5 |
 | Browser automatic 3D | `tools/auto3d-shim/core.js` in the web SDK repository | §2 rule, §3 |
 | Model Viewer | `common/model_orbit.h`, with `RobustScreenPlaneShiftForView()` in `robust_frame.h` from displayxr-common | §2 |
 | Gaussian splat viewer | `3dgs_common/gs_scene_fit.h` (centre of the subject on the glass), `3dgs_common/gs_comfort.h` (§5 on the display rig) | §3, §5 |
