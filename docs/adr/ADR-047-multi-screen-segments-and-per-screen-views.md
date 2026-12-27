@@ -796,7 +796,7 @@ not built.
   panel, as it already was for a hidden window (#2671), and the wish is re-published from scratch
   when the window returns. The same gate is in the D3D11, D3D12, GL and Vulkan tiers' own legs.
   The segment manager's per-screen publish never fed the primary and has no such hole. The D3D11
-  service has no #2247 primary gate and is unchanged.
+  service had no #2247 primary gate; Amendment 11 adds it.
 - **Not done.** The tiers' own legs (no hub) keep the period read at
   create. A per-screen period for segment DPs on the hub (each segment DP's own screen's rate) is
   not built: they are handed the hub's period. The owner screen's DP after a hand-off gets no zone
@@ -809,7 +809,8 @@ Linux and macOS (one adapter per desktop on the shipping configurations; their c
 period from their own surface); a window straddling two adapters at two rates beyond rule 1's
 "the majority screen's period" — it is not paced per segment; variable-refresh pacing; the workspace
 compose path's presenter set (ADR-052), whose period follows once B gives each presenter its
-screen; the `CLIENT_TEXTURE` and legacy per-client weaves, which keep the primary's period.
+screen; the legacy per-client weave, which keeps the primary's period (the `CLIENT_TEXTURE` weave
+follows its window's screen since Amendment 11).
 
 ## Amendment 10 (2026-11-23): the view size follows the window's screen
 
@@ -1017,3 +1018,45 @@ mode. Both are how a screen renders the app's mode; neither is a mode change.
    and is it per user or per machine?
 5. **Rotation** (decision 2): does every DP flatten a non-`CAN_ROTATE` mode on a rotated screen, or
    do some weave in the rotated orientation correctly? Stage 1b's rotated-screen runs answer it.
+
+## Amendment 11 (2026-12-26): client-presents sessions, and the primary's lens, in the service
+
+**Status: implemented in the D3D11 service (#3134). Not yet hardware-validated.**
+
+**The bug.** A Vulkan or OpenGL app on the IPC route is a `CLIENT_TEXTURE` presenter: the service
+weaves into a texture the app presents in its own window. On another 3D screen it showed an unwoven
+double image, with the primary's lens on and the primary's eyes in its views. Its weave runs on the
+client's IPC thread (`pipeline_client_texture_weave`, since #1017), so it never reached
+`pipeline_segments_weave`, which the render thread calls and which took `APP_HWND` only. The client
+had enabled segments, but no segment manager was ever built and no table was published.
+
+**Decision.** One segment path for every presenter that shows an app-owned window
+(`svc_kind_shows_app_window`): the client-texture weave calls `pipeline_segments_weave` too.
+
+- **Which DP.** As for `APP_HWND`: the DP of each screen the window covers weaves its part, and a
+  straddling window is woven per segment. The target is the client's private scratch, copied to the
+  output ring as before; the DPs are declared alpha-gate-only (`client_presents`).
+- **Device.** The segment DPs live on the render device, where the client's texture and its own
+  weave DP are. The weave crosses no adapter, whatever screen the window is on.
+- **Eyes, framing, view size.** The published table reaches `xrLocateViews` as for `APP_HWND`
+  (Amendment 3), and the view size follows the window (Amendment 10). The render thread keeps the
+  table fresh between the client's commits.
+- **Phase.** The client's windowless weave DP is now fed its window's origin before every weave, as
+  the present-owner's is. It was never fed one, so its phase did not follow the window on the
+  primary screen either.
+- **Timing.** The session is paced at its window's screen, and the forward horizon from the client's
+  present reports goes to the DP of the screen the window's vblank grid is on, 0 to the others. That
+  last rule now also holds for the panel DP of an `APP_HWND` presenter.
+- **The primary's lens (both kinds).** While the window is wholly off the primary screen, the DPs
+  that weave that screen (the panel DP and a client-presents session's own weave DP) ask for 2D, get
+  no zone wish, and the vendor-state poll does not follow them. The segment DPs still get their share
+  of the wish. Back on the primary: the session's mode at once, then the wish from scratch. Same
+  dwell and same rule as the hub's (#2247, #3118). The session's recorded 3D state and its events do
+  not change (`comp_primary_lens_policy.h`).
+- **A client that loses the panel** is drawn flat, so its segment DPs drop their lens wishes.
+
+**Not done.** A client texture has the size its window had at session creation, and the client does
+not resize it. A per-screen weave uses the live window as its canvas, so a window that grew (also
+through a DPI change on the move) is woven only up to the texture's size. The IPC drag snap still
+declines client-texture windows. The primary's DPs stay alive while the window is elsewhere, so its
+eye tracker may keep running; whether it does is the vendor's rule for a DP that asks for 2D.
