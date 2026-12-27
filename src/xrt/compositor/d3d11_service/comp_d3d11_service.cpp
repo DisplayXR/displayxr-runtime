@@ -1570,6 +1570,10 @@ struct d3d11_service_compositor
 	 * written by any IPC thread; the table is read by `weave_get_segments`).
 	 */
 	bool weave_seg_rebuild; //!< a new list arrived: rebuild the weave manager on the next submit
+	//! #2579: the last submit's zone wish was withheld from the DP that weaves
+	//! the primary screen, because the window is wholly on another one
+	//! (service_weave_publish_wish). Under render_mutex.
+	bool weave_wish_withheld;
 	struct comp_d3d11_segments *weave_segs;
 	struct comp_d3d11_outcomp *weave_seg_outcomp; //!< flat-2D fill, on @ref weave_seg_device
 	ID3D11Device *weave_seg_device;
@@ -4439,6 +4443,23 @@ svc_kind_shows_app_window(enum d3d11_presenter_kind kind)
 }
 
 /*!
+ * The segment manager that weaves @p c's window for its presenter kind: the
+ * direct pipeline's, or for a present-owner the one of weave_submit (#2579).
+ * NULL: its window is woven by one DP. Under render_mutex.
+ */
+static inline struct comp_d3d11_segments *
+svc_presenter_segments(const struct d3d11_service_compositor *c)
+{
+	if (c == nullptr) {
+		return nullptr;
+	}
+	if (c->presenter == PRESENTER_SELF) {
+		return c->weave_segs;
+	}
+	return svc_kind_shows_app_window(c->presenter) ? c->segments : nullptr;
+}
+
+/*!
  * #918: the device the panel display processor must be CREATED on to serve
  * @p kind. The app device whenever the split is off (so every call site is
  * written once), and whenever the presenter is ineligible.
@@ -5910,10 +5931,11 @@ static std::atomic<struct xrt_display_processor_d3d11 *> g_svc_panel_vote_yielde
 
 /*!
  * #3134: the DPs that weave the PRIMARY screen for a presenter whose window is
- * wholly on another screen: the panel DP, and a client-presents session's own
- * weave DP. While named here, a 3D request to one of them is sent as 2D and no
- * zone wish is published to it (the in-process hub's split_primary_gate_2d); the
- * window's screens are woven, and their lenses driven, by the segment DPs. The
+ * wholly on another screen: the panel DP, and a client-presents session's or a
+ * present-owner's (#2579) own weave DP. While named here, a 3D request to one of
+ * them is sent as 2D and no zone wish is published to it (the in-process hub's
+ * split_primary_gate_2d); the window's screens are woven, and their lenses
+ * driven, by the segment DPs. The
  * session's own mode stays recorded and is re-sent when the window is back.
  * Compared by address only. Written under render_mutex
  * (pipeline_primary_lens_tick, which re-marks every tick).
@@ -17359,14 +17381,19 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 
 /*!
  * #3134 (the service's #2247): the primary screen's lens follows whether the
- * presenter's window is on it. The panel DP, and a client-presents session's own
- * weave DP, weave the primary screen; once the window has been wholly on other
- * screens for the segment manager's 0.5 s dwell
+ * presenter's window is on it. The panel DP, and the own weave DP of a
+ * client-presents session or a present-owner, weave the primary screen; once the
+ * window has been wholly on other screens for the segment manager's 0.5 s dwell
  * (comp_d3d11_segments_primary_covered) they ask for 2D and get no zone wish.
  * Back on the primary: the session's recorded mode again at once, then the zone
  * wish from scratch. Neither that recorded mode nor any app event changes: the
  * session IS in 3D, on the screen its window is on. The in-process hub's rule
- * (split_seg_primary_lens), for both presenter kinds that show an app's window.
+ * (split_seg_primary_lens), for every presenter kind that shows an app's window;
+ * a present-owner's coverage is that of its last submit (#2579).
+ *
+ * This is also all the runtime does for the primary screen's eye tracker: a
+ * display processor whose lens wish is 2D may rest its tracking by the vendor's
+ * rule, and wakes it on the 3D request. There is no slot that demands it.
  *
  * A client that has segment DPs but is no longer the presenter is drawn flat, so
  * its segment DPs drop their lens wishes too; its next weave states them again.
@@ -17392,9 +17419,11 @@ pipeline_primary_lens_tick(struct d3d11_service_system *sys,
 	}
 
 	struct comp_primary_lens_state st = {};
-	st.shows_app_window = fc != nullptr && svc_kind_shows_app_window(fc->presenter);
-	st.has_segments = fc != nullptr && fc->segments != nullptr && comp_d3d11_segments_enabled(fc->segments);
-	st.primary_covered = !st.has_segments || comp_d3d11_segments_primary_covered(fc->segments);
+	struct comp_d3d11_segments *segs = svc_presenter_segments(fc);
+	st.shows_app_window =
+	    fc != nullptr && (svc_kind_shows_app_window(fc->presenter) || fc->presenter == PRESENTER_SELF);
+	st.has_segments = segs != nullptr && comp_d3d11_segments_enabled(segs);
+	st.primary_covered = !st.has_segments || comp_d3d11_segments_primary_covered(segs);
 	const bool uncovered = comp_primary_lens_must_stay_2d(&st);
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
 
@@ -17404,7 +17433,7 @@ pipeline_primary_lens_tick(struct d3d11_service_system *sys,
 	struct xrt_display_processor_d3d11 *own = nullptr;
 	bool own_known = true;
 	std::unique_lock<std::mutex> own_guard;
-	if (fc != nullptr && fc->presenter == PRESENTER_CLIENT_TEXTURE) {
+	if (fc != nullptr && (fc->presenter == PRESENTER_CLIENT_TEXTURE || fc->presenter == PRESENTER_SELF)) {
 		own_guard = std::unique_lock<std::mutex>(fc->weave_dp_mutex, std::try_to_lock);
 		own_known = own_guard.owns_lock();
 		own = own_known ? fc->render.weave_dp : nullptr;
@@ -33438,6 +33467,11 @@ service_weave_wish_withdraw(struct d3d11_service_system *sys,
 	}
 	if (dp != nullptr) {
 		xrt_display_processor_d3d11_clear_local_zone_mask(dp);
+		// A clear hands the lens back to the mode, which is 3D. #2579: it stays
+		// 2D while the window is off the primary screen.
+		if (svc_dp_weaves_uncovered_primary(dp)) {
+			(void)DP_REQUEST_DISPLAY_MODE(dp, false);
+		}
 	}
 	c->zone_published = false;
 	comp_wish_replay_disarm(&c->wish_replay); // #3105
@@ -33823,6 +33857,28 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 			    c->slot_app_name);
 		}
 		return;
+	}
+	// #2579: @p dp weaves the primary screen. While the window is wholly on other
+	// screens it gets no wish: a vendor with one lens per panel turns any
+	// non-empty mask into 3D, wherever the window is. Withheld, not cleared (a
+	// clear hands the lens back to the mode, which is 3D); the render thread asks
+	// for 2D (pipeline_primary_lens_tick). Read from the segment manager this
+	// submit just updated, so a display processor made while the window is away is
+	// never asked for 3D, and the first submit that touches the primary again
+	// publishes at once.
+	if (c->weave_segs != nullptr && !comp_d3d11_segments_primary_covered(c->weave_segs)) {
+		c->weave_wish_withheld = true;
+		comp_wish_replay_disarm(&c->wish_replay); // it would repeat the wish withheld here
+		c->wish_watchdog_submits = 0;             // the lens is 2D on purpose
+		return;
+	}
+	if (c->weave_wish_withheld) {
+		// Back: from scratch, or the DP keeps the 2D for an unchanged mask.
+		c->weave_wish_withheld = false;
+		if (c->zone_published) {
+			xrt_display_processor_d3d11_clear_local_zone_mask(dp);
+			c->zone_published = false;
+		}
 	}
 	// #918 PR 5: the raster follows the panel DP's device. @p dp was resolved by
 	// the caller under the render_mutex this function is already inside, so this
@@ -34775,8 +34831,8 @@ weave_seg_update(struct d3d11_service_system *sys,
 	    (sys->xdev != nullptr && sys->xdev->hmd != nullptr) ? sys->xdev->hmd->active_rendering_mode_index : 0;
 	const bool split = comp_d3d11_segments_update(c->weave_segs, &win, &canvas, ctx, mode_index);
 	// Every segment DP follows the panel's 2D/3D state on the screens the
-	// window covers, 2D on one it left (#2247); the client's weave DP on the
-	// primary keeps the panel's state (the multi-client union is a follow-up).
+	// window covers, 2D on one it left (#2247). The DPs of the primary screen:
+	// pipeline_primary_lens_tick and service_weave_publish_wish (#2579).
 	comp_d3d11_segments_set_display_mode(c->weave_segs, sys->hardware_display_3d);
 	*out_win = win;
 	return split;
