@@ -1976,16 +1976,20 @@ comp_d3d11_segments_preview_pick(const struct comp_d3d11_segments *segs, struct 
 	}
 	const struct comp_segment_table *t = &segs->table;
 	bool woven[COMP_SEGMENTS_MAX] = {};
+	bool holds[COMP_SEGMENTS_MAX] = {};
 	for (uint32_t k = 0; k < t->count; k++) {
 		const struct comp_segment *g = &t->seg[k];
-		if (g->screen_index < segs->screen_count) {
+		if (g->is_primary) {
+			holds[k] = !segs->primary_windowless && !segs->primary_origin_fed;
+		} else if (g->screen_index < segs->screen_count) {
 			const struct seg_screen_state *st = &segs->st[g->screen_index];
 			woven[k] = comp_segments_decide(st->dp != nullptr, st->tolerates_resample, g->screen_1to1) ==
 			           COMP_SEG_RENDER_WEAVE;
+			holds[k] = st->has_hwnd;
 		}
 	}
 	uint32_t k = UINT32_MAX;
-	out->src = comp_segments_preview_pick(t, woven, &k);
+	out->src = comp_segments_preview_pick(t, woven, holds, &k);
 	if (k == UINT32_MAX) {
 		return;
 	}
