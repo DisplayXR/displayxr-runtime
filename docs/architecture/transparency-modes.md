@@ -168,7 +168,9 @@ adapters); before #3114 the DIRECT ingress ran no probe and stayed composed:
   region changed (at most every 4th frame for a plane that changes all the time). Until
   the first verdict the plane counts as see-through; an opaque HUD therefore still
   reaches the opaque chain after the dwell, and a plane that turns see-through brings
-  the composed chain back on the frame its verdict is read, also on a repaint. The
+  the composed chain back on the frame its verdict is read, also on a repaint. Across
+  adapters the frame woven may be swapped for a newer one after the chain was chosen
+  (#2337), so a plane in any frame that can still be woven counts. The
   display processor does **not** follow this verdict: its transparency work puts the
   desktop behind see-through atlas pixels, and the 2D plane is composited after it, with
   its alpha blended by DWM on the composed chain.

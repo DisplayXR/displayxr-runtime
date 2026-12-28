@@ -223,6 +223,54 @@ comp_late_pick_step(struct comp_late_pick *l, const struct comp_late_pick_frame 
 
 /*
  *
+ * Which slots of the bridge's ring the look after the wait can end on.
+ *
+ */
+
+/*!
+ * The newest LANDED slot of layout @p gen newer than @p than_seq, or -1.
+ *
+ * @param seqs     The frame each slot holds, 0 = none.
+ * @param gens     The layout generation each slot was painted under.
+ * @param done_seq The newest frame whose copy has landed.
+ */
+static inline int32_t
+comp_late_pick_newest_landed(
+    const uint64_t *seqs, const uint64_t *gens, int32_t count, uint64_t gen, uint64_t than_seq, uint64_t done_seq)
+{
+	int32_t pick = -1;
+	uint64_t best = than_seq;
+	for (int32_t i = 0; i < count; i++) {
+		if (seqs[i] > best && seqs[i] <= done_seq && gens[i] == gen) {
+			best = seqs[i];
+			pick = i;
+		}
+	}
+	return pick;
+}
+
+/*!
+ * Walk every slot that @ref comp_late_pick_newest_landed could return later on,
+ * oldest first: the next one after @p than_seq, landed or NOT, or -1. For a
+ * decision that has to be taken before the wait (the present chain) and must
+ * hold for whichever slot is woven after it.
+ */
+static inline int32_t
+comp_late_pick_next_candidate(
+    const uint64_t *seqs, const uint64_t *gens, int32_t count, uint64_t gen, uint64_t than_seq)
+{
+	int32_t next = -1;
+	for (int32_t i = 0; i < count; i++) {
+		if (seqs[i] > than_seq && gens[i] == gen && (next < 0 || seqs[i] < seqs[next])) {
+			next = i;
+		}
+	}
+	return next;
+}
+
+
+/*
+ *
  * Statistics, for the bridge's pick lines.
  *
  */

@@ -8,6 +8,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/comp_late_pick.h"
+#include "util/comp_lazy_transparency.h"
 
 #include <functional>
 
@@ -358,4 +359,150 @@ TEST_CASE("late pick: only a judged frame without its copy is worth a wait")
 	// What the wait turns into a hit is a hit; and it is not waited for twice.
 	CHECK(comp_late_pick_step(&l, &g).evidence == COMP_LATE_PICK_HIT);
 	CHECK_FALSE(comp_late_pick_copy_missing(&l, &f));
+}
+
+TEST_CASE("late pick: the candidates before the wait are every slot the look after it can return")
+{
+	constexpr int32_t N = 3;
+	constexpr uint64_t GEN = 7;
+	// Every ring of three slots with frames 0 (empty) to 4 and two layouts, every
+	// pre-wait pick, every progress of the copies.
+	for (uint32_t code = 0; code < 1000; code++) {
+		uint64_t seqs[N], gens[N];
+		uint32_t c = code;
+		for (int32_t i = 0; i < N; i++, c /= 10) {
+			seqs[i] = c % 5;
+			gens[i] = (c % 10) < 5 ? GEN : GEN - 1;
+		}
+		if ((seqs[0] != 0 && (seqs[0] == seqs[1] || seqs[0] == seqs[2])) ||
+		    (seqs[1] != 0 && seqs[1] == seqs[2])) {
+			continue; // a frame is in one slot
+		}
+		for (uint64_t than = 0; than <= 4; than++) {
+			bool candidate[N] = {};
+			uint64_t at = than;
+			int32_t steps = 0;
+			for (int32_t i; (i = comp_late_pick_next_candidate(seqs, gens, N, GEN, at)) >= 0;) {
+				REQUIRE(seqs[i] > at); // oldest first, so the walk ends
+				REQUIRE(gens[i] == GEN);
+				at = seqs[i];
+				candidate[i] = true;
+				REQUIRE(++steps <= N);
+			}
+			bool reached[N] = {};
+			for (uint64_t done = 0; done <= 4; done++) {
+				const int32_t i = comp_late_pick_newest_landed(seqs, gens, N, GEN, than, done);
+				if (i >= 0) {
+					reached[i] = true;
+				}
+			}
+			for (int32_t i = 0; i < N; i++) {
+				REQUIRE(candidate[i] == reached[i]);
+			}
+		}
+	}
+}
+
+namespace {
+
+/*!
+ * The present chain and the late pick, in the hub's order: submit, pick, decide
+ * the chain, wait, pick again, present. The 2D plane is see-through and known to
+ * be, so a frame with it needs the composed chain.
+ */
+struct chain_sim
+{
+	static constexpr int32_t RING = 3;
+	uint64_t seqs[RING] = {};
+	uint64_t gens[RING] = {1, 1, 1};
+	bool plane[RING] = {};
+	uint64_t seq = 0;
+	comp_late_pick pick{};
+	comp_lazy_present_chain chain{};
+	comp_lazy_plane verdict{};
+	uint32_t switches = 0;
+	uint32_t flattened = 0; //!< frames with the plane presented on the opaque chain
+	uint32_t with_plane = 0;
+
+	chain_sim()
+	{
+		comp_late_pick_init(&pick);
+		comp_lazy_present_chain_engage(&chain, 0);
+		comp_lazy_plane_result(&verdict, true);
+	}
+
+	void
+	frame(bool has_plane, bool lands)
+	{
+		seq++;
+		const int32_t w = (int32_t)(seq % RING);
+		seqs[w] = seq;
+		plane[w] = has_plane;
+		int32_t slot = comp_late_pick_newest_landed(seqs, gens, RING, 1, 0, seq - 1);
+		if (slot < 0) {
+			return;
+		}
+
+		bool blends = plane[slot];
+		uint64_t at = seqs[slot];
+		for (int32_t i; (i = comp_late_pick_next_candidate(seqs, gens, RING, 1, at)) >= 0; at = seqs[i]) {
+			blends = blends || plane[i];
+		}
+		const comp_lazy_present_chain_action a = comp_lazy_present_chain_update(
+		    &chain, comp_lazy_present_chain_content_opaque(true, blends, &verdict));
+		comp_lazy_present_chain_done(&chain, a, COMP_LAZY_PRESENT_CHAIN_SWITCHED);
+		switches += a != COMP_LAZY_PRESENT_CHAIN_STAY ? 1 : 0;
+
+		const int32_t late =
+		    comp_late_pick_newest_landed(seqs, gens, RING, 1, seqs[slot], lands ? seq : seq - 1);
+		comp_late_pick_frame f{};
+		f.frame_seq = f.submitted_seq = seq;
+		f.pre_seq = seqs[slot];
+		f.late_seq = late >= 0 ? seqs[late] : 0;
+		if (comp_late_pick_step(&pick, &f).use_late) {
+			slot = late;
+		}
+		with_plane += plane[slot] ? 1 : 0;
+		flattened += plane[slot] && !chain.composed ? 1 : 0;
+	}
+};
+
+} // namespace
+
+TEST_CASE("late pick: a see-through plane that first shows up in the late slot is not presented opaque")
+{
+	const bool lands = GENERATE(true, false);
+	CAPTURE(lands);
+	chain_sim s;
+	for (int i = 0; i < 300; i++) {
+		s.frame(false, lands);
+	}
+	REQUIRE(s.pick.engaged == lands);
+	REQUIRE_FALSE(s.chain.composed);
+	for (int i = 0; i < 10; i++) {
+		s.frame(true, lands);
+	}
+	CHECK(s.with_plane >= 9);
+	CHECK(s.flattened == 0);
+	CHECK(s.switches == 2); // to opaque once, back once
+}
+
+TEST_CASE("late pick: the dwell does not end on a frame whose late slot brings a see-through plane")
+{
+	// Every phase around the end of the dwell: with the pre-wait slot alone the
+	// chain would go opaque, and the switch back could not follow at once.
+	for (int opaque = (int)COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES - 3;
+	     opaque <= (int)COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES + 3; opaque++) {
+		CAPTURE(opaque);
+		chain_sim s;
+		for (int i = 0; i < opaque; i++) {
+			s.frame(false, true);
+		}
+		const bool was_composed = s.chain.composed;
+		s.frame(true, true);
+		CHECK(s.chain.composed);
+		CHECK(s.with_plane == 1);
+		CHECK(s.flattened == 0);
+		CHECK(s.switches == (was_composed ? 0u : 2u));
+	}
 }

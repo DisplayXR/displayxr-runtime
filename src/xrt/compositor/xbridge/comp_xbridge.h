@@ -886,6 +886,15 @@ bool
 comp_xbridge_late_pick_possible(struct comp_xbridge *xb);
 
 /*!
+ * #2337: walk the slots @ref comp_xbridge_peek_newer_slot can return for the
+ * same arguments until the next submit, oldest first: the next slot of layout
+ * generation @p want_gen newer than @p than_seq, its copy landed or not, or -1.
+ * Their recipes are complete as of the submit. No state change.
+ */
+int32_t
+comp_xbridge_next_late_candidate(struct comp_xbridge *xb, uint64_t want_gen, uint64_t than_seq);
+
+/*!
  * #2337: the newest LANDED slot of layout generation @p want_gen that is newer
  * than @p than_seq, or -1. The second look @ref comp_xbridge_pick_slot's caller
  * takes after its weave wait: the same non-blocking completion check, no

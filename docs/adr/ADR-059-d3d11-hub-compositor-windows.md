@@ -437,7 +437,10 @@ the frame presents at all, and looks again after the wait. It swaps to the newes
 same layout generation if that is newer. The check stays non-blocking, and everything that belongs to a
 slot is read from the final one: SRV, content box and residual crop, tile clip, predicted display time,
 segment partition, plane recipe with its backdrop / Local2D / mask planes, the lazy-transparency probe
-and a capture. A repaint keeps the retained slot. GPU-waiting the in-flight slot, the experiment
+and a capture. The lazy present chain is the exception: it is chosen before the wait, because a rebuild
+after it would drop the acquired back buffer and the frame-latency token and spend the slack. It is
+therefore chosen for every slot the second look can end on (all are submitted by then): the opaque chain
+only if none of them composites a 2D plane that needs the composed one. A repaint keeps the retained slot. GPU-waiting the in-flight slot, the experiment
 Amendment 1 proposed, is not done: a late copy would then delay the present.
 
 **The judder guard** (`util/comp_late_pick.h`). A copy that sometimes misses the end of the wait would
