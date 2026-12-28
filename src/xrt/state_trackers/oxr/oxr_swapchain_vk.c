@@ -39,6 +39,9 @@ vk_implicit_acquire_image(struct oxr_logger *log,
 	 */
 	if (WAIT_IN_ACQUIRE) {
 		xret = xrt_swapchain_wait_image(xsc, XR_INFINITE_DURATION, index);
+		if (xret != XRT_SUCCESS) {
+			oxr_swapchain_common_rollback_acquire(sc, index);
+		}
 		OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_wait_image);
 	}
 
@@ -48,6 +51,9 @@ vk_implicit_acquire_image(struct oxr_logger *log,
 	 * done here.
 	 */
 	xret = xrt_swapchain_barrier_image(xsc, XRT_BARRIER_TO_APP, index);
+	if (xret != XRT_SUCCESS) {
+		oxr_swapchain_common_rollback_acquire(sc, index);
+	}
 	OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_barrier_image);
 
 	*out_index = index;
@@ -85,11 +91,11 @@ vk_implicit_wait_image(struct oxr_logger *log, struct oxr_swapchain *sc, const X
 			return XR_TIMEOUT_EXPIRED;
 		}
 
+		OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_wait_image);
+
 		if (u_index_fifo_pop(&sc->acquired.fifo, &index) != 0) {
 			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "u_index_fifo_pop: failed!");
 		}
-
-		OXR_CHECK_XRET(log, sc->sess, xret, xrt_swapchain_wait_image);
 	}
 
 	// The app can only wait on one image.

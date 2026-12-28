@@ -476,6 +476,9 @@ if(TARGET comp_vk_segs)
 endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform)
+	# #3152 -- acquire / wait / release bookkeeping when a compositor call fails,
+	# and the lost-device mapping, over a scripted xrt_swapchain (no GPU).
+	list(APPEND tests tests_oxr_swapchain_failures)
 endif()
 # #2005 -- the XR_DXR_lift v3 startup sequence (properties -> stream ->
 # submit -> first result, IPC session and ADR-049 lift-only link), pinned
@@ -2500,6 +2503,31 @@ if(TARGET tests_oxr_lift_startup)
 		target_link_libraries(tests_oxr_lift_startup PRIVATE xrt-external-renderdoc)
 	endif()
 	add_dependencies(tests_oxr_lift_startup ipc_client ipc_shared)
+endif()
+
+if(TARGET tests_oxr_swapchain_failures)
+	# The real swapchain code, compiled straight in: the layout of the oxr_*
+	# structs the test builds then matches by construction.
+	target_sources(
+		tests_oxr_swapchain_failures
+		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_swapchain.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_swapchain_vk.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_handle_base.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_logger.c
+		)
+	target_include_directories(
+		tests_oxr_swapchain_failures PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr
+		)
+	target_link_libraries(
+		tests_oxr_swapchain_failures PRIVATE xrt-interfaces xrt-external-openxr aux_os aux_util
+		)
+	if(TARGET Vulkan::Vulkan)
+		# oxr_objects.h pulls in xrt_vulkan_includes.h (see tests_oxr_lift_startup).
+		target_link_libraries(tests_oxr_swapchain_failures PRIVATE Vulkan::Vulkan)
+	endif()
+	if(XRT_FEATURE_RENDERDOC)
+		target_link_libraries(tests_oxr_swapchain_failures PRIVATE xrt-external-renderdoc)
+	endif()
 endif()
 
 if(TARGET tests_conv_dp_lift)
