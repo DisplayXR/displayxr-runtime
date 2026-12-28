@@ -4828,16 +4828,18 @@ xb_late_log(struct comp_xbridge *xb, bool final)
 	const struct comp_copy_wait_stats *w = &xb->copy_wait;
 	char wait[512];
 	snprintf(wait, sizeof(wait),
-	         "copy wait (#2337): rescued=%llu wait-expired=%llu held-off=%llu no-room=%llu off=%llu; rescued after "
+	         "copy wait (#2337): rescued=%llu wait-expired=%llu held-off=%llu no-room=%llu no-credit=%llu "
+	         "off=%llu; rescued after "
 	         "<0.25ms=%llu 0.25-0.5ms=%llu 0.5-1ms=%llu 1-2ms=%llu >2ms=%llu; missed their vblank: "
-	         "waited=%llu/%llu others=%llu/%llu; stops=%llu",
+	         "waited=%llu/%llu others=%llu/%llu (now %u%%); stops=%llu; weave interval now %.1f ms",
 	         (unsigned long long)w->rescued, (unsigned long long)w->expired, (unsigned long long)w->held,
-	         (unsigned long long)w->no_room, (unsigned long long)w->off, (unsigned long long)w->rescue_hist[0],
-	         (unsigned long long)w->rescue_hist[1], (unsigned long long)w->rescue_hist[2],
-	         (unsigned long long)w->rescue_hist[3], (unsigned long long)w->rescue_hist[4],
-	         (unsigned long long)w->waited_slipped, (unsigned long long)w->waited_shown,
-	         (unsigned long long)w->other_slipped, (unsigned long long)w->other_shown,
-	         (unsigned long long)w->stops);
+	         (unsigned long long)w->no_room, (unsigned long long)w->no_credit, (unsigned long long)w->off,
+	         (unsigned long long)w->rescue_hist[0], (unsigned long long)w->rescue_hist[1],
+	         (unsigned long long)w->rescue_hist[2], (unsigned long long)w->rescue_hist[3],
+	         (unsigned long long)w->rescue_hist[4], (unsigned long long)w->waited_slipped,
+	         (unsigned long long)w->waited_shown, (unsigned long long)w->other_slipped,
+	         (unsigned long long)w->other_shown, w->base * 100 / 65536, (unsigned long long)w->stops,
+	         (double)w->interval_ns / 1e6);
 	if (final) {
 		U_LOG_W("%s: %s", XB_TAG(xb), buf);
 		U_LOG_W("%s: %s", XB_TAG(xb), wait);

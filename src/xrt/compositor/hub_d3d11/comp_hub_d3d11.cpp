@@ -6561,32 +6561,41 @@ split_late_pick(
 	st->waited_slipped += vb.waited_late;
 	st->other_shown += vb.other;
 	st->other_slipped += vb.other_late;
+	for (uint32_t i = 0; i < vb.other; i++) {
+		comp_copy_wait_shown_other(&s->copy_wait, i < vb.other_late);
+	}
 	for (uint32_t i = 0; i < vb.waited; i++) {
 		if (comp_copy_wait_shown(&s->copy_wait, i < vb.waited_late)) {
 			if (st->stops++ == 0) {
 				U_LOG_W(
-				    "#2337 hub slot pick: frames that waited for their copy missed their vblank, no "
-				    "such wait for %u frames (logged once)",
+				    "#2337 hub slot pick: frames that waited for their copy miss their vblank more "
+				    "often than the others, no such wait for %u frames (logged once)",
 				    s->copy_wait.hold);
 			}
 		}
 	}
-	comp_copy_wait_frame(&s->copy_wait);
-	comp_d3d11_target_arm_vblank_check(s->target);
+	const uint64_t period_ns = comp_d3d11_target_get_display_period_ns(s->target);
+	comp_copy_wait_frame(&s->copy_wait, wait_end_ns, period_ns);
+	st->interval_ns = s->copy_wait.interval_ns;
+	st->base = s->copy_wait.base;
+	// Not around a resize or a layout change: those frames slip for their own
+	// reasons and never wait, so they are no baseline.
+	if (!comp_late_pick_unsettled(&f)) {
+		comp_d3d11_target_arm_vblank_check(s->target);
+	}
 
 	struct comp_copy_wait_note cw = {};
 	cw.slack_ns = -1;
 	cw.missing = comp_late_pick_copy_missing(&s->late_pick, &f);
 	if (cw.missing) {
 		cw.slack_ns = comp_d3d11_target_get_weave_slack_ns(s->target);
-		const uint64_t budget_ns = comp_copy_wait_budget(
-		    &s->copy_wait, cw.slack_ns, comp_d3d11_target_get_display_period_ns(s->target), &cw.verdict);
+		const uint64_t budget_ns = comp_copy_wait_budget(&s->copy_wait, cw.slack_ns, period_ns, &cw.verdict);
 		if (budget_ns > 0) {
 			if (comp_xbridge_wait_copy(s->xbridge, f.frame_seq, budget_ns, &cw.waited_ns)) {
 				split_late_peek(s, want_gen, ws->seq, &f, &n);
 			}
 			cw.rescued = f.late_seq == f.frame_seq;
-			comp_copy_wait_done(&s->copy_wait, cw.rescued);
+			comp_copy_wait_done(&s->copy_wait, cw.rescued, cw.waited_ns);
 			comp_d3d11_target_tag_copy_wait(s->target);
 		}
 	}
