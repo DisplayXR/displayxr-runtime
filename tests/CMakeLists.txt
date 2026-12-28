@@ -316,6 +316,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_wish_replay_policy
 	     tests_comp_panel_vote_policy
 	     tests_comp_present_owner_policy
+	     tests_comp_present_pace
 		)
 endif()
 if(XRT_HAVE_D3D12)
@@ -2168,6 +2169,11 @@ if(XRT_HAVE_D3D11)
 	# service never parks. Pure header, no device.
 	target_include_directories(
 		tests_comp_present_owner_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3118 -- a frame-latency slot belongs to a chain generation, never to a swap
+	# chain address. Pure header, no device.
+	target_include_directories(
+		tests_comp_present_pace PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# IPC handle drag snap -- when the service may snap a client's window.
 	# Pure header, no device.

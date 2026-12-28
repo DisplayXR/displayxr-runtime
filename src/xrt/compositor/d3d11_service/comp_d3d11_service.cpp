@@ -16,6 +16,7 @@
 #include "comp_wish_replay_policy.h"
 #include "comp_panel_vote_policy.h"
 #include "comp_present_owner_policy.h"
+#include "comp_present_pace.h"
 #include "comp_d3d11_service_formats.h"
 #include "d3d11_service_shaders.h"
 #include "d3d11_bitmap_font.h"
@@ -140,6 +141,7 @@ struct svc_weave_pf_route
 #include <d3dcompiler.h>
 
 #include <wil/com.h>
+#include <wil/resource.h>
 #include <wil/result.h>
 
 #include <d2d1.h>
@@ -525,6 +527,113 @@ struct svc_lift_cursor_rb
 //! Largest depth patch copied per frame (ADR-046 §6's cap).
 #define SVC_LIFT_CURSOR_PATCH_MAX 64
 
+//! How a present on an app window's chain got its frame-latency slot.
+enum svc_slot_source
+{
+	SVC_SLOT_NONE = 0, //!< it did not: the desync watchdog forced it, or the chain is not waitable
+	SVC_SLOT_TOKEN,    //!< the render thread's pacing wait won it
+	SVC_SLOT_HELD,     //!< won earlier and kept with the client (`app_grant_held`)
+	SVC_SLOT_PROBE,    //!< the present site's own zero-timeout wait
+};
+
+/*!
+ * The pacing target and token of one presenter (comp_present_pace.h has the
+ * rule). `lock` covers all of it and is a leaf: it is never held across a wait
+ * or another lock. All-zero is the valid empty state.
+ */
+struct svc_present_pace
+{
+	wil::srwlock lock;
+	struct comp_present_pace st;
+	HANDLE waitable; //!< of `st.target`, the owner's handle; open for as long as it is published
+	//! For the log only: the target's chain, and the chain made last.
+	const void *target_sc;
+	const void *newest_sc;
+	uint64_t newest_gen;
+};
+
+/*!
+ * The render thread's side of a pacing wait. It waits on a DUPLICATE it owns:
+ * a client's IPC thread closes the chain's own handle when it releases the
+ * chain, possibly in the middle of the wait, and Windows may give that handle
+ * value to the next chain's waitable at once.
+ */
+struct svc_pacer_wait
+{
+	HANDLE dup = nullptr;
+	uint64_t dup_gen = 0;
+	const void *sc = nullptr;
+
+	svc_pacer_wait() = default;
+	svc_pacer_wait(const svc_pacer_wait &) = delete;
+	svc_pacer_wait &
+	operator=(const svc_pacer_wait &) = delete;
+	~svc_pacer_wait()
+	{
+		drop();
+	}
+
+	void
+	drop()
+	{
+		if (dup != nullptr) {
+			CloseHandle(dup);
+		}
+		dup = nullptr;
+		dup_gen = 0;
+		sc = nullptr;
+	}
+
+	//! The handle to wait on, or NULL when there is nothing to pace on.
+	HANDLE
+	begin(struct svc_present_pace *p)
+	{
+		auto guard = p->lock.lock_exclusive();
+		const uint64_t gen = comp_present_pace_wait_begin(&p->st);
+		if (gen == dup_gen && dup != nullptr) {
+			return dup;
+		}
+		drop();
+		if (gen == 0) {
+			return nullptr;
+		}
+		// The owner withdraws the target under this lock before it closes the
+		// handle, so the handle is open here.
+		if (!DuplicateHandle(GetCurrentProcess(), p->waitable, GetCurrentProcess(), &dup, 0, FALSE,
+		                     DUPLICATE_SAME_ACCESS)) {
+			dup = nullptr;
+			(void)comp_present_pace_wait_end(&p->st, gen, false);
+			return nullptr; // the present site probes the waitable itself
+		}
+		dup_gen = gen;
+		sc = p->target_sc;
+		return dup;
+	}
+
+	//! After the wait @ref begin returned a handle for.
+	enum comp_present_pace_result
+	end(struct svc_present_pace *p, bool won, const char *what)
+	{
+		enum comp_present_pace_result res;
+		const void *newest_sc = nullptr;
+		uint64_t newest_gen = 0;
+		{
+			auto guard = p->lock.lock_exclusive();
+			res = comp_present_pace_wait_end(&p->st, dup_gen, won);
+			newest_sc = p->newest_sc;
+			newest_gen = p->newest_gen;
+		}
+		if (res == COMP_PRESENT_PACE_REFUSED) {
+			// At most once per released chain.
+			U_LOG_W(
+			    "[pipeline] frame-latency token REFUSED (%s): won on chain gen=%llu sc=%p, which was "
+			    "released during the wait; newest chain gen=%llu sc=%p",
+			    what, (unsigned long long)dup_gen, sc, (unsigned long long)newest_gen, newest_sc);
+		}
+		return res;
+	}
+};
+
 /*!
  * ADR-046 Amendment 1: the depth cursor of one lifted stream on a weave client:
  * its time filter and its patch readbacks. Keyed by lift stream.
@@ -596,6 +705,17 @@ struct d3d11_client_render_resources
 	//! The max frame latency that chain was made with (dxr_app_hwnd_latency),
 	//! 0 = not waitable. Outlives the chain, for the offset of the next one.
 	UINT chain_latency;
+
+	//! Which app-window chain this is (@ref comp_present_pace): new for every
+	//! chain made, 0 = none. A slot won on a chain is only good for the chain
+	//! with the same generation; its address and its waitable's handle value
+	//! are reused. Under render_mutex.
+	uint64_t chain_gen;
+	//! Presents on this chain so far, up to the ones that are logged.
+	uint32_t chain_presents_logged;
+	//! The chain released before this one, for the log: a compare, never a use.
+	uint64_t chain_prev_gen;
+	const void *chain_prev_sc;
 
 	//! Back buffer render target view
 	wil::com_ptr<ID3D11RenderTargetView> back_buffer_rtv;
@@ -1595,6 +1715,9 @@ struct d3d11_service_compositor
 	//! of this chain. At depth 1 it is the only one: losing it would freeze the
 	//! window until the desync watchdog. Under render_mutex.
 	bool app_grant_held;
+	//! How the present that comes next got its slot, set by
+	//! pipeline_app_hwnd_ready. Diagnostics only. Under render_mutex.
+	enum svc_slot_source slot_source;
 
 	//! #925 S4 tier 2: this client may hold a multi-comp slot (i.e. it is
 	//! neither a bridge relay nor a workspace controller). Gates the commit-
@@ -2504,6 +2627,14 @@ struct d3d11_service_system
 	std::atomic<uint32_t> render_diag_pipe_active_backoff{0};
 	std::atomic<uint32_t> render_diag_pipe_flat_present{0};
 	std::atomic<uint32_t> render_diag_pipe_flat_skip{0};
+	//! Frame-latency slots of app-window chains (comp_present_pace.h): won by the
+	//! pacer, spent by a present, won on a chain that was gone; spent after being
+	//! held for the chain; and presents on a waitable chain with no slot at all.
+	std::atomic<uint32_t> render_diag_slot_token_stored{0};
+	std::atomic<uint32_t> render_diag_slot_token_spent{0};
+	std::atomic<uint32_t> render_diag_slot_token_refused{0};
+	std::atomic<uint32_t> render_diag_slot_held_spent{0};
+	std::atomic<uint32_t> render_diag_slot_none{0};
 	std::atomic<uint32_t> render_diag_pipe_rebind{0};
 	//! Times the panel DP was destroyed and recreated because it reported its
 	//! vendor backend STALE (pipeline_dp_health_poll). Should be 0; a steady
@@ -4853,21 +4984,17 @@ struct d3d11_multi_compositor
 	//! When the service window is hidden its swap chain stops signaling, so the
 	//! render loop fell back to the 20 ms tick and landed ~50 weave/s against
 	//! a 60+ Hz panel. Instead the loop paces on the ACTIVE presenter's own
-	//! frame-latency waitable. `pace_app_waitable` / `pace_app_sc` are published
-	//! by pipeline_default_policy_render at the end of each frame (under
-	//! render_mutex) and read by the render thread just before its wait; the
-	//! unregister path clears them while the lock is still held, so the handle
-	//! can never be closed underneath the wait.
+	//! frame-latency waitable. The target is published by
+	//! pipeline_default_policy_render at the end of each frame and withdrawn
+	//! when the chain or its client goes, also in the middle of the wait. The
+	//! wait is on the render thread's own duplicate of the handle
+	//! (@ref svc_pacer_wait), so the owner may close its handle at any time.
 	//!
 	//! A satisfied wait CONSUMES the waitable's slot, so the render function
-	//! must not probe it again — `app_present_token` says "your buffer is
-	//! already claimed". It is keyed by `app_present_token_sc` because focus
-	//! (and therefore the presenter) can change between the wait and the render;
-	//! a token for a different swap chain is ignored, never blindly trusted.
-	HANDLE pace_app_waitable;
-	IDXGISwapChain1 *pace_app_sc;
-	std::atomic<bool> app_present_token{false};
-	IDXGISwapChain1 *app_present_token_sc;
+	//! must not probe it again: the token in here says "your buffer is already
+	//! claimed", for the chain GENERATION it was won on and for no other. Focus
+	//! and the chain itself can both change between the wait and the render.
+	struct svc_present_pace app_pace;
 
 	//! #964 (D-3): last visibility we asked of the service window. Under the
 	//! default presenter policy the service window is shown only while it IS
@@ -5146,14 +5273,16 @@ struct d3d11_multi_compositor
 	//! weave+present runs vsync-locked right after the previous flip — the eye
 	//! prediction is pulled ~1 refresh before scanout instead of ~3.
 	HANDLE frame_latency_waitable{nullptr};
-	//! #924: one-present permission. Set when the pacing wait consumed a
-	//! frame-latency-waitable signal (a back buffer is free); consumed by the
-	//! present site. When absent, the present site tries a zero-timeout claim
-	//! and otherwise SKIPS the present — Present(1,0) with no free buffer
+	//! Which service-window chain this is, as `chain_gen` of an app window's.
+	uint64_t service_chain_gen{0};
+	//! #924: one-present permission: the token in here. Set when the pacing wait
+	//! consumed a frame-latency-waitable signal (a back buffer is free) of THIS
+	//! chain; consumed by the present site. When absent, the present site tries
+	//! a zero-timeout claim and otherwise SKIPS the present — Present(1,0) with no free buffer
 	//! blocks for as long as DWM refuses the flip (observed: minutes, on the
 	//! hybrid NV→Intel present path with a frozen client's shared resource in
 	//! the chain), freezing the whole compositor.
-	std::atomic<bool> present_token{false};
+	struct svc_present_pace service_pace;
 	//! @}
 
 	//! True when display is in 2D mode due to capture client focus.
@@ -8134,6 +8263,103 @@ svc_weave_cursor_release_sprite(struct d3d11_client_render_resources *res)
 	res->wc_look = {};
 }
 
+//! The generation of a chain just made. Never 0, never the same twice.
+static uint64_t
+svc_chain_next_gen(void)
+{
+	static std::atomic<uint64_t> s_gen{0};
+	return s_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+//! The next pacing wait is on this chain; generation 0: on none.
+static void
+svc_pace_publish(struct svc_present_pace *p, uint64_t gen, HANDLE waitable, const void *sc = nullptr)
+{
+	auto guard = p->lock.lock_exclusive();
+	comp_present_pace_publish(&p->st, gen);
+	p->waitable = gen != 0 ? waitable : nullptr;
+	p->target_sc = gen != 0 ? sc : nullptr;
+}
+
+//! May a present on chain @p gen go ahead on the pacer's token? Spends it if so.
+static bool
+svc_pace_spend(struct svc_present_pace *p, uint64_t gen)
+{
+	auto guard = p->lock.lock_exclusive();
+	return comp_present_pace_spend(&p->st, gen);
+}
+
+//! Chain @p gen goes away. Call this BEFORE closing its waitable.
+static void
+svc_pace_release(struct svc_present_pace *p, uint64_t gen)
+{
+	auto guard = p->lock.lock_exclusive();
+	comp_present_pace_release(&p->st, gen);
+	if (p->st.target == 0) {
+		p->waitable = nullptr;
+		p->target_sc = nullptr;
+	}
+}
+
+static void
+svc_pace_note_newest(struct svc_present_pace *p, uint64_t gen, const void *sc)
+{
+	auto guard = p->lock.lock_exclusive();
+	p->newest_gen = gen;
+	p->newest_sc = sc;
+}
+
+//! Drop the service window's waitable and any slot won on its chain.
+static void
+svc_service_chain_unpace(struct d3d11_multi_compositor *mc)
+{
+	svc_pace_release(&mc->service_pace, mc->service_chain_gen);
+	mc->service_chain_gen = 0;
+	if (mc->frame_latency_waitable != nullptr) {
+		CloseHandle(mc->frame_latency_waitable);
+		mc->frame_latency_waitable = nullptr;
+	}
+}
+
+//! An app window's chain was made: give it its generation, and say what it is.
+static void
+svc_app_chain_note_created(struct d3d11_service_system *sys, struct d3d11_client_render_resources *res)
+{
+	const void *sc = res->swap_chain.get();
+	res->chain_gen = svc_chain_next_gen();
+	res->chain_presents_logged = 0;
+	if (sys->multi_comp != nullptr) {
+		svc_pace_note_newest(&sys->multi_comp->app_pace, res->chain_gen, sc);
+	}
+	const bool on_out = sys->out_dev != nullptr && res->chain_device == sys->out_dev;
+	UINT read_back = 0;
+	wil::com_ptr<IDXGISwapChain2> sc2;
+	if (res->frame_latency_waitable != nullptr &&
+	    SUCCEEDED(res->swap_chain->QueryInterface(IID_PPV_ARGS(sc2.put())))) {
+		(void)sc2->GetMaximumFrameLatency(&read_back);
+	}
+	U_LOG_W(
+	    "[pipeline] app chain CREATED gen=%llu sc=%p hwnd=%p device=%s max_latency=%u (DXGI says %u) waitable=%d; "
+	    "before it gen=%llu sc=%p same_address=%d",
+	    (unsigned long long)res->chain_gen, sc, (void *)res->hwnd, on_out ? "output" : "render", res->chain_latency,
+	    read_back, res->frame_latency_waitable != nullptr, (unsigned long long)res->chain_prev_gen,
+	    res->chain_prev_sc, res->chain_prev_sc != nullptr && res->chain_prev_sc == sc);
+}
+
+//! An app window's chain is about to go. Its pacing was withdrawn (@ref svc_pace_release).
+static void
+svc_app_chain_note_released(struct d3d11_client_render_resources *res, const char *why)
+{
+	if (res->chain_gen == 0) {
+		return;
+	}
+	U_LOG_W("[pipeline] app chain RELEASED gen=%llu sc=%p hwnd=%p (%s)", (unsigned long long)res->chain_gen,
+	        (void *)res->swap_chain.get(), (void *)res->hwnd, why);
+	res->chain_prev_gen = res->chain_gen;
+	res->chain_prev_sc = res->swap_chain.get();
+	res->chain_gen = 0;
+}
+
 //! G7 (roadmap §5.2): a destroyed client DP retires its conversion eyes key.
 static void
 svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp);
@@ -8291,7 +8517,9 @@ fini_client_render_resources(struct d3d11_client_render_resources *res)
 	res->weave_overlay_srv.reset();
 	res->weave_overlay_tex.reset();
 
-	// #964: the APP_HWND presenter's frame-latency waitable (owned handle).
+	// #964: the APP_HWND presenter's frame-latency waitable (owned handle). The
+	// pacer was told when the client was unregistered.
+	svc_app_chain_note_released(res, "client resources freed");
 	if (res->frame_latency_waitable != nullptr) {
 		CloseHandle(res->frame_latency_waitable);
 		res->frame_latency_waitable = nullptr;
@@ -8780,6 +9008,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 				// ResizeBuffers, so the answer is always "recreate").
 				res->chain_device = chain_dev;
 				svc_note_out_device_chain(sys, res, true); // #918 PR 6
+				svc_app_chain_note_created(sys, res);
 				if (res->frame_latency_waitable != nullptr) {
 					U_LOG_W(
 					    "[pipeline] presenter=APP_HWND hwnd=%p %ux%u (waitable, max "
@@ -11646,17 +11875,10 @@ multi_compositor_unregister_client(struct d3d11_service_system *sys,
 			}
 
 			// #964: the render thread may be parked on THIS client's
-			// frame-latency waitable, and fini_client_render_resources is
-			// about to close that handle. Drop the pacing target while we
-			// still hold render_mutex — the thread re-reads it every wait,
-			// so it falls back to the tick on the next iteration.
-			if (mc->clients[i].compositor != nullptr &&
-			    mc->pace_app_sc == mc->clients[i].compositor->render.swap_chain.get()) {
-				mc->pace_app_waitable = nullptr;
-				mc->pace_app_sc = nullptr;
-				mc->app_present_token_sc = nullptr;
-				mc->app_present_token.store(false, std::memory_order_release);
-			}
+			// frame-latency waitable. Withdraw the chain, also from a wait
+			// under way; the thread falls back to the tick on the next
+			// iteration.
+			svc_pace_release(&mc->app_pace, c->render.chain_gen);
 
 			mc->clients[i].active = false;
 			mc->clients[i].compositor = nullptr;
@@ -11750,6 +11972,11 @@ emit_render_diag_if_window_elapsed(struct d3d11_service_system *sys)
 		d.pipe_active_backoff = sys->render_diag_pipe_active_backoff.exchange(0, std::memory_order_relaxed);
 		d.pipe_flat_present = sys->render_diag_pipe_flat_present.exchange(0, std::memory_order_relaxed);
 		d.pipe_flat_skip = sys->render_diag_pipe_flat_skip.exchange(0, std::memory_order_relaxed);
+		d.slot_token_stored = sys->render_diag_slot_token_stored.exchange(0, std::memory_order_relaxed);
+		d.slot_token_spent = sys->render_diag_slot_token_spent.exchange(0, std::memory_order_relaxed);
+		d.slot_token_refused = sys->render_diag_slot_token_refused.exchange(0, std::memory_order_relaxed);
+		d.slot_held_spent = sys->render_diag_slot_held_spent.exchange(0, std::memory_order_relaxed);
+		d.slot_none = sys->render_diag_slot_none.exchange(0, std::memory_order_relaxed);
 		d.pipe_rebind = sys->render_diag_pipe_rebind.exchange(0, std::memory_order_relaxed);
 		d.dp_stale_recreate = sys->render_diag_dp_stale_recreate.exchange(0, std::memory_order_relaxed);
 		d.atlas_contention = sys->render_diag_atlas_contention.exchange(0, std::memory_order_relaxed);
@@ -11820,6 +12047,10 @@ emit_render_diag_if_window_elapsed(struct d3d11_service_system *sys)
 		    d.pipe_active_present, d.pipe_active_skip, d.pipe_active_backoff, d.pipe_flat_present,
 		    d.pipe_flat_skip, d.pipe_rebind, d.dp_stale_recreate, d.atlas_contention, d.ctx_waits, d.presenter,
 		    d.recipe_hold, d.zones_skip, d.ui_acq_skip);
+		U_LOG_W(
+		    "[RENDER] slot_token_stored=%u slot_token_spent=%u slot_token_refused=%u slot_held_spent=%u "
+		    "slot_none=%u window_s=10",
+		    d.slot_token_stored, d.slot_token_spent, d.slot_token_refused, d.slot_held_spent, d.slot_none);
 		if (d.split_available) {
 			U_LOG_W(
 			    "[RENDER] split=%d xb_kb=%llu xb_degraded=%d pipe_dev_rebind=%u "
@@ -11863,6 +12094,7 @@ static void
 capture_render_thread_func(struct d3d11_service_system *sys)
 try {
 	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	svc_pacer_wait app_wait, service_wait;
 	while (mc && mc->capture_render_running.load()) {
 		// Wait up to 14ms (~70fps). render_wakeup_event can be signaled
 		// early for instant shutdown or future drag-responsive repaints.
@@ -11884,13 +12116,13 @@ try {
 		//
 		// A satisfied wait CONSUMES the waitable's slot, so we hand the render
 		// function a token instead of letting it probe again. The token is
-		// keyed by the swap chain it was won on — focus can move between the
-		// wait and the render, and a token must never be spent on a different
-		// presenter's back buffer.
-		HANDLE pace_app = mc->pace_app_waitable;
-		if (pace_app != nullptr && pipeline_always_on(sys) && !sys->workspace_mode &&
-		    !mc->service_window_shown) {
-			IDXGISwapChain1 *pace_sc = mc->pace_app_sc;
+		// keyed by the generation of the chain it was won on — focus can move
+		// between the wait and the render, and the client can re-create the
+		// chain; a token must never be spent on a different back buffer.
+		const bool on_app = pipeline_always_on(sys) && !sys->workspace_mode && !mc->service_window_shown;
+		const HANDLE pace_app = on_app ? app_wait.begin(&mc->app_pace) : nullptr;
+		const HANDLE pace_service = pace_app == nullptr ? service_wait.begin(&mc->service_pace) : nullptr;
+		if (pace_app != nullptr) {
 			HANDLE waits[2] = {mc->render_wakeup_event, pace_app};
 			DWORD wr = (mc->render_wakeup_event != nullptr) ? WaitForMultipleObjects(2, waits, FALSE, 20)
 			                                                : WaitForSingleObject(pace_app, 20);
@@ -11902,21 +12134,24 @@ try {
 			// whenever a frame presented nothing (no client yet, focused client
 			// without a new frame) — the waitable then never re-signals and the
 			// presenter is dead for good (measured: pipe_active_present=0,
-			// skip=97/10 s). Only a Present clears a token; a chain change
-			// (unregister / re-key) drops it explicitly.
-			if (app_signaled) {
-				if (mc->app_present_token_sc != pace_sc) {
-					mc->app_present_token_sc = pace_sc;
-				}
-				mc->app_present_token.store(true, std::memory_order_release);
+			// skip=97/10 s). Only a Present clears a token; the release of its
+			// chain drops it, and a focus change hands it to its client.
+			switch (app_wait.end(&mc->app_pace, app_signaled, "app window")) {
+			case COMP_PRESENT_PACE_STORED:
+				sys->render_diag_slot_token_stored.fetch_add(1, std::memory_order_relaxed);
+				break;
+			case COMP_PRESENT_PACE_REFUSED:
+				sys->render_diag_slot_token_refused.fetch_add(1, std::memory_order_relaxed);
+				break;
+			case COMP_PRESENT_PACE_TIMEOUT: break;
 			}
 			// The service window's own token (if any) stays until spent.
-		} else if (mc->frame_latency_waitable) {
+		} else if (pace_service != nullptr) {
 			// (app token, if any, stays until spent or re-keyed — see above)
 			// #2564: take back tokens a governor depth decrease left behind,
 			// before the wait that would otherwise return a frame early.
-			g_lw_ledger_workspace.pay(mc->frame_latency_waitable, "workspace");
-			HANDLE waits[2] = {mc->frame_latency_waitable, mc->render_wakeup_event};
+			g_lw_ledger_workspace.pay(pace_service, "workspace");
+			HANDLE waits[2] = {pace_service, mc->render_wakeup_event};
 			// #964: when the SERVICE WINDOW is not the active presenter it is
 			// hidden, and a hidden swap chain's waitable stops signaling — the
 			// loop would then fall back to the 100 ms timeout and drive an
@@ -11931,10 +12166,8 @@ try {
 			// frozen client's resource) we still run the render pass — but the
 			// present site must NOT call a blocking Present. The token is the
 			// pacer's one-present grant.
-			if (wr == WAIT_OBJECT_0) {
-				mc->present_token.store(true,
-				                        std::memory_order_release); // sticky until a Present spends it
-			}
+			// Sticky until a Present spends it.
+			(void)service_wait.end(&mc->service_pace, wr == WAIT_OBJECT_0, "service window");
 
 			// Latency governor (#850): back the queue depth off to 2 when
 			// the workspace pipeline can't hold refresh rate at depth 1
@@ -12117,10 +12350,7 @@ capture_render_thread_stop(struct d3d11_service_system *sys)
 		CloseHandle(mc->render_wakeup_event);
 		mc->render_wakeup_event = nullptr;
 	}
-	if (mc->frame_latency_waitable) {
-		CloseHandle(mc->frame_latency_waitable);
-		mc->frame_latency_waitable = nullptr;
-	}
+	svc_service_chain_unpace(mc);
 	U_LOG_W("Multi-comp: capture render timer stopped");
 }
 
@@ -12405,6 +12635,7 @@ multi_compositor_destroy(struct d3d11_multi_compositor *mc)
 	mc->font_atlas_srv.reset();
 	mc->font_atlas.reset();
 	mc->logo_srv.reset();
+	svc_service_chain_unpace(mc);
 	mc->swap_chain.reset();
 
 	if (mc->window != nullptr) {
@@ -12424,8 +12655,8 @@ multi_compositor_destroy(struct d3d11_multi_compositor *mc)
  * owns the chain. (PR 3 had a third, a DEVICE change on workspace attach; PR 4
  * deleted that transition, but one function is still the right shape.)
  *
- * Caller releases the previous chain (and its waitable) first; the render thread
- * must not be reading them.
+ * Caller releases the previous chain first; its waitable and any slot won on it
+ * are dropped here, so neither can be taken for the new chain's.
  */
 static HRESULT
 multi_compositor_create_service_chain(struct d3d11_service_system *sys,
@@ -12433,6 +12664,8 @@ multi_compositor_create_service_chain(struct d3d11_service_system *sys,
                                       uint32_t w,
                                       uint32_t h)
 {
+	svc_service_chain_unpace(mc);
+
 	DXGI_SWAP_CHAIN_DESC1 sc_desc = {};
 	sc_desc.Width = w;
 	sc_desc.Height = h;
@@ -12461,6 +12694,12 @@ multi_compositor_create_service_chain(struct d3d11_service_system *sys,
 			g_lw_ledger_workspace.reset();
 			g_lw_ledger_workspace.apply(sc2.get(), lat);
 			mc->frame_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+			if (mc->frame_latency_waitable != nullptr) {
+				mc->service_chain_gen = svc_chain_next_gen();
+				svc_pace_note_newest(&mc->service_pace, mc->service_chain_gen, mc->swap_chain.get());
+				svc_pace_publish(&mc->service_pace, mc->service_chain_gen, mc->frame_latency_waitable,
+				                 mc->swap_chain.get());
+			}
 			U_LOG_W("Late-weave: workspace swap chain waitable, max latency %d%s (waitable=%p)", lat,
 			        (lat == 1 && g_lw_gov_workspace.auto_backoff == 1) ? " + saturation auto-backoff" : "",
 			        mc->frame_latency_waitable);
@@ -14445,6 +14684,7 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 		*out_backoff = false;
 	}
 	c->force_unpaced_present = false;
+	c->slot_source = SVC_SLOT_NONE;
 
 	/*
 	 * #918: this chain is on the wrong DEVICE. Since PR 4 the split never moves
@@ -14513,22 +14753,24 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 
 		// #964: the render thread may already have paced on THIS chain's
 		// waitable, which consumed the slot — probing again would report "not
-		// ready" for a buffer we hold. The token says so; it is keyed by the
-		// swap chain so a focus change between the wait and here can never
-		// spend it on the wrong presenter.
+		// ready" for a buffer we hold. The token says so; it carries the
+		// chain's generation, so neither a focus change nor a re-created chain
+		// between the wait and here can spend it on the wrong back buffer.
 		struct d3d11_multi_compositor *tmc = c->sys != nullptr ? c->sys->multi_comp : nullptr;
-		if (tmc != nullptr && tmc->app_present_token_sc == c->render.swap_chain.get() &&
-		    tmc->app_present_token.exchange(false, std::memory_order_acq_rel)) {
+		if (tmc != nullptr && svc_pace_spend(&tmc->app_pace, c->render.chain_gen)) {
 			c->probe_miss_since_ns = 0;
+			c->slot_source = SVC_SLOT_TOKEN;
 			return true;
 		}
 		if (c->app_grant_held) {
 			c->app_grant_held = false; // consumed earlier, never presented with
 			c->probe_miss_since_ns = 0;
+			c->slot_source = SVC_SLOT_HELD;
 			return true;
 		}
 		if (WaitForSingleObject(c->render.frame_latency_waitable, 0) == WAIT_OBJECT_0) {
 			c->probe_miss_since_ns = 0;
+			c->slot_source = SVC_SLOT_PROBE;
 			return true;
 		}
 
@@ -14579,6 +14821,38 @@ pipeline_app_hwnd_ready(struct d3d11_service_compositor *c, int64_t now_ns, bool
 	return true;
 }
 
+//! Count how the present that just returned got its slot; name it for the first
+//! three of a chain, where a chain that ends up a frame too deep starts.
+static void
+svc_note_slot_spent(struct d3d11_service_compositor *c, HRESULT phr)
+{
+	const enum svc_slot_source src = c->slot_source;
+	c->slot_source = SVC_SLOT_NONE;
+	const bool waitable = c->render.frame_latency_waitable != nullptr;
+	if (c->sys != nullptr) {
+		if (src == SVC_SLOT_TOKEN) {
+			c->sys->render_diag_slot_token_spent.fetch_add(1, std::memory_order_relaxed);
+		} else if (src == SVC_SLOT_HELD) {
+			c->sys->render_diag_slot_held_spent.fetch_add(1, std::memory_order_relaxed);
+		} else if (src == SVC_SLOT_NONE && waitable) {
+			c->sys->render_diag_slot_none.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (c->render.chain_gen == 0 || c->render.chain_presents_logged >= 3) {
+		return;
+	}
+	c->render.chain_presents_logged++;
+	U_LOG_W("[pipeline] app chain gen=%llu sc=%p present %u: slot=%s hr=0x%08lx",
+	        (unsigned long long)c->render.chain_gen, (void *)c->render.swap_chain.get(),
+	        c->render.chain_presents_logged,
+	        src == SVC_SLOT_TOKEN   ? "token"
+	        : src == SVC_SLOT_HELD  ? "held"
+	        : src == SVC_SLOT_PROBE ? "probe"
+	        : waitable              ? "none"
+	                                : "none (not waitable)",
+	        (unsigned long)phr);
+}
+
 /*!
  * #964: present an APP_HWND presenter with a duration watchdog.
  *
@@ -14596,6 +14870,7 @@ pipeline_present_app_hwnd(struct d3d11_service_compositor *c, bool paced)
 	const int64_t t0_ns = (int64_t)os_monotonic_get_ns();
 	HRESULT phr =
 	    paced ? c->render.swap_chain->Present(1, 0) : c->render.swap_chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+	svc_note_slot_spent(c, phr);
 	phr = dxr_test_fake_device_removed(phr);
 	if (service_note_device_lost(c->sys, phr, "pipeline_present_app_hwnd")) { // #1002
 		return phr;
@@ -16238,6 +16513,34 @@ pipeline_split_bridge_atlas(struct d3d11_service_system *sys,
  *        and do not touch `mc->focused_slot` — that is the controller's.
  */
 /*!
+ * Give a token that is not for the chain paced on now to the client whose chain
+ * it was won on. A token no live chain owns is dropped, and said: the release of
+ * a chain takes its token along, so there should be none. Under render_mutex.
+ */
+static void
+pipeline_hand_over_token(struct d3d11_service_system *sys, struct d3d11_multi_compositor *mc)
+{
+	uint64_t gen = 0;
+	{
+		auto lock = mc->app_pace.lock.lock_exclusive();
+		gen = comp_present_pace_take_foreign(&mc->app_pace.st);
+	}
+	if (gen == 0) {
+		return;
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *oc = mc->clients[s].active ? mc->clients[s].compositor : nullptr;
+		if (oc != nullptr && oc->render.chain_gen == gen) {
+			oc->app_grant_held = true;
+			return;
+		}
+	}
+	sys->render_diag_slot_token_refused.fetch_add(1, std::memory_order_relaxed);
+	U_LOG_W("[pipeline] frame-latency token REFUSED: won on app chain gen=%llu, which no client has",
+	        (unsigned long long)gen);
+}
+
+/*!
  * #939: hand an APP_HWND presenter's frame-latency grant BACK when the frame
  * that won it presents nothing.
  *
@@ -16253,14 +16556,13 @@ pipeline_split_bridge_atlas(struct d3d11_service_system *sys,
  * stand-in never hits that return and never showed it). Same fixture with the
  * split off: ~50/s.
  *
- * The buffer DXGI granted is still ours and still free: re-arm the token keyed
- * to this chain so the next frame's probe takes its fast path and the Present
- * spends it. The pacing target is CLEARED for that one loop — the token is a
- * bool, not a count, so letting the pacer wait on the chain again while a
- * grant is already held would consume a second slot the token cannot
- * represent. The next full frame re-publishes the pacing target as usual; its
- * chain-change drop finds the token already spent. A watchdog-forced frame
- * owns no slot (the probe never signaled), so its flag is cleared and nothing
+ * The buffer DXGI granted is still ours and still free: leave the slot with the
+ * client (`app_grant_held`), so the next frame's probe takes its fast path and
+ * the Present spends it. The pacing target is CLEARED for that one loop — the
+ * grant is a bool, not a count, so letting the pacer wait on the chain again
+ * while one is already held would consume a second slot nothing can
+ * represent. The next full frame re-publishes the pacing target as usual. A
+ * watchdog-forced frame owns no slot (the probe never signaled), so its flag is cleared and nothing
  * is re-armed.
  *
  * Render thread, under render_mutex.
@@ -16274,14 +16576,12 @@ pipeline_return_app_grant(struct d3d11_multi_compositor *mc,
 	    !fc->render.swap_chain) {
 		return;
 	}
-	mc->pace_app_waitable = nullptr;
-	mc->pace_app_sc = nullptr;
+	svc_pace_publish(&mc->app_pace, 0, nullptr);
 	if (fc->force_unpaced_present) {
 		fc->force_unpaced_present = false; // no slot was won; nothing to give back
 		return;
 	}
-	mc->app_present_token_sc = fc->render.swap_chain.get();
-	mc->app_present_token.store(true, std::memory_order_release);
+	fc->app_grant_held = true;
 	static std::atomic<uint32_t> s_returned{0};
 	const uint32_t n = s_returned.fetch_add(1, std::memory_order_relaxed) + 1;
 	if (n == 1 || n == 100 || (n % 10000) == 0) {
@@ -16967,6 +17267,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	        t_flat_ns = t_start_ns;
 	uint32_t flat_count = 0;
 
+	// A slot won for a chain that lost the panel during the wait goes to its
+	// client before the next win could take the token's place.
+	pipeline_hand_over_token(sys, mc);
+
 	/* (a) Focus. The compositor slot table is the ONE focus authority (D-5):
 	 * the default rule lives here now, and the IPC layer mirrors it
 	 * (sync_focus_from_compositor). Phase A: the panel follows the OS
@@ -17133,8 +17437,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	if (kind == PRESENTER_NONE) {
 		// Nothing presenting yet (no client, or none past its first frame).
 		// The panel keeps whatever it last showed; nothing to weave.
-		mc->pace_app_waitable = nullptr; // #964: no app chain to pace on
-		mc->pace_app_sc = nullptr;
+		svc_pace_publish(&mc->app_pace, 0, nullptr); // #964: no app chain to pace on
 		return;
 	}
 
@@ -17170,8 +17473,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// and where a stall costs only the client that caused it. This is also
 		// what ADR-029 says the split is: the service weaves and signals, the
 		// CLIENT presents. Here we only bind the panel to its window.
-		mc->pace_app_waitable = nullptr;
-		mc->pace_app_sc = nullptr;
+		svc_pace_publish(&mc->app_pace, 0, nullptr);
 		// Weave-idle release: a present-owner that stopped weaving (the browser
 		// on a 2D page) must not keep the panel DP — and the camera behind it —
 		// bound by merely being focused. Bind nothing while it is released; its
@@ -17295,8 +17597,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	 */
 	if (forced_focus < 0 && (kind == PRESENTER_APP_HWND || kind == PRESENTER_SERVICE_WINDOW) &&
 	    u_window_visibility_skip_step(&mc->t2, mc->lens_vis, "service", 0)) {
-		mc->pace_app_waitable = nullptr;
-		mc->pace_app_sc = nullptr;
+		svc_pace_publish(&mc->app_pace, 0, nullptr);
 		pipeline_segments_keepalive(fc); // #2244: a skipped weave keeps its table fresh
 		sys->render_diag_pipe_presenter.store((int)kind, std::memory_order_relaxed);
 		pipeline_capture_while_hidden(sys, fc);
@@ -17747,7 +18048,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		// the frame-latency waitable.
 		bool may_present = true;
 		if (mc->frame_latency_waitable) {
-			may_present = mc->present_token.exchange(false, std::memory_order_acq_rel);
+			may_present = svc_pace_spend(&mc->service_pace, mc->service_chain_gen);
 			if (!may_present) {
 				may_present = WaitForSingleObject(mc->frame_latency_waitable, 0) == WAIT_OBJECT_0;
 			}
@@ -17788,17 +18089,14 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	t_present_ns = (int64_t)os_monotonic_get_ns();
 	sys->render_diag_pipe_presenter.store((int)kind, std::memory_order_relaxed);
 
-	/* #964: publish the pacing target for the render thread's next wait. Set
-	 * under render_mutex; the unregister path clears it under the same lock, so
-	 * the handle can never be closed while the thread is parked on it. Only an
+	/* #964: publish the pacing target for the render thread's next wait. Only an
 	 * APP_HWND presenter with a waitable qualifies — everything else keeps the
 	 * service window / tick pacing. */
-	IDXGISwapChain1 *next_pace_sc = nullptr;
 	if (kind == PRESENTER_APP_HWND && fc->render.frame_latency_waitable != nullptr) {
-		mc->pace_app_waitable = fc->render.frame_latency_waitable;
-		next_pace_sc = fc->render.swap_chain.get();
+		svc_pace_publish(&mc->app_pace, fc->render.chain_gen, fc->render.frame_latency_waitable,
+		                 fc->render.swap_chain.get());
 	} else {
-		mc->pace_app_waitable = nullptr;
+		svc_pace_publish(&mc->app_pace, 0, nullptr);
 	}
 	// #1014 Bug B: when the chain we pace on CHANGES, any outstanding token was
 	// won on the old chain. Take it off the pacer, and leave the slot with the
@@ -17806,20 +18104,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 	// and dropping it froze the window until the desync watchdog of
 	// pipeline_app_hwnd_ready once it was focused again). (Within ONE chain the
 	// token stays sticky — that fix is still load-bearing.)
-	if (next_pace_sc != mc->pace_app_sc) {
-		if (mc->app_present_token.exchange(false, std::memory_order_acq_rel) &&
-		    mc->app_present_token_sc != nullptr) {
-			for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
-				struct d3d11_service_compositor *oc =
-				    mc->clients[s].active ? mc->clients[s].compositor : nullptr;
-				if (oc != nullptr && oc->render.swap_chain.get() == mc->app_present_token_sc) {
-					oc->app_grant_held = true;
-				}
-			}
-		}
-		mc->app_present_token_sc = nullptr;
-	}
-	mc->pace_app_sc = next_pace_sc;
+	pipeline_hand_over_token(sys, mc);
 	if (FAILED(phr)) {
 		static std::atomic<int64_t> s_last_log_ns{0};
 		int64_t now_ns = (int64_t)os_monotonic_get_ns();
@@ -19002,6 +19287,16 @@ multi_compositor_render(struct d3d11_service_system *sys)
 							uint32_t cw = (uint32_t)(cr.right - cr.left);
 							uint32_t ch = (uint32_t)(cr.bottom - cr.top);
 							if (cw > 0 && ch > 0) { sc_w = cw; sc_h = ch; }
+						}
+
+						// The chain below replaces the pipeline's and is not
+						// waitable: nothing of the old one may pace it.
+						svc_pace_release(&mc->app_pace, res->chain_gen);
+						svc_app_chain_note_released(res, "standalone hot-switch");
+						slot->compositor->app_grant_held = false;
+						if (res->frame_latency_waitable != nullptr) {
+							CloseHandle(res->frame_latency_waitable);
+							res->frame_latency_waitable = nullptr;
 						}
 
 						DXGI_SWAP_CHAIN_DESC1 sc_desc = {};
@@ -22696,7 +22991,7 @@ multi_compositor_render_frame(struct d3d11_service_system *sys,
 		// compositor for minutes.
 		bool may_present = true;
 		if (mc->frame_latency_waitable) {
-			may_present = mc->present_token.exchange(false, std::memory_order_acq_rel);
+			may_present = svc_pace_spend(&mc->service_pace, mc->service_chain_gen);
 			if (!may_present) {
 				may_present =
 				    WaitForSingleObject(mc->frame_latency_waitable, 0) == WAIT_OBJECT_0;
@@ -25874,17 +26169,12 @@ svc_app_chain_release(struct d3d11_service_system *sys, struct d3d11_service_com
 	const bool on_out = sys->out_dev != nullptr && res->chain_device == sys->out_dev;
 	ID3D11DeviceContext *ctx = on_out ? sys->out_ctx : sys->context.get();
 
-	// The pacer may be waiting on this chain's handle, and its token names this
-	// chain: drop both, as when a client leaves (#964).
-	struct d3d11_multi_compositor *mc = sys->multi_comp;
-	if (mc != nullptr && res->swap_chain &&
-	    (mc->pace_app_sc == res->swap_chain.get() || mc->app_present_token_sc == res->swap_chain.get())) {
-		mc->pace_app_waitable = nullptr;
-		mc->pace_app_sc = nullptr;
-		mc->app_present_token_sc = nullptr;
-		mc->app_present_token.store(false, std::memory_order_release);
+	// The pacer may be waiting on this chain right now, and a token may name it:
+	// withdraw both before the handle is closed below (#964).
+	if (sys->multi_comp != nullptr) {
+		svc_pace_release(&sys->multi_comp->app_pace, res->chain_gen);
 	}
-
+	svc_app_chain_note_released(res, "chain re-created");
 	c->app_grant_held = false; // a slot of the chain that goes away now
 
 	// The segment DPs belong to the old device; the next weave rebuilds them on
@@ -25959,6 +26249,7 @@ svc_app_chain_create(struct d3d11_service_system *sys,
 	svc_assert_same_device(res->back_buffer_rtv.get(), dev);
 	res->chain_device = dev;
 	svc_note_out_device_chain(sys, res, true); // #918 PR 6
+	svc_app_chain_note_created(sys, res);
 
 	// The new chain is on another output: a new vblank grid and a new present
 	// count. The learned queue offset (po_applied) moves by the difference in
@@ -25972,6 +26263,7 @@ svc_app_chain_create(struct d3d11_service_system *sys,
 	c->probe_miss_since_ns = 0;
 	c->present_backoff_until_ns = 0;
 	c->force_unpaced_present = false;
+	c->slot_source = SVC_SLOT_NONE;
 	return S_OK;
 }
 

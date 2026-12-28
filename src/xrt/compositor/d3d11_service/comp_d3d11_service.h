@@ -1277,6 +1277,11 @@ struct comp_d3d11_render_diag
 	uint32_t pipe_active_backoff; //!< Watchdog / occlusion parking.
 	uint32_t pipe_flat_present;   //!< Flat presenter presents.
 	uint32_t pipe_flat_skip;      //!< Flat presenter skips.
+	uint32_t slot_token_stored;   //!< App-chain slots the pacer won.
+	uint32_t slot_token_spent;    //!< Presents on such a slot.
+	uint32_t slot_token_refused;  //!< Slots won on a chain that was released meanwhile.
+	uint32_t slot_held_spent;     //!< Presents on a slot kept from an earlier frame.
+	uint32_t slot_none;           //!< Presents on a waitable app chain without a slot.
 	uint32_t pipe_rebind;         //!< Presenter rebinds.
 	uint32_t dp_stale_recreate;   //!< DP recreations after a STALE backend.
 	uint32_t atlas_contention;    //!< Atlas reads skipped mid-write (#1018).
