@@ -358,6 +358,46 @@ is entitled to assume a weave cadence tied to app frames, and one that does may 
 silently — when repaint drives extra weaves. That is a per-vendor contract question, not a runtime
 one; if you change repaint's cadence, re-check it against each vendor's documented constraints.
 
+### `DXR_WAKE_DELAY` — **default off** (adaptive wake delay)
+
+Late weave makes the *display processor's* eyes young. This lever does the same for the *app's*:
+an in-process app is woken by `xrWaitFrame` right after the previous weave, locates its views,
+renders, and then idles inside `xrEndFrame` until the next weave. A light app's frame therefore
+carries eyes that are older than they need to be by all of that idle time. `DXR_WAKE_DELAY=1`
+moves the idle time to before the wake; the weave, the present and the promised display time do
+not move.
+
+```
+cost   = ready - wake                       over the last 64 frames
+margin = max(3 ms, p95(cost) - p50(cost))
+delay  = (next weave tick - now) - p95(cost) - margin
+```
+
+never negative, at most half a refresh period (and `DXR_WAKE_DELAY_MAX_US`), growing by at most
+0.25 ms per frame. *Ready* is when the frame can be woven:
+
+| route | ready |
+|---|---|
+| hub, cross-adapter bridge | this frame's copy landed on the output device (its fence, timed by the thread pool) |
+| hub, DIRECT ingress | the producer's fence completed; the submit's return says nothing about the GPU work |
+| hub, DIRECT keyed-mutex deposit | arrival at the weave wait; the producer waited for its GPU before the submit |
+| a tier's own chain (D3D11, D3D12, Vulkan on Windows) | arrival at the weave wait; GPU cost is **not** in it, so a GPU-bound app is caught by a miss, not predicted |
+
+**A miss** (the copy was not there at the slot pick, or the pick fell back; ready after the weave
+started; the weave wait blocked under 2 ms; no present; more than 1.5 periods since the last
+weave; a flip after the vblank it was on course for) sets the delay to 0 at once and holds it for
+120 frames, doubling to at most 960 when it repeats. **No delay, and no penalty**, while the app
+runs below the refresh rate, the present queue is deeper than 1, repaints are flowing,
+`DXR_APP_FRAME_DIVISOR` paces the app, a resize or drag runs, the weave tick is unknown, two
+frames are in flight, or the app did not call `xrLocateViews` between the wake and that frame's
+`xrEndFrame`. Routes that are never delayed: the client-presents (texture) sessions, the D3D11 and
+D3D12 tiers' own cross-adapter legs, OpenGL off the hub, every platform but Windows, and IPC.
+
+Log (WARN): the first engage with its target and the measured cost, the first 8 back-offs with the
+reason, and one line when a session never got a delay in its first 600 frames. The hub's 10 s
+`[RENDER]` line has `wake_delay_us=`, `wake_cost_p95_us=` and `wake_backoffs=`. Rule and tests:
+`src/xrt/compositor/util/comp_wake_pace.h`, `tests/tests_comp_wake_pace.cpp`.
+
 ### `DXR_APP_FRAME_DIVISOR` — **default off** (#1257 slot partition)
 
 The productized form of what five gap-filling repaint schedules could not do: a SLOW app

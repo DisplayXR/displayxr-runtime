@@ -11,6 +11,7 @@
 #include "comp_d3d11_compositor_internals.h"
 #include "comp_d3d11_swapchain.h"
 #include "comp_d3d11_target.h"
+#include "util/comp_wake_pace_session.h"
 #include "util/comp_display_refresh_win.h"
 #include "comp_d3d11_renderer.h"
 #include "comp_d3d11_outcomp.h"
@@ -797,6 +798,9 @@ struct comp_d3d11_compositor
 
 	//! #2386: os_nanosleep is Sleep(ms) on Windows, too coarse to pace on.
 	struct os_precise_sleeper unpresented_sleeper;
+
+	//! The adaptive wake delay (DXR_WAKE_DELAY): how much later wait_frame wakes the app.
+	struct comp_wake_session wake;
 
 
 
@@ -2126,11 +2130,12 @@ d3d11_compositor_predict_frame(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
+//! wait_frame without the wake delay: paces the app where that is due, and promises the display time.
 static xrt_result_t
-d3d11_compositor_wait_frame(struct xrt_compositor *xc,
-                             int64_t *out_frame_id,
-                             int64_t *out_predicted_display_time_ns,
-                             int64_t *out_predicted_display_period_ns)
+d3d11_compositor_promise_frame(struct xrt_compositor *xc,
+                               int64_t *out_frame_id,
+                               int64_t *out_predicted_display_time_ns,
+                               int64_t *out_predicted_display_period_ns)
 {
 	struct comp_d3d11_compositor *c = d3d11_comp(xc);
 
@@ -2261,6 +2266,22 @@ d3d11_compositor_wait_frame(struct xrt_compositor *xc,
 	c->last_display_time_ns = static_cast<uint64_t>(*out_predicted_display_time_ns);
 
 	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+d3d11_compositor_wait_frame(struct xrt_compositor *xc,
+                            int64_t *out_frame_id,
+                            int64_t *out_predicted_display_time_ns,
+                            int64_t *out_predicted_display_period_ns)
+{
+	struct comp_d3d11_compositor *c = d3d11_comp(xc);
+	const xrt_result_t xret = d3d11_compositor_promise_frame(xc, out_frame_id, out_predicted_display_time_ns,
+	                                                         out_predicted_display_period_ns);
+	if (xret == XRT_SUCCESS) {
+		// The display time is promised and no lock is held.
+		comp_wake_session_wait(&c->wake, *out_frame_id, c->repaint.partition.next_release_ns != 0);
+	}
+	return xret;
 }
 
 static xrt_result_t
@@ -5890,6 +5911,34 @@ d3d11_apply_mode_key(struct comp_d3d11_compositor *c, bool toggle, int selected,
 }
 #endif
 
+/*!
+ * The wake delay's end-of-frame note, on every way out of layer_commit. Declared
+ * after the lock, so it runs with c->mutex held.
+ */
+struct d3d11_wake_frame_end
+{
+	struct comp_d3d11_compositor *c;
+
+	~d3d11_wake_frame_end()
+	{
+		if (!c->wake.on) {
+			return;
+		}
+		struct comp_wake_pace_weave w = {};
+		bool timed = false;
+		if (c->hub.active) {
+			timed = comp_hub_d3d11_take_wake_weave(c->hub.split, &w);
+		} else if (c->target != nullptr && !c->split_active) {
+			// Not under the tier's own split: nothing there says when its copy lands.
+			comp_d3d11_target_take_wake_weave(c->target, &w);
+			timed = true;
+		}
+		const struct comp_wake_pace_diag diag =
+		    comp_wake_session_commit(&c->wake, c->layer_accum.data.frame_id, timed ? &w : nullptr);
+		comp_hub_d3d11_set_wake_diag(c->hub.split, &diag);
+	}
+};
+
 static xrt_result_t
 d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
 {
@@ -5901,6 +5950,7 @@ d3d11_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 	// partition slot if contention is the cause. Instrumentation only.
 	const uint64_t app_lock_t0 = os_monotonic_get_ns();
 	std::lock_guard<std::mutex> lock(c->mutex);
+	d3d11_wake_frame_end wake_end{c};
 	{
 		// Under the lock, app thread only; relaxed atomic (see the field docs).
 		const uint64_t app_lock_ns = os_monotonic_get_ns() - app_lock_t0;
@@ -7213,6 +7263,7 @@ d3d11_compositor_destroy(struct xrt_compositor *xc)
 	comp_rear_budget_fini(&c->rear_budget);
 	u_eye_history_destroy(&c->eye_hist); // N6 Part 1 (#2144)
 	os_precise_sleeper_deinit(&c->unpresented_sleeper); // #2386
+	comp_wake_session_fini(&c->wake);
 	u_window_visibility_destroy(&c->visibility);        // #2671: borrowed by nothing now
 
 	delete c;
@@ -7454,6 +7505,7 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 
 	c->xdev = xdev;
 	os_precise_sleeper_init(&c->unpresented_sleeper); // #2386
+	comp_wake_session_init(&c->wake, "d3d11");
 
 	mcp_capture_init(&c->mcp_capture);
 	mcp_capture_install(&c->mcp_capture);
@@ -7518,6 +7570,7 @@ comp_d3d11_compositor_create(struct xrt_device *xdev,
 			U_LOG_E("Failed to create self-owned window");
 			comp_rear_budget_fini(&c->rear_budget);
 			os_precise_sleeper_deinit(&c->unpresented_sleeper); // #2386
+			comp_wake_session_fini(&c->wake);
 			delete c;
 			return xret;
 		}
@@ -11829,6 +11882,7 @@ comp_d3d11_compositor_get_eye_positions_at(struct xrt_compositor *xc,
                                            struct xrt_eye_positions *out_eye_pos)
 {
 	struct comp_d3d11_compositor *c = d3d11_comp(xc);
+	comp_wake_session_locate(&c->wake); // xrLocateViews is the only caller
 	// N6 Part 1 (#2144): a DP WITHOUT the target-time slot keeps today's
 	// behaviour exactly — its own get_predicted_eye_positions answer,
 	// unchanged (it is already vendor-predicted; sampling it again at the

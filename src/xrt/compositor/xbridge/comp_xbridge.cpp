@@ -28,6 +28,8 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 
+#include "util/comp_fence_stamp_win.h"
+
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
@@ -687,6 +689,9 @@ struct comp_xbridge
 	uint64_t trans_gen, trans_reallocs;
 	uint32_t trans_cw, trans_ch;
 	//! @}
+	//! @ref comp_xbridge_time_landings: when each frame's copy landed.
+	bool time_landings;
+	struct comp_fence_stamp landed;
 	uint64_t skip_alloc_busy;
 	uint64_t frames;
 };
@@ -4791,6 +4796,9 @@ comp_xbridge_submit(struct comp_xbridge *xb,
 
 	xb->last_submit_seq.store(seq, std::memory_order_release);
 	xb->frames++;
+	if (xb->time_landings) {
+		comp_fence_stamp_arm(&xb->landed, xb->f_out_cons, seq, seq);
+	}
 }
 
 
@@ -5046,6 +5054,8 @@ xb_late_stop(struct comp_xbridge *xb)
 	}
 	xb->wait_event = nullptr;
 	safe_close(xb->wait_timer);
+	xb->time_landings = false;
+	comp_fence_stamp_stop(&xb->landed);
 }
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -5091,6 +5101,18 @@ comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns
 	}
 	*out_waited_ns = os_monotonic_get_ns() - start_ns;
 	return landed;
+}
+
+extern "C" void
+comp_xbridge_time_landings(struct comp_xbridge *xb)
+{
+	xb->time_landings = true;
+}
+
+extern "C" uint64_t
+comp_xbridge_get_landed_ns(struct comp_xbridge *xb, uint64_t seq)
+{
+	return comp_fence_stamp_get(&xb->landed, seq);
 }
 
 extern "C" struct comp_copy_wait_stats *

@@ -18,6 +18,7 @@
 // Forward declarations (C++ structs)
 struct comp_d3d11_target;
 struct comp_d3d11_compositor;
+struct comp_wake_pace_weave;
 
 #ifdef __cplusplus
 extern "C" {
@@ -324,6 +325,15 @@ comp_d3d11_target_take_vblank_checks(struct comp_d3d11_target *target, struct co
  */
 bool
 comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target);
+
+/*!
+ * The app frame that just ended, for its session's wake delay
+ * (util/comp_wake_pace.h). Once per app frame, compositor lock held. The ready
+ * time is the arrival at the weave wait; a caller that has a fence for the
+ * frame's pixels replaces it.
+ */
+void
+comp_d3d11_target_take_wake_weave(struct comp_d3d11_target *target, struct comp_wake_pace_weave *out);
 
 /*!
  * #206: FORWARD-computed weave→scanout for a weave recorded now, from the

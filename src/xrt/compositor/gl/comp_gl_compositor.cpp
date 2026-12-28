@@ -18,6 +18,7 @@
 
 #include "util/comp_cursor_look.h"
 #include "util/comp_layer_accum.h"
+#include "util/comp_wake_pace_session.h"
 // Multi-screen #1883: the painted-partition type the repaint snapshot carries
 // (declarations only; the segment path itself is Windows-only).
 #include "util/comp_segments.h"
@@ -736,6 +737,9 @@ struct comp_gl_compositor
 {
 	//! Must be first — implements xrt_compositor_native.
 	struct xrt_compositor_native base;
+
+	//! The adaptive wake delay (DXR_WAKE_DELAY): how much later wait_frame wakes the app.
+	struct comp_wake_session wake;
 
 	// --- GL resources ---
 	GLuint program_blit;      //!< Shader for blitting eye to atlas texture
@@ -3369,11 +3373,12 @@ gl_compositor_mark_frame(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
+//! wait_frame without the wake delay: paces the app where that is due, and promises the display time.
 static xrt_result_t
-gl_compositor_wait_frame(struct xrt_compositor *xc,
-                          int64_t *out_frame_id,
-                          int64_t *out_predicted_display_time,
-                          int64_t *out_predicted_display_period)
+gl_compositor_promise_frame(struct xrt_compositor *xc,
+                            int64_t *out_frame_id,
+                            int64_t *out_predicted_display_time,
+                            int64_t *out_predicted_display_period)
 {
 	// #1257 partition: block until the app's next slot BEFORE anything else
 	// — the repaint loop keeps weaving the other slots underneath this
@@ -3401,6 +3406,22 @@ gl_compositor_wait_frame(struct xrt_compositor *xc,
 	return gl_compositor_predict_frame(xc, out_frame_id, &wake, &gpu_time,
 	                                    out_predicted_display_time,
 	                                    out_predicted_display_period);
+}
+
+static xrt_result_t
+gl_compositor_wait_frame(struct xrt_compositor *xc,
+                         int64_t *out_frame_id,
+                         int64_t *out_predicted_display_time,
+                         int64_t *out_predicted_display_period)
+{
+	struct comp_gl_compositor *c = gl_comp(xc);
+	const xrt_result_t xret =
+	    gl_compositor_promise_frame(xc, out_frame_id, out_predicted_display_time, out_predicted_display_period);
+	if (xret == XRT_SUCCESS) {
+		// The display time is promised and no lock is held.
+		comp_wake_session_wait(&c->wake, *out_frame_id, c->repaint.partition.next_release_ns != 0);
+	}
+	return xret;
 }
 
 static xrt_result_t
@@ -9456,6 +9477,28 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 	return XRT_SUCCESS;
 }
 
+//! The wake delay's end-of-frame note. Caller holds c->mutex. Under the hub only:
+//! this tier's own legs have no weave wait.
+static void
+gl_wake_frame_end_locked(struct comp_gl_compositor *c)
+{
+	if (!c->wake.on) {
+		return;
+	}
+	struct comp_wake_pace_weave w = {};
+	bool timed = false;
+#ifdef XRT_GL_HUB
+	timed = c->hub.active && comp_hub_d3d11_take_wake_weave(c->hub.split, &w);
+#endif
+	const struct comp_wake_pace_diag diag =
+	    comp_wake_session_commit(&c->wake, c->layer_accum.data.frame_id, timed ? &w : NULL);
+#ifdef XRT_GL_HUB
+	comp_hub_d3d11_set_wake_diag(c->hub.split, &diag);
+#else
+	(void)diag;
+#endif
+}
+
 /*!
  * #868 locking wrapper. Serialises the whole frame path against the repaint
  * replay, so the GL context, the vendor weave and the present are never
@@ -9473,6 +9516,7 @@ gl_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t
 	os_mutex_lock(&c->mutex);
 	xrt_result_t xret = gl_compositor_layer_commit_locked(xc, sync_handle);
 	c->repaint.app_frame_in_progress = false;
+	gl_wake_frame_end_locked(c);
 	os_mutex_unlock(&c->mutex);
 
 	return xret;
@@ -9504,6 +9548,7 @@ gl_compositor_destroy(struct xrt_compositor *xc)
 	// #868: stop the repaint loop FIRST — it holds the GL context and touches
 	// the display processor, both torn down below.
 	os_thread_helper_destroy(&c->repaint_thread);
+	comp_wake_session_fini(&c->wake);
 	os_mutex_destroy(&c->mutex);
 	os_mutex_destroy(&c->cursor_measure_mutex);
 
@@ -10481,6 +10526,7 @@ comp_gl_compositor_get_eye_positions_at(struct xrt_compositor *xc,
 		return false;
 	}
 	struct comp_gl_compositor *c = gl_comp(xc);
+	comp_wake_session_locate(&c->wake); // xrLocateViews is the only caller
 
 	// N6 Part 1 (#2144): a DP WITHOUT the target-time slot keeps today's
 	// behaviour exactly — its own get_predicted_eye_positions answer,
@@ -11339,6 +11385,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	}
 #endif
 
+	comp_wake_session_init(&c->wake, "gl");
 	*out_xcn = &c->base;
 
 	// Restore caller's GL context (don't leave compositor's context current)

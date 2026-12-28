@@ -17,6 +17,7 @@
 
 // Forward declarations (C++ structs)
 struct comp_d3d12_target;
+struct comp_wake_pace_weave;
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +116,14 @@ comp_d3d12_target_repaint_pace(struct comp_d3d12_target *target);
  */
 void
 comp_d3d12_target_weave_mark_repaint(struct comp_d3d12_target *target, bool mode_3d);
+
+/*!
+ * The app frame that just ended, for its session's wake delay
+ * (util/comp_wake_pace.h). Once per app frame, compositor lock held. The ready
+ * time is the arrival at the weave wait.
+ */
+void
+comp_d3d12_target_take_wake_weave(struct comp_d3d12_target *target, struct comp_wake_pace_weave *out);
 
 /*!
  * Note that xrWaitFrame just returned, so the span to this frame's weave can

@@ -33,6 +33,7 @@
 // transitions, occlusion reset) is clock-source-agnostic. File scope for the
 // same memset reason as the weave-latency log.
 #include "util/comp_weave_latency_win.h"
+#include "util/comp_window_move_win.h"
 static late_weave_governor g_lw_gov_vk_bridge;
 // Defined later in this file; dcomp_setup consults it at creation so the
 // bridge waitable is never built on devices where VK's own present_wait
@@ -54,6 +55,7 @@ static std::atomic<uint32_t> g_vk_repaint_presents_since_app{0};
 #include "util/comp_grid_rate_cap.h"
 #include "util/comp_grid_pace_mode.h"
 #include "util/comp_frame_witness.h"
+#include "util/comp_wake_pace.h"
 static comp_frame_witness g_frame_witness_vk{"vk"};
 
 #ifdef XRT_OS_ANDROID
@@ -944,6 +946,11 @@ struct comp_vk_native_target
 	//! #867: wait_frame-return → weave span (app render + pacer wait).
 	uint64_t wait_frame_qpc;
 	double wait_to_weave_ema_ns;
+
+	//! The app frame's weave wait (in the acquire) and present, for the wake
+	//! delay; @ref wake_paced once such a wait has run on this chain.
+	struct comp_wake_pace_stamp wake;
+	bool wake_paced;
 #endif
 
 	//! Window handle.
@@ -4284,6 +4291,7 @@ comp_vk_native_target_weave_mark_repaint(struct comp_vk_native_target *target, b
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	target->weave_mark_qpc = (uint64_t)now.QuadPart;
+	comp_wake_pace_stamp_repaint(&target->wake, os_monotonic_get_ns());
 	struct wl_harness *wl = wl_get(target);
 	if (wl != nullptr) {
 		wl->pending_weave_qpc = (uint64_t)now.QuadPart;
@@ -4443,6 +4451,28 @@ comp_vk_native_target_weave_mark(struct comp_vk_native_target *target, bool mode
 	}
 #else
 	(void)target;
+#endif
+}
+
+bool
+comp_vk_native_target_take_wake_weave(struct comp_vk_native_target *target, struct comp_wake_pace_weave *out)
+{
+#ifdef XRT_OS_WINDOWS
+	if (!target->wake_paced) {
+		return false;
+	}
+	*out = {};
+	comp_wake_pace_stamp_take(&target->wake, out);
+	out->period_ns = target->period_hint_ns > 0.0 ? (uint64_t)target->period_hint_ns : 0;
+	out->queue_depth = (uint32_t)(target->dcomp_active ? target->dcomp_pacing_depth : vk_late_weave_max_latency());
+	out->unsettled = g_lw_gov_vk_bridge.in_resize_hold() ||
+	                 os_monotonic_get_ns() < target->origin_motion_until_ns ||
+	                 comp_window_in_move_size((HWND)target->hwnd);
+	return true;
+#else
+	(void)target;
+	(void)out;
+	return false;
 #endif
 }
 
@@ -5069,6 +5099,8 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 				}
 			}
 			const uint64_t wait_t0 = os_monotonic_get_ns();
+			comp_wake_pace_stamp_begin(&target->wake, wait_t0);
+			target->wake_paced = true;
 			const DWORD wr =
 			    WaitForSingleObjectEx(target->dcomp_frame_latency_waitable, 100, TRUE);
 			const uint64_t wait_t1 = os_monotonic_get_ns();
@@ -5100,6 +5132,7 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 				late_weave_wait_compositor_clock(target->period_hint_ns);
 			}
 			s_last_pace_done_ns = os_monotonic_get_ns();
+			comp_wake_pace_stamp_end(&target->wake, s_last_pace_done_ns);
 		}
 		// Round-robin through the bridge ring. No WSI to acquire from.
 		// vkQueueWaitIdle in the compositor's render path covers the GPU
@@ -5183,8 +5216,15 @@ comp_vk_native_target_acquire_ex(struct comp_vk_native_target *target,
 			const uint64_t wait_id =
 			    target->last_present_id > relax ? target->last_present_id - relax : 0;
 			if (wait_id != 0) {
+				if (!is_repaint) {
+					comp_wake_pace_stamp_begin(&target->wake, os_monotonic_get_ns());
+					target->wake_paced = true;
+				}
 				VkResult wres =
 				    wait_fn(vk->device, target->swapchain, wait_id, 100ull * 1000 * 1000);
+				if (!is_repaint) {
+					comp_wake_pace_stamp_end(&target->wake, os_monotonic_get_ns());
+				}
 				const uint64_t weave_qpc =
 				    (target->present_qpc_ring_id[wait_id % 8] == wait_id)
 				        ? target->present_qpc_ring[wait_id % 8]
@@ -5718,7 +5758,11 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 
 #ifdef XRT_OS_WINDOWS
 	if (target->dcomp_active) {
-		return dcomp_present(target, queue, wait_sem);
+		const xrt_result_t bridge_ret = dcomp_present(target, queue, wait_sem);
+		if (counted && bridge_ret == XRT_SUCCESS) {
+			comp_wake_pace_stamp_present(&target->wake);
+		}
+		return bridge_ret;
 	}
 #endif
 
@@ -5952,6 +5996,9 @@ comp_vk_native_target_present_ex(struct comp_vk_native_target *target,
 #endif
 
 #ifdef XRT_OS_WINDOWS
+	if (counted && (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)) {
+		comp_wake_pace_stamp_present(&target->wake);
+	}
 	if (wl_id != 0 && (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR)) {
 		target->last_present_id = wl_id;
 		target->last_present_weave_qpc = target->weave_mark_qpc;

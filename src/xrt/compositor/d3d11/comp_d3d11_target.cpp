@@ -47,6 +47,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(repaint_under_present_hook, "DXR_REPAINT_UNDER_PRESEN
 #include "util/comp_present_hook_win.h"
 #include "util/comp_child_window_win.h"
 #include "util/comp_lazy_transparency.h"
+#include "util/comp_wake_pace.h"
+#include "util/comp_window_move_win.h"
 
 // One in-process D3D11 target per compositor per app process — file-scope
 // harness + late-weave state (mirrors comp_d3d12_target.cpp; the target
@@ -424,6 +426,9 @@ struct comp_d3d11_target
 	//! Presents already made on the #2603 worker: the "moves off the worker"
 	//! WARN is true only when re-entry latches after at least one of them.
 	uint64_t presents_on_worker;
+
+	//! The app frame's weave wait and present, for the wake delay.
+	struct comp_wake_pace_stamp wake;
 };
 
 static bool
@@ -1543,7 +1548,7 @@ comp_d3d11_target_repaint_admit(struct comp_d3d11_target *target)
 extern "C" void
 comp_d3d11_target_weave_mark_repaint(struct comp_d3d11_target *target, bool mode_3d)
 {
-	(void)target;
+	comp_wake_pace_stamp_repaint(&target->wake, os_monotonic_get_ns());
 	g_frame_witness_d3d11.count_weave(true, mode_3d);
 	g_weave_latency_d3d11.mark_weave("d3d11", 0, true);
 	// #1339: the token accounting settles at the PRESENT, not here — a repaint
@@ -1594,6 +1599,7 @@ comp_d3d11_target_app_take_wait_instant(void)
 extern "C" bool
 comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d)
 {
+	comp_wake_pace_stamp_begin(&target->wake, os_monotonic_get_ns());
 	g_frame_witness_d3d11.count_weave(false, mode_3d);
 	// Late-weave pacing, two stages. Stage 1: the waitable caps the queue.
 	// Stage 2 is chain-dependent — opaque flip chains wait on frame
@@ -1743,6 +1749,7 @@ comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d)
 			g_app_stage2_max_ns.store(stage2_ns, std::memory_order_relaxed);
 		}
 	}
+	comp_wake_pace_stamp_end(&target->wake, os_monotonic_get_ns());
 	return !wait_timed_out;
 }
 
@@ -1887,6 +1894,16 @@ comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target)
 	return g_lw_gov_d3d11.in_resize_hold();
 }
 
+extern "C" void
+comp_d3d11_target_take_wake_weave(struct comp_d3d11_target *target, struct comp_wake_pace_weave *out)
+{
+	*out = {};
+	comp_wake_pace_stamp_take(&target->wake, out);
+	out->period_ns = comp_d3d11_target_get_display_period_ns(target);
+	out->queue_depth = (uint32_t)g_lw_gov_d3d11.effective;
+	out->unsettled = g_lw_gov_d3d11.in_resize_hold() || comp_window_in_move_size(target->hwnd);
+}
+
 extern "C" uint64_t
 comp_d3d11_target_predict_weave_to_scanout_ns(struct comp_d3d11_target *target)
 {
@@ -1964,6 +1981,7 @@ comp_d3d11_target_present(struct comp_d3d11_target *target, uint32_t sync_interv
 		// Witness counts frames that actually reached the chain — the 50 ms
 		// drop path above intentionally shows up as a lower weave/s.
 		g_frame_witness_d3d11.count_present();
+		comp_wake_pace_stamp_present(&target->wake);
 	}
 	// #1571: the APP's token settles on a present that actually went out.
 	// Thread-keyed for the mirror image of the reason below: a repaint present

@@ -1,0 +1,410 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Unit tests for the adaptive wake delay's rule.
+ */
+
+#include "catch_amalgamated.hpp"
+
+#include "util/comp_wake_pace.h"
+
+#include <algorithm>
+#include <functional>
+
+namespace {
+
+constexpr uint64_t US = 1000;
+constexpr uint64_t MS = 1000 * US;
+constexpr uint64_t PERIOD = 16667 * US;
+
+/*!
+ * One app on one weave-paced chain. The weave starts at a tick; the app is woken
+ * right after the present, plus the delay; its frame is ready @ref cost_ns after
+ * the wake. A frame that is not ready at its tick weaves at the next one.
+ */
+struct app_sim
+{
+	comp_wake_pace p{};
+	uint64_t period = PERIOD;
+	uint64_t cost_ns = 2 * MS;
+	uint64_t weave_cost_ns = 1 * MS;
+	uint64_t now = 1000 * MS;
+	int64_t id = 0;
+	bool locates = true;
+	bool app_paced = false;
+	bool timed = true;
+	uint32_t weaves = 0;
+	uint64_t first_tick = 0, last_tick = 0;
+	//! Changes one frame's evidence.
+	std::function<void(comp_wake_pace_weave &)> edit;
+	comp_wake_pace_result r{};
+
+	explicit app_sim(uint64_t max_ns = 0)
+	{
+		comp_wake_pace_init(&p, max_ns);
+	}
+
+	comp_wake_pace_result
+	frame()
+	{
+		r = comp_wake_pace_decide(&p, now, app_paced);
+		now += r.delay_ns;
+		comp_wake_pace_woke(&p, ++id, now);
+		if (locates) {
+			comp_wake_pace_locate(&p);
+		}
+
+		const uint64_t arrival = now + cost_ns;
+		const uint64_t tick = (arrival / period + 1) * period;
+		comp_wake_pace_weave w{};
+		w.woven = w.presented = true;
+		w.ready_ns = arrival;
+		w.weave_ns = tick;
+		w.blocked_ns = tick - arrival;
+		w.period_ns = period;
+		w.queue_depth = 1;
+		if (edit) {
+			edit(w);
+		}
+		comp_wake_pace_commit(&p, id, timed ? &w : nullptr);
+
+		weaves++;
+		first_tick = first_tick == 0 ? tick : first_tick;
+		last_tick = tick;
+		now = tick + weave_cost_ns;
+		return r;
+	}
+
+	void
+	frames(uint32_t n)
+	{
+		for (uint32_t i = 0; i < n; i++) {
+			frame();
+		}
+	}
+
+	//! One frame with the evidence changed by @p e, and the decision after it.
+	comp_wake_pace_result
+	frame_with(std::function<void(comp_wake_pace_weave &)> e)
+	{
+		edit = std::move(e);
+		frame();
+		edit = nullptr;
+		return frame();
+	}
+
+	uint32_t
+	skipped_ticks() const
+	{
+		return (uint32_t)((last_tick - first_tick) / period) + 1 - weaves;
+	}
+};
+
+//! Past the warmup and the growth.
+constexpr uint32_t SETTLED = COMP_WAKE_PACE_SAMPLES + 100;
+
+} // namespace
+
+TEST_CASE("wake_pace_light_app_reaches_the_cap", "[wake_pace]")
+{
+	app_sim a;
+	uint64_t prev = 0;
+	uint32_t engaged = 0;
+	for (uint32_t i = 0; i < 600; i++) {
+		const auto r = a.frame();
+		CHECK(r.delay_ns <= prev + COMP_WAKE_PACE_STEP_NS);
+		CHECK(r.event != COMP_WAKE_PACE_EVENT_BACKOFF);
+		engaged += r.event == COMP_WAKE_PACE_EVENT_ENGAGED ? 1 : 0;
+		prev = r.delay_ns;
+	}
+	CHECK(engaged == 1);
+	CHECK(a.p.delay_ns == PERIOD / 2);
+	CHECK(a.skipped_ticks() == 0);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_delay_is_the_idle_time_less_the_margin", "[wake_pace]")
+{
+	app_sim a;
+	a.cost_ns = 9 * MS;
+	a.frames(600);
+	// Woken 1 ms after a tick: 15.667 ms to the next, less 9 ms cost, less 3 ms.
+	CHECK(a.p.delay_ns == PERIOD - 1 * MS - 9 * MS - COMP_WAKE_PACE_MARGIN_NS);
+	CHECK(a.skipped_ticks() == 0);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_no_idle_time_no_delay", "[wake_pace]")
+{
+	app_sim a;
+	a.cost_ns = 13 * MS;
+	a.frames(600);
+	CHECK(a.p.delay_ns == 0);
+	CHECK(a.r.why == COMP_WAKE_PACE_NO_IDLE);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_margin_follows_the_spread", "[wake_pace]")
+{
+	app_sim a;
+	uint32_t i = 0;
+	for (; i < 1000; i++) {
+		a.cost_ns = i % 8 == 0 ? 8 * MS : 3 * MS;
+		a.frame();
+	}
+	// p50 = 3 ms, p95 = 8 ms: the margin is 5 ms.
+	CHECK(a.p.p50_ns == 3 * MS);
+	CHECK(a.p.p95_ns == 8 * MS);
+	CHECK(a.p.delay_ns == PERIOD - 1 * MS - 8 * MS - 5 * MS);
+	CHECK(a.skipped_ticks() == 0);
+}
+
+TEST_CASE("wake_pace_max_caps_the_delay", "[wake_pace]")
+{
+	app_sim a(4 * MS);
+	a.frames(SETTLED);
+	CHECK(a.p.delay_ns == 4 * MS);
+}
+
+TEST_CASE("wake_pace_shrinks_at_once", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns == PERIOD / 2);
+	// Four slow frames in 64 are the p95. None of them misses its tick.
+	a.cost_ns = 5 * MS;
+	a.frames(5);
+	CHECK(a.p.delay_ns < PERIOD / 2);
+	CHECK(a.p.delay_ns == PERIOD - 1 * MS - 5 * MS - COMP_WAKE_PACE_MARGIN_NS);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_every_miss_backs_off", "[wake_pace]")
+{
+	using W = comp_wake_pace_weave;
+	const struct
+	{
+		comp_wake_pace_why why;
+		std::function<void(W &)> edit;
+	} cases[] = {
+	    {COMP_WAKE_PACE_MISS_UNPRESENTED, [](W &w) { w.presented = false; }},
+	    {COMP_WAKE_PACE_MISS_UNPRESENTED, [](W &w) { w.woven = w.presented = false; }},
+	    {COMP_WAKE_PACE_MISS_NOT_LANDED, [](W &w) { w.pick = COMP_WAKE_PACE_PICK_NOT_LANDED; }},
+	    {COMP_WAKE_PACE_MISS_HELD, [](W &w) { w.pick = COMP_WAKE_PACE_PICK_HELD; }},
+	    {COMP_WAKE_PACE_MISS_LATE, [](W &w) { w.ready_ns = w.weave_ns + 1; }},
+	    {COMP_WAKE_PACE_MISS_LATE, [](W &w) { w.ready_ns = 0; }},
+	    {COMP_WAKE_PACE_MISS_NO_SLACK, [](W &w) { w.blocked_ns = 2 * MS - 1; }},
+	    {COMP_WAKE_PACE_MISS_SLIPPED, [](W &w) { w.weave_ns += PERIOD * 6 / 10; }},
+	    {COMP_WAKE_PACE_MISS_WRONG_SLOT, [](W &w) { w.slot_late = true; }},
+	};
+	for (const auto &c : cases) {
+		app_sim a;
+		a.frames(SETTLED);
+		REQUIRE(a.p.delay_ns > 0);
+		const auto r = a.frame_with(c.edit);
+		INFO(comp_wake_pace_why_str(c.why));
+		CHECK(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
+		CHECK(r.why == c.why);
+		CHECK(r.delay_ns == 0);
+		CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
+		CHECK(a.p.backoffs == 1);
+	}
+}
+
+TEST_CASE("wake_pace_hold_doubles_and_is_forgiven", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(SETTLED);
+	for (uint32_t want : {120u, 240u, 480u, 960u, 960u}) {
+		const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+		REQUIRE(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
+		uint32_t held = 1;
+		while (a.frame().delay_ns == 0) {
+			held++;
+			REQUIRE(held < 2000);
+		}
+		CHECK(held == want);
+	}
+	CHECK(a.p.backoffs == 5);
+	a.frames(COMP_WAKE_PACE_FORGIVE);
+	(void)a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+	CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
+}
+
+TEST_CASE("wake_pace_a_miss_without_a_delay_is_not_a_backoff", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(10);
+	const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+	CHECK(a.p.backoffs == 0);
+	CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
+	CHECK(a.p.hold_len == COMP_WAKE_PACE_HOLD_FIRST);
+}
+
+TEST_CASE("wake_pace_refusals", "[wake_pace]")
+{
+	using W = comp_wake_pace_weave;
+	const struct
+	{
+		comp_wake_pace_why why;
+		std::function<void(app_sim &)> setup;
+	} cases[] = {
+	    {COMP_WAKE_PACE_NO_PACER, [](app_sim &a) { a.timed = false; }},
+	    {COMP_WAKE_PACE_NOT_LOCATED, [](app_sim &a) { a.locates = false; }},
+	    {COMP_WAKE_PACE_APP_PACED, [](app_sim &a) { a.app_paced = true; }},
+	    {COMP_WAKE_PACE_QUEUE_DEPTH, [](app_sim &a) { a.edit = [](W &w) { w.queue_depth = 2; }; }},
+	    {COMP_WAKE_PACE_REPAINTS,
+	     [](app_sim &a) { a.edit = [](W &w) { w.last_repaint_ns = w.weave_ns - 5 * PERIOD; }; }},
+	    {COMP_WAKE_PACE_UNSETTLED, [](app_sim &a) { a.edit = [](W &w) { w.unsettled = true; }; }},
+	    {COMP_WAKE_PACE_UNSETTLED,
+	     [](app_sim &a) { a.edit = [](W &w) { w.pick = COMP_WAKE_PACE_PICK_UNSETTLED; }; }},
+	    {COMP_WAKE_PACE_NO_TICK, [](app_sim &a) { a.edit = [](W &w) { w.period_ns = 0; }; }},
+	};
+	for (const auto &c : cases) {
+		INFO(comp_wake_pace_why_str(c.why));
+
+		// From the start: never a delay, said once.
+		app_sim never;
+		c.setup(never);
+		uint32_t told = 0;
+		for (uint32_t i = 0; i < 2000; i++) {
+			const auto r = never.frame();
+			REQUIRE(r.delay_ns == 0);
+			told += r.event == COMP_WAKE_PACE_EVENT_REFUSED ? 1 : 0;
+		}
+		CHECK(never.r.why == c.why);
+		CHECK(told == 1);
+		CHECK(never.p.backoffs == 0);
+
+		// While engaged: 0 at the next wake, and no penalty.
+		app_sim later;
+		later.frames(SETTLED);
+		REQUIRE(later.p.delay_ns > 0);
+		c.setup(later);
+		later.frames(2);
+		CHECK(later.r.delay_ns == 0);
+		CHECK(later.r.why == c.why);
+		CHECK(later.p.backoffs == 0);
+		CHECK(later.p.hold == 0);
+	}
+}
+
+TEST_CASE("wake_pace_below_refresh", "[wake_pace]")
+{
+	app_sim a;
+	a.cost_ns = 20 * MS; // every second tick
+	a.frames(1000);
+	CHECK(a.p.delay_ns == 0);
+	CHECK(a.r.why == COMP_WAKE_PACE_BELOW_REFRESH);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_two_frames_in_flight", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns > 0);
+	// Woken for two frames before the first one ends.
+	comp_wake_pace_woke(&a.p, 1000, a.now);
+	comp_wake_pace_locate(&a.p);
+	const auto r = comp_wake_pace_decide(&a.p, a.now, false);
+	CHECK(r.delay_ns == 0);
+	CHECK(r.why == COMP_WAKE_PACE_IN_FLIGHT);
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+}
+
+TEST_CASE("wake_pace_a_locate_before_the_wake_does_not_count", "[wake_pace]")
+{
+	comp_wake_pace p;
+	comp_wake_pace_init(&p, 0);
+	comp_wake_pace_locate(&p);
+	comp_wake_pace_woke(&p, 1, 1000);
+	comp_wake_pace_commit(&p, 1, nullptr);
+	CHECK_FALSE(p.ended_located);
+
+	comp_wake_pace_woke(&p, 2, 2000);
+	comp_wake_pace_locate(&p);
+	comp_wake_pace_commit(&p, 2, nullptr);
+	CHECK(p.ended_located);
+}
+
+TEST_CASE("wake_pace_a_stale_tick_is_no_tick", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(SETTLED);
+	a.now += 3 * PERIOD; // the app paused outside the frame loop
+	const auto r = a.frame();
+	CHECK(r.delay_ns == 0);
+	CHECK(r.why == COMP_WAKE_PACE_NO_TICK);
+}
+
+TEST_CASE("wake_pace_an_app_that_gets_slower_stops_missing", "[wake_pace]")
+{
+	app_sim a;
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns == PERIOD / 2);
+	a.cost_ns = 11 * MS; // fits the period, not with the delay
+	a.frames(1000);
+	CHECK(a.p.backoffs == 1);
+	CHECK(a.skipped_ticks() == 1);
+	CHECK(a.p.delay_ns == PERIOD - 1 * MS - 11 * MS - COMP_WAKE_PACE_MARGIN_NS);
+}
+
+TEST_CASE("wake_pace_stamp", "[wake_pace]")
+{
+	comp_wake_pace_stamp s{};
+	comp_wake_pace_weave w{};
+
+	// A repaint's present between two app frames counts for neither.
+	comp_wake_pace_stamp_repaint(&s, 50);
+	comp_wake_pace_stamp_present(&s);
+	comp_wake_pace_stamp_take(&s, &w);
+	CHECK_FALSE(w.woven);
+	CHECK_FALSE(w.presented);
+	CHECK(w.last_repaint_ns == 50);
+
+	comp_wake_pace_stamp_begin(&s, 100);
+	comp_wake_pace_stamp_end(&s, 400);
+	comp_wake_pace_stamp_present(&s);
+	comp_wake_pace_stamp_take(&s, &w);
+	CHECK(w.woven);
+	CHECK(w.presented);
+	CHECK(w.ready_ns == 100);
+	CHECK(w.weave_ns == 400);
+	CHECK(w.blocked_ns == 300);
+
+	// The next frame never reached its weave wait.
+	comp_wake_pace_stamp_take(&s, &w);
+	CHECK_FALSE(w.woven);
+	CHECK_FALSE(w.presented);
+}
+
+TEST_CASE("wake_pace_pick_from_the_late_pick", "[wake_pace]")
+{
+	comp_late_pick_frame f{};
+	comp_late_pick_result r{};
+	f.frame_seq = f.submitted_seq = 1000;
+	f.pre_seq = 999;
+
+	f.late_seq = 1000;
+	r.use_late = true;
+	r.evidence = COMP_LATE_PICK_HIT;
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_NONE);
+
+	r.use_late = false;
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_HELD);
+
+	f.late_seq = 0;
+	r.evidence = COMP_LATE_PICK_MISS;
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_NOT_LANDED);
+
+	r.evidence = COMP_LATE_PICK_NO_EVIDENCE;
+	f.submitted_seq = 999; // the bridge did not take the frame
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_NOT_LANDED);
+
+	f.submitted_seq = 1000;
+	f.resizing = true;
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_UNSETTLED);
+}

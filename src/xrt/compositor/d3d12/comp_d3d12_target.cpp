@@ -42,6 +42,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(repaint_under_present_hook, "DXR_REPAINT_UNDER_PRESEN
 #include "util/comp_frame_witness.h"
 #include "util/comp_child_window_win.h"
 #include "util/comp_present_hook_win.h"
+#include "util/comp_wake_pace.h"
+#include "util/comp_window_move_win.h"
 
 // One in-process D3D12 target per compositor per app process — file-scope
 // harness instance (the target struct is memset after construction, which
@@ -174,6 +176,9 @@ struct comp_d3d12_target
 	 */
 	bool present_reentrant;
 	uint64_t reentry_next_sample_ns;
+
+	//! The app frame's weave wait and present, for the wake delay.
+	struct comp_wake_pace_stamp wake;
 };
 
 static void
@@ -686,7 +691,7 @@ comp_d3d12_target_repaint_pace(struct comp_d3d12_target *target)
 extern "C" void
 comp_d3d12_target_weave_mark_repaint(struct comp_d3d12_target *target, bool mode_3d)
 {
-	(void)target;
+	comp_wake_pace_stamp_repaint(&target->wake, os_monotonic_get_ns());
 	g_d3d12_repaint_thread_id = GetCurrentThreadId(); // #2635
 	g_frame_witness_d3d12.count_weave(true, mode_3d);
 	g_weave_latency_d3d12.mark_weave("d3d12", 0, true);
@@ -699,6 +704,7 @@ extern "C" void
 comp_d3d12_target_weave_mark(struct comp_d3d12_target *target, uint64_t predicted_display_time_ns, bool mode_3d)
 {
 	g_frame_witness_d3d12.count_weave(false, mode_3d);
+	comp_wake_pace_stamp_begin(&target->wake, os_monotonic_get_ns());
 	bool wait_timed_out = false;
 	if (target->frame_latency_waitable != nullptr) {
 		// #868 interplay: repaint presents released tokens no one consumed —
@@ -789,6 +795,7 @@ comp_d3d12_target_weave_mark(struct comp_d3d12_target *target, uint64_t predicte
 		}
 		s_last_pace_done_ns = os_monotonic_get_ns();
 	}
+	comp_wake_pace_stamp_end(&target->wake, os_monotonic_get_ns());
 	g_weave_latency_d3d12.mark_weave("d3d12", predicted_display_time_ns);
 	if (wait_timed_out) {
 		// Occlusion, not saturation — see late_weave_governor::on_wait_timeout.
@@ -813,6 +820,16 @@ comp_d3d12_target_weave_mark(struct comp_d3d12_target *target, uint64_t predicte
 		// this depth's.
 		g_weave_latency_d3d12.po_set_depth(g_lw_gov_d3d12.effective);
 	}
+}
+
+extern "C" void
+comp_d3d12_target_take_wake_weave(struct comp_d3d12_target *target, struct comp_wake_pace_weave *out)
+{
+	*out = {};
+	comp_wake_pace_stamp_take(&target->wake, out);
+	out->period_ns = g_lw_gov_d3d12.period_ns > 0.0 ? (uint64_t)g_lw_gov_d3d12.period_ns : 0;
+	out->queue_depth = (uint32_t)g_lw_gov_d3d12.effective;
+	out->unsettled = g_lw_gov_d3d12.in_resize_hold() || comp_window_in_move_size(target->hwnd);
 }
 
 extern "C" void
@@ -950,6 +967,7 @@ comp_d3d12_target_present(struct comp_d3d12_target *target, uint32_t sync_interv
 	HRESULT hr = target_present_call(target, sync_interval);
 	if (SUCCEEDED(hr)) {
 		g_frame_witness_d3d12.count_present();
+		comp_wake_pace_stamp_present(&target->wake);
 	}
 	g_weave_latency_d3d12.after_present("d3d12", target->swapchain, &g_lw_gov_d3d12);
 	// The forward horizon carries the chain's presentation mode as a known term

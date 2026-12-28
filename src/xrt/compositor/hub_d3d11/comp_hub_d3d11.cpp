@@ -33,6 +33,7 @@
 #include "util/comp_lazy_transparency.h"
 #include "util/comp_copy_wait.h" // #2337: the short wait for a copy that is just late
 #include "util/comp_late_pick.h" // #2337: the slot pick after the weave wait
+#include "util/comp_wake_pace_session.h"
 #include "util/u_image_capture.h"
 
 #include "os/os_time.h"
@@ -73,6 +74,8 @@
 
 #include "os/os_threading.h"
 #include "util/comp_segments.h"
+#include "util/comp_fence_stamp_win.h"
+#include "util/comp_window_move_win.h"
 #include "util/comp_segments_view_size.h"
 #include "util/comp_display_refresh_win.h"  // #3118: the frame period follows the screen
 #include "util/comp_texture_target_win32.h" // #1575: the window read under a per-monitor-v2 pin
@@ -743,6 +746,17 @@ struct comp_hub_d3d11
 	uint64_t stale_refusals;
 	uint64_t inflight_weaves;
 	uint64_t diag_window_ns;
+	//! @}
+
+	//! @name The wake delay of the tier's session (util/comp_wake_pace.h).
+	//! @{
+	bool wake_on; //!< time every frame's readiness
+	//! DIRECT: when the producer finished each frame (@ref direct's fence).
+	struct comp_fence_stamp prod_done;
+	//! What the late pick said about the app frame being woven.
+	enum comp_wake_pace_pick wake_pick;
+	bool wake_slot_late;
+	struct comp_wake_pace_diag wake_diag;
 	//! @}
 
 	//! @name #1178 — the swapchain-follows-the-window tripwire.
@@ -1419,6 +1433,7 @@ split_release_direct(struct comp_hub_d3d11 *s)
 	if (d.cons_fence != NULL) {
 		d.cons_fence->Release();
 	}
+	comp_fence_stamp_stop(&s->prod_done);
 	if (d.prod_fence != NULL) {
 		d.prod_fence->Release();
 	}
@@ -2392,6 +2407,7 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 		*out_short_reason = COMP_SPLIT_REASON_STAGE_A_FAILED;
 		return XRT_ERROR_ALLOCATION;
 	}
+	s->wake_on = comp_wake_delay_enabled();
 	// Multi-screen M6 (segments + the window-handle hand-off).
 	os_mutex_init(&s->seg_mutex);
 	os_mutex_init(&s->dp_mutex);
@@ -2560,6 +2576,8 @@ split_wire_xbridge(struct comp_hub_d3d11 *s, uint32_t dxgi_format, uint32_t widt
 		s->xbridge = nullptr;
 		U_LOG_W("VK output-device split: bridge creation failed (%s)",
 		        xb_reason != nullptr ? xb_reason : "cross-adapter heap unsupported");
+	} else if (s->wake_on) {
+		comp_xbridge_time_landings(s->xbridge);
 	}
 
 	if (ok) {
@@ -2829,23 +2847,6 @@ comp_hub_d3d11_retire(struct comp_hub_d3d11 **split_ptr, const char *why, const 
 //! How often the weave looks at which screen the window is on.
 #define SPLIT_FOLLOW_OBSERVE_NS (100ull * 1000ull * 1000ull)
 
-//! The window (or its top-level) is in a move/size modal loop: a drag or an
-//! edge resize in progress. The dwell restarts while it is.
-static bool
-split_window_in_move_size(HWND hwnd)
-{
-	const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
-	if (tid == 0) {
-		return false;
-	}
-	GUITHREADINFO gti = {};
-	gti.cbSize = sizeof(gti);
-	if (!GetGUIThreadInfo(tid, &gti) || (gti.flags & GUI_INMOVESIZE) == 0) {
-		return false;
-	}
-	return gti.hwndMoveSize == hwnd || gti.hwndMoveSize == GetAncestor(hwnd, GA_ROOT);
-}
-
 //! The adapter that scans out @p mon, through the per-hub cache (0 = unresolvable).
 static uint64_t
 split_follow_luid(struct comp_hub_d3d11 *s, HMONITOR mon)
@@ -2936,7 +2937,7 @@ split_follow_observe(struct comp_hub_d3d11 *s)
 	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(s->head_left, s->head_top, s->panel_w, s->panel_h);
 	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
 	const uint64_t luid = home != nullptr ? split_follow_luid(s, home) : 0;
-	(void)comp_hub_follow_update(&s->follow, luid, split_window_in_move_size(s->hwnd), now);
+	(void)comp_hub_follow_update(&s->follow, luid, comp_window_in_move_size(s->hwnd), now);
 	split_period_observe(s, home, head, luid, now);
 }
 
@@ -5513,6 +5514,20 @@ split_direct_stamp_recipe(struct comp_hub_d3d11 *s, const struct comp_xbridge_re
 }
 
 /*!
+ * DIRECT: the frame just nominated is ready for its weave when the producer's
+ * fence says so. The submit's return says nothing here: the weave waits for that
+ * fence on the GPU, so an unfinished frame makes the weave late, not this thread.
+ */
+static void
+split_direct_time_producer(struct comp_hub_d3d11 *s)
+{
+	auto &d = s->direct;
+	if (s->wake_on && d.prod_fence != nullptr && d.prod_value != 0) {
+		comp_fence_stamp_arm(&s->prod_done, d.prod_fence, d.prod_value, d.frame_seq);
+	}
+}
+
+/*!
  * Nominate this frame's atlas: re-open it when its generation moved, and record
  * the fence value the weave waits for. Nothing here waits or copies.
  */
@@ -5561,6 +5576,7 @@ split_submit_direct(struct comp_hub_d3d11 *s,
 		d.have_frame = true;
 		d.frames++;
 		d.frame_seq = ++s->seq;
+		split_direct_time_producer(s);
 		return;
 	}
 
@@ -5643,6 +5659,7 @@ split_submit_direct(struct comp_hub_d3d11 *s,
 	d.have_frame = true;
 	d.frames++;
 	d.frame_seq = ++s->seq;
+	split_direct_time_producer(s);
 }
 
 /*!
@@ -6722,6 +6739,8 @@ split_late_pick(
 	}
 
 	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
+	s->wake_pick = comp_wake_pace_pick_from(&f, &r);
+	s->wake_slot_late = vb.waited_late + vb.other_late > 0;
 	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns, &cw);
 
 	// The first of each per bridge; the totals are in the bridge's end lines.
@@ -7274,6 +7293,40 @@ comp_hub_d3d11_mark_wait_frame(struct comp_hub_d3d11 *s)
 	}
 }
 
+extern "C" bool
+comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *s, struct comp_wake_pace_weave *out)
+{
+	if (s == nullptr || s->client_presents || s->target == nullptr) {
+		return false; // the client paces and presents, or there is no output side
+	}
+	comp_d3d11_target_take_wake_weave(s->target, out);
+	out->pick = s->wake_pick;
+	out->slot_late = s->wake_slot_late;
+	s->wake_pick = COMP_WAKE_PACE_PICK_NONE;
+	s->wake_slot_late = false;
+	if (!out->woven) {
+		return true;
+	}
+	if (s->direct.active) {
+		// Without the fence (a keyed-mutex deposit) the producer waited for
+		// its GPU before the submit, so the arrival at the weave wait stands.
+		if (s->direct.prod_fence != nullptr && s->direct.prod_value != 0) {
+			out->ready_ns = comp_fence_stamp_get(&s->prod_done, s->direct.frame_seq);
+		}
+	} else if (s->xbridge != nullptr) {
+		out->ready_ns = comp_xbridge_get_landed_ns(s->xbridge, s->seq);
+	}
+	return true;
+}
+
+extern "C" void
+comp_hub_d3d11_set_wake_diag(struct comp_hub_d3d11 *s, const struct comp_wake_pace_diag *diag)
+{
+	if (s != nullptr) {
+		s->wake_diag = *diag;
+	}
+}
+
 extern "C" void
 comp_hub_d3d11_set_post_weave_hook(struct comp_hub_d3d11 *s, comp_hub_d3d11_post_weave_fn fn, void *userdata)
 {
@@ -7528,10 +7581,11 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 		// #2317 P1b: no transport, so no xb_kb / ingress counters to report.
 		U_LOG_W(
 		    "[RENDER] split=1 hub_ingress=direct ring=%d km=%d km_skips=%llu frames=%llu reopens=%llu "
-		    "no_slot=%llu out_crop=%llu (session totals)",
+		    "no_slot=%llu out_crop=%llu wake_delay_us=%u wake_cost_p95_us=%u wake_backoffs=%u (session totals)",
 		    s->direct.ring ? 1 : 0, s->direct.km ? 1 : 0, (unsigned long long)s->direct.km_skips,
 		    (unsigned long long)s->direct.frames, (unsigned long long)s->direct.reopens,
-		    (unsigned long long)s->no_slot, (unsigned long long)s->out_crop);
+		    (unsigned long long)s->no_slot, (unsigned long long)s->out_crop, s->wake_diag.delay_us,
+		    s->wake_diag.cost_p95_us, s->wake_diag.backoffs);
 		return;
 	}
 	if (s == nullptr || s->xbridge == nullptr) {
@@ -7554,12 +7608,13 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 
 	U_LOG_W(
 	    "[RENDER] split=1 xb_kb=%llu xb_degraded=%d xb_same_adapter=%d no_slot=%llu out_crop=%llu ingress=%s "
-	    "ing_direct=%llu ing_staged=%llu ing_rebind=%llu ing_churn=%llu ing_leak=%llu window_s=10",
+	    "ing_direct=%llu ing_staged=%llu ing_rebind=%llu ing_churn=%llu ing_leak=%llu wake_delay_us=%u "
+	    "wake_cost_p95_us=%u wake_backoffs=%u window_s=10",
 	    (unsigned long long)(xb_bytes / 1024u), (int)comp_xbridge_is_degraded(s->xbridge),
-	    (int)comp_xbridge_is_same_adapter(s->xbridge),
-	    (unsigned long long)s->no_slot, (unsigned long long)s->out_crop, ing_name, (unsigned long long)ing.direct,
-	    (unsigned long long)ing.staged, (unsigned long long)ing.rebind, (unsigned long long)ing.churn,
-	    (unsigned long long)ing.leak);
+	    (int)comp_xbridge_is_same_adapter(s->xbridge), (unsigned long long)s->no_slot,
+	    (unsigned long long)s->out_crop, ing_name, (unsigned long long)ing.direct, (unsigned long long)ing.staged,
+	    (unsigned long long)ing.rebind, (unsigned long long)ing.churn, (unsigned long long)ing.leak,
+	    s->wake_diag.delay_us, s->wake_diag.cost_p95_us, s->wake_diag.backoffs);
 
 	/*
 	 * VK-1b — one line per live PLANE, in the same shape and with the same field
@@ -8525,6 +8580,21 @@ extern "C" void
 comp_hub_d3d11_mark_wait_frame(struct comp_hub_d3d11 *split)
 {
 	(void)split;
+}
+
+extern "C" bool
+comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *split, struct comp_wake_pace_weave *out)
+{
+	(void)split;
+	(void)out;
+	return false;
+}
+
+extern "C" void
+comp_hub_d3d11_set_wake_diag(struct comp_hub_d3d11 *split, const struct comp_wake_pace_diag *diag)
+{
+	(void)split;
+	(void)diag;
 }
 
 extern "C" uint64_t
