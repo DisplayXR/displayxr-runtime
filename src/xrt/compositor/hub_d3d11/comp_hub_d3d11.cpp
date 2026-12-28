@@ -2035,7 +2035,7 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
                          uint32_t content_w,
                          uint32_t content_h);
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, bool is_repaint);
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick, bool content_known, bool is_repaint);
 static void
 split_direct_to_xbridge(struct comp_hub_d3d11 *s, const char *reason);
 static void
@@ -5824,7 +5824,7 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, -1, /*content_known=*/true, is_repaint);
+	lazy_chain_frame(s, -1, /*late_pick=*/false, /*content_known=*/true, is_repaint);
 
 	// A repaint of the frame the crop scratch already holds re-reads the crop,
 	// not the atlas: one crop per PRODUCER frame, never one per weave.
@@ -6431,6 +6431,34 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
 }
 
 /*
+ * Does a frame this weave may present composite a 2D plane that can leave the
+ * window see-through? The recipe belongs to the slot, and with @p late_pick the
+ * slot may still be swapped after the weave wait (split_late_pick), when it is
+ * too late to rebuild the chain. So every slot it could be swapped for counts
+ * too: they were all submitted before this weave, so their recipes are known.
+ */
+static bool
+split_weave_plane_blends(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick)
+{
+	struct comp_xbridge_recipe rec = {};
+	if (split_frame_recipe(s, slot, &rec) && split_composite_blends(&rec)) {
+		return true;
+	}
+	uint64_t seq = 0;
+	if (!late_pick || !comp_xbridge_slot_seq(s->xbridge, slot, &seq)) {
+		return false;
+	}
+	int32_t n = -1;
+	while ((n = comp_xbridge_next_late_candidate(s->xbridge, s->layout_gen, seq)) >= 0 &&
+	       comp_xbridge_slot_seq(s->xbridge, n, &seq)) {
+		if (split_frame_recipe(s, n, &rec) && split_composite_blends(&rec)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Lazy present chain (see struct comp_hub_d3d11::chain). Once per weave that
  * has a slot, BEFORE it acquires the target and takes its frame-latency token:
  * the chain is rebuilt between frames, never under one. On an app frame it
@@ -6453,14 +6481,22 @@ lazy_transparency_record(struct comp_hub_d3d11 *s,
  * puts the desktop behind see-through ATLAS pixels. The 2D plane is composited
  * after the DP, and on the composed chain DWM blends its alpha with the desktop.
  *
- * @param slot          The egress slot being woven (-1 on the DIRECT ingress).
+ * The slot woven may still change after the weave wait (@p late_pick). The chain
+ * cannot: a rebuild there would drop the acquired back buffer, the frame-latency
+ * token just taken and the pacing state the weave is about to be stamped with,
+ * and spend the slack before the vblank. So the decision holds for every slot
+ * that can be woven: opaque only if none of them needs the composed chain, which
+ * is right for any content. At worst it goes composed a frame early.
+ *
+ * @param slot          The egress slot picked so far (-1 on the DIRECT ingress).
+ * @param late_pick     It may be swapped for a newer one after the weave wait.
  * @param content_known The frame went through the alpha probe path (both
  *                      ingresses run it since #3114, split per segment or
  *                      not since #3118; false makes the frame count as
  *                      carrying alpha).
  */
 static void
-lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, bool is_repaint)
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick, bool content_known, bool is_repaint)
 {
 	if (!s->chain_tried) {
 		if (!s->lazy_tried) {
@@ -6509,8 +6545,7 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, boo
 	while (s->outcomp != nullptr && comp_d3d11_outcomp_plane_probe_read(s->outcomp, &plane_blocks)) {
 		comp_lazy_plane_result(&s->lazy_plane, plane_blocks != 0);
 	}
-	struct comp_xbridge_recipe rec = {};
-	const bool plane_blends = split_frame_recipe(s, slot, &rec) && split_composite_blends(&rec);
+	const bool plane_blends = split_weave_plane_blends(s, slot, late_pick);
 	const bool atlas_opaque = content_known && !s->lazy.active;
 	const bool content_opaque = comp_lazy_present_chain_content_opaque(atlas_opaque, plane_blends, &s->lazy_plane);
 	const enum comp_lazy_present_chain_action a = is_repaint
@@ -6862,7 +6897,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	if (!is_repaint) {
 		lazy_transparency_consume(s);
 	}
-	lazy_chain_frame(s, slot, /*content_known=*/true, is_repaint);
+	lazy_chain_frame(s, slot, late_pick, /*content_known=*/true, is_repaint);
 
 	uint32_t target_index = 0;
 	if (comp_d3d11_target_acquire(s->target, &target_index) != XRT_SUCCESS) {
@@ -6890,11 +6925,13 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		const uint64_t wait_end_ns = os_monotonic_get_ns();
 		/*
 		 * #2337: the slot is FINAL from here on. Everything before this read
-		 * only the back buffer, the window and last frame's probe, except the
-		 * four values re-derived below; everything after it is looked up by
-		 * `slot` or its seq (the promise, the lazy-transparency probe, the
-		 * backdrop / Local2D / mask planes and their recipe, the tile clip,
-		 * the segment partition, the capture), so no frame mixes two slots.
+		 * only the back buffer, the window and the finished probes' verdicts,
+		 * except the values re-derived below and the present chain, which was
+		 * decided for every slot this pick can end on (lazy_chain_frame).
+		 * Everything after it is looked up by `slot` or its seq (the promise,
+		 * the lazy-transparency and 2D-plane probes, the backdrop / Local2D /
+		 * mask planes and their recipe, the tile clip, the segment partition,
+		 * the capture), so no frame mixes two slots.
 		 * The rect mask raster and the HUD belong to no slot: they are the
 		 * submitted frame's, so a swap pairs them with their own pixels.
 		 */

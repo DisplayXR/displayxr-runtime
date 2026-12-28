@@ -4950,15 +4950,16 @@ comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
 	*out_submitted_seq = xb->last_submit_seq.load(std::memory_order_acquire);
 	*out_transition_seq = xb->trans_seq;
 	const uint64_t done = xb->f_out_cons->GetCompletedValue();
-	int32_t pick = -1;
-	uint64_t best = than_seq;
-	for (int32_t i = 0; i < XB_EGRESS_RING; i++) {
-		if (xb->eg_seq[i] > best && xb->eg_seq[i] <= done && xb->eg_gen[i] == want_gen) {
-			best = xb->eg_seq[i];
-			pick = i;
-		}
+	return comp_late_pick_newest_landed(xb->eg_seq, xb->eg_gen, XB_EGRESS_RING, want_gen, than_seq, done);
+}
+
+extern "C" int32_t
+comp_xbridge_next_late_candidate(struct comp_xbridge *xb, uint64_t want_gen, uint64_t than_seq)
+{
+	if (!comp_xbridge_late_pick_possible(xb) || xb->eg_w == 0) {
+		return -1;
 	}
-	return pick;
+	return comp_late_pick_next_candidate(xb->eg_seq, xb->eg_gen, XB_EGRESS_RING, want_gen, than_seq);
 }
 
 //! #2337: thread pool, when a missed copy lands. Stores the time and nothing else.
