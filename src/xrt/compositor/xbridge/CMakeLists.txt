@@ -45,7 +45,12 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		)
 
 	# Consumers include the bridge headers by their bare names.
-	target_include_directories(comp_xbridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+	# PRIVATE: the header-only compositor/util policies (comp_late_pick.h).
+	target_include_directories(
+		comp_xbridge
+		PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+		PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
+		)
 endif()
 
 #

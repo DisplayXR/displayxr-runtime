@@ -1844,6 +1844,20 @@ comp_d3d11_target_get_measured_weave_ns(struct comp_d3d11_target *target)
 	return g_weave_latency_d3d11.measured_weave_ns_fresh();
 }
 
+extern "C" int64_t
+comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target)
+{
+	(void)target;
+	return g_weave_latency_d3d11.app_weave_slack_ns();
+}
+
+extern "C" bool
+comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target)
+{
+	(void)target;
+	return g_lw_gov_d3d11.in_resize_hold();
+}
+
 extern "C" uint64_t
 comp_d3d11_target_predict_weave_to_scanout_ns(struct comp_d3d11_target *target)
 {

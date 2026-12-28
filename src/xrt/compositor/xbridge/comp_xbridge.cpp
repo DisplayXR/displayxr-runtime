@@ -15,6 +15,7 @@
 #include "comp_xbridge_plane_policy.h"
 #include "comp_xbridge_format_policy.h"
 
+#include "util/comp_late_pick.h" // #2337: the after-the-wait statistics
 #include "util/u_logging.h"
 #include "util/u_crash_guard.h"
 #include "os/os_time.h"
@@ -27,6 +28,7 @@
 #include <dxgi1_6.h>
 
 #include <atomic>
+#include <stdio.h>
 #include <string.h>
 #include <thread>
 
@@ -665,9 +667,22 @@ struct comp_xbridge
 	//! in flight, ordered by the GPU-side wait. One per mode switch — the
 	//! alternative is a presented frame woven for the PREVIOUS optical mode.
 	uint64_t pick_inflight;
-	//! #2337: second looks after the weave wait: woven from the newer slot,
-	//! newer slot landed but held back by the caller's judder guard, none newer.
-	uint64_t late_woven, late_held, late_none;
+	//! @name #2337: the second look after the weave wait. Weave thread only,
+	//! except @ref late_done_ns, which the thread pool writes.
+	//! @{
+	struct comp_late_pick_stats late;
+	PTP_WAIT late_wait; //!< stamps the landing of a missed copy, made at the first miss
+	HANDLE late_event;
+	bool late_armed; //!< a miss is being timed
+	uint64_t late_end_ns;
+	int64_t late_slack_ns;
+	std::atomic<uint64_t> late_done_ns;
+	//! The newest submit that differed from the one before it, and what it is
+	//! compared with (layout generation, content box, ring rebuilds).
+	uint64_t trans_seq;
+	uint64_t trans_gen, trans_reallocs;
+	uint32_t trans_cw, trans_ch;
+	//! @}
 	uint64_t skip_alloc_busy;
 	uint64_t frames;
 };
@@ -4722,6 +4737,16 @@ comp_xbridge_submit(struct comp_xbridge *xb,
 	xb->eg_gen[eg] = layout_gen;
 	xb->eg_cw[eg] = content_w;
 	xb->eg_ch[eg] = content_h;
+	// #2337: a frame unlike the one before it says nothing about the steady
+	// cost of a copy.
+	if (xb->trans_gen != layout_gen || xb->trans_cw != content_w || xb->trans_ch != content_h ||
+	    xb->trans_reallocs != xb->eg_reallocs) {
+		xb->trans_gen = layout_gen;
+		xb->trans_cw = content_w;
+		xb->trans_ch = content_h;
+		xb->trans_reallocs = xb->eg_reallocs;
+		xb->trans_seq = seq;
+	}
 	// #1575: and with the clip it was carried with, so the weave hands its DP
 	// the canvas these pixels belong to (never the live one: #1140's rule).
 	xb->eg_clipped[eg] = clipped;
@@ -4770,6 +4795,38 @@ comp_xbridge_submit(struct comp_xbridge *xb,
  * Slot selection + weave-side accessors.
  *
  */
+
+//! #2337: the second line of the pick distribution. Empty when nobody looks after its wait.
+static void
+xb_late_log(struct comp_xbridge *xb, bool final)
+{
+	const struct comp_late_pick_stats *st = &xb->late;
+	if (st->repicked + st->held + st->early + st->not_landed == 0) {
+		return;
+	}
+	char buf[768];
+	snprintf(
+	    buf, sizeof(buf),
+	    "after the weave wait (#2337): re-picked=%llu held=%llu early=%llu not-landed=%llu; judged misses=%llu "
+	    "(tolerated=%llu fallbacks=%llu) engages=%llu paused=%llu; missed copies landed after "
+	    "<1ms=%llu 1-2ms=%llu 2-4ms=%llu 4-8ms=%llu >8ms=%llu untimed=%llu; slack left at a miss "
+	    "<1ms=%llu 1-2ms=%llu 2-4ms=%llu 4-8ms=%llu >8ms=%llu unknown=%llu; rescuable(2ms)=%llu",
+	    (unsigned long long)st->repicked, (unsigned long long)st->held, (unsigned long long)st->early,
+	    (unsigned long long)st->not_landed, (unsigned long long)st->misses, (unsigned long long)st->tolerated,
+	    (unsigned long long)st->fallbacks, (unsigned long long)st->engages, (unsigned long long)st->paused,
+	    (unsigned long long)st->late_hist[0], (unsigned long long)st->late_hist[1],
+	    (unsigned long long)st->late_hist[2], (unsigned long long)st->late_hist[3],
+	    (unsigned long long)st->late_hist[4], (unsigned long long)st->late_untimed,
+	    (unsigned long long)st->slack_hist[0], (unsigned long long)st->slack_hist[1],
+	    (unsigned long long)st->slack_hist[2], (unsigned long long)st->slack_hist[3],
+	    (unsigned long long)st->slack_hist[4], (unsigned long long)st->slack_unknown,
+	    (unsigned long long)st->rescuable);
+	if (final) {
+		U_LOG_W("%s: %s", XB_TAG(xb), buf);
+	} else {
+		U_LOG_I("%s: %s", XB_TAG(xb), buf);
+	}
+}
 
 extern "C" int32_t
 comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen)
@@ -4841,13 +4898,12 @@ comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen)
 	if (total > 0 && (total % 1000) == 0) {
 		U_LOG_I(
 		    "%s: pick distribution over %llu weaves — seq=%llu seq-1=%llu older=%llu "
-		    "none=%llu (of which stale-layout refusals %llu; alloc-busy skips %llu); after the weave "
-		    "wait: re-picked=%llu held=%llu none-newer=%llu",
+		    "none=%llu (of which stale-layout refusals %llu; alloc-busy skips %llu)",
 		    XB_TAG(xb), (unsigned long long)total, (unsigned long long)xb->pick_now,
 		    (unsigned long long)xb->pick_prev, (unsigned long long)xb->pick_older,
 		    (unsigned long long)xb->pick_none, (unsigned long long)xb->pick_stale_gen,
-		    (unsigned long long)xb->skip_alloc_busy, (unsigned long long)xb->late_woven,
-		    (unsigned long long)xb->late_held, (unsigned long long)xb->late_none);
+		    (unsigned long long)xb->skip_alloc_busy);
+		xb_late_log(xb, false);
 	}
 	return pick;
 }
@@ -4859,13 +4915,19 @@ comp_xbridge_late_pick_possible(struct comp_xbridge *xb)
 }
 
 extern "C" int32_t
-comp_xbridge_peek_newer_slot(struct comp_xbridge *xb, uint64_t want_gen, uint64_t than_seq, uint64_t *out_submitted_seq)
+comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
+                             uint64_t want_gen,
+                             uint64_t than_seq,
+                             uint64_t *out_submitted_seq,
+                             uint64_t *out_transition_seq)
 {
 	*out_submitted_seq = 0;
+	*out_transition_seq = 0;
 	if (!comp_xbridge_late_pick_possible(xb) || xb->eg_w == 0) {
 		return -1;
 	}
 	*out_submitted_seq = xb->last_submit_seq.load(std::memory_order_acquire);
+	*out_transition_seq = xb->trans_seq;
 	const uint64_t done = xb->f_out_cons->GetCompletedValue();
 	int32_t pick = -1;
 	uint64_t best = than_seq;
@@ -4878,18 +4940,103 @@ comp_xbridge_peek_newer_slot(struct comp_xbridge *xb, uint64_t want_gen, uint64_
 	return pick;
 }
 
+//! #2337: thread pool, when a missed copy lands. Stores the time and nothing else.
+static void CALLBACK
+xb_late_landed_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT wait, TP_WAIT_RESULT res)
+{
+	(void)inst;
+	(void)wait;
+	(void)res;
+	static_cast<struct comp_xbridge *>(ctx)->late_done_ns.store(os_monotonic_get_ns(), std::memory_order_release);
+}
+
+//! #2337: book the timed miss once its copy has landed.
+static void
+xb_late_harvest(struct comp_xbridge *xb)
+{
+	const uint64_t done_ns = xb->late_armed ? xb->late_done_ns.load(std::memory_order_acquire) : 0;
+	if (done_ns == 0) {
+		return;
+	}
+	xb->late_armed = false;
+	comp_late_pick_stats_landed(&xb->late, done_ns > xb->late_end_ns ? done_ns - xb->late_end_ns : 0,
+	                            xb->late_slack_ns);
+}
+
+//! #2337: time when the copy of @p seq lands, without waiting for it here.
+static bool
+xb_late_arm(struct comp_xbridge *xb, uint64_t seq, uint64_t wait_end_ns, int64_t slack_ns)
+{
+	if (xb->late_armed) {
+		return false;
+	}
+	if (xb->late_event == nullptr) {
+		xb->late_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	}
+	if (xb->late_event != nullptr && xb->late_wait == nullptr) {
+		xb->late_wait = CreateThreadpoolWait(xb_late_landed_cb, xb, nullptr);
+	}
+	if (xb->late_wait == nullptr) {
+		return false;
+	}
+	xb->late_done_ns.store(0, std::memory_order_relaxed);
+	xb->late_end_ns = wait_end_ns;
+	xb->late_slack_ns = slack_ns;
+	SetThreadpoolWait(xb->late_wait, xb->late_event, nullptr);
+	if (FAILED(xb->f_out_cons->SetEventOnCompletion(seq, xb->late_event))) {
+		SetThreadpoolWait(xb->late_wait, nullptr, nullptr);
+		return false;
+	}
+	xb->late_armed = true;
+	return true;
+}
+
+/*!
+ * #2337: stop timing, for good. After this no callback runs or can start, so the
+ * bridge may be freed. An event the fence has yet to signal (a drain that timed
+ * out) is leaked with the D3D12 side, never closed under it.
+ */
+static void
+xb_late_stop(struct comp_xbridge *xb)
+{
+	if (xb->late_wait != nullptr) {
+		if (!xb->drain_failed && xb->late_armed) {
+			// The copy has drained, so its callback is at most moments away.
+			WaitForThreadpoolWaitCallbacks(xb->late_wait, FALSE);
+		}
+		SetThreadpoolWait(xb->late_wait, nullptr, nullptr);
+		WaitForThreadpoolWaitCallbacks(xb->late_wait, TRUE);
+		CloseThreadpoolWait(xb->late_wait);
+		xb->late_wait = nullptr;
+	}
+	xb_late_harvest(xb);
+	if (xb->late_armed) {
+		xb->late_armed = false;
+		xb->late.late_untimed++;
+	}
+	if (xb->late_event != nullptr && !xb->drain_failed) {
+		CloseHandle(xb->late_event);
+	}
+	xb->late_event = nullptr;
+}
+
 extern "C" void
-comp_xbridge_note_late_pick(struct comp_xbridge *xb, bool landed, bool woven)
+comp_xbridge_note_late_pick(struct comp_xbridge *xb,
+                            const struct comp_late_pick_frame *f,
+                            const struct comp_late_pick_result *r,
+                            uint64_t wait_end_ns,
+                            int64_t slack_ns)
 {
 	if (xb == nullptr) {
 		return;
 	}
-	if (woven) {
-		xb->late_woven++;
-	} else if (landed) {
-		xb->late_held++;
-	} else {
-		xb->late_none++;
+	xb_late_harvest(xb);
+	comp_late_pick_stats_look(&xb->late, f, r);
+	if (r->evidence == COMP_LATE_PICK_MISS) {
+		comp_late_pick_stats_slack(&xb->late, slack_ns);
+		if (!xb_late_arm(xb, f->frame_seq, wait_end_ns, slack_ns)) {
+			xb->late.late_untimed++;
+		}
 	}
 }
 
@@ -5218,23 +5365,22 @@ comp_xbridge_quiesce(struct comp_xbridge *xb)
 	    !xb_drain_fence(xb, xb->dmg_fence, xb->dmg_val, "teardown damage probe")) {
 		xb->drain_failed = true;
 	}
+	xb_late_stop(xb);
 
 	const uint64_t total = xb->pick_now + xb->pick_prev + xb->pick_older + xb->pick_none;
 	if (total > 0) {
 		U_LOG_W(
 		    "%s: %llu frames bridged; picks seq=%llu seq-1=%llu older=%llu none=%llu "
-		    "in-flight=%llu (stale-layout refusals %llu; alloc-busy skips %llu); after the weave wait "
-		    "re-picked=%llu held=%llu none-newer=%llu; egress rebuilds %llu "
+		    "in-flight=%llu (stale-layout refusals %llu; alloc-busy skips %llu); egress rebuilds %llu "
 		    "(resize-churn entries %llu, settles %llu%s)",
 		    XB_TAG(xb), (unsigned long long)xb->frames, (unsigned long long)xb->pick_now,
 		    (unsigned long long)xb->pick_prev, (unsigned long long)xb->pick_older,
 		    (unsigned long long)xb->pick_none, (unsigned long long)xb->pick_inflight,
 		    (unsigned long long)xb->pick_stale_gen, (unsigned long long)xb->skip_alloc_busy,
-		    (unsigned long long)xb->late_woven, (unsigned long long)xb->late_held,
-		    (unsigned long long)xb->late_none, (unsigned long long)xb->eg_reallocs,
-		    (unsigned long long)xb->churn_entries, (unsigned long long)xb->churn_settles,
-		    xb->churn_latched ? ", LATCHED worst-case" : "");
+		    (unsigned long long)xb->eg_reallocs, (unsigned long long)xb->churn_entries,
+		    (unsigned long long)xb->churn_settles, xb->churn_latched ? ", LATCHED worst-case" : "");
 	}
+	xb_late_log(xb, true);
 	// #1178 — a session that refused anything ends by saying so. A refusal means
 	// frames were NOT transported, and that must not be recoverable only from a
 	// log line that scrolled past five seconds into the session.
