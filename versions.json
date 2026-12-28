@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/displayxr-versions.json",
   "runtime":     "v2.77.1",
   "shell":       "v2.5.1",
-  "leia_plugin": "v2.31.9",
+  "leia_plugin": "v2.31.10",
   "conversion_open": "v0.4.0",
   "tracking_open": "v0.2.0",
   "model_builder": "model-builder-v1.2.0",
@@ -17,6 +17,6 @@
   "earthview_demo": "v0.12.4",
   "marble_demo": "v0.3.0",
   "play": "v0.1.4",
-  "cnsdk_services": "v0.10.129",
+  "cnsdk_services": "v0.10.133",
   "camera_app": "v0.1.0"
 }
