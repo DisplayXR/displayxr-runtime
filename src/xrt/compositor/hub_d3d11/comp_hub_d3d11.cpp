@@ -756,6 +756,7 @@ struct comp_hub_d3d11
 	//! What the late pick said about the app frame being woven.
 	enum comp_wake_pace_pick wake_pick;
 	bool wake_slot_late;
+	uint64_t wake_landed_by_ns; //!< the pick saw the frame's own copy landed then; 0 = it did not
 	struct comp_wake_pace_diag wake_diag;
 	//! @}
 
@@ -6741,6 +6742,9 @@ split_late_pick(
 	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
 	s->wake_pick = comp_wake_pace_pick_from(&f, &r);
 	s->wake_slot_late = vb.waited_late + vb.other_late > 0;
+	s->wake_landed_by_ns = f.late_seq == f.frame_seq || (f.pre_seq == f.frame_seq && !f.pre_in_flight)
+	                           ? wait_end_ns + cw.waited_ns
+	                           : 0;
 	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns, &cw);
 
 	// The first of each per bridge; the totals are in the bridge's end lines.
@@ -7304,6 +7308,8 @@ comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *s, struct comp_wake_pace_w
 	out->slot_late = s->wake_slot_late;
 	s->wake_pick = COMP_WAKE_PACE_PICK_NONE;
 	s->wake_slot_late = false;
+	const uint64_t landed_by_ns = s->wake_landed_by_ns;
+	s->wake_landed_by_ns = 0;
 	if (!out->woven) {
 		return true;
 	}
@@ -7314,7 +7320,10 @@ comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *s, struct comp_wake_pace_w
 			out->ready_ns = comp_fence_stamp_get(&s->prod_done, s->direct.frame_seq);
 		}
 	} else if (s->xbridge != nullptr) {
-		out->ready_ns = comp_xbridge_get_landed_ns(s->xbridge, s->seq);
+		// The thread pool may run its stamp well after the landing; the pick
+		// knows a time by which it had landed.
+		const uint64_t ns = comp_xbridge_get_landed_ns(s->xbridge, s->seq);
+		out->ready_ns = landed_by_ns != 0 && ns > landed_by_ns ? landed_by_ns : ns;
 	}
 	return true;
 }
@@ -7581,11 +7590,11 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 		// #2317 P1b: no transport, so no xb_kb / ingress counters to report.
 		U_LOG_W(
 		    "[RENDER] split=1 hub_ingress=direct ring=%d km=%d km_skips=%llu frames=%llu reopens=%llu "
-		    "no_slot=%llu out_crop=%llu wake_delay_us=%u wake_cost_p95_us=%u wake_backoffs=%u (session totals)",
+		    "no_slot=%llu out_crop=%llu " COMP_WAKE_PACE_DIAG_FMT " (session totals)",
 		    s->direct.ring ? 1 : 0, s->direct.km ? 1 : 0, (unsigned long long)s->direct.km_skips,
 		    (unsigned long long)s->direct.frames, (unsigned long long)s->direct.reopens,
-		    (unsigned long long)s->no_slot, (unsigned long long)s->out_crop, s->wake_diag.delay_us,
-		    s->wake_diag.cost_p95_us, s->wake_diag.backoffs);
+		    (unsigned long long)s->no_slot, (unsigned long long)s->out_crop,
+		    COMP_WAKE_PACE_DIAG_ARGS(s->wake_diag));
 		return;
 	}
 	if (s == nullptr || s->xbridge == nullptr) {
@@ -7608,13 +7617,13 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 
 	U_LOG_W(
 	    "[RENDER] split=1 xb_kb=%llu xb_degraded=%d xb_same_adapter=%d no_slot=%llu out_crop=%llu ingress=%s "
-	    "ing_direct=%llu ing_staged=%llu ing_rebind=%llu ing_churn=%llu ing_leak=%llu wake_delay_us=%u "
-	    "wake_cost_p95_us=%u wake_backoffs=%u window_s=10",
+	    "ing_direct=%llu ing_staged=%llu ing_rebind=%llu ing_churn=%llu ing_leak=%llu " COMP_WAKE_PACE_DIAG_FMT
+	    " window_s=10",
 	    (unsigned long long)(xb_bytes / 1024u), (int)comp_xbridge_is_degraded(s->xbridge),
 	    (int)comp_xbridge_is_same_adapter(s->xbridge), (unsigned long long)s->no_slot,
 	    (unsigned long long)s->out_crop, ing_name, (unsigned long long)ing.direct, (unsigned long long)ing.staged,
 	    (unsigned long long)ing.rebind, (unsigned long long)ing.churn, (unsigned long long)ing.leak,
-	    s->wake_diag.delay_us, s->wake_diag.cost_p95_us, s->wake_diag.backoffs);
+	    COMP_WAKE_PACE_DIAG_ARGS(s->wake_diag));
 
 	/*
 	 * VK-1b — one line per live PLANE, in the same shape and with the same field

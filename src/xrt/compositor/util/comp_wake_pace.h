@@ -24,12 +24,20 @@
  * never negative, at most half a refresh period, and growing by at most
  * 0.25 ms per frame (it shrinks at once). The next weave tick is the last one
  * plus the refresh period; a tick is the end of a weave wait that really
- * blocked.
+ * blocked, which is also when the late slot pick looks for the frame.
+ *
+ * The wake is stamped after the delay, so the cost is the app's own time and
+ * does not grow with the delay.
  *
  * Any miss (@ref comp_wake_pace_why, first group) sets the delay to 0 and holds
  * it there: 120 frames, doubling up to 960 each time a delay in force missed.
  * 960 delayed frames without a miss forgive the earlier ones. A miss with no
- * delay in force is the app's own business; it only renews the 120 frames.
+ * delay in force, or with one below 1 ms, is the app's own business; it only
+ * renews the 120 frames.
+ *
+ * Where a late slot pick runs, its outcome is the verdict: a frame it wove was
+ * in time, also when its copy landed in the pick's own short wait after the tick
+ * (comp_copy_wait.h).
  *
  * In every state where the rule has nothing to work with, or nothing to win, the
  * delay is 0, which is the behaviour without this file (second group).
@@ -55,6 +63,8 @@ extern "C" {
 #define COMP_WAKE_PACE_MARGIN_NS (3ULL * 1000 * 1000)
 //! Most the delay grows per frame.
 #define COMP_WAKE_PACE_STEP_NS (250ULL * 1000)
+//! A miss under a smaller delay than this was not the delay's doing.
+#define COMP_WAKE_PACE_BLAME_NS (1ULL * 1000 * 1000)
 //! A weave wait shorter than this did not block: no tick, and no idle time left.
 #define COMP_WAKE_PACE_BLOCKED_NS (2ULL * 1000 * 1000)
 #define COMP_WAKE_PACE_HOLD_FIRST 120
@@ -137,7 +147,8 @@ comp_wake_pace_why_str(enum comp_wake_pace_why why)
 //! What the late pick (comp_late_pick.h) says about one frame.
 enum comp_wake_pace_pick
 {
-	COMP_WAKE_PACE_PICK_NONE = 0, //!< no late pick on this route, or nothing against the frame
+	COMP_WAKE_PACE_PICK_NONE = 0, //!< no late pick on this route, or it says nothing
+	COMP_WAKE_PACE_PICK_WOVEN,    //!< it wove this very frame
 	COMP_WAKE_PACE_PICK_NOT_LANDED,
 	COMP_WAKE_PACE_PICK_HELD,
 	COMP_WAKE_PACE_PICK_UNSETTLED,
@@ -153,7 +164,10 @@ comp_wake_pace_pick_from(const struct comp_late_pick_frame *f, const struct comp
 	if (r->evidence == COMP_LATE_PICK_MISS || f->submitted_seq != f->frame_seq) {
 		return COMP_WAKE_PACE_PICK_NOT_LANDED;
 	}
-	return f->late_seq > f->pre_seq && !r->use_late ? COMP_WAKE_PACE_PICK_HELD : COMP_WAKE_PACE_PICK_NONE;
+	if (f->late_seq > f->pre_seq) {
+		return r->use_late ? COMP_WAKE_PACE_PICK_WOVEN : COMP_WAKE_PACE_PICK_HELD;
+	}
+	return f->pre_seq == f->frame_seq ? COMP_WAKE_PACE_PICK_WOVEN : COMP_WAKE_PACE_PICK_NONE;
 }
 
 //! One app frame's weave, and the presenter's state when it ended.
@@ -161,7 +175,8 @@ struct comp_wake_pace_weave
 {
 	bool woven;     //!< the frame reached its weave wait
 	bool presented; //!< and its present succeeded
-	//! The frame's pixels can be woven since then; 0 = they still cannot.
+	//! The frame's pixels can be woven since then; 0 = they still cannot, or
+	//! (@ref COMP_WAKE_PACE_PICK_WOVEN) that time is not known.
 	uint64_t ready_ns;
 	uint64_t weave_ns;   //!< end of the weave wait
 	uint64_t blocked_ns; //!< how long that wait took
@@ -253,6 +268,36 @@ struct comp_wake_pace_result
 	enum comp_wake_pace_why why; //!< of a zero delay, or of the event
 };
 
+//! The last @ref COMP_WAKE_PACE_SAMPLES values of something, in ns.
+struct comp_wake_pace_ring
+{
+	int64_t v[COMP_WAKE_PACE_SAMPLES];
+	uint32_t n, head;
+};
+
+static inline void
+comp_wake_pace_ring_add(struct comp_wake_pace_ring *r, int64_t v)
+{
+	r->v[r->head] = v;
+	r->head = (r->head + 1) % COMP_WAKE_PACE_SAMPLES;
+	r->n += r->n < COMP_WAKE_PACE_SAMPLES ? 1 : 0;
+}
+
+//! The smallest value that at least @p pct percent of them do not exceed; 0 when empty.
+static inline int64_t
+comp_wake_pace_ring_pct(const struct comp_wake_pace_ring *r, uint32_t pct)
+{
+	int64_t s[COMP_WAKE_PACE_SAMPLES];
+	for (uint32_t i = 0; i < r->n; i++) {
+		uint32_t j = i;
+		for (; j > 0 && s[j - 1] > r->v[i]; j--) {
+			s[j] = s[j - 1];
+		}
+		s[j] = r->v[i];
+	}
+	return r->n == 0 ? 0 : s[(r->n * pct + 99) / 100 - 1];
+}
+
 struct comp_wake_pace
 {
 	uint64_t max_ns; //!< extra cap, 0 = none
@@ -265,9 +310,13 @@ struct comp_wake_pace
 	bool ever_engaged, refused_told;
 	uint32_t refused_run;
 
-	uint64_t cost[COMP_WAKE_PACE_SAMPLES];
-	uint32_t cost_n, cost_head;
-	uint64_t p50_ns, p95_ns;
+	struct comp_wake_pace_ring cost;
+	uint64_t p50_ns, p95_ns; //!< of @ref cost
+	//! @name For the log only.
+	//! @{
+	struct comp_wake_pace_ring slack;    //!< weave - ready, negative = ready after the tick
+	struct comp_wake_pace_ring tick_err; //!< distance of a weave from the tick predicted for it
+	//! @}
 
 	int64_t waited_id; //!< the last frame woken, 0 = none
 	uint64_t wake_ns;  //!< when
@@ -297,22 +346,9 @@ comp_wake_pace_init(struct comp_wake_pace *p, uint64_t max_ns)
 static inline void
 comp_wake_pace_add_cost(struct comp_wake_pace *p, uint64_t cost_ns)
 {
-	p->cost[p->cost_head] = cost_ns;
-	p->cost_head = (p->cost_head + 1) % COMP_WAKE_PACE_SAMPLES;
-	if (p->cost_n < COMP_WAKE_PACE_SAMPLES) {
-		p->cost_n++;
-	}
-
-	uint64_t v[COMP_WAKE_PACE_SAMPLES];
-	for (uint32_t i = 0; i < p->cost_n; i++) {
-		uint32_t j = i;
-		for (; j > 0 && v[j - 1] > p->cost[i]; j--) {
-			v[j] = v[j - 1];
-		}
-		v[j] = p->cost[i];
-	}
-	p->p50_ns = v[(p->cost_n - 1) / 2];
-	p->p95_ns = v[(p->cost_n * 95 + 99) / 100 - 1];
+	comp_wake_pace_ring_add(&p->cost, (int64_t)cost_ns);
+	p->p50_ns = (uint64_t)comp_wake_pace_ring_pct(&p->cost, 50);
+	p->p95_ns = (uint64_t)comp_wake_pace_ring_pct(&p->cost, 95);
 }
 
 //! The app asked for the viewer's eyes.
@@ -331,11 +367,15 @@ comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns)
 	if (w->pick == COMP_WAKE_PACE_PICK_HELD) {
 		return COMP_WAKE_PACE_MISS_HELD;
 	}
-	if (w->ready_ns == 0 || w->ready_ns > w->weave_ns) {
-		return COMP_WAKE_PACE_MISS_LATE;
-	}
-	if (w->blocked_ns < COMP_WAKE_PACE_BLOCKED_NS) {
-		return COMP_WAKE_PACE_MISS_NO_SLACK;
+	// A pick that wove the frame has the last word on it. Without one, late or
+	// nearly late is all there is to go by.
+	if (w->pick != COMP_WAKE_PACE_PICK_WOVEN) {
+		if (w->ready_ns == 0 || w->ready_ns > w->weave_ns) {
+			return COMP_WAKE_PACE_MISS_LATE;
+		}
+		if (w->blocked_ns < COMP_WAKE_PACE_BLOCKED_NS) {
+			return COMP_WAKE_PACE_MISS_NO_SLACK;
+		}
 	}
 	if (w->period_ns != 0 && interval_ns > w->period_ns + w->period_ns / 2) {
 		return COMP_WAKE_PACE_MISS_SLIPPED;
@@ -355,8 +395,8 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->ended_located = own && p->located;
 	p->has_pacer = w != NULL;
 	p->miss = COMP_WAKE_PACE_OK;
-	p->tick_ok = false;
 	if (w == NULL) {
+		p->tick_ok = false;
 		return;
 	}
 
@@ -366,6 +406,7 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->unsettled = w->unsettled || w->pick == COMP_WAKE_PACE_PICK_UNSETTLED;
 
 	if (!w->woven || !w->presented) {
+		p->tick_ok = false;
 		p->weave_ns = 0;
 		p->interval_ema_ns = 0;
 		p->miss = p->unsettled ? COMP_WAKE_PACE_OK : COMP_WAKE_PACE_MISS_UNPRESENTED;
@@ -376,14 +417,20 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->weave_ns = w->weave_ns;
 	p->interval_ema_ns =
 	    p->interval_ema_ns == 0 || interval == 0 ? interval : (p->interval_ema_ns * 7 + interval) / 8;
+	const bool had_tick = p->tick_ok;
 	p->tick_ok = w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS;
 	if (p->unsettled) {
 		return; // says nothing about the steady state
 	}
 
 	p->miss = comp_wake_pace_judge(w, interval);
+	if (had_tick && interval != 0 && w->period_ns != 0) {
+		const int64_t err = (int64_t)interval - (int64_t)w->period_ns;
+		comp_wake_pace_ring_add(&p->tick_err, err < 0 ? -err : err);
+	}
 	if (own && w->ready_ns > p->wake_ns) {
 		comp_wake_pace_add_cost(p, w->ready_ns - p->wake_ns);
+		comp_wake_pace_ring_add(&p->slack, (int64_t)(w->weave_ns - w->ready_ns));
 	}
 }
 
@@ -423,7 +470,7 @@ comp_wake_pace_refusal(const struct comp_wake_pace *p, uint64_t now_ns, bool app
 	    now_ns < p->weave_ns || now_ns - p->weave_ns > 2 * p->period_ns) {
 		return COMP_WAKE_PACE_NO_TICK;
 	}
-	return p->cost_n < COMP_WAKE_PACE_SAMPLES ? COMP_WAKE_PACE_WARMUP : COMP_WAKE_PACE_OK;
+	return p->cost.n < COMP_WAKE_PACE_SAMPLES ? COMP_WAKE_PACE_WARMUP : COMP_WAKE_PACE_OK;
 }
 
 /*!
@@ -441,12 +488,13 @@ comp_wake_pace_decide(struct comp_wake_pace *p, uint64_t now_ns, bool app_paced)
 	if (miss != COMP_WAKE_PACE_OK) {
 		p->last_miss = miss;
 		p->good = 0;
-		if (p->delay_ns > 0) {
+		const bool blamed = p->delay_ns >= COMP_WAKE_PACE_BLAME_NS;
+		p->delay_ns = 0;
+		if (blamed) {
 			p->hold = p->hold_len;
 			p->hold_len =
 			    p->hold_len * 2 > COMP_WAKE_PACE_HOLD_MAX ? COMP_WAKE_PACE_HOLD_MAX : p->hold_len * 2;
 			p->backoffs++;
-			p->delay_ns = 0;
 			r.event = COMP_WAKE_PACE_EVENT_BACKOFF;
 			r.why = miss;
 			return r;

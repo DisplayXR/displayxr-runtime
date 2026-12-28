@@ -90,21 +90,35 @@ comp_wake_session_locate(struct comp_wake_session *ws)
 //! What the `[RENDER]` line says about the wake delay.
 struct comp_wake_pace_diag
 {
-	uint32_t delay_us, cost_p95_us, backoffs;
+	uint32_t delay_us, cost_p50_us, cost_p95_us, backoffs;
+	//! From the frame being ready to the end of its weave wait; negative = ready after it.
+	int32_t slack_p50_us, slack_p05_us;
+	uint32_t tick_err_p95_us; //!< how far weaves are from the tick the delay aims before
 };
+
+#define COMP_WAKE_PACE_DIAG_FMT                                                                                        \
+	"wake_delay_us=%u wake_cost_p50_us=%u wake_cost_p95_us=%u wake_slack_p50_us=%d wake_slack_p05_us=%d "          \
+	"wake_tick_err_p95_us=%u wake_backoffs=%u"
+#define COMP_WAKE_PACE_DIAG_ARGS(d)                                                                                    \
+	(d).delay_us, (d).cost_p50_us, (d).cost_p95_us, (d).slack_p50_us, (d).slack_p05_us, (d).tick_err_p95_us,       \
+	    (d).backoffs
 
 //! A frame ended; @p w as in @ref comp_wake_pace_commit.
 static inline struct comp_wake_pace_diag
 comp_wake_session_commit(struct comp_wake_session *ws, int64_t frame_id, const struct comp_wake_pace_weave *w)
 {
-	struct comp_wake_pace_diag d = {0, 0, 0};
+	struct comp_wake_pace_diag d = {0, 0, 0, 0, 0, 0, 0};
 	if (!ws->on) {
 		return d;
 	}
 	os_mutex_lock(&ws->mutex);
 	comp_wake_pace_commit(&ws->pace, frame_id, w);
 	d.delay_us = (uint32_t)(ws->pace.delay_ns / 1000);
+	d.cost_p50_us = (uint32_t)(ws->pace.p50_ns / 1000);
 	d.cost_p95_us = (uint32_t)(ws->pace.p95_ns / 1000);
+	d.slack_p50_us = (int32_t)(comp_wake_pace_ring_pct(&ws->pace.slack, 50) / 1000);
+	d.slack_p05_us = (int32_t)(comp_wake_pace_ring_pct(&ws->pace.slack, 5) / 1000);
+	d.tick_err_p95_us = (uint32_t)(comp_wake_pace_ring_pct(&ws->pace.tick_err, 95) / 1000);
 	d.backoffs = ws->pace.backoffs;
 	os_mutex_unlock(&ws->mutex);
 	return d;

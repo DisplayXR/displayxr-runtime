@@ -243,6 +243,90 @@ TEST_CASE("wake_pace_a_miss_without_a_delay_is_not_a_backoff", "[wake_pace]")
 	CHECK(a.p.hold_len == COMP_WAKE_PACE_HOLD_FIRST);
 }
 
+TEST_CASE("wake_pace_a_miss_with_a_negligible_delay_is_not_a_backoff", "[wake_pace]")
+{
+	app_sim a(330 * US);
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns == 330 * US);
+	for (uint32_t i = 0; i < 3; i++) {
+		// One hitch: this weave 1.6 periods after the last.
+		const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.weave_ns += PERIOD * 6 / 10; });
+		CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+		CHECK(r.delay_ns == 0);
+		CHECK(a.p.last_miss == COMP_WAKE_PACE_MISS_SLIPPED);
+		CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
+		CHECK(a.p.hold_len == COMP_WAKE_PACE_HOLD_FIRST);
+		CHECK(a.p.backoffs == 0);
+		a.frames(COMP_WAKE_PACE_HOLD_FIRST + 10);
+		REQUIRE(a.p.delay_ns == 330 * US);
+	}
+}
+
+TEST_CASE("wake_pace_the_cost_does_not_hold_the_delay", "[wake_pace]")
+{
+	app_sim a;
+	a.cost_ns = 5 * MS;
+	a.frames(COMP_WAKE_PACE_SAMPLES);
+	REQUIRE(a.p.delay_ns == 0);
+	REQUIRE(a.p.p95_ns == 5 * MS);
+	for (uint32_t i = 0; i < 600; i++) {
+		a.frame();
+		REQUIRE(a.p.p50_ns == 5 * MS);
+		REQUIRE(a.p.p95_ns == 5 * MS);
+	}
+	CHECK(a.p.delay_ns == PERIOD - 1 * MS - 5 * MS - COMP_WAKE_PACE_MARGIN_NS);
+	// The idle time left is the margin, and every weave is on its predicted tick.
+	CHECK(comp_wake_pace_ring_pct(&a.p.slack, 50) == (int64_t)COMP_WAKE_PACE_MARGIN_NS);
+	CHECK(comp_wake_pace_ring_pct(&a.p.slack, 5) == (int64_t)COMP_WAKE_PACE_MARGIN_NS);
+	CHECK(a.p.tick_err.n == COMP_WAKE_PACE_SAMPLES);
+	CHECK(comp_wake_pace_ring_pct(&a.p.tick_err, 95) == 0);
+}
+
+TEST_CASE("wake_pace_a_frame_the_pick_wove_is_no_miss", "[wake_pace]")
+{
+	using W = comp_wake_pace_weave;
+	app_sim a;
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns > 0);
+
+	// Landed 1.5 ms into the pick's own wait after the tick.
+	auto r = a.frame_with([](W &w) {
+		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
+		w.ready_ns = w.weave_ns + 1500 * US;
+	});
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+	CHECK(r.delay_ns > 0);
+	CHECK(comp_wake_pace_ring_pct(&a.p.slack, 1) == -(int64_t)(1500 * US));
+
+	// Its landing was not timed: no verdict from that, and no cost.
+	const uint64_t p95 = a.p.p95_ns;
+	r = a.frame_with([](W &w) {
+		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
+		w.ready_ns = 0;
+	});
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+	CHECK(a.p.p95_ns == p95);
+
+	// It arrived at the tick: no tick to aim at next, but no hold either.
+	r = a.frame_with([](W &w) {
+		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
+		w.blocked_ns = 0;
+	});
+	CHECK(r.delay_ns == 0);
+	CHECK(r.why == COMP_WAKE_PACE_NO_TICK);
+	CHECK(a.p.hold == 0);
+	CHECK(a.p.backoffs == 0);
+
+	// The glass still decides.
+	a.frames(SETTLED);
+	r = a.frame_with([](W &w) {
+		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
+		w.slot_late = true;
+	});
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
+	CHECK(r.why == COMP_WAKE_PACE_MISS_WRONG_SLOT);
+}
+
 TEST_CASE("wake_pace_refusals", "[wake_pace]")
 {
 	using W = comp_wake_pace_weave;
@@ -391,7 +475,15 @@ TEST_CASE("wake_pace_pick_from_the_late_pick", "[wake_pace]")
 	f.late_seq = 1000;
 	r.use_late = true;
 	r.evidence = COMP_LATE_PICK_HIT;
-	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_NONE);
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_WOVEN);
+
+	// Landed before the wait already.
+	f.pre_seq = 1000;
+	f.late_seq = 0;
+	r.use_late = false;
+	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_WOVEN);
+	f.pre_seq = 999;
+	f.late_seq = 1000;
 
 	r.use_late = false;
 	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_HELD);
