@@ -753,6 +753,9 @@ struct comp_hub_d3d11
 	bool wake_on; //!< time every frame's readiness
 	//! DIRECT: when the producer finished each frame (@ref direct's fence).
 	struct comp_fence_stamp prod_done;
+	//! DIRECT ingress: the GPU reached the consumer fence's value (its key).
+	struct comp_fence_stamp cons_done;
+	uint64_t wake_behind_value; //!< that value when the app frame was handed over
 	//! What the late pick said about the app frame being woven.
 	enum comp_wake_pace_pick wake_pick;
 	bool wake_slot_late;
@@ -1435,6 +1438,7 @@ split_release_direct(struct comp_hub_d3d11 *s)
 		d.cons_fence->Release();
 	}
 	comp_fence_stamp_stop(&s->prod_done);
+	comp_fence_stamp_stop(&s->cons_done);
 	if (d.prod_fence != NULL) {
 		d.prod_fence->Release();
 	}
@@ -5526,6 +5530,10 @@ split_direct_time_producer(struct comp_hub_d3d11 *s)
 	if (s->wake_on && d.prod_fence != nullptr && d.prod_value != 0) {
 		comp_fence_stamp_arm(&s->prod_done, d.prod_fence, d.prod_value, d.frame_seq);
 	}
+	// What the producer waited for when it rewrote what the hub reads: the
+	// stable atlas (comp_hub_d3d11_pre_render) or a plane
+	// (comp_hub_d3d11_get_plane_release_value).
+	s->wake_behind_value = d.cons_value;
 }
 
 /*!
@@ -5912,7 +5920,18 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		// looked up by the woven frame's seq), so the DXR_WEAVE_LATENCY_CSV
 		// site emits the D (prediction error) rows the tiers' own sites do.
 		// 0 (never set) keeps the old no-D-row behaviour.
-		comp_d3d11_target_weave_mark(s->target, split_pdt_get(s, d.frame_seq), split_lens_3d(s));
+		const bool wait_ok = comp_d3d11_target_weave_wait(s->target, split_lens_3d(s));
+		if (s->wake_on) {
+			// How the earlier frames flipped, and this one's vblank
+			// (split_late_pick does the same on the bridge).
+			struct comp_d3d11_target_vblank_checks vb = {};
+			comp_d3d11_target_take_vblank_checks(s->target, &vb);
+			s->wake_slot_late = vb.waited_late + vb.other_late > 0;
+			if (!comp_d3d11_target_in_resize_hold(s->target)) {
+				comp_d3d11_target_arm_vblank_check(s->target);
+			}
+		}
+		comp_d3d11_target_weave_stamp(s->target, split_pdt_get(s, d.frame_seq), wait_ok);
 	}
 
 	/*
@@ -6013,6 +6032,9 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		} else if (d.cons_fence != nullptr) {
 			d.cons_value++;
 			d.out_ctx4->Signal(d.cons_fence, d.cons_value);
+			if (s->wake_on) {
+				comp_fence_stamp_arm(&s->cons_done, d.cons_fence, d.cons_value, d.cons_value);
+			}
 		}
 
 		split_draw_hud(s, dst, tgt_w, tgt_h);
@@ -7314,6 +7336,10 @@ comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *s, struct comp_wake_pace_w
 		return true;
 	}
 	if (s->direct.active) {
+		// One atlas, always this frame's: a late one makes the flip late, and
+		// the glass says so (the vblank check, or the next weave's tick).
+		out->pick = COMP_WAKE_PACE_PICK_WOVEN;
+		out->busy_ns = comp_fence_stamp_get(&s->cons_done, s->wake_behind_value);
 		// Without the fence (a keyed-mutex deposit) the producer waited for
 		// its GPU before the submit, so the arrival at the weave wait stands.
 		if (s->direct.prod_fence != nullptr && s->direct.prod_value != 0) {

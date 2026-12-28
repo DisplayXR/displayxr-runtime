@@ -59,7 +59,7 @@ struct app_sim
 		const uint64_t tick = (arrival / period + 1) * period;
 		comp_wake_pace_weave w{};
 		w.woven = w.presented = true;
-		w.ready_ns = arrival;
+		w.ready_ns = w.arrive_ns = arrival;
 		w.weave_ns = tick;
 		w.blocked_ns = tick - arrival;
 		w.period_ns = period;
@@ -194,7 +194,6 @@ TEST_CASE("wake_pace_every_miss_backs_off", "[wake_pace]")
 	    {COMP_WAKE_PACE_MISS_HELD, [](W &w) { w.pick = COMP_WAKE_PACE_PICK_HELD; }},
 	    {COMP_WAKE_PACE_MISS_LATE, [](W &w) { w.ready_ns = w.weave_ns + 1; }},
 	    {COMP_WAKE_PACE_MISS_LATE, [](W &w) { w.ready_ns = 0; }},
-	    {COMP_WAKE_PACE_MISS_NO_SLACK, [](W &w) { w.blocked_ns = 2 * MS - 1; }},
 	    {COMP_WAKE_PACE_MISS_SLIPPED, [](W &w) { w.weave_ns += PERIOD * 6 / 10; }},
 	    {COMP_WAKE_PACE_MISS_WRONG_SLOT, [](W &w) { w.slot_late = true; }},
 	};
@@ -218,7 +217,7 @@ TEST_CASE("wake_pace_hold_doubles_and_is_forgiven", "[wake_pace]")
 	a.frames(SETTLED);
 	for (uint32_t want : {120u, 240u, 480u, 960u, 960u}) {
 		a.frames(10); // past COMP_WAKE_PACE_BLAME_NS
-		const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+		const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.slot_late = true; });
 		REQUIRE(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
 		uint32_t held = 1;
 		while (a.frame().delay_ns == 0) {
@@ -229,7 +228,7 @@ TEST_CASE("wake_pace_hold_doubles_and_is_forgiven", "[wake_pace]")
 	}
 	CHECK(a.p.backoffs == 5);
 	a.frames(COMP_WAKE_PACE_FORGIVE);
-	(void)a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+	(void)a.frame_with([](comp_wake_pace_weave &w) { w.slot_late = true; });
 	CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
 }
 
@@ -237,7 +236,7 @@ TEST_CASE("wake_pace_a_miss_without_a_delay_is_not_a_backoff", "[wake_pace]")
 {
 	app_sim a;
 	a.frames(10);
-	const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
+	const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.slot_late = true; });
 	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
 	CHECK(a.p.backoffs == 0);
 	CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
@@ -308,16 +307,6 @@ TEST_CASE("wake_pace_a_frame_the_pick_wove_is_no_miss", "[wake_pace]")
 	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
 	CHECK(a.p.p95_ns == p95);
 
-	// It arrived at the tick: no tick to aim at next, but no hold either.
-	r = a.frame_with([](W &w) {
-		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
-		w.blocked_ns = 0;
-	});
-	CHECK(r.delay_ns == 0);
-	CHECK(r.why == COMP_WAKE_PACE_NO_TICK);
-	CHECK(a.p.hold == 0);
-	CHECK(a.p.backoffs == 0);
-
 	// The glass still decides.
 	a.frames(SETTLED);
 	r = a.frame_with([](W &w) {
@@ -326,6 +315,107 @@ TEST_CASE("wake_pace_a_frame_the_pick_wove_is_no_miss", "[wake_pace]")
 	});
 	CHECK(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
 	CHECK(r.why == COMP_WAKE_PACE_MISS_WRONG_SLOT);
+}
+
+TEST_CASE("wake_pace_a_wait_that_did_not_block_is_no_miss", "[wake_pace]")
+{
+	using W = comp_wake_pace_weave;
+	// Through at once: 3 ms after its tick (the frame came late), or 3 ms before
+	// it (the token was there already).
+	for (int64_t off : {(int64_t)(3 * MS), -(int64_t)(3 * MS)}) {
+		app_sim a;
+		a.frames(SETTLED);
+		REQUIRE(a.p.delay_ns == PERIOD / 2);
+		const uint64_t want_tick = a.last_tick + PERIOD;
+		a.edit = [off](W &w) {
+			w.weave_ns = (uint64_t)((int64_t)w.weave_ns + off);
+			w.arrive_ns = w.ready_ns = w.weave_ns;
+			w.blocked_ns = 0;
+		};
+		a.frame();
+		a.edit = nullptr;
+		a.now += off > 0 ? (uint64_t)off : 0;
+		CHECK(a.p.miss == COMP_WAKE_PACE_OK);
+		CHECK(a.p.tick_ns == want_tick); // counted on the grid
+		const auto r = a.frame();
+		CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+		CHECK(r.delay_ns > 0);
+		CHECK(a.p.hold == 0);
+		CHECK(a.p.backoffs == 0);
+	}
+
+	// But a grid nothing confirms any more is given up.
+	app_sim a;
+	a.frames(SETTLED);
+	a.edit = [](W &w) { w.blocked_ns = 0; };
+	a.frames(COMP_WAKE_PACE_UNBLOCKED_MAX + 2);
+	CHECK(a.r.delay_ns == 0);
+	CHECK(a.r.why == COMP_WAKE_PACE_NO_TICK);
+	CHECK(a.p.backoffs == 0);
+}
+
+TEST_CASE("wake_pace_a_refresh_lost_without_the_delay_too", "[wake_pace]")
+{
+	using W = comp_wake_pace_weave;
+	app_sim a;
+	a.frames(SETTLED);
+	REQUIRE(a.p.delay_ns == PERIOD / 2);
+	const uint64_t tick = a.last_tick + PERIOD;
+
+	// 9 ms late, 8.3 ms of it at most the delay's.
+	auto r = a.frame_with([tick](W &w) {
+		w.arrive_ns = w.ready_ns = tick + 9 * MS;
+		w.weave_ns = tick + PERIOD;
+	});
+	CHECK(a.p.last_miss == COMP_WAKE_PACE_MISS_SLIPPED);
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_NONE);
+	CHECK(r.delay_ns == 0);
+	CHECK(a.p.backoffs == 0);
+
+	// 4 ms late: the delay did it.
+	app_sim b;
+	b.frames(SETTLED);
+	const uint64_t tick_b = b.last_tick + PERIOD;
+	r = b.frame_with([tick_b](W &w) {
+		w.arrive_ns = w.ready_ns = tick_b + 4 * MS;
+		w.weave_ns = tick_b + PERIOD;
+	});
+	CHECK(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
+	CHECK(r.why == COMP_WAKE_PACE_MISS_SLIPPED);
+	CHECK(b.p.miss_delay_ns == PERIOD / 2);
+}
+
+TEST_CASE("wake_pace_time_behind_the_hub_is_not_cost", "[wake_pace]")
+{
+	// The app needs 1 ms of CPU, then 1 ms of GPU, which starts only once the
+	// GPU is done with the last weave, 5 ms after its tick.
+	app_sim a;
+	a.cost_ns = 2 * MS;
+	uint64_t last_tick = 0;
+	a.edit = [&](comp_wake_pace_weave &w) {
+		w.pick = COMP_WAKE_PACE_PICK_WOVEN;
+		w.arrive_ns = w.ready_ns - 1 * MS;
+		w.busy_ns = last_tick != 0 ? last_tick + 5 * MS : 0;
+		w.ready_ns = std::max(w.arrive_ns, w.busy_ns) + 1 * MS;
+		w.blocked_ns = w.weave_ns - w.arrive_ns;
+		last_tick = w.weave_ns;
+	};
+	a.frames(COMP_WAKE_PACE_SAMPLES);
+	REQUIRE(a.p.delay_ns == 0);
+	CHECK(comp_wake_pace_ring_pct(&a.p.behind, 50) == (int64_t)(3 * MS));
+	for (uint32_t i = 0; i < 200; i++) {
+		a.frame();
+		REQUIRE(a.p.p50_ns == 2 * MS);
+		REQUIRE(a.p.p95_ns == 2 * MS);
+	}
+	CHECK(a.p.delay_ns == PERIOD / 2);
+	CHECK(comp_wake_pace_ring_pct(&a.p.behind, 50) == 0);
+	CHECK(a.p.backoffs == 0);
+
+	// Ready before that weave was over: it did not wait for it.
+	a.edit = [](comp_wake_pace_weave &w) { w.busy_ns = w.ready_ns + 1 * MS; };
+	a.frames(COMP_WAKE_PACE_SAMPLES);
+	CHECK(a.p.p50_ns == 2 * MS);
 }
 
 TEST_CASE("wake_pace_refusals", "[wake_pace]")

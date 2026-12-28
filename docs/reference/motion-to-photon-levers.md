@@ -368,14 +368,18 @@ moves the idle time to before the wake; the weave, the present and the promised 
 not move.
 
 ```
-cost   = ready - wake                       over the last 64 frames
+cost   = ready - wake - waited for the hub  over the last 64 frames
 margin = max(3 ms, p95(cost) - p50(cost))
 delay  = (next weave tick - now) - p95(cost) - margin
 ```
 
-never negative, at most half a refresh period (and `DXR_WAKE_DELAY_MAX_US`), growing by at most
-0.25 ms per frame. The wake is stamped after the delay, so the cost does not contain it; the tick
-is the end of the weave wait. *Ready* is when the frame can be woven:
+never negative, at most half a refresh period (and `DXR_WAKE_DELAY_MAX_US`), growing by at most 0.25
+ms per frame. The wake is stamped after the delay, so the cost does not contain it; the tick is the
+end of the weave wait. *Waited for the hub*: on one GPU (DIRECT ingress) a frame that rewrites what
+the hub reads (the D3D11 atlas, the 2D planes of a D3D12 or Vulkan frame) first waits on the GPU for
+the hub's previous weave. An app woken at once spends milliseconds in that wait, one woken later
+none, so it is taken out of the cost; it is timed on the hub's consumer fence. *Ready* is when the
+frame can be woven:
 
 | route | ready |
 |---|---|
@@ -387,28 +391,34 @@ is the end of the weave wait. *Ready* is when the frame can be woven:
 The cost follows the picture size: on the bridge it holds two copies of the whole atlas, so a
 light app has much less idle time full screen than in a small window.
 
-**A miss** sets the delay to 0 at once and holds it for 120 frames, doubling to at most 960 when
-it repeats; under a delay below 1 ms it is not held against the delay and doubles nothing. A miss
-is: the late slot pick did not weave this frame (its copy was not there, or the pick had fallen
-back to the previous one); no present; more than 1.5 periods since the last weave; a flip after
-the vblank it was on course for. A frame that landed in the pick's own short wait after the tick
-(`DXR_HUB_PICK_WAIT_US`) was woven, so it is no miss. Routes without a late pick go by the times
-instead: ready after the weave started, or a weave wait that blocked under 2 ms. **No delay, and no penalty**, while the app
-runs below the refresh rate, the present queue is deeper than 1, repaints are flowing,
-`DXR_APP_FRAME_DIVISOR` paces the app, a resize or drag runs, the weave tick is unknown, two
-frames are in flight, or the app did not call `xrLocateViews` between the wake and that frame's
-`xrEndFrame`. Routes that are never delayed: the client-presents (texture) sessions, the D3D11 and
-D3D12 tiers' own cross-adapter legs, OpenGL off the hub, every platform but Windows, and IPC.
+**A miss** sets the delay to 0 at once and holds it for 120 frames, doubling to at most 960 when it
+repeats; under a delay below 1 ms it is not held against the delay and doubles nothing. A miss is:
+the late slot pick did not weave this frame (its copy was not there, or the pick had fallen back to
+the previous one); no present; a weave more than 1.5 periods after the last tick; a flip after the
+vblank it was on course for (hub). In short, a lost refresh; and one the frame would have lost
+without the delay too is not held against the delay. A frame that landed in the pick's own short
+wait after the tick (`DXR_HUB_PICK_WAIT_US`) was woven, so it is no miss. Neither is a weave wait
+that did not block (the frame came just after the tick, or the token was there early): the weave
+still has most of a period, and it is counted on the tick grid, for at most 8 frames in a row. Nor,
+on DIRECT, is a frame ready after its weave started: the hub weaves it anyway, and the vblank check
+says whether that cost a refresh. Both raise the p95 cost, which shrinks the delay. **No delay, and
+no penalty**, while the app runs below the refresh rate, the present queue is deeper than 1,
+repaints are flowing, `DXR_APP_FRAME_DIVISOR` paces the app, a resize or drag runs, the weave tick
+is unknown, two frames are in flight, or the app did not call `xrLocateViews` between the wake and
+that frame's `xrEndFrame`. Routes that are never delayed: the client-presents (texture) sessions,
+the D3D11 and D3D12 tiers' own cross-adapter legs, OpenGL off the hub, every platform but Windows,
+and IPC.
 
 Log (WARN): the first engage with its target and the measured cost, the first 8 back-offs with the
-reason, and one line when a session never got a delay in its first 600 frames. The hub's 10 s
-`[RENDER]` line has `wake_delay_us=`, `wake_cost_p50_us=` / `wake_cost_p95_us=`,
-`wake_slack_p50_us=` / `wake_slack_p05_us=` (from ready to the end of the weave wait, negative =
-ready after it), `wake_tick_err_p95_us=` (how far weaves were from the tick predicted for them) and
-`wake_backoffs=`; the percentiles are over the last 64 frames. A fixed extra sleep
+reason and the frame's own numbers, and one line when a session never got a delay in its first 600
+frames. The hub's 10 s `[RENDER]` line has `wake_delay_us=`, `wake_cost_p50_us=` /
+`wake_cost_p95_us=`, `wake_slack_p50_us=` / `wake_slack_p05_us=` (from ready to the end of the weave
+wait, negative = ready after it), `wake_hub_wait_p50_us=` (the part taken out of the cost),
+`wake_tick_err_p95_us=` (how far weaves were from the tick predicted for them) and `wake_backoffs=`;
+the percentiles are over the last 64 frames. A fixed extra sleep
 (`OXR_DEBUG_WAIT_FRAME_EXTRA_SLEEP_MS`) is no proof of idle time by itself: once the late pick has
-fallen back, weaves and flips stay on time while every frame woven is the previous one. Rule and tests:
-`src/xrt/compositor/util/comp_wake_pace.h`, `tests/tests_comp_wake_pace.cpp`.
+fallen back, weaves and flips stay on time while every frame woven is the previous one. Rule and
+tests: `src/xrt/compositor/util/comp_wake_pace.h`, `tests/tests_comp_wake_pace.cpp`.
 
 ### `DXR_APP_FRAME_DIVISOR` — **default off** (#1257 slot partition)
 

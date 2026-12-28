@@ -17,17 +17,21 @@
  *
  * ## The rule
  *
- *     cost   = ready - wake                      over the last 64 frames
+ *     cost   = ready - wake - waited for the hub  over the last 64 frames
  *     margin = max(3 ms, p95(cost) - p50(cost))
  *     delay  = (next weave tick - now) - p95(cost) - margin
  *
  * never negative, at most half a refresh period, and growing by at most
  * 0.25 ms per frame (it shrinks at once). The next weave tick is the last one
  * plus the refresh period; a tick is the end of a weave wait that really
- * blocked, which is also when the late slot pick looks for the frame.
+ * blocked, which is also when the late slot pick looks for the frame. A weave
+ * that did not block is counted on that grid, for a few frames in a row.
  *
- * The wake is stamped after the delay, so the cost is the app's own time and
- * does not grow with the delay.
+ * The wake is stamped after the delay, so the cost does not grow with it. It must
+ * not shrink with it either. On one GPU a frame may have to wait for the hub's
+ * previous weave (it rewrites textures that weave reads). Woken at once, it spends
+ * most of its time in that wait; woken later, none. That time is not its own
+ * and is taken out (@ref comp_wake_pace_weave::busy_ns).
  *
  * Any miss (@ref comp_wake_pace_why, first group) sets the delay to 0 and holds
  * it there: 120 frames, doubling up to 960 each time a delay in force missed.
@@ -35,9 +39,13 @@
  * delay in force, or with one below 1 ms, is the app's own business; it only
  * renews the 120 frames.
  *
- * Where a late slot pick runs, its outcome is the verdict: a frame it wove was
- * in time, also when its copy landed in the pick's own short wait after the tick
- * (comp_copy_wait.h).
+ * A miss needs a lost refresh as evidence: a weave more than 1.5 periods after
+ * the last tick, a flip after the vblank it was on course for, a frame not
+ * presented, or an older frame woven in its place. That a weave wait did not
+ * block, or that a frame became ready after its tick, is not one by itself: the
+ * weave has most of a period to go. Such frames raise the p95, which shrinks the
+ * delay. And a refresh the frame would have lost without the delay too is not
+ * held against the delay.
  *
  * In every state where the rule has nothing to work with, or nothing to win, the
  * delay is 0, which is the behaviour without this file (second group).
@@ -65,8 +73,10 @@ extern "C" {
 #define COMP_WAKE_PACE_STEP_NS (250ULL * 1000)
 //! A miss under a smaller delay than this was not the delay's doing.
 #define COMP_WAKE_PACE_BLAME_NS (1ULL * 1000 * 1000)
-//! A weave wait shorter than this did not block: no tick, and no idle time left.
+//! A weave wait shorter than this did not block: its end is not a tick.
 #define COMP_WAKE_PACE_BLOCKED_NS (2ULL * 1000 * 1000)
+//! Weaves in a row that may miss a tick of their own before the grid is given up.
+#define COMP_WAKE_PACE_UNBLOCKED_MAX 8
 #define COMP_WAKE_PACE_HOLD_FIRST 120
 #define COMP_WAKE_PACE_HOLD_MAX 960
 //! Delayed frames without a miss after which the hold starts at its first length again.
@@ -86,9 +96,8 @@ enum comp_wake_pace_why
 	COMP_WAKE_PACE_MISS_UNPRESENTED, //!< no weave or no present (also: hidden)
 	COMP_WAKE_PACE_MISS_NOT_LANDED,  //!< the frame's copy was not there at the slot pick
 	COMP_WAKE_PACE_MISS_HELD,        //!< it was, but the late pick had fallen back
-	COMP_WAKE_PACE_MISS_LATE,        //!< it became ready after the weave had started
-	COMP_WAKE_PACE_MISS_NO_SLACK,    //!< the weave wait did not block
-	COMP_WAKE_PACE_MISS_SLIPPED,     //!< more than 1.5 periods since the last weave
+	COMP_WAKE_PACE_MISS_LATE,        //!< not ready at its weave, on a route where that weaves an older one
+	COMP_WAKE_PACE_MISS_SLIPPED,     //!< more than 1.5 periods since the last tick
 	COMP_WAKE_PACE_MISS_WRONG_SLOT,  //!< a flip came later than the vblank it was on course for
 	//! @}
 
@@ -118,7 +127,6 @@ comp_wake_pace_why_str(enum comp_wake_pace_why why)
 	case COMP_WAKE_PACE_MISS_NOT_LANDED: return "a frame's copy had not landed at the slot pick";
 	case COMP_WAKE_PACE_MISS_HELD: return "the late slot pick fell back to the previous frame";
 	case COMP_WAKE_PACE_MISS_LATE: return "a frame was ready only after its weave started";
-	case COMP_WAKE_PACE_MISS_NO_SLACK: return "the weave wait did not block";
 	case COMP_WAKE_PACE_MISS_SLIPPED: return "a weave came more than 1.5 refresh periods after the last";
 	case COMP_WAKE_PACE_MISS_WRONG_SLOT: return "a frame flipped after the vblank it was on course for";
 	case COMP_WAKE_PACE_NO_PACER: return "this route has no weave wait, or cannot time its frames";
@@ -148,7 +156,7 @@ comp_wake_pace_why_str(enum comp_wake_pace_why why)
 enum comp_wake_pace_pick
 {
 	COMP_WAKE_PACE_PICK_NONE = 0, //!< no late pick on this route, or it says nothing
-	COMP_WAKE_PACE_PICK_WOVEN,    //!< it wove this very frame
+	COMP_WAKE_PACE_PICK_WOVEN,    //!< this very frame was woven (always, where there is only one to weave)
 	COMP_WAKE_PACE_PICK_NOT_LANDED,
 	COMP_WAKE_PACE_PICK_HELD,
 	COMP_WAKE_PACE_PICK_UNSETTLED,
@@ -178,7 +186,10 @@ struct comp_wake_pace_weave
 	//! The frame's pixels can be woven since then; 0 = they still cannot, or
 	//! (@ref COMP_WAKE_PACE_PICK_WOVEN) that time is not known.
 	uint64_t ready_ns;
-	uint64_t weave_ns;   //!< end of the weave wait
+	uint64_t arrive_ns; //!< arrival at the weave wait
+	uint64_t weave_ns;  //!< end of the weave wait
+	//! The GPU was done with the weave this frame's GPU work queued behind; 0 = none, or unknown.
+	uint64_t busy_ns;
 	uint64_t blocked_ns; //!< how long that wait took
 	enum comp_wake_pace_pick pick;
 	bool slot_late; //!< a recent flip came after the vblank it was on course for
@@ -238,6 +249,7 @@ comp_wake_pace_stamp_take(struct comp_wake_pace_stamp *s, struct comp_wake_pace_
 	w->woven = s->open && s->end_ns != 0;
 	w->presented = w->woven && s->presented;
 	w->ready_ns = w->woven ? s->begin_ns : 0;
+	w->arrive_ns = w->ready_ns;
 	w->weave_ns = s->end_ns;
 	w->blocked_ns = w->woven && s->end_ns > s->begin_ns ? s->end_ns - s->begin_ns : 0;
 	w->last_repaint_ns = s->last_repaint_ns;
@@ -315,6 +327,7 @@ struct comp_wake_pace
 	//! @name For the log only.
 	//! @{
 	struct comp_wake_pace_ring slack;    //!< weave - ready, negative = ready after the tick
+	struct comp_wake_pace_ring behind;   //!< time behind the hub's previous weave, not in @ref cost
 	struct comp_wake_pace_ring tick_err; //!< distance of a weave from the tick predicted for it
 	//! @}
 
@@ -326,9 +339,16 @@ struct comp_wake_pace
 
 	bool has_pacer;
 	enum comp_wake_pace_why miss, last_miss;
+	bool miss_excused; //!< the frame would have lost that refresh without the delay too
+	//! @name The last miss, for the log.
+	//! @{
+	uint64_t miss_delay_ns, miss_blocked_ns, miss_interval_ns; //!< interval: since the last tick
+	int64_t miss_slack_ns;                                     //!< as @ref slack; 0 = not known
+	//! @}
 	bool unsettled;
-	bool tick_ok;
-	uint64_t weave_ns;        //!< the last weave, and the tick when @ref tick_ok
+	uint64_t tick_ns;         //!< the tick of the last weave, 0 = unknown
+	uint32_t unblocked;       //!< weaves in a row that did not block
+	uint64_t weave_ns;        //!< the last weave
 	uint64_t interval_ema_ns; //!< weave to weave, 0 = unknown
 	uint64_t period_ns;
 	uint64_t last_repaint_ns;
@@ -367,20 +387,34 @@ comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns)
 	if (w->pick == COMP_WAKE_PACE_PICK_HELD) {
 		return COMP_WAKE_PACE_MISS_HELD;
 	}
-	// A pick that wove the frame has the last word on it. Without one, late or
-	// nearly late is all there is to go by.
-	if (w->pick != COMP_WAKE_PACE_PICK_WOVEN) {
-		if (w->ready_ns == 0 || w->ready_ns > w->weave_ns) {
-			return COMP_WAKE_PACE_MISS_LATE;
-		}
-		if (w->blocked_ns < COMP_WAKE_PACE_BLOCKED_NS) {
-			return COMP_WAKE_PACE_MISS_NO_SLACK;
-		}
+	if (w->pick != COMP_WAKE_PACE_PICK_WOVEN && (w->ready_ns == 0 || w->ready_ns > w->weave_ns)) {
+		return COMP_WAKE_PACE_MISS_LATE;
 	}
 	if (w->period_ns != 0 && interval_ns > w->period_ns + w->period_ns / 2) {
 		return COMP_WAKE_PACE_MISS_SLIPPED;
 	}
 	return w->slot_late ? COMP_WAKE_PACE_MISS_WRONG_SLOT : COMP_WAKE_PACE_OK;
+}
+
+//! Which tick was the weave @p w of?
+static inline void
+comp_wake_pace_tick(struct comp_wake_pace *p, const struct comp_wake_pace_weave *w)
+{
+	if (w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS) {
+		p->tick_ns = w->weave_ns;
+		p->unblocked = 0;
+		return;
+	}
+	p->unblocked++;
+	if (p->tick_ns == 0 || w->period_ns == 0 || p->unblocked > COMP_WAKE_PACE_UNBLOCKED_MAX) {
+		p->tick_ns = 0;
+		return;
+	}
+	// The nearest one. A weave takes at least one tick, also when its wait let it
+	// through a little early.
+	const uint64_t since = w->weave_ns > p->tick_ns ? w->weave_ns - p->tick_ns : 0;
+	const uint64_t n = (since + w->period_ns / 2) / w->period_ns;
+	p->tick_ns += (n > 1 ? n : 1) * w->period_ns;
 }
 
 /*!
@@ -396,7 +430,7 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->has_pacer = w != NULL;
 	p->miss = COMP_WAKE_PACE_OK;
 	if (w == NULL) {
-		p->tick_ok = false;
+		p->tick_ns = 0;
 		return;
 	}
 
@@ -406,8 +440,13 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->unsettled = w->unsettled || w->pick == COMP_WAKE_PACE_PICK_UNSETTLED;
 
 	if (!w->woven || !w->presented) {
-		p->tick_ok = false;
+		p->tick_ns = 0;
 		p->weave_ns = 0;
+		p->miss_excused = false;
+		p->miss_delay_ns = own ? p->delay_ns : 0;
+		p->miss_blocked_ns = w->blocked_ns;
+		p->miss_interval_ns = 0;
+		p->miss_slack_ns = 0;
 		p->interval_ema_ns = 0;
 		p->miss = p->unsettled ? COMP_WAKE_PACE_OK : COMP_WAKE_PACE_MISS_UNPRESENTED;
 		return;
@@ -417,19 +456,35 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 	p->weave_ns = w->weave_ns;
 	p->interval_ema_ns =
 	    p->interval_ema_ns == 0 || interval == 0 ? interval : (p->interval_ema_ns * 7 + interval) / 8;
-	const bool had_tick = p->tick_ok;
-	p->tick_ok = w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS;
+	const uint64_t last_tick = p->tick_ns;
+	const uint64_t since_tick = last_tick == 0 ? interval : w->weave_ns > last_tick ? w->weave_ns - last_tick : 0;
+	comp_wake_pace_tick(p, w);
 	if (p->unsettled) {
 		return; // says nothing about the steady state
 	}
 
-	p->miss = comp_wake_pace_judge(w, interval);
-	if (had_tick && interval != 0 && w->period_ns != 0) {
-		const int64_t err = (int64_t)interval - (int64_t)w->period_ns;
+	p->miss = comp_wake_pace_judge(w, since_tick);
+	if (p->miss != COMP_WAKE_PACE_OK) {
+		p->miss_delay_ns = own ? p->delay_ns : 0;
+		p->miss_blocked_ns = w->blocked_ns;
+		p->miss_interval_ns = since_tick;
+		p->miss_slack_ns = w->ready_ns != 0 ? (int64_t)(w->weave_ns - w->ready_ns) : 0;
+		p->miss_excused = p->miss == COMP_WAKE_PACE_MISS_SLIPPED && last_tick != 0 &&
+		                  w->arrive_ns > last_tick + w->period_ns + p->miss_delay_ns;
+	}
+	if (last_tick != 0 && w->period_ns != 0 && w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS) {
+		const int64_t err = (int64_t)since_tick - (int64_t)w->period_ns;
 		comp_wake_pace_ring_add(&p->tick_err, err < 0 ? -err : err);
 	}
 	if (own && w->ready_ns > p->wake_ns) {
-		comp_wake_pace_add_cost(p, w->ready_ns - p->wake_ns);
+		// Up to its arrival the app was busy anyway. A frame ready before the
+		// weave was over did not wait for it.
+		const uint64_t behind =
+		    w->busy_ns > w->arrive_ns && w->busy_ns <= w->ready_ns && w->arrive_ns >= p->wake_ns
+		        ? w->busy_ns - w->arrive_ns
+		        : 0;
+		comp_wake_pace_ring_add(&p->behind, (int64_t)behind);
+		comp_wake_pace_add_cost(p, w->ready_ns - p->wake_ns - behind);
 		comp_wake_pace_ring_add(&p->slack, (int64_t)(w->weave_ns - w->ready_ns));
 	}
 }
@@ -466,8 +521,8 @@ comp_wake_pace_refusal(const struct comp_wake_pace *p, uint64_t now_ns, bool app
 		return COMP_WAKE_PACE_BELOW_REFRESH;
 	}
 	// Weaves closer than the panel's own rate are not on its ticks.
-	if (p->period_ns == 0 || !p->tick_ok || p->interval_ema_ns < p->period_ns - p->period_ns / 4 ||
-	    now_ns < p->weave_ns || now_ns - p->weave_ns > 2 * p->period_ns) {
+	if (p->period_ns == 0 || p->tick_ns == 0 || p->interval_ema_ns < p->period_ns - p->period_ns / 4 ||
+	    now_ns < p->weave_ns || now_ns - p->weave_ns > 2 * p->period_ns || p->tick_ns > now_ns + p->period_ns) {
 		return COMP_WAKE_PACE_NO_TICK;
 	}
 	return p->cost.n < COMP_WAKE_PACE_SAMPLES ? COMP_WAKE_PACE_WARMUP : COMP_WAKE_PACE_OK;
@@ -488,7 +543,7 @@ comp_wake_pace_decide(struct comp_wake_pace *p, uint64_t now_ns, bool app_paced)
 	if (miss != COMP_WAKE_PACE_OK) {
 		p->last_miss = miss;
 		p->good = 0;
-		const bool blamed = p->delay_ns >= COMP_WAKE_PACE_BLAME_NS;
+		const bool blamed = p->delay_ns >= COMP_WAKE_PACE_BLAME_NS && !p->miss_excused;
 		p->delay_ns = 0;
 		if (blamed) {
 			p->hold = p->hold_len;
@@ -511,7 +566,8 @@ comp_wake_pace_decide(struct comp_wake_pace *p, uint64_t now_ns, bool app_paced)
 		r.why = COMP_WAKE_PACE_HOLD;
 	}
 	if (r.why == COMP_WAKE_PACE_OK) {
-		const uint64_t tick = p->weave_ns + ((now_ns - p->weave_ns) / p->period_ns + 1) * p->period_ns;
+		const uint64_t since = now_ns > p->tick_ns ? now_ns - p->tick_ns : 0;
+		const uint64_t tick = p->tick_ns + (since / p->period_ns + 1) * p->period_ns;
 		const uint64_t spread = p->p95_ns - p->p50_ns;
 		const uint64_t need =
 		    p->p95_ns + (spread > COMP_WAKE_PACE_MARGIN_NS ? spread : COMP_WAKE_PACE_MARGIN_NS);

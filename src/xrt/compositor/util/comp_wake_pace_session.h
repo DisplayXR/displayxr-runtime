@@ -93,21 +93,22 @@ struct comp_wake_pace_diag
 	uint32_t delay_us, cost_p50_us, cost_p95_us, backoffs;
 	//! From the frame being ready to the end of its weave wait; negative = ready after it.
 	int32_t slack_p50_us, slack_p05_us;
+	uint32_t hub_wait_p50_us; //!< time behind the hub's previous weave, not in the cost
 	uint32_t tick_err_p95_us; //!< how far weaves are from the tick the delay aims before
 };
 
 #define COMP_WAKE_PACE_DIAG_FMT                                                                                        \
 	"wake_delay_us=%u wake_cost_p50_us=%u wake_cost_p95_us=%u wake_slack_p50_us=%d wake_slack_p05_us=%d "          \
-	"wake_tick_err_p95_us=%u wake_backoffs=%u"
+	"wake_hub_wait_p50_us=%u wake_tick_err_p95_us=%u wake_backoffs=%u"
 #define COMP_WAKE_PACE_DIAG_ARGS(d)                                                                                    \
-	(d).delay_us, (d).cost_p50_us, (d).cost_p95_us, (d).slack_p50_us, (d).slack_p05_us, (d).tick_err_p95_us,       \
-	    (d).backoffs
+	(d).delay_us, (d).cost_p50_us, (d).cost_p95_us, (d).slack_p50_us, (d).slack_p05_us, (d).hub_wait_p50_us,       \
+	    (d).tick_err_p95_us, (d).backoffs
 
 //! A frame ended; @p w as in @ref comp_wake_pace_commit.
 static inline struct comp_wake_pace_diag
 comp_wake_session_commit(struct comp_wake_session *ws, int64_t frame_id, const struct comp_wake_pace_weave *w)
 {
-	struct comp_wake_pace_diag d = {0, 0, 0, 0, 0, 0, 0};
+	struct comp_wake_pace_diag d = {0, 0, 0, 0, 0, 0, 0, 0};
 	if (!ws->on) {
 		return d;
 	}
@@ -118,6 +119,7 @@ comp_wake_session_commit(struct comp_wake_session *ws, int64_t frame_id, const s
 	d.cost_p95_us = (uint32_t)(ws->pace.p95_ns / 1000);
 	d.slack_p50_us = (int32_t)(comp_wake_pace_ring_pct(&ws->pace.slack, 50) / 1000);
 	d.slack_p05_us = (int32_t)(comp_wake_pace_ring_pct(&ws->pace.slack, 5) / 1000);
+	d.hub_wait_p50_us = (uint32_t)(comp_wake_pace_ring_pct(&ws->pace.behind, 50) / 1000);
 	d.tick_err_p95_us = (uint32_t)(comp_wake_pace_ring_pct(&ws->pace.tick_err, 95) / 1000);
 	d.backoffs = ws->pace.backoffs;
 	os_mutex_unlock(&ws->mutex);
@@ -138,6 +140,10 @@ comp_wake_session_wait(struct comp_wake_session *ws, int64_t frame_id, bool app_
 	const uint32_t backoffs = ws->pace.backoffs;
 	const uint32_t hold = ws->pace.hold;
 	const enum comp_wake_pace_why last_miss = ws->pace.last_miss;
+	const double miss_delay_ms = (double)ws->pace.miss_delay_ns / 1e6;
+	const double miss_blocked_ms = (double)ws->pace.miss_blocked_ns / 1e6;
+	const double miss_interval_ms = (double)ws->pace.miss_interval_ns / 1e6;
+	const double miss_slack_ms = (double)ws->pace.miss_slack_ns / 1e6;
 	os_mutex_unlock(&ws->mutex);
 
 	switch (r.event) {
@@ -149,9 +155,11 @@ comp_wake_session_wait(struct comp_wake_session *ws, int64_t frame_id, bool app_
 		break;
 	case COMP_WAKE_PACE_EVENT_BACKOFF:
 		if (backoffs <= COMP_WAKE_SESSION_BACKOFF_LOGS) {
-			U_LOG_W("Wake delay (%s): back to 0 for %u frames: %s (back-off %u, the first %u are logged)",
-			        ws->tier, hold, comp_wake_pace_why_str(r.why), backoffs,
-			        COMP_WAKE_SESSION_BACKOFF_LOGS);
+			U_LOG_W(
+			    "Wake delay (%s): back to 0 for %u frames: %s (delay %.2f ms, %.2f ms since the last tick, "
+			    "weave wait %.2f ms, ready %.2f ms before its end; back-off %u, the first %u are logged)",
+			    ws->tier, hold, comp_wake_pace_why_str(r.why), miss_delay_ms, miss_interval_ms,
+			    miss_blocked_ms, miss_slack_ms, backoffs, COMP_WAKE_SESSION_BACKOFF_LOGS);
 		}
 		break;
 	case COMP_WAKE_PACE_EVENT_REFUSED:
