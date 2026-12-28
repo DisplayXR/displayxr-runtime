@@ -465,14 +465,32 @@ missing, the hub waits for it and counts it as a hit if it lands.
   present. It leaves out the weave's GPU time after that return, which is not measured; the margin stands in
   for it with a quarter of a refresh, at least 2 ms. Slack unknown or not above the margin: no wait.
 - *Brake on expired waits:* after one, the next 16 frames do not wait, doubled up to 960 until a wait pays.
+- *Brake on frame rate:* an app that holds the refresh rate (mean weave interval within 6 % of a refresh)
+  has idle time that absorbs the wait. Any other app may wait for at most 1 % of the elapsed time, saved up
+  to 8 ms.
 - *Brake on missed vblanks:* the margin is an estimate, so each app frame's flip is checked against the
-  vblank it was on course for before the wait. 4 late flips in the last 32 frames that waited stop the
-  waiting for 600 frames, doubled up to 9600 while it recurs.
+  vblank it was on course for before the wait. Frames that waited are held against the recent late rate of
+  those that did not, each at the rate of its own time. Over the last 64 waits (at least 16), late flips
+  beyond the expected number by 6 and by four standard deviations stop the waiting for 600 frames, doubled
+  up to 9600 while it recurs. Frames around a resize are no baseline.
 - *Lock:* the wait runs under the compositor lock, right after the weave wait, which holds the same lock
   for up to 100 ms. The back buffer is acquired and the segment plan made by then, and both are valid only
   while no resize, re-home or repaint can run. Anything else that takes the lock is held up by at most the
   wait: `xrWaitFrame` / `xrBeginFrame` of an app that calls them from a second thread, a repaint tick (it
   then finds a fresh frame), a screen change. A resize and a capture run on the frame path itself.
+
+**Apps below the refresh rate.** The hit criterion stays "this frame's own copy": submit, wait and weave run
+in one `xrEndFrame` under the compositor lock, so each app frame has exactly one weave and the sequence of
+frames shown is as even as the picks, at any rate. What does not hold there is the timing:
+- the on-course vblank assumes the learned queue offset fits. While it is still being learned (about 1000
+  frames), or with a queue depth that changes, frames flip later than computed without having slipped;
+- the slack then underrates the time left when a present is queued ahead, which is safe, and overrates it
+  when the weave's GPU work is slow, which is not;
+- the weave wait has little idle time left, so a wait for the copy can lengthen the app's frame.
+
+Hence the relative vblank brake, and the frame-rate brake, which does not depend on the estimate at all: 48
+frames a second become at worst 47.5. An app whose copies always take longer than a frame never gets a hit
+and stays on the pick before the wait, as before this amendment.
 
 **Scope.** Cross-adapter bridges of the hub only. DIRECT ingress and a same-adapter staged bridge are
 unchanged. Not changed either: the D3D12 tier's own split, which also picks before its wait (it is the
@@ -484,7 +502,10 @@ disengages). D p50: a Vulkan app 16.7 → 0.0 ms, with 2450 of 2615 frames woven
 unchanged at about 58/s; the D3D11 cube 0.0 ms, 2117 of 2146 fresh. A D3D12 engine app through the hybrid
 reroute wove only 715 of 1689 fresh (p50 14.9 ms), and a viewer resized every 3 s only 188 of 2079 (p50
 16.6 ms). With the transition rule the resized viewer wove 1740 of 2094 fresh (p50 0.1 ms) and the D3D12 app
-477 of 1506 (p50 16.0 ms). **The bounded wait has not run on hardware yet.**
+477 of 1506 (p50 16.0 ms). With the wait, whose first vblank
+brake was an absolute count and tripped wrongly, that app wove 953 of 1679 fresh (p50 1.5 ms) against 311 of
+1434 (18.0 ms) with `DXR_HUB_PICK_WAIT_US=0`; its takes vary a lot, so this is no figure for the gain. All 40
+rescues took under 1 ms. **The relative brake and the frame-rate brake have not run on hardware yet.**
 
 ## References
 
