@@ -298,6 +298,27 @@ int64_t
 comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target);
 
 /*!
+ * #2337: at the end of an app frame's weave wait, note the vblank its weave is
+ * on course for. The present statistics check it a few frames later.
+ */
+void
+comp_d3d11_target_arm_vblank_check(struct comp_d3d11_target *target);
+
+//! #2337: the frame just armed waited for its copy after that.
+void
+comp_d3d11_target_tag_copy_wait(struct comp_d3d11_target *target);
+
+//! #2337: app frames whose flip was checked, by whether they waited for their copy.
+struct comp_d3d11_target_vblank_checks
+{
+	uint32_t waited, waited_late, other, other_late;
+};
+
+//! #2337: the checks since the last call.
+void
+comp_d3d11_target_take_vblank_checks(struct comp_d3d11_target *target, struct comp_d3d11_target_vblank_checks *out);
+
+/*!
  * #2564 / #2337: true while the target was resized less than half a second ago,
  * when neither the frame cadence nor a late copy says anything about load.
  */

@@ -1851,6 +1851,29 @@ comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target)
 	return g_weave_latency_d3d11.app_weave_slack_ns();
 }
 
+extern "C" void
+comp_d3d11_target_arm_vblank_check(struct comp_d3d11_target *target)
+{
+	(void)target;
+	g_weave_latency_d3d11.arm_vblank_check();
+}
+
+extern "C" void
+comp_d3d11_target_tag_copy_wait(struct comp_d3d11_target *target)
+{
+	(void)target;
+	g_weave_latency_d3d11.pending_copy_waited = true;
+}
+
+extern "C" void
+comp_d3d11_target_take_vblank_checks(struct comp_d3d11_target *target, struct comp_d3d11_target_vblank_checks *out)
+{
+	(void)target;
+	auto &l = g_weave_latency_d3d11;
+	*out = {l.vb_waited, l.vb_waited_late, l.vb_other, l.vb_other_late};
+	l.vb_waited = l.vb_waited_late = l.vb_other = l.vb_other_late = 0;
+}
+
 extern "C" bool
 comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target)
 {

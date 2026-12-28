@@ -597,7 +597,48 @@ struct weave_latency_log
 		//! against it. 0 = no horizon was computed for this weave.
 		uint64_t horizon_ns;
 		uint64_t horizon_base_qpc;
+		//! #2337: the vblank an app weave was on course for at the end of its
+		//! weave wait (0 = unknown or already checked), and whether it then
+		//! waited for its copy.
+		uint64_t vblank_qpc;
+		bool copy_waited;
 	};
+	uint64_t pending_vblank_qpc = 0; // #2337: armed by arm_vblank_check, consumed by after_present
+	bool pending_copy_waited = false;
+	//! #2337: checked app frames since the last take: did they flip on that vblank?
+	uint32_t vb_waited = 0, vb_waited_late = 0, vb_other = 0, vb_other_late = 0;
+
+	//! #2337: note the vblank a weave that starts now would make.
+	void
+	arm_vblank_check()
+	{
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		pending_vblank_qpc = scanout_qpc_for_weave_at((uint64_t)now.QuadPart);
+		pending_copy_waited = false;
+	}
+
+	//! #2337: @p flip_qpc is when present @p present_count really flipped.
+	void
+	check_vblank(UINT present_count, uint64_t flip_qpc)
+	{
+		for (int i = 0; i < ring_count; i++) {
+			pending &e = ring[(ring_head - 1 - i + 16) % 8];
+			if (e.vblank_qpc == 0 || e.present_count != present_count) {
+				continue;
+			}
+			const bool late = flip_qpc > e.vblank_qpc + refresh_period_qpc / 2;
+			if (e.copy_waited) {
+				vb_waited++;
+				vb_waited_late += late ? 1 : 0;
+			} else {
+				vb_other++;
+				vb_other_late += late ? 1 : 0;
+			}
+			e.vblank_qpc = 0;
+			return;
+		}
+	}
 	uint64_t pending_predicted_ns = 0; // armed by mark_weave, consumed by after_present
 	bool pending_repaint = false;      // #868: this weave re-wove an unchanged atlas
 	uint64_t pending_horizon_ns = 0;   // #1432: armed by predict_weave_to_scanout_ns
@@ -1962,9 +2003,15 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 				}
 			}
 			// Track for the timing loop.
-			ring[ring_head] = {present_count, qpc_weave, pending_predicted_ns, pending_repaint,
-			                   pending_horizon_ns, pending_horizon_base_qpc};
-			ring_head = (ring_head + 1) % 8;
+		        ring[ring_head] = {present_count,
+		                           qpc_weave,
+		                           pending_predicted_ns,
+		                           pending_repaint,
+		                           pending_horizon_ns,
+		                           pending_horizon_base_qpc,
+		                           pending_repaint ? 0 : pending_vblank_qpc,
+		                           pending_copy_waited};
+		        ring_head = (ring_head + 1) % 8;
 			if (ring_count < 8) {
 				ring_count++;
 			}
@@ -1980,7 +2027,9 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 			pending_repaint = false;
 			pending_horizon_ns = 0;
 			pending_horizon_base_qpc = 0;
-		}
+		        pending_vblank_qpc = 0;
+		        pending_copy_waited = false;
+	        }
 
 		DXGI_FRAME_STATISTICS stats = {};
 		if (SUCCEEDED(sc->GetFrameStatistics(&stats))) {
@@ -2100,7 +2149,15 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 			 * live run showed 100% "wrong slot" at exactly +1 period.
 			 * Walk SyncQPCTime back by the refresh-count gap to the flip.
 			 */
-			if ((hz_trace == HZ_ON || po_enabled == PO_ON) && refresh_period_qpc != 0 &&
+		        // #2337: the same walk-back for the after-the-copy-wait check.
+		        if (refresh_period_qpc != 0 && stats.SyncRefreshCount >= stats.PresentRefreshCount) {
+			        const uint64_t back =
+			            (uint64_t)(stats.SyncRefreshCount - stats.PresentRefreshCount) * refresh_period_qpc;
+			        if ((uint64_t)stats.SyncQPCTime.QuadPart > back) {
+				        check_vblank(stats.PresentCount, (uint64_t)stats.SyncQPCTime.QuadPart - back);
+			        }
+		        }
+		        if ((hz_trace == HZ_ON || po_enabled == PO_ON) && refresh_period_qpc != 0 &&
 			    stats.SyncRefreshCount >= stats.PresentRefreshCount) {
 				const uint32_t lag = stats.SyncRefreshCount - stats.PresentRefreshCount;
 				const uint64_t flip_qpc =

@@ -31,6 +31,7 @@
 #include "util/u_misc.h"
 #include "util/u_tiling.h"
 #include "util/comp_lazy_transparency.h"
+#include "util/comp_copy_wait.h" // #2337: the short wait for a copy that is just late
 #include "util/comp_late_pick.h" // #2337: the slot pick after the weave wait
 #include "util/u_image_capture.h"
 
@@ -473,6 +474,7 @@ struct comp_hub_d3d11
 	bool late_pick_on;
 	bool late_pick_engage_logged, late_pick_disengage_logged;
 	struct comp_late_pick late_pick;
+	struct comp_copy_wait copy_wait; //!< how long an app frame may wait for its own late copy
 
 	//! Panel extent, for the placement line and the bridge's plane sizing.
 	uint32_t panel_w, panel_h;
@@ -2467,11 +2469,17 @@ split_late_pick_setup(struct comp_hub_d3d11 *s)
 	const char *e = getenv("DXR_HUB_PICK_AFTER_WAIT");
 	const bool env_off = e != nullptr && e[0] == '0';
 	s->late_pick_on = !env_off && comp_xbridge_late_pick_possible(s->xbridge);
+	const uint32_t cap_us = comp_copy_wait_parse_cap_us(getenv("DXR_HUB_PICK_WAIT_US"));
+	comp_copy_wait_init(&s->copy_wait, cap_us);
 	if (s->late_pick_on) {
+		// Forget the checks of an earlier bridge.
+		struct comp_d3d11_target_vblank_checks vb = {};
+		comp_d3d11_target_take_vblank_checks(s->target, &vb);
 		U_LOG_W(
 		    "#2337 hub slot pick: AFTER the weave wait once %u frames in a row have crossed by then, else "
-		    "before it (DXR_HUB_PICK_AFTER_WAIT=0 = always before)",
-		    s->late_pick.need);
+		    "before it (DXR_HUB_PICK_AFTER_WAIT=0 = always before); a late copy is waited for up to %u us "
+		    "(DXR_HUB_PICK_WAIT_US)",
+		    s->late_pick.need, cap_us);
 	} else {
 		U_LOG_W("#2337 hub slot pick: BEFORE the weave wait (%s)", env_off ? "DXR_HUB_PICK_AFTER_WAIT=0"
 		                                                           : comp_xbridge_is_same_adapter(s->xbridge)
@@ -6567,6 +6575,28 @@ struct split_weave_slot
 	ID3D11ShaderResourceView *srv; //!< borrowed from the bridge, uncropped
 };
 
+//! #2337: the newest landed slot newer than @p than_seq that can be woven whole, into @p n and @p f.
+static void
+split_late_peek(struct comp_hub_d3d11 *s,
+                uint64_t want_gen,
+                uint64_t than_seq,
+                struct comp_late_pick_frame *f,
+                struct split_weave_slot *n)
+{
+	*n = {};
+	f->late_seq = 0;
+	uint64_t gen = 0;
+	n->slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, than_seq, &f->submitted_seq, &f->transition_seq);
+	if (n->slot >= 0 && comp_xbridge_slot_seq(s->xbridge, n->slot, &n->seq) &&
+	    comp_xbridge_slot_layout(s->xbridge, n->slot, &gen, &n->cw, &n->ch) && gen == want_gen &&
+	    n->cw >= s->gen_cols && n->ch >= s->gen_rows) {
+		n->srv = static_cast<ID3D11ShaderResourceView *>(comp_xbridge_get_srv(s->xbridge, n->slot));
+	}
+	if (n->srv != nullptr) {
+		f->late_seq = n->seq;
+	}
+}
+
 /*
  * #2337: the second look, after the weave wait of an APP frame.
  *
@@ -6579,8 +6609,14 @@ struct split_weave_slot
  *
  * The caller holds the compositor lock across the submit, the wait and this, so
  * no slot is refilled meanwhile. Same layout generation only, so the tile grid
- * the pre-wait half took is the one the new slot was painted with. Non-blocking; a slot that cannot be
- * woven whole is declined and the pre-wait pick stands.
+ * the pre-wait half took is the one the new slot was painted with. A slot that
+ * cannot be woven whole is declined and the pre-wait pick stands.
+ *
+ * May block for the copy, at most DXR_HUB_PICK_WAIT_US (2 ms) and only with time
+ * to spare before the vblank. Under the compositor lock, like the weave wait
+ * before it (which may take 100 ms): the acquired back buffer, the segment plan
+ * and the slots looked up above are only valid while no resize, re-home or
+ * repaint can run. No hub mutex is held.
  *
  * @return true when @p ws was replaced; the caller then re-derives everything
  *         it took from the old one.
@@ -6596,21 +6632,53 @@ split_late_pick(
 	f.resizing = comp_d3d11_target_in_resize_hold(s->target);
 
 	struct split_weave_slot n = {};
-	uint64_t gen = 0;
-	n.slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, ws->seq, &f.submitted_seq, &f.transition_seq);
-	if (n.slot >= 0 && comp_xbridge_slot_seq(s->xbridge, n.slot, &n.seq) &&
-	    comp_xbridge_slot_layout(s->xbridge, n.slot, &gen, &n.cw, &n.ch) && gen == want_gen &&
-	    n.cw >= s->gen_cols && n.ch >= s->gen_rows) {
-		n.srv = static_cast<ID3D11ShaderResourceView *>(comp_xbridge_get_srv(s->xbridge, n.slot));
+	split_late_peek(s, want_gen, ws->seq, &f, &n);
+
+	/*
+	 * This frame's own copy is missing: usually by a fraction of a millisecond,
+	 * with several to spare before the vblank. Wait for it, briefly
+	 * (comp_copy_wait.h: how long, and when not). First book how the earlier
+	 * waits turned out on the glass.
+	 */
+	struct comp_copy_wait_stats *st = comp_xbridge_copy_wait_stats(s->xbridge);
+	struct comp_d3d11_target_vblank_checks vb = {};
+	comp_d3d11_target_take_vblank_checks(s->target, &vb);
+	st->waited_shown += vb.waited;
+	st->waited_slipped += vb.waited_late;
+	st->other_shown += vb.other;
+	st->other_slipped += vb.other_late;
+	for (uint32_t i = 0; i < vb.waited; i++) {
+		if (comp_copy_wait_shown(&s->copy_wait, i < vb.waited_late)) {
+			if (st->stops++ == 0) {
+				U_LOG_W(
+				    "#2337 hub slot pick: frames that waited for their copy missed their vblank, no "
+				    "such wait for %u frames (logged once)",
+				    s->copy_wait.hold);
+			}
+		}
 	}
-	if (n.srv != nullptr) {
-		f.late_seq = n.seq;
+	comp_copy_wait_frame(&s->copy_wait);
+	comp_d3d11_target_arm_vblank_check(s->target);
+
+	struct comp_copy_wait_note cw = {};
+	cw.slack_ns = -1;
+	cw.missing = comp_late_pick_copy_missing(&s->late_pick, &f);
+	if (cw.missing) {
+		cw.slack_ns = comp_d3d11_target_get_weave_slack_ns(s->target);
+		const uint64_t budget_ns = comp_copy_wait_budget(
+		    &s->copy_wait, cw.slack_ns, comp_d3d11_target_get_display_period_ns(s->target), &cw.verdict);
+		if (budget_ns > 0) {
+			if (comp_xbridge_wait_copy(s->xbridge, f.frame_seq, budget_ns, &cw.waited_ns)) {
+				split_late_peek(s, want_gen, ws->seq, &f, &n);
+			}
+			cw.rescued = f.late_seq == f.frame_seq;
+			comp_copy_wait_done(&s->copy_wait, cw.rescued);
+			comp_d3d11_target_tag_copy_wait(s->target);
+		}
 	}
 
 	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
-	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns,
-	                            r.evidence == COMP_LATE_PICK_MISS ? comp_d3d11_target_get_weave_slack_ns(s->target)
-	                                                              : -1);
+	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns, &cw);
 
 	// The first of each per bridge; the totals are in the bridge's end lines.
 	if (r.event == COMP_LATE_PICK_EVENT_ENGAGED && !s->late_pick_engage_logged) {
