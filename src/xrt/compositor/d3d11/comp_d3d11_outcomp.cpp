@@ -126,6 +126,22 @@ outcomp_uv_scale(void *srv_ptr, uint32_t region_w, uint32_t region_h, float out_
 /*!
  * The output composite unit.
  */
+/*!
+ * One alpha probe's private target and its ring of occlusion queries. Two of
+ * them: the atlas probe and the 2D-plane probe judge different content on
+ * different frames, so their verdicts must not share a ring.
+ */
+struct outcomp_probe
+{
+	ID3D11Texture2D *tex;
+	ID3D11RenderTargetView *rtv;
+	uint32_t w, h;
+	ID3D11Query *q[4];
+	bool pending[4];
+	uint32_t head; //!< next slot to record into
+	uint32_t tail; //!< oldest slot that may be pending
+};
+
 struct comp_d3d11_outcomp
 {
 	//! BORROWED device/context — the caller outlives this unit and owns the
@@ -189,14 +205,14 @@ struct comp_d3d11_outcomp
 	ID3D11PixelShader *probe_ps;
 	ID3D11Buffer *probe_cb;
 	ID3D11SamplerState *probe_sampler;
-	ID3D11Texture2D *probe_tex;
-	ID3D11RenderTargetView *probe_rtv;
-	uint32_t probe_w, probe_h;
-	ID3D11Query *probe_q[4];
-	bool probe_pending[4];
-	uint32_t probe_head; //!< next slot to record into
-	uint32_t probe_tail; //!< oldest slot that may be pending
+	struct outcomp_probe probe;
 	bool probe_failed;
+
+	//! The 2D plane's twin (@ref comp_d3d11_outcomp_plane_probe_record), on
+	//! the shared vertex shader and constant buffer. Same create rule.
+	ID3D11PixelShader *plane_probe_ps;
+	struct outcomp_probe plane_probe;
+	bool plane_probe_failed;
 };
 
 #define SAFE_RELEASE(p)                                                                                                \
@@ -206,6 +222,16 @@ struct comp_d3d11_outcomp
 			(p) = nullptr;                                                                                 \
 		}                                                                                                      \
 	} while (0)
+
+static void
+outcomp_probe_release(struct outcomp_probe *pr)
+{
+	for (int i = 0; i < 4; i++) {
+		SAFE_RELEASE(pr->q[i]);
+	}
+	SAFE_RELEASE(pr->rtv);
+	SAFE_RELEASE(pr->tex);
+}
 
 static xrt_result_t
 outcomp_compile_shader(const char *source, const char *entry, const char *target, ID3DBlob **out_blob)
@@ -428,11 +454,9 @@ comp_d3d11_outcomp_destroy(struct comp_d3d11_outcomp **outcomp_ptr)
 		}
 	}
 
-	for (int i = 0; i < 4; i++) {
-		SAFE_RELEASE(oc->probe_q[i]);
-	}
-	SAFE_RELEASE(oc->probe_rtv);
-	SAFE_RELEASE(oc->probe_tex);
+	outcomp_probe_release(&oc->plane_probe);
+	SAFE_RELEASE(oc->plane_probe_ps);
+	outcomp_probe_release(&oc->probe);
 	SAFE_RELEASE(oc->probe_sampler);
 	SAFE_RELEASE(oc->probe_cb);
 	SAFE_RELEASE(oc->probe_ps);
@@ -863,6 +887,65 @@ float4 PSMain(VSOut i) : SV_Target
 }
 )";
 
+/*
+ * The 2D plane's probe. What the window shows see-through after the masked
+ * composite over an OPAQUE weave (masked_composite.hlsl, no flatten): LERP
+ * outputs M * 1 + (1 - M) * a and ZONES a + (1 - a) * M, so in both modes
+ * 1 - alpha = (1 - M) * (1 - a). The plane's own alpha is not enough: it is 0
+ * wherever no 2D layer was drawn, also where the mask shows the weave.
+ *
+ * Per texel, not averaged: a 2D band that ends exactly where the mask turns to
+ * the weave has a = 0 and M = 0 in neighbouring texels, and the product of two
+ * averages would call that edge see-through. Each input is addressed as the
+ * composite addresses it: the plane by pixel, the mask stretched to the region.
+ */
+static const char *plane_probe_ps_source = R"(
+cbuffer PlaneProbeParams : register(b0)
+{
+	uint2 region;      // composite region, px
+	float2 inv_region; // 1 / region
+	float4 pad;
+};
+Texture2D twod : register(t0);
+Texture2D mask : register(t1);
+SamplerState pt : register(s0);
+
+struct VSOut
+{
+	float4 pos : SV_Position;
+	float2 uv : TEXCOORD0;
+};
+
+float4 PSMain(VSOut i) : SV_Target
+{
+	int2 base = int2(i.pos.xy) * 4;
+	int2 last = int2(region) - 1;
+	float t = 0.0;
+	[unroll] for (int y = 0; y < 4; y++)
+	{
+		[unroll] for (int x = 0; x < 4; x++)
+		{
+			int2 p = min(base + int2(x, y), last);
+			float a = twod.Load(int3(p, 0)).a;
+			[branch] if (a < 0.998)
+			{
+				float M = saturate(mask.SampleLevel(pt, (float2(p) + 0.5) * inv_region, 0).r);
+				t = max(t, (1.0 - M) * (1.0 - a));
+			}
+		}
+	}
+	clip(t - 0.00196); // half an 8-bit step: less rounds to an alpha of 255
+	return float4(1.0, 1.0, 1.0, 1.0);
+}
+)";
+
+struct PlaneProbeParams
+{
+	uint32_t region[2];
+	float inv_region[2];
+	float pad[4];
+};
+
 struct ProbeParams
 {
 	float uv_scale[2];
@@ -870,6 +953,19 @@ struct ProbeParams
 	float uv_max[2];
 	float pad[2];
 };
+
+static_assert(sizeof(PlaneProbeParams) == sizeof(ProbeParams), "the two probes share one constant buffer");
+
+static HRESULT
+outcomp_probe_create_queries(struct comp_d3d11_outcomp *oc, struct outcomp_probe *pr)
+{
+	HRESULT hr = S_OK;
+	for (int i = 0; SUCCEEDED(hr) && i < 4; i++) {
+		D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
+		hr = oc->dev->CreateQuery(&qd, &pr->q[i]);
+	}
+	return hr;
+}
 
 static bool
 outcomp_probe_init(struct comp_d3d11_outcomp *oc)
@@ -910,9 +1006,8 @@ outcomp_probe_init(struct comp_d3d11_outcomp *oc)
 		sd.MaxLOD = D3D11_FLOAT32_MAX;
 		hr = oc->dev->CreateSamplerState(&sd, &oc->probe_sampler);
 	}
-	for (int i = 0; SUCCEEDED(hr) && i < 4; i++) {
-		D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
-		hr = oc->dev->CreateQuery(&qd, &oc->probe_q[i]);
+	if (SUCCEEDED(hr)) {
+		hr = outcomp_probe_create_queries(oc, &oc->probe);
 	}
 	if (FAILED(hr)) {
 		U_LOG_E("D3D11 outcomp: alpha probe unavailable (0x%08x)", (unsigned)hr);
@@ -920,6 +1015,105 @@ outcomp_probe_init(struct comp_d3d11_outcomp *oc)
 		return false;
 	}
 	oc->probe_failed = false;
+	return true;
+}
+
+//! Make @p pr's private target cover @p content_w x @p content_h at one pixel per 4x4 block.
+static bool
+outcomp_probe_ensure_target(struct comp_d3d11_outcomp *oc,
+                            struct outcomp_probe *pr,
+                            uint32_t content_w,
+                            uint32_t content_h)
+{
+	const uint32_t pw = (content_w + 3) / 4;
+	const uint32_t ph = (content_h + 3) / 4;
+	if (pr->tex != nullptr && pr->w == pw && pr->h == ph) {
+		return true;
+	}
+	SAFE_RELEASE(pr->rtv);
+	SAFE_RELEASE(pr->tex);
+	D3D11_TEXTURE2D_DESC d = {};
+	d.Width = pw;
+	d.Height = ph;
+	d.MipLevels = 1;
+	d.ArraySize = 1;
+	d.Format = DXGI_FORMAT_R8_UNORM;
+	d.SampleDesc.Count = 1;
+	d.Usage = D3D11_USAGE_DEFAULT;
+	d.BindFlags = D3D11_BIND_RENDER_TARGET;
+	if (FAILED(oc->dev->CreateTexture2D(&d, nullptr, &pr->tex)) ||
+	    FAILED(oc->dev->CreateRenderTargetView(pr->tex, nullptr, &pr->rtv))) {
+		SAFE_RELEASE(pr->rtv);
+		SAFE_RELEASE(pr->tex);
+		return false;
+	}
+	pr->w = pw;
+	pr->h = ph;
+	return true;
+}
+
+//! The probe draw: @p params into the shared constant buffer, @p ps over @p
+//! srvs into @p pr's target, under its next query (the caller checked it is free).
+static bool
+outcomp_probe_draw(struct comp_d3d11_outcomp *oc,
+                   struct outcomp_probe *pr,
+                   ID3D11PixelShader *ps,
+                   ID3D11SamplerState *sampler,
+                   const void *params,
+                   ID3D11ShaderResourceView *const *srvs,
+                   uint32_t srv_count)
+{
+	ID3D11DeviceContext *ctx = oc->ctx;
+	D3D11_MAPPED_SUBRESOURCE m = {};
+	if (FAILED(ctx->Map(oc->probe_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+		return false;
+	}
+	memcpy(m.pData, params, sizeof(ProbeParams));
+	ctx->Unmap(oc->probe_cb, 0);
+
+	D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)pr->w, (float)pr->h, 0.0f, 1.0f};
+	ctx->OMSetRenderTargets(1, &pr->rtv, nullptr);
+	ctx->RSSetViewports(1, &vp);
+	ctx->OMSetBlendState(oc->blend_opaque, nullptr, 0xffffffffu);
+	ctx->OMSetDepthStencilState(oc->depth_stencil_state, 0);
+	ctx->RSSetState(oc->rasterizer_state);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->IASetInputLayout(nullptr);
+	ctx->VSSetShader(oc->probe_vs, nullptr, 0);
+	ctx->PSSetShader(ps, nullptr, 0);
+	ctx->PSSetConstantBuffers(0, 1, &oc->probe_cb);
+	ctx->PSSetSamplers(0, 1, &sampler);
+	ctx->PSSetShaderResources(0, srv_count, srvs);
+
+	const uint32_t slot = pr->head % 4;
+	ctx->Begin(pr->q[slot]);
+	ctx->Draw(3, 0);
+	ctx->End(pr->q[slot]);
+	pr->pending[slot] = true;
+	pr->head++;
+
+	ID3D11ShaderResourceView *none_srv[2] = {nullptr, nullptr};
+	ctx->PSSetShaderResources(0, srv_count, none_srv);
+	ID3D11RenderTargetView *none_rtv = nullptr;
+	ctx->OMSetRenderTargets(1, &none_rtv, nullptr);
+	return true;
+}
+
+//! The oldest finished verdict of @p pr, if any. Never blocks, never flushes.
+static bool
+outcomp_probe_read(struct comp_d3d11_outcomp *oc, struct outcomp_probe *pr, uint64_t *out_transparent_blocks)
+{
+	const uint32_t slot = pr->tail % 4;
+	if (pr->tail == pr->head || !pr->pending[slot]) {
+		return false;
+	}
+	UINT64 samples = 0;
+	if (oc->ctx->GetData(pr->q[slot], &samples, sizeof(samples), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+		return false;
+	}
+	pr->pending[slot] = false;
+	pr->tail++;
+	*out_transparent_blocks = (uint64_t)samples;
 	return true;
 }
 
@@ -936,8 +1130,7 @@ comp_d3d11_outcomp_alpha_probe_record(struct comp_d3d11_outcomp *oc, void *srv_p
 	if (oc == nullptr || srv == nullptr || content_w == 0 || content_h == 0 || !outcomp_probe_init(oc)) {
 		return;
 	}
-	const uint32_t slot = oc->probe_head % 4;
-	if (oc->probe_pending[slot]) {
+	if (oc->probe.pending[oc->probe.head % 4]) {
 		return; // four verdicts unread: skip this frame rather than reuse a live query
 	}
 	ID3D11Resource *res = nullptr;
@@ -962,70 +1155,19 @@ comp_d3d11_outcomp_alpha_probe_record(struct comp_d3d11_outcomp *oc, void *srv_p
 	if (content_h > td.Height) {
 		content_h = td.Height;
 	}
-	const uint32_t pw = (content_w + 3) / 4;
-	const uint32_t ph = (content_h + 3) / 4;
-	if (oc->probe_tex == nullptr || oc->probe_w != pw || oc->probe_h != ph) {
-		SAFE_RELEASE(oc->probe_rtv);
-		SAFE_RELEASE(oc->probe_tex);
-		D3D11_TEXTURE2D_DESC d = {};
-		d.Width = pw;
-		d.Height = ph;
-		d.MipLevels = 1;
-		d.ArraySize = 1;
-		d.Format = DXGI_FORMAT_R8_UNORM;
-		d.SampleDesc.Count = 1;
-		d.Usage = D3D11_USAGE_DEFAULT;
-		d.BindFlags = D3D11_BIND_RENDER_TARGET;
-		if (FAILED(oc->dev->CreateTexture2D(&d, nullptr, &oc->probe_tex)) ||
-		    FAILED(oc->dev->CreateRenderTargetView(oc->probe_tex, nullptr, &oc->probe_rtv))) {
-			SAFE_RELEASE(oc->probe_rtv);
-			SAFE_RELEASE(oc->probe_tex);
-			return;
-		}
-		oc->probe_w = pw;
-		oc->probe_h = ph;
-	}
-
-	ID3D11DeviceContext *ctx = oc->ctx;
-	D3D11_MAPPED_SUBRESOURCE m = {};
-	if (FAILED(ctx->Map(oc->probe_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+	if (!outcomp_probe_ensure_target(oc, &oc->probe, content_w, content_h)) {
 		return;
 	}
-	auto *p = static_cast<ProbeParams *>(m.pData);
+
+	struct ProbeParams p = {};
 	// Probe pixel centre (i + 0.5) / pw -> atlas texel 4 * i + 2: block centre.
-	p->uv_scale[0] = (float)(pw * 4) / (float)td.Width;
-	p->uv_scale[1] = (float)(ph * 4) / (float)td.Height;
-	p->texel[0] = 1.0f / (float)td.Width;
-	p->texel[1] = 1.0f / (float)td.Height;
-	p->uv_max[0] = ((float)content_w - 0.5f) / (float)td.Width;
-	p->uv_max[1] = ((float)content_h - 0.5f) / (float)td.Height;
-	p->pad[0] = p->pad[1] = 0.0f;
-	ctx->Unmap(oc->probe_cb, 0);
-
-	D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)pw, (float)ph, 0.0f, 1.0f};
-	ctx->OMSetRenderTargets(1, &oc->probe_rtv, nullptr);
-	ctx->RSSetViewports(1, &vp);
-	ctx->OMSetBlendState(oc->blend_opaque, nullptr, 0xffffffffu);
-	ctx->OMSetDepthStencilState(oc->depth_stencil_state, 0);
-	ctx->RSSetState(oc->rasterizer_state);
-	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	ctx->IASetInputLayout(nullptr);
-	ctx->VSSetShader(oc->probe_vs, nullptr, 0);
-	ctx->PSSetShader(oc->probe_ps, nullptr, 0);
-	ctx->PSSetConstantBuffers(0, 1, &oc->probe_cb);
-	ctx->PSSetSamplers(0, 1, &oc->probe_sampler);
-	ctx->PSSetShaderResources(0, 1, &srv);
-
-	ctx->Begin(oc->probe_q[slot]);
-	ctx->Draw(3, 0);
-	ctx->End(oc->probe_q[slot]);
-	oc->probe_pending[slot] = true;
-	oc->probe_head++;
-
-	ID3D11ShaderResourceView *none_srv = nullptr;
-	ctx->PSSetShaderResources(0, 1, &none_srv);
-	ID3D11RenderTargetView *none_rtv = nullptr;
-	ctx->OMSetRenderTargets(1, &none_rtv, nullptr);
+	p.uv_scale[0] = (float)(oc->probe.w * 4) / (float)td.Width;
+	p.uv_scale[1] = (float)(oc->probe.h * 4) / (float)td.Height;
+	p.texel[0] = 1.0f / (float)td.Width;
+	p.texel[1] = 1.0f / (float)td.Height;
+	p.uv_max[0] = ((float)content_w - 0.5f) / (float)td.Width;
+	p.uv_max[1] = ((float)content_h - 0.5f) / (float)td.Height;
+	(void)outcomp_probe_draw(oc, &oc->probe, oc->probe_ps, oc->probe_sampler, &p, &srv, 1);
 }
 
 extern "C" bool
@@ -1034,16 +1176,68 @@ comp_d3d11_outcomp_alpha_probe_read(struct comp_d3d11_outcomp *oc, uint64_t *out
 	if (oc == nullptr || out_transparent_blocks == nullptr || oc->probe_ps == nullptr) {
 		return false;
 	}
-	const uint32_t slot = oc->probe_tail % 4;
-	if (oc->probe_tail == oc->probe_head || !oc->probe_pending[slot]) {
+	return outcomp_probe_read(oc, &oc->probe, out_transparent_blocks);
+}
+
+static bool
+outcomp_plane_probe_init(struct comp_d3d11_outcomp *oc)
+{
+	if (oc->plane_probe_ps != nullptr) {
+		return true;
+	}
+	// The vertex shader and the constant buffer are the atlas probe's.
+	if (oc->plane_probe_failed || !outcomp_probe_init(oc)) {
 		return false;
 	}
-	UINT64 samples = 0;
-	if (oc->ctx->GetData(oc->probe_q[slot], &samples, sizeof(samples), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+	oc->plane_probe_failed = true; // cleared on full success
+	HRESULT hr = outcomp_probe_create_queries(oc, &oc->plane_probe);
+	ID3DBlob *psb = nullptr;
+	if (SUCCEEDED(hr) && outcomp_compile_shader(plane_probe_ps_source, "PSMain", "ps_5_0", &psb) != XRT_SUCCESS) {
+		hr = E_FAIL;
+	}
+	if (SUCCEEDED(hr)) {
+		hr = oc->dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr,
+		                                &oc->plane_probe_ps);
+	}
+	SAFE_RELEASE(psb);
+	if (FAILED(hr)) {
+		U_LOG_E("D3D11 outcomp: 2D-plane alpha probe unavailable (0x%08x)", (unsigned)hr);
+		SAFE_RELEASE(oc->plane_probe_ps); // the "ready" marker
 		return false;
 	}
-	oc->probe_pending[slot] = false;
-	oc->probe_tail++;
-	*out_transparent_blocks = (uint64_t)samples;
+	oc->plane_probe_failed = false;
 	return true;
+}
+
+extern "C" bool
+comp_d3d11_outcomp_plane_probe_record(
+    struct comp_d3d11_outcomp *oc, void *twod_srv, void *mask_srv, uint32_t region_w, uint32_t region_h)
+{
+	if (oc == nullptr || twod_srv == nullptr || mask_srv == nullptr || region_w == 0 || region_h == 0 ||
+	    !outcomp_plane_probe_init(oc)) {
+		return false;
+	}
+	if (oc->plane_probe.pending[oc->plane_probe.head % 4] ||
+	    !outcomp_probe_ensure_target(oc, &oc->plane_probe, region_w, region_h)) {
+		return false;
+	}
+	struct PlaneProbeParams p = {};
+	p.region[0] = region_w;
+	p.region[1] = region_h;
+	p.inv_region[0] = 1.0f / (float)region_w;
+	p.inv_region[1] = 1.0f / (float)region_h;
+	ID3D11ShaderResourceView *srvs[2] = {
+	    static_cast<ID3D11ShaderResourceView *>(twod_srv),
+	    static_cast<ID3D11ShaderResourceView *>(mask_srv),
+	};
+	return outcomp_probe_draw(oc, &oc->plane_probe, oc->plane_probe_ps, oc->sampler_point, &p, srvs, 2);
+}
+
+extern "C" bool
+comp_d3d11_outcomp_plane_probe_read(struct comp_d3d11_outcomp *oc, uint64_t *out_transparent_blocks)
+{
+	if (oc == nullptr || out_transparent_blocks == nullptr || oc->plane_probe_ps == nullptr) {
+		return false;
+	}
+	return outcomp_probe_read(oc, &oc->plane_probe, out_transparent_blocks);
 }
