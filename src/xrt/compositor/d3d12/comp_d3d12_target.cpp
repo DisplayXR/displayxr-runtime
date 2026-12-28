@@ -426,7 +426,7 @@ comp_d3d12_target_create(void *hwnd,
 
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create swapchain: 0x%08x", hr);
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return XRT_ERROR_D3D;
@@ -438,7 +438,7 @@ comp_d3d12_target_create(void *hwnd,
 	swapchain1->Release();
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to get IDXGISwapChain3: 0x%08x", hr);
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return XRT_ERROR_D3D;
@@ -519,7 +519,7 @@ comp_d3d12_target_create(void *hwnd,
 		if (target->dcomp_target != nullptr) target->dcomp_target->Release();
 		if (target->dcomp_device != nullptr) target->dcomp_device->Release();
 		target->swapchain->Release();
-		comp_child_window_win_destroy(&target->child_ctx);
+		comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 		target->rtv_heap->Release();
 		delete target;
 		return xret;
@@ -577,7 +577,7 @@ comp_d3d12_target_destroy(struct comp_d3d12_target **target_ptr)
 		target->swapchain->Release();
 	}
 
-	comp_child_window_win_destroy(&target->child_ctx);
+	comp_child_window_win_destroy(&target->child_ctx, "target destroyed");
 
 	delete target;
 	*target_ptr = nullptr;
