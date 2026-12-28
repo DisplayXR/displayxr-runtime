@@ -445,13 +445,13 @@ comp_d3d12_target_create(void *hwnd,
 	}
 
 	// A fresh chain, waitable or not, has no presentation mode and no present
-	// queue yet: the horizon's known terms start from "unknown" (#2564, #1435).
-	g_lw_stage2_d3d12.reset();
+	// queue yet: the horizon's known terms start from "unknown" (#1435).
 	g_weave_latency_d3d12.chain_terms_reset();
 	if ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
 		const int lat = g_lw_gov_d3d12.base_latency();
-		// #2564: a fresh chain owes no tokens.
+		// #2564: a fresh chain owes no tokens and has no presentation mode yet.
 		g_lw_ledger_d3d12.reset();
+		g_lw_stage2_d3d12.reset();
 		g_lw_ledger_d3d12.apply(target->swapchain, lat);
 		target->frame_latency_waitable = target->swapchain->GetFrameLatencyWaitableObject();
 		U_LOG_W("Late-weave: D3D12 swapchain waitable, max latency %d%s (waitable=%p)", lat,
@@ -809,6 +809,9 @@ comp_d3d12_target_weave_mark(struct comp_d3d12_target *target, uint64_t predicte
 				        g_lw_gov_d3d12.period_ns / 1e6);
 			}
 		}
+		// The horizon of this weave: the offset learned at another depth is not
+		// this depth's.
+		g_weave_latency_d3d12.po_set_depth(g_lw_gov_d3d12.effective);
 	}
 }
 
@@ -954,9 +957,7 @@ comp_d3d12_target_present(struct comp_d3d12_target *target, uint32_t sync_interv
 	// follows the window instead of being learned ~17 s late; and, on a chain
 	// that scans out directly, the present queue as a known bound.
 	if (SUCCEEDED(hr)) {
-		const int chain_mode = g_lw_stage2_d3d12.probe(target->swapchain, "d3d12");
-		g_weave_latency_d3d12.po_set_mode_periods(chain_mode == 1 ? 1 : 0);
-		g_weave_latency_d3d12.q_set_direct(chain_mode == 0 && sync_interval != 0);
+		g_weave_latency_d3d12.note_chain_mode(target->swapchain, sync_interval != 0);
 	}
 	if (SUCCEEDED(hr) && target->frame_latency_waitable != nullptr) {
 		target->swapchain->GetLastPresentCount(&target->last_present_count);

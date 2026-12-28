@@ -29,7 +29,6 @@
 #include <cstdint>
 #include <windows.h>
 #include <dxgi.h>
-#include <atomic>
 #include <dxgi1_3.h> // #2564: IDXGISwapChainMedia (late_weave_stage2_gate)
 
 #include "comp_late_weave_lookahead.h"
@@ -109,7 +108,7 @@ struct weave_latency_log
 	uint32_t hz_wrong_slot = 0;
 	uint64_t hz_abs_err_sum_ns = 0;
 	int64_t hz_err_sum_ns = 0;    // signed, to see a systematic bias
-	int hz_depth = 0;             // governor depth at the last present (0 = no governor)
+	int hz_depth = 0;             // queue depth of the chain (po_set_depth; 0 = not told)
 	uint32_t hz_depth_changes = 0;
 	//! Join coverage + present gap (Arc-box leg, 2026-09-11): how many horizons
 	//! were ARMED in the window vs how many RESOLVED, and the distance between
@@ -304,6 +303,8 @@ struct weave_latency_log
 				// happened to see, not from the pipeline. Honest value = 0.
 				// Not counted as a numbered change; the WARN above is it.
 				po_applied = 0;
+				q_start = 0; // same for the owner's start value
+				po_forget_states();
 				po_clamp_logged = false; // unlearned off the cap: a re-climb may log again
 			}
 			po_win_n = 0; // burst observations must not linger into a later allowed window
@@ -330,6 +331,7 @@ struct weave_latency_log
 		// Coverage bookkeeping only: the verdict closes on the ARMED count,
 		// in predict_weave_to_scanout_ns. See po_epoch_close.
 		po_cov_resolved++;
+		po_state_obs++;
 		if (po_win_n < 32) {
 			po_win_n++;
 			return; // decide only on a full window
@@ -340,9 +342,6 @@ struct weave_latency_log
 			// torn reset would read ~2^64 and disable the rate limit for the
 			// life of the struct. One line to make that impossible.
 			po_last_change_armed = po_armed_total;
-		}
-		if (!po_coverage_ok || po_armed_total - po_last_change_armed < PO_EPOCH_ARMED) {
-			return; // no cover for this arm, or the last step is too recent
 		}
 		uint32_t hist[7] = {0, 0, 0, 0, 0, 0, 0};
 		for (uint32_t i = 0; i < 32; i++) {
@@ -355,8 +354,20 @@ struct weave_latency_log
 			}
 		}
 		const int m = mode_i - 2;
-		if (m == 0 || hist[mode_i] < 24) {
-			return; // locked, or not yet a clear majority
+		if (hist[mode_i] < 24) {
+			return; // not yet a clear majority
+		}
+		if (m == 0) {
+			// Locked. Seen long enough, this is the offset of this state.
+			if (po_state_obs >= PO_VERIFY_OBS && !po_refused) {
+				*po_state_slot() = {true, (int8_t)po_applied};
+				po_recheck = false;
+			}
+			return;
+		}
+		if (!po_coverage_ok ||
+		    (po_armed_total - po_last_change_armed < PO_EPOCH_ARMED && !po_recheck)) {
+			return; // no cover for this arm, or the last step is too recent
 		}
 		/*
 		 * One period per change. The mode's SIGN is evidence; its
@@ -389,12 +400,13 @@ struct weave_latency_log
 		if (cap > 4) {
 			cap = 4;
 		}
-		// Both bounds are on the TOTAL handed (mode term + learned offset).
-		if (next + po_mode < 0) {
-			next = -po_mode;
+		// Both bounds are on the TOTAL handed (known terms + learned offset).
+		const int known = po_known();
+		if (next + known < 0) {
+			next = -known;
 		}
-		if (next + po_mode > cap) {
-			next = cap - po_mode;
+		if (next + known > cap) {
+			next = cap - known;
 		}
 		if (next == po_applied) {
 			// Clamped. Drop the window rather than re-fire every frame, and
@@ -421,6 +433,8 @@ struct weave_latency_log
 		po_applied = next;
 		po_changes++;
 		po_last_change_armed = po_armed_total;
+		po_recheck = false;
+		po_state_obs = 0;
 		po_win_n = 0; // re-measure against the new value
 		if (next < cap) {
 			po_clamp_logged = false; // left the cap: a later re-climb to it may log again
@@ -508,28 +522,48 @@ struct weave_latency_log
 	 * Whole periods the chain's PRESENTATION MODE adds between the vblank the
 	 * grid snap names and the one the frame is really shown at: 1 while DWM
 	 * composes the chain, 0 while it scans out directly (OVERLAY / independent
-	 * flip). Known, not learned: the chain's owner reads the mode from
-	 * IDXGISwapChainMedia (late_weave_stage2_gate) and passes it here on every
-	 * present, so the horizon is right from the first composed frame and
-	 * follows the window when the mode changes (full screen <-> windowed, a
-	 * chain switch, something drawn over the window).
+	 * flip). Known, not learned: read from the chain after every present
+	 * (note_chain_mode), so the horizon follows the window when the mode
+	 * changes (full screen <-> windowed, a chain switch, something drawn over
+	 * the window).
 	 *
 	 * Without it the offset loop had to learn this period like any other, and
 	 * its first decision waits for its first coverage verdict (PO_EPOCH_ARMED
 	 * armed horizons, ~17 s at 60/s): measured on a composed chain
 	 * (2026-12-22, in-process hub, 4K 60 Hz), the flip came 33.2 ms after the
 	 * weave while the horizon handed was 16.5 ms, on every frame until the
-	 * loop stepped. Every window DWM composes started that way, and went
-	 * through it again in the other direction on every mode change.
+	 * loop stepped.
+	 *
+	 * The horizon has its OWN reading of the mode and does not use the verdict
+	 * of late_weave_stage2_gate. That verdict is made for a wait that must
+	 * never run on a composed chain: one composed reading decides it at once,
+	 * and the way back takes up to 1 s (its rate limit) plus 30 direct
+	 * readings. An opaque chain that is composed for its first frames was
+	 * therefore called composed for 1.5 s (measured 2026-12-28, every run),
+	 * and a horizon that followed it was a period too long for most of them.
+	 * Here a mode counts after HM_CONFIRM shown presents in a row said so, the
+	 * same in both directions: a shorter run never moves the horizon.
 	 *
 	 * The loop still runs on top and scores what was handed, so it learns only
-	 * what is left (queue depth). It may also take this term back
-	 * (`po_applied` down to -po_mode, never a total below 0) on a system where
-	 * a composed chain does not cost the period.
-	 * DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns the term off.
+	 * what is left. It may also take this term back (`po_applied` below 0,
+	 * never a total below 0) on a system where a composed chain does not cost
+	 * the period. DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns the term off.
 	 */
 	int po_mode = 0;
 	bool po_mode_logged = false;
+	enum hm_mode_value // zero must read "unknown": the service zero-fills this struct
+	{
+		HM_UNKNOWN = 0,
+		HM_DIRECT = 1,
+		HM_COMPOSED = 2,
+	};
+	int hm_mode = HM_UNKNOWN;      // confirmed
+	int hm_candidate = HM_UNKNOWN; // what the newest readings say
+	uint32_t hm_run = 0;           // how many in a row
+	uint32_t hm_last_pc = 0;       // PresentCount of the newest reading
+	static constexpr uint32_t HM_CONFIRM = 4;
+	uint32_t hz_rd_direct = 0;   // trace: raw readings in the window
+	uint32_t hz_rd_composed = 0; // trace: raw readings in the window
 
 	//! False only under DXR_DP_FORWARD_HORIZON_COMPOSED=0.
 	static bool
@@ -543,6 +577,95 @@ struct weave_latency_log
 		return enabled != 0;
 	}
 
+	/*!
+	 * The learned offset belongs to an OPERATING STATE of the chain: its
+	 * presentation mode and its queue depth (the governor's level). The loop
+	 * takes one step per PO_EPOCH_ARMED armed horizons, so an offset learned
+	 * for one state used to be handed for up to ~17 s in the next one. Measured
+	 * 2026-12-28 on a composed chain: the governor went 1 -> 2, the loop
+	 * learned the queued frame (+1, right at depth 2), the governor came back
+	 * to 1 and every weave was handed 16.7 ms too much for 7 s.
+	 *
+	 * So on a change of state:
+	 *  - the offset VERIFIED in the state that is entered comes back at once
+	 *    (verified = residual 0 in >= 24 of 32 resolved weaves, at least
+	 *    PO_VERIFY_OBS of them since the state was entered or last stepped);
+	 *  - a state never verified keeps the offset on a depth change, and starts
+	 *    from the known terms alone on a mode change: the offset was learned
+	 *    next to another mode term and may stand for the same period;
+	 *  - either way the loop may take ONE step without waiting for the epoch
+	 *    distance to the last one, to correct that start value. All its other
+	 *    rules hold (coverage, a full window, a clear majority), so a state
+	 *    change buys one period at most.
+	 * Off, like the mode term, under DXR_DP_FORWARD_HORIZON_COMPOSED=0.
+	 */
+	struct po_state_memory
+	{
+		bool known;
+		int8_t offset;
+	};
+	static constexpr int PO_DEPTHS = 4;
+	static constexpr uint32_t PO_VERIFY_OBS = 64;
+	po_state_memory po_verified[2][PO_DEPTHS] = {}; // [mode][depth - 1]
+	int po_depth = 0;          // queue depth of the chain, 0 = not told
+	uint32_t po_state_obs = 0; // resolved weaves since the state was entered or stepped
+	bool po_recheck = false;   // one step may ignore the epoch distance
+
+	po_state_memory *
+	po_state_slot()
+	{
+		const int d = po_depth < 1 ? 1 : (po_depth > PO_DEPTHS ? PO_DEPTHS : po_depth);
+		return &po_verified[po_mode != 0 ? 1 : 0][d - 1];
+	}
+
+	void
+	po_enter_state(int mode, int depth)
+	{
+		const bool mode_changed = mode != po_mode;
+		po_mode = mode;
+		po_depth = depth;
+		po_win_n = 0; // residuals scored in the other state say nothing here
+		if (!po_mode_term_enabled()) {
+			return;
+		}
+		const po_state_memory *slot = po_state_slot();
+		if (slot->known) {
+			po_applied = slot->offset;
+		} else if (mode_changed) {
+			po_applied = 0;
+		}
+		po_state_obs = 0;
+		po_recheck = true;
+		po_clamp_logged = false;
+	}
+
+	void
+	po_forget_states()
+	{
+		memset(po_verified, 0, sizeof(po_verified));
+		po_state_obs = 0;
+		po_recheck = false;
+	}
+
+	//! The queue depth the chain runs at from this weave on (the governor's
+	//! level, or the owner's fixed frame latency). Call before the horizon.
+	void
+	po_set_depth(int depth)
+	{
+		if (depth <= 0) {
+			return;
+		}
+		if (hz_depth != 0 && depth != hz_depth) {
+			hz_depth_changes++;
+		}
+		hz_depth = depth;
+		if (po_depth == 0) {
+			po_depth = depth; // told for the first time: not a change
+		} else if (depth != po_depth) {
+			po_enter_state(po_mode, depth);
+		}
+	}
+
 	void
 	po_set_mode_periods(int periods)
 	{
@@ -553,11 +676,7 @@ struct weave_latency_log
 		if (periods == po_mode) {
 			return;
 		}
-		po_mode = periods;
-		if (po_applied + po_mode < 0) {
-			po_applied = -po_mode; // the take-back belonged to the other mode
-		}
-		po_win_n = 0; // residuals scored under the other mode say nothing here
+		po_enter_state(periods, po_depth);
 		if (!po_mode_logged) {
 			po_mode_logged = true;
 			U_LOG_W("#1435 forward horizon: presentation-mode term %+d period(s) (the chain is %s; known "
@@ -565,6 +684,62 @@ struct weave_latency_log
 			        "DXR_DP_FORWARD_HORIZON_COMPOSED=0 turns it off)",
 			        po_mode, po_mode != 0 ? "composed by DWM" : "scanned out directly");
 		}
+	}
+
+	//! One raw reading: present @p present_count was shown in this mode.
+	void
+	note_mode_reading(bool direct, uint32_t present_count)
+	{
+		if (present_count == 0 || present_count == hm_last_pc) {
+			return; // nothing shown since the last reading: no news
+		}
+		hm_last_pc = present_count;
+		if (direct) {
+			hz_rd_direct++;
+		} else {
+			hz_rd_composed++;
+		}
+		const int mode = direct ? HM_DIRECT : HM_COMPOSED;
+		if (mode != hm_candidate) {
+			hm_candidate = mode;
+			hm_run = 0;
+		}
+		if (hm_run < HM_CONFIRM) {
+			hm_run++;
+		}
+		if (hm_run < HM_CONFIRM || mode == hm_mode) {
+			return;
+		}
+		hm_mode = mode;
+		po_set_mode_periods(mode == HM_COMPOSED ? 1 : 0);
+	}
+
+	/*!
+	 * Read the presentation mode of @p sc, the chain this log describes, into
+	 * the known terms. Call after each successful Present, next to
+	 * after_present and under the same lock. Swap chain calls only
+	 * (QueryInterface, GetFrameStatisticsMedia), nothing on a device context.
+	 * A chain that cannot answer (a D3D12 chain has no IDXGISwapChainMedia)
+	 * stays "unknown": no mode term, no queue bound.
+	 */
+	void
+	note_chain_mode(IDXGISwapChain *sc, bool vsynced)
+	{
+		if (sc == nullptr || (!po_mode_term_enabled() && !q_enabled())) {
+			return;
+		}
+		IDXGISwapChainMedia *media = nullptr;
+		if (SUCCEEDED(
+		        sc->QueryInterface(__uuidof(IDXGISwapChainMedia), reinterpret_cast<void **>(&media)))) {
+			DXGI_FRAME_STATISTICS_MEDIA st = {};
+			if (SUCCEEDED(media->GetFrameStatisticsMedia(&st))) {
+				note_mode_reading(st.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_OVERLAY ||
+				                      st.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_NONE,
+				                  st.PresentCount);
+			}
+			media->Release();
+		}
+		q_set_direct(hm_mode == HM_DIRECT && vsynced);
 	}
 
 	/*!
@@ -593,12 +768,27 @@ struct weave_latency_log
 	 *    present counter runs 10-14 ahead of the statistics (the Arc-box legs
 	 *    the coverage gate above was built for) never qualifies, and a
 	 *    momentary dip into range there cannot move the horizon.
+	 * Once qualified, a weave whose gap is out of range (a resize, a focus
+	 * change) goes without the bound and the next one has it again; 30 such
+	 * weaves in a row take the qualification away.
 	 * DXR_DP_FORWARD_HORIZON_QUEUE=0 turns it off.
+	 *
+	 * Until the bound can speak, `q_start` stands in for it: the periods a
+	 * queue the owner keeps full holds a frame (its frame latency minus one),
+	 * told with the chain (follow_chain). Measured on the service's app-window
+	 * chain at frame latency 2 (2026-12-11): the flip came two periods after
+	 * the weave on 3709 of 3807 presents, from the first ones on. It never adds
+	 * to the mode term, the later of the two counts: a composed chain was
+	 * measured one period late at depth 1 and at depth 2 (see the loop's
+	 * comment above). The loop can take it back, and a refusal drops it.
 	 */
 	uint32_t issued_pc = 0;    // GetLastPresentCount after the newest present
 	uint32_t last_sync_pc = 0; // stats.PresentCount paired with last_sync_qpc
 	int q_direct = 0;          // 1 while the chain is known to scan out directly, vsynced
-	uint32_t q_streak = 0;     // consecutive weaves with a plausible gap
+	uint32_t q_streak = 0;     // weaves in a row with a plausible gap; Q_STREAK_MIN = qualified
+	uint32_t q_bad = 0;        // qualified: weaves in a row without one
+	int q_start = 0;           // owner's known queue periods, used while the bound is silent
+	uint64_t chain_gen = 0;    // the chain these terms describe (follow_chain), 0 = not named
 	bool q_logged = false;
 	static constexpr uint32_t Q_GAP_MAX = 4;
 	static constexpr uint32_t Q_STREAK_MIN = 30;
@@ -614,7 +804,7 @@ struct weave_latency_log
 		return enabled == 1;
 	}
 
-	//! Tell the queue bound what the chain is doing; called with po_set_mode_periods.
+	//! Tell the queue bound what the chain is doing (note_chain_mode).
 	void
 	q_set_direct(bool direct_and_vsynced)
 	{
@@ -622,6 +812,7 @@ struct weave_latency_log
 		if (d != q_direct) {
 			q_direct = d;
 			q_streak = 0;
+			q_bad = 0;
 		}
 	}
 
@@ -637,6 +828,21 @@ struct weave_latency_log
 		return gap <= Q_GAP_MAX ? gap : 0;
 	}
 
+	//! Once per weave, before the bound is used: does the gap qualify it?
+	void
+	q_note_gap()
+	{
+		if (q_gap() != 0) {
+			q_bad = 0;
+			if (q_streak < Q_STREAK_MIN) {
+				q_streak++;
+			}
+		} else if (q_streak < Q_STREAK_MIN || ++q_bad >= Q_STREAK_MIN) {
+			q_streak = 0;
+			q_bad = 0;
+		}
+	}
+
 	//! Earliest vblank (QPC) this weave's frame can be shown at, or 0 = no bound.
 	uint64_t
 	q_bound_qpc() const
@@ -648,15 +854,24 @@ struct weave_latency_log
 		return last_sync_qpc + (uint64_t)gap * refresh_period_qpc;
 	}
 
+	//! Whole periods known without learning: the later of the mode term and,
+	//! while the queue bound has nothing to say, the owner's queue depth.
+	int
+	po_known() const
+	{
+		const int q = (q_start > 0 && q_bound_qpc() == 0) ? q_start : 0;
+		return q > po_mode ? q : po_mode;
+	}
+
 	/*!
-	 * Whole periods added to the grid snap: the known mode term plus the learned
+	 * Whole periods added to the grid snap: the known ones plus the learned
 	 * offset. Capped like the offset itself: a chain that becomes composed can
 	 * lift the sum over the cap until the loop has stepped down.
 	 */
 	int
 	po_total() const
 	{
-		const int t = po_mode + (po_enabled == PO_ON ? po_applied : 0);
+		const int t = po_known() + (po_enabled == PO_ON ? po_applied : 0);
 		return t < 0 ? 0 : (t > 4 ? 4 : t);
 	}
 
@@ -664,25 +879,56 @@ struct weave_latency_log
 	 * This log is about to describe ANOTHER chain (a lazy present chain switch,
 	 * an app window's chain re-created for its new screen, a new session).
 	 * Everything the known terms hold was read from the old one: its
-	 * presentation mode, whether it scans out directly, and its present counts,
-	 * which start again on the new chain. Back to "unknown" (no term, no
-	 * bound) until the new chain has answered. A take-back of the mode term
-	 * goes with it; a learned offset >= 0 stays (@ref po_shift moves it).
+	 * presentation mode, whether it scans out directly, its queue depth and its
+	 * present counts, which start again on the new chain. Back to "unknown"
+	 * (no term, no bound) until the new chain has answered. What the loop had
+	 * learned on top of the old chain's terms goes with them.
 	 */
 	void
 	chain_terms_reset()
 	{
 		po_mode = 0;
 		po_mode_logged = false;
-		if (po_applied < 0) {
+		hm_mode = HM_UNKNOWN;
+		hm_candidate = HM_UNKNOWN;
+		hm_run = 0;
+		hm_last_pc = 0;
+		if (po_mode_term_enabled()) {
 			po_applied = 0;
 		}
+		po_depth = 0;
+		po_forget_states();
 		po_win_n = 0;
 		issued_pc = 0;
 		last_sync_pc = 0;
 		q_direct = 0;
 		q_streak = 0;
+		q_bad = 0;
+		q_start = 0;
 		q_logged = false;
+		chain_gen = 0;
+	}
+
+	/*!
+	 * The weave at hand is on chain @p gen, which holds a frame @p queue_periods
+	 * past the first vblank it could reach (0 = not known; see q_start). For an
+	 * owner with several chains or chains it replaces: the generation is the
+	 * one the owner gave the chain (never 0, never the same twice), not the
+	 * chain's address, which DXGI hands out again. A new generation starts from
+	 * "unknown". Call before the horizon of the weave is read, so that the first
+	 * weave on a new chain is not handed the old one's terms.
+	 */
+	void
+	follow_chain(uint64_t gen, int queue_periods)
+	{
+		if (gen != 0 && gen == chain_gen) {
+			return;
+		}
+		chain_terms_reset();
+		chain_gen = gen;
+		if (po_mode_term_enabled() && queue_periods > 0) {
+			q_start = queue_periods > 4 ? 4 : queue_periods;
+		}
 	}
 
 	/*!
@@ -698,6 +944,10 @@ struct weave_latency_log
 	 * taken, offset still 0), and the loop corrects it in either direction
 	 * under the same coverage rules as any other step. A refusal still
 	 * unlearns to +0.
+	 *
+	 * Used only under DXR_DP_FORWARD_HORIZON_COMPOSED=0. Otherwise the same
+	 * value is a known term of the chain (q_start), which gives way to the
+	 * chain's own queue count as soon as there is one.
 	 */
 	void
 	po_seed(int periods)
@@ -715,15 +965,14 @@ struct weave_latency_log
 	 * moves by the difference, seeded or learned; whatever else was learned
 	 * (a composition frame) stays. The loop corrects it from there.
 	 *
-	 * Never deeper while the mode term is on, for the reason po_seed() is not
-	 * used then: the extra period of a deeper queue is read from the chain
-	 * (composed: the mode term, direct: the queue bound), and adding it here
-	 * too would hand it twice until the loop took it back, ~17 s later.
+	 * Only under DXR_DP_FORWARD_HORIZON_COMPOSED=0, like po_seed(): otherwise
+	 * the new chain's queue is a known term (follow_chain) and nothing learned
+	 * on the old chain is left to move.
 	 */
 	void
 	po_shift(int periods)
 	{
-		if (periods > 0 && po_mode_term_enabled()) {
+		if (po_mode_term_enabled()) {
 			return;
 		}
 		const int next = po_applied + periods;
@@ -1023,17 +1272,10 @@ struct weave_latency_log
 		const uint64_t target =
 		    last_sync_qpc + ((ready - last_sync_qpc) / refresh_period_qpc + 1) * refresh_period_qpc;
 		uint64_t horizon_ns = (uint64_t)((double)(target - nowq) * 1000000000.0 / (double)f2);
-		// The queue bound qualifies on a run of plausible gaps (see q_bound_qpc).
-		if (q_gap() != 0) {
-			if (q_streak < Q_STREAK_MIN) {
-				q_streak++;
-			}
-		} else {
-			q_streak = 0;
-		}
+		q_note_gap();
 		const uint64_t period_ns = (uint64_t)((double)refresh_period_qpc * 1000000000.0 / (double)f2);
 		// #1435: the learned whole-period pipeline offset (0 until locked).
-		// ... plus the presentation-mode term, which is known (po_set_mode_periods).
+		// ... on top of the known ones (po_known: presentation mode, queue depth).
 		if (po_total() != 0) {
 			horizon_ns += (uint64_t)po_total() * period_ns;
 		}
@@ -1180,13 +1422,14 @@ struct weave_latency_log
 			U_LOG_W("#206 horizon trace: n=%u  min %.2f  mean %.2f  max %.2f ms  "
 			        "spread %.2f ms (%.2f periods)  boundary flips %u (%.1f/s)  "
 			        "| NO JOIN (armed %u = app %u + repaint %u, refused %u, resolved 0)  applied %+d  "
-			        "refused %d (bad %u, good %u)  present gap %s  | depth %d (%u changes)",
+			        "refused %d (bad %u, good %u)  present gap %s  | depth %d (%u changes)  "
+			        "| mode readings direct %u composed %u  queue start %+d",
 			        hz_n, (double)hz_min_ns / 1e6, (double)hz_sum_ns / (double)hz_n / 1e6,
 			        (double)hz_max_ns / 1e6, (double)(hz_max_ns - hz_min_ns) / 1e6,
 			        (double)(hz_max_ns - hz_min_ns) / (double)period_ns, hz_jumps, (double)hz_jumps / secs, hz_n,
 			        hz_n - hz_rp_n, hz_rp_n, hz_rp_refused, po_applied, (int)po_refused, po_bad_verdicts,
 			        po_good_verdicts, gap,
-			        hz_depth, hz_depth_changes);
+			        hz_depth, hz_depth_changes, hz_rd_direct, hz_rd_composed, q_start);
 		} else {
 			// #1339: the same numbers split by weave kind (app = total - repaint).
 			const uint32_t app_res = hz_resolved - hz_rp_resolved;
@@ -1204,7 +1447,8 @@ struct weave_latency_log
 			    "wrong-slot %u (%.1f%%)  mean |err| %.2f ms  bias %+.2f ms  sync-flip lag %.2f refr  "
 			    "| by kind: app %u/%u |err| %.2f bias %+.2f ms  repaint %u/%u |err| %.2f bias %+.2f ms  "
 			    "(refused %u)  "
-			    "| present gap %s  | depth %d (%u changes)",
+			    "| present gap %s  | depth %d (%u changes)  "
+			    "| mode readings direct %u composed %u  queue start %+d",
 			    hz_n, (double)hz_min_ns / 1e6, (double)hz_sum_ns / (double)hz_n / 1e6, (double)hz_max_ns / 1e6,
 			    (double)(hz_max_ns - hz_min_ns) / 1e6, (double)(hz_max_ns - hz_min_ns) / (double)period_ns,
 			    hz_jumps, (double)hz_jumps / secs, hz_resolved, hz_n, 100.0 * (double)hz_resolved / (double)hz_n,
@@ -1212,9 +1456,12 @@ struct weave_latency_log
 			    100.0 * (double)hz_wrong_slot / (double)hz_resolved,
 			    (double)hz_abs_err_sum_ns / (double)hz_resolved / 1e6, (double)hz_err_sum_ns / (double)hz_resolved / 1e6,
 			    (double)hz_sync_lag_sum / (double)hz_resolved, app_res, app_n, app_abs, app_bias, hz_rp_resolved,
-			    hz_rp_n, rp_abs, rp_bias, hz_rp_refused, gap, hz_depth, hz_depth_changes);
+			    hz_rp_n, rp_abs, rp_bias, hz_rp_refused, gap, hz_depth, hz_depth_changes,
+			    hz_rd_direct, hz_rd_composed, q_start);
 		}
 		hz_depth_changes = 0;
+		hz_rd_direct = 0;
+		hz_rd_composed = 0;
 		hz_gap_min = 0;
 		hz_gap_max = 0;
 		hz_gap_sum = 0;
@@ -1382,11 +1629,7 @@ struct late_weave_token_ledger
  */
 struct late_weave_stage2_gate
 {
-	//! -1 unknown, 0 direct scanout, 1 composed by DWM. Atomic because probe()
-	//! runs on whichever thread presents (app or repaint) as well as on the
-	//! app thread's weave mark; `probing` keeps the two from interleaving.
-	std::atomic<int> composed{-1};
-	std::atomic_flag probing = ATOMIC_FLAG_INIT;
+	int composed = -1; //!< -1 unknown, 0 direct scanout, 1 composed by DWM
 	uint64_t probe_qpc = 0;
 	uint32_t direct_streak = 0;
 	UINT last_pc = 0;
@@ -1425,37 +1668,16 @@ struct late_weave_stage2_gate
 		if (ov != 2) {
 			return ov == 1;
 		}
-		return probe(sc, site) == 0;
-	}
-
-	/*!
-	 * Read the chain's presentation mode (rate-limited as described above) and
-	 * return it: -1 unknown, 0 direct scanout, 1 composed by DWM. Independent
-	 * of the stage-2 override, so the forward horizon's mode term
-	 * (weave_latency::po_set_mode_periods) can follow the chain on every
-	 * present, also when stage 2 is forced or not in use.
-	 */
-	int
-	probe(IDXGISwapChain *sc, const char *site)
-	{
-		if (sc == nullptr || probing.test_and_set(std::memory_order_acquire)) {
-			return composed; // another thread is reading the mode right now
+		if (sc == nullptr) {
+			return false;
 		}
-		const int mode = probe_locked(sc, site);
-		probing.clear(std::memory_order_release);
-		return mode;
-	}
-
-	int
-	probe_locked(IDXGISwapChain *sc, const char *site)
-	{
 		LARGE_INTEGER now_li, f_li;
 		QueryPerformanceCounter(&now_li);
 		QueryPerformanceFrequency(&f_li);
 		const uint64_t now = (uint64_t)now_li.QuadPart;
 		const bool settling = composed < 0 || (direct_streak > 0 && composed != 0);
 		if (!settling && probe_qpc != 0 && now - probe_qpc < (uint64_t)f_li.QuadPart) {
-			return composed;
+			return composed == 0;
 		}
 		probe_qpc = now;
 		IDXGISwapChainMedia *media = nullptr;
@@ -1468,7 +1690,7 @@ struct late_weave_stage2_gate
 				        "forces it)",
 				        site, (unsigned)qhr);
 			}
-			return composed;
+			return composed == 0;
 		}
 		DXGI_FRAME_STATISTICS_MEDIA st = {};
 		const HRESULT mhr = media->GetFrameStatisticsMedia(&st);
@@ -1502,60 +1724,7 @@ struct late_weave_stage2_gate
 			}
 		}
 		media->Release();
-		return composed;
-	}
-};
-
-/*!
- * One chain's presentation mode, fed to that chain's forward horizon.
- *
- * A presenter that owns a swap chain calls update() after each successful
- * Present. The horizon then carries the composed-chain period and the present
- * queue as known terms (see weave_latency_log::po_set_mode_periods and
- * q_set_direct) instead of learning them over ~17 s.
- *
- * What it knows belongs to ONE chain, named by the generation its owner gave it
- * (never 0, never the same twice). Not by the chain's address: DXGI hands the
- * same address out again. A new generation starts from "unknown", for the gate
- * and for the log's terms. Call follow_chain() before the horizon of a weave is
- * read, so that the first weave on a new chain is not handed the old one's terms.
- *
- * update() makes DXGI calls on the swap chain only (QueryInterface,
- * GetFrameStatisticsMedia), like weave_latency_log::after_present: nothing on a
- * device context, so it needs no context lock. The caller must keep the chain
- * alive for the call, with the same lock that covers the Present.
- *
- * Safe inside a struct that is zero-filled at creation: generation 0 is "no
- * chain", and the gate is reset before its first use, because a zero-filled gate
- * would read "direct scanout".
- */
-struct weave_chain_mode_probe
-{
-	late_weave_stage2_gate gate;
-	uint64_t gen = 0; //!< the chain the gate and the log's terms describe, 0 = none
-
-	//! The weave or present at hand is on chain @p chain_gen (0 = not known).
-	void
-	follow_chain(weave_latency_log *log, uint64_t chain_gen)
-	{
-		if (log == nullptr || (chain_gen != 0 && chain_gen == gen)) {
-			return;
-		}
-		gate.reset();
-		log->chain_terms_reset();
-		gen = chain_gen;
-	}
-
-	void
-	update(weave_latency_log *log, IDXGISwapChain *sc, uint64_t chain_gen, const char *site, bool vsynced)
-	{
-		if (log == nullptr || sc == nullptr || chain_gen == 0) {
-			return;
-		}
-		follow_chain(log, chain_gen);
-		const int mode = gate.probe(sc, site);
-		log->po_set_mode_periods(mode == 1 ? 1 : 0);
-		log->q_set_direct(mode == 0 && vsynced);
+		return composed == 0;
 	}
 };
 
@@ -2334,10 +2503,6 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 		if (SUCCEEDED(sc->GetFrameStatistics(&stats))) {
 			if (gov != nullptr) {
 				gov->on_stats(stats, freq());
-				if (hz_depth != 0 && gov->effective != hz_depth) {
-					hz_depth_changes++;
-				}
-				hz_depth = gov->effective;
 			}
 			// Present gap: how far the flipped counter trails the submitted one.
 			// >= 8 for a whole window means the ring can never join (Arc arm: 10-14).

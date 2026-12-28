@@ -629,7 +629,19 @@ present) and the present queue from the present counters, on the in-process D3D1
 targets and the D3D11 service's chains (`DXR_DP_FORWARD_HORIZON_COMPOSED`,
 `DXR_DP_FORWARD_HORIZON_QUEUE`; `0` turns each off). Both belong to one chain: a new chain, by
 its generation and never by its address, starts from "unknown". The loop scores the sum and
-learns only what is left.
+learns only what is left. Three rules keep the sum right when something changes:
+
+- **The horizon reads the mode itself**, 4 shown presents in a row, the same in both directions.
+  The stage-2 gate's verdict is not usable here: one composed reading sets it, and it then takes
+  about 1.5 s to go back, so an opaque chain whose first frames were composed was handed a period
+  too much for that long.
+- **A learned offset belongs to a presentation mode and a queue depth.** When the governor changes
+  depth, the offset last verified at the new depth comes back at once; a depth not seen before
+  keeps the offset and may correct it by one step without the 1024-weave wait.
+- **A queue the owner keeps full counts from the first weave.** The service's app-window chain at
+  frame latency 2 starts one period later until the present counters have qualified (30 weaves),
+  and again on a weave where they are out of range (resize, focus change). It never adds to the
+  composition frame: the later of the two counts.
 
 **The join is the instrument, and it does not reach every arm (Arc-box leg, 2026-09-11).** Both
 feedback loops — the always-on `measured_r_ns` residual behind `set_frame_timing`, and the
