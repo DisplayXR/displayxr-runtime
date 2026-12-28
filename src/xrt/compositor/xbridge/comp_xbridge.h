@@ -905,6 +905,24 @@ comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
 
 struct comp_late_pick_frame;
 struct comp_late_pick_result;
+struct comp_copy_wait_note;
+struct comp_copy_wait_stats;
+
+/*!
+ * #2337: wait for the copy of frame @p seq to land, for at most @p budget_ns.
+ * Blocks on the consumer fence's event and a high-resolution timer; no spinning.
+ * Where that timer does not exist (before Windows 10 1803) it does not wait:
+ * an ordinary one can overrun by a whole scheduler tick.
+ *
+ * @param[out] out_waited_ns How long it took.
+ * @return true when the copy has landed.
+ */
+bool
+comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns, uint64_t *out_waited_ns);
+
+//! #2337: the caller's counters for the `copy wait` log line; the bridge only prints them.
+struct comp_copy_wait_stats *
+comp_xbridge_copy_wait_stats(struct comp_xbridge *xb);
 
 /*!
  * #2337: record what the second look led to, for the pick lines (the INFO every
@@ -913,14 +931,14 @@ struct comp_late_pick_result;
  * time stamp, so nothing here blocks. One miss is timed at a time.
  *
  * @param wait_end_ns When the weave wait ended (os_monotonic).
- * @param slack_ns How much later the weave could still have started; -1 = unknown.
+ * @param n What the frame did about a missing copy.
  */
 void
 comp_xbridge_note_late_pick(struct comp_xbridge *xb,
                             const struct comp_late_pick_frame *f,
                             const struct comp_late_pick_result *r,
                             uint64_t wait_end_ns,
-                            int64_t slack_ns);
+                            const struct comp_copy_wait_note *n);
 
 /*!
  * #918 R1 — the TRANSITION pick. The newest slot carrying @p want_gen content

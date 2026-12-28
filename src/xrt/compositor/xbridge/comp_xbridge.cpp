@@ -15,6 +15,7 @@
 #include "comp_xbridge_plane_policy.h"
 #include "comp_xbridge_format_policy.h"
 
+#include "util/comp_copy_wait.h" // #2337: the copy-wait statistics
 #include "util/comp_late_pick.h" // #2337: the after-the-wait statistics
 #include "util/u_logging.h"
 #include "util/u_crash_guard.h"
@@ -677,6 +678,9 @@ struct comp_xbridge
 	uint64_t late_end_ns;
 	int64_t late_slack_ns;
 	std::atomic<uint64_t> late_done_ns;
+	struct comp_copy_wait_stats copy_wait; //!< written by the caller
+	HANDLE wait_event;                     //!< @ref comp_xbridge_wait_copy, made at the first wait
+	HANDLE wait_timer;
 	//! The newest submit that differed from the one before it, and what it is
 	//! compared with (layout generation, content box, ring rebuilds).
 	uint64_t trans_seq;
@@ -4809,7 +4813,7 @@ xb_late_log(struct comp_xbridge *xb, bool final)
 	    buf, sizeof(buf),
 	    "after the weave wait (#2337): re-picked=%llu held=%llu early=%llu not-landed=%llu; judged misses=%llu "
 	    "(tolerated=%llu fallbacks=%llu) engages=%llu paused=%llu; missed copies landed after "
-	    "<1ms=%llu 1-2ms=%llu 2-4ms=%llu 4-8ms=%llu >8ms=%llu untimed=%llu; slack left at a miss "
+	    "<1ms=%llu 1-2ms=%llu 2-4ms=%llu 4-8ms=%llu >8ms=%llu untimed=%llu; slack left when a copy was missing "
 	    "<1ms=%llu 1-2ms=%llu 2-4ms=%llu 4-8ms=%llu >8ms=%llu unknown=%llu; rescuable(2ms)=%llu",
 	    (unsigned long long)st->repicked, (unsigned long long)st->held, (unsigned long long)st->early,
 	    (unsigned long long)st->not_landed, (unsigned long long)st->misses, (unsigned long long)st->tolerated,
@@ -4821,10 +4825,25 @@ xb_late_log(struct comp_xbridge *xb, bool final)
 	    (unsigned long long)st->slack_hist[2], (unsigned long long)st->slack_hist[3],
 	    (unsigned long long)st->slack_hist[4], (unsigned long long)st->slack_unknown,
 	    (unsigned long long)st->rescuable);
+	const struct comp_copy_wait_stats *w = &xb->copy_wait;
+	char wait[512];
+	snprintf(wait, sizeof(wait),
+	         "copy wait (#2337): rescued=%llu wait-expired=%llu held-off=%llu no-room=%llu off=%llu; rescued after "
+	         "<0.25ms=%llu 0.25-0.5ms=%llu 0.5-1ms=%llu 1-2ms=%llu >2ms=%llu; missed their vblank: "
+	         "waited=%llu/%llu others=%llu/%llu; stops=%llu",
+	         (unsigned long long)w->rescued, (unsigned long long)w->expired, (unsigned long long)w->held,
+	         (unsigned long long)w->no_room, (unsigned long long)w->off, (unsigned long long)w->rescue_hist[0],
+	         (unsigned long long)w->rescue_hist[1], (unsigned long long)w->rescue_hist[2],
+	         (unsigned long long)w->rescue_hist[3], (unsigned long long)w->rescue_hist[4],
+	         (unsigned long long)w->waited_slipped, (unsigned long long)w->waited_shown,
+	         (unsigned long long)w->other_slipped, (unsigned long long)w->other_shown,
+	         (unsigned long long)w->stops);
 	if (final) {
 		U_LOG_W("%s: %s", XB_TAG(xb), buf);
+		U_LOG_W("%s: %s", XB_TAG(xb), wait);
 	} else {
 		U_LOG_I("%s: %s", XB_TAG(xb), buf);
+		U_LOG_I("%s: %s", XB_TAG(xb), wait);
 	}
 }
 
@@ -5018,6 +5037,63 @@ xb_late_stop(struct comp_xbridge *xb)
 		CloseHandle(xb->late_event);
 	}
 	xb->late_event = nullptr;
+	// The same rule: an expired wait's event may still be waiting for its signal.
+	if (xb->wait_event != nullptr && !xb->drain_failed) {
+		CloseHandle(xb->wait_event);
+	}
+	xb->wait_event = nullptr;
+	safe_close(xb->wait_timer);
+}
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+extern "C" bool
+comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns, uint64_t *out_waited_ns)
+{
+	*out_waited_ns = 0;
+	if (xb == nullptr || xb->quit.load(std::memory_order_relaxed) || budget_ns == 0) {
+		return false;
+	}
+	if (xb->wait_event == nullptr) {
+		xb->wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	}
+	if (xb->wait_timer == nullptr) {
+		xb->wait_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+		                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
+	}
+	if (xb->wait_event == nullptr || xb->wait_timer == nullptr) {
+		return false;
+	}
+
+	const uint64_t start_ns = os_monotonic_get_ns();
+	LARGE_INTEGER due;
+	due.QuadPart = -(LONGLONG)(budget_ns / 100);
+	if (!SetWaitableTimer(xb->wait_timer, &due, 0, nullptr, nullptr, FALSE) ||
+	    FAILED(xb->f_out_cons->SetEventOnCompletion(seq, xb->wait_event))) {
+		return false;
+	}
+	// The event can still carry the signal of an earlier wait that expired:
+	// the fence decides, the event only wakes. The timer ends the loop, the
+	// timeout is there only in case it should not.
+	const HANDLE h[2] = {xb->wait_event, xb->wait_timer};
+	bool landed = false;
+	for (;;) {
+		const DWORD w = WaitForMultipleObjects(2, h, FALSE, 20);
+		landed = xb->f_out_cons->GetCompletedValue() >= seq;
+		if (landed || w != WAIT_OBJECT_0) {
+			break;
+		}
+	}
+	*out_waited_ns = os_monotonic_get_ns() - start_ns;
+	return landed;
+}
+
+extern "C" struct comp_copy_wait_stats *
+comp_xbridge_copy_wait_stats(struct comp_xbridge *xb)
+{
+	return &xb->copy_wait;
 }
 
 extern "C" void
@@ -5025,16 +5101,19 @@ comp_xbridge_note_late_pick(struct comp_xbridge *xb,
                             const struct comp_late_pick_frame *f,
                             const struct comp_late_pick_result *r,
                             uint64_t wait_end_ns,
-                            int64_t slack_ns)
+                            const struct comp_copy_wait_note *n)
 {
 	if (xb == nullptr) {
 		return;
 	}
 	xb_late_harvest(xb);
+	comp_copy_wait_stats_note(&xb->copy_wait, n);
+	if (n->missing) {
+		comp_late_pick_stats_slack(&xb->late, n->slack_ns);
+	}
 	comp_late_pick_stats_look(&xb->late, f, r);
 	if (r->evidence == COMP_LATE_PICK_MISS) {
-		comp_late_pick_stats_slack(&xb->late, slack_ns);
-		if (!xb_late_arm(xb, f->frame_seq, wait_end_ns, slack_ns)) {
+		if (!xb_late_arm(xb, f->frame_seq, wait_end_ns, n->missing ? n->slack_ns : -1)) {
 			xb->late.late_untimed++;
 		}
 	}

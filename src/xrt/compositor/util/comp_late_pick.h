@@ -38,6 +38,9 @@
  * uneven motion is bounded by about one repeat and one skip per
  * @ref COMP_LATE_PICK_STAY_GOOD frames in the long run.
  *
+ * A copy that lands during the short bounded wait after the weave wait
+ * (comp_copy_wait.h) is a hit like any other: that wait is what makes misses rare.
+ *
  * ## Transitions are not evidence
  *
  * A resize, a layout change or a rebuilt egress ring makes copies late for
@@ -65,8 +68,8 @@ extern "C" {
 #define COMP_LATE_PICK_RUN_FIRST 30
 //! Consecutive hits to engage again after a fallback (2 s at 60 Hz).
 #define COMP_LATE_PICK_RUN_RETRY 120
-//! Cap of the doubled run (about 1 min at 60 Hz).
-#define COMP_LATE_PICK_RUN_MAX 3840
+//! Cap of the doubled run (16 s at 60 Hz).
+#define COMP_LATE_PICK_RUN_MAX 960
 //! Engaged hits after which a miss counts as isolated, not as a failing pick (10 s at 60 Hz).
 #define COMP_LATE_PICK_STAY_GOOD 600
 //! Frames after a transition that are not judged (0.5 s at 60 Hz).
@@ -145,6 +148,17 @@ comp_late_pick_unsettled(const struct comp_late_pick_frame *f)
 {
 	return f->resizing || f->pre_in_flight ||
 	       (f->transition_seq != 0 && f->frame_seq < f->transition_seq + COMP_LATE_PICK_SETTLE);
+}
+
+/*!
+ * Would @p f be judged a miss as it stands? Then its copy is worth a short wait.
+ * Asked while disengaged too: a run of hits is what engages the late pick.
+ */
+static inline bool
+comp_late_pick_copy_missing(const struct comp_late_pick *l, const struct comp_late_pick_frame *f)
+{
+	return f->frame_seq != 0 && f->submitted_seq == f->frame_seq && f->frame_seq != l->judged_seq &&
+	       !comp_late_pick_unsettled(f) && f->pre_seq != f->frame_seq && f->late_seq != f->frame_seq;
 }
 
 /*!
@@ -231,7 +245,7 @@ struct comp_late_pick_stats
 	uint64_t late_hist[COMP_LATE_PICK_BUCKETS];
 	//! Misses without that time (the one before was still being timed).
 	uint64_t late_untimed;
-	//! At a miss: how much later the weave could have started and still made its vblank.
+	//! With a copy missing: how much later the weave could have started and still made its vblank.
 	uint64_t slack_hist[COMP_LATE_PICK_BUCKETS];
 	uint64_t slack_unknown;
 	//! Timed misses a wait of at most @ref COMP_LATE_PICK_RESCUE_NS, and at most the slack, would have caught.

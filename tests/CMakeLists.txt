@@ -79,6 +79,7 @@ set(tests
     tests_comp_vblank_grid
     tests_comp_present_feedback
     tests_comp_late_weave_adapt
+    tests_comp_copy_wait
     tests_comp_late_pick
     tests_comp_residual_window
     tests_comp_weave_present_feedback
@@ -1802,6 +1803,7 @@ target_include_directories(tests_comp_present_feedback PRIVATE ${PROJECT_SOURCE_
 # #2068: self-correcting late-weave deadlines on a composited desktop. Header-only.
 target_include_directories(tests_comp_late_weave_adapt PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2337: the hub's after-the-wait slot pick and its judder guard. Header-only.
+target_include_directories(tests_comp_copy_wait PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 target_include_directories(tests_comp_late_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: windowed #206 residual statistics. Header-only.
 target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)

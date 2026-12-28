@@ -328,3 +328,34 @@ TEST_CASE("late pick: every look is counted once")
 	CHECK(s.st.repicked == s.fresh);
 	CHECK(s.st.not_landed == 60);
 }
+
+TEST_CASE("late pick: only a judged frame without its copy is worth a wait")
+{
+	comp_late_pick l;
+	comp_late_pick_init(&l);
+	comp_late_pick_frame f{};
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &f));
+	f.frame_seq = f.submitted_seq = 100;
+	f.pre_seq = 99;
+	CHECK(comp_late_pick_copy_missing(&l, &f));
+
+	comp_late_pick_frame g = f;
+	g.submitted_seq = 99; // not bridged
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &g));
+	g = f;
+	g.resizing = true;
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &g));
+	g = f;
+	g.transition_seq = 90;
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &g));
+	g = f;
+	g.pre_seq = 100;
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &g));
+	g = f;
+	g.late_seq = 100;
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &g));
+
+	// What the wait turns into a hit is a hit; and it is not waited for twice.
+	CHECK(comp_late_pick_step(&l, &g).evidence == COMP_LATE_PICK_HIT);
+	CHECK_FALSE(comp_late_pick_copy_missing(&l, &f));
+}
