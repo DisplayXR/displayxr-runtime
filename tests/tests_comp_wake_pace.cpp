@@ -217,6 +217,7 @@ TEST_CASE("wake_pace_hold_doubles_and_is_forgiven", "[wake_pace]")
 	app_sim a;
 	a.frames(SETTLED);
 	for (uint32_t want : {120u, 240u, 480u, 960u, 960u}) {
+		a.frames(10); // past COMP_WAKE_PACE_BLAME_NS
 		const auto r = a.frame_with([](comp_wake_pace_weave &w) { w.blocked_ns = 0; });
 		REQUIRE(r.event == COMP_WAKE_PACE_EVENT_BACKOFF);
 		uint32_t held = 1;
