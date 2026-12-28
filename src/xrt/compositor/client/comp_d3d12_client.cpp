@@ -913,6 +913,9 @@ client_d3d12_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_syn
 			char buf[kErrorBufSize];
 			formatMessage(hr, buf);
 			D3D_ERROR(c, "Error signaling fence: %s", buf);
+			if (xrt::compositor::client::isDeviceLost(hr, c->device.get())) {
+				return XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+			}
 			return xrt_comp_layer_commit(&c->xcn->base, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
 		}
 	}
