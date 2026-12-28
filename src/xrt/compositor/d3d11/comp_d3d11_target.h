@@ -102,6 +102,19 @@ void
 comp_d3d11_target_weave_mark(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool mode_3d);
 
 /*!
+ * #2337: the two halves of @ref comp_d3d11_target_weave_mark, for a caller that
+ * settles WHICH frame it weaves (and so the predicted display time) only after
+ * the wait. Always call both, in this order, with no early-out in between.
+ *
+ * @return false when the frame-latency wait timed out; hand it to the stamp.
+ */
+bool
+comp_d3d11_target_weave_wait(struct comp_d3d11_target *target, bool mode_3d);
+
+void
+comp_d3d11_target_weave_stamp(struct comp_d3d11_target *target, uint64_t predicted_display_time_ns, bool wait_ok);
+
+/*!
  * #868: pace a repaint to the panel. Runs WITHOUT the compositor lock, and never
  * waits on the frame-latency waitable (a semaphore — see the implementation).
  */
@@ -275,6 +288,42 @@ comp_d3d11_target_get_display_period_ns(struct comp_d3d11_target *target);
  */
 uint64_t
 comp_d3d11_target_get_measured_weave_ns(struct comp_d3d11_target *target);
+
+/*!
+ * #2337: how much later than now an app weave could start and still make the
+ * vblank it can make now, in ns; -1 = no trusted vblank grid. Read right after
+ * @ref comp_d3d11_target_weave_wait. The weave's GPU time is not in it.
+ */
+int64_t
+comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target);
+
+/*!
+ * #2337: at the end of an app frame's weave wait, note the vblank its weave is
+ * on course for. The present statistics check it a few frames later.
+ */
+void
+comp_d3d11_target_arm_vblank_check(struct comp_d3d11_target *target);
+
+//! #2337: the frame just armed waited for its copy after that.
+void
+comp_d3d11_target_tag_copy_wait(struct comp_d3d11_target *target);
+
+//! #2337: app frames whose flip was checked, by whether they waited for their copy.
+struct comp_d3d11_target_vblank_checks
+{
+	uint32_t waited, waited_late, other, other_late;
+};
+
+//! #2337: the checks since the last call.
+void
+comp_d3d11_target_take_vblank_checks(struct comp_d3d11_target *target, struct comp_d3d11_target_vblank_checks *out);
+
+/*!
+ * #2564 / #2337: true while the target was resized less than half a second ago,
+ * when neither the frame cadence nor a late copy says anything about load.
+ */
+bool
+comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target);
 
 /*!
  * #206: FORWARD-computed weave→scanout for a weave recorded now, from the

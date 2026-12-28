@@ -473,6 +473,32 @@ struct weave_latency_log
 	}
 
 	/*!
+	 * #2337: how much later than now an app weave could start and still make
+	 * the first vblank it can make now: that vblank, minus the measured
+	 * mark-to-present-return cost, minus now. -1 = no trusted grid. CPU side
+	 * only: the weave's own GPU time after the present is not in it. No effect
+	 * on the horizon ledger.
+	 */
+	int64_t
+	app_weave_slack_ns() const
+	{
+		const uint64_t sync = last_sync_qpc;
+		const uint64_t per = refresh_period_qpc;
+		LARGE_INTEGER f, now;
+		QueryPerformanceFrequency(&f);
+		QueryPerformanceCounter(&now);
+		const uint64_t nowq = (uint64_t)now.QuadPart;
+		if (sync == 0 || per == 0 || headroom_qpc == 0 || nowq <= sync ||
+		    nowq - sync > (uint64_t)f.QuadPart / 2) {
+			return -1;
+		}
+		const uint64_t head = headroom_qpc > per ? per : headroom_qpc;
+		const uint64_t ready = nowq + head;
+		const uint64_t vblank = sync + ((ready - sync) / per + 1) * per;
+		return (int64_t)((double)(vblank - ready) * 1e9 / (double)f.QuadPart);
+	}
+
+	/*!
 	 * Start the offset at a value the chain's owner already knows, instead of
 	 * handing a horizon that is short by it until the first coverage verdict
 	 * (PO_EPOCH_ARMED armed horizons, ~17 s at 60/s). Measured on the service's
@@ -557,7 +583,48 @@ struct weave_latency_log
 		//! against it. 0 = no horizon was computed for this weave.
 		uint64_t horizon_ns;
 		uint64_t horizon_base_qpc;
+		//! #2337: the vblank an app weave was on course for at the end of its
+		//! weave wait (0 = unknown or already checked), and whether it then
+		//! waited for its copy.
+		uint64_t vblank_qpc;
+		bool copy_waited;
 	};
+	uint64_t pending_vblank_qpc = 0; // #2337: armed by arm_vblank_check, consumed by after_present
+	bool pending_copy_waited = false;
+	//! #2337: checked app frames since the last take: did they flip on that vblank?
+	uint32_t vb_waited = 0, vb_waited_late = 0, vb_other = 0, vb_other_late = 0;
+
+	//! #2337: note the vblank a weave that starts now would make.
+	void
+	arm_vblank_check()
+	{
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		pending_vblank_qpc = scanout_qpc_for_weave_at((uint64_t)now.QuadPart);
+		pending_copy_waited = false;
+	}
+
+	//! #2337: @p flip_qpc is when present @p present_count really flipped.
+	void
+	check_vblank(UINT present_count, uint64_t flip_qpc)
+	{
+		for (int i = 0; i < ring_count; i++) {
+			pending &e = ring[(ring_head - 1 - i + 16) % 8];
+			if (e.vblank_qpc == 0 || e.present_count != present_count) {
+				continue;
+			}
+			const bool late = flip_qpc > e.vblank_qpc + refresh_period_qpc / 2;
+			if (e.copy_waited) {
+				vb_waited++;
+				vb_waited_late += late ? 1 : 0;
+			} else {
+				vb_other++;
+				vb_other_late += late ? 1 : 0;
+			}
+			e.vblank_qpc = 0;
+			return;
+		}
+	}
 	uint64_t pending_predicted_ns = 0; // armed by mark_weave, consumed by after_present
 	bool pending_repaint = false;      // #868: this weave re-wove an unchanged atlas
 	uint64_t pending_horizon_ns = 0;   // #1432: armed by predict_weave_to_scanout_ns
@@ -1922,9 +1989,15 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 				}
 			}
 			// Track for the timing loop.
-			ring[ring_head] = {present_count, qpc_weave, pending_predicted_ns, pending_repaint,
-			                   pending_horizon_ns, pending_horizon_base_qpc};
-			ring_head = (ring_head + 1) % 8;
+		        ring[ring_head] = {present_count,
+		                           qpc_weave,
+		                           pending_predicted_ns,
+		                           pending_repaint,
+		                           pending_horizon_ns,
+		                           pending_horizon_base_qpc,
+		                           pending_repaint ? 0 : pending_vblank_qpc,
+		                           pending_copy_waited};
+		        ring_head = (ring_head + 1) % 8;
 			if (ring_count < 8) {
 				ring_count++;
 			}
@@ -1940,7 +2013,9 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 			pending_repaint = false;
 			pending_horizon_ns = 0;
 			pending_horizon_base_qpc = 0;
-		}
+		        pending_vblank_qpc = 0;
+		        pending_copy_waited = false;
+	        }
 
 		DXGI_FRAME_STATISTICS stats = {};
 		if (SUCCEEDED(sc->GetFrameStatistics(&stats))) {
@@ -2060,7 +2135,15 @@ weave_latency_log::after_present(const char *site, IDXGISwapChain *sc, struct la
 			 * live run showed 100% "wrong slot" at exactly +1 period.
 			 * Walk SyncQPCTime back by the refresh-count gap to the flip.
 			 */
-			if ((hz_trace == HZ_ON || po_enabled == PO_ON) && refresh_period_qpc != 0 &&
+		        // #2337: the same walk-back for the after-the-copy-wait check.
+		        if (refresh_period_qpc != 0 && stats.SyncRefreshCount >= stats.PresentRefreshCount) {
+			        const uint64_t back =
+			            (uint64_t)(stats.SyncRefreshCount - stats.PresentRefreshCount) * refresh_period_qpc;
+			        if ((uint64_t)stats.SyncQPCTime.QuadPart > back) {
+				        check_vblank(stats.PresentCount, (uint64_t)stats.SyncQPCTime.QuadPart - back);
+			        }
+		        }
+		        if ((hz_trace == HZ_ON || po_enabled == PO_ON) && refresh_period_qpc != 0 &&
 			    stats.SyncRefreshCount >= stats.PresentRefreshCount) {
 				const uint32_t lag = stats.SyncRefreshCount - stats.PresentRefreshCount;
 				const uint64_t flip_qpc =

@@ -877,6 +877,70 @@ int32_t
 comp_xbridge_pick_slot(struct comp_xbridge *xb, uint64_t want_gen);
 
 /*!
+ * #2337: may this bridge's slot be picked again after the weave wait? Only
+ * across adapters (one adapter's staged bridge keeps the pre-wait pick), and
+ * not under `DXR_WEAVE_ON_SCANOUT_DEPTH=1`, which asks for the seq-1 slot.
+ * Fixed for the life of the bridge.
+ */
+bool
+comp_xbridge_late_pick_possible(struct comp_xbridge *xb);
+
+/*!
+ * #2337: the newest LANDED slot of layout generation @p want_gen that is newer
+ * than @p than_seq, or -1. The second look @ref comp_xbridge_pick_slot's caller
+ * takes after its weave wait: the same non-blocking completion check, no
+ * statistics and no state change. A slot it returns needs its own
+ * @ref comp_xbridge_gpu_wait_slot.
+ *
+ * @param[out] out_submitted_seq The newest frame the bridge really copied.
+ * @param[out] out_transition_seq The newest frame whose layout generation,
+ *             content box or egress ring differed from the frame before it; 0 = none.
+ */
+int32_t
+comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
+                             uint64_t want_gen,
+                             uint64_t than_seq,
+                             uint64_t *out_submitted_seq,
+                             uint64_t *out_transition_seq);
+
+struct comp_late_pick_frame;
+struct comp_late_pick_result;
+struct comp_copy_wait_note;
+struct comp_copy_wait_stats;
+
+/*!
+ * #2337: wait for the copy of frame @p seq to land, for at most @p budget_ns.
+ * Blocks on the consumer fence's event and a high-resolution timer; no spinning.
+ * Where that timer does not exist (before Windows 10 1803) it does not wait:
+ * an ordinary one can overrun by a whole scheduler tick.
+ *
+ * @param[out] out_waited_ns How long it took.
+ * @return true when the copy has landed.
+ */
+bool
+comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns, uint64_t *out_waited_ns);
+
+//! #2337: the caller's counters for the `copy wait` log line; the bridge only prints them.
+struct comp_copy_wait_stats *
+comp_xbridge_copy_wait_stats(struct comp_xbridge *xb);
+
+/*!
+ * #2337: record what the second look led to, for the pick lines (the INFO every
+ * 1000 weaves and the end-of-session WARN). For a miss the bridge also times
+ * when the copy did land: a thread-pool wait on the consumer fence takes the
+ * time stamp, so nothing here blocks. One miss is timed at a time.
+ *
+ * @param wait_end_ns When the weave wait ended (os_monotonic).
+ * @param n What the frame did about a missing copy.
+ */
+void
+comp_xbridge_note_late_pick(struct comp_xbridge *xb,
+                            const struct comp_late_pick_frame *f,
+                            const struct comp_late_pick_result *r,
+                            uint64_t wait_end_ns,
+                            const struct comp_copy_wait_note *n);
+
+/*!
  * #918 R1 — the TRANSITION pick. The newest slot carrying @p want_gen content
  * whether or not its consumer copy has landed yet; -1 when there is none, or
  * when the output device could not open the consumer fence.

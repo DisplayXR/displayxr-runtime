@@ -31,6 +31,8 @@
 #include "util/u_misc.h"
 #include "util/u_tiling.h"
 #include "util/comp_lazy_transparency.h"
+#include "util/comp_copy_wait.h" // #2337: the short wait for a copy that is just late
+#include "util/comp_late_pick.h" // #2337: the slot pick after the weave wait
 #include "util/u_image_capture.h"
 
 #include "os/os_time.h"
@@ -462,6 +464,17 @@ struct comp_hub_d3d11
 	} pdt_ring[8];
 	//! The `seq` whose promise @ref pdt_ring last recorded (first set per frame wins).
 	uint64_t pdt_seq;
+
+	/*!
+	 * #2337: pick the egress slot again after the weave wait, when that is
+	 * steady (@ref split_late_pick). Set up with each bridge
+	 * (@ref split_late_pick_setup); off on the DIRECT ingress, on a
+	 * same-adapter bridge and under `DXR_HUB_PICK_AFTER_WAIT=0`.
+	 */
+	bool late_pick_on;
+	bool late_pick_engage_logged, late_pick_disengage_logged;
+	struct comp_late_pick late_pick;
+	struct comp_copy_wait copy_wait; //!< how long an app frame may wait for its own late copy
 
 	//! Panel extent, for the placement line and the bridge's plane sizing.
 	uint32_t panel_w, panel_h;
@@ -2437,6 +2450,38 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	return XRT_SUCCESS;
 }
 
+/*
+ * #2337: which pick order a freshly wired bridge gets, said once per bridge.
+ * Its history starts over with it: a new route's copy cost is a new question.
+ */
+static void
+split_late_pick_setup(struct comp_hub_d3d11 *s)
+{
+	comp_late_pick_init(&s->late_pick);
+	s->late_pick_engage_logged = false;
+	s->late_pick_disengage_logged = false;
+	const char *e = getenv("DXR_HUB_PICK_AFTER_WAIT");
+	const bool env_off = e != nullptr && e[0] == '0';
+	s->late_pick_on = !env_off && comp_xbridge_late_pick_possible(s->xbridge);
+	const uint32_t cap_us = comp_copy_wait_parse_cap_us(getenv("DXR_HUB_PICK_WAIT_US"));
+	comp_copy_wait_init(&s->copy_wait, cap_us);
+	if (s->late_pick_on) {
+		// Forget the checks of an earlier bridge.
+		struct comp_d3d11_target_vblank_checks vb = {};
+		comp_d3d11_target_take_vblank_checks(s->target, &vb);
+		U_LOG_W(
+		    "#2337 hub slot pick: AFTER the weave wait once %u frames in a row have crossed by then, else "
+		    "before it (DXR_HUB_PICK_AFTER_WAIT=0 = always before); a late copy is waited for up to %u us "
+		    "(DXR_HUB_PICK_WAIT_US)",
+		    s->late_pick.need, cap_us);
+	} else {
+		U_LOG_W("#2337 hub slot pick: BEFORE the weave wait (%s)", env_off ? "DXR_HUB_PICK_AFTER_WAIT=0"
+		                                                           : comp_xbridge_is_same_adapter(s->xbridge)
+		                                                               ? "same-adapter bridge"
+		                                                               : "DXR_WEAVE_ON_SCANOUT_DEPTH=1");
+	}
+}
+
 /*!
  * Wire comp_xbridge between the deposit's device (already recorded in @p s by
  * @ref comp_hub_d3d11_wire_bridge) and the output device, and allocate the
@@ -2586,6 +2631,7 @@ split_wire_xbridge(struct comp_hub_d3d11 *s, uint32_t dxgi_format, uint32_t widt
 	        "once per frame (#918 VK-1)",
 	        s->out_desc, (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
 	        (unsigned long)s->render_luid.HighPart, (unsigned long)s->render_luid.LowPart);
+	split_late_pick_setup(s);
 	return true;
 }
 
@@ -6512,6 +6558,150 @@ lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool content_known, boo
 	// logged it once, and the policy has latched on the composed chain.
 }
 
+//! An egress slot and what the weave reads off it first (its other per-slot
+//! data is looked up by @ref slot / @ref seq where it is used).
+struct split_weave_slot
+{
+	int32_t slot;
+	uint64_t seq;
+	uint32_t cw, ch;               //!< the content box it was painted at
+	ID3D11ShaderResourceView *srv; //!< borrowed from the bridge, uncropped
+};
+
+//! #2337: the newest landed slot newer than @p than_seq that can be woven whole, into @p n and @p f.
+static void
+split_late_peek(struct comp_hub_d3d11 *s,
+                uint64_t want_gen,
+                uint64_t than_seq,
+                struct comp_late_pick_frame *f,
+                struct split_weave_slot *n)
+{
+	*n = {};
+	f->late_seq = 0;
+	uint64_t gen = 0;
+	n->slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, than_seq, &f->submitted_seq, &f->transition_seq);
+	if (n->slot >= 0 && comp_xbridge_slot_seq(s->xbridge, n->slot, &n->seq) &&
+	    comp_xbridge_slot_layout(s->xbridge, n->slot, &gen, &n->cw, &n->ch) && gen == want_gen &&
+	    n->cw >= s->gen_cols && n->ch >= s->gen_rows) {
+		n->srv = static_cast<ID3D11ShaderResourceView *>(comp_xbridge_get_srv(s->xbridge, n->slot));
+	}
+	if (n->srv != nullptr) {
+		f->late_seq = n->seq;
+	}
+}
+
+/*
+ * #2337: the second look, after the weave wait of an APP frame.
+ *
+ * The pick before the wait is what decides whether this frame presents at all
+ * (#918 F4: nothing acquired, no frame-latency token spent). It is also taken
+ * right after the submit, so it is normally the previous frame; by the end of
+ * the wait this frame's own copy has usually landed. Swap to it here, before
+ * anything of the slot reaches the back buffer or the DP, when the judder guard
+ * says the swap is steady (comp_late_pick.h).
+ *
+ * The caller holds the compositor lock across the submit, the wait and this, so
+ * no slot is refilled meanwhile. Same layout generation only, so the tile grid
+ * the pre-wait half took is the one the new slot was painted with. A slot that
+ * cannot be woven whole is declined and the pre-wait pick stands.
+ *
+ * May block for the copy, at most DXR_HUB_PICK_WAIT_US (2 ms) and only with time
+ * to spare before the vblank. Under the compositor lock, like the weave wait
+ * before it (which may take 100 ms): the acquired back buffer, the segment plan
+ * and the slots looked up above are only valid while no resize, re-home or
+ * repaint can run. No hub mutex is held.
+ *
+ * @return true when @p ws was replaced; the caller then re-derives everything
+ *         it took from the old one.
+ */
+static bool
+split_late_pick(
+    struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight, uint64_t wait_end_ns, struct split_weave_slot *ws)
+{
+	struct comp_late_pick_frame f = {};
+	f.frame_seq = s->seq;
+	f.pre_seq = ws->seq;
+	f.pre_in_flight = pre_in_flight;
+	f.resizing = comp_d3d11_target_in_resize_hold(s->target);
+
+	struct split_weave_slot n = {};
+	split_late_peek(s, want_gen, ws->seq, &f, &n);
+
+	/*
+	 * This frame's own copy is missing: usually by a fraction of a millisecond,
+	 * with several to spare before the vblank. Wait for it, briefly
+	 * (comp_copy_wait.h: how long, and when not). First book how the earlier
+	 * waits turned out on the glass.
+	 */
+	struct comp_copy_wait_stats *st = comp_xbridge_copy_wait_stats(s->xbridge);
+	struct comp_d3d11_target_vblank_checks vb = {};
+	comp_d3d11_target_take_vblank_checks(s->target, &vb);
+	st->waited_shown += vb.waited;
+	st->waited_slipped += vb.waited_late;
+	st->other_shown += vb.other;
+	st->other_slipped += vb.other_late;
+	for (uint32_t i = 0; i < vb.other; i++) {
+		comp_copy_wait_shown_other(&s->copy_wait, i < vb.other_late);
+	}
+	for (uint32_t i = 0; i < vb.waited; i++) {
+		if (comp_copy_wait_shown(&s->copy_wait, i < vb.waited_late)) {
+			if (st->stops++ == 0) {
+				U_LOG_W(
+				    "#2337 hub slot pick: frames that waited for their copy miss their vblank more "
+				    "often than the others, no such wait for %u frames (logged once)",
+				    s->copy_wait.hold);
+			}
+		}
+	}
+	const uint64_t period_ns = comp_d3d11_target_get_display_period_ns(s->target);
+	comp_copy_wait_frame(&s->copy_wait, wait_end_ns, period_ns);
+	st->interval_ns = s->copy_wait.interval_ns;
+	st->base = s->copy_wait.base;
+	// Not around a resize or a layout change: those frames slip for their own
+	// reasons and never wait, so they are no baseline.
+	if (!comp_late_pick_unsettled(&f)) {
+		comp_d3d11_target_arm_vblank_check(s->target);
+	}
+
+	struct comp_copy_wait_note cw = {};
+	cw.slack_ns = -1;
+	cw.missing = comp_late_pick_copy_missing(&s->late_pick, &f);
+	if (cw.missing) {
+		cw.slack_ns = comp_d3d11_target_get_weave_slack_ns(s->target);
+		const uint64_t budget_ns = comp_copy_wait_budget(&s->copy_wait, cw.slack_ns, period_ns, &cw.verdict);
+		if (budget_ns > 0) {
+			if (comp_xbridge_wait_copy(s->xbridge, f.frame_seq, budget_ns, &cw.waited_ns)) {
+				split_late_peek(s, want_gen, ws->seq, &f, &n);
+			}
+			cw.rescued = f.late_seq == f.frame_seq;
+			comp_copy_wait_done(&s->copy_wait, cw.rescued, cw.waited_ns);
+			comp_d3d11_target_tag_copy_wait(s->target);
+		}
+	}
+
+	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
+	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns, &cw);
+
+	// The first of each per bridge; the totals are in the bridge's end lines.
+	if (r.event == COMP_LATE_PICK_EVENT_ENGAGED && !s->late_pick_engage_logged) {
+		s->late_pick_engage_logged = true;
+		U_LOG_W("#2337 hub slot pick: now after the weave wait, the frame woven is the one just submitted");
+	} else if (r.event == COMP_LATE_PICK_EVENT_DISENGAGED && !s->late_pick_disengage_logged) {
+		s->late_pick_disengage_logged = true;
+		U_LOG_W(
+		    "#2337 hub slot pick: a copy had not landed at the end of the weave wait, back to the pick "
+		    "before it until %u frames in a row land in time (logged once)",
+		    s->late_pick.need);
+	}
+
+	if (!r.use_late) {
+		return false;
+	}
+	*ws = n;
+	comp_xbridge_gpu_wait_slot(s->xbridge, ws->slot);
+	return true;
+}
+
 extern "C" bool
 comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas)
 {
@@ -6548,13 +6738,16 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	/*
-	 * THE SLOT IS PICKED BEFORE A SINGLE COMMAND IS RECORDED. Both #918 F4 and
-	 * R1 depend on that ordering: deciding after the back buffer had been
-	 * acquired and cleared would force a choice between presenting black and
-	 * abandoning a half-recorded frame.
+	 * WHETHER THERE IS A SLOT IS SETTLED BEFORE A SINGLE COMMAND IS RECORDED.
+	 * Both #918 F4 and R1 depend on that ordering: deciding after the back
+	 * buffer had been acquired and cleared would force a choice between
+	 * presenting black and abandoning a half-recorded frame. #2337: after the
+	 * weave wait an app frame may swap this slot for a newer one of the same
+	 * layout generation (split_late_pick), never for none.
 	 */
 	const uint64_t want_gen = s->layout_gen;
 	int32_t slot = -1;
+	bool slot_in_flight = false;
 	if (is_repaint) {
 		slot = comp_xbridge_get_weave_slot(s->xbridge);
 	} else {
@@ -6569,6 +6762,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 			 */
 			slot = comp_xbridge_pick_inflight_slot(s->xbridge, want_gen);
 			if (slot >= 0) {
+				slot_in_flight = true;
 				s->inflight_weaves++;
 			}
 		}
@@ -6608,15 +6802,6 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	/*
-	 * #1178 — the CONTENT probe, off unless DXR_SPLIT_CONTENT_PROBE=1. This is the
-	 * weave thread, which is where it has to run: it drives the output immediate
-	 * context. It reads the EGRESS slot rather than the (possibly cropped) SRV
-	 * above, because the destination of the bridge's own copy is the thing whose
-	 * emptiness no other diagnostic can see.
-	 */
-	comp_xbridge_content_probe(s->xbridge, slot);
-
-	/*
 	 * #1140 — the weave's geometry comes from the snapshot minted with the
 	 * generation just proved, and its content box from the SLOT's own stamp,
 	 * never from live CPU state. During a resize the slot is a frame behind the
@@ -6633,10 +6818,15 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	// The residual crop, only when the ring is oversized (R2 hysteresis).
+	// #2337: owed until the slot is final while the late pick is engaged, so a
+	// slot that is about to be swapped is not cropped for nothing.
 	uint32_t eg_w = 0, eg_h = 0;
 	comp_xbridge_get_egress_dims(s->xbridge, &eg_w, &eg_h);
-	if (slot_cw != eg_w || slot_ch != eg_h) {
+	bool crop_owed = slot_cw != eg_w || slot_ch != eg_h;
+	const bool late_pick = s->late_pick_on && !is_repaint;
+	if (crop_owed && !(late_pick && s->late_pick.engaged)) {
 		atlas_srv = split_crop_for_dp(s, atlas_srv, slot_cw, slot_ch);
+		crop_owed = false;
 	}
 
 	/*
@@ -6688,10 +6878,46 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		// recently submitted, and pairing it with that frame's promise reads a
 		// period early. Unknown seq = no D row, never a mispaired one.
 		uint64_t slot_seq = 0;
-		const uint64_t pdt =
-		    comp_xbridge_slot_seq(s->xbridge, slot, &slot_seq) ? split_pdt_get(s, slot_seq) : 0;
-		comp_d3d11_target_weave_mark(s->target, pdt, split_lens_3d(s));
+		(void)comp_xbridge_slot_seq(s->xbridge, slot, &slot_seq);
+		const bool wait_ok = comp_d3d11_target_weave_wait(s->target, split_lens_3d(s));
+		const uint64_t wait_end_ns = os_monotonic_get_ns();
+		/*
+		 * #2337: the slot is FINAL from here on. Everything before this read
+		 * only the back buffer, the window and last frame's probe, except the
+		 * four values re-derived below; everything after it is looked up by
+		 * `slot` or its seq (the promise, the lazy-transparency probe, the
+		 * backdrop / Local2D / mask planes and their recipe, the tile clip,
+		 * the segment partition, the capture), so no frame mixes two slots.
+		 * The rect mask raster and the HUD belong to no slot: they are the
+		 * submitted frame's, so a swap pairs them with their own pixels.
+		 */
+		if (late_pick) {
+			struct split_weave_slot ws = {slot, slot_seq, slot_cw, slot_ch, atlas_srv};
+			if (split_late_pick(s, want_gen, slot_in_flight, wait_end_ns, &ws)) {
+				slot = ws.slot;
+				slot_seq = ws.seq;
+				slot_cw = ws.cw;
+				slot_ch = ws.ch;
+				atlas_srv = ws.srv;
+				weave_view_w = slot_cw / weave_cols;
+				weave_view_h = slot_ch / weave_rows;
+				crop_owed = slot_cw != eg_w || slot_ch != eg_h;
+			}
+		}
+		if (crop_owed) {
+			atlas_srv = split_crop_for_dp(s, atlas_srv, slot_cw, slot_ch);
+		}
+		comp_d3d11_target_weave_stamp(s->target, split_pdt_get(s, slot_seq), wait_ok);
 	}
+
+	/*
+	 * #1178 — the CONTENT probe, off unless DXR_SPLIT_CONTENT_PROBE=1. This is the
+	 * weave thread, which is where it has to run: it drives the output immediate
+	 * context. It reads the EGRESS slot rather than the (possibly cropped) SRV
+	 * above, because the destination of the bridge's own copy is the thing whose
+	 * emptiness no other diagnostic can see.
+	 */
+	comp_xbridge_content_probe(s->xbridge, slot);
 
 	/*
 	 * Hand the vendor eye predictor last frame's MEASURED weave->scanout
