@@ -277,7 +277,12 @@ jobs:
       # loader's exports (the same 183 symbols) are those of v0.10.126.
       # (v0.10.127 and v0.10.128 have not been pinned.) versions.json
       # cnsdk_services moves with it.
-      CNSDK_TAG: v0.10.129
+      # v0.10.133: matches leia-plugin v2.31.10 (built against
+      # cnsdk-android-0.10.133+237.cbb151b). Maintenance release: headers apart from
+      # version.h and the loader's exports (the same 183 symbols) are those of
+      # v0.10.129. (v0.10.130 to v0.10.132 have not been pinned.) versions.json
+      # cnsdk_services moves with it.
+      CNSDK_TAG: v0.10.133
 
     steps:
 
