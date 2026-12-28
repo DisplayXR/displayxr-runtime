@@ -310,6 +310,8 @@ swapchain_height = max(tile_rows[i] * view_height[i])    across all modes i
 
 This is computed by `u_tiling_compute_system_atlas()`. On the shipping drivers the 2D mode (1 view at full display resolution) dominates, making the swapchain equal to the display resolution; a quilt larger than the panel would make the 3D mode the worst case instead (see the worked examples above).
 
+The view size an app is told while it runs follows its window (`window × scale`), and is capped to what this swapchain holds in the active layout: a window larger than the display is advertised the mode's full-display view size, never more (`oxr_views_change_cap_to_swapchain()`).
+
 ### Per-frame atlas is typically smaller
 
 Each frame, the app renders into a **content region** determined by the active rendering mode:

@@ -34,6 +34,7 @@ extern "C" {
 #endif
 
 struct xrt_rendering_mode;
+struct xrt_system_compositor_info;
 
 /*!
  * The spec's rate limit: "The runtime must: not use this event for frequent
@@ -256,6 +257,9 @@ oxr_views_change_cached_window_metrics(const struct xrt_window_metrics *cached,
  * - The maxImageRect* ceiling. oxr_views_change_update() clamps per view and
  *   edge-detects on the CLAMPED value, so doing it twice would be redundant and
  *   could disagree.
+ * - The swapchain ceiling of the active tile layout. The caller applies it to
+ *   this result and to the native getters' alike, with
+ *   oxr_views_change_cap_to_swapchain().
  *
  * @param mode The session's ACTIVE rendering mode. Over IPC the client proxy
  *        mirrors the whole table (ipc_client_hmd.c), and the active index is
@@ -284,6 +288,38 @@ oxr_views_change_size_from_window(const struct xrt_rendering_mode *mode,
                                   bool legacy_app_tile_scaling,
                                   uint32_t *out_w,
                                   uint32_t *out_h);
+
+/*!
+ * Cap a window-derived per-view size to what the session's worst-case swapchain
+ * holds in the active tile layout (#3152).
+ *
+ * Every producer of such a size - the five native getters and
+ * oxr_views_change_size_from_window() - answers window x view scale, which for
+ * a window larger than the display is a view that does not fit next to its
+ * neighbours. maxImageRect* does not catch it: that is the largest view of ANY
+ * mode (the full display in 2D), not of this layout. Called once, where all
+ * producers meet, before either view-size event sees the value.
+ *
+ * Only the advertised size is capped. A renderer's own atlas may still follow
+ * the window past the display.
+ *
+ * @param mode The active rendering mode of the head device.
+ * @param mode_index Its index.
+ * @param table The effective mode table of the session's window, or NULL. When
+ *        valid it replaces the head's layout for its slots (ADR-047 Amendment
+ *        10: the window may be on another screen).
+ * @param info The worst-case swapchain extent, and the legacy flag (a legacy
+ *        app's size is fixed and left alone). An unknown extent (0) is no cap.
+ *
+ * @return true when the size was reduced.
+ */
+bool
+oxr_views_change_cap_to_swapchain(const struct xrt_rendering_mode *mode,
+                                  uint32_t mode_index,
+                                  const struct xrt_effective_mode_table *table,
+                                  const struct xrt_system_compositor_info *info,
+                                  uint32_t *inout_w,
+                                  uint32_t *inout_h);
 
 const XrViewConfigurationView *
 oxr_views_change_select(struct oxr_views_change *vc,

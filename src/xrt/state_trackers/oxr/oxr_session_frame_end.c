@@ -3768,6 +3768,20 @@ oxr_session_frame_end(struct oxr_logger *log, struct oxr_session *sess, const Xr
 			}
 		}
 
+		// #3152: whichever leg answered, never advertise a view that does not
+		// fit the swapchain next to its neighbours in the active layout.
+		if (have_dims && sess->sys->xsysc != NULL) {
+			struct xrt_device *cap_head = GET_XDEV_BY_ROLE(sess->sys, head);
+			if (cap_head != NULL && cap_head->hmd != NULL) {
+				const uint32_t cap_idx = cap_head->hmd->active_rendering_mode_index;
+				if (cap_idx < cap_head->rendering_mode_count) {
+					(void)oxr_views_change_cap_to_swapchain(
+					    &cap_head->rendering_modes[cap_idx], cap_idx, &sess->eff_table,
+					    &sess->sys->xsysc->info, &view_w, &view_h);
+				}
+			}
+		}
+
 		if (have_dims && view_w > 0 && view_h > 0) {
 #ifdef OXR_HAVE_DXR_local_3d_zone
 			// The bespoke doorbell, unchanged (soft-deprecated by

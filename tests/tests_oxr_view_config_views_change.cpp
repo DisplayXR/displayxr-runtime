@@ -43,6 +43,9 @@
 #include <string>
 #include <vector>
 
+// Guards itself; inside the block below it would wrap the D3D headers too.
+#include "xrt/xrt_compositor.h" // struct xrt_system_compositor_info, for the #3152 cases
+
 extern "C" {
 #include "xrt/xrt_device.h" // struct xrt_rendering_mode, for the PR B cases
 #include "oxr_views_change.h"
@@ -510,6 +513,154 @@ TEST_CASE("PR B: a legacy app never derives dims at all (#1488 R4)", "[oxr][view
 	REQUIRE(oxr_views_change_size_from_window(&sbs, &wm, true, &w, &h) == false);
 	REQUIRE(w == 123); // outputs untouched
 	REQUIRE(h == 456);
+}
+
+/*
+ *
+ * #3152: the advertised size must fit the worst-case swapchain in the active
+ * tile layout, whatever the window's size.
+ *
+ */
+
+namespace {
+
+static constexpr uint32_t kDispW = 7680;
+static constexpr uint32_t kDispH = 4320;
+
+//! A mode of @p cols x @p rows full-display tiles at 1/cols x 1/rows scale.
+static struct xrt_rendering_mode
+mode_with_layout(uint32_t cols, uint32_t rows)
+{
+	struct xrt_rendering_mode m = {};
+	m.view_count = cols * rows;
+	m.tile_columns = cols;
+	m.tile_rows = rows;
+	m.view_scale_x = 1.0f / (float)cols;
+	m.view_scale_y = 1.0f / (float)rows;
+	return m;
+}
+
+static struct xrt_system_compositor_info
+swapchain_of(uint32_t w, uint32_t h)
+{
+	struct xrt_system_compositor_info info = {};
+	info.atlas_width_pixels = w;
+	info.atlas_height_pixels = h;
+	return info;
+}
+
+//! The size a session with this window is told: derive, then cap.
+static void
+advertised(const struct xrt_rendering_mode &m, uint32_t win_w, uint32_t win_h, uint32_t *w, uint32_t *h)
+{
+	struct xrt_window_metrics wm = window(win_w, win_h);
+	struct xrt_system_compositor_info info = swapchain_of(kDispW, kDispH);
+	REQUIRE(oxr_views_change_size_from_window(&m, &wm, false, w, h) == true);
+	(void)oxr_views_change_cap_to_swapchain(&m, 1, nullptr, &info, w, h);
+}
+
+} // namespace
+
+TEST_CASE("#3152: a window larger than the display never advertises more than the swapchain holds",
+          "[oxr][views_change]")
+{
+	const uint32_t layouts[][2] = {{1, 1}, {2, 1}, {1, 2}, {2, 2}, {4, 2}, {3, 3}};
+	const uint32_t windows[][2] = {
+	    {kDispW + 4, kDispH}, // wider
+	    {kDispW, kDispH + 4}, // taller
+	    {kDispW + 4, kDispH + 4}, {2 * kDispW, 3 * kDispH},
+	    {kDispW + 4, 100}, // wider only: the height must follow the window
+	    {100, kDispH + 4},
+	};
+
+	for (const auto &l : layouts) {
+		struct xrt_rendering_mode m = mode_with_layout(l[0], l[1]);
+		for (const auto &win : windows) {
+			CAPTURE(l[0], l[1], win[0], win[1]);
+			uint32_t w = 0, h = 0;
+			advertised(m, win[0], win[1], &w, &h);
+			CHECK(w * l[0] <= kDispW);
+			CHECK(h * l[1] <= kDispH);
+			// An axis past the display advertises the mode's full-display size.
+			if (win[0] >= kDispW) {
+				CHECK(w == kDispW / l[0]);
+			}
+			if (win[1] >= kDispH) {
+				CHECK(h == kDispH / l[1]);
+			}
+		}
+	}
+
+	// The reported case: 7684 wide in a two-column layout was told 3842.
+	uint32_t w = 0, h = 0;
+	advertised(mode_with_layout(2, 1), 7684, 4320, &w, &h);
+	CHECK(w == 3840);
+	CHECK(h == 4320);
+}
+
+TEST_CASE("#3152: a window inside the display is advertised exactly as before", "[oxr][views_change]")
+{
+	const uint32_t layouts[][2] = {{1, 1}, {2, 1}, {1, 2}, {2, 2}, {4, 2}, {3, 3}};
+	struct xrt_system_compositor_info info = swapchain_of(kDispW, kDispH);
+	for (const auto &l : layouts) {
+		struct xrt_rendering_mode m = mode_with_layout(l[0], l[1]);
+		for (uint32_t win_w = 1; win_w <= kDispW; win_w += 61) {
+			for (uint32_t win_h : {1u, 719u, 2161u, kDispH - 1, kDispH}) {
+				struct xrt_window_metrics wm = window(win_w, win_h);
+				uint32_t w = 0, h = 0;
+				if (!oxr_views_change_size_from_window(&m, &wm, false, &w, &h)) {
+					continue;
+				}
+				const uint32_t w0 = w, h0 = h;
+				CAPTURE(l[0], l[1], win_w, win_h);
+				REQUIRE_FALSE(oxr_views_change_cap_to_swapchain(&m, 1, nullptr, &info, &w, &h));
+				REQUIRE(w == w0);
+				REQUIRE(h == h0);
+			}
+		}
+	}
+}
+
+TEST_CASE("#3152: the cap follows the effective layout, and stays out of legacy and unknown", "[oxr][views_change]")
+{
+	struct xrt_rendering_mode quilt = mode_with_layout(4, 2);
+	struct xrt_system_compositor_info info = swapchain_of(kDispW, kDispH);
+
+	// The window is on another screen whose 3D slot is 2x1: a 3840-wide view fits.
+	struct xrt_effective_mode_table table = {};
+	table.valid = true;
+	table.slot[1].tile_columns = 2;
+	table.slot[1].tile_rows = 1;
+	uint32_t w = 3840, h = 4320;
+	CHECK_FALSE(oxr_views_change_cap_to_swapchain(&quilt, 1, &table, &info, &w, &h));
+	CHECK(w == 3840);
+	w = 3842;
+	CHECK(oxr_views_change_cap_to_swapchain(&quilt, 1, &table, &info, &w, &h));
+	CHECK(w == 3840);
+
+	// Outside the table's slots, or without a table: the head's own layout.
+	w = 3840;
+	CHECK(oxr_views_change_cap_to_swapchain(&quilt, 2, &table, &info, &w, &h));
+	CHECK(w == 1920);
+	CHECK(h == 2160);
+	table.valid = false;
+	w = 3840;
+	CHECK(oxr_views_change_cap_to_swapchain(&quilt, 1, &table, &info, &w, &h));
+	CHECK(w == 1920);
+
+	// Unknown swapchain extent: no cap.
+	info = swapchain_of(0, 0);
+	w = 9999;
+	h = 9999;
+	CHECK_FALSE(oxr_views_change_cap_to_swapchain(&quilt, 1, nullptr, &info, &w, &h));
+	CHECK(w == 9999);
+
+	// A legacy app's fixed compromise size is left alone.
+	info = swapchain_of(kDispW, kDispH);
+	info.legacy_app_tile_scaling = true;
+	CHECK_FALSE(oxr_views_change_cap_to_swapchain(&quilt, 1, nullptr, &info, &w, &h));
+	CHECK(w == 9999);
+	CHECK(h == 9999);
 }
 
 TEST_CASE("PR B: no usable window means no answer, which is the Linux case (#1488)", "[oxr][views_change]")
