@@ -6493,23 +6493,25 @@ struct split_weave_slot
  *
  * The caller holds the compositor lock across the submit, the wait and this, so
  * no slot is refilled meanwhile. Same layout generation only, so the tile grid
- * the pre-wait half took is the one the new slot was painted with. Non-blocking; a slot that cannot be woven whole is
- * declined and the pre-wait pick stands.
+ * the pre-wait half took is the one the new slot was painted with. Non-blocking; a slot that cannot be
+ * woven whole is declined and the pre-wait pick stands.
  *
  * @return true when @p ws was replaced; the caller then re-derives everything
  *         it took from the old one.
  */
 static bool
-split_late_pick(struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight, struct split_weave_slot *ws)
+split_late_pick(
+    struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight, uint64_t wait_end_ns, struct split_weave_slot *ws)
 {
 	struct comp_late_pick_frame f = {};
 	f.frame_seq = s->seq;
 	f.pre_seq = ws->seq;
 	f.pre_in_flight = pre_in_flight;
+	f.resizing = comp_d3d11_target_in_resize_hold(s->target);
 
 	struct split_weave_slot n = {};
 	uint64_t gen = 0;
-	n.slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, ws->seq, &f.submitted_seq);
+	n.slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, ws->seq, &f.submitted_seq, &f.transition_seq);
 	if (n.slot >= 0 && comp_xbridge_slot_seq(s->xbridge, n.slot, &n.seq) &&
 	    comp_xbridge_slot_layout(s->xbridge, n.slot, &gen, &n.cw, &n.ch) && gen == want_gen &&
 	    n.cw >= s->gen_cols && n.ch >= s->gen_rows) {
@@ -6519,15 +6521,16 @@ split_late_pick(struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight,
 		f.late_seq = n.seq;
 	}
 
-	enum comp_late_pick_event ev = COMP_LATE_PICK_EVENT_NONE;
-	const bool swap = comp_late_pick_step(&s->late_pick, &f, &ev);
-	comp_xbridge_note_late_pick(s->xbridge, f.late_seq != 0, swap);
+	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
+	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns,
+	                            r.evidence == COMP_LATE_PICK_MISS ? comp_d3d11_target_get_weave_slack_ns(s->target)
+	                                                              : -1);
 
-	// The first of each per bridge; the totals are in the bridge's end line.
-	if (ev == COMP_LATE_PICK_EVENT_ENGAGED && !s->late_pick_engage_logged) {
+	// The first of each per bridge; the totals are in the bridge's end lines.
+	if (r.event == COMP_LATE_PICK_EVENT_ENGAGED && !s->late_pick_engage_logged) {
 		s->late_pick_engage_logged = true;
 		U_LOG_W("#2337 hub slot pick: now after the weave wait, the frame woven is the one just submitted");
-	} else if (ev == COMP_LATE_PICK_EVENT_DISENGAGED && !s->late_pick_disengage_logged) {
+	} else if (r.event == COMP_LATE_PICK_EVENT_DISENGAGED && !s->late_pick_disengage_logged) {
 		s->late_pick_disengage_logged = true;
 		U_LOG_W(
 		    "#2337 hub slot pick: a copy had not landed at the end of the weave wait, back to the pick "
@@ -6535,7 +6538,7 @@ split_late_pick(struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight,
 		    s->late_pick.need);
 	}
 
-	if (!swap) {
+	if (!r.use_late) {
 		return false;
 	}
 	*ws = n;
@@ -6721,6 +6724,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		uint64_t slot_seq = 0;
 		(void)comp_xbridge_slot_seq(s->xbridge, slot, &slot_seq);
 		const bool wait_ok = comp_d3d11_target_weave_wait(s->target, split_lens_3d(s));
+		const uint64_t wait_end_ns = os_monotonic_get_ns();
 		/*
 		 * #2337: the slot is FINAL from here on. Everything before this read
 		 * only the back buffer, the window and last frame's probe, except the
@@ -6733,7 +6737,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		 */
 		if (late_pick) {
 			struct split_weave_slot ws = {slot, slot_seq, slot_cw, slot_ch, atlas_srv};
-			if (split_late_pick(s, want_gen, slot_in_flight, &ws)) {
+			if (split_late_pick(s, want_gen, slot_in_flight, wait_end_ns, &ws)) {
 				slot = ws.slot;
 				slot_seq = ws.seq;
 				slot_cw = ws.cw;

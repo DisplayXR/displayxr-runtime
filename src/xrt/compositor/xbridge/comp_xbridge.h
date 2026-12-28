@@ -893,20 +893,34 @@ comp_xbridge_late_pick_possible(struct comp_xbridge *xb);
  * @ref comp_xbridge_gpu_wait_slot.
  *
  * @param[out] out_submitted_seq The newest frame the bridge really copied.
+ * @param[out] out_transition_seq The newest frame whose layout generation,
+ *             content box or egress ring differed from the frame before it; 0 = none.
  */
 int32_t
 comp_xbridge_peek_newer_slot(struct comp_xbridge *xb,
                              uint64_t want_gen,
                              uint64_t than_seq,
-                             uint64_t *out_submitted_seq);
+                             uint64_t *out_submitted_seq,
+                             uint64_t *out_transition_seq);
+
+struct comp_late_pick_frame;
+struct comp_late_pick_result;
 
 /*!
- * #2337: count what the second look led to, for the pick-distribution lines.
- * @p woven: the newer slot was woven. Otherwise @p landed says whether there
- * was one (held back by the judder guard) or none.
+ * #2337: record what the second look led to, for the pick lines (the INFO every
+ * 1000 weaves and the end-of-session WARN). For a miss the bridge also times
+ * when the copy did land: a thread-pool wait on the consumer fence takes the
+ * time stamp, so nothing here blocks. One miss is timed at a time.
+ *
+ * @param wait_end_ns When the weave wait ended (os_monotonic).
+ * @param slack_ns How much later the weave could still have started; -1 = unknown.
  */
 void
-comp_xbridge_note_late_pick(struct comp_xbridge *xb, bool landed, bool woven);
+comp_xbridge_note_late_pick(struct comp_xbridge *xb,
+                            const struct comp_late_pick_frame *f,
+                            const struct comp_late_pick_result *r,
+                            uint64_t wait_end_ns,
+                            int64_t slack_ns);
 
 /*!
  * #918 R1 — the TRANSITION pick. The newest slot carrying @p want_gen content

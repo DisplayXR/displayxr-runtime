@@ -473,6 +473,32 @@ struct weave_latency_log
 	}
 
 	/*!
+	 * #2337: how much later than now an app weave could start and still make
+	 * the first vblank it can make now: that vblank, minus the measured
+	 * mark-to-present-return cost, minus now. -1 = no trusted grid. CPU side
+	 * only: the weave's own GPU time after the present is not in it. No effect
+	 * on the horizon ledger.
+	 */
+	int64_t
+	app_weave_slack_ns() const
+	{
+		const uint64_t sync = last_sync_qpc;
+		const uint64_t per = refresh_period_qpc;
+		LARGE_INTEGER f, now;
+		QueryPerformanceFrequency(&f);
+		QueryPerformanceCounter(&now);
+		const uint64_t nowq = (uint64_t)now.QuadPart;
+		if (sync == 0 || per == 0 || headroom_qpc == 0 || nowq <= sync ||
+		    nowq - sync > (uint64_t)f.QuadPart / 2) {
+			return -1;
+		}
+		const uint64_t head = headroom_qpc > per ? per : headroom_qpc;
+		const uint64_t ready = nowq + head;
+		const uint64_t vblank = sync + ((ready - sync) / per + 1) * per;
+		return (int64_t)((double)(vblank - ready) * 1e9 / (double)f.QuadPart);
+	}
+
+	/*!
 	 * Start the offset at a value the chain's owner already knows, instead of
 	 * handing a horizon that is short by it until the first coverage verdict
 	 * (PO_EPOCH_ARMED armed horizons, ~17 s at 60/s). Measured on the service's

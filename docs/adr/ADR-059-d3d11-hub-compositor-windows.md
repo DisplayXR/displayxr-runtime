@@ -293,7 +293,7 @@ report. Track the unblocked defaults here:
 | | VK deposit DIRECT ingress on one adapter | #2563 (v2.66.1) |
 | | D3D11 hub on one adapter (`same_adapter_needs_opt_in` off) | Amendment 4 |
 | GL hub validation (open) | GL hub default (today exactly `DXR_HUB=1`) | — |
-| #2337 (pick the slot after the weave wait) | cross-adapter DIRECT-equivalent freshness | Amendment 5 (hardware run open) |
+| #2337 (pick the slot after the weave wait) | cross-adapter DIRECT-equivalent freshness | Amendment 5 (light apps: fixed; apps with late copies: open) |
 
 ## Amendment 1 (2026-10-24) — bridge ingress is one frame stale; direct ingress is a frame fresher
 
@@ -442,15 +442,38 @@ Amendment 1 proposed, is not done: a late copy would then delay the present.
 
 **The judder guard** (`util/comp_late_pick.h`). A copy that sometimes misses the end of the wait would
 show one frame twice and skip the next. The late pick therefore engages after 30 consecutive frames
-whose own copy had landed by the end of the wait, and disengages on the first miss, when that frame is
-repeated anyway. After a miss it needs 120 such frames, doubled up to 3840 while it keeps failing within
-600 frames of engaging.
+whose own copy had landed by the end of the wait. An *isolated* miss, one after 600 or more hits, is
+tolerated: that frame repeats, the next one is skipped, and the late pick stays engaged. Any other miss
+disengages it, when that frame is repeated anyway, and it then needs 120 hits in a row, doubled up to
+3840 while it keeps failing.
+
+**Transitions are not judged.** A frame whose layout generation, content box or egress ring differs from
+the frame before it, a frame within 500 ms of a resize of the present target, a pre-wait pick taken in
+flight, and the 30 frames after a changed frame say nothing about the steady cost of a copy. The guard
+pauses over them and resumes in the state it had. A pause ends after 300 frames, so an app that changes
+size all the time is still guarded.
+
+**Why not simply stay engaged, or wait for the copy.** With independent misses at 60 Hz, staying engaged
+costs one repeat and one skip per miss: about 7 pairs a minute at 0.2 %, 70 at 2 %, 320 at 10 %. The guard
+trades those for a steady one-frame age, which above about 0.5 % means practically always the old pick.
+A bounded wait for the copy (at most 2 ms, and at most the time left before the weave would miss its
+vblank) could remove misses instead of choosing between those two, but only if the copies are late by
+less than that. The bridge now measures it: how long after the end of the wait a missing copy landed (a
+thread-pool wait on the consumer fence takes the time, nothing blocks), how much time the weave had
+left, and how many misses such a wait would have caught (`rescuable`). The time left does not include
+the weave's own GPU time after the present. The bounded wait is decided on those numbers.
 
 **Scope.** Cross-adapter bridges of the hub only. DIRECT ingress and a same-adapter staged bridge are
 unchanged. Not changed either: the D3D12 tier's own split, which also picks before its wait (it is the
 hub's fallback), and the D3D11 service, which paces *before* it submits, so there is no wait between its
-submit and its pick to move the pick past. `DXR_HUB_PICK_AFTER_WAIT=0` is the kill switch. Expected on a
-cross-adapter PC: D from about +16.7 ms to about 0. **Not measured on hardware yet.**
+submit and its pick to move the pick past. `DXR_HUB_PICK_AFTER_WAIT=0` is the kill switch.
+
+**Measured** (hybrid PC, 60 Hz panel, with the first version of the guard: no transition rule, every miss
+disengages). D p50: a Vulkan app 16.7 → 0.0 ms, with 2450 of 2615 frames woven fresh and the present rate
+unchanged at about 58/s; the D3D11 cube 0.0 ms, 2117 of 2146 fresh. A D3D12 engine app through the hybrid
+reroute wove only 715 of 1689 fresh (p50 14.9 ms), and a viewer resized every 3 s only 188 of 2079 (p50
+16.6 ms). The transition rule above is the answer to the second, not yet run on hardware; the first waits
+for the lateness numbers.
 
 ## References
 

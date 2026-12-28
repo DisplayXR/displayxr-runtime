@@ -290,6 +290,21 @@ uint64_t
 comp_d3d11_target_get_measured_weave_ns(struct comp_d3d11_target *target);
 
 /*!
+ * #2337: how much later than now an app weave could start and still make the
+ * vblank it can make now, in ns; -1 = no trusted vblank grid. Read right after
+ * @ref comp_d3d11_target_weave_wait. The weave's GPU time is not in it.
+ */
+int64_t
+comp_d3d11_target_get_weave_slack_ns(struct comp_d3d11_target *target);
+
+/*!
+ * #2564 / #2337: true while the target was resized less than half a second ago,
+ * when neither the frame cadence nor a late copy says anything about load.
+ */
+bool
+comp_d3d11_target_in_resize_hold(struct comp_d3d11_target *target);
+
+/*!
  * #206: FORWARD-computed weave→scanout for a weave recorded now, from the
  * vsync-locked vblank grid (0 = no trusted grid — DP falls back to the
  * retrospective heuristic). Feeds the DP's set_predicted_scanout slot.
