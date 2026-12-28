@@ -10,8 +10,30 @@
 #pragma once
 
 #include "xrt/xrt_results.h"
+#include "oxr_logger.h"
 #include "oxr_objects.h"
 
+
+/*!
+ * The one mapping of @ref XRT_ERROR_COMPOSITOR_DEVICE_LOST, whichever call hits
+ * it first: the session is lost, the instance is not. Flags the session (every
+ * later call then returns XR_ERROR_SESSION_LOST through
+ * OXR_VERIFY_SESSION_NOT_LOST) and lets the next xrPollEvent queue the
+ * XR_SESSION_STATE_LOSS_PENDING transition, so the app destroys and recreates
+ * the session. Logs at the transition only.
+ *
+ * @ingroup oxr_main
+ */
+static inline XrResult
+oxr_session_device_lost(struct oxr_logger *log, struct oxr_session *sess)
+{
+	if (!sess->has_lost) {
+		sess->runtime_loss_pending = true;
+		sess->has_lost = true;
+		oxr_warn(log, "The graphics device was lost, the session is lost");
+	}
+	return XR_ERROR_SESSION_LOST;
+}
 
 /*!
  * Helper define to check results from 'xrt_` functions (@ref xrt_result_t) and
@@ -25,6 +47,9 @@
 		if (check_ret == XRT_ERROR_IPC_FAILURE) {                                                              \
 			(SESS)->has_lost = true;                                                                       \
 			return oxr_error(LOG, XR_ERROR_INSTANCE_LOST, "Call to " #FUNCTION " failed");                 \
+		}                                                                                                      \
+		if (check_ret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {                                                   \
+			return oxr_session_device_lost(LOG, SESS);                                                     \
 		}                                                                                                      \
 		if (check_ret != XRT_SUCCESS) {                                                                        \
 			return oxr_error(LOG, XR_ERROR_RUNTIME_FAILURE, "Call to " #FUNCTION " failed");               \
@@ -50,6 +75,9 @@
 		if (check_ret == XRT_ERROR_IPC_FAILURE) {                                                              \
 			(SESS)->has_lost = true;                                                                       \
 			return oxr_error(LOG, XR_ERROR_INSTANCE_LOST, __VA_ARGS__);                                    \
+		}                                                                                                      \
+		if (check_ret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {                                                   \
+			return oxr_session_device_lost(LOG, SESS);                                                     \
 		}                                                                                                      \
 		if (check_ret != XRT_SUCCESS) {                                                                        \
 			return oxr_error(LOG, XR_ERROR_RUNTIME_FAILURE, __VA_ARGS__);                                  \

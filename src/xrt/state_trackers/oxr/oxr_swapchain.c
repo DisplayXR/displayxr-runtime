@@ -344,6 +344,9 @@ oxr_swapchain_common_create(struct oxr_logger *log,
 		return oxr_error(log, XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED,
 		                 "Specified swapchain format is not supported");
 	}
+	if (xret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {
+		return oxr_session_device_lost(log, sess);
+	}
 	if (xret != XRT_SUCCESS) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create swapchain");
 	}
