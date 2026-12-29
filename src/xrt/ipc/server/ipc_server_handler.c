@@ -9673,6 +9673,16 @@ ipc_handle_weave_window_create(volatile struct ipc_client_state *ics,
 	*out_window_id = 0;
 	xrt_result_t xret = weave_window_check(ics, "weave_window_create");
 	if (xret != XRT_SUCCESS) {
+		// Not PRESENT_OWNER was logged by the check. A create before the
+		// session has a compositor had no line: once per client (two threads
+		// that race here write it twice at worst).
+		static uint32_t s_logged_client_id = 0;
+		if (xret == XRT_ERROR_IPC_SESSION_NOT_CREATED && s_logged_client_id != ics->client_state.id) {
+			s_logged_client_id = ics->client_state.id;
+			IPC_WARN(ics->server,
+			         "weave_window_create: refused - client %u (pid %ld) has no session compositor yet",
+			         (uint32_t)ics->client_state.id, ics->peer_pid);
+		}
 		return xret;
 	}
 

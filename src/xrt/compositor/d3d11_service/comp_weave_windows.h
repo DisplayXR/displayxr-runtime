@@ -969,6 +969,106 @@ comp_weave_eye_window_uses_own(bool own_dp_ready,
 	return !(lead_is_other && lead_dp_ready && lead_woven);
 }
 
+/*
+ *
+ * ADR-067: why a window object is not created.
+ *
+ */
+
+//! Why the service does not create a window object. The order is the order asked.
+enum comp_weave_create_refusal
+{
+	COMP_WEAVE_CREATE_OK = 0,
+	//! Window objects are switched off in this service. Lasts for the service's life.
+	COMP_WEAVE_CREATE_SWITCHED_OFF,
+	//! This service's pipeline has no window objects. Lasts for the service's life.
+	COMP_WEAVE_CREATE_NO_PIPELINE,
+	//! The handle is not a window (any more). Lasts for that handle.
+	COMP_WEAVE_CREATE_NOT_A_WINDOW,
+	//! The session has bound its implicit window: one kind per session. Lasts
+	//! until the session unbinds it.
+	COMP_WEAVE_CREATE_IMPLICIT_BOUND,
+	//! The session already has an object for this OS window. Lasts until that one is destroyed.
+	COMP_WEAVE_CREATE_DUPLICATE,
+	//! The session has its full number of window objects. Lasts until one is destroyed.
+	COMP_WEAVE_CREATE_LIMIT,
+	COMP_WEAVE_CREATE_REASONS,
+};
+
+/*!
+ * May a session create a window object now? Everything asked is the session's
+ * own: nothing another session holds (an object for the same OS window, its
+ * count of objects, a session of the same process that is going away or has
+ * just gone) can refuse it, and nothing is bound for a session before it asks.
+ */
+static inline enum comp_weave_create_refusal
+comp_weave_window_create_refusal(bool switched_on,
+                                 bool pipeline,
+                                 bool is_window,
+                                 bool implicit_bound,
+                                 bool duplicate,
+                                 uint32_t live)
+{
+	if (!switched_on) {
+		return COMP_WEAVE_CREATE_SWITCHED_OFF;
+	}
+	if (!pipeline) {
+		return COMP_WEAVE_CREATE_NO_PIPELINE;
+	}
+	if (!is_window) {
+		return COMP_WEAVE_CREATE_NOT_A_WINDOW;
+	}
+	if (implicit_bound) {
+		return COMP_WEAVE_CREATE_IMPLICIT_BOUND;
+	}
+	if (duplicate) {
+		return COMP_WEAVE_CREATE_DUPLICATE;
+	}
+	if (live >= XRT_WEAVE_MAX_WINDOWS) {
+		return COMP_WEAVE_CREATE_LIMIT;
+	}
+	return COMP_WEAVE_CREATE_OK;
+}
+
+//! The reason and how long it lasts, for the log line.
+static inline const char *
+comp_weave_create_refusal_str(enum comp_weave_create_refusal r)
+{
+	switch (r) {
+	case COMP_WEAVE_CREATE_OK: return "none";
+	case COMP_WEAVE_CREATE_SWITCHED_OFF: return "window objects are switched off in this service";
+	case COMP_WEAVE_CREATE_NO_PIPELINE: return "this service's pipeline has no window objects";
+	case COMP_WEAVE_CREATE_NOT_A_WINDOW: return "the handle is not a live window";
+	case COMP_WEAVE_CREATE_IMPLICIT_BOUND:
+		return "the session has bound its implicit window (one kind per session; lasts until it unbinds it)";
+	case COMP_WEAVE_CREATE_DUPLICATE:
+		return "the session already has an object for this window (lasts until that one is destroyed)";
+	case COMP_WEAVE_CREATE_LIMIT:
+		return "the session has its full number of window objects (lasts until one is destroyed)";
+	default: return "unknown";
+	}
+}
+
+/*!
+ * Is a line due for refusal @p r of a session? Once per session and reason,
+ * so a caller that tries again does not fill the log. A create that succeeds
+ * starts over (@p r = COMP_WEAVE_CREATE_OK): a later refusal is news again.
+ */
+static inline bool
+comp_weave_create_refusal_log_due(uint32_t *seen, enum comp_weave_create_refusal r)
+{
+	if (r == COMP_WEAVE_CREATE_OK) {
+		*seen = 0;
+		return false;
+	}
+	const uint32_t bit = 1u << ((uint32_t)r < 31u ? (uint32_t)r : 31u);
+	if ((*seen & bit) != 0) {
+		return false;
+	}
+	*seen |= bit;
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

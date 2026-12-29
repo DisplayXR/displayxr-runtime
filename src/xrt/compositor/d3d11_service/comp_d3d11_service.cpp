@@ -2052,6 +2052,9 @@ struct d3d11_service_compositor
 	//! ADR-067: slot of the window whose display processor answers for the
 	//! session's viewer (svc_win_eye_lead). 0 = none picked. Under render_mutex.
 	uint32_t weave_eye_lead{0};
+	//! ADR-067: the reasons a window object was refused that were already
+	//! logged (comp_weave_create_refusal_log_due). The client's own IPC thread.
+	uint32_t weave_create_refused_seen{0};
 	//! ADR-067 R3: the display processor the session's union mask stands on
 	//! (NULL = none), the key of the union rastered last, and the union itself
 	//! (scratch, too large for a stack). render_mutex.
@@ -37190,32 +37193,41 @@ comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
 {
 	(void)geometry; // Windows reads the window itself
 	*out_window_id = 0;
-	if (xc == nullptr || xc->destroy != compositor_destroy || !svc_weave_multi_window_enabled()) {
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
 		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	struct d3d11_service_system *sys = c->sys;
-	if (sys == nullptr || !pipeline_always_on(sys)) {
-		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
-	}
 	HWND h = (HWND)(uintptr_t)hwnd;
-	if (h == nullptr || !IsWindow(h)) {
-		U_LOG_W("ADR-067: REFUSING a weave window for hwnd=%p - not a live window", (void *)h);
-		return XRT_ERROR_WEAVE_REFUSED;
-	}
 	DWORD pid = 0;
-	(void)GetWindowThreadProcessId(h, &pid);
-	// A session uses window objects or its implicit window, never both; and it
-	// has one object per OS window.
-	if (c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT].weave_hwnd != nullptr) {
-		U_LOG_W("ADR-067: REFUSING a weave window - '%s' has bound its implicit window", c->slot_app_name);
-		return XRT_ERROR_WEAVE_REFUSED;
+	const bool is_window = h != nullptr && IsWindow(h) != FALSE;
+	if (is_window) {
+		(void)GetWindowThreadProcessId(h, &pid);
 	}
+	bool duplicate = false;
 	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
-		if (c->weave_tab.id[i] != 0 && c->weave_win[i].weave_hwnd == h) {
-			U_LOG_W("ADR-067: REFUSING a second weave window for hwnd=%p in one session", (void *)h);
-			return XRT_ERROR_WEAVE_REFUSED;
+		duplicate = duplicate || (c->weave_tab.id[i] != 0 && c->weave_win[i].weave_hwnd == h);
+	}
+	// A session uses window objects or its implicit window, never both, and has
+	// one object per OS window. All of it is this session's own state: an
+	// object another session holds for the same window, and a session of the
+	// same process that has just gone, refuse nothing. The implicit window is
+	// bound only by the client's own bind call, never for it.
+	enum comp_weave_create_refusal why = comp_weave_window_create_refusal(
+	    svc_weave_multi_window_enabled(), sys != nullptr && pipeline_always_on(sys), is_window,
+	    c->weave_win[COMP_WEAVE_WINDOW_IMPLICIT].weave_hwnd != nullptr, duplicate, c->weave_tab.live);
+	if (why != COMP_WEAVE_CREATE_OK) {
+		// Once per session and reason: a caller may try again for a long time.
+		if (comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, why)) {
+			U_LOG_W(
+			    "ADR-067: REFUSING a weave window for hwnd=%p of '%s': %s (logged once per session "
+			    "and reason)",
+			    (void *)h, c->slot_app_name, comp_weave_create_refusal_str(why));
 		}
+		if (why == COMP_WEAVE_CREATE_SWITCHED_OFF || why == COMP_WEAVE_CREATE_NO_PIPELINE) {
+			return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+		}
+		return why == COMP_WEAVE_CREATE_LIMIT ? XRT_ERROR_WEAVE_WINDOW_LIMIT : XRT_ERROR_WEAVE_REFUSED;
 	}
 
 	render_mutex_fair_lock lock(sys);
@@ -37232,8 +37244,15 @@ comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
 		}
 	}
 	if (xret != XRT_SUCCESS) {
+		if (comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, COMP_WEAVE_CREATE_LIMIT)) {
+			U_LOG_W(
+			    "ADR-067: REFUSING a weave window for hwnd=%p of '%s': %s (logged once per session "
+			    "and reason)",
+			    (void *)h, c->slot_app_name, comp_weave_create_refusal_str(COMP_WEAVE_CREATE_LIMIT));
+		}
 		return xret;
 	}
+	(void)comp_weave_create_refusal_log_due(&c->weave_create_refused_seen, COMP_WEAVE_CREATE_OK);
 	struct svc_weave_window *ww = &c->weave_win[slot];
 	ww->weave_hwnd = h;
 	ww->weave_hwnd_pid = pid;

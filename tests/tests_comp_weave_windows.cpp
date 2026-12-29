@@ -1228,3 +1228,69 @@ TEST_CASE("weave eye lead: a locate for a window that is not woven is answered b
 	REQUIRE_FALSE(comp_weave_eye_window_uses_own(false, false, true, true, true)); // no own: as before
 	REQUIRE_FALSE(comp_weave_eye_window_uses_own(false, true, false, false, false));
 }
+
+/*
+ *
+ * ADR-067: why a window object is not created.
+ *
+ */
+
+TEST_CASE("weave window create: only the session's own state can refuse")
+{
+	// switched_on, pipeline, is_window, implicit_bound, duplicate, live
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, false, 0) == COMP_WEAVE_CREATE_OK);
+	// A session that reconnects starts empty: nothing to wait for. (What another
+	// session holds is no input at all.)
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, false, XRT_WEAVE_MAX_WINDOWS - 1) ==
+	        COMP_WEAVE_CREATE_OK);
+	REQUIRE(comp_weave_window_create_refusal(false, true, true, false, false, 0) == COMP_WEAVE_CREATE_SWITCHED_OFF);
+	REQUIRE(comp_weave_window_create_refusal(true, false, true, false, false, 0) == COMP_WEAVE_CREATE_NO_PIPELINE);
+	REQUIRE(comp_weave_window_create_refusal(true, true, false, false, false, 0) == COMP_WEAVE_CREATE_NOT_A_WINDOW);
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, true, false, 0) == COMP_WEAVE_CREATE_IMPLICIT_BOUND);
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, true, 1) == COMP_WEAVE_CREATE_DUPLICATE);
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, false, XRT_WEAVE_MAX_WINDOWS) ==
+	        COMP_WEAVE_CREATE_LIMIT);
+	// The first reason in the order is the one named.
+	REQUIRE(comp_weave_window_create_refusal(false, false, false, true, true, 99) ==
+	        COMP_WEAVE_CREATE_SWITCHED_OFF);
+	REQUIRE(comp_weave_window_create_refusal(true, true, false, true, true, 99) == COMP_WEAVE_CREATE_NOT_A_WINDOW);
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, true, true, 99) == COMP_WEAVE_CREATE_IMPLICIT_BOUND);
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, true, 99) == COMP_WEAVE_CREATE_DUPLICATE);
+	// The table agrees on the limit.
+	struct comp_weave_window_table t;
+	comp_weave_window_table_init(&t);
+	uint32_t slot = 0, id = 0;
+	for (uint32_t i = 0; i < XRT_WEAVE_MAX_WINDOWS; i++) {
+		REQUIRE(comp_weave_window_create_refusal(true, true, true, false, false, t.live) ==
+		        COMP_WEAVE_CREATE_OK);
+		REQUIRE(comp_weave_window_table_create(&t, &slot, &id) == XRT_SUCCESS);
+	}
+	REQUIRE(comp_weave_window_create_refusal(true, true, true, false, false, t.live) == COMP_WEAVE_CREATE_LIMIT);
+	REQUIRE(comp_weave_window_table_create(&t, &slot, &id) == XRT_ERROR_WEAVE_WINDOW_LIMIT);
+	// Every reason has a text of its own.
+	for (int a = 1; a < COMP_WEAVE_CREATE_REASONS; a++) {
+		REQUIRE(std::string(comp_weave_create_refusal_str((enum comp_weave_create_refusal)a)) != "unknown");
+		for (int b = a + 1; b < COMP_WEAVE_CREATE_REASONS; b++) {
+			REQUIRE(std::string(comp_weave_create_refusal_str((enum comp_weave_create_refusal)a)) !=
+			        comp_weave_create_refusal_str((enum comp_weave_create_refusal)b));
+		}
+	}
+}
+
+TEST_CASE("weave window create: a refusal is logged once per session and reason")
+{
+	uint32_t seen = 0;
+	REQUIRE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_IMPLICIT_BOUND));
+	for (int i = 0; i < 100; i++) { // a caller that tries again
+		REQUIRE_FALSE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_IMPLICIT_BOUND));
+	}
+	REQUIRE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_LIMIT)); // another reason
+	REQUIRE_FALSE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_LIMIT));
+	REQUIRE_FALSE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_IMPLICIT_BOUND));
+	// Another session has its own.
+	uint32_t other = 0;
+	REQUIRE(comp_weave_create_refusal_log_due(&other, COMP_WEAVE_CREATE_IMPLICIT_BOUND));
+	// A create that worked is never a line, and what is refused after it is news.
+	REQUIRE_FALSE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_OK));
+	REQUIRE(comp_weave_create_refusal_log_due(&seen, COMP_WEAVE_CREATE_LIMIT));
+}
