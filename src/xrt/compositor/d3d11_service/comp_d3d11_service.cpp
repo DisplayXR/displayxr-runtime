@@ -2901,6 +2901,10 @@ struct d3d11_service_system
 	//! True when display is in 3D mode (weaver active). False = 2D passthrough.
 	bool hardware_display_3d;
 
+	//! ADR-067 R3: the user's 2D/3D key last switched the display to 2D. Not
+	//! "the display is in 2D": it starts there, and that holds nobody.
+	std::atomic<bool> user_display_2d{false};
+
 	//! Workspace mode: multi-compositor with shared window for all clients.
 	//! Read from base.info.workspace_mode on first client connect.
 	//!
@@ -27164,6 +27168,9 @@ service_apply_mode_key(struct d3d11_service_system *sys,
 	                                 (int32_t)selected, qwerty_force_2d, c->mode_fill_views_seen);
 	switch (d.action) {
 	case U_RENDERING_MODE_KEY_APPLY:
+		// ADR-067 R3: the user's own choice. It holds a session's weave window
+		// objects flat until the user's next key ends it (svc_window_object_gate).
+		sys->user_display_2d.store(!d.want_3d, std::memory_order_release);
 		if (sys->workspace_mode && sys->multi_comp != nullptr) { // #961: acked flip needs the render thread
 			multi_compositor_request_mode_flip(sys, d.target, /*origin=*/-1);
 		} else {
@@ -36245,11 +36252,13 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys) ||
 	              (!f.gone && !f.hidden && mon == nullptr);
 	// ADR-028: the lens state is not the content recipe. A display held in 2D by
-	// the user (the service applied the request for the client: hw_override 0;
-	// a session with window objects cannot ask for a mode itself) or by a
-	// workspace controller wins over the declared areas.
-	f.display_2d = c->hw_override.load(std::memory_order_acquire) == 0 ||
-	               (sys->workspace_mode && !client_holds_foreground_override(sys, c));
+	// the user (the 2D/3D key: sys->user_display_2d; or a hardware-2D request
+	// the service applied for this client: hw_override 0, which a session with
+	// window objects cannot set itself) or by a workspace controller wins over
+	// the declared areas. A display that is merely still in 2D is not held.
+	f.display_2d = comp_weave_display_held_2d(c->hw_override.load(std::memory_order_acquire) == 0,
+	                                          sys->user_display_2d.load(std::memory_order_acquire),
+	                                          sys->workspace_mode, client_holds_foreground_override(sys, c));
 	f.dp = (enum comp_weave_window_dp_state)ww->obj_dp.load(std::memory_order_acquire);
 	f.dp_backoff = ww->obj_dp_started_ns != 0 && now_ns - ww->obj_dp_started_ns < SVC_WINDOW_DP_RETRY_NS;
 	const struct comp_weave_window_verdict v = comp_weave_window_decide(&f);

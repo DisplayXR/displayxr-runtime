@@ -191,11 +191,25 @@ enum comp_weave_window_dp_state
 
 //! What the engine knows about a window when a submit for it arrives.
 /*!
- * What a window reports while the display is held in 2D (facts.display_2d). The
- * wire has no value of its own for it yet; FLAT_BUDGET ("the runtime does not
- * weave this window now") is the nearest. One place to change when it has.
+ * Is the display held in 2D by a choice that outranks a session's declared
+ * areas (comp_weave_window_facts::display_2d)? Each input is one way the choice
+ * arrives:
+ *
+ * @param requested_2d   a hardware-2D request stands for this client (applied
+ *                       by the service for it; a session with window objects
+ *                       cannot make one itself).
+ * @param user_key_2d    the user's 2D/3D key last switched the display to 2D.
+ * @param workspace_mode a workspace controller owns the display mode...
+ * @param holds_override ...unless this client holds its foreground override.
+ *
+ * A display that is merely still in 2D (nobody has declared a 3D area yet) is
+ * NOT held: the first woven window turns 3D on.
  */
-#define COMP_WEAVE_WINDOW_STATE_DISPLAY_2D XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET
+static inline bool
+comp_weave_display_held_2d(bool requested_2d, bool user_key_2d, bool workspace_mode, bool holds_override)
+{
+	return requested_2d || user_key_2d || (workspace_mode && !holds_override);
+}
 
 struct comp_weave_window_facts
 {
@@ -261,7 +275,7 @@ comp_weave_window_decide(const struct comp_weave_window_facts *f)
 	} else if (f->no_screen) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
 	} else if (f->display_2d) {
-		v.state = COMP_WEAVE_WINDOW_STATE_DISPLAY_2D;
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D;
 	} else if (f->dp == COMP_WEAVE_WINDOW_DP_REFUSED) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
 	} else if (f->dp == COMP_WEAVE_WINDOW_DP_NONE) {

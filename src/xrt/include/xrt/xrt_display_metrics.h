@@ -191,6 +191,8 @@ enum xrt_weave_window_state_kind
 	XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET = 5,
 	XRT_WEAVE_WINDOW_STATE_FLAT_GONE = 6,
 	XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY = 7,
+	//! The display is held in 2D by the user or a workspace controller.
+	XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D = 8,
 };
 
 /*!

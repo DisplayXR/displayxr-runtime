@@ -305,7 +305,7 @@ TEST_CASE("weave windows: a display held in 2D wins over the declared areas")
 	// Held in 2D: flat, out of the mask, and not HIDDEN (the window is visible).
 	f.display_2d = true;
 	v = comp_weave_window_decide(&f);
-	CHECK(v.state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+	CHECK(v.state == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
 	CHECK(v.state != XRT_WEAVE_WINDOW_STATE_WOVEN);
 	CHECK(v.state != XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN);
 	CHECK_FALSE(v.contributes);
@@ -314,10 +314,10 @@ TEST_CASE("weave windows: a display held in 2D wins over the declared areas")
 	// No display processor is started for a window that will not be woven.
 	f.dp = COMP_WEAVE_WINDOW_DP_NONE;
 	v = comp_weave_window_decide(&f);
-	CHECK(v.state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+	CHECK(v.state == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
 	CHECK_FALSE(v.start_dp);
 	f.dp = COMP_WEAVE_WINDOW_DP_REFUSED;
-	CHECK(comp_weave_window_decide(&f).state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+	CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
 
 	// The window's own reasons still come first.
 	f.dp = COMP_WEAVE_WINDOW_DP_READY;
@@ -339,6 +339,45 @@ TEST_CASE("weave windows: a display held in 2D wins over the declared areas")
 	v = comp_weave_window_decide(&g);
 	CHECK(v.state == XRT_WEAVE_WINDOW_STATE_WOVEN);
 	CHECK(v.contributes);
+
+	// ...and the caller is told nothing else changed: the window stood still
+	// through the hold, so its geometry generation is the one from before.
+	struct comp_weave_window_geometry geo = {};
+	const uint64_t before = comp_weave_window_geometry_note(&geo, 10, 20, 800, 600, 1);
+	for (int frame = 0; frame < 5; frame++) { // submits during the hold
+		CHECK(comp_weave_window_geometry_note(&geo, 10, 20, 800, 600, 1) == before);
+	}
+	CHECK(comp_weave_window_geometry_note(&geo, 10, 20, 800, 600, 1) == before); // the first one after it
+	CHECK((int)XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D == 8);
+	CHECK(XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D != XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET);
+}
+
+TEST_CASE("weave windows: every way the display is held in 2D, and none by default")
+{
+	// Nobody chose anything: a display that just starts in 2D is not held.
+	CHECK_FALSE(comp_weave_display_held_2d(false, false, false, false));
+	CHECK_FALSE(comp_weave_display_held_2d(false, false, false, true));
+	// A hardware-2D request applied for the client.
+	CHECK(comp_weave_display_held_2d(true, false, false, false));
+	// The user's 2D/3D key.
+	CHECK(comp_weave_display_held_2d(false, true, false, false));
+	CHECK(comp_weave_display_held_2d(false, true, true, true)); // also over a foreground override
+	// A workspace controller owns the mode, unless the client holds its foreground override.
+	CHECK(comp_weave_display_held_2d(false, false, true, false));
+	CHECK_FALSE(comp_weave_display_held_2d(false, false, true, true));
+
+	// Each of them makes the window flat, and its end makes it woven again.
+	const bool held[] = {comp_weave_display_held_2d(true, false, false, false),
+	                     comp_weave_display_held_2d(false, true, false, false),
+	                     comp_weave_display_held_2d(false, false, true, false)};
+	for (bool h : held) {
+		struct comp_weave_window_facts f = {};
+		f.dp = COMP_WEAVE_WINDOW_DP_READY;
+		f.display_2d = h;
+		CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+		f.display_2d = comp_weave_display_held_2d(false, false, false, false);
+		CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	}
 }
 
 TEST_CASE("weave windows: the first 3D area turns the lens on, the last one leaving turns it off")

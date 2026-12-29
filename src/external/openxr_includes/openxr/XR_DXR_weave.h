@@ -1513,6 +1513,9 @@ typedef enum XrWeaveWindowStateDXR {
     XR_WEAVE_WINDOW_STATE_FLAT_BUDGET_DXR    = 5, //!< Held back so that other windows keep their rate.
     XR_WEAVE_WINDOW_STATE_FLAT_GONE_DXR      = 6, //!< The OS window no longer exists; destroy the object.
     XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR     = 7, //!< The submit declared no 3D area (rectCount 0).
+    //! The display is held in 2D by the user or a workspace controller. The areas
+    //! stay declared; draw one view. 3D comes back by itself: a later submit is WOVEN.
+    XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D_DXR = 8,
     XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR       = 0x7FFFFFFF
 } XrWeaveWindowStateDXR;
 

@@ -1479,6 +1479,7 @@ values rise across all windows.
 | `FLAT_BUDGET` | The runtime does not weave this window now. |
 | `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. |
 | `FLAT_EMPTY` | The submit declared no 3D area. |
+| `FLAT_DISPLAY_2D` | The display is held in 2D by the user or a workspace controller. The areas stay declared; draw one view. 3D comes back by itself. |
 
 For every state but `WOVEN` the submit returns `XR_SUCCESS`, hands out no texture and leaves the
 earlier output alone. The caller then shows **one view, flat**: never the side-by-side input and
@@ -1520,6 +1521,12 @@ several threads; the runtime runs them one at a time.
   textures. The caller may reuse them at once.
 - *A window that is gone.* The next submit reports `FLAT_GONE`, and so does every later one.
   `xrDestroyWeaveWindowDXR` is still valid then, and is what ends it.
+- *A display held in 2D.* While the user's 2D choice or a workspace controller's mode holds, every
+  window of the session reports `FLAT_DISPLAY_2D` and nothing of it is read or woven. The caller
+  keeps submitting its areas. The first submit after the hold ends is answered as if it had never
+  been: no new geometry, select or create is needed, and `geometryGeneration` has not moved. (The
+  window's display processor may have been given back meanwhile; then `FLAT_NOT_READY` comes
+  first.) A caller older than this value sees a number it does not know and draws flat.
 - *The input fence* (v24) is one counter for the session. Its values rise across all windows.
 - *A window left without a woven submit for the weave-idle time* (hidden, for example) gives its
   display processor back. When it is submitted again it reports `FLAT_NOT_READY` until it is back.
