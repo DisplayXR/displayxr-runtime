@@ -1101,6 +1101,24 @@ struct svc_weave_window
 	struct comp_segments_view_size *view_size;
 	struct xrt_effective_mode_table view_eff;
 	int64_t view_eff_ns; //!< when @ref view_eff was last recomputed (0 = never)
+
+	/*
+	 * -- Weave-idle release. The stamp is atomic (written by the submit, read by
+	 *    the render thread); the two latches are the render thread's, under
+	 *    render_mutex. --
+	 */
+
+	//! Weave-idle release: monotonic ns of this present-owner's last
+	//! xrWeaveSubmitDXR (0 = never). Written by the submit (IPC thread), read by
+	//! the render thread — see pipeline_weave_idle_release_if_due.
+	std::atomic<int64_t> weave_last_submit_ns{0};
+	//! Weave-idle release: the DPs were released because this present-owner
+	//! stopped weaving. Render thread only, under render_mutex.
+	bool weave_idle_released = false;
+	//! Weave-idle release: the release also retired a panel DP that lived on
+	//! the service window (the #1172/#939 ingest-DP case), so the resume must
+	//! put one back there. Render thread only, under render_mutex.
+	bool weave_idle_rebind_panel = false;
 };
 
 struct d3d11_client_render_resources
@@ -1819,17 +1837,6 @@ struct d3d11_service_compositor
 	std::atomic<int64_t> client_texture_last_skip_ns{0};
 	std::atomic<int64_t> client_texture_last_ok_ns{0};
 
-	//! Weave-idle release: monotonic ns of this present-owner's last
-	//! xrWeaveSubmitDXR (0 = never). Written by the submit (IPC thread), read by
-	//! the render thread — see pipeline_weave_idle_release_if_due.
-	std::atomic<int64_t> weave_last_submit_ns{0};
-	//! Weave-idle release: the DPs were released because this present-owner
-	//! stopped weaving. Render thread only, under render_mutex.
-	bool weave_idle_released = false;
-	//! Weave-idle release: the release also retired a panel DP that lived on
-	//! the service window (the #1172/#939 ingest-DP case), so the resume must
-	//! put one back there. Render thread only, under render_mutex.
-	bool weave_idle_rebind_panel = false;
 	//! A mode request from this client was denied because there was no panel
 	//! DP (reason NO_DISPLAY_PROCESSOR). In practice: it asked while it was
 	//! weave-idle released, just before the submit that brings the DP back.
@@ -14185,24 +14192,24 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		return false;
 	}
 	const int64_t grace_ns = dxr_weave_idle_ns();
-	const int64_t last_ns = fc->weave_last_submit_ns.load(std::memory_order_acquire);
+	const int64_t last_ns = svc_win0(fc)->weave_last_submit_ns.load(std::memory_order_acquire);
 	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	// A workspace controller owns the panel; a client that has never woven has
 	// nothing of its own to release yet.
 	const bool idle = grace_ns > 0 && !sys->workspace_mode && last_ns != 0 && now_ns - last_ns >= grace_ns;
 	if (!idle) {
-		if (fc->weave_idle_released) {
-			fc->weave_idle_released = false;
+		if (svc_win0(fc)->weave_idle_released) {
+			svc_win0(fc)->weave_idle_released = false;
 			// Only the ingest-DP branch keeps the panel DP off the client's
 			// window; everywhere else the ordinary per-frame bind restores it.
-			fc->weave_idle_rebind_panel =
-			    fc->weave_idle_rebind_panel && svc_client_wants_ingest_dp(sys, fc);
+			svc_win0(fc)->weave_idle_rebind_panel =
+			    svc_win0(fc)->weave_idle_rebind_panel && svc_client_wants_ingest_dp(sys, fc);
 			U_LOG_W("[pipeline] weave-idle: '%s' is weaving again — rebinding its display processors",
 			        fc->slot_app_name);
 		}
 		return false;
 	}
-	if (fc->weave_idle_released) {
+	if (svc_win0(fc)->weave_idle_released) {
 		return true;
 	}
 	// The ingest DP is created OUTSIDE render_mutex (svc_ensure_client_weave_dp);
@@ -14225,7 +14232,7 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		svc_win0(fc)->weave_dp_encoding = -1;
 	}
 	dp_guard.unlock();
-	fc->weave_idle_rebind_panel = false;
+	svc_win0(fc)->weave_idle_rebind_panel = false;
 	if (mc->display_processor != nullptr) {
 		if (mc->window != nullptr) {
 			comp_d3d11_window_set_workspace_dp(mc->window, nullptr);
@@ -14233,14 +14240,14 @@ pipeline_weave_idle_release_if_due(struct d3d11_service_system *sys,
 		struct xrt_display_processor_d3d11 *dead = mc->display_processor;
 		HWND dead_hwnd = mc->panel_dp_hwnd;
 		ID3D11Device *dead_dev = mc->panel_dp_device;
-		fc->weave_idle_rebind_panel = (dead_hwnd != nullptr && dead_hwnd == mc->hwnd);
+		svc_win0(fc)->weave_idle_rebind_panel = (dead_hwnd != nullptr && dead_hwnd == mc->hwnd);
 		mc->display_processor = nullptr;
 		mc->panel_dp_hwnd = nullptr;
 		mc->panel_dp_device = nullptr;
 		pipeline_dp_forget_beliefs(mc);
 		pipeline_dp_retire(mc, dead, dead_hwnd, dead_dev); // drops the lens vote now
 	}
-	fc->weave_idle_released = true;
+	svc_win0(fc)->weave_idle_released = true;
 	U_LOG_W(
 	    "[pipeline] weave-idle: '%s' has not woven for %lld ms — display processors released, eye-tracking "
 	    "camera off until its next weave (DXR_WEAVE_IDLE_MS)",
@@ -17629,7 +17636,7 @@ pipeline_panel_vote_tick(struct d3d11_service_system *sys,
 		    st.has_own_dp && service_dp_accepts_zone_mask(own) && !holder->zone_mask_dp_rejected;
 		st.wish_standing = holder->zone_published;
 		st.wish_flat = holder->wish_flat;
-		st.last_submit_ns = holder->weave_last_submit_ns.load(std::memory_order_acquire);
+		st.last_submit_ns = svc_win0(holder)->weave_last_submit_ns.load(std::memory_order_acquire);
 	}
 	const bool yield = comp_panel_vote_must_yield(&st, (int64_t)os_monotonic_get_ns());
 	struct xrt_display_processor_d3d11 *dp = mc->display_processor;
@@ -18159,7 +18166,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			 * false, so this is a transition, not a steady state — the log is
 			 * throttled anyway because a bind can legitimately defer.
 			 */
-			if (fc->weave_idle_rebind_panel && mc->hwnd != nullptr) {
+			if (svc_win0(fc)->weave_idle_rebind_panel && mc->hwnd != nullptr) {
 				// Weave-idle release retired the panel DP that lived on the
 				// service window; this client weaves again, so put it back
 				// there. The bind can defer while the retired one still owns
@@ -18168,7 +18175,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 				                       /*force_recreate*/ false,
 				                       svc_panel_dp_device(sys, PRESENTER_SERVICE_WINDOW));
 				if (mc->display_processor != nullptr) {
-					fc->weave_idle_rebind_panel = false;
+					svc_win0(fc)->weave_idle_rebind_panel = false;
 				}
 			} else if (mc->panel_dp_hwnd != nullptr && mc->panel_dp_hwnd != mc->hwnd &&
 			           mc->hwnd != nullptr && !IsWindow(mc->panel_dp_hwnd)) {
@@ -35723,7 +35730,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	}
 	// Weave-idle release: stamp BEFORE any exit, so a submit that fails because
 	// its DP was just released still wakes the render thread's rebind.
-	c->weave_last_submit_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
+	ww->weave_last_submit_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
 
 	// XR_DXR_lift (ADR-042): take this submit's lift-flagged rects NOW, so every
 	// exit path below consumes them (a set is valid for exactly one submit).
@@ -38733,7 +38740,7 @@ svc_any_client_weave_idle_released(struct d3d11_service_system *sys)
 	}
 	for (int i = 0; i < D3D11_MULTI_MAX_CLIENTS; i++) {
 		const struct d3d11_multi_client_slot *slot = &mc->clients[i];
-		if (slot->active && slot->compositor != nullptr && slot->compositor->weave_idle_released) {
+		if (slot->active && slot->compositor != nullptr && svc_win0(slot->compositor)->weave_idle_released) {
 			return true;
 		}
 	}
