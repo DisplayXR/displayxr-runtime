@@ -1082,6 +1082,25 @@ struct svc_weave_window
 	//! (SVC_SEG_PUB_FRESH_NS): a window whose weaves stopped keeps its session's
 	//! own framing (comp_d3d11_service_get_zone_weave_screen).
 	int64_t weave_seg_out_ns;
+
+	/*
+	 * -- View size that follows the window's screen. Under the client's
+	 *    `seg_mutex`. --
+	 */
+
+	/*!
+	 * ADR-047 Amendment 10 — the view size follows the window's screen, for
+	 * this IPC client: the covered screens after the dwell and the effective
+	 * rendering-mode table its app is told, computed from where its window is
+	 * — the direct pipeline's app window, the present-owner's bound window
+	 * (weave_submit), or the workspace tile's footprint (ADR-052 D2). The IPC
+	 * main loop copies @ref view_eff into the client's shared memory
+	 * (comp_d3d11_service_get_published_table). All under `seg_mutex`;
+	 * @ref view_size is heap (several KB), made on first use.
+	 */
+	struct comp_segments_view_size *view_size;
+	struct xrt_effective_mode_table view_eff;
+	int64_t view_eff_ns; //!< when @ref view_eff was last recomputed (0 = never)
 };
 
 struct d3d11_client_render_resources
@@ -1734,20 +1753,6 @@ struct d3d11_service_compositor
 	bool seg_route_painting;
 	struct comp_segments_content seg_content_painted;
 	struct comp_segments_content pipe_seg_content;
-
-	/*!
-	 * ADR-047 Amendment 10 — the view size follows the window's screen, for
-	 * this IPC client: the covered screens after the dwell and the effective
-	 * rendering-mode table its app is told, computed from where its window is
-	 * — the direct pipeline's app window, the present-owner's bound window
-	 * (weave_submit), or the workspace tile's footprint (ADR-052 D2). The IPC
-	 * main loop copies @ref view_eff into the client's shared memory
-	 * (comp_d3d11_service_get_published_table). All under `seg_mutex`;
-	 * @ref view_size is heap (several KB), made on first use.
-	 */
-	struct comp_segments_view_size *view_size;
-	struct xrt_effective_mode_table view_eff;
-	int64_t view_eff_ns; //!< when @ref view_eff was last recomputed (0 = never)
 
 	/*!
 	 * ADR-052 D2 — per-screen views of a WORKSPACE tile (a placed slot of the
@@ -17154,15 +17159,15 @@ svc_view_size_follow_table(struct d3d11_service_system *sys,
 	}
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->view_size == nullptr) {
-			c->view_size = (struct comp_segments_view_size *)malloc(sizeof(*c->view_size));
-			if (c->view_size == nullptr) {
+		if (svc_win0(c)->view_size == nullptr) {
+			svc_win0(c)->view_size = (struct comp_segments_view_size *)malloc(sizeof(*svc_win0(c)->view_size));
+			if (svc_win0(c)->view_size == nullptr) {
 				free(next);
 				return;
 			}
-			comp_segments_view_size_init(c->view_size);
+			comp_segments_view_size_init(svc_win0(c)->view_size);
 		}
-		*next = *c->view_size;
+		*next = *svc_win0(c)->view_size;
 	}
 	const struct xrt_effective_mode_table prev_eff = next->eff;
 	const uint64_t now = os_monotonic_get_ns();
@@ -17173,11 +17178,11 @@ svc_view_size_follow_table(struct d3d11_service_system *sys,
 	    sys->base.info.atlas_width_pixels, sys->base.info.atlas_height_pixels, window_w, window_h, now);
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->view_size != nullptr) {
-			*c->view_size = *next;
+		if (svc_win0(c)->view_size != nullptr) {
+			*svc_win0(c)->view_size = *next;
 		}
-		c->view_eff = next->eff;
-		c->view_eff_ns = (int64_t)now;
+		svc_win0(c)->view_eff = next->eff;
+		svc_win0(c)->view_eff_ns = (int64_t)now;
 	}
 	if (changed) {
 		comp_segments_view_size_log_change(&next->eff, &prev_eff);
@@ -17214,8 +17219,8 @@ svc_view_size_follow_manager(struct d3d11_service_system *sys,
 	struct xrt_effective_mode_table eff;
 	(void)comp_d3d11_segments_get_effective_table(segs, &eff);
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
-	c->view_eff = eff;
-	c->view_eff_ns = (int64_t)os_monotonic_get_ns();
+	svc_win0(c)->view_eff = eff;
+	svc_win0(c)->view_eff_ns = (int64_t)os_monotonic_get_ns();
 	return true;
 }
 
@@ -31912,8 +31917,8 @@ compositor_destroy(struct xrt_compositor *xc)
 	c->seg_sys_info = nullptr;
 	free(svc_win0(c)->weave_offered_screens);
 	svc_win0(c)->weave_offered_screens = nullptr;
-	free(c->view_size); // ADR-047 Amendment 10
-	c->view_size = nullptr;
+	free(svc_win0(c)->view_size); // ADR-047 Amendment 10
+	svc_win0(c)->view_size = nullptr;
 
 	delete c;
 }
@@ -37546,10 +37551,10 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
 	// (an unfocused direct client keeps its window's table, as in-process),
 	// so a focus change never flips the app's table back and forth.
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	if (c->view_eff_ns == 0) {
+	if (svc_win0(c)->view_eff_ns == 0) {
 		return false; // never computed: a peer weaving the same window, else the head's table
 	}
-	*out_table = c->view_eff;
+	*out_table = svc_win0(c)->view_eff;
 	return out_key->valid;
 }
 
