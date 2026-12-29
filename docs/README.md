@@ -187,6 +187,7 @@ Integrate your 3D display hardware into DisplayXR.
 - [ADR-064](adr/ADR-064-component-catalog-and-third-party-trust.md) — Component catalog and third-party trust
 - [ADR-065](adr/ADR-065-two-runtime-rendering-modes.md) — Two run-time rendering modes per display driver; the 3D kind is a start-up setting
 - [ADR-066](adr/ADR-066-live-display-driver-settings-envelope-sizing.md) — Display-driver settings apply live; envelope sizing first, swapchain recreation as the rare path
+- [ADR-067](adr/ADR-067-several-woven-windows-per-present-owner.md) — Several woven windows per present-owner
 <!-- END ADR INDEX -->
 
 ---
