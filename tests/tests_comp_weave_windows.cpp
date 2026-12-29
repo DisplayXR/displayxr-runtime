@@ -294,6 +294,92 @@ TEST_CASE("weave windows: what a submit does")
 	}
 }
 
+TEST_CASE("weave windows: a display held in 2D wins over the declared areas")
+{
+	struct comp_weave_window_facts f = {};
+	f.dp = COMP_WEAVE_WINDOW_DP_READY;
+	struct comp_weave_window_verdict v = comp_weave_window_decide(&f);
+	REQUIRE(v.state == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(v.contributes);
+
+	// Held in 2D: flat, out of the mask, and not HIDDEN (the window is visible).
+	f.display_2d = true;
+	v = comp_weave_window_decide(&f);
+	CHECK(v.state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+	CHECK(v.state != XRT_WEAVE_WINDOW_STATE_WOVEN);
+	CHECK(v.state != XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN);
+	CHECK_FALSE(v.contributes);
+	CHECK_FALSE(v.start_dp);
+
+	// No display processor is started for a window that will not be woven.
+	f.dp = COMP_WEAVE_WINDOW_DP_NONE;
+	v = comp_weave_window_decide(&f);
+	CHECK(v.state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+	CHECK_FALSE(v.start_dp);
+	f.dp = COMP_WEAVE_WINDOW_DP_REFUSED;
+	CHECK(comp_weave_window_decide(&f).state == COMP_WEAVE_WINDOW_STATE_DISPLAY_2D);
+
+	// The window's own reasons still come first.
+	f.dp = COMP_WEAVE_WINDOW_DP_READY;
+	f.no_screen = true;
+	CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN);
+	f.hidden = true;
+	CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN);
+	f.empty = true;
+	CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY);
+	f.gone = true;
+	CHECK(comp_weave_window_decide(&f).state == XRT_WEAVE_WINDOW_STATE_FLAT_GONE);
+
+	// The hold ends: the very next submit is woven again, nothing to re-declare.
+	struct comp_weave_window_facts g = {};
+	g.dp = COMP_WEAVE_WINDOW_DP_READY;
+	g.display_2d = true;
+	REQUIRE_FALSE(comp_weave_window_decide(&g).contributes);
+	g.display_2d = false;
+	v = comp_weave_window_decide(&g);
+	CHECK(v.state == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	CHECK(v.contributes);
+}
+
+TEST_CASE("weave windows: the first 3D area turns the lens on, the last one leaving turns it off")
+{
+	// The lens follows comp_weave_union::any: the one writer publishes while it
+	// is true and withdraws when it is false.
+	const struct xrt_rect area = {{0, 0}, {100, 100}};
+	struct comp_weave_window_area w[3] = {};
+	for (int i = 0; i < 3; i++) {
+		w[i].x = 200 * i;
+		w[i].w = 100;
+		w[i].h = 100;
+		w[i].rects = &area;
+		w[i].rect_count = 1;
+	}
+	static struct comp_weave_union u;
+	comp_weave_windows_union(w, 3, &u);
+	CHECK_FALSE(u.any); // nobody woven yet
+
+	w[1].contributes = true; // the first
+	comp_weave_windows_union(w, 3, &u);
+	CHECK(u.any);
+	w[0].contributes = true;
+	w[2].contributes = true;
+	comp_weave_windows_union(w, 3, &u);
+	CHECK(u.any);
+	w[1].contributes = false; // one leaves: still on
+	w[0].contributes = false;
+	comp_weave_windows_union(w, 3, &u);
+	CHECK(u.any);
+	w[2].contributes = false; // the last one leaves
+	comp_weave_windows_union(w, 3, &u);
+	CHECK_FALSE(u.any);
+
+	// A woven window without a 3D area does not hold the lens on.
+	w[0].contributes = true;
+	w[0].rect_count = 0;
+	comp_weave_windows_union(w, 3, &u);
+	CHECK_FALSE(u.any);
+}
+
 TEST_CASE("weave windows: the geometry generation")
 {
 	comp_weave_window_geometry g = {};

@@ -190,12 +190,22 @@ enum comp_weave_window_dp_state
 };
 
 //! What the engine knows about a window when a submit for it arrives.
+/*!
+ * What a window reports while the display is held in 2D (facts.display_2d). The
+ * wire has no value of its own for it yet; FLAT_BUDGET ("the runtime does not
+ * weave this window now") is the nearest. One place to change when it has.
+ */
+#define COMP_WEAVE_WINDOW_STATE_DISPLAY_2D XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET
+
 struct comp_weave_window_facts
 {
 	bool gone;      //!< the OS window was destroyed (or its handle is another process's now)
 	bool empty;     //!< this submit declares no 3D area
 	bool hidden;    //!< minimised, cloaked or not shown
 	bool no_screen; //!< on no screen that has a display processor
+	//! The display is in 2D by somebody's choice that outranks the session's
+	//! areas: the user switched it to 2D, or a workspace controller owns the mode.
+	bool display_2d;
 	enum comp_weave_window_dp_state dp;
 	//! A bring-up that left no display processor ended a short while ago: wait before the next.
 	bool dp_backoff;
@@ -219,7 +229,14 @@ struct comp_weave_window_verdict
  *     (comp_d3d11_service_weave_window_submit_empty reports EMPTY or GONE only);
  *  3. a window nobody can see is FLAT_HIDDEN and costs nothing: no display
  *     processor is made for it;
- *  4. then the screen, then the display processor. One is started only by a
+ *  4. a display held in 2D (the user's choice, or a workspace controller's
+ *     mode) wins over the window's areas: the window is flat, nothing of it
+ *     is in the mask, so the session's one lens writer withdraws when this is
+ *     true of all its windows, and no display processor is started. The
+ *     caller keeps submitting its areas, so 3D is back with the first submit
+ *     after the hold ends. A window on no screen says NO_SCREEN first: that
+ *     is the window's own, lasting reason;
+ *  5. then the screen, then the display processor. One is started only by a
  *     submit that would otherwise be woven, so a window object that never
  *     submits a 3D area never has one. A bring-up that ended without one and
  *     without a refusal (the window was not bindable yet) is tried again, but
@@ -241,7 +258,11 @@ comp_weave_window_decide(const struct comp_weave_window_facts *f)
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY;
 	} else if (f->hidden) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
-	} else if (f->no_screen || f->dp == COMP_WEAVE_WINDOW_DP_REFUSED) {
+	} else if (f->no_screen) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
+	} else if (f->display_2d) {
+		v.state = COMP_WEAVE_WINDOW_STATE_DISPLAY_2D;
+	} else if (f->dp == COMP_WEAVE_WINDOW_DP_REFUSED) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
 	} else if (f->dp == COMP_WEAVE_WINDOW_DP_NONE) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
