@@ -204,6 +204,7 @@ u_pp_xrt_result(struct u_pp_delegate dg, xrt_result_t xret)
 	case XRT_ERROR_COMPOSITOR_DEVICE_LOST:               DG("XRT_ERROR_COMPOSITOR_DEVICE_LOST"); return;
 	case XRT_ERROR_STEREO_CAMERA_CONTROL_HELD:           DG("XRT_ERROR_STEREO_CAMERA_CONTROL_HELD"); return;
 	case XRT_ERROR_CALL_ORDER_INVALID:                   DG("XRT_ERROR_CALL_ORDER_INVALID"); return;
+	case XRT_ERROR_WEAVE_WINDOW_LIMIT:                   DG("XRT_ERROR_WEAVE_WINDOW_LIMIT"); return;
 	case XRT_ERROR_NO_IMAGE_AVAILABLE:                   DG("XRT_ERROR_NO_IMAGE_AVAILABLE"); return;
 	case XRT_ERROR_VULKAN:                               DG("XRT_ERROR_VULKAN"); return;
 	case XRT_ERROR_OPENGL:                               DG("XRT_ERROR_OPENGL"); return;

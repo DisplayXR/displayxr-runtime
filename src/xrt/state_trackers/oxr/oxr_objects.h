@@ -3066,6 +3066,24 @@ struct oxr_conformance_state
 	struct oxr_conformance_override overrides[OXR_MAX_CONFORMANCE_OVERRIDES];
 };
 
+#ifdef OXR_HAVE_DXR_weave
+/*!
+ * XR_DXR_weave: what the caller already holds of one weave window's shared
+ * objects, so each crosses once. See oxr_session::weave.
+ */
+struct oxr_weave_handed_out
+{
+	bool exported;
+	uint32_t last_w;
+	uint32_t last_h;
+	bool warned_export_miss;
+	bool warned_export_recovered;
+	//! XR_DXR_cursor_depth v8: the texture-carrier generation last handed
+	//! to the service (sent again only when it changes).
+	uint64_t cursor_tex_generation_sent;
+};
+#endif
+
 /*!
  * Object that client program interact with.
  *
@@ -3777,17 +3795,19 @@ struct oxr_session
 	//! each per session (never per frame).
 	struct
 	{
-		bool exported;
-		uint32_t last_w;
-		uint32_t last_h;
-		bool warned_export_miss;
-		bool warned_export_recovered;
-		//! XR_DXR_cursor_depth v8: the texture-carrier generation last handed
-		//! to the service (sent again only when it changes).
-		uint64_t cursor_tex_generation_sent;
+		//! The implicit window's; a window object has its own.
+		struct oxr_weave_handed_out out;
 		//! XR_DXR_weave v24: xrWeaveGetInputFenceDXR succeeded on this session.
 		bool input_fence_exported;
 	} weave;
+
+	//! XR_DXR_weave v27 (ADR-067): which kind of window this session weaves
+	//! (enum oxr_weave_session_kind). Set once, by the first call that
+	//! succeeds as one kind, for the session's life.
+	xrt_atomic_s32_t weave_kind;
+	//! The session's window objects; NULL until its first create attempt, so a
+	//! session that never makes one carries nothing (oxr_weave_window.c).
+	struct oxr_weave_windows *weave_windows;
 #endif
 
 	//! True if this session has successfully called xrActivateSpatialWorkspaceDXR
@@ -5250,6 +5270,44 @@ struct oxr_local_3d_zone_ext
 	void *comp_mask;
 };
 #endif // OXR_HAVE_DXR_local_3d_zone
+
+#ifdef OXR_HAVE_DXR_weave
+//! Whether a session weaves its one implicit window or window objects (ADR-067).
+enum oxr_weave_session_kind
+{
+	OXR_WEAVE_SESSION_UNDECIDED = 0,
+	OXR_WEAVE_SESSION_IMPLICIT = 1,
+	OXR_WEAVE_SESSION_WINDOWS = 2,
+};
+
+/*!
+ * XR_DXR_weave v27: read a chained XrWeaveWindowSelectDXR and check it against
+ * @p sess. For every call that may name a window outside oxr_weave.c, which
+ * today is xrLocateViews.
+ *
+ * @param      next   The next chain to read.
+ * @param[out] out_id The service's id of the window (0 = no select chained: the
+ *                    implicit window, or the call's session-wide behaviour).
+ *
+ * @return XR_SUCCESS, XR_ERROR_VALIDATION_FAILURE for a select on a session
+ *         without window objects, XR_ERROR_HANDLE_INVALID for a destroyed window
+ *         or another session's.
+ */
+XrResult
+oxr_weave_window_id_from_chain(struct oxr_logger *log, struct oxr_session *sess, const void *next, uint32_t *out_id);
+
+/*!
+ * XR_DXR_weave v27: true when @p sess weaves window objects, so the areas they
+ * declare are its only say over the panel. The display mode requests call this
+ * and then do nothing (ADR-067 section 5.2). Logs that once per session.
+ */
+bool
+oxr_weave_window_ignore_mode_request(struct oxr_session *sess, const char *function);
+
+//! Free the session's window bookkeeping; its windows (children) are already gone.
+void
+oxr_weave_window_session_fini(struct oxr_session *sess);
+#endif // OXR_HAVE_DXR_weave
 
 #ifdef OXR_HAVE_DXR_lift
 /*!

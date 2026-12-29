@@ -491,6 +491,14 @@ if(XRT_FEATURE_OPENXR
 	)
 	list(APPEND tests tests_oxr_lift_startup)
 endif()
+# ADR-067 -- XR_DXR_weave v27 window objects: lifetime, limits, validation, and
+# the unchanged messages of a session without them, over a fake service.
+if(XRT_FEATURE_OPENXR
+   AND TARGET ipc_client
+   AND NOT ANDROID
+	)
+	list(APPEND tests tests_oxr_weave_window)
+endif()
 # #2005 -- the v3 lift handlers routed to the conversion core (the adapter
 # the handlers call, server/ipc_server_conv.c), driven with the CPU fake
 # provider. Needs the ipc_server_conv target (built with the IPC subtree).
@@ -2507,6 +2515,34 @@ if(TARGET tests_oxr_lift_startup)
 		target_link_libraries(tests_oxr_lift_startup PRIVATE xrt-external-renderdoc)
 	endif()
 	add_dependencies(tests_oxr_lift_startup ipc_client ipc_shared)
+endif()
+
+if(TARGET tests_oxr_weave_window)
+	# As tests_oxr_lift_startup: the real entry points compiled in, st_oxr and
+	# ipc_client only for their (generated) headers.
+	target_sources(
+		tests_oxr_weave_window
+		PRIVATE tests_oxr_weave_window_fake.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_weave.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_weave_window.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_handle_base.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_logger.c
+			${PROJECT_SOURCE_DIR}/src/xrt/ipc/client/ipc_client_weave_window.c
+		)
+	target_include_directories(
+		tests_oxr_weave_window
+		PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr
+			$<TARGET_PROPERTY:ipc_client,INTERFACE_INCLUDE_DIRECTORIES>
+		)
+	target_link_libraries(tests_oxr_weave_window PRIVATE xrt-interfaces xrt-external-openxr aux_os)
+	if(TARGET Vulkan::Vulkan)
+		target_link_libraries(tests_oxr_weave_window PRIVATE Vulkan::Vulkan)
+	endif()
+	if(XRT_FEATURE_RENDERDOC)
+		target_link_libraries(tests_oxr_weave_window PRIVATE xrt-external-renderdoc)
+	endif()
+	add_dependencies(tests_oxr_weave_window ipc_client ipc_shared)
 endif()
 
 if(TARGET tests_oxr_swapchain_failures)

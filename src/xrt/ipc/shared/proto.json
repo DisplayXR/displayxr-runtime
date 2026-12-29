@@ -1928,5 +1928,101 @@
 		"out": [
 			{"name": "row", "type": "struct xrt_status_failure"}
 		]
+	},
+
+	"weave_window_create": {
+		"record_failure": true,
+		"in": [
+			{"name": "hwnd", "type": "uint64_t"},
+			{"name": "geometry", "type": "struct xrt_weave_window_geometry"}
+		],
+		"out": [
+			{"name": "window_id", "type": "uint32_t"}
+		]
+	},
+
+	"weave_window_destroy": {
+		"in": [
+			{"name": "window_id", "type": "uint32_t"}
+		]
+	},
+
+	"weave_window_select": {
+		"in": [
+			{"name": "window_id", "type": "uint32_t"}
+		]
+	},
+
+	"weave_window_submit_empty": {
+		"record_failure": true,
+		"in": [
+			{"name": "window_id", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "window_state", "type": "struct xrt_weave_window_state"}
+		]
+	},
+
+	"weave_window_submit": {
+		"record_failure": true,
+		"in": [
+			{"name": "window_id", "type": "uint32_t"},
+			{"name": "args", "type": "struct ipc_arg_weave_submit"}
+		],
+		"out": [
+			{"name": "have_output", "type": "bool"},
+			{"name": "width", "type": "uint32_t"},
+			{"name": "height", "type": "uint32_t"},
+			{"name": "fence_value", "type": "uint64_t"},
+			{"name": "eyes", "type": "struct xrt_eye_positions"},
+			{"name": "segment_count", "type": "uint32_t"},
+			{"name": "lift_cursor_mask", "type": "uint32_t"},
+			{"name": "origin", "type": "struct ipc_weave_woven_origin"},
+			{"name": "display_time", "type": "struct xrt_weave_display_time"},
+			{"name": "window_state", "type": "struct xrt_weave_window_state"}
+		],
+		"in_handles": {"type": "xrt_graphics_buffer_handle_t"}
+	},
+
+	"weave_window_submit_dmabuf": {
+		"record_failure": true,
+		"in": [
+			{"name": "window_id", "type": "uint32_t"},
+			{"name": "args", "type": "struct ipc_arg_weave_submit"},
+			{"name": "dmabuf", "type": "struct ipc_arg_weave_dmabuf"}
+		],
+		"out": [
+			{"name": "have_output", "type": "bool"},
+			{"name": "width", "type": "uint32_t"},
+			{"name": "height", "type": "uint32_t"},
+			{"name": "fence_value", "type": "uint64_t"},
+			{"name": "eyes", "type": "struct xrt_eye_positions"},
+			{"name": "origin", "type": "struct ipc_weave_woven_origin"},
+			{"name": "window_state", "type": "struct xrt_weave_window_state"}
+		],
+		"in_handles": {"type": "xrt_graphics_buffer_handle_t"},
+		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "release_fences"}
+	},
+
+	"weave_window_submit_sync": {
+		"record_failure": true,
+		"in": [
+			{"name": "window_id", "type": "uint32_t"},
+			{"name": "args", "type": "struct ipc_arg_weave_submit"},
+			{"name": "want_release_fence", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "have_output", "type": "bool"},
+			{"name": "width", "type": "uint32_t"},
+			{"name": "height", "type": "uint32_t"},
+			{"name": "fence_value", "type": "uint64_t"},
+			{"name": "eyes", "type": "struct xrt_eye_positions"},
+			{"name": "segment_count", "type": "uint32_t"},
+			{"name": "lift_cursor_mask", "type": "uint32_t"},
+			{"name": "display_time", "type": "struct xrt_weave_display_time"},
+			{"name": "window_state", "type": "struct xrt_weave_window_state"}
+		],
+		"in_handles": {"type": "xrt_graphics_buffer_handle_t"},
+		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "release_fences"}
 	}
 }

@@ -40,6 +40,7 @@
 
 #include "shared/ipc_protocol.h"
 #include "client/ipc_client.h"
+#include "client/ipc_client_weave_window.h"
 #include "client/ipc_client_connection.h"
 #include "client/ipc_client_lift.h"
 #include "ipc_client_generated.h"
@@ -89,6 +90,11 @@ struct ipc_client_compositor
 	struct xrt_system_compositor system;
 
 	struct ipc_connection *ipc_c;
+
+	//! XR_DXR_weave v27: the weave window the weave calls are about. Zeroed for
+	//! a session without window objects, which then sends exactly the pre-v27
+	//! messages.
+	struct ipc_client_weave_window weave_window;
 
 	//! Optional image allocator.
 	struct xrt_image_native_allocator *xina;
@@ -355,6 +361,10 @@ comp_ipc_client_compositor_weave_get_segments(struct xrt_compositor *xc, struct 
 	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
 	if (icc == NULL || icc->ipc_c == NULL) {
 		return XRT_SUCCESS;
+	}
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
 	}
 	xrt_result_t xret = ipc_call_weave_get_segments(icc->ipc_c, out_metrics);
 	if (xret != XRT_SUCCESS || out_metrics->count > XRT_MAX_SEGMENTS) {
@@ -893,9 +903,69 @@ comp_ipc_client_compositor_weave_set_window_geometry(struct xrt_compositor *xc,
 	// service latches the device + logical pair as one unit. NULL / !valid
 	// clears the service's latch.
 	const bool lv = logical != NULL && logical->valid;
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	return ipc_call_weave_set_window_geometry(icc->ipc_c, origin_x, origin_y, client_w, client_h, display_id,
 	                                          lv ? 1u : 0u, lv ? logical->x : 0, lv ? logical->y : 0,
 	                                          lv ? logical->scale : 0.0f);
+}
+
+/*
+ * XR_DXR_weave v27 (ADR-067): window objects. The state tracker brackets the
+ * calls about one window with begin / end; the bridges in this file then act on
+ * that window (ipc_client_weave_window.h).
+ */
+xrt_result_t
+comp_ipc_client_compositor_weave_window_create(struct xrt_compositor *xc,
+                                               uint64_t hwnd,
+                                               const struct xrt_weave_window_geometry *geometry,
+                                               uint32_t *out_window_id)
+{
+	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;
+	if (icc == NULL || icc->ipc_c == NULL || geometry == NULL || out_window_id == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_client_weave_window_create(icc->ipc_c, hwnd, geometry, out_window_id);
+}
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id)
+{
+	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_client_weave_window_destroy(icc->ipc_c, &icc->weave_window, window_id);
+}
+
+void
+comp_ipc_client_compositor_weave_window_begin(struct xrt_compositor *xc, uint32_t window_id)
+{
+	ipc_client_weave_window_begin(&ipc_client_compositor(xc)->weave_window, window_id);
+}
+
+void
+comp_ipc_client_compositor_weave_window_end(struct xrt_compositor *xc, struct xrt_weave_window_state *out_state)
+{
+	ipc_client_weave_window_end(&ipc_client_compositor(xc)->weave_window, out_state);
+}
+
+void
+comp_ipc_client_compositor_weave_window_last_state(struct xrt_compositor *xc, struct xrt_weave_window_state *out_state)
+{
+	*out_state = ipc_client_compositor(xc)->weave_window.last;
+}
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_submit_empty(struct xrt_compositor *xc)
+{
+	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;
+	if (icc == NULL || icc->ipc_c == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_client_weave_window_submit_empty(icc->ipc_c, &icc->weave_window);
 }
 
 /*!
@@ -1088,8 +1158,17 @@ comp_ipc_client_compositor_weave_submit(struct xrt_compositor *xc,
 	struct xrt_weave_display_time display_time = {0};
 	// Generated arg order: in args, then in_handles (handles, count), then out
 	// args. This copies the handles, it does not consume them.
-	xrt_result_t xret = ipc_call_weave_submit(icc->ipc_c, &args, handles, handle_count, &have, &w, &h, &fv, &eyes,
-	                                          &segs, &lift_cursor_mask, &origin, &display_time);
+	xrt_result_t xret;
+	if (icc->weave_window.scope_id != 0) {
+		struct xrt_weave_window_state window_state = {0};
+		xret = ipc_call_weave_window_submit(icc->ipc_c, icc->weave_window.scope_id, &args, handles,
+		                                    handle_count, &have, &w, &h, &fv, &eyes, &segs, &lift_cursor_mask,
+		                                    &origin, &display_time, &window_state);
+		ipc_client_weave_window_submitted(&icc->weave_window, xret, &window_state);
+	} else {
+		xret = ipc_call_weave_submit(icc->ipc_c, &args, handles, handle_count, &have, &w, &h, &fv, &eyes, &segs,
+		                             &lift_cursor_mask, &origin, &display_time);
+	}
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}
@@ -1150,6 +1229,10 @@ comp_ipc_client_compositor_weave_set_screen_flat_regions(struct xrt_compositor *
 		args.rects[i].w = (uint32_t)screen_rects[i].extent.w;
 		args.rects[i].h = (uint32_t)screen_rects[i].extent.h;
 	}
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	return ipc_call_weave_set_screen_flat_regions(icc->ipc_c, &args);
 }
 
@@ -1177,6 +1260,10 @@ comp_ipc_client_compositor_weave_get_output(struct xrt_compositor *xc,
 	bool have = false;
 	uint32_t w = 0, h = 0;
 	xrt_graphics_buffer_handle_t handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	xrt_result_t xret = ipc_call_weave_get_output(icc->ipc_c, &have, &w, &h, &handle, 1);
 	if (xret != XRT_SUCCESS) {
 		return xret;
@@ -1224,6 +1311,10 @@ comp_ipc_client_compositor_weave_get_fence(struct xrt_compositor *xc,
 
 	bool have = false;
 	xrt_graphics_sync_handle_t h = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	xrt_result_t xret = ipc_call_weave_get_fence(icc->ipc_c, &have, &h, 1);
 	if (xret != XRT_SUCCESS) {
 		return xret;
@@ -1243,6 +1334,10 @@ comp_ipc_client_compositor_weave_cursor_request(struct xrt_compositor *xc, const
 	if (icc == NULL || icc->ipc_c == NULL) {
 		return XRT_ERROR_IPC_FAILURE;
 	}
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	return ipc_call_weave_cursor_request(icc->ipc_c, req);
 }
 
@@ -1256,6 +1351,10 @@ comp_ipc_client_compositor_weave_present_feedback(struct xrt_compositor *xc,
 	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
 	if (icc == NULL || icc->ipc_c == NULL) {
 		return XRT_ERROR_IPC_FAILURE;
+	}
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
 	}
 	return ipc_call_weave_present_feedback(icc->ipc_c, feedback);
 }
@@ -1280,6 +1379,10 @@ comp_ipc_client_compositor_weave_cursor_sprite_texture(struct xrt_compositor *xc
 		h = (void *)((size_t)h | 1);
 	}
 #endif
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	return ipc_call_weave_cursor_sprite_texture(icc->ipc_c, info, &h, 1);
 }
 
@@ -1303,6 +1406,10 @@ comp_ipc_client_compositor_weave_cursor_sprite_dmabuf(struct xrt_compositor *xc,
 	weave_pack_dmabuf(&wire, desc);
 	// SCM_RIGHTS duplicates the fd into the service: it stays the caller's.
 	xrt_graphics_buffer_handle_t h = desc->fd;
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	return ipc_call_weave_cursor_sprite_dmabuf(icc->ipc_c, info, &wire, &h, 1);
 }
 #endif
@@ -1317,6 +1424,10 @@ comp_ipc_client_compositor_weave_cursor_state(struct xrt_compositor *xc, struct 
 	struct ipc_client_compositor *icc = ipc_client_compositor(xc);
 	if (icc == NULL || icc->ipc_c == NULL) {
 		return XRT_ERROR_IPC_FAILURE;
+	}
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
 	}
 	return ipc_call_weave_cursor_state(icc->ipc_c, out_state);
 }
@@ -1440,8 +1551,17 @@ comp_ipc_client_compositor_weave_submit_dmabuf(struct xrt_compositor *xc,
 	// Generated arg order: in args, in_handles (copied, not consumed), out args,
 	// then the out handles (the reply's release sync_file, received into
 	// release[] — a new descriptor in this process, or -1).
-	xrt_result_t xret = ipc_call_weave_submit_dmabuf(icc->ipc_c, &args, &dmabuf, handles, handle_count, &have, &w,
-	                                                 &h, &fv, &eyes, &origin, release, 1);
+	xrt_result_t xret;
+	if (icc->weave_window.scope_id != 0) {
+		struct xrt_weave_window_state window_state = {0};
+		xret = ipc_call_weave_window_submit_dmabuf(icc->ipc_c, icc->weave_window.scope_id, &args, &dmabuf,
+		                                           handles, handle_count, &have, &w, &h, &fv, &eyes, &origin,
+		                                           &window_state, release, 1);
+		ipc_client_weave_window_submitted(&icc->weave_window, xret, &window_state);
+	} else {
+		xret = ipc_call_weave_submit_dmabuf(icc->ipc_c, &args, &dmabuf, handles, handle_count, &have, &w, &h,
+		                                    &fv, &eyes, &origin, release, 1);
+	}
 	if (xret != XRT_SUCCESS) {
 		// The reply carries the result; a refused submit sends no fence, but
 		// never leak one if a service did.
@@ -1498,6 +1618,10 @@ comp_ipc_client_compositor_weave_get_output_dmabuf(struct xrt_compositor *xc,
 	bool have = false;
 	struct ipc_weave_dmabuf_output desc = {0};
 	xrt_graphics_buffer_handle_t handle[1] = {XRT_GRAPHICS_BUFFER_HANDLE_INVALID};
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	xrt_result_t xret = ipc_call_weave_get_output_dmabuf(icc->ipc_c, &have, &desc, handle, 1);
 	if (xret != XRT_SUCCESS) {
 		if (handle[0] >= 0) {
@@ -1633,8 +1757,17 @@ comp_ipc_client_compositor_weave_submit_sync(struct xrt_compositor *xc,
 	uint32_t lift_cursor_mask = 0;
 	struct xrt_weave_display_time display_time = {0};
 	xrt_graphics_sync_handle_t release[1] = {XRT_GRAPHICS_SYNC_HANDLE_INVALID};
-	xret = ipc_call_weave_submit_sync(icc->ipc_c, &args, want_release_fence ? 1u : 0u, handles, handle_count, &have,
-	                                  &w, &h, &fv, &eyes, &segs, &lift_cursor_mask, &display_time, release, 1);
+	if (icc->weave_window.scope_id != 0) {
+		struct xrt_weave_window_state window_state = {0};
+		xret = ipc_call_weave_window_submit_sync(
+		    icc->ipc_c, icc->weave_window.scope_id, &args, want_release_fence ? 1u : 0u, handles, handle_count,
+		    &have, &w, &h, &fv, &eyes, &segs, &lift_cursor_mask, &display_time, &window_state, release, 1);
+		ipc_client_weave_window_submitted(&icc->weave_window, xret, &window_state);
+	} else {
+		xret = ipc_call_weave_submit_sync(icc->ipc_c, &args, want_release_fence ? 1u : 0u, handles,
+		                                  handle_count, &have, &w, &h, &fv, &eyes, &segs, &lift_cursor_mask,
+		                                  &display_time, release, 1);
+	}
 	if (xret != XRT_SUCCESS) {
 		// A refused submit sends no fence, but never leak one if a service did.
 		if (release[0] >= 0) {
@@ -1684,6 +1817,10 @@ comp_ipc_client_compositor_weave_snap_window_rect(struct xrt_compositor *xc,
 
 	bool snapped = false;
 	int32_t sx = target_x, sy = target_y;
+	xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 	xrt_result_t xret = ipc_call_weave_snap_window_rect(icc->ipc_c, origin_x, origin_y, target_x, target_y,
 	                                                    &snapped, &sx, &sy);
 	if (xret != XRT_SUCCESS) {
@@ -1722,6 +1859,11 @@ comp_ipc_client_compositor_weave_snap_window_grid(struct xrt_compositor *xc,
 	struct ipc_connection *ipc_c = icc->ipc_c;
 	const uint32_t want = u_snap_grid_point_count(grid);
 	*out_declined = false;
+
+	xrt_result_t wx = ipc_client_weave_window_ensure(ipc_c, &icc->weave_window);
+	if (wx != XRT_SUCCESS) {
+		return wx;
+	}
 
 	ipc_client_connection_lock(ipc_c);
 
@@ -4066,5 +4208,13 @@ comp_ipc_client_compositor_lift_weave_rects(struct xrt_compositor *xc,
                                             uint32_t count,
                                             const struct xrt_lift_weave_rect *rects)
 {
+	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;
+	if (icc != NULL && icc->ipc_c != NULL) {
+		// v27: the rects belong to the submit of the scope's window.
+		xrt_result_t wx = ipc_client_weave_window_ensure(icc->ipc_c, &icc->weave_window);
+		if (wx != XRT_SUCCESS) {
+			return wx;
+		}
+	}
 	return ipc_client_lift_weave_rects(lift_conn(xc), count, rects);
 }

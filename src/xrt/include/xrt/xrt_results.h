@@ -385,4 +385,11 @@ typedef enum xrt_result
 	 * ready). Maps to XR_ERROR_CALL_ORDER_INVALID.
 	 */
 	XRT_ERROR_CALL_ORDER_INVALID = -51,
+
+	/*!
+	 * XR_DXR_weave v27 (ADR-067): this session may not create another weave
+	 * window, because it has the maximum or the service has no room. The session
+	 * and its other windows are unaffected. Maps to XR_ERROR_LIMIT_REACHED.
+	 */
+	XRT_ERROR_WEAVE_WINDOW_LIMIT = -52,
 } xrt_result_t;
