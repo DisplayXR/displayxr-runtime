@@ -27,7 +27,9 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
 8. **Do not measure** while loading or streaming, during a reveal or transition, while covered or in the background,
    just after a resume, a 2D/3D switch or a refresh-rate change, and drop single hitches.
 9. **Remember, but not forever.** The state survives a scene change and an app restart, and expires after a day: a
-   device that was hot must not stay soft when it is cool.
+   device that was hot must not stay soft when it is cool. Only a scale that held the target for a while is
+   remembered, never the lowest one tried, and nothing from the first half minute after a load: a mobile GPU can take
+   that long to reach its clock, and lowering the scale then helps but says nothing about the device's steady limit.
 10. **One controller per window or page**, not one per 3D tile: tiles share one frame rate.
 11. **An explicit choice wins.** A scale or detail level set by the app or the user is never overridden.
 12. **No back doors.** No GPU clock requests and no system settings.
