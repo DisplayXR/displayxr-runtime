@@ -8320,17 +8320,19 @@ multi_compositor_status_get_client(struct xrt_system_compositor *xsysc,
 		// XR_DXR_weave present-owner state: written under weave.mutex by the
 		// client's submits; read here unlocked, the same torn-read trade
 		// multi_compositor_get_window_metrics makes (a stale rect for one read).
-		out->weave_owner = mc->weave.window_bound || mc->weave.dp != NULL || mc->weave.have_geometry;
+		out->weave_owner =
+		    MULTI_WEAVE(mc)->window_bound || MULTI_WEAVE(mc)->dp != NULL || MULTI_WEAVE(mc)->have_geometry;
 		if (out->weave_owner) {
-			out->has_dp = mc->weave.dp != NULL;
-			out->woven = out->has_dp && mc->weave.woven_serial > 0 && !mc->weave.hw_2d_confirmed &&
-			             !mc->weave.mono_active;
-			if (mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0) {
+			out->has_dp = MULTI_WEAVE(mc)->dp != NULL;
+			out->woven = out->has_dp && MULTI_WEAVE(mc)->woven_serial > 0 &&
+			             !MULTI_WEAVE(mc)->hw_2d_confirmed && !MULTI_WEAVE(mc)->mono_active;
+			if (MULTI_WEAVE(mc)->have_geometry && MULTI_WEAVE(mc)->win_w > 0 &&
+			    MULTI_WEAVE(mc)->win_h > 0) {
 				weave_geom = true;
-				wx = mc->weave.win_x;
-				wy = mc->weave.win_y;
-				ww = mc->weave.win_w;
-				wh = mc->weave.win_h;
+				wx = MULTI_WEAVE(mc)->win_x;
+				wy = MULTI_WEAVE(mc)->win_y;
+				ww = MULTI_WEAVE(mc)->win_w;
+				wh = MULTI_WEAVE(mc)->win_h;
 			}
 		}
 		break;

@@ -1187,7 +1187,7 @@ struct multi_compositor
 	 * hand back a release sync_file and wait the frame at the start of the
 	 * next submit (stage B). Implemented in comp_multi_weave_linux.c.
 	 */
-	struct
+	struct multi_weave_linux
 	{
 		bool mutex_initialized;
 		struct os_mutex mutex; //!< Serializes submits + teardown for this client.
@@ -1494,9 +1494,102 @@ struct multi_compositor
 		uint32_t cursor_tex_w, cursor_tex_h;
 		struct comp_multi_weave_linux_slot cursor_slot; //!< the imported carrier
 		                                                //! @}
+		/*!
+		 * @name XR_DXR_weave v27 window object (ADR-067)
+		 * This state is one WINDOW's: the session's implicit window
+		 * (multi_compositor::weave: every field below stays zero, and no
+		 * code path of an implicit window acts on them) or one XrWeaveWindowDXR (a slot of
+		 * multi_compositor::weave_windows). Guarded by @ref mutex.
+		 * @{
+		 */
+		bool win_object;    //!< false = the implicit window
+		uint32_t win_id;    //!< the wire id (never reused in the client's life)
+		uint64_t win_order; //!< creation order across the service (the mask carrier rule)
+		uint32_t win_state; //!< enum xrt_weave_window_state_kind of the last submit
+		//! Bumped when the window moved, was resized or changed screen.
+		uint64_t win_geometry_generation;
+		//! How the last lookup found the window in the desktop shell's window
+		//! list (0 = not asked yet); the WARN fires on a change only.
+		uint8_t win_visibility_source;
+		/*!
+		 * The screen mask as THIS window's display processor was last given
+		 * it (comp_multi_weave_linux.c, "The screen mask"). Only the carrier
+		 * of a screen publishes; the image and staging buffer exist only for
+		 * a window that has been one.
+		 */
+		VkImage mask_image;
+		VkDeviceMemory mask_memory;
+		VkImageView mask_view;
+		VkBuffer mask_staging;
+		VkDeviceMemory mask_staging_memory;
+		void *mask_map;
+		uint32_t mask_w, mask_h;
+		VkCommandPool mask_pool; //!< its own: the mask may be written from a peer's thread
+		VkCommandBuffer mask_cmd;
+		VkFence mask_fence;
+		bool mask_first_use;
+		bool mask_published;         //!< this DP holds a published mask
+		uint64_t mask_published_seq; //!< its content generation
+		bool mask_logged;            //!< first publish is a WARN, the rest INFO
+		//! The per-instance vote of a display processor that has no mask slot:
+		//! 0 = none sent, 1 = 2D, 2 = 3D.
+		uint8_t mask_vote;
+		//! @}
 	} weave;
+
+	/*!
+	 * XR_DXR_weave v27 (ADR-067): the window every comp_multi_weave_* entry
+	 * point of this client acts on. NULL = the implicit window (@ref weave),
+	 * which is all a session without window objects ever has; else a slot of
+	 * @ref weave_windows, set by comp_multi_weave_window_select. Written on the
+	 * client's IPC thread only; read through @ref multi_weave_linux_cur.
+	 */
+	struct multi_weave_linux *weave_cur;
+	//! The client's window objects (heap; NULL until its first create).
+	struct multi_weave_linux_windows *weave_windows;
 #endif
 };
+
+#ifdef XRT_OS_LINUX_DESKTOP
+/*!
+ * One XrWeaveWindowDXR of a desktop-Linux client: a whole weave engine state
+ * of its own (display processor, output, fences, import caches, geometry,
+ * capture, cursor, lift), exactly what the session's implicit window has.
+ */
+struct multi_weave_linux_window
+{
+	bool live;
+	struct multi_weave_linux st;
+};
+
+//! A desktop-Linux client's window objects. The block lives until the client's
+//! compositor is destroyed, so a slot's address stays valid for a reader on
+//! another thread (a peer session, the status row).
+struct multi_weave_linux_windows
+{
+	uint32_t next_id; //!< last id handed out (ids start at 1, never reused)
+	//! The processes the client's OS windows may belong to: the client, the
+	//! process that opened its connection, its parent (a multi-process
+	//! present-owner maps its windows from another process than it weaves in).
+	int32_t pids[3];
+	uint32_t pid_count;
+	bool mode_request_logged; //!< one-shot: a hardware mode request was ignored
+	bool mixing_logged;       //!< one-shot: an implicit-window call was refused
+	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
+};
+
+//! The weave state this client's calls act on (see multi_compositor::weave_cur).
+static inline struct multi_weave_linux *
+multi_weave_linux_cur(const struct multi_compositor *mc)
+{
+	return mc->weave_cur != NULL ? mc->weave_cur : (struct multi_weave_linux *)&mc->weave;
+}
+//! The window a weave entry point acts on: the client's current one.
+#define MULTI_WEAVE(mc) (multi_weave_linux_cur(mc))
+#elif defined(XRT_OS_MACOS) || defined(XRT_OS_ANDROID)
+//! One window per client on these engines: the implicit one.
+#define MULTI_WEAVE(mc) (&(mc)->weave)
+#endif
 
 /*!
  * Small helper go from @ref xrt_compositor to @ref multi_compositor.
@@ -1979,8 +2072,9 @@ multi_system_any_display_processor(struct xrt_system_compositor *xsysc);
 /*
  * XR_DXR_weave v27 (ADR-067): several weave windows per client.
  *
- * Implemented by comp_multi_weave_window.c, which refuses until the platform's
- * engine (work packages R8 Linux, R9 macOS, R10 Android) fills it in.
+ * Implemented by the desktop-Linux engine (comp_multi_weave_linux.c, work
+ * package R8); comp_multi_weave_window.c refuses for the engines that do not
+ * weave several windows yet (R9 macOS, R10 Android).
  *
  * Calling rules, the same for every engine:
  *
@@ -2468,6 +2562,18 @@ comp_multi_weave_linux_set_overlay_hints(struct xrt_compositor *xc, bool overlay
  */
 void
 comp_multi_weave_linux_set_capture_tag(struct xrt_compositor *xc, const char *tag);
+
+/*!
+ * XR_DXR_weave v27 (ADR-067): the processes this client's OS windows may belong
+ * to, for finding its window objects in the desktop shell's window list (which
+ * lists a window by its process and the token the app put on it). The IPC
+ * handler sets it before a window create: the client itself, the process that
+ * opened its connection and its parent, because a multi-process present-owner
+ * maps its windows from another process than it weaves in. Entries <= 0 are
+ * skipped; at most three are kept.
+ */
+void
+comp_multi_weave_linux_set_window_pids(struct xrt_compositor *xc, const int32_t *pids, uint32_t count);
 
 /*!
  * ADR-047 Amendment 10: the head device's presented table (its two slots),

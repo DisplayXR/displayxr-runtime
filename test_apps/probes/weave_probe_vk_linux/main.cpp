@@ -67,6 +67,16 @@
  * both composed; the latch cleared (all woven again); and a v6 N-view submit
  * whose flat half comes back as the centre view.
  *
+ * --windows (XR_DXR_weave spec v27, ADR-067: several weave windows of one
+ * session): two XrWeaveWindowDXR of different sizes are woven in turn with
+ * opposite patterns that flip every round, and each must come back in its own
+ * output, by size and by pixels. Then the rules: a bind and a submit that name
+ * no window are refused, a submit of no rect reports FLAT_EMPTY, the window
+ * after XR_WEAVE_MAX_WINDOWS_DXR is refused, a destroyed window's handle is
+ * dead while the other window keeps weaving. Run the SERVICE with
+ * DXR_WEAVE_MULTI_WINDOW=1; its log names the window that writes the screen's
+ * 3D-area mask ("writes the screen's 3D-area mask").
+ *
  * --lift (XR_DXR_lift §6, ADR-053 P5 step C; the twin of the macOS probe's
  * --lift): after the stage-A checks above, rect A holds a 2D frame (left half
  * red, right half blue) flagged "lift me" on a spec-3 SBS stream
@@ -116,13 +126,13 @@
  * Wayland and D-Bus addresses reachable from it, and isolates the plug-ins
  * (docs/getting-started/building.md, "A dev service beside an installed
  * runtime", says why each step is needed):
- *   ./scripts/run_dev_service_linux.sh &          # add --no-session-bus to keep it off the session bus
- *   SVC=$!
- *   . "$XDG_RUNTIME_DIR/dxr-dev/client.env"       # the client's half, in this shell
- *   build/run_weave_probe_vk_linux.sh --service-pid=$SVC [--cursor | --cursor-dmabuf | ...]
- * In a container or on a box with nothing installed and no session (CI), the
- * short form is enough:
- *   XRT_PLUGIN_SEARCH_PATH=build/_plugins build/src/xrt/targets/service/displayxr-service &
+ *   ./scripts/run_dev_service_linux.sh &          # add --no-session-bus to
+ * keep it off the session bus SVC=$! . "$XDG_RUNTIME_DIR/dxr-dev/client.env" #
+ * the client's half, in this shell build/run_weave_probe_vk_linux.sh
+ * --service-pid=$SVC [--cursor | --cursor-dmabuf | ...] In a container or on a
+ * box with nothing installed and no session (CI), the short form is enough:
+ *   XRT_PLUGIN_SEARCH_PATH=build/_plugins
+ * build/src/xrt/targets/service/displayxr-service &
  *   XRT_FORCE_MODE=ipc XR_RUNTIME_JSON=build/openxr_displayxr-dev.json \
  *     ./weave_probe_vk_linux --service-pid=$!
  * The probe asserts anaglyph colours (sim_display's default output) and takes
@@ -2349,6 +2359,327 @@ run_cursor(Vk &vk,
 	return ok;
 }
 
+/*
+ *
+ * --windows (XR_DXR_weave v27, ADR-067): several weave windows of one session.
+ *
+ */
+
+//! One window object of the --windows leg.
+struct ProbeWindow {
+  XrWeaveWindowDXR handle = XR_NULL_HANDLE;
+  uint32_t w = 0, h = 0;
+  XrRect2Di rect = {};
+  Image input[2]; //!< [0] weaves red in the rect, [1] cyan
+  Image output;
+  int outputs_received = 0;
+};
+
+//! Submit window @p pw with input @p which; reads the state, imports a new
+//! output.
+static bool windows_submit(Vk &vk, XrSession session,
+                           PFN_xrWeaveSubmitDXR pfn_submit, ProbeWindow &pw,
+                           int which, uint32_t rect_count,
+                           XrWeaveWindowStateDXR *out_state) {
+  XrWeaveWindowSelectDXR select = {
+      (XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+  select.window = pw.handle;
+  XrWeaveSubmitRectsDXR batch = {
+      (XrStructureType)XR_TYPE_WEAVE_SUBMIT_RECTS_DXR};
+  batch.next = &select;
+  batch.rectCount = rect_count;
+  batch.rects = &pw.rect;
+  XrWeaveSubmitInfoDXR submit = {
+      (XrStructureType)XR_TYPE_WEAVE_SUBMIT_INFO_DXR};
+  submit.next = &batch;
+  submit.firstChunk = XR_TRUE;
+  submit.inputTexture = (void *)(intptr_t)pw.input[which].fd;
+  XrWeaveOutputWindowStateDXR state = {
+      (XrStructureType)XR_TYPE_WEAVE_OUTPUT_WINDOW_STATE_DXR};
+  XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+  out.next = &state;
+  XrResult r = pfn_submit(session, &submit, &out);
+  if (XR_FAILED(r)) {
+    LOG("FAIL: xrWeaveSubmitDXR for a window -> %d", (int)r);
+    return false;
+  }
+  *out_state = state.state;
+  if (state.state != XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+    if (out.weavedTexture != nullptr || out.width != 0 || out.height != 0) {
+      LOG("FAIL: a submit that did not weave handed back an output");
+      return false;
+    }
+    return true;
+  }
+  if (out.width != pw.w || out.height != pw.h) {
+    LOG("FAIL: woven %ux%u for a %ux%u window (another window's output?)",
+        out.width, out.height, pw.w, pw.h);
+    return false;
+  }
+  if (out.weavedTexture != nullptr) {
+    if (pw.output.image != VK_NULL_HANDLE) {
+      destroy_image(vk, pw.output);
+    }
+    if (!import_output_image(vk, (int)(intptr_t)out.weavedTexture, out.width,
+                             out.height, pw.output)) {
+      LOG("FAIL: import of a window's woven output");
+      return false;
+    }
+    pw.outputs_received++;
+  }
+  return true;
+}
+
+//! Is the centre of the window's rect red (else cyan) in its OWN output?
+static bool windows_check(Vk &vk, ProbeWindow &pw, bool want_red,
+                          const char *what, const std::string &dump) {
+  std::vector<uint8_t> px;
+  if (pw.output.image == VK_NULL_HANDLE || !readback(vk, pw.output, px)) {
+    LOG("FAIL: %s: no output to read back", what);
+    return false;
+  }
+  if (!dump.empty()) {
+    dump_ppm(px, pw.w, pw.h, dump);
+  }
+  uint8_t r, g, b, a;
+  sample(px, pw.w, pw.rect.offset.x + pw.rect.extent.width / 2,
+         pw.rect.offset.y + pw.rect.extent.height / 2, &r, &g, &b, &a);
+  const bool ok =
+      want_red ? (r > 150 && g < 80 && b < 80) : (r < 80 && g > 150 && b > 150);
+  LOG("%s: rect centre = (%u,%u,%u) want %s -> %s", what, r, g, b,
+      want_red ? "red" : "cyan", ok ? "OK" : "WRONG");
+  return ok;
+}
+
+/*!
+ * Two window objects of different sizes, woven in turn with opposite patterns:
+ * each must come back in its OWN output (size and pixels), whatever the other
+ * one was last given. Then the rules: a call that names no window is refused, a
+ * submit of no rect reports FLAT_EMPTY, the ninth window is refused, a
+ * destroyed window's handle is dead. Run the SERVICE with
+ * DXR_WEAVE_MULTI_WINDOW=1.
+ */
+static bool run_windows(Vk &vk, XrInstance instance, XrSession session,
+                        PFN_xrWeaveBindWindow2DXR pfn_bind2,
+                        PFN_xrWeaveSubmitDXR pfn_submit, int frames,
+                        const std::string &dump_dir) {
+  PFN_xrCreateWeaveWindowDXR pfn_create = nullptr;
+  PFN_xrDestroyWeaveWindowDXR pfn_destroy = nullptr;
+  xrGetInstanceProcAddr(instance, "xrCreateWeaveWindowDXR",
+                        (PFN_xrVoidFunction *)&pfn_create);
+  xrGetInstanceProcAddr(instance, "xrDestroyWeaveWindowDXR",
+                        (PFN_xrVoidFunction *)&pfn_destroy);
+  if (pfn_create == nullptr || pfn_destroy == nullptr) {
+    LOG("FAIL: xrCreateWeaveWindowDXR / xrDestroyWeaveWindowDXR did not "
+        "resolve (runtime before spec v27)");
+    return false;
+  }
+
+  ProbeWindow win[2];
+  win[0].w = kWinW;
+  win[0].h = kWinH;
+  win[0].rect = kRectA;
+  win[1].w = 800;
+  win[1].h = 600;
+  win[1].rect = {{200, 150}, {400, 300}};
+  const XrOffset2Di origin[2] = {kWinOrigin,
+                                 {kWinOrigin.x + 300, kWinOrigin.y + 200}};
+  bool pass = true;
+
+  for (int i = 0; i < 2; i++) {
+    XrWeaveWindowGeometryDXR geom = {
+        (XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+    geom.windowOriginOnScreen = origin[i];
+    geom.clientSize = {(int32_t)win[i].w, (int32_t)win[i].h};
+    geom.displayId = -1;
+    XrWeaveWindowCreateInfoDXR ci = {
+        (XrStructureType)XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR};
+    ci.next = &geom;
+    // On Wayland this integer is the token the app put on its window.
+    ci.windowHandle = (void *)(uintptr_t)(0x11 + i);
+    XrResult r = pfn_create(session, &ci, &win[i].handle);
+    if (XR_FAILED(r)) {
+      LOG("FAIL: xrCreateWeaveWindowDXR #%d -> %d%s", i, (int)r,
+          r == XR_ERROR_FEATURE_UNSUPPORTED
+              ? " (start the service with DXR_WEAVE_MULTI_WINDOW=1)"
+              : "");
+      return false;
+    }
+    for (int p = 0; p < 2; p++) {
+      std::vector<uint8_t> px((size_t)win[i].w * win[i].h * 4);
+      for (uint32_t y = 0; y < win[i].h; y++) {
+        for (uint32_t x = 0; x < win[i].w; x++) {
+          put_px(px, win[i].w, (int)x, (int)y, 32, 32, 32);
+        }
+      }
+      fill_sbs_rect(px, win[i].w, win[i].rect, p == 0 ? 0xFF : 0x00,
+                    p == 0 ? 0x00 : 0xFF);
+      if (!create_exported_image(vk, win[i].w, win[i].h, win[i].input[p]) ||
+          !upload_and_release(vk, win[i].input[p], px)) {
+        LOG("FAIL: input image setup for window %d", i);
+        return false;
+      }
+    }
+  }
+  LOG("windows: created 2 window objects (%ux%u and %ux%u)", win[0].w, win[0].h,
+      win[1].w, win[1].h);
+
+  // A session with window objects has no implicit window: a bind and a submit
+  // that name none are refused.
+  {
+    XrWeaveWindowGeometryDXR geom = {
+        (XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+    geom.windowOriginOnScreen = kWinOrigin;
+    geom.clientSize = {(int32_t)kWinW, (int32_t)kWinH};
+    geom.displayId = -1;
+    XrWeaveBindWindowInfoDXR bind = {
+        (XrStructureType)XR_TYPE_WEAVE_BIND_WINDOW_INFO_DXR};
+    bind.next = &geom;
+    bind.windowHandle = (void *)(uintptr_t)0x1;
+    XrResult r = pfn_bind2(session, &bind);
+    LOG("windows: a bind without a window -> %d (%s)", (int)r,
+        XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+    pass = pass && XR_FAILED(r);
+
+    XrWeaveSubmitRectsDXR batch = {
+        (XrStructureType)XR_TYPE_WEAVE_SUBMIT_RECTS_DXR};
+    batch.rectCount = 1;
+    batch.rects = &win[0].rect;
+    XrWeaveSubmitInfoDXR submit = {
+        (XrStructureType)XR_TYPE_WEAVE_SUBMIT_INFO_DXR};
+    submit.next = &batch;
+    submit.firstChunk = XR_TRUE;
+    submit.inputTexture = (void *)(intptr_t)win[0].input[0].fd;
+    XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+    r = pfn_submit(session, &submit, &out);
+    LOG("windows: a submit without a window -> %d (%s)", (int)r,
+        XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+    pass = pass && XR_FAILED(r);
+  }
+
+  // In turn, with opposite patterns that flip every round: window 0 weaves
+  // red when window 1 weaves cyan, and the next round the other way.
+  if (frames > 60) {
+    frames = 60;
+  }
+  for (int frame = 0; frame < frames && pass; frame++) {
+    const int which0 = frame & 1;
+    const int which1 = 1 - which0;
+    XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR,
+                          s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    if (!windows_submit(vk, session, pfn_submit, win[0], which0, 1, &s0) ||
+        !windows_submit(vk, session, pfn_submit, win[1], which1, 1, &s1)) {
+      return false;
+    }
+    if (s0 != XR_WEAVE_WINDOW_STATE_WOVEN_DXR ||
+        s1 != XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+      LOG("FAIL: frame %d: window states %d / %d, want WOVEN", frame, (int)s0,
+          (int)s1);
+      return false;
+    }
+    // Every round at first, then a sample: both outputs AFTER both submits,
+    // so one window's weave landing in the other's output shows. Not the
+    // first round: the first weave of a fresh engine comes back as one view
+    // on this setup, for the implicit window too (run with --frames=1).
+    if ((frame >= 1 && frame < 5) || frame == frames - 1) {
+      char what[64];
+      snprintf(what, sizeof(what), "frame %d window 0", frame);
+      pass =
+          windows_check(vk, win[0], which0 == 0, what,
+                        frame == 1 ? dump_dir + "/weave_probe_linux_window0.ppm"
+                                   : std::string()) &&
+          pass;
+      snprintf(what, sizeof(what), "frame %d window 1", frame);
+      pass =
+          windows_check(vk, win[1], which1 == 0, what,
+                        frame == 1 ? dump_dir + "/weave_probe_linux_window1.ppm"
+                                   : std::string()) &&
+          pass;
+    }
+  }
+  for (int i = 0; i < 2; i++) {
+    if (win[i].outputs_received != 1) {
+      LOG("FAIL: window %d was handed %d outputs, want exactly 1 (its own, "
+          "once)",
+          i, win[i].outputs_received);
+      pass = false;
+    }
+  }
+
+  // A submit of no rect: the window declares no 3D area.
+  {
+    XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    const bool ok = windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s) &&
+                    s == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
+    LOG("windows: a submit of no rect -> state %d (%s)", (int)s,
+        ok ? "FLAT_EMPTY, OK" : "WRONG");
+    pass = pass && ok;
+    // ... and it weaves again afterwards, window 0 untouched meanwhile.
+    XrWeaveWindowStateDXR s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    pass = windows_submit(vk, session, pfn_submit, win[1], 0, 1, &s1) &&
+           s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+           windows_check(vk, win[1], true, "after empty, window 1", "") && pass;
+  }
+
+  // The limit: XR_WEAVE_MAX_WINDOWS_DXR live windows, the next one is refused.
+  {
+    XrWeaveWindowDXR extra[XR_WEAVE_MAX_WINDOWS_DXR] = {};
+    uint32_t made = 0;
+    XrResult last = XR_SUCCESS;
+    for (uint32_t i = 0; i < XR_WEAVE_MAX_WINDOWS_DXR; i++) {
+      XrWeaveWindowGeometryDXR geom = {
+          (XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+      geom.windowOriginOnScreen = kWinOrigin;
+      geom.clientSize = {320, 240};
+      geom.displayId = -1;
+      XrWeaveWindowCreateInfoDXR ci = {
+          (XrStructureType)XR_TYPE_WEAVE_WINDOW_CREATE_INFO_DXR};
+      ci.next = &geom;
+      ci.windowHandle = (void *)(uintptr_t)(0x20 + i);
+      last = pfn_create(session, &ci, &extra[made]);
+      if (XR_FAILED(last)) {
+        break;
+      }
+      made++;
+    }
+    const bool ok =
+        made == XR_WEAVE_MAX_WINDOWS_DXR - 2 && last == XR_ERROR_LIMIT_REACHED;
+    LOG("windows: %u more windows created, then %d (%s)", made, (int)last,
+        ok ? "XR_ERROR_LIMIT_REACHED at the limit, OK" : "WRONG");
+    pass = pass && ok;
+    for (uint32_t i = 0; i < made; i++) {
+      pass = XR_SUCCEEDED(pfn_destroy(extra[i])) && pass;
+    }
+  }
+
+  // Destroy window 0: window 1 keeps weaving, window 0's handle is dead.
+  {
+    XrWeaveWindowDXR dead = win[0].handle;
+    pass = XR_SUCCEEDED(pfn_destroy(dead)) && pass;
+    XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    pass = windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s) &&
+           s == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+           windows_check(vk, win[1], false,
+                         "after destroying window 0, window 1", "") &&
+           pass;
+    XrResult r = pfn_destroy(dead);
+    LOG("windows: destroying a destroyed window -> %d (%s)", (int)r,
+        XR_FAILED(r) ? "refused, OK" : "ACCEPTED");
+    pass = pass && XR_FAILED(r);
+    pass = XR_SUCCEEDED(pfn_destroy(win[1].handle)) && pass;
+  }
+
+  for (auto &pw : win) {
+    for (auto &img : pw.input) {
+      destroy_image(vk, img);
+    }
+    if (pw.output.image != VK_NULL_HANDLE) {
+      destroy_image(vk, pw.output);
+    }
+  }
+  return pass;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2358,7 +2689,9 @@ main(int argc, char **argv)
 	long service_pid = 0;
 	bool dmabuf = false, release_wait = true, force_linear = false, span2d = false, flat_regions = false;
 	bool do_lift = false;           // --lift (XR_DXR_lift weave rects, ADR-053 P5 step C)
-	const char *lift_log = nullptr; // --service-log=PATH: grep its "lift rect: stream" lines
+        bool do_windows =
+            false; // --windows (XR_DXR_weave v27: several windows per session)
+        const char *lift_log = nullptr; // --service-log=PATH: grep its "lift rect: stream" lines
 	std::string dump_dir = "/tmp";
 	if (const char *t = getenv("TMPDIR")) {
 		dump_dir = t;
@@ -2387,34 +2720,44 @@ main(int argc, char **argv)
 			cursor_dmabuf = true;
 		} else if (strcmp(argv[i], "--lift") == 0) {
 			do_lift = true;
-		} else if (strncmp(argv[i], "--service-log=", 14) == 0) {
-			lift_log = argv[i] + 14;
-		} else if (strncmp(argv[i], "--bind-origin=", 14) == 0 &&
-		           sscanf(argv[i] + 14, "%d,%d", &kWinOrigin.x, &kWinOrigin.y) == 2) {
-			// The bound windowOriginOnScreen (weave geometry frame:
-			// device px, the window's monitor's logical origin x
-			// its scale) — for checking the service's logged
-			// panel-relative present origin on a real layout.
-		} else if (strncmp(argv[i], "--bind-logical=", 15) == 0 &&
-		           sscanf(argv[i] + 15, "%d,%d,%f", &g_bind_logical_origin.x, &g_bind_logical_origin.y,
-		                  &g_bind_logical_scale) == 3) {
-			g_bind_logical = true;
-		} else if (strncmp(argv[i], "--move-to=", 10) == 0 && g_move_count < 4 &&
-		           sscanf(argv[i] + 10, "%d,%d,%d,%d,%f", &g_moves[g_move_count].origin.x,
-		                  &g_moves[g_move_count].origin.y, &g_moves[g_move_count].logical.x,
-		                  &g_moves[g_move_count].logical.y, &g_moves[g_move_count].scale) == 5) {
-			g_move_count++;
-		} else {
-			LOG("usage: %s [--frames=N] [--service-pid=PID] "
-			    "[--dump-dir=DIR] [--dmabuf [--no-release-wait] "
-			    "[--linear]] [--span2d] [--flat-regions] [--lift "
-			    "[--service-log=PATH]] [--bind-origin=X,Y] "
-			    "[--bind-logical=LX,LY,SCALE] "
-			    "[--move-to=X,Y,LX,LY,SCALE]...",
-			    argv[0]);
-			return 2;
-		}
-	}
+                } else if (strcmp(argv[i], "--windows") == 0) {
+                  do_windows = true;
+                } else if (strncmp(argv[i], "--service-log=", 14) == 0) {
+                  lift_log = argv[i] + 14;
+                } else if (strncmp(argv[i], "--bind-origin=", 14) == 0 &&
+                           sscanf(argv[i] + 14, "%d,%d", &kWinOrigin.x,
+                                  &kWinOrigin.y) == 2) {
+                  // The bound windowOriginOnScreen (weave geometry frame:
+                  // device px, the window's monitor's logical origin x
+                  // its scale) — for checking the service's logged
+                  // panel-relative present origin on a real layout.
+                } else if (strncmp(argv[i], "--bind-logical=", 15) == 0 &&
+                           sscanf(argv[i] + 15, "%d,%d,%f",
+                                  &g_bind_logical_origin.x,
+                                  &g_bind_logical_origin.y,
+                                  &g_bind_logical_scale) == 3) {
+                  g_bind_logical = true;
+                } else if (strncmp(argv[i], "--move-to=", 10) == 0 &&
+                           g_move_count < 4 &&
+                           sscanf(argv[i] + 10, "%d,%d,%d,%d,%f",
+                                  &g_moves[g_move_count].origin.x,
+                                  &g_moves[g_move_count].origin.y,
+                                  &g_moves[g_move_count].logical.x,
+                                  &g_moves[g_move_count].logical.y,
+                                  &g_moves[g_move_count].scale) == 5) {
+                  g_move_count++;
+                } else {
+                  LOG("usage: %s [--frames=N] [--service-pid=PID] "
+                      "[--dump-dir=DIR] [--dmabuf [--no-release-wait] "
+                      "[--linear]] [--span2d] [--flat-regions] [--windows] "
+                      "[--lift "
+                      "[--service-log=PATH]] [--bind-origin=X,Y] "
+                      "[--bind-logical=LX,LY,SCALE] "
+                      "[--move-to=X,Y,LX,LY,SCALE]...",
+                      argv[0]);
+                  return 2;
+                }
+        }
 	if (frames < 20) {
 		frames = 20;
 	}
@@ -2707,7 +3050,22 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	// Bind a fake window id (recorded only) + the geometry stage A needs.
+        if (do_windows) {
+          // Before any bind: a session weaves its implicit window or window
+          // objects, never both.
+          bool pass = run_windows(vk, instance, session, pfn_bind2, pfn_submit,
+                                  frames, dump_dir);
+          xrDestroySession(session);
+          xrDestroyInstance(instance);
+          vkDestroyFence(vk.device, vk.fence, nullptr);
+          vkDestroyCommandPool(vk.device, vk.pool, nullptr);
+          vkDestroyDevice(vk.device, nullptr);
+          vkDestroyInstance(vk.instance, nullptr);
+          LOG("windows: %s", pass ? "PASS" : "FAIL");
+          return pass ? 0 : 1;
+        }
+
+        // Bind a fake window id (recorded only) + the geometry stage A needs.
 	XrWeaveWindowGeometryDXR geom = {(XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
 	geom.windowOriginOnScreen = kWinOrigin;
 	geom.clientSize = {(int32_t)kWinW, (int32_t)kWinH};

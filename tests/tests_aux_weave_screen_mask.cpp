@@ -1,0 +1,340 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Pin the screen's 3D-area mask for several woven windows
+ *         (u_weave_screen_mask.h, ADR-067 §6.3): union, clip by what can be
+ *         seen, the content generation, the one writer per screen, and the
+ *         implicit-window-or-window-objects rule.
+ */
+
+#include "catch_amalgamated.hpp"
+
+#include "util/u_weave_screen_mask.h"
+
+#include <cstring>
+#include <vector>
+
+namespace {
+
+struct u_wsm_window
+window_with_area(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+	struct u_wsm_window win = {};
+	win.area_count = 1;
+	win.areas[0] = {x, y, w, h};
+	return win;
+}
+
+uint32_t
+count_set(const uint8_t *mask, uint32_t n)
+{
+	uint32_t c = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		REQUIRE((mask[i] == 0 || mask[i] == 255));
+		c += mask[i] == 255;
+	}
+	return c;
+}
+
+uint8_t
+at(const std::vector<uint8_t> &mask, uint32_t mask_w, uint32_t x, uint32_t y)
+{
+	return mask[(size_t)y * mask_w + x];
+}
+
+} // namespace
+
+TEST_CASE("screen mask: dims round the screen up to whole cells")
+{
+	uint32_t w = 0, h = 0;
+	REQUIRE(u_wsm_mask_dims(3840, 2160, 4, &w, &h));
+	REQUIRE(w == 960);
+	REQUIRE(h == 540);
+	REQUIRE(u_wsm_mask_dims(1001, 7, 4, &w, &h));
+	REQUIRE(w == 251);
+	REQUIRE(h == 2);
+	REQUIRE_FALSE(u_wsm_mask_dims(0, 10, 4, &w, &h));
+	REQUIRE_FALSE(u_wsm_mask_dims(10, 10, 0, &w, &h));
+}
+
+TEST_CASE("screen mask: one window, exact at div 1, clipped by the screen")
+{
+	const uint32_t W = 64, H = 32;
+	std::vector<uint8_t> out(W * H), tmp(W * H);
+	// Hangs off the right and bottom edges: only the part on the screen counts.
+	struct u_wsm_window win = window_with_area(60, 30, 100, 100);
+	REQUIRE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 4 * 2);
+	REQUIRE(at(out, W, 60, 30) == 255);
+	REQUIRE(at(out, W, 59, 30) == 0);
+	REQUIRE(at(out, W, 63, 31) == 255);
+
+	// Wholly off the screen (a window on another monitor): nothing.
+	win = window_with_area(-500, 0, 100, 100);
+	REQUIRE_FALSE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 0);
+
+	// A rect whose x + w would wrap a 32-bit sum is clipped, not wrapped.
+	win = window_with_area(INT32_MAX - 2, 0, INT32_MAX, 10);
+	REQUIRE_FALSE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	win = window_with_area(-10, -10, INT32_MAX, INT32_MAX);
+	REQUIRE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == W * H);
+}
+
+TEST_CASE("screen mask: 2D areas are cut out of a window's 3D areas")
+{
+	const uint32_t W = 40, H = 20;
+	std::vector<uint8_t> out(W * H), tmp(W * H);
+	struct u_wsm_window win = window_with_area(0, 0, 40, 20);
+	win.flat_count = 1;
+	win.flat[0] = {10, 5, 20, 10};
+	REQUIRE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 40 * 20 - 20 * 10);
+	REQUIRE(at(out, W, 10, 5) == 0);
+	REQUIRE(at(out, W, 29, 14) == 0);
+	REQUIRE(at(out, W, 9, 5) == 255);
+	REQUIRE(at(out, W, 30, 14) == 255);
+
+	// A 2D area that covers every 3D area leaves nothing.
+	win.flat[0] = {-5, -5, 100, 100};
+	REQUIRE_FALSE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+}
+
+TEST_CASE("screen mask: rounding never loses a 3D area")
+{
+	// 16x8 px screen, 4 px cells -> 4x2 cells.
+	const uint32_t W = 16, H = 8, D = 4;
+	std::vector<uint8_t> out(4 * 2), tmp(4 * 2);
+	// One pixel of 3D in cell (1,0): the cell is 3D.
+	struct u_wsm_window win = window_with_area(5, 1, 1, 1);
+	REQUIRE(u_wsm_raster_window(&win, W, H, D, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), 8) == 1);
+	REQUIRE(at(out, 4, 1, 0) == 255);
+
+	// A 2D area clears only the cells it covers completely: px 2..9 covers
+	// cell 1 (4..7) completely, cells 0 and 2 partly.
+	win = window_with_area(0, 0, 16, 4);
+	win.flat_count = 1;
+	win.flat[0] = {2, 0, 8, 4};
+	REQUIRE(u_wsm_raster_window(&win, W, H, D, out.data(), tmp.data()));
+	REQUIRE(at(out, 4, 0, 0) == 255);
+	REQUIRE(at(out, 4, 1, 0) == 0);
+	REQUIRE(at(out, 4, 2, 0) == 255);
+	REQUIRE(at(out, 4, 3, 0) == 255);
+
+	// A visible sliver keeps the cell it touches.
+	win = window_with_area(0, 0, 16, 8);
+	win.visible_known = true;
+	win.visible_count = 1;
+	win.visible[0] = {11, 6, 1, 1};
+	REQUIRE(u_wsm_raster_window(&win, W, H, D, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), 8) == 1);
+	REQUIRE(at(out, 4, 2, 1) == 255);
+}
+
+TEST_CASE("screen mask: a 2D area reaching the screen edge clears the cut edge cell")
+{
+	// 10 px wide at 4 px cells: the last cell is 2 px wide (px 8, 9).
+	const uint32_t W = 10, H = 4, D = 4;
+	std::vector<uint8_t> out(3), tmp(3);
+	struct u_wsm_window win = window_with_area(0, 0, 10, 4);
+	win.flat_count = 1;
+	win.flat[0] = {4, 0, 6, 4};
+	REQUIRE(u_wsm_raster_window(&win, W, H, D, out.data(), tmp.data()));
+	REQUIRE(out[0] == 255);
+	REQUIRE(out[1] == 0);
+	REQUIRE(out[2] == 0);
+}
+
+TEST_CASE("screen mask: a window is clipped by what can be seen of it")
+{
+	const uint32_t W = 100, H = 50;
+	std::vector<uint8_t> out(W * H), tmp(W * H);
+	struct u_wsm_window win = window_with_area(10, 10, 60, 30);
+
+	// Not known (no desktop-shell source, or an old one): wholly visible.
+	win.visible_known = false;
+	REQUIRE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 60 * 30);
+
+	// Known: the right half is under another window (also one of the same app).
+	win.visible_known = true;
+	win.visible_count = 1;
+	win.visible[0] = {0, 0, 40, 50};
+	REQUIRE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 30 * 30);
+	REQUIRE(at(out, W, 39, 10) == 255);
+	REQUIRE(at(out, W, 40, 10) == 0);
+
+	// Known and nothing visible (covered, minimised): no area at all.
+	win.visible_count = 0;
+	REQUIRE_FALSE(u_wsm_raster_window(&win, W, H, 1, out.data(), tmp.data()));
+	REQUIRE(count_set(out.data(), W * H) == 0);
+}
+
+TEST_CASE("screen mask: the union of several windows, each clipped by its own visible parts")
+{
+	const uint32_t W = 100, H = 50;
+	std::vector<uint8_t> mask(W * H), a(W * H), b(W * H);
+	// Two windows of one app side by side, and a third one fully covered.
+	struct u_wsm_window left = window_with_area(0, 0, 30, 50);
+	struct u_wsm_window right = window_with_area(60, 0, 30, 50);
+	struct u_wsm_window covered = window_with_area(30, 0, 30, 50);
+	covered.visible_known = true;
+	covered.visible_count = 0;
+	// The right one is half under the covered one's occluder.
+	right.visible_known = true;
+	right.visible_count = 1;
+	right.visible[0] = {75, 0, 25, 50};
+
+	const struct u_wsm_window *wins[3] = {&left, &right, &covered};
+	bool contributes[3] = {};
+	REQUIRE(u_wsm_raster(wins, 3, W, H, 1, mask.data(), a.data(), b.data(), contributes));
+	REQUIRE(contributes[0]);
+	REQUIRE(contributes[1]);
+	REQUIRE_FALSE(contributes[2]);
+	REQUIRE(count_set(mask.data(), W * H) == 30 * 50 + 15 * 50);
+	REQUIRE(at(mask, W, 0, 0) == 255);
+	REQUIRE(at(mask, W, 45, 20) == 0); // the covered window's area
+	REQUIRE(at(mask, W, 74, 20) == 0);
+	REQUIRE(at(mask, W, 75, 20) == 255);
+
+	// One window's 2D area does not cut another window's 3D area.
+	struct u_wsm_window under = window_with_area(0, 0, 100, 50);
+	struct u_wsm_window over = window_with_area(10, 10, 20, 20);
+	over.flat_count = 1;
+	over.flat[0] = {10, 10, 20, 20};
+	const struct u_wsm_window *two[2] = {&under, &over};
+	REQUIRE(u_wsm_raster(two, 2, W, H, 1, mask.data(), a.data(), b.data(), nullptr));
+	REQUIRE(count_set(mask.data(), W * H) == W * H);
+
+	// No window at all: an all-zero mask.
+	REQUIRE_FALSE(u_wsm_raster(nullptr, 0, W, H, 1, mask.data(), a.data(), b.data(), nullptr));
+	REQUIRE(count_set(mask.data(), W * H) == 0);
+}
+
+TEST_CASE("screen mask: the generation follows the content, not the reports")
+{
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 200, 100, 2));
+	REQUIRE(s.mask_w == 100);
+	REQUIRE(s.mask_h == 50);
+	const uint64_t seq0 = s.seq;
+	REQUIRE(seq0 != 0);
+	REQUIRE_FALSE(s.any);
+
+	struct u_wsm_window a = window_with_area(0, 0, 50, 50);
+	REQUIRE(u_wsm_screen_set(&s, 1, &a, true, 100));
+	const uint64_t seq1 = s.seq;
+	const uint64_t hash1 = s.hash;
+	REQUIRE(seq1 != seq0);
+	REQUIRE(s.any);
+	REQUIRE(u_wsm_screen_contributes(&s, 1));
+
+	// The same report again (every frame of a still window): nothing moves.
+	for (int i = 0; i < 10; i++) {
+		REQUIRE(u_wsm_screen_set(&s, 1, &a, true, 200 + i));
+	}
+	REQUIRE(s.seq == seq1);
+	REQUIRE(s.hash == hash1);
+
+	// A second window inside the first one's area: reported, but same bytes.
+	struct u_wsm_window inside = window_with_area(10, 10, 20, 20);
+	REQUIRE(u_wsm_screen_set(&s, 2, &inside, true, 300));
+	REQUIRE(s.seq == seq1);
+	REQUIRE(u_wsm_screen_contributes(&s, 2));
+
+	// It moves out: the content changes, so does the generation.
+	inside = window_with_area(100, 10, 20, 20);
+	REQUIRE(u_wsm_screen_set(&s, 2, &inside, true, 400));
+	REQUIRE(s.seq != seq1);
+	const uint64_t seq2 = s.seq;
+
+	// It goes away: back to the first content, a new generation, the old hash.
+	u_wsm_screen_remove(&s, 2);
+	REQUIRE(s.seq != seq2);
+	REQUIRE(s.hash == hash1);
+
+	// The last window reports no area (its submit of none): an empty mask.
+	struct u_wsm_window none = {};
+	REQUIRE(u_wsm_screen_set(&s, 1, &none, true, 500));
+	REQUIRE_FALSE(s.any);
+	REQUIRE_FALSE(u_wsm_screen_contributes(&s, 1));
+
+	// Another screen size is another mask.
+	const uint64_t seq3 = s.seq;
+	REQUIRE(u_wsm_screen_set_size(&s, 400, 100, 2));
+	REQUIRE(s.seq != seq3);
+	REQUIRE(s.mask_w == 200);
+	// The same size again changes nothing.
+	const uint64_t seq4 = s.seq;
+	REQUIRE(u_wsm_screen_set_size(&s, 400, 100, 2));
+	REQUIRE(s.seq == seq4);
+
+	u_wsm_screen_fini(&s);
+	REQUIRE(s.mask == nullptr);
+}
+
+TEST_CASE("screen mask: one writer per screen, the oldest window that can carry")
+{
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 100, 100, 1));
+	const int64_t forever = INT64_MAX;
+	REQUIRE(u_wsm_screen_elect(&s, 0, forever) == 0);
+
+	struct u_wsm_window a = window_with_area(0, 0, 10, 10);
+	// Window 5 cannot carry (its display processor takes no mask).
+	REQUIRE(u_wsm_screen_set(&s, 5, &a, false, 0));
+	REQUIRE(u_wsm_screen_elect(&s, 0, forever) == 0);
+	REQUIRE(u_wsm_screen_set(&s, 9, &a, true, 0));
+	REQUIRE(u_wsm_screen_elect(&s, 0, forever) == 9);
+	// An older one appears later: the writer does not change while it lives.
+	REQUIRE(u_wsm_screen_set(&s, 7, &a, true, 0));
+	REQUIRE(u_wsm_screen_elect(&s, 0, forever) == 9);
+	// It goes: the oldest that can carry takes over.
+	REQUIRE(u_wsm_screen_set(&s, 8, &a, true, 0));
+	u_wsm_screen_remove(&s, 9);
+	REQUIRE(u_wsm_screen_elect(&s, 0, forever) == 7);
+	// With a staleness bound, a writer that stopped reporting hands over.
+	REQUIRE(u_wsm_screen_set(&s, 8, &a, true, 1000));
+	REQUIRE(u_wsm_screen_elect(&s, 1000, 500) == 8);
+	u_wsm_screen_remove(&s, 8);
+	u_wsm_screen_remove(&s, 7);
+	REQUIRE(u_wsm_screen_elect(&s, 1000, forever) == 0);
+
+	// The table is bounded; a window it cannot hold is refused, not dropped silently.
+	for (uint64_t o = 100; o < 100 + U_WSM_MAX_ENTRIES - 1; o++) {
+		REQUIRE(u_wsm_screen_set(&s, o, &a, true, 0));
+	}
+	REQUIRE_FALSE(u_wsm_screen_set(&s, 9999, &a, true, 0));
+	REQUIRE_FALSE(u_wsm_screen_set(&s, 0, &a, true, 0));
+	u_wsm_screen_fini(&s);
+}
+
+TEST_CASE("weave session: its implicit window or window objects, never both")
+{
+	const auto none = U_WEAVE_SESSION_KIND_NONE;
+	const auto implicit = U_WEAVE_SESSION_KIND_IMPLICIT;
+	const auto objects = U_WEAVE_SESSION_KIND_OBJECTS;
+
+	// The first call decides.
+	REQUIRE(u_weave_session_kind_allows(none, implicit));
+	REQUIRE(u_weave_session_kind_allows(none, objects));
+	// The same kind goes on.
+	REQUIRE(u_weave_session_kind_allows(implicit, implicit));
+	REQUIRE(u_weave_session_kind_allows(objects, objects));
+	// Mixing is refused, both ways.
+	REQUIRE_FALSE(u_weave_session_kind_allows(implicit, objects));
+	REQUIRE_FALSE(u_weave_session_kind_allows(objects, implicit));
+	REQUIRE_FALSE(u_weave_session_kind_allows(none, none));
+
+	// A call that names no window: the implicit window before any object...
+	REQUIRE(u_weave_session_unnamed_call_allowed(none, false));
+	REQUIRE(u_weave_session_unnamed_call_allowed(implicit, false));
+	// ...the selected object in a window-object session...
+	REQUIRE(u_weave_session_unnamed_call_allowed(objects, true));
+	// ...and refused when such a session has none selected.
+	REQUIRE_FALSE(u_weave_session_unnamed_call_allowed(objects, false));
+}

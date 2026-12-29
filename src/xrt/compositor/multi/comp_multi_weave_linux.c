@@ -124,6 +124,8 @@
 #include "util/u_weave_present_origin.h"
 #include "util/u_weave_flat.h"
 #include "util/u_weave_peer.h"
+#include "util/u_weave_screen_mask.h"
+#include "util/u_wl_window_list.h"
 
 #include "vk/vk_helpers.h"
 #include "vk/vk_dmabuf.h"
@@ -154,6 +156,10 @@
 // Kill-switch for the self-submitting-DP split submission (default ON) — the
 // Android #1036 ordering fix, which applies to any DP that submits its own
 // command buffer during process_atlas.
+//! The window this client's calls act on (XR_DXR_weave v27, ADR-067): its
+//! implicit window, or the window object it last selected.
+#define MW(mc) MULTI_WEAVE(mc)
+
 DEBUG_GET_ONCE_BOOL_OPTION(dxr_linux_weave_split, "DXR_LINUX_WEAVE_SPLIT", true)
 
 // Stage B output modifier policy (default OFF = driver-pick from every modifier
@@ -276,17 +282,17 @@ weave_stage_end(struct multi_compositor *mc, bool ok)
 	// The deferred lift completions since the last line (lift_oth's own stats).
 	uint32_t an = 0;
 	int64_t asum = 0, amax = 0, jsum = 0;
-	if (mc->weave.lift_oth_initialized) {
-		os_thread_helper_lock(&mc->weave.lift_oth);
-		an = mc->weave.lift_async_n;
-		asum = mc->weave.lift_async_ns_sum;
-		amax = mc->weave.lift_async_ns_max;
-		jsum = mc->weave.lift_join_ns_sum;
-		mc->weave.lift_async_n = 0;
-		mc->weave.lift_async_ns_sum = 0;
-		mc->weave.lift_async_ns_max = 0;
-		mc->weave.lift_join_ns_sum = 0;
-		os_thread_helper_unlock(&mc->weave.lift_oth);
+	if (MW(mc)->lift_oth_initialized) {
+		os_thread_helper_lock(&MW(mc)->lift_oth);
+		an = MW(mc)->lift_async_n;
+		asum = MW(mc)->lift_async_ns_sum;
+		amax = MW(mc)->lift_async_ns_max;
+		jsum = MW(mc)->lift_join_ns_sum;
+		MW(mc)->lift_async_n = 0;
+		MW(mc)->lift_async_ns_sum = 0;
+		MW(mc)->lift_async_ns_max = 0;
+		MW(mc)->lift_join_ns_sum = 0;
+		os_thread_helper_unlock(&MW(mc)->lift_oth);
 	}
 	U_LOG_W(
 	    "weave(#1699) stages: %u submits (%u failed), %.1f/s; submit %.2f ms (max %.2f) = %s | "
@@ -363,14 +369,14 @@ static void
 weave_ensure_mutex(struct multi_compositor *mc)
 {
 	pthread_mutex_lock(&g_weave_mutex_init_lock);
-	if (!mc->weave.mutex_initialized) {
-		os_mutex_init(&mc->weave.mutex);
-		mc->weave.out_fd = -1;
-		mc->weave.mutex_initialized = true;
+	if (!MW(mc)->mutex_initialized) {
+		os_mutex_init(&MW(mc)->mutex);
+		MW(mc)->out_fd = -1;
+		MW(mc)->mutex_initialized = true;
 	}
-	if (!mc->weave.pub_mutex_initialized) {
-		os_mutex_init(&mc->weave.pub_mutex); // ADR-047 Amendment 10: the published copies
-		mc->weave.pub_mutex_initialized = true;
+	if (!MW(mc)->pub_mutex_initialized) {
+		os_mutex_init(&MW(mc)->pub_mutex); // ADR-047 Amendment 10: the published copies
+		MW(mc)->pub_mutex_initialized = true;
 	}
 	pthread_mutex_unlock(&g_weave_mutex_init_lock);
 }
@@ -470,8 +476,8 @@ weave_import_opaque_fd(struct vk_bundle *vk,
 	if (end > 0) {
 		size = (uint64_t)end;
 		(void)lseek(fd, 0, SEEK_SET);
-	} else if (!mc->weave.size_probe_warned) {
-		mc->weave.size_probe_warned = true;
+	} else if (!MW(mc)->size_probe_warned) {
+		MW(mc)->size_probe_warned = true;
 		U_LOG_W(
 		    "weave(#1699): lseek cannot size the %s fd (%s) — trusting the same-driver import's "
 		    "own memory requirements",
@@ -569,8 +575,8 @@ weave_import_dmabuf(struct vk_bundle *vk,
 	// d.fd is consumed either way (vk_dmabuf.h "always consumed").
 	if (ret != VK_SUCCESS) {
 		if (desc->drm_modifier != DRM_FORMAT_MOD_LINEAR) {
-			if (!mc->weave.modifier_refused_warned) {
-				mc->weave.modifier_refused_warned = true;
+			if (!MW(mc)->modifier_refused_warned) {
+				MW(mc)->modifier_refused_warned = true;
 				U_LOG_W(
 				    "weave(#1699): %s dma-buf import REFUSED: modifier 0x%016" PRIx64
 				    " (fourcc 0x%08x, %ux%u, %u plane(s)) does not import on the service's device "
@@ -646,7 +652,7 @@ weave_slot_release(struct vk_bundle *vk, struct comp_multi_weave_linux_slot *slo
 static void
 weave_overlay_refused(struct multi_compositor *mc)
 {
-	const uint32_t n = mc->weave.overlay_refusals++;
+	const uint32_t n = MW(mc)->overlay_refusals++;
 	if (n == 0 || (n % 300) == 0) {
 		U_LOG_W("weave: overlay import failed — submit REFUSED, woven output untouched (refusals=%u)", n + 1);
 	}
@@ -686,16 +692,16 @@ weave_overlay_expected_dims(const struct multi_compositor *mc,
 		if (rect_count > 0) {
 			*out_w = in_w;
 			*out_h = in_h;
-		} else if (mc->weave.have_geometry) {
-			*out_w = mc->weave.win_w;
-			*out_h = mc->weave.win_h;
+		} else if (MW(mc)->have_geometry) {
+			*out_w = MW(mc)->win_w;
+			*out_h = MW(mc)->win_h;
 		} else if (rect_x >= 0 && rect_y >= 0) {
 			*out_w = (uint32_t)rect_x + rect_w;
 			*out_h = (uint32_t)rect_y + rect_h;
 		}
-	} else if (mc->weave.have_geometry) {
-		*out_w = mc->weave.win_w;
-		*out_h = mc->weave.win_h;
+	} else if (MW(mc)->have_geometry) {
+		*out_w = MW(mc)->win_w;
+		*out_h = MW(mc)->win_h;
 	}
 	return *out_w != 0 && *out_h != 0;
 }
@@ -728,9 +734,9 @@ weave_overlay_gate(struct multi_compositor *mc,
                    uint32_t exp_h)
 {
 	if (stale) {
-		if (!mc->weave.overlay_stale) {
-			mc->weave.overlay_stale = true;
-			mc->weave.overlay_stale_frames = 0;
+		if (!MW(mc)->overlay_stale) {
+			MW(mc)->overlay_stale = true;
+			MW(mc)->overlay_stale_frames = 0;
 			if (ov_w != 0 && ov_h != 0) {
 				U_LOG_W("weave: stale overlay %ux%u vs output %ux%u — ignored until it matches", ov_w,
 				        ov_h, exp_w, exp_h);
@@ -740,15 +746,15 @@ weave_overlay_gate(struct multi_compositor *mc,
 				        ov_bytes, exp_w, exp_h, exp_w, exp_h);
 			}
 		}
-		mc->weave.overlay_stale_frames++;
+		MW(mc)->overlay_stale_frames++;
 		// The DP's cached layer (v14) predates the ignored frames.
-		mc->weave.overlay_force_changed = true;
+		MW(mc)->overlay_force_changed = true;
 		return false;
 	}
-	if (mc->weave.overlay_stale) {
-		mc->weave.overlay_stale = false;
+	if (MW(mc)->overlay_stale) {
+		MW(mc)->overlay_stale = false;
 		U_LOG_W("weave: overlay %ux%u matches the output again — composited (%u frame(s) ignored)", exp_w,
-		        exp_h, mc->weave.overlay_stale_frames);
+		        exp_h, MW(mc)->overlay_stale_frames);
 	}
 	return true;
 }
@@ -851,7 +857,7 @@ weave_cache_acquire(struct vk_bundle *vk,
 	const uint64_t dev = (uint64_t)st.st_dev;
 	const uint64_t ino = (uint64_t)st.st_ino;
 	const uint64_t buffer_id = desc != NULL ? desc->buffer_id : 0;
-	const uint64_t tick = ++mc->weave.slot_clock;
+	const uint64_t tick = ++MW(mc)->slot_clock;
 
 	const uint32_t want_family = desc != NULL ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
 	const uint32_t want_fourcc = desc != NULL ? desc->drm_fourcc : 0;
@@ -915,9 +921,9 @@ weave_cache_acquire(struct vk_bundle *vk,
 	victim->last_used = tick;
 	// Lifecycle WARN for the first imports only: a producer that hands a new
 	// buffer every frame (no pool) would otherwise log per frame.
-	const bool log_warn = mc->weave.imports_logged < 16;
+	const bool log_warn = MW(mc)->imports_logged < 16;
 	if (log_warn) {
-		mc->weave.imports_logged++;
+		MW(mc)->imports_logged++;
 	}
 	if (!log_warn) {
 		U_LOG_I("weave(#1699): %s import cached (%s %ux%u)", what, desc != NULL ? "dma-buf" : "OPAQUE_FD", w,
@@ -965,9 +971,9 @@ weave_stage_a_input_dims(struct multi_compositor *mc,
 		*out_h = layout->tile_rows * layout->content_view_h;
 		return;
 	}
-	if (mc->weave.have_geometry) {
-		*out_w = mc->weave.win_w;
-		*out_h = mc->weave.win_h;
+	if (MW(mc)->have_geometry) {
+		*out_w = MW(mc)->win_w;
+		*out_h = MW(mc)->win_h;
 		return;
 	}
 	if (rect_count > 0 && rects != NULL) {
@@ -1063,8 +1069,8 @@ static void
 weave_eye_stage_release_all(struct vk_bundle *vk, struct multi_compositor *mc)
 {
 	for (uint32_t i = 0; i < COMP_MULTI_WEAVE_EYE_STAGE_SLOTS; i++) {
-		weave_eye_stage_release(vk, &mc->weave.eye_stage[i][0]);
-		weave_eye_stage_release(vk, &mc->weave.eye_stage[i][1]);
+		weave_eye_stage_release(vk, &MW(mc)->eye_stage[i][0]);
+		weave_eye_stage_release(vk, &MW(mc)->eye_stage[i][1]);
 	}
 }
 
@@ -1087,7 +1093,7 @@ weave_eye_stage_get(struct vk_bundle *vk,
 	if (slot >= COMP_MULTI_WEAVE_EYE_STAGE_SLOTS || eye > 1 || w == 0 || h == 0) {
 		return VK_NULL_HANDLE;
 	}
-	struct comp_multi_weave_eye_stage *s = &mc->weave.eye_stage[slot][eye];
+	struct comp_multi_weave_eye_stage *s = &MW(mc)->eye_stage[slot][eye];
 	if (s->image != VK_NULL_HANDLE && s->w == w && s->h == h && s->format == format) {
 		return s->image;
 	}
@@ -1125,49 +1131,49 @@ static void
 weave_release_scratch(struct vk_bundle *vk, struct multi_compositor *mc)
 {
 	weave_eye_stage_release_all(vk, mc);
-	comp_multi_weave_cursor_vk_invalidate_target(&mc->weave.cursor_vk, vk); // its framebuffer names sbs_view
-	weave_release_local(vk, &mc->weave.sbs_image, &mc->weave.sbs_memory, &mc->weave.sbs_view);
-	mc->weave.sbs_w = 0;
-	mc->weave.sbs_h = 0;
+	comp_multi_weave_cursor_vk_invalidate_target(&MW(mc)->cursor_vk, vk); // its framebuffer names sbs_view
+	weave_release_local(vk, &MW(mc)->sbs_image, &MW(mc)->sbs_memory, &MW(mc)->sbs_view);
+	MW(mc)->sbs_w = 0;
+	MW(mc)->sbs_h = 0;
 }
 
 static void
 weave_release_crop(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	comp_multi_weave_cursor_vk_invalidate_target(&mc->weave.cursor_vk, vk); // ... or crop_view
-	weave_release_local(vk, &mc->weave.crop_image, &mc->weave.crop_memory, &mc->weave.crop_view);
-	mc->weave.crop_w = 0;
-	mc->weave.crop_h = 0;
+	comp_multi_weave_cursor_vk_invalidate_target(&MW(mc)->cursor_vk, vk); // ... or crop_view
+	weave_release_local(vk, &MW(mc)->crop_image, &MW(mc)->crop_memory, &MW(mc)->crop_view);
+	MW(mc)->crop_w = 0;
+	MW(mc)->crop_h = 0;
 }
 
 static void
 weave_release_output(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.out_fb != VK_NULL_HANDLE) {
-		vk->vkDestroyFramebuffer(vk->device, mc->weave.out_fb, NULL);
-		mc->weave.out_fb = VK_NULL_HANDLE;
+	if (MW(mc)->out_fb != VK_NULL_HANDLE) {
+		vk->vkDestroyFramebuffer(vk->device, MW(mc)->out_fb, NULL);
+		MW(mc)->out_fb = VK_NULL_HANDLE;
 	}
-	if (mc->weave.out_view != VK_NULL_HANDLE) {
-		vk->vkDestroyImageView(vk->device, mc->weave.out_view, NULL);
-		mc->weave.out_view = VK_NULL_HANDLE;
+	if (MW(mc)->out_view != VK_NULL_HANDLE) {
+		vk->vkDestroyImageView(vk->device, MW(mc)->out_view, NULL);
+		MW(mc)->out_view = VK_NULL_HANDLE;
 	}
-	if (mc->weave.out_image != VK_NULL_HANDLE) {
-		vk->vkDestroyImage(vk->device, mc->weave.out_image, NULL);
-		mc->weave.out_image = VK_NULL_HANDLE;
+	if (MW(mc)->out_image != VK_NULL_HANDLE) {
+		vk->vkDestroyImage(vk->device, MW(mc)->out_image, NULL);
+		MW(mc)->out_image = VK_NULL_HANDLE;
 	}
-	if (mc->weave.out_memory != VK_NULL_HANDLE) {
-		vk->vkFreeMemory(vk->device, mc->weave.out_memory, NULL);
-		mc->weave.out_memory = VK_NULL_HANDLE;
+	if (MW(mc)->out_memory != VK_NULL_HANDLE) {
+		vk->vkFreeMemory(vk->device, MW(mc)->out_memory, NULL);
+		MW(mc)->out_memory = VK_NULL_HANDLE;
 	}
 	// The caller's copies (sent over SCM_RIGHTS) are theirs; ours goes here.
-	weave_close_fd(&mc->weave.out_fd);
-	mc->weave.out_is_dmabuf = false;
-	U_ZERO(&mc->weave.out_dmabuf);
-	mc->weave.out_dmabuf.fd = -1;
-	mc->weave.out_size = 0;
-	mc->weave.out_w = 0;
-	mc->weave.out_h = 0;
-	mc->weave.out_layout = VK_IMAGE_LAYOUT_UNDEFINED; // #1387: a fresh allocation starts undefined
+	weave_close_fd(&MW(mc)->out_fd);
+	MW(mc)->out_is_dmabuf = false;
+	U_ZERO(&MW(mc)->out_dmabuf);
+	MW(mc)->out_dmabuf.fd = -1;
+	MW(mc)->out_size = 0;
+	MW(mc)->out_w = 0;
+	MW(mc)->out_h = 0;
+	MW(mc)->out_layout = VK_IMAGE_LAYOUT_UNDEFINED; // #1387: a fresh allocation starts undefined
 }
 
 //! Output view + framebuffer against the engine's render pass (both output kinds).
@@ -1180,7 +1186,7 @@ weave_create_output_view_fb(struct vk_bundle *vk, struct multi_compositor *mc, u
 	    .layerCount = 1,
 	};
 	VkResult ret =
-	    vk_create_view(vk, mc->weave.out_image, VK_IMAGE_VIEW_TYPE_2D, WEAVE_VK_FORMAT, range, &mc->weave.out_view);
+	    vk_create_view(vk, MW(mc)->out_image, VK_IMAGE_VIEW_TYPE_2D, WEAVE_VK_FORMAT, range, &MW(mc)->out_view);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vk_create_view(output) failed: %s", vk_result_string(ret));
 		return false;
@@ -1188,14 +1194,14 @@ weave_create_output_view_fb(struct vk_bundle *vk, struct multi_compositor *mc, u
 
 	VkFramebufferCreateInfo fb_ci = {
 	    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-	    .renderPass = mc->weave.render_pass,
+	    .renderPass = MW(mc)->render_pass,
 	    .attachmentCount = 1,
-	    .pAttachments = &mc->weave.out_view,
+	    .pAttachments = &MW(mc)->out_view,
 	    .width = w,
 	    .height = h,
 	    .layers = 1,
 	};
-	if (vk->vkCreateFramebuffer(vk->device, &fb_ci, NULL, &mc->weave.out_fb) != VK_SUCCESS) {
+	if (vk->vkCreateFramebuffer(vk->device, &fb_ci, NULL, &MW(mc)->out_fb) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateFramebuffer(output) failed");
 		return false;
 	}
@@ -1218,20 +1224,20 @@ weave_create_output_opaque(struct vk_bundle *vk, struct multi_compositor *mc, ui
 		U_LOG_E("weave(#1699): output allocation (%ux%u, OPAQUE_FD) failed: %s", w, h, vk_result_string(ret));
 		return false;
 	}
-	mc->weave.out_image = vkic.images[0].handle;
-	mc->weave.out_memory = vkic.images[0].memory;
-	mc->weave.out_size = vkic.images[0].size;
-	mc->weave.out_w = w;
-	mc->weave.out_h = h;
-	mc->weave.out_is_dmabuf = false;
+	MW(mc)->out_image = vkic.images[0].handle;
+	MW(mc)->out_memory = vkic.images[0].memory;
+	MW(mc)->out_size = vkic.images[0].size;
+	MW(mc)->out_w = w;
+	MW(mc)->out_h = h;
+	MW(mc)->out_is_dmabuf = false;
 
 	xrt_graphics_buffer_handle_t fd = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
-	ret = vk_get_native_handle_from_device_memory(vk, mc->weave.out_memory, &fd);
+	ret = vk_get_native_handle_from_device_memory(vk, MW(mc)->out_memory, &fd);
 	if (ret != VK_SUCCESS || fd < 0) {
 		U_LOG_E("weave(#1699): output vkGetMemoryFdKHR failed: %s", vk_result_string(ret));
 		return false;
 	}
-	mc->weave.out_fd = fd;
+	MW(mc)->out_fd = fd;
 	return weave_create_output_view_fb(vk, mc, w, h);
 }
 
@@ -1279,21 +1285,21 @@ weave_create_output_dmabuf(struct vk_bundle *vk, struct multi_compositor *mc, ui
 	U_ZERO(&desc);
 	desc.fd = -1;
 	VkResult ret = vk_create_exportable_dmabuf_image(vk, w, h, WEAVE_VK_FORMAT, usage, mod_count > 0 ? mods : NULL,
-	                                                 mod_count, &desc, &mc->weave.out_image, &mc->weave.out_memory);
+	                                                 mod_count, &desc, &MW(mc)->out_image, &MW(mc)->out_memory);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): output allocation (%ux%u, dma-buf, %u candidate modifier(s)) failed: %s", w, h,
 		        mod_count, vk_result_string(ret));
 		return false;
 	}
-	mc->weave.out_fd = desc.fd; // the engine's one fd; export hands out dups
-	mc->weave.out_dmabuf = desc;
-	mc->weave.out_dmabuf.fd = -1;
-	mc->weave.out_size = desc.size;
-	mc->weave.out_w = w;
-	mc->weave.out_h = h;
-	mc->weave.out_is_dmabuf = true;
+	MW(mc)->out_fd = desc.fd; // the engine's one fd; export hands out dups
+	MW(mc)->out_dmabuf = desc;
+	MW(mc)->out_dmabuf.fd = -1;
+	MW(mc)->out_size = desc.size;
+	MW(mc)->out_w = w;
+	MW(mc)->out_h = h;
+	MW(mc)->out_is_dmabuf = true;
 	// The first output is a WARN; a re-allocation follows every resize step.
-	U_LOG_IFL((mc->weave.out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
+	U_LOG_IFL((MW(mc)->out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
 	          "weave(#1699): output %ux%u is a dma-buf: fourcc 0x%08x modifier 0x%016" PRIx64
 	          " (%s from %u), %u plane(s), plane0 offset %u stride %u, %" PRIu64 " bytes",
 	          w, h, desc.drm_fourcc, desc.drm_modifier,
@@ -1305,13 +1311,13 @@ weave_create_output_dmabuf(struct vk_bundle *vk, struct multi_compositor *mc, ui
 static void
 weave_destroy_sync_semaphores(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.acquire_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, mc->weave.acquire_sem, NULL);
-		mc->weave.acquire_sem = VK_NULL_HANDLE;
+	if (MW(mc)->acquire_sem != VK_NULL_HANDLE) {
+		vk->vkDestroySemaphore(vk->device, MW(mc)->acquire_sem, NULL);
+		MW(mc)->acquire_sem = VK_NULL_HANDLE;
 	}
-	if (mc->weave.release_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, mc->weave.release_sem, NULL);
-		mc->weave.release_sem = VK_NULL_HANDLE;
+	if (MW(mc)->release_sem != VK_NULL_HANDLE) {
+		vk->vkDestroySemaphore(vk->device, MW(mc)->release_sem, NULL);
+		MW(mc)->release_sem = VK_NULL_HANDLE;
 	}
 }
 
@@ -1320,14 +1326,109 @@ weave_destroy_sync_semaphores(struct vk_bundle *vk, struct multi_compositor *mc)
 static void
 weave_reset_acquire_sem(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.acquire_sem == VK_NULL_HANDLE) {
+	if (MW(mc)->acquire_sem == VK_NULL_HANDLE) {
 		return;
 	}
-	vk->vkDestroySemaphore(vk->device, mc->weave.acquire_sem, NULL);
-	mc->weave.acquire_sem = VK_NULL_HANDLE;
+	vk->vkDestroySemaphore(vk->device, MW(mc)->acquire_sem, NULL);
+	MW(mc)->acquire_sem = VK_NULL_HANDLE;
 	VkSemaphoreCreateInfo sem_ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-	if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &mc->weave.acquire_sem) != VK_SUCCESS) {
-		mc->weave.acquire_sem = VK_NULL_HANDLE; // acquire fences fall back to the CPU poll
+	if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &MW(mc)->acquire_sem) != VK_SUCCESS) {
+		MW(mc)->acquire_sem = VK_NULL_HANDLE; // acquire fences fall back to the CPU poll
+	}
+}
+
+/*
+ *
+ * Window objects (XR_DXR_weave v27, ADR-067).
+ *
+ * A client weaves its one implicit window (mc->weave: every call before v27,
+ * nothing in this section runs for it) or window objects, never both. A window
+ * object is a whole engine state of its own, a slot of mc->weave_windows:
+ * display processor, output, fences, import caches, geometry, move-sync origin,
+ * capture, cursor, lift. MW(mc) is the one the client selected, so every entry
+ * point further down works on a window object without knowing it.
+ *
+ */
+
+//! What this client weaves (see enum u_weave_session_kind).
+static enum u_weave_session_kind
+weave_session_kind(const struct multi_compositor *mc)
+{
+	// A client that created a window object weaves window objects for life,
+	// also after it destroyed its last one.
+	if (mc->weave_windows != NULL && mc->weave_windows->next_id != 0) {
+		return U_WEAVE_SESSION_KIND_OBJECTS;
+	}
+	if (mc->weave.window_bound || mc->weave.have_geometry || mc->weave.engine_initialized) {
+		return U_WEAVE_SESSION_KIND_IMPLICIT;
+	}
+	return U_WEAVE_SESSION_KIND_NONE;
+}
+
+/*!
+ * A bind, a geometry or a submit that names no window: refused when this
+ * client weaves window objects and none is selected, because it could only
+ * mean the implicit window such a client must not have. (The state tracker
+ * already answers XR_ERROR_VALIDATION_FAILURE; the wire is not trusted.)
+ */
+static bool
+weave_unnamed_call_refused(struct multi_compositor *mc, const char *what)
+{
+	if (u_weave_session_unnamed_call_allowed(weave_session_kind(mc), mc->weave_cur != NULL)) {
+		return false;
+	}
+	if (!mc->weave_windows->mixing_logged) {
+		mc->weave_windows->mixing_logged = true;
+		U_LOG_W(
+		    "weave(v27): %s without a window REFUSED: this client weaves window objects, and a client weaves "
+		    "its one implicit window or window objects, never both. Logged once.",
+		    what);
+	}
+	return true;
+}
+
+static struct multi_weave_linux_window *
+weave_window_find(const struct multi_compositor *mc, uint32_t window_id)
+{
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	for (uint32_t i = 0; ww != NULL && window_id != 0 && i < XRT_WEAVE_MAX_WINDOWS; i++) {
+		if (ww->win[i].live && ww->win[i].st.win_id == window_id) {
+			return &ww->win[i];
+		}
+	}
+	return NULL;
+}
+
+/*!
+ * THE SEAM for the display processor of one window. Today every window, the
+ * implicit one included, gets an instance of its own from the active plug-in's
+ * factory, so each weaves with its own phase and its own state. A variant in
+ * which the windows of one screen share one instance would change only this
+ * pair of functions (and would have to serialise the instance across the
+ * windows' locks).
+ */
+static xrt_result_t
+weave_window_dp_acquire(struct vk_bundle *vk, struct multi_compositor *mc, struct multi_weave_linux *w)
+{
+	xrt_dp_factory_vk_fn_t factory = (xrt_dp_factory_vk_fn_t)mc->msc->base.info.dp_factory_vk;
+	if (factory == NULL) {
+		U_LOG_E("weave(#1699): the active plug-in has no Vulkan DP factory — cannot weave");
+		return XRT_ERROR_DEVICE_CREATION_FAILED;
+	}
+	xrt_result_t xret =
+	    factory(vk, (void *)(uintptr_t)w->cmd_pool, NULL /* window_handle */, (int32_t)WEAVE_VK_FORMAT, &w->dp);
+	if (xret == XRT_SUCCESS && w->dp == NULL) {
+		xret = XRT_ERROR_DEVICE_CREATION_FAILED;
+	}
+	return xret;
+}
+
+static void
+weave_window_dp_release(struct multi_weave_linux *w)
+{
+	if (w->dp != NULL) {
+		comp_multi_conv_eyes_retire((uint64_t)(uintptr_t)w->dp); // its eyes key (roadmap §5.2)
+		xrt_display_processor_destroy(&w->dp);
 	}
 }
 
@@ -1343,7 +1444,7 @@ weave_reset_acquire_sem(struct vk_bundle *vk, struct multi_compositor *mc)
 /*!
  * Apply a HARDWARE 2D/3D request to the engine's own DP and, once the DP
  * confirmed a CHANGE, tell this client's session (#961: the event follows the
- * DP, never the bookkeeping). Call with mc->weave.mutex held and mc->weave.dp
+ * DP, never the bookkeeping). Call with MW(mc)->mutex held and MW(mc)->dp
  * non-NULL. The vendor call is one lens-hint call (Leia: srLensDisable /
  * srLensEnable under the plug-in's own context lock), so it is cheap enough
  * for the IPC thread; the lock order weave.mutex -> vendor lock is the same one
@@ -1365,7 +1466,7 @@ weave_reset_acquire_sem(struct vk_bundle *vk, struct multi_compositor *mc)
 static bool
 weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const char *why)
 {
-	struct xrt_display_processor *dp = mc->weave.dp;
+	struct xrt_display_processor *dp = MW(mc)->dp;
 	const bool has_slot = XRT_DP_HAS_SLOT(dp, request_display_mode) && dp->request_display_mode != NULL;
 	const int64_t t0_ns = os_monotonic_get_ns();
 	const bool accepted = has_slot ? xrt_display_processor_request_display_mode(dp, want_3d) : true;
@@ -1379,8 +1480,8 @@ weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const
 		return false;
 	}
 
-	const bool prev_3d = !mc->weave.hw_2d_confirmed;
-	mc->weave.hw_2d_confirmed = !want_3d;
+	const bool prev_3d = !MW(mc)->hw_2d_confirmed;
+	MW(mc)->hw_2d_confirmed = !want_3d;
 	if (prev_3d == want_3d) {
 		// Already there as far as THIS client knows. The bring-up re-assert is
 		// the one case where the panel may disagree (another client's 2D took
@@ -1422,36 +1523,36 @@ weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const
 static bool
 weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.engine_initialized) {
+	if (MW(mc)->engine_initialized) {
 		return true;
 	}
-	if (mc->weave.engine_failed) {
+	if (MW(mc)->engine_failed) {
 		return false; // one-shot: don't re-run a hopeless bring-up every frame
 	}
-	mc->weave.engine_failed = true; // cleared on success below
+	MW(mc)->engine_failed = true; // cleared on success below
 
 	VkCommandPoolCreateInfo pool_info = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 	    .queueFamilyIndex = vk->main_queue->family_index,
 	    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
 	};
-	if (vk->vkCreateCommandPool(vk->device, &pool_info, NULL, &mc->weave.cmd_pool) != VK_SUCCESS) {
+	if (vk->vkCreateCommandPool(vk->device, &pool_info, NULL, &MW(mc)->cmd_pool) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateCommandPool failed");
 		return false;
 	}
 	VkCommandBufferAllocateInfo cb_info = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool = mc->weave.cmd_pool,
+	    .commandPool = MW(mc)->cmd_pool,
 	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 	    .commandBufferCount = 1,
 	};
-	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &mc->weave.cmd) != VK_SUCCESS ||
-	    vk->vkAllocateCommandBuffers(vk->device, &cb_info, &mc->weave.cmd_post) != VK_SUCCESS) {
+	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &MW(mc)->cmd) != VK_SUCCESS ||
+	    vk->vkAllocateCommandBuffers(vk->device, &cb_info, &MW(mc)->cmd_post) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkAllocateCommandBuffers failed");
 		return false;
 	}
 	VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	if (vk->vkCreateFence(vk->device, &fence_info, NULL, &mc->weave.fence) != VK_SUCCESS) {
+	if (vk->vkCreateFence(vk->device, &fence_info, NULL, &MW(mc)->fence) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateFence failed");
 		return false;
 	}
@@ -1482,7 +1583,7 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	    .subpassCount = 1,
 	    .pSubpasses = &subpass,
 	};
-	if (vk->vkCreateRenderPass(vk->device, &rp_info, NULL, &mc->weave.render_pass) != VK_SUCCESS) {
+	if (vk->vkCreateRenderPass(vk->device, &rp_info, NULL, &MW(mc)->render_pass) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateRenderPass failed");
 		return false;
 	}
@@ -1490,14 +1591,8 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	// The DP that weaves: this engine's own instance from the active plug-in's
 	// Vulkan factory — the service has no other DP to borrow (null_compositor
 	// + comp_multi; vk_native is in-process only). Pure offscreen: no window.
-	xrt_dp_factory_vk_fn_t factory = (xrt_dp_factory_vk_fn_t)mc->msc->base.info.dp_factory_vk;
-	if (factory == NULL) {
-		U_LOG_E("weave(#1699): the active plug-in has no Vulkan DP factory — cannot weave");
-		return false;
-	}
-	xrt_result_t xret = factory(vk, (void *)(uintptr_t)mc->weave.cmd_pool, NULL /* window_handle */,
-	                            (int32_t)WEAVE_VK_FORMAT, &mc->weave.dp);
-	if (xret != XRT_SUCCESS || mc->weave.dp == NULL) {
+	xrt_result_t xret = weave_window_dp_acquire(vk, mc, MW(mc));
+	if (xret != XRT_SUCCESS) {
 		U_LOG_E("weave(#1699): Vulkan DP factory failed: %d", xret);
 		return false;
 	}
@@ -1521,25 +1616,25 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	}
 	if (no_fence_reason == NULL) {
 		VkSemaphoreCreateInfo sem_ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-		if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &mc->weave.acquire_sem) != VK_SUCCESS ||
-		    vk_create_exportable_sync_fd_semaphore(vk, &mc->weave.release_sem) != VK_SUCCESS) {
+		if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &MW(mc)->acquire_sem) != VK_SUCCESS ||
+		    vk_create_exportable_sync_fd_semaphore(vk, &MW(mc)->release_sem) != VK_SUCCESS) {
 			U_LOG_W("weave(#1699): sync_file semaphores could not be created — stage B stays synchronous");
 			weave_destroy_sync_semaphores(vk, mc);
 			no_fence_reason = "none (CPU poll + synchronous: semaphore creation failed)";
 		}
 	}
 
-	mc->weave.engine_initialized = true;
-	mc->weave.engine_failed = false;
+	MW(mc)->engine_initialized = true;
+	MW(mc)->engine_failed = false;
 	U_LOG_W(
 	    "weave(#1699): desktop-Linux weave engine initialized (BGRA8 output; OPAQUE_FD stage A: yes; dma-buf "
 	    "stage B: %s; sync_file fences: %s; DP self-submitting=%d)",
 	    vk_dmabuf_supported(vk) ? "yes" : "NO (device lacks dma-buf / DRM modifier / foreign queue)",
-	    mc->weave.release_sem != VK_NULL_HANDLE
+	    MW(mc)->release_sem != VK_NULL_HANDLE
 	        ? (sync_fd_opt == DEBUG_TRISTATE_ON ? "GPU (SYNC_FD semaphores: DXR_LINUX_WEAVE_SYNC_FD=1)"
 	                                            : "GPU (SYNC_FD semaphores)")
 	        : (no_fence_reason != NULL ? no_fence_reason : "none (CPU poll + synchronous)"),
-	    (int)xrt_display_processor_is_self_submitting(mc->weave.dp));
+	    (int)xrt_display_processor_is_self_submitting(MW(mc)->dp));
 
 	// Apply the client's standing wish now that the DP exists — BOTH ways.
 	// "3D is the default" only holds while the vendor's weaver still owns the
@@ -1553,6 +1648,15 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	// in the browser, nothing in the service, lens off). The DP decides what
 	// the request means: a 3D wish on a weaver-owned lens is a no-op there
 	// (leia_lens_owner_on_request), on an app-owned one it is srLensEnable.
+	//
+	// A window object has no display-mode wish (XR_DXR_weave v27): the 3D areas
+	// its submits declare are its only say, and they reach a display processor
+	// as the screen's mask (weave_mask_report). Nothing is asked here for it.
+	if (MW(mc)->win_object) {
+		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): its own display processor is up", MW(mc)->win_id,
+		        MW(mc)->window_id);
+		return true;
+	}
 	(void)weave_apply_display_mode_locked(mc, mc->hardware_display_3d,
 	                                      mc->hardware_display_3d ? "standing 3D wish, re-asserted at engine bring-up"
 	                                                              : "deferred request, applied at engine bring-up");
@@ -1656,7 +1760,7 @@ weave_release_slot(struct vk_bundle *vk,
 
 /*
  *
- * Deferred lift completion (mc->weave.lift_oth; comp_multi_private.h).
+ * Deferred lift completion (MW(mc)->lift_oth; comp_multi_private.h).
  *
  * comp_multi_weave_lift_complete hands each lifted rect's snapshot to its
  * conversion stream: vk_conv_gpu_copy_from_vk, a submit + host wait of its
@@ -1672,24 +1776,24 @@ weave_release_slot(struct vk_bundle *vk,
 static void *
 weave_lift_thread(void *ptr)
 {
-	struct multi_compositor *mc = (struct multi_compositor *)ptr;
-	struct os_thread_helper *oth = &mc->weave.lift_oth;
+	// The WINDOW's state, not the client's current one: this thread outlives a select.
+	struct multi_weave_linux *w = (struct multi_weave_linux *)ptr;
+	struct os_thread_helper *oth = &w->lift_oth;
 	os_thread_helper_name(oth, "weave_lift");
 	os_thread_helper_lock(oth);
 	for (;;) {
-		if (mc->weave.lift_job) {
+		if (w->lift_job) {
 			// A job queued before a stop still runs: _begin / _fini must
 			// never find that frame in flight.
 			os_thread_helper_unlock(oth);
 			const int64_t t0 = os_monotonic_get_ns();
-			comp_multi_weave_lift_complete(&mc->weave.lift);
+			comp_multi_weave_lift_complete(&w->lift);
 			const int64_t dt = os_monotonic_get_ns() - t0;
 			os_thread_helper_lock(oth);
-			mc->weave.lift_job = false;
-			mc->weave.lift_async_ns_sum += dt;
-			mc->weave.lift_async_ns_max =
-			    dt > mc->weave.lift_async_ns_max ? dt : mc->weave.lift_async_ns_max;
-			mc->weave.lift_async_n++;
+			w->lift_job = false;
+			w->lift_async_ns_sum += dt;
+			w->lift_async_ns_max = dt > w->lift_async_ns_max ? dt : w->lift_async_ns_max;
+			w->lift_async_n++;
 			os_thread_helper_signal_locked(oth); // the joiner, if one waits
 			continue;
 		}
@@ -1706,17 +1810,17 @@ weave_lift_thread(void *ptr)
 static void
 weave_lift_join(struct multi_compositor *mc)
 {
-	if (!mc->weave.lift_oth_initialized) {
+	if (!MW(mc)->lift_oth_initialized) {
 		return;
 	}
-	struct os_thread_helper *oth = &mc->weave.lift_oth;
+	struct os_thread_helper *oth = &MW(mc)->lift_oth;
 	os_thread_helper_lock(oth);
-	if (mc->weave.lift_job) {
+	if (MW(mc)->lift_job) {
 		const int64_t t0 = os_monotonic_get_ns();
-		while (mc->weave.lift_job) {
+		while (MW(mc)->lift_job) {
 			os_thread_helper_wait_locked(oth);
 		}
-		mc->weave.lift_join_ns_sum += os_monotonic_get_ns() - t0;
+		MW(mc)->lift_join_ns_sum += os_monotonic_get_ns() - t0;
 	}
 	os_thread_helper_unlock(oth);
 }
@@ -1729,32 +1833,32 @@ weave_lift_join(struct multi_compositor *mc)
 static bool
 weave_lift_defer(struct multi_compositor *mc)
 {
-	if (!mc->weave.lift.in_flight || !debug_get_bool_option_dxr_linux_weave_lift_async()) {
+	if (!MW(mc)->lift.in_flight || !debug_get_bool_option_dxr_linux_weave_lift_async()) {
 		return false;
 	}
-	struct os_thread_helper *oth = &mc->weave.lift_oth;
-	if (!mc->weave.lift_oth_initialized) {
-		if (mc->weave.lift_oth_failed) {
+	struct os_thread_helper *oth = &MW(mc)->lift_oth;
+	if (!MW(mc)->lift_oth_initialized) {
+		if (MW(mc)->lift_oth_failed) {
 			return false; // tried once for this compositor: inline from now on
 		}
 		bool started = os_thread_helper_init(oth) == 0;
-		if (started && os_thread_helper_start(oth, weave_lift_thread, mc) != 0) {
+		if (started && os_thread_helper_start(oth, weave_lift_thread, MW(mc)) != 0) {
 			os_thread_helper_destroy(oth);
 			started = false;
 		}
 		if (!started) {
 			// Latched, like engine_failed: not retried (and logged) per frame.
-			mc->weave.lift_oth_failed = true;
+			MW(mc)->lift_oth_failed = true;
 			U_LOG_W("weave(#1699): lift completion thread did not start — completing inline");
 			return false;
 		}
-		mc->weave.lift_oth_initialized = true;
+		MW(mc)->lift_oth_initialized = true;
 		U_LOG_W(
 		    "weave(#1699): lifted rects complete after the reply, on their own thread "
 		    "(DXR_LINUX_WEAVE_LIFT_ASYNC=0 completes them before it)");
 	}
 	os_thread_helper_lock(oth);
-	mc->weave.lift_job = true;
+	MW(mc)->lift_job = true;
 	os_thread_helper_signal_locked(oth);
 	os_thread_helper_unlock(oth);
 	return true;
@@ -1764,12 +1868,12 @@ weave_lift_defer(struct multi_compositor *mc)
 static void
 weave_lift_thread_fini(struct multi_compositor *mc)
 {
-	if (!mc->weave.lift_oth_initialized) {
+	if (!MW(mc)->lift_oth_initialized) {
 		return;
 	}
 	weave_lift_join(mc);
-	os_thread_helper_destroy(&mc->weave.lift_oth); // signals stop and joins
-	mc->weave.lift_oth_initialized = false;
+	os_thread_helper_destroy(&MW(mc)->lift_oth); // signals stop and joins
+	MW(mc)->lift_oth_initialized = false;
 }
 
 /*!
@@ -1792,22 +1896,22 @@ weave_wait_prev_frame(struct vk_bundle *vk, struct multi_compositor *mc, bool de
 {
 	weave_lift_join(mc);
 	weave_stage_mark(WST_JOIN);
-	if (!mc->weave.fence_pending) {
+	if (!MW(mc)->fence_pending) {
 		return true;
 	}
-	VkResult ret = vk->vkWaitForFences(vk->device, 1, &mc->weave.fence, VK_TRUE, WEAVE_FENCE_TIMEOUT_NS);
+	VkResult ret = vk->vkWaitForFences(vk->device, 1, &MW(mc)->fence, VK_TRUE, WEAVE_FENCE_TIMEOUT_NS);
 	weave_stage_mark(WST_GPU);
 	if (ret != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): previous weave still not complete after 1 s (%s) — refusing this submit",
 		        vk_result_string(ret));
 		return false;
 	}
-	vk->vkResetFences(vk->device, 1, &mc->weave.fence);
-	mc->weave.fence_pending = false;
+	vk->vkResetFences(vk->device, 1, &MW(mc)->fence);
+	MW(mc)->fence_pending = false;
 	// XR_DXR_lift §6: that weave's lifted rects are done -- snapshots go to
 	// their streams, profiles are read, pins drop (no-op without lifted rects).
 	if (!defer_lift || !weave_lift_defer(mc)) {
-		comp_multi_weave_lift_complete(&mc->weave.lift);
+		comp_multi_weave_lift_complete(&MW(mc)->lift);
 	}
 	weave_stage_mark(WST_LIFT);
 	return true;
@@ -1827,17 +1931,17 @@ weave_take_acquire_fence(struct vk_bundle *vk, struct multi_compositor *mc, int 
 	if (fd < 0) {
 		return true; // the caller had already finished (the v9 contract)
 	}
-	if (mc->weave.acquire_sem != VK_NULL_HANDLE) {
+	if (MW(mc)->acquire_sem != VK_NULL_HANDLE) {
 		// The helper always consumes what it is handed; keep the original for
 		// the poll fallback should the import fail.
 		int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-		if (dup_fd >= 0 && vk_semaphore_import_sync_fd(vk, mc->weave.acquire_sem, dup_fd) == VK_SUCCESS) {
+		if (dup_fd >= 0 && vk_semaphore_import_sync_fd(vk, MW(mc)->acquire_sem, dup_fd) == VK_SUCCESS) {
 			close(fd);
 			*out_wait = true;
 			return true;
 		}
-		if (!mc->weave.acquire_fallback_warned) {
-			mc->weave.acquire_fallback_warned = true;
+		if (!MW(mc)->acquire_fallback_warned) {
+			MW(mc)->acquire_fallback_warned = true;
 			U_LOG_W("weave(#1699): acquire sync_file import failed — CPU-polling it instead");
 		}
 	}
@@ -1893,9 +1997,9 @@ weave_panel_relative_origin_in(const struct multi_compositor *mc,
                                int32_t *out_x,
                                int32_t *out_y)
 {
-	const struct xrt_weave_logical_origin *lo = &mc->weave.win_logical;
-	return u_weave_panel_relative_origin(panel, mc->weave.win_x, mc->weave.win_y, lo->valid, lo->x, lo->y,
-	                                     lo->scale, out_x, out_y);
+	const struct xrt_weave_logical_origin *lo = &MW(mc)->win_logical;
+	return u_weave_panel_relative_origin(panel, MW(mc)->win_x, MW(mc)->win_y, lo->valid, lo->x, lo->y, lo->scale,
+	                                     out_x, out_y);
 }
 
 static enum u_weave_origin_source
@@ -1916,31 +2020,30 @@ weave_panel_relative_origin(struct multi_compositor *mc, int32_t *out_x, int32_t
 static void
 weave_feed_dp_geometry(struct multi_compositor *mc)
 {
-	if (!mc->weave.have_geometry || mc->weave.dp == NULL) {
+	if (!MW(mc)->have_geometry || MW(mc)->dp == NULL) {
 		return;
 	}
 	// One snapshot of the panel frame per submit: the value fed, the change
 	// test and the log line all describe the same frame.
 	const struct u_weave_panel_frame panel = weave_panel_frame(mc);
-	const bool panel_moved =
-	    mc->weave.have_panel_frame && !u_weave_panel_frame_equal(&mc->weave.panel_frame, &panel);
+	const bool panel_moved = MW(mc)->have_panel_frame && !u_weave_panel_frame_equal(&MW(mc)->panel_frame, &panel);
 	int32_t ox = 0, oy = 0;
 	const enum u_weave_origin_source src = weave_panel_relative_origin_in(mc, &panel, &ox, &oy);
 	const bool fed =
-	    xrt_display_processor_vk_set_present_origin((struct xrt_display_processor_vk *)mc->weave.dp, ox, oy);
-	if (mc->weave.geometry_dirty || panel_moved || !mc->weave.have_panel_frame) {
+	    xrt_display_processor_vk_set_present_origin((struct xrt_display_processor_vk *)MW(mc)->dp, ox, oy);
+	if (MW(mc)->geometry_dirty || panel_moved || !MW(mc)->have_panel_frame) {
 		// The first resolve and a panel change are lifecycle events (WARN);
 		// an origin-only change follows every step of a drag (INFO), as the
 		// macOS engine does.
-		const bool lifecycle = !mc->weave.have_panel_frame || panel_moved;
-		mc->weave.geometry_dirty = false;
-		mc->weave.panel_frame = panel;
-		mc->weave.have_panel_frame = true;
+		const bool lifecycle = !MW(mc)->have_panel_frame || panel_moved;
+		MW(mc)->geometry_dirty = false;
+		MW(mc)->panel_frame = panel;
+		MW(mc)->have_panel_frame = true;
 		U_LOG_IFL(
 		    (lifecycle ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
 		    "weave(#1699): present origin (%d,%d) panel-relative (from %s; window %d,%d, panel X11 origin "
 		    "(%d,%d) %ux%u, device %ux%u @ %.4f) %s the DP phase slot%s",
-		    ox, oy, u_weave_origin_source_str(src), mc->weave.win_x, mc->weave.win_y, panel.screen_left,
+		    ox, oy, u_weave_origin_source_str(src), MW(mc)->win_x, MW(mc)->win_y, panel.screen_left,
 		    panel.screen_top, panel.desktop_w, panel.desktop_h, panel.native_w, panel.native_h, panel.scale,
 		    fed ? "fed to" : "NOT accepted by (no set_present_origin slot — display-scoped weave)",
 		    panel_moved ? " — the panel's desktop geometry changed under the bound window (live display-scale "
@@ -1964,7 +2067,7 @@ weave_feed_dp_geometry(struct multi_compositor *mc)
  * screen's own registry claimant, so a per-screen preference (`dp use <id>
  * --screen <key>`) decides it — with that screen's present origin, scissored
  * into the one woven output; the default screen's part by this engine's own DP
- * (mc->weave.dp), phased exactly as before. A segment no DP can weave (no
+ * (MW(mc)->dp), phased exactly as before. A segment no DP can weave (no
  * claimant, no per-screen factory, or a DP needing 1:1 pixels on a screen that
  * resamples the window) and the part of the window on no screen are painted
  * flat — the #1654 off-panel rule, now per screen. The manager is the
@@ -1978,25 +2081,25 @@ weave_feed_dp_geometry(struct multi_compositor *mc)
 static void
 weave_segs_release(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.segs != NULL) {
+	if (MW(mc)->segs != NULL) {
 		weave_queue_wait_idle(vk);
-		comp_vk_native_segments_destroy(&mc->weave.segs);
+		comp_vk_native_segments_destroy(&MW(mc)->segs);
 	}
-	mc->weave.segs_split = false;
-	mc->weave.segs_logged_key = 0;
+	MW(mc)->segs_split = false;
+	MW(mc)->segs_logged_key = 0;
 }
 
 static void
 weave_segs_free(struct vk_bundle *vk, struct multi_compositor *mc)
 {
 	weave_segs_release(vk, mc);
-	free(mc->weave.segs_list);
-	free(mc->weave.segs_info);
-	free(mc->weave.segs_proj);
-	mc->weave.segs_list = NULL;
-	mc->weave.segs_info = NULL;
-	mc->weave.segs_proj = NULL;
-	mc->weave.segs_generation = 0;
+	free(MW(mc)->segs_list);
+	free(MW(mc)->segs_info);
+	free(MW(mc)->segs_proj);
+	MW(mc)->segs_list = NULL;
+	MW(mc)->segs_info = NULL;
+	MW(mc)->segs_proj = NULL;
+	MW(mc)->segs_generation = 0;
 }
 
 /*!
@@ -2010,40 +2113,40 @@ weave_segs_free(struct vk_bundle *vk, struct multi_compositor *mc)
 static bool
 weave_segs_sync(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (mc->weave.segs_list == NULL) {
-		mc->weave.segs_list = U_TYPED_CALLOC(struct xrt_screen_list);
-		mc->weave.segs_info = U_TYPED_CALLOC(struct xrt_system_compositor_info);
-		mc->weave.segs_proj = U_TYPED_CALLOC(struct xrt_screen_list);
-		mc->weave.segs_frame = -1;
-		if (mc->weave.segs_list == NULL || mc->weave.segs_info == NULL || mc->weave.segs_proj == NULL) {
+	if (MW(mc)->segs_list == NULL) {
+		MW(mc)->segs_list = U_TYPED_CALLOC(struct xrt_screen_list);
+		MW(mc)->segs_info = U_TYPED_CALLOC(struct xrt_system_compositor_info);
+		MW(mc)->segs_proj = U_TYPED_CALLOC(struct xrt_screen_list);
+		MW(mc)->segs_frame = -1;
+		if (MW(mc)->segs_list == NULL || MW(mc)->segs_info == NULL || MW(mc)->segs_proj == NULL) {
 			weave_segs_free(vk, mc);
 			return false;
 		}
 	}
-	const uint64_t gen = multi_system_weave_screens_snapshot(mc->msc, mc->weave.segs_generation,
-	                                                         mc->weave.segs_list, mc->weave.segs_info);
+	const uint64_t gen =
+	    multi_system_weave_screens_snapshot(mc->msc, MW(mc)->segs_generation, MW(mc)->segs_list, MW(mc)->segs_info);
 	if (gen == 0) {
 		return false; // never handed a screen table: the single-DP weave
 	}
-	if (gen != mc->weave.segs_generation) {
+	if (gen != MW(mc)->segs_generation) {
 		weave_segs_release(vk, mc);
-		mc->weave.segs_generation = gen;
-		memset(mc->weave.segs_proj, 0, sizeof(*mc->weave.segs_proj));
+		MW(mc)->segs_generation = gen;
+		memset(MW(mc)->segs_proj, 0, sizeof(*MW(mc)->segs_proj));
 		struct comp_vk_native_segments *segs =
-		    comp_vk_native_segments_create(vk, mc->weave.cmd_pool, VK_NULL_HANDLE /* the DPs see main_queue */);
+		    comp_vk_native_segments_create(vk, MW(mc)->cmd_pool, VK_NULL_HANDLE /* the DPs see main_queue */);
 		if (segs != NULL) {
-			comp_vk_native_segments_set_screens(segs, mc->weave.segs_list, mc->weave.segs_info, 0);
+			comp_vk_native_segments_set_screens(segs, MW(mc)->segs_list, MW(mc)->segs_info, 0);
 		}
-		mc->weave.segs = segs;
+		MW(mc)->segs = segs;
 		const bool on = segs != NULL && comp_vk_native_segments_enabled(segs);
 		// Lifecycle: once per screen-table generation, per present-owner.
 		U_LOG_W("weave(#2218): present-owner screen table generation %llu (%u screen(s)) — %s",
-		        (unsigned long long)gen, mc->weave.segs_list->count,
+		        (unsigned long long)gen, MW(mc)->segs_list->count,
 		        on ? "a window not wholly on the default screen is woven by each screen's own DP"
 		           : "per-screen weaving off (fewer than two placed screens, no registry entry for the "
 		             "default screen, or DXR_SEGMENTS=0): single-DP weave");
 	}
-	return mc->weave.segs != NULL && comp_vk_native_segments_enabled(mc->weave.segs);
+	return MW(mc)->segs != NULL && comp_vk_native_segments_enabled(MW(mc)->segs);
 }
 
 /*!
@@ -2054,7 +2157,7 @@ weave_segs_sync(struct vk_bundle *vk, struct multi_compositor *mc)
 static void
 weave_segs_log(struct multi_compositor *mc, bool split)
 {
-	const struct comp_segment_table *t = comp_vk_native_segments_get_table(mc->weave.segs);
+	const struct comp_segment_table *t = comp_vk_native_segments_get_table(MW(mc)->segs);
 	uint64_t key = split ? 1u : 0u;
 	if (split && t != NULL) {
 		key ^= (uint64_t)t->count << 1;
@@ -2063,21 +2166,21 @@ weave_segs_log(struct multi_compositor *mc, bool split)
 		}
 		key |= 1u;
 	}
-	if (key == mc->weave.segs_logged_key) {
+	if (key == MW(mc)->segs_logged_key) {
 		return;
 	}
-	const bool was_split = (mc->weave.segs_logged_key & 1u) != 0;
-	mc->weave.segs_logged_key = key;
+	const bool was_split = (MW(mc)->segs_logged_key & 1u) != 0;
+	MW(mc)->segs_logged_key = key;
 	if (!split) {
 		if (was_split) {
 			U_LOG_W(
 			    "weave(#2218): window %d,%d %ux%u is wholly on the default screen again — single-DP weave",
-			    mc->weave.win_x, mc->weave.win_y, mc->weave.win_w, mc->weave.win_h);
+			    MW(mc)->win_x, MW(mc)->win_y, MW(mc)->win_w, MW(mc)->win_h);
 		}
 		return;
 	}
 	struct comp_weave_segment_owner own[COMP_SEGMENTS_MAX];
-	const uint32_t n = comp_weave_screens_owners(t, mc->weave.segs_list, own, COMP_SEGMENTS_MAX);
+	const uint32_t n = comp_weave_screens_owners(t, MW(mc)->segs_list, own, COMP_SEGMENTS_MAX);
 	char buf[768];
 	size_t used = 0;
 	buf[0] = '\0';
@@ -2095,9 +2198,8 @@ weave_segs_log(struct multi_compositor *mc, bool split)
 		}
 		used += (size_t)w < sizeof(buf) - used ? (size_t)w : sizeof(buf) - used - 1;
 	}
-	U_LOG_W("weave(#2218): window %d,%d %ux%u woven per screen (%s frame) — %s", mc->weave.win_x, mc->weave.win_y,
-	        mc->weave.win_w, mc->weave.win_h, comp_weave_frame_str((enum comp_weave_frame)mc->weave.segs_frame),
-	        buf);
+	U_LOG_W("weave(#2218): window %d,%d %ux%u woven per screen (%s frame) — %s", MW(mc)->win_x, MW(mc)->win_y,
+	        MW(mc)->win_w, MW(mc)->win_h, comp_weave_frame_str((enum comp_weave_frame)MW(mc)->segs_frame), buf);
 }
 
 /*!
@@ -2112,23 +2214,23 @@ weave_publish(struct multi_compositor *mc,
               const struct xrt_effective_mode_table *eff,
               const struct xrt_segment_metrics *segs)
 {
-	if (!mc->weave.pub_mutex_initialized) {
+	if (!MW(mc)->pub_mutex_initialized) {
 		return;
 	}
-	os_mutex_lock(&mc->weave.pub_mutex);
-	mc->weave.pub_weaves = weaves;
-	mc->weave.pub_window_id = mc->weave.window_id;
+	os_mutex_lock(&MW(mc)->pub_mutex);
+	MW(mc)->pub_weaves = weaves;
+	MW(mc)->pub_window_id = MW(mc)->window_id;
 	if (eff != NULL) {
-		mc->weave.pub_eff = *eff;
+		MW(mc)->pub_eff = *eff;
 	} else {
-		U_ZERO(&mc->weave.pub_eff);
+		U_ZERO(&MW(mc)->pub_eff);
 	}
 	if (segs != NULL) {
-		mc->weave.pub_segs = *segs;
+		MW(mc)->pub_segs = *segs;
 	} else {
-		U_ZERO(&mc->weave.pub_segs);
+		U_ZERO(&MW(mc)->pub_segs);
 	}
-	os_mutex_unlock(&mc->weave.pub_mutex);
+	os_mutex_unlock(&MW(mc)->pub_mutex);
 }
 
 /*!
@@ -2148,24 +2250,24 @@ static bool
 weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_split)
 {
 	if (!weave_segs_sync(vk, mc)) {
-		weave_publish(mc, mc->weave.have_geometry, NULL, NULL);
+		weave_publish(mc, MW(mc)->have_geometry, NULL, NULL);
 		return false;
 	}
 	const struct comp_weave_window win = {
-	    .x = mc->weave.win_x,
-	    .y = mc->weave.win_y,
-	    .w = mc->weave.win_w,
-	    .h = mc->weave.win_h,
-	    .logical_valid = mc->weave.win_logical.valid,
-	    .logical_x = mc->weave.win_logical.x,
-	    .logical_y = mc->weave.win_logical.y,
-	    .logical_scale = mc->weave.win_logical.scale,
+	    .x = MW(mc)->win_x,
+	    .y = MW(mc)->win_y,
+	    .w = MW(mc)->win_w,
+	    .h = MW(mc)->win_h,
+	    .logical_valid = MW(mc)->win_logical.valid,
+	    .logical_x = MW(mc)->win_logical.x,
+	    .logical_y = MW(mc)->win_logical.y,
+	    .logical_scale = MW(mc)->win_logical.scale,
 	};
 	struct xrt_screen_list proj;
 	struct comp_seg_rect wr;
-	const enum comp_weave_frame frame = comp_weave_screens_project(mc->weave.segs_list, &win, &proj, &wr);
-	if ((int)frame != mc->weave.segs_frame) {
-		mc->weave.segs_frame = (int)frame;
+	const enum comp_weave_frame frame = comp_weave_screens_project(MW(mc)->segs_list, &win, &proj, &wr);
+	if ((int)frame != MW(mc)->segs_frame) {
+		MW(mc)->segs_frame = (int)frame;
 		// Human-rate: changes with the bind's shape (v12 logical origin or not).
 		U_LOG_W("weave(#2218): window placed against the screens in the %s frame%s",
 		        comp_weave_frame_str(frame),
@@ -2178,12 +2280,12 @@ weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_sp
 		weave_publish(mc, true, NULL, NULL);
 		return false;
 	}
-	if (comp_weave_screens_compare(mc->weave.segs_proj, &proj) != COMP_WEAVE_SCREENS_SAME) {
-		if (!comp_vk_native_segments_set_screen_geometry(mc->weave.segs, &proj)) {
+	if (comp_weave_screens_compare(MW(mc)->segs_proj, &proj) != COMP_WEAVE_SCREENS_SAME) {
+		if (!comp_vk_native_segments_set_screen_geometry(MW(mc)->segs, &proj)) {
 			weave_publish(mc, true, NULL, NULL);
 			return false; // cannot happen (same list, same filter): stay single-DP
 		}
-		*mc->weave.segs_proj = proj;
+		*MW(mc)->segs_proj = proj;
 	}
 	const struct comp_seg_rect canvas = {0, 0, wr.w, wr.h};
 
@@ -2191,19 +2293,19 @@ weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_sp
 	// present-owner is never a legacy app; it lays its views out from what it
 	// enumerates, so no view cap here (0) and the instance's worst case clamps.
 	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
-	(void)comp_vk_native_segments_update_view_size(mc->weave.segs, &wr, &canvas, mc->weave.head_modes,
-	                                               mc->weave.head_mode_count, 0, info->atlas_width_pixels,
+	(void)comp_vk_native_segments_update_view_size(MW(mc)->segs, &wr, &canvas, MW(mc)->head_modes,
+	                                               MW(mc)->head_mode_count, 0, info->atlas_width_pixels,
 	                                               info->atlas_height_pixels);
 	struct xrt_effective_mode_table eff;
-	(void)comp_vk_native_segments_get_effective_table(mc->weave.segs, &eff);
+	(void)comp_vk_native_segments_get_effective_table(MW(mc)->segs, &eff);
 
 	bool split = false;
 	if (may_split) {
-		split = comp_vk_native_segments_update(mc->weave.segs, &wr, &canvas, (int32_t)WEAVE_VK_FORMAT,
-		                                       !mc->weave.fence_pending, 0);
+		split = comp_vk_native_segments_update(MW(mc)->segs, &wr, &canvas, (int32_t)WEAVE_VK_FORMAT,
+		                                       !MW(mc)->fence_pending, 0);
 		// Every per-screen DP follows this session's confirmed 2D/3D state, like
 		// the engine's own DP (a DP the update just created gets it here).
-		comp_vk_native_segments_set_display_mode(mc->weave.segs, !mc->weave.hw_2d_confirmed);
+		comp_vk_native_segments_set_display_mode(MW(mc)->segs, !MW(mc)->hw_2d_confirmed);
 		weave_segs_log(mc, split);
 	}
 
@@ -2213,15 +2315,15 @@ weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_sp
 	// does not track), never this engine's DP's (the session screen's camera).
 	struct xrt_segment_metrics *segs = NULL;
 	struct xrt_segment_metrics m;
-	if (split && comp_vk_native_segments_get_metrics(mc->weave.segs, &wr, &canvas, true, &m)) {
+	if (split && comp_vk_native_segments_get_metrics(MW(mc)->segs, &wr, &canvas, true, &m)) {
 		for (uint32_t k = 0; k < m.count && k < XRT_MAX_SEGMENTS; k++) {
 			struct xrt_segment_metric *g = &m.seg[k];
 			if (g->is_primary) {
 				g->have_eyes =
-				    xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, &g->eyes) &&
+				    xrt_display_processor_get_predicted_eye_positions(MW(mc)->dp, &g->eyes) &&
 				    g->eyes.valid;
 			} else {
-				g->have_eyes = comp_vk_native_segments_get_eyes(mc->weave.segs, g->screen_id, &g->eyes);
+				g->have_eyes = comp_vk_native_segments_get_eyes(MW(mc)->segs, g->screen_id, &g->eyes);
 			}
 			if (!g->have_eyes) {
 				U_ZERO(&g->eyes);
@@ -2243,10 +2345,10 @@ weave_segs_update(struct vk_bundle *vk, struct multi_compositor *mc, bool may_sp
 static bool
 weave_want_dmabuf_output(struct vk_bundle *vk, struct multi_compositor *mc, bool dmabuf_submit)
 {
-	if (mc->weave.out_kind_req == 0) {
-		mc->weave.out_kind_req = dmabuf_submit ? 2 : 1;
+	if (MW(mc)->out_kind_req == 0) {
+		MW(mc)->out_kind_req = dmabuf_submit ? 2 : 1;
 	}
-	return mc->weave.out_kind_req == 2 && vk_dmabuf_supported(vk);
+	return MW(mc)->out_kind_req == 2 && vk_dmabuf_supported(vk);
 }
 
 /*
@@ -2303,8 +2405,8 @@ static uint32_t
 weave_offpanel_bands(struct multi_compositor *mc, bool nview, struct u_wl_rect_px out[4], bool *out_whole)
 {
 	*out_whole = false;
-	if (!weave_span_2d_enabled() || !mc->weave.have_geometry || mc->weave.win_w == 0 || mc->weave.win_h == 0 ||
-	    mc->weave.out_w == 0 || mc->weave.out_h == 0) {
+	if (!weave_span_2d_enabled() || !MW(mc)->have_geometry || MW(mc)->win_w == 0 || MW(mc)->win_h == 0 ||
+	    MW(mc)->out_w == 0 || MW(mc)->out_h == 0) {
 		return 0;
 	}
 	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
@@ -2314,8 +2416,8 @@ weave_offpanel_bands(struct multi_compositor *mc, bool nview, struct u_wl_rect_p
 	uint32_t panel_w = 0, panel_h = 0;
 	{
 		int32_t ignored_left = 0, ignored_top = 0;
-		if (mc->weave.dp == NULL ||
-		    !xrt_display_processor_get_display_pixel_info(mc->weave.dp, &panel_w, &panel_h, &ignored_left,
+		if (MW(mc)->dp == NULL ||
+		    !xrt_display_processor_get_display_pixel_info(MW(mc)->dp, &panel_w, &panel_h, &ignored_left,
 		                                                  &ignored_top) ||
 		    panel_w == 0 || panel_h == 0) {
 			panel_w = info->display_pixel_width;
@@ -2344,22 +2446,22 @@ weave_offpanel_bands(struct multi_compositor *mc, bool nview, struct u_wl_rect_p
 	(void)weave_panel_relative_origin(mc, &ox, &oy);
 	struct u_wl_rect_px win_bands[4];
 	const uint32_t win_count =
-	    u_wl_offpanel_bands(ox, oy, panel_w, panel_h, mc->weave.win_w, mc->weave.win_h, win_bands);
+	    u_wl_offpanel_bands(ox, oy, panel_w, panel_h, MW(mc)->win_w, MW(mc)->win_h, win_bands);
 
 	// Window px -> output px (pure arithmetic, pinned by tests_aux_weave_span2d).
 	bool whole = false;
-	const uint32_t n = u_wl_offpanel_bands_to_output(win_bands, win_count, mc->weave.win_w, mc->weave.win_h,
-	                                                 mc->weave.out_w, mc->weave.out_h, nview, out, &whole);
+	const uint32_t n = u_wl_offpanel_bands_to_output(win_bands, win_count, MW(mc)->win_w, MW(mc)->win_h,
+	                                                 MW(mc)->out_w, MW(mc)->out_h, nview, out, &whole);
 
 	// Log on a change of state only (band count, or "entirely off"), never per
 	// frame and not per drag step.
 	const uint32_t state = n | (whole ? 0x100u : 0u);
-	if (state != mc->weave.last_offpanel_band_count) {
-		mc->weave.last_offpanel_band_count = state;
+	if (state != MW(mc)->last_offpanel_band_count) {
+		MW(mc)->last_offpanel_band_count = state;
 		U_LOG_W(
 		    "weave(#1699) SPAN_2D: window at (%d, %d) %ux%u panel-relative on a %ux%u panel — %u off-panel "
 		    "band(s) painted flat 2D%s",
-		    ox, oy, mc->weave.win_w, mc->weave.win_h, panel_w, panel_h, n,
+		    ox, oy, MW(mc)->win_w, MW(mc)->win_h, panel_w, panel_h, n,
 		    whole ? " (entirely off the panel: weave skipped)" : "");
 	}
 	*out_whole = whole;
@@ -2423,7 +2525,7 @@ weave_flat_rects(struct multi_compositor *mc,
                  struct u_wl_rect_px out[WEAVE_FLAT_MAX_RECTS])
 {
 	uint32_t n = 0;
-	if (weave_flat_2d_enabled() && mc->weave.out_w != 0 && mc->weave.out_h != 0) {
+	if (weave_flat_2d_enabled() && MW(mc)->out_w != 0 && MW(mc)->out_h != 0) {
 		struct u_wl_rect_px win_rects[WEAVE_SUBMIT_FLAT_MAX];
 		struct u_wl_rect_px scr_rects[WEAVE_SCREEN_FLAT_MAX];
 		uint32_t win_count = 0, scr_count = 0;
@@ -2432,24 +2534,24 @@ weave_flat_rects(struct multi_compositor *mc,
 			win_rects[win_count++] = (struct u_wl_rect_px){flat_rects[i].offset.w, flat_rects[i].offset.h,
 			                                               flat_rects[i].extent.w, flat_rects[i].extent.h};
 		}
-		const bool geo = mc->weave.have_geometry && mc->weave.win_w != 0 && mc->weave.win_h != 0;
-		for (uint32_t i = 0; geo && i < mc->weave.screen_flat_rect_count && i < ARRAY_SIZE(scr_rects); i++) {
-			const struct xrt_rect *r = &mc->weave.screen_flat_rects[i];
+		const bool geo = MW(mc)->have_geometry && MW(mc)->win_w != 0 && MW(mc)->win_h != 0;
+		for (uint32_t i = 0; geo && i < MW(mc)->screen_flat_rect_count && i < ARRAY_SIZE(scr_rects); i++) {
+			const struct xrt_rect *r = &MW(mc)->screen_flat_rects[i];
 			scr_rects[scr_count++] =
 			    (struct u_wl_rect_px){r->offset.w, r->offset.h, r->extent.w, r->extent.h};
 		}
-		const uint32_t win_w = geo ? mc->weave.win_w : mc->weave.out_w;
-		const uint32_t win_h = geo ? mc->weave.win_h : mc->weave.out_h;
-		n = u_wl_flat_rects_to_output(win_rects, win_count, scr_rects, scr_count, mc->weave.win_x,
-		                              mc->weave.win_y, win_w, win_h, mc->weave.out_w, mc->weave.out_h,
-		                              nview && geo, out, WEAVE_FLAT_MAX_RECTS);
+		const uint32_t win_w = geo ? MW(mc)->win_w : MW(mc)->out_w;
+		const uint32_t win_h = geo ? MW(mc)->win_h : MW(mc)->out_h;
+		n = u_wl_flat_rects_to_output(win_rects, win_count, scr_rects, scr_count, MW(mc)->win_x, MW(mc)->win_y,
+		                              win_w, win_h, MW(mc)->out_w, MW(mc)->out_h, nview && geo, out,
+		                              WEAVE_FLAT_MAX_RECTS);
 	}
 
 	// Log on a change of the painted count only, never per frame.
-	if (n != mc->weave.last_flat_count) {
-		mc->weave.last_flat_count = n;
+	if (n != MW(mc)->last_flat_count) {
+		MW(mc)->last_flat_count = n;
 		U_LOG_W("weave(#1699) FLAT_2D: %u flat region(s) painted flat in the %ux%u output (%u sticky latched)",
-		        n, mc->weave.out_w, mc->weave.out_h, mc->weave.screen_flat_rect_count);
+		        n, MW(mc)->out_w, MW(mc)->out_h, MW(mc)->screen_flat_rect_count);
 	}
 	return n;
 }
@@ -2460,10 +2562,10 @@ weave_flat_rects(struct multi_compositor *mc,
 static bool
 weave_blend_begin(struct vk_bundle *vk, struct multi_compositor *mc, bool *begun)
 {
-	if (!mc->weave.overlay_blend_initialized) {
-		mc->weave.overlay_blend_initialized =
-		    vk_local2d_composite_init(&mc->weave.overlay_blend, vk, WEAVE_VK_FORMAT, WEAVE_VK_FORMAT);
-		if (mc->weave.overlay_blend_initialized) {
+	if (!MW(mc)->overlay_blend_initialized) {
+		MW(mc)->overlay_blend_initialized =
+		    vk_local2d_composite_init(&MW(mc)->overlay_blend, vk, WEAVE_VK_FORMAT, WEAVE_VK_FORMAT);
+		if (MW(mc)->overlay_blend_initialized) {
 			U_LOG_W("weave(#1699): premul-over blend pipeline ready");
 		} else {
 			U_LOG_E("weave(#1699): premul-over blend init failed");
@@ -2471,7 +2573,7 @@ weave_blend_begin(struct vk_bundle *vk, struct multi_compositor *mc, bool *begun
 		}
 	}
 	if (!*begun) {
-		vk_local2d_composite_begin_frame(&mc->weave.overlay_blend, vk);
+		vk_local2d_composite_begin_frame(&MW(mc)->overlay_blend, vk);
 		*begun = true;
 	}
 	return true;
@@ -2513,7 +2615,7 @@ weave_paint_offpanel(struct vk_bundle *vk,
 
 	// Order after the weave's writes (or the UNDEFINED transition when the
 	// weave was skipped).
-	weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2523,9 +2625,9 @@ weave_paint_offpanel(struct vk_bundle *vk,
 	// transfer usage or format feature on the (possibly DRM-modifier) output.
 	VkRenderPassBeginInfo rp_bi = {
 	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-	    .renderPass = mc->weave.render_pass,
-	    .framebuffer = mc->weave.out_fb,
-	    .renderArea = {{0, 0}, {mc->weave.out_w, mc->weave.out_h}},
+	    .renderPass = MW(mc)->render_pass,
+	    .framebuffer = MW(mc)->out_fb,
+	    .renderArea = {{0, 0}, {MW(mc)->out_w, MW(mc)->out_h}},
 	};
 	vk->vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
 	VkClearAttachment clear = {
@@ -2547,7 +2649,7 @@ weave_paint_offpanel(struct vk_bundle *vk,
 	vk->vkCmdClearAttachments(cmd, 1, &clear, band_count, clear_rects);
 	vk->vkCmdEndRenderPass(cmd);
 
-	weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2555,8 +2657,8 @@ weave_paint_offpanel(struct vk_bundle *vk,
 
 	for (uint32_t i = 0; i < band_count; i++) {
 		const struct u_wl_rect_px r = bands[i];
-		vk_local2d_composite_flatten_draw(&mc->weave.overlay_blend, vk, cmd, mc->weave.out_fb, mc->weave.out_w,
-		                                  mc->weave.out_h, src_view, r.x, r.y, (uint32_t)r.w, (uint32_t)r.h,
+		vk_local2d_composite_flatten_draw(&MW(mc)->overlay_blend, vk, cmd, MW(mc)->out_fb, MW(mc)->out_w,
+		                                  MW(mc)->out_h, src_view, r.x, r.y, (uint32_t)r.w, (uint32_t)r.h,
 		                                  (float)(tile_x + (uint32_t)r.x) / (float)src_w,
 		                                  (float)(tile_y + (uint32_t)r.y) / (float)src_h,
 		                                  (float)r.w / (float)src_w, (float)r.h / (float)src_h,
@@ -2694,9 +2796,9 @@ weave_lift_binding(const struct weave_lift_set *lift, uint32_t rect_index)
 static void
 weave_lift_window(struct multi_compositor *mc, uint32_t fb_w, uint32_t fb_h, uint32_t *out_w, uint32_t *out_h)
 {
-	const bool geo = mc->weave.have_geometry && mc->weave.win_w != 0 && mc->weave.win_h != 0;
-	*out_w = geo ? mc->weave.win_w : fb_w;
-	*out_h = geo ? mc->weave.win_h : fb_h;
+	const bool geo = MW(mc)->have_geometry && MW(mc)->win_w != 0 && MW(mc)->win_h != 0;
+	*out_w = geo ? MW(mc)->win_w : fb_w;
+	*out_h = geo ? MW(mc)->win_h : fb_h;
 }
 
 /*!
@@ -2714,7 +2816,7 @@ weave_lift_record_batch(struct multi_compositor *mc,
                         const struct weave_lift_set *lift)
 {
 	uint32_t win_w = 0, win_h = 0;
-	weave_lift_window(mc, mc->weave.out_w, mc->weave.out_h, &win_w, &win_h);
+	weave_lift_window(mc, MW(mc)->out_w, MW(mc)->out_h, &win_w, &win_h);
 	for (uint32_t k = 0; k < lift->count; k++) {
 		const struct xrt_lift_weave_rect *b = &lift->rects[k];
 		if (b->rect_index >= rect_count) {
@@ -2733,15 +2835,15 @@ weave_lift_record_batch(struct multi_compositor *mc,
 		r.y = rr->offset.h;
 		r.w = (uint32_t)rr->extent.w;
 		r.h = (uint32_t)rr->extent.h;
-		r.dst = (struct vk_conv_weave_image){mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		                                     WEAVE_VK_FORMAT, mc->weave.sbs_w, mc->weave.sbs_h};
+		r.dst = (struct vk_conv_weave_image){MW(mc)->sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                                     WEAVE_VK_FORMAT, MW(mc)->sbs_w, MW(mc)->sbs_h};
 		r.views = 2;
 		r.tile_columns = 2;
-		r.tile_w = mc->weave.out_w;
-		r.tile_h = mc->weave.out_h;
+		r.tile_w = MW(mc)->out_w;
+		r.tile_h = MW(mc)->out_h;
 		r.batch = true;
-		comp_multi_weave_lift_rect_frame(mc, rr, win_w, win_h, (uint64_t)(uintptr_t)mc->weave.dp, &r.frame);
-		(void)comp_multi_weave_lift_record(&mc->weave.lift, cmd, &r);
+		comp_multi_weave_lift_rect_frame(mc, rr, win_w, win_h, (uint64_t)(uintptr_t)MW(mc)->dp, &r.frame);
+		(void)comp_multi_weave_lift_record(&MW(mc)->lift, cmd, &r);
 	}
 }
 
@@ -2782,8 +2884,8 @@ weave_lift_record_nview(struct multi_compositor *mc,
 		memset(&r, 0, sizeof(r));
 		r.binding = b;
 		r.owner = lift->owner;
-		r.src = (struct vk_conv_weave_image){mc->weave.crop_image, VK_IMAGE_LAYOUT_GENERAL, WEAVE_VK_FORMAT,
-		                                     mc->weave.crop_w, mc->weave.crop_h};
+		r.src = (struct vk_conv_weave_image){MW(mc)->crop_image, VK_IMAGE_LAYOUT_GENERAL, WEAVE_VK_FORMAT,
+		                                     MW(mc)->crop_w, MW(mc)->crop_h};
 		r.x = (int32_t)fx0;
 		r.y = (int32_t)fy0;
 		r.w = (uint32_t)(fx1 - fx0);
@@ -2794,8 +2896,8 @@ weave_lift_record_nview(struct multi_compositor *mc,
 		r.tile_w = cvw;
 		r.tile_h = cvh;
 		r.batch = false;
-		comp_multi_weave_lift_rect_frame(mc, rr, win_w, win_h, (uint64_t)(uintptr_t)mc->weave.dp, &r.frame);
-		(void)comp_multi_weave_lift_record(&mc->weave.lift, cmd, &r);
+		comp_multi_weave_lift_rect_frame(mc, rr, win_w, win_h, (uint64_t)(uintptr_t)MW(mc)->dp, &r.frame);
+		(void)comp_multi_weave_lift_record(&MW(mc)->lift, cmd, &r);
 	}
 }
 
@@ -2921,9 +3023,9 @@ weave_cursor_x11_pointer(int *out_x, int *out_y)
 static void
 weave_cursor_drop_parked(struct multi_compositor *mc)
 {
-	if (mc->weave.cursor_tex_pending) {
-		weave_close_fd(&mc->weave.cursor_tex_fd);
-		mc->weave.cursor_tex_pending = false;
+	if (MW(mc)->cursor_tex_pending) {
+		weave_close_fd(&MW(mc)->cursor_tex_fd);
+		MW(mc)->cursor_tex_pending = false;
 	}
 }
 
@@ -2935,15 +3037,15 @@ weave_cursor_drop_parked(struct multi_compositor *mc)
 static void
 weave_cursor_import_parked(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (!mc->weave.cursor_tex_pending) {
+	if (!MW(mc)->cursor_tex_pending) {
 		return;
 	}
-	weave_slot_release(vk, &mc->weave.cursor_slot);
-	struct comp_multi_weave_linux_slot *slot = &mc->weave.cursor_slot;
-	const int fd = mc->weave.cursor_tex_fd;
+	weave_slot_release(vk, &MW(mc)->cursor_slot);
+	struct comp_multi_weave_linux_slot *slot = &MW(mc)->cursor_slot;
+	const int fd = MW(mc)->cursor_tex_fd;
 	bool ok = false;
-	if (mc->weave.cursor_tex_is_dmabuf) {
-		struct xrt_weave_dmabuf_desc desc = mc->weave.cursor_tex_desc;
+	if (MW(mc)->cursor_tex_is_dmabuf) {
+		struct xrt_weave_dmabuf_desc desc = MW(mc)->cursor_tex_desc;
 		desc.fd = fd;
 		ok = vk_dmabuf_supported(vk) && weave_import_dmabuf(vk, mc, &desc, &slot->image, &slot->memory,
 		                                                    &slot->view, &slot->format, "cursor sprite");
@@ -2953,18 +3055,18 @@ weave_cursor_import_parked(struct vk_bundle *vk, struct multi_compositor *mc)
 	} else {
 		struct stat st;
 		ok = fstat(fd, &st) == 0 &&
-		     weave_import_opaque_fd(vk, mc, fd, (uint64_t)st.st_dev, (uint64_t)st.st_ino,
-		                            mc->weave.cursor_tex_w, mc->weave.cursor_tex_h, &slot->image, &slot->memory,
-		                            &slot->view, "cursor sprite");
+		     weave_import_opaque_fd(vk, mc, fd, (uint64_t)st.st_dev, (uint64_t)st.st_ino, MW(mc)->cursor_tex_w,
+		                            MW(mc)->cursor_tex_h, &slot->image, &slot->memory, &slot->view,
+		                            "cursor sprite");
 		slot->format = WEAVE_VK_FORMAT;
 		slot->ext_queue_family = VK_QUEUE_FAMILY_EXTERNAL;
-		slot->w = mc->weave.cursor_tex_w;
-		slot->h = mc->weave.cursor_tex_h;
+		slot->w = MW(mc)->cursor_tex_w;
+		slot->h = MW(mc)->cursor_tex_h;
 	}
 	weave_cursor_drop_parked(mc); // the import took its own dup()
 	if (!ok) {
 		U_ZERO(slot);
-		comp_multi_weave_cursor_drop_staged(&mc->weave.cursor);
+		comp_multi_weave_cursor_drop_staged(&MW(mc)->cursor);
 		U_LOG_W("[weave cursor] the caller's sprite texture could not be imported - keeping the last look");
 		return;
 	}
@@ -2993,12 +3095,12 @@ weave_cursor_begin(struct vk_bundle *vk,
 	const uint64_t now_ns = os_monotonic_get_ns();
 	struct xrt_weave_cursor_request req;
 	bool released = false;
-	if (!comp_multi_weave_cursor_begin(&mc->weave.cursor, now_ns, &req, &released)) {
+	if (!comp_multi_weave_cursor_begin(&MW(mc)->cursor, now_ns, &req, &released)) {
 		if (released) {
 			// No request for 1 s: the GPU copies go too (the previous frame was waited).
 			weave_cursor_drop_parked(mc);
-			weave_slot_release(vk, &mc->weave.cursor_slot);
-			comp_multi_weave_cursor_vk_release_sprite(&mc->weave.cursor_vk, vk);
+			weave_slot_release(vk, &MW(mc)->cursor_slot);
+			comp_multi_weave_cursor_vk_release_sprite(&MW(mc)->cursor_vk, vk);
 		}
 		return false;
 	}
@@ -3007,11 +3109,11 @@ weave_cursor_begin(struct vk_bundle *vk,
 	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
 	struct comp_multi_weave_cursor_frame f;
 	U_ZERO(&f);
-	f.client = mc->weave.capture.tag;
+	f.client = MW(mc)->capture.tag;
 	f.rects = rect_count > 0 ? rects : NULL;
 	f.rect_count = rect_count;
 	f.now_ns = now_ns;
-	f.flat_2d = mc->weave.hw_2d_confirmed;
+	f.flat_2d = MW(mc)->hw_2d_confirmed;
 	weave_lift_window(mc, fb_w, fb_h, &f.win_w, &f.win_h);
 	const bool nview = layout != NULL && layout->view_count > 0;
 	if (nview) {
@@ -3038,7 +3140,7 @@ weave_cursor_begin(struct vk_bundle *vk,
 		f.height_m = (float)f.win_h * f.m_per_px;
 		f.frame_valid = true;
 		int32_t ox = 0, oy = 0;
-		if (mc->weave.have_geometry && info->display_pixel_height > 0) {
+		if (MW(mc)->have_geometry && info->display_pixel_height > 0) {
 			(void)weave_panel_relative_origin(mc, &ox, &oy);
 			// +x right in both frames; y negated: screen pixels run down.
 			f.center[0] =
@@ -3049,30 +3151,30 @@ weave_cursor_begin(struct vk_bundle *vk,
 	}
 	// The default look's raster scale: the window's own scale when the caller
 	// reported one, else the desktop's.
-	f.backing_scale = mc->weave.win_logical.valid && mc->weave.win_logical.scale > 0.0f
-	                      ? mc->weave.win_logical.scale
+	f.backing_scale = MW(mc)->win_logical.valid && MW(mc)->win_logical.scale > 0.0f
+	                      ? MW(mc)->win_logical.scale
 	                      : (float)info->display_desktop_scale;
 
 	// The pointer (see the block comment above).
 	int rx = 0, ry = 0;
-	const bool x11 = mc->weave.have_geometry && weave_cursor_x11_pointer(&rx, &ry);
+	const bool x11 = MW(mc)->have_geometry && weave_cursor_x11_pointer(&rx, &ry);
 	if (comp_multi_weave_cursor_pointer_is_caller(x11)) {
 		f.pointer = COMP_MULTI_WEAVE_CURSOR_POINTER_CALLER;
 	} else {
 		f.pointer = COMP_MULTI_WEAVE_CURSOR_POINTER_OS;
 		f.os_pointer_read = x11;
-		f.os_x = (float)(rx - mc->weave.win_x) + 0.5f;
-		f.os_y = (float)(ry - mc->weave.win_y) + 0.5f;
+		f.os_x = (float)(rx - MW(mc)->win_x) + 0.5f;
+		f.os_y = (float)(ry - MW(mc)->win_y) + 0.5f;
 		f.os_pointer_over_window =
 		    x11 && f.os_x >= 0.0f && f.os_y >= 0.0f && f.os_x < (float)f.win_w && f.os_y < (float)f.win_h;
 	}
 
 	struct xrt_eye_positions eyes;
 	U_ZERO(&eyes);
-	if (xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, &eyes)) {
+	if (xrt_display_processor_get_predicted_eye_positions(MW(mc)->dp, &eyes)) {
 		f.eyes = &eyes;
 	}
-	(void)comp_multi_weave_cursor_plan(&mc->weave.cursor, &req, &f, out_draw);
+	(void)comp_multi_weave_cursor_plan(&MW(mc)->cursor, &req, &f, out_draw);
 	return true;
 }
 
@@ -3090,24 +3192,24 @@ weave_cursor_record(struct vk_bundle *vk,
                     uint32_t w,
                     uint32_t h)
 {
-	struct comp_multi_weave_linux_slot *slot = &mc->weave.cursor_slot;
+	struct comp_multi_weave_linux_slot *slot = &MW(mc)->cursor_slot;
 	// The caller's carrier is taken from its producer only for the frame that
 	// copies it into the sprite image.
 	const bool copy = draw->rgba == NULL && slot->used && slot->image != VK_NULL_HANDLE &&
-	                  comp_multi_weave_cursor_vk_needs_pixels(&mc->weave.cursor_vk, draw);
+	                  comp_multi_weave_cursor_vk_needs_pixels(&MW(mc)->cursor_vk, draw);
 	struct comp_multi_weave_cursor_vk_source src = {.image = slot->image, .w = slot->w, .h = slot->h};
 	if (copy) {
 		weave_acquire_slot(vk, cmd, slot, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 		slot->first_use = false;
 	}
 	const bool drawn = comp_multi_weave_cursor_vk_draw(
-	    &mc->weave.cursor_vk, vk, cmd, draw, copy ? &src : NULL, image, view, WEAVE_VK_FORMAT, w, h,
+	    &MW(mc)->cursor_vk, vk, cmd, draw, copy ? &src : NULL, image, view, WEAVE_VK_FORMAT, w, h,
 	    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 	if (copy) {
 		weave_release_slot(vk, cmd, slot, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 	}
 	if (!drawn) {
-		comp_multi_weave_cursor_not_drawn(&mc->weave.cursor, mc->weave.capture.tag,
+		comp_multi_weave_cursor_not_drawn(&MW(mc)->cursor, MW(mc)->capture.tag,
 		                                  "the Vulkan pass recorded nothing");
 	}
 }
@@ -3177,8 +3279,8 @@ weave_run_frame(struct vk_bundle *vk,
 
 	// (Re)allocate output (+ SBS scratch on the non-v6 paths) on resize, and
 	// when a client asked for the other output kind (see out_kind_req).
-	if (mc->weave.out_image == VK_NULL_HANDLE || mc->weave.out_w != want_w || mc->weave.out_h != want_h ||
-	    mc->weave.out_is_dmabuf != want_dmabuf_out) {
+	if (MW(mc)->out_image == VK_NULL_HANDLE || MW(mc)->out_w != want_w || MW(mc)->out_h != want_h ||
+	    MW(mc)->out_is_dmabuf != want_dmabuf_out) {
 		// Never yank resources out from under in-flight GPU work (the previous
 		// frame was already waited; this also covers other queue users).
 		weave_queue_wait_idle(vk);
@@ -3191,21 +3293,20 @@ weave_run_frame(struct vk_bundle *vk,
 			return false;
 		}
 		if (!nview) {
-			if (!weave_create_local(vk, want_w * 2, want_h, &mc->weave.sbs_image, &mc->weave.sbs_memory,
-			                        &mc->weave.sbs_view)) {
+			if (!weave_create_local(vk, want_w * 2, want_h, &MW(mc)->sbs_image, &MW(mc)->sbs_memory,
+			                        &MW(mc)->sbs_view)) {
 				return false;
 			}
-			mc->weave.sbs_w = want_w * 2;
-			mc->weave.sbs_h = want_h;
-			mc->weave.sbs_first_use = true;
+			MW(mc)->sbs_w = want_w * 2;
+			MW(mc)->sbs_h = want_h;
+			MW(mc)->sbs_first_use = true;
 		}
 		// The first output is a WARN; a re-allocation follows every resize step.
-		U_LOG_IFL((mc->weave.out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO),
-		          u_log_get_global_level(),
+		U_LOG_IFL((MW(mc)->out_allocs_logged == 0 ? U_LOGGING_WARN : U_LOGGING_INFO), u_log_get_global_level(),
 		          "weave(#1699): output %ux%u (%s layout), exported %s %" PRIu64 " bytes", want_w, want_h,
 		          nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"),
-		          want_dmabuf_out ? "dma-buf" : "OPAQUE_FD", (uint64_t)mc->weave.out_size);
-		mc->weave.out_allocs_logged++;
+		          want_dmabuf_out ? "dma-buf" : "OPAQUE_FD", (uint64_t)MW(mc)->out_size);
+		MW(mc)->out_allocs_logged++;
 	}
 
 	// v6 crop staging: (re)create when the packed region is smaller than the
@@ -3223,22 +3324,22 @@ weave_run_frame(struct vk_bundle *vk,
 	const bool v6_zero_copy =
 	    nview && !lift_requested && !cursor_requested && (packed_w == in->w && packed_h == in->h);
 	if (nview && !v6_zero_copy &&
-	    (mc->weave.crop_image == VK_NULL_HANDLE || mc->weave.crop_w != packed_w || mc->weave.crop_h != packed_h)) {
+	    (MW(mc)->crop_image == VK_NULL_HANDLE || MW(mc)->crop_w != packed_w || MW(mc)->crop_h != packed_h)) {
 		weave_queue_wait_idle(vk);
 		weave_release_crop(vk, mc);
-		if (!weave_create_local(vk, packed_w, packed_h, &mc->weave.crop_image, &mc->weave.crop_memory,
-		                        &mc->weave.crop_view)) {
+		if (!weave_create_local(vk, packed_w, packed_h, &MW(mc)->crop_image, &MW(mc)->crop_memory,
+		                        &MW(mc)->crop_view)) {
 			return false;
 		}
-		mc->weave.crop_w = packed_w;
-		mc->weave.crop_h = packed_h;
-		mc->weave.crop_first_use = true;
+		MW(mc)->crop_w = packed_w;
+		MW(mc)->crop_h = packed_h;
+		MW(mc)->crop_first_use = true;
 	}
 
 	// #2207: file-trigger capture. One poll per submit; only a submit that
 	// consumed a trigger records readbacks (input / atlas / woven) below and
 	// writes the PNGs after its own completion.
-	const bool capturing = comp_multi_weave_capture_begin(&mc->weave.capture, vk);
+	const bool capturing = comp_multi_weave_capture_begin(&MW(mc)->capture, vk);
 
 	// ---- Record ----
 	// Stage B: the caller's acquire sync_file, imported into acquire_sem, is
@@ -3249,7 +3350,7 @@ weave_run_frame(struct vk_bundle *vk,
 	// stage would not order behind the fence.
 	bool acquire_wait_pending = wait_acquire;
 	const VkPipelineStageFlags acquire_wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-	VkCommandBuffer cmd = mc->weave.cmd;
+	VkCommandBuffer cmd = MW(mc)->cmd;
 	vk->vkResetCommandBuffer(cmd, 0);
 	VkCommandBufferBeginInfo begin = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -3259,7 +3360,7 @@ weave_run_frame(struct vk_bundle *vk,
 		return false;
 	}
 	// XR_DXR_lift §6: lift this submit's rects (false = weave them as drawn).
-	const bool lifting = lift_requested && comp_multi_weave_lift_begin(&mc->weave.lift, vk, lift->count);
+	const bool lifting = lift_requested && comp_multi_weave_lift_begin(&MW(mc)->lift, vk, lift->count);
 
 	VkImageSubresourceRange range = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
 
@@ -3274,18 +3375,18 @@ weave_run_frame(struct vk_bundle *vk,
 	in->first_use = false;
 	if (capturing) {
 		// The caller's buffer exactly as received (GENERAL, just acquired).
-		comp_multi_weave_capture_record(&mc->weave.capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_INPUT, in->image,
+		comp_multi_weave_capture_record(&MW(mc)->capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_INPUT, in->image,
 		                                in->w, in->h, in->format, VK_IMAGE_LAYOUT_GENERAL, in_stage, in_access);
 	}
 
-	VkImage dp_src_image = mc->weave.sbs_image;
-	VkImageView dp_src_view = mc->weave.sbs_view;
-	uint32_t atlas_view_w = mc->weave.out_w;
-	uint32_t atlas_view_h = mc->weave.out_h;
+	VkImage dp_src_image = MW(mc)->sbs_image;
+	VkImageView dp_src_view = MW(mc)->sbs_view;
+	uint32_t atlas_view_w = MW(mc)->out_w;
+	uint32_t atlas_view_h = MW(mc)->out_h;
 	uint32_t grid_cols = 2, grid_rows = 1;
 	VkImageLayout in_layout = VK_IMAGE_LAYOUT_GENERAL; // where the input sits after the reads
 	VkFormat dp_src_format = WEAVE_VK_FORMAT;
-	uint32_t dp_src_w = mc->weave.sbs_w, dp_src_h = mc->weave.sbs_h;
+	uint32_t dp_src_w = MW(mc)->sbs_w, dp_src_h = MW(mc)->sbs_h;
 
 	if (nview) {
 		if (v6_zero_copy) {
@@ -3306,13 +3407,13 @@ weave_run_frame(struct vk_bundle *vk,
 			                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
 			                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 			in_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-			weave_layout_barrier(vk, cmd, mc->weave.crop_image,
-			                     mc->weave.crop_first_use ? VK_IMAGE_LAYOUT_UNDEFINED
-			                                              : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			weave_layout_barrier(vk, cmd, MW(mc)->crop_image,
+			                     MW(mc)->crop_first_use ? VK_IMAGE_LAYOUT_UNDEFINED
+			                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
 			                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 			                     VK_PIPELINE_STAGE_TRANSFER_BIT);
-			mc->weave.crop_first_use = false;
+			MW(mc)->crop_first_use = false;
 
 			if (in->format == WEAVE_VK_FORMAT) {
 				VkImageCopy copy = {
@@ -3321,8 +3422,7 @@ weave_run_frame(struct vk_bundle *vk,
 				    .extent = {packed_w, packed_h, 1},
 				};
 				vk->vkCmdCopyImage(cmd, in->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				                   mc->weave.crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-				                   &copy);
+				                   MW(mc)->crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 			} else {
 				// A stage-B RGBA input (DRM ABGR8888) into the BGRA staging:
 				// vkCmdCopyImage would copy raw bytes (R/B swapped); a 1:1
@@ -3334,29 +3434,28 @@ weave_run_frame(struct vk_bundle *vk,
 				    .dstOffsets = {{0, 0, 0}, {(int32_t)packed_w, (int32_t)packed_h, 1}},
 				};
 				vk->vkCmdBlitImage(cmd, in->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				                   mc->weave.crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+				                   MW(mc)->crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
 				                   VK_FILTER_NEAREST);
 			}
 
 			VkImageLayout crop_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			if (lifting) {
 				// The lift reads tile 0 and writes every tile of the crop: GENERAL.
-				weave_layout_barrier(vk, cmd, mc->weave.crop_image,
-				                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-				                     VK_ACCESS_TRANSFER_WRITE_BIT,
+				weave_layout_barrier(vk, cmd, MW(mc)->crop_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				                     VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 				                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 				                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 				weave_lift_record_nview(mc, cmd, layout, rect_count, rects, lift);
 				crop_layout = VK_IMAGE_LAYOUT_GENERAL;
 			}
-			weave_layout_barrier(vk, cmd, mc->weave.crop_image, crop_layout,
+			weave_layout_barrier(vk, cmd, MW(mc)->crop_image, crop_layout,
 			                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 			                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 			                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-			dp_src_image = mc->weave.crop_image;
-			dp_src_view = mc->weave.crop_view;
-			dp_src_w = mc->weave.crop_w;
-			dp_src_h = mc->weave.crop_h;
+			dp_src_image = MW(mc)->crop_image;
+			dp_src_view = MW(mc)->crop_view;
+			dp_src_w = MW(mc)->crop_w;
+			dp_src_h = MW(mc)->crop_h;
 		}
 		atlas_view_w = cvw;
 		atlas_view_h = cvh;
@@ -3370,20 +3469,20 @@ weave_run_frame(struct vk_bundle *vk,
 		// from closed elements re-weave harmlessly; the caller composites
 		// back only its current rects).
 		weave_layout_barrier(
-		    vk, cmd, mc->weave.sbs_image,
-		    mc->weave.sbs_first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    vk, cmd, MW(mc)->sbs_image,
+		    MW(mc)->sbs_first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 		    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-		mc->weave.sbs_first_use = false;
+		MW(mc)->sbs_first_use = false;
 
 		// v5 firstChunk (browser#22): clear the SBS scratch to premultiplied
 		// transparent on the first submit of a frame.
 		if (weave_frame_first) {
 			VkClearColorValue sbs_transparent = {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}};
-			vk->vkCmdClearColorImage(cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			vk->vkCmdClearColorImage(cmd, MW(mc)->sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			                         &sbs_transparent, 1, &range);
 			// Order the whole-image clear before the per-rect blits.
-			weave_layout_barrier(vk, cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			weave_layout_barrier(vk, cmd, MW(mc)->sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 			                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 			                     VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -3455,7 +3554,7 @@ weave_run_frame(struct vk_bundle *vk,
 			const int32_t dy1 = ry + rh;
 			const int32_t src_x[2] = {rx, rx + half};
 			const int32_t src_w[2] = {half, rw - half};
-			const int32_t tile_x[2] = {0, (int32_t)mc->weave.out_w}; // Right tile (+out_w).
+			const int32_t tile_x[2] = {0, (int32_t)MW(mc)->out_w}; // Right tile (+out_w).
 			for (uint32_t e = 0; e < 2; e++) {
 				VkImage stage =
 				    weave_eye_stage_get(vk, mc, i, e, (uint32_t)src_w[e], (uint32_t)rh, in->format);
@@ -3532,17 +3631,17 @@ weave_run_frame(struct vk_bundle *vk,
 				edge_count += weave_edge_blits_append(
 				    &edge_blits[edge_count], staged ? eye_src[k] : in->image,
 				    staged ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
-				    staged ? 0 : g[0], staged ? 0 : g[3], g[1], g[5], g[6], (int32_t)mc->weave.out_w,
-				    (int32_t)mc->weave.out_h, g[2], g[3], g[4], g[5]);
+				    staged ? 0 : g[0], staged ? 0 : g[3], g[1], g[5], g[6], (int32_t)MW(mc)->out_w,
+				    (int32_t)MW(mc)->out_h, g[2], g[3], g[4], g[5]);
 			}
 			for (uint32_t k = 0; k < edge_count; k++) {
-				vk->vkCmdBlitImage(cmd, edge_blits[k].src, edge_blits[k].src_layout, mc->weave.sbs_image,
+				vk->vkCmdBlitImage(cmd, edge_blits[k].src, edge_blits[k].src_layout, MW(mc)->sbs_image,
 				                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &edge_blits[k].blit,
 				                   VK_FILTER_NEAREST);
 			}
 			if (edge_count > 0) {
 				// Margin writes before the stretches that overwrite part of them (WAW).
-				weave_layout_barrier(vk, cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				weave_layout_barrier(vk, cmd, MW(mc)->sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 				                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				                     VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -3556,7 +3655,7 @@ weave_run_frame(struct vk_bundle *vk,
 			VkImage src = staged ? eye_src[k] : in->image;
 			VkImageLayout src_layout =
 			    staged ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-			vk->vkCmdBlitImage(cmd, src, src_layout, mc->weave.sbs_image,
+			vk->vkCmdBlitImage(cmd, src, src_layout, MW(mc)->sbs_image,
 			                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &eye_blits[k], VK_FILTER_LINEAR);
 		}
 
@@ -3566,7 +3665,7 @@ weave_run_frame(struct vk_bundle *vk,
 		}
 
 		// Scratch -> SHADER_READ for the DP sample.
-		weave_layout_barrier(vk, cmd, mc->weave.sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		weave_layout_barrier(vk, cmd, MW(mc)->sbs_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 		                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
 		                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -3584,7 +3683,7 @@ weave_run_frame(struct vk_bundle *vk,
 	// Output -> COLOR_ATTACHMENT. Fully re-rendered every submit, so the
 	// discard from UNDEFINED is fine — and needs no acquire from the
 	// caller's family: contents that are not preserved need no transfer.
-	weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_UNDEFINED,
+	weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_UNDEFINED,
 	                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
@@ -3595,13 +3694,13 @@ weave_run_frame(struct vk_bundle *vk,
 	// committed below only if the weave goes out: the same per-weave capture as
 	// the in-process compositor's comp_vk_native_wl_geom_last_rect.
 	const struct xrt_weave_woven_origin woven = {
-	    .valid = mc->weave.have_geometry,
-	    .x = mc->weave.have_geometry ? mc->weave.win_x : 0,
-	    .y = mc->weave.have_geometry ? mc->weave.win_y : 0,
-	    .logical_valid = mc->weave.have_geometry && mc->weave.win_logical.valid,
-	    .logical_x = mc->weave.win_logical.valid ? mc->weave.win_logical.x : 0,
-	    .logical_y = mc->weave.win_logical.valid ? mc->weave.win_logical.y : 0,
-	    .logical_scale = mc->weave.win_logical.valid ? mc->weave.win_logical.scale : 0.0f,
+	    .valid = MW(mc)->have_geometry,
+	    .x = MW(mc)->have_geometry ? MW(mc)->win_x : 0,
+	    .y = MW(mc)->have_geometry ? MW(mc)->win_y : 0,
+	    .logical_valid = MW(mc)->have_geometry && MW(mc)->win_logical.valid,
+	    .logical_x = MW(mc)->win_logical.valid ? MW(mc)->win_logical.x : 0,
+	    .logical_y = MW(mc)->win_logical.valid ? MW(mc)->win_logical.y : 0,
+	    .logical_scale = MW(mc)->win_logical.valid ? MW(mc)->win_logical.scale : 0.0f,
 	    .serial = 0, // assigned on success
 	};
 
@@ -3615,19 +3714,19 @@ weave_run_frame(struct vk_bundle *vk,
 	bool seg_split = false;
 #ifdef COMP_MULTI_WEAVE_HAVE_SEGMENTS
 	{
-		const bool mono_frame = mc->weave.mono_in_2d && mc->weave.hw_2d_confirmed;
-		const bool whole_window = (nview || rect_count > 0) && mc->weave.have_geometry &&
-		                          mc->weave.out_w == mc->weave.win_w && mc->weave.out_h == mc->weave.win_h;
+		const bool mono_frame = MW(mc)->mono_in_2d && MW(mc)->hw_2d_confirmed;
+		const bool whole_window = (nview || rect_count > 0) && MW(mc)->have_geometry &&
+		                          MW(mc)->out_w == MW(mc)->win_w && MW(mc)->out_h == MW(mc)->win_h;
 		const bool may_split =
-		    whole_window && !mono_frame && !xrt_display_processor_is_self_submitting(mc->weave.dp);
+		    whole_window && !mono_frame && !xrt_display_processor_is_self_submitting(MW(mc)->dp);
 		// ADR-047 Amendment 10: every submit with a placed window follows the
 		// view size; only the frames above may also be woven per screen.
-		if (mc->weave.have_geometry) {
+		if (MW(mc)->have_geometry) {
 			seg_split = weave_segs_update(vk, mc, may_split);
 		} else {
 			weave_publish(mc, false, NULL, NULL);
 		}
-		mc->weave.segs_split = seg_split;
+		MW(mc)->segs_split = seg_split;
 	}
 #endif
 
@@ -3650,17 +3749,17 @@ weave_run_frame(struct vk_bundle *vk,
 	// own request, so the content goes flat only while the lens is really
 	// dropped (a DP that rejected the 2D request keeps the weave); it ends on
 	// the first submit after the confirmed state is 3D again.
-	const bool mono = mc->weave.mono_in_2d && mc->weave.hw_2d_confirmed;
-	if (mono != mc->weave.mono_active) {
-		mc->weave.mono_active = mono;
+	const bool mono = MW(mc)->mono_in_2d && MW(mc)->hw_2d_confirmed;
+	if (mono != MW(mc)->mono_active) {
+		MW(mc)->mono_active = mono;
 		U_LOG_W("weave(v13): %s",
 		        mono ? "MONO — hardware 2D and the caller asked for one view: the flat view (stereo: the left "
 		               "view) is painted over the whole output, no weave"
-		             : (mc->weave.mono_in_2d ? "weave resumed (the hardware is 3D again)"
-		                                     : "weave resumed (the caller no longer asks for mono)"));
+		             : (MW(mc)->mono_in_2d ? "weave resumed (the hardware is 3D again)"
+		                                   : "weave resumed (the caller no longer asks for mono)"));
 	}
 	if (mono) {
-		offpanel[0] = (struct u_wl_rect_px){0, 0, (int32_t)mc->weave.out_w, (int32_t)mc->weave.out_h};
+		offpanel[0] = (struct u_wl_rect_px){0, 0, (int32_t)MW(mc)->out_w, (int32_t)MW(mc)->out_h};
 		offpanel_count = 1;
 		skip_weave = true;
 	}
@@ -3675,13 +3774,13 @@ weave_run_frame(struct vk_bundle *vk,
 	// whichever command buffer they land in. A DP that declines (no slot, no SR
 	// compose, transparency, 2D content, ...) leaves the post-weave blend to do
 	// exactly what it did before; the layer is then already acquired.
-	struct xrt_display_processor_vk *dp_vk = (struct xrt_display_processor_vk *)mc->weave.dp;
+	struct xrt_display_processor_vk *dp_vk = (struct xrt_display_processor_vk *)MW(mc)->dp;
 	bool ov_acquired = false; // ov taken from the producer and in SHADER_READ_ONLY_OPTIMAL
 	bool ov_in_dp = false;    // the DP composites ov in this frame's process_atlas
 	// Not while woven per screen: the layer is window-sized and a DP composites
 	// it over its whole target, which no segment DP covers — the post-weave
 	// blend composites it instead (the Windows #1884 rule).
-	if (ov != NULL && !skip_weave && !seg_split && ov->w == mc->weave.out_w && ov->h == mc->weave.out_h &&
+	if (ov != NULL && !skip_weave && !seg_split && ov->w == MW(mc)->out_w && ov->h == MW(mc)->out_h &&
 	    xrt_display_processor_vk_supports_overlay_2d(dp_vk)) {
 		weave_acquire_slot(vk, cmd, ov, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 		weave_layout_barrier(vk, cmd, ov->image, VK_IMAGE_LAYOUT_GENERAL,
@@ -3690,20 +3789,20 @@ weave_run_frame(struct vk_bundle *vk,
 		ov->first_use = false;
 		ov_acquired = true;
 		// v15 strength first: the D3D11 order, and a DP may key its weave on both.
-		xrt_display_processor_vk_set_overlay_2d_filter_strength(dp_vk, mc->weave.overlay_filter_strength);
+		xrt_display_processor_vk_set_overlay_2d_filter_strength(dp_vk, MW(mc)->overlay_filter_strength);
 		// v14 "unchanged" is the caller's claim against ITS previous submit.
 		// After a stale overlay was ignored (weave_overlay_gate) the DP's
 		// cached layer is older than that, so the first offer after it says
 		// "changed" whatever the caller claimed.
-		const bool unchanged = mc->weave.overlay_unchanged && !mc->weave.overlay_force_changed;
-		mc->weave.overlay_force_changed = false;
+		const bool unchanged = MW(mc)->overlay_unchanged && !MW(mc)->overlay_force_changed;
+		MW(mc)->overlay_force_changed = false;
 		ov_in_dp = xrt_display_processor_vk_set_overlay_2d(dp_vk, ov->view, (VkFormat_XDP)ov->format, ov->w,
 		                                                   ov->h, XRT_ATLAS_ENCODING_ENCODED, unchanged);
 	}
 	if (ov != NULL) {
 		const uint8_t verdict = ov_in_dp ? 2u : 1u;
-		if (verdict != mc->weave.overlay_in_dp) {
-			mc->weave.overlay_in_dp = verdict;
+		if (verdict != MW(mc)->overlay_in_dp) {
+			MW(mc)->overlay_in_dp = verdict;
 			U_LOG_W("weave: 2D overlay (%ux%u) %s", ov->w, ov->h,
 			        ov_in_dp ? "composited by the display processor INSIDE the weave (2D under the lens)"
 			                 : "blended post-weave by the runtime (the DP did not take it this frame)");
@@ -3714,8 +3813,8 @@ weave_run_frame(struct vk_bundle *vk,
 	// zero-copy input — all in SHADER_READ_ONLY here), lifted views included.
 	// Recorded before the self-submitting split, so it reads what the DP reads.
 	if (capturing) {
-		comp_multi_weave_capture_record(&mc->weave.capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_ATLAS,
-		                                dp_src_image, dp_src_w, dp_src_h, dp_src_format,
+		comp_multi_weave_capture_record(&MW(mc)->capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_ATLAS, dp_src_image,
+		                                dp_src_w, dp_src_h, dp_src_format,
 		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 	}
@@ -3725,7 +3824,7 @@ weave_run_frame(struct vk_bundle *vk,
 	// execute BEFORE this frame's blits (still unsubmitted in cmd). Flush
 	// the pre-weave batch first; same-queue submission order then puts the
 	// DP's batch after it. The final submit + fence below retire both.
-	const bool self_submits = xrt_display_processor_is_self_submitting(mc->weave.dp);
+	const bool self_submits = xrt_display_processor_is_self_submitting(MW(mc)->dp);
 	if (self_submits && !skip_weave && debug_get_bool_option_dxr_linux_weave_split()) {
 		if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
 			U_LOG_E("weave(#1699): vkEndCommandBuffer (pre-weave) failed");
@@ -3734,7 +3833,7 @@ weave_run_frame(struct vk_bundle *vk,
 		VkSubmitInfo pre_submit = {
 		    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 		    .waitSemaphoreCount = acquire_wait_pending ? 1u : 0u,
-		    .pWaitSemaphores = &mc->weave.acquire_sem,
+		    .pWaitSemaphores = &MW(mc)->acquire_sem,
 		    .pWaitDstStageMask = &acquire_wait_stage,
 		    .commandBufferCount = 1,
 		    .pCommandBuffers = &cmd,
@@ -3746,7 +3845,7 @@ weave_run_frame(struct vk_bundle *vk,
 			U_LOG_E("weave(#1699): pre-weave vkQueueSubmit failed: %s", vk_result_string(pre_ret));
 			return false;
 		}
-		cmd = mc->weave.cmd_post;
+		cmd = MW(mc)->cmd_post;
 		vk->vkResetCommandBuffer(cmd, 0);
 		if (vk->vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
 			U_LOG_E("weave(#1699): vkBeginCommandBuffer (post-weave) failed");
@@ -3778,7 +3877,7 @@ weave_run_frame(struct vk_bundle *vk,
 		// screen's DP over its canvas (the engine's DP first, for the default
 		// screen's part, phased by weave_feed_dp_geometry above), flat 2D
 		// where nothing can weave.
-		xrt_display_processor_set_target_color_view(mc->weave.dp, mc->weave.out_view);
+		xrt_display_processor_set_target_color_view(MW(mc)->dp, MW(mc)->out_view);
 		const struct comp_vk_native_segments_frame sf = {
 		    .cmd = cmd,
 		    .is_repaint = false,
@@ -3788,26 +3887,26 @@ weave_run_frame(struct vk_bundle *vk,
 		    .view_height = atlas_view_h,
 		    .tile_columns = grid_cols,
 		    .tile_rows = grid_rows,
-		    .target_fb = mc->weave.out_fb,
-		    .target_image = mc->weave.out_image,
-		    .target_view = mc->weave.out_view,
-		    .target_width = mc->weave.out_w,
-		    .target_height = mc->weave.out_h,
+		    .target_fb = MW(mc)->out_fb,
+		    .target_image = MW(mc)->out_image,
+		    .target_view = MW(mc)->out_view,
+		    .target_width = MW(mc)->out_w,
+		    .target_height = MW(mc)->out_h,
 		    .target_format = WEAVE_VK_FORMAT,
-		    .canvas = {0, 0, mc->weave.out_w, mc->weave.out_h},
+		    .canvas = {0, 0, MW(mc)->out_w, MW(mc)->out_h},
 		    .content = NULL,                 // one view set (no per-segment views on this path)
 		    .transparent_background = false, // the engine never declares transparency to its DP
 		    .atlas_encoding = -1,            // nor an atlas encoding
-		    .primary_dp = mc->weave.dp,
+		    .primary_dp = MW(mc)->dp,
 		    // ADR-047 Amendment 10: each other screen's DP draws THAT screen's
 		    // entry for the session's slot (its confirmed 2D/3D state).
-		    .active_slot = mc->weave.hw_2d_confirmed ? 0u : 1u,
+		    .active_slot = MW(mc)->hw_2d_confirmed ? 0u : 1u,
 		};
-		(void)comp_vk_native_segments_record(mc->weave.segs, &sf);
+		(void)comp_vk_native_segments_record(MW(mc)->segs, &sf);
 		// The record leaves the target in PRESENT_SRC_KHR (the DP contract it
 		// shares with the in-process compositor); everything below continues
 		// from COLOR_ATTACHMENT_OPTIMAL.
-		weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+		weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
 		                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 		                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3815,16 +3914,16 @@ weave_run_frame(struct vk_bundle *vk,
 		                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 #endif
 	} else if (!skip_weave) {
-		xrt_display_processor_set_target_color_view(mc->weave.dp, mc->weave.out_view);
-		xrt_display_processor_process_atlas(mc->weave.dp, self_submits ? VK_NULL_HANDLE : cmd, //
-		                                    (VkImage_XDP)dp_src_image, dp_src_view,            //
-		                                    atlas_view_w, atlas_view_h,                        //
-		                                    grid_cols, grid_rows,                              //
-		                                    (VkFormat_XDP)dp_src_format,                       //
-		                                    mc->weave.out_fb,                                  //
-		                                    (VkImage_XDP)mc->weave.out_image,                  //
-		                                    mc->weave.out_w, mc->weave.out_h,                  //
-		                                    (VkFormat_XDP)WEAVE_VK_FORMAT,                     //
+		xrt_display_processor_set_target_color_view(MW(mc)->dp, MW(mc)->out_view);
+		xrt_display_processor_process_atlas(MW(mc)->dp, self_submits ? VK_NULL_HANDLE : cmd, //
+		                                    (VkImage_XDP)dp_src_image, dp_src_view,          //
+		                                    atlas_view_w, atlas_view_h,                      //
+		                                    grid_cols, grid_rows,                            //
+		                                    (VkFormat_XDP)dp_src_format,                     //
+		                                    MW(mc)->out_fb,                                  //
+		                                    (VkImage_XDP)MW(mc)->out_image,                  //
+		                                    MW(mc)->out_w, MW(mc)->out_h,                    //
+		                                    (VkFormat_XDP)WEAVE_VK_FORMAT,                   //
 		                                    0, 0, 0, 0);
 	}
 
@@ -3840,7 +3939,7 @@ weave_run_frame(struct vk_bundle *vk,
 			struct xrt_eye_positions fe = {0};
 			float fx[ARRAY_SIZE(fe.eyes)];
 			uint32_t fn = 0;
-			if (xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, &fe) && fe.valid) {
+			if (xrt_display_processor_get_predicted_eye_positions(MW(mc)->dp, &fe) && fe.valid) {
 				fn = fe.count < ARRAY_SIZE(fe.eyes) ? fe.count : (uint32_t)ARRAY_SIZE(fe.eyes);
 				for (uint32_t i = 0; i < fn; i++) {
 					fx[i] = fe.eyes[i].x;
@@ -3934,7 +4033,7 @@ weave_run_frame(struct vk_bundle *vk,
 				ov_acquired = true;
 			}
 
-			weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 			                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 			                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 			                     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3942,11 +4041,11 @@ weave_run_frame(struct vk_bundle *vk,
 			                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
 			if (!ov_in_dp) {
-				vk_local2d_composite_flatten_draw(&mc->weave.overlay_blend, vk, cmd, mc->weave.out_fb,
-				                                  mc->weave.out_w, mc->weave.out_h,
+				vk_local2d_composite_flatten_draw(&MW(mc)->overlay_blend, vk, cmd, MW(mc)->out_fb,
+				                                  MW(mc)->out_w, MW(mc)->out_h,
 				                                  ov->view, //
-				                                  0, 0, mc->weave.out_w,
-				                                  mc->weave.out_h,        // dst = full window
+				                                  0, 0, MW(mc)->out_w,
+				                                  MW(mc)->out_h,          // dst = full window
 				                                  0.0f, 0.0f, 1.0f, 1.0f, // src = whole atlas
 				                                  /*unpremultiplied*/ false);
 			} else {
@@ -3955,8 +4054,8 @@ weave_run_frame(struct vk_bundle *vk,
 				for (uint32_t i = 0; i < redo_count; i++) {
 					const struct u_wl_rect_px r = redo[i];
 					vk_local2d_composite_flatten_draw(
-					    &mc->weave.overlay_blend, vk, cmd, mc->weave.out_fb, mc->weave.out_w,
-					    mc->weave.out_h, ov->view, r.x, r.y, (uint32_t)r.w, (uint32_t)r.h,
+					    &MW(mc)->overlay_blend, vk, cmd, MW(mc)->out_fb, MW(mc)->out_w,
+					    MW(mc)->out_h, ov->view, r.x, r.y, (uint32_t)r.w, (uint32_t)r.h,
 					    (float)r.x / (float)ov->w, (float)r.y / (float)ov->h,
 					    (float)r.w / (float)ov->w, (float)r.h / (float)ov->h,
 					    /*unpremultiplied*/ false);
@@ -3976,27 +4075,27 @@ weave_run_frame(struct vk_bundle *vk,
 	// #2207: the woven output, everything drawn (weave, flat bands, overlay).
 	if (capturing) {
 		comp_multi_weave_capture_record(
-		    &mc->weave.capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_WOVEN, mc->weave.out_image, mc->weave.out_w,
-		    mc->weave.out_h, WEAVE_VK_FORMAT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		    &MW(mc)->capture, vk, cmd, COMP_MULTI_WEAVE_CAPTURE_WOVEN, MW(mc)->out_image, MW(mc)->out_w,
+		    MW(mc)->out_h, WEAVE_VK_FORMAT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 	}
 
 	// Output handed to the caller in GENERAL. A stage-B dma-buf goes to
 	// VK_QUEUE_FAMILY_FOREIGN_EXT (any API / process reads it); a stage-A
 	// OPAQUE_FD to VK_QUEUE_FAMILY_EXTERNAL (a same-driver Vulkan / GL peer).
-	if (mc->weave.out_is_dmabuf) {
-		vk_dmabuf_cmd_release_foreign(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	if (MW(mc)->out_is_dmabuf) {
+		vk_dmabuf_cmd_release_foreign(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 	} else {
-		weave_layout_barrier(vk, cmd, mc->weave.out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+		weave_layout_barrier(vk, cmd, MW(mc)->out_image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		                     VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 		                     VK_ACCESS_MEMORY_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		weave_ownership_barrier(vk, cmd, mc->weave.out_image, VK_QUEUE_FAMILY_EXTERNAL, false,
+		weave_ownership_barrier(vk, cmd, MW(mc)->out_image, VK_QUEUE_FAMILY_EXTERNAL, false,
 		                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
 	}
-	mc->weave.out_layout = VK_IMAGE_LAYOUT_GENERAL; // #1387 d3: the one authority
+	MW(mc)->out_layout = VK_IMAGE_LAYOUT_GENERAL; // #1387 d3: the one authority
 
 	if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
 		return false;
@@ -4008,19 +4107,19 @@ weave_run_frame(struct vk_bundle *vk,
 	// here — the next submit waits this fence first (weave_wait_prev_frame).
 	// Otherwise (stage A / no sync_file support) the completion is synchronous:
 	// a bounded wait before the IPC reply, so returning IS the completion signal.
-	const bool signal_release = want_release_fd && mc->weave.release_sem != VK_NULL_HANDLE;
+	const bool signal_release = want_release_fd && MW(mc)->release_sem != VK_NULL_HANDLE;
 	VkSubmitInfo submit = {
 	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 	    .waitSemaphoreCount = acquire_wait_pending ? 1u : 0u,
-	    .pWaitSemaphores = &mc->weave.acquire_sem,
+	    .pWaitSemaphores = &MW(mc)->acquire_sem,
 	    .pWaitDstStageMask = &acquire_wait_stage,
 	    .commandBufferCount = 1,
 	    .pCommandBuffers = &cmd,
 	    .signalSemaphoreCount = signal_release ? 1u : 0u,
-	    .pSignalSemaphores = &mc->weave.release_sem,
+	    .pSignalSemaphores = &MW(mc)->release_sem,
 	};
 	vk_queue_lock(vk->main_queue);
-	VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, mc->weave.fence);
+	VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, MW(mc)->fence);
 	// Tell the DP its weave went to the GPU, and on which queue — the same
 	// edge vk_native's in-process weave gives it. The DP recorded this weave
 	// (into `cmd`, or its own batch when self-submitting) but this submit is
@@ -4044,17 +4143,17 @@ weave_run_frame(struct vk_bundle *vk,
 		U_LOG_E("weave(#1699): vkQueueSubmit failed: %s", vk_result_string(ret));
 		return false;
 	}
-	mc->weave.fence_pending = true;
+	MW(mc)->fence_pending = true;
 
 	bool synchronous = true;
 	if (signal_release) {
 		int release_fd = -1;
-		ret = vk_semaphore_export_sync_fd(vk, mc->weave.release_sem, &release_fd);
+		ret = vk_semaphore_export_sync_fd(vk, MW(mc)->release_sem, &release_fd);
 		if (ret == VK_SUCCESS) {
 			*out_release_fd = release_fd; // -1 = already signalled, i.e. complete
 			synchronous = false;
-		} else if (!mc->weave.release_fallback_warned) {
-			mc->weave.release_fallback_warned = true;
+		} else if (!MW(mc)->release_fallback_warned) {
+			MW(mc)->release_fallback_warned = true;
 			U_LOG_W(
 			    "weave(#1699): release sync_file export failed (%s) — synchronous completion from now on",
 			    vk_result_string(ret));
@@ -4074,36 +4173,35 @@ weave_run_frame(struct vk_bundle *vk,
 		}
 	}
 
-	mc->weave.fence_value++;
+	MW(mc)->fence_value++;
 
 	// #2207: a capturing submit waits its OWN fence (stage B otherwise leaves
 	// it to the next submit) — without resetting it, so the next submit's
 	// weave_wait_prev_frame still retires it as usual — then encodes the PNGs.
 	// Diagnostic frames only; a timeout leaves the buffers to the next begin.
 	if (capturing) {
-		const bool done =
-		    !mc->weave.fence_pending ||
-		    vk->vkWaitForFences(vk->device, 1, &mc->weave.fence, VK_TRUE, WEAVE_FENCE_TIMEOUT_NS) == VK_SUCCESS;
+		const bool done = !MW(mc)->fence_pending || vk->vkWaitForFences(vk->device, 1, &MW(mc)->fence, VK_TRUE,
+		                                                                WEAVE_FENCE_TIMEOUT_NS) == VK_SUCCESS;
 		if (done) {
 			char what[160];
 			snprintf(what, sizeof(what), "client=%s %s layout, output %ux%u",
-			         mc->weave.capture.tag[0] != 0 ? mc->weave.capture.tag : "?",
-			         nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"), mc->weave.out_w,
-			         mc->weave.out_h);
-			comp_multi_weave_capture_finish(&mc->weave.capture, vk, what);
+			         MW(mc)->capture.tag[0] != 0 ? MW(mc)->capture.tag : "?",
+			         nview ? "v6 N-view" : (rect_count > 0 ? "v3 batch" : "legacy"), MW(mc)->out_w,
+			         MW(mc)->out_h);
+			comp_multi_weave_capture_finish(&MW(mc)->capture, vk, what);
 		}
 	}
 
 	// v12: this output now exists, woven for `woven`.
-	mc->weave.woven_origin = woven;
-	mc->weave.woven_origin.serial = ++mc->weave.woven_serial;
+	MW(mc)->woven_origin = woven;
+	MW(mc)->woven_origin.serial = ++MW(mc)->woven_serial;
 	if (out_origin != NULL) {
-		*out_origin = mc->weave.woven_origin;
+		*out_origin = MW(mc)->woven_origin;
 	}
 
-	*out_width = mc->weave.out_w;
-	*out_height = mc->weave.out_h;
-	*out_fence_value = mc->weave.fence_value;
+	*out_width = MW(mc)->out_w;
+	*out_height = MW(mc)->out_h;
+	*out_fence_value = MW(mc)->fence_value;
 
 	// Eyes flow OUT for the caller's next off-axis frame; the weave itself
 	// reads the tracker DP-internally.
@@ -4116,9 +4214,9 @@ weave_run_frame(struct vk_bundle *vk,
 	if (seg_split) {
 		bool on_primary = true;
 		const uint64_t eye_screen =
-		    comp_weave_screens_eye_screen(comp_vk_native_segments_get_table(mc->weave.segs), &on_primary);
+		    comp_weave_screens_eye_screen(comp_vk_native_segments_get_table(MW(mc)->segs), &on_primary);
 		if (eye_screen != 0 && !on_primary) {
-			if (!comp_vk_native_segments_get_eyes(mc->weave.segs, eye_screen, out_eyes)) {
+			if (!comp_vk_native_segments_get_eyes(MW(mc)->segs, eye_screen, out_eyes)) {
 				// That screen's DP is not up yet (the lifecycle hysteresis):
 				// no eyes this frame rather than the session screen's camera
 				// (the bug class of runtime #2757).
@@ -4129,15 +4227,541 @@ weave_run_frame(struct vk_bundle *vk,
 		U_ZERO(out_eyes);
 	}
 #endif
-	if (!xrt_display_processor_get_predicted_eye_positions(mc->weave.dp, out_eyes)) {
+	if (!xrt_display_processor_get_predicted_eye_positions(MW(mc)->dp, out_eyes)) {
 		U_ZERO(out_eyes);
 	} else {
 		// The conversion core's per-DP eyes (roadmap §5.2): a lifted rect's
 		// stream reads this DP's.
-		comp_multi_conv_eyes_publish((uint64_t)(uintptr_t)mc->weave.dp, out_eyes);
+		comp_multi_conv_eyes_publish((uint64_t)(uintptr_t)MW(mc)->dp, out_eyes);
 	}
 
 	return true;
+}
+
+/*
+ *
+ * The screen mask (ADR-067 §6.3, ADR-027 Decision 6).
+ *
+ * Every window object declares its true 3D areas with each submit. The runtime
+ * unites what can be seen of them, over every client, into ONE mask per screen
+ * (u_weave_screen_mask.h) and hands it to a display processor through
+ * publish_local_zone_mask. What the panel does with it is the display
+ * processor's business: nothing here switches a lens, and nothing here reduces
+ * the mask to a yes / no for a display processor that takes one.
+ *
+ * ONE writer per screen: the carrier, the oldest live window whose display
+ * processor takes a mask. Every other window's instance is given no mask, and
+ * one that held it (the carrier before) has it cleared. A window reports at
+ * its own submits, on its client's thread; the carrier's instance is then
+ * brought up to date from that thread when the carrier's lock is free, and
+ * from the carrier's own thread at its next submit when it is not. So a mask
+ * can be one submit of the carrier late, never wrong for longer while it
+ * submits.
+ *
+ * A display processor without the mask entry gets the one adapter below: the
+ * mask's "is anything 3D on this screen" as its request_display_mode vote.
+ *
+ * Only the system's default screen has a mask so far (see the PR text): a
+ * window on another screen is clipped out of it.
+ *
+ * The implicit window never comes here.
+ *
+ */
+
+//! The mask's cells are DIV x DIV panel pixels (1 = exact). Service environment.
+DEBUG_GET_ONCE_NUM_OPTION(dxr_weave_mask_div, "DXR_WEAVE_MASK_DIV", 4)
+
+static struct
+{
+	pthread_mutex_t lock; //!< never held while a window's lock is WAITED for
+	uint64_t next_order;
+	struct u_wsm_screen screen;
+	//! The registered windows' states (so the carrier's can be reached).
+	struct
+	{
+		uint64_t owner;
+		struct multi_weave_linux *w;
+	} states[U_WSM_MAX_ENTRIES];
+} g_wmask = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+//! The mask image + staging of one window (its queue work is done).
+static void
+weave_mask_release(struct vk_bundle *vk, struct multi_weave_linux *w)
+{
+	weave_release_local(vk, &w->mask_image, &w->mask_memory, &w->mask_view);
+	if (w->mask_map != NULL) {
+		vk->vkUnmapMemory(vk->device, w->mask_staging_memory);
+		w->mask_map = NULL;
+	}
+	if (w->mask_staging != VK_NULL_HANDLE) {
+		vk->vkDestroyBuffer(vk->device, w->mask_staging, NULL);
+		w->mask_staging = VK_NULL_HANDLE;
+	}
+	if (w->mask_staging_memory != VK_NULL_HANDLE) {
+		vk->vkFreeMemory(vk->device, w->mask_staging_memory, NULL);
+		w->mask_staging_memory = VK_NULL_HANDLE;
+	}
+	w->mask_w = w->mask_h = 0;
+}
+
+static void
+weave_mask_fini(struct vk_bundle *vk, struct multi_weave_linux *w)
+{
+	weave_mask_release(vk, w);
+	if (w->mask_fence != VK_NULL_HANDLE) {
+		vk->vkDestroyFence(vk->device, w->mask_fence, NULL);
+		w->mask_fence = VK_NULL_HANDLE;
+	}
+	if (w->mask_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyCommandPool(vk->device, w->mask_pool, NULL); // frees mask_cmd
+		w->mask_pool = VK_NULL_HANDLE;
+		w->mask_cmd = VK_NULL_HANDLE;
+	}
+}
+
+static bool
+weave_mask_ensure(struct vk_bundle *vk, struct multi_weave_linux *w, uint32_t mask_w, uint32_t mask_h)
+{
+	if (w->mask_image != VK_NULL_HANDLE && w->mask_w == mask_w && w->mask_h == mask_h) {
+		return true;
+	}
+	// A pool of its own: the mask can be written from another client's thread
+	// (under this window's lock), and the weave's pool is the DP's too.
+	if (w->mask_pool == VK_NULL_HANDLE) {
+		VkCommandPoolCreateInfo pool_info = {
+		    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		    .queueFamilyIndex = vk->main_queue->family_index,
+		    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		};
+		VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		if (vk->vkCreateCommandPool(vk->device, &pool_info, NULL, &w->mask_pool) != VK_SUCCESS) {
+			return false;
+		}
+		VkCommandBufferAllocateInfo cb_info = {
+		    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		    .commandPool = w->mask_pool,
+		    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		    .commandBufferCount = 1,
+		};
+		if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &w->mask_cmd) != VK_SUCCESS ||
+		    vk->vkCreateFence(vk->device, &fence_info, NULL, &w->mask_fence) != VK_SUCCESS) {
+			return false;
+		}
+	}
+	// The last upload was waited for, and a display processor samples the mask
+	// only in work this window's own lock orders: nothing reads the old image.
+	weave_mask_release(vk, w);
+	VkExtent2D extent = {.width = mask_w, .height = mask_h};
+	if (vk_create_image_simple(vk, extent, VK_FORMAT_R8_UNORM,
+	                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &w->mask_memory,
+	                           &w->mask_image) != VK_SUCCESS) {
+		return false;
+	}
+	VkImageSubresourceRange range = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+	if (vk_create_view(vk, w->mask_image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM, range, &w->mask_view) !=
+	    VK_SUCCESS) {
+		weave_mask_release(vk, w);
+		return false;
+	}
+	const VkDeviceSize bytes = (VkDeviceSize)mask_w * mask_h;
+	if (!vk_buffer_init(vk, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	                    &w->mask_staging, &w->mask_staging_memory) ||
+	    vk->vkMapMemory(vk->device, w->mask_staging_memory, 0, VK_WHOLE_SIZE, 0, &w->mask_map) != VK_SUCCESS) {
+		w->mask_map = NULL;
+		weave_mask_release(vk, w);
+		return false;
+	}
+	w->mask_w = mask_w;
+	w->mask_h = mask_h;
+	w->mask_first_use = true;
+	return true;
+}
+
+//! Copy the staging buffer into the mask image and wait for it (the display
+//! processor's contract: SHADER_READ_ONLY_OPTIMAL, all writes completed).
+static bool
+weave_mask_upload(struct vk_bundle *vk, struct multi_weave_linux *w)
+{
+	VkCommandBuffer cmd = w->mask_cmd;
+	VkCommandBufferBeginInfo begin = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	VkImageSubresourceRange range = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+	vk->vkResetCommandBuffer(cmd, 0);
+	if (vk->vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+		return false;
+	}
+	vk_cmd_image_barrier_locked(
+	    vk, cmd, w->mask_image, w->mask_first_use ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	    w->mask_first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	    w->mask_first_use ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	    VK_PIPELINE_STAGE_TRANSFER_BIT, range);
+	VkBufferImageCopy region = {
+	    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+	    .imageExtent = {.width = w->mask_w, .height = w->mask_h, .depth = 1},
+	};
+	vk->vkCmdCopyBufferToImage(cmd, w->mask_staging, w->mask_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+	                           &region);
+	vk_cmd_image_barrier_locked(vk, cmd, w->mask_image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+	                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, range);
+	if (vk->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+		return false;
+	}
+	VkSubmitInfo submit = {
+	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	    .commandBufferCount = 1,
+	    .pCommandBuffers = &cmd,
+	};
+	vk_queue_lock(vk->main_queue);
+	VkResult ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &submit, w->mask_fence);
+	vk_queue_unlock(vk->main_queue);
+	if (ret != VK_SUCCESS) {
+		return false;
+	}
+	ret = vk->vkWaitForFences(vk->device, 1, &w->mask_fence, VK_TRUE, WEAVE_FENCE_TIMEOUT_NS);
+	if (ret != VK_SUCCESS) {
+		// Still in flight: idle before the fence and the image are touched again.
+		weave_queue_wait_idle(vk);
+	}
+	vk->vkResetFences(vk->device, 1, &w->mask_fence);
+	w->mask_first_use = false;
+	return ret == VK_SUCCESS;
+}
+
+/*!
+ * The screen the mask covers, in device pixels: the panel's desktop mode, else
+ * (a service without a desktop) the panel's own pixel size.
+ */
+static bool
+weave_mask_screen_size(const struct multi_compositor *mc,
+                       const struct u_weave_panel_frame *panel,
+                       uint32_t *out_w,
+                       uint32_t *out_h)
+{
+	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
+	*out_w = panel->native_w > 0 ? (uint32_t)panel->native_w : info->display_pixel_width;
+	*out_h = panel->native_h > 0 ? (uint32_t)panel->native_h : info->display_pixel_height;
+	return *out_w > 0 && *out_h > 0;
+}
+
+static bool
+weave_mask_dp_takes_mask(struct xrt_display_processor *dp)
+{
+	return dp != NULL && XRT_DP_HAS_SLOT(dp, publish_local_zone_mask) && dp->publish_local_zone_mask != NULL;
+}
+
+/*!
+ * Bring ONE window's display processor up to date with the screen's mask.
+ * g_wmask.lock and @p w's lock are held; @p w may be another client's window.
+ */
+static void
+weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const struct u_weave_panel_frame *panel)
+{
+	struct u_wsm_screen *s = &g_wmask.screen;
+	if (w->dp == NULL || !w->engine_initialized) {
+		return;
+	}
+	if (!weave_mask_dp_takes_mask(w->dp)) {
+		// THE adapter for a display processor without a mask entry: the whole
+		// screen's "is anything 3D" as this instance's vote. Edges only.
+		const uint8_t want = s->any ? 2 : 1;
+		if (w->mask_vote != want) {
+			w->mask_vote = want;
+			const bool accepted = xrt_display_processor_request_display_mode(w->dp, s->any);
+			U_LOG_W(
+			    "weave(v27) window %u: this display processor takes no 3D-area mask; the screen's mask "
+			    "(%s) was given to it as a display-mode request for %s (%s)",
+			    w->win_id, s->any ? "some area is 3D" : "no area is 3D", s->any ? "3D" : "2D",
+			    accepted ? "accepted" : "not accepted, or it has no such entry");
+		}
+		return;
+	}
+	if (s->carrier != w->win_order || !s->any || s->mask == NULL) {
+		// Not the writer, or nothing to write: this instance holds no mask.
+		if (w->mask_published) {
+			(void)xrt_display_processor_clear_local_zone_mask(w->dp);
+			w->mask_published = false;
+			U_LOG_I("weave(v27) window %u: 3D-area mask cleared on its display processor (%s)", w->win_id,
+			        s->carrier != w->win_order ? "another window writes the screen's mask now"
+			                                   : "no 3D area is left on the screen");
+		}
+		return;
+	}
+	if (w->mask_published && w->mask_published_seq == s->seq) {
+		return;
+	}
+	if (!weave_mask_ensure(vk, w, s->mask_w, s->mask_h)) {
+		U_LOG_E("weave(v27) window %u: could not create the %ux%u mask image", w->win_id, s->mask_w, s->mask_h);
+		return;
+	}
+	memcpy(w->mask_map, s->mask, (size_t)s->mask_w * s->mask_h);
+	if (!weave_mask_upload(vk, w)) {
+		U_LOG_E("weave(v27) window %u: the mask upload failed", w->win_id);
+		return;
+	}
+	// The mask covers the whole screen: its anchor is the screen's own rect.
+	const bool ok =
+	    xrt_display_processor_publish_local_zone_mask(w->dp, w->mask_view, s->mask_w, s->mask_h, panel->screen_left,
+	                                                  panel->screen_top, s->screen_w, s->screen_h, s->seq);
+	w->mask_published = ok;
+	w->mask_published_seq = s->seq;
+	// The first publish of an instance is a lifecycle event; a drag republishes
+	// every frame.
+	U_LOG_IFL((w->mask_logged ? U_LOGGING_INFO : U_LOGGING_WARN), u_log_get_global_level(),
+	          "weave(v27) window %u writes the screen's 3D-area mask: %ux%u cells for a %ux%u screen, generation "
+	          "%" PRIu64 ", hash %016" PRIx64 " (%s)",
+	          w->win_id, s->mask_w, s->mask_h, s->screen_w, s->screen_h, s->seq, s->hash,
+	          ok ? "published" : "the display processor did not take it");
+	w->mask_logged = true;
+}
+
+/*!
+ * Window @p w (its lock held, on its client's thread) reports what it declares
+ * now; @p contribution NULL = nothing (hidden, empty, destroyed). Then every
+ * display processor the change concerns is brought up to date: this window's,
+ * and any other whose lock is free.
+ */
+static void
+weave_mask_report(struct vk_bundle *vk,
+                  struct multi_compositor *mc,
+                  struct multi_weave_linux *w,
+                  const struct u_wsm_window *contribution,
+                  bool forget)
+{
+	const struct u_weave_panel_frame panel = weave_panel_frame(mc);
+	const int64_t now_ns = os_monotonic_get_ns();
+	uint32_t div = (uint32_t)debug_get_num_option_dxr_weave_mask_div();
+	div = div < 1 ? 1 : (div > 64 ? 64 : div);
+	static const struct u_wsm_window nothing = {0};
+
+	pthread_mutex_lock(&g_wmask.lock);
+	struct u_wsm_screen *s = &g_wmask.screen;
+	uint32_t screen_w = 0, screen_h = 0;
+	if (weave_mask_screen_size(mc, &panel, &screen_w, &screen_h)) {
+		(void)u_wsm_screen_set_size(s, screen_w, screen_h, div);
+	}
+	uint32_t slot = U_WSM_MAX_ENTRIES;
+	for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES; i++) {
+		if (g_wmask.states[i].owner == w->win_order) {
+			slot = i;
+			break;
+		}
+		if (slot == U_WSM_MAX_ENTRIES && g_wmask.states[i].owner == 0) {
+			slot = i;
+		}
+	}
+	if (forget) {
+		u_wsm_screen_remove(s, w->win_order);
+		if (slot < U_WSM_MAX_ENTRIES && g_wmask.states[slot].owner == w->win_order) {
+			g_wmask.states[slot].owner = 0;
+			g_wmask.states[slot].w = NULL;
+		}
+	} else if (slot < U_WSM_MAX_ENTRIES &&
+	           u_wsm_screen_set(s, w->win_order, contribution != NULL ? contribution : &nothing,
+	                            weave_mask_dp_takes_mask(w->dp), now_ns)) {
+		g_wmask.states[slot].owner = w->win_order;
+		g_wmask.states[slot].w = w;
+	}
+	(void)u_wsm_screen_elect(s, now_ns, INT64_MAX);
+
+	if (vk != NULL) {
+		if (!forget) {
+			weave_mask_sync_locked(vk, w, &panel);
+		}
+		for (uint32_t i = 0; i < U_WSM_MAX_ENTRIES; i++) {
+			struct multi_weave_linux *o = g_wmask.states[i].w;
+			if (g_wmask.states[i].owner == 0 || o == NULL || o == w) {
+				continue;
+			}
+			// Unlocked hints (a wrong one costs a try, or one submit of delay).
+			const bool carrier = s->carrier == o->win_order;
+			const bool stale =
+			    weave_mask_dp_takes_mask(o->dp)
+			        ? (carrier ? (s->any ? (!o->mask_published || o->mask_published_seq != s->seq)
+			                             : o->mask_published)
+			                   : o->mask_published)
+			        : o->mask_vote != (s->any ? 2 : 1);
+			// TRY only: its client may be in a submit, and it then syncs itself.
+			// Registered = alive: a window leaves this table, under this lock,
+			// before its state is torn down.
+			if (stale && os_mutex_trylock(&o->mutex) == 0) {
+				weave_mask_sync_locked(vk, o, &panel);
+				os_mutex_unlock(&o->mutex);
+			}
+		}
+		// Leaving, after the next writer has the mask (make before break):
+		// this instance holds none any more.
+		if (forget && w->dp != NULL && w->mask_published) {
+			(void)xrt_display_processor_clear_local_zone_mask(w->dp);
+			w->mask_published = false;
+		}
+	}
+	pthread_mutex_unlock(&g_wmask.lock);
+}
+
+/*!
+ * What the desktop shell says can be seen of window @p w: fills
+ * @p out->visible_known / visible. Not known (no publisher, an old one, no or
+ * several windows with this token, a window on another monitor than the
+ * panel) = wholly visible.
+ *
+ * Identity: the token the app put on its window is the integer value of the
+ * window handle it created the object with (Wayland); on X11 that value is the
+ * XID, which the shell does not list by, so an X11 window is wholly visible.
+ */
+static void
+weave_window_visibility(struct multi_compositor *mc,
+                        struct multi_weave_linux *w,
+                        const struct u_weave_panel_frame *panel,
+                        struct u_wsm_window *out)
+{
+	out->visible_known = false;
+	out->visible_count = 0;
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	struct u_wl_window_entry entry;
+	uint64_t generation = 0;
+	uint8_t source = 1; // 1 = no list
+	const enum u_wl_window_match match =
+	    u_wl_window_list_source_find(ww->pids, ww->pid_count, w->window_id, &entry, &generation);
+	if (generation != 0) {
+		source = match == U_WL_WINDOW_MATCH_AMBIGUOUS ? 3 : 2; // 2 = not listed
+	}
+	if (match == U_WL_WINDOW_MATCH_ONE) {
+		source = 4; // listed, visible parts not known
+		// The rects are relative to the window's monitor: usable only when
+		// that monitor is the panel.
+		uint32_t screen_w = 0, screen_h = 0;
+		const bool on_panel = weave_mask_screen_size(mc, panel, &screen_w, &screen_h) &&
+		                      entry.monitor_w == screen_w && entry.monitor_h == screen_h;
+		if (entry.visible_known && on_panel) {
+			source = 5;
+			out->visible_known = true;
+			out->visible_count = entry.visible_count;
+			for (uint32_t i = 0; i < entry.visible_count && i < U_WSM_MAX_VISIBLE; i++) {
+				out->visible[i] = (struct u_wsm_rect){entry.visible[i].x, entry.visible[i].y,
+				                                      entry.visible[i].w, entry.visible[i].h};
+			}
+		} else if (entry.visible_known) {
+			source = 6; // on another monitor
+		}
+	}
+	if (source != w->win_visibility_source) {
+		w->win_visibility_source = source;
+		static const char *const names[] = {
+		    "",
+		    "the desktop shell publishes no window list: the window counts as wholly visible",
+		    "the desktop shell lists no window of this client with this token: wholly visible",
+		    "several windows of this client carry this token: none is taken, wholly visible",
+		    "the desktop shell lists it without its visible parts (an older publisher): wholly visible",
+		    "the desktop shell reports its visible parts",
+		    "it is on another monitor than the panel: not clipped here",
+		};
+		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): %s", w->win_id, w->window_id, names[source]);
+	}
+}
+
+//! Window px -> panel px.
+static struct u_wsm_rect
+weave_window_rect_on_panel(int32_t x, int32_t y, uint32_t rw, uint32_t rh, int32_t origin_x, int32_t origin_y)
+{
+	const struct u_wsm_rect r = {
+	    .x = x + origin_x,
+	    .y = y + origin_y,
+	    .w = rw > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)rw,
+	    .h = rh > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)rh,
+	};
+	return r;
+}
+
+/*!
+ * Before a window object's submit (its lock held): can the window be woven at
+ * all? false = no, and its state says why (the submit is then refused without
+ * touching its output, and the app is told to draw the window flat).
+ */
+static bool
+weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
+{
+	struct multi_weave_linux *w = MW(mc);
+	if (!w->win_object) {
+		return true;
+	}
+	w->win_state = XRT_WEAVE_WINDOW_STATE_NONE;
+	const struct u_weave_panel_frame panel = weave_panel_frame(mc);
+	struct u_wsm_window probe; // only the visible part is read below
+	probe.visible_known = false;
+	probe.visible_count = 0;
+	weave_window_visibility(mc, w, &panel, &probe);
+	if (probe.visible_known && probe.visible_count == 0) {
+		// Nothing of it can be seen: its areas leave the mask, nothing is woven.
+		w->win_state = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+		weave_mask_report(vk, mc, w, NULL, false);
+		return false;
+	}
+	return true;
+}
+
+/*!
+ * After a window object's submit that wove (its lock held): report the areas
+ * it declared.
+ */
+static void
+weave_window_post_submit(struct vk_bundle *vk,
+                         struct multi_compositor *mc,
+                         int32_t rect_x,
+                         int32_t rect_y,
+                         uint32_t rect_w,
+                         uint32_t rect_h,
+                         uint32_t rect_count,
+                         const struct xrt_rect *rects,
+                         uint32_t flat_rect_count,
+                         const struct xrt_rect *flat_rects)
+{
+	struct multi_weave_linux *w = MW(mc);
+	if (!w->win_object) {
+		return;
+	}
+	w->win_state = XRT_WEAVE_WINDOW_STATE_WOVEN;
+	struct u_wsm_window contribution;
+	struct u_wsm_window *c = &contribution;
+	c->area_count = 0;
+	c->flat_count = 0;
+	const struct u_weave_panel_frame panel = weave_panel_frame(mc);
+	int32_t ox = 0, oy = 0;
+	if (w->have_geometry) {
+		(void)weave_panel_relative_origin_in(mc, &panel, &ox, &oy);
+	}
+	// The declared 3D areas: the submit's rects (xrt_offset names its fields
+	// w/h; they hold x/y), else its one rect, else the whole window.
+	if (rect_count > 0 && rects != NULL) {
+		for (uint32_t i = 0; i < rect_count && c->area_count < U_WSM_MAX_AREAS; i++) {
+			c->areas[c->area_count++] = weave_window_rect_on_panel(rects[i].offset.w, rects[i].offset.h,
+			                                                       (uint32_t)rects[i].extent.w,
+			                                                       (uint32_t)rects[i].extent.h, ox, oy);
+		}
+	} else if (rect_w > 0 && rect_h > 0) {
+		c->areas[c->area_count++] = weave_window_rect_on_panel(rect_x, rect_y, rect_w, rect_h, ox, oy);
+	} else if (w->have_geometry) {
+		c->areas[c->area_count++] = weave_window_rect_on_panel(0, 0, w->win_w, w->win_h, ox, oy);
+	}
+	// The 2D areas inside them: the submit's flat rects (window px) and the
+	// sticky latch (the space of the window origin).
+	for (uint32_t i = 0; flat_rects != NULL && i < flat_rect_count && c->flat_count < U_WSM_MAX_FLAT; i++) {
+		c->flat[c->flat_count++] = weave_window_rect_on_panel(flat_rects[i].offset.w, flat_rects[i].offset.h,
+		                                                      (uint32_t)flat_rects[i].extent.w,
+		                                                      (uint32_t)flat_rects[i].extent.h, ox, oy);
+	}
+	for (uint32_t i = 0; w->have_geometry && i < w->screen_flat_rect_count && c->flat_count < U_WSM_MAX_FLAT; i++) {
+		const struct xrt_rect *r = &w->screen_flat_rects[i];
+		c->flat[c->flat_count++] =
+		    weave_window_rect_on_panel(r->offset.w - w->win_x, r->offset.h - w->win_y, (uint32_t)r->extent.w,
+		                               (uint32_t)r->extent.h, ox, oy);
+	}
+	weave_window_visibility(mc, w, &panel, c);
+	weave_mask_report(vk, mc, w, c, false);
 }
 
 /*
@@ -4150,19 +4774,22 @@ bool
 comp_multi_weave_bind_window(struct xrt_compositor *xc, uint64_t window_id)
 {
 	struct multi_compositor *mc = multi_compositor(xc);
-	if (mc == NULL || mc->msc == NULL) {
+	if (mc == NULL || mc->msc == NULL || weave_unnamed_call_refused(mc, "a window bind")) {
 		return false;
 	}
+	if (MW(mc)->win_object) {
+		return true; // a window object keeps the handle it was created with
+	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	// Recorded only: an XID (X11) or 0 (Wayland, where a client cannot name
 	// its window to another process). The service creates no window and never
 	// derives geometry from it — that arrives through set_window_geometry.
-	const bool first = !mc->weave.window_bound;
-	const bool changed = first || mc->weave.window_id != window_id;
-	mc->weave.window_bound = true;
-	mc->weave.window_id = window_id;
-	os_mutex_unlock(&mc->weave.mutex);
+	const bool first = !MW(mc)->window_bound;
+	const bool changed = first || MW(mc)->window_id != window_id;
+	MW(mc)->window_bound = true;
+	MW(mc)->window_id = window_id;
+	os_mutex_unlock(&MW(mc)->mutex);
 	// A present-owner re-binds on every move — every frame of a drag under v12
 	// move sync — so this must not be a per-frame WARN: one WARN for the
 	// session's first bind, INFO when the id changes, silence on a repeat.
@@ -4196,7 +4823,8 @@ comp_multi_weave_set_window_geometry_logical(struct xrt_compositor *xc,
                                              const struct xrt_weave_logical_origin *logical)
 {
 	struct multi_compositor *mc = multi_compositor(xc);
-	if (mc == NULL || mc->msc == NULL || client_w == 0 || client_h == 0) {
+	if (mc == NULL || mc->msc == NULL || client_w == 0 || client_h == 0 ||
+	    weave_unnamed_call_refused(mc, "a window geometry")) {
 		return false;
 	}
 	// v12 (browser-pvt#180): verbatim, or cleared — never derived.
@@ -4205,21 +4833,24 @@ comp_multi_weave_set_window_geometry_logical(struct xrt_compositor *xc,
 		lo = *logical;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
-	const bool changed = !mc->weave.have_geometry || mc->weave.win_x != origin_x || mc->weave.win_y != origin_y ||
-	                     mc->weave.win_w != client_w || mc->weave.win_h != client_h ||
-	                     mc->weave.win_display_id != display_id;
-	const bool logical_first = lo.valid && !mc->weave.win_logical.valid;
-	const bool geometry_lifecycle = !mc->weave.have_geometry || mc->weave.win_display_id != display_id;
-	mc->weave.have_geometry = true;
-	mc->weave.win_x = origin_x;
-	mc->weave.win_y = origin_y;
-	mc->weave.win_w = client_w;
-	mc->weave.win_h = client_h;
-	mc->weave.win_display_id = display_id;
-	mc->weave.win_logical = lo;
-	mc->weave.geometry_dirty = mc->weave.geometry_dirty || changed;
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
+	const bool changed = !MW(mc)->have_geometry || MW(mc)->win_x != origin_x || MW(mc)->win_y != origin_y ||
+	                     MW(mc)->win_w != client_w || MW(mc)->win_h != client_h ||
+	                     MW(mc)->win_display_id != display_id;
+	const bool logical_first = lo.valid && !MW(mc)->win_logical.valid;
+	const bool geometry_lifecycle = !MW(mc)->have_geometry || MW(mc)->win_display_id != display_id;
+	MW(mc)->have_geometry = true;
+	MW(mc)->win_x = origin_x;
+	MW(mc)->win_y = origin_y;
+	MW(mc)->win_w = client_w;
+	MW(mc)->win_h = client_h;
+	MW(mc)->win_display_id = display_id;
+	MW(mc)->win_logical = lo;
+	MW(mc)->geometry_dirty = MW(mc)->geometry_dirty || changed;
+	if (changed) {
+		MW(mc)->win_geometry_generation++; // v27: what a window object's state reports
+	}
+	os_mutex_unlock(&MW(mc)->mutex);
 	if (changed) {
 		// The caller re-publishes every frame and a drag / resize changes the
 		// rect on every one: WARN for the first geometry and a display change,
@@ -4268,22 +4899,25 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 
 	struct multi_compositor *mc = multi_compositor(xc);
 	struct vk_bundle *vk = weave_get_vk(mc);
-	if (mc == NULL || mc->msc == NULL || vk == NULL || in_fd < 0) {
+	if (mc == NULL || mc->msc == NULL || vk == NULL || in_fd < 0 || weave_unnamed_call_refused(mc, "a submit")) {
 		weave_close_fd(&in_fd);
 		weave_close_fd(&ov_fd);
 		return false;
 	}
 
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 
 	// XR_DXR_lift §6: this submit's lifted rects, taken NOW so every exit path
 	// consumes them (a set is valid for exactly one submit).
 	struct weave_lift_set lift;
-	lift.count = comp_multi_weave_lift_take(&mc->weave.lift, &lift.owner, lift.rects);
+	lift.count = comp_multi_weave_lift_take(&MW(mc)->lift, &lift.owner, lift.rects);
 
 	bool ok = false;
 	do {
+		if (!weave_window_pre_submit(vk, mc)) {
+			break; // v27: the window cannot be woven now; its state says why
+		}
 		if (!weave_ensure_engine(vk, mc) || !weave_wait_prev_frame(vk, mc, false)) {
 			break;
 		}
@@ -4291,7 +4925,7 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		uint32_t in_w = 0, in_h = 0;
 		weave_stage_a_input_dims(mc, rect_x, rect_y, rect_w, rect_h, rect_count, rects, layout, &in_w, &in_h);
 		struct comp_multi_weave_linux_slot *in =
-		    weave_cache_acquire(vk, mc, mc->weave.in_slots, in_fd, NULL, in_w, in_h, "input");
+		    weave_cache_acquire(vk, mc, MW(mc)->in_slots, in_fd, NULL, in_w, in_h, "input");
 		if (in == NULL) {
 			break;
 		}
@@ -4315,14 +4949,14 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 		                                          rect_h, &exp_w, &exp_h)) {
 			uint32_t real_w = 0, real_h = 0;
 			uint64_t real_bytes = 0;
-			const bool stale = weave_stage_a_overlay_stale(mc->weave.ov_slots, ov_fd, exp_w, exp_h, &real_w,
+			const bool stale = weave_stage_a_overlay_stale(MW(mc)->ov_slots, ov_fd, exp_w, exp_h, &real_w,
 			                                               &real_h, &real_bytes);
 			use_ov = weave_overlay_gate(mc, stale, real_w, real_h, real_bytes, exp_w, exp_h);
 		}
 		if (use_ov) {
-			uint32_t ov_w = mc->weave.have_geometry ? mc->weave.win_w : in_w;
-			uint32_t ov_h = mc->weave.have_geometry ? mc->weave.win_h : in_h;
-			ov = weave_cache_acquire(vk, mc, mc->weave.ov_slots, ov_fd, NULL, ov_w, ov_h, "overlay");
+			uint32_t ov_w = MW(mc)->have_geometry ? MW(mc)->win_w : in_w;
+			uint32_t ov_h = MW(mc)->have_geometry ? MW(mc)->win_h : in_h;
+			ov = weave_cache_acquire(vk, mc, MW(mc)->ov_slots, ov_fd, NULL, ov_w, ov_h, "overlay");
 			if (ov == NULL) {
 				weave_overlay_refused(mc);
 				break;
@@ -4338,9 +4972,11 @@ comp_multi_weave_submit(struct xrt_compositor *xc,
 			break;
 		}
 		ok = true;
+		weave_window_post_submit(vk, mc, rect_x, rect_y, rect_w, rect_h, rect_count, rects, flat_rect_count,
+		                         flat_rects);
 	} while (false);
 
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 
 	// Rule 1: the received fds, whatever happened above. An import that needed
 	// one was handed its own dup.
@@ -4356,22 +4992,22 @@ comp_multi_weave_export_output(struct xrt_compositor *xc,
                                uint32_t *out_height)
 {
 	struct multi_compositor *mc = multi_compositor(xc);
-	if (mc == NULL || !mc->weave.mutex_initialized) {
+	if (mc == NULL || !MW(mc)->mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	bool ok = false;
-	if (mc->weave.out_is_dmabuf) {
+	if (MW(mc)->out_is_dmabuf) {
 		// This caller wants the stage-A OPAQUE_FD kind; the current allocation
 		// is a dma-buf, which cannot be exported as OPAQUE_FD. Nothing this
 		// frame ("nothing yet", #1427 — the client retries); the next submit
 		// reallocates the kind asked for.
-		mc->weave.out_kind_req = 1;
-		if (!mc->weave.out_kind_warned) {
-			mc->weave.out_kind_warned = true;
+		MW(mc)->out_kind_req = 1;
+		if (!MW(mc)->out_kind_warned) {
+			MW(mc)->out_kind_warned = true;
 			U_LOG_W("weave(#1699): client asked for an OPAQUE_FD output over a dma-buf one — reallocating");
 		}
-	} else if (mc->weave.out_fd >= 0 && mc->weave.out_w != 0) {
+	} else if (MW(mc)->out_fd >= 0 && MW(mc)->out_w != 0) {
 		// Hand out the CACHED fd without a dup: the plain weave_get_output
 		// handler sends it (generated out_handles → ipc_send_fds, SCM_RIGHTS
 		// installs the peer's own copy) and never closes it — unchanged by the
@@ -4381,12 +5017,12 @@ comp_multi_weave_export_output(struct xrt_compositor *xc,
 		// (comp_multi_weave_export_output_dmabuf is the opposite contract: its
 		// handler parks and closes what it is given, so stage B hands out one
 		// dup per call.)
-		*out_handle = mc->weave.out_fd;
-		*out_width = mc->weave.out_w;
-		*out_height = mc->weave.out_h;
+		*out_handle = MW(mc)->out_fd;
+		*out_width = MW(mc)->out_w;
+		*out_height = MW(mc)->out_h;
 		ok = true;
 	}
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 	return ok;
 }
 
@@ -4441,7 +5077,8 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 
 	struct multi_compositor *mc = multi_compositor(xc);
 	struct vk_bundle *vk = weave_get_vk(mc);
-	if (mc == NULL || mc->msc == NULL || vk == NULL || in_fd < 0 || out_release_fence_fd == NULL) {
+	if (mc == NULL || mc->msc == NULL || vk == NULL || in_fd < 0 || out_release_fence_fd == NULL ||
+	    weave_unnamed_call_refused(mc, "a submit")) {
 		weave_close_fd(&in_fd);
 		weave_close_fd(&ov_fd);
 		weave_close_fd(&acq_fd);
@@ -4449,21 +5086,24 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 	}
 
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	weave_stage_begin();
 
 	// XR_DXR_lift §6: this submit's lifted rects (valid for exactly one submit).
 	struct weave_lift_set lift;
-	lift.count = comp_multi_weave_lift_take(&mc->weave.lift, &lift.owner, lift.rects);
+	lift.count = comp_multi_weave_lift_take(&MW(mc)->lift, &lift.owner, lift.rects);
 
 	bool ok = false;
 	do {
+		if (!weave_window_pre_submit(vk, mc)) {
+			break; // v27: the window cannot be woven now; its state says why
+		}
 		if (!weave_ensure_engine(vk, mc)) {
 			break;
 		}
 		if (!vk_dmabuf_supported(vk)) {
-			if (!mc->weave.dmabuf_unsupported_warned) {
-				mc->weave.dmabuf_unsupported_warned = true;
+			if (!MW(mc)->dmabuf_unsupported_warned) {
+				MW(mc)->dmabuf_unsupported_warned = true;
 				U_LOG_W(
 				    "weave(#1699): dma-buf submit REFUSED — the service's Vulkan device lacks "
 				    "VK_EXT_external_memory_dma_buf / _image_drm_format_modifier / "
@@ -4479,7 +5119,7 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 		weave_stage_mark(WST_PREV);
 
 		struct comp_multi_weave_linux_slot *in_slot =
-		    weave_cache_acquire(vk, mc, mc->weave.in_slots, in_fd, in, in->width, in->height, "input");
+		    weave_cache_acquire(vk, mc, MW(mc)->in_slots, in_fd, in, in->width, in->height, "input");
 		if (in_slot == NULL) {
 			break;
 		}
@@ -4495,7 +5135,7 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 			use_ov = weave_overlay_gate(mc, stale, overlay->width, overlay->height, 0, exp_w, exp_h);
 		}
 		if (use_ov) {
-			ov_slot = weave_cache_acquire(vk, mc, mc->weave.ov_slots, ov_fd, overlay, overlay->width,
+			ov_slot = weave_cache_acquire(vk, mc, MW(mc)->ov_slots, ov_fd, overlay, overlay->width,
 			                              overlay->height, "overlay");
 			if (ov_slot == NULL) {
 				// Refused before the acquire fence is taken and before the
@@ -4534,10 +5174,12 @@ comp_multi_weave_submit_dmabuf(struct xrt_compositor *xc,
 		}
 		*out_release_fence_fd = release_fd; // the handler owns it: sends + closes it after the reply
 		ok = true;
+		weave_window_post_submit(vk, mc, rect_x, rect_y, rect_w, rect_h, rect_count, rects, flat_rect_count,
+		                         flat_rects);
 	} while (false);
 
 	weave_stage_end(mc, ok);
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 
 	weave_close_fd(&in_fd);
 	weave_close_fd(&ov_fd);
@@ -4553,33 +5195,33 @@ comp_multi_weave_export_output_dmabuf(struct xrt_compositor *xc, struct xrt_weav
 		return false;
 	}
 	out->fd = -1;
-	if (mc == NULL || !mc->weave.mutex_initialized) {
+	if (mc == NULL || !MW(mc)->mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	bool ok = false;
-	if (mc->weave.out_image != VK_NULL_HANDLE && !mc->weave.out_is_dmabuf) {
+	if (MW(mc)->out_image != VK_NULL_HANDLE && !MW(mc)->out_is_dmabuf) {
 		// This caller wants a dma-buf; the current allocation is stage A's
 		// OPAQUE_FD. "Nothing yet" this frame; the next submit reallocates.
-		mc->weave.out_kind_req = 2;
-		if (!mc->weave.out_kind_warned) {
-			mc->weave.out_kind_warned = true;
+		MW(mc)->out_kind_req = 2;
+		if (!MW(mc)->out_kind_warned) {
+			MW(mc)->out_kind_warned = true;
 			U_LOG_W("weave(#1699): client asked for a dma-buf output over an OPAQUE_FD one — reallocating");
 		}
-	} else if (mc->weave.out_is_dmabuf && mc->weave.out_fd >= 0) {
+	} else if (MW(mc)->out_is_dmabuf && MW(mc)->out_fd >= 0) {
 		// A FRESH dup per call: the dma-buf handler parks what it is handed
 		// and closes it after the reply (#1712), while the engine keeps its
 		// own fd for the allocation's lifetime.
-		int fd = fcntl(mc->weave.out_fd, F_DUPFD_CLOEXEC, 0);
+		int fd = fcntl(MW(mc)->out_fd, F_DUPFD_CLOEXEC, 0);
 		if (fd >= 0) {
-			*out = mc->weave.out_dmabuf;
+			*out = MW(mc)->out_dmabuf;
 			out->fd = fd;
 			ok = true;
 		} else {
 			U_LOG_E("weave(#1699): dup(output dma-buf) failed: %s", strerror(errno));
 		}
 	}
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 	return ok;
 }
 
@@ -4590,18 +5232,18 @@ comp_multi_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 {
 	struct multi_compositor *mc = multi_compositor(xc);
 	if (mc == NULL || mc->msc == NULL || rect_count > WEAVE_SCREEN_FLAT_MAX ||
-	    (rect_count > 0 && screen_rects == NULL)) {
+	    (rect_count > 0 && screen_rects == NULL) || weave_unnamed_call_refused(mc, "a flat-region latch")) {
 		return false;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	// SET, not add: the latch is replaced wholesale, and count 0 clears it.
 	for (uint32_t i = 0; i < rect_count; i++) {
-		mc->weave.screen_flat_rects[i] = screen_rects[i];
+		MW(mc)->screen_flat_rects[i] = screen_rects[i];
 	}
-	const bool changed = rect_count != mc->weave.screen_flat_rect_count;
-	mc->weave.screen_flat_rect_count = rect_count;
-	os_mutex_unlock(&mc->weave.mutex);
+	const bool changed = rect_count != MW(mc)->screen_flat_rect_count;
+	MW(mc)->screen_flat_rect_count = rect_count;
+	os_mutex_unlock(&MW(mc)->mutex);
 	if (changed) {
 		// A caller may re-latch the same furniture on every layout pass; log
 		// a change of count only.
@@ -4636,11 +5278,11 @@ comp_multi_weave_snap_window_rect(struct xrt_compositor *xc,
 		return false;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	bool snapped =
-	    xrt_display_processor_vk_snap_window_rect((struct xrt_display_processor_vk *)mc->weave.dp, origin_x,
-	                                              origin_y, target_x, target_y, out_snapped_x, out_snapped_y);
-	os_mutex_unlock(&mc->weave.mutex);
+	    xrt_display_processor_vk_snap_window_rect((struct xrt_display_processor_vk *)MW(mc)->dp, origin_x, origin_y,
+	                                              target_x, target_y, out_snapped_x, out_snapped_y);
+	os_mutex_unlock(&MW(mc)->mutex);
 	return snapped;
 }
 
@@ -4650,13 +5292,25 @@ comp_multi_weave_linux_request_display_mode(struct multi_compositor *mc, bool en
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
+	if (weave_session_kind(mc) == U_WEAVE_SESSION_KIND_OBJECTS) {
+		// v27: the 3D areas its windows declare are this client's only say over
+		// the panel. Accepted and ignored, as the state tracker does.
+		if (!mc->weave_windows->mode_request_logged) {
+			mc->weave_windows->mode_request_logged = true;
+			U_LOG_W(
+			    "weave(v27): a hardware %s request from a client that weaves window objects is ignored: "
+			    "the 3D areas its windows declare are its only say over the panel. Logged once.",
+			    enable_3d ? "3D" : "2D");
+		}
+		return true;
+	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	// The standing wish: read again at engine bring-up if the DP is not there yet.
-	const bool had_pending_2d = mc->weave.dp == NULL && !mc->hardware_display_3d;
+	const bool had_pending_2d = MW(mc)->dp == NULL && !mc->hardware_display_3d;
 	mc->hardware_display_3d = enable_3d;
 	bool ok = true;
-	if (mc->weave.dp != NULL) {
+	if (MW(mc)->dp != NULL) {
 		ok = weave_apply_display_mode_locked(mc, enable_3d, "xrRequestDisplayModeDXR");
 	} else if (enable_3d && had_pending_2d) {
 		U_LOG_W(
@@ -4670,7 +5324,7 @@ comp_multi_weave_linux_request_display_mode(struct multi_compositor *mc, bool en
 		    "weave(#1699): hardware 2D requested before the weave engine exists — recorded, applied when "
 		    "the engine comes up");
 	}
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 	return ok;
 }
 
@@ -4682,9 +5336,9 @@ comp_multi_weave_linux_set_mono_in_2d(struct xrt_compositor *xc, bool mono_in_2d
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
-	mc->weave.mono_in_2d = mono_in_2d;
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
+	MW(mc)->mono_in_2d = mono_in_2d;
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 void
@@ -4695,12 +5349,12 @@ comp_multi_weave_linux_set_overlay_hints(struct xrt_compositor *xc, bool overlay
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
-	mc->weave.overlay_unchanged = overlay_unchanged;
+	os_mutex_lock(&MW(mc)->mutex);
+	MW(mc)->overlay_unchanged = overlay_unchanged;
 	// Out of range (incl. NaN) = not set by the app: the DP's own default.
-	mc->weave.overlay_filter_strength =
+	MW(mc)->overlay_filter_strength =
 	    (filter_strength >= 0.0f && filter_strength <= 1.0f) ? filter_strength : -1.0f;
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 void
@@ -4711,9 +5365,18 @@ comp_multi_weave_linux_set_capture_tag(struct xrt_compositor *xc, const char *ta
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
-	snprintf(mc->weave.capture.tag, sizeof(mc->weave.capture.tag), "%s", tag != NULL ? tag : "");
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
+	if (MW(mc)->win_object) {
+		// v27: one trigger and one set of files per WINDOW, named by the handle
+		// the app created it with, so several windows (and several clients of
+		// one executable) never write the same file:
+		// displayxr_atlas_trigger.<exe>.w<handle> -> displayxr_atlas.<exe>.w<handle>{.input,,.woven}.png
+		snprintf(MW(mc)->capture.tag, sizeof(MW(mc)->capture.tag), "%s.w%" PRIu64, tag != NULL ? tag : "",
+		         MW(mc)->window_id);
+	} else {
+		snprintf(MW(mc)->capture.tag, sizeof(MW(mc)->capture.tag), "%s", tag != NULL ? tag : "");
+	}
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 void
@@ -4724,13 +5387,13 @@ comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc, const struct xr
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	const uint32_t n = (modes != NULL && count > 0) ? (count < 2 ? count : 2) : 0;
 	for (uint32_t i = 0; i < n; i++) {
-		mc->weave.head_modes[i] = modes[i];
+		MW(mc)->head_modes[i] = modes[i];
 	}
-	mc->weave.head_mode_count = n;
-	os_mutex_unlock(&mc->weave.mutex);
+	MW(mc)->head_mode_count = n;
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 //! The bound window as this session's own bind / geometry calls described it
@@ -4740,12 +5403,12 @@ static void
 weave_window_key(const struct multi_compositor *mc, struct u_weave_window_key *out)
 {
 	U_ZERO(out);
-	out->valid = mc->weave.have_geometry && mc->weave.win_w > 0 && mc->weave.win_h > 0;
-	out->window_id = mc->weave.window_bound ? mc->weave.window_id : 0;
-	out->x = mc->weave.win_x;
-	out->y = mc->weave.win_y;
-	out->w = mc->weave.win_w;
-	out->h = mc->weave.win_h;
+	out->valid = MW(mc)->have_geometry && MW(mc)->win_w > 0 && MW(mc)->win_h > 0;
+	out->window_id = MW(mc)->window_bound ? MW(mc)->window_id : 0;
+	out->x = MW(mc)->win_x;
+	out->y = MW(mc)->win_y;
+	out->w = MW(mc)->win_w;
+	out->h = MW(mc)->win_h;
 }
 
 bool
@@ -4778,13 +5441,13 @@ comp_multi_weave_get_published_table(struct xrt_compositor *xc,
 		return false;
 	}
 	weave_window_key(mc, out_key);
-	if (!mc->weave.pub_mutex_initialized) {
+	if (!MW(mc)->pub_mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&mc->weave.pub_mutex);
-	const bool weaves = mc->weave.pub_weaves;
-	*out_table = mc->weave.pub_eff;
-	os_mutex_unlock(&mc->weave.pub_mutex);
+	os_mutex_lock(&MW(mc)->pub_mutex);
+	const bool weaves = MW(mc)->pub_weaves;
+	*out_table = MW(mc)->pub_eff;
+	os_mutex_unlock(&MW(mc)->pub_mutex);
 	return weaves && out_key->valid;
 }
 
@@ -4803,13 +5466,13 @@ comp_multi_weave_get_published_segments(struct xrt_compositor *xc,
 		return false;
 	}
 	weave_window_key(mc, out_key);
-	if (!mc->weave.pub_mutex_initialized) {
+	if (!MW(mc)->pub_mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&mc->weave.pub_mutex);
-	const bool weaves = mc->weave.pub_weaves;
-	*out = mc->weave.pub_segs;
-	os_mutex_unlock(&mc->weave.pub_mutex);
+	os_mutex_lock(&MW(mc)->pub_mutex);
+	const bool weaves = MW(mc)->pub_weaves;
+	*out = MW(mc)->pub_segs;
+	os_mutex_unlock(&MW(mc)->pub_mutex);
 	if (!weaves || out->count == 0 || out->count > XRT_MAX_SEGMENTS) {
 		U_ZERO(out);
 		return false;
@@ -4825,9 +5488,9 @@ comp_multi_weave_set_cursor_request(struct xrt_compositor *xc, const struct xrt_
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
-	comp_multi_weave_cursor_set_request(&mc->weave.cursor, req);
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
+	comp_multi_weave_cursor_set_request(&MW(mc)->cursor, req);
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 void
@@ -4835,12 +5498,12 @@ comp_multi_weave_get_cursor_state(struct xrt_compositor *xc, struct xrt_weave_cu
 {
 	U_ZERO(out_state);
 	struct multi_compositor *mc = multi_compositor(xc);
-	if (mc == NULL || mc->msc == NULL || !mc->weave.mutex_initialized) {
+	if (mc == NULL || mc->msc == NULL || !MW(mc)->mutex_initialized) {
 		return;
 	}
-	os_mutex_lock(&mc->weave.mutex);
-	comp_multi_weave_cursor_get_state(&mc->weave.cursor, out_state);
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
+	comp_multi_weave_cursor_get_state(&MW(mc)->cursor, out_state);
+	os_mutex_unlock(&MW(mc)->mutex);
 }
 
 void
@@ -4855,93 +5518,324 @@ comp_multi_weave_linux_set_cursor_sprite(struct xrt_compositor *xc,
 		return;
 	}
 	weave_ensure_mutex(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	// Latest wins: an unconsumed older carrier is dropped. NULL pixels = the
 	// engine holds this carrier on its GPU (imported by the next submit whose
 	// request names this generation).
 	weave_cursor_drop_parked(mc);
-	if (comp_multi_weave_cursor_stage_texture(&mc->weave.cursor, info, NULL)) {
-		mc->weave.cursor_tex_pending = true;
-		mc->weave.cursor_tex_fd = fd;
-		mc->weave.cursor_tex_is_dmabuf = desc != NULL;
+	if (comp_multi_weave_cursor_stage_texture(&MW(mc)->cursor, info, NULL)) {
+		MW(mc)->cursor_tex_pending = true;
+		MW(mc)->cursor_tex_fd = fd;
+		MW(mc)->cursor_tex_is_dmabuf = desc != NULL;
 		if (desc != NULL) {
-			mc->weave.cursor_tex_desc = *desc;
+			MW(mc)->cursor_tex_desc = *desc;
 		}
-		mc->weave.cursor_tex_w = info->width;
-		mc->weave.cursor_tex_h = info->height;
+		MW(mc)->cursor_tex_w = info->width;
+		MW(mc)->cursor_tex_h = info->height;
 		fd = -1;
 	}
-	os_mutex_unlock(&mc->weave.mutex);
+	os_mutex_unlock(&MW(mc)->mutex);
 	weave_close_fd(&fd);
 }
 
-void
-comp_multi_weave_fini(struct multi_compositor *mc)
+/*!
+ * Tear down the client's CURRENT window state (MW(mc)): the implicit window's
+ * or one window object's. @p keep_pub leaves the published copies' lock alive:
+ * a window object's slot is reused, and a peer session may be reading it.
+ */
+static void
+weave_fini_current(struct multi_compositor *mc, bool keep_pub)
 {
-	if (mc == NULL || !mc->weave.mutex_initialized) {
+	if (!MW(mc)->mutex_initialized) {
 		return;
 	}
 	struct vk_bundle *vk = weave_get_vk(mc);
-	os_mutex_lock(&mc->weave.mutex);
+	os_mutex_lock(&MW(mc)->mutex);
 	// A lift completion deferred to lift_oth finishes first, then the thread
 	// ends: nothing below may run under it.
 	weave_lift_thread_fini(mc);
 	if (vk != NULL) {
-		if (mc->weave.engine_initialized) {
+		if (MW(mc)->engine_initialized) {
 			// Stage B leaves the last frame in flight (and a timed-out stage-A
 			// wait can too) — idle before tearing anything down.
 			weave_queue_wait_idle(vk);
-			mc->weave.fence_pending = false;
+			MW(mc)->fence_pending = false;
 		}
 		// XR_DXR_lift §6: the lifted rects' state (pins, pending snapshots) -- idle above.
-		comp_multi_weave_lift_fini(&mc->weave.lift);
-		comp_multi_weave_capture_release(&mc->weave.capture, vk); // #2207 (idle above)
+		weave_mask_fini(vk, MW(mc)); // v27: a window object's mask image (idle above)
+		comp_multi_weave_lift_fini(&MW(mc)->lift);
+		comp_multi_weave_capture_release(&MW(mc)->capture, vk); // #2207 (idle above)
 		// XR_DXR_cursor_depth v10: the cursor pass + the imported carrier (idle above).
-		comp_multi_weave_cursor_vk_fini(&mc->weave.cursor_vk, vk);
-		weave_slot_release(vk, &mc->weave.cursor_slot);
-		weave_slots_release_all(vk, mc->weave.in_slots);
-		weave_slots_release_all(vk, mc->weave.ov_slots);
+		comp_multi_weave_cursor_vk_fini(&MW(mc)->cursor_vk, vk);
+		weave_slot_release(vk, &MW(mc)->cursor_slot);
+		weave_slots_release_all(vk, MW(mc)->in_slots);
+		weave_slots_release_all(vk, MW(mc)->ov_slots);
 		weave_release_scratch(vk, mc);
 		weave_release_crop(vk, mc);
 		weave_release_output(vk, mc);
-		if (mc->weave.overlay_blend_initialized) {
-			vk_local2d_composite_fini(&mc->weave.overlay_blend, vk);
-			mc->weave.overlay_blend_initialized = false;
+		if (MW(mc)->overlay_blend_initialized) {
+			vk_local2d_composite_fini(&MW(mc)->overlay_blend, vk);
+			MW(mc)->overlay_blend_initialized = false;
 		}
 #ifdef COMP_MULTI_WEAVE_HAVE_SEGMENTS
 		// #2218 item 6: the per-screen DPs + crops (the queue is idle above).
 		weave_segs_free(vk, mc);
 #endif
-		if (mc->weave.dp != NULL) {
-			comp_multi_conv_eyes_retire((uint64_t)(uintptr_t)mc->weave.dp); // its eyes key (roadmap §5.2)
-			xrt_display_processor_destroy(&mc->weave.dp);
-		}
-		if (mc->weave.render_pass != VK_NULL_HANDLE) {
-			vk->vkDestroyRenderPass(vk->device, mc->weave.render_pass, NULL);
-			mc->weave.render_pass = VK_NULL_HANDLE;
+		weave_window_dp_release(MW(mc));
+		if (MW(mc)->render_pass != VK_NULL_HANDLE) {
+			vk->vkDestroyRenderPass(vk->device, MW(mc)->render_pass, NULL);
+			MW(mc)->render_pass = VK_NULL_HANDLE;
 		}
 		weave_destroy_sync_semaphores(vk, mc);
-		if (mc->weave.fence != VK_NULL_HANDLE) {
-			vk->vkDestroyFence(vk->device, mc->weave.fence, NULL);
-			mc->weave.fence = VK_NULL_HANDLE;
+		if (MW(mc)->fence != VK_NULL_HANDLE) {
+			vk->vkDestroyFence(vk->device, MW(mc)->fence, NULL);
+			MW(mc)->fence = VK_NULL_HANDLE;
 		}
-		if (mc->weave.cmd_pool != VK_NULL_HANDLE) {
-			vk->vkDestroyCommandPool(vk->device, mc->weave.cmd_pool, NULL);
-			mc->weave.cmd_pool = VK_NULL_HANDLE;
+		if (MW(mc)->cmd_pool != VK_NULL_HANDLE) {
+			vk->vkDestroyCommandPool(vk->device, MW(mc)->cmd_pool, NULL);
+			MW(mc)->cmd_pool = VK_NULL_HANDLE;
 		}
 	}
 	// fds are process state, not Vulkan state: close them even without a vk.
-	weave_close_fd(&mc->weave.out_fd);
+	weave_close_fd(&MW(mc)->out_fd);
 	weave_cursor_drop_parked(mc);
-	comp_multi_weave_cursor_fini(&mc->weave.cursor);
-	mc->weave.engine_initialized = false;
-	os_mutex_unlock(&mc->weave.mutex);
-	os_mutex_destroy(&mc->weave.mutex);
-	mc->weave.mutex_initialized = false;
-	if (mc->weave.pub_mutex_initialized) {
-		os_mutex_destroy(&mc->weave.pub_mutex);
-		mc->weave.pub_mutex_initialized = false;
+	comp_multi_weave_cursor_fini(&MW(mc)->cursor);
+	MW(mc)->engine_initialized = false;
+	os_mutex_unlock(&MW(mc)->mutex);
+	os_mutex_destroy(&MW(mc)->mutex);
+	MW(mc)->mutex_initialized = false;
+	if (MW(mc)->pub_mutex_initialized && !keep_pub) {
+		os_mutex_destroy(&MW(mc)->pub_mutex);
+		MW(mc)->pub_mutex_initialized = false;
 	}
+}
+
+
+/*
+ *
+ * Window objects: the entry points (contract in comp_multi_private.h).
+ *
+ */
+
+static struct multi_weave_linux_windows *
+weave_windows_ensure(struct multi_compositor *mc)
+{
+	if (mc->weave_windows == NULL) {
+		mc->weave_windows = U_TYPED_CALLOC(struct multi_weave_linux_windows);
+	}
+	return mc->weave_windows;
+}
+
+void
+comp_multi_weave_linux_set_window_pids(struct xrt_compositor *xc, const int32_t *pids, uint32_t count)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || pids == NULL) {
+		return;
+	}
+	struct multi_weave_linux_windows *ww = weave_windows_ensure(mc);
+	if (ww == NULL) {
+		return;
+	}
+	ww->pid_count = 0;
+	for (uint32_t i = 0; i < count && ww->pid_count < ARRAY_SIZE(ww->pids); i++) {
+		if (pids[i] > 0) {
+			ww->pids[ww->pid_count++] = pids[i];
+		}
+	}
+}
+
+/*!
+ * Take a window object down: out of the mask first (so no other thread reaches
+ * it any more), then its whole engine state. The slot is zeroed for the next
+ * create, but for the published copies' lock (see weave_fini_current).
+ */
+static void
+weave_window_teardown(struct multi_compositor *mc, struct multi_weave_linux_window *win)
+{
+	struct multi_weave_linux *w = &win->st;
+	struct multi_weave_linux *prev = mc->weave_cur;
+	mc->weave_cur = w;
+	weave_ensure_mutex(mc);
+	os_mutex_lock(&w->mutex);
+	weave_mask_report(weave_get_vk(mc), mc, w, NULL, true);
+	os_mutex_unlock(&w->mutex);
+	weave_fini_current(mc, true);
+	mc->weave_cur = prev == w ? NULL : prev;
+
+	os_mutex_lock(&w->pub_mutex);
+	const size_t keep_from = offsetof(struct multi_weave_linux, pub_mutex);
+	const size_t keep_to = keep_from + sizeof(w->pub_mutex);
+	memset((char *)w, 0, keep_from);
+	memset((char *)w + keep_to, 0, sizeof(*w) - keep_to);
+	w->pub_mutex_initialized = true;
+	os_mutex_unlock(&w->pub_mutex);
+	win->live = false;
+	u_wl_window_list_source_release();
+}
+
+xrt_result_t
+comp_multi_weave_window_create(struct xrt_compositor *xc,
+                               uint64_t hwnd,
+                               const struct xrt_weave_window_geometry *geometry,
+                               uint32_t *out_window_id)
+{
+	*out_window_id = 0;
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || geometry == NULL) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	if (!u_weave_session_kind_allows(weave_session_kind(mc), U_WEAVE_SESSION_KIND_OBJECTS)) {
+		U_LOG_W(
+		    "weave(v27): window object REFUSED: this client already weaves its implicit window (it bound a "
+		    "window, gave a geometry or submitted without naming one), and a client weaves its one implicit "
+		    "window or window objects, never both");
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	struct multi_weave_linux_windows *ww = weave_windows_ensure(mc);
+	if (ww == NULL) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	struct multi_weave_linux_window *win = NULL;
+	for (uint32_t i = 0; i < XRT_WEAVE_MAX_WINDOWS && win == NULL; i++) {
+		if (!ww->win[i].live) {
+			win = &ww->win[i];
+		}
+	}
+	if (win == NULL) {
+		return XRT_ERROR_WEAVE_WINDOW_LIMIT;
+	}
+	struct multi_weave_linux *w = &win->st;
+	win->live = true;
+	w->win_object = true;
+	w->win_id = ++ww->next_id; // never reused in the client's life
+	// The handle is the window's identity: its XID on X11; on Wayland, where a
+	// client cannot name its window to another process, the token it put on it.
+	w->window_id = hwnd;
+	w->window_bound = true;
+	pthread_mutex_lock(&g_wmask.lock);
+	w->win_order = ++g_wmask.next_order;
+	pthread_mutex_unlock(&g_wmask.lock);
+	// The desktop shell's window list says what can be seen of it (Wayland).
+	u_wl_window_list_source_acquire();
+
+	if (geometry->valid != 0 && geometry->client_w != 0 && geometry->client_h != 0) {
+		struct xrt_weave_logical_origin lo = {0};
+		if (geometry->logical_valid != 0) {
+			lo.valid = true;
+			lo.x = geometry->logical_x;
+			lo.y = geometry->logical_y;
+			lo.scale = geometry->logical_scale;
+		}
+		struct multi_weave_linux *prev = mc->weave_cur;
+		mc->weave_cur = w;
+		(void)comp_multi_weave_set_window_geometry_logical(xc, geometry->origin_x, geometry->origin_y,
+		                                                   geometry->client_w, geometry->client_h,
+		                                                   geometry->display_id, &lo);
+		mc->weave_cur = prev;
+	}
+	U_LOG_W("weave(v27): window object %u created for handle 0x%" PRIx64
+	        " (its own display processor, output, fences and geometry; %u of %u)",
+	        w->win_id, hwnd, (uint32_t)(win - ww->win) + 1, (uint32_t)XRT_WEAVE_MAX_WINDOWS);
+	*out_window_id = w->win_id;
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+comp_multi_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	weave_window_teardown(mc, win);
+	U_LOG_W("weave(v27): window object %u destroyed (its areas are out of the screen's mask)", window_id);
+	return XRT_SUCCESS;
+}
+
+bool
+comp_multi_weave_window_select(struct xrt_compositor *xc, uint32_t window_id)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL) {
+		return false;
+	}
+	mc->weave_cur = &win->st;
+	return true;
+}
+
+bool
+comp_multi_weave_window_submit_empty(struct xrt_compositor *xc, uint32_t window_id)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL) {
+		return false;
+	}
+	struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL) {
+		return false;
+	}
+	struct multi_weave_linux *w = &win->st;
+	struct multi_weave_linux *prev = mc->weave_cur;
+	mc->weave_cur = w;
+	weave_ensure_mutex(mc);
+	mc->weave_cur = prev;
+	os_mutex_lock(&w->mutex);
+	// No 3D area: out of the mask now. Its engine stays up for the next submit.
+	w->win_state = XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY;
+	weave_mask_report(weave_get_vk(mc), mc, w, NULL, false);
+	os_mutex_unlock(&w->mutex);
+	return true;
+}
+
+bool
+comp_multi_weave_window_get_state(struct xrt_compositor *xc,
+                                  uint32_t window_id,
+                                  struct xrt_weave_window_state *out_state)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || out_state == NULL) {
+		return false;
+	}
+	struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL) {
+		return false;
+	}
+	U_ZERO(out_state);
+	out_state->state = win->st.win_state;
+	out_state->geometry_generation = win->st.win_geometry_generation;
+	return true;
+}
+
+void
+comp_multi_weave_fini(struct multi_compositor *mc)
+{
+	if (mc == NULL) {
+		return;
+	}
+	// The window objects the client left behind, then its implicit window.
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	for (uint32_t i = 0; ww != NULL && i < XRT_WEAVE_MAX_WINDOWS; i++) {
+		if (ww->win[i].live) {
+			weave_window_teardown(mc, &ww->win[i]);
+		}
+		if (ww->win[i].st.pub_mutex_initialized) {
+			os_mutex_destroy(&ww->win[i].st.pub_mutex);
+			ww->win[i].st.pub_mutex_initialized = false;
+		}
+	}
+	mc->weave_cur = NULL;
+	weave_fini_current(mc, false);
+	mc->weave_windows = NULL;
+	free(ww);
 }
 
 #endif // XRT_OS_LINUX_DESKTOP

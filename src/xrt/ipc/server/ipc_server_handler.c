@@ -9651,6 +9651,15 @@ ipc_handle_weave_window_create(volatile struct ipc_client_state *ics,
 		g.logical_valid = 0;
 	}
 
+#ifdef XRT_OS_LINUX_DESKTOP
+	// The desktop shell lists a window by its process: the client's own, the
+	// one that opened its connection, and its parent (a multi-process
+	// present-owner maps its windows from another process than it weaves in).
+	const int32_t window_pids[3] = {(int32_t)ics->peer_pid, (int32_t)ics->opener_pid,
+	                                (int32_t)ics->peer_parent_pid};
+	comp_multi_weave_linux_set_window_pids((struct xrt_compositor *)ics->xc, window_pids, 3);
+#endif
+
 	uint32_t id = 0;
 	xret = WEAVE_WINDOW_ENGINE(create)((struct xrt_compositor *)ics->xc, hwnd, &g, &id);
 	if (xret != XRT_SUCCESS) {

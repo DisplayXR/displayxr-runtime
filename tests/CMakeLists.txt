@@ -128,6 +128,8 @@ set(tests
     tests_aux_weave_present_origin
     tests_aux_display_live_rescale
     tests_aux_weave_flat
+    tests_aux_weave_screen_mask
+    tests_aux_wl_window_list
     tests_aux_display_mode_hold
     tests_aux_window_visibility
     tests_aux_window_visibility_report
