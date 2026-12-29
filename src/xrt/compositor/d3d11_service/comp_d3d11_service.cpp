@@ -10,6 +10,7 @@
 #include "comp_d3d11_service.h"
 #include "comp_eye_dp_policy.h"
 #include "comp_failsafe_2d_policy.h"
+#include "comp_mode_lease_policy.h"
 #include "comp_app_snap_policy.h"
 #include "comp_eye_mode_policy.h"
 #include "comp_override_wish_policy.h"
@@ -2269,7 +2270,14 @@ struct ws_command
 	bool mode_want_3d;        //!< hardware state to request
 	bool mode_skip_dp;        //!< don't touch the DP (vendor already moved / a zone wish drives it)
 	const char *mode_tag;     //!< string literal only — the log tag
-	                          /*! @} */
+	//! browser-pvt#473: `xc` needed the panel lease to queue this, so the lease
+	//! is checked again when it is applied (comp_mode_lease_policy.h).
+	bool mode_lease_required;
+	//! What the client asked for, for the denial event if it is dropped then.
+	//! 0xFFFFFFFF / -1 = not a client request, no event.
+	uint32_t mode_req_content;
+	int mode_req_hw;
+	/*! @} */
 };
 
 //! Ring capacity. Drain runs at render cadence (~70 Hz) and the only
@@ -3736,6 +3744,18 @@ service_ws_cmd_submit(struct d3d11_service_system *sys, const struct ws_command 
 	service_ws_cmd_apply(sys, cmd);
 }
 
+static struct comp_mode_transition_key
+ws_cmd_mode_key(const struct ws_command *cmd)
+{
+	struct comp_mode_transition_key k = {};
+	k.requester = cmd->xc;
+	k.target_idx = cmd->mode_target_idx;
+	k.want_3d = cmd->mode_want_3d;
+	k.skip_dp = cmd->mode_skip_dp;
+	k.lease_required = cmd->mode_lease_required;
+	return k;
+}
+
 static bool
 service_ws_cmd_push(struct d3d11_service_system *sys, const struct ws_command *cmd)
 {
@@ -3773,12 +3793,24 @@ service_ws_cmd_push(struct d3d11_service_system *sys, const struct ws_command *c
 	// the render thread drains, and re-asserting the same target is pure
 	// vendor-SDK churn — each one is a synchronous lens hint.
 	if (cmd->type == WS_CMD_MODE_TRANSITION) {
-		for (uint32_t i = 0; i < sys->ws_cmd_count; i++) {
-			const struct ws_command *q = &sys->ws_cmd_ring[(sys->ws_cmd_head + i) % WS_CMD_QUEUE_CAP];
-			if (q->type == WS_CMD_MODE_TRANSITION && q->mode_target_idx == cmd->mode_target_idx &&
-			    q->mode_want_3d == cmd->mode_want_3d && q->mode_skip_dp == cmd->mode_skip_dp) {
+		// Only the NEWEST queued transition counts (browser-pvt#473): merging
+		// into an older one put this request in front of an opposite one queued
+		// in between. The rule is comp_mode_transition_merge().
+		for (uint32_t i = sys->ws_cmd_count; i-- > 0;) {
+			struct ws_command *q = &sys->ws_cmd_ring[(sys->ws_cmd_head + i) % WS_CMD_QUEUE_CAP];
+			if (q->type != WS_CMD_MODE_TRANSITION) {
+				continue;
+			}
+			const struct comp_mode_transition_key newest = ws_cmd_mode_key(q);
+			const struct comp_mode_transition_key next = ws_cmd_mode_key(cmd);
+			const enum comp_mode_merge merge = comp_mode_transition_merge(&newest, &next);
+			if (merge == COMP_MODE_MERGE_KEEP_UNCONDITIONAL) {
+				q->mode_lease_required = false;
+			}
+			if (merge != COMP_MODE_MERGE_NONE) {
 				return true; // already queued — nothing to add
 			}
+			break;
 		}
 	}
 
@@ -6782,7 +6814,9 @@ svc_client_weave_dp_assert_state(struct d3d11_service_compositor *c,
  * callers now ENQUEUE on the S3 ring and the drain at the top of
  * `multi_compositor_render` applies it, on the render thread, under the lock.
  *
- * Returns true when the transition was applied OR accepted for application.
+ * Returns true when the transition was applied OR accepted for application. One
+ * queued with @p lease_required may still be dropped at the drain, if the lease
+ * has moved by then; the client then gets the denial event.
  * Callers that latch a one-shot on the result (deferred-3D, zones tier-1) want
  * exactly that: the request is theirs, made once, whatever the DP later says.
  * The DP's verdict is no longer available synchronously — the lease and veto
@@ -6794,6 +6828,11 @@ svc_client_weave_dp_assert_state(struct d3d11_service_compositor *c,
  *
  * @param skip_dp pass no DP: the hardware is already where we want it (vendor
  *        follow) or a published zone wish owns the panel instead.
+ * @param lease_required the caller only got here because @p c holds the panel
+ *        lease. The lease can move before the drain, so it is checked again
+ *        there (browser-pvt#473).
+ * @param req_content, req_hw the client's own request, for the denial event if
+ *        that check drops it; the defaults mean "no event".
  */
 static bool
 service_request_mode_transition(struct d3d11_service_system *sys,
@@ -6801,7 +6840,10 @@ service_request_mode_transition(struct d3d11_service_system *sys,
                                 uint32_t target_idx,
                                 bool want_3d,
                                 bool skip_dp,
-                                const char *tag)
+                                const char *tag,
+                                bool lease_required = false,
+                                uint32_t req_content = 0xFFFFFFFFu,
+                                int req_hw = -1)
 {
 	if (sys == nullptr) {
 		return false;
@@ -6826,6 +6868,9 @@ service_request_mode_transition(struct d3d11_service_system *sys,
 	cmd.mode_want_3d = want_3d;
 	cmd.mode_skip_dp = skip_dp;
 	cmd.mode_tag = tag; // string literal — outlives the ring
+	cmd.mode_lease_required = lease_required;
+	cmd.mode_req_content = req_content;
+	cmd.mode_req_hw = req_hw;
 	service_ws_cmd_submit(sys, &cmd);
 	return true;
 }
@@ -25469,7 +25514,8 @@ service_apply_pending_mode(struct d3d11_service_system *sys,
 	// veto verdict above is what the client acts on, and it was already decided
 	// here, synchronously, on the client's own thread.
 	(void)xdp;
-	bool landed = service_request_mode_transition(sys, c, target_idx, want_3d, /*skip_dp*/ false, "app_mode");
+	bool landed = service_request_mode_transition(sys, c, target_idx, want_3d, /*skip_dp*/ false, "app_mode",
+	                                              /*lease_required*/ !as_service, req_mode, req_hw);
 	if (!landed) {
 		push_mode_request_denied(c, req_mode, req_hw,
 		                         XRT_DISPLAY_MODE_DENIAL_REASON_DISPLAY_PROCESSOR_REJECTED);
@@ -31204,6 +31250,33 @@ service_scan_teardown_survivors(struct d3d11_service_system *sys,
 }
 
 /*!
+ * #939: the slot of a presenting client other than @p c whose standing wish is
+ * hardware 3D (an explicit hw=1, or a content mode that is 3D), or -1.
+ *
+ * @p c is compared, never dereferenced. Caller holds `sys->render_mutex`.
+ */
+static int
+service_presenting_survivor_wanting_3d(struct d3d11_service_system *sys, const struct d3d11_service_compositor *c)
+{
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	struct xrt_device *head = sys->xsysd != nullptr ? sys->xsysd->static_roles.head : nullptr;
+	for (int i = 0; mc != nullptr && i < D3D11_MULTI_MAX_CLIENTS; i++) {
+		struct d3d11_service_compositor *other = mc->clients[i].compositor;
+		if (!mc->clients[i].active || other == nullptr || other == c ||
+		    !pipeline_slot_presenting(&mc->clients[i])) {
+			continue;
+		}
+		const int32_t wm = other->wish_content_mode.load(std::memory_order_acquire);
+		if (other->wish_hw_3d.load(std::memory_order_acquire) == 1 ||
+		    (wm >= 0 && head != nullptr && (uint32_t)wm < head->rendering_mode_count &&
+		     head->rendering_modes[wm].hardware_display_3d)) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/*!
  * #814 — fail safe to hardware 2D when the client that was holding the panel in
  * hardware 3D goes away.
  *
@@ -31283,24 +31356,7 @@ service_failsafe_hardware_2d_on_teardown(struct d3d11_service_system *sys, struc
 	// stranded by leaving the lens alone.
 	int wants_3d_slot = -1;
 	if (!st.weave_owner_survives) {
-		struct d3d11_multi_compositor *tmc = sys->multi_comp;
-		struct xrt_device *head = sys->xsysd != nullptr ? sys->xsysd->static_roles.head : nullptr;
-		for (int i = 0; tmc != nullptr && i < D3D11_MULTI_MAX_CLIENTS; i++) {
-			struct d3d11_service_compositor *other = tmc->clients[i].compositor;
-			if (!tmc->clients[i].active || other == nullptr || other == c ||
-			    !pipeline_slot_presenting(&tmc->clients[i])) {
-				continue;
-			}
-			const int32_t wm = other->wish_content_mode.load(std::memory_order_acquire);
-			const bool wants_3d =
-			    other->wish_hw_3d.load(std::memory_order_acquire) == 1 ||
-			    (wm >= 0 && head != nullptr && (uint32_t)wm < head->rendering_mode_count &&
-			     head->rendering_modes[wm].hardware_display_3d);
-			if (wants_3d) {
-				wants_3d_slot = i;
-				break;
-			}
-		}
+		wants_3d_slot = service_presenting_survivor_wanting_3d(sys, c);
 	}
 	st.presenting_survivor_wants_3d = wants_3d_slot >= 0;
 
@@ -31583,12 +31639,13 @@ compositor_destroy(struct xrt_compositor *xc)
 			 * request is a queued `WS_CMD_MODE_TRANSITION`, drained on the
 			 * render thread; the drain and this teardown both run under
 			 * `render_mutex`, so they cannot interleave — but nothing orders
-			 * them, and the drain never checks whether the client that queued
-			 * a transition still exists. If that 2D is still in the ring it
+			 * them. The drain drops a gone client's own request only when a
+			 * PRESENTING survivor wants 3D (comp_mode_lease_policy.h); a
+			 * present-owner that has gone quiet is not one. If that 2D is still in the ring it
 			 * will land after everything above. Going through
 			 * `service_request_mode_transition` puts this 3D behind it in the
-			 * same FIFO (the coalescer merges only identical triples, and 3D
-			 * is not 2D), so the last word is 3D either way; with no render
+			 * same FIFO (the coalescer merges only into an identical NEWEST
+			 * entry), so the last word is 3D either way; with no render
 			 * thread to drain, it applies inline instead.
 			 */
 			if (weave_owner_survives) {
@@ -33490,7 +33547,8 @@ weave_force_3d_if_needed(struct d3d11_service_system *sys, struct d3d11_service_
 	// #961: DP first, events after confirmation.
 	// #965/#966: the present-owner submit path must not mutate mode/geometry
 	// inline — it queues the request and returns; the panel owner applies it.
-	bool landed = service_request_mode_transition(sys, c, mode_idx, true, /*skip_dp*/ mask_capable, "weave_3d");
+	bool landed = service_request_mode_transition(sys, c, mode_idx, true, /*skip_dp*/ mask_capable, "weave_3d",
+	                                              /*lease_required*/ true);
 	U_LOG_W("[weave_3d] present-owner: SR was 2D — forcing 3D (mode %u -> %u) so the eye tracker locks%s%s",
 	        prev_idx, mode_idx, mask_capable ? " (panel driven by the published wish)" : "",
 	        landed ? "" : " — DP REJECTED");
@@ -42685,6 +42743,69 @@ svc_ws_synth_press_settle(struct d3d11_multi_compositor *mc)
  *
  */
 
+/*!
+ * browser-pvt#473: may this queued mode transition still be applied? It was
+ * checked against the panel lease when it was queued; the lease may have moved
+ * since. The rule is comp_mode_lease_check(); this reads its inputs, and tells a
+ * requester that is still there that its request was dropped (its standing wish
+ * stays, and is replayed when it gets the panel back).
+ *
+ * The slot table is the authority here, not `state_focused`: that mirrors the
+ * table at 20 Hz. Caller holds render_mutex.
+ */
+static bool
+service_mode_transition_still_allowed(struct d3d11_service_system *sys, const struct ws_command *cmd)
+{
+	if (!cmd->mode_lease_required) {
+		return true;
+	}
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	const int32_t fs = mc != nullptr ? mc->focused_slot : -1;
+	struct d3d11_service_compositor *holder =
+	    (fs >= 0 && fs < D3D11_MULTI_MAX_CLIENTS && mc->clients[fs].active) ? mc->clients[fs].compositor : nullptr;
+
+	struct comp_mode_lease_state st = {};
+	st.lease_required = true;
+	st.workspace_mode = sys->workspace_mode;
+	st.have_holder = holder != nullptr;
+	st.requester_is_holder = holder != nullptr && holder == cmd->xc;
+	st.want_3d = cmd->mode_want_3d;
+	{
+		// A client leaves this list first thing in its teardown, before it can
+		// take render_mutex to give up its slot.
+		std::lock_guard<std::mutex> reg(sys->clients_mutex);
+		for (const struct d3d11_service_compositor *other : sys->all_clients) {
+			if (other == cmd->xc) {
+				st.requester_alive = true;
+				break;
+			}
+		}
+	}
+	if (!st.requester_alive) {
+		st.survivor_wants_3d = service_presenting_survivor_wanting_3d(sys, cmd->xc) >= 0;
+	}
+
+	const enum comp_mode_lease_verdict v = comp_mode_lease_check(&st);
+	if (v == COMP_MODE_LEASE_APPLY) {
+		return true;
+	}
+	U_LOG_W("[lease] queued mode transition dropped (%s, content=%d hw3d=%d): %s",
+	        cmd->mode_tag != nullptr ? cmd->mode_tag : "queued",
+	        cmd->mode_target_idx == UINT32_MAX ? -1 : (int)cmd->mode_target_idx, (int)cmd->mode_want_3d,
+	        v == COMP_MODE_LEASE_DROP_WORKSPACE ? "a workspace controller owns the mode now"
+	        : v == COMP_MODE_LEASE_DROP_MOVED   ? "another client holds the panel now"
+	                                            : "its client left and the panel is not for it to change");
+	// A slotted requester cannot be freed while we hold render_mutex.
+	if (st.requester_alive && multi_comp_find_slot(mc, cmd->xc) >= 0 &&
+	    (cmd->mode_req_content != 0xFFFFFFFFu || cmd->mode_req_hw >= 0)) {
+		push_mode_request_denied(cmd->xc, cmd->mode_req_content, cmd->mode_req_hw,
+		                         v == COMP_MODE_LEASE_DROP_WORKSPACE
+		                             ? XRT_DISPLAY_MODE_DENIAL_REASON_WORKSPACE_OWNS_MODE
+		                             : XRT_DISPLAY_MODE_DENIAL_REASON_NOT_FOCUSED);
+	}
+	return false;
+}
+
 static void
 service_ws_cmd_apply(struct d3d11_service_system *sys, const struct ws_command *cmd)
 {
@@ -42696,11 +42817,16 @@ service_ws_cmd_apply(struct d3d11_service_system *sys, const struct ws_command *
 		struct xrt_device *head = sys->xsysd != NULL ? sys->xsysd->static_roles.head : nullptr;
 		struct xrt_display_processor_d3d11 *xdp = cmd->mode_skip_dp ? nullptr : panel_dp(sys, nullptr);
 		const char *tag = cmd->mode_tag != nullptr ? cmd->mode_tag : "queued";
-		bool landed = apply_mode_transition(sys, head, xdp, cmd->mode_target_idx, cmd->mode_want_3d, tag);
+		const bool allowed = service_mode_transition_still_allowed(sys, cmd);
+		bool landed =
+		    allowed && apply_mode_transition(sys, head, xdp, cmd->mode_target_idx, cmd->mode_want_3d, tag);
 		if (cmd->mode_target_idx != UINT32_MAX) {
 			// No longer pending - unless a newer transition was queued since.
 			uint32_t expected = cmd->mode_target_idx + 1;
 			sys->queued_mode_target_plus1.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+		}
+		if (!allowed) {
+			return; // said above
 		}
 		U_LOG_W("[%s] via=queue applied on the render thread: content=%d hw3d=%d dp=%s landed=%d", tag,
 		        cmd->mode_target_idx == UINT32_MAX ? -1 : (int)cmd->mode_target_idx,

@@ -316,6 +316,7 @@ if(XRT_HAVE_D3D11)
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
 	     tests_comp_override_wish_policy
 	     tests_comp_wish_replay_policy
+	     tests_comp_mode_lease_policy
 	     tests_comp_panel_vote_policy
 	     tests_comp_primary_lens_policy
 	     tests_comp_client_present_policy
@@ -2173,6 +2174,11 @@ if(XRT_HAVE_D3D11)
 	# Pure header, no device.
 	target_include_directories(
 		tests_comp_wish_replay_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# browser-pvt#473 -- the panel lease, checked again when a queued mode
+	# transition is applied, and which queued ones merge. Pure header, no device.
+	target_include_directories(
+		tests_comp_mode_lease_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
 	# #3105 -- when the shared panel DP stops asking for 3D over a flat client.
 	# Pure header, no device.
