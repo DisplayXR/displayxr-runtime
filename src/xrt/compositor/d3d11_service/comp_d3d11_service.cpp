@@ -657,6 +657,42 @@ struct svc_lift_cursor
 	bool logged = false;
 };
 
+//! ADR-067 R2: the index of a client's implicit weave window.
+#define SVC_WEAVE_WINDOW_IMPLICIT 0
+//! ADR-067 R2: weave windows per client. One for now (the implicit window).
+#define SVC_WEAVE_WINDOW_COUNT 1
+
+/*!
+ * ADR-067 (#3059), work package R2: the weave state of ONE window of a client.
+ *
+ * Until ADR-067 a client had exactly one woven window, so this state sat
+ * directly in the client: part in its render block
+ * (@ref d3d11_client_render_resources), part in @ref d3d11_service_compositor.
+ * It is the same state, field for field and under the same locks; only its
+ * address changed. A client still has exactly one window, the implicit one
+ * (@ref SVC_WEAVE_WINDOW_IMPLICIT): the one weave_bind_window binds, and for a
+ * client that never binds, the window of its render block. Every client has
+ * it, also one that never weaves (the view size and the zone wish rects of an
+ * ordinary session live here too).
+ *
+ * Reach it with @ref svc_win0. Each call of svc_win0 is a place that still
+ * assumes one window per client.
+ *
+ * Lifetime: value-initialised with the client (`new d3d11_service_compositor()`),
+ * torn down field by field where the client's state was before:
+ * fini_client_render_resources for what came from the render block,
+ * compositor_destroy for the rest. There is no separate reset: the idle release
+ * and a rebind reset the fields they always did, in place.
+ *
+ * Locks, stated per group below. They are the client's and the system's, not
+ * the window's: `sys->render_mutex`, `sys->immediate_ctx_mutex`,
+ * `c->seg_mutex`. The one lock in here is @ref weave_dp_mutex.
+ * "Own thread" is the client's IPC thread: one connection, calls in order.
+ */
+struct svc_weave_window
+{
+};
+
 struct d3d11_client_render_resources
 {
 	//! Dedicated-thread window (NULL if using external HWND)
@@ -1786,6 +1822,10 @@ struct d3d11_service_compositor
 	//! Per-client render resources (window, swap chain, display processor)
 	struct d3d11_client_render_resources render;
 
+	//! ADR-067 R2: this client's weave windows. Entry @ref SVC_WEAVE_WINDOW_IMPLICIT is
+	//! the implicit window, and the only one for now. See @ref svc_win0.
+	struct svc_weave_window weave_win[SVC_WEAVE_WINDOW_COUNT];
+
 	//! True if the client's atlas content is Y-flipped (GL clients)
 	bool atlas_flip_y;
 
@@ -2131,6 +2171,34 @@ struct d3d11_service_compositor
 	//! XR_DXR_cursor_depth v7 over IPC (ADR-046 Amendment 3 point 6).
 	struct svc_client_cursor_measure cursor_measure;
 };
+
+/*!
+ * ADR-067 R2: the implicit weave window of client @p c, the only one a client
+ * has today. Never NULL for a non-NULL @p c.
+ *
+ * Every call is a place that assumes one window per client. A function that
+ * will serve several windows takes a `struct svc_weave_window *` instead
+ * (@ref svc_client_weave_window gives one by index).
+ */
+static inline struct svc_weave_window *
+svc_win0(struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[SVC_WEAVE_WINDOW_IMPLICIT];
+}
+
+//! @copydoc svc_win0
+static inline const struct svc_weave_window *
+svc_win0(const struct d3d11_service_compositor *c)
+{
+	return &c->weave_win[SVC_WEAVE_WINDOW_IMPLICIT];
+}
+
+//! ADR-067 R2: window @p index of client @p c, or NULL when it has none there.
+static inline struct svc_weave_window *
+svc_client_weave_window(struct d3d11_service_compositor *c, uint32_t index)
+{
+	return (c != nullptr && index < SVC_WEAVE_WINDOW_COUNT) ? &c->weave_win[index] : nullptr;
+}
 
 /*!
  * D3D11 service compositor semaphore (timeline fence).
@@ -8512,8 +8580,9 @@ svc_conv_eyes_retire(const struct xrt_display_processor_d3d11 *dp);
  * Clean up per-client render resources.
  */
 static void
-fini_client_render_resources(struct d3d11_client_render_resources *res)
+fini_client_render_resources(struct d3d11_client_render_resources *res, struct svc_weave_window *ww)
 {
+	(void)ww; // ADR-067 R2: the window state moves here group by group
 	if (res == nullptr) {
 		return;
 	}
@@ -8851,6 +8920,8 @@ svc_transparent_output_resize(struct d3d11_service_system *sys,
  * @param res Output render resources struct
  * @param c   Owning compositor — receives the presenter kind + canvas dims
  *            (#964). May be NULL only on paths that do not present.
+ *            ADR-067 R2: not NULL any more. The failure paths below tear down
+ *            its weave window, and the one caller passes it.
  * @return XRT_SUCCESS on success
  */
 static xrt_result_t
@@ -9453,7 +9524,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		}
 		if (FAILED(hr)) {
 			U_LOG_E("#551 transparent output: shared texture/fence create failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win0(c));
 			return XRT_ERROR_D3D11;
 		}
 		res->transparent_output_w = actual_width;
@@ -9534,7 +9605,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 			U_LOG_E("Failed to create swap chain for client: 0x%08lx", hr);
 		}
 		service_note_device_lost(sys, hr, "init_client_render_resources/swapchain"); // #1002
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win0(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9570,7 +9641,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		    reinterpret_cast<void **>(res->dcomp_device.put()));
 		if (FAILED(hr) || res->dcomp_device.get() == nullptr) {
 			U_LOG_E("DCompositionCreateDevice2 failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win0(c));
 			return XRT_ERROR_D3D11;
 		}
 
@@ -9578,14 +9649,14 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		    res->hwnd, /*topmost*/ TRUE, res->dcomp_target.put());
 		if (FAILED(hr) || res->dcomp_target.get() == nullptr) {
 			U_LOG_E("IDCompositionDevice::CreateTargetForHwnd failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win0(c));
 			return XRT_ERROR_D3D11;
 		}
 
 		hr = res->dcomp_device->CreateVisual(res->dcomp_visual.put());
 		if (FAILED(hr) || res->dcomp_visual.get() == nullptr) {
 			U_LOG_E("IDCompositionDevice::CreateVisual failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win0(c));
 			return XRT_ERROR_D3D11;
 		}
 
@@ -9598,7 +9669,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 		}
 		if (FAILED(hr)) {
 			U_LOG_E("DComp visual setup failed: 0x%08lx", hr);
-			fini_client_render_resources(res);
+			fini_client_render_resources(res, svc_win0(c));
 			return XRT_ERROR_D3D11;
 		}
 	}
@@ -9625,7 +9696,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	if (FAILED(hr)) {
 		service_note_device_lost(sys, hr, "init_client_render_resources/atlas_legacy"); // #1002
 		U_LOG_E("Failed to create atlas texture for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win0(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9633,7 +9704,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	hr = sys->device->CreateShaderResourceView(res->atlas_texture.get(), nullptr, res->atlas_srv.put());
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create atlas SRV for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win0(c));
 		return XRT_ERROR_D3D11;
 	}
 
@@ -9641,7 +9712,7 @@ init_client_render_resources(struct d3d11_service_system *sys,
 	hr = sys->device->CreateRenderTargetView(res->atlas_texture.get(), nullptr, res->atlas_rtv.put());
 	if (FAILED(hr)) {
 		U_LOG_E("Failed to create atlas RTV for client: 0x%08lx", hr);
-		fini_client_render_resources(res);
+		fini_client_render_resources(res, svc_win0(c));
 		return XRT_ERROR_D3D11;
 	}
 	// Fresh atlas storage is undefined — force the layout-change clear to fire
@@ -31679,7 +31750,7 @@ compositor_destroy(struct xrt_compositor *xc)
 
 		// Tear down per-client render resources (window, swap chain, DP,
 		// atlas textures / SRVs / RTVs) while still holding render_mutex.
-		fini_client_render_resources(&c->render);
+		fini_client_render_resources(&c->render, svc_win0(c));
 
 		// workspace_sync_fence: drop the shared D3D11 fence. com_ptr release
 		// drops the fence object; the shared NT handle was DuplicateHandle'd
@@ -31724,7 +31795,7 @@ compositor_destroy(struct xrt_compositor *xc)
 			render_mutex_fair_lock lock(sys);
 			service_failsafe_hardware_2d_on_teardown(sys, c);
 		}
-		fini_client_render_resources(&c->render);
+		fini_client_render_resources(&c->render, svc_win0(c));
 		if (c->workspace_sync_fence_handle != nullptr) {
 			CloseHandle(c->workspace_sync_fence_handle);
 			c->workspace_sync_fence_handle = nullptr;
@@ -37779,7 +37850,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		xrt_result_t mc_ret = multi_compositor_ensure_output(sys);
 		if (mc_ret != XRT_SUCCESS) {
 			U_LOG_E("Workspace mode: failed to create multi-comp output");
-			fini_client_render_resources(&c->render);
+			fini_client_render_resources(&c->render, svc_win0(c));
 			delete c;
 			return mc_ret;
 		}
@@ -37790,7 +37861,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		}
 		if (slot < 0) {
 			U_LOG_E("Workspace mode: max clients (%d) reached", D3D11_MULTI_MAX_CLIENTS);
-			fini_client_render_resources(&c->render);
+			fini_client_render_resources(&c->render, svc_win0(c));
 			delete c;
 			return XRT_ERROR_D3D11;
 		}
