@@ -1119,6 +1119,47 @@ struct svc_weave_window
 	//! the service window (the #1172/#939 ingest-DP case), so the resume must
 	//! put one back there. Render thread only, under render_mutex.
 	bool weave_idle_rebind_panel = false;
+
+	/*
+	 * -- Declared 3D and 2D areas (the dirty-check copies behind the wish mask,
+	 *    and the sticky screen-space flat regions). Under render_mutex. The
+	 *    mask's textures, its publish state and the watchdog stay with the
+	 *    client until they move to the screen (ADR-067 section 6.3). --
+	 */
+
+	struct xrt_rect wish_rects[XRT_MAX_LAYERS]; //!< last rasterized ON (3D) rects (dirty check)
+	uint32_t wish_rect_count;
+
+	//! Last rasterized FLAT (physically-2D) rects: wish = union(ON) - union(flat).
+	//! Dirty-tracked alongside wish_rects — a scroll changes only this list.
+	//! Sized for BOTH sources at once (@ref WEAVE_WISH_MAX_FLAT_RECTS) so a client
+	//! using its full per-submit and sticky budgets never has flat rects silently
+	//! dropped — dropping one leaves that region 3D, which is the safe direction
+	//! but still not what the caller asked for.
+	struct xrt_rect wish_flat_rects[WEAVE_WISH_MAX_FLAT_RECTS];
+	uint32_t wish_flat_rect_count;
+
+	//! STICKY screen-space flat regions (xrWeaveSetScreenFlatRegionsDXR).
+	//! ABSOLUTE PHYSICAL SCREEN px, latched until the next call — converted to
+	//! window-relative and merged into the flat list at raster time.
+	struct xrt_rect weave_screen_flat_rects[IPC_WEAVE_SET_SCREEN_FLAT_RECTS_MAX];
+	uint32_t weave_screen_flat_rect_count;
+	//! #939: while os_monotonic < this, the sticky latch above is NOT merged into
+	//! the published wish. Set by pipeline_rearm_focus_wish when this slot regains
+	//! the panel — a latch it carries at that moment was set while another
+	//! client's window covered it (the browser flattens the whole panel when its
+	//! tab is occluded) and the client re-evaluates ~300 ms after it is uncovered,
+	//! but its first submits publish the stale whole-panel flat and the vendor
+	//! evaluates that to a 2D verdict. Cleared by the client's next
+	//! xrWeaveSetScreenFlatRegionsDXR, or by expiry. 0 = none.
+	int64_t weave_screen_flat_suspended_until_ns;
+
+	//! Window dims the cached raster was SCALED FROM. The mask is published at
+	//! the DP's preferred resolution, not the window's, so a resize changes the
+	//! scale factors while leaving the raw rects identical — without this the
+	//! dirty check would miss it.
+	uint32_t wish_win_w;
+	uint32_t wish_win_h;
 };
 
 struct d3d11_client_render_resources
@@ -2187,8 +2228,6 @@ struct d3d11_service_compositor
 	 * so the term never fires there.
 	 */
 	ID3D11Device *wish_mask_device;
-	struct xrt_rect wish_rects[XRT_MAX_LAYERS]; //!< last rasterized ON (3D) rects (dirty check)
-	uint32_t wish_rect_count;
 	uint64_t zone_publish_seq;  //!< mask content generation (bumped per re-raster)
 	bool zone_published;        //!< a mask is live at the DP (clear on non-zones frames / teardown)
 	bool zone_mask_dp_rejected; //!< DP rejected the publish — tier-1 hardware request owns the panel
@@ -2219,38 +2258,8 @@ struct d3d11_service_compositor
 	 *    path. Reuses everything above — the raster, the staged SRV, the publish
 	 *    channel — and only adds the SUBTRACTIVE (flat) half plus the mask-
 	 *    resolution bookkeeping the per-scroll-frame re-raster needs. ──
+	 *    (ADR-067 R2: those fields are per window now, in svc_weave_window.)
 	 */
-
-	//! Last rasterized FLAT (physically-2D) rects: wish = union(ON) - union(flat).
-	//! Dirty-tracked alongside wish_rects — a scroll changes only this list.
-	//! Sized for BOTH sources at once (@ref WEAVE_WISH_MAX_FLAT_RECTS) so a client
-	//! using its full per-submit and sticky budgets never has flat rects silently
-	//! dropped — dropping one leaves that region 3D, which is the safe direction
-	//! but still not what the caller asked for.
-	struct xrt_rect wish_flat_rects[WEAVE_WISH_MAX_FLAT_RECTS];
-	uint32_t wish_flat_rect_count;
-
-	//! STICKY screen-space flat regions (xrWeaveSetScreenFlatRegionsDXR).
-	//! ABSOLUTE PHYSICAL SCREEN px, latched until the next call — converted to
-	//! window-relative and merged into the flat list at raster time.
-	struct xrt_rect weave_screen_flat_rects[IPC_WEAVE_SET_SCREEN_FLAT_RECTS_MAX];
-	uint32_t weave_screen_flat_rect_count;
-	//! #939: while os_monotonic < this, the sticky latch above is NOT merged into
-	//! the published wish. Set by pipeline_rearm_focus_wish when this slot regains
-	//! the panel — a latch it carries at that moment was set while another
-	//! client's window covered it (the browser flattens the whole panel when its
-	//! tab is occluded) and the client re-evaluates ~300 ms after it is uncovered,
-	//! but its first submits publish the stale whole-panel flat and the vendor
-	//! evaluates that to a 2D verdict. Cleared by the client's next
-	//! xrWeaveSetScreenFlatRegionsDXR, or by expiry. 0 = none.
-	int64_t weave_screen_flat_suspended_until_ns;
-
-	//! Window dims the cached raster was SCALED FROM. The mask is published at
-	//! the DP's preferred resolution, not the window's, so a resize changes the
-	//! scale factors while leaving the raw rects identical — without this the
-	//! dirty check would miss it.
-	uint32_t wish_win_w;
-	uint32_t wish_win_h;
 
 	//! Cached @ref xrt_dp_local_zone_caps. get_local_zone_caps is a vtable call
 	//! into the vendor, so it is taken ONCE per client (first publish) and never
@@ -16154,13 +16163,13 @@ pipeline_rearm_focus_wish(struct d3d11_multi_compositor *mc, int32_t slot, const
 	 * xrWeaveSetScreenFlatRegionsDXR ends the suspension early. */
 	{
 		const int64_t flat_grace_ns = dxr_rearm_2d_grace_ns();
-		if (flat_grace_ns > 0 && nc->weave_screen_flat_rect_count > 0) {
-			nc->weave_screen_flat_suspended_until_ns = (int64_t)os_monotonic_get_ns() + flat_grace_ns;
+		if (flat_grace_ns > 0 && svc_win0(nc)->weave_screen_flat_rect_count > 0) {
+			svc_win0(nc)->weave_screen_flat_suspended_until_ns = (int64_t)os_monotonic_get_ns() + flat_grace_ns;
 			U_LOG_W(
 			    "[pipeline] %s -> slot %d: %u sticky screen-flat rect(s) suspended for %lld ms — latched "
 			    "while this slot was covered; its next flat-regions call or the expiry restores them "
 			    "(#939)",
-			    tag, slot, nc->weave_screen_flat_rect_count, (long long)(flat_grace_ns / 1000000LL));
+			    tag, slot, svc_win0(nc)->weave_screen_flat_rect_count, (long long)(flat_grace_ns / 1000000LL));
 		}
 	}
 	pipeline_rearm_wish(nc, slot, tag);
@@ -25180,16 +25189,16 @@ service_update_zone_wish_mask(struct d3d11_service_system *sys,
 	// the eligibility boundary invalidates resources nothing else in this check
 	// can see.
 	bool dirty = c->wish_mask_tex == nullptr || c->wish_mask_staged_srv == nullptr || c->wish_mask_w != w ||
-	             c->wish_mask_h != h || c->wish_mask_device != mask_dev || c->wish_win_w != win_w ||
-	             c->wish_win_h != win_h || c->wish_rect_count != rect_count ||
-	             c->wish_flat_rect_count != flat_rect_count;
+	             c->wish_mask_h != h || c->wish_mask_device != mask_dev || svc_win0(c)->wish_win_w != win_w ||
+	             svc_win0(c)->wish_win_h != win_h || svc_win0(c)->wish_rect_count != rect_count ||
+	             svc_win0(c)->wish_flat_rect_count != flat_rect_count;
 	for (uint32_t i = 0; !dirty && i < rect_count; i++) {
-		if (memcmp(&c->wish_rects[i], &rects[i], sizeof(rects[i])) != 0) {
+		if (memcmp(&svc_win0(c)->wish_rects[i], &rects[i], sizeof(rects[i])) != 0) {
 			dirty = true;
 		}
 	}
 	for (uint32_t i = 0; !dirty && i < flat_rect_count; i++) {
-		if (memcmp(&c->wish_flat_rects[i], &flat_rects[i], sizeof(flat_rects[i])) != 0) {
+		if (memcmp(&svc_win0(c)->wish_flat_rects[i], &flat_rects[i], sizeof(flat_rects[i])) != 0) {
 			dirty = true;
 		}
 	}
@@ -25322,14 +25331,14 @@ service_update_zone_wish_mask(struct d3d11_service_system *sys,
 
 	mask_ctx->CopyResource(c->wish_mask_staged.get(), c->wish_mask_tex.get());
 
-	memcpy(c->wish_rects, rects, sizeof(rects[0]) * rect_count);
-	c->wish_rect_count = rect_count;
+	memcpy(svc_win0(c)->wish_rects, rects, sizeof(rects[0]) * rect_count);
+	svc_win0(c)->wish_rect_count = rect_count;
 	if (flat_rect_count > 0) {
-		memcpy(c->wish_flat_rects, flat_rects, sizeof(flat_rects[0]) * flat_rect_count);
+		memcpy(svc_win0(c)->wish_flat_rects, flat_rects, sizeof(flat_rects[0]) * flat_rect_count);
 	}
-	c->wish_flat_rect_count = flat_rect_count;
-	c->wish_win_w = win_w;
-	c->wish_win_h = win_h;
+	svc_win0(c)->wish_flat_rect_count = flat_rect_count;
+	svc_win0(c)->wish_win_w = win_w;
+	svc_win0(c)->wish_win_h = win_h;
 	c->zone_publish_seq++; // new wish content generation
 
 	// SHAPE-CHANGE ONLY, plus a 5 s floor. The zones path re-rasters rarely, but
@@ -34216,21 +34225,21 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// client was covered, about to be revised) stays out of the wish until the
 	// client re-sends it or the grace expires.
 	bool sticky_suspended = false;
-	if (c->weave_screen_flat_suspended_until_ns != 0) {
-		if ((int64_t)os_monotonic_get_ns() < c->weave_screen_flat_suspended_until_ns) {
+	if (svc_win0(c)->weave_screen_flat_suspended_until_ns != 0) {
+		if ((int64_t)os_monotonic_get_ns() < svc_win0(c)->weave_screen_flat_suspended_until_ns) {
 			sticky_suspended = true;
 		} else {
-			c->weave_screen_flat_suspended_until_ns = 0;
+			svc_win0(c)->weave_screen_flat_suspended_until_ns = 0;
 			U_LOG_W(
 			    "[weave_wish] sticky screen-flat suspension expired without a new flat-regions call — "
 			    "%u latched rect(s) back in the wish (#939)",
-			    c->weave_screen_flat_rect_count);
+			    svc_win0(c)->weave_screen_flat_rect_count);
 		}
 	}
 	for (uint32_t i = 0;
-	     !sticky_suspended && i < c->weave_screen_flat_rect_count && merged_count < WEAVE_WISH_MAX_FLAT_RECTS;
+	     !sticky_suspended && i < svc_win0(c)->weave_screen_flat_rect_count && merged_count < WEAVE_WISH_MAX_FLAT_RECTS;
 	     i++) {
-		struct xrt_rect r = c->weave_screen_flat_rects[i];
+		struct xrt_rect r = svc_win0(c)->weave_screen_flat_rects[i];
 		r.offset.w -= (int32_t)origin.x;
 		r.offset.h -= (int32_t)origin.y;
 		merged[merged_count++] = r;
@@ -34473,12 +34482,12 @@ comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 
 	// SET, not add: the latch is replaced wholesale, and count 0 clears it.
 	for (uint32_t i = 0; i < rect_count; i++) {
-		c->weave_screen_flat_rects[i] = screen_rects[i];
+		svc_win0(c)->weave_screen_flat_rects[i] = screen_rects[i];
 	}
-	c->weave_screen_flat_rect_count = rect_count;
+	svc_win0(c)->weave_screen_flat_rect_count = rect_count;
 	// #939: the client spoke — whatever pipeline_rearm_focus_wish suspended is
 	// superseded by this call, so the new latch takes effect at once.
-	c->weave_screen_flat_suspended_until_ns = 0;
+	svc_win0(c)->weave_screen_flat_suspended_until_ns = 0;
 	U_LOG_W("[weave_wish] sticky screen flat regions latched: %u rect(s)", rect_count);
 
 	// Apply immediately when a wish is already live, so screen furniture goes flat
@@ -34520,20 +34529,20 @@ comp_d3d11_service_weave_set_screen_flat_regions(struct xrt_compositor *xc,
 		// geometry; only the flat set moved. Force the re-raster: the sticky list
 		// is merged in from a source the dirty check cannot see, so without this
 		// an unchanged rect set would short-circuit to the stale mask.
-		c->wish_win_w = 0;
-		c->wish_win_h = 0;
+		svc_win0(c)->wish_win_w = 0;
+		svc_win0(c)->wish_win_h = 0;
 
 		// Zero-initialised: last_count may legitimately be 0 now (#1203), and a
 		// zero-rect publish is the withdrawal path — nothing reads the array in
 		// that case, but leaving it indeterminate invites a warning and a future
 		// reader's doubt.
 		struct xrt_rect last_rects[XRT_MAX_LAYERS] = {};
-		uint32_t last_count = c->wish_rect_count;
+		uint32_t last_count = svc_win0(c)->wish_rect_count;
 		if (last_count > XRT_MAX_LAYERS) {
 			last_count = XRT_MAX_LAYERS;
 		}
 		for (uint32_t i = 0; i < last_count; i++) {
-			last_rects[i] = c->wish_rects[i];
+			last_rects[i] = svc_win0(c)->wish_rects[i];
 		}
 		// Per-submit flat rects are deliberately NOT reconstructed here: the
 		// cached list is already the MERGED one, so re-merging would double-count
