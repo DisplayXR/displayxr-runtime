@@ -231,7 +231,7 @@ TEST_CASE("weave windows: what a submit does")
 		CHECK(v.state == XRT_WEAVE_WINDOW_STATE_WOVEN);
 		CHECK(v.contributes);
 	}
-	SECTION("a refused display processor is not started again")
+	SECTION("a refused display processor: no screen now, asked again only after the wait")
 	{
 		comp_weave_window_facts f = visible_ready();
 		f.dp = COMP_WEAVE_WINDOW_DP_REFUSED;
@@ -239,6 +239,37 @@ TEST_CASE("weave windows: what a submit does")
 		CHECK(v.state == XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN);
 		CHECK_FALSE(v.start_dp);
 		CHECK_FALSE(v.contributes);
+
+		// The short back-off of a bring-up without a result does not apply to it.
+		f.dp_backoff = false;
+		CHECK_FALSE(comp_weave_window_decide(&f).start_dp);
+
+		f.dp_refused_retry = true;
+		v = comp_weave_window_decide(&f);
+		CHECK(v.state == XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN); // still the truth until one is there
+		CHECK(v.start_dp);
+		CHECK_FALSE(v.contributes);
+
+		// The retry is about a refusal only, and never for a window that would not be woven.
+		f.dp = COMP_WEAVE_WINDOW_DP_STARTING;
+		CHECK_FALSE(comp_weave_window_decide(&f).start_dp);
+		f.dp = COMP_WEAVE_WINDOW_DP_REFUSED;
+		f.hidden = true;
+		CHECK_FALSE(comp_weave_window_decide(&f).start_dp);
+		f.hidden = false;
+		f.display_2d = true;
+		CHECK_FALSE(comp_weave_window_decide(&f).start_dp);
+
+		// 2, 4, 8, 16 s, then 30 s each time.
+		const int64_t s = 1000LL * 1000LL * 1000LL;
+		CHECK(comp_weave_window_refused_wait_ns(0) == 2 * s);
+		CHECK(comp_weave_window_refused_wait_ns(1) == 2 * s);
+		CHECK(comp_weave_window_refused_wait_ns(2) == 4 * s);
+		CHECK(comp_weave_window_refused_wait_ns(3) == 8 * s);
+		CHECK(comp_weave_window_refused_wait_ns(4) == 16 * s);
+		CHECK(comp_weave_window_refused_wait_ns(5) == 30 * s);
+		CHECK(comp_weave_window_refused_wait_ns(1000) == 30 * s);
+		CHECK(comp_weave_window_refused_wait_ns(UINT32_MAX) == 30 * s);
 	}
 	SECTION("a window on no woven screen")
 	{

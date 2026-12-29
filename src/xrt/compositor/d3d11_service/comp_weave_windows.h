@@ -215,7 +215,9 @@ struct comp_weave_window_facts
 {
 	bool gone;      //!< the OS window was destroyed (or its handle is another process's now)
 	bool empty;     //!< this submit declares no 3D area
-	bool hidden;    //!< minimised, cloaked or not shown
+	//! Nobody can see it: minimised, cloaked, not shown, or (ADR-067 R4) covered
+	//! by other windows on every screen that weaves, after the cover dwell.
+	bool hidden;
 	bool no_screen; //!< on no screen that has a display processor
 	//! The display is in 2D by somebody's choice that outranks the session's
 	//! areas: the user switched it to 2D, or a workspace controller owns the mode.
@@ -223,7 +225,30 @@ struct comp_weave_window_facts
 	enum comp_weave_window_dp_state dp;
 	//! A bring-up that left no display processor ended a short while ago: wait before the next.
 	bool dp_backoff;
+	//! The last refusal is old enough to ask the factory again (@ref comp_weave_window_refused_wait_ns).
+	bool dp_refused_retry;
 };
+
+/*!
+ * How long to wait after the @p refusals -th refusal in a row before the
+ * factory is asked again: 2 s, 4 s, 8 s, 16 s, then 30 s each time. A refusal
+ * can be for good (no factory for this screen) or for now (the vendor's
+ * service was not up, the screen was not ready); the engine cannot tell, and
+ * does not ask what the display processor can do. So it asks again, rarely,
+ * for as long as the window keeps submitting 3D areas, and meanwhile reports
+ * FLAT_NO_SCREEN, which is true: no display processor weaves this window now.
+ * The count starts again when a display processor is made, and when the
+ * screens change.
+ */
+static inline int64_t
+comp_weave_window_refused_wait_ns(uint32_t refusals)
+{
+	const int64_t s = 1000LL * 1000LL * 1000LL;
+	if (refusals <= 1) {
+		return 2 * s;
+	}
+	return refusals >= 5 ? 30 * s : (2 * s) << (refusals - 1);
+}
 
 struct comp_weave_window_verdict
 {
@@ -254,7 +279,8 @@ struct comp_weave_window_verdict
  *     submit that would otherwise be woven, so a window object that never
  *     submits a 3D area never has one. A bring-up that ended without one and
  *     without a refusal (the window was not bindable yet) is tried again, but
- *     not on every submit.
+ *     not on every submit. A refused one is FLAT_NO_SCREEN and is asked for
+ *     again after a growing wait (@ref comp_weave_window_refused_wait_ns).
  *
  * Only a woven window contributes to the mask.
  */
@@ -278,6 +304,7 @@ comp_weave_window_decide(const struct comp_weave_window_facts *f)
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D;
 	} else if (f->dp == COMP_WEAVE_WINDOW_DP_REFUSED) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
+		v.start_dp = f->dp_refused_retry;
 	} else if (f->dp == COMP_WEAVE_WINDOW_DP_NONE) {
 		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
 		v.start_dp = !f->dp_backoff;

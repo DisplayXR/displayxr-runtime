@@ -43,6 +43,7 @@
 #include "util/u_file.h"
 #include "util/u_debug.h"
 #include "util/u_window_visibility.h"
+#include "util/u_weave_desktop_win32.h"
 #include "util/u_window_visibility_report.h"
 #include "util/u_setting.h"
 #include "util/u_weave_scope.h"
@@ -1205,6 +1206,13 @@ struct svc_weave_window
 	int32_t obj_y{0};
 	uint32_t obj_w{0};
 	uint32_t obj_h{0};
+	//! ADR-067 R4: its name in the service's desktop tracker (0 = not in it).
+	//! Smaller = older, over all sessions. Written under render_mutex at create.
+	uint64_t obj_owner{0};
+	//! Refusals of its display processor in a row (comp_weave_window_refused_wait_ns).
+	std::atomic<uint32_t> obj_dp_refusals{0};
+	//! The bring-up about to start asks a factory again that refused before.
+	std::atomic<bool> obj_dp_retry{false};
 };
 
 // ADR-067 R2: a window holds a mutex, atomics and COM references. It is made
@@ -2996,6 +3004,33 @@ struct d3d11_service_system
 	//! Timestamp of last workspace render (monotonic ns). Used to throttle renders
 	//! to ~1 per VSync, reducing torn-atlas reads from concurrent client blits.
 	uint64_t last_workspace_render_ns;
+
+	/*!
+	 * @name ADR-067 R4 - one desktop tracker for every woven window object.
+	 *
+	 * Made with the first window object, so only with DXR_WEAVE_MULTI_WINDOW
+	 * on. It knows which part of each window object other windows cover and
+	 * holds one 3D-area mask per screen. The two atomics are read by a
+	 * client's submit with nothing held; the rest is under render_mutex.
+	 * @{
+	 */
+	std::atomic<struct u_weave_desktop_win32 *> weave_desk{nullptr};
+	//! The screen whose mask the window objects' display processors are handed.
+	//! 0 = not known: sessions then publish their own mask, as before R4.
+	std::atomic<uint64_t> weave_desk_screen{0};
+	std::atomic<uint64_t> weave_desk_next_owner{1};
+	//! That screen's mask as last uploaded, on @ref weave_desk_device.
+	wil::com_ptr<ID3D11Texture2D> weave_desk_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_desk_srv;
+	ID3D11Device *weave_desk_device{nullptr};
+	uint32_t weave_desk_w{0};
+	uint32_t weave_desk_h{0};
+	uint64_t weave_desk_seq{0}; //!< the tracker's generation in the texture; 0 = none
+	struct u_wv_rect weave_desk_rect
+	{
+	}; //!< the screen, desktop px
+	std::vector<uint8_t> weave_desk_buf;
+	/*! @} */
 
 	/*!
 	 * @name Phase 3 — `[RENDER]` diagnostic.
@@ -14461,6 +14496,11 @@ pipeline_weave_idle_release_windows(struct d3d11_service_compositor *fc, int64_t
 	}
 	if (released) {
 		svc_objects_pick_carrier(fc, 0); // the next woven submit publishes through it
+		if (fc->sys->weave_desk.load(std::memory_order_acquire) != nullptr) {
+			// ADR-067 R4: the tracker must not go on electing a window whose
+			// display processor is gone.
+			svc_objects_publish_wish(fc->sys, fc, 0);
+		}
 	}
 }
 
@@ -34283,11 +34323,20 @@ service_wish_replay_tick(struct d3d11_service_system *sys, struct d3d11_multi_co
 		wish_st.have_dp = dp != nullptr;
 		wish_st.dp_is_own = dp != nullptr && dp == svc_win_lead(c)->weave_dp;
 
-		const bool standing =
-		    c->zone_published && !c->zone_mask_dp_rejected && comp_override_wish_may_publish(&wish_st) &&
-		    c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp &&
-		    c->hw_override.load(std::memory_order_acquire) != 0 && c->wish_mask_staged_srv != nullptr &&
-		    mask_dev != nullptr && c->wish_mask_device == mask_dev;
+		// ADR-067 R4: a session that carries a screen's mask repeats that one.
+		const bool desk_mask = comp_weave_window_table_uses_objects(&c->weave_tab) &&
+		                       sys->weave_desk_screen.load(std::memory_order_acquire) != 0 &&
+		                       sys->weave_desk.load(std::memory_order_acquire) != nullptr;
+		ID3D11ShaderResourceView *replay_srv =
+		    desk_mask ? sys->weave_desk_srv.get() : c->wish_mask_staged_srv.get();
+		const ID3D11Device *replay_dev = desk_mask ? sys->weave_desk_device : c->wish_mask_device;
+		uint32_t replay_w = desk_mask ? sys->weave_desk_w : c->wish_mask_w;
+		uint32_t replay_h = desk_mask ? sys->weave_desk_h : c->wish_mask_h;
+		const bool standing = c->zone_published && !c->zone_mask_dp_rejected &&
+		                      comp_override_wish_may_publish(&wish_st) &&
+		                      c->weave_asked_3d_dp.load(std::memory_order_acquire) == dp &&
+		                      c->hw_override.load(std::memory_order_acquire) != 0 && replay_srv != nullptr &&
+		                      mask_dev != nullptr && replay_dev == mask_dev;
 		if (!comp_wish_replay_take(&c->wish_replay, standing, now_ns)) {
 			continue;
 		}
@@ -34295,7 +34344,17 @@ service_wish_replay_tick(struct d3d11_service_system *sys, struct d3d11_multi_co
 		HWND wnd = svc_win_lead(c)->weave_hwnd != nullptr ? svc_win_lead(c)->weave_hwnd : c->render.hwnd;
 		RECT cr = {};
 		POINT origin = {0, 0};
-		if (comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		if (desk_mask) {
+			// ADR-067 R4: the screen's mask, anchored on the screen.
+			if (c->weave_union_dp != dp || sys->weave_desk_seq == 0 ||
+			    c->weave_union_key != sys->weave_desk_seq) {
+				continue;
+			}
+			origin.x = sys->weave_desk_rect.left;
+			origin.y = sys->weave_desk_rect.top;
+			cr.right = (LONG)(sys->weave_desk_rect.right - sys->weave_desk_rect.left);
+			cr.bottom = (LONG)(sys->weave_desk_rect.bottom - sys->weave_desk_rect.top);
+		} else if (comp_weave_window_table_uses_objects(&c->weave_tab)) {
 			// ADR-067 R3: the session's union, anchored on its box as it was published.
 			if (c->weave_union_dp != dp || !c->weave_union.any) {
 				continue;
@@ -34309,9 +34368,8 @@ service_wish_replay_tick(struct d3d11_service_system *sys, struct d3d11_multi_co
 			continue;
 		}
 		if (!xrt_display_processor_d3d11_publish_local_zone_mask(
-		        dp, svc_context_for_device(sys, mask_dev), c->wish_mask_staged_srv.get(), c->wish_mask_w,
-		        c->wish_mask_h, (int32_t)origin.x, (int32_t)origin.y, (uint32_t)cr.right, (uint32_t)cr.bottom,
-		        c->zone_publish_seq)) {
+		        dp, svc_context_for_device(sys, mask_dev), replay_srv, replay_w, replay_h, (int32_t)origin.x,
+		        (int32_t)origin.y, (uint32_t)cr.right, (uint32_t)cr.bottom, c->zone_publish_seq)) {
 			// The next submit meets the same refusal and falls back there.
 			comp_wish_replay_disarm(&c->wish_replay);
 		}
@@ -34454,6 +34512,10 @@ struct svc_wish_anchor
 	int32_t x, y;
 	uint32_t w, h;
 	uint64_t key;
+	//! ADR-067 R4: a mask that is already drawn (a screen's), with its size.
+	//! NULL = draw one from the rect lists.
+	ID3D11ShaderResourceView *srv;
+	uint32_t mask_w, mask_h;
 };
 
 /*!
@@ -34551,7 +34613,10 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// submit just updated, so a display processor made while the window is away is
 	// never asked for 3D, and the first submit that touches the primary again
 	// publishes at once.
-	if (svc_win_lead(c)->weave_segs != nullptr &&
+	// ADR-067 R4: a screen's mask is not one window's. It holds exactly what is
+	// on that screen, of every window, so there is nothing to withhold.
+	const bool screen_mask = anchor != nullptr && anchor->srv != nullptr;
+	if (!screen_mask && svc_win_lead(c)->weave_segs != nullptr &&
 	    !comp_d3d11_segments_primary_covered(svc_win_lead(c)->weave_segs)) {
 		svc_win_lead(c)->weave_wish_withheld = true;
 		comp_wish_replay_disarm(&c->wish_replay); // it would repeat the wish withheld here
@@ -34632,9 +34697,16 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 		use_flat_count = flat_rect_count;
 	}
 	uint32_t mask_w = win_w, mask_h = win_h;
-	ID3D11ShaderResourceView *srv =
-	    service_update_zone_wish_mask(sys, c, dp, rects, rect_count, use_flat, use_flat_count, win_w, win_h,
-	                                  &mask_w, &mask_h, anchor != nullptr ? &anchor->key : nullptr);
+	ID3D11ShaderResourceView *srv = nullptr;
+	if (screen_mask) {
+		srv = anchor->srv;
+		mask_w = anchor->mask_w;
+		mask_h = anchor->mask_h;
+	} else {
+		srv =
+		    service_update_zone_wish_mask(sys, c, dp, rects, rect_count, use_flat, use_flat_count, win_w, win_h,
+		                                  &mask_w, &mask_h, anchor != nullptr ? &anchor->key : nullptr);
+	}
 	if (srv == nullptr) {
 		return;
 	}
@@ -36061,6 +36133,340 @@ svc_objects_sticky(struct d3d11_service_system *sys,
 	return n;
 }
 
+/*
+ *
+ * ADR-067 R4 - covered areas, and one mask per screen with one writer.
+ *
+ * The desktop tracker (util/u_weave_desktop_win32.h) knows, for every window
+ * object of every session, which part no other window covers, and holds one
+ * 3D-area mask per screen:
+ *
+ *     mask(screen) = union over woven windows of (uncovered part, cut to its 3D areas - 2D areas)
+ *
+ * A submit reads its window's verdict (seen, hidden, on no woven screen) with
+ * a short lock and never looks at the desktop itself. The mask is drawn on the
+ * tracker's thread, outside render_mutex; under render_mutex it is only
+ * uploaded and handed to ONE display processor, that of the oldest woven
+ * window on the screen, whichever session it belongs to. Every other session
+ * with window objects holds no mask of its own. No display processor is asked
+ * what its lens can do, and the mask has the same size for all of them.
+ *
+ * The screen in question is the one the window objects' display processors
+ * weave (the registry's primary entry). A window's part on another 3D screen is
+ * woven by its per-screen segment display processors as before (XR_DXR_weave
+ * v19), which still take a per-window whole-screen lens request: the tracker
+ * computes those screens' masks too, but nothing can be handed one yet.
+ *
+ */
+
+//! The longest side of a screen's mask, in cells: what a window's mask is capped at.
+#define SVC_DESK_MASK_MAX_CELLS ZONE_WISH_MASK_DEFAULT_MAX
+//! svc_objects_publish_wish: every window of the session is about to go.
+#define SVC_DESK_SKIP_ALL UINT32_MAX
+
+//! The tracker, once the screen whose mask it holds is known. NULL = each session's own mask (R3).
+static inline struct u_weave_desktop_win32 *
+svc_desk(struct d3d11_service_system *sys)
+{
+	return sys->weave_desk_screen.load(std::memory_order_acquire) != 0
+	           ? sys->weave_desk.load(std::memory_order_acquire)
+	           : nullptr;
+}
+
+/*!
+ * Tell the tracker which screens have a display processor, from the registry.
+ * Any thread; takes clients_mutex and the tracker's own lock, nothing else.
+ */
+static void
+svc_desk_sync_screens(struct d3d11_service_system *sys)
+{
+	struct u_weave_desktop_win32 *desk = sys->weave_desk.load(std::memory_order_acquire);
+	if (desk == nullptr) {
+		return;
+	}
+	const struct xrt_system_compositor_info *info = &sys->base.info;
+	const struct xrt_dp_factory_registry *reg = &info->dp_registry;
+	const struct xrt_dp_registry_entry *pe = xrt_dp_registry_primary_entry(reg, info->active_plugin_id);
+	struct u_wd_screen_in in[U_WD_MAX_SCREENS] = {};
+	uint32_t n = 0;
+	uint64_t primary = 0;
+	for (uint32_t e = 0; e < reg->entry_count && e < XRT_DP_REGISTRY_MAX_ENTRIES && n < U_WD_MAX_SCREENS; e++) {
+		const struct xrt_dp_registry_entry *en = &reg->entries[e];
+		if (en->monitor_id == 0 || en->pixel_width == 0 || en->pixel_height == 0) {
+			continue; // no rect to place a window against
+		}
+		in[n].id = en->monitor_id;
+		in[n].rect.left = en->screen_left;
+		in[n].rect.top = en->screen_top;
+		in[n].rect.right = en->screen_left + (int32_t)en->pixel_width;
+		in[n].rect.bottom = en->screen_top + (int32_t)en->pixel_height;
+		in[n].weaves = en->dp_factory_d3d11 != nullptr;
+		if (en == pe && in[n].weaves) {
+			primary = en->monitor_id;
+		}
+		n++;
+	}
+	const bool changed = u_wdw_set_screens(desk, in, n);
+	const uint64_t prev = sys->weave_desk_screen.exchange(primary, std::memory_order_acq_rel);
+	if (!changed && prev == primary) {
+		return;
+	}
+	// Lifecycle: once per change of the screens.
+	U_LOG_W(
+	    "ADR-067: desktop tracker: %u screen(s) in the registry, window objects carry the mask of screen "
+	    "0x%016llx%s",
+	    n, (unsigned long long)primary,
+	    primary == 0 ? " (none with a rect: each session publishes its own mask)" : "");
+	// Other screens: a factory that refused may not refuse now.
+	std::lock_guard<std::mutex> reg_lock(sys->clients_mutex);
+	for (struct d3d11_service_compositor *c : sys->all_clients) {
+		for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			c->weave_win[i].obj_dp_refusals.store(0, std::memory_order_release);
+		}
+	}
+}
+
+/*!
+ * Hand the tracker what the window objects of @p c declare now.
+ *
+ * @param skip_slot a window that is about to lose its display processor (0 =
+ *                  none, SVC_DESK_SKIP_ALL = every window): it neither carries
+ *                  a mask nor has areas in one.
+ * @param now       the masks are up to date when this returns (else the
+ *                  tracker's thread draws them and reports).
+ * @return true when something changed. Caller holds render_mutex.
+ */
+static bool
+svc_desk_declare_client(struct d3d11_service_system *sys,
+                        struct d3d11_service_compositor *c,
+                        uint32_t skip_slot,
+                        bool now)
+{
+	struct u_weave_desktop_win32 *desk = svc_desk(sys);
+	if (desk == nullptr) {
+		return false;
+	}
+	const uint64_t screen = sys->weave_desk_screen.load(std::memory_order_acquire);
+	bool changed = false;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const struct svc_weave_window *w = &c->weave_win[i];
+		if (c->weave_tab.id[i] == 0 || w->obj_owner == 0) {
+			continue;
+		}
+		const bool skip = i == skip_slot || skip_slot == SVC_DESK_SKIP_ALL;
+		struct u_wd_declared d = {};
+		d.woven = !skip && w->obj_contributes;
+		// Its display processor weaves the screen the mask is for.
+		d.carry_screen =
+		    (!skip && w->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY) ? screen : 0;
+		if (d.woven) {
+			for (uint32_t k = 0; k < w->obj_rect_count && d.area_count < U_WSM_MAX_AREAS; k++) {
+				const struct xrt_rect *r = &w->obj_rects[k];
+				d.areas[d.area_count++] = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+			}
+			// More 2D areas than the mask keeps: the rest stay 3D, the side that
+			// never flattens what the caller did not ask to flatten.
+			for (uint32_t k = 0; k < w->obj_flat_count && d.flat_count < U_WSM_MAX_FLAT; k++) {
+				const struct xrt_rect *r = &w->obj_flat[k];
+				d.flat[d.flat_count++] = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+			}
+			struct xrt_rect sticky[SVC_WINDOW_STICKY_MAX];
+			const uint32_t ns = svc_objects_sticky(sys, w, sticky, SVC_WINDOW_STICKY_MAX);
+			for (uint32_t k = 0; k < ns && d.sticky_count < U_WD_MAX_STICKY; k++) {
+				const struct xrt_rect *r = &sticky[k];
+				d.sticky[d.sticky_count++] = {r->offset.w, r->offset.h, r->offset.w + r->extent.w,
+				                              r->offset.h + r->extent.h};
+			}
+		}
+		changed = u_wdw_window_declare(desk, w->obj_owner, &d, now) || changed;
+	}
+	return changed;
+}
+
+/*!
+ * One session's part in a screen's mask: it carries the mask through window
+ * @p carrier_slot's display processor, or (0) it holds none and withdraws what
+ * it still has. Caller holds render_mutex.
+ */
+static void
+svc_desk_publish_client(struct d3d11_service_system *sys,
+                        struct d3d11_service_compositor *c,
+                        uint32_t carrier_slot,
+                        uint32_t skip_slot)
+{
+	svc_objects_pick_carrier(c, skip_slot);
+	struct xrt_display_processor_d3d11 *dp = nullptr;
+	if (carrier_slot != 0 && carrier_slot < COMP_WEAVE_WINDOW_SLOTS && c->weave_tab.id[carrier_slot] != 0 &&
+	    c->weave_win[carrier_slot].obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY) {
+		dp = c->weave_win[carrier_slot].weave_dp;
+	}
+	struct xrt_display_processor_d3d11 *old = c->weave_union_dp;
+	if (dp == nullptr || sys->weave_desk_srv == nullptr || sys->weave_desk_seq == 0) {
+		if (old != nullptr) {
+			service_weave_wish_withdraw(sys, c, old,
+			                            "another session's window carries this screen's mask, or "
+			                            "no window declares a visible 3D area");
+			c->weave_union_dp = nullptr;
+			c->weave_union_key = 0;
+		}
+		return;
+	}
+	// The session's lens calls go through the carrier's display processor.
+	c->weave_carrier.store(carrier_slot, std::memory_order_release);
+
+	// Make before break: the new carrier has the mask before the old one loses it.
+	const bool moved = old != nullptr && old != dp;
+	if (moved) {
+		c->zone_published = false; // nothing stands on the new carrier yet
+		c->weave_union_key = 0;
+	}
+	if (!c->zone_published || c->weave_union_key != sys->weave_desk_seq) {
+		c->zone_publish_seq++; // new content for this display processor
+		const uint32_t sw = (uint32_t)(sys->weave_desk_rect.right - sys->weave_desk_rect.left);
+		const uint32_t sh = (uint32_t)(sys->weave_desk_rect.bottom - sys->weave_desk_rect.top);
+		struct svc_wish_anchor at = {sys->weave_desk_rect.left,
+		                             sys->weave_desk_rect.top,
+		                             sw,
+		                             sh,
+		                             sys->weave_desk_seq,
+		                             sys->weave_desk_srv.get(),
+		                             sys->weave_desk_w,
+		                             sys->weave_desk_h};
+		// The rect list only says "there is a 3D area": the mask is drawn already.
+		struct xrt_rect whole = {};
+		whole.extent.w = (int32_t)sw;
+		whole.extent.h = (int32_t)sh;
+		service_weave_publish_wish(sys, c, dp, nullptr, &whole, 1, nullptr, 0, sw, sh, &at);
+		c->weave_union_key = c->zone_published ? sys->weave_desk_seq : 0;
+	}
+	if (moved) {
+		xrt_display_processor_d3d11_clear_local_zone_mask(old);
+		U_LOG_W(
+		    "[weave_wish] ADR-067: '%s' - the screen's mask moved to another window's display "
+		    "processor (%p -> %p)",
+		    c->slot_app_name, (void *)old, (void *)dp);
+	}
+	c->weave_union_dp = c->zone_published ? dp : nullptr;
+}
+
+/*!
+ * Bring what the display processors hold in line with the tracker: upload the
+ * screen's mask when its content changed, hand it to its one writer, and have
+ * every other session with window objects withdraw. The session that carries
+ * is served first, so the mask is on the new display processor before the old
+ * one loses it.
+ *
+ * @p self (may be NULL): a session to serve even if it has no window object
+ * left; @p skip_slot: its window that is about to lose its display processor.
+ *
+ * Caller holds render_mutex. Runs on the tracker's thread, a client's thread
+ * or the render thread. Cheap when nothing changed: one read of the tracker.
+ */
+static void
+svc_desk_publish(struct d3d11_service_system *sys, struct d3d11_service_compositor *self, uint32_t skip_slot)
+{
+	struct u_weave_desktop_win32 *desk = svc_desk(sys);
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (desk == nullptr || mc == nullptr || service_device_removed(sys)) {
+		return;
+	}
+	const uint64_t screen = sys->weave_desk_screen.load(std::memory_order_acquire);
+	struct u_wdw_screen_info si = {};
+	bool have = u_wdw_screen_read(desk, screen, 0, nullptr, 0, &si) && si.any && si.mask_w != 0 && si.mask_h != 0;
+	if (have && (si.seq != sys->weave_desk_seq || sys->weave_desk_srv == nullptr)) {
+		const size_t cells = (size_t)si.mask_w * si.mask_h;
+		sys->weave_desk_buf.resize(cells);
+		struct u_wdw_screen_info got = {};
+		if (!u_wdw_screen_read(desk, screen, 0, sys->weave_desk_buf.data(), cells, &got) ||
+		    got.mask_w != si.mask_w || got.mask_h != si.mask_h) {
+			return; // the screen changed between the two reads: the tracker reports again
+		}
+		si = got;
+		have = si.any;
+		ID3D11Device *dev = sys->device.get();
+		if (have && (sys->weave_desk_tex == nullptr || sys->weave_desk_w != si.mask_w ||
+		             sys->weave_desk_h != si.mask_h || sys->weave_desk_device != dev)) {
+			sys->weave_desk_srv.reset();
+			sys->weave_desk_tex.reset();
+			sys->weave_desk_seq = 0;
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = si.mask_w;
+			td.Height = si.mask_h;
+			td.MipLevels = 1;
+			td.ArraySize = 1;
+			td.Format = DXGI_FORMAT_R8_UNORM;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			HRESULT hr = dev->CreateTexture2D(&td, nullptr, sys->weave_desk_tex.put());
+			if (SUCCEEDED(hr) && sys->weave_desk_tex != nullptr) {
+				hr = dev->CreateShaderResourceView(sys->weave_desk_tex.get(), nullptr,
+				                                   sys->weave_desk_srv.put());
+			}
+			if (FAILED(hr) || sys->weave_desk_srv == nullptr) {
+				U_LOG_E("ADR-067: the screen mask's texture could not be made: 0x%08lx", hr);
+				sys->weave_desk_srv.reset();
+				sys->weave_desk_tex.reset();
+				have = false;
+			} else {
+				sys->weave_desk_w = si.mask_w;
+				sys->weave_desk_h = si.mask_h;
+				sys->weave_desk_device = dev;
+				// Lifecycle: once per screen size.
+				U_LOG_W("ADR-067: one mask for screen 0x%016llx: %ux%u cells for %dx%d px at %d,%d",
+				        (unsigned long long)screen, si.mask_w, si.mask_h,
+				        (int)(si.rect.right - si.rect.left), (int)(si.rect.bottom - si.rect.top),
+				        (int)si.rect.left, (int)si.rect.top);
+			}
+		}
+		if (have) {
+			// One byte per cell, rows of mask_w bytes.
+			sys->context->UpdateSubresource(sys->weave_desk_tex.get(), 0, nullptr,
+			                                sys->weave_desk_buf.data(), si.mask_w, 0);
+			sys->weave_desk_seq = si.seq;
+			sys->weave_desk_rect = si.rect;
+		}
+	}
+
+	// The one writer: the window the tracker elected, in whichever session.
+	struct d3d11_service_compositor *cc = nullptr;
+	uint32_t cslot = 0;
+	for (int s = 0; have && si.carrier != 0 && s < D3D11_MULTI_MAX_CLIENTS && cc == nullptr; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		for (uint32_t i = 1; o != nullptr && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (o->weave_tab.id[i] != 0 && o->weave_win[i].obj_owner == si.carrier) {
+				cc = o;
+				cslot = i;
+				break;
+			}
+		}
+	}
+	if (cc != nullptr) {
+		svc_desk_publish_client(sys, cc, cslot, cc == self ? skip_slot : 0);
+	}
+	if (self != nullptr && self != cc) {
+		svc_desk_publish_client(sys, self, 0, skip_slot);
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr || o == cc || o == self) {
+			continue;
+		}
+		if (o->weave_union_dp != nullptr && comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			svc_desk_publish_client(sys, o, 0, 0);
+		}
+	}
+}
+
+//! The tracker says a mask, its writer or a verdict changed. Its thread, nothing held.
+static void
+svc_desk_on_change(void *userdata)
+{
+	struct d3d11_service_system *sys = (struct d3d11_service_system *)userdata;
+	render_mutex_fair_lock lock(sys);
+	svc_desk_publish(sys, nullptr, 0);
+}
+
 /*!
  * Publish the lens wish of a session with window objects: one mask for the
  * areas of all its woven windows, through one display processor.
@@ -36070,8 +36476,14 @@ svc_objects_sticky(struct d3d11_service_system *sys,
  * The carrier is the oldest live window that has a display processor
  * (svc_objects_pick_carrier). When it changes, the new one is given the mask
  * before the old one loses it. No display processor is asked what its lens can
- * do, and none but the carrier gets a lens call. Which window is on top is not
- * known here: per-screen union and occlusion are ADR-067 R4.
+ * do, and none but the carrier gets a lens call.
+ *
+ * With the desktop tracker running and the screen known (ADR-067 R4, the usual
+ * case) this only passes on to it: the mask is then the screen's, of every
+ * session's windows, clipped by what covers them (svc_desk_publish). The
+ * session's own union below is what is left when the tracker could not be
+ * started or the registry has no rect for the screen; it does not know which
+ * window is on top.
  *
  * Caller holds render_mutex. Runs on the client's own thread, on a sibling
  * session's thread (a sticky latch for the same OS window), or on the render
@@ -36084,6 +36496,17 @@ svc_objects_sticky(struct d3d11_service_system *sys,
 static void
 svc_objects_publish_wish(struct d3d11_service_system *sys, struct d3d11_service_compositor *c, uint32_t skip_slot)
 {
+	if (svc_desk(sys) != nullptr) {
+		// ADR-067 R4: the screen's mask, of every session's windows, has one
+		// writer. Up to date before this returns: the callers are the edges
+		// (a window stops being woven, a display processor goes away).
+		(void)svc_desk_declare_client(sys, c, skip_slot, /*now*/ true);
+		svc_desk_publish(sys, c, skip_slot);
+		return;
+	}
+	if (skip_slot == SVC_DESK_SKIP_ALL) {
+		skip_slot = 0; // R3: the windows' own teardown withdraws
+	}
 	svc_objects_pick_carrier(c, skip_slot);
 	struct svc_weave_window *lead = svc_win_lead(c);
 	struct xrt_display_processor_d3d11 *dp = nullptr;
@@ -36135,7 +36558,7 @@ svc_objects_publish_wish(struct d3d11_service_system *sys, struct d3d11_service_
 		c->zone_published = false; // nothing stands on the new carrier yet
 		c->weave_union_key = 0;
 	}
-	struct svc_wish_anchor at = {u->x, u->y, u->w, u->h, u->key};
+	struct svc_wish_anchor at = {u->x, u->y, u->w, u->h, u->key, nullptr, 0, 0};
 	service_weave_publish_wish(sys, c, dp, nullptr, u->rects, u->rect_count, u->flat, u->flat_count, u->w, u->h,
 	                           &at);
 	if (moved) {
@@ -36185,10 +36608,20 @@ svc_window_dp_worker(struct d3d11_service_system *sys, struct d3d11_service_comp
 		// start two weavers at once. The windows that are woven do not wait.
 		static std::mutex s_bring_up;
 		std::lock_guard<std::mutex> one(s_bring_up);
+		if (ww->obj_dp_retry.exchange(false, std::memory_order_acq_rel)) {
+			// ADR-067 R4: a refusal is not for good; the factory is asked again.
+			std::lock_guard<std::mutex> guard(ww->weave_dp_mutex);
+			ww->weave_dp_refused = false;
+		}
 		svc_ensure_client_weave_dp(sys, c, ww, /*on_client_thread*/ false);
 	}
 	std::lock_guard<std::mutex> guard(ww->weave_dp_mutex);
 	int next = COMP_WEAVE_WINDOW_DP_NONE;
+	if (ww->weave_dp == nullptr && ww->weave_dp_refused) {
+		ww->obj_dp_refusals.fetch_add(1, std::memory_order_acq_rel);
+	} else if (ww->weave_dp != nullptr) {
+		ww->obj_dp_refusals.store(0, std::memory_order_release);
+	}
 	if (ww->weave_dp != nullptr) {
 		next = COMP_WEAVE_WINDOW_DP_READY;
 		// The idle time of a new display processor starts now, not at the
@@ -36238,19 +36671,28 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 	struct comp_weave_window_facts f = {};
 	f.gone = ww->weave_hwnd_dead;
 	f.empty = empty;
+	bool os_hidden = false; // minimised, cloaked, not shown: it has no place
 	if (!f.gone) {
 		DWORD cloaked = 0;
 		(void)DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-		f.hidden = IsWindowVisible(h) == FALSE || IsIconic(h) != FALSE || cloaked != 0;
+		os_hidden = IsWindowVisible(h) == FALSE || IsIconic(h) != FALSE || cloaked != 0;
 	}
+	// ADR-067 R4: what the desktop tracker last found, read under its short
+	// lock. Covered by other windows on every woven screen (after the dwell) is
+	// hidden; on no screen with a display processor is no screen. No look at
+	// the desktop here, and all of it before any GPU work.
+	struct u_weave_desktop_win32 *desk = f.gone ? nullptr : svc_desk(sys);
+	const enum u_wd_verdict seen =
+	    (desk != nullptr && ww->obj_owner != 0) ? u_wdw_window_verdict(desk, ww->obj_owner) : U_WD_UNKNOWN;
+	f.hidden = os_hidden || seen == U_WD_HIDDEN;
 	// On no monitor at all (dragged fully off the desktop): nothing of it can be
 	// seen, so nothing is woven for it. Decided here, before any GPU work.
 	HMONITOR mon = nullptr;
-	if (!f.gone && !f.hidden) {
+	if (!f.gone && !os_hidden) {
 		mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
 	}
 	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys) ||
-	              (!f.gone && !f.hidden && mon == nullptr);
+	              (!f.gone && !os_hidden && mon == nullptr) || seen == U_WD_NO_SCREEN;
 	// ADR-028: the lens state is not the content recipe. A display held in 2D by
 	// the user (the 2D/3D key: sys->user_display_2d; or a hardware-2D request
 	// the service applied for this client: hw_override 0, which a session with
@@ -36261,18 +36703,30 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 	                                          sys->workspace_mode, client_holds_foreground_override(sys, c));
 	f.dp = (enum comp_weave_window_dp_state)ww->obj_dp.load(std::memory_order_acquire);
 	f.dp_backoff = ww->obj_dp_started_ns != 0 && now_ns - ww->obj_dp_started_ns < SVC_WINDOW_DP_RETRY_NS;
+	f.dp_refused_retry = f.dp == COMP_WEAVE_WINDOW_DP_REFUSED && ww->obj_dp_started_ns != 0 &&
+	                     now_ns - ww->obj_dp_started_ns >=
+	                         comp_weave_window_refused_wait_ns(ww->obj_dp_refusals.load(std::memory_order_acquire));
 	const struct comp_weave_window_verdict v = comp_weave_window_decide(&f);
 
-	// Where it is now. Not while hidden: a minimised window has no place, and
-	// coming back to the same place is not a move.
-	if (!f.gone && !f.hidden) {
+	// Where it is now. Not while minimised or not shown: such a window has no
+	// place, and coming back to the same place is not a move.
+	if (!f.gone && !os_hidden) {
 		RECT cr = {};
 		POINT o = {0, 0};
 		if (GetClientRect(h, &cr) && ClientToScreen(h, &o)) {
-			std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-			(void)comp_weave_window_geometry_note(&ww->obj_geom, (int32_t)o.x, (int32_t)o.y,
-			                                      (uint32_t)(cr.right - cr.left),
-			                                      (uint32_t)(cr.bottom - cr.top), (int32_t)(intptr_t)mon);
+			{
+				std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
+				(void)comp_weave_window_geometry_note(
+				    &ww->obj_geom, (int32_t)o.x, (int32_t)o.y, (uint32_t)(cr.right - cr.left),
+				    (uint32_t)(cr.bottom - cr.top), (int32_t)(intptr_t)mon);
+			}
+			// ADR-067 R4: the tracker follows a window that is dragged from
+			// its submits; it wakes its thread only when the window moved.
+			if (ww->obj_owner != 0) {
+				u_wdw_window_at(sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner,
+				                (int32_t)o.x, (int32_t)o.y, (uint32_t)(cr.right - cr.left),
+				                (uint32_t)(cr.bottom - cr.top));
+			}
 		}
 	}
 
@@ -36287,6 +36741,7 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 			    c->slot_app_name, (void *)h);
 		}
 		ww->obj_dp_started_ns = now_ns;
+		ww->obj_dp_retry.store(f.dp == COMP_WEAVE_WINDOW_DP_REFUSED, std::memory_order_release);
 		ww->obj_dp.store(COMP_WEAVE_WINDOW_DP_STARTING, std::memory_order_release);
 		ww->obj_dp_thread = std::thread(svc_window_dp_worker, sys, c, ww);
 	}
@@ -36297,6 +36752,11 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 		if (changed) {
 			// Its areas leave the session's mask with this submit.
 			render_mutex_fair_lock lock(sys);
+			// ADR-067 R4: and so does its request for the lens of the other
+			// 3D screens it is on; its next woven submit states it again.
+			if (ww->weave_segs != nullptr) {
+				comp_d3d11_segments_set_display_mode(ww->weave_segs, false);
+			}
 			if (ww->obj_contributes) {
 				ww->obj_contributes = false;
 				svc_objects_publish_wish(sys, c, 0);
@@ -36345,6 +36805,13 @@ svc_window_object_note_woven(struct d3d11_service_system *sys,
 	for (uint32_t i = 0; i < ww->obj_flat_count; i++) {
 		ww->obj_flat[i] = flat_rects[i];
 	}
+	if (svc_desk(sys) != nullptr) {
+		// ADR-067 R4: only said here. When it differs from the last submit the
+		// tracker's thread draws the screen's mask outside render_mutex and
+		// hands it over; an unchanged declaration costs one compare.
+		(void)svc_desk_declare_client(sys, c, 0, /*now*/ false);
+		return;
+	}
 	svc_objects_publish_wish(sys, c, 0);
 }
 
@@ -36360,6 +36827,10 @@ svc_window_object_release(struct d3d11_service_compositor *c, uint32_t slot)
 {
 	struct svc_weave_window *ww = &c->weave_win[slot];
 	svc_object_hwnd_note(ww->weave_hwnd, /*live*/ false);
+	if (c->sys != nullptr && ww->obj_owner != 0) {
+		// ADR-067 R4: out of every screen's mask, and what it covered is seen again.
+		u_wdw_window_remove(c->sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner);
+	}
 	svc_objects_dp_going_away(c, ww->weave_dp);
 	svc_weave_window_fini(ww);
 	comp_d3d11_segments_destroy(&ww->weave_segs);
@@ -36385,6 +36856,9 @@ svc_objects_destroy_all(struct d3d11_service_system *sys, struct d3d11_service_c
 		}
 	}
 	render_mutex_fair_lock lock(sys);
+	// ADR-067 R4, make before break: if one of these windows carries a screen's
+	// mask, another session's window has it before this one's display processor goes.
+	svc_objects_publish_wish(sys, c, SVC_DESK_SKIP_ALL);
 	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
 		const uint32_t id = c->weave_tab.id[i];
 		if (id != 0) {
@@ -36455,6 +36929,23 @@ comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
 	ww->weave_hwnd_pid = pid;
 	ww->weave_hwnd_dead = false;
 	svc_object_hwnd_note(h, /*live*/ true);
+	// ADR-067 R4: the desktop tracker starts with the first window object, so
+	// never with DXR_WEAVE_MULTI_WINDOW off. Without it (no memory, no thread)
+	// each session keeps its own mask and no window is ever "covered".
+	struct u_weave_desktop_win32 *desk = sys->weave_desk.load(std::memory_order_acquire);
+	if (desk == nullptr) {
+		desk = u_wdw_create(SVC_DESK_MASK_MAX_CELLS, svc_desk_on_change, sys);
+		sys->weave_desk.store(desk, std::memory_order_release);
+		U_LOG_W("ADR-067: desktop tracker %s (covered areas, one mask per screen)",
+		        desk != nullptr ? "started" : "could NOT be started: each session publishes its own mask");
+	}
+	svc_desk_sync_screens(sys);
+	if (desk != nullptr) {
+		ww->obj_owner = sys->weave_desk_next_owner.fetch_add(1, std::memory_order_acq_rel);
+		if (!u_wdw_window_add(desk, ww->obj_owner, (void *)h)) {
+			ww->obj_owner = 0; // the tracker is full: this window is never "covered" and carries no mask
+		}
+	}
 	c->presenter = PRESENTER_SELF; // as a window bind does (#964)
 	svc_objects_pick_carrier(c, 0);
 	U_LOG_W("ADR-067: '%s' weave window %u created for hwnd=%p (%u live)", c->slot_app_name, id, (void *)h,
@@ -39302,6 +39793,17 @@ system_destroy(struct xrt_system_compositor *xsysc)
 	// system for eyes, and owns a DP + device of its own.
 	svc_lift_destroy(sys);
 
+	// ADR-067 R4: the desktop tracker's thread takes render_mutex in its
+	// callback, so it is stopped here, with nothing held and everything it
+	// reaches still alive.
+	{
+		sys->weave_desk_screen.store(0, std::memory_order_release);
+		struct u_weave_desktop_win32 *desk = sys->weave_desk.exchange(nullptr, std::memory_order_acq_rel);
+		u_wdw_destroy(&desk);
+		sys->weave_desk_srv.reset();
+		sys->weave_desk_tex.reset();
+	}
+
 	/*
 	 * #918: stop the bridge BEFORE the multi-compositor goes, and before either
 	 * device does. `quiesce` stops submissions, joins the watchdog and drains
@@ -41983,7 +42485,7 @@ comp_d3d11_service_refresh_segment_screens(struct xrt_system_compositor *xsysc, 
 
 	// Lifetime: a compositor found in all_clients under clients_mutex stays
 	// whole (compositor_destroy leaves the list first). seg_mutex is a leaf.
-	std::lock_guard<std::mutex> reg_lock(sys->clients_mutex);
+	std::unique_lock<std::mutex> reg_lock(sys->clients_mutex);
 	for (struct d3d11_service_compositor *c : sys->all_clients) {
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
 		const struct xrt_screen_list *old = c->seg_screens;
@@ -42097,6 +42599,10 @@ comp_d3d11_service_refresh_segment_screens(struct xrt_system_compositor *xsysc, 
 		memset(&none, 0, sizeof(none));
 		(void)comp_segments_publish(&c->seg_pub, &none);
 	}
+	reg_lock.unlock();
+	// ADR-067 R4: the window objects' tracker learns of a screen that came,
+	// went or changed, and judges every window again (takes clients_mutex itself).
+	svc_desk_sync_screens(sys);
 }
 
 /*
