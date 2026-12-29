@@ -15,9 +15,11 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
 3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: count and scale together, because
    count often costs more than pixels. The count is lowered only for a scene whose lighter levels have been looked at:
    levels made by dropping splats can leave dark specks, and then only the scale moves. Never save time with fewer views, a flat picture, less depth or tracking.
-4. **Lowering must pay.** If the frame interval does not improve in proportion to the work removed, the GPU's pixels
-   are not the limit (CPU, video decoding, a display paced at 30 Hz). Go back up, hold, and retry only after a growing
-   wait. Softer and still slow is the worst result.
+4. **Lowering should pay (a goal, not yet a rule).** If the frame interval does not improve although work was removed,
+   the GPU's pixels are not the limit (CPU, video decoding, a display paced at 30 Hz), and softer and still slow is the
+   worst result. Automatic judgements of this kept failing in simulation: windows measured during a load ramp or just
+   after a scroll, and several small gains in a row read as no gain. So they stay off by default until a device shows
+   that they help. The proven rule is the default: lower on repeated misses, raise only by trial.
 5. **Floor.** The render scale never goes below 0.5 of the window per axis. Below that the fine disparity is lost
    before the picture looks soft.
 6. **Target.** 60 Hz, also on a faster panel. If the device cannot reach it, the steadiest rate it can hold is better
@@ -25,7 +27,7 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
 7. **Calm.** A large miss takes one large step, so that the first impression is right. Otherwise down after repeated misses; up only as a trial, with a wait that doubles after each failure. Both eyes
    change in the same frame. Text, menus and 2D stay at full resolution.
 8. **Do not measure** while loading or streaming, during a reveal or transition, while covered or in the background,
-   just after a resume, a 2D/3D switch or a refresh-rate change, and drop single hitches.
+   just after a resume, a 2D/3D switch, a refresh-rate change or a scroll, and drop single hitches.
 9. **Remember, but not forever.** The state survives a scene change and an app restart, and expires after a day: a
    device that was hot must not stay soft when it is cool. Only a scale that held the target for a while is
    remembered, never the lowest one tried, and nothing from the first half minute after a load: a mobile GPU can take
