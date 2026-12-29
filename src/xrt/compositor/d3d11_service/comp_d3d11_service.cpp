@@ -58,6 +58,7 @@
 // #1580: the ONE per-view camera every layer type is projected through.
 #include "util/comp_layer_view_camera.h"
 #include "util/comp_dp_factory.h"
+#include "util/comp_commit_anchor.h"
 #include "util/comp_weave_present_feedback.h" // XR_DXR_weave v21 on the Windows present-owner route
 #include "util/comp_weave_next_display.h"     // XR_DXR_weave v23: the next submit's display time
 
@@ -1422,6 +1423,21 @@ struct d3d11_service_compositor
 	//! than added to it — a "sleep the remainder" schedule drifts past one
 	//! period and lands the presenter at half rate.
 	int64_t pace_deadline_ns;
+
+	/*!
+	 * The other way to pace a commit (`DXR_COMMIT_PACE=3`): released by the
+	 * weave tick that takes the client's frame, not by a schedule of its own.
+	 * Written by the render thread (ticks, only while this client is the one
+	 * presented) and the client's IPC thread. A leaf lock.
+	 */
+	struct
+	{
+		std::mutex mutex;
+		std::condition_variable cv;
+		struct comp_commit_anchor a;
+		//! Commits of this 10 s window: waited for their tick, came after it, paced by the schedule.
+		uint32_t waited, late, unanchored;
+	} anchor;
 
 	//! #2245 (ADR-047 Amendment 9): the refresh rate this client is paced at —
 	//! its window's majority screen's (svc_client_update_screen_hz, its IPC
@@ -10753,6 +10769,90 @@ compositor_predict_frame_cap_multiplier(struct d3d11_service_compositor *c)
 	return 1;
 }
 
+//! Render thread: this tick's weave has just taken @p c's newest frame.
+static inline void
+svc_commit_anchor_tick(struct d3d11_service_compositor *c)
+{
+	{
+		std::lock_guard<std::mutex> lk(c->anchor.mutex);
+		comp_commit_anchor_tick(&c->anchor.a, os_monotonic_get_ns());
+	}
+	c->anchor.cv.notify_all();
+}
+
+//! Render thread: the weave of that tick starts, on the frame of @p lag ticks before.
+static inline void
+svc_commit_anchor_weave(struct d3d11_service_compositor *c, uint32_t lag)
+{
+	std::lock_guard<std::mutex> lk(c->anchor.mutex);
+	comp_commit_anchor_weave(&c->anchor.a, os_monotonic_get_ns(), lag);
+}
+
+//! One commit and the tick it was paced by.
+struct svc_anchored_commit
+{
+	enum comp_commit_anchor_verdict verdict; //!< IDLE: not paced yet
+	uint64_t ready_ns;                       //!< the frame could be woven
+	uint64_t tick_ns;                        //!< the tick that took it, or that it came too late for
+};
+
+/*!
+ * The client's IPC thread, at the end of a commit: hold it until the render
+ * thread's weave has taken the frame (see comp_commit_anchor.h). The wait is
+ * bounded (#925): a render thread that stops ticking costs one wait of two
+ * periods, after which the client is paced by the schedule again.
+ */
+static struct svc_anchored_commit
+svc_commit_anchor_wait(struct d3d11_service_compositor *c, uint64_t period_ns, bool allowed)
+{
+	struct svc_anchored_commit r = {};
+	std::unique_lock<std::mutex> lk(c->anchor.mutex);
+	struct comp_commit_anchor *a = &c->anchor.a;
+	r.ready_ns = os_monotonic_get_ns();
+	if (allowed) {
+		r.verdict = comp_commit_anchor_arrive(a, r.ready_ns, period_ns);
+	} else {
+		comp_commit_anchor_leave(a);
+	}
+	if (r.verdict == COMP_COMMIT_ANCHOR_JOIN || r.verdict == COMP_COMMIT_ANCHOR_WAIT) {
+		const uint64_t limit_ns = std::min<uint64_t>(2 * period_ns, 100 * (uint64_t)U_TIME_1MS_IN_NS);
+		(void)c->anchor.cv.wait_for(lk, std::chrono::nanoseconds(limit_ns),
+		                            [a] { return comp_commit_anchor_ticked(a); });
+		if (!comp_commit_anchor_release(a)) {
+			r.verdict = COMP_COMMIT_ANCHOR_IDLE;
+		}
+	}
+	r.tick_ns = a->tick_ns;
+	switch (r.verdict) {
+	case COMP_COMMIT_ANCHOR_IDLE: c->anchor.unanchored++; break;
+	case COMP_COMMIT_ANCHOR_LATE: c->anchor.late++; break;
+	case COMP_COMMIT_ANCHOR_JOIN:
+	case COMP_COMMIT_ANCHOR_WAIT: c->anchor.waited++; break;
+	}
+	return r;
+}
+
+//! How a client's commit is paced (`DXR_COMMIT_PACE`).
+enum svc_commit_pace
+{
+	SVC_COMMIT_PACE_OFF = 0,
+	SVC_COMMIT_PACE_SCHEDULE = 1, //!< a period after the last one, on the client's own schedule
+	SVC_COMMIT_PACE_CLOCK = 2,    //!< the next tick of the compositor clock
+	SVC_COMMIT_PACE_ANCHORED = 3, //!< the weave tick that takes the frame; else the schedule
+};
+
+static enum svc_commit_pace
+svc_commit_pace_mode(void)
+{
+	static int mode = -1;
+	if (mode < 0) {
+		const char *e = getenv("DXR_COMMIT_PACE");
+		const bool given = e != nullptr && e[0] >= '0' && e[0] <= '3';
+		mode = given ? e[0] - '0' : SVC_COMMIT_PACE_SCHEDULE;
+	}
+	return (enum svc_commit_pace)mode;
+}
+
 /*!
  * Render thread, once per weave that shows @p c: if the client has committed a
  * new frame since the last weave, record how long after its xrWaitFrame this
@@ -12117,6 +12217,37 @@ multi_compositor_unregister_client(struct d3d11_service_system *sys,
 }
 
 /*!
+ * One line per client whose commits are anchored to the weave (nothing by
+ * default). Render thread, render_mutex not held.
+ */
+static void
+svc_commit_pace_diag(struct d3d11_service_system *sys)
+{
+	if (svc_commit_pace_mode() != SVC_COMMIT_PACE_ANCHORED || sys->multi_comp == nullptr) {
+		return;
+	}
+	render_mutex_fair_lock lock(sys); // keeps the clients alive
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *c =
+		    sys->multi_comp->clients[s].active ? sys->multi_comp->clients[s].compositor : nullptr;
+		if (c == nullptr) {
+			continue;
+		}
+		uint32_t waited, late, unanchored, lag;
+		{
+			std::lock_guard<std::mutex> lk(c->anchor.mutex);
+			waited = c->anchor.waited;
+			late = c->anchor.late;
+			unanchored = c->anchor.unanchored;
+			lag = c->anchor.a.lag;
+			c->anchor.waited = c->anchor.late = c->anchor.unanchored = 0;
+		}
+		U_LOG_W("[RENDER] client=%p pid=%ld commit_on_tick=%u commit_after_tick=%u commit_unanchored=%u slot_lag=%u",
+		        (void *)c, c->client_pid, waited, late, unanchored, lag);
+	}
+}
+
+/*!
  * Phase 3 — emit `[RENDER]` once per 10s window from the capture thread (the
  * only single-reader site so no exchange race). Resets all counters at emit.
  */
@@ -12278,6 +12409,8 @@ emit_render_diag_if_window_elapsed(struct d3d11_service_system *sys)
 		std::lock_guard<std::mutex> lk(sys->render_diag_last_mutex);
 		sys->render_diag_last = d;
 	}
+
+	svc_commit_pace_diag(sys);
 
 	sys->render_diag_window_start_ns.store(now_ns, std::memory_order_relaxed);
 }
@@ -18068,6 +18201,10 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		pipeline_return_app_grant(mc, fc, kind); // #939: nothing presented — keep the slot
 		return;
 	}
+	// The tick the client's commit is released on: what it publishes from here on
+	// is the next weave's.
+	svc_commit_anchor_tick(fc);
+	uint32_t slot_lag = 0;
 	// #939: deliberately NOT under immediate_ctx_mutex. The black-tile race was
 	// a present-owner's weave (alpha gate reading the bound target back) against
 	// a sibling's commit blits; this path has no such read-back, and holding the
@@ -18141,6 +18278,11 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 			pipeline_segments_keepalive(fc); // #2244
 			pipeline_return_app_grant(mc, fc, kind);
 			return;
+		}
+		uint64_t slot_seq = 0;
+		if (comp_xbridge_slot_seq(sys->xbridge, comp_xbridge_get_weave_slot(sys->xbridge), &slot_seq) &&
+		    slot_seq <= sys->split_seq) {
+			slot_lag = (uint32_t)(sys->split_seq - slot_seq);
 		}
 	} else if (sys->split_active) {
 		// #3118: nothing crosses for this presenter. The slots the bridge
@@ -18221,6 +18363,7 @@ pipeline_default_policy_render(struct d3d11_service_system *sys,
 		 * to whatever the panel last measured.
 		 */
 		svc_pdt_sample(fc);
+		svc_commit_anchor_weave(fc, slot_lag);
 		if (weave_lat != nullptr) {
 			// Before the horizon below: the known terms of a chain that is
 			// gone say nothing about this one.
@@ -30365,20 +30508,28 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 		const int64_t pace_period_ns = (int64_t)(1e9 / (pace_hz > 0.0f ? pace_hz : 60.0f));
 		// DXR_COMMIT_PACE=0 turns the backpressure off (A/B lever, and the
 		// escape hatch if a client turns out to need to run free).
-		static int pace_on = -1;
-		if (pace_on < 0) {
-			const char *e = getenv("DXR_COMMIT_PACE");
-			pace_on = (e == nullptr || e[0] == 0) ? 1 : (e[0] - '0');
-			if (pace_on < 0 || pace_on > 2) {
-				pace_on = 1;
-			}
+		const enum svc_commit_pace pace = svc_commit_pace_mode();
+		/*
+		 * The schedule below starts at whatever moment the client's first commit
+		 * came and advances by the NOMINAL period, so where in the refresh a
+		 * client is released (and woken) is arbitrary and drifts against the
+		 * weave. Anchored, the weave tick that takes the frame releases it. Only
+		 * the client being presented has ticks. Under a workspace controller
+		 * it stays on the schedule (one compose shows every client's newest frame,
+		 * and has no tick per client), and an app that presents or weaves itself has its own pace.
+		 */
+		struct svc_anchored_commit anchored = {};
+		if (pace == SVC_COMMIT_PACE_ANCHORED) {
+			anchored = svc_commit_anchor_wait(c, (uint64_t)pace_period_ns, !sys->workspace_mode);
 		}
-		if (pace_on == 2) {
+		if (anchored.verdict != COMP_COMMIT_ANCHOR_IDLE) {
+			c->pace_deadline_ns = 0; // the schedule starts afresh when it is needed again
+		} else if (pace == SVC_COMMIT_PACE_CLOCK) {
 			// Legacy shape: tick-align on DWM's compositor clock, every
 			// commit, unconditionally — what the per-client Present path did
 			// for years. Bounded by the helper's 4-100 ms clamp (#925).
 			(void)late_weave_wait_compositor_clock((double)pace_period_ns);
-		} else if (pace_on) {
+		} else if (pace != SVC_COMMIT_PACE_OFF) {
 			const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 			if (c->pace_deadline_ns == 0 || now_ns > c->pace_deadline_ns + pace_period_ns) {
 				c->pace_deadline_ns = now_ns + pace_period_ns; // (re)sync
