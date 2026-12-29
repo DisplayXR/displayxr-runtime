@@ -526,6 +526,10 @@ handle_non_null(struct oxr_instance *inst, struct oxr_logger *log, const char *n
 	ENTRY_IF_EXT(xrWeaveSnapWindowGridDXR, DXR_weave);
 	ENTRY_IF_EXT(xrWeaveSetScreenFlatRegionsDXR, DXR_weave);
 	ENTRY_IF_EXT(xrWeaveExportIpcConnectionDXR, DXR_weave);
+	ENTRY_IF_EXT(xrCreateWeaveWindowDXR, DXR_weave);
+	ENTRY_IF_EXT(xrDestroyWeaveWindowDXR, DXR_weave);
+	ENTRY_IF_EXT(xrWeaveWindowSnapRectDXR, DXR_weave);
+	ENTRY_IF_EXT(xrWeaveWindowSetScreenFlatRegionsDXR, DXR_weave);
 #endif
 #ifdef OXR_HAVE_DXR_lift
 	ENTRY_IF_EXT(xrGetLiftPropertiesDXR, DXR_lift);

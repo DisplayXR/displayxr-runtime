@@ -7776,6 +7776,11 @@ oxr_session_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 	// ADR-061 arm 2: the compositor's share tap must not reach the link past here.
 	oxr_service_link_session_fini(sess);
 
+#ifdef OXR_HAVE_DXR_weave
+	// ADR-067: the weave windows (children) are already destroyed.
+	oxr_weave_window_session_fini(sess);
+#endif
+
 #ifdef OXR_HAVE_DXR_lift
 	// ADR-049: the lift streams (children) are already destroyed; close the
 	// in-process session's service link behind them.

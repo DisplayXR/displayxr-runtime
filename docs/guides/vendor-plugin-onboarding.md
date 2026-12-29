@@ -449,7 +449,9 @@ That is the whole implementation, and it needs no other new mechanism:
   region granularity;
 - `publish_local_zone_mask` → the runtime hands you a per-pixel wish mask
   **already anchored in panel pixels** (`screen_x/y/w/h`); quantise to your
-  cells and push the region over your sideband channel;
+  cells and push the region over your sideband channel. You get the same mask whatever grid you
+  report, and **you alone** decide what the hardware does with it: a whole-panel lens reduces it to
+  one state here, never the runtime or the app (ADR-027 Decision 6, amendment of 2026-12-29);
 - `process_atlas` → write the packed frame into the canvas, which is already at
   window resolution with your declared tile geometry;
 - `snap_window_rect` → return the nearest placement your lens phase / cell grid

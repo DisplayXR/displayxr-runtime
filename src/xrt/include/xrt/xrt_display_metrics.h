@@ -168,6 +168,65 @@ struct xrt_weave_display_time
 };
 
 /*!
+ * The most weave windows one session may have (XR_WEAVE_MAX_WINDOWS_DXR,
+ * XR_DXR_weave spec v27, ADR-067).
+ *
+ * @ingroup xrt_iface
+ */
+#define XRT_WEAVE_MAX_WINDOWS 8
+
+/*!
+ * What a submit for one weave window did. The values are the public
+ * XrWeaveWindowStateDXR's, pinned where the state tracker converts them.
+ *
+ * @ingroup xrt_iface
+ */
+enum xrt_weave_window_state_kind
+{
+	XRT_WEAVE_WINDOW_STATE_NONE = 0, //!< never submitted; not a public value
+	XRT_WEAVE_WINDOW_STATE_WOVEN = 1,
+	XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN = 2,
+	XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN = 3,
+	XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY = 4,
+	XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET = 5,
+	XRT_WEAVE_WINDOW_STATE_FLAT_GONE = 6,
+	XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY = 7,
+};
+
+/*!
+ * The outcome of a weave window's last submit. POD for the IPC wire.
+ *
+ * @ingroup xrt_iface
+ */
+struct xrt_weave_window_state
+{
+	uint32_t state; //!< enum xrt_weave_window_state_kind
+	uint32_t reserved;
+	uint64_t geometry_generation; //!< changes when the window moved, resized or changed screen
+};
+
+/*!
+ * The client-area geometry a weave window is created with: the arguments of
+ * weave_set_window_geometry in one POD for the IPC wire. valid 0 = the caller
+ * gave none (the service reads it off the window handle where it can).
+ *
+ * @ingroup xrt_iface
+ */
+struct xrt_weave_window_geometry
+{
+	uint32_t valid;
+	int32_t origin_x;
+	int32_t origin_y;
+	uint32_t client_w;
+	uint32_t client_h;
+	int32_t display_id;
+	uint32_t logical_valid;
+	int32_t logical_x;
+	int32_t logical_y;
+	float logical_scale;
+};
+
+/*!
  * The texture carrier's description (XrCursorDepthWeaveSpriteDXR with kind
  * TEXTURE); the shared handle travels beside it. Sent only on a sprite change.
  *

@@ -759,6 +759,10 @@ fill_rig_canvas(struct ipc_info_locate_views_rig *r,
  */
 DEBUG_GET_ONCE_BOOL_OPTION(view_rig_follow_nav, "DXR_VIEW_RIG_FOLLOW_NAV", true)
 
+//! ADR-067 kill switch: several weave windows per session (XR_DXR_weave v27).
+//! Off = xrCreateWeaveWindowDXR answers XR_ERROR_FEATURE_UNSUPPORTED.
+DEBUG_GET_ONCE_BOOL_OPTION(weave_multi_window, "DXR_WEAVE_MULTI_WINDOW", false)
+
 /*!
  * Compose the service's travelled rig onto a client's forwarded rig pose
  * (`P' = P o S_k(L)`, math/m_view_rig_follow.h) when the client chained the
@@ -7908,6 +7912,30 @@ ipc_handle_compositor_get_transparent_output_fence(volatile struct ipc_client_st
 	return XRT_SUCCESS;
 }
 
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+/*!
+ * ADR-060 R2: offer the screen list. Inert unless this client's weave DP
+ * turns out windowless; then the service cuts the window per screen itself
+ * (the vendor's own 2D-region logic is gone with the window). A bind is
+ * rare (once per window), so the enumeration is not a per-frame cost.
+ */
+static void
+weave_offer_screens(volatile struct ipc_client_state *ics)
+{
+	if (ics->server != NULL && ics->server->xsysc != NULL &&
+	    comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
+		struct xrt_screen_list *list = U_TYPED_CALLOC(struct xrt_screen_list);
+		if (list != NULL) {
+			if (xrt_instance_enumerate_displays(ics->server->xinst, list) == XRT_SUCCESS) {
+				comp_d3d11_service_weave_offer_screens(ics->server->xsysc,
+				                                       (struct xrt_compositor *)ics->xc, list);
+			}
+			free(list);
+		}
+	}
+}
+#endif
+
 /*
  * XR_DXR_weave (#625) — window-bound synchronous weave service. The DP weaves
  * server-side (ADR-007 / ADR-019); these handlers only marshal the wire to the
@@ -7935,20 +7963,8 @@ ipc_handle_weave_bind_window(volatile struct ipc_client_state *ics, uint64_t hwn
 		ipc_server_set_failure_detail(ics, "the weave engine refused the window");
 		return XRT_ERROR_WEAVE_REFUSED;
 	}
-	// ADR-060 R2: offer the screen list. Inert unless this client's weave DP
-	// turns out windowless; then the service cuts the window per screen itself
-	// (the vendor's own 2D-region logic is gone with the window). A bind is
-	// rare (once per window), so the enumeration is not a per-frame cost.
-	if (ics->server != NULL && ics->server->xsysc != NULL && hwnd != 0 &&
-	    comp_d3d11_service_is_d3d11_service(ics->server->xsysc)) {
-		struct xrt_screen_list *list = U_TYPED_CALLOC(struct xrt_screen_list);
-		if (list != NULL) {
-			if (xrt_instance_enumerate_displays(ics->server->xinst, list) == XRT_SUCCESS) {
-				comp_d3d11_service_weave_offer_screens(ics->server->xsysc,
-				                                       (struct xrt_compositor *)ics->xc, list);
-			}
-			free(list);
-		}
+	if (hwnd != 0) {
+		weave_offer_screens(ics);
 	}
 	return XRT_SUCCESS;
 #elif defined(COMP_MULTI_HAVE_WEAVE)
@@ -9217,6 +9233,328 @@ ipc_handle_weave_submit_sync(volatile struct ipc_client_state *ics,
 	weave_submit_release_handles(handles, handle_count);
 	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 #endif
+}
+
+/*
+ *
+ * XR_DXR_weave v27 (ADR-067): several weave windows per session.
+ *
+ * The engines keep their per-window entry points; a client's weave calls act on
+ * its CURRENT window, which weave_window_select and the window submits set. A
+ * client that never names a window never gets here and is untouched.
+ *
+ */
+
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+#define WEAVE_WINDOW_ENGINE(NAME) comp_d3d11_service_weave_window_##NAME
+#elif defined(COMP_MULTI_HAVE_WEAVE)
+#define WEAVE_WINDOW_ENGINE(NAME) comp_multi_weave_window_##NAME
+#endif
+
+static_assert(sizeof(struct xrt_weave_window_state) == 16, "xrt_weave_window_state layout changed");
+static_assert(sizeof(struct xrt_weave_window_geometry) == 40, "xrt_weave_window_geometry layout changed");
+static_assert(sizeof(struct ipc_weave_window_submit_msg) <= IPC_BUF_SIZE,
+              "weave_window_submit message exceeds IPC_BUF_SIZE");
+static_assert(sizeof(struct ipc_weave_window_submit_reply) <= IPC_BUF_SIZE,
+              "weave_window_submit reply exceeds IPC_BUF_SIZE");
+static_assert(sizeof(struct ipc_weave_window_submit_dmabuf_msg) <= IPC_BUF_SIZE,
+              "weave_window_submit_dmabuf message exceeds IPC_BUF_SIZE");
+static_assert(sizeof(struct ipc_weave_window_submit_dmabuf_reply) <= IPC_BUF_SIZE,
+              "weave_window_submit_dmabuf reply exceeds IPC_BUF_SIZE");
+static_assert(sizeof(struct ipc_weave_window_submit_sync_msg) <= IPC_BUF_SIZE,
+              "weave_window_submit_sync message exceeds IPC_BUF_SIZE");
+static_assert(sizeof(struct ipc_weave_window_submit_sync_reply) <= IPC_BUF_SIZE,
+              "weave_window_submit_sync reply exceeds IPC_BUF_SIZE");
+
+//! Drop what a window submit received but no engine will see, on every platform.
+static void
+weave_window_drop_handles(const xrt_graphics_buffer_handle_t *handles, uint32_t handle_count)
+{
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
+	for (uint32_t i = 0; i < handle_count; i++) {
+		// Low bit = a DXGI global handle: a name, not ours to close.
+		if (handles[i] != NULL && handles[i] != INVALID_HANDLE_VALUE && ((size_t)handles[i] & 1) == 0) {
+			CloseHandle(handles[i]);
+		}
+	}
+#else
+	weave_submit_release_handles(handles, handle_count);
+#endif
+}
+
+//! May this client use window objects here at all?
+static xrt_result_t
+weave_window_check(volatile struct ipc_client_state *ics, const char *what)
+{
+	xrt_result_t auth = require_present_owner(ics, what);
+	if (auth != XRT_SUCCESS) {
+		return auth;
+	}
+	if (ics->xc == NULL) {
+		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
+	}
+#ifdef WEAVE_WINDOW_ENGINE
+	return debug_get_bool_option_weave_multi_window() ? XRT_SUCCESS : XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#else
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+//! Check, then make @p window_id the client's current window.
+static xrt_result_t
+weave_window_make_current(volatile struct ipc_client_state *ics, uint32_t window_id, const char *what)
+{
+	xrt_result_t xret = weave_window_check(ics, what);
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+#ifdef WEAVE_WINDOW_ENGINE
+	if (window_id == 0 || !WEAVE_WINDOW_ENGINE(select)((struct xrt_compositor *)ics->xc, window_id)) {
+		ipc_server_set_failure_detail(ics, "%s: no weave window %u", what, window_id);
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+#else
+	(void)window_id;
+#endif
+	return XRT_SUCCESS;
+}
+
+/*!
+ * Turn the engine's answer to a window submit into the wire's: a window that
+ * could not be woven is a successful reply that says so; every other refusal
+ * keeps its result (XRT_ERROR_WEAVE_REFUSED = retry).
+ */
+static xrt_result_t
+weave_window_submit_result(volatile struct ipc_client_state *ics,
+                           uint32_t window_id,
+                           xrt_result_t submit_xret,
+                           struct xrt_weave_window_state *out_state)
+{
+	U_ZERO(out_state);
+	if (submit_xret != XRT_SUCCESS && submit_xret != XRT_ERROR_WEAVE_REFUSED) {
+		return submit_xret;
+	}
+#ifdef WEAVE_WINDOW_ENGINE
+	struct xrt_weave_window_state state = {0};
+	if (!WEAVE_WINDOW_ENGINE(get_state)((struct xrt_compositor *)ics->xc, window_id, &state)) {
+		U_ZERO(&state);
+	}
+	if (submit_xret == XRT_SUCCESS) {
+		state.state = XRT_WEAVE_WINDOW_STATE_WOVEN;
+	} else if (state.state <= XRT_WEAVE_WINDOW_STATE_WOVEN) {
+		return submit_xret; // refused, and not because of the window
+	}
+	*out_state = state;
+	return XRT_SUCCESS;
+#else
+	(void)ics;
+	(void)window_id;
+	return submit_xret;
+#endif
+}
+
+xrt_result_t
+ipc_handle_weave_window_create(volatile struct ipc_client_state *ics,
+                               uint64_t hwnd,
+                               const struct xrt_weave_window_geometry *geometry,
+                               uint32_t *out_window_id)
+{
+	IPC_TRACE_MARKER();
+
+	*out_window_id = 0;
+	xrt_result_t xret = weave_window_check(ics, "weave_window_create");
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+
+#ifdef WEAVE_WINDOW_ENGINE
+	// The wire is not trusted: a scale the client would not have sent is "no
+	// logical origin", an empty client area "no geometry" (as on a bind).
+	struct xrt_weave_window_geometry g = *geometry;
+	if (g.valid == 0 || g.client_w == 0 || g.client_h == 0) {
+		U_ZERO(&g);
+	}
+	if (g.logical_valid != 0 && !(g.logical_scale > 0.0f && g.logical_scale <= 64.0f)) {
+		g.logical_valid = 0;
+	}
+
+	uint32_t id = 0;
+	xret = WEAVE_WINDOW_ENGINE(create)((struct xrt_compositor *)ics->xc, hwnd, &g, &id);
+	if (xret != XRT_SUCCESS) {
+		ipc_server_set_failure_detail(ics, "the weave engine refused another window");
+		return xret;
+	}
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	if (hwnd != 0 && comp_d3d11_service_weave_window_select((struct xrt_compositor *)ics->xc, id)) {
+		weave_offer_screens(ics);
+	}
+#endif
+	*out_window_id = id;
+	return XRT_SUCCESS;
+#else
+	(void)hwnd;
+	(void)geometry;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+xrt_result_t
+ipc_handle_weave_window_destroy(volatile struct ipc_client_state *ics, uint32_t window_id)
+{
+	IPC_TRACE_MARKER();
+
+	xrt_result_t xret = weave_window_check(ics, "weave_window_destroy");
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+#ifdef WEAVE_WINDOW_ENGINE
+	return WEAVE_WINDOW_ENGINE(destroy)((struct xrt_compositor *)ics->xc, window_id);
+#else
+	(void)window_id;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+xrt_result_t
+ipc_handle_weave_window_select(volatile struct ipc_client_state *ics, uint32_t window_id)
+{
+	IPC_TRACE_MARKER();
+
+	return weave_window_make_current(ics, window_id, "weave_window_select");
+}
+
+xrt_result_t
+ipc_handle_weave_window_submit_empty(volatile struct ipc_client_state *ics,
+                                     uint32_t window_id,
+                                     struct xrt_weave_window_state *out_window_state)
+{
+	IPC_TRACE_MARKER();
+
+	U_ZERO(out_window_state);
+	xrt_result_t xret = weave_window_make_current(ics, window_id, "weave_window_submit_empty");
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+#ifdef WEAVE_WINDOW_ENGINE
+	struct xrt_compositor *xc = (struct xrt_compositor *)ics->xc;
+	if (!WEAVE_WINDOW_ENGINE(submit_empty)(xc, window_id) ||
+	    !WEAVE_WINDOW_ENGINE(get_state)(xc, window_id, out_window_state)) {
+		U_ZERO(out_window_state);
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+#endif
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_handle_weave_window_submit(volatile struct ipc_client_state *ics,
+                               uint32_t window_id,
+                               const struct ipc_arg_weave_submit *args,
+                               bool *out_have_output,
+                               uint32_t *out_width,
+                               uint32_t *out_height,
+                               uint64_t *out_fence_value,
+                               struct xrt_eye_positions *out_eyes,
+                               uint32_t *out_segment_count,
+                               uint32_t *out_lift_cursor_mask,
+                               struct ipc_weave_woven_origin *out_origin,
+                               struct xrt_weave_display_time *out_display_time,
+                               struct xrt_weave_window_state *out_window_state,
+                               const xrt_graphics_buffer_handle_t *handles,
+                               uint32_t handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	U_ZERO(out_window_state);
+	xrt_result_t xret = weave_window_make_current(ics, window_id, "weave_window_submit");
+	if (xret == XRT_SUCCESS && args->rect_count == 0) {
+		xret = XRT_ERROR_IPC_FAILURE; // 0 = the single-rect layout, which windows do not have
+	}
+	if (xret != XRT_SUCCESS) {
+		weave_window_drop_handles(handles, handle_count);
+		return xret;
+	}
+	xret = ipc_handle_weave_submit(ics, args, out_have_output, out_width, out_height, out_fence_value, out_eyes,
+	                               out_segment_count, out_lift_cursor_mask, out_origin, out_display_time, handles,
+	                               handle_count);
+	return weave_window_submit_result(ics, window_id, xret, out_window_state);
+}
+
+xrt_result_t
+ipc_handle_weave_window_submit_dmabuf(volatile struct ipc_client_state *ics,
+                                      uint32_t window_id,
+                                      const struct ipc_arg_weave_submit *args,
+                                      const struct ipc_arg_weave_dmabuf *dmabuf,
+                                      bool *out_have_output,
+                                      uint32_t *out_width,
+                                      uint32_t *out_height,
+                                      uint64_t *out_fence_value,
+                                      struct xrt_eye_positions *out_eyes,
+                                      struct ipc_weave_woven_origin *out_origin,
+                                      struct xrt_weave_window_state *out_window_state,
+                                      uint32_t max_release_fence_count,
+                                      xrt_graphics_sync_handle_t *out_release_fences,
+                                      uint32_t *out_release_fence_count,
+                                      const xrt_graphics_buffer_handle_t *handles,
+                                      uint32_t handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	U_ZERO(out_window_state);
+	*out_release_fence_count = 0;
+	xrt_result_t xret = weave_window_make_current(ics, window_id, "weave_window_submit_dmabuf");
+	if (xret == XRT_SUCCESS && args->rect_count == 0) {
+		xret = XRT_ERROR_IPC_FAILURE;
+	}
+	if (xret != XRT_SUCCESS) {
+		weave_window_drop_handles(handles, handle_count);
+		return xret;
+	}
+	xret = ipc_handle_weave_submit_dmabuf(ics, args, dmabuf, out_have_output, out_width, out_height,
+	                                      out_fence_value, out_eyes, out_origin, max_release_fence_count,
+	                                      out_release_fences, out_release_fence_count, handles, handle_count);
+	return weave_window_submit_result(ics, window_id, xret, out_window_state);
+}
+
+xrt_result_t
+ipc_handle_weave_window_submit_sync(volatile struct ipc_client_state *ics,
+                                    uint32_t window_id,
+                                    const struct ipc_arg_weave_submit *args,
+                                    uint32_t want_release_fence,
+                                    bool *out_have_output,
+                                    uint32_t *out_width,
+                                    uint32_t *out_height,
+                                    uint64_t *out_fence_value,
+                                    struct xrt_eye_positions *out_eyes,
+                                    uint32_t *out_segment_count,
+                                    uint32_t *out_lift_cursor_mask,
+                                    struct xrt_weave_display_time *out_display_time,
+                                    struct xrt_weave_window_state *out_window_state,
+                                    uint32_t max_release_fence_count,
+                                    xrt_graphics_sync_handle_t *out_release_fences,
+                                    uint32_t *out_release_fence_count,
+                                    const xrt_graphics_buffer_handle_t *handles,
+                                    uint32_t handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	U_ZERO(out_window_state);
+	*out_release_fence_count = 0;
+	xrt_result_t xret = weave_window_make_current(ics, window_id, "weave_window_submit_sync");
+	if (xret == XRT_SUCCESS && args->rect_count == 0) {
+		xret = XRT_ERROR_IPC_FAILURE;
+	}
+	if (xret != XRT_SUCCESS) {
+		// An acquire fence parked for this submit stays parked: the next one
+		// replaces it, and the session's end closes it.
+		weave_window_drop_handles(handles, handle_count);
+		return xret;
+	}
+	xret = ipc_handle_weave_submit_sync(ics, args, want_release_fence, out_have_output, out_width, out_height,
+	                                    out_fence_value, out_eyes, out_segment_count, out_lift_cursor_mask,
+	                                    out_display_time, max_release_fence_count, out_release_fences,
+	                                    out_release_fence_count, handles, handle_count);
+	return weave_window_submit_result(ics, window_id, xret, out_window_state);
 }
 
 xrt_result_t

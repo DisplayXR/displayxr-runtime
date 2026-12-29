@@ -356,6 +356,39 @@ comp_ipc_client_compositor_get_transparent_output_fence(struct xrt_compositor *x
 xrt_result_t
 comp_ipc_client_compositor_weave_bind_window(struct xrt_compositor *xc, uint64_t hwnd);
 
+/*
+ * XR_DXR_weave v27 (ADR-067): window objects.
+ *
+ * _create / _destroy make and drop the service's window. Every other weave
+ * bridge acts on the session's implicit window unless it runs between _begin(id)
+ * and _end, which name the window it is about; the state tracker holds a
+ * per-session lock across that bracket. _submit_empty is the submit of a window
+ * without a 3D area. _last_state / _end report what the bracket's last submit did.
+ */
+struct xrt_weave_window_geometry; // xrt/xrt_display_metrics.h
+struct xrt_weave_window_state;    // xrt/xrt_display_metrics.h
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_create(struct xrt_compositor *xc,
+                                               uint64_t hwnd,
+                                               const struct xrt_weave_window_geometry *geometry,
+                                               uint32_t *out_window_id);
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id);
+
+void
+comp_ipc_client_compositor_weave_window_begin(struct xrt_compositor *xc, uint32_t window_id);
+
+void
+comp_ipc_client_compositor_weave_window_end(struct xrt_compositor *xc, struct xrt_weave_window_state *out_state);
+
+void
+comp_ipc_client_compositor_weave_window_last_state(struct xrt_compositor *xc, struct xrt_weave_window_state *out_state);
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_submit_empty(struct xrt_compositor *xc);
+
 struct xrt_weave_woven_origin; // xrt/xrt_weave_dmabuf.h
 struct xrt_weave_display_time; // xrt/xrt_display_metrics.h
 
