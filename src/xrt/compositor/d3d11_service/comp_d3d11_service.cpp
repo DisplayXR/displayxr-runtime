@@ -868,6 +868,44 @@ struct svc_weave_window
 
 	//! The route that recorded last: reports go to it (a session runs one route).
 	struct svc_weave_pf_route            *weave_pf_reports;
+
+	/*
+	 * -- Atlas and crop scratch. weave_submit only, under render_mutex and
+	 *    immediate_ctx_mutex. --
+	 */
+
+	//! Spec-v3 batched weave (#625): ONE window-sized 2x1 SBS atlas the batch
+	//! rects are stretch-blitted into (each rect's L|R halves land at the
+	//! rect's own position within the L|R tiles), then ONE process_atlas call
+	//! weaves the whole window. One weave per frame is the SR weaver's design
+	//! contract — per-rect weave() calls at N× the frame rate progressively
+	//! degrade the SDK's predictor (each weave() pushes a predicted position
+	//! to its listener streams; see the #96 investigation) — and it also
+	//! keeps the DP's weave geometry constant. (2*win_w) x win_h.
+	wil::com_ptr<ID3D11Texture2D>          weave_sbs_tex;
+	wil::com_ptr<ID3D11RenderTargetView>   weave_sbs_rtv;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_sbs_srv;
+	uint32_t                               weave_sbs_w; //!< one view's width (== win_w)
+	uint32_t                               weave_sbs_h;
+
+	//! Spec-v6 N-view crop staging (#774). When the caller's worst-case-sized
+	//! atlas is LARGER than the active mode's atlas, the packed region (tiles
+	//! contiguous from the top-left) is copied here at exactly
+	//! tile_columns*content_view_w x tile_rows*content_view_h before the DP
+	//! handoff — ADR-030 crop-before-DP. Because the packing is contiguous the
+	//! crop is ONE box copy, not the per-tile gather the xrEndFrame path needs.
+	//! Unused when the atlas already fills the mode exactly (zero-copy).
+	wil::com_ptr<ID3D11Texture2D>          weave_crop_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_crop_srv;
+
+	uint32_t                               weave_crop_w;
+	uint32_t                               weave_crop_h;
+
+	DXGI_FORMAT                            weave_crop_format;
+
+	//! v6 path: RTV on weave_crop_tex, so lifted views can be written into
+	//! the crop before the weave (a lift frame never takes the zero-copy path).
+	wil::com_ptr<ID3D11RenderTargetView>   weave_crop_rtv;
 };
 
 struct d3d11_client_render_resources
@@ -1151,29 +1189,6 @@ struct d3d11_client_render_resources
 	//! so the next woven submit cannot be "unchanged" against it.
 	bool weave_overlay_dirty;
 
-	//! Spec-v3 batched weave (#625): ONE window-sized 2x1 SBS atlas the batch
-	//! rects are stretch-blitted into (each rect's L|R halves land at the
-	//! rect's own position within the L|R tiles), then ONE process_atlas call
-	//! weaves the whole window. One weave per frame is the SR weaver's design
-	//! contract — per-rect weave() calls at N× the frame rate progressively
-	//! degrade the SDK's predictor (each weave() pushes a predicted position
-	//! to its listener streams; see the #96 investigation) — and it also
-	//! keeps the DP's weave geometry constant. (2*win_w) x win_h.
-	wil::com_ptr<ID3D11Texture2D>          weave_sbs_tex;
-	wil::com_ptr<ID3D11RenderTargetView>   weave_sbs_rtv;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_sbs_srv;
-	uint32_t                               weave_sbs_w; //!< one view's width (== win_w)
-	uint32_t                               weave_sbs_h;
-
-	//! Spec-v6 N-view crop staging (#774). When the caller's worst-case-sized
-	//! atlas is LARGER than the active mode's atlas, the packed region (tiles
-	//! contiguous from the top-left) is copied here at exactly
-	//! tile_columns*content_view_w x tile_rows*content_view_h before the DP
-	//! handoff — ADR-030 crop-before-DP. Because the packing is contiguous the
-	//! crop is ONE box copy, not the per-tile gather the xrEndFrame path needs.
-	//! Unused when the atlas already fills the mode exactly (zero-copy).
-	wil::com_ptr<ID3D11Texture2D>          weave_crop_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_crop_srv;
 	//! #2289: the client's executable basename, the tag of its per-client
 	//! capture trigger (`%TEMP%\displayxr_atlas_trigger.<tag>`); "" = the
 	//! global trigger only. Set per submit from the IPC handler, like the
@@ -1189,8 +1204,6 @@ struct d3d11_client_render_resources
 	char                                   weave_capture_poll_paths[4][MAX_PATH];
 	bool                                   weave_capture_poll_built;
 	int64_t                                weave_capture_poll_last_ns;
-	uint32_t                               weave_crop_w;
-	uint32_t                               weave_crop_h;
 
 	//! Per-view dims of the LAST DP handoff (0 until the first commit).
 	//! This is the authoritative "what is actually in the atlas" figure — it
@@ -1201,7 +1214,6 @@ struct d3d11_client_render_resources
 	//! comp_d3d11_service_capture_frame).
 	uint32_t                               last_dp_content_w;
 	uint32_t                               last_dp_content_h;
-	DXGI_FORMAT                            weave_crop_format;
 
 	//! Cached import of the caller's pre-weave input texture, keyed by the
 	//! shared-handle value. The caller reuses one shared input across frames,
@@ -1225,9 +1237,6 @@ struct d3d11_client_render_resources
 	uint32_t                               lift_rect_count;
 	uint64_t                               lift_owner;
 	struct xrt_lift_weave_rect      lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
-	//! v6 path: RTV on weave_crop_tex, so lifted views can be written into
-	//! the crop before the weave (a lift frame never takes the zero-copy path).
-	wil::com_ptr<ID3D11RenderTargetView>   weave_crop_rtv;
 	//! XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift bindings of the
 	//! last weave submit got the depth cursor (bit = binding index), and each
 	//! lifted stream's cursor state.
@@ -8727,9 +8736,9 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	ww->weave_output_rtv.reset();
 	ww->weave_output_texture.reset();
 	ww->weave_fence.reset();
-	res->weave_sbs_srv.reset();
-	res->weave_sbs_rtv.reset();
-	res->weave_sbs_tex.reset();
+	ww->weave_sbs_srv.reset();
+	ww->weave_sbs_rtv.reset();
+	ww->weave_sbs_tex.reset();
 	weave_close_cached(res->weave_input_handle_cached, res->weave_input_cached_is_dxgi);
 	res->weave_input_handle_cached = nullptr;
 	res->weave_input_km.reset();
@@ -8754,7 +8763,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	ww->weave_gen_count = 0;
 	res->weave_legacy_warned = false;
 	res->lift_rect_count = 0;
-	res->weave_crop_rtv.reset();
+	ww->weave_crop_rtv.reset();
 	// XR_DXR_cursor_depth v8: the weave-rect cursor's sprite and staged carrier.
 	svc_weave_cursor_release_sprite(res);
 	if (res->wc_tex_handle != nullptr) {
@@ -33328,7 +33337,7 @@ lift_weave_rect_batch(struct d3d11_service_system *sys,
 
 	const float rx = (float)rect.offset.w, ry = (float)rect.offset.h;
 	const float rw = (float)rect.extent.w, rh = (float)rect.extent.h;
-	ID3D11RenderTargetView *rtv = c->render.weave_sbs_rtv.get();
+	ID3D11RenderTargetView *rtv = svc_win0(c)->weave_sbs_rtv.get();
 	const float atw = (float)(win_w * 2), ath = (float)win_h;
 
 	struct d3d11_lift_pin pin = {};
@@ -33422,8 +33431,8 @@ lift_weave_rects_nview(struct d3d11_service_system *sys,
 	const uint32_t cvw = layout->content_view_w, cvh = layout->content_view_h;
 	const float sx = (float)cvw / (float)win_w, sy = (float)cvh / (float)win_h;
 	const uint32_t packed_w = layout->tile_columns * cvw, packed_h = layout->tile_rows * cvh;
-	ID3D11ShaderResourceView *crop_srv = c->render.weave_crop_srv.get();
-	ID3D11RenderTargetView *crop_rtv = c->render.weave_crop_rtv.get();
+	ID3D11ShaderResourceView *crop_srv = svc_win0(c)->weave_crop_srv.get();
+	ID3D11RenderTargetView *crop_rtv = svc_win0(c)->weave_crop_rtv.get();
 
 	lift_refresh_eyes(sys, c);
 	for (uint32_t k = 0; k < binding_count; k++) {
@@ -36558,11 +36567,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		    (packed_w == idesc.Width && packed_h == idesc.Height) && lift_count == 0 && !wc_have;
 		timing_path = zero_copy ? WEAVE_PATH_V6_ZERO_COPY : WEAVE_PATH_V6_CROP;
 		if (!zero_copy) {
-			if (!c->render.weave_crop_tex || c->render.weave_crop_w != packed_w ||
-			    c->render.weave_crop_h != packed_h || c->render.weave_crop_format != idesc.Format) {
-				c->render.weave_crop_rtv.reset();
-				c->render.weave_crop_srv.reset();
-				c->render.weave_crop_tex.reset();
+			if (!ww->weave_crop_tex || ww->weave_crop_w != packed_w ||
+			    ww->weave_crop_h != packed_h || ww->weave_crop_format != idesc.Format) {
+				ww->weave_crop_rtv.reset();
+				ww->weave_crop_srv.reset();
+				ww->weave_crop_tex.reset();
 
 				D3D11_TEXTURE2D_DESC cd = {};
 				cd.Width = packed_w;
@@ -36574,33 +36583,33 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				cd.Usage = D3D11_USAGE_DEFAULT;
 				// RENDER_TARGET too: XR_DXR_lift writes lifted views into it.
 				cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-				hr = sys->device->CreateTexture2D(&cd, nullptr, c->render.weave_crop_tex.put());
+				hr = sys->device->CreateTexture2D(&cd, nullptr, ww->weave_crop_tex.put());
 				if (SUCCEEDED(hr)) {
-					hr = sys->device->CreateShaderResourceView(c->render.weave_crop_tex.get(),
+					hr = sys->device->CreateShaderResourceView(ww->weave_crop_tex.get(),
 					                                           nullptr,
-					                                           c->render.weave_crop_srv.put());
+					                                           ww->weave_crop_srv.put());
 				}
 				if (SUCCEEDED(hr)) {
 					// Non-fatal: without it only lifted rects are skipped.
-					if (FAILED(sys->device->CreateRenderTargetView(c->render.weave_crop_tex.get(),
+					if (FAILED(sys->device->CreateRenderTargetView(ww->weave_crop_tex.get(),
 					                                               nullptr,
-					                                               c->render.weave_crop_rtv.put()))) {
-						c->render.weave_crop_rtv.reset();
+					                                               ww->weave_crop_rtv.put()))) {
+						ww->weave_crop_rtv.reset();
 					}
 				}
 				if (FAILED(hr)) {
 					U_LOG_E("#625 weave v6: crop texture %ux%u create failed: 0x%08lx", packed_w,
 					        packed_h, hr);
-					c->render.weave_crop_srv.reset();
-					c->render.weave_crop_tex.reset();
+					ww->weave_crop_srv.reset();
+					ww->weave_crop_tex.reset();
 					if (acquired && in_km) {
 						in_km->ReleaseSync(0);
 					}
 					return false;
 				}
-				c->render.weave_crop_w = packed_w;
-				c->render.weave_crop_h = packed_h;
-				c->render.weave_crop_format = idesc.Format;
+				ww->weave_crop_w = packed_w;
+				ww->weave_crop_h = packed_h;
+				ww->weave_crop_format = idesc.Format;
 				U_LOG_W("#625 weave v6: crop staging %ux%u (atlas %ux%u, %u view(s) %ux%u grid %ux%u)",
 				        packed_w, packed_h, idesc.Width, idesc.Height, layout->view_count, cvw, cvh,
 				        layout->tile_columns, layout->tile_rows);
@@ -36611,14 +36620,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			// path needs a per-tile gather because the runtime writes ITS
 			// atlas at the atlas/tile_columns slot stride; this one does not.)
 			D3D11_BOX box = {0, 0, 0, packed_w, packed_h, 1};
-			sys->context->CopySubresourceRegion(c->render.weave_crop_tex.get(), 0, 0, 0, 0, in_tex, 0,
+			sys->context->CopySubresourceRegion(ww->weave_crop_tex.get(), 0, 0, 0, 0, in_tex, 0,
 			                                    &box);
-			dp_srv = c->render.weave_crop_srv.get();
+			dp_srv = ww->weave_crop_srv.get();
 
 			// XR_DXR_lift (ADR-042): lift-flagged rects — snapshot tile 0's
 			// region into each stream, then overwrite that region of EVERY
 			// tile with the stream's latest view set.
-			if (lift_count > 0 && c->render.weave_crop_rtv) {
+			if (lift_count > 0 && ww->weave_crop_rtv) {
 				lift_weave_rects_nview(sys, c, lift, lift_owner, lift_rects, lift_count, rects, rect_count,
 				                       layout, win_w, win_h);
 			}
@@ -36626,7 +36635,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			if (wc_have) {
 				svc_weave_cursor_draw(sys, c, dp, wc_req, rects, rect_count, layout, win_w, win_h,
 				                      svc_weave_cursor_lift_mask(lift_rects, lift_count),
-				                      c->render.weave_crop_rtv.get(), (float)packed_w, (float)packed_h);
+				                      ww->weave_crop_rtv.get(), (float)packed_w, (float)packed_h);
 			}
 		}
 
@@ -36760,10 +36769,10 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// weave the whole window in ONE process_atlas call with constant
 		// geometry. Regions between rects weave stale/blank atlas content —
 		// harmless: the caller draws back only the current rects.
-		if (!c->render.weave_sbs_tex || c->render.weave_sbs_w != win_w || c->render.weave_sbs_h != win_h) {
-			c->render.weave_sbs_srv.reset();
-			c->render.weave_sbs_rtv.reset();
-			c->render.weave_sbs_tex.reset();
+		if (!ww->weave_sbs_tex || ww->weave_sbs_w != win_w || ww->weave_sbs_h != win_h) {
+			ww->weave_sbs_srv.reset();
+			ww->weave_sbs_rtv.reset();
+			ww->weave_sbs_tex.reset();
 			D3D11_TEXTURE2D_DESC td = {};
 			td.Width = win_w * 2;
 			td.Height = win_h;
@@ -36773,28 +36782,28 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			td.SampleDesc.Count = 1;
 			td.Usage = D3D11_USAGE_DEFAULT;
 			td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-			hr = sys->device->CreateTexture2D(&td, nullptr, c->render.weave_sbs_tex.put());
+			hr = sys->device->CreateTexture2D(&td, nullptr, ww->weave_sbs_tex.put());
 			if (SUCCEEDED(hr)) {
-				hr = sys->device->CreateRenderTargetView(c->render.weave_sbs_tex.get(), nullptr,
-				                                         c->render.weave_sbs_rtv.put());
+				hr = sys->device->CreateRenderTargetView(ww->weave_sbs_tex.get(), nullptr,
+				                                         ww->weave_sbs_rtv.put());
 			}
 			if (SUCCEEDED(hr)) {
-				hr = sys->device->CreateShaderResourceView(c->render.weave_sbs_tex.get(), nullptr,
-				                                           c->render.weave_sbs_srv.put());
+				hr = sys->device->CreateShaderResourceView(ww->weave_sbs_tex.get(), nullptr,
+				                                           ww->weave_sbs_srv.put());
 			}
 			if (FAILED(hr)) {
 				U_LOG_E("#625 weave batch: SBS atlas %ux%u create failed: 0x%08lx", win_w * 2,
 				        win_h, hr);
-				c->render.weave_sbs_srv.reset();
-				c->render.weave_sbs_rtv.reset();
-				c->render.weave_sbs_tex.reset();
+				ww->weave_sbs_srv.reset();
+				ww->weave_sbs_rtv.reset();
+				ww->weave_sbs_tex.reset();
 				if (acquired && in_km) {
 					in_km->ReleaseSync(0);
 				}
 				return false;
 			}
-			c->render.weave_sbs_w = win_w;
-			c->render.weave_sbs_h = win_h;
+			ww->weave_sbs_w = win_w;
+			ww->weave_sbs_h = win_h;
 			U_LOG_W("#625 weave batch: SBS atlas ready %ux%u (one weave per frame)", win_w * 2, win_h);
 		}
 
@@ -36814,9 +36823,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// their own tiles and never read the gaps, so they skip it and keep the
 		// accumulate-across-submits behavior (a >MAX-rect frame clears on its
 		// first submit only; later submits blit into the same atlas).
-		if (weave_frame_first && c->render.weave_sbs_rtv) {
+		if (weave_frame_first && ww->weave_sbs_rtv) {
 			const float sbs_transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-			sys->context->ClearRenderTargetView(c->render.weave_sbs_rtv.get(), sbs_transparent);
+			sys->context->ClearRenderTargetView(ww->weave_sbs_rtv.get(), sbs_transparent);
 		}
 
 		if (dxr_diag_dump) {
@@ -36848,10 +36857,10 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				}
 				weave_extend_tile_edges(sys, &c->render, in_srv, rx, ry, rw / 2.0f, rh, src_tw, src_th,
 				                        0.0f, rx, ry, rw, rh, (float)win_w, (float)win_h,
-				                        c->render.weave_sbs_rtv.get());
+				                        ww->weave_sbs_rtv.get());
 				weave_extend_tile_edges(sys, &c->render, in_srv, rx + rw / 2.0f, ry, rw / 2.0f, rh, src_tw,
 				                        src_th, (float)win_w, rx, ry, rw, rh, (float)win_w,
-				                        (float)win_h, c->render.weave_sbs_rtv.get());
+				                        (float)win_h, ww->weave_sbs_rtv.get());
 			}
 		}
 		for (uint32_t i = 0; i < rect_count; i++) {
@@ -36874,11 +36883,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			// rect's own window position, stretched to full rect width.
 			blit_to_atlas_texture(sys, &c->render, in_srv, rx, ry, rw / 2.0f, rh, src_tw, src_th,
 			                      rx, ry, rw, rh, /*is_srgb*/ false, /*blend*/ nullptr,
-			                      c->render.weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
+			                      ww->weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
 			// Right view: the rect's right half -> the right tile.
 			blit_to_atlas_texture(sys, &c->render, in_srv, rx + rw / 2.0f, ry, rw / 2.0f, rh, src_tw,
 			                      src_th, (float)win_w + rx, ry, rw, rh, /*is_srgb*/ false,
-			                      /*blend*/ nullptr, c->render.weave_sbs_rtv.get(),
+			                      /*blend*/ nullptr, ww->weave_sbs_rtv.get(),
 			                      (float)(win_w * 2), (float)win_h);
 		}
 		// XR_DXR_cursor_depth v8: the weave-rect cursor, into both tiles, on top
@@ -36886,14 +36895,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		if (wc_have) {
 			svc_weave_cursor_draw(sys, c, dp, wc_req, rects, rect_count, nullptr, win_w, win_h,
 			                      svc_weave_cursor_lift_mask(lift_rects, lift_count),
-			                      c->render.weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
+			                      ww->weave_sbs_rtv.get(), (float)(win_w * 2), (float)win_h);
 		}
 
 		if (acquired && in_km) {
 			in_km->ReleaseSync(0);
 		}
 		if (dxr_diag_dump) {
-			dxr_diag_dump_tex(sys, c->render.weave_sbs_tex.get(), "dxr73_weave_sbs");
+			dxr_diag_dump_tex(sys, ww->weave_sbs_tex.get(), "dxr73_weave_sbs");
 		}
 		int64_t t_post_copies_ns = os_monotonic_get_ns();
 
@@ -36910,14 +36919,14 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		sys->context->RSSetViewports(1, &weave_vp);
 		D3D11_RECT weave_scissor = {0, 0, (LONG)win_w, (LONG)win_h};
 		sys->context->RSSetScissorRects(1, &weave_scissor);
-		cap_dp_srv = c->render.weave_sbs_srv.get();
+		cap_dp_srv = ww->weave_sbs_srv.get();
 		gpu_frame.stamp(WEAVE_TS_PRE_WEAVE);
 		if (seg_split) {
-			weave_seg_record(sys, c, dp, c->render.weave_sbs_srv.get(), win_w, win_h, /*cols*/ 2,
+			weave_seg_record(sys, c, dp, ww->weave_sbs_srv.get(), win_w, win_h, /*cols*/ 2,
 			                 /*rows*/ 1, win_w, win_h);
 		} else {
 			hand_overlay_to_dp();
-			xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), c->render.weave_sbs_srv.get(),
+			xrt_display_processor_d3d11_process_atlas(dp, sys->context.get(), ww->weave_sbs_srv.get(),
 			                                          /*view_w*/ win_w, /*view_h*/ win_h,
 			                                          /*tile_columns*/ 2, /*tile_rows*/ 1,
 			                                          DXGI_FORMAT_R8G8B8A8_UNORM, win_w, win_h,
