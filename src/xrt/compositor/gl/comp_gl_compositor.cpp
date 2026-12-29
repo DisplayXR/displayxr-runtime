@@ -1413,7 +1413,7 @@ gl_hub_active(const struct comp_gl_compositor *c)
  * (env > per-user > machine), parsed by the split gate's shared tri-state
  * parser, so both tiers agree on every spelling.
  *
- * - unset / empty: DEFAULT — the hub engages for a session that passes
+ * - unset / empty: was DEFAULT under #3154; now NOT requested (see @ref gl_hub_allowed). Then: the hub engages for a session that passes
  *   @ref gl_hub_stage_a1's checks, on a cross-adapter box and on one adapter,
  *   as for D3D11 (ADR-059 Amendment 4). GL was opt-in (exactly `=1`) until
  *   this flip.
@@ -1432,11 +1432,19 @@ gl_hub_policy(void)
 	return (enum comp_split_gate_setting_policy)policy;
 }
 
-//! The hub may carry this process's GL sessions (not kill-switched).
+/*!
+ * The hub may carry this process's GL sessions: OPT-IN again (`DXR_HUB=1`).
+ *
+ * The default of #3154 is withdrawn until the resize crash is understood: with
+ * the hub up, an app that resizes its window in quick steps dies in its own
+ * `glDrawElements` (a read of address 0 in the GL driver), 4 of 4 runs on a
+ * cross-adapter box, and never with the GL compositor's own legs. Unset is
+ * therefore `reason=not_requested`, as before that change.
+ */
 static inline bool
 gl_hub_allowed(void)
 {
-	return gl_hub_policy() != COMP_SPLIT_GATE_SETTING_DISABLED;
+	return gl_hub_policy() == COMP_SPLIT_GATE_SETTING_FORCED;
 }
 #endif
 
@@ -11058,7 +11066,8 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 	 */
 #ifdef XRT_GL_HUB
 	struct gl_interop_adapter hub_adapter = {};
-	const char *hub_reason = !gl_hub_allowed() ? COMP_HUB_REASON_DISABLED_BY_ENV
+	const char *hub_reason = gl_hub_policy() == COMP_SPLIT_GATE_SETTING_DISABLED ? COMP_HUB_REASON_DISABLED_BY_ENV
+	                         : !gl_hub_allowed() ? COMP_HUB_REASON_NOT_REQUESTED
 	                         : shared_texture_handle != NULL
 	                             ? COMP_SPLIT_REASON_SHARED_TEXTURE
 	                             : gl_hub_stage_a1(c, xdev, dp_factory_d3d11, transparent_background,
