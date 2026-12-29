@@ -2049,6 +2049,9 @@ struct d3d11_service_compositor
 	//! session's lens calls: the oldest live window object that has one. 0
 	//! without window objects. Written under render_mutex.
 	std::atomic<uint32_t> weave_carrier{0};
+	//! ADR-067: slot of the window whose display processor answers for the
+	//! session's viewer (svc_win_eye_lead). 0 = none picked. Under render_mutex.
+	uint32_t weave_eye_lead{0};
 	//! ADR-067 R3: the display processor the session's union mask stands on
 	//! (NULL = none), the key of the union rastered last, and the union itself
 	//! (scratch, too large for a stack). render_mutex.
@@ -2457,6 +2460,40 @@ svc_object_hwnd_is_live(HWND h)
 		}
 	}
 	return false;
+}
+
+/*!
+ * ADR-067: the window whose display processor answers when client @p c as a
+ * whole asks for its viewer: the oldest that is woven now and has one, staying
+ * put while that window is woven (comp_weave_eye_lead_pick). With no woven
+ * window, and without window objects, it is svc_win_lead as before. Apart from
+ * svc_win_lead (lens calls, presenter, lease) and from the writer of a screen's
+ * mask on purpose. Caller holds render_mutex.
+ */
+static inline struct svc_weave_window *
+svc_win_eye_lead(struct d3d11_service_compositor *c)
+{
+	const uint32_t fallback = c->weave_carrier.load(std::memory_order_acquire);
+	if (!comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		c->weave_eye_lead = 0;
+		return &c->weave_win[fallback];
+	}
+	struct comp_weave_eye_lead_slot slots[COMP_WEAVE_WINDOW_SLOTS] = {};
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		const struct svc_weave_window *ww = &c->weave_win[i];
+		slots[i].live = c->weave_tab.id[i] != 0;
+		slots[i].dp_ready = ww->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY;
+		slots[i].woven = (ww->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+		slots[i].born = c->weave_tab.born[i];
+	}
+	const uint32_t pick = comp_weave_eye_lead_pick(slots, COMP_WEAVE_WINDOW_SLOTS, c->weave_eye_lead, fallback);
+	if (pick != c->weave_eye_lead) {
+		c->weave_eye_lead = pick;
+		U_LOG_W("[weave_tracking] '%s': the session's viewer is read from window=0x%llx (%s)", c->slot_app_name,
+		        (unsigned long long)(uintptr_t)c->weave_win[pick].weave_hwnd,
+		        slots[pick].woven ? "woven" : "no window is woven");
+	}
+	return &c->weave_win[pick];
 }
 
 /*!
@@ -37421,9 +37458,18 @@ comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
 	if (service_device_removed(sys)) {
 		return false;
 	}
-	// The window's own, else another of this client's: they are all on the
-	// session screen in this step (windows on other screens are R4).
-	struct xrt_display_processor_d3d11 *dp = c->weave_win[slot].weave_dp;
+	// The window's own while it is woven. One that is not (new, hidden,
+	// covered, flat) has no tracking request standing, so a woven window of
+	// this client answers for it: the screen has one viewer, and a caller that
+	// locates for its windows in turn must not see that viewer lost and found.
+	// They are all on the session screen in this step.
+	const struct svc_weave_window *own_w = &c->weave_win[slot];
+	const struct svc_weave_window *lead_w = svc_win_eye_lead(c);
+	const bool uses_own = comp_weave_eye_window_uses_own(
+	    own_w->weave_dp != nullptr, (own_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0,
+	    lead_w != own_w, lead_w->weave_dp != nullptr,
+	    (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0);
+	struct xrt_display_processor_d3d11 *dp = uses_own ? own_w->weave_dp : lead_w->weave_dp;
 	if (dp == nullptr) {
 		dp = svc_win_lead(c)->weave_dp;
 	}
@@ -40985,7 +41031,10 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 		s_last_holder = nullptr;
 		return false;
 	}
-	std::unique_lock<std::mutex> dp_guard(svc_win_lead(holder)->weave_dp_mutex, std::try_to_lock);
+	// ADR-067: of the holder's windows, one that is woven now (svc_win_eye_lead);
+	// its implicit window without window objects, as before.
+	struct svc_weave_window *eye_w = svc_win_eye_lead(holder);
+	std::unique_lock<std::mutex> dp_guard(eye_w->weave_dp_mutex, std::try_to_lock);
 	if (!dp_guard.owns_lock()) {
 		// A weave submit has it for a moment, a DP create for longer.
 		if (!comp_eye_dp_reuse_own(s_last_holder == holder, s_last_ns, now_ns)) {
@@ -40994,7 +41043,7 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 		*out_eyes = s_last_eyes;
 		return true;
 	}
-	struct xrt_display_processor_d3d11 *own_dp = svc_win_lead(holder)->weave_dp;
+	struct xrt_display_processor_d3d11 *own_dp = eye_w->weave_dp;
 	if (own_dp == nullptr || own_dp == mc->display_processor) {
 		return false;
 	}

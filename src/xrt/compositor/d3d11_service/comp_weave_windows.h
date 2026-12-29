@@ -882,6 +882,93 @@ comp_weave_window_tracking_log_due(struct comp_weave_window_tracking *t,
 	return true;
 }
 
+/*
+ *
+ * ADR-067: whose display processor answers for the session's viewer.
+ *
+ */
+
+//! What @ref comp_weave_eye_lead_pick needs to know of one window slot.
+struct comp_weave_eye_lead_slot
+{
+	bool live;     //!< A window object lives in this slot.
+	bool dp_ready; //!< Its display processor exists.
+	bool woven;    //!< It is woven now: its display processor is asked to follow the viewer.
+	uint64_t born; //!< Creation order.
+};
+
+/*!
+ * The window whose display processor answers when the session as a whole asks
+ * for its viewer (a locate without a window select, and with it the session's
+ * tracked state and its tracking lost / found events): the oldest window that
+ * is woven now and has a display processor. A window that is hidden, covered
+ * or flat has had its tracking request taken back, so its display processor
+ * may say "nobody" while another window of the session is woven for a tracked
+ * viewer; the session must not report that as a lost viewer.
+ *
+ * It stays with @p current for as long as that window is woven, so windows
+ * that are covered or minimised in turn do not move it back and forth: it
+ * moves only when its own window stops being woven. When no window is woven
+ * the answer is @p fallback, the rule from before (the window that stands for
+ * the session elsewhere), which is also all there is without window objects.
+ *
+ * This is not the writer of a screen's mask (one per screen, over all
+ * sessions, and it has to exist for a lens request to be made at all) and not
+ * the window that makes the session's lens calls and holds its panel lease
+ * (the oldest with a display processor, woven or not, so that a lease does
+ * not move when a window is covered). They answer different questions and may
+ * be three different windows.
+ *
+ * @param slots    One entry per slot; slot 0 (the implicit window) is never picked.
+ * @param current  The slot picked last time; 0 = none.
+ * @param fallback The slot to answer when no window is woven.
+ */
+static inline uint32_t
+comp_weave_eye_lead_pick(const struct comp_weave_eye_lead_slot *slots,
+                         uint32_t slot_count,
+                         uint32_t current,
+                         uint32_t fallback)
+{
+	if (current != 0 && current < slot_count && slots[current].live && slots[current].dp_ready &&
+	    slots[current].woven) {
+		return current;
+	}
+	uint32_t pick = 0;
+	for (uint32_t i = 1; i < slot_count; i++) {
+		if (!slots[i].live || !slots[i].dp_ready || !slots[i].woven) {
+			continue;
+		}
+		if (pick == 0 || slots[i].born < slots[pick].born) {
+			pick = i;
+		}
+	}
+	return pick != 0 ? pick : fallback;
+}
+
+/*!
+ * A locate for one window: is it answered by that window's own display
+ * processor? Yes while the window is woven. A window that is not (new, hidden,
+ * covered, flat) has no tracking request standing, so the session's eye lead
+ * answers for it when that one is woven: the viewer of a screen is one viewer,
+ * and a caller that locates for its windows in turn must not see "lost" and
+ * "found" alternate. With no woven lead the window's own answers, as before.
+ */
+static inline bool
+comp_weave_eye_window_uses_own(bool own_dp_ready,
+                               bool own_woven,
+                               bool lead_is_other,
+                               bool lead_dp_ready,
+                               bool lead_woven)
+{
+	if (!own_dp_ready) {
+		return false;
+	}
+	if (own_woven) {
+		return true;
+	}
+	return !(lead_is_other && lead_dp_ready && lead_woven);
+}
+
 #ifdef __cplusplus
 }
 #endif

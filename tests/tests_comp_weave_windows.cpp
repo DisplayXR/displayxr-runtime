@@ -1109,3 +1109,122 @@ TEST_CASE("weave window tracking: the request is the OR of its reasons")
 		REQUIRE_FALSE(comp_weave_window_tracking_log_due(&t, true, true, t0 + 2, false));
 	}
 }
+
+/*
+ *
+ * ADR-067: whose display processor answers for the session's viewer.
+ *
+ */
+
+namespace {
+struct lead_fixture
+{
+	struct comp_weave_eye_lead_slot s[8] = {}; // five are the table, the rest is beyond it
+	uint32_t lead = 0;
+	void
+	add(uint32_t i, uint64_t born, bool ready, bool woven)
+	{
+		s[i].live = true;
+		s[i].born = born;
+		s[i].dp_ready = ready;
+		s[i].woven = woven;
+	}
+	uint32_t
+	pick(uint32_t fallback)
+	{
+		lead = comp_weave_eye_lead_pick(s, 5, lead, fallback);
+		return lead;
+	}
+};
+} // namespace
+
+TEST_CASE("weave eye lead: the oldest window that is woven now and has a display processor")
+{
+	lead_fixture f;
+	f.add(1, 10, true, false); // the oldest, covered: today's lead
+	f.add(2, 20, true, true);
+	f.add(3, 30, true, true);
+	REQUIRE(f.pick(1) == 2);
+	// A woven window whose display processor is not there yet cannot answer.
+	lead_fixture g;
+	g.add(1, 10, false, true);
+	g.add(2, 20, true, true);
+	REQUIRE(g.pick(1) == 2);
+	// Creation order decides, not the slot number.
+	lead_fixture h;
+	h.add(1, 30, true, true);
+	h.add(3, 10, true, true);
+	REQUIRE(h.pick(1) == 3);
+	// A free slot is nobody, whatever was left in it.
+	lead_fixture k;
+	k.s[1].dp_ready = true;
+	k.s[1].woven = true;
+	k.add(2, 20, true, true);
+	REQUIRE(k.pick(2) == 2);
+	k.s[2].woven = false;
+	REQUIRE(k.pick(4) == 4);
+}
+
+TEST_CASE("weave eye lead: no window woven, and no window objects, is the rule from before")
+{
+	lead_fixture f;
+	REQUIRE(f.pick(0) == 0); // no window objects: the implicit window, as with the switch off
+	f.add(1, 10, true, false);
+	f.add(2, 20, true, false);
+	REQUIRE(f.pick(1) == 1); // none woven: whatever stood for the session before
+	REQUIRE(f.pick(2) == 2);
+	// The implicit window is never picked for being "woven".
+	f.s[0].live = true;
+	f.s[0].dp_ready = true;
+	f.s[0].woven = true;
+	REQUIRE(f.pick(2) == 2);
+	f.lead = 0;
+	REQUIRE(f.pick(2) == 2);
+}
+
+TEST_CASE("weave eye lead: stays while its window is woven, no back and forth")
+{
+	lead_fixture f;
+	f.add(1, 10, true, true);
+	f.add(2, 20, true, true);
+	REQUIRE(f.pick(1) == 1);
+	// The older one is covered: the lead moves to the one that is woven.
+	f.s[1].woven = false;
+	REQUIRE(f.pick(1) == 2);
+	// The older one comes back: the lead stays where it is.
+	f.s[1].woven = true;
+	REQUIRE(f.pick(1) == 2);
+	// Covered and uncovered in turn, the other never: never a move.
+	for (int i = 0; i < 20; i++) {
+		f.s[1].woven = (i % 2) == 0;
+		REQUIRE(f.pick(1) == 2);
+	}
+	// Only when the lead's own window stops being woven.
+	f.s[1].woven = true;
+	f.s[2].woven = false;
+	REQUIRE(f.pick(1) == 1);
+	// Its display processor given back, or the window closed: the same.
+	f.s[2].woven = true;
+	f.s[1].dp_ready = false;
+	REQUIRE(f.pick(1) == 2);
+	f.s[1].dp_ready = true;
+	f.s[2].live = false;
+	REQUIRE(f.pick(1) == 1);
+	// A stale slot number from outside the table is not trusted.
+	f.add(7, 1, true, true);
+	f.lead = 7;
+	REQUIRE(f.pick(1) == 1);
+}
+
+TEST_CASE("weave eye lead: a locate for a window that is not woven is answered by a woven one")
+{
+	// own_ready, own_woven, lead_is_other, lead_ready, lead_woven
+	REQUIRE(comp_weave_eye_window_uses_own(true, true, true, true, true));         // woven: its own
+	REQUIRE(comp_weave_eye_window_uses_own(true, true, false, true, true));        // it is the lead
+	REQUIRE_FALSE(comp_weave_eye_window_uses_own(true, false, true, true, true));  // covered: not "lost"
+	REQUIRE(comp_weave_eye_window_uses_own(true, false, true, true, false));       // nobody woven: as before
+	REQUIRE(comp_weave_eye_window_uses_own(true, false, true, false, true));       // the lead cannot answer
+	REQUIRE(comp_weave_eye_window_uses_own(true, false, false, true, true));       // the "lead" is itself
+	REQUIRE_FALSE(comp_weave_eye_window_uses_own(false, false, true, true, true)); // no own: as before
+	REQUIRE_FALSE(comp_weave_eye_window_uses_own(false, true, false, false, false));
+}
