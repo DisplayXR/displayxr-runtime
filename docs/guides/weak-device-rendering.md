@@ -50,8 +50,8 @@ These belong to the runtime, not to apps:
 
 - **Weaving again when the app is slow.** The eyes should be fresh at every refresh even if the app draws half as
   often. This is not true on every route today; until it is, the app's frame rate is also the tracking rate.
-- **The refresh period.** Some panels switch between 60 and 120 Hz during a session. The runtime must read the true
-  period instead of assuming 60 (#3162).
+- **A steady refresh rate.** Some panels switch between 60 and 120 Hz during a session, and every switch is a step in
+  the weave's schedule (#3162). The runtime follows the true period, but only the platform can hold it.
 - **The weave's own GPU time.** App and weave share one GPU, so the app must leave room for one weave per refresh.
 
 ## Testing a device
