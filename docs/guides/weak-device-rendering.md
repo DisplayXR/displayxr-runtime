@@ -1,6 +1,6 @@
 # Rendering on weak devices
 
-**Status:** agreed design, not implemented yet. What is missing today is listed under *Where it lives*.
+**Status:** agreed design; first versions exist as drafts, no released app or page uses them. See *Where it lives*.
 
 An app or a page built with DisplayXR tools should keep up with the display on a weak device without code of its
 own. The user gets slightly softer 3D content instead of stutter. On a device that keeps up, nothing changes.
@@ -13,7 +13,8 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
 2. **Never above the recommended view scale.** Rendering more than the display asks for is a bug in the app, not a
    quality setting.
 3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: count and scale together, because
-   count often costs more than pixels. Never save time with fewer views, a flat picture, less depth or tracking.
+   count often costs more than pixels. The count is lowered only for a scene whose lighter levels have been looked at:
+   levels made by dropping splats can leave dark specks, and then only the scale moves. Never save time with fewer views, a flat picture, less depth or tracking.
 4. **Lowering must pay.** If the frame interval does not improve in proportion to the work removed, the GPU's pixels
    are not the limit (CPU, video decoding, a display paced at 30 Hz). Go back up, hold, and retry only after a growing
    wait. Softer and still slow is the worst result.
@@ -21,7 +22,7 @@ own. The user gets slightly softer 3D content instead of stutter. On a device th
    before the picture looks soft.
 6. **Target.** 60 Hz, also on a faster panel. If the device cannot reach it, the steadiest rate it can hold is better
    than alternating between one and two refreshes.
-7. **Calm.** Down after repeated misses; up only as a trial, with a wait that doubles after each failure. Both eyes
+7. **Calm.** A large miss takes one large step, so that the first impression is right. Otherwise down after repeated misses; up only as a trial, with a wait that doubles after each failure. Both eyes
    change in the same frame. Text, menus and 2D stay at full resolution.
 8. **Do not measure** while loading or streaming, during a reveal or transition, while covered or in the background,
    just after a resume, a 2D/3D switch or a refresh-rate change, and drop single hitches.
@@ -37,9 +38,9 @@ Every change reports `{scale, detail, previous, reason}`, so that a slow device 
 
 | Layer | Does | State |
 |---|---|---|
-| `displayxr-common` | a content-neutral controller in plain C++, taken from the splat viewer's `gs_adaptive_scale.h`; the app may supply one extra step below the floor | to do; the splat viewer has the original |
-| Web SDK (`@displayxr/inline3d`) | the same controller, built into the SDK's own viewers; an event and a hook for pages that draw themselves | to do; opt-in first, default after device tests |
-| Shared test cases (one JSON file in `displayxr-common`) | simulated devices with expected results; both versions must pass them | to do |
+| `displayxr-common` | a content-neutral controller in plain C++, taken from the splat viewer's `gs_adaptive_scale.h`; the app may supply one extra step below the floor | draft: displayxr-common#109 |
+| Web SDK (`@displayxr/inline3d`) | the same controller, built into the SDK's own viewers; an event and a hook for pages that draw themselves | draft: displayxr-web#512; opt-in first, default after device tests |
+| Shared test cases (one JSON file in `displayxr-common`) | simulated devices with expected results; both versions must pass them | draft, in displayxr-common#109 |
 | Runtime and browser | a recommendation for engines and pages that use neither library. Native: an optional output, compare `XR_META_recommended_layer_resolution`. Web: the standard `XRView.recommendedViewportScale` and `requestViewportScale()` | later, needs an ADR |
 
 The runtime cannot lower an app's resolution by itself, because the app draws the pixels. It can only recommend.
