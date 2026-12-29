@@ -35876,7 +35876,12 @@ weave_seg_update(struct d3d11_service_system *sys,
 			svc_win_cur(c)->weave_seg_rebuild = false;
 		}
 		svc_win_cur(c)->weave_segs = ns;
-		if (comp_d3d11_outcomp_create(dev, ctx, &svc_win_cur(c)->weave_seg_outcomp) != XRT_SUCCESS) {
+		// The flat-2D fill is only drawn by a split weave, which needs enabled
+		// segments; a screen-list change rebuilds, so a box that gains a second
+		// screen gets it then. Not made otherwise: making one cost ~15 ms under
+		// render_mutex per window object (ADR-067), stalling the running windows.
+		if (enabled &&
+		    comp_d3d11_outcomp_create(dev, ctx, &svc_win_cur(c)->weave_seg_outcomp) != XRT_SUCCESS) {
 			svc_win_cur(c)->weave_seg_outcomp = nullptr; // segments that cannot weave then stay transparent, not flat 2D
 		}
 		svc_win_cur(c)->weave_seg_device = dev; // tried once per device / list, never per frame
