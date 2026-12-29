@@ -44,6 +44,7 @@
 #include "util/u_debug.h"
 #include "util/u_window_visibility.h"
 #include "util/u_weave_desktop_win32.h"
+#include "comp_weave_mask_log.h" // ADR-067 R4: the [weave_mask] diagnostic line
 #include "util/u_window_visibility_report.h"
 #include "util/u_setting.h"
 #include "util/u_weave_scope.h"
@@ -1202,6 +1203,11 @@ struct svc_weave_window
 	uint32_t obj_rect_count{0};
 	struct xrt_rect obj_flat[IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX]{};
 	uint32_t obj_flat_count{0};
+	//! The submits of a frame add up: a frame with more tiles than one submit
+	//! carries comes in several (comp_weave_window_frame_note).
+	struct comp_weave_window_frame obj_frame
+	{
+	};
 	int32_t obj_x{0};
 	int32_t obj_y{0};
 	uint32_t obj_w{0};
@@ -3030,6 +3036,17 @@ struct d3d11_service_system
 	{
 	}; //!< the screen, desktop px
 	std::vector<uint8_t> weave_desk_buf;
+	//! DXR_WEAVE_MASK_LOG: the state the last [weave_mask] line spoke for, when
+	//! it was written, and whether the tracker was asked to come back for a
+	//! state that had to wait. Guarded by render_mutex.
+	uint32_t weave_desk_div{0};
+	bool weave_desk_log_written{false};
+	bool weave_desk_log_any{false};
+	uint64_t weave_desk_log_seq{0};
+	HWND weave_desk_log_writer{nullptr};
+	int64_t weave_desk_log_ns{0};
+	bool weave_desk_log_waiting{false};
+	std::vector<uint8_t> weave_desk_log_scratch;
 	/*! @} */
 
 	/*!
@@ -36365,6 +36382,108 @@ svc_desk_publish_client(struct d3d11_service_system *sys,
 	c->weave_union_dp = c->zone_published ? dp : nullptr;
 }
 
+//! DXR_WEAVE_MASK_LOG=1 in the service's environment. Off by default.
+static bool
+svc_weave_mask_log_enabled(void)
+{
+	static int s_on = -1;
+	if (s_on < 0) {
+		const char *v = getenv("DXR_WEAVE_MASK_LOG");
+		s_on = (v != nullptr && v[0] == '1') ? 1 : 0;
+		if (s_on == 1) {
+			U_LOG_W(
+			    "DXR_WEAVE_MASK_LOG=1: one [weave_mask] line when a screen's published mask or its "
+			    "writer changes, at most four per second");
+		}
+	}
+	return s_on == 1;
+}
+
+/*!
+ * DXR_WEAVE_MASK_LOG: write the `[weave_mask]` line (comp_weave_mask_log.h)
+ * when the mask's content or its writer differs from what the last line said.
+ * At most one line per COMP_WEAVE_MASK_LOG_MIN_NS; a state that has to wait is
+ * written when the time is up (the tracker calls back), so the last state is
+ * always in the log. Caller holds render_mutex.
+ *
+ * @param have the mask has 3D cells and weave_desk_buf holds them.
+ */
+static void
+svc_desk_mask_log(struct d3d11_service_system *sys,
+                  struct u_weave_desktop_win32 *desk,
+                  struct d3d11_multi_compositor *mc,
+                  bool have,
+                  const struct u_wdw_screen_info *si,
+                  HWND writer)
+{
+	if (sys->weave_desk_log_written && sys->weave_desk_log_any == have && sys->weave_desk_log_seq == si->seq &&
+	    sys->weave_desk_log_writer == writer) {
+		sys->weave_desk_log_waiting = false; // back at what the log says
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	if (!comp_weave_mask_log_due(sys->weave_desk_log_ns, now_ns)) {
+		if (!sys->weave_desk_log_waiting) {
+			sys->weave_desk_log_waiting = true;
+			u_wdw_call_back_at(desk, (uint64_t)(sys->weave_desk_log_ns + COMP_WEAVE_MASK_LOG_MIN_NS));
+		}
+		return;
+	}
+
+	// The woven windows, of every session: a 3D rect is named after the one it lies in.
+	struct comp_weave_mask_log_win wins[COMP_WEAVE_MASK_LOG_WINDOWS + 1];
+	uint32_t win_count = 0;
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		const struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		for (uint32_t i = 1; o != nullptr && i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			const struct svc_weave_window *w = &o->weave_win[i];
+			if (o->weave_tab.id[i] == 0 || !w->obj_contributes) {
+				continue;
+			}
+			if (win_count < COMP_WEAVE_MASK_LOG_WINDOWS + 1) { // one over the limit says "more"
+				struct comp_weave_mask_log_win lw = {};
+				lw.id = (uint64_t)(uintptr_t)w->weave_hwnd;
+				lw.x = w->obj_x;
+				lw.y = w->obj_y;
+				lw.w = w->obj_w;
+				lw.h = w->obj_h;
+				wins[win_count++] = lw;
+			}
+		}
+	}
+
+	const size_t cells = (size_t)sys->weave_desk_w * sys->weave_desk_h;
+	const bool bytes = have && cells != 0 && sys->weave_desk_buf.size() >= cells && sys->weave_desk_div != 0;
+	if (bytes) {
+		sys->weave_desk_log_scratch.resize(cells);
+	}
+	struct comp_weave_mask_log_in in = {};
+	in.mask = bytes ? sys->weave_desk_buf.data() : nullptr;
+	in.scratch = bytes ? sys->weave_desk_log_scratch.data() : nullptr;
+	in.mask_w = sys->weave_desk_w;
+	in.mask_h = sys->weave_desk_h;
+	in.cell = si->div != 0 ? si->div : 1;
+	in.screen_x = si->rect.left;
+	in.screen_y = si->rect.top;
+	in.screen_w = (uint32_t)(si->rect.right - si->rect.left);
+	in.screen_h = (uint32_t)(si->rect.bottom - si->rect.top);
+	in.seq = si->seq;
+	in.writer = (uint64_t)(uintptr_t)writer;
+	in.wins = wins;
+	in.win_count = win_count;
+	static struct comp_weave_mask_log_rects s_work; // under render_mutex
+	char line[COMP_WEAVE_MASK_LOG_LINE];
+	comp_weave_mask_log_format(line, sizeof(line), &in, &s_work);
+	U_LOG_W("%s", line); // rate-limited above; off unless DXR_WEAVE_MASK_LOG=1
+
+	sys->weave_desk_log_written = true;
+	sys->weave_desk_log_any = have;
+	sys->weave_desk_log_seq = si->seq;
+	sys->weave_desk_log_writer = writer;
+	sys->weave_desk_log_ns = now_ns;
+	sys->weave_desk_log_waiting = false;
+}
+
 /*!
  * Bring what the display processors hold in line with the tracker: upload the
  * screen's mask when its content changed, hand it to its one writer, and have
@@ -36441,6 +36560,7 @@ svc_desk_publish(struct d3d11_service_system *sys, struct d3d11_service_composit
 			                                sys->weave_desk_buf.data(), si.mask_w, 0);
 			sys->weave_desk_seq = si.seq;
 			sys->weave_desk_rect = si.rect;
+			sys->weave_desk_div = si.div;
 		}
 	}
 
@@ -36471,6 +36591,12 @@ svc_desk_publish(struct d3d11_service_system *sys, struct d3d11_service_composit
 		if (o->weave_union_dp != nullptr && comp_weave_window_table_uses_objects(&o->weave_tab)) {
 			svc_desk_publish_client(sys, o, 0, 0);
 		}
+	}
+	if (svc_weave_mask_log_enabled()) {
+		// The writer is the window whose display processor holds the mask now.
+		const HWND writer =
+		    (cc != nullptr && cc->weave_union_dp != nullptr) ? cc->weave_win[cslot].weave_hwnd : nullptr;
+		svc_desk_mask_log(sys, desk, mc, have && sys->weave_desk_seq == si.seq, &si, writer);
 	}
 }
 
@@ -36803,24 +36929,23 @@ svc_window_object_note_woven(struct d3d11_service_system *sys,
                              const struct xrt_rect *flat_rects,
                              uint32_t flat_rect_count,
                              uint32_t win_w,
-                             uint32_t win_h)
+                             uint32_t win_h,
+                             bool frame_start)
 {
 	POINT o = {0, 0};
+	const bool fresh = !ww->obj_contributes; // it declared nothing: no earlier frame to add to
 	ww->obj_contributes = wnd != nullptr && win_w > 0 && win_h > 0 && ClientToScreen(wnd, &o) != FALSE;
 	ww->obj_x = (int32_t)o.x;
 	ww->obj_y = (int32_t)o.y;
 	ww->obj_w = win_w;
 	ww->obj_h = win_h;
-	ww->obj_rect_count =
-	    rect_count < COMP_WEAVE_UNION_RECTS_PER_WINDOW ? rect_count : COMP_WEAVE_UNION_RECTS_PER_WINDOW;
-	for (uint32_t i = 0; i < ww->obj_rect_count; i++) {
-		ww->obj_rects[i] = rects[i];
-	}
-	ww->obj_flat_count =
-	    flat_rect_count < IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX ? flat_rect_count : IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX;
-	for (uint32_t i = 0; i < ww->obj_flat_count; i++) {
-		ww->obj_flat[i] = flat_rects[i];
-	}
+	// The window's areas are those of every submit of the frame, not of this
+	// one: a frame with more tiles than a submit carries comes in several, and
+	// each used to replace the one before, which left the lens over the last
+	// tiles only.
+	static_assert(COMP_WEAVE_FRAME_FLAT == IPC_WEAVE_SUBMIT_FLAT_RECTS_MAX, "obj_flat's size");
+	comp_weave_window_frame_note(&ww->obj_frame, fresh, frame_start, rects, rect_count, flat_rects, flat_rect_count,
+	                             ww->obj_rects, &ww->obj_rect_count, ww->obj_flat, &ww->obj_flat_count);
 	if (svc_desk(sys) != nullptr) {
 		// ADR-067 R4: only said here. When it differs from the last submit the
 		// tracker's thread draws the screen's mask outside render_mutex and
@@ -38713,8 +38838,12 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		if (ww_is_object) {
 			// ADR-067 R3: one mask for the session's windows together, through
 			// one display processor. This window's makes no lens call.
+			// A frame begins where the output was cleared; a caller that sends
+			// rect lists and has never marked a frame's first submit sends one
+			// submit per frame.
+			const bool frame_start = clear_output || (!legacy_single_rect && !ww->weave_saw_frame_first);
 			svc_window_object_note_woven(sys, c, ww, wnd, wish_rects, wish_rect_count, flat_rects,
-			                             flat_rect_count, win_w, win_h);
+			                             flat_rect_count, win_w, win_h, frame_start);
 		} else {
 			service_weave_publish_wish(sys, c, dp, wnd, wish_rects, wish_rect_count, flat_rects,
 			                           flat_rect_count, win_w, win_h);

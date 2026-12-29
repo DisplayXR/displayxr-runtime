@@ -636,3 +636,228 @@ TEST_CASE("weave windows: the union never overruns its lists")
 		CHECK(u.rects[i * COMP_WEAVE_UNION_RECTS_PER_WINDOW].offset.w == (int32_t)i * 100 + 1);
 	}
 }
+
+namespace {
+
+struct FrameWin
+{
+	struct comp_weave_window_frame f = {};
+	struct xrt_rect out[COMP_WEAVE_UNION_RECTS_PER_WINDOW];
+	uint32_t n = 0;
+	struct xrt_rect flat[COMP_WEAVE_FRAME_FLAT];
+	uint32_t nf = 0;
+	bool fresh = true;
+
+	void
+	submit(bool first, const std::vector<struct xrt_rect> &r, const std::vector<struct xrt_rect> &fl = {})
+	{
+		comp_weave_window_frame_note(&f, fresh, first, r.data(), (uint32_t)r.size(), fl.data(),
+		                             (uint32_t)fl.size(), out, &n, flat, &nf);
+		fresh = false;
+	}
+	//! A frame of @p tiles, split into submits of at most @p per.
+	void
+	frame(const std::vector<struct xrt_rect> &tiles, size_t per = 32)
+	{
+		for (size_t at = 0; at < tiles.size() || at == 0; at += per) {
+			const size_t e = at + per < tiles.size() ? at + per : tiles.size();
+			submit(at == 0, std::vector<struct xrt_rect>(tiles.begin() + at, tiles.begin() + e));
+		}
+	}
+	bool
+	covers(int x, int y) const
+	{
+		for (uint32_t i = 0; i < n; i++) {
+			if (x >= out[i].offset.w && x < out[i].offset.w + out[i].extent.w && y >= out[i].offset.h &&
+			    y < out[i].offset.h + out[i].extent.h) {
+				return true;
+			}
+		}
+		return false;
+	}
+	bool
+	covers_all(const std::vector<struct xrt_rect> &tiles) const
+	{
+		for (const struct xrt_rect &t : tiles) {
+			if (!covers(t.offset.w, t.offset.h) ||
+			    !covers(t.offset.w + t.extent.w - 1, t.offset.h + t.extent.h - 1) ||
+			    !covers(t.offset.w + t.extent.w / 2, t.offset.h + t.extent.h / 2)) {
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
+struct xrt_rect
+tile(int x, int y, int w, int h)
+{
+	struct xrt_rect r = {};
+	r.offset.w = x;
+	r.offset.h = y;
+	r.extent.w = w;
+	r.extent.h = h;
+	return r;
+}
+
+//! @p count tiles of 100x60 in rows of ten, 120 apart, 80 down.
+std::vector<struct xrt_rect>
+grid(int count)
+{
+	std::vector<struct xrt_rect> v;
+	for (int i = 0; i < count; i++) {
+		v.push_back(tile((i % 10) * 120, (i / 10) * 80, 100, 60));
+	}
+	return v;
+}
+
+} // namespace
+
+TEST_CASE("weave window frame: below the limit the areas are the submit's, as given")
+{
+	FrameWin w;
+	const std::vector<struct xrt_rect> t = grid(10);
+	w.frame(t);
+	REQUIRE(w.n == 10);
+	REQUIRE(memcmp(w.out, t.data(), sizeof(t[0]) * 10) == 0);
+	w.frame(t); // the next frame, the same
+	REQUIRE(w.n == 10);
+	REQUIRE(memcmp(w.out, t.data(), sizeof(t[0]) * 10) == 0);
+	// 32 in one submit: still nothing merged.
+	FrameWin x;
+	const std::vector<struct xrt_rect> t32 = grid(32);
+	x.frame(t32);
+	x.frame(t32);
+	REQUIRE(x.n == 32);
+	REQUIRE(memcmp(x.out, t32.data(), sizeof(t32[0]) * 32) == 0);
+}
+
+TEST_CASE("weave window frame: a frame split over submits keeps every 3D tile")
+{
+	for (int count : {33, 80}) {
+		CAPTURE(count);
+		const std::vector<struct xrt_rect> t = grid(count);
+		FrameWin w;
+		w.frame(t);
+		REQUIRE(w.n <= COMP_WEAVE_UNION_RECTS_PER_WINDOW);
+		REQUIRE(w.covers_all(t));
+		// The first tile is declared by the first submit only, the last by the last.
+		REQUIRE(w.covers(50, 30));
+		REQUIRE(w.covers(t.back().offset.w + 50, t.back().offset.h + 30));
+		// Right of the grid and below it nothing became 3D.
+		REQUIRE_FALSE(w.covers(1300, 30));
+		REQUIRE_FALSE(w.covers(50, ((count + 9) / 10) * 80 + 40));
+
+		// The frames after: after every submit the list is the same, rect for
+		// rect, so nothing is redrawn while the page stands still.
+		w.frame(t);
+		const std::vector<struct xrt_rect> settled(w.out, w.out + w.n);
+		for (int k = 0; k < 3; k++) {
+			for (size_t at = 0; at < t.size(); at += 32) {
+				const size_t e = at + 32 < t.size() ? at + 32 : t.size();
+				w.submit(at == 0, std::vector<struct xrt_rect>(t.begin() + at, t.begin() + e));
+				REQUIRE(w.n == settled.size());
+				REQUIRE(memcmp(w.out, settled.data(), sizeof(settled[0]) * settled.size()) == 0);
+				REQUIRE(w.covers_all(t));
+			}
+		}
+	}
+}
+
+TEST_CASE("weave window frame: an area that goes away is out with the frame after, a new one is in at once")
+{
+	FrameWin w;
+	std::vector<struct xrt_rect> t = grid(40);
+	w.frame(t);
+	w.frame(t);
+	// The last row goes away and a tile far off appears, in the second submit.
+	std::vector<struct xrt_rect> u(t.begin(), t.begin() + 30);
+	u.push_back(tile(3000, 3000, 50, 50));
+	w.submit(true, std::vector<struct xrt_rect>(u.begin(), u.begin() + 16));
+	REQUIRE_FALSE(w.covers(3010, 3010));
+	REQUIRE(w.covers(50, 3 * 80 + 30)); // the old row is still held: the frame is not over
+	w.submit(false, std::vector<struct xrt_rect>(u.begin() + 16, u.end()));
+	REQUIRE(w.covers(3010, 3010));
+	REQUIRE(w.covers(50, 3 * 80 + 30));
+	w.frame(u, 16);
+	REQUIRE(w.covers(3010, 3010));
+	REQUIRE_FALSE(w.covers(50, 3 * 80 + 30));
+	REQUIRE(w.covers_all(u));
+
+	// A window that was not woven in between starts over: nothing old comes back.
+	w.fresh = true;
+	w.submit(false, {tile(10, 10, 20, 20)});
+	REQUIRE(w.n == 1);
+	REQUIRE_FALSE(w.covers(3010, 3010));
+}
+
+TEST_CASE("weave window frame: 2D areas gather the same way and still win over merged 3D areas")
+{
+	FrameWin w;
+	const std::vector<struct xrt_rect> t = grid(80);
+	// A 2D strip across the second row of tiles, sent with the first submit
+	// only, and 20 small ones with the second: more than the list holds.
+	std::vector<struct xrt_rect> fl2;
+	for (int i = 0; i < 20; i++) {
+		fl2.push_back(tile(i * 50, 500, 30, 10));
+	}
+	for (int k = 0; k < 2; k++) {
+		w.submit(true, std::vector<struct xrt_rect>(t.begin(), t.begin() + 32), {tile(0, 90, 1200, 20)});
+		w.submit(false, std::vector<struct xrt_rect>(t.begin() + 32, t.begin() + 64), fl2);
+		w.submit(false, std::vector<struct xrt_rect>(t.begin() + 64, t.end()));
+	}
+	REQUIRE(w.covers_all(t));
+	REQUIRE(w.nf <= COMP_WEAVE_FRAME_FLAT);
+	auto flat_covers = [&](int x, int y) {
+		for (uint32_t i = 0; i < w.nf; i++) {
+			if (x >= w.flat[i].offset.w && x < w.flat[i].offset.w + w.flat[i].extent.w &&
+			    y >= w.flat[i].offset.h && y < w.flat[i].offset.h + w.flat[i].extent.h) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// The strip is whole, although the 3D tiles around it were merged over it.
+	for (int x = 0; x < 1200; x += 7) {
+		REQUIRE(flat_covers(x, 90));
+		REQUIRE(flat_covers(x, 109));
+	}
+	REQUIRE(w.covers(50, 100)); // 3D says yes here, 2D says no: the mask is 3D minus 2D
+	for (const struct xrt_rect &r : fl2) {
+		REQUIRE(flat_covers(r.offset.w, r.offset.h));
+		REQUIRE(flat_covers(r.offset.w + 29, r.offset.h + 9));
+	}
+	REQUIRE_FALSE(flat_covers(50, 30)); // a tile away from every 2D area stays 3D
+	REQUIRE_FALSE(flat_covers(50, 300));
+}
+
+TEST_CASE("weave windows union: two windows of one size that declare the same numbers are both in")
+{
+	// One full-window tile each, window-relative: the numbers are identical.
+	const struct xrt_rect full = tile(0, 0, 1890, 2050);
+	struct comp_weave_window_area a[2] = {};
+	for (int i = 0; i < 2; i++) {
+		a[i].contributes = true;
+		a[i].x = i == 0 ? 15 : 1935;
+		a[i].y = 7;
+		a[i].w = 1890;
+		a[i].h = 2050;
+		a[i].rects = &full;
+		a[i].rect_count = 1;
+	}
+	static struct comp_weave_union one, both, again;
+	comp_weave_windows_union(a, 1, &one);
+	comp_weave_windows_union(a, 2, &both);
+	REQUIRE(one.rect_count == 1);
+	REQUIRE(both.rect_count == 2);
+	REQUIRE(both.x == 15);
+	REQUIRE(both.w == 1935 + 1890 - 15);
+	REQUIRE(both.rects[0].offset.w == 0);
+	REQUIRE(both.rects[1].offset.w == 1920);
+	REQUIRE(both.rects[1].extent.w == 1890);
+	REQUIRE(both.key != one.key); // the second window joining is a change: the mask is drawn again
+	// The second window alone is not the first alone either.
+	comp_weave_windows_union(&a[1], 1, &again);
+	REQUIRE(again.key != one.key);
+	REQUIRE(again.x == 1935);
+}

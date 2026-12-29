@@ -95,6 +95,7 @@ struct u_weave_desktop_win32
 	bool hold;
 	uint32_t window_count;
 	uint64_t reported_generation; //!< the generation the callback last spoke for
+	uint64_t call_back_ns;        //!< u_wdw_call_back_at; 0 = none. Guarded by @ref lock.
 
 	HANDLE stop_event;
 	HANDLE wake_event; //!< auto-reset: look now
@@ -553,8 +554,15 @@ wdw_thread(LPVOID ptr)
 	while (!quit) {
 		uint64_t now = os_monotonic_get_ns();
 		DWORD timeout = INFINITE;
-		if (next_ns != 0) {
-			timeout = next_ns > now ? (DWORD)((next_ns - now + WDW_MS_NS - 1) / WDW_MS_NS) : 0;
+		AcquireSRWLockShared(&wdw->lock);
+		const uint64_t call_back_ns = wdw->call_back_ns;
+		ReleaseSRWLockShared(&wdw->lock);
+		uint64_t wait_ns = next_ns;
+		if (call_back_ns != 0 && (wait_ns == 0 || call_back_ns < wait_ns)) {
+			wait_ns = call_back_ns;
+		}
+		if (wait_ns != 0) {
+			timeout = wait_ns > now ? (DWORD)((wait_ns - now + WDW_MS_NS - 1) / WDW_MS_NS) : 0;
 		}
 		const DWORD r = MsgWaitForMultipleObjectsEx(2, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 		if (r == WAIT_OBJECT_0) {
@@ -574,16 +582,25 @@ wdw_thread(LPVOID ptr)
 			next_ns = wdw->kick_ns;
 		}
 		now = os_monotonic_get_ns();
-		if (quit || (!due && (next_ns == 0 || now < next_ns))) {
+		const bool call_back = call_back_ns != 0 && now >= call_back_ns;
+		if (quit || (!due && !call_back && (next_ns == 0 || now < next_ns))) {
 			continue;
 		}
 		wdw->kick_ns = 0;
+		if (call_back) {
+			AcquireSRWLockExclusive(&wdw->lock);
+			if (wdw->call_back_ns == call_back_ns) {
+				wdw->call_back_ns = 0; // a later one asked meanwhile stays
+			}
+			ReleaseSRWLockExclusive(&wdw->lock);
+		}
 
 		AcquireSRWLockShared(&wdw->lock);
 		const bool any = wdw->window_count > 0;
 		ReleaseSRWLockShared(&wdw->lock);
 		wdw_hooks(wdw, any);
-		if (wdw_look(wdw) && wdw->on_change != NULL) {
+		const bool changed = wdw_look(wdw);
+		if ((changed || call_back) && wdw->on_change != NULL) {
 			wdw->on_change(wdw->userdata);
 		}
 		if (!any) {
@@ -810,6 +827,7 @@ u_wdw_screen_read(struct u_weave_desktop_win32 *wdw,
 		out->rect = s->rect;
 		out->mask_w = s->mask.mask_w;
 		out->mask_h = s->mask.mask_h;
+		out->div = s->mask.div;
 		out->seq = s->mask.seq;
 		out->any = s->mask.any;
 		out->carrier = u_wd_screen_carrier(wdw->wd, screen_id);
@@ -820,4 +838,22 @@ u_wdw_screen_read(struct u_weave_desktop_win32 *wdw,
 	}
 	ReleaseSRWLockExclusive(&wdw->lock);
 	return found;
+}
+
+void
+u_wdw_call_back_at(struct u_weave_desktop_win32 *wdw, uint64_t at_ns)
+{
+	if (wdw == NULL || at_ns == 0) {
+		return;
+	}
+	bool wake = false;
+	AcquireSRWLockExclusive(&wdw->lock);
+	if (wdw->call_back_ns == 0 || at_ns < wdw->call_back_ns) {
+		wdw->call_back_ns = at_ns;
+		wake = true; // the thread works its sleep out again
+	}
+	ReleaseSRWLockExclusive(&wdw->lock);
+	if (wake) {
+		SetEvent(wdw->wake_event);
+	}
 }

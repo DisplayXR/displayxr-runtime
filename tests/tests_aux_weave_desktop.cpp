@@ -838,3 +838,38 @@ TEST_CASE("weave desktop: a window with more 2D areas than a mask entry holds ke
 	REQUIRE(d.set_cells(SCREEN_A) == 200 * 100 - 24 * 2 * 3);
 	REQUIRE(d.on(SCREEN_A, 2, 3));
 }
+
+TEST_CASE("weave desktop: two windows of one size that declare the same numbers are both in the mask")
+{
+	Desk d;
+	d.screens();
+	// Side by side, one full-window tile each: window-relative, so identical.
+	struct u_wd_declared decl = {};
+	decl.woven = true;
+	decl.carry_screen = SCREEN_A;
+	decl.area_count = 1;
+	decl.areas[0] = {0, 0, 90, 80};
+	const struct u_wv_rect ca = rc(5, 10, 95, 90), cb = rc(105, 10, 195, 90);
+	REQUIRE(u_wd_window_add(d.wd, 1, 1));
+	d.place(1, ca);
+	REQUIRE(u_wd_window_declare(d.wd, 1, &decl, nullptr));
+	d.step();
+	REQUIRE(d.set_cells(SCREEN_A) == 90 * 80);
+	const uint64_t seq = d.mask(SCREEN_A).seq;
+
+	REQUIRE(u_wd_window_add(d.wd, 2, 2));
+	d.place(2, cb);
+	// The same bytes as window 1 declared: still a change, for this window.
+	REQUIRE(u_wd_window_declare(d.wd, 2, &decl, nullptr));
+	REQUIRE(d.step(1));
+	REQUIRE(d.mask(SCREEN_A).seq != seq);
+	REQUIRE(d.set_cells(SCREEN_A) == 2 * 90 * 80);
+	REQUIRE(d.on(SCREEN_A, 50, 50));
+	REQUIRE(d.on(SCREEN_A, 150, 50));
+	REQUIRE_FALSE(d.on(SCREEN_A, 100, 50)); // the gap between them
+	// Declared again, unchanged: nothing to do, and both stay.
+	REQUIRE_FALSE(u_wd_window_declare(d.wd, 1, &decl, nullptr));
+	REQUIRE_FALSE(u_wd_window_declare(d.wd, 2, &decl, nullptr));
+	d.step(1);
+	REQUIRE(d.set_cells(SCREEN_A) == 2 * 90 * 80);
+}

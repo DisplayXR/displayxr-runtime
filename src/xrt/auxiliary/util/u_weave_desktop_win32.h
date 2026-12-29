@@ -42,6 +42,7 @@ struct u_wdw_screen_info
 {
 	struct u_wv_rect rect; //!< the screen, desktop px
 	uint32_t mask_w, mask_h;
+	uint32_t div;     //!< pixels per cell
 	uint64_t seq;     //!< content generation; never 0 once a mask exists
 	bool any;         //!< false = every cell is 2D
 	uint64_t carrier; //!< the owner that is handed this mask; 0 = none
@@ -107,6 +108,15 @@ u_wdw_screen_read(struct u_weave_desktop_win32 *wdw,
                   uint8_t *buf,
                   size_t cap,
                   struct u_wdw_screen_info *out);
+
+/*!
+ * Call the change callback once more, no earlier than @p at_ns (monotonic),
+ * whether anything changed or not. For a caller that put something off (a
+ * rate-limited log line) and must come back to it. One time is kept: the
+ * earliest asked for. Any thread.
+ */
+void
+u_wdw_call_back_at(struct u_weave_desktop_win32 *wdw, uint64_t at_ns);
 
 #ifdef __cplusplus
 }

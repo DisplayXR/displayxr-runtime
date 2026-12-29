@@ -526,6 +526,169 @@ comp_weave_windows_union(const struct comp_weave_window_area *areas, uint32_t co
 	out->key = h != 0 ? h : 1;
 }
 
+/*
+ *
+ * A window's areas over the submits of one frame.
+ *
+ */
+
+//! Per window: the most per-submit 2D rects kept (the wire's cap for one submit).
+#define COMP_WEAVE_FRAME_FLAT 16
+
+/*!
+ * What a window declares, gathered over a frame.
+ *
+ * A caller with more 3D tiles than one submit carries splits the frame into
+ * several submits for the window; only the first is marked as the frame's
+ * first. Each submit's rects are a part of the frame, not the frame, so the
+ * window's areas are the rects of all its submits since the frame began.
+ *
+ * Nothing says which submit is the frame's last. So what the window declares
+ * is the frame before, as it ended, together with the frame so far. While a
+ * page stands still that is the same list after every submit (no mask is
+ * redrawn mid-frame); an area that appears is in at once; an area that goes
+ * away is out when the frame after starts.
+ */
+struct comp_weave_window_frame
+{
+	struct xrt_rect cur[COMP_WEAVE_UNION_RECTS_PER_WINDOW]; //!< this frame so far
+	uint32_t cur_count;
+	struct xrt_rect prev[COMP_WEAVE_UNION_RECTS_PER_WINDOW]; //!< the frame before, complete
+	uint32_t prev_count;
+	struct xrt_rect cur_flat[COMP_WEAVE_FRAME_FLAT];
+	uint32_t cur_flat_count;
+	struct xrt_rect prev_flat[COMP_WEAVE_FRAME_FLAT];
+	uint32_t prev_flat_count;
+};
+
+static inline struct xrt_rect
+comp_weave_rect_box(const struct xrt_rect *a, const struct xrt_rect *b)
+{
+	const int64_t l = a->offset.w < b->offset.w ? a->offset.w : b->offset.w;
+	const int64_t t = a->offset.h < b->offset.h ? a->offset.h : b->offset.h;
+	const int64_t ar = (int64_t)a->offset.w + a->extent.w, br = (int64_t)b->offset.w + b->extent.w;
+	const int64_t ab = (int64_t)a->offset.h + a->extent.h, bb = (int64_t)b->offset.h + b->extent.h;
+	const int64_t r = ar > br ? ar : br, bo = ab > bb ? ab : bb;
+	struct xrt_rect o;
+	o.offset.w = (int32_t)l;
+	o.offset.h = (int32_t)t;
+	o.extent.w = (int32_t)(r - l);
+	o.extent.h = (int32_t)(bo - t);
+	return o;
+}
+
+/*!
+ * Add @p r to a list of at most @p cap (>= 1) rects without losing any of its
+ * pixels. A rect that lies in one already listed adds nothing. When the list
+ * is full, the two rects (of the list and @p r) whose bounding box adds the
+ * least area that neither covers become that box. For 3D areas the excess errs
+ * toward 3D, for 2D areas toward 2D; the mask is 3D minus 2D, so a declared 2D
+ * area still wins over a merged 3D one. An empty @p r is ignored.
+ */
+static inline void
+comp_weave_rects_add(struct xrt_rect *list, uint32_t *count, uint32_t cap, const struct xrt_rect *r)
+{
+	if (cap == 0 || r->extent.w <= 0 || r->extent.h <= 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < *count; i++) {
+		const struct xrt_rect *o = &list[i];
+		if (r->offset.w >= o->offset.w && r->offset.h >= o->offset.h &&
+		    (int64_t)r->offset.w + r->extent.w <= (int64_t)o->offset.w + o->extent.w &&
+		    (int64_t)r->offset.h + r->extent.h <= (int64_t)o->offset.h + o->extent.h) {
+			return;
+		}
+	}
+	if (*count < cap) {
+		list[(*count)++] = *r;
+		return;
+	}
+	// Full: cap + 1 rects for cap places. Index cap stands for @p r.
+	uint32_t bi = 0, bj = 1;
+	int64_t best = INT64_MAX;
+	for (uint32_t i = 0; i < cap; i++) {
+		for (uint32_t j = i + 1; j <= cap; j++) {
+			const struct xrt_rect *b = j < cap ? &list[j] : r;
+			const struct xrt_rect u = comp_weave_rect_box(&list[i], b);
+			const int64_t e = (int64_t)u.extent.w * u.extent.h -
+			                  (int64_t)list[i].extent.w * list[i].extent.h -
+			                  (int64_t)b->extent.w * b->extent.h;
+			if (e < best) {
+				best = e;
+				bi = i;
+				bj = j;
+			}
+		}
+	}
+	if (bj < cap) {
+		list[bi] = comp_weave_rect_box(&list[bi], &list[bj]);
+		list[bj] = *r;
+	} else {
+		list[bi] = comp_weave_rect_box(&list[bi], r);
+	}
+}
+
+/*!
+ * Note one woven submit of a window and say what the window declares now.
+ *
+ * @param fresh       the window declared nothing before this submit (it was
+ *                    not woven): what an earlier frame left is forgotten.
+ * @param frame_start this submit begins a frame.
+ * @param out_rects   COMP_WEAVE_UNION_RECTS_PER_WINDOW rects.
+ * @param out_flat    COMP_WEAVE_FRAME_FLAT rects.
+ */
+static inline void
+comp_weave_window_frame_note(struct comp_weave_window_frame *f,
+                             bool fresh,
+                             bool frame_start,
+                             const struct xrt_rect *rects,
+                             uint32_t rect_count,
+                             const struct xrt_rect *flat,
+                             uint32_t flat_count,
+                             struct xrt_rect *out_rects,
+                             uint32_t *out_rect_count,
+                             struct xrt_rect *out_flat,
+                             uint32_t *out_flat_count)
+{
+	if (fresh) {
+		f->cur_count = f->prev_count = 0;
+		f->cur_flat_count = f->prev_flat_count = 0;
+	} else if (frame_start) {
+		for (uint32_t i = 0; i < f->cur_count; i++) {
+			f->prev[i] = f->cur[i];
+		}
+		f->prev_count = f->cur_count;
+		for (uint32_t i = 0; i < f->cur_flat_count; i++) {
+			f->prev_flat[i] = f->cur_flat[i];
+		}
+		f->prev_flat_count = f->cur_flat_count;
+		f->cur_count = 0;
+		f->cur_flat_count = 0;
+	}
+	for (uint32_t i = 0; rects != NULL && i < rect_count; i++) {
+		comp_weave_rects_add(f->cur, &f->cur_count, COMP_WEAVE_UNION_RECTS_PER_WINDOW, &rects[i]);
+	}
+	for (uint32_t i = 0; flat != NULL && i < flat_count; i++) {
+		comp_weave_rects_add(f->cur_flat, &f->cur_flat_count, COMP_WEAVE_FRAME_FLAT, &flat[i]);
+	}
+	// The frame before first: on a page that stands still the list is then that
+	// frame's, rect for rect, whatever part of this frame has arrived.
+	*out_rect_count = 0;
+	for (uint32_t i = 0; i < f->prev_count; i++) {
+		comp_weave_rects_add(out_rects, out_rect_count, COMP_WEAVE_UNION_RECTS_PER_WINDOW, &f->prev[i]);
+	}
+	for (uint32_t i = 0; i < f->cur_count; i++) {
+		comp_weave_rects_add(out_rects, out_rect_count, COMP_WEAVE_UNION_RECTS_PER_WINDOW, &f->cur[i]);
+	}
+	*out_flat_count = 0;
+	for (uint32_t i = 0; i < f->prev_flat_count; i++) {
+		comp_weave_rects_add(out_flat, out_flat_count, COMP_WEAVE_FRAME_FLAT, &f->prev_flat[i]);
+	}
+	for (uint32_t i = 0; i < f->cur_flat_count; i++) {
+		comp_weave_rects_add(out_flat, out_flat_count, COMP_WEAVE_FRAME_FLAT, &f->cur_flat[i]);
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif
