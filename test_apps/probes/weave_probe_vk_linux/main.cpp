@@ -51,6 +51,10 @@
  * sync_file ON THE GPU, then checked against that frame's parity.
  * --no-release-wait skips that wait: the negative control, which must FAIL.
  * --linear forces LINEAR inputs.
+ * --hw2d-at=N / --hw3d-at=N request the 2D / 3D hardware state at frame N of
+ * the long run (run several copies to test that one window's 2D request leaves
+ * the lens on for the others). "timing:" lines report window creation time and
+ * the submit turnaround.
  *
  * --span2d (#1654 on the service path): the off-panel part of the window must
  * come back FLAT 2D (one view of the input, in register with the window), the
@@ -191,6 +195,21 @@ static const XrRect2Di kRectB = {{700, 400}, {400, 200}};
 static const XrRect2Di kOverlayBar = {{200, 30}, {800, 40}};
 // A fake on-screen origin for the bound window (fed to the DP phase slot).
 static XrOffset2Di kWinOrigin = {64, 48}; // --bind-origin=X,Y overrides it
+// --hw2d-at=N / --hw3d-at=N: call xrRequestDisplayModeDXR(2D / 3D) before frame N of the
+// long run. With several probe copies this is the per-window lens-vote test: one copy asks
+// for 2D while the others still want 3D, and the lens must stay on (#3059 R0).
+static int g_hw2d_at = -1;
+static int g_hw3d_at = -1;
+
+//! Wall clock in milliseconds (CLOCK_REALTIME), so lines from several probe copies line up.
+static double
+probe_now_ms(void)
+{
+	struct timespec ts;
+	timespec_get(&ts, TIME_UTC);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
 // --bind-logical=LX,LY,SCALE: chain an XrWeaveWindowLogicalOriginDXR (v12) on the first bind.
 static bool g_bind_logical = false;
 static XrOffset2Di g_bind_logical_origin = {0, 0};
@@ -2366,6 +2385,10 @@ main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "--frames=", 9) == 0) {
 			frames = atoi(argv[i] + 9);
+		} else if (strncmp(argv[i], "--hw2d-at=", 10) == 0) {
+			g_hw2d_at = atoi(argv[i] + 10);
+		} else if (strncmp(argv[i], "--hw3d-at=", 10) == 0) {
+			g_hw3d_at = atoi(argv[i] + 10);
 		} else if (strncmp(argv[i], "--service-pid=", 14) == 0) {
 			service_pid = atol(argv[i] + 14);
 		} else if (strncmp(argv[i], "--dump-dir=", 11) == 0) {
@@ -2410,7 +2433,7 @@ main(int argc, char **argv)
 			    "[--linear]] [--span2d] [--flat-regions] [--lift "
 			    "[--service-log=PATH]] [--bind-origin=X,Y] "
 			    "[--bind-logical=LX,LY,SCALE] "
-			    "[--move-to=X,Y,LX,LY,SCALE]...",
+			    "[--move-to=X,Y,LX,LY,SCALE]... [--hw2d-at=N] [--hw3d-at=N]",
 			    argv[0]);
 			return 2;
 		}
@@ -2511,6 +2534,8 @@ main(int argc, char **argv)
 	ici.enabledExtensionCount = (uint32_t)enabled.size();
 	ici.enabledExtensionNames = enabled.data();
 	XrInstance instance = XR_NULL_HANDLE;
+	// Timing lines ("timing: ...") give window creation time: this stamp to the first woven frame.
+	LOG("timing: xrCreateInstance start %.3f ms", probe_now_ms());
 	XR_CHECK(xrCreateInstance(&ici, &instance));
 
 	XrSystemGetInfo sgi = {XR_TYPE_SYSTEM_GET_INFO};
@@ -2820,7 +2845,18 @@ main(int argc, char **argv)
 	uint64_t last_fv = 0;
 	int probe_fds_early = -1, svc_fds_early = -1;
 	bool pass = true;
+	double submit_sum_ms = 0.0, submit_max_ms = 0.0;
+	int submit_n = 0;
+	PFN_xrRequestDisplayModeDXR pfn_hwmode = nullptr;
+	xrGetInstanceProcAddr(instance, "xrRequestDisplayModeDXR", (PFN_xrVoidFunction *)&pfn_hwmode);
 	for (int frame = 0; frame < frames; frame++) {
+		if ((frame == g_hw2d_at || frame == g_hw3d_at) && pfn_hwmode != nullptr) {
+			const XrDisplayModeDXR m = frame == g_hw2d_at ? XR_DISPLAY_MODE_2D_DXR : XR_DISPLAY_MODE_3D_DXR;
+			const double t = probe_now_ms();
+			const XrResult hr = pfn_hwmode(session, m);
+			LOG("frame %d: xrRequestDisplayModeDXR(%s) -> %d at %.3f ms", frame,
+			    m == XR_DISPLAY_MODE_2D_DXR ? "2D" : "3D", (int)hr, t);
+		}
 		// Alternate the two inputs: a rotating pool must hit the cache, not re-import.
 		submit.inputTexture = (void *)(intptr_t)input[frame & 1].fd;
 		// --move-to: the window moves between frames, as a dragged window does.
@@ -2847,7 +2883,25 @@ main(int argc, char **argv)
 			    g_moves[m].origin.y, g_moves[m].logical.x, g_moves[m].logical.y, (double)g_moves[m].scale);
 		}
 		XrWeaveOutputDXR out = {(XrStructureType)XR_TYPE_WEAVE_OUTPUT_DXR};
+		const double submit_t0 = probe_now_ms();
 		XrResult r = pfn_submit(session, &submit, &out);
+		const double submit_ms = probe_now_ms() - submit_t0;
+		// The submit is synchronous (it returns the woven output), so its wall time is the
+		// service's weave turnaround for this window, GPU queueing included. One line per
+		// 2000 frames: average and worst.
+		if (frame == 0) {
+			LOG("timing: first woven frame at %.3f ms (submit %.2f ms)", submit_t0 + submit_ms, submit_ms);
+		} else {
+			submit_sum_ms += submit_ms;
+			submit_max_ms = submit_ms > submit_max_ms ? submit_ms : submit_max_ms;
+			submit_n++;
+		}
+		if (submit_n > 0 && (submit_n == 2000 || frame == frames - 1)) {
+			LOG("timing: submit avg %.3f ms, max %.2f ms over %d frames", submit_sum_ms / submit_n,
+			    submit_max_ms, submit_n);
+			submit_sum_ms = submit_max_ms = 0.0;
+			submit_n = 0;
+		}
 		if (XR_FAILED(r)) {
 			LOG("FAIL: xrWeaveSubmitDXR frame %d -> %d", frame, (int)r);
 			return 1;
