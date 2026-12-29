@@ -36183,6 +36183,9 @@ svc_window_dp_worker(struct d3d11_service_system *sys, struct d3d11_service_comp
 	int next = COMP_WEAVE_WINDOW_DP_NONE;
 	if (ww->weave_dp != nullptr) {
 		next = COMP_WEAVE_WINDOW_DP_READY;
+		// The idle time of a new display processor starts now, not at the
+		// window's last woven submit: that may be long ago, or never.
+		ww->obj_last_woven_ns.store((int64_t)os_monotonic_get_ns(), std::memory_order_release);
 	} else if (ww->weave_dp_refused) {
 		next = COMP_WEAVE_WINDOW_DP_REFUSED;
 	}
