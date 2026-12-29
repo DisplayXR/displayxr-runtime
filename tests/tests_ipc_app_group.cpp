@@ -63,3 +63,32 @@ TEST_CASE("ipc_app_group_same: unknown tree falls back to the executable", "[ipc
 	// Neither tree nor executable: the declared name is all there is.
 	CHECK(ipc_app_group_same("Cube", "", 0, 0, "Cube", "", 0, 0));
 }
+
+TEST_CASE("ipc_app_group_same_family: one running instance of an app", "[ipc][weave]")
+{
+	const char *n = "ChromiumInline3D";
+	const long browser[IPC_APP_LINEAGE_MAX] = {100, 7, 0, 0};
+	const long zygote_gpu[IPC_APP_LINEAGE_MAX] = {130, 110, 100, 7}; // browser -> zygote -> GPU process
+	CHECK(ipc_app_group_same_family(n, browser, n, zygote_gpu));
+	CHECK(ipc_app_group_same_family(n, zygote_gpu, n, browser));
+	CHECK(ipc_app_group_same_family(n, browser, n, browser)); // a brokered connection: the same peer
+
+	// A second instance, started from the same shell (7) or not: its token 1 is
+	// not the first instance's token 1.
+	const long second[IPC_APP_LINEAGE_MAX] = {200, 7, 0, 0};
+	const long second_gpu[IPC_APP_LINEAGE_MAX] = {230, 210, 200, 7};
+	CHECK_FALSE(ipc_app_group_same_family(n, browser, n, second));
+	CHECK_FALSE(ipc_app_group_same_family(n, browser, n, second_gpu));
+	CHECK_FALSE(ipc_app_group_same_family(n, zygote_gpu, n, second_gpu));
+
+	// A launcher and the app it started.
+	const long app[IPC_APP_LINEAGE_MAX] = {300, 100, 7, 0};
+	CHECK_FALSE(ipc_app_group_same_family("Launcher", browser, "Cube", app));
+
+	// What could not be read is a no.
+	const long unknown[IPC_APP_LINEAGE_MAX] = {0, 0, 0, 0};
+	CHECK_FALSE(ipc_app_group_same_family(n, unknown, n, unknown));
+	CHECK_FALSE(ipc_app_group_same_family(n, browser, n, unknown));
+	CHECK_FALSE(ipc_app_group_same_family("", browser, "", browser));
+	CHECK_FALSE(ipc_app_group_same_family(nullptr, browser, nullptr, browser));
+}

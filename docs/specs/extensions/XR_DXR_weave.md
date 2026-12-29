@@ -1426,10 +1426,32 @@ about:
 | `XrWeaveSubmitInfoDXR` | `xrWeaveSubmitDXR` | Required on every submit of a session with window objects. |
 | `XrWeaveBindWindowInfoDXR` | `xrWeaveBindWindow2DXR` | New geometry for the window. Nothing is bound: `windowHandle` is NULL or the handle the window was created with. |
 | `XrWeaveSnapGridInfoDXR` | `xrWeaveSnapWindowGridDXR` | Snap for that window. |
-| `XrViewLocateInfo` | `xrLocateViews` | Frame the views for that window. The select is validated; the per-window framing follows with ADR-067's view work, until then the views are the session's. |
+| `XrViewLocateInfo` | `xrLocateViews` | Frame the views for that window (below). |
 
 `xrWeaveSnapWindowRectDXR` and `xrWeaveSetScreenFlatRegionsDXR` have no chain; their per-window
 forms take the window itself.
+
+**Views.** With a select, `xrLocateViews` frames its views for that window: the window's rect on its
+screen, from the one viewer's eyes. A chained `XR_DXR_view_rig` descriptor, zone rect, raw block and
+depth budget work as in any locate and are about that window. Moving one window changes its views and
+no other window's. The screen is chosen per window: a window, or the element a zone names, that lies
+wholly on another screen gets that screen's eyes and geometry. A window without a known place yet is
+framed for the whole display, and one that no display processor sees a viewer for, from the nominal
+viewer. A locate does not wait for the weave calls of another thread and does not change which window
+they are about. If the service refuses the locate, it reports `XR_ERROR_RUNTIME_FAILURE`; it never
+returns the views of something else. Without a select the views are the session's, as before v27.
+
+**One rendering-mode table per session.** `xrEnumerateDisplayRenderingModesDXR` tells a session with
+several windows the table of its oldest window that is being woven. Submitting for another window does
+not change it.
+
+**The same window from two sessions.** An app may locate from one process and weave from another. The
+service then has to know that both mean the same window. For window objects only `windowHandle` says
+so, never the window's rect: two windows may have the same size and place. So give the window the
+same `windowHandle` in both sessions: the HWND or XID, or on native Wayland the token that the app
+chose for it. Tokens are compared only between processes of one running app (same application name,
+and one process started the other, directly or through a helper). A window created with NULL is never
+matched.
 
 **Submit.** A window has no single-rect layout: its submit chains `XrWeaveSubmitRectsDXR`, whose
 rects are the window's 3D areas. `rectCount` may be 0 here (only here): the window has no 3D area
@@ -1463,6 +1485,11 @@ their 2D areas to the display processor, which alone decides what the panel does
 a lens grid (`xrGetLocal3DZoneCapabilitiesDXR`). `xrRequestDisplayModeDXR` and
 `xrRequestDisplayRenderingModeDXR` from a session with window objects are accepted, ignored and
 logged once: one window's request must not switch the panel under the others.
+
+**Hardware state is information.** The session gets `XrEventDataHardwareDisplayStateChangedDXR` like
+any other session: once per change and session, not per window. It says what the panel does now, which
+the display processor decided from all areas on it. It is not a reason to stop submitting, to change
+the declared areas, or to ask for a mode.
 
 **Lifetime.** At most `XR_WEAVE_MAX_WINDOWS_DXR` live windows per session; the service may refuse
 earlier. Both report `XR_ERROR_LIMIT_REACHED` and leave the other windows alone. A destroy takes the
@@ -1506,8 +1533,9 @@ for itself between its implicit window and window objects.
   window objects is accepted and ignored: the declared areas decide for that window.
 
 **Wire.** Each frame costs one message per window, as for one window: the submit carries the
-window's id and the reply its state. Other calls name the window only when it differs from the
-last one. The messages of a session without window objects are unchanged.
+window's id and the reply its state. A locate for a window carries the window's id too, on a message
+of its own. Other calls name the window only when it differs from the last one. The messages of a
+session without window objects are unchanged.
 
 ## 6. Version history
 

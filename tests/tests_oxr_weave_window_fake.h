@@ -61,6 +61,16 @@ wf_session_destroy(XrSession session);
 //! The two hooks other files call (oxr_api_session.c).
 bool
 wf_ignore_mode_request(XrSession session);
+//! xrLocateViews from its window select on, over a locate that only asks the service
+//! for the views. @p out_views is what the service framed them for: 100 + the window.
+XrResult
+wf_locate(XrSession session, const void *next, uint32_t *out_views);
+//! Whether that locate marked the session lost.
+bool
+wf_session_lost(XrSession session);
+//! What the service answers the next locates with, when it has the window.
+void
+wf_set_locate_xret(int xret);
 XrResult
 wf_window_id_from_chain(XrSession session, const void *next, uint32_t *out_id);
 

@@ -80,6 +80,39 @@ ipc_app_group_same(const char *name_a,
 	return true;
 }
 
+//! A process and its nearest ancestors: enough for a helper forked by a helper of
+//! the app (a browser's GPU process comes from its zygote).
+#define IPC_APP_LINEAGE_MAX 4
+
+/*!
+ * Are A and B connections of ONE running instance of an application, as one app's
+ * own window tokens (XR_DXR_weave v27 on native Wayland) need? Stricter than
+ * @ref ipc_app_group_same: the same declared name, and one process is the other or
+ * its ancestor. Two instances under one parent (started from the same shell) are
+ * two apps here, and what cannot be read is a no.
+ *
+ * @param lineage_a / lineage_b  The process, its parent, ...; 0 = unknown / end.
+ */
+static inline bool
+ipc_app_group_same_family(const char *name_a,
+                          const long lineage_a[IPC_APP_LINEAGE_MAX],
+                          const char *name_b,
+                          const long lineage_b[IPC_APP_LINEAGE_MAX])
+{
+	if (name_a == NULL || name_b == NULL || name_a[0] == '\0' || strcmp(name_a, name_b) != 0) {
+		return false;
+	}
+	if (lineage_a[0] <= 0 || lineage_b[0] <= 0) {
+		return false;
+	}
+	for (int i = 0; i < IPC_APP_LINEAGE_MAX; i++) {
+		if (lineage_a[i] == lineage_b[0] || lineage_b[i] == lineage_a[0]) {
+			return true;
+		}
+	}
+	return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

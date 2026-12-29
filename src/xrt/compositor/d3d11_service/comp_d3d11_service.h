@@ -1677,6 +1677,65 @@ comp_d3d11_service_weave_window_get_state(struct xrt_compositor *xc,
                                           uint32_t window_id,
                                           struct xrt_weave_window_state *out_state);
 
+struct u_weave_window_published; // util/u_weave_peer.h
+
+/*!
+ * @name Per-window reads (ADR-067 section 6.4)
+ *
+ * They name the window, and none of them reads or changes the client's CURRENT
+ * window: a locate for one window may come between another window's select and its
+ * calls. A window this client does not have answers false (0 ids) - never another
+ * window's data, and never the session's.
+ * @{
+ */
+
+/*!
+ * The client's live windows, oldest first (ids only grow, so ascending).
+ *
+ * Also called for OTHER clients, from any IPC thread and from the server's main
+ * loop, with global_state.lock held: leaf locks only.
+ *
+ * @return how many ids were written, at most @p capacity.
+ */
+uint32_t
+comp_d3d11_service_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity);
+
+/*!
+ * What the engine last published for the window (u_weave_peer.h). Same callers and
+ * the same locking rule as _enumerate. key.window_id is the @p hwnd of the create.
+ * true = the window exists, whether or not it ever wove.
+ */
+bool
+comp_d3d11_service_weave_window_get_published(struct xrt_compositor *xc,
+                                              uint32_t window_id,
+                                              struct u_weave_window_published *out);
+
+/*!
+ * The window's client area as it is now, relative to the SESSION screen (the one
+ * xrt_system_compositor_info describes), whichever screen the window is on: size
+ * in px and metres, and the offset of its centre from that screen's centre. The
+ * client's own IPC thread only. false = no such window, or not placed yet.
+ */
+bool
+comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
+                                            uint32_t window_id,
+                                            struct xrt_window_metrics *out);
+
+/*!
+ * The viewer's eyes for the window's views at @p at_timestamp_ns, in the SESSION
+ * screen's display space, from a display processor of this client that is on that
+ * screen: the window's own, else any other this client has there. false = there is
+ * none; the views are then framed for the nominal viewer. The eyes for another
+ * screen travel in the published segments, never here. The client's own IPC
+ * thread only.
+ */
+bool
+comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
+                                         uint32_t window_id,
+                                         int64_t at_timestamp_ns,
+                                         struct xrt_eye_positions *out);
+/*! @} */
+
 /*!
  * XR_DXR_weave (#625) — window-bound synchronous weave service. An ADDITIVE
  * path, distinct from the steady swapchain frame loop: the caller (a

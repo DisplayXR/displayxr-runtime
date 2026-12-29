@@ -22,6 +22,8 @@
 #include "oxr_logger.h"
 #include "oxr_xret.h"
 
+#include "shared/ipc_protocol.h" // the rig locate's wire structs, as in oxr_session.c
+
 #include <assert.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -55,6 +57,19 @@ xrt_result_t
 comp_ipc_client_compositor_weave_set_screen_flat_regions(struct xrt_compositor *xc,
                                                          uint32_t rect_count,
                                                          const struct xrt_rect *screen_rects);
+xrt_result_t
+comp_ipc_client_compositor_locate_views_rig(struct xrt_compositor *xc,
+                                            const struct ipc_view_rig_info *rig,
+                                            int64_t at_timestamp_ns,
+                                            uint32_t view_count,
+                                            struct ipc_info_locate_views_rig *out_info);
+xrt_result_t
+comp_ipc_client_compositor_weave_window_locate_views(struct xrt_compositor *xc,
+                                                     uint32_t window_id,
+                                                     const struct ipc_view_rig_info *rig,
+                                                     int64_t at_timestamp_ns,
+                                                     uint32_t view_count,
+                                                     struct ipc_info_locate_views_rig *out_info);
 
 //! What a session with window objects carries.
 struct oxr_weave_windows
@@ -224,6 +239,40 @@ oxr_weave_window_id_from_chain(struct oxr_logger *log, struct oxr_session *sess,
 		*out_id = win->id;
 	}
 	return res;
+}
+
+XrResult
+oxr_weave_window_locate_views(struct oxr_logger *log,
+                              struct oxr_session *sess,
+                              const XrViewLocateInfo *viewLocateInfo,
+                              XrViewState *viewState,
+                              uint32_t viewCapacityInput,
+                              uint32_t *viewCountOutput,
+                              XrView *views)
+{
+	uint32_t id = 0;
+	XrResult res = oxr_weave_window_id_from_chain(log, sess, viewLocateInfo->next, &id);
+	if (res != XR_SUCCESS) {
+		return res;
+	}
+	return oxr_session_locate_views(log, sess, viewLocateInfo, id, viewState, viewCapacityInput, viewCountOutput,
+	                                views);
+}
+
+xrt_result_t
+oxr_weave_window_locate_rig(struct oxr_session *sess,
+                            uint32_t weave_window_id,
+                            const struct ipc_view_rig_info *rig,
+                            int64_t at_timestamp_ns,
+                            uint32_t view_count,
+                            struct ipc_info_locate_views_rig *out_info)
+{
+	if (weave_window_id == 0) {
+		return comp_ipc_client_compositor_locate_views_rig(&sess->xcn->base, rig, at_timestamp_ns, view_count,
+		                                                   out_info);
+	}
+	return comp_ipc_client_compositor_weave_window_locate_views(&sess->xcn->base, weave_window_id, rig,
+	                                                            at_timestamp_ns, view_count, out_info);
 }
 
 static void

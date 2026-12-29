@@ -569,6 +569,93 @@ TEST_CASE("weave window: geometry, snap and flat regions of one window")
 	CHECK(take_trace() == Trace{"window_destroy 2", "window_select 1", "snap_rect 5,6 -> 5,6"});
 }
 
+TEST_CASE("weave window: views are located for the window that is named")
+{
+	wf_reset();
+	Session s;
+	uint32_t framed = 0;
+
+	SECTION("a session without windows: the message used before v27")
+	{
+		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
+		CHECK(framed == 100);
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+		// ... and it may still become either kind.
+		make(s.h);
+	}
+
+	SECTION("two windows, whatever the submits select")
+	{
+		XrWeaveWindowDXR a = make(s.h), b = make(s.h);
+		REQUIRE(Submit(b)(s.h) == XR_SUCCESS);
+		take_trace();
+		XrWeaveWindowSelectDXR sa = select(a), sb = select(b);
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		CHECK(framed == 101);
+		REQUIRE(wf_locate(s.h, &sb, &framed) == XR_SUCCESS);
+		CHECK(framed == 102);
+		// One message each: no select, so the submit state stays window b's.
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2", "window_locate 2 rig=1 t=7 views=2"});
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		take_trace();
+		XrWeaveWindowGeometryDXR g = geometry();
+		XrWeaveWindowSelectDXR sg = select(b, &g);
+		REQUIRE(bind2(s.h, nullptr, &sg) == XR_SUCCESS);
+		for (const std::string &line : take_trace()) {
+			CHECK(line.find("window_select") == std::string::npos); // b still is current
+		}
+		// Without a select: the session's views, as before.
+		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
+		CHECK(framed == 100);
+	}
+
+	SECTION("a window this session does not have: refused, nothing asked")
+	{
+		XrWeaveWindowDXR a = make(s.h);
+		Session other;
+		XrWeaveWindowDXR foreign = make(other.h);
+		REQUIRE(oxr_xrDestroyWeaveWindowDXR(a) == XR_SUCCESS);
+		take_trace();
+		XrWeaveWindowSelectDXR gone = select(a), theirs = select(foreign), null = select(XR_NULL_HANDLE);
+		CHECK(wf_locate(s.h, &gone, &framed) == XR_ERROR_HANDLE_INVALID);
+		CHECK(wf_locate(s.h, &theirs, &framed) == XR_ERROR_HANDLE_INVALID);
+		CHECK(wf_locate(s.h, &null, &framed) == XR_ERROR_HANDLE_INVALID);
+		CHECK(take_trace() == NONE);
+	}
+
+	SECTION("a service that weaves one window: the select has no window to name")
+	{
+		wf_set_create_xret(XRT_ERROR_FEATURE_NOT_SUPPORTED);
+		XrWeaveWindowDXR w = XR_NULL_HANDLE;
+		REQUIRE(create(s.h, &w) == XR_ERROR_FEATURE_UNSUPPORTED);
+		take_trace();
+		XrWeaveWindowSelectDXR sel = select(w);
+		CHECK(wf_locate(s.h, &sel, &framed) == XR_ERROR_VALIDATION_FAILURE);
+		CHECK(take_trace() == NONE);
+		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+	}
+
+	SECTION("the service refuses: an error, never the session's views")
+	{
+		XrWeaveWindowDXR a = make(s.h);
+		take_trace();
+		XrWeaveWindowSelectDXR sel = select(a);
+		wf_set_locate_xret(XRT_ERROR_WEAVE_REFUSED);
+		CHECK(wf_locate(s.h, &sel, &framed) == XR_ERROR_RUNTIME_FAILURE);
+		CHECK_FALSE(wf_session_lost(s.h));
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2"});
+	}
+
+	SECTION("an instance that did not enable the extension skips the struct")
+	{
+		Session plain(true, false);
+		XrWeaveWindowSelectDXR sel = select(XR_NULL_HANDLE);
+		REQUIRE(wf_locate(plain.h, &sel, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+	}
+}
+
 TEST_CASE("weave window: two threads, two windows")
 {
 	wf_reset();
