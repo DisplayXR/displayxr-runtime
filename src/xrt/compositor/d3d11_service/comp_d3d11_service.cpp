@@ -906,6 +906,33 @@ struct svc_weave_window
 	//! v6 path: RTV on weave_crop_tex, so lifted views can be written into
 	//! the crop before the weave (a lift frame never takes the zero-copy path).
 	wil::com_ptr<ID3D11RenderTargetView>   weave_crop_rtv;
+
+	/*
+	 * -- Imported inputs. weave_submit only, under render_mutex. The input
+	 *    fence (`render.weave_in_fence*`) stays with the client. --
+	 */
+
+	//! Cached import of the caller's pre-weave input texture, keyed by the
+	//! shared-handle value. The caller reuses one shared input across frames,
+	//! so re-running OpenSharedResource + CreateShaderResourceView every
+	//! submit is pure per-frame overhead (and driver-side state churn on long
+	//! sessions). A new handle value (input re-created on resize) re-opens;
+	//! the cache lives in the per-client render struct, so a reconnecting
+	//! client can never see another client's (or a dead) texture.
+	HANDLE                                 weave_input_handle_cached;
+	bool                                   weave_input_cached_is_dxgi;
+	wil::com_ptr<ID3D11Texture2D>          weave_input_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_input_srv;
+	wil::com_ptr<IDXGIKeyedMutex>          weave_input_km;
+
+	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
+	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
+	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
+	bool weave_in_ring_is_dxgi[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
+	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
+	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
+	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
 };
 
 struct d3d11_client_render_resources
@@ -1215,19 +1242,6 @@ struct d3d11_client_render_resources
 	uint32_t                               last_dp_content_w;
 	uint32_t                               last_dp_content_h;
 
-	//! Cached import of the caller's pre-weave input texture, keyed by the
-	//! shared-handle value. The caller reuses one shared input across frames,
-	//! so re-running OpenSharedResource + CreateShaderResourceView every
-	//! submit is pure per-frame overhead (and driver-side state churn on long
-	//! sessions). A new handle value (input re-created on resize) re-opens;
-	//! the cache lives in the per-client render struct, so a reconnecting
-	//! client can never see another client's (or a dead) texture.
-	HANDLE                                 weave_input_handle_cached;
-	bool                                   weave_input_cached_is_dxgi;
-	wil::com_ptr<ID3D11Texture2D>          weave_input_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_input_srv;
-	wil::com_ptr<IDXGIKeyedMutex>          weave_input_km;
-
 	//! One-shot: this client has been reported as using the legacy path (#1058).
 	bool                                   weave_legacy_warned;
 
@@ -1313,14 +1327,6 @@ struct d3d11_client_render_resources
 	HANDLE weave_in_fence_handle;
 	uint64_t weave_in_fence_value_next;
 	uint64_t weave_in_fence_value_last; //!< values must strictly increase
-	//! v24 fenced inputs (no keyed mutex), cached by texture identity like the
-	//! single cache above; the caller rotates up to WEAVE_IN_RING_MAX of them.
-	HANDLE weave_in_ring_handle[WEAVE_IN_RING_MAX];
-	bool weave_in_ring_is_dxgi[WEAVE_IN_RING_MAX];
-	wil::com_ptr<ID3D11Texture2D> weave_in_ring_tex[WEAVE_IN_RING_MAX];
-	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
-	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
-	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
 
 	//! DXR_WEAVE_GPU_TIMING=1 diagnostic (ADR-027 Amendment perf A/B; "2D under
 	//! the lens" P0 instrumentation). Per weave_submit: a disjoint + kWeaveTs
@@ -8739,16 +8745,16 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	ww->weave_sbs_srv.reset();
 	ww->weave_sbs_rtv.reset();
 	ww->weave_sbs_tex.reset();
-	weave_close_cached(res->weave_input_handle_cached, res->weave_input_cached_is_dxgi);
-	res->weave_input_handle_cached = nullptr;
-	res->weave_input_km.reset();
-	res->weave_input_srv.reset();
-	res->weave_input_tex.reset();
+	weave_close_cached(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi);
+	ww->weave_input_handle_cached = nullptr;
+	ww->weave_input_km.reset();
+	ww->weave_input_srv.reset();
+	ww->weave_input_tex.reset();
 	for (uint32_t i = 0; i < WEAVE_IN_RING_MAX; i++) {
-		weave_close_cached(res->weave_in_ring_handle[i], res->weave_in_ring_is_dxgi[i]);
-		res->weave_in_ring_handle[i] = nullptr;
-		res->weave_in_ring_srv[i].reset();
-		res->weave_in_ring_tex[i].reset();
+		weave_close_cached(ww->weave_in_ring_handle[i], ww->weave_in_ring_is_dxgi[i]);
+		ww->weave_in_ring_handle[i] = nullptr;
+		ww->weave_in_ring_srv[i].reset();
+		ww->weave_in_ring_tex[i].reset();
 	}
 	if (res->weave_in_fence_handle != nullptr) {
 		CloseHandle(res->weave_in_fence_handle);
@@ -36091,22 +36097,22 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		// v24: one of the caller's rotating inputs, cached by texture identity.
 		uint32_t k = 0;
 		while (k < WEAVE_IN_RING_MAX &&
-		       !(c->render.weave_in_ring_srv[k] &&
-		         weave_import_matches(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k], in,
+		       !(ww->weave_in_ring_srv[k] &&
+		         weave_import_matches(ww->weave_in_ring_handle[k], ww->weave_in_ring_is_dxgi[k], in,
 		                              in_is_dxgi))) {
 			k++;
 		}
 		if (k < WEAVE_IN_RING_MAX) {
-			if (in != c->render.weave_in_ring_handle[k]) {
+			if (in != ww->weave_in_ring_handle[k]) {
 				weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
 			}
 		} else {
-			k = c->render.weave_in_ring_next;
-			c->render.weave_in_ring_next = (k + 1) % WEAVE_IN_RING_MAX;
-			weave_close_cached(c->render.weave_in_ring_handle[k], c->render.weave_in_ring_is_dxgi[k]);
-			c->render.weave_in_ring_handle[k] = nullptr;
-			c->render.weave_in_ring_srv[k].reset();
-			c->render.weave_in_ring_tex[k].reset();
+			k = ww->weave_in_ring_next;
+			ww->weave_in_ring_next = (k + 1) % WEAVE_IN_RING_MAX;
+			weave_close_cached(ww->weave_in_ring_handle[k], ww->weave_in_ring_is_dxgi[k]);
+			ww->weave_in_ring_handle[k] = nullptr;
+			ww->weave_in_ring_srv[k].reset();
+			ww->weave_in_ring_tex[k].reset();
 
 			wil::com_ptr<ID3D11Texture2D> t;
 			hr = in_is_dxgi ? sys->device->OpenSharedResource(in, IID_PPV_ARGS(t.put()))
@@ -36132,18 +36138,18 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			sd.Format = fdesc.Format;
 			sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 			sd.Texture2D.MipLevels = 1;
-			hr = sys->device->CreateShaderResourceView(t.get(), &sd, c->render.weave_in_ring_srv[k].put());
+			hr = sys->device->CreateShaderResourceView(t.get(), &sd, ww->weave_in_ring_srv[k].put());
 			if (FAILED(hr)) {
 				U_LOG_E("weave v24: CreateShaderResourceView failed: 0x%08lx", hr);
-				c->render.weave_in_ring_srv[k].reset();
+				ww->weave_in_ring_srv[k].reset();
 				return false;
 			}
-			c->render.weave_in_ring_tex[k] = t;
-			c->render.weave_in_ring_handle[k] = in;
-			c->render.weave_in_ring_is_dxgi[k] = in_is_dxgi;
+			ww->weave_in_ring_tex[k] = t;
+			ww->weave_in_ring_handle[k] = in;
+			ww->weave_in_ring_is_dxgi[k] = in_is_dxgi;
 			// A caller rotating more textures than the ring keeps re-imports every
 			// frame: WARN for the ring's first fill and once when that starts.
-			const uint32_t n = ++c->render.weave_in_ring_imports;
+			const uint32_t n = ++ww->weave_in_ring_imports;
 			if (n <= WEAVE_IN_RING_MAX) {
 				U_LOG_W("weave v24: fenced input %u import cached (handle=%p %s, %ux%u)", k, in,
 				        in_is_dxgi ? "DXGI" : "NT", fdesc.Width, fdesc.Height);
@@ -36154,9 +36160,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			}
 		}
 		in_owner.disarm(); // closed above, or owned by the ring cache
-		in = c->render.weave_in_ring_handle[k];
-		in_tex = c->render.weave_in_ring_tex[k].get();
-		in_srv = c->render.weave_in_ring_srv[k].get();
+		in = ww->weave_in_ring_handle[k];
+		in_tex = ww->weave_in_ring_tex[k].get();
+		in_srv = ww->weave_in_ring_srv[k].get();
 
 		// The late check: still not ready, so the submit is refused (the caller
 		// keeps showing what it has).
@@ -36167,60 +36173,60 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			}
 			return false;
 		}
-	} else if (c->render.weave_input_tex && c->render.weave_input_srv &&
-	           weave_import_matches(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi, in,
+	} else if (ww->weave_input_tex && ww->weave_input_srv &&
+	           weave_import_matches(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi, in,
 	                                in_is_dxgi)) {
-		if (in != c->render.weave_input_handle_cached) {
+		if (in != ww->weave_input_handle_cached) {
 			weave_close_cached(in, in_is_dxgi); // this submit's duplicate of the cached texture
 		}
 		// Closed above, or the very handle the cache already owns.
 		in_owner.disarm();
-		in = c->render.weave_input_handle_cached; // stable identity for #1058's frame boundary
+		in = ww->weave_input_handle_cached; // stable identity for #1058's frame boundary
 	} else {
-		weave_close_cached(c->render.weave_input_handle_cached, c->render.weave_input_cached_is_dxgi);
-		c->render.weave_input_handle_cached = nullptr;
-		c->render.weave_input_km.reset();
-		c->render.weave_input_srv.reset();
-		c->render.weave_input_tex.reset();
+		weave_close_cached(ww->weave_input_handle_cached, ww->weave_input_cached_is_dxgi);
+		ww->weave_input_handle_cached = nullptr;
+		ww->weave_input_km.reset();
+		ww->weave_input_srv.reset();
+		ww->weave_input_tex.reset();
 
 		if (in_is_dxgi) {
-			hr = sys->device->OpenSharedResource(in, IID_PPV_ARGS(c->render.weave_input_tex.put()));
+			hr = sys->device->OpenSharedResource(in, IID_PPV_ARGS(ww->weave_input_tex.put()));
 		} else {
-			hr = sys->device->OpenSharedResource1(in, IID_PPV_ARGS(c->render.weave_input_tex.put()));
+			hr = sys->device->OpenSharedResource1(in, IID_PPV_ARGS(ww->weave_input_tex.put()));
 		}
-		if (FAILED(hr) || !c->render.weave_input_tex) {
+		if (FAILED(hr) || !ww->weave_input_tex) {
 			U_LOG_E("#625 weave: OpenSharedResource(%s) failed: 0x%08lx", in_is_dxgi ? "DXGI" : "NT",
 			        hr);
-			c->render.weave_input_tex.reset();
+			ww->weave_input_tex.reset();
 			return false;
 		}
 
 		D3D11_TEXTURE2D_DESC cdesc = {};
-		c->render.weave_input_tex->GetDesc(&cdesc);
+		ww->weave_input_tex->GetDesc(&cdesc);
 		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
 		sd.Format = cdesc.Format;
 		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		sd.Texture2D.MipLevels = 1;
-		hr = sys->device->CreateShaderResourceView(c->render.weave_input_tex.get(), &sd,
-		                                           c->render.weave_input_srv.put());
+		hr = sys->device->CreateShaderResourceView(ww->weave_input_tex.get(), &sd,
+		                                           ww->weave_input_srv.put());
 		if (FAILED(hr)) {
 			U_LOG_E("#625 weave: CreateShaderResourceView failed: 0x%08lx", hr);
-			c->render.weave_input_srv.reset();
-			c->render.weave_input_tex.reset();
+			ww->weave_input_srv.reset();
+			ww->weave_input_tex.reset();
 			return false;
 		}
 
-		(void)c->render.weave_input_tex->QueryInterface(IID_PPV_ARGS(c->render.weave_input_km.put()));
+		(void)ww->weave_input_tex->QueryInterface(IID_PPV_ARGS(ww->weave_input_km.put()));
 		in_owner.disarm(); // the cache owns it from here
-		c->render.weave_input_handle_cached = in;
-		c->render.weave_input_cached_is_dxgi = in_is_dxgi;
+		ww->weave_input_handle_cached = in;
+		ww->weave_input_cached_is_dxgi = in_is_dxgi;
 		U_LOG_W("#625 weave: input import cached (handle=%p %s, %ux%u)", in, in_is_dxgi ? "DXGI" : "NT",
 		        cdesc.Width, cdesc.Height);
 	}
 	if (in_fence_value == 0) {
-		in_tex = c->render.weave_input_tex.get();
-		in_srv = c->render.weave_input_srv.get();
-		in_km = c->render.weave_input_km.get();
+		in_tex = ww->weave_input_tex.get();
+		in_srv = ww->weave_input_srv.get();
+		in_km = ww->weave_input_km.get();
 	}
 
 	D3D11_TEXTURE2D_DESC idesc = {};
