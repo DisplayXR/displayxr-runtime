@@ -898,16 +898,39 @@ struct xrt_display_processor_d3d11
 	void (*set_output_entry)(struct xrt_display_processor_d3d11 *xdp, uint32_t mode_index);
 
 	/*!
-	 * Keep following the viewer while this DP's own lens is off. The runtime
-	 * passes true while a 3D screen share (ADR-061) sends this session's views
-	 * to other screens, and false when the share stops. The session's window
-	 * may then be covered or in the background, where a vendor that rests the
-	 * tracking of a window it is not showing would collapse the eye pair and
-	 * the share would go flat. A DP whose tracking never rests can
-	 * leave the slot NULL. A false sent while no frames run (the session
-	 * demoted, a DP handed off, the session ending) is followed by one
+	 * Keep following the viewer, whatever this DP's own lens request is.
+	 *
+	 * The rule behind it: **a DP that is asked to weave is asked to weave for
+	 * a viewer, and must know where that viewer is, even if it never makes a
+	 * lens request and publishes no mask.** The runtime does not promise that
+	 * the DP that weaves is the DP that switches the lens. With several woven
+	 * windows on one screen (ADR-067) each window has its own DP, the
+	 * screen's one mask goes through one of them, and the others are given no
+	 * lens call at all. A DP that starts its tracking with its first lens
+	 * request, or rests it when its own lens is no longer shown, would weave
+	 * those windows for nobody.
+	 *
+	 * The runtime passes true while it needs this DP's viewer for a reason the
+	 * DP cannot see from its lens calls, and false when the last such reason
+	 * has ended. The reasons today: the DP weaves a window object (ADR-067),
+	 * from that window's first woven frame until the window is hidden, covered,
+	 * flat, silent for the idle time, closed, or its client gone; and a 3D
+	 * screen share (ADR-061) sends this session's views to other screens,
+	 * while the session's own window may be covered or in the background. One
+	 * DP gets the OR of its reasons, on change only and never per frame.
+	 *
+	 * While true, the DP must report a tracked viewer as it would for a window
+	 * whose lens it switched itself. After false, its own rules apply again:
+	 * the request also keeps a camera awake, so the runtime takes it back
+	 * whenever nothing needs the viewer, and a DP should let the camera rest
+	 * then as it otherwise would.
+	 *
+	 * A DP whose tracking never depends on its own lens can leave the slot
+	 * NULL. A false sent while no frames run (a window hidden or closed, the
+	 * session demoted, a DP handed off, the session ending) is followed by one
 	 * @ref get_predicted_eye_positions, so a DP that applies the request at
-	 * its next eye read still applies it then.
+	 * its next eye read still applies it then; a true is followed by the eye
+	 * read of the same frame.
 	 *
 	 * Optional — an absent slot (older plug-in `struct_size`) or NULL ⟹ the
 	 * vendor's own tracking rules, as before. Appended after
@@ -915,7 +938,7 @@ struct xrt_display_processor_d3d11
 	 * XRT_DP_D3D11_HAS_KEEP_TRACKING.
 	 *
 	 * @param xdp   Pointer to self.
-	 * @param keep  True while a share needs the viewer followed.
+	 * @param keep  True while the runtime needs this DP's viewer followed.
 	 */
 	void (*set_keep_tracking)(struct xrt_display_processor_d3d11 *xdp, bool keep);
 

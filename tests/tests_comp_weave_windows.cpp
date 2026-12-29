@@ -14,6 +14,8 @@
 
 #include "comp_weave_windows.h"
 
+#include <string>
+
 #include <vector>
 
 namespace {
@@ -860,4 +862,250 @@ TEST_CASE("weave windows union: two windows of one size that declare the same nu
 	comp_weave_windows_union(&a[1], 1, &again);
 	REQUIRE(again.key != one.key);
 	REQUIRE(again.x == 1935);
+}
+
+/*
+ *
+ * ADR-067: every woven window has a tracked viewer.
+ *
+ */
+
+namespace {
+const int64_t MS = 1000LL * 1000LL;
+const int64_t FRAME = 16 * MS;
+const int64_t HOLD = 3000 * MS; // the service passes its idle time; not the default, on purpose
+} // namespace
+
+TEST_CASE("weave window tracking: asked once at the first woven submit, never per frame")
+{
+	struct comp_weave_window_tracking t = {};
+	REQUIRE(comp_weave_window_tracking_idle(&t, 5 * MS, HOLD, true) == 0); // nothing requested: nothing to end
+	REQUIRE(comp_weave_window_tracking_next_ns(&t, HOLD) == 0);
+	int64_t now = 1000 * MS;
+	REQUIRE(comp_weave_window_tracking_woven(&t, now, true) == COMP_WEAVE_TRACKING_ASK);
+	REQUIRE(comp_weave_window_tracking_requested(&t));
+	for (int i = 0; i < 600; i++) {
+		now += FRAME;
+		REQUIRE(comp_weave_window_tracking_woven(&t, now, true) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, now + FRAME / 2, HOLD, false) == 0);
+	}
+	REQUIRE(comp_weave_window_tracking_requested(&t));
+	REQUIRE(comp_weave_window_tracking_next_ns(&t, HOLD) == now + HOLD);
+}
+
+TEST_CASE("weave window tracking: a window that does not write the mask is asked like the one that does")
+{
+	// The decision takes no mask, writer or lens input at all: two windows
+	// with the same submits get the same requests, whichever carries.
+	struct comp_weave_window_tracking writer = {}, other = {};
+	REQUIRE(comp_weave_window_tracking_woven(&writer, 10 * MS, true) ==
+	        comp_weave_window_tracking_woven(&other, 10 * MS, true));
+	REQUIRE(comp_weave_window_tracking_requested(&other));
+	// A hand-over is no event here: nothing is sent to either.
+	REQUIRE(comp_weave_window_tracking_woven(&writer, 26 * MS, true) == 0);
+	REQUIRE(comp_weave_window_tracking_woven(&other, 26 * MS, true) == 0);
+}
+
+TEST_CASE("weave window tracking: a short interruption sends nothing, a long one ends the request once")
+{
+	struct comp_weave_window_tracking t = {};
+	int64_t now = 100 * MS;
+	(void)comp_weave_window_tracking_woven(&t, now, true);
+	// Not woven for just under the hold time: hidden for a moment, a navigation, a resize.
+	REQUIRE(comp_weave_window_tracking_idle(&t, now + HOLD - 1, HOLD, false) == 0);
+	REQUIRE(comp_weave_window_tracking_requested(&t));
+	// Woven again: no second request, and the hold starts over.
+	now += HOLD - 1;
+	REQUIRE(comp_weave_window_tracking_woven(&t, now, true) == 0);
+	REQUIRE(comp_weave_window_tracking_idle(&t, now + HOLD - 1, HOLD, false) == 0);
+	// Covered, hidden, empty or flat for the hold time: ended, with the one read.
+	REQUIRE(comp_weave_window_tracking_idle(&t, now + HOLD, HOLD, false) ==
+	        (COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ));
+	REQUIRE_FALSE(comp_weave_window_tracking_requested(&t));
+	// Only once.
+	REQUIRE(comp_weave_window_tracking_idle(&t, now + 10 * HOLD, HOLD, false) == 0);
+	REQUIRE(comp_weave_window_tracking_idle(&t, now + 10 * HOLD, HOLD, true) == 0);
+	REQUIRE(comp_weave_window_tracking_next_ns(&t, HOLD) == 0);
+	// And woven again later: asked again.
+	REQUIRE(comp_weave_window_tracking_woven(&t, now + 20 * HOLD, true) == COMP_WEAVE_TRACKING_ASK);
+}
+
+TEST_CASE("weave window tracking: a window or display processor that goes away ends the request at once")
+{
+	struct comp_weave_window_tracking t = {};
+	(void)comp_weave_window_tracking_woven(&t, 100 * MS, true);
+	REQUIRE(comp_weave_window_tracking_idle(&t, 100 * MS + FRAME, HOLD, true) ==
+	        (COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ));
+	REQUIRE_FALSE(comp_weave_window_tracking_requested(&t));
+}
+
+TEST_CASE("weave window tracking: a submit that hands no eyes back still has them read")
+{
+	struct comp_weave_window_tracking t = {};
+	int64_t now = 100 * MS;
+	// The request is applied at an eye read: the first one comes with it.
+	REQUIRE(comp_weave_window_tracking_woven(&t, now, false) ==
+	        (COMP_WEAVE_TRACKING_ASK | COMP_WEAVE_TRACKING_READ));
+	int reads = 0;
+	const int64_t end = now + 10 * COMP_WEAVE_TRACKING_READ_NS;
+	int64_t last = now;
+	while (now < end) {
+		now += FRAME;
+		const uint32_t acts = comp_weave_window_tracking_woven(&t, now, false);
+		REQUIRE((acts & COMP_WEAVE_TRACKING_ASK) == 0);
+		if ((acts & COMP_WEAVE_TRACKING_READ) != 0) {
+			reads++;
+			REQUIRE(now - last >= COMP_WEAVE_TRACKING_READ_NS); // not per frame
+			REQUIRE(now - last < COMP_WEAVE_TRACKING_READ_NS + FRAME);
+			last = now;
+		}
+	}
+	REQUIRE(reads >= 9);
+	// A submit that reads by itself needs none from us.
+	struct comp_weave_window_tracking u = {};
+	REQUIRE(comp_weave_window_tracking_woven(&u, 100 * MS, true) == COMP_WEAVE_TRACKING_ASK);
+	REQUIRE(comp_weave_window_tracking_woven(&u, 100 * MS + 4 * COMP_WEAVE_TRACKING_READ_NS, true) == 0);
+}
+
+TEST_CASE("weave window tracking: the line is written on change only")
+{
+	struct comp_weave_window_tracking t = {};
+	int64_t now = 100 * MS;
+	(void)comp_weave_window_tracking_woven(&t, now, true);
+	// Verbose: request and eye state.
+	REQUIRE(comp_weave_window_tracking_log_due(&t, false, false, now, true));
+	REQUIRE_FALSE(comp_weave_window_tracking_log_due(&t, false, false, now + FRAME, true));
+	// Eyes without a tracked viewer are another state than no eyes.
+	struct comp_weave_window_tracking v = t;
+	REQUIRE(comp_weave_window_tracking_log_due(&v, true, false, now + COMP_WEAVE_TRACKING_LOG_MIN_NS, true));
+	// The eyes change inside the minimum distance: held back, then written.
+	REQUIRE_FALSE(comp_weave_window_tracking_log_due(&t, true, true, now + FRAME, true));
+	REQUIRE(comp_weave_window_tracking_log_due(&t, true, true, now + COMP_WEAVE_TRACKING_LOG_MIN_NS, true));
+	now += COMP_WEAVE_TRACKING_LOG_MIN_NS;
+	REQUIRE_FALSE(comp_weave_window_tracking_log_due(&t, true, true, now + 10 * FRAME, true));
+	// valid without a tracked viewer is another state than tracked.
+	REQUIRE(comp_weave_window_tracking_log_due(&t, true, false, now + COMP_WEAVE_TRACKING_LOG_MIN_NS, true));
+	// The end of the request is written at once, whatever the distance.
+	(void)comp_weave_window_tracking_idle(&t, now + COMP_WEAVE_TRACKING_LOG_MIN_NS + 1, HOLD, true);
+	REQUIRE(comp_weave_window_tracking_log_due(&t, true, false, now + COMP_WEAVE_TRACKING_LOG_MIN_NS + 1, true));
+
+	// Not verbose: the request only, the eye state changes nothing.
+	struct comp_weave_window_tracking q = {};
+	(void)comp_weave_window_tracking_woven(&q, 100 * MS, true);
+	REQUIRE(comp_weave_window_tracking_log_due(&q, false, false, 100 * MS, false));
+	REQUIRE_FALSE(comp_weave_window_tracking_log_due(&q, true, true, 5000 * MS, false));
+	REQUIRE_FALSE(comp_weave_window_tracking_log_due(&q, true, false, 9000 * MS, false));
+	(void)comp_weave_window_tracking_idle(&q, 9000 * MS, HOLD, true);
+	REQUIRE(comp_weave_window_tracking_log_due(&q, true, false, 9000 * MS, false));
+}
+
+TEST_CASE("weave window tracking: the camera rests on every way a window stops being woven")
+{
+	const int64_t t0 = 100 * MS;
+	const uint32_t off = COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ;
+	// Minimised, fully covered, held in 2D, empty, or a caller that went
+	// silent: all of them are "no woven submit", and end after the idle time.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		REQUIRE(comp_weave_window_tracking_next_ns(&t, HOLD) == t0 + HOLD); // somebody looks again then
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + HOLD - 1, HOLD, false) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + HOLD, HOLD, false) == off);
+		REQUIRE_FALSE(comp_weave_window_tracking_requested(&t));
+	}
+	// The idle time is the caller's: a longer one waits longer.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + HOLD, 2 * HOLD, false) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 2 * HOLD, 2 * HOLD, false) == off);
+	}
+	// Closed, its display processor given back, its client crashed or
+	// disconnected: at once, and with the read, before anything is destroyed.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0, HOLD, true) == off);
+		REQUIRE_FALSE(comp_weave_window_tracking_requested(&t));
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0, HOLD, true) == 0); // told once
+	}
+	// "Keep the camera on between 3D pages" (idle time 0): not by time, but
+	// still when the window or its display processor goes.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		REQUIRE(comp_weave_window_tracking_next_ns(&t, 0) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 1000 * HOLD, 0, false) == 0);
+		REQUIRE(comp_weave_window_tracking_requested(&t));
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 1000 * HOLD, 0, true) == off);
+	}
+	// No path leaves a request standing: whatever happened before, "for good" ends in "not requested".
+	for (uint32_t reasons = 0; reasons < 4; reasons++) {
+		struct comp_weave_window_tracking t = {};
+		t.reasons = reasons;
+		t.woven_ns = t0;
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 1, HOLD, true) == (reasons != 0 ? off : 0u));
+		REQUIRE_FALSE(comp_weave_window_tracking_requested(&t));
+	}
+}
+
+TEST_CASE("weave window tracking: the request is the OR of its reasons")
+{
+	const int64_t t0 = 100 * MS;
+	const uint32_t off = COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ;
+	const uint32_t SHARE = COMP_WEAVE_TRACKING_REASON_SHARE;
+	// A share ends while the window still weaves: nothing is sent.
+	{
+		struct comp_weave_window_tracking t = {};
+		REQUIRE(comp_weave_window_tracking_woven(&t, t0, true) == COMP_WEAVE_TRACKING_ASK);
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, true, t0) == 0); // already asked
+		REQUIRE(std::string(comp_weave_window_tracking_reason_str(t.reasons)) == "woven+share");
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, false, t0 + FRAME) == 0);
+		REQUIRE(comp_weave_window_tracking_requested(&t));
+		REQUIRE(std::string(comp_weave_window_tracking_reason_str(t.reasons)) == "woven");
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + HOLD, HOLD, false) == off);
+	}
+	// The window stops weaving while a share goes on: nothing is sent, and
+	// the window weaving again asks nothing twice.
+	{
+		struct comp_weave_window_tracking t = {};
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, true, t0) == COMP_WEAVE_TRACKING_ASK);
+		REQUIRE(comp_weave_window_tracking_woven(&t, t0, true) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + HOLD, HOLD, false) == 0);
+		REQUIRE(comp_weave_window_tracking_requested(&t));
+		REQUIRE(std::string(comp_weave_window_tracking_reason_str(t.reasons)) == "share");
+		REQUIRE(comp_weave_window_tracking_next_ns(&t, HOLD) == 0); // no time ends a share
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 100 * HOLD, HOLD, false) == 0);
+		REQUIRE(comp_weave_window_tracking_woven(&t, t0 + 101 * HOLD, true) == 0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0 + 102 * HOLD, HOLD, false) == 0);
+		// The share ends last: now it is taken back.
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, false, t0 + 103 * HOLD) == off);
+		REQUIRE(std::string(comp_weave_window_tracking_reason_str(t.reasons)) == "none");
+	}
+	// Starting or ending a reason twice sends nothing twice.
+	{
+		struct comp_weave_window_tracking t = {};
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, false, t0) == 0);
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, true, t0) == COMP_WEAVE_TRACKING_ASK);
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, true, t0) == 0);
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, false, t0) == off);
+		REQUIRE(comp_weave_window_tracking_reason(&t, SHARE, false, t0) == 0);
+	}
+	// A display processor that goes away ends both.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		(void)comp_weave_window_tracking_reason(&t, SHARE, true, t0);
+		REQUIRE(comp_weave_window_tracking_idle(&t, t0, HOLD, true) == off);
+		REQUIRE(t.reasons == 0);
+	}
+	// A change of the reasons is a line, also when the request itself stands.
+	{
+		struct comp_weave_window_tracking t = {};
+		(void)comp_weave_window_tracking_woven(&t, t0, true);
+		REQUIRE(comp_weave_window_tracking_log_due(&t, true, true, t0, false));
+		(void)comp_weave_window_tracking_reason(&t, SHARE, true, t0 + 1);
+		REQUIRE(comp_weave_window_tracking_log_due(&t, true, true, t0 + 1, false));
+		REQUIRE_FALSE(comp_weave_window_tracking_log_due(&t, true, true, t0 + 2, false));
+	}
 }

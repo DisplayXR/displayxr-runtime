@@ -1197,6 +1197,13 @@ struct svc_weave_window
 	};
 	//! When a submit last passed the gate: per-window idle release.
 	std::atomic<int64_t> obj_last_woven_ns{0};
+	//! ADR-067: its display processor is asked to keep following the viewer while
+	//! the window is woven, whichever window writes the screen's mask. Under render_mutex.
+	struct comp_weave_window_tracking obj_track
+	{
+	};
+	//! Why the request last ended, for its log line.
+	const char *obj_track_off{"none"};
 	//! The areas of the last woven submit, for the session's mask.
 	bool obj_contributes{false};
 	struct xrt_rect obj_rects[COMP_WEAVE_UNION_RECTS_PER_WINDOW]{};
@@ -14436,6 +14443,96 @@ pipeline_idle_quiesce_if_due(struct d3d11_service_system *sys, struct d3d11_mult
 static void
 svc_objects_publish_wish(struct d3d11_service_system *sys, struct d3d11_service_compositor *c, uint32_t skip_slot);
 
+//! DXR_WEAVE_TRACKING_LOG=1 in the service's environment. Off by default.
+static bool
+svc_weave_tracking_log_enabled(void)
+{
+	static int s_on = -1;
+	if (s_on < 0) {
+		const char *v = getenv("DXR_WEAVE_TRACKING_LOG");
+		s_on = (v != nullptr && v[0] == '1') ? 1 : 0;
+		if (s_on == 1) {
+			U_LOG_W(
+			    "DXR_WEAVE_TRACKING_LOG=1: the [weave_tracking] line of a window object is also "
+			    "written when the eye state its display processor reports changes, at most four "
+			    "per second and window");
+		}
+	}
+	return s_on == 1;
+}
+
+/*!
+ * ADR-067: one line per window object when its tracking request or the reason
+ * for it changes (and, with DXR_WEAVE_TRACKING_LOG=1, when the eye state its
+ * own display processor reports changes). @p eyes is what that display
+ * processor just answered. Caller holds render_mutex.
+ */
+static void
+svc_window_tracking_log(struct svc_weave_window *ww, const struct xrt_eye_positions *eyes, int64_t now_ns)
+{
+	const bool valid = eyes != nullptr && eyes->valid;
+	const bool tracked = valid && eyes->is_tracking;
+	if (!comp_weave_window_tracking_log_due(&ww->obj_track, valid, tracked, now_ns,
+	                                        svc_weave_tracking_log_enabled())) {
+		return;
+	}
+	const bool on = comp_weave_window_tracking_requested(&ww->obj_track);
+	U_LOG_W("[weave_tracking] window=0x%llx tracking=%s reason=%s valid=%d tracked=%d eyes=%u",
+	        (unsigned long long)(uintptr_t)ww->weave_hwnd, on ? "on" : "off",
+	        on ? comp_weave_window_tracking_reason_str(ww->obj_track.reasons) : ww->obj_track_off, valid ? 1 : 0,
+	        tracked ? 1 : 0, valid ? eyes->count : 0u);
+}
+
+/*!
+ * ADR-067: window object @p ww was not woven for the idle time (minimised,
+ * covered, held in 2D, empty, a silent caller), or (@p for_good) its display
+ * processor or the window goes away now (closed, given back, its client
+ * gone): its display processor is told that the viewer is no longer needed,
+ * so the camera can rest. Followed by one eye read while the display
+ * processor still exists, since it may apply the request only there and no
+ * frame of this window may follow. @p why is the log line's reason. Does
+ * nothing while no request stands, so it is free for a window without window
+ * objects. Caller holds render_mutex.
+ */
+static void
+svc_window_tracking_idle(struct svc_weave_window *ww, int64_t now_ns, bool for_good, const char *why)
+{
+	const uint32_t acts = comp_weave_window_tracking_idle(&ww->obj_track, now_ns, dxr_weave_idle_ns(), for_good);
+	if (acts == 0) {
+		return;
+	}
+	ww->obj_track_off = why;
+	struct xrt_eye_positions eyes = {};
+	if (ww->weave_dp != nullptr) {
+		xrt_display_processor_d3d11_set_keep_tracking(ww->weave_dp, false);
+		(void)xrt_display_processor_d3d11_get_predicted_eye_positions(ww->weave_dp, &eyes);
+	}
+	svc_window_tracking_log(ww, &eyes, now_ns);
+}
+
+/*!
+ * ADR-067: end the tracking requests of @p c's window objects that were not
+ * woven for the idle time. @return when to look again (0 = nothing to wait for).
+ * Caller holds render_mutex. One compare per window when nothing is due.
+ */
+static int64_t
+svc_objects_tracking_tick(struct d3d11_service_compositor *c, int64_t now_ns)
+{
+	int64_t next_ns = 0;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		struct svc_weave_window *ww = &c->weave_win[i];
+		if (c->weave_tab.id[i] == 0 || !comp_weave_window_tracking_requested(&ww->obj_track)) {
+			continue;
+		}
+		svc_window_tracking_idle(ww, now_ns, /*for_good*/ false, "not_woven");
+		const int64_t n = comp_weave_window_tracking_next_ns(&ww->obj_track, dxr_weave_idle_ns());
+		if (n != 0 && (next_ns == 0 || n < next_ns)) {
+			next_ns = n;
+		}
+	}
+	return next_ns;
+}
+
 /*!
  * Weave-idle release of ONE window's own display processor. Render thread,
  * under render_mutex. @p lens_call: this window makes its session's lens calls
@@ -14461,6 +14558,9 @@ pipeline_weave_idle_release_window_dp(struct d3d11_service_compositor *fc, struc
 		if (lens_call) {
 			(void)DP_REQUEST_DISPLAY_MODE(ww->weave_dp, false);
 		}
+		// ADR-067: and its tracking request ends with it (nothing for a window that made none).
+		svc_window_tracking_idle(ww, (int64_t)os_monotonic_get_ns(), /*for_good*/ true,
+		                         "display_processor_released");
 		svc_conv_eyes_retire(ww->weave_dp);
 		xrt_display_processor_d3d11_destroy(&ww->weave_dp);
 		ww->weave_dp = nullptr;
@@ -14493,7 +14593,14 @@ pipeline_weave_idle_release_windows(struct d3d11_service_compositor *fc, int64_t
 	if (fc->sys == nullptr) {
 		return;
 	}
-	if (grace_ns <= 0 || !comp_weave_window_table_uses_objects(&fc->weave_tab)) {
+	if (!comp_weave_window_table_uses_objects(&fc->weave_tab)) {
+		return;
+	}
+	// ADR-067: a window that is no longer woven stops asking for its viewer.
+	// The desktop tracker's thread does the same on time (svc_desk_on_change);
+	// this covers a service whose tracker could not be started.
+	(void)svc_objects_tracking_tick(fc, now_ns);
+	if (grace_ns <= 0) {
 		return;
 	}
 	bool released = false;
@@ -36607,6 +36714,29 @@ svc_desk_on_change(void *userdata)
 	struct d3d11_service_system *sys = (struct d3d11_service_system *)userdata;
 	render_mutex_fair_lock lock(sys);
 	svc_desk_publish(sys, nullptr, 0);
+	// ADR-067: and the tracking requests of windows that are no longer woven
+	// end here, on time, whether or not any session still submits. While one
+	// stands the tracker calls back when it could next end: once per idle
+	// time at most, never per frame.
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (mc == nullptr || service_device_removed(sys)) {
+		return;
+	}
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	int64_t next_ns = 0;
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (o == nullptr || !comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			continue;
+		}
+		const int64_t n = svc_objects_tracking_tick(o, now_ns);
+		if (n != 0 && (next_ns == 0 || n < next_ns)) {
+			next_ns = n;
+		}
+	}
+	if (next_ns != 0) {
+		u_wdw_call_back_at(svc_desk(sys), (uint64_t)next_ns);
+	}
 }
 
 /*!
@@ -36973,6 +37103,8 @@ svc_window_object_release(struct d3d11_service_compositor *c, uint32_t slot)
 		u_wdw_window_remove(c->sys->weave_desk.load(std::memory_order_acquire), ww->obj_owner);
 	}
 	svc_objects_dp_going_away(c, ww->weave_dp);
+	// ADR-067: closed, or its client gone. Before its display processor is destroyed.
+	svc_window_tracking_idle(ww, (int64_t)os_monotonic_get_ns(), /*for_good*/ true, "window_destroyed");
 	svc_weave_window_fini(ww);
 	comp_d3d11_segments_destroy(&ww->weave_segs);
 	comp_d3d11_outcomp_destroy(&ww->weave_seg_outcomp);
@@ -38844,6 +38976,31 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			const bool frame_start = clear_output || (!legacy_single_rect && !ww->weave_saw_frame_first);
 			svc_window_object_note_woven(sys, c, ww, wnd, wish_rects, wish_rect_count, flat_rects,
 			                             flat_rect_count, win_w, win_h, frame_start);
+			// ADR-067: a display processor that weaves a window follows that
+			// window's viewer, whether or not it writes the screen's mask (a
+			// vendor may start and rest its tracking with its own lens request,
+			// and only the mask's writer makes one). Asked on the first woven
+			// submit, not per frame; ended by svc_window_tracking_idle, so
+			// that the camera rests when no window is woven. The
+			// eye read at the end of this submit is where a display processor
+			// may take the request over; a caller that wants no eyes back has
+			// them read here instead, a few times per second.
+			const int64_t track_ns = (int64_t)os_monotonic_get_ns();
+			const uint32_t track =
+			    comp_weave_window_tracking_woven(&ww->obj_track, track_ns, out_eyes != nullptr);
+			if ((track & COMP_WEAVE_TRACKING_ASK) != 0) {
+				xrt_display_processor_d3d11_set_keep_tracking(dp, true);
+				const int64_t look_ns =
+				    comp_weave_window_tracking_next_ns(&ww->obj_track, dxr_weave_idle_ns());
+				if (look_ns != 0) {
+					u_wdw_call_back_at(svc_desk(sys), (uint64_t)look_ns);
+				}
+			}
+			if ((track & COMP_WEAVE_TRACKING_READ) != 0) {
+				struct xrt_eye_positions own_eyes = {};
+				(void)xrt_display_processor_d3d11_get_predicted_eye_positions(dp, &own_eyes);
+				svc_window_tracking_log(ww, &own_eyes, track_ns);
+			}
 		} else {
 			service_weave_publish_wish(sys, c, dp, wnd, wish_rects, wish_rect_count, flat_rects,
 			                           flat_rect_count, win_w, win_h);
@@ -38886,6 +39043,10 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// itself is DP-internal — this is the only eye flow, and it's OUT.
 	if (out_eyes != nullptr) {
 		xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out_eyes);
+		if (ww_is_object) {
+			// ADR-067: what this window's own display processor says of its viewer.
+			svc_window_tracking_log(ww, out_eyes, (int64_t)os_monotonic_get_ns());
+		}
 	}
 	// #1884: and what this weave did per screen, with every screen's eyes,
 	// for the caller's XrWeaveOutputRectPartsDXR (weave_get_segments). A

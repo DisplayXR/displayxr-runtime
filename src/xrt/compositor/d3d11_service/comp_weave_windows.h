@@ -689,6 +689,199 @@ comp_weave_window_frame_note(struct comp_weave_window_frame *f,
 	}
 }
 
+/*
+ *
+ * ADR-067: every woven window has a tracked viewer.
+ *
+ */
+
+/*!
+ * Without a setting: how long a window may go without a woven submit before
+ * its display processor is told that nobody needs its viewer any more. The
+ * service passes the idle time after which it gives a window's display
+ * processor back instead, so the camera rests when that would.
+ */
+#define COMP_WEAVE_TRACKING_HOLD_NS (5000LL * 1000LL * 1000LL)
+//! A woven window's display processor has its eyes read at least this often.
+#define COMP_WEAVE_TRACKING_READ_NS (250LL * 1000LL * 1000LL)
+//! Lines about the eye state of one window are at least this far apart.
+#define COMP_WEAVE_TRACKING_LOG_MIN_NS (250LL * 1000LL * 1000LL)
+
+//! Tell the display processor to keep following the viewer (set_keep_tracking true).
+#define COMP_WEAVE_TRACKING_ASK 1u
+//! Tell it that the request has ended (set_keep_tracking false).
+#define COMP_WEAVE_TRACKING_RELEASE 2u
+//! Read its eyes once now: a display processor may apply a request only at its next eye read.
+#define COMP_WEAVE_TRACKING_READ 4u
+
+//! Why a display processor is asked to follow the viewer: it weaves a window.
+#define COMP_WEAVE_TRACKING_REASON_WOVEN 1u
+//! ... or its views feed a 3D screen share (ADR-061).
+#define COMP_WEAVE_TRACKING_REASON_SHARE 2u
+
+#define COMP_WEAVE_TRACKING_KEY_VALID 0x100u
+#define COMP_WEAVE_TRACKING_KEY_TRACKED 0x200u
+
+/*!
+ * What one display processor is asked about following the viewer, and why.
+ *
+ * A display processor that weaves a window weaves for a viewer, so it has to
+ * know where that viewer is. A vendor may start or rest its tracking with its
+ * own lens request, and under ADR-067 only one display processor per screen
+ * makes one (the writer of the screen's mask). So the request is made
+ * explicitly, for every woven window alike: it does not depend on which window
+ * writes the mask, and a mask that moves to another window changes nothing
+ * here. Nothing in this asks what the display processor or the panel can do.
+ *
+ * The display processor has one switch and there is more than one reason to
+ * set it. What it is told is the OR of the reasons: a reason that ends takes
+ * the request back only when no other stands. The request is also what keeps
+ * a camera awake, so every reason has an end: a window that is hidden,
+ * covered, flat, silent or gone stops being one.
+ *
+ * Zero-initialised = nothing requested. Guarded by the caller (render_mutex).
+ */
+struct comp_weave_window_tracking
+{
+	uint32_t reasons; //!< COMP_WEAVE_TRACKING_REASON_*; not 0 = the display processor was told true.
+	int64_t woven_ns; //!< The last woven submit.
+	int64_t read_ns;  //!< The last eye read of its display processor.
+	bool log_any;     //!< A line was written.
+	uint32_t log_key; //!< The reasons and COMP_WEAVE_TRACKING_KEY_* of the last line.
+	int64_t log_ns;   //!< When it was written.
+};
+
+//! Is the display processor asked to follow the viewer now?
+static inline bool
+comp_weave_window_tracking_requested(const struct comp_weave_window_tracking *t)
+{
+	return t->reasons != 0;
+}
+
+/*!
+ * Reason @p reason starts (@p on) or ends. The display processor is told only
+ * when the OR of all reasons changes.
+ *
+ * @return COMP_WEAVE_TRACKING_ASK when it is the first reason,
+ *         COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ when it was
+ *         the last, else 0.
+ */
+static inline uint32_t
+comp_weave_window_tracking_reason(struct comp_weave_window_tracking *t, uint32_t reason, bool on, int64_t now_ns)
+{
+	const bool was = t->reasons != 0;
+	t->reasons = on ? (t->reasons | reason) : (t->reasons & ~reason);
+	const bool is = t->reasons != 0;
+	if (is == was) {
+		return 0;
+	}
+	if (is) {
+		return COMP_WEAVE_TRACKING_ASK;
+	}
+	t->read_ns = now_ns;
+	return COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ;
+}
+
+/*!
+ * The window was woven by its display processor at @p now_ns.
+ * @p caller_reads: this submit reads the display processor's eyes anyway,
+ * after this call.
+ *
+ * @return COMP_WEAVE_TRACKING_ASK when this makes the request (never per
+ *         frame, and not when another reason already made it), and
+ *         COMP_WEAVE_TRACKING_READ when the caller has to read the eyes itself.
+ */
+static inline uint32_t
+comp_weave_window_tracking_woven(struct comp_weave_window_tracking *t, int64_t now_ns, bool caller_reads)
+{
+	uint32_t acts = comp_weave_window_tracking_reason(t, COMP_WEAVE_TRACKING_REASON_WOVEN, true, now_ns);
+	t->woven_ns = now_ns;
+	if (caller_reads) {
+		t->read_ns = now_ns;
+	} else if ((acts & COMP_WEAVE_TRACKING_ASK) != 0 || now_ns - t->read_ns >= COMP_WEAVE_TRACKING_READ_NS) {
+		acts |= COMP_WEAVE_TRACKING_READ;
+		t->read_ns = now_ns;
+	}
+	return acts;
+}
+
+/*!
+ * Time passes without a woven submit: the window is minimised, covered, held
+ * in 2D, empty, or its caller is silent. After @p hold_ns of that it is no
+ * reason any more (@p hold_ns <= 0: never by time, the setting that keeps the
+ * camera on between 3D pages). @p for_good: the display processor or the
+ * window goes away now (closed, released, its client gone), so every reason
+ * ends at once, whatever it was.
+ *
+ * @return COMP_WEAVE_TRACKING_RELEASE | COMP_WEAVE_TRACKING_READ once, when
+ *         the last reason ended here; 0 otherwise. The read is what lets a
+ *         display processor that applies requests at an eye read apply this
+ *         one: no frame of this window may follow, and the caller makes it
+ *         before it destroys anything.
+ */
+static inline uint32_t
+comp_weave_window_tracking_idle(struct comp_weave_window_tracking *t, int64_t now_ns, int64_t hold_ns, bool for_good)
+{
+	if (for_good) {
+		return comp_weave_window_tracking_reason(t, t->reasons, false, now_ns);
+	}
+	if ((t->reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) == 0 || hold_ns <= 0 || now_ns - t->woven_ns < hold_ns) {
+		return 0;
+	}
+	return comp_weave_window_tracking_reason(t, COMP_WEAVE_TRACKING_REASON_WOVEN, false, now_ns);
+}
+
+//! When @ref comp_weave_window_tracking_idle is next worth calling; 0 = never.
+static inline int64_t
+comp_weave_window_tracking_next_ns(const struct comp_weave_window_tracking *t, int64_t hold_ns)
+{
+	return ((t->reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0 && hold_ns > 0) ? t->woven_ns + hold_ns : 0;
+}
+
+//! "woven", "share", "woven+share" or "none", for the log line.
+static inline const char *
+comp_weave_window_tracking_reason_str(uint32_t reasons)
+{
+	switch (reasons & (COMP_WEAVE_TRACKING_REASON_WOVEN | COMP_WEAVE_TRACKING_REASON_SHARE)) {
+	case COMP_WEAVE_TRACKING_REASON_WOVEN: return "woven";
+	case COMP_WEAVE_TRACKING_REASON_SHARE: return "share";
+	case COMP_WEAVE_TRACKING_REASON_WOVEN | COMP_WEAVE_TRACKING_REASON_SHARE: return "woven+share";
+	default: return "none";
+	}
+}
+
+/*!
+ * Is a line due for this display processor's state? On change only. A change
+ * of the reasons is always written; a change of the eye state only when
+ * @p verbose, and then at most once per COMP_WEAVE_TRACKING_LOG_MIN_NS (a
+ * later call writes the state that stands then, so the last one is not lost
+ * while the window is woven).
+ */
+static inline bool
+comp_weave_window_tracking_log_due(struct comp_weave_window_tracking *t,
+                                   bool valid,
+                                   bool tracked,
+                                   int64_t now_ns,
+                                   bool verbose)
+{
+	uint32_t key = t->reasons & 0xffu;
+	if (verbose) {
+		key |= valid ? COMP_WEAVE_TRACKING_KEY_VALID : 0;
+		key |= (valid && tracked) ? COMP_WEAVE_TRACKING_KEY_TRACKED : 0;
+	}
+	if (t->log_any && t->log_key == key) {
+		return false;
+	}
+	const bool reasons_changed = !t->log_any || ((t->log_key ^ key) & 0xffu) != 0;
+	if (!reasons_changed && now_ns - t->log_ns < COMP_WEAVE_TRACKING_LOG_MIN_NS) {
+		return false;
+	}
+	t->log_any = true;
+	t->log_key = key;
+	t->log_ns = now_ns;
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
