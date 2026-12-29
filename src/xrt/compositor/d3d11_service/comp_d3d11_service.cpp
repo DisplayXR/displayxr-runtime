@@ -36105,18 +36105,33 @@ svc_objects_sticky(struct d3d11_service_system *sys,
 {
 	uint32_t n = 0;
 	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	struct u_wsm_rect acc[SVC_WINDOW_STICKY_MAX];
+	cap = cap < SVC_WINDOW_STICKY_MAX ? cap : SVC_WINDOW_STICKY_MAX;
 	auto take = [&](const struct svc_weave_window *w) {
 		if (w->weave_screen_flat_suspended_until_ns != 0 && now_ns < w->weave_screen_flat_suspended_until_ns) {
 			return; // #939: suspended until the client sends it again
 		}
-		for (uint32_t k = 0; k < w->weave_screen_flat_rect_count && n < cap; k++) {
-			out[n++] = w->weave_screen_flat_rects[k];
+		// More windows on one OS window than the list has room for: merged
+		// toward 2D, never dropped (u_wd_flat_add).
+		for (uint32_t k = 0; k < w->weave_screen_flat_rect_count; k++) {
+			const struct xrt_rect *r = &w->weave_screen_flat_rects[k];
+			const struct u_wsm_rect f = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+			u_wd_flat_add(acc, &n, cap, &f);
 		}
+	};
+	auto done = [&]() {
+		for (uint32_t k = 0; k < n; k++) {
+			out[k].offset.w = acc[k].x;
+			out[k].offset.h = acc[k].y;
+			out[k].extent.w = acc[k].w;
+			out[k].extent.h = acc[k].h;
+		}
+		return n;
 	};
 	take(self);
 	struct d3d11_multi_compositor *mc = sys->multi_comp;
 	if (mc == nullptr || self->weave_hwnd == nullptr) {
-		return n;
+		return done();
 	}
 	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
 		const struct d3d11_service_compositor *o = mc->clients[s].compositor;
@@ -36130,7 +36145,7 @@ svc_objects_sticky(struct d3d11_service_system *sys,
 			}
 		}
 	}
-	return n;
+	return done();
 }
 
 /*
@@ -36264,14 +36279,15 @@ svc_desk_declare_client(struct d3d11_service_system *sys,
 				const struct xrt_rect *r = &w->obj_rects[k];
 				d.areas[d.area_count++] = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
 			}
-			// More 2D areas than the mask keeps: the rest stay 3D, the side that
-			// never flattens what the caller did not ask to flatten.
-			for (uint32_t k = 0; k < w->obj_flat_count && d.flat_count < U_WSM_MAX_FLAT; k++) {
+			// Never dropped: over the list's limit they are merged toward 2D.
+			for (uint32_t k = 0; k < w->obj_flat_count; k++) {
 				const struct xrt_rect *r = &w->obj_flat[k];
-				d.flat[d.flat_count++] = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+				const struct u_wsm_rect f = {r->offset.w, r->offset.h, r->extent.w, r->extent.h};
+				u_wd_flat_add(d.flat, &d.flat_count, U_WSM_MAX_FLAT, &f);
 			}
 			struct xrt_rect sticky[SVC_WINDOW_STICKY_MAX];
 			const uint32_t ns = svc_objects_sticky(sys, w, sticky, SVC_WINDOW_STICKY_MAX);
+			static_assert(SVC_WINDOW_STICKY_MAX <= U_WD_MAX_STICKY, "a sticky rect would be dropped");
 			for (uint32_t k = 0; k < ns && d.sticky_count < U_WD_MAX_STICKY; k++) {
 				const struct xrt_rect *r = &sticky[k];
 				d.sticky[d.sticky_count++] = {r->offset.w, r->offset.h, r->offset.w + r->extent.w,

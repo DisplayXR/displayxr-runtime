@@ -483,6 +483,58 @@ to_wsm(const struct u_wv_rect *r, int64_t dx, int64_t dy)
 	return o;
 }
 
+static struct u_wsm_rect
+flat_box(const struct u_wsm_rect *a, const struct u_wsm_rect *b)
+{
+	const int64_t l = a->x < b->x ? a->x : b->x;
+	const int64_t t = a->y < b->y ? a->y : b->y;
+	const int64_t ar = (int64_t)a->x + a->w, br = (int64_t)b->x + b->w;
+	const int64_t ab = (int64_t)a->y + a->h, bb = (int64_t)b->y + b->h;
+	const int64_t r = ar > br ? ar : br;
+	const int64_t bo = ab > bb ? ab : bb;
+	struct u_wsm_rect o = {(int32_t)l, (int32_t)t, (int32_t)(r - l), (int32_t)(bo - t)};
+	return o;
+}
+
+//! Pixels in the box of @p a and @p b that are in neither. Overlap makes it smaller, never wrong.
+static int64_t
+flat_extra(const struct u_wsm_rect *a, const struct u_wsm_rect *b)
+{
+	const struct u_wsm_rect u = flat_box(a, b);
+	return (int64_t)u.w * u.h - (int64_t)a->w * a->h - (int64_t)b->w * b->h;
+}
+
+void
+u_wd_flat_add(struct u_wsm_rect *list, uint32_t *count, uint32_t cap, const struct u_wsm_rect *r)
+{
+	if (list == NULL || count == NULL || r == NULL || cap == 0 || r->w <= 0 || r->h <= 0) {
+		return;
+	}
+	if (*count < cap) {
+		list[(*count)++] = *r;
+		return;
+	}
+	// Full: cap + 1 rects for cap places. Index cap stands for @p r.
+	uint32_t bi = 0, bj = 1;
+	int64_t best = INT64_MAX;
+	for (uint32_t i = 0; i < cap; i++) {
+		for (uint32_t j = i + 1; j <= cap; j++) {
+			const int64_t e = flat_extra(&list[i], j < cap ? &list[j] : r);
+			if (e < best) {
+				best = e;
+				bi = i;
+				bj = j;
+			}
+		}
+	}
+	if (bj < cap) {
+		list[bi] = flat_box(&list[bi], &list[bj]);
+		list[bj] = *r;
+	} else {
+		list[bi] = flat_box(&list[bi], r);
+	}
+}
+
 /*!
  * Judge window @p w. @p occ: what is above it and can hide it, desktop px.
  * @return the verdict.
@@ -572,14 +624,18 @@ window_step(struct u_weave_desktop *wd,
 		}
 		// 2D areas only ever take from this window's own 3D areas (the raster
 		// works per window), so one window's 2D area never flattens a neighbour.
-		for (uint32_t k = 0; k < w->decl.flat_count && win.flat_count < U_WSM_MAX_FLAT; k++) {
+		// The submit's and the latched ones share one list: over its limit
+		// they are merged, never dropped (u_wd_flat_add).
+		for (uint32_t k = 0; k < w->decl.flat_count; k++) {
 			const struct u_wsm_rect *a = &w->decl.flat[k];
 			const struct u_wv_rect c = {a->x, a->y, a->x + a->w, a->y + a->h};
-			win.flat[win.flat_count++] = to_wsm(&c, dx, dy);
+			const struct u_wsm_rect f = to_wsm(&c, dx, dy);
+			u_wd_flat_add(win.flat, &win.flat_count, U_WSM_MAX_FLAT, &f);
 		}
-		for (uint32_t k = 0; k < w->decl.sticky_count && win.flat_count < U_WSM_MAX_FLAT; k++) {
-			win.flat[win.flat_count++] =
+		for (uint32_t k = 0; k < w->decl.sticky_count; k++) {
+			const struct u_wsm_rect f =
 			    to_wsm(&w->decl.sticky[k], -(int64_t)s->rect.left, -(int64_t)s->rect.top);
+			u_wd_flat_add(win.flat, &win.flat_count, U_WSM_MAX_FLAT, &f);
 		}
 		const struct u_wd_region *pub = &w->vis[i].pub;
 		win.visible_known = !pub->whole;

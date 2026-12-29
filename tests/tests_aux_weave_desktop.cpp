@@ -722,3 +722,119 @@ TEST_CASE("weave desktop: mask cells larger than a pixel keep every 3D area")
 	REQUIRE(s->mask.mask[240 + 1] == 255);
 	u_wd_destroy(&wd);
 }
+
+static bool
+flat_covers(const struct u_wsm_rect *list, uint32_t n, int x, int y)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		if (x >= list[i].x && x < list[i].x + list[i].w && y >= list[i].y && y < list[i].y + list[i].h) {
+			return true;
+		}
+	}
+	return false;
+}
+
+TEST_CASE("weave desktop: 2D rects over the list's limit are merged, never dropped")
+{
+	// Below and at the limit: the rects as given, in order. Empty ones are not rects.
+	struct u_wsm_rect list[4];
+	uint32_t n = 0;
+	const struct u_wsm_rect in[3] = {{0, 0, 10, 10}, {50, 0, 10, 10}, {0, 50, 10, 10}};
+	const struct u_wsm_rect empty = {5, 5, 0, 7};
+	for (const struct u_wsm_rect &r : in) {
+		u_wd_flat_add(list, &n, 4, &r);
+		u_wd_flat_add(list, &n, 4, &empty);
+	}
+	REQUIRE(n == 3);
+	REQUIRE(memcmp(list, in, sizeof(in)) == 0);
+	const struct u_wsm_rect fourth = {90, 90, 10, 10};
+	u_wd_flat_add(list, &n, 4, &fourth);
+	REQUIRE(n == 4);
+	REQUIRE(memcmp(list, in, sizeof(in)) == 0);
+	REQUIRE(memcmp(&list[3], &fourth, sizeof(fourth)) == 0);
+
+	// Over it: the new rect is right of the second one. Those two become one
+	// box; nothing else grows.
+	const struct u_wsm_rect fifth = {62, 0, 10, 10};
+	u_wd_flat_add(list, &n, 4, &fifth);
+	REQUIRE(n == 4);
+	for (int y = 0; y < 100; y++) {
+		for (int x = 0; x < 100; x++) {
+			const bool declared =
+			    flat_covers(in, 3, x, y) || flat_covers(&fourth, 1, x, y) || flat_covers(&fifth, 1, x, y);
+			const bool gap = x >= 60 && x < 62 && y < 10; // the 2 px between the merged two
+			REQUIRE(flat_covers(list, n, x, y) == (declared || gap));
+		}
+	}
+
+	// The pair merged may be two that were already in the list.
+	const struct u_wsm_rect near_first = {0, 11, 10, 10};
+	u_wd_flat_add(list, &n, 4, &near_first);
+	const struct u_wsm_rect far = {200, 200, 5, 5};
+	u_wd_flat_add(list, &n, 4, &far);
+	REQUIRE(n == 4);
+	REQUIRE(flat_covers(list, n, 202, 202));
+	REQUIRE(flat_covers(list, n, 5, 15));
+	REQUIRE(flat_covers(list, n, 95, 95));
+	REQUIRE(flat_covers(list, n, 5, 55));
+	REQUIRE(flat_covers(list, n, 70, 5));
+	REQUIRE_FALSE(flat_covers(list, n, 150, 150)); // still 3D between the groups
+
+	// Many more than the limit, any order: every declared pixel stays covered.
+	struct u_wsm_rect many[40];
+	n = 0;
+	for (int i = 0; i < 40; i++) {
+		many[i] = {(i * 37) % 300, (i * 91) % 200, 3 + i % 7, 2 + i % 5};
+		u_wd_flat_add(list, &n, 4, &many[i]);
+		REQUIRE(n <= 4);
+	}
+	for (int i = 0; i < 40; i++) {
+		REQUIRE(flat_covers(list, n, many[i].x, many[i].y));
+		REQUIRE(flat_covers(list, n, many[i].x + many[i].w - 1, many[i].y + many[i].h - 1));
+	}
+}
+
+TEST_CASE("weave desktop: a window with more 2D areas than a mask entry holds keeps them all 2D")
+{
+	Desk d;
+	d.screens();
+	d.window(1, rc(0, 0, 200, 100));
+	struct u_wd_declared decl = {};
+	decl.woven = true;
+	decl.carry_screen = SCREEN_A;
+	decl.area_count = 1;
+	decl.areas[0] = {0, 0, 200, 100};
+	// 24 per-submit rects in a row at the top, 16 latched ones in a row lower
+	// down: 40 for a list of U_WSM_MAX_FLAT.
+	for (int i = 0; i < 24; i++) {
+		decl.flat[decl.flat_count++] = {i * 4, 2, 2, 3};
+	}
+	for (int i = 0; i < 16; i++) {
+		decl.sticky[decl.sticky_count++] = rc(i * 4, 40, i * 4 + 2, 43);
+	}
+	REQUIRE(decl.flat_count + decl.sticky_count > U_WSM_MAX_FLAT);
+	u_wd_window_declare(d.wd, 1, &decl, nullptr);
+	d.step();
+	for (int i = 0; i < 24; i++) {
+		REQUIRE_FALSE(d.on(SCREEN_A, i * 4, 2));
+		REQUIRE_FALSE(d.on(SCREEN_A, i * 4 + 1, 4));
+	}
+	for (int i = 0; i < 16; i++) {
+		REQUIRE_FALSE(d.on(SCREEN_A, i * 4, 40));
+		REQUIRE_FALSE(d.on(SCREEN_A, i * 4 + 1, 42));
+	}
+	// Away from them the window is 3D: between the two rows, right of them, below.
+	REQUIRE(d.on(SCREEN_A, 10, 20));
+	REQUIRE(d.on(SCREEN_A, 150, 3));
+	REQUIRE(d.on(SCREEN_A, 150, 41));
+	REQUIRE(d.on(SCREEN_A, 10, 80));
+	// The merging cost little: only gaps of 2 px between neighbours went 2D.
+	REQUIRE(d.set_cells(SCREEN_A) >= 200 * 100 - (24 + 16) * 4 * 3);
+
+	// At the limit nothing is merged: the gaps between the rects stay 3D.
+	decl.sticky_count = 0;
+	u_wd_window_declare(d.wd, 1, &decl, nullptr);
+	d.step(1);
+	REQUIRE(d.set_cells(SCREEN_A) == 200 * 100 - 24 * 2 * 3);
+	REQUIRE(d.on(SCREEN_A, 2, 3));
+}

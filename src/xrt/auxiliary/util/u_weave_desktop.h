@@ -103,6 +103,19 @@ void
 u_wd_region_translate(struct u_wd_region *r, int32_t dx, int32_t dy);
 
 /*!
+ * Add a 2D rect to a list that holds at most @p cap (>= 1) rects.
+ *
+ * A declared 2D area is never dropped: text under a 3D lens is the error that
+ * shows. When the list is full, the two rects (of the list and @p r) whose
+ * bounding box adds the least area that neither of them covers become that
+ * box. So a list over its limit errs toward 2D, by as little as it can, and
+ * the 3D areas away from the merged rects stay 3D. Below the limit the list is
+ * the rects as given, in order. An empty @p r is ignored.
+ */
+void
+u_wd_flat_add(struct u_wsm_rect *list, uint32_t *count, uint32_t cap, const struct u_wsm_rect *r);
+
+/*!
  * ADR-062 D1 timing for a region. One that only grows is published at once; one
  * that loses pixels keeps them for the dwell, and while @p hold (a window is
  * being moved or sized) the dwell restarts. Pixels that appear during a dwell
