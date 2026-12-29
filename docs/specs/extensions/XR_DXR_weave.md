@@ -1449,11 +1449,11 @@ values rise across all windows.
 | State | Meaning |
 |---|---|
 | `WOVEN` | The output holds this submit's weave. |
-| `FLAT_HIDDEN` | Minimised, cloaked or covered. |
+| `FLAT_HIDDEN` | Minimised, cloaked or covered. On native Wayland also: the desktop shell does not list the window now (a locked screen, a reloaded shell extension, an unmapped window). It can come back. |
 | `FLAT_NO_SCREEN` | On no screen that has a display processor. |
 | `FLAT_NOT_READY` | The display processor for its screen is coming up. |
 | `FLAT_BUDGET` | The runtime does not weave this window now. |
-| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. |
+| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. Reported only where the system can say so (an HWND, an X11 window). Never on native Wayland, where a window that leaves the shell's list is `FLAT_HIDDEN`: the app destroys the object itself when it closes the window. |
 | `FLAT_EMPTY` | The submit declared no 3D area. |
 
 For every state but `WOVEN` the submit returns `XR_SUCCESS`, hands out no texture and leaves the

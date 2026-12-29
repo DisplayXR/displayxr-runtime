@@ -2708,6 +2708,65 @@ static bool run_windows(Vk &vk, XrInstance instance, XrSession session,
     pass = pass && ok;
   }
 
+  // Views per window (ADR-067 section 6.4): a locate that selects a window is
+  // framed for THAT window's rect, whichever window was submitted last.
+  {
+    XrReferenceSpaceCreateInfo rsci = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    rsci.poseInReferenceSpace.orientation.w = 1.0f;
+    XrSpace local = XR_NULL_HANDLE;
+    bool ok = XR_SUCCEEDED(xrCreateReferenceSpace(session, &rsci, &local));
+    XrFovf fov[2] = {};
+    for (int i = 0; ok && i < 2; i++) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      XrWeaveWindowSelectDXR select = {
+          (XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+      select.window = win[i].handle;
+      XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
+      vli.next = &select;
+      vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+      vli.displayTime = (XrTime)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+      vli.space = local;
+      XrViewDisplayRawDXR raw = {
+          (XrStructureType)XR_TYPE_VIEW_DISPLAY_RAW_DXR};
+      XrViewState vs = {XR_TYPE_VIEW_STATE};
+      vs.next = &raw;
+      XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+      uint32_t n = 0;
+      XrResult r = xrLocateViews(session, &vli, &vs, 2, &n, views);
+      // The raw block is filled only with XR_DXR_view_rig; without it the
+      // field of view still tells the windows apart.
+      const bool have_raw = raw.canvasRectPx.extent.width != 0;
+      const bool px_ok =
+          !have_raw || (raw.canvasRectPx.extent.width == (int32_t)win[i].w &&
+                        raw.canvasRectPx.extent.height == (int32_t)win[i].h);
+      ok = XR_SUCCEEDED(r) && n == 2 && px_ok;
+      fov[i] = views[0].fov;
+      LOG("windows: locate for window %d -> %d, canvas %dx%d px%s, left view "
+          "fov L=%.2f R=%.2f U=%.2f D=%.2f deg (%s)",
+          i, (int)r, raw.canvasRectPx.extent.width,
+          raw.canvasRectPx.extent.height, have_raw ? "" : " (no raw block)",
+          (double)views[0].fov.angleLeft * 57.2958,
+          (double)views[0].fov.angleRight * 57.2958,
+          (double)views[0].fov.angleUp * 57.2958,
+          (double)views[0].fov.angleDown * 57.2958,
+          ok ? "its own rect, OK" : "WRONG");
+    }
+    if (ok) {
+      const bool differ = fov[0].angleLeft != fov[1].angleLeft ||
+                          fov[0].angleRight != fov[1].angleRight ||
+                          fov[0].angleUp != fov[1].angleUp;
+      LOG("windows: the two windows' views %s",
+          differ ? "differ, OK" : "are the SAME (WRONG)");
+      ok = differ;
+    }
+    if (local != XR_NULL_HANDLE) {
+      xrDestroySpace(local);
+    }
+    pass = pass && ok;
+  }
+
   // The hardware 2D/3D event: once per SESSION, not per window. With no 3D
   // area left on the screen (both windows empty) the session is told 2D once;
   // with both weaving again, 3D once. (No other weaving client may run.)

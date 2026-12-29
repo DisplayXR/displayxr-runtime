@@ -11,6 +11,7 @@
 #include "catch_amalgamated.hpp"
 
 #include "util/u_weave_screen_mask.h"
+#include "util/u_weave_window_metrics.h"
 
 #include <cstring>
 #include <vector>
@@ -337,4 +338,63 @@ TEST_CASE("weave session: its implicit window or window objects, never both")
 	REQUIRE(u_weave_session_unnamed_call_allowed(objects, true));
 	// ...and refused when such a session has none selected.
 	REQUIRE_FALSE(u_weave_session_unnamed_call_allowed(objects, false));
+}
+
+TEST_CASE("window metrics: each window is placed against the session screen by itself")
+{
+	// A 2880x1800 screen, 0.3 m wide, at desktop (1920, 0).
+	struct u_weave_window_metrics_in in = {};
+	in.screen_left = 1920;
+	in.screen_top = 0;
+	in.screen_w = 2880;
+	in.screen_h = 1800;
+	in.screen_w_m = 0.3f;
+	in.screen_h_m = 0.1875f;
+	const float pitch = 0.3f / 2880.0f;
+	struct xrt_window_metrics a, b;
+
+	// Centred on the screen: no offset, its own size.
+	in.win_x = 1920 + 1040;
+	in.win_y = 600;
+	in.win_w = 800;
+	in.win_h = 600;
+	u_weave_window_metrics(&in, &a);
+	REQUIRE(a.valid);
+	REQUIRE(a.window_pixel_width == 800);
+	REQUIRE(a.window_center_offset_x_m == Catch::Approx(0.0f).margin(1e-6));
+	REQUIRE(a.window_center_offset_y_m == Catch::Approx(0.0f).margin(1e-6));
+	REQUIRE(a.window_width_m == Catch::Approx(800.0f * pitch));
+	REQUIRE(a.display_screen_left == 1920);
+
+	// Another window, top-left quarter: left of and ABOVE the centre (+y up).
+	in.win_x = 1920;
+	in.win_y = 0;
+	in.win_w = 1440;
+	in.win_h = 900;
+	u_weave_window_metrics(&in, &b);
+	REQUIRE(b.window_center_offset_x_m == Catch::Approx(-720.0f * pitch));
+	REQUIRE(b.window_center_offset_y_m == Catch::Approx(450.0f * pitch));
+	// The first window's answer did not depend on it.
+	REQUIRE(a.window_pixel_width == 800);
+
+	// A window on the monitor to the left of the session screen: still
+	// expressed against the session screen, far off to the left.
+	in.win_x = 100;
+	in.win_y = 100;
+	in.win_w = 800;
+	in.win_h = 600;
+	u_weave_window_metrics(&in, &b);
+	REQUIRE(b.valid);
+	REQUIRE(b.window_center_offset_x_m < -0.3f / 2.0f);
+
+	// No size: not placed. No physical size: pixels only.
+	in.win_w = 0;
+	u_weave_window_metrics(&in, &b);
+	REQUIRE_FALSE(b.valid);
+	in.win_w = 800;
+	in.screen_w_m = 0.0f;
+	u_weave_window_metrics(&in, &b);
+	REQUIRE(b.valid);
+	REQUIRE(b.window_width_m == 0.0f);
+	REQUIRE(b.window_pixel_height == 600);
 }

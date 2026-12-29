@@ -171,15 +171,39 @@ TEST_CASE("window list: what cannot be read is not known, never guessed")
 	REQUIRE_FALSE(u_wl_window_list_parse(nullptr, list.get()));
 }
 
-TEST_CASE("window list: a window is gone only when it was listed and is not any more")
+TEST_CASE("window list: a window that leaves the list is missing, and it comes back")
 {
-	// Closed: there is a list, it had the window, it has it no more.
-	REQUIRE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_NONE, true));
-	// Never listed (an older publisher, a token not read yet): not gone.
-	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_NONE, false));
-	// No list at all (no publisher, X11): nothing is ever gone.
-	REQUIRE_FALSE(u_wl_window_gone(false, U_WL_WINDOW_MATCH_NONE, true));
-	// Listed, or two entries claim the token: not gone.
-	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_ONE, true));
-	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_AMBIGUOUS, true));
+	const int32_t pids[1] = {4242};
+	const struct u_wl_window_entry *e = nullptr;
+	auto list = std::make_unique<struct u_wl_window_list>();
+	bool was_listed = false;
+
+	// Listed.
+	REQUIRE(u_wl_window_list_parse(kSnapshot, list.get()));
+	enum u_wl_window_match m = u_wl_window_list_find(list.get(), pids, 1, 7, &e);
+	REQUIRE(m == U_WL_WINDOW_MATCH_ONE);
+	REQUIRE_FALSE(u_wl_window_missing(true, m, was_listed));
+	was_listed = true;
+
+	// The shell lists no window of the app (a lock screen, an extension that
+	// was just reloaded, an unmapped window): missing, which is hidden.
+	REQUIRE(u_wl_window_list_parse(R"({"version": 1, "windows": []})", list.get()));
+	m = u_wl_window_list_find(list.get(), pids, 1, 7, &e);
+	REQUIRE(m == U_WL_WINDOW_MATCH_NONE);
+	REQUIRE(u_wl_window_missing(true, m, was_listed));
+
+	// ... and back: the same window object counts again, with what is visible.
+	REQUIRE(u_wl_window_list_parse(kSnapshot, list.get()));
+	m = u_wl_window_list_find(list.get(), pids, 1, 7, &e);
+	REQUIRE(m == U_WL_WINDOW_MATCH_ONE);
+	REQUIRE_FALSE(u_wl_window_missing(true, m, was_listed));
+	REQUIRE(e->visible_known);
+	REQUIRE(e->visible_count == 2);
+
+	// Never listed (an older publisher, a token not read yet): not missing.
+	REQUIRE_FALSE(u_wl_window_missing(true, U_WL_WINDOW_MATCH_NONE, false));
+	// No list at all (no publisher, X11): nothing is ever missing.
+	REQUIRE_FALSE(u_wl_window_missing(false, U_WL_WINDOW_MATCH_NONE, true));
+	// Two entries claim the token: not missing (wholly visible, none taken).
+	REQUIRE_FALSE(u_wl_window_missing(true, U_WL_WINDOW_MATCH_AMBIGUOUS, true));
 }

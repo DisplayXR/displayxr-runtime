@@ -2005,9 +2005,15 @@ What the engine does with the match (`comp_multi_weave_linux.c`,
 | no list (no extension, an older one, X11) or no entry for it yet | woven, counted as wholly visible |
 | listed, `visible` not empty | woven; its 3D areas are clipped to `visible` in the screen's mask |
 | listed, `visible` is `[]` | `FLAT_HIDDEN` |
-| it was listed and is not any more | `FLAT_GONE`, for good: the object stays so until it is destroyed (`XR_DXR_weave`), also when a window with its token is listed again |
+| it was listed and is not now | `FLAT_HIDDEN`, until an entry for it is listed again |
 
-A minimized or covered window stays listed (with `visible: []`), so "not listed
-any more" means closed or unmapped; an app that unmaps a window and maps it
-again creates a new window object for it. On X11 the handle is the XID, the list is not keyed by
-it, and a window is never hidden or gone by this rule.
+**Missing is hidden, never gone.** An entry leaves the list when the screen is
+locked, when the extension is reloaded, and when the app unmaps the window, and
+it comes back. `FLAT_GONE` is final (`XR_DXR_weave`: "stays so until the object
+is destroyed"), so the engine never reports it for a Wayland window: the app
+destroys its window object itself when it closes the window. A window that was
+never listed (no extension, an older one, a token not read yet) is not missing
+either; it is woven and counted as wholly visible. On X11 the handle is the
+XID, the list is not keyed by it, and a window is never hidden by this rule;
+the desktop-Linux engine has no source yet that says an X11 window is gone, so
+it does not report `FLAT_GONE` there either.

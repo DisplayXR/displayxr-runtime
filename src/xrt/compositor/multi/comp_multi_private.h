@@ -1551,9 +1551,6 @@ struct multi_compositor
 		//! The desktop shell listed this window once (so "not listed any more"
 		//! means it is gone, not that it was never found).
 		bool win_was_listed;
-		//! FLAT_GONE is final (XR_DXR_weave: "stays so until the object is
-		//! destroyed"): once set, the window is never looked up again.
-		bool win_gone;
 		//! One-shot logs per state change (the last state a WARN was written for).
 		uint8_t win_state_logged;
 	} weave;
@@ -1600,6 +1597,13 @@ struct multi_weave_linux_windows
 	//! session, never per window): 0 = nothing told yet (3D is the default
 	//! every session starts from), 1 = 2D, 2 = 3D.
 	uint8_t hw_event_state;
+	//! The display processor's last answer to "is the panel 3D now"
+	//! (weave_mask_report): when it was read, for which mask state, whether
+	//! it could say, and what it said.
+	int64_t hw_read_ns;
+	bool hw_read_mask_3d;
+	bool hw_read_valid;
+	bool hw_read_3d;
 	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
 };
 

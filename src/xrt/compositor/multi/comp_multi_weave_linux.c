@@ -124,6 +124,7 @@
 #include "util/u_weave_present_origin.h"
 #include "util/u_weave_flat.h"
 #include "util/u_weave_peer.h"
+#include "util/u_weave_window_metrics.h"
 #include "util/u_weave_screen_mask.h"
 #include "util/u_wl_window_list.h"
 
@@ -4546,13 +4547,15 @@ weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const 
 /*!
  * Tell a window-object SESSION the hardware 2D/3D state of its screen, as any
  * session is told: one event per session and change, never one per window.
- * Information only (a window object has no display-mode wish, and what an app
- * draws follows each window's state, not this event). The state is what the
- * screen's mask says: 3D while any window declares a visible 3D area there.
- * As for a session's own request (weave_apply_display_mode_locked), it is the
- * state that was asked of the display processor, never a read-back, and every
- * session starts from 3D. A change another client caused is seen at this
- * client's next report (its next submit). On the client's own thread.
+ * Information only: a window object has no display-mode wish, the areas its
+ * windows declare stay declared whatever the panel does, and the display
+ * processor decides the panel's state from all areas on it (and from a user
+ * who chose 2D). So this is what the display processor says the panel does
+ * now (weave_mask_report reads it, a few times a second), and only for one
+ * that cannot say, what the screen's mask asks for. Every session starts from
+ * 3D. (The other sender, weave_apply_display_mode_locked, answers a session's
+ * own mode request; a window-object session makes none, so the two never both
+ * speak to one session.) On the client's own thread.
  */
 static void
 weave_windows_hw_event(struct multi_compositor *mc, bool screen_3d)
@@ -4572,9 +4575,8 @@ weave_windows_hw_event(struct multi_compositor *mc, bool screen_3d)
 	xse.hardware_display_state_change.hardware_display_3d = screen_3d;
 	const xrt_result_t xret = multi_compositor_push_event(mc, &xse);
 	// Human-rate: the screen's last 3D area went, or its first one came.
-	U_LOG_W("weave(v27): hardware %s -> %s told to this window-object session once (the screen's mask has %s); %s",
-	        before == 2 ? "3D" : "2D", screen_3d ? "3D" : "2D", screen_3d ? "a 3D area" : "no 3D area",
-	        xret == XRT_SUCCESS ? "event queued" : "the event could not be queued");
+	U_LOG_W("weave(v27): hardware %s -> %s told to this window-object session once; %s", before == 2 ? "3D" : "2D",
+	        screen_3d ? "3D" : "2D", xret == XRT_SUCCESS ? "event queued" : "the event could not be queued");
 }
 
 /*!
@@ -4658,10 +4660,28 @@ weave_mask_report(struct vk_bundle *vk,
 			w->mask_published = false;
 		}
 	}
-	const bool screen_3d = s->any;
+	const bool mask_3d = s->any;
 	pthread_mutex_unlock(&g_wmask.lock);
-	if (!forget && w->win_object) {
-		weave_windows_hw_event(mc, screen_3d);
+	if (!forget && w->win_object && mc->weave_windows != NULL) {
+		// What the panel does: the display processor's own answer when it has
+		// one (this window's instance; the lens is the screen's), read at most
+		// every 250 ms and on every change of the mask's "any". Else the mask.
+		struct multi_weave_linux_windows *ww = mc->weave_windows;
+		bool panel_3d = mask_3d;
+		if (w->dp != NULL && w->engine_initialized &&
+		    (now_ns - ww->hw_read_ns > 250 * 1000 * 1000 || ww->hw_read_mask_3d != mask_3d ||
+		     ww->hw_read_ns == 0)) {
+			ww->hw_read_ns = now_ns;
+			ww->hw_read_mask_3d = mask_3d;
+			ww->hw_read_valid = xrt_display_processor_get_hardware_3d_state(w->dp, &panel_3d);
+			ww->hw_read_3d = panel_3d;
+		}
+		if (ww->hw_read_valid) {
+			panel_3d = ww->hw_read_3d;
+		} else {
+			panel_3d = mask_3d;
+		}
+		weave_windows_hw_event(mc, panel_3d);
 	}
 }
 
@@ -4671,17 +4691,12 @@ weave_mask_report(struct vk_bundle *vk,
  * several windows with this token, a window on another monitor than the
  * panel) = wholly visible.
  *
- * @return false when the window is GONE: the shell listed it once and lists it
- *         no more (a closed window; a minimized or covered one stays listed,
- *         with nothing visible). Final, as the extension specifies: the
- *         object stays gone until it is destroyed, also when a window with
- *         its token is listed again (an app that unmaps and maps a window
- *         makes a new object). Without a list nothing is ever "gone" (X11,
- *         no publisher).
- *
- * Identity: the token the app put on its window is the integer value of the
- * window handle it created the object with (Wayland); on X11 that value is the
- * XID, which the shell does not list by, so an X11 window is wholly visible.
+ * @return false when the window is MISSING: the shell listed it and does not
+ *         now. That is not "gone": an extension reload, a screen lock and an
+ *         unmap all take an entry away and bring it back, so the window is
+ *         hidden (nothing of it is woven) until it is listed again. On native
+ *         Wayland nothing tells this engine that a window is gone for good;
+ *         the app destroys its window object when it closes the window.
  */
 static bool
 weave_window_visibility(struct multi_compositor *mc,
@@ -4691,9 +4706,6 @@ weave_window_visibility(struct multi_compositor *mc,
 {
 	out->visible_known = false;
 	out->visible_count = 0;
-	if (w->win_gone) {
-		return false;
-	}
 	struct multi_weave_linux_windows *ww = mc->weave_windows;
 	struct u_wl_window_entry entry;
 	uint64_t generation = 0;
@@ -4702,8 +4714,8 @@ weave_window_visibility(struct multi_compositor *mc,
 	    u_wl_window_list_source_find(ww->pids, ww->pid_count, w->window_id, &entry, &generation);
 	if (generation != 0) {
 		source = match == U_WL_WINDOW_MATCH_AMBIGUOUS ? 3 : 2; // 2 = not listed
-		if (u_wl_window_gone(true, match, w->win_was_listed)) {
-			source = 7; // it was listed, and the shell has no such window any more
+		if (u_wl_window_missing(true, match, w->win_was_listed)) {
+			source = 7; // it was listed and is not now: hidden until it is again
 		}
 	}
 	if (match == U_WL_WINDOW_MATCH_ONE) {
@@ -4736,12 +4748,11 @@ weave_window_visibility(struct multi_compositor *mc,
 		    "the desktop shell lists it without its visible parts (an older publisher): wholly visible",
 		    "the desktop shell reports its visible parts",
 		    "it is on another monitor than the panel: not clipped here",
-		    "the desktop shell listed it and lists it no more: the window is gone",
+		    "the desktop shell listed it and does not now: hidden until it is listed again",
 		};
 		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): %s", w->win_id, w->window_id, names[source]);
 	}
-	w->win_gone = source == 7;
-	return !w->win_gone;
+	return source != 7;
 }
 
 //! Window px -> panel px.
@@ -4770,11 +4781,11 @@ weave_window_set_state(struct multi_weave_linux *w, uint32_t state)
 	static const char *const names[] = {
 	    "",
 	    "WOVEN",
-	    "FLAT_HIDDEN (nothing of it can be seen)",
+	    "FLAT_HIDDEN (nothing of it can be seen, or the desktop shell does not list it now)",
 	    "FLAT_NO_SCREEN (it is on no screen this engine weaves for it)",
 	    "FLAT_NOT_READY (its display processor is still being created)",
 	    "FLAT_BUDGET",
-	    "FLAT_GONE (the desktop shell has no such window any more)",
+	    "FLAT_GONE",
 	    "FLAT_EMPTY (it declared no 3D area)",
 	};
 	U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): state %s", w->win_id, w->window_id,
@@ -4804,7 +4815,10 @@ weave_window_off_screen(struct multi_compositor *mc, struct multi_weave_linux *w
  * Before a window object's submit (its lock held): can the window be woven at
  * all? false = no, and its state says why (the submit is then refused without
  * touching its output, and the app is told to draw the window flat). The more
- * lasting reason wins: gone, on no screen, hidden, not ready.
+ * lasting reason wins: on no screen, hidden, not ready. FLAT_GONE is never
+ * reported here: on native Wayland a window that leaves the shell's list may
+ * come back (it is hidden), and for an X11 window this engine has no source
+ * that says it is gone.
  */
 static bool
 weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
@@ -4819,14 +4833,13 @@ weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
 	probe.visible_known = false;
 	probe.visible_count = 0;
 	uint32_t flat = XRT_WEAVE_WINDOW_STATE_NONE;
-	if (!weave_window_visibility(mc, w, &panel, &probe)) {
-		flat = XRT_WEAVE_WINDOW_STATE_FLAT_GONE;
-	} else if (weave_window_off_screen(mc, w, &panel)) {
+	const bool listed = weave_window_visibility(mc, w, &panel, &probe);
+	if (weave_window_off_screen(mc, w, &panel)) {
 		// A window on another screen is not woven by this engine yet: it has
 		// one mask and one writer, for the session screen. Flat, never a weave
 		// with the session screen's phase on a panel it was not made for.
 		flat = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
-	} else if (probe.visible_known && probe.visible_count == 0) {
+	} else if (!listed || (probe.visible_known && probe.visible_count == 0)) {
 		flat = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
 	}
 	if (flat != XRT_WEAVE_WINDOW_STATE_NONE) {
@@ -5536,27 +5549,6 @@ comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc, const struct xr
 	os_mutex_unlock(&MW(mc)->mutex);
 }
 
-/*!
- * THE SEAM for a locate that names its window (XR_DXR_weave v27).
- *
- * TODO(R5, branch multiwin/r5-locate): xrLocateViews and the IPC calls behind
- * it will carry the id of the window object the views are for, and the peer
- * match (ipc_weave_segments_for_window, u_weave_window_key_same) will go by
- * that id / the window's token. This engine then only READS the id: the three
- * getters below gain a window id argument and pass it here. Nothing else in
- * this file changes: a window object already keeps a key, an effective mode
- * table and a per-screen segment table of its own (its pub_* copies).
- *
- * Until then (@p window_id 0) a locate is answered for the window the client
- * selected last, which is the only window a one-window client has.
- */
-static struct multi_weave_linux *
-weave_state_for_locate(const struct multi_compositor *mc, uint32_t window_id)
-{
-	const struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
-	return win != NULL ? (struct multi_weave_linux *)&win->st : MW(mc);
-}
-
 //! The bound window as this session's own bind / geometry calls described it
 //! (read unlocked, the trade multi_compositor_get_window_metrics makes: a torn
 //! read during a drag costs one tick of a stale match).
@@ -5583,7 +5575,7 @@ comp_multi_weave_get_window_key(struct xrt_compositor *xc, struct u_weave_window
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	weave_window_key(weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */), out_key);
+	weave_window_key(MW(mc), out_key);
 	return out_key->valid;
 }
 
@@ -5601,7 +5593,7 @@ comp_multi_weave_get_published_table(struct xrt_compositor *xc,
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	struct multi_weave_linux *w = weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */);
+	struct multi_weave_linux *w = MW(mc);
 	weave_window_key(w, out_key);
 	if (!w->pub_mutex_initialized) {
 		return false;
@@ -5627,7 +5619,7 @@ comp_multi_weave_get_published_segments(struct xrt_compositor *xc,
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	struct multi_weave_linux *w = weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */);
+	struct multi_weave_linux *w = MW(mc);
 	weave_window_key(w, out_key);
 	if (!w->pub_mutex_initialized) {
 		return false;
@@ -5790,7 +5782,10 @@ weave_fini_current(struct multi_compositor *mc, bool keep_pub)
  * share: opening a second window would hold the first one's frames. So a
  * window object's engine is brought up by a thread started at its create, into
  * a scratch state, and handed over under the window's lock; until then a
- * submit is answered FLAT_NOT_READY at once. The display processor is thus
+ * submit is answered FLAT_NOT_READY at once. That frees the connection, not
+ * the GPU: a vendor's creation may wait for the queue to be idle, and a weave
+ * of another window that needs the queue then waits with it. The display
+ * processor is thus
  * created on one thread and used on others, which the display processor
  * contract allows (xrt_display_processor.h, "Threads").
  * DXR_WEAVE_WINDOW_ASYNC_DP=0 (service environment) brings it up at the first
@@ -5926,8 +5921,8 @@ weave_window_teardown(struct multi_compositor *mc, struct multi_weave_linux_wind
 	memset((char *)w, 0, keep_from);
 	memset((char *)w + keep_to, 0, sizeof(*w) - keep_to);
 	w->pub_mutex_initialized = true;
+	win->live = false; // under pub_mutex: a reader on another thread re-checks it there
 	os_mutex_unlock(&w->pub_mutex);
-	win->live = false;
 	u_wl_window_list_source_release();
 }
 
@@ -6077,6 +6072,165 @@ comp_multi_weave_window_get_state(struct xrt_compositor *xc,
 	out_state->state = win->st.win_state;
 	out_state->geometry_generation = win->st.win_geometry_generation;
 	return true;
+}
+
+/*
+ *
+ * Per-window reads (ADR-067 section 6.4; contracts in comp_multi_private.h).
+ * None of them reads or changes mc->weave_cur.
+ *
+ */
+
+uint32_t
+comp_multi_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || out_ids == NULL) {
+		return 0;
+	}
+	// Also another client's thread: no lock. The table is allocated once and
+	// freed with the compositor; a slot's live / win_id are read as they are
+	// (a window created or destroyed right now is seen one call later).
+	const struct multi_weave_linux_windows *ww = mc->weave_windows;
+	uint32_t n = 0;
+	for (uint32_t i = 0; ww != NULL && i < XRT_WEAVE_MAX_WINDOWS && n < capacity; i++) {
+		const uint32_t id = ww->win[i].st.win_id;
+		if (ww->win[i].live && id != 0) {
+			out_ids[n++] = id;
+		}
+	}
+	// Oldest first: ids only grow, slots are reused.
+	for (uint32_t a = 1; a < n; a++) {
+		const uint32_t v = out_ids[a];
+		uint32_t b = a;
+		for (; b > 0 && out_ids[b - 1] > v; b--) {
+			out_ids[b] = out_ids[b - 1];
+		}
+		out_ids[b] = v;
+	}
+	return n;
+}
+
+bool
+comp_multi_weave_window_get_published(struct xrt_compositor *xc,
+                                      uint32_t window_id,
+                                      struct u_weave_window_published *out)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || out == NULL) {
+		return false;
+	}
+	U_ZERO(out);
+	// Also another client's thread: only the slot's leaf lock (pub_mutex),
+	// which outlives the window (the slot is zeroed under it at teardown, so
+	// the id is checked again inside).
+	struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL || !win->st.pub_mutex_initialized) {
+		return false;
+	}
+	struct multi_weave_linux *w = &win->st;
+	os_mutex_lock(&w->pub_mutex);
+	const bool found = win->live && w->win_id == window_id;
+	if (found) {
+		// The rect is read as the client's thread writes it (the trade
+		// weave_window_key makes): a torn read costs one stale answer.
+		weave_window_key(w, &out->key);
+		out->weaves = w->pub_weaves;
+		out->table = w->pub_eff;
+		if (w->pub_weaves && w->pub_segs.count > 0 && w->pub_segs.count <= XRT_MAX_SEGMENTS) {
+			out->segments = w->pub_segs;
+		}
+	}
+	os_mutex_unlock(&w->pub_mutex);
+	return found;
+}
+
+bool
+comp_multi_weave_window_get_metrics(struct xrt_compositor *xc, uint32_t window_id, struct xrt_window_metrics *out)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || mc->msc == NULL || out == NULL) {
+		return false;
+	}
+	const struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	if (win == NULL || !win->st.have_geometry || win->st.win_w == 0 || win->st.win_h == 0) {
+		return false;
+	}
+	// The client's own thread, the one that sets the geometry: no lock.
+	const struct multi_weave_linux *w = &win->st;
+	const struct xrt_system_compositor_info *info = &mc->msc->base.info;
+	struct u_weave_window_metrics_in in = {
+	    .win_x = w->win_x,
+	    .win_y = w->win_y,
+	    .win_w = w->win_w,
+	    .win_h = w->win_h,
+	    .screen_left = info->display_screen_left,
+	    .screen_top = info->display_screen_top,
+	    .screen_w = info->display_pixel_width,
+	    .screen_h = info->display_pixel_height,
+	    .screen_w_m = info->display_width_m,
+	    .screen_h_m = info->display_height_m,
+	};
+	u_weave_window_metrics(&in, out);
+	return out->valid;
+}
+
+//! The eyes one display processor sees, at @p at_ns (0 = latest). The
+//! instance's lock is held by the caller.
+static bool
+weave_window_dp_eyes(struct xrt_display_processor *dp, int64_t at_ns, struct xrt_eye_positions *out)
+{
+	struct xrt_display_processor_vk *vdp = (struct xrt_display_processor_vk *)dp;
+	bool ok = at_ns > 0 && xrt_display_processor_vk_has_eye_positions_at(vdp) &&
+	          xrt_display_processor_vk_get_eye_positions_at(vdp, at_ns, out) && out->valid;
+	if (!ok) {
+		ok = xrt_display_processor_get_predicted_eye_positions(dp, out) && out->valid;
+	}
+	if (ok) {
+		// The conversion core reads a lifted rect's eyes by its display
+		// processor (as every eye query comp_multi answers publishes them).
+		comp_multi_conv_eyes_publish((uint64_t)(uintptr_t)dp, out);
+	}
+	return ok;
+}
+
+bool
+comp_multi_weave_window_get_eyes(struct xrt_compositor *xc,
+                                 uint32_t window_id,
+                                 int64_t at_timestamp_ns,
+                                 struct xrt_eye_positions *out)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	if (mc == NULL || out == NULL) {
+		return false;
+	}
+	out->valid = false;
+	struct multi_weave_linux_window *own = weave_window_find(mc, window_id);
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	if (own == NULL || ww == NULL) {
+		return false;
+	}
+	// The window's own display processor, else any other this client has:
+	// every one of a client's is on the session screen (a window wholly on
+	// another screen is not woven, and its instance was still made for the
+	// session screen). One call at a time per instance: under its window's
+	// lock, which only this thread takes for long. An engine that is still
+	// coming up has no display processor yet.
+	for (uint32_t pass = 0; pass < 1 + XRT_WEAVE_MAX_WINDOWS; pass++) {
+		struct multi_weave_linux_window *win = pass == 0 ? own : &ww->win[pass - 1];
+		if ((pass > 0 && (win == own || !win->live)) || !win->st.mutex_initialized) {
+			continue;
+		}
+		struct multi_weave_linux *w = &win->st;
+		os_mutex_lock(&w->mutex);
+		const bool ok = w->engine_initialized && w->dp != NULL && weave_window_dp_eyes(w->dp, at_timestamp_ns, out);
+		os_mutex_unlock(&w->mutex);
+		if (ok) {
+			return true;
+		}
+	}
+	out->valid = false;
+	return false;
 }
 
 void
