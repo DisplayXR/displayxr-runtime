@@ -1931,6 +1931,12 @@ struct d3d11_service_compositor
 	//! 3D -> 2D -> 3D on every focus trade. See pipeline_apply_deferred_rearm.
 	std::atomic<int64_t> rearm_hw2d_due_ns{0};
 
+	//! A re-armed wish is still in `pending_*`: this client was replacing its
+	//! own display processor (@ref weave_dp_mutex) when the render thread came to
+	//! apply it. Retried every tick while the client holds the panel. Render
+	//! thread only.
+	bool rearm_apply_owed = false;
+
 	//! #815: the app's standing HARDWARE override, latched from the last
 	//! xrRequestDisplayModeDXR this client made. -1 = none / 0 = 2D / 1 = 3D.
 	//!
@@ -15892,6 +15898,16 @@ pipeline_rearm_apply_now(struct d3d11_service_compositor *nc, int32_t slot, cons
 	}
 	if (nc->pending_content_mode.load(std::memory_order_acquire) == 0xFFFFFFFFu &&
 	    nc->pending_hw_3d.load(std::memory_order_acquire) < 0) {
+		nc->rearm_apply_owed = false;
+		return;
+	}
+	// A 2D wish is also told to the client's OWN weave DP, and the client's
+	// thread replaces that one outside render_mutex when it binds another window.
+	// Same rule as every render-thread reader of it: try-lock, never wait on a
+	// vendor create (#925). The request stays pending and is retried next tick.
+	std::unique_lock<std::mutex> dp_guard(nc->weave_dp_mutex, std::try_to_lock);
+	nc->rearm_apply_owed = !dp_guard.owns_lock();
+	if (nc->rearm_apply_owed) {
 		return;
 	}
 	if (!service_apply_pending_mode(nc->sys, nc, /*bridge_live*/ false, /*as_service*/ true,
@@ -16001,6 +16017,13 @@ pipeline_apply_deferred_rearm(struct d3d11_service_system *sys, struct d3d11_mul
 		struct d3d11_service_compositor *nc = mc->clients[s].compositor;
 		if (nc == nullptr) {
 			continue;
+		}
+		if (nc->rearm_apply_owed) {
+			if (s == focused) {
+				pipeline_rearm_apply_now(nc, s, "retry");
+			} else {
+				nc->rearm_apply_owed = false; // the next focus re-arms it
+			}
 		}
 		const int64_t due_ns = nc->rearm_hw2d_due_ns.load(std::memory_order_acquire);
 		if (due_ns == 0) {
