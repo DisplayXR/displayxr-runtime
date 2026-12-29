@@ -31,6 +31,8 @@
 #include "util/u_misc.h"
 #include "util/u_tiling.h"
 #include "util/comp_lazy_transparency.h"
+#include "util/comp_copy_wait.h" // #2337: the short wait for a copy that is just late
+#include "util/comp_late_pick.h" // #2337: the slot pick after the weave wait
 #include "util/u_image_capture.h"
 
 #include "os/os_time.h"
@@ -61,6 +63,7 @@
 
 #include "comp_hub_d3d11_auto_stereo.h"
 #include "comp_split_gate.h"
+#include "comp_hub_follow.h"
 #include "comp_xbridge.h"
 #include "comp_xbridge_share_tap.h"
 #include "d3d11/comp_d3d11_outcomp.h"
@@ -71,6 +74,7 @@
 #include "os/os_threading.h"
 #include "util/comp_segments.h"
 #include "util/comp_segments_view_size.h"
+#include "util/comp_display_refresh_win.h"  // #3118: the frame period follows the screen
 #include "util/comp_texture_target_win32.h" // #1575: the window read under a per-monitor-v2 pin
 #include "util/comp_dp_windowless_d3d11.h" // #2370 client-presents: the windowless DP rule
 #include "util/comp_frame_witness.h"       // #2370 client-presents: no target, so its own witness
@@ -197,6 +201,67 @@ struct comp_hub_d3d11
 	WCHAR out_desc[128];
 	//! @}
 
+	/*!
+	 * @name #3118: the hub follows the window's screen
+	 *
+	 * @ref home names which screen decided @ref out_luid (COMP_HUB_HOME_*, the
+	 * placement line's `home=`). @ref follow is the re-home decision
+	 * (comp_hub_follow.h), fed by every app-frame weave from a ~100 ms
+	 * observation of the window (@ref follow_obs_ns) through a small
+	 * HMONITOR -> adapter cache (QueryDisplayConfig runs once per monitor,
+	 * not per frame; cleared by a new screen list). The head panel is located
+	 * from Stage A's origin, as Stage A located it.
+	 * @{
+	 */
+	const char *home;
+	int32_t head_left, head_top;
+	bool follow_on;
+	struct comp_hub_follow follow;
+	uint64_t follow_obs_ns;
+	struct
+	{
+		HMONITOR mon;
+		uint64_t luid;
+	} follow_cache[4];
+	uint32_t follow_cache_n;
+	//! Set by comp_hub_d3d11_set_screens (any thread), consumed by the observer.
+	volatile LONG follow_cache_stale;
+	/*!
+	 * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period follows the
+	 * screen the chain presents on. @ref period_head_hz is the head panel's
+	 * rate read at create (rule 3); @ref period holds the rate in force
+	 * (seeded by the tier's create value); the observer re-reads the home
+	 * monitor's rate when the monitor changes, after a re-home, and every
+	 * @ref SPLIT_PERIOD_REREAD_NS otherwise (a rate-only mode change).
+	 * @ref period_pub_ns is what the tier reads (0 = keep its own).
+	 */
+	float period_head_hz;
+	struct comp_segments_period_follow period;
+	HMONITOR period_mon;
+	float period_mon_hz;
+	uint64_t period_read_ns;
+	volatile LONG64 period_pub_ns;
+	//! The target of the re-home in progress (between rehome and finish).
+	uint64_t rehome_target;
+	uint64_t rehome_prev;
+	const char *rehome_prev_home;
+	bool rehome_on_target;
+	/*!
+	 * #3118: a re-home is between its release and its finish, so @ref dp is
+	 * NULL for a reason that goes away. A 2D/3D request then is recorded in
+	 * @ref mode_3d and enacted by the finish (for a tier whose app-thread
+	 * entry points are not serialised with the move by a lock of its own).
+	 * Under dp_mutex.
+	 */
+	bool rehoming;
+	uint32_t rehomes;
+	//! #2639 / #2640: the legacy auto-stereo request, kept so a re-home can
+	//! re-create its unit (its GPU objects live on the output device).
+	bool auto_cfg_set;
+	struct u_legacy_stereo_auto auto_cfg;
+	const char *auto_source;
+	/*! @} */
+
 	//! @name The RENDER adapter — the deposit's own D3D11 device, borrowed.
 	//! @{
 	ID3D11Device *app_dev;
@@ -216,6 +281,35 @@ struct comp_hub_d3d11
 	struct comp_lazy_transparency lazy;
 	bool lazy_tried;
 	uint32_t lazy_frame; //!< app frames seen while engaged, for the idle probe cadence
+
+	/*!
+	 * Lazy present chain: the target presents on the composed (DComp) chain
+	 * only while the content carries alpha. Engaged when @ref lazy is and the
+	 * target was created composed; opaque content for
+	 * COMP_LAZY_PRESENT_CHAIN_DWELL_FRAMES app frames moves it to the opaque
+	 * HWND flip chain (the DXR_PRESENT_OPAQUE chain), the first frame with
+	 * alpha moves it back. On by default; `DXR_LAZY_PRESENT_CHAIN=0` keeps it composed.
+	 */
+	struct comp_lazy_present_chain chain;
+	bool chain_tried;
+	/*!
+	 * The other half of the chain's question: does the 2D plane composited over
+	 * the weave leave the window see-through? Probed where it is composited
+	 * (@ref split_composite), only when it changed. The DP does not follow it:
+	 * see @ref lazy_chain_frame.
+	 */
+	struct comp_lazy_plane lazy_plane;
+	/*!
+	 * #3118: the verdict and the chain kept across a re-home (the output side
+	 * is rebuilt on another adapter, the content is the same). @ref
+	 * lazy_carry: 0 = nothing kept, 1 = IDLE, 2 = ACTIVE — the new DP starts
+	 * in that state instead of IDLE. @ref chain_carry_opaque: the session was
+	 * on the opaque chain with opaque content — the new chain, created
+	 * composed, goes opaque after COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES opaque
+	 * frames instead of the full dwell. Both consumed at the next engage.
+	 */
+	uint8_t lazy_carry;
+	bool chain_carry_opaque;
 	LUID render_luid;
 	//! @}
 
@@ -371,6 +465,17 @@ struct comp_hub_d3d11
 	//! The `seq` whose promise @ref pdt_ring last recorded (first set per frame wins).
 	uint64_t pdt_seq;
 
+	/*!
+	 * #2337: pick the egress slot again after the weave wait, when that is
+	 * steady (@ref split_late_pick). Set up with each bridge
+	 * (@ref split_late_pick_setup); off on the DIRECT ingress, on a
+	 * same-adapter bridge and under `DXR_HUB_PICK_AFTER_WAIT=0`.
+	 */
+	bool late_pick_on;
+	bool late_pick_engage_logged, late_pick_disengage_logged;
+	struct comp_late_pick late_pick;
+	struct comp_copy_wait copy_wait; //!< how long an app frame may wait for its own late copy
+
 	//! Panel extent, for the placement line and the bridge's plane sizing.
 	uint32_t panel_w, panel_h;
 
@@ -489,8 +594,12 @@ struct comp_hub_d3d11
 		struct xrt_rect rects[XRT_MAX_LAYERS];
 		float feather[XRT_MAX_LAYERS];
 		bool warned;
+		//! Content generation: the value of @ref raster_gen at the last raster.
+		uint64_t gen;
 	};
 	struct split_mask_raster mask;
+	//! Rasters made this session. Never reset, so a generation names one raster.
+	uint64_t raster_gen;
 	/*!
 	 * #2317 P2b review: the BINARY zone wish of a FEATHERED zones frame. The
 	 * composite samples the feather ramp (@ref mask); the published wish must
@@ -560,6 +669,10 @@ struct comp_hub_d3d11
 	//! ADR-047 Amendment 8 (#2305): the screen whose DP @ref dp is while the
 	//! home screen is gone (screen_id 0 = the home's); kept across rebuilds.
 	struct comp_segments_away seg_away;
+	//! #3130: one generation over the DPs the background preview comes from,
+	//! and the segment screen it last came from (0 = @ref dp). Weave thread.
+	struct comp_segments_preview_gen preview_gen;
+	uint64_t preview_screen;
 	//! Guards @ref segments (create / destroy) and @ref seg_pub against the
 	//! app thread's xrLocateViews. Taken before @ref dp_mutex, never after.
 	struct os_mutex seg_mutex;
@@ -671,6 +784,13 @@ split_luid_from_packed(uint64_t packed)
 	LUID l = {};
 	memcpy(&l, &packed, sizeof(l));
 	return l;
+}
+
+//! The inverse: HighPart<<32 | LowPart, the packing comp_hub_d3d11_get_hub_luid reports.
+static uint64_t
+split_packed(LUID l)
+{
+	return ((uint64_t)(uint32_t)l.HighPart << 32) | (uint64_t)(uint32_t)l.LowPart;
 }
 
 /*!
@@ -1451,10 +1571,17 @@ split_seg_primary_lens(struct comp_hub_d3d11 *s, bool force)
 			xrt_display_processor_d3d11_request_display_mode(s->dp, want);
 		}
 	}
+	if (edge && uncovered) {
+		// #3118: the primary's zone wish is withheld from now on
+		// (split_publish_zone_wish_now); covered again, it is re-published
+		// from scratch so the DP sends its own verdict again.
+		InterlockedExchange(&s->zone_reeval_owed, 1);
+	}
 	os_mutex_unlock(&s->dp_mutex);
 	if (edge) {
-		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s (#2247, VK split)",
-		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D");
+		U_LOG_W("segments: the window %s the primary screen%s — its lens wish %s%s (#2247, VK split)",
+		        uncovered ? "has been off" : "is back on", uncovered ? " for 0.5 s" : "", want ? "3D" : "2D",
+		        uncovered ? ", its zone wish withheld (#3118)" : "");
 	}
 }
 
@@ -1485,6 +1612,7 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 	os_mutex_lock(&s->dp_mutex);
 	struct xrt_display_processor_d3d11 *old = s->dp;
 	s->dp = dp;
+	comp_segments_preview_gen_replaced(&s->preview_gen);
 	const bool kept = s->keep_tracking;
 	os_mutex_unlock(&s->dp_mutex);
 	// A rehome can keep the outgoing DP alive as a secondary.
@@ -1495,6 +1623,12 @@ split_seg_swap_primary_cb(void *userdata, struct xrt_display_processor_d3d11 *dp
 	if (dp != nullptr) {
 		xrt_display_processor_d3d11_set_transparent_background(dp, s->transparent_background,
 		                                                       /*client_presents=*/false);
+		// #3118: and the lazy-transparency verdict, before its first weave (a
+		// new DP is active by contract; an idle session must not wait for
+		// the next transition to idle it).
+		if (s->lazy.engaged) {
+			(void)xrt_display_processor_d3d11_set_transparency_active(dp, s->lazy.active);
+		}
 		xrt_display_processor_d3d11_set_shared_texture_present(dp, false);
 		if (s->eye_tracking_mode_set) {
 			xrt_display_processor_d3d11_set_eye_tracking_mode(dp, s->eye_tracking_mode);
@@ -1532,6 +1666,9 @@ split_segments_release(struct comp_hub_d3d11 *s)
 	s->seg_sys_info = nullptr;
 }
 
+static enum comp_lazy_transparency_verdict
+split_lazy_verdict(const struct comp_hub_d3d11 *s);
+
 /*!
  * ADR-047 Amendment 10: each non-primary segment is cropped and drawn as its
  * own screen's entry for the app's slot (off for a legacy app, see
@@ -1543,6 +1680,39 @@ split_seg_frame_entries(const struct comp_hub_d3d11 *s, struct comp_d3d11_segmen
 	sf->screen_entries = s->vs_on;
 	sf->active_slot =
 	    (s->xdev != nullptr && s->xdev->hmd != nullptr) ? s->xdev->hmd->active_rendering_mode_index : 0;
+}
+
+/*
+ * #3118: this weave's timing on the window's chain, read ONCE per weave (the
+ * forward-horizon predictor arms a check of the vblank it names, so a second
+ * read would disturb it): the measured residual, the chain's period and the
+ * #206 forward horizon. The session DP gets it here; a split weave hands the
+ * same values on to its segment DPs (comp_d3d11_segments_frame::weave_timing).
+ */
+static struct comp_segments_weave_timing
+split_weave_timing(struct comp_hub_d3d11 *s)
+{
+	struct comp_segments_weave_timing wt = {};
+	wt.valid = true;
+	wt.measured_weave_ns = comp_d3d11_target_get_measured_weave_ns(s->target);
+	wt.display_period_ns = comp_d3d11_target_get_display_period_ns(s->target);
+	wt.predicted_scanout_ns = comp_d3d11_target_predict_weave_to_scanout_ns(s->target);
+	return wt;
+}
+
+/*
+ * #3118: hand the session DP its timing for this weave. On a split weave it
+ * weaves only the primary screen's segment, so it gets the chain's residual
+ * and horizon only when the chain's vblank grid is the primary screen's
+ * (comp_d3d11_segments_primary_timing); 0 otherwise, never another screen's.
+ */
+static void
+split_feed_primary_timing(struct comp_hub_d3d11 *s, bool seg_split, const struct comp_segments_weave_timing *wt)
+{
+	const struct comp_segments_weave_timing pt =
+	    seg_split ? comp_d3d11_segments_primary_timing(s->segments, wt) : *wt;
+	xrt_display_processor_d3d11_set_frame_timing(s->dp, pt.measured_weave_ns, pt.display_period_ns);
+	xrt_display_processor_d3d11_set_predicted_scanout(s->dp, pt.predicted_scanout_ns);
 }
 
 /*!
@@ -1596,6 +1766,7 @@ split_segments_update(struct comp_hub_d3d11 *s, uint32_t tgt_w, uint32_t tgt_h, 
 				// The home gone from the new list, the window stays
 				// with a ready screen instead (ADR-047 A8, #2305).
 				comp_d3d11_segments_destroy_for_rebuild(&s->segments, s->seg_screens);
+				comp_segments_preview_gen_replaced(&s->preview_gen);
 				s->seg_rebuild = false;
 			}
 			if (s->segments == nullptr) {
@@ -1717,6 +1888,9 @@ comp_hub_d3d11_set_screens(struct comp_hub_d3d11 *s,
 	s->seg_sys_info = ic;
 	s->seg_pinned_display_id = pinned_display_id;
 	s->seg_rebuild = true;
+	// #3118: a new screen list (a hotplug, a re-arranged desktop): every
+	// monitor's adapter is resolved again.
+	InterlockedExchange(&s->follow_cache_stale, 1);
 
 	/*
 	 * #1575: the panel the overhang clip cuts to — the pinned screen, else the
@@ -1853,6 +2027,15 @@ split_submit_direct(struct comp_hub_d3d11 *s,
                     const struct comp_xbridge_recipe *rec);
 static bool
 split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_rect *canvas);
+static void
+lazy_transparency_consume(struct comp_hub_d3d11 *s);
+static void
+lazy_transparency_record(struct comp_hub_d3d11 *s,
+                         ID3D11ShaderResourceView *atlas_srv,
+                         uint32_t content_w,
+                         uint32_t content_h);
+static void
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick, bool content_known, bool is_repaint);
 static void
 split_direct_to_xbridge(struct comp_hub_d3d11 *s, const char *reason);
 static void
@@ -2025,6 +2208,74 @@ split_stage_a_client(const struct comp_hub_d3d11_info *info,
 	return XRT_SUCCESS;
 }
 
+/*!
+ * The output side of Stage A1 on @p adapter: the runtime-owned device, the
+ * plug-in's weaver (asked BEFORE anything commits, ADR-037 §3a) and the DXGI
+ * swapchain on the window. Shared by Stage A1 and the #3118 re-home, which
+ * stands the same three up again on the adapter of the window's new screen.
+ *
+ * @return NULL on success, else the phrase for the DISABLED WARN (and
+ *         @p out_token, when the weaver refused, its token); the caller
+ *         releases whatever was made.
+ */
+static const char *
+split_stand_up_out(struct comp_hub_d3d11 *s,
+                   IDXGIAdapter *adapter,
+                   uint32_t width,
+                   uint32_t height,
+                   const char **out_token)
+{
+	const char *reason = nullptr;
+	// Runtime-owned D3D11 device on the scanout adapter (#2370 review: the one
+	// bring-up both presenter strategies share).
+	reason = split_create_out_device(s, adapter);
+
+	/*
+	 * ADR-037 §3a — ASK THE PLUG-IN BEFORE THE SPLIT COMMITS (the D3D11 leg's
+	 * #1169 design, taken over D3D12's after-the-fact retire).
+	 *
+	 * The runtime picks the adapters; it does not get to assume the vendor
+	 * plug-in can weave on the one it picked. Asking here — before the target
+	 * exists and before the caller has skipped its Vulkan weaver — means a
+	 * refusal is just another Stage-A failure, and the teardown below is the
+	 * whole recovery. No retire path, no half-built state to unwind.
+	 *
+	 * Cost is zero: this is the display-processor create the session was going
+	 * to pay for regardless. It is MOVED, not added.
+	 */
+	if (reason == nullptr && !split_make_dp(s)) {
+		reason = "the display processor declined a weaver on the scanout adapter";
+		*out_token = COMP_SPLIT_REASON_DP_REFUSED_SCANOUT;
+	}
+
+	// The DXGI swapchain, on the scanout adapter. This is what removes the
+	// cross-adapter present the whole epic is about.
+	if (reason == nullptr) {
+		xrt_result_t xret = comp_d3d11_target_create(/*c=*/nullptr, s->hwnd, s->out_dev, s->out_ctx,
+		                                             s->out_factory, width,
+		                                             height, s->transparent_background,
+		                                             &s->target);
+		if (xret != XRT_SUCCESS || s->target == nullptr) {
+			U_LOG_W("VK output-device split: could not create the scanout-adapter swapchain (%d)",
+			        (int)xret);
+			reason = "scanout swapchain creation failed";
+		} else {
+			/*
+			 * #2603: on two adapters, a GPU timeout/reset can leave this
+			 * chain's Present blocked inside the scanout driver forever, with
+			 * the app thread holding the compositor lock inside xrEndFrame.
+			 * Bound it: past 5 s the target latches lost, and the session is
+			 * reported lost instead of the app hanging. One adapter returns
+			 * the loss as an error, which #2588 already handles, so the
+			 * default there is no worker; DXR_PRESENT_WEDGE_MS=N opts it in.
+			 */
+			comp_d3d11_target_set_present_bound(s->target, s->same_adapter ? 0 : 5000);
+		}
+	}
+
+	return reason;
+}
+
 extern "C" xrt_result_t
 comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
                        struct comp_hub_d3d11 **out_split,
@@ -2086,9 +2337,14 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 
 	wil::com_ptr<IDXGIAdapter> scanout;
 	DXGI_ADAPTER_DESC sdesc{};
+	// #3118: the adapter that scans out the window's majority screen; the head
+	// panel (exactly the pre-#3118 call and log lines) when the window is on
+	// it, is on no monitor, or the follow switch is off.
+	bool window_screen = false;
 	if (gin.ineligible_reason == nullptr) {
-		scanout = xrt::auxiliary::d3d::getScanoutAdapter(info->display_screen_left, info->display_screen_top,
-		                                                 panel_w, panel_h, U_LOGGING_INFO);
+		scanout = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+		    (HWND)info->hwnd, info->display_screen_left, info->display_screen_top, panel_w, panel_h,
+		    info->follow_window_screen && comp_hub_follow_enabled(), U_LOGGING_INFO, &window_screen);
 		gin.scanout_resolved = scanout && SUCCEEDED(scanout->GetDesc(&sdesc));
 		gin.render_luid = split_luid(render_luid);
 		gin.scanout_luid = split_luid(sdesc.AdapterLuid);
@@ -2157,6 +2413,15 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	s->panel_desk.y = info->display_screen_top;
 	s->panel_desk.w = panel_w;
 	s->panel_desk.h = panel_h;
+	// #3118: which screen decided, and the re-home decision from here on.
+	s->home = window_screen ? COMP_HUB_HOME_WINDOW_SCREEN : COMP_HUB_HOME_HEAD_PANEL;
+	s->head_left = info->display_screen_left;
+	s->head_top = info->display_screen_top;
+	s->follow_on = info->follow_window_screen && comp_hub_follow_enabled();
+	comp_hub_follow_init(&s->follow, split_packed(sdesc.AdapterLuid), 0);
+	// #3118 rule 3: the head panel's rate, once; never re-read.
+	s->period_head_hz = comp_display_refresh_hz_monitor_win(xrt::auxiliary::d3d::headPanelMonitor(
+	    info->display_screen_left, info->display_screen_top, panel_w, panel_h));
 	s->same_adapter = gate.same_adapter;
 	s->stable_atlas = info->stable_atlas;
 	s->ring_direct = info->ring_direct;
@@ -2168,52 +2433,7 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	const char *reason = nullptr;
 	const char *stage_a_token = nullptr;
 
-	// Runtime-owned D3D11 device on the scanout adapter (#2370 review: the one
-	// bring-up both presenter strategies share).
-	reason = split_create_out_device(s, scanout.get());
-
-	/*
-	 * ADR-037 §3a — ASK THE PLUG-IN BEFORE THE SPLIT COMMITS (the D3D11 leg's
-	 * #1169 design, taken over D3D12's after-the-fact retire).
-	 *
-	 * The runtime picks the adapters; it does not get to assume the vendor
-	 * plug-in can weave on the one it picked. Asking here — before the target
-	 * exists and before the caller has skipped its Vulkan weaver — means a
-	 * refusal is just another Stage-A failure, and the teardown below is the
-	 * whole recovery. No retire path, no half-built state to unwind.
-	 *
-	 * Cost is zero: this is the display-processor create the session was going
-	 * to pay for regardless. It is MOVED, not added.
-	 */
-	if (reason == nullptr && !split_make_dp(s)) {
-		reason = "the display processor declined a weaver on the scanout adapter";
-		stage_a_token = COMP_SPLIT_REASON_DP_REFUSED_SCANOUT;
-	}
-
-	// The DXGI swapchain, on the scanout adapter. This is what removes the
-	// cross-adapter present the whole epic is about.
-	if (reason == nullptr) {
-		xrt_result_t xret = comp_d3d11_target_create(/*c=*/nullptr, s->hwnd, s->out_dev, s->out_ctx,
-		                                             s->out_factory, info->preferred_width,
-		                                             info->preferred_height, info->transparent_background,
-		                                             &s->target);
-		if (xret != XRT_SUCCESS || s->target == nullptr) {
-			U_LOG_W("VK output-device split: could not create the scanout-adapter swapchain (%d)",
-			        (int)xret);
-			reason = "scanout swapchain creation failed";
-		} else {
-			/*
-			 * #2603: on two adapters, a GPU timeout/reset can leave this
-			 * chain's Present blocked inside the scanout driver forever, with
-			 * the app thread holding the compositor lock inside xrEndFrame.
-			 * Bound it: past 5 s the target latches lost, and the session is
-			 * reported lost instead of the app hanging. One adapter returns
-			 * the loss as an error, which #2588 already handles, so the
-			 * default there is no worker; DXR_PRESENT_WEDGE_MS=N opts it in.
-			 */
-			comp_d3d11_target_set_present_bound(s->target, s->same_adapter ? 0 : 5000);
-		}
-	}
+	reason = split_stand_up_out(s, scanout.get(), info->preferred_width, info->preferred_height, &stage_a_token);
 
 	if (reason != nullptr) {
 		split_release_out(s);
@@ -2234,6 +2454,38 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
 	U_LOG_W("VK output-device split: stage A1 took %.1f ms (device+DP+swapchain on the scanout adapter)",
 	        (double)(os_monotonic_get_ns() - stage_a_start_ns) / 1.0e6);
 	return XRT_SUCCESS;
+}
+
+/*
+ * #2337: which pick order a freshly wired bridge gets, said once per bridge.
+ * Its history starts over with it: a new route's copy cost is a new question.
+ */
+static void
+split_late_pick_setup(struct comp_hub_d3d11 *s)
+{
+	comp_late_pick_init(&s->late_pick);
+	s->late_pick_engage_logged = false;
+	s->late_pick_disengage_logged = false;
+	const char *e = getenv("DXR_HUB_PICK_AFTER_WAIT");
+	const bool env_off = e != nullptr && e[0] == '0';
+	s->late_pick_on = !env_off && comp_xbridge_late_pick_possible(s->xbridge);
+	const uint32_t cap_us = comp_copy_wait_parse_cap_us(getenv("DXR_HUB_PICK_WAIT_US"));
+	comp_copy_wait_init(&s->copy_wait, cap_us);
+	if (s->late_pick_on) {
+		// Forget the checks of an earlier bridge.
+		struct comp_d3d11_target_vblank_checks vb = {};
+		comp_d3d11_target_take_vblank_checks(s->target, &vb);
+		U_LOG_W(
+		    "#2337 hub slot pick: AFTER the weave wait once %u frames in a row have crossed by then, else "
+		    "before it (DXR_HUB_PICK_AFTER_WAIT=0 = always before); a late copy is waited for up to %u us "
+		    "(DXR_HUB_PICK_WAIT_US)",
+		    s->late_pick.need, cap_us);
+	} else {
+		U_LOG_W("#2337 hub slot pick: BEFORE the weave wait (%s)", env_off ? "DXR_HUB_PICK_AFTER_WAIT=0"
+		                                                           : comp_xbridge_is_same_adapter(s->xbridge)
+		                                                               ? "same-adapter bridge"
+		                                                               : "DXR_WEAVE_ON_SCANOUT_DEPTH=1");
+	}
 }
 
 /*!
@@ -2385,6 +2637,7 @@ split_wire_xbridge(struct comp_hub_d3d11 *s, uint32_t dxgi_format, uint32_t widt
 	        "once per frame (#918 VK-1)",
 	        s->out_desc, (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
 	        (unsigned long)s->render_luid.HighPart, (unsigned long)s->render_luid.LowPart);
+	split_late_pick_setup(s);
 	return true;
 }
 
@@ -2564,6 +2817,556 @@ comp_hub_d3d11_retire(struct comp_hub_d3d11 **split_ptr, const char *why, const 
 	        short_reason != nullptr ? short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED);
 
 	comp_hub_d3d11_destroy(split_ptr);
+}
+
+
+/*
+ *
+ * #3118: the hub follows the window's screen.
+ *
+ */
+
+//! How often the weave looks at which screen the window is on.
+#define SPLIT_FOLLOW_OBSERVE_NS (100ull * 1000ull * 1000ull)
+
+//! The window (or its top-level) is in a move/size modal loop: a drag or an
+//! edge resize in progress. The dwell restarts while it is.
+static bool
+split_window_in_move_size(HWND hwnd)
+{
+	const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+	if (tid == 0) {
+		return false;
+	}
+	GUITHREADINFO gti = {};
+	gti.cbSize = sizeof(gti);
+	if (!GetGUIThreadInfo(tid, &gti) || (gti.flags & GUI_INMOVESIZE) == 0) {
+		return false;
+	}
+	return gti.hwndMoveSize == hwnd || gti.hwndMoveSize == GetAncestor(hwnd, GA_ROOT);
+}
+
+//! The adapter that scans out @p mon, through the per-hub cache (0 = unresolvable).
+static uint64_t
+split_follow_luid(struct comp_hub_d3d11 *s, HMONITOR mon)
+{
+	if (InterlockedExchange(&s->follow_cache_stale, 0) != 0) {
+		s->follow_cache_n = 0; // a new screen list: monitors may have moved adapters
+	}
+	const uint32_t n = s->follow_cache_n < ARRAYSIZE(s->follow_cache) ? s->follow_cache_n
+	                                                                   : (uint32_t)ARRAYSIZE(s->follow_cache);
+	for (uint32_t i = 0; i < n; i++) {
+		if (s->follow_cache[i].mon == mon) {
+			return s->follow_cache[i].luid;
+		}
+	}
+	wil::com_ptr<IDXGIAdapter> a = xrt::auxiliary::d3d::getScanoutAdapterForMonitor(mon, U_LOGGING_WARN);
+	const uint64_t luid = xrt::auxiliary::d3d::adapterPackedLuid(a.get());
+	const uint32_t slot = s->follow_cache_n % (uint32_t)ARRAYSIZE(s->follow_cache);
+	s->follow_cache[slot].mon = mon;
+	s->follow_cache[slot].luid = luid;
+	s->follow_cache_n++;
+	return luid;
+}
+
+//! #3118: how often the home monitor's rate is re-read while it stays the same.
+#define SPLIT_PERIOD_REREAD_NS (2000ull * 1000ull * 1000ull)
+
+/*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period from the screen
+ * the window is on, at the observer's cadence. The rate in force changes only
+ * through comp_segments_period_follow_update (the pure rule: the head panel's
+ * create value on the head panel, a screen's own rate only on the chain's own
+ * adapter). On a change: the target's period is replaced (the DPs' frame
+ * timing, the forward horizon, the late-weave governor and the hub's repaint
+ * pacer all read it), the weave-latency grid of the old screen is forgotten,
+ * the tier is told (@ref comp_hub_d3d11_get_frame_period_ns), and one WARN.
+ */
+static void
+split_period_observe(struct comp_hub_d3d11 *s, HMONITOR home, HMONITOR head, uint64_t home_luid, uint64_t now)
+{
+	if (home == nullptr || s->target == nullptr) {
+		return;
+	}
+	if (home != s->period_mon || s->period_read_ns == 0 || now - s->period_read_ns >= SPLIT_PERIOD_REREAD_NS) {
+		s->period_mon = home;
+		s->period_mon_hz = comp_display_refresh_hz_monitor_win(home);
+		s->period_read_ns = now;
+	}
+	const float head_hz = s->period_head_hz > 0.0f ? s->period_head_hz : s->period.hz;
+	float old_hz = 0.0f;
+	if (!comp_segments_period_follow_update(&s->period, home == head, head_hz, s->period_mon_hz, home_luid,
+	                                        split_packed(s->out_luid), &old_hz)) {
+		return;
+	}
+	const uint64_t period_ns = (uint64_t)((double)U_TIME_1S_IN_NS / (double)s->period.hz);
+	comp_d3d11_target_reseed_display_period(s->target, period_ns);
+	comp_d3d11_target_forget_output_grid();
+	InterlockedExchange64(&s->period_pub_ns, (LONG64)period_ns);
+
+	MONITORINFOEXW mi = {};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfoW(home, (MONITORINFO *)&mi)) {
+		mi.szDevice[0] = L'\0';
+	}
+	U_LOG_W("frame period: %.0f Hz -> %.0f Hz (screen %ls%s; #3118)", old_hz, s->period.hz, mi.szDevice,
+	        home == head ? ", the head panel: its rate at create"
+	        : s->period.other_adapter
+	            ? ", scanned out by another adapter: paced at the head panel's rate (ADR-047 Am. 9 rule 4)"
+	            : "");
+}
+
+/*!
+ * One observation for the re-home decision, from the app-frame weave (the
+ * thread that already reads the window's rect for the segments). At most every
+ * @ref SPLIT_FOLLOW_OBSERVE_NS: MonitorFromWindow, the head panel's monitor and
+ * a GetGUIThreadInfo; QueryDisplayConfig only for a monitor not seen before.
+ */
+static void
+split_follow_observe(struct comp_hub_d3d11 *s)
+{
+	if (!s->follow_on || s->client_presents || s->hwnd == nullptr) {
+		return;
+	}
+	const uint64_t now = os_monotonic_get_ns();
+	if (s->follow_obs_ns != 0 && now - s->follow_obs_ns < SPLIT_FOLLOW_OBSERVE_NS) {
+		return;
+	}
+	s->follow_obs_ns = now;
+	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(s->head_left, s->head_top, s->panel_w, s->panel_h);
+	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
+	const uint64_t luid = home != nullptr ? split_follow_luid(s, home) : 0;
+	(void)comp_hub_follow_update(&s->follow, luid, split_window_in_move_size(s->hwnd), now);
+	split_period_observe(s, home, head, luid, now);
+}
+
+/*!
+ * The output side, released IN PLACE for a re-home: everything Stage A1 and A2
+ * made on the old adapter, and nothing the session owns. The same order and
+ * the same reasons as split_release_out (zone wish withdrawn before its weaver,
+ * segment DPs before the session DP, the weaver before its device, the context
+ * cleared before the chain so the window is free for the next chain), with
+ * two differences: the screen list is KEPT (the next segment manager is built
+ * from it), and the weaver and the chain are unpublished before they are
+ * destroyed, so the app thread's locked readers see NULL, never freed memory.
+ */
+static void
+split_rehome_release_out(struct comp_hub_d3d11 *s)
+{
+	/*
+	 * The last weave's reads of the producer's ring are still in flight on
+	 * the old device, and the producer forgets every owed release when its
+	 * consumer fence is unbound. Let them land first (bounded: a device that
+	 * does not answer in 100 ms is torn down anyway; the worst case is one
+	 * torn frame, never a fault — the textures are reference-counted).
+	 */
+	if (s->out_dev != NULL && s->out_ctx != NULL) {
+		D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+		ID3D11Query *q = nullptr;
+		if (SUCCEEDED(s->out_dev->CreateQuery(&qd, &q)) && q != nullptr) {
+			s->out_ctx->End(q);
+			s->out_ctx->Flush();
+			const uint64_t t0 = os_monotonic_get_ns();
+			BOOL done = FALSE;
+			while (s->out_ctx->GetData(q, &done, sizeof(done), 0) != S_OK || !done) {
+				if (os_monotonic_get_ns() - t0 > 100ull * U_TIME_1MS_IN_NS) {
+					break;
+				}
+				os_nanosleep(U_TIME_1MS_IN_NS / 2);
+			}
+			q->Release();
+		}
+	}
+	xbridge_share_tap_end(&s->share_tap);
+	s->share_tap_begun = false;
+	os_mutex_lock(&s->dp_mutex);
+	if (s->keep_tracking) {
+		s->keep_tracking = false;
+		split_keep_tracking_off(s->dp);
+	}
+	os_mutex_unlock(&s->dp_mutex);
+	split_overhang_end(s, "the hub moves to another adapter");
+
+	comp_hub_auto_stereo_destroy(&s->auto_stereo);
+	s->auto_held = false;
+	split_release_direct(s);
+	if (s->xbridge != NULL) {
+		comp_xbridge_quiesce(s->xbridge);
+		comp_xbridge_destroy(&s->xbridge);
+	}
+	comp_hub_d3d11_clear_zone_wish(s);
+	comp_d3d11_outcomp_destroy(&s->outcomp);
+	split_release_mask(&s->mask);
+	split_release_mask(&s->wish);
+	s->repaint_mask_srv = NULL;
+	if (s->hud_tex != NULL) {
+		s->hud_tex->Release();
+		s->hud_tex = NULL;
+	}
+	s->hud_live = false;
+	split_release_plane_view(&s->dp_bd_view);
+	split_release_plane_view(&s->dp_mask_view);
+	if (s->dp_input_srv != NULL) {
+		s->dp_input_srv->Release();
+		s->dp_input_srv = NULL;
+	}
+	if (s->dp_input_tex != NULL) {
+		s->dp_input_tex->Release();
+		s->dp_input_tex = NULL;
+	}
+	s->dp_input_w = 0;
+	s->dp_input_h = 0;
+
+	// The segment DPs (one of them may hold the window: a window wholly on
+	// another screen), with no hand-back; the session DP goes right after.
+	if (s->mutexes_init) {
+		os_mutex_lock(&s->seg_mutex);
+		comp_d3d11_segments_set_hwnd_hooks(s->segments, nullptr);
+		comp_d3d11_segments_destroy(&s->segments);
+		memset(&s->seg_pub, 0, sizeof(s->seg_pub));
+		os_mutex_unlock(&s->seg_mutex);
+	}
+
+	os_mutex_lock(&s->dp_mutex);
+	struct xrt_display_processor_d3d11 *dp = s->dp;
+	s->dp = nullptr;
+	comp_segments_preview_gen_replaced(&s->preview_gen);
+	os_mutex_unlock(&s->dp_mutex);
+	xrt_display_processor_d3d11_destroy(&dp);
+
+	if (s->out_ctx != NULL) {
+		s->out_ctx->ClearState();
+		s->out_ctx->Flush();
+	}
+	struct comp_d3d11_target *t = s->target;
+	s->target = nullptr;
+	comp_d3d11_target_destroy(&t);
+	if (s->out_factory != NULL) {
+		s->out_factory->Release();
+		s->out_factory = NULL;
+	}
+	if (s->out_ctx != NULL) {
+		s->out_ctx->Release();
+		s->out_ctx = NULL;
+	}
+	if (s->out_dev != NULL) {
+		s->out_dev->Release();
+		s->out_dev = NULL;
+	}
+	if (s->app_ctx4 != NULL) {
+		s->app_ctx4->Release();
+		s->app_ctx4 = NULL;
+	}
+	s->app_dev = NULL;
+	s->app_ctx = NULL;
+	s->app_adapter = NULL;
+
+	// The forward-horizon grid, the residual and the present-count ring
+	// described the old output's vblanks: the new chain re-learns them.
+	comp_d3d11_target_forget_output_grid();
+}
+
+//! Per-output state back to what a fresh Stage A1 leaves (the session's own state is untouched).
+static void
+split_rehome_reset_out_state(struct comp_hub_d3d11 *s)
+{
+	memset(&s->direct, 0, sizeof(s->direct));
+	s->direct.cur = -1;
+	s->ingress_reason = nullptr;
+	s->direct_to_xbridge_failed = false;
+	s->placement_logged = false;
+	s->wire_fmt = 0;
+	s->wire_w = 0;
+	s->wire_h = 0;
+	// A new transport has no slots: the next submit mints a layout generation.
+	s->layout_sig = 0;
+	s->dp_input_fmt = DXGI_FORMAT_UNKNOWN;
+	memset(&s->dp_bd_view, 0, sizeof(s->dp_bd_view));
+	memset(&s->dp_mask_view, 0, sizeof(s->dp_mask_view));
+	memset(&s->mask, 0, sizeof(s->mask));
+	memset(&s->wish, 0, sizeof(s->wish));
+	s->bd_plane_live = false;
+	s->bd_w = 0;
+	s->bd_h = 0;
+	s->bd_handed_w = 0;
+	s->bd_handed_h = 0;
+	s->bd_handed_logged = false;
+	s->outcomp_failed = false;
+	s->l2d_plane_live = false;
+	s->mask_plane_live = false;
+	s->mask_plane_gen = 0;
+	// The new weaver is probed for zones afresh, and gets the wish from scratch.
+	s->zone_dp_state = 0;
+	memset(&s->zone_caps, 0, sizeof(s->zone_caps));
+	s->zone_published = false;
+	InterlockedExchange(&s->zone_reeval_owed, 1);
+	// The segment manager is rebuilt from the kept screen list on the next weave.
+	// seg_primary_uncovered is kept: the new manager's first update takes the
+	// window's coverage at once (comp_segments_cover_dwell), so it agrees with
+	// the kept flag when the window is still off the primary, and the primary's
+	// lens and zone wish see no false 'back on the primary' edge (#3118).
+	s->seg_rebuild = false;
+	memset(&s->seg_content_ring, 0, sizeof(s->seg_content_ring));
+	s->keep_tracking = false;
+	memset(&s->cap, 0, sizeof(s->cap));
+	/*
+	 * Lazy transparency / lazy chain: probed again against the new chain, but
+	 * the verdict is about the content, which the move does not change
+	 * (#3118): the new DP starts in the state the old one was in, and a
+	 * session that was on the opaque chain confirms it in a few frames on
+	 * the new one (created composed: never opaque before a verdict) instead
+	 * of the full dwell. Captured only from live state: a stand-up that
+	 * failed and is retried on the previous adapter keeps the first capture.
+	 */
+	if (s->lazy_tried) {
+		s->lazy_carry = !s->lazy.engaged ? 0 : s->lazy.active ? 2 : 1;
+		s->chain_carry_opaque = s->lazy.engaged && !s->lazy.active && s->chain.engaged && !s->chain.composed;
+	}
+	memset(&s->lazy, 0, sizeof(s->lazy));
+	s->lazy_tried = false;
+	s->lazy_frame = 0;
+	memset(&s->chain, 0, sizeof(s->chain));
+	s->chain_tried = false;
+	comp_lazy_plane_reprobe(&s->lazy_plane); // the verdict is kept, like the atlas's
+	s->tgt_drift_since_ns = 0;
+	s->tgt_drift_frames = 0;
+}
+
+//! The split gate on (render, @p scanout) with this session's inputs.
+static void
+split_rehome_gate(const struct comp_hub_d3d11 *s,
+                  const struct comp_hub_d3d11_info *info,
+                  const DXGI_ADAPTER_DESC *scanout,
+                  struct comp_split_gate_result *out)
+{
+	struct comp_split_gate_inputs gin = {};
+	gin.requested = comp_split_gate_env_requested();
+	gin.scanout_resolved = true;
+	gin.render_luid = split_luid(s->render_luid);
+	gin.scanout_luid = split_luid(scanout->AdapterLuid);
+	gin.allow_same_adapter = comp_split_gate_env_same_adapter();
+	comp_split_gate_evaluate(&gin, out);
+	if (out->same_adapter && out->split_active && info != nullptr && info->same_adapter_needs_opt_in) {
+		out->split_active = false;
+		out->short_reason = COMP_HUB_REASON_SAME_ADAPTER_OPT_IN;
+	}
+}
+
+/*!
+ * Stand the output side up on @p adapter, in place. On failure everything it
+ * made is released again and the phrase is returned.
+ */
+static const char *
+split_rehome_stand_up(struct comp_hub_d3d11 *s,
+                      const struct comp_hub_d3d11_info *info,
+                      IDXGIAdapter *adapter,
+                      const DXGI_ADAPTER_DESC *desc,
+                      bool same_adapter,
+                      const char *home)
+{
+	split_rehome_reset_out_state(s);
+	s->out_luid = desc->AdapterLuid;
+	wcsncpy_s(s->out_desc, desc->Description, _TRUNCATE);
+	s->same_adapter = same_adapter;
+	s->home = home;
+	// The chain is made at the window's size now (the caller's preferred size
+	// is the session's first one); the drift follow-up keeps it in step after.
+	uint32_t w = info->preferred_width;
+	uint32_t h = info->preferred_height;
+	RECT rc = {};
+	if (s->hwnd != nullptr && GetClientRect(s->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+		w = (uint32_t)(rc.right - rc.left);
+		h = (uint32_t)(rc.bottom - rc.top);
+	}
+	const char *token = nullptr;
+	const char *why = split_stand_up_out(s, adapter, w, h, &token);
+	if (why != nullptr) {
+		split_rehome_release_out(s);
+	}
+	return why;
+}
+
+//! Back to the adapter the hub lived on before this re-home (the target is latched).
+static enum comp_hub_d3d11_rehome_result
+split_rehome_to_previous(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info)
+{
+	comp_hub_follow_done(&s->follow, s->rehome_target, /*reached=*/false, s->rehome_prev);
+	s->rehome_on_target = false;
+	IDXGIAdapter *adapter = nullptr;
+	IDXGIFactory4 *f4 = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void **)&f4)) && f4 != nullptr) {
+		(void)f4->EnumAdapterByLuid(split_luid_from_packed(s->rehome_prev), __uuidof(IDXGIAdapter),
+		                            (void **)&adapter);
+		f4->Release();
+	}
+	DXGI_ADAPTER_DESC desc{};
+	const char *why = "the previous adapter could not be found by LUID";
+	if (adapter != nullptr && SUCCEEDED(adapter->GetDesc(&desc))) {
+		struct comp_split_gate_result gate = {};
+		split_rehome_gate(s, info, &desc, &gate);
+		why = gate.split_active ? split_rehome_stand_up(s, info, adapter, &desc, gate.same_adapter,
+		                                                s->rehome_prev_home)
+		                        : "the placement policy refuses the previous adapter";
+	}
+	if (adapter != nullptr) {
+		adapter->Release();
+	}
+	if (why != nullptr) {
+		U_LOG_W(
+		    "hub placement: CHANGED hub=0 reason=%s — the D3D11 hub could not stand up on either adapter "
+		    "(%s); the tier's own legs take the session (#3118)",
+		    COMP_SPLIT_REASON_STAGE_A_FAILED, why);
+		return COMP_HUB_D3D11_REHOME_LOST;
+	}
+	return COMP_HUB_D3D11_REHOME_PREVIOUS;
+}
+
+extern "C" bool
+comp_hub_d3d11_rehome_wanted(struct comp_hub_d3d11 *s, uint64_t *out_target_luid)
+{
+	if (s == nullptr || s->client_presents || s->follow.wanted_luid == 0) {
+		return false;
+	}
+	if (out_target_luid != nullptr) {
+		*out_target_luid = s->follow.wanted_luid;
+	}
+	return true;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info, uint64_t target_luid)
+{
+	if (s == nullptr || info == nullptr || s->client_presents || target_luid == 0) {
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+	if (comp_d3d11_target_is_device_lost(s->target) || comp_d3d11_target_is_present_wedged(s->target)) {
+		// The session is being lost; the device must not be touched.
+		comp_hub_follow_cancel(&s->follow);
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// Resolve again, now: the window may have moved on since the flag rose.
+	bool window_screen = false;
+	wil::com_ptr<IDXGIAdapter> adapter = xrt::auxiliary::d3d::getScanoutAdapterForWindow(
+	    s->hwnd, s->head_left, s->head_top, s->panel_w, s->panel_h, /*follow_window=*/true, U_LOGGING_INFO,
+	    &window_screen);
+	DXGI_ADAPTER_DESC desc{};
+	if (!adapter || FAILED(adapter->GetDesc(&desc)) || split_packed(desc.AdapterLuid) != target_luid) {
+		comp_hub_follow_cancel(&s->follow);
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// The same policy as Stage A: DXR_SPLIT_SAME_ADAPTER=0 (or a caller that
+	// needs the same-adapter opt-in) keeps its meaning on the new adapter.
+	struct comp_split_gate_result gate = {};
+	split_rehome_gate(s, info, &desc, &gate);
+	if (!gate.split_active) {
+		U_LOG_W(
+		    "hub placement: the window's screen is scanned out by %08lx:%08lx, but the hub stays on %08lx:%08lx "
+		    "(reason=%s) — not asked again this session (#3118)",
+		    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart,
+		    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+		    gate.short_reason != nullptr ? gate.short_reason : COMP_SPLIT_REASON_STAGE_A_FAILED);
+		comp_hub_follow_done(&s->follow, target_luid, /*reached=*/false, split_packed(s->out_luid));
+		return COMP_HUB_D3D11_REHOME_DECLINED;
+	}
+
+	// A repaint pacing on the chain outside the lock holds a reference on it,
+	// and a live flip-model chain refuses the next one on this window.
+	if (!comp_d3d11_target_wait_pace_holds(50)) {
+		return COMP_HUB_D3D11_REHOME_BUSY;
+	}
+
+	const char *home = window_screen ? COMP_HUB_HOME_WINDOW_SCREEN : COMP_HUB_HOME_HEAD_PANEL;
+	U_LOG_W(
+	    "hub placement: CHANGED hub=1 hub_dev=%08lx:%08lx -> %08lx:%08lx home=%s reason=%s — the window's screen "
+	    "is scanned out by '%ls'; the hub moves there (#3118)",
+	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+	    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart, home,
+	    COMP_HUB_REASON_WINDOW_SCREEN_ADAPTER, desc.Description);
+
+	const uint64_t t0 = os_monotonic_get_ns();
+	s->rehome_target = target_luid;
+	s->rehome_prev = split_packed(s->out_luid);
+	s->rehome_prev_home = s->home;
+	s->rehome_on_target = true;
+	os_mutex_lock(&s->dp_mutex);
+	s->rehoming = true;
+	os_mutex_unlock(&s->dp_mutex);
+	split_rehome_release_out(s);
+	const char *why = split_rehome_stand_up(s, info, adapter.get(), &desc, gate.same_adapter, home);
+	if (why != nullptr) {
+		U_LOG_W(
+		    "D3D11 hub: the re-home to %08lx:%08lx failed (%s) — back to the previous adapter %08lx:%08lx, "
+		    "not retried this session (#3118)",
+		    (unsigned long)desc.AdapterLuid.HighPart, (unsigned long)desc.AdapterLuid.LowPart, why,
+		    (unsigned long)split_luid_from_packed(s->rehome_prev).HighPart,
+		    (unsigned long)split_luid_from_packed(s->rehome_prev).LowPart);
+		return split_rehome_to_previous(s, info);
+	}
+	U_LOG_I("#3118 hub re-home: stage A1 on the new adapter took %.1f ms",
+	        (double)(os_monotonic_get_ns() - t0) / 1.0e6);
+	return COMP_HUB_D3D11_REHOME_TARGET;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome_fallback(struct comp_hub_d3d11 *s, const struct comp_hub_d3d11_info *info)
+{
+	if (s == nullptr || info == nullptr || s->rehome_target == 0) {
+		return COMP_HUB_D3D11_REHOME_LOST;
+	}
+	U_LOG_W(
+	    "D3D11 hub: the re-home to %08lx:%08lx stood up but could not be wired — back to the previous adapter "
+	    "%08lx:%08lx, not retried this session (#3118)",
+	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
+	    (unsigned long)split_luid_from_packed(s->rehome_prev).HighPart,
+	    (unsigned long)split_luid_from_packed(s->rehome_prev).LowPart);
+	split_rehome_release_out(s);
+	return split_rehome_to_previous(s, info);
+}
+
+extern "C" void
+comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *s)
+{
+	if (s == nullptr) {
+		return;
+	}
+	// The new weaver has seen nothing of the session: its state, as a
+	// swapped-in DP gets it (split_seg_swap_primary_cb), and the lens under
+	// the same gates as every other request.
+	os_mutex_lock(&s->dp_mutex);
+	if (s->dp != nullptr) {
+		if (s->eye_tracking_mode_set) {
+			xrt_display_processor_d3d11_set_eye_tracking_mode(s->dp, s->eye_tracking_mode);
+		}
+		if (s->atlas_encoding_set) {
+			xrt_display_processor_d3d11_set_atlas_encoding(s->dp, s->atlas_encoding);
+		}
+		xrt_display_processor_d3d11_request_display_mode(s->dp, split_lens_3d(s) && !split_primary_gate_2d(s));
+	}
+	s->rehoming = false;
+	os_mutex_unlock(&s->dp_mutex);
+	if (s->auto_cfg_set && s->auto_stereo == nullptr) {
+		s->auto_stereo = comp_hub_auto_stereo_create(&s->auto_cfg);
+		s->auto_2d_on = s->auto_stereo != nullptr && s->auto_cfg.auto_2d;
+	}
+	if (s->rehome_on_target) {
+		comp_hub_follow_done(&s->follow, s->rehome_target, /*reached=*/true, split_packed(s->out_luid));
+		s->rehomes++;
+	} else {
+		comp_hub_follow_cancel(&s->follow);
+		s->follow.home_luid = split_packed(s->out_luid);
+	}
+	s->rehome_target = 0;
+	s->follow_obs_ns = 0;
+	s->period_read_ns = 0; // #3118: re-read the rate, and re-gate it on the new adapter
+	s->diag_window_ns = os_monotonic_get_ns();
+}
+
+extern "C" uint32_t
+comp_hub_d3d11_rehome_count(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? s->rehomes : 0;
 }
 
 
@@ -3021,6 +3824,7 @@ split_raster_into(struct comp_hub_d3d11 *s,
 	// Stage the snapshot the composite samples (RT is not an SRV).
 	s->out_ctx->CopyResource(m->staged, m->tex);
 
+	m->gen = ++s->raster_gen;
 	m->kind = kind;
 	m->rect_count = rect_count;
 	memcpy(m->rects, rects, sizeof(rects[0]) * rect_count);
@@ -3272,7 +4076,18 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (s->window_hidden) {
 		return;
 	}
-	if (InterlockedExchange(&s->zone_reeval_owed, 0) != 0 && s->zone_published) {
+	/*
+	 * #3118: likewise for the primary DP while the window has wholly left the
+	 * primary screen (#2247). After the window-handle hand-off that DP is a
+	 * windowless one for the head panel, and the session's wish (a mask with a
+	 * 3D zone) would turn its lens 3D over the 2D the coverage gate asked for.
+	 * Only the primary's publish is withheld: the segment DPs still get their
+	 * crops below (a screen the window left is cleared there).
+	 */
+	os_mutex_lock(&s->dp_mutex);
+	const bool primary_gated = s->seg_primary_uncovered;
+	os_mutex_unlock(&s->dp_mutex);
+	if (!primary_gated && InterlockedExchange(&s->zone_reeval_owed, 0) != 0 && s->zone_published) {
 		if (s->mutexes_init) {
 			os_mutex_lock(&s->seg_mutex);
 			comp_d3d11_segments_clear_zone_mask(s->segments);
@@ -3280,7 +4095,9 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 		}
 		xrt_display_processor_d3d11_clear_local_zone_mask(s->dp);
 		s->zone_published = false;
-		U_LOG_W("#2671 hub: the window is seen again - the zone wish is re-published from scratch");
+		U_LOG_W(
+		    "#2671/#3118 hub: the window is seen again or back on the primary screen - the zone wish is "
+		    "re-published from scratch");
 	}
 	/*
 	 * The BINARY raster and nothing else. A feather ramp is a cosmetic composite
@@ -3350,9 +4167,9 @@ split_publish_zone_wish_now(struct comp_hub_d3d11 *s, uint64_t seq)
 	if (!GetClientRect(s->hwnd, &r) || r.right <= 0 || r.bottom <= 0 || !ClientToScreen(s->hwnd, &origin)) {
 		return;
 	}
-	if (xrt_display_processor_d3d11_publish_local_zone_mask(s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x,
-	                                                        (int32_t)origin.y, (uint32_t)r.right,
-	                                                        (uint32_t)r.bottom, seq)) {
+	if (!primary_gated && xrt_display_processor_d3d11_publish_local_zone_mask(
+	                          s->dp, s->out_ctx, srv, mw, mh, (int32_t)origin.x, (int32_t)origin.y,
+	                          (uint32_t)r.right, (uint32_t)r.bottom, seq)) {
 		s->zone_published = true;
 	}
 	/*
@@ -3435,9 +4252,9 @@ comp_hub_d3d11_clear_zone_wish(struct comp_hub_d3d11 *s)
 	xrt_display_processor_d3d11_clear_local_zone_mask(s->dp);
 	s->zone_published = false;
 	// #2671: a clear hands the lens back to the mode authority; while the
-	// window is hidden that must stay 2D.
+	// window is hidden (or, #3118, off the primary screen) that must stay 2D.
 	os_mutex_lock(&s->dp_mutex);
-	if (s->window_hidden) {
+	if (split_primary_gate_2d(s)) {
 		xrt_display_processor_d3d11_request_display_mode(s->dp, false);
 	}
 	os_mutex_unlock(&s->dp_mutex);
@@ -3934,6 +4751,48 @@ comp_hub_d3d11_submit_atlas(struct comp_hub_d3d11 *s,
 }
 
 /*!
+ * Can this frame's composite leave the window see-through over an opaque weave?
+ * Not in ALPHA_OVER, where a translucent 2D reveals the 3D and the result is
+ * as opaque as the weave, and not when the producer asked for the flatten.
+ */
+static bool
+split_composite_blends(const struct comp_xbridge_recipe *rec)
+{
+	return rec->composite && !rec->opaque_present && rec->composite_mode != COMP_D3D11_COMPOSITE_MODE_ALPHA_OVER;
+}
+
+/*!
+ * Probe the 2D plane for the lazy present chain, from the very inputs the
+ * composite is about to read, so it holds for both ingresses, for a frame woven
+ * per screen segment, and inside the same ordering against the producer. Costs
+ * a compare unless the plane or its mask changed since the last probe. Skipped
+ * while the atlas itself carries alpha: that alone keeps the chain composed.
+ */
+static void
+split_plane_probe(struct comp_hub_d3d11 *s,
+                  const struct comp_xbridge_recipe *rec,
+                  ID3D11ShaderResourceView *twod_srv,
+                  ID3D11ShaderResourceView *mask_srv,
+                  uint32_t region_w,
+                  uint32_t region_h)
+{
+	if (!s->chain.engaged || s->chain.failed || s->lazy.active || !split_composite_blends(rec)) {
+		return;
+	}
+	struct comp_lazy_plane_key key = {};
+	key.plane_seq = rec->plane_seq[COMP_XBRIDGE_PLANE_LOCAL2D];
+	key.mask_seq =
+	    rec->mask_kind == COMP_XBRIDGE_MASK_PLANE ? rec->plane_seq[COMP_XBRIDGE_PLANE_MASK] : s->mask.gen;
+	key.mask_kind = rec->mask_kind;
+	key.region_w = region_w;
+	key.region_h = region_h;
+	if (comp_lazy_plane_probe_due(&s->lazy_plane, &key) &&
+	    comp_d3d11_outcomp_plane_probe_record(s->outcomp, twod_srv, mask_srv, region_w, region_h)) {
+		comp_lazy_plane_probe_recorded(&s->lazy_plane, &key);
+	}
+}
+
+/*!
  * VK-1b-2 — the masked 2D-over-3D composite, on the OUT device, over the frame
  * the display processor has just woven into @p dst.
  *
@@ -4023,6 +4882,8 @@ split_composite(struct comp_hub_d3d11 *s, int32_t slot, bool is_repaint, ID3D11T
 		return false;
 	}
 
+	split_plane_probe(s, &rec, twod_srv, mask_srv, region_w, region_h);
+
 	const DXGI_FORMAT unorm_fmt = (dd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)   ? DXGI_FORMAT_B8G8R8A8_UNORM
 	                              : (dd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? DXGI_FORMAT_R8G8B8A8_UNORM
 	                                                                               : dd.Format;
@@ -4051,7 +4912,11 @@ split_composite(struct comp_hub_d3d11 *s, int32_t slot, bool is_repaint, ID3D11T
 
 	const xrt_result_t xret = comp_d3d11_outcomp_composite_2d_masked(
 	    s->outcomp, dst, twod_srv, mask_srv, weave_srv, region_w, region_h, (int32_t)cx_u, (int32_t)cy_u,
-	    cright - cx_u, cbottom - cy_u, rec.composite_mode, rec.opaque_present);
+	    cright - cx_u, cbottom - cy_u, rec.composite_mode,
+	    // Lazy present chain: on the opaque chain nobody blends the 2D's
+	    // alpha, so the composite flattens exactly as under DXR_PRESENT_OPAQUE.
+	    // See-through 2D is there only until its probe is read (lazy_chain_frame).
+	    rec.opaque_present || (s->chain.engaged && !s->chain.composed));
 	if (xret != XRT_SUCCESS) {
 		s->composite_bails++;
 		return false;
@@ -4932,6 +5797,35 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		return false;
 	}
 
+	/*
+	 * Multi-screen M6 (ADR-047 Amendment 1) first, as on the xbridge ingress:
+	 * the window-handle hand-off may swap s->dp, and the lazy present chain
+	 * below judges THIS frame's split. It reads no atlas, so it needs neither
+	 * the producer's fence nor the slot's keyed mutex.
+	 */
+	uint32_t tgt_w = 0, tgt_h = 0;
+	comp_d3d11_target_get_dimensions(s->target, &tgt_w, &tgt_h);
+	struct comp_seg_rect seg_window = {0, 0, 0, 0};
+	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, &seg_window);
+
+	/*
+	 * #3114: lazy transparency, then the lazy present chain — the same two
+	 * calls, in the same place relative to the target's acquire, as the
+	 * xbridge ingress: the verdict reaches the DP and the chain in the same
+	 * app frame, the chain is rebuilt between frames (before the acquire, and
+	 * before a keyed-mutex slot is held), under the caller's compositor lock
+	 * comp_hub_d3d11_resize_target relies on. A repaint never advances the
+	 * debounce. A frame woven per segment is probed and judged like any
+	 * other (#3118): the verdict is about the atlas, and the segment DPs get
+	 * it too (comp_d3d11_segments_frame::transparency_active). The probe that
+	 * feeds the verdict is recorded below, on the frame the DP is handed
+	 * (lazy_transparency_record).
+	 */
+	if (!is_repaint) {
+		lazy_transparency_consume(s);
+	}
+	lazy_chain_frame(s, -1, /*late_pick=*/false, /*content_known=*/true, is_repaint);
+
 	// A repaint of the frame the crop scratch already holds re-reads the crop,
 	// not the atlas: one crop per PRODUCER frame, never one per weave.
 	const bool needs_crop = d.content_w != d.tex_w || d.content_h != d.tex_h;
@@ -4991,12 +5885,7 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		}
 	}
 
-	uint32_t tgt_w = 0, tgt_h = 0;
-	comp_d3d11_target_get_dimensions(s->target, &tgt_w, &tgt_h);
 	split_check_target_follows_window(s, tgt_w, tgt_h);
-
-	struct comp_seg_rect seg_window = {0, 0, 0, 0};
-	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, &seg_window);
 
 	if (is_repaint) {
 		comp_d3d11_target_weave_mark_repaint(s->target, split_lens_3d(s));
@@ -5008,10 +5897,23 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		comp_d3d11_target_weave_mark(s->target, split_pdt_get(s, d.frame_seq), split_lens_3d(s));
 	}
 
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
-	                                             comp_d3d11_target_get_display_period_ns(s->target));
-	xrt_display_processor_d3d11_set_predicted_scanout(s->dp,
-	                                                  comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+	/*
+	 * #3114: probe an app frame's atlas, before the DP sees it — the frame the
+	 * DP is handed: the producer's atlas in place, or the crop scratch. On this
+	 * context, after the producer-fence wait above and before the consumer
+	 * signal below (or inside the slot's keyed-mutex bracket), so it is ordered
+	 * against the producer's writes exactly as the weave's own reads are. Same
+	 * frames as the consume above, split per segment or not (#3118): the
+	 * whole content rect, before any segment's crop. It changes bound state;
+	 * the target bind below restores it.
+	 */
+	if (!is_repaint) {
+		lazy_transparency_record(s, atlas_srv, d.content_w, d.content_h);
+	}
+
+	// Read once: a split weave hands the same values to its segment DPs (#3118).
+	const struct comp_segments_weave_timing wt = split_weave_timing(s);
+	split_feed_primary_timing(s, seg_split, &wt);
 
 	// #2317 P2b: the frame's zone-wish publish, now that the producer wait above
 	// orders this context after the mask plane's write (app frames only: a
@@ -5060,6 +5962,8 @@ split_weave_direct(struct comp_hub_d3d11 *s, bool is_repaint, const struct xrt_r
 		sf.primary_dp = s->dp;
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
+		sf.weave_timing = wt;            // #3118
+		sf.transparency_active = split_lazy_verdict(s); // #3118: segment DPs follow it
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		comp_d3d11_target_bind(s->target);
 	} else {
@@ -5413,17 +6317,39 @@ split_direct_demote_for_planes(struct comp_hub_d3d11 *s)
 }
 
 /*
- * Lazy transparency (see struct comp_hub_d3d11::lazy). Once per APP frame,
- * before the display processor is handed the atlas: consume the oldest
- * finished probe verdict, forward a transition to the DP, then probe this
- * frame's atlas. The verdict lags, so the first see-through frames after an
- * idle stretch are woven with the DP still idle.
+ * #3118: the verdict every segment DP follows (comp_d3d11_segments_frame::
+ * transparency_active) — the one lazy_transparency_consume forwarded to the
+ * session DP. Unmanaged while lazy transparency is not engaged.
+ */
+static enum comp_lazy_transparency_verdict
+split_lazy_verdict(const struct comp_hub_d3d11 *s)
+{
+	if (!s->lazy.engaged || s->client_presents) {
+		return COMP_LAZY_TRANSPARENCY_UNMANAGED;
+	}
+	return s->lazy.active ? COMP_LAZY_TRANSPARENCY_VERDICT_ACTIVE : COMP_LAZY_TRANSPARENCY_VERDICT_IDLE;
+}
+
+//! " (and every segment DP)" when this session's window can be woven per segment.
+static const char *
+split_lazy_segments_note(const struct comp_hub_d3d11 *s)
+{
+	return comp_d3d11_segments_enabled(s->segments) ? " (and every segment DP, ADR-047)" : "";
+}
+
+/*
+ * Lazy transparency (see struct comp_hub_d3d11::lazy), first half. Once per
+ * APP frame, woven whole or per screen segment (#3118), BEFORE the lazy present chain decides this frame's
+ * chain (lazy_chain_frame) and before the target's acquire: consume the oldest
+ * finished probe verdict and forward a transition to the DP. Running it ahead
+ * of the chain decision makes "DP active" and "chain composed" land on the
+ * same app frame. On a frame woven per segment the segment DPs get the same
+ * verdict in the same frame (split_lazy_verdict, at their weave). The verdict
+ * lags, so the first see-through frames after an idle stretch are woven with
+ * the DP still idle — every DP alike.
  */
 static void
-lazy_transparency_frame(struct comp_hub_d3d11 *s,
-                        ID3D11ShaderResourceView *atlas_srv,
-                        uint32_t content_w,
-                        uint32_t content_h)
+lazy_transparency_consume(struct comp_hub_d3d11 *s)
 {
 	if (!s->lazy_tried) {
 		s->lazy_tried = true;
@@ -5437,13 +6363,28 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s,
 		} else if (!xrt_display_processor_d3d11_supports_transparency_active(s->dp)) {
 			U_LOG_W("lazy transparency (D3D11 hub): display processor has no set_transparency_active "
 			        "slot - transparency stays active for the whole session");
-		} else if (split_ensure_outcomp(s)) {
-			xrt_display_processor_d3d11_set_transparency_active(s->dp, false);
-			comp_lazy_transparency_engage(&s->lazy, 0);
-			U_LOG_W("lazy transparency (D3D11 hub): engaged - the DP idles its transparency work until "
-			        "a frame carries alpha < 1, and again after %u consecutive opaque frames",
-			        s->lazy.idle_after);
+		} else if (!split_ensure_outcomp(s) || !comp_d3d11_outcomp_alpha_probe_init(s->outcomp)) {
+			// #3114: no probe, no verdict. Engaging would idle the DP (and let
+			// the lazy present chain go opaque) on content nobody measured.
+			U_LOG_W("lazy transparency (D3D11 hub): alpha probe unavailable on the %s ingress - "
+			        "transparency stays active for the whole session",
+			        s->direct.active ? "direct" : "xbridge");
+		} else {
+			// #3118: after a re-home, the verdict the previous output's DP had.
+			const bool start_active = s->lazy_carry == 2;
+			xrt_display_processor_d3d11_set_transparency_active(s->dp, start_active);
+			comp_lazy_transparency_engage_as(&s->lazy, 0, start_active);
+			U_LOG_W(
+			    "lazy transparency (D3D11 hub): engaged on the %s ingress%s - the DP%s idles its "
+			    "transparency work until a frame carries alpha < 1, and again after %u consecutive "
+			    "opaque frames; frames woven per screen segment are judged too",
+			    s->direct.active ? "direct" : "xbridge",
+			    s->lazy_carry == 0 ? ""
+			    : start_active     ? ", starting ACTIVE (kept across the re-home)"
+			                       : ", starting IDLE (kept across the re-home)",
+			    split_lazy_segments_note(s), s->lazy.idle_after);
 		}
+		s->lazy_carry = 0;
 	}
 	if (!s->lazy.engaged || s->outcomp == nullptr) {
 		return;
@@ -5456,13 +6397,28 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s,
 			xrt_display_processor_d3d11_set_transparency_active(s->dp, active);
 			// A see-through toggle, debounced: lifecycle-rare.
 			if (active) {
-				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1",
-				        (unsigned long long)blocks);
+				U_LOG_W("lazy transparency (D3D11 hub): ACTIVE - %llu probe blocks carry alpha < 1%s",
+				        (unsigned long long)blocks, split_lazy_segments_note(s));
 			} else {
-				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames",
-				        s->lazy.idle_after);
+				U_LOG_W("lazy transparency (D3D11 hub): IDLE - content opaque for %u frames%s",
+				        s->lazy.idle_after, split_lazy_segments_note(s));
 			}
 		}
+	}
+}
+
+/*
+ * Lazy transparency, second half: probe this app frame's atlas, before the
+ * display processor is handed it. Same frames as lazy_transparency_consume.
+ */
+static void
+lazy_transparency_record(struct comp_hub_d3d11 *s,
+                         ID3D11ShaderResourceView *atlas_srv,
+                         uint32_t content_w,
+                         uint32_t content_h)
+{
+	if (!s->lazy.engaged || s->outcomp == nullptr) {
+		return;
 	}
 	// While IDLE the probe is the only transparency cost left, and it reads the
 	// whole atlas: probe every 4th app frame, so a see-through toggle is seen at
@@ -5472,6 +6428,320 @@ lazy_transparency_frame(struct comp_hub_d3d11 *s,
 		return;
 	}
 	comp_d3d11_outcomp_alpha_probe_record(s->outcomp, atlas_srv, content_w, content_h);
+}
+
+/*
+ * Does a frame this weave may present composite a 2D plane that can leave the
+ * window see-through? The recipe belongs to the slot, and with @p late_pick the
+ * slot may still be swapped after the weave wait (split_late_pick), when it is
+ * too late to rebuild the chain. So every slot it could be swapped for counts
+ * too: they were all submitted before this weave, so their recipes are known.
+ */
+static bool
+split_weave_plane_blends(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick)
+{
+	struct comp_xbridge_recipe rec = {};
+	if (split_frame_recipe(s, slot, &rec) && split_composite_blends(&rec)) {
+		return true;
+	}
+	uint64_t seq = 0;
+	if (!late_pick || !comp_xbridge_slot_seq(s->xbridge, slot, &seq)) {
+		return false;
+	}
+	int32_t n = -1;
+	while ((n = comp_xbridge_next_late_candidate(s->xbridge, s->layout_gen, seq)) >= 0 &&
+	       comp_xbridge_slot_seq(s->xbridge, n, &seq)) {
+		if (split_frame_recipe(s, n, &rec) && split_composite_blends(&rec)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Lazy present chain (see struct comp_hub_d3d11::chain). Once per weave that
+ * has a slot, BEFORE it acquires the target and takes its frame-latency token:
+ * the chain is rebuilt between frames, never under one. On an app frame it
+ * runs after lazy_transparency_consume, so it follows the verdict that frame
+ * forwarded to the DP: the frame that turns the DP active is also the first
+ * one on the composed chain. A repaint (same lock, no frame token) may only
+ * return to the composed chain, so a pending, deferred or retried switch back
+ * never waits for an app frame that may not come.
+ *
+ * One chain per window, also when the window is woven per screen segment and
+ * straddles two screens (#3118): its content is probed whole, so the verdict,
+ * and the chain that follows it, hold for every segment.
+ *
+ * The atlas is not all the window presents: a 2D plane composited over it can
+ * be see-through where the atlas is opaque, so the chain asks for both
+ * (comp_lazy_present_chain_content_opaque). The plane is probed where it is
+ * composited (split_plane_probe); its verdict is read here on repaints too, so
+ * an app that submits one see-through plane and stops still gets the composed
+ * chain back. The DP keeps following the atlas alone: its transparency work
+ * puts the desktop behind see-through ATLAS pixels. The 2D plane is composited
+ * after the DP, and on the composed chain DWM blends its alpha with the desktop.
+ *
+ * The slot woven may still change after the weave wait (@p late_pick). The chain
+ * cannot: a rebuild there would drop the acquired back buffer, the frame-latency
+ * token just taken and the pacing state the weave is about to be stamped with,
+ * and spend the slack before the vblank. So the decision holds for every slot
+ * that can be woven: opaque only if none of them needs the composed chain, which
+ * is right for any content. At worst it goes composed a frame early.
+ *
+ * @param slot          The egress slot picked so far (-1 on the DIRECT ingress).
+ * @param late_pick     It may be swapped for a newer one after the weave wait.
+ * @param content_known The frame went through the alpha probe path (both
+ *                      ingresses run it since #3114, split per segment or
+ *                      not since #3118; false makes the frame count as
+ *                      carrying alpha).
+ */
+static void
+lazy_chain_frame(struct comp_hub_d3d11 *s, int32_t slot, bool late_pick, bool content_known, bool is_repaint)
+{
+	if (!s->chain_tried) {
+		if (!s->lazy_tried) {
+			return; // lazy transparency decides on its first frame; follow it from the next
+		}
+		s->chain_tried = true;
+		// #3118: consumed here whatever the outcome below.
+		const bool carry_opaque = s->chain_carry_opaque && s->lazy.engaged && !s->lazy.active;
+		s->chain_carry_opaque = false;
+		if (!s->lazy.engaged) {
+			// Not transparent, client presents, DXR_LAZY_TRANSPARENCY=0, a DP
+			// without the slot: no verdict to follow, the chain stays as created.
+			return;
+		}
+		const char *e = getenv("DXR_LAZY_PRESENT_CHAIN");
+		// On by default again since the switch makes the new chain before it
+		// breaks the old one (no empty window between them); =0 is the kill
+		// switch.
+		if (e != nullptr && e[0] == '0') {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): disabled (DXR_LAZY_PRESENT_CHAIN=0) - the composed chain "
+			    "presents for the whole session");
+			return;
+		}
+		if (!comp_d3d11_target_is_composed(s->target)) {
+			// DXR_PRESENT_OPAQUE=1 (or no window): already opaque, nothing to follow.
+			return;
+		}
+		comp_lazy_present_chain_engage(&s->chain, 0);
+		if (carry_opaque) {
+			comp_lazy_present_chain_carry_opaque(&s->chain, 0);
+		}
+		U_LOG_W(
+		    "lazy present chain (D3D11 hub): engaged on the %s ingress - the session presents on the "
+		    "opaque chain after %u consecutive opaque app frames%s, and on the composed chain again on the "
+		    "first frame that carries alpha; one chain per window, also when it is woven per screen "
+		    "segment",
+		    s->direct.active ? "direct" : "xbridge",
+		    carry_opaque ? COMP_LAZY_PRESENT_CHAIN_CARRY_FRAMES : s->chain.dwell,
+		    carry_opaque ? " (it was on the opaque chain before the re-home)" : "");
+	}
+	if (!s->chain.engaged) {
+		return;
+	}
+	uint64_t plane_blocks = 0;
+	while (s->outcomp != nullptr && comp_d3d11_outcomp_plane_probe_read(s->outcomp, &plane_blocks)) {
+		comp_lazy_plane_result(&s->lazy_plane, plane_blocks != 0);
+	}
+	const bool plane_blends = split_weave_plane_blends(s, slot, late_pick);
+	const bool atlas_opaque = content_known && !s->lazy.active;
+	const bool content_opaque = comp_lazy_present_chain_content_opaque(atlas_opaque, plane_blends, &s->lazy_plane);
+	const enum comp_lazy_present_chain_action a = is_repaint
+	                                                  ? comp_lazy_present_chain_repaint(&s->chain, content_opaque)
+	                                                  : comp_lazy_present_chain_update(&s->chain, content_opaque);
+	if (a == COMP_LAZY_PRESENT_CHAIN_STAY) {
+		return;
+	}
+	const uint32_t failures_before = s->chain.composed_failures;
+	const bool to_composed = (a == COMP_LAZY_PRESENT_CHAIN_TO_COMPOSED);
+	const uint64_t t0 = os_monotonic_get_ns();
+	const enum comp_d3d11_target_chain_result r = comp_d3d11_target_set_composed(s->target, to_composed);
+	const double ms = (double)(os_monotonic_get_ns() - t0) / 1.0e6;
+	enum comp_lazy_present_chain_result res = COMP_LAZY_PRESENT_CHAIN_FAILED;
+	switch (r) {
+	case COMP_D3D11_TARGET_CHAIN_SWITCHED: res = COMP_LAZY_PRESENT_CHAIN_SWITCHED; break;
+	case COMP_D3D11_TARGET_CHAIN_BUSY: res = COMP_LAZY_PRESENT_CHAIN_DEFERRED; break;
+	case COMP_D3D11_TARGET_CHAIN_FAILED: res = COMP_LAZY_PRESENT_CHAIN_FAILED; break;
+	}
+	comp_lazy_present_chain_done(&s->chain, a, res);
+	if (res == COMP_LAZY_PRESENT_CHAIN_FAILED && to_composed && s->chain.composed_failures == 1) {
+		// Once per failure streak; the retries (about once a second) are silent.
+		U_LOG_W(
+		    "lazy present chain (D3D11 hub): opaque -> composed chain FAILED - the content carries alpha "
+		    "and is presented opaque until a retry succeeds (one attempt every %u frames)",
+		    COMP_LAZY_PRESENT_CHAIN_RETRY_FRAMES);
+	}
+	if (res == COMP_LAZY_PRESENT_CHAIN_SWITCHED) {
+		// A see-through toggle, debounced: lifecycle-rare.
+		if (to_composed && failures_before > 0) {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): opaque -> COMPOSED chain - a retry succeeded after %u "
+			    "failed attempts (switch took %.1f ms)",
+			    failures_before, ms);
+		} else if (to_composed) {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): opaque -> COMPOSED chain - %s carries alpha "
+			    "(switch took %.1f ms%s)",
+			    !atlas_opaque ? "the content"
+			    : s->lazy_plane.verdict == COMP_LAZY_PLANE_VERDICT_NONE
+			        ? "a 2D plane not judged yet possibly"
+			        : "the 2D plane",
+			    ms, is_repaint ? ", on a repaint" : "");
+		} else {
+			U_LOG_W(
+			    "lazy present chain (D3D11 hub): composed -> OPAQUE chain - content opaque for %u app "
+			    "frames (switch took %.1f ms)",
+			    s->chain.dwell, ms);
+		}
+	}
+	// BUSY: asked again next frame, silently. FAILED to opaque: the target
+	// logged it once, and the policy has latched on the composed chain.
+}
+
+//! An egress slot and what the weave reads off it first (its other per-slot
+//! data is looked up by @ref slot / @ref seq where it is used).
+struct split_weave_slot
+{
+	int32_t slot;
+	uint64_t seq;
+	uint32_t cw, ch;               //!< the content box it was painted at
+	ID3D11ShaderResourceView *srv; //!< borrowed from the bridge, uncropped
+};
+
+//! #2337: the newest landed slot newer than @p than_seq that can be woven whole, into @p n and @p f.
+static void
+split_late_peek(struct comp_hub_d3d11 *s,
+                uint64_t want_gen,
+                uint64_t than_seq,
+                struct comp_late_pick_frame *f,
+                struct split_weave_slot *n)
+{
+	*n = {};
+	f->late_seq = 0;
+	uint64_t gen = 0;
+	n->slot = comp_xbridge_peek_newer_slot(s->xbridge, want_gen, than_seq, &f->submitted_seq, &f->transition_seq);
+	if (n->slot >= 0 && comp_xbridge_slot_seq(s->xbridge, n->slot, &n->seq) &&
+	    comp_xbridge_slot_layout(s->xbridge, n->slot, &gen, &n->cw, &n->ch) && gen == want_gen &&
+	    n->cw >= s->gen_cols && n->ch >= s->gen_rows) {
+		n->srv = static_cast<ID3D11ShaderResourceView *>(comp_xbridge_get_srv(s->xbridge, n->slot));
+	}
+	if (n->srv != nullptr) {
+		f->late_seq = n->seq;
+	}
+}
+
+/*
+ * #2337: the second look, after the weave wait of an APP frame.
+ *
+ * The pick before the wait is what decides whether this frame presents at all
+ * (#918 F4: nothing acquired, no frame-latency token spent). It is also taken
+ * right after the submit, so it is normally the previous frame; by the end of
+ * the wait this frame's own copy has usually landed. Swap to it here, before
+ * anything of the slot reaches the back buffer or the DP, when the judder guard
+ * says the swap is steady (comp_late_pick.h).
+ *
+ * The caller holds the compositor lock across the submit, the wait and this, so
+ * no slot is refilled meanwhile. Same layout generation only, so the tile grid
+ * the pre-wait half took is the one the new slot was painted with. A slot that
+ * cannot be woven whole is declined and the pre-wait pick stands.
+ *
+ * May block for the copy, at most DXR_HUB_PICK_WAIT_US (2 ms) and only with time
+ * to spare before the vblank. Under the compositor lock, like the weave wait
+ * before it (which may take 100 ms): the acquired back buffer, the segment plan
+ * and the slots looked up above are only valid while no resize, re-home or
+ * repaint can run. No hub mutex is held.
+ *
+ * @return true when @p ws was replaced; the caller then re-derives everything
+ *         it took from the old one.
+ */
+static bool
+split_late_pick(
+    struct comp_hub_d3d11 *s, uint64_t want_gen, bool pre_in_flight, uint64_t wait_end_ns, struct split_weave_slot *ws)
+{
+	struct comp_late_pick_frame f = {};
+	f.frame_seq = s->seq;
+	f.pre_seq = ws->seq;
+	f.pre_in_flight = pre_in_flight;
+	f.resizing = comp_d3d11_target_in_resize_hold(s->target);
+
+	struct split_weave_slot n = {};
+	split_late_peek(s, want_gen, ws->seq, &f, &n);
+
+	/*
+	 * This frame's own copy is missing: usually by a fraction of a millisecond,
+	 * with several to spare before the vblank. Wait for it, briefly
+	 * (comp_copy_wait.h: how long, and when not). First book how the earlier
+	 * waits turned out on the glass.
+	 */
+	struct comp_copy_wait_stats *st = comp_xbridge_copy_wait_stats(s->xbridge);
+	struct comp_d3d11_target_vblank_checks vb = {};
+	comp_d3d11_target_take_vblank_checks(s->target, &vb);
+	st->waited_shown += vb.waited;
+	st->waited_slipped += vb.waited_late;
+	st->other_shown += vb.other;
+	st->other_slipped += vb.other_late;
+	for (uint32_t i = 0; i < vb.other; i++) {
+		comp_copy_wait_shown_other(&s->copy_wait, i < vb.other_late);
+	}
+	for (uint32_t i = 0; i < vb.waited; i++) {
+		if (comp_copy_wait_shown(&s->copy_wait, i < vb.waited_late)) {
+			if (st->stops++ == 0) {
+				U_LOG_W(
+				    "#2337 hub slot pick: frames that waited for their copy miss their vblank more "
+				    "often than the others, no such wait for %u frames (logged once)",
+				    s->copy_wait.hold);
+			}
+		}
+	}
+	const uint64_t period_ns = comp_d3d11_target_get_display_period_ns(s->target);
+	comp_copy_wait_frame(&s->copy_wait, wait_end_ns, period_ns);
+	st->interval_ns = s->copy_wait.interval_ns;
+	st->base = s->copy_wait.base;
+	// Not around a resize or a layout change: those frames slip for their own
+	// reasons and never wait, so they are no baseline.
+	if (!comp_late_pick_unsettled(&f)) {
+		comp_d3d11_target_arm_vblank_check(s->target);
+	}
+
+	struct comp_copy_wait_note cw = {};
+	cw.slack_ns = -1;
+	cw.missing = comp_late_pick_copy_missing(&s->late_pick, &f);
+	if (cw.missing) {
+		cw.slack_ns = comp_d3d11_target_get_weave_slack_ns(s->target);
+		const uint64_t budget_ns = comp_copy_wait_budget(&s->copy_wait, cw.slack_ns, period_ns, &cw.verdict);
+		if (budget_ns > 0) {
+			if (comp_xbridge_wait_copy(s->xbridge, f.frame_seq, budget_ns, &cw.waited_ns)) {
+				split_late_peek(s, want_gen, ws->seq, &f, &n);
+			}
+			cw.rescued = f.late_seq == f.frame_seq;
+			comp_copy_wait_done(&s->copy_wait, cw.rescued, cw.waited_ns);
+			comp_d3d11_target_tag_copy_wait(s->target);
+		}
+	}
+
+	const struct comp_late_pick_result r = comp_late_pick_step(&s->late_pick, &f);
+	comp_xbridge_note_late_pick(s->xbridge, &f, &r, wait_end_ns, &cw);
+
+	// The first of each per bridge; the totals are in the bridge's end lines.
+	if (r.event == COMP_LATE_PICK_EVENT_ENGAGED && !s->late_pick_engage_logged) {
+		s->late_pick_engage_logged = true;
+		U_LOG_W("#2337 hub slot pick: now after the weave wait, the frame woven is the one just submitted");
+	} else if (r.event == COMP_LATE_PICK_EVENT_DISENGAGED && !s->late_pick_disengage_logged) {
+		s->late_pick_disengage_logged = true;
+		U_LOG_W(
+		    "#2337 hub slot pick: a copy had not landed at the end of the weave wait, back to the pick "
+		    "before it until %u frames in a row land in time (logged once)",
+		    s->late_pick.need);
+	}
+
+	if (!r.use_late) {
+		return false;
+	}
+	*ws = n;
+	comp_xbridge_gpu_wait_slot(s->xbridge, ws->slot);
+	return true;
 }
 
 extern "C" bool
@@ -5496,6 +6766,12 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		s->no_slot++;
 		return false;
 	}
+	// #3118: which screen is the window on now (app frames; ~10 Hz).
+	if (s != nullptr && !is_repaint) {
+		split_follow_observe(s);
+	}
+	// The DIRECT ingress runs lazy transparency and the lazy present chain
+	// inside split_weave_direct, at the same point as below (#3114).
 	if (s != nullptr && s->direct.active) {
 		return split_weave_direct(s, is_repaint, canvas);
 	}
@@ -5504,13 +6780,16 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	/*
-	 * THE SLOT IS PICKED BEFORE A SINGLE COMMAND IS RECORDED. Both #918 F4 and
-	 * R1 depend on that ordering: deciding after the back buffer had been
-	 * acquired and cleared would force a choice between presenting black and
-	 * abandoning a half-recorded frame.
+	 * WHETHER THERE IS A SLOT IS SETTLED BEFORE A SINGLE COMMAND IS RECORDED.
+	 * Both #918 F4 and R1 depend on that ordering: deciding after the back
+	 * buffer had been acquired and cleared would force a choice between
+	 * presenting black and abandoning a half-recorded frame. #2337: after the
+	 * weave wait an app frame may swap this slot for a newer one of the same
+	 * layout generation (split_late_pick), never for none.
 	 */
 	const uint64_t want_gen = s->layout_gen;
 	int32_t slot = -1;
+	bool slot_in_flight = false;
 	if (is_repaint) {
 		slot = comp_xbridge_get_weave_slot(s->xbridge);
 	} else {
@@ -5525,6 +6804,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 			 */
 			slot = comp_xbridge_pick_inflight_slot(s->xbridge, want_gen);
 			if (slot >= 0) {
+				slot_in_flight = true;
 				s->inflight_weaves++;
 			}
 		}
@@ -5564,15 +6844,6 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	/*
-	 * #1178 — the CONTENT probe, off unless DXR_SPLIT_CONTENT_PROBE=1. This is the
-	 * weave thread, which is where it has to run: it drives the output immediate
-	 * context. It reads the EGRESS slot rather than the (possibly cropped) SRV
-	 * above, because the destination of the bridge's own copy is the thing whose
-	 * emptiness no other diagnostic can see.
-	 */
-	comp_xbridge_content_probe(s->xbridge, slot);
-
-	/*
 	 * #1140 — the weave's geometry comes from the snapshot minted with the
 	 * generation just proved, and its content box from the SLOT's own stamp,
 	 * never from live CPU state. During a resize the slot is a frame behind the
@@ -5589,11 +6860,44 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	}
 
 	// The residual crop, only when the ring is oversized (R2 hysteresis).
+	// #2337: owed until the slot is final while the late pick is engaged, so a
+	// slot that is about to be swapped is not cropped for nothing.
 	uint32_t eg_w = 0, eg_h = 0;
 	comp_xbridge_get_egress_dims(s->xbridge, &eg_w, &eg_h);
-	if (slot_cw != eg_w || slot_ch != eg_h) {
+	bool crop_owed = slot_cw != eg_w || slot_ch != eg_h;
+	const bool late_pick = s->late_pick_on && !is_repaint;
+	if (crop_owed && !(late_pick && s->late_pick.engaged)) {
 		atlas_srv = split_crop_for_dp(s, atlas_srv, slot_cw, slot_ch);
+		crop_owed = false;
 	}
+
+	/*
+	 * Multi-screen M6 (ADR-047 Amendment 1): a window spanning screens is
+	 * woven per segment on THIS device. Run first: the window-handle hand-off
+	 * (Amendment 2) may swap s->dp, and everything below feeds s->dp. Before
+	 * the target's acquire, so the lazy present chain below judges THIS
+	 * frame's split: the acquire never changes the target's size (only a
+	 * resize does, under the same lock), and a chain switch rebuilds it at the
+	 * same size, so the dimensions read here are the ones the weave uses.
+	 */
+	uint32_t tgt_w = 0, tgt_h = 0;
+	comp_d3d11_target_get_dimensions(s->target, &tgt_w, &tgt_h);
+	struct comp_seg_rect seg_window = {0, 0, 0, 0};
+	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, &seg_window);
+
+	/*
+	 * Lazy transparency, then the lazy present chain, before the target's
+	 * acquire and the weave mark's frame-latency token: the verdict reaches
+	 * the DP and the chain in the same app frame, and the chain is rebuilt
+	 * between frames, never under one. Under the caller's compositor lock, the
+	 * exclusion comp_hub_d3d11_resize_target relies on. A repaint replays a
+	 * frame and must not advance the debounce. A frame woven per segment is
+	 * judged like any other (#3118): the segment DPs follow the same verdict.
+	 */
+	if (!is_repaint) {
+		lazy_transparency_consume(s);
+	}
+	lazy_chain_frame(s, slot, late_pick, /*content_known=*/true, is_repaint);
 
 	uint32_t target_index = 0;
 	if (comp_d3d11_target_acquire(s->target, &target_index) != XRT_SUCCESS) {
@@ -5601,17 +6905,7 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		return false;
 	}
 
-	uint32_t tgt_w = 0, tgt_h = 0;
-	comp_d3d11_target_get_dimensions(s->target, &tgt_w, &tgt_h);
 	split_check_target_follows_window(s, tgt_w, tgt_h);
-
-	/*
-	 * Multi-screen M6 (ADR-047 Amendment 1): a window spanning screens is
-	 * woven per segment on THIS device. Run first: the window-handle hand-off
-	 * (Amendment 2) may swap s->dp, and everything below feeds s->dp.
-	 */
-	struct comp_seg_rect seg_window = {0, 0, 0, 0};
-	const bool seg_split = split_segments_update(s, tgt_w, tgt_h, &seg_window);
 
 	// Late-weave pacing + the weave-latency harness mark, on the scanout
 	// adapter where the present now happens.
@@ -5626,10 +6920,48 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		// recently submitted, and pairing it with that frame's promise reads a
 		// period early. Unknown seq = no D row, never a mispaired one.
 		uint64_t slot_seq = 0;
-		const uint64_t pdt =
-		    comp_xbridge_slot_seq(s->xbridge, slot, &slot_seq) ? split_pdt_get(s, slot_seq) : 0;
-		comp_d3d11_target_weave_mark(s->target, pdt, split_lens_3d(s));
+		(void)comp_xbridge_slot_seq(s->xbridge, slot, &slot_seq);
+		const bool wait_ok = comp_d3d11_target_weave_wait(s->target, split_lens_3d(s));
+		const uint64_t wait_end_ns = os_monotonic_get_ns();
+		/*
+		 * #2337: the slot is FINAL from here on. Everything before this read
+		 * only the back buffer, the window and the finished probes' verdicts,
+		 * except the values re-derived below and the present chain, which was
+		 * decided for every slot this pick can end on (lazy_chain_frame).
+		 * Everything after it is looked up by `slot` or its seq (the promise,
+		 * the lazy-transparency and 2D-plane probes, the backdrop / Local2D /
+		 * mask planes and their recipe, the tile clip, the segment partition,
+		 * the capture), so no frame mixes two slots.
+		 * The rect mask raster and the HUD belong to no slot: they are the
+		 * submitted frame's, so a swap pairs them with their own pixels.
+		 */
+		if (late_pick) {
+			struct split_weave_slot ws = {slot, slot_seq, slot_cw, slot_ch, atlas_srv};
+			if (split_late_pick(s, want_gen, slot_in_flight, wait_end_ns, &ws)) {
+				slot = ws.slot;
+				slot_seq = ws.seq;
+				slot_cw = ws.cw;
+				slot_ch = ws.ch;
+				atlas_srv = ws.srv;
+				weave_view_w = slot_cw / weave_cols;
+				weave_view_h = slot_ch / weave_rows;
+				crop_owed = slot_cw != eg_w || slot_ch != eg_h;
+			}
+		}
+		if (crop_owed) {
+			atlas_srv = split_crop_for_dp(s, atlas_srv, slot_cw, slot_ch);
+		}
+		comp_d3d11_target_weave_stamp(s->target, split_pdt_get(s, slot_seq), wait_ok);
 	}
+
+	/*
+	 * #1178 — the CONTENT probe, off unless DXR_SPLIT_CONTENT_PROBE=1. This is the
+	 * weave thread, which is where it has to run: it drives the output immediate
+	 * context. It reads the EGRESS slot rather than the (possibly cropped) SRV
+	 * above, because the destination of the bridge's own copy is the thing whose
+	 * emptiness no other diagnostic can see.
+	 */
+	comp_xbridge_content_probe(s->xbridge, slot);
 
 	/*
 	 * Hand the vendor eye predictor last frame's MEASURED weave->scanout
@@ -5648,21 +6980,19 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 	 * shiver is unchanged. Kept because the inconsistency is real on its own
 	 * terms: two arms told the same DP different things about the same panel.
 	 */
-	// Lazy transparency: an app frame's atlas, before the DP sees it. A
-	// repaint replays a frame and must not advance the debounce.
-	if (!is_repaint && !seg_split) {
-		lazy_transparency_frame(s, atlas_srv, slot_cw, slot_ch);
+	// Lazy transparency: probe an app frame's atlas, before the DP sees it —
+	// the slot's whole content box, also on a frame woven per segment (#3118).
+	if (!is_repaint) {
+		lazy_transparency_record(s, atlas_srv, slot_cw, slot_ch);
 	}
-
-	xrt_display_processor_d3d11_set_frame_timing(s->dp, comp_d3d11_target_get_measured_weave_ns(s->target),
-	                                             comp_d3d11_target_get_display_period_ns(s->target));
 
 	// #206: and the FORWARD-computed horizon for THIS weave, from the
 	// vsync-locked vblank grid — exact per weave, no estimator lag under
-	// variable cadence. 0 = no trusted grid; the DP then keeps the
-	// retrospective value above.
-	xrt_display_processor_d3d11_set_predicted_scanout(
-	    s->dp, comp_d3d11_target_predict_weave_to_scanout_ns(s->target));
+	// variable cadence. 0 = no trusted grid; the DP then keeps its
+	// retrospective estimate. Read once: a split weave hands the same
+	// values to its segment DPs (#3118).
+	const struct comp_segments_weave_timing wt = split_weave_timing(s);
+	split_feed_primary_timing(s, seg_split, &wt);
 
 	comp_d3d11_target_bind(s->target);
 
@@ -5778,6 +7108,8 @@ comp_hub_d3d11_weave_and_present(struct comp_hub_d3d11 *s, bool is_repaint, cons
 		sf.primary_dp = s->dp;
 		sf.outcomp = split_ensure_outcomp(s) ? s->outcomp : nullptr;
 		split_seg_frame_entries(s, &sf); // ADR-047 Amendment 10
+		sf.weave_timing = wt;            // #3118
+		sf.transparency_active = split_lazy_verdict(s); // #3118: segment DPs follow it
 		(void)comp_d3d11_segments_record(s->segments, &sf);
 		// Everything after sees the state the single-DP path leaves.
 		comp_d3d11_target_bind(s->target);
@@ -5915,6 +7247,17 @@ comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *s, uint64_t period_ns)
 		return;
 	}
 	comp_d3d11_target_set_display_period(s->target, period_ns);
+	// #3118: the tier's create value is the rate in force until the window's
+	// screen says otherwise (a re-home's re-wire does not reseed it).
+	if (s->period.hz <= 0.0f) {
+		comp_segments_period_follow_seed(&s->period, (float)((double)U_TIME_1S_IN_NS / (double)period_ns));
+	}
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? (uint64_t)InterlockedCompareExchange64(&s->period_pub_ns, 0, 0) : 0;
 }
 
 extern "C" uint64_t
@@ -5986,6 +7329,18 @@ comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *s)
 		return 0;
 	}
 	return ((uint64_t)(uint32_t)s->out_luid.HighPart << 32) | (uint64_t)(uint32_t)s->out_luid.LowPart;
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_render_luid(struct comp_hub_d3d11 *s)
+{
+	return s != nullptr ? split_packed(s->render_luid) : 0;
+}
+
+extern "C" const char *
+comp_hub_d3d11_get_home(struct comp_hub_d3d11 *s)
+{
+	return (s != nullptr && s->home != nullptr) ? s->home : COMP_HUB_HOME_HEAD_PANEL;
 }
 
 extern "C" void *
@@ -6062,13 +7417,14 @@ comp_hub_d3d11_log_placement(struct comp_hub_d3d11 *s, const char *producer)
 		return;
 	}
 	U_LOG_W(
-	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s%s%s — weave/present on "
-	    "the D3D11 hub's own device (#2317 P2a; %s ring deposit%s)",
+	    "hub placement: hub=1 render=%08lx:%08lx hub_dev=%08lx:%08lx ingress=%s%s%s%s%s home=%s — weave/present "
+	    "on the D3D11 hub's own device (#2317 P2a; %s ring deposit%s)",
 	    (unsigned long)s->render_luid.HighPart, (unsigned long)s->render_luid.LowPart,
 	    (unsigned long)s->out_luid.HighPart, (unsigned long)s->out_luid.LowPart,
 	    s->direct.active ? "direct" : "xbridge", why != nullptr ? " ingress_reason=" : "",
 	    why != nullptr ? why : "", s->route_reason != nullptr ? " reason=" : "",
-	    s->route_reason != nullptr ? s->route_reason : "", producer != nullptr ? producer : "?",
+	    s->route_reason != nullptr ? s->route_reason : "",
+	    s->home != nullptr ? s->home : COMP_HUB_HOME_HEAD_PANEL, producer != nullptr ? producer : "?",
 	    s->direct.active ? (s->direct.km ? ", keyed-mutex mode" : ", fence mode")
 	                     : "; DXR_HUB_INGRESS=direct opts in to DIRECT on one adapter");
 }
@@ -6215,12 +7571,19 @@ comp_hub_d3d11_render_diag(struct comp_hub_d3d11 *s)
 		uint64_t pb = 0, pc = 0, ps = 0;
 		bool half = false;
 		comp_xbridge_take_plane_stats(s->xbridge, p, &pb, &pc, &ps, &half);
+		// DXR_XB_PLANE_DAMAGE — drained every window, emitted or not.
+		struct comp_xbridge_plane_damage_stats dmg = {};
+		comp_xbridge_take_plane_damage_stats(s->xbridge, p, &dmg);
 		if (pc == 0 && ps == 0) {
 			continue;
 		}
-		U_LOG_W("[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10",
-		        comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
-		        (unsigned long long)ps, (int)half);
+		U_LOG_W(
+		    "[RENDER] plane=%s kb=%llu copies=%llu skips=%llu half_rate=%d window_s=10 probes=%llu "
+		    "identical=%llu probe_timeouts=%llu probe_wait_us_mean=%llu probe_wait_us_max=%llu",
+		    comp_xbridge_plane_label(p), (unsigned long long)(pb / 1024u), (unsigned long long)pc,
+		    (unsigned long long)ps, (int)half, (unsigned long long)dmg.probes,
+		    (unsigned long long)dmg.identical, (unsigned long long)dmg.timeouts,
+		    (unsigned long long)dmg.wait_us_mean, (unsigned long long)dmg.wait_us_max);
 	}
 	if (s->sideband_copies != 0 || s->sideband_skips != 0) {
 		U_LOG_W("[RENDER] sideband copies=%llu skips=%llu kb=%llu window_s=10",
@@ -6331,9 +7694,10 @@ comp_hub_d3d11_request_display_mode(struct comp_hub_d3d11 *s, bool enable_3d)
 		return false;
 	}
 	os_mutex_lock(&s->dp_mutex);
-	if (s->auto_held) {
+	if (s->auto_held || (s->rehoming && s->dp == nullptr)) {
 		// #2639: automatic 2D holds the lens — record the session's choice
 		// now, enact it when the hold clears (u_display_mode_hold.h rule).
+		// #3118: likewise mid re-home; comp_hub_d3d11_rehome_finish enacts it.
 		s->mode_3d = enable_3d;
 		os_mutex_unlock(&s->dp_mutex);
 		return true;
@@ -6467,6 +7831,28 @@ comp_hub_d3d11_set_atlas_encoding(struct comp_hub_d3d11 *s, enum xrt_atlas_encod
 	os_mutex_unlock(&s->dp_mutex);
 }
 
+/*!
+ * #3130: is the window mostly on a screen (not the head panel) that another
+ * adapter than the hub's scans out? A capture made on the hub's device then
+ * delivers black, which would read as a perfectly neutral background. True until
+ * the hub has re-homed there (#3118; not during a drag), for good when it cannot.
+ * Weave thread: MonitorFromWindow and a cached adapter lookup.
+ */
+static bool
+split_preview_other_adapter(struct comp_hub_d3d11 *s)
+{
+	if (s->hwnd == nullptr) {
+		return false;
+	}
+	HMONITOR head = xrt::auxiliary::d3d::headPanelMonitor(s->head_left, s->head_top, s->panel_w, s->panel_h);
+	HMONITOR home = xrt::auxiliary::d3d::windowHomeMonitor(s->hwnd, head);
+	if (home == nullptr || home == head) {
+		return false;
+	}
+	const uint64_t luid = split_follow_luid(s, home);
+	return luid != 0 && luid != split_packed(s->out_luid);
+}
+
 extern "C" bool
 comp_hub_d3d11_get_background_preview(struct comp_hub_d3d11 *s, struct xrt_dp_background_preview *out_preview)
 {
@@ -6478,12 +7864,71 @@ comp_hub_d3d11_get_background_preview(struct comp_hub_d3d11 *s, struct xrt_dp_ba
 	if (comp_d3d11_target_is_device_lost(s->target)) {
 		return false;
 	}
-	// Pixels only. The inline wrapper already answers false for a plug-in whose
-	// vtable predates the slot, so an older weaver is "no source", not a crash.
-	os_mutex_lock(&s->dp_mutex);
-	const bool ok = s->dp != nullptr && xrt_display_processor_d3d11_get_background_preview(s->dp, out_preview);
-	os_mutex_unlock(&s->dp_mutex);
-	return ok;
+	/*
+	 * #3130: ask the DP that holds the window handle, the only one with a
+	 * capture. @ref dp stays the head panel's DP whatever the window does, also
+	 * after a re-home (#3118): with the window on another screen it is windowless
+	 * and captures nothing, and that screen's segment DP holds the window.
+	 *
+	 * A straddling window is judged over its larger part only (one window has
+	 * one budget): the holder's capture follows the window's majority monitor,
+	 * also while a small majority leaves the handle where it is (the hand-off's
+	 * dead band). A window gone from the holder's screen has no source until the
+	 * handle has followed (0.5 s): never the old screen's desktop.
+	 *
+	 * Locks: seg_mutex keeps the manager alive (its own dp_mutex, inside the
+	 * call, the segment DP); dp_mutex guards the session's DP. The caller holds
+	 * the tier's weave lock, under which alone DPs are replaced, so the borrowed
+	 * pixels outlive both.
+	 */
+	if (split_preview_other_adapter(s)) {
+		return false;
+	}
+	struct comp_d3d11_segments_preview pick;
+	bool ok = false;
+	os_mutex_lock(&s->seg_mutex);
+	comp_d3d11_segments_preview_pick(s->segments, &pick);
+	if (pick.src == COMP_SEGMENTS_PREVIEW_SEGMENT_DP) {
+		ok = comp_d3d11_segments_get_background_preview(s->segments, &pick, &s->preview_gen, out_preview);
+	}
+	os_mutex_unlock(&s->seg_mutex);
+	if (pick.src == COMP_SEGMENTS_PREVIEW_SESSION_DP) {
+		// Pixels only. The inline wrapper already answers false for a plug-in whose
+		// vtable predates the slot, so an older weaver is "no source", not a crash.
+		os_mutex_lock(&s->dp_mutex);
+		if (s->dp != nullptr) {
+			comp_segments_preview_gen_ask(&s->preview_gen, 0, s->dp);
+			ok = xrt_display_processor_d3d11_get_background_preview(s->dp, out_preview);
+		}
+		os_mutex_unlock(&s->dp_mutex);
+	}
+	if (!ok) {
+		return false;
+	}
+
+	out_preview->generation = comp_segments_preview_gen_map(&s->preview_gen, out_preview->generation);
+	if (pick.segment_canvas) {
+		float uv[4] = {out_preview->canvas_u0, out_preview->canvas_v0, out_preview->canvas_u1,
+		               out_preview->canvas_v1};
+		comp_segments_preview_to_window(&pick.segment, pick.window_w, pick.window_h, uv);
+		out_preview->canvas_u0 = uv[0];
+		out_preview->canvas_v0 = uv[1];
+		out_preview->canvas_u1 = uv[2];
+		out_preview->canvas_v1 = uv[3];
+	}
+
+	const uint64_t screen = pick.src == COMP_SEGMENTS_PREVIEW_SEGMENT_DP ? pick.screen_id : 0;
+	if (screen != s->preview_screen) {
+		// An answer from another screen: at most one per window move.
+		s->preview_screen = screen;
+		U_LOG_W(
+		    "REAR_BUDGET: background preview now from screen 0x%016llx (%s, covers %.2f,%.2f-%.2f,%.2f of the "
+		    "window) (#3130)",
+		    (unsigned long long)pick.screen_id, screen != 0 ? "segment DP" : "the session's own DP",
+		    (double)out_preview->canvas_u0, (double)out_preview->canvas_v0, (double)out_preview->canvas_u1,
+		    (double)out_preview->canvas_v1);
+	}
+	return true;
 }
 
 extern "C" void
@@ -6499,6 +7944,10 @@ comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *s,
 		return;
 	}
 	s->auto_2d_on = cfg->auto_2d;
+	// #3118: kept, so a re-home can re-create the unit on its new device.
+	s->auto_cfg = *cfg;
+	s->auto_cfg_set = true;
+	s->auto_source = source;
 	U_LOG_W(
 	    "legacy auto-stereo: ON for this legacy session (%s) — automatic 2D %s, automatic re-convergence %s "
 	    "(max shift %.3f, far content <= %.3f behind, near content <= %.3f in front, fractions of the eye "
@@ -6508,6 +7957,44 @@ comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *s,
 }
 
 #else /* !(XRT_OS_WINDOWS && XRT_HAVE_D3D11) */
+
+extern "C" bool
+comp_hub_d3d11_rehome_wanted(struct comp_hub_d3d11 *split, uint64_t *out_target_luid)
+{
+	(void)split;
+	(void)out_target_luid;
+	return false;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info, uint64_t target_luid)
+{
+	(void)split;
+	(void)info;
+	(void)target_luid;
+	return COMP_HUB_D3D11_REHOME_DECLINED;
+}
+
+extern "C" enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome_fallback(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info)
+{
+	(void)split;
+	(void)info;
+	return COMP_HUB_D3D11_REHOME_LOST;
+}
+
+extern "C" void
+comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+}
+
+extern "C" uint32_t
+comp_hub_d3d11_rehome_count(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
+}
 
 extern "C" void
 comp_hub_d3d11_set_legacy_auto_stereo(struct comp_hub_d3d11 *split,
@@ -7013,6 +8500,13 @@ comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *split, uint64_t period_
 	(void)period_ns;
 }
 
+extern "C" uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
+}
+
 extern "C" void
 comp_hub_d3d11_set_predicted_display_time(struct comp_hub_d3d11 *split, uint64_t predicted_display_time_ns)
 {
@@ -7038,6 +8532,20 @@ comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *split)
 {
 	(void)split;
 	return 0;
+}
+
+extern "C" uint64_t
+comp_hub_d3d11_get_render_luid(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return 0;
+}
+
+extern "C" const char *
+comp_hub_d3d11_get_home(struct comp_hub_d3d11 *split)
+{
+	(void)split;
+	return "head_panel";
 }
 
 extern "C" void *

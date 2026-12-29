@@ -1277,6 +1277,11 @@ struct comp_d3d11_render_diag
 	uint32_t pipe_active_backoff; //!< Watchdog / occlusion parking.
 	uint32_t pipe_flat_present;   //!< Flat presenter presents.
 	uint32_t pipe_flat_skip;      //!< Flat presenter skips.
+	uint32_t slot_token_stored;   //!< App-chain slots the pacer won.
+	uint32_t slot_token_spent;    //!< Presents on such a slot.
+	uint32_t slot_token_refused;  //!< Slots won on a chain that was released meanwhile.
+	uint32_t slot_held_spent;     //!< Presents on a slot kept from an earlier frame.
+	uint32_t slot_none;           //!< Presents on a waitable app chain without a slot.
 	uint32_t pipe_rebind;         //!< Presenter rebinds.
 	uint32_t dp_stale_recreate;   //!< DP recreations after a STALE backend.
 	uint32_t atlas_contention;    //!< Atlas reads skipped mid-write (#1018).
@@ -1569,6 +1574,32 @@ comp_d3d11_service_compositor_export_transparent_output(struct xrt_compositor *x
                                                         uint32_t *out_width,
                                                         uint32_t *out_height,
                                                         uint64_t *out_hwnd);
+
+/*!
+ * #3134 — a client-presents session's window may have changed size (a user
+ * resize, maximise, or a DPI change on a move to another screen). Measures the
+ * window and, when the output has another size, replaces it. The fence stays and
+ * keeps counting.
+ *
+ * Call on the client's own IPC thread between two commits (its RPCs are
+ * serialised, and the weave runs inside the commit).
+ *
+ * @param have_width,have_height The size of the output the client holds, 0x0 when
+ *                               it holds none that is still woven into.
+ * @param out_first_fence_value  The first fence value woven into the returned
+ *                               output; earlier values are in the previous one.
+ * @return true with a handle (still owned by the service) when the client must
+ *         import an output; false when the one it holds is right, the window
+ *         has no client area, or no new output could be made.
+ */
+bool
+comp_d3d11_service_compositor_follow_transparent_output(struct xrt_compositor *xc,
+                                                        uint32_t have_width,
+                                                        uint32_t have_height,
+                                                        xrt_graphics_buffer_handle_t *out_handle,
+                                                        uint32_t *out_width,
+                                                        uint32_t *out_height,
+                                                        uint64_t *out_first_fence_value);
 
 /*!
  * #551 — export the service→client transparent-output fence handle (the service

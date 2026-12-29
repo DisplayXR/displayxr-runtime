@@ -167,6 +167,16 @@ when the runtime lacks the extension.
   carve-out would have meant the budget never opening on the shipping Vulkan path at all. The
   policy instance stays on the compositor, so retiring the split mid-session changes which slot is
   asked and nothing else.
+- **It also follows the window's screen (#3130).** With several 3D screens
+  ([ADR-047](ADR-047-multi-screen-segments-and-per-screen-views.md)) the D3D11 hub asks the display
+  processor that holds the window handle, the only one with a capture: the session's own, or a
+  segment DP, also after the hub has re-homed to that screen's adapter. Its capture is of the
+  monitor holding most of the window, so a straddling window is judged over its larger part only,
+  also when that lead is too small (under 20 %) to move the handle. No source while the window is off
+  the holder's screen and the hand-off is still to come, or while its screen is scanned out by an
+  adapter the hub is not on (a capture across adapters is black, which would read as neutral). The D3D11, D3D12 and Vulkan tiers' own legs (no hub) still ask
+  only the session's own DP. The policy ticks once per app frame on the hub path of the Vulkan and
+  D3D12 tiers (#3132); a transparent D3D11 session is refused by the hub and ticks on its own legs.
 - **The app owns WHERE, the runtime still owns WHETHER (v2).** The canvas-wide ROI turned out to be
   the feature's biggest false negative in practice — the first panel run read a busy verdict off an
   *empty* window's own menu bar while the model sat elsewhere. `XrContentBoundsDXR`

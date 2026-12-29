@@ -37,6 +37,20 @@ using unique_swapchain_ref =
 
 
 /**
+ * Did @p hr fail because the app's device is gone (#3152)? Asks the device too:
+ * a call on a removed device may fail with another code.
+ *
+ * @tparam Device ID3D11Device or ID3D12Device, or anything derived from them.
+ */
+template <typename Device>
+static inline bool
+isDeviceLost(HRESULT hr, Device *device)
+{
+	return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+	       (FAILED(hr) && device != nullptr && FAILED(device->GetDeviceRemovedReason()));
+}
+
+/**
  * Import the provided handles into a native compositor, without consuming them.
  *
  * @param xcn The native compositor

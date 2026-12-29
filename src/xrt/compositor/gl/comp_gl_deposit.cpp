@@ -656,6 +656,14 @@ comp_gl_deposit_begin(struct comp_gl_deposit *dep, struct comp_hub_d3d11 *hub)
 }
 
 extern "C" void
+comp_gl_deposit_flush(struct comp_gl_deposit *dep)
+{
+	if (dep != nullptr && dep->ctx != nullptr) {
+		dep->ctx->Flush();
+	}
+}
+
+extern "C" void
 comp_gl_deposit_end(struct comp_gl_deposit *dep,
                     bool hub_direct,
                     uint32_t content_w,

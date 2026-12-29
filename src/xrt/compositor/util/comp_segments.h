@@ -302,18 +302,24 @@ comp_segments_lens_wish(const struct comp_segment_table *t, uint64_t screen_id, 
  * continuously for @ref hold_ns — the window-handle hand-off's dwell,
  * @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS (coverage is binary, so the
  * hand-off's majority margin does not apply) — and counts as covered again
- * the moment the window returns (a pending 2D is cancelled). Indexed like the
- * manager's screen list. Pure state: the caller owns the clock and the DPs.
+ * the moment the window returns (a pending 2D is cancelled). The dwell is for
+ * a LEAVE only: a screen's first update that carries coverage (a table with a
+ * segment) takes the geometric truth at once, so a new manager (session
+ * create, a screen-list rebuild, the hub's re-home to another adapter) never
+ * reports a screen as covered that the window does not touch (#3118).
+ * Indexed like the manager's screen list. Pure state: the caller owns the
+ * clock and the DPs.
  */
 struct comp_segments_cover_dwell
 {
 	uint64_t hold_ns;
+	bool seen[COMP_SEGMENTS_MAX_SCREENS];         //!< a table with coverage has been evaluated
 	bool pending[COMP_SEGMENTS_MAX_SCREENS];      //!< uncovered, dwell running
 	uint64_t since_ns[COMP_SEGMENTS_MAX_SCREENS]; //!< when the dwell started
-	bool uncovered[COMP_SEGMENTS_MAX_SCREENS];    //!< dwell elapsed: the wish is 2D
+	bool uncovered[COMP_SEGMENTS_MAX_SCREENS];    //!< dwell elapsed (or first seen uncovered): the wish is 2D
 };
 
-//! Every screen covered; @p hold_ns 0 = @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS.
+//! Covered until a first look; @p hold_ns 0 = @ref COMP_SEGMENTS_DEFAULT_HANDOFF_HOLD_NS.
 void
 comp_segments_cover_dwell_init(struct comp_segments_cover_dwell *d, uint64_t hold_ns);
 
@@ -1001,6 +1007,183 @@ comp_segments_lifecycle_drain(struct comp_segments_lifecycle *lc, struct comp_se
 uint32_t
 comp_segments_majority(const struct comp_segment_table *t);
 
+/*
+ * #3130: the rear depth budget's background preview (ADR-040), from the screen
+ * that weaves the window.
+ */
+
+//! Which display processor answers for the desktop behind the window.
+enum comp_segments_preview_src
+{
+	//! The session's own DP: it holds the window and weaves a part of it, or
+	//! the window is mostly on the primary screen, or there is no segment table.
+	COMP_SEGMENTS_PREVIEW_SESSION_DP = 0,
+	//! A segment DP: the one holding the window, else the majority screen's.
+	COMP_SEGMENTS_PREVIEW_SEGMENT_DP,
+	//! That screen's segment is not woven (no DP, or flat 2D): no source.
+	COMP_SEGMENTS_PREVIEW_NONE,
+};
+
+/*!
+ * Pick the DP to ask for the background preview: the one that HOLDS the window
+ * handle, if it weaves a part of the window. Only that DP can capture, and its
+ * capture is of the monitor the OS says holds most of the window, whichever
+ * screen the DP itself weaves. That matters in the dead band of
+ * @ref comp_segments_owner_update: a small majority on another screen does not
+ * move the handle, and that screen's DP stays windowless, without a capture,
+ * for as long as the window stays there.
+ *
+ * With no such DP (the window left the holder's screen and the hand-off is
+ * still to come, or nobody holds it), the DP of the majority segment
+ * (@ref comp_segments_majority). A holder that weaves nothing is never asked:
+ * its capture is not polled and may be old.
+ *
+ * One window has one rear budget, so a window straddling two screens is judged
+ * over its larger part only; what lies behind the smaller part is not looked at.
+ *
+ * @param      t      The window's segment table (NULL / empty = the session DP).
+ * @param      woven  Per segment of @p t: is a segment DP weaving it? Not read
+ *                    for the primary's segment.
+ * @param      holds_window  Per segment of @p t: does its screen's DP hold the
+ *                    window handle? NULL = none does.
+ * @param[out] out_k  The picked segment's index, UINT32_MAX for an empty table.
+ */
+enum comp_segments_preview_src
+comp_segments_preview_pick(const struct comp_segment_table *t,
+                           const bool *woven,
+                           const bool *holds_window,
+                           uint32_t *out_k);
+
+/*!
+ * Rebase a preview's coverage onto the whole window. A DP states it relative to
+ * its canvas (xrt_dp_background_preview::canvas_u0..canvas_v1). The DP holding
+ * the window handle measures the window itself, so its answer already is
+ * window-normalised and must NOT come through here; a windowless DP on a split
+ * weave knows only the segment it was given as its canvas, @p seg.
+ *
+ * @param         seg          The segment in window px.
+ * @param         window_w/h   The window's client size.
+ * @param[in,out] uv           {u0, v0, u1, v1}; an empty range means the whole
+ *                             canvas (a DP that predates the fields).
+ */
+void
+comp_segments_preview_to_window(const struct comp_seg_rect *seg, uint32_t window_w, uint32_t window_h, float uv[4]);
+
+/*!
+ * One generation counter over previews from several DPs. Every DP counts its
+ * own, so after a change of DP an equal number would read as "the capture did
+ * not change" and keep the previous screen's verdict. As long as one DP answers
+ * the numbers pass through unchanged. Zero-init is valid.
+ */
+struct comp_segments_preview_gen
+{
+	bool asked;         //!< @ref screen_id and @ref dp are set
+	uint64_t screen_id; //!< the screen last asked (0 = the session DP's)
+	const void *dp;     //!< the DP last asked, compared and never dereferenced
+	bool rebase;        //!< another DP answers from here on
+	bool have_out;
+	uint32_t offset;
+	uint32_t last_out;
+};
+
+//! About to ask @p dp of screen @p screen_id (also when it then has no preview).
+void
+comp_segments_preview_gen_ask(struct comp_segments_preview_gen *g, uint64_t screen_id, const void *dp);
+
+//! DPs were replaced: an equal pointer is not the same DP any more.
+void
+comp_segments_preview_gen_replaced(struct comp_segments_preview_gen *g);
+
+//! The generation to report for the asked DP's own @p generation.
+uint32_t
+comp_segments_preview_gen_map(struct comp_segments_preview_gen *g, uint32_t generation);
+
+/*!
+ * #3118: the runtime's timing for one weave, as the compositor measured and
+ * predicted it on the ONE chain the whole window presents through (DXGI frame
+ * statistics of that swapchain). Handed to the segment manager so every
+ * segment DP gets it before its process_atlas, the way the single-DP path
+ * gives the session DP its set_frame_timing + set_predicted_scanout.
+ */
+struct comp_segments_weave_timing
+{
+	//! The caller filled this in; false (zero-init) = no timing, as before.
+	bool valid;
+	//! Measured weave->scanout residual of the last frame (0 = unknown).
+	uint64_t measured_weave_ns;
+	//! The refresh period of the chain's vblank grid (0 = unknown).
+	uint64_t display_period_ns;
+	//! #206: forward weave->scanout horizon for THIS weave (0 = no trusted grid).
+	uint64_t predicted_scanout_ns;
+};
+
+/*!
+ * #3118: the segment whose screen the window's vblank grid belongs to, or
+ * UINT32_MAX when no segment can be named.
+ *
+ * A window has one swapchain, so the compositor's vblank grid (and the
+ * horizon predicted from it) is the grid of the one output DXGI reports the
+ * swapchain's frame statistics against: the output holding the greatest part
+ * of the window. Only the screens claimed by a plug-in are in @p t, so the
+ * table's largest segment is that output only when it holds MORE THAN HALF of
+ * the window — then no other monitor, claimed or not, can hold more. Below
+ * that (a window split evenly, or with its larger part on an unclaimed
+ * monitor or off every screen) the answer is "none": every segment DP is then
+ * told 0 ("no trusted grid") rather than another screen's horizon.
+ *
+ * @param window_w/h  The window's client size (the area the table was cut from).
+ */
+uint32_t
+comp_segments_grid_segment(const struct comp_segment_table *t, uint32_t window_w, uint32_t window_h);
+
+/*!
+ * #3118: the timing one segment's DP is handed.
+ *
+ * On the grid's screen (@p on_grid) it is @p in unchanged — the residual,
+ * the period and the forward horizon are all measured on that screen's
+ * vblanks; a missing period falls back to @p own_period_ns. On any other
+ * screen the residual and the horizon are 0 (they were measured on another
+ * screen's vblanks: the DP keeps its own heuristic) and the period is that
+ * screen's own, @p own_period_ns (0 = unknown).
+ *
+ * @param own_period_ns  The segment screen's own refresh period, 0 = unknown.
+ */
+/*!
+ * #3118: format, for the lifecycle log, what each segment's DP is told: the
+ * session DP (the compositor feeds it), not woven, the forward horizon (the
+ * grid's screen), or horizon 0 and why; and where its period comes from.
+ *
+ * @param grid_k            comp_segments_grid_segment's answer.
+ * @param woven             Parallel to @p t: the segment is woven this frame.
+ * @param own_period_known  Parallel to @p t, or NULL: the screen's own period is known.
+ */
+void
+comp_segments_timing_format(const struct comp_segment_table *t,
+                            uint32_t grid_k,
+                            const bool *woven,
+                            const bool *own_period_known,
+                            char *buf,
+                            size_t size);
+
+static inline struct comp_segments_weave_timing
+comp_segments_weave_timing_for(const struct comp_segments_weave_timing *in, bool on_grid, uint64_t own_period_ns)
+{
+	struct comp_segments_weave_timing out = {0};
+	out.valid = in != NULL && in->valid;
+	if (!out.valid) {
+		return out;
+	}
+	if (on_grid) {
+		out = *in;
+		if (out.display_period_ns == 0) {
+			out.display_period_ns = own_period_ns;
+		}
+		return out;
+	}
+	out.display_period_ns = own_period_ns;
+	return out;
+}
+
 /*!
  * #2245 (ADR-047 Amendment 9): the refresh rate a window is paced at — that of
  * the screen holding most of it (@ref comp_segments_majority over
@@ -1053,6 +1236,56 @@ comp_segments_gated_refresh_hz(float screen_hz,
                                uint64_t chain_adapter_luid,
                                float primary_hz,
                                bool *out_other_adapter);
+
+/*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3 and 4, after a move): the frame
+ * period of a window whose presenting chain can follow it to another screen.
+ * One value in force, @ref hz, updated from each observation of the window's
+ * majority screen:
+ *   - on the head panel: the head panel's rate read at create (rule 3, never
+ *     a re-read of the same monitor);
+ *   - on another screen: that screen's own rate when it is scanned out by the
+ *     adapter the chain lives on, else the head panel's rate (rule 4, through
+ *     @ref comp_segments_gated_refresh_hz; an unknown rate or adapter counts
+ *     as "another").
+ * Pure: the caller reads the OS (rates, adapters) and acts on a change.
+ */
+struct comp_segments_period_follow
+{
+	//! The rate in force, Hz (0 = not seeded yet).
+	float hz;
+	//! The last answer was rule 4's fallback (the screen is on another adapter).
+	bool other_adapter;
+};
+
+/*!
+ * Seed the rate in force without reporting a change (the value the session
+ * was created with). @p hz <= 0 leaves it unseeded.
+ */
+void
+comp_segments_period_follow_seed(struct comp_segments_period_follow *f, float hz);
+
+/*!
+ * One observation. Returns true when the rate in force changed by at least
+ * half a hertz (EnumDisplaySettings reads whole hertz; the caller logs, and
+ * hands the new period to the DPs, the predictor and the tier). Nothing
+ * changes, and false is returned, while the head panel's rate is unknown.
+ *
+ * @param on_head_panel    The window's majority screen is the head panel.
+ * @param head_hz          The head panel's rate read at create (0 = unknown).
+ * @param screen_hz        The majority screen's current rate (0 = unknown).
+ * @param screen_luid      The adapter scanning that screen out (packed, 0 = unknown).
+ * @param chain_luid       The adapter the presenting chain lives on (packed, 0 = unknown).
+ * @param[out] out_old_hz  Optional: the rate in force before this call.
+ */
+bool
+comp_segments_period_follow_update(struct comp_segments_period_follow *f,
+                                   bool on_head_panel,
+                                   float head_hz,
+                                   float screen_hz,
+                                   uint64_t screen_luid,
+                                   uint64_t chain_luid,
+                                   float *out_old_hz);
 
 /*!
  * #2245: the refresh rate of the screen in @p screens whose desktop rect holds

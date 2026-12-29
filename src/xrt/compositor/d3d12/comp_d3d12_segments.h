@@ -157,6 +157,17 @@ struct comp_d3d12_segments_frame
 	//! The app's run-time slot this frame (0 = 2D, 1 = the 3D mode); read
 	//! with @ref screen_entries.
 	uint32_t active_slot;
+	/*!
+	 * #3118: this weave's timing on the window's chain (the values the
+	 * caller handed the session DP, the horizon read once). Every
+	 * non-primary segment DP gets set_frame_timing + set_predicted_scanout
+	 * from it (comp_segments_weave_timing_for): the forward horizon only on
+	 * the screen the chain's vblank grid belongs to
+	 * (comp_segments_grid_segment), 0 elsewhere. No per-screen refresh is
+	 * known on this tier, so a screen off the grid gets period 0 (unknown).
+	 * Zero-init = no timing, as before.
+	 */
+	struct comp_segments_weave_timing weave_timing;
 };
 
 /*!

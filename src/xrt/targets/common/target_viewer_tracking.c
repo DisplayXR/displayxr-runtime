@@ -21,6 +21,7 @@
 
 #include "util/u_rendering_modes.h"
 
+#include "util/u_debug.h"
 #include "util/u_eye_history.h"
 #include "util/u_logging.h"
 #include "util/u_setting.h"
@@ -1653,6 +1654,29 @@ vt_get_tracked_modes(struct xrt_viewer_tracking *vt, uint64_t screen_id, struct 
 	return target_viewer_tracking_tracked_modes(screen_id, out);
 }
 
+/*!
+ * Kill switch for the fitted prediction: 0 = the newest two samples' velocity
+ * again. Read once, in the process that computes the views (the app
+ * in-process, the service for IPC clients); it resolves through the settings
+ * chain, so a persisted value reaches both alike.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(viewer_predict_fit, "DXR_VIEWER_PREDICT_FIT", true)
+
+//! The provider's ring holds measurements at their capture time: predict from the fitted motion.
+static enum u_eye_history_result
+sample_ring(int64_t target_ns, struct xrt_eye_positions *out)
+{
+	if (debug_get_bool_option_viewer_predict_fit()) {
+		return u_eye_history_get_fit(&g_ring, target_ns, out);
+	}
+	static bool logged = false; // one WARN per process; a racing repeat is harmless
+	if (!logged) {
+		logged = true;
+		U_LOG_W("viewer tracking: DXR_VIEWER_PREDICT_FIT=0 - predicting from the newest two samples only.");
+	}
+	return u_eye_history_get(&g_ring, target_ns, out);
+}
+
 static bool
 vt_get_eyes_at(struct xrt_viewer_tracking *vt, uint64_t screen_id, int64_t target_ns, struct xrt_eye_positions *out)
 {
@@ -1682,7 +1706,7 @@ vt_get_eyes_at(struct xrt_viewer_tracking *vt, uint64_t screen_id, int64_t targe
 	}
 	struct xrt_eye_positions e;
 	memset(&e, 0, sizeof(e));
-	if (u_eye_history_get(&g_ring, target_ns, &e) == U_EYE_HISTORY_RESULT_EMPTY) {
+	if (sample_ring(target_ns, &e) == U_EYE_HISTORY_RESULT_EMPTY) {
 		return false;
 	}
 	if (!live) {

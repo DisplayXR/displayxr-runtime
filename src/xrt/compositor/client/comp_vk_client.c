@@ -121,6 +121,18 @@ to_native_compositor(struct xrt_compositor *xc)
 }
 
 
+/*!
+ * What a failed Vulkan call on the app's device means to the caller (#3152): a
+ * lost device ends the session (@ref XRT_ERROR_COMPOSITOR_DEVICE_LOST), anything
+ * else is @p other, the site's own failure code.
+ */
+static xrt_result_t
+xret_from_vk(VkResult ret, xrt_result_t other)
+{
+	return ret == VK_ERROR_DEVICE_LOST ? XRT_ERROR_COMPOSITOR_DEVICE_LOST : other;
+}
+
+
 /*
  *
  * Transition helpers.
@@ -140,7 +152,7 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
 	ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, cmd_buffer);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
-		return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
+		return xret_from_vk(ret, XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS);
 	}
 
 	return XRT_SUCCESS;
@@ -256,7 +268,7 @@ submit_semaphore(struct client_vk_compositor *c, xrt_result_t *out_xret)
 	    VK_NULL_HANDLE);       // fence
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
-		*out_xret = XRT_ERROR_VULKAN;
+		*out_xret = xret_from_vk(ret, XRT_ERROR_VULKAN);
 		return true;
 	}
 
@@ -305,7 +317,7 @@ submit_fence(struct client_vk_compositor *c, xrt_result_t *out_xret)
 		if (ret != VK_SUCCESS) {
 			// This is really bad, log again.
 			U_LOG_E("Could not create and submit a native fence!");
-			*out_xret = XRT_ERROR_VULKAN;
+			*out_xret = xret_from_vk(ret, XRT_ERROR_VULKAN);
 			return true; // If we fail we should still return.
 		}
 	}
@@ -333,8 +345,16 @@ submit_fallback(struct client_vk_compositor *c, xrt_result_t *out_xret)
 		COMP_TRACE_IDENT(device_wait_idle);
 
 		vk_queue_lock(vk->main_queue);
-		vk->vkQueueWaitIdle(vk->main_queue->queue);
+		VkResult idle_ret = vk->vkQueueWaitIdle(vk->main_queue->queue);
 		vk_queue_unlock(vk->main_queue);
+
+		// #3152: nothing the app rendered this frame exists any more, so there
+		// is no frame to commit. Other failures leave the queue usable and
+		// commit as before.
+		if (idle_ret == VK_ERROR_DEVICE_LOST) {
+			*out_xret = XRT_ERROR_COMPOSITOR_DEVICE_LOST;
+			return true;
+		}
 	}
 
 	int64_t profile_t1 = os_monotonic_get_ns();
@@ -529,6 +549,10 @@ client_vk_swapchain_wait_image(struct xrt_swapchain *xsc, int64_t timeout_ns, ui
 				}
 			}
 			return XRT_TIMEOUT;
+		}
+		if (vres < 0) {
+			// #3152: the wait did not happen, so the image is not the app's yet.
+			return xret_from_vk(vres, XRT_ERROR_VULKAN);
 		}
 	}
 #endif
@@ -919,9 +943,13 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 		VkResult ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, c->dcb);
 		if (ret != VK_SUCCESS) {
 			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
-			return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
+			return xret_from_vk(ret, XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS);
 		}
 	}
+
+#if defined(XRT_OS_WINDOWS) && (defined(XRT_HAVE_D3D11) || defined(XRT_HAVE_D3D12))
+	comp_d3d_transparent_presenter_follow_window(c->transparent, &c->xcn->base); // #3134
+#endif
 
 	xrt_result_t xret = XRT_SUCCESS;
 	if (submit_handle(c, sync_handle, &xret)) {
@@ -938,6 +966,11 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 	} else {
 		// Really bad state.
 		return XRT_ERROR_VULKAN;
+	}
+
+	// The session is over; there is nothing to present.
+	if (xret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {
+		return xret;
 	}
 
 #if defined(XRT_OS_WINDOWS) && (defined(XRT_HAVE_D3D11) || defined(XRT_HAVE_D3D12))
@@ -1023,7 +1056,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 			// swapchain, so the service is not left with an orphaned texture for
 			// the rest of the session. destroy() skips the null images/memory.
 			client_vk_swapchain_destroy(&sc->base.base);
-			return XRT_ERROR_VULKAN;
+			return xret_from_vk(ret, XRT_ERROR_VULKAN);
 		}
 
 		VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
@@ -1038,13 +1071,13 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
-			return XRT_ERROR_VULKAN;
+			return xret_from_vk(ret, XRT_ERROR_VULKAN);
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->acquire[i], "client_vk_swapchain acquire command buffer");
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->release[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
-			return XRT_ERROR_VULKAN;
+			return xret_from_vk(ret, XRT_ERROR_VULKAN);
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->release[i], "client_vk_swapchain release command buffer");
 
@@ -1119,13 +1152,13 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		if (ret != VK_SUCCESS) {
 			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
 			vk_cmd_pool_unlock(&c->pool);
-			return XRT_ERROR_VULKAN;
+			return xret_from_vk(ret, XRT_ERROR_VULKAN);
 		}
 		ret = vk->vkEndCommandBuffer(sc->release[i]);
 		if (ret != VK_SUCCESS) {
 			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
 			vk_cmd_pool_unlock(&c->pool);
-			return XRT_ERROR_VULKAN;
+			return xret_from_vk(ret, XRT_ERROR_VULKAN);
 		}
 	}
 	vk_cmd_pool_unlock(&c->pool);

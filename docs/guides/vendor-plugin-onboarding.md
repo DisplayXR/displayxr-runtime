@@ -352,7 +352,7 @@ slot 1 is the entry your `get_property(CONFIGURED_3D_MODE)` answers from your cu
 (sim-display's `OUTPUT`). Which entry slot 1 maps to reaches you through `set_property(OUTPUT_MODE)`
 in your own numbering; mark an entry that needs a restart with `XRT_RENDERING_MODE_FLAG_START_UP_ONLY`
 and put it last. A weaver variant that changes no geometry belongs in the list too when the user
-should pick it per screen: the Leia plug-in's "LeiaSR multi-viewer" entry is one (ADR-066
+should pick it per screen: the Leia plug-in's "Multi-viewer" entry is one (ADR-066
 Amendment 1). A setting that is not a mode (a tuning value) stays a setting. A kind with more
 than two views is an *inspection* kind: stereo apps cannot fill it and fall back to 2D.
 
@@ -449,7 +449,9 @@ That is the whole implementation, and it needs no other new mechanism:
   region granularity;
 - `publish_local_zone_mask` → the runtime hands you a per-pixel wish mask
   **already anchored in panel pixels** (`screen_x/y/w/h`); quantise to your
-  cells and push the region over your sideband channel;
+  cells and push the region over your sideband channel. You get the same mask whatever grid you
+  report, and **you alone** decide what the hardware does with it: a whole-panel lens reduces it to
+  one state here, never the runtime or the app (ADR-027 Decision 6, amendment of 2026-12-29);
 - `process_atlas` → write the packed frame into the canvas, which is already at
   window resolution with your declared tile geometry;
 - `snap_window_rect` → return the nearest placement your lens phase / cell grid

@@ -171,7 +171,7 @@ supports several 3D *kinds* (layouts, weaver variants the user picks between), d
 a further 3D entry: the full list is the sizing envelope, apps still see two slots, and slot 1
 is the entry the screen's 3D mode names (a stored per-screen choice, else your
 `XRT_DEVICE_PROPERTY_CONFIGURED_3D_MODE` answer), switched live. A weaver variant with no
-geometry of its own qualifies (the Leia plug-in's "LeiaSR multi-viewer", ADR-066 Amendment 1). You do
+geometry of its own qualifies (the Leia plug-in's "Multi-viewer", ADR-066 Amendment 1). You do
 not choose the mode apps start in: whatever `active_rendering_mode_index` you set, the runtime
 starts every app in mode 1 right after the trim and calls your `set_property(OUTPUT_MODE, 1)`
 (ADR-065 Amendment 1; only a developer pin, `OUTPUT_MODE_PINNED`, keeps yours). The runtime enforces the contract

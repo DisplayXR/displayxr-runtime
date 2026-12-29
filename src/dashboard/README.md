@@ -426,7 +426,7 @@ lines, the scope and command-line notes, the catalog detail and the removal sent
 
   `MULTI_VIEWER` is also an alias since [ADR-066 Amendment 1](../../docs/adr/ADR-066-live-display-driver-settings-envelope-sizing.md#amendment-1-2026-11-25-leiasr-multi-viewer-is-a-declared-3d-entry):
   on a Windows Leia screen whose SR runtime can weave for several viewers, the plug-in declares
-  "LeiaSR multi-viewer" as its own 3D mode, so the choice is offered per screen as a 3D mode, and
+  "Multi-viewer" as its own 3D mode (next to "Default (primary viewer)"), so the choice is offered per screen as a 3D mode, and
   `on` only makes that entry the default of a screen with no stored choice (which the runtime
   applies live). Elsewhere it is the start-up driver setting it always was.
 

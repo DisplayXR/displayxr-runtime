@@ -2469,8 +2469,8 @@ oxr_session_poll(struct oxr_logger *log, struct oxr_session *sess)
 	oxr_session_mode_observed_poll(log, sess);
 #endif
 
-	// In-process device loss (XRT_ERROR_COMPOSITOR_DEVICE_LOST, armed from
-	// xrWaitFrame): the transition the out-of-process path gets from
+	// Device loss (XRT_ERROR_COMPOSITOR_DEVICE_LOST, armed by
+	// oxr_session_device_lost from whichever call hit it): the transition the out-of-process path gets from
 	// XRT_SESSION_EVENT_LOSS_PENDING. Once, and never over EXITING.
 	if (sess->runtime_loss_pending) {
 		sess->runtime_loss_pending = false;
@@ -2630,7 +2630,13 @@ skip_macos_pump:
 			    log, sess, XR_SESSION_STATE_LOSS_PENDING,
 			    time_state_monotonic_to_ts_ns(sess->sys->inst->timekeeping, xse.loss_pending.loss_time_ns));
 			break;
-		case XRT_SESSION_EVENT_LOST: sess->has_lost = true; break;
+		case XRT_SESSION_EVENT_LOST:
+			// Logged here: the calls that fail because of it are quiet.
+			if (!sess->has_lost) {
+				oxr_warn(log, "The service reported the session lost");
+			}
+			sess->has_lost = true;
+			break;
 		case XRT_SESSION_EVENT_DISPLAY_REFRESH_RATE_CHANGE:
 #ifdef OXR_HAVE_FB_display_refresh_rate
 			oxr_event_push_XrEventDataDisplayRefreshRateChangedFB( //
@@ -7506,20 +7512,8 @@ do_wait_frame_and_checks(struct oxr_logger *log,
 		// until it has drained the event and ended the session.
 		return XR_ERROR_RUNTIME_FAILURE;
 	}
-	// The in-process compositor's presenting device was removed or reset.
-	// Unlike the window-closed case this IS a lost session: flag it (every
-	// later frame/session call then returns XR_ERROR_SESSION_LOST through
-	// OXR_VERIFY_SESSION_NOT_LOST) and let the next xrPollEvent queue the
-	// LOSS_PENDING transition, so the app destroys and recreates the session.
-	// Not OXR_CHECK_XRET: that would report XR_ERROR_INSTANCE_LOST.
-	if (xret == XRT_ERROR_COMPOSITOR_DEVICE_LOST) {
-		if (!sess->has_lost) {
-			sess->runtime_loss_pending = true;
-			sess->has_lost = true;
-			oxr_warn(log, "The compositor's graphics device was lost — the session is lost");
-		}
-		return XR_ERROR_SESSION_LOST;
-	}
+	// A removed or reset presenting device, unlike the closed window, IS a lost
+	// session: OXR_CHECK_XRET maps it (oxr_session_device_lost).
 	OXR_CHECK_XRET(log, sess, xret, xrt_comp_wait_frame);
 
 	if (frame_id < 0) {

@@ -257,7 +257,11 @@ submit(conv_core *c,
        uint32_t h = 32,
        uint32_t flags = 0,
        bool conv_set = false,
-       float conv = 0.0f)
+       float conv = 0.0f,
+       const float *active = nullptr,
+       float rect_w_m = 0.30f,
+       float rect_h_m = 0.20f,
+       float strength = 0.0f)
 {
 	conv_submit_layout lay{};
 	lay.image_count = 1;
@@ -275,10 +279,14 @@ submit(conv_core *c,
 	fr.source_time = (int64_t)now_ns();
 	fr.frame_flags = flags;
 	fr.rect_valid = true;
-	fr.rect_w_m = 0.30f;
-	fr.rect_h_m = 0.20f;
+	fr.rect_w_m = rect_w_m;
+	fr.rect_h_m = rect_h_m;
+	if (active != nullptr) {
+		std::memcpy(fr.active, active, sizeof(fr.active));
+	}
 	fr.convergence_set = conv_set;
 	fr.convergence_rel01 = conv;
+	fr.strength = strength;
 	uint64_t fid = 0;
 	return conv_core_stream_commit_submit(c, sid, slot.slot, &fr, &fid) == XRT_SUCCESS;
 }
@@ -1096,6 +1104,87 @@ TEST_CASE("stream: a provider declaring AUTO_CONVERGENCE owns AUTO; no runtime o
 	}
 }
 
+TEST_CASE("stream: metric depth hands an OWN_METRIC_BUDGET provider the app's strength (leia-conversion#66)",
+          "[conv_lanes]")
+{
+	// The fake's METRIC depth is a 1..2 m ramp, shown on a 0.15 m rect: once
+	// frame 1 has published that range, the budget rule's natural disparity
+	// is over its cap, so its strength is 2.0. Before the fix every non-legacy
+	// provider received that 2.0 (times the app's strength) in
+	// params.strength; one that applies its own metric relief applied the
+	// scene's range twice. A provider declaring OWN_METRIC_BUDGET receives the
+	// app's strength as is.
+	for (const bool own : {false, true}) {
+		CAPTURE(own);
+		conv_fake_provider f;
+		conv_fake_init(&f, own ? "own-metric" : "plain");
+		conv_fake_cap *c = conv_fake_add_cap(&f, 4, XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_LANE_STREAM,
+		                                     XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH,
+		                                     own ? XRT_CONV_CAP_OWN_METRIC_BUDGET : 0u);
+		c->warm_ms = 0;
+		c->convert_ms = 1;
+		c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+		{
+			conv_core_config cfg{};
+			cfg.alloc.alloc = cpu_alloc;
+			cfg.alloc.free = cpu_free;
+			cfg.prewarm_on = CONV_PREWARM_FIRST_CREATE;
+			cfg.prewarm_task_mask = 1ull << 63;
+			cfg.rear_cap_m = -1.0f;
+			cfg.tick_ms = 10;
+			conv_core *core = nullptr;
+			REQUIRE(conv_core_create(&cfg, &core) == XRT_SUCCESS);
+			conv_provider_desc pd{};
+			pd.id = f.id;
+			pd.probe_order = 100;
+			pd.enabled = true;
+			pd.iface = &f.iface;
+			pd.inst = conv_fake_inst(&f);
+			REQUIRE(conv_core_add_provider(core, &pd) >= 0);
+
+			// Depth out too, so S6 measures the range (p05 / p95) of each result.
+			auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH, 2);
+			conv_stream_options opts{};
+			opts.eyes_dp = -1;
+			xrt_conv_wire_stream_created cr{};
+			REQUIRE(conv_core_stream_create(core, 1, &d, &opts, &cr) == XRT_SUCCESS);
+			REQUIRE(wait_until(
+			    [&] {
+				    return conv_core_task_state(core, XRT_CONV_TASK_VIEWS_MONO) == XRT_CONV_STATE_READY;
+			    },
+			    3000));
+
+			auto one = [&](float app_strength) {
+				const uint64_t before = stats(core, cr.stream_id).converted;
+				REQUIRE(submit(core, cr.stream_id, 64, 32, 0, false, 0.0f, nullptr, 0.15f, 0.10f,
+				               app_strength));
+				REQUIRE(wait_until([&] { return stats(core, cr.stream_id).converted > before; }, 3000));
+				conv_result r{};
+				REQUIRE(wait_until(
+				    [&] {
+					    return conv_core_stream_acquire(core, cr.stream_id, false, &r) ==
+					           XRT_SUCCESS;
+				    },
+				    3000));
+				conv_core_stream_release(core, cr.stream_id, r.ring_slot);
+				return f.last_params.strength;
+			};
+			// Frame 1 has no range yet: the affine rule, the app's strength either way.
+			CHECK(close_to(one(0.0f), 1.0, 1e-6));
+			for (int i = 0; i < 3; i++) {
+				CAPTURE(i);
+				CHECK(close_to(one(0.0f), own ? 1.0 : 2.0, 1e-5));
+				CHECK(close_to(one(0.5f), own ? 0.5 : 1.0, 1e-5));
+			}
+
+			REQUIRE(conv_core_stream_destroy(core, cr.stream_id) == XRT_SUCCESS);
+			conv_core_destroy(&core);
+		}
+		CHECK(g_live_images.load() == 0);
+		conv_fake_fini(&f);
+	}
+}
+
 TEST_CASE("stream: rebinding on a terminal FAILED is signalled by discontinuity", "[conv_lanes]")
 {
 	conv_fake_provider fa, fb;
@@ -1406,6 +1495,72 @@ TEST_CASE("pipeline: compose golden (stages, outputs, provisional, view limits)"
 	CHECK_FALSE(p.provisional);
 	req.view_count = 5; // above this row's max_views (G2)
 	CHECK(conv_pipeline_compose(&req, &views, false, true, &p) == XRT_ERROR_FEATURE_NOT_SUPPORTED);
+}
+
+TEST_CASE("pipeline: a letterbox crop is the provider's screen, and the echoed rect", "[conv_lanes]")
+{
+	// A 3:2 picture pillarboxed in a 16:9 rect (0.344 x 0.1935 m), with an
+	// uneven crop: columns 150..1770 of 1920, rows 0..1000 of 1080. The
+	// provider converts only that area, so its screen and the rect the
+	// viewpoints are resolved against must be that area, not the whole rect.
+	conv_fake_provider f;
+	conv_fake_init(&f, "depth-only");
+	conv_fake_cap *c =
+	    conv_fake_add_cap(&f, 2, XRT_CONV_TASK_DEPTH_VIDEO, XRT_CONV_LANE_STREAM, XRT_CONV_OUT_DEPTH, 0);
+	c->state = XRT_CONV_STATE_READY;
+	c->cap.depth_kind = XRT_CONV_DEPTH_METRIC;
+	const float W = 0.344f, H = 0.1935f;
+	const float active[4] = {150.0f / 1920.0f, 0.0f, 1770.0f / 1920.0f, 1000.0f / 1080.0f};
+	const double aw = W * (1620.0 / 1920.0), ah = H * (1000.0 / 1080.0);
+	const double cx = ((active[0] + active[2]) * 0.5 - 0.5) * W; // 0: centred horizontally
+	const double cy = -((active[1] + active[3]) * 0.5 - 0.5) * H; // bottom cut: centre moves up
+	{
+		Core core(true);
+		REQUIRE(core.add(f, 100) >= 0);
+		auto d = stream_desc(XRT_CONV_TASK_VIEWS_MONO, XRT_CONV_OUT_VIEWS | XRT_CONV_OUT_DEPTH, 2);
+		xrt_conv_wire_stream_created cr{};
+		REQUIRE(conv_core_stream_create(core.c, 1, &d, nullptr, &cr) == XRT_SUCCESS);
+
+		REQUIRE(submit(core.c, cr.stream_id, 64, 32, 0, false, 0.0f, active, W, H));
+		conv_result r{};
+		REQUIRE(wait_until(
+		    [&] { return conv_core_stream_acquire(core.c, cr.stream_id, true, &r) == XRT_SUCCESS; }, 2000));
+		// What the provider was told.
+		CHECK(close_to(f.last_params.rect_width_m, aw, 1e-6));
+		CHECK(close_to(f.last_params.rect_height_m, ah, 1e-6));
+		{
+			std::lock_guard<std::mutex> lk(core.vs.m);
+			REQUIRE(core.vs.calls >= 1);
+			CHECK(close_to(core.vs.last.rect_width_m, aw, 1e-6));
+			CHECK(close_to(core.vs.last.rect_height_m, ah, 1e-6));
+		}
+		// The echo: the active area, and the crop itself unchanged.
+		CHECK(close_to(r.rect_size[0], aw, 1e-6));
+		CHECK(close_to(r.rect_size[1], ah, 1e-6));
+		CHECK(close_to(r.rect_center[0], cx, 1e-6));
+		CHECK(close_to(r.rect_center[1], cy, 1e-6));
+		CHECK(cy > 0.0);
+		CHECK(close_to(r.active[0], active[0], 1e-7));
+		CHECK(close_to(r.active[3], active[3], 1e-7));
+		conv_core_stream_release(core.c, cr.stream_id, r.ring_slot);
+
+		// No crop: the whole rect, as before.
+		REQUIRE(submit(core.c, cr.stream_id, 64, 32, 0, false, 0.0f, nullptr, W, H));
+		conv_result r2{};
+		REQUIRE(wait_until(
+		    [&] {
+			    return conv_core_stream_acquire(core.c, cr.stream_id, true, &r2) == XRT_SUCCESS &&
+			           r2.frame_id != r.frame_id;
+		    },
+		    2000));
+		CHECK(close_to(f.last_params.rect_width_m, W, 1e-6));
+		CHECK(close_to(r2.rect_size[0], W, 1e-6));
+		CHECK(close_to(r2.rect_size[1], H, 1e-6));
+		CHECK(close_to(r2.rect_center[1], 0.0, 1e-7));
+		conv_core_stream_release(core.c, cr.stream_id, r2.ring_slot);
+		REQUIRE(conv_core_stream_destroy(core.c, cr.stream_id) == XRT_SUCCESS);
+	}
+	conv_fake_fini(&f);
 }
 
 TEST_CASE("pipeline: DEPTH provider + reference view synthesis serves VIEWS_MONO", "[conv_lanes]")
@@ -1789,6 +1944,83 @@ TEST_CASE("policy: budget from the range for METRIC kinds only; affine is streng
 		CHECK(close_to(o.budget, CONV_POLICY_BUDGET_DEFAULT * 0.8 * 0.5, 1e-7));
 		CHECK(close_to(o.rear_cap_m, 0.05, 1e-7));
 	}
+}
+
+TEST_CASE("policy: metric strength reaches an OWN_METRIC_BUDGET provider once, not twice (leia-conversion#66)",
+          "[conv_lanes]")
+{
+	// A 0.34 m wide display at 0.6 m. For METRIC depth the budget rule's
+	// strength is natural / default: the scene's real range is already in it.
+	// A provider that turns that range into relief itself and then multiplies
+	// by params.strength applies the metric amount twice; it declares
+	// XRT_CONV_CAP_OWN_METRIC_BUDGET and receives the app's strength as is.
+	auto metric = [](float zn, float zf) {
+		xrt_conv_depth_info d{};
+		d.kind = XRT_CONV_DEPTH_METRIC;
+		d.range_p05 = zn;
+		d.range_p95 = zf;
+		return d;
+	};
+	const xrt_conv_depth_info indoor = metric(0.8f, 3.0f);
+	const xrt_conv_depth_info outdoor = metric(5.0f, 1e9f); // 5 m to (effectively) infinity
+	const double k = CONV_POLICY_NOMINAL_IPD_M * 0.6 / 0.34;
+	const double nat_in = k * (1.0 / 0.8 - 1.0 / 3.0);  // 0.1019: over the cap
+	const double nat_out = k * (1.0 / 5.0 - 1.0 / 1e9); // 0.0222
+	const double cap = CONV_POLICY_BUDGET_DEFAULT * CONV_POLICY_BUDGET_METRIC_MAX_FACTOR;
+	const double expect_in = (nat_in > cap ? cap : nat_in) / CONV_POLICY_BUDGET_DEFAULT; // 2.0
+	const double expect_out = nat_out / CONV_POLICY_BUDGET_DEFAULT;                      // 0.926
+	REQUIRE(close_to(expect_in, 2.0, 1e-6));
+	REQUIRE(close_to(expect_out, 0.92647, 1e-4));
+
+	struct Case
+	{
+		const xrt_conv_depth_info *last;
+		double budget_strength;
+	};
+	for (const Case &cs : {Case{&indoor, expect_in}, Case{&outdoor, expect_out}}) {
+		for (const float app : {1.0f, 0.5f, 0.0f}) {
+			CAPTURE(cs.budget_strength, app);
+			const float app_eff = app > 0.0f ? app : 1.0f;
+			conv_policy_budget_in in{};
+			in.depth_kind = XRT_CONV_DEPTH_METRIC;
+			in.last = cs.last;
+			in.strength = app;
+			in.rear_cap_m = -1.0f;
+			in.viewer_distance_m = 0.6f;
+			in.display_width_m = 0.34f;
+			conv_policy_budget_out o{};
+			conv_policy_budget(&in, &o);
+			REQUIRE(o.source == CONV_BUDGET_SRC_METRIC_RANGE);
+
+			// A plain non-legacy provider: the budget's strength, NOT the
+			// app's (this is what the double scaling consumed).
+			const float plain = conv_policy_provider_strength(&o, app, XRT_CONV_DEPTH_METRIC, false, 0u);
+			CHECK(close_to(plain, cs.budget_strength * app_eff, 1e-5));
+			CHECK_FALSE(close_to(plain, app_eff, 1e-3));
+			// OWN_METRIC_BUDGET: the app's strength as is; the budget (for
+			// logging and composed views) is unchanged.
+			const float own = conv_policy_provider_strength(&o, app, XRT_CONV_DEPTH_METRIC, false,
+			                                                XRT_CONV_CAP_OWN_METRIC_BUDGET);
+			CHECK(own == app_eff);
+			CHECK(close_to(o.budget, cs.budget_strength * app_eff * CONV_POLICY_BUDGET_DEFAULT, 1e-6));
+			// METRIC_INVERSE counts as metric too.
+			CHECK(conv_policy_provider_strength(&o, app, XRT_CONV_DEPTH_METRIC_INVERSE, false,
+			                                    XRT_CONV_CAP_OWN_METRIC_BUDGET) == app_eff);
+			// Legacy units: the app's strength, as before.
+			CHECK(conv_policy_provider_strength(&o, app, XRT_CONV_DEPTH_METRIC, true, 0u) == app_eff);
+		}
+	}
+
+	// Affine depth: the flag changes nothing (the budget's strength stays,
+	// including a validated hint).
+	conv_policy_budget_out a{};
+	a.strength = 0.4f;
+	CHECK(conv_policy_provider_strength(&a, 0.8f, XRT_CONV_DEPTH_AFFINE_INVERSE, false,
+	                                    XRT_CONV_CAP_OWN_METRIC_BUDGET) == 0.4f);
+	CHECK(conv_policy_provider_strength(&a, 0.8f, XRT_CONV_DEPTH_AFFINE_INVERSE, false, 0u) == 0.4f);
+	// A non-finite app strength reads as 1.
+	CHECK(conv_policy_provider_strength(&a, NAN, XRT_CONV_DEPTH_METRIC, false, XRT_CONV_CAP_OWN_METRIC_BUDGET) ==
+	      1.0f);
 }
 
 TEST_CASE("policy: viewpoints — explicit rebased, tracked N eyes, nominal when stale", "[conv_lanes]")

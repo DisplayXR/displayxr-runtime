@@ -56,6 +56,10 @@ struct seg_screen_state
 	int encoding_latched;                   //!< last atlas encoding declared, -1 = none.
 	int transparent_latched;                //!< last transparency (bit 0 bg, bit 1 client presents), -1 = none.
 	int mode_sent;                          //!< last 2D/3D mode sent, -1 = none.
+	//! #3118: what @ref dp was last told through set_transparency_active
+	//! (comp_lazy_transparency_dp_latch; 0 = nothing, i.e. active by contract).
+	int transparency_active_sent;
+	bool transparency_slot_logged;          //!< the "no set_transparency_active slot" WARN was written for @ref dp
 	bool uncovered;                         //!< #2247: the window had wholly left this screen.
 	//! #2671: the window's part on this screen was hidden at the last set_display_mode.
 	bool vis_hidden;
@@ -87,6 +91,7 @@ struct comp_d3d11_segments
 	struct seg_screen_state st[COMP_SEGMENTS_MAX_SCREENS];
 
 	struct comp_segment_table table;
+	uint32_t window_w, window_h; //!< the client size @ref table was cut from
 	struct comp_segments_lifecycle lc;
 	//! #2247: a screen's lens wish goes 2D only after it has been uncovered for the hand-off dwell.
 	struct comp_segments_cover_dwell cover;
@@ -139,6 +144,17 @@ struct comp_d3d11_segments
 	bool have_logged_table;
 	bool logged_split;
 	struct comp_segment_table logged_table;
+
+	/*!
+	 * #3118: the segment of @ref table whose screen the window's vblank grid
+	 * belongs to (comp_segments_grid_segment), UINT32_MAX = none. Set by
+	 * every update, read by the record that follows on the same thread.
+	 */
+	uint32_t grid_k;
+	//! #3118: the per-screen timing WARN was written (once per manager).
+	bool timing_logged;
+	//! #3118: the grid's screen at the last log (0 = none), for change-only INFO.
+	uint64_t timing_grid_screen;
 };
 
 
@@ -233,6 +249,8 @@ dp_release(struct comp_d3d11_segments *segs, uint32_t i)
 	st->encoding_latched = -1;
 	st->transparent_latched = -1;
 	st->mode_sent = -1;
+	st->transparency_active_sent = 0;
+	st->transparency_slot_logged = false;
 	st->uncovered = false;
 	st->tolerates_resample = false;
 	st->has_hwnd = false;
@@ -301,6 +319,8 @@ dp_install(struct comp_d3d11_segments *segs, uint32_t i, struct xrt_display_proc
 	st->encoding_latched = -1;
 	st->transparent_latched = -1;
 	st->mode_sent = -1;
+	st->transparency_active_sent = 0;
+	st->transparency_slot_logged = false;
 	st->uncovered = false;
 	if (dp == nullptr) {
 		crop_destroy(&st->crop);
@@ -847,6 +867,7 @@ comp_d3d11_segments_create(void *d3d11_device)
 		return nullptr;
 	}
 	segs->device = static_cast<ID3D11Device *>(d3d11_device);
+	segs->grid_k = UINT32_MAX; // #3118: no table yet, no grid screen
 	os_mutex_init(&segs->dp_mutex);
 	comp_segments_lifecycle_init(&segs->lc, 0, 0);
 	comp_segments_cover_dwell_init(&segs->cover, 0);
@@ -1280,6 +1301,9 @@ comp_d3d11_segments_update(struct comp_d3d11_segments *segs,
 	}
 
 	comp_segments_compute(window_desktop, canvas, segs->screens, segs->screen_count, &segs->table);
+	segs->window_w = window_desktop->w;
+	segs->window_h = window_desktop->h;
+	segs->grid_k = comp_segments_grid_segment(&segs->table, window_desktop->w, window_desktop->h); // #3118
 	// #2247: advance each screen's lens dead band (the hand-off's dwell).
 	(void)comp_segments_cover_dwell_update(&segs->cover, &segs->table, segs->screens, segs->screen_count,
 	                                       os_monotonic_get_ns());
@@ -1351,6 +1375,96 @@ comp_d3d11_segments_update(struct comp_d3d11_segments *segs,
 	// path sends: keep it while another screen (or nobody) holds the window,
 	// even with the window back on the primary alone (until the hand-back).
 	return split || segs->primary_windowless;
+}
+
+/*
+ * #3118: segment k's own refresh period (#2245: its OS monitor's rate, matched
+ * by the screen's centre), 0 = unknown or not handed.
+ */
+static uint64_t
+seg_own_period_ns(const struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f, uint32_t k)
+{
+	const struct comp_segment *g = &segs->table.seg[k];
+	if (f->rate_screens == nullptr || f->rate_hz == nullptr || g->screen_index >= segs->screen_count) {
+		return 0;
+	}
+	const float hz = comp_segments_screen_refresh_hz(&segs->screens[g->screen_index].desktop, f->rate_screens,
+	                                                 f->rate_hz, f->rate_count);
+	return hz > 0.0f ? (uint64_t)((double)U_TIME_1S_IN_NS / (double)hz) : 0;
+}
+
+/*
+ * #2245 + #3118: hand a NON-primary segment's DP its timing for this weave,
+ * right before its process_atlas. With the caller's weave timing: the chain's
+ * residual and forward horizon on the grid's screen, 0 on every other one
+ * (measured on another screen's vblanks), each with its own period. Without
+ * it: the screen's own period only, as #2245 shipped.
+ */
+static void
+seg_feed_timing(const struct comp_d3d11_segments *segs,
+                const struct comp_d3d11_segments_frame *f,
+                uint32_t k,
+                struct xrt_display_processor_d3d11 *dp)
+{
+	const uint64_t own = seg_own_period_ns(segs, f, k);
+	if (!f->weave_timing.valid) {
+		if (own > 0) {
+			xrt_display_processor_d3d11_set_frame_timing(dp, 0, own);
+		}
+		return;
+	}
+	const struct comp_segments_weave_timing tm =
+	    comp_segments_weave_timing_for(&f->weave_timing, k == segs->grid_k, own);
+	xrt_display_processor_d3d11_set_frame_timing(dp, tm.measured_weave_ns, tm.display_period_ns);
+	xrt_display_processor_d3d11_set_predicted_scanout(dp, tm.predicted_scanout_ns);
+}
+
+/*
+ * #3118: say, once per manager, what each woven segment DP is told, and at
+ * INFO whenever the grid's screen changes (a drag across a seam). Never per
+ * frame.
+ */
+static void
+seg_log_timing(struct comp_d3d11_segments *segs, const struct comp_d3d11_segments_frame *f, const bool *weave)
+{
+	if (!f->weave_timing.valid) {
+		return;
+	}
+	const struct comp_segment_table *t = &segs->table;
+	bool any_segment_dp = false;
+	for (uint32_t k = 0; k < t->count; k++) {
+		any_segment_dp = any_segment_dp || (weave[k] && !t->seg[k].is_primary);
+	}
+	if (!any_segment_dp) {
+		return;
+	}
+	const uint64_t grid_screen = segs->grid_k < t->count ? t->seg[segs->grid_k].screen_id : 0;
+	if (segs->timing_logged && grid_screen == segs->timing_grid_screen) {
+		return;
+	}
+	bool own_known[COMP_SEGMENTS_MAX] = {};
+	for (uint32_t k = 0; k < t->count && k < COMP_SEGMENTS_MAX; k++) {
+		own_known[k] = seg_own_period_ns(segs, f, k) > 0;
+	}
+	char buf[1024];
+	comp_segments_timing_format(t, segs->grid_k, weave, own_known, buf, sizeof(buf));
+	if (!segs->timing_logged) {
+		segs->timing_logged = true;
+		U_LOG_W("segments: per-screen DPs receive the runtime's weave timing (#3118) -%s", buf);
+	} else {
+		U_LOG_I("segments: the window's vblank grid moved (#3118) -%s", buf);
+	}
+	segs->timing_grid_screen = grid_screen;
+}
+
+extern "C" struct comp_segments_weave_timing
+comp_d3d11_segments_primary_timing(const struct comp_d3d11_segments *segs, const struct comp_segments_weave_timing *in)
+{
+	if (segs == nullptr || in == nullptr) {
+		return in != nullptr ? *in : comp_segments_weave_timing{};
+	}
+	const bool on_grid = segs->grid_k < segs->table.count && segs->table.seg[segs->grid_k].is_primary;
+	return comp_segments_weave_timing_for(in, on_grid, in->display_period_ns);
 }
 
 extern "C" bool
@@ -1472,6 +1586,7 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 	 * inside them); the back buffer is re-bound before every DP because a DP
 	 * may leave another target bound.
 	 */
+	seg_log_timing(segs, f, weave);
 	bool any_woven = false;
 	for (uint32_t pass = 0; pass < 2; pass++) {
 		for (uint32_t k = 0; k < t->count; k++) {
@@ -1505,6 +1620,27 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 					st->transparent_latched = transparency;
 					xrt_display_processor_d3d11_set_transparent_background(
 					    dp, f->transparent_background, f->client_presents);
+					// A re-declared background is followed by the verdict again.
+					st->transparency_active_sent = 0;
+				}
+				// #3118: lazy transparency, the session's verdict (the
+				// content's, not this DP's): on change, and before the
+				// first weave of a DP that has just been installed.
+				{
+					const enum comp_lazy_transparency_verdict v =
+					    f->client_presents ? COMP_LAZY_TRANSPARENCY_UNMANAGED
+					                       : f->transparency_active;
+					bool active = true;
+					if (comp_lazy_transparency_dp_latch(&st->transparency_active_sent, v,
+					                                    &active) &&
+					    !xrt_display_processor_d3d11_set_transparency_active(dp, active) &&
+					    !st->transparency_slot_logged) {
+						st->transparency_slot_logged = true;
+						U_LOG_W(
+						    "segments: screen 0x%016llx's DP has no set_transparency_active "
+						    "slot - its transparency work stays active",
+						    (unsigned long long)g->screen_id);
+					}
 				}
 				if (st->mode_sent != (int)segs->mode_3d) {
 					st->mode_sent = (int)segs->mode_3d;
@@ -1523,17 +1659,10 @@ comp_d3d11_segments_record(struct comp_d3d11_segments *segs, const struct comp_d
 						    (unsigned long long)g->screen_id, grid[k].cols, grid[k].rows);
 					}
 				}
-				// #2245: this screen's frame period, not the primary's.
-				if (f->rate_screens != nullptr && f->rate_hz != nullptr &&
-				    g->screen_index < segs->screen_count) {
-					const float hz =
-					    comp_segments_screen_refresh_hz(&segs->screens[g->screen_index].desktop,
-					                                    f->rate_screens, f->rate_hz, f->rate_count);
-					if (hz > 0.0f) {
-						xrt_display_processor_d3d11_set_frame_timing(
-						    dp, 0, (uint64_t)((double)U_TIME_1S_IN_NS / (double)hz));
-					}
-				}
+				// #2245: this screen's frame period, not the primary's; #3118:
+				// and the chain's residual + forward horizon on the grid's
+				// screen only.
+				seg_feed_timing(segs, f, k, dp);
 				// Phase only where window px ARE device px; a resampled
 				// screen's origin is in the wrong units (and only a
 				// resample-tolerant DP weaves there, which has no phase).
@@ -1836,6 +1965,66 @@ comp_d3d11_segments_snap_dp(struct comp_d3d11_segments *segs,
 		return nullptr; // the primary: the session's own DP snaps
 	}
 	return segs->st[oi].dp; // NULL if retired meanwhile: the caller falls back
+}
+
+extern "C" void
+comp_d3d11_segments_preview_pick(const struct comp_d3d11_segments *segs, struct comp_d3d11_segments_preview *out)
+{
+	memset(out, 0, sizeof(*out)); // COMP_SEGMENTS_PREVIEW_SESSION_DP
+	if (segs == nullptr || !segs->enabled) {
+		return;
+	}
+	const struct comp_segment_table *t = &segs->table;
+	bool woven[COMP_SEGMENTS_MAX] = {};
+	bool holds[COMP_SEGMENTS_MAX] = {};
+	for (uint32_t k = 0; k < t->count; k++) {
+		const struct comp_segment *g = &t->seg[k];
+		if (g->is_primary) {
+			holds[k] = !segs->primary_windowless && !segs->primary_origin_fed;
+		} else if (g->screen_index < segs->screen_count) {
+			const struct seg_screen_state *st = &segs->st[g->screen_index];
+			woven[k] = comp_segments_decide(st->dp != nullptr, st->tolerates_resample, g->screen_1to1) ==
+			           COMP_SEG_RENDER_WEAVE;
+			holds[k] = st->has_hwnd;
+		}
+	}
+	uint32_t k = UINT32_MAX;
+	out->src = comp_segments_preview_pick(t, woven, holds, &k);
+	if (k == UINT32_MAX) {
+		return;
+	}
+	const struct comp_segment *g = &t->seg[k];
+	out->screen_id = g->screen_id;
+	out->segment = g->window_rect;
+	out->window_w = segs->window_w;
+	out->window_h = segs->window_h;
+	if (g->is_primary) {
+		// Off the split path the session DP's canvas is the whole window.
+		out->segment_canvas = segs->primary_windowless || (segs->primary_origin_fed && segs->logged_split);
+	} else if (g->screen_index < segs->screen_count) {
+		out->segment_canvas = !segs->st[g->screen_index].has_hwnd;
+	}
+}
+
+extern "C" bool
+comp_d3d11_segments_get_background_preview(struct comp_d3d11_segments *segs,
+                                           const struct comp_d3d11_segments_preview *pick,
+                                           struct comp_segments_preview_gen *gen,
+                                           struct xrt_dp_background_preview *out_preview)
+{
+	if (segs == nullptr || pick->src != COMP_SEGMENTS_PREVIEW_SEGMENT_DP) {
+		return false;
+	}
+	bool ok = false;
+	os_mutex_lock(&segs->dp_mutex);
+	const int i = screen_index_of(segs, pick->screen_id);
+	if (i >= 0 && segs->st[i].dp != nullptr) {
+		comp_segments_preview_gen_ask(gen, pick->screen_id, segs->st[i].dp);
+		// False for a plug-in without the slot.
+		ok = xrt_display_processor_d3d11_get_background_preview(segs->st[i].dp, out_preview);
+	}
+	os_mutex_unlock(&segs->dp_mutex);
+	return ok;
 }
 
 extern "C" bool

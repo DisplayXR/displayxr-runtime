@@ -206,10 +206,21 @@ comp_segments_cover_dwell_update(struct comp_segments_cover_dwell *d,
 	if (screen_count > COMP_SEGMENTS_MAX_SCREENS) {
 		screen_count = COMP_SEGMENTS_MAX_SCREENS;
 	}
+	// A table with a segment carries coverage; an empty one does not (the
+	// session's own wish, and no screen counts as evaluated).
+	const bool have_coverage = t != NULL && t->count > 0;
 	uint32_t changed = 0;
 	for (uint32_t i = 0; i < screen_count; i++) {
 		const bool was_uncovered = d->uncovered[i];
-		if (comp_segments_screen_covered(t, screens[i].id)) {
+		const bool covered = comp_segments_screen_covered(t, screens[i].id);
+		if (have_coverage && !d->seen[i]) {
+			// #3118: the first evaluation takes the geometric truth at once.
+			// The dwell guards a leave of a screen the window covered under
+			// this state; a screen it never covered has nothing to keep.
+			d->seen[i] = true;
+			d->pending[i] = false;
+			d->uncovered[i] = !covered;
+		} else if (covered) {
 			// Covered: at once, cancelling any pending 2D.
 			d->pending[i] = false;
 			d->uncovered[i] = false;
@@ -714,6 +725,138 @@ comp_segments_majority(const struct comp_segment_table *t)
 	return best;
 }
 
+enum comp_segments_preview_src
+comp_segments_preview_pick(const struct comp_segment_table *t,
+                           const bool *woven,
+                           const bool *holds_window,
+                           uint32_t *out_k)
+{
+	uint32_t m = comp_segments_majority(t);
+	// The window's holder first: its capture follows the window, and inside the
+	// hand-off's dead band it is not the majority screen's DP.
+	for (uint32_t k = 0; holds_window != NULL && t != NULL && k < t->count && k < COMP_SEGMENTS_MAX; k++) {
+		if (holds_window[k] && (t->seg[k].is_primary || (woven != NULL && woven[k]))) {
+			m = k;
+			break;
+		}
+	}
+	if (out_k != NULL) {
+		*out_k = m;
+	}
+	if (m == UINT32_MAX || t->seg[m].is_primary) {
+		return COMP_SEGMENTS_PREVIEW_SESSION_DP;
+	}
+	return woven != NULL && woven[m] ? COMP_SEGMENTS_PREVIEW_SEGMENT_DP : COMP_SEGMENTS_PREVIEW_NONE;
+}
+
+void
+comp_segments_preview_to_window(const struct comp_seg_rect *seg, uint32_t window_w, uint32_t window_h, float uv[4])
+{
+	if (seg == NULL || uv == NULL || window_w == 0 || window_h == 0) {
+		return;
+	}
+	if (!(uv[2] > uv[0]) || !(uv[3] > uv[1])) {
+		uv[0] = 0.0f;
+		uv[1] = 0.0f;
+		uv[2] = 1.0f;
+		uv[3] = 1.0f;
+	}
+	const float w = (float)window_w;
+	const float h = (float)window_h;
+	uv[0] = ((float)seg->x + uv[0] * (float)seg->w) / w;
+	uv[1] = ((float)seg->y + uv[1] * (float)seg->h) / h;
+	uv[2] = ((float)seg->x + uv[2] * (float)seg->w) / w;
+	uv[3] = ((float)seg->y + uv[3] * (float)seg->h) / h;
+}
+
+void
+comp_segments_preview_gen_ask(struct comp_segments_preview_gen *g, uint64_t screen_id, const void *dp)
+{
+	if (g->asked && (g->screen_id != screen_id || g->dp != dp)) {
+		g->rebase = true;
+	}
+	g->asked = true;
+	g->screen_id = screen_id;
+	g->dp = dp;
+}
+
+void
+comp_segments_preview_gen_replaced(struct comp_segments_preview_gen *g)
+{
+	g->rebase = true;
+}
+
+uint32_t
+comp_segments_preview_gen_map(struct comp_segments_preview_gen *g, uint32_t generation)
+{
+	if (g->rebase && g->have_out) {
+		// Modular on purpose: the first answer of the new DP is always news.
+		g->offset = g->last_out + 1u - generation;
+	}
+	g->rebase = false;
+	g->have_out = true;
+	g->last_out = generation + g->offset;
+	return g->last_out;
+}
+
+uint32_t
+comp_segments_grid_segment(const struct comp_segment_table *t, uint32_t window_w, uint32_t window_h)
+{
+	const uint32_t m = comp_segments_majority(t);
+	if (m == UINT32_MAX) {
+		return UINT32_MAX;
+	}
+	const uint64_t window_area = (uint64_t)window_w * (uint64_t)window_h;
+	// Strictly more than half: no other output can then hold a larger part.
+	return (window_area > 0 && seg_area(&t->seg[m]) * 2 > window_area) ? m : UINT32_MAX;
+}
+
+void
+comp_segments_timing_format(const struct comp_segment_table *t,
+                            uint32_t grid_k,
+                            const bool *woven,
+                            const bool *own_period_known,
+                            char *buf,
+                            size_t size)
+{
+	if (buf == NULL || size == 0) {
+		return;
+	}
+	buf[0] = '\0';
+	if (t == NULL || woven == NULL) {
+		return;
+	}
+	size_t n = 0;
+	for (uint32_t k = 0; k < t->count && k < COMP_SEGMENTS_MAX && n < size; k++) {
+		const struct comp_segment *g = &t->seg[k];
+		const bool own = own_period_known != NULL && own_period_known[k];
+		const char *what;
+		const char *period;
+		if (g->is_primary) {
+			what = "the session DP (the compositor feeds it)";
+			period = "the compositor's";
+		} else if (!woven[k]) {
+			what = "not woven";
+			period = "-";
+		} else if (k == grid_k) {
+			what = "forward horizon (the window's chain presents on this screen's vblank grid)";
+			period = "the chain's";
+		} else if (grid_k == UINT32_MAX) {
+			what = "horizon 0 (no screen holds more than half of the window: the grid's screen is unknown)";
+			period = own ? "its own" : "unknown (0)";
+		} else {
+			what = "horizon 0 (the chain's vblank grid is another screen's)";
+			period = own ? "its own" : "unknown (0)";
+		}
+		const int w = snprintf(buf + n, size - n, "%s screen 0x%016llx: %s, period %s", k > 0 ? ";" : "",
+		                       (unsigned long long)g->screen_id, what, period);
+		if (w < 0) {
+			break;
+		}
+		n += (size_t)w;
+	}
+}
+
 float
 comp_segments_window_refresh_hz(const struct comp_seg_rect *window_desktop,
                                 const struct comp_segments_screen *screens,
@@ -762,6 +905,43 @@ comp_segments_gated_refresh_hz(float screen_hz,
 		return primary_hz;
 	}
 	return screen_hz;
+}
+
+void
+comp_segments_period_follow_seed(struct comp_segments_period_follow *f, float hz)
+{
+	if (f != NULL && hz > 0.0f) {
+		f->hz = hz;
+		f->other_adapter = false;
+	}
+}
+
+bool
+comp_segments_period_follow_update(struct comp_segments_period_follow *f,
+                                   bool on_head_panel,
+                                   float head_hz,
+                                   float screen_hz,
+                                   uint64_t screen_luid,
+                                   uint64_t chain_luid,
+                                   float *out_old_hz)
+{
+	if (out_old_hz != NULL) {
+		*out_old_hz = f != NULL ? f->hz : 0.0f;
+	}
+	if (f == NULL || head_hz <= 0.0f) {
+		return false;
+	}
+	bool other = false;
+	const float want = on_head_panel
+	                       ? head_hz
+	                       : comp_segments_gated_refresh_hz(screen_hz, screen_luid, chain_luid, head_hz, &other);
+	f->other_adapter = !on_head_panel && other;
+	const float d = want - f->hz;
+	if (f->hz > 0.0f && d < 0.5f && d > -0.5f) {
+		return false;
+	}
+	f->hz = want;
+	return true;
 }
 
 float

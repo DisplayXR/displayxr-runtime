@@ -76,6 +76,38 @@ was:
 It leaves the target in `PRESENT_SRC_KHR`, exactly as the single-DP path does, so
 the Local2D composite, the HUD and the present after it are unchanged.
 
+### Per-weave timing for segment DPs (#3118)
+
+The window has ONE swapchain, so the compositor has one vblank grid: the one
+DXGI reports that swapchain's frame statistics against, which is the output
+holding the greatest part of the window. The measured weave→scanout residual
+and the #206 forward horizon (`set_frame_timing`, `set_predicted_scanout`) are
+measured on that grid and are right for that screen only. On D3D11 (in-process,
+the hub, the service's APP_HWND presenter) and D3D12 the caller reads them once
+per weave into `comp_segments_weave_timing` and the segment manager hands every
+non-primary segment DP its share before its `process_atlas`
+(`comp_segments_weave_timing_for`):
+
+- the segment holding **more than half** of the window
+  (`comp_segments_grid_segment`) gets the chain's residual, period and forward
+  horizon;
+- every other segment gets residual 0 and horizon 0 ("no trusted grid": the DP
+  keeps its own estimate) and its own screen's period where the caller knows it
+  (#2245: the service), else 0. Below half (an even split, or the larger part on
+  an unclaimed monitor) no screen is named and every segment gets 0.
+
+The hub also applies the rule to the session DP on a split weave
+(`comp_d3d11_segments_primary_timing`): it keeps the horizon only when the grid
+is the primary screen's. The in-process D3D11 and D3D12 tiers still give the
+session DP the chain's values on a split weave (their segment update runs after
+that call). One WARN per segment manager names each screen's answer; an INFO
+line follows when the grid moves to another screen. GL (its DP has no
+`set_predicted_scanout` slot, and its compositor sends no timing), Vulkan and
+Metal segments are not covered. A true per-screen horizon would need each
+screen's own vblank grid (its `IDXGIOutput` frame statistics or
+`WaitForVBlank` timestamps, per output) and a per-screen headroom, rather than
+the one chain's statistics.
+
 ## Who sets viewport and scissor
 
 The **DP**, from the canvas. A Vulkan DP records its own render pass, so the
@@ -261,6 +293,18 @@ deferred-release list because the immediate context executes in order). What dif
   Only sessions with a real window hand off (not the shared-texture path). The vendor weaver reads
   the current D3D11 viewport **and scissor** and writes only inside them, so the segment path sets
   both to the segment before every `process_atlas`, and the back buffer is re-bound before every DP.
+- **Lazy transparency (#3118).** A caller that runs lazy transparency (the D3D11 hub, both
+  ingresses) hands the frame's verdict in `comp_d3d11_segments_frame::transparency_active`
+  (`COMP_LAZY_TRANSPARENCY_VERDICT_IDLE` / `_ACTIVE`; zero-init `COMP_LAZY_TRANSPARENCY_UNMANAGED`
+  = not managed, segment DPs stay active as before). The manager latches what it told each segment
+  DP (`comp_lazy_transparency_dp_latch`, unit-tested), calls `set_transparency_active` only on a
+  change, resets the latch whenever the DP in a slot changes (lifecycle create, hand-off, the
+  Amendment 8 re-home of the window) so a new DP is brought to the verdict before its first
+  `process_atlas`, and re-sends it after a re-declared transparent background. Ignored under
+  `client_presents`. The primary's DP is the caller's: the hub tells it in its consume step and
+  in its `swap_primary` hook. A segment DP without the slot is left active, one WARN per DP. The
+  in-process D3D11 compositor's own legs and the D3D11 service pass UNMANAGED: they run no alpha
+  probe; either could adopt the field once it has one.
 - **Units.** The window rect comes from `ClientToScreen` in a per-monitor-DPI-aware process, i.e.
   device px — the same space as the registry's monitor rects. A DPI-virtualised origin would weave on
   the wrong lattice and look plausible (`docs/reference/dpi-awareness.md`).
@@ -293,6 +337,42 @@ deferred-release list because the immediate context executes in order). What dif
   views at that segment's rect inside every tile (the mosaic; quads and equirect2 once per segment
   with that segment's camera). A routed frame is never zero-copy. This is what makes an untracked
   second panel render from its own viewer instead of the tracked panel's.
+
+### The hub's adapter follows the window (#3118)
+
+Under the D3D11 hub (the Vulkan tier's split, the D3D11 tier's default) the
+segment manager and every segment DP live on the hub's output device, and that
+device now lives on the adapter that scans out the window's majority screen
+(`docs/reference/adapter-selection.md`, *Which adapter is "the scanout
+adapter"*). The hub's primary DP is still the head panel's (screen 0) DP; with
+the window wholly on another screen it is the windowless primary and that
+screen's segment DP holds the window, as Amendment 2 already arranged.
+
+A re-home (any hub tier: Vulkan, D3D11, the D3D12 reroute, OpenGL;
+after a 500 ms dwell off a move/size loop)
+tears the manager down with no hand-back (segment DPs first, then the primary
+DP, then the chain), keeps the screen list, and builds a fresh manager on the
+new device at the next weave. So the segment DPs are recreated, the primary
+starts out holding the window again, and the Amendment 2 hand-off to the
+window's screen runs once more (another 0.5 s): during that window the panel's
+lens follows the new manager's start-up coverage, and the window's own screen
+weaves from its segment DP once the hand-off lands.
+
+While the window is wholly off the head panel (the #2247 coverage gate), the
+hub withholds its zone publish to the primary DP, the windowless head-panel DP
+after the hand-off, so the vendor's first-publish edge cannot turn the head
+panel's lens back to 3D. When the window returns, the wish is re-published from
+scratch (the same owed flag a hidden window's return uses, #2671). The coverage
+WARN says so: `segments: the window left the primary screen — its lens wish
+2D, its zone wish withheld (#3118) …` and `segments: the window is back on the
+primary screen — …` followed by `#2671/#3118 hub: the window is seen again or
+back on the primary screen - the zone wish is re-published from scratch`.
+
+The frame period follows the window's screen too (ADR-047 Amendment 9, rules
+1, 3, 4): the hub's target, and through it every DP's frame timing, take the
+home screen's rate when the hub's device scans that screen out, the head
+panel's create-time rate otherwise. Segment DPs are handed the hub's period,
+not each their own screen's.
 
 ## Windows / Vulkan (M6)
 

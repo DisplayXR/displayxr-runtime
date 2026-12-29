@@ -42,6 +42,10 @@ cli_cmd_tracking(int argc, const char **argv);
 int
 cli_cmd_tracking_calibrate(int argc, const char **argv);
 
+//! `tracking calibrate mirror solve` - mirror pattern calibration solver on an observation file.
+int
+cli_cmd_tracking_calibrate_mirror(int argc, const char **argv);
+
 int
 cli_cmd_runtime(int argc, const char **argv);
 

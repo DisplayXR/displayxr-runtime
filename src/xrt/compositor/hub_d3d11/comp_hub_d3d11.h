@@ -309,6 +309,18 @@ struct comp_hub_d3d11_info
 	 * the same staged rollout.
 	 */
 	bool same_adapter_needs_opt_in;
+
+	/*!
+	 * #3118: the hub lives on the adapter that scans out the screen holding
+	 * most of @ref hwnd (ADR-047 Amendment 2's majority rule; an exact tie
+	 * goes to the head panel), not necessarily the head panel's, and follows
+	 * the window when it moves (@ref comp_hub_d3d11_rehome_wanted). False — a
+	 * runtime-created (hosted) window, or a caller that cannot re-home — keeps
+	 * the pre-#3118 rule: the head panel's screen decides, for the session.
+	 * The `DXR_HUB_FOLLOW_WINDOW_SCREEN=0` kill switch (comp_hub_follow.h)
+	 * overrides it to false.
+	 */
+	bool follow_window_screen;
 };
 
 /*!
@@ -325,9 +337,9 @@ struct comp_hub_d3d11_info
  * "`DXR_HUB` is not `1`" while the D3D11 shim was opt-in (P1b..P2c); since step 2
  * the in-process D3D11 leg weaves through the hub BY DEFAULT and the only way to
  * opt out is the kill switch, @ref COMP_HUB_REASON_DISABLED_BY_ENV. Field logs
- * from builds before step 2 still carry this string. The D3D11 leg no longer
- * emits it; the OpenGL shim (#2317 P3) still does, because GL stays opt-in
- * (exactly `DXR_HUB=1`) whatever the D3D11 default is.
+ * from builds before step 2 still carry this string. Nothing emits it any more:
+ * the OpenGL shim (#2317 P3) emitted it while GL was opt-in (exactly
+ * `DXR_HUB=1`) and follows the D3D11 tier's policy since, kill switch included.
  */
 #define COMP_HUB_REASON_NOT_REQUESTED "not_requested"
 /*!
@@ -422,6 +434,12 @@ struct comp_hub_d3d11_info
  * GL compositor's own legs take the session and compose that frame.
  */
 #define COMP_HUB_REASON_PLANES_UNSUPPORTED_GL "planes_unsupported_gl"
+/*!
+ * #3118: mid-session RETIRE after a failed live re-home of a GL session's hub:
+ * the hub could not stand up and be wired on the window's screen's adapter nor
+ * on the one it came from, so the GL compositor's own legs take the session.
+ */
+#define COMP_HUB_REASON_GL_REHOME_FAILED "gl_rehome_failed"
 /*!
  * #2317: the D3D12 tier on a HYBRID (cross-adapter) box. The #1264 reroute
  * onto the hub engaged because `DXR_SPLIT_D3D12_HYBRID_REROUTE` was set to a
@@ -522,6 +540,107 @@ comp_hub_d3d11_stage_a(const struct comp_hub_d3d11_info *info,
  */
 bool
 comp_hub_d3d11_wire_bridge(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_handoff *handoff);
+
+/*!
+ * @name #3118: the hub follows the window's screen (ADR-047 Amendment 9 phase C, adapter half)
+ *
+ * The hub's home is the adapter that scans out the screen holding most of the
+ * session's window (Amendment 2's majority rule; an exact tie goes to the head
+ * panel). Stage A resolves it from the window's monitor at create (the head
+ * panel when there is no window, the window is on no monitor, or the switch
+ * comp_hub_follow.h names is off). Afterwards every app-frame weave observes
+ * the window; once its home screen has been on ANOTHER adapter for a dwell
+ * (not during a move/size loop), @ref comp_hub_d3d11_rehome_wanted says so.
+ *
+ * The TIER moves the hub, at its next frame boundary, under the lock its frame
+ * and its repaint loop share, with this sequence:
+ *
+ * @code
+ *   uint64_t to;
+ *   if (comp_hub_d3d11_rehome_wanted(hub, &to)) {
+ *       fill the comp_hub_d3d11_info exactly as for Stage A;
+ *       r = comp_hub_d3d11_rehome(hub, &info, to);
+ *       if (r == TARGET || r == PREVIOUS) {
+ *           ok = the tier's own Stage A2 wiring (the same function its create runs);
+ *           if (!ok && r == TARGET) { r = comp_hub_d3d11_rehome_fallback(hub, &info); ok = r == PREVIOUS && A2; }
+ *       }
+ *       if (r == LOST || (r is TARGET/PREVIOUS && !ok)) retire the hub to the tier's own legs;
+ *       else if (ok) comp_hub_d3d11_rehome_finish(hub);
+ *   }
+ * @endcode
+ *
+ * The move is IN PLACE: the hub pointer, its mutexes and every session-level
+ * state (2D/3D wish, hidden/demoted, eye-tracking mode, atlas encoding, the
+ * screen list, the view-size policy, the post-weave hook, the route reason,
+ * legacy auto-stereo, the follow latch) stay; the output side (device, weaver,
+ * swapchain, transport, segment manager, masks, composite, zone wish) is torn
+ * down and stood up again on the new adapter, exactly as Stage A1 stands it up.
+ * So the app thread's unlocked readers of the tier's hub pointer never see it
+ * freed.
+ * @{
+ */
+
+//! Outcome of @ref comp_hub_d3d11_rehome / @ref comp_hub_d3d11_rehome_fallback.
+enum comp_hub_d3d11_rehome_result
+{
+	//! Nothing changed: a repaint still paces on the chain outside the lock,
+	//! or the device is lost / its present is wedged. The flag stays; ask again.
+	COMP_HUB_D3D11_REHOME_BUSY = 0,
+	//! Nothing changed, and the target is dropped: the window moved on, the
+	//! target could not be resolved, or the placement policy refuses it (the
+	//! target is then latched for the session, one WARN).
+	COMP_HUB_D3D11_REHOME_DECLINED,
+	//! Stage A1 stood up on the TARGET adapter: run the tier's A2 wiring.
+	COMP_HUB_D3D11_REHOME_TARGET,
+	//! A1 failed on the target (latched, one WARN) and stood up again on the
+	//! PREVIOUS adapter: run the tier's A2 wiring.
+	COMP_HUB_D3D11_REHOME_PREVIOUS,
+	//! No output side on either adapter: the tier retires the hub
+	//! (@ref comp_hub_d3d11_retire) and takes the session on its own legs.
+	COMP_HUB_D3D11_REHOME_LOST,
+};
+
+/*!
+ * The re-home flag: the window's home screen has been scanned out by
+ * @p out_target_luid (packed HighPart<<32 | LowPart), not the hub's adapter,
+ * for the dwell. Cheap; poll at the frame boundary.
+ */
+bool
+comp_hub_d3d11_rehome_wanted(struct comp_hub_d3d11 *split, uint64_t *out_target_luid);
+
+/*!
+ * Move the hub's output side to @p target_luid, in place (see the group doc).
+ * Call with the tier's frame/repaint lock held and nothing of this frame
+ * submitted to the hub yet. @p info is the tier's Stage A input, filled the
+ * same way (its window size is the swapchain's new size).
+ *
+ * Prints `hub placement: CHANGED hub=1 hub_dev=<old> -> <new> reason=window_screen_adapter`
+ * before it tears anything down; the tier's wiring then prints the normal
+ * `hub placement:` line.
+ */
+enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info, uint64_t target_luid);
+
+/*!
+ * The tier's A2 wiring failed after a TARGET result: stand the output side up
+ * again on the PREVIOUS adapter (the target is latched). Returns PREVIOUS or LOST.
+ */
+enum comp_hub_d3d11_rehome_result
+comp_hub_d3d11_rehome_fallback(struct comp_hub_d3d11 *split, const struct comp_hub_d3d11_info *info);
+
+/*!
+ * The tier's A2 wiring succeeded: hand the new weaver the session's state
+ * (2D/3D wish under the hidden / primary-screen gates, eye-tracking mode,
+ * atlas encoding), re-create legacy auto-stereo, and settle the follow state.
+ */
+void
+comp_hub_d3d11_rehome_finish(struct comp_hub_d3d11 *split);
+
+//! How many times this hub moved to another adapter (for the tier's own logs).
+uint32_t
+comp_hub_d3d11_rehome_count(struct comp_hub_d3d11 *split);
+
+/*! @} */
 
 /*!
  * #2639 / #2640: turn on a LEGACY session's automatic 2D and/or automatic
@@ -1177,6 +1296,13 @@ comp_hub_d3d11_decline_share_tap(struct comp_hub_d3d11 *split, uint32_t reason);
  * compose-under transparency. The Vulkan display processor - if a session even
  * still has one - is not weaving and is not capturing.
  *
+ * #3130: with several 3D screens the preview comes from the DP that holds the
+ * window handle and weaves a part of the window (comp_segments_preview_pick):
+ * the session's own DP, or a segment DP (also after a re-home). No answer while
+ * the window is mostly on a screen another adapter scans out. Its coverage is
+ * normalised to the window whichever DP answered, and its generation is one
+ * counter across them. Call under the lock that serialises the weave.
+ *
  * Pixels only: the split forwards the vtable call and forms no opinion. The
  * policy stays in the compositor's @ref comp_rear_budget, so a session that
  * retires the split mid-flight keeps its state and simply starts polling the
@@ -1232,6 +1358,16 @@ void
 comp_hub_d3d11_set_display_period(struct comp_hub_d3d11 *split, uint64_t period_ns);
 
 /*!
+ * #3118 (ADR-047 Amendment 9 rules 1, 3-5): the frame period the hub follows
+ * from the screen its chain presents on, for the tier's own readers (the
+ * predicted display period xrWaitFrame returns, its repaint pacer). 0 until
+ * the followed period first differs from the one the tier set at create:
+ * keep that one. Any thread.
+ */
+uint64_t
+comp_hub_d3d11_get_frame_period_ns(struct comp_hub_d3d11 *split);
+
+/*!
  * #867 forwarders on the hub's target, so a tier whose wait_frame used its own
  * target's measured lookahead keeps doing so under the hub. 0 = no measurement.
  */
@@ -1244,6 +1380,17 @@ comp_hub_d3d11_mark_wait_frame(struct comp_hub_d3d11 *split);
 //! Packed LUID (HighPart<<32 | LowPart) of the hub's own device, for the placement line.
 uint64_t
 comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *split);
+
+//! Packed LUID of the render (producer) adapter the hub was created for.
+uint64_t
+comp_hub_d3d11_get_render_luid(struct comp_hub_d3d11 *split);
+
+/*!
+ * #3118: which screen decided the hub's adapter — "window_screen" or
+ * "head_panel" (the placement line's `home=`). Never NULL.
+ */
+const char *
+comp_hub_d3d11_get_home(struct comp_hub_d3d11 *split);
 
 /*!
  * @name #2317 P2a: DIRECT ingress for the RING producers (the D3D12 #1264

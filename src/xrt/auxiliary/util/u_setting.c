@@ -75,6 +75,10 @@ static const char *const managed_names[] = {
     // the split gate's parser, so the Dashboard can turn the hub off for an app
     // it never launched, as it can the split it sits on.
     "DXR_HUB",
+    // #3118: the hub follows the window's screen (=0 kills: the head panel's
+    // screen decides the hub's adapter for the session, as before). Read once
+    // per process with the split gate's parser, the DXR_HUB shape.
+    "DXR_HUB_FOLLOW_WINDOW_SCREEN",
     // #2375: the D3D12 tier's hybrid reroute onto the D3D11 hub, default on
     // since its hybrid acceptance record; =0 is its kill switch, read once per
     // process with the split gate's parser, the DXR_HUB shape.
@@ -102,6 +106,11 @@ static const char *const managed_names[] = {
     // its first release. Read once by the service, which starts with the logon
     // environment, so a persisted store is the only reliable way to set it.
     "DXR_STEREO_CAMERA_D3D11",
+    // The viewer-tracking provider's fitted prediction (=0 restores the
+    // two-sample velocity). Read once per process where the views are computed:
+    // the app in-process, the service (logon environment) for IPC clients, so
+    // only a persisted value reaches both.
+    "DXR_VIEWER_PREDICT_FIT",
 };
 
 #define MANAGED_COUNT ((uint32_t)(sizeof(managed_names) / sizeof(managed_names[0])))

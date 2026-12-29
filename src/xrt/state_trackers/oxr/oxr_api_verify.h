@@ -270,10 +270,14 @@ struct oxr_subaction_paths;
 		}                                                                                                      \
 	} while (false)
 
+/*!
+ * Quiet on purpose: whatever set has_lost logged the reason once, and an app that
+ * keeps calling would repeat this every frame (#3152).
+ */
 #define OXR_VERIFY_SESSION_NOT_LOST(log, sess)                                                                         \
 	do {                                                                                                           \
 		if (sess->has_lost) {                                                                                  \
-			return oxr_error(log, XR_ERROR_SESSION_LOST, "Session is lost");                               \
+			return XR_ERROR_SESSION_LOST;                                                                  \
 		}                                                                                                      \
 	} while (false)
 

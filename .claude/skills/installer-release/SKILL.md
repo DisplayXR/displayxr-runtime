@@ -145,8 +145,15 @@ gh workflow run publish-bundle.yml \
   -R DisplayXR/displayxr-installer \
   --ref main \
   -f tag="$TAG" \
-  -f prerelease="$PRERELEASE"
+  -f prerelease=true
 ```
+
+**Always dispatch with `prerelease=true`, also for a normal release.** CI cannot sign the
+Windows `.exe`, so what it publishes is unsigned until Phase 4.5 replaces it. As a prerelease
+it is not Latest: the website, dl.displayxr.org (which copies whatever is Latest every 10
+minutes) and the update checks keep serving the previous bundle meanwhile. Phase 4.7 makes it
+Latest. (v2.9.66 was Latest from the start, and GitHub and the mirror served the unsigned
+`.exe` for about 20 minutes.)
 
 The workflow creates the actual tag itself during the release step
 (`softprops/action-gh-release@v2` with `tag_name: ${{ inputs.tag }}`),
@@ -210,8 +217,8 @@ Confirm:
 - Assets contain `SHA256SUMS` (written by CI since DisplayXR/displayxr-installer#89; its `.exe`
   line is for the unsigned exe until Step 4.5.3 refreshes it — an older release has none,
   and Step 4.5.3 generates it)
-- Prerelease flag matches input (the gh field is `isPrerelease`, NOT `prerelease` —
-  the latter is rejected as an invalid field and the whole query fails)
+- `isPrerelease` is true at this point, for every release (the gh field is `isPrerelease`, NOT
+  `prerelease` — the latter is rejected as an invalid field and the whole query fails)
 
 ---
 
@@ -502,6 +509,34 @@ xcrun stapler validate "$D"/mac/DisplayXRBundle-*.pkg                # ticket st
 
 ---
 
+## PHASE 4.7: MAKE IT LATEST (skip when the caller asked for `--prerelease`)
+
+Only now, with the signed `.exe` and the refreshed `SHA256SUMS` in place. A prerelease run of
+`publish-bundle.yml` skips two steps, so do them here:
+
+```bash
+if [ "$PRERELEASE" != true ]; then
+  R=DisplayXR/displayxr-installer
+  # The published .exe must be the file SHA256SUMS names, or do not promote.
+  LIVE=$(gh release view "$TAG" -R "$R" --json assets --jq ".assets[] | select(.name==\"DisplayXRBundle-${TAG#v}.exe\") | .digest" | sed 's/^sha256://')
+  LISTED=$(gh release download "$TAG" -R "$R" -p SHA256SUMS -O - | awk -v f="DisplayXRBundle-${TAG#v}.exe" '$(2)==f {print $(1)}')
+  if [ -n "$LIVE" ] && [ "$LIVE" = "$LISTED" ]; then
+    gh release edit "$TAG" -R "$R" --prerelease=false --latest
+    gh workflow run android-bundle-latest.yml -R "$R" --ref main -f tag="$TAG"
+    gh api repos/DisplayXR/displayxr-website/dispatches -f event_type=org-changed \
+      -F "client_payload[field]=installer" -F "client_payload[tag]=$TAG" -F "client_payload[source_repo]=$R"
+    gh api "repos/$R/releases/latest" --jq .tag_name      # must print $TAG
+  else
+    echo "NOT promoted: the .exe ($LIVE) and SHA256SUMS ($LISTED) differ. $TAG stays a prerelease."
+  fi
+fi
+```
+
+If signing failed (`SIGNED=no`), the release may still be promoted, because signing never blocks
+a release. But ask the person who asked for the bundle first, and say so in the report.
+
+---
+
 ## PHASE 5: REPORT
 
 ```
@@ -546,8 +581,8 @@ STOP.
   (versions.json across runtime + installer) is continuous; the
   bundle release is the punctuation that says "users go install
   this now."
-- Bundle `.exe` signing is a **post-hoc skill step** (Phase 4.5), not a CI
-  step — the signing key can't live on GitHub-hosted CI, and the provider
+- Bundle `.exe` signing is a **post-hoc skill step** (Phase 4.5, with the
+  release kept a prerelease until Phase 4.7), not a CI step — the signing key can't live on GitHub-hosted CI, and the provider
   runner isn't reachable from `displayxr-installer`'s CI. The skill dispatches
   the provider's `sign-artifact` workflow on the repo named by the
   `DXR_SIGN_REPO` **local env var** (this public repo hardcodes no provider path)

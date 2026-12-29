@@ -356,7 +356,21 @@ struct xrt_conv_state
  *  that do not declare this. One convergence owner per stream (ADR-053
  *  Amendment 1). Append-only: an older provider simply does not set it. */
 #define XRT_CONV_CAP_AUTO_CONVERGENCE (1u << 11)
+/*! The provider applies its OWN metric relief: for METRIC / METRIC_INVERSE
+ *  depth it already turns the scene's real range into disparity on this
+ *  display (from the rect / nominal-z geometry). The runtime then passes the
+ *  APP'S strength in params.strength as is (1 = the provider's own amount),
+ *  not its budget rule's natural / default, which already contains the
+ *  scene's metric range and would apply it a second time. The runtime still
+ *  computes its budget for its own logging and composed views. Affine kinds
+ *  are unaffected. Append-only: an older provider simply does not set it.
+ *  Announced by XRT_CONVERSION_PLUGIN_HAS_OWN_METRIC_BUDGET. */
+#define XRT_CONV_CAP_OWN_METRIC_BUDGET (1u << 12)
 /*! @} */
+
+/*! Defined when XRT_CONV_CAP_OWN_METRIC_BUDGET exists, so a provider built
+ *  against an older runtime header can #ifdef-guard setting it. */
+#define XRT_CONVERSION_PLUGIN_HAS_OWN_METRIC_BUDGET 1
 
 /*! One capability = (task × model × backend × device). Top-level: the
  *  runtime zero-fills ONE struct and sets struct_size before each
@@ -472,7 +486,7 @@ struct xrt_conv_params
 	                           //!< "relative depth at glass" onto this using the last result's range;
 	                           //!< the provider never normalises it again. A given plane also means
 	                           //!< "provider auto-convergence OFF".
-	float strength;            //!< 1 = provider budget
+	float strength;            //!< 1 = provider budget; the app's own under CAP_OWN_METRIC_BUDGET
 	uint32_t view_count;       //!< VIEWS_*: validated against min/max_views
 	uint32_t content_hint;     //!< XRT_CONV_CONTENT_*
 	float input_scale;         //!< ADVISORY; the runtime already applied max_input_edge

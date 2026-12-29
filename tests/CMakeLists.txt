@@ -28,6 +28,8 @@ set(tests
     tests_view_rig_follow
     tests_camera_rig_disparity
     tests_mirror_calib
+    tests_mirror_marker
+    tests_mirror_pose
     tests_vec3_angle
     tests_u_multi_display
     tests_dp_weave_scope
@@ -77,6 +79,8 @@ set(tests
     tests_comp_vblank_grid
     tests_comp_present_feedback
     tests_comp_late_weave_adapt
+    tests_comp_copy_wait
+    tests_comp_late_pick
     tests_comp_residual_window
     tests_comp_weave_present_feedback
     tests_comp_weave_pf_publish
@@ -308,8 +312,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 endif()
 if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_aux_d3d_render_adapter tests_comp_client_d3d11
-	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_eye_dp_policy
+	     tests_comp_xbridge_plane_policy tests_comp_split_gate tests_comp_hub_follow tests_comp_eye_dp_policy
+	     tests_comp_service_placement
 	     tests_comp_failsafe_2d_policy tests_comp_eye_mode_policy tests_comp_app_snap_policy
+	     tests_comp_override_wish_policy
+	     tests_comp_wish_replay_policy
+	     tests_comp_panel_vote_policy
+	     tests_comp_primary_lens_policy
+	     tests_comp_client_present_policy
+	     tests_comp_present_owner_policy
+	     tests_comp_present_pace
+	     tests_comp_horizon_terms
 		)
 endif()
 if(XRT_HAVE_D3D12)
@@ -337,11 +350,17 @@ if(WIN32 AND XRT_HAVE_D3D11)
 	# part of the sphere, and does a layer stay inside its angular extent.
 	# WARP, same as above; SKIPs if no D3D11 device exists at all.
 	list(APPEND tests tests_comp_layer_equirect2_warp)
+	# The 2D plane's alpha probe (lazy present chain) against the masked
+	# composite it predicts, pixels read back. WARP, same as above.
+	list(APPEND tests tests_comp_outcomp_plane_probe_warp)
 	# #1956 — the D3D11 service's swapchain format policy (VkFormat wire map,
 	# typeless depth, bind flags, advertised depth set) plus a WARP check that a
 	# depth image created the production way shares across devices (NT handle,
 	# keyed mutex, D3D11 + D3D12 open). SKIPs if no WARP device exists.
 	list(APPEND tests tests_comp_d3d11_service_formats)
+	# #3129 — the lazy present chain's opaque chain in its child window, on the
+	# real D3D11 target: WARP device, an app window that is never shown.
+	list(APPEND tests tests_comp_d3d11_lazy_chain_child)
 endif()
 # #1956 — depth swapchains for GL clients over IPC (WGL_NV_DX_interop2 path):
 # the GL depth recipe / format filter / transfer layout, cross-checked against
@@ -459,6 +478,9 @@ if(TARGET comp_vk_segs)
 endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform)
+	# #3152 -- acquire / wait / release bookkeeping when a compositor call fails,
+	# and the lost-device mapping, over a scripted xrt_swapchain (no GPU).
+	list(APPEND tests tests_oxr_swapchain_failures)
 endif()
 # #2005 -- the XR_DXR_lift v3 startup sequence (properties -> stream ->
 # submit -> first result, IPC session and ADR-049 lift-only link), pinned
@@ -553,6 +575,19 @@ foreach(testname ${tests})
 	target_link_libraries(${testname} PRIVATE aux_util)
 	add_test(NAME ${testname} COMMAND ${testname} --success --allow-running-no-tests)
 endforeach()
+
+# The committed depth vectors are what every port of the depth and convergence
+# rules is tested against (docs/guides/depth-and-convergence.md). This fails as
+# soon as the reference code stops giving those answers: the moment to
+# regenerate the file and tell the ports
+# (displayxr-depth-check vectors > tests/vectors/depth_vectors.json).
+if(TARGET displayxr-depth-check)
+	add_test(
+		NAME depth_check_vectors
+		COMMAND displayxr-depth-check vectors --check
+		        ${CMAKE_CURRENT_SOURCE_DIR}/vectors/depth_vectors.json
+		)
+endif()
 
 # For tests that require more than just aux_util, link those other libs down here.
 
@@ -762,6 +797,18 @@ target_link_libraries(tests_view_rig_follow PRIVATE aux_math)
 target_link_libraries(tests_camera_rig_disparity PRIVATE aux_math)
 # Mirror-alignment camera-pose calibration solver (tracking-provider-discovery.md, "Camera pose calibration").
 target_link_libraries(tests_mirror_calib PRIVATE aux_math)
+# The same calibration's marker set, detector and guided capture, on pictures rendered by the
+# developer tool's own ray tracer (tools/tracking_rig/mirror_render.c, plain C).
+target_sources(tests_mirror_marker PRIVATE ${PROJECT_SOURCE_DIR}/tools/tracking_rig/mirror_render.c)
+target_include_directories(tests_mirror_marker PRIVATE ${PROJECT_SOURCE_DIR}/tools/tracking_rig)
+target_link_libraries(tests_mirror_marker PRIVATE aux_math aux_util)
+# Mirror pattern camera calibration (tracking-provider-discovery.md, "Mirror pattern calibration"):
+# the solver (math/m_mirror_pose.h) and the observation file reader, on synthetic sets and on files
+# from tools/tracking_rig/mirror_sim.py (tests/fixtures/gen_mirror_pose_fixtures.py writes them).
+target_link_libraries(tests_mirror_pose PRIVATE aux_math aux_util)
+target_compile_definitions(
+	tests_mirror_pose PRIVATE "MIRROR_POSE_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mirror_pose\""
+	)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)
@@ -1210,6 +1257,20 @@ if(TARGET tests_oxr_view_space)
 		                 DXR_VIEWER_POSE_PAGE=none
 		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[script],[script_default]" --success
 		         )
+		# The viewer prediction and its kill switch (DXR_VIEWER_PREDICT_FIT, read
+		# once per process, so one arm each).
+		add_test(NAME tests_viewer_tracking_per_screen_predict_fit
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=script DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_VIEWER_POSE_PAGE=none DXR_VIEWER_PREDICT_FIT=1
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[predict_fit]" --success
+		         )
+		add_test(NAME tests_viewer_tracking_per_screen_predict_two
+		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
+		                 DXR_TRACKING_SIM_TRACKING_SOURCE=script DXR_TRACKING_SIM_TRACKING_ENABLE=0
+		                 DXR_VIEWER_POSE_PAGE=none DXR_VIEWER_PREDICT_FIT=0
+		                 $<TARGET_FILE:tests_viewer_tracking_per_screen> "[predict_two]" --success
+		         )
 		add_test(NAME tests_viewer_tracking_per_screen_stub
 		         COMMAND ${CMAKE_COMMAND} -E env "XRT_PLUGIN_SEARCH_PATH=${_viewer_dir}" DXR_ALLOW_DEV_PLUGIN_PATHS=1 XRT_PREFERRED_TRACKING_PLUGIN_ID=sim-tracking
 		                 DXR_TRACKING_SIM_TRACKING_SOURCE=webcam DXR_TRACKING_SIM_TRACKING_ENABLE=0
@@ -1275,6 +1336,30 @@ if(TARGET tests_oxr_view_space)
 				)
 		endif()
 	endif()
+	# Mirror pattern calibration: the solve verb on simulator files (no camera, nothing stored).
+	if(TARGET cli)
+		set(_mirror_fixtures "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mirror_pose")
+		add_test(NAME tracking_calibrate_mirror_cli_solve
+		         COMMAND $<TARGET_FILE:cli> tracking calibrate mirror solve --in
+		                 ${_mirror_fixtures}/default_seed1.json --json
+		         )
+		set_tests_properties(
+			tracking_calibrate_mirror_cli_solve
+			PROPERTIES PASS_REGULAR_EXPRESSION
+			           "\"ok\":[ \t]*true.*\"solver_mode\":[ \t]*\"m\".*\"intrinsics\":.*\"pose_sigma\":"
+			)
+		# Too little tilt: refused (exit code 2), and the intrinsics are null.
+		add_test(NAME tracking_calibrate_mirror_cli_refused
+		         COMMAND $<TARGET_FILE:cli> tracking calibrate mirror solve --in ${_mirror_fixtures}/low_tilt.json
+		                 --json
+		         )
+		set_tests_properties(
+			tracking_calibrate_mirror_cli_refused
+			PROPERTIES PASS_REGULAR_EXPRESSION "\"ok\":[ \t]*false.*\"status\":[ \t]*\"rejected_set\""
+			           FAIL_REGULAR_EXPRESSION "\"intrinsics\":[ \t]*{"
+			)
+	endif()
+
 	add_test(NAME tests_oxr_view_space_no_input_providers
 		 COMMAND tests_oxr_view_space "[tracking_props_noproviders]" --success --allow-running-no-tests
 		)
@@ -1732,6 +1817,9 @@ target_include_directories(tests_comp_vblank_grid PRIVATE ${PROJECT_SOURCE_DIR}/
 target_include_directories(tests_comp_present_feedback PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: self-correcting late-weave deadlines on a composited desktop. Header-only.
 target_include_directories(tests_comp_late_weave_adapt PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+# #2337: the hub's after-the-wait slot pick and its judder guard. Header-only.
+target_include_directories(tests_comp_copy_wait PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
+target_include_directories(tests_comp_late_pick PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # #2068: windowed #206 residual statistics. Header-only.
 target_include_directories(tests_comp_residual_window PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 # XR_DXR_weave v21: the #206 residual from a present-owner's present feedback. Header-only.
@@ -2041,6 +2129,22 @@ if(XRT_HAVE_D3D11)
 	if(TARGET comp_xbridge)
 		target_link_libraries(tests_comp_split_gate PRIVATE comp_xbridge)
 	endif()
+	# #3118 — the hub follows the window's screen: the tie rule, the dwell, the
+	# drag rule and the failure latch. Pure C, the same shape as the gate's unit.
+	target_include_directories(
+		tests_comp_hub_follow PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/xbridge
+		${PROJECT_SOURCE_DIR}/src/xrt/auxiliary
+		)
+	if(TARGET comp_xbridge)
+		target_link_libraries(tests_comp_hub_follow PRIVATE comp_xbridge)
+	endif()
+	# #3118 — the service's twin: which device an app window's presenter lives on.
+	target_include_directories(
+		tests_comp_service_placement PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/xbridge
+		)
+	if(TARGET comp_xbridge)
+		target_link_libraries(tests_comp_service_placement PRIVATE comp_xbridge)
+	endif()
 	# #1414 — which DP answers a client's eye query (and therefore whether an
 	# IPC rig locate reports rig_applied != 0). Pure decisions, extracted out of
 	# the service unit for exactly this reason: no device, no window, no panel,
@@ -2062,6 +2166,45 @@ if(XRT_HAVE_D3D11)
 	target_include_directories(
 		tests_comp_eye_mode_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
 		)
+	# #3100 -- who may publish a weave wish under a workspace controller (the
+	# foreground-override client only) and when it is withdrawn. Pure header,
+	# no device.
+	target_include_directories(
+		tests_comp_override_wish_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3105 -- when the render thread repeats a quiet client's wish publish.
+	# Pure header, no device.
+	target_include_directories(
+		tests_comp_wish_replay_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3105 -- when the shared panel DP stops asking for 3D over a flat client.
+	# Pure header, no device.
+	target_include_directories(
+		tests_comp_panel_vote_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3134 -- the primary screen's lens while the presenter's window is on another
+	# screen, and which screen weaves it. Pure header, no device.
+	target_include_directories(
+		tests_comp_primary_lens_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		                                       ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+		)
+	# #3134 -- a client-presents session's output ring follows its window's size.
+	target_include_directories(
+		tests_comp_client_present_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/client
+		)
+	# #3100 -- which clients are weave present-owners, whose windows the
+	# service never parks. Pure header, no device.
+	target_include_directories(
+		tests_comp_present_owner_policy PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# #3118 -- a frame-latency slot belongs to a chain generation, never to a swap
+	# chain address. Pure header, no device.
+	target_include_directories(
+		tests_comp_present_pace PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11_service
+		)
+	# The forward horizon's known terms (presentation mode, present queue) and the
+	# chain generation they belong to. No device, no window.
+	target_include_directories(tests_comp_horizon_terms PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor)
 	# IPC handle drag snap -- when the service may snap a client's window.
 	# Pure header, no device.
 	target_include_directories(
@@ -2103,6 +2246,41 @@ if(WIN32 AND XRT_HAVE_D3D11)
 		tests_comp_layer_equirect2_warp PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
 		)
 	target_link_libraries(tests_comp_layer_equirect2_warp PRIVATE d3dcompiler d3d11)
+
+	# #3129 — the target and the two Win32 helpers it uses, compiled straight
+	# in: linking comp_d3d11 would pull in the whole in-process compositor.
+	target_sources(
+		tests_comp_d3d11_lazy_chain_child
+		PRIVATE
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11/comp_d3d11_target.cpp
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_child_window_win.cpp
+			${PROJECT_SOURCE_DIR}/src/xrt/compositor/util/comp_present_hook_win.cpp
+		)
+	target_include_directories(
+		tests_comp_d3d11_lazy_chain_child PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+		)
+	target_link_libraries(
+		tests_comp_d3d11_lazy_chain_child
+		PRIVATE
+			xrt-interfaces
+			aux_os
+			d3d11
+			dxgi
+			dcomp
+		)
+	set_tests_properties(tests_comp_d3d11_lazy_chain_child PROPERTIES TIMEOUT 120)
+
+	# The output composite unit alone, compiled straight in: it borrows its
+	# device and needs nothing else of the compositor.
+	target_sources(
+		tests_comp_outcomp_plane_probe_warp
+		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11/comp_d3d11_outcomp.cpp
+		)
+	target_include_directories(
+		tests_comp_outcomp_plane_probe_warp PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/compositor
+							    ${PROJECT_SOURCE_DIR}/src/xrt/compositor/d3d11
+		)
+	target_link_libraries(tests_comp_outcomp_plane_probe_warp PRIVATE xrt-interfaces d3dcompiler d3d11)
 
 	# #1956 — header-only policy from the service directory; aux_d3d for
 	# d3d_dxgi_formats.h (+ its Vulkan format constants), xrt-interfaces for the
@@ -2332,6 +2510,31 @@ if(TARGET tests_oxr_lift_startup)
 		target_link_libraries(tests_oxr_lift_startup PRIVATE xrt-external-renderdoc)
 	endif()
 	add_dependencies(tests_oxr_lift_startup ipc_client ipc_shared)
+endif()
+
+if(TARGET tests_oxr_swapchain_failures)
+	# The real swapchain code, compiled straight in: the layout of the oxr_*
+	# structs the test builds then matches by construction.
+	target_sources(
+		tests_oxr_swapchain_failures
+		PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_swapchain.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_swapchain_vk.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_handle_base.c
+			${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr/oxr_logger.c
+		)
+	target_include_directories(
+		tests_oxr_swapchain_failures PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/state_trackers/oxr
+		)
+	target_link_libraries(
+		tests_oxr_swapchain_failures PRIVATE xrt-interfaces xrt-external-openxr aux_os aux_util
+		)
+	if(TARGET Vulkan::Vulkan)
+		# oxr_objects.h pulls in xrt_vulkan_includes.h (see tests_oxr_lift_startup).
+		target_link_libraries(tests_oxr_swapchain_failures PRIVATE Vulkan::Vulkan)
+	endif()
+	if(XRT_FEATURE_RENDERDOC)
+		target_link_libraries(tests_oxr_swapchain_failures PRIVATE xrt-external-renderdoc)
+	endif()
 endif()
 
 if(TARGET tests_conv_dp_lift)

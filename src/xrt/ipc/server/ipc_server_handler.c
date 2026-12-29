@@ -7831,6 +7831,54 @@ ipc_handle_compositor_get_transparent_output(volatile struct ipc_client_state *i
 }
 
 xrt_result_t
+ipc_handle_compositor_follow_transparent_output(volatile struct ipc_client_state *ics,
+                                                uint32_t have_width,
+                                                uint32_t have_height,
+                                                bool *out_have_output,
+                                                uint32_t *out_width,
+                                                uint32_t *out_height,
+                                                uint64_t *out_first_fence_value,
+                                                uint32_t max_handle_count,
+                                                xrt_graphics_buffer_handle_t *out_handles,
+                                                uint32_t *out_handle_count)
+{
+	IPC_TRACE_MARKER();
+
+	*out_have_output = false;
+	*out_width = 0;
+	*out_height = 0;
+	*out_first_fence_value = 0;
+	*out_handle_count = 0;
+
+	if (ics->xc == NULL || max_handle_count < 1) {
+		return XRT_SUCCESS;
+	}
+
+#if defined(XRT_HAVE_D3D11_SERVICE_COMPOSITOR)
+	// #3134: runs on the client's own IPC thread, the one that weaves its
+	// commits, so the output never changes under a weave.
+	xrt_graphics_buffer_handle_t h = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+	uint32_t w = 0, ht = 0;
+	uint64_t first = 0;
+	if (comp_d3d11_service_compositor_follow_transparent_output(ics->xc, have_width, have_height, &h, &w, &ht,
+	                                                            &first)) {
+		out_handles[0] = h;
+		*out_handle_count = 1;
+		*out_have_output = true;
+		*out_width = w;
+		*out_height = ht;
+		*out_first_fence_value = first;
+	}
+#else
+	(void)have_width;
+	(void)have_height;
+	(void)out_handles;
+#endif
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
 ipc_handle_compositor_get_transparent_output_fence(volatile struct ipc_client_state *ics,
                                                    bool *out_have_fence,
                                                    uint32_t max_handle_count,

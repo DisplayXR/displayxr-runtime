@@ -164,3 +164,55 @@ TEST_CASE("eye_dp_policy: a NULL state is not a dp")
 {
 	CHECK(comp_eye_dp_select(nullptr) == COMP_EYE_DP_NONE);
 }
+
+// #3100: a page in front of the workspace weaves on its own display processor.
+// The panel's one next to it draws nothing, and a vendor may rest its tracking:
+// it then answers one point for both eyes, and a page rendered from that is flat.
+
+namespace {
+constexpr struct comp_eye_dp_answer NO_ANSWER = {false, false};
+constexpr struct comp_eye_dp_answer NO_VIEWER = {true, false};
+constexpr struct comp_eye_dp_answer VIEWER = {true, true};
+} // namespace
+
+TEST_CASE("eye_dp_policy: the weaving page's own dp answers while the panel's rests (#3100)")
+{
+	CHECK(comp_eye_dp_use_own(VIEWER, NO_VIEWER));
+}
+
+TEST_CASE("eye_dp_policy: the weaving page's own dp is preferred when both follow a viewer")
+{
+	CHECK(comp_eye_dp_use_own(VIEWER, VIEWER));
+	CHECK(comp_eye_dp_use_own(VIEWER, NO_ANSWER));
+}
+
+TEST_CASE("eye_dp_policy: the panel dp answers while the page's own cannot")
+{
+	CHECK_FALSE(comp_eye_dp_use_own(NO_ANSWER, VIEWER));
+	CHECK_FALSE(comp_eye_dp_use_own(NO_ANSWER, NO_VIEWER));
+	CHECK_FALSE(comp_eye_dp_use_own(NO_ANSWER, NO_ANSWER));
+}
+
+TEST_CASE("eye_dp_policy: a rested own dp does not hide the viewer the panel dp follows")
+{
+	CHECK_FALSE(comp_eye_dp_use_own(NO_VIEWER, VIEWER));
+}
+
+TEST_CASE("eye_dp_policy: with nobody there the weaving dp's pair is used")
+{
+	CHECK(comp_eye_dp_use_own(NO_VIEWER, NO_VIEWER));
+	CHECK(comp_eye_dp_use_own(NO_VIEWER, NO_ANSWER));
+}
+
+TEST_CASE("eye_dp_policy: a busy own dp repeats its last answer, but not for long (#3100)")
+{
+	const int64_t t0 = 5000000000LL;
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0));
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0 + 20000000LL));
+	CHECK(comp_eye_dp_reuse_own(true, t0, t0 + COMP_EYE_DP_REUSE_NS));
+	// Its DP is being created, or its client hangs.
+	CHECK_FALSE(comp_eye_dp_reuse_own(true, t0, t0 + COMP_EYE_DP_REUSE_NS + 1));
+	CHECK_FALSE(comp_eye_dp_reuse_own(true, t0, t0 - 1));
+	// Another client holds the override now, or its last answer was not used.
+	CHECK_FALSE(comp_eye_dp_reuse_own(false, t0, t0));
+}

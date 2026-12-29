@@ -327,6 +327,23 @@ struct conv_policy_budget_out
 void
 conv_policy_budget(const struct conv_policy_budget_in *in, struct conv_policy_budget_out *out);
 
+/*!
+ * The strength xrt_conv_params carries to a provider. Normally the budget
+ * rule's (@p bout->strength, budget / default). The app's own strength
+ * (@p app_strength, ≤ 0 or non-finite -> 1) when the provider applies its own
+ * amount: a CONV_PROV_LEGACY_UNITS provider ("1 = the module's calibrated
+ * budget"), or, for a METRIC / METRIC_INVERSE stream, a capability that
+ * declares XRT_CONV_CAP_OWN_METRIC_BUDGET. For METRIC the budget's strength
+ * already contains the scene's real range, so such a provider would apply
+ * the metric amount twice (leia-conversion#66, rt#3136 item 2).
+ */
+float
+conv_policy_provider_strength(const struct conv_policy_budget_out *bout,
+                              float app_strength,
+                              uint32_t depth_kind,
+                              bool legacy_units,
+                              uint32_t cap_flags);
+
 //! METRIC or METRIC_INVERSE.
 bool
 conv_policy_kind_is_metric(uint32_t depth_kind);

@@ -209,6 +209,19 @@ comp_d3d11_outcomp_blit_rect(struct comp_d3d11_outcomp *outcomp,
                              uint32_t dst_h);
 
 /*!
+ * Lazy transparency probe, up front: create the probe's shaders and queries
+ * now rather than on the first record. A failure is latched (one error line)
+ * and every later record is a no-op, so a caller that would act on the
+ * probe's verdicts checks this first: with no probe there is no verdict.
+ *
+ * @return true when the probe can record.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_alpha_probe_init(struct comp_d3d11_outcomp *outcomp);
+
+/*!
  * Lazy transparency probe, record half: count, on the unit's device, the
  * 4x4-texel blocks of the @p content_w × @p content_h top-left region of
  * @p srv that hold any alpha < 1. One quarter-resolution draw into a private
@@ -238,6 +251,37 @@ comp_d3d11_outcomp_alpha_probe_record(struct comp_d3d11_outcomp *outcomp,
  */
 bool
 comp_d3d11_outcomp_alpha_probe_read(struct comp_d3d11_outcomp *outcomp, uint64_t *out_transparent_blocks);
+
+/*!
+ * The 2D plane's probe, record half: count the 4x4-pixel blocks of the
+ * composite region that @ref comp_d3d11_outcomp_composite_2d_masked, in the
+ * LERP or ZONES mode and without the flatten, leaves see-through over an
+ * opaque weave: any pixel with (1 - mask) * (1 - plane alpha) > 0. The mask is
+ * part of the question because the plane is clear wherever no 2D layer was
+ * drawn, also where the mask shows the weave. (ALPHA_OVER never leaves an
+ * opaque weave see-through: do not probe it.)
+ *
+ * Its verdicts are read with @ref comp_d3d11_outcomp_plane_probe_read, apart
+ * from the atlas probe's. Changes the same bound state as
+ * @ref comp_d3d11_outcomp_alpha_probe_record.
+ *
+ * @param twod_srv,mask_srv,region_w,region_h As handed to the composite.
+ * @return true when a probe was recorded; false when it was not (no probe, or
+ *         four verdicts still unread): ask again on a later frame.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_plane_probe_record(
+    struct comp_d3d11_outcomp *outcomp, void *twod_srv, void *mask_srv, uint32_t region_w, uint32_t region_h);
+
+/*!
+ * The 2D plane's probe, read half: as @ref comp_d3d11_outcomp_alpha_probe_read.
+ *
+ * @ingroup comp_d3d11
+ */
+bool
+comp_d3d11_outcomp_plane_probe_read(struct comp_d3d11_outcomp *outcomp, uint64_t *out_transparent_blocks);
 
 #ifdef __cplusplus
 }

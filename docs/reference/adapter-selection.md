@@ -213,14 +213,93 @@ the iGPU; otherwise leave it alone and let the split keep the dGPU rendering.
 | **D3D11 service** (`_ipc`, any client API) | yes, per presenter | `presenter_ineligible,weave_on_ingest` (`CLIENT_TEXTURE` / self-presenting — the client owns the present, ADR-037 §7, and its display processor follows it onto the render device, #1172) · `legacy_standalone` · `no_panel_dimensions` · `same_adapter` · `stage_a_failed` · `killed_by_env` |
 | In-process **D3D12** (Unity, Unreal) | yes — on a hybrid box through the D3D11 hub by default (the #1264 reroute, #2375; `hub placement: hub=1 … reason=hybrid_reroute_default_on`). `DXR_SPLIT_D3D12_HYBRID_REROUTE=0`, `DXR_SPLIT_D3D12_ROUTE=own`, or `DXR_HUB=0` with the route knob unset, keep the tier's own split | as D3D11, plus `dp_refused_scanout` (ADR-037 §3a). A hub refusal prints `hub placement: hub=0 reason=<token>` and the own split takes the session. (`layers_unsupported` is retired: the D3D12 split carries every layer kind.) |
 | In-process **Vulkan** (Windows) | yes (#1178, v2.12.1/v2.13.0) — the VK tier's split *is* the D3D11 hub: the atlas renders into a same-adapter D3D11 deposit (`vk_native/comp_vk_native_deposit.cpp`), which `hub_d3d11/comp_hub_d3d11.cpp` reads in place on one adapter or takes across the cross-adapter bridge. `DXR_HUB` is not read; `DXR_WEAVE_ON_SCANOUT=0` kills it | `no_timeline_semaphore` (app's `VkDevice` lacks `VK_KHR_timeline_semaphore`) · `no_hwnd` · the common gate tokens; `api_unsupported` only on non-Windows builds (ADR-037 §3) |
-| In-process **OpenGL** | **no** by default; **yes under `DXR_HUB=1`** (#2317 P3, the D3D11 hub) | `api_unsupported` — and ADR-037 §5: OpenGL exposes no device-*selection* API at all (it does usually expose the adapter's *identity* — see below) |
+| In-process **OpenGL** | **yes** — through the D3D11 hub by default, under the D3D11 tier's `DXR_HUB` policy (#2317 P3); `DXR_HUB=0` keeps the GL compositor's own legs, which have no split | `api_unsupported` — and ADR-037 §5: OpenGL exposes no device-*selection* API at all (it does usually expose the adapter's *identity* — see below) |
 | Metal / Android | n/a | single-adapter; the rule degenerates |
 
-By default OpenGL takes rung 2 and cannot reach a half-engaged state: nothing
-in the GL compositor consults a scanout adapter, allocates a bridge, or creates
-a second device. It logs the placement line and renders exactly as before.
+### Which adapter is "the scanout adapter" under the D3D11 hub (#3118)
 
-**Under `DXR_HUB=1` (#2317 P3)** GL still cannot be *told* which adapter to use,
+For the in-process tiers that weave through the D3D11 hub (Vulkan, D3D11, the
+D3D12 reroute, and OpenGL), "the scanout adapter" is the one that
+scans out the screen holding **most of the session's window** (ADR-047
+Amendment 2's majority rule; an exact tie goes to the head panel), not
+necessarily the head panel's. On a hybrid laptop whose head panel is on the
+iGPU and whose second 3D display is on the dGPU, a window opened on the second
+display therefore gets the hub on the dGPU: the same adapter as the app's
+render, so it engages like a one-GPU PC (`ingress=direct`, no `reason=`), and
+the line names it `home=window_screen`. A window on the head panel is exactly
+as before (`home=head_panel`).
+
+On every hub tier (Vulkan, D3D11, the D3D12 reroute, OpenGL)
+the hub also **follows the window**: once the
+window's home screen has been on another adapter for 500 ms (not during a
+drag), the hub moves there at the next frame boundary and logs
+
+```
+hub placement: CHANGED hub=1 hub_dev=<old luid> -> <new luid> home=<...> reason=window_screen_adapter — ...
+hub placement: hub=1 render=... hub_dev=<new luid> ingress=... home=<...> — ...
+```
+
+The move costs a device, weaver and swapchain build (a short gap on screen; the
+lens may drop to 2D and come back). A move that fails falls back to the
+previous adapter with one WARN and is not retried toward that adapter for the
+session. If the previous adapter fails too, the D3D11, Vulkan and GL tiers
+retire to their own legs; the D3D12 reroute, whose own legs are chosen at
+create only, reports the session lost instead.
+
+On the D3D12 reroute the placement line after a move carries the route as it
+now is: onto the render adapter it is the one-GPU line (no `reason=`), onto
+another adapter `reason=hybrid_reroute_default_on` (or `_opt_in` when
+`DXR_SPLIT_D3D12_HYBRID_REROUTE` is set). A cross-adapter target that the
+hybrid policy refuses (`DXR_SPLIT_D3D12_HYBRID_REROUTE=0`, `DXR_HUB=0`, the
+divisor control, `DXR_SPLIT_D3D12_ROUTE=own`) is not moved to, with one WARN
+`hub placement: the window's screen is scanned out by another adapter, but the
+d3d12 reroute stays where it is (reason=<token>…)`.
+
+The frame period follows the window's screen with the hub (ADR-047 Amendment 9
+rules 1, 3, 4): `frame period: 60 Hz -> 165 Hz (screen \\.\DISPLAY2; #3118)` when
+the window settles on a 165 Hz screen that the hub's adapter scans out, and
+back to the head panel's create-time rate on return. A screen on another
+adapter keeps the head panel's rate until the hub moves there.
+
+`DXR_HUB_FOLLOW_WINDOW_SCREEN=0` (settings chain; `off` / `f...` / `n...` too)
+is the kill switch: the head panel's screen decides the hub's adapter for the
+whole session and the hub never moves. It does not affect `DXR_D3D_FORCE_GPU`
+(which picks the RENDER adapter) or `DXR_HUB` / `DXR_SPLIT_SAME_ADAPTER`, which
+keep their meaning on whichever adapter the window's screen names
+(`DXR_SPLIT_SAME_ADAPTER=0` with the window on the render adapter's screen gives
+`hub=0 reason=same_adapter` at create, and declines a move there, latched).
+
+### The D3D11 service: an app window follows its screen too (#3118)
+
+For an IPC client with its own window (no workspace controller), the service
+normally weaves and presents on its output device, the adapter that scans out the
+head panel. When the screen holding most of the window is scanned out by the
+**render** adapter, that client's swapchain and weaver live on the render device
+instead and its frames cross no adapter. The service log says so once:
+
+```
+[pipeline] this presenter weaves on the RENDER adapter (split=0 reason=window_screen_adapter) — ...
+```
+
+and, when the window moves (500 ms on the new screen, not during a drag):
+
+```
+[pipeline] presenter placement: CHANGED split=1 -> split=0 reason=window_screen_adapter
+[pipeline] presenter placement: CHANGED split=0 -> split=1 reason=window_screen_on_output_adapter
+```
+
+The client is then paced at that screen's own refresh rate. `[RENDER] split=` stays
+the state of the process, not of one client; `xb_kb=0` on that line is the sign
+that nothing crosses. `DXR_SERVICE_FOLLOW_WINDOW_SCREEN=0` in the **service's**
+environment turns it off. A window on the head panel, a one-adapter machine and
+workspace mode are unchanged.
+
+On its own legs (`DXR_HUB=0`, or a session the hub refuses) OpenGL takes rung 2
+and cannot reach a half-engaged state: nothing in the GL compositor consults a
+scanout adapter, allocates a bridge, or creates a second device. It logs the
+placement line and renders exactly as before.
+
+**On the hub (#2317 P3; the default, as for D3D11)** GL still cannot be *told* which adapter to use,
 so the shim *reads* it: the GL context's LUID from `GL_DEVICE_LUID_EXT`, else an
 unambiguous `GL_VENDOR` / `GL_RENDERER` match. The ADR-037 §2 fallback is a
 guess and is refused as `gl_no_luid`. The GL atlas then renders into a D3D11
@@ -232,7 +311,8 @@ weaves and presents on the scanout adapter: DIRECT when GL is already there,
 comp_xbridge across adapters. A create-time round-trip probe verifies the
 import (`gl_deposit_unverified`). Other refusals: `gl_no_interop`,
 `gl_no_clip_control`, `gl_deposit_failed`; a Local2D / zones / authored-mask
-frame retires the hub (`planes_unsupported_gl`). To put a GL app on one
+frame retires the hub (`planes_unsupported_gl`), and so does a live re-home
+to another adapter that fails on both adapters (`gl_rehome_failed`). To put a GL app on one
 adapter, pin the exe with `UserGpuPreferences` — `DXR_D3D_FORCE_GPU` does not
 move GL. Vulkan (Windows) has a split as of #1178 — see ADR-037 §3; the
 `DXR_VK_DEPOSIT` section below documents its first rung (VK-0) and predates the

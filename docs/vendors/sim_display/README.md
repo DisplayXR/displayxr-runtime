@@ -343,7 +343,9 @@ that into the claim set (tracking-provider spec, follow-up 8): do not also opt
 the same webcam into `stereo-cameras.json`.
 The tracker picks the capture mode closest to 640 px wide at up to 60 fps and
 runs the estimator on every frame on its own thread. Each result is mapped,
-smoothed with a one-euro filter and stored as the latest state. The display
+smoothed with one-euro filters (the eyes' midpoint and the vector between them
+separately, depth and that vector more heavily than x and y) and stored as the
+latest state. The display
 processors read that state through a mutex that is held only for a
 small-struct update, so they never wait on the camera.
 

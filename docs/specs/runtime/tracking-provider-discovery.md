@@ -22,8 +22,8 @@ the second job, and only on a screen whose display does not track the viewer its
 - **Publishes samples, not a latest value.** Each sample carries its *capture* time. The trunk
   keeps them in an eye-pair ring (`util/u_eye_history.h`, the same ring the DP eye query uses,
   N6 Part 1) and samples it at the caller's target time — the frame's `displayTime` for
-  `xrLocateViews`: interpolated between samples, extrapolated a bounded distance past the newest
-  (50 ms), "last known, not tracking" when the newest is older than 500 ms.
+  `xrLocateViews`: interpolated between samples, predicted a bounded distance past the newest
+  (§4d), "last known, not tracking" when the newest is older than 500 ms.
 - **Never pushes into a display processor.** There is no `set_viewer_eyes` slot on the DP; the
   trunk decides whose eyes the *views* follow, the DP keeps weaving from its own.
 
@@ -460,6 +460,39 @@ here, keep the display's own per-mode flags". The composed advertisement marks H
 slot, `current_mode` / `active` the state in the screen's current mode (null without a session on
 it), `reason` why it is not offered (null when it is), `detail` what the provider tracks from.
 `null` for the whole object where the snapshot's builder did not evaluate it.
+### 4d. Prediction past the newest sample
+
+A camera's samples are always older than the frame they are used for, so a view's target time is
+nearly always past the newest one. The trunk then predicts (`u_eye_history_get_fit`), in the process
+that computes the views, from the samples alone: the same samples and target give the same answer in
+every process, however often it is asked.
+
+- **Speed** is the slope of a least-squares line over the newest samples, by *capture* time, per
+  axis: 110 ms for x and y (at least 3 samples), 220 ms for depth (at least 4), at most 14 samples.
+  The window restarts at a tracking loss, a layout change, or a gap over 150 ms. After a restart the
+  first sample is held and the second counts half. A slope that the newest motion contradicts, since
+  the head just stopped or turned, is cut back to it.
+- **Position** is the newest sample plus that speed, applied to the midpoint of the eyes. The eye
+  separation is the newest sample's, unchanged.
+- **Reach.** The motion is carried in full for 40 ms, levels off below 70 ms, and from 150 ms returns
+  to the newest sample, which it reaches at 500 ms, when the answer turns "not tracking". Speed is
+  limited to 1.5 m/s and the distance to 60 mm. The answer is continuous in the target time.
+- **The price.** On a still or slowly moving head this is steadier than a speed from two samples; on
+  a fast oscillation (about 1 Hz and up at 15 or 30 samples per second) and just after a stop or a
+  reversal it is somewhat further off. `tests_u_eye_history "[report]"` prints both, case by case.
+
+**What a provider should send.** Each sample is a *measurement* at its capture time. A provider that
+already predicts must stamp the sample with the time it predicted *for*, or the runtime predicts
+again on top.
+
+**Kill switch.** `DXR_VIEWER_PREDICT_FIT=0` restores the velocity of the newest two samples, carried
+at most 50 ms. It is a persisted setting (`displayxr-cli perf set DXR_VIEWER_PREDICT_FIT 0`, next
+launch), because the app reads it in-process and the service reads it for IPC clients.
+
+A display processor's own eyes are never predicted by this: its answers are already predicted, and
+the compositors read their ring without extrapolation (`u_eye_history_get_clamped`). sim_display's
+deprecated webcam alias keeps the two-sample prediction.
+
 ## 5. The composed `XR_DXR_display_info` advertisement
 
 The display plug-in reports only what **it** does; `sim_display` stays honest (0 modes, no
@@ -685,11 +718,15 @@ displayxr-cli tracking calibrate apply --screen <key> --camera <key> --pose tx,t
 
 ### Mirror pattern calibration
 
-**Status: design, for an upcoming verb. Nothing below is shipped behaviour.** No solver, CLI verb,
-store field or ABI slot exists for it yet. What this section fixes now is the geometry, the gates
-and the **observation file** a future solver reads; `tools/tracking_rig/mirror_sim.py` (developer
-tool, not shipped) writes such files from a ray-traced simulation. The reflected-eye method above
-stays as the fallback for a user without a mirror.
+**Status: solver, markers, detector and guide exist; for users there is no capture yet.**
+`displayxr-cli tracking calibrate mirror solve --in <file>` solves an **observation file** (format
+below) and prints the pose, the intrinsics and every gate; it opens no camera and **stores nothing**
+(the store has no intrinsics fields yet). The marker set and detector (`math/m_mirror_marker.h`) and
+the guided capture (`math/m_mirror_guide.h`) are plain C without a camera or a window. What runs them
+today is a **developer tool** for macOS, `tools/tracking_rig/mirror_capture` (not shipped); the other
+source of observation files is the ray-traced simulation `tools/tracking_rig/mirror_sim.py`. There is
+no ABI slot. The reflected-eye method above stays the method a user can run, and the fallback for a
+user without a mirror.
 
 **Why a second method.** The reflected-eye method uses the face tracker, cannot observe `T_z`, and
 yields a pose and one focal scale only. Here the camera sees the **screen itself** in a real
@@ -701,8 +738,39 @@ larger, 20 to 35 cm in front of the camera, facing the screen, and tilts it as a
 (laptop): the laptop faces a wall mirror at 30 to 50 cm and the user turns and tilts the laptop.
 The screen is in **2D mode** (on a 3D panel: lens off, nothing interlaced) and draws, 1:1 in device
 pixels, mid-grey square markers on black, each carrying its own ID, so a view that shows only part
-of the screen is still usable. The marker set and its detector are a later stage; the file below
-only needs IDs and corners.
+of the screen is still usable. The file below only needs IDs and corners.
+
+#### Markers and detector
+
+A marker is 6 x 6 cells: a bright border one cell wide around 4 x 4 cells of code, on black with at
+least one dark cell all round (the quiet zone). The set is DisplayXR's own, 36 codes, generated by
+`tools/tracking_rig/gen_mirror_markers.py` into `math/m_mirror_marker_table.h`: any two codes differ
+in 4 bits or more in every rotation and in every rotation of the mirror image, and so does each code
+from its own other seven orientations. That is what tells a mirror view from a direct one.
+
+The detector takes one 8-bit grey picture and returns, per marker, the ID, four corners in the order
+of the observation file (TL, TR, BR, BL **as drawn**, so a mirror view winds the other way), and a
+sharpness. Its rules:
+
+- a code must match exactly; nothing is corrected, a doubtful marker is left out;
+- a marker seen directly, not in a mirror, is counted and never returned; an ID seen twice is dropped;
+- the edges inside the marker must lie where its corners say, otherwise something covers one side
+  (the rim of the mirror) and it is dropped;
+- memory is allocated once for the largest picture, and the work per picture is bounded: at most 512
+  shapes are looked at, and more than that is reported as `truncated`.
+
+It finds markers down to **5 pixels per cell**; the guide asks for 6. On rendered pictures (lens,
+glass, blur, noise, camera tone curve) the corners are within 0.04 to 0.1 px RMS at 7 pixels per cell
+and more, and 0.15 px at 5.
+
+#### Guided capture
+
+A view is taken by itself when at least 6 markers cover 17 % of the picture's width and height, are
+sharp and not washed out, and hold still (under 1.2 px of movement per 1/30 s, at 640 wide) for
+0.4 s; the sharpest picture of that time counts. The guide measures the mirror's real tilt and
+distance in every picture and asks for the next view that is missing: square on, five tilts of 11
+degrees or more near, the same farther back. A tilt nobody manages is passed over and asked again
+at the end. 12 views are the aim; when the solver refuses the set, more are asked for, up to 24.
 
 #### Frames
 
@@ -804,11 +872,12 @@ tuned on simulated sets (`mirror_sim.py`), at 640 × 480 (scale the pixel values
 | Reprojection RMS | > 0.6 px | > 0.3 px |
 | Leave-one-out RMS / in-sample RMS | > 2 × | > 1.5 × |
 | Subset spread of `T_x`, `T_y` | > 3 mm | > 1.5 mm |
-| Subset spread of **`T_z`** (own line: expected several times worse than `T_x`, `T_y`) | set from simulation | set from simulation |
+| Subset spread of **`T_z`** (own line: several times worse than `T_x`, `T_y`) | > 12 mm | > 6 mm |
 | Subset spread of `f` / `f` | > 1.5 % | > 0.7 % |
 | Subset spread of any angle | > 0.5° | > 0.25° |
 | Views dropped as outliers | more than a quarter | any |
 | Correlation of `f` with `T_z`, and of `f` with the mean mirror distance | > 0.98 | > 0.95 |
+| Refocus check: focal length of the far views against the near views (one more fit) | > 1.5 % | > 1 % |
 
 A small residual alone never passes. **Reported, never used as inputs:** for a built-in camera, `R`
 within 3° of identity, `|T_z|` under 10 mm, `T` within 20 mm of the bezel prior; outside these the
@@ -866,9 +935,65 @@ The last real run's file would live, overwritten each time, beside the reflected
 `<LocalApplicationData>/DisplayXR/calibration-last-mirror.json`, so a run can be re-solved. Files
 from real machines stay local; files in this repo's tests are synthetic.
 
-**Not in this design stage:** the solver and its tests, the CLI verb, the marker set and detector,
-how camera frames reach the detector, the store and `xrt_camera_pose` fields for intrinsics and
-their uncertainty, and the timing measurement for look-around. Each comes with its own change.
+#### The solver as built (`mirror solve`)
+
+`math/m_mirror_pose.{h,c}` (pure C11) and the file reader `util/u_mirror_observations.{h,c}`;
+tests in `tests/tests_mirror_pose.cpp` on synthetic sets and on simulator files
+(`tests/fixtures/mirror_pose/`).
+
+```
+displayxr-cli tracking calibrate mirror solve --in <file | -> [--hfov-deg <deg>] [--no-distortion] [--json]
+```
+
+Exit code 0 when every gate passed, 2 when the set or the result was refused, 1 for usage. With
+`--json`: `ok`, `status`, `reason`, `gates` (`reject[]`, `warn[]`), and for a passed result `pose`
+(`t_m`, `q`, angles), `intrinsics` (`width`, `height`, `crop`, `mode`, `fx`, `fy`, `cx`, `cy`,
+`model: "radial2"`, `k`, `sigma`, which values were refined), `pose_sigma`, `rms_px`, `view_count`,
+`solver_mode: "m"`, then the evidence: `leave_one_out`, `spread`, `correlation`, `focus_check`,
+`built_in_check`, `set`, `ruler_check` and one row per view. A result that was solved and then
+rejected is printed under `estimate`, never under the names a store would read.
+
+How it reads the rules above, where they left room:
+
+- **Start.** A homography per view gives a focal length from the planar constraints and each
+  view's virtual pose; the mirror normals come from the pairwise rotations between views, then one
+  linear solve for `T` and the distances. No pose prior of any kind: a set whose normals do not
+  span two directions is refused as degenerate.
+- **`fx = fy`.** One focal length; the aspect is not freed.
+- **"Improves"** means the leave-one-out error drops by 0.5 %; for `cx, cy`, "clearly" means 10 %.
+  A step that was refused is tried again after a later step is kept (a focal length cannot improve
+  the prediction while the distortion is still unmodelled).
+- **Subset spread** is the larger of the jackknife standard error over the drop-one solves and the
+  standard deviation over 12 random halves (fixed seed: the same file gives the same result).
+- **Coverage** asks for 15 % of the width **and** of the height. A view that repeats an earlier one
+  is left out of the solve; a view is an outlier when a solve without it misses it by more than
+  2.5 × the median view and by more than the RMS warn line.
+- **Set gates** are measured from a first pose-only fit: tilt is the angle of the virtual screen to
+  the display plane; "two distances" compares the second farthest with the second nearest view.
+- **Pixel thresholds** scale with `width / 640`. The leave-one-out ratio is taken against a floor
+  of 0.05 px so that a noise-free set is not rejected for a ratio of two tiny numbers.
+- **Focal length.** A result whose focal length is still the field-of-view guess is rejected; one
+  that kept the planar start is flagged.
+- **Autofocus.** `focus: "auto"` is refused outright. The refocus check runs on every set that has
+  two distances, whatever the file says: it is the only gate that sees a camera that refocused,
+  because the common-`f` fit hides that in `T_z` and `f` and leaves the residual clean.
+- **Distortion.** "Two runs agree" needs two captures and is not checked here; `--no-distortion`
+  is the redo without the radial terms.
+- **Not checked from a file:** sharpness, motion, exposure, and "the sharpest frame of a short
+  window" belong to the capture.
+
+What the simulator says about it (synthetic rig, lens richer than the model): `T_x`, `T_y`, the
+angles and `f` land inside their spread. **`T_z` carries a bias the gates do not see**: a lens
+whose principal point is off-centre by less than the data can resolve, or whose `fx` and `fy`
+differ slightly, moves `T_z` by more than its subset spread while every view agrees. The `T_z` of a
+passed result is therefore good to the `T_z` reject line, not to its reported spread; a later
+stage that needs it tighter has to bring more information (more views, a larger tilt, or known
+intrinsics), not a tighter threshold.
+
+**Not here yet:** a capture for users (how a provider's camera frames reach the detector, on every
+platform), the store and `xrt_camera_pose` fields for intrinsics and their uncertainty (the solver
+prints, nothing is written), converting intrinsics to another stream mode, and the timing
+measurement for look-around. Each comes with its own change.
 
 ### Camera calibration store (runtime-owned, shared by every class)
 
@@ -991,8 +1116,9 @@ ProbeOrder 200. Two sources, picked by `SOURCE`:
 - `script` (default) — a scripted viewer with **no camera**, the hardware-free CI source; with
   `CAMERA=1` it also simulates a webcam for the §6 calibration (the test bed);
 - `webcam` — the #1855 webcam eye tracker (moved here from `sim_display`): a plain colour webcam,
-  a face estimator for the two pupils, a pinhole + IPD-prior depth model, one-euro smoothing and
-  the MANAGED loss collapse. It pushes display-space eye samples **and** the camera-space block
+  a face estimator for the two pupils, a pinhole + IPD-prior depth model, one-euro smoothing
+  (the eyes' midpoint and the vector between them separately, depth and that vector more heavily than
+  x and y, by capture time) and the MANAGED loss collapse. It pushes display-space eye samples **and** the camera-space block
   (`XRT_TRACKING_SAMPLE_CAMERA_VALID`: camera key — USB `vvvv:pppp`, else the OS device id —
   per-eye unit direction and distance from the optical centre, the raw unsmoothed measurement of
   the newest face frame), so it is the reference input for the §6 calibration. `describe()`
@@ -1163,9 +1289,10 @@ apps beside a service reading the page instead of opening the camera again.
    provider),
    `_SCREEN` matching once providers are passed their screen key (item 3), and replacing the
    coplanar desktop-layout assumption of §4b with a per-screen pose.
-   **Mirror pattern calibration** (§6): designed, with the observation file format and a
-   ray-traced simulator (`tools/tracking_rig/mirror_sim.py`); open: the solver, the CLI verb, the
-   marker set and detector, and the intrinsics in the store and `xrt_camera_pose`.
+   **Mirror pattern calibration** (§6): the solver and `tracking calibrate mirror solve` exist,
+   and so do the marker set, the detector and the guided capture, run by a macOS developer tool
+   (`tools/tracking_rig/mirror_capture`); open: a capture for users, and the intrinsics in the store
+   and `xrt_camera_pose`.
 5. **Service live re-selection**: today a tracking policy change applies at the next service start
    (the scan is one-shot, the advertisement static per instance).
 6. **Per-screen composed `xrEnumerateDisplaysDXR` caps** for a non-primary screen a provider serves

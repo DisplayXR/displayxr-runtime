@@ -10,6 +10,7 @@
 
 #include "os/os_time.h"
 #include "util/u_lift_reproject.h"
+#include "util/u_lift_viewpoint.h"
 #include "util/u_logging.h"
 
 #include <math.h>
@@ -910,6 +911,7 @@ republish_latest_locked(struct conv_stream *st,
 		memcpy(o->rect_center, fr->rect_center, sizeof(o->rect_center));
 		o->rect_size[0] = fr->rect_w_m;
 		o->rect_size[1] = fr->rect_h_m;
+		u_lift_rect_active(o->rect_center, &o->rect_size[0], &o->rect_size[1], fr->active);
 	}
 }
 
@@ -1053,6 +1055,11 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 			memcpy(vin.rect_center, s.frame.rect_center, sizeof(vin.rect_center));
 			vin.rect_w_m = s.frame.rect_w_m;
 			vin.rect_h_m = s.frame.rect_h_m;
+			// The provider converts the letterbox crop's active area only: its
+			// screen is that area, not the whole rect (a 3:2 picture cropped
+			// out of a 16:9 rect on a 16:9 screen gave views shifted ~16 %
+			// against each other).
+			u_lift_rect_active(vin.rect_center, &vin.rect_w_m, &vin.rect_h_m, s.frame.active);
 			vin.nominal_z_m = core->cfg.nominal_z_m;
 			vin.eyes = &eyes;
 			vin.now_ns = t0;
@@ -1100,13 +1107,15 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 			bin.corpus_validated = s.validated;
 			struct conv_policy_budget_out bout;
 			conv_policy_budget(&bin, &bout);
-			pa->strength = bout.strength;
 			pf->budget = bout.budget;
 			pf->rear_cap_m = bout.rear_cap_m;
-			if (s.legacy_units) {
-				// "1 = the module's calibrated budget": the app's strength as is.
-				pa->strength = s.frame.strength > 0.0f ? s.frame.strength : 1.0f;
-			}
+			// The budget's strength, unless the provider applies its own
+			// amount: legacy units ("1 = the module's calibrated budget"), or
+			// OWN_METRIC_BUDGET on metric depth, whose natural / default
+			// already holds the scene's range (applied twice otherwise,
+			// leia-conversion#66). Those get the app's strength as is.
+			pa->strength = conv_policy_provider_strength(&bout, s.frame.strength, bin.depth_kind,
+			                                             s.legacy_units, s.cap_flags);
 		}
 
 		still_params_key(pa, &still_params);
@@ -1200,6 +1209,8 @@ convert_one(struct conv_stream_lane *lane, struct conv_stream *st)
 				memcpy(o->rect_center, s.frame.rect_center, sizeof(o->rect_center));
 				o->rect_size[0] = s.frame.rect_w_m;
 				o->rect_size[1] = s.frame.rect_h_m;
+				// The rect the viewpoints were resolved against: the active area.
+				u_lift_rect_active(o->rect_center, &o->rect_size[0], &o->rect_size[1], s.frame.active);
 			} else {
 				memset(o->rect_center, 0, sizeof(o->rect_center));
 				memset(o->rect_size, 0, sizeof(o->rect_size));

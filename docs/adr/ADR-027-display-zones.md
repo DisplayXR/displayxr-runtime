@@ -352,6 +352,46 @@ panel-cell geometry leaks into the app API beyond the existing advisory
 effective-state readback is the future pressure valve for apps that need to
 know.
 
+#### Amendment (2026-12-29) — apps declare zones, the display processor decides
+
+Decision 6 was written for one session's wish. It holds for **every** producer (zones apps,
+`XR_DXR_weave` present-owners such as the browser, engine plug-ins) and for several windows at once:
+
+| Layer | Does | Must not |
+|---|---|---|
+| App, engine, browser | Declares, per window, the areas that are really 3D; everything else is 2D. | Leave out, enlarge or merge areas because of what a panel can switch. Branch on lens or zone-grid capability, or on a vendor, to decide what to declare. |
+| Runtime, service | Clips each window's areas to what is visible, unites them per screen, and hands that mask to the display processor. | Collapse the mask to one yes/no, or choose between "mask" and "boolean" from the reported zone grid. |
+| Display processor | Alone maps the mask to the hardware: whole panel, cells, bands, or something new. | Expect apps to know the result. |
+
+**Why.** The same app must work unchanged on a panel with one lens for the whole screen, on one that
+switches locally, and on hardware that does not exist yet. A capability branch above the display
+processor has to be found and changed in every app when such a panel ships.
+
+What this does and does not change:
+
+- `xrt_dp_local_zone_caps` and `XrLocal3DZoneCapabilitiesDXR` stay **informational** (diagnostics, UI).
+  They are not an input to what is declared or published.
+- Reasons that are not about the panel still apply: a hidden or covered window (ADR-062), an app's own
+  2D mode, the panel lease (ADR-035), a workspace controller's policy (below).
+- A display processor **without** the zone slots still gets the global `request_display_mode` fallback
+  (tier 1 above). That is compatibility with an old plug-in, not a panel capability check.
+- The mask still drives only the hardware, never content or alpha (ADR-028).
+- The runtime may skip publishing a mask that has not changed.
+- The runtime may read the zone grid **after** publishing, to check that a display processor did what it
+  accepted (the service's one-shot wish watchdog, `service_weave_wish_watchdog`). That never changes
+  what is published.
+
+**Test.** Two simulated display processors, one with a 1x1 zone grid and one with a larger grid, must
+receive the identical mask from the same scene.
+
+**Known deviations**, to be removed with the multi-window work (#3059):
+
+- ADR-062 D5 as first written published the per-screen mask only on a grid larger than 1x1 (corrected
+  there).
+- The `comp_multi` weave engines (`XR_DXR_weave` on desktop Linux, macOS and Android) publish no mask;
+  the display processor gets only a 2D/3D request for the whole panel. Only the D3D11 service publishes
+  the mask on this route.
+
 ### Workspace interaction
 
 In workspace mode the controller owns the display mode (`xrRequestDisplayMode`
@@ -359,7 +399,18 @@ is already a no-op for workspace clients). Consistently: **a workspace
 client's wish is ignored in v1** — zone *rendering* (per-zone rigs and rects)
 still works inside the client's tile; only the hardware wish is inert.
 Clipping each client's wish to its tile and merging across clients is reserved
-for v2. `xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
+for v2.
+
+One exception on the Windows D3D11 service (runtime #3100): a weave
+present-owner that holds the controller's **foreground override** (its own
+window is the foreground window, so it is shown instead of the workspace) may
+publish its wish, and only to its own display processor, never to the shared
+panel one. The service withdraws that wish when the override ends, moves to
+another client, or a controller starts over a wish from before it. Every other
+client under a controller stays as above. The rule is
+`comp_override_wish_policy.h`.
+
+`xrSetWorkspaceViewRigDXR` overrides apply **per zone** — the override
 substitutes rig tunables on every zone-scoped locate; zone rects stay app-owned
 (controllers own visual policy; apps own their internal layout).
 
