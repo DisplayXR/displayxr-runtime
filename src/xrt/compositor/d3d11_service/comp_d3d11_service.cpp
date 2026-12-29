@@ -36235,7 +36235,14 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 		(void)DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
 		f.hidden = IsWindowVisible(h) == FALSE || IsIconic(h) != FALSE || cloaked != 0;
 	}
-	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys);
+	// On no monitor at all (dragged fully off the desktop): nothing of it can be
+	// seen, so nothing is woven for it. Decided here, before any GPU work.
+	HMONITOR mon = nullptr;
+	if (!f.gone && !f.hidden) {
+		mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+	}
+	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys) ||
+	              (!f.gone && !f.hidden && mon == nullptr);
 	f.dp = (enum comp_weave_window_dp_state)ww->obj_dp.load(std::memory_order_acquire);
 	f.dp_backoff = ww->obj_dp_started_ns != 0 && now_ns - ww->obj_dp_started_ns < SVC_WINDOW_DP_RETRY_NS;
 	const struct comp_weave_window_verdict v = comp_weave_window_decide(&f);
@@ -36246,7 +36253,6 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 		RECT cr = {};
 		POINT o = {0, 0};
 		if (GetClientRect(h, &cr) && ClientToScreen(h, &o)) {
-			HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
 			(void)comp_weave_window_geometry_note(&ww->obj_geom, (int32_t)o.x, (int32_t)o.y,
 			                                      (uint32_t)(cr.right - cr.left),
 			                                      (uint32_t)(cr.bottom - cr.top), (int32_t)(intptr_t)mon);
