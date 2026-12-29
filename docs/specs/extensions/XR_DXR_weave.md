@@ -1474,6 +1474,37 @@ a destroyed window (or another session's) reliably reports `XR_ERROR_HANDLE_INVA
 now covers only what is not one window's condition. Calls for one session's windows may come from
 several threads; the runtime runs them one at a time.
 
+**What a caller can rely on** (Windows D3D11 service):
+
+- *A new window.* Its display processor is brought up off the session's thread. Until it is there
+  the window's submits report `FLAT_NOT_READY`; the session's other windows go on weaving.
+- *A resize.* The display processor stays with the window, and the output is allocated again
+  inside the submit that brings the new size. That submit is `WOVEN` (it hands out the new
+  handles); a resize is not a `FLAT_NOT_READY`.
+- *A window that is not woven.* The service does not open or read that submit's input and overlay
+  textures. The caller may reuse them at once.
+- *A window that is gone.* The next submit reports `FLAT_GONE`, and so does every later one.
+  `xrDestroyWeaveWindowDXR` is still valid then, and is what ends it.
+- *The input fence* (v24) is one counter for the session. Its values rise across all windows.
+- *A window left without a woven submit for the weave-idle time* (hidden, for example) gives its
+  display processor back. When it is submitted again it reports `FLAT_NOT_READY` until it is back.
+
+**Two sessions on one OS window.** An application may hold two sessions that name the same OS
+window, one that submits and one that tracks the window (snap, 2D regions, views). Each decides
+for itself between its implicit window and window objects.
+
+- A window gets its display processor at its first submit. The session that submits therefore
+  holds it and declares the 3D areas. A window object that is never submitted costs a table
+  entry; creating or destroying it changes nothing for the other session's weave.
+- A snap from the session that does not submit is answered by the other session's display
+  processor for that OS window.
+- Sticky 2D regions are for the OS window. A session with window objects takes into its mask the
+  regions that any session set for that OS window, through a window object or through a bound
+  implicit window. (A session that submits through its *implicit* window uses its own regions
+  only, as before v27.)
+- A display-mode request from a session whose implicit window is woven by another session's
+  window objects is accepted and ignored: the declared areas decide for that window.
+
 **Wire.** Each frame costs one message per window, as for one window: the submit carries the
 window's id and the reply its state. Other calls name the window only when it differs from the
 last one. The messages of a session without window objects are unchanged.
