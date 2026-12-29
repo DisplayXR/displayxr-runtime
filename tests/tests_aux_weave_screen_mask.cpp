@@ -314,6 +314,83 @@ TEST_CASE("screen mask: one writer per screen, the oldest window that can carry"
 	u_wsm_screen_fini(&s);
 }
 
+TEST_CASE("window gate: the display held in 2D by the user or a controller, never by a read-back")
+{
+	// The hold is the runtime's own policy: the user's key or a controller's 2D.
+	REQUIRE_FALSE(u_weave_display_held_2d(false, -1));
+	REQUIRE(u_weave_display_held_2d(true, -1));
+	REQUIRE(u_weave_display_held_2d(false, 0));
+	REQUIRE_FALSE(u_weave_display_held_2d(false, 1));
+	REQUIRE(u_weave_display_held_2d(true, 1)); // the user's 2D key under a controller's 3D
+
+	// The more lasting reason wins: no screen, hidden, held in 2D, not ready.
+	REQUIRE(u_weave_window_gate(false, false, false, false) == XRT_WEAVE_WINDOW_STATE_NONE);
+	REQUIRE(u_weave_window_gate(false, false, true, false) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(u_weave_window_gate(false, false, true, true) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(u_weave_window_gate(false, true, true, false) == XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN);
+	REQUIRE(u_weave_window_gate(true, true, true, true) == XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN);
+	REQUIRE(u_weave_window_gate(false, false, false, true) == XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY);
+	REQUIRE((int)XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D == 8);
+}
+
+TEST_CASE("window gate: 2D chosen takes the window's areas out of the mask; released puts them back")
+{
+	// What weave_window_pre_submit / _post_submit do with the screen's mask,
+	// replayed with the same calls: a held window reports nothing, a woven one
+	// its areas.
+	struct u_wsm_screen s = {};
+	REQUIRE(u_wsm_screen_set_size(&s, 200, 100, 2));
+	const int64_t forever = INT64_MAX;
+	const struct u_wsm_window none = {};
+	struct u_wsm_window a = window_with_area(0, 0, 60, 40);
+	struct u_wsm_window b = window_with_area(100, 0, 40, 40);
+
+	auto submit = [&](uint64_t owner, const struct u_wsm_window *areas, bool user_2d, int controller,
+	                  int64_t t) -> enum xrt_weave_window_state_kind {
+		const enum xrt_weave_window_state_kind g =
+		    u_weave_window_gate(false, false, u_weave_display_held_2d(user_2d, controller), false);
+		if (g != XRT_WEAVE_WINDOW_STATE_NONE) {
+			REQUIRE(u_wsm_screen_set(&s, owner, &none, true, t)); // pre_submit: out of the mask
+			(void)u_wsm_screen_elect(&s, t, forever);
+			return g;
+		}
+		REQUIRE(u_wsm_screen_set(&s, owner, areas, true, t)); // post_submit: the areas
+		(void)u_wsm_screen_elect(&s, t, forever);
+		return XRT_WEAVE_WINDOW_STATE_WOVEN;
+	};
+
+	// Two windows woven: both in the mask.
+	REQUIRE(submit(1, &a, false, -1, 10) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(submit(2, &b, false, -1, 10) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	const uint64_t hash_woven = s.hash;
+	REQUIRE(s.any);
+	REQUIRE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(u_wsm_screen_contributes(&s, 2));
+
+	// The user picks 2D: each window's next submit is state 8, its areas leave.
+	REQUIRE(submit(1, &a, true, -1, 20) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(s.any); // window 2 has not submitted since
+	REQUIRE(submit(2, &b, true, -1, 20) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(s.any); // nothing 3D on the screen: the mask is cleared
+	REQUIRE(submit(1, &a, true, -1, 30) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D); // it keeps submitting
+
+	// The user picks 3D again: the next submit is WOVEN, the areas are back.
+	REQUIRE(submit(1, &a, false, -1, 40) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(submit(2, &b, false, -1, 40) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(s.hash == hash_woven);
+
+	// A workspace controller's 2D holds the same way, and its 3D (or leaving) ends it.
+	REQUIRE(submit(1, &a, false, 0, 50) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE_FALSE(u_wsm_screen_contributes(&s, 1));
+	REQUIRE(submit(1, &a, false, 1, 60) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(submit(1, &a, false, 0, 70) == XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D);
+	REQUIRE(submit(1, &a, false, -1, 80) == XRT_WEAVE_WINDOW_STATE_WOVEN);
+	REQUIRE(s.hash == hash_woven);
+	u_wsm_screen_fini(&s);
+}
+
 TEST_CASE("weave session: its implicit window or window objects, never both")
 {
 	const auto none = U_WEAVE_SESSION_KIND_NONE;

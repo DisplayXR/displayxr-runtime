@@ -4787,6 +4787,7 @@ weave_window_set_state(struct multi_weave_linux *w, uint32_t state)
 	    "FLAT_BUDGET",
 	    "FLAT_GONE",
 	    "FLAT_EMPTY (it declared no 3D area)",
+	    "FLAT_DISPLAY_2D (the user or a workspace controller holds the display in 2D)",
 	};
 	U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): state %s", w->win_id, w->window_id,
 	        (size_t)state < ARRAY_SIZE(names) ? names[state] : "?");
@@ -4815,10 +4816,18 @@ weave_window_off_screen(struct multi_compositor *mc, struct multi_weave_linux *w
  * Before a window object's submit (its lock held): can the window be woven at
  * all? false = no, and its state says why (the submit is then refused without
  * touching its output, and the app is told to draw the window flat). The more
- * lasting reason wins: on no screen, hidden, not ready. FLAT_GONE is never
- * reported here: on native Wayland a window that leaves the shell's list may
- * come back (it is hidden), and for an X11 window this engine has no source
- * that says it is gone.
+ * lasting reason wins (u_weave_window_gate): on no screen, hidden, display held
+ * in 2D, not ready. FLAT_GONE is never reported here: on native Wayland a
+ * window that leaves the shell's list may come back (it is hidden), and for an
+ * X11 window this engine has no source that says it is gone.
+ *
+ * The display is held in 2D (FLAT_DISPLAY_2D, ADR-067 R3) by the runtime's own
+ * policy only: the 2D mode the user chose with the 2D/3D key, or a workspace
+ * controller's 2D request (u_weave_display_held_2d). Never the display
+ * processor's read-back: a display processor that keeps its lens off for its
+ * own reasons gets both views and the true areas, as always, and gives the flat
+ * picture itself. While held, the window's areas leave the screen's mask; the
+ * first submit after the hold ends weaves again and puts them back.
  */
 static bool
 weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
@@ -4832,29 +4841,30 @@ weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
 	struct u_wsm_window probe; // only the visible part is read below
 	probe.visible_known = false;
 	probe.visible_count = 0;
-	uint32_t flat = XRT_WEAVE_WINDOW_STATE_NONE;
 	const bool listed = weave_window_visibility(mc, w, &panel, &probe);
-	if (weave_window_off_screen(mc, w, &panel)) {
-		// A window on another screen is not woven by this engine yet: it has
-		// one mask and one writer, for the session screen. Flat, never a weave
-		// with the session screen's phase on a panel it was not made for.
-		flat = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
-	} else if (!listed || (probe.visible_known && probe.visible_count == 0)) {
-		flat = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+	// A window on another screen is not woven by this engine yet: it has one
+	// mask and one writer, for the session screen. Flat, never a weave with the
+	// session screen's phase on a panel it was not made for.
+	const bool no_screen = weave_window_off_screen(mc, w, &panel);
+	const bool hidden = !listed || (probe.visible_known && probe.visible_count == 0);
+	int controller_wish = -1;
+#ifdef COMP_MULTI_SHARED_SURFACE
+	controller_wish = mc->msc->shared_hw_3d_controller_wish;
+#endif
+	const bool display_2d = u_weave_display_held_2d(mc->msc->user_display_2d != 0, controller_wish);
+	// Its engine is being brought up on a thread of its own.
+	const bool not_ready = !w->engine_initialized && w->bringup_busy;
+	const enum xrt_weave_window_state_kind flat = u_weave_window_gate(no_screen, hidden, display_2d, not_ready);
+	if (flat == XRT_WEAVE_WINDOW_STATE_NONE) {
+		return true;
 	}
-	if (flat != XRT_WEAVE_WINDOW_STATE_NONE) {
-		// Its areas leave the screen's mask, nothing is woven.
-		weave_window_set_state(w, flat);
+	weave_window_set_state(w, flat);
+	if (flat != XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY) {
+		// Its areas leave the screen's mask, nothing is woven. (A window not
+		// ready yet was in no mask, so there is nothing to take out.)
 		weave_mask_report(vk, mc, w, NULL, false);
-		return false;
 	}
-	if (!w->engine_initialized && w->bringup_busy) {
-		// Its engine is being brought up on a thread of its own. (It was in
-		// no mask yet, so there is nothing to take out.)
-		weave_window_set_state(w, XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY);
-		return false;
-	}
-	return true;
+	return false;
 }
 
 /*!

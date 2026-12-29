@@ -1864,6 +1864,17 @@ struct multi_system_compositor
 	//! Service for creating per-session render targets (provided by comp_main)
 	struct comp_target_service *target_service;
 
+	/*!
+	 * ADR-067 R3: the user's 2D/3D key (V, '0' / '1') last switched the display
+	 * to 2D (1) or 3D (0). Not "the display is in 2D": it starts at 0, and a
+	 * display that is merely in 2D holds nobody. Holds the window objects of a
+	 * weave session flat (XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D) until the next
+	 * key. Written by the render thread's key check, read by weave clients'
+	 * submit threads: a plain int, last writer wins (as
+	 * shared_hw_3d_controller_wish).
+	 */
+	int user_display_2d;
+
 #ifdef XRT_OS_ANDROID
 	/*!
 	 * #563/#1039: last observed android_globals output-surface validity

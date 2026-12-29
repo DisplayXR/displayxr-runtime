@@ -1453,8 +1453,15 @@ values rise across all windows.
 | `FLAT_NO_SCREEN` | On no screen that has a display processor. |
 | `FLAT_NOT_READY` | The display processor for its screen is coming up. |
 | `FLAT_BUDGET` | The runtime does not weave this window now. |
-| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. Reported only where the system can say so (an HWND, an X11 window). Never on native Wayland, where a window that leaves the shell's list is `FLAT_HIDDEN`: the app destroys the object itself when it closes the window. |
+| `FLAT_GONE` | The OS window no longer exists. Stays so until the object is destroyed. Reported only where the system can say so: on Windows (an HWND that is no longer a window). **Never on desktop Linux**: X11 gives the runtime no close signal for another process's window, and on native Wayland a window that leaves the shell's list is `FLAT_HIDDEN` (it may come back). There the app destroys the object itself when it closes the window. |
 | `FLAT_EMPTY` | The submit declared no 3D area. |
+| `FLAT_DISPLAY_2D` | The display is held in 2D by the user or a workspace controller. The areas stay declared; draw one view. 3D comes back by itself. |
+
+**A display the display processor keeps flat for its own reasons is not `FLAT_DISPLAY_2D`.** That
+state is reported only for the runtime's own policy: the 2D mode the user chose (the 2D/3D key) or a
+workspace controller's mode, never a read-back of the panel. When a display processor keeps the
+display 2D for a reason of its own, the runtime still weaves every window, always with both views
+and the true areas; giving a clean flat picture then is the display processor's job.
 
 For every state but `WOVEN` the submit returns `XR_SUCCESS`, hands out no texture and leaves the
 earlier output alone. The caller then shows **one view, flat**: never the side-by-side input and
@@ -1484,6 +1491,57 @@ a destroyed window (or another session's) reliably reports `XR_ERROR_HANDLE_INVA
 **Errors**, next to §4b: `XR_ERROR_RUNTIME_FAILURE` keeps its meaning (refused this time, retry) and
 now covers only what is not one window's condition. Calls for one session's windows may come from
 several threads; the runtime runs them one at a time.
+
+**What a caller can rely on** (Windows D3D11 service):
+
+- *A new window.* Its display processor is brought up off the session's thread. Until it is there
+  the window's submits report `FLAT_NOT_READY`; the session's other windows go on weaving.
+- *A resize.* The display processor stays with the window, and the output is allocated again
+  inside the submit that brings the new size. That submit is `WOVEN` (it hands out the new
+  handles); a resize is not a `FLAT_NOT_READY`.
+- *A window that is not woven.* The service does not open or read that submit's input and overlay
+  textures. The caller may reuse them at once.
+- *A window that is gone.* The next submit reports `FLAT_GONE`, and so does every later one.
+  `xrDestroyWeaveWindowDXR` is still valid then, and is what ends it.
+- *A display held in 2D.* While the user's 2D choice or a workspace controller's mode holds, every
+  window of the session reports `FLAT_DISPLAY_2D` and nothing of it is read or woven. The caller
+  keeps submitting its areas. The first submit after the hold ends is answered as if it had never
+  been: no new geometry, select or create is needed, and `geometryGeneration` has not moved. (The
+  window's display processor may have been given back meanwhile; then `FLAT_NOT_READY` comes
+  first.) A caller older than this value sees a number it does not know and draws flat.
+- *The input fence* (v24) is one counter for the session. Its values rise across all windows.
+- *A window left without a woven submit for the weave-idle time* (hidden, for example) gives its
+  display processor back. When it is submitted again it reports `FLAT_NOT_READY` until it is back.
+
+**What differs on desktop Linux** (the service weave engine):
+
+- *A window that is gone* is never reported: no `FLAT_GONE` (see the state table). An X11 window
+  that closes keeps the object; its submits report what the desktop shell says of it, and the app
+  destroys the object.
+- *A display held in 2D.* The hold is the 2D mode the user chose with the runtime's 2D/3D key (V,
+  or 0) or a workspace controller's 2D request, never the panel's read-back. While it holds, every
+  window object's submit stops before the weave, its areas leave the screen's mask, and it reports
+  `FLAT_DISPLAY_2D`. The first submit after the user picks 3D again (or the controller asks for 3D,
+  or goes away) is `WOVEN` and its areas are back in the mask. A session with window objects cannot
+  hold the display in 2D itself: its display-mode requests are ignored.
+- *A new window* is brought up off the session's thread too (by default); until it is there its submits report
+  `FLAT_NOT_READY`.
+
+**Two sessions on one OS window.** An application may hold two sessions that name the same OS
+window, one that submits and one that tracks the window (snap, 2D regions, views). Each decides
+for itself between its implicit window and window objects.
+
+- A window gets its display processor at its first submit. The session that submits therefore
+  holds it and declares the 3D areas. A window object that is never submitted costs a table
+  entry; creating or destroying it changes nothing for the other session's weave.
+- A snap from the session that does not submit is answered by the other session's display
+  processor for that OS window.
+- Sticky 2D regions are for the OS window. A session with window objects takes into its mask the
+  regions that any session set for that OS window, through a window object or through a bound
+  implicit window. (A session that submits through its *implicit* window uses its own regions
+  only, as before v27.)
+- A display-mode request from a session whose implicit window is woven by another session's
+  window objects is accepted and ignored: the declared areas decide for that window.
 
 **Wire.** Each frame costs one message per window, as for one window: the submit carries the
 window's id and the reply its state. A locate for a window carries the window's id too, on a message

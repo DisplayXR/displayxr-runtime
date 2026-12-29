@@ -2773,6 +2773,16 @@ multi_apply_mode_key(struct multi_compositor *mc,
 	const struct u_rendering_mode_key_decision d = u_rendering_modes_decide_key(
 	    have_table ? head->rendering_modes : NULL, have_table ? head->rendering_mode_count : 0,
 	    have_table ? head->hmd->active_rendering_mode_index : 0, toggle, (int32_t)selected, qwerty_force_2d, 0);
+	if (d.action == U_RENDERING_MODE_KEY_APPLY || d.action == U_RENDERING_MODE_KEY_HARDWARE_ONLY) {
+		// ADR-067 R3: the user's own choice. It holds a weave session's window
+		// objects flat until the user's next key ends it
+		// (comp_multi_weave_linux.c, weave_window_pre_submit).
+		if (mc->msc->user_display_2d != (d.want_3d ? 0 : 1)) {
+			U_LOG_W("weave(v27): the user's 2D/3D key chose %s; window objects are %s", d.want_3d ? "3D" : "2D",
+			        d.want_3d ? "woven again from their next submit" : "held flat (FLAT_DISPLAY_2D)");
+		}
+		mc->msc->user_display_2d = d.want_3d ? 0 : 1;
+	}
 	switch (d.action) {
 	case U_RENDERING_MODE_KEY_APPLY:
 		head->hmd->active_rendering_mode_index = d.target;
