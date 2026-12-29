@@ -384,8 +384,13 @@ What this does and does not change:
 **Test.** Two simulated display processors, one with a 1x1 zone grid and one with a larger grid, must
 receive the identical mask from the same scene.
 
-**Known deviations**, to be removed: ADR-062 D5 as first written published the per-screen mask only on
-a grid larger than 1x1 (corrected there). The multi-window work (#3059) lists any others in the code.
+**Known deviations**, to be removed with the multi-window work (#3059):
+
+- ADR-062 D5 as first written published the per-screen mask only on a grid larger than 1x1 (corrected
+  there).
+- The `comp_multi` weave engines (`XR_DXR_weave` on desktop Linux, macOS and Android) publish no mask;
+  the display processor gets only a 2D/3D request for the whole panel. Only the D3D11 service publishes
+  the mask on this route.
 
 ### Workspace interaction
 
