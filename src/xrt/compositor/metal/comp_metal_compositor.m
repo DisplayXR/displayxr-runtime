@@ -16,6 +16,7 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CABase.h> // CACurrentMediaTime (present feedback)
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
 
@@ -25,7 +26,9 @@
 #include "comp_metal_desktop_bg.h" // live desktop behind a transparent window (#2264)
 #include "comp_metal_alpha_probe.h" // lazy transparency (#2264)
 #include "comp_metal_bg_preview.h" // rear depth budget source (#2264)
+#include "comp_metal_present_timing.h" // #206 on macOS: host time -> monotonic, refresh rate
 #include "util/comp_rear_budget.h" // XR_DXR_depth_budget runner
+#include "util/comp_weave_present_feedback.h" // #206: present times -> weave->scanout horizon
 
 #include "util/comp_cursor_look.h"
 #include "util/comp_layer_accum.h"
@@ -128,6 +131,56 @@ struct comp_metal_zone_mask
 	uint32_t w;            //!< Mask width in client-window pixels
 	uint32_t h;            //!< Mask height in client-window pixels
 	bool submitted;        //!< True once submitted at least once
+};
+
+/*!
+ * #206 on macOS: the weave->scanout horizon from measured present times.
+ *
+ * Each weave is recorded (sequence number -> weave start) in @ref pf before
+ * its drawable is presented; the drawable's presented handler reports when it
+ * reached the screen, and util/comp_weave_present_feedback.h (the predictor
+ * the Windows service and the Android engine use) turns those reports into the
+ * horizon handed to the DP's set_predicted_scanout slot for the next weave.
+ *
+ * Heap-allocated and reference-counted because a presented handler can run
+ * after the compositor is gone (Metal calls it on its own thread whenever the
+ * frame lands, or with presentedTime 0 when it never does): the compositor
+ * holds one reference, every registered handler one more, and the last
+ * release frees it. @ref lock guards @ref pf (handler thread vs. the commit
+ * thread); the other fields belong to the commit thread.
+ */
+struct metal_present_feedback
+{
+	atomic_int refs;
+	struct os_mutex lock;
+	struct comp_weave_pf pf; //!< under lock
+
+	// Commit thread only.
+	uint64_t seq;              //!< last weave recorded (the "fence value"), 0 = none
+	uint64_t last_horizon_ns;  //!< last horizon handed to the DP, 0 = none
+	uint64_t last_log_ns;      //!< last once-a-second summary
+	uint64_t weaves_since_log; //!< weaves recorded since that summary
+	uint64_t handed_since_log; //!< ...of which a horizon was handed over
+	int mode;                  //!< 0 median, 1 grid (default), 2 queue — as the Windows service
+	bool first_logged;         //!< "horizon engaged" lifecycle line written
+	bool bad_logged;           //!< "every horizon out of bounds" written for this episode
+};
+
+/*!
+ * The screen the window is on, as the commit thread may read it. AppKit
+ * (NSView.window, NSWindow.screen, NSScreen.deviceDescription) is main-thread
+ * only, so a block queued on the main queue at most once a second fills these
+ * atomics; the commit thread only calls the thread-safe CGDisplay* functions on
+ * the cached display ID. Reference-counted like @ref metal_present_feedback: a
+ * queued block holds its own reference and may run after the compositor is
+ * gone (it then touches only this box and the view / window it retained).
+ */
+struct metal_screen_cache
+{
+	atomic_int refs;
+	_Atomic uint32_t display_id; //!< CGDirectDisplayID of the window's screen, 0 = unknown
+	_Atomic uint32_t max_fps;    //!< NSScreen.maximumFramesPerSecond, 0 = unknown
+	atomic_bool in_flight;       //!< a refresh block is queued on main
 };
 
 /*
@@ -324,8 +377,19 @@ struct comp_metal_compositor
 	//! Current frame ID.
 	int64_t frame_id;
 
-	//! Display refresh rate in Hz.
+	//! Display refresh rate in Hz: the rate of the screen the window is on,
+	//! re-read once a second (metal_update_refresh_rate); 60 until read.
+	//! Written and read under @ref mutex.
 	float display_refresh_rate;
+	//! Last time the refresh rate was read (commit thread).
+	uint64_t refresh_checked_ns;
+	//! The window's screen, read on the main thread (metal_update_refresh_rate).
+	struct metal_screen_cache *screen_cache;
+
+	//! #206 on macOS: present feedback -> the DP's predicted scanout. NULL when
+	//! switched off (DXR_WEAVE_PRESENT_FEEDBACK=0) or not applicable
+	//! (headless / shared IOSurface: nothing is presented).
+	struct metal_present_feedback *present_fb;
 
 	//! Time of the last predicted display time.
 	uint64_t last_display_time_ns;
@@ -2253,6 +2317,11 @@ metal_compositor_predict_frame(struct xrt_compositor *xc,
 	int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
+	// SCOPE NOTE (#206 on macOS): the app's predicted display time is still a
+	// fixed two-period guess (now with the screen's real period). The present
+	// feedback (metal_pf_*) only sets the DP's weave->scanout horizon; it does
+	// NOT feed this value, so xrLocateViews at the app's display time is not
+	// measured-accurate. Deliberately out of scope; see PR #3074.
 	*out_predicted_display_time_ns = now_ns + period_ns * 2;
 	*out_predicted_display_period_ns = period_ns;
 	*out_wake_time_ns = now_ns;
@@ -2273,14 +2342,16 @@ metal_compositor_wait_frame(struct xrt_compositor *xc,
 {
 	struct comp_metal_compositor *c = metal_comp(xc);
 
-	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
-
 	os_mutex_lock(&c->mutex);
+
+	// Under the lock: the commit thread re-reads the screen's rate.
+	int64_t period_ns = (int64_t)(U_TIME_1S_IN_NS / c->display_refresh_rate);
 
 	c->frame_id++;
 	*out_frame_id = c->frame_id;
 
 	int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	// Same fixed two-period guess as predict_frame; see the scope note there.
 	*out_predicted_display_time_ns = now_ns + period_ns * 2;
 	*out_predicted_display_period_ns = period_ns;
 
@@ -5184,6 +5255,265 @@ metal_apply_mode_key(struct comp_metal_compositor *c, bool toggle, int selected,
 #endif
 
 /*
+ *
+ * #206 on macOS: the screen's refresh rate and present feedback.
+ *
+ */
+
+//! Same bound as the Windows service and the Android engine.
+#define METAL_PF_HORIZON_MAX_NS (200ULL * U_TIME_1MS_IN_NS)
+//! Period of the debug summary line.
+#define METAL_PF_LOG_PERIOD_NS ((uint64_t)U_TIME_1S_IN_NS)
+
+static void
+metal_screen_cache_release(struct metal_screen_cache *sc)
+{
+	if (sc != NULL && atomic_fetch_sub(&sc->refs, 1) == 1) {
+		free(sc);
+	}
+}
+
+/*!
+ * The refresh rate of the screen the window is on, re-read at most once a
+ * second (no AppKit notification reaches the commit thread cheaply, so a mode
+ * change or a move to another screen is picked up within a second or two).
+ *
+ * Threading: the screen is looked up ON THE MAIN THREAD by a block queued here
+ * (at most one in flight), which stores the CGDirectDisplayID and
+ * maximumFramesPerSecond in @ref metal_screen_cache atomics. This thread reads
+ * only those and the thread-safe CGDisplayCopyDisplayMode. The first second
+ * therefore uses the previous value (60 at start); if the app never runs the
+ * main queue, it stays at 60. Without a window on a screen (headless, hosted)
+ * the last value stays too.
+ */
+static void
+metal_update_refresh_rate(struct comp_metal_compositor *c, uint64_t now_ns)
+{
+	if (c->refresh_checked_ns != 0 && now_ns - c->refresh_checked_ns < (uint64_t)U_TIME_1S_IN_NS) {
+		return;
+	}
+	c->refresh_checked_ns = now_ns;
+	struct metal_screen_cache *sc = c->screen_cache;
+	if (sc == NULL) {
+		return;
+	}
+
+	// Ask the main thread for the screen (for the NEXT check). The block
+	// retains the view and window it captures (block copy), and the box.
+	NSView *view = c->view;
+	NSWindow *window = c->window;
+	if ((view != nil || window != nil) && !atomic_exchange(&sc->in_flight, true)) {
+		atomic_fetch_add(&sc->refs, 1);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSWindow *win = view != nil ? view.window : window;
+			NSScreen *screen = win != nil ? win.screen : nil;
+			if (screen != nil) {
+				NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+				atomic_store(&sc->display_id, num != nil ? (uint32_t)num.unsignedIntValue : 0u);
+				uint32_t fps = 0;
+				if (@available(macOS 12.0, *)) {
+					const NSInteger m = screen.maximumFramesPerSecond;
+					fps = m > 0 ? (uint32_t)m : 0u;
+				}
+				atomic_store(&sc->max_fps, fps);
+			}
+			atomic_store(&sc->in_flight, false);
+			metal_screen_cache_release(sc);
+		});
+	}
+
+	const CGDirectDisplayID did = (CGDirectDisplayID)atomic_load(&sc->display_id);
+	if (did == 0) {
+		return; // not looked up yet, or no screen: keep the last value
+	}
+	double mode_hz = 0.0;
+	CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+	if (mode != NULL) {
+		mode_hz = CGDisplayModeGetRefreshRate(mode); // 0 on many built-in panels
+		CGDisplayModeRelease(mode);
+	}
+	const double max_fps = (double)atomic_load(&sc->max_fps);
+	const float hz = (float)comp_metal_pick_refresh_hz(mode_hz, max_fps);
+
+	os_mutex_lock(&c->mutex);
+	const float old_hz = c->display_refresh_rate;
+	c->display_refresh_rate = hz;
+	os_mutex_unlock(&c->mutex);
+
+	if (fabsf(hz - old_hz) > 0.01f) {
+		U_LOG_I("Metal compositor: display refresh %.3f Hz (display %u: mode %.3f Hz, max %.0f fps; was %.3f Hz)",
+		        hz, did, mode_hz, max_fps, old_hz);
+	}
+}
+
+static void
+metal_pf_release(struct metal_present_feedback *fb)
+{
+	if (fb != NULL && atomic_fetch_sub(&fb->refs, 1) == 1) {
+		os_mutex_destroy(&fb->lock);
+		free(fb);
+	}
+}
+
+/*!
+ * NULL when DXR_WEAVE_PRESENT_FEEDBACK=0 (the Windows switch): no presented
+ * handler is registered and the DP is never handed a horizon, which is the
+ * behaviour before #206 reached macOS.
+ */
+static struct metal_present_feedback *
+metal_pf_create(void)
+{
+	const char *e = getenv("DXR_WEAVE_PRESENT_FEEDBACK");
+	if (e != NULL && e[0] == '0') {
+		U_LOG_W("#206: Metal weave present feedback OFF (DXR_WEAVE_PRESENT_FEEDBACK=0) - the DP keeps its own "
+		        "default horizon");
+		return NULL;
+	}
+	struct metal_present_feedback *fb = U_TYPED_CALLOC(struct metal_present_feedback);
+	if (fb == NULL) {
+		return NULL;
+	}
+	if (os_mutex_init(&fb->lock) != 0) {
+		free(fb);
+		return NULL;
+	}
+	atomic_init(&fb->refs, 1);
+	comp_weave_pf_reset(&fb->pf);
+	// Same selection as the Windows service: grid unless DXR_WEAVE_PF_QUEUE=1
+	// (queue) or DXR_WEAVE_PF_GRID=0 (median). All three are scored either way.
+	const char *q = getenv("DXR_WEAVE_PF_QUEUE");
+	const char *g = getenv("DXR_WEAVE_PF_GRID");
+	fb->mode = (q != NULL && q[0] == '1') ? 2 : ((g != NULL && g[0] == '0') ? 0 : 1);
+	U_LOG_W("#206: Metal weave present feedback ON - drawables' present times drive the DP's predicted scanout, "
+	        "%s predictor (DXR_WEAVE_PRESENT_FEEDBACK=0 switches it off)",
+	        fb->mode == 2 ? "queue" : (fb->mode == 1 ? "grid" : "median"));
+	return fb;
+}
+
+//! The once-a-second debug line (commit thread, @p fb->lock NOT held).
+static void
+metal_pf_log_summary(struct comp_metal_compositor *c, struct metal_present_feedback *fb, uint64_t now_ns)
+{
+	os_mutex_lock(&fb->lock);
+	const struct comp_weave_pf_stats st = comp_weave_pf_take_stats(&fb->pf, now_ns);
+	const struct comp_weave_pf_grid_stats g = comp_weave_pf_take_grid_stats(&fb->pf);
+	(void)comp_weave_pf_take_scores(&fb->pf); // keep the score window bounded
+	os_mutex_unlock(&fb->lock);
+
+	os_mutex_lock(&c->mutex);
+	const float hz = c->display_refresh_rate;
+	os_mutex_unlock(&c->mutex);
+
+	// g.err_* are stated minus actual; the line reports presented minus predicted.
+	U_LOG_D("#206: Metal present feedback over 1 s - weaves %" PRIu64 " (horizon handed %" PRIu64
+	        "), reports %" PRIu64 " (rejected %" PRIu64 "); presented minus predicted: median %+.2f ms, "
+	        "|err| p50 %.2f p95 %.2f max %.2f ms (exact %" PRIu64 " late %" PRIu64 " early %" PRIu64
+	        "); weave->present median %.2f ms (min %.2f, max %.2f); horizon handed %.2f ms; "
+	        "period %.3f ms measured, %.3f Hz screen",
+	        fb->weaves_since_log, fb->handed_since_log, st.accepted, st.rejected, -g.err_median_ms,
+	        g.abs_err_p50_ms, g.abs_err_p95_ms, g.abs_err_max_ms, g.exact, g.late, g.early, st.median_ns / 1e6,
+	        st.min_ns / 1e6, st.max_ns / 1e6, fb->last_horizon_ns / 1e6, g.period_ns / 1e6, hz);
+	fb->weaves_since_log = 0;
+	fb->handed_since_log = 0;
+}
+
+/*!
+ * Horizon for the weave about to run (0 = unknown: the DP keeps its default),
+ * and record the weave under a new sequence number for the presented handler
+ * (@ref metal_pf_watch_present) to report against. Call right before
+ * set_predicted_scanout + process_atlas, the instant the DP's eye prediction
+ * is anchored at, as the Windows service does.
+ */
+static uint64_t
+metal_pf_begin_weave(struct comp_metal_compositor *c, uint64_t *out_seq)
+{
+	struct metal_present_feedback *fb = c->present_fb;
+	const uint64_t start_ns = (uint64_t)os_monotonic_get_ns();
+
+	os_mutex_lock(&fb->lock);
+	const struct comp_weave_pf_statement all =
+	    comp_weave_pf_state_all(&fb->pf, start_ns, start_ns, false, METAL_PF_HORIZON_MAX_NS);
+	// state_all fills each slot with its own predictor, else the earlier ones'.
+	const uint32_t slot =
+	    fb->mode == 2 ? COMP_WEAVE_PF_QUEUE : (fb->mode == 1 ? COMP_WEAVE_PF_GRID : COMP_WEAVE_PF_MEDIAN_ONLY);
+	const uint64_t stated = all.scanout_ns[slot];
+	uint64_t horizon_ns = 0;
+	enum comp_weave_pf_source source = COMP_WEAVE_PF_SOURCE_NONE;
+	if (stated > start_ns) {
+		horizon_ns = stated - start_ns;
+		if (fb->mode == 2 && all.queue_used) {
+			source = COMP_WEAVE_PF_SOURCE_QUEUE;
+		} else if (fb->mode >= 1 && all.grid_used) {
+			source = COMP_WEAVE_PF_SOURCE_GRID;
+		} else {
+			source = COMP_WEAVE_PF_SOURCE_MEDIAN;
+		}
+	}
+	comp_weave_pf_note_publish(&fb->pf, source);
+	fb->seq++;
+	comp_weave_pf_record_weave(&fb->pf, fb->seq, start_ns, horizon_ns != 0 ? start_ns + horizon_ns : 0, &all,
+	                           false);
+	const uint64_t median_ns = comp_weave_pf_predict(&fb->pf, start_ns);
+	const uint64_t period_ns = fb->pf.grid.period_ns;
+	const uint64_t deadline_ns = fb->pf.deadline_ns;
+	os_mutex_unlock(&fb->lock);
+
+	// Lifecycle lines only (CLAUDE.md: never per frame).
+	if (horizon_ns != 0) {
+		fb->bad_logged = false;
+		if (!fb->first_logged) {
+			fb->first_logged = true;
+			U_LOG_W("#206: Metal weave present feedback engaged - first horizon %.2f ms (period %.3f ms, "
+			        "deadline offset %.2f ms) handed to the DP",
+			        horizon_ns / 1e6, period_ns / 1e6, deadline_ns / 1e6);
+		}
+	} else if (median_ns > METAL_PF_HORIZON_MAX_NS && !fb->bad_logged) {
+		fb->bad_logged = true;
+		U_LOG_W("#206: Metal weave present feedback - every predicted horizon is outside [0, 200] ms; NOT "
+		        "handed over, the DP keeps its own default");
+	}
+
+	fb->last_horizon_ns = horizon_ns;
+	fb->weaves_since_log++;
+	fb->handed_since_log += horizon_ns != 0 ? 1 : 0;
+	if (start_ns - fb->last_log_ns >= METAL_PF_LOG_PERIOD_NS) {
+		fb->last_log_ns = start_ns;
+		metal_pf_log_summary(c, fb, start_ns);
+	}
+
+	*out_seq = fb->seq;
+	return horizon_ns;
+}
+
+/*!
+ * Report when @p drawable reached the screen, as weave @p seq. Must be called
+ * before the drawable is presented. The handler runs on a Metal thread,
+ * possibly after the compositor is destroyed: it holds its own reference.
+ */
+static void
+metal_pf_watch_present(struct metal_present_feedback *fb, id<CAMetalDrawable> drawable, uint64_t seq)
+{
+	atomic_fetch_add(&fb->refs, 1);
+	[drawable addPresentedHandler:^(id<MTLDrawable> d) {
+		// 0 = never shown (dropped / replaced before scan-out): nothing to report.
+		const CFTimeInterval presented_s = d.presentedTime;
+		if (presented_s > 0.0) {
+			// Both clocks sampled together, now; only the short distance back
+			// to the present is carried across (comp_metal_present_timing.h).
+			const uint64_t mono_now_ns = (uint64_t)os_monotonic_get_ns();
+			const double host_now_s = CACurrentMediaTime();
+			const uint64_t present_ns = comp_metal_host_to_monotonic_ns(presented_s, host_now_s, mono_now_ns);
+			if (present_ns != 0) {
+				os_mutex_lock(&fb->lock);
+				(void)comp_weave_pf_report(&fb->pf, seq, (int64_t)present_ns, mono_now_ns);
+				os_mutex_unlock(&fb->lock);
+			}
+		}
+		metal_pf_release(fb);
+	}];
+}
+
+/*
  * #2622: the frame body. Called only from metal_compositor_layer_commit(),
  * inside its @autoreleasepool — every autoreleased object this creates (the
  * drawable, command buffers, render pass descriptors, encoders) is drained
@@ -5248,6 +5578,10 @@ metal_compositor_layer_commit_frame(struct xrt_compositor *xc, xrt_graphics_sync
 	float dt = (c->last_frame_ns > 0) ? (float)(now_ns - c->last_frame_ns) / 1e9f : 0.016f;
 	c->last_frame_ns = now_ns;
 
+	// The predicted display period follows the window's screen (at most one
+	// read a second).
+	metal_update_refresh_rate(c, now_ns);
+
 	// Runtime-owned placement (ADR-050): decide where this present goes and,
 	// on the main thread, open the CA transaction and apply the pending move
 	// / resize BEFORE the drawable is taken, so the frame is woven for the
@@ -5280,6 +5614,7 @@ metal_compositor_layer_commit_frame(struct xrt_compositor *xc, xrt_graphics_sync
 	// Get output texture — either from shared IOSurface or CAMetalLayer drawable
 	id<MTLTexture> output_texture = nil;
 	id<CAMetalDrawable> drawable = nil;
+	uint64_t pf_seq = 0; //!< #206: this weave's present-feedback sequence number, 0 = not recorded
 
 	if (c->shared_texture != nil) {
 		output_texture = c->shared_texture;
@@ -6643,6 +6978,17 @@ metal_compositor_layer_commit_frame(struct xrt_compositor *xc, xrt_graphics_sync
 			os_mutex_unlock(&c->seg_pub_mutex);
 		}
 
+		// #206 on macOS: the weave->scanout horizon the drawables' measured
+		// present times predict for this weave, handed to the session DP
+		// before it weaves (0 = unknown: its own default). Only a frame that
+		// reaches a drawable is recorded: that is what the report measures.
+		// The DP of another screen's segment gets no horizon (its panel's
+		// vsync is not the one this drawable is presented against).
+		if (c->present_fb != NULL && drawable != nil) {
+			const uint64_t horizon_ns = metal_pf_begin_weave(c, &pf_seq);
+			xrt_display_processor_metal_set_predicted_scanout(c->display_processor, horizon_ns);
+		}
+
 		if (seg_split) {
 			struct comp_metal_segments_frame sf;
 			memset(&sf, 0, sizeof(sf));
@@ -6765,6 +7111,11 @@ metal_compositor_layer_commit_frame(struct xrt_compositor *xc, xrt_graphics_sync
 			[blit endEncoding];
 			[cmd_buf presentDrawable:mirror];
 		}
+	}
+
+	// #206: report when this frame reaches the screen (before it is presented).
+	if (pf_seq != 0 && drawable != nil) {
+		metal_pf_watch_present(c->present_fb, drawable, pf_seq);
 	}
 
 	// Present and commit
@@ -7057,6 +7408,13 @@ metal_compositor_destroy(struct xrt_compositor *xc)
 	os_mutex_destroy(&c->seg_pub_mutex);
 	os_mutex_destroy(&c->mutex);
 	u_eye_history_destroy(&c->eye_hist); // N6 Part 1 (#2144)
+	// #206: drop the compositor's reference; a presented handler still in
+	// flight holds its own and frees the box when it runs.
+	metal_pf_release(c->present_fb);
+	c->present_fb = NULL;
+	// A refresh block still queued on main holds its own reference.
+	metal_screen_cache_release(c->screen_cache);
+	c->screen_cache = NULL;
 
 	free(c);
 }
@@ -7382,7 +7740,7 @@ comp_metal_compositor_create(struct xrt_device *xdev,
 		}
 		U_LOG_I("Created internal Metal device + command queue for Vulkan presentation");
 	}
-	c->display_refresh_rate = 60.0f;
+	c->display_refresh_rate = 60.0f; // until the window's screen is read (metal_update_refresh_rate)
 	c->offscreen = offscreen;
 	c->transparent_background = transparent_background;
 
@@ -7610,6 +7968,18 @@ comp_metal_compositor_create(struct xrt_device *xdev,
 	// global, and an earlier failure return frees c without uninstalling it.
 	mcp_capture_init(&c->mcp_capture);
 	mcp_capture_install(&c->mcp_capture);
+
+	// #206 on macOS: present feedback for the DP's predicted scanout. Only
+	// where frames are presented to a drawable (not a headless IOSurface
+	// session); after the last failure return, which frees c without it.
+	if (c->shared_texture == nil && c->metal_layer != nil) {
+		c->present_fb = metal_pf_create(); // NULL = off (DXR_WEAVE_PRESENT_FEEDBACK=0)
+	}
+	// The window's screen for the refresh rate (main-thread lookups, refcounted).
+	c->screen_cache = U_TYPED_CALLOC(struct metal_screen_cache);
+	if (c->screen_cache != NULL) {
+		atomic_init(&c->screen_cache->refs, 1);
+	}
 
 	*out_xc = &c->base;
 
