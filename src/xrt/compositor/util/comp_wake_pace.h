@@ -47,6 +47,12 @@
  * delay. And a refresh the frame would have lost without the delay too is not
  * held against the delay.
  *
+ * Where the weave runs on a thread of its own (the service), its tick is known
+ * for every frame and does not depend on the app
+ * (@ref comp_wake_pace_weave::tick_known). There a frame that was ready in time
+ * and still had to wait for more than one refresh met a hiccup of that thread,
+ * which is no miss.
+ *
  * In every state where the rule has nothing to work with, or nothing to win, the
  * delay is 0, which is the behaviour without this file (second group).
  *
@@ -77,6 +83,8 @@ extern "C" {
 #define COMP_WAKE_PACE_BLOCKED_NS (2ULL * 1000 * 1000)
 //! Weaves in a row that may miss a tick of their own before the grid is given up.
 #define COMP_WAKE_PACE_UNBLOCKED_MAX 8
+//! A known tick may come this fraction of a period later than the one predicted and move the grid.
+#define COMP_WAKE_PACE_TICK_DRIFT 64
 #define COMP_WAKE_PACE_HOLD_FIRST 120
 #define COMP_WAKE_PACE_HOLD_MAX 960
 //! Delayed frames without a miss after which the hold starts at its first length again.
@@ -191,6 +199,9 @@ struct comp_wake_pace_weave
 	//! The GPU was done with the weave this frame's GPU work queued behind; 0 = none, or unknown.
 	uint64_t busy_ns;
 	uint64_t blocked_ns; //!< how long that wait took
+	//! @ref weave_ns is a tick, however long the frame waited for it; for a frame
+	//! that came too late, the tick it missed.
+	bool tick_known;
 	enum comp_wake_pace_pick pick;
 	bool slot_late; //!< a recent flip came after the vblank it was on course for
 
@@ -379,7 +390,7 @@ comp_wake_pace_locate(struct comp_wake_pace *p)
 }
 
 static inline enum comp_wake_pace_why
-comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns)
+comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns, uint64_t last_tick_ns)
 {
 	if (w->pick == COMP_WAKE_PACE_PICK_NOT_LANDED) {
 		return COMP_WAKE_PACE_MISS_NOT_LANDED;
@@ -390,7 +401,8 @@ comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns)
 	if (w->pick != COMP_WAKE_PACE_PICK_WOVEN && (w->ready_ns == 0 || w->ready_ns > w->weave_ns)) {
 		return COMP_WAKE_PACE_MISS_LATE;
 	}
-	if (w->period_ns != 0 && interval_ns > w->period_ns + w->period_ns / 2) {
+	const bool in_time = w->tick_known && last_tick_ns != 0 && w->ready_ns <= last_tick_ns + w->period_ns;
+	if (w->period_ns != 0 && interval_ns > w->period_ns + w->period_ns / 2 && !in_time) {
 		return COMP_WAKE_PACE_MISS_SLIPPED;
 	}
 	return w->slot_late ? COMP_WAKE_PACE_MISS_WRONG_SLOT : COMP_WAKE_PACE_OK;
@@ -400,7 +412,17 @@ comp_wake_pace_judge(const struct comp_wake_pace_weave *w, uint64_t interval_ns)
 static inline void
 comp_wake_pace_tick(struct comp_wake_pace *p, const struct comp_wake_pace_weave *w)
 {
-	if (w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS) {
+	if (w->tick_known && p->tick_ns != 0 && w->period_ns != 0) {
+		// A thread is sometimes woken late, never early: follow an earlier tick at
+		// once and a later one slowly, or one late tick would move the next aim.
+		const uint64_t since = w->weave_ns > p->tick_ns ? w->weave_ns - p->tick_ns : 0;
+		const uint64_t n = (since + w->period_ns / 2) / w->period_ns;
+		const uint64_t due = p->tick_ns + n * w->period_ns + w->period_ns / COMP_WAKE_PACE_TICK_DRIFT;
+		p->tick_ns = w->weave_ns < due ? w->weave_ns : due;
+		p->unblocked = 0;
+		return;
+	}
+	if (w->tick_known || w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS) {
 		p->tick_ns = w->weave_ns;
 		p->unblocked = 0;
 		return;
@@ -463,16 +485,20 @@ comp_wake_pace_commit(struct comp_wake_pace *p, int64_t frame_id, const struct c
 		return; // says nothing about the steady state
 	}
 
-	p->miss = comp_wake_pace_judge(w, since_tick);
+	p->miss = comp_wake_pace_judge(w, since_tick, last_tick);
 	if (p->miss != COMP_WAKE_PACE_OK) {
 		p->miss_delay_ns = own ? p->delay_ns : 0;
 		p->miss_blocked_ns = w->blocked_ns;
 		p->miss_interval_ns = since_tick;
 		p->miss_slack_ns = w->ready_ns != 0 ? (int64_t)(w->weave_ns - w->ready_ns) : 0;
-		p->miss_excused = p->miss == COMP_WAKE_PACE_MISS_SLIPPED && last_tick != 0 &&
-		                  w->arrive_ns > last_tick + w->period_ns + p->miss_delay_ns;
+		const bool slipped_anyway = p->miss == COMP_WAKE_PACE_MISS_SLIPPED && last_tick != 0 &&
+		                            w->arrive_ns > last_tick + w->period_ns + p->miss_delay_ns;
+		const bool late_anyway = p->miss == COMP_WAKE_PACE_MISS_LATE && w->ready_ns != 0 &&
+		                         w->ready_ns > w->weave_ns + p->miss_delay_ns;
+		p->miss_excused = slipped_anyway || late_anyway;
 	}
-	if (last_tick != 0 && w->period_ns != 0 && w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS) {
+	if (last_tick != 0 && w->period_ns != 0 &&
+	    (w->tick_known || w->blocked_ns >= COMP_WAKE_PACE_BLOCKED_NS)) {
 		const int64_t err = (int64_t)since_tick - (int64_t)w->period_ns;
 		comp_wake_pace_ring_add(&p->tick_err, err < 0 ? -err : err);
 	}

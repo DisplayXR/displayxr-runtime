@@ -591,3 +591,163 @@ TEST_CASE("wake_pace_pick_from_the_late_pick", "[wake_pace]")
 	f.resizing = true;
 	CHECK(comp_wake_pace_pick_from(&f, &r) == COMP_WAKE_PACE_PICK_UNSETTLED);
 }
+
+
+/*
+ *
+ * A weave on a thread of its own: its tick is known for every frame.
+ *
+ */
+
+namespace {
+
+/*!
+ * As @ref app_sim, but the weave ticks whether the frame is there or not, and a
+ * frame that missed its tick is reported with that tick and not held.
+ */
+struct service_sim
+{
+	comp_wake_pace p{};
+	uint64_t cost_ns = 2 * MS;
+	uint64_t now = 1000 * PERIOD + 200 * US;
+	uint64_t last_tick = 1000 * PERIOD; //!< of the last frame
+	uint64_t tick_late_ns = 0;          //!< how late the thread notes the next one
+	uint32_t skip = 0;                  //!< ticks it misses before that
+	int64_t id = 0;
+	uint32_t late = 0;
+	comp_wake_pace_result r{};
+
+	service_sim()
+	{
+		comp_wake_pace_init(&p, 0);
+	}
+
+	comp_wake_pace_result
+	frame()
+	{
+		r = comp_wake_pace_decide(&p, now, false);
+		now += r.delay_ns;
+		comp_wake_pace_woke(&p, ++id, now);
+		comp_wake_pace_locate(&p);
+		now += cost_ns;
+
+		const uint64_t due = last_tick + PERIOD * (1 + skip);
+		comp_wake_pace_weave w{};
+		w.woven = w.presented = w.tick_known = true;
+		w.ready_ns = w.arrive_ns = now;
+		w.period_ns = PERIOD;
+		w.queue_depth = 1;
+		if (now <= due + tick_late_ns) {
+			w.weave_ns = due + tick_late_ns;
+			w.blocked_ns = w.weave_ns - now;
+			now = w.weave_ns + 200 * US;
+			last_tick = due;
+		} else {
+			w.weave_ns = now / PERIOD * PERIOD;
+			last_tick = w.weave_ns;
+			late++;
+		}
+		comp_wake_pace_commit(&p, id, &w);
+		return r;
+	}
+
+	void
+	frames(uint32_t n)
+	{
+		for (uint32_t i = 0; i < n; i++) {
+			frame();
+		}
+	}
+};
+
+} // namespace
+
+TEST_CASE("wake_pace_known_tick_a_light_app_is_delayed_and_loses_no_refresh", "[wake_pace]")
+{
+	service_sim a;
+	a.frames(SETTLED);
+	CHECK(a.r.delay_ns == PERIOD / 2);
+	CHECK(a.late == 0);
+
+	// Suddenly heavier: that costs one refresh, once. Then the delay fits the new
+	// cost with its margin and loses none.
+	a.cost_ns = 9 * MS;
+	a.frames(300);
+	CHECK(a.late == 1);
+	CHECK(a.p.backoffs == 1);
+	CHECK(a.r.delay_ns > 3 * MS);
+	CHECK(a.r.delay_ns + a.cost_ns + COMP_WAKE_PACE_MARGIN_NS <= PERIOD);
+}
+
+TEST_CASE("wake_pace_known_tick_counts_without_a_blocking_wait", "[wake_pace]")
+{
+	// Every frame is ready 1 ms before the tick: too short a wait to prove a tick.
+	service_sim a;
+	a.cost_ns = PERIOD - 1200 * US;
+	a.frames(SETTLED);
+	CHECK(a.late == 0);
+	CHECK(a.p.tick_ns != 0);
+	CHECK(a.r.why == COMP_WAKE_PACE_NO_IDLE);
+}
+
+TEST_CASE("wake_pace_known_tick_noted_late_does_not_move_the_aim", "[wake_pace]")
+{
+	service_sim a;
+	a.frames(SETTLED);
+	a.tick_late_ns = 4 * MS;
+	a.frame();
+	a.tick_late_ns = 0;
+	CHECK(a.p.tick_ns <= a.last_tick + PERIOD / COMP_WAKE_PACE_TICK_DRIFT);
+	a.frame();
+	CHECK(a.p.tick_ns == a.last_tick);
+	CHECK(a.p.backoffs == 0);
+	CHECK(a.late == 0);
+
+	// A grid that really moved is followed.
+	a.tick_late_ns = 2 * MS;
+	a.frames(20);
+	CHECK(a.p.tick_ns == a.last_tick + a.tick_late_ns);
+}
+
+TEST_CASE("wake_pace_known_tick_a_hiccup_of_the_weave_is_no_miss", "[wake_pace]")
+{
+	service_sim a;
+	a.frames(SETTLED);
+	a.skip = 1;
+	a.frame();
+	a.skip = 0;
+	a.frame();
+	CHECK(a.p.backoffs == 0);
+	CHECK(a.p.hold == 0);
+	CHECK(a.r.delay_ns > 0);
+}
+
+TEST_CASE("wake_pace_known_tick_missed_because_of_the_delay_backs_off", "[wake_pace]")
+{
+	service_sim a;
+	a.frames(SETTLED);
+	const uint64_t delay = a.r.delay_ns;
+	a.cost_ns = PERIOD - delay / 2; // in time, had it been woken at once
+	a.frame();
+	CHECK(a.late == 1);
+	CHECK(a.p.miss == COMP_WAKE_PACE_MISS_LATE);
+	a.cost_ns = 2 * MS;
+	CHECK(a.frame().event == COMP_WAKE_PACE_EVENT_BACKOFF);
+	CHECK(a.p.miss_slack_ns < 0);
+	CHECK(a.r.delay_ns == 0);
+}
+
+TEST_CASE("wake_pace_known_tick_missed_anyway_is_excused", "[wake_pace]")
+{
+	service_sim a;
+	a.frames(SETTLED);
+	a.cost_ns = PERIOD + 3 * MS; // late without the delay as well
+	a.frame();
+	CHECK(a.late == 1);
+	a.cost_ns = 2 * MS;
+	a.frame();
+	CHECK(a.p.backoffs == 0);
+	CHECK(a.r.delay_ns == 0); // it still steps aside for a while
+	CHECK(a.p.hold == COMP_WAKE_PACE_HOLD_FIRST);
+	CHECK(a.p.hold_len == COMP_WAKE_PACE_HOLD_FIRST);
+}
