@@ -432,6 +432,27 @@ screen's eyes and nominal viewer; without a select it is framed from the implici
 today. The per-screen split of v19 and the mode table that follows the window's screen
 (ADR-047 Amendment 10) are kept per window.
 
+**Every woven window has a tracked viewer, whichever instance writes the mask.** "One writer
+per screen" means that all instances but one never make a lens request. A display processor
+that starts its tracking with its first lens request, or rests it when its own lens is not
+shown, then weaves those windows for nobody: found on hardware with two windows, where only
+the mask's writer had a tracked viewer (a simulated viewer hides it). The contract is
+therefore stated outright: a display processor that is asked to weave is asked to weave for a
+viewer and must track that viewer even if it makes no lens request and publishes no mask. The
+service says so through the existing appended slot `set_keep_tracking` (ADR-061, D3D11 slot
+37, no interface change): true for a window object's instance from its first woven submit,
+false when the window has not been woven for the weave idle time (hidden, covered, held in
+2D, empty, a silent caller) and at once when the window or its instance goes away (closed,
+instance given back, client gone), each change followed by one eye read of that instance so
+that a display processor which applies the request at an eye read does so before anything is
+destroyed. It is sent on change only, is the same for every window (no branch on the vendor,
+the panel or on who carries the mask, so a hand-over sends nothing), and is the OR of its
+reasons where an instance has more than one (woven window, 3D share). Because the request
+keeps a camera awake, taking it back is part of the rule, not an optimisation. A display
+processor without the slot is left to its own rules. Pure logic
+`comp_weave_window_tracking_*` (`comp_weave_windows.h`), host-tested; one
+`[weave_tracking]` log line per window and change.
+
 ### 6.5 Interface addition for display processors (append-only, ADR-020)
 
 The existing mask entry is described as one client's window. A display processor that is to
