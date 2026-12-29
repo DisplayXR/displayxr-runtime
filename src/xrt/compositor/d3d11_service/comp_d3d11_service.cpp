@@ -853,6 +853,21 @@ struct svc_weave_window
 	bool                                   weave_saw_frame_first;
 	uint32_t                               weave_gen_count;
 	HANDLE                                 weave_gen_inputs[WEAVE_OUTPUT_GEN_MAX_INPUTS];
+
+	/*
+	 * -- Present feedback of the present-owner route. Under render_mutex. The
+	 *    client-presents route (`render.weave_pf_cp`) stays with the client;
+	 *    @ref weave_pf_reports may point at either. --
+	 */
+
+	//! XR_DXR_weave v21/v22: the caller's present feedback, turned into the
+	//! forward horizon of each weave. One predictor per output route (the
+	//! present-owner weave route and the ADR-029 client-presents route), so
+	//! the two never mix fences or present times. All under render_mutex.
+	struct svc_weave_pf_route             weave_pf_weave;      //!< XR_DXR_weave present-owner route
+
+	//! The route that recorded last: reports go to it (a session runs one route).
+	struct svc_weave_pf_route            *weave_pf_reports;
 };
 
 struct d3d11_client_render_resources
@@ -1131,10 +1146,7 @@ struct d3d11_client_render_resources
 	//! forward horizon of each weave. One predictor per output route (the
 	//! present-owner weave route and the ADR-029 client-presents route), so
 	//! the two never mix fences or present times. All under render_mutex.
-	struct svc_weave_pf_route             weave_pf_weave;      //!< XR_DXR_weave present-owner route
 	struct svc_weave_pf_route             weave_pf_cp;         //!< ADR-029 client-presents route
-	//! The route that recorded last: reports go to it (a session runs one route).
-	struct svc_weave_pf_route            *weave_pf_reports;
 	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
 	//! so the next woven submit cannot be "unchanged" against it.
 	bool weave_overlay_dirty;
@@ -16680,7 +16692,7 @@ svc_weave_pf_record(struct d3d11_service_compositor *c, struct svc_weave_pf_rout
 {
 	comp_weave_pf_record_weave(&r->pf, fence_value, r->start_ns, r->stated_ns, r->seen ? &r->all : nullptr,
 	                           r->joins);
-	c->render.weave_pf_reports = r;
+	svc_win0(c)->weave_pf_reports = r;
 	r->published = r->pending;
 	r->published_fence = fence_value;
 }
@@ -34348,8 +34360,8 @@ comp_d3d11_service_weave_present_feedback(struct xrt_compositor *xc, const struc
 	render_mutex_fair_lock lock(sys);
 	const uint64_t now_ns = (uint64_t)os_monotonic_get_ns();
 	// The route that recorded last owns the fences being reported.
-	struct svc_weave_pf_route *r = c->render.weave_pf_reports != nullptr ? c->render.weave_pf_reports
-	                                                                     : &c->render.weave_pf_weave;
+	struct svc_weave_pf_route *r = svc_win0(c)->weave_pf_reports != nullptr ? svc_win0(c)->weave_pf_reports
+	                                                                     : &svc_win0(c)->weave_pf_weave;
 	r->seen = true;
 	for (uint32_t i = 0; i < count; i++) {
 		const enum comp_weave_pf_verdict v =
@@ -35898,7 +35910,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// panel DP it kept whatever the last compose or direct weave had left.
 	xrt_display_processor_d3d11_set_frame_timing(dp, 0, (uint64_t)(U_TIME_1S_IN_NS / sys->refresh_rate));
 	xrt_display_processor_d3d11_set_predicted_scanout(
-	    dp, svc_pf_begin_weave(c, &c->render.weave_pf_weave, "weave", svc_weave_submit_start_horizon_ns(),
+	    dp, svc_pf_begin_weave(c, &ww->weave_pf_weave, "weave", svc_weave_submit_start_horizon_ns(),
 	                           weave_frame_first));
 	// #1172: the same two assertions on this client's OWN DP, tracked per client
 	// rather than on `mc` — nothing else ever touches it, so it only ever changes
@@ -36030,7 +36042,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 		ww->weave_fence_value++;
 		// The caller presents the standing output under this value, so present
 		// feedback and the v23 display time key on it like on a woven one.
-		svc_weave_pf_record(c, &c->render.weave_pf_weave, ww->weave_fence_value);
+		svc_weave_pf_record(c, &ww->weave_pf_weave, ww->weave_fence_value);
 		sys->context->Signal(ww->weave_fence.get(), ww->weave_fence_value);
 		sys->context->Flush();
 		if (out_width != nullptr) {
@@ -37021,7 +37033,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	gpu_frame.end(timing_path, timing_route, output_cleared);
 	ww->weave_fence_value++;
 	// v21: the caller's present feedback names this frame by this value.
-	svc_weave_pf_record(c, &c->render.weave_pf_weave, ww->weave_fence_value);
+	svc_weave_pf_record(c, &ww->weave_pf_weave, ww->weave_fence_value);
 	ww->weave_output_woven = true;
 	c->render.weave_overlay_dirty = false;
 	sys->context->Signal(ww->weave_fence.get(), ww->weave_fence_value);
@@ -37440,7 +37452,7 @@ comp_d3d11_service_weave_get_display_time(struct xrt_compositor *xc, struct xrt_
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// Written by this session's own weave_submit (same IPC thread, before this
 	// call); a prediction for an older fence than the one just returned is stale.
-	const struct svc_weave_pf_route *r = &c->render.weave_pf_weave;
+	const struct svc_weave_pf_route *r = &svc_win0(c)->weave_pf_weave;
 	if (r->published_fence == 0 || r->published_fence != svc_win0(c)->weave_fence_value || r->published.valid == 0) {
 		return false;
 	}
