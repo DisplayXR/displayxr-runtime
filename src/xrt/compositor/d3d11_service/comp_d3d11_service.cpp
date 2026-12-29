@@ -966,6 +966,27 @@ struct svc_weave_window
 	//! XR_DXR_weave v15: the next submit's overlay lens-filter strength [0,1];
 	//! negative = the DP's default. Consumed (reset to -1) by the submit.
 	float                                  weave_overlay_filter_strength_next;
+
+	/*
+	 * -- Lifted rects and their depth cursor. The client's own thread, no lock
+	 *    (staged by an IPC call, consumed by the next submit); the cursor's GPU
+	 *    work runs inside that submit, under render_mutex. --
+	 */
+
+	//! XR_DXR_lift (ADR-042): the lift-flagged rects of this client's NEXT
+	//! weave submit (comp_d3d11_service_lift_set_weave_rects), consumed and
+	//! cleared by that submit. Same IPC thread as the submit — no lock.
+	uint32_t                               lift_rect_count;
+	uint64_t                               lift_owner;
+	struct xrt_lift_weave_rect      lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
+
+	//! XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift bindings of the
+	//! last weave submit got the depth cursor (bit = binding index), and each
+	//! lifted stream's cursor state.
+	uint32_t                               lift_cursor_mask;
+	//! Why the last lifted-rect cursor was / was not drawn (logged on change).
+	int                                    lift_cursor_reason;
+	struct svc_lift_cursor                 lift_cursor[XRT_LIFT_WEAVE_RECTS_MAX];
 };
 
 struct d3d11_client_render_resources
@@ -1274,20 +1295,6 @@ struct d3d11_client_render_resources
 
 	//! One-shot: this client has been reported as using the legacy path (#1058).
 	bool                                   weave_legacy_warned;
-
-	//! XR_DXR_lift (ADR-042): the lift-flagged rects of this client's NEXT
-	//! weave submit (comp_d3d11_service_lift_set_weave_rects), consumed and
-	//! cleared by that submit. Same IPC thread as the submit — no lock.
-	uint32_t                               lift_rect_count;
-	uint64_t                               lift_owner;
-	struct xrt_lift_weave_rect      lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
-	//! XR_DXR_cursor_depth v6 (ADR-046 Amendment 1): which lift bindings of the
-	//! last weave submit got the depth cursor (bit = binding index), and each
-	//! lifted stream's cursor state.
-	uint32_t                               lift_cursor_mask;
-	//! Why the last lifted-rect cursor was / was not drawn (logged on change).
-	int                                    lift_cursor_reason;
-	struct svc_lift_cursor                 lift_cursor[XRT_LIFT_WEAVE_RECTS_MAX];
 
 	/*!
 	 * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): the weave-rect cursor.
@@ -8776,7 +8783,7 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	ww->weave_saw_frame_first = false;
 	ww->weave_gen_count = 0;
 	res->weave_legacy_warned = false;
-	res->lift_rect_count = 0;
+	ww->lift_rect_count = 0;
 	ww->weave_crop_rtv.reset();
 	// XR_DXR_cursor_depth v8: the weave-rect cursor's sprite and staged carrier.
 	svc_weave_cursor_release_sprite(res);
@@ -32242,7 +32249,7 @@ static struct svc_lift_cursor *
 svc_lift_cursor_slot(struct d3d11_service_compositor *c, uint64_t stream_id, uint64_t now_ns)
 {
 	struct svc_lift_cursor *oldest = nullptr;
-	for (auto &lc : c->render.lift_cursor) {
+	for (auto &lc : svc_win0(c)->lift_cursor) {
 		if (lc.stream_id == stream_id) {
 			lc.last_used_ns = now_ns;
 			return &lc;
@@ -32626,8 +32633,8 @@ svc_lift_cursor_draw(struct d3d11_service_system *sys,
 	int why = 0;
 	const bool drawn = svc_lift_cursor_draw_impl(sys, c, pin, cursor_flags, rect, views, view_count, rtv, target_w,
 	                                             target_h, &why);
-	if (why != c->render.lift_cursor_reason) {
-		c->render.lift_cursor_reason = why;
+	if (why != svc_win0(c)->lift_cursor_reason) {
+		svc_win0(c)->lift_cursor_reason = why;
 		U_LOG_W("[lift cursor] stream %llu: %s", (unsigned long long)pin->stream_id,
 		        svc_lift_cursor_reason_str(why));
 	}
@@ -33405,7 +33412,7 @@ lift_weave_rect_batch(struct d3d11_service_system *sys,
 				cv[eye].src_view = eye == 0 ? vl : vr;
 			}
 			if (svc_lift_cursor_draw(sys, c, &pin, b->depth_cursor_flags, rect, cv, 2, rtv, atw, ath)) {
-				c->render.lift_cursor_mask |= 1u << (uint32_t)(b - bindings);
+				svc_win0(c)->lift_cursor_mask |= 1u << (uint32_t)(b - bindings);
 			}
 		}
 		d3d11_lift_unpin(&pin);
@@ -33533,7 +33540,7 @@ lift_weave_rects_nview(struct d3d11_service_system *sys,
 			}
 			if (svc_lift_cursor_draw(sys, c, &pin, b->depth_cursor_flags, r, cv, layout->view_count,
 			                         crop_rtv, (float)packed_w, (float)packed_h)) {
-				c->render.lift_cursor_mask |= 1u << k;
+				svc_win0(c)->lift_cursor_mask |= 1u << k;
 			}
 		}
 		d3d11_lift_unpin(&pin);
@@ -34295,7 +34302,7 @@ uint32_t
 comp_d3d11_service_weave_lift_cursor_mask(struct xrt_compositor *xc)
 {
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	return c != nullptr ? c->render.lift_cursor_mask : 0u;
+	return c != nullptr ? svc_win0(c)->lift_cursor_mask : 0u;
 }
 
 void
@@ -35703,17 +35710,17 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// XR_DXR_lift (ADR-042): take this submit's lift-flagged rects NOW, so every
 	// exit path below consumes them (a set is valid for exactly one submit).
 	struct xrt_lift_weave_rect lift_rects[XRT_LIFT_WEAVE_RECTS_MAX];
-	uint32_t lift_count = c->render.lift_rect_count;
-	const uint64_t lift_owner = c->render.lift_owner;
+	uint32_t lift_count = ww->lift_rect_count;
+	const uint64_t lift_owner = ww->lift_owner;
 	if (lift_count > XRT_LIFT_WEAVE_RECTS_MAX) {
 		lift_count = XRT_LIFT_WEAVE_RECTS_MAX;
 	}
 	if (lift_count > 0) {
-		memcpy(lift_rects, c->render.lift_rects, lift_count * sizeof(lift_rects[0]));
+		memcpy(lift_rects, ww->lift_rects, lift_count * sizeof(lift_rects[0]));
 	}
-	c->render.lift_rect_count = 0;
-	const uint32_t prev_lift_cursor_mask = c->render.lift_cursor_mask;
-	c->render.lift_cursor_mask = 0;
+	ww->lift_rect_count = 0;
+	const uint32_t prev_lift_cursor_mask = ww->lift_cursor_mask;
+	ww->lift_cursor_mask = 0;
 	struct d3d11_lift *lift = lift_count > 0 ? sys->lift : nullptr;
 
 	// XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): this submit's weave-rect
@@ -36060,7 +36067,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 			ww->weave_frame_skip = true;
 		}
 		c->render.weave_cpu_stale++;
-		c->render.lift_cursor_mask = prev_lift_cursor_mask; // the standing output's cursor
+		ww->lift_cursor_mask = prev_lift_cursor_mask; // the standing output's cursor
 		refused_counter.accepted = true;
 		ww->weave_fence_value++;
 		// The caller presents the standing output under this value, so present
@@ -44948,9 +44955,9 @@ comp_d3d11_service_lift_set_weave_rects(struct xrt_compositor *xc,
 				return false;
 			}
 		}
-		memcpy(c->render.lift_rects, rects, count * sizeof(rects[0]));
+		memcpy(svc_win0(c)->lift_rects, rects, count * sizeof(rects[0]));
 	}
-	c->render.lift_owner = owner;
-	c->render.lift_rect_count = count;
+	svc_win0(c)->lift_owner = owner;
+	svc_win0(c)->lift_rect_count = count;
 	return true;
 }
