@@ -170,3 +170,16 @@ TEST_CASE("window list: what cannot be read is not known, never guessed")
 	REQUIRE_FALSE(u_wl_window_list_parse(R"({"version": 1})", list.get()));
 	REQUIRE_FALSE(u_wl_window_list_parse(nullptr, list.get()));
 }
+
+TEST_CASE("window list: a window is gone only when it was listed and is not any more")
+{
+	// Closed: there is a list, it had the window, it has it no more.
+	REQUIRE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_NONE, true));
+	// Never listed (an older publisher, a token not read yet): not gone.
+	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_NONE, false));
+	// No list at all (no publisher, X11): nothing is ever gone.
+	REQUIRE_FALSE(u_wl_window_gone(false, U_WL_WINDOW_MATCH_NONE, true));
+	// Listed, or two entries claim the token: not gone.
+	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_ONE, true));
+	REQUIRE_FALSE(u_wl_window_gone(true, U_WL_WINDOW_MATCH_AMBIGUOUS, true));
+}

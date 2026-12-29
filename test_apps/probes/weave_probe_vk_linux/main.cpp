@@ -2557,6 +2557,46 @@ static bool run_windows(Vk &vk, XrInstance instance, XrSession session,
     pass = pass && XR_FAILED(r);
   }
 
+  // A window's display processor is created off the submit path: until it is
+  // ready a submit answers FLAT_NOT_READY at once (and hands back no output).
+  // Wait for both, at most 10 s.
+  {
+    int not_ready[2] = {0, 0};
+    bool woven[2] = {false, false};
+    for (int tries = 0; tries < 1000 && !(woven[0] && woven[1]); tries++) {
+      for (int i = 0; i < 2; i++) {
+        XrWeaveWindowStateDXR st = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+        if (woven[i]) {
+          continue;
+        }
+        if (!windows_submit(vk, session, pfn_submit, win[i], 0, 1, &st)) {
+          return false;
+        }
+        if (st == XR_WEAVE_WINDOW_STATE_WOVEN_DXR) {
+          woven[i] = true;
+        } else if (st == XR_WEAVE_WINDOW_STATE_FLAT_NOT_READY_DXR) {
+          not_ready[i]++;
+        } else {
+          LOG("FAIL: window %d: state %d while its engine comes up, want "
+              "FLAT_NOT_READY or WOVEN",
+              i, (int)st);
+          return false;
+        }
+      }
+      if (!(woven[0] && woven[1])) {
+        usleep(10 * 1000);
+      }
+    }
+    LOG("windows: both woven after %d / %d submits answered FLAT_NOT_READY "
+        "(0 = the engine was up before the first submit, or "
+        "DXR_WEAVE_WINDOW_ASYNC_DP=0)",
+        not_ready[0], not_ready[1]);
+    if (!(woven[0] && woven[1])) {
+      LOG("FAIL: a window was still FLAT_NOT_READY after 10 s");
+      return false;
+    }
+  }
+
   // In turn, with opposite patterns that flip every round: window 0 weaves
   // red when window 1 weaves cyan, and the next round the other way.
   if (frames > 60) {
@@ -2619,6 +2659,105 @@ static bool run_windows(Vk &vk, XrInstance instance, XrSession session,
     pass = windows_submit(vk, session, pfn_submit, win[1], 0, 1, &s1) &&
            s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
            windows_check(vk, win[1], true, "after empty, window 1", "") && pass;
+  }
+
+  // A window wholly off the screen the engine weaves on (a second monitor):
+  // FLAT_NO_SCREEN, no output; back on the screen it weaves again. A window
+  // object's geometry is given with a bind that selects it.
+  {
+    auto place = [&](XrOffset2Di at) {
+      XrWeaveWindowSelectDXR select = {
+          (XrStructureType)XR_TYPE_WEAVE_WINDOW_SELECT_DXR};
+      select.window = win[1].handle;
+      XrWeaveWindowGeometryDXR geom = {
+          (XrStructureType)XR_TYPE_WEAVE_WINDOW_GEOMETRY_DXR};
+      geom.next = &select;
+      geom.windowOriginOnScreen = at;
+      geom.clientSize = {(int32_t)win[1].w, (int32_t)win[1].h};
+      geom.displayId = -1;
+      XrWeaveBindWindowInfoDXR bind = {
+          (XrStructureType)XR_TYPE_WEAVE_BIND_WINDOW_INFO_DXR};
+      bind.next = &geom;
+      bind.windowHandle = (void *)(uintptr_t)0x12;
+      return pfn_bind2(session, &bind);
+    };
+    XrResult r = place({100000, 100000});
+    XrWeaveWindowStateDXR s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    bool ok = XR_SUCCEEDED(r) &&
+              windows_submit(vk, session, pfn_submit, win[1], 0, 1, &s) &&
+              s == XR_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN_DXR;
+    LOG("windows: window 1 moved off the screen (bind %d) -> state %d (%s)",
+        (int)r, (int)s, ok ? "FLAT_NO_SCREEN, OK" : "WRONG");
+    pass = pass && ok;
+    // ... window 0 is untouched by it ...
+    XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    pass = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+           s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+           windows_check(vk, win[0], true, "window 1 off screen, window 0",
+                         "") &&
+           pass;
+    // ... and window 1 weaves again where it was.
+    r = place(origin[1]);
+    s = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    ok = XR_SUCCEEDED(r) &&
+         windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s) &&
+         s == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+         windows_check(vk, win[1], false, "back on the screen, window 1", "");
+    LOG("windows: window 1 back on the screen (bind %d) -> state %d (%s)",
+        (int)r, (int)s, ok ? "WOVEN, OK" : "WRONG");
+    pass = pass && ok;
+  }
+
+  // The hardware 2D/3D event: once per SESSION, not per window. With no 3D
+  // area left on the screen (both windows empty) the session is told 2D once;
+  // with both weaving again, 3D once. (No other weaving client may run.)
+  {
+    auto drain = [&](int *last_3d) {
+      int n = 0;
+      for (;;) {
+        XrEventDataBuffer ev = {XR_TYPE_EVENT_DATA_BUFFER};
+        if (xrPollEvent(instance, &ev) != XR_SUCCESS) {
+          break;
+        }
+        if (ev.type == XR_TYPE_EVENT_DATA_HARDWARE_DISPLAY_STATE_CHANGED_DXR) {
+          n++;
+          *last_3d = ((const XrEventDataHardwareDisplayStateChangedDXR *)&ev)
+                         ->hardwareDisplay3D
+                         ? 1
+                         : 0;
+        }
+      }
+      return n;
+    };
+    int last = -1;
+    (void)drain(&last); // whatever came before this leg
+    XrWeaveWindowStateDXR s0 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR,
+                          s1 = XR_WEAVE_WINDOW_STATE_MAX_ENUM_DXR;
+    bool ok = windows_submit(vk, session, pfn_submit, win[0], 0, 0, &s0) &&
+              windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s1) &&
+              s0 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR &&
+              s1 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
+    last = -1;
+    int n = drain(&last);
+    ok = ok && n == 1 && last == 0;
+    LOG("windows: both windows empty -> %d hardware-state event(s), last %s "
+        "(%s)",
+        n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+        ok ? "one 2D event for the session, OK" : "WRONG");
+    pass = pass && ok;
+    ok = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+         windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s1) &&
+         windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+         s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR &&
+         s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR;
+    last = -1;
+    n = drain(&last);
+    ok = ok && n == 1 && last == 1;
+    LOG("windows: both weaving again -> %d hardware-state event(s), last %s "
+        "(%s)",
+        n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+        ok ? "one 3D event for the session, OK" : "WRONG");
+    pass = pass && ok;
   }
 
   // The limit: XR_WEAVE_MAX_WINDOWS_DXR live windows, the next one is refused.

@@ -1535,6 +1535,27 @@ struct multi_compositor
 		//! 0 = none sent, 1 = 2D, 2 = 3D.
 		uint8_t mask_vote;
 		//! @}
+		/*!
+		 * @name A window object's engine bring-up off the submit path
+		 * (comp_multi_weave_linux.c, "Bring-up on a thread of its own").
+		 * @{
+		 */
+		//! A bring-up thread was started for this window (joined at teardown).
+		bool bringup_started;
+		//! It has not handed its result over yet: a submit is answered
+		//! FLAT_NOT_READY. Under @ref mutex.
+		bool bringup_busy;
+		pthread_t bringup_thread;
+		struct multi_compositor *bringup_mc;
+		//! @}
+		//! The desktop shell listed this window once (so "not listed any more"
+		//! means it is gone, not that it was never found).
+		bool win_was_listed;
+		//! FLAT_GONE is final (XR_DXR_weave: "stays so until the object is
+		//! destroyed"): once set, the window is never looked up again.
+		bool win_gone;
+		//! One-shot logs per state change (the last state a WARN was written for).
+		uint8_t win_state_logged;
 	} weave;
 
 	/*!
@@ -1575,6 +1596,10 @@ struct multi_weave_linux_windows
 	uint32_t pid_count;
 	bool mode_request_logged; //!< one-shot: a hardware mode request was ignored
 	bool mixing_logged;       //!< one-shot: an implicit-window call was refused
+	//! The hardware 2D/3D state this SESSION was last told (one event per
+	//! session, never per window): 0 = nothing told yet (3D is the default
+	//! every session starts from), 1 = 2D, 2 = 3D.
+	uint8_t hw_event_state;
 	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
 };
 

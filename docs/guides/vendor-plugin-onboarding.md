@@ -539,7 +539,8 @@ Leave it NULL and the dashboard shows "no vendor status".
 - `xrtPluginNegotiate` is called exactly once per process, at first `xrCreateInstance`.
 - `probe()` is called on the `xrCreateInstance` hot path — keep it sub-millisecond. If your hardware probe takes longer, cache the result statically.
 - `create_device`, `get_display_info`, and `set_pose_source` are called on the runtime's main thread.
-- The DP factories (`create_dp_<api>`) are called on the compositor's session-create thread.
+- The DP factories (`create_dp_<api>`) are called on whichever runtime thread brings the weave up: the compositor's session-create thread, a service client's connection thread, or a bring-up thread of the service. Several instances may exist in one process (one per woven window in the service).
+- **One call at a time per display processor, from any thread.** The runtime never makes two calls into the same DP instance at once, but successive calls may come from different threads (created on one, weaving on another, a display-mode request or a zone mask from a third, destroyed on a fourth), and calls into *different* instances run concurrently. Guard what your instances share (SDK context, lens, tracker), and if your backend has thread affinity, hand the work over inside the plug-in. The normative text is the *Threads* block on `struct xrt_display_processor` in [`xrt_display_processor.h`](../../src/xrt/include/xrt/xrt_display_processor.h).
 - `destroy()` is called on the runtime's main thread at instance teardown.
 
 ## 7. Testing your plug-in

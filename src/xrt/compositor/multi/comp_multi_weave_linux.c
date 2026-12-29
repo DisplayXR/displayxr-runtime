@@ -1309,16 +1309,22 @@ weave_create_output_dmabuf(struct vk_bundle *vk, struct multi_compositor *mc, ui
 }
 
 static void
+weave_destroy_sync_semaphores_of(struct vk_bundle *vk, struct multi_weave_linux *w)
+{
+	if (w->acquire_sem != VK_NULL_HANDLE) {
+		vk->vkDestroySemaphore(vk->device, w->acquire_sem, NULL);
+		w->acquire_sem = VK_NULL_HANDLE;
+	}
+	if (w->release_sem != VK_NULL_HANDLE) {
+		vk->vkDestroySemaphore(vk->device, w->release_sem, NULL);
+		w->release_sem = VK_NULL_HANDLE;
+	}
+}
+
+static void
 weave_destroy_sync_semaphores(struct vk_bundle *vk, struct multi_compositor *mc)
 {
-	if (MW(mc)->acquire_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, MW(mc)->acquire_sem, NULL);
-		MW(mc)->acquire_sem = VK_NULL_HANDLE;
-	}
-	if (MW(mc)->release_sem != VK_NULL_HANDLE) {
-		vk->vkDestroySemaphore(vk->device, MW(mc)->release_sem, NULL);
-		MW(mc)->release_sem = VK_NULL_HANDLE;
-	}
+	weave_destroy_sync_semaphores_of(vk, MW(mc));
 }
 
 //! Replace acquire_sem with a fresh binary semaphore (after a frame that
@@ -1433,15 +1439,6 @@ weave_window_dp_release(struct multi_weave_linux *w)
 }
 
 /*!
- * One-time engine bring-up: command pool + two buffers, fence, render pass
- * (compatible with the DP's own — one BGRA8 color attachment), and the DP
- * instance from the plug-in's Vulkan factory.
- *
- * No main-thread hop: unlike the Android vendor SDK (Looper affinity), nothing
- * in the Linux DP contract ties its creation to a thread, so the factory runs on
- * the IPC handler thread.
- */
-/*!
  * Apply a HARDWARE 2D/3D request to the engine's own DP and, once the DP
  * confirmed a CHANGE, tell this client's session (#961: the event follows the
  * DP, never the bookkeeping). Call with MW(mc)->mutex held and MW(mc)->dp
@@ -1520,39 +1517,52 @@ weave_apply_display_mode_locked(struct multi_compositor *mc, bool want_3d, const
 	return true;
 }
 
+/*!
+ * One-time engine bring-up: command pool + two buffers, fence, render pass
+ * (compatible with the DP's own — one BGRA8 color attachment), and the DP
+ * instance from the plug-in's Vulkan factory.
+ *
+ * No main-thread hop: unlike the Android vendor SDK (Looper affinity), nothing
+ * in the DP contract ties its creation to a thread (xrt_display_processor.h,
+ * "Threads"), so the factory runs on the caller's thread: the IPC handler
+ * thread for the implicit window, a window object's bring-up thread otherwise.
+ *
+ * Works on @p w alone (a window object's bring-up thread passes a scratch
+ * state), so it may run while the client's thread uses the real one.
+ */
 static bool
-weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
+weave_engine_bringup(struct vk_bundle *vk, struct multi_compositor *mc, struct multi_weave_linux *w)
 {
-	if (MW(mc)->engine_initialized) {
+	if (w->engine_initialized) {
 		return true;
 	}
-	if (MW(mc)->engine_failed) {
+	if (w->engine_failed) {
 		return false; // one-shot: don't re-run a hopeless bring-up every frame
 	}
-	MW(mc)->engine_failed = true; // cleared on success below
+	w->engine_failed = true; // cleared on success below
 
 	VkCommandPoolCreateInfo pool_info = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 	    .queueFamilyIndex = vk->main_queue->family_index,
 	    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
 	};
-	if (vk->vkCreateCommandPool(vk->device, &pool_info, NULL, &MW(mc)->cmd_pool) != VK_SUCCESS) {
+	if (vk->vkCreateCommandPool(vk->device, &pool_info, NULL, &w->cmd_pool) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateCommandPool failed");
 		return false;
 	}
 	VkCommandBufferAllocateInfo cb_info = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool = MW(mc)->cmd_pool,
+	    .commandPool = w->cmd_pool,
 	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 	    .commandBufferCount = 1,
 	};
-	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &MW(mc)->cmd) != VK_SUCCESS ||
-	    vk->vkAllocateCommandBuffers(vk->device, &cb_info, &MW(mc)->cmd_post) != VK_SUCCESS) {
+	if (vk->vkAllocateCommandBuffers(vk->device, &cb_info, &w->cmd) != VK_SUCCESS ||
+	    vk->vkAllocateCommandBuffers(vk->device, &cb_info, &w->cmd_post) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkAllocateCommandBuffers failed");
 		return false;
 	}
 	VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	if (vk->vkCreateFence(vk->device, &fence_info, NULL, &MW(mc)->fence) != VK_SUCCESS) {
+	if (vk->vkCreateFence(vk->device, &fence_info, NULL, &w->fence) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateFence failed");
 		return false;
 	}
@@ -1583,7 +1593,7 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	    .subpassCount = 1,
 	    .pSubpasses = &subpass,
 	};
-	if (vk->vkCreateRenderPass(vk->device, &rp_info, NULL, &MW(mc)->render_pass) != VK_SUCCESS) {
+	if (vk->vkCreateRenderPass(vk->device, &rp_info, NULL, &w->render_pass) != VK_SUCCESS) {
 		U_LOG_E("weave(#1699): vkCreateRenderPass failed");
 		return false;
 	}
@@ -1591,7 +1601,7 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	// The DP that weaves: this engine's own instance from the active plug-in's
 	// Vulkan factory — the service has no other DP to borrow (null_compositor
 	// + comp_multi; vk_native is in-process only). Pure offscreen: no window.
-	xrt_result_t xret = weave_window_dp_acquire(vk, mc, MW(mc));
+	xrt_result_t xret = weave_window_dp_acquire(vk, mc, w);
 	if (xret != XRT_SUCCESS) {
 		U_LOG_E("weave(#1699): Vulkan DP factory failed: %d", xret);
 		return false;
@@ -1616,25 +1626,25 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	}
 	if (no_fence_reason == NULL) {
 		VkSemaphoreCreateInfo sem_ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-		if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &MW(mc)->acquire_sem) != VK_SUCCESS ||
-		    vk_create_exportable_sync_fd_semaphore(vk, &MW(mc)->release_sem) != VK_SUCCESS) {
+		if (vk->vkCreateSemaphore(vk->device, &sem_ci, NULL, &w->acquire_sem) != VK_SUCCESS ||
+		    vk_create_exportable_sync_fd_semaphore(vk, &w->release_sem) != VK_SUCCESS) {
 			U_LOG_W("weave(#1699): sync_file semaphores could not be created — stage B stays synchronous");
-			weave_destroy_sync_semaphores(vk, mc);
+			weave_destroy_sync_semaphores_of(vk, w);
 			no_fence_reason = "none (CPU poll + synchronous: semaphore creation failed)";
 		}
 	}
 
-	MW(mc)->engine_initialized = true;
-	MW(mc)->engine_failed = false;
+	w->engine_initialized = true;
+	w->engine_failed = false;
 	U_LOG_W(
 	    "weave(#1699): desktop-Linux weave engine initialized (BGRA8 output; OPAQUE_FD stage A: yes; dma-buf "
 	    "stage B: %s; sync_file fences: %s; DP self-submitting=%d)",
 	    vk_dmabuf_supported(vk) ? "yes" : "NO (device lacks dma-buf / DRM modifier / foreign queue)",
-	    MW(mc)->release_sem != VK_NULL_HANDLE
+	    w->release_sem != VK_NULL_HANDLE
 	        ? (sync_fd_opt == DEBUG_TRISTATE_ON ? "GPU (SYNC_FD semaphores: DXR_LINUX_WEAVE_SYNC_FD=1)"
 	                                            : "GPU (SYNC_FD semaphores)")
 	        : (no_fence_reason != NULL ? no_fence_reason : "none (CPU poll + synchronous)"),
-	    (int)xrt_display_processor_is_self_submitting(MW(mc)->dp));
+	    (int)xrt_display_processor_is_self_submitting(w->dp));
 
 	// Apply the client's standing wish now that the DP exists — BOTH ways.
 	// "3D is the default" only holds while the vendor's weaver still owns the
@@ -1652,15 +1662,24 @@ weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
 	// A window object has no display-mode wish (XR_DXR_weave v27): the 3D areas
 	// its submits declare are its only say, and they reach a display processor
 	// as the screen's mask (weave_mask_report). Nothing is asked here for it.
-	if (MW(mc)->win_object) {
-		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): its own display processor is up", MW(mc)->win_id,
-		        MW(mc)->window_id);
+	if (w->win_object) {
+		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): its own display processor is up", w->win_id,
+		        w->window_id);
 		return true;
 	}
 	(void)weave_apply_display_mode_locked(mc, mc->hardware_display_3d,
 	                                      mc->hardware_display_3d ? "standing 3D wish, re-asserted at engine bring-up"
 	                                                              : "deferred request, applied at engine bring-up");
 	return true;
+}
+
+//! The engine of the window this client's call acts on, brought up on the
+//! calling thread when it is not up yet (the implicit window always; a window
+//! object only when it has no bring-up thread).
+static bool
+weave_ensure_engine(struct vk_bundle *vk, struct multi_compositor *mc)
+{
+	return weave_engine_bringup(vk, mc, MW(mc));
 }
 
 /*!
@@ -3717,8 +3736,13 @@ weave_run_frame(struct vk_bundle *vk,
 		const bool mono_frame = MW(mc)->mono_in_2d && MW(mc)->hw_2d_confirmed;
 		const bool whole_window = (nview || rect_count > 0) && MW(mc)->have_geometry &&
 		                          MW(mc)->out_w == MW(mc)->win_w && MW(mc)->out_h == MW(mc)->win_h;
-		const bool may_split =
-		    whole_window && !mono_frame && !xrt_display_processor_is_self_submitting(MW(mc)->dp);
+		// A window object is never woven per screen (XR_DXR_weave v27): only
+		// the session screen has a mask and one writer today, so a window
+		// object wholly on another screen is told FLAT_NO_SCREEN
+		// (weave_window_pre_submit) and one that straddles weaves its part on
+		// the session screen, the rest flat (the off-panel rule below).
+		const bool may_split = whole_window && !mono_frame && !MW(mc)->win_object &&
+		                       !xrt_display_processor_is_self_submitting(MW(mc)->dp);
 		// ADR-047 Amendment 10: every submit with a placed window follows the
 		// view size; only the frames above may also be woven per screen.
 		if (MW(mc)->have_geometry) {
@@ -4520,6 +4544,40 @@ weave_mask_sync_locked(struct vk_bundle *vk, struct multi_weave_linux *w, const 
 }
 
 /*!
+ * Tell a window-object SESSION the hardware 2D/3D state of its screen, as any
+ * session is told: one event per session and change, never one per window.
+ * Information only (a window object has no display-mode wish, and what an app
+ * draws follows each window's state, not this event). The state is what the
+ * screen's mask says: 3D while any window declares a visible 3D area there.
+ * As for a session's own request (weave_apply_display_mode_locked), it is the
+ * state that was asked of the display processor, never a read-back, and every
+ * session starts from 3D. A change another client caused is seen at this
+ * client's next report (its next submit). On the client's own thread.
+ */
+static void
+weave_windows_hw_event(struct multi_compositor *mc, bool screen_3d)
+{
+	struct multi_weave_linux_windows *ww = mc->weave_windows;
+	if (ww == NULL) {
+		return;
+	}
+	const uint8_t now = screen_3d ? 2 : 1;
+	const uint8_t before = ww->hw_event_state == 0 ? 2 : ww->hw_event_state;
+	ww->hw_event_state = now;
+	if (before == now) {
+		return;
+	}
+	union xrt_session_event xse = {0};
+	xse.hardware_display_state_change.type = XRT_SESSION_EVENT_HARDWARE_DISPLAY_STATE_CHANGE;
+	xse.hardware_display_state_change.hardware_display_3d = screen_3d;
+	const xrt_result_t xret = multi_compositor_push_event(mc, &xse);
+	// Human-rate: the screen's last 3D area went, or its first one came.
+	U_LOG_W("weave(v27): hardware %s -> %s told to this window-object session once (the screen's mask has %s); %s",
+	        before == 2 ? "3D" : "2D", screen_3d ? "3D" : "2D", screen_3d ? "a 3D area" : "no 3D area",
+	        xret == XRT_SUCCESS ? "event queued" : "the event could not be queued");
+}
+
+/*!
  * Window @p w (its lock held, on its client's thread) reports what it declares
  * now; @p contribution NULL = nothing (hidden, empty, destroyed). Then every
  * display processor the change concerns is brought up to date: this window's,
@@ -4600,7 +4658,11 @@ weave_mask_report(struct vk_bundle *vk,
 			w->mask_published = false;
 		}
 	}
+	const bool screen_3d = s->any;
 	pthread_mutex_unlock(&g_wmask.lock);
+	if (!forget && w->win_object) {
+		weave_windows_hw_event(mc, screen_3d);
+	}
 }
 
 /*!
@@ -4609,11 +4671,19 @@ weave_mask_report(struct vk_bundle *vk,
  * several windows with this token, a window on another monitor than the
  * panel) = wholly visible.
  *
+ * @return false when the window is GONE: the shell listed it once and lists it
+ *         no more (a closed window; a minimized or covered one stays listed,
+ *         with nothing visible). Final, as the extension specifies: the
+ *         object stays gone until it is destroyed, also when a window with
+ *         its token is listed again (an app that unmaps and maps a window
+ *         makes a new object). Without a list nothing is ever "gone" (X11,
+ *         no publisher).
+ *
  * Identity: the token the app put on its window is the integer value of the
  * window handle it created the object with (Wayland); on X11 that value is the
  * XID, which the shell does not list by, so an X11 window is wholly visible.
  */
-static void
+static bool
 weave_window_visibility(struct multi_compositor *mc,
                         struct multi_weave_linux *w,
                         const struct u_weave_panel_frame *panel,
@@ -4621,6 +4691,9 @@ weave_window_visibility(struct multi_compositor *mc,
 {
 	out->visible_known = false;
 	out->visible_count = 0;
+	if (w->win_gone) {
+		return false;
+	}
 	struct multi_weave_linux_windows *ww = mc->weave_windows;
 	struct u_wl_window_entry entry;
 	uint64_t generation = 0;
@@ -4629,8 +4702,12 @@ weave_window_visibility(struct multi_compositor *mc,
 	    u_wl_window_list_source_find(ww->pids, ww->pid_count, w->window_id, &entry, &generation);
 	if (generation != 0) {
 		source = match == U_WL_WINDOW_MATCH_AMBIGUOUS ? 3 : 2; // 2 = not listed
+		if (u_wl_window_gone(true, match, w->win_was_listed)) {
+			source = 7; // it was listed, and the shell has no such window any more
+		}
 	}
 	if (match == U_WL_WINDOW_MATCH_ONE) {
+		w->win_was_listed = true;
 		source = 4; // listed, visible parts not known
 		// The rects are relative to the window's monitor: usable only when
 		// that monitor is the panel.
@@ -4659,9 +4736,12 @@ weave_window_visibility(struct multi_compositor *mc,
 		    "the desktop shell lists it without its visible parts (an older publisher): wholly visible",
 		    "the desktop shell reports its visible parts",
 		    "it is on another monitor than the panel: not clipped here",
+		    "the desktop shell listed it and lists it no more: the window is gone",
 		};
 		U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): %s", w->win_id, w->window_id, names[source]);
 	}
+	w->win_gone = source == 7;
+	return !w->win_gone;
 }
 
 //! Window px -> panel px.
@@ -4677,10 +4757,54 @@ weave_window_rect_on_panel(int32_t x, int32_t y, uint32_t rw, uint32_t rh, int32
 	return r;
 }
 
+//! A window object's state, with one WARN per change (human-rate: a window
+//! was covered, closed, moved to another screen, or its engine came up).
+static void
+weave_window_set_state(struct multi_weave_linux *w, uint32_t state)
+{
+	w->win_state = state;
+	if (state == XRT_WEAVE_WINDOW_STATE_NONE || (uint8_t)state == w->win_state_logged) {
+		return;
+	}
+	w->win_state_logged = (uint8_t)state;
+	static const char *const names[] = {
+	    "",
+	    "WOVEN",
+	    "FLAT_HIDDEN (nothing of it can be seen)",
+	    "FLAT_NO_SCREEN (it is on no screen this engine weaves for it)",
+	    "FLAT_NOT_READY (its display processor is still being created)",
+	    "FLAT_BUDGET",
+	    "FLAT_GONE (the desktop shell has no such window any more)",
+	    "FLAT_EMPTY (it declared no 3D area)",
+	};
+	U_LOG_W("weave(v27) window %u (handle 0x%" PRIx64 "): state %s", w->win_id, w->window_id,
+	        (size_t)state < ARRAY_SIZE(names) ? names[state] : "?");
+}
+
+/*!
+ * Is the window wholly off the screen this engine weaves on (the session
+ * screen, the only one with a mask)? Not known (no geometry yet, no screen
+ * size) = no. The same panel-relative origin and screen size the mask uses.
+ */
+static bool
+weave_window_off_screen(struct multi_compositor *mc, struct multi_weave_linux *w, const struct u_weave_panel_frame *panel)
+{
+	uint32_t screen_w = 0, screen_h = 0;
+	if (!w->have_geometry || w->win_w == 0 || w->win_h == 0 ||
+	    !weave_mask_screen_size(mc, panel, &screen_w, &screen_h)) {
+		return false;
+	}
+	int32_t ox = 0, oy = 0;
+	(void)weave_panel_relative_origin_in(mc, panel, &ox, &oy);
+	const int64_t x0 = ox, y0 = oy, x1 = (int64_t)ox + w->win_w, y1 = (int64_t)oy + w->win_h;
+	return x1 <= 0 || y1 <= 0 || x0 >= (int64_t)screen_w || y0 >= (int64_t)screen_h;
+}
+
 /*!
  * Before a window object's submit (its lock held): can the window be woven at
  * all? false = no, and its state says why (the submit is then refused without
- * touching its output, and the app is told to draw the window flat).
+ * touching its output, and the app is told to draw the window flat). The more
+ * lasting reason wins: gone, on no screen, hidden, not ready.
  */
 static bool
 weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
@@ -4694,11 +4818,27 @@ weave_window_pre_submit(struct vk_bundle *vk, struct multi_compositor *mc)
 	struct u_wsm_window probe; // only the visible part is read below
 	probe.visible_known = false;
 	probe.visible_count = 0;
-	weave_window_visibility(mc, w, &panel, &probe);
-	if (probe.visible_known && probe.visible_count == 0) {
-		// Nothing of it can be seen: its areas leave the mask, nothing is woven.
-		w->win_state = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+	uint32_t flat = XRT_WEAVE_WINDOW_STATE_NONE;
+	if (!weave_window_visibility(mc, w, &panel, &probe)) {
+		flat = XRT_WEAVE_WINDOW_STATE_FLAT_GONE;
+	} else if (weave_window_off_screen(mc, w, &panel)) {
+		// A window on another screen is not woven by this engine yet: it has
+		// one mask and one writer, for the session screen. Flat, never a weave
+		// with the session screen's phase on a panel it was not made for.
+		flat = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
+	} else if (probe.visible_known && probe.visible_count == 0) {
+		flat = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+	}
+	if (flat != XRT_WEAVE_WINDOW_STATE_NONE) {
+		// Its areas leave the screen's mask, nothing is woven.
+		weave_window_set_state(w, flat);
 		weave_mask_report(vk, mc, w, NULL, false);
+		return false;
+	}
+	if (!w->engine_initialized && w->bringup_busy) {
+		// Its engine is being brought up on a thread of its own. (It was in
+		// no mask yet, so there is nothing to take out.)
+		weave_window_set_state(w, XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY);
 		return false;
 	}
 	return true;
@@ -4724,7 +4864,7 @@ weave_window_post_submit(struct vk_bundle *vk,
 	if (!w->win_object) {
 		return;
 	}
-	w->win_state = XRT_WEAVE_WINDOW_STATE_WOVEN;
+	weave_window_set_state(w, XRT_WEAVE_WINDOW_STATE_WOVEN);
 	struct u_wsm_window contribution;
 	struct u_wsm_window *c = &contribution;
 	c->area_count = 0;
@@ -4760,7 +4900,7 @@ weave_window_post_submit(struct vk_bundle *vk,
 		    weave_window_rect_on_panel(r->offset.w - w->win_x, r->offset.h - w->win_y, (uint32_t)r->extent.w,
 		                               (uint32_t)r->extent.h, ox, oy);
 	}
-	weave_window_visibility(mc, w, &panel, c);
+	(void)weave_window_visibility(mc, w, &panel, c);
 	weave_mask_report(vk, mc, w, c, false);
 }
 
@@ -5396,19 +5536,40 @@ comp_multi_weave_linux_set_head_modes(struct xrt_compositor *xc, const struct xr
 	os_mutex_unlock(&MW(mc)->mutex);
 }
 
+/*!
+ * THE SEAM for a locate that names its window (XR_DXR_weave v27).
+ *
+ * TODO(R5, branch multiwin/r5-locate): xrLocateViews and the IPC calls behind
+ * it will carry the id of the window object the views are for, and the peer
+ * match (ipc_weave_segments_for_window, u_weave_window_key_same) will go by
+ * that id / the window's token. This engine then only READS the id: the three
+ * getters below gain a window id argument and pass it here. Nothing else in
+ * this file changes: a window object already keeps a key, an effective mode
+ * table and a per-screen segment table of its own (its pub_* copies).
+ *
+ * Until then (@p window_id 0) a locate is answered for the window the client
+ * selected last, which is the only window a one-window client has.
+ */
+static struct multi_weave_linux *
+weave_state_for_locate(const struct multi_compositor *mc, uint32_t window_id)
+{
+	const struct multi_weave_linux_window *win = weave_window_find(mc, window_id);
+	return win != NULL ? (struct multi_weave_linux *)&win->st : MW(mc);
+}
+
 //! The bound window as this session's own bind / geometry calls described it
 //! (read unlocked, the trade multi_compositor_get_window_metrics makes: a torn
 //! read during a drag costs one tick of a stale match).
 static void
-weave_window_key(const struct multi_compositor *mc, struct u_weave_window_key *out)
+weave_window_key(const struct multi_weave_linux *w, struct u_weave_window_key *out)
 {
 	U_ZERO(out);
-	out->valid = MW(mc)->have_geometry && MW(mc)->win_w > 0 && MW(mc)->win_h > 0;
-	out->window_id = MW(mc)->window_bound ? MW(mc)->window_id : 0;
-	out->x = MW(mc)->win_x;
-	out->y = MW(mc)->win_y;
-	out->w = MW(mc)->win_w;
-	out->h = MW(mc)->win_h;
+	out->valid = w->have_geometry && w->win_w > 0 && w->win_h > 0;
+	out->window_id = w->window_bound ? w->window_id : 0;
+	out->x = w->win_x;
+	out->y = w->win_y;
+	out->w = w->win_w;
+	out->h = w->win_h;
 }
 
 bool
@@ -5422,7 +5583,7 @@ comp_multi_weave_get_window_key(struct xrt_compositor *xc, struct u_weave_window
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	weave_window_key(mc, out_key);
+	weave_window_key(weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */), out_key);
 	return out_key->valid;
 }
 
@@ -5440,14 +5601,15 @@ comp_multi_weave_get_published_table(struct xrt_compositor *xc,
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	weave_window_key(mc, out_key);
-	if (!MW(mc)->pub_mutex_initialized) {
+	struct multi_weave_linux *w = weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */);
+	weave_window_key(w, out_key);
+	if (!w->pub_mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&MW(mc)->pub_mutex);
-	const bool weaves = MW(mc)->pub_weaves;
-	*out_table = MW(mc)->pub_eff;
-	os_mutex_unlock(&MW(mc)->pub_mutex);
+	os_mutex_lock(&w->pub_mutex);
+	const bool weaves = w->pub_weaves;
+	*out_table = w->pub_eff;
+	os_mutex_unlock(&w->pub_mutex);
 	return weaves && out_key->valid;
 }
 
@@ -5465,14 +5627,15 @@ comp_multi_weave_get_published_segments(struct xrt_compositor *xc,
 	if (mc == NULL || mc->msc == NULL) {
 		return false;
 	}
-	weave_window_key(mc, out_key);
-	if (!MW(mc)->pub_mutex_initialized) {
+	struct multi_weave_linux *w = weave_state_for_locate(mc, 0 /* TODO(R5): the located window's id */);
+	weave_window_key(w, out_key);
+	if (!w->pub_mutex_initialized) {
 		return false;
 	}
-	os_mutex_lock(&MW(mc)->pub_mutex);
-	const bool weaves = MW(mc)->pub_weaves;
-	*out = MW(mc)->pub_segs;
-	os_mutex_unlock(&MW(mc)->pub_mutex);
+	os_mutex_lock(&w->pub_mutex);
+	const bool weaves = w->pub_weaves;
+	*out = w->pub_segs;
+	os_mutex_unlock(&w->pub_mutex);
 	if (!weaves || out->count == 0 || out->count > XRT_MAX_SEGMENTS) {
 		U_ZERO(out);
 		return false;
@@ -5617,6 +5780,94 @@ weave_fini_current(struct multi_compositor *mc, bool keep_pub)
  *
  */
 
+/*
+ *
+ * Bring-up on a thread of its own (window objects).
+ *
+ * A window's engine bring-up is mostly the plug-in creating a display
+ * processor (0.1 to 0.2 s measured with a vendor weaver). On the submit path
+ * that time is taken from the client's connection, which all its windows
+ * share: opening a second window would hold the first one's frames. So a
+ * window object's engine is brought up by a thread started at its create, into
+ * a scratch state, and handed over under the window's lock; until then a
+ * submit is answered FLAT_NOT_READY at once. The display processor is thus
+ * created on one thread and used on others, which the display processor
+ * contract allows (xrt_display_processor.h, "Threads").
+ * DXR_WEAVE_WINDOW_ASYNC_DP=0 (service environment) brings it up at the first
+ * submit instead, as the implicit window's always is.
+ *
+ */
+
+DEBUG_GET_ONCE_BOOL_OPTION(dxr_weave_window_async_dp, "DXR_WEAVE_WINDOW_ASYNC_DP", true)
+
+static void *
+weave_window_bringup_thread(void *ptr)
+{
+	struct multi_weave_linux *w = (struct multi_weave_linux *)ptr;
+	struct multi_compositor *mc = w->bringup_mc;
+	struct vk_bundle *vk = weave_get_vk(mc);
+	(void)pthread_setname_np(pthread_self(), "weave_win_up");
+	const int64_t t0_ns = os_monotonic_get_ns();
+	// win_id / window_id are set before the thread starts and never change.
+	struct multi_weave_linux *tmp = U_TYPED_CALLOC(struct multi_weave_linux);
+	bool ok = false;
+	// DXR_TEST_WEAVE_WINDOW_BRINGUP_MS=N (test hook, off by default): hold the
+	// bring-up N ms, so FLAT_NOT_READY and a teardown during a bring-up are
+	// reachable with a display processor that is created in a millisecond.
+	{
+		const char *e = getenv("DXR_TEST_WEAVE_WINDOW_BRINGUP_MS");
+		const long hold_ms = e != NULL ? strtol(e, NULL, 10) : 0;
+		if (hold_ms > 0 && hold_ms <= 10000) {
+			os_nanosleep((int64_t)hold_ms * 1000 * 1000);
+		}
+	}
+	if (tmp != NULL && vk != NULL) {
+		tmp->win_object = true;
+		tmp->win_id = w->win_id;
+		tmp->window_id = w->window_id;
+		ok = weave_engine_bringup(vk, mc, tmp);
+	}
+	const double ms = (double)(os_monotonic_get_ns() - t0_ns) / 1e6;
+	os_mutex_lock(&w->mutex);
+	if (tmp != NULL) {
+		// Whatever was created, also by a bring-up that failed half way: the
+		// window's teardown releases it.
+		w->cmd_pool = tmp->cmd_pool;
+		w->cmd = tmp->cmd;
+		w->cmd_post = tmp->cmd_post;
+		w->fence = tmp->fence;
+		w->render_pass = tmp->render_pass;
+		w->dp = tmp->dp;
+		w->acquire_sem = tmp->acquire_sem;
+		w->release_sem = tmp->release_sem;
+	}
+	w->engine_initialized = ok;
+	w->engine_failed = !ok;
+	w->bringup_busy = false;
+	os_mutex_unlock(&w->mutex);
+	U_LOG_W("weave(v27) window %u: engine bring-up off the submit path took %.0f ms (%s)", tmp != NULL ? tmp->win_id : 0,
+	        ms, ok ? "ready" : "FAILED: its submits are refused");
+	free(tmp);
+	return NULL;
+}
+
+//! Start it (the window's lock exists, nobody else knows the window yet).
+static void
+weave_window_bringup_start(struct multi_compositor *mc, struct multi_weave_linux *w)
+{
+	if (!debug_get_bool_option_dxr_weave_window_async_dp() || weave_get_vk(mc) == NULL) {
+		return; // at its first submit, on the submit path
+	}
+	w->bringup_mc = mc;
+	w->bringup_busy = true;
+	if (pthread_create(&w->bringup_thread, NULL, weave_window_bringup_thread, w) != 0) {
+		w->bringup_busy = false;
+		U_LOG_W("weave(v27) window %u: no bring-up thread; its engine comes up at its first submit", w->win_id);
+		return;
+	}
+	w->bringup_started = true;
+}
+
 static struct multi_weave_linux_windows *
 weave_windows_ensure(struct multi_compositor *mc)
 {
@@ -5654,6 +5905,12 @@ static void
 weave_window_teardown(struct multi_compositor *mc, struct multi_weave_linux_window *win)
 {
 	struct multi_weave_linux *w = &win->st;
+	if (w->bringup_started) {
+		// Its bring-up hands over (or gives up) first: at most one display
+		// processor creation. Never under the window's lock.
+		pthread_join(w->bringup_thread, NULL);
+		w->bringup_started = false;
+	}
 	struct multi_weave_linux *prev = mc->weave_cur;
 	mc->weave_cur = w;
 	weave_ensure_mutex(mc);
@@ -5734,6 +5991,13 @@ comp_multi_weave_window_create(struct xrt_compositor *xc,
 		                                                   geometry->display_id, &lo);
 		mc->weave_cur = prev;
 	}
+	{
+		struct multi_weave_linux *prev = mc->weave_cur;
+		mc->weave_cur = w;
+		weave_ensure_mutex(mc);
+		mc->weave_cur = prev;
+		weave_window_bringup_start(mc, w);
+	}
 	U_LOG_W("weave(v27): window object %u created for handle 0x%" PRIx64
 	        " (its own display processor, output, fences and geometry; %u of %u)",
 	        w->win_id, hwnd, (uint32_t)(win - ww->win) + 1, (uint32_t)XRT_WEAVE_MAX_WINDOWS);
@@ -5790,7 +6054,7 @@ comp_multi_weave_window_submit_empty(struct xrt_compositor *xc, uint32_t window_
 	mc->weave_cur = prev;
 	os_mutex_lock(&w->mutex);
 	// No 3D area: out of the mask now. Its engine stays up for the next submit.
-	w->win_state = XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY;
+	weave_window_set_state(w, XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY);
 	weave_mask_report(weave_get_vk(mc), mc, w, NULL, false);
 	os_mutex_unlock(&w->mutex);
 	return true;

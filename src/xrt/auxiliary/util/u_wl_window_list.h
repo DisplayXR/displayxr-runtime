@@ -112,6 +112,19 @@ u_wl_window_list_find(const struct u_wl_window_list *list,
                       uint64_t token,
                       const struct u_wl_window_entry **out_entry);
 
+/*!
+ * Is a window GONE? Only when a list is there (@p have_list), no entry of the
+ * caller's processes carries its token now, and one did before
+ * (@p was_listed): a window the shell never listed (an older publisher, a
+ * token not read yet) is not gone, and neither is one two entries claim. A
+ * minimized or covered window stays listed, with nothing visible.
+ */
+static inline bool
+u_wl_window_gone(bool have_list, enum u_wl_window_match match, bool was_listed)
+{
+	return have_list && was_listed && match == U_WL_WINDOW_MATCH_NONE;
+}
+
 /*
  *
  * The source (one per process).

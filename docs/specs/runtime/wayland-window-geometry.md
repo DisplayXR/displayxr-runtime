@@ -1974,3 +1974,40 @@ probe (`desktop_control_probe`, the runtime in its process):
 - A v2.50 runtime against version 18 was GRANTED, listed every title empty and read
   `""` at the point that this runtime read. This runtime against version 17 listed
   the titles, logged the older extension once and logged no warning.
+
+## 13. Which window a weave window object is (the runtime's side of §4.4, ADR-067 R8)
+
+§4.4 (extension version 21) publishes a `token` per window; this section is the
+rule the runtime's desktop-Linux weave engine applies when it looks a window
+object (`XrWeaveWindowDXR`, `XR_DXR_weave` v27) up in the window list. It
+replaces "by the client's `pid` and that `token`" in §4.4.2.
+
+**Both must match: the token, and the owner.** The entry's `token` equals the
+integer value of the window handle the object was created with, **and** the
+entry's `pid` is a process of the same present-owner:
+
+1. the client itself (the process on the other end of the IPC connection),
+2. the process that opened its connection (a broker that connects on behalf of
+   a sandboxed child),
+3. its parent (a multi-process app maps its windows from another process than
+   the one it weaves in).
+
+They are tried in that order, and an entry of any other process never matches,
+whatever its token: another app can map a token surface too. A token that two
+entries of these processes carry names neither (the window then counts as
+wholly visible, as when the list is not there).
+
+What the engine does with the match (`comp_multi_weave_linux.c`,
+`weave_window_visibility` / `weave_window_pre_submit`):
+
+| the list says | the window's state |
+|---|---|
+| no list (no extension, an older one, X11) or no entry for it yet | woven, counted as wholly visible |
+| listed, `visible` not empty | woven; its 3D areas are clipped to `visible` in the screen's mask |
+| listed, `visible` is `[]` | `FLAT_HIDDEN` |
+| it was listed and is not any more | `FLAT_GONE`, for good: the object stays so until it is destroyed (`XR_DXR_weave`), also when a window with its token is listed again |
+
+A minimized or covered window stays listed (with `visible: []`), so "not listed
+any more" means closed or unmapped; an app that unmaps a window and maps it
+again creates a new window object for it. On X11 the handle is the XID, the list is not keyed by
+it, and a window is never hidden or gone by this rule.
