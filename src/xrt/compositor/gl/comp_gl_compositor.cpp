@@ -1448,6 +1448,69 @@ gl_hub_allowed(void)
 }
 #endif
 
+
+#ifdef XRT_OS_WINDOWS
+/*!
+ * Make @p rc current on this thread and say whether it IS current (#3177).
+ *
+ * `wglMakeCurrent` on a window's DC can fail for a moment: measured on the D3D11
+ * hub while the window is resized in quick steps, where it returns
+ * ERROR_TRANSFORM_NOT_SUPPORTED (2004) and succeeds a few milliseconds later
+ * (second try, 5-11 ms, every time in 4 runs). Every switch on the app's thread
+ * used to be unchecked, so one such failure at the end of a frame returned to
+ * the app with the COMPOSITOR's context current, and the app's next draw call
+ * ran against names of another context: a read of address 0 inside the driver.
+ *
+ * So: retry for a bounded time, and tell the caller. A caller restoring the
+ * app's context that still fails must not leave ours current (see
+ * @ref gl_restore_caller_context).
+ */
+#define GL_MAKE_CURRENT_RETRY_NS (250ull * 1000 * 1000)
+static bool
+gl_make_current_checked(const char *where, HDC hdc, HGLRC rc)
+{
+	if (wglMakeCurrent(hdc, rc)) {
+		return true;
+	}
+	const DWORD err = GetLastError();
+	const uint64_t t0 = os_monotonic_get_ns();
+	bool ok = false;
+	int tries = 1;
+	while (!ok && os_monotonic_get_ns() - t0 < GL_MAKE_CURRENT_RETRY_NS) {
+		Sleep(1);
+		ok = wglMakeCurrent(hdc, rc) != FALSE;
+		tries++;
+	}
+	static int logged = 0;
+	if (logged < 8 || !ok) {
+		logged++;
+		U_LOG_W("GL context switch at %s failed (err=%lu): %s after %d tries, %.1f ms (#3177; the first 8 and every "
+		        "lasting failure are logged)",
+		        where, (unsigned long)err, ok ? "succeeded" : "STILL FAILING", tries,
+		        (double)(os_monotonic_get_ns() - t0) / 1e6);
+	}
+	return ok;
+}
+
+/*!
+ * Give the calling thread back the context it had on entry. If that cannot be
+ * done, leave it with NO context: the app's GL calls then do nothing, where
+ * with the compositor's context they would act on the wrong objects.
+ */
+static void
+gl_restore_caller_context(const char *where, HDC prev_hdc, HGLRC prev_hglrc)
+{
+	if (prev_hglrc != NULL && gl_make_current_checked(where, prev_hdc, prev_hglrc)) {
+		return;
+	}
+	wglMakeCurrent(NULL, NULL);
+	if (prev_hglrc != NULL) {
+		U_LOG_E("GL context at %s: the caller's context could not be restored; the thread is left with none (#3177)",
+		        where);
+	}
+}
+#endif
+
 static inline struct comp_gl_compositor *
 gl_comp(struct xrt_compositor *xc)
 {
@@ -3246,11 +3309,7 @@ gl_compositor_create_swapchain(struct xrt_compositor *xc,
 
 	// Restore previous GL context
 #ifdef XRT_OS_WINDOWS
-	if (prev_hglrc != NULL) {
-		wglMakeCurrent(prev_hdc, prev_hglrc);
-	} else {
-		wglMakeCurrent(NULL, NULL);
-	}
+	gl_restore_caller_context("create_swapchain", prev_hdc, prev_hglrc);
 #elif defined(__APPLE__)
 	if (prev_cgl_ctx != NULL) {
 		CGLSetCurrentContext(prev_cgl_ctx);
@@ -8243,7 +8302,11 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 #ifdef XRT_OS_WINDOWS
 	HDC prev_hdc = wglGetCurrentDC();
 	HGLRC prev_hglrc = wglGetCurrentContext();
-	wglMakeCurrent(c->hdc, c->hglrc);
+	if (!gl_make_current_checked("layer_commit", c->hdc, c->hglrc)) {
+		// Without our context every GL call below would act on the APP's
+		// objects. Drop this frame; the caller still has its own context.
+		return XRT_SUCCESS;
+	}
 #elif defined(__APPLE__)
 	CGLContextObj prev_cgl_ctx = CGLGetCurrentContext();
 	comp_gl_window_macos_make_current(c->macos_window);
@@ -9493,11 +9556,7 @@ gl_compositor_layer_commit_locked(struct xrt_compositor *xc, xrt_graphics_sync_h
 	// Restore previous GL context (critical for shared texture mode where
 	// app has its own context and needs it back after compositor work)
 #ifdef XRT_OS_WINDOWS
-	if (prev_hglrc != NULL) {
-		wglMakeCurrent(prev_hdc, prev_hglrc);
-	} else {
-		wglMakeCurrent(NULL, NULL);
-	}
+	gl_restore_caller_context("layer_commit", prev_hdc, prev_hglrc);
 #elif defined(__APPLE__)
 	if (prev_cgl_ctx != NULL) {
 		CGLSetCurrentContext(prev_cgl_ctx);
@@ -9587,7 +9646,7 @@ gl_compositor_destroy(struct xrt_compositor *xc)
 
 	// Make compositor context current for GL resource cleanup
 	if (c->hglrc) {
-		wglMakeCurrent(c->hdc, c->hglrc);
+		(void)gl_make_current_checked("destroy", c->hdc, c->hglrc);
 	}
 #elif defined(__APPLE__)
 	CGLContextObj prev_cgl_ctx = CGLGetCurrentContext();
@@ -9748,7 +9807,7 @@ gl_compositor_destroy(struct xrt_compositor *xc)
 	 * had nothing current keeps nothing current.
 	 */
 	if (prev_hglrc != NULL) {
-		wglMakeCurrent(prev_hdc, prev_hglrc);
+		gl_restore_caller_context("destroy", prev_hdc, prev_hglrc);
 	}
 
 	/*
@@ -9919,7 +9978,7 @@ gl_create_window_and_context(struct comp_gl_compositor *c,
 		}
 	}
 
-	wglMakeCurrent(c->hdc, c->hglrc);
+	(void)gl_make_current_checked("create", c->hdc, c->hglrc);
 
 	// Load GL and WGL function pointers via GLAD
 	HMODULE opengl_dll = LoadLibraryW(L"opengl32.dll");
@@ -11401,11 +11460,7 @@ comp_gl_compositor_create(struct xrt_device *xdev,
 
 	// Restore caller's GL context (don't leave compositor's context current)
 #ifdef XRT_OS_WINDOWS
-	if (caller_hglrc != NULL) {
-		wglMakeCurrent(caller_hdc, caller_hglrc);
-	} else {
-		wglMakeCurrent(NULL, NULL);
-	}
+	gl_restore_caller_context("create", caller_hdc, caller_hglrc);
 	// Store app's context for restore in layer_commit
 	c->app_hdc = (HDC)gl_display;
 #elif defined(__APPLE__)
