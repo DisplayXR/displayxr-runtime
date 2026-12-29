@@ -933,6 +933,39 @@ struct svc_weave_window
 	wil::com_ptr<ID3D11ShaderResourceView> weave_in_ring_srv[WEAVE_IN_RING_MAX];
 	uint32_t weave_in_ring_next; //!< the slot the next new import replaces
 	uint32_t weave_in_ring_imports; //!< imports so far, to bound their WARN
+
+	/*
+	 * -- Overlay. The import cache and the route: weave_submit, under
+	 *    render_mutex. The `_next` values and @ref weave_overlay_dirty: the
+	 *    client's own thread, no lock (set by an IPC call, consumed at the top
+	 *    of the next submit). --
+	 */
+
+	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
+	//! so the next woven submit cannot be "unchanged" against it.
+	bool weave_overlay_dirty;
+
+	//! Cached import of the caller's v4 overlay atlas (browser#18), keyed by the
+	//! shared-handle value exactly like weave_input_* above. A window-sized
+	//! premultiplied-alpha RGBA atlas the runtime composites OVER the woven
+	//! output (premul "over") after process_atlas, before the fence signal. The
+	//! caller reuses one shared overlay across frames, so OpenSharedResource +
+	//! SRV run only when the handle value changes (overlay re-created on resize).
+	HANDLE                                 weave_overlay_handle_cached;
+	bool                                   weave_overlay_cached_is_dxgi;
+	wil::com_ptr<ID3D11Texture2D>          weave_overlay_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> weave_overlay_srv;
+	wil::com_ptr<IDXGIKeyedMutex>          weave_overlay_km;
+	//! Last overlay route logged (ADR-027 Amendment): true = the DP took it
+	//! into the weave via set_overlay_2d, false = the runtime's post-weave blit.
+	bool                                   weave_overlay_in_dp;
+	bool                                   weave_overlay_route_logged;
+	//! XR_DXR_weave v14: the next submit's overlay is unchanged (set by
+	//! comp_d3d11_service_weave_set_overlay_unchanged, consumed by the submit).
+	bool                                   weave_overlay_unchanged_next;
+	//! XR_DXR_weave v15: the next submit's overlay lens-filter strength [0,1];
+	//! negative = the DP's default. Consumed (reset to -1) by the submit.
+	float                                  weave_overlay_filter_strength_next;
 };
 
 struct d3d11_client_render_resources
@@ -1212,9 +1245,6 @@ struct d3d11_client_render_resources
 	//! present-owner weave route and the ADR-029 client-presents route), so
 	//! the two never mix fences or present times. All under render_mutex.
 	struct svc_weave_pf_route             weave_pf_cp;         //!< ADR-029 client-presents route
-	//! v14: a submit's overlay has not reached the DP yet (skipped or refused),
-	//! so the next woven submit cannot be "unchanged" against it.
-	bool weave_overlay_dirty;
 
 	//! #2289: the client's executable basename, the tag of its per-client
 	//! capture trigger (`%TEMP%\displayxr_atlas_trigger.<tag>`); "" = the
@@ -1297,28 +1327,6 @@ struct d3d11_client_render_resources
 	bool                                   wc_tex_is_dxgi = false;
 	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
 	//! @}
-
-	//! Cached import of the caller's v4 overlay atlas (browser#18), keyed by the
-	//! shared-handle value exactly like weave_input_* above. A window-sized
-	//! premultiplied-alpha RGBA atlas the runtime composites OVER the woven
-	//! output (premul "over") after process_atlas, before the fence signal. The
-	//! caller reuses one shared overlay across frames, so OpenSharedResource +
-	//! SRV run only when the handle value changes (overlay re-created on resize).
-	HANDLE                                 weave_overlay_handle_cached;
-	bool                                   weave_overlay_cached_is_dxgi;
-	wil::com_ptr<ID3D11Texture2D>          weave_overlay_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> weave_overlay_srv;
-	wil::com_ptr<IDXGIKeyedMutex>          weave_overlay_km;
-	//! Last overlay route logged (ADR-027 Amendment): true = the DP took it
-	//! into the weave via set_overlay_2d, false = the runtime's post-weave blit.
-	bool                                   weave_overlay_in_dp;
-	bool                                   weave_overlay_route_logged;
-	//! XR_DXR_weave v14: the next submit's overlay is unchanged (set by
-	//! comp_d3d11_service_weave_set_overlay_unchanged, consumed by the submit).
-	bool                                   weave_overlay_unchanged_next;
-	//! XR_DXR_weave v15: the next submit's overlay lens-filter strength [0,1];
-	//! negative = the DP's default. Consumed (reset to -1) by the submit.
-	float                                  weave_overlay_filter_strength_next;
 
 	//! XR_DXR_weave v24: the caller-signalled input fence (created on its first
 	//! export, kept for the session) and the value the next submit's input is
@@ -8782,11 +8790,11 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	for (auto &m : res->wc_memo) {
 		m = {};
 	}
-	weave_close_cached(res->weave_overlay_handle_cached, res->weave_overlay_cached_is_dxgi);
-	res->weave_overlay_handle_cached = nullptr;
-	res->weave_overlay_km.reset();
-	res->weave_overlay_srv.reset();
-	res->weave_overlay_tex.reset();
+	weave_close_cached(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi);
+	ww->weave_overlay_handle_cached = nullptr;
+	ww->weave_overlay_km.reset();
+	ww->weave_overlay_srv.reset();
+	ww->weave_overlay_tex.reset();
 
 	// #964: the APP_HWND presenter's frame-latency waitable (owned handle). The
 	// pacer was told when the client was unregistered.
@@ -34261,7 +34269,7 @@ comp_d3d11_service_weave_set_overlay_unchanged(struct xrt_compositor *xc, bool o
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	c->render.weave_overlay_unchanged_next = overlay_unchanged;
+	svc_win0(c)->weave_overlay_unchanged_next = overlay_unchanged;
 }
 
 extern "C" void
@@ -34346,7 +34354,7 @@ comp_d3d11_service_weave_set_overlay_filter_strength(struct xrt_compositor *xc, 
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// The wire is untrusted: anything outside [0,1] (incl. NaN) means "default".
-	c->render.weave_overlay_filter_strength_next = (strength >= 0.0f && strength <= 1.0f) ? strength : -1.0f;
+	svc_win0(c)->weave_overlay_filter_strength_next = (strength >= 0.0f && strength <= 1.0f) ? strength : -1.0f;
 }
 
 void
@@ -35677,11 +35685,11 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	struct svc_weave_window *ww = svc_win0(c);
 	// XR_DXR_weave v14: consumed FIRST, so no exit path below can leave a stale
 	// "unchanged" for the next submit (per submit, no latch).
-	const bool ov_unchanged = c->render.weave_overlay_unchanged_next && !c->render.weave_overlay_dirty;
-	c->render.weave_overlay_dirty = true; // until this submit is woven
-	c->render.weave_overlay_unchanged_next = false;
-	const float ov_filter_strength = c->render.weave_overlay_filter_strength_next;
-	c->render.weave_overlay_filter_strength_next = -1.0f;
+	const bool ov_unchanged = ww->weave_overlay_unchanged_next && !ww->weave_overlay_dirty;
+	ww->weave_overlay_dirty = true; // until this submit is woven
+	ww->weave_overlay_unchanged_next = false;
+	const float ov_filter_strength = ww->weave_overlay_filter_strength_next;
+	ww->weave_overlay_filter_strength_next = -1.0f;
 	const uint64_t in_fence_value = c->render.weave_in_fence_value_next;
 	c->render.weave_in_fence_value_next = 0;
 	struct d3d11_service_system *sys = c->sys;
@@ -36339,59 +36347,59 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	if (ov != nullptr && ov != INVALID_HANDLE_VALUE) {
 		// Same texture-identity cache as the input: a STABLE SRV across frames is
 		// what lets the DP reuse its prefilter of an unchanged layer (v14).
-		if (c->render.weave_overlay_tex && c->render.weave_overlay_srv &&
-		    weave_import_matches(c->render.weave_overlay_handle_cached, c->render.weave_overlay_cached_is_dxgi,
+		if (ww->weave_overlay_tex && ww->weave_overlay_srv &&
+		    weave_import_matches(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi,
 		                         ov, overlay_is_dxgi)) {
-			if (ov != c->render.weave_overlay_handle_cached) {
+			if (ov != ww->weave_overlay_handle_cached) {
 				weave_close_cached(ov, overlay_is_dxgi);
 			}
 			// Closed above, or the very handle the cache already owns.
 			ov_owner.disarm();
 		} else {
-			weave_close_cached(c->render.weave_overlay_handle_cached, c->render.weave_overlay_cached_is_dxgi);
-			c->render.weave_overlay_handle_cached = nullptr;
-			c->render.weave_overlay_km.reset();
-			c->render.weave_overlay_srv.reset();
-			c->render.weave_overlay_tex.reset();
+			weave_close_cached(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi);
+			ww->weave_overlay_handle_cached = nullptr;
+			ww->weave_overlay_km.reset();
+			ww->weave_overlay_srv.reset();
+			ww->weave_overlay_tex.reset();
 
 			if (overlay_is_dxgi) {
-				hr = sys->device->OpenSharedResource(ov, IID_PPV_ARGS(c->render.weave_overlay_tex.put()));
+				hr = sys->device->OpenSharedResource(ov, IID_PPV_ARGS(ww->weave_overlay_tex.put()));
 			} else {
-				hr = sys->device->OpenSharedResource1(ov, IID_PPV_ARGS(c->render.weave_overlay_tex.put()));
+				hr = sys->device->OpenSharedResource1(ov, IID_PPV_ARGS(ww->weave_overlay_tex.put()));
 			}
-			if (SUCCEEDED(hr) && c->render.weave_overlay_tex) {
+			if (SUCCEEDED(hr) && ww->weave_overlay_tex) {
 				D3D11_TEXTURE2D_DESC odesc = {};
-				c->render.weave_overlay_tex->GetDesc(&odesc);
+				ww->weave_overlay_tex->GetDesc(&odesc);
 				D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
 				sd.Format = odesc.Format;
 				sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 				sd.Texture2D.MipLevels = 1;
-				hr = sys->device->CreateShaderResourceView(c->render.weave_overlay_tex.get(), &sd,
-				                                           c->render.weave_overlay_srv.put());
+				hr = sys->device->CreateShaderResourceView(ww->weave_overlay_tex.get(), &sd,
+				                                           ww->weave_overlay_srv.put());
 				if (SUCCEEDED(hr)) {
-					(void)c->render.weave_overlay_tex->QueryInterface(
-					    IID_PPV_ARGS(c->render.weave_overlay_km.put()));
+					(void)ww->weave_overlay_tex->QueryInterface(
+					    IID_PPV_ARGS(ww->weave_overlay_km.put()));
 					ov_owner.disarm(); // the cache owns it from here
-					c->render.weave_overlay_handle_cached = ov;
-					c->render.weave_overlay_cached_is_dxgi = overlay_is_dxgi;
+					ww->weave_overlay_handle_cached = ov;
+					ww->weave_overlay_cached_is_dxgi = overlay_is_dxgi;
 					U_LOG_W("#625 weave v4: overlay import cached (handle=%p %s, %ux%u)", ov,
 					        overlay_is_dxgi ? "DXGI" : "NT", odesc.Width, odesc.Height);
 				} else {
-					c->render.weave_overlay_srv.reset();
-					c->render.weave_overlay_tex.reset();
+					ww->weave_overlay_srv.reset();
+					ww->weave_overlay_tex.reset();
 				}
 			} else {
 				U_LOG_E("#625 weave v4: overlay OpenSharedResource(%s) failed: 0x%08lx",
 				        overlay_is_dxgi ? "DXGI" : "NT", hr);
-				c->render.weave_overlay_tex.reset();
+				ww->weave_overlay_tex.reset();
 			}
 		}
 
 		bool ov_ok = false;
-		if (c->render.weave_overlay_srv) {
+		if (ww->weave_overlay_srv) {
 			D3D11_TEXTURE2D_DESC odesc = {};
-			c->render.weave_overlay_tex->GetDesc(&odesc);
-			IDXGIKeyedMutex *ov_km = c->render.weave_overlay_km.get();
+			ww->weave_overlay_tex->GetDesc(&odesc);
+			IDXGIKeyedMutex *ov_km = ww->weave_overlay_km.get();
 			ov_ok = (ov_km == nullptr);
 			ov_acquire_ms = 0.0; // no keyed mutex: nothing to wait on
 			if (ov_km != nullptr) {
@@ -36407,7 +36415,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 				}
 			}
 			if (ov_ok) {
-				ov_srv = c->render.weave_overlay_srv.get();
+				ov_srv = ww->weave_overlay_srv.get();
 				ov_w = odesc.Width;
 				ov_h = odesc.Height;
 			}
@@ -36996,9 +37004,9 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	const uint8_t timing_route = ov_srv == nullptr ? WEAVE_OV_NONE : (ov_in_dp ? WEAVE_OV_DP : WEAVE_OV_FALLBACK);
 	// Route log: first overlay frame and every change only (never per frame).
 	if (ov_srv != nullptr &&
-	    (!c->render.weave_overlay_route_logged || ov_in_dp != c->render.weave_overlay_in_dp)) {
-		c->render.weave_overlay_route_logged = true;
-		c->render.weave_overlay_in_dp = ov_in_dp;
+	    (!ww->weave_overlay_route_logged || ov_in_dp != ww->weave_overlay_in_dp)) {
+		ww->weave_overlay_route_logged = true;
+		ww->weave_overlay_in_dp = ov_in_dp;
 		U_LOG_W("weave v4 overlay %ux%u (win %ux%u): composited by the %s — ADR-027 Amendment", ov_w, ov_h,
 		        win_w, win_h,
 		        ov_in_dp ? "DISPLAY PROCESSOR inside the weave" : "runtime post-weave blit (fallback)");
@@ -37050,7 +37058,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// v21: the caller's present feedback names this frame by this value.
 	svc_weave_pf_record(c, &ww->weave_pf_weave, ww->weave_fence_value);
 	ww->weave_output_woven = true;
-	c->render.weave_overlay_dirty = false;
+	ww->weave_overlay_dirty = false;
 	sys->context->Signal(ww->weave_fence.get(), ww->weave_fence_value);
 	sys->context->Flush();
 
