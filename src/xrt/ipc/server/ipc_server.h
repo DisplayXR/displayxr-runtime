@@ -23,6 +23,7 @@
 
 #include "shared/ipc_protocol.h"
 #include "shared/ipc_message_channel.h"
+#include "shared/ipc_app_group.h"
 
 #include <stdio.h>
 
@@ -203,6 +204,9 @@ struct ipc_client_state
 	//! recognised without a syscall on the per-frame path.
 	char peer_exe_path[512];
 	long peer_parent_pid;
+	//! The peer and its ancestors, nearest first, 0 = unknown (desktop Linux,
+	//! read once at describe_client): ipc_app_group_same_family.
+	long peer_lineage[IPC_APP_LINEAGE_MAX];
 	//! This connection is NOT the focused one but belongs to the focused
 	//! client's application, so its device reads are live (client_input_allowed).
 	//! Written under global_state.lock on flush, read racily per frame.

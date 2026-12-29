@@ -60,3 +60,47 @@ comp_d3d11_service_weave_window_get_state(struct xrt_compositor *xc,
 	(void)out_state;
 	return false;
 }
+
+uint32_t
+comp_d3d11_service_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity)
+{
+	(void)xc;
+	(void)out_ids;
+	(void)capacity;
+	return 0;
+}
+
+bool
+comp_d3d11_service_weave_window_get_published(struct xrt_compositor *xc,
+                                              uint32_t window_id,
+                                              struct u_weave_window_published *out)
+{
+	(void)xc;
+	(void)window_id;
+	(void)out;
+	return false;
+}
+
+bool
+comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
+                                            uint32_t window_id,
+                                            struct xrt_window_metrics *out)
+{
+	(void)xc;
+	(void)window_id;
+	(void)out;
+	return false;
+}
+
+bool
+comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
+                                         uint32_t window_id,
+                                         int64_t at_timestamp_ns,
+                                         struct xrt_eye_positions *out)
+{
+	(void)xc;
+	(void)window_id;
+	(void)at_timestamp_ns;
+	(void)out;
+	return false;
+}

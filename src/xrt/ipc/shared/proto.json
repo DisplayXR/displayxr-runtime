@@ -2024,5 +2024,17 @@
 		],
 		"in_handles": {"type": "xrt_graphics_buffer_handle_t"},
 		"out_handles": {"type": "xrt_graphics_sync_handle_t", "name": "release_fences"}
+	},
+
+	"weave_window_locate_views": {
+		"in": [
+			{"name": "window_id", "type": "uint32_t"},
+			{"name": "rig", "type": "struct ipc_view_rig_info"},
+			{"name": "at_timestamp_ns", "type": "int64_t"},
+			{"name": "view_count", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "info", "type": "struct ipc_info_locate_views_rig"}
+		]
 	}
 }

@@ -47,18 +47,30 @@ struct u_weave_window_key
 	uint64_t window_id; //!< X11 XID / HWND / CGWindowID; 0 = unnamed (native Wayland)
 	int32_t x, y;       //!< client area, desktop px
 	uint32_t w, h;
+	//! XR_DXR_weave v27 (ADR-067): a window object, not a session's implicit
+	//! window. Then @ref window_id is what the app created it with (HWND, XID, or
+	//! on native Wayland the token the app put on it), and only that names it.
+	//! The IPC server sets it; an engine need not.
+	bool is_object;
 };
 
 /*!
  * Are @p a and @p b the same window? Both named: by id. Otherwise (a native
  * Wayland client cannot name its window to another process) by an identical,
  * non-empty client rect.
+ *
+ * As soon as one of them is a window object (ADR-067) the rect never counts: an
+ * app may have two windows of the same size, one over the other. Only an equal
+ * id does, and an object created without one matches nothing.
  */
 static inline bool
 u_weave_window_key_same(const struct u_weave_window_key *a, const struct u_weave_window_key *b)
 {
 	if (a == NULL || b == NULL || !a->valid || !b->valid) {
 		return false;
+	}
+	if (a->is_object || b->is_object) {
+		return a->window_id != 0 && a->window_id == b->window_id;
 	}
 	if (a->window_id != 0 && b->window_id != 0) {
 		return a->window_id == b->window_id;
@@ -79,6 +91,45 @@ struct u_weave_table_source
 	//! authoritative for its window even while invalid.
 	bool weaves;
 };
+
+/*!
+ * What an engine last published for ONE window object (XR_DXR_weave v27): the
+ * answer of the engines' `weave_window_get_published` hook.
+ */
+struct u_weave_window_published
+{
+	//! The window: its create handle as id and its last known client rect.
+	struct u_weave_window_key key;
+	//! It weaves (it is placed and has woven): @ref table is authoritative for it.
+	bool weaves;
+	//! The rendering-mode table of the screen it is on (ADR-047 Amendment 10).
+	struct xrt_effective_mode_table table;
+	//! The per-screen table of ITS last weave, with each screen's eyes as of that
+	//! weave (count 0 = one display processor on the session screen, or no weave).
+	struct xrt_segment_metrics segments;
+};
+
+/*!
+ * An app is told one rendering-mode table per session, also when the session has
+ * several windows. It is the OLDEST weaving window's (@p windows is in creation
+ * order), so naming another window for a submit never changes it; with no weaving
+ * window the oldest placed one stands for the session, to be looked up among the
+ * peers. NULL = no window says anything.
+ */
+static inline const struct u_weave_table_source *
+u_weave_session_table_window(const struct u_weave_table_source *windows, uint32_t count)
+{
+	const struct u_weave_table_source *placed = NULL;
+	for (uint32_t i = 0; windows != NULL && i < count; i++) {
+		if (windows[i].weaves) {
+			return &windows[i];
+		}
+		if (placed == NULL && windows[i].key.valid) {
+			placed = &windows[i];
+		}
+	}
+	return placed;
+}
 
 /*!
  * The table session @p self's app is told: its own engine's when it weaves;

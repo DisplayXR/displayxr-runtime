@@ -931,6 +931,21 @@ comp_ipc_client_compositor_weave_window_create(struct xrt_compositor *xc,
 }
 
 xrt_result_t
+comp_ipc_client_compositor_weave_window_locate_views(struct xrt_compositor *xc,
+                                                     uint32_t window_id,
+                                                     const struct ipc_view_rig_info *rig,
+                                                     int64_t at_timestamp_ns,
+                                                     uint32_t view_count,
+                                                     struct ipc_info_locate_views_rig *out_info)
+{
+	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;
+	if (icc == NULL || icc->ipc_c == NULL || rig == NULL || out_info == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+	return ipc_call_weave_window_locate_views(icc->ipc_c, window_id, rig, at_timestamp_ns, view_count, out_info);
+}
+
+xrt_result_t
 comp_ipc_client_compositor_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id)
 {
 	struct ipc_client_compositor *icc = xc != NULL ? ipc_client_compositor(xc) : NULL;

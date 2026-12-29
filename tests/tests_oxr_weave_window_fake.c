@@ -27,6 +27,7 @@
 
 #include "oxr_handle.h"
 #include "oxr_logger.h"
+#include "oxr_xret.h"
 
 #include "client/ipc_client.h"
 #include "client/ipc_client_weave_window.h"
@@ -51,6 +52,7 @@ static struct
 {
 	xrt_result_t create_xret;
 	xrt_result_t submit_xret;
+	xrt_result_t locate_xret;
 	struct xrt_weave_window_state state;
 	uint32_t w, h;
 	uint32_t next_id;
@@ -120,6 +122,12 @@ wf_set_output_size(uint32_t w, uint32_t h)
 {
 	s_svc.w = w;
 	s_svc.h = h;
+}
+
+void
+wf_set_locate_xret(int xret)
+{
+	s_svc.locate_xret = (xrt_result_t)xret;
 }
 
 uint32_t
@@ -212,6 +220,32 @@ ipc_call_weave_window_submit_empty(struct ipc_connection *ipc_c,
 	return s_svc.submit_xret;
 }
 
+//! One locate message, the session's or a window's. The mark says what it framed for.
+static xrt_result_t
+svc_locate(bool window_message,
+           uint32_t window_id,
+           const struct ipc_view_rig_info *rig,
+           int64_t at_timestamp_ns,
+           uint32_t view_count,
+           struct ipc_info_locate_views_rig *out_info)
+{
+	if (!window_message) {
+		trace("session_locate rig=%u t=%d views=%u", rig->rig_type, (int)at_timestamp_ns, view_count);
+	} else {
+		trace("window_locate %u rig=%u t=%d views=%u", window_id, rig->rig_type, (int)at_timestamp_ns,
+		      view_count);
+	}
+	if (window_message && !svc_alive(window_id)) {
+		return XRT_ERROR_WEAVE_REFUSED;
+	}
+	if (s_svc.locate_xret != XRT_SUCCESS) {
+		return s_svc.locate_xret;
+	}
+	U_ZERO(out_info);
+	out_info->raw.eye_count = 100 + window_id;
+	return XRT_SUCCESS;
+}
+
 
 /*
  *
@@ -254,6 +288,29 @@ xrt_result_t
 comp_ipc_client_compositor_weave_window_destroy(struct xrt_compositor *xc, uint32_t window_id)
 {
 	return ipc_client_weave_window_destroy(NULL, &wf_xcn(xc)->ww, window_id);
+}
+
+xrt_result_t
+comp_ipc_client_compositor_weave_window_locate_views(struct xrt_compositor *xc,
+                                                     uint32_t window_id,
+                                                     const struct ipc_view_rig_info *rig,
+                                                     int64_t at_timestamp_ns,
+                                                     uint32_t view_count,
+                                                     struct ipc_info_locate_views_rig *out_info)
+{
+	(void)xc;
+	return svc_locate(true, window_id, rig, at_timestamp_ns, view_count, out_info);
+}
+
+xrt_result_t
+comp_ipc_client_compositor_locate_views_rig(struct xrt_compositor *xc,
+                                            const struct ipc_view_rig_info *rig,
+                                            int64_t at_timestamp_ns,
+                                            uint32_t view_count,
+                                            struct ipc_info_locate_views_rig *out_info)
+{
+	(void)xc;
+	return svc_locate(false, 0, rig, at_timestamp_ns, view_count, out_info);
 }
 
 void
@@ -650,6 +707,47 @@ wf_session_destroy(XrSession session)
 	struct oxr_logger log;
 	oxr_log_init(&log, "wf_session_destroy");
 	oxr_handle_destroy(&log, &((struct oxr_session *)(uintptr_t)session)->handle);
+}
+
+//! oxr_session.c's, reduced to its question to the service.
+XrResult
+oxr_session_locate_views(struct oxr_logger *log,
+                         struct oxr_session *sess,
+                         const XrViewLocateInfo *viewLocateInfo,
+                         uint32_t weave_window_id,
+                         XrViewState *viewState,
+                         uint32_t viewCapacityInput,
+                         uint32_t *viewCountOutput,
+                         XrView *views)
+{
+	(void)viewState;
+	(void)views;
+	struct ipc_view_rig_info rig = {.rig_type = IPC_VIEW_RIG_DISPLAY};
+	struct ipc_info_locate_views_rig reply = {0};
+	xrt_result_t xret = oxr_weave_window_locate_rig(sess, weave_window_id, &rig, viewLocateInfo->displayTime,
+	                                                viewCapacityInput, &reply);
+	OXR_CHECK_XRET_MSG(log, sess, xret, "refused: %i", (int)xret);
+	*viewCountOutput = reply.raw.eye_count;
+	return XR_SUCCESS;
+}
+
+XrResult
+wf_locate(XrSession session, const void *next, uint32_t *out_views)
+{
+	struct oxr_logger log;
+	oxr_log_init(&log, "wf_locate");
+	XrViewLocateInfo info = {.type = XR_TYPE_VIEW_LOCATE_INFO, .next = next, .displayTime = 7};
+	XrViewState state = {.type = XR_TYPE_VIEW_STATE};
+	XrView views[2] = {{.type = XR_TYPE_VIEW}, {.type = XR_TYPE_VIEW}};
+	*out_views = 0;
+	return oxr_weave_window_locate_views(&log, (struct oxr_session *)(uintptr_t)session, &info, &state, 2,
+	                                     out_views, views);
+}
+
+bool
+wf_session_lost(XrSession session)
+{
+	return ((struct oxr_session *)(uintptr_t)session)->has_lost;
 }
 
 bool

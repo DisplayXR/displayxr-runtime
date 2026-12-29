@@ -1124,10 +1124,15 @@ oxr_session_poll(struct oxr_logger *log, struct oxr_session *sess);
 void
 oxr_session_take_segment_view_routing(struct oxr_session *sess, struct xrt_segment_view_routing *out);
 
+/*!
+ * @param weave_window_id The service's id of the XR_DXR_weave v27 window the views
+ *        are framed for (ADR-067); 0 = the session's own window, as ever.
+ */
 XrResult
 oxr_session_locate_views(struct oxr_logger *log,
                          struct oxr_session *sess,
                          const XrViewLocateInfo *viewLocateInfo,
+                         uint32_t weave_window_id,
                          XrViewState *viewState,
                          uint32_t viewCapacityInput,
                          uint32_t *viewCountOutput,
@@ -5282,8 +5287,7 @@ enum oxr_weave_session_kind
 
 /*!
  * XR_DXR_weave v27: read a chained XrWeaveWindowSelectDXR and check it against
- * @p sess. For every call that may name a window outside oxr_weave.c, which
- * today is xrLocateViews.
+ * @p sess. For a call outside oxr_weave.c that may name a window.
  *
  * @param      next   The next chain to read.
  * @param[out] out_id The service's id of the window (0 = no select chained: the
@@ -5295,6 +5299,37 @@ enum oxr_weave_session_kind
  */
 XrResult
 oxr_weave_window_id_from_chain(struct oxr_logger *log, struct oxr_session *sess, const void *next, uint32_t *out_id);
+
+/*!
+ * XR_DXR_weave v27: xrLocateViews' way to @ref oxr_session_locate_views. A chained
+ * select frames the views for that window; a bad one is refused before anything is
+ * located. Decides nothing about the session's kind.
+ */
+XrResult
+oxr_weave_window_locate_views(struct oxr_logger *log,
+                              struct oxr_session *sess,
+                              const XrViewLocateInfo *viewLocateInfo,
+                              XrViewState *viewState,
+                              uint32_t viewCapacityInput,
+                              uint32_t *viewCountOutput,
+                              XrView *views);
+
+struct ipc_view_rig_info;
+struct ipc_info_locate_views_rig;
+
+/*!
+ * The service's rig-aware locate for a session with its own compositor: for window
+ * @p weave_window_id, or with 0 the session's, on the message used before v27. The
+ * window is named on the message itself, so this neither selects a window nor waits
+ * for the weave calls of another thread.
+ */
+xrt_result_t
+oxr_weave_window_locate_rig(struct oxr_session *sess,
+                            uint32_t weave_window_id,
+                            const struct ipc_view_rig_info *rig,
+                            int64_t at_timestamp_ns,
+                            uint32_t view_count,
+                            struct ipc_info_locate_views_rig *out_info);
 
 /*!
  * XR_DXR_weave v27: true when @p sess weaves window objects, so the areas they

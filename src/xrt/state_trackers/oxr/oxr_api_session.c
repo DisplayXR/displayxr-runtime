@@ -334,31 +334,33 @@ oxr_xrLocateViews(XrSession session,
 		                 viewLocateInfo->viewConfigurationType);
 	}
 
-#ifdef OXR_HAVE_DXR_weave
-	// XR_DXR_weave v27 (ADR-067): a select names the weave window these views are
-	// for. Checked here; framing them for it is the locate path's (work package
-	// R5: pass weave_window_id on to the service's view rig).
-	uint32_t weave_window_id = 0;
-	XrResult weave_res = oxr_weave_window_id_from_chain(&log, sess, viewLocateInfo->next, &weave_window_id);
-	if (weave_res != XR_SUCCESS) {
-		return weave_res;
-	}
-	(void)weave_window_id;
-#endif
-
 #ifdef OXR_HAVE_DXR_win32_window_binding
 	// v9 (ADR-060): a texture target chained on the locate frames THESE views
 	// only (the window metrics read during it); xrEndFrame's value is untouched.
 	oxr_texture_target_locate(&log, sess, viewLocateInfo);
 #endif
+#ifdef OXR_HAVE_DXR_weave
+	// XR_DXR_weave v27 (ADR-067): a chained select names the weave window these
+	// views are for.
+	XrResult res = oxr_weave_window_locate_views( //
+	    &log,                                     //
+	    sess,                                     //
+	    viewLocateInfo,                           //
+	    viewState,                                //
+	    viewCapacityInput,                        //
+	    viewCountOutput,                          //
+	    views);                                   //
+#else
 	XrResult res = oxr_session_locate_views( //
 	    &log,                                //
 	    sess,                                //
 	    viewLocateInfo,                      //
+	    0,                                   //
 	    viewState,                           //
 	    viewCapacityInput,                   //
 	    viewCountOutput,                     //
 	    views);                              //
+#endif
 #ifdef OXR_HAVE_DXR_win32_window_binding
 	oxr_texture_target_locate_end(sess);
 #endif

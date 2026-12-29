@@ -56,7 +56,7 @@ STATUS_FAILURE_CALLS = ['system_get_recent_failure']
 #: XR_DXR_weave v27 (ADR-067): several weave windows per session, appended LAST (after the failure ring).
 WEAVE_WINDOW_CALLS = ['weave_window_create', 'weave_window_destroy', 'weave_window_select',
                       'weave_window_submit_empty', 'weave_window_submit', 'weave_window_submit_dmabuf',
-                      'weave_window_submit_sync']
+                      'weave_window_submit_sync', 'weave_window_locate_views']
 
 #: Calls whose non-success result the generated dispatch records (status failure ring + last_error).
 RECORD_FAILURE_CALLS = ['session_create', 'swapchain_create', 'swapchain_import', 'weave_bind_window',
@@ -698,6 +698,23 @@ class GeneratorMixedHandlesTest(unittest.TestCase):
                              ("window_state", "struct xrt_weave_window_state"))
             self.assertEqual(new.in_handles.typename, old.in_handles.typename)
             self.assertEqual(bool(new.out_handles), bool(old.out_handles))
+
+    def test_weave_window_locate_names_its_window(self):
+        # The window's locate is the rig locate with the window in front, on a
+        # message of its own: the session's locate stays what it was.
+        old = self._call("session_locate_views_rig")
+        self.assertEqual([(a.name, a.typename) for a in old.in_args],
+                         [("rig", "struct ipc_view_rig_info"), ("at_timestamp_ns", "int64_t"),
+                          ("view_count", "uint32_t")])
+        self.assertEqual([(a.name, a.typename) for a in old.out_args],
+                         [("info", "struct ipc_info_locate_views_rig")])
+        new = self._call("weave_window_locate_views")
+        self.assertEqual((new.in_args[0].name, new.in_args[0].typename), ("window_id", "uint32_t"))
+        self.assertEqual([(a.name, a.typename) for a in new.in_args[1:]],
+                         [(a.name, a.typename) for a in old.in_args])
+        self.assertEqual([(a.name, a.typename) for a in new.out_args],
+                         [(a.name, a.typename) for a in old.out_args])
+        self.assertFalse(new.in_handles or new.out_handles or new.varlen)
 
     def test_session_level_weave_calls_name_no_window(self):
         # A session without window objects sends what it sent before v27: no
