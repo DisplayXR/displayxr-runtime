@@ -1,0 +1,70 @@
+# Rendering on weak devices
+
+**Status:** agreed design, not implemented yet. What is missing today is listed under *Where it lives*.
+
+An app or a page built with DisplayXR tools should keep up with the display on a weak device without code of its
+own. The user gets slightly softer 3D content instead of stutter. On a device that keeps up, nothing changes.
+
+## Rules
+
+1. **Measure, never look up.** No list of chips or devices decides quality. The signal is the mean interval between
+   the app's finished frames, over half a second or more, against the display's current refresh period. GPU time is not
+   used: mobile GPUs lower their clock under light load, so it says little about the room left.
+2. **Never above the recommended view scale.** Rendering more than the display asks for is a bug in the app, not a
+   quality setting.
+3. **The content decides what goes first.** Meshes: render scale. Gaussian splats: count and scale together, because
+   count often costs more than pixels. Never save time with fewer views, a flat picture, less depth or tracking.
+4. **Lowering must pay.** If the frame interval does not improve in proportion to the work removed, the GPU's pixels
+   are not the limit (CPU, video decoding, a display paced at 30 Hz). Go back up, hold, and retry only after a growing
+   wait. Softer and still slow is the worst result.
+5. **Floor.** The render scale never goes below 0.5 of the window per axis. Below that the fine disparity is lost
+   before the picture looks soft.
+6. **Target.** 60 Hz, also on a faster panel. If the device cannot reach it, the steadiest rate it can hold is better
+   than alternating between one and two refreshes.
+7. **Calm.** Down after repeated misses; up only as a trial, with a wait that doubles after each failure. Both eyes
+   change in the same frame. Text, menus and 2D stay at full resolution.
+8. **Do not measure** while loading or streaming, during a reveal or transition, while covered or in the background,
+   just after a resume, a 2D/3D switch or a refresh-rate change, and drop single hitches.
+9. **Remember, but not forever.** The state survives a scene change and an app restart, and expires after a day: a
+   device that was hot must not stay soft when it is cool.
+10. **One controller per window or page**, not one per 3D tile: tiles share one frame rate.
+11. **An explicit choice wins.** A scale or detail level set by the app or the user is never overridden.
+12. **No back doors.** No GPU clock requests and no system settings.
+
+Every change reports `{scale, detail, previous, reason}`, so that a slow device can be diagnosed from one line.
+
+## Where it lives
+
+| Layer | Does | State |
+|---|---|---|
+| `displayxr-common` | a content-neutral controller in plain C++, taken from the splat viewer's `gs_adaptive_scale.h`; the app may supply one extra step below the floor | to do; the splat viewer has the original |
+| Web SDK (`@displayxr/inline3d`) | the same controller, built into the SDK's own viewers; an event and a hook for pages that draw themselves | to do; opt-in first, default after device tests |
+| Shared test cases (one JSON file in `displayxr-common`) | simulated devices with expected results; both versions must pass them | to do |
+| Runtime and browser | a recommendation for engines and pages that use neither library. Native: an optional output, compare `XR_META_recommended_layer_resolution`. Web: the standard `XRView.recommendedViewportScale` and `requestViewportScale()` | later, needs an ADR |
+
+The runtime cannot lower an app's resolution by itself, because the app draws the pixels. It can only recommend.
+
+## What no library can fix
+
+These belong to the runtime, not to apps:
+
+- **Weaving again when the app is slow.** The eyes should be fresh at every refresh even if the app draws half as
+  often. This is not true on every route today; until it is, the app's frame rate is also the tracking rate.
+- **The refresh period.** Some panels switch between 60 and 120 Hz during a session. The runtime must read the true
+  period instead of assuming 60 (#3162).
+- **The weave's own GPU time.** App and weave share one GPU, so the app must leave room for one weave per refresh.
+
+## Testing a device
+
+On battery, 3D on, a person tracked, head moving slowly from side to side: jitter while following does not show in
+the frame rate alone.
+
+| Case | Expected |
+|---|---|
+| Light scene | stays at the start scale |
+| Heavy scene | settles within about 10 s, then no visible change |
+| Forced scale change every 5 s | no flash, no flat frame |
+| Video or call | unchanged |
+| Open another scene, restart the app | no sharp, stuttering start |
+| Heavy scene for 10 minutes | no pumping as the device gets warm |
+| Automatic against fixed full quality | the tester prefers automatic |

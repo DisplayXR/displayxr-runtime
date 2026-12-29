@@ -13,6 +13,7 @@ Moved here from `CLAUDE.md`. Add a row when a new document answers a question th
 | Array (layered/SPI) vs tiled swapchains — first-class on all backends | `docs/adr/ADR-032-array-layered-swapchains-first-class.md` → `docs/specs/runtime/swapchain-model.md` |
 | Extension API (display_info, window bindings) | `docs/specs/extensions/XR_DXR_display_info.md` |
 | Why an architectural decision was made | `docs/adr/` |
+| Keep an app or page smooth on a weak device (automatic render scale, floor, what the runtime must do) | `docs/guides/weak-device-rendering.md` |
 | Write / scaffold / lint a DisplayXR app | `docs/guides/displayxr-app-rules.md` (+ `/new-displayxr-app`, `scripts/check_displayxr_app.py`) |
 | Change what the Windows installer offers or downloads (the catalog-driven component page, `/COMPONENTS=`, offline behaviour, the bundle plan) | `docs/roadmap/catalog-driven-bundle.md` -> `installer/Catalog.nsh` (its header is the contract) + `installer/catalog_plan.ps1` |
 | Diagnose a runtime/hardware/environment failure (app hangs at startup, VPN Winsock LSP deadlock, "Failed to initialize OpenXR", Vulkan crash, eye-tracking/camera, Samsung Odyssey stays 2D or wrong colours at 60 Hz (OSD "3D PC selection" + HDMI 2.0), wrong runtime loads) | `docs/getting-started/troubleshooting.md` (triage with `displayxr-cli selftest`) |
