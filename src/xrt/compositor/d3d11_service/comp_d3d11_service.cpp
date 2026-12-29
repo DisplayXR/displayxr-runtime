@@ -59,6 +59,7 @@
 #include "util/comp_layer_view_camera.h"
 #include "util/comp_dp_factory.h"
 #include "util/comp_commit_anchor.h"
+#include "util/comp_wake_pace_session.h"
 #include "util/comp_weave_present_feedback.h" // XR_DXR_weave v21 on the Windows present-owner route
 #include "util/comp_weave_next_display.h"     // XR_DXR_weave v23: the next submit's display time
 
@@ -1438,6 +1439,23 @@ struct d3d11_service_compositor
 		//! Commits of this 10 s window: waited for their tick, came after it, paced by the schedule.
 		uint32_t waited, late, unanchored;
 	} anchor;
+
+	/*!
+	 * The adaptive wake delay (DXR_WAKE_DELAY, read from the service's own
+	 * environment): how much later than its release xrWaitFrame wakes this
+	 * client. Decided in predict_frame, slept in the client. Everything but
+	 * `session` (own lock) and `diag` (anchor.mutex) is under c->mutex.
+	 */
+	struct
+	{
+		struct comp_wake_session session;
+		char tag[96];     //!< names this client in the session's log lines
+		long tag_pid;     //!< client_pid the tag was made with
+		const char *off;  //!< why the last commit gave it nothing to work with; NULL = it did
+		uint32_t off_logs;
+		RECT client_rect; //!< of the presenter's window at the last commit
+		struct comp_wake_pace_diag diag;
+	} wake;
 
 	//! #2245 (ADR-047 Amendment 9): the refresh rate this client is paced at —
 	//! its window's majority screen's (svc_client_update_screen_hz, its IPC
@@ -10848,7 +10866,10 @@ svc_commit_pace_mode(void)
 	if (mode < 0) {
 		const char *e = getenv("DXR_COMMIT_PACE");
 		const bool given = e != nullptr && e[0] >= '0' && e[0] <= '3';
-		mode = given ? e[0] - '0' : SVC_COMMIT_PACE_SCHEDULE;
+		// The wake delay aims at the weave tick, so it needs the commits on it.
+		mode = given                       ? e[0] - '0'
+		       : comp_wake_delay_enabled() ? SVC_COMMIT_PACE_ANCHORED
+		                                   : SVC_COMMIT_PACE_SCHEDULE;
 	}
 	return (enum svc_commit_pace)mode;
 }
@@ -10890,6 +10911,40 @@ svc_pdt_sample(struct d3d11_service_compositor *c)
 	c->pdt.wait_to_weave_ns.store((int64_t)v[c->pdt.ring_n / 2] * 1000, std::memory_order_relaxed);
 }
 
+//! When the panel shows what the chain of @p c weaves at @p weave_ns. 0 = not known.
+static int64_t
+svc_pdt_scanout_ns(const struct d3d11_service_compositor *c, int64_t now_ns, uint64_t weave_ns)
+{
+	const weave_latency_log *log = nullptr;
+	const bool have_mc = c->sys != nullptr && c->sys->multi_comp != nullptr;
+	if (have_mc && c->sys->workspace_mode) {
+		// Under a workspace controller every client is composed into the
+		// service window, whatever presenter it would have by itself.
+		log = &c->sys->multi_comp->weave_lat;
+	} else if (c->presenter == PRESENTER_APP_HWND) {
+		log = &c->render.weave_lat;
+	} else if (c->presenter == PRESENTER_SERVICE_WINDOW && have_mc) {
+		log = &c->sys->multi_comp->weave_lat;
+	}
+	if (log == nullptr) {
+		return 0;
+	}
+	LARGE_INTEGER f;
+	QueryPerformanceFrequency(&f);
+	const uint64_t freq = (uint64_t)f.QuadPart;
+	const uint64_t weave_qpc = (weave_ns / 1000000000ULL) * freq + (weave_ns % 1000000000ULL) * freq / 1000000000ULL;
+	const uint64_t out_qpc = log->scanout_qpc_for_weave_at(weave_qpc);
+	if (out_qpc == 0) {
+		return 0;
+	}
+	const int64_t out_ns =
+	    (int64_t)((out_qpc / freq) * 1000000000ULL + (out_qpc % freq) * 1000000000ULL / freq);
+	if (out_ns <= now_ns || out_ns - now_ns > 200 * (int64_t)U_TIME_1MS_IN_NS) {
+		return 0;
+	}
+	return out_ns;
+}
+
 /*!
  * The display time to promise @p c at xrWaitFrame: the vblank the frame it is
  * about to render will be scanned out at. 0 = cannot say (caller keeps
@@ -10923,41 +10978,122 @@ svc_pdt_predict(struct d3d11_service_compositor *c, int64_t now_ns)
 	if (wait_ns <= 0) {
 		return 0;
 	}
-	const weave_latency_log *log = nullptr;
-	const bool have_mc = c->sys != nullptr && c->sys->multi_comp != nullptr;
-	if (have_mc && c->sys->workspace_mode) {
-		// Under a workspace controller every client is composed into the
-		// service window, whatever presenter it would have by itself.
-		log = &c->sys->multi_comp->weave_lat;
-	} else if (c->presenter == PRESENTER_APP_HWND) {
-		log = &c->render.weave_lat;
-	} else if (c->presenter == PRESENTER_SERVICE_WINDOW && have_mc) {
-		log = &c->sys->multi_comp->weave_lat;
-	}
-	if (log == nullptr) {
-		return 0;
-	}
-	LARGE_INTEGER f;
-	QueryPerformanceFrequency(&f);
-	const uint64_t freq = (uint64_t)f.QuadPart;
-	const uint64_t weave_ns = (uint64_t)(now_ns + wait_ns);
-	const uint64_t weave_qpc = (weave_ns / 1000000000ULL) * freq + (weave_ns % 1000000000ULL) * freq / 1000000000ULL;
-	const uint64_t out_qpc = log->scanout_qpc_for_weave_at(weave_qpc);
-	if (out_qpc == 0) {
-		return 0;
-	}
-	const int64_t out_ns =
-	    (int64_t)((out_qpc / freq) * 1000000000ULL + (out_qpc % freq) * 1000000000ULL / freq);
-	if (out_ns <= now_ns || out_ns - now_ns > 200 * (int64_t)U_TIME_1MS_IN_NS) {
-		return 0;
-	}
-	if (!c->pdt.logged) {
+	const int64_t out_ns = svc_pdt_scanout_ns(c, now_ns, (uint64_t)(now_ns + wait_ns));
+	if (out_ns != 0 && !c->pdt.logged) {
 		c->pdt.logged = true;
 		U_LOG_W("xrWaitFrame promise: on the vblank grid for this client (%.1f ms ahead; its weave starts %.1f ms "
 		        "after the call) instead of now + 2 periods",
 		        (double)(out_ns - now_ns) / 1e6, (double)wait_ns / 1e6);
 	}
 	return out_ns;
+}
+
+/*!
+ * The same for a client woken @p plan's delay from now, whose commits are
+ * released by the weave ticks: the weave that shows its frame is then known, not
+ * estimated from the past. 0 = the client is not in step with them.
+ */
+static int64_t
+svc_wake_predict(struct d3d11_service_compositor *c,
+                 int64_t now_ns,
+                 int64_t period_ns,
+                 const struct comp_wake_session_plan *plan)
+{
+	if (!plan->in_step || c->sys == nullptr || c->sys->workspace_mode) {
+		return 0;
+	}
+	uint64_t weave_ns = 0;
+	{
+		std::lock_guard<std::mutex> lk(c->anchor.mutex);
+		weave_ns = comp_commit_anchor_weave_for(
+		    &c->anchor.a, (uint64_t)now_ns + plan->delay_ns + plan->cost_p50_ns, (uint64_t)period_ns);
+	}
+	return weave_ns == 0 ? 0 : svc_pdt_scanout_ns(c, now_ns, weave_ns);
+}
+
+static bool
+svc_window_in_move_size(HWND hwnd);
+
+//! Name the client in the wake delay's log lines; its pid is known only after create.
+static void
+svc_wake_tag(struct d3d11_service_compositor *c)
+{
+	if (!c->wake.session.on || (c->wake.tag_pid != 0 && c->wake.tag_pid == c->client_pid)) {
+		return;
+	}
+	c->wake.tag_pid = c->client_pid;
+	snprintf(c->wake.tag, sizeof(c->wake.tag), "service, client pid %ld '%.48s'", c->client_pid, c->slot_app_name);
+}
+
+/*!
+ * The client's IPC thread, at the end of a commit: what became of this frame.
+ *
+ * @param ac         How its commit was paced.
+ * @param stalled_ns Time this commit spent behind the render thread's lock.
+ * @param no_pixels  The client's GPU was not done in time: its tile was not painted.
+ */
+static void
+svc_wake_commit(struct d3d11_service_compositor *c,
+                const struct svc_anchored_commit *ac,
+                uint64_t period_ns,
+                uint64_t stalled_ns,
+                bool no_pixels)
+{
+	if (!c->wake.session.on) {
+		return;
+	}
+	const char *off = nullptr;
+	if (ac->verdict == COMP_COMMIT_ANCHOR_IDLE) {
+		off = c->sys->workspace_mode ? "a workspace controller composes this client"
+		      : svc_commit_pace_mode() != SVC_COMMIT_PACE_ANCHORED
+		          ? "DXR_COMMIT_PACE keeps its commits off the weave tick"
+		          : "the service is not weaving this client now (not the presented one, hidden, or it weaves "
+		            "or presents itself)";
+	}
+	if (off != c->wake.off) {
+		c->wake.off = off;
+		if (c->wake.off_logs < COMP_WAKE_SESSION_BACKOFF_LOGS) {
+			c->wake.off_logs++;
+			U_LOG_W("Wake delay (%s): %s%s (the first %u changes are logged)", c->wake.tag,
+			        off != nullptr ? "off: " : "commits are on the weave tick", off != nullptr ? off : "",
+			        COMP_WAKE_SESSION_BACKOFF_LOGS);
+		}
+	}
+
+	struct comp_wake_pace_weave w = {};
+	if (off == nullptr) {
+		const HWND hwnd = c->render.hwnd;
+		RECT rect = {};
+		if (hwnd != nullptr) {
+			(void)GetClientRect(hwnd, &rect);
+		}
+		const bool resized = !EqualRect(&rect, &c->wake.client_rect);
+		c->wake.client_rect = rect;
+
+		w.woven = true;
+		// What the render thread does with the frame it took does not depend on
+		// when the client was woken, so a failed present is no evidence here.
+		w.presented = true;
+		w.ready_ns = no_pixels ? 0 : ac->ready_ns;
+		w.pick = no_pixels ? COMP_WAKE_PACE_PICK_NOT_LANDED : COMP_WAKE_PACE_PICK_NONE;
+		w.arrive_ns = ac->ready_ns - stalled_ns;
+		w.busy_ns = stalled_ns != 0 ? ac->ready_ns : 0;
+		w.weave_ns = ac->tick_ns;
+		w.tick_known = true;
+		w.blocked_ns = ac->tick_ns > ac->ready_ns ? ac->tick_ns - ac->ready_ns : 0;
+		w.period_ns = period_ns;
+		// A deeper present queue (the output-device split runs at 2) comes after
+		// the tick and leaves the ticks one refresh apart. The render thread keeps
+		// it full by itself, so it says nothing about this client.
+		w.queue_depth = 1;
+		// last_repaint_ns stays 0: the render thread weaves on every tick anyway.
+		w.unsettled = ac->verdict == COMP_COMMIT_ANCHOR_JOIN || resized ||
+		              (hwnd != nullptr && svc_window_in_move_size(hwnd));
+	}
+	const struct comp_wake_pace_diag d =
+	    comp_wake_session_commit(&c->wake.session, c->layer_accum.data.frame_id, off == nullptr ? &w : nullptr);
+	std::lock_guard<std::mutex> lk(c->anchor.mutex);
+	c->wake.diag = d;
 }
 
 static xrt_result_t
@@ -11000,12 +11136,19 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	int multiplier = compositor_predict_frame_cap_multiplier(c);
 	int64_t adjusted_period_ns = period_ns * multiplier;
 
+	svc_wake_tag(c);
+	const struct comp_wake_session_plan wake =
+	    comp_wake_session_decide(&c->wake.session, c->frame_id, (uint64_t)now_ns, multiplier != 1);
+
 	c->pdt.pred_now_ns = now_ns;
 	int64_t display_ns = now_ns + adjusted_period_ns * 2;
 	if (multiplier == 1) {
 		// A capped client waits whole periods before it renders; its promise
 		// stays the constant.
-		const int64_t grid_ns = svc_pdt_predict(c, now_ns);
+		int64_t grid_ns = svc_wake_predict(c, now_ns, period_ns, &wake);
+		if (grid_ns == 0) {
+			grid_ns = svc_pdt_predict(c, now_ns);
+		}
 		if (grid_ns != 0) {
 			display_ns = grid_ns;
 		}
@@ -11017,7 +11160,7 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	c->pdt.last_out_ns = display_ns;
 	*out_predicted_display_time_ns = display_ns;
 	*out_predicted_display_period_ns = adjusted_period_ns;
-	*out_wake_time_ns = now_ns + period_ns * (multiplier - 1);
+	*out_wake_time_ns = now_ns + period_ns * (multiplier - 1) + (int64_t)wake.delay_ns;
 	*out_predicted_gpu_time_ns = period_ns;
 
 	return XRT_SUCCESS;
@@ -11068,6 +11211,12 @@ compositor_mark_frame(struct xrt_compositor *xc,
                        enum xrt_compositor_frame_point point,
                        int64_t when_ns)
 {
+	// Not under c->mutex: an app that waits on another thread than it commits on
+	// must not wait for that commit here.
+	if (point == XRT_COMPOSITOR_FRAME_POINT_WOKE) {
+		comp_wake_session_woke(&d3d11_service_compositor_from_xrt(xc)->wake.session, frame_id,
+		                       (uint64_t)when_ns);
+	}
 	return XRT_SUCCESS;
 }
 
@@ -12223,7 +12372,8 @@ multi_compositor_unregister_client(struct d3d11_service_system *sys,
 static void
 svc_commit_pace_diag(struct d3d11_service_system *sys)
 {
-	if (svc_commit_pace_mode() != SVC_COMMIT_PACE_ANCHORED || sys->multi_comp == nullptr) {
+	if ((svc_commit_pace_mode() != SVC_COMMIT_PACE_ANCHORED && !comp_wake_delay_enabled()) ||
+	    sys->multi_comp == nullptr) {
 		return;
 	}
 	render_mutex_fair_lock lock(sys); // keeps the clients alive
@@ -12234,16 +12384,22 @@ svc_commit_pace_diag(struct d3d11_service_system *sys)
 			continue;
 		}
 		uint32_t waited, late, unanchored, lag;
+		struct comp_wake_pace_diag wake;
 		{
 			std::lock_guard<std::mutex> lk(c->anchor.mutex);
 			waited = c->anchor.waited;
 			late = c->anchor.late;
 			unanchored = c->anchor.unanchored;
 			lag = c->anchor.a.lag;
+			wake = c->wake.diag;
 			c->anchor.waited = c->anchor.late = c->anchor.unanchored = 0;
 		}
 		U_LOG_W("[RENDER] client=%p pid=%ld commit_on_tick=%u commit_after_tick=%u commit_unanchored=%u slot_lag=%u",
 		        (void *)c, c->client_pid, waited, late, unanchored, lag);
+		if (c->wake.session.on) {
+			U_LOG_W("[RENDER] client=%p pid=%ld " COMP_WAKE_PACE_DIAG_FMT, (void *)c, c->client_pid,
+			        COMP_WAKE_PACE_DIAG_ARGS(wake));
+		}
 	}
 }
 
@@ -26964,6 +27120,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	// For the xrWaitFrame promise: which wait this committed frame belongs to.
 	c->pdt.commit_pred_ns.store(c->pdt.pred_now_ns, std::memory_order_relaxed);
 	c->pdt.commit_seq.fetch_add(1, std::memory_order_relaxed);
+	// For the wake delay: see svc_wake_commit.
+	int64_t render_stall_ns = 0;
+	bool commit_no_pixels = c->commit_sem_stale;
 
 	// XR_DXR_cursor_depth v5 over IPC (ADR-046 Phase 4). ZERO COST UNLESS
 	// REQUESTED: one bool test for a client that never asked. This commit
@@ -28527,6 +28686,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 							commit_fence_fresh[eye] = false;
 							c->fence_stale_views_in_window++;
 							c->fence_stale_incomplete_in_window++;
+							commit_no_pixels = true;
 							// #1215 drop-not-defer: with the read-done fence in
 							// play, a deferred pickup can never happen -- the app
 							// blocks in wait_image and no further commit arrives
@@ -29383,7 +29543,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	// and can crash the service. recursive_mutex, so a caller already
 	// holding it is fine.
 	if (zones_frame || has_local_2d) {
+		const int64_t stall_from_ns = (int64_t)os_monotonic_get_ns();
 		render_mutex_fair_lock zones_render_lock(sys);
+		render_stall_ns += (int64_t)os_monotonic_get_ns() - stall_from_ns;
 		uint32_t zones_content_w = 0;
 		uint32_t zones_content_h = 0;
 		if (service_composite_zones_frame(sys, c, projection_rendered,
@@ -30522,6 +30684,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 		if (pace == SVC_COMMIT_PACE_ANCHORED) {
 			anchored = svc_commit_anchor_wait(c, (uint64_t)pace_period_ns, !sys->workspace_mode);
 		}
+		svc_wake_commit(c, &anchored, (uint64_t)pace_period_ns, (uint64_t)render_stall_ns, commit_no_pixels);
 		if (anchored.verdict != COMP_COMMIT_ANCHOR_IDLE) {
 			c->pace_deadline_ns = 0; // the schedule starts afresh when it is needed again
 		} else if (pace == SVC_COMMIT_PACE_CLOCK) {
@@ -31816,6 +31979,7 @@ compositor_destroy(struct xrt_compositor *xc)
 	free(c->view_size); // ADR-047 Amendment 10
 	c->view_size = nullptr;
 
+	comp_wake_session_fini(&c->wake.session);
 	delete c;
 }
 
@@ -37525,6 +37689,8 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		sys->all_clients.push_back(c);
 	}
 	c->frame_id = 0;
+	snprintf(c->wake.tag, sizeof(c->wake.tag), "service");
+	comp_wake_session_init(&c->wake.session, c->wake.tag);
 
 	// Store session event sink for pushing state change events
 	c->xses = xses;
@@ -37587,6 +37753,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		    init_client_render_resources(sys, external_hwnd, transparent_hwnd, is_present_owner, sys->xsysd, &c->render, c);
 		if (res_ret != XRT_SUCCESS) {
 			U_LOG_E("Failed to initialize client render resources");
+			comp_wake_session_fini(&c->wake.session);
 			delete c;
 			return res_ret;
 		}
@@ -37708,6 +37875,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		if (mc_ret != XRT_SUCCESS) {
 			U_LOG_E("Workspace mode: failed to create multi-comp output");
 			fini_client_render_resources(&c->render);
+			comp_wake_session_fini(&c->wake.session);
 			delete c;
 			return mc_ret;
 		}
@@ -37719,6 +37887,7 @@ system_create_native_compositor(struct xrt_system_compositor *xsysc,
 		if (slot < 0) {
 			U_LOG_E("Workspace mode: max clients (%d) reached", D3D11_MULTI_MAX_CLIENTS);
 			fini_client_render_resources(&c->render);
+			comp_wake_session_fini(&c->wake.session);
 			delete c;
 			return XRT_ERROR_D3D11;
 		}
@@ -38921,6 +39090,10 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
                                                                   int64_t target_ns,
                                                                   struct xrt_eye_positions *out_eyes)
 {
+	// Every locate of an IPC client comes through here, whatever answers it.
+	if (xc != nullptr && xc->destroy == compositor_destroy) {
+		comp_wake_session_locate(&d3d11_service_compositor_from_xrt(xc)->wake.session);
+	}
 	// target 0 = "latest" (the pre-N6 wire meaning, and any caller without a
 	// display time).
 	if (target_ns <= 0) {
