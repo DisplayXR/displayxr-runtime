@@ -1031,6 +1031,57 @@ struct svc_weave_window
 	bool                                   wc_tex_is_dxgi = false;
 	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
 	//! @}
+
+	/*
+	 * -- Segments of a window that spans screens. The manager, its fill and
+	 *    its device: under render_mutex. The offered list, the rebuild flag and
+	 *    the published tables: under the client's `seg_mutex`, which stays with
+	 *    the client. --
+	 */
+
+	/*!
+	 * ADR-060 R2: the screen list the IPC server OFFERED at weave_bind_window
+	 * (heap copy, under @ref seg_mutex). Inert until this client's weave DP
+	 * turns out windowless: then it becomes @ref seg_screens (pin 0), so the
+	 * split rule holds — a windowless vendor weaver interlaces everything it is
+	 * handed, so a window reaching a 2D monitor must be cut per screen by the
+	 * runtime. A client whose DP stayed window-bound never uses it.
+	 */
+	struct xrt_screen_list *weave_offered_screens;
+
+	/*!
+	 * Multi-screen M6 for a present-owner (#1884, ADR-047 Amendment 4): an
+	 * XR_DXR_weave caller's bound window, when it spans monitors, is woven per
+	 * screen by weave_submit — a segment manager of its own, separate from the
+	 * direct pipeline's above, because the woven handback lives on the RENDER
+	 * device (`sys->device`, where the #1172 ingest DP is), not the output
+	 * device, and because the two paths run on different threads. Built from
+	 * the same opt-in screen list (`seg_screens`), so a client that never sent
+	 * `compositor_segments_enable` is never segmented here either.
+	 *
+	 * Threads. `weave_segs`, `weave_seg_outcomp` and `weave_seg_device` belong
+	 * to weave_submit / the weave snap, which both hold render_mutex;
+	 * compositor_destroy frees them under it too. `weave_seg_rebuild` and
+	 * `weave_seg_pub` / `weave_seg_out` are guarded by `seg_mutex` (the list is
+	 * written by any IPC thread; the table is read by `weave_get_segments`).
+	 */
+	bool weave_seg_rebuild; //!< a new list arrived: rebuild the weave manager on the next submit
+	//! #2579: the last submit's zone wish was withheld from the DP that weaves
+	//! the primary screen, because the window is wholly on another one
+	//! (service_weave_publish_wish). Under render_mutex.
+	bool weave_wish_withheld;
+	struct comp_d3d11_segments *weave_segs;
+	struct comp_d3d11_outcomp *weave_seg_outcomp; //!< flat-2D fill, on @ref weave_seg_device
+	ID3D11Device *weave_seg_device;
+	//! The last accepted submit's table, eyes zeroed: the change-only generation source.
+	struct xrt_segment_metrics weave_seg_pub;
+	//! The same table with every segment's eyes, as the submit predicted them.
+	struct xrt_segment_metrics weave_seg_out;
+	//! When @ref weave_seg_out was last published (monotonic ns). A zone-scoped
+	//! locate frames an element from it only while it is fresh
+	//! (SVC_SEG_PUB_FRESH_NS): a window whose weaves stopped keeps its session's
+	//! own framing (comp_d3d11_service_get_zone_weave_screen).
+	int64_t weave_seg_out_ns;
 };
 
 struct d3d11_client_render_resources
@@ -1645,15 +1696,6 @@ struct d3d11_service_compositor
 	struct xrt_screen_list *seg_screens;             //!< heap copy; NULL = segmentation not enabled
 	struct xrt_system_compositor_info *seg_sys_info; //!< heap copy (the DP registry)
 	uint64_t seg_pinned_display_id;
-	/*!
-	 * ADR-060 R2: the screen list the IPC server OFFERED at weave_bind_window
-	 * (heap copy, under @ref seg_mutex). Inert until this client's weave DP
-	 * turns out windowless: then it becomes @ref seg_screens (pin 0), so the
-	 * split rule holds — a windowless vendor weaver interlaces everything it is
-	 * handed, so a window reaching a 2D monitor must be cut per screen by the
-	 * runtime. A client whose DP stayed window-bound never uses it.
-	 */
-	struct xrt_screen_list *weave_offered_screens;
 	bool seg_rebuild; //!< a new list arrived: rebuild the manager on the next weave
 	struct comp_d3d11_segments *segments;
 	struct comp_d3d11_outcomp *seg_outcomp; //!< flat-2D fill, on @ref seg_device
@@ -1692,40 +1734,6 @@ struct d3d11_service_compositor
 	bool seg_route_painting;
 	struct comp_segments_content seg_content_painted;
 	struct comp_segments_content pipe_seg_content;
-
-	/*!
-	 * Multi-screen M6 for a present-owner (#1884, ADR-047 Amendment 4): an
-	 * XR_DXR_weave caller's bound window, when it spans monitors, is woven per
-	 * screen by weave_submit — a segment manager of its own, separate from the
-	 * direct pipeline's above, because the woven handback lives on the RENDER
-	 * device (`sys->device`, where the #1172 ingest DP is), not the output
-	 * device, and because the two paths run on different threads. Built from
-	 * the same opt-in screen list (`seg_screens`), so a client that never sent
-	 * `compositor_segments_enable` is never segmented here either.
-	 *
-	 * Threads. `weave_segs`, `weave_seg_outcomp` and `weave_seg_device` belong
-	 * to weave_submit / the weave snap, which both hold render_mutex;
-	 * compositor_destroy frees them under it too. `weave_seg_rebuild` and
-	 * `weave_seg_pub` / `weave_seg_out` are guarded by `seg_mutex` (the list is
-	 * written by any IPC thread; the table is read by `weave_get_segments`).
-	 */
-	bool weave_seg_rebuild; //!< a new list arrived: rebuild the weave manager on the next submit
-	//! #2579: the last submit's zone wish was withheld from the DP that weaves
-	//! the primary screen, because the window is wholly on another one
-	//! (service_weave_publish_wish). Under render_mutex.
-	bool weave_wish_withheld;
-	struct comp_d3d11_segments *weave_segs;
-	struct comp_d3d11_outcomp *weave_seg_outcomp; //!< flat-2D fill, on @ref weave_seg_device
-	ID3D11Device *weave_seg_device;
-	//! The last accepted submit's table, eyes zeroed: the change-only generation source.
-	struct xrt_segment_metrics weave_seg_pub;
-	//! The same table with every segment's eyes, as the submit predicted them.
-	struct xrt_segment_metrics weave_seg_out;
-	//! When @ref weave_seg_out was last published (monotonic ns). A zone-scoped
-	//! locate frames an element from it only while it is fresh
-	//! (SVC_SEG_PUB_FRESH_NS): a window whose weaves stopped keeps its session's
-	//! own framing (comp_d3d11_service_get_zone_weave_screen).
-	int64_t weave_seg_out_ns;
 
 	/*!
 	 * ADR-047 Amendment 10 — the view size follows the window's screen, for
@@ -4652,7 +4660,7 @@ svc_presenter_segments(const struct d3d11_service_compositor *c)
 		return nullptr;
 	}
 	if (c->presenter == PRESENTER_SELF) {
-		return c->weave_segs;
+		return svc_win0(c)->weave_segs;
 	}
 	return svc_kind_shows_app_window(c->presenter) ? c->segments : nullptr;
 }
@@ -6647,11 +6655,11 @@ svc_weave_activate_offered_screens(struct d3d11_service_system *sys, struct d3d1
 	struct xrt_screen_list *list = nullptr;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		if (c->seg_screens != nullptr || c->weave_offered_screens == nullptr) {
+		if (c->seg_screens != nullptr || svc_win0(c)->weave_offered_screens == nullptr) {
 			return;
 		}
-		list = c->weave_offered_screens;
-		c->weave_offered_screens = nullptr;
+		list = svc_win0(c)->weave_offered_screens;
+		svc_win0(c)->weave_offered_screens = nullptr;
 	}
 	U_LOG_W(
 	    "ADR-060 R2: windowless present-owner %p — segmenting its window per screen (%u screens; a 2D "
@@ -31892,8 +31900,8 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Multi-screen M6: the segment DPs are the render thread's; tear them down
 	// under render_mutex so no weave of this client is in flight.
-	if (c->segments != nullptr || c->seg_outcomp != nullptr || c->weave_segs != nullptr ||
-	    c->weave_seg_outcomp != nullptr) {
+	if (c->segments != nullptr || c->seg_outcomp != nullptr || svc_win0(c)->weave_segs != nullptr ||
+	    svc_win0(c)->weave_seg_outcomp != nullptr) {
 		render_mutex_fair_lock lock(sys);
 		svc_seg_release(c);
 		weave_seg_release(c); // #1884: the present-owner's weave segment DPs
@@ -31902,8 +31910,8 @@ compositor_destroy(struct xrt_compositor *xc)
 	c->seg_screens = nullptr;
 	free(c->seg_sys_info);
 	c->seg_sys_info = nullptr;
-	free(c->weave_offered_screens);
-	c->weave_offered_screens = nullptr;
+	free(svc_win0(c)->weave_offered_screens);
+	svc_win0(c)->weave_offered_screens = nullptr;
 	free(c->view_size); // ADR-047 Amendment 10
 	c->view_size = nullptr;
 
@@ -34152,15 +34160,15 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// submit just updated, so a display processor made while the window is away is
 	// never asked for 3D, and the first submit that touches the primary again
 	// publishes at once.
-	if (c->weave_segs != nullptr && !comp_d3d11_segments_primary_covered(c->weave_segs)) {
-		c->weave_wish_withheld = true;
+	if (svc_win0(c)->weave_segs != nullptr && !comp_d3d11_segments_primary_covered(svc_win0(c)->weave_segs)) {
+		svc_win0(c)->weave_wish_withheld = true;
 		comp_wish_replay_disarm(&c->wish_replay); // it would repeat the wish withheld here
 		c->wish_watchdog_submits = 0;             // the lens is 2D on purpose
 		return;
 	}
-	if (c->weave_wish_withheld) {
+	if (svc_win0(c)->weave_wish_withheld) {
 		// Back: from scratch, or the DP keeps the 2D for an unchanged mask.
-		c->weave_wish_withheld = false;
+		svc_win0(c)->weave_wish_withheld = false;
 		if (c->zone_published) {
 			xrt_display_processor_d3d11_clear_local_zone_mask(dp);
 			c->zone_published = false;
@@ -35150,14 +35158,14 @@ weave_timing_account(struct d3d11_service_system *sys,
 static void
 weave_seg_release(struct d3d11_service_compositor *c)
 {
-	comp_d3d11_segments_destroy(&c->weave_segs);
-	comp_d3d11_outcomp_destroy(&c->weave_seg_outcomp);
-	c->weave_seg_device = nullptr;
+	comp_d3d11_segments_destroy(&svc_win0(c)->weave_segs);
+	comp_d3d11_outcomp_destroy(&svc_win0(c)->weave_seg_outcomp);
+	svc_win0(c)->weave_seg_device = nullptr;
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
 	struct xrt_segment_metrics none;
 	memset(&none, 0, sizeof(none)); // memcmp'd by the publish: padding too
-	(void)comp_segments_publish(&c->weave_seg_pub, &none);
-	c->weave_seg_out = c->weave_seg_pub;
+	(void)comp_segments_publish(&svc_win0(c)->weave_seg_pub, &none);
+	svc_win0(c)->weave_seg_out = svc_win0(c)->weave_seg_pub;
 }
 
 /*!
@@ -35191,7 +35199,7 @@ weave_seg_update(struct d3d11_service_system *sys,
 		if (c->seg_screens == nullptr) {
 			return false; // never enabled: the single-DP weave, untouched
 		}
-		rebuild = c->weave_seg_rebuild || c->weave_seg_device != dev;
+		rebuild = svc_win0(c)->weave_seg_rebuild || svc_win0(c)->weave_seg_device != dev;
 	}
 	if (rebuild) {
 		weave_seg_release(c);
@@ -35204,13 +35212,13 @@ weave_seg_update(struct d3d11_service_system *sys,
 				                                c->seg_pinned_display_id);
 				enabled = comp_d3d11_segments_enabled(ns);
 			}
-			c->weave_seg_rebuild = false;
+			svc_win0(c)->weave_seg_rebuild = false;
 		}
-		c->weave_segs = ns;
-		if (comp_d3d11_outcomp_create(dev, ctx, &c->weave_seg_outcomp) != XRT_SUCCESS) {
-			c->weave_seg_outcomp = nullptr; // segments that cannot weave then stay transparent, not flat 2D
+		svc_win0(c)->weave_segs = ns;
+		if (comp_d3d11_outcomp_create(dev, ctx, &svc_win0(c)->weave_seg_outcomp) != XRT_SUCCESS) {
+			svc_win0(c)->weave_seg_outcomp = nullptr; // segments that cannot weave then stay transparent, not flat 2D
 		}
-		c->weave_seg_device = dev; // tried once per device / list, never per frame
+		svc_win0(c)->weave_seg_device = dev; // tried once per device / list, never per frame
 		if (enabled) {
 			// Lifecycle (once per manager).
 			U_LOG_W(
@@ -35220,7 +35228,7 @@ weave_seg_update(struct d3d11_service_system *sys,
 			    (void *)c, c->client_pid, (void *)dev);
 		}
 	}
-	if (c->weave_segs == nullptr || !comp_d3d11_segments_enabled(c->weave_segs)) {
+	if (svc_win0(c)->weave_segs == nullptr || !comp_d3d11_segments_enabled(svc_win0(c)->weave_segs)) {
 		return false;
 	}
 	struct comp_seg_rect win = {};
@@ -35229,17 +35237,17 @@ weave_seg_update(struct d3d11_service_system *sys,
 	}
 	// ADR-047 Amendment 10: the present-owner's window's table (its enumerating
 	// session follows it through the IPC main loop).
-	if (!svc_view_size_follow_manager(sys, c, c->weave_segs, &win)) {
+	if (!svc_view_size_follow_manager(sys, c, svc_win0(c)->weave_segs, &win)) {
 		svc_view_size_follow_window(sys, c, &win);
 	}
 	const struct comp_seg_rect canvas = {0, 0, win.w, win.h};
 	const uint32_t mode_index =
 	    (sys->xdev != nullptr && sys->xdev->hmd != nullptr) ? sys->xdev->hmd->active_rendering_mode_index : 0;
-	const bool split = comp_d3d11_segments_update(c->weave_segs, &win, &canvas, ctx, mode_index);
+	const bool split = comp_d3d11_segments_update(svc_win0(c)->weave_segs, &win, &canvas, ctx, mode_index);
 	// Every segment DP follows the panel's 2D/3D state on the screens the
 	// window covers, 2D on one it left (#2247). The DPs of the primary screen:
 	// pipeline_primary_lens_tick and service_weave_publish_wish (#2579).
-	comp_d3d11_segments_set_display_mode(c->weave_segs, sys->hardware_display_3d);
+	comp_d3d11_segments_set_display_mode(svc_win0(c)->weave_segs, sys->hardware_display_3d);
 	*out_win = win;
 	return split;
 }
@@ -35301,8 +35309,8 @@ weave_seg_record(struct d3d11_service_system *sys,
 	sf.screen_entries = true;
 	sf.active_slot = svc_active_slot(sys);
 	sf.primary_dp = dp;
-	sf.outcomp = c->weave_seg_outcomp;
-	comp_d3d11_segments_record(c->weave_segs, &sf);
+	sf.outcomp = svc_win0(c)->weave_seg_outcomp;
+	comp_d3d11_segments_record(svc_win0(c)->weave_segs, &sf);
 
 	// Leave exactly the state the single-DP weave leaves: the handback bound,
 	// full-target viewport and scissor.
@@ -35334,15 +35342,15 @@ weave_seg_publish(struct d3d11_service_compositor *c,
 {
 	struct xrt_segment_metrics m;
 	memset(&m, 0, sizeof(m)); // memcmp'd by the publish: padding too
-	if (split && c->weave_segs != nullptr) {
+	if (split && svc_win0(c)->weave_segs != nullptr) {
 		const struct comp_seg_rect canvas = {0, 0, win->w, win->h};
-		(void)comp_d3d11_segments_get_metrics(c->weave_segs, win, &canvas, /*primary_has_dp*/ true, &m);
+		(void)comp_d3d11_segments_get_metrics(svc_win0(c)->weave_segs, win, &canvas, /*primary_has_dp*/ true, &m);
 	}
 	struct xrt_segment_metrics out;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		(void)comp_segments_publish(&c->weave_seg_pub, &m);
-		out = c->weave_seg_pub;
+		(void)comp_segments_publish(&svc_win0(c)->weave_seg_pub, &m);
+		out = svc_win0(c)->weave_seg_pub;
 	}
 	for (uint32_t k = 0; k < out.count && k < XRT_MAX_SEGMENTS; k++) {
 		struct xrt_segment_metric *s = &out.seg[k];
@@ -35352,12 +35360,12 @@ weave_seg_publish(struct d3d11_service_compositor *c,
 				s->eyes = *primary_eyes;
 			}
 		} else {
-			s->have_eyes = comp_d3d11_segments_get_eyes(c->weave_segs, s->screen_id, &s->eyes);
+			s->have_eyes = comp_d3d11_segments_get_eyes(svc_win0(c)->weave_segs, s->screen_id, &s->eyes);
 		}
 	}
 	std::lock_guard<std::mutex> lk(c->seg_mutex);
-	c->weave_seg_out = out;
-	c->weave_seg_out_ns = (int64_t)os_monotonic_get_ns();
+	svc_win0(c)->weave_seg_out = out;
+	svc_win0(c)->weave_seg_out_ns = (int64_t)os_monotonic_get_ns();
 }
 
 /*!
@@ -35433,7 +35441,7 @@ seg_snap_dp_for_window(
 static struct xrt_display_processor_d3d11 *
 weave_seg_snap_dp(struct d3d11_service_compositor *c, int32_t target_x, int32_t target_y)
 {
-	return seg_snap_dp_for_window(c->weave_segs, svc_win0(c)->weave_hwnd, target_x, target_y,
+	return seg_snap_dp_for_window(svc_win0(c)->weave_segs, svc_win0(c)->weave_hwnd, target_x, target_y,
 	                              /*target_is_client*/ false);
 }
 
@@ -37092,7 +37100,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// #1884: and what this weave did per screen, with every screen's eyes,
 	// for the caller's XrWeaveOutputRectPartsDXR (weave_get_segments). A
 	// client that never enabled segments has nothing to publish.
-	if (seg_split || c->weave_segs != nullptr) {
+	if (seg_split || ww->weave_segs != nullptr) {
 		struct xrt_eye_positions primary_eyes = {};
 		if (out_eyes != nullptr) {
 			primary_eyes = *out_eyes;
@@ -37470,7 +37478,7 @@ comp_d3d11_service_weave_get_segments(struct xrt_compositor *xc, struct xrt_segm
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	*out = c->weave_seg_out;
+	*out = svc_win0(c)->weave_seg_out;
 	return out->count > 0;
 }
 
@@ -37503,7 +37511,7 @@ comp_d3d11_service_weave_segment_count(struct xrt_compositor *xc)
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	return c->weave_seg_out.count <= XRT_MAX_SEGMENTS ? c->weave_seg_out.count : 0;
+	return svc_win0(c)->weave_seg_out.count <= XRT_MAX_SEGMENTS ? svc_win0(c)->weave_seg_out.count : 0;
 }
 
 extern "C" bool
@@ -37592,14 +37600,14 @@ comp_d3d11_service_get_zone_weave_screen(struct xrt_system_compositor *xsysc,
 			return;
 		}
 		std::lock_guard<std::mutex> lk(cand->seg_mutex); // leaf
-		if (cand->weave_seg_out.count == 0 || cand->weave_seg_out.count > XRT_MAX_SEGMENTS ||
-		    now_ns - cand->weave_seg_out_ns > SVC_SEG_PUB_FRESH_NS) {
+		if (svc_win0(cand)->weave_seg_out.count == 0 || svc_win0(cand)->weave_seg_out.count > XRT_MAX_SEGMENTS ||
+		    now_ns - svc_win0(cand)->weave_seg_out_ns > SVC_SEG_PUB_FRESH_NS) {
 			return; // one display processor, or no weave of this window lately
 		}
-		if (src == nullptr || cand->weave_seg_out_ns > src_ns) {
+		if (src == nullptr || svc_win0(cand)->weave_seg_out_ns > src_ns) {
 			src = cand;
-			src_ns = cand->weave_seg_out_ns;
-			*out = cand->weave_seg_out;
+			src_ns = svc_win0(cand)->weave_seg_out_ns;
+			*out = svc_win0(cand)->weave_seg_out;
 		}
 	};
 
@@ -37649,11 +37657,11 @@ comp_d3d11_service_get_zone_weave_screen(struct xrt_system_compositor *xsysc,
 			break;
 		}
 	}
-	if (still_here && src->weave_segs != nullptr) {
+	if (still_here && svc_win0(src)->weave_segs != nullptr) {
 		struct xrt_segment_metric *g = &out->seg[k];
 		struct xrt_eye_positions eyes;
 		memset(&eyes, 0, sizeof(eyes));
-		if (comp_d3d11_segments_get_eyes(src->weave_segs, g->screen_id, &eyes) && eyes.valid) {
+		if (comp_d3d11_segments_get_eyes(svc_win0(src)->weave_segs, g->screen_id, &eyes) && eyes.valid) {
 			g->eyes = eyes;
 			g->have_eyes = true;
 		}
@@ -40722,7 +40730,7 @@ comp_d3d11_service_set_client_segment_screens(struct xrt_system_compositor *xsys
 		c->seg_sys_info = info_copy;
 		c->seg_pinned_display_id = pinned_display_id;
 		c->seg_rebuild = true;
-		c->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
+		svc_win0(c)->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
 		// ...and nothing may frame views from the old table meanwhile.
 		struct xrt_segment_metrics none;
 		memset(&none, 0, sizeof(none));
@@ -40752,8 +40760,8 @@ comp_d3d11_service_weave_offer_screens(struct xrt_system_compositor *xsysc,
 	*copy = *list;
 	{
 		std::lock_guard<std::mutex> lk(c->seg_mutex);
-		free(c->weave_offered_screens);
-		c->weave_offered_screens = copy;
+		free(svc_win0(c)->weave_offered_screens);
+		svc_win0(c)->weave_offered_screens = copy;
 	}
 	// A rebind to a new window of a client already weaving windowless.
 	svc_weave_activate_offered_screens(sys, c);
@@ -40917,7 +40925,7 @@ comp_d3d11_service_refresh_segment_screens(struct xrt_system_compositor *xsysc, 
 		// client: the old segment DPs are released, and the lifecycle makes
 		// each again from its screen's (new) registry entry.
 		c->seg_rebuild = true;
-		c->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
+		svc_win0(c)->weave_seg_rebuild = true; // #1884: the present-owner's weave manager too
 		struct xrt_segment_metrics none;
 		memset(&none, 0, sizeof(none));
 		(void)comp_segments_publish(&c->seg_pub, &none);
@@ -41308,10 +41316,10 @@ svc_other_tracking_client_segments(struct d3d11_service_compositor *c, int64_t n
 	}
 	// The present-owner's weave: its eyes as the last submit predicted them
 	// (weave_segs itself is swapped under render_mutex, which is not taken here).
-	if (c->weave_seg_out.count > 0 && c->weave_seg_out.count <= XRT_MAX_SEGMENTS &&
-	    now_ns - c->weave_seg_out_ns <= SVC_SEG_PUB_FRESH_NS) {
-		for (uint32_t k = 0; k < c->weave_seg_out.count; k++) {
-			const struct xrt_segment_metric *s = &c->weave_seg_out.seg[k];
+	if (svc_win0(c)->weave_seg_out.count > 0 && svc_win0(c)->weave_seg_out.count <= XRT_MAX_SEGMENTS &&
+	    now_ns - svc_win0(c)->weave_seg_out_ns <= SVC_SEG_PUB_FRESH_NS) {
+		for (uint32_t k = 0; k < svc_win0(c)->weave_seg_out.count; k++) {
+			const struct xrt_segment_metric *s = &svc_win0(c)->weave_seg_out.seg[k];
 			if (!s->is_primary && s->have_eyes && s->eyes.valid) {
 				svc_other_tracking_note(t, s->screen_id, &s->eyes);
 			}
