@@ -406,8 +406,29 @@ no penalty**, while the app runs below the refresh rate, the present queue is de
 repaints are flowing, `DXR_APP_FRAME_DIVISOR` paces the app, a resize or drag runs, the weave tick
 is unknown, two frames are in flight, or the app did not call `xrLocateViews` between the wake and
 that frame's `xrEndFrame`. Routes that are never delayed: the client-presents (texture) sessions,
-the D3D11 and D3D12 tiers' own cross-adapter legs, OpenGL off the hub, every platform but Windows,
-and IPC.
+the D3D11 and D3D12 tiers' own cross-adapter legs, OpenGL off the hub, and every platform but
+Windows.
+
+**IPC clients** (the D3D11 service). The service decides, from its **own** environment; the client
+needs nothing. The state is per client. There the weave runs on the service's render thread, once per
+refresh, and takes the newest frame the client has committed. By default nothing ties the client to
+those ticks: its commit is held to one nominal period per frame on a schedule that starts whenever
+the first commit came, so the moment `xrWaitFrame` wakes it is arbitrary and drifts. With
+`DXR_WAKE_DELAY=1` the commit is released on the weave tick that takes its frame instead
+(`DXR_COMMIT_PACE=3`, which an explicit `DXR_COMMIT_PACE` overrides; the delay is then off), and the
+delay is counted from there.
+
+| | IPC client |
+|---|---|
+| wake | the time the service asked for, or the client's report if it woke earlier; oversleep is part of the cost |
+| ready | the end of the commit's work: the client's GPU was waited for, the views are in its atlas. Time behind the render thread's lock is taken out of the cost and shown as `wake_hub_wait_p50_us` |
+| tick | the render thread takes the frame; what it does after that does not depend on the client |
+| miss | the frame came after its tick, so that weave showed the one before; or the client's GPU was not done within `DXR_FENCE_WAIT_MS`. Not a miss: a tick the render thread skipped with the frame there |
+| promise | the scan-out of the weave that will show the frame, on the vblank grid of its chain, with the adapter bridge's extra tick where there is one; now + 2 periods while the client is not in step or no grid is measured |
+
+Only the client that is presented has ticks. The others, a hidden one, one that presents or weaves
+itself, and every client under a workspace controller (one compose shows them all) keep the schedule
+and get no delay.
 
 Log (WARN): the first engage with its target and the measured cost, the first 8 back-offs with the
 reason and the frame's own numbers, and one line when a session never got a delay in its first 600
@@ -415,10 +436,15 @@ frames. The hub's 10 s `[RENDER]` line has `wake_delay_us=`, `wake_cost_p50_us=`
 `wake_cost_p95_us=`, `wake_slack_p50_us=` / `wake_slack_p05_us=` (from ready to the end of the weave
 wait, negative = ready after it), `wake_hub_wait_p50_us=` (the part taken out of the cost),
 `wake_tick_err_p95_us=` (how far weaves were from the tick predicted for them) and `wake_backoffs=`;
-the percentiles are over the last 64 frames. A fixed extra sleep
+the percentiles are over the last 64 frames. The service writes the same fields on a line of its own
+per client, `[RENDER] client=… pid=…`, after one with `commit_on_tick=` (in time), `commit_after_tick=`
+(missed its tick), `commit_unanchored=` and `slot_lag=` (ticks from taking a frame to weaving it), and
+names the client in the other lines: `Wake delay (service, client pid … '…')`. It also logs when a
+client goes on or off the tick, with the reason. A fixed extra sleep
 (`OXR_DEBUG_WAIT_FRAME_EXTRA_SLEEP_MS`) is no proof of idle time by itself: once the late pick has
 fallen back, weaves and flips stay on time while every frame woven is the previous one. Rule and
-tests: `src/xrt/compositor/util/comp_wake_pace.h`, `tests/tests_comp_wake_pace.cpp`.
+tests: `src/xrt/compositor/util/comp_wake_pace.h`, `tests/tests_comp_wake_pace.cpp`; the release on
+the tick: `src/xrt/compositor/util/comp_commit_anchor.h`, `tests/tests_comp_commit_anchor.cpp`.
 
 ### `DXR_APP_FRAME_DIVISOR` — **default off** (#1257 slot partition)
 
