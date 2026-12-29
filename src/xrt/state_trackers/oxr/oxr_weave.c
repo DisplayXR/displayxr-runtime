@@ -121,7 +121,8 @@ static_assert((int)XR_WEAVE_WINDOW_STATE_WOVEN_DXR == (int)XRT_WEAVE_WINDOW_STAT
                   (int)XR_WEAVE_WINDOW_STATE_FLAT_NOT_READY_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY &&
                   (int)XR_WEAVE_WINDOW_STATE_FLAT_BUDGET_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_BUDGET &&
                   (int)XR_WEAVE_WINDOW_STATE_FLAT_GONE_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_GONE &&
-                  (int)XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY,
+                  (int)XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY &&
+                  (int)XR_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D_DXR == (int)XRT_WEAVE_WINDOW_STATE_FLAT_DISPLAY_2D,
               "weave window state mismatch");
 static_assert(XR_WEAVE_SNAP_GRID_MAX_AXIS_DXR == U_SNAP_GRID_MAX_AXIS, "grid axis bound mismatch");
 static_assert(XR_WEAVE_SNAP_GRID_NO_DELTA_DXR == U_SNAP_GRID_NO_DELTA, "grid sentinel mismatch");
