@@ -1,0 +1,469 @@
+// Copyright 2026, The DisplayXR Project
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  XR_DXR_weave v27 (ADR-067): the rules for several weave windows on one
+ *         session, without any graphics or window-system code.
+ * @ingroup comp_d3d11_service
+ *
+ * Four things, each used by comp_d3d11_service.cpp and host-tested in
+ * `tests/tests_comp_weave_windows.cpp`:
+ *
+ *  - @ref comp_weave_window_table: which of a client's window slots are live,
+ *    which one its calls act on now (the CURRENT window), and which one carries
+ *    the session's lens calls (the LEAD window, the oldest live one);
+ *  - @ref comp_weave_window_decide: what a submit for a window does. Woven, or
+ *    flat and why, and whether its display processor has to be brought up;
+ *  - @ref comp_weave_window_geometry_note: the generation a caller sees change
+ *    when its window moved, resized or changed screen;
+ *  - @ref comp_weave_windows_union: the session's 3D and 2D areas as one list
+ *    for one mask. The lens has ONE writer per session; no window makes a lens
+ *    call of its own.
+ *
+ * Slot 0 is the implicit window: the one window of a session that never created
+ * a window object. Such a session never leaves slot 0, so nothing here changes
+ * what it does.
+ */
+
+#pragma once
+
+#include "xrt/xrt_defines.h"
+#include "xrt/xrt_display_metrics.h"
+#include "xrt/xrt_results.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+//! The implicit window's slot.
+#define COMP_WEAVE_WINDOW_IMPLICIT 0
+//! Slots per client: the implicit window and XRT_WEAVE_MAX_WINDOWS objects.
+#define COMP_WEAVE_WINDOW_SLOTS (1 + XRT_WEAVE_MAX_WINDOWS)
+
+/*
+ *
+ * The table.
+ *
+ */
+
+/*!
+ * A client's window slots. Written on the client's own IPC thread; a change of
+ * @ref id or @ref lead is made under the engine's render lock, because the
+ * render thread and other clients read those under it.
+ */
+struct comp_weave_window_table
+{
+	uint32_t id[COMP_WEAVE_WINDOW_SLOTS];   //!< window id per slot; 0 = free. Slot 0 is always 0.
+	uint64_t born[COMP_WEAVE_WINDOW_SLOTS]; //!< creation order of the live slots
+	uint32_t last_id;                       //!< the last id given out; ids are never reused
+	uint64_t last_born;
+	uint32_t live;    //!< live window objects
+	uint32_t current; //!< slot the client's per-window calls act on
+	uint32_t lead;    //!< slot that carries the session's lens calls
+};
+
+static inline void
+comp_weave_window_table_init(struct comp_weave_window_table *t)
+{
+	memset(t, 0, sizeof(*t));
+}
+
+//! Does this client use window objects (now)? False = its implicit window.
+static inline bool
+comp_weave_window_table_uses_objects(const struct comp_weave_window_table *t)
+{
+	return t->live > 0;
+}
+
+//! The slot of window @p id, or COMP_WEAVE_WINDOW_IMPLICIT (0) when there is none.
+static inline uint32_t
+comp_weave_window_table_find(const struct comp_weave_window_table *t, uint32_t id)
+{
+	if (id == 0) {
+		return COMP_WEAVE_WINDOW_IMPLICIT;
+	}
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (t->id[i] == id) {
+			return i;
+		}
+	}
+	return COMP_WEAVE_WINDOW_IMPLICIT;
+}
+
+//! The oldest live window object carries the lens; without objects, the implicit window.
+static inline void
+comp_weave_window_table_pick_lead(struct comp_weave_window_table *t)
+{
+	uint32_t lead = COMP_WEAVE_WINDOW_IMPLICIT;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (t->id[i] != 0 && (lead == COMP_WEAVE_WINDOW_IMPLICIT || t->born[i] < t->born[lead])) {
+			lead = i;
+		}
+	}
+	t->lead = lead;
+}
+
+/*!
+ * Take a free slot for a new window.
+ *
+ * @return XRT_SUCCESS with the slot and a non-zero id that this table never
+ *         gives out again; XRT_ERROR_WEAVE_WINDOW_LIMIT at
+ *         XRT_WEAVE_MAX_WINDOWS live windows, or when the ids are used up.
+ */
+static inline xrt_result_t
+comp_weave_window_table_create(struct comp_weave_window_table *t, uint32_t *out_slot, uint32_t *out_id)
+{
+	*out_slot = COMP_WEAVE_WINDOW_IMPLICIT;
+	*out_id = 0;
+	if (t->live >= XRT_WEAVE_MAX_WINDOWS || t->last_id == UINT32_MAX) {
+		return XRT_ERROR_WEAVE_WINDOW_LIMIT;
+	}
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+		if (t->id[i] != 0) {
+			continue;
+		}
+		t->id[i] = ++t->last_id;
+		t->born[i] = ++t->last_born;
+		t->live++;
+		comp_weave_window_table_pick_lead(t);
+		*out_slot = i;
+		*out_id = t->id[i];
+		return XRT_SUCCESS;
+	}
+	return XRT_ERROR_WEAVE_WINDOW_LIMIT;
+}
+
+//! Make window @p id the current one. False = no such window; nothing changes.
+static inline bool
+comp_weave_window_table_select(struct comp_weave_window_table *t, uint32_t id)
+{
+	uint32_t slot = comp_weave_window_table_find(t, id);
+	if (slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	t->current = slot;
+	return true;
+}
+
+/*!
+ * Free window @p id's slot. The client's current window falls back to the
+ * implicit slot when it was this one, and the lead moves to the oldest window
+ * left.
+ *
+ * @return the freed slot, or COMP_WEAVE_WINDOW_IMPLICIT (0) when there was no
+ *         such window.
+ */
+static inline uint32_t
+comp_weave_window_table_destroy(struct comp_weave_window_table *t, uint32_t id)
+{
+	uint32_t slot = comp_weave_window_table_find(t, id);
+	if (slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return COMP_WEAVE_WINDOW_IMPLICIT;
+	}
+	t->id[slot] = 0;
+	t->born[slot] = 0;
+	t->live--;
+	if (t->current == slot) {
+		t->current = COMP_WEAVE_WINDOW_IMPLICIT;
+	}
+	comp_weave_window_table_pick_lead(t);
+	return slot;
+}
+
+/*
+ *
+ * What a submit for a window does.
+ *
+ */
+
+//! A window object's display processor, as its bring-up left it.
+enum comp_weave_window_dp_state
+{
+	COMP_WEAVE_WINDOW_DP_NONE = 0,     //!< none, and none being made
+	COMP_WEAVE_WINDOW_DP_STARTING = 1, //!< being made, off the session's thread
+	COMP_WEAVE_WINDOW_DP_READY = 2,
+	COMP_WEAVE_WINDOW_DP_REFUSED = 3, //!< the factory refused this window
+};
+
+//! What the engine knows about a window when a submit for it arrives.
+struct comp_weave_window_facts
+{
+	bool gone;      //!< the OS window was destroyed (or its handle is another process's now)
+	bool empty;     //!< this submit declares no 3D area
+	bool hidden;    //!< minimised, cloaked or not shown
+	bool no_screen; //!< on no screen that has a display processor
+	enum comp_weave_window_dp_state dp;
+	//! A bring-up that left no display processor ended a short while ago: wait before the next.
+	bool dp_backoff;
+};
+
+struct comp_weave_window_verdict
+{
+	//! XRT_WEAVE_WINDOW_STATE_WOVEN = go on and weave; FLAT_* = weave nothing, the caller draws one view.
+	enum xrt_weave_window_state_kind state;
+	//! Start the window's display processor now, off the session's thread.
+	bool start_dp;
+	//! The window's declared areas are part of the session's mask.
+	bool contributes;
+};
+
+/*!
+ * Decide a window's submit. The order is the contract:
+ *
+ *  1. a destroyed OS window is FLAT_GONE whatever else is true;
+ *  2. a submit without a 3D area is FLAT_EMPTY, also for a hidden window
+ *     (comp_d3d11_service_weave_window_submit_empty reports EMPTY or GONE only);
+ *  3. a window nobody can see is FLAT_HIDDEN and costs nothing: no display
+ *     processor is made for it;
+ *  4. then the screen, then the display processor. One is started only by a
+ *     submit that would otherwise be woven, so a window object that never
+ *     submits a 3D area never has one. A bring-up that ended without one and
+ *     without a refusal (the window was not bindable yet) is tried again, but
+ *     not on every submit.
+ *
+ * Only a woven window contributes to the mask.
+ */
+static inline struct comp_weave_window_verdict
+comp_weave_window_decide(const struct comp_weave_window_facts *f)
+{
+	struct comp_weave_window_verdict v;
+	v.state = XRT_WEAVE_WINDOW_STATE_WOVEN;
+	v.start_dp = false;
+	v.contributes = false;
+
+	if (f->gone) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_GONE;
+	} else if (f->empty) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_EMPTY;
+	} else if (f->hidden) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_HIDDEN;
+	} else if (f->no_screen || f->dp == COMP_WEAVE_WINDOW_DP_REFUSED) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NO_SCREEN;
+	} else if (f->dp == COMP_WEAVE_WINDOW_DP_NONE) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
+		v.start_dp = !f->dp_backoff;
+	} else if (f->dp == COMP_WEAVE_WINDOW_DP_STARTING) {
+		v.state = XRT_WEAVE_WINDOW_STATE_FLAT_NOT_READY;
+	} else {
+		v.contributes = true;
+	}
+	return v;
+}
+
+/*
+ *
+ * Geometry generation.
+ *
+ */
+
+struct comp_weave_window_geometry
+{
+	bool valid;
+	int32_t x, y;        //!< client area origin, desktop px
+	uint32_t w, h;       //!< client area size
+	int32_t screen;      //!< the screen it is on, engine's numbering; -1 = none
+	uint64_t generation; //!< 0 = never seen
+};
+
+/*!
+ * Note where the window is now. The generation changes when, and only when, the
+ * window moved, resized or changed screen (or is seen for the first time).
+ *
+ * @return the generation after the note.
+ */
+static inline uint64_t
+comp_weave_window_geometry_note(
+    struct comp_weave_window_geometry *g, int32_t x, int32_t y, uint32_t w, uint32_t h, int32_t screen)
+{
+	if (!g->valid || g->x != x || g->y != y || g->w != w || g->h != h || g->screen != screen) {
+		g->valid = true;
+		g->x = x;
+		g->y = y;
+		g->w = w;
+		g->h = h;
+		g->screen = screen;
+		g->generation++;
+	}
+	return g->generation;
+}
+
+/*
+ *
+ * One list of areas for the session's mask.
+ *
+ */
+
+//! Per window: the most 3D rects of one submit that enter the union.
+#define COMP_WEAVE_UNION_RECTS_PER_WINDOW 32
+//! Per window: the most 2D rects (per-submit and sticky together) that enter the union.
+#define COMP_WEAVE_UNION_FLAT_PER_WINDOW 32
+#define COMP_WEAVE_UNION_MAX_RECTS (XRT_WEAVE_MAX_WINDOWS * COMP_WEAVE_UNION_RECTS_PER_WINDOW)
+#define COMP_WEAVE_UNION_MAX_FLAT (XRT_WEAVE_MAX_WINDOWS * COMP_WEAVE_UNION_FLAT_PER_WINDOW)
+
+//! One window's declared areas, as its last woven submit left them.
+struct comp_weave_window_area
+{
+	bool contributes;                  //!< @ref comp_weave_window_verdict::contributes
+	int32_t x, y;                      //!< client area origin, desktop px
+	uint32_t w, h;                     //!< client area size
+	const struct xrt_rect *rects;      //!< 3D areas, window px
+	uint32_t rect_count;               //!< at most COMP_WEAVE_UNION_RECTS_PER_WINDOW are used
+	const struct xrt_rect *flat;       //!< 2D areas of the submit, window px
+	uint32_t flat_count;
+	const struct xrt_rect *screen_flat; //!< sticky 2D areas, desktop px
+	uint32_t screen_flat_count;
+};
+
+/*!
+ * The session's areas in one space: the bounding box of the contributing
+ * windows, @ref x / @ref y its desktop origin. mask = union(rects) - union(flat).
+ */
+struct comp_weave_union
+{
+	bool any; //!< false = no window declares a 3D area: withdraw the mask
+	int32_t x, y;
+	uint32_t w, h;
+	struct xrt_rect rects[COMP_WEAVE_UNION_MAX_RECTS];
+	uint32_t rect_count;
+	struct xrt_rect flat[COMP_WEAVE_UNION_MAX_FLAT];
+	uint32_t flat_count;
+	uint64_t key; //!< changes whenever the mask could
+};
+
+//! Clip a desktop-px box to a window's client area. False = nothing left.
+static inline bool
+comp_weave_union_clip(const struct comp_weave_window_area *a, int64_t *l, int64_t *t, int64_t *r, int64_t *b)
+{
+	const int64_t wl = a->x, wt = a->y, wr = (int64_t)a->x + a->w, wb = (int64_t)a->y + a->h;
+	*l = *l < wl ? wl : *l;
+	*t = *t < wt ? wt : *t;
+	*r = *r > wr ? wr : *r;
+	*b = *b > wb ? wb : *b;
+	return *r > *l && *b > *t;
+}
+
+static inline uint64_t
+comp_weave_union_hash(uint64_t h, const void *data, size_t size)
+{
+	const uint8_t *p = (const uint8_t *)data;
+	for (size_t i = 0; i < size; i++) {
+		h = (h ^ p[i]) * 1099511628211ull; // FNV-1a
+	}
+	return h;
+}
+
+/*!
+ * Put the contributing windows' areas into one list.
+ *
+ * A 3D rect is clipped to its window. A 2D rect, per-submit or sticky, is
+ * clipped to the window it was declared for, so one window's 2D area never
+ * removes 3D from a window beside it. Where two windows overlap, a 2D area of
+ * either wins (which window is on top is not known here; that is the screen
+ * arbiter's work, ADR-067 R4). A window with no 3D area left after clipping does
+ * not widen the box.
+ */
+static inline void
+comp_weave_windows_union(const struct comp_weave_window_area *areas, uint32_t count, struct comp_weave_union *out)
+{
+	out->any = false;
+	out->x = out->y = 0;
+	out->w = out->h = 0;
+	out->rect_count = 0;
+	out->flat_count = 0;
+	out->key = 0;
+
+	// Pass 1: the box of every window that has a 3D area left.
+	int64_t bl = 0, bt = 0, br = 0, bb = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		const struct comp_weave_window_area *a = &areas[i];
+		if (!a->contributes || a->w == 0 || a->h == 0 || a->rects == NULL) {
+			continue;
+		}
+		bool has_3d = false;
+		for (uint32_t k = 0; k < a->rect_count && k < COMP_WEAVE_UNION_RECTS_PER_WINDOW && !has_3d; k++) {
+			int64_t l = (int64_t)a->x + a->rects[k].offset.w, t = (int64_t)a->y + a->rects[k].offset.h;
+			int64_t r = l + a->rects[k].extent.w, b = t + a->rects[k].extent.h;
+			has_3d = comp_weave_union_clip(a, &l, &t, &r, &b);
+		}
+		if (!has_3d) {
+			continue;
+		}
+		const int64_t wl = a->x, wt = a->y, wr = (int64_t)a->x + a->w, wb = (int64_t)a->y + a->h;
+		if (!out->any) {
+			bl = wl, bt = wt, br = wr, bb = wb;
+			out->any = true;
+		} else {
+			bl = wl < bl ? wl : bl;
+			bt = wt < bt ? wt : bt;
+			br = wr > br ? wr : br;
+			bb = wb > bb ? wb : bb;
+		}
+	}
+	if (!out->any) {
+		return;
+	}
+	out->x = (int32_t)bl;
+	out->y = (int32_t)bt;
+	out->w = (uint32_t)(br - bl);
+	out->h = (uint32_t)(bb - bt);
+
+	// Pass 2: every contributing window's rects, in the box's space.
+	for (uint32_t i = 0; i < count; i++) {
+		const struct comp_weave_window_area *a = &areas[i];
+		if (!a->contributes || a->w == 0 || a->h == 0) {
+			continue;
+		}
+		for (uint32_t k = 0; a->rects != NULL && k < a->rect_count && k < COMP_WEAVE_UNION_RECTS_PER_WINDOW; k++) {
+			int64_t l = (int64_t)a->x + a->rects[k].offset.w, t = (int64_t)a->y + a->rects[k].offset.h;
+			int64_t r = l + a->rects[k].extent.w, b = t + a->rects[k].extent.h;
+			if (!comp_weave_union_clip(a, &l, &t, &r, &b) || out->rect_count >= COMP_WEAVE_UNION_MAX_RECTS) {
+				continue;
+			}
+			struct xrt_rect *o = &out->rects[out->rect_count++];
+			o->offset.w = (int32_t)(l - bl);
+			o->offset.h = (int32_t)(t - bt);
+			o->extent.w = (int32_t)(r - l);
+			o->extent.h = (int32_t)(b - t);
+		}
+		uint32_t taken = 0;
+		for (uint32_t pass = 0; pass < 2; pass++) {
+			const struct xrt_rect *list = pass == 0 ? a->flat : a->screen_flat;
+			const uint32_t n = pass == 0 ? a->flat_count : a->screen_flat_count;
+			// Per-submit rects are in the window's space, sticky ones in the desktop's.
+			const int64_t ox = pass == 0 ? a->x : 0, oy = pass == 0 ? a->y : 0;
+			for (uint32_t k = 0; list != NULL && k < n && taken < COMP_WEAVE_UNION_FLAT_PER_WINDOW; k++) {
+				int64_t l = ox + list[k].offset.w, t = oy + list[k].offset.h;
+				int64_t r = l + list[k].extent.w, b = t + list[k].extent.h;
+				if (!comp_weave_union_clip(a, &l, &t, &r, &b) ||
+				    out->flat_count >= COMP_WEAVE_UNION_MAX_FLAT) {
+					continue;
+				}
+				struct xrt_rect *o = &out->flat[out->flat_count++];
+				o->offset.w = (int32_t)(l - bl);
+				o->offset.h = (int32_t)(t - bt);
+				o->extent.w = (int32_t)(r - l);
+				o->extent.h = (int32_t)(b - t);
+				taken++;
+			}
+		}
+	}
+
+	uint64_t h = 1469598103934665603ull;
+	h = comp_weave_union_hash(h, &out->x, sizeof(out->x));
+	h = comp_weave_union_hash(h, &out->y, sizeof(out->y));
+	h = comp_weave_union_hash(h, &out->w, sizeof(out->w));
+	h = comp_weave_union_hash(h, &out->h, sizeof(out->h));
+	h = comp_weave_union_hash(h, &out->rect_count, sizeof(out->rect_count));
+	h = comp_weave_union_hash(h, out->rects, sizeof(out->rects[0]) * out->rect_count);
+	h = comp_weave_union_hash(h, &out->flat_count, sizeof(out->flat_count));
+	h = comp_weave_union_hash(h, out->flat, sizeof(out->flat[0]) * out->flat_count);
+	out->key = h != 0 ? h : 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
