@@ -1229,6 +1229,166 @@ TEST_CASE("weave eye lead: a locate for a window that is not woven is answered b
 	REQUIRE_FALSE(comp_weave_eye_window_uses_own(false, true, false, false, false));
 }
 
+namespace {
+//! One window object of some session, as the service lists it for comp_weave_eye_cross_pick.
+struct comp_weave_eye_cand
+cross_cand(bool own, bool same_window, bool ready, bool woven, uint64_t born)
+{
+	struct comp_weave_eye_cand c = {};
+	c.live = true;
+	c.own = own;
+	c.same_window = same_window;
+	c.session_screen = true;
+	c.dp_ready = ready;
+	c.woven = woven;
+	c.born = born;
+	return c;
+}
+const bool OWN = true, OTHER = false, SAME = true, ELSEWHERE = false;
+} // namespace
+
+TEST_CASE("weave eye cross: a session that only locates is answered by the session that weaves the window")
+{
+	// The browser: the locating session's own object has no display processor,
+	// the weaving session has objects for the same two OS windows.
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, ELSEWHERE, true, true, 10), // the weaver's other window, older
+	    cross_cand(OTHER, SAME, true, true, 20),      // the weaver's object for this window
+	};
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
+	REQUIRE(r.index == 1); // the same window before an older one elsewhere
+	// A session-wide ask has no window: the oldest woven one on the screen.
+	c[1].same_window = false;
+	r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SCREEN);
+	REQUIRE(r.index == 0);
+}
+
+TEST_CASE("weave eye cross: the window is not woven, another one on the screen is")
+{
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, SAME, true, false, 10),     // this window: covered
+	    cross_cand(OTHER, ELSEWHERE, true, true, 30), // woven
+	    cross_cand(OTHER, ELSEWHERE, true, true, 20), // woven, older
+	};
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 3, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SCREEN);
+	REQUIRE(r.index == 2);
+	// One on another screen does not answer for this one.
+	c[2].session_screen = false;
+	r = comp_weave_eye_cross_pick(c, 3, -1);
+	REQUIRE(r.index == 1);
+	c[1].session_screen = false;
+	r = comp_weave_eye_cross_pick(c, 3, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+}
+
+TEST_CASE("weave eye cross: a weaving window that is idle, destroyed, or whose session is gone does not answer")
+{
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, SAME, true, true, 10),
+	    cross_cand(OTHER, ELSEWHERE, true, true, 20),
+	};
+	// Idle: its tracking request was taken back.
+	c[0].woven = false;
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, 0);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SCREEN);
+	REQUIRE(r.index == 1);
+	// Its display processor given back, or not there yet.
+	c[0].woven = true;
+	c[0].dp_ready = false;
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, 0).index == 1);
+	// Destroyed (the slot is free, whatever was left in it).
+	c[0].dp_ready = true;
+	c[0].live = false;
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, 0).index == 1);
+	// The other one too: nobody, the rule from before (the nominal viewer).
+	c[1].woven = false;
+	r = comp_weave_eye_cross_pick(c, 2, 1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+	// The weaving session is gone: the service lists none of its windows.
+	r = comp_weave_eye_cross_pick(c, 0, 1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+}
+
+TEST_CASE("weave eye cross: two weaving sessions do not take turns")
+{
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, SAME, true, true, 20), // session A's object for this window
+	    cross_cand(OTHER, SAME, true, true, 10), // session B's, older
+	    cross_cand(OTHER, ELSEWHERE, true, true, 5),
+	};
+	int32_t cur = comp_weave_eye_cross_pick(c, 3, -1).index;
+	REQUIRE(cur == 1); // the older
+	// A is the one that answered: it stays, whatever B does.
+	cur = 0;
+	for (int i = 0; i < 20; i++) {
+		c[1].woven = (i % 2) == 0;
+		cur = comp_weave_eye_cross_pick(c, 3, cur).index;
+		REQUIRE(cur == 0);
+	}
+	// It moves only when its own window stops being woven, and not back.
+	c[1].woven = true;
+	c[0].woven = false;
+	cur = comp_weave_eye_cross_pick(c, 3, cur).index;
+	REQUIRE(cur == 1);
+	c[0].woven = true;
+	REQUIRE(comp_weave_eye_cross_pick(c, 3, cur).index == 1);
+	// One elsewhere that answered before does not keep a same-window one out.
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 3, 2);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
+	REQUIRE(r.index == 1);
+	// Among those elsewhere it is the same rule.
+	c[0].same_window = false;
+	c[1].same_window = false;
+	REQUIRE(comp_weave_eye_cross_pick(c, 3, -1).index == 2);
+	REQUIRE(comp_weave_eye_cross_pick(c, 3, 0).index == 0);
+	// A stale index from outside the list is not trusted.
+	REQUIRE(comp_weave_eye_cross_pick(c, 3, 7).index == 2);
+	// Equal age: the first in the list.
+	c[0].born = c[1].born = c[2].born = 1;
+	REQUIRE(comp_weave_eye_cross_pick(c, 3, -1).index == 0);
+}
+
+TEST_CASE("weave eye cross: a woven window of the asking session comes first")
+{
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, SAME, true, true, 10),
+	    cross_cand(OWN, ELSEWHERE, true, true, 99),
+	};
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, 0);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_OWN); // its own table decides, as before
+	REQUIRE(r.index == -1);
+	// Its own window not woven (or without a display processor): the other session's.
+	c[1].woven = false;
+	r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
+	REQUIRE(r.index == 0);
+	c[1].woven = true;
+	c[1].dp_ready = false;
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, -1).from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
+}
+
+TEST_CASE("weave eye cross: no window objects anywhere is the rule from before")
+{
+	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(nullptr, 0, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+	r = comp_weave_eye_cross_pick(nullptr, 0, 3);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	// Window objects that nobody weaves: the same.
+	struct comp_weave_eye_cand c[] = {
+	    cross_cand(OTHER, SAME, false, false, 10),
+	    cross_cand(OWN, ELSEWHERE, false, false, 20),
+	};
+	r = comp_weave_eye_cross_pick(c, 2, -1);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+}
+
 /*
  *
  * ADR-067: why a window object is not created.

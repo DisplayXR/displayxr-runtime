@@ -969,6 +969,111 @@ comp_weave_eye_window_uses_own(bool own_dp_ready,
 	return !(lead_is_other && lead_dp_ready && lead_woven);
 }
 
+//! What @ref comp_weave_eye_cross_pick needs to know of one window object, of any session.
+struct comp_weave_eye_cand
+{
+	bool live;           //!< The window object lives, and so does its session.
+	bool dp_ready;       //!< Its display processor exists.
+	bool woven;          //!< It is woven now: its display processor is asked to follow the viewer.
+	bool own;            //!< It is a window of the session that asks.
+	bool same_window;    //!< It is for the OS window the locate is for. Never set for a session-wide ask.
+	bool session_screen; //!< It is on the screen the asking session's views are framed for.
+	uint64_t born;       //!< Creation order. Equal values go by position in the list.
+};
+
+//! Where the viewer of a locate comes from (@ref comp_weave_eye_cross_pick).
+enum comp_weave_eye_from
+{
+	//! Nobody weaves (and, with an empty list, there are no window objects at
+	//! all): the rule from before applies, down to the nominal viewer.
+	COMP_WEAVE_EYE_FROM_NOBODY = 0,
+	//! A window of the asking session is woven: its own table decides, as before
+	//! (@ref comp_weave_eye_lead_pick, @ref comp_weave_eye_window_uses_own).
+	COMP_WEAVE_EYE_FROM_OWN,
+	//! Another session weaves the same OS window.
+	COMP_WEAVE_EYE_FROM_SAME_WINDOW,
+	//! Another session weaves another window on the session screen.
+	COMP_WEAVE_EYE_FROM_SCREEN,
+};
+
+struct comp_weave_eye_cross
+{
+	enum comp_weave_eye_from from;
+	int32_t index; //!< Into the list, for SAME_WINDOW and SCREEN; else -1.
+};
+
+static inline bool
+comp_weave_eye_cand_answers(const struct comp_weave_eye_cand *c)
+{
+	return c->live && c->dp_ready && c->woven;
+}
+
+//! Of two candidates that qualify: the one that answered last time, else the older.
+static inline int32_t
+comp_weave_eye_cross_better(const struct comp_weave_eye_cand *cands, int32_t best, int32_t i, int32_t current)
+{
+	if (best < 0 || i == current) {
+		return i;
+	}
+	if (best == current) {
+		return best;
+	}
+	return cands[i].born < cands[best].born ? i : best;
+}
+
+/*!
+ * The session that locates views need not be the one that weaves: a browser has
+ * one session that submits its windows and another that only locates for the
+ * same OS windows. The second never has a display processor, so its own table
+ * can only say "nobody", and its pages would be framed for the nominal viewer
+ * for good while the first session's display processors follow a viewer.
+ *
+ * So, over the window objects of every session, in this order:
+ *  1. A woven window of the asking session: its own table decides, as before.
+ *  2. A woven window object of another session for the same OS window.
+ *  3. A woven window object of another session on the session screen: a screen
+ *     has one viewer.
+ *  4. Nobody: the rule from before.
+ * "Woven" is always: live, with a display processor, and woven now. A window
+ * that is idle or destroyed, or whose session is gone, is not in 1 to 3.
+ *
+ * Within 2 and within 3 the answer stays with @p current while that one still
+ * qualifies there, and else goes to the oldest, as in @ref
+ * comp_weave_eye_lead_pick: two weaving sessions do not take turns.
+ *
+ * @param current Index of the candidate that answered last time; -1 = none.
+ */
+static inline struct comp_weave_eye_cross
+comp_weave_eye_cross_pick(const struct comp_weave_eye_cand *cands, uint32_t count, int32_t current)
+{
+	struct comp_weave_eye_cross r = {COMP_WEAVE_EYE_FROM_NOBODY, -1};
+	int32_t same = -1;
+	int32_t screen = -1;
+	for (uint32_t i = 0; i < count; i++) {
+		const struct comp_weave_eye_cand *c = &cands[i];
+		if (!comp_weave_eye_cand_answers(c)) {
+			continue;
+		}
+		if (c->own) {
+			r.from = COMP_WEAVE_EYE_FROM_OWN;
+			return r;
+		}
+		if (c->same_window) {
+			same = comp_weave_eye_cross_better(cands, same, (int32_t)i, current);
+		} else if (c->session_screen) {
+			screen = comp_weave_eye_cross_better(cands, screen, (int32_t)i, current);
+		}
+	}
+	if (same >= 0) {
+		r.from = COMP_WEAVE_EYE_FROM_SAME_WINDOW;
+		r.index = same;
+	} else if (screen >= 0) {
+		r.from = COMP_WEAVE_EYE_FROM_SCREEN;
+		r.index = screen;
+	}
+	return r;
+}
+
 /*
  *
  * ADR-067: why a window object is not created.

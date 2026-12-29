@@ -695,6 +695,19 @@ struct svc_lift_cursor
  * `c->seg_mutex`. The one lock in here is @ref weave_dp_mutex.
  * "Own thread" is the client's IPC thread: one connection, calls in order.
  */
+/*!
+ * ADR-067: who answered a locate last when no window of the asking session is
+ * woven (comp_weave_eye_cross_pick): for staying with it, and for one log line
+ * per change. All zero = the session's own rule, nothing logged. Under
+ * render_mutex.
+ */
+struct svc_eye_cross_state
+{
+	uint32_t from{0};                                         //!< enum comp_weave_eye_from; 0 also stands for "own"
+	const struct d3d11_service_compositor *client{nullptr}; //!< compared only, never used
+	uint32_t window_id{0};
+};
+
 struct svc_weave_window
 {
 	/*
@@ -1204,6 +1217,9 @@ struct svc_weave_window
 	};
 	//! Why the request last ended, for its log line.
 	const char *obj_track_off{"none"};
+	//! ADR-067: whose display processor answers this window's locates while no
+	//! window of this session is woven (another session weaves it). Under render_mutex.
+	struct svc_eye_cross_state obj_eye_cross{};
 	//! The areas of the last woven submit, for the session's mask.
 	bool obj_contributes{false};
 	struct xrt_rect obj_rects[COMP_WEAVE_UNION_RECTS_PER_WINDOW]{};
@@ -2052,6 +2068,9 @@ struct d3d11_service_compositor
 	//! ADR-067: slot of the window whose display processor answers for the
 	//! session's viewer (svc_win_eye_lead). 0 = none picked. Under render_mutex.
 	uint32_t weave_eye_lead{0};
+	//! ADR-067: the same as svc_weave_window::obj_eye_cross for this session's
+	//! locates without a window. Under render_mutex.
+	struct svc_eye_cross_state eye_cross{};
 	//! ADR-067: the reasons a window object was refused that were already
 	//! logged (comp_weave_create_refusal_log_due). The client's own IPC thread.
 	uint32_t weave_create_refused_seen{0};
@@ -37457,6 +37476,115 @@ comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
 	return svc_hwnd_window_metrics(c->sys, hwnd, out);
 }
 
+/*!
+ * ADR-067: the display processor of ANOTHER session's woven window object that
+ * answers a locate of @p c, or NULL when the rule from before applies (a window
+ * of @p c itself is woven, nobody weaves, or there are no window objects). The
+ * decision is comp_weave_eye_cross_pick; this reads what it needs and logs one
+ * line when the answer changes.
+ *
+ * Caller holds render_mutex, and that is all it takes: the slot table and a
+ * client's table change under it, and the display processor of a window object
+ * that is READY is destroyed only under it (idle release, window destroy,
+ * client destroy; it is made once, off render_mutex, and READY is stored after
+ * it exists). So the pointer returned is good until the caller lets go of
+ * render_mutex, and no other lock is taken here.
+ *
+ * @param c           The asking client; NULL for a caller without one.
+ * @param hwnd        The OS window the locate is for; NULL = the session as a whole.
+ * @param own_answers A window of @p c is woven and has a display processor.
+ * @param st          Who answered last for this asker (and window).
+ */
+static struct xrt_display_processor_d3d11 *
+svc_cross_woven_dp(struct d3d11_service_system *sys,
+                   const struct d3d11_service_compositor *c,
+                   HWND hwnd,
+                   bool own_answers,
+                   struct svc_eye_cross_state *st)
+{
+	struct d3d11_multi_compositor *mc = sys->multi_comp;
+	if (!svc_weave_multi_window_enabled() || mc == nullptr) {
+		return nullptr;
+	}
+	struct comp_weave_eye_cand cands[1 + D3D11_MULTI_MAX_CLIENTS * XRT_WEAVE_MAX_WINDOWS] = {};
+	struct
+	{
+		struct d3d11_service_compositor *client;
+		uint32_t slot;
+	} who[1 + D3D11_MULTI_MAX_CLIENTS * XRT_WEAVE_MAX_WINDOWS] = {};
+	uint32_t n = 0;
+	int32_t current = -1;
+	if (own_answers) {
+		cands[n].live = cands[n].dp_ready = cands[n].woven = cands[n].own = true;
+		n++;
+	}
+	for (int s = 0; s < D3D11_MULTI_MAX_CLIENTS; s++) {
+		struct d3d11_service_compositor *o = mc->clients[s].compositor;
+		if (!mc->clients[s].active || o == nullptr || o == c ||
+		    !comp_weave_window_table_uses_objects(&o->weave_tab)) {
+			continue;
+		}
+		for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
+			if (o->weave_tab.id[i] == 0) {
+				continue;
+			}
+			const struct svc_weave_window *ww = &o->weave_win[i];
+			struct comp_weave_eye_cand *k = &cands[n];
+			k->live = true;
+			k->dp_ready = ww->obj_dp.load(std::memory_order_acquire) == COMP_WEAVE_WINDOW_DP_READY &&
+			              ww->weave_dp != nullptr;
+			k->woven = (ww->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+			k->same_window = hwnd != nullptr && ww->weave_hwnd == hwnd;
+			// Every window object's display processor is on the session screen in this step.
+			k->session_screen = true;
+			k->born = o->weave_tab.born[i];
+			who[n].client = o;
+			who[n].slot = i;
+			if (st->client == o && st->window_id == o->weave_tab.id[i]) {
+				current = (int32_t)n;
+			}
+			n++;
+		}
+	}
+	if (n == 0 && st->from == 0) {
+		return nullptr; // no window objects but the asker's own: nothing to decide, nothing to say
+	}
+	const struct comp_weave_eye_cross pick = comp_weave_eye_cross_pick(cands, n, current);
+	const bool other = pick.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW || pick.from == COMP_WEAVE_EYE_FROM_SCREEN;
+	// For the log, the asker's own rule is one state: its own woven window, and
+	// no other session with window objects at all.
+	const uint32_t from =
+	    (pick.from == COMP_WEAVE_EYE_FROM_OWN || n == 0) ? 0u : (uint32_t)pick.from;
+	const struct d3d11_service_compositor *by = other ? who[pick.index].client : nullptr;
+	const uint32_t by_id = other ? who[pick.index].client->weave_tab.id[who[pick.index].slot] : 0;
+	if (from != st->from || by != st->client || by_id != st->window_id) {
+		st->from = from;
+		st->client = by;
+		st->window_id = by_id;
+		const char *asker = c != nullptr ? c->slot_app_name : "(no session)";
+		const unsigned long long asked = (unsigned long long)(uintptr_t)hwnd;
+		if (other) {
+			U_LOG_W(
+			    "[weave_tracking] '%s' window=0x%llx: the viewer for its locates is read from '%s' "
+			    "window %u (0x%llx): %s",
+			    asker, asked, by->slot_app_name, by_id,
+			    (unsigned long long)(uintptr_t)who[pick.index].client->weave_win[who[pick.index].slot].weave_hwnd,
+			    pick.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW
+			        ? "that session weaves the same window"
+			        : "nobody weaves this window, that one is woven on the screen");
+		} else if (from == 0) {
+			U_LOG_W("[weave_tracking] '%s' window=0x%llx: the viewer for its locates is its own session's again",
+			        asker, asked);
+		} else {
+			U_LOG_W(
+			    "[weave_tracking] '%s' window=0x%llx: nominal: nobody weaves (no window object of any "
+			    "session is woven; the rule from before answers its locates)",
+			    asker, asked);
+		}
+	}
+	return other ? who[pick.index].client->weave_win[who[pick.index].slot].weave_dp : nullptr;
+}
+
 bool
 comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
                                          uint32_t window_id,
@@ -37489,23 +37617,38 @@ comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
 	// They are all on the session screen in this step.
 	const struct svc_weave_window *own_w = &c->weave_win[slot];
 	const struct svc_weave_window *lead_w = svc_win_eye_lead(c);
-	const bool uses_own = comp_weave_eye_window_uses_own(
-	    own_w->weave_dp != nullptr, (own_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0,
-	    lead_w != own_w, lead_w->weave_dp != nullptr,
-	    (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0);
+	const bool own_woven = (own_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+	const bool lead_woven = (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0;
+	auto ask = [&](struct xrt_display_processor_d3d11 *dp) -> bool {
+		U_ZERO(out);
+		if (at_timestamp_ns > 0 && xrt_display_processor_d3d11_has_eye_positions_at(dp) &&
+		    xrt_display_processor_d3d11_get_eye_positions_at(dp, at_timestamp_ns, out) && out->valid) {
+			return true;
+		}
+		U_ZERO(out);
+		return xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out) && out->valid;
+	};
+	// No window of this client is woven: the session that locates need not be
+	// the one that weaves. Another session's woven object for the same OS
+	// window answers, else one on the session screen (comp_weave_eye_cross_pick).
+	struct xrt_display_processor_d3d11 *cross = svc_cross_woven_dp(
+	    sys, c, own_w->weave_hwnd,
+	    (own_w->weave_dp != nullptr && own_woven) || (lead_w->weave_dp != nullptr && lead_woven),
+	    &c->weave_win[slot].obj_eye_cross);
+	if (cross != nullptr && ask(cross)) {
+		return true;
+	}
+	const bool uses_own = comp_weave_eye_window_uses_own(own_w->weave_dp != nullptr, own_woven, lead_w != own_w,
+	                                                     lead_w->weave_dp != nullptr, lead_woven);
 	struct xrt_display_processor_d3d11 *dp = uses_own ? own_w->weave_dp : lead_w->weave_dp;
 	if (dp == nullptr) {
 		dp = svc_win_lead(c)->weave_dp;
 	}
 	if (dp == nullptr) {
+		U_ZERO(out);
 		return false;
 	}
-	if (at_timestamp_ns > 0 && xrt_display_processor_d3d11_has_eye_positions_at(dp) &&
-	    xrt_display_processor_d3d11_get_eye_positions_at(dp, at_timestamp_ns, out) && out->valid) {
-		return true;
-	}
-	U_ZERO(out);
-	return xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out) && out->valid;
+	return ask(dp);
 }
 
 /*!
@@ -41108,6 +41251,70 @@ svc_override_holder_eyes(struct d3d11_service_system *sys,
 	return true;
 }
 
+/*!
+ * ADR-067: the eyes for a locate without a window, while window objects are
+ * woven somewhere. In that service every client's eye query is answered by the
+ * shared panel display processor (comp_eye_dp_select: the pipeline is always
+ * on), which weaves nothing while the windows are woven by their own display
+ * processors; a vendor rests its tracking then and it answers one point for
+ * both eyes. So the display processor of a woven window object is asked first:
+ * one of the asking session (svc_win_eye_lead), else one of another session
+ * (svc_cross_woven_dp). It wins by comp_eye_dp_use_own: always when it follows
+ * a viewer, and not while only the usual one does.
+ *
+ * Returns false when the usual resolution applies; always, and without a vendor
+ * call, in a service without window objects. Caller holds render_mutex.
+ */
+static bool
+svc_woven_window_eyes(struct d3d11_service_system *sys,
+                      struct xrt_compositor *xc,
+                      int64_t target_ns,
+                      struct xrt_eye_positions *out_eyes)
+{
+	if (!svc_weave_multi_window_enabled() || sys->multi_comp == nullptr || service_device_removed(sys)) {
+		return false;
+	}
+	static struct svc_eye_cross_state s_no_session; // under render_mutex
+	struct d3d11_service_compositor *c =
+	    (xc != nullptr && xc->destroy == compositor_destroy) ? d3d11_service_compositor_from_xrt(xc) : nullptr;
+	struct xrt_display_processor_d3d11 *dp = nullptr;
+	if (c != nullptr && comp_weave_window_table_uses_objects(&c->weave_tab)) {
+		const struct svc_weave_window *lead_w = svc_win_eye_lead(c);
+		if (svc_win_is_object(c, lead_w) && lead_w->weave_dp != nullptr &&
+		    (lead_w->obj_track.reasons & COMP_WEAVE_TRACKING_REASON_WOVEN) != 0) {
+			dp = lead_w->weave_dp;
+		}
+	}
+	struct xrt_display_processor_d3d11 *cross =
+	    svc_cross_woven_dp(sys, c, nullptr, dp != nullptr, c != nullptr ? &c->eye_cross : &s_no_session);
+	if (cross != nullptr) {
+		dp = cross;
+	}
+	struct xrt_display_processor_d3d11 *usual = resolve_eye_display_processor(sys, xc);
+	if (dp == nullptr || dp == usual) {
+		return false;
+	}
+	struct xrt_eye_positions woven_eyes = {};
+	const struct comp_eye_dp_answer woven = svc_dp_eyes(dp, target_ns, &woven_eyes);
+	if (!woven.valid) {
+		return false;
+	}
+	if (!woven.tracking) {
+		// Only now does the usual one decide: one more read, and only while
+		// the weaving one follows nobody.
+		struct xrt_eye_positions usual_eyes = {};
+		if (!comp_eye_dp_use_own(woven, svc_dp_eyes(usual, target_ns, &usual_eyes))) {
+			return false;
+		}
+	}
+	*out_eyes = woven_eyes;
+	if (c != nullptr) {
+		c->conv_eyes_key.store(svc_conv_eyes_key(dp), std::memory_order_relaxed);
+	}
+	svc_publish_eyes(sys, dp, out_eyes);
+	return true;
+}
+
 bool
 comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system_compositor *xsysc,
                                                                 struct xrt_compositor *xc,
@@ -41130,6 +41337,9 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client(struct xrt_system
 	render_mutex_fair_lock render_lock(sys);
 
 	if (svc_override_holder_eyes(sys, xc, /*target_ns=*/0, out_eyes)) { // #3100
+		return true;
+	}
+	if (svc_woven_window_eyes(sys, xc, /*target_ns=*/0, out_eyes)) { // ADR-067
 		return true;
 	}
 
@@ -41211,6 +41421,9 @@ comp_d3d11_service_get_predicted_eye_positions_full_for_client_at(struct xrt_sys
 		// Same lock + DP resolution as the "latest" query (#363, #625).
 		render_mutex_fair_lock render_lock(sys);
 		if (svc_override_holder_eyes(sys, xc, target_ns, out_eyes)) { // #3100
+			return true;
+		}
+		if (svc_woven_window_eyes(sys, xc, target_ns, out_eyes)) { // ADR-067
 			return true;
 		}
 		struct xrt_display_processor_d3d11 *dp = resolve_eye_display_processor(sys, xc);
