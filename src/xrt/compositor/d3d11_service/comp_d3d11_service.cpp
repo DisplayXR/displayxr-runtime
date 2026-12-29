@@ -168,6 +168,7 @@ struct svc_weave_pf_route
 #include <mutex>
 #include <map>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <sddl.h>
 
@@ -1168,6 +1169,15 @@ struct svc_weave_window
 	uint32_t wish_win_w;
 	uint32_t wish_win_h;
 };
+
+// ADR-067 R2: a window holds a mutex, atomics and COM references. It is made
+// and destroyed with its client, in place: never copied, never moved, and
+// never cleared with memset the way the render block is at init.
+static_assert(!std::is_copy_constructible<svc_weave_window>::value, "svc_weave_window must not be copyable");
+static_assert(!std::is_move_constructible<svc_weave_window>::value, "svc_weave_window must not be movable");
+static_assert(!std::is_trivially_copyable<svc_weave_window>::value, "svc_weave_window must not be memset or memcpy'd");
+static_assert(std::is_default_constructible<svc_weave_window>::value, "svc_weave_window is value-initialised with its client");
+static_assert(SVC_WEAVE_WINDOW_IMPLICIT < SVC_WEAVE_WINDOW_COUNT, "every client has its implicit window");
 
 struct d3d11_client_render_resources
 {
