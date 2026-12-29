@@ -30,7 +30,7 @@
 - [ADR-024](ADR-024-raw-vs-render-ready-views.md) — Raw vs Render-Ready Views (XR_DXR_view_rig)
 - [ADR-025](ADR-025-android-vendor-dp-out-of-process.md) — Android Vendor Display Processors Run Out-of-Process
 - [ADR-026](ADR-026-orientation-aware-view-scaling.md) — Orientation-Independent Rendering Modes, Config-Derived View Scale, Rotation-Aware Worst-Case Atlas
-- [ADR-027](ADR-027-display-zones.md) — Display Zones — decoupled mixed 2D/3D layout, per-zone rig, wish mask
+- [ADR-027](ADR-027-display-zones.md) — Display Zones — decoupled mixed 2D/3D layout, per-zone rig, wish mask; apps declare zones, the display processor decides (Decision 6)
 - [ADR-028](ADR-028-display-mode-recipe-vs-hardware-state.md) — The rendering mode is the content recipe; the hardware state is an orthogonal override
 - [ADR-029](ADR-029-client-owned-transparent-ipc-present.md) — The IPC client owns the transparent present; the DP reconstructs alpha, never bakes a background
 - [ADR-030](ADR-030-crop-before-dp-zero-copy-only-when-swapchain-equals-atlas.md) — Compositor Crops to Content; Zero-Copy Only When the Swapchain Equals the Mode Atlas

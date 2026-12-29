@@ -844,6 +844,13 @@ its own content by definition, so there is no full-window backer. Reference apps
   test apps stay on the legacy path deliberately** — it can never be deleted (third-party apps),
   so it keeps regression coverage. Ref: `displayxr-common#23`.
 
+- **INV-5.10 — Declare the areas that are really 3D; never decide for the lens.** Submit the true 3D
+  zones and 2D areas of each window and stop there. Don't read `hardwareZoneGridWidth/Height`, a panel
+  model or a vendor name to decide whether to declare a zone, enlarge it or drop it, and don't turn the
+  whole panel 2D or 3D because one of your windows changed. The display processor alone decides what the
+  hardware does, so the same app works unchanged on a panel that switches locally. The capability fields
+  are for diagnostics. Ref: ADR-027 Decision 6, amendment of 2026-12-29.
+
 - **INV-5.9 — VK apps MUST use `XR_KHR_vulkan_enable2`.** Two runtime features hang off who
   creates the `VkDevice`, and both are lost under enable1:
   - **Weave-rate decoupling (#868) is enable2-only, full stop.** The repaint needs a `VkQueue`
