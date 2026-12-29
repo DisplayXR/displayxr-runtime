@@ -579,7 +579,7 @@ TEST_CASE("weave window: views are located for the window that is named")
 	{
 		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
 		CHECK(framed == 100);
-		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2 render=2"});
 		// ... and it may still become either kind.
 		make(s.h);
 	}
@@ -595,7 +595,8 @@ TEST_CASE("weave window: views are located for the window that is named")
 		REQUIRE(wf_locate(s.h, &sb, &framed) == XR_SUCCESS);
 		CHECK(framed == 102);
 		// One message each: no select, so the submit state stays window b's.
-		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2", "window_locate 2 rig=1 t=7 views=2"});
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=2",
+		                            "window_locate 2 rig=1 t=7 views=2 render=2"});
 		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
 		take_trace();
 		XrWeaveWindowGeometryDXR g = geometry();
@@ -607,6 +608,36 @@ TEST_CASE("weave window: views are located for the window that is named")
 		// Without a select: the session's views, as before.
 		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
 		CHECK(framed == 100);
+	}
+
+	SECTION("the display is in 2D: a window still gets the 3D mode's views")
+	{
+		XrWeaveWindowDXR a = make(s.h);
+		take_trace();
+		XrWeaveWindowSelectDXR sa = select(a);
+		wf_set_modes(s.h, 2);
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=2"});
+		// Without a select nothing changes: the active mode's.
+		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2 render=1"});
+		// A flat screen under the session's oldest window says nothing about this one.
+		wf_set_table_3d_views(s.h, 1);
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=2"});
+		wf_set_table_3d_views(s.h, 4);
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=4"});
+	}
+
+	SECTION("a display without a 3D mode: the active mode's, as ever")
+	{
+		XrWeaveWindowDXR a = make(s.h);
+		take_trace();
+		XrWeaveWindowSelectDXR sa = select(a);
+		wf_set_modes(s.h, 0);
+		REQUIRE(wf_locate(s.h, &sa, &framed) == XR_SUCCESS);
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=1"});
 	}
 
 	SECTION("a window this session does not have: refused, nothing asked")
@@ -633,7 +664,7 @@ TEST_CASE("weave window: views are located for the window that is named")
 		CHECK(wf_locate(s.h, &sel, &framed) == XR_ERROR_VALIDATION_FAILURE);
 		CHECK(take_trace() == NONE);
 		REQUIRE(wf_locate(s.h, nullptr, &framed) == XR_SUCCESS);
-		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2 render=2"});
 	}
 
 	SECTION("the service refuses: an error, never the session's views")
@@ -644,7 +675,7 @@ TEST_CASE("weave window: views are located for the window that is named")
 		wf_set_locate_xret(XRT_ERROR_WEAVE_REFUSED);
 		CHECK(wf_locate(s.h, &sel, &framed) == XR_ERROR_RUNTIME_FAILURE);
 		CHECK_FALSE(wf_session_lost(s.h));
-		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2"});
+		CHECK(take_trace() == Trace{"window_locate 1 rig=1 t=7 views=2 render=2"});
 	}
 
 	SECTION("an instance that did not enable the extension skips the struct")
@@ -652,7 +683,7 @@ TEST_CASE("weave window: views are located for the window that is named")
 		Session plain(true, false);
 		XrWeaveWindowSelectDXR sel = select(XR_NULL_HANDLE);
 		REQUIRE(wf_locate(plain.h, &sel, &framed) == XR_SUCCESS);
-		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2"});
+		CHECK(take_trace() == Trace{"session_locate rig=1 t=7 views=2 render=2"});
 	}
 }
 

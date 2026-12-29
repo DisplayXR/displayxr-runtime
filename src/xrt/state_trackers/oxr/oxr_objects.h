@@ -5318,10 +5318,20 @@ struct ipc_view_rig_info;
 struct ipc_info_locate_views_rig;
 
 /*!
+ * XR_DXR_weave v27: how many views a locate for a weave window frames. That of the
+ * display's 3D mode, whatever mode is active and whatever the lens does (ADR-028).
+ * A session with windows cannot ask for a mode, so views that followed the mode
+ * would keep it flat for good. @p active_view_count for a display without a 3D mode.
+ */
+uint32_t
+oxr_weave_window_view_count(struct oxr_session *sess, uint32_t active_view_count);
+
+/*!
  * The service's rig-aware locate for a session with its own compositor: for window
  * @p weave_window_id, or with 0 the session's, on the message used before v27. The
  * window is named on the message itself, so this neither selects a window nor waits
- * for the weave calls of another thread.
+ * for the weave calls of another thread. For a window the forwarded view count is
+ * @ref oxr_weave_window_view_count, not the active mode's.
  */
 xrt_result_t
 oxr_weave_window_locate_rig(struct oxr_session *sess,

@@ -65,6 +65,14 @@ wf_ignore_mode_request(XrSession session);
 //! for the views. @p out_views is what the service framed them for: 100 + the window.
 XrResult
 wf_locate(XrSession session, const void *next, uint32_t *out_views);
+//! The display's modes: 2D, and with @p views_3d > 0 a 3D mode of so many views. 2D is active.
+void
+wf_set_modes(XrSession session, uint32_t views_3d);
+void
+wf_set_active_mode(XrSession session, uint32_t index);
+//! The session's mode table says this for its 3D slot; 0 = there is no table.
+void
+wf_set_table_3d_views(XrSession session, uint32_t views);
 //! Whether that locate marked the session lost.
 bool
 wf_session_lost(XrSession session);

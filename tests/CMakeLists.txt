@@ -2517,6 +2517,52 @@ if(TARGET tests_oxr_lift_startup)
 	add_dependencies(tests_oxr_lift_startup ipc_client ipc_shared)
 endif()
 
+# ADR-067 -- the service's REAL locate handler over a scripted weave engine. The
+# handler is compiled in with the engine calls renamed, so ipc_server's own copy
+# and the engines' code are never what the test asks. Needs a service with a weave
+# engine: the D3D11 one, or comp_multi's (macOS, desktop Linux).
+if(TARGET ipc_server
+   AND TARGET comp_multi
+   AND NOT ANDROID
+   AND NOT MINGW
+   AND (XRT_FEATURE_HYBRID_MODE OR NOT WIN32)
+	)
+	add_executable(
+		tests_ipc_weave_window_locate
+		tests_ipc_weave_window_locate.cpp tests_ipc_weave_window_locate_fake.c
+		tests_ipc_weave_window_locate_fake.h
+		${PROJECT_SOURCE_DIR}/src/xrt/ipc/server/ipc_server_handler.c
+		)
+	if(WIN32)
+		set(_engine comp_d3d11_service)
+		set(_calls is_d3d11_service weave_idle_released owns_window get_workspace_view_rig get_display_dimensions)
+	else()
+		set(_engine comp_multi)
+		set(_calls)
+	endif()
+	foreach(_c select enumerate get_published get_metrics get_eyes)
+		list(APPEND _calls weave_window_${_c})
+	endforeach()
+	foreach(_c ${_calls})
+		target_compile_definitions(tests_ipc_weave_window_locate PRIVATE ${_engine}_${_c}=wl_${_c})
+	endforeach()
+	target_compile_definitions(
+		tests_ipc_weave_window_locate PRIVATE $<TARGET_PROPERTY:ipc_server,COMPILE_DEFINITIONS>
+		)
+	target_include_directories(
+		tests_ipc_weave_window_locate PRIVATE $<TARGET_PROPERTY:ipc_server,INCLUDE_DIRECTORIES>
+		)
+	target_link_libraries(tests_ipc_weave_window_locate PRIVATE xrt-external-catch2 xrt-interfaces ipc_server comp_multi)
+	add_dependencies(tests_ipc_weave_window_locate ipc_server)
+	if(MSVC)
+		# As displayxr-service: a machine without Vulkan can run it.
+		target_link_options(tests_ipc_weave_window_locate PRIVATE "/DELAYLOAD:vulkan-1.dll")
+		target_link_libraries(tests_ipc_weave_window_locate PRIVATE delayimp)
+	endif()
+	add_test(NAME tests_ipc_weave_window_locate COMMAND tests_ipc_weave_window_locate --success)
+	set_tests_properties(tests_ipc_weave_window_locate PROPERTIES ENVIRONMENT "DXR_WEAVE_MULTI_WINDOW=1")
+endif()
+
 if(TARGET tests_oxr_weave_window)
 	# As tests_oxr_lift_startup: the real entry points compiled in, st_oxr and
 	# ipc_client only for their (generated) headers.
