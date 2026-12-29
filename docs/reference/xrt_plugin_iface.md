@@ -1198,6 +1198,14 @@ shared window is then often covered or in the background, and a vendor that rest
 whose lens it is not showing collapses the eye pair, so the share goes flat. A DP whose tracking never
 rests can leave it NULL.
 
+**The Vulkan vtable has no such slot, on purpose (ADR-067 R8).** On desktop Linux the Leia plug-in's weavers are
+routed externally: none of them votes the lens, all weavers of the process share one eye tracker and one
+tracking state, and rest is decided for the whole process, which never rests while the plug-in holds its
+tracker open. Every woven window therefore has a tracked viewer without a per-window keep call (read from
+the vendor runtime's weaver code, 1.39.1; a real-face check with two windows on a panel is still open).
+Add a Vulkan `set_keep_tracking` only if a Vulkan DP is found whose tracking follows a single display
+processor's own lens state.
+
 ## Frame-timing inputs are an offer, never a requirement
 
 The runtime does a lot of work to make each frame reach the panel as late and
