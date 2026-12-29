@@ -642,6 +642,19 @@ surface is the mechanism that works on every supported release, and `tag` is
 there for clients that prefer it. `WindowPlacement2` names windows by token
 only.
 
+**Who chooses the token, and how the runtime learns it.** The caller chooses
+it: it is derived from the app's own window id (the DisplayXR Browser:
+`((AcceleratedWidget - 1) mod 65535) + 1`), not handed out by the runtime or
+the extension. The app gives the same number to the runtime when it creates the
+window object of ADR-067: on Wayland the token travels as the **integer value
+of `XrWeaveWindowCreateInfoDXR::windowHandle`** (`XR_DXR_weave`, work package
+R1), where a `wl_surface` pointer would mean nothing to another process. On X11
+that field stays the window's XID, which already names the window to everybody.
+The service then finds the window's entry by the client's `pid` and that
+`token`. A token must be unique among the **live** windows of one process: a
+client that numbers windows for longer than 65535 reuses numbers and skips one
+that a live window still carries.
+
 #### 4.4.3 `org.displayxr.WindowPlacement2`: a request names its window
 
 ```
@@ -684,22 +697,41 @@ of the caller's window the request is for.
   none) and its snapshot `id`. For every event both interfaces' signals are
   emitted, so a `WindowPlacement1` listener sees what it always saw.
 
-#### 4.4.4 What a consumer does with it
+#### 4.4.4 Who reads what
 
-- **An app with several windows** gives each a token, finds its entries by
-  `pid` and `token`, and sends each window's rect on its own; it names the
-  window in its placement requests.
-- **Whoever adds up areas per screen** (ADR-067 §6.3: the runtime's one mask
-  per screen) intersects each window's declared areas with that window's
-  `visible` rects and with the screen. `z` settles which window owns a pixel
-  when two readers disagree for a frame. The desktop Linux weave engine does
-  not read these fields yet; that is ADR-067's R8, and this section is the
-  contract it reads against.
-- A consumer that finds no `visible` treats the whole frame rect as possibly
-  seen; one that finds no `token` falls back to what it did before version 21.
+- **The app declares only its own areas.** Per window it gives the runtime its
+  true 3D and 2D areas, as if nothing else were on the screen. It never clips
+  them by other windows, its own included, and it does not read `visible` or
+  `z` for that. It gives each window a token, finds its entries by `pid` and
+  `token` for its own geometry, and names the window in its placement requests.
+- **The service reads `z` and `visible` directly from the extension**, per
+  window, found by `pid` and `token`. It intersects each window's declared
+  areas with that window's `visible` rects and with the screen, unites the
+  result per screen, and hands that one true mask to the display processor,
+  which alone decides the lens (ADR-027 Decision 6; ADR-067 §6.3).
+- **`z` is global.** It orders all windows of the desktop; the service keeps
+  the windows of one screen and uses their order by `z`. It settles which
+  window owns a pixel when two readings disagree for a frame.
+- **`hidden` is not used for this.** It keeps its version 20 meaning (§4.4.1)
+  and the multi-window path reads `visible`.
+- **No extension, or one older than version 21: the window counts as fully
+  visible.** The same holds for an entry without `visible` (§4.4.5) and for a
+  window whose token the service cannot find: the declared areas are clipped
+  to the screen only. Covered 3D areas then keep the lens on under the window
+  that covers them, which is what happened before version 21.
+
+The desktop Linux weave engine does not read these fields yet; that is
+ADR-067's R8, and this section is the contract it reads against.
 
 #### 4.4.5 Limits
 
+- **Known limit: menus, tooltips and other override-redirect surfaces are not
+  occluders.** `visible` does not subtract them. An app declares its **own**
+  popups as 2D areas of the window they belong to, so those are right. Another
+  application's menu, tooltip or notification over a 3D area stays inside the
+  3D area: it is shown through the lens until that surface goes away. The
+  shell's own chrome (top bar, dash) is outside every `work_area` and is not
+  affected.
 - `visible` is absent when the remainder is more than 64 rects, or the
   subtraction passes 256 pieces on the way.
 - Per-pixel translucency inside an opaque actor is not seen (as in §4.3), and
@@ -708,8 +740,11 @@ of the caller's window the request is for.
   reflected: the fields describe the stack, not the frame being painted.
 - A token is whatever the client mapped. Another app could map a 1 x 2 surface
   of its own; a reader matches tokens only among entries of its own `pid`.
-- 65535 tokens: a client that numbers windows for longer than that reuses
-  numbers and must not give one to two live windows.
+- 65535 tokens are enough, on one condition: a client that numbers windows
+  for longer than that reuses numbers and must never give one to two live
+  windows (§4.4.2). Two of the caller's windows with one token make every
+  request that names it fail (§4.4.3) and leave the service unable to tell
+  them apart.
 
 #### 4.4.6 Verified (private headless GNOME Shell 50.1)
 
