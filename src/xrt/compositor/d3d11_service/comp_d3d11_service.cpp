@@ -795,6 +795,29 @@ struct svc_weave_window
 	//! and the idle release (render thread). The render thread only ever
 	//! try_locks it, so it can never wait on a vendor DP create (#925).
 	std::mutex weave_dp_mutex;
+
+	/*
+	 * -- Woven origin (XR_DXR_weave v12). The client's own thread only:
+	 *    weave_submit, then its IPC reply. --
+	 */
+
+	/*!
+	 * ADR-060 R3 (XR_DXR_weave v12 §5e on Windows): the window origin THIS
+	 * submit fed the windowless DP's phase, desktop-absolute device px —
+	 * pending until the submit is accepted, then latched with a serial. Only a
+	 * windowless DP reports one: a window-bound vendor weaver reads the window
+	 * itself, so a value the service read would be a different, earlier read.
+	 * Written and read on the client's own thread (weave_submit, then its IPC
+	 * reply).
+	 */
+	bool weave_origin_pending;
+	int32_t weave_origin_pending_x;
+	int32_t weave_origin_pending_y;
+	bool weave_woven_valid;
+	int32_t weave_woven_x;
+	int32_t weave_woven_y;
+	uint64_t weave_woven_serial; //!< of the last latched origin; 0 = none yet
+	uint64_t weave_woven_next;   //!< monotonic counter behind weave_woven_serial
 };
 
 struct d3d11_client_render_resources
@@ -993,24 +1016,6 @@ struct d3d11_client_render_resources
 
 	//! Generic D3D11 display processor (vendor-agnostic weaving)
 	struct xrt_display_processor_d3d11 *display_processor;
-
-	/*!
-	 * ADR-060 R3 (XR_DXR_weave v12 §5e on Windows): the window origin THIS
-	 * submit fed the windowless DP's phase, desktop-absolute device px —
-	 * pending until the submit is accepted, then latched with a serial. Only a
-	 * windowless DP reports one: a window-bound vendor weaver reads the window
-	 * itself, so a value the service read would be a different, earlier read.
-	 * Written and read on the client's own thread (weave_submit, then its IPC
-	 * reply).
-	 */
-	bool weave_origin_pending;
-	int32_t weave_origin_pending_x;
-	int32_t weave_origin_pending_y;
-	bool weave_woven_valid;
-	int32_t weave_woven_x;
-	int32_t weave_woven_y;
-	uint64_t weave_woven_serial; //!< of the last latched origin; 0 = none yet
-	uint64_t weave_woven_next;   //!< monotonic counter behind weave_woven_serial
 
 	//! HUD overlay (runtime-owned windows only)
 	struct u_hud *hud;
@@ -6703,9 +6708,9 @@ svc_weave_push_present_origin(struct d3d11_service_compositor *c, struct xrt_dis
 	const int32_t y = win.y - svc_win0(c)->weave_dp_screen_y;
 	xrt_display_processor_d3d11_set_present_origin(dp, x, y);
 	// R3: what this weave was phased for, latched once the submit is accepted.
-	c->render.weave_origin_pending = true;
-	c->render.weave_origin_pending_x = win.x;
-	c->render.weave_origin_pending_y = win.y;
+	svc_win0(c)->weave_origin_pending = true;
+	svc_win0(c)->weave_origin_pending_x = win.x;
+	svc_win0(c)->weave_origin_pending_y = win.y;
 	if (!svc_win0(c)->weave_dp_origin_valid) {
 		U_LOG_W(
 		    "ADR-060 R2: windowless weave DP phased from present origin (%d,%d) — window %p at (%d,%d), "
@@ -36439,7 +36444,7 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// ADR-060 R2: a windowless weave DP takes its phase from the origin the
 	// service reads now — every weave site below (v6, batch, legacy, and the
 	// primary segment of a split weave, whose canvas offset adds to it).
-	c->render.weave_origin_pending = false;
+	ww->weave_origin_pending = false;
 	svc_weave_push_present_origin(c, dp, wnd);
 	bool clear_output = weave_frame_first;
 	if (weave_frame_first) {
@@ -37090,13 +37095,13 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	}
 	// ADR-060 R3: latch the origin this accepted weave used (none for a
 	// window-bound DP: valid false, serial 0, exactly the pre-R3 reply).
-	c->render.weave_woven_valid = c->render.weave_origin_pending;
-	if (c->render.weave_origin_pending) {
-		c->render.weave_woven_x = c->render.weave_origin_pending_x;
-		c->render.weave_woven_y = c->render.weave_origin_pending_y;
-		c->render.weave_woven_serial = ++c->render.weave_woven_next;
+	ww->weave_woven_valid = ww->weave_origin_pending;
+	if (ww->weave_origin_pending) {
+		ww->weave_woven_x = ww->weave_origin_pending_x;
+		ww->weave_woven_y = ww->weave_origin_pending_y;
+		ww->weave_woven_serial = ++ww->weave_woven_next;
 	} else {
-		c->render.weave_woven_serial = 0;
+		ww->weave_woven_serial = 0;
 	}
 	return true;
 }
@@ -37114,12 +37119,12 @@ comp_d3d11_service_weave_get_woven_origin(struct xrt_compositor *xc,
 		return false;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	if (!c->render.weave_woven_valid) {
+	if (!svc_win0(c)->weave_woven_valid) {
 		return false;
 	}
-	*out_x = c->render.weave_woven_x;
-	*out_y = c->render.weave_woven_y;
-	*out_serial = c->render.weave_woven_serial;
+	*out_x = svc_win0(c)->weave_woven_x;
+	*out_y = svc_win0(c)->weave_woven_y;
+	*out_serial = svc_win0(c)->weave_woven_serial;
 	return true;
 }
 
