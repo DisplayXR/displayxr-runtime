@@ -39,6 +39,7 @@ set(tests
     tests_dp_windowless_gl
     tests_dp_vk_snap_window_rect
     tests_weave_snap_grid
+    tests_weave_windows_scenario
     tests_lift_mailbox
     tests_sim_conversion
     tests_remote_conversion
