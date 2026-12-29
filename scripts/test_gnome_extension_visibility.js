@@ -22,9 +22,14 @@
 //   3. A stack: only windows ABOVE count, several occluders together can
 //      cover, partial cover is "", the precedence locked > minimized >
 //      workspace > covered, and the target is clipped to its monitor.
-//   4. The shipped wiring: the entry's "hidden" key, one stacking pass per
-//      snapshot, and the emits on restack, workspace switch, lock and
-//      monitor change.
+//   4. Version 21, the facts for an app with several windows: "z" (stacking
+//      order) and "visible" (the frame rect minus every window above it, as
+//      rects): windows of the SAME process cover here, nothing is rounded
+//      off, the window is clipped to the monitors, a remainder too
+//      fragmented to tell is "not known" (null), and "hidden" is unchanged.
+//   5. The shipped wiring: the entry's "hidden", "z" and "visible" keys, one
+//      stacking pass per snapshot, and the emits on restack, workspace
+//      switch, lock and monitor change.
 'use strict';
 
 const GLib = imports.gi.GLib;
@@ -149,20 +154,104 @@ const reasons = V.compute([win(1, [0, 0, 1920, 1080]), win(2, [100, 100, 400, 30
     win(3, [0, 0, 1920, 1080])], false);
 check(same(reasons, ['covered', 'covered', '']), 'every window of the stack gets its own answer');
 
-print('4. the shipped wiring');
+print('4. z order and the visible rects (version 21)');
+//! Total area of a rect list, and whether any two of its rects overlap.
+const area = rs => rs.reduce((a, r) => a + r[2] * r[3], 0);
+const disjoint = rs => rs.every((a, i) => rs.every((b, j) => i >= j || V.intersect(a, b) === null));
+check(same(V.subtract([0, 0, 100, 100], []), [[0, 0, 100, 100]]), 'subtract: nothing over it, the rect itself');
+check(same(V.subtract([0, 0, 100, 100], [[-10, -10, 200, 200]]), []), 'subtract: all of it gone');
+const ring = V.subtract([0, 0, 100, 100], [[25, 25, 50, 50]]);
+check(ring.length === 4 && area(ring) === 7500 && disjoint(ring), 'subtract: a hole leaves four rects, 7500 px');
+check(V.subtract([0, 0, 400, 400], comb) === null, 'subtract: too fragmented is null');
+check(V.uncoveredArea([0, 0, 100, 100], [[25, 25, 50, 50]]) === 7500, 'the area is the sum of the pieces');
+check(same(V.merge([[0, 0, 50, 10], [50, 0, 50, 10]]), [[0, 0, 100, 10]]), 'merge: side by side, same height');
+check(same(V.merge([[0, 0, 50, 10], [0, 10, 50, 5]]), [[0, 0, 50, 15]]), 'merge: stacked, same width');
+check(same(V.merge([[0, 0, 50, 10], [50, 0, 50, 11]]), [[0, 0, 50, 10], [50, 0, 50, 11]]),
+    'merge: different heights stay apart');
+check(same(V.merge([[50, 0, 10, 10], [0, 20, 10, 10], [0, 0, 10, 10]]),
+    [[0, 0, 10, 10], [50, 0, 10, 10], [0, 20, 10, 10]]), 'merge: sorted top to bottom, left to right');
+check(same(V.merge([[0, 0, 10, 10], [10, 0, 10, 10], [0, 10, 20, 10]]), [[0, 0, 20, 20]]),
+    'merge: joins again after a join');
+const mons = [mon];
+check(same(V.onMonitors([100, 100, 800, 600], mons), [[100, 100, 800, 600]]), 'on one monitor: itself');
+check(same(V.onMonitors([1500, 100, 800, 600], mons), [[1500, 100, 420, 600]]), 'hanging off: clipped');
+check(same(V.onMonitors([1500, 100, 800, 600], [mon, [1920, 0, 1920, 1080]]),
+    [[1500, 100, 420, 600], [1920, 100, 380, 600]]), 'across two monitors: a piece on each');
+check(same(V.onMonitors([100, 100, 800, 600], [mon, mon]), [[100, 100, 800, 600]]),
+    'mirrored monitors: counted once');
+check(same(V.onMonitors([5000, 5000, 10, 10], mons), []), 'on no monitor: nothing');
+
+let f = V.facts([target], false, mons);
+check(f[0].z === 0 && same(f[0].visible, [[100, 100, 800, 600]]), 'alone: z 0, all of its frame');
+f = V.facts([target, win(2, [0, 0, 1920, 1080])], false, mons);
+check(same(f.map(x => x.z), [0, 1]) && same(f[0].visible, []) && same(f[1].visible, [[0, 0, 1920, 1080]]),
+    'a maximized window above: nothing of the lower one, all of the upper');
+f = V.facts([target, win(2, [0, 0, 600, 1080])], false, mons);
+check(same(f[0].visible, [[600, 100, 300, 600]]), 'partly covered: the part beside the occluder');
+// THE version 21 difference: a window of the same process covers.
+f = V.facts([target, win(1, [0, 0, 600, 1080])], false, mons);
+check(same(f[0].visible, [[600, 100, 300, 600]]), 'a window of the SAME process covers');
+f = V.facts([target, win(1, [0, 0, 1920, 1080])], false, mons);
+check(same(f[0].visible, []), 'two windows of one app, one over the other: nothing of the lower one');
+check(V.compute([target, win(1, [0, 0, 1920, 1080])], false)[0] === '',
+    '... while "hidden" still leaves the same process out (unchanged meaning)');
+// No tolerance: a 1 % sliver is reported, where "hidden" says covered.
+f = V.facts([win(1, [0, 0, 100, 100]), win(2, [0, 0, 99, 100])], false, mons);
+check(same(f[0].visible, [[99, 0, 1, 100]]), 'a 1 % sliver is still reported');
+check(V.compute([win(1, [0, 0, 100, 100]), win(2, [0, 0, 99, 100])], false)[0] === 'covered',
+    '... while "hidden" calls it covered');
+f = V.facts([target, win(2, [0, 0, 1920, 1080], {opacity: 200})], false, mons);
+check(same(f[0].visible, [[100, 100, 800, 600]]), 'a translucent window above does not cover');
+f = V.facts([target, win(2, [0, 0, 1920, 1080], {covers: false})], false, mons);
+check(same(f[0].visible, [[100, 100, 800, 600]]), 'a dock / menu / notification above does not cover');
+f = V.facts([target, win(2, [0, 0, 1920, 1080], {minimized: true})], false, mons);
+check(same(f[0].visible, [[100, 100, 800, 600]]) && same(f[1].visible, []),
+    'a minimized window above does not cover, and nothing of it is visible');
+f = V.facts([win(1, [0, 0, 10, 10], {onActiveWorkspace: false}), win(1, [0, 0, 10, 10], {shown: false})],
+    false, mons);
+check(same(f[0].visible, []) && same(f[1].visible, []), 'another workspace, an actor not shown: nothing');
+f = V.facts([target, win(2, [0, 0, 10, 10])], true, mons);
+check(f.every(x => same(x.visible, [])) && same(f.map(x => x.z), [0, 1]), 'locked: nothing of any window, z kept');
+f = V.facts([win(1, [0, 0, 100, 100]), win(2, [200, 200, 50, 50]), win(3, [50, 50, 100, 100])], false, mons);
+check(same(f.map(x => x.z), [0, 1, 2]), 'z is the index, bottom to top');
+check(area(f[0].visible) === 7500 && disjoint(f[0].visible) && f[0].visible.length === 2,
+    'an L-shaped remainder: two rects, merged where they can be');
+check(same(f[1].visible, [[200, 200, 50, 50]]), 'a window nothing overlaps: itself');
+// Across two monitors, the upper window on the right one only.
+f = V.facts([win(1, [1500, 100, 800, 600]), win(2, [1920, 0, 1920, 1080])], false,
+    [mon, [1920, 0, 1920, 1080]]);
+check(same(f[0].visible, [[1500, 100, 420, 600]]), 'across two monitors: only the part on the free one');
+f = V.facts([win(1, [0, 0, 400, 400]), ...comb.map(c => win(2, c))], false, [[0, 0, 400, 400]]);
+check(f[0].visible === null, 'too fragmented to tell: null (not known), never []');
+// More rects than may be published: 40 one-pixel columns leave 41 strips.
+const bars = [];
+for (let x = 0; x < 200; x += 5)
+    bars.push(win(2, [x, 0, 1, 10]));
+f = V.facts([win(1, [0, 0, 300, 10]), ...bars], false, mons);
+check(f[0].visible.length === 40 && area(f[0].visible) === 3000 - 400, 'forty strips are still a list');
+const many = [];
+for (let x = 0; x < 2 * (V.VISIBLE_MAX_RECTS + 1); x += 2)
+    many.push(win(2, [x, 0, 1, 10]));
+f = V.facts([win(1, [0, 0, 300, 10]), ...many], false, mons);
+check(f[0].visible === null, `more than ${V.VISIBLE_MAX_RECTS} rects: null`);
+
+print('5. the shipped wiring');
 const [, bytes] = GLib.file_get_contents(GLib.build_filenamev([here, '..', 'contrib', 'gnome-shell',
     'window-geometry@displayxr.org', 'lib.js']));
 const src = new TextDecoder().decode(bytes);
 const entry = src.slice(src.indexOf('_windowEntry(win, focus, layout, titles) {'));
-check(/hidden: this\._hiddenFor\(win\),/.test(entry.slice(0, entry.indexOf('_snapshotJson('))),
-    'a window entry carries "hidden"');
-check(/this\._hiddenCache = this\._hiddenMap\(\);/.test(src) && /this\._hiddenCache = null;/.test(src),
+const entryBody = entry.slice(0, entry.indexOf('_snapshotJson('));
+check(/hidden: facts\.hidden,/.test(entryBody), 'a window entry carries "hidden"');
+check(/\bz: facts\.z,/.test(entryBody), 'a window entry carries "z" (version 21)');
+check(/\.\.\.\(facts\.visible !== null \? \{visible: facts\.visible\} : \{\}\),/.test(entryBody),
+    'a window entry carries "visible", absent when it cannot be told (version 21)');
+check(/this\._stackCache = this\._stackFacts\(\);/.test(src) && /this\._stackCache = null;/.test(src),
     'one stacking pass per snapshot');
-check(/Visibility\.compute\(stack, Main\?\.sessionMode\?\.isLocked === true\)/.test(src),
-    'the stack is judged with the lock state');
+check(/const locked = Main\?\.sessionMode\?\.isLocked === true;\s+const reasons = Visibility\.compute\(stack, locked\);\s+const facts = Visibility\.facts\(stack, locked, monitors\);/.test(src),
+    'the stack is judged with the lock state, "hidden" and the version 21 facts from the same stack');
 check(/for \(const actor of global\.get_window_actors\(\)\)[\s\S]{0,400}const f = win\.get_frame_rect\(\);/.test(src),
     'the stack is global.get_window_actors(), bottom to top');
-check(/target = Visibility\.intersect\(\[f\.x, f\.y, f\.width, f\.height\]/.test(src) &&
+check(/target = Visibility\.intersect\(\[f\.x, f\.y, f\.width, f\.height\], monitors\[mon\]\)/.test(src) &&
     !/target = Visibility\.intersect\(\[b\.x/.test(src),
     'the covered target is the FRAME rect (a CSD buffer rect holds its shadow)');
 check(/this\._connectOther\(display, 'restacked'\);/.test(src), 'a restack emits');

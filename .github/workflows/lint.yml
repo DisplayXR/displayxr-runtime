@@ -299,8 +299,21 @@ jobs:
         # menus, notifications, the desktop, translucent or same-process
         # windows), the precedence locked > minimized > workspace > covered,
         # and the shipped wiring (the entry, the restack / workspace / lock /
-        # monitor emits). Plain gjs.
+        # monitor emits). Version 21: "z" and "visible", the frame rect
+        # minus every window above it as rects, where windows of the same
+        # process cover and nothing is rounded off. Plain gjs.
         run: gjs scripts/test_gnome_extension_visibility.js
+
+      - name: Window token
+        # Unit test for WindowToken and OwnWindow.choose in lib.js (extension
+        # version 21): the per-window token an app puts on a 1x2 subsurface
+        # (encoding, read next to the 1x1 move-sync tag, remembered while
+        # unmapped), which window a request acts on (WindowPlacement1: focused
+        # else largest; WindowPlacement2: only the window that carries the
+        # token), and the shipped wiring (the entry's "token" and "tag",
+        # RefreshTokens, the second interface, WindowPlacement1 unchanged).
+        # Plain gjs.
+        run: gjs scripts/test_gnome_extension_window_token.js
 
   cnsdk-pin-guard:
     runs-on: ubuntu-latest
