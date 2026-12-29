@@ -1187,8 +1187,9 @@ struct svc_weave_window
 	//! The first submit that found the display processor ready has run its client-side steps.
 	bool obj_adopted{false};
 	//! enum xrt_weave_window_state_kind: what the last submit did.
-	uint32_t obj_state{XRT_WEAVE_WINDOW_STATE_NONE};
+	std::atomic<uint32_t> obj_state{XRT_WEAVE_WINDOW_STATE_NONE};
 	//! Where the window was at its last submit, and the generation the caller sees.
+	//! Written under the client's seg_mutex: other clients' threads read it.
 	struct comp_weave_window_geometry obj_geom
 	{
 	};
@@ -36243,6 +36244,12 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 	}
 	f.no_screen = !svc_client_wants_ingest_dp(sys, c) || service_device_removed(sys) ||
 	              (!f.gone && !f.hidden && mon == nullptr);
+	// ADR-028: the lens state is not the content recipe. A display held in 2D by
+	// the user (the service applied the request for the client: hw_override 0;
+	// a session with window objects cannot ask for a mode itself) or by a
+	// workspace controller wins over the declared areas.
+	f.display_2d = c->hw_override.load(std::memory_order_acquire) == 0 ||
+	               (sys->workspace_mode && !client_holds_foreground_override(sys, c));
 	f.dp = (enum comp_weave_window_dp_state)ww->obj_dp.load(std::memory_order_acquire);
 	f.dp_backoff = ww->obj_dp_started_ns != 0 && now_ns - ww->obj_dp_started_ns < SVC_WINDOW_DP_RETRY_NS;
 	const struct comp_weave_window_verdict v = comp_weave_window_decide(&f);
@@ -36253,6 +36260,7 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 		RECT cr = {};
 		POINT o = {0, 0};
 		if (GetClientRect(h, &cr) && ClientToScreen(h, &o)) {
+			std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
 			(void)comp_weave_window_geometry_note(&ww->obj_geom, (int32_t)o.x, (int32_t)o.y,
 			                                      (uint32_t)(cr.right - cr.left),
 			                                      (uint32_t)(cr.bottom - cr.top), (int32_t)(intptr_t)mon);
@@ -36275,8 +36283,8 @@ svc_window_object_gate(struct d3d11_service_system *sys,
 	}
 
 	if (v.state != XRT_WEAVE_WINDOW_STATE_WOVEN) {
-		const bool changed = ww->obj_state != (uint32_t)v.state;
-		ww->obj_state = (uint32_t)v.state;
+		const bool changed = ww->obj_state.load() != (uint32_t)v.state;
+		ww->obj_state.store((uint32_t)v.state);
 		if (changed) {
 			// Its areas leave the session's mask with this submit.
 			render_mutex_fair_lock lock(sys);
@@ -36371,8 +36379,11 @@ svc_objects_destroy_all(struct d3d11_service_system *sys, struct d3d11_service_c
 	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS; i++) {
 		const uint32_t id = c->weave_tab.id[i];
 		if (id != 0) {
+			{
+				std::lock_guard<std::mutex> lk(c->seg_mutex);
+				(void)comp_weave_window_table_destroy(&c->weave_tab, id);
+			}
 			svc_window_object_release(c, i);
-			(void)comp_weave_window_table_destroy(&c->weave_tab, id);
 		}
 	}
 	svc_objects_publish_wish(sys, c, 0); // nothing is left: withdraws what still stands
@@ -36417,7 +36428,16 @@ comp_d3d11_service_weave_window_create(struct xrt_compositor *xc,
 	render_mutex_fair_lock lock(sys);
 	uint32_t slot = COMP_WEAVE_WINDOW_IMPLICIT;
 	uint32_t id = 0;
-	xrt_result_t xret = comp_weave_window_table_create(&c->weave_tab, &slot, &id);
+	xrt_result_t xret;
+	{
+		// The table and what svc_window_published reads change under seg_mutex
+		// too: other clients' threads enumerate with only that leaf lock.
+		std::lock_guard<std::mutex> lk(c->seg_mutex);
+		xret = comp_weave_window_table_create(&c->weave_tab, &slot, &id);
+		if (xret == XRT_SUCCESS) {
+			c->weave_win[slot].weave_hwnd = h;
+		}
+	}
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}
@@ -36456,8 +36476,11 @@ comp_d3d11_service_weave_window_destroy(struct xrt_compositor *xc, uint32_t wind
 	// Make before break: if the session's mask stands on this window's display
 	// processor, it is on another window's before this one goes.
 	svc_objects_publish_wish(sys, c, slot);
+	{
+		std::lock_guard<std::mutex> lk(c->seg_mutex); // out of the table first: nobody finds it
+		(void)comp_weave_window_table_destroy(&c->weave_tab, window_id);
+	}
 	svc_window_object_release(c, slot);
-	(void)comp_weave_window_table_destroy(&c->weave_tab, window_id);
 	// Its areas are out of the mask when this returns; the other windows keep theirs.
 	svc_objects_publish_wish(sys, c, 0);
 	U_LOG_W("ADR-067: '%s' weave window %u destroyed (%u live)", c->slot_app_name, window_id, c->weave_tab.live);
@@ -36506,10 +36529,140 @@ comp_d3d11_service_weave_window_get_state(struct xrt_compositor *xc,
 		return false;
 	}
 	const struct svc_weave_window *ww = &c->weave_win[slot];
-	out_state->state = ww->obj_state;
+	out_state->state = ww->obj_state.load();
 	out_state->reserved = 0;
 	out_state->geometry_generation = ww->obj_geom.generation;
 	return true;
+}
+
+//! Defined with the client window metrics.
+static bool
+svc_hwnd_window_metrics(struct d3d11_service_system *sys, HWND hwnd, struct xrt_window_metrics *out_metrics);
+
+uint32_t
+comp_d3d11_service_weave_window_enumerate(struct xrt_compositor *xc, uint32_t *out_ids, uint32_t capacity)
+{
+	if (xc == nullptr || xc->destroy != compositor_destroy || out_ids == nullptr) {
+		return 0;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf: any thread, under the server's global lock
+	uint32_t n = 0;
+	for (uint32_t i = 1; i < COMP_WEAVE_WINDOW_SLOTS && n < capacity; i++) {
+		const uint32_t id = c->weave_tab.id[i];
+		if (id == 0) {
+			continue;
+		}
+		// Ids only grow, so ascending is oldest first.
+		uint32_t at = n++;
+		while (at > 0 && out_ids[at - 1] > id) {
+			out_ids[at] = out_ids[at - 1];
+			at--;
+		}
+		out_ids[at] = id;
+	}
+	return n;
+}
+
+bool
+comp_d3d11_service_weave_window_get_published(struct xrt_compositor *xc,
+                                              uint32_t window_id,
+                                              struct u_weave_window_published *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf, as _enumerate
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	const struct svc_weave_window *ww = &c->weave_win[slot];
+	out->key.valid = ww->obj_geom.valid;
+	out->key.window_id = (uint64_t)(uintptr_t)ww->weave_hwnd;
+	out->key.x = ww->obj_geom.x;
+	out->key.y = ww->obj_geom.y;
+	out->key.w = ww->obj_geom.w;
+	out->key.h = ww->obj_geom.h;
+	out->key.is_object = true;
+	out->weaves = ww->obj_state.load() == XRT_WEAVE_WINDOW_STATE_WOVEN;
+	if (ww->view_eff_ns != 0) {
+		out->table = ww->view_eff;
+	}
+	out->segments = ww->weave_seg_out;
+	return true;
+}
+
+bool
+comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
+                                            uint32_t window_id,
+                                            struct xrt_window_metrics *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	// The client's own thread, which is also the only one that changes its table.
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (c->sys == nullptr || slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	HWND hwnd = c->weave_win[slot].weave_hwnd;
+	if (hwnd == nullptr || !IsWindow(hwnd) || c->weave_win[slot].weave_hwnd_dead) {
+		return false;
+	}
+	return svc_hwnd_window_metrics(c->sys, hwnd, out);
+}
+
+bool
+comp_d3d11_service_weave_window_get_eyes(struct xrt_compositor *xc,
+                                         uint32_t window_id,
+                                         int64_t at_timestamp_ns,
+                                         struct xrt_eye_positions *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	U_ZERO(out);
+	if (xc == nullptr || xc->destroy != compositor_destroy) {
+		return false;
+	}
+	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
+	struct d3d11_service_system *sys = c->sys;
+	const uint32_t slot = comp_weave_window_table_find(&c->weave_tab, window_id);
+	if (sys == nullptr || slot == COMP_WEAVE_WINDOW_IMPLICIT) {
+		return false;
+	}
+	// A display processor is destroyed only under render_mutex (idle release,
+	// destroy), so it is read and asked under it. Two short calls.
+	render_mutex_fair_lock lock(sys);
+	if (service_device_removed(sys)) {
+		return false;
+	}
+	// The window's own, else another of this client's: they are all on the
+	// session screen in this step (windows on other screens are R4).
+	struct xrt_display_processor_d3d11 *dp = c->weave_win[slot].weave_dp;
+	if (dp == nullptr) {
+		dp = svc_win_lead(c)->weave_dp;
+	}
+	if (dp == nullptr) {
+		return false;
+	}
+	if (at_timestamp_ns > 0 && xrt_display_processor_d3d11_has_eye_positions_at(dp) &&
+	    xrt_display_processor_d3d11_get_eye_positions_at(dp, at_timestamp_ns, out) && out->valid) {
+		return true;
+	}
+	U_ZERO(out);
+	return xrt_display_processor_d3d11_get_predicted_eye_positions(dp, out) && out->valid;
 }
 
 /*!
@@ -38525,7 +38678,7 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
 	// The window its locates are framed against - the precedence of
 	// comp_d3d11_service_get_zone_weave_screen. HWNDs are pointer-sized and
 	// owned by the render thread; a stale read costs one tick.
-	HWND hwnd = svc_win_cur(c)->weave_hwnd;
+	HWND hwnd = svc_win_lead(c)->weave_hwnd;
 	if (hwnd == nullptr) {
 		hwnd = c->app_hwnd;
 	}
@@ -38538,10 +38691,10 @@ comp_d3d11_service_get_published_table(struct xrt_system_compositor *xsysc,
 	// (an unfocused direct client keeps its window's table, as in-process),
 	// so a focus change never flips the app's table back and forth.
 	std::lock_guard<std::mutex> lk(c->seg_mutex); // leaf
-	if (svc_win_cur(c)->view_eff_ns == 0) {
+	if (svc_win_lead(c)->view_eff_ns == 0) {
 		return false; // never computed: a peer weaving the same window, else the head's table
 	}
-	*out_table = svc_win_cur(c)->view_eff;
+	*out_table = svc_win_lead(c)->view_eff;
 	return out_key->valid;
 }
 
@@ -41138,6 +41291,66 @@ comp_d3d11_service_get_client_window_pose(struct xrt_system_compositor *xsysc,
 	return true;
 }
 
+//! The client area of @p hwnd relative to the session screen (ADR-067 R3: split out, unchanged).
+static bool
+svc_hwnd_window_metrics(struct d3d11_service_system *sys, HWND hwnd, struct xrt_window_metrics *out_metrics)
+{
+	float disp_w_m = sys->base.info.display_width_m;
+	float disp_h_m = sys->base.info.display_height_m;
+	uint32_t disp_px_w = sys->base.info.display_pixel_width;
+	uint32_t disp_px_h = sys->base.info.display_pixel_height;
+	int32_t disp_left = sys->base.info.display_screen_left;
+	int32_t disp_top = sys->base.info.display_screen_top;
+	if (disp_w_m <= 0.0f || disp_h_m <= 0.0f || disp_px_w == 0 || disp_px_h == 0) {
+		return false;
+	}
+
+	RECT rect;
+	if (!GetClientRect(hwnd, &rect)) {
+		return false;
+	}
+	uint32_t win_px_w = static_cast<uint32_t>(rect.right - rect.left);
+	uint32_t win_px_h = static_cast<uint32_t>(rect.bottom - rect.top);
+	if (win_px_w == 0 || win_px_h == 0) {
+		return false;
+	}
+
+	POINT client_origin = {0, 0};
+	ClientToScreen(hwnd, &client_origin);
+
+	float pixel_size_x = disp_w_m / (float)disp_px_w;
+	float pixel_size_y = disp_h_m / (float)disp_px_h;
+
+	float win_center_px_x = (float)(client_origin.x - disp_left) + (float)win_px_w / 2.0f;
+	float win_center_px_y = (float)(client_origin.y - disp_top) + (float)win_px_h / 2.0f;
+	float disp_center_px_x = (float)disp_px_w / 2.0f;
+	float disp_center_px_y = (float)disp_px_h / 2.0f;
+
+	out_metrics->display_width_m = disp_w_m;
+	out_metrics->display_height_m = disp_h_m;
+	out_metrics->display_pixel_width = disp_px_w;
+	out_metrics->display_pixel_height = disp_px_h;
+	out_metrics->display_screen_left = disp_left;
+	out_metrics->display_screen_top = disp_top;
+
+	out_metrics->window_pixel_width = win_px_w;
+	out_metrics->window_pixel_height = win_px_h;
+	out_metrics->window_screen_left = static_cast<int32_t>(client_origin.x);
+	out_metrics->window_screen_top = static_cast<int32_t>(client_origin.y);
+
+	out_metrics->window_width_m = (float)win_px_w * pixel_size_x;
+	out_metrics->window_height_m = (float)win_px_h * pixel_size_y;
+	out_metrics->window_center_offset_x_m = (win_center_px_x - disp_center_px_x) * pixel_size_x;
+	out_metrics->window_center_offset_y_m = -((win_center_px_y - disp_center_px_y) * pixel_size_y);
+	out_metrics->window_orientation.x = 0.0f;
+	out_metrics->window_orientation.y = 0.0f;
+	out_metrics->window_orientation.z = 0.0f;
+	out_metrics->window_orientation.w = 1.0f;
+	out_metrics->valid = true;
+
+	return true;
+}
+
 bool
 comp_d3d11_service_get_client_window_metrics(struct xrt_system_compositor *xsysc,
                                               struct xrt_compositor *xc,
@@ -41318,60 +41531,7 @@ comp_d3d11_service_get_client_app_window_metrics(struct xrt_system_compositor *x
 		return false;
 	}
 
-	float disp_w_m = sys->base.info.display_width_m;
-	float disp_h_m = sys->base.info.display_height_m;
-	uint32_t disp_px_w = sys->base.info.display_pixel_width;
-	uint32_t disp_px_h = sys->base.info.display_pixel_height;
-	int32_t disp_left = sys->base.info.display_screen_left;
-	int32_t disp_top = sys->base.info.display_screen_top;
-	if (disp_w_m <= 0.0f || disp_h_m <= 0.0f || disp_px_w == 0 || disp_px_h == 0) {
-		return false;
-	}
-
-	RECT rect;
-	if (!GetClientRect(hwnd, &rect)) {
-		return false;
-	}
-	uint32_t win_px_w = static_cast<uint32_t>(rect.right - rect.left);
-	uint32_t win_px_h = static_cast<uint32_t>(rect.bottom - rect.top);
-	if (win_px_w == 0 || win_px_h == 0) {
-		return false;
-	}
-
-	POINT client_origin = {0, 0};
-	ClientToScreen(hwnd, &client_origin);
-
-	float pixel_size_x = disp_w_m / (float)disp_px_w;
-	float pixel_size_y = disp_h_m / (float)disp_px_h;
-
-	float win_center_px_x = (float)(client_origin.x - disp_left) + (float)win_px_w / 2.0f;
-	float win_center_px_y = (float)(client_origin.y - disp_top) + (float)win_px_h / 2.0f;
-	float disp_center_px_x = (float)disp_px_w / 2.0f;
-	float disp_center_px_y = (float)disp_px_h / 2.0f;
-
-	out_metrics->display_width_m = disp_w_m;
-	out_metrics->display_height_m = disp_h_m;
-	out_metrics->display_pixel_width = disp_px_w;
-	out_metrics->display_pixel_height = disp_px_h;
-	out_metrics->display_screen_left = disp_left;
-	out_metrics->display_screen_top = disp_top;
-
-	out_metrics->window_pixel_width = win_px_w;
-	out_metrics->window_pixel_height = win_px_h;
-	out_metrics->window_screen_left = static_cast<int32_t>(client_origin.x);
-	out_metrics->window_screen_top = static_cast<int32_t>(client_origin.y);
-
-	out_metrics->window_width_m = (float)win_px_w * pixel_size_x;
-	out_metrics->window_height_m = (float)win_px_h * pixel_size_y;
-	out_metrics->window_center_offset_x_m = (win_center_px_x - disp_center_px_x) * pixel_size_x;
-	out_metrics->window_center_offset_y_m = -((win_center_px_y - disp_center_px_y) * pixel_size_y);
-	out_metrics->window_orientation.x = 0.0f;
-	out_metrics->window_orientation.y = 0.0f;
-	out_metrics->window_orientation.z = 0.0f;
-	out_metrics->window_orientation.w = 1.0f;
-	out_metrics->valid = true;
-
-	return true;
+	return svc_hwnd_window_metrics(sys, hwnd, out_metrics);
 }
 
 /*
