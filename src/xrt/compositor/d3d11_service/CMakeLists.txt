@@ -79,7 +79,6 @@ add_library(
 	comp_d3d11_service.cpp
 	comp_d3d11_service.h
 	comp_d3d11_service_conv.h
-	comp_d3d11_service_weave_window.cpp
 	d3d11_service_shaders.h
 	d3d11_capture.cpp
 	d3d11_capture.h
