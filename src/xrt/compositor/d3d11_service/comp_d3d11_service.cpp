@@ -987,6 +987,50 @@ struct svc_weave_window
 	//! Why the last lifted-rect cursor was / was not drawn (logged on change).
 	int                                    lift_cursor_reason;
 	struct svc_lift_cursor                 lift_cursor[XRT_LIFT_WEAVE_RECTS_MAX];
+
+	/*
+	 * -- Weave-rect cursor. The client's own thread, no lock; the sprite's GPU
+	 *    work runs inside the submit, under render_mutex. --
+	 */
+
+	/*!
+	 * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): the weave-rect cursor.
+	 * Same IPC thread as the submit (one connection), so no lock. Nothing here
+	 * is touched by a client that never chains XrCursorDepthWeaveRequestDXR.
+	 * @{
+	 */
+	//! The request staged for the NEXT submit (comp_d3d11_service_weave_set_cursor_request).
+	struct xrt_weave_cursor_request        wc_req_next = {};
+	bool                                   wc_req_next_valid = false;
+	//! What the last submit drew (comp_d3d11_service_weave_get_cursor_state).
+	struct xrt_weave_cursor_state          wc_out = {};
+	//! One filter + HYBRID anchor per client (one pointer per window).
+	struct u_cursor_weave_state            wc_state = {};
+	//! The callers' last depth per rect index (500 ms, u_cursor_weave_memo).
+	struct u_cursor_weave_memo             wc_memo[XRT_WEAVE_CURSOR_MAX_RECTS] = {};
+	uint64_t                               wc_last_req_ns = 0;
+	//! Why the last weave-rect cursor was / was not drawn (logged on change).
+	int                                    wc_reason = 0;
+	//! The held sprite: its generation (0 = none) and kind (XrCursorDepthWeaveSpriteKindDXR).
+	uint64_t                               wc_sprite_gen = 0;
+	uint32_t                               wc_sprite_kind = 0;
+	uint64_t                               wc_sprite_os_cursor = 0;
+	//! OS_CURSOR carrier: the caller's HCURSOR rasterised (comp_cursor_look).
+	struct comp_cursor_look                wc_look = {};
+	uint64_t                               wc_look_uploaded = 0; //!< wc_look.generation in wc_sprite_tex
+	//! The held sprite's pixels (OS_CURSOR raster or TEXTURE copy), TYPELESS
+	//! with a non-decoding and a decoding view.
+	wil::com_ptr<ID3D11Texture2D>          wc_sprite_tex;
+	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv;
+	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv_srgb;
+	uint32_t                               wc_sprite_w = 0, wc_sprite_h = 0;
+	float                                  wc_sprite_hot_x = 0.0f, wc_sprite_hot_y = 0.0f; //!< px
+	float                                  wc_sprite_size_m = 0.0f;
+	//! TEXTURE carrier staged by comp_d3d11_service_weave_set_cursor_sprite_texture (owned).
+	HANDLE                                 wc_tex_handle = nullptr;
+	bool                                   wc_tex_is_dxgi = false;
+	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
+	//! @}
 };
 
 struct d3d11_client_render_resources
@@ -1295,45 +1339,6 @@ struct d3d11_client_render_resources
 
 	//! One-shot: this client has been reported as using the legacy path (#1058).
 	bool                                   weave_legacy_warned;
-
-	/*!
-	 * XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): the weave-rect cursor.
-	 * Same IPC thread as the submit (one connection), so no lock. Nothing here
-	 * is touched by a client that never chains XrCursorDepthWeaveRequestDXR.
-	 * @{
-	 */
-	//! The request staged for the NEXT submit (comp_d3d11_service_weave_set_cursor_request).
-	struct xrt_weave_cursor_request        wc_req_next = {};
-	bool                                   wc_req_next_valid = false;
-	//! What the last submit drew (comp_d3d11_service_weave_get_cursor_state).
-	struct xrt_weave_cursor_state          wc_out = {};
-	//! One filter + HYBRID anchor per client (one pointer per window).
-	struct u_cursor_weave_state            wc_state = {};
-	//! The callers' last depth per rect index (500 ms, u_cursor_weave_memo).
-	struct u_cursor_weave_memo             wc_memo[XRT_WEAVE_CURSOR_MAX_RECTS] = {};
-	uint64_t                               wc_last_req_ns = 0;
-	//! Why the last weave-rect cursor was / was not drawn (logged on change).
-	int                                    wc_reason = 0;
-	//! The held sprite: its generation (0 = none) and kind (XrCursorDepthWeaveSpriteKindDXR).
-	uint64_t                               wc_sprite_gen = 0;
-	uint32_t                               wc_sprite_kind = 0;
-	uint64_t                               wc_sprite_os_cursor = 0;
-	//! OS_CURSOR carrier: the caller's HCURSOR rasterised (comp_cursor_look).
-	struct comp_cursor_look                wc_look = {};
-	uint64_t                               wc_look_uploaded = 0; //!< wc_look.generation in wc_sprite_tex
-	//! The held sprite's pixels (OS_CURSOR raster or TEXTURE copy), TYPELESS
-	//! with a non-decoding and a decoding view.
-	wil::com_ptr<ID3D11Texture2D>          wc_sprite_tex;
-	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv;
-	wil::com_ptr<ID3D11ShaderResourceView> wc_sprite_srv_srgb;
-	uint32_t                               wc_sprite_w = 0, wc_sprite_h = 0;
-	float                                  wc_sprite_hot_x = 0.0f, wc_sprite_hot_y = 0.0f; //!< px
-	float                                  wc_sprite_size_m = 0.0f;
-	//! TEXTURE carrier staged by comp_d3d11_service_weave_set_cursor_sprite_texture (owned).
-	HANDLE                                 wc_tex_handle = nullptr;
-	bool                                   wc_tex_is_dxgi = false;
-	struct xrt_weave_cursor_sprite_texture wc_tex_info = {};
-	//! @}
 
 	//! XR_DXR_weave v24: the caller-signalled input fence (created on its first
 	//! export, kept for the session) and the value the next submit's input is
@@ -8534,7 +8539,7 @@ weave_close_cached(HANDLE h, bool is_dxgi);
 
 //! XR_DXR_cursor_depth v8: drop the weave-rect cursor's held sprite.
 static void
-svc_weave_cursor_release_sprite(struct d3d11_client_render_resources *res)
+svc_weave_cursor_release_sprite(struct svc_weave_window *res)
 {
 	res->wc_sprite_srv.reset();
 	res->wc_sprite_srv_srgb.reset();
@@ -8786,15 +8791,15 @@ fini_client_render_resources(struct d3d11_client_render_resources *res, struct s
 	ww->lift_rect_count = 0;
 	ww->weave_crop_rtv.reset();
 	// XR_DXR_cursor_depth v8: the weave-rect cursor's sprite and staged carrier.
-	svc_weave_cursor_release_sprite(res);
-	if (res->wc_tex_handle != nullptr) {
-		weave_close_cached(res->wc_tex_handle, res->wc_tex_is_dxgi);
-		res->wc_tex_handle = nullptr;
+	svc_weave_cursor_release_sprite(ww);
+	if (ww->wc_tex_handle != nullptr) {
+		weave_close_cached(ww->wc_tex_handle, ww->wc_tex_is_dxgi);
+		ww->wc_tex_handle = nullptr;
 	}
-	res->wc_req_next_valid = false;
-	res->wc_out = {};
-	res->wc_state = {};
-	for (auto &m : res->wc_memo) {
+	ww->wc_req_next_valid = false;
+	ww->wc_out = {};
+	ww->wc_state = {};
+	for (auto &m : ww->wc_memo) {
 		m = {};
 	}
 	weave_close_cached(ww->weave_overlay_handle_cached, ww->weave_overlay_cached_is_dxgi);
@@ -32725,7 +32730,7 @@ svc_format_is_srgb(DXGI_FORMAT f)
 //! (Re)create the held sprite's texture from tightly packed premultiplied RGBA8.
 static bool
 svc_weave_cursor_upload_rgba(struct d3d11_service_system *sys,
-                             struct d3d11_client_render_resources *r,
+                             struct svc_weave_window *r,
                              const uint8_t *rgba,
                              uint32_t w,
                              uint32_t h)
@@ -32780,7 +32785,7 @@ svc_weave_cursor_upload_rgba(struct d3d11_service_system *sys,
  * handle. Under render_mutex + immediate_ctx_mutex (the submit's locks).
  */
 static bool
-svc_weave_cursor_import_texture(struct d3d11_service_system *sys, struct d3d11_client_render_resources *r)
+svc_weave_cursor_import_texture(struct d3d11_service_system *sys, struct svc_weave_window *r)
 {
 	HANDLE h = r->wc_tex_handle;
 	const bool is_dxgi = r->wc_tex_is_dxgi;
@@ -32896,7 +32901,7 @@ struct svc_weave_cursor_sprite
  */
 static bool
 svc_weave_cursor_sprite_get(struct d3d11_service_system *sys,
-                            struct d3d11_client_render_resources *r,
+                            struct svc_weave_window *r,
                             const struct xrt_weave_cursor_request &req,
                             float dpi_scale,
                             float m_per_px,
@@ -33018,7 +33023,7 @@ svc_weave_cursor_draw_impl(struct d3d11_service_system *sys,
                            float target_w,
                            float target_h)
 {
-	struct d3d11_client_render_resources *r = &c->render;
+	struct svc_weave_window *r = svc_win0(c);
 	const uint64_t now_ns = os_monotonic_get_ns();
 	if (rect_count > XRT_WEAVE_CURSOR_MAX_RECTS) {
 		rect_count = XRT_WEAVE_CURSOR_MAX_RECTS;
@@ -33271,10 +33276,10 @@ svc_weave_cursor_draw(struct d3d11_service_system *sys,
 	const int why = rtv == nullptr ? (int)SVC_WC_NO_TILES
 	                               : svc_weave_cursor_draw_impl(sys, c, dp, req, rects, rect_count, layout, win_w,
 	                                                            win_h, lift_rect_mask, rtv, target_w, target_h);
-	if (why != c->render.wc_reason) {
-		c->render.wc_reason = why;
+	if (why != svc_win0(c)->wc_reason) {
+		svc_win0(c)->wc_reason = why;
 		U_LOG_W("[weave cursor] '%s': %s (sprite generation %llu, ADR-046 Amendment 4)", c->slot_app_name,
-		        svc_weave_cursor_reason_str(why), (unsigned long long)c->render.wc_sprite_gen);
+		        svc_weave_cursor_reason_str(why), (unsigned long long)svc_win0(c)->wc_sprite_gen);
 	}
 }
 
@@ -34313,8 +34318,8 @@ comp_d3d11_service_weave_set_cursor_request(struct xrt_compositor *xc, const str
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	c->render.wc_req_next = *req;
-	c->render.wc_req_next_valid = true;
+	svc_win0(c)->wc_req_next = *req;
+	svc_win0(c)->wc_req_next_valid = true;
 }
 
 void
@@ -34331,12 +34336,12 @@ comp_d3d11_service_weave_set_cursor_sprite_texture(struct xrt_compositor *xc,
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
 	// Latest wins: an unconsumed older carrier is dropped (imported by the
 	// next submit whose request names this generation).
-	if (c->render.wc_tex_handle != nullptr) {
-		weave_close_cached(c->render.wc_tex_handle, c->render.wc_tex_is_dxgi);
+	if (svc_win0(c)->wc_tex_handle != nullptr) {
+		weave_close_cached(svc_win0(c)->wc_tex_handle, svc_win0(c)->wc_tex_is_dxgi);
 	}
-	c->render.wc_tex_handle = h;
-	c->render.wc_tex_is_dxgi = is_dxgi;
-	c->render.wc_tex_info = *info;
+	svc_win0(c)->wc_tex_handle = h;
+	svc_win0(c)->wc_tex_is_dxgi = is_dxgi;
+	svc_win0(c)->wc_tex_info = *info;
 }
 
 void
@@ -34350,7 +34355,7 @@ comp_d3d11_service_weave_get_cursor_state(struct xrt_compositor *xc, struct xrt_
 		return;
 	}
 	struct d3d11_service_compositor *c = d3d11_service_compositor_from_xrt(xc);
-	*out_state = c->render.wc_out;
+	*out_state = svc_win0(c)->wc_out;
 }
 
 void
@@ -35726,23 +35731,23 @@ comp_d3d11_service_weave_submit(struct xrt_compositor *xc,
 	// XR_DXR_cursor_depth v8 (ADR-046 Amendment 4): this submit's weave-rect
 	// cursor request, consumed NOW like the lift rects (valid for one submit).
 	// No request: no cursor work, and the held sprite goes after 1 s idle.
-	const bool wc_have = c->render.wc_req_next_valid;
+	const bool wc_have = ww->wc_req_next_valid;
 	struct xrt_weave_cursor_request wc_req = {};
-	c->render.wc_req_next_valid = false;
-	c->render.wc_out = {};
+	ww->wc_req_next_valid = false;
+	ww->wc_out = {};
 	{
 		const uint64_t wc_now_ns = os_monotonic_get_ns();
 		if (wc_have) {
-			wc_req = c->render.wc_req_next;
-			c->render.wc_last_req_ns = wc_now_ns;
-		} else if ((c->render.wc_sprite_gen != 0 || c->render.wc_sprite_tex || c->render.wc_tex_handle != nullptr) &&
-		           u_cursor_weave_sprite_idle(c->render.wc_last_req_ns, wc_now_ns)) {
-			svc_weave_cursor_release_sprite(&c->render);
-			if (c->render.wc_tex_handle != nullptr) {
-				weave_close_cached(c->render.wc_tex_handle, c->render.wc_tex_is_dxgi);
-				c->render.wc_tex_handle = nullptr;
+			wc_req = ww->wc_req_next;
+			ww->wc_last_req_ns = wc_now_ns;
+		} else if ((ww->wc_sprite_gen != 0 || ww->wc_sprite_tex || ww->wc_tex_handle != nullptr) &&
+		           u_cursor_weave_sprite_idle(ww->wc_last_req_ns, wc_now_ns)) {
+			svc_weave_cursor_release_sprite(ww);
+			if (ww->wc_tex_handle != nullptr) {
+				weave_close_cached(ww->wc_tex_handle, ww->wc_tex_is_dxgi);
+				ww->wc_tex_handle = nullptr;
 			}
-			c->render.wc_state = {};
+			ww->wc_state = {};
 			U_LOG_W("[weave cursor] '%s': no request for 1 s - sprite released", c->slot_app_name);
 		}
 	}
