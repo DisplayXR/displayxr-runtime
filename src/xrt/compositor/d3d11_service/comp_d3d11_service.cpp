@@ -790,7 +790,7 @@ struct svc_weave_window
 	//! is sticky (`weave_dp_refused`) and the frames are 60+/s.
 	std::atomic<bool> weave_dp_missing_logged{false};
 
-	//! Weave-idle release: guards `render.weave_dp` between its lazy create in
+	//! Weave-idle release: guards the window's `weave_dp` between its lazy create in
 	//! svc_ensure_client_weave_dp (IPC thread, deliberately OUTSIDE render_mutex)
 	//! and the idle release (render thread). The render thread only ever
 	//! try_locks it, so it can never wait on a vendor DP create (#925).
@@ -1129,6 +1129,13 @@ struct svc_weave_window
 
 	struct xrt_rect wish_rects[XRT_MAX_LAYERS]; //!< last rasterized ON (3D) rects (dirty check)
 	uint32_t wish_rect_count;
+
+	/*
+	 * -- XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
+	 *    path. Reuses the client's wish mask (the raster, the staged SRV, the
+	 *    publish channel) and only adds the SUBTRACTIVE (flat) half plus the
+	 *    mask-resolution bookkeeping the per-scroll-frame re-raster needs. --
+	 */
 
 	//! Last rasterized FLAT (physically-2D) rects: wish = union(ON) - union(flat).
 	//! Dirty-tracked alongside wish_rects — a scroll changes only this list.
@@ -1651,7 +1658,7 @@ struct d3d11_service_compositor
 	//! The service admitted this client as a weave PRESENT-OWNER
 	//! (`xrt_session_info::is_present_owner`). Set once at creation, before the
 	//! client takes a slot, so it is known 0.3 to 0.6 s earlier than
-	//! `render.weave_hwnd`, which only the window bind sets (#3100). Ask
+	//! the window's `weave_hwnd`, which only the window bind sets (#3100). Ask
 	//! client_is_present_owner(), not either of them alone.
 	bool declared_present_owner;
 
@@ -2252,14 +2259,6 @@ struct d3d11_service_compositor
 	//! #3105: the last accepted weave wish certainly asks for no 3D. Only
 	//! meaningful with `zone_published`. Under render_mutex.
 	bool wish_flat = false;
-
-	/*
-	 * ── XR_DXR_weave v8 (browser#88): per-region hardware wish on the weave
-	 *    path. Reuses everything above — the raster, the staged SRV, the publish
-	 *    channel — and only adds the SUBTRACTIVE (flat) half plus the mask-
-	 *    resolution bookkeeping the per-scroll-frame re-raster needs. ──
-	 *    (ADR-067 R2: those fields are per window now, in svc_weave_window.)
-	 */
 
 	//! Cached @ref xrt_dp_local_zone_caps. get_local_zone_caps is a vtable call
 	//! into the vendor, so it is taken ONCE per client (first publish) and never
@@ -31384,7 +31383,7 @@ compositor_request_rendering_mode(struct xrt_compositor *xc,
  * the ones this predicate exists to notice.
  *
  * @param out_weave_owner_survives set when at least one survivor is a weave
- *        present-owner (`render.weave_hwnd != nullptr`). Such a client holds
+ *        present-owner (the window's `weave_hwnd != nullptr`). Such a client holds
  *        the panel in 3D merely by existing.
  * @return the number of survivors.
  *
@@ -33034,7 +33033,7 @@ svc_weave_cursor_sprite_get(struct d3d11_service_system *sys,
 /*!
  * Draw the weave-rect cursor into @p rtv (the batch SBS scratch, @p layout
  * NULL: two tiles of the window side by side; or the v6 crop, @p layout set),
- * before the weave. Fills c->render.wc_out. @p lift_rect_mask: rect indices
+ * before the weave. Fills the window's wc_out. @p lift_rect_mask: rect indices
  * a lifted rect's own (v6) cursor owns.
  */
 static int
@@ -34126,7 +34125,7 @@ service_weave_publish_wish(struct d3d11_service_system *sys,
 	// #3100: the one exception under a controller is the client holding the
 	// foreground override, on its OWN display processor. The rule is
 	// comp_override_wish_may_publish; this only reads the state it needs.
-	// `render.weave_dp` is this client's own, written on this client's thread
+	// the window's `weave_dp` is this client's own, written on this client's thread
 	// and released by the render thread under the render_mutex held here.
 	struct comp_override_wish_state wish_st = {};
 	wish_st.workspace_mode = sys->workspace_mode;
@@ -34585,7 +34584,7 @@ comp_d3d11_service_weave_bind_window(struct xrt_compositor *xc, uint64_t hwnd)
 	/*
 	 * browser-pvt#378: REPLACING the bound window on a live session is legal
 	 * (the browser rebinds a torn-off tab's window), and other threads read
-	 * `render.weave_hwnd` and `presenter` while it happens: the render thread
+	 * the window's `weave_hwnd` and `presenter` while it happens: the render thread
 	 * (presenter selection, panel lease, focus), and a sibling session's weave /
 	 * snap (svc_weave_snap_owner, the windowless-DP owner search), all under
 	 * render_mutex. So write them under it too.
@@ -40201,7 +40200,7 @@ comp_d3d11_service_get_client_window_metrics(struct xrt_system_compositor *xsysc
 	}
 	if (pipeline_always_on(sys) && !placed_tile) {
 		// SELF (present-owner) resolves through the same call: its window is
-		// `render.weave_hwnd`, which the HWND resolution there now considers.
+		// the window's `weave_hwnd`, which the HWND resolution there now considers.
 		if (c->presenter == PRESENTER_APP_HWND || c->presenter == PRESENTER_CLIENT_TEXTURE ||
 		    c->presenter == PRESENTER_SELF) {
 			if (comp_d3d11_service_get_client_app_window_metrics(xsysc, xc, out_metrics)) {
