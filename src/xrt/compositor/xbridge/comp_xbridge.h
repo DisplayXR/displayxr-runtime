@@ -929,6 +929,14 @@ struct comp_copy_wait_stats;
 bool
 comp_xbridge_wait_copy(struct comp_xbridge *xb, uint64_t seq, uint64_t budget_ns, uint64_t *out_waited_ns);
 
+//! From now on, time when every frame's copy lands (the wake delay's ready time).
+void
+comp_xbridge_time_landings(struct comp_xbridge *xb);
+
+//! When the copy of frame @p seq landed on the output device (os_monotonic); 0 = not yet, or not timed.
+uint64_t
+comp_xbridge_get_landed_ns(struct comp_xbridge *xb, uint64_t seq);
+
 //! #2337: the caller's counters for the `copy wait` log line; the bridge only prints them.
 struct comp_copy_wait_stats *
 comp_xbridge_copy_wait_stats(struct comp_xbridge *xb);

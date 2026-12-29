@@ -16,6 +16,7 @@
 #include "hub_d3d11/comp_hub_d3d11.h"
 #include "comp_vk_native_swapchain.h"
 #include "comp_vk_native_target.h"
+#include "util/comp_wake_pace_session.h"
 #include "comp_vk_native_renderer.h"
 #include "comp_vk_native_alpha_probe.h"
 #include "comp_vk_native_segments.h"
@@ -829,6 +830,9 @@ struct comp_vk_native_compositor
 
 	//! Current frame ID.
 	int64_t frame_id;
+
+	//! The adaptive wake delay (DXR_WAKE_DELAY): how much later wait_frame wakes the app.
+	struct comp_wake_session wake;
 
 	//! Display refresh rate in Hz.
 	float display_refresh_rate;
@@ -2840,11 +2844,12 @@ vk_compositor_predict_frame(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
+//! wait_frame without the wake delay: paces the app where that is due, and promises the display time.
 static xrt_result_t
-vk_compositor_wait_frame(struct xrt_compositor *xc,
-                          int64_t *out_frame_id,
-                          int64_t *out_predicted_display_time_ns,
-                          int64_t *out_predicted_display_period_ns)
+vk_compositor_promise_frame(struct xrt_compositor *xc,
+                            int64_t *out_frame_id,
+                            int64_t *out_predicted_display_time_ns,
+                            int64_t *out_predicted_display_period_ns)
 {
 	struct comp_vk_native_compositor *c = vk_comp(xc);
 
@@ -2994,6 +2999,22 @@ vk_compositor_wait_frame(struct xrt_compositor *xc,
 	c->last_display_time_ns = (uint64_t)*out_predicted_display_time_ns;
 
 	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+vk_compositor_wait_frame(struct xrt_compositor *xc,
+                         int64_t *out_frame_id,
+                         int64_t *out_predicted_display_time_ns,
+                         int64_t *out_predicted_display_period_ns)
+{
+	struct comp_vk_native_compositor *c = vk_comp(xc);
+	const xrt_result_t xret = vk_compositor_promise_frame(xc, out_frame_id, out_predicted_display_time_ns,
+	                                                      out_predicted_display_period_ns);
+	if (xret == XRT_SUCCESS) {
+		// The display time is promised and no lock is held.
+		comp_wake_session_wait(&c->wake, *out_frame_id, c->repaint.partition.next_release_ns != 0);
+	}
+	return xret;
 }
 
 static xrt_result_t
@@ -14879,6 +14900,32 @@ vk_compositor_layer_commit_locked(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
+//! The wake delay's end-of-frame note. Caller holds c->mutex.
+static void
+vk_wake_frame_end_locked(struct comp_vk_native_compositor *c)
+{
+	if (!c->wake.on) {
+		return;
+	}
+	struct comp_wake_pace_weave w = {0};
+	bool timed = false;
+	if (c->target != NULL) {
+		timed = comp_vk_native_target_take_wake_weave(c->target, &w);
+	}
+#ifdef XRT_OS_WINDOWS
+	else if (c->split != NULL) {
+		timed = comp_hub_d3d11_take_wake_weave(c->split, &w);
+	}
+#endif
+	const struct comp_wake_pace_diag diag =
+	    comp_wake_session_commit(&c->wake, c->layer_accum.data.frame_id, timed ? &w : NULL);
+#ifdef XRT_OS_WINDOWS
+	comp_hub_d3d11_set_wake_diag(c->split, &diag);
+#else
+	(void)diag;
+#endif
+}
+
 /*!
  * #868 locking wrapper. Serialises the whole frame path against the repaint
  * replay, so the app's queue submits, the vendor weave and the present are
@@ -14994,6 +15041,7 @@ vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t
 	c->repaint.app_frame_in_progress = false;
 	c->repaint.app_submit_window = false;
 	if (!lock_released) {
+		vk_wake_frame_end_locked(c);
 		os_mutex_unlock(&c->mutex);
 	}
 
@@ -15302,6 +15350,8 @@ vk_compositor_destroy(struct xrt_compositor *xc)
 
 	// Note: we do NOT destroy the VkDevice — it belongs to the app.
 	// vk_bundle cleanup is minimal (just mutexes).
+
+	comp_wake_session_fini(&c->wake);
 
 	// #868: last, after the repaint thread has been joined above.
 	os_cond_destroy(&c->weave_cond);
@@ -17480,6 +17530,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	}
 #endif
 
+	comp_wake_session_init(&c->wake, "vk");
 	*out_xc = &c->base;
 
 	U_LOG_I("VK native compositor created successfully (%ux%u)",
@@ -17507,6 +17558,7 @@ comp_vk_native_compositor_get_eye_positions_at(struct xrt_compositor *xc,
                                                struct xrt_eye_positions *out_eye_pos)
 {
 	struct comp_vk_native_compositor *c = vk_comp(xc);
+	comp_wake_session_locate(&c->wake); // xrLocateViews is the only caller
 	return vk_dp_eyes_at(c, target_ns, out_eye_pos) && out_eye_pos->valid;
 }
 

@@ -438,6 +438,21 @@ enum comp_vk_native_target_surface_state
 enum comp_vk_native_target_surface_state
 comp_vk_native_target_sync_surface(struct comp_vk_native_target *target);
 
+struct comp_wake_pace_weave;
+
+/*!
+ * The app frame that just ended, for its session's wake delay
+ * (util/comp_wake_pace.h). Once per app frame, compositor lock held. The weave
+ * wait here is the pacing in the image acquire; the ready time is the arrival at
+ * it.
+ *
+ * @return false where no such wait runs (every platform but Windows, and a
+ *         Windows chain with neither the bridge's waitable nor
+ *         VK_KHR_present_wait).
+ */
+bool
+comp_vk_native_target_take_wake_weave(struct comp_vk_native_target *target, struct comp_wake_pace_weave *out);
+
 #ifdef XRT_OS_ANDROID
 struct vk_bundle;
 

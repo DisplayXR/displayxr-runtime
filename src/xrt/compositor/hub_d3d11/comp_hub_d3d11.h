@@ -1377,6 +1377,28 @@ comp_hub_d3d11_get_predicted_lookahead_ns(struct comp_hub_d3d11 *split);
 void
 comp_hub_d3d11_mark_wait_frame(struct comp_hub_d3d11 *split);
 
+struct comp_wake_pace_weave;
+struct comp_wake_pace_diag;
+
+/*!
+ * The app frame that just ended, for its session's wake delay
+ * (util/comp_wake_pace.h). Once per app frame, at the end of the tier's
+ * layer_commit, compositor lock held.
+ *
+ * Its ready time: across adapters, when this frame's copy landed on the output
+ * device; on DIRECT ingress, when the producer's fence completed; on a
+ * keyed-mutex deposit, whose producer waits for its GPU before the submit, the
+ * arrival at the weave wait.
+ *
+ * @return false on a route without a weave wait (the client presents).
+ */
+bool
+comp_hub_d3d11_take_wake_weave(struct comp_hub_d3d11 *split, struct comp_wake_pace_weave *out);
+
+//! The session's wake delay, for the `[RENDER]` line.
+void
+comp_hub_d3d11_set_wake_diag(struct comp_hub_d3d11 *split, const struct comp_wake_pace_diag *diag);
+
 //! Packed LUID (HighPart<<32 | LowPart) of the hub's own device, for the placement line.
 uint64_t
 comp_hub_d3d11_get_hub_luid(struct comp_hub_d3d11 *split);
