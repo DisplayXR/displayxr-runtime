@@ -418,6 +418,14 @@ jobs:
         if: needs.DetectChanges.outputs.docs_only != 'true'
         run: ./scripts/build_linux.sh --service
 
+      - name: Weave window unit tests (ADR-067)
+        # The service handler's POSIX framing and the entry points over it. The
+        # Windows job's ctest runs the D3D11 service's.
+        if: needs.DetectChanges.outputs.docs_only != 'true'
+        run: |
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R "^tests_(ipc_weave_window_locate|oxr_weave_window|weave_segments|ipc_app_group)$"
+
   # Build the ONE runtime .deb — the CI-published asset the Linux meta-bundle
   # fetches (#781 Phase 3). Runs on every PR too so a broken
   # package_deb_linux.sh is caught before release; DebRelease below attaches it

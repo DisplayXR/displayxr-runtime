@@ -15,6 +15,7 @@
 #include "util/u_pretty_print.h"
 #include "util/u_visibility_mask.h"
 #include "util/u_trace_marker.h"
+#include "util/u_mono_auto_2d.h" // u_mono_auto_2d_keep_eye_set
 #include "util/u_canvas.h" // XR_DXR_display_zones P5: zone-scoped locate rebase
 #include "util/u_snap_grid.h" // XR_DXR_weave v11: bulk grid snap (#1723)
 #include "util/u_weave_rect_parts.h" // ADR-047 Amendment 4 addendum: per-screen element views
@@ -889,6 +890,28 @@ ipc_view_rig_zone_rect(const struct ipc_view_rig_info *rig, struct xrt_rect *sto
 }
 
 /*!
+ * XR_DXR_weave v27: a weave window's views are the 3D mode's (the client forwards
+ * its count), whatever the display does now. In 2D a display processor may answer
+ * with one centred eye, or coincident ones: make a set around it again. Distinct
+ * eyes are left as they are.
+ */
+XRT_MAYBE_UNUSED static void
+ipc_weave_window_eye_set(const struct ipc_view_rig_info *rig,
+                         const struct xrt_vec3 *eye_relation,
+                         struct xrt_eye_positions *eyes)
+{
+	uint32_t want = rig != NULL ? rig->render_view_count : 0;
+	if (want < 2 || !eyes->valid) {
+		return;
+	}
+	if (eyes->count > 1 && eyes->count < want) {
+		want = eyes->count; // a tracked pair under a mode with more views stays a pair
+	}
+	const float ipd = (eye_relation != NULL && eye_relation->x > 0.0f) ? eye_relation->x : 0.063f;
+	(void)u_mono_auto_2d_keep_eye_set(eyes, want, ipd);
+}
+
+/*!
  * XR_DXR_view_rig spec 4 (#2189): record in the rig reply the canvas this
  * locate's eyes were rebased by and the physical display plane, so the client
  * maps rig-scoped hand joints into the same frame as these views.
@@ -1150,6 +1173,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 	    weave_window_id != 0 && !ics->fixed_viewer &&
 	    comp_d3d11_service_weave_window_get_eyes(xc, weave_window_id, at_timestamp_ns, &window_eyes) &&
 	    window_eyes.valid && window_eyes.count > 0;
+	if (have_window_eyes) {
+		ipc_weave_window_eye_set(rig, fallback_eye_relation, &window_eyes);
+	}
 
 	// Get eye positions from SR weaver (currently 2 eyes; array for future N-view)
 	struct xrt_vec3 raw_eyes[XRT_MAX_VIEWS] = {0};
@@ -1508,6 +1534,9 @@ ipc_try_get_sr_view_poses(volatile struct ipc_client_state *ics,
 		if (fixed_viewer) {
 			// XR_DXR_display_info v25: that screen's nominal viewer.
 			ipc_fixed_viewer_eyes(fallback_eye_relation, zone_screen.nominal_viewer_z_m, &zone_screen.eyes);
+		}
+		if (weave_window_id != 0) {
+			ipc_weave_window_eye_set(rig, fallback_eye_relation, &zone_screen.eyes);
 		}
 		const struct xrt_eye_positions *ze = &zone_screen.eyes;
 		const uint32_t zn = ze->count < XRT_MAX_VIEWS ? ze->count : XRT_MAX_VIEWS;
@@ -2601,6 +2630,9 @@ ipc_try_get_oop_view_poses(volatile struct ipc_client_state *ics,
 		have_dp_eyes = !ics->fixed_viewer &&
 		               multi_compositor_get_eye_positions_at(mc, at_timestamp_ns, &eyes) && eyes.valid &&
 		               eyes.count > 0;
+	}
+	if (have_dp_eyes && weave_window_id != 0) {
+		ipc_weave_window_eye_set(rig, fallback_eye_relation, &eyes);
 	}
 	if (have_dp_eyes) {
 		head_eye_count = (eyes.count < XRT_MAX_VIEWS) ? eyes.count : XRT_MAX_VIEWS;

@@ -1441,6 +1441,14 @@ viewer. A locate does not wait for the weave calls of another thread and does no
 they are about. If the service refuses the locate, it reports `XR_ERROR_RUNTIME_FAILURE`; it never
 returns the views of something else. Without a select the views are the session's, as before v27.
 
+**Always the 3D mode's views.** A locate with a select returns the views of the display's 3D mode,
+whatever mode is active and whatever the lens does. The rendering mode is the content recipe and the
+lens is separate (ADR-028). `XrViewActivityStateDXR` reports the 3D mode's count too. So the app keeps
+rendering and submitting its windows the same way while the user, or a workspace controller, has
+chosen 2D; the service then shows them flat. If a display processor reports one centred eye in 2D, the
+service places the views around it at the nominal eye distance. On a display without a 3D mode the
+views follow the active mode, as in any locate.
+
 **One rendering-mode table per session.** `xrEnumerateDisplayRenderingModesDXR` tells a session with
 several windows the table of its oldest window that is being woven. Submitting for another window does
 not change it.

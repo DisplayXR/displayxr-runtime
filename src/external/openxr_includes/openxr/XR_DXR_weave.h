@@ -1540,7 +1540,8 @@ typedef struct XrWeaveWindowCreateInfoDXR {
  * - XrWeaveBindWindowInfoDXR: new geometry for that window. @c windowHandle must
  *   be NULL or the handle the object was created with; it never re-binds.
  * - XrWeaveSnapGridInfoDXR: REQUIRED on a session with window objects.
- * - XrViewLocateInfo: frame the views for that window.
+ * - XrViewLocateInfo: frame the views for that window. They are always the views
+ *   of the display's 3D mode, also while the display shows 2D.
  *
  * On a session without window objects it reports XR_ERROR_VALIDATION_FAILURE. A
  * destroyed window, or one of another session, reports XR_ERROR_HANDLE_INVALID.
