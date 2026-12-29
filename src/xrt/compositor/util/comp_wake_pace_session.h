@@ -14,6 +14,10 @@
  * held. The promise does not move: it is `wait_frame`'s own time plus the
  * measured wait_frame -> weave span (#867), and that span is measured from
  * before the sleep.
+ *
+ * In the service the app sleeps in its own process. There `predict_frame` calls
+ * @ref comp_wake_session_decide and returns the delay as part of the wake time,
+ * and `mark_frame` calls @ref comp_wake_session_woke.
  */
 
 #pragma once
@@ -40,6 +44,11 @@ struct comp_wake_session
 	struct os_mutex mutex;
 	struct os_precise_sleeper sleeper;
 	struct comp_wake_pace pace;
+	//! @name The wake asked for by the last @ref comp_wake_session_decide.
+	//! @{
+	int64_t planned_id;
+	uint64_t planned_ns;
+	//! @}
 };
 
 static inline bool
@@ -62,6 +71,8 @@ comp_wake_session_init(struct comp_wake_session *ws, const char *tier)
 	os_mutex_init(&ws->mutex);
 	os_precise_sleeper_init(&ws->sleeper);
 	comp_wake_pace_init(&ws->pace, max_us > 0 ? (uint64_t)max_us * 1000 : 0);
+	ws->planned_id = 0;
+	ws->planned_ns = 0;
 }
 
 static inline void
@@ -126,15 +137,29 @@ comp_wake_session_commit(struct comp_wake_session *ws, int64_t frame_id, const s
 	return d;
 }
 
-//! Sleep the wake delay of @p frame_id, if any. Hold no lock.
-static inline void
-comp_wake_session_wait(struct comp_wake_session *ws, int64_t frame_id, bool app_paced)
+//! What @ref comp_wake_session_decide says about the frame to come.
+struct comp_wake_session_plan
 {
+	uint64_t delay_ns;
+	uint64_t cost_p50_ns; //!< wake to ready, usually; 0 = not measured yet
+	bool in_step;         //!< no other frame of the app is still under way
+};
+
+//! Decide and log the wake delay of @p frame_id at @p now_ns, without sleeping.
+static inline struct comp_wake_session_plan
+comp_wake_session_decide(struct comp_wake_session *ws, int64_t frame_id, uint64_t now_ns, bool app_paced)
+{
+	struct comp_wake_session_plan plan = {0, 0, false};
 	if (!ws->on) {
-		return;
+		return plan;
 	}
 	os_mutex_lock(&ws->mutex);
-	const struct comp_wake_pace_result r = comp_wake_pace_decide(&ws->pace, os_monotonic_get_ns(), app_paced);
+	const struct comp_wake_pace_result r = comp_wake_pace_decide(&ws->pace, now_ns, app_paced);
+	ws->planned_id = frame_id;
+	ws->planned_ns = now_ns + r.delay_ns;
+	plan.delay_ns = r.delay_ns;
+	plan.cost_p50_ns = ws->pace.p50_ns;
+	plan.in_step = ws->pace.waited_id == ws->pace.ended_id;
 	const double p50_ms = (double)ws->pace.p50_ns / 1e6;
 	const double p95_ms = (double)ws->pace.p95_ns / 1e6;
 	const uint32_t backoffs = ws->pace.backoffs;
@@ -168,9 +193,37 @@ comp_wake_session_wait(struct comp_wake_session *ws, int64_t frame_id, bool app_
 		break;
 	case COMP_WAKE_PACE_EVENT_NONE: break;
 	}
+	return plan;
+}
 
-	if (r.delay_ns > 0) {
-		os_precise_sleeper_nanosleep(&ws->sleeper, (int32_t)r.delay_ns);
+/*!
+ * The app sleeps elsewhere and was woken for @p frame_id at @p now_ns. A wake
+ * later than the one asked for is part of what a frame costs: the delay has to
+ * leave room for it.
+ */
+static inline void
+comp_wake_session_woke(struct comp_wake_session *ws, int64_t frame_id, uint64_t now_ns)
+{
+	if (!ws->on) {
+		return;
+	}
+	os_mutex_lock(&ws->mutex);
+	const bool late = ws->planned_id == frame_id && now_ns > ws->planned_ns;
+	comp_wake_pace_woke(&ws->pace, frame_id, late ? ws->planned_ns : now_ns);
+	os_mutex_unlock(&ws->mutex);
+}
+
+//! Sleep the wake delay of @p frame_id, if any. Hold no lock.
+static inline void
+comp_wake_session_wait(struct comp_wake_session *ws, int64_t frame_id, bool app_paced)
+{
+	if (!ws->on) {
+		return;
+	}
+	const struct comp_wake_session_plan plan =
+	    comp_wake_session_decide(ws, frame_id, os_monotonic_get_ns(), app_paced);
+	if (plan.delay_ns > 0) {
+		os_precise_sleeper_nanosleep(&ws->sleeper, (int32_t)plan.delay_ns);
 	}
 
 	os_mutex_lock(&ws->mutex);
