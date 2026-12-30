@@ -413,6 +413,10 @@ struct comp_vk_native_compositor
 	//! Read only by the deposit's same-adapter sync rung.
 	bool app_keyed_mutex;
 
+	//! Desktop Linux: COMP_VK_NATIVE_PRESENT_TIMING_* bits — what the runtime
+	//! enabled on the app's device for true present times (enable2 only).
+	uint32_t app_present_timing;
+
 	//! Accumulated layers for the current frame.
 	struct comp_layer_accum layer_accum;
 
@@ -2836,6 +2840,10 @@ vk_compositor_predict_frame(struct xrt_compositor *xc,
 		*out_predicted_display_time_ns = (int64_t)c->last_display_time_ns + 1;
 	}
 	c->last_display_time_ns = (uint64_t)*out_predicted_display_time_ns;
+	if (c->target != NULL) {
+		// #867: scored against the time this frame really lights (desktop Linux).
+		comp_vk_native_target_note_predicted_display(c->target, *out_predicted_display_time_ns);
+	}
 
 	return XRT_SUCCESS;
 }
@@ -2992,6 +3000,10 @@ vk_compositor_wait_frame(struct xrt_compositor *xc,
 		*out_predicted_display_time_ns = (int64_t)c->last_display_time_ns + 1;
 	}
 	c->last_display_time_ns = (uint64_t)*out_predicted_display_time_ns;
+	if (c->target != NULL) {
+		// #867: scored against the time this frame really lights (desktop Linux).
+		comp_vk_native_target_note_predicted_display(c->target, *out_predicted_display_time_ns);
+	}
 
 	return XRT_SUCCESS;
 }
@@ -6188,6 +6200,11 @@ vk_linux_apply_not_1to1(struct comp_vk_native_compositor *c, bool not_1to1)
 	}
 	c->linux_surface_not_1to1 = not_1to1;
 	vk_linux_apply_hold(c);
+	if (c->target != NULL) {
+		// The weave mode flips and the desktop reconfigures: feedback pacing
+		// must not judge slips across it.
+		comp_vk_native_target_note_surface_change(c->target);
+	}
 }
 
 /*!
@@ -9630,7 +9647,26 @@ vk_dp_weave_and_present(struct comp_vk_native_compositor *c,
 				 * value: loose enough never to clip a real slow frame,
 				 * tight enough to catch a correlation that has gone wrong.
 				 */
-				const uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+				uint64_t horizon_ns = comp_vk_native_target_weave_to_scanout_ns(c->target);
+#ifdef XRT_OS_LINUX_DESKTOP
+				/*
+				 * The residual above describes the PREVIOUS frame: a
+				 * backward-looking horizon, one vsync off whenever this
+				 * weave lands on a different vsync than that one did. On
+				 * desktop Linux the target now predicts the vsync THIS
+				 * weave will hit from its own present times (present
+				 * timing / wp_presentation) — the forward horizon #2998
+				 * publishes on Windows. The measured residual stays the
+				 * fallback until the prediction is learned, and is what
+				 * DXR_WEAVE_PRESENT_FEEDBACK=0 publishes.
+				 */
+				{
+					const uint64_t forward_ns = comp_vk_native_target_forward_scanout_ns(c->target);
+					if (forward_ns != 0) {
+						horizon_ns = forward_ns;
+					}
+				}
+#endif
 				const uint64_t horizon_max_ns = 200 * U_TIME_1MS_IN_NS;
 				if (horizon_ns > horizon_max_ns) {
 					// Lifecycle-rare by construction; never per frame.
@@ -16181,6 +16217,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
                                  bool app_timeline_semaphores,
                                  bool app_keyed_mutex,
                                  bool app_created_device,
+                                 uint32_t app_present_timing,
                                  const struct comp_texture_target_info *texture_target,
                                  struct xrt_compositor_native **out_xc)
 {
@@ -16215,6 +16252,7 @@ comp_vk_native_compositor_create(struct xrt_device *xdev,
 	// changing it would move behaviour on the flag-off path.
 	c->app_timeline_semaphores = app_timeline_semaphores;
 	c->app_keyed_mutex = app_keyed_mutex;
+	c->app_present_timing = app_present_timing;
 	c->hardware_display_3d = true;
 #ifdef XRT_OS_LINUX_DESKTOP
 	u_display_mode_hold_init(&c->display_mode_hold, true); // sessions begin 3D
@@ -19695,6 +19733,10 @@ comp_vk_native_compositor_set_wayland_surface_geometry(struct xrt_compositor *xc
 	if (refresh_mhz > 0) {
 		c->wayland_handle.refresh_mhz = refresh_mhz;
 	}
+	if (changed && c->target != NULL) {
+		// A configure (resize / fullscreen toggle): feedback pacing settles.
+		comp_vk_native_target_note_surface_change(c->target);
+	}
 	os_mutex_unlock(&c->mutex);
 
 	// Lifecycle event (the app's toplevel was resized), never per frame — the
@@ -20157,6 +20199,12 @@ uint32_t
 comp_vk_native_compositor_get_queue_family(struct comp_vk_native_compositor *c)
 {
 	return c->queue_family_index;
+}
+
+uint32_t
+comp_vk_native_compositor_get_present_timing(struct comp_vk_native_compositor *c)
+{
+	return c->app_present_timing;
 }
 
 

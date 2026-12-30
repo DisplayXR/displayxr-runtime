@@ -154,6 +154,25 @@ samples without `vsync`, counts `discarded` / `SKIP`, refuses a feed whose times
 logs one `#902: <source> feed — …` line per state change. `DXR_VK_PRESENT_FEEDBACK=0` turns the
 feeder off.
 
+**True present times and the forward horizon (desktop Linux, vk_native).** Where the app's device
+carries `VK_EXT_present_timing` + `VK_KHR_present_id2` — the runtime enables them, with
+`VK_KHR_calibrated_timestamps` and the instance's `VK_KHR_get_surface_capabilities2`, on the
+devices it builds (vulkan_enable2, `oxr_vulkan.c`) — and the surface reports
+`IMAGE_FIRST_PIXEL_OUT` (a Wayland surface on Mesa does; X11 does not), every counted present asks
+for that stage and `vkGetPastPresentationTimingEXT` drains it each frame, converted to
+`CLOCK_MONOTONIC` through calibrated timestamps when the driver reports a swapchain-local domain.
+Measured on Mesa/Intel under GNOME: equal to `wp_presentation`'s presented time to the ns, 146/146
+frames. While live it is the timestamp of the `#206` residual; the grid keeps its `wp_presentation`
+/ X11 Present feed (vsync flag, vblank counter). One `#206: present timing (VK_EXT_present_timing)
+— …` line per state change; `DXR_VK_PRESENT_TIMING=0` turns it off. The DP's
+`set_predicted_scanout` now carries the **forward** horizon — the vsync this weave is predicted to
+hit, from `util/comp_weave_present_feedback.h` (the grid predictor, as on the Windows present-owner
+routes: `DXR_WEAVE_PF_QUEUE=1` queue, `DXR_WEAVE_PF_GRID=0` median) fed by those present times
+(else `wp_presentation`'s) — instead of the last frame's measured residual, which stays the
+fallback until the grid is learned and moves to `set_frame_timing`. `DXR_WEAVE_PRESENT_FEEDBACK=0`
+publishes the measured residual again. `XRT_LOG=info` adds two `#206: [vk_native] …` summary lines
+every 5 s (exact/late/early per predictor).
+
 **Measured (Intel, GNOME, 60 Hz, window 1:1 on the panel, #2068):** the present_wait tier costs
 nothing (59.2–60.0 presents/s on vs 59.4–60.0 with `DXR_LATE_WEAVE=0`, Unity). The grid tier at
 the fixed 1.5 ms margin cost a quarter of the frames (40.5–43.4 vs 52.9–56.7, native enable1

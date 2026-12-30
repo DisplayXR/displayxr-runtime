@@ -363,6 +363,25 @@ oxr_vk_native_compositor_supported(struct oxr_system *sys, void *window_handle)
 
 #ifdef XRT_HAVE_VK_NATIVE_COMPOSITOR
 
+/*!
+ * Desktop Linux true present times: what oxr_vulkan.c enabled on the device it
+ * built (vulkan_enable2). Under enable1 the app built the device and nothing
+ * can be read back, so 0 — the compositor keeps the wp_presentation / X11
+ * Present feed only.
+ */
+static uint32_t
+oxr_vk_present_timing_bits(const struct oxr_system *sys)
+{
+	uint32_t bits = 0;
+	if (sys->inst->extensions.KHR_vulkan_enable2 && sys->vk.present_timing_enabled) {
+		bits |= COMP_VK_NATIVE_PRESENT_TIMING_ENABLED;
+		if (sys->vk.calibrated_timestamps_enabled) {
+			bits |= COMP_VK_NATIVE_PRESENT_TIMING_CALIBRATED;
+		}
+	}
+	return bits;
+}
+
 // Forward declaration — use VK native swapchain create
 extern XrResult
 oxr_swapchain_vk_create(struct oxr_logger *log,
@@ -644,6 +663,9 @@ oxr_session_populate_vk_native(struct oxr_logger *log,
 	    // (the weave-thread ownership is decided there), not only at the
 	    // set_vk_device_origin call below.
 	    !sys->inst->extensions.KHR_vulkan_enable2,
+	    // Desktop Linux true present times: only the enable2 path knows what
+	    // the device carries (the runtime built it, oxr_vulkan.c).
+	    oxr_vk_present_timing_bits(sess->sys),
 	    &tt_info,
 	    &xcn);
 	if (xret != XRT_SUCCESS) {

@@ -313,6 +313,20 @@ static const char *required_vk_instance_extensions[] = {
 #endif
 };
 
+/*
+ * Linux present timing (VK_EXT_present_timing + VK_KHR_present_id2): the VK
+ * native compositor reads each present's IMAGE_FIRST_PIXEL_OUT time from the
+ * driver (comp_vk_native_target.cpp) and turns it into the #206 forward
+ * horizon. It needs the surface query (VK_KHR_get_surface_capabilities2) on
+ * the instance and, where the driver reports times in a swapchain-local
+ * domain, VK_KHR_calibrated_timestamps on the device. Compiled only against
+ * Vulkan headers that carry all four (not Ubuntu 22.04's).
+ */
+#if defined(XRT_OS_LINUX_DESKTOP) && defined(VK_EXT_present_timing) && defined(VK_KHR_present_id2) &&                  \
+    defined(VK_KHR_calibrated_timestamps) && defined(VK_KHR_get_surface_capabilities2)
+#define OXR_VK_HAVE_PRESENT_TIMING 1
+#endif
+
 static const char *optional_vk_instance_extensions[] = {
 #if defined(VK_EXT_debug_utils)
     VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
@@ -323,6 +337,10 @@ static const char *optional_vk_instance_extensions[] = {
     // requested. Availability-checked, so an ICD without Wayland WSI degrades to
     // a clear error at xrCreateSession for a Wayland binding only.
     VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+#endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+    // Present timing: the per-surface support query (VkPresentTimingSurfaceCapabilitiesEXT).
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
 #endif
 };
 
@@ -549,6 +567,18 @@ static const char *optional_device_extensions[] = {
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
 #endif
 
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+    // Desktop Linux: true present times (#206 forward horizon). The VK native
+    // compositor asks each present for IMAGE_FIRST_PIXEL_OUT and reads it back
+    // with vkGetPastPresentationTimingEXT; the features are chained below when
+    // supported. Calibrated timestamps convert a swapchain-local time domain to
+    // CLOCK_MONOTONIC. Without them the wp_presentation / X11 Present feed
+    // stays the only source, exactly as before.
+    VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+    VK_EXT_PRESENT_TIMING_EXTENSION_NAME,
+    VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+#endif
+
 #if defined(VK_KHR_win32_keyed_mutex) && defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
     // ADR-039 same-adapter deposit sync: on drivers that cannot import a
     // D3D12_FENCE timeline semaphore (Intel iGPU), the VK side of the
@@ -758,6 +788,9 @@ oxr_vk_create_vulkan_instance(struct oxr_logger *log,
 #if defined(VK_EXT_debug_utils)
 	bool debug_utils_enabled = false;
 #endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	bool surface_caps2_enabled = false;
+#endif
 
 	for (uint32_t i = 0; i < ARRAY_SIZE(optional_vk_instance_extensions); i++) {
 
@@ -771,6 +804,11 @@ oxr_vk_create_vulkan_instance(struct oxr_logger *log,
 #if defined(VK_EXT_debug_utils)
 		if (strcmp(optional_vk_instance_extensions[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
 			debug_utils_enabled = true;
+		}
+#endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+		if (strcmp(optional_vk_instance_extensions[i], VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0) {
+			surface_caps2_enabled = true;
 		}
 #endif
 	}
@@ -891,6 +929,11 @@ oxr_vk_create_vulkan_instance(struct oxr_logger *log,
 #if defined(VK_EXT_debug_utils)
 	if (*vulkanResult == VK_SUCCESS) {
 		sys->vk.debug_utils_enabled = debug_utils_enabled;
+	}
+#endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	if (*vulkanResult == VK_SUCCESS) {
+		sys->vk.surface_caps2_enabled = surface_caps2_enabled;
 	}
 #endif
 
@@ -1098,6 +1141,11 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 	bool present_id_in_list = false;
 	bool present_wait_in_list = false;
 #endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	bool present_id2_in_list = false;
+	bool present_timing_in_list = false;
+	bool calibrated_in_list = false;
+#endif
 
 	for (uint32_t i = 0; i < ARRAY_SIZE(optional_device_extensions); i++) {
 		// Empty list or a not supported extension.
@@ -1105,6 +1153,15 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 		    !vk_check_extension(props, prop_count, optional_device_extensions[i])) {
 			continue;
 		}
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+		// VK_KHR_present_id2 (and so present timing) depends on
+		// VK_KHR_get_surface_capabilities2 on the INSTANCE.
+		if (!sys->vk.surface_caps2_enabled &&
+		    (strcmp(optional_device_extensions[i], VK_KHR_PRESENT_ID_2_EXTENSION_NAME) == 0 ||
+		     strcmp(optional_device_extensions[i], VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0)) {
+			continue;
+		}
+#endif
 
 		u_string_list_append_unique(device_extension_list, optional_device_extensions[i]);
 
@@ -1133,6 +1190,17 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 		}
 		if (strcmp(optional_device_extensions[i], VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0) {
 			present_wait_in_list = true;
+		}
+#endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+		if (strcmp(optional_device_extensions[i], VK_KHR_PRESENT_ID_2_EXTENSION_NAME) == 0) {
+			present_id2_in_list = true;
+		}
+		if (strcmp(optional_device_extensions[i], VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0) {
+			present_timing_in_list = true;
+		}
+		if (strcmp(optional_device_extensions[i], VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) {
+			calibrated_in_list = true;
 		}
 #endif
 	}
@@ -1173,6 +1241,25 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 		present_id_info.pNext = physical_device_features.pNext;
 		present_wait_info.pNext = &present_id_info;
 		physical_device_features.pNext = &present_wait_info;
+	}
+#endif
+
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	VkPhysicalDevicePresentId2FeaturesKHR present_id2_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+	    .pNext = NULL,
+	    .presentId2 = VK_FALSE,
+	};
+	VkPhysicalDevicePresentTimingFeaturesEXT present_timing_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+	    .pNext = NULL,
+	    .presentTiming = VK_FALSE,
+	};
+
+	if (present_id2_in_list && present_timing_in_list) {
+		present_id2_info.pNext = physical_device_features.pNext;
+		present_timing_info.pNext = &present_id2_info;
+		physical_device_features.pNext = &present_timing_info;
 	}
 #endif
 
@@ -1332,6 +1419,35 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 	}
 #endif
 
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	// Present timing: enable presentId2 + presentTiming (feedback only — the
+	// absolute/relative scheduling features stay off) when the device has
+	// them. An app that chained its own struct keeps its choice; then the
+	// compositor only uses the extension if that choice enabled it, which it
+	// cannot read back, so it is not used (present_timing_ok stays false).
+	VkPhysicalDevicePresentId2FeaturesKHR present_id2_enable = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+	    .pNext = NULL,
+	    .presentId2 = VK_TRUE,
+	};
+	VkPhysicalDevicePresentTimingFeaturesEXT present_timing_enable = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+	    .pNext = NULL,
+	    .presentTiming = VK_TRUE,
+	};
+	bool present_timing_ok = false;
+	if (present_id2_info.presentId2 && present_timing_info.presentTiming &&
+	    vk_find_struct_in_chain((VkBaseInStructure *)&modified_info,
+	                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR) == NULL &&
+	    vk_find_struct_in_chain((VkBaseInStructure *)&modified_info,
+	                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT) == NULL) {
+		present_id2_enable.pNext = (void *)modified_info.pNext;
+		present_timing_enable.pNext = &present_id2_enable;
+		modified_info.pNext = &present_timing_enable;
+		present_timing_ok = true;
+	}
+#endif
+
 	*vulkanResult = CreateDevice(physical_device, &modified_info, createInfo->vulkanAllocator, vulkanDevice);
 
 	// #868: the rewritten queue arrays are only read by CreateDevice above.
@@ -1363,6 +1479,10 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 		oxr_slog(&slog, "\n\tpresentId/presentWait: %s (late-weave pacing)",
 		         (present_id_info.presentId && present_wait_info.presentWait) ? "true" : "false");
 #endif
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+		oxr_slog(&slog, "\n\tpresentId2/presentTiming: %s (true present times; calibrated timestamps %s)",
+		         present_timing_ok ? "true" : "false", calibrated_in_list ? "true" : "false");
+#endif
 		oxr_slog(&slog, "\n\textensions:");
 		for (uint32_t i = 0; i < modified_info.enabledExtensionCount; i++) {
 			oxr_slog(&slog, "\n\t\t%s", modified_info.ppEnabledExtensionNames[i]);
@@ -1389,6 +1509,13 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 #ifdef VK_KHR_image_format_list
 	if (*vulkanResult == VK_SUCCESS) {
 		sys->vk.image_format_list_enabled = image_format_list_enabled;
+	}
+#endif
+
+#ifdef OXR_VK_HAVE_PRESENT_TIMING
+	if (*vulkanResult == VK_SUCCESS) {
+		sys->vk.present_timing_enabled = present_timing_ok && sys->vk.surface_caps2_enabled;
+		sys->vk.calibrated_timestamps_enabled = calibrated_in_list;
 	}
 #endif
 
