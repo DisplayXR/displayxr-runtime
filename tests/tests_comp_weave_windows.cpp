@@ -1460,18 +1460,20 @@ TEST_CASE("weave window create: a refusal is logged once per session and reason"
 
 namespace {
 const bool PRESENT_OWNER = true, NO_OBJECTS = false, NO_WORKSPACE = false, HAS_DP = true;
+//! The asker is a present-owner itself (or has no session); an ordinary client is not.
+const bool ASKER_PO = true, ASKER_ORDINARY = false;
 } // namespace
 
 TEST_CASE("weave eye cross: outside a workspace a present-owner's own implicit weave DP answers its locates")
 {
 	struct comp_weave_eye_cand c[] = {
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE, ASKER_PO),
 	};
 	REQUIRE(comp_weave_eye_cross_pick(c, 1, -1).from == COMP_WEAVE_EYE_FROM_OWN);
 	// Its own first, also while another session weaves too.
 	struct comp_weave_eye_cand two[] = {
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE, ASKER_PO),
 	};
 	REQUIRE(comp_weave_eye_cross_pick(two, 2, 0).from == COMP_WEAVE_EYE_FROM_OWN);
 }
@@ -1481,14 +1483,14 @@ TEST_CASE("weave eye cross: the session that only locates is answered by the imp
 	// The browser without window objects: the locating session has no display
 	// processor of its own, the weaving session has one on its window.
 	struct comp_weave_eye_cand c[] = {
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE),
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE, ASKER_PO),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
 	};
 	struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, -1);
 	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SCREEN);
 	REQUIRE(r.index == 1);
 	// A locate for a window object of the asker, bound to the OS window the other session weaves.
-	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, SAME);
+	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, SAME, ASKER_PO);
 	r = comp_weave_eye_cross_pick(c, 2, -1);
 	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_SAME_WINDOW);
 	REQUIRE(r.index == 1);
@@ -1498,15 +1500,15 @@ TEST_CASE("weave eye cross: with no present-owner weaving, the rule from before 
 {
 	struct comp_weave_eye_cand c[] = {
 	    // An ordinary client.
-	    comp_weave_eye_cand_implicit(false, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(false, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
 	    // A present-owner that weaves on the shared panel DP, or is weave-idle released, or busy.
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE),
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE, ASKER_PO),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OWN, ELSEWHERE, ASKER_PO),
 	    // A session with window objects: they stand for it, not its implicit window.
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, true, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, true, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
 	    // Under a workspace controller the foreground override rule decides (#3100).
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OTHER, ELSEWHERE),
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OWN, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, true, HAS_DP, OWN, ELSEWHERE, ASKER_PO),
 	};
 	const struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 6, -1);
 	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
@@ -1516,11 +1518,32 @@ TEST_CASE("weave eye cross: with no present-owner weaving, the rule from before 
 TEST_CASE("weave eye cross: two weaving present-owners do not take turns for a third session")
 {
 	struct comp_weave_eye_cand c[] = {
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
-	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO),
 	};
 	REQUIRE(comp_weave_eye_cross_pick(c, 2, -1).index == 0);
 	REQUIRE(comp_weave_eye_cross_pick(c, 2, 1).index == 1); // stays with the one that answered
-	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE);
+	c[1] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, false, OTHER, ELSEWHERE, ASKER_PO);
 	REQUIRE(comp_weave_eye_cross_pick(c, 2, 1).index == 0); // it stopped weaving
+}
+
+TEST_CASE("weave eye cross: an ordinary client is not answered by a present-owner's implicit window")
+{
+	// An ordinary IPC client that the panel display processor weaves, next to a
+	// browser that weaves its own window: the rule from before answers it.
+	struct comp_weave_eye_cand c[] = {
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE,
+	                                 ASKER_ORDINARY),
+	    comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, SAME, ASKER_ORDINARY),
+	};
+	const struct comp_weave_eye_cross r = comp_weave_eye_cross_pick(c, 2, 0);
+	REQUIRE(r.from == COMP_WEAVE_EYE_FROM_NOBODY);
+	REQUIRE(r.index == -1);
+	// The same two for a present-owner asker, or a caller without a session.
+	c[0] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OTHER, ELSEWHERE, ASKER_PO);
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, -1).from == COMP_WEAVE_EYE_FROM_SCREEN);
+	// The asker's own implicit window does not depend on it.
+	c[0] = comp_weave_eye_cand_implicit(PRESENT_OWNER, NO_OBJECTS, NO_WORKSPACE, HAS_DP, OWN, ELSEWHERE,
+	                                    ASKER_ORDINARY);
+	REQUIRE(comp_weave_eye_cross_pick(c, 2, -1).from == COMP_WEAVE_EYE_FROM_OWN);
 }

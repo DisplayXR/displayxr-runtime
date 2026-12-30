@@ -37501,7 +37501,8 @@ comp_d3d11_service_weave_window_get_metrics(struct xrt_compositor *xc,
  *
  * The same rule covers a service without window objects: outside a workspace the
  * IMPLICIT window of another present-owner session is a candidate too, while it
- * has a display processor of its own (comp_weave_eye_cand_implicit). That one is
+ * has a display processor of its own, for an asker that is a present-owner
+ * itself or has no session (comp_weave_eye_cand_implicit). That one is
  * replaced by its client's thread under the window's weave_dp_mutex, outside
  * render_mutex. So it is read under that lock, only tried (never a wait for a
  * vendor create, #925), and when it is picked the lock goes to @p out_guard: the
@@ -37537,6 +37538,9 @@ svc_cross_woven_dp(struct d3d11_service_system *sys,
 		uint32_t slot;
 	} who[1 + D3D11_MULTI_MAX_CLIENTS * XRT_WEAVE_MAX_WINDOWS] = {};
 	std::unique_lock<std::mutex> implicit_guards[D3D11_MULTI_MAX_CLIENTS];
+	// Another session's implicit window answers a present-owner, or a caller
+	// without a session; never an ordinary client, which the panel DP weaves.
+	const bool asker_present_owner = c == nullptr || client_is_present_owner(c);
 	uint32_t n = 0;
 	int32_t current = -1;
 	if (own_answers) {
@@ -37551,7 +37555,7 @@ svc_cross_woven_dp(struct d3d11_service_system *sys,
 		if (!comp_weave_window_table_uses_objects(&o->weave_tab)) {
 			// Its implicit window, for a present-owner outside a workspace.
 			// Nothing is locked and nothing is listed for any other client.
-			if (sys->workspace_mode || !client_is_present_owner(o)) {
+			if (sys->workspace_mode || !asker_present_owner || !client_is_present_owner(o)) {
 				continue;
 			}
 			struct svc_weave_window *iw = &o->weave_win[COMP_WEAVE_WINDOW_IMPLICIT];
@@ -37566,7 +37570,8 @@ svc_cross_woven_dp(struct d3d11_service_system *sys,
 			}
 			const bool has_own_dp = iw->weave_dp != nullptr && iw->weave_dp != mc->display_processor;
 			cands[n] = comp_weave_eye_cand_implicit(true, false, sys->workspace_mode, has_own_dp, false,
-			                                        hwnd != nullptr && iw->weave_hwnd == hwnd);
+			                                        hwnd != nullptr && iw->weave_hwnd == hwnd,
+			                                        asker_present_owner);
 			who[n].client = o;
 			who[n].slot = COMP_WEAVE_WINDOW_IMPLICIT;
 			if (was_current) {
@@ -41379,7 +41384,7 @@ svc_woven_window_eyes(struct d3d11_service_system *sys,
 		} else {
 			const struct comp_weave_eye_cand own = comp_weave_eye_cand_implicit(
 			    true, false, sys->workspace_mode,
-			    iw->weave_dp != nullptr && iw->weave_dp != mc->display_processor, true, false);
+			    iw->weave_dp != nullptr && iw->weave_dp != mc->display_processor, true, false, true);
 			if (comp_weave_eye_cand_answers(&own)) {
 				dp = iw->weave_dp;
 			} else {

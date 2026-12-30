@@ -1090,6 +1090,13 @@ comp_weave_eye_cross_pick(const struct comp_weave_eye_cand *cands, uint32_t coun
  * processor exists while its session weaves and is destroyed when the session
  * stops (weave-idle release), so having one counts as woven.
  *
+ * Another session's implicit window answers only an asker that is a
+ * present-owner itself, or a caller without a session. An ordinary client is
+ * woven by the panel display processor, which the usual resolution asks; were
+ * it handed a browser's weave display processor instead, then with nobody
+ * followed anywhere comp_eye_dp_use_own would prefer that one, which may rest
+ * and answer one point for both eyes although the panel one weaves this client.
+ *
  * @param present_owner   The session is a weave present-owner.
  * @param uses_objects    It has window objects: they stand for it, not this window.
  * @param workspace_mode  A workspace controller runs.
@@ -1097,13 +1104,20 @@ comp_weave_eye_cross_pick(const struct comp_weave_eye_cand *cands, uint32_t coun
  *                        own (not the shared panel one), and it can be read now.
  * @param own             The session is the one that asks.
  * @param same_window     It is bound to the OS window the locate is for.
+ * @param asker_present_owner  The asker is a weave present-owner, or a caller
+ *                        without a session. Not looked at for the asker's own window.
  */
 static inline struct comp_weave_eye_cand
-comp_weave_eye_cand_implicit(
-    bool present_owner, bool uses_objects, bool workspace_mode, bool has_own_dp, bool own, bool same_window)
+comp_weave_eye_cand_implicit(bool present_owner,
+                             bool uses_objects,
+                             bool workspace_mode,
+                             bool has_own_dp,
+                             bool own,
+                             bool same_window,
+                             bool asker_present_owner)
 {
 	struct comp_weave_eye_cand c = {false, false, false, false, false, false, 0};
-	c.live = present_owner && !uses_objects && !workspace_mode;
+	c.live = present_owner && !uses_objects && !workspace_mode && (own || asker_present_owner);
 	c.dp_ready = c.live && has_own_dp;
 	c.woven = c.dp_ready;
 	c.own = own;
