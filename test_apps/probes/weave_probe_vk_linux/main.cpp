@@ -2853,6 +2853,53 @@ run_windows(Vk &vk,
 		    n, last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
 		    ok ? "one 3D event for the session, OK" : "WRONG");
 		pass = pass && ok;
+
+		// #3194: a client that submits ONCE and then rests (a browser page that
+		// went 2D paints nothing more) is still told. No submit while waiting:
+		// the engine takes the confirming read on its own. Poll only, up to
+		// 2 s for the event, then 0.5 s more: no second event may follow.
+		auto wait_rest = [&](int want_3d, int *last_3d) {
+			int n = 0;
+			struct timespec t0, ts;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			long settle_ms = -1;
+			for (;;) {
+				n += drain(last_3d);
+				clock_gettime(CLOCK_MONOTONIC, &ts);
+				const long ms = (ts.tv_sec - t0.tv_sec) * 1000 + (ts.tv_nsec - t0.tv_nsec) / 1000000;
+				if (settle_ms < 0 && n > 0 && *last_3d == want_3d) {
+					settle_ms = ms;
+					LOG("windows: hardware-state event (%s) after %ld ms with no submit", want_3d ? "3D" : "2D",
+					    ms);
+				}
+				if ((settle_ms >= 0 && ms - settle_ms >= 500) || (settle_ms < 0 && ms >= 2000)) {
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+			}
+			return n;
+		};
+		(void)drain(&last);
+		ok = windows_submit(vk, session, pfn_submit, win[0], 0, 0, &s0) &&
+		     windows_submit(vk, session, pfn_submit, win[1], 0, 0, &s1) &&
+		     s0 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR && s1 == XR_WEAVE_WINDOW_STATE_FLAT_EMPTY_DXR;
+		last = -1;
+		n = wait_rest(0, &last);
+		ok = ok && n == 1 && last == 0;
+		LOG("windows: both windows empty once, then resting -> %d hardware-state event(s), last %s (%s)", n,
+		    last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+		    ok ? "one 2D event without another submit, OK" : "WRONG (#3194: no read without a submit)");
+		pass = pass && ok;
+		ok = windows_submit(vk, session, pfn_submit, win[0], 0, 1, &s0) &&
+		     windows_submit(vk, session, pfn_submit, win[1], 1, 1, &s1) &&
+		     s0 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR && s1 == XR_WEAVE_WINDOW_STATE_WOVEN_DXR;
+		last = -1;
+		n = wait_rest(1, &last);
+		ok = ok && n == 1 && last == 1;
+		LOG("windows: both weaving once, then resting -> %d hardware-state event(s), last %s (%s)", n,
+		    last == 0 ? "2D" : (last == 1 ? "3D" : "none"),
+		    ok ? "one 3D event without another submit, OK" : "WRONG (#3194: no read without a submit)");
+		pass = pass && ok;
 	}
 
 	// The limit: XR_WEAVE_MAX_WINDOWS_DXR live windows, the next one is refused.

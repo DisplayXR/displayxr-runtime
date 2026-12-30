@@ -1670,6 +1670,23 @@ struct multi_weave_linux_windows
 	//! and when it was first read.
 	uint8_t hw_pending;
 	int64_t hw_pending_ns;
+	//! Until when the panel is still read without a submit after the mask's
+	//! "any" changed (u_weave_hw_followup_due; 0 = not following).
+	int64_t hw_follow_until_ns;
+	//! The follow-up read (#3194): a one-shot thread that takes the confirming
+	//! read when the client rests after one submit, and exits once nothing is
+	//! due. hw_lock guards every hw_* field and hw_thread_running / _stop; it
+	//! is taken last (after g_wmask.lock and a window's mutex) and nothing but
+	//! the session's event queue is taken under it. hw_thread_started (= to be
+	//! joined) is only touched on the client's thread.
+	bool hw_sync_initialized;
+	struct os_mutex hw_lock;
+	struct os_cond hw_cond;
+	bool hw_thread_running;
+	bool hw_thread_started;
+	bool hw_thread_stop;
+	bool hw_create_failed_logged;
+	pthread_t hw_thread;
 	struct multi_weave_linux_window win[XRT_WEAVE_MAX_WINDOWS];
 };
 

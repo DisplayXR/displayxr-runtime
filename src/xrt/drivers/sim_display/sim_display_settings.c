@@ -27,7 +27,7 @@
 struct knob
 {
 	struct xrt_component_setting_desc desc;
-	const char *legacy_suffix; //!< the former SIM_DISPLAY_<suffix> environment name
+	const char *legacy_suffix; //!< the former SIM_DISPLAY_<suffix> environment name (NULL = none)
 };
 
 static const struct knob g_knobs[] = {
@@ -82,6 +82,12 @@ static const struct knob g_knobs[] = {
     {{"LENS", XRT_COMPONENT_SETTING_TYPE_BOOL, "0",
       "fake a lens: react to the wish mask like a vendor lens would (was SIM_DISPLAY_FAKE_LENS)"},
      "FAKE_LENS"},
+    // #3194: a lens that follows late, so the weave engine's confirming read
+    // without a submit can be tested headless. No legacy name (new knob).
+    {{"LENS_DELAY_MS", XRT_COMPONENT_SETTING_TYPE_INT, "0",
+      "fake lens (LENS=1): report a requested 2D/3D state only this many ms later, and take no area mask (the "
+      "runtime then votes the screen's 'any 3D' as a display-mode request); 0 = off"},
+     NULL},
     {{"WEAVE_SCOPE", XRT_COMPONENT_SETTING_TYPE_ENUM, "canvas", "weave scope the DP declares: canvas, region, scanout"},
      "WEAVE_SCOPE"},
     // Zones (ADR-027).
@@ -241,6 +247,9 @@ resolve(int i)
 		return r;
 	}
 	r->value[0] = '\0';
+	if (g_knobs[i].legacy_suffix == NULL) {
+		return r; // a knob newer than the settings move has no environment alias
+	}
 	char legacy[96];
 	copy_str(legacy, sizeof(legacy), "SIM_DISPLAY_");
 	copy_str(legacy + strlen(legacy), sizeof(legacy) - strlen(legacy), g_knobs[i].legacy_suffix);
